@@ -44,9 +44,7 @@ fn buildFinalityUpdateJson(allocator: std.mem.Allocator) ![]u8 {
 }
 
 pub fn main() !void {
-    var gpa = std.heap.GeneralPurposeAllocator(.{}){};
-    defer _ = gpa.deinit();
-    const allocator = gpa.allocator();
+    const allocator = std.heap.smp_allocator;
 
     const cfg = try harness.parseArgs(allocator, "consensus-light");
     var runner = harness.Runner.init(allocator, cfg);

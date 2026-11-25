@@ -6,6 +6,7 @@ import { Package as chainGenesis } from "./chain-genesis/PACKAGE.ts"
 import { Package as configCliLog } from "./config-cli-log/PACKAGE.ts"
 import { Package as consensusLight } from "./consensus-light/PACKAGE.ts"
 import { Package as database } from "./database/PACKAGE.ts"
+import { Package as evmExec } from "./evm-exec/PACKAGE.ts"
 import { Package as hostAdapter } from "./host-adapter/PACKAGE.ts"
 import { Package as indexes } from "./indexes/PACKAGE.ts"
 import { Package as miningNode } from "./mining-node/PACKAGE.ts"
@@ -33,6 +34,7 @@ const allSuites = [
   rpc.bench,
   configCliLog.bench,
   cFfi.bench,
+  evmExec.bench,
 ] as const
 
 /**

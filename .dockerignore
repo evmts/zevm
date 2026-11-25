@@ -3,6 +3,7 @@
 !build.zig.zon
 !LICENSE
 !README.md
+!native-dependencies.json
 !include/
 !include/**
 !npm/

@@ -10,9 +10,7 @@ fn makeAddress(seed: u64) primitives.Address {
 }
 
 pub fn main() !void {
-    var gpa = std.heap.GeneralPurposeAllocator(.{}){};
-    defer _ = gpa.deinit();
-    const allocator = gpa.allocator();
+    const allocator = std.heap.smp_allocator;
 
     const cfg = try harness.parseArgs(allocator, "database");
     var runner = harness.Runner.init(allocator, cfg);
@@ -109,7 +107,7 @@ pub fn main() !void {
                     try c.db.state.setStorage(c.addr, depth, depth + 1);
                 }
                 for (0..8) |_| {
-                    c.db.state.revert();
+                    c.db.state.commit();
                 }
             }
         }.f, .{});

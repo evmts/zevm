@@ -67,7 +67,7 @@ pub fn loadGenesisJson(
     bytes: []const u8,
 ) !LoadedGenesis {
     var parsed = std.json.parseFromSlice(std.json.Value, allocator, bytes, .{
-        .allocate = .alloc_always,
+        .allocate = .alloc_if_needed,
     }) catch |err| return mapJsonError(err);
     defer parsed.deinit();
 
@@ -148,11 +148,14 @@ fn applyAllocObject(
         else => return error.InvalidGenesisAlloc,
     };
 
+    var hex_scratch: std.ArrayList(u8) = .empty;
+    defer hex_scratch.deinit(allocator);
+
     var it = alloc.iterator();
     var account_count: usize = 0;
     while (it.next()) |entry| {
         if (std.mem.startsWith(u8, entry.key_ptr.*, "//")) continue;
-        try applyGenesisAccount(allocator, sm, entry.key_ptr.*, entry.value_ptr.*);
+        try applyGenesisAccount(allocator, sm, entry.key_ptr.*, entry.value_ptr.*, &hex_scratch);
         account_count += 1;
     }
     return account_count;
@@ -241,6 +244,7 @@ fn applyGenesisAccount(
     sm: *state_manager.StateManager,
     address_text: []const u8,
     value: std.json.Value,
+    hex_scratch: *std.ArrayList(u8),
 ) !void {
     const address = try parseAddress(address_text);
     const object = switch (value) {
@@ -248,31 +252,61 @@ fn applyGenesisAccount(
         else => return error.InvalidGenesisAlloc,
     };
 
-    try validateAccountFields(object);
+    // Single pass: validate allowed keys (including Geth's "comment") and extract values.
+    var balance_value: ?std.json.Value = null;
+    var wei_value: ?std.json.Value = null;
+    var nonce_value: ?std.json.Value = null;
+    var code_value: ?std.json.Value = null;
+    var storage_value: ?std.json.Value = null;
 
-    const balance = try parseBalance(object);
-    const nonce = if (object.get("nonce")) |nonce_value|
-        try parseU64Quantity(nonce_value)
+    var it = object.iterator();
+    while (it.next()) |entry| {
+        const key = entry.key_ptr.*;
+        if (std.mem.eql(u8, key, "balance")) {
+            balance_value = entry.value_ptr.*;
+        } else if (std.mem.eql(u8, key, "wei")) {
+            wei_value = entry.value_ptr.*;
+        } else if (std.mem.eql(u8, key, "nonce")) {
+            nonce_value = entry.value_ptr.*;
+        } else if (std.mem.eql(u8, key, "code")) {
+            code_value = entry.value_ptr.*;
+        } else if (std.mem.eql(u8, key, "storage")) {
+            storage_value = entry.value_ptr.*;
+        } else if (std.mem.eql(u8, key, "privateKey") or
+            std.mem.eql(u8, key, "secretKey") or
+            std.mem.eql(u8, key, "comment"))
+        {
+            continue;
+        } else {
+            return error.InvalidGenesisAlloc;
+        }
+    }
+
+    if (balance_value != null and wei_value != null) return error.InvalidGenesisAlloc;
+    const balance: u256 = if (balance_value) |v|
+        try parseQuantity(v)
+    else if (wei_value) |v|
+        try parseQuantity(v)
     else
         0;
+    const nonce: u64 = if (nonce_value) |v| try parseU64Quantity(v) else 0;
 
     try sm.initAccount(address, balance);
     if (nonce != 0) {
         try sm.setNonce(address, nonce);
     }
 
-    if (object.get("code")) |code_value| {
-        const code_text = switch (code_value) {
+    if (code_value) |v| {
+        const code_text = switch (v) {
             .string => |text| text,
             else => return error.InvalidGenesisAlloc,
         };
-        const code = try parseHexBytes(allocator, code_text);
-        defer allocator.free(code);
+        const code = try parseHexBytesScratch(allocator, hex_scratch, code_text);
         try sm.setCode(address, code);
     }
 
-    if (object.get("storage")) |storage_value| {
-        const storage = switch (storage_value) {
+    if (storage_value) |v| {
+        const storage = switch (v) {
             .object => |storage| storage,
             else => return error.InvalidGenesisAlloc,
         };
@@ -283,33 +317,6 @@ fn applyGenesisAccount(
             try sm.setStorage(address, slot, storage_value_quantity);
         }
     }
-}
-
-fn validateAccountFields(object: std.json.ObjectMap) Error!void {
-    var it = object.iterator();
-    while (it.next()) |entry| {
-        const key = entry.key_ptr.*;
-        if (std.mem.eql(u8, key, "balance") or
-            std.mem.eql(u8, key, "wei") or
-            std.mem.eql(u8, key, "nonce") or
-            std.mem.eql(u8, key, "code") or
-            std.mem.eql(u8, key, "storage") or
-            std.mem.eql(u8, key, "privateKey") or
-            std.mem.eql(u8, key, "secretKey"))
-        {
-            continue;
-        }
-        return error.InvalidGenesisAlloc;
-    }
-}
-
-fn parseBalance(object: std.json.ObjectMap) Error!u256 {
-    const balance_value = object.get("balance");
-    const wei_value = object.get("wei");
-    if (balance_value != null and wei_value != null) return error.InvalidGenesisAlloc;
-    if (balance_value) |value| return try parseQuantity(value);
-    if (wei_value) |value| return try parseQuantity(value);
-    return 0;
 }
 
 fn parseAddressValue(value: std.json.Value) Error!primitives.Address {
@@ -394,9 +401,49 @@ fn parseHexBytes(allocator: std.mem.Allocator, text: []const u8) ![]u8 {
     return out;
 }
 
+fn parseHexBytesScratch(
+    allocator: std.mem.Allocator,
+    scratch: *std.ArrayList(u8),
+    text: []const u8,
+) ![]const u8 {
+    var hex = text;
+    if (std.mem.startsWith(u8, hex, "0x") or std.mem.startsWith(u8, hex, "0X")) {
+        hex = hex[2..];
+    } else {
+        return error.InvalidGenesisAlloc;
+    }
+    if (hex.len == 0) return &.{};
+    if (hex.len % 2 != 0) return error.InvalidGenesisAlloc;
+
+    try scratch.resize(allocator, hex.len / 2);
+    _ = std.fmt.hexToBytes(scratch.items, hex) catch return error.InvalidGenesisAlloc;
+    return scratch.items;
+}
+
 fn mapJsonError(err: anyerror) anyerror {
     return switch (err) {
         error.OutOfMemory => error.OutOfMemory,
         else => error.InvalidGenesisAlloc,
     };
+}
+
+test "applyGenesisJson accepts standard Geth comment field on accounts" {
+    var sm = try state_manager.StateManager.init(std.testing.allocator, null);
+    defer sm.deinit();
+
+    const count = try applyGenesisJson(std.testing.allocator, &sm,
+        \\{
+        \\  "alloc": {
+        \\    "0x00000000000000000000000000000000000000aa": {
+        \\      "balance": "1000",
+        \\      "code": "0x6001600055",
+        \\      "comment": "system contract deployment"
+        \\    }
+        \\  }
+        \\}
+    );
+    try std.testing.expectEqual(@as(usize, 1), count);
+    const addr = try primitives.Address.fromHex("0x00000000000000000000000000000000000000aa");
+    try std.testing.expectEqual(@as(u256, 1000), try sm.getBalance(addr));
+    try std.testing.expectEqualSlices(u8, &[_]u8{ 0x60, 0x01, 0x60, 0x00, 0x55 }, try sm.getCode(addr));
 }

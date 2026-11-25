@@ -294,6 +294,7 @@ fn validateCoveredAssertionEvidence(
 ) !void {
     var current_file: ?[]const u8 = null;
     var saw_evidence = false;
+    var saw_test_evidence = false;
     var parts = std.mem.splitScalar(u8, assertion_identifier, ';');
     while (parts.next()) |raw_part| {
         const part = std.mem.trim(u8, raw_part, " \t\r\n");
@@ -302,18 +303,22 @@ fn validateCoveredAssertionEvidence(
         if (isAllowedGateCommand(part)) {
             current_file = null;
             saw_evidence = true;
+            saw_test_evidence = true;
             continue;
         }
         if (std.mem.startsWith(u8, part, "zig build")) return error.UnsupportedAssertionCommand;
 
         if (std.mem.indexOfScalar(u8, part, ':')) |colon_index| {
             const file_path = std.mem.trim(u8, part[0..colon_index], " \t\r\n");
-            const test_name = std.mem.trim(u8, part[colon_index + 1 ..], " \t\r\n");
+            const rest = part[colon_index + 1 ..];
+            const trimmed_rest = if (std.mem.startsWith(u8, rest, ":")) rest[1..] else rest;
+            const test_name = std.mem.trim(u8, trimmed_rest, " \t\r\n");
             if (file_path.len == 0 or test_name.len == 0) return error.InvalidAssertionEvidence;
             try validateFileReference(file_path);
             try validateZigTestName(allocator, file_path, test_name);
             current_file = file_path;
             saw_evidence = true;
+            saw_test_evidence = true;
             continue;
         }
 
@@ -321,15 +326,20 @@ fn validateCoveredAssertionEvidence(
             try validateFileReference(part);
             current_file = part;
             saw_evidence = true;
+            if (!std.mem.endsWith(u8, part, ".zig") or try zigFileHasTests(allocator, part)) {
+                saw_test_evidence = true;
+            }
             continue;
         }
 
         const file_path = current_file orelse return error.InvalidAssertionEvidence;
         try validateZigTestName(allocator, file_path, part);
         saw_evidence = true;
+        saw_test_evidence = true;
     }
 
     if (!saw_evidence) return error.InvalidAssertionEvidence;
+    if (!saw_test_evidence) return error.MissingAssertionTest;
 }
 
 fn isAllowedGateCommand(command: []const u8) bool {
@@ -342,6 +352,24 @@ fn isAllowedGateCommand(command: []const u8) bool {
 fn validateFileReference(file_path: []const u8) QualificationError!void {
     if (!isRepoRelativePath(file_path)) return error.InvalidAssertionEvidence;
     std.fs.cwd().access(file_path, .{}) catch return error.MissingAssertionFile;
+}
+
+fn zigFileHasTests(allocator: std.mem.Allocator, file_path: []const u8) !bool {
+    const bytes = std.fs.cwd().readFileAlloc(allocator, file_path, 4 * 1024 * 1024) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.MissingAssertionFile,
+    };
+    defer allocator.free(bytes);
+
+    const source = try allocator.dupeZ(u8, bytes);
+    defer allocator.free(source);
+
+    var tokenizer = std.zig.Tokenizer.init(source);
+    while (true) {
+        const tok = tokenizer.next();
+        if (tok.tag == .eof) return false;
+        if (tok.tag == .keyword_test) return true;
+    }
 }
 
 fn validateZigTestName(
@@ -357,10 +385,26 @@ fn validateZigTestName(
     };
     defer allocator.free(bytes);
 
-    const test_pattern = try std.fmt.allocPrint(allocator, "test \"{s}\"", .{test_name});
-    defer allocator.free(test_pattern);
+    const source = try allocator.dupeZ(u8, bytes);
+    defer allocator.free(source);
 
-    if (std.mem.indexOf(u8, bytes, test_pattern) == null) return error.MissingAssertionTest;
+    var tokenizer = std.zig.Tokenizer.init(source);
+    var saw_test = false;
+    while (true) {
+        const tok = tokenizer.next();
+        if (tok.tag == .eof) break;
+        if (saw_test) {
+            saw_test = false;
+            if (tok.tag == .string_literal) {
+                const slice = source[tok.loc.start..tok.loc.end];
+                if (slice.len >= 2 and slice[0] == '"' and slice[slice.len - 1] == '"') {
+                    if (std.mem.eql(u8, slice[1 .. slice.len - 1], test_name)) return;
+                }
+            }
+        }
+        if (tok.tag == .keyword_test) saw_test = true;
+    }
+    return error.MissingAssertionTest;
 }
 
 fn isRepoRelativePath(value: []const u8) bool {
@@ -436,7 +480,18 @@ fn isIsoDate(value: []const u8) bool {
             return false;
         }
     }
-    return true;
+    const year = std.fmt.parseInt(u16, value[0..4], 10) catch return false;
+    const month = std.fmt.parseInt(u8, value[5..7], 10) catch return false;
+    const day = std.fmt.parseInt(u8, value[8..10], 10) catch return false;
+    if (month < 1 or month > 12 or day < 1) return false;
+    const is_leap = (year % 4 == 0 and year % 100 != 0) or (year % 400 == 0);
+    const max_day: u8 = switch (month) {
+        1, 3, 5, 7, 8, 10, 12 => 31,
+        4, 6, 9, 11 => 30,
+        2 => if (is_leap) 29 else 28,
+        else => return false,
+    };
+    return day <= max_day;
 }
 
 fn isSurfaceId(value: []const u8) bool {
@@ -525,6 +580,25 @@ test "qualification map validator rejects covered row with unsupported gate comm
 
     try std.testing.expectError(
         error.UnsupportedAssertionCommand,
+        validateMapJson(std.testing.allocator, json, .{}),
+    );
+}
+
+test "isIsoDate validates calendar months and leap days" {
+    try std.testing.expect(isIsoDate("2026-04-30"));
+    try std.testing.expect(isIsoDate("2024-02-29"));
+    try std.testing.expect(!isIsoDate("2026-02-29"));
+    try std.testing.expect(!isIsoDate("2026-13-01"));
+    try std.testing.expect(!isIsoDate("2026-00-10"));
+    try std.testing.expect(!isIsoDate("2026-04-31"));
+}
+
+test "qualification map validator rejects bare zig file with no tests" {
+    const json =
+        "{" ++ "\"schemaVersion\":\"zevm-release-qualification-map.v1\"," ++ "\"updated\":\"2026-04-30\"," ++ "\"prdSource\":\"docs/specs/prd.md#35-release-qualification-and-verification-acceptance-criteria\"," ++ "\"records\":[" ++ "{\"surfaceId\":\"NO_TESTS_FILE\",\"surfaceSection\":\"PRD 5\",\"surfaceCategory\":\"startup\",\"assertionType\":\"default-graph-test\",\"assertionIdentifier\":\"src/main.zig\",\"expectedContractOutcome\":\"bare file without tests fails\",\"coverageStatus\":\"covered\"}" ++ "]" ++ "}";
+
+    try std.testing.expectError(
+        error.MissingAssertionTest,
         validateMapJson(std.testing.allocator, json, .{}),
     );
 }

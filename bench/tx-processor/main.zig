@@ -82,9 +82,7 @@ const DEPLOY_INITCODE = [_]u8{0x7f} ++ STORAGE_LOG_BYTECODE ++ [_]u8{
 };
 
 pub fn main() !void {
-    var gpa = std.heap.GeneralPurposeAllocator(.{}){};
-    defer _ = gpa.deinit();
-    const allocator = gpa.allocator();
+    const allocator = std.heap.smp_allocator;
 
     const cfg = try harness.parseArgs(allocator, "tx-processor");
     var runner = harness.Runner.init(allocator, cfg);
@@ -322,7 +320,11 @@ pub fn main() !void {
             .block_ctx = block_ctx,
         };
 
-        try runner.run("tx_processor/contract_create", &ctx, struct {
+        try runner.runWithSetup("tx_processor/contract_create", &ctx, struct {
+            fn setup(c: *Ctx) !void {
+                try c.sm.checkpoint();
+            }
+        }.setup, struct {
             fn f(c: *Ctx) !void {
                 const tx = primitives.Transaction.LegacyTransaction{
                     .nonce = c.nonce,
@@ -344,10 +346,13 @@ pub fn main() !void {
                     c.block_ctx,
                 );
                 defer receipt.deinit(c.allocator);
-                c.nonce += 1;
                 std.mem.doNotOptimizeAway(&receipt);
             }
-        }.f, .{});
+        }.f, struct {
+            fn teardown(c: *Ctx) void {
+                c.sm.revert();
+            }
+        }.teardown, .{});
     }
 
     // 6. Precompile execution via tx_processor (SHA256 precompile 0x02)

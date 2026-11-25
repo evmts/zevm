@@ -20,8 +20,13 @@ pub const SnapshotEntry = struct {
     config: NodeDevConfig,
 };
 
+pub const SnapshotRecord = struct {
+    id: u64,
+    entry: SnapshotEntry,
+};
+
 pub const DevRuntime = struct {
-    snapshots: std.AutoHashMapUnmanaged(u64, SnapshotEntry),
+    snapshots: std.ArrayListUnmanaged(SnapshotRecord),
     next_snapshot_id: u64,
     default_block_gas_limit: u64,
     config: NodeDevConfig,
@@ -60,6 +65,27 @@ pub const DevRuntime = struct {
         self.config.prev_randao = null;
     }
 
+    pub fn getSnapshot(self: *const DevRuntime, snapshot_id: u64) ?SnapshotEntry {
+        const idx = self.findSnapshotIndex(snapshot_id) orelse return null;
+        return self.snapshots.items[idx].entry;
+    }
+
+    fn findSnapshotIndex(self: *const DevRuntime, snapshot_id: u64) ?usize {
+        var lo: usize = 0;
+        var hi: usize = self.snapshots.items.len;
+        while (lo < hi) {
+            const mid = lo + (hi - lo) / 2;
+            const mid_id = self.snapshots.items[mid].id;
+            if (mid_id == snapshot_id) return mid;
+            if (mid_id < snapshot_id) {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        return null;
+    }
+
     pub fn takeSnapshot(
         self: *DevRuntime,
         allocator: std.mem.Allocator,
@@ -67,15 +93,17 @@ pub const DevRuntime = struct {
         block_number: u64,
     ) !u64 {
         const snapshot_id = self.next_snapshot_id;
-        self.next_snapshot_id += 1;
-
         const state_snapshot_id = try state.snapshot();
 
-        try self.snapshots.put(allocator, snapshot_id, .{
-            .state_snapshot_id = state_snapshot_id,
-            .block_number = block_number,
-            .config = self.config,
+        try self.snapshots.append(allocator, .{
+            .id = snapshot_id,
+            .entry = .{
+                .state_snapshot_id = state_snapshot_id,
+                .block_number = block_number,
+                .config = self.config,
+            },
         });
+        self.next_snapshot_id += 1;
 
         return snapshot_id;
     }
@@ -87,26 +115,15 @@ pub const DevRuntime = struct {
         bc: *blockchain.Blockchain,
         snapshot_id: u64,
     ) !bool {
+        _ = allocator;
         _ = bc;
-        const entry = self.snapshots.get(snapshot_id) orelse return false;
+        const idx = self.findSnapshotIndex(snapshot_id) orelse return false;
+        const entry = self.snapshots.items[idx].entry;
 
         state.revertToSnapshot(entry.state_snapshot_id) catch return false;
 
         self.config = entry.config;
-
-        var to_remove = std.ArrayList(u64){};
-        defer to_remove.deinit(allocator);
-
-        var it = self.snapshots.iterator();
-        while (it.next()) |kv| {
-            if (kv.key_ptr.* >= snapshot_id) {
-                try to_remove.append(allocator, kv.key_ptr.*);
-            }
-        }
-
-        for (to_remove.items) |id| {
-            _ = self.snapshots.remove(id);
-        }
+        self.snapshots.shrinkRetainingCapacity(idx);
 
         return true;
     }
@@ -141,7 +158,7 @@ test "takeSnapshot stores state snapshot id and block number" {
     const snap_id = try runtime.takeSnapshot(allocator, &state, 42);
 
     try std.testing.expect(snap_id >= 1);
-    const entry = runtime.snapshots.get(snap_id).?;
+    const entry = runtime.getSnapshot(snap_id).?;
     try std.testing.expectEqual(@as(u64, 42), entry.block_number);
 }
 
@@ -164,7 +181,7 @@ test "takeSnapshot clones node config" {
     runtime.config.prev_randao = 6;
     runtime.config.blob_base_fee = 42;
 
-    const entry = runtime.snapshots.get(snap_id).?;
+    const entry = runtime.getSnapshot(snap_id).?;
     try std.testing.expectEqual(@as(u64, 15_000_000), entry.config.block_gas_limit);
     try std.testing.expectEqual(@as(u64, 1234), entry.config.next_block_timestamp.?);
     try std.testing.expectEqual(@as(u256, 5), entry.config.prev_randao.?);

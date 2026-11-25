@@ -4,6 +4,7 @@ const state_manager = @import("state-manager");
 const guillotine_mini = @import("guillotine_mini");
 const tx_processor = @import("tx_processor.zig");
 const block_builder = @import("block_builder.zig");
+const evm_backend = @import("evm_backend.zig");
 const host_adapter = @import("host_adapter.zig");
 const dev_runtime = @import("rpc/dev_runtime.zig");
 const hardfork_schedule = @import("hardfork_schedule.zig");
@@ -48,6 +49,8 @@ pub const MiningBlockOptions = struct {
     dev_runtime: ?*dev_runtime.DevRuntime = null,
     skip_invalid_transactions: bool = false,
     require_system_contracts: bool = false,
+    reusable_evm: ?*evm_backend.ReusableEvm = null,
+    storage_trie_cache: ?*block_builder.StorageTrieCache = null,
 };
 
 pub fn resolveHardfork(block_number: u64, timestamp: u64) primitives.Hardfork {
@@ -368,6 +371,8 @@ pub const MiningCoordinator = struct {
                 .parent_beacon_block_root = if (active_hardfork.isAtLeast(.CANCUN)) primitives.Hash.ZERO else null,
                 .skip_invalid_transactions = options.skip_invalid_transactions,
                 .require_system_contracts = options.require_system_contracts,
+                .reusable_evm = options.reusable_evm,
+                .storage_trie_cache = options.storage_trie_cache,
             },
         );
         errdefer result.deinit(allocator);

@@ -36,7 +36,45 @@ pub const Database = struct {
         try self.accounts.put(allocator, address, &account);
     }
 
+    /// Fork-aware single-account trie flush: from Spurious Dragon (EIP-161)
+    /// onward, empty accounts (`nonce == 0`, `balance == 0`, `code.len == 0`)
+    /// are pruned from the trie instead of inserted.
+    pub fn syncAccountToTrieForFork(
+        self: *Database,
+        allocator: std.mem.Allocator,
+        address: primitives.Address,
+        fork: primitives.Hardfork,
+    ) !void {
+        if (fork.isAtLeast(.SPURIOUS_DRAGON) and try self.accountIsEmpty(address)) {
+            try self.accounts.remove(address);
+            return;
+        }
+        const account = try self.buildAccountState(allocator, address);
+        try self.accounts.put(allocator, address, &account);
+    }
+
     pub fn syncCachedAccountsToTrie(self: *Database, allocator: std.mem.Allocator) !void {
+        return self.syncCachedAccountsToTrieInternal(allocator, true, false);
+    }
+
+    /// Fork-aware bulk trie rebuild from all cached StateManager entries.
+    /// From Spurious Dragon (EIP-161) onward, accounts satisfying `accountIsEmpty`
+    /// (`nonce == 0`, `balance == 0`, `code.len == 0`) are excluded regardless of
+    /// storage, matching `HostAdapter.accountIsEmpty` and `tx_processor`.
+    pub fn syncCachedAccountsToTrieForFork(
+        self: *Database,
+        allocator: std.mem.Allocator,
+        fork: primitives.Hardfork,
+    ) !void {
+        return self.syncCachedAccountsToTrieInternal(allocator, fork.isAtLeast(.SPURIOUS_DRAGON), true);
+    }
+
+    fn syncCachedAccountsToTrieInternal(
+        self: *Database,
+        allocator: std.mem.Allocator,
+        prune_empty: bool,
+        strict_eip161: bool,
+    ) !void {
         var rebuilt = @import("accounts.zig").Accounts.init(self.accounts.allocator);
         errdefer rebuilt.deinit();
 
@@ -61,10 +99,9 @@ pub const Database = struct {
         var address_it = addresses.keyIterator();
         while (address_it.next()) |address_ptr| {
             const address = address_ptr.*;
-            // EIP-161: an account with zero nonce, zero balance and no code
-            // is empty and has no leaf in the state trie, however it came to
-            // be cached (a touch, a read, or a reverted write).
-            if (try self.accountIsEmpty(address)) continue;
+            if (prune_empty and try self.accountIsEmpty(address)) {
+                if (strict_eip161 or !self.hasNonZeroStorage(address)) continue;
+            }
             const account = try self.buildAccountState(allocator, address);
             try rebuilt.put(allocator, address, &account);
         }
@@ -73,11 +110,13 @@ pub const Database = struct {
         self.accounts = rebuilt;
     }
 
-    fn accountIsEmpty(self: *Database, address: primitives.Address) !bool {
+    /// EIP-161 emptiness check: an account is empty iff its nonce, balance,
+    /// and code are all zero/empty (storage is excluded per EIP-161, matching
+    /// `HostAdapter.accountIsEmpty` and `tx_processor`).
+    pub fn accountIsEmpty(self: *Database, address: primitives.Address) !bool {
         if (try self.state.getNonce(address) != 0) return false;
         if (try self.state.getBalance(address) != 0) return false;
-        if ((try self.state.getCode(address)).len != 0) return false;
-        return !self.hasNonZeroStorage(address);
+        return (try self.state.getCode(address)).len == 0;
     }
 
     fn hasNonZeroStorage(self: *const Database, address: primitives.Address) bool {
@@ -96,12 +135,15 @@ pub const Database = struct {
     ) !primitives.AccountState.AccountState {
         const balance = try self.state.getBalance(address);
         const nonce = try self.state.getNonce(address);
-        const code = try self.state.getCode(address);
-
-        var code_hash = primitives.State.EMPTY_CODE_HASH;
-        if (code.len > 0) {
-            std.crypto.hash.sha3.Keccak256.hash(code, &code_hash, .{});
-        }
+        const code_hash = if (self.state.journaled_state.contract_cache.getCodeHash(address)) |cached_hash|
+            cached_hash
+        else blk: {
+            const code = try self.state.getCode(address);
+            break :blk if (code.len > 0)
+                self.state.journaled_state.contract_cache.getCodeHash(address) orelse primitives.Hash.keccak256(code)
+            else
+                primitives.State.EMPTY_CODE_HASH;
+        };
 
         // The Ethereum account RLP is [nonce, balance, storageRoot, codeHash].
         // Compute the real storage root from the account's storage so contracts
@@ -129,19 +171,33 @@ fn computeAccountStorageRoot(
     allocator: std.mem.Allocator,
     address: primitives.Address,
 ) ![32]u8 {
+    if (self.state.journaled_state.storage_cache.getCachedRoot(address)) |cached| {
+        return cached;
+    }
+
     const slots = self.state.journaled_state.storage_cache.cache.getPtr(address) orelse
         return primitives.State.EMPTY_TRIE_ROOT;
 
-    if (slots.count() == 0) return primitives.State.EMPTY_TRIE_ROOT;
-
-    var arena = std.heap.ArenaAllocator.init(allocator);
-    defer arena.deinit();
-    const arena_alloc = arena.allocator();
+    if (slots.count() == 0) {
+        self.state.journaled_state.storage_cache.setCachedRoot(address, primitives.State.EMPTY_TRIE_ROOT);
+        return primitives.State.EMPTY_TRIE_ROOT;
+    }
 
     const capacity = slots.count();
-    var keys = try std.ArrayList([]const u8).initCapacity(arena_alloc, capacity);
-    var values = try std.ArrayList([]const u8).initCapacity(arena_alloc, capacity);
-    const slot_storage = try arena_alloc.alloc([32]u8, capacity);
+    var stack_slots: [64][32]u8 = undefined;
+    var stack_vals: [64][33]u8 = undefined;
+    var stack_keys: [64][]const u8 = undefined;
+    var stack_values: [64][]const u8 = undefined;
+
+    const use_heap = capacity > 64;
+    const slot_storage = if (use_heap) try allocator.alloc([32]u8, capacity) else stack_slots[0..capacity];
+    defer if (use_heap) allocator.free(slot_storage);
+    const val_storage = if (use_heap) try allocator.alloc([33]u8, capacity) else stack_vals[0..capacity];
+    defer if (use_heap) allocator.free(val_storage);
+    const keys = if (use_heap) try allocator.alloc([]const u8, capacity) else stack_keys[0..capacity];
+    defer if (use_heap) allocator.free(keys);
+    const values = if (use_heap) try allocator.alloc([]const u8, capacity) else stack_values[0..capacity];
+    defer if (use_heap) allocator.free(values);
     var idx: usize = 0;
 
     var it = slots.iterator();
@@ -150,14 +206,53 @@ fn computeAccountStorageRoot(
         if (value == 0) continue;
 
         std.mem.writeInt(u256, &slot_storage[idx], entry.key_ptr.*, .big);
-        const encoded_value = try primitives.Rlp.encode(arena_alloc, value);
-        keys.appendAssumeCapacity(&slot_storage[idx]);
-        values.appendAssumeCapacity(encoded_value);
+        const val_len = encodeU256Rlp(&val_storage[idx], value);
+        keys[idx] = &slot_storage[idx];
+        values[idx] = val_storage[idx][0..val_len];
         idx += 1;
     }
 
-    if (keys.items.len == 0) return primitives.State.EMPTY_TRIE_ROOT;
-    return try primitives.TrieHash.secure_trie_root(arena_alloc, keys.items, values.items);
+    const root = if (idx == 0)
+        primitives.State.EMPTY_TRIE_ROOT
+    else
+        try primitives.TrieHash.secure_trie_root(allocator, keys[0..idx], values[0..idx]);
+    self.state.journaled_state.storage_cache.setCachedRoot(address, root);
+    return root;
+}
+
+fn encodeU256Rlp(out: *[33]u8, value: u256) usize {
+    if (value == 0) {
+        out[0] = 0x80;
+        return 1;
+    }
+    if (value < 0x80) {
+        out[0] = @intCast(value);
+        return 1;
+    }
+    const bit_len: usize = 256 - @as(usize, @clz(value));
+    const byte_len: usize = (bit_len + 7) / 8;
+    out[0] = 0x80 + @as(u8, @intCast(byte_len));
+    var i: usize = 0;
+    while (i < byte_len) : (i += 1) {
+        const shift: u8 = @intCast((byte_len - 1 - i) * 8);
+        out[1 + i] = @truncate(value >> shift);
+    }
+    return 1 + byte_len;
+}
+
+test "encodeU256Rlp encodes zero canonically as 0x80" {
+    var buf: [33]u8 = undefined;
+    const len0 = encodeU256Rlp(&buf, 0);
+    try std.testing.expectEqual(@as(usize, 1), len0);
+    try std.testing.expectEqual(@as(u8, 0x80), buf[0]);
+
+    const len1 = encodeU256Rlp(&buf, 1);
+    try std.testing.expectEqual(@as(usize, 1), len1);
+    try std.testing.expectEqual(@as(u8, 0x01), buf[0]);
+
+    const len128 = encodeU256Rlp(&buf, 0x80);
+    try std.testing.expectEqual(@as(usize, 2), len128);
+    try std.testing.expectEqualSlices(u8, &[_]u8{ 0x81, 0x80 }, buf[0..2]);
 }
 
 test "syncCachedAccountsToTrie keeps EIP-161 empty accounts out of the trie" {

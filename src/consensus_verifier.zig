@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const primitives = @import("primitives");
 const crypto = @import("crypto");
 
@@ -48,11 +49,151 @@ pub fn computeCommitteeSignRoot(header_root: [32]u8, fork_data_root: [32]u8) [32
     return computeSigningRoot(header_root, domain);
 }
 
+pub const SyncCommitteeKeyCache = struct {
+    const SLOTS = 2;
+
+    const Entry = struct {
+        populated: bool = false,
+        pubkeys_digest: [32]u8 = [_]u8{0} ** 32,
+        all_valid: bool = false,
+        point_valid: [512]bool = [_]bool{false} ** 512,
+        points: [512]crypto.bls12_381.G1Point = undefined,
+        full_agg: crypto.bls12_381.G1Point = undefined,
+    };
+
+    entries: [SLOTS]Entry = [_]Entry{.{}} ** SLOTS,
+    next_slot: usize = 0,
+
+    pub fn reset(self: *SyncCommitteeKeyCache) void {
+        for (&self.entries) |*entry| {
+            entry.populated = false;
+        }
+        self.next_slot = 0;
+    }
+
+    pub fn aggregateParticipating(
+        self: *SyncCommitteeKeyCache,
+        committee_pubkeys: *const [512][48]u8,
+        sync_committee_bits: *const [64]u8,
+        active_participants: u64,
+    ) ConsensusVerifierError!crypto.bls12_381.PublicKey {
+        if (active_participants == 0) return ConsensusVerifierError.InsufficientParticipation;
+        if (builtin.target.cpu.arch == .wasm32) return ConsensusVerifierError.InvalidSignature;
+
+        const entry = self.getOrPopulate(committee_pubkeys);
+
+        if (active_participants > 256 and entry.all_valid) {
+            if (active_participants == 512) {
+                return .{ .point = entry.full_agg.point };
+            }
+
+            var non_part: crypto.bls12_381.G1Point = undefined;
+            var has_non_part = false;
+            for (0..512) |i| {
+                const byte_index = i / 8;
+                const bit_index: u3 = @intCast(i % 8);
+                if ((sync_committee_bits[byte_index] & (@as(u8, 1) << bit_index)) == 0) {
+                    if (!has_non_part) {
+                        non_part = entry.points[i];
+                        has_non_part = true;
+                    } else {
+                        non_part = non_part.add(&entry.points[i]);
+                    }
+                }
+            }
+            if (!has_non_part) {
+                return .{ .point = entry.full_agg.point };
+            }
+            const neg_non_part = non_part.negate();
+            const agg = entry.full_agg.add(&neg_non_part);
+            return .{ .point = agg.point };
+        }
+
+        var agg: crypto.bls12_381.G1Point = undefined;
+        var has_agg = false;
+        for (0..512) |i| {
+            const byte_index = i / 8;
+            const bit_index: u3 = @intCast(i % 8);
+            if ((sync_committee_bits[byte_index] & (@as(u8, 1) << bit_index)) != 0) {
+                if (!entry.point_valid[i]) {
+                    return ConsensusVerifierError.InvalidSignature;
+                }
+                if (!has_agg) {
+                    agg = entry.points[i];
+                    has_agg = true;
+                } else {
+                    agg = agg.add(&entry.points[i]);
+                }
+            }
+        }
+        if (!has_agg) return ConsensusVerifierError.InsufficientParticipation;
+        return .{ .point = agg.point };
+    }
+
+    fn getOrPopulate(self: *SyncCommitteeKeyCache, committee_pubkeys: *const [512][48]u8) *const Entry {
+        var digest: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(std.mem.asBytes(committee_pubkeys), &digest, .{});
+
+        for (&self.entries) |*entry| {
+            if (entry.populated and std.mem.eql(u8, &entry.pubkeys_digest, &digest)) {
+                return entry;
+            }
+        }
+
+        const slot = self.next_slot;
+        self.next_slot = (self.next_slot + 1) % SLOTS;
+        const entry = &self.entries[slot];
+        entry.populated = true;
+        entry.pubkeys_digest = digest;
+
+        var all_valid = true;
+        var has_full_agg = false;
+        var full_agg: crypto.bls12_381.G1Point = undefined;
+        for (committee_pubkeys, 0..) |*pubkey_bytes, i| {
+            if (crypto.bls12_381.G1Point.fromCompressed(pubkey_bytes)) |pt| {
+                entry.points[i] = pt;
+                entry.point_valid[i] = true;
+                if (!has_full_agg) {
+                    full_agg = pt;
+                    has_full_agg = true;
+                } else {
+                    full_agg = full_agg.add(&pt);
+                }
+            } else |_| {
+                entry.point_valid[i] = false;
+                all_valid = false;
+            }
+        }
+        entry.all_valid = all_valid and has_full_agg;
+        if (has_full_agg) {
+            entry.full_agg = full_agg;
+        }
+        return entry;
+    }
+};
+
+var default_committee_cache_mutex: std.Thread.Mutex = .{};
+var default_committee_cache: SyncCommitteeKeyCache = .{};
+
+fn aggregateParticipatingWithCache(
+    committee_pubkeys: *const [512][48]u8,
+    sync_committee_bits: *const [64]u8,
+    active_participants: u64,
+    key_cache: ?*SyncCommitteeKeyCache,
+) ConsensusVerifierError!crypto.bls12_381.PublicKey {
+    if (key_cache) |cache| {
+        return cache.aggregateParticipating(committee_pubkeys, sync_committee_bits, active_participants);
+    }
+    default_committee_cache_mutex.lock();
+    defer default_committee_cache_mutex.unlock();
+    return default_committee_cache.aggregateParticipating(committee_pubkeys, sync_committee_bits, active_participants);
+}
+
 pub const ParticipatingKeys = struct {
     keys: [512][48]u8,
     len: usize,
 
-    pub fn get(self: ParticipatingKeys, index: usize) [48]u8 {
+    pub fn get(self: *const ParticipatingKeys, index: usize) [48]u8 {
         return self.keys[index];
     }
 
@@ -64,6 +205,13 @@ pub const ParticipatingKeys = struct {
 pub fn getParticipatingKeys(
     committee_pubkeys: [512][48]u8,
     sync_committee_bits: [64]u8,
+) ParticipatingKeys {
+    return getParticipatingKeysRef(&committee_pubkeys, &sync_committee_bits);
+}
+
+pub fn getParticipatingKeysRef(
+    committee_pubkeys: *const [512][48]u8,
+    sync_committee_bits: *const [64]u8,
 ) ParticipatingKeys {
     var result = ParticipatingKeys{ .keys = undefined, .len = 0 };
 
@@ -85,14 +233,23 @@ pub fn verifyBootstrap(
     fork_config: primitives.ForkConfig.ForkConfig,
     allocator: std.mem.Allocator,
 ) !void {
-    if (!try isHeaderExecutionPayloadProofValid(bootstrap.header, fork_config, allocator)) {
+    return verifyBootstrapRef(&bootstrap, checkpoint, fork_config, allocator);
+}
+
+pub fn verifyBootstrapRef(
+    bootstrap: *const primitives.LightClientUpdate.LightClientBootstrap,
+    checkpoint: [32]u8,
+    fork_config: primitives.ForkConfig.ForkConfig,
+    allocator: std.mem.Allocator,
+) !void {
+    _ = allocator;
+    if (!try isHeaderExecutionPayloadProofValid(&bootstrap.header, fork_config)) {
         return ConsensusVerifierError.InvalidExecutionPayloadProof;
     }
 
-    const committee_root = try syncCommitteeRoot(
-        bootstrap.current_sync_committee_pubkeys,
-        bootstrap.current_sync_committee_aggregate_pubkey,
-        allocator,
+    const committee_root = syncCommitteeRoot(
+        &bootstrap.current_sync_committee_pubkeys,
+        &bootstrap.current_sync_committee_aggregate_pubkey,
     );
 
     if (!isCurrentCommitteeProofValid(
@@ -119,16 +276,40 @@ pub fn verifyUpdate(
     fork_config: primitives.ForkConfig.ForkConfig,
     allocator: std.mem.Allocator,
 ) !void {
-    const active_participants = participantCount(update.sync_committee_bits);
+    return verifyUpdateWithCache(&update, expected_current_slot, &store, genesis_root, fork_config, allocator, null);
+}
+
+pub fn verifyUpdateRef(
+    update: *const primitives.LightClientUpdate.GenericUpdate,
+    expected_current_slot: u64,
+    store: *const primitives.LightClientUpdate.LightClientStore,
+    genesis_root: [32]u8,
+    fork_config: primitives.ForkConfig.ForkConfig,
+    allocator: std.mem.Allocator,
+) !void {
+    return verifyUpdateWithCache(update, expected_current_slot, store, genesis_root, fork_config, allocator, null);
+}
+
+pub fn verifyUpdateWithCache(
+    update: *const primitives.LightClientUpdate.GenericUpdate,
+    expected_current_slot: u64,
+    store: *const primitives.LightClientUpdate.LightClientStore,
+    genesis_root: [32]u8,
+    fork_config: primitives.ForkConfig.ForkConfig,
+    allocator: std.mem.Allocator,
+    key_cache: ?*SyncCommitteeKeyCache,
+) !void {
+    _ = allocator;
+    const active_participants = participantCount(&update.sync_committee_bits);
     if (active_participants == 0) {
         return ConsensusVerifierError.InsufficientParticipation;
     }
 
-    if (!try isHeaderExecutionPayloadProofValid(update.attested_header, fork_config, allocator)) {
+    if (!try isHeaderExecutionPayloadProofValid(&update.attested_header, fork_config)) {
         return ConsensusVerifierError.InvalidExecutionPayloadProof;
     }
 
-    const finalized_slot = if (update.finalized_header) |finalized_header|
+    const finalized_slot = if (update.finalized_header) |*finalized_header|
         finalized_header.beacon.slot
     else
         0;
@@ -155,11 +336,11 @@ pub fn verifyUpdate(
         hasSyncUpdate(update) and
         update_attested_period == store_period;
 
-    if (update.finalized_header) |finalized_header| {
+    if (update.finalized_header) |*finalized_header| {
         if (finalized_header.beacon.slot != 0) {
             const finality_branch = update.finality_branch orelse return ConsensusVerifierError.InvalidFinalityProof;
 
-            if (!try isHeaderExecutionPayloadProofValid(finalized_header, fork_config, allocator)) {
+            if (!try isHeaderExecutionPayloadProofValid(finalized_header, fork_config)) {
                 return ConsensusVerifierError.InvalidExecutionPayloadProof;
             }
 
@@ -172,27 +353,35 @@ pub fn verifyUpdate(
             )) {
                 return ConsensusVerifierError.InvalidFinalityProof;
             }
+        } else {
+            if (!isZeroLightClientHeader(finalized_header)) {
+                return ConsensusVerifierError.InvalidFinalityProof;
+            }
+            if (update.finality_branch) |finality_branch| {
+                if (!std.mem.allEqual(u8, std.mem.sliceAsBytes(finality_branch), 0)) {
+                    return ConsensusVerifierError.InvalidFinalityProof;
+                }
+            }
         }
     } else if (update.finality_branch != null) {
         return ConsensusVerifierError.InvalidFinalityProof;
     }
 
-    if (update.next_sync_committee_pubkeys) |next_sync_committee_pubkeys| {
+    if (update.next_sync_committee_pubkeys) |*next_sync_committee_pubkeys| {
         const next_sync_committee_aggregate_pubkey = update.next_sync_committee_aggregate_pubkey orelse
             return ConsensusVerifierError.InvalidNextSyncCommitteeProof;
         const next_sync_committee_branch = update.next_sync_committee_branch orelse
             return ConsensusVerifierError.InvalidNextSyncCommitteeProof;
 
-        const next_committee_root = try syncCommitteeRoot(
+        const next_committee_root = syncCommitteeRoot(
             next_sync_committee_pubkeys,
-            next_sync_committee_aggregate_pubkey,
-            allocator,
+            &next_sync_committee_aggregate_pubkey,
         );
 
         if (update_attested_period == store_period) {
-            if (store.next_sync_committee_pubkeys) |known_next_sync_committee_pubkeys| {
-                const known_bytes = std.mem.asBytes(&known_next_sync_committee_pubkeys);
-                const next_bytes = std.mem.asBytes(&next_sync_committee_pubkeys);
+            if (store.next_sync_committee_pubkeys) |*known_next_sync_committee_pubkeys| {
+                const known_bytes = std.mem.asBytes(known_next_sync_committee_pubkeys);
+                const next_bytes = std.mem.asBytes(next_sync_committee_pubkeys);
                 if (!std.mem.eql(u8, known_bytes, next_bytes)) {
                     return ConsensusVerifierError.InvalidNextSyncCommitteeProof;
                 }
@@ -224,35 +413,19 @@ pub fn verifyUpdate(
         return ConsensusVerifierError.InvalidNextSyncCommitteeProof;
     }
 
-    const signature_committee_pubkeys = if (update_signature_period == store_period)
-        store.current_sync_committee_pubkeys
-    else if (store.next_sync_committee_pubkeys) |next_sync_committee_pubkeys|
+    const signature_committee_pubkeys: *const [512][48]u8 = if (update_signature_period == store_period)
+        &store.current_sync_committee_pubkeys
+    else if (store.next_sync_committee_pubkeys) |*next_sync_committee_pubkeys|
         next_sync_committee_pubkeys
     else
         return ConsensusVerifierError.MissingNextSyncCommittee;
 
-    const participating_keys = getParticipatingKeys(signature_committee_pubkeys, update.sync_committee_bits);
-
-    var public_keys = std.array_list.Managed(crypto.bls12_381.PublicKey).init(allocator);
-    defer public_keys.deinit();
-
-    for (participating_keys.constSlice()) |pubkey_bytes| {
-        const parsed_public_key = crypto.bls12_381.PublicKey.fromCompressed(&pubkey_bytes) catch {
-            return ConsensusVerifierError.InvalidSignature;
-        };
-        try public_keys.append(parsed_public_key);
-    }
-
-    var public_key_refs = std.array_list.Managed(*const crypto.bls12_381.PublicKey).init(allocator);
-    defer public_key_refs.deinit();
-
-    for (public_keys.items) |*public_key| {
-        try public_key_refs.append(public_key);
-    }
-
-    const aggregate_public_key = crypto.bls12_381.aggregatePublicKeys(public_key_refs.items) catch {
-        return ConsensusVerifierError.InvalidSignature;
-    };
+    const aggregate_public_key = try aggregateParticipatingWithCache(
+        signature_committee_pubkeys,
+        &update.sync_committee_bits,
+        active_participants,
+        key_cache,
+    );
 
     const signature = crypto.bls12_381.Signature.fromCompressed(&update.sync_committee_signature) catch {
         return ConsensusVerifierError.InvalidSignature;
@@ -286,7 +459,7 @@ pub fn verifyUpdate(
 
 pub fn applyBootstrap(
     store: *primitives.LightClientUpdate.LightClientStore,
-    bootstrap: primitives.LightClientUpdate.LightClientBootstrap,
+    bootstrap: *const primitives.LightClientUpdate.LightClientBootstrap,
 ) void {
     store.finalized_header = bootstrap.header;
     store.current_sync_committee_pubkeys = bootstrap.current_sync_committee_pubkeys;
@@ -301,16 +474,18 @@ pub fn applyBootstrap(
 
 pub fn applyUpdate(
     store: *primitives.LightClientUpdate.LightClientStore,
-    update: primitives.LightClientUpdate.GenericUpdate,
+    update: *const primitives.LightClientUpdate.GenericUpdate,
 ) ?[32]u8 {
-    const active_participants = participantCount(update.sync_committee_bits);
+    const active_participants = participantCount(&update.sync_committee_bits);
 
-    const should_replace_best_update = if (store.best_valid_update) |*best_valid_update|
-        isBetterUpdate(update, best_valid_update.toGeneric())
-    else
-        true;
-    if (should_replace_best_update) {
-        store.best_valid_update = primitives.LightClientUpdate.StoredGenericUpdate.fromGeneric(update) catch null;
+    if (hasFinalityUpdate(update) or hasSyncUpdate(update)) {
+        const should_replace_best_update = if (store.best_valid_update) |*best_valid_update| blk: {
+            const best_generic = best_valid_update.toGeneric();
+            break :blk isBetterUpdate(update, &best_generic);
+        } else true;
+        if (should_replace_best_update) {
+            store.best_valid_update = primitives.LightClientUpdate.StoredGenericUpdate.fromGeneric(update.*) catch null;
+        }
     }
 
     store.current_max_active_participants = @max(
@@ -318,14 +493,14 @@ pub fn applyUpdate(
         active_participants,
     );
 
-    if (isOptimisticParticipationSufficient(store.*, active_participants) and
+    if (isOptimisticParticipationSufficient(store, active_participants) and
         update.attested_header.beacon.slot > store.optimistic_header.beacon.slot)
     {
         store.optimistic_header = update.attested_header;
     }
 
     const update_attested_period = primitives.consensus.calcSyncPeriod(update.attested_header.beacon.slot);
-    const update_finalized_slot = if (update.finalized_header) |finalized_header|
+    const update_finalized_slot = if (update.finalized_header) |*finalized_header|
         finalized_header.beacon.slot
     else
         0;
@@ -344,7 +519,7 @@ pub fn applyUpdate(
         return null;
     }
 
-    const checkpoint = applyUpdateNoQuorumCheck(store, update);
+    const checkpoint = applyUpdateNoQuorumCheck(store, update, true);
     store.best_valid_update = null;
     return checkpoint;
 }
@@ -357,7 +532,7 @@ pub fn applyUpdate(
 /// optimistic head. Until the store has observed a supermajority update, this
 /// requires the update itself to carry a supermajority.
 pub fn isOptimisticParticipationSufficient(
-    store: primitives.LightClientUpdate.LightClientStore,
+    store: *const primitives.LightClientUpdate.LightClientStore,
     active_participants: u64,
 ) bool {
     const observed_max = @max(
@@ -374,7 +549,7 @@ fn hasSupermajority(active_participants: u64) bool {
     return active_participants * 3 >= primitives.ConsensusSpec.SYNC_COMMITTEE_SIZE * 2;
 }
 
-pub fn safetyThreshold(store: primitives.LightClientUpdate.LightClientStore) u64 {
+pub fn safetyThreshold(store: *const primitives.LightClientUpdate.LightClientStore) u64 {
     return @max(
         store.current_max_active_participants,
         store.previous_max_active_participants,
@@ -382,11 +557,11 @@ pub fn safetyThreshold(store: primitives.LightClientUpdate.LightClientStore) u64
 }
 
 pub fn isBetterUpdate(
-    new_update: primitives.LightClientUpdate.GenericUpdate,
-    old_update: primitives.LightClientUpdate.GenericUpdate,
+    new_update: *const primitives.LightClientUpdate.GenericUpdate,
+    old_update: *const primitives.LightClientUpdate.GenericUpdate,
 ) bool {
-    const new_active_participants = participantCount(new_update.sync_committee_bits);
-    const old_active_participants = participantCount(old_update.sync_committee_bits);
+    const new_active_participants = participantCount(&new_update.sync_committee_bits);
+    const old_active_participants = participantCount(&old_update.sync_committee_bits);
     const new_has_supermajority = new_active_participants * 3 >= primitives.ConsensusSpec.SYNC_COMMITTEE_SIZE * 2;
     const old_has_supermajority = old_active_participants * 3 >= primitives.ConsensusSpec.SYNC_COMMITTEE_SIZE * 2;
     if (new_has_supermajority != old_has_supermajority) {
@@ -445,18 +620,23 @@ pub fn processLightClientStoreForceUpdate(
     }
 
     if (store.best_valid_update) |*best_valid_update| {
-        if (!hasSupermajority(participantCount(best_valid_update.sync_committee_bits))) return null;
+        if (!hasSupermajority(participantCount(&best_valid_update.sync_committee_bits))) return null;
 
-        const best_finalized_slot = if (best_valid_update.finalized_header) |finalized_header|
+        const best_finalized_slot = if (best_valid_update.finalized_header) |*finalized_header|
             finalized_header.beacon.slot
         else
             0;
+
+        const before_generic = best_valid_update.toGeneric();
+        const has_verified_finality = best_finalized_slot > store.finalized_header.beacon.slot and
+            hasFinalityUpdate(&before_generic);
 
         if (best_finalized_slot <= store.finalized_header.beacon.slot) {
             best_valid_update.finalized_header = best_valid_update.attested_header;
         }
 
-        const checkpoint = applyUpdateNoQuorumCheck(store, best_valid_update.toGeneric());
+        const generic = best_valid_update.toGeneric();
+        const checkpoint = applyUpdateNoQuorumCheck(store, &generic, has_verified_finality);
         store.best_valid_update = null;
         return checkpoint;
     }
@@ -466,10 +646,11 @@ pub fn processLightClientStoreForceUpdate(
 
 fn applyUpdateNoQuorumCheck(
     store: *primitives.LightClientUpdate.LightClientStore,
-    update: primitives.LightClientUpdate.GenericUpdate,
+    update: *const primitives.LightClientUpdate.GenericUpdate,
+    verified_finality: bool,
 ) ?[32]u8 {
     const store_period = primitives.consensus.calcSyncPeriod(store.finalized_header.beacon.slot);
-    const update_finalized_slot = if (update.finalized_header) |finalized_header|
+    const update_finalized_slot = if (update.finalized_header) |*finalized_header|
         finalized_header.beacon.slot
     else
         0;
@@ -499,13 +680,17 @@ fn applyUpdateNoQuorumCheck(
 
     if (update.finalized_header) |finalized_header| {
         if (finalized_header.beacon.slot > store.finalized_header.beacon.slot) {
+            const prev_epoch = store.finalized_header.beacon.slot / primitives.ConsensusSpec.SLOTS_PER_EPOCH;
+            const next_epoch = finalized_header.beacon.slot / primitives.ConsensusSpec.SLOTS_PER_EPOCH;
             store.finalized_header = finalized_header;
 
             if (store.finalized_header.beacon.slot > store.optimistic_header.beacon.slot) {
                 store.optimistic_header = store.finalized_header;
             }
 
-            if (store.finalized_header.beacon.slot % primitives.ConsensusSpec.SLOTS_PER_EPOCH == 0) {
+            if (verified_finality and
+                (next_epoch > prev_epoch or store.finalized_header.beacon.slot % primitives.ConsensusSpec.SLOTS_PER_EPOCH == 0))
+            {
                 return beaconHeaderRoot(store.finalized_header.beacon);
             }
         }
@@ -514,44 +699,111 @@ fn applyUpdateNoQuorumCheck(
     return null;
 }
 
-fn participantCount(sync_committee_bits: [64]u8) u64 {
-    var count: u64 = 0;
-    for (sync_committee_bits) |byte| {
-        count += @as(u64, @intCast(@popCount(byte)));
-    }
-    return count;
+fn participantCount(sync_committee_bits: *const [64]u8) u64 {
+    const words: @Vector(8, u64) = @bitCast(sync_committee_bits.*);
+    const counts: @Vector(8, u64) = @intCast(@popCount(words));
+    return @reduce(.Add, counts);
 }
 
-fn hasSyncUpdate(update: primitives.LightClientUpdate.GenericUpdate) bool {
+fn hasSyncUpdate(update: *const primitives.LightClientUpdate.GenericUpdate) bool {
     return update.next_sync_committee_pubkeys != null and
         update.next_sync_committee_aggregate_pubkey != null and
         update.next_sync_committee_branch != null;
 }
 
-fn hasFinalityUpdate(update: primitives.LightClientUpdate.GenericUpdate) bool {
+fn hasFinalityUpdate(update: *const primitives.LightClientUpdate.GenericUpdate) bool {
     const branch = update.finality_branch orelse return false;
     return update.finalized_header != null and !std.mem.allEqual(u8, std.mem.sliceAsBytes(branch), 0);
 }
 
-fn syncCommitteeRoot(
-    committee_pubkeys: [512][48]u8,
-    committee_aggregate_pubkey: [48]u8,
-    allocator: std.mem.Allocator,
-) ![32]u8 {
-    const sync_committee = primitives.SyncCommittee.SyncCommittee{
-        .pubkeys = committee_pubkeys,
-        .aggregate_pubkey = committee_aggregate_pubkey,
-    };
-    return sync_committee.hashTreeRoot(allocator);
+fn isZeroBeaconHeader(beacon: *const primitives.LightClientHeader.LightClientHeader.BeaconBlockHeader) bool {
+    return beacon.slot == 0 and
+        beacon.proposer_index == 0 and
+        std.mem.allEqual(u8, &beacon.parent_root, 0) and
+        std.mem.allEqual(u8, &beacon.state_root, 0) and
+        std.mem.allEqual(u8, &beacon.body_root, 0);
 }
 
-fn isHeaderExecutionPayloadProofValid(
-    header: primitives.LightClientHeader.LightClientHeader,
+fn isZeroExecutionHeader(execution: *const primitives.LightClientHeader.LightClientHeader.ExecutionPayloadHeaderFields) bool {
+    return std.mem.allEqual(u8, &execution.parent_hash, 0) and
+        std.mem.allEqual(u8, &execution.fee_recipient, 0) and
+        std.mem.allEqual(u8, &execution.state_root, 0) and
+        std.mem.allEqual(u8, &execution.receipts_root, 0) and
+        std.mem.allEqual(u8, &execution.logs_bloom, 0) and
+        std.mem.allEqual(u8, &execution.prev_randao, 0) and
+        execution.block_number == 0 and
+        execution.gas_limit == 0 and
+        execution.gas_used == 0 and
+        execution.timestamp == 0 and
+        execution.extra_data_len == 0 and
+        std.mem.allEqual(u8, &execution.extra_data, 0) and
+        execution.base_fee_per_gas == 0 and
+        std.mem.allEqual(u8, &execution.block_hash, 0) and
+        std.mem.allEqual(u8, &execution.transactions_root, 0) and
+        std.mem.allEqual(u8, &execution.withdrawals_root, 0) and
+        execution.blob_gas_used == 0 and
+        execution.excess_blob_gas == 0;
+}
+
+fn isZeroLightClientHeader(header: *const primitives.LightClientHeader.LightClientHeader) bool {
+    return isZeroBeaconHeader(&header.beacon) and
+        isZeroExecutionHeader(&header.execution) and
+        std.mem.allEqual(u8, std.mem.asBytes(&header.execution_branch), 0);
+}
+
+fn blsPubkeyRoot(pubkey: *const [48]u8) [32]u8 {
+    var chunk0: [32]u8 = undefined;
+    @memcpy(&chunk0, pubkey[0..32]);
+    var chunk1: [32]u8 = ZERO_CHUNK;
+    @memcpy(chunk1[0..16], pubkey[32..48]);
+    return primitives.Ssz.merkle.hashPair(chunk0, chunk1);
+}
+
+fn merkleizeFixedChunks(comptime N: usize, chunks: *const [N][32]u8) [32]u8 {
+    comptime std.debug.assert(N > 0 and (N & (N - 1)) == 0);
+    var layer: [N][32]u8 = chunks.*;
+    var len: usize = N;
+    while (len > 1) {
+        const next_len = len / 2;
+        for (0..next_len) |i| {
+            layer[i] = primitives.Ssz.merkle.hashPair(layer[i * 2], layer[i * 2 + 1]);
+        }
+        len = next_len;
+    }
+    return layer[0];
+}
+
+fn syncCommitteeRoot(
+    committee_pubkeys: *const [512][48]u8,
+    committee_aggregate_pubkey: *const [48]u8,
+) [32]u8 {
+    var pubkey_roots: [512][32]u8 = undefined;
+    for (committee_pubkeys, 0..) |*pubkey, i| {
+        pubkey_roots[i] = blsPubkeyRoot(pubkey);
+    }
+    const pubkeys_root = merkleizeFixedChunks(512, &pubkey_roots);
+    const agg_root = blsPubkeyRoot(committee_aggregate_pubkey);
+    return primitives.Ssz.merkle.hashPair(pubkeys_root, agg_root);
+}
+
+pub fn expectedHeaderFork(
+    slot: u64,
     fork_config: primitives.ForkConfig.ForkConfig,
-    allocator: std.mem.Allocator,
+) ?primitives.LightClientHeader.Fork {
+    const epoch = slot / primitives.ConsensusSpec.SLOTS_PER_EPOCH;
+    if (epoch >= fork_config.electra.epoch) return .electra;
+    if (epoch >= fork_config.deneb.epoch) return .deneb;
+    if (epoch >= fork_config.capella.epoch) return .capella;
+    if (epoch >= fork_config.bellatrix.epoch) return .bellatrix;
+    return null;
+}
+
+pub fn isHeaderExecutionPayloadProofValid(
+    header: *const primitives.LightClientHeader.LightClientHeader,
+    fork_config: primitives.ForkConfig.ForkConfig,
 ) !bool {
-    _ = fork_config;
-    const execution_root = try executionPayloadHeaderFieldsRoot(header.execution, allocator);
+    const expected_fork = expectedHeaderFork(header.beacon.slot, fork_config) orelse return false;
+    const execution_root = try executionPayloadHeaderFieldsRoot(&header.execution, expected_fork);
     return primitives.consensus.isExecutionPayloadProofValid(
         header.beacon.body_root,
         execution_root,
@@ -559,11 +811,11 @@ fn isHeaderExecutionPayloadProofValid(
     );
 }
 
-fn executionPayloadHeaderFieldsRoot(
-    execution: primitives.LightClientHeader.LightClientHeader.ExecutionPayloadHeaderFields,
-    allocator: std.mem.Allocator,
+pub fn executionPayloadHeaderFieldsRoot(
+    execution: *const primitives.LightClientHeader.LightClientHeader.ExecutionPayloadHeaderFields,
+    fork: primitives.LightClientHeader.Fork,
 ) ![32]u8 {
-    var field_roots: [17][32]u8 = undefined;
+    var field_roots: [32][32]u8 = [_][32]u8{ZERO_CHUNK} ** 32;
     var field_count: usize = 0;
 
     field_roots[field_count] = execution.parent_hash;
@@ -574,7 +826,8 @@ fn executionPayloadHeaderFieldsRoot(
     field_count += 1;
     field_roots[field_count] = execution.receipts_root;
     field_count += 1;
-    field_roots[field_count] = try primitives.Ssz.merkle.hashTreeRoot(allocator, execution.logs_bloom[0..]);
+    const bloom_chunks: *const [8][32]u8 = @ptrCast(&execution.logs_bloom);
+    field_roots[field_count] = merkleizeFixedChunks(8, bloom_chunks);
     field_count += 1;
     field_roots[field_count] = execution.prev_randao;
     field_count += 1;
@@ -586,7 +839,7 @@ fn executionPayloadHeaderFieldsRoot(
     field_count += 1;
     field_roots[field_count] = primitives.Ssz.merkle.hashTreeRootBasic(u64, execution.timestamp);
     field_count += 1;
-    field_roots[field_count] = try byteListRoot(allocator, execution.extraData());
+    field_roots[field_count] = try byteListRoot(execution.extraData());
     field_count += 1;
     field_roots[field_count] = primitives.Ssz.merkle.hashTreeRootBasic(u256, execution.base_fee_per_gas);
     field_count += 1;
@@ -595,27 +848,29 @@ fn executionPayloadHeaderFieldsRoot(
     field_roots[field_count] = execution.transactions_root;
     field_count += 1;
 
-    if (execution.fork.hasWithdrawalsRoot()) {
+    if (fork.hasWithdrawalsRoot()) {
         field_roots[field_count] = execution.withdrawals_root;
         field_count += 1;
     }
-    if (execution.fork.hasBlobGasFields()) {
+    if (fork.hasBlobGasFields()) {
         field_roots[field_count] = primitives.Ssz.merkle.hashTreeRootBasic(u64, execution.blob_gas_used);
         field_count += 1;
         field_roots[field_count] = primitives.Ssz.merkle.hashTreeRootBasic(u64, execution.excess_blob_gas);
         field_count += 1;
     }
 
-    var container_data: [17 * 32]u8 = undefined;
-    for (field_roots[0..field_count], 0..) |field_root, index| {
-        @memcpy(container_data[(index * 32)..][0..32], field_root[0..]);
+    var len: usize = if (field_count <= 16) 16 else 32;
+    while (len > 1) {
+        const next_len = len / 2;
+        for (0..next_len) |i| {
+            field_roots[i] = primitives.Ssz.merkle.hashPair(field_roots[i * 2], field_roots[i * 2 + 1]);
+        }
+        len = next_len;
     }
-
-    return primitives.Ssz.merkle.hashTreeRoot(allocator, container_data[0 .. field_count * 32]);
+    return field_roots[0];
 }
 
-fn byteListRoot(allocator: std.mem.Allocator, bytes: []const u8) ![32]u8 {
-    _ = allocator;
+fn byteListRoot(bytes: []const u8) ![32]u8 {
     if (bytes.len > 32) return error.ExtraDataTooLong;
 
     var chunk: [32]u8 = [_]u8{0} ** 32;
@@ -901,26 +1156,32 @@ fn testOptimisticUpdate(attested_slot: u64, participants: usize) primitives.Ligh
 test "a single validator cannot advance optimistic_header right after bootstrap" {
     var store = testBootstrappedStore(64);
 
-    _ = applyUpdate(&store, testOptimisticUpdate(65, 1));
+    const upd1 = testOptimisticUpdate(65, 1);
+    _ = applyUpdate(&store, &upd1);
     try std.testing.expectEqual(@as(u64, 64), store.optimistic_header.beacon.slot);
 
     // Repeated minority updates must not ratchet the threshold down to zero.
-    _ = applyUpdate(&store, testOptimisticUpdate(66, 1));
-    _ = applyUpdate(&store, testOptimisticUpdate(67, 341));
+    const upd2 = testOptimisticUpdate(66, 1);
+    const upd3 = testOptimisticUpdate(67, 341);
+    _ = applyUpdate(&store, &upd2);
+    _ = applyUpdate(&store, &upd3);
     try std.testing.expectEqual(@as(u64, 64), store.optimistic_header.beacon.slot);
 }
 
 test "a supermajority advances optimistic_header after bootstrap, then the spec threshold applies" {
     var store = testBootstrappedStore(64);
 
-    _ = applyUpdate(&store, testOptimisticUpdate(65, 342));
+    const upd1 = testOptimisticUpdate(65, 342);
+    _ = applyUpdate(&store, &upd1);
     try std.testing.expectEqual(@as(u64, 65), store.optimistic_header.beacon.slot);
 
     // Once a supermajority has been observed, the spec safety threshold
     // (max participants / 2) governs: 171 is not enough, 172 is.
-    _ = applyUpdate(&store, testOptimisticUpdate(66, 171));
+    const upd2 = testOptimisticUpdate(66, 171);
+    _ = applyUpdate(&store, &upd2);
     try std.testing.expectEqual(@as(u64, 65), store.optimistic_header.beacon.slot);
-    _ = applyUpdate(&store, testOptimisticUpdate(67, 172));
+    const upd3 = testOptimisticUpdate(67, 172);
+    _ = applyUpdate(&store, &upd3);
     try std.testing.expectEqual(@as(u64, 67), store.optimistic_header.beacon.slot);
 }
 
@@ -940,10 +1201,10 @@ test "a zero finality branch ranks like an absent branch" {
     candidate.finalized_header = testLightClientHeader(0, 0);
     var branch = [_][32]u8{ZERO_CHUNK} ** 6;
     candidate.finality_branch = &branch;
-    try std.testing.expect(!isBetterUpdate(candidate, optimistic));
-    try std.testing.expect(!isBetterUpdate(optimistic, candidate));
+    try std.testing.expect(!isBetterUpdate(&candidate, &optimistic));
+    try std.testing.expect(!isBetterUpdate(&optimistic, &candidate));
 
     branch[5][31] = 1;
-    try std.testing.expect(isBetterUpdate(candidate, optimistic));
-    try std.testing.expect(!isBetterUpdate(optimistic, candidate));
+    try std.testing.expect(isBetterUpdate(&candidate, &optimistic));
+    try std.testing.expect(!isBetterUpdate(&optimistic, &candidate));
 }

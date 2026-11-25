@@ -185,6 +185,17 @@ test "property: mpt_proof order independence and full multi-key verification" {
 
 var shared_kzg_verifier: blob_kzg.Verifier = .{};
 
+/// Derive an offset across the entire 131,072-byte blob from up to 4 bytes of
+/// fuzz input so mutations reach every field element rather than only `0..255`.
+fn blobMutationOffset(bytes: []const u8, blob_len: usize) usize {
+    var raw: u32 = 0;
+    const take = @min(bytes.len, 4);
+    for (bytes[0..take]) |b| {
+        raw = (raw << 8) | b;
+    }
+    return @as(usize, raw) % blob_len;
+}
+
 fn fuzzBlobKzgVerifier(_: void, input: []const u8) anyerror!void {
     const allocator = std.testing.allocator;
     const sidecar = try allocator.create(transaction_encoding.BlobSidecar);
@@ -205,7 +216,7 @@ fn fuzzBlobKzgVerifier(_: void, input: []const u8) anyerror!void {
                 const target = payload[0] % 3;
                 const delta = if (payload[1] == 0) @as(u8, 1) else payload[1];
                 if (target == 0) {
-                    const pos = @as(usize, payload[2]) % sidecar.blob.len;
+                    const pos = blobMutationOffset(payload[2..], sidecar.blob.len);
                     sidecar.blob[pos] ^= delta;
                 } else if (target == 1) {
                     sidecar.commitment[payload[2] % 48] ^= delta;
@@ -242,12 +253,14 @@ fn fuzzBlobKzgVerifier(_: void, input: []const u8) anyerror!void {
                 const target = payload[0] % 3;
                 const delta = if (payload[1] == 0) @as(u8, 1) else payload[1];
                 if (target == 0) {
-                    sidecar.blob[@as(usize, payload[2]) % sidecar.blob.len] ^= delta;
+                    const pos = blobMutationOffset(payload[2..], sidecar.blob.len);
+                    sidecar.blob[pos] ^= delta;
                 } else if (target == 1) {
                     sidecar.commitment[payload[2] % 48] ^= delta;
                 } else {
                     const cell_idx = payload[2] % transaction_encoding.CELLS_PER_EXT_BLOB;
-                    sidecar.proofs.cells[cell_idx][payload[1] % 48] ^= delta;
+                    const proof_byte_idx: usize = (if (payload.len >= 4) payload[3] else 0) % 48;
+                    sidecar.proofs.cells[cell_idx][proof_byte_idx] ^= delta;
                 }
                 try std.testing.expectError(error.InvalidBlobProof, shared_kzg_verifier.verify(allocator, sidecar[0..1]));
             } else {
@@ -262,12 +275,14 @@ test "fuzz: blob_kzg.Verifier v0 blob and v1 PeerDAS cell proof verification on 
     try std.testing.fuzz({}, fuzzBlobKzgVerifier, .{ .corpus = &.{
         "\x00",
         "\x00\x00\x01\x1f",
+        "\x00\x00\x01\x00\x01\xff\xff",
         "\x00\x01\x01\x00",
         "\x00\x02\x01\x00",
         "\x01" ++ "\xff" ** 100,
         "\x02",
         "\x02\x00\x01\x1f",
-        "\x02\x02\x01\x05",
+        "\x02\x00\x01\x00\x01\x00\x42",
+        "\x02\x02\x01\x05\x2f",
     } });
 }
 

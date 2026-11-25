@@ -378,7 +378,7 @@ pub fn main() !void {
     var gpa = std.heap.DebugAllocator(.{
         .stack_trace_frames = 0,
         .enable_memory_limit = true,
-        .thread_safe = false,
+        .thread_safe = true,
     }){};
     defer _ = gpa.deinit();
     const allocator = gpa.allocator();
@@ -636,7 +636,7 @@ fn runLegacyInvalidIntrinsicGasFixtureTask(parent_allocator: std.mem.Allocator, 
         tx.tx,
         try blockContextFromFixture(fixture, .CANCUN),
     );
-    try expectTxError(zevm.tx_processor.TxError.IntrinsicGasExceedsLimit, result);
+    try expectTxError(allocator, zevm.tx_processor.TxError.IntrinsicGasExceedsLimit, result);
 
     const expect_items = try field(fixture, "expect");
     const expected = try field(expect_items.array.items[0], "result");
@@ -1880,21 +1880,38 @@ fn checkPendingTransactions(entries: std.json.Value, sender: ?primitives.Address
 }
 
 fn jsonStructureMatches(expected: std.json.Value, actual: std.json.Value) bool {
-    if (expected != .object) return @as(std.meta.Tag(std.json.Value), expected) == @as(std.meta.Tag(std.json.Value), actual);
-    if (actual != .object) return false;
-
-    var expected_it = expected.object.iterator();
-    while (expected_it.next()) |entry| {
-        const actual_value = actual.object.get(entry.key_ptr.*) orelse return false;
-        if (@as(std.meta.Tag(std.json.Value), entry.value_ptr.*) != @as(std.meta.Tag(std.json.Value), actual_value)) return false;
-        if ((entry.value_ptr.* == .object or entry.value_ptr.* == .array) and !jsonStructureMatches(entry.value_ptr.*, actual_value)) return false;
+    if (@as(std.meta.Tag(std.json.Value), expected) != @as(std.meta.Tag(std.json.Value), actual)) return false;
+    switch (expected) {
+        .object => |exp_obj| {
+            const act_obj = actual.object;
+            var expected_it = exp_obj.iterator();
+            while (expected_it.next()) |entry| {
+                const actual_value = act_obj.get(entry.key_ptr.*) orelse return false;
+                if (!jsonStructureMatches(entry.value_ptr.*, actual_value)) return false;
+            }
+            var actual_it = act_obj.iterator();
+            while (actual_it.next()) |entry| {
+                if (exp_obj.get(entry.key_ptr.*) == null) return false;
+            }
+            return true;
+        },
+        .array => |exp_arr| {
+            const act_arr = actual.array;
+            if (exp_arr.items.len == 0) return true;
+            if (act_arr.items.len == 0) return false;
+            if (exp_arr.items.len == act_arr.items.len) {
+                for (exp_arr.items, act_arr.items) |exp_item, act_item| {
+                    if (!jsonStructureMatches(exp_item, act_item)) return false;
+                }
+                return true;
+            }
+            for (act_arr.items) |act_item| {
+                if (!jsonStructureMatches(exp_arr.items[0], act_item)) return false;
+            }
+            return true;
+        },
+        else => return true,
     }
-
-    var actual_it = actual.object.iterator();
-    while (actual_it.next()) |entry| {
-        if (expected.object.get(entry.key_ptr.*) == null) return false;
-    }
-    return true;
 }
 
 fn jsonValuesEqual(expected: std.json.Value, actual: std.json.Value, ignore_error_message: bool) bool {
@@ -2554,10 +2571,10 @@ fn encodeRlpListFromEncoded(allocator: std.mem.Allocator, encoded_items: []const
     return try result.toOwnedSlice(allocator);
 }
 
-fn expectTxError(expected: zevm.tx_processor.TxError, actual: zevm.tx_processor.TxError!primitives.Receipt.Receipt) !void {
+fn expectTxError(allocator: std.mem.Allocator, expected: zevm.tx_processor.TxError, actual: zevm.tx_processor.TxError!primitives.Receipt.Receipt) !void {
     if (actual) |receipt| {
         var owned_receipt = receipt;
-        owned_receipt.deinit(std.heap.page_allocator);
+        owned_receipt.deinit(allocator);
         return VerifyError.UnexpectedTransactionResult;
     } else |err| {
         if (err != expected) return VerifyError.UnexpectedTransactionResult;

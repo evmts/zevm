@@ -109,6 +109,7 @@ _
 .fuzz-logs/
 zig-out/
 zig-cache/
+zig-pkg/
 /bin/
 /wasm/
 

@@ -94,6 +94,9 @@ pub fn readStorage(
     defer proof.deinit(allocator);
 
     const account = try verifyAccountProof(allocator, state_root, address, &proof);
+    if (std.mem.eql(u8, &account.storage_root, &primitives.AccountState.EMPTY_TRIE_ROOT)) {
+        return 0;
+    }
     const storage_proof = findStorageProof(&proof, slot) orelse return error.MalformedProof;
 
     const value_rlp = try storageValueRlp(allocator, storage_proof.value);
@@ -126,6 +129,9 @@ pub fn readCode(
     defer proof.deinit(allocator);
 
     const account = try verifyAccountProof(allocator, state_root, address, &proof);
+    if (std.mem.eql(u8, &account.code_hash, &primitives.AccountState.EMPTY_CODE_HASH)) {
+        return try allocator.alloc(u8, 0);
+    }
     const code = try fetchCode(allocator, source, address, block_tag);
     errdefer allocator.free(code);
 
@@ -159,6 +165,7 @@ fn fetchCode(
     address: primitives.Address,
     block_tag: []const u8,
 ) ![]u8 {
+    if (!isValidBlockTag(block_tag)) return error.InvalidBlockTag;
     const address_hex = addressHex(address);
     const params_json = try std.fmt.allocPrint(allocator, "[\"{s}\",\"{s}\"]", .{ address_hex[0..], block_tag });
     defer allocator.free(params_json);
@@ -166,7 +173,9 @@ fn fetchCode(
     const result_json = resolveJsonRpc(allocator, source, "eth_getCode", params_json) catch |err| return classifyResolveError(err);
     defer allocator.free(result_json);
 
-    const parsed = std.json.parseFromSlice(std.json.Value, allocator, result_json, .{}) catch |err| return classifyParseError(err);
+    const parsed = std.json.parseFromSlice(std.json.Value, allocator, result_json, .{
+        .allocate = .alloc_if_needed,
+    }) catch |err| return classifyParseError(err);
     defer parsed.deinit();
 
     const code_hex = switch (parsed.value) {
@@ -234,6 +243,7 @@ pub fn resolveViaHttp(
     defer client.deinit();
 
     const uri = try std.Uri.parse(request.url);
+    const started = try std.time.Timer.start();
     var http_request = client.request(.POST, uri, .{
         .redirect_behavior = .unhandled,
         .keep_alive = false,
@@ -248,13 +258,13 @@ pub fn resolveViaHttp(
         return err;
     };
     defer {
-        http_request.connection.?.closing = true;
+        if (http_request.connection) |conn| conn.closing = true;
         http_request.deinit();
     }
 
+    const connection = http_request.connection orelse return error.ConnectionResetByPeer;
     var deadline: beacon_api.UpstreamDeadline = undefined;
-    const connection = http_request.connection.?;
-    try deadline.start(connection);
+    try deadline.startWithTimer(connection, started);
     defer deadline.stop();
     const response_body = receiveProofResponse(allocator, &http_request, request_body) catch |err| {
         try deadline.check(connection);
@@ -281,7 +291,7 @@ fn receiveProofResponse(allocator: std.mem.Allocator, http_request: *std.http.Cl
     };
     defer if (response.head.content_encoding != .identity) allocator.free(decompress_buffer);
 
-    var transfer_buffer: [64]u8 = undefined;
+    var transfer_buffer: [8192]u8 = undefined;
     var decompress: std.http.Decompress = undefined;
     const reader = response.readerDecompressing(&transfer_buffer, &decompress, decompress_buffer);
 
@@ -322,7 +332,7 @@ fn readLimitedProofBody(
 /// `"error": null` is treated as absent, as some servers emit it on success.
 pub fn extractJsonRpcResult(allocator: std.mem.Allocator, response_body: []const u8) ![]u8 {
     const parsed = std.json.parseFromSlice(std.json.Value, allocator, response_body, .{
-        .allocate = .alloc_always,
+        .allocate = .alloc_if_needed,
     }) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return error.InvalidUpstreamRpcResponse,
@@ -344,23 +354,35 @@ fn proofVerificationError(err: anyerror) error{ OutOfMemory, ProofVerifyFailed }
     return if (err == error.OutOfMemory) error.OutOfMemory else error.ProofVerifyFailed;
 }
 
+const ZERO_HASH: [32]u8 = [_]u8{0} ** 32;
+
+fn isEmptyOrAbsentAccount(proof: *const AccountProof) bool {
+    const empty_code = std.mem.eql(u8, &proof.code_hash, &ZERO_HASH) or
+        std.mem.eql(u8, &proof.code_hash, &primitives.AccountState.EMPTY_CODE_HASH);
+    const empty_storage = std.mem.eql(u8, &proof.storage_root, &ZERO_HASH) or
+        std.mem.eql(u8, &proof.storage_root, &primitives.AccountState.EMPTY_TRIE_ROOT);
+    return proof.nonce == 0 and proof.balance == 0 and empty_code and empty_storage;
+}
+
 fn verifyAccountProof(
     allocator: std.mem.Allocator,
     state_root: [32]u8,
     address: primitives.Address,
     proof: *const AccountProof,
 ) !primitives.AccountState.AccountState {
+    if (isEmptyOrAbsentAccount(proof)) {
+        const absent = primitives.Proof.verifyAccountProof(allocator, &state_root, &address.bytes, "", proof.account_proof) catch |err| return proofVerificationError(err);
+        if (absent) {
+            return primitives.AccountState.AccountState.createEmpty();
+        }
+    }
+
     const account = primitives.AccountState.AccountState.from(.{
         .nonce = proof.nonce,
         .balance = proof.balance,
         .storage_root = proof.storage_root,
         .code_hash = proof.code_hash,
     });
-
-    if (account.isTotallyEmpty()) {
-        const absent = primitives.Proof.verifyAccountProof(allocator, &state_root, &address.bytes, "", proof.account_proof) catch |err| return proofVerificationError(err);
-        if (absent) return account;
-    }
 
     const account_rlp = try account.rlpEncode(allocator);
     defer allocator.free(account_rlp);
@@ -371,7 +393,7 @@ fn verifyAccountProof(
 
 fn parseAccountProof(allocator: std.mem.Allocator, result_json: []const u8) !AccountProof {
     const parsed = try std.json.parseFromSlice(std.json.Value, allocator, result_json, .{
-        .allocate = .alloc_always,
+        .allocate = .alloc_if_needed,
     });
     defer parsed.deinit();
 
@@ -492,12 +514,28 @@ fn storageValueRlp(allocator: std.mem.Allocator, value: u256) !?[]u8 {
     return try primitives.Rlp.encodeBytes(allocator, bytes[first_non_zero..]);
 }
 
+pub fn isValidBlockTag(block_tag: []const u8) bool {
+    if (std.mem.eql(u8, block_tag, "latest") or
+        std.mem.eql(u8, block_tag, "safe") or
+        std.mem.eql(u8, block_tag, "finalized") or
+        std.mem.eql(u8, block_tag, "earliest"))
+    {
+        return true;
+    }
+    if (block_tag.len < 3 or !hasHexPrefix(block_tag)) return false;
+    for (block_tag[2..]) |c| {
+        if (!std.ascii.isHex(c)) return false;
+    }
+    return true;
+}
+
 fn accountProofParams(
     allocator: std.mem.Allocator,
     address: primitives.Address,
     storage_slot: ?u256,
     block_tag: []const u8,
 ) ![]u8 {
+    if (!isValidBlockTag(block_tag)) return error.InvalidBlockTag;
     const address_hex = addressHex(address);
     if (storage_slot) |slot| {
         var slot_buf: [66]u8 = undefined;
@@ -789,4 +827,104 @@ test "readLimitedProofBody maps ReadFailed without a body error to InvalidCompre
     try std.testing.expectError(error.ReadFailed, readLimitedProofBody(allocator, &failing_reader, 4));
     try std.testing.expectEqual(error.InvalidCompressedResponse, resolveProofBodyReadError(null));
     try std.testing.expectEqual(error.HttpChunkTruncated, resolveProofBodyReadError(error.HttpChunkTruncated));
+}
+
+fn zeroHashAbsentAccountResolver(
+    context: ?*anyopaque,
+    allocator: std.mem.Allocator,
+    request: RpcRequest,
+) ![]u8 {
+    _ = context;
+    _ = request.params_json;
+    // readCode must short-circuit on EMPTY_CODE_HASH and never call eth_getCode.
+    if (std.mem.eql(u8, request.method, "eth_getCode")) {
+        return error.UnexpectedEthGetCodeCall;
+    }
+    return allocator.dupe(
+        u8,
+        "{\"nonce\":\"0x0\",\"balance\":\"0x0\",\"codeHash\":\"0x0000000000000000000000000000000000000000000000000000000000000000\",\"storageHash\":\"0x0000000000000000000000000000000000000000000000000000000000000000\",\"accountProof\":[],\"storageProof\":[]}",
+    );
+}
+
+test "Geth/Reth 0x00..00 absent account proof verifies exclusion, normalizes hashes, and short-circuits code/storage" {
+    const allocator = std.testing.allocator;
+    const present = primitives.Address{ .bytes = [_]u8{0x11} ** 20 };
+    const absent = primitives.Address{ .bytes = [_]u8{0x22} ** 20 };
+
+    // 1. Divergent-leaf exclusion proof with 0x00..00 codeHash and storageHash.
+    const path = [_]u8{0x20} ++ primitives.Hash.keccak256(&present.bytes);
+    const value = try primitives.AccountState.AccountState.from(.{ .balance = 1 }).rlpEncode(allocator);
+    defer allocator.free(value);
+    const leaf = try primitives.Rlp.encode(allocator, [_][]const u8{ &path, value });
+    defer allocator.free(leaf);
+    const root = primitives.Hash.keccak256(leaf);
+    var nodes = [_][]const u8{leaf};
+    const zero_proof = AccountProof{
+        .nonce = 0,
+        .balance = 0,
+        .storage_root = ZERO_HASH,
+        .code_hash = ZERO_HASH,
+        .account_proof = &nodes,
+        .storage_proofs = &.{},
+    };
+
+    const normalized = try verifyAccountProof(allocator, root, absent, &zero_proof);
+    try std.testing.expectEqual(@as(u64, 0), normalized.nonce);
+    try std.testing.expectEqual(@as(u256, 0), normalized.balance);
+    try std.testing.expectEqualSlices(u8, &primitives.AccountState.EMPTY_CODE_HASH, &normalized.code_hash);
+    try std.testing.expectEqualSlices(u8, &primitives.AccountState.EMPTY_TRIE_ROOT, &normalized.storage_root);
+
+    // Must still fail for the actually present account.
+    try std.testing.expectError(error.ProofVerifyFailed, verifyAccountProof(allocator, root, present, &zero_proof));
+
+    // 2. End-to-end via ProofSource: readBalance, readCode (no eth_getCode call!), readStorage (returns 0).
+    const source = ProofSource{
+        .url = "fixture://geth-absent",
+        .resolver = .{ .context = null, .resolve = &zeroHashAbsentAccountResolver },
+    };
+    try std.testing.expectEqual(
+        @as(u256, 0),
+        try readBalance(allocator, source, primitives.AccountState.EMPTY_TRIE_ROOT, absent, "latest"),
+    );
+    const code = try readCode(allocator, source, primitives.AccountState.EMPTY_TRIE_ROOT, absent, "finalized");
+    defer allocator.free(code);
+    try std.testing.expectEqual(@as(usize, 0), code.len);
+    try std.testing.expectEqual(
+        @as(u256, 0),
+        try readStorage(allocator, source, primitives.AccountState.EMPTY_TRIE_ROOT, absent, 42, "0x1"),
+    );
+}
+
+test "block_tag validation rejects JSON injection and invalid tags" {
+    const allocator = std.testing.allocator;
+    const address = primitives.Address{ .bytes = [_]u8{0x42} ** 20 };
+    const source = ProofSource{
+        .url = "fixture://empty-account-proof",
+        .resolver = .{ .context = null, .resolve = &emptyAccountResolver },
+    };
+
+    for ([_][]const u8{ "latest", "safe", "finalized", "earliest", "0x0", "0x1", "0xdeadBEEF" }) |valid| {
+        try std.testing.expect(isValidBlockTag(valid));
+    }
+
+    for ([_][]const u8{
+        "",
+        "0x",
+        "0xzz",
+        "pending",
+        "latest\",\"extra\":\"injected",
+        "0x1\\n",
+        "\"latest\"",
+        "12345",
+    }) |bad| {
+        try std.testing.expect(!isValidBlockTag(bad));
+        try std.testing.expectError(
+            error.InvalidBlockTag,
+            readBalance(allocator, source, primitives.AccountState.EMPTY_TRIE_ROOT, address, bad),
+        );
+        try std.testing.expectError(
+            error.InvalidBlockTag,
+            readCode(allocator, source, primitives.AccountState.EMPTY_TRIE_ROOT, address, bad),
+        );
+    }
 }

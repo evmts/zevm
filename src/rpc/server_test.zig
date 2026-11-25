@@ -5,6 +5,7 @@ const dispatcher = @import("dispatcher.zig");
 const dispatch_wiring = @import("dispatch_wiring.zig");
 const runtime_mod = @import("../node/runtime.zig");
 const server = @import("server.zig");
+const telemetry = @import("../telemetry.zig");
 
 const SSTORE_THEN_RETURN_42 = [_]u8{ 0x60, 0x01, 0x60, 0x00, 0x55, 0x60, 0x2a, 0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xf3 };
 const EXPECTED_32_BYTE_42 = "0x000000000000000000000000000000000000000000000000000000000000002a";
@@ -1394,4 +1395,142 @@ test "Host header validation rejects DNS rebinding on loopback listener" {
     const bad_raw = try rawExchange(std.testing.allocator, listener.address(), bad_request);
     defer std.testing.allocator.free(bad_raw);
     try std.testing.expect(std.mem.startsWith(u8, bad_raw, "HTTP/1.1 400"));
+}
+
+test "CL+TE smuggling request is rejected with 400 and Connection: close" {
+    const handlers = dispatcher.HandlerRegistry{ .on_method = &successHandler };
+    var listener = try server.TestListener.init(std.testing.allocator, "127.0.0.1", &handlers);
+    defer listener.deinit();
+    try listener.start();
+
+    const raw = try rawExchange(
+        std.testing.allocator,
+        listener.address(),
+        "POST / HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: 4\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+    );
+    defer std.testing.allocator.free(raw);
+    try std.testing.expect(std.mem.startsWith(u8, raw, "HTTP/1.1 400"));
+    try std.testing.expect(std.ascii.indexOfIgnoreCase(raw, "connection: close") != null);
+}
+
+test "Content-Encoding: gzip request is rejected with 415 and Connection: close" {
+    const handlers = dispatcher.HandlerRegistry{ .on_method = &successHandler };
+    var listener = try server.TestListener.init(std.testing.allocator, "127.0.0.1", &handlers);
+    defer listener.deinit();
+    try listener.start();
+
+    const body = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"eth_blockNumber\"}";
+    const request = try std.fmt.allocPrint(
+        std.testing.allocator,
+        "POST / HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Encoding: gzip\r\nContent-Length: {d}\r\n\r\n{s}",
+        .{ body.len, body },
+    );
+    defer std.testing.allocator.free(request);
+
+    const raw = try rawExchange(std.testing.allocator, listener.address(), request);
+    defer std.testing.allocator.free(raw);
+    try std.testing.expect(std.mem.startsWith(u8, raw, "HTTP/1.1 415"));
+    try std.testing.expect(std.ascii.indexOfIgnoreCase(raw, "connection: close") != null);
+}
+
+test "duplicate Host header is rejected with 400 and Connection: close" {
+    const handlers = dispatcher.HandlerRegistry{ .on_method = &successHandler };
+    var listener = try server.TestListener.init(std.testing.allocator, "127.0.0.1", &handlers);
+    defer listener.deinit();
+    try listener.start();
+
+    const body = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"eth_blockNumber\"}";
+    const request = try std.fmt.allocPrint(
+        std.testing.allocator,
+        "POST / HTTP/1.1\r\nHost: 127.0.0.1\r\nHost: evil.example.com\r\nContent-Type: application/json\r\nContent-Length: {d}\r\n\r\n{s}",
+        .{ body.len, body },
+    );
+    defer std.testing.allocator.free(request);
+
+    const raw = try rawExchange(std.testing.allocator, listener.address(), request);
+    defer std.testing.allocator.free(raw);
+    try std.testing.expect(std.mem.startsWith(u8, raw, "HTTP/1.1 400"));
+    try std.testing.expect(std.ascii.indexOfIgnoreCase(raw, "connection: close") != null);
+}
+
+test "Host header rejects non-numeric and out-of-range ports and runs before CORS preflight" {
+    try std.testing.expect(!server.isAllowedHostHeaderForTest("localhost:evil", "127.0.0.1"));
+    try std.testing.expect(!server.isAllowedHostHeaderForTest("localhost:", "127.0.0.1"));
+    try std.testing.expect(!server.isAllowedHostHeaderForTest("localhost:0", "127.0.0.1"));
+    try std.testing.expect(!server.isAllowedHostHeaderForTest("localhost:65536", "127.0.0.1"));
+    try std.testing.expect(!server.isAllowedHostHeaderForTest("[::1]:evil", "127.0.0.1"));
+    try std.testing.expect(!server.isAllowedHostHeaderForTest("[::1]extra", "127.0.0.1"));
+    try std.testing.expect(server.isAllowedHostHeaderForTest("localhost:65535", "127.0.0.1"));
+
+    const handlers = dispatcher.HandlerRegistry{ .on_method = &successHandler };
+    var listener = try server.TestListener.initWithLimits(std.testing.allocator, "127.0.0.1", &handlers, .{
+        .cors_allow_origin = "*",
+    });
+    defer listener.deinit();
+    try listener.start();
+
+    const bad_port_req = "POST / HTTP/1.1\r\nHost: localhost:evil\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}";
+    const bad_port_raw = try rawExchange(std.testing.allocator, listener.address(), bad_port_req);
+    defer std.testing.allocator.free(bad_port_raw);
+    try std.testing.expect(std.mem.startsWith(u8, bad_port_raw, "HTTP/1.1 400"));
+
+    const preflight_req = "OPTIONS / HTTP/1.1\r\nHost: evil.example.com\r\nOrigin: http://evil.example.com\r\nAccess-Control-Request-Method: POST\r\n\r\n";
+    const preflight_raw = try rawExchange(std.testing.allocator, listener.address(), preflight_req);
+    defer std.testing.allocator.free(preflight_raw);
+    try std.testing.expect(std.mem.startsWith(u8, preflight_raw, "HTTP/1.1 400"));
+}
+
+test "tevm_ and zevm_resetTelemetry are blocked when allow_dev_methods is false" {
+    const allocator = std.testing.allocator;
+    const handlers = dispatcher.HandlerRegistry{ .on_method = &struct {
+        fn handle(_: std.mem.Allocator, _: []const u8, _: ?std.json.Value) anyerror!std.json.Value {
+            return .{ .bool = true };
+        }
+    }.handle };
+
+    const was_enabled = telemetry.isEnabled();
+    telemetry.setEnabled(true);
+    defer telemetry.setEnabled(was_enabled);
+
+    for ([_][]const u8{ "tevm_drainConsoleLogs", "zevm_resetTelemetry" }) |method| {
+        const body = try std.fmt.allocPrint(allocator, "{{\"jsonrpc\":\"2.0\",\"method\":\"{s}\",\"id\":1,\"params\":[]}}", .{method});
+        defer allocator.free(body);
+
+        const response = (try server.handlePostWithPolicy(allocator, body, &handlers, .{
+            .allow_dev_methods = false,
+        })).?;
+        defer allocator.free(response);
+        try expectErrorCode(response, jsonrpc.envelope.ErrorCode.METHOD_NOT_FOUND);
+    }
+
+    // Read-only telemetry endpoints stay accessible when telemetry is enabled.
+    const telemetry_resp = (try server.handlePostWithPolicy(
+        allocator,
+        "{\"jsonrpc\":\"2.0\",\"method\":\"zevm_telemetry\",\"id\":1,\"params\":[]}",
+        &handlers,
+        .{ .allow_dev_methods = false },
+    )).?;
+    defer allocator.free(telemetry_resp);
+    const parsed = try parseJson(telemetry_resp);
+    defer parsed.deinit();
+    try std.testing.expect(parsed.value.object.get("result") != null);
+}
+
+test "Engine listener returns 401 before 411 when Authorization is missing" {
+    const handlers = dispatcher.HandlerRegistry{ .on_method = &engineAwareHandler };
+    var listener = try server.TestListener.initWithLimits(std.testing.allocator, "127.0.0.1", &handlers, .{
+        .allow_engine_methods = true,
+        .jwt_secret = server.DEFAULT_ENGINE_JWT_SECRET,
+    });
+    defer listener.deinit();
+    try listener.start();
+
+    const raw = try rawExchange(
+        std.testing.allocator,
+        listener.address(),
+        "POST / HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\n\r\n",
+    );
+    defer std.testing.allocator.free(raw);
+    try std.testing.expect(std.mem.startsWith(u8, raw, "HTTP/1.1 401"));
+    try std.testing.expect(std.ascii.indexOfIgnoreCase(raw, "connection: close") != null);
 }

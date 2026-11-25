@@ -22,19 +22,12 @@ const guillotine_mini = @import("guillotine_mini");
 const tx_processor = @import("../tx_processor.zig");
 const host_adapter = @import("../host_adapter.zig");
 
-/// KNOWN BUG (guillotine-mini `src/evm.zig`, top-level `call()` value-reversal
-/// blocks at lines ~874-880 and ~899-905): when the top-level frame reverts or
-/// halts, the EVM computes `recipient_balance - value` without a snapshot. If
-/// the contract already forwarded more wei than it held before the transaction,
-/// that u256 subtraction underflows and panics in Debug and ReleaseSafe builds.
-///
-/// A panic aborts the whole test binary, so until the bug is patched:
-///   - the property tests keep reverting contracts from forwarding more than
-///     their pre-transaction balance, and
-///   - the fuzz target sends zero transaction value.
-/// Flip this to `true` after the fix to enable the reproduction test and the
-/// unrestricted generators.
-const guillotine_top_level_revert_underflow_fixed = false;
+/// Regression flag for the upstream guillotine-mini `src/evm.zig` top-level
+/// `call()` value-reversal underflow (previously panicking when a reverting or
+/// halting contract forwarded more wei than its pre-transaction balance).
+/// Fixed upstream; keep `true` so the regression test and unrestricted value /
+/// forwarding generators always run.
+const guillotine_top_level_revert_underflow_fixed = true;
 
 const block_gas_limit: u64 = 30_000_000;
 const osaka_transaction_gas_cap: u64 = 16_777_216;
@@ -371,8 +364,7 @@ fn conservationCase(random: std.Random, fork: guillotine_mini.Hardfork, scenario
             code.op(op_stop);
         },
         .forward_revert, .forward_invalid => {
-            // See `guillotine_top_level_revert_underflow_fixed`.
-            const max_forward = if (guillotine_top_level_revert_underflow_fixed) contract_balance + value else contract_balance;
+            const max_forward = contract_balance + value;
             forwarded = random.uintAtMost(u64, max_forward);
             code.callWithValue(sink_address, forwarded);
             if (scenario == .forward_revert) code.revert() else code.op(op_invalid);
@@ -1086,12 +1078,9 @@ const AtomicPlan = struct {
             slot_value.* = if (random.boolean()) 0 else random.int(u256);
         }
 
-        // See `guillotine_top_level_revert_underflow_fixed`: the total
-        // forwarded amount stays within the pre-transaction contract balance.
-        const forward_budget = if (guillotine_top_level_revert_underflow_fixed)
-            plan.contract_balance + plan.value
-        else
-            plan.contract_balance;
+        // Allow forwarding up to the full post-value balance (`contract_balance + value`)
+        // so reverting contracts actively exercise msg.value forwarding rollback.
+        const forward_budget = plan.contract_balance + plan.value;
         const per_transfer_cap = forward_budget / max_atomic_actions;
 
         plan.action_count = random.intRangeAtMost(usize, 3, max_atomic_actions);
@@ -1250,8 +1239,6 @@ test "property: SSTORE + ETH transfer + LOG followed by REVERT restores all stat
 }
 
 test "known bug repro: top-level REVERT after forwarding the transaction value must not underflow (guillotine-mini evm.zig)" {
-    // Skipped until guillotine-mini is patched: the unpatched code panics with
-    // an integer overflow, which would abort the entire test binary.
     if (!guillotine_top_level_revert_underflow_fixed) return error.SkipZigTest;
 
     for ([_]AtomicTerminal{ .revert, .invalid }) |terminal| {
@@ -1492,8 +1479,7 @@ const fuzz_coinbase_balance: u256 = 7;
 ///   byte 0      sender nonce
 ///   byte 1      calldata length (clamped to the remaining input)
 ///   byte 2      fee market: low 6 bits base fee, high 2 bits priority tip
-///   byte 3      transaction value in wei (forced to 0 until the guillotine-mini
-///               top-level revert underflow is fixed)
+///   byte 3      transaction value in wei
 ///   bytes 4..   calldata, then contract bytecode
 fn fuzzTxProcessor(_: void, input: []const u8) anyerror!void {
     if (input.len < 4) return;
@@ -1524,7 +1510,7 @@ fn fuzzExecute(
     const base_fee: u256 = fee_byte & 0x3f;
     const tip: u256 = fee_byte >> 6;
     const price = base_fee + tip;
-    const value: u256 = if (guillotine_top_level_revert_underflow_fixed) value_byte else 0;
+    const value: u256 = value_byte;
 
     try sm.setBalance(sender_address, fuzz_sender_balance);
     try sm.setNonce(sender_address, nonce);

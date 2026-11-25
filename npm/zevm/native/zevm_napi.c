@@ -16,9 +16,11 @@ typedef struct {
 } zevm_napi_type_tag;
 extern napi_status napi_type_tag_object(napi_env env, napi_value value, const zevm_napi_type_tag* type_tag);
 extern napi_status napi_check_object_type_tag(napi_env env, napi_value value, const zevm_napi_type_tag* type_tag, bool* result);
+extern napi_status napi_is_exception_pending(napi_env env, bool* result);
 
 #define ZEVM_NAPI_AUTO_LENGTH ((size_t)-1)
 #define ZEVM_MAX_SAFE_JS_INTEGER 9007199254740991.0
+#define ZEVM_STACK_STRING_LEN 4096
 
 /* zevm_light_get_balance documents 80 bytes as always sufficient. */
 #define ZEVM_BALANCE_BUFFER_LEN 80
@@ -48,6 +50,12 @@ static void throw_error(napi_env env, const char* code, const char* message) {
 static void throw_type_error(napi_env env, const char* code, const char* message) {
   napi_status status = napi_throw_type_error(env, code, message);
   (void)status;
+}
+
+static void throw_type_error_if_no_exception(napi_env env, const char* code, const char* message) {
+  bool pending = false;
+  if (napi_is_exception_pending(env, &pending) == napi_ok && pending) return;
+  throw_type_error(env, code, message);
 }
 
 static void throw_status(napi_env env, napi_status status, const char* context) {
@@ -117,39 +125,29 @@ static bool get_type(napi_env env, napi_value value, napi_valuetype* out) {
   return true;
 }
 
-static bool get_int32(napi_env env, napi_value value, int32_t* out) {
+/* Reads a strict finite 32-bit integer. napi_get_value_int32 coerces NaN and
+ * Infinity to 0 and truncates fractions, so validate the double explicitly. */
+static bool get_strict_int32(napi_env env, napi_value value, int32_t* out, const char* type_msg, const char* range_msg) {
   napi_valuetype type;
   if (!get_type(env, value, &type)) return false;
   if (type != napi_number) {
-    throw_type_error(env, "ZEVM_INVALID_ARG", "expected a number");
-    return false;
-  }
-  napi_status status = napi_get_value_int32(env, value, out);
-  if (status != napi_ok) {
-    throw_type_error(env, "ZEVM_INVALID_ARG", "expected a number");
-    return false;
-  }
-  return true;
-}
-
-/* Reads a ZEVM_NETWORK_* selector. napi_get_value_int32 coerces NaN and
- * Infinity to 0 (mainnet) and truncates fractions, so validate the double. */
-static bool get_network(napi_env env, napi_value value, int32_t* out) {
-  napi_valuetype type;
-  if (!get_type(env, value, &type)) return false;
-  if (type != napi_number) {
-    throw_type_error(env, "ZEVM_INVALID_ARG", "network must be a number");
+    throw_type_error(env, "ZEVM_INVALID_ARG", type_msg);
     return false;
   }
   double number = 0;
   napi_status status = napi_get_value_double(env, value, &number);
   if (status != napi_ok || !isfinite(number) || floor(number) != number || number < (double)INT32_MIN ||
       number > (double)INT32_MAX) {
-    throw_type_error(env, "ZEVM_INVALID_ARG", "network must be an integer ZEVM_NETWORK_* value");
+    throw_type_error(env, "ZEVM_INVALID_ARG", range_msg);
     return false;
   }
   *out = (int32_t)number;
   return true;
+}
+
+static bool get_network(napi_env env, napi_value value, int32_t* out) {
+  return get_strict_int32(env, value, out, "network must be a number",
+                          "network must be an integer ZEVM_NETWORK_* value");
 }
 
 static bool get_uint64(napi_env env, napi_value value, uint64_t* out) {
@@ -178,27 +176,78 @@ static bool get_uint64(napi_env env, napi_value value, uint64_t* out) {
   return false;
 }
 
-/* Copies a JS string into a malloc'd NUL-terminated UTF-8 buffer. Strings with
- * embedded NUL bytes are rejected: the C ABI would silently truncate them. */
-static bool get_string(napi_env env, napi_value value, char** out, size_t* out_len) {
+typedef struct {
+  char* data;
+  size_t len;
+  bool heap;
+  char stack[ZEVM_STACK_STRING_LEN];
+} ZevmString;
+
+static void zevm_string_free(ZevmString* s) {
+  if (s->heap) {
+    free(s->data);
+    s->heap = false;
+  }
+  s->data = NULL;
+  s->len = 0;
+}
+
+/* Copies a JS string into a NUL-terminated UTF-8 buffer, using an inline 4 KiB
+ * stack buffer before falling back to malloc. Strings with embedded NUL bytes
+ * are rejected: the C ABI would silently truncate them. */
+static bool get_string(napi_env env, napi_value value, ZevmString* out) {
+  out->data = NULL;
+  out->len = 0;
+  out->heap = false;
+
   napi_valuetype type;
   if (!get_type(env, value, &type)) return false;
   if (type != napi_string) {
     throw_type_error(env, "ZEVM_INVALID_ARG", "expected a string");
     return false;
   }
-  size_t len = 0;
-  napi_status status = napi_get_value_string_utf8(env, value, NULL, 0, &len);
+
+  size_t copied = 0;
+  napi_status status = napi_get_value_string_utf8(env, value, out->stack, sizeof(out->stack), &copied);
   if (status != napi_ok) {
     throw_status(env, status, "napi_get_value_string_utf8");
     return false;
   }
+  /* Reserve 4 bytes + NUL so a multi-byte UTF-8 codepoint can never have been
+   * silently truncated at the end of the stack buffer without us detecting it. */
+  if (copied < sizeof(out->stack) - 4) {
+    out->stack[copied] = 0;
+    if (memchr(out->stack, '\0', copied) != NULL) {
+      throw_type_error(env, "ZEVM_INVALID_ARG", "string arguments must not contain NUL bytes");
+      return false;
+    }
+    out->data = out->stack;
+    out->len = copied;
+    return true;
+  }
+
+  size_t len = 0;
+  status = napi_get_value_string_utf8(env, value, NULL, 0, &len);
+  if (status != napi_ok) {
+    throw_status(env, status, "napi_get_value_string_utf8");
+    return false;
+  }
+  if (len < sizeof(out->stack)) {
+    out->stack[len] = 0;
+    if (copied != len || memchr(out->stack, '\0', len) != NULL) {
+      throw_type_error(env, "ZEVM_INVALID_ARG", "string arguments must not contain NUL bytes");
+      return false;
+    }
+    out->data = out->stack;
+    out->len = len;
+    return true;
+  }
+
   char* buffer = (char*)malloc(len + 1);
   if (buffer == NULL) {
     throw_error(env, "ZEVM_OOM", "allocation failed");
     return false;
   }
-  size_t copied = 0;
   status = napi_get_value_string_utf8(env, value, buffer, len + 1, &copied);
   if (status != napi_ok) {
     free(buffer);
@@ -206,13 +255,14 @@ static bool get_string(napi_env env, napi_value value, char** out, size_t* out_l
     return false;
   }
   buffer[copied] = 0;
-  if (copied != len || strlen(buffer) != copied) {
+  if (copied != len || memchr(buffer, '\0', copied) != NULL) {
     free(buffer);
     throw_type_error(env, "ZEVM_INVALID_ARG", "string arguments must not contain NUL bytes");
     return false;
   }
-  *out = buffer;
-  if (out_len != NULL) *out_len = copied;
+  out->data = buffer;
+  out->len = copied;
+  out->heap = true;
   return true;
 }
 
@@ -257,7 +307,7 @@ static napi_value make_tagged_external(napi_env env, void* data, napi_finalize f
 static bool get_handle(napi_env env, napi_value value, ZevmNativeHandle** out) {
   void* raw = NULL;
   if (!get_tagged_external(env, value, &ZEVM_LIGHT_HANDLE_TAG, &raw)) {
-    throw_type_error(env, "ZEVM_INVALID_ARG", "expected a ZEVM light client handle");
+    throw_type_error_if_no_exception(env, "ZEVM_INVALID_ARG", "expected a ZEVM light client handle");
     return false;
   }
   ZevmNativeHandle* wrapper = (ZevmNativeHandle*)raw;
@@ -316,7 +366,8 @@ static napi_value error_message(napi_env env, napi_callback_info info) {
   napi_value argv[1];
   if (!get_args(env, info, 1, argv)) return NULL;
   int32_t code = 0;
-  if (!get_int32(env, argv[0], &code)) return NULL;
+  if (!get_strict_int32(env, argv[0], &code, "error code must be a number",
+                        "error code must be a 32-bit integer")) return NULL;
   return make_string(env, zevm_error_message(code), ZEVM_NAPI_AUTO_LENGTH);
 }
 
@@ -351,18 +402,18 @@ static napi_value light_init(napi_env env, napi_callback_info info) {
   if (!get_args(env, info, 3, argv)) return NULL;
 
   int32_t network = 0;
-  char* beacon = NULL;
-  char* execution = NULL;
+  ZevmString beacon;
+  ZevmString execution;
   if (!get_network(env, argv[0], &network)) return NULL;
-  if (!get_string(env, argv[1], &beacon, NULL)) return NULL;
-  if (!get_string(env, argv[2], &execution, NULL)) {
-    free(beacon);
+  if (!get_string(env, argv[1], &beacon)) return NULL;
+  if (!get_string(env, argv[2], &execution)) {
+    zevm_string_free(&beacon);
     return NULL;
   }
 
-  ZevmHandle* handle = zevm_light_init(network, beacon, execution);
-  free(beacon);
-  free(execution);
+  ZevmHandle* handle = zevm_light_init(network, beacon.data, execution.data);
+  zevm_string_free(&beacon);
+  zevm_string_free(&execution);
   return wrap_light_handle(env, handle);
 }
 
@@ -374,18 +425,18 @@ static napi_value light_init_ex(napi_env env, napi_callback_info info) {
   int32_t network = 0;
   int32_t strict = 0;
   if (!get_network(env, argv[0], &network)) return NULL;
-  if (!get_int32(env, argv[4], &strict)) return NULL;
+  if (!get_strict_int32(env, argv[4], &strict, "strictCheckpointAge must be a number",
+                        "strictCheckpointAge must be a 32-bit integer")) return NULL;
 
   uint8_t checkpoint[ZEVM_CHECKPOINT_LEN];
   bool has_checkpoint = false;
   napi_valuetype checkpoint_type;
   if (!get_type(env, argv[3], &checkpoint_type)) return NULL;
   if (checkpoint_type != napi_null && checkpoint_type != napi_undefined) {
-    char* checkpoint_hex = NULL;
-    size_t checkpoint_hex_len = 0;
-    if (!get_string(env, argv[3], &checkpoint_hex, &checkpoint_hex_len)) return NULL;
-    bool valid = parse_checkpoint_hex(checkpoint_hex, checkpoint_hex_len, checkpoint);
-    free(checkpoint_hex);
+    ZevmString checkpoint_hex;
+    if (!get_string(env, argv[3], &checkpoint_hex)) return NULL;
+    bool valid = parse_checkpoint_hex(checkpoint_hex.data, checkpoint_hex.len, checkpoint);
+    zevm_string_free(&checkpoint_hex);
     if (!valid) {
       throw_type_error(env, "ZEVM_INVALID_ARG", "checkpoint must be a 0x-prefixed 32-byte hex string");
       return NULL;
@@ -393,17 +444,17 @@ static napi_value light_init_ex(napi_env env, napi_callback_info info) {
     has_checkpoint = true;
   }
 
-  char* beacon = NULL;
-  char* execution = NULL;
-  if (!get_string(env, argv[1], &beacon, NULL)) return NULL;
-  if (!get_string(env, argv[2], &execution, NULL)) {
-    free(beacon);
+  ZevmString beacon;
+  ZevmString execution;
+  if (!get_string(env, argv[1], &beacon)) return NULL;
+  if (!get_string(env, argv[2], &execution)) {
+    zevm_string_free(&beacon);
     return NULL;
   }
 
-  ZevmHandle* handle = zevm_light_init_ex(network, beacon, execution, has_checkpoint ? checkpoint : NULL, strict != 0);
-  free(beacon);
-  free(execution);
+  ZevmHandle* handle = zevm_light_init_ex(network, beacon.data, execution.data, has_checkpoint ? checkpoint : NULL, strict != 0);
+  zevm_string_free(&beacon);
+  zevm_string_free(&execution);
   return wrap_light_handle(env, handle);
 }
 
@@ -412,7 +463,7 @@ static napi_value light_shutdown(napi_env env, napi_callback_info info) {
   if (!get_args(env, info, 1, argv)) return NULL;
   void* raw = NULL;
   if (!get_tagged_external(env, argv[0], &ZEVM_LIGHT_HANDLE_TAG, &raw)) {
-    throw_type_error(env, "ZEVM_INVALID_ARG", "expected a ZEVM light client handle");
+    throw_type_error_if_no_exception(env, "ZEVM_INVALID_ARG", "expected a ZEVM light client handle");
     return NULL;
   }
   ZevmNativeHandle* wrapper = (ZevmNativeHandle*)raw;
@@ -476,17 +527,17 @@ static napi_value light_get_balance(napi_env env, napi_callback_info info) {
   napi_value argv[3];
   if (!get_args(env, info, 3, argv)) return NULL;
   ZevmNativeHandle* wrapper = NULL;
-  char* address = NULL;
+  ZevmString address;
   uint64_t block_number = 0;
   if (!get_handle(env, argv[0], &wrapper)) return NULL;
   if (!get_uint64(env, argv[2], &block_number)) return NULL;
-  if (!get_string(env, argv[1], &address, NULL)) return NULL;
+  if (!get_string(env, argv[1], &address)) return NULL;
 
   /* One network round trip: the buffer is always large enough. */
   char out[ZEVM_BALANCE_BUFFER_LEN];
   size_t len = sizeof(out);
-  int code = zevm_light_get_balance(wrapper->handle, address, block_number, out, &len);
-  free(address);
+  int code = zevm_light_get_balance(wrapper->handle, address.data, block_number, out, &len);
+  zevm_string_free(&address);
   if (code != ZEVM_OK) {
     throw_zevm(env, wrapper->handle, code);
     return NULL;
@@ -498,14 +549,14 @@ static napi_value light_get_transaction_count(napi_env env, napi_callback_info i
   napi_value argv[3];
   if (!get_args(env, info, 3, argv)) return NULL;
   ZevmNativeHandle* wrapper = NULL;
-  char* address = NULL;
+  ZevmString address;
   uint64_t block_number = 0;
   uint64_t count = 0;
   if (!get_handle(env, argv[0], &wrapper)) return NULL;
   if (!get_uint64(env, argv[2], &block_number)) return NULL;
-  if (!get_string(env, argv[1], &address, NULL)) return NULL;
-  int code = zevm_light_get_transaction_count(wrapper->handle, address, block_number, &count);
-  free(address);
+  if (!get_string(env, argv[1], &address)) return NULL;
+  int code = zevm_light_get_transaction_count(wrapper->handle, address.data, block_number, &count);
+  zevm_string_free(&address);
   if (code != ZEVM_OK) {
     throw_zevm(env, wrapper->handle, code);
     return NULL;
@@ -519,35 +570,35 @@ static napi_value light_get_code(napi_env env, napi_callback_info info) {
   napi_value argv[3];
   if (!get_args(env, info, 3, argv)) return NULL;
   ZevmNativeHandle* wrapper = NULL;
-  char* address = NULL;
+  ZevmString address;
   uint64_t block_number = 0;
   if (!get_handle(env, argv[0], &wrapper)) return NULL;
   if (!get_uint64(env, argv[2], &block_number)) return NULL;
-  if (!get_string(env, argv[1], &address, NULL)) return NULL;
+  if (!get_string(env, argv[1], &address)) return NULL;
 
   size_t capacity = ZEVM_CODE_BUFFER_LEN;
   uint8_t* out = (uint8_t*)malloc(capacity);
   if (out == NULL) {
-    free(address);
+    zevm_string_free(&address);
     throw_error(env, "ZEVM_OOM", "allocation failed");
     return NULL;
   }
   size_t len = capacity;
-  int code = zevm_light_get_code(wrapper->handle, address, block_number, out, &len);
+  int code = zevm_light_get_code(wrapper->handle, address.data, block_number, out, &len);
   if (code == ZEVM_ERR_BUFFER_TOO_SMALL) {
     /* Only oversized code pays for a second fetch, at the exact size. */
     free(out);
     capacity = len;
     out = (uint8_t*)malloc(capacity);
     if (out == NULL) {
-      free(address);
+      zevm_string_free(&address);
       throw_error(env, "ZEVM_OOM", "allocation failed");
       return NULL;
     }
     len = capacity;
-    code = zevm_light_get_code(wrapper->handle, address, block_number, out, &len);
+    code = zevm_light_get_code(wrapper->handle, address.data, block_number, out, &len);
   }
-  free(address);
+  zevm_string_free(&address);
   if (code != ZEVM_OK) {
     free(out);
     throw_zevm(env, wrapper->handle, code);
@@ -564,23 +615,23 @@ static napi_value light_get_storage(napi_env env, napi_callback_info info) {
   napi_value argv[4];
   if (!get_args(env, info, 4, argv)) return NULL;
   ZevmNativeHandle* wrapper = NULL;
-  char* address = NULL;
-  char* slot = NULL;
+  ZevmString address;
+  ZevmString slot;
   uint64_t block_number = 0;
   if (!get_handle(env, argv[0], &wrapper)) return NULL;
   if (!get_uint64(env, argv[3], &block_number)) return NULL;
-  if (!get_string(env, argv[1], &address, NULL)) return NULL;
-  if (!get_string(env, argv[2], &slot, NULL)) {
-    free(address);
+  if (!get_string(env, argv[1], &address)) return NULL;
+  if (!get_string(env, argv[2], &slot)) {
+    zevm_string_free(&address);
     return NULL;
   }
 
   /* One network round trip: the buffer is always large enough. */
   char out[ZEVM_STORAGE_BUFFER_LEN];
   size_t len = sizeof(out);
-  int code = zevm_light_get_storage(wrapper->handle, address, slot, block_number, out, &len);
-  free(address);
-  free(slot);
+  int code = zevm_light_get_storage(wrapper->handle, address.data, slot.data, block_number, out, &len);
+  zevm_string_free(&address);
+  zevm_string_free(&slot);
   if (code != ZEVM_OK) {
     throw_zevm(env, wrapper->handle, code);
     return NULL;
@@ -601,7 +652,7 @@ static void finalize_node(napi_env env, void* data, void* hint) {
 static ZevmExecutionHandle* execution_handle(napi_env env, napi_value value) {
   void* raw = NULL;
   if (!get_tagged_external(env, value, &ZEVM_NODE_HANDLE_TAG, &raw)) {
-    throw_type_error(env, "ZEVM_INVALID_ARG", "expected a node handle");
+    throw_type_error_if_no_exception(env, "ZEVM_INVALID_ARG", "expected a node handle");
     return NULL;
   }
   return (ZevmExecutionHandle*)raw;
@@ -610,10 +661,10 @@ static ZevmExecutionHandle* execution_handle(napi_env env, napi_value value) {
 static napi_value node_create(napi_env env, napi_callback_info info) {
   napi_value argv[1];
   if (!get_args(env, info, 1, argv)) return NULL;
-  char* config = NULL;
-  if (!get_string(env, argv[0], &config, NULL)) return NULL;
-  ZevmNode* node = zevm_node_create(config);
-  free(config);
+  ZevmString config;
+  if (!get_string(env, argv[0], &config)) return NULL;
+  ZevmNode* node = zevm_node_create(config.data);
+  zevm_string_free(&config);
   if (node == NULL) {
     throw_error(env, "ZEVM_INIT_FAILED", "invalid node configuration or native initialization failed");
     return NULL;
@@ -648,13 +699,12 @@ static napi_value node_rpc(napi_env env, napi_callback_info info) {
     throw_error(env, "ZEVM_CLOSED", "node is closed");
     return NULL;
   }
-  char* request = NULL;
-  size_t request_len = 0;
-  if (!get_string(env, argv[1], &request, &request_len)) return NULL;
+  ZevmString request;
+  if (!get_string(env, argv[1], &request)) return NULL;
   unsigned char* response = NULL;
   size_t response_len = 0;
-  int code = zevm_node_rpc(wrapper->node, request, request_len, &response, &response_len);
-  free(request);
+  int code = zevm_node_rpc(wrapper->node, request.data, request.len, &response, &response_len);
+  zevm_string_free(&request);
   if (code != ZEVM_OK) {
     throw_error(env, "ZEVM_RPC_FAILED", zevm_error_message(code));
     return NULL;

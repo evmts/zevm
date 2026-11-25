@@ -80,6 +80,9 @@ pub const ProcessTransactionOptions = struct {
     canonical_tx_hash: ?[32]u8 = null,
     /// EVM that executes the top-level message. Defaults to guillotine-mini.
     backend: evm_backend.Backend = evm_backend.default_backend,
+    /// Optional reusable guillotine-mini EVM instance (e.g. block-scoped) to
+    /// amortize frame allocation and preserve compiled bytecode across txs.
+    reusable_evm: ?*evm_backend.ReusableEvm = null,
     /// EIP-161 touch set. When set, a transaction that completes adds every
     /// account it touched outside nested EVM calls: the sender, the block
     /// beneficiary (fee settlement touches it even when the tip is zero),
@@ -167,49 +170,79 @@ pub fn validateTransactionGasLimit(gas_limit: u64, hardfork: guillotine_mini.Har
     }
 }
 
+fn countZeroBytes(data: []const u8) u64 {
+    var zero_bytes: u64 = 0;
+    var i: usize = 0;
+    const Vec = @Vector(32, u8);
+    const zeros: Vec = @splat(0);
+    const ones: Vec = @splat(1);
+    while (i + 32 <= data.len) : (i += 32) {
+        const chunk: Vec = data[i..][0..32].*;
+        zero_bytes += @reduce(.Add, @select(u8, chunk == zeros, ones, zeros));
+    }
+    while (i < data.len) : (i += 1) {
+        zero_bytes += @intFromBool(data[i] == 0);
+    }
+    return zero_bytes;
+}
+
+fn intrinsicGasFromZeroBytes(
+    data_len: usize,
+    zero_bytes: u64,
+    is_create: bool,
+    hardfork: guillotine_mini.Hardfork,
+) error{IntrinsicGasExceedsLimit}!u64 {
+    var gas: u64 = INTRINSIC_GAS;
+    if (is_create) {
+        // Frontier charged no creation surcharge; EIP-2 added it in Homestead.
+        if (hardfork.isAtLeast(.HOMESTEAD)) {
+            gas = std.math.add(u64, gas, CREATE_GAS) catch return error.IntrinsicGasExceedsLimit;
+        }
+        if (hardfork.isAtLeast(.SHANGHAI)) {
+            const words = std.math.divCeil(usize, data_len, 32) catch return error.IntrinsicGasExceedsLimit;
+            const words_u64 = std.math.cast(u64, words) orelse return error.IntrinsicGasExceedsLimit;
+            const word_gas = std.math.mul(u64, INITCODE_WORD_GAS, words_u64) catch return error.IntrinsicGasExceedsLimit;
+            gas = std.math.add(u64, gas, word_gas) catch return error.IntrinsicGasExceedsLimit;
+        }
+    }
+    const total_bytes = std.math.cast(u64, data_len) orelse return error.IntrinsicGasExceedsLimit;
+    const nonzero_bytes = total_bytes - zero_bytes;
+    const nonzero_byte_gas: u64 = if (hardfork.isBefore(.ISTANBUL)) 68 else CALLDATA_NONZERO_BYTE_GAS;
+    const zero_gas = std.math.mul(u64, zero_bytes, CALLDATA_ZERO_BYTE_GAS) catch return error.IntrinsicGasExceedsLimit;
+    const nonzero_gas = std.math.mul(u64, nonzero_bytes, nonzero_byte_gas) catch return error.IntrinsicGasExceedsLimit;
+    gas = std.math.add(u64, gas, zero_gas) catch return error.IntrinsicGasExceedsLimit;
+    return std.math.add(u64, gas, nonzero_gas) catch return error.IntrinsicGasExceedsLimit;
+}
+
+fn transactionGasFloorFromZeroBytes(
+    data_len: usize,
+    zero_bytes: u64,
+    hardfork: guillotine_mini.Hardfork,
+) error{IntrinsicGasExceedsLimit}!u64 {
+    if (hardfork.isBefore(.PRAGUE)) return 0;
+    const total_bytes = std.math.cast(u64, data_len) orelse return error.IntrinsicGasExceedsLimit;
+    const nonzero_bytes = total_bytes - zero_bytes;
+    const zero_tokens = std.math.mul(u64, zero_bytes, CALLDATA_ZERO_TOKEN_COUNT) catch return error.IntrinsicGasExceedsLimit;
+    const nonzero_tokens = std.math.mul(u64, nonzero_bytes, CALLDATA_NONZERO_TOKEN_COUNT) catch return error.IntrinsicGasExceedsLimit;
+    const tokens = std.math.add(u64, zero_tokens, nonzero_tokens) catch return error.IntrinsicGasExceedsLimit;
+    const data_floor = std.math.mul(u64, tokens, PRAGUE_CALLDATA_FLOOR_GAS_PER_TOKEN) catch return error.IntrinsicGasExceedsLimit;
+    return std.math.add(u64, INTRINSIC_GAS, data_floor) catch return error.IntrinsicGasExceedsLimit;
+}
+
 /// Calculates the intrinsic gas cost for a transaction.
 pub fn intrinsicGas(data: []const u8, is_create: bool) u64 {
     return intrinsicGasForFork(data, is_create, .CANCUN);
 }
 
 pub fn intrinsicGasForFork(data: []const u8, is_create: bool, hardfork: guillotine_mini.Hardfork) u64 {
-    var gas: u64 = INTRINSIC_GAS;
-    if (is_create) {
-        // Frontier charged no creation surcharge; EIP-2 added it in Homestead.
-        if (hardfork.isAtLeast(.HOMESTEAD)) gas += CREATE_GAS;
-        if (hardfork.isAtLeast(.SHANGHAI)) {
-            gas += INITCODE_WORD_GAS * @as(u64, @intCast((data.len + 31) / 32));
-        }
-    }
-    const nonzero_byte_gas = if (hardfork.isBefore(.ISTANBUL)) 68 else CALLDATA_NONZERO_BYTE_GAS;
-    for (data) |byte| {
-        gas += if (byte == 0) CALLDATA_ZERO_BYTE_GAS else nonzero_byte_gas;
-    }
-    return gas;
-}
-
-fn calldataTokenCount(data: []const u8) error{IntrinsicGasExceedsLimit}!u64 {
-    var tokens: u64 = 0;
-    for (data) |byte| {
-        tokens = std.math.add(
-            u64,
-            tokens,
-            if (byte == 0) CALLDATA_ZERO_TOKEN_COUNT else CALLDATA_NONZERO_TOKEN_COUNT,
-        ) catch return TxError.IntrinsicGasExceedsLimit;
-    }
-    return tokens;
+    return intrinsicGasFromZeroBytes(data.len, countZeroBytes(data), is_create, hardfork) catch std.math.maxInt(u64);
 }
 
 /// EIP-7623 calldata floor: the minimum gas a transaction is billed on Prague
 /// or later. Returns 0 on earlier forks.
 pub fn transactionGasFloorForFork(data: []const u8, hardfork: guillotine_mini.Hardfork) error{IntrinsicGasExceedsLimit}!u64 {
     if (hardfork.isBefore(.PRAGUE)) return 0;
-    const data_floor = std.math.mul(
-        u64,
-        try calldataTokenCount(data),
-        PRAGUE_CALLDATA_FLOOR_GAS_PER_TOKEN,
-    ) catch return TxError.IntrinsicGasExceedsLimit;
-    return std.math.add(u64, INTRINSIC_GAS, data_floor) catch return TxError.IntrinsicGasExceedsLimit;
+    return transactionGasFloorFromZeroBytes(data.len, countZeroBytes(data), hardfork);
 }
 
 /// Compute the final gas billed for a transaction per EIP-7623.
@@ -258,9 +291,13 @@ fn transactionTypeSupported(receipt_type: primitives.Receipt.TransactionType, ha
 }
 
 /// Gas charged before execution, including the envelope's access and authorization lists.
-fn envelopeIntrinsicGas(decoded: tx_encoding.DecodedEnvelope, hardfork: guillotine_mini.Hardfork) error{IntrinsicGasExceedsLimit}!u64 {
-    const tx = tx_encoding.envelopeToLegacyLikeTx(decoded);
-    var gas = intrinsicGasForFork(tx.data, tx.to == null, hardfork);
+fn envelopeIntrinsicGasFromZeroBytes(
+    decoded: tx_encoding.DecodedEnvelope,
+    tx: primitives.Transaction.LegacyTransaction,
+    zero_bytes: u64,
+    hardfork: guillotine_mini.Hardfork,
+) error{IntrinsicGasExceedsLimit}!u64 {
+    var gas = try intrinsicGasFromZeroBytes(tx.data.len, zero_bytes, tx.to == null, hardfork);
     for (tx_encoding.envelopeAccessList(decoded)) |entry| {
         gas = std.math.add(u64, gas, primitives.AccessList.ACCESS_LIST_ADDRESS_COST) catch return error.IntrinsicGasExceedsLimit;
         const keys = std.math.mul(u64, primitives.AccessList.ACCESS_LIST_STORAGE_KEY_COST, entry.storage_keys.len) catch return error.IntrinsicGasExceedsLimit;
@@ -279,6 +316,11 @@ pub fn validateEnvelope(
     UnsupportedTransactionType,
     ChainIdMismatch,
     InitcodeTooLarge,
+    ContractCreationNotAllowed,
+    EmptyBlobHashes,
+    InvalidBlobVersionedHash,
+    TooManyBlobs,
+    EmptyAuthorizationList,
     NonceTooLarge,
     TipExceedsFeeCap,
     GasCostOverflow,
@@ -292,16 +334,39 @@ pub fn validateEnvelope(
     }
 
     const tx = tx_encoding.envelopeToLegacyLikeTx(decoded);
-    if (hardfork.isAtLeast(.SHANGHAI) and tx.to == null and tx.data.len > MAX_INITCODE_SIZE) return error.InitcodeTooLarge;
+    if (tx.to == null) {
+        if (receipt_type == .eip4844 or receipt_type == .eip7702) return error.ContractCreationNotAllowed;
+        if (hardfork.isAtLeast(.SHANGHAI) and tx.data.len > MAX_INITCODE_SIZE) return error.InitcodeTooLarge;
+    }
+    if (receipt_type == .eip4844) {
+        const versioned_hashes = tx_encoding.envelopeBlobVersionedHashes(decoded) orelse &.{};
+        if (versioned_hashes.len == 0) return error.EmptyBlobHashes;
+        if (hardfork.isAtLeast(.OSAKA) and versioned_hashes.len > tx_encoding.MAX_BLOBS_PER_TRANSACTION) {
+            return error.TooManyBlobs;
+        }
+        for (versioned_hashes) |versioned_hash| {
+            if (versioned_hash.bytes[0] != BLOB_VERSIONED_HASH_VERSION_KZG) return error.InvalidBlobVersionedHash;
+        }
+    }
+    if (receipt_type == .eip7702) {
+        if (tx_encoding.envelopeAuthorizationList(decoded).len == 0) return error.EmptyAuthorizationList;
+    }
     if (tx.nonce == std.math.maxInt(u64)) return error.NonceTooLarge;
     const max_fee = tx_encoding.envelopeMaxFeePerGas(decoded) orelse tx.gas_price;
     if (tx_encoding.envelopeMaxPriorityFeePerGas(decoded)) |tip| {
         if (tip > max_fee) return error.TipExceedsFeeCap;
     }
-    _ = std.math.mul(u256, max_fee, tx.gas_limit) catch return error.GasCostOverflow;
+    const max_gas_cost = std.math.mul(u256, max_fee, tx.gas_limit) catch return error.GasCostOverflow;
+    if (receipt_type == .eip4844) {
+        const blob_gas_used = tx_encoding.envelopeBlobGasUsed(decoded) orelse 0;
+        const max_fee_per_blob_gas = tx_encoding.envelopeMaxFeePerBlobGas(decoded) orelse 0;
+        const max_blob_gas_cost = std.math.mul(u256, max_fee_per_blob_gas, blob_gas_used) catch return error.GasCostOverflow;
+        _ = std.math.add(u256, max_gas_cost, max_blob_gas_cost) catch return error.GasCostOverflow;
+    }
 
-    const intrinsic = try envelopeIntrinsicGas(decoded, hardfork);
-    const floor = try transactionGasFloorForFork(tx.data, hardfork);
+    const zero_bytes = countZeroBytes(tx.data);
+    const intrinsic = try envelopeIntrinsicGasFromZeroBytes(decoded, tx, zero_bytes, hardfork);
+    const floor = try transactionGasFloorFromZeroBytes(tx.data.len, zero_bytes, hardfork);
     try validateTransactionGasLimit(tx.gas_limit, hardfork);
     if (tx.gas_limit < @max(intrinsic, floor)) return error.IntrinsicGasExceedsLimit;
     return intrinsic;
@@ -311,6 +376,7 @@ fn allocateEventLogs(
     allocator: std.mem.Allocator,
     src_logs: []const guillotine_mini.Log,
 ) TxError![]primitives.EventLog.EventLog {
+    if (src_logs.len == 0) return &.{};
     const logs = allocator.alloc(primitives.EventLog.EventLog, src_logs.len) catch return TxError.OutOfMemory;
     var initialized: usize = 0;
     errdefer {
@@ -323,23 +389,23 @@ fn allocateEventLogs(
     }
 
     for (src_logs, 0..) |log, i| {
-        const topics = allocator.alloc(primitives.Hash.Hash, log.topics.len) catch return TxError.OutOfMemory;
-        for (log.topics, 0..) |topic, j| {
-            var topic_hash: primitives.Hash.Hash = undefined;
-            std.mem.writeInt(u256, &topic_hash, topic, .big);
-            topics[j] = topic_hash;
-        }
+        const topics: []const primitives.Hash.Hash = if (log.topics.len > 0) blk: {
+            const allocated = allocator.alloc(primitives.Hash.Hash, log.topics.len) catch return TxError.OutOfMemory;
+            for (log.topics, 0..) |topic, j| {
+                var topic_hash: primitives.Hash.Hash = undefined;
+                std.mem.writeInt(u256, &topic_hash, topic, .big);
+                allocated[j] = topic_hash;
+            }
+            break :blk allocated;
+        } else &.{};
 
-        const data = if (log.data.len > 0)
+        const data: []const u8 = if (log.data.len > 0)
             allocator.dupe(u8, log.data) catch {
                 allocator.free(topics);
                 return TxError.OutOfMemory;
             }
         else
-            allocator.alloc(u8, 0) catch {
-                allocator.free(topics);
-                return TxError.OutOfMemory;
-            };
+            &.{};
 
         logs[i] = .{
             .address = log.address,
@@ -369,8 +435,7 @@ pub fn computeLogsBloom(logs: []const primitives.EventLog.EventLog) [256]u8 {
 }
 
 fn addBloomValue(bloom: *[256]u8, value: []const u8) void {
-    var digest: [32]u8 = undefined;
-    std.crypto.hash.sha3.Keccak256.hash(value, &digest, .{});
+    const digest = primitives.Hash.keccak256(value);
     inline for (.{ 0, 2, 4 }) |offset| {
         const bit = std.mem.readInt(u16, digest[offset..][0..2], .big) & 0x07ff;
         bloom[255 - (bit / 8)] |= @as(u8, 1) << @intCast(bit & 0x07);
@@ -381,6 +446,10 @@ fn computeLegacyTxHash(
     allocator: std.mem.Allocator,
     tx: primitives.Transaction.LegacyTransaction,
 ) TxError!primitives.Hash.Hash {
+    var stack_buf: [1024]u8 = undefined;
+    if (tx_encoding.encodeLegacyTransactionEnvelopeBuf(tx, &stack_buf)) |encoded| {
+        return tx_encoding.transactionHash(encoded);
+    }
     const encoded = tx_encoding.encodeLegacyTransactionEnvelope(allocator, tx) catch return TxError.OutOfMemory;
     defer allocator.free(encoded);
     return tx_encoding.transactionHash(encoded);
@@ -443,14 +512,22 @@ pub fn processTransactionWithOptions(
     // its address run, so an implicit override for 0x01 would let state
     // shadow native ECRECOVER. The console.log address is not a precompile.
     const console_logs = if (adapter) |a| a.console_logs else null;
-    const owned_precompile_overrides: ?[]guillotine_mini.PrecompileOverride = if (console_logs) |buffer| blk: {
-        const overrides = allocator.alloc(guillotine_mini.PrecompileOverride, options.precompile_overrides.len + 1) catch return TxError.OutOfMemory;
+    var precompile_stack_buf: [8]guillotine_mini.PrecompileOverride = undefined;
+    var owned_precompile_overrides: ?[]guillotine_mini.PrecompileOverride = null;
+    defer if (owned_precompile_overrides) |overrides| allocator.free(overrides);
+    const effective_precompile_overrides: []const guillotine_mini.PrecompileOverride = if (console_logs) |buffer| blk: {
+        const total = options.precompile_overrides.len + 1;
+        const overrides: []guillotine_mini.PrecompileOverride = if (total <= precompile_stack_buf.len)
+            precompile_stack_buf[0..total]
+        else heap_blk: {
+            const allocated = allocator.alloc(guillotine_mini.PrecompileOverride, total) catch return TxError.OutOfMemory;
+            owned_precompile_overrides = allocated;
+            break :heap_blk allocated;
+        };
         @memcpy(overrides[0..options.precompile_overrides.len], options.precompile_overrides);
         overrides[options.precompile_overrides.len] = buffer.precompileOverride();
         break :blk overrides;
-    } else null;
-    defer if (owned_precompile_overrides) |overrides| allocator.free(overrides);
-    const effective_precompile_overrides: []const guillotine_mini.PrecompileOverride = owned_precompile_overrides orelse options.precompile_overrides;
+    } else options.precompile_overrides;
 
     if (!transactionTypeSupported(options.receipt_type, hardfork)) return TxError.UnsupportedTransactionType;
     if (tx.gas_limit > block_ctx.block_gas_limit) return TxError.BlockGasLimitExceeded;
@@ -483,7 +560,8 @@ pub fn processTransactionWithOptions(
     const current_nonce = sm.getNonce(caller) catch |err| return stateError(err);
     if (!options.skip_nonce_validation and current_nonce != tx.nonce) return TxError.NonceMismatch;
 
-    var intrinsic = intrinsicGasForFork(tx.data, tx.to == null, hardfork);
+    const zero_bytes = countZeroBytes(tx.data);
+    var intrinsic = try intrinsicGasFromZeroBytes(tx.data.len, zero_bytes, tx.to == null, hardfork);
     if (options.access_list) |access_list| {
         intrinsic = std.math.add(u64, intrinsic, primitives.AccessList.calculateAccessListGasCost(access_list)) catch return TxError.IntrinsicGasExceedsLimit;
     }
@@ -493,7 +571,7 @@ pub fn processTransactionWithOptions(
         intrinsic = std.math.add(u64, intrinsic, auth_intrinsic) catch return TxError.IntrinsicGasExceedsLimit;
     }
     if (intrinsic > tx.gas_limit) return TxError.IntrinsicGasExceedsLimit;
-    const gas_floor = try transactionGasFloorForFork(tx.data, hardfork);
+    const gas_floor = try transactionGasFloorFromZeroBytes(tx.data.len, zero_bytes, hardfork);
     if (gas_floor > tx.gas_limit) return TxError.IntrinsicGasExceedsLimit;
 
     const is_dynamic_fee = switch (options.receipt_type) {
@@ -510,14 +588,20 @@ pub fn processTransactionWithOptions(
         }
     }
 
-    const blob_gas_used: u256 = if (options.receipt_type == .eip4844) options.blob_gas_used orelse 0 else 0;
-    if (hardfork.isAtLeast(.OSAKA) and blob_gas_used > tx_encoding.MAX_BLOBS_PER_TRANSACTION * blob_fee.GAS_PER_BLOB) {
+    const blob_hashes: []const [32]u8 = if (options.receipt_type == .eip4844) (options.blob_versioned_hashes orelse &.{}) else &.{};
+    if (options.receipt_type == .eip4844 and hardfork.isAtLeast(.OSAKA) and blob_hashes.len > tx_encoding.MAX_BLOBS_PER_TRANSACTION) {
+        return TxError.TooManyBlobs;
+    }
+    const blob_gas_used: u256 = if (options.receipt_type == .eip4844)
+        options.blob_gas_used orelse (@as(u256, blob_hashes.len) * @as(u256, blob_fee.GAS_PER_BLOB))
+    else
+        0;
+    if (hardfork.isAtLeast(.OSAKA) and blob_gas_used > @as(u256, tx_encoding.MAX_BLOBS_PER_TRANSACTION) * @as(u256, blob_fee.GAS_PER_BLOB)) {
         return TxError.TooManyBlobs;
     }
     if (!options.skip_fee_validation and options.receipt_type == .eip4844) {
-        const hashes = options.blob_versioned_hashes orelse &.{};
-        if (hashes.len == 0) return TxError.EmptyBlobHashes;
-        for (hashes) |hash| {
+        if (blob_hashes.len == 0) return TxError.EmptyBlobHashes;
+        for (blob_hashes) |hash| {
             if (hash[0] != BLOB_VERSIONED_HASH_VERSION_KZG) return TxError.InvalidBlobVersionedHash;
         }
     }
@@ -599,17 +683,53 @@ pub fn processTransactionWithOptions(
         &applied_authorities,
     ) catch |err| return stateError(err);
 
-    sm.checkpoint() catch |err| return stateError(err);
-    var evm_checkpoint_open = true;
-    errdefer if (evm_checkpoint_open) sm.revert();
+    const target_code: []const u8 = if (tx.to) |to|
+        sm.getCode(to) catch |err| return stateError(err)
+    else
+        &.{};
+
+    // Fast path for plain EOA-to-EOA native ETH transfers on Spurious Dragon+:
+    // skips the inner state checkpoint and full EVM instantiation when `to` has no
+    // code, is not a precompile, and no external backend/precompile override targets `to`.
+    const is_fast_eoa_transfer = tx.to != null and
+        target_code.len == 0 and
+        adapter != null and
+        adapter.?.balance_changes == null and
+        findPrecompileOverride(effective_precompile_overrides, tx.to.?) == null and
+        options.backend == .guillotine_mini and
+        hardfork.isAtLeast(.SPURIOUS_DRAGON) and
+        !guillotine_mini.evm.isPrecompileAddress(tx.to.?, hardfork);
 
     const execution_gas = tx.gas_limit - intrinsic;
 
+    if (!is_fast_eoa_transfer) {
+        sm.checkpoint() catch |err| return stateError(err);
+    }
+    var evm_checkpoint_open = !is_fast_eoa_transfer;
+    errdefer if (evm_checkpoint_open) sm.revert();
+
     var result = blk: {
-        const target_code: []const u8 = if (tx.to) |to|
-            sm.getCode(to) catch |err| return stateError(err)
-        else
-            &.{};
+        if (is_fast_eoa_transfer) {
+            const to = tx.to.?;
+            if (tx.value > 0) {
+                if (balance_after_prepay < tx.value) return TxError.InsufficientBalance;
+                if (!caller.equals(to)) {
+                    const target_balance = sm.getBalance(to) catch |err| return stateError(err);
+                    sm.setBalance(caller, balance_after_prepay - tx.value) catch |err| return stateError(err);
+                    sm.setBalance(to, std.math.add(u256, target_balance, tx.value) catch return TxError.StateError) catch |err| return stateError(err);
+                }
+            } else {
+                try deleteTouchedEmptyAccount(sm, adapter, to);
+            }
+            break :blk evm_backend.ExecutionResult{
+                .success = true,
+                .gas_left = execution_gas,
+                .output = &.{},
+                .refund_counter = 0,
+                .logs = &.{},
+                .created_address = null,
+            };
+        }
 
         if (tx.to) |to| {
             if (target_code.len == 0) {
@@ -651,6 +771,9 @@ pub fn processTransactionWithOptions(
             .warm_addresses = warm_authorities.items,
             .blob_versioned_hashes = options.blob_versioned_hashes,
             .precompile_overrides = effective_precompile_overrides,
+            .reusable_evm = options.reusable_evm,
+            .capture_output = options.capture_output != null,
+            .borrow_reusable_result = options.reusable_evm != null,
         }) catch |err| return switch (err) {
             error.OutOfMemory => TxError.OutOfMemory,
             error.EvmInitError => TxError.EvmInitError,
@@ -674,20 +797,14 @@ pub fn processTransactionWithOptions(
         captured_output = allocator.dupe(u8, captured) catch return TxError.OutOfMemory;
     }
 
-    if (result.success) {
-        // Write inside the EVM checkpoint. A failure here must unwind exactly
-        // the two open checkpoints; writing after the commit left the flag set
-        // and reverted one checkpoint too many, into the caller's journal.
-        if (hardfork.isBefore(.SPURIOUS_DRAGON)) {
-            if (result.created_address) |created| {
-                sm.setNonce(created, 0) catch |err| return stateError(err);
-            }
+    if (evm_checkpoint_open) {
+        if (result.success) {
+            sm.commit();
+        } else {
+            sm.revert();
         }
-        sm.commit();
-    } else {
-        sm.revert();
+        evm_checkpoint_open = false;
     }
-    evm_checkpoint_open = false;
 
     const gas_consumed = if (result.gas_left > execution_gas) 0 else execution_gas - result.gas_left;
     // EIP-7623: the refund cap is computed on the non-floored gas
@@ -722,6 +839,11 @@ pub fn processTransactionWithOptions(
         // nothing. A beneficiary that exists and is empty is deleted here, so
         // every caller gets the rule, not only the block builder.
         try deleteTouchedEmptyAccount(sm, adapter, block_ctx.block_coinbase);
+    } else {
+        // Pre-Spurious Dragon: zero-fee transactions still touch the block
+        // beneficiary and materialize an empty account in state.
+        const coinbase_balance = sm.getBalance(block_ctx.block_coinbase) catch |err| return stateError(err);
+        sm.setBalance(block_ctx.block_coinbase, coinbase_balance) catch |err| return stateError(err);
     }
 
     if (options.touched_accounts) |touched| {
@@ -866,10 +988,7 @@ fn deleteTouchedEmptyAccount(
     if (journal.fork_backend != null) return;
     _ = journal.account_cache.delete(address);
     _ = journal.contract_cache.delete(address);
-    if (journal.storage_cache.cache.fetchRemove(address)) |entry| {
-        var slots = entry.value;
-        slots.deinit();
-    }
+    journal.storage_cache.deleteAccount(address);
 }
 
 fn isValidDelegationCode(code: []const u8) bool {

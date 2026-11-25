@@ -6,10 +6,10 @@
 //! stack and asserts bit-exact agreement after every operation.
 //! Part B drives the same machine from a byte stream under `std.testing.fuzz`.
 //!
-//! Tests named `known bug: ...` assert the correct behavior for defects found
-//! while reading the code. They are skipped unless the environment variable
-//! `ZEVM_FUZZ_KNOWN_BUGS` is set, because each one fails (or panics) until the
-//! upstream defect is patched. See the fuzz log report for file:line details.
+//! Tests named `known bug: ...` assert the correct behavior for upstream
+//! defects that are still open (currently only `primitives.Trie.delete_at`
+//! branch collapse in `voltaire`). They are skipped unless `ZEVM_FUZZ_KNOWN_BUGS`
+//! is set. All previously fixed StateManager/Trie defects run unconditionally.
 
 const std = @import("std");
 const primitives = @import("primitives");
@@ -50,10 +50,6 @@ const slot_keys = [slot_count]u256{
 
 /// A storage key no operation ever writes; it must always read zero.
 const untouched_slot_key: u256 = 0xdead_beef;
-
-fn knownBugReprosEnabled() bool {
-    return std.process.hasEnvVarConstant("ZEVM_FUZZ_KNOWN_BUGS");
-}
 
 fn codeHash(code: []const u8) [32]u8 {
     if (code.len == 0) return primitives.State.EMPTY_CODE_HASH;
@@ -291,9 +287,6 @@ const Machine = struct {
     expected_change_count: usize = 0,
     depth_limit: usize = max_depth,
     trie_checks_left: usize = std.math.maxInt(usize),
-    /// Counts revertToSnapshot calls withheld because they would hit the
-    /// known usize underflow in StateManager.revertToSnapshot.
-    stale_snapshot_skips: usize = 0,
 
     fn deinit(self: *Machine) void {
         self.reference.deinit(std.testing.allocator);
@@ -415,15 +408,7 @@ const Machine = struct {
                     try std.testing.expectError(error.InvalidSnapshot, self.db.state.revertToSnapshot(id));
                     return;
                 };
-                if (target > self.reference.depth()) {
-                    // Known bug: StateManager.revertToSnapshot computes
-                    // `current_depth - target_depth` in usize and underflows
-                    // when plain revert()/commit() already unwound past the
-                    // snapshot. Withheld here so the suite does not panic;
-                    // asserted by the gated "known bug" test below.
-                    self.stale_snapshot_skips += 1;
-                    return;
-                }
+                try std.testing.expect(target < self.reference.depth());
                 try self.db.state.revertToSnapshot(id);
                 self.reference.revertToSnapshot(id);
             },
@@ -508,12 +493,8 @@ const Machine = struct {
     /// Rebuild the live account trie from the current StateManager view, check
     /// every leaf against the model, and require the same 32-byte root as a
     /// fresh Database populated straight from the model in a shuffled order.
-    ///
-    /// The trie is cleared first because Database has no way to drop leaves of
-    /// reverted or deleted accounts (see the gated "known bug" tests).
     fn checkTrie(self: *Machine, order_seed: u64) !void {
         const allocator = std.testing.allocator;
-        self.db.accounts.account_trie.clear();
         for (universe_addresses) |address| {
             try self.db.syncAccountToTrie(allocator, address);
         }
@@ -1131,12 +1112,11 @@ test "property: slot set nonzero then back to zero equals never touching the slo
 }
 
 // ---------------------------------------------------------------------------
-// Known-bug repros. Skipped unless ZEVM_FUZZ_KNOWN_BUGS is set.
+// Regression tests for previously fixed StateManager/Trie defects, plus
+// remaining upstream known-bug repros (skipped unless ZEVM_FUZZ_KNOWN_BUGS).
 // ---------------------------------------------------------------------------
 
-test "known bug: revertToSnapshot on a snapshot already unwound by revert must not underflow" {
-    if (!knownBugReprosEnabled()) return error.SkipZigTest;
-
+test "revertToSnapshot on a snapshot already unwound by revert must not underflow" {
     var state = try state_manager.StateManager.init(std.testing.allocator, null);
     defer state.deinit();
 
@@ -1145,14 +1125,10 @@ test "known bug: revertToSnapshot on a snapshot already unwound by revert must n
     state.revert(); // depth 1
     state.revert(); // depth 0, below the recorded snapshot depth
 
-    // Today: `current_depth - target_depth` underflows usize (panic in safe
-    // builds, a ~2^64-iteration loop otherwise).
     try std.testing.expectError(error.InvalidSnapshot, state.revertToSnapshot(id));
 }
 
-test "known bug: revertToSnapshot after commit must restore the snapshot or reject the id" {
-    if (!knownBugReprosEnabled()) return error.SkipZigTest;
-
+test "revertToSnapshot after commit rejects the consumed snapshot id" {
     var state = try state_manager.StateManager.init(std.testing.allocator, null);
     defer state.deinit();
     const address = universe_addresses[3];
@@ -1160,9 +1136,8 @@ test "known bug: revertToSnapshot after commit must restore the snapshot or reje
     try state.setBalance(address, 1000);
     const id = try state.snapshot();
     try state.setBalance(address, 2000);
-    state.commit(); // drops the snapshot's checkpoint; the id stays registered
+    state.commit(); // drops the snapshot's checkpoint and consumes the id
 
-    // Today: returns success without restoring anything.
     if (state.revertToSnapshot(id)) |_| {
         try std.testing.expectEqual(@as(u256, 1000), try state.getBalance(address));
     } else |err| {
@@ -1170,9 +1145,7 @@ test "known bug: revertToSnapshot after commit must restore the snapshot or reje
     }
 }
 
-test "known bug: re-syncing an unchanged account into the trie must not leak" {
-    if (!knownBugReprosEnabled()) return error.SkipZigTest;
-
+test "re-syncing an unchanged account into the trie must not leak" {
     const allocator = std.testing.allocator;
     var db = try database.Database.init(allocator, null);
     defer db.deinit(allocator);
@@ -1180,18 +1153,13 @@ test "known bug: re-syncing an unchanged account into the trie must not leak" {
     try db.state.setBalance(universe_addresses[3], 5);
     try db.syncAccountToTrie(allocator, universe_addresses[3]);
     const first_root = db.accounts.stateRoot() orelse return error.MissingStateRoot;
-    // Today: Trie.store_node re-inserts a node whose hash is already a key;
-    // the map keeps the old key, so the new key string and the old node's
-    // heap data leak (reported by std.testing.allocator at test exit).
     try db.syncAccountToTrie(allocator, universe_addresses[3]);
     try db.syncCachedAccountsToTrie(allocator);
     const second_root = db.accounts.stateRoot() orelse return error.MissingStateRoot;
     try std.testing.expectEqualSlices(u8, &first_root, &second_root);
 }
 
-test "known bug: Database state root must equal the canonical secure MPT root" {
-    if (!knownBugReprosEnabled()) return error.SkipZigTest;
-
+test "Database state root equals the canonical secure MPT root" {
     const allocator = std.testing.allocator;
     var db = try database.Database.init(allocator, null);
     defer db.deinit(allocator);
@@ -1217,8 +1185,6 @@ test "known bug: Database state root must equal the canonical secure MPT root" {
         encoded_count += 1;
     }
 
-    // Today: Trie.hash_node RLP-encodes every list item twice and never
-    // inlines short nodes, so the root is deterministic but not canonical.
     const canonical_root = try primitives.TrieHash.secure_trie_root(allocator, &keys, &values);
     const actual_root = db.accounts.stateRoot() orelse return error.MissingStateRoot;
     try std.testing.expectEqualSlices(u8, &canonical_root, &actual_root);
@@ -1248,8 +1214,10 @@ test "a deleted account disappears from the state root after syncCachedAccountsT
 }
 
 test "known bug: Accounts.remove must restore the root of the smaller trie" {
-    if (!knownBugReprosEnabled()) return error.SkipZigTest;
-
+    // Upstream bug still open in voltaire `primitives/trie.zig` (`Trie.delete_at`):
+    // deleting a child from a Branch only collapses when `new_branch.is_empty()`
+    // and leaves a single-child Branch instead of collapsing it back into a Leaf
+    // or Extension.
     const allocator = std.testing.allocator;
     const keep_account = primitives.AccountState.AccountState.from(.{ .nonce = 1, .balance = 100 });
     const drop_account = primitives.AccountState.AccountState.from(.{ .nonce = 2, .balance = 200 });
@@ -1259,8 +1227,6 @@ test "known bug: Accounts.remove must restore the root of the smaller trie" {
     try reference_db.accounts.put(allocator, universe_addresses[3], &keep_account);
     const expected_root = reference_db.accounts.stateRoot() orelse return error.MissingStateRoot;
 
-    // Today: Trie.delete_at leaves a one-child branch instead of collapsing
-    // it back into a leaf, so the root differs from the insert-only trie.
     var db = try database.Database.init(allocator, null);
     defer db.deinit(allocator);
     try db.accounts.put(allocator, universe_addresses[3], &keep_account);
@@ -1283,11 +1249,7 @@ fn checkpointUnderAllocationFailure(allocator: std.mem.Allocator) !void {
     state.revert();
 }
 
-test "known bug: checkpoint must not leak when an allocation fails" {
-    if (!knownBugReprosEnabled()) return error.SkipZigTest;
-
-    // Today: AccountCache/StorageCache/ContractCache.checkpoint build the
-    // snapshot map without errdefer, so a failed put leaks the partial copy.
+test "checkpoint must not leak when an allocation fails" {
     try std.testing.checkAllAllocationFailures(std.testing.allocator, checkpointUnderAllocationFailure, .{});
 }
 

@@ -166,18 +166,24 @@ pub const ChainConfig = struct {
     /// genesis `config`). Null means mainnet's contract.
     deposit_contract_address: ?primitives.Address = null,
 
-    pub fn hasOsaka(self: ChainConfig) bool {
+    pub fn hasOsaka(self: *const ChainConfig) bool {
         return self.osaka_timestamp < std.math.maxInt(u64);
     }
 
-    pub fn hasPrague(self: ChainConfig) bool {
+    pub fn hasPrague(self: *const ChainConfig) bool {
         return self.prague_timestamp < std.math.maxInt(u64) or self.hasOsaka();
     }
 
-    pub fn hasCancun(self: ChainConfig) bool {
+    pub fn hasCancun(self: *const ChainConfig) bool {
         return self.cancun_timestamp < std.math.maxInt(u64) or self.hasPrague();
     }
 };
+
+const UNSCHEDULED: u64 = std.math.maxInt(u64);
+
+inline fn isActivated(current: u64, activation: u64) bool {
+    return activation != UNSCHEDULED and current >= activation;
+}
 
 pub const ForkOrderError = error{
     UnorderedBlockForks,
@@ -192,6 +198,10 @@ pub const ForkOrderError = error{
 /// `osaka_timestamp < prague_timestamp`, `resolveHardforkWithConfig` never
 /// returns Prague.
 pub fn validateForkOrder(config: ChainConfig) ForkOrderError!void {
+    return validateForkOrderPtr(&config);
+}
+
+pub fn validateForkOrderPtr(config: *const ChainConfig) ForkOrderError!void {
     const block_forks = [_]u64{
         config.homestead_block,
         config.dao_block,
@@ -219,7 +229,9 @@ pub fn validateForkOrder(config: ChainConfig) ForkOrderError!void {
     if (!isNonDecreasing(&timestamp_forks)) return error.UnorderedTimestampForks;
 
     for (config.blob_schedule.entries()) |entry| {
-        if (entry.timestamp < config.osaka_timestamp) return error.BlobScheduleBeforeOsaka;
+        if (config.osaka_timestamp == UNSCHEDULED or entry.timestamp < config.osaka_timestamp) {
+            return error.BlobScheduleBeforeOsaka;
+        }
     }
 }
 
@@ -232,28 +244,32 @@ fn isNonDecreasing(values: []const u64) bool {
 }
 
 pub fn resolveHardfork(block_number: u64, timestamp: u64) primitives.Hardfork {
-    return resolveHardforkWithConfig(MAINNET_CHAIN_CONFIG, block_number, timestamp);
+    return resolveHardforkWithConfigPtr(&MAINNET_CHAIN_CONFIG, block_number, timestamp);
 }
 
 pub fn resolveHardforkWithConfig(config: ChainConfig, block_number: u64, timestamp: u64) primitives.Hardfork {
-    if (timestamp >= config.osaka_timestamp) return .OSAKA;
-    if (timestamp >= config.prague_timestamp) return .PRAGUE;
-    if (timestamp >= config.cancun_timestamp) return .CANCUN;
-    if (timestamp >= config.shanghai_timestamp) return .SHANGHAI;
-    if (block_number >= config.merge_block) return .MERGE;
-    if (block_number >= config.gray_glacier_block) return .GRAY_GLACIER;
-    if (block_number >= config.arrow_glacier_block) return .ARROW_GLACIER;
-    if (block_number >= config.london_block) return .LONDON;
-    if (block_number >= config.berlin_block) return .BERLIN;
-    if (block_number >= config.muir_glacier_block) return .MUIR_GLACIER;
-    if (block_number >= config.istanbul_block) return .ISTANBUL;
-    if (block_number >= config.petersburg_block) return .PETERSBURG;
-    if (block_number >= config.constantinople_block) return .CONSTANTINOPLE;
-    if (block_number >= config.byzantium_block) return .BYZANTIUM;
-    if (block_number >= config.spurious_dragon_block) return .SPURIOUS_DRAGON;
-    if (block_number >= config.tangerine_whistle_block) return .TANGERINE_WHISTLE;
-    if (block_number >= config.dao_block) return .DAO;
-    if (block_number >= config.homestead_block) return .HOMESTEAD;
+    return resolveHardforkWithConfigPtr(&config, block_number, timestamp);
+}
+
+pub fn resolveHardforkWithConfigPtr(config: *const ChainConfig, block_number: u64, timestamp: u64) primitives.Hardfork {
+    if (isActivated(timestamp, config.osaka_timestamp)) return .OSAKA;
+    if (isActivated(timestamp, config.prague_timestamp)) return .PRAGUE;
+    if (isActivated(timestamp, config.cancun_timestamp)) return .CANCUN;
+    if (isActivated(timestamp, config.shanghai_timestamp)) return .SHANGHAI;
+    if (isActivated(block_number, config.merge_block)) return .MERGE;
+    if (isActivated(block_number, config.gray_glacier_block)) return .GRAY_GLACIER;
+    if (isActivated(block_number, config.arrow_glacier_block)) return .ARROW_GLACIER;
+    if (isActivated(block_number, config.london_block)) return .LONDON;
+    if (isActivated(block_number, config.berlin_block)) return .BERLIN;
+    if (isActivated(block_number, config.muir_glacier_block)) return .MUIR_GLACIER;
+    if (isActivated(block_number, config.istanbul_block)) return .ISTANBUL;
+    if (isActivated(block_number, config.petersburg_block)) return .PETERSBURG;
+    if (isActivated(block_number, config.constantinople_block)) return .CONSTANTINOPLE;
+    if (isActivated(block_number, config.byzantium_block)) return .BYZANTIUM;
+    if (isActivated(block_number, config.spurious_dragon_block)) return .SPURIOUS_DRAGON;
+    if (isActivated(block_number, config.tangerine_whistle_block)) return .TANGERINE_WHISTLE;
+    if (isActivated(block_number, config.dao_block)) return .DAO;
+    if (isActivated(block_number, config.homestead_block)) return .HOMESTEAD;
     return .FRONTIER;
 }
 
@@ -349,4 +365,36 @@ test "validateForkOrder rejects unordered forks and early BPO entries" {
     config = ChainConfig{};
     config.osaka_timestamp = MAINNET_BPO1.timestamp + 1;
     try std.testing.expectError(error.BlobScheduleBeforeOsaka, validateForkOrder(config));
+}
+
+test "unscheduled maxInt(u64) forks never activate even at timestamp or block maxInt(u64)" {
+    const max_u64 = std.math.maxInt(u64);
+    const cancun_only = ChainConfig{
+        .cancun_timestamp = 0,
+        .prague_timestamp = max_u64,
+        .osaka_timestamp = max_u64,
+    };
+    try std.testing.expectEqual(primitives.Hardfork.CANCUN, resolveHardforkWithConfig(cancun_only, max_u64, max_u64));
+
+    const frontier_only = ChainConfig{
+        .homestead_block = max_u64,
+        .dao_block = max_u64,
+        .tangerine_whistle_block = max_u64,
+        .spurious_dragon_block = max_u64,
+        .byzantium_block = max_u64,
+        .constantinople_block = max_u64,
+        .petersburg_block = max_u64,
+        .istanbul_block = max_u64,
+        .muir_glacier_block = max_u64,
+        .berlin_block = max_u64,
+        .london_block = max_u64,
+        .arrow_glacier_block = max_u64,
+        .gray_glacier_block = max_u64,
+        .merge_block = max_u64,
+        .shanghai_timestamp = max_u64,
+        .cancun_timestamp = max_u64,
+        .prague_timestamp = max_u64,
+        .osaka_timestamp = max_u64,
+    };
+    try std.testing.expectEqual(primitives.Hardfork.FRONTIER, resolveHardforkWithConfig(frontier_only, max_u64, max_u64));
 }

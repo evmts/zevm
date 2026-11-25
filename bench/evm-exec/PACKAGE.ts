@@ -1,0 +1,25 @@
+import { benchSuite } from "../suite.ts"
+
+const suite = benchSuite({
+  name: "evm-exec",
+  summary: "EVM interpreter throughput (Mgas/s), precompiles, crypto primitives, and state-scale benchmarks",
+  srcs: [
+    "src/blob_fee.zig",
+    "src/block_builder.zig",
+    "src/console_log.zig",
+    "src/database/database.zig",
+    "src/evm_backend.zig",
+    "src/evm_overrides.zig",
+    "src/hardfork_schedule.zig",
+    "src/host_adapter.zig",
+    "src/incremental_trie.zig",
+    "src/precompile_compat.zig",
+    "src/rpc/dev_runtime.zig",
+    "src/system_contracts.zig",
+    "src/telemetry.zig",
+    "src/transaction_encoding.zig",
+    "src/tx_processor.zig",
+  ],
+})
+
+export const Package = suite.Package

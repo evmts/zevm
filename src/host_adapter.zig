@@ -3,6 +3,7 @@ const primitives = @import("primitives");
 const state_manager = @import("state-manager");
 const guillotine_mini = @import("guillotine_mini");
 const console_log = @import("console_log.zig");
+const telemetry = @import("telemetry.zig");
 
 pub const HostAdapter = struct {
     state: *state_manager.StateManager,
@@ -49,6 +50,7 @@ pub const HostAdapter = struct {
         .getNonce = getNonceVTable,
         .setNonce = setNonceVTable,
         .accountExists = accountExistsVTable,
+        .accountHasStorage = accountHasStorageVTable,
         .deleteAccount = deleteAccountVTable,
     };
 
@@ -79,37 +81,83 @@ pub const HostAdapter = struct {
     }
 
     pub fn getBalance(self: *HostAdapter, address: primitives.Address) Error!u256 {
-        return self.state.getBalance(address) catch |err| return hostErrorToError(mapStateReadError(err));
+        const prof = telemetry.currentBlockProfile();
+        const t0 = if (prof != null) telemetry.nowNs() else 0;
+        const val = self.state.getBalance(address) catch |err| return hostErrorToError(mapStateReadError(err));
+        if (prof) |p| {
+            p.host_account_reads += 1;
+            p.host_state_ns +|= telemetry.elapsedNs(t0);
+        }
+        return val;
     }
 
     pub fn setBalance(self: *HostAdapter, address: primitives.Address, balance: u256) Error!void {
-        const before = if (self.balance_changes != null) self.state.getBalance(address) catch 0 else 0;
+        const prof = telemetry.currentBlockProfile();
+        const t0 = if (prof != null) telemetry.nowNs() else 0;
+        const before = if (self.balance_changes != null)
+            self.state.getBalance(address) catch |err| return hostErrorToError(mapStateReadError(err))
+        else
+            0;
         self.state.setBalance(address, balance) catch |err| return hostErrorToError(mapStateWriteError(err));
         self.recordBalanceChange(address, before, balance);
+        if (prof) |p| p.host_state_ns +|= telemetry.elapsedNs(t0);
     }
 
     pub fn getCode(self: *HostAdapter, address: primitives.Address) Error![]const u8 {
-        return self.state.getCode(address) catch |err| return hostErrorToError(mapStateReadError(err));
+        const prof = telemetry.currentBlockProfile();
+        const t0 = if (prof != null) telemetry.nowNs() else 0;
+        const code = self.state.getCode(address) catch |err| return hostErrorToError(mapStateReadError(err));
+        if (prof) |p| {
+            p.host_code_reads += 1;
+            p.host_state_ns +|= telemetry.elapsedNs(t0);
+        }
+        return code;
     }
 
     pub fn setCode(self: *HostAdapter, address: primitives.Address, code: []const u8) Error!void {
+        const prof = telemetry.currentBlockProfile();
+        const t0 = if (prof != null) telemetry.nowNs() else 0;
         self.state.setCode(address, code) catch |err| return hostErrorToError(mapStateWriteError(err));
+        if (prof) |p| p.host_state_ns +|= telemetry.elapsedNs(t0);
     }
 
     pub fn getStorage(self: *HostAdapter, address: primitives.Address, slot: u256) Error!u256 {
-        return self.state.getStorage(address, slot) catch |err| return hostErrorToError(mapStateReadError(err));
+        const prof = telemetry.currentBlockProfile();
+        const t0 = if (prof != null) telemetry.nowNs() else 0;
+        const val = self.state.getStorage(address, slot) catch |err| return hostErrorToError(mapStateReadError(err));
+        if (prof) |p| {
+            p.host_sload_count += 1;
+            p.host_state_ns +|= telemetry.elapsedNs(t0);
+        }
+        return val;
     }
 
     pub fn setStorage(self: *HostAdapter, address: primitives.Address, slot: u256, value: u256) Error!void {
+        const prof = telemetry.currentBlockProfile();
+        const t0 = if (prof != null) telemetry.nowNs() else 0;
         self.state.setStorage(address, slot, value) catch |err| return hostErrorToError(mapStateWriteError(err));
+        if (prof) |p| {
+            p.host_sstore_count += 1;
+            p.host_state_ns +|= telemetry.elapsedNs(t0);
+        }
     }
 
     pub fn getNonce(self: *HostAdapter, address: primitives.Address) Error!u64 {
-        return self.state.getNonce(address) catch |err| return hostErrorToError(mapStateReadError(err));
+        const prof = telemetry.currentBlockProfile();
+        const t0 = if (prof != null) telemetry.nowNs() else 0;
+        const val = self.state.getNonce(address) catch |err| return hostErrorToError(mapStateReadError(err));
+        if (prof) |p| {
+            p.host_account_reads += 1;
+            p.host_state_ns +|= telemetry.elapsedNs(t0);
+        }
+        return val;
     }
 
     pub fn setNonce(self: *HostAdapter, address: primitives.Address, nonce: u64) Error!void {
+        const prof = telemetry.currentBlockProfile();
+        const t0 = if (prof != null) telemetry.nowNs() else 0;
         self.state.setNonce(address, nonce) catch |err| return hostErrorToError(mapStateWriteError(err));
+        if (prof) |p| p.host_state_ns +|= telemetry.elapsedNs(t0);
     }
 
     /// Removes an account (SELFDESTRUCT and EIP-161 empty-account cleanup).
@@ -124,18 +172,19 @@ pub const HostAdapter = struct {
     /// Forked state: dropping the entries would make the next read fetch the
     /// remote account again and resurrect it. The account is overwritten with
     /// an empty tombstone instead: balance, nonce and code go through the
-    /// `StateManager` setters and every locally cached slot is zeroed.
+    /// `StateManager` setters and `markStorageCleared` zeroes cached slots
+    /// while suppressing fork fallback for unseen remote storage slots.
     pub fn deleteAccount(self: *HostAdapter, address: primitives.Address) Error!void {
-        const before = if (self.balance_changes != null) self.state.getBalance(address) catch 0 else 0;
+        const before = if (self.balance_changes != null)
+            self.state.getBalance(address) catch |err| return hostErrorToError(mapStateReadError(err))
+        else
+            0;
         const journal = &self.state.journaled_state;
 
         if (journal.fork_backend == null) {
             _ = journal.account_cache.delete(address);
             _ = journal.contract_cache.delete(address);
-            if (journal.storage_cache.cache.fetchRemove(address)) |entry| {
-                var slots = entry.value;
-                slots.deinit();
-            }
+            journal.storage_cache.deleteAccount(address);
         } else {
             // `putAccount` also resets the remote `code_hash` and `storage_root`.
             journal.putAccount(address, .{
@@ -145,11 +194,7 @@ pub const HostAdapter = struct {
                 .storage_root = primitives.Hash.ZERO,
             }) catch |err| return hostErrorToError(mapStateWriteError(err));
             self.state.setCode(address, &.{}) catch |err| return hostErrorToError(mapStateWriteError(err));
-            // Zero in place: `setStorage` during iteration could rehash the map.
-            if (journal.storage_cache.cache.getPtr(address)) |slots| {
-                var values = slots.valueIterator();
-                while (values.next()) |value| value.* = 0;
-            }
+            self.state.markStorageCleared(address) catch |err| return hostErrorToError(mapStateWriteError(err));
         }
         self.recordBalanceChange(address, before, 0);
     }
@@ -171,88 +216,114 @@ pub const HostAdapter = struct {
             !std.mem.eql(u8, &account.code_hash, &primitives.Hash.ZERO);
     }
 
+    /// EIP-7610: returns true if `address` has any non-zero storage slot
+    /// locally, or (when backed by a fork and not locally cleared) a non-empty
+    /// remote storage trie root.
+    pub fn accountHasStorage(self: *HostAdapter, address: primitives.Address) bool {
+        const journal = &self.state.journaled_state;
+        if (journal.storage_cache.cache.getPtr(address)) |slots| {
+            var it = slots.valueIterator();
+            while (it.next()) |value| {
+                if (value.* != 0) return true;
+            }
+        }
+        if (self.state.isStorageCleared(address)) return false;
+        if (journal.fork_backend != null) {
+            const account = self.state.getAccountReadOnly(address) catch |err| {
+                self.recordError(mapStateReadError(err));
+                return false;
+            };
+            return !std.mem.eql(u8, &account.storage_root, &primitives.State.EMPTY_TRIE_ROOT) and
+                !std.mem.eql(u8, &account.storage_root, &primitives.Hash.ZERO);
+        }
+        return false;
+    }
+
     pub fn accountIsEmpty(self: *HostAdapter, address: primitives.Address) Error!bool {
         const account = self.state.journaled_state.getAccount(address) catch |err|
             return hostErrorToError(mapStateReadError(err));
+        if (account.balance != 0 or account.nonce != 0) return false;
         const code = self.state.getCode(address) catch |err| return hostErrorToError(mapStateReadError(err));
-        return account.balance == 0 and account.nonce == 0 and code.len == 0;
+        return code.len == 0;
     }
 
     fn getBalanceVTable(ptr: *anyopaque, address: primitives.Address) u256 {
         const self: *HostAdapter = @ptrCast(@alignCast(ptr));
-        return self.state.getBalance(address) catch |err| {
-            self.recordError(mapStateReadError(err));
+        return self.getBalance(address) catch |err| {
+            self.recordError(errorToHostError(err));
             return 0;
         };
     }
 
     fn setBalanceVTable(ptr: *anyopaque, address: primitives.Address, balance: u256) void {
         const self: *HostAdapter = @ptrCast(@alignCast(ptr));
-        const before = if (self.balance_changes != null) self.state.getBalance(address) catch 0 else 0;
-        self.state.setBalance(address, balance) catch |err| {
-            self.recordError(mapStateWriteError(err));
-            return;
+        self.setBalance(address, balance) catch |err| {
+            self.recordError(errorToHostError(err));
         };
-        self.recordBalanceChange(address, before, balance);
     }
 
     fn getCodeVTable(ptr: *anyopaque, address: primitives.Address) []const u8 {
         const self: *HostAdapter = @ptrCast(@alignCast(ptr));
-        return self.state.getCode(address) catch |err| {
-            self.recordError(mapStateReadError(err));
+        return self.getCode(address) catch |err| {
+            self.recordError(errorToHostError(err));
             return &[_]u8{};
         };
     }
 
     fn setCodeVTable(ptr: *anyopaque, address: primitives.Address, code: []const u8) void {
         const self: *HostAdapter = @ptrCast(@alignCast(ptr));
-        self.state.setCode(address, code) catch |err| {
-            self.recordError(mapStateWriteError(err));
+        self.setCode(address, code) catch |err| {
+            self.recordError(errorToHostError(err));
         };
     }
 
     fn getStorageVTable(ptr: *anyopaque, address: primitives.Address, slot: u256) u256 {
         const self: *HostAdapter = @ptrCast(@alignCast(ptr));
-        return self.state.getStorage(address, slot) catch |err| {
-            self.recordError(mapStateReadError(err));
+        return self.getStorage(address, slot) catch |err| {
+            self.recordError(errorToHostError(err));
             return 0;
         };
     }
 
     fn setStorageVTable(ptr: *anyopaque, address: primitives.Address, slot: u256, value: u256) void {
         const self: *HostAdapter = @ptrCast(@alignCast(ptr));
-        self.state.setStorage(address, slot, value) catch |err| {
-            self.recordError(mapStateWriteError(err));
+        self.setStorage(address, slot, value) catch |err| {
+            self.recordError(errorToHostError(err));
         };
     }
 
     fn getNonceVTable(ptr: *anyopaque, address: primitives.Address) u64 {
         const self: *HostAdapter = @ptrCast(@alignCast(ptr));
-        return self.state.getNonce(address) catch |err| {
-            self.recordError(mapStateReadError(err));
+        return self.getNonce(address) catch |err| {
+            self.recordError(errorToHostError(err));
             return 0;
         };
     }
 
     fn setNonceVTable(ptr: *anyopaque, address: primitives.Address, nonce: u64) void {
         const self: *HostAdapter = @ptrCast(@alignCast(ptr));
-        self.state.setNonce(address, nonce) catch |err| {
-            self.recordError(mapStateWriteError(err));
+        self.setNonce(address, nonce) catch |err| {
+            self.recordError(errorToHostError(err));
         };
     }
 
     fn accountExistsVTable(ptr: *anyopaque, address: primitives.Address) bool {
         const self: *HostAdapter = @ptrCast(@alignCast(ptr));
         return self.accountExists(address) catch |err| {
-            self.recordError(mapStateReadError(err));
+            self.recordError(errorToHostError(err));
             return false;
         };
+    }
+
+    fn accountHasStorageVTable(ptr: *anyopaque, address: primitives.Address) bool {
+        const self: *HostAdapter = @ptrCast(@alignCast(ptr));
+        return self.accountHasStorage(address);
     }
 
     fn deleteAccountVTable(ptr: *anyopaque, address: primitives.Address) void {
         const self: *HostAdapter = @ptrCast(@alignCast(ptr));
         self.deleteAccount(address) catch |err| {
-            self.recordError(mapStateWriteError(err));
+            self.recordError(errorToHostError(err));
         };
     }
 
@@ -295,6 +366,18 @@ pub const HostAdapter = struct {
             error.InvalidRequest => .invalid_request,
             error.FileNotFound, error.KeyNotFound, error.MissingKey, error.NoEntry, error.NotFound => .missing_key,
             else => .state_write_failed,
+        };
+    }
+
+    fn errorToHostError(err: Error) HostError {
+        return switch (err) {
+            error.StateReadFailed => .state_read_failed,
+            error.StateWriteFailed => .state_write_failed,
+            error.MissingKey => .missing_key,
+            error.OutOfMemory => .out_of_memory,
+            error.RpcPending => .rpc_pending,
+            error.InvalidResponse => .invalid_response,
+            error.InvalidRequest => .invalid_request,
         };
     }
 

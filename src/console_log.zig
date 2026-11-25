@@ -9,14 +9,19 @@ pub const ADDRESS = primitives.Address{ .bytes = .{
 } };
 
 pub const DEFAULT_CAPACITY: usize = 4096;
+/// Maximum bytes captured per console.log entry to bound memory usage against
+/// adversarial calldata DoS. Oversized entries are truncated to this limit.
+pub const MAX_ENTRY_BYTES: usize = 64 * 1024;
 
-/// Node-owned FIFO ring buffer of raw calldata sent to the Hardhat console address.
-/// When full, the oldest entry is dropped.
+/// Node-owned O(1) circular FIFO ring buffer of raw calldata sent to the Hardhat
+/// console address. When full, the oldest entry is overwritten in O(1).
 pub const ConsoleLogBuffer = struct {
     allocator: std.mem.Allocator,
     capacity: usize = DEFAULT_CAPACITY,
     mutex: std.Thread.Mutex = .{},
-    entries: std.ArrayList([]u8) = .{},
+    slots: std.ArrayList([]u8) = .{},
+    head: usize = 0,
+    count: usize = 0,
 
     pub const Drained = struct {
         allocator: std.mem.Allocator,
@@ -38,31 +43,86 @@ pub const ConsoleLogBuffer = struct {
     }
 
     /// Records one console call. Capture is best effort: an allocation failure
-    /// drops the entry instead of failing the EVM call.
+    /// drops the entry instead of failing the EVM call. Payloads larger than
+    /// `MAX_ENTRY_BYTES` are truncated.
     pub fn record(self: *ConsoleLogBuffer, calldata: []const u8) void {
         if (self.capacity == 0) return;
-        const copy = self.allocator.dupe(u8, calldata) catch return;
+        const capped = calldata[0..@min(calldata.len, MAX_ENTRY_BYTES)];
+        const copy = self.allocator.dupe(u8, capped) catch return;
 
         self.mutex.lock();
         defer self.mutex.unlock();
-        if (self.entries.items.len >= self.capacity) {
-            self.allocator.free(self.entries.orderedRemove(0));
+
+        const cap = self.capacity;
+        if (cap == 0) {
+            self.allocator.free(copy);
+            return;
         }
-        self.entries.append(self.allocator, copy) catch self.allocator.free(copy);
+
+        // Handle dynamic capacity shrinkage if caller lowered `capacity` after recording.
+        while (self.count > cap) {
+            self.allocator.free(self.slots.items[self.head]);
+            self.head = (self.head + 1) % self.slots.items.len;
+            self.count -= 1;
+        }
+
+        if (self.count == 0) {
+            self.head = 0;
+            self.slots.items.len = 0;
+        }
+
+        if (self.count < cap) {
+            if (self.slots.items.len < cap) {
+                // If capacity grew after wrap-around, linearize in-place before appending.
+                if (self.head != 0) {
+                    std.mem.rotate([]u8, self.slots.items, self.head);
+                    self.slots.items.len = self.count;
+                    self.head = 0;
+                }
+                self.slots.append(self.allocator, copy) catch {
+                    self.allocator.free(copy);
+                    return;
+                };
+            } else {
+                const tail = (self.head + self.count) % self.slots.items.len;
+                self.slots.items[tail] = copy;
+            }
+            self.count += 1;
+        } else {
+            // Ring is full: O(1) overwrite of the oldest slot.
+            self.allocator.free(self.slots.items[self.head]);
+            self.slots.items[self.head] = copy;
+            self.head = (self.head + 1) % self.slots.items.len;
+        }
     }
 
     pub fn len(self: *ConsoleLogBuffer) usize {
         self.mutex.lock();
         defer self.mutex.unlock();
-        return self.entries.items.len;
+        return self.count;
     }
 
-    /// Removes and returns every captured entry in FIFO order. Caller calls `deinit`.
+    /// Removes and returns every captured entry in FIFO order without allocating.
+    /// Caller calls `deinit`.
     pub fn drain(self: *ConsoleLogBuffer) Drained {
         self.mutex.lock();
         defer self.mutex.unlock();
-        const entries = self.entries;
-        self.entries = .{};
+        var entries = self.slots;
+        const head = self.head;
+        const count = self.count;
+        self.slots = .{};
+        self.head = 0;
+        self.count = 0;
+
+        if (count == 0) {
+            entries.deinit(self.allocator);
+            entries = .{};
+        } else {
+            if (head != 0) {
+                std.mem.rotate([]u8, entries.items, head);
+            }
+            entries.items.len = count;
+        }
         return .{ .allocator = self.allocator, .entries = entries };
     }
 
@@ -112,20 +172,43 @@ test "ConsoleLogBuffer drains entries in FIFO order and clears" {
     try std.testing.expectEqual(@as(usize, 0), buffer.len());
 }
 
-test "ConsoleLogBuffer drops the oldest entry when full" {
+test "ConsoleLogBuffer drops the oldest entry when full across multiple wrap-arounds" {
     var buffer = ConsoleLogBuffer.init(std.testing.allocator);
     defer buffer.deinit();
-    buffer.capacity = 2;
+    buffer.capacity = 3;
 
-    buffer.record(&.{0x01});
-    buffer.record(&.{0x02});
-    buffer.record(&.{0x03});
+    for (1..10) |i| {
+        const byte = [_]u8{@intCast(i)};
+        buffer.record(&byte);
+    }
 
     var drained = buffer.drain();
     defer drained.deinit();
-    try std.testing.expectEqual(@as(usize, 2), drained.entries.items.len);
-    try std.testing.expectEqualSlices(u8, &.{0x02}, drained.entries.items[0]);
-    try std.testing.expectEqualSlices(u8, &.{0x03}, drained.entries.items[1]);
+    try std.testing.expectEqual(@as(usize, 3), drained.entries.items.len);
+    try std.testing.expectEqualSlices(u8, &.{7}, drained.entries.items[0]);
+    try std.testing.expectEqualSlices(u8, &.{8}, drained.entries.items[1]);
+    try std.testing.expectEqualSlices(u8, &.{9}, drained.entries.items[2]);
+}
+
+test "ConsoleLogBuffer truncates oversized entries to MAX_ENTRY_BYTES" {
+    const allocator = std.testing.allocator;
+    var buffer = ConsoleLogBuffer.init(allocator);
+    defer buffer.deinit();
+
+    const huge = try allocator.alloc(u8, MAX_ENTRY_BYTES + 1024);
+    defer allocator.free(huge);
+    @memset(huge, 0xab);
+    huge[0] = 0x11;
+    huge[MAX_ENTRY_BYTES - 1] = 0x22;
+
+    buffer.record(huge);
+
+    var drained = buffer.drain();
+    defer drained.deinit();
+    try std.testing.expectEqual(@as(usize, 1), drained.entries.items.len);
+    try std.testing.expectEqual(MAX_ENTRY_BYTES, drained.entries.items[0].len);
+    try std.testing.expectEqual(@as(u8, 0x11), drained.entries.items[0][0]);
+    try std.testing.expectEqual(@as(u8, 0x22), drained.entries.items[0][MAX_ENTRY_BYTES - 1]);
 }
 
 test "ConsoleLogBuffer precompile override succeeds with empty output and records calldata" {

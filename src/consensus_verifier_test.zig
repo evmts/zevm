@@ -1,5 +1,7 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const primitives = @import("primitives");
+const crypto = @import("crypto");
 const consensus_verifier = @import("consensus_verifier.zig");
 
 fn expectLightClientHeaderEqual(expected: primitives.LightClientHeader.LightClientHeader, actual: primitives.LightClientHeader.LightClientHeader) !void {
@@ -198,7 +200,7 @@ test "applyBootstrap initializes store correctly" {
         222,
     );
 
-    consensus_verifier.applyBootstrap(&store, bootstrap);
+    consensus_verifier.applyBootstrap(&store, &bootstrap);
 
     try expectLightClientHeaderEqual(store.finalized_header, bootstrap.header);
     try expectLightClientHeaderEqual(store.optimistic_header, bootstrap.header);
@@ -244,7 +246,7 @@ test "applyUpdate handles majority and non-majority correctly" {
         null,
     );
 
-    const low_checkpoint = consensus_verifier.applyUpdate(&store, low_update);
+    const low_checkpoint = consensus_verifier.applyUpdate(&store, &low_update);
     try std.testing.expect(low_checkpoint == null);
     try std.testing.expectEqual(@as(u64, 64), store.finalized_header.beacon.slot);
     try std.testing.expectEqual(@as(u64, 64), store.optimistic_header.beacon.slot);
@@ -263,7 +265,7 @@ test "applyUpdate handles majority and non-majority correctly" {
         null,
     );
 
-    const maybe_checkpoint = consensus_verifier.applyUpdate(&store, majority_update);
+    const maybe_checkpoint = consensus_verifier.applyUpdate(&store, &majority_update);
     try std.testing.expect(maybe_checkpoint != null);
     try std.testing.expectEqual(@as(u64, 96), store.finalized_header.beacon.slot);
     try std.testing.expectEqual(@as(u64, 100), store.optimistic_header.beacon.slot);
@@ -284,10 +286,10 @@ test "safetyThreshold calculation" {
         120,
     );
 
-    try std.testing.expectEqual(@as(u64, 150), consensus_verifier.safetyThreshold(store));
+    try std.testing.expectEqual(@as(u64, 150), consensus_verifier.safetyThreshold(&store));
 }
 
-test "force update retains one-signer candidate and advances with a supermajority" {
+test "force update retains one-signer candidate and advances recovery without returning unverified checkpoint" {
     var store = std.mem.zeroes(primitives.LightClientUpdate.LightClientStore);
     var update = std.mem.zeroes(primitives.LightClientUpdate.GenericUpdate);
     update.attested_header = fixtureHeader(32, 1);
@@ -301,8 +303,274 @@ test "force update retains one-signer candidate and advances with a supermajorit
     try std.testing.expectEqual(@as(u64, 0), store.finalized_header.beacon.slot);
     try std.testing.expect(store.next_sync_committee_pubkeys == null);
     setFirstParticipants(&store.best_valid_update.?.sync_committee_bits, 342);
-    try std.testing.expect(consensus_verifier.processLightClientStoreForceUpdate(&store, now) != null);
+    // Forced recovery advances store.finalized_header and sync committee,
+    // but must NOT return a checkpoint because attested_header has no finality proof.
+    try std.testing.expect(consensus_verifier.processLightClientStoreForceUpdate(&store, now) == null);
     try expectLightClientHeaderEqual(update.attested_header, store.finalized_header);
     try std.testing.expectEqual(update.next_sync_committee_aggregate_pubkey, store.next_sync_committee_aggregate_pubkey);
     try std.testing.expect(store.best_valid_update == null);
+}
+
+fn fixtureHeaderWithValidExecutionProof(
+    slot: u64,
+    marker: u8,
+    fork: primitives.LightClientHeader.Fork,
+) !primitives.LightClientHeader.LightClientHeader {
+    var header = fixtureHeader(slot, marker);
+    header.fork = fork;
+    header.execution.fork = fork;
+    const execution_root = try consensus_verifier.executionPayloadHeaderFieldsRoot(&header.execution, fork);
+    var derived = execution_root;
+    const gindex: u64 = 25;
+    for (header.execution_branch, 0..) |sibling, i| {
+        if (((gindex >> @intCast(i)) & 1) == 1) {
+            derived = primitives.Ssz.merkle.hashPair(sibling, derived);
+        } else {
+            derived = primitives.Ssz.merkle.hashPair(derived, sibling);
+        }
+    }
+    header.beacon.body_root = derived;
+    return header;
+}
+
+test "verifyUpdate rejects slot-0 finalized_header with non-zero fields or non-zero finality_branch" {
+    const fork_config = primitives.ForkConfig.ForkConfig.mainnet();
+    const deneb_slot = fork_config.deneb.epoch * primitives.ConsensusSpec.SLOTS_PER_EPOCH + 10;
+    const attested = try fixtureHeaderWithValidExecutionProof(deneb_slot, 0x20, .deneb);
+
+    var store = primitives.LightClientUpdate.LightClientStore.from(
+        attested,
+        fixtureCommitteePubkeys(0x11),
+        [_]u8{0x22} ** 48,
+        null,
+        null,
+        attested,
+        0,
+        0,
+    );
+    store.finalized_header.beacon.slot = deneb_slot - 2;
+
+    var bits = [_]u8{0} ** 64;
+    setFirstParticipants(&bits, 350);
+
+    // Case 1: slot-0 finalized_header is zeroed, but finality_branch has a non-zero byte.
+    var non_zero_branch = [_][32]u8{[_]u8{0} ** 32} ** 6;
+    non_zero_branch[0][0] = 1;
+    const zero_header = std.mem.zeroes(primitives.LightClientHeader.LightClientHeader);
+    const bad_branch_update = primitives.LightClientUpdate.GenericUpdate.from(
+        attested,
+        bits,
+        [_]u8{0} ** 96,
+        deneb_slot + 1,
+        null,
+        null,
+        null,
+        zero_header,
+        non_zero_branch[0..],
+    );
+    try std.testing.expectError(
+        consensus_verifier.ConsensusVerifierError.InvalidFinalityProof,
+        consensus_verifier.verifyUpdateRef(
+            &bad_branch_update,
+            deneb_slot + 1,
+            &store,
+            [_]u8{0} ** 32,
+            fork_config,
+            std.testing.allocator,
+        ),
+    );
+
+    // Case 2: slot-0 finalized_header has non-zero fields (e.g., forged state_root) with zero branch.
+    const zero_branch = [_][32]u8{[_]u8{0} ** 32} ** 6;
+    var forged_slot0 = zero_header;
+    forged_slot0.beacon.state_root[0] = 0xaa;
+    const bad_header_update = primitives.LightClientUpdate.GenericUpdate.from(
+        attested,
+        bits,
+        [_]u8{0} ** 96,
+        deneb_slot + 1,
+        null,
+        null,
+        null,
+        forged_slot0,
+        zero_branch[0..],
+    );
+    try std.testing.expectError(
+        consensus_verifier.ConsensusVerifierError.InvalidFinalityProof,
+        consensus_verifier.verifyUpdateRef(
+            &bad_header_update,
+            deneb_slot + 1,
+            &store,
+            [_]u8{0} ** 32,
+            fork_config,
+            std.testing.allocator,
+        ),
+    );
+}
+
+test "optimistic updates never pollute best_valid_update" {
+    var store = primitives.LightClientUpdate.LightClientStore.from(
+        fixtureHeader(64, 1),
+        fixtureCommitteePubkeys(2),
+        [_]u8{3} ** 48,
+        null,
+        null,
+        fixtureHeader(64, 1),
+        0,
+        0,
+    );
+
+    var super_bits = [_]u8{0} ** 64;
+    setFirstParticipants(&super_bits, 400);
+    const optimistic = primitives.LightClientUpdate.GenericUpdate.from(
+        fixtureHeader(65, 10),
+        super_bits,
+        [_]u8{0x11} ** 96,
+        66,
+        null,
+        null,
+        null,
+        null,
+        null,
+    );
+
+    try std.testing.expect(consensus_verifier.applyUpdate(&store, &optimistic) == null);
+    try std.testing.expect(store.best_valid_update == null);
+    try std.testing.expectEqual(@as(u64, 65), store.optimistic_header.beacon.slot);
+
+    // A sync-committee update IS recorded in best_valid_update.
+    var low_bits = [_]u8{0} ** 64;
+    setFirstParticipants(&low_bits, 300);
+    const next_branch = [_][32]u8{[_]u8{0x55} ** 32} ** 5;
+    const sync_update = primitives.LightClientUpdate.GenericUpdate.from(
+        fixtureHeader(66, 11),
+        low_bits,
+        [_]u8{0x22} ** 96,
+        67,
+        fixtureCommitteePubkeys(9),
+        [_]u8{8} ** 48,
+        next_branch[0..],
+        null,
+        null,
+    );
+    try std.testing.expect(consensus_verifier.applyUpdate(&store, &sync_update) == null);
+    try std.testing.expect(store.best_valid_update != null);
+    try std.testing.expectEqual(@as(u64, 66), store.best_valid_update.?.attested_header.beacon.slot);
+
+    // A subsequent higher-participation pure optimistic update must NOT overwrite it.
+    var higher_bits = [_]u8{0} ** 64;
+    setFirstParticipants(&higher_bits, 512);
+    const higher_optimistic = primitives.LightClientUpdate.GenericUpdate.from(
+        fixtureHeader(67, 12),
+        higher_bits,
+        [_]u8{0x33} ** 96,
+        68,
+        null,
+        null,
+        null,
+        null,
+        null,
+    );
+    try std.testing.expect(consensus_verifier.applyUpdate(&store, &higher_optimistic) == null);
+    try std.testing.expect(store.best_valid_update != null);
+    try std.testing.expectEqual(@as(u64, 66), store.best_valid_update.?.attested_header.beacon.slot);
+}
+
+test "missed slot-0 epoch still returns checkpoint when verified finalized header advances epoch" {
+    var store = primitives.LightClientUpdate.LightClientStore.from(
+        fixtureHeader(64, 1), // epoch 2
+        fixtureCommitteePubkeys(2),
+        [_]u8{3} ** 48,
+        null,
+        null,
+        fixtureHeader(64, 1),
+        0,
+        0,
+    );
+
+    var majority_bits = [_]u8{0} ** 64;
+    setFirstParticipants(&majority_bits, 350);
+    const branch = [_][32]u8{[_]u8{0xaa} ** 32} ** 6;
+    // Slot 96 (epoch 3, slot 0) was missed; finalized header lands on slot 97.
+    const update = primitives.LightClientUpdate.GenericUpdate.from(
+        fixtureHeader(100, 12),
+        majority_bits,
+        [_]u8{0x22} ** 96,
+        101,
+        null,
+        null,
+        null,
+        fixtureHeader(97, 13),
+        branch[0..],
+    );
+
+    const checkpoint = consensus_verifier.applyUpdate(&store, &update);
+    try std.testing.expect(checkpoint != null);
+    try std.testing.expectEqualSlices(
+        u8,
+        &consensus_verifier.beaconHeaderRoot(store.finalized_header.beacon),
+        &checkpoint.?,
+    );
+}
+
+test "cross-fork Capella and Deneb execution payload verification uses fork_config for header.beacon.slot" {
+    const fork_config = primitives.ForkConfig.ForkConfig.mainnet();
+    const capella_slot = fork_config.capella.epoch * primitives.ConsensusSpec.SLOTS_PER_EPOCH + 5;
+    const deneb_slot = fork_config.deneb.epoch * primitives.ConsensusSpec.SLOTS_PER_EPOCH + 5;
+
+    // A Capella header whose body_root commits to the 15-field Capella layout
+    // verifies even if its wire fork tag was set to .deneb (cross-fork update).
+    var capella_in_deneb = try fixtureHeaderWithValidExecutionProof(capella_slot, 0x30, .capella);
+    capella_in_deneb.fork = .deneb;
+    capella_in_deneb.execution.fork = .deneb;
+    try std.testing.expect(try consensus_verifier.isHeaderExecutionPayloadProofValid(&capella_in_deneb, fork_config));
+
+    // A Capella slot header whose body_root commits to the 17-field Deneb layout must be rejected.
+    const wrong_deneb_at_capella = try fixtureHeaderWithValidExecutionProof(capella_slot, 0x31, .deneb);
+    try std.testing.expect(!try consensus_verifier.isHeaderExecutionPayloadProofValid(&wrong_deneb_at_capella, fork_config));
+
+    // A Deneb slot header committing to 17-field Deneb layout verifies.
+    const valid_deneb = try fixtureHeaderWithValidExecutionProof(deneb_slot, 0x32, .deneb);
+    try std.testing.expect(try consensus_verifier.isHeaderExecutionPayloadProofValid(&valid_deneb, fork_config));
+
+    // A Deneb slot header committing only to 15-field Capella layout must be rejected even if tagged .capella.
+    const wrong_capella_at_deneb = try fixtureHeaderWithValidExecutionProof(deneb_slot, 0x33, .capella);
+    try std.testing.expect(!try consensus_verifier.isHeaderExecutionPayloadProofValid(&wrong_capella_at_deneb, fork_config));
+
+    // A pre-Bellatrix slot has no execution payload and must be rejected.
+    const pre_bellatrix = try fixtureHeaderWithValidExecutionProof(32, 0x34, .bellatrix);
+    try std.testing.expect(!try consensus_verifier.isHeaderExecutionPayloadProofValid(&pre_bellatrix, fork_config));
+}
+
+test "SyncCommitteeKeyCache complement subtraction matches direct BLS key aggregation" {
+    if (builtin.target.cpu.arch == .wasm32) return error.SkipZigTest;
+
+    // Build a 512-key committee from deterministic non-zero secret keys.
+    var pubkeys: [512][48]u8 = undefined;
+    var parsed_keys: [512]crypto.bls12_381.PublicKey = undefined;
+    for (0..512) |i| {
+        var sk_bytes = [_]u8{0} ** 32;
+        std.mem.writeInt(u64, sk_bytes[24..32], @as(u64, i) + 1, .big);
+        const sk = try crypto.bls12_381.SecretKey.fromBytes(&sk_bytes);
+        const pk = sk.toPublicKey();
+        parsed_keys[i] = pk;
+        pubkeys[i] = pk.toCompressed();
+    }
+
+    var cache: consensus_verifier.SyncCommitteeKeyCache = .{};
+
+    // Test <=256 participants (direct path), >256 participants (complement subtraction), and 512 (full_agg).
+    for ([_]usize{ 10, 256, 257, 480, 512 }) |count| {
+        var bits = [_]u8{0} ** 64;
+        setFirstParticipants(&bits, count);
+
+        const cached_agg = try cache.aggregateParticipating(&pubkeys, &bits, count);
+
+        var refs: [512]*const crypto.bls12_381.PublicKey = undefined;
+        for (0..count) |i| {
+            refs[i] = &parsed_keys[i];
+        }
+        const direct_agg = try crypto.bls12_381.aggregatePublicKeys(refs[0..count]);
+        try std.testing.expect(cached_agg.isEqual(&direct_agg));
+    }
 }

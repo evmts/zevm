@@ -68,25 +68,35 @@ pub fn blobParamsForFork(
     fork: primitives.Hardfork,
     timestamp: u64,
 ) BlobParams {
+    return blobParamsForForkPtr(&config, fork, timestamp);
+}
+
+pub fn blobParamsForForkPtr(
+    config: *const hardfork_schedule.ChainConfig,
+    fork: primitives.Hardfork,
+    timestamp: u64,
+) BlobParams {
     if (fork.isBefore(.CANCUN)) return BlobParams.none;
     if (fork.isBefore(.PRAGUE)) return BlobParams.fromConfig(config.cancun_blob_config);
     if (fork.isBefore(.OSAKA)) return BlobParams.fromConfig(config.prague_blob_config);
 
-    var selected: ?hardfork_schedule.BlobScheduleEntry = null;
-    for (config.blob_schedule.entries()) |entry| {
-        if (entry.timestamp > timestamp) continue;
-        if (selected == null or entry.timestamp >= selected.?.timestamp) {
-            selected = entry;
+    // `BlobSchedule` entries are strictly increasing in timestamp; scan backward
+    // so current/latest timestamps return on the first iteration.
+    const entries = config.blob_schedule.entries();
+    var i = entries.len;
+    while (i > 0) {
+        i -= 1;
+        if (entries[i].timestamp <= timestamp) {
+            return BlobParams.fromConfig(entries[i].config());
         }
     }
-    if (selected) |entry| return BlobParams.fromConfig(entry.config());
     return BlobParams.fromConfig(config.osaka_blob_config);
 }
 
 /// EIP-7892 `get_blob_schedule` for the block at (`block_number`, `timestamp`).
 pub fn resolveBlobParams(config: hardfork_schedule.ChainConfig, block_number: u64, timestamp: u64) BlobParams {
-    const fork = hardfork_schedule.resolveHardforkWithConfig(config, block_number, timestamp);
-    return blobParamsForFork(config, fork, timestamp);
+    const fork = hardfork_schedule.resolveHardforkWithConfigPtr(&config, block_number, timestamp);
+    return blobParamsForForkPtr(&config, fork, timestamp);
 }
 
 /// EIP-4844 `fake_exponential(factor, numerator, denominator)`.
@@ -97,6 +107,32 @@ pub fn resolveBlobParams(config: hardfork_schedule.ChainConfig, block_number: u6
 /// `numerator` values near `maxInt(u64)`. A zero `denominator` returns `maxInt(u256)`.
 pub fn fakeExponential(factor: u256, numerator: u64, denominator: u64) u256 {
     if (denominator == 0) return std.math.maxInt(u256);
+    if (factor == 0) return 0;
+
+    // Fast path in u128: covers all realistic mainnet/testnet blob base fees
+    // without invoking Zig's 512-bit restoring division. Falls through to the
+    // exact u512 loop seamlessly if any intermediate would overflow u128.
+    if (factor <= std.math.maxInt(u64)) fast: {
+        var i_u128: u128 = 1;
+        var out_u128: u128 = 0;
+        var acc_u128: u128 = @as(u128, @intCast(factor)) * @as(u128, denominator);
+        const denom_u128: u128 = denominator;
+        const num_u128: u128 = numerator;
+        while (acc_u128 > 0) {
+            const next_out = @addWithOverflow(out_u128, acc_u128);
+            if (next_out[1] != 0) break :fast;
+            out_u128 = next_out[0];
+
+            const prod = @mulWithOverflow(acc_u128, num_u128);
+            if (prod[1] != 0) break :fast;
+            const div = @mulWithOverflow(denom_u128, i_u128);
+            if (div[1] != 0) break :fast;
+
+            acc_u128 = prod[0] / div[0];
+            i_u128 += 1;
+        }
+        return @as(u256, out_u128 / denom_u128);
+    }
 
     const wide_denominator: u512 = denominator;
     // output / denominator >= 2^256  <=>  output >= 2^256 * denominator.
@@ -135,13 +171,12 @@ pub fn blobBaseFeeAt(
 
 /// EIP-7918 reserve check: true when the execution-cost floor
 /// `BLOB_BASE_COST * base_fee` strictly exceeds the blob cost
-/// `GAS_PER_BLOB * blob_fee`. Both products are evaluated in u512 so neither
-/// can overflow for any u256 inputs, and a saturated `blob_base_fee`
-/// (true value >= 2^256) still compares false because 2^17 * (2^256 - 1) > 2^13 * (2^256 - 1).
+/// `GAS_PER_BLOB * blob_fee`. Since `GAS_PER_BLOB / BLOB_BASE_COST == 16`,
+/// `base_fee > 16 * blob_fee` is exact and overflow-free in u256 as
+/// `base_fee > 0 and ((base_fee - 1) >> 4) >= blob_fee`.
 pub fn isBlobReservePriceActive(parent_base_fee_per_gas: u256, parent_blob_base_fee: u256) bool {
-    const reserve_price = @as(u512, BLOB_BASE_COST) * @as(u512, parent_base_fee_per_gas);
-    const blob_price = @as(u512, GAS_PER_BLOB) * @as(u512, parent_blob_base_fee);
-    return reserve_price > blob_price;
+    comptime std.debug.assert(GAS_PER_BLOB == BLOB_BASE_COST * 16);
+    return parent_base_fee_per_gas > 0 and ((parent_base_fee_per_gas - 1) >> 4) >= parent_blob_base_fee;
 }
 
 /// Header `excess_blob_gas` of a child block.
@@ -183,10 +218,10 @@ pub fn nextExcessBlobGas(
     parent_blob_gas_used: ?u64,
     parent_base_fee_per_gas: ?u256,
 ) u64 {
-    const fork = hardfork_schedule.resolveHardforkWithConfig(config, child_number, child_timestamp);
+    const fork = hardfork_schedule.resolveHardforkWithConfigPtr(&config, child_number, child_timestamp);
     return calcExcessBlobGas(
         fork,
-        blobParamsForFork(config, fork, child_timestamp),
+        blobParamsForForkPtr(&config, fork, child_timestamp),
         parent_excess_blob_gas orelse 0,
         parent_blob_gas_used orelse 0,
         parent_base_fee_per_gas orelse 0,
@@ -201,18 +236,18 @@ pub fn nextExcessBlobGasForHeader(
     child_number: u64,
     child_timestamp: u64,
 ) u64 {
-    const child_fork = hardfork_schedule.resolveHardforkWithConfig(config, child_number, child_timestamp);
+    const child_fork = hardfork_schedule.resolveHardforkWithConfigPtr(&config, child_number, child_timestamp);
     if (child_fork.isBefore(.CANCUN)) return 0;
 
-    const parent_fork = hardfork_schedule.resolveHardforkWithConfig(
-        config,
+    const parent_fork = hardfork_schedule.resolveHardforkWithConfigPtr(
+        &config,
         parent_header.number,
         parent_header.timestamp,
     );
     const parent_has_blobs = parent_fork.isAtLeast(.CANCUN);
     return calcExcessBlobGas(
         child_fork,
-        blobParamsForFork(config, child_fork, child_timestamp),
+        blobParamsForForkPtr(&config, child_fork, child_timestamp),
         if (parent_has_blobs) parent_header.excess_blob_gas orelse 0 else 0,
         if (parent_has_blobs) parent_header.blob_gas_used orelse 0 else 0,
         parent_header.base_fee_per_gas orelse 0,

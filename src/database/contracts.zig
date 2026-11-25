@@ -1,12 +1,24 @@
 const std = @import("std");
 const primitives = @import("primitives");
 
+/// Identity hash context for already-uniform Keccak-256 `[32]u8` code hashes.
+/// Avoids running Wyhash over 32 random bytes on every lookup/insertion.
+const CodeHashContext = struct {
+    pub fn hash(_: @This(), key: primitives.Hash.Hash) u64 {
+        return std.mem.readInt(u64, key[0..8], .little);
+    }
+
+    pub fn eql(_: @This(), a: primitives.Hash.Hash, b: primitives.Hash.Hash) bool {
+        return std.mem.eql(u8, &a, &b);
+    }
+};
+
 /// Contract bytecode storage keyed by code hash.
 ///
-/// Maps keccak256(bytecode) → bytecode, allowing contract code to be
+/// Maps keccak256(bytecode) -> bytecode, allowing contract code to be
 /// shared across accounts that reference the same code hash.
 pub const Contracts = struct {
-    code: std.AutoHashMapUnmanaged(primitives.Hash.Hash, []const u8) = .empty,
+    code: std.HashMapUnmanaged(primitives.Hash.Hash, []const u8, CodeHashContext, std.hash_map.default_max_load_percentage) = .empty,
 
     pub fn init() Contracts {
         return .{};
@@ -26,22 +38,27 @@ pub const Contracts = struct {
     }
 
     /// Store contract bytecode keyed by its code hash.
+    ///
+    /// Probes the map before duplicating: content-addressed duplicates with
+    /// identical bytes skip allocation entirely. When replacing existing bytes
+    /// under the same key, allocates the replacement before freeing the old
+    /// slice so OOM never leaves a dangling entry.
     pub fn put(
         self: *Contracts,
         allocator: std.mem.Allocator,
         code_hash: primitives.Hash.Hash,
         bytecode: []const u8,
     ) !void {
-        // Allocate the replacement before touching the map. Freeing the old
-        // slice first would leave a dangling entry (and a double free in
-        // `deinit`) when the dupe fails.
-        const owned = try allocator.dupe(u8, bytecode);
-        errdefer allocator.free(owned);
         const result = try self.code.getOrPut(allocator, code_hash);
         if (result.found_existing) {
+            if (std.mem.eql(u8, result.value_ptr.*, bytecode)) return;
+            const owned = try allocator.dupe(u8, bytecode);
             allocator.free(result.value_ptr.*);
+            result.value_ptr.* = owned;
+            return;
         }
-        result.value_ptr.* = owned;
+        errdefer _ = self.code.remove(code_hash);
+        result.value_ptr.* = try allocator.dupe(u8, bytecode);
     }
 
     /// Remove contract bytecode by its code hash.

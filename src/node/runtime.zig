@@ -28,6 +28,7 @@ const beacon_api = @import("../beacon_api.zig");
 const light_proof = @import("../light_proof.zig");
 const tx_encoding = @import("../transaction_encoding.zig");
 const log = @import("../log.zig");
+const telemetry = @import("../telemetry.zig");
 const rpc_parse = @import("../rpc/parse.zig");
 const guillotine_mini = @import("guillotine_mini");
 
@@ -792,6 +793,8 @@ pub const NodeRuntime = struct {
     /// Hardhat console.log calldata captured since the last `tevm_drainConsoleLogs`.
     console_logs: console_log.ConsoleLogBuffer,
     state: state_manager.StateManager,
+    reusable_evm: evm_backend.ReusableEvm = .{},
+    storage_trie_cache: *block_builder.StorageTrieCache,
     blockchain: blockchain_mod.Blockchain,
     owned_block_bodies: std.ArrayList(chain_import.OwnedBlockBody),
     genesis_alloc_path: ?[]u8,
@@ -880,8 +883,16 @@ pub const NodeRuntime = struct {
         const fork_backend = try createForkBackend(allocator, initial_fork_config);
         errdefer destroyForkBackend(allocator, fork_backend);
 
+        const storage_trie_cache = try allocator.create(block_builder.StorageTrieCache);
+        storage_trie_cache.* = block_builder.StorageTrieCache.init(allocator);
+        errdefer {
+            storage_trie_cache.deinit();
+            allocator.destroy(storage_trie_cache);
+        }
+
         var state = try state_manager.StateManager.init(allocator, fork_backend);
         errdefer state.deinit();
+        state.journaled_state.storage_cache.observer = storage_trie_cache.observer();
 
         const managed_accounts = genesis.DEV_ACCOUNTS;
         const default_coinbase = managed_accounts[config.coinbase_index].address;
@@ -1113,6 +1124,8 @@ pub const NodeRuntime = struct {
             ),
             .console_logs = console_log.ConsoleLogBuffer.init(allocator),
             .state = state,
+            .reusable_evm = .{},
+            .storage_trie_cache = storage_trie_cache,
             .blockchain = blockchain,
             .owned_block_bodies = owned_block_bodies,
             .genesis_alloc_path = owned_genesis_alloc_path,
@@ -1909,6 +1922,8 @@ pub const NodeRuntime = struct {
                 .dev_runtime = &self.dev_runtime,
                 .skip_invalid_transactions = true,
                 .require_system_contracts = self.genesis_alloc_path != null,
+                .reusable_evm = &self.reusable_evm,
+                .storage_trie_cache = self.storage_trie_cache,
             };
             const parent_hash = self.blockchain.getCanonicalHash(self.head_block_number) orelse return error.MissingParentBlock;
             const parent_block = self.blockchain.getBlockLocal(parent_hash) orelse return error.MissingParentBlock;
@@ -2040,20 +2055,22 @@ pub const NodeRuntime = struct {
                     .state_diff_count = changes.len,
                 } });
             }
-            const block_hash_hex = std.fmt.bytesToHex(block.hash, .lower);
-            log.info(
-                .mining,
-                "block_mined number={} hash=0x{s} tx_count={} gas_used={} pool_pending={} pool_queued={} mode={s}",
-                .{
-                    block.header.number,
-                    &block_hash_hex,
-                    included_tx_count,
-                    block.header.gas_used,
-                    self.pool.pendingCount(),
-                    self.pool.queuedCount(),
-                    miningConfigName(self.mining_config),
-                },
-            );
+            if (log.shouldLog(.info)) {
+                const block_hash_hex = std.fmt.bytesToHex(block.hash, .lower);
+                log.info(
+                    .mining,
+                    "block_mined number={} hash=0x{s} tx_count={} gas_used={} pool_pending={} pool_queued={} mode={s}",
+                    .{
+                        block.header.number,
+                        &block_hash_hex,
+                        included_tx_count,
+                        block.header.gas_used,
+                        self.pool.pendingCount(),
+                        self.pool.queuedCount(),
+                        miningConfigName(self.mining_config),
+                    },
+                );
+            }
         }
     }
 
@@ -3186,7 +3203,11 @@ pub const NodeRuntime = struct {
         }
         self.clearOwnedBlockBodies();
         self.owned_block_bodies.deinit(self.allocator);
+        self.reusable_evm.deinit();
+        self.state.journaled_state.storage_cache.observer = null;
         self.state.deinit();
+        self.storage_trie_cache.deinit();
+        self.allocator.destroy(self.storage_trie_cache);
         destroyForkBackend(self.allocator, self.fork_backend);
         freeForkConfig(self.allocator, self.fork_config);
         if (self.engine_sync_fallback_url) |url| {
@@ -3435,15 +3456,24 @@ pub const NodeRuntime = struct {
         requests_hash: ?[32]u8,
     ) anyerror!EnginePayloadImportResult {
         var block = payload_block;
+        var block_scope = telemetry.BlockScope.begin(.engine_new_payload, block.header.number);
+        block_scope.attach();
+        errdefer block_scope.cancel();
+        const prof = telemetry.currentBlockProfile();
+        const t_hdr = if (prof != null) telemetry.nowNs() else 0;
         const computed_hash = block_builder.computeHeaderHashWithRequestsHash(self.allocator, &block.header, requests_hash) catch |err| {
+            block_scope.cancel();
             if (err == error.OutOfMemory) return err;
             return .{ .status = .invalid_block_hash, .validation_error = "invalid block hash" };
         };
+        if (prof) |p| p.header_check_ns +|= telemetry.elapsedNs(t_hdr);
         if (!std.mem.eql(u8, &computed_hash, &block.hash)) {
+            block_scope.cancel();
             return .{ .status = .invalid_block_hash, .validation_error = "blockHash does not match payload header" };
         }
 
         if (self.engine_invalid_payloads.get(block.hash)) |record| {
+            block_scope.cancel();
             return .{
                 .status = .invalid,
                 .latest_valid_hash = record.latest_valid_hash,
@@ -3453,6 +3483,7 @@ pub const NodeRuntime = struct {
 
         if (self.blockchain.getBlockLocal(block.hash)) |existing| {
             if (existing.header.number <= self.head_block_number) {
+                block_scope.cancel();
                 return .{ .status = .valid, .latest_valid_hash = block.hash };
             }
         }
@@ -3499,6 +3530,7 @@ pub const NodeRuntime = struct {
         var temp_log_index = log_index_mod.LogIndex.init();
         defer temp_log_index.deinit(self.allocator);
 
+        const t_replay = if (prof != null) telemetry.nowNs() else 0;
         const sm = blk: {
             if (self.engine_import_state_hash) |cached_hash| {
                 if (self.engine_import_state != null and std.mem.eql(u8, &cached_hash, &parent.hash)) {
@@ -3511,6 +3543,7 @@ pub const NodeRuntime = struct {
             replayed_state = try self.replayStateToBlockHash(parent.hash);
             break :blk &replayed_state.?;
         };
+        if (prof) |p| p.state_replay_ns +|= telemetry.elapsedNs(t_replay);
 
         _ = materializeImportedBlock(
             self.allocator,
@@ -3529,6 +3562,7 @@ pub const NodeRuntime = struct {
                 .require_system_contracts = self.genesis_alloc_path != null,
             },
         ) catch |err| {
+            block_scope.cancel();
             // Local faults (allocation, EVM setup, state backend) say nothing
             // about the payload; caching them would make a valid block
             // permanently INVALID. Surface them as internal errors instead.
@@ -3538,6 +3572,7 @@ pub const NodeRuntime = struct {
             return .{ .status = .invalid, .latest_valid_hash = parent.hash, .validation_error = @errorName(err) };
         };
 
+        const t_persist = if (prof != null) telemetry.nowNs() else 0;
         var owned_body = try chain_import.cloneBlockBody(self.allocator, &block);
         owned_body.requests_hash = requests_hash;
         var owned = false;
@@ -3561,6 +3596,8 @@ pub const NodeRuntime = struct {
             self.engine_import_state = import_state;
             self.engine_import_state_hash = block.hash;
         }
+        if (prof) |p| p.persist_ns +|= telemetry.elapsedNs(t_persist);
+        block_scope.end(block.body.transactions.len, block.header.gas_used);
 
         return .{ .status = .valid, .latest_valid_hash = block.hash };
     }
@@ -3629,6 +3666,8 @@ pub const NodeRuntime = struct {
                 self.receipt_index.deinit(self.allocator);
                 self.log_index.deinit(self.allocator);
                 self.state = materialized.state;
+                self.storage_trie_cache.invalidateAll();
+                self.state.journaled_state.storage_cache.observer = self.storage_trie_cache.observer();
                 self.receipt_index = materialized.receipt_index;
                 self.log_index = materialized.log_index;
                 materialized_assigned = true;
@@ -3780,6 +3819,8 @@ pub const NodeRuntime = struct {
         freeForkConfig(self.allocator, self.fork_config);
 
         self.state = new_state;
+        self.storage_trie_cache.invalidateAll();
+        self.state.journaled_state.storage_cache.observer = self.storage_trie_cache.observer();
         self.fork_backend = new_backend;
         self.fork_config = new_fork_config;
         self.fork_proof_unavailable = false;
@@ -4322,6 +4363,15 @@ fn materializeImportedBlock(
     block: primitives.Block.Block,
     options: MaterializeImportedBlockOptions,
 ) !ImportedBlockStats {
+    const prof = telemetry.currentBlockProfile();
+    var local_scope = if (prof == null)
+        telemetry.BlockScope.begin(.engine_fcu_replay, block.header.number)
+    else
+        telemetry.BlockScope{ .active = false, .prev = null, .profile = .{}, .start_ns = 0 };
+    local_scope.attach();
+    errdefer local_scope.cancel();
+    const active_prof = telemetry.currentBlockProfile();
+
     try sm.checkpoint();
     var committed = false;
     errdefer if (!committed) sm.revert();
@@ -4355,6 +4405,7 @@ fn materializeImportedBlock(
     var touched_accounts = std.AutoHashMap(primitives.Address, void).init(allocator);
     defer touched_accounts.deinit();
 
+    const t_sys_pre = if (active_prof != null) telemetry.nowNs() else 0;
     if (hardfork.isAtLeast(.CANCUN)) {
         if (block.header.parent_beacon_block_root) |root| {
             try block_builder.applyBeaconRootsSystemCallWithContext(
@@ -4377,6 +4428,7 @@ fn materializeImportedBlock(
             block.header.parent_hash,
         );
     }
+    if (active_prof) |p| p.system_calls_pre_ns +|= telemetry.elapsedNs(t_sys_pre);
 
     var receipts = std.ArrayList(primitives.Receipt.Receipt){};
     defer {
@@ -4387,6 +4439,7 @@ fn materializeImportedBlock(
     var cumulative_gas_used: u64 = 0;
     var next_log_index: u32 = 0;
     for (block.body.transactions, 0..) |transaction_data, tx_index| {
+        const t_dec = if (active_prof != null) telemetry.nowNs() else 0;
         var impersonated_legacy = false;
         var decoded = tx_encoding.decodeEnvelope(allocator, transaction_data.raw) catch |err| switch (err) {
             error.InvalidSignatureV => blk: {
@@ -4404,15 +4457,22 @@ fn materializeImportedBlock(
             }
         }
         const tx = tx_encoding.envelopeToLegacyLikeTx(decoded);
+        if (active_prof) |p| p.tx_decode_ns +|= telemetry.elapsedNs(t_dec);
+
+        const t_sig = if (active_prof != null) telemetry.nowNs() else 0;
         const sender = if (impersonated_legacy)
             block.header.beneficiary
         else
             try tx_encoding.recoverEnvelopeSenderForFork(allocator, decoded, hardfork);
+        if (active_prof) |p| p.sig_recovery_ns +|= telemetry.elapsedNs(t_sig);
+
+        const t_dec2 = if (active_prof != null) telemetry.nowNs() else 0;
         const access_list = try processorAccessListFromEnvelope(allocator, tx_encoding.envelopeAccessList(decoded));
         defer allocator.free(access_list);
         const blob_versioned_hashes = try tx_encoding.envelopeBlobVersionedHashBytes(allocator, decoded);
         defer if (blob_versioned_hashes) |hashes| allocator.free(hashes);
         const canonical_tx_hash = tx_encoding.transactionHash(transaction_data.raw);
+        if (active_prof) |p| p.tx_decode_ns +|= telemetry.elapsedNs(t_dec2);
         const remaining_block_gas = std.math.sub(u64, block.header.gas_limit, cumulative_gas_used) catch return error.BlockGasLimitExceeded;
 
         var receipt = try tx_processor.processTransactionWithOptions(
@@ -4489,6 +4549,7 @@ fn materializeImportedBlock(
     // EIP-7002/7251 system-call outputs. The system calls mutate state, so they
     // run on every replay; strict imports also compare the commitment.
     var computed_requests_hash: ?[32]u8 = null;
+    const t_sys_post = if (active_prof != null) telemetry.nowNs() else 0;
     if (hardfork.isAtLeast(.PRAGUE)) {
         const deposit_addr = if (@hasField(hardfork_schedule.ChainConfig, "deposit_contract_address"))
             hardfork_config.deposit_contract_address orelse block_builder.DEPOSIT_CONTRACT_ADDRESS
@@ -4508,11 +4569,14 @@ fn materializeImportedBlock(
         defer block_builder.freeExecutionRequests(allocator, execution_requests);
         computed_requests_hash = try block_builder.computeRequestsHashFromRawRequests(allocator, execution_requests);
     }
+    if (active_prof) |p| p.system_calls_post_ns +|= telemetry.elapsedNs(t_sys_post);
 
     // EIP-161 pruning runs last so every block-level touch is covered.
+    const t_prune = if (active_prof != null) telemetry.nowNs() else 0;
     if (preserved_empty_accounts) |*accounts| {
         try block_builder.pruneEmptyAccounts(allocator, sm, accounts, &touched_accounts);
     }
+    if (active_prof) |p| p.prune_empty_ns +|= telemetry.elapsedNs(t_prune);
 
     var stats = ImportedBlockStats{
         .transaction_count = block.body.transactions.len,
@@ -4520,13 +4584,24 @@ fn materializeImportedBlock(
         .log_count = next_log_index,
     };
 
+    const t_rcpt = if (active_prof != null) telemetry.nowNs() else 0;
     const receipts_root = try block_builder.computeReceiptsRoot(allocator, receipts.items);
     stats.receipt_root_mismatch = !std.mem.eql(u8, &receipts_root, &block.header.receipts_root);
     const logs_bloom = block_builder.aggregateLogsBloom(receipts.items);
     stats.logs_bloom_mismatch = !std.mem.eql(u8, &logs_bloom, &block.header.logs_bloom);
+    if (active_prof) |p| p.receipts_root_ns +|= telemetry.elapsedNs(t_rcpt);
+
+    const stor_before = if (active_prof) |p| p.storage_roots_ns else 0;
+    const t_sr = if (active_prof != null) telemetry.nowNs() else 0;
     const state_root = try block_builder.computeStateRootForFork(allocator, sm, blockBuilderHardfork(hardfork));
+    if (active_prof) |p| {
+        const sr_total = telemetry.elapsedNs(t_sr);
+        const stor_delta = p.storage_roots_ns -| stor_before;
+        p.state_root_ns +|= sr_total -| stor_delta;
+    }
     stats.state_root_mismatch = !std.mem.eql(u8, &state_root, &block.header.state_root);
 
+    const t_val = if (active_prof != null) telemetry.nowNs() else 0;
     if (options.strict) {
         const parent = blockchain.getBlockLocal(block.header.parent_hash) orelse return error.MissingParentBlock;
         _ = try block_builder.validateBlock(allocator, .{
@@ -4542,18 +4617,22 @@ fn materializeImportedBlock(
             .computed_requests_hash = computed_requests_hash,
         });
     }
+    if (active_prof) |p| p.txs_root_ns +|= telemetry.elapsedNs(t_val);
 
     if (options.reject_commitment_mismatch) {
         if (stats.state_root_mismatch) return error.ChainRlpStateRootMismatch;
         if (stats.receipt_root_mismatch or stats.logs_bloom_mismatch) return error.ChainRlpCommitmentMismatch;
     }
 
+    const t_idx = if (active_prof != null) telemetry.nowNs() else 0;
     try receipt_index.putBlockReceipts(allocator, block.hash, receipts.items);
     errdefer receipt_index.removeBlockReceipts(allocator, block.hash);
     try log_index.appendBlockLogs(allocator, block.header.number, block.hash, receipts.items);
 
     sm.commit();
     committed = true;
+    if (active_prof) |p| p.persist_ns +|= telemetry.elapsedNs(t_idx);
+    local_scope.end(block.body.transactions.len, cumulative_gas_used);
 
     return stats;
 }

@@ -59,6 +59,11 @@ const SenderNonceKey = struct {
     nonce: u64,
 };
 
+const BlobSidecarLocator = struct {
+    tx_index: usize,
+    sidecar_index: usize,
+};
+
 /// A sender's next executable nonce as the pool knows it.
 const BaseNonce = struct {
     nonce: u64,
@@ -68,6 +73,8 @@ const BaseNonce = struct {
     /// nonce on every insert; such an entry is dropped with the sender's last
     /// pooled transaction so it cannot outlive the transactions it describes.
     retained: bool,
+    /// Number of transactions this sender currently holds in the pool (O(1) limit & drop check).
+    tx_count: u32 = 0,
 };
 
 pub const TransactionPool = struct {
@@ -76,7 +83,10 @@ pub const TransactionPool = struct {
     base_nonces: std.AutoHashMapUnmanaged([20]u8, BaseNonce),
     sender_nonce_index: std.AutoHashMapUnmanaged(SenderNonceKey, usize),
     hash_index: std.AutoHashMapUnmanaged([32]u8, usize),
-    has_duplicate_hashes: bool,
+    blob_hash_index: std.AutoHashMapUnmanaged([32]u8, BlobSidecarLocator),
+    duplicate_hash_count: usize = 0,
+    /// Running total of `storedBytes(tx)` across all pooled transactions (O(1) accounting).
+    total_bytes: usize = 0,
 
     pub fn init(allocator: std.mem.Allocator) TransactionPool {
         return .{
@@ -85,7 +95,9 @@ pub const TransactionPool = struct {
             .base_nonces = .{},
             .sender_nonce_index = .{},
             .hash_index = .{},
-            .has_duplicate_hashes = false,
+            .blob_hash_index = .{},
+            .duplicate_hash_count = 0,
+            .total_bytes = 0,
         };
     }
 
@@ -95,6 +107,7 @@ pub const TransactionPool = struct {
         self.base_nonces.deinit(self.allocator);
         self.sender_nonce_index.deinit(self.allocator);
         self.hash_index.deinit(self.allocator);
+        self.blob_hash_index.deinit(self.allocator);
     }
 
     pub fn clear(self: *TransactionPool) void {
@@ -105,7 +118,9 @@ pub const TransactionPool = struct {
         self.base_nonces.clearRetainingCapacity();
         self.sender_nonce_index.clearRetainingCapacity();
         self.hash_index.clearRetainingCapacity();
-        self.has_duplicate_hashes = false;
+        self.blob_hash_index.clearRetainingCapacity();
+        self.duplicate_hash_count = 0;
+        self.total_bytes = 0;
     }
 
     pub fn clone(self: *const TransactionPool, allocator: std.mem.Allocator) !TransactionPool {
@@ -121,7 +136,11 @@ pub const TransactionPool = struct {
         try out.transactions.ensureTotalCapacity(allocator, self.transactions.items.len);
         try out.sender_nonce_index.ensureTotalCapacity(allocator, @intCast(self.transactions.items.len));
         try out.hash_index.ensureTotalCapacity(allocator, @intCast(self.transactions.items.len));
-        out.has_duplicate_hashes = self.has_duplicate_hashes;
+        if (self.blob_hash_index.count() > 0) {
+            try out.blob_hash_index.ensureTotalCapacity(allocator, self.blob_hash_index.count());
+        }
+        out.duplicate_hash_count = self.duplicate_hash_count;
+        out.total_bytes = self.total_bytes;
 
         for (self.transactions.items, 0..) |tx, idx| {
             const cloned = try cloneTransaction(allocator, tx);
@@ -130,6 +149,13 @@ pub const TransactionPool = struct {
             out.sender_nonce_index.putAssumeCapacity(.{ .sender = cloned.sender.bytes, .nonce = cloned.nonce }, idx);
             if (!out.hash_index.contains(cloned.hash)) {
                 out.hash_index.putAssumeCapacity(cloned.hash, idx);
+            }
+            const blob_count = @min(cloned.blob_versioned_hashes.len, cloned.blob_sidecars.len);
+            for (0..blob_count) |si| {
+                const vh = cloned.blob_versioned_hashes[si];
+                if (!out.blob_hash_index.contains(vh)) {
+                    out.blob_hash_index.putAssumeCapacity(vh, .{ .tx_index = idx, .sidecar_index = si });
+                }
             }
         }
 
@@ -141,7 +167,13 @@ pub const TransactionPool = struct {
     /// transactions, so never call this for an unauthenticated submission;
     /// use `addWithBaseNonce` there.
     pub fn setNonce(self: *TransactionPool, sender: primitives.Address, nonce: u64) !void {
-        try self.base_nonces.put(self.allocator, sender.bytes, .{ .nonce = nonce, .retained = true });
+        const gop = try self.base_nonces.getOrPut(self.allocator, sender.bytes);
+        if (gop.found_existing) {
+            gop.value_ptr.nonce = nonce;
+            gop.value_ptr.retained = true;
+        } else {
+            gop.value_ptr.* = .{ .nonce = nonce, .retained = true, .tx_count = 0 };
+        }
     }
 
     /// Adds `tx` using the base nonce the pool already holds for its sender
@@ -159,32 +191,54 @@ pub const TransactionPool = struct {
     }
 
     fn insert(self: *TransactionPool, tx: PooledTransaction, caller_base_nonce: ?u64) AddError!void {
+        if (caller_base_nonce) |bn| {
+            if (tx.nonce < bn) return error.NonceGapTooLarge;
+        }
+
         const key = SenderNonceKey{ .sender = tx.sender.bytes, .nonce = tx.nonce };
         const new_bytes = storedBytes(tx);
+        const new_blob_count = @min(tx.blob_versioned_hashes.len, tx.blob_sidecars.len);
         if (self.sender_nonce_index.get(key)) |index| {
-            // The sender already has a pooled transaction, so its entry
-            // exists and refreshing it cannot allocate.
-            if (caller_base_nonce) |nonce| {
-                if (self.base_nonces.getPtr(tx.sender.bytes)) |entry| entry.nonce = nonce;
-            }
             const existing = self.transactions.items[index];
             if (sameHash(tx.hash, existing.hash)) {
                 // Across the Osaka boundary the same signed blob tx may be
                 // resubmitted with cell proofs; a bare resubmission preserves
-                // existing sidecars.
-                if (tx.blob_sidecars.len == 0) return;
-                if (existing.blob_sidecars.len != 0 and
-                    std.meta.activeTag(tx.blob_sidecars[0].proofs) ==
-                        std.meta.activeTag(existing.blob_sidecars[0].proofs))
-                {
+                // existing sidecars. Downgrading from cell proofs to single
+                // blob proofs is forbidden.
+                if (tx.blob_sidecars.len == 0) {
+                    if (caller_base_nonce) |nonce| {
+                        if (self.base_nonces.getPtr(tx.sender.bytes)) |entry| {
+                            const advanced = nonce > entry.nonce;
+                            entry.nonce = nonce;
+                            if (advanced) self.evictStale();
+                        }
+                    }
                     return;
+                }
+                if (existing.blob_sidecars.len != 0) {
+                    const existing_tag = std.meta.activeTag(existing.blob_sidecars[0].proofs);
+                    const new_tag = std.meta.activeTag(tx.blob_sidecars[0].proofs);
+                    if (new_tag == existing_tag) {
+                        if (caller_base_nonce) |nonce| {
+                            if (self.base_nonces.getPtr(tx.sender.bytes)) |entry| {
+                                const advanced = nonce > entry.nonce;
+                                entry.nonce = nonce;
+                                if (advanced) self.evictStale();
+                            }
+                        }
+                        return;
+                    }
+                    if (existing_tag == .cells and new_tag == .blob) {
+                        return error.ReplacementUnderpriced;
+                    }
                 }
             } else if (!isPriceReplacement(existing, tx)) {
                 return error.ReplacementUnderpriced;
             }
 
-            const usage = self.usageFor(tx.sender);
-            if (usage.bytes - storedBytes(existing) + new_bytes > MAX_POOL_BYTES) return error.TxPoolFull;
+            const old_bytes = storedBytes(existing);
+            const remaining_bytes = self.total_bytes - old_bytes;
+            if (new_bytes > MAX_POOL_BYTES - remaining_bytes) return error.TxPoolFull;
 
             const stored = try cloneTransaction(self.allocator, tx);
             errdefer self.freeStoredTransaction(stored);
@@ -195,27 +249,44 @@ pub const TransactionPool = struct {
                 // Reserve before unlinking the old hash so a failed reservation
                 // leaves the existing entry indexed.
                 try ensureMapSlotNoTombstoneGrow([32]u8, usize, &self.hash_index, self.allocator);
-                if (self.hash_index.get(existing.hash)) |mapped| {
-                    if (mapped == index) _ = self.hash_index.remove(existing.hash);
-                }
+            }
+            if (new_blob_count > 0) {
+                try self.blob_hash_index.ensureUnusedCapacity(self.allocator, @intCast(new_blob_count));
+            }
+
+            // Infallible from here: capacity is reserved.
+            self.unlinkBlobSidecars(existing, index);
+            if (!sameHash(existing.hash, stored.hash)) {
+                self.unlinkHashAt(existing.hash, index);
                 if (self.hash_index.contains(stored.hash)) {
-                    self.has_duplicate_hashes = true;
+                    self.duplicate_hash_count += 1;
                 } else {
                     self.hash_index.putAssumeCapacity(stored.hash, index);
                 }
             }
 
+            self.total_bytes = remaining_bytes + new_bytes;
             self.freeStoredTransaction(existing);
             self.transactions.items[index] = stored;
+            self.linkBlobSidecars(stored, index);
+
+            if (caller_base_nonce) |nonce| {
+                if (self.base_nonces.getPtr(tx.sender.bytes)) |entry| {
+                    const advanced = nonce > entry.nonce;
+                    entry.nonce = nonce;
+                    if (advanced) self.evictStale();
+                }
+            }
             return;
         }
 
-        const base_nonce = caller_base_nonce orelse self.baseNonce(tx.sender);
+        const existing_bn = self.base_nonces.getPtr(tx.sender.bytes);
+        const base_nonce = caller_base_nonce orelse if (existing_bn) |e| e.nonce else 0;
         if (tx.nonce > base_nonce and tx.nonce - base_nonce > MAX_NONCE_GAP) return error.NonceGapTooLarge;
         if (self.transactions.items.len >= MAX_POOL_TXS) return error.TxPoolFull;
-        const usage = self.usageFor(tx.sender);
-        if (usage.sender_txs >= MAX_PER_SENDER) return error.SenderLimitExceeded;
-        if (usage.bytes + new_bytes > MAX_POOL_BYTES) return error.TxPoolFull;
+        const sender_txs: usize = if (existing_bn) |e| e.tx_count else 0;
+        if (sender_txs >= MAX_PER_SENDER) return error.SenderLimitExceeded;
+        if (new_bytes > MAX_POOL_BYTES - self.total_bytes) return error.TxPoolFull;
 
         const stored = try cloneTransaction(self.allocator, tx);
         errdefer self.freeStoredTransaction(stored);
@@ -223,53 +294,58 @@ pub const TransactionPool = struct {
         try self.transactions.ensureUnusedCapacity(self.allocator, 1);
         try ensureMapSlotNoTombstoneGrow(SenderNonceKey, usize, &self.sender_nonce_index, self.allocator);
         try ensureMapSlotNoTombstoneGrow([32]u8, usize, &self.hash_index, self.allocator);
+        if (new_blob_count > 0) {
+            try self.blob_hash_index.ensureUnusedCapacity(self.allocator, @intCast(new_blob_count));
+        }
         // Every pooled sender owns a base-nonce entry, so advancing the base
         // nonce when a transaction is mined never allocates and cannot fail.
         // Only capacity is reserved here: the entry is written below, after
         // the last fallible step, so a rejected transaction creates none.
-        const tracked = self.base_nonces.getPtr(tx.sender.bytes);
-        if (tracked == null) try ensureMapSlotNoTombstoneGrow([20]u8, BaseNonce, &self.base_nonces, self.allocator);
+        if (existing_bn == null) try ensureMapSlotNoTombstoneGrow([20]u8, BaseNonce, &self.base_nonces, self.allocator);
 
-        if (tracked) |entry| {
-            if (caller_base_nonce) |nonce| entry.nonce = nonce;
+        var base_nonce_advanced = false;
+        if (self.base_nonces.getPtr(tx.sender.bytes)) |entry| {
+            if (caller_base_nonce) |nonce| {
+                if (nonce > entry.nonce) base_nonce_advanced = true;
+                entry.nonce = nonce;
+            }
+            entry.tx_count += 1;
         } else {
             self.base_nonces.putAssumeCapacity(tx.sender.bytes, .{
                 .nonce = caller_base_nonce orelse 0,
                 .retained = caller_base_nonce == null,
+                .tx_count = 1,
             });
         }
 
         const new_index = self.transactions.items.len;
         self.transactions.appendAssumeCapacity(stored);
+        self.total_bytes += new_bytes;
         self.sender_nonce_index.putAssumeCapacity(key, new_index);
         if (self.hash_index.contains(stored.hash)) {
-            self.has_duplicate_hashes = true;
+            self.duplicate_hash_count += 1;
         } else {
             self.hash_index.putAssumeCapacity(stored.hash, new_index);
         }
+        self.linkBlobSidecars(stored, new_index);
+        if (base_nonce_advanced) self.evictStale();
     }
 
-    const Usage = struct {
-        bytes: usize,
-        sender_txs: usize,
-    };
-
-    /// Bytes stored by the whole pool and the number of transactions `sender`
-    /// holds. One pass over at most `MAX_POOL_TXS` entries.
-    fn usageFor(self: *const TransactionPool, sender: primitives.Address) Usage {
-        var out = Usage{ .bytes = 0, .sender_txs = 0 };
-        for (self.transactions.items) |tx| {
-            out.bytes += storedBytes(tx);
-            if (sameAddress(tx.sender, sender)) out.sender_txs += 1;
-        }
-        return out;
+    /// O(1) lookup of a pooled blob sidecar by its EIP-4844 versioned hash.
+    pub fn findBlobSidecarByVersionedHash(
+        self: *const TransactionPool,
+        versioned_hash: [32]u8,
+    ) ?*const tx_encoding.BlobSidecar {
+        const loc = self.blob_hash_index.get(versioned_hash) orelse return null;
+        if (loc.tx_index >= self.transactions.items.len) return null;
+        const sidecars = self.transactions.items[loc.tx_index].blob_sidecars;
+        if (loc.sidecar_index >= sidecars.len) return null;
+        return &sidecars[loc.sidecar_index];
     }
 
-    /// Bytes the pool stores for all transactions.
+    /// Bytes the pool stores for all transactions (O(1)).
     pub fn totalBytes(self: *const TransactionPool) usize {
-        var bytes: usize = 0;
-        for (self.transactions.items) |tx| bytes += storedBytes(tx);
-        return bytes;
+        return self.total_bytes;
     }
 
     pub fn items(self: *const TransactionPool) []const PooledTransaction {
@@ -309,12 +385,14 @@ pub const TransactionPool = struct {
     }
 
     pub fn pendingCount(self: *const TransactionPool) usize {
+        if (self.transactions.items.len == 0) return 0;
         var count: usize = 0;
-        for (self.transactions.items) |tx| {
-            // Anchor each sender once at its base nonce and walk its contiguous pending chain in O(1)/step.
-            if (tx.nonce != self.baseNonce(tx.sender)) continue;
-            var next_nonce = tx.nonce;
-            while (self.findTransactionIndex(tx.sender, next_nonce) != null) {
+        var it = self.base_nonces.iterator();
+        while (it.next()) |entry| {
+            if (entry.value_ptr.tx_count == 0) continue;
+            var next_nonce = entry.value_ptr.nonce;
+            const sender = entry.key_ptr.*;
+            while (self.sender_nonce_index.contains(.{ .sender = sender, .nonce = next_nonce })) {
                 count += 1;
                 if (next_nonce == std.math.maxInt(u64)) break;
                 next_nonce += 1;
@@ -342,34 +420,49 @@ pub const TransactionPool = struct {
         return next_nonce;
     }
 
-    /// Returns the pending (ready-to-execute) transactions grouped by sender and
-    /// ordered by strictly ascending nonce within each sender. The EVM requires a
-    /// sender's transactions to execute in ascending nonce order, so the returned
-    /// slice must reflect that ordering rather than raw insertion order (otherwise
-    /// valid transactions are dropped or the block build fails on a NonceMismatch).
+    /// Returns the pending (ready-to-execute) transactions ordered by effective
+    /// priority fee / max fee per gas descending while strictly preserving
+    /// ascending nonce order within each sender.
     pub fn getReady(self: *const TransactionPool, allocator: std.mem.Allocator) ![]PooledTransaction {
-        const count = self.pendingCount();
-        const ready = try allocator.alloc(PooledTransaction, count);
-        errdefer allocator.free(ready);
+        if (self.transactions.items.len == 0) return try allocator.alloc(PooledTransaction, 0);
 
-        var index: usize = 0;
-        // Walk each distinct sender from its base nonce upward, emitting contiguous
-        // pending nonces in order. We anchor senders by the order in which their
-        // first pending transaction appears in storage to keep results stable.
-        for (self.transactions.items) |tx| {
+        var ready = std.ArrayList(PooledTransaction).empty;
+        errdefer ready.deinit(allocator);
+        try ready.ensureTotalCapacity(allocator, self.transactions.items.len);
+
+        // Max-heap of each sender's current executable head transaction index.
+        var heap = std.ArrayList(usize).empty;
+        defer heap.deinit(allocator);
+
+        for (self.transactions.items, 0..) |tx, idx| {
             if (tx.nonce != self.baseNonce(tx.sender)) continue;
+            try heap.append(allocator, idx);
+            readyHeapSiftUp(self.transactions.items, heap.items, heap.items.len - 1);
+        }
 
-            var next_nonce = tx.nonce;
-            while (self.findTransactionIndex(tx.sender, next_nonce)) |tx_index| {
-                ready[index] = self.transactions.items[tx_index];
-                index += 1;
-                if (next_nonce == std.math.maxInt(u64)) break;
-                next_nonce += 1;
+        while (heap.items.len > 0) {
+            const top_idx = heap.items[0];
+            const tx = self.transactions.items[top_idx];
+            ready.appendAssumeCapacity(tx);
+
+            const next_idx: ?usize = if (tx.nonce < std.math.maxInt(u64))
+                self.sender_nonce_index.get(.{ .sender = tx.sender.bytes, .nonce = tx.nonce + 1 })
+            else
+                null;
+
+            if (next_idx) |n_idx| {
+                heap.items[0] = n_idx;
+                readyHeapSiftDown(self.transactions.items, heap.items, 0);
+            } else {
+                const last = heap.pop().?;
+                if (heap.items.len > 0) {
+                    heap.items[0] = last;
+                    readyHeapSiftDown(self.transactions.items, heap.items, 0);
+                }
             }
         }
 
-        std.debug.assert(index == count);
-        return ready;
+        return ready.toOwnedSlice(allocator);
     }
 
     pub fn pruneBelowNonce(self: *TransactionPool, sender: primitives.Address, state_nonce: u64) void {
@@ -395,7 +488,7 @@ pub const TransactionPool = struct {
     pub fn removeMined(self: *TransactionPool, hashes: []const [32]u8) void {
         if (hashes.len == 0 or self.transactions.items.len == 0) return;
 
-        if (!self.has_duplicate_hashes) {
+        if (self.duplicate_hash_count == 0) {
             for (hashes) |hash| {
                 const idx = self.hash_index.get(hash) orelse continue;
                 const tx = self.transactions.items[idx];
@@ -433,7 +526,7 @@ pub const TransactionPool = struct {
     }
 
     pub fn removeByHash(self: *TransactionPool, hash: [32]u8) bool {
-        if (!self.has_duplicate_hashes) {
+        if (self.duplicate_hash_count == 0) {
             const idx = self.hash_index.get(hash) orelse return false;
             self.removeAtSwap(idx);
             return true;
@@ -455,36 +548,89 @@ pub const TransactionPool = struct {
         return removed;
     }
 
-    fn removeAtSwap(self: *TransactionPool, index: usize) void {
-        const removed = self.transactions.swapRemove(index);
-        _ = self.sender_nonce_index.remove(.{ .sender = removed.sender.bytes, .nonce = removed.nonce });
-        if (self.hash_index.get(removed.hash)) |mapped| {
-            if (mapped == index) _ = self.hash_index.remove(removed.hash);
+    fn unlinkHashAt(self: *TransactionPool, hash: [32]u8, index: usize) void {
+        if (self.hash_index.getPtr(hash)) |ptr| {
+            if (ptr.* == index) {
+                if (self.duplicate_hash_count > 0) {
+                    for (self.transactions.items, 0..) |candidate, j| {
+                        if (j != index and sameHash(candidate.hash, hash)) {
+                            ptr.* = j;
+                            self.duplicate_hash_count -= 1;
+                            return;
+                        }
+                    }
+                }
+                _ = self.hash_index.remove(hash);
+            } else if (self.duplicate_hash_count > 0) {
+                self.duplicate_hash_count -= 1;
+            }
         }
+    }
+
+    fn linkBlobSidecars(self: *TransactionPool, tx: PooledTransaction, tx_index: usize) void {
+        const count = @min(tx.blob_versioned_hashes.len, tx.blob_sidecars.len);
+        for (0..count) |si| {
+            self.blob_hash_index.putAssumeCapacity(tx.blob_versioned_hashes[si], .{
+                .tx_index = tx_index,
+                .sidecar_index = si,
+            });
+        }
+    }
+
+    fn unlinkBlobSidecars(self: *TransactionPool, tx: PooledTransaction, tx_index: usize) void {
+        const count = @min(tx.blob_versioned_hashes.len, tx.blob_sidecars.len);
+        for (0..count) |si| {
+            const vh = tx.blob_versioned_hashes[si];
+            if (self.blob_hash_index.get(vh)) |loc| {
+                if (loc.tx_index == tx_index) _ = self.blob_hash_index.remove(vh);
+            }
+        }
+    }
+
+    fn relinkMovedBlobSidecars(self: *TransactionPool, tx: PooledTransaction, old_tx_index: usize, new_tx_index: usize) void {
+        const count = @min(tx.blob_versioned_hashes.len, tx.blob_sidecars.len);
+        for (0..count) |si| {
+            const vh = tx.blob_versioned_hashes[si];
+            if (self.blob_hash_index.getPtr(vh)) |loc| {
+                if (loc.tx_index == old_tx_index) loc.tx_index = new_tx_index;
+            }
+        }
+    }
+
+    fn removeAtSwap(self: *TransactionPool, index: usize) void {
+        const removed = self.transactions.items[index];
+        const last_index = self.transactions.items.len - 1;
+
+        self.unlinkHashAt(removed.hash, index);
+        self.unlinkBlobSidecars(removed, index);
+        _ = self.sender_nonce_index.remove(.{ .sender = removed.sender.bytes, .nonce = removed.nonce });
+
+        _ = self.transactions.swapRemove(index);
+        self.total_bytes -= storedBytes(removed);
 
         if (index < self.transactions.items.len) {
             const moved = self.transactions.items[index];
-            // The moved transaction is already indexed, so its entry is
+            // The moved transaction is already indexed, so its entries are
             // updated in place. An insert could allocate and fail.
             const moved_key: SenderNonceKey = .{ .sender = moved.sender.bytes, .nonce = moved.nonce };
             if (self.sender_nonce_index.getPtr(moved_key)) |ptr| ptr.* = index;
             if (self.hash_index.getPtr(moved.hash)) |ptr| {
-                if (ptr.* == self.transactions.items.len) ptr.* = index;
+                if (ptr.* == last_index) ptr.* = index;
             }
+            self.relinkMovedBlobSidecars(moved, last_index, index);
         }
         self.dropUnretainedBaseNonce(removed.sender);
         self.freeStoredTransaction(removed);
     }
 
-    /// Removes the sender's base-nonce entry once its last pooled transaction
-    /// is gone, unless `setNonce` or `add` asked the pool to retain it.
+    /// Decrements the sender's pooled count and drops its base-nonce entry in O(1)
+    /// once its last pooled transaction is gone, unless `setNonce`/`add` retained it.
     fn dropUnretainedBaseNonce(self: *TransactionPool, sender: primitives.Address) void {
-        const entry = self.base_nonces.get(sender.bytes) orelse return;
-        if (entry.retained) return;
-        for (self.transactions.items) |tx| {
-            if (sameAddress(tx.sender, sender)) return;
+        const entry = self.base_nonces.getPtr(sender.bytes) orelse return;
+        if (entry.tx_count > 0) entry.tx_count -= 1;
+        if (entry.tx_count == 0 and !entry.retained) {
+            _ = self.base_nonces.remove(sender.bytes);
         }
-        _ = self.base_nonces.remove(sender.bytes);
     }
 
     fn isPending(self: *const TransactionPool, sender: primitives.Address, nonce: u64) bool {
@@ -575,20 +721,61 @@ fn bumpedFee(fee: u256, percent: u256) u256 {
     return scaled / 100;
 }
 
+fn readyHigherPriority(txs: []const PooledTransaction, a_idx: usize, b_idx: usize) bool {
+    const a = txs[a_idx];
+    const b = txs[b_idx];
+    const a_tip = @min(a.max_priority_fee_per_gas, a.max_fee_per_gas);
+    const b_tip = @min(b.max_priority_fee_per_gas, b.max_fee_per_gas);
+    if (a_tip != b_tip) return a_tip > b_tip;
+    if (a.max_fee_per_gas != b.max_fee_per_gas) return a.max_fee_per_gas > b.max_fee_per_gas;
+    return a_idx < b_idx;
+}
+
+fn readyHeapSiftUp(txs: []const PooledTransaction, heap: []usize, start: usize) void {
+    var pos = start;
+    while (pos > 0) {
+        const parent = (pos - 1) / 2;
+        if (!readyHigherPriority(txs, heap[pos], heap[parent])) break;
+        std.mem.swap(usize, &heap[pos], &heap[parent]);
+        pos = parent;
+    }
+}
+
+fn readyHeapSiftDown(txs: []const PooledTransaction, heap: []usize, start: usize) void {
+    var pos = start;
+    while (true) {
+        const left = pos * 2 + 1;
+        if (left >= heap.len) break;
+        const right = left + 1;
+        var best = left;
+        if (right < heap.len and readyHigherPriority(txs, heap[right], heap[left])) {
+            best = right;
+        }
+        if (!readyHigherPriority(txs, heap[best], heap[pos])) break;
+        std.mem.swap(usize, &heap[pos], &heap[best]);
+        pos = best;
+    }
+}
+
 /// Returns true if `replacement` may evict `existing` (same sender and nonce).
-/// The fee cap and the priority fee must each strictly increase and reach the
-/// bump threshold: 10% for execution transactions, 100% for blob transactions.
-/// A blob transaction must also bump its blob fee cap by 100%. A blob
-/// transaction cannot replace a non-blob transaction, or the reverse.
+/// The fee cap must strictly increase and reach the bump threshold (10% for
+/// execution transactions, 100% for blob transactions). When the existing
+/// transaction had a nonzero priority fee, the priority fee must likewise meet
+/// the bump threshold; when the existing priority fee was 0, any priority fee
+/// >= 0 is accepted as long as the fee cap bump is satisfied. A blob
+/// transaction must also bump its blob fee cap by 100%. A blob transaction
+/// cannot replace a non-blob transaction, or the reverse.
 fn isPriceReplacement(existing: PooledTransaction, replacement: PooledTransaction) bool {
     const is_blob = isBlobTransaction(existing);
     if (is_blob != isBlobTransaction(replacement)) return false;
     const percent = if (is_blob) BLOB_REPLACEMENT_BUMP_PERCENT else REPLACEMENT_BUMP_PERCENT;
 
     if (replacement.max_fee_per_gas <= existing.max_fee_per_gas) return false;
-    if (replacement.max_priority_fee_per_gas <= existing.max_priority_fee_per_gas) return false;
     if (replacement.max_fee_per_gas < bumpedFee(existing.max_fee_per_gas, percent)) return false;
-    if (replacement.max_priority_fee_per_gas < bumpedFee(existing.max_priority_fee_per_gas, percent)) return false;
+    if (existing.max_priority_fee_per_gas > 0) {
+        if (replacement.max_priority_fee_per_gas <= existing.max_priority_fee_per_gas) return false;
+        if (replacement.max_priority_fee_per_gas < bumpedFee(existing.max_priority_fee_per_gas, percent)) return false;
+    }
 
     if (is_blob) {
         const existing_blob_fee = existing.max_fee_per_blob_gas orelse 0;
@@ -1014,4 +1201,115 @@ test "txpool setNonce and add keep the sender entry after its last transaction" 
     pool.removeMined(&.{testTxWithHash(implicit, 0, 100).hash});
     try pool.add(allocator, testTxWithHash(implicit, 1, 101));
     try testing.expectEqual(EntryStatus.pending, pool.statusOf(implicit, 1));
+}
+
+test "txpool getReady orders high-fee senders ahead of low-fee senders while preserving per-sender nonce order" {
+    const allocator = testing.allocator;
+    var pool = TransactionPool.init(allocator);
+    defer pool.deinit();
+
+    const low = testSender(101);
+    const high = testSender(102);
+
+    try pool.add(allocator, testTx(low, 0, 0x01, 100, 1));
+    try pool.add(allocator, testTx(low, 1, 0x02, 500, 500));
+    try pool.add(allocator, testTx(high, 0, 0x03, 200, 50));
+    try pool.add(allocator, testTx(high, 1, 0x04, 150, 10));
+
+    const ready = try pool.getReady(allocator);
+    defer allocator.free(ready);
+
+    try testing.expectEqual(@as(usize, 4), ready.len);
+    // high:0 (tip 50) -> high:1 (tip 10) -> low:0 (tip 1) -> low:1 (tip 500, unlocked after low:0)
+    try testing.expectEqual(@as(u8, 0x03), ready[0].hash[0]);
+    try testing.expectEqual(@as(u8, 0x04), ready[1].hash[0]);
+    try testing.expectEqual(@as(u8, 0x01), ready[2].hash[0]);
+    try testing.expectEqual(@as(u8, 0x02), ready[3].hash[0]);
+}
+
+test "txpool allows 0-tip replacement when fee cap meets bump threshold" {
+    const allocator = testing.allocator;
+    var pool = TransactionPool.init(allocator);
+    defer pool.deinit();
+
+    const sender = testSender(103);
+    try pool.add(allocator, testTx(sender, 0, 0x11, 100, 0));
+
+    // Fee cap below 10% bump still rejected.
+    try testing.expectError(error.ReplacementUnderpriced, pool.add(allocator, testTx(sender, 0, 0x12, 109, 0)));
+    // Fee cap >= 10% bump with 0 tip accepted.
+    try pool.add(allocator, testTx(sender, 0, 0x13, 110, 0));
+    try testing.expectEqual(@as(u256, 110), pool.items()[0].max_fee_per_gas);
+    try testing.expectEqual(@as(u256, 0), pool.items()[0].max_priority_fee_per_gas);
+}
+
+test "txpool allows blob-to-cells proof upgrade and forbids cells-to-blob downgrade" {
+    const allocator = testing.allocator;
+    var pool = TransactionPool.init(allocator);
+    defer pool.deinit();
+
+    const sender = testSender(104);
+    const vh = [_]u8{0x01} ++ [_]u8{0xaa} ** 31;
+    var sidecar = tx_encoding.BlobSidecar{
+        .blob = [_]u8{0} ** primitives.Blob.BYTES_PER_BLOB,
+        .commitment = [_]u8{0x11} ** tx_encoding.BYTES_PER_COMMITMENT,
+        .proofs = .{ .blob = [_]u8{0x22} ** tx_encoding.BYTES_PER_PROOF },
+    };
+
+    var blob_tx = testTx(sender, 0, 0x55, 100, 10);
+    blob_tx.receipt_type = .eip4844;
+    blob_tx.max_fee_per_blob_gas = 10;
+    blob_tx.blob_versioned_hashes = &.{vh};
+    blob_tx.blob_sidecars = (&sidecar)[0..1];
+    try pool.add(allocator, blob_tx);
+    try testing.expect(pool.findBlobSidecarByVersionedHash(vh).?.proofs == .blob);
+
+    // Upgrade .blob -> .cells succeeds.
+    sidecar.proofs = .{ .cells = [_][tx_encoding.BYTES_PER_PROOF]u8{[_]u8{0x33} ** tx_encoding.BYTES_PER_PROOF} ** tx_encoding.CELLS_PER_EXT_BLOB };
+    blob_tx.blob_sidecars = (&sidecar)[0..1];
+    try pool.add(allocator, blob_tx);
+    try testing.expect(pool.findBlobSidecarByVersionedHash(vh).?.proofs == .cells);
+
+    // Downgrade .cells -> .blob is rejected and preserves cell proofs.
+    sidecar.proofs = .{ .blob = [_]u8{0x22} ** tx_encoding.BYTES_PER_PROOF };
+    blob_tx.blob_sidecars = (&sidecar)[0..1];
+    try testing.expectError(error.ReplacementUnderpriced, pool.add(allocator, blob_tx));
+    try testing.expect(pool.findBlobSidecarByVersionedHash(vh).?.proofs == .cells);
+
+    // Removing the tx drops the versioned-hash index entry.
+    try testing.expect(pool.removeByHash(blob_tx.hash));
+    try testing.expect(pool.findBlobSidecarByVersionedHash(vh) == null);
+}
+
+test "txpool resets duplicate_hash_count when duplicates are removed" {
+    const allocator = testing.allocator;
+    var pool = TransactionPool.init(allocator);
+    defer pool.deinit();
+
+    const a = testSender(105);
+    const b = testSender(106);
+    try pool.add(allocator, testTx(a, 0, 0x77, 100, 10));
+    try pool.add(allocator, testTx(b, 0, 0x77, 100, 10));
+    try testing.expectEqual(@as(usize, 1), pool.duplicate_hash_count);
+
+    try testing.expect(pool.removeByHash([_]u8{0x77} ** 32));
+    try testing.expectEqual(@as(usize, 0), pool.duplicate_hash_count);
+    try testing.expect(pool.removeByHash([_]u8{0x77} ** 32));
+    try testing.expectEqual(@as(usize, 0), pool.duplicate_hash_count);
+    try testing.expectEqual(@as(usize, 0), pool.items().len);
+}
+
+test "txpool addWithBaseNonce rejects stale nonces and evicts stale queued txs on advance" {
+    const allocator = testing.allocator;
+    var pool = TransactionPool.init(allocator);
+    defer pool.deinit();
+
+    const sender = testSender(107);
+    try testing.expectError(error.NonceGapTooLarge, pool.addWithBaseNonce(testTx(sender, 2, 0x20, 100, 10), 3));
+    try testing.expectEqual(@as(usize, 0), pool.items().len);
+
+    try pool.addWithBaseNonce(testTx(sender, 3, 0x21, 100, 10), 3);
+    try pool.addWithBaseNonce(testTx(sender, 5, 0x22, 100, 10), 5);
+    try testing.expectEqual(@as(usize, 1), pool.items().len);
+    try testing.expectEqual(@as(u64, 5), pool.items()[0].nonce);
 }

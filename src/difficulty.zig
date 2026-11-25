@@ -14,6 +14,17 @@ pub const DifficultyFork = enum {
 
 pub const MINIMUM_DIFFICULTY: u256 = 131_072;
 
+const BOMB_DELAYS = blk: {
+    var table = std.EnumArray(DifficultyFork, u64).initFill(0);
+    table.set(.byzantium, 3_000_000);
+    table.set(.constantinople, 5_000_000);
+    table.set(.muir_glacier, 9_000_000);
+    table.set(.london, 9_700_000);
+    table.set(.arrow_glacier, 10_700_000);
+    table.set(.gray_glacier, 11_400_000);
+    break :blk table;
+};
+
 const fork_names = std.StaticStringMap(DifficultyFork).initComptime(.{
     .{ "Frontier", .frontier },
     .{ "Homestead", .homestead },
@@ -68,16 +79,7 @@ pub fn calcDifficulty(
     const adjusted = if (adjustment < 0) parent_difficulty -| change else parent_difficulty +| change;
     const base = @max(MINIMUM_DIFFICULTY, adjusted);
 
-    const bomb_delay: u64 = switch (fork) {
-        .frontier, .homestead => 0,
-        .byzantium => 3_000_000,
-        .constantinople => 5_000_000,
-        .muir_glacier => 9_000_000,
-        .london => 9_700_000,
-        .arrow_glacier => 10_700_000,
-        .gray_glacier => 11_400_000,
-        .merge => return 0,
-    };
+    const bomb_delay: u64 = BOMB_DELAYS.get(fork);
     const period = (current_block_number -| bomb_delay) / 100_000;
     if (period < 2) return base;
 
@@ -144,4 +146,7 @@ test "bomb and adjustment saturate at the u256 limit and Merge returns zero" {
     try std.testing.expectEqual(limit, calcDifficulty(.frontier, 0, 13, 0, 25_800_000, false));
     try std.testing.expectEqual(MINIMUM_DIFFICULTY + (@as(u256, 1) << 255), calcDifficulty(.frontier, 0, 13, 0, 25_700_000, false));
     try std.testing.expectEqual(@as(u256, 0), calcDifficulty(.merge, 0, 1, limit, std.math.maxInt(u64), true));
+    // Negative elapsed time with large parent_difficulty must saturate instead of overflowing `*`.
+    try std.testing.expectEqual(limit, calcDifficulty(.homestead, 1_000_000, 0, limit, 0, false));
+    try std.testing.expectEqual(limit, calcDifficulty(.byzantium, 1_000_000, 0, limit, 0, true));
 }

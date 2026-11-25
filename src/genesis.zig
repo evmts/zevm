@@ -134,26 +134,6 @@ pub const DEVNET_PREMINE_LEN: usize = DEV_ACCOUNTS.len + system_contracts.ALL.le
 
 const NO_MANAGED_ACCOUNTS: [0]DevAccount = .{};
 
-const GenesisTrieEntry = struct {
-    nibbles: [64]u8,
-    value: []const u8,
-};
-
-const GenesisTrieNode = union(enum) {
-    leaf: struct {
-        path: []const u8,
-        value: []const u8,
-    },
-    extension: struct {
-        path: []const u8,
-        child: *GenesisTrieNode,
-    },
-    branch: struct {
-        children: [16]?*GenesisTrieNode,
-        value: ?[]const u8,
-    },
-};
-
 pub fn profileForChainId(chain_id: u64) !GenesisProfile {
     return switch (chain_id) {
         MAINNET_CHAIN_ID => .mainnet,
@@ -303,40 +283,31 @@ pub fn computeStateRootFromPremine(
         return primitives.State.EMPTY_TRIE_ROOT;
     }
 
-    var arena = std.heap.ArenaAllocator.init(allocator);
-    defer arena.deinit();
-    const arena_allocator = arena.allocator();
+    const keys = try allocator.alloc([]const u8, allocation.len);
+    defer allocator.free(keys);
+    const values = try allocator.alloc([]const u8, allocation.len);
+    defer allocator.free(values);
+    const rlp_bufs = try allocator.alloc([110]u8, allocation.len);
+    defer allocator.free(rlp_bufs);
 
-    const entries = try arena_allocator.alloc(GenesisTrieEntry, allocation.len);
-    for (allocation, 0..) |account, index| {
-        var hashed_key: [32]u8 = undefined;
-        std.crypto.hash.sha3.Keccak256.hash(&account.address.bytes, &hashed_key, .{});
-        entries[index].nibbles = keyToNibbles(hashed_key);
-
+    for (allocation, 0..) |*account, index| {
         var code_hash = primitives.State.EMPTY_CODE_HASH;
         if (account.code.len != 0) {
             std.crypto.hash.sha3.Keccak256.hash(account.code, &code_hash, .{});
         }
-        const account_state = primitives.AccountState.AccountState.from(.{
-            .nonce = account.nonce,
-            .balance = account.balance,
-            .code_hash = code_hash,
-        });
-        entries[index].value = try account_state.rlpEncode(arena_allocator);
+        keys[index] = &account.address.bytes;
+        values[index] = encodeAccountRlpBuf(
+            &rlp_bufs[index],
+            account.nonce,
+            account.balance,
+            primitives.State.EMPTY_TRIE_ROOT,
+            code_hash,
+        );
     }
 
-    std.mem.sort(GenesisTrieEntry, entries, {}, struct {
-        fn lessThan(_: void, a: GenesisTrieEntry, b: GenesisTrieEntry) bool {
-            return std.mem.order(u8, &a.nibbles, &b.nibbles) == .lt;
-        }
-    }.lessThan);
-
-    const root = try buildGenesisTrie(arena_allocator, entries, 0);
-    const encoded = try encodeGenesisTrieNode(arena_allocator, root);
-
-    var state_root: primitives.Hash.Hash = undefined;
-    std.crypto.hash.sha3.Keccak256.hash(encoded, &state_root, .{});
-    return state_root;
+    // `secure_trie_root` hashes keys with Keccak-256 and deduplicates identical
+    // addresses in-place (last entry wins, matching `applyPremineAllocation`).
+    return try primitives.TrieHash.secure_trie_root(allocator, keys, values);
 }
 
 pub fn loadMainnetAllocation(allocator: std.mem.Allocator, path: []const u8) ![]PremineAccount {
@@ -344,7 +315,7 @@ pub fn loadMainnetAllocation(allocator: std.mem.Allocator, path: []const u8) ![]
     defer allocator.free(json_bytes);
 
     const parsed = try std.json.parseFromSlice(std.json.Value, allocator, json_bytes, .{
-        .allocate = .alloc_always,
+        .allocate = .alloc_if_needed,
     });
     defer parsed.deinit();
 
@@ -360,6 +331,7 @@ pub fn loadMainnetAllocation(allocator: std.mem.Allocator, path: []const u8) ![]
 
     var allocation = std.ArrayList(PremineAccount){};
     errdefer allocation.deinit(allocator);
+    try allocation.ensureTotalCapacity(allocator, alloc_object.count());
 
     var iterator = alloc_object.iterator();
     while (iterator.next()) |entry| {
@@ -373,7 +345,7 @@ pub fn loadMainnetAllocation(allocator: std.mem.Allocator, path: []const u8) ![]
             else => return error.InvalidGenesisAlloc,
         };
 
-        try allocation.append(allocator, .{
+        allocation.appendAssumeCapacity(.{
             .address = try parseHexAddress(entry.key_ptr.*),
             .balance = try parseHexU256(balance_text),
         });
@@ -438,168 +410,53 @@ pub fn seedDevGenesisState(
     if (!forked) try system_contracts.installGenesis(sm);
 }
 
-fn buildGenesisTrie(
-    allocator: std.mem.Allocator,
-    entries: []const GenesisTrieEntry,
-    depth: usize,
-) anyerror!*GenesisTrieNode {
-    const node = try allocator.create(GenesisTrieNode);
-
-    if (entries.len == 1) {
-        node.* = .{ .leaf = .{
-            .path = entries[0].nibbles[depth..],
-            .value = entries[0].value,
-        } };
-        return node;
+fn encodeUintRlp(out: []u8, pos: usize, value: anytype) usize {
+    if (value == 0) {
+        out[pos] = 0x80;
+        return pos + 1;
     }
-
-    const common = commonPrefixLen(entries, depth);
-    if (common > 0) {
-        node.* = .{ .extension = .{
-            .path = entries[0].nibbles[depth .. depth + common],
-            .child = try buildGenesisTrie(allocator, entries, depth + common),
-        } };
-        return node;
+    if (value < 0x80) {
+        out[pos] = @intCast(value);
+        return pos + 1;
     }
-
-    var children = [_]?*GenesisTrieNode{null} ** 16;
-    var value: ?[]const u8 = null;
-    var start: usize = 0;
-    while (start < entries.len) {
-        if (depth == 64) {
-            value = entries[start].value;
-            start += 1;
-            continue;
-        }
-
-        const nibble = entries[start].nibbles[depth];
-        var end = start + 1;
-        while (end < entries.len and entries[end].nibbles[depth] == nibble) : (end += 1) {}
-
-        children[nibble] = try buildGenesisTrie(allocator, entries[start..end], depth + 1);
-        start = end;
+    const T = @TypeOf(value);
+    const bit_len: usize = @bitSizeOf(T) - @as(usize, @clz(value));
+    const byte_len: usize = (bit_len + 7) / 8;
+    out[pos] = 0x80 + @as(u8, @intCast(byte_len));
+    var i: usize = 0;
+    while (i < byte_len) : (i += 1) {
+        const shift: std.math.Log2Int(T) = @intCast((byte_len - 1 - i) * 8);
+        out[pos + 1 + i] = @truncate(value >> shift);
     }
-
-    node.* = .{ .branch = .{
-        .children = children,
-        .value = value,
-    } };
-    return node;
+    return pos + 1 + byte_len;
 }
 
-fn commonPrefixLen(entries: []const GenesisTrieEntry, depth: usize) usize {
-    var len: usize = 0;
-    while (depth + len < 64) : (len += 1) {
-        const nibble = entries[0].nibbles[depth + len];
-        for (entries[1..]) |entry| {
-            if (entry.nibbles[depth + len] != nibble) {
-                return len;
-            }
-        }
-    }
-    return len;
+fn uintRlpLen(value: anytype) usize {
+    if (value == 0 or value < 0x80) return 1;
+    const bit_len: usize = @bitSizeOf(@TypeOf(value)) - @as(usize, @clz(value));
+    return 1 + (bit_len + 7) / 8;
 }
 
-fn encodeGenesisTrieNode(allocator: std.mem.Allocator, node: *const GenesisTrieNode) anyerror![]u8 {
-    return switch (node.*) {
-        .leaf => |leaf| blk: {
-            var fields = std.ArrayList([]const u8){};
-            try fields.append(allocator, try primitives.Rlp.encodeBytes(allocator, try encodeHexPrefix(allocator, leaf.path, true)));
-            try fields.append(allocator, try primitives.Rlp.encodeBytes(allocator, leaf.value));
-            break :blk try encodeRlpListFromEncoded(allocator, fields.items);
-        },
-        .extension => |extension| blk: {
-            var fields = std.ArrayList([]const u8){};
-            try fields.append(allocator, try primitives.Rlp.encodeBytes(allocator, try encodeHexPrefix(allocator, extension.path, false)));
-            try fields.append(allocator, try encodeChildReference(allocator, extension.child));
-            break :blk try encodeRlpListFromEncoded(allocator, fields.items);
-        },
-        .branch => |branch| blk: {
-            var fields = std.ArrayList([]const u8){};
-            for (branch.children) |child| {
-                if (child) |present| {
-                    try fields.append(allocator, try encodeChildReference(allocator, present));
-                } else {
-                    try fields.append(allocator, try primitives.Rlp.encodeBytes(allocator, &.{}));
-                }
-            }
-            if (branch.value) |value| {
-                try fields.append(allocator, try primitives.Rlp.encodeBytes(allocator, value));
-            } else {
-                try fields.append(allocator, try primitives.Rlp.encodeBytes(allocator, &.{}));
-            }
-            break :blk try encodeRlpListFromEncoded(allocator, fields.items);
-        },
-    };
-}
-
-fn encodeChildReference(allocator: std.mem.Allocator, node: *const GenesisTrieNode) anyerror![]const u8 {
-    const encoded = try encodeGenesisTrieNode(allocator, node);
-    if (encoded.len < 32) {
-        return encoded;
-    }
-
-    var hash: primitives.Hash.Hash = undefined;
-    std.crypto.hash.sha3.Keccak256.hash(encoded, &hash, .{});
-    return try primitives.Rlp.encodeBytes(allocator, &hash);
-}
-
-fn encodeHexPrefix(allocator: std.mem.Allocator, path: []const u8, is_leaf: bool) ![]u8 {
-    const odd = path.len % 2 == 1;
-    const flags: u8 = (if (is_leaf) @as(u8, 2) else 0) + (if (odd) @as(u8, 1) else 0);
-    const out_len = if (odd) 1 + ((path.len - 1) / 2) else 1 + (path.len / 2);
-    const out = try allocator.alloc(u8, out_len);
-
-    var path_index: usize = 0;
-    if (odd) {
-        out[0] = (flags << 4) | path[0];
-        path_index = 1;
-    } else {
-        out[0] = flags << 4;
-    }
-
-    var out_index: usize = 1;
-    while (path_index < path.len) : ({
-        path_index += 2;
-        out_index += 1;
-    }) {
-        out[out_index] = (path[path_index] << 4) | path[path_index + 1];
-    }
-
-    return out;
-}
-
-fn encodeRlpListFromEncoded(allocator: std.mem.Allocator, fields: []const []const u8) ![]u8 {
-    var total_len: usize = 0;
-    for (fields) |field| {
-        total_len += field.len;
-    }
-
-    var result = std.ArrayList(u8){};
-    errdefer result.deinit(allocator);
-
-    if (total_len < 56) {
-        try result.append(allocator, 0xc0 + @as(u8, @intCast(total_len)));
-    } else {
-        const len_bytes = try primitives.Rlp.encodeLength(allocator, total_len);
-        try result.append(allocator, 0xf7 + @as(u8, @intCast(len_bytes.len)));
-        try result.appendSlice(allocator, len_bytes);
-    }
-
-    for (fields) |field| {
-        try result.appendSlice(allocator, field);
-    }
-
-    return try result.toOwnedSlice(allocator);
-}
-
-fn keyToNibbles(key: [32]u8) [64]u8 {
-    var nibbles: [64]u8 = undefined;
-    for (key, 0..) |byte, index| {
-        nibbles[index * 2] = byte >> 4;
-        nibbles[index * 2 + 1] = byte & 0x0f;
-    }
-    return nibbles;
+fn encodeAccountRlpBuf(
+    out: *[110]u8,
+    nonce: u64,
+    balance: u256,
+    storage_root: [32]u8,
+    code_hash: [32]u8,
+) []const u8 {
+    const payload_len: usize = uintRlpLen(nonce) + uintRlpLen(balance) + 33 + 33;
+    out[0] = 0xf8;
+    out[1] = @intCast(payload_len);
+    var pos: usize = 2;
+    pos = encodeUintRlp(out, pos, nonce);
+    pos = encodeUintRlp(out, pos, balance);
+    out[pos] = 0xa0;
+    @memcpy(out[pos + 1 .. pos + 33], &storage_root);
+    pos += 33;
+    out[pos] = 0xa0;
+    @memcpy(out[pos + 1 .. pos + 33], &code_hash);
+    pos += 33;
+    return out[0..pos];
 }
 
 fn parseHexAddress(text: []const u8) !primitives.Address.Address {
@@ -612,12 +469,17 @@ fn parseHexAddress(text: []const u8) !primitives.Address.Address {
     return address;
 }
 
+/// Parses a genesis quantity string: `0x`/`0X`-prefixed values are base-16,
+/// unprefixed values are base-10 (matching Geth genesis format and `genesis_alloc.zig`).
 fn parseHexU256(text: []const u8) !u256 {
-    const hex = stripHexPrefix(text);
-    if (hex.len == 0) {
+    if (text.len >= 2 and text[0] == '0' and (text[1] == 'x' or text[1] == 'X')) {
+        if (text.len == 2) return 0;
+        return std.fmt.parseInt(u256, text[2..], 16) catch error.InvalidHex;
+    }
+    if (text.len == 0) {
         return 0;
     }
-    return std.fmt.parseInt(u256, hex, 16) catch error.InvalidHex;
+    return std.fmt.parseInt(u256, text, 10) catch error.InvalidHex;
 }
 
 fn stripHexPrefix(text: []const u8) []const u8 {

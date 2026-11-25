@@ -4,9 +4,7 @@ const zevm = @import("zevm");
 const harness = @import("harness");
 
 pub fn main() !void {
-    var gpa = std.heap.GeneralPurposeAllocator(.{}){};
-    defer _ = gpa.deinit();
-    const allocator = gpa.allocator();
+    const allocator = std.heap.smp_allocator;
 
     const cfg = try harness.parseArgs(allocator, "mining-node");
     zevm.log.init(.err);
@@ -36,6 +34,7 @@ pub fn main() !void {
             rt: *zevm.node_runtime.NodeRuntime,
             acct: primitives.Address,
             acc: u256 = 0,
+            snap_id: u64 = 0,
         };
         var ctx = Ctx{ .rt = &rt, .acct = acct0 };
 
@@ -55,12 +54,20 @@ pub fn main() !void {
             }
         }.f, .{ .warmup_iters = 2 });
 
-        try runner.run("node_runtime/mine_1_empty_block", &ctx, struct {
+        try runner.runWithSetup("node_runtime/mine_1_empty_block", &ctx, struct {
+            fn setup(c: *Ctx) !void {
+                c.snap_id = try c.rt.snapshot();
+            }
+        }.setup, struct {
             fn f(c: *Ctx) !void {
                 try c.rt.mineBlocks(1, 12);
                 std.mem.doNotOptimizeAway(&c.rt.head_block_number);
             }
-        }.f, .{ .warmup_iters = 2 });
+        }.f, struct {
+            fn teardown(c: *Ctx) void {
+                _ = c.rt.revertToSnapshot(c.snap_id) catch unreachable;
+            }
+        }.teardown, .{ .warmup_iters = 2 });
     }
 
     // 3. NodeRuntime mine 10 blocks with queued txs (using snapshot/revert per iter so state stays bounded)

@@ -5,7 +5,7 @@ const log_mod = @import("log.zig");
 pub const is_test = builtin.is_test;
 
 pub const std_options: std.Options = .{
-    .log_level = .debug,
+    .log_level = if (builtin.mode == .Debug) .debug else .info,
     .logFn = log_mod.logFn,
 };
 
@@ -27,6 +27,7 @@ pub const light_proof = @import("light_proof.zig");
 pub const checkpoint = @import("checkpoint.zig");
 pub const chain_import = @import("chain_import.zig");
 pub const mpt_proof = @import("mpt_proof.zig");
+pub const incremental_trie = @import("incremental_trie.zig");
 pub const mining = @import("mining.zig");
 pub const mining_coordinator = @import("mining_coordinator.zig");
 pub const txpool = @import("txpool.zig");
@@ -44,6 +45,7 @@ pub const difficulty = @import("difficulty.zig");
 pub const eof = @import("eof.zig");
 pub const exex = @import("exex.zig");
 pub const rebase_fork = @import("rebase_fork.zig");
+pub const telemetry = @import("telemetry.zig");
 pub const log = log_mod;
 
 pub fn Node(comptime Extensions: anytype) type {
@@ -71,6 +73,7 @@ test {
     _ = @import("console_log.zig");
     _ = @import("console_log_fuzz_test.zig");
     _ = @import("mpt_proof.zig");
+    _ = @import("incremental_trie.zig");
     _ = @import("mining_test.zig");
     _ = @import("cli_test.zig");
     _ = @import("config_test.zig");
@@ -90,6 +93,8 @@ test {
     _ = @import("eof.zig");
     _ = @import("exex.zig");
     _ = @import("rebase_fork.zig");
+    _ = @import("telemetry.zig");
     _ = @import("exex_rebase_integration_test.zig");
+    _ = @import("execution_fixture_rpc.zig");
     _ = @import("fuzz/root.zig");
 }

@@ -153,9 +153,16 @@ pub fn canonicalTransactionEnvelope(
     allocator: std.mem.Allocator,
     raw: []const u8,
 ) TransactionEncodingError!CanonicalEnvelope {
-    if (raw.len == 0 or raw[0] != 0x03) return .{ .bytes = raw };
-    const wrapper = try decodeBlobNetworkWrapper(raw) orelse return .{ .bytes = raw };
-    return wrapper.canonicalEnvelope(allocator);
+    if (raw.len == 0) return error.InputTooShort;
+    if (raw[0] == 0x03) {
+        const wrapper = try decodeBlobNetworkWrapper(raw) orelse {
+            try requireCanonicalEnvelope(raw);
+            return .{ .bytes = raw };
+        };
+        return wrapper.canonicalEnvelope(allocator);
+    }
+    try requireCanonicalEnvelope(raw);
+    return .{ .bytes = raw };
 }
 
 /// Decodes and structurally validates a type-3 network wrapper (EIP-4844 v0 or
@@ -225,13 +232,29 @@ pub fn validateWrapperCommitments(
     }
 }
 
-/// Rejects network-wrapped blob transactions in canonical block bodies and
-/// Engine execution payloads.
+/// Validates canonical RLP envelope framing for all supported transaction types
+/// (legacy, 0x01, 0x02, 0x03, 0x04) and rejects network-wrapped blob
+/// transactions in canonical block bodies and Engine execution payloads.
 pub fn requireCanonicalEnvelope(raw: []const u8) TransactionEncodingError!void {
-    if (raw.len == 0 or raw[0] != 0x03) return;
-    const payload = try decodeTypedPayload(raw, 0x03);
-    var index: usize = 0;
-    if ((try parseRlpItem(payload, &index)) == .list) return error.UnexpectedInput;
+    if (raw.len == 0) return error.InputTooShort;
+    if (raw[0] >= 0xc0) {
+        var index: usize = 0;
+        const top = try parseRlpItem(raw, &index);
+        if (index != raw.len) return error.InvalidRemainder;
+        if (top != .list) return error.UnexpectedInput;
+        return;
+    }
+    return switch (raw[0]) {
+        0x01, 0x02, 0x04 => {
+            _ = try decodeTypedPayload(raw, raw[0]);
+        },
+        0x03 => {
+            const payload = try decodeTypedPayload(raw, 0x03);
+            var index: usize = 0;
+            if ((try parseRlpItem(payload, &index)) == .list) return error.UnexpectedInput;
+        },
+        else => error.InvalidTransactionType,
+    };
 }
 
 /// Encodes a signed canonical type-3 envelope with the supplied sidecars into
@@ -247,41 +270,70 @@ pub fn encodeBlobNetworkEnvelope(
     if (sidecars.len == 0) return error.InvalidLength;
     const is_v1 = sidecars[0].proofs == .cells;
 
-    var arena = std.heap.ArenaAllocator.init(allocator);
-    defer arena.deinit();
-    const temp = arena.allocator();
-
-    const blobs = try temp.alloc([]const u8, sidecars.len);
-    const commitments = try temp.alloc([]const u8, sidecars.len);
-    var proofs = std.ArrayList([]const u8){};
     var hash_index: usize = 0;
-    for (sidecars, blobs, commitments) |*sidecar, *blob_encoded, *commitment_encoded| {
+    for (sidecars) |*sidecar| {
         if ((sidecar.proofs == .cells) != is_v1) return error.UnexpectedInput;
         const expected = try nextFixedBytes(32, hashes, &hash_index);
         const calculated = primitives.Blob.commitmentToVersionedHash(sidecar.commitment);
         if (!std.mem.eql(u8, expected, &calculated.bytes)) return error.InvalidLength;
-        blob_encoded.* = primitives.Rlp.encodeBytes(temp, &sidecar.blob) catch return error.OutOfMemory;
-        commitment_encoded.* = primitives.Rlp.encodeBytes(temp, &sidecar.commitment) catch return error.OutOfMemory;
-        switch (sidecar.proofs) {
-            .blob => |*proof| try proofs.append(temp, primitives.Rlp.encodeBytes(temp, proof) catch return error.OutOfMemory),
-            .cells => |*cell_proofs| for (cell_proofs) |*proof| {
-                try proofs.append(temp, primitives.Rlp.encodeBytes(temp, proof) catch return error.OutOfMemory);
-            },
-        }
     }
     if (hash_index != hashes.len) return error.InvalidLength;
 
-    const blob_list = try encodeRlpListFromEncodedFields(temp, blobs);
-    const commitment_list = try encodeRlpListFromEncodedFields(temp, commitments);
-    const proof_list = try encodeRlpListFromEncodedFields(temp, proofs.items);
-    const wrapper_payload = if (is_v1)
-        try encodeRlpListFromEncodedFields(temp, &.{ canonical[1..], &.{@intFromEnum(BlobWrapperVersion.v1)}, blob_list, commitment_list, proof_list })
-    else
-        try encodeRlpListFromEncodedFields(temp, &.{ canonical[1..], blob_list, commitment_list, proof_list });
+    const blob_item_len = rlpHeaderLen(primitives.Blob.BYTES_PER_BLOB) + primitives.Blob.BYTES_PER_BLOB;
+    const commitment_item_len = rlpHeaderLen(BYTES_PER_COMMITMENT) + BYTES_PER_COMMITMENT;
+    const proof_item_len = rlpHeaderLen(BYTES_PER_PROOF) + BYTES_PER_PROOF;
+    const proofs_per_blob: usize = if (is_v1) CELLS_PER_EXT_BLOB else 1;
 
-    const out = try allocator.alloc(u8, wrapper_payload.len + 1);
+    const blobs_payload_len = std.math.mul(usize, sidecars.len, blob_item_len) catch return error.RlpPayloadTooLarge;
+    const commitments_payload_len = std.math.mul(usize, sidecars.len, commitment_item_len) catch return error.RlpPayloadTooLarge;
+    const total_proofs = std.math.mul(usize, sidecars.len, proofs_per_blob) catch return error.RlpPayloadTooLarge;
+    const proofs_payload_len = std.math.mul(usize, total_proofs, proof_item_len) catch return error.RlpPayloadTooLarge;
+
+    const blobs_list_len = rlpHeaderLen(blobs_payload_len) + blobs_payload_len;
+    const commitments_list_len = rlpHeaderLen(commitments_payload_len) + commitments_payload_len;
+    const proofs_list_len = rlpHeaderLen(proofs_payload_len) + proofs_payload_len;
+    const version_len: usize = if (is_v1) 1 else 0;
+
+    var wrapper_payload_len = std.math.add(usize, canonical.len - 1, version_len) catch return error.RlpPayloadTooLarge;
+    wrapper_payload_len = std.math.add(usize, wrapper_payload_len, blobs_list_len) catch return error.RlpPayloadTooLarge;
+    wrapper_payload_len = std.math.add(usize, wrapper_payload_len, commitments_list_len) catch return error.RlpPayloadTooLarge;
+    wrapper_payload_len = std.math.add(usize, wrapper_payload_len, proofs_list_len) catch return error.RlpPayloadTooLarge;
+
+    const total_len = std.math.add(usize, 1 + rlpHeaderLen(wrapper_payload_len), wrapper_payload_len) catch return error.RlpPayloadTooLarge;
+    const out = try allocator.alloc(u8, total_len);
+    var offset: usize = 0;
+
     out[0] = 0x03;
-    @memcpy(out[1..], wrapper_payload);
+    offset = 1;
+    writeRlpHeader(out, &offset, 0xc0, wrapper_payload_len);
+    @memcpy(out[offset .. offset + canonical.len - 1], canonical[1..]);
+    offset += canonical.len - 1;
+    if (is_v1) {
+        out[offset] = @intFromEnum(BlobWrapperVersion.v1);
+        offset += 1;
+    }
+
+    writeRlpHeader(out, &offset, 0xc0, blobs_payload_len);
+    for (sidecars) |*sidecar| {
+        writeRlpBytes(out, &offset, &sidecar.blob);
+    }
+
+    writeRlpHeader(out, &offset, 0xc0, commitments_payload_len);
+    for (sidecars) |*sidecar| {
+        writeRlpBytes(out, &offset, &sidecar.commitment);
+    }
+
+    writeRlpHeader(out, &offset, 0xc0, proofs_payload_len);
+    for (sidecars) |*sidecar| {
+        switch (sidecar.proofs) {
+            .blob => |*proof| writeRlpBytes(out, &offset, proof),
+            .cells => |*cell_proofs| for (cell_proofs) |*proof| {
+                writeRlpBytes(out, &offset, proof);
+            },
+        }
+    }
+
+    std.debug.assert(offset == total_len);
     return out;
 }
 
@@ -542,13 +594,18 @@ fn writeRlpUint(comptime T: type, out: []u8, offset: *usize, value: T) void {
     offset.* += byte_len;
 }
 
-pub fn encodeLegacyTransactionEnvelope(
-    allocator: std.mem.Allocator,
+fn trimLeadingZeros(bytes: []const u8) []const u8 {
+    const first_nonzero = std.mem.indexOfNone(u8, bytes, &.{0}) orelse return &.{};
+    return bytes[first_nonzero..];
+}
+
+pub fn encodeLegacyTransactionEnvelopeBuf(
     tx: primitives.Transaction.LegacyTransaction,
-) ![]u8 {
+    buf: []u8,
+) ?[]const u8 {
     const to_slice: []const u8 = if (tx.to) |*to| &to.bytes else &.{};
-    const r_u256 = bytes32ToU256(tx.r);
-    const s_u256 = bytes32ToU256(tx.s);
+    const r_bytes = trimLeadingZeros(&tx.r);
+    const s_bytes = trimLeadingZeros(&tx.s);
 
     const payload_len =
         rlpUintLen(u64, tx.nonce) +
@@ -558,8 +615,46 @@ pub fn encodeLegacyTransactionEnvelope(
         rlpUintLen(u256, tx.value) +
         rlpBytesLen(tx.data) +
         rlpUintLen(u64, tx.v) +
-        rlpUintLen(u256, r_u256) +
-        rlpUintLen(u256, s_u256);
+        rlpBytesLen(r_bytes) +
+        rlpBytesLen(s_bytes);
+
+    const total_len = rlpHeaderLen(payload_len) + payload_len;
+    if (total_len > buf.len) return null;
+    var offset: usize = 0;
+
+    writeRlpHeader(buf, &offset, 0xc0, payload_len);
+    writeRlpUint(u64, buf, &offset, tx.nonce);
+    writeRlpUint(u256, buf, &offset, tx.gas_price);
+    writeRlpUint(u64, buf, &offset, tx.gas_limit);
+    writeRlpBytes(buf, &offset, to_slice);
+    writeRlpUint(u256, buf, &offset, tx.value);
+    writeRlpBytes(buf, &offset, tx.data);
+    writeRlpUint(u64, buf, &offset, tx.v);
+    writeRlpBytes(buf, &offset, r_bytes);
+    writeRlpBytes(buf, &offset, s_bytes);
+
+    std.debug.assert(offset == total_len);
+    return buf[0..total_len];
+}
+
+pub fn encodeLegacyTransactionEnvelope(
+    allocator: std.mem.Allocator,
+    tx: primitives.Transaction.LegacyTransaction,
+) ![]u8 {
+    const to_slice: []const u8 = if (tx.to) |*to| &to.bytes else &.{};
+    const r_bytes = trimLeadingZeros(&tx.r);
+    const s_bytes = trimLeadingZeros(&tx.s);
+
+    const payload_len =
+        rlpUintLen(u64, tx.nonce) +
+        rlpUintLen(u256, tx.gas_price) +
+        rlpUintLen(u64, tx.gas_limit) +
+        rlpBytesLen(to_slice) +
+        rlpUintLen(u256, tx.value) +
+        rlpBytesLen(tx.data) +
+        rlpUintLen(u64, tx.v) +
+        rlpBytesLen(r_bytes) +
+        rlpBytesLen(s_bytes);
 
     const total_len = rlpHeaderLen(payload_len) + payload_len;
     const out = try allocator.alloc(u8, total_len);
@@ -573,8 +668,8 @@ pub fn encodeLegacyTransactionEnvelope(
     writeRlpUint(u256, out, &offset, tx.value);
     writeRlpBytes(out, &offset, tx.data);
     writeRlpUint(u64, out, &offset, tx.v);
-    writeRlpUint(u256, out, &offset, r_u256);
-    writeRlpUint(u256, out, &offset, s_u256);
+    writeRlpBytes(out, &offset, r_bytes);
+    writeRlpBytes(out, &offset, s_bytes);
 
     std.debug.assert(offset == total_len);
     return out;
@@ -627,10 +722,9 @@ pub fn signLegacyTransaction(
     private_key: crypto.Crypto.PrivateKey,
     chain_id: u64,
 ) !primitives.Transaction.LegacyTransaction {
-    const preimage = try encodeLegacySigningPreimage(allocator, tx, chain_id);
-    defer allocator.free(preimage);
-
-    const signature = try crypto.Crypto.unaudited_signHash(transactionHash(preimage), private_key);
+    _ = allocator;
+    const hash = legacySigningHashForChainId(tx, chain_id);
+    const signature = try crypto.Crypto.unaudited_signHash(hash, private_key);
 
     var signed = tx;
     signed.v = try eip155V(chain_id, signature.v - 27);
@@ -814,13 +908,128 @@ pub fn legacyChainId(tx: primitives.Transaction.LegacyTransaction) ?u64 {
     return null;
 }
 
+const Keccak256 = std.crypto.hash.sha3.Keccak256;
+
+fn hashRlpHeader(hasher: *Keccak256, base: u8, payload_len: usize) void {
+    var buf: [1 + @sizeOf(usize)]u8 = undefined;
+    var offset: usize = 0;
+    writeRlpHeader(&buf, &offset, base, payload_len);
+    hasher.update(buf[0..offset]);
+}
+
+fn hashRlpBytes(hasher: *Keccak256, bytes: []const u8) void {
+    if (bytes.len == 1 and bytes[0] < 0x80) {
+        hasher.update(bytes);
+        return;
+    }
+    hashRlpHeader(hasher, 0x80, bytes.len);
+    hasher.update(bytes);
+}
+
+fn hashRlpUint(comptime T: type, hasher: *Keccak256, value: T) void {
+    var buf: [1 + @sizeOf(T)]u8 = undefined;
+    var offset: usize = 0;
+    writeRlpUint(T, &buf, &offset, value);
+    hasher.update(buf[0..offset]);
+}
+
+fn rlpAccessListPayloadLen(access_list: []const primitives.Transaction.AccessListItem) usize {
+    var payload_len: usize = 0;
+    for (access_list) |entry| {
+        const keys_payload_len = entry.storage_keys.len * 33;
+        const entry_payload_len = 21 + rlpHeaderLen(keys_payload_len) + keys_payload_len;
+        payload_len += rlpHeaderLen(entry_payload_len) + entry_payload_len;
+    }
+    return payload_len;
+}
+
+fn hashRlpAccessList(hasher: *Keccak256, access_list: []const primitives.Transaction.AccessListItem, payload_len: usize) void {
+    hashRlpHeader(hasher, 0xc0, payload_len);
+    for (access_list) |entry| {
+        const keys_payload_len = entry.storage_keys.len * 33;
+        const entry_payload_len = 21 + rlpHeaderLen(keys_payload_len) + keys_payload_len;
+        hashRlpHeader(hasher, 0xc0, entry_payload_len);
+        hashRlpBytes(hasher, &entry.address.bytes);
+        hashRlpHeader(hasher, 0xc0, keys_payload_len);
+        for (entry.storage_keys) |slot_key| {
+            hashRlpBytes(hasher, &slot_key);
+        }
+    }
+}
+
+fn rlpAuthorizationTuplePayloadLen(auth: primitives.Authorization.Authorization) usize {
+    return rlpUintLen(@TypeOf(auth.chain_id), auth.chain_id) +
+        21 +
+        rlpUintLen(u64, auth.nonce) +
+        rlpUintLen(u8, auth.v) +
+        rlpBytesLen(trimLeadingZeros(&auth.r)) +
+        rlpBytesLen(trimLeadingZeros(&auth.s));
+}
+
+fn rlpAuthorizationListPayloadLen(auth_list: []const primitives.Authorization.Authorization) !usize {
+    var payload_len: usize = 0;
+    for (auth_list) |auth| {
+        if (auth.v > 1) return error.InvalidSignature;
+        const tuple_payload_len = rlpAuthorizationTuplePayloadLen(auth);
+        payload_len += rlpHeaderLen(tuple_payload_len) + tuple_payload_len;
+    }
+    return payload_len;
+}
+
+fn hashRlpAuthorizationList(hasher: *Keccak256, auth_list: []const primitives.Authorization.Authorization, payload_len: usize) void {
+    hashRlpHeader(hasher, 0xc0, payload_len);
+    for (auth_list) |auth| {
+        const tuple_payload_len = rlpAuthorizationTuplePayloadLen(auth);
+        hashRlpHeader(hasher, 0xc0, tuple_payload_len);
+        hashRlpUint(@TypeOf(auth.chain_id), hasher, auth.chain_id);
+        hashRlpBytes(hasher, &auth.address.bytes);
+        hashRlpUint(u64, hasher, auth.nonce);
+        hashRlpUint(u8, hasher, auth.v);
+        hashRlpBytes(hasher, trimLeadingZeros(&auth.r));
+        hashRlpBytes(hasher, trimLeadingZeros(&auth.s));
+    }
+}
+
+fn legacySigningHashForChainId(
+    tx: primitives.Transaction.LegacyTransaction,
+    chain_id: ?u64,
+) [32]u8 {
+    const to_slice: []const u8 = if (tx.to) |*to| &to.bytes else &.{};
+    var payload_len =
+        rlpUintLen(u64, tx.nonce) +
+        rlpUintLen(u256, tx.gas_price) +
+        rlpUintLen(u64, tx.gas_limit) +
+        rlpBytesLen(to_slice) +
+        rlpUintLen(u256, tx.value) +
+        rlpBytesLen(tx.data);
+    if (chain_id) |id| {
+        payload_len += rlpUintLen(u64, id) + 2;
+    }
+
+    var hasher = Keccak256.init(.{});
+    hashRlpHeader(&hasher, 0xc0, payload_len);
+    hashRlpUint(u64, &hasher, tx.nonce);
+    hashRlpUint(u256, &hasher, tx.gas_price);
+    hashRlpUint(u64, &hasher, tx.gas_limit);
+    hashRlpBytes(&hasher, to_slice);
+    hashRlpUint(u256, &hasher, tx.value);
+    hashRlpBytes(&hasher, tx.data);
+    if (chain_id) |id| {
+        hashRlpUint(u64, &hasher, id);
+        hasher.update(&.{ 0x80, 0x80 });
+    }
+
+    var out: [32]u8 = undefined;
+    hasher.final(&out);
+    return out;
+}
+
 pub fn legacySigningHash(
     allocator: std.mem.Allocator,
     tx: primitives.Transaction.LegacyTransaction,
 ) ![32]u8 {
-    const preimage = try encodeLegacySigningPreimage(allocator, tx, legacyChainId(tx));
-    defer allocator.free(preimage);
-    return transactionHash(preimage);
+    _ = allocator;
+    return legacySigningHashForChainId(tx, legacyChainId(tx));
 }
 
 pub fn recoverLegacySender(
@@ -916,26 +1125,126 @@ fn typedSigningHash(
     comptime tx_type: u8,
     tx: anytype,
 ) ![32]u8 {
-    var unsigned = tx;
-    unsigned.y_parity = 0;
-    unsigned.r = [_]u8{0} ** 32;
-    unsigned.s = [_]u8{0} ** 32;
+    _ = allocator;
+    var hasher = std.crypto.hash.sha3.Keccak256.init(.{});
+    const type_prefix = [_]u8{tx_type};
+    hasher.update(&type_prefix);
 
-    const encoded = switch (tx_type) {
-        0x01 => try primitives.Transaction.encodeEip2930ForSigning(allocator, unsigned),
-        0x02 => try primitives.Transaction.encodeEip1559ForSigning(allocator, unsigned),
-        0x03 => try primitives.Transaction.encodeEip4844ForSigning(allocator, unsigned),
-        0x04 => try primitives.Transaction.encodeEip7702ForSigning(allocator, unsigned),
+    const access_payload_len = rlpAccessListPayloadLen(tx.access_list);
+    const access_len = rlpHeaderLen(access_payload_len) + access_payload_len;
+
+    switch (tx_type) {
+        0x01 => {
+            const to_slice: []const u8 = if (tx.to) |*to| &to.bytes else &.{};
+            const payload_len =
+                rlpUintLen(u64, tx.chain_id) +
+                rlpUintLen(u64, tx.nonce) +
+                rlpUintLen(u256, tx.gas_price) +
+                rlpUintLen(u64, tx.gas_limit) +
+                rlpBytesLen(to_slice) +
+                rlpUintLen(u256, tx.value) +
+                rlpBytesLen(tx.data) +
+                access_len;
+            hashRlpHeader(&hasher, 0xc0, payload_len);
+            hashRlpUint(u64, &hasher, tx.chain_id);
+            hashRlpUint(u64, &hasher, tx.nonce);
+            hashRlpUint(u256, &hasher, tx.gas_price);
+            hashRlpUint(u64, &hasher, tx.gas_limit);
+            hashRlpBytes(&hasher, to_slice);
+            hashRlpUint(u256, &hasher, tx.value);
+            hashRlpBytes(&hasher, tx.data);
+            hashRlpAccessList(&hasher, tx.access_list, access_payload_len);
+        },
+        0x02 => {
+            const to_slice: []const u8 = if (tx.to) |*to| &to.bytes else &.{};
+            const payload_len =
+                rlpUintLen(u64, tx.chain_id) +
+                rlpUintLen(u64, tx.nonce) +
+                rlpUintLen(u256, tx.max_priority_fee_per_gas) +
+                rlpUintLen(u256, tx.max_fee_per_gas) +
+                rlpUintLen(u64, tx.gas_limit) +
+                rlpBytesLen(to_slice) +
+                rlpUintLen(u256, tx.value) +
+                rlpBytesLen(tx.data) +
+                access_len;
+            hashRlpHeader(&hasher, 0xc0, payload_len);
+            hashRlpUint(u64, &hasher, tx.chain_id);
+            hashRlpUint(u64, &hasher, tx.nonce);
+            hashRlpUint(u256, &hasher, tx.max_priority_fee_per_gas);
+            hashRlpUint(u256, &hasher, tx.max_fee_per_gas);
+            hashRlpUint(u64, &hasher, tx.gas_limit);
+            hashRlpBytes(&hasher, to_slice);
+            hashRlpUint(u256, &hasher, tx.value);
+            hashRlpBytes(&hasher, tx.data);
+            hashRlpAccessList(&hasher, tx.access_list, access_payload_len);
+        },
+        0x03 => {
+            const hashes_payload_len = tx.blob_versioned_hashes.len * 33;
+            const hashes_len = rlpHeaderLen(hashes_payload_len) + hashes_payload_len;
+            const payload_len =
+                rlpUintLen(u64, tx.chain_id) +
+                rlpUintLen(u64, tx.nonce) +
+                rlpUintLen(u256, tx.max_priority_fee_per_gas) +
+                rlpUintLen(u256, tx.max_fee_per_gas) +
+                rlpUintLen(u64, tx.gas_limit) +
+                21 +
+                rlpUintLen(u256, tx.value) +
+                rlpBytesLen(tx.data) +
+                access_len +
+                rlpUintLen(u256, tx.max_fee_per_blob_gas) +
+                hashes_len;
+            hashRlpHeader(&hasher, 0xc0, payload_len);
+            hashRlpUint(u64, &hasher, tx.chain_id);
+            hashRlpUint(u64, &hasher, tx.nonce);
+            hashRlpUint(u256, &hasher, tx.max_priority_fee_per_gas);
+            hashRlpUint(u256, &hasher, tx.max_fee_per_gas);
+            hashRlpUint(u64, &hasher, tx.gas_limit);
+            hashRlpBytes(&hasher, &tx.to.bytes);
+            hashRlpUint(u256, &hasher, tx.value);
+            hashRlpBytes(&hasher, tx.data);
+            hashRlpAccessList(&hasher, tx.access_list, access_payload_len);
+            hashRlpUint(u256, &hasher, tx.max_fee_per_blob_gas);
+            hashRlpHeader(&hasher, 0xc0, hashes_payload_len);
+            for (tx.blob_versioned_hashes) |vh| {
+                hashRlpBytes(&hasher, &vh.bytes);
+            }
+        },
+        0x04 => {
+            const auth_payload_len = try rlpAuthorizationListPayloadLen(tx.authorization_list);
+            const auth_len = rlpHeaderLen(auth_payload_len) + auth_payload_len;
+            const payload_len =
+                rlpUintLen(u64, tx.chain_id) +
+                rlpUintLen(u64, tx.nonce) +
+                rlpUintLen(u256, tx.max_priority_fee_per_gas) +
+                rlpUintLen(u256, tx.max_fee_per_gas) +
+                rlpUintLen(u64, tx.gas_limit) +
+                21 +
+                rlpUintLen(u256, tx.value) +
+                rlpBytesLen(tx.data) +
+                access_len +
+                auth_len;
+            hashRlpHeader(&hasher, 0xc0, payload_len);
+            hashRlpUint(u64, &hasher, tx.chain_id);
+            hashRlpUint(u64, &hasher, tx.nonce);
+            hashRlpUint(u256, &hasher, tx.max_priority_fee_per_gas);
+            hashRlpUint(u256, &hasher, tx.max_fee_per_gas);
+            hashRlpUint(u64, &hasher, tx.gas_limit);
+            hashRlpBytes(&hasher, &tx.to.bytes);
+            hashRlpUint(u256, &hasher, tx.value);
+            hashRlpBytes(&hasher, tx.data);
+            hashRlpAccessList(&hasher, tx.access_list, access_payload_len);
+            hashRlpAuthorizationList(&hasher, tx.authorization_list, auth_payload_len);
+        },
         else => @compileError("unsupported typed transaction type"),
-    };
-    defer allocator.free(encoded);
-    return transactionHash(encoded);
+    }
+
+    var out: [32]u8 = undefined;
+    hasher.final(&out);
+    return out;
 }
 
 pub fn transactionHash(raw: []const u8) [32]u8 {
-    var out: [32]u8 = undefined;
-    std.crypto.hash.sha3.Keccak256.hash(raw, &out, .{});
-    return out;
+    return primitives.Hash.keccak256(raw);
 }
 
 pub fn bytes32ToU256(bytes: [32]u8) u256 {
@@ -1654,4 +1963,53 @@ test "eip7702 authorization chain ids decode across the full u256 range" {
         [_]u8{ 0x80, 0x80, 0xc0 } ++ oversized_list ++ [_]u8{ 0x80, 0x01, 0x01 };
     const oversized_raw = [_]u8{ 0x04, 0xf8, oversized_tx_payload.len } ++ oversized_tx_payload;
     try std.testing.expectError(error.InvalidLength, decodeEnvelope(allocator, &oversized_raw));
+}
+
+test "requireCanonicalEnvelope validates framing for all tx types and streaming signing hashes allocate nothing" {
+    try std.testing.expectError(error.InputTooShort, requireCanonicalEnvelope(&.{}));
+    try std.testing.expectError(error.InvalidTransactionType, requireCanonicalEnvelope(&.{ 0x05, 0xc0 }));
+    try std.testing.expectError(error.InvalidTransactionType, requireCanonicalEnvelope(&.{ 0x80, 0xc0 }));
+    try std.testing.expectError(error.UnexpectedInput, requireCanonicalEnvelope(&.{ 0x02, 0x02 }));
+    try std.testing.expectError(error.InvalidRemainder, requireCanonicalEnvelope(&.{ 0x02, 0xc0, 0x00 }));
+    try std.testing.expectError(error.InvalidRemainder, requireCanonicalEnvelope(&.{ 0xc0, 0x00 }));
+    try requireCanonicalEnvelope(&.{0xc0});
+    try requireCanonicalEnvelope(&.{ 0x01, 0xc0 });
+    try requireCanonicalEnvelope(&.{ 0x02, 0xc0 });
+    try requireCanonicalEnvelope(&.{ 0x04, 0xc0 });
+
+    var zero_alloc = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
+    const legacy_tx = primitives.Transaction.LegacyTransaction{
+        .nonce = 7,
+        .gas_price = 10,
+        .gas_limit = 21_000,
+        .to = primitives.Address{ .bytes = [_]u8{0xab} ** 20 },
+        .value = 42,
+        .data = &.{ 0xde, 0xad },
+        .v = 37,
+        .r = [_]u8{0} ** 32,
+        .s = [_]u8{0} ** 32,
+    };
+    const expected_preimage = try encodeLegacySigningPreimage(std.testing.allocator, legacy_tx, 1);
+    defer std.testing.allocator.free(expected_preimage);
+    const actual_legacy_hash = try legacySigningHash(zero_alloc.allocator(), legacy_tx);
+    try std.testing.expectEqualSlices(u8, &transactionHash(expected_preimage), &actual_legacy_hash);
+
+    const eip1559_tx = primitives.Transaction.Eip1559Transaction{
+        .chain_id = 1,
+        .nonce = 2,
+        .max_priority_fee_per_gas = 3,
+        .max_fee_per_gas = 4,
+        .gas_limit = 21_000,
+        .to = primitives.Address{ .bytes = [_]u8{0xcd} ** 20 },
+        .value = 5,
+        .data = &.{ 0x01, 0x02 },
+        .access_list = &.{},
+        .y_parity = 0,
+        .r = [_]u8{0} ** 32,
+        .s = [_]u8{0} ** 32,
+    };
+    const ref_1559 = try primitives.Transaction.encodeEip1559ForSigning(std.testing.allocator, eip1559_tx);
+    defer std.testing.allocator.free(ref_1559);
+    const actual_1559_hash = try typedSigningHash(zero_alloc.allocator(), 0x02, eip1559_tx);
+    try std.testing.expectEqualSlices(u8, &transactionHash(ref_1559), &actual_1559_hash);
 }

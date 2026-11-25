@@ -37,23 +37,28 @@ const BlockRange = struct {
     /// Block the range belongs to, so `removeBlocksAbove` can retire the
     /// by-hash entry of a block that carries no logs.
     block_number: u64 = 0,
+    block_hash: [32]u8 = [_]u8{0} ** 32,
 };
 
 pub const LogIndex = struct {
     logs: std.ArrayListUnmanaged(IndexedLog),
     block_range: std.AutoHashMapUnmanaged(u64, BlockRange),
     block_hash_range: std.AutoHashMapUnmanaged([32]u8, BlockRange),
-    block_numbers: std.ArrayListUnmanaged(u64),
+    /// Sorted by `block_number` ascending for cache-contiguous range scans with zero hash lookups.
+    block_entries: std.ArrayListUnmanaged(BlockRange),
     /// Logs at or past this offset were retired by `removeBlocksAbove`. No
     /// range references them; the next append or `deinit` frees them.
     live_len: usize = 0,
+    /// True if an out-of-order append or overwrite broke monotone `range.end`
+    /// ordering across `block_entries`.
+    has_out_of_order_ranges: bool = false,
 
     pub fn init() LogIndex {
         return .{
             .logs = .{},
             .block_range = .{},
             .block_hash_range = .{},
-            .block_numbers = .{},
+            .block_entries = .{},
         };
     }
 
@@ -65,7 +70,7 @@ pub const LogIndex = struct {
         self.logs.deinit(allocator);
         self.block_range.deinit(allocator);
         self.block_hash_range.deinit(allocator);
-        self.block_numbers.deinit(allocator);
+        self.block_entries.deinit(allocator);
     }
 
     pub fn clone(self: *const LogIndex, allocator: std.mem.Allocator) !LogIndex {
@@ -88,6 +93,7 @@ pub const LogIndex = struct {
             log_owned = true;
         }
         cloned.live_len = cloned.logs.items.len;
+        cloned.has_out_of_order_ranges = self.has_out_of_order_ranges;
 
         try cloned.block_range.ensureTotalCapacity(allocator, self.block_range.count());
         var range_it = self.block_range.iterator();
@@ -101,7 +107,7 @@ pub const LogIndex = struct {
             cloned.block_hash_range.putAssumeCapacity(entry.key_ptr.*, entry.value_ptr.*);
         }
 
-        try cloned.block_numbers.appendSlice(allocator, self.block_numbers.items);
+        try cloned.block_entries.appendSlice(allocator, self.block_entries.items);
 
         return cloned;
     }
@@ -125,11 +131,11 @@ pub const LogIndex = struct {
 
         // Reserve every container before the first mutation so a failed
         // allocation cannot leave logs without a range or a range without its
-        // sorted block number.
+        // sorted block entry.
         try self.logs.ensureUnusedCapacity(allocator, log_count);
         try self.block_range.ensureUnusedCapacity(allocator, 1);
         try self.block_hash_range.ensureUnusedCapacity(allocator, 1);
-        try self.block_numbers.ensureUnusedCapacity(allocator, 1);
+        try self.block_entries.ensureUnusedCapacity(allocator, 1);
 
         const start = self.logs.items.len;
         var bloom = [_]u64{ 0, 0, 0, 0 };
@@ -158,18 +164,37 @@ pub const LogIndex = struct {
         // Infallible from here: capacity is reserved.
         const end = self.logs.items.len;
         self.live_len = end;
-        const range = BlockRange{ .start = start, .end = end, .bloom = bloom, .block_number = block_number };
-        const existed = self.block_range.contains(block_number);
-        // Capacity was reserved above, so nothing below can fail.
+        const range = BlockRange{
+            .start = start,
+            .end = end,
+            .bloom = bloom,
+            .block_number = block_number,
+            .block_hash = block_hash,
+        };
+        const prev_range = self.block_range.get(block_number);
+        if (prev_range) |old_range| {
+            if (!std.mem.eql(u8, &old_range.block_hash, &block_hash)) {
+                _ = self.block_hash_range.remove(old_range.block_hash);
+            }
+        }
         self.block_range.putAssumeCapacity(block_number, range);
         self.block_hash_range.putAssumeCapacity(block_hash, range);
-        if (!existed) {
-            const bn = self.block_numbers.items;
-            if (bn.len == 0 or bn[bn.len - 1] < block_number) {
-                self.block_numbers.appendAssumeCapacity(block_number);
+        if (prev_range == null) {
+            const entries = self.block_entries.items;
+            if (entries.len == 0 or entries[entries.len - 1].block_number < block_number) {
+                self.block_entries.appendAssumeCapacity(range);
             } else {
-                const pos = lowerBound(self.block_numbers.items, block_number);
-                self.block_numbers.insertAssumeCapacity(pos, block_number);
+                const pos = lowerBoundEntries(self.block_entries.items, block_number);
+                self.block_entries.insertAssumeCapacity(pos, range);
+                self.has_out_of_order_ranges = true;
+            }
+        } else {
+            const pos = lowerBoundEntries(self.block_entries.items, block_number);
+            if (pos < self.block_entries.items.len and self.block_entries.items[pos].block_number == block_number) {
+                self.block_entries.items[pos] = range;
+                if (pos + 1 < self.block_entries.items.len) {
+                    self.has_out_of_order_ranges = true;
+                }
             }
         }
     }
@@ -178,36 +203,39 @@ pub const LogIndex = struct {
     /// a shorter or different canonical chain). Lookups by number and by hash
     /// for the removed blocks return nothing afterwards.
     ///
-    /// The index stores no allocator, so the removed blocks' log buffers are
-    /// retired here and freed by the next `appendBlockLogs` or by `deinit`.
+    /// Runs in O(removed) time for ascending-order chains by retiring only the
+    /// dropped tail `block_entries[keep..]`.
     pub fn removeBlocksAbove(self: *LogIndex, max_block_number: u64) void {
-        // `block_numbers` is sorted ascending: drop its tail.
+        // `block_entries` is sorted ascending: drop its tail.
         const keep = if (max_block_number == std.math.maxInt(u64))
-            self.block_numbers.items.len
+            self.block_entries.items.len
         else
-            lowerBound(self.block_numbers.items, max_block_number + 1);
-        for (self.block_numbers.items[keep..]) |block_number| {
-            _ = self.block_range.remove(block_number);
-        }
-        self.block_numbers.shrinkRetainingCapacity(keep);
+            lowerBoundEntries(self.block_entries.items, max_block_number + 1);
+        if (keep == self.block_entries.items.len) return;
 
-        // `removeByPtr` only tombstones the slot, so the iterator stays valid.
-        var hash_it = self.block_hash_range.iterator();
-        while (hash_it.next()) |entry| {
-            if (entry.value_ptr.block_number > max_block_number) {
-                self.block_hash_range.removeByPtr(entry.key_ptr);
+        for (self.block_entries.items[keep..]) |entry| {
+            _ = self.block_range.remove(entry.block_number);
+            if (self.block_hash_range.get(entry.block_hash)) |mapped| {
+                if (mapped.block_number > max_block_number) {
+                    _ = self.block_hash_range.remove(entry.block_hash);
+                }
             }
         }
+        self.block_entries.shrinkRetainingCapacity(keep);
 
         // Retire the log tail that no surviving range references. Logs below
         // the highest surviving range stay in place so every range keeps its
         // offsets.
-        var live_end: usize = 0;
-        var range_it = self.block_range.valueIterator();
-        while (range_it.next()) |range| live_end = @max(live_end, range.end);
-        var hash_range_it = self.block_hash_range.valueIterator();
-        while (hash_range_it.next()) |range| live_end = @max(live_end, range.end);
-        self.live_len = @min(self.live_len, live_end);
+        if (keep == 0) {
+            self.live_len = 0;
+            self.has_out_of_order_ranges = false;
+        } else if (!self.has_out_of_order_ranges) {
+            self.live_len = @min(self.live_len, self.block_entries.items[keep - 1].end);
+        } else {
+            var live_end: usize = 0;
+            for (self.block_entries.items) |range| live_end = @max(live_end, range.end);
+            self.live_len = @min(self.live_len, live_end);
+        }
     }
 
     fn truncateLogs(self: *LogIndex, allocator: std.mem.Allocator, new_len: usize) void {
@@ -226,6 +254,18 @@ pub const LogIndex = struct {
         filter: LogFilter,
         head_block_number: u64,
     ) ![]IndexedLog {
+        return self.queryBounded(allocator, filter, head_block_number, std.math.maxInt(usize));
+    }
+
+    /// Execute a filter query returning at most `max_results` matching logs.
+    /// Stops scanning early once `max_results` entries have been collected.
+    pub fn queryBounded(
+        self: *const LogIndex,
+        allocator: std.mem.Allocator,
+        filter: LogFilter,
+        head_block_number: u64,
+        max_results: usize,
+    ) ![]IndexedLog {
         // Validation
         if (filter.block_hash != null and (filter.from_block != null or filter.to_block != null)) {
             return error.InvalidFilter;
@@ -239,48 +279,179 @@ pub const LogIndex = struct {
             return error.InvalidFilter;
         }
 
-        var results = std.ArrayListUnmanaged(IndexedLog){};
-        errdefer results.deinit(allocator);
+        if (max_results == 0) return try allocator.alloc(IndexedLog, 0);
+
+        const compiled = CompiledFilter.init(filter);
 
         // O(1) lookup by blockHash when specified
         if (filter.block_hash) |bh| {
             if (self.block_hash_range.get(bh)) |range| {
-                if (range.start < range.end and bloomMayMatchFilter(range.bloom, filter)) {
-                    for (self.logs.items[range.start..range.end]) |entry| {
-                        if (matchesFilter(entry, filter)) {
-                            try results.append(allocator, entry);
+                if (range.start < range.end) {
+                    if (compiled.is_unfiltered) {
+                        const slice = self.logs.items[range.start..range.end];
+                        const take = @min(slice.len, max_results);
+                        return try allocator.dupe(IndexedLog, slice[0..take]);
+                    }
+                    if (compiled.mayMatch(range.bloom, filter)) {
+                        var results = std.ArrayListUnmanaged(IndexedLog){};
+                        errdefer results.deinit(allocator);
+                        for (self.logs.items[range.start..range.end]) |entry| {
+                            if (matchesFilter(entry, filter)) {
+                                try results.append(allocator, entry);
+                                if (results.items.len >= max_results) break;
+                            }
                         }
+                        return try results.toOwnedSlice(allocator);
                     }
                 }
             }
-            return try results.toOwnedSlice(allocator);
+            return try allocator.alloc(IndexedLog, 0);
         }
 
-        // Binary search populated blocks in [from, to] so sparse ranges are O(log B + populated)
-        const start_idx = lowerBound(self.block_numbers.items, from);
-        for (self.block_numbers.items[start_idx..]) |block_num| {
-            if (block_num > to) break;
-            if (self.block_range.get(block_num)) |range| {
-                if (range.start == range.end) continue;
-                if (!bloomMayMatchFilter(range.bloom, filter)) continue;
-                for (self.logs.items[range.start..range.end]) |entry| {
-                    if (matchesFilter(entry, filter)) {
-                        try results.append(allocator, entry);
-                    }
+        var results = std.ArrayListUnmanaged(IndexedLog){};
+        errdefer results.deinit(allocator);
+
+        // Contiguous binary search + linear scan over sorted block_entries (zero HashMap lookups, zero per-block hashing!)
+        const start_idx = lowerBoundEntries(self.block_entries.items, from);
+        for (self.block_entries.items[start_idx..]) |range| {
+            if (range.block_number > to) break;
+            if (range.start == range.end) continue;
+            if (compiled.is_unfiltered) {
+                const remaining = max_results - results.items.len;
+                const slice = self.logs.items[range.start..range.end];
+                const take = @min(slice.len, remaining);
+                try results.appendSlice(allocator, slice[0..take]);
+                if (results.items.len >= max_results) break;
+                continue;
+            }
+            if (!compiled.mayMatch(range.bloom, filter)) continue;
+            for (self.logs.items[range.start..range.end]) |entry| {
+                if (matchesFilter(entry, filter)) {
+                    try results.append(allocator, entry);
+                    if (results.items.len >= max_results) break;
                 }
             }
+            if (results.items.len >= max_results) break;
         }
 
         return try results.toOwnedSlice(allocator);
     }
 };
 
-fn lowerBound(sorted: []const u64, target: u64) usize {
+const BloomVec = @Vector(4, u64);
+
+inline fn bloomVecMatches(bloom: BloomVec, mask: BloomVec) bool {
+    return @reduce(.And, (bloom & mask) == mask);
+}
+
+const OrGroup = struct {
+    start: u8,
+    len: u8,
+};
+
+const CompiledFilter = struct {
+    const MAX_INLINE_OR_MASKS = 64;
+    const MAX_INLINE_OR_GROUPS = 5;
+
+    /// Combined AND bloom mask for all single-element address and topic constraints.
+    required_mask: BloomVec = @splat(0),
+    /// Precomputed OR-group bloom masks (eliminates Wyhash inside per-block scan).
+    or_masks: [MAX_INLINE_OR_MASKS]BloomVec = undefined,
+    or_groups: [MAX_INLINE_OR_GROUPS]OrGroup = undefined,
+    or_group_count: u8 = 0,
+    /// True only when OR alternatives exceed the inline table capacity.
+    overflow_or_groups: bool = false,
+    /// True when neither addresses nor effective topics constrain the query.
+    is_unfiltered: bool = true,
+
+    fn addOrGroup(self: *CompiledFilter, masks_used: *usize, count: usize) ?usize {
+        if (self.or_group_count >= MAX_INLINE_OR_GROUPS or masks_used.* + count > MAX_INLINE_OR_MASKS) {
+            self.overflow_or_groups = true;
+            return null;
+        }
+        const start = masks_used.*;
+        self.or_groups[self.or_group_count] = .{
+            .start = @intCast(start),
+            .len = @intCast(count),
+        };
+        self.or_group_count += 1;
+        masks_used.* += count;
+        return start;
+    }
+
+    fn init(filter: LogFilter) CompiledFilter {
+        var out = CompiledFilter{};
+        var masks_used: usize = 0;
+
+        if (filter.addresses) |addrs| if (addrs.len != 0) {
+            out.is_unfiltered = false;
+            if (addrs.len == 1) {
+                out.required_mask |= bloomMaskVec(&addrs[0].bytes);
+            } else if (out.addOrGroup(&masks_used, addrs.len)) |start| {
+                for (addrs, 0..) |addr, idx| {
+                    out.or_masks[start + idx] = bloomMaskVec(&addr.bytes);
+                }
+            }
+        };
+        if (filter.topics) |raw_topics| {
+            const topics = effectiveTopics(raw_topics);
+            if (topics.len > 0) out.is_unfiltered = false;
+            for (topics) |maybe_topic_set| {
+                if (maybe_topic_set) |topic_set| {
+                    if (topic_set.len == 0) continue;
+                    if (topic_set.len == 1) {
+                        out.required_mask |= bloomMaskVec(&topic_set[0]);
+                    } else if (out.addOrGroup(&masks_used, topic_set.len)) |start| {
+                        for (topic_set, 0..) |topic, idx| {
+                            out.or_masks[start + idx] = bloomMaskVec(&topic);
+                        }
+                    }
+                }
+            }
+        }
+        return out;
+    }
+
+    inline fn mayMatch(self: *const CompiledFilter, bloom_arr: [4]u64, filter: LogFilter) bool {
+        const bloom: BloomVec = bloom_arr;
+        if (!bloomVecMatches(bloom, self.required_mask)) return false;
+        for (self.or_groups[0..self.or_group_count]) |group| {
+            var any = false;
+            for (self.or_masks[group.start .. group.start + group.len]) |mask| {
+                if (bloomVecMatches(bloom, mask)) {
+                    any = true;
+                    break;
+                }
+            }
+            if (!any) return false;
+        }
+        if (self.overflow_or_groups) return bloomMayMatchFilter(bloom_arr, filter);
+        return true;
+    }
+};
+
+fn effectiveTopics(topics: []const ?[]const [32]u8) []const ?[]const [32]u8 {
+    var len = topics.len;
+    while (len > 0) {
+        const slot = topics[len - 1] orelse {
+            len -= 1;
+            continue;
+        };
+        if (slot.len == 0) {
+            len -= 1;
+            continue;
+        }
+        break;
+    }
+    return topics[0..len];
+}
+
+fn lowerBoundEntries(sorted: []const BlockRange, target: u64) usize {
     var lo: usize = 0;
     var hi: usize = sorted.len;
     while (lo < hi) {
         const mid = lo + (hi - lo) / 2;
-        if (sorted[mid] < target) {
+        if (sorted[mid].block_number < target) {
             lo = mid + 1;
         } else {
             hi = mid;
@@ -301,20 +472,18 @@ inline fn bloomMask(bytes: []const u8) [4]u64 {
     return mask;
 }
 
+inline fn bloomMaskVec(bytes: []const u8) BloomVec {
+    return bloomMask(bytes);
+}
+
 inline fn bloomAdd(bloom: *[4]u64, bytes: []const u8) void {
-    const mask = bloomMask(bytes);
-    bloom[0] |= mask[0];
-    bloom[1] |= mask[1];
-    bloom[2] |= mask[2];
-    bloom[3] |= mask[3];
+    const mask: BloomVec = bloomMask(bytes);
+    const cur: BloomVec = bloom.*;
+    bloom.* = cur | mask;
 }
 
 inline fn bloomContains(bloom: [4]u64, bytes: []const u8) bool {
-    const mask = bloomMask(bytes);
-    return (bloom[0] & mask[0]) == mask[0] and
-        (bloom[1] & mask[1]) == mask[1] and
-        (bloom[2] & mask[2]) == mask[2] and
-        (bloom[3] & mask[3]) == mask[3];
+    return bloomVecMatches(bloom, bloomMask(bytes));
 }
 
 fn bloomMayMatchFilter(bloom: [4]u64, filter: LogFilter) bool {
@@ -329,7 +498,8 @@ fn bloomMayMatchFilter(bloom: [4]u64, filter: LogFilter) bool {
         }
         if (!any) return false;
     };
-    if (filter.topics) |topics| {
+    if (filter.topics) |raw_topics| {
+        const topics = effectiveTopics(raw_topics);
         for (topics) |maybe_topic_set| {
             if (maybe_topic_set) |topic_set| {
                 if (topic_set.len == 0) continue;
@@ -360,8 +530,9 @@ fn matchesFilter(entry: IndexedLog, filter: LogFilter) bool {
         if (!found) return false;
     };
 
-    // Topic filter
-    if (filter.topics) |topics| {
+    // Topic filter (trailing null/empty wildcards do not require topics to exist, matching Geth).
+    if (filter.topics) |raw_topics| {
+        const topics = effectiveTopics(raw_topics);
         if (topics.len > entry.log.topics.len) return false;
         for (topics, 0..) |maybe_topic_set, i| {
             if (maybe_topic_set) |topic_set| {

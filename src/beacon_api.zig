@@ -17,12 +17,20 @@ pub const MAX_LIGHT_CLIENT_UPDATES: usize = 128;
 /// performs several reads internally before returning to the caller.
 pub const UpstreamDeadline = struct {
     done: std.Thread.ResetEvent,
+    interrupted: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     watchdog: std.Thread,
     timer: std.time.Timer,
     budget_ns: u64,
 
+    pub const DEFAULT_IDLE_TIMEOUT_MS: u32 = 15 * std.time.ms_per_s;
+    pub const DEFAULT_TOTAL_BUDGET_NS: u64 = 30 * std.time.ns_per_s;
+
     pub fn start(self: *UpstreamDeadline, connection: *std.http.Client.Connection) !void {
-        try self.startWithTimeouts(connection, 15 * std.time.ms_per_s, 30 * std.time.ns_per_s);
+        try self.startWithTimeouts(connection, DEFAULT_IDLE_TIMEOUT_MS, DEFAULT_TOTAL_BUDGET_NS);
+    }
+
+    pub fn startWithTimer(self: *UpstreamDeadline, connection: *std.http.Client.Connection, started: std.time.Timer) !void {
+        try self.startWithTimerAndTimeouts(connection, started, DEFAULT_IDLE_TIMEOUT_MS, DEFAULT_TOTAL_BUDGET_NS);
     }
 
     fn startWithTimeouts(
@@ -31,6 +39,20 @@ pub const UpstreamDeadline = struct {
         idle_ms: u32,
         budget_ns: u64,
     ) !void {
+        try self.startWithTimerAndTimeouts(connection, try std.time.Timer.start(), idle_ms, budget_ns);
+    }
+
+    fn startWithTimerAndTimeouts(
+        self: *UpstreamDeadline,
+        connection: *std.http.Client.Connection,
+        started: std.time.Timer,
+        idle_ms: u32,
+        budget_ns: u64,
+    ) !void {
+        var timer = started;
+        if (timer.read() >= budget_ns) {
+            return error.UpstreamTimeout;
+        }
         const socket = connection.stream_reader.getStream().handle;
         const timeout = if (builtin.os.tag == .windows) idle_ms else std.posix.timeval{
             .sec = @intCast(idle_ms / std.time.ms_per_s),
@@ -38,22 +60,32 @@ pub const UpstreamDeadline = struct {
         };
         try std.posix.setsockopt(socket, std.posix.SOL.SOCKET, std.posix.SO.RCVTIMEO, std.mem.asBytes(&timeout));
         try std.posix.setsockopt(socket, std.posix.SOL.SOCKET, std.posix.SO.SNDTIMEO, std.mem.asBytes(&timeout));
-        self.* = .{ .done = .{}, .watchdog = undefined, .timer = try std.time.Timer.start(), .budget_ns = budget_ns };
-        self.watchdog = try std.Thread.spawn(.{}, interruptAtDeadline, .{ &self.done, socket, self.timer, budget_ns });
+        self.* = .{
+            .done = .{},
+            .interrupted = std.atomic.Value(bool).init(false),
+            .watchdog = undefined,
+            .timer = timer,
+            .budget_ns = budget_ns,
+        };
+        self.watchdog = try std.Thread.spawn(.{}, interruptAtDeadline, .{ &self.done, &self.interrupted, socket, self.timer, budget_ns });
     }
 
     fn interruptAtDeadline(
         done: *std.Thread.ResetEvent,
+        interrupted: *std.atomic.Value(bool),
         socket: std.net.Stream.Handle,
         started: std.time.Timer,
         budget_ns: u64,
     ) void {
         var timer = started;
         done.timedWait(budget_ns -| timer.read()) catch {
-            std.posix.shutdown(socket, .both) catch |err| switch (err) {
-                error.SocketNotConnected => {},
-                else => log.debug(.consensus_sync, "deadline_socket_shutdown_failed error={s}", .{@errorName(err)}),
-            };
+            if (!done.isSet()) {
+                interrupted.store(true, .release);
+                std.posix.shutdown(socket, .both) catch |err| switch (err) {
+                    error.SocketNotConnected => {},
+                    else => log.debug(.consensus_sync, "deadline_socket_shutdown_failed error={s}", .{@errorName(err)}),
+                };
+            }
         };
     }
 
@@ -63,7 +95,8 @@ pub const UpstreamDeadline = struct {
     }
 
     pub fn check(self: *UpstreamDeadline, connection: *const std.http.Client.Connection) error{UpstreamTimeout}!void {
-        if (self.timer.read() >= self.budget_ns or
+        if (self.interrupted.load(.acquire) or
+            self.timer.read() >= self.budget_ns or
             isTimeout(connection.stream_reader.getError()) or isTimeout(connection.stream_writer.err))
         {
             return error.UpstreamTimeout;
@@ -87,6 +120,10 @@ pub const BeaconHeaderInfo = struct {
 
 pub const BeaconApi = struct {
     endpoint_url: []const u8,
+    /// Optional caller-owned HTTP client reused across requests for keep-alive
+    /// pooling and CA bundle caching. When null, each request uses a scoped
+    /// one-shot client.
+    http_client: ?*std.http.Client = null,
 
     pub fn getGenesis(
         self: BeaconApi,
@@ -282,26 +319,37 @@ pub const BeaconApi = struct {
         allocator: std.mem.Allocator,
         url: []const u8,
     ) !HttpResponse {
-        _ = self;
+        var owned_client: ?std.http.Client = null;
+        defer if (owned_client) |*c| c.deinit();
 
-        var client: std.http.Client = .{ .allocator = allocator };
-        defer client.deinit();
+        const keep_alive = self.http_client != null;
+        const client: *std.http.Client = self.http_client orelse blk: {
+            owned_client = .{ .allocator = allocator };
+            break :blk &owned_client.?;
+        };
 
         const uri = try std.Uri.parse(url);
-        var request = client.request(.GET, uri, .{ .redirect_behavior = .unhandled, .keep_alive = false }) catch |err| {
+        const started = try std.time.Timer.start();
+        var request = client.request(.GET, uri, .{ .redirect_behavior = .unhandled, .keep_alive = keep_alive }) catch |err| {
             if (err == error.ConnectionTimedOut) return error.UpstreamTimeout;
             return err;
         };
+        // LIFO defer order: `deadline.stop()` (declared below) joins the
+        // watchdog thread BEFORE this defer closes/releases the socket, so
+        // `shutdown(fd)` can never race against a closed or recycled FD.
         defer {
-            // This client serves one request. Close without draining an
-            // incomplete response after the watchdog has been joined.
-            request.connection.?.closing = true;
+            if (!keep_alive) {
+                if (request.connection) |conn| conn.closing = true;
+            }
             request.deinit();
         }
+        errdefer {
+            if (request.connection) |conn| conn.closing = true;
+        }
 
+        const connection = request.connection orelse return error.ConnectionResetByPeer;
         var deadline: UpstreamDeadline = undefined;
-        const connection = request.connection.?;
-        try deadline.start(connection);
+        try deadline.startWithTimer(connection, started);
         defer deadline.stop();
         const response = receiveBeaconResponse(allocator, &request) catch |err| {
             try deadline.check(connection);
@@ -335,7 +383,7 @@ pub const BeaconApi = struct {
         };
         defer if (response.head.content_encoding != .identity) allocator.free(decompress_buffer);
 
-        var transfer_buffer: [64]u8 = undefined;
+        var transfer_buffer: [8192]u8 = undefined;
         var decompress: std.http.Decompress = undefined;
         const reader = response.readerDecompressing(&transfer_buffer, &decompress, decompress_buffer);
 
@@ -413,9 +461,7 @@ fn getVersionedData(value: std.json.Value, hint_fork: ?primitives.LightClientHea
     var fork = hint_fork;
     if (value == .object) {
         if (value.object.get("version")) |v| {
-            if (v == .string) {
-                fork = try parseFork(v.string);
-            }
+            fork = try parseFork(try expectString(v));
         }
         if (value.object.get("data")) |data| {
             return .{ .data = data, .fork = fork };
@@ -444,7 +490,7 @@ pub fn parseGenesisResponse(
     json_response: []const u8,
 ) !GenesisInfo {
     const parsed = try std.json.parseFromSlice(std.json.Value, allocator, json_response, .{
-        .allocate = .alloc_always,
+        .allocate = .alloc_if_needed,
     });
     defer parsed.deinit();
 
@@ -460,7 +506,7 @@ pub fn parseHeaderResponse(
     json_response: []const u8,
 ) !BeaconHeaderInfo {
     const parsed = try std.json.parseFromSlice(std.json.Value, allocator, json_response, .{
-        .allocate = .alloc_always,
+        .allocate = .alloc_if_needed,
     });
     defer parsed.deinit();
 
@@ -479,7 +525,7 @@ pub fn parseBootstrapResponseWithFork(
     consensus_fork: ?primitives.LightClientHeader.Fork,
 ) !primitives.LightClientUpdate.LightClientBootstrap {
     const parsed = try std.json.parseFromSlice(std.json.Value, allocator, json_response, .{
-        .allocate = .alloc_always,
+        .allocate = .alloc_if_needed,
     });
     defer parsed.deinit();
 
@@ -500,7 +546,7 @@ pub fn parseUpdatesResponseWithFork(
     consensus_fork: ?primitives.LightClientHeader.Fork,
 ) ![]primitives.LightClientUpdate.LightClientUpdate {
     const parsed = try std.json.parseFromSlice(std.json.Value, allocator, json_response, .{
-        .allocate = .alloc_always,
+        .allocate = .alloc_if_needed,
     });
     defer parsed.deinit();
 
@@ -531,7 +577,7 @@ pub fn parseFinalityUpdateResponseWithFork(
     consensus_fork: ?primitives.LightClientHeader.Fork,
 ) !primitives.LightClientUpdate.LightClientFinalityUpdate {
     const parsed = try std.json.parseFromSlice(std.json.Value, allocator, json_response, .{
-        .allocate = .alloc_always,
+        .allocate = .alloc_if_needed,
     });
     defer parsed.deinit();
 
@@ -552,7 +598,7 @@ pub fn parseOptimisticUpdateResponseWithFork(
     consensus_fork: ?primitives.LightClientHeader.Fork,
 ) !primitives.LightClientUpdate.LightClientOptimisticUpdate {
     const parsed = try std.json.parseFromSlice(std.json.Value, allocator, json_response, .{
-        .allocate = .alloc_always,
+        .allocate = .alloc_if_needed,
     });
     defer parsed.deinit();
 
@@ -776,11 +822,12 @@ fn parseExecutionHeader(
     value: std.json.Value,
     fork: primitives.LightClientHeader.Fork,
 ) !primitives.LightClientHeader.LightClientHeader.ExecutionPayloadHeaderFields {
-    const extra_data = if (try getOptionalStringField(value, "extra_data")) |bytes_hex|
+    const extra_data_hex = try getOptionalStringField(value, "extra_data");
+    const extra_data = if (extra_data_hex) |bytes_hex|
         try hexBytesMax(32, bytes_hex)
     else
         [_]u8{0} ** 32;
-    const extra_data_len: usize = if (try getOptionalStringField(value, "extra_data")) |bytes_hex|
+    const extra_data_len: usize = if (extra_data_hex) |bytes_hex|
         (bytes_hex.len - 2) / 2
     else
         0;

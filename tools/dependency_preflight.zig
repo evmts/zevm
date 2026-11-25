@@ -10,9 +10,13 @@ const Dependency = struct {
 
 const Options = struct {
     manifest_path: []const u8 = "build.zig.zon",
+    native_deps_path: []const u8 = "native-dependencies.json",
+    voltaire_path: []const u8 = "../voltaire",
+    guillotine_mini_path: []const u8 = "../guillotine-mini",
     voltaire_revision: ?[]const u8 = null,
     guillotine_mini_revision: ?[]const u8 = null,
     zig_version: ?[]const u8 = null,
+    allow_dirty: bool = false,
 };
 
 pub fn main() !void {
@@ -27,6 +31,47 @@ pub fn main() !void {
     try run(allocator, options);
 }
 
+const NativeDepsDefaults = struct {
+    voltaire_revision: ?[]u8 = null,
+    guillotine_mini_revision: ?[]u8 = null,
+
+    fn deinit(self: NativeDepsDefaults, allocator: std.mem.Allocator) void {
+        if (self.voltaire_revision) |rev| allocator.free(rev);
+        if (self.guillotine_mini_revision) |rev| allocator.free(rev);
+    }
+};
+
+fn loadNativeDepsDefaults(allocator: std.mem.Allocator, path: []const u8) !NativeDepsDefaults {
+    const bytes = std.fs.cwd().readFileAlloc(allocator, path, 256 * 1024) catch |err| switch (err) {
+        error.FileNotFound => return .{},
+        else => return err,
+    };
+    defer allocator.free(bytes);
+
+    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, bytes, .{});
+    defer parsed.deinit();
+    if (parsed.value != .object) return error.MalformedNativeDependencies;
+
+    var out = NativeDepsDefaults{};
+    errdefer out.deinit(allocator);
+
+    if (parsed.value.object.get("voltaire")) |entry| {
+        if (entry != .object) return error.MalformedNativeDependencies;
+        if (entry.object.get("revision")) |rev| {
+            if (rev != .string or !isGitRevision(rev.string)) return error.MalformedGitRevision;
+            out.voltaire_revision = try allocator.dupe(u8, rev.string);
+        }
+    }
+    if (parsed.value.object.get("guillotine-mini")) |entry| {
+        if (entry != .object) return error.MalformedNativeDependencies;
+        if (entry.object.get("revision")) |rev| {
+            if (rev != .string or !isGitRevision(rev.string)) return error.MalformedGitRevision;
+            out.guillotine_mini_revision = try allocator.dupe(u8, rev.string);
+        }
+    }
+    return out;
+}
+
 fn run(allocator: std.mem.Allocator, options: Options) !void {
     if (options.zig_version) |expected| {
         if (!std.mem.eql(u8, expected, builtin.zig_version_string)) {
@@ -38,6 +83,12 @@ fn run(allocator: std.mem.Allocator, options: Options) !void {
         }
     }
 
+    const defaults = if (options.voltaire_revision == null or options.guillotine_mini_revision == null)
+        try loadNativeDepsDefaults(allocator, options.native_deps_path)
+    else
+        NativeDepsDefaults{};
+    defer defaults.deinit(allocator);
+
     const manifest = try std.fs.cwd().readFileAlloc(allocator, options.manifest_path, 1024 * 1024);
     defer allocator.free(manifest);
 
@@ -45,14 +96,14 @@ fn run(allocator: std.mem.Allocator, options: Options) !void {
         .{
             .name = "voltaire",
             .repo = "voltaire",
-            .local_path = "../voltaire",
-            .expected_revision = options.voltaire_revision,
+            .local_path = options.voltaire_path,
+            .expected_revision = options.voltaire_revision orelse defaults.voltaire_revision,
         },
         .{
             .name = "guillotine-mini",
             .repo = "guillotine-mini",
-            .local_path = "../guillotine-mini",
-            .expected_revision = options.guillotine_mini_revision,
+            .local_path = options.guillotine_mini_path,
+            .expected_revision = options.guillotine_mini_revision orelse defaults.guillotine_mini_revision,
         },
     };
 
@@ -75,6 +126,10 @@ fn parseArgs(args: []const []const u8) !Options {
             index += 1;
             if (index >= args.len) return error.MissingArgumentValue;
             options.manifest_path = args[index];
+        } else if (std.mem.eql(u8, arg, "--native-deps")) {
+            index += 1;
+            if (index >= args.len) return error.MissingArgumentValue;
+            options.native_deps_path = args[index];
         } else if (std.mem.eql(u8, arg, "--voltaire-revision")) {
             index += 1;
             if (index >= args.len) return error.MissingArgumentValue;
@@ -87,14 +142,16 @@ fn parseArgs(args: []const []const u8) !Options {
             index += 1;
             if (index >= args.len) return error.MissingArgumentValue;
             options.zig_version = args[index];
-        } else if (std.mem.eql(u8, arg, "--voltaire-path") or
-            std.mem.eql(u8, arg, "--guillotine-mini-path"))
-        {
+        } else if (std.mem.eql(u8, arg, "--voltaire-path")) {
             index += 1;
             if (index >= args.len) return error.MissingArgumentValue;
+            options.voltaire_path = args[index];
+        } else if (std.mem.eql(u8, arg, "--guillotine-mini-path")) {
+            index += 1;
+            if (index >= args.len) return error.MissingArgumentValue;
+            options.guillotine_mini_path = args[index];
         } else if (std.mem.eql(u8, arg, "--allow-dirty")) {
-            // Accepted for compatibility with older release scripts. Sibling
-            // source edits are intentional in the local development flow.
+            options.allow_dirty = true;
         } else {
             return error.UnknownArgument;
         }
@@ -102,20 +159,52 @@ fn parseArgs(args: []const []const u8) !Options {
     return options;
 }
 
+fn readLocalRevision(allocator: std.mem.Allocator, local_path: []const u8) ![]u8 {
+    // Prefer Jujutsu (`jj`) when available in a jj-managed checkout, falling back to git.
+    if (std.process.Child.run(.{
+        .allocator = allocator,
+        .cwd = local_path,
+        .argv = &.{ "jj", "--no-pager", "log", "-r", "@", "--no-graph", "-T", "commit_id" },
+    })) |jj_res| {
+        defer allocator.free(jj_res.stdout);
+        defer allocator.free(jj_res.stderr);
+        if (jj_res.term == .Exited and jj_res.term.Exited == 0) {
+            const trimmed = std.mem.trim(u8, jj_res.stdout, " \t\r\n");
+            if (isGitRevision(trimmed)) return try allocator.dupe(u8, trimmed);
+        }
+    } else |_| {}
+
+    const child = try std.process.Child.run(.{
+        .allocator = allocator,
+        .argv = &.{ "git", "-C", local_path, "rev-parse", "HEAD" },
+    });
+    defer allocator.free(child.stdout);
+    defer allocator.free(child.stderr);
+    if (child.term != .Exited or child.term.Exited != 0) return error.DependencyRevisionUnavailable;
+    const trimmed = std.mem.trim(u8, child.stdout, " \t\r\n");
+    if (!isGitRevision(trimmed)) return error.MalformedGitRevision;
+    return try allocator.dupe(u8, trimmed);
+}
+
 fn checkDependency(
     allocator: std.mem.Allocator,
     manifest: []const u8,
     dependency: Dependency,
 ) !void {
-    if (containsLocalPathDependency(manifest, dependency.local_path)) {
+    if (try containsLocalPathDependency(allocator, manifest, dependency.local_path)) {
         const build_path = try std.fs.path.join(allocator, &.{ dependency.local_path, "build.zig" });
         defer allocator.free(build_path);
         try std.fs.cwd().access(build_path, .{});
         if (dependency.expected_revision) |expected| {
-            const child = try std.process.Child.run(.{ .allocator = allocator, .argv = &.{ "git", "-C", dependency.local_path, "rev-parse", "HEAD" } });
-            defer allocator.free(child.stdout);
-            defer allocator.free(child.stderr);
-            if (child.term != .Exited or child.term.Exited != 0 or !std.mem.eql(u8, std.mem.trim(u8, child.stdout, "\r\n"), expected)) return error.DependencyRevisionMismatch;
+            const actual = try readLocalRevision(allocator, dependency.local_path);
+            defer allocator.free(actual);
+            if (!std.mem.eql(u8, actual, expected)) {
+                std.debug.print(
+                    "dependency-preflight: {s} revision mismatch expected={s} actual={s} path={s}\n",
+                    .{ dependency.name, expected, actual, dependency.local_path },
+                );
+                return error.DependencyRevisionMismatch;
+            }
         }
         std.debug.print("dependency-preflight: {s} local={s}\n", .{ dependency.name, dependency.local_path });
         return;
@@ -142,8 +231,50 @@ fn checkDependency(
     );
 }
 
-fn containsLocalPathDependency(manifest: []const u8, local_path: []const u8) bool {
-    return std.mem.indexOf(u8, manifest, local_path) != null;
+fn unquoteZonString(slice: []const u8) ?[]const u8 {
+    if (slice.len < 2 or slice[0] != '"' or slice[slice.len - 1] != '"') return null;
+    return slice[1 .. slice.len - 1];
+}
+
+fn containsLocalPathDependency(allocator: std.mem.Allocator, manifest: []const u8, local_path: []const u8) !bool {
+    const source = try allocator.dupeZ(u8, manifest);
+    defer allocator.free(source);
+
+    var tokenizer = std.zig.Tokenizer.init(source);
+    var state: enum { start, saw_dot, saw_path, saw_eq } = .start;
+    while (true) {
+        const tok = tokenizer.next();
+        if (tok.tag == .eof) break;
+        const slice = source[tok.loc.start..tok.loc.end];
+        switch (state) {
+            .start => {
+                if (tok.tag == .period) state = .saw_dot;
+            },
+            .saw_dot => {
+                if (tok.tag == .identifier and std.mem.eql(u8, slice, "path")) {
+                    state = .saw_path;
+                } else {
+                    state = if (tok.tag == .period) .saw_dot else .start;
+                }
+            },
+            .saw_path => {
+                if (tok.tag == .equal) {
+                    state = .saw_eq;
+                } else {
+                    state = if (tok.tag == .period) .saw_dot else .start;
+                }
+            },
+            .saw_eq => {
+                if (tok.tag == .string_literal) {
+                    if (unquoteZonString(slice)) |unquoted| {
+                        if (std.mem.eql(u8, unquoted, local_path)) return true;
+                    }
+                }
+                state = if (tok.tag == .period) .saw_dot else .start;
+            },
+        }
+    }
+    return false;
 }
 
 fn archiveRevision(
@@ -151,6 +282,9 @@ fn archiveRevision(
     manifest: []const u8,
     repo: []const u8,
 ) ![]u8 {
+    const source = try allocator.dupeZ(u8, manifest);
+    defer allocator.free(source);
+
     const prefix = try std.fmt.allocPrint(
         allocator,
         "https://github.com/evmts/{s}/archive/",
@@ -158,12 +292,20 @@ fn archiveRevision(
     );
     defer allocator.free(prefix);
 
-    const start = std.mem.indexOf(u8, manifest, prefix) orelse return error.MissingDependency;
-    const rest = manifest[start + prefix.len ..];
-    const end = std.mem.indexOf(u8, rest, ".tar.gz") orelse return error.MalformedDependencyUrl;
-    const revision = rest[0..end];
-    if (!isGitRevision(revision)) return error.MalformedGitRevision;
-    return try allocator.dupe(u8, revision);
+    var tokenizer = std.zig.Tokenizer.init(source);
+    while (true) {
+        const tok = tokenizer.next();
+        if (tok.tag == .eof) break;
+        if (tok.tag != .string_literal) continue;
+        const unquoted = unquoteZonString(source[tok.loc.start..tok.loc.end]) orelse continue;
+        if (!std.mem.startsWith(u8, unquoted, prefix)) continue;
+        const rest = unquoted[prefix.len..];
+        const end = std.mem.indexOf(u8, rest, ".tar.gz") orelse return error.MalformedDependencyUrl;
+        const revision = rest[0..end];
+        if (!isGitRevision(revision)) return error.MalformedGitRevision;
+        return try allocator.dupe(u8, revision);
+    }
+    return error.MissingDependency;
 }
 
 fn dependencyHash(
@@ -171,6 +313,9 @@ fn dependencyHash(
     manifest: []const u8,
     repo: []const u8,
 ) ![]u8 {
+    const source = try allocator.dupeZ(u8, manifest);
+    defer allocator.free(source);
+
     const prefix = try std.fmt.allocPrint(
         allocator,
         "https://github.com/evmts/{s}/archive/",
@@ -178,18 +323,54 @@ fn dependencyHash(
     );
     defer allocator.free(prefix);
 
-    const url_start = std.mem.indexOf(u8, manifest, prefix) orelse return error.MissingDependency;
-    const after_url = manifest[url_start..];
-    const hash_key = ".hash = \"";
-    const hash_start_rel = std.mem.indexOf(u8, after_url, hash_key) orelse return error.MissingDependencyHash;
-    const hash_start = url_start + hash_start_rel + hash_key.len;
-    const after_hash = manifest[hash_start..];
-    const hash_end_rel = std.mem.indexOfScalar(u8, after_hash, '"') orelse return error.MalformedDependencyHash;
-    const hash = after_hash[0..hash_end_rel];
-    if (hash.len == 0 or std.mem.indexOfAny(u8, hash, " \t\r\n") != null) {
-        return error.MalformedDependencyHash;
+    var tokenizer = std.zig.Tokenizer.init(source);
+    var saw_repo_url = false;
+    var state: enum { start, saw_dot, saw_hash, saw_eq } = .start;
+    while (true) {
+        const tok = tokenizer.next();
+        if (tok.tag == .eof) break;
+        const slice = source[tok.loc.start..tok.loc.end];
+        if (!saw_repo_url) {
+            if (tok.tag == .string_literal) {
+                if (unquoteZonString(slice)) |unquoted| {
+                    if (std.mem.startsWith(u8, unquoted, prefix)) {
+                        saw_repo_url = true;
+                    }
+                }
+            }
+            continue;
+        }
+        switch (state) {
+            .start => {
+                if (tok.tag == .period) state = .saw_dot;
+            },
+            .saw_dot => {
+                if (tok.tag == .identifier and std.mem.eql(u8, slice, "hash")) {
+                    state = .saw_hash;
+                } else {
+                    state = if (tok.tag == .period) .saw_dot else .start;
+                }
+            },
+            .saw_hash => {
+                if (tok.tag == .equal) {
+                    state = .saw_eq;
+                } else {
+                    state = if (tok.tag == .period) .saw_dot else .start;
+                }
+            },
+            .saw_eq => {
+                if (tok.tag == .string_literal) {
+                    const hash = unquoteZonString(slice) orelse return error.MalformedDependencyHash;
+                    if (hash.len == 0 or std.mem.indexOfAny(u8, hash, " \t\r\n") != null) {
+                        return error.MalformedDependencyHash;
+                    }
+                    return try allocator.dupe(u8, hash);
+                }
+                return error.MalformedDependencyHash;
+            },
+        }
     }
-    return try allocator.dupe(u8, hash);
+    return if (saw_repo_url) error.MissingDependencyHash else error.MissingDependency;
 }
 
 fn isGitRevision(text: []const u8) bool {
@@ -203,10 +384,14 @@ fn isGitRevision(text: []const u8) bool {
     return true;
 }
 
-test "parseArgs captures expected revisions and zig version" {
+test "parseArgs captures expected revisions, paths, and zig version" {
     const options = try parseArgs(&.{
         "--manifest",
         "example.zon",
+        "--voltaire-path",
+        "/tmp/voltaire",
+        "--guillotine-mini-path",
+        "/tmp/guillotine-mini",
         "--voltaire-revision",
         "1111111111111111111111111111111111111111",
         "--guillotine-mini-revision",
@@ -217,14 +402,18 @@ test "parseArgs captures expected revisions and zig version" {
     });
 
     try std.testing.expectEqualStrings("example.zon", options.manifest_path);
+    try std.testing.expectEqualStrings("/tmp/voltaire", options.voltaire_path);
+    try std.testing.expectEqualStrings("/tmp/guillotine-mini", options.guillotine_mini_path);
     try std.testing.expectEqualStrings("1111111111111111111111111111111111111111", options.voltaire_revision.?);
     try std.testing.expectEqualStrings("2222222222222222222222222222222222222222", options.guillotine_mini_revision.?);
     try std.testing.expectEqualStrings("0.15.2", options.zig_version.?);
+    try std.testing.expect(options.allow_dirty);
 }
 
-test "manifest scanners distinguish local paths and archive pins" {
+test "manifest scanners distinguish local paths, comments, and archive pins" {
     const manifest =
         \\.{
+        \\  // .path = "../voltaire",
         \\  .dependencies = .{
         \\    .voltaire = .{
         \\      .url = "https://github.com/evmts/voltaire/archive/1111111111111111111111111111111111111111.tar.gz",
@@ -234,7 +423,7 @@ test "manifest scanners distinguish local paths and archive pins" {
         \\}
     ;
 
-    try std.testing.expect(!containsLocalPathDependency(manifest, "../voltaire"));
+    try std.testing.expect(!try containsLocalPathDependency(std.testing.allocator, manifest, "../voltaire"));
 
     const revision = try archiveRevision(std.testing.allocator, manifest, "voltaire");
     defer std.testing.allocator.free(revision);
@@ -253,6 +442,6 @@ test "isGitRevision validates lowercase full object ids" {
 }
 
 test "local dependencies use the maintained sibling checkouts" {
-    try std.testing.expect(containsLocalPathDependency(".path = \"../voltaire\"", "../voltaire"));
+    try std.testing.expect(try containsLocalPathDependency(std.testing.allocator, ".path = \"../voltaire\"", "../voltaire"));
     try checkDependency(std.testing.allocator, ".path = \"../voltaire\"", .{ .name = "voltaire", .repo = "voltaire", .local_path = "../voltaire" });
 }

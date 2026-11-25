@@ -85,10 +85,19 @@ if (files.length === 0) {
 }
 
 let baselineMap = new Map();
+let baselineMeta = null;
+const baselineSuites = new Set();
 if (fs.existsSync(baselinePath)) {
   try {
     const raw = JSON.parse(fs.readFileSync(baselinePath, "utf8"));
+    baselineMeta = {
+      arch: raw.arch ?? null,
+      os: raw.os ?? null,
+      optimize: raw.optimize ?? null,
+      zigVersion: raw.zigVersion ?? null,
+    };
     for (const suite of raw.suites ?? []) {
+      baselineSuites.add(suite.suite);
       for (const b of suite.benchmarks ?? []) {
         baselineMap.set(`${suite.suite}:${b.name}`, b);
       }
@@ -101,6 +110,8 @@ if (fs.existsSync(baselinePath)) {
 const suites = [];
 const rows = [];
 const regressions = [];
+const seenKeys = new Set();
+const seenSuites = new Set();
 
 for (const file of files) {
   const data = JSON.parse(fs.readFileSync(file, "utf8"));
@@ -113,8 +124,10 @@ for (const file of files) {
     process.exit(1);
   }
   suites.push(data);
+  seenSuites.add(data.suite);
   for (const b of data.benchmarks) {
     const key = `${data.suite}:${b.name}`;
+    seenKeys.add(key);
     const prev = baselineMap.get(key);
     const deltaPct = prev && prev.p50_ns > 0 ? ((b.p50_ns - prev.p50_ns) / prev.p50_ns) * 100 : null;
     const deltaStr = formatDelta(b.p50_ns, prev?.p50_ns ?? null);
@@ -134,19 +147,67 @@ for (const file of files) {
   }
 }
 
+const warnings = [];
+const currentArch = suites[0]?.arch ?? "unknown";
+const currentOs = suites[0]?.os ?? "unknown";
+const currentOptimize = suites[0]?.optimize ?? "unknown";
+if (baselineMeta) {
+  if (
+    (baselineMeta.arch && baselineMeta.arch !== currentArch) ||
+    (baselineMeta.os && baselineMeta.os !== currentOs)
+  ) {
+    warnings.push(
+      `platform mismatch against baseline: current ${currentArch}-${currentOs} vs baseline ${baselineMeta.arch ?? "unknown"}-${baselineMeta.os ?? "unknown"}`
+    );
+  }
+  if (baselineMeta.optimize && baselineMeta.optimize !== currentOptimize) {
+    warnings.push(
+      `optimize mismatch against baseline: current ${currentOptimize} vs baseline ${baselineMeta.optimize}`
+    );
+  }
+}
+
+const missingSuites = [];
+const missingMetrics = [];
+if (baselineMap.size > 0 && inputFiles.length === 0) {
+  for (const s of baselineSuites) {
+    if (suiteFilter && s !== suiteFilter) continue;
+    if (!seenSuites.has(s)) missingSuites.push(s);
+  }
+  for (const key of baselineMap.keys()) {
+    const [suiteName] = key.split(":", 1);
+    if (suiteFilter && suiteName !== suiteFilter) continue;
+    if (!seenKeys.has(key)) missingMetrics.push(key);
+  }
+  if (missingSuites.length > 0) {
+    warnings.push(`missing/renamed benchmark suite(s) vs baseline: ${missingSuites.join(", ")}`);
+  }
+  if (missingMetrics.length > 0) {
+    warnings.push(
+      `missing/renamed benchmark metric(s) vs baseline (${missingMetrics.length}): ${missingMetrics.slice(0, 10).join(", ")}${missingMetrics.length > 10 ? ", ..." : ""}`
+    );
+  }
+}
+
 const report = {
   schemaVersion: "zevm-bench-report.v1",
   suiteCount: suites.length,
   benchmarkCount: rows.length,
   zigVersion: suites[0]?.zigVersion ?? "unknown",
-  optimize: suites[0]?.optimize ?? "unknown",
-  arch: suites[0]?.arch ?? "unknown",
-  os: suites[0]?.os ?? "unknown",
+  optimize: currentOptimize,
+  arch: currentArch,
+  os: currentOs,
+  warnings,
+  missingSuites,
+  missingMetrics,
   suites,
 };
 
 // Print crisp terminal table
 console.log("");
+for (const w of warnings) {
+  console.warn(`warning: ${w}`);
+}
 console.log(
   `ZEVM Benchmarks (${report.suiteCount} suite${report.suiteCount === 1 ? "" : "s"}, ${report.benchmarkCount} benchmarks, ${report.optimize}, zig ${report.zigVersion}, ${report.arch}-${report.os})`
 );

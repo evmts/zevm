@@ -7,5 +7,7 @@ pub const std_options: std.Options = .{
 };
 
 test {
+    _ = @import("console_log_fuzz_test.zig");
+    _ = @import("safety_rpc_fuzz_test.zig");
     _ = @import("fuzz/root.zig");
 }

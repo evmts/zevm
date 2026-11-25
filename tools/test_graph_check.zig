@@ -1,6 +1,10 @@
 const std = @import("std");
 
-const root_test_entry = "src/root.zig";
+const root_test_entries = [_][]const u8{
+    "src/root.zig",
+    "src/c_bindings.zig",
+    "src/fuzz_tests.zig",
+};
 
 pub fn main() !void {
     var gpa = std.heap.GeneralPurposeAllocator(.{}){};
@@ -19,15 +23,18 @@ pub fn check(allocator: std.mem.Allocator) !void {
     var queue = std.ArrayList([]const u8).empty;
     defer queue.deinit(allocator);
 
-    const root_path = try allocator.dupe(u8, root_test_entry);
-    try reachable.put(root_path, {});
-    try queue.append(allocator, root_path);
+    for (root_test_entries) |entry| {
+        const root_path = try allocator.dupe(u8, entry);
+        try reachable.put(root_path, {});
+        try queue.append(allocator, root_path);
+    }
 
     var index: usize = 0;
     while (index < queue.items.len) : (index += 1) {
         const file_path = queue.items[index];
         const bytes = try std.fs.cwd().readFileAlloc(allocator, file_path, 4 * 1024 * 1024);
-        try collectImports(allocator, file_path, bytes, &reachable, &queue);
+        const source = try allocator.dupeZ(u8, bytes);
+        try collectImports(allocator, file_path, source, &reachable, &queue);
     }
 
     var missing = std.ArrayList([]const u8).empty;
@@ -41,47 +48,80 @@ pub fn check(allocator: std.mem.Allocator) !void {
 
     while (try walker.next()) |entry| {
         if (entry.kind != .file) continue;
-        if (!std.mem.endsWith(u8, entry.path, "_test.zig")) continue;
+        if (!std.mem.endsWith(u8, entry.path, ".zig")) continue;
 
         const full_path = try std.fmt.allocPrint(allocator, "src/{s}", .{entry.path});
-        if (!reachable.contains(full_path)) {
-            try missing.append(allocator, full_path);
+        if (reachable.contains(full_path)) continue;
+
+        const is_test_named = std.mem.endsWith(u8, entry.path, "_test.zig");
+        if (!is_test_named) {
+            const bytes = try std.fs.cwd().readFileAlloc(allocator, full_path, 4 * 1024 * 1024);
+            const source = try allocator.dupeZ(u8, bytes);
+            if (!hasTestToken(source)) continue;
         }
+        try missing.append(allocator, full_path);
     }
 
     if (missing.items.len != 0) {
         for (missing.items) |path| {
-            std.debug.print("orphan test file is not reachable from {s}: {s}\n", .{ root_test_entry, path });
+            std.debug.print("orphan test file is not reachable from wired test roots: {s}\n", .{path});
         }
         return error.OrphanTestFile;
     }
 
-    std.debug.print("test graph: all src/**/*_test.zig files are reachable from {s}\n", .{root_test_entry});
+    std.debug.print("test graph: all src/**/*.zig files containing tests are reachable from wired test roots\n", .{});
+}
+
+fn hasTestToken(source: [:0]const u8) bool {
+    var tokenizer = std.zig.Tokenizer.init(source);
+    while (true) {
+        const tok = tokenizer.next();
+        if (tok.tag == .eof) return false;
+        if (tok.tag == .keyword_test) return true;
+    }
 }
 
 fn collectImports(
     allocator: std.mem.Allocator,
     file_path: []const u8,
-    bytes: []const u8,
+    source: [:0]const u8,
     reachable: *std.StringHashMap(void),
     queue: *std.ArrayList([]const u8),
 ) !void {
     const file_dir = std.fs.path.dirname(file_path) orelse "";
-    var cursor: usize = 0;
-    while (std.mem.indexOfPos(u8, bytes, cursor, "@import(\"")) |import_start| {
-        const path_start = import_start + "@import(\"".len;
-        const path_end = std.mem.indexOfScalarPos(u8, bytes, path_start, '"') orelse return error.MalformedImport;
-        cursor = path_end + 1;
+    var tokenizer = std.zig.Tokenizer.init(source);
+    var state: enum { start, saw_import, saw_lparen } = .start;
+    while (true) {
+        const tok = tokenizer.next();
+        if (tok.tag == .eof) break;
+        const slice = source[tok.loc.start..tok.loc.end];
+        switch (state) {
+            .start => {
+                if (tok.tag == .builtin and std.mem.eql(u8, slice, "@import")) {
+                    state = .saw_import;
+                }
+            },
+            .saw_import => {
+                if (tok.tag == .l_paren) {
+                    state = .saw_lparen;
+                } else {
+                    state = if (tok.tag == .builtin and std.mem.eql(u8, slice, "@import")) .saw_import else .start;
+                }
+            },
+            .saw_lparen => {
+                state = .start;
+                if (tok.tag != .string_literal or slice.len < 2) continue;
+                const import_path = slice[1 .. slice.len - 1];
+                if (!std.mem.endsWith(u8, import_path, ".zig")) continue;
 
-        const import_path = bytes[path_start..path_end];
-        if (!std.mem.endsWith(u8, import_path, ".zig")) continue;
+                const resolved = try normalizeImportPath(allocator, file_dir, import_path);
+                try std.fs.cwd().access(resolved, .{});
 
-        const resolved = try normalizeImportPath(allocator, file_dir, import_path);
-        try std.fs.cwd().access(resolved, .{});
-
-        if (!reachable.contains(resolved)) {
-            try reachable.put(resolved, {});
-            try queue.append(allocator, resolved);
+                if (!reachable.contains(resolved)) {
+                    try reachable.put(resolved, {});
+                    try queue.append(allocator, resolved);
+                }
+            },
         }
     }
 }

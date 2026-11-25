@@ -10,7 +10,9 @@ pub const dev_erc20_handlers = @import("handlers/dev_erc20.zig");
 
 test {
     _ = @import("block_queries_test.zig");
+    _ = @import("dev_runtime.zig");
     _ = @import("dispatcher_test.zig");
+    _ = @import("dispatch_wiring.zig");
     _ = @import("dispatch_wiring_test.zig");
     _ = @import("listener_smoke_test.zig");
     _ = @import("server_test.zig");
@@ -18,6 +20,7 @@ test {
     _ = @import("trusted_fork_handlers.zig");
     _ = @import("handlers/block_query_handlers_test.zig");
     _ = @import("handlers/block_spec_test.zig");
+    _ = @import("handlers/debug_raw.zig");
     _ = @import("handlers/eth_read_test.zig");
     _ = @import("handlers/eth_config.zig");
     _ = @import("handlers/simulation_test.zig");

@@ -79,7 +79,7 @@ def handleBlobFee (args : List String) : Option String := do
   let parentExcess ← parentExcess.toNat?
   let parentUsed ← parentUsed.toNat?
   let parentBaseFee ← parentBaseFee.toNat?
-  let blobBaseFee := fakeExponentialU256 1 parentExcess fraction
+  let blobBaseFee := calcBlobBaseFee parentExcess fraction
   let nextExcess := calcExcessBlobGas fork target max fraction parentExcess parentUsed parentBaseFee
   pure s!"OK {blobBaseFee} {nextExcess}"
 

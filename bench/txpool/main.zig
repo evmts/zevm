@@ -27,9 +27,7 @@ fn makeTx(sender_id: u64, nonce: u64, gas_price: u256) zevm.txpool.PooledTransac
 }
 
 pub fn main() !void {
-    var gpa = std.heap.GeneralPurposeAllocator(.{}){};
-    defer _ = gpa.deinit();
-    const allocator = gpa.allocator();
+    const allocator = std.heap.smp_allocator;
 
     const cfg = try harness.parseArgs(allocator, "txpool");
     var runner = harness.Runner.init(allocator, cfg);
@@ -130,17 +128,27 @@ pub fn main() !void {
             base: *const zevm.txpool.TransactionPool,
             hashes: []const [32]u8,
             allocator: std.mem.Allocator,
+            cloned: ?zevm.txpool.TransactionPool = null,
         };
         var ctx = Ctx{ .base = &base_pool, .hashes = &mined_hashes, .allocator = allocator };
 
-        try runner.run("txpool/remove_mined_50_of_250", &ctx, struct {
-            fn f(c: *Ctx) !void {
-                var cloned = try c.base.clone(c.allocator);
-                defer cloned.deinit();
-                cloned.removeMined(c.hashes);
-                std.mem.doNotOptimizeAway(&cloned);
+        try runner.runWithSetup("txpool/remove_mined_50_of_250", &ctx, struct {
+            fn setup(c: *Ctx) !void {
+                c.cloned = try c.base.clone(c.allocator);
             }
-        }.f, .{});
+        }.setup, struct {
+            fn f(c: *Ctx) !void {
+                c.cloned.?.removeMined(c.hashes);
+                std.mem.doNotOptimizeAway(&c.cloned);
+            }
+        }.f, struct {
+            fn teardown(c: *Ctx) void {
+                if (c.cloned) |*p| {
+                    p.deinit();
+                    c.cloned = null;
+                }
+            }
+        }.teardown, .{});
     }
 
     // 5. Gas-price replacement in 250-tx pool

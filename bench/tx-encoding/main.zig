@@ -69,9 +69,7 @@ fn buildSignedEip1559(allocator: std.mem.Allocator, priv_key: [32]u8, nonce: u64
 }
 
 pub fn main() !void {
-    var gpa = std.heap.GeneralPurposeAllocator(.{}){};
-    defer _ = gpa.deinit();
-    const allocator = gpa.allocator();
+    const allocator = std.heap.smp_allocator;
 
     const cfg = try harness.parseArgs(allocator, "tx-encoding");
     var runner = harness.Runner.init(allocator, cfg);
@@ -100,11 +98,15 @@ pub fn main() !void {
     const raw_1559 = try buildSignedEip1559(allocator, priv_key, 42);
     defer allocator.free(raw_1559);
 
+    var decoded_1559 = try zevm.transaction_encoding.decodeEnvelope(allocator, raw_1559);
+    defer decoded_1559.deinit(allocator);
+
     const Ctx = struct {
         allocator: std.mem.Allocator,
         signed_legacy: primitives.Transaction.LegacyTransaction,
         raw_legacy: []const u8,
         raw_1559: []const u8,
+        decoded_1559: zevm.transaction_encoding.DecodedEnvelope,
         priv_key: [32]u8,
     };
     var ctx = Ctx{
@@ -112,6 +114,7 @@ pub fn main() !void {
         .signed_legacy = signed_legacy,
         .raw_legacy = raw_legacy,
         .raw_1559 = raw_1559,
+        .decoded_1559 = decoded_1559,
         .priv_key = priv_key,
     };
 
@@ -154,9 +157,7 @@ pub fn main() !void {
 
     try runner.run("tx_encoding/recover_eip1559_sender", &ctx, struct {
         fn f(c: *Ctx) !void {
-            var dec = try zevm.transaction_encoding.decodeEnvelope(c.allocator, c.raw_1559);
-            defer dec.deinit(c.allocator);
-            const sender = try zevm.transaction_encoding.recoverEnvelopeSender(c.allocator, dec);
+            const sender = try zevm.transaction_encoding.recoverEnvelopeSender(c.allocator, c.decoded_1559);
             std.mem.doNotOptimizeAway(&sender);
         }
     }.f, .{});

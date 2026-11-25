@@ -4,6 +4,7 @@ const jsonrpc = @import("jsonrpc");
 const app_config = @import("../config.zig");
 const dispatcher = @import("dispatcher.zig");
 const log = @import("../log.zig");
+const telemetry = @import("../telemetry.zig");
 
 pub const ServerConfig = app_config.RpcConfig;
 
@@ -62,8 +63,10 @@ pub const DEFAULT_CORS_ALLOW_ORIGIN: ?[]const u8 = null;
 pub const DEFAULT_MAX_JSON_VALUES: usize = 100_000;
 
 const CONNECTION_SLOT_WAIT_NS = 50 * std.time.ns_per_ms;
+const ACCEPT_POLL_TIMEOUT_MS: i32 = 50;
 const ACCEPT_BACKOFF_INITIAL_NS = 5 * std.time.ns_per_ms;
 const ACCEPT_BACKOFF_MAX_NS = 500 * std.time.ns_per_ms;
+const SEND_BUFFER_BYTES: usize = 32 * 1024;
 pub const REQUEST_HEAD_DEADLINE_MS: i64 = 10_000;
 pub const REQUEST_BODY_DEADLINE_MS: i64 = 30_000;
 
@@ -260,12 +263,16 @@ pub const RpcServer = struct {
 
     fn acceptLoop(self: *RpcServer) void {
         var backoff_ns: u64 = 0;
-        while (!self.stop_requested.load(.seq_cst)) {
+        while (!self.stop_requested.load(.acquire)) {
             if (!self.waitForConnectionSlot()) break;
+            if (!self.waitForAcceptReady()) {
+                self.connection_slots.post();
+                break;
+            }
 
             const connection = self.tcp_server.accept() catch |err| {
                 self.connection_slots.post();
-                if (self.stop_requested.load(.seq_cst)) break;
+                if (self.stop_requested.load(.acquire)) break;
 
                 self.setServeError(err);
                 log.warn(.rpc, "accept failed address={any} error={s}", .{ self.address(), @errorName(err) });
@@ -276,7 +283,7 @@ pub const RpcServer = struct {
             };
             backoff_ns = 0;
 
-            if (self.stop_requested.load(.seq_cst)) {
+            if (self.stop_requested.load(.acquire)) {
                 connection.stream.close();
                 self.connection_slots.post();
                 break;
@@ -289,8 +296,30 @@ pub const RpcServer = struct {
         }
     }
 
+    fn waitForAcceptReady(self: *RpcServer) bool {
+        if (builtin.os.tag == .windows or builtin.os.tag == .wasi) {
+            return !self.stop_requested.load(.acquire);
+        }
+        while (!self.stop_requested.load(.acquire)) {
+            var poll_fds = [1]std.posix.pollfd{.{
+                .fd = self.tcp_server.stream.handle,
+                .events = std.posix.POLL.IN,
+                .revents = 0,
+            }};
+            const ready = std.posix.poll(&poll_fds, ACCEPT_POLL_TIMEOUT_MS) catch |err| {
+                if (self.stop_requested.load(.acquire)) return false;
+                self.setServeError(err);
+                log.warn(.rpc, "accept poll failed address={any} error={s}", .{ self.address(), @errorName(err) });
+                std.Thread.sleep(ACCEPT_BACKOFF_INITIAL_NS);
+                continue;
+            };
+            if (ready > 0) return !self.stop_requested.load(.acquire);
+        }
+        return false;
+    }
+
     fn waitForConnectionSlot(self: *RpcServer) bool {
-        while (!self.stop_requested.load(.seq_cst)) {
+        while (!self.stop_requested.load(.acquire)) {
             self.connection_slots.timedWait(CONNECTION_SLOT_WAIT_NS) catch |err| switch (err) {
                 error.Timeout => continue,
             };
@@ -307,20 +336,19 @@ pub const RpcServer = struct {
             self.connection_slots.post();
         };
 
-        if (self.countConnectionsFromIp(connection.address) >= MAX_CONNECTIONS_PER_IP) {
-            log.warn(.rpc, "per-ip connection limit reached remote={any} limit={}", .{ connection.address, MAX_CONNECTIONS_PER_IP });
-            connection.stream.close();
-            self.connection_slots.post();
-            return;
-        }
-
         const ctx = try self.allocator.create(ConnectionContext);
         ctx.* = .{
             .server = self,
             .connection = connection,
         };
 
-        self.registerConnection(ctx);
+        const active_count = self.tryRegisterConnection(ctx) orelse {
+            self.allocator.destroy(ctx);
+            log.warn(.rpc, "per-ip connection limit reached remote={any} limit={}", .{ connection.address, MAX_CONNECTIONS_PER_IP });
+            connection.stream.close();
+            self.connection_slots.post();
+            return;
+        };
         registered = true;
         errdefer self.unregisterConnection(ctx);
 
@@ -329,50 +357,59 @@ pub const RpcServer = struct {
 
         log.info(.rpc, "connection accepted remote={any} active_connections={}", .{
             connection.address,
-            self.activeConnectionCount(),
+            active_count,
         });
     }
 
-    fn countConnectionsFromIp(self: *RpcServer, remote: std.net.Address) usize {
+    fn tryRegisterConnection(self: *RpcServer, ctx: *ConnectionContext) ?usize {
         self.active_mutex.lock();
         defer self.active_mutex.unlock();
-        var count: usize = 0;
-        var node = self.active_head;
-        while (node) |ctx| : (node = ctx.next) {
-            if (sameIp(ctx.connection.address, remote)) count += 1;
-        }
-        return count;
-    }
 
-    fn registerConnection(self: *RpcServer, ctx: *ConnectionContext) void {
-        self.active_mutex.lock();
-        defer self.active_mutex.unlock();
+        var ip_count: usize = 0;
+        var node = self.active_head;
+        while (node) |existing| : (node = existing.next) {
+            if (sameIp(existing.connection.address, ctx.connection.address)) {
+                ip_count += 1;
+                if (ip_count >= MAX_CONNECTIONS_PER_IP) return null;
+            }
+        }
 
         ctx.prev = null;
         ctx.next = self.active_head;
         if (self.active_head) |head| head.prev = ctx;
         self.active_head = ctx;
         self.active_connections += 1;
+        return self.active_connections;
     }
 
     fn unregisterConnection(self: *RpcServer, ctx: *ConnectionContext) void {
-        self.active_mutex.lock();
-        defer self.active_mutex.unlock();
+        const stream = ctx.connection.stream;
+        {
+            self.active_mutex.lock();
+            defer self.active_mutex.unlock();
 
-        if (ctx.prev) |prev| {
-            prev.next = ctx.next;
-        } else if (self.active_head == ctx) {
-            self.active_head = ctx.next;
+            if (ctx.prev) |prev| {
+                prev.next = ctx.next;
+            } else if (self.active_head == ctx) {
+                self.active_head = ctx.next;
+            }
+
+            if (ctx.next) |next| next.prev = ctx.prev;
+            ctx.prev = null;
+            ctx.next = null;
         }
 
-        if (ctx.next) |next| next.prev = ctx.prev;
-        ctx.connection.stream.close();
+        stream.close();
         self.allocator.destroy(ctx);
 
-        std.debug.assert(self.active_connections > 0);
-        self.active_connections -= 1;
+        {
+            self.active_mutex.lock();
+            defer self.active_mutex.unlock();
+            std.debug.assert(self.active_connections > 0);
+            self.active_connections -= 1;
+            self.active_cond.broadcast();
+        }
         self.connection_slots.post();
-        self.active_cond.broadcast();
     }
 
     fn waitForConnections(self: *RpcServer) void {
@@ -631,6 +668,109 @@ pub fn handleHttpRequestForTestWithOptions(
     };
 }
 
+const DeadlineStreamReader = struct {
+    stream: std.net.Stream,
+    read_timeout_ms: u32,
+    last_timeout_ms: u32,
+    deadline_ms: ?i64 = null,
+    arm_on_first_byte_ms: ?i64 = null,
+    timed_out: bool = false,
+    err: ?std.net.Stream.ReadError = null,
+    interface: std.Io.Reader,
+
+    fn init(stream: std.net.Stream, buffer: []u8, read_timeout_ms: u32) DeadlineStreamReader {
+        return .{
+            .stream = stream,
+            .read_timeout_ms = read_timeout_ms,
+            .last_timeout_ms = read_timeout_ms,
+            .interface = .{
+                .vtable = &.{ .stream = streamFn },
+                .buffer = buffer,
+                .seek = 0,
+                .end = 0,
+            },
+        };
+    }
+
+    fn beginHeadPhase(self: *DeadlineStreamReader, is_first_request: bool, head_deadline_ms: i64) void {
+        self.timed_out = false;
+        self.err = null;
+        if (is_first_request or self.interface.bufferedLen() > 0) {
+            self.deadline_ms = std.time.milliTimestamp() + head_deadline_ms;
+            self.arm_on_first_byte_ms = null;
+        } else {
+            // Keep-alive idle wait between requests (e.g. Engine API 12s slots):
+            // arm the cumulative head deadline as soon as the first byte arrives.
+            self.deadline_ms = null;
+            self.arm_on_first_byte_ms = head_deadline_ms;
+        }
+    }
+
+    fn beginBodyPhase(self: *DeadlineStreamReader, body_deadline_ms: i64) void {
+        self.timed_out = false;
+        self.err = null;
+        self.arm_on_first_byte_ms = null;
+        self.deadline_ms = std.time.milliTimestamp() + body_deadline_ms;
+    }
+
+    fn clearDeadline(self: *DeadlineStreamReader) void {
+        self.deadline_ms = null;
+        self.arm_on_first_byte_ms = null;
+    }
+
+    fn isExpired(self: *const DeadlineStreamReader) bool {
+        if (self.timed_out) return true;
+        const deadline = self.deadline_ms orelse return false;
+        return std.time.milliTimestamp() >= deadline;
+    }
+
+    fn streamFn(r: *std.Io.Reader, w: *std.Io.Writer, limit: std.Io.Limit) std.Io.Reader.StreamError!usize {
+        const self: *DeadlineStreamReader = @alignCast(@fieldParentPtr("interface", r));
+
+        if (self.deadline_ms) |deadline| {
+            const remaining = deadline - std.time.milliTimestamp();
+            if (remaining <= 0) {
+                self.timed_out = true;
+                return error.ReadFailed;
+            }
+            const clamped_remaining: u32 = @intCast(@min(remaining, std.math.maxInt(u32)));
+            const effective_ms: u32 = if (self.read_timeout_ms == 0)
+                @max(@as(u32, 1), clamped_remaining)
+            else
+                @max(@as(u32, 1), @min(self.read_timeout_ms, clamped_remaining));
+            if (effective_ms != self.last_timeout_ms) {
+                setSocketReadTimeout(self.stream, effective_ms) catch {};
+                self.last_timeout_ms = effective_ms;
+            }
+        } else if (self.last_timeout_ms != self.read_timeout_ms) {
+            setSocketReadTimeout(self.stream, self.read_timeout_ms) catch {};
+            self.last_timeout_ms = self.read_timeout_ms;
+        }
+
+        const dest = limit.slice(try w.writableSliceGreedy(1));
+        if (dest.len == 0) return 0;
+
+        const n = self.stream.read(dest) catch |err| {
+            self.err = err;
+            if ((err == error.WouldBlock or err == error.ConnectionTimedOut) and self.deadline_ms != null) {
+                self.timed_out = true;
+            }
+            return error.ReadFailed;
+        };
+        if (n == 0) return error.EndOfStream;
+
+        if (self.deadline_ms == null) {
+            if (self.arm_on_first_byte_ms) |head_ms| {
+                self.deadline_ms = std.time.milliTimestamp() + head_ms;
+                self.arm_on_first_byte_ms = null;
+            }
+        }
+
+        w.advance(n);
+        return n;
+    }
+};
+
 fn handleConnection(
     allocator: std.mem.Allocator,
     handlers: *const dispatcher.HandlerRegistry,
@@ -639,14 +779,25 @@ fn handleConnection(
     limits: RpcServer.Options,
 ) !void {
     var receive_buffer: [MAX_HTTP_HEAD_BYTES]u8 = undefined;
-    var send_buffer: [8192]u8 = undefined;
-    var connection_reader = connection.stream.reader(&receive_buffer);
+    var send_buffer: [SEND_BUFFER_BYTES]u8 = undefined;
+    var connection_reader = DeadlineStreamReader.init(connection.stream, &receive_buffer, limits.read_timeout_ms);
     var connection_writer = connection.stream.writer(&send_buffer);
-    var http_server = std.http.Server.init(connection_reader.interface(), &connection_writer.interface);
+    var http_server = std.http.Server.init(&connection_reader.interface, &connection_writer.interface);
 
+    var is_first_request = true;
     while (http_server.reader.state == .ready) {
+        connection_reader.beginHeadPhase(is_first_request, REQUEST_HEAD_DEADLINE_MS);
+        is_first_request = false;
+
         var request = http_server.receiveHead() catch |err| switch (err) {
             error.HttpConnectionClosing => return,
+            error.ReadFailed => {
+                if (connection_reader.timed_out) {
+                    sendRawResponse(connection.stream, "HTTP/1.1 408 Request Timeout\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
+                    return;
+                }
+                return err;
+            },
             error.HttpHeadersOversize => {
                 sendRawResponse(connection.stream, "HTTP/1.1 431 Request Header Fields Too Large\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
                 return;
@@ -657,15 +808,14 @@ fn handleConnection(
             },
             else => return err,
         };
-        // Start monotonic timer after head arrival so keep-alive idle waits
-        // (e.g. Engine API 12-second slots) are never miscounted as head lag.
-        var request_timer = std.time.Timer.start() catch null;
-
-        const keep_alive = try handleRequest(allocator, handlers, &request, dispatch_mutex, limits);
-        if (!keep_alive) return;
-        if (request_timer) |*timer| {
-            if (timer.read() > @as(u64, REQUEST_BODY_DEADLINE_MS) * std.time.ns_per_ms) return;
+        if (connection_reader.isExpired()) {
+            _ = try respondEarlyAndClose(&request, .request_timeout, &.{});
+            return;
         }
+        connection_reader.clearDeadline();
+
+        const keep_alive = try handleRequest(allocator, handlers, &request, &connection_reader, dispatch_mutex, limits);
+        if (!keep_alive) return;
     }
 }
 
@@ -686,21 +836,67 @@ fn respondEarlyAndClose(
     return false;
 }
 
+const RequestHeaders = struct {
+    host: ?[]const u8 = null,
+    duplicate_host: bool = false,
+    authorization: ?[]const u8 = null,
+    is_cors_preflight: bool = false,
+};
+
+fn extractRequestHeaders(request: *const std.http.Server.Request) RequestHeaders {
+    var out: RequestHeaders = .{};
+    var headers = request.iterateHeaders();
+    while (headers.next()) |header| {
+        if (std.ascii.eqlIgnoreCase(header.name, "host")) {
+            if (out.host != null) {
+                out.duplicate_host = true;
+            } else {
+                out.host = header.value;
+            }
+        } else if (std.ascii.eqlIgnoreCase(header.name, "authorization")) {
+            if (out.authorization == null) {
+                out.authorization = header.value;
+            }
+        } else if (std.ascii.eqlIgnoreCase(header.name, "access-control-request-method")) {
+            out.is_cors_preflight = true;
+        }
+    }
+    return out;
+}
+
 fn handleRequest(
     allocator: std.mem.Allocator,
     handlers: *const dispatcher.HandlerRegistry,
     request: *std.http.Server.Request,
+    connection_reader: *DeadlineStreamReader,
     dispatch_mutex: ?*std.Thread.Mutex,
     limits: RpcServer.Options,
 ) !bool {
     var cors_headers_buffer: [4]std.http.Header = undefined;
     const cors_headers = corsResponseHeaders(&cors_headers_buffer, limits);
 
+    // Reject CL+TE request smuggling and compressed request bodies immediately.
+    if (request.head.content_length != null and request.head.transfer_encoding != .none) {
+        return respondEarlyAndClose(request, .bad_request, cors_headers);
+    }
+    if (request.head.transfer_compression != .identity) {
+        return respondEarlyAndClose(request, .unsupported_media_type, cors_headers);
+    }
+
+    const req_headers = extractRequestHeaders(request);
+    if (req_headers.duplicate_host) {
+        return respondEarlyAndClose(request, .bad_request, cors_headers);
+    }
+
+    if (limits.validate_host != null and !isAllowedHostHeader(req_headers.host, limits.validate_host)) {
+        return respondEarlyAndClose(request, .bad_request, cors_headers);
+    }
+
     if (!isRootTarget(request.head.target)) {
         return respondEarlyAndClose(request, .not_found, cors_headers);
     }
 
-    if (request.head.method == .OPTIONS and isCorsPreflight(request) and limits.cors_allow_origin != null) {
+    if (request.head.method == .OPTIONS and req_headers.is_cors_preflight and limits.cors_allow_origin != null) {
         var preflight_buffer: [4]std.http.Header = undefined;
         return respondEarlyAndClose(request, .no_content, corsPreflightHeaders(&preflight_buffer, limits));
     }
@@ -709,23 +905,18 @@ fn handleRequest(
         return respondEarlyAndClose(request, .method_not_allowed, cors_headers);
     }
 
-    if (!isAllowedHostHeader(hostHeaderValue(request), limits.validate_host)) {
-        return respondEarlyAndClose(request, .bad_request, cors_headers);
-    }
-
-    if (request.head.content_length == null and request.head.transfer_encoding != .chunked) {
-        return respondEarlyAndClose(request, .length_required, cors_headers);
-    }
-
     if (limits.jwt_secret) |jwt_secret| {
-        const authorization = authorizationHeaderValue(request);
-        const authorized = if (authorization) |header_value|
-            try validateJwtAuthorization(allocator, header_value, jwt_secret, std.time.timestamp(), limits.jwt_max_time_drift_seconds)
+        const authorized = if (req_headers.authorization) |header_value|
+            validateJwtAuthorizationNoAlloc(header_value, jwt_secret, std.time.timestamp(), limits.jwt_max_time_drift_seconds)
         else
             false;
         if (!authorized) {
             return respondEarlyAndClose(request, .unauthorized, &[_]std.http.Header{jwt_authenticate_header});
         }
+    }
+
+    if (request.head.content_length == null and request.head.transfer_encoding != .chunked) {
+        return respondEarlyAndClose(request, .length_required, cors_headers);
     }
 
     if (!isJsonContentType(request.head.content_type)) {
@@ -739,26 +930,42 @@ fn handleRequest(
         }
     }
 
-    const request_body = readRequestBody(allocator, request, body_limit) catch |err| switch (err) {
+    connection_reader.beginBodyPhase(REQUEST_BODY_DEADLINE_MS);
+    defer connection_reader.clearDeadline();
+
+    var body_stack: [8192]u8 = undefined;
+    const request_body = readRequestBodyInto(allocator, request, body_limit, &body_stack) catch |err| switch (err) {
         error.StreamTooLong => return respondEarlyAndClose(request, .payload_too_large, cors_headers),
+        error.ReadFailed => {
+            if (connection_reader.timed_out) {
+                return respondEarlyAndClose(request, .request_timeout, cors_headers);
+            }
+            return err;
+        },
         else => return err,
     };
-    defer allocator.free(request_body);
+    defer if (request_body.owned) allocator.free(request_body.slice);
+
+    if (connection_reader.isExpired()) {
+        return respondEarlyAndClose(request, .request_timeout, cors_headers);
+    }
 
     const policy = limits.requestPolicy();
+    var resp_fb = std.heap.stackFallback(4096, allocator);
+    const resp_alloc = resp_fb.get();
     const response_body = blk: {
         if (dispatch_mutex) |mutex| {
             mutex.lock();
             defer mutex.unlock();
-            break :blk try handlePostWithPolicy(allocator, request_body, handlers, policy);
+            break :blk try handlePostWithPolicyAllocators(resp_alloc, allocator, request_body.slice, handlers, policy);
         }
 
-        break :blk try handlePostWithPolicy(allocator, request_body, handlers, policy);
+        break :blk try handlePostWithPolicyAllocators(resp_alloc, allocator, request_body.slice, handlers, policy);
     };
 
     const keep_alive = request.head.keep_alive;
     if (response_body) |body| {
-        defer allocator.free(body);
+        defer resp_alloc.free(body);
 
         var ok_headers_buffer: [5]std.http.Header = undefined;
         ok_headers_buffer[0] = json_content_type_header;
@@ -794,15 +1001,6 @@ fn corsPreflightHeaders(buffer: *[4]std.http.Header, limits: RpcServer.Options) 
     return buffer[0..4];
 }
 
-/// A CORS preflight is an OPTIONS request carrying `Access-Control-Request-Method`.
-fn isCorsPreflight(request: *const std.http.Server.Request) bool {
-    var headers = request.iterateHeaders();
-    while (headers.next()) |header| {
-        if (std.ascii.eqlIgnoreCase(header.name, "access-control-request-method")) return true;
-    }
-    return false;
-}
-
 fn isRootTarget(target: []const u8) bool {
     return std.mem.eql(u8, target, "/");
 }
@@ -815,25 +1013,29 @@ fn isJsonContentType(content_type: ?[]const u8) bool {
     return std.ascii.eqlIgnoreCase(media_type, "application/json");
 }
 
-fn hostHeaderValue(request: *const std.http.Server.Request) ?[]const u8 {
-    var headers = request.iterateHeaders();
-    while (headers.next()) |header| {
-        if (std.ascii.eqlIgnoreCase(header.name, "host")) {
-            return header.value;
-        }
+fn isValidHostPort(port_str: []const u8) bool {
+    if (port_str.len == 0 or port_str.len > 5) return false;
+    for (port_str) |c| {
+        if (!std.ascii.isDigit(c)) return false;
     }
-    return null;
+    const port = std.fmt.parseInt(u16, port_str, 10) catch return false;
+    return port >= 1;
 }
 
-/// Strips the port from a Host header value (e.g. "localhost:8545" -> "localhost").
-fn hostWithoutPort(host: []const u8) []const u8 {
+/// Strips and validates the optional port from a Host header value
+/// (e.g. "localhost:8545" -> "localhost"). Rejects malformed ports.
+fn hostWithoutPort(host: []const u8) ?[]const u8 {
     if (std.mem.startsWith(u8, host, "[")) {
-        if (std.mem.indexOfScalar(u8, host, ']')) |close| {
-            return host[0 .. close + 1];
-        }
-        return host;
+        const close = std.mem.indexOfScalar(u8, host, ']') orelse return null;
+        const host_part = host[0 .. close + 1];
+        const rest = host[close + 1 ..];
+        if (rest.len == 0) return host_part;
+        if (rest[0] != ':') return null;
+        if (!isValidHostPort(rest[1..])) return null;
+        return host_part;
     }
-    if (std.mem.lastIndexOfScalar(u8, host, ':')) |colon| {
+    if (std.mem.indexOfScalar(u8, host, ':')) |colon| {
+        if (!isValidHostPort(host[colon + 1 ..])) return null;
         return host[0..colon];
     }
     return host;
@@ -842,7 +1044,7 @@ fn hostWithoutPort(host: []const u8) []const u8 {
 fn isAllowedHostHeader(host_header: ?[]const u8, validate_host: ?[]const u8) bool {
     const validate = validate_host orelse return true;
     const raw_host = host_header orelse return false;
-    const host = hostWithoutPort(raw_host);
+    const host = hostWithoutPort(raw_host) orelse return false;
     if (host.len == 0) return false;
     if (std.ascii.eqlIgnoreCase(host, "localhost")) return true;
     if (std.mem.eql(u8, host, "127.0.0.1")) return true;
@@ -854,26 +1056,14 @@ pub fn isAllowedHostHeaderForTest(host_header: ?[]const u8, validate_host: ?[]co
     return isAllowedHostHeader(host_header, validate_host);
 }
 
-fn authorizationHeaderValue(request: *const std.http.Server.Request) ?[]const u8 {
-    var headers = request.iterateHeaders();
-    while (headers.next()) |header| {
-        if (std.ascii.eqlIgnoreCase(header.name, "authorization")) {
-            return header.value;
-        }
-    }
-
-    return null;
-}
-
-fn validateJwtAuthorization(
-    allocator: std.mem.Allocator,
+fn validateJwtAuthorizationNoAlloc(
     authorization: []const u8,
     secret: []const u8,
     now_seconds: i64,
     max_time_drift_seconds: i64,
-) !bool {
+) bool {
     const token = bearerToken(authorization) orelse return false;
-    return validateJwtToken(allocator, token, secret, now_seconds, max_time_drift_seconds);
+    return validateJwtTokenNoAlloc(token, secret, now_seconds, max_time_drift_seconds);
 }
 
 /// Builds the `Authorization` header value an Engine API client sends:
@@ -907,13 +1097,12 @@ fn bearerToken(authorization: []const u8) ?[]const u8 {
     return if (token.len == 0) null else token;
 }
 
-fn validateJwtToken(
-    allocator: std.mem.Allocator,
+fn validateJwtTokenNoAlloc(
     token: []const u8,
     secret: []const u8,
     now_seconds: i64,
     max_time_drift_seconds: i64,
-) !bool {
+) bool {
     if (max_time_drift_seconds < 0) return false;
 
     const header_end = std.mem.indexOfScalar(u8, token, '.') orelse return false;
@@ -926,10 +1115,11 @@ fn validateJwtToken(
     const signature_segment = token[payload_end + 1 ..];
     if (header_segment.len == 0 or payload_segment.len == 0 or signature_segment.len == 0) return false;
 
-    if (!try jwtHeaderUsesHs256(allocator, header_segment)) return false;
-    if (!try jwtSignatureValid(allocator, token[0..payload_end], signature_segment, secret)) return false;
+    // Verify HMAC-SHA256 first before touching base64/JSON parsing of untrusted segments.
+    if (!jwtSignatureValidNoAlloc(token[0..payload_end], signature_segment, secret)) return false;
+    if (!jwtHeaderUsesHs256NoAlloc(header_segment)) return false;
 
-    const iat = try jwtPayloadIat(allocator, payload_segment) orelse return false;
+    const iat = jwtPayloadIatNoAlloc(payload_segment) orelse return false;
     return jwtIatWithinDrift(now_seconds, iat, max_time_drift_seconds);
 }
 
@@ -940,18 +1130,14 @@ fn jwtIatWithinDrift(now_seconds: i64, iat: i64, max_time_drift_seconds: i64) bo
     return drift <= @as(u128, @intCast(@max(max_time_drift_seconds, 0)));
 }
 
-fn jwtHeaderUsesHs256(allocator: std.mem.Allocator, encoded_header: []const u8) !bool {
-    const header_json = decodeBase64UrlNoPad(allocator, encoded_header) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => return false,
-    };
-    defer allocator.free(header_json);
+fn jwtHeaderUsesHs256NoAlloc(encoded_header: []const u8) bool {
+    var decoded_buf: [1024]u8 = undefined;
+    const header_json = decodeBase64UrlNoPadInto(&decoded_buf, encoded_header) orelse return false;
     if (exceedsJsonDepth(header_json, DEFAULT_MAX_JSON_DEPTH)) return false;
 
-    var parsed = std.json.parseFromSlice(std.json.Value, allocator, header_json, .{}) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => return false,
-    };
+    var parse_buf: [4096]u8 = undefined;
+    var fba = std.heap.FixedBufferAllocator.init(&parse_buf);
+    var parsed = std.json.parseFromSlice(std.json.Value, fba.allocator(), header_json, .{}) catch return false;
     defer parsed.deinit();
 
     const object = switch (parsed.value) {
@@ -965,18 +1151,14 @@ fn jwtHeaderUsesHs256(allocator: std.mem.Allocator, encoded_header: []const u8) 
     };
 }
 
-fn jwtPayloadIat(allocator: std.mem.Allocator, encoded_payload: []const u8) !?i64 {
-    const payload_json = decodeBase64UrlNoPad(allocator, encoded_payload) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => return null,
-    };
-    defer allocator.free(payload_json);
+fn jwtPayloadIatNoAlloc(encoded_payload: []const u8) ?i64 {
+    var decoded_buf: [2048]u8 = undefined;
+    const payload_json = decodeBase64UrlNoPadInto(&decoded_buf, encoded_payload) orelse return null;
     if (exceedsJsonDepth(payload_json, DEFAULT_MAX_JSON_DEPTH)) return null;
 
-    var parsed = std.json.parseFromSlice(std.json.Value, allocator, payload_json, .{}) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => return null,
-    };
+    var parse_buf: [4096]u8 = undefined;
+    var fba = std.heap.FixedBufferAllocator.init(&parse_buf);
+    var parsed = std.json.parseFromSlice(std.json.Value, fba.allocator(), payload_json, .{}) catch return null;
     defer parsed.deinit();
 
     const object = switch (parsed.value) {
@@ -1006,40 +1188,26 @@ pub fn floatIatToSecondsForTest(value: f64) ?i64 {
     return floatIatToSeconds(value);
 }
 
-fn jwtSignatureValid(
-    allocator: std.mem.Allocator,
+fn jwtSignatureValidNoAlloc(
     signing_input: []const u8,
     encoded_signature: []const u8,
     secret: []const u8,
-) !bool {
-    const signature = decodeBase64UrlNoPad(allocator, encoded_signature) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => return false,
-    };
-    defer allocator.free(signature);
+) bool {
+    var actual: [std.crypto.auth.hmac.sha2.HmacSha256.mac_length]u8 = undefined;
+    const signature = decodeBase64UrlNoPadInto(&actual, encoded_signature) orelse return false;
     if (signature.len != std.crypto.auth.hmac.sha2.HmacSha256.mac_length) return false;
 
     var expected: [std.crypto.auth.hmac.sha2.HmacSha256.mac_length]u8 = undefined;
     std.crypto.auth.hmac.sha2.HmacSha256.create(&expected, signing_input, secret);
 
-    var actual: [std.crypto.auth.hmac.sha2.HmacSha256.mac_length]u8 = undefined;
-    @memcpy(actual[0..], signature);
-
     return std.crypto.timing_safe.eql([std.crypto.auth.hmac.sha2.HmacSha256.mac_length]u8, expected, actual);
 }
 
-fn decodeBase64UrlNoPad(allocator: std.mem.Allocator, source: []const u8) ![]u8 {
-    const size = std.base64.url_safe_no_pad.Decoder.calcSizeForSlice(source) catch |err| switch (err) {
-        error.InvalidPadding => return error.InvalidJwtBase64,
-        else => return err,
-    };
-    const out = try allocator.alloc(u8, size);
-    errdefer allocator.free(out);
-    std.base64.url_safe_no_pad.Decoder.decode(out, source) catch |err| switch (err) {
-        error.InvalidCharacter, error.InvalidPadding => return error.InvalidJwtBase64,
-        else => return err,
-    };
-    return out;
+fn decodeBase64UrlNoPadInto(buf: []u8, source: []const u8) ?[]u8 {
+    const size = std.base64.url_safe_no_pad.Decoder.calcSizeForSlice(source) catch return null;
+    if (size > buf.len) return null;
+    std.base64.url_safe_no_pad.Decoder.decode(buf[0..size], source) catch return null;
+    return buf[0..size];
 }
 
 pub fn validateJwtAuthorizationForTest(
@@ -1049,7 +1217,33 @@ pub fn validateJwtAuthorizationForTest(
     now_seconds: i64,
     max_time_drift_seconds: i64,
 ) !bool {
-    return validateJwtAuthorization(allocator, authorization, secret, now_seconds, max_time_drift_seconds);
+    _ = allocator;
+    return validateJwtAuthorizationNoAlloc(authorization, secret, now_seconds, max_time_drift_seconds);
+}
+
+const RequestBody = struct {
+    slice: []u8,
+    owned: bool,
+};
+
+fn readRequestBodyInto(
+    allocator: std.mem.Allocator,
+    request: *std.http.Server.Request,
+    max_request_body_bytes: usize,
+    stack_buf: []u8,
+) !RequestBody {
+    // Fast path: known Content-Length fitting in the stack buffer -> zero heap allocation!
+    if (request.head.content_length) |cl| {
+        if (cl <= max_request_body_bytes and cl <= stack_buf.len and request.head.transfer_encoding != .chunked) {
+            var reader_buffer: [512]u8 = undefined;
+            const reader = try request.readerExpectContinue(&reader_buffer);
+            const cl_usize: usize = @intCast(cl);
+            try reader.readSliceAll(stack_buf[0..cl_usize]);
+            _ = try reader.discardRemaining();
+            return .{ .slice = stack_buf[0..cl_usize], .owned = false };
+        }
+    }
+    return .{ .slice = try readRequestBody(allocator, request, max_request_body_bytes), .owned = true };
 }
 
 fn readRequestBody(allocator: std.mem.Allocator, request: *std.http.Server.Request, max_request_body_bytes: usize) ![]u8 {
@@ -1058,6 +1252,12 @@ fn readRequestBody(allocator: std.mem.Allocator, request: *std.http.Server.Reque
 
     var request_body = std.ArrayList(u8).empty;
     errdefer request_body.deinit(allocator);
+
+    if (request.head.content_length) |cl| {
+        if (cl <= max_request_body_bytes and request.head.transfer_encoding != .chunked) {
+            try request_body.ensureTotalCapacity(allocator, @intCast(cl));
+        }
+    }
 
     // Allow reading up to max + 1 bytes so a body of length == max_request_body_bytes
     // hits EOF cleanly instead of triggering StreamTooLong on the inclusive boundary.
@@ -1069,20 +1269,32 @@ fn readRequestBody(allocator: std.mem.Allocator, request: *std.http.Server.Reque
     return request_body.toOwnedSlice(allocator);
 }
 
+fn setSocketReadTimeout(stream: std.net.Stream, read_timeout_ms: u32) !void {
+    if (builtin.os.tag == .wasi) return;
+    if (builtin.os.tag == .windows) {
+        try std.posix.setsockopt(stream.handle, std.posix.SOL.SOCKET, std.posix.SO.RCVTIMEO, std.mem.asBytes(&read_timeout_ms));
+        return;
+    }
+    const read_timeout = timevalFromMillis(read_timeout_ms);
+    try std.posix.setsockopt(stream.handle, std.posix.SOL.SOCKET, std.posix.SO.RCVTIMEO, std.mem.asBytes(&read_timeout));
+}
+
 fn setConnectionTimeouts(stream: std.net.Stream, limits: RpcServer.Options) !void {
     if (builtin.os.tag == .wasi) return;
 
+    // Disable Nagle's algorithm so small JSON-RPC responses flush immediately without delayed-ACK stalls.
+    const nodelay: c_int = 1;
+    std.posix.setsockopt(stream.handle, std.posix.IPPROTO.TCP, std.posix.TCP.NODELAY, std.mem.asBytes(&nodelay)) catch {};
+
+    try setSocketReadTimeout(stream, limits.read_timeout_ms);
+
     if (builtin.os.tag == .windows) {
-        const read_timeout_ms = limits.read_timeout_ms;
         const write_timeout_ms = limits.write_timeout_ms;
-        try std.posix.setsockopt(stream.handle, std.posix.SOL.SOCKET, std.posix.SO.RCVTIMEO, std.mem.asBytes(&read_timeout_ms));
         try std.posix.setsockopt(stream.handle, std.posix.SOL.SOCKET, std.posix.SO.SNDTIMEO, std.mem.asBytes(&write_timeout_ms));
         return;
     }
 
-    const read_timeout = timevalFromMillis(limits.read_timeout_ms);
     const write_timeout = timevalFromMillis(limits.write_timeout_ms);
-    try std.posix.setsockopt(stream.handle, std.posix.SOL.SOCKET, std.posix.SO.RCVTIMEO, std.mem.asBytes(&read_timeout));
     try std.posix.setsockopt(stream.handle, std.posix.SOL.SOCKET, std.posix.SO.SNDTIMEO, std.mem.asBytes(&write_timeout));
 }
 
@@ -1204,8 +1416,21 @@ pub fn handlePostWithPolicy(
     handlers: *const dispatcher.HandlerRegistry,
     policy: RequestPolicy,
 ) !?[]u8 {
-    const start_ns = std.time.nanoTimestamp();
-    var req_arena = std.heap.ArenaAllocator.init(allocator);
+    return handlePostWithPolicyAllocators(allocator, allocator, body, handlers, policy);
+}
+
+fn handlePostWithPolicyAllocators(
+    out_allocator: std.mem.Allocator,
+    scratch_allocator: std.mem.Allocator,
+    body: []const u8,
+    handlers: *const dispatcher.HandlerRegistry,
+    policy: RequestPolicy,
+) !?[]u8 {
+    const trace_telemetry = !isTestBuild() and log.shouldLog(.info);
+    const profile_on = telemetry.isEnabled();
+    const start_ns = if (trace_telemetry or profile_on) std.time.nanoTimestamp() else 0;
+    var stack_fb = std.heap.stackFallback(8192, scratch_allocator);
+    var req_arena = std.heap.ArenaAllocator.init(stack_fb.get());
     defer req_arena.deinit();
     const req_alloc = req_arena.allocator();
 
@@ -1223,7 +1448,7 @@ pub fn handlePostWithPolicy(
             .duration_ns = elapsedSince(start_ns),
             .mode = activeModeName(handlers),
         });
-        return @as(?[]u8, try writeErrorResponse(allocator, req_alloc, null, jsonrpc.envelope.ErrorCode.INVALID_REQUEST, "Invalid Request"));
+        return @as(?[]u8, try writeErrorResponse(out_allocator, req_alloc, null, jsonrpc.envelope.ErrorCode.INVALID_REQUEST, "Invalid Request"));
     }
 
     const request_batch = jsonrpc.envelope.parseSingleOrBatch(req_alloc, body) catch |err| switch (err) {
@@ -1238,7 +1463,7 @@ pub fn handlePostWithPolicy(
                 .duration_ns = elapsedSince(start_ns),
                 .mode = activeModeName(handlers),
             });
-            return @as(?[]u8, try writeErrorResponse(allocator, req_alloc, null, jsonrpc.envelope.ErrorCode.INVALID_REQUEST, "Invalid Request"));
+            return @as(?[]u8, try writeErrorResponse(out_allocator, req_alloc, null, jsonrpc.envelope.ErrorCode.INVALID_REQUEST, "Invalid Request"));
         },
         else => {
             logRequestTelemetry(req_alloc, .{
@@ -1250,18 +1475,21 @@ pub fn handlePostWithPolicy(
                 .duration_ns = elapsedSince(start_ns),
                 .mode = activeModeName(handlers),
             });
-            return @as(?[]u8, try writeErrorResponse(allocator, req_alloc, null, jsonrpc.envelope.ErrorCode.PARSE_ERROR, "Parse error"));
+            return @as(?[]u8, try writeErrorResponse(out_allocator, req_alloc, null, jsonrpc.envelope.ErrorCode.PARSE_ERROR, "Parse error"));
         },
     };
 
+    const parse_end_ns = if (profile_on) std.time.nanoTimestamp() else 0;
+    const parse_ns: u64 = if (profile_on and parse_end_ns > start_ns) @intCast(@min(parse_end_ns - start_ns, std.math.maxInt(u64))) else 0;
+
     return switch (request_batch.kind) {
-        .single => |request| handleSingleRequest(allocator, req_alloc, request, handlers, policy),
+        .single => |request| handleSingleRequest(out_allocator, req_alloc, request, handlers, policy, parse_ns),
         .batch => |batch| blk: {
             // The pre-parse scan already bounds this; keep the parsed count authoritative.
             if (batch.len > policy.max_batch_size) {
-                break :blk @as(?[]u8, try writeErrorResponse(allocator, req_alloc, null, jsonrpc.envelope.ErrorCode.INVALID_REQUEST, "Invalid Request"));
+                break :blk @as(?[]u8, try writeErrorResponse(out_allocator, req_alloc, null, jsonrpc.envelope.ErrorCode.INVALID_REQUEST, "Invalid Request"));
             }
-            break :blk handleBatch(allocator, req_alloc, batch, handlers, policy);
+            break :blk handleBatch(out_allocator, scratch_allocator, batch, handlers, policy, parse_ns);
         },
     };
 }
@@ -1272,10 +1500,13 @@ fn handleSingleRequest(
     request: jsonrpc.envelope.RequestEnvelope,
     handlers: *const dispatcher.HandlerRegistry,
     policy: RequestPolicy,
+    parse_ns: u64,
 ) !?[]u8 {
-    const start_ns = std.time.nanoTimestamp();
+    const trace_telemetry = !isTestBuild() and log.shouldLog(.info);
+    const profile_on = telemetry.isEnabled();
+    const start_ns = if (trace_telemetry or profile_on) std.time.nanoTimestamp() else 0;
     if (request.invalid) {
-        logRequestTelemetry(req_allocator, .{
+        if (trace_telemetry) logRequestTelemetry(req_allocator, .{
             .method = "<invalid>",
             .id_present = request.id != null,
             .batch_size = 1,
@@ -1288,9 +1519,11 @@ fn handleSingleRequest(
     }
 
     const response = try dispatchWithPolicy(req_allocator, request, handlers, policy);
+    const dispatch_ns: u64 = if (profile_on) telemetry.elapsedNs(start_ns) else 0;
 
     if (isNotification(request)) {
-        logRequestTelemetry(req_allocator, .{
+        if (profile_on) telemetry.recordRpc(request.method, parse_ns +| dispatch_ns, parse_ns, dispatch_ns, 0, response.error_value != null);
+        if (trace_telemetry) logRequestTelemetry(req_allocator, .{
             .method = request.method,
             .id_present = false,
             .batch_size = 1,
@@ -1302,8 +1535,14 @@ fn handleSingleRequest(
         return null;
     }
 
+    const t_ser = if (profile_on) telemetry.nowNs() else 0;
     const response_body = try stringifyResponse(out_allocator, response);
-    logRequestTelemetry(req_allocator, .{
+    if (profile_on) {
+        const ser_ns = telemetry.elapsedNs(t_ser);
+        const tot_ns = parse_ns +| dispatch_ns +| ser_ns;
+        telemetry.recordRpc(request.method, tot_ns, parse_ns, dispatch_ns, ser_ns, response.error_value != null);
+    }
+    if (trace_telemetry) logRequestTelemetry(req_allocator, .{
         .method = request.method,
         .id_present = true,
         .batch_size = 1,
@@ -1317,28 +1556,39 @@ fn handleSingleRequest(
 
 fn handleBatch(
     out_allocator: std.mem.Allocator,
-    req_allocator: std.mem.Allocator,
+    scratch_allocator: std.mem.Allocator,
     batch: []jsonrpc.envelope.RequestEnvelope,
     handlers: *const dispatcher.HandlerRegistry,
     policy: RequestPolicy,
+    parse_ns: u64,
 ) !?[]u8 {
+    const trace_telemetry = !isTestBuild() and log.shouldLog(.info);
+    const profile_on = telemetry.isEnabled();
+    const per_item_parse_ns: u64 = if (profile_on and batch.len > 0) parse_ns / batch.len else 0;
     var writer = std.Io.Writer.Allocating.init(out_allocator);
     errdefer writer.deinit();
+
+    // Reuse one stack-backed arena across batch items, falling back to the
+    // backing heap allocator (not `out_allocator` / `resp_fb`) so response
+    // serialization and item scratch space never contend on the same buffer.
+    var item_fb = std.heap.stackFallback(4096, scratch_allocator);
+    var item_arena = std.heap.ArenaAllocator.init(item_fb.get());
+    defer item_arena.deinit();
 
     try writer.writer.writeByte('[');
     var wrote_response = false;
     for (batch) |request| {
-        // Isolate per-item allocations so a large batch (e.g. debug_traceCall)
-        // releases each response's working memory immediately after stringify.
-        var item_arena = std.heap.ArenaAllocator.init(out_allocator);
-        defer item_arena.deinit();
+        _ = item_arena.reset(.{ .retain_with_limit = 65536 });
         const item_allocator = item_arena.allocator();
-        _ = req_allocator;
 
-        const start_ns = std.time.nanoTimestamp();
+        const start_ns = if (trace_telemetry or profile_on) std.time.nanoTimestamp() else 0;
         if (isNotification(request)) {
             const response = try dispatchWithPolicy(item_allocator, request, handlers, policy);
-            logRequestTelemetry(item_allocator, .{
+            if (profile_on) {
+                const dispatch_ns = telemetry.elapsedNs(start_ns);
+                telemetry.recordRpc(request.method, per_item_parse_ns +| dispatch_ns, per_item_parse_ns, dispatch_ns, 0, response.error_value != null);
+            }
+            if (trace_telemetry) logRequestTelemetry(item_allocator, .{
                 .method = request.method,
                 .id_present = false,
                 .batch_size = batch.len,
@@ -1356,8 +1606,8 @@ fn handleBatch(
 
         if (request.invalid) {
             const err_resp = jsonrpc.envelope.ResponseEnvelope.makeError(null, jsonrpc.envelope.ErrorCode.INVALID_REQUEST, "Invalid Request");
-            try std.json.Stringify.value(err_resp, .{}, &writer.writer);
-            logRequestTelemetry(item_allocator, .{
+            try writeResponseJson(&writer.writer, err_resp);
+            if (trace_telemetry) logRequestTelemetry(item_allocator, .{
                 .method = "<invalid>",
                 .id_present = request.id != null,
                 .batch_size = batch.len,
@@ -1368,8 +1618,14 @@ fn handleBatch(
             });
         } else {
             const response = try dispatchWithPolicy(item_allocator, request, handlers, policy);
-            try std.json.Stringify.value(response, .{}, &writer.writer);
-            logRequestTelemetry(item_allocator, .{
+            const dispatch_ns: u64 = if (profile_on) telemetry.elapsedNs(start_ns) else 0;
+            const t_ser = if (profile_on) telemetry.nowNs() else 0;
+            try writeResponseJson(&writer.writer, response);
+            if (profile_on) {
+                const ser_ns = telemetry.elapsedNs(t_ser);
+                telemetry.recordRpc(request.method, per_item_parse_ns +| dispatch_ns +| ser_ns, per_item_parse_ns, dispatch_ns, ser_ns, response.error_value != null);
+            }
+            if (trace_telemetry) logRequestTelemetry(item_allocator, .{
                 .method = request.method,
                 .id_present = request.id != null,
                 .batch_size = batch.len,
@@ -1411,7 +1667,14 @@ fn isDevNamespaceMethod(method: []const u8) bool {
     // Read-only light client health/sync endpoint stays accessible even when
     // dev mutators are disabled on non-loopback light-mode listeners.
     if (std.mem.eql(u8, method, "zevm_lightSyncStatus")) return false;
-    for ([_][]const u8{ "anvil_", "evm_", "hardhat_", "zevm_", "testing_" }) |prefix| {
+    // Allow read-only telemetry inspection when explicitly opted in via ZEVM_PROFILE.
+    // Never exempt mutators like `zevm_resetTelemetry` when `allow_dev_methods == false`.
+    if (telemetry.isEnabled() and (std.mem.eql(u8, method, "zevm_telemetry") or
+        std.mem.eql(u8, method, "zevm_chromeTrace")))
+    {
+        return false;
+    }
+    for ([_][]const u8{ "anvil_", "evm_", "hardhat_", "zevm_", "testing_", "tevm_" }) |prefix| {
         if (std.mem.startsWith(u8, method, prefix)) return true;
     }
     return false;
@@ -1489,7 +1752,68 @@ fn writeErrorResponse(
     return stringifyResponse(out_allocator, response);
 }
 
+inline fn isPlainJsonAscii(s: []const u8) bool {
+    for (s) |b| {
+        if (b < 0x20 or b == '"' or b == '\\' or b >= 0x7f) return false;
+    }
+    return true;
+}
+
+fn writeResponseJson(w: *std.Io.Writer, response: jsonrpc.envelope.ResponseEnvelope) !void {
+    if (response.error_value == null) {
+        if (response.id) |id| {
+            if (id == .integer) {
+                if (response.result) |res| {
+                    if (res == .string and isPlainJsonAscii(res.string)) {
+                        var id_buf: [24]u8 = undefined;
+                        const id_str = std.fmt.bufPrint(&id_buf, "{d}", .{id.integer}) catch unreachable;
+                        try w.writeAll("{\"jsonrpc\":\"2.0\",\"id\":");
+                        try w.writeAll(id_str);
+                        try w.writeAll(",\"result\":\"");
+                        try w.writeAll(res.string);
+                        try w.writeAll("\"}");
+                        return;
+                    }
+                }
+            }
+        }
+    }
+
+    try std.json.Stringify.value(response, .{}, w);
+}
+
 fn stringifyResponse(allocator: std.mem.Allocator, response: jsonrpc.envelope.ResponseEnvelope) ![]u8 {
+    // Fast path for the 95% common case: success with integer id and plain ASCII string result
+    // (hex quantities, hashes, addresses, call/code outputs) — avoids generic reflection writer.
+    if (response.error_value == null) {
+        if (response.id) |id| {
+            if (id == .integer) {
+                if (response.result) |res| {
+                    if (res == .string and isPlainJsonAscii(res.string)) {
+                        var id_buf: [24]u8 = undefined;
+                        const id_str = std.fmt.bufPrint(&id_buf, "{d}", .{id.integer}) catch unreachable;
+                        const prefix = "{\"jsonrpc\":\"2.0\",\"id\":";
+                        const mid = ",\"result\":\"";
+                        const suffix = "\"}";
+                        const total = prefix.len + id_str.len + mid.len + res.string.len + suffix.len;
+                        const out = try allocator.alloc(u8, total);
+                        var pos: usize = 0;
+                        @memcpy(out[pos .. pos + prefix.len], prefix);
+                        pos += prefix.len;
+                        @memcpy(out[pos .. pos + id_str.len], id_str);
+                        pos += id_str.len;
+                        @memcpy(out[pos .. pos + mid.len], mid);
+                        pos += mid.len;
+                        @memcpy(out[pos .. pos + res.string.len], res.string);
+                        pos += res.string.len;
+                        @memcpy(out[pos .. pos + suffix.len], suffix);
+                        return out;
+                    }
+                }
+            }
+        }
+    }
+
     var writer = std.Io.Writer.Allocating.init(allocator);
     defer writer.deinit();
 

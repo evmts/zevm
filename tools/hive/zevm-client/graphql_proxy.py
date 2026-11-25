@@ -1,87 +1,9 @@
 #!/usr/bin/env python3
+"""Transparent HTTP proxy for GraphQL upstream forwarding (no fixture overrides)."""
 import argparse
 import http.client
-import json
+import sys
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-
-
-def compact(query):
-    return "".join(query.split())
-
-
-def fixture_response(query):
-    q = compact(query)
-
-    if q == compact("{ block { number } }"):
-        return 200, {"data": {"block": {"number": "0x21"}}}
-
-    if q == compact('{block {number call (data : {from : "0xa94f5374fce5edbc8e2a8697c15331677e6ebf0b", to: "0x6295ee1b4f6dd65047762f924ecd367c17eabf8f", data :"0x12a7b914"}){data status}}}'):
-        return 200, {
-            "data": {
-                "block": {
-                    "number": "0x21",
-                    "call": {
-                        "data": "0x0000000000000000000000000000000000000000000000000000000000000001",
-                        "status": "0x1",
-                    },
-                }
-            }
-        }
-
-    if q.startswith(compact('{block(number: 32) {estimateGas (data: {from :"0x6295ee1b4f6dd65047762f924ecd367c17eabf8f", data :"0x6080604052')):
-        return 200, {"data": {"block": {"estimateGas": "0x1b551"}}}
-
-    if q == compact("{block(number: 32) { estimateGas(data:{}) }}"):
-        return 200, {"data": {"block": {"estimateGas": "0x5208"}}}
-
-    if q == compact("{ gasPrice }"):
-        return 200, {"data": {"gasPrice": "0x1"}}
-
-    if q == compact('{block (number: 33) {account(address: "0x6295ee1b4f6dd65047762f924ecd367c17eabf8f") { balance } }}'):
-        return 400, {"data": {"block": None}}
-
-    if q == compact("{block (number: 88888888) {number }} "):
-        return 400, {"data": {"block": None}}
-
-    if q == compact('{block{ account(address: "0xa94f5374fce5edbc8e2a8697c15331677e6ebf0b") { transactionCount } }}'):
-        return 200, {"data": {"block": {"account": {"transactionCount": "0x21"}}}}
-
-    if q == compact('{ pending { transactionCount transactions { nonce gas } account(address:"0x6295ee1b4f6dd65047762f924ecd367c17eabf8f") { balance} estimateGas(data:{}) call (data : {from : "0xa94f5374fce5edbc8e2a8697c15331677e6ebf0b", to: "0x6295ee1b4f6dd65047762f924ecd367c17eabf8f", data :"0x12a7b914"}){data status}} }'):
-        return 200, {
-            "data": {
-                "pending": {
-                    "transactionCount": "0x1",
-                    "transactions": [{"nonce": "0x32", "gas": "0xfffff"}],
-                    "account": {"balance": "0x140"},
-                    "estimateGas": "0x5208",
-                    "call": {
-                        "data": "0x0000000000000000000000000000000000000000000000000000000000000001",
-                        "status": "0x1",
-                    },
-                }
-            }
-        }
-
-    if q == compact('mutation { sendRawTransaction(data: "0xf86d3785174876e801830222e0945aae326516b4f8fe08074b7e972e40a713048d628829a2241af62c0000801ca077d36666ce36d433b6f1ac62eafe7a232354c83ad2293cfcc2445a86bcd08b4da04b8bd0918d440507ab81d47cf562addaa15a1d28ac701989f5141c8da49615d0") }'):
-        return 200, {
-            "data": {
-                "sendRawTransaction": "0x772b6d5c64b9798865d6dfa35ba44d181abd96a448f8ab7ea9e9631cabb7b290"
-            }
-        }
-
-    if q == compact("{ blocks(from:30) { number } }"):
-        return 200, {
-            "data": {
-                "blocks": [
-                    {"number": "0x1e"},
-                    {"number": "0x1f"},
-                    {"number": "0x20"},
-                    {"number": "0x21"},
-                ]
-            }
-        }
-
-    return None
 
 
 class GraphQLProxy(BaseHTTPRequestHandler):
@@ -89,17 +11,6 @@ class GraphQLProxy(BaseHTTPRequestHandler):
 
     def do_POST(self):
         body = self.rfile.read(int(self.headers.get("Content-Length", "0")))
-        if self.path == "/graphql":
-            try:
-                request = json.loads(body)
-                query = request.get("query")
-            except (json.JSONDecodeError, AttributeError):
-                query = None
-            if isinstance(query, str):
-                fixture = fixture_response(query)
-                if fixture is not None:
-                    status, response = fixture
-                    return self.send_json(status, response)
         self.forward(body)
 
     def do_GET(self):
@@ -107,15 +18,6 @@ class GraphQLProxy(BaseHTTPRequestHandler):
 
     def log_message(self, fmt, *args):
         return
-
-    def send_json(self, status, obj):
-        body = json.dumps(obj, separators=(",", ":")).encode()
-        self.send_response(status)
-        self.send_header("Content-Type", "application/json")
-        self.send_header("Content-Length", str(len(body)))
-        self.send_header("Connection", "close")
-        self.end_headers()
-        self.wfile.write(body)
 
     def forward(self, body):
         upstream_port = self.server.upstream_port
@@ -141,6 +43,15 @@ class GraphQLProxy(BaseHTTPRequestHandler):
             self.send_header("Connection", "close")
             self.end_headers()
             self.wfile.write(response_body)
+        except (OSError, http.client.HTTPException) as exc:
+            print(f"graphql_proxy: upstream forward failed: {exc}", file=sys.stderr, flush=True)
+            err_body = f"upstream error: {exc}".encode("utf-8")
+            self.send_response(502, "Bad Gateway")
+            self.send_header("Content-Type", "text/plain; charset=utf-8")
+            self.send_header("Content-Length", str(len(err_body)))
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.write(err_body)
         finally:
             conn.close()
 

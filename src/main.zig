@@ -28,6 +28,8 @@ pub fn main() !void {
     if (!zevm.log.initFromEnv(.info)) {
         zevm.log.warn(.startup, "invalid log level env={s} fallback=info", .{zevm.log.LEVEL_ENV_VAR});
     }
+    zevm.telemetry.initFromEnv();
+    defer zevm.telemetry.flushTraceFileIfConfigured(allocator);
 
     var load_diagnostics = zevm.config.LoadDiagnostics{};
     var app_config = zevm.config.loadWithDiagnostics(

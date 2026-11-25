@@ -128,22 +128,19 @@ pub const ALL = [_]SystemContract{
 };
 
 /// Installs every system contract into a genesis state: canonical runtime
-/// bytecode, nonce 1, no balance, empty storage. Preserves any pre-existing code.
+/// bytecode, nonce 1, empty storage. Preserves any pre-existing code or ETH balance.
 ///
 /// Call it only while building a genesis allocation the node owns. It must
 /// not run against a user-supplied genesis file or forked remote state, where
 /// the chain itself decides whether the contracts exist.
 pub fn installGenesis(sm: *state_manager.StateManager) !void {
     for (ALL) |contract| {
-        if ((try sm.getCode(contract.address)).len != 0) continue;
-        try sm.initAccount(contract.address, 0);
-        try sm.setNonce(contract.address, DEPLOYED_NONCE);
-        try sm.setCode(contract.address, contract.code);
+        try installContract(sm, contract);
     }
 }
 
 /// Installs every system contract whose activation fork is scheduled by `config`,
-/// preserving any pre-existing code.
+/// preserving any pre-existing code or ETH balance.
 pub fn installScheduled(sm: *state_manager.StateManager, config: hardfork_schedule.ChainConfig) !void {
     for (ALL) |contract| {
         const needed = switch (contract.fork) {
@@ -152,11 +149,16 @@ pub fn installScheduled(sm: *state_manager.StateManager, config: hardfork_schedu
             else => true,
         };
         if (!needed) continue;
-        if ((try sm.getCode(contract.address)).len != 0) continue;
-        try sm.initAccount(contract.address, 0);
-        try sm.setNonce(contract.address, DEPLOYED_NONCE);
-        try sm.setCode(contract.address, contract.code);
+        try installContract(sm, contract);
     }
+}
+
+fn installContract(sm: *state_manager.StateManager, contract: SystemContract) !void {
+    if ((try sm.getCode(contract.address)).len != 0) return;
+    // Use setNonce rather than initAccount(..., 0) so any pre-existing ETH
+    // balance on the system contract address is preserved.
+    try sm.setNonce(contract.address, DEPLOYED_NONCE);
+    try sm.setCode(contract.address, contract.code);
 }
 
 /// Returns the system contract deployed at `address`, if any.
@@ -174,4 +176,35 @@ fn hex(comptime text: []const u8) [text.len / 2]u8 {
         _ = std.fmt.hexToBytes(&out, text) catch @compileError("invalid system contract hex literal");
         break :blk out;
     };
+}
+
+test "installGenesis and installScheduled preserve pre-existing ETH balances" {
+    const allocator = std.testing.allocator;
+
+    {
+        var sm = try state_manager.StateManager.init(allocator, null);
+        defer sm.deinit();
+        try sm.setBalance(BEACON_ROOTS_ADDRESS, 123_456);
+        try sm.setBalance(WITHDRAWAL_REQUESTS_ADDRESS, 999);
+        try installGenesis(&sm);
+
+        try std.testing.expectEqual(@as(u256, 123_456), try sm.getBalance(BEACON_ROOTS_ADDRESS));
+        try std.testing.expectEqual(DEPLOYED_NONCE, try sm.getNonce(BEACON_ROOTS_ADDRESS));
+        try std.testing.expectEqualSlices(u8, &BEACON_ROOTS_CODE, try sm.getCode(BEACON_ROOTS_ADDRESS));
+
+        try std.testing.expectEqual(@as(u256, 999), try sm.getBalance(WITHDRAWAL_REQUESTS_ADDRESS));
+        try std.testing.expectEqual(DEPLOYED_NONCE, try sm.getNonce(WITHDRAWAL_REQUESTS_ADDRESS));
+        try std.testing.expectEqualSlices(u8, &WITHDRAWAL_REQUESTS_CODE, try sm.getCode(WITHDRAWAL_REQUESTS_ADDRESS));
+    }
+
+    {
+        var sm = try state_manager.StateManager.init(allocator, null);
+        defer sm.deinit();
+        try sm.setBalance(HISTORY_STORAGE_ADDRESS, 77_777);
+        try installScheduled(&sm, hardfork_schedule.MAINNET_CHAIN_CONFIG);
+
+        try std.testing.expectEqual(@as(u256, 77_777), try sm.getBalance(HISTORY_STORAGE_ADDRESS));
+        try std.testing.expectEqual(DEPLOYED_NONCE, try sm.getNonce(HISTORY_STORAGE_ADDRESS));
+        try std.testing.expectEqualSlices(u8, &HISTORY_STORAGE_CODE, try sm.getCode(HISTORY_STORAGE_ADDRESS));
+    }
 }

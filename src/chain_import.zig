@@ -213,8 +213,8 @@ fn decodeNextBlockWithConfig(
     if (span.kind != .list) return error.InvalidChainRlp;
 
     const block_bytes = bytes[span.start..span.end];
-    const block_fields = try childSpans(allocator, block_bytes, span.payload_start, span.payload_end);
-    defer allocator.free(block_fields);
+    var block_fields_buf: [4]RlpSpan = undefined;
+    const block_fields = try childSpansFixed(block_bytes, span.payload_start, span.payload_end, &block_fields_buf);
     if (block_fields.len != 3 and block_fields.len != 4) return error.InvalidChainRlp;
 
     const header_span = block_fields[0];
@@ -223,15 +223,18 @@ fn decodeNextBlockWithConfig(
     errdefer owned_body.deinit(allocator);
 
     const header_bytes = block_bytes[header_span.start..header_span.end];
-    var header = try decodeHeaderForImport(allocator, header_bytes);
+    const decoded_header = try decodeHeaderForImport(header_bytes);
+    var header = decoded_header.header;
     // Enforce fork block-size limits (e.g. Osaka EIP-7934 8 MiB cap) before
     // allocating decoded transactions, ommers, and withdrawals.
     if (hardfork_config) |config| {
         const hardfork = hardfork_schedule.resolveHardforkWithConfig(config, header.number, header.timestamp);
         try validateBlockRlpSize(block_bytes.len, hardfork);
     }
-    owned_body.requests_hash = try decodeHeaderRequestsHash(allocator, header_bytes);
-    owned_body.header_extra_data = try decodeHeaderExtraData(allocator, header_bytes);
+    owned_body.requests_hash = decoded_header.requests_hash;
+    if (decoded_header.extra_data.len > 0) {
+        owned_body.header_extra_data = try allocator.dupe(u8, decoded_header.extra_data);
+    }
     header.extra_data = owned_body.header_extra_data orelse &.{};
 
     owned_body.transactions = try decodeTransactions(allocator, block_bytes, block_fields[1]);
@@ -246,27 +249,48 @@ fn decodeNextBlockWithConfig(
         .withdrawals = owned_body.withdrawals,
     };
 
-    var block = try primitives.Block.from(&header, &body, allocator);
-    std.crypto.hash.sha3.Keccak256.hash(header_bytes, &block.hash, .{});
-    block.size = @intCast(block_bytes.len);
-    owned_body.block_hash = block.hash;
+    const block_hash = primitives.Hash.keccak256(header_bytes);
+    const block = primitives.Block.Block{
+        .header = header,
+        .body = body,
+        .hash = block_hash,
+        .size = @intCast(block_bytes.len),
+    };
+    owned_body.block_hash = block_hash;
     return .{
         .block = block,
         .owned_body = owned_body,
     };
 }
 
-fn decodeHeaderForImport(
-    allocator: std.mem.Allocator,
-    header_bytes: []const u8,
-) !primitives.BlockHeader.BlockHeader {
+const DecodedHeaderParts = struct {
+    header: primitives.BlockHeader.BlockHeader,
+    requests_hash: ?[32]u8,
+    extra_data: []const u8,
+};
+
+fn childSpansFixed(bytes: []const u8, start: usize, end: usize, out: []RlpSpan) ![]RlpSpan {
+    var count: usize = 0;
+    var offset = start;
+    while (offset < end) {
+        if (count >= out.len) return error.InvalidChainRlp;
+        const child = try itemSpan(bytes, offset);
+        if (child.end > end) return error.InvalidChainRlp;
+        out[count] = child;
+        count += 1;
+        offset = child.end;
+    }
+    return out[0..count];
+}
+
+fn decodeHeaderForImport(header_bytes: []const u8) !DecodedHeaderParts {
     const header_span = try itemSpan(header_bytes, 0);
     if (header_span.kind != .list or header_span.start != 0 or header_span.end != header_bytes.len) {
         return error.InvalidChainRlp;
     }
 
-    const fields = try childSpans(allocator, header_bytes, header_span.payload_start, header_span.payload_end);
-    defer allocator.free(fields);
+    var fields_buf: [21]RlpSpan = undefined;
+    const fields = try childSpansFixed(header_bytes, header_span.payload_start, header_span.payload_end, &fields_buf);
     // Each fork appends whole groups of fields: 15 (Frontier), 16 (London
     // base fee), 17 (Shanghai withdrawals root), 20 (Cancun blob gas used,
     // excess blob gas, parent beacon block root), 21 (Prague requests hash).
@@ -276,7 +300,8 @@ fn decodeHeaderForImport(
         else => return error.InvalidChainRlp,
     }
     if (fields[12].kind != .string) return error.InvalidChainRlp;
-    if (fields[12].payload_end - fields[12].payload_start > primitives.BlockHeader.MAX_EXTRA_DATA_SIZE) {
+    const extra_data = header_bytes[fields[12].payload_start..fields[12].payload_end];
+    if (extra_data.len > primitives.BlockHeader.MAX_EXTRA_DATA_SIZE) {
         return error.InvalidChainRlp;
     }
 
@@ -293,7 +318,7 @@ fn decodeHeaderForImport(
     header.gas_limit = try parseRlpU64Field(header_bytes, fields[9]);
     header.gas_used = try parseRlpU64Field(header_bytes, fields[10]);
     header.timestamp = try parseRlpU64Field(header_bytes, fields[11]);
-    header.extra_data = header_bytes[fields[12].payload_start..fields[12].payload_end];
+    header.extra_data = extra_data;
     header.mix_hash = try parseRlpHash(header_bytes, fields[13]);
     header.nonce = try parseRlpNonce(header_bytes, fields[14]);
 
@@ -302,21 +327,13 @@ fn decodeHeaderForImport(
     if (fields.len > 17) header.blob_gas_used = try parseRlpU64Field(header_bytes, fields[17]);
     if (fields.len > 18) header.excess_blob_gas = try parseRlpU64Field(header_bytes, fields[18]);
     if (fields.len > 19) header.parent_beacon_block_root = try parseRlpHash(header_bytes, fields[19]);
+    const requests_hash: ?[32]u8 = if (fields.len > 20) try parseRlpHash(header_bytes, fields[20]) else null;
 
-    return header;
-}
-
-fn decodeHeaderRequestsHash(allocator: std.mem.Allocator, header_bytes: []const u8) !?[32]u8 {
-    const header_span = try itemSpan(header_bytes, 0);
-    if (header_span.kind != .list or header_span.start != 0 or header_span.end != header_bytes.len) {
-        return error.InvalidChainRlp;
-    }
-
-    const fields = try childSpans(allocator, header_bytes, header_span.payload_start, header_span.payload_end);
-    defer allocator.free(fields);
-    if (fields.len < 15 or fields.len > 21) return error.InvalidChainRlp;
-    if (fields.len <= 20) return null;
-    return try parseRlpHash(header_bytes, fields[20]);
+    return .{
+        .header = header,
+        .requests_hash = requests_hash,
+        .extra_data = extra_data,
+    };
 }
 
 pub fn cloneBlockBody(
@@ -354,18 +371,6 @@ pub fn freeTransactions(
         allocator.free(tx.raw);
     }
     if (transactions.len > 0) allocator.free(transactions);
-}
-
-fn decodeHeaderExtraData(allocator: std.mem.Allocator, header_bytes: []const u8) !?[]u8 {
-    const header_span = try itemSpan(header_bytes, 0);
-    if (header_span.kind != .list) return error.InvalidChainRlp;
-    const fields = try childSpans(allocator, header_bytes, header_span.payload_start, header_span.payload_end);
-    defer allocator.free(fields);
-    if (fields.len < 15 or fields[12].kind != .string) return error.InvalidChainRlp;
-
-    const extra_data = header_bytes[fields[12].payload_start..fields[12].payload_end];
-    if (extra_data.len == 0) return null;
-    return try allocator.dupe(u8, extra_data);
 }
 
 fn decodeTransactions(

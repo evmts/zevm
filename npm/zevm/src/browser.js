@@ -48,10 +48,25 @@ export async function createWasmBackend({ chainId = 31337, wasm } = {}) {
   api._initialize();
 
   function alloc(length) {
+    if (!Number.isSafeInteger(length) || length <= 0) {
+      throw new RangeError("ZEVM allocation length must be a positive safe integer");
+    }
     const ptr = api.zevm_alloc(length);
     if (!ptr) throw new Error("ZEVM allocation failed");
     return ptr >>> 0;
   }
+
+  let scratchPtr = 0;
+  let scratchCap = 0;
+  function ensureScratch(minBytes) {
+    if (scratchPtr && minBytes <= scratchCap) return;
+    const nextCap = Math.max(4096, minBytes);
+    const nextPtr = alloc(nextCap);
+    if (scratchPtr) api.zevm_free(scratchPtr, scratchCap);
+    scratchPtr = nextPtr;
+    scratchCap = nextCap;
+  }
+
   const config = encoder.encode(JSON.stringify({ chain_id: chainId }) + "\0");
   const configPtr = alloc(config.length);
   let handle;
@@ -67,27 +82,37 @@ export async function createWasmBackend({ chainId = 31337, wasm } = {}) {
     rpc(json) {
       if (!handle) throw new Error("ZEVM backend is closed");
       if (typeof json !== "string") throw new TypeError("rpc expects a JSON string");
-      const input = encoder.encode(json);
       // The first two aligned u32s hold the response pointer and length.
-      const ptr = alloc(8 + input.length);
+      // UTF-8 expansion is at most 3 bytes per UTF-16 code unit.
+      const maxInputBytes = json.length * 3;
+      ensureScratch(8 + maxInputBytes);
+      let inputLen = 0;
+      if (maxInputBytes > 0) {
+        const { written } = encoder.encodeInto(
+          json,
+          new Uint8Array(api.memory.buffer, scratchPtr + 8, maxInputBytes),
+        );
+        inputLen = written;
+      }
+      const status = api.zevm_node_rpc(handle, scratchPtr + 8, inputLen, scratchPtr, scratchPtr + 4);
+      if (status !== 0) throw new Error(`ZEVM RPC failed with status ${status}`);
+      const view = memory();
+      const result = view.getUint32(scratchPtr, true);
+      if (!result) return null;
+      const length = view.getUint32(scratchPtr + 4, true);
       try {
-        new Uint8Array(api.memory.buffer, ptr + 8, input.length).set(input);
-        const status = api.zevm_node_rpc(handle, ptr + 8, input.length, ptr, ptr + 4);
-        if (status !== 0) throw new Error(`ZEVM RPC failed with status ${status}`);
-        const view = memory();
-        const result = view.getUint32(ptr, true);
-        if (!result) return null;
-        const length = view.getUint32(ptr + 4, true);
-        try {
-          return decoder.decode(new Uint8Array(api.memory.buffer, result, length));
-        } finally {
-          api.zevm_node_free_response(result, length);
-        }
+        if (length === 0) return "";
+        return decoder.decode(new Uint8Array(api.memory.buffer, result, length));
       } finally {
-        api.zevm_free(ptr, 8 + input.length);
+        api.zevm_node_free_response(result, length);
       }
     },
     close() {
+      if (api && scratchPtr) {
+        api.zevm_free(scratchPtr, scratchCap);
+        scratchPtr = 0;
+        scratchCap = 0;
+      }
       if (handle) api.zevm_node_destroy(handle);
       handle = 0;
       api = undefined;

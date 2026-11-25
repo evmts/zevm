@@ -2,6 +2,7 @@ const std = @import("std");
 const primitives = @import("primitives");
 const state_manager = @import("state-manager");
 const host_adapter = @import("host_adapter.zig");
+const telemetry = @import("telemetry.zig");
 
 test "host adapter get/set balance" {
     var sm = try state_manager.StateManager.init(std.testing.allocator, null);
@@ -269,4 +270,159 @@ test "host adapter deleteAccount clears the account and is undone by revert" {
 fn expectHostError(adapter: *const host_adapter.HostAdapter, expected: host_adapter.HostAdapter.HostError) !void {
     try std.testing.expect(adapter.getHostError() != null);
     try std.testing.expectEqual(expected, adapter.getHostError().?);
+}
+
+test "host adapter EIP-7610 accountHasStorage detects local and remote storage" {
+    var sm = try state_manager.StateManager.init(std.testing.allocator, null);
+    defer sm.deinit();
+
+    var adapter = host_adapter.HostAdapter{ .state = &sm };
+    const host = adapter.hostInterface();
+    const addr = primitives.Address{ .bytes = [_]u8{0x76} ++ [_]u8{0} ** 19 };
+
+    try std.testing.expect(!adapter.accountHasStorage(addr));
+    try std.testing.expect(!host.accountHasStorage(addr));
+
+    // Writing a non-zero slot makes accountHasStorage true.
+    try sm.setStorage(addr, 42, 0xbeef);
+    try std.testing.expect(adapter.accountHasStorage(addr));
+    try std.testing.expect(host.accountHasStorage(addr));
+
+    // Clearing the slot back to zero makes accountHasStorage false.
+    try sm.setStorage(addr, 42, 0);
+    try std.testing.expect(!adapter.accountHasStorage(addr));
+    try std.testing.expect(!host.accountHasStorage(addr));
+
+    // Re-populating and deleting clears storage again.
+    try sm.setStorage(addr, 99, 1);
+    try std.testing.expect(host.accountHasStorage(addr));
+    host.deleteAccount(addr);
+    try std.testing.expect(!host.accountHasStorage(addr));
+}
+
+test "host adapter fork deleteAccount suppresses unseen remote slots and reverts cleanly" {
+    var fork_backend = try state_manager.ForkBackend.init(std.testing.allocator, "latest", .{});
+    defer fork_backend.deinit();
+
+    const MockCtx = struct {
+        fork: *state_manager.ForkBackend,
+
+        fn resolve(context: ?*anyopaque) !void {
+            const ctx: *@This() = @ptrCast(@alignCast(context.?));
+            while (ctx.fork.nextRequest()) |req| {
+                switch (req.kind) {
+                    .account_proof => {
+                        try ctx.fork.continueRequest(
+                            req.id,
+                            "{\"nonce\":\"0x0\",\"balance\":\"0x0\",\"storageHash\":\"0x1111111111111111111111111111111111111111111111111111111111111111\"}",
+                        );
+                    },
+                    .storage_proof => {
+                        try ctx.fork.continueRequest(
+                            req.id,
+                            "{\"nonce\":\"0x0\",\"balance\":\"0x0\",\"storageHash\":\"0x1111111111111111111111111111111111111111111111111111111111111111\",\"storageProof\":[{\"key\":\"0x1\",\"value\":\"0xdead\"},{\"key\":\"0x2\",\"value\":\"0xcafe\"}]}",
+                        );
+                    },
+                    .code => {
+                        try ctx.fork.continueRequest(req.id, "\"0x\"");
+                    },
+                }
+            }
+        }
+    };
+
+    var mock = MockCtx{ .fork = &fork_backend };
+    fork_backend.sync_resolver = .{ .context = &mock, .resolve = MockCtx.resolve };
+
+    var sm = try state_manager.StateManager.init(std.testing.allocator, &fork_backend);
+    defer sm.deinit();
+
+    var adapter = host_adapter.HostAdapter{ .state = &sm };
+    const host = adapter.hostInterface();
+    const addr = primitives.Address{ .bytes = [_]u8{0x91} ++ [_]u8{0} ** 19 };
+
+    // Before deletion: remote storage_root is non-empty (EIP-7610 collision).
+    try std.testing.expect(host.accountHasStorage(addr));
+    try std.testing.expectEqual(@as(u256, 0xdead), host.getStorage(addr, 1));
+    // Slot 2 has NOT been read into local storage_cache yet.
+
+    try sm.checkpoint();
+    host.deleteAccount(addr);
+    try std.testing.expectEqual(@as(?host_adapter.HostAdapter.HostError, null), adapter.getHostError());
+
+    // Both cached slot 1 and previously unseen remote slot 2 must read as 0.
+    try std.testing.expect(!host.accountHasStorage(addr));
+    try std.testing.expectEqual(@as(u256, 0), host.getStorage(addr, 1));
+    try std.testing.expectEqual(@as(u256, 0), host.getStorage(addr, 2));
+
+    // Writing a fresh slot after deletion makes accountHasStorage true again
+    // while keeping unseen remote slots suppressed.
+    host.setStorage(addr, 3, 0x1234);
+    try std.testing.expect(host.accountHasStorage(addr));
+    try std.testing.expectEqual(@as(u256, 0x1234), host.getStorage(addr, 3));
+    try std.testing.expectEqual(@as(u256, 0), host.getStorage(addr, 2));
+
+    // Reverting restores the remote storage visibility.
+    sm.revert();
+    try std.testing.expect(host.accountHasStorage(addr));
+    try std.testing.expectEqual(@as(u256, 0xdead), host.getStorage(addr, 1));
+    try std.testing.expectEqual(@as(u256, 0xcafe), host.getStorage(addr, 2));
+}
+
+test "host adapter vtable methods record block telemetry counters" {
+    telemetry.reset();
+    telemetry.setEnabled(true);
+    defer {
+        telemetry.setEnabled(false);
+        telemetry.reset();
+    }
+
+    var sm = try state_manager.StateManager.init(std.testing.allocator, null);
+    defer sm.deinit();
+
+    var adapter = host_adapter.HostAdapter{ .state = &sm };
+    const host = adapter.hostInterface();
+    const addr = primitives.Address{ .bytes = [_]u8{0x42} ++ [_]u8{0} ** 19 };
+
+    var scope = telemetry.BlockScope.begin(.build_block, 1);
+    scope.attach();
+    defer scope.cancel();
+
+    _ = host.getBalance(addr);
+    _ = host.getNonce(addr);
+    _ = host.getCode(addr);
+    _ = host.getStorage(addr, 1);
+    host.setStorage(addr, 1, 77);
+    host.setBalance(addr, 500);
+
+    try std.testing.expectEqual(@as(u64, 2), scope.profile.host_account_reads);
+    try std.testing.expectEqual(@as(u64, 1), scope.profile.host_code_reads);
+    try std.testing.expectEqual(@as(u64, 1), scope.profile.host_sload_count);
+    try std.testing.expectEqual(@as(u64, 1), scope.profile.host_sstore_count);
+}
+
+test "host adapter setBalance does not swallow getBalance error when tracking balance changes" {
+    var fork_backend = try state_manager.ForkBackend.init(std.testing.allocator, "latest", .{});
+    defer fork_backend.deinit();
+
+    var sm = try state_manager.StateManager.init(std.testing.allocator, &fork_backend);
+    defer sm.deinit();
+
+    var changes = std.ArrayList(host_adapter.HostAdapter.BalanceChange){};
+    defer changes.deinit(std.testing.allocator);
+
+    var adapter = host_adapter.HostAdapter{
+        .state = &sm,
+        .balance_change_allocator = std.testing.allocator,
+        .balance_changes = &changes,
+    };
+    const host = adapter.hostInterface();
+    const addr = primitives.Address{ .bytes = [_]u8{0x89} ++ [_]u8{0} ** 19 };
+
+    try std.testing.expectError(error.RpcPending, adapter.setBalance(addr, 100));
+    try std.testing.expectEqual(@as(usize, 0), changes.items.len);
+
+    host.setBalance(addr, 100);
+    try expectHostError(&adapter, .rpc_pending);
+    try std.testing.expectEqual(@as(usize, 0), changes.items.len);
 }

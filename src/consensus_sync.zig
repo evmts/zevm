@@ -87,6 +87,14 @@ pub const CheckpointAgeInfo = struct {
 
 pub const ConsensusSyncEngine = struct {
     store: primitives.LightClientUpdate.LightClientStore,
+    /// Last finalized header backed by a verified finality proof or bootstrap
+    /// checkpoint. Never overwritten by a force-update that promotes an
+    /// unverified attested header for sync committee recovery.
+    verified_finalized_header: primitives.LightClientHeader.LightClientHeader = std.mem.zeroes(primitives.LightClientHeader.LightClientHeader),
+    /// True when `store.finalized_header` matches a cryptographically verified
+    /// finalized header (false while `store.finalized_header` is ahead due to
+    /// force-update sync recovery).
+    finalized_is_verified: bool = false,
     last_checkpoint: ?[32]u8,
     config: NetworkConfig,
     status: SyncStatus,
@@ -100,6 +108,8 @@ pub const ConsensusSyncEngine = struct {
     pub fn init(config: NetworkConfig) ConsensusSyncEngine {
         return .{
             .store = std.mem.zeroes(primitives.LightClientUpdate.LightClientStore),
+            .verified_finalized_header = std.mem.zeroes(primitives.LightClientHeader.LightClientHeader),
+            .finalized_is_verified = false,
             .last_checkpoint = null,
             .config = config,
             .status = .syncing,
@@ -114,33 +124,37 @@ pub const ConsensusSyncEngine = struct {
         checkpoint: [32]u8,
         startup_context: CheckpointStartupContext,
     ) anyerror!void {
-        self.setStatus(.syncing);
+        if (!self.has_verified_store) {
+            self.setStatus(.syncing);
+        }
         errdefer |err| {
             log.warn(.consensus_sync, "sync failed phase=initial error={s}", .{@errorName(err)});
-            self.setStatus(.err);
+            if (!self.has_verified_store) {
+                self.setStatus(.err);
+            }
         }
-
-        self.store = std.mem.zeroes(primitives.LightClientUpdate.LightClientStore);
-        self.last_checkpoint = null;
-        self.has_verified_store = false;
-        self.consecutive_advance_failures = 0;
-        self.last_advance_slot = null;
 
         const checkpoint_hex = std.fmt.bytesToHex(checkpoint, .lower);
         log.info(.consensus_sync, "light checkpoint resolved checkpoint=0x{s}", .{checkpoint_hex[0..]});
 
-        try self.bootstrap(allocator, checkpoint, startup_context);
+        var http_client: std.http.Client = .{ .allocator = allocator };
+        defer http_client.deinit();
+        const api = beacon_api.BeaconApi{
+            .endpoint_url = self.config.consensus_rpc,
+            .http_client = &http_client,
+        };
 
-        const updates = try self.getUpdates(allocator);
-        defer allocator.free(updates);
+        // Do not wipe an already-verified store before bootstrap succeeds.
+        try self.bootstrapWithApi(allocator, api, checkpoint, startup_context);
 
-        for (updates) |*update| {
-            const generic_update = genericFromLightClientUpdate(update);
-            try self.verifyUpdateWithTelemetry("initial_update", generic_update, allocator);
-            self.applyUpdateWithTelemetry("initial_update", generic_update);
-        }
+        self.last_checkpoint = null;
+        self.has_verified_store = false;
+        self.consecutive_advance_failures = 0;
+        self.last_advance_slot = null;
+        self.setStatus(.syncing);
 
-        const api = beacon_api.BeaconApi{ .endpoint_url = self.config.consensus_rpc };
+        try self.processUpdatesStream(allocator, api, "initial_update");
+
         try self.processLatestUpdates(allocator, api);
 
         self.forceUpdateIfTimedOut(self.expectedCurrentSlot());
@@ -158,15 +172,29 @@ pub const ConsensusSyncEngine = struct {
         checkpoint: [32]u8,
         startup_context: CheckpointStartupContext,
     ) anyerror!void {
-        const api = beacon_api.BeaconApi{ .endpoint_url = self.config.consensus_rpc };
+        var http_client: std.http.Client = .{ .allocator = allocator };
+        defer http_client.deinit();
+        const api = beacon_api.BeaconApi{
+            .endpoint_url = self.config.consensus_rpc,
+            .http_client = &http_client,
+        };
+        try self.bootstrapWithApi(allocator, api, checkpoint, startup_context);
+    }
 
+    fn bootstrapWithApi(
+        self: *ConsensusSyncEngine,
+        allocator: std.mem.Allocator,
+        api: beacon_api.BeaconApi,
+        checkpoint: [32]u8,
+        startup_context: CheckpointStartupContext,
+    ) anyerror!void {
         // Verify the bootstrap first so the checkpoint age is computed from a
         // slot bound to the checkpoint root, not from an unverified /headers
         // response.
         const bootstrap_update = try self.getBootstrapWithTelemetry(allocator, api, checkpoint);
 
         try self.verifyBootstrapWithTelemetry(
-            bootstrap_update,
+            &bootstrap_update,
             checkpoint,
             allocator,
         );
@@ -179,7 +207,9 @@ pub const ConsensusSyncEngine = struct {
         );
         try self.enforceStartupCheckpointAge(checkpoint, startup_context, age_info);
 
-        consensus_verifier.applyBootstrap(&self.store, bootstrap_update);
+        consensus_verifier.applyBootstrap(&self.store, &bootstrap_update);
+        self.verified_finalized_header = self.store.finalized_header;
+        self.finalized_is_verified = true;
     }
 
     /// Advances the verified store with the latest finality and optimistic
@@ -201,7 +231,12 @@ pub const ConsensusSyncEngine = struct {
             }
         }
 
-        const api = beacon_api.BeaconApi{ .endpoint_url = self.config.consensus_rpc };
+        var http_client: std.http.Client = .{ .allocator = allocator };
+        defer http_client.deinit();
+        const api = beacon_api.BeaconApi{
+            .endpoint_url = self.config.consensus_rpc,
+            .http_client = &http_client,
+        };
         self.forceUpdateIfTimedOut(current_slot);
 
         // Step across sync committee periods missed while the node was idle.
@@ -210,18 +245,7 @@ pub const ConsensusSyncEngine = struct {
         const store_period = primitives.consensus.calcSyncPeriod(self.store.finalized_header.beacon.slot);
         const expected_current_period = primitives.consensus.calcSyncPeriod(current_slot);
         if (expected_current_period > store_period) {
-            const updates = try self.getUpdates(allocator);
-            defer allocator.free(updates);
-
-            for (updates) |*update| {
-                const generic_update = genericFromLightClientUpdate(update);
-                const verify_res = self.verifyUpdateWithTelemetry("catch_up_update", generic_update, allocator);
-                if (verify_res) |_| {} else |verify_err| {
-                    if (verify_err == error.NotRelevant) continue;
-                    return verify_res;
-                }
-                self.applyUpdateWithTelemetry("catch_up_update", generic_update);
-            }
+            try self.processUpdatesStream(allocator, api, "catch_up_update");
         }
 
         try self.processLatestUpdates(allocator, api);
@@ -233,9 +257,11 @@ pub const ConsensusSyncEngine = struct {
 
             if (updates.len == 1) {
                 const generic_update = genericFromLightClientUpdate(&updates[0]);
-                if (self.verifyUpdateWithTelemetry("committee_update", generic_update, allocator)) |_| {
-                    self.applyUpdateWithTelemetry("committee_update", generic_update);
-                } else |_| {}
+                if (self.verifyUpdateWithTelemetry("committee_update", &generic_update, allocator)) |_| {
+                    self.applyUpdateWithTelemetry("committee_update", &generic_update);
+                } else |err| {
+                    if (err == error.OutOfMemory) return error.OutOfMemory;
+                }
             }
         }
 
@@ -244,11 +270,46 @@ pub const ConsensusSyncEngine = struct {
         self.setStatus(.synced);
     }
 
+    fn processUpdatesStream(
+        self: *ConsensusSyncEngine,
+        allocator: std.mem.Allocator,
+        api: beacon_api.BeaconApi,
+        kind: []const u8,
+    ) anyerror!void {
+        const expected_current_period = primitives.consensus.calcSyncPeriod(self.expectedCurrentSlot());
+        var cursor = primitives.consensus.calcSyncPeriod(self.store.finalized_header.beacon.slot);
+
+        while (nextUpdatesBatchSize(cursor, expected_current_period)) |batch_size| {
+            const batch_updates = try self.getUpdatesBatchWithTelemetry(allocator, api, cursor, batch_size);
+            defer allocator.free(batch_updates);
+
+            if (batch_updates.len > batch_size) return error.TooManyLightClientUpdates;
+
+            for (batch_updates) |*update| {
+                const generic_update = genericFromLightClientUpdate(update);
+                self.verifyUpdateWithTelemetry(kind, &generic_update, allocator) catch |verify_err| {
+                    if (verify_err == error.NotRelevant) continue;
+                    return verify_err;
+                };
+                self.applyUpdateWithTelemetry(kind, &generic_update);
+            }
+
+            // A short page means the beacon node has nothing newer yet.
+            if (batch_updates.len < batch_size) break;
+            cursor += batch_updates.len;
+        }
+    }
+
     pub fn getUpdates(
         self: *ConsensusSyncEngine,
         allocator: std.mem.Allocator,
     ) anyerror![]primitives.LightClientUpdate.LightClientUpdate {
-        const api = beacon_api.BeaconApi{ .endpoint_url = self.config.consensus_rpc };
+        var http_client: std.http.Client = .{ .allocator = allocator };
+        defer http_client.deinit();
+        const api = beacon_api.BeaconApi{
+            .endpoint_url = self.config.consensus_rpc,
+            .http_client = &http_client,
+        };
 
         const expected_current_period = primitives.consensus.calcSyncPeriod(self.expectedCurrentSlot());
         const start_period = primitives.consensus.calcSyncPeriod(self.store.finalized_header.beacon.slot);
@@ -427,6 +488,14 @@ pub const ConsensusSyncEngine = struct {
         return self.store.finalized_header.beacon.slot;
     }
 
+    pub fn verifiedFinalizedHeader(self: *const ConsensusSyncEngine) primitives.LightClientHeader.LightClientHeader {
+        return self.verified_finalized_header;
+    }
+
+    pub fn verifiedFinalizedSlot(self: *const ConsensusSyncEngine) u64 {
+        return self.verified_finalized_header.beacon.slot;
+    }
+
     pub fn safeSlot(self: *const ConsensusSyncEngine) u64 {
         return self.finalizedSlot();
     }
@@ -482,8 +551,8 @@ pub const ConsensusSyncEngine = struct {
     fn processLatestUpdates(self: *ConsensusSyncEngine, allocator: std.mem.Allocator, api: beacon_api.BeaconApi) !void {
         const finality = try self.getFinalityUpdateWithTelemetry(allocator, api);
         const finality_update = genericFromFinalityUpdate(&finality);
-        if (self.verifyUpdateWithTelemetry("finality_update", finality_update, allocator)) |_| {
-            self.applyUpdateWithTelemetry("finality_update", finality_update);
+        if (self.verifyUpdateWithTelemetry("finality_update", &finality_update, allocator)) |_| {
+            self.applyUpdateWithTelemetry("finality_update", &finality_update);
         } else |err| {
             // Recovery may have moved beyond the latest finality response.
             // Discard that update and continue to the optimistic endpoint.
@@ -493,9 +562,9 @@ pub const ConsensusSyncEngine = struct {
 
         const optimistic = try self.getOptimisticUpdateWithTelemetry(allocator, api);
         const update = genericFromOptimisticUpdate(&optimistic);
-        const verification = self.verifyUpdateWithTelemetry("optimistic_update", update, allocator);
+        const verification = self.verifyUpdateWithTelemetry("optimistic_update", &update, allocator);
         if (try self.shouldApplyOptimisticUpdate(update.attested_header.beacon.slot, verification)) {
-            self.applyUpdateWithTelemetry("optimistic_update", update);
+            self.applyUpdateWithTelemetry("optimistic_update", &update);
         }
     }
 
@@ -509,7 +578,7 @@ pub const ConsensusSyncEngine = struct {
 
     fn verifyBootstrapWithTelemetry(
         self: *ConsensusSyncEngine,
-        bootstrap_update: primitives.LightClientUpdate.LightClientBootstrap,
+        bootstrap_update: *const primitives.LightClientUpdate.LightClientBootstrap,
         checkpoint: [32]u8,
         allocator: std.mem.Allocator,
     ) anyerror!void {
@@ -521,7 +590,7 @@ pub const ConsensusSyncEngine = struct {
                 @errorName(err),
             });
         }
-        try consensus_verifier.verifyBootstrap(
+        try consensus_verifier.verifyBootstrapRef(
             bootstrap_update,
             checkpoint,
             self.config.fork_config,
@@ -532,11 +601,11 @@ pub const ConsensusSyncEngine = struct {
     fn verifyUpdateWithTelemetry(
         self: *ConsensusSyncEngine,
         kind: []const u8,
-        update: primitives.LightClientUpdate.GenericUpdate,
+        update: *const primitives.LightClientUpdate.GenericUpdate,
         allocator: std.mem.Allocator,
     ) anyerror!void {
         errdefer |err| {
-            const finalized_slot = if (update.finalized_header) |header| header.beacon.slot else 0;
+            const finalized_slot = if (update.finalized_header) |*header| header.beacon.slot else 0;
             log.warn(.consensus_sync, "proof verification failed kind={s} error={s} expected_current_slot={} attested_slot={} finalized_slot={} signature_slot={}", .{
                 kind,
                 @errorName(err),
@@ -556,10 +625,10 @@ pub const ConsensusSyncEngine = struct {
         {
             self.forceUpdateIfTimedOut(current_slot);
         }
-        try consensus_verifier.verifyUpdate(
+        try consensus_verifier.verifyUpdateRef(
             update,
             current_slot,
-            self.store,
+            &self.store,
             self.config.genesis_validators_root,
             self.config.fork_config,
             allocator,
@@ -567,17 +636,30 @@ pub const ConsensusSyncEngine = struct {
     }
 
     fn forceUpdateIfTimedOut(self: *ConsensusSyncEngine, current_slot: u64) void {
+        const prev_slot = self.store.finalized_header.beacon.slot;
         if (consensus_verifier.processLightClientStoreForceUpdate(&self.store, current_slot)) |checkpoint| {
             self.last_checkpoint = checkpoint;
+            self.verified_finalized_header = self.store.finalized_header;
+            self.finalized_is_verified = true;
+        } else if (self.store.finalized_header.beacon.slot > prev_slot) {
+            // Sync recovery promoted an unverified attested header; never
+            // overwrite `last_checkpoint` or `verified_finalized_header`.
+            self.finalized_is_verified = false;
         }
     }
 
     fn applyUpdateWithTelemetry(
         self: *ConsensusSyncEngine,
         kind: []const u8,
-        update: primitives.LightClientUpdate.GenericUpdate,
+        update: *const primitives.LightClientUpdate.GenericUpdate,
     ) void {
-        if (consensus_verifier.applyUpdate(&self.store, update)) |new_checkpoint| {
+        const prev_slot = self.store.finalized_header.beacon.slot;
+        const maybe_checkpoint = consensus_verifier.applyUpdate(&self.store, update);
+        if (self.store.finalized_header.beacon.slot > prev_slot) {
+            self.verified_finalized_header = self.store.finalized_header;
+            self.finalized_is_verified = true;
+        }
+        if (maybe_checkpoint) |new_checkpoint| {
             self.last_checkpoint = new_checkpoint;
             const checkpoint_hex = std.fmt.bytesToHex(new_checkpoint, .lower);
             log.info(.consensus_sync, "checkpoint advanced source={s} checkpoint=0x{s} finalized_slot={} optimistic_slot={}", .{

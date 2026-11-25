@@ -8,6 +8,7 @@
 const std = @import("std");
 const primitives = @import("primitives");
 const guillotine_mini = @import("guillotine_mini");
+const telemetry = @import("telemetry.zig");
 
 pub const BackendKind = enum { guillotine_mini, external };
 
@@ -15,6 +16,28 @@ pub const BackendKind = enum { guillotine_mini, external };
 /// guillotine-mini preserves CALLVALUE across DELEGATECALL natively, so no
 /// opcode override is installed.
 pub const GuillotineMiniEvm = guillotine_mini.Evm(.{});
+
+/// Lazily-initialized reusable `GuillotineMiniEvm` that keeps the frame stack,
+/// arenas, and compiled bytecode cache hot across transactions in a block or RPC calls.
+pub const ReusableEvm = struct {
+    evm: GuillotineMiniEvm = undefined,
+    initialized: bool = false,
+    /// Optional long-lived allocator bound to this reusable EVM. When set,
+    /// lazy initialization uses it instead of the per-call allocator so a
+    /// transient arena passed to one transaction is never pinned across calls.
+    allocator: ?std.mem.Allocator = null,
+
+    pub fn init(allocator: std.mem.Allocator) ReusableEvm {
+        return .{ .allocator = allocator };
+    }
+
+    pub fn deinit(self: *ReusableEvm) void {
+        if (self.initialized) {
+            self.evm.deinit();
+            self.initialized = false;
+        }
+    }
+};
 
 pub const ExecuteError = error{
     OutOfMemory,
@@ -47,10 +70,21 @@ pub const ExecutionRequest = struct {
     warm_addresses: []const primitives.Address = &.{},
     blob_versioned_hashes: ?[]const [32]u8 = null,
     precompile_overrides: []const guillotine_mini.PrecompileOverride = &.{},
+    /// Optional long-lived EVM instance reused across transactions to keep
+    /// arenas, frames, and compiled bytecode cache warm.
+    reusable_evm: ?*ReusableEvm = null,
+    /// When false, the caller does not inspect `ExecutionResult.output`, so
+    /// the backend may return an empty slice and avoid copying return data.
+    capture_output: bool = true,
+    /// When true and `reusable_evm` is set, the returned `output` and `logs`
+    /// borrow directly from the reusable EVM's transaction arena (valid until
+    /// the next call on that `ReusableEvm` or its `deinit`), avoiding a
+    /// redundant heap copy.
+    borrow_reusable_result: bool = false,
 };
 
 /// Backend-neutral execution outcome. `output` and `logs` are owned by the
-/// allocator passed to `execute`; release them with `deinit`.
+/// allocator passed to `execute` when `owned` is true; release them with `deinit`.
 pub const ExecutionResult = struct {
     success: bool,
     gas_left: u64,
@@ -58,6 +92,7 @@ pub const ExecutionResult = struct {
     refund_counter: u64 = 0,
     logs: []const guillotine_mini.Log = &.{},
     created_address: ?primitives.Address = null,
+    owned: bool = true,
 
     pub const Fields = struct {
         success: bool,
@@ -70,8 +105,8 @@ pub const ExecutionResult = struct {
 
     /// Deep-copies `fields.output` and `fields.logs` into `allocator`.
     pub fn initOwned(allocator: std.mem.Allocator, fields: Fields) error{OutOfMemory}!ExecutionResult {
-        const output = try allocator.dupe(u8, fields.output);
-        errdefer allocator.free(output);
+        const output: []const u8 = if (fields.output.len > 0) try allocator.dupe(u8, fields.output) else &.{};
+        errdefer if (output.len > 0) allocator.free(output);
         const logs = try cloneLogs(allocator, fields.logs);
         return .{
             .success = fields.success,
@@ -80,16 +115,19 @@ pub const ExecutionResult = struct {
             .refund_counter = fields.refund_counter,
             .logs = logs,
             .created_address = fields.created_address,
+            .owned = true,
         };
     }
 
     pub fn deinit(self: *ExecutionResult, allocator: std.mem.Allocator) void {
-        allocator.free(self.output);
-        for (self.logs) |log| {
-            allocator.free(log.topics);
-            allocator.free(log.data);
+        if (self.owned) {
+            if (self.output.len > 0) allocator.free(self.output);
+            for (self.logs) |log| {
+                if (log.topics.len > 0) allocator.free(log.topics);
+                if (log.data.len > 0) allocator.free(log.data);
+            }
+            if (self.logs.len > 0) allocator.free(self.logs);
         }
-        allocator.free(self.logs);
         self.* = undefined;
     }
 };
@@ -129,20 +167,21 @@ fn cloneLogs(
     allocator: std.mem.Allocator,
     logs: []const guillotine_mini.Log,
 ) error{OutOfMemory}![]const guillotine_mini.Log {
+    if (logs.len == 0) return &.{};
     const out = try allocator.alloc(guillotine_mini.Log, logs.len);
     var initialized: usize = 0;
     errdefer {
         for (out[0..initialized]) |log| {
-            allocator.free(log.topics);
-            allocator.free(log.data);
+            if (log.topics.len > 0) allocator.free(log.topics);
+            if (log.data.len > 0) allocator.free(log.data);
         }
         allocator.free(out);
     }
 
     for (logs, 0..) |log, i| {
-        const topics = try allocator.dupe(u256, log.topics);
-        errdefer allocator.free(topics);
-        const data = try allocator.dupe(u8, log.data);
+        const topics: []const u256 = if (log.topics.len > 0) try allocator.dupe(u256, log.topics) else &.{};
+        errdefer if (topics.len > 0) allocator.free(topics);
+        const data: []const u8 = if (log.data.len > 0) try allocator.dupe(u8, log.data) else &.{};
         out[i] = .{ .address = log.address, .topics = topics, .data = data };
         initialized += 1;
     }
@@ -159,35 +198,71 @@ fn executeGuillotineMini(
 ) ExecuteError!ExecutionResult {
     // guillotine-mini pre-warms from one access list, so `warm_addresses`
     // join it as entries without storage keys. Declared before the EVM so the
-    // merged list outlives it.
-    var merged_access_list: ?[]primitives.AccessList.AccessListEntry = null;
-    defer if (merged_access_list) |entries| allocator.free(entries);
-    if (request.warm_addresses.len > 0) {
+    // merged list outlives it. Uses a small stack buffer for the common case.
+    var warm_buf: [16]primitives.AccessList.AccessListEntry = undefined;
+    var heap_access_list: ?[]primitives.AccessList.AccessListEntry = null;
+    defer if (heap_access_list) |entries| allocator.free(entries);
+    const effective_access_list: ?primitives.AccessList.AccessList = if (request.warm_addresses.len > 0) blk: {
         const listed: primitives.AccessList.AccessList = request.access_list orelse &.{};
-        const entries = try allocator.alloc(
-            primitives.AccessList.AccessListEntry,
-            listed.len + request.warm_addresses.len,
-        );
+        const total_len = listed.len + request.warm_addresses.len;
+        const entries: []primitives.AccessList.AccessListEntry = if (total_len <= warm_buf.len)
+            warm_buf[0..total_len]
+        else heap_blk: {
+            const allocated = try allocator.alloc(primitives.AccessList.AccessListEntry, total_len);
+            heap_access_list = allocated;
+            break :heap_blk allocated;
+        };
         @memcpy(entries[0..listed.len], listed);
         for (entries[listed.len..], request.warm_addresses) |*entry, address| {
             entry.* = .{ .address = address, .storage_keys = &.{} };
         }
-        merged_access_list = entries;
-    }
+        break :blk entries;
+    } else request.access_list;
 
-    var evm: GuillotineMiniEvm = undefined;
-    evm.init(
-        allocator,
-        request.host,
-        request.hardfork,
-        request.block_context,
-        request.caller,
-        request.gas_price,
-        null,
-    ) catch |err| return initError(err);
-    defer evm.deinit();
-    evm.initTransactionState(null) catch |err| return initError(err);
-    evm.precompile_overrides = request.precompile_overrides;
+    const prof = telemetry.currentBlockProfile();
+    const t_evm_start = if (prof != null) telemetry.nowNs() else 0;
+
+    var local_evm: GuillotineMiniEvm = undefined;
+    const evm: *GuillotineMiniEvm = if (request.reusable_evm) |slot| blk: {
+        if (!slot.initialized) {
+            slot.evm.init(
+                slot.allocator orelse allocator,
+                request.host,
+                request.hardfork,
+                request.block_context,
+                request.caller,
+                request.gas_price,
+                null,
+            ) catch |err| return initError(err);
+            slot.initialized = true;
+            if (prof) |p| p.evm_instances_created += 1;
+        } else {
+            if (prof) |p| p.evm_instances_reused += 1;
+        }
+        slot.evm.reconfigureForTx(
+            request.host,
+            request.hardfork,
+            request.block_context,
+            request.caller,
+            request.gas_price,
+            request.precompile_overrides,
+        );
+        break :blk &slot.evm;
+    } else blk: {
+        if (prof) |p| p.evm_instances_created += 1;
+        local_evm.init(
+            allocator,
+            request.host,
+            request.hardfork,
+            request.block_context,
+            request.caller,
+            request.gas_price,
+            null,
+        ) catch |err| return initError(err);
+        local_evm.precompile_overrides = request.precompile_overrides;
+        break :blk &local_evm;
+    };
+    defer if (request.reusable_evm == null) local_evm.deinit();
     if (request.blob_versioned_hashes) |hashes| {
         evm.setBlobVersionedHashes(hashes);
     }
@@ -195,7 +270,7 @@ fn executeGuillotineMini(
     // guillotine-mini reads the top-level frame's code from the pending
     // bytecode: deployed code for calls, init code for creations.
     evm.setBytecode(if (request.to != null) request.code else request.input);
-    evm.setAccessList(if (merged_access_list) |entries| entries else request.access_list);
+    evm.setAccessList(effective_access_list);
 
     const call_params: GuillotineMiniEvm.CallParams = if (request.to) |to|
         .{ .call = .{
@@ -214,6 +289,7 @@ fn executeGuillotineMini(
         } };
 
     const result = evm.call(call_params);
+    if (prof) |p| p.evm_exec_ns +|= telemetry.elapsedNs(t_evm_start);
 
     // guillotine-mini reports host-side allocation failure as a failed call
     // tagged with the error name. That is a node fault, not an EVM outcome.
@@ -223,10 +299,23 @@ fn executeGuillotineMini(
         }
     }
 
+    const result_output: []const u8 = if (request.capture_output) result.output else &.{};
+    if (request.borrow_reusable_result and request.reusable_evm != null) {
+        return .{
+            .success = result.success,
+            .gas_left = result.gas_left,
+            .output = result_output,
+            .refund_counter = result.refund_counter,
+            .logs = result.logs,
+            .created_address = result.created_address,
+            .owned = false,
+        };
+    }
+
     return ExecutionResult.initOwned(allocator, .{
         .success = result.success,
         .gas_left = result.gas_left,
-        .output = result.output,
+        .output = result_output,
         .refund_counter = result.refund_counter,
         .logs = result.logs,
         .created_address = result.created_address,
@@ -307,4 +396,79 @@ test "ExecutionResult.initOwned frees partial copies on allocation failure" {
             result.deinit(allocator);
         }
     }.run, .{@as([]const guillotine_mini.Log, &logs)});
+}
+
+test "ReusableEvm.init pins its bound allocator across transient per-call arenas" {
+    const state_manager = @import("state-manager");
+    const host_adapter = @import("host_adapter.zig");
+
+    var sm = try state_manager.StateManager.init(std.testing.allocator, null);
+    defer sm.deinit();
+    var adapter = host_adapter.HostAdapter{ .state = &sm };
+
+    const caller = primitives.Address.fromU256(1);
+    const target = primitives.Address.fromU256(2);
+    // PUSH1 0x42 PUSH1 0x00 MSTORE8 PUSH1 0x01 PUSH1 0x00 RETURN
+    const bytecode = [_]u8{ 0x60, 0x42, 0x60, 0x00, 0x53, 0x60, 0x01, 0x60, 0x00, 0xf3 };
+    try sm.setCode(target, &bytecode);
+
+    var reusable = ReusableEvm.init(std.testing.allocator);
+    defer reusable.deinit();
+
+    const block_ctx = guillotine_mini.BlockContext{
+        .chain_id = 1,
+        .block_number = 1,
+        .block_timestamp = 1000,
+        .block_difficulty = 0,
+        .block_prevrandao = 0,
+        .block_coinbase = primitives.Address.fromU256(3),
+        .block_gas_limit = 30_000_000,
+        .block_base_fee = 0,
+        .blob_base_fee = 0,
+    };
+
+    // First call uses a transient arena that is destroyed before the second call.
+    {
+        var transient = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer transient.deinit();
+
+        var res1 = try default_backend.execute(transient.allocator(), .{
+            .host = adapter.hostInterface(),
+            .hardfork = .CANCUN,
+            .block_context = block_ctx,
+            .caller = caller,
+            .to = target,
+            .value = 0,
+            .input = &.{},
+            .gas = 100_000,
+            .gas_price = 0,
+            .code = &bytecode,
+            .reusable_evm = &reusable,
+            .borrow_reusable_result = true,
+        });
+        defer res1.deinit(transient.allocator());
+        try std.testing.expect(res1.success);
+        try std.testing.expect(!res1.owned);
+        try std.testing.expectEqualSlices(u8, &[_]u8{0x42}, res1.output);
+    }
+
+    // Second call runs cleanly after the first call's arena is gone.
+    var res2 = try default_backend.execute(std.testing.allocator, .{
+        .host = adapter.hostInterface(),
+        .hardfork = .CANCUN,
+        .block_context = block_ctx,
+        .caller = caller,
+        .to = target,
+        .value = 0,
+        .input = &.{},
+        .gas = 100_000,
+        .gas_price = 0,
+        .code = &bytecode,
+        .reusable_evm = &reusable,
+        .capture_output = false,
+        .borrow_reusable_result = true,
+    });
+    defer res2.deinit(std.testing.allocator);
+    try std.testing.expect(res2.success);
+    try std.testing.expectEqual(@as(usize, 0), res2.output.len);
 }

@@ -13,6 +13,11 @@
  * passes the buffer capacity in bytes, and the function writes the actual
  * number of bytes used. If the buffer is too small the function returns
  * ZEVM_ERR_BUFFER_TOO_SMALL and *out_len is set to the required size.
+ * Passing (NULL, &0) is the supported size-query form: *out_len is updated
+ * to the required size (and ZEVM_ERR_BUFFER_TOO_SMALL is returned unless
+ * zero bytes are required, e.g. empty contract code). Passing a NULL output
+ * buffer with a non-zero *out_len fails immediately with ZEVM_ERR_INVALID_ARG
+ * before any network request.
  *
  * Error strings returned by zevm_light_last_error are owned by the handle
  * and are valid only until the next call on that handle.
@@ -108,7 +113,9 @@ ZevmHandle* zevm_light_init(
  *   checkpoint             NULL to use the network default, otherwise a
  *                          pointer to ZEVM_CHECKPOINT_LEN (32) bytes holding
  *                          a trusted beacon block root, for example a value
- *                          previously read with zevm_light_get_checkpoint
+ *                          previously read with zevm_light_get_checkpoint.
+ *                          An all-zero 32-byte checkpoint is rejected and
+ *                          causes zevm_light_init_ex to return NULL.
  *   strict_checkpoint_age  nonzero to make the first zevm_light_sync_step
  *                          fail with ZEVM_ERR_INVALID_ARG when the verified
  *                          checkpoint is older than the network's maximum
@@ -172,7 +179,10 @@ int zevm_light_get_checkpoint(ZevmHandle* handle, uint8_t* out_checkpoint);
  *                 finalized header (other blocks return
  *                 ZEVM_ERR_BLOCK_UNAVAILABLE)
  *   out_hex       buffer that receives the balance as a 0x-prefixed
- *                 lowercase hex string (no leading zero padding)
+ *                 lowercase hex string (no leading zero padding). May be NULL
+ *                 only when *out_len == 0 (size query); a NULL out_hex with
+ *                 *out_len != 0 fails with ZEVM_ERR_INVALID_ARG before any
+ *                 network request.
  *   out_len       on input: capacity of out_hex in bytes (must include
  *                 room for a NUL terminator); on output: number of bytes
  *                 written, including the NUL terminator. Must not be NULL;
@@ -202,7 +212,9 @@ int zevm_light_get_transaction_count(
 /*
  * Read verified contract code.
  *
- *   out_buf  receives the raw code bytes
+ *   out_buf  receives the raw code bytes. May be NULL only when *out_len == 0
+ *            (size query); a NULL out_buf with *out_len != 0 fails with
+ *            ZEVM_ERR_INVALID_ARG before any network request.
  *   out_len  on input: capacity; on output: number of bytes written.
  *            Must not be NULL; checked before any network request.
  *
@@ -237,8 +249,8 @@ int zevm_light_status(ZevmHandle* handle);
 
 /*
  * Returns the last error message recorded on this handle, or "" if no
- * error has been recorded. The returned pointer remains valid only
- * until the next call on this handle.
+ * error has been recorded. Returns NULL if handle is NULL or invalid.
+ * The returned pointer remains valid only until the next call on this handle.
  */
 const char* zevm_light_last_error(ZevmHandle* handle);
 

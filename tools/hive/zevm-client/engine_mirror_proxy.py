@@ -5,6 +5,7 @@ import hashlib
 import hmac
 import http.client
 import json
+import sys
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -102,15 +103,37 @@ class EngineMirrorProxy(BaseHTTPRequestHandler):
         headers["Host"] = f"127.0.0.1:{self.server.primary_port}"
         headers["Content-Length"] = str(len(body))
 
-        status, reason, response_headers, response_body = forward(self.server.primary_port, body, headers)
+        try:
+            status, reason, response_headers, response_body = forward(self.server.primary_port, body, headers)
+        except (OSError, http.client.HTTPException) as exc:
+            print(f"engine_mirror_proxy: primary forward failed: {exc}", file=sys.stderr, flush=True)
+            err_body = f"primary upstream error: {exc}".encode("utf-8")
+            self.send_response(502, "Bad Gateway")
+            self.send_header("Content-Type", "text/plain; charset=utf-8")
+            self.send_header("Content-Length", str(len(err_body)))
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.write(err_body)
+            return
+
         if should_mirror_request(body, response_body):
             mirror_headers = dict(headers)
             mirror_headers["Host"] = f"127.0.0.1:{self.server.mirror_port}"
             mirror_headers["Authorization"] = f"Bearer {jwt_token(self.server.jwt_secret)}"
             try:
-                forward(self.server.mirror_port, body, mirror_headers)
-            except Exception:
-                pass
+                m_status, m_reason, _, _ = forward(self.server.mirror_port, body, mirror_headers)
+                if m_status >= 400:
+                    print(
+                        f"engine_mirror_proxy: mirror returned HTTP {m_status} {m_reason}",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+            except (OSError, http.client.HTTPException) as exc:
+                print(
+                    f"engine_mirror_proxy: mirror forward failed: {exc}",
+                    file=sys.stderr,
+                    flush=True,
+                )
 
         self.send_response(status, reason)
         for key, value in response_headers:

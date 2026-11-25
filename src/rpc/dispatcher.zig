@@ -328,6 +328,10 @@ const locally_handled_methods = std.StaticStringMap(void).initComptime(.{
     .{ "zevm_nodeInfo", {} },
     .{ "anvil_nodeInfo", {} },
     .{ "zevm_lightSyncStatus", {} },
+    .{ "zevm_telemetry", {} },
+    .{ "zevm_resetTelemetry", {} },
+    .{ "zevm_setTelemetry", {} },
+    .{ "zevm_chromeTrace", {} },
     .{ "eth_config", {} },
     .{ "tevm_drainConsoleLogs", {} },
 });

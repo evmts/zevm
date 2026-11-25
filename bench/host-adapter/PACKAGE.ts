@@ -6,6 +6,7 @@ const suite = benchSuite({
   srcs: [
     "src/console_log.zig",
     "src/host_adapter.zig",
+    "src/telemetry.zig",
   ],
 })
 

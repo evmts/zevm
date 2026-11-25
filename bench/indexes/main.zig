@@ -17,9 +17,7 @@ fn makeHash(a: u64, b: u64) [32]u8 {
 }
 
 pub fn main() !void {
-    var gpa = std.heap.GeneralPurposeAllocator(.{}){};
-    defer _ = gpa.deinit();
-    const allocator = gpa.allocator();
+    const allocator = std.heap.smp_allocator;
 
     const cfg = try harness.parseArgs(allocator, "indexes");
     var runner = harness.Runner.init(allocator, cfg);

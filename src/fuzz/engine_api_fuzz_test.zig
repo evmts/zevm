@@ -159,17 +159,33 @@ test "property: Engine API forkchoice -> getPayload -> newPayload -> forkchoice 
         const exec_payload = get_res.value.object.get("result").?.object.get("executionPayload").?;
         const built_block_hash = exec_payload.object.get("blockHash").?.string;
 
-        // 3. Tamper test on odd steps: mutating stateRoot MUST NOT be accepted as VALID!
+        // 3. Tamper test on odd steps: mutating blockHash or parentBeaconBlockRoot MUST NOT be accepted as VALID!
         if (step % 2 == 1) {
             const payload_json = try std.json.Stringify.valueAlloc(allocator, exec_payload, .{});
             defer allocator.free(payload_json);
+
             // Flip the last hex nibble of blockHash inside the serialized payload.
+            const tampered_payload_json = try allocator.dupe(u8, payload_json);
+            defer allocator.free(tampered_payload_json);
+            const block_hash_field = try std.fmt.allocPrint(allocator, "\"blockHash\":\"{s}\"", .{built_block_hash});
+            defer allocator.free(block_hash_field);
+            const hash_field_pos = std.mem.indexOf(u8, tampered_payload_json, block_hash_field) orelse return error.MissingBlockHashField;
+            const last_nibble_idx = hash_field_pos + block_hash_field.len - 2;
+            tampered_payload_json[last_nibble_idx] = if (tampered_payload_json[last_nibble_idx] == '0') '1' else '0';
+
             const tampered_req = try std.fmt.allocPrint(
                 allocator,
-                "{{\"jsonrpc\":\"2.0\",\"id\":99,\"method\":\"engine_newPayloadV3\",\"params\":[{s},[],\"{s}\"]}}",
-                .{ payload_json, beacon_hex },
+                "{{\"jsonrpc\":\"2.0\",\"id\":98,\"method\":\"engine_newPayloadV3\",\"params\":[{s},[],\"{s}\"]}}",
+                .{ tampered_payload_json, beacon_hex },
             );
             defer allocator.free(tampered_req);
+            var tampered_res = try postRpc(allocator, &handlers, tampered_req);
+            defer tampered_res.deinit();
+            if (tampered_res.value.object.get("result")) |r_val| {
+                const st = r_val.object.get("status").?.string;
+                try std.testing.expect(!std.mem.eql(u8, st, "VALID"));
+            }
+
             // Tamper the parentBeaconBlockRoot so it mismatches the built block header!
             var bad_beacon = beacon_root;
             bad_beacon[31] ^= 0xff;

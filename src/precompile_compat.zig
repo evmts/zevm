@@ -5,6 +5,7 @@ const precompiles = @import("precompiles");
 const crypto = @import("crypto");
 
 const ECRECOVER_GAS: u64 = 3000;
+const ECRECOVER_ADDRESS: primitives.Address = primitives.Address.fromU256(1);
 
 pub fn execute(
     allocator: std.mem.Allocator,
@@ -13,7 +14,7 @@ pub fn execute(
     gas_limit: u64,
     fork: guillotine_mini.Hardfork,
 ) anyerror!guillotine_mini.PrecompileOutput {
-    if (address.equals(primitives.Address.fromU256(1))) {
+    if (address.equals(ECRECOVER_ADDRESS)) {
         return executeEcrecover(allocator, input, gas_limit);
     }
 
@@ -32,20 +33,23 @@ fn executeEcrecover(
 ) anyerror!guillotine_mini.PrecompileOutput {
     if (gas_limit < ECRECOVER_GAS) return error.OutOfGas;
 
-    var input_buf: [128]u8 = [_]u8{0} ** 128;
+    var input_buf: [128]u8 = undefined;
     const copy_len = @min(input.len, input_buf.len);
     @memcpy(input_buf[0..copy_len], input[0..copy_len]);
+    if (copy_len < input_buf.len) {
+        @memset(input_buf[copy_len..], 0);
+    }
 
     const hash = input_buf[0..32];
     const v_word = std.mem.readInt(u256, input_buf[32..64], .big);
-    if (v_word != 27 and v_word != 28) return emptyEcrecoverOutput(allocator);
+    if (v_word != 27 and v_word != 28) return emptyEcrecoverOutput();
 
     const r = input_buf[64..96];
     const s = input_buf[96..128];
     // Yellow Paper Appendix E: ECRECOVER accepts any s in [1, n-1]. EIP-2's
     // low-s rule restricts transaction signatures only, never precompile 0x01.
     const pubkey = crypto.secp256k1.recoverPubkeyAllowHighS(hash, r, s, @intCast(v_word)) catch {
-        return emptyEcrecoverOutput(allocator);
+        return emptyEcrecoverOutput();
     };
 
     var hash_output: [32]u8 = undefined;
@@ -61,9 +65,9 @@ fn executeEcrecover(
     };
 }
 
-fn emptyEcrecoverOutput(allocator: std.mem.Allocator) !guillotine_mini.PrecompileOutput {
+fn emptyEcrecoverOutput() guillotine_mini.PrecompileOutput {
     return .{
-        .output = try allocator.alloc(u8, 0),
+        .output = &.{},
         .gas_used = ECRECOVER_GAS,
         .success = true,
     };

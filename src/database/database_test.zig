@@ -238,3 +238,72 @@ test "init accepts fork backend and preserves local writes" {
     const balance = try db.state.getBalance(addr);
     try std.testing.expectEqual(@as(u256, 1234), balance);
 }
+
+test "Contracts put, content-addressed dedup, overwrite, and remove" {
+    const allocator = std.testing.allocator;
+    var contracts = @import("contracts.zig").Contracts.init();
+    defer contracts.deinit(allocator);
+
+    const code_a = [_]u8{ 0x60, 0x01, 0x60, 0x00, 0xf3 };
+    const code_b = [_]u8{ 0x60, 0x02, 0x60, 0x00, 0xf3 };
+    const hash_a = primitives.Hash.keccak256(&code_a);
+
+    try std.testing.expect(contracts.get(hash_a) == null);
+
+    try contracts.put(allocator, hash_a, &code_a);
+    try std.testing.expectEqualSlices(u8, &code_a, contracts.get(hash_a).?);
+
+    // Repeating put with identical content must skip allocation cleanly.
+    var failing = std.testing.FailingAllocator.init(allocator, .{ .fail_index = 0 });
+    try contracts.put(failing.allocator(), hash_a, &code_a);
+    try std.testing.expectEqualSlices(u8, &code_a, contracts.get(hash_a).?);
+
+    // Overwriting with different bytes replaces the stored slice cleanly.
+    try contracts.put(allocator, hash_a, &code_b);
+    try std.testing.expectEqualSlices(u8, &code_b, contracts.get(hash_a).?);
+
+    // Removing deletes and frees the entry; removing a missing key is a no-op.
+    contracts.remove(allocator, hash_a);
+    try std.testing.expect(contracts.get(hash_a) == null);
+    contracts.remove(allocator, hash_a);
+}
+
+test "syncAccountToTrieForFork prunes EIP-161 empty and deleted accounts post-Spurious Dragon" {
+    const allocator = std.testing.allocator;
+    var db = try database.Database.init(allocator, null);
+    defer db.deinit(allocator);
+
+    const funded = try primitives.Address.fromHex("0x0000000000000000000000000000000000000010");
+    const ephemeral = try primitives.Address.fromHex("0x0000000000000000000000000000000000000020");
+    const storage_only = try primitives.Address.fromHex("0x0000000000000000000000000000000000000030");
+
+    try db.state.setBalance(funded, 500);
+    try db.state.setBalance(ephemeral, 100);
+    try db.syncAccountToTrieForFork(allocator, funded, .SPURIOUS_DRAGON);
+    try db.syncAccountToTrieForFork(allocator, ephemeral, .SPURIOUS_DRAGON);
+    try std.testing.expect((try db.accounts.get(allocator, ephemeral)) != null);
+
+    // Zeroing balance makes `ephemeral` EIP-161 empty -> removed from trie.
+    try db.state.setBalance(ephemeral, 0);
+    try std.testing.expect(try db.accountIsEmpty(ephemeral));
+    try db.syncAccountToTrieForFork(allocator, ephemeral, .SPURIOUS_DRAGON);
+    try std.testing.expect((try db.accounts.get(allocator, ephemeral)) == null);
+
+    // Pre-Spurious Dragon preserves empty accounts in the trie.
+    try db.syncAccountToTrieForFork(allocator, ephemeral, .HOMESTEAD);
+    try std.testing.expect((try db.accounts.get(allocator, ephemeral)) != null);
+    try db.syncAccountToTrieForFork(allocator, ephemeral, .SPURIOUS_DRAGON);
+    try std.testing.expect((try db.accounts.get(allocator, ephemeral)) == null);
+
+    // EIP-161 emptiness excludes storage: zero nonce/balance/code with storage is still empty.
+    try db.state.setStorage(storage_only, 1, 42);
+    try std.testing.expect(try db.accountIsEmpty(storage_only));
+    try db.syncAccountToTrieForFork(allocator, storage_only, .SPURIOUS_DRAGON);
+    try std.testing.expect((try db.accounts.get(allocator, storage_only)) == null);
+
+    // Bulk fork-aware sync matches single-account fork-aware sync.
+    try db.syncCachedAccountsToTrieForFork(allocator, .SPURIOUS_DRAGON);
+    try std.testing.expect((try db.accounts.get(allocator, funded)) != null);
+    try std.testing.expect((try db.accounts.get(allocator, ephemeral)) == null);
+    try std.testing.expect((try db.accounts.get(allocator, storage_only)) == null);
+}

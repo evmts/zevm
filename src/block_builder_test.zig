@@ -7,6 +7,7 @@ const system_contracts = @import("system_contracts.zig");
 const genesis = @import("genesis.zig");
 const hardfork_schedule = @import("hardfork_schedule.zig");
 const tx_processor = @import("tx_processor.zig");
+const tx_encoding = @import("transaction_encoding.zig");
 const host_adapter = @import("host_adapter.zig");
 const dev_runtime = @import("rpc/dev_runtime.zig");
 
@@ -1308,8 +1309,16 @@ test "validateBlock enforces EIP-7918 reserve price on Osaka and EIP-7892 BPO2 m
         .tx_type = .eip4844,
         .blob_gas_used = 21 * gas_per_blob,
     })};
-    const tx_raw = [_]u8{ 0x03, 0xc0 };
-    const txs = [_]primitives.BlockBody.TransactionData{.{ .raw = &tx_raw }};
+    const tx_raw = try tx_encoding.encodeLegacyTransactionEnvelope(std.testing.allocator, makeLegacyTx(.{
+        .to = primitives.Address.fromU256(0x200),
+        .value = 0,
+        .data = &.{},
+        .gas_limit = 21_000,
+        .gas_price = 1,
+        .nonce = 0,
+    }));
+    defer std.testing.allocator.free(tx_raw);
+    const txs = [_]primitives.BlockBody.TransactionData{.{ .raw = tx_raw }};
 
     var bpo2_child = childHeader(bpo2_parent);
     bpo2_child.timestamp = hardfork_schedule.MAINNET_BPO2.timestamp;
@@ -1656,6 +1665,7 @@ test "buildBlockWithOptions rejects a Prague block without the request predeploy
             .fork = .prague,
             .hardfork_config = hardfork_schedule.MAINNET_CHAIN_CONFIG,
             .withdrawals = &.{},
+            .parent_beacon_block_root = [_]u8{0xbe} ** 32,
             .parent_hash = [_]u8{0x11} ** 32,
             .require_system_contracts = true,
         };
@@ -1746,4 +1756,235 @@ test "collectBlockExecutionRequestsWithOptions honors require_system_contracts (
     });
     defer block_builder.freeExecutionRequests(allocator, cancun);
     try std.testing.expectEqual(@as(usize, 0), cancun.len);
+}
+
+test "StorageTrieCache incremental roots match secure_trie_root across observer writes, checkpoints, reverts, and deleteAccount" {
+    const allocator = std.testing.allocator;
+    var sm = try state_manager.StateManager.init(allocator, null);
+    defer sm.deinit();
+
+    var cache = block_builder.StorageTrieCache.init(allocator);
+    defer cache.deinit();
+    sm.journaled_state.storage_cache.observer = cache.observer();
+
+    var adapter = host_adapter.HostAdapter{ .state = &sm };
+    const addr = primitives.Address{ .bytes = [_]u8{0x5a} ++ [_]u8{0} ** 19 };
+
+    // Populate 24 slots (>= 16 incremental threshold) and verify initial root matches full rebuild.
+    var slot: u256 = 1;
+    while (slot <= 24) : (slot += 1) {
+        try sm.setStorage(addr, slot, slot * 100 + 7);
+    }
+    const slots_map = sm.journaled_state.storage_cache.cache.getPtr(addr).?;
+    const root_initial = try cache.computeRoot(addr, slots_map);
+    const expected_initial = try block_builder.computeStorageRoot(allocator, &sm, addr);
+    try std.testing.expectEqualSlices(u8, &expected_initial, &root_initial);
+
+    // Observer-driven incremental update + zero deletion.
+    try sm.setStorage(addr, 3, 0xdeadbeef);
+    try sm.setStorage(addr, 5, 0);
+    try sm.setStorage(addr, 25, 0xcafe);
+    const root_updated = try cache.computeRoot(addr, slots_map);
+    const expected_updated = try block_builder.computeStorageRoot(allocator, &sm, addr);
+    try std.testing.expectEqualSlices(u8, &expected_updated, &root_updated);
+    try std.testing.expect(!std.mem.eql(u8, &root_initial, &root_updated));
+
+    // Checkpoint, mutate, compute incremental root, then revert and verify exact match.
+    try sm.checkpoint();
+    try sm.setStorage(addr, 7, 0x9999);
+    try sm.setStorage(addr, 1, 0);
+    const root_in_cp = try cache.computeRoot(addr, slots_map);
+    const expected_in_cp = try block_builder.computeStorageRoot(allocator, &sm, addr);
+    try std.testing.expectEqualSlices(u8, &expected_in_cp, &root_in_cp);
+    sm.revert();
+
+    const root_after_revert = try cache.computeRoot(addr, sm.journaled_state.storage_cache.cache.getPtr(addr).?);
+    try std.testing.expectEqualSlices(u8, &expected_updated, &root_after_revert);
+
+    // deleteAccount inside checkpoint, verify empty root, then revert and verify restored root.
+    try sm.checkpoint();
+    try adapter.deleteAccount(addr);
+    try std.testing.expectEqualSlices(u8, &primitives.State.EMPTY_TRIE_ROOT, &(try block_builder.computeStorageRoot(allocator, &sm, addr)));
+    sm.revert();
+
+    const root_after_delete_revert = try cache.computeRoot(addr, sm.journaled_state.storage_cache.cache.getPtr(addr).?);
+    try std.testing.expectEqualSlices(u8, &expected_updated, &root_after_delete_revert);
+
+    // Explicit invalidateAll forces full rebuild matching computeStorageRoot.
+    cache.invalidateAll();
+    const root_rebuilt = try cache.computeRoot(addr, sm.journaled_state.storage_cache.cache.getPtr(addr).?);
+    try std.testing.expectEqualSlices(u8, &expected_updated, &root_rebuilt);
+}
+
+test "buildBlockWithOptions uses options.fork for EVM execution when hardfork_config is null" {
+    const allocator = std.testing.allocator;
+    var sm = try state_manager.StateManager.init(allocator, null);
+    defer sm.deinit();
+    var adapter = host_adapter.HostAdapter{ .state = &sm };
+
+    const sender = primitives.Address{ .bytes = [_]u8{0x01} ++ [_]u8{0} ** 19 };
+    const contract = primitives.Address{ .bytes = [_]u8{0x02} ++ [_]u8{0} ** 19 };
+    try sm.setBalance(sender, 1_000_000_000);
+
+    // Cancun-only transient storage (TSTORE/TLOAD) written to persistent slot 0:
+    // PUSH1 0x2a, PUSH1 0x00, TSTORE (0x5d), PUSH1 0x00, TLOAD (0x5c), PUSH1 0x00, SSTORE (0x55), STOP
+    const cancun_code = [_]u8{ 0x60, 0x2a, 0x60, 0x00, 0x5d, 0x60, 0x00, 0x5c, 0x60, 0x00, 0x55, 0x00 };
+    try sm.setCode(contract, &cancun_code);
+
+    const txs = [_]tx_processor.ExecutionTx{.{
+        .caller = sender,
+        .tx = makeLegacyTx(.{
+            .to = contract,
+            .value = 0,
+            .data = &.{},
+            .gas_limit = 100_000,
+            .gas_price = 1,
+            .nonce = 0,
+        }),
+    }};
+
+    // block_number = 1, block_timestamp = 1000 would resolve to FRONTIER under mainnet schedule,
+    // so this only succeeds if options.fork = .cancun is propagated as execution_fork.
+    const withdrawals = [_]primitives.BlockBody.Withdrawal{};
+    var result = try block_builder.buildBlockWithOptions(
+        allocator,
+        &sm,
+        adapter.hostInterface(),
+        &txs,
+        blockContextWithGasLimit(30_000_000),
+        .{
+            .fork = .cancun,
+            .hardfork_config = null,
+            .withdrawals = &withdrawals,
+        },
+    );
+    defer result.deinit(allocator);
+
+    try std.testing.expectEqual(@as(usize, 1), result.receipts.len);
+    try std.testing.expect(result.receipts[0].status.?.success);
+    try std.testing.expectEqual(@as(u256, 0x2a), try sm.getStorage(contract, 0));
+}
+
+test "buildBlockWithOptions enforces RequestsBeforePrague and strict MissingParentBeaconBlockRoot" {
+    const allocator = std.testing.allocator;
+    var sm = try state_manager.StateManager.init(allocator, null);
+    defer sm.deinit();
+    var adapter = host_adapter.HostAdapter{ .state = &sm };
+    const withdrawals = [_]primitives.BlockBody.Withdrawal{};
+
+    try std.testing.expectError(
+        error.RequestsBeforePrague,
+        block_builder.buildBlockWithOptions(allocator, &sm, adapter.hostInterface(), &.{}, blockContextWithGasLimit(30_000_000), .{
+            .fork = .cancun,
+            .withdrawals = &withdrawals,
+            .requests = .{ .deposits = &.{0x01} },
+        }),
+    );
+
+    try std.testing.expectError(
+        error.MissingParentBeaconBlockRoot,
+        block_builder.buildBlockWithOptions(allocator, &sm, adapter.hostInterface(), &.{}, blockContextWithGasLimit(30_000_000), .{
+            .fork = .cancun,
+            .withdrawals = &withdrawals,
+            .require_system_contracts = true,
+        }),
+    );
+}
+
+test "validateBlock enforces EIP-7825 on envelope-only Osaka blocks and honors precomputed receipts commitments" {
+    const allocator = std.testing.allocator;
+    const oversized_raw = try tx_encoding.encodeLegacyTransactionEnvelope(allocator, makeLegacyTx(.{
+        .to = primitives.Address.fromU256(0x200),
+        .value = 0,
+        .data = &.{},
+        .gas_limit = tx_processor.MAX_TRANSACTION_GAS_LIMIT + 1,
+        .gas_price = 1,
+        .nonce = 0,
+    }));
+    defer allocator.free(oversized_raw);
+    const ok_raw = try tx_encoding.encodeLegacyTransactionEnvelope(allocator, makeLegacyTx(.{
+        .to = primitives.Address.fromU256(0x200),
+        .value = 0,
+        .data = &.{},
+        .gas_limit = tx_processor.MAX_TRANSACTION_GAS_LIMIT,
+        .gas_price = 1,
+        .nonce = 0,
+    }));
+    defer allocator.free(ok_raw);
+
+    const receipts = [_]primitives.Receipt.Receipt{makeReceipt(.{
+        .logs_bloom = [_]u8{0} ** 256,
+        .tx_type = .legacy,
+        .blob_gas_used = 0,
+    })};
+    const withdrawals = [_]primitives.BlockBody.Withdrawal{};
+
+    var parent = parentHeader();
+    parent.withdrawals_root = primitives.BlockHeader.EMPTY_WITHDRAWALS_ROOT;
+    parent.blob_gas_used = 0;
+    parent.excess_blob_gas = 0;
+    parent.parent_beacon_block_root = primitives.Hash.ZERO;
+
+    var header = childHeader(parent);
+    const receipts_root = try block_builder.computeReceiptsRoot(allocator, &receipts);
+    const logs_bloom = block_builder.aggregateLogsBloom(&receipts);
+    header.receipts_root = receipts_root;
+    header.logs_bloom = logs_bloom;
+    header.gas_used = 21_000;
+    header.withdrawals_root = try block_builder.computeWithdrawalsRoot(allocator, &withdrawals);
+    header.blob_gas_used = 0;
+    header.excess_blob_gas = 0;
+    header.parent_beacon_block_root = primitives.Hash.ZERO;
+
+    const oversized_envs = [_]primitives.BlockBody.TransactionData{.{ .raw = oversized_raw }};
+    header.transactions_root = try block_builder.computeRawTransactionsRoot(allocator, &oversized_envs);
+    try std.testing.expectError(error.TransactionGasLimitExceeded, block_builder.validateBlock(allocator, .{
+        .header = &header,
+        .parent_header = &parent,
+        .fork = .osaka,
+        .transaction_envelopes = &oversized_envs,
+        .receipts = &receipts,
+        .withdrawals = &withdrawals,
+        .requests_hash = [_]u8{0x5a} ** 32,
+    }));
+
+    const ok_envs = [_]primitives.BlockBody.TransactionData{.{ .raw = ok_raw }};
+    header.transactions_root = try block_builder.computeRawTransactionsRoot(allocator, &ok_envs);
+    const commitments = try block_builder.validateBlock(allocator, .{
+        .header = &header,
+        .parent_header = &parent,
+        .fork = .osaka,
+        .transaction_envelopes = &ok_envs,
+        .receipts = &receipts,
+        .withdrawals = &withdrawals,
+        .requests_hash = [_]u8{0x5a} ** 32,
+        .precomputed_receipts_root = receipts_root,
+        .precomputed_logs_bloom = logs_bloom,
+    });
+    try std.testing.expectEqualSlices(u8, &receipts_root, &commitments.receipts_root);
+    try std.testing.expectEqualSlices(u8, &logs_bloom, &commitments.logs_bloom);
+}
+
+test "EIP-161 collectEmptyAccounts and pruneEmptyAccounts treat storage-only accounts as empty" {
+    const allocator = std.testing.allocator;
+    var sm = try state_manager.StateManager.init(allocator, null);
+    defer sm.deinit();
+
+    const untouched_storage_only = primitives.Address{ .bytes = [_]u8{0xF1} ++ [_]u8{0} ** 19 };
+    const touched_storage_only = primitives.Address{ .bytes = [_]u8{0xF2} ++ [_]u8{0} ** 19 };
+    try sm.setStorage(untouched_storage_only, 1, 42);
+    try sm.setStorage(touched_storage_only, 1, 99);
+
+    var preserved = try block_builder.collectEmptyAccounts(allocator, &sm);
+    defer preserved.deinit();
+    try std.testing.expect(preserved.contains(untouched_storage_only));
+    try std.testing.expect(preserved.contains(touched_storage_only));
+
+    var touched = std.AutoHashMap(primitives.Address, void).init(allocator);
+    defer touched.deinit();
+    try touched.put(touched_storage_only, {});
+
+    try block_builder.pruneEmptyAccounts(allocator, &sm, &preserved, &touched);
+    try std.testing.expectEqual(@as(u256, 42), try sm.getStorage(untouched_storage_only, 1));
+    try std.testing.expectEqual(@as(u256, 0), try sm.getStorage(touched_storage_only, 1));
 }

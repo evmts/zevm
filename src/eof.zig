@@ -175,6 +175,8 @@ fn validate(
     if (code.len > max_container_size) return error.ContainerTooLarge;
     var pending: std.ArrayList(Pending) = .empty;
     defer pending.deinit(allocator);
+    var layout_buf: std.ArrayList(Instruction) = .empty;
+    defer layout_buf.deinit(allocator);
     try pending.append(allocator, .{ .bytes = code, .kind = kind });
     // Nesting is bounded by the byte length, not by the host call stack.
     while (pending.pop()) |item| {
@@ -188,7 +190,7 @@ fn validate(
         work.appendAssumeCapacity(0);
         var visited: usize = 0;
         while (work.pop()) |index| {
-            try validateSection(allocator, container, index, item.kind, opcode_5b, &work);
+            try validateSection(allocator, &layout_buf, container, index, item.kind, opcode_5b, &work);
             visited += 1;
         }
         if (visited != container.sections.len) return error.UnreachableSection;
@@ -203,49 +205,159 @@ fn validate(
     }
 }
 
-fn instructionSize(code: []const u8) ValidationError!u16 {
-    const size: u16 = switch (code[0]) {
-        0x60...0x7f => @as(u16, code[0]) - 0x5f + 1,
-        rjump, rjumpi, callf, jumpf, dataloadn => 3,
-        rjumpv => if (code.len < 2) return error.TruncatedImmediate else 2 + 2 * (@as(u16, code[1]) + 1),
-        dupn, swapn, exchange, eofcreate, returncontract => 2,
-        else => 1,
-    };
+const OpcodeKind = enum(u3) {
+    undefined_op,
+    normal,
+    legacy_jumpdest,
+    rjumpv,
+    dupn,
+    swapn,
+    exchange,
+    control_call,
+};
+
+const OpcodeMeta = struct {
+    size: u8 = 1,
+    inputs: u8 = 0,
+    outputs: u8 = 0,
+    kind: OpcodeKind = .undefined_op,
+    terminates: bool = false,
+};
+
+const OPCODE_TABLE: [256]OpcodeMeta = blk: {
+    @setEvalBranchQuota(10_000);
+    var table = [_]OpcodeMeta{.{}} ** 256;
+
+    // Fixed immediate sizes (matching original instructionSize for all 256 byte values).
+    for (0x60..0x80) |op| {
+        table[op].size = @intCast(op - 0x5f + 1);
+    }
+    for ([_]u8{ rjump, rjumpi, callf, jumpf, dataloadn }) |op| table[op].size = 3;
+    for ([_]u8{ dupn, swapn, exchange, eofcreate, returncontract }) |op| table[op].size = 2;
+    table[rjumpv].size = 0; // Variable length: 2 + 2 * (code[1] + 1)
+
+    // Stack effects & opcode kinds.
+    for ([_]u8{ 0x00, rjump, 0xfe }) |op| {
+        table[op].kind = .normal;
+        table[op].inputs = 0;
+        table[op].outputs = 0;
+    }
+    for ([_]u8{
+        0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x0a, 0x0b,
+        0x10, 0x11, 0x12, 0x13, 0x14, 0x16, 0x17, 0x18, 0x1a,
+        0x1b, 0x1c, 0x1d, 0x20,
+    }) |op| {
+        table[op].kind = .normal;
+        table[op].inputs = 2;
+        table[op].outputs = 1;
+    }
+    for ([_]u8{ 0x08, 0x09, 0xf9, 0xfb }) |op| {
+        table[op].kind = .normal;
+        table[op].inputs = 3;
+        table[op].outputs = 1;
+    }
+    for ([_]u8{ 0x15, 0x19, 0x31, 0x35, 0x40, 0x49, 0x51, 0x54, 0x5c, 0xd0, 0xf7 }) |op| {
+        table[op].kind = .normal;
+        table[op].inputs = 1;
+        table[op].outputs = 1;
+    }
+    for ([_]u8{
+        0x30, 0x32, 0x33, 0x34, 0x36, 0x3a, 0x3d,
+        0x41, 0x42, 0x43, 0x44, 0x45, 0x46, 0x47, 0x48, 0x4a,
+        0x59, 0x5f, dataloadn, 0xd2,
+    }) |op| {
+        table[op].kind = .normal;
+        table[op].inputs = 0;
+        table[op].outputs = 1;
+    }
+    for (0x60..0x80) |op| {
+        table[op].kind = .normal;
+        table[op].inputs = 0;
+        table[op].outputs = 1;
+    }
+    for ([_]u8{ 0x37, 0x3e, 0x5e, 0xd3 }) |op| {
+        table[op].kind = .normal;
+        table[op].inputs = 3;
+        table[op].outputs = 0;
+    }
+    for ([_]u8{ 0x50, rjumpi }) |op| {
+        table[op].kind = .normal;
+        table[op].inputs = 1;
+        table[op].outputs = 0;
+    }
+    table[rjumpv].kind = .rjumpv;
+    table[rjumpv].inputs = 1;
+    table[rjumpv].outputs = 0;
+
+    for ([_]u8{ 0x52, 0x53, 0x55, 0x5d, 0xf3, 0xfd, returncontract }) |op| {
+        table[op].kind = .normal;
+        table[op].inputs = 2;
+        table[op].outputs = 0;
+    }
+    for (0x80..0x90) |op| {
+        table[op].kind = .normal;
+        table[op].inputs = @intCast(op - 0x7f);
+        table[op].outputs = @intCast(op - 0x7f + 1);
+    }
+    for (0x90..0xa0) |op| {
+        table[op].kind = .normal;
+        table[op].inputs = @intCast(op - 0x90 + 2);
+        table[op].outputs = @intCast(op - 0x90 + 2);
+    }
+    for (0xa0..0xa5) |op| {
+        table[op].kind = .normal;
+        table[op].inputs = @intCast(op - 0xa0 + 2);
+        table[op].outputs = 0;
+    }
+    for ([_]u8{ eofcreate, 0xf8 }) |op| {
+        table[op].kind = .normal;
+        table[op].inputs = 4;
+        table[op].outputs = 1;
+    }
+    table[dupn].kind = .dupn;
+    table[swapn].kind = .swapn;
+    table[exchange].kind = .exchange;
+    table[0x5b].kind = .legacy_jumpdest;
+    for ([_]u8{ callf, retf, jumpf }) |op| table[op].kind = .control_call;
+
+    // Non-fallthrough terminators.
+    for ([_]u8{ 0x00, 0xf3, 0xfd, 0xfe, retf, jumpf, returncontract, rjump }) |op| {
+        table[op].terminates = true;
+    }
+
+    break :blk table;
+};
+
+inline fn instructionSize(code: []const u8) ValidationError!u10 {
+    const meta = OPCODE_TABLE[code[0]];
+    const size: u10 = if (meta.kind == .rjumpv) blk: {
+        if (code.len < 2) return error.TruncatedImmediate;
+        break :blk 2 + 2 * (@as(u10, code[1]) + 1);
+    } else meta.size;
     if (size > code.len) return error.TruncatedImmediate;
     return size;
 }
 
 const Effect = struct { inputs: u16, outputs: u16 };
 
-fn effect(inputs: u16, outputs: u16) Effect {
+inline fn effect(inputs: u16, outputs: u16) Effect {
     return .{ .inputs = inputs, .outputs = outputs };
 }
 
 // For DUP/SWAP/EXCHANGE the counts include the entire required stack prefix,
 // so the same underflow check covers indexed access and ordinary pops.
-fn stackEffect(op: u8, imm: []const u8, opcode_5b: Opcode5b) ValidationError!Effect {
-    return switch (op) {
-        0x00, rjump, 0xfe => effect(0, 0),
-        0x01...0x07, 0x0a...0x0b, 0x10...0x14, 0x16...0x18, 0x1a...0x1d, 0x20 => effect(2, 1),
-        0x08...0x09 => effect(3, 1),
-        0x15, 0x19, 0x31, 0x35, 0x40, 0x49, 0x51, 0x54, 0x5c, 0xd0, 0xf7 => effect(1, 1),
-        0x30, 0x32...0x34, 0x36, 0x3a, 0x3d, 0x41...0x48, 0x4a, 0x59, 0x5f...0x7f, dataloadn, 0xd2 => effect(0, 1),
-        0x37, 0x3e, 0x5e, 0xd3 => effect(3, 0),
-        0x50, rjumpi, rjumpv => effect(1, 0),
-        0x52, 0x53, 0x55, 0x5d, 0xf3, 0xfd, returncontract => effect(2, 0),
-        0x80...0x8f => effect(op - 0x7f, op - 0x7f + 1),
-        0x90...0x9f => effect(op - 0x90 + 2, op - 0x90 + 2),
-        0xa0...0xa4 => effect(op - 0xa0 + 2, 0),
-        dupn => effect(@as(u16, imm[0]) + 1, @as(u16, imm[0]) + 2),
-        swapn => effect(@as(u16, imm[0]) + 2, @as(u16, imm[0]) + 2),
-        exchange => ex: {
-            const required = (imm[0] >> 4) + (imm[0] & 15) + 3;
-            break :ex effect(required, required);
+inline fn stackEffect(op: u8, imm: []const u8, opcode_5b: Opcode5b) ValidationError!Effect {
+    const meta = OPCODE_TABLE[op];
+    return switch (meta.kind) {
+        .normal, .rjumpv => effect(meta.inputs, meta.outputs),
+        .dupn => effect(@as(u16, imm[0]) + 1, @as(u16, imm[0]) + 2),
+        .swapn => effect(@as(u16, imm[0]) + 2, @as(u16, imm[0]) + 2),
+        .exchange => blk: {
+            const required: u16 = @as(u16, imm[0] >> 4) + @as(u16, imm[0] & 15) + 3;
+            break :blk effect(required, required);
         },
-        eofcreate, 0xf8 => effect(4, 1),
-        0xf9, 0xfb => effect(3, 1),
-        0x5b => if (opcode_5b == .eof_nop) effect(0, 0) else error.LegacyJumpdest,
-        else => error.UndefinedOpcode,
+        .legacy_jumpdest => if (opcode_5b == .eof_nop) effect(0, 0) else error.LegacyJumpdest,
+        .undefined_op, .control_call => error.UndefinedOpcode,
     };
 }
 
@@ -265,22 +377,44 @@ const Heights = struct {
     }
 };
 
-const Instruction = struct {
-    size: u16 = 0, // Zero marks an immediate byte.
-    entry: ?Heights = null,
+/// Compact 4-byte instruction metadata slot (halving memory & memset bandwidth).
+/// `size` holds 0..514 (0 marks an immediate byte); `low`/`high` hold 0..1023.
+const Instruction = packed struct(u32) {
+    size: u10 = 0,
+    low: u10 = 0,
+    high: u10 = 0,
+    has_entry: bool = false,
+    _pad: u1 = 0,
+
+    const empty: Instruction = .{};
+
+    inline fn getEntry(self: Instruction) ?Heights {
+        if (!self.has_entry) return null;
+        return .{ .low = self.low, .high = self.high };
+    }
+
+    inline fn setEntry(self: *Instruction, h: Heights) void {
+        self.low = @intCast(h.low);
+        self.high = @intCast(h.high);
+        self.has_entry = true;
+    }
 };
+
+comptime {
+    std.debug.assert(@sizeOf(Instruction) == 4);
+}
 
 fn successor(layout: []Instruction, pc: usize, target: usize, heights: Heights) ValidationError!void {
     if (target >= layout.len or layout[target].size == 0) return error.InvalidJumpTarget;
-    const entry = &layout[target].entry;
-    if (entry.*) |prior| {
+    const slot = &layout[target];
+    if (slot.getEntry()) |prior| {
         if (target <= pc) {
             if (prior.low != heights.low or prior.high != heights.high) return error.ConflictingStackHeight;
         } else {
-            entry.* = .{ .low = @min(prior.low, heights.low), .high = @max(prior.high, heights.high) };
+            slot.setEntry(.{ .low = @min(prior.low, heights.low), .high = @max(prior.high, heights.high) });
         }
     } else {
-        entry.* = heights;
+        slot.setEntry(heights);
     }
 }
 
@@ -292,6 +426,7 @@ fn branch(layout: []Instruction, pc: usize, next: usize, offset: []const u8, hei
 
 fn validateSection(
     allocator: std.mem.Allocator,
+    layout_buf: *std.ArrayList(Instruction),
     container: Container,
     index: usize,
     kind: ContainerKind,
@@ -300,18 +435,19 @@ fn validateSection(
 ) ValidationError!void {
     const section = container.sections[index];
     const code = section.code;
-    const layout = try allocator.alloc(Instruction, code.len);
-    defer allocator.free(layout);
-    @memset(layout, .{});
+    try layout_buf.resize(allocator, code.len);
+    const layout = layout_buf.items;
+    @memset(layout, Instruction.empty);
     var pc: usize = 0;
     while (pc < code.len) {
-        layout[pc].size = try instructionSize(code[pc..]);
-        pc += layout[pc].size;
+        const size = try instructionSize(code[pc..]);
+        layout[pc].size = size;
+        pc += size;
     }
 
     // The forward pass merges incoming ranges before the instruction is visited.
     // A back edge must reproduce the already-checked range exactly (EIP-5450).
-    layout[0].entry = .{ .low = section.inputs, .high = section.inputs };
+    layout[0].setEntry(.{ .low = section.inputs, .high = section.inputs });
     var peak: u16 = section.inputs;
     var can_return = false;
     pc = 0;
@@ -319,7 +455,7 @@ fn validateSection(
         const op = code[pc];
         const next = pc + layout[pc].size;
         const imm = code[pc + 1 .. next];
-        const h = layout[pc].entry orelse return error.UnreachableInstruction;
+        const h = layout[pc].getEntry() orelse return error.UnreachableInstruction;
         peak = @max(peak, h.high);
         var after = h;
         switch (op) {
@@ -374,12 +510,9 @@ fn validateSection(
             },
             else => {},
         }
-        switch (op) {
-            0x00, 0xf3, 0xfd, 0xfe, retf, jumpf, returncontract, rjump => {},
-            else => {
-                if (next == code.len) return error.MissingTerminator;
-                try successor(layout, pc, next, after);
-            },
+        if (!OPCODE_TABLE[op].terminates) {
+            if (next == code.len) return error.MissingTerminator;
+            try successor(layout, pc, next, after);
         }
         pc = next;
     }

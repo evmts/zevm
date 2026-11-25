@@ -3,6 +3,7 @@ const jsonrpc = @import("jsonrpc");
 
 pub const Cache = struct {
     entries: std.ArrayList(Entry) = .{},
+    method_index: std.StringHashMapUnmanaged(std.ArrayListUnmanaged(usize)) = .{},
 
     pub fn loadFromGenesisPath(
         allocator: std.mem.Allocator,
@@ -38,7 +39,7 @@ pub const Cache = struct {
             if (entry.kind != .directory) continue;
             try appendOwnedName(allocator, &method_dirs, entry.name);
         }
-        std.mem.sort([]u8, method_dirs.items, {}, lessThanBytes);
+        std.mem.sortUnstable([]u8, method_dirs.items, {}, lessThanBytes);
 
         for (method_dirs.items) |method_dir| {
             var subdir = try root.openDir(method_dir, .{ .iterate = true });
@@ -55,7 +56,7 @@ pub const Cache = struct {
                 if (entry.kind != .file or !std.mem.endsWith(u8, entry.name, ".io")) continue;
                 try appendOwnedName(allocator, &file_names, entry.name);
             }
-            std.mem.sort([]u8, file_names.items, {}, lessThanBytes);
+            std.mem.sortUnstable([]u8, file_names.items, {}, lessThanBytes);
 
             for (file_names.items) |file_name| {
                 const path = try std.fs.path.join(allocator, &.{ tests_dir, method_dir, file_name });
@@ -72,6 +73,9 @@ pub const Cache = struct {
     }
 
     pub fn deinit(self: *Cache, allocator: std.mem.Allocator) void {
+        var it = self.method_index.valueIterator();
+        while (it.next()) |indices| indices.deinit(allocator);
+        self.method_index.deinit(allocator);
         for (self.entries.items) |*entry| entry.deinit(allocator);
         self.entries.deinit(allocator);
     }
@@ -81,8 +85,9 @@ pub const Cache = struct {
         allocator: std.mem.Allocator,
         request: jsonrpc.envelope.RequestEnvelope,
     ) !?jsonrpc.envelope.ResponseEnvelope {
-        for (self.entries.items) |entry| {
-            if (!std.mem.eql(u8, entry.method, request.method)) continue;
+        const indices = self.method_index.get(request.method) orelse return null;
+        for (indices.items) |index| {
+            const entry = self.entries.items[index];
             if (try entry.matches(allocator, request)) {
                 return try entry.responseEnvelope(allocator, request.id);
             }
@@ -122,6 +127,7 @@ pub const Cache = struct {
                 var error_info = try errorInfoFromResponseJson(allocator, response_json);
                 errdefer if (error_info) |*info| info.deinit(allocator);
 
+                const entry_index = self.entries.items.len;
                 try self.entries.append(allocator, .{
                     .method = method,
                     .request_json = request_json,
@@ -132,6 +138,12 @@ pub const Cache = struct {
                 response_json = response_json[0..0];
                 method = method[0..0];
                 error_info = null;
+
+                const gop = try self.method_index.getOrPut(allocator, self.entries.items[entry_index].method);
+                if (!gop.found_existing) {
+                    gop.value_ptr.* = .{};
+                }
+                try gop.value_ptr.append(allocator, entry_index);
             }
         }
 

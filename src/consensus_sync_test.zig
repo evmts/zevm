@@ -65,26 +65,61 @@ test "advance recovers the next committee from a timed-out verified update befor
     var engine = consensus_sync.ConsensusSyncEngine.init(config);
     const period_slots = primitives.ConsensusSpec.SLOTS_PER_SYNC_COMMITTEE_PERIOD;
     engine.store.finalized_header.beacon.slot = 32;
+    engine.verified_finalized_header = engine.store.finalized_header;
+    engine.finalized_is_verified = true;
+    const initial_checkpoint = [_]u8{0x55} ** 32;
+    engine.last_checkpoint = initial_checkpoint;
     engine.store.next_sync_committee_pubkeys = [_][48]u8{[_]u8{1} ** 48} ** 512;
     engine.store.next_sync_committee_aggregate_pubkey = [_]u8{2} ** 48;
 
     var update = std.mem.zeroes(primitives.LightClientUpdate.GenericUpdate);
     update.attested_header.beacon.slot = period_slots;
     update.signature_slot = period_slots + 1;
+    const next_branch = [_][32]u8{[_]u8{0x33} ** 32} ** 5;
+    update.next_sync_committee_pubkeys = [_][48]u8{[_]u8{3} ** 48} ** 512;
+    update.next_sync_committee_aggregate_pubkey = [_]u8{4} ** 48;
+    update.next_sync_committee_branch = next_branch[0..];
     @memset(&update.sync_committee_bits, 0xff);
-    _ = consensus_verifier.applyUpdate(&engine.store, update);
+    _ = consensus_verifier.applyUpdate(&engine.store, &update);
     try std.testing.expect(consensus_verifier.processLightClientStoreForceUpdate(&engine.store, 32 + period_slots) == null);
     try std.testing.expect(engine.store.best_valid_update != null);
     try std.testing.expectEqual(@as(u64, 32), engine.finalizedSlot());
 
-    // A fetch failure leaves the already applied recovery in place.
+    // A fetch failure leaves the already applied recovery in place,
+    // without overwriting the verified finality checkpoint with an unverified attested header.
     try std.testing.expectError(error.InvalidEndpointUrl, engine.advance(std.testing.allocator));
     try std.testing.expectEqual(@as(u64, period_slots), engine.finalizedSlot());
     try std.testing.expectEqual(engine.finalizedSlot(), engine.optimisticSlot());
     try std.testing.expectEqual(@as(u8, 1), engine.store.current_sync_committee_pubkeys[0][0]);
     try std.testing.expectEqual([_]u8{2} ** 48, engine.store.current_sync_committee_aggregate_pubkey);
     try std.testing.expect(engine.store.best_valid_update == null);
-    try std.testing.expectEqual(consensus_verifier.beaconHeaderRoot(update.attested_header.beacon), engine.lastCheckpoint().?);
+    try std.testing.expectEqual(initial_checkpoint, engine.lastCheckpoint().?);
+    try std.testing.expectEqual(@as(u64, 32), engine.verifiedFinalizedSlot());
+    try std.testing.expect(!engine.finalized_is_verified);
+}
+
+test "sync failure during bootstrap does not zero an already-synced store" {
+    var config = testConfig(0, 1_209_600);
+    config.consensus_rpc = "";
+    var engine = consensus_sync.ConsensusSyncEngine.init(config);
+    engine.store.finalized_header.beacon.slot = 128;
+    engine.store.optimistic_header.beacon.slot = 130;
+    engine.verified_finalized_header = engine.store.finalized_header;
+    engine.finalized_is_verified = true;
+    const saved_checkpoint = [_]u8{0x77} ** 32;
+    engine.last_checkpoint = saved_checkpoint;
+    engine.has_verified_store = true;
+    engine.status = .synced;
+
+    try std.testing.expectError(
+        error.InvalidEndpointUrl,
+        engine.sync(std.testing.allocator, [_]u8{0x99} ** 32, .{ .source = "test" }),
+    );
+    try std.testing.expectEqual(@as(u64, 128), engine.finalizedSlot());
+    try std.testing.expectEqual(@as(u64, 130), engine.optimisticSlot());
+    try std.testing.expectEqual(saved_checkpoint, engine.lastCheckpoint().?);
+    try std.testing.expect(engine.has_verified_store);
+    try std.testing.expectEqual(consensus_sync.SyncStatus.synced, engine.status);
 }
 
 test "isValidCheckpoint returns true for a recent slot" {

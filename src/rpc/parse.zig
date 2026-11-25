@@ -19,6 +19,22 @@ pub fn paramsArrayItems(params: ?std.json.Value) ![]const std.json.Value {
     };
 }
 
+const HEX_INVALID: u8 = 0xff;
+const HEX_LUT: [256]u8 = blk: {
+    var table = [_]u8{HEX_INVALID} ** 256;
+    for ('0'..'9' + 1) |c| table[c] = @intCast(c - '0');
+    for ('a'..'f' + 1) |c| table[c] = @intCast(c - 'a' + 10);
+    for ('A'..'F' + 1) |c| table[c] = @intCast(c - 'A' + 10);
+    break :blk table;
+};
+
+inline fn decodeHexPair(hi_char: u8, lo_char: u8) ?u8 {
+    const hi = HEX_LUT[hi_char];
+    const lo = HEX_LUT[lo_char];
+    if ((hi | lo) == HEX_INVALID) return null;
+    return (hi << 4) | lo;
+}
+
 pub fn hasHexPrefix(text: []const u8) bool {
     return text.len >= 2 and text[0] == '0' and text[1] == 'x';
 }
@@ -28,14 +44,43 @@ pub fn isQuantityHex(text: []const u8) bool {
     if (!hasHexPrefix(text)) return false;
     if (text.len > 3 and text[2] == '0') return false;
     for (text[2..]) |c| {
-        _ = std.fmt.charToDigit(c, 16) catch return false;
+        if (HEX_LUT[c] == HEX_INVALID) return false;
     }
     return true;
 }
 
 pub fn parseQuantityString(comptime T: type, text: []const u8) !T {
-    if (!isQuantityHex(text)) return error.InvalidParams;
-    return std.fmt.parseInt(T, text[2..], 16) catch error.InvalidParams;
+    if (text.len <= 2 or text[0] != '0' or text[1] != 'x') return error.InvalidParams;
+    const hex = text[2..];
+    if (hex.len > 1 and hex[0] == '0') return error.InvalidParams;
+
+    const info = @typeInfo(T).int;
+    if (info.signedness == .unsigned and info.bits > 4) {
+        const max_hex_digits = (info.bits + 3) / 4;
+        if (hex.len > max_hex_digits) return error.InvalidParams;
+        const Shift = std.math.Log2Int(T);
+        var value: T = 0;
+        for (hex) |c| {
+            const nibble = HEX_LUT[c];
+            if (nibble == HEX_INVALID) return error.InvalidParams;
+            const shifted = @shlWithOverflow(value, @as(Shift, 4));
+            if (shifted[1] != 0) return error.InvalidParams;
+            value = shifted[0] | @as(T, nibble);
+        }
+        return value;
+    }
+
+    var value: T = 0;
+    for (hex) |c| {
+        const nibble = HEX_LUT[c];
+        if (nibble == HEX_INVALID) return error.InvalidParams;
+        const mul = @mulWithOverflow(value, 16);
+        if (mul[1] != 0) return error.InvalidParams;
+        const add = @addWithOverflow(mul[0], @as(T, nibble));
+        if (add[1] != 0) return error.InvalidParams;
+        value = add[0];
+    }
+    return value;
 }
 
 pub fn parseQuantityValue(comptime T: type, value: std.json.Value) !T {
@@ -57,11 +102,12 @@ pub fn validateQuantityValue(value: std.json.Value) !void {
 }
 
 pub fn parseAddressString(text: []const u8) !primitives.Address {
-    if (!hasHexPrefix(text)) return error.InvalidParams;
+    if (text.len != 42 or text[0] != '0' or text[1] != 'x') return error.InvalidParams;
     const hex = text[2..];
-    if (hex.len != 40) return error.InvalidParams;
     var bytes: [20]u8 = undefined;
-    _ = std.fmt.hexToBytes(&bytes, hex) catch return error.InvalidParams;
+    for (&bytes, 0..) |*dst, i| {
+        dst.* = decodeHexPair(hex[i * 2], hex[i * 2 + 1]) orelse return error.InvalidParams;
+    }
     return .{ .bytes = bytes };
 }
 
@@ -73,18 +119,20 @@ pub fn parseAddressValue(value: std.json.Value) !primitives.Address {
 }
 
 pub fn isHash32(text: []const u8) bool {
-    if (!hasHexPrefix(text)) return false;
-    if (text.len != 66) return false;
+    if (text.len != 66 or text[0] != '0' or text[1] != 'x') return false;
     for (text[2..]) |c| {
-        _ = std.fmt.charToDigit(c, 16) catch return false;
+        if (HEX_LUT[c] == HEX_INVALID) return false;
     }
     return true;
 }
 
 pub fn parseHash32String(text: []const u8) ![32]u8 {
-    if (!isHash32(text)) return error.InvalidParams;
+    if (text.len != 66 or text[0] != '0' or text[1] != 'x') return error.InvalidParams;
+    const hex = text[2..];
     var bytes: [32]u8 = undefined;
-    _ = std.fmt.hexToBytes(&bytes, text[2..]) catch return error.InvalidParams;
+    for (&bytes, 0..) |*dst, i| {
+        dst.* = decodeHexPair(hex[i * 2], hex[i * 2 + 1]) orelse return error.InvalidParams;
+    }
     return bytes;
 }
 
@@ -108,7 +156,7 @@ pub fn validateHexData(text: []const u8) !void {
     const hex = text[2..];
     if (hex.len % 2 != 0) return error.InvalidParams;
     for (hex) |c| {
-        _ = std.fmt.charToDigit(c, 16) catch return error.InvalidParams;
+        if (HEX_LUT[c] == HEX_INVALID) return error.InvalidParams;
     }
 }
 
@@ -125,11 +173,14 @@ pub fn parseHexDataBytes(allocator: std.mem.Allocator, value: std.json.Value) ![
         .string => |s| s,
         else => return error.InvalidParams,
     };
-    try validateHexData(text);
+    if (!hasHexPrefix(text)) return error.InvalidParams;
     const hex = text[2..];
+    if (hex.len % 2 != 0) return error.InvalidParams;
     const out = try allocator.alloc(u8, hex.len / 2);
     errdefer allocator.free(out);
-    _ = std.fmt.hexToBytes(out, hex) catch return error.InvalidParams;
+    for (out, 0..) |*dst, i| {
+        dst.* = decodeHexPair(hex[i * 2], hex[i * 2 + 1]) orelse return error.InvalidParams;
+    }
     return out;
 }
 
@@ -179,8 +230,7 @@ pub fn parseLightBlockSelectorValue(value: std.json.Value) !LightBlockSelector {
     if (std.mem.eql(u8, text, "pending")) return .pending;
     if (std.mem.eql(u8, text, "safe")) return .safe;
     if (std.mem.eql(u8, text, "finalized")) return .finalized;
-    if (isQuantityHex(text)) return .{ .number = try parseQuantityString(u64, text) };
-    return error.InvalidParams;
+    return .{ .number = try parseQuantityString(u64, text) };
 }
 
 test "QuantityHex rejects numbers uppercase prefixes and non-minimal strings" {

@@ -49,6 +49,7 @@
     // the build root itself.
     // A directory listed here means that all files within, recursively, are included.
     .paths = .{
+        "bench",
         "build.zig",
         "build.zig.zon",
         "CONTRIBUTING.md",

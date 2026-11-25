@@ -4,6 +4,7 @@ const std = @import("std");
 const crypto = @import("crypto");
 const jsonrpc = @import("jsonrpc");
 const log = @import("../log.zig");
+const telemetry = @import("../telemetry.zig");
 const primitives = @import("primitives");
 const guillotine_mini = @import("guillotine_mini");
 const rpc_parse = @import("parse.zig");
@@ -91,6 +92,34 @@ fn parseSendTransactionParams(params: ?std.json.Value) !jsonrpc.eth.SendTransact
     return .{ .transaction = .{ .value = items[0] } };
 }
 
+const HotMethod = enum {
+    eth_chainId,
+    eth_blockNumber,
+    eth_getBalance,
+    eth_getTransactionCount,
+    eth_getCode,
+    eth_getStorageAt,
+    eth_call,
+    eth_estimateGas,
+    eth_gasPrice,
+    eth_maxPriorityFeePerGas,
+    eth_getLogs,
+};
+
+const hot_methods = std.StaticStringMap(HotMethod).initComptime(.{
+    .{ "eth_chainId", .eth_chainId },
+    .{ "eth_blockNumber", .eth_blockNumber },
+    .{ "eth_getBalance", .eth_getBalance },
+    .{ "eth_getTransactionCount", .eth_getTransactionCount },
+    .{ "eth_getCode", .eth_getCode },
+    .{ "eth_getStorageAt", .eth_getStorageAt },
+    .{ "eth_call", .eth_call },
+    .{ "eth_estimateGas", .eth_estimateGas },
+    .{ "eth_gasPrice", .eth_gasPrice },
+    .{ "eth_maxPriorityFeePerGas", .eth_maxPriorityFeePerGas },
+    .{ "eth_getLogs", .eth_getLogs },
+});
+
 fn dispatchMethod(
     context: ?*anyopaque,
     allocator: std.mem.Allocator,
@@ -148,9 +177,77 @@ fn dispatchLocked(allocator: std.mem.Allocator, rt: *runtime_mod.NodeRuntime, me
         if (@import("builtin").os.tag == .wasi) return error.ModeUnsupported;
         return dispatchLightMethod(allocator, rt, method_name, params);
     }
+
+    // O(1) fast path for the highest-frequency JSON-RPC methods (bypasses linear chain
+    // and double-JSON roundtrip in typedResultToJsonValue).
+    if (hot_methods.get(method_name)) |tag| {
+        switch (tag) {
+            .eth_chainId => {
+                try validateNoParams(params);
+                return hexQuantity(allocator, rt.chain_id);
+            },
+            .eth_blockNumber => {
+                try validateNoParams(params);
+                return hexQuantity(allocator, rt.head_block_number);
+            },
+            .eth_gasPrice => {
+                try validateNoParams(params);
+                return hexU256(allocator, rt.gas_price);
+            },
+            .eth_maxPriorityFeePerGas => {
+                try validateNoParams(params);
+                return hexU256(allocator, rt.max_priority_fee);
+            },
+            .eth_getBalance => {
+                const result = try eth_read.handleEthGetBalance(allocator, rt, try eth_read.parseEthGetBalanceParams(params));
+                return result.value.value;
+            },
+            .eth_getTransactionCount => {
+                const result = try eth_read.handleEthGetTransactionCount(allocator, rt, try eth_read.parseEthGetTransactionCountParams(params));
+                return result.value.value;
+            },
+            .eth_getCode => {
+                const result = try eth_read.handleEthGetCode(allocator, rt, try eth_read.parseEthGetCodeParams(params));
+                return result.value.value;
+            },
+            .eth_getStorageAt => {
+                const result = try eth_read.handleEthGetStorageAt(allocator, rt, try eth_read.parseEthGetStorageAtParams(params));
+                return result.value.value;
+            },
+            .eth_call => return simulation.handleEthCall(allocator, rt, params),
+            .eth_estimateGas => return simulation.handleEthEstimateGas(allocator, rt, params),
+            .eth_getLogs => {
+                var ctx = blockQueryContext(rt);
+                return try block_query_handlers.handleGetLogsValue(allocator, &ctx, try parseGetLogsParams(params));
+            },
+        }
+    }
     if (std.mem.eql(u8, method_name, "zevm_lightSyncStatus")) {
         try validateNoParams(params);
         return error.ModeUnsupported;
+    }
+    if (std.mem.eql(u8, method_name, "zevm_telemetry")) {
+        try validateNoParams(params);
+        const raw = try telemetry.exportSnapshotJson(allocator);
+        defer allocator.free(raw);
+        return try parseOwnedJsonValue(allocator, raw);
+    }
+    if (std.mem.eql(u8, method_name, "zevm_resetTelemetry")) {
+        try validateNoParams(params);
+        telemetry.reset();
+        return .{ .bool = true };
+    }
+    if (std.mem.eql(u8, method_name, "zevm_setTelemetry")) {
+        const items = try paramsArrayItems(params);
+        if (items.len != 1 or items[0] != .bool) return error.InvalidParams;
+        telemetry.setEnabled(items[0].bool);
+        return .{ .bool = telemetry.isEnabled() };
+    }
+    if (std.mem.eql(u8, method_name, "zevm_chromeTrace")) {
+        try validateNoParams(params);
+        const raw = try telemetry.exportChromeTraceJson(allocator);
+        defer allocator.free(raw);
+        return try parseOwnedJsonValue(allocator, raw);
     }
     if (isEngineNamespaceMethod(method_name)) {
         if (@import("builtin").os.tag == .wasi) return error.ModeUnsupported;
@@ -2917,6 +3014,10 @@ fn isLightModeUnsupportedMethod(method_name: []const u8) bool {
         "hardhat_metadata",
         "zevm_nodeInfo",
         "anvil_nodeInfo",
+        "zevm_telemetry",
+        "zevm_resetTelemetry",
+        "zevm_setTelemetry",
+        "zevm_chromeTrace",
     });
 }
 
@@ -2959,6 +3060,9 @@ fn validateLightUnsupportedParams(
         "hardhat_metadata",
         "zevm_nodeInfo",
         "anvil_nodeInfo",
+        "zevm_telemetry",
+        "zevm_resetTelemetry",
+        "zevm_chromeTrace",
         "zevm_enableTraces",
         "anvil_enableTraces",
         "zevm_removeBlockTimestampInterval",
@@ -2966,7 +3070,7 @@ fn validateLightUnsupportedParams(
     })) {
         return validateNoParams(params);
     }
-    if (std.mem.eql(u8, method_name, "hardhat_setLoggingEnabled")) {
+    if (methodIs(method_name, &.{ "hardhat_setLoggingEnabled", "zevm_setTelemetry" })) {
         _ = try parseSingleBoolArg(params);
         return;
     }
@@ -3982,8 +4086,81 @@ fn blockValueFromReceipts(
     return total;
 }
 
+fn cloneOwnedJsonValue(allocator: std.mem.Allocator, value: std.json.Value) std.mem.Allocator.Error!std.json.Value {
+    return switch (value) {
+        .null => .null,
+        .bool => |b| .{ .bool = b },
+        .integer => |i| .{ .integer = i },
+        .float => |f| .{ .float = f },
+        .number_string => |s| .{ .number_string = try allocator.dupe(u8, s) },
+        .string => |s| .{ .string = try allocator.dupe(u8, s) },
+        .array => |arr| blk: {
+            var out = std.json.Array.init(allocator);
+            errdefer {
+                for (out.items) |item| deinitOwnedJsonValue(allocator, item);
+                out.deinit();
+            }
+            try out.ensureTotalCapacity(arr.items.len);
+            for (arr.items) |item| {
+                out.appendAssumeCapacity(try cloneOwnedJsonValue(allocator, item));
+            }
+            break :blk .{ .array = out };
+        },
+        .object => |obj| blk: {
+            var out = std.json.ObjectMap.init(allocator);
+            errdefer {
+                var it = out.iterator();
+                while (it.next()) |entry| {
+                    allocator.free(entry.key_ptr.*);
+                    deinitOwnedJsonValue(allocator, entry.value_ptr.*);
+                }
+                out.deinit();
+            }
+            try out.ensureTotalCapacity(obj.count());
+            var it = obj.iterator();
+            while (it.next()) |entry| {
+                const k = try allocator.dupe(u8, entry.key_ptr.*);
+                errdefer allocator.free(k);
+                const v = try cloneOwnedJsonValue(allocator, entry.value_ptr.*);
+                out.putAssumeCapacityNoClobber(k, v);
+            }
+            break :blk .{ .object = out };
+        },
+    };
+}
+
+fn deinitOwnedJsonValue(allocator: std.mem.Allocator, value: std.json.Value) void {
+    switch (value) {
+        .null, .bool, .integer, .float => {},
+        .number_string, .string => |s| allocator.free(s),
+        .array => |arr| {
+            for (arr.items) |item| deinitOwnedJsonValue(allocator, item);
+            var mutable = arr;
+            mutable.deinit();
+        },
+        .object => |obj| {
+            var mutable = obj;
+            var it = mutable.iterator();
+            while (it.next()) |entry| {
+                allocator.free(entry.key_ptr.*);
+                deinitOwnedJsonValue(allocator, entry.value_ptr.*);
+            }
+            mutable.deinit();
+        },
+    }
+}
+
+fn parseOwnedJsonValue(allocator: std.mem.Allocator, raw: []const u8) !std.json.Value {
+    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, raw, .{
+        .allocate = .alloc_always,
+    });
+    defer parsed.deinit();
+    return try cloneOwnedJsonValue(allocator, parsed.value);
+}
+
 fn typedResultToJsonValue(allocator: std.mem.Allocator, result: anytype) !std.json.Value {
-    var scratch = std.heap.ArenaAllocator.init(allocator);
+    var stack_fb = std.heap.stackFallback(4096, allocator);
+    var scratch = std.heap.ArenaAllocator.init(stack_fb.get());
     defer scratch.deinit();
 
     var writer = std.Io.Writer.Allocating.init(scratch.allocator());
@@ -4217,11 +4394,43 @@ fn hexStringToBytes(allocator: std.mem.Allocator, text: []const u8) ![]u8 {
 }
 
 fn hexQuantity(allocator: std.mem.Allocator, n: u64) !std.json.Value {
-    return .{ .string = try std.fmt.allocPrint(allocator, "0x{x}", .{n}) };
+    var buf: [18]u8 = undefined;
+    buf[0] = '0';
+    buf[1] = 'x';
+    if (n == 0) {
+        buf[2] = '0';
+        return .{ .string = try allocator.dupe(u8, buf[0..3]) };
+    }
+    const hex_chars = "0123456789abcdef";
+    const digits: usize = (64 - @as(usize, @clz(n)) + 3) / 4;
+    var v = n;
+    var i: usize = digits;
+    while (i > 0) {
+        i -= 1;
+        buf[2 + i] = hex_chars[@intCast(v & 0xf)];
+        v >>= 4;
+    }
+    return .{ .string = try allocator.dupe(u8, buf[0 .. 2 + digits]) };
 }
 
 fn hexU256(allocator: std.mem.Allocator, n: u256) !std.json.Value {
-    return .{ .string = try std.fmt.allocPrint(allocator, "0x{x}", .{n}) };
+    var buf: [66]u8 = undefined;
+    buf[0] = '0';
+    buf[1] = 'x';
+    if (n == 0) {
+        buf[2] = '0';
+        return .{ .string = try allocator.dupe(u8, buf[0..3]) };
+    }
+    const hex_chars = "0123456789abcdef";
+    const digits: usize = (256 - @as(usize, @clz(n)) + 3) / 4;
+    var v = n;
+    var i: usize = digits;
+    while (i > 0) {
+        i -= 1;
+        buf[2 + i] = hex_chars[@intCast(v & 0xf)];
+        v >>= 4;
+    }
+    return .{ .string = try allocator.dupe(u8, buf[0 .. 2 + digits]) };
 }
 
 fn dataHexU256(allocator: std.mem.Allocator, n: u256) !std.json.Value {
@@ -4407,10 +4616,7 @@ fn validateAccountStateObject(account_obj: std.json.ObjectMap) !void {
 }
 
 fn clearAccountStorage(rt: *runtime_mod.NodeRuntime, address: primitives.Address) void {
-    if (rt.state.journaled_state.storage_cache.cache.fetchRemove(address)) |entry| {
-        var slots = entry.value;
-        slots.deinit();
-    }
+    rt.state.journaled_state.storage_cache.deleteAccount(address);
 }
 
 fn parseBytes32StringAsU256(text: []const u8) !u256 {
@@ -4487,7 +4693,7 @@ fn collectDumpAddresses(allocator: std.mem.Allocator, rt: *runtime_mod.NodeRunti
         try appendDumpAddress(allocator, &seen, &addresses, address.*);
     }
 
-    std.mem.sort(primitives.Address, addresses.items, {}, addressLessThan);
+    std.mem.sortUnstable(primitives.Address, addresses.items, {}, addressLessThan);
     return try addresses.toOwnedSlice(allocator);
 }
 

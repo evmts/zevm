@@ -7,19 +7,33 @@ pub const ReceiptLocator = struct {
     tx_index: u32,
 };
 
+/// 8-byte identity hash context for already-uniform Keccak-256 `[32]u8` keys.
+pub const Hash32Context = struct {
+    pub fn hash(_: @This(), key: [32]u8) u64 {
+        return std.mem.readInt(u64, key[0..8], .little);
+    }
+
+    pub fn eql(_: @This(), a: [32]u8, b: [32]u8) bool {
+        return std.mem.eql(u8, &a, &b);
+    }
+};
+
 /// Receipt lookup by block hash and by transaction hash.
 ///
 /// `by_block` is the sole owner of every receipt allocation. `by_tx` stores
 /// locators only, so the same transaction hash appearing under two blocks
 /// (a reorg) can never alias or double-free receipt memory.
 pub const ReceiptIndex = struct {
-    by_tx: std.AutoHashMap([32]u8, ReceiptLocator),
-    by_block: std.AutoHashMap([32]u8, []primitives.Receipt.Receipt),
+    pub const TxMap = std.HashMap([32]u8, ReceiptLocator, Hash32Context, std.hash_map.default_max_load_percentage);
+    pub const BlockMap = std.HashMap([32]u8, []primitives.Receipt.Receipt, Hash32Context, std.hash_map.default_max_load_percentage);
+
+    by_tx: TxMap,
+    by_block: BlockMap,
 
     pub fn init(allocator: std.mem.Allocator) ReceiptIndex {
         return .{
-            .by_tx = std.AutoHashMap([32]u8, ReceiptLocator).init(allocator),
-            .by_block = std.AutoHashMap([32]u8, []primitives.Receipt.Receipt).init(allocator),
+            .by_tx = TxMap.init(allocator),
+            .by_block = BlockMap.init(allocator),
         };
     }
 

@@ -25,6 +25,15 @@ pub fn build(b: *std.Build) void {
     const optimize = b.standardOptimizeOption(.{});
 
     const skip_rust_build = b.option(bool, "skip-rust-build", "Skip invoking cargo build for Voltaire Rust crypto (caller pre-built it)") orelse false;
+    const lto_option = b.option(bool, "lto", "Enable LLVM LTO for release executables and shared libraries (defaults to true for ReleaseFast/ReleaseSmall)");
+    const want_lto = lto_option orelse (optimize == .ReleaseFast or optimize == .ReleaseSmall);
+    const release_optimize = b.option(
+        std.builtin.OptimizeMode,
+        "release-optimize",
+        "Optimize mode for release-binaries and npm-platform-artifacts (defaults to -Doptimize when non-Debug, else ReleaseFast)",
+    ) orelse (if (optimize != .Debug) optimize else .ReleaseFast);
+    const test_filter = b.option([]const u8, "test-filter", "Run matching ZEVM module tests (e.g. safety_rpc_fuzz_test)");
+    const test_filters: []const []const u8 = if (test_filter) |filter| &.{filter} else &.{};
     const fuzz_filter = b.option([]const u8, "fuzz-filter", "Filter tests in the fuzz and fuzz-c-abi steps");
     const fuzz_filters: []const []const u8 = if (fuzz_filter) |filter| &.{filter} else &.{};
 
@@ -103,6 +112,7 @@ pub fn build(b: *std.Build) void {
             .target = b.graph.host,
             .optimize = optimize,
         }),
+        .filters = test_filters,
     });
     const run_qualification_check_tests = b.addRunArtifact(qualification_check_tests);
     run_qualification_check_tests.step.dependOn(launch_policy_preflight_step);
@@ -112,19 +122,22 @@ pub fn build(b: *std.Build) void {
             .target = b.graph.host,
             .optimize = optimize,
         }),
+        .filters = test_filters,
     });
     const run_dependency_preflight_tests = b.addRunArtifact(dependency_preflight_tests);
     run_dependency_preflight_tests.step.dependOn(launch_policy_preflight_step);
     const run_test_graph_check = b.addRunArtifact(test_graph_check_exe);
     run_test_graph_check.step.dependOn(launch_policy_preflight_step);
 
-    const release_binaries_step = b.step("release-binaries", "Build the selected target's ReleaseSafe ZEVM CLI under zig-out/dist/<target>/bin");
-    const npm_platform_step = b.step("npm-platform-artifacts", "Build the selected target's ReleaseSafe Node-API addon under zig-out/npm/prebuilds");
+    const release_binaries_step = b.step("release-binaries", "Build the selected target's release ZEVM CLI under zig-out/dist/<target>/bin");
+    const npm_platform_step = b.step("npm-platform-artifacts", "Build the selected target's release Node-API addon under zig-out/npm/prebuilds");
     const wasm_target = b.resolveTargetQuery(.{ .cpu_arch = .wasm32, .os_tag = .wasi });
     const wasm_deps = voltaireDependency(b, wasm_target, .ReleaseSmall);
-    const wasm_modules = createModuleSet(b, wasm_target, .ReleaseSmall, "zevm_browser", wasm_deps, configureRustCrypto(b, wasm_target, "wasm32-unknown-unknown", wasm_deps, true));
+    const wasm_modules = createModuleSet(b, wasm_target, .ReleaseSmall, "zevm_browser", wasm_deps, configureRustCrypto(b, wasm_target, "wasm32-unknown-unknown", .ReleaseSmall, wasm_deps, true));
     const wasm_root = createCBindingsModule(b, wasm_target, .ReleaseSmall, wasm_modules);
     wasm_root.root_source_file = b.path("src/browser.zig");
+    wasm_root.strip = true;
+    wasm_root.single_threaded = true;
     wasm_root.export_symbol_names = &.{ "zevm_alloc", "zevm_free", "zevm_node_create", "zevm_node_destroy", "zevm_node_rpc", "zevm_node_free_response" };
     const reactor = b.addExecutable(.{ .name = "zevm", .root_module = wasm_root });
     reactor.entry = .disabled;
@@ -144,11 +157,11 @@ pub fn build(b: *std.Build) void {
     };
 
     const voltaire = voltaireDependency(b, target, optimize);
-    const rust_crypto = configureRustCrypto(b, target, rust_target, voltaire, skip_rust_build);
+    const rust_crypto = configureRustCrypto(b, target, rust_target, optimize, voltaire, skip_rust_build);
     const modules = createModuleSet(b, target, optimize, "zevm", voltaire, rust_crypto);
     const mod = modules.zevm_mod;
 
-    const exe = addZevmCli(b, target, optimize, modules);
+    const exe = addZevmCli(b, target, optimize, modules, want_lto);
     b.installArtifact(exe);
 
     const run_step = b.step("run", "Run the app");
@@ -161,14 +174,23 @@ pub fn build(b: *std.Build) void {
     }
 
     // Tests
-    const test_filter = b.option([]const u8, "test-filter", "Run matching ZEVM module tests (e.g. safety_rpc_fuzz_test)");
     const mod_tests = b.addTest(.{
         .root_module = mod,
-        .filters = if (test_filter) |filter| &.{filter} else &.{},
+        .filters = test_filters,
     });
     linkRustSupport(mod_tests, target, rust_crypto);
     const run_mod_tests = b.addRunArtifact(mod_tests);
     run_mod_tests.step.dependOn(launch_policy_preflight_step);
+
+    const c_bindings_test_mod = createCBindingsModule(b, target, optimize, modules);
+    const c_bindings_tests = b.addTest(.{
+        .root_module = c_bindings_test_mod,
+        .filters = test_filters,
+    });
+    c_bindings_tests.linkLibC();
+    linkRustSupport(c_bindings_tests, target, rust_crypto);
+    const run_c_bindings_tests = b.addRunArtifact(c_bindings_tests);
+    run_c_bindings_tests.step.dependOn(launch_policy_preflight_step);
 
     const abi_tests_tests = b.addTest(.{
         .root_module = b.createModule(.{
@@ -179,6 +201,7 @@ pub fn build(b: *std.Build) void {
                 .{ .name = "primitives", .module = modules.primitives_mod },
             },
         }),
+        .filters = test_filters,
     });
     linkRustSupport(abi_tests_tests, target, rust_crypto);
     const run_abi_tests_tests = b.addRunArtifact(abi_tests_tests);
@@ -310,7 +333,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "primitives", .module = modules.primitives_mod },
         },
     });
-    const rlp_tests_unit = b.addTest(.{ .root_module = rlp_tests_mod });
+    const rlp_tests_unit = b.addTest(.{ .root_module = rlp_tests_mod, .filters = test_filters });
     linkRustSupport(rlp_tests_unit, target, rust_crypto);
     const run_rlp_tests_unit = b.addRunArtifact(rlp_tests_unit);
     run_rlp_tests_unit.step.dependOn(launch_policy_preflight_step);
@@ -325,10 +348,13 @@ pub fn build(b: *std.Build) void {
     verify_rlp_step.dependOn(&run_rlp_tests.step);
 
     const test_step = b.step("test", "Run tests");
-    test_step.dependOn(&run_test_graph_check.step);
-    test_step.dependOn(startup_smoke_step);
+    if (test_filter == null) {
+        test_step.dependOn(&run_test_graph_check.step);
+        test_step.dependOn(startup_smoke_step);
+        test_step.dependOn(&run_c_abi_fuzz_tests.step);
+    }
     test_step.dependOn(&run_mod_tests.step);
-    test_step.dependOn(&run_c_abi_fuzz_tests.step);
+    test_step.dependOn(&run_c_bindings_tests.step);
     test_step.dependOn(&run_qualification_check_tests.step);
     test_step.dependOn(&run_dependency_preflight_tests.step);
     test_step.dependOn(&run_abi_tests_tests.step);
@@ -379,7 +405,7 @@ pub fn build(b: *std.Build) void {
     const trie_tests_step = b.step("trie-tests", "Run ethereum-tests/TrieTests against ZEVM trie roots and proofs");
     trie_tests_step.dependOn(&run_trie_tests.step);
 
-    const trie_tests_unit = b.addTest(.{ .root_module = trie_tests_module });
+    const trie_tests_unit = b.addTest(.{ .root_module = trie_tests_module, .filters = test_filters });
     linkRustSupport(trie_tests_unit, target, rust_crypto);
     const run_trie_tests_unit = b.addRunArtifact(trie_tests_unit);
     run_trie_tests_unit.step.dependOn(launch_policy_preflight_step);
@@ -460,7 +486,7 @@ pub fn build(b: *std.Build) void {
     const blockchain_tests_step = b.step("blockchain-tests", "Run the ethereum-tests BlockchainTests fixtures");
     blockchain_tests_step.dependOn(&run_blockchain_tests.step);
 
-    const blockchain_tests_unit = b.addTest(.{ .root_module = blockchain_tests_module });
+    const blockchain_tests_unit = b.addTest(.{ .root_module = blockchain_tests_module, .filters = test_filters });
     linkRustSupport(blockchain_tests_unit, target, rust_crypto);
     const run_blockchain_tests_unit = b.addRunArtifact(blockchain_tests_unit);
     run_blockchain_tests_unit.step.dependOn(launch_policy_preflight_step);
@@ -482,7 +508,7 @@ pub fn build(b: *std.Build) void {
     if (b.args) |args| run_mid_forks.addArgs(args);
     b.step("verify-mid-forks", "Verify Berlin and Shanghai external state tests").dependOn(&run_mid_forks.step);
 
-    const external_verify_tests = b.addTest(.{ .root_module = external_verify_exe.root_module });
+    const external_verify_tests = b.addTest(.{ .root_module = external_verify_exe.root_module, .filters = test_filters });
     linkRustSupport(external_verify_tests, target, rust_crypto);
     const run_external_verify_tests = b.addRunArtifact(external_verify_tests);
     run_external_verify_tests.step.dependOn(launch_policy_preflight_step);
@@ -536,8 +562,8 @@ pub fn build(b: *std.Build) void {
 
     // C ABI libraries for embedding in non-Zig hosts (Swift, C/C++, N-API).
     // Additive only: the default `zig build` step still produces the CLI.
-    const static_lib = addCAbiLibrary(b, "zevm", .static, target, optimize, modules);
-    const shared_lib = addCAbiLibrary(b, "zevm", .dynamic, target, optimize, modules);
+    const static_lib = addCAbiLibrary(b, "zevm", .static, target, optimize, modules, want_lto);
+    const shared_lib = addCAbiLibrary(b, "zevm", .dynamic, target, optimize, modules, want_lto);
 
     const install_static_lib = b.addInstallArtifact(static_lib, .{});
     const install_shared_lib = b.addInstallArtifact(shared_lib, .{});
@@ -581,9 +607,16 @@ pub fn build(b: *std.Build) void {
     c_smoke_step.dependOn(&install_static_lib.step);
     c_smoke_step.dependOn(&install_zevm_header.step);
     c_smoke_step.dependOn(&run_c_smoke.step);
+    if (test_filter == null and
+        target.result.os.tag == builtin.target.os.tag and
+        target.result.cpu.arch == builtin.target.cpu.arch and
+        target.result.abi == builtin.target.abi)
+    {
+        verify_fast_step.dependOn(c_smoke_step);
+    }
 
     const npm_native_c_mod = createCBindingsModule(b, target, optimize, modules);
-    const npm_native = addNapiAddon(b, target, modules, npm_native_c_mod, "npm/native", "zevm.node");
+    const npm_native = addNapiAddon(b, target, modules, npm_native_c_mod, "npm/native", "zevm.node", want_lto);
     const npm_native_step = b.step("npm-native", "Build the local Node-API addon at zig-out/npm/native/zevm.node");
     npm_native_step.dependOn(&npm_native.step);
 
@@ -600,17 +633,24 @@ pub fn build(b: *std.Build) void {
     const release_name = releaseTargetName(b, target);
     const npm_platform_name = npmPlatformName(b, target);
     if (release_name != null or npm_platform_name != null) {
-        const release_voltaire = voltaireDependency(b, target, .ReleaseSafe);
-        const release_modules = createModuleSet(b, target, .ReleaseSafe, "zevm_release", release_voltaire, rust_crypto);
+        const release_want_lto = lto_option orelse (release_optimize == .ReleaseFast or release_optimize == .ReleaseSmall);
+        const release_voltaire = voltaireDependency(b, target, release_optimize);
+        const same_rust_profile = usesRustReleaseFast(release_optimize) == usesRustReleaseFast(optimize);
+        const release_rust_crypto = if (same_rust_profile)
+            rust_crypto
+        else
+            configureRustCrypto(b, target, rust_target, release_optimize, release_voltaire, skip_rust_build);
+        const release_modules = createModuleSet(b, target, release_optimize, "zevm_release", release_voltaire, release_rust_crypto);
         if (release_name) |name| {
-            const release_exe = addZevmCli(b, target, .ReleaseSafe, release_modules);
+            const release_exe = addZevmCli(b, target, release_optimize, release_modules, release_want_lto);
+            release_exe.root_module.strip = true;
             const install_release_exe = b.addInstallArtifact(release_exe, .{
                 .dest_dir = .{ .override = .{ .custom = b.fmt("dist/{s}/bin", .{name}) } },
             });
             release_binaries_step.dependOn(&install_release_exe.step);
         }
         if (npm_platform_name) |name| {
-            const npm_platform_c_mod = createCBindingsModule(b, target, .ReleaseSafe, release_modules);
+            const npm_platform_c_mod = createCBindingsModule(b, target, release_optimize, release_modules);
             npm_platform_c_mod.strip = true;
             const npm_platform_addon = addNapiAddon(
                 b,
@@ -619,6 +659,7 @@ pub fn build(b: *std.Build) void {
                 npm_platform_c_mod,
                 b.fmt("npm/prebuilds/{s}", .{name}),
                 "zevm.node",
+                release_want_lto,
             );
             npm_platform_step.dependOn(&npm_platform_addon.step);
         }
@@ -657,6 +698,7 @@ pub fn build(b: *std.Build) void {
         .{ .name = "rpc", .root = "bench/rpc/main.zig" },
         .{ .name = "config-cli-log", .root = "bench/config-cli-log/main.zig" },
         .{ .name = "c-ffi", .root = "bench/c-ffi/main.zig", .link_c_abi = true },
+        .{ .name = "evm-exec", .root = "bench/evm-exec/main.zig" },
     };
 
     const bench_all_step = b.step("bench", "Run all performance benchmark suites");
@@ -684,6 +726,9 @@ pub fn build(b: *std.Build) void {
             bench_exe.linkLibrary(static_lib);
             bench_exe.linkLibC();
         }
+        bench_exe.root_module.addIncludePath(modules.c_kzg_include_path);
+        bench_exe.root_module.addIncludePath(modules.blst_include_path);
+        if (want_lto) bench_exe.want_lto = true;
         linkRustSupport(bench_exe, target, rust_crypto);
 
         const run_bench = b.addRunArtifact(bench_exe);
@@ -721,7 +766,12 @@ fn createModuleSet(
     // with paths relative to its checkout (which may be a symlink).
 
     const gm_build_options = b.addOptions();
-    gm_build_options.addOption(usize, "vector_length", 16);
+    const vector_length: usize = if (target.result.cpu.arch == .x86_64 and
+        std.Target.x86.featureSetHas(target.result.cpu.features, .avx2))
+        32
+    else
+        16;
+    gm_build_options.addOption(usize, "vector_length", vector_length);
     const gm_build_options_mod = gm_build_options.createModule();
 
     const guillotine_mini_mod = b.addModule(b.fmt("guillotine_mini_for_{s}", .{zevm_module_name}), .{
@@ -813,14 +863,28 @@ fn voltaireDependency(
     return dependency;
 }
 
+fn usesRustReleaseFast(optimize: std.builtin.OptimizeMode) bool {
+    return optimize == .ReleaseFast or optimize == .ReleaseSafe;
+}
+
+fn supportsKeccakAsm(target: std.Build.ResolvedTarget) bool {
+    return switch (target.result.cpu.arch) {
+        .x86_64, .aarch64 => true,
+        else => false,
+    };
+}
+
 fn configureRustCrypto(
     b: *std.Build,
     target: std.Build.ResolvedTarget,
     rust_target: []const u8,
+    optimize: std.builtin.OptimizeMode,
     voltaire: *std.Build.Dependency,
     skip_rust_build: bool,
 ) RustCrypto {
     const explicit_target = usesExplicitRustTarget(target);
+    const use_release_fast = usesRustReleaseFast(optimize);
+    const profile_dir = if (use_release_fast) "release-fast" else "release";
     const filename = if (target.result.os.tag == .windows and target.result.abi == .msvc)
         "crypto_wrappers.lib"
     else
@@ -831,17 +895,23 @@ fn configureRustCrypto(
     else
         voltaire.path(if (target_dir.len == 0) "target" else target_dir);
     const archive_path = if (explicit_target)
-        b.fmt("{s}/release/{s}", .{ rust_target, filename })
+        b.fmt("{s}/{s}/{s}", .{ rust_target, profile_dir, filename })
     else
-        b.fmt("release/{s}", .{filename});
+        b.fmt("{s}/{s}", .{ profile_dir, filename });
     const archive = cargo_output.path(b, archive_path);
     if (skip_rust_build) return .{ .build_step = null, .archive = archive };
 
-    const cargo_build = b.addSystemCommand(&.{ "cargo", "build", "--release" });
+    const cargo_build = if (use_release_fast)
+        b.addSystemCommand(&.{ "cargo", "build", "--profile", "release-fast" })
+    else
+        b.addSystemCommand(&.{ "cargo", "build", "--release" });
     cargo_build.setName("voltaire-rust-crypto");
     cargo_build.setCwd(voltaire.path("."));
     if (explicit_target) {
-        cargo_build.addArgs(&.{ "--target", rust_target, "--no-default-features", "--features", "portable" });
+        cargo_build.addArgs(&.{ "--target", rust_target });
+    }
+    if (!supportsKeccakAsm(target)) {
+        cargo_build.addArgs(&.{ "--no-default-features", "--features", "portable" });
     }
     return .{ .build_step = &cargo_build.step, .archive = archive };
 }
@@ -948,6 +1018,7 @@ fn addZevmCli(
     target: std.Build.ResolvedTarget,
     optimize: std.builtin.OptimizeMode,
     modules: ModuleSet,
+    want_lto: bool,
 ) *std.Build.Step.Compile {
     const exe = b.addExecutable(.{
         .name = "zevm",
@@ -955,11 +1026,13 @@ fn addZevmCli(
             .root_source_file = b.path("src/main.zig"),
             .target = target,
             .optimize = optimize,
+            .strip = if (optimize == .ReleaseFast or optimize == .ReleaseSmall) true else null,
             .imports = &.{
                 .{ .name = "zevm", .module = modules.zevm_mod },
             },
         }),
     });
+    if (want_lto) exe.want_lto = true;
     linkRustSupport(exe, target, modules.rust_crypto);
     return exe;
 }
@@ -996,19 +1069,28 @@ fn addCAbiLibrary(
     target: std.Build.ResolvedTarget,
     optimize: std.builtin.OptimizeMode,
     modules: ModuleSet,
+    want_lto: bool,
 ) *std.Build.Step.Compile {
+    const c_mod = createCBindingsModule(b, target, optimize, modules);
+    if (optimize != .Debug) c_mod.strip = true;
     const lib = b.addLibrary(.{
         .name = name,
         .linkage = linkage,
-        .root_module = createCBindingsModule(b, target, optimize, modules),
+        .root_module = c_mod,
         // Zig 0.15.2's self-hosted x86_64 backend (the Debug default on
         // x86_64-linux) miscompiles this shared library: the first RPC
         // dereferences a null allocator vtable. The static archive keeps the
         // default backend, which bundles the Rust crypto objects c-smoke needs.
         .use_llvm = if (linkage == .dynamic) true else null,
     });
+    if (linkage == .dynamic and want_lto) lib.want_lto = true;
     lib.linkLibC();
-    linkRustSupport(lib, target, modules.rust_crypto);
+    if (linkage == .dynamic) {
+        linkRustSupport(lib, target, modules.rust_crypto);
+    } else if (modules.rust_crypto.build_step) |step| {
+        // Static archives already inherit libcrypto_wrappers.a once via crypto_mod.
+        lib.step.dependOn(step);
+    }
     return lib;
 }
 
@@ -1019,6 +1101,7 @@ fn addNapiAddon(
     c_bindings_mod: *std.Build.Module,
     install_dir: []const u8,
     filename: []const u8,
+    want_lto: bool,
 ) *std.Build.Step.InstallArtifact {
     const napi_lib = b.addLibrary(.{
         .name = "zevm_napi",
@@ -1028,7 +1111,12 @@ fn addNapiAddon(
         // addon on its first nodeRpc call.
         .use_llvm = true,
     });
-    napi_lib.addCSourceFile(.{ .file = b.path("npm/zevm/native/zevm_napi.c"), .flags = &.{"-std=c11"} });
+    if (want_lto) napi_lib.want_lto = true;
+    const napi_c_flags: []const []const u8 = if (target.result.os.tag == .windows)
+        &.{"-std=c11"}
+    else
+        &.{ "-std=c11", "-fvisibility=hidden" };
+    napi_lib.addCSourceFile(.{ .file = b.path("npm/zevm/native/zevm_napi.c"), .flags = napi_c_flags });
     napi_lib.addIncludePath(b.path("include"));
     napi_lib.addIncludePath(b.path("npm/zevm/native"));
     napi_lib.linkLibC();

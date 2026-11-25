@@ -32,38 +32,54 @@ const MAX_BLOB_FORKS = 3 + hardfork_schedule.MAX_BLOB_SCHEDULE_ENTRIES;
 
 const NamedAddress = struct {
     name: []const u8,
-    address: primitives.Address,
+    hex: *const [42]u8,
     since: primitives.Hardfork,
 };
 
+fn comptimeAddressHex(comptime address: primitives.Address) *const [42]u8 {
+    return &struct {
+        const value: [42]u8 = blk: {
+            var out: [42]u8 = undefined;
+            out[0] = '0';
+            out[1] = 'x';
+            const digits = "0123456789abcdef";
+            for (address.bytes, 0..) |b, i| {
+                out[2 + i * 2] = digits[b >> 4];
+                out[3 + i * 2] = digits[b & 0x0f];
+            }
+            break :blk out;
+        };
+    }.value;
+}
+
 // Both tables are sorted by name: EIP-7910 requires alphabetically ordered keys.
 const PRECOMPILES = [_]NamedAddress{
-    .{ .name = "BLAKE2F", .address = primitives.Address.fromU256(0x09), .since = .ISTANBUL },
-    .{ .name = "BLS12_G1ADD", .address = primitives.Address.fromU256(0x0b), .since = .PRAGUE },
-    .{ .name = "BLS12_G1MSM", .address = primitives.Address.fromU256(0x0c), .since = .PRAGUE },
-    .{ .name = "BLS12_G2ADD", .address = primitives.Address.fromU256(0x0d), .since = .PRAGUE },
-    .{ .name = "BLS12_G2MSM", .address = primitives.Address.fromU256(0x0e), .since = .PRAGUE },
-    .{ .name = "BLS12_MAP_FP2_TO_G2", .address = primitives.Address.fromU256(0x11), .since = .PRAGUE },
-    .{ .name = "BLS12_MAP_FP_TO_G1", .address = primitives.Address.fromU256(0x10), .since = .PRAGUE },
-    .{ .name = "BLS12_PAIRING_CHECK", .address = primitives.Address.fromU256(0x0f), .since = .PRAGUE },
-    .{ .name = "BN254_ADD", .address = primitives.Address.fromU256(0x06), .since = .BYZANTIUM },
-    .{ .name = "BN254_MUL", .address = primitives.Address.fromU256(0x07), .since = .BYZANTIUM },
-    .{ .name = "BN254_PAIRING", .address = primitives.Address.fromU256(0x08), .since = .BYZANTIUM },
-    .{ .name = "ECREC", .address = primitives.Address.fromU256(0x01), .since = .FRONTIER },
-    .{ .name = "ID", .address = primitives.Address.fromU256(0x04), .since = .FRONTIER },
-    .{ .name = "KZG_POINT_EVALUATION", .address = primitives.Address.fromU256(0x0a), .since = .CANCUN },
-    .{ .name = "MODEXP", .address = primitives.Address.fromU256(0x05), .since = .BYZANTIUM },
-    .{ .name = "P256VERIFY", .address = primitives.Address.fromU256(0x100), .since = .OSAKA },
-    .{ .name = "RIPEMD160", .address = primitives.Address.fromU256(0x03), .since = .FRONTIER },
-    .{ .name = "SHA256", .address = primitives.Address.fromU256(0x02), .since = .FRONTIER },
+    .{ .name = "BLAKE2F", .hex = comptimeAddressHex(primitives.Address.fromU256(0x09)), .since = .ISTANBUL },
+    .{ .name = "BLS12_G1ADD", .hex = comptimeAddressHex(primitives.Address.fromU256(0x0b)), .since = .PRAGUE },
+    .{ .name = "BLS12_G1MSM", .hex = comptimeAddressHex(primitives.Address.fromU256(0x0c)), .since = .PRAGUE },
+    .{ .name = "BLS12_G2ADD", .hex = comptimeAddressHex(primitives.Address.fromU256(0x0d)), .since = .PRAGUE },
+    .{ .name = "BLS12_G2MSM", .hex = comptimeAddressHex(primitives.Address.fromU256(0x0e)), .since = .PRAGUE },
+    .{ .name = "BLS12_MAP_FP2_TO_G2", .hex = comptimeAddressHex(primitives.Address.fromU256(0x11)), .since = .PRAGUE },
+    .{ .name = "BLS12_MAP_FP_TO_G1", .hex = comptimeAddressHex(primitives.Address.fromU256(0x10)), .since = .PRAGUE },
+    .{ .name = "BLS12_PAIRING_CHECK", .hex = comptimeAddressHex(primitives.Address.fromU256(0x0f)), .since = .PRAGUE },
+    .{ .name = "BN254_ADD", .hex = comptimeAddressHex(primitives.Address.fromU256(0x06)), .since = .BYZANTIUM },
+    .{ .name = "BN254_MUL", .hex = comptimeAddressHex(primitives.Address.fromU256(0x07)), .since = .BYZANTIUM },
+    .{ .name = "BN254_PAIRING", .hex = comptimeAddressHex(primitives.Address.fromU256(0x08)), .since = .BYZANTIUM },
+    .{ .name = "ECREC", .hex = comptimeAddressHex(primitives.Address.fromU256(0x01)), .since = .FRONTIER },
+    .{ .name = "ID", .hex = comptimeAddressHex(primitives.Address.fromU256(0x04)), .since = .FRONTIER },
+    .{ .name = "KZG_POINT_EVALUATION", .hex = comptimeAddressHex(primitives.Address.fromU256(0x0a)), .since = .CANCUN },
+    .{ .name = "MODEXP", .hex = comptimeAddressHex(primitives.Address.fromU256(0x05)), .since = .BYZANTIUM },
+    .{ .name = "P256VERIFY", .hex = comptimeAddressHex(primitives.Address.fromU256(0x100)), .since = .OSAKA },
+    .{ .name = "RIPEMD160", .hex = comptimeAddressHex(primitives.Address.fromU256(0x03)), .since = .FRONTIER },
+    .{ .name = "SHA256", .hex = comptimeAddressHex(primitives.Address.fromU256(0x02)), .since = .FRONTIER },
 };
 
 const SYSTEM_CONTRACTS = [_]NamedAddress{
-    .{ .name = "BEACON_ROOTS_ADDRESS", .address = block_builder.BEACON_ROOTS_ADDRESS, .since = .CANCUN },
-    .{ .name = "CONSOLIDATION_REQUEST_PREDEPLOY_ADDRESS", .address = block_builder.CONSOLIDATION_REQUESTS_ADDRESS, .since = .PRAGUE },
-    .{ .name = "DEPOSIT_CONTRACT_ADDRESS", .address = DEPOSIT_CONTRACT_ADDRESS, .since = .PRAGUE },
-    .{ .name = "HISTORY_STORAGE_ADDRESS", .address = block_builder.HISTORY_STORAGE_ADDRESS, .since = .PRAGUE },
-    .{ .name = "WITHDRAWAL_REQUEST_PREDEPLOY_ADDRESS", .address = block_builder.WITHDRAWAL_REQUESTS_ADDRESS, .since = .PRAGUE },
+    .{ .name = "BEACON_ROOTS_ADDRESS", .hex = comptimeAddressHex(block_builder.BEACON_ROOTS_ADDRESS), .since = .CANCUN },
+    .{ .name = "CONSOLIDATION_REQUEST_PREDEPLOY_ADDRESS", .hex = comptimeAddressHex(block_builder.CONSOLIDATION_REQUESTS_ADDRESS), .since = .PRAGUE },
+    .{ .name = "DEPOSIT_CONTRACT_ADDRESS", .hex = comptimeAddressHex(DEPOSIT_CONTRACT_ADDRESS), .since = .PRAGUE },
+    .{ .name = "HISTORY_STORAGE_ADDRESS", .hex = comptimeAddressHex(block_builder.HISTORY_STORAGE_ADDRESS), .since = .PRAGUE },
+    .{ .name = "WITHDRAWAL_REQUEST_PREDEPLOY_ADDRESS", .hex = comptimeAddressHex(block_builder.WITHDRAWAL_REQUESTS_ADDRESS), .since = .PRAGUE },
 };
 
 /// Builds the `eth_config` result. The caller owns the returned value: every
@@ -217,8 +233,8 @@ fn forkConfigValue(
         @max(entry.activation_time, if (entry.blob_schedule == null) info.head_timestamp else 0),
     );
     try putOwned(&obj, allocator, "forkId", .{ .string = try std.fmt.allocPrint(allocator, "0x{x:0>8}", .{fork_hash}) });
-    try putOwned(&obj, allocator, "precompiles", try addressTableValue(allocator, &PRECOMPILES, entry.fork));
-    try putOwned(&obj, allocator, "systemContracts", try addressTableValue(allocator, &SYSTEM_CONTRACTS, entry.fork));
+    try putOwned(&obj, allocator, "precompiles", try addressTableValue(allocator, &PRECOMPILES, entry.fork, null));
+    try putOwned(&obj, allocator, "systemContracts", try addressTableValue(allocator, &SYSTEM_CONTRACTS, entry.fork, config.deposit_contract_address));
     return .{ .object = obj };
 }
 
@@ -235,7 +251,24 @@ fn blobScheduleValue(allocator: std.mem.Allocator, schedule: hardfork_schedule.B
     return .{ .object = obj };
 }
 
-fn addressTableValue(allocator: std.mem.Allocator, table: []const NamedAddress, fork: primitives.Hardfork) !std.json.Value {
+fn formatAddressHexAlloc(allocator: std.mem.Allocator, address: primitives.Address) ![]u8 {
+    const out = try allocator.alloc(u8, 42);
+    out[0] = '0';
+    out[1] = 'x';
+    const digits = "0123456789abcdef";
+    for (address.bytes, 0..) |b, i| {
+        out[2 + i * 2] = digits[b >> 4];
+        out[3 + i * 2] = digits[b & 0x0f];
+    }
+    return out;
+}
+
+fn addressTableValue(
+    allocator: std.mem.Allocator,
+    table: []const NamedAddress,
+    fork: primitives.Hardfork,
+    deposit_override: ?primitives.Address,
+) !std.json.Value {
     var obj = std.json.ObjectMap.init(allocator);
     errdefer {
         var value = std.json.Value{ .object = obj };
@@ -243,8 +276,11 @@ fn addressTableValue(allocator: std.mem.Allocator, table: []const NamedAddress, 
     }
     for (table) |item| {
         if (!fork.isAtLeast(item.since)) continue;
-        const hex = std.fmt.bytesToHex(item.address.bytes, .lower);
-        try putOwned(&obj, allocator, item.name, .{ .string = try std.fmt.allocPrint(allocator, "0x{s}", .{&hex}) });
+        const hex_owned = if (deposit_override != null and std.mem.eql(u8, item.name, "DEPOSIT_CONTRACT_ADDRESS"))
+            try formatAddressHexAlloc(allocator, deposit_override.?)
+        else
+            try allocator.dupe(u8, item.hex);
+        try putOwned(&obj, allocator, item.name, .{ .string = hex_owned });
     }
     return .{ .object = obj };
 }
@@ -362,4 +398,19 @@ test "ethConfigValue omits Prague and Osaka entries before those forks" {
     try std.testing.expect(current.get("precompiles").?.object.get("BLS12_G1ADD") == null);
     try std.testing.expectEqual(@as(usize, 1), current.get("systemContracts").?.object.count());
     try std.testing.expectEqualStrings("0xc376cf8b", value.object.get("next").?.object.get("forkId").?.string);
+}
+
+test "ethConfigValue honors custom deposit_contract_address in ChainConfig" {
+    const allocator = std.testing.allocator;
+    var config = hardfork_schedule.MAINNET_CHAIN_CONFIG;
+    config.deposit_contract_address = .{ .bytes = [_]u8{0x42} ** 20 };
+
+    var value = try ethConfigValue(allocator, config, mainnetInfo(config.osaka_timestamp));
+    defer deinitValue(allocator, &value);
+
+    const expected = "0x4242424242424242424242424242424242424242";
+    const current_sys = value.object.get("current").?.object.get("systemContracts").?.object;
+    try std.testing.expectEqualStrings(expected, current_sys.get("DEPOSIT_CONTRACT_ADDRESS").?.string);
+    const next_sys = value.object.get("next").?.object.get("systemContracts").?.object;
+    try std.testing.expectEqualStrings(expected, next_sys.get("DEPOSIT_CONTRACT_ADDRESS").?.string);
 }

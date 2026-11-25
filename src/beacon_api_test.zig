@@ -380,3 +380,22 @@ test "parseFinalityUpdate rejects branch length that mismatches the fork" {
         );
     }
 }
+
+test "versioned responses reject non-string version fields with InvalidJsonType" {
+    try std.testing.expectError(
+        error.InvalidJsonType,
+        beacon_api.parseFinalityUpdateResponseWithFork(std.testing.allocator, "{\"version\":123,\"data\":{}}", null),
+    );
+    try std.testing.expectError(
+        error.InvalidJsonType,
+        beacon_api.parseOptimisticUpdateResponseWithFork(std.testing.allocator, "{\"version\":true,\"data\":{}}", null),
+    );
+    try std.testing.expectError(
+        error.InvalidJsonType,
+        beacon_api.parseBootstrapResponseWithFork(std.testing.allocator, "{\"version\":null,\"data\":{}}", null),
+    );
+    try std.testing.expectError(
+        error.InvalidJsonType,
+        beacon_api.parseUpdatesResponseWithFork(std.testing.allocator, "[{\"version\":123,\"data\":{}}]", null),
+    );
+}

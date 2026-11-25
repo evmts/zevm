@@ -497,7 +497,7 @@ test "log_index: removeBlocksAbove drops stale blocks by number and by hash" {
     try testing.expectEqual(@as(usize, 4), idx.logs.items.len);
 
     idx.removeBlocksAbove(std.math.maxInt(u64));
-    try testing.expectEqual(@as(usize, 2), idx.block_numbers.items.len);
+    try testing.expectEqual(@as(usize, 2), idx.block_entries.items.len);
 }
 
 test "log_index: failed append leaves the index unchanged" {
@@ -521,11 +521,92 @@ test "log_index: failed append leaves the index unchanged" {
             try testing.expectEqual(@as(usize, 0), idx.logs.items.len);
             try testing.expectEqual(@as(usize, 0), idx.block_range.count());
             try testing.expectEqual(@as(usize, 0), idx.block_hash_range.count());
-            try testing.expectEqual(@as(usize, 0), idx.block_numbers.items.len);
+            try testing.expectEqual(@as(usize, 0), idx.block_entries.items.len);
         }
     } else return error.TestUnexpectedResult;
 
     const result = try idx.query(base, .{ .from_block = 5, .to_block = 5 }, 5);
     defer base.free(result);
     try testing.expectEqual(@as(usize, 3), result.len);
+}
+
+test "log_index: trailing wildcard topics match LOG0 and shorter topic lists (Geth parity)" {
+    const allocator = testing.allocator;
+    var idx = log_index.LogIndex.init();
+    defer idx.deinit(allocator);
+
+    var bh: [32]u8 = undefined;
+    @memset(&bh, 0x09);
+    const topic_a = [_]u8{0xaa} ** 32;
+
+    var log0_receipt = try makeReceiptWithLogs(allocator, primitives.Address.ZERO_ADDRESS, null, 1);
+    defer log0_receipt.deinit(allocator);
+    var log1_receipt = try makeReceiptWithLogs(allocator, primitives.Address.ZERO_ADDRESS, topic_a, 1);
+    defer log1_receipt.deinit(allocator);
+
+    try idx.appendBlockLogs(allocator, 1, bh, &[_]primitives.Receipt.Receipt{ log0_receipt, log1_receipt });
+
+    // [null] must match both LOG0 and LOG1.
+    const trailing_null = [_]?[]const [32]u8{null};
+    const res_all = try idx.query(allocator, .{ .from_block = 1, .to_block = 1, .topics = &trailing_null }, 1);
+    defer allocator.free(res_all);
+    try testing.expectEqual(@as(usize, 2), res_all.len);
+
+    // [topic_a, null] must match LOG1 (1 topic) since trailing null is trimmed.
+    const topic_a_slice = [_][32]u8{topic_a};
+    const topic_with_trailing = [_]?[]const [32]u8{ &topic_a_slice, null };
+    const res_one = try idx.query(allocator, .{ .from_block = 1, .to_block = 1, .topics = &topic_with_trailing }, 1);
+    defer allocator.free(res_one);
+    try testing.expectEqual(@as(usize, 1), res_one.len);
+
+    // [null, topic_a] requires at least 2 topics so matches neither LOG0 nor LOG1.
+    const non_trailing = [_]?[]const [32]u8{ null, &topic_a_slice };
+    const res_none = try idx.query(allocator, .{ .from_block = 1, .to_block = 1, .topics = &non_trailing }, 1);
+    defer allocator.free(res_none);
+    try testing.expectEqual(@as(usize, 0), res_none.len);
+}
+
+test "log_index: overwriting a block number removes the old block hash from block_hash_range" {
+    const allocator = testing.allocator;
+    var idx = log_index.LogIndex.init();
+    defer idx.deinit(allocator);
+
+    const old_hash = [_]u8{0x11} ** 32;
+    const new_hash = [_]u8{0x22} ** 32;
+
+    var r1 = try makeReceiptWithLogs(allocator, primitives.Address.ZERO_ADDRESS, null, 1);
+    defer r1.deinit(allocator);
+    var r2 = try makeReceiptWithLogs(allocator, primitives.Address.ZERO_ADDRESS, null, 2);
+    defer r2.deinit(allocator);
+
+    try idx.appendBlockLogs(allocator, 1, old_hash, &[_]primitives.Receipt.Receipt{r1});
+    try idx.appendBlockLogs(allocator, 1, new_hash, &[_]primitives.Receipt.Receipt{r2});
+
+    const stale = try idx.query(allocator, .{ .block_hash = old_hash }, 1);
+    defer allocator.free(stale);
+    try testing.expectEqual(@as(usize, 0), stale.len);
+
+    const current = try idx.query(allocator, .{ .block_hash = new_hash }, 1);
+    defer allocator.free(current);
+    try testing.expectEqual(@as(usize, 2), current.len);
+    try testing.expectEqual(@as(usize, 1), idx.block_hash_range.count());
+}
+
+test "log_index: queryBounded stops early at max_results" {
+    const allocator = testing.allocator;
+    var idx = log_index.LogIndex.init();
+    defer idx.deinit(allocator);
+
+    var r = try makeReceiptWithLogs(allocator, primitives.Address.ZERO_ADDRESS, null, 3);
+    defer r.deinit(allocator);
+    try idx.appendBlockLogs(allocator, 1, [_]u8{0x01} ** 32, &[_]primitives.Receipt.Receipt{r});
+    try idx.appendBlockLogs(allocator, 2, [_]u8{0x02} ** 32, &[_]primitives.Receipt.Receipt{r});
+
+    const bounded = try idx.queryBounded(allocator, .{ .from_block = 1, .to_block = 2 }, 2, 4);
+    defer allocator.free(bounded);
+    try testing.expectEqual(@as(usize, 4), bounded.len);
+
+    const zero = try idx.queryBounded(allocator, .{ .from_block = 1, .to_block = 2 }, 2, 0);
+    defer allocator.free(zero);
+    try testing.expectEqual(@as(usize, 0), zero.len);
 }

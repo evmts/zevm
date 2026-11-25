@@ -540,7 +540,7 @@ fn feeHistoryBlockRewards(
         };
         block_gas_used +|= sample.gas_used;
     }
-    std.mem.sort(RewardSample, samples, {}, RewardSample.lessThan);
+    std.mem.sortUnstable(RewardSample, samples, {}, RewardSample.lessThan);
 
     var tx_index: usize = 0;
     var cumulative_gas: u64 = samples[0].gas_used;
@@ -777,15 +777,53 @@ fn resolveTrustedRuntimeBlockSelector(rt: *const runtime.NodeRuntime, value: std
 }
 
 fn quantityHexU64(allocator: std.mem.Allocator, value: u64) !jsonrpc.types.Quantity {
-    return .{ .value = .{ .string = try std.fmt.allocPrint(allocator, "0x{x}", .{value}) } };
+    var buf: [18]u8 = undefined;
+    buf[0] = '0';
+    buf[1] = 'x';
+    if (value == 0) {
+        buf[2] = '0';
+        return .{ .value = .{ .string = try allocator.dupe(u8, buf[0..3]) } };
+    }
+    const alphabet = "0123456789abcdef";
+    const digits: usize = (64 - @as(usize, @clz(value)) + 3) / 4;
+    var v = value;
+    var i: usize = digits;
+    while (i > 0) {
+        i -= 1;
+        buf[2 + i] = alphabet[@intCast(v & 0xf)];
+        v >>= 4;
+    }
+    return .{ .value = .{ .string = try allocator.dupe(u8, buf[0 .. 2 + digits]) } };
 }
 
 fn quantityHexU256(allocator: std.mem.Allocator, value: u256) !jsonrpc.types.Quantity {
-    return .{ .value = .{ .string = try std.fmt.allocPrint(allocator, "0x{x}", .{value}) } };
+    var buf: [66]u8 = undefined;
+    buf[0] = '0';
+    buf[1] = 'x';
+    if (value == 0) {
+        buf[2] = '0';
+        return .{ .value = .{ .string = try allocator.dupe(u8, buf[0..3]) } };
+    }
+    const alphabet = "0123456789abcdef";
+    const digits: usize = (256 - @as(usize, @clz(value)) + 3) / 4;
+    var v = value;
+    var i: usize = digits;
+    while (i > 0) {
+        i -= 1;
+        buf[2 + i] = alphabet[@intCast(v & 0xf)];
+        v >>= 4;
+    }
+    return .{ .value = .{ .string = try allocator.dupe(u8, buf[0 .. 2 + digits]) } };
 }
 
 fn dataHexU256(allocator: std.mem.Allocator, value: u256) !jsonrpc.types.Quantity {
-    return .{ .value = .{ .string = try std.fmt.allocPrint(allocator, "0x{x:0>64}", .{value}) } };
+    const out = try allocator.alloc(u8, 66);
+    out[0] = '0';
+    out[1] = 'x';
+    var bytes: [32]u8 = undefined;
+    std.mem.writeInt(u256, &bytes, value, .big);
+    writeHexLower(out[2..], &bytes);
+    return .{ .value = .{ .string = out } };
 }
 
 fn dataValueHexU256(allocator: std.mem.Allocator, value: u256) !std.json.Value {

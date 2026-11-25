@@ -73,6 +73,16 @@ discover_targets() {
             name="${name%\"*}"
             printf 'fuzz-c-abi\t%s\n' "$name"
         done < <(grep -hE '^test "fuzz: ' tools/c_abi_fuzz_test.zig 2>/dev/null | sort)
+        while IFS= read -r line; do
+            local name="${line#*test \"}"
+            name="${name%\"*}"
+            printf 'test\t%s\n' "$name"
+        done < <(grep -hE '^test "fuzz ' src/safety_rpc_fuzz_test.zig 2>/dev/null | sort)
+        while IFS= read -r line; do
+            local name="${line#*test \"}"
+            name="${name%\"*}"
+            printf 'test\t%s\n' "$name"
+        done < <(grep -hE '^test "console fuzz: .*\(std\.testing\.fuzz\)"' src/console_log_fuzz_test.zig 2>/dev/null | sort)
     )
 }
 
@@ -113,7 +123,11 @@ run_local_linux() {
     # Pre-build Voltaire Rust crypto once so parallel workers never contend on cargo locks.
     if [[ -d "../voltaire" ]]; then
         echo ">>> Building voltaire Rust crypto..."
-        (cd ../voltaire && cargo build --release --quiet)
+        if [[ "$OPTIMIZE" == "ReleaseFast" || "$OPTIMIZE" == "ReleaseSafe" ]]; then
+            (cd ../voltaire && cargo build --profile release-fast --quiet)
+        else
+            (cd ../voltaire && cargo build --release --quiet)
+        fi
     fi
 
     if [[ "$RUN_PROPERTIES" -eq 1 ]]; then
@@ -140,10 +154,11 @@ run_local_linux() {
     fi
     echo ">>> Launching $total coverage-guided native Zig fuzz targets ($JOBS concurrent, ${SECONDS_PER_TARGET}s each)..."
 
-    # Pre-compile the two fuzz test binaries once (with -ffuzz instrumentation) so
+    # Pre-compile the fuzz test binaries once (with -ffuzz instrumentation) so
     # parallel runs share the cache without racing on compilation.
     "$zig_bin" build fuzz "-Doptimize=$OPTIMIZE" -Dskip-rust-build=true -Dfuzz-filter="__warmup_none__" --fuzz >/dev/null 2>&1 || true
     "$zig_bin" build fuzz-c-abi "-Doptimize=$OPTIMIZE" -Dskip-rust-build=true -Dfuzz-filter="__warmup_none__" --fuzz >/dev/null 2>&1 || true
+    "$zig_bin" build test "-Doptimize=$OPTIMIZE" -Dskip-rust-build=true -Dtest-filter="__warmup_none__" --fuzz >/dev/null 2>&1 || true
 
     local pids=()
     local names=()
@@ -156,6 +171,10 @@ run_local_linux() {
         local step="$1"
         local name="$2"
         local log="$3"
+        local filter_flag="-Dfuzz-filter"
+        if [[ "$step" == "test" ]]; then
+            filter_flag="-Dtest-filter"
+        fi
         local deadline=$(( $(date +%s) + SECONDS_PER_TARGET ))
         local attempt=0
         : >"$log"
@@ -178,7 +197,7 @@ run_local_linux() {
                 "$zig_bin" build "$step" \
                 "-Doptimize=$OPTIMIZE" \
                 -Dskip-rust-build=true \
-                -Dfuzz-filter="$name" \
+                "${filter_flag}=${name}" \
                 --fuzz >"$attempt_log" 2>&1 || rc=$?
 
             cat "$attempt_log" >>"$log"
@@ -200,7 +219,8 @@ run_local_linux() {
                     : >"$log"
                     attempt=$((attempt + 1))
                     if [[ "$attempt" -ge 8 ]]; then
-                        return 0
+                        echo "ERROR: exhausted 8 retries after Zig fuzzer runtime crashes for $name" >>"$log"
+                        return 1
                     fi
                     continue
                 fi

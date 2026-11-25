@@ -165,7 +165,7 @@ fn runCase(parent_allocator: std.mem.Allocator, case: std.json.Value, secure: bo
     if (!std.mem.eql(u8, &actual, &expected)) return TrieTestError.RootMismatch;
 
     if (secure) {
-        for (keys) |key| try checkSecureProof(allocator, keys, values, key, expected);
+        for (keys, values) |key, value| try checkSecureProof(allocator, keys, values, key, value, expected);
     }
 }
 
@@ -198,14 +198,15 @@ fn decodeString(allocator: std.mem.Allocator, text: []const u8) ![]const u8 {
     return out;
 }
 
-/// Checks the eth_getProof trie path: the proof root equals the fixture
-/// root, the first node hashes to the root, and every later hash-referenced
-/// node is referenced by the node before it.
+/// Verifies the eth_getProof MPT inclusion proof: the proof root equals the
+/// fixture root and full RLP-decoded MPT path traversal binds keccak256(key)
+/// to `expected_value` against `expected_root`.
 fn checkSecureProof(
     allocator: std.mem.Allocator,
     keys: []const []const u8,
     values: []const []const u8,
     target_key: []const u8,
+    expected_value: []const u8,
     expected_root: [32]u8,
 ) !void {
     var proof = try zevm.mpt_proof.secureProof(allocator, keys, values, target_key);
@@ -213,14 +214,16 @@ fn checkSecureProof(
     if (!std.mem.eql(u8, &proof.root, &expected_root)) return TrieTestError.ProofMismatch;
     if (proof.nodes.len == 0) return TrieTestError.ProofMismatch;
 
-    var root_hash: [32]u8 = undefined;
-    std.crypto.hash.sha3.Keccak256.hash(proof.nodes[0], &root_hash, .{});
-    if (!std.mem.eql(u8, &root_hash, &expected_root)) return TrieTestError.ProofMismatch;
-    for (proof.nodes[0 .. proof.nodes.len - 1], proof.nodes[1..]) |parent, child| {
-        var child_hash: [32]u8 = undefined;
-        std.crypto.hash.sha3.Keccak256.hash(child, &child_hash, .{});
-        if (std.mem.indexOf(u8, parent, &child_hash) == null) return TrieTestError.ProofMismatch;
-    }
+    var key_hash: [32]u8 = undefined;
+    std.crypto.hash.sha3.Keccak256.hash(target_key, &key_hash, .{});
+    const valid = primitives.Proof.verifyMPTProof(
+        allocator,
+        &expected_root,
+        &key_hash,
+        expected_value,
+        proof.nodes,
+    ) catch return TrieTestError.ProofMismatch;
+    if (!valid) return TrieTestError.ProofMismatch;
 }
 
 test "ordered input applies deletions (trietest emptyValues)" {

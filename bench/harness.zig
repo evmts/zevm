@@ -4,7 +4,7 @@ const builtin = @import("builtin");
 pub const Config = struct {
     suite: []const u8,
     min_ms: u64 = 40,
-    samples: usize = 11,
+    samples: usize = 25,
     min_iters: usize = 1,
     max_iters: usize = 2_000_000,
     filter: ?[]const u8 = null,
@@ -19,6 +19,8 @@ pub const Metric = struct {
     min_ns: f64,
     p50_ns: f64,
     mean_ns: f64,
+    stddev_ns: f64,
+    cv_pct: f64,
     p95_ns: f64,
     p99_ns: f64,
     max_ns: f64,
@@ -145,11 +147,104 @@ pub const Runner = struct {
             total_iters += iters_per_sample;
         }
 
+        try self.recordMetric(name, sample_ns, total_iters, opts);
+    }
+
+    /// Run a benchmark with untimed setup and teardown hooks around each iteration.
+    /// `setupFn(ctx)` runs before the timer starts; `teardownFn(ctx)` runs after the timer stops.
+    pub fn runWithSetup(
+        self: *Runner,
+        name: []const u8,
+        ctx: anytype,
+        comptime setupFn: anytype,
+        comptime benchFn: anytype,
+        comptime teardownFn: anytype,
+        opts: BenchOptions,
+    ) !void {
+        if (!self.shouldRun(name)) return;
+
+        // Warmup
+        var w: usize = 0;
+        while (w < opts.warmup_iters) : (w += 1) {
+            try setupFn(ctx);
+            defer teardownFn(ctx);
+            try benchFn(ctx);
+        }
+
+        const min_iters = opts.min_iters orelse self.config.min_iters;
+        const max_iters = opts.max_iters orelse self.config.max_iters;
+        const target_total_ns: u64 = self.config.min_ms * std.time.ns_per_ms;
+        const target_sample_ns: u64 = @max(1_000_000, target_total_ns / self.config.samples);
+
+        // Calibrate iterations per sample using only the timed benchFn window
+        var iters_per_sample: usize = min_iters;
+        while (iters_per_sample < max_iters) {
+            var elapsed: u64 = 0;
+            var i: usize = 0;
+            while (i < iters_per_sample) : (i += 1) {
+                try setupFn(ctx);
+                defer teardownFn(ctx);
+                var timer = try std.time.Timer.start();
+                try benchFn(ctx);
+                elapsed += timer.read();
+            }
+            if (elapsed >= target_sample_ns) break;
+            if (elapsed == 0) {
+                iters_per_sample = @min(max_iters, iters_per_sample * 10);
+            } else {
+                const scale = @max(@as(u64, 2), (target_sample_ns + elapsed - 1) / elapsed);
+                const next = iters_per_sample *| @as(usize, @intCast(@min(scale, 16)));
+                iters_per_sample = @min(max_iters, @max(iters_per_sample + 1, next));
+            }
+        }
+
+        const sample_count = self.config.samples;
+        const sample_ns = try self.allocator.alloc(f64, sample_count);
+        defer self.allocator.free(sample_ns);
+
+        var total_iters: usize = 0;
+        for (0..sample_count) |s| {
+            var elapsed: u64 = 0;
+            var i: usize = 0;
+            while (i < iters_per_sample) : (i += 1) {
+                try setupFn(ctx);
+                defer teardownFn(ctx);
+                var timer = try std.time.Timer.start();
+                try benchFn(ctx);
+                elapsed += timer.read();
+            }
+            sample_ns[s] = @as(f64, @floatFromInt(elapsed)) / @as(f64, @floatFromInt(iters_per_sample));
+            total_iters += iters_per_sample;
+        }
+
+        try self.recordMetric(name, sample_ns, total_iters, opts);
+    }
+
+    fn recordMetric(
+        self: *Runner,
+        name: []const u8,
+        sample_ns: []f64,
+        total_iters: usize,
+        opts: BenchOptions,
+    ) !void {
+        const sample_count = sample_ns.len;
         std.mem.sort(f64, sample_ns, {}, comptime std.sort.asc(f64));
 
         var sum: f64 = 0;
         for (sample_ns) |v| sum += v;
         const mean = sum / @as(f64, @floatFromInt(sample_count));
+
+        var sq_diff_sum: f64 = 0;
+        for (sample_ns) |v| {
+            const d = v - mean;
+            sq_diff_sum += d * d;
+        }
+        const stddev = if (sample_count > 1)
+            @sqrt(sq_diff_sum / @as(f64, @floatFromInt(sample_count - 1)))
+        else
+            0.0;
+        const cv_pct = if (mean > 0) (stddev / mean) * 100.0 else 0.0;
+
         const p50 = percentile(sample_ns, 0.50);
         const p95 = percentile(sample_ns, 0.95);
         const p99 = percentile(sample_ns, 0.99);
@@ -162,6 +257,8 @@ pub const Runner = struct {
             .min_ns = sample_ns[0],
             .p50_ns = p50,
             .mean_ns = mean,
+            .stddev_ns = stddev,
+            .cv_pct = cv_pct,
             .p95_ns = p95,
             .p99_ns = p99,
             .max_ns = sample_ns[sample_count - 1],
@@ -243,44 +340,42 @@ pub const Runner = struct {
         var file_writer = file.writer(&buf);
         const w = &file_writer.interface;
 
-        try w.print(
-            \\{{
-            \\  "schemaVersion": "zevm-bench.v1",
-            \\  "suite": "{s}",
-            \\  "zigVersion": "{s}",
-            \\  "optimize": "{s}",
-            \\  "arch": "{s}",
-            \\  "os": "{s}",
-            \\  "benchmarks": [
-            \\
-        , .{
-            self.config.suite,
-            builtin.zig_version_string,
-            @tagName(builtin.mode),
-            @tagName(builtin.cpu.arch),
-            @tagName(builtin.os.tag),
-        });
+        try w.writeAll("{\n  \"schemaVersion\": \"zevm-bench.v1\",\n  \"suite\": ");
+        try writeJsonString(w, self.config.suite);
+        try w.writeAll(",\n  \"zigVersion\": ");
+        try writeJsonString(w, builtin.zig_version_string);
+        try w.writeAll(",\n  \"optimize\": ");
+        try writeJsonString(w, @tagName(builtin.mode));
+        try w.writeAll(",\n  \"arch\": ");
+        try writeJsonString(w, @tagName(builtin.cpu.arch));
+        try w.writeAll(",\n  \"os\": ");
+        try writeJsonString(w, @tagName(builtin.os.tag));
+        try w.writeAll(",\n  \"benchmarks\": [\n");
 
         for (self.metrics.items, 0..) |m, idx| {
+            try w.writeAll("    {\n      \"name\": ");
+            try writeJsonString(w, m.name);
             try w.print(
-                \\    {{
-                \\      "name": "{s}",
+                \\,
                 \\      "iters": {d},
                 \\      "samples": {d},
                 \\      "min_ns": {d:.2},
                 \\      "p50_ns": {d:.2},
                 \\      "mean_ns": {d:.2},
+                \\      "stddev_ns": {d:.2},
+                \\      "cv_pct": {d:.2},
                 \\      "p95_ns": {d:.2},
                 \\      "p99_ns": {d:.2},
                 \\      "max_ns": {d:.2},
                 \\      "ops_per_sec": {d:.2}
             , .{
-                m.name,
                 m.iters,
                 m.samples,
                 m.min_ns,
                 m.p50_ns,
                 m.mean_ns,
+                m.stddev_ns,
+                m.cv_pct,
                 m.p95_ns,
                 m.p99_ns,
                 m.max_ns,
@@ -303,6 +398,27 @@ pub const Runner = struct {
         try w.flush();
     }
 };
+
+fn writeJsonString(w: anytype, s: []const u8) !void {
+    try w.writeByte('"');
+    for (s) |c| {
+        switch (c) {
+            '"' => try w.writeAll("\\\""),
+            '\\' => try w.writeAll("\\\\"),
+            '\n' => try w.writeAll("\\n"),
+            '\r' => try w.writeAll("\\r"),
+            '\t' => try w.writeAll("\\t"),
+            0x08 => try w.writeAll("\\b"),
+            0x0c => try w.writeAll("\\f"),
+            else => if (c < 0x20) {
+                try w.print("\\u{x:0>4}", .{c});
+            } else {
+                try w.writeByte(c);
+            },
+        }
+    }
+    try w.writeByte('"');
+}
 
 fn percentile(sorted: []const f64, q: f64) f64 {
     if (sorted.len == 0) return 0;

@@ -9,6 +9,9 @@ const hardfork_schedule = @import("hardfork_schedule.zig");
 const blob_fee = @import("blob_fee.zig");
 const host_adapter = @import("host_adapter.zig");
 const system_contracts = @import("system_contracts.zig");
+const evm_backend = @import("evm_backend.zig");
+const incremental_trie = @import("incremental_trie.zig");
+const telemetry = @import("telemetry.zig");
 
 const INITIAL_BASE_FEE_PER_GAS: u256 = 1_000_000_000;
 const BASE_FEE_CHANGE_DENOMINATOR: u256 = 8;
@@ -114,6 +117,136 @@ pub const PragueRequestsOptions = struct {
     require_system_contracts: bool = false,
 };
 
+/// Persistent per-account incremental storage trie cache driven by
+/// `StateCache.StorageObserver`. Keeps exact Yellow-Paper storage roots up to
+/// date in `O(k * log_16 N)` per block instead of rebuilding all `N` slots.
+pub const StorageTrieCache = struct {
+    const Entry = struct {
+        trie: incremental_trie.IncrementalSecureTrie,
+        pending: std.AutoHashMapUnmanaged(u256, u256) = .{},
+        valid: bool = false,
+    };
+
+    allocator: std.mem.Allocator,
+    entries: std.AutoHashMapUnmanaged(primitives.Address, Entry) = .{},
+
+    pub fn init(allocator: std.mem.Allocator) StorageTrieCache {
+        return .{
+            .allocator = allocator,
+            .entries = .{},
+        };
+    }
+
+    pub fn deinit(self: *StorageTrieCache) void {
+        var it = self.entries.valueIterator();
+        while (it.next()) |entry| {
+            entry.trie.deinit();
+            entry.pending.deinit(self.allocator);
+        }
+        self.entries.deinit(self.allocator);
+    }
+
+    pub fn invalidateAll(self: *StorageTrieCache) void {
+        var it = self.entries.valueIterator();
+        while (it.next()) |entry| {
+            entry.trie.clear();
+            entry.pending.clearRetainingCapacity();
+            entry.valid = false;
+        }
+    }
+
+    pub fn invalidateAddr(self: *StorageTrieCache, address: primitives.Address) void {
+        if (self.entries.getPtr(address)) |entry| {
+            entry.trie.clear();
+            entry.pending.clearRetainingCapacity();
+            entry.valid = false;
+        }
+    }
+
+    pub fn observer(self: *StorageTrieCache) state_manager.StorageObserver {
+        return .{
+            .ctx = @ptrCast(self),
+            .onSlot = onSlotCallback,
+            .onInvalidateAddr = onInvalidateAddrCallback,
+            .onInvalidateAll = onInvalidateAllCallback,
+        };
+    }
+
+    fn onSlotCallback(ctx: *anyopaque, address: primitives.Address, slot: u256, value: u256) void {
+        const self: *StorageTrieCache = @ptrCast(@alignCast(ctx));
+        const entry = self.entries.getPtr(address) orelse return;
+        if (!entry.valid) return;
+        entry.pending.put(self.allocator, slot, value) catch {
+            entry.trie.clear();
+            entry.pending.clearRetainingCapacity();
+            entry.valid = false;
+        };
+    }
+
+    fn onInvalidateAddrCallback(ctx: *anyopaque, address: primitives.Address) void {
+        const self: *StorageTrieCache = @ptrCast(@alignCast(ctx));
+        self.invalidateAddr(address);
+    }
+
+    fn onInvalidateAllCallback(ctx: *anyopaque) void {
+        const self: *StorageTrieCache = @ptrCast(@alignCast(ctx));
+        self.invalidateAll();
+    }
+
+    pub fn computeRoot(
+        self: *StorageTrieCache,
+        address: primitives.Address,
+        slots: *const std.AutoHashMap(u256, u256),
+    ) ![32]u8 {
+        const gop = try self.entries.getOrPut(self.allocator, address);
+        if (!gop.found_existing) {
+            gop.value_ptr.* = .{
+                .trie = incremental_trie.IncrementalSecureTrie.init(self.allocator),
+                .pending = .{},
+                .valid = false,
+            };
+        }
+        const entry = gop.value_ptr;
+        var key_buf: [32]u8 = undefined;
+        var val_buf: [33]u8 = undefined;
+
+        if (!entry.valid) {
+            entry.trie.clear();
+            entry.pending.clearRetainingCapacity();
+            errdefer entry.trie.clear();
+            var it = slots.iterator();
+            while (it.next()) |kv| {
+                const value = kv.value_ptr.*;
+                if (value == 0) continue;
+                std.mem.writeInt(u256, &key_buf, kv.key_ptr.*, .big);
+                const val_len = writeRlpUint(&val_buf, 0, value);
+                try entry.trie.put(&key_buf, val_buf[0..val_len]);
+            }
+            entry.valid = true;
+        } else if (entry.pending.count() > 0) {
+            errdefer {
+                entry.trie.clear();
+                entry.pending.clearRetainingCapacity();
+                entry.valid = false;
+            }
+            var pit = entry.pending.iterator();
+            while (pit.next()) |kv| {
+                std.mem.writeInt(u256, &key_buf, kv.key_ptr.*, .big);
+                const value = kv.value_ptr.*;
+                if (value == 0) {
+                    try entry.trie.remove(&key_buf);
+                } else {
+                    const val_len = writeRlpUint(&val_buf, 0, value);
+                    try entry.trie.put(&key_buf, val_buf[0..val_len]);
+                }
+            }
+            entry.pending.clearRetainingCapacity();
+        }
+
+        return try entry.trie.rootHash();
+    }
+};
+
 pub const BuildBlockOptions = struct {
     fork: Hardfork = .paris,
     hardfork_config: ?hardfork_schedule.ChainConfig = null,
@@ -143,6 +276,10 @@ pub const BuildBlockOptions = struct {
     /// the EIP-7002 or EIP-7251 predeploy has no code. Replay of a real
     /// chain sets this; dev chains without the predeploys leave it false.
     require_system_contracts: bool = false,
+    /// Optional caller-owned reusable EVM kept hot across blocks.
+    reusable_evm: ?*evm_backend.ReusableEvm = null,
+    /// Optional caller-owned incremental storage trie cache attached to `sm`'s storage observer.
+    storage_trie_cache: ?*StorageTrieCache = null,
 
     /// The deposit contract this build reads EIP-6110 logs from.
     pub fn effectiveDepositContractAddress(self: BuildBlockOptions) primitives.Address {
@@ -219,6 +356,12 @@ pub const BlockValidationInput = struct {
     /// keccak256 of the RLP-encoded ommers list of the block body. When set,
     /// `header.ommers_hash` must equal it.
     ommers_hash: ?[32]u8 = null,
+    /// Optional precomputed receipts root. When set, `validateBlock` compares
+    /// it against `header.receipts_root` instead of re-encoding `receipts`.
+    precomputed_receipts_root: ?[32]u8 = null,
+    /// Optional precomputed logs bloom. When set, `validateBlock` compares it
+    /// against `header.logs_bloom` instead of re-aggregating `receipts`.
+    precomputed_logs_bloom: ?[256]u8 = null,
 };
 
 pub fn buildBlock(
@@ -240,16 +383,22 @@ pub fn buildBlockWithOptions(
     options: BuildBlockOptions,
 ) !BlockResult {
     const effective_block_ctx = blockContextWithEnvironmentOverrides(options.dev_runtime, block_ctx);
-    const effective_fork = effectiveBlockBuilderFork(options, effective_block_ctx);
-
+    var block_scope = telemetry.BlockScope.begin(.build_block, effective_block_ctx.block_number);
+    block_scope.attach();
+    errdefer block_scope.cancel();
+    const prof = telemetry.currentBlockProfile();
     const execution_fork = if (options.hardfork_config) |config|
         tx_processor.resolveHardforkWithConfig(config, effective_block_ctx)
     else
-        tx_processor.resolveHardfork(effective_block_ctx);
-    // Osaka block rules apply when either the builder fork or the fork that
-    // executes the transactions is Osaka, so a caller that sets only one of
-    // `fork` and the schedule cannot build a block Osaka rejects.
-    const osaka_rules = atLeast(effective_fork, .osaka) or execution_fork.isAtLeast(.OSAKA);
+        evmHardforkFromBlockBuilderFork(options.fork);
+    const effective_fork = if (options.hardfork_config != null)
+        hardforkFromEvm(execution_fork)
+    else
+        options.fork;
+    const osaka_rules = atLeast(effective_fork, .osaka);
+    const prague_rules = atLeast(effective_fork, .prague);
+
+    if (!prague_rules and hasAnyRequests(options.requests)) return error.RequestsBeforePrague;
 
     if (options.transaction_rlp_sizes) |sizes| {
         if (sizes.len != transactions.len) return error.TransactionSizeCountMismatch;
@@ -258,7 +407,7 @@ pub fn buildBlockWithOptions(
     // Validate included transactions before packing: an oversized transaction
     // must invalidate a supplied block even when it would not fit remaining gas.
     if (!options.skip_invalid_transactions) {
-        for (transactions) |item| {
+        for (transactions) |*item| {
             tx_processor.validateTransactionGasLimit(item.tx.gas_limit, execution_fork) catch
                 return error.InvalidIncludedTransaction;
         }
@@ -272,8 +421,8 @@ pub fn buildBlockWithOptions(
         // A supplied transaction list is the block: reject it whole, before
         // any state change, instead of silently dropping its tail.
         var supplied_size: usize = 0;
-        for (transactions, 0..) |item, tx_index| {
-            supplied_size +|= transactionRlpSize(options, item, tx_index, effective_block_ctx.chain_id);
+        for (transactions, 0..) |*item, tx_index| {
+            supplied_size +|= transactionRlpSize(&options, item, tx_index, effective_block_ctx.chain_id);
         }
         if (blockRlpSize(block_rlp_payload_size, supplied_size) > MAX_RLP_BLOCK_SIZE) {
             return error.BlockRlpSizeExceeded;
@@ -298,17 +447,25 @@ pub fn buildBlockWithOptions(
     var touched_accounts = std.AutoHashMap(primitives.Address, void).init(allocator);
     defer touched_accounts.deinit();
 
-    const system_call_fork = evmHardforkFromBlockBuilderFork(effective_fork);
+    const system_call_fork = execution_fork;
 
+    var local_block_evm = evm_backend.ReusableEvm.init(allocator);
+    defer local_block_evm.deinit();
+    const block_evm = options.reusable_evm orelse &local_block_evm;
+
+    const t_sys_pre = if (prof != null) telemetry.nowNs() else 0;
     if (options.parent_beacon_block_root) |root| {
         if (!atLeast(effective_fork, .cancun)) return error.BeaconRootBeforeCancun;
-        try applyBeaconRootsSystemCallWithContext(allocator, sm, host_iface, effective_block_ctx, system_call_fork, root);
+        try applyBeaconRootsSystemCallInternal(allocator, sm, host_iface, effective_block_ctx, system_call_fork, root, block_evm);
+    } else if (atLeast(effective_fork, .cancun) and options.require_system_contracts) {
+        return error.MissingParentBeaconBlockRoot;
     }
 
-    if (atLeast(effective_fork, .prague)) {
+    if (prague_rules) {
         const parent_hash = options.parent_hash orelse return error.MissingParentHash;
-        try applyHistoricalBlockHashSystemCallWithContext(allocator, sm, host_iface, effective_block_ctx, system_call_fork, parent_hash);
+        try applyHistoricalBlockHashSystemCallInternal(allocator, sm, host_iface, effective_block_ctx, system_call_fork, parent_hash, block_evm);
     }
+    if (prof) |p| p.system_calls_pre_ns +|= telemetry.elapsedNs(t_sys_pre);
 
     var receipts = std.array_list.Managed(primitives.Receipt.Receipt).init(allocator);
     errdefer {
@@ -323,13 +480,13 @@ pub fn buildBlockWithOptions(
     const blob_gas_cap: ?u64 = if (atLeast(effective_fork, .cancun))
         blob_fee.blobParamsForFork(
             options.hardfork_config orelse hardfork_schedule.MAINNET_CHAIN_CONFIG,
-            evmHardforkFromBlockBuilderFork(effective_fork),
+            execution_fork,
             effective_block_ctx.block_timestamp,
         ).max_blob_gas
     else
         null;
 
-    for (transactions, 0..) |item, tx_index| {
+    for (transactions, 0..) |*item, tx_index| {
         // A transaction that does not fit the remaining gas or blob gas makes
         // a supplied block invalid. Only candidate selection
         // (`skip_invalid_transactions`) may leave it out.
@@ -351,7 +508,7 @@ pub fn buildBlockWithOptions(
         // EIP-7934: leave out a transaction that would push the encoded block
         // past the cap. Smaller transactions later in the list may still fit.
         // A supplied list was already checked whole above.
-        const item_rlp_size = transactionRlpSize(options, item, tx_index, effective_block_ctx.chain_id);
+        const item_rlp_size = transactionRlpSize(&options, item, tx_index, effective_block_ctx.chain_id);
         if (osaka_rules and
             blockRlpSize(block_rlp_payload_size, transactions_rlp_payload_size +| item_rlp_size) > MAX_RLP_BLOCK_SIZE)
         {
@@ -369,12 +526,10 @@ pub fn buildBlockWithOptions(
             .blob_gas_price = item.blob_gas_price,
             .max_fee_per_blob_gas = item.max_fee_per_blob_gas,
             .blob_versioned_hashes = item.blob_versioned_hashes,
-            .hardfork_override = if (options.hardfork_config) |config|
-                tx_processor.resolveHardforkWithConfig(config, effective_block_ctx)
-            else
-                null,
+            .hardfork_override = execution_fork,
             .remaining_block_gas = remaining,
             .canonical_tx_hash = item.tx_hash,
+            .reusable_evm = block_evm,
             .touched_accounts = if (preserved_empty_accounts != null) &touched_accounts else null,
         };
 
@@ -420,7 +575,7 @@ pub fn buildBlockWithOptions(
             errdefer receipt.deinit(allocator);
             const gas_used_u64 = std.math.cast(u64, receipt.gas_used) orelse return error.GasOverflow;
             const next_gas_used = std.math.add(u64, total_gas_used, gas_used_u64) catch return error.GasOverflow;
-            const next_blob_gas_used = std.math.add(u64, total_blob_gas_used, try receiptBlobGasUsed(receipt)) catch
+            const next_blob_gas_used = std.math.add(u64, total_blob_gas_used, try receiptBlobGasUsed(&receipt)) catch
                 return error.BlobGasOverflow;
             if (receipts.items.len > std.math.maxInt(u32)) return error.TooManyTransactions;
             // Before Byzantium (EIP-658) a receipt commits to the state
@@ -432,7 +587,7 @@ pub fn buildBlockWithOptions(
                     try pruneEmptyAccounts(allocator, sm, accounts, &touched_accounts);
                 }
                 receipt.status = null;
-                receipt.root = try computeStateRootForFork(allocator, sm, effective_fork);
+                receipt.root = try computeStateRootForForkWithCache(allocator, sm, effective_fork, options.storage_trie_cache);
             }
             total_gas_used = next_gas_used;
             total_blob_gas_used = next_blob_gas_used;
@@ -446,6 +601,7 @@ pub fn buildBlockWithOptions(
 
     // Execution-specs `apply_body` order: transactions, withdrawals (EIP-4895),
     // then general purpose requests (EIP-7685).
+    const t_wd = if (prof != null) telemetry.nowNs() else 0;
     var withdrawals_root: ?[32]u8 = null;
     if (atLeast(effective_fork, .shanghai)) {
         const withdrawals = options.withdrawals orelse return error.MissingWithdrawals;
@@ -454,10 +610,11 @@ pub fn buildBlockWithOptions(
     } else if (options.withdrawals != null) {
         return error.WithdrawalsBeforeShanghai;
     }
+    if (prof) |p| p.withdrawals_ns +|= telemetry.elapsedNs(t_wd);
 
-    const prague_rules = atLeast(effective_fork, .prague);
     var system_requests = PragueSystemRequests{};
     defer system_requests.deinit(allocator);
+    const t_sys_post = if (prof != null) telemetry.nowNs() else 0;
     if (prague_rules) {
         system_requests = try collectPragueSystemCallRequests(
             allocator,
@@ -466,6 +623,7 @@ pub fn buildBlockWithOptions(
             effective_block_ctx,
             system_call_fork,
             options.require_system_contracts,
+            block_evm,
         );
         system_requests.deposits = try extractDepositRequestsFrom(
             allocator,
@@ -473,23 +631,32 @@ pub fn buildBlockWithOptions(
             options.effectiveDepositContractAddress(),
         );
     }
+    if (prof) |p| p.system_calls_post_ns +|= telemetry.elapsedNs(t_sys_post);
 
     // EIP-161 clearing runs after withdrawals and system calls, so neither
     // can leave a new empty account in the state trie. It also deletes the
     // already-empty accounts a transaction touched.
+    const t_prune = if (prof != null) telemetry.nowNs() else 0;
     if (preserved_empty_accounts) |*accounts| {
         try pruneEmptyAccounts(allocator, sm, accounts, &touched_accounts);
     }
+    if (prof) |p| p.prune_empty_ns +|= telemetry.elapsedNs(t_prune);
 
     if (!atLeast(effective_fork, .paris)) {
-        try applyMinerReward(sm, block_ctx.block_coinbase, effective_fork);
+        try applyMinerReward(sm, effective_block_ctx.block_coinbase, effective_fork);
     }
 
+    const t_txs_root = if (prof != null) telemetry.nowNs() else 0;
     const transactions_root = try computeIncludedTransactionsRoot(allocator, transactions, included_tx_indexes.items);
+    if (prof) |p| p.txs_root_ns +|= telemetry.elapsedNs(t_txs_root);
+
+    const t_rcpt_root = if (prof != null) telemetry.nowNs() else 0;
     const receipts_root = try computeReceiptsRoot(allocator, receipts.items);
     const logs_bloom = aggregateLogsBloom(receipts.items);
+    if (prof) |p| p.receipts_root_ns +|= telemetry.elapsedNs(t_rcpt_root);
+
     const effective_requests = requestsWithPragueSystemOutputs(options.requests, system_requests);
-    const requests_hash = if (prague_rules or hasAnyRequests(effective_requests))
+    const requests_hash = if (prague_rules)
         computeRequestsHash(effective_requests)
     else
         null;
@@ -497,7 +664,12 @@ pub fn buildBlockWithOptions(
     errdefer freeExecutionRequests(allocator, execution_requests);
     if (prague_rules) execution_requests = try encodeExecutionRequests(allocator, effective_requests);
 
-    const state_root = try computeStateRootForFork(allocator, sm, effective_fork);
+    const t_state_root = if (prof != null) telemetry.nowNs() else 0;
+    const state_root = try computeStateRootForForkWithCache(allocator, sm, effective_fork, options.storage_trie_cache);
+    if (prof) |p| {
+        const sr_total = telemetry.elapsedNs(t_state_root);
+        p.state_root_ns +|= sr_total -| p.storage_roots_ns;
+    }
     if (options.state_root) |expected_state_root| {
         if (!std.mem.eql(u8, &state_root, &expected_state_root)) return error.InvalidStateRoot;
     }
@@ -518,6 +690,8 @@ pub fn buildBlockWithOptions(
     if (options.dev_runtime) |runtime| {
         runtime.clearNextBlockOverrides();
     }
+
+    block_scope.end(owned_receipts.len, total_gas_used);
 
     return BlockResult{
         .receipts = owned_receipts,
@@ -548,7 +722,11 @@ pub fn validateBlockRlpSize(block_rlp_size: usize, fork: Hardfork) error{BlockRl
 /// `type || rlp(payload)` for a typed one. Exact when the signature fields and
 /// `chain_id` are those of the signed envelope; performs no allocation.
 pub fn executionTxRlpSize(item: tx_processor.ExecutionTx, chain_id: u256) usize {
-    const tx = item.tx;
+    return executionTxRlpSizePtr(&item, chain_id);
+}
+
+fn executionTxRlpSizePtr(item: *const tx_processor.ExecutionTx, chain_id: u256) usize {
+    const tx = &item.tx;
     // Fields common to every type: nonce, gas limit, to, value, data, r, s.
     var payload: usize = rlpUintSize(tx.nonce) +| rlpUintSize(tx.gas_limit) +|
         (if (tx.to == null) @as(usize, 1) else 21) +|
@@ -590,13 +768,13 @@ pub fn executionTxRlpSize(item: tx_processor.ExecutionTx, chain_id: u256) usize 
 }
 
 fn transactionRlpSize(
-    options: BuildBlockOptions,
-    item: tx_processor.ExecutionTx,
+    options: *const BuildBlockOptions,
+    item: *const tx_processor.ExecutionTx,
     tx_index: usize,
     chain_id: u256,
 ) usize {
     if (options.transaction_rlp_sizes) |sizes| return sizes[tx_index];
-    return executionTxRlpSize(item, chain_id);
+    return executionTxRlpSizePtr(item, chain_id);
 }
 
 /// Payload of the block list excluding transactions: the header (exact size
@@ -740,11 +918,27 @@ pub fn validateBlock(allocator: std.mem.Allocator, input: BlockValidationInput) 
         return error.MissingParentBeaconBlockRoot;
     }
 
+    const evm_fork = evmHardforkFromBlockBuilderFork(input.fork);
     // EIP-7825: an Osaka block holding a transaction above the cap is invalid
     // whatever its roots say.
-    for (input.execution_transactions) |item| {
-        tx_processor.validateTransactionGasLimit(item.tx.gas_limit, evmHardforkFromBlockBuilderFork(input.fork)) catch
-            return error.TransactionGasLimitExceeded;
+    if (input.execution_transactions.len > 0) {
+        for (input.execution_transactions) |*item| {
+            tx_processor.validateTransactionGasLimit(item.tx.gas_limit, evm_fork) catch
+                return error.TransactionGasLimitExceeded;
+        }
+    } else if (evm_fork.isAtLeast(.OSAKA)) {
+        if (input.transaction_envelopes) |envelopes| {
+            for (envelopes) |env| {
+                const decoded = tx_encoding.decodeEnvelope(allocator, env.raw) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    else => return error.InvalidTransactionEnvelope,
+                };
+                defer decoded.deinit(allocator);
+                const tx = tx_encoding.envelopeToLegacyLikeTx(decoded);
+                tx_processor.validateTransactionGasLimit(tx.gas_limit, evm_fork) catch
+                    return error.TransactionGasLimitExceeded;
+            }
+        }
     }
 
     const tx_count = if (input.transaction_envelopes) |envelopes| envelopes.len else input.execution_transactions.len;
@@ -759,12 +953,12 @@ pub fn validateBlock(allocator: std.mem.Allocator, input: BlockValidationInput) 
         return error.InvalidTransactionsRoot;
     }
 
-    const receipts_root = try computeReceiptsRoot(allocator, input.receipts);
+    const receipts_root = input.precomputed_receipts_root orelse try computeReceiptsRoot(allocator, input.receipts);
     if (!std.mem.eql(u8, &receipts_root, &input.header.receipts_root)) {
         return error.InvalidReceiptsRoot;
     }
 
-    const logs_bloom = aggregateLogsBloom(input.receipts);
+    const logs_bloom = input.precomputed_logs_bloom orelse aggregateLogsBloom(input.receipts);
     if (!std.mem.eql(u8, &logs_bloom, &input.header.logs_bloom)) {
         return error.InvalidLogsBloom;
     }
@@ -926,11 +1120,13 @@ pub fn computeTransactionsRoot(
     defer arena.deinit();
     const arena_alloc = arena.allocator();
 
+    const key_bufs = try arena_alloc.alloc([9]u8, transactions.len);
     const keys = try arena_alloc.alloc([]const u8, transactions.len);
     const values = try arena_alloc.alloc([]const u8, transactions.len);
 
-    for (transactions, 0..) |item, i| {
-        keys[i] = try primitives.Rlp.encode(arena_alloc, @as(u64, @intCast(i)));
+    for (transactions, 0..) |*item, i| {
+        const key_len = writeRlpUint(&key_bufs[i], 0, @as(u64, @intCast(i)));
+        keys[i] = key_bufs[i][0..key_len];
         // The trie commits to the signed EIP-2718 envelope. Re-encoding as
         // legacy is correct only for a legacy transaction, so it is the
         // fallback for callers that carry no canonical bytes.
@@ -945,32 +1141,42 @@ fn computeIncludedTransactionsRoot(
     transactions: []const tx_processor.ExecutionTx,
     included_tx_indexes: []const usize,
 ) ![32]u8 {
-    const included = try allocator.alloc(tx_processor.ExecutionTx, included_tx_indexes.len);
-    defer allocator.free(included);
+    if (included_tx_indexes.len == 0) return primitives.BlockHeader.EMPTY_TRANSACTIONS_ROOT;
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const arena_alloc = arena.allocator();
+
+    const key_bufs = try arena_alloc.alloc([9]u8, included_tx_indexes.len);
+    const keys = try arena_alloc.alloc([]const u8, included_tx_indexes.len);
+    const values = try arena_alloc.alloc([]const u8, included_tx_indexes.len);
 
     for (included_tx_indexes, 0..) |tx_index, out_index| {
         if (tx_index >= transactions.len) return error.InvalidIncludedTransactionIndex;
-        included[out_index] = transactions[tx_index];
+        const key_len = writeRlpUint(&key_bufs[out_index], 0, @as(u64, @intCast(out_index)));
+        keys[out_index] = key_bufs[out_index][0..key_len];
+        const item = &transactions[tx_index];
+        values[out_index] = item.raw orelse try tx_encoding.encodeLegacyTransactionEnvelope(arena_alloc, item.tx);
     }
 
-    return computeTransactionsRoot(allocator, included);
+    return primitives.TrieHash.trie_root(arena_alloc, keys, values);
 }
 
 pub fn computeRawTransactionsRoot(
     allocator: std.mem.Allocator,
     transactions: []const primitives.BlockBody.TransactionData,
 ) ![32]u8 {
-    // One arena owns every key: a single free on both the success and the
-    // error path, so no key can be freed twice or leaked.
+    if (transactions.len == 0) return primitives.BlockHeader.EMPTY_TRANSACTIONS_ROOT;
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
     const arena_alloc = arena.allocator();
 
+    const key_bufs = try arena_alloc.alloc([9]u8, transactions.len);
     const keys = try arena_alloc.alloc([]const u8, transactions.len);
     const values = try arena_alloc.alloc([]const u8, transactions.len);
 
     for (transactions, 0..) |item, i| {
-        keys[i] = try primitives.Rlp.encode(arena_alloc, @as(u64, @intCast(i)));
+        const key_len = writeRlpUint(&key_bufs[i], 0, @as(u64, @intCast(i)));
+        keys[i] = key_bufs[i][0..key_len];
         values[i] = item.raw;
     }
 
@@ -986,12 +1192,14 @@ pub fn computeReceiptsRoot(
     defer arena.deinit();
     const arena_alloc = arena.allocator();
 
+    const key_bufs = try arena_alloc.alloc([9]u8, receipts.len);
     const keys = try arena_alloc.alloc([]const u8, receipts.len);
     const values = try arena_alloc.alloc([]const u8, receipts.len);
 
-    for (receipts, 0..) |receipt, i| {
-        keys[i] = try primitives.Rlp.encode(arena_alloc, @as(u64, @intCast(i)));
-        values[i] = try encodeReceiptEnvelope(arena_alloc, receipt);
+    for (receipts, 0..) |*receipt, i| {
+        const key_len = writeRlpUint(&key_bufs[i], 0, @as(u64, @intCast(i)));
+        keys[i] = key_bufs[i][0..key_len];
+        values[i] = try encodeReceiptEnvelopePtr(arena_alloc, receipt);
     }
 
     return primitives.TrieHash.trie_root(arena_alloc, keys, values);
@@ -1009,53 +1217,93 @@ pub fn computeStateRootForFork(
     sm: *state_manager.StateManager,
     fork: Hardfork,
 ) ![32]u8 {
+    return computeStateRootForForkWithCache(allocator, sm, fork, null);
+}
+
+fn computeStateRootForForkWithCache(
+    allocator: std.mem.Allocator,
+    sm: *state_manager.StateManager,
+    fork: Hardfork,
+    storage_trie_cache: ?*StorageTrieCache,
+) ![32]u8 {
     _ = fork;
+
+    const code_count = sm.journaled_state.contract_cache.cache.count();
+    const storage_count = sm.journaled_state.storage_cache.cache.count();
+    const acct_count = sm.journaled_state.account_cache.cache.count();
+    if (acct_count == 0 and code_count == 0 and storage_count == 0) {
+        return primitives.State.EMPTY_TRIE_ROOT;
+    }
 
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
     const arena_alloc = arena.allocator();
 
+    // Fast path: no cached code or storage overlays — iterate account_cache directly with zero HashMap merge.
+    if (code_count == 0 and storage_count == 0) {
+        const keys = try arena_alloc.alloc([]const u8, acct_count);
+        const values = try arena_alloc.alloc([]const u8, acct_count);
+        const rlp_bufs = try arena_alloc.alloc([110]u8, acct_count);
+        var idx: usize = 0;
+        var account_it = sm.accountIterator();
+        while (account_it.next()) |entry| {
+            const account = entry.value_ptr.*;
+            keys[idx] = entry.key_ptr.bytes[0..];
+            values[idx] = encodeAccountRlpBuf(
+                &rlp_bufs[idx],
+                account.nonce,
+                account.balance,
+                normalizedStorageRoot(account.storage_root),
+                normalizedCodeHash(account.code_hash),
+            );
+            idx += 1;
+        }
+        return try primitives.TrieHash.secure_trie_root(arena_alloc, keys[0..idx], values[0..idx]);
+    }
+
     var addresses = std.AutoHashMap(primitives.Address, void).init(arena_alloc);
+    try addresses.ensureTotalCapacity(@intCast(acct_count + code_count + storage_count));
 
     var account_it = sm.accountIterator();
     while (account_it.next()) |entry| {
-        try addresses.put(entry.key_ptr.*, {});
+        addresses.putAssumeCapacity(entry.key_ptr.*, {});
     }
 
     var code_it = sm.journaled_state.contract_cache.cache.keyIterator();
     while (code_it.next()) |address| {
-        try addresses.put(address.*, {});
+        addresses.putAssumeCapacity(address.*, {});
     }
 
     var storage_it = sm.journaled_state.storage_cache.cache.keyIterator();
     while (storage_it.next()) |address| {
-        try addresses.put(address.*, {});
+        addresses.putAssumeCapacity(address.*, {});
     }
 
     const cap = addresses.count();
-    var keys = try std.ArrayList([]const u8).initCapacity(arena_alloc, cap);
-    var values = try std.ArrayList([]const u8).initCapacity(arena_alloc, cap);
+    const keys = try arena_alloc.alloc([]const u8, cap);
+    const values = try arena_alloc.alloc([]const u8, cap);
+    const rlp_bufs = try arena_alloc.alloc([110]u8, cap);
 
+    var idx: usize = 0;
     var address_it = addresses.keyIterator();
     while (address_it.next()) |address_ptr| {
         const address = address_ptr.*;
         const account = sm.journaled_state.account_cache.get(address) orelse state_manager.AccountState.init();
-        const storage_root = try computeAccountStorageRoot(arena_alloc, sm, address, account.storage_root);
+        const storage_root = try computeAccountStorageRootWithCache(arena_alloc, sm, address, account.storage_root, storage_trie_cache);
         const code_hash = computeAccountCodeHash(sm, address, account.code_hash);
 
-        try appendAccountTrieEntry(
-            arena_alloc,
-            &keys,
-            &values,
-            address,
+        keys[idx] = address_ptr.bytes[0..];
+        values[idx] = encodeAccountRlpBuf(
+            &rlp_bufs[idx],
             account.nonce,
             account.balance,
             storage_root,
             code_hash,
         );
+        idx += 1;
     }
 
-    return try primitives.TrieHash.secure_trie_root(arena_alloc, keys.items, values.items);
+    return try primitives.TrieHash.secure_trie_root(arena_alloc, keys[0..idx], values[0..idx]);
 }
 
 pub fn computeStorageRoot(
@@ -1075,8 +1323,24 @@ pub fn collectEmptyAccounts(
 
     var account_it = sm.accountIterator();
     while (account_it.next()) |entry| {
-        if (cachedAccountIsEmpty(sm, entry.key_ptr.*)) {
+        if (cachedAccountStateIsEmpty(sm, entry.key_ptr.*, entry.value_ptr)) {
             try preserved.put(entry.key_ptr.*, {});
+        }
+    }
+    var code_it = sm.journaled_state.contract_cache.cache.keyIterator();
+    while (code_it.next()) |address_ptr| {
+        const address = address_ptr.*;
+        if (sm.journaled_state.account_cache.has(address)) continue;
+        if (cachedAccountIsEmpty(sm, address)) {
+            try preserved.put(address, {});
+        }
+    }
+    var storage_it = sm.journaled_state.storage_cache.cache.keyIterator();
+    while (storage_it.next()) |address_ptr| {
+        const address = address_ptr.*;
+        if (sm.journaled_state.account_cache.has(address) or sm.journaled_state.contract_cache.has(address)) continue;
+        if (cachedAccountIsEmpty(sm, address)) {
+            try preserved.put(address, {});
         }
     }
 
@@ -1104,51 +1368,77 @@ pub fn pruneEmptyAccounts(
     preserved: *const std.AutoHashMap(primitives.Address, void),
     touched: ?*const std.AutoHashMap(primitives.Address, void),
 ) !void {
-    var addresses = std.AutoHashMap(primitives.Address, void).init(allocator);
-    defer addresses.deinit();
+    var stack_buf: [16]primitives.Address = undefined;
+    var stack_len: usize = 0;
+    var heap_list = std.ArrayList(primitives.Address){};
+    defer heap_list.deinit(allocator);
+
+    const recordDelete = struct {
+        fn add(
+            alloc: std.mem.Allocator,
+            buf: *[16]primitives.Address,
+            len: *usize,
+            list: *std.ArrayList(primitives.Address),
+            addr: primitives.Address,
+        ) !void {
+            if (len.* < buf.len) {
+                buf[len.*] = addr;
+                len.* += 1;
+            } else {
+                try list.append(alloc, addr);
+            }
+        }
+    }.add;
 
     var account_it = sm.accountIterator();
     while (account_it.next()) |entry| {
-        try addresses.put(entry.key_ptr.*, {});
+        const address = entry.key_ptr.*;
+        if (!cachedAccountStateIsEmpty(sm, address, entry.value_ptr)) continue;
+        const was_touched = if (touched) |set| set.contains(address) else false;
+        if (preserved.contains(address) and !was_touched) continue;
+        try recordDelete(allocator, &stack_buf, &stack_len, &heap_list, address);
     }
     var code_it = sm.journaled_state.contract_cache.cache.keyIterator();
-    while (code_it.next()) |address| {
-        try addresses.put(address.*, {});
-    }
-    var storage_it = sm.journaled_state.storage_cache.cache.keyIterator();
-    while (storage_it.next()) |address| {
-        try addresses.put(address.*, {});
-    }
-
-    var address_it = addresses.keyIterator();
-    while (address_it.next()) |address_ptr| {
+    while (code_it.next()) |address_ptr| {
         const address = address_ptr.*;
+        if (sm.journaled_state.account_cache.has(address)) continue;
         if (!cachedAccountIsEmpty(sm, address)) continue;
         const was_touched = if (touched) |set| set.contains(address) else false;
         if (preserved.contains(address) and !was_touched) continue;
-        removeCachedAccount(sm, address);
+        try recordDelete(allocator, &stack_buf, &stack_len, &heap_list, address);
     }
+    var storage_it = sm.journaled_state.storage_cache.cache.keyIterator();
+    while (storage_it.next()) |address_ptr| {
+        const address = address_ptr.*;
+        if (sm.journaled_state.account_cache.has(address) or sm.journaled_state.contract_cache.has(address)) continue;
+        if (!cachedAccountIsEmpty(sm, address)) continue;
+        const was_touched = if (touched) |set| set.contains(address) else false;
+        if (preserved.contains(address) and !was_touched) continue;
+        try recordDelete(allocator, &stack_buf, &stack_len, &heap_list, address);
+    }
+
+    for (stack_buf[0..stack_len]) |address| removeCachedAccount(sm, address);
+    for (heap_list.items) |address| removeCachedAccount(sm, address);
 }
 
+/// EIP-161 emptiness: an account is empty iff `nonce == 0`, `balance == 0`,
+/// and `code_hash == EMPTY_CODE_HASH` (storage is excluded by EIP-161).
 fn cachedAccountIsEmpty(sm: *state_manager.StateManager, address: primitives.Address) bool {
     const account = sm.journaled_state.account_cache.get(address) orelse state_manager.AccountState.init();
+    return cachedAccountStateIsEmpty(sm, address, &account);
+}
+
+fn cachedAccountStateIsEmpty(
+    sm: *state_manager.StateManager,
+    address: primitives.Address,
+    account: *const state_manager.AccountState,
+) bool {
     if (account.nonce != 0 or account.balance != 0) return false;
 
     if (sm.journaled_state.contract_cache.get(address)) |code| {
         if (code.len != 0) return false;
     } else if (!std.mem.eql(u8, &account.code_hash, &primitives.Hash.ZERO) and
         !std.mem.eql(u8, &account.code_hash, &primitives.State.EMPTY_CODE_HASH))
-    {
-        return false;
-    }
-
-    if (sm.journaled_state.storage_cache.cache.getPtr(address)) |slots| {
-        var it = slots.valueIterator();
-        while (it.next()) |value| {
-            if (value.* != 0) return false;
-        }
-    } else if (!std.mem.eql(u8, &account.storage_root, &primitives.Hash.ZERO) and
-        !std.mem.eql(u8, &account.storage_root, &primitives.State.EMPTY_TRIE_ROOT))
     {
         return false;
     }
@@ -1160,29 +1450,44 @@ pub fn computeWithdrawalsRoot(
     allocator: std.mem.Allocator,
     withdrawals: []const primitives.BlockBody.Withdrawal,
 ) ![32]u8 {
-    // One arena owns every key and value: a single free on both the success
-    // and the error path, so nothing can be freed twice or leaked.
+    if (withdrawals.len == 0) return primitives.BlockHeader.EMPTY_WITHDRAWALS_ROOT;
+
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
     const arena_alloc = arena.allocator();
 
-    const keys = try arena_alloc.alloc([]const u8, withdrawals.len);
-    const values = try arena_alloc.alloc([]const u8, withdrawals.len);
+    var stack_key_bufs: [16][9]u8 = undefined;
+    var stack_val_bufs: [16][64]u8 = undefined;
+    var stack_keys: [16][]const u8 = undefined;
+    var stack_vals: [16][]const u8 = undefined;
+
+    const use_heap = withdrawals.len > stack_keys.len;
+    const key_bufs = if (use_heap) try arena_alloc.alloc([9]u8, withdrawals.len) else stack_key_bufs[0..withdrawals.len];
+    const val_bufs = if (use_heap) try arena_alloc.alloc([64]u8, withdrawals.len) else stack_val_bufs[0..withdrawals.len];
+    const keys = if (use_heap) try arena_alloc.alloc([]const u8, withdrawals.len) else stack_keys[0..withdrawals.len];
+    const values = if (use_heap) try arena_alloc.alloc([]const u8, withdrawals.len) else stack_vals[0..withdrawals.len];
 
     for (withdrawals, 0..) |withdrawal, i| {
-        keys[i] = try primitives.Rlp.encode(arena_alloc, @as(u64, @intCast(i)));
-        values[i] = try encodeWithdrawal(arena_alloc, withdrawal);
+        const key_len = writeRlpUint(&key_bufs[i], 0, @as(u64, @intCast(i)));
+        keys[i] = key_bufs[i][0..key_len];
+        values[i] = encodeWithdrawalBuf(&val_bufs[i], withdrawal);
     }
 
     return primitives.TrieHash.trie_root(arena_alloc, keys, values);
 }
 
 pub fn aggregateLogsBloom(receipts: []const primitives.Receipt.Receipt) [256]u8 {
-    var logs_bloom: [256]u8 = [_]u8{0} ** 256;
-    for (receipts) |receipt| {
-        for (receipt.logs_bloom, 0..) |byte, i| {
-            logs_bloom[i] |= byte;
+    const Vec = @Vector(32, u8);
+    var acc: [8]Vec = [_]Vec{@splat(0)} ** 8;
+    for (receipts) |*receipt| {
+        inline for (0..8) |chunk| {
+            const slice: Vec = receipt.logs_bloom[chunk * 32 ..][0..32].*;
+            acc[chunk] |= slice;
         }
+    }
+    var logs_bloom: [256]u8 = undefined;
+    inline for (0..8) |chunk| {
+        logs_bloom[chunk * 32 ..][0..32].* = acc[chunk];
     }
     return logs_bloom;
 }
@@ -1238,6 +1543,26 @@ pub fn applyBeaconRootsSystemCallWithContext(
     hardfork: guillotine_mini.Hardfork,
     parent_beacon_block_root: [32]u8,
 ) !void {
+    return applyBeaconRootsSystemCallInternal(
+        allocator,
+        sm,
+        host_iface,
+        block_ctx,
+        hardfork,
+        parent_beacon_block_root,
+        null,
+    );
+}
+
+fn applyBeaconRootsSystemCallInternal(
+    allocator: std.mem.Allocator,
+    sm: *state_manager.StateManager,
+    host_iface: guillotine_mini.HostInterface,
+    block_ctx: guillotine_mini.BlockContext,
+    hardfork: guillotine_mini.Hardfork,
+    parent_beacon_block_root: [32]u8,
+    reusable_evm: ?*evm_backend.ReusableEvm,
+) !void {
     const output = try runSystemContractCallWithMode(
         allocator,
         sm,
@@ -1248,6 +1573,7 @@ pub fn applyBeaconRootsSystemCallWithContext(
         &parent_beacon_block_root,
         .unchecked,
         false,
+        reusable_evm,
     );
     if (output) |bytes| allocator.free(bytes);
 }
@@ -1283,6 +1609,26 @@ pub fn applyHistoricalBlockHashSystemCallWithContext(
     hardfork: guillotine_mini.Hardfork,
     parent_hash: [32]u8,
 ) !void {
+    return applyHistoricalBlockHashSystemCallInternal(
+        allocator,
+        sm,
+        host_iface,
+        block_ctx,
+        hardfork,
+        parent_hash,
+        null,
+    );
+}
+
+fn applyHistoricalBlockHashSystemCallInternal(
+    allocator: std.mem.Allocator,
+    sm: *state_manager.StateManager,
+    host_iface: guillotine_mini.HostInterface,
+    block_ctx: guillotine_mini.BlockContext,
+    hardfork: guillotine_mini.Hardfork,
+    parent_hash: [32]u8,
+    reusable_evm: ?*evm_backend.ReusableEvm,
+) !void {
     if (block_ctx.block_number == 0) return;
 
     const output = try runSystemContractCallWithMode(
@@ -1295,6 +1641,7 @@ pub fn applyHistoricalBlockHashSystemCallWithContext(
         &parent_hash,
         .unchecked,
         false,
+        reusable_evm,
     );
     if (output) |bytes| allocator.free(bytes);
 }
@@ -1330,7 +1677,7 @@ pub fn collectPragueRequestsSystemCalls(
     block_ctx: guillotine_mini.BlockContext,
     hardfork: guillotine_mini.Hardfork,
 ) !PragueSystemRequests {
-    return collectPragueSystemCallRequests(allocator, sm, host_iface, block_ctx, hardfork, false);
+    return collectPragueSystemCallRequests(allocator, sm, host_iface, block_ctx, hardfork, false, null);
 }
 
 /// The EIP-7002 and EIP-7251 system calls. With `require_system_contracts` a
@@ -1343,6 +1690,7 @@ fn collectPragueSystemCallRequests(
     block_ctx: guillotine_mini.BlockContext,
     hardfork: guillotine_mini.Hardfork,
     require_system_contracts: bool,
+    reusable_evm: ?*evm_backend.ReusableEvm,
 ) !PragueSystemRequests {
     var requests = PragueSystemRequests{};
     errdefer requests.deinit(allocator);
@@ -1357,6 +1705,7 @@ fn collectPragueSystemCallRequests(
         &.{},
         .checked,
         require_system_contracts,
+        reusable_evm,
     );
     requests.consolidations = try runSystemContractCallWithMode(
         allocator,
@@ -1368,6 +1717,7 @@ fn collectPragueSystemCallRequests(
         &.{},
         .checked,
         require_system_contracts,
+        reusable_evm,
     );
     return requests;
 }
@@ -1409,6 +1759,7 @@ pub fn collectPragueRequestsWithOptions(
         block_ctx,
         hardfork,
         options.require_system_contracts,
+        null,
     );
     errdefer requests.deinit(allocator);
     requests.deposits = try extractDepositRequestsFromLogs(allocator, logs, options.deposit_contract_address);
@@ -1439,7 +1790,7 @@ pub fn extractDepositRequestsFrom(
     var deposits = std.ArrayList(u8){};
     errdefer deposits.deinit(allocator);
 
-    for (receipts) |receipt| {
+    for (receipts) |*receipt| {
         try appendDepositRequests(allocator, &deposits, receipt.logs, deposit_contract_address);
     }
 
@@ -1563,27 +1914,18 @@ pub fn collectBlockExecutionRequestsWithOptions(
 ) ![][]u8 {
     if (!atLeast(hardfork, .prague)) return try allocator.alloc([]u8, 0);
 
-    var log_count: usize = 0;
-    for (receipts) |receipt| log_count += receipt.logs.len;
-    const logs = try allocator.alloc(primitives.EventLog.EventLog, log_count);
-    defer allocator.free(logs);
-    var log_index: usize = 0;
-    for (receipts) |receipt| {
-        @memcpy(logs[log_index..][0..receipt.logs.len], receipt.logs);
-        log_index += receipt.logs.len;
-    }
-
     var adapter = host_adapter.HostAdapter{ .state = sm };
-    var requests = try collectPragueRequestsWithOptions(
+    var requests = try collectPragueSystemCallRequests(
         allocator,
         sm,
         adapter.hostInterface(),
         block_ctx,
         evmHardforkFromBlockBuilderFork(hardfork),
-        logs,
-        options,
+        options.require_system_contracts,
+        null,
     );
     defer requests.deinit(allocator);
+    requests.deposits = try extractDepositRequestsFrom(allocator, receipts, options.deposit_contract_address);
 
     return encodeExecutionRequests(allocator, requestsWithPragueSystemOutputs(.{}, requests));
 }
@@ -1634,8 +1976,13 @@ pub fn computeRequestsHashFromRawRequests(
     allocator: std.mem.Allocator,
     requests: []const []const u8,
 ) ![32]u8 {
-    const order = try allocator.alloc(usize, requests.len);
-    defer allocator.free(order);
+    var stack_order: [16]usize = undefined;
+    const heap_order: ?[]usize = if (requests.len > stack_order.len)
+        try allocator.alloc(usize, requests.len)
+    else
+        null;
+    defer if (heap_order) |buf| allocator.free(buf);
+    const order: []usize = heap_order orelse stack_order[0..requests.len];
     for (order, 0..) |*slot, index| slot.* = index;
 
     // Stable, so requests that share a type keep their given order.
@@ -1651,7 +1998,18 @@ pub fn computeRequestsHashFromRawRequests(
             return self.typeOf(lhs) < self.typeOf(rhs);
         }
     };
-    std.mem.sort(usize, order, Context{ .requests = requests }, Context.lessThan);
+    // Stable insertion sort so requests that share a type keep their given order
+    // without pulling in a ~24 KiB generic block-sort instantiation.
+    const ctx = Context{ .requests = requests };
+    var i: usize = 1;
+    while (i < order.len) : (i += 1) {
+        const key = order[i];
+        var j = i;
+        while (j > 0 and ctx.lessThan(key, order[j - 1])) : (j -= 1) {
+            order[j] = order[j - 1];
+        }
+        order[j] = key;
+    }
 
     var outer = std.crypto.hash.sha2.Sha256.init(.{});
     for (order) |index| {
@@ -1695,6 +2053,7 @@ pub fn runSystemContractCall(
         input,
         .checked,
         true,
+        null,
     )) orelse error.SystemContractMissingCode;
 }
 
@@ -1722,6 +2081,7 @@ fn runSystemContractCallWithMode(
     input: []const u8,
     mode: SystemCallMode,
     require_system_contracts: bool,
+    reusable_evm: ?*evm_backend.ReusableEvm,
 ) !?[]u8 {
     const code = try sm.getCode(to);
     if (code.len == 0) {
@@ -1741,30 +2101,60 @@ fn runSystemContractCallWithMode(
     errdefer if (!settled) sm.revert();
 
     const EvmType = guillotine_mini.Evm(.{});
-    var evm: EvmType = undefined;
-    try evm.init(
-        allocator,
-        host_iface,
-        hardfork,
-        block_ctx,
-        SYSTEM_ADDRESS,
-        0,
-        null,
-    );
-    defer evm.deinit();
+    var local_evm: EvmType = undefined;
+    const evm: *EvmType = if (reusable_evm) |slot| blk: {
+        if (!slot.initialized) {
+            try slot.evm.init(
+                slot.allocator orelse allocator,
+                host_iface,
+                hardfork,
+                block_ctx,
+                SYSTEM_ADDRESS,
+                0,
+                null,
+            );
+            slot.initialized = true;
+        }
+        slot.evm.reconfigureForTx(
+            host_iface,
+            hardfork,
+            block_ctx,
+            SYSTEM_ADDRESS,
+            0,
+            &.{},
+        );
+        break :blk &slot.evm;
+    } else blk: {
+        try local_evm.init(
+            allocator,
+            host_iface,
+            hardfork,
+            block_ctx,
+            SYSTEM_ADDRESS,
+            0,
+            null,
+        );
+        break :blk &local_evm;
+    };
+    defer if (reusable_evm == null) local_evm.deinit();
     evm.setBytecode(code);
+    evm.setAccessList(null);
 
-    var result = evm.call(.{ .call = .{
+    const result = evm.call(.{ .call = .{
         .caller = SYSTEM_ADDRESS,
         .to = to,
         .value = 0,
         .input = input,
         .gas = SYSTEM_CALL_GAS_LIMIT,
-    } }).toOwnedResult(allocator) catch return error.OutOfMemory;
-    defer result.deinit(allocator);
+    } });
 
     if (adapter) |a| {
-        if (a.takeHostError() != null) return error.SystemContractHostError;
+        if (a.takeHostError()) |host_err| {
+            return switch (host_err) {
+                .out_of_memory => error.OutOfMemory,
+                else => error.SystemContractHostError,
+            };
+        }
     }
     if (!result.success) {
         // guillotine-mini reports allocation failure as a failed call tagged
@@ -1802,10 +2192,7 @@ fn accountIsCached(sm: *state_manager.StateManager, address: primitives.Address)
 fn removeCachedAccount(sm: *state_manager.StateManager, address: primitives.Address) void {
     _ = sm.journaled_state.account_cache.delete(address);
     _ = sm.journaled_state.contract_cache.delete(address);
-    if (sm.journaled_state.storage_cache.cache.fetchRemove(address)) |entry| {
-        var slots = entry.value;
-        slots.deinit();
-    }
+    sm.journaled_state.storage_cache.deleteAccount(address);
 }
 
 pub fn computeRequestsHash(requests: RequestsByType) [32]u8 {
@@ -1826,15 +2213,25 @@ pub fn computeHeaderHashWithRequestsHash(
     header: *const primitives.BlockHeader.BlockHeader,
     requests_hash: ?[32]u8,
 ) ![32]u8 {
-    const encoded = if (requests_hash) |hash|
-        try encodeHeaderWithRequestsHash(allocator, header, hash)
-    else
-        try primitives.BlockHeader.rlpEncode(header, allocator);
+    if (requests_hash) |hash| {
+        const payload_len = try headerWithRequestsHashPayloadLen(header);
+        const total_len = rlpListEncodedLen(payload_len);
+        var stack_buf: [MAX_HEADER_RLP_SIZE]u8 = undefined;
+        if (total_len <= stack_buf.len) {
+            const written = writeHeaderWithRequestsHash(&stack_buf, header, hash, payload_len);
+            std.debug.assert(written == total_len);
+            return primitives.Hash.keccak256(stack_buf[0..written]);
+        }
+        const encoded = try allocator.alloc(u8, total_len);
+        defer allocator.free(encoded);
+        const written = writeHeaderWithRequestsHash(encoded, header, hash, payload_len);
+        std.debug.assert(written == total_len);
+        return primitives.Hash.keccak256(encoded[0..written]);
+    }
+    const encoded = try primitives.BlockHeader.rlpEncode(header, allocator);
     defer allocator.free(encoded);
 
-    var out: [32]u8 = undefined;
-    std.crypto.hash.sha3.Keccak256.hash(encoded, &out, .{});
-    return out;
+    return primitives.Hash.keccak256(encoded);
 }
 
 fn appendRequestTypeHash(hashes: *[96]u8, len: *usize, request_type: u8, request_data: []const u8) void {
@@ -1890,34 +2287,24 @@ fn addBalance(sm: *state_manager.StateManager, address: primitives.Address, amou
     try sm.setBalance(address, next);
 }
 
-fn appendAccountTrieEntry(
-    allocator: std.mem.Allocator,
-    keys: *std.ArrayList([]const u8),
-    values: *std.ArrayList([]const u8),
-    address: primitives.Address,
+fn encodeAccountRlpBuf(
+    out: *[110]u8,
     nonce: u64,
     balance: u256,
     storage_root: [32]u8,
     code_hash: [32]u8,
-) !void {
-    const account = primitives.AccountState.AccountState.from(.{
-        .nonce = nonce,
-        .balance = balance,
-        .storage_root = storage_root,
-        .code_hash = code_hash,
-    });
-
-    const key = try allocator.dupe(u8, address.bytes[0..]);
-    var key_owned = true;
-    errdefer if (key_owned) allocator.free(key);
-    const value = try account.rlpEncode(allocator);
-    var value_owned = true;
-    errdefer if (value_owned) allocator.free(value);
-
-    try keys.append(allocator, key);
-    key_owned = false;
-    try values.append(allocator, value);
-    value_owned = false;
+) []const u8 {
+    const payload_len: usize = rlpUintEncodedLen(nonce) + rlpUintEncodedLen(balance) + 33 + 33;
+    var pos = writeRlpListHeader(out, 0, payload_len);
+    pos = writeRlpUint(out, pos, nonce);
+    pos = writeRlpUint(out, pos, balance);
+    out[pos] = 0xa0;
+    @memcpy(out[pos + 1 .. pos + 33], &storage_root);
+    pos += 33;
+    out[pos] = 0xa0;
+    @memcpy(out[pos + 1 .. pos + 33], &code_hash);
+    pos += 33;
+    return out[0..pos];
 }
 
 fn computeAccountStorageRoot(
@@ -1926,41 +2313,78 @@ fn computeAccountStorageRoot(
     address: primitives.Address,
     fallback_root: [32]u8,
 ) ![32]u8 {
+    return computeAccountStorageRootWithCache(allocator, sm, address, fallback_root, null);
+}
+
+fn computeAccountStorageRootWithCache(
+    allocator: std.mem.Allocator,
+    sm: *state_manager.StateManager,
+    address: primitives.Address,
+    fallback_root: [32]u8,
+    storage_trie_cache: ?*StorageTrieCache,
+) ![32]u8 {
+    const prof = telemetry.currentBlockProfile();
+    const t0 = if (prof != null) telemetry.nowNs() else 0;
+    defer if (prof) |p| {
+        p.storage_roots_ns +|= telemetry.elapsedNs(t0);
+    };
+
+    if (sm.journaled_state.storage_cache.getCachedRoot(address)) |cached_root| {
+        if (prof) |p| p.storage_root_cache_hits += 1;
+        return cached_root;
+    }
+
     const slots = sm.journaled_state.storage_cache.cache.getPtr(address) orelse return normalizedStorageRoot(fallback_root);
-
-    var keys = std.ArrayList([]const u8){};
-    defer {
-        for (keys.items) |key| allocator.free(key);
-        keys.deinit(allocator);
+    const total = slots.count();
+    if (total == 0) {
+        sm.journaled_state.storage_cache.setCachedRoot(address, primitives.State.EMPTY_TRIE_ROOT);
+        return primitives.State.EMPTY_TRIE_ROOT;
     }
-    var values = std.ArrayList([]const u8){};
-    defer {
-        for (values.items) |value| allocator.free(value);
-        values.deinit(allocator);
+    if (prof) |p| p.storage_root_cache_misses += 1;
+
+    if (storage_trie_cache) |cache| {
+        if (total >= 16) {
+            if (prof) |p| p.storage_trie_incremental_hits += 1;
+            const root = try cache.computeRoot(address, slots);
+            sm.journaled_state.storage_cache.setCachedRoot(address, root);
+            return root;
+        }
     }
 
+    var stack_slot_bufs: [64][32]u8 = undefined;
+    var stack_val_bufs: [64][33]u8 = undefined;
+    var stack_keys: [64][]const u8 = undefined;
+    var stack_vals: [64][]const u8 = undefined;
+
+    const use_heap = total > 64;
+    const slot_bufs = if (use_heap) try allocator.alloc([32]u8, total) else stack_slot_bufs[0..total];
+    defer if (use_heap) allocator.free(slot_bufs);
+    const val_bufs = if (use_heap) try allocator.alloc([33]u8, total) else stack_val_bufs[0..total];
+    defer if (use_heap) allocator.free(val_bufs);
+    const keys = if (use_heap) try allocator.alloc([]const u8, total) else stack_keys[0..total];
+    defer if (use_heap) allocator.free(keys);
+    const values = if (use_heap) try allocator.alloc([]const u8, total) else stack_vals[0..total];
+    defer if (use_heap) allocator.free(values);
+
+    var idx: usize = 0;
     var it = slots.iterator();
     while (it.next()) |entry| {
         const value = entry.value_ptr.*;
         if (value == 0) continue;
 
-        var slot_bytes: [32]u8 = undefined;
-        std.mem.writeInt(u256, &slot_bytes, entry.key_ptr.*, .big);
-        const key = try allocator.dupe(u8, slot_bytes[0..]);
-        var key_owned = true;
-        errdefer if (key_owned) allocator.free(key);
-        const encoded_value = try primitives.Rlp.encode(allocator, value);
-        var value_owned = true;
-        errdefer if (value_owned) allocator.free(encoded_value);
-
-        try keys.append(allocator, key);
-        key_owned = false;
-        try values.append(allocator, encoded_value);
-        value_owned = false;
+        std.mem.writeInt(u256, &slot_bufs[idx], entry.key_ptr.*, .big);
+        const val_len = writeRlpUint(&val_bufs[idx], 0, value);
+        keys[idx] = slot_bufs[idx][0..];
+        values[idx] = val_bufs[idx][0..val_len];
+        idx += 1;
     }
 
-    if (keys.items.len == 0) return primitives.State.EMPTY_TRIE_ROOT;
-    return try primitives.TrieHash.secure_trie_root(allocator, keys.items, values.items);
+    const root = if (idx == 0)
+        primitives.State.EMPTY_TRIE_ROOT
+    else
+        try primitives.TrieHash.secure_trie_root(allocator, keys[0..idx], values[0..idx]);
+    sm.journaled_state.storage_cache.setCachedRoot(address, root);
+    return root;
 }
 
 fn computeAccountCodeHash(
@@ -1968,11 +2392,8 @@ fn computeAccountCodeHash(
     address: primitives.Address,
     fallback_hash: [32]u8,
 ) [32]u8 {
-    if (sm.journaled_state.contract_cache.get(address)) |code| {
-        if (code.len == 0) return primitives.State.EMPTY_CODE_HASH;
-        var code_hash: [32]u8 = undefined;
-        std.crypto.hash.sha3.Keccak256.hash(code, &code_hash, .{});
-        return code_hash;
+    if (sm.journaled_state.contract_cache.getCodeHash(address)) |cached_hash| {
+        return cached_hash;
     }
 
     return normalizedCodeHash(fallback_hash);
@@ -2069,18 +2490,25 @@ fn receiptGasUsed(receipts: []const primitives.Receipt.Receipt) !u64 {
 
 fn blobGasUsedFromReceipts(receipts: []const primitives.Receipt.Receipt) !u64 {
     var total: u64 = 0;
-    for (receipts) |receipt| {
+    for (receipts) |*receipt| {
         total = std.math.add(u64, total, try receiptBlobGasUsed(receipt)) catch return error.BlobGasOverflow;
     }
     return total;
 }
 
-fn executionTxBlobGasUsed(tx: tx_processor.ExecutionTx) !u64 {
-    const blob_gas = tx.blob_gas_used orelse return 0;
-    return std.math.cast(u64, blob_gas) orelse error.BlobGasOverflow;
+fn executionTxBlobGasUsed(tx: *const tx_processor.ExecutionTx) !u64 {
+    if (tx.blob_gas_used) |blob_gas| {
+        return std.math.cast(u64, blob_gas) orelse error.BlobGasOverflow;
+    }
+    if (tx.receipt_type == .eip4844) {
+        if (tx.blob_versioned_hashes) |hashes| {
+            return std.math.mul(u64, @as(u64, @intCast(hashes.len)), blob_fee.GAS_PER_BLOB) catch return error.BlobGasOverflow;
+        }
+    }
+    return 0;
 }
 
-fn receiptBlobGasUsed(receipt: primitives.Receipt.Receipt) !u64 {
+fn receiptBlobGasUsed(receipt: *const primitives.Receipt.Receipt) !u64 {
     const blob_gas = receipt.blob_gas_used orelse return 0;
     return std.math.cast(u64, blob_gas) orelse error.BlobGasOverflow;
 }
@@ -2088,6 +2516,13 @@ fn receiptBlobGasUsed(receipt: primitives.Receipt.Receipt) !u64 {
 pub fn encodeReceiptEnvelope(
     allocator: std.mem.Allocator,
     receipt: primitives.Receipt.Receipt,
+) ![]u8 {
+    return encodeReceiptEnvelopePtr(allocator, &receipt);
+}
+
+fn encodeReceiptEnvelopePtr(
+    allocator: std.mem.Allocator,
+    receipt: *const primitives.Receipt.Receipt,
 ) ![]u8 {
     const type_byte: ?u8 = switch (receipt.type) {
         .legacy => null,
@@ -2227,19 +2662,77 @@ fn writeRlpUint(out: []u8, pos: usize, value: anytype) usize {
     return pos + 1 + byte_len;
 }
 
-fn encodeWithdrawal(
-    allocator: std.mem.Allocator,
-    withdrawal: primitives.BlockBody.Withdrawal,
-) ![]u8 {
-    var fields = std.ArrayList([]u8){};
-    defer freeEncodedFields(allocator, &fields);
+fn encodeWithdrawalBuf(out: *[64]u8, withdrawal: primitives.BlockBody.Withdrawal) []const u8 {
+    const payload_len: usize = rlpUintEncodedLen(withdrawal.index) +
+        rlpUintEncodedLen(withdrawal.validator_index) +
+        21 +
+        rlpUintEncodedLen(withdrawal.amount);
+    var pos = writeRlpListHeader(out, 0, payload_len);
+    pos = writeRlpUint(out, pos, withdrawal.index);
+    pos = writeRlpUint(out, pos, withdrawal.validator_index);
+    pos = writeRlpBytes(out, pos, &withdrawal.address.bytes);
+    pos = writeRlpUint(out, pos, withdrawal.amount);
+    return out[0..pos];
+}
 
-    try fields.append(allocator, try primitives.Rlp.encode(allocator, withdrawal.index));
-    try fields.append(allocator, try primitives.Rlp.encode(allocator, withdrawal.validator_index));
-    try fields.append(allocator, try primitives.Rlp.encodeBytes(allocator, &withdrawal.address.bytes));
-    try fields.append(allocator, try primitives.Rlp.encode(allocator, withdrawal.amount));
+fn headerWithRequestsHashPayloadLen(
+    header: *const primitives.BlockHeader.BlockHeader,
+) !usize {
+    const base_fee = header.base_fee_per_gas orelse return error.MissingBaseFeePerGas;
+    if (header.withdrawals_root == null) return error.MissingWithdrawalsRoot;
+    const blob_gas_used = header.blob_gas_used orelse return error.MissingBlobGasUsed;
+    const excess_blob_gas = header.excess_blob_gas orelse return error.MissingExcessBlobGas;
+    if (header.parent_beacon_block_root == null) return error.MissingParentBeaconBlockRoot;
 
-    return encodeRlpListFromEncodedFields(allocator, fields.items);
+    const hash_len: usize = 33;
+    var payload_len: usize = hash_len * 2 + 21 + hash_len * 3 + rlpBytesEncodedLen(&header.logs_bloom);
+    payload_len += rlpUintEncodedLen(header.difficulty);
+    payload_len += rlpUintEncodedLen(header.number);
+    payload_len += rlpUintEncodedLen(header.gas_limit);
+    payload_len += rlpUintEncodedLen(header.gas_used);
+    payload_len += rlpUintEncodedLen(header.timestamp);
+    payload_len = std.math.add(usize, payload_len, rlpBytesEncodedLen(header.extra_data)) catch return error.RlpPayloadTooLarge;
+    payload_len += hash_len + 9; // mix_hash + nonce (8 bytes)
+    payload_len += rlpUintEncodedLen(base_fee);
+    payload_len += hash_len; // withdrawals_root
+    payload_len += rlpUintEncodedLen(blob_gas_used);
+    payload_len += rlpUintEncodedLen(excess_blob_gas);
+    payload_len += hash_len; // parent_beacon_block_root
+    payload_len += hash_len; // requests_hash
+    return payload_len;
+}
+
+fn writeHeaderWithRequestsHash(
+    out: []u8,
+    header: *const primitives.BlockHeader.BlockHeader,
+    requests_hash: [32]u8,
+    payload_len: usize,
+) usize {
+    var pos = writeRlpListHeader(out, 0, payload_len);
+    pos = writeRlpBytes(out, pos, &header.parent_hash);
+    pos = writeRlpBytes(out, pos, &header.ommers_hash);
+    pos = writeRlpBytes(out, pos, &header.beneficiary.bytes);
+    pos = writeRlpBytes(out, pos, &header.state_root);
+    pos = writeRlpBytes(out, pos, &header.transactions_root);
+    pos = writeRlpBytes(out, pos, &header.receipts_root);
+    pos = writeRlpBytes(out, pos, &header.logs_bloom);
+    pos = writeRlpUint(out, pos, header.difficulty);
+    pos = writeRlpUint(out, pos, header.number);
+    pos = writeRlpUint(out, pos, header.gas_limit);
+    pos = writeRlpUint(out, pos, header.gas_used);
+    pos = writeRlpUint(out, pos, header.timestamp);
+    pos = writeRlpBytes(out, pos, header.extra_data);
+    pos = writeRlpBytes(out, pos, &header.mix_hash);
+    pos = writeRlpBytes(out, pos, &header.nonce);
+    pos = writeRlpUint(out, pos, header.base_fee_per_gas.?);
+    const withdrawals_root = header.withdrawals_root.?;
+    pos = writeRlpBytes(out, pos, &withdrawals_root);
+    pos = writeRlpUint(out, pos, header.blob_gas_used.?);
+    pos = writeRlpUint(out, pos, header.excess_blob_gas.?);
+    const parent_beacon_block_root = header.parent_beacon_block_root.?;
+    pos = writeRlpBytes(out, pos, &parent_beacon_block_root);
+    pos = writeRlpBytes(out, pos, &requests_hash);
+    return pos;
 }
 
 fn encodeHeaderWithRequestsHash(
@@ -2247,69 +2740,12 @@ fn encodeHeaderWithRequestsHash(
     header: *const primitives.BlockHeader.BlockHeader,
     requests_hash: [32]u8,
 ) ![]u8 {
-    var fields = std.ArrayList([]u8){};
-    defer freeEncodedFields(allocator, &fields);
-
-    try fields.append(allocator, try primitives.Rlp.encodeBytes(allocator, &header.parent_hash));
-    try fields.append(allocator, try primitives.Rlp.encodeBytes(allocator, &header.ommers_hash));
-    try fields.append(allocator, try primitives.Rlp.encodeBytes(allocator, &header.beneficiary.bytes));
-    try fields.append(allocator, try primitives.Rlp.encodeBytes(allocator, &header.state_root));
-    try fields.append(allocator, try primitives.Rlp.encodeBytes(allocator, &header.transactions_root));
-    try fields.append(allocator, try primitives.Rlp.encodeBytes(allocator, &header.receipts_root));
-    try fields.append(allocator, try primitives.Rlp.encodeBytes(allocator, &header.logs_bloom));
-    try fields.append(allocator, try primitives.Rlp.encode(allocator, header.difficulty));
-    try fields.append(allocator, try primitives.Rlp.encode(allocator, header.number));
-    try fields.append(allocator, try primitives.Rlp.encode(allocator, header.gas_limit));
-    try fields.append(allocator, try primitives.Rlp.encode(allocator, header.gas_used));
-    try fields.append(allocator, try primitives.Rlp.encode(allocator, header.timestamp));
-    try fields.append(allocator, try primitives.Rlp.encodeBytes(allocator, header.extra_data));
-    try fields.append(allocator, try primitives.Rlp.encodeBytes(allocator, &header.mix_hash));
-    try fields.append(allocator, try primitives.Rlp.encodeBytes(allocator, &header.nonce));
-    try fields.append(allocator, try primitives.Rlp.encode(allocator, header.base_fee_per_gas orelse return error.MissingBaseFeePerGas));
-    const withdrawals_root = header.withdrawals_root orelse return error.MissingWithdrawalsRoot;
-    try fields.append(allocator, try primitives.Rlp.encodeBytes(allocator, &withdrawals_root));
-    try fields.append(allocator, try primitives.Rlp.encode(allocator, header.blob_gas_used orelse return error.MissingBlobGasUsed));
-    try fields.append(allocator, try primitives.Rlp.encode(allocator, header.excess_blob_gas orelse return error.MissingExcessBlobGas));
-    const parent_beacon_block_root = header.parent_beacon_block_root orelse return error.MissingParentBeaconBlockRoot;
-    try fields.append(allocator, try primitives.Rlp.encodeBytes(allocator, &parent_beacon_block_root));
-    try fields.append(allocator, try primitives.Rlp.encodeBytes(allocator, &requests_hash));
-
-    return encodeRlpListFromEncodedFields(allocator, fields.items);
-}
-
-fn encodeRlpListFromEncodedFields(
-    allocator: std.mem.Allocator,
-    fields: []const []const u8,
-) ![]u8 {
-    var total_len: usize = 0;
-    for (fields) |field| {
-        total_len = std.math.add(usize, total_len, field.len) catch return error.RlpPayloadTooLarge;
-    }
-
-    var result = std.ArrayList(u8){};
-    defer result.deinit(allocator);
-
-    if (total_len < 56) {
-        try result.append(allocator, 0xc0 + @as(u8, @intCast(total_len)));
-    } else {
-        const len_bytes = try primitives.Rlp.encodeLength(allocator, total_len);
-        defer allocator.free(len_bytes);
-        try result.append(allocator, 0xf7 + @as(u8, @intCast(len_bytes.len)));
-        try result.appendSlice(allocator, len_bytes);
-    }
-
-    for (fields) |field| {
-        try result.appendSlice(allocator, field);
-    }
-
-    return try result.toOwnedSlice(allocator);
-}
-
-fn freeEncodedFields(allocator: std.mem.Allocator, fields: *std.ArrayList([]u8)) void {
-    for (fields.items) |field| {
-        allocator.free(field);
-    }
-    fields.deinit(allocator);
+    const payload_len = try headerWithRequestsHashPayloadLen(header);
+    const total_len = rlpListEncodedLen(payload_len);
+    const out = try allocator.alloc(u8, total_len);
+    const written = writeHeaderWithRequestsHash(out, header, requests_hash, payload_len);
+    std.debug.assert(written == total_len);
+    return out;
 }
 
 fn hasAnyRequests(requests: RequestsByType) bool {
@@ -2324,13 +2760,6 @@ fn requestsWithPragueSystemOutputs(base: RequestsByType, system: PragueSystemReq
         .withdrawals = if (system.withdrawals) |bytes| bytes else base.withdrawals,
         .consolidations = if (system.consolidations) |bytes| bytes else base.consolidations,
     };
-}
-
-fn effectiveBlockBuilderFork(options: BuildBlockOptions, block_ctx: guillotine_mini.BlockContext) Hardfork {
-    if (options.hardfork_config) |config| {
-        return hardforkFromEvm(tx_processor.resolveHardforkWithConfig(config, block_ctx));
-    }
-    return options.fork;
 }
 
 fn evmHardforkFromBlockBuilderFork(fork: Hardfork) guillotine_mini.Hardfork {

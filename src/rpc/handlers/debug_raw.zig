@@ -102,6 +102,17 @@ pub fn handleGetRawTransaction(
 fn resolveSingleBlockNumber(rt: *runtime.NodeRuntime, params: ?std.json.Value) !u64 {
     const items = try rpc_parse.paramsArrayItems(params);
     if (items.len != 1) return error.InvalidParams;
+    switch (items[0]) {
+        .string => |text| {
+            if (std.mem.eql(u8, text, "safe")) {
+                return rt.engineSafeBlockNumber() orelse error.BlockUnavailable;
+            }
+            if (std.mem.eql(u8, text, "finalized")) {
+                return rt.engineFinalizedBlockNumber() orelse error.BlockUnavailable;
+            }
+        },
+        else => {},
+    }
     return rpc_parse.resolveTrustedBlockSelector(rt.head_block_number, items[0]);
 }
 
@@ -136,6 +147,85 @@ fn appendField(allocator: std.mem.Allocator, fields: *std.ArrayList([]u8), encod
     try fields.append(allocator, field);
 }
 
+fn rlpLenByteCount(length: usize) usize {
+    var n = length;
+    var count: usize = 0;
+    while (n > 0) : (n >>= 8) count += 1;
+    return count;
+}
+
+fn rlpLengthPrefixLen(payload_len: usize) usize {
+    if (payload_len < 56) return 1;
+    return 1 + rlpLenByteCount(payload_len);
+}
+
+fn rlpBytesEncodedLen(bytes: []const u8) usize {
+    if (bytes.len == 1 and bytes[0] < 0x80) return 1;
+    return rlpLengthPrefixLen(bytes.len) + bytes.len;
+}
+
+fn rlpUintByteLen(comptime T: type, value: T) usize {
+    var n = value;
+    var count: usize = 0;
+    while (n > 0) : (n >>= 8) count += 1;
+    return count;
+}
+
+fn rlpUintEncodedLen(comptime T: type, value: T) usize {
+    if (value == 0 or value < 0x80) return 1;
+    return 1 + rlpUintByteLen(T, value);
+}
+
+fn writeRlpPrefix(out: []u8, pos: *usize, base: u8, payload_len: usize) void {
+    if (payload_len < 56) {
+        out[pos.*] = base + @as(u8, @intCast(payload_len));
+        pos.* += 1;
+        return;
+    }
+    const len_bytes = rlpLenByteCount(payload_len);
+    out[pos.*] = (base + 55) + @as(u8, @intCast(len_bytes));
+    pos.* += 1;
+    var i: usize = len_bytes;
+    while (i > 0) {
+        i -= 1;
+        out[pos.*] = @truncate(payload_len >> @intCast(i * 8));
+        pos.* += 1;
+    }
+}
+
+fn writeRlpBytes(out: []u8, pos: *usize, bytes: []const u8) void {
+    if (bytes.len == 1 and bytes[0] < 0x80) {
+        out[pos.*] = bytes[0];
+        pos.* += 1;
+        return;
+    }
+    writeRlpPrefix(out, pos, 0x80, bytes.len);
+    @memcpy(out[pos.* .. pos.* + bytes.len], bytes);
+    pos.* += bytes.len;
+}
+
+fn writeRlpUint(comptime T: type, out: []u8, pos: *usize, value: T) void {
+    if (value == 0) {
+        out[pos.*] = 0x80;
+        pos.* += 1;
+        return;
+    }
+    if (value < 0x80) {
+        out[pos.*] = @intCast(value);
+        pos.* += 1;
+        return;
+    }
+    var buf: [@sizeOf(T)]u8 = undefined;
+    std.mem.writeInt(T, &buf, value, .big);
+    var first_nonzero: usize = 0;
+    while (first_nonzero < buf.len and buf[first_nonzero] == 0) : (first_nonzero += 1) {}
+    const sig = buf[first_nonzero..];
+    out[pos.*] = 0x80 + @as(u8, @intCast(sig.len));
+    pos.* += 1;
+    @memcpy(out[pos.* .. pos.* + sig.len], sig);
+    pos.* += sig.len;
+}
+
 /// Encodes a block header. A Prague or later header carries the EIP-7685
 /// `requests_hash` as its 21st field, which `BlockHeader.rlpEncode` omits;
 /// without it the keccak of the output does not match the block hash.
@@ -145,38 +235,62 @@ fn encodeHeader(
     requests_hash: ?[32]u8,
 ) ![]u8 {
     const hash = requests_hash orelse return primitives.BlockHeader.rlpEncode(header, allocator);
-
-    var fields = std.ArrayList([]u8){};
-    defer freeEncodedFields(allocator, &fields);
-
-    try appendField(allocator, &fields, primitives.Rlp.encodeBytes(allocator, &header.parent_hash));
-    try appendField(allocator, &fields, primitives.Rlp.encodeBytes(allocator, &header.ommers_hash));
-    try appendField(allocator, &fields, primitives.Rlp.encodeBytes(allocator, &header.beneficiary.bytes));
-    try appendField(allocator, &fields, primitives.Rlp.encodeBytes(allocator, &header.state_root));
-    try appendField(allocator, &fields, primitives.Rlp.encodeBytes(allocator, &header.transactions_root));
-    try appendField(allocator, &fields, primitives.Rlp.encodeBytes(allocator, &header.receipts_root));
-    try appendField(allocator, &fields, primitives.Rlp.encodeBytes(allocator, &header.logs_bloom));
-    try appendField(allocator, &fields, primitives.Rlp.encode(allocator, header.difficulty));
-    try appendField(allocator, &fields, primitives.Rlp.encode(allocator, header.number));
-    try appendField(allocator, &fields, primitives.Rlp.encode(allocator, header.gas_limit));
-    try appendField(allocator, &fields, primitives.Rlp.encode(allocator, header.gas_used));
-    try appendField(allocator, &fields, primitives.Rlp.encode(allocator, header.timestamp));
-    try appendField(allocator, &fields, primitives.Rlp.encodeBytes(allocator, header.extra_data));
-    try appendField(allocator, &fields, primitives.Rlp.encodeBytes(allocator, &header.mix_hash));
-    try appendField(allocator, &fields, primitives.Rlp.encodeBytes(allocator, &header.nonce));
     const base_fee = header.base_fee_per_gas orelse return error.MissingBaseFeePerGas;
-    try appendField(allocator, &fields, primitives.Rlp.encode(allocator, base_fee));
     const withdrawals_root = header.withdrawals_root orelse return error.MissingWithdrawalsRoot;
-    try appendField(allocator, &fields, primitives.Rlp.encodeBytes(allocator, &withdrawals_root));
     const blob_gas_used = header.blob_gas_used orelse return error.MissingBlobGasUsed;
-    try appendField(allocator, &fields, primitives.Rlp.encode(allocator, blob_gas_used));
     const excess_blob_gas = header.excess_blob_gas orelse return error.MissingExcessBlobGas;
-    try appendField(allocator, &fields, primitives.Rlp.encode(allocator, excess_blob_gas));
     const parent_beacon_block_root = header.parent_beacon_block_root orelse return error.MissingParentBeaconBlockRoot;
-    try appendField(allocator, &fields, primitives.Rlp.encodeBytes(allocator, &parent_beacon_block_root));
-    try appendField(allocator, &fields, primitives.Rlp.encodeBytes(allocator, &hash));
 
-    return encodeRlpListFromEncodedFields(allocator, fields.items);
+    var payload_len: usize = 0;
+    payload_len += rlpBytesEncodedLen(&header.parent_hash);
+    payload_len += rlpBytesEncodedLen(&header.ommers_hash);
+    payload_len += rlpBytesEncodedLen(&header.beneficiary.bytes);
+    payload_len += rlpBytesEncodedLen(&header.state_root);
+    payload_len += rlpBytesEncodedLen(&header.transactions_root);
+    payload_len += rlpBytesEncodedLen(&header.receipts_root);
+    payload_len += rlpBytesEncodedLen(&header.logs_bloom);
+    payload_len += rlpUintEncodedLen(@TypeOf(header.difficulty), header.difficulty);
+    payload_len += rlpUintEncodedLen(@TypeOf(header.number), header.number);
+    payload_len += rlpUintEncodedLen(@TypeOf(header.gas_limit), header.gas_limit);
+    payload_len += rlpUintEncodedLen(@TypeOf(header.gas_used), header.gas_used);
+    payload_len += rlpUintEncodedLen(@TypeOf(header.timestamp), header.timestamp);
+    payload_len = std.math.add(usize, payload_len, rlpBytesEncodedLen(header.extra_data)) catch return error.RlpPayloadTooLarge;
+    payload_len += rlpBytesEncodedLen(&header.mix_hash);
+    payload_len += rlpBytesEncodedLen(&header.nonce);
+    payload_len += rlpUintEncodedLen(@TypeOf(base_fee), base_fee);
+    payload_len += rlpBytesEncodedLen(&withdrawals_root);
+    payload_len += rlpUintEncodedLen(@TypeOf(blob_gas_used), blob_gas_used);
+    payload_len += rlpUintEncodedLen(@TypeOf(excess_blob_gas), excess_blob_gas);
+    payload_len += rlpBytesEncodedLen(&parent_beacon_block_root);
+    payload_len += rlpBytesEncodedLen(&hash);
+
+    const total_len = std.math.add(usize, rlpLengthPrefixLen(payload_len), payload_len) catch return error.RlpPayloadTooLarge;
+    const out = try allocator.alloc(u8, total_len);
+    var pos: usize = 0;
+    writeRlpPrefix(out, &pos, 0xc0, payload_len);
+    writeRlpBytes(out, &pos, &header.parent_hash);
+    writeRlpBytes(out, &pos, &header.ommers_hash);
+    writeRlpBytes(out, &pos, &header.beneficiary.bytes);
+    writeRlpBytes(out, &pos, &header.state_root);
+    writeRlpBytes(out, &pos, &header.transactions_root);
+    writeRlpBytes(out, &pos, &header.receipts_root);
+    writeRlpBytes(out, &pos, &header.logs_bloom);
+    writeRlpUint(@TypeOf(header.difficulty), out, &pos, header.difficulty);
+    writeRlpUint(@TypeOf(header.number), out, &pos, header.number);
+    writeRlpUint(@TypeOf(header.gas_limit), out, &pos, header.gas_limit);
+    writeRlpUint(@TypeOf(header.gas_used), out, &pos, header.gas_used);
+    writeRlpUint(@TypeOf(header.timestamp), out, &pos, header.timestamp);
+    writeRlpBytes(out, &pos, header.extra_data);
+    writeRlpBytes(out, &pos, &header.mix_hash);
+    writeRlpBytes(out, &pos, &header.nonce);
+    writeRlpUint(@TypeOf(base_fee), out, &pos, base_fee);
+    writeRlpBytes(out, &pos, &withdrawals_root);
+    writeRlpUint(@TypeOf(blob_gas_used), out, &pos, blob_gas_used);
+    writeRlpUint(@TypeOf(excess_blob_gas), out, &pos, excess_blob_gas);
+    writeRlpBytes(out, &pos, &parent_beacon_block_root);
+    writeRlpBytes(out, &pos, &hash);
+    std.debug.assert(pos == total_len);
+    return out;
 }
 
 /// Encodes the block body's transaction list. A legacy transaction is already
@@ -187,17 +301,29 @@ fn encodeRawTransactionList(
     allocator: std.mem.Allocator,
     transactions: []const primitives.BlockBody.TransactionData,
 ) ![]u8 {
-    var fields = std.ArrayList([]u8){};
-    defer freeEncodedFields(allocator, &fields);
+    var payload_len: usize = 0;
+    for (transactions) |tx| {
+        const item_len = if (tx.raw.len > 0 and tx.raw[0] < 0x80)
+            rlpBytesEncodedLen(tx.raw)
+        else
+            tx.raw.len;
+        payload_len = std.math.add(usize, payload_len, item_len) catch return error.RlpPayloadTooLarge;
+    }
 
+    const total_len = std.math.add(usize, rlpLengthPrefixLen(payload_len), payload_len) catch return error.RlpPayloadTooLarge;
+    const out = try allocator.alloc(u8, total_len);
+    var pos: usize = 0;
+    writeRlpPrefix(out, &pos, 0xc0, payload_len);
     for (transactions) |tx| {
         if (tx.raw.len > 0 and tx.raw[0] < 0x80) {
-            try appendField(allocator, &fields, primitives.Rlp.encodeBytes(allocator, tx.raw));
+            writeRlpBytes(out, &pos, tx.raw);
         } else {
-            try appendField(allocator, &fields, allocator.dupe(u8, tx.raw));
+            @memcpy(out[pos .. pos + tx.raw.len], tx.raw);
+            pos += tx.raw.len;
         }
     }
-    return encodeRlpListFromEncodedFields(allocator, fields.items);
+    std.debug.assert(pos == total_len);
+    return out;
 }
 
 fn encodeOmmers(
@@ -264,28 +390,21 @@ fn encodeRlpListFromEncodedFields(
     allocator: std.mem.Allocator,
     fields: []const []const u8,
 ) ![]u8 {
-    var total_len: usize = 0;
+    var payload_len: usize = 0;
     for (fields) |field| {
-        total_len = std.math.add(usize, total_len, field.len) catch return error.RlpPayloadTooLarge;
+        payload_len = std.math.add(usize, payload_len, field.len) catch return error.RlpPayloadTooLarge;
     }
 
-    var result = std.ArrayList(u8){};
-    defer result.deinit(allocator);
-
-    if (total_len < 56) {
-        try result.append(allocator, 0xc0 + @as(u8, @intCast(total_len)));
-    } else {
-        const len_bytes = try primitives.Rlp.encodeLength(allocator, total_len);
-        defer allocator.free(len_bytes);
-        try result.append(allocator, 0xf7 + @as(u8, @intCast(len_bytes.len)));
-        try result.appendSlice(allocator, len_bytes);
-    }
-
+    const total_len = std.math.add(usize, rlpLengthPrefixLen(payload_len), payload_len) catch return error.RlpPayloadTooLarge;
+    const out = try allocator.alloc(u8, total_len);
+    var pos: usize = 0;
+    writeRlpPrefix(out, &pos, 0xc0, payload_len);
     for (fields) |field| {
-        try result.appendSlice(allocator, field);
+        @memcpy(out[pos .. pos + field.len], field);
+        pos += field.len;
     }
-
-    return try result.toOwnedSlice(allocator);
+    std.debug.assert(pos == total_len);
+    return out;
 }
 
 fn freeEncodedFields(allocator: std.mem.Allocator, fields: *std.ArrayList([]u8)) void {
@@ -389,4 +508,27 @@ test "debug_raw header encoding includes requests_hash so its keccak matches the
 
     const expected_hash = try block_builder.computeHeaderHashWithRequestsHash(allocator, &header, requests_hash);
     try std.testing.expectEqualSlices(u8, &expected_hash, &transactionHash(with_hash));
+}
+
+test "debug_raw safe and finalized require Engine forkchoice heads" {
+    const allocator = std.testing.allocator;
+    var rt = try runtime.NodeRuntime.init(allocator, null);
+    defer rt.deinit();
+
+    var safe_params = std.json.Array.init(allocator);
+    defer safe_params.deinit();
+    try safe_params.append(.{ .string = "safe" });
+
+    var finalized_params = std.json.Array.init(allocator);
+    defer finalized_params.deinit();
+    try finalized_params.append(.{ .string = "finalized" });
+
+    try std.testing.expectError(error.BlockUnavailable, resolveSingleBlockNumber(&rt, .{ .array = safe_params }));
+    try std.testing.expectError(error.BlockUnavailable, resolveSingleBlockNumber(&rt, .{ .array = finalized_params }));
+
+    const genesis = (try rt.blockchain.getBlockByNumber(0)).?;
+    rt.setEngineFinalityHeads(genesis.hash, genesis.hash);
+
+    try std.testing.expectEqual(@as(u64, 0), try resolveSingleBlockNumber(&rt, .{ .array = safe_params }));
+    try std.testing.expectEqual(@as(u64, 0), try resolveSingleBlockNumber(&rt, .{ .array = finalized_params }));
 }

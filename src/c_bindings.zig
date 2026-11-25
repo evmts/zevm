@@ -49,8 +49,10 @@ const ZEVM_NETWORK_HOODI: c_int = 3;
 const CHECKPOINT_LEN: usize = 32;
 
 const MAX_ERROR_LEN: usize = 512;
+const HANDLE_MAGIC: u64 = 0x5a45564d_4c494748;
 
 const Handle = struct {
+    magic: u64 = HANDLE_MAGIC,
     allocator: std.mem.Allocator,
     engine: consensus_sync.ConsensusSyncEngine,
     beacon_url: []u8,
@@ -65,7 +67,10 @@ const Handle = struct {
 
 fn handleFromOpaque(opaque_ptr: ?*anyopaque) ?*Handle {
     const ptr = opaque_ptr orelse return null;
-    return @as(*Handle, @ptrCast(@alignCast(ptr)));
+    if (@intFromPtr(ptr) % @alignOf(Handle) != 0) return null;
+    const handle: *Handle = @ptrCast(@alignCast(ptr));
+    if (handle.magic != HANDLE_MAGIC) return null;
+    return handle;
 }
 
 fn opaqueFromHandle(handle: *Handle) *anyopaque {
@@ -78,14 +83,19 @@ fn clearError(handle: *Handle) void {
 }
 
 fn setError(handle: *Handle, comptime fmt: []const u8, args: anytype) void {
-    const written = std.fmt.bufPrint(handle.error_buf[0 .. MAX_ERROR_LEN - 1], fmt, args) catch blk: {
-        const truncated = "error message truncated";
-        const len = @min(truncated.len, MAX_ERROR_LEN - 1);
-        @memcpy(handle.error_buf[0..len], truncated[0..len]);
-        break :blk handle.error_buf[0..len];
+    const usable = MAX_ERROR_LEN - 1;
+    var writer = std.Io.Writer.fixed(handle.error_buf[0..usable]);
+    writer.print(fmt, args) catch {
+        const suffix = "...";
+        const prefix_len = @min(writer.end, usable - suffix.len);
+        @memcpy(handle.error_buf[prefix_len .. prefix_len + suffix.len], suffix);
+        handle.error_buf[prefix_len + suffix.len] = 0;
+        handle.error_len = prefix_len + suffix.len;
+        return;
     };
-    handle.error_buf[written.len] = 0;
-    handle.error_len = written.len;
+    const len = writer.end;
+    handle.error_buf[len] = 0;
+    handle.error_len = len;
 }
 
 fn networkConfig(network: c_int, beacon_url: []const u8) ?consensus_sync.NetworkConfig {
@@ -192,6 +202,7 @@ export fn zevm_light_init_ex(
     }
 
     handle.* = .{
+        .magic = HANDLE_MAGIC,
         .allocator = allocator,
         .engine = consensus_sync.ConsensusSyncEngine.init(config),
         .beacon_url = beacon_copy,
@@ -209,6 +220,7 @@ export fn zevm_light_init_ex(
 
 export fn zevm_light_shutdown(opaque_ptr: ?*anyopaque) callconv(.c) void {
     const handle = handleFromOpaque(opaque_ptr) orelse return;
+    handle.magic = 0;
     handle.allocator.free(handle.beacon_url);
     handle.allocator.free(handle.execution_url);
     handle.allocator.destroy(handle);
@@ -261,7 +273,7 @@ fn classifySyncError(err: anyerror) c_int {
 fn isConsensusVerifierError(err: anyerror) bool {
     const verifier_errors = @typeInfo(consensus_verifier.ConsensusVerifierError).error_set.?;
     inline for (verifier_errors) |verifier_error| {
-        if (std.mem.eql(u8, @errorName(err), verifier_error.name)) return true;
+        if (err == @field(consensus_verifier.ConsensusVerifierError, verifier_error.name)) return true;
     }
     return false;
 }
@@ -311,7 +323,7 @@ const ResolvedHeader = struct {
 };
 
 fn resolveHeader(handle: *Handle, requested: u64) !ResolvedHeader {
-    if (handle.engine.status != .synced) return error.NotSynced;
+    if (handle.engine.status != .synced or !handle.engine.has_verified_store) return error.NotSynced;
 
     const optimistic = handle.engine.store.optimistic_header.execution;
     const finalized = handle.engine.store.finalized_header.execution;
@@ -320,13 +332,12 @@ fn resolveHeader(handle: *Handle, requested: u64) !ResolvedHeader {
     var picked_block_number: u64 = 0;
 
     if (requested == 0) {
-        if (optimistic.block_number == 0) return error.NotSynced;
         picked_state_root = optimistic.state_root;
         picked_block_number = optimistic.block_number;
-    } else if (optimistic.block_number != 0 and requested == optimistic.block_number) {
+    } else if (requested == optimistic.block_number) {
         picked_state_root = optimistic.state_root;
         picked_block_number = optimistic.block_number;
-    } else if (finalized.block_number != 0 and requested == finalized.block_number) {
+    } else if (requested == finalized.block_number) {
         picked_state_root = finalized.state_root;
         picked_block_number = finalized.block_number;
     } else {
@@ -414,8 +425,12 @@ export fn zevm_light_get_balance(
     const handle = handleFromOpaque(opaque_ptr) orelse return ZEVM_ERR_INVALID_ARG;
     clearError(handle);
 
-    if (out_len == null) {
+    const cap_ptr = out_len orelse {
         setError(handle, "out_len is null", .{});
+        return ZEVM_ERR_INVALID_ARG;
+    };
+    if (out_hex == null and cap_ptr.* != 0) {
+        setError(handle, "out_hex is null", .{});
         return ZEVM_ERR_INVALID_ARG;
     }
     const address = parseAddress(handle, address_hex) catch return ZEVM_ERR_INVALID_ARG;
@@ -425,8 +440,11 @@ export fn zevm_light_get_balance(
         return classifyReadError(err);
     };
 
+    var arena = std.heap.ArenaAllocator.init(handle.allocator);
+    defer arena.deinit();
+
     const balance = light_proof.readBalance(
-        handle.allocator,
+        arena.allocator(),
         proofSource(handle),
         header.state_root,
         address,
@@ -464,8 +482,11 @@ export fn zevm_light_get_transaction_count(
         return classifyReadError(err);
     };
 
+    var arena = std.heap.ArenaAllocator.init(handle.allocator);
+    defer arena.deinit();
+
     count_ptr.* = light_proof.readTransactionCount(
-        handle.allocator,
+        arena.allocator(),
         proofSource(handle),
         header.state_root,
         address,
@@ -492,6 +513,10 @@ export fn zevm_light_get_code(
         setError(handle, "out_len is null", .{});
         return ZEVM_ERR_INVALID_ARG;
     };
+    if (out_buf == null and cap_ptr.* != 0) {
+        setError(handle, "out_buf is null", .{});
+        return ZEVM_ERR_INVALID_ARG;
+    }
     const address = parseAddress(handle, address_hex) catch return ZEVM_ERR_INVALID_ARG;
 
     const header = resolveHeader(handle, block_number) catch |err| {
@@ -499,8 +524,11 @@ export fn zevm_light_get_code(
         return classifyReadError(err);
     };
 
+    var arena = std.heap.ArenaAllocator.init(handle.allocator);
+    defer arena.deinit();
+
     const code = light_proof.readCode(
-        handle.allocator,
+        arena.allocator(),
         proofSource(handle),
         header.state_root,
         address,
@@ -509,7 +537,6 @@ export fn zevm_light_get_code(
         setError(handle, "readCode: {s}", .{@errorName(err)});
         return classifyReadError(err);
     };
-    defer handle.allocator.free(code);
 
     const cap = cap_ptr.*;
     cap_ptr.* = code.len;
@@ -537,8 +564,12 @@ export fn zevm_light_get_storage(
     const handle = handleFromOpaque(opaque_ptr) orelse return ZEVM_ERR_INVALID_ARG;
     clearError(handle);
 
-    if (out_len == null) {
+    const cap_ptr = out_len orelse {
         setError(handle, "out_len is null", .{});
+        return ZEVM_ERR_INVALID_ARG;
+    };
+    if (out_hex == null and cap_ptr.* != 0) {
+        setError(handle, "out_hex is null", .{});
         return ZEVM_ERR_INVALID_ARG;
     }
     const address = parseAddress(handle, address_hex) catch return ZEVM_ERR_INVALID_ARG;
@@ -557,8 +588,11 @@ export fn zevm_light_get_storage(
         return classifyReadError(err);
     };
 
+    var arena = std.heap.ArenaAllocator.init(handle.allocator);
+    defer arena.deinit();
+
     const value = light_proof.readStorage(
-        handle.allocator,
+        arena.allocator(),
         proofSource(handle),
         header.state_root,
         address,
@@ -578,12 +612,20 @@ export fn zevm_light_get_storage(
 }
 
 fn parseSlotHex(text: []const u8) !u256 {
-    var slice = text;
-    if (slice.len >= 2 and (slice[0] == '0') and (slice[1] == 'x' or slice[1] == 'X')) {
-        slice = slice[2..];
+    if (text.len < 3 or text[0] != '0' or (text[1] != 'x' and text[1] != 'X')) return error.InvalidSlot;
+    const digits = text[2..];
+    if (digits.len == 0 or digits.len > 64) return error.InvalidSlot;
+    var value: u256 = 0;
+    for (digits) |c| {
+        const nibble: u256 = switch (c) {
+            '0'...'9' => c - '0',
+            'a'...'f' => c - 'a' + 10,
+            'A'...'F' => c - 'A' + 10,
+            else => return error.InvalidSlot,
+        };
+        value = (value << 4) | nibble;
     }
-    if (slice.len == 0 or slice.len > 64) return error.InvalidSlot;
-    return std.fmt.parseInt(u256, slice, 16) catch return error.InvalidSlot;
+    return value;
 }
 
 test "classifySyncError separates proof, argument, transport, and internal failures" {
@@ -644,7 +686,7 @@ test "zevm_light_init_ex stores the custom checkpoint and strict age flag" {
     try std.testing.expectEqual(ZEVM_ERR_INVALID_ARG, zevm_light_get_checkpoint(opaque_handle, null));
 }
 
-test "reads reject a null out_len before any network I/O" {
+test "reads reject a null out_len or null out_buf with nonzero len before any network I/O" {
     const opaque_handle = zevm_light_init(ZEVM_NETWORK_MAINNET, "http://127.0.0.1:1", "http://127.0.0.1:1") orelse
         return error.TestUnexpectedResult;
     defer zevm_light_shutdown(opaque_handle);
@@ -656,6 +698,18 @@ test "reads reject a null out_len before any network I/O" {
     try std.testing.expectEqual(ZEVM_ERR_INVALID_ARG, zevm_light_get_storage(opaque_handle, address, "0x0", 0, null, null));
     try std.testing.expectEqual(ZEVM_ERR_INVALID_ARG, zevm_light_get_code(opaque_handle, address, 0, null, null));
     try std.testing.expectEqualStrings("out_len is null", std.mem.span(zevm_light_last_error(opaque_handle).?));
+
+    var nonzero: usize = 32;
+    try std.testing.expectEqual(ZEVM_ERR_INVALID_ARG, zevm_light_get_balance(opaque_handle, address, 0, null, &nonzero));
+    try std.testing.expectEqual(ZEVM_ERR_INVALID_ARG, zevm_light_get_storage(opaque_handle, address, "0x0", 0, null, &nonzero));
+    try std.testing.expectEqual(ZEVM_ERR_INVALID_ARG, zevm_light_get_code(opaque_handle, address, 0, null, &nonzero));
+    try std.testing.expectEqual(ZEVM_ERR_INVALID_ARG, zevm_light_get_transaction_count(opaque_handle, address, 0, null));
+
+    // Size-query contract (null, &0) passes argument validation and reaches sync check.
+    var zero_cap: usize = 0;
+    try std.testing.expectEqual(ZEVM_ERR_NOT_SYNCED, zevm_light_get_balance(opaque_handle, address, 0, null, &zero_cap));
+    try std.testing.expectEqual(ZEVM_ERR_NOT_SYNCED, zevm_light_get_storage(opaque_handle, address, "0x0", 0, null, &zero_cap));
+    try std.testing.expectEqual(ZEVM_ERR_NOT_SYNCED, zevm_light_get_code(opaque_handle, address, 0, null, &zero_cap));
 }
 
 test "zevm_light_init_ex rejects an all-zero custom checkpoint" {
@@ -684,11 +738,28 @@ test "null output buffers set the last error" {
     try std.testing.expectEqualStrings("out_len is null", std.mem.span(zevm_light_last_error(opaque_handle).?));
 }
 
-test "parseSlotHex accepts 0x and bare hex" {
+test "parseSlotHex requires strict 0x-prefixed hex" {
     try std.testing.expectEqual(@as(u256, 0x10), try parseSlotHex("0x10"));
-    try std.testing.expectEqual(@as(u256, 0xff), try parseSlotHex("ff"));
+    try std.testing.expectEqual(@as(u256, 0xabCD), try parseSlotHex("0XabCD"));
+    try std.testing.expectError(error.InvalidSlot, parseSlotHex("ff"));
+    try std.testing.expectError(error.InvalidSlot, parseSlotHex("0x1_0"));
+    try std.testing.expectError(error.InvalidSlot, parseSlotHex("0x+1"));
     try std.testing.expectError(error.InvalidSlot, parseSlotHex(""));
     try std.testing.expectError(error.InvalidSlot, parseSlotHex("0x"));
+}
+
+test "setError truncates long messages with prefix and ellipsis" {
+    const opaque_handle = zevm_light_init(ZEVM_NETWORK_MAINNET, "http://127.0.0.1:1", "http://127.0.0.1:1") orelse
+        return error.TestUnexpectedResult;
+    defer zevm_light_shutdown(opaque_handle);
+    const handle = handleFromOpaque(opaque_handle).?;
+
+    const long_msg = "x" ** 700;
+    setError(handle, "prefix:{s}", .{long_msg});
+    const out = std.mem.span(zevm_light_last_error(opaque_handle).?);
+    try std.testing.expectEqual(MAX_ERROR_LEN - 1, out.len);
+    try std.testing.expect(std.mem.startsWith(u8, out, "prefix:xxxx"));
+    try std.testing.expect(std.mem.endsWith(u8, out, "..."));
 }
 
 comptime {

@@ -8,6 +8,8 @@ const hardfork_schedule = @import("hardfork_schedule.zig");
 const tx_encoding = @import("transaction_encoding.zig");
 const evm_backend = @import("evm_backend.zig");
 const crypto = @import("crypto");
+const console_log = @import("console_log.zig");
+const blob_fee = @import("blob_fee.zig");
 
 fn makeLegacyTx(params: struct {
     to: ?primitives.Address,
@@ -1905,4 +1907,198 @@ test "EIP-7702 credits the refund for an authority that exists and is empty (R4-
         try std.testing.expectEqual(@as(u64, 1), try sm.getNonce(authority));
         try std.testing.expectEqual(@as(usize, 23), (try sm.getCode(authority)).len);
     }
+}
+
+test "pre-Spurious Dragon constructor executing CREATE preserves created contract nonce" {
+    var sm = try state_manager.StateManager.init(std.testing.allocator, null);
+    defer sm.deinit();
+    var adapter = host_adapter.HostAdapter{ .state = &sm };
+    try sm.setBalance(r1_sender, r1_sender_balance);
+
+    // Init code:
+    //   PUSH1 0, PUSH1 0, PUSH1 0, CREATE  (increments constructor contract's nonce 0 -> 1)
+    //   POP
+    //   PUSH1 1, PUSH1 0, RETURN           (deploys 1 byte 0x00)
+    const init_code = [_]u8{ 0x60, 0x00, 0x60, 0x00, 0x60, 0x00, 0xf0, 0x50, 0x60, 0x01, 0x60, 0x00, 0xf3 };
+    var receipt = try tx_processor.processTransactionWithOptions(
+        std.testing.allocator,
+        &sm,
+        adapter.hostInterface(),
+        r1_sender,
+        makeLegacyTx(.{ .to = null, .value = 0, .data = &init_code, .gas_limit = 500_000, .gas_price = 1, .nonce = 0 }),
+        defaultBlockContext(),
+        .{ .hardfork_override = .HOMESTEAD },
+    );
+    defer receipt.deinit(std.testing.allocator);
+
+    try std.testing.expect(receipt.status.?.success);
+    const created = receipt.contract_address.?;
+    try std.testing.expectEqual(@as(u64, 1), try sm.getNonce(created));
+    try std.testing.expectEqual(@as(usize, 1), (try sm.getCode(created)).len);
+}
+
+test "pre-Spurious Dragon zero-fee transaction materializes coinbase in state" {
+    var sm = try state_manager.StateManager.init(std.testing.allocator, null);
+    defer sm.deinit();
+    var adapter = host_adapter.HostAdapter{ .state = &sm };
+    try sm.setBalance(r1_sender, r1_sender_balance);
+
+    var ctx = defaultBlockContext();
+    ctx.block_base_fee = 0;
+    const coinbase = ctx.block_coinbase;
+    try std.testing.expect(!sm.journaled_state.account_cache.has(coinbase));
+
+    var receipt = try tx_processor.processTransactionWithOptions(
+        std.testing.allocator,
+        &sm,
+        adapter.hostInterface(),
+        r1_sender,
+        makeLegacyTx(.{ .to = r1_recipient, .value = 1, .data = &.{}, .gas_limit = 21_000, .gas_price = 0, .nonce = 0 }),
+        ctx,
+        .{ .hardfork_override = .HOMESTEAD },
+    );
+    defer receipt.deinit(std.testing.allocator);
+
+    try std.testing.expect(receipt.status.?.success);
+    try std.testing.expect(sm.journaled_state.account_cache.has(coinbase));
+    try std.testing.expectEqual(@as(u256, 0), try sm.getBalance(coinbase));
+}
+
+test "EIP-4844 derives blob_gas_used from hashes when omitted and enforces Osaka 6-blob cap" {
+    const call = makeLegacyTx(.{ .to = r1_recipient, .value = 0, .data = &.{}, .gas_limit = 21_000, .gas_price = 1, .nonce = 0 });
+    const h1 = [_]u8{0x01} ++ [_]u8{0x11} ** 31;
+    const two_hashes = [_][32]u8{ h1, h1 };
+    const seven_hashes = [_][32]u8{ h1, h1, h1, h1, h1, h1, h1 };
+
+    // When blob_gas_used is null, derive it from blob_versioned_hashes.len * GAS_PER_BLOB.
+    {
+        var sm = try state_manager.StateManager.init(std.testing.allocator, null);
+        defer sm.deinit();
+        var adapter = host_adapter.HostAdapter{ .state = &sm };
+        try sm.setBalance(r1_sender, r1_sender_balance);
+
+        var receipt = try tx_processor.processTransactionWithOptions(
+            std.testing.allocator,
+            &sm,
+            adapter.hostInterface(),
+            r1_sender,
+            call,
+            defaultBlockContext(),
+            .{
+                .receipt_type = .eip4844,
+                .max_fee_per_gas = 1,
+                .max_priority_fee_per_gas = 1,
+                .blob_gas_used = null,
+                .blob_gas_price = 2,
+                .max_fee_per_blob_gas = 2,
+                .blob_versioned_hashes = &two_hashes,
+                .hardfork_override = .CANCUN,
+            },
+        );
+        defer receipt.deinit(std.testing.allocator);
+        try std.testing.expect(receipt.status.?.success);
+        try std.testing.expectEqual(@as(?u256, 2 * @as(u256, blob_fee.GAS_PER_BLOB)), receipt.blob_gas_used);
+    }
+
+    // Osaka rejects > 6 blob versioned hashes even when blob_gas_used is omitted.
+    try expectRejectedWithoutStateChange(
+        tx_processor.TxError.TooManyBlobs,
+        call,
+        defaultBlockContext(),
+        .{
+            .receipt_type = .eip4844,
+            .max_fee_per_gas = 1,
+            .max_priority_fee_per_gas = 1,
+            .blob_gas_used = null,
+            .blob_gas_price = 1,
+            .max_fee_per_blob_gas = 1,
+            .blob_versioned_hashes = &seven_hashes,
+            .hardfork_override = .OSAKA,
+        },
+    );
+}
+
+test "validateEnvelope enforces EIP-4844 and EIP-7702 structural checks and blob fee overflow" {
+    const good_hash = primitives.Blob.VersionedHash{ .bytes = [_]u8{0x01} ++ [_]u8{0xaa} ** 31 };
+    const bad_hash = primitives.Blob.VersionedHash{ .bytes = [_]u8{0x02} ++ [_]u8{0xaa} ** 31 };
+    const seven_hashes = [_]primitives.Blob.VersionedHash{ good_hash, good_hash, good_hash, good_hash, good_hash, good_hash, good_hash };
+
+    var blob_tx = primitives.Transaction.Eip4844Transaction{
+        .chain_id = 1,
+        .nonce = 0,
+        .max_priority_fee_per_gas = 1,
+        .max_fee_per_gas = 1,
+        .gas_limit = 21_000,
+        .to = r1_recipient,
+        .value = 0,
+        .data = &.{},
+        .access_list = &.{},
+        .max_fee_per_blob_gas = 1,
+        .blob_versioned_hashes = &.{},
+        .y_parity = 0,
+        .r = [_]u8{0} ** 32,
+        .s = [_]u8{0} ** 32,
+    };
+
+    try std.testing.expectError(error.EmptyBlobHashes, tx_processor.validateEnvelope(.{ .eip4844 = blob_tx }, .CANCUN, 1));
+
+    blob_tx.blob_versioned_hashes = &[_]primitives.Blob.VersionedHash{bad_hash};
+    try std.testing.expectError(error.InvalidBlobVersionedHash, tx_processor.validateEnvelope(.{ .eip4844 = blob_tx }, .CANCUN, 1));
+
+    blob_tx.blob_versioned_hashes = &seven_hashes;
+    try std.testing.expectError(error.TooManyBlobs, tx_processor.validateEnvelope(.{ .eip4844 = blob_tx }, .OSAKA, 1));
+    _ = try tx_processor.validateEnvelope(.{ .eip4844 = blob_tx }, .CANCUN, 1);
+
+    blob_tx.blob_versioned_hashes = &[_]primitives.Blob.VersionedHash{good_hash};
+    blob_tx.max_fee_per_blob_gas = std.math.maxInt(u256);
+    try std.testing.expectError(error.GasCostOverflow, tx_processor.validateEnvelope(.{ .eip4844 = blob_tx }, .CANCUN, 1));
+
+    blob_tx.max_fee_per_blob_gas = 1;
+    try std.testing.expectEqual(@as(u64, 21_000), try tx_processor.validateEnvelope(.{ .eip4844 = blob_tx }, .OSAKA, 1));
+
+    const empty_7702 = primitives.Transaction.Eip7702Transaction{
+        .chain_id = 1,
+        .nonce = 0,
+        .max_priority_fee_per_gas = 1,
+        .max_fee_per_gas = 1,
+        .gas_limit = 50_000,
+        .to = r1_recipient,
+        .value = 0,
+        .data = &.{},
+        .access_list = &.{},
+        .authorization_list = &.{},
+        .y_parity = 0,
+        .r = [_]u8{0} ** 32,
+        .s = [_]u8{0} ** 32,
+    };
+    try std.testing.expectError(error.EmptyAuthorizationList, tx_processor.validateEnvelope(.{ .eip7702 = empty_7702 }, .PRAGUE, 1));
+}
+
+test "plain EOA transfer keeps fast path when console_logs buffer is attached" {
+    var sm = try state_manager.StateManager.init(std.testing.allocator, null);
+    defer sm.deinit();
+
+    var console_buf = console_log.ConsoleLogBuffer.init(std.testing.allocator);
+    defer console_buf.deinit();
+
+    var adapter = host_adapter.HostAdapter{
+        .state = &sm,
+        .console_logs = &console_buf,
+    };
+    try sm.setBalance(r1_sender, r1_sender_balance);
+
+    var receipt = try tx_processor.processTransactionWithOptions(
+        std.testing.allocator,
+        &sm,
+        adapter.hostInterface(),
+        r1_sender,
+        makeLegacyTx(.{ .to = r1_recipient, .value = 500, .data = &.{}, .gas_limit = 21_000, .gas_price = 1, .nonce = 0 }),
+        defaultBlockContext(),
+        .{ .hardfork_override = .CANCUN },
+    );
+    defer receipt.deinit(std.testing.allocator);
+
+    try std.testing.expect(receipt.status.?.success);
+    try std.testing.expectEqual(@as(u256, 500), try sm.getBalance(r1_recipient));
+    try std.testing.expectEqual(@as(u256, 21_000), receipt.gas_used);
 }

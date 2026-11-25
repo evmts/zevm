@@ -1,0 +1,51 @@
+# syntax=docker/dockerfile:1.7
+# Native Linux ReleaseFast ZEVM container built from the live local workspace
+# so ZEVM runs on the exact same Linux kernel & Docker network as Reth and Geth.
+#
+# Build from /Users/williamcory/zevm:
+#   docker build -f bench/cross-client/Dockerfile.zevm \
+#     --build-context voltaire=/Users/williamcory/voltaire \
+#     --build-context guillotine_mini=/Users/williamcory/guillotine-mini \
+#     -t zevm-bench:local .
+
+FROM alpine:3.23 AS builder
+ARG TARGETARCH
+ARG ZIG_VERSION=0.15.2
+
+RUN apk add --no-cache bash build-base ca-certificates cargo curl git linux-headers perl rust xz
+RUN set -eu; \
+    case "$TARGETARCH" in \
+      amd64) zig_arch=x86_64 ;; \
+      arm64) zig_arch=aarch64 ;; \
+      *) echo "unsupported TARGETARCH=$TARGETARCH" >&2; exit 1 ;; \
+    esac; \
+    curl -fsSL "https://ziglang.org/download/${ZIG_VERSION}/zig-${zig_arch}-linux-${ZIG_VERSION}.tar.xz" -o /tmp/zig.tar.xz; \
+    mkdir -p /opt/zig; \
+    tar -C /opt/zig --strip-components=1 -xf /tmp/zig.tar.xz; \
+    ln -s /opt/zig/zig /usr/local/bin/zig; \
+    rm -f /tmp/zig.tar.xz
+
+WORKDIR /src
+COPY --from=guillotine_mini build.zig build.zig.zon ./guillotine-mini/
+COPY --from=guillotine_mini src ./guillotine-mini/src
+COPY --from=guillotine_mini examples ./guillotine-mini/examples
+COPY --from=guillotine_mini test/differential ./guillotine-mini/test/differential
+COPY --from=voltaire build.zig build.zig.zon Cargo.toml Cargo.lock ./voltaire/
+COPY --from=voltaire packages/voltaire-zig ./voltaire/packages/voltaire-zig
+COPY --from=voltaire scripts/filter-wasm-archive.py ./voltaire/scripts/filter-wasm-archive.py
+
+WORKDIR /src/zevm
+COPY build.zig build.zig.zon LICENSE README.md native-dependencies.json ./
+COPY include ./include
+COPY npm ./npm
+COPY src ./src
+COPY tools/*.zig tools/*.c ./tools/
+COPY docs/specs/qualification ./docs/specs/qualification
+
+RUN zig build -Doptimize=ReleaseFast
+
+FROM alpine:3.23
+RUN apk add --no-cache ca-certificates libgcc
+COPY --from=builder /src/zevm/zig-out/bin/zevm /usr/local/bin/zevm
+EXPOSE 8545 8551
+ENTRYPOINT ["/usr/local/bin/zevm"]

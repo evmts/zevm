@@ -3,9 +3,7 @@ const zevm = @import("zevm");
 const harness = @import("harness");
 
 pub fn main() !void {
-    var gpa = std.heap.GeneralPurposeAllocator(.{}){};
-    defer _ = gpa.deinit();
-    const allocator = gpa.allocator();
+    const allocator = std.heap.smp_allocator;
 
     const cfg = try harness.parseArgs(allocator, "config-cli-log");
     var runner = harness.Runner.init(allocator, cfg);
