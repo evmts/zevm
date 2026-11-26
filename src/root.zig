@@ -16,6 +16,7 @@ pub const host_adapter = @import("host_adapter.zig");
 pub const console_log = @import("console_log.zig");
 pub const tx_processor = @import("tx_processor.zig");
 pub const evm_backend = @import("evm_backend.zig");
+pub const guillotine_backend = evm_backend.guillotine_backend;
 pub const transaction_encoding = @import("transaction_encoding.zig");
 pub const block_builder = @import("block_builder.zig");
 pub const blob_fee = @import("blob_fee.zig");
@@ -66,6 +67,9 @@ test {
     _ = @import("platform/root.zig");
     _ = @import("host_adapter_test.zig");
     _ = @import("evm_backend.zig");
+    if (evm_backend.guillotine_supported) {
+        _ = @import("guillotine_backend.zig");
+    }
     _ = @import("transaction_encoding.zig");
     _ = @import("hardfork_schedule.zig");
     _ = @import("blob_fee.zig");

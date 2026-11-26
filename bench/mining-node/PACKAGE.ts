@@ -22,6 +22,7 @@ const suite = benchSuite({
     "src/exex.zig",
     "src/genesis.zig",
     "src/genesis_alloc.zig",
+    "src/guillotine_backend.zig",
     "src/hardfork_schedule.zig",
     "src/host_adapter.zig",
     "src/incremental_trie.zig",

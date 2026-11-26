@@ -10,6 +10,9 @@ const ModuleSet = struct {
     precompiles_mod: *std.Build.Module,
     jsonrpc_mod: *std.Build.Module,
     guillotine_mini_mod: *std.Build.Module,
+    guillotine_mod: ?*std.Build.Module,
+    guillotine_precompiles_mod: ?*std.Build.Module,
+    zevm_build_options_mod: *std.Build.Module,
     zevm_mod: *std.Build.Module,
     c_kzg_include_path: std.Build.LazyPath,
     blst_include_path: std.Build.LazyPath,
@@ -34,6 +37,14 @@ pub fn build(b: *std.Build) void {
     ) orelse (if (optimize != .Debug) optimize else .ReleaseFast);
     const test_filter = b.option([]const u8, "test-filter", "Run matching ZEVM module tests (e.g. safety_rpc_fuzz_test)");
     const test_filters: []const []const u8 = if (test_filter) |filter| &.{filter} else &.{};
+    const evm_backend_opt = b.option([]const u8, "evm-backend", "Default EVM backend: guillotine-mini (default) or guillotine") orelse "guillotine-mini";
+    const default_use_guillotine = if (std.mem.eql(u8, evm_backend_opt, "guillotine-mini"))
+        false
+    else if (std.mem.eql(u8, evm_backend_opt, "guillotine"))
+        true
+    else
+        std.debug.panic("unsupported -Devm-backend={s} (expected 'guillotine-mini' or 'guillotine')", .{evm_backend_opt});
+    const enable_guillotine = (b.option(bool, "enable-guillotine", "Compile the optional ../guillotine EVM backend") orelse false) or default_use_guillotine;
     const fuzz_filter = b.option([]const u8, "fuzz-filter", "Filter tests in the fuzz and fuzz-c-abi steps");
     const fuzz_filters: []const []const u8 = if (fuzz_filter) |filter| &.{filter} else &.{};
 
@@ -146,7 +157,7 @@ pub fn build(b: *std.Build) void {
     const npm_platform_step = b.step("npm-platform-artifacts", "Build the selected target's release Node-API addon under zig-out/npm/prebuilds");
     const wasm_target = b.resolveTargetQuery(.{ .cpu_arch = .wasm32, .os_tag = .wasi });
     const wasm_deps = voltaireDependency(b, wasm_target, .ReleaseSmall);
-    const wasm_modules = createModuleSet(b, wasm_target, .ReleaseSmall, "zevm_browser", wasm_deps, configureRustCrypto(b, wasm_target, "wasm32-unknown-unknown", .ReleaseSmall, wasm_deps, true));
+    const wasm_modules = createModuleSet(b, wasm_target, .ReleaseSmall, "zevm_browser", wasm_deps, configureRustCrypto(b, wasm_target, "wasm32-unknown-unknown", .ReleaseSmall, wasm_deps, true), false, false);
     const wasm_root = createCBindingsModule(b, wasm_target, .ReleaseSmall, wasm_modules);
     wasm_root.root_source_file = b.path("src/browser.zig");
     wasm_root.strip = true;
@@ -171,7 +182,7 @@ pub fn build(b: *std.Build) void {
 
     const voltaire = voltaireDependency(b, target, optimize);
     const rust_crypto = configureRustCrypto(b, target, rust_target, optimize, voltaire, skip_rust_build);
-    const modules = createModuleSet(b, target, optimize, "zevm", voltaire, rust_crypto);
+    const modules = createModuleSet(b, target, optimize, "zevm", voltaire, rust_crypto, default_use_guillotine, enable_guillotine);
     const mod = modules.zevm_mod;
 
     const exe = addZevmCli(b, target, optimize, modules, want_lto);
@@ -231,9 +242,12 @@ pub fn build(b: *std.Build) void {
             .{ .name = "crypto", .module = modules.crypto_mod },
             .{ .name = "precompiles", .module = modules.precompiles_mod },
             .{ .name = "guillotine_mini", .module = modules.guillotine_mini_mod },
+            .{ .name = "zevm_build_options", .module = modules.zevm_build_options_mod },
             .{ .name = "jsonrpc", .module = modules.jsonrpc_mod },
         },
     });
+    if (modules.guillotine_mod) |g_mod| fuzz_mod.addImport("guillotine", g_mod);
+    if (modules.guillotine_precompiles_mod) |gp_mod| fuzz_mod.addImport("guillotine_precompiles", gp_mod);
     fuzz_mod.addIncludePath(modules.c_kzg_include_path);
     fuzz_mod.addIncludePath(modules.blst_include_path);
 
@@ -654,7 +668,7 @@ pub fn build(b: *std.Build) void {
             rust_crypto
         else
             configureRustCrypto(b, target, rust_target, release_optimize, release_voltaire, skip_rust_build);
-        const release_modules = createModuleSet(b, target, release_optimize, "zevm_release", release_voltaire, release_rust_crypto);
+        const release_modules = createModuleSet(b, target, release_optimize, "zevm_release", release_voltaire, release_rust_crypto, default_use_guillotine, enable_guillotine);
         if (release_name) |name| {
             const release_exe = addZevmCli(b, target, release_optimize, release_modules, release_want_lto);
             release_exe.root_module.strip = true;
@@ -702,6 +716,7 @@ pub fn build(b: *std.Build) void {
         .{ .name = "tx-encoding", .root = "bench/tx-encoding/main.zig" },
         .{ .name = "blob-kzg", .root = "bench/blob-kzg/main.zig" },
         .{ .name = "tx-processor", .root = "bench/tx-processor/main.zig" },
+        .{ .name = "evm-exec", .root = "bench/evm-exec/main.zig" },
         .{ .name = "txpool", .root = "bench/txpool/main.zig" },
         .{ .name = "block-builder", .root = "bench/block-builder/main.zig" },
         .{ .name = "indexes", .root = "bench/indexes/main.zig" },
@@ -712,7 +727,7 @@ pub fn build(b: *std.Build) void {
         .{ .name = "rpc", .root = "bench/rpc/main.zig" },
         .{ .name = "config-cli-log", .root = "bench/config-cli-log/main.zig" },
         .{ .name = "c-ffi", .root = "bench/c-ffi/main.zig", .link_c_abi = true },
-        .{ .name = "evm-exec", .root = "bench/evm-exec/main.zig" },
+        .{ .name = "evm-guillotine-vs-mini", .root = "bench/evm-exec/guillotine_vs_mini.zig" },
     };
 
     const bench_all_step = b.step("bench", "Run all performance benchmark suites");
@@ -760,6 +775,194 @@ pub fn build(b: *std.Build) void {
     }
 }
 
+const GuillotineModules = struct {
+    guillotine_mod: *std.Build.Module,
+    guillotine_precompiles_mod: *std.Build.Module,
+};
+
+fn createGuillotineModule(
+    b: *std.Build,
+    target: std.Build.ResolvedTarget,
+    optimize: std.builtin.OptimizeMode,
+    zevm_module_name: []const u8,
+    primitives_mod: *std.Build.Module,
+    crypto_mod: *std.Build.Module,
+    precompiles_mod: *std.Build.Module,
+    guillotine_mini_mod: *std.Build.Module,
+) GuillotineModules {
+    const g_build_options = b.addOptions();
+    g_build_options.addOption(bool, "enable_tracing", false);
+    g_build_options.addOption(bool, "disable_tailcall_dispatch", false);
+    g_build_options.addOption([]const u8, "hardfork", "OSAKA");
+    g_build_options.addOption(bool, "disable_gas_checks", false);
+    g_build_options.addOption(bool, "enable_fusion", true);
+    g_build_options.addOption([]const u8, "optimize_strategy", "safe");
+    g_build_options.addOption(u11, "max_call_depth", 1024);
+    g_build_options.addOption(u12, "stack_size", 1024);
+    g_build_options.addOption(u32, "max_bytecode_size", 24576);
+    g_build_options.addOption(u32, "max_initcode_size", 49152);
+    g_build_options.addOption(u64, "block_gas_limit", 30_000_000);
+    g_build_options.addOption(usize, "memory_initial_capacity", 4096);
+    g_build_options.addOption(u64, "memory_limit", 0xFFFFFF);
+    g_build_options.addOption(usize, "arena_capacity_limit", 64 * 1024 * 1024);
+    g_build_options.addOption(bool, "disable_balance_checks", false);
+    const g_build_options_mod = g_build_options.createModule();
+
+    const g_voltaire_mod = b.createModule(.{
+        .root_source_file = b.path("src/guillotine_voltaire_shim.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "primitives", .module = primitives_mod },
+        },
+    });
+
+    const g_precompiles_mod = b.createModule(.{
+        .root_source_file = b.path("src/guillotine_precompiles_shim.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "primitives", .module = primitives_mod },
+            .{ .name = "precompiles", .module = precompiles_mod },
+            .{ .name = "guillotine_mini", .module = guillotine_mini_mod },
+        },
+    });
+
+    const g_limits_mod = b.createModule(.{
+        .root_source_file = b.path("../guillotine/src/limits.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+
+    // Stage ../guillotine/src into a build-cache WriteFiles overlay so we can
+    // enable `config.DatabaseType` in `evm.zig`, gate the hardcoded EIP-4788 /
+    // EIP-2935 intercepts on `config.enable_beacon_roots` /
+    // `config.enable_historical_block_hashes`, allow zero-gas `inner_call` in
+    // Debug/ReleaseSafe, and honor ZEVM's precompile override & EIP-7702 rules
+    // without modifying the sibling `../guillotine` checkout on disk.
+    const guillotine_src = b.path("../guillotine/src");
+    const evm_src_path = guillotine_src.path(b, "evm.zig");
+    const evm_source = std.fs.cwd().readFileAlloc(b.allocator, evm_src_path.getPath(b), 2 * 1024 * 1024) catch |err|
+        std.debug.panic("cannot read ../guillotine/src/evm.zig: {s}", .{@errorName(err)});
+
+    var patched_evm = evm_source;
+    const replacements = [_]struct { old: []const u8, new: []const u8 }{
+        .{
+            .old = "const Self = @This();",
+            .new = "const Self = @This();\n        pub const Db = config.DatabaseType;",
+        },
+        .{
+            .old = "database: *Database, // 8 bytes",
+            .new = "database: *Db, // 8 bytes",
+        },
+        .{
+            .old = "pub fn init(allocator: std.mem.Allocator, database: ?*Database, block_info: BlockInfo, context: TransactionContext, gas_price: ?u256, origin: primitives.Address) !Self {",
+            .new = "pub fn init(allocator: std.mem.Allocator, database: ?*Db, block_info: BlockInfo, context: TransactionContext, gas_price: ?u256, origin: primitives.Address) !Self {",
+        },
+        .{
+            .old = "pub fn get_balance(self: *Self, address: primitives.Address) Database.Error!u256 {",
+            .new = "pub fn get_balance(self: *Self, address: primitives.Address) Db.Error!u256 {",
+        },
+        .{
+            .old = "pub fn get_storage(self: *Self, address: primitives.Address, slot: u256) Database.Error!u256 {",
+            .new = "pub fn get_storage(self: *Self, address: primitives.Address, slot: u256) Db.Error!u256 {",
+        },
+        .{
+            .old = "pub fn get_block_hash(self: *Self, block_number: u64) Database.Error!?[32]u8 {",
+            .new = "pub fn get_block_hash(self: *Self, block_number: u64) Db.Error!?[32]u8 {",
+        },
+        .{
+            .old = "if (config.eips.eip_4788_is_beacon_roots_address(to)) {",
+            .new = "if (config.enable_beacon_roots and config.eips.eip_4788_is_beacon_roots_address(to)) {",
+        },
+        .{
+            .old = "if (config.eips.eip_2935_is_historical_block_hashes_address(to)) {",
+            .new = "if (config.enable_historical_block_hashes and config.eips.eip_2935_is_historical_block_hashes_address(to)) {",
+        },
+        .{
+            .old = "params.validate() catch {\n                    self.clear_return_data();",
+            .new = "params.validate() catch |err| if (err != error.GasZeroError and err != error.InvalidInitCodeSize) {\n                    self.clear_return_data();",
+        },
+    };
+    for (replacements) |rep| {
+        if (std.mem.indexOf(u8, patched_evm, rep.old) == null) {
+            std.debug.panic("guillotine evm.zig adapter: expected pattern not found: {s}", .{rep.old});
+        }
+        patched_evm = std.mem.replaceOwned(u8, b.allocator, patched_evm, rep.old, rep.new) catch @panic("OOM");
+    }
+
+    // Patch frame/frame.zig so `getDatabase()` returns `*config.DatabaseType`
+    // instead of casting `self.database` to the concrete `*Database`.
+    const frame_src_path = guillotine_src.path(b, "frame/frame.zig");
+    const frame_source = std.fs.cwd().readFileAlloc(b.allocator, frame_src_path.getPath(b), 2 * 1024 * 1024) catch |err|
+        std.debug.panic("cannot read ../guillotine/src/frame/frame.zig: {s}", .{@errorName(err)});
+    const frame_old =
+        \\        pub inline fn getDatabase(self: *const Self) *Database {
+        \\            return @as(*Database, @ptrCast(@alignCast(self.database)));
+        \\        }
+    ;
+    const frame_new =
+        \\        pub inline fn getDatabase(self: *const Self) *config.DatabaseType {
+        \\            return @as(*config.DatabaseType, @ptrCast(@alignCast(self.database)));
+        \\        }
+    ;
+    if (std.mem.indexOf(u8, frame_source, frame_old) == null) {
+        std.debug.panic("guillotine frame.zig adapter: getDatabase pattern not found", .{});
+    }
+    const patched_frame = std.mem.replaceOwned(u8, b.allocator, frame_source, frame_old, frame_new) catch @panic("OOM");
+
+    // Patch eips_and_hardforks/eips.zig: pre-Shanghai had no initcode size limit
+    // (EIP-170 capped runtime bytecode, not initcode; EIP-3860 added the 48 KiB
+    // initcode limit in Shanghai).
+    const eips_src_path = guillotine_src.path(b, "eips_and_hardforks/eips.zig");
+    const eips_source = std.fs.cwd().readFileAlloc(b.allocator, eips_src_path.getPath(b), 2 * 1024 * 1024) catch |err|
+        std.debug.panic("cannot read ../guillotine/src/eips_and_hardforks/eips.zig: {s}", .{@errorName(err)});
+    const eips_old =
+        \\    pub fn size_limit(self: Self) u64 {
+        \\        if (self.is_eip_active(3860)) return limits.max_initcode_size;
+        \\        return limits.max_code_size;
+        \\    }
+    ;
+    const eips_new =
+        \\    pub fn size_limit(self: Self) u64 {
+        \\        if (self.is_eip_active(3860)) return limits.max_initcode_size;
+        \\        return @import("std").math.maxInt(u64);
+        \\    }
+    ;
+    if (std.mem.indexOf(u8, eips_source, eips_old) == null) {
+        std.debug.panic("guillotine eips.zig adapter: size_limit pattern not found", .{});
+    }
+    const patched_eips = std.mem.replaceOwned(u8, b.allocator, eips_source, eips_old, eips_new) catch @panic("OOM");
+
+    const g_files = b.addWriteFiles();
+    const g_dir = g_files.addCopyDirectory(guillotine_src, "guillotine_src", .{
+        .exclude_extensions = &.{ ".md", ".txt", ".sol", ".hex", ".log", "evm.zig", "frame.zig", "eips.zig" },
+    });
+    _ = g_files.addCopyFile(guillotine_src.path(b, "tracer/minimal_evm.zig"), "guillotine_src/tracer/minimal_evm.zig");
+    _ = g_files.addCopyFile(guillotine_src.path(b, "tracer/minimal_frame.zig"), "guillotine_src/tracer/minimal_frame.zig");
+    _ = g_files.add("guillotine_src/evm.zig", patched_evm);
+    _ = g_files.add("guillotine_src/frame/frame.zig", patched_frame);
+    _ = g_files.add("guillotine_src/eips_and_hardforks/eips.zig", patched_eips);
+
+    const guillotine_mod = b.addModule(b.fmt("guillotine_for_{s}", .{zevm_module_name}), .{
+        .root_source_file = g_dir.path(b, "root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "evm_limits", .module = g_limits_mod },
+            .{ .name = "voltaire", .module = g_voltaire_mod },
+            .{ .name = "crypto", .module = crypto_mod },
+            .{ .name = "precompiles", .module = g_precompiles_mod },
+            .{ .name = "build_options", .module = g_build_options_mod },
+        },
+    });
+
+    return .{
+        .guillotine_mod = guillotine_mod,
+        .guillotine_precompiles_mod = g_precompiles_mod,
+    };
+}
+
 fn createModuleSet(
     b: *std.Build,
     target: std.Build.ResolvedTarget,
@@ -767,6 +970,8 @@ fn createModuleSet(
     zevm_module_name: []const u8,
     voltaire: *std.Build.Dependency,
     rust_crypto: RustCrypto,
+    default_use_guillotine: bool,
+    enable_guillotine: bool,
 ) ModuleSet {
     const primitives_mod = voltaire.module("primitives");
     const state_manager_mod = voltaire.module("state-manager");
@@ -774,6 +979,11 @@ fn createModuleSet(
     const crypto_mod = voltaire.module("crypto");
     const precompiles_mod = voltaire.module("precompiles");
     const jsonrpc_mod = voltaire.module("jsonrpc");
+
+    const zevm_build_options = b.addOptions();
+    zevm_build_options.addOption(bool, "default_use_guillotine", default_use_guillotine);
+    zevm_build_options.addOption(bool, "enable_guillotine", enable_guillotine);
+    const zevm_build_options_mod = zevm_build_options.createModule();
 
     // Import the maintained interpreter sources using the same Voltaire modules
     // as ZEVM. Evaluating its standalone build would instantiate a second graph
@@ -801,6 +1011,20 @@ fn createModuleSet(
         },
     });
 
+    const g_mods: ?GuillotineModules = if (enable_guillotine)
+        createGuillotineModule(
+            b,
+            target,
+            optimize,
+            zevm_module_name,
+            primitives_mod,
+            crypto_mod,
+            precompiles_mod,
+            guillotine_mini_mod,
+        )
+    else
+        null;
+
     const zevm_mod = b.addModule(zevm_module_name, .{
         .root_source_file = b.path("src/root.zig"),
         .target = target,
@@ -812,9 +1036,14 @@ fn createModuleSet(
             .{ .name = "crypto", .module = crypto_mod },
             .{ .name = "precompiles", .module = precompiles_mod },
             .{ .name = "guillotine_mini", .module = guillotine_mini_mod },
+            .{ .name = "zevm_build_options", .module = zevm_build_options_mod },
             .{ .name = "jsonrpc", .module = jsonrpc_mod },
         },
     });
+    if (g_mods) |gm| {
+        zevm_mod.addImport("guillotine", gm.guillotine_mod);
+        zevm_mod.addImport("guillotine_precompiles", gm.guillotine_precompiles_mod);
+    }
 
     const c_kzg_include_path = voltaire.path("packages/voltaire-zig/lib/c-kzg-4844/src");
     const blst_include_path = voltaire.path("packages/voltaire-zig/lib/c-kzg-4844/blst/bindings");
@@ -830,6 +1059,9 @@ fn createModuleSet(
         .precompiles_mod = precompiles_mod,
         .jsonrpc_mod = jsonrpc_mod,
         .guillotine_mini_mod = guillotine_mini_mod,
+        .guillotine_mod = if (g_mods) |gm| gm.guillotine_mod else null,
+        .guillotine_precompiles_mod = if (g_mods) |gm| gm.guillotine_precompiles_mod else null,
+        .zevm_build_options_mod = zevm_build_options_mod,
         .zevm_mod = zevm_mod,
         .c_kzg_include_path = c_kzg_include_path,
         .blst_include_path = blst_include_path,
@@ -1068,9 +1300,12 @@ fn createCBindingsModule(
             .{ .name = "blockchain", .module = modules.blockchain_mod },
             .{ .name = "precompiles", .module = modules.precompiles_mod },
             .{ .name = "guillotine_mini", .module = modules.guillotine_mini_mod },
+            .{ .name = "zevm_build_options", .module = modules.zevm_build_options_mod },
             .{ .name = "jsonrpc", .module = modules.jsonrpc_mod },
         },
     });
+    if (modules.guillotine_mod) |g_mod| c_bindings_mod.addImport("guillotine", g_mod);
+    if (modules.guillotine_precompiles_mod) |gp_mod| c_bindings_mod.addImport("guillotine_precompiles", gp_mod);
     c_bindings_mod.addIncludePath(modules.c_kzg_include_path);
     c_bindings_mod.addIncludePath(modules.blst_include_path);
     return c_bindings_mod;

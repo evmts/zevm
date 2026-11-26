@@ -6,11 +6,20 @@
 //! opcode overrides). A second EVM (for example `evmts/guillotine`) plugs in by
 //! supplying an `ExternalRunner`; `tx_processor` callers do not change.
 const std = @import("std");
+const builtin = @import("builtin");
 const primitives = @import("primitives");
 const guillotine_mini = @import("guillotine_mini");
 const telemetry = @import("telemetry.zig");
+const zevm_build_options = @import("zevm_build_options");
 
-pub const BackendKind = enum { guillotine_mini, external };
+/// Guillotine requires `-Denable-guillotine=true` (or `-Devm-backend=guillotine`)
+/// and a 64-bit native target (`usize >= 64` bits); otherwise `.guillotine`
+/// transparently falls back to `guillotine_mini` without pulling Guillotine's
+/// comptime specializations or the optional sibling `../guillotine` checkout.
+pub const guillotine_supported = zevm_build_options.enable_guillotine and !builtin.target.cpu.arch.isWasm() and @sizeOf(usize) >= 8;
+pub const guillotine_backend = if (guillotine_supported) @import("guillotine_backend.zig") else struct {};
+
+pub const BackendKind = enum { guillotine_mini, guillotine, external };
 
 /// The reference EVM type: guillotine-mini with the stock configuration.
 /// guillotine-mini preserves CALLVALUE across DELEGATECALL natively, so no
@@ -150,6 +159,7 @@ pub const ExternalRunner = struct {
 
 pub const Backend = union(BackendKind) {
     guillotine_mini,
+    guillotine,
     external: ExternalRunner,
 
     pub fn execute(
@@ -159,12 +169,28 @@ pub const Backend = union(BackendKind) {
     ) ExecuteError!ExecutionResult {
         return switch (self) {
             .guillotine_mini => executeGuillotineMini(allocator, request),
+            .guillotine => if (comptime guillotine_supported)
+                guillotine_backend.execute(allocator, request)
+            else
+                executeGuillotineMini(allocator, request),
             .external => |runner| runner.execute(runner.context, allocator, request),
         };
     }
 };
 
-pub const default_backend: Backend = .guillotine_mini;
+pub const default_backend: Backend = if (zevm_build_options.default_use_guillotine)
+    .guillotine
+else
+    .guillotine_mini;
+
+/// Select a built-in backend at runtime by kind (`guillotine_mini` or `guillotine`).
+pub fn fromKind(kind: BackendKind) Backend {
+    return switch (kind) {
+        .guillotine_mini => .guillotine_mini,
+        .guillotine => .guillotine,
+        .external => default_backend,
+    };
+}
 
 fn cloneLogs(
     allocator: std.mem.Allocator,
@@ -328,8 +354,9 @@ fn executeGuillotineMini(
     });
 }
 
-test "default backend is guillotine-mini" {
-    try std.testing.expectEqual(BackendKind.guillotine_mini, std.meta.activeTag(default_backend));
+test "default backend matches build option" {
+    const expected: BackendKind = if (zevm_build_options.default_use_guillotine) .guillotine else .guillotine_mini;
+    try std.testing.expectEqual(expected, std.meta.activeTag(default_backend));
 }
 
 test "external runner receives the request and its context" {

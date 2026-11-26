@@ -24,6 +24,7 @@ const allSuites = [
   txEncoding.bench,
   blobKzg.bench,
   txProcessor.bench,
+  evmExec.bench,
   txpool.bench,
   blockBuilder.bench,
   indexes.bench,

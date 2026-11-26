@@ -15,6 +15,7 @@ const suite = benchSuite({
     "src/evm_backend.zig",
     "src/evm_overrides.zig",
     "src/genesis.zig",
+    "src/guillotine_backend.zig",
     "src/hardfork_schedule.zig",
     "src/host_adapter.zig",
     "src/incremental_trie.zig",
