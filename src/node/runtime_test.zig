@@ -276,11 +276,11 @@ test "NodeRuntime startBackgroundServices owns configured interval timer" {
     defer rt.deinit();
 
     try rt.startBackgroundServices();
-    try std.testing.expect(rt.interval_thread != null);
+    try std.testing.expect(rt.interval_task != null);
 
     try rt.setAutomine(false);
     try std.testing.expectEqual(mining.MiningConfigType.manual, std.meta.activeTag(rt.mining_config));
-    try std.testing.expect(rt.interval_thread == null);
+    try std.testing.expect(rt.interval_task == null);
 }
 
 test "NodeRuntime mining fallback stores canonical signed legacy raw transaction" {

@@ -4,6 +4,7 @@ const beacon_api = @import("beacon_api.zig");
 const consensus_verifier = @import("consensus_verifier.zig");
 const light_default_checkpoints = @import("light_default_checkpoints.zig");
 const log = @import("log.zig");
+const platform = @import("platform/root.zig");
 
 const MAX_REQUEST_LIGHT_CLIENT_UPDATES: u8 = 128;
 const DEFAULT_MAX_CHECKPOINT_AGE_SECONDS: u64 = 1_209_600;
@@ -104,6 +105,11 @@ pub const ConsensusSyncEngine = struct {
     /// Number of `advance()` calls that failed since the last success.
     consecutive_advance_failures: u32 = 0,
     last_advance_slot: ?u64 = null,
+    /// Optional injected platform services. When set, `ConsensusSyncEngine`
+    /// never allocates `std.http.Client` or calls wall-clock `std.time`.
+    http_transport: ?platform.HttpTransport = null,
+    clock: ?platform.Clock = null,
+    bls_verifier: ?platform.BlsVerifier = null,
 
     pub fn init(config: NetworkConfig) ConsensusSyncEngine {
         return .{
@@ -116,6 +122,26 @@ pub const ConsensusSyncEngine = struct {
             .has_verified_store = false,
             .consecutive_advance_failures = 0,
         };
+    }
+
+    pub fn initWithServices(config: NetworkConfig, services: platform.PlatformServices) ConsensusSyncEngine {
+        var engine = init(config);
+        engine.http_transport = services.http;
+        engine.clock = services.clock;
+        engine.bls_verifier = services.bls_verifier;
+        return engine;
+    }
+
+    fn makeBeaconApi(self: *const ConsensusSyncEngine) beacon_api.BeaconApi {
+        return .{
+            .endpoint_url = self.config.consensus_rpc,
+            .transport = self.http_transport,
+        };
+    }
+
+    fn nowUnixSeconds(self: *const ConsensusSyncEngine) u64 {
+        if (self.clock) |c| return c.nowUnixSeconds();
+        return platform.native.clock.NativeClock.clock().nowUnixSeconds();
     }
 
     pub fn sync(
@@ -137,12 +163,7 @@ pub const ConsensusSyncEngine = struct {
         const checkpoint_hex = std.fmt.bytesToHex(checkpoint, .lower);
         log.info(.consensus_sync, "light checkpoint resolved checkpoint=0x{s}", .{checkpoint_hex[0..]});
 
-        var http_client: std.http.Client = .{ .allocator = allocator };
-        defer http_client.deinit();
-        const api = beacon_api.BeaconApi{
-            .endpoint_url = self.config.consensus_rpc,
-            .http_client = &http_client,
-        };
+        const api = self.makeBeaconApi();
 
         // Do not wipe an already-verified store before bootstrap succeeds.
         try self.bootstrapWithApi(allocator, api, checkpoint, startup_context);
@@ -172,12 +193,7 @@ pub const ConsensusSyncEngine = struct {
         checkpoint: [32]u8,
         startup_context: CheckpointStartupContext,
     ) anyerror!void {
-        var http_client: std.http.Client = .{ .allocator = allocator };
-        defer http_client.deinit();
-        const api = beacon_api.BeaconApi{
-            .endpoint_url = self.config.consensus_rpc,
-            .http_client = &http_client,
-        };
+        const api = self.makeBeaconApi();
         try self.bootstrapWithApi(allocator, api, checkpoint, startup_context);
     }
 
@@ -231,12 +247,7 @@ pub const ConsensusSyncEngine = struct {
             }
         }
 
-        var http_client: std.http.Client = .{ .allocator = allocator };
-        defer http_client.deinit();
-        const api = beacon_api.BeaconApi{
-            .endpoint_url = self.config.consensus_rpc,
-            .http_client = &http_client,
-        };
+        const api = self.makeBeaconApi();
         self.forceUpdateIfTimedOut(current_slot);
 
         // Step across sync committee periods missed while the node was idle.
@@ -304,12 +315,7 @@ pub const ConsensusSyncEngine = struct {
         self: *ConsensusSyncEngine,
         allocator: std.mem.Allocator,
     ) anyerror![]primitives.LightClientUpdate.LightClientUpdate {
-        var http_client: std.http.Client = .{ .allocator = allocator };
-        defer http_client.deinit();
-        const api = beacon_api.BeaconApi{
-            .endpoint_url = self.config.consensus_rpc,
-            .http_client = &http_client,
-        };
+        const api = self.makeBeaconApi();
 
         const expected_current_period = primitives.consensus.calcSyncPeriod(self.expectedCurrentSlot());
         const start_period = primitives.consensus.calcSyncPeriod(self.store.finalized_header.beacon.slot);
@@ -334,6 +340,11 @@ pub const ConsensusSyncEngine = struct {
     }
 
     pub fn expectedCurrentSlot(self: *ConsensusSyncEngine) u64 {
+        if (self.clock) |c| {
+            const now = c.nowUnixSeconds();
+            if (now <= self.config.genesis_time) return 0;
+            return (now - self.config.genesis_time) / primitives.ConsensusSpec.SECONDS_PER_SLOT;
+        }
         return primitives.consensus.expectedCurrentSlot(self.config.genesis_time);
     }
 
@@ -461,7 +472,7 @@ pub const ConsensusSyncEngine = struct {
             header,
             checkpoint,
             verified_bootstrap_slot,
-            currentUnixSeconds(),
+            self.nowUnixSeconds(),
         );
     }
 
@@ -625,13 +636,14 @@ pub const ConsensusSyncEngine = struct {
         {
             self.forceUpdateIfTimedOut(current_slot);
         }
-        try consensus_verifier.verifyUpdateRef(
+        try consensus_verifier.verifyUpdateWithBlsVerifier(
             update,
             current_slot,
             &self.store,
             self.config.genesis_validators_root,
             self.config.fork_config,
             allocator,
+            self.bls_verifier,
         );
     }
 
@@ -698,12 +710,6 @@ pub fn nextUpdatesBatchSize(cursor: u64, expected_current_period: u64) ?u8 {
     if (cursor > expected_current_period) return null;
     const remaining_periods = expected_current_period - cursor +| 1;
     return @intCast(@min(remaining_periods, @as(u64, MAX_REQUEST_LIGHT_CLIENT_UPDATES)));
-}
-
-fn currentUnixSeconds() u64 {
-    const now = std.time.timestamp();
-    if (now <= 0) return 0;
-    return @intCast(now);
 }
 
 pub fn genericFromLightClientUpdate(

@@ -1,17 +1,14 @@
 const std = @import("std");
 const primitives = @import("primitives");
-const beacon_api = @import("beacon_api.zig");
+const platform_http = @import("platform/http.zig");
+const platform_native_http = @import("platform/native/http.zig");
 
 /// Upper bound on a single execution JSON-RPC response used for light proofs.
 /// `eth_getCode` for a 24 KiB contract is ~48 KiB of hex; account and storage
 /// proofs are a few KiB.
 pub const MAX_PROOF_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 
-pub const RpcRequest = struct {
-    url: []const u8,
-    method: []const u8,
-    params_json: []const u8,
-};
+pub const RpcRequest = platform_http.RpcRequest;
 
 pub const RpcResolver = struct {
     context: ?*anyopaque,
@@ -25,6 +22,7 @@ pub const RpcResolver = struct {
 pub const ProofSource = struct {
     url: []const u8,
     resolver: ?RpcResolver = null,
+    http_transport: ?platform_http.HttpTransport = null,
 };
 
 const AccountProof = struct {
@@ -222,7 +220,42 @@ fn resolveJsonRpc(
     if (source.resolver) |resolver| {
         return resolver.resolve(resolver.context, allocator, request);
     }
+    if (source.http_transport) |transport| {
+        return resolveViaTransport(transport, allocator, request);
+    }
     return resolveViaHttp(null, allocator, request);
+}
+
+pub fn resolveViaTransport(
+    transport: platform_http.HttpTransport,
+    allocator: std.mem.Allocator,
+    request: RpcRequest,
+) ![]u8 {
+    const request_body = try std.fmt.allocPrint(
+        allocator,
+        "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"{s}\",\"params\":{s}}}",
+        .{ request.method, request.params_json },
+    );
+    defer allocator.free(request_body);
+
+    const headers = [_]platform_http.Header{
+        .{ .name = "content-type", .value = "application/json" },
+    };
+
+    var response = transport.send(allocator, .{
+        .method = .POST,
+        .url = request.url,
+        .headers = &headers,
+        .body = request_body,
+        .max_response_bytes = MAX_PROOF_RESPONSE_BYTES,
+    }) catch |err| return switch (err) {
+        error.ResponseTooLarge => error.ProofResponseTooLarge,
+        error.NetworkFailed => error.UpstreamRpcFailed,
+        else => err,
+    };
+    defer response.deinit(allocator);
+    if (response.status != 200) return error.UpstreamRpcFailed;
+    return extractJsonRpcResult(allocator, response.body);
 }
 
 pub fn resolveViaHttp(
@@ -231,74 +264,7 @@ pub fn resolveViaHttp(
     request: RpcRequest,
 ) ![]u8 {
     _ = context;
-
-    const request_body = try std.fmt.allocPrint(
-        allocator,
-        "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"{s}\",\"params\":{s}}}",
-        .{ request.method, request.params_json },
-    );
-    defer allocator.free(request_body);
-
-    var client: std.http.Client = .{ .allocator = allocator };
-    defer client.deinit();
-
-    const uri = try std.Uri.parse(request.url);
-    const started = try std.time.Timer.start();
-    var http_request = client.request(.POST, uri, .{
-        .redirect_behavior = .unhandled,
-        .keep_alive = false,
-        .extra_headers = &[_]std.http.Header{
-            .{
-                .name = "content-type",
-                .value = "application/json",
-            },
-        },
-    }) catch |err| {
-        if (err == error.ConnectionTimedOut) return error.UpstreamTimeout;
-        return err;
-    };
-    defer {
-        if (http_request.connection) |conn| conn.closing = true;
-        http_request.deinit();
-    }
-
-    const connection = http_request.connection orelse return error.ConnectionResetByPeer;
-    var deadline: beacon_api.UpstreamDeadline = undefined;
-    try deadline.startWithTimer(connection, started);
-    defer deadline.stop();
-    const response_body = receiveProofResponse(allocator, &http_request, request_body) catch |err| {
-        try deadline.check(connection);
-        return err;
-    };
-    defer allocator.free(response_body);
-    try deadline.check(connection);
-    return extractJsonRpcResult(allocator, response_body);
-}
-
-fn receiveProofResponse(allocator: std.mem.Allocator, http_request: *std.http.Client.Request, request_body: []u8) ![]u8 {
-    try http_request.sendBodyComplete(request_body);
-    var response = try http_request.receiveHead(&.{});
-    if (response.head.status != .ok) return error.UpstreamRpcFailed;
-    if (response.head.content_length) |content_length| {
-        if (content_length > MAX_PROOF_RESPONSE_BYTES) return error.ProofResponseTooLarge;
-    }
-
-    const decompress_buffer: []u8 = switch (response.head.content_encoding) {
-        .identity => &.{},
-        .zstd => try allocator.alloc(u8, std.compress.zstd.default_window_len),
-        .deflate, .gzip => try allocator.alloc(u8, std.compress.flate.max_window_len),
-        .compress => return error.UnsupportedCompressionMethod,
-    };
-    defer if (response.head.content_encoding != .identity) allocator.free(decompress_buffer);
-
-    var transfer_buffer: [8192]u8 = undefined;
-    var decompress: std.http.Decompress = undefined;
-    const reader = response.readerDecompressing(&transfer_buffer, &decompress, decompress_buffer);
-
-    return readLimitedProofBody(allocator, reader, MAX_PROOF_RESPONSE_BYTES) catch |err| switch (err) {
-        error.ReadFailed => return resolveProofBodyReadError(response.bodyErr()),
-        else => return err,
-    };
+    return resolveViaTransport(platform_native_http.NativeHttpTransport.stateless(), allocator, request);
 }
 
 /// Maps a `ReadFailed` body read error using `response.bodyErr()` queried

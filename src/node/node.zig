@@ -1,0 +1,169 @@
+//! Guillotine-style comptime-parameterized ZEVM node constructor.
+//!
+//! `ConfiguredNode(comptime build_config: NodeBuildConfig, comptime Extensions: anytype)`
+//! validates pluggable types at compile time (`database.checkStateStore`),
+//! strips disabled capabilities with zero `builtin.os.tag` runtime branches,
+//! and composes cleanly with `exex.NodeWith` and `platform.PlatformServices`.
+const std = @import("std");
+const database = @import("../database/root.zig");
+const exex = @import("../exex.zig");
+const platform = @import("../platform/root.zig");
+const node_config = @import("config.zig");
+const runtime_mod = @import("runtime.zig");
+
+pub const NodeBuildConfig = node_config.NodeBuildConfig;
+
+pub fn ConfiguredNode(comptime build_config: NodeBuildConfig, comptime Extensions: anytype) type {
+    comptime database.checkStateStore(build_config.StateStoreType);
+    comptime {
+        if (!build_config.enable_trusted and !build_config.enable_light) {
+            @compileError("NodeBuildConfig must enable at least one of enable_trusted or enable_light");
+        }
+    }
+
+    const Inner = exex.NodeWith(runtime_mod.NodeRuntime, Extensions);
+
+    return struct {
+        const Self = @This();
+
+        pub const config = build_config;
+        pub const Telemetry = build_config.TelemetryType();
+        pub const StateStore = build_config.StateStoreType;
+        pub const Evm = build_config.EvmType;
+        pub const supports_trusted = build_config.enable_trusted;
+        pub const supports_light = build_config.enable_light;
+        pub const supports_engine_api = build_config.enable_engine_api;
+        pub const supports_forking = build_config.enable_forking;
+        pub const supports_kzg = build_config.enable_kzg;
+        pub const supports_telemetry = build_config.enable_telemetry;
+        pub const supports_console_log = build_config.enable_console_log;
+
+        inner: Inner,
+
+        /// Initializes the node in-place using the supplied runtime configuration
+        /// and injected `PlatformServices`. Disabled comptime capabilities fail
+        /// fast with `error.ModeUnsupported` without touching OS primitives.
+        pub fn init(
+            self: *Self,
+            allocator: std.mem.Allocator,
+            rt_config: ?runtime_mod.NodeConfig,
+        ) !void {
+            var effective = rt_config orelse runtime_mod.NodeConfig{};
+
+            if (comptime !build_config.enable_trusted) {
+                if (effective.mode == .trusted) return error.ModeUnsupported;
+            }
+            if (comptime !build_config.enable_light) {
+                if (effective.mode == .light) return error.ModeUnsupported;
+            }
+            if (comptime !build_config.enable_forking) {
+                if (effective.fork_url != null) return error.ModeUnsupported;
+            }
+            if (comptime !build_config.enable_kzg) {
+                var services = effective.platform orelse platform.PlatformServices.freestanding();
+                if (services.kzg_verifier == null) {
+                    services.kzg_verifier = platform.UnsupportedKzgVerifier.verifier();
+                }
+                effective.platform = services;
+            }
+
+            try self.inner.init(allocator, effective);
+        }
+
+        pub fn deinit(self: *Self) void {
+            self.inner.deinit();
+        }
+
+        pub fn startExtensions(self: *Self) !void {
+            try self.inner.startExtensions();
+        }
+
+        pub fn runtime(self: *Self) *runtime_mod.NodeRuntime {
+            return &self.inner.runtime;
+        }
+
+        pub fn constRuntime(self: *const Self) *const runtime_mod.NodeRuntime {
+            return &self.inner.runtime;
+        }
+
+        pub fn stateStore(self: *Self) database.VoltaireStateStore {
+            return database.VoltaireStateStore.init(&self.inner.runtime.state);
+        }
+
+        pub fn emit(self: *Self, event: exex.Event) void {
+            self.inner.emit(event);
+        }
+    };
+}
+
+pub const DefaultNode = ConfiguredNode(NodeBuildConfig.full, .{});
+pub const BrowserNode = ConfiguredNode(NodeBuildConfig.browser, .{});
+pub const LightOnlyNode = ConfiguredNode(NodeBuildConfig.light_only, .{});
+
+test "ConfiguredNode enforces comptime build profiles and injects PlatformServices" {
+    var clock = platform.ManualClock{ .unix_seconds = 1_750_000_000 };
+    var services = platform.PlatformServices.freestanding();
+    services.clock = clock.clock();
+
+    // BrowserNode rejects light mode at startup via comptime profile.
+    var browser_node: BrowserNode = undefined;
+    try std.testing.expectError(
+        error.ModeUnsupported,
+        browser_node.init(std.testing.allocator, .{
+            .mode = .light,
+            .platform = services,
+        }),
+    );
+
+    // BrowserNode initializes trusted local chain with injected ManualClock.
+    try browser_node.init(std.testing.allocator, .{
+        .chain_id = 31337,
+        .platform = services,
+    });
+    defer browser_node.deinit();
+
+    try std.testing.expect(!BrowserNode.supports_light);
+    try std.testing.expect(!BrowserNode.supports_kzg);
+    try std.testing.expect(!BrowserNode.supports_telemetry);
+    try std.testing.expectEqual(@as(u64, 1_750_000_000), browser_node.runtime().platform.clock.nowUnixSeconds());
+
+    var store = browser_node.stateStore();
+    const dev0 = runtime_mod.DEFAULT_DEV_ACCOUNTS[0];
+    try std.testing.expectEqual(runtime_mod.DEFAULT_BALANCE, try store.getBalance(dev0));
+}
+
+test "ConfiguredNode LightOnlyNode rejects trusted mode and accepts mock HTTP transport" {
+    var mock_http = platform.MockHttpTransport{ .entries = &.{} };
+    var mem_cp = platform.MemoryCheckpointStore.init(std.testing.allocator);
+    defer mem_cp.deinit();
+    var clock = platform.ManualClock{ .unix_seconds = 1_750_000_000 };
+
+    var services = platform.PlatformServices.freestanding();
+    services.clock = clock.clock();
+    services.http = mock_http.transport();
+    services.checkpoint_store = mem_cp.store();
+
+    var node: LightOnlyNode = undefined;
+    try std.testing.expectError(
+        error.ModeUnsupported,
+        node.init(std.testing.allocator, .{
+            .mode = .trusted,
+            .platform = services,
+        }),
+    );
+
+    try node.init(std.testing.allocator, .{
+        .mode = .light,
+        .platform = services,
+        .light = .{
+            .network = .mainnet,
+            .consensus_rpc_url = "https://beacon.mock.local",
+            .checkpoint_dir = "mainnet",
+        },
+    });
+    defer node.deinit();
+
+    try std.testing.expect(!LightOnlyNode.supports_trusted);
+    try std.testing.expect(LightOnlyNode.supports_light);
+    try std.testing.expect(node.runtime().light != null);
+}

@@ -10,6 +10,7 @@ pub const std_options: std.Options = .{
 };
 
 pub const database = @import("database/root.zig");
+pub const platform = @import("platform/root.zig");
 pub const blockchain = @import("blockchain");
 pub const host_adapter = @import("host_adapter.zig");
 pub const console_log = @import("console_log.zig");
@@ -39,6 +40,13 @@ pub const genesis = @import("genesis.zig");
 pub const genesis_alloc = @import("genesis_alloc.zig");
 pub const system_contracts = @import("system_contracts.zig");
 pub const node_runtime = @import("node/runtime.zig");
+pub const node_config = @import("node/config.zig");
+pub const node = @import("node/node.zig");
+pub const NodeBuildConfig = node_config.NodeBuildConfig;
+pub const ConfiguredNode = node.ConfiguredNode;
+pub const DefaultNode = node.DefaultNode;
+pub const BrowserNode = node.BrowserNode;
+pub const LightOnlyNode = node.LightOnlyNode;
 pub const rpc = @import("rpc/root.zig");
 pub const release_metadata = @import("release_metadata.zig");
 pub const difficulty = @import("difficulty.zig");
@@ -55,6 +63,7 @@ pub fn Node(comptime Extensions: anytype) type {
 test {
     _ = @import("log.zig");
     _ = @import("database/root.zig");
+    _ = @import("platform/root.zig");
     _ = @import("host_adapter_test.zig");
     _ = @import("evm_backend.zig");
     _ = @import("transaction_encoding.zig");
@@ -84,6 +93,7 @@ test {
     _ = @import("main_test.zig");
     _ = @import("node_test.zig");
     _ = @import("node/runtime_test.zig");
+    _ = @import("node/node.zig");
     _ = @import("receipt_index_test.zig");
     _ = @import("safety_rpc_fuzz_test.zig");
     _ = @import("txpool.zig");

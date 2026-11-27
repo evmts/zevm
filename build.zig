@@ -89,6 +89,19 @@ pub fn build(b: *std.Build) void {
         }),
     });
 
+    const arch_purity_check_exe = b.addExecutable(.{
+        .name = "arch-purity-check",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tools/arch_purity_check.zig"),
+            .target = b.graph.host,
+            .optimize = optimize,
+        }),
+    });
+    const run_arch_purity_check = b.addRunArtifact(arch_purity_check_exe);
+    run_arch_purity_check.step.dependOn(launch_policy_preflight_step);
+    const arch_purity_check_step = b.step("arch-purity-check", "Verify core modules contain no direct OS/target-gate leaks");
+    arch_purity_check_step.dependOn(&run_arch_purity_check.step);
+
     const dependency_preflight_exe = b.addExecutable(.{
         .name = "dependency-preflight",
         .root_module = b.createModule(.{
@@ -350,6 +363,7 @@ pub fn build(b: *std.Build) void {
     const test_step = b.step("test", "Run tests");
     if (test_filter == null) {
         test_step.dependOn(&run_test_graph_check.step);
+        test_step.dependOn(&run_arch_purity_check.step);
         test_step.dependOn(startup_smoke_step);
         test_step.dependOn(&run_c_abi_fuzz_tests.step);
     }

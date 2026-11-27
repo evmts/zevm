@@ -961,7 +961,7 @@ fn rlpAuthorizationTuplePayloadLen(auth: primitives.Authorization.Authorization)
     return rlpUintLen(@TypeOf(auth.chain_id), auth.chain_id) +
         21 +
         rlpUintLen(u64, auth.nonce) +
-        rlpUintLen(u8, auth.v) +
+        rlpUintLen(@TypeOf(auth.v), auth.v) +
         rlpBytesLen(trimLeadingZeros(&auth.r)) +
         rlpBytesLen(trimLeadingZeros(&auth.s));
 }
@@ -984,7 +984,7 @@ fn hashRlpAuthorizationList(hasher: *Keccak256, auth_list: []const primitives.Au
         hashRlpUint(@TypeOf(auth.chain_id), hasher, auth.chain_id);
         hashRlpBytes(hasher, &auth.address.bytes);
         hashRlpUint(u64, hasher, auth.nonce);
-        hashRlpUint(u8, hasher, auth.v);
+        hashRlpUint(@TypeOf(auth.v), hasher, auth.v);
         hashRlpBytes(hasher, trimLeadingZeros(&auth.r));
         hashRlpBytes(hasher, trimLeadingZeros(&auth.s));
     }

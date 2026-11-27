@@ -1,7 +1,7 @@
 const std = @import("std");
-const builtin = @import("builtin");
 const primitives = @import("primitives");
 const crypto = @import("crypto");
+const platform_crypto = @import("platform/crypto.zig");
 
 pub const ConsensusVerifierError = error{
     InvalidExecutionPayloadProof,
@@ -49,7 +49,9 @@ pub fn computeCommitteeSignRoot(header_root: [32]u8, fork_data_root: [32]u8) [32
     return computeSigningRoot(header_root, domain);
 }
 
-pub const SyncCommitteeKeyCache = struct {
+const native_bls_available = @import("platform/native/crypto.zig").native_bls_available;
+
+pub const SyncCommitteeKeyCache = if (native_bls_available) struct {
     const SLOTS = 2;
 
     const Entry = struct {
@@ -78,7 +80,6 @@ pub const SyncCommitteeKeyCache = struct {
         active_participants: u64,
     ) ConsensusVerifierError!crypto.bls12_381.PublicKey {
         if (active_participants == 0) return ConsensusVerifierError.InsufficientParticipation;
-        if (builtin.target.cpu.arch == .wasm32) return ConsensusVerifierError.InvalidSignature;
 
         const entry = self.getOrPopulate(committee_pubkeys);
 
@@ -170,6 +171,8 @@ pub const SyncCommitteeKeyCache = struct {
         }
         return entry;
     }
+} else struct {
+    pub fn reset(_: *@This()) void {}
 };
 
 var default_committee_cache_mutex: std.Thread.Mutex = .{};
@@ -181,6 +184,10 @@ fn aggregateParticipatingWithCache(
     active_participants: u64,
     key_cache: ?*SyncCommitteeKeyCache,
 ) ConsensusVerifierError!crypto.bls12_381.PublicKey {
+    if (comptime !native_bls_available) {
+        _ = .{ committee_pubkeys, sync_committee_bits, active_participants, key_cache };
+        return ConsensusVerifierError.InvalidSignature;
+    }
     if (key_cache) |cache| {
         return cache.aggregateParticipating(committee_pubkeys, sync_committee_bits, active_participants);
     }
@@ -298,6 +305,49 @@ pub fn verifyUpdateWithCache(
     fork_config: primitives.ForkConfig.ForkConfig,
     allocator: std.mem.Allocator,
     key_cache: ?*SyncCommitteeKeyCache,
+) !void {
+    return verifyUpdateWithOptions(
+        update,
+        expected_current_slot,
+        store,
+        genesis_root,
+        fork_config,
+        allocator,
+        key_cache,
+        null,
+    );
+}
+
+pub fn verifyUpdateWithBlsVerifier(
+    update: *const primitives.LightClientUpdate.GenericUpdate,
+    expected_current_slot: u64,
+    store: *const primitives.LightClientUpdate.LightClientStore,
+    genesis_root: [32]u8,
+    fork_config: primitives.ForkConfig.ForkConfig,
+    allocator: std.mem.Allocator,
+    bls_verifier: ?platform_crypto.BlsVerifier,
+) !void {
+    return verifyUpdateWithOptions(
+        update,
+        expected_current_slot,
+        store,
+        genesis_root,
+        fork_config,
+        allocator,
+        null,
+        bls_verifier,
+    );
+}
+
+fn verifyUpdateWithOptions(
+    update: *const primitives.LightClientUpdate.GenericUpdate,
+    expected_current_slot: u64,
+    store: *const primitives.LightClientUpdate.LightClientStore,
+    genesis_root: [32]u8,
+    fork_config: primitives.ForkConfig.ForkConfig,
+    allocator: std.mem.Allocator,
+    key_cache: ?*SyncCommitteeKeyCache,
+    bls_verifier: ?platform_crypto.BlsVerifier,
 ) !void {
     _ = allocator;
     const active_participants = participantCount(&update.sync_committee_bits);
@@ -420,6 +470,33 @@ pub fn verifyUpdateWithCache(
     else
         return ConsensusVerifierError.MissingNextSyncCommittee;
 
+    const signature_epoch = (update.signature_slot -| 1) / primitives.ConsensusSpec.SLOTS_PER_EPOCH;
+    const fork_version = fork_config.forkVersionForEpoch(signature_epoch);
+    const fork_data_root = try computeForkDataRoot(fork_version, genesis_root);
+
+    const signing_root = computeCommitteeSignRoot(
+        beaconHeaderRoot(update.attested_header.beacon),
+        fork_data_root,
+    );
+
+    if (bls_verifier) |verifier| {
+        verifier.verifySyncCommitteeSignature(
+            signature_committee_pubkeys,
+            &update.sync_committee_bits,
+            active_participants,
+            &signing_root,
+            &update.sync_committee_signature,
+        ) catch |err| return switch (err) {
+            error.InsufficientParticipation => ConsensusVerifierError.InsufficientParticipation,
+            else => ConsensusVerifierError.InvalidSignature,
+        };
+        return;
+    }
+
+    if (comptime !native_bls_available) {
+        return ConsensusVerifierError.InvalidSignature;
+    }
+
     const aggregate_public_key = try aggregateParticipatingWithCache(
         signature_committee_pubkeys,
         &update.sync_committee_bits,
@@ -430,15 +507,6 @@ pub fn verifyUpdateWithCache(
     const signature = crypto.bls12_381.Signature.fromCompressed(&update.sync_committee_signature) catch {
         return ConsensusVerifierError.InvalidSignature;
     };
-
-    const signature_epoch = (update.signature_slot -| 1) / primitives.ConsensusSpec.SLOTS_PER_EPOCH;
-    const fork_version = fork_config.forkVersionForEpoch(signature_epoch);
-    const fork_data_root = try computeForkDataRoot(fork_version, genesis_root);
-
-    const signing_root = computeCommitteeSignRoot(
-        beaconHeaderRoot(update.attested_header.beacon),
-        fork_data_root,
-    );
 
     const valid_signature = crypto.bls12_381.verify(
         &signature,

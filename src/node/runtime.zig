@@ -1,6 +1,7 @@
-const browser = @import("builtin").os.tag == .wasi;
 const exex = @import("../exex.zig");
 const evm_backend = @import("../evm_backend.zig");
+const execution_fixture_rpc = @import("../execution_fixture_rpc.zig");
+const platform_mod = @import("../platform/root.zig");
 const rebase_fork = @import("../rebase_fork.zig");
 const std = @import("std");
 const state_manager = @import("state-manager");
@@ -162,11 +163,7 @@ pub const ForkConfig = struct {
     block_number: ?u64 = null,
 };
 
-pub const ForkRpcRequest = struct {
-    url: []const u8,
-    method: []const u8,
-    params_json: []const u8,
-};
+pub const ForkRpcRequest = platform_mod.RpcRequest;
 
 pub const ForkRpcResolver = struct {
     context: ?*anyopaque,
@@ -203,6 +200,18 @@ pub const NodeConfig = struct {
     genesis_alloc_path: ?[]const u8 = null,
     chain_rlp_path: ?[]const u8 = null,
     light: LightConfig = .{},
+    /// Injected platform capabilities (clock, HTTP transport, scheduler,
+    /// checkpoint/artifact stores, crypto verifiers, log sink, entropy).
+    /// When null, resolves target-appropriate defaults at the platform boundary.
+    platform: ?platform_mod.PlatformServices = null,
+    /// Pluggable EVM execution backend (defaults to guillotine-mini).
+    evm_backend: evm_backend.Backend = evm_backend.default_backend,
+    /// Optional per-transaction EVM execution inspector.
+    inspector: ?guillotine_mini.Inspector = null,
+    /// Optional block-level live tracing hooks (`guillotine_mini.BlockHooks`).
+    block_hooks: ?guillotine_mini.BlockHooks = null,
+    /// Optional per-node execution-apis fixture cache.
+    fixture_cache: ?*const execution_fixture_rpc.Cache = null,
 };
 
 pub const LIGHT_RETAINED_HISTORY_BACKTRACK: u64 = 8190;
@@ -225,6 +234,9 @@ pub const LightModeState = struct {
     /// Owned copy of `LightConfig.checkpoint_dir`; new finalized checkpoints
     /// are persisted here so restarts resume from the latest verified root.
     checkpoint_dir: ?[]u8 = null,
+    /// Injected checkpoint persistence store (filesystem on native, KV/IndexedDB
+    /// on browser/Workers, memory in tests).
+    checkpoint_store: ?platform_mod.CheckpointStore = null,
     /// Last checkpoint written to (or loaded from) `checkpoint_dir`.
     persisted_checkpoint: ?[32]u8 = null,
 
@@ -241,11 +253,12 @@ pub const LightModeState = struct {
     /// verified in-memory store stays authoritative.
     pub fn persistLatestCheckpoint(self: *LightModeState, allocator: std.mem.Allocator) void {
         const dir = self.checkpoint_dir orelse return;
+        const store = self.checkpoint_store orelse return;
         const latest = self.engine.lastCheckpoint() orelse return;
         if (self.persisted_checkpoint) |saved| {
             if (std.mem.eql(u8, &saved, &latest)) return;
         }
-        checkpoint.saveCheckpoint(allocator, dir, latest) catch |err| {
+        store.save(allocator, dir, latest) catch |err| {
             log.warn(.consensus_sync, "light_checkpoint_save_failed error={s}", .{@errorName(err)});
             return;
         };
@@ -764,6 +777,11 @@ pub const NodeRuntime = struct {
     light_last_checkpoint: ?[32]u8 = null,
     light_last_head_slots: ?[3]u64 = null,
     allocator: std.mem.Allocator,
+    platform: platform_mod.PlatformServices,
+    evm_backend: evm_backend.Backend = evm_backend.default_backend,
+    inspector: ?guillotine_mini.Inspector = null,
+    block_hooks: ?guillotine_mini.BlockHooks = null,
+    fixture_cache: ?*const execution_fixture_rpc.Cache = null,
     mode: Mode,
     light: ?LightModeState,
     chain_id: u64,
@@ -833,15 +851,21 @@ pub const NodeRuntime = struct {
     impersonated_accounts: std.AutoHashMap(primitives.Address, bool),
     auto_impersonate_account: bool,
     runtime_mutex: RuntimeMutex,
-    interval_thread: ?std.Thread,
+    interval_task: ?platform_mod.scheduler.TaskHandle,
     interval_stop_requested: std.atomic.Value(bool),
-    light_sync_thread: ?std.Thread,
+    light_sync_task: ?platform_mod.scheduler.TaskHandle,
     light_sync_stop_requested: std.atomic.Value(bool),
 
     pub fn init(allocator: std.mem.Allocator, config_opt: ?NodeConfig) !NodeRuntime {
         const config = config_opt orelse NodeConfig{};
+        const services = config.platform orelse platform_mod.native.defaultServices();
 
-        if (browser and (config.mode == .light or config.fork_url != null)) return error.ModeUnsupported;
+        if (config.mode == .light and !services.hasHttp() and config.light.proof_resolver == null) {
+            return error.ModeUnsupported;
+        }
+        if (config.fork_url != null and !services.hasHttp() and config.fork_rpc_resolver == null) {
+            return error.ModeUnsupported;
+        }
         if (config.fork_block_number != null and config.fork_url == null) {
             return error.InvalidForkConfig;
         }
@@ -855,8 +879,8 @@ pub const NodeRuntime = struct {
             null;
         errdefer if (owned_genesis_alloc_path) |path| allocator.free(path);
 
-        var light_state: ?LightModeState = if (!browser and config.mode == .light)
-            try initLightModeState(allocator, config.light)
+        var light_state: ?LightModeState = if (config.mode == .light)
+            try initLightModeState(allocator, config.light, services)
         else
             null;
         errdefer if (light_state) |*state| state.deinit(allocator);
@@ -1094,6 +1118,11 @@ pub const NodeRuntime = struct {
 
         return .{
             .allocator = allocator,
+            .platform = services,
+            .evm_backend = config.evm_backend,
+            .inspector = config.inspector,
+            .block_hooks = config.block_hooks,
+            .fixture_cache = config.fixture_cache,
             .mode = config.mode,
             .light = light_state,
             .chain_id = runtime_chain_id,
@@ -1157,9 +1186,9 @@ pub const NodeRuntime = struct {
             .impersonated_accounts = impersonated_accounts,
             .auto_impersonate_account = false,
             .runtime_mutex = .{},
-            .interval_thread = null,
+            .interval_task = null,
             .interval_stop_requested = std.atomic.Value(bool).init(false),
-            .light_sync_thread = null,
+            .light_sync_task = null,
             .light_sync_stop_requested = std.atomic.Value(bool).init(false),
         };
     }
@@ -1255,7 +1284,7 @@ pub const NodeRuntime = struct {
         self.emitLightModeTransitions();
         switch (self.mode) {
             .trusted => {
-                if (self.interval_thread != null) return;
+                if (self.interval_task != null) return;
                 switch (self.mining_config) {
                     .interval => |interval| try self.startIntervalMiningTimer(interval.block_time),
                     .auto, .manual => {},
@@ -1263,6 +1292,19 @@ pub const NodeRuntime = struct {
             },
             .light => try self.startLightSyncThread(),
         }
+    }
+
+    /// Verifies EIP-4844/7594 blob sidecars through the injected `KzgVerifier`
+    /// service when supplied, falling back to the node's native verifier.
+    pub fn verifyBlobSidecars(
+        self: *NodeRuntime,
+        allocator: std.mem.Allocator,
+        sidecars: []const tx_encoding.BlobSidecar,
+    ) !void {
+        if (self.platform.kzg_verifier) |verifier| {
+            return verifier.verifyBlobSidecars(allocator, sidecars);
+        }
+        return self.blob_verifier.verify(allocator, sidecars);
     }
 
     pub fn setMiningConfig(self: *NodeRuntime, config: mining.MiningConfig) !void {
@@ -1278,7 +1320,7 @@ pub const NodeRuntime = struct {
                     self.mining_config = .manual;
                     return;
                 }
-                if (browser) return error.ModeUnsupported;
+                if (!self.platform.hasBackgroundExecution()) return error.ModeUnsupported;
                 self.stopIntervalMiningTimer();
                 self.mining_config = config;
                 if (self.mode == .trusted) try self.startIntervalMiningTimer(interval.block_time);
@@ -1291,58 +1333,49 @@ pub const NodeRuntime = struct {
     }
 
     fn startIntervalMiningTimer(self: *NodeRuntime, block_time: u64) !void {
-        if (browser) return error.ModeUnsupported;
-        if (block_time == 0 or self.interval_thread != null) return;
+        const scheduler = self.platform.scheduler orelse return error.ModeUnsupported;
+        if (block_time == 0 or self.interval_task != null) return;
         self.interval_stop_requested.store(false, .seq_cst);
-        self.interval_thread = try std.Thread.spawn(.{}, intervalMiningLoop, .{ self, block_time });
+        const interval_ms = std.math.mul(u64, block_time, 1000) catch std.math.maxInt(u64);
+        self.interval_task = scheduler.spawnPeriodic(interval_ms, self, intervalMiningTickCallback) catch return error.ModeUnsupported;
         log.info(.mining, "interval_mining_started block_time_seconds={}", .{block_time});
     }
 
     fn stopIntervalMiningTimer(self: *NodeRuntime) void {
-        if (browser) return;
-        const thread = self.interval_thread orelse return;
+        const handle = self.interval_task orelse return;
         self.interval_stop_requested.store(true, .seq_cst);
-        thread.join();
-        self.interval_thread = null;
+        if (self.platform.scheduler) |scheduler| {
+            scheduler.cancel(handle);
+        }
+        self.interval_task = null;
         log.info(.mining, "interval_mining_stopped", .{});
     }
 
-    fn intervalMiningLoop(self: *NodeRuntime, block_time: u64) void {
-        while (!self.interval_stop_requested.load(.seq_cst)) {
-            if (sleepUntilIntervalStop(&self.interval_stop_requested, block_time)) break;
-            if (!self.lockRuntimeUntilIntervalStop()) break;
-            defer self.runtime_mutex.unlock();
+    fn intervalMiningTickCallback(ctx: ?*anyopaque) void {
+        const self: *NodeRuntime = @ptrCast(@alignCast(ctx orelse return));
+        if (!self.lockRuntimeUntilIntervalStop()) return;
+        defer self.runtime_mutex.unlock();
 
-            if (self.interval_stop_requested.load(.seq_cst)) break;
-            const active_block_time: ?u64 = switch (self.mining_config) {
-                .interval => |interval| interval.block_time,
-                .auto, .manual => null,
-            };
-            if (active_block_time == null or active_block_time.? != block_time) break;
+        if (self.interval_stop_requested.load(.seq_cst)) return;
+        const block_time: u64 = switch (self.mining_config) {
+            .interval => |interval| interval.block_time,
+            .auto, .manual => return,
+        };
+        if (block_time == 0) return;
 
-            self.mineIntervalTick(block_time) catch |err| {
-                log.err(.mining, "interval_mining_tick_failed block_time_seconds={} error={s}", .{ block_time, @errorName(err) });
-            };
-        }
-    }
-
-    fn sleepUntilIntervalStop(stop_requested: *std.atomic.Value(bool), seconds: u64) bool {
-        const total_ns = std.math.mul(u64, seconds, std.time.ns_per_s) catch std.math.maxInt(u64);
-        const chunk_ns: u64 = 50 * std.time.ns_per_ms;
-        var remaining = total_ns;
-        while (remaining > 0) {
-            if (stop_requested.load(.seq_cst)) return true;
-            const sleep_ns = @min(remaining, chunk_ns);
-            std.Thread.sleep(sleep_ns);
-            remaining -= sleep_ns;
-        }
-        return stop_requested.load(.seq_cst);
+        self.mineIntervalTick(block_time) catch |err| {
+            log.err(.mining, "interval_mining_tick_failed block_time_seconds={} error={s}", .{ block_time, @errorName(err) });
+        };
     }
 
     fn lockRuntimeUntilIntervalStop(self: *NodeRuntime) bool {
         while (!self.interval_stop_requested.load(.seq_cst)) {
             if (self.runtime_mutex.tryLock()) return true;
-            std.Thread.sleep(std.time.ns_per_ms);
+            if (self.platform.scheduler) |scheduler| {
+                scheduler.sleepMs(1);
+            } else {
+                return false;
+            }
         }
         return false;
     }
@@ -1369,25 +1402,31 @@ pub const NodeRuntime = struct {
     }
 
     fn startLightSyncThread(self: *NodeRuntime) !void {
-        if (browser) return error.ModeUnsupported;
+        const scheduler = self.platform.scheduler orelse return error.ModeUnsupported;
         if (self.mode != .light) return error.NotLightMode;
-        if (self.light_sync_thread != null) return;
+        if (self.light_sync_task != null) return;
 
         self.light_sync_stop_requested.store(false, .seq_cst);
-        self.light_sync_thread = try std.Thread.spawn(.{}, lightSyncStartupLoop, .{self});
+        self.light_sync_task = scheduler.spawnOnce(self, lightSyncTaskCallback) catch return error.ModeUnsupported;
         log.info(.consensus_sync, "light_sync_background_started", .{});
     }
 
     fn stopLightSyncThread(self: *NodeRuntime) void {
-        if (browser) return;
-        const thread = self.light_sync_thread orelse return;
+        const handle = self.light_sync_task orelse return;
         // Request cancellation before joining so the background startup-sync loop
         // short-circuits at the next step boundary instead of starting further
         // blocking network work, mirroring stopIntervalMiningTimer's stop flag.
         self.light_sync_stop_requested.store(true, .seq_cst);
-        thread.join();
-        self.light_sync_thread = null;
+        if (self.platform.scheduler) |scheduler| {
+            scheduler.cancel(handle);
+        }
+        self.light_sync_task = null;
         log.info(.consensus_sync, "light_sync_background_stopped", .{});
+    }
+
+    fn lightSyncTaskCallback(ctx: ?*anyopaque) void {
+        const self: *NodeRuntime = @ptrCast(@alignCast(ctx orelse return));
+        self.lightSyncStartupLoop();
     }
 
     fn lightSyncStartupLoop(self: *NodeRuntime) void {
@@ -1471,7 +1510,9 @@ pub const NodeRuntime = struct {
         while (remaining > 0) {
             if (self.light_sync_stop_requested.load(.seq_cst)) return false;
             const slice: u64 = @min(remaining, LIGHT_STARTUP_RETRY_POLL_MS);
-            std.Thread.sleep(slice * std.time.ns_per_ms);
+            if (self.platform.scheduler) |scheduler| {
+                scheduler.sleepMs(slice);
+            }
             remaining -= slice;
         }
         return !self.light_sync_stop_requested.load(.seq_cst);
@@ -1648,7 +1689,7 @@ pub const NodeRuntime = struct {
     }
 
     pub fn effectiveCurrentTime(self: *const NodeRuntime) u64 {
-        const effective = @as(i128, currentUnixSeconds()) + self.time_offset;
+        const effective = @as(i128, self.platform.clock.nowUnixSeconds()) + self.time_offset;
         if (effective <= 0) return 0;
         if (effective > std.math.maxInt(u64)) return std.math.maxInt(u64);
         return @intCast(effective);
@@ -1690,7 +1731,7 @@ pub const NodeRuntime = struct {
 
     pub fn setTime(self: *NodeRuntime, timestamp: u64) !u64 {
         const old_offset = self.time_offset;
-        self.time_offset = @as(i128, timestamp) - @as(i128, currentUnixSeconds());
+        self.time_offset = @as(i128, timestamp) - @as(i128, self.platform.clock.nowUnixSeconds());
         self.emitTimeAdjusted(std.math.cast(i64, self.time_offset - old_offset));
         return timestamp;
     }
@@ -1922,6 +1963,9 @@ pub const NodeRuntime = struct {
                 .dev_runtime = &self.dev_runtime,
                 .skip_invalid_transactions = true,
                 .require_system_contracts = self.genesis_alloc_path != null,
+                .backend = self.evm_backend,
+                .inspector = self.inspector,
+                .block_hooks = self.block_hooks,
                 .reusable_evm = &self.reusable_evm,
                 .storage_trie_cache = self.storage_trie_cache,
             };
@@ -2469,13 +2513,14 @@ pub const NodeRuntime = struct {
         fallback_url: []const u8,
         params_json: []const u8,
     ) anyerror![]u8 {
-        return resolveForkRpcViaHttp(null, self.allocator, .{
+        const http_ctx: ?*anyopaque = if (self.platform.http) |*transport| @ptrCast(@constCast(transport)) else null;
+        return resolveForkRpcViaHttp(http_ctx, self.allocator, .{
             .url = fallback_url,
             .method = "debug_getRawBlockFromPeer",
             .params_json = params_json,
         }) catch |peer_err| switch (peer_err) {
             error.OutOfMemory => return peer_err,
-            else => return resolveForkRpcViaHttp(null, self.allocator, .{
+            else => return resolveForkRpcViaHttp(http_ctx, self.allocator, .{
                 .url = fallback_url,
                 .method = "debug_getRawBlock",
                 .params_json = params_json,
@@ -3080,10 +3125,10 @@ pub const NodeRuntime = struct {
     }
 
     pub fn reset(self: *NodeRuntime, mode: ResetForkMode) !void {
-        if (browser and mode == .replace) return error.ModeUnsupported;
+        if (mode == .replace and !self.platform.hasHttp() and self.fork_rpc_resolver == null) return error.ModeUnsupported;
         self.runtime_mutex.lock();
         defer self.runtime_mutex.unlock();
-        const restart_interval_on_error = self.interval_thread != null;
+        const restart_interval_on_error = self.interval_task != null;
         self.stopIntervalMiningTimer();
         errdefer if (restart_interval_on_error) {
             self.startBackgroundServices() catch |err| {
@@ -3143,7 +3188,7 @@ pub const NodeRuntime = struct {
         self.runtime_mutex.lock();
         defer self.runtime_mutex.unlock();
         try validateForkUrl(new_url);
-        if (browser) return error.ModeUnsupported;
+        if (!self.platform.hasHttp() and self.fork_rpc_resolver == null) return error.ModeUnsupported;
 
         var fork_cfg = self.fork_config orelse return error.ForkNotEnabled;
         const new_url_owned = try self.allocator.dupe(u8, new_url);
@@ -3888,7 +3933,20 @@ pub const NodeRuntime = struct {
     }
 
     fn serviceForkRequests(self: *NodeRuntime) !void {
-        const resolver = self.fork_rpc_resolver orelse return error.ForkResolverUnavailable;
+        const resolver: ForkRpcResolver = blk: {
+            if (self.fork_rpc_resolver) |configured| {
+                if (configured.context == null and configured.resolve == &resolveForkRpcViaHttp) {
+                    if (self.platform.http) |*transport| {
+                        break :blk .{ .context = @ptrCast(@constCast(transport)), .resolve = &resolveForkRpcViaHttp };
+                    }
+                }
+                break :blk configured;
+            }
+            if (self.platform.http) |*transport| {
+                break :blk .{ .context = @ptrCast(@constCast(transport)), .resolve = &resolveForkRpcViaHttp };
+            }
+            return error.ForkResolverUnavailable;
+        };
         const backend = self.fork_backend orelse return error.ForkNotEnabled;
         const fork_cfg = self.fork_config orelse return error.ForkNotEnabled;
 
@@ -5005,7 +5063,11 @@ fn miningConfigName(config: mining.MiningConfig) []const u8 {
     };
 }
 
-fn initLightModeState(allocator: std.mem.Allocator, config: LightConfig) !LightModeState {
+fn initLightModeState(
+    allocator: std.mem.Allocator,
+    config: LightConfig,
+    services: platform_mod.PlatformServices,
+) !LightModeState {
     if (config.consensus_rpc_url.len == 0) return error.MissingConsensusRpcUrl;
 
     const consensus_rpc_url = try allocator.dupe(u8, config.consensus_rpc_url);
@@ -5023,9 +5085,9 @@ fn initLightModeState(allocator: std.mem.Allocator, config: LightConfig) !LightM
     }
     network_config.strict_checkpoint_age = config.strict_checkpoint_age;
 
-    const selected = try selectStartupCheckpoint(allocator, network_config.default_checkpoint, config);
+    const selected = try selectStartupCheckpoint(allocator, network_config.default_checkpoint, config, services.checkpoint_store);
 
-    var engine = consensus_sync.ConsensusSyncEngine.init(network_config);
+    var engine = consensus_sync.ConsensusSyncEngine.initWithServices(network_config, services);
     engine.last_checkpoint = selected.checkpoint_hash;
     const finalized_head = LightReadHead{
         .state_root = engine.store.finalized_header.execution.state_root,
@@ -5050,9 +5112,11 @@ fn initLightModeState(allocator: std.mem.Allocator, config: LightConfig) !LightM
         .proof_source = .{
             .url = proof_rpc_url,
             .resolver = config.proof_resolver,
+            .http_transport = services.http,
         },
         .advance_on_request = config.advance_on_request,
         .checkpoint_dir = owned_checkpoint_dir,
+        .checkpoint_store = services.checkpoint_store,
         .persisted_checkpoint = if (selected.source == .persisted) selected.checkpoint_hash else null,
     };
 }
@@ -5066,6 +5130,7 @@ fn selectStartupCheckpoint(
     allocator: std.mem.Allocator,
     default_checkpoint: [32]u8,
     config: LightConfig,
+    store: ?platform_mod.CheckpointStore,
 ) !SelectedCheckpoint {
     if (config.checkpoint) |explicit| {
         return .{
@@ -5075,11 +5140,15 @@ fn selectStartupCheckpoint(
     }
 
     if (config.checkpoint_dir) |dir_path| {
-        if (checkpoint.checkpointExists(dir_path)) {
-            return .{
-                .checkpoint_hash = try checkpoint.loadCheckpoint(allocator, dir_path),
-                .source = config.checkpoint_source orelse .persisted,
-            };
+        if (store) |cp_store| {
+            if (cp_store.exists(dir_path)) {
+                if (try cp_store.load(allocator, dir_path)) |loaded| {
+                    return .{
+                        .checkpoint_hash = loaded,
+                        .source = config.checkpoint_source orelse .persisted,
+                    };
+                }
+            }
         }
     }
 
@@ -5149,12 +5218,6 @@ fn destroyForkBackend(allocator: std.mem.Allocator, backend: ?*state_manager.For
         fork_backend.deinit();
         allocator.destroy(fork_backend);
     }
-}
-
-fn currentUnixSeconds() u64 {
-    const now = std.time.timestamp();
-    if (now <= 0) return 0;
-    return @intCast(now);
 }
 
 /// Build an `eth_getProof`-shaped account payload from scalar reads, for fork
@@ -5257,8 +5320,10 @@ fn resolveForkRpcViaHttp(
     allocator: std.mem.Allocator,
     request: ForkRpcRequest,
 ) ![]u8 {
-    if (browser) return error.ModeUnsupported;
-    _ = context;
+    const transport: platform_mod.HttpTransport = if (context) |ctx|
+        (@as(*const platform_mod.HttpTransport, @ptrCast(@alignCast(ctx)))).*
+    else
+        platform_mod.native.defaultServices().http orelse return error.ModeUnsupported;
 
     const request_body = try std.fmt.allocPrint(
         allocator,
@@ -5267,74 +5332,26 @@ fn resolveForkRpcViaHttp(
     );
     defer allocator.free(request_body);
 
-    var client: std.http.Client = .{ .allocator = allocator };
-    defer client.deinit();
-
-    const uri = std.Uri.parse(request.url) catch return error.InvalidForkUrl;
-    var http_request = client.request(.POST, uri, .{
-        .redirect_behavior = .unhandled,
-        .keep_alive = false,
-        .extra_headers = &[_]std.http.Header{
-            .{
-                .name = "content-type",
-                .value = "application/json",
-            },
-        },
-    }) catch |err| {
-        if (err == error.ConnectionTimedOut) return error.UpstreamTimeout;
-        return err;
+    const headers = [_]platform_mod.http.Header{
+        .{ .name = "content-type", .value = "application/json" },
     };
-    defer {
-        http_request.connection.?.closing = true;
-        http_request.deinit();
-    }
 
-    var deadline: beacon_api.UpstreamDeadline = undefined;
-    const connection = http_request.connection.?;
-    try deadline.start(connection);
-    defer deadline.stop();
-
-    http_request.sendBodyComplete(request_body) catch |err| {
-        try deadline.check(connection);
-        return err;
+    var response = transport.send(allocator, .{
+        .method = .POST,
+        .url = request.url,
+        .headers = &headers,
+        .body = request_body,
+        .max_response_bytes = MAX_FORK_RPC_RESPONSE_BYTES,
+    }) catch |err| return switch (err) {
+        error.InvalidUrl => error.InvalidForkUrl,
+        error.ResponseTooLarge => error.UpstreamRpcResponseTooLarge,
+        error.TransportUnavailable => error.ModeUnsupported,
+        error.NetworkFailed, error.InvalidResponse => error.UpstreamRpcFailed,
+        else => err,
     };
-    var response = http_request.receiveHead(&.{}) catch |err| {
-        try deadline.check(connection);
-        return err;
-    };
-    if (response.head.status != .ok) {
-        return error.UpstreamRpcFailed;
-    }
-    if (response.head.content_length) |content_length| {
-        if (content_length > MAX_FORK_RPC_RESPONSE_BYTES) return error.UpstreamRpcResponseTooLarge;
-    }
-
-    const decompress_buffer: []u8 = switch (response.head.content_encoding) {
-        .identity => &.{},
-        .zstd => try allocator.alloc(u8, std.compress.zstd.default_window_len),
-        .deflate, .gzip => try allocator.alloc(u8, std.compress.flate.max_window_len),
-        .compress => return error.UpstreamRpcFailed,
-    };
-    defer if (response.head.content_encoding != .identity) allocator.free(decompress_buffer);
-
-    var transfer_buffer: [64]u8 = undefined;
-    var decompress: std.http.Decompress = undefined;
-    const reader = response.readerDecompressing(&transfer_buffer, &decompress, decompress_buffer);
-    const response_body = reader.allocRemaining(allocator, .limited(MAX_FORK_RPC_RESPONSE_BYTES + 1)) catch |err| {
-        switch (err) {
-            error.ReadFailed, error.StreamTooLong => {},
-            error.OutOfMemory => return error.OutOfMemory,
-        }
-        try deadline.check(connection);
-        if (err == error.StreamTooLong) return error.UpstreamRpcResponseTooLarge;
-        return err;
-    };
-    defer allocator.free(response_body);
-    if (response_body.len > MAX_FORK_RPC_RESPONSE_BYTES) {
-        return error.UpstreamRpcResponseTooLarge;
-    }
-    try deadline.check(connection);
-    return light_proof.extractJsonRpcResult(allocator, response_body);
+    defer response.deinit(allocator);
+    if (response.status != 200) return error.UpstreamRpcFailed;
+    return light_proof.extractJsonRpcResult(allocator, response.body);
 }
 
 /// Collects an HTTP response body and fails the write once `limit` bytes

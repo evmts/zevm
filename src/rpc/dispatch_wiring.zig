@@ -167,14 +167,14 @@ fn addExecutionApiTimestamps(allocator: std.mem.Allocator, rt: *runtime_mod.Node
 }
 
 fn dispatchLocked(allocator: std.mem.Allocator, rt: *runtime_mod.NodeRuntime, method_name: []const u8, params: ?std.json.Value) anyerror!std.json.Value {
-    if (installed_fixture_cache) |cache| {
+    if (rt.fixture_cache orelse installed_fixture_cache) |cache| {
         if (try matchFixtureResponse(allocator, cache, method_name, params)) |result| {
             return result;
         }
     }
 
     if (rt.mode == .light) {
-        if (@import("builtin").os.tag == .wasi) return error.ModeUnsupported;
+        if (rt.light == null) return error.ModeUnsupported;
         return dispatchLightMethod(allocator, rt, method_name, params);
     }
 
@@ -250,7 +250,7 @@ fn dispatchLocked(allocator: std.mem.Allocator, rt: *runtime_mod.NodeRuntime, me
         return try parseOwnedJsonValue(allocator, raw);
     }
     if (isEngineNamespaceMethod(method_name)) {
-        if (@import("builtin").os.tag == .wasi) return error.ModeUnsupported;
+        if (!rt.platform.hasBackgroundExecution()) return error.ModeUnsupported;
         return dispatchEngineMethod(allocator, rt, method_name, params);
     }
 

@@ -7,6 +7,7 @@ const blob_fee = @import("blob_fee.zig");
 const tx_encoding = @import("transaction_encoding.zig");
 const hardfork_schedule = @import("hardfork_schedule.zig");
 const evm_backend = @import("evm_backend.zig");
+const console_log = @import("console_log.zig");
 const INTRINSIC_GAS: u64 = 21_000;
 const CALLDATA_ZERO_BYTE_GAS: u64 = 4;
 const CALLDATA_NONZERO_BYTE_GAS: u64 = 16;
@@ -80,6 +81,11 @@ pub const ProcessTransactionOptions = struct {
     canonical_tx_hash: ?[32]u8 = null,
     /// EVM that executes the top-level message. Defaults to guillotine-mini.
     backend: evm_backend.Backend = evm_backend.default_backend,
+    /// Optional execution inspector forwarded to the EVM backend.
+    inspector: ?guillotine_mini.Inspector = null,
+    /// Explicit Hardhat console.log sink. When null, falls back to any sink
+    /// attached to `HostAdapter` for backwards compatibility.
+    console_logs: ?*console_log.ConsoleLogBuffer = null,
     /// Optional reusable guillotine-mini EVM instance (e.g. block-scoped) to
     /// amortize frame allocation and preserve compiled bytecode across txs.
     reusable_evm: ?*evm_backend.ReusableEvm = null,
@@ -511,7 +517,7 @@ pub fn processTransactionWithOptions(
     // override supersedes the native precompile and lets account bytecode at
     // its address run, so an implicit override for 0x01 would let state
     // shadow native ECRECOVER. The console.log address is not a precompile.
-    const console_logs = if (adapter) |a| a.console_logs else null;
+    const console_logs = options.console_logs orelse if (adapter) |a| a.console_logs else null;
     var precompile_stack_buf: [8]guillotine_mini.PrecompileOverride = undefined;
     var owned_precompile_overrides: ?[]guillotine_mini.PrecompileOverride = null;
     defer if (owned_precompile_overrides) |overrides| allocator.free(overrides);
@@ -771,6 +777,7 @@ pub fn processTransactionWithOptions(
             .warm_addresses = warm_authorities.items,
             .blob_versioned_hashes = options.blob_versioned_hashes,
             .precompile_overrides = effective_precompile_overrides,
+            .inspector = options.inspector,
             .reusable_evm = options.reusable_evm,
             .capture_output = options.capture_output != null,
             .borrow_reusable_result = options.reusable_evm != null,

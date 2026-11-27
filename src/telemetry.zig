@@ -9,6 +9,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
+const platform_clock = @import("platform/clock.zig");
 
 pub const PROFILE_ENV_VAR = "ZEVM_PROFILE";
 pub const TRACE_FILE_ENV_VAR = "ZEVM_TRACE_FILE";
@@ -123,6 +124,42 @@ pub const TraceEvent = struct {
 var enabled_flag = std.atomic.Value(bool).init(false);
 var log_blocks_flag = std.atomic.Value(bool).init(false);
 var start_ns_ref: i128 = 0;
+var injected_clock: ?platform_clock.Clock = null;
+
+/// Zero-overhead comptime telemetry stub for `Node(comptime config)` profiles
+/// that disable telemetry at compile time.
+pub const NoopTelemetry = struct {
+    pub const BlockScope = struct {
+        pub inline fn begin(_: BlockKind, _: u64) @This() {
+            return .{};
+        }
+        pub inline fn attach(_: *@This()) void {}
+        pub inline fn end(_: *@This(), _: u32, _: u64) void {}
+    };
+
+    pub inline fn isEnabled() bool {
+        return false;
+    }
+
+    pub inline fn nowNs() i128 {
+        return 0;
+    }
+
+    pub inline fn elapsedNs(_: i128) u64 {
+        return 0;
+    }
+
+    pub inline fn currentBlockProfile() ?*BlockStageProfile {
+        return null;
+    }
+};
+
+/// Injects an explicit monotonic clock for telemetry timestamps (e.g. `ManualClock`
+/// in deterministic tests or a host JS timer in WASM). Pass `null` to restore
+/// the native default.
+pub fn setClock(clock: ?platform_clock.Clock) void {
+    injected_clock = clock;
+}
 
 const Registry = struct {
     mutex: std.Thread.Mutex = .{},
@@ -203,6 +240,7 @@ pub fn reset() void {
 }
 
 pub inline fn nowNs() i128 {
+    if (injected_clock) |c| return c.nowMonotonicNs();
     if (builtin.os.tag == .wasi) return 0;
     return std.time.nanoTimestamp();
 }

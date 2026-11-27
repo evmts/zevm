@@ -276,6 +276,12 @@ pub const BuildBlockOptions = struct {
     /// the EIP-7002 or EIP-7251 predeploy has no code. Replay of a real
     /// chain sets this; dev chains without the predeploys leave it false.
     require_system_contracts: bool = false,
+    /// Pluggable EVM execution backend for transactions in this block.
+    backend: evm_backend.Backend = evm_backend.default_backend,
+    /// Optional per-transaction EVM inspector forwarded into each transaction.
+    inspector: ?guillotine_mini.Inspector = null,
+    /// Optional block-level live tracing hooks (`guillotine_mini.BlockHooks`).
+    block_hooks: ?guillotine_mini.BlockHooks = null,
     /// Optional caller-owned reusable EVM kept hot across blocks.
     reusable_evm: ?*evm_backend.ReusableEvm = null,
     /// Optional caller-owned incremental storage trie cache attached to `sm`'s storage observer.
@@ -529,6 +535,8 @@ pub fn buildBlockWithOptions(
             .hardfork_override = execution_fork,
             .remaining_block_gas = remaining,
             .canonical_tx_hash = item.tx_hash,
+            .backend = options.backend,
+            .inspector = options.inspector orelse if (options.block_hooks) |hooks| hooks.tx_inspector else null,
             .reusable_evm = block_evm,
             .touched_accounts = if (preserved_empty_accounts != null) &touched_accounts else null,
         };

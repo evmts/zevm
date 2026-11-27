@@ -118,6 +118,12 @@ pub fn handleSendRawTransaction(
         error.GasCostOverflow => error.InsufficientBalance,
         error.TransactionGasLimitExceeded => error.TransactionGasLimitExceeded,
         error.IntrinsicGasExceedsLimit => error.IntrinsicGasExceedsLimit,
+        error.TooManyBlobs => error.TooManyBlobs,
+        error.EmptyBlobHashes,
+        error.InvalidBlobVersionedHash,
+        error.EmptyAuthorizationList,
+        error.ContractCreationNotAllowed,
+        => error.DecodeFailed,
     };
     if (receipt_type == .eip4844) {
         const versioned_hashes = tx_encoding.envelopeBlobVersionedHashes(decoded) orelse &.{};
@@ -196,7 +202,7 @@ pub fn handleSendRawTransaction(
         null;
     defer if (blob_sidecars) |sidecars| allocator.free(sidecars);
     if (blob_sidecars) |sidecars| {
-        rt.blob_verifier.verify(allocator, sidecars) catch |err| switch (err) {
+        rt.verifyBlobSidecars(allocator, sidecars) catch |err| switch (err) {
             error.OutOfMemory => return TxSubmissionError.OutOfMemory,
             else => return TxSubmissionError.DecodeFailed,
         };

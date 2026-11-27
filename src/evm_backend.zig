@@ -70,6 +70,9 @@ pub const ExecutionRequest = struct {
     warm_addresses: []const primitives.Address = &.{},
     blob_versioned_hashes: ?[]const [32]u8 = null,
     precompile_overrides: []const guillotine_mini.PrecompileOverride = &.{},
+    /// Optional per-transaction execution inspector (e.g. `CallTracer`,
+    /// `MuxInspector`, `AccessListInspector`).
+    inspector: ?guillotine_mini.Inspector = null,
     /// Optional long-lived EVM instance reused across transactions to keep
     /// arenas, frames, and compiled bytecode cache warm.
     reusable_evm: ?*ReusableEvm = null,
@@ -263,6 +266,9 @@ fn executeGuillotineMini(
         break :blk &local_evm;
     };
     defer if (request.reusable_evm == null) local_evm.deinit();
+    const prev_inspector = evm.inspector;
+    evm.inspector = request.inspector;
+    defer evm.inspector = prev_inspector;
     if (request.blob_versioned_hashes) |hashes| {
         evm.setBlobVersionedHashes(hashes);
     }
@@ -406,8 +412,8 @@ test "ReusableEvm.init pins its bound allocator across transient per-call arenas
     defer sm.deinit();
     var adapter = host_adapter.HostAdapter{ .state = &sm };
 
-    const caller = primitives.Address.fromU256(1);
-    const target = primitives.Address.fromU256(2);
+    const caller = primitives.Address.fromU256(0x1001);
+    const target = primitives.Address.fromU256(0x1002);
     // PUSH1 0x42 PUSH1 0x00 MSTORE8 PUSH1 0x01 PUSH1 0x00 RETURN
     const bytecode = [_]u8{ 0x60, 0x42, 0x60, 0x00, 0x53, 0x60, 0x01, 0x60, 0x00, 0xf3 };
     try sm.setCode(target, &bytecode);

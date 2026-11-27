@@ -4,6 +4,7 @@ const state_manager = @import("state-manager");
 const guillotine_mini = @import("guillotine_mini");
 const console_log = @import("console_log.zig");
 const telemetry = @import("telemetry.zig");
+const state_store = @import("database/state_store.zig");
 
 pub const HostAdapter = struct {
     state: *state_manager.StateManager,
@@ -179,23 +180,8 @@ pub const HostAdapter = struct {
             self.state.getBalance(address) catch |err| return hostErrorToError(mapStateReadError(err))
         else
             0;
-        const journal = &self.state.journaled_state;
-
-        if (journal.fork_backend == null) {
-            _ = journal.account_cache.delete(address);
-            _ = journal.contract_cache.delete(address);
-            journal.storage_cache.deleteAccount(address);
-        } else {
-            // `putAccount` also resets the remote `code_hash` and `storage_root`.
-            journal.putAccount(address, .{
-                .nonce = 0,
-                .balance = 0,
-                .code_hash = primitives.Hash.ZERO,
-                .storage_root = primitives.Hash.ZERO,
-            }) catch |err| return hostErrorToError(mapStateWriteError(err));
-            self.state.setCode(address, &.{}) catch |err| return hostErrorToError(mapStateWriteError(err));
-            self.state.markStorageCleared(address) catch |err| return hostErrorToError(mapStateWriteError(err));
-        }
+        var store = state_store.VoltaireStateStore.init(self.state);
+        store.deleteAccount(address) catch |err| return hostErrorToError(mapStateWriteError(err));
         self.recordBalanceChange(address, before, 0);
     }
 

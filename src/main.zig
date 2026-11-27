@@ -94,7 +94,7 @@ pub fn main() !void {
             if (trusted_config.execution_fixture_rpc_dir) |dir| {
                 fixture_cache_ptr = zevm.rpc.dispatch_wiring.loadFixtureCacheFromDir(allocator, dir) catch |err| exitStartupError("startup failed phase=fixture_rpc_cache dir={s} error={s}", .{ dir, @errorName(err) });
                 if (fixture_cache_ptr) |ptr| {
-                    zevm.rpc.dispatch_wiring.installFixtureCache(ptr);
+                    runtime.fixture_cache = ptr;
                     zevm.log.info(.startup, "execution fixture RPC cache loaded dir={s} entries={}", .{ dir, ptr.entries.items.len });
                 } else {
                     zevm.log.warn(.startup, "execution fixture RPC dir empty dir={s}", .{dir});

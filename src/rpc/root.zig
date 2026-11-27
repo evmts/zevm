@@ -1,5 +1,7 @@
 pub const dispatcher = @import("dispatcher.zig");
 pub const dispatch_wiring = @import("dispatch_wiring.zig");
+pub const router = @import("router.zig");
+pub const pipeline = @import("pipeline.zig");
 pub const server = @import("server.zig");
 pub const parse = @import("parse.zig");
 pub const block_queries = @import("block_queries.zig");
@@ -12,6 +14,8 @@ test {
     _ = @import("block_queries_test.zig");
     _ = @import("dev_runtime.zig");
     _ = @import("dispatcher_test.zig");
+    _ = @import("router.zig");
+    _ = @import("pipeline.zig");
     _ = @import("dispatch_wiring.zig");
     _ = @import("dispatch_wiring_test.zig");
     _ = @import("listener_smoke_test.zig");

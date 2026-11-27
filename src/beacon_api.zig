@@ -1,7 +1,8 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const primitives = @import("primitives");
-const log = @import("log.zig");
+const platform_http = @import("platform/http.zig");
+const platform_native_http = @import("platform/native/http.zig");
 
 const MAX_EXTRA_DATA_BYTES: usize = 32;
 
@@ -13,101 +14,8 @@ pub const MAX_BEACON_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 /// carrying more entries is rejected before any per-update allocation.
 pub const MAX_LIGHT_CLIENT_UPDATES: usize = 128;
 
-/// Interrupts the actual socket even when HTTP framing, TLS, or decompression
-/// performs several reads internally before returning to the caller.
-pub const UpstreamDeadline = struct {
-    done: std.Thread.ResetEvent,
-    interrupted: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
-    watchdog: std.Thread,
-    timer: std.time.Timer,
-    budget_ns: u64,
-
-    pub const DEFAULT_IDLE_TIMEOUT_MS: u32 = 15 * std.time.ms_per_s;
-    pub const DEFAULT_TOTAL_BUDGET_NS: u64 = 30 * std.time.ns_per_s;
-
-    pub fn start(self: *UpstreamDeadline, connection: *std.http.Client.Connection) !void {
-        try self.startWithTimeouts(connection, DEFAULT_IDLE_TIMEOUT_MS, DEFAULT_TOTAL_BUDGET_NS);
-    }
-
-    pub fn startWithTimer(self: *UpstreamDeadline, connection: *std.http.Client.Connection, started: std.time.Timer) !void {
-        try self.startWithTimerAndTimeouts(connection, started, DEFAULT_IDLE_TIMEOUT_MS, DEFAULT_TOTAL_BUDGET_NS);
-    }
-
-    fn startWithTimeouts(
-        self: *UpstreamDeadline,
-        connection: *std.http.Client.Connection,
-        idle_ms: u32,
-        budget_ns: u64,
-    ) !void {
-        try self.startWithTimerAndTimeouts(connection, try std.time.Timer.start(), idle_ms, budget_ns);
-    }
-
-    fn startWithTimerAndTimeouts(
-        self: *UpstreamDeadline,
-        connection: *std.http.Client.Connection,
-        started: std.time.Timer,
-        idle_ms: u32,
-        budget_ns: u64,
-    ) !void {
-        var timer = started;
-        if (timer.read() >= budget_ns) {
-            return error.UpstreamTimeout;
-        }
-        const socket = connection.stream_reader.getStream().handle;
-        const timeout = if (builtin.os.tag == .windows) idle_ms else std.posix.timeval{
-            .sec = @intCast(idle_ms / std.time.ms_per_s),
-            .usec = @intCast((idle_ms % std.time.ms_per_s) * std.time.us_per_ms),
-        };
-        try std.posix.setsockopt(socket, std.posix.SOL.SOCKET, std.posix.SO.RCVTIMEO, std.mem.asBytes(&timeout));
-        try std.posix.setsockopt(socket, std.posix.SOL.SOCKET, std.posix.SO.SNDTIMEO, std.mem.asBytes(&timeout));
-        self.* = .{
-            .done = .{},
-            .interrupted = std.atomic.Value(bool).init(false),
-            .watchdog = undefined,
-            .timer = timer,
-            .budget_ns = budget_ns,
-        };
-        self.watchdog = try std.Thread.spawn(.{}, interruptAtDeadline, .{ &self.done, &self.interrupted, socket, self.timer, budget_ns });
-    }
-
-    fn interruptAtDeadline(
-        done: *std.Thread.ResetEvent,
-        interrupted: *std.atomic.Value(bool),
-        socket: std.net.Stream.Handle,
-        started: std.time.Timer,
-        budget_ns: u64,
-    ) void {
-        var timer = started;
-        done.timedWait(budget_ns -| timer.read()) catch {
-            if (!done.isSet()) {
-                interrupted.store(true, .release);
-                std.posix.shutdown(socket, .both) catch |err| switch (err) {
-                    error.SocketNotConnected => {},
-                    else => log.debug(.consensus_sync, "deadline_socket_shutdown_failed error={s}", .{@errorName(err)}),
-                };
-            }
-        };
-    }
-
-    pub fn stop(self: *UpstreamDeadline) void {
-        self.done.set();
-        self.watchdog.join();
-    }
-
-    pub fn check(self: *UpstreamDeadline, connection: *const std.http.Client.Connection) error{UpstreamTimeout}!void {
-        if (self.interrupted.load(.acquire) or
-            self.timer.read() >= self.budget_ns or
-            isTimeout(connection.stream_reader.getError()) or isTimeout(connection.stream_writer.err))
-        {
-            return error.UpstreamTimeout;
-        }
-    }
-
-    fn isTimeout(err: ?anyerror) bool {
-        const e = err orelse return false;
-        return e == error.WouldBlock or e == error.ConnectionTimedOut or e == error.Timeout;
-    }
-};
+/// Re-exported from the native HTTP adapter for backwards compatibility.
+pub const UpstreamDeadline = platform_native_http.UpstreamDeadline;
 pub const GenesisInfo = struct {
     genesis_time: u64,
     genesis_validators_root: [32]u8,
@@ -120,10 +28,9 @@ pub const BeaconHeaderInfo = struct {
 
 pub const BeaconApi = struct {
     endpoint_url: []const u8,
-    /// Optional caller-owned HTTP client reused across requests for keep-alive
-    /// pooling and CA bundle caching. When null, each request uses a scoped
-    /// one-shot client.
-    http_client: ?*std.http.Client = null,
+    /// Optional injected platform HTTP transport. When null, falls back to the
+    /// stateless native HTTP adapter.
+    transport: ?platform_http.HttpTransport = null,
 
     pub fn getGenesis(
         self: BeaconApi,
@@ -319,85 +226,37 @@ pub const BeaconApi = struct {
         allocator: std.mem.Allocator,
         url: []const u8,
     ) !HttpResponse {
-        var owned_client: ?std.http.Client = null;
-        defer if (owned_client) |*c| c.deinit();
-
-        const keep_alive = self.http_client != null;
-        const client: *std.http.Client = self.http_client orelse blk: {
-            owned_client = .{ .allocator = allocator };
-            break :blk &owned_client.?;
+        const transport = self.transport orelse platform_native_http.NativeHttpTransport.stateless();
+        var response = transport.send(allocator, .{
+            .method = .GET,
+            .url = url,
+            .max_response_bytes = MAX_BEACON_RESPONSE_BYTES,
+        }) catch |err| return switch (err) {
+            error.ResponseTooLarge => error.BeaconResponseTooLarge,
+            else => err,
         };
-
-        const uri = try std.Uri.parse(url);
-        const started = try std.time.Timer.start();
-        var request = client.request(.GET, uri, .{ .redirect_behavior = .unhandled, .keep_alive = keep_alive }) catch |err| {
-            if (err == error.ConnectionTimedOut) return error.UpstreamTimeout;
-            return err;
-        };
-        // LIFO defer order: `deadline.stop()` (declared below) joins the
-        // watchdog thread BEFORE this defer closes/releases the socket, so
-        // `shutdown(fd)` can never race against a closed or recycled FD.
-        defer {
-            if (!keep_alive) {
-                if (request.connection) |conn| conn.closing = true;
-            }
-            request.deinit();
-        }
-        errdefer {
-            if (request.connection) |conn| conn.closing = true;
-        }
-
-        const connection = request.connection orelse return error.ConnectionResetByPeer;
-        var deadline: UpstreamDeadline = undefined;
-        try deadline.startWithTimer(connection, started);
-        defer deadline.stop();
-        const response = receiveBeaconResponse(allocator, &request) catch |err| {
-            try deadline.check(connection);
-            return err;
-        };
-        errdefer allocator.free(response.body);
-        try deadline.check(connection);
-        return response;
-    }
-
-    fn receiveBeaconResponse(allocator: std.mem.Allocator, request: *std.http.Client.Request) !HttpResponse {
-        try request.sendBodiless();
-
-        var redirect_buffer: [8 * 1024]u8 = undefined;
-        var response = try request.receiveHead(redirect_buffer[0..]);
-        if (response.head.status != .ok) {
-            return error.UnexpectedHttpStatus;
-        }
-
-        const fork = try consensusForkFromHeaders(response.head);
-
-        if (response.head.content_length) |content_length| {
-            if (content_length > MAX_BEACON_RESPONSE_BYTES) return error.BeaconResponseTooLarge;
-        }
-
-        const decompress_buffer: []u8 = switch (response.head.content_encoding) {
-            .identity => &.{},
-            .zstd => try allocator.alloc(u8, std.compress.zstd.default_window_len),
-            .deflate, .gzip => try allocator.alloc(u8, std.compress.flate.max_window_len),
-            .compress => return error.UnsupportedCompressionMethod,
-        };
-        defer if (response.head.content_encoding != .identity) allocator.free(decompress_buffer);
-
-        var transfer_buffer: [8192]u8 = undefined;
-        var decompress: std.http.Decompress = undefined;
-        const reader = response.readerDecompressing(&transfer_buffer, &decompress, decompress_buffer);
-
-        const body = readLimitedBody(allocator, reader, MAX_BEACON_RESPONSE_BYTES) catch |err| switch (err) {
-            error.ReadFailed => return resolveBodyReadError(response.bodyErr()),
-            else => return err,
-        };
-
+        errdefer response.deinit(allocator);
+        if (response.status != 200) return error.UnexpectedHttpStatus;
+        const fork = try consensusForkFromPlatformResponse(&response);
+        const body = response.body;
+        for (response.headers) |*hdr| hdr.deinit(allocator);
+        if (response.headers.len > 0) allocator.free(response.headers);
         return .{
             .body = body,
             .fork = fork,
         };
     }
 };
+
+fn consensusForkFromPlatformResponse(response: *const platform_http.Response) !?primitives.LightClientHeader.Fork {
+    if (response.header("eth-consensus-version")) |value| {
+        return try parseFork(value);
+    }
+    if (response.header("consensus_version")) |value| {
+        return try parseFork(value);
+    }
+    return null;
+}
 
 /// Maps a `ReadFailed` body read error using `response.bodyErr()` queried
 /// *after* the read failed. Decompression failures leave `body_err == null`.

@@ -4,9 +4,10 @@ const ZEVM_ERR_INVALID_ARG = 1;
 const ZEVM_ERR_INTERNAL = 7;
 
 const node_runtime = @import("node/runtime.zig");
+const platform = @import("platform/root.zig");
 const rpc_dispatcher = @import("rpc/dispatcher.zig");
 const rpc_wiring = @import("rpc/dispatch_wiring.zig");
-const rpc_server = @import("rpc/server.zig");
+const rpc_pipeline = @import("rpc/pipeline.zig");
 
 export fn zevm_node_create(config_json: ?[*:0]const u8) ?*node_runtime.NodeRuntime {
     const allocator = std.heap.c_allocator;
@@ -16,7 +17,10 @@ export fn zevm_node_create(config_json: ?[*:0]const u8) ?*node_runtime.NodeRunti
     defer parsed.deinit();
     if (parsed.value.chain_id == 0) return null;
     const node = allocator.create(node_runtime.NodeRuntime) catch return null;
-    node.* = node_runtime.NodeRuntime.init(allocator, .{ .chain_id = parsed.value.chain_id }) catch {
+    node.* = node_runtime.NodeRuntime.init(allocator, .{
+        .chain_id = parsed.value.chain_id,
+        .platform = platform.native.defaultServices(),
+    }) catch {
         allocator.destroy(node);
         return null;
     };
@@ -44,10 +48,11 @@ export fn zevm_node_rpc(
     length.* = 0;
     var handlers = rpc_dispatcher.HandlerRegistry{};
     rpc_wiring.install(&handlers, runtime);
-    const result = rpc_server.handlePost(
+    const result = rpc_pipeline.handleJsonRpcBytes(
         std.heap.c_allocator,
         input[0..request_len],
         &handlers,
+        .{},
     ) catch return ZEVM_ERR_INTERNAL;
     if (result) |bytes| {
         output.* = bytes.ptr;
