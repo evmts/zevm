@@ -48,7 +48,7 @@
 - [ZEVM Controls](https://zevm.sh/docs/raw/reference/json-rpc/dev-controls.md): Trusted-mode zevm_* state controls, snapshots, impersonation, funding helpers, and metadata methods.
 - [Managed Dev Wallet (Trusted Mode)](https://zevm.sh/docs/raw/reference/json-rpc/managed-dev-wallet.md): Exact trusted-mode managed dev-wallet contract: mnemonic, derivation root, addresses, private keys, and signing behavior.
 - [JSON-RPC Overview](https://zevm.sh/docs/raw/reference/json-rpc/overview.md): Transport, envelope rules, error codes, selector semantics, and method surface by mode.
-- [Simulation](https://zevm.sh/docs/raw/reference/json-rpc/simulation.md): Trusted-mode execution simulation contract, including TransactionRequest and override sets.
+- [Simulation](https://zevm.sh/docs/raw/reference/json-rpc/simulation.md): Execution simulation requests, overrides, and runtime mode availability.
 - [Transactions And Mining](https://zevm.sh/docs/raw/reference/json-rpc/transactions-and-mining.md): Trusted-mode transaction submission plus mining, txpool, block-environment, time, and fork-source controls.
 - [Unsupported And Deferred](https://zevm.sh/docs/raw/reference/json-rpc/unsupported-and-deferred.md): Public JSON-RPC and transport surfaces intentionally outside the current ZEVM contract.
 - [Verified Light-Mode Reads](https://zevm.sh/docs/raw/reference/json-rpc/verified-light-mode-reads.md): Light-mode sync status, readiness gating, selector rules, and proof-backed read methods.

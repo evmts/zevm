@@ -9,6 +9,10 @@ const host_adapter = @import("../../host_adapter.zig");
 const tx_encoding = @import("../../transaction_encoding.zig");
 const tx_processor = @import("../../tx_processor.zig");
 const precompile_compat = @import("../../precompile_compat.zig");
+const light_exec = @import("../../light_exec.zig");
+const light_proof = @import("../../light_proof.zig");
+const hardfork_schedule = @import("../../hardfork_schedule.zig");
+const light_heads = @import("../../light_query_head.zig");
 const rpc_parse = @import("../parse.zig");
 
 pub const MODE_UNSUPPORTED_ERROR_CODE: i32 = -32010;
@@ -68,16 +72,6 @@ const ParsedCallParams = struct {
     state_overrides: ?std.json.Value = null,
 
     fn deinit(self: *ParsedCallParams, allocator: std.mem.Allocator) void {
-        self.tx.deinit(allocator);
-    }
-};
-
-const ParsedEstimateParams = struct {
-    tx: TransactionRequest,
-    block: ?std.json.Value = null,
-    state_overrides: ?std.json.Value = null,
-
-    fn deinit(self: *ParsedEstimateParams, allocator: std.mem.Allocator) void {
         self.tx.deinit(allocator);
     }
 };
@@ -149,14 +143,9 @@ const PrecompileMoveState = struct {
         allocator: std.mem.Allocator,
         source: primitives.Address,
         target: primitives.Address,
-        fork: guillotine_mini.Hardfork,
+        fork: ?guillotine_mini.Hardfork,
     ) !void {
-        if (!precompiles.isPrecompile(source, fork)) {
-            const address_text = try checksumAddressString(allocator, source);
-            defer allocator.free(address_text);
-            setSimulationRpcErrorFmt(-32000, "account {s} is not a precompile", .{address_text});
-            return error.SimulationRpcError;
-        }
+        if (fork) |active| try validateMoveSource(allocator, source, active);
         if (source.equals(target)) {
             setSimulationRpcErrorStatic(-38022, "movePrecompileToAddress cannot reference itself");
             return error.SimulationRpcError;
@@ -171,6 +160,15 @@ const PrecompileMoveState = struct {
         try self.moves.append(allocator, .{ .source = source, .target = target });
     }
 };
+
+fn validateMoveSource(allocator: std.mem.Allocator, source: primitives.Address, fork: guillotine_mini.Hardfork) !void {
+    if (!precompiles.isPrecompile(source, fork)) {
+        const address_text = try checksumAddressString(allocator, source);
+        defer allocator.free(address_text);
+        setSimulationRpcErrorFmt(-32000, "account {s} is not a precompile", .{address_text});
+        return error.SimulationRpcError;
+    }
+}
 
 const MovedPrecompileContext = struct {
     source: primitives.Address,
@@ -246,6 +244,120 @@ const SimulateBlockResult = struct {
     }
 };
 
+pub const LightMethod = enum { call, estimate_gas, create_access_list };
+
+const LightRequest = struct {
+    tx: TransactionRequest,
+    selector: light_heads.Selector,
+    state: guillotine_mini.StateOverlayHost,
+    moves: PrecompileMoveState = .{},
+    block: ?BlockOverrides,
+
+    fn deinit(self: *LightRequest, allocator: std.mem.Allocator) void {
+        self.state.deinit();
+        self.moves.deinit(allocator);
+        self.tx.deinit(allocator);
+    }
+
+    fn parse(allocator: std.mem.Allocator, params: ?std.json.Value, method: LightMethod) !LightRequest {
+        const items = try paramsArrayItems(params);
+        if (items.len < 1 or items.len > 4 or (items.len < 2 and method == .call)) return error.InvalidParams;
+        const block = if (items.len == 4) try parseBlockOverrides(items[3]) else null;
+        var parsed = LightRequest{
+            .tx = try parseTransactionRequest(allocator, items[0]),
+            .selector = .{ .number = .latest },
+            .state = guillotine_mini.StateOverlayHost.init(allocator, null),
+            .block = block,
+        };
+        errdefer parsed.deinit(allocator);
+        // Parse overrides before readiness. The verified host is attached only
+        // after the selector is resolved, so parsing cannot issue proof reads.
+        if (items.len >= 3) {
+            try applyStateOverrides(allocator, &parsed.state, items[2], &parsed.moves, null);
+            if (parsed.state.err) |err| return err;
+        }
+        if (items.len >= 2) parsed.selector = try light_heads.Selector.parse(items[1], false);
+        return parsed;
+    }
+};
+
+fn handleLightSimulation(
+    allocator: std.mem.Allocator,
+    rt: *runtime.NodeRuntime,
+    params: ?std.json.Value,
+    method: LightMethod,
+) !std.json.Value {
+    var parsed = try LightRequest.parse(allocator, params, method);
+    defer parsed.deinit(allocator);
+    try light_heads.ready(rt);
+    const head = try parsed.selector.resolve(rt);
+    const header = head.execution orelse return error.ProofVerifyFailed;
+    const light = if (rt.light) |*state| state else return error.NotLightMode;
+    return simulateAtHeader(allocator, light.proof_source, light.network, &header, method, &parsed);
+}
+
+/// Portable entry point for hosts which already resolved the request's selector
+/// against consensus. The resolver supplies JSON-RPC results for proof/code reads.
+pub fn simulateLightAtHeader(
+    allocator: std.mem.Allocator,
+    source: light_proof.ProofSource,
+    network: runtime.LightNetwork,
+    header: *const primitives.LightClientHeader.LightClientHeader.ExecutionPayloadHeaderFields,
+    method: LightMethod,
+    params: ?std.json.Value,
+) !std.json.Value {
+    clearLastExecutionErrorData();
+    clearLastSimulationRpcError();
+    var parsed = try LightRequest.parse(allocator, params, method);
+    defer parsed.deinit(allocator);
+    switch (parsed.selector.number) {
+        .number => |n| if (n != header.block_number) return error.ProofVerifyFailed,
+        .earliest => if (header.block_number != 0) return error.ProofVerifyFailed,
+        else => {},
+    }
+    return simulateAtHeader(allocator, source, network, header, method, &parsed);
+}
+
+fn simulateAtHeader(
+    allocator: std.mem.Allocator,
+    source: light_proof.ProofSource,
+    network: runtime.LightNetwork,
+    header: *const primitives.LightClientHeader.LightClientHeader.ExecutionPayloadHeaderFields,
+    method: LightMethod,
+    parsed: *LightRequest,
+) !std.json.Value {
+    var tag_buf: [18]u8 = undefined;
+    var cache = light_exec.LightProofHost{
+        .allocator = allocator,
+        .source = source,
+        .root = header.state_root,
+        .block_tag = try std.fmt.bufPrint(&tag_buf, "0x{x}", .{header.block_number}),
+    };
+    defer cache.deinit();
+    parsed.state.base = cache.host();
+    defer parsed.state.base = null;
+    const config = network.networkConfig("");
+    var ctx = light_exec.blockContext(config.chain_id, light_heads.blobPrice(network, header.*), header);
+    if (parsed.block) |block| applyBlockOverridesToContext(&ctx, block);
+    const fork = if (ctx.block_timestamp == header.timestamp)
+        light_heads.executionFork(network, header.*)
+    else
+        hardfork_schedule.resolveHardforkWithConfig(network.executionConfig(), ctx.block_number, ctx.block_timestamp);
+    for (parsed.moves.moves.items) |move| try validateMoveSource(allocator, move.source, fork);
+    var prepared = try preparePrecompileOverrides(allocator, parsed.moves.moves.items, fork);
+    defer prepared.deinit(allocator);
+    var session = light_exec.Session{
+        .cache = &cache,
+        .state = &parsed.state,
+        .fork = fork,
+        .number = ctx.block_number,
+        .header = header,
+    };
+    ctx.block_hashes = &session.hashes;
+    const options = ExecuteOptions{ .extra_precompile_overrides = prepared.overrides, .capture_console_logs = false };
+    return runSimulation(allocator, &session, parsed.tx, ctx, method, options);
+}
+
 pub fn handleEthCall(
     allocator: std.mem.Allocator,
     rt: *runtime.NodeRuntime,
@@ -253,39 +365,55 @@ pub fn handleEthCall(
 ) !std.json.Value {
     clearLastExecutionErrorData();
     clearLastSimulationRpcError();
-    // NodeRuntime mode gating lives in dispatch_wiring so light mode can return
-    // JSON-RPC -32010 before the trusted simulation path is entered.
+    if (rt.mode == .light) return handleLightSimulation(allocator, rt, params, .call);
     var parsed = try parseCallParams(allocator, params);
     defer parsed.deinit(allocator);
+    return trustedCallOrEstimate(allocator, rt, parsed, .call, true);
+}
 
-    const selected_block_number = if (parsed.block) |block|
-        try resolveTrustedBlockSelector(rt, block)
-    else
-        rt.head_block_number;
-    try ensureCurrentStateSelector(rt, selected_block_number);
-    var recent_block_hashes: [256][32]u8 = undefined;
-    const block_ctx = try blockContext(rt, selected_block_number, &recent_block_hashes);
-
+fn trustedCallOrEstimate(
+    allocator: std.mem.Allocator,
+    rt: *runtime.NodeRuntime,
+    parsed: ParsedCallParams,
+    method: LightMethod,
+    capture_console_logs: bool,
+) !std.json.Value {
+    const selected = if (parsed.block) |block| try resolveTrustedBlockSelector(rt, block) else rt.head_block_number;
+    try ensureCurrentStateSelector(rt, selected);
+    var hashes: [256][32]u8 = undefined;
+    const ctx = try blockContext(rt, selected, &hashes);
     try rt.state.checkpoint();
     defer rt.state.revert();
+    var moves = PrecompileMoveState{};
+    defer moves.deinit(allocator);
+    const fork = rt.hardforkForBlockContext(ctx);
+    if (parsed.state_overrides) |overrides| try applyStateOverrides(allocator, &rt.state, overrides, &moves, fork);
+    var prepared = try preparePrecompileOverrides(allocator, moves.moves.items, fork);
+    defer prepared.deinit(allocator);
+    const options = ExecuteOptions{
+        .extra_precompile_overrides = prepared.overrides,
+        .capture_console_logs = capture_console_logs,
+    };
+    return runSimulation(allocator, rt, parsed.tx, ctx, method, options);
+}
 
-    var precompile_moves = PrecompileMoveState{};
-    defer precompile_moves.deinit(allocator);
-    const fork = rt.hardforkForBlockContext(block_ctx);
-
-    if (parsed.state_overrides) |overrides| {
-        try applyStateOverrides(allocator, rt, overrides, &precompile_moves, fork);
+fn runSimulation(
+    allocator: std.mem.Allocator,
+    rt: anytype,
+    tx: TransactionRequest,
+    ctx: guillotine_mini.BlockContext,
+    method: LightMethod,
+    options: ExecuteOptions,
+) !std.json.Value {
+    switch (method) {
+        .create_access_list => return createAccessList(allocator, rt, tx, ctx, options.extra_precompile_overrides),
+        .estimate_gas => return hexQuantity(allocator, try estimateGasWithOptions(allocator, rt, tx, ctx, options)),
+        .call => {
+            var result = try executeOnceWithOptions(allocator, rt, tx, ctx, gasLimit(tx, ctx), options);
+            defer result.deinit(allocator);
+            return hexBytes(allocator, result.output);
+        },
     }
-
-    var prepared_overrides = try preparePrecompileOverrides(allocator, precompile_moves.moves.items, fork);
-    defer prepared_overrides.deinit(allocator);
-
-    var result = try executeOnceWithOptions(allocator, rt, parsed.tx, block_ctx, gasLimit(parsed.tx, block_ctx), .{
-        .extra_precompile_overrides = prepared_overrides.overrides,
-    });
-    defer result.deinit(allocator);
-
-    return hexBytes(allocator, result.output);
 }
 
 /// Native opcode tracing. Unsupported tracer programs/options fail explicitly.
@@ -496,38 +624,10 @@ pub fn handleEthEstimateGasWithOptions(
 ) !std.json.Value {
     clearLastExecutionErrorData();
     clearLastSimulationRpcError();
-    // NodeRuntime mode gating lives in dispatch_wiring so light mode can return
-    // JSON-RPC -32010 before the trusted simulation path is entered.
-    var parsed = try parseEstimateParams(allocator, params);
+    if (rt.mode == .light) return handleLightSimulation(allocator, rt, params, .estimate_gas);
+    var parsed = try parseCallParams(allocator, params);
     defer parsed.deinit(allocator);
-
-    const selected_block_number = if (parsed.block) |block|
-        try resolveTrustedBlockSelector(rt, block)
-    else
-        rt.head_block_number;
-    try ensureCurrentStateSelector(rt, selected_block_number);
-    var recent_block_hashes: [256][32]u8 = undefined;
-    const block_ctx = try blockContext(rt, selected_block_number, &recent_block_hashes);
-
-    try rt.state.checkpoint();
-    defer rt.state.revert();
-
-    var precompile_moves = PrecompileMoveState{};
-    defer precompile_moves.deinit(allocator);
-    const fork = rt.hardforkForBlockContext(block_ctx);
-
-    if (parsed.state_overrides) |overrides| {
-        try applyStateOverrides(allocator, rt, overrides, &precompile_moves, fork);
-    }
-
-    var prepared_overrides = try preparePrecompileOverrides(allocator, precompile_moves.moves.items, fork);
-    defer prepared_overrides.deinit(allocator);
-
-    const estimate = try estimateGasWithOptions(allocator, rt, parsed.tx, block_ctx, .{
-        .extra_precompile_overrides = prepared_overrides.overrides,
-        .capture_console_logs = options.capture_console_logs,
-    });
-    return hexQuantity(allocator, estimate);
+    return trustedCallOrEstimate(allocator, rt, parsed, .estimate_gas, options.capture_console_logs);
 }
 
 pub fn handleEthCreateAccessList(
@@ -536,12 +636,8 @@ pub fn handleEthCreateAccessList(
     params: ?std.json.Value,
 ) !std.json.Value {
     clearLastExecutionErrorData();
-    // Execution failures are reported in the result's `error` field, so no
-    // thread-local error may outlive this call.
-    defer {
-        clearLastExecutionErrorData();
-        clearLastSimulationRpcError();
-    }
+    clearLastSimulationRpcError();
+    if (rt.mode == .light) return handleLightSimulation(allocator, rt, params, .create_access_list);
     var parsed = try parseCreateAccessListParams(allocator, params);
     defer parsed.deinit(allocator);
 
@@ -556,56 +652,81 @@ pub fn handleEthCreateAccessList(
     try rt.state.checkpoint();
     defer rt.state.revert();
 
-    // TEVM drains console logs only after methods that return execution output,
-    // so an access list estimate records none.
-    // Seed the initial candidate with owned copies of the caller-supplied
-    // access list so `freeAccessListEntries` never double-frees `parsed.tx`.
-    var current_entries: []guillotine_mini.tracers.AccessListEntry = blk: {
-        if (parsed.tx.access_list.len == 0) break :blk &.{};
-        const seed = try allocator.alloc(guillotine_mini.tracers.AccessListEntry, parsed.tx.access_list.len);
-        var built: usize = 0;
-        errdefer {
-            for (seed[0..built]) |entry| allocator.free(entry.storage_keys);
-            allocator.free(seed);
-        }
-        for (parsed.tx.access_list, 0..) |item, i| {
-            const keys_copy = try allocator.dupe([32]u8, item.storage_keys);
-            seed[i] = .{ .address = item.address, .storage_keys = keys_copy };
-            built += 1;
-        }
-        break :blk seed;
-    };
+    return createAccessList(allocator, rt, parsed.tx, block_ctx, &.{});
+}
+
+fn seedAccessList(allocator: std.mem.Allocator, tx: TransactionRequest) ![]guillotine_mini.tracers.AccessListEntry {
+    if (tx.access_list.len == 0) return &.{};
+    const seed = try allocator.alloc(guillotine_mini.tracers.AccessListEntry, tx.access_list.len);
+    var built: usize = 0;
+    errdefer {
+        for (seed[0..built]) |entry| allocator.free(entry.storage_keys);
+        allocator.free(seed);
+    }
+    for (tx.access_list, 0..) |item, i| {
+        const keys_copy = try allocator.dupe([32]u8, item.storage_keys);
+        seed[i] = .{ .address = item.address, .storage_keys = keys_copy };
+        built += 1;
+    }
+    return seed;
+}
+
+fn accessListProbe(
+    allocator: std.mem.Allocator,
+    rt: anytype,
+    tx: TransactionRequest,
+    block_ctx: guillotine_mini.BlockContext,
+    current_entries: []const guillotine_mini.tracers.AccessListEntry,
+    inspector: *guillotine_mini.AccessListInspector,
+    overrides: []const guillotine_mini.PrecompileOverride,
+) !ExecutionResult {
+    var tx_copy = tx;
+    const processor_al = try convertAccessListForProcessor(allocator, current_entries);
+    defer allocator.free(processor_al);
+    tx_copy.processor_access_list = processor_al;
+    tx_copy.access_list_addresses = current_entries.len;
+    var candidate_slots: usize = 0;
+    for (current_entries) |entry| candidate_slots += entry.storage_keys.len;
+    tx_copy.access_list_storage_keys = candidate_slots;
+
+    return executeOnceWithOptions(allocator, rt, tx_copy, block_ctx, gasLimit(tx_copy, block_ctx), .{
+        .extra_precompile_overrides = overrides,
+        .inspector = inspector.inspector(),
+        .allow_failure = true,
+        .capture_console_logs = false,
+    });
+}
+
+fn createAccessList(
+    allocator: std.mem.Allocator,
+    rt: anytype,
+    tx: TransactionRequest,
+    block_ctx: guillotine_mini.BlockContext,
+    overrides: []const guillotine_mini.PrecompileOverride,
+) !std.json.Value {
+    var current_entries = try seedAccessList(allocator, tx);
     defer guillotine_mini.tracers.freeAccessListEntries(allocator, current_entries);
-    var gas_used: u64 = intrinsicGas(rt, parsed.tx, block_ctx);
+    var gas_used: u64 = intrinsicGas(rt, tx, block_ctx);
     var execution_error = false;
 
     // Iteratively execute with an AccessListInspector, collecting accessed
     // addresses/slots, then re-execute with that list warmed. Repeat until the
     // list stabilizes or the iteration cap is reached (Geth pattern).
     const max_iterations: usize = 8;
-    for (0..max_iterations) |_| {
-        try rt.state.checkpoint();
-        var checkpoint_open = true;
-        defer if (checkpoint_open) rt.state.revert();
-
+    for (0..max_iterations) |index| {
         // Warm the EVM with the current candidate access list and charge the
         // exact EIP-2930 intrinsic counts for that candidate list.
-        var tx_copy = parsed.tx;
-        const processor_al = try convertAccessListForProcessor(allocator, current_entries);
-        defer allocator.free(processor_al);
-        tx_copy.processor_access_list = processor_al;
-        tx_copy.access_list_addresses = current_entries.len;
-        var candidate_slots: usize = 0;
-        for (current_entries) |entry| candidate_slots += entry.storage_keys.len;
-        tx_copy.access_list_storage_keys = candidate_slots;
-
         var access_inspector = guillotine_mini.AccessListInspector.init(allocator, .{});
         defer access_inspector.deinit();
-        var result = executeOnceWithOptions(allocator, rt, tx_copy, block_ctx, gasLimit(tx_copy, block_ctx), .{
-            .inspector = access_inspector.inspector(),
-            .allow_failure = true,
-            .capture_console_logs = false,
-        }) catch |err| switch (err) {
+        var result = accessListProbe(
+            allocator,
+            rt,
+            tx,
+            block_ctx,
+            current_entries,
+            &access_inspector,
+            overrides,
+        ) catch |err| switch (err) {
             error.ExecutionFailed => {
                 execution_error = true;
                 break;
@@ -616,9 +737,20 @@ pub fn handleEthCreateAccessList(
         gas_used = result.gas_used;
         execution_error = !result.success;
 
-        rt.state.revert();
-        checkpoint_open = false;
-
+        if (@TypeOf(rt) == *light_exec.Session) {
+            // The EVM emits accesses performed by opcodes. Keep caller-supplied
+            // entries and accesses from earlier probes in the cumulative list.
+            const observer = access_inspector.inspector();
+            for (current_entries) |entry| {
+                observer.onAccess(.{ .frame_id = 0, .address = entry.address, .slot = null, .was_warm = true });
+                for (entry.storage_keys) |key| observer.onAccess(.{
+                    .frame_id = 0,
+                    .address = entry.address,
+                    .slot = std.mem.readInt(u256, &key, .big),
+                    .was_warm = true,
+                });
+            }
+        }
         const new_entries = try access_inspector.toOwnedEntries(allocator);
         if (accessListEqual(current_entries, new_entries)) {
             guillotine_mini.tracers.freeAccessListEntries(allocator, new_entries);
@@ -626,12 +758,33 @@ pub fn handleEthCreateAccessList(
         }
         guillotine_mini.tracers.freeAccessListEntries(allocator, current_entries);
         current_entries = new_entries;
+        if (@TypeOf(rt) == *light_exec.Session and index + 1 == max_iterations) {
+            setSimulationRpcErrorStatic(-32000, "access list did not stabilize after eight executions");
+            return error.SimulationRpcError;
+        }
     }
 
+    // A VM failure is reported inside the access-list result.
+    clearLastExecutionErrorData();
+    clearLastSimulationRpcError();
+    return accessListResult(allocator, rt, tx, block_ctx, current_entries, gas_used, execution_error);
+}
+
+fn accessListResult(
+    allocator: std.mem.Allocator,
+    rt: anytype,
+    tx: TransactionRequest,
+    block_ctx: guillotine_mini.BlockContext,
+    current_entries: []guillotine_mini.tracers.AccessListEntry,
+    used: u64,
+    execution_error: bool,
+) !std.json.Value {
+    var gas_used = used;
     // Recompute intrinsic gas with the final access list so the returned
     // `gasUsed` reflects the exact cost of including this access list.
-    var final_intrinsic = tx_processor.intrinsicGasForFork(parsed.tx.data, parsed.tx.to == null, rt.hardforkForBlockContext(block_ctx));
-    if (rt.hardforkForBlockContext(block_ctx).isAtLeast(.BERLIN)) {
+    const fork = rt.hardforkForBlockContext(block_ctx);
+    var final_intrinsic = tx_processor.intrinsicGasForFork(tx.data, tx.to == null, fork);
+    if (fork.isAtLeast(.BERLIN)) {
         for (current_entries) |entry| {
             final_intrinsic +|= 2400;
             final_intrinsic +|= @as(u64, @intCast(entry.storage_keys.len)) *| 1900;
@@ -905,17 +1058,6 @@ fn parseCallParams(allocator: std.mem.Allocator, params: ?std.json.Value) !Parse
     };
 }
 
-fn parseEstimateParams(allocator: std.mem.Allocator, params: ?std.json.Value) !ParsedEstimateParams {
-    const items = try paramsArrayItems(params);
-    if (items.len < 1 or items.len > 3) return error.InvalidParams;
-
-    return .{
-        .tx = try parseTransactionRequest(allocator, items[0]),
-        .block = if (items.len >= 2) items[1] else null,
-        .state_overrides = if (items.len == 3) items[2] else null,
-    };
-}
-
 fn parseCreateAccessListParams(allocator: std.mem.Allocator, params: ?std.json.Value) !ParsedCreateAccessListParams {
     const items = try paramsArrayItems(params);
     if (items.len < 1 or items.len > 2) return error.InvalidParams;
@@ -1166,9 +1308,9 @@ fn ensureCurrentStateSelector(rt: *const runtime.NodeRuntime, block_number: u64)
 
 fn applyStateOverrides(
     allocator: std.mem.Allocator,
-    rt: *runtime.NodeRuntime,
+    state: anytype,
     value: std.json.Value,
-    precompile_moves: ?*PrecompileMoveState,
+    precompile_moves: *PrecompileMoveState,
     fork: ?guillotine_mini.Hardfork,
 ) !void {
     const object = switch (value) {
@@ -1196,35 +1338,25 @@ fn applyStateOverrides(
             const field_value = field.value_ptr.*;
 
             if (std.mem.eql(u8, field_name, "balance")) {
-                try rt.state.setBalance(address, try parseQuantityU256Value(field_value));
+                try finishOverrideWrite(state.setBalance(address, try parseQuantityU256Value(field_value)));
             } else if (std.mem.eql(u8, field_name, "nonce")) {
-                try rt.state.setNonce(address, try parseQuantityU64Value(field_value));
+                try finishOverrideWrite(state.setNonce(address, try parseQuantityU64Value(field_value)));
             } else if (std.mem.eql(u8, field_name, "code")) {
                 const code = try parseHexDataValue(allocator, field_value);
                 defer allocator.free(code);
-                try rt.state.setCode(address, code);
+                try finishOverrideWrite(state.setCode(address, code));
             } else if (std.mem.eql(u8, field_name, "storage")) {
-                try applyStorageOverrides(rt, address, field_value);
+                try applyStorageOverrides(state, address, field_value);
             } else if (std.mem.eql(u8, field_name, "state")) {
-                try clearAccountStorage(allocator, rt, address);
-                try applyStorageOverrides(rt, address, field_value);
+                if (@TypeOf(state) == *guillotine_mini.StateOverlayHost) {
+                    try state.applyOverrides(&.{.{ .address = address, .override = .{ .state = &.{} } }});
+                } else try clearAccountStorage(allocator, state, address);
+                try applyStorageOverrides(state, address, field_value);
             } else if (std.mem.eql(u8, field_name, "stateDiff")) {
-                try applyStorageOverrides(rt, address, field_value);
+                try applyStorageOverrides(state, address, field_value);
             } else if (std.mem.eql(u8, field_name, "movePrecompileToAddress")) {
                 const target = try parseAddressValue(field_value);
-                if (precompile_moves) |moves| {
-                    try moves.apply(allocator, address, target, fork orelse rt.hardforkForBlockContext(guillotine_mini.BlockContext{
-                        .chain_id = rt.chain_id,
-                        .block_number = rt.head_block_number,
-                        .block_timestamp = rt.head_block_timestamp,
-                        .block_difficulty = 0,
-                        .block_prevrandao = 0,
-                        .block_coinbase = rt.coinbase,
-                        .block_gas_limit = rt.dev_runtime.config.block_gas_limit,
-                        .block_base_fee = rt.base_fee,
-                        .blob_base_fee = rt.blob_base_fee,
-                    }));
-                }
+                try precompile_moves.apply(allocator, address, target, fork);
             } else {
                 return error.InvalidParams;
             }
@@ -1233,7 +1365,7 @@ fn applyStateOverrides(
 }
 
 fn applyStorageOverrides(
-    rt: *runtime.NodeRuntime,
+    state: anytype,
     address: primitives.Address,
     value: std.json.Value,
 ) !void {
@@ -1249,13 +1381,19 @@ fn applyStorageOverrides(
             .string => |text| try parseBytes32U256(text),
             else => return error.InvalidParams,
         };
-        try rt.state.setStorage(address, slot, slot_value);
+        try finishOverrideWrite(state.setStorage(address, slot, slot_value));
     }
+}
+
+// Guillotine's overlay setters report allocation errors through overlay.err.
+// The state-manager setters return an error union directly.
+fn finishOverrideWrite(result: anytype) !void {
+    if (@TypeOf(result) != void) try result;
 }
 
 fn clearAccountStorage(
     allocator: std.mem.Allocator,
-    rt: *runtime.NodeRuntime,
+    state: anytype,
     address: primitives.Address,
 ) !void {
     // Zero each known slot through the journaled setter. Removing the slot map
@@ -1263,16 +1401,16 @@ fn clearAccountStorage(
     // restore the whole cache would leave the live contract without storage.
     var keys = std.ArrayList(u256){};
     defer keys.deinit(allocator);
-    if (rt.state.journaled_state.storage_cache.cache.getPtr(address)) |slots| {
+    if (state.journaled_state.storage_cache.cache.getPtr(address)) |slots| {
         try keys.ensureTotalCapacity(allocator, slots.count());
         var it = slots.keyIterator();
         while (it.next()) |key| keys.appendAssumeCapacity(key.*);
     }
-    for (keys.items) |key| try rt.state.setStorage(address, key, 0);
+    for (keys.items) |key| try state.setStorage(address, key, 0);
 
-    var account = rt.state.journaled_state.account_cache.get(address) orelse return;
+    var account = state.journaled_state.account_cache.get(address) orelse return;
     account.storage_root = primitives.State.EMPTY_TRIE_ROOT;
-    try rt.state.journaled_state.putAccount(address, account);
+    try state.journaled_state.putAccount(address, account);
 }
 
 fn appendRecentBlockHash(
@@ -1401,7 +1539,7 @@ fn simulateBlock(
     block_ctx.blob_base_fee = blob_fee_override orelse rt.dev_runtime.config.blob_base_fee orelse blob_params.baseFee(excess_blob_gas);
     const fork = rt.hardforkForBlockContext(block_ctx);
     if (state_overrides) |overrides| {
-        try applyStateOverrides(allocator, rt, overrides, precompile_moves, fork);
+        try applyStateOverrides(allocator, &rt.state, overrides, precompile_moves, fork);
     }
     var prepared_precompile_overrides = try preparePrecompileOverrides(allocator, precompile_moves.moves.items, fork);
     defer prepared_precompile_overrides.deinit(allocator);
@@ -2012,7 +2150,7 @@ fn estimateGas(
 
 fn estimateGasWithOptions(
     allocator: std.mem.Allocator,
-    rt: *runtime.NodeRuntime,
+    rt: anytype,
     tx: TransactionRequest,
     block_ctx: guillotine_mini.BlockContext,
     options: ExecuteOptions,
@@ -2071,7 +2209,7 @@ fn executeOnce(
 
 fn executeOnceWithOptions(
     allocator: std.mem.Allocator,
-    rt: *runtime.NodeRuntime,
+    rt: anytype,
     tx: TransactionRequest,
     block_ctx: guillotine_mini.BlockContext,
     gas_limit: u64,
@@ -2082,6 +2220,10 @@ fn executeOnceWithOptions(
     const intrinsic = intrinsicGas(rt, tx, block_ctx);
     if (intrinsic > gas_limit or gas_limit > block_ctx.block_gas_limit) return error.ExecutionFailed;
     const execution_gas = gas_limit - intrinsic;
+
+    if (@TypeOf(rt) == *light_exec.Session) {
+        return executeLightOnce(allocator, rt, tx, block_ctx, execution_gas, intrinsic, options);
+    }
 
     try rt.state.checkpoint();
     var checkpoint_open = true;
@@ -2101,16 +2243,115 @@ fn executeOnceWithOptions(
         .state = &rt.state,
         .console_logs = if (options.capture_console_logs) &rt.console_logs else null,
     };
-    const host = adapter.hostInterface();
     var execution_block_ctx = block_ctx;
     if (!tx.has_fee_fields) execution_block_ctx.block_base_fee = 0;
-
     const fork = rt.hardforkForBlockContext(execution_block_ctx);
     // Pass caller-supplied precompile overrides directly without adding an
     // implicit 0x01 entry (voltaire's native ECRECOVER already accepts high-s,
     // and an implicit override would shadow moves or let 0x01 bytecode win).
     const precompile_overrides = options.extra_precompile_overrides;
 
+    // Combine caller-supplied precompile overrides with the Hardhat console.log
+    // capture override when active.
+    var override_buf: [17]guillotine_mini.PrecompileOverride = undefined;
+    const effective_overrides: []const guillotine_mini.PrecompileOverride = blk: {
+        if (adapter.console_logs != null) {
+            const n = precompile_overrides.len;
+            if (n < override_buf.len) {
+                @memcpy(override_buf[0..n], precompile_overrides);
+                override_buf[n] = rt.console_logs.precompileOverride();
+                break :blk override_buf[0 .. n + 1];
+            }
+        }
+        break :blk precompile_overrides;
+    };
+    var result = executeMessage(
+        allocator,
+        adapter.hostInterface(),
+        fork,
+        execution_block_ctx,
+        tx,
+        execution_gas,
+        intrinsic,
+        options,
+        effective_overrides,
+    ) catch |err| {
+        if (adapter.takeHostError() != null) return error.ExecutionFailed;
+        return err;
+    };
+    errdefer result.deinit(allocator);
+    if (adapter.takeHostError() != null) return error.ExecutionFailed;
+    if (options.persist_state) {
+        rt.state.commit();
+    } else {
+        rt.state.revert();
+    }
+    checkpoint_open = false;
+    // A successful execution leaves no error for the dispatcher to attach.
+    clearLastExecutionErrorData();
+    clearLastSimulationRpcError();
+    return result;
+}
+
+fn executeLightOnce(
+    allocator: std.mem.Allocator,
+    session: *light_exec.Session,
+    tx: TransactionRequest,
+    ctx: guillotine_mini.BlockContext,
+    execution_gas: u64,
+    intrinsic: u64,
+    options: ExecuteOptions,
+) !ExecutionResult {
+    try session.check();
+    const mark = session.state.checkpoint();
+    defer session.state.revertTo(mark);
+    const caller = tx.from orelse primitives.Address.ZERO_ADDRESS;
+    if (tx.nonce != null or tx.to == null) {
+        const nonce = session.state.getNonce(caller);
+        try session.check();
+        if (tx.nonce) |declared| if (declared != nonce) return error.ExecutionFailed;
+        if (tx.to == null) {
+            if (nonce == std.math.maxInt(u64)) return error.ExecutionFailed;
+            session.state.setNonce(caller, nonce + 1);
+            try session.check();
+        }
+    }
+    var children = [_]guillotine_mini.Inspector{session.inspector()} ** 2;
+    if (options.inspector) |observer| children[1] = observer;
+    var mux = guillotine_mini.MuxInspector.init(&children);
+    var observed = options;
+    observed.inspector = if (options.inspector != null) mux.inspector() else children[0];
+    var result = executeMessage(
+        allocator,
+        session.state.host(),
+        session.fork,
+        ctx,
+        tx,
+        execution_gas,
+        intrinsic,
+        observed,
+        options.extra_precompile_overrides,
+    ) catch |err| {
+        try session.check();
+        return err;
+    };
+    errdefer result.deinit(allocator);
+    try session.check();
+    return result;
+}
+
+fn executeMessage(
+    allocator: std.mem.Allocator,
+    host: guillotine_mini.HostInterface,
+    fork: guillotine_mini.Hardfork,
+    execution_block_ctx: guillotine_mini.BlockContext,
+    tx: TransactionRequest,
+    execution_gas: u64,
+    intrinsic: u64,
+    options: ExecuteOptions,
+    effective_overrides: []const guillotine_mini.PrecompileOverride,
+) !ExecutionResult {
+    const caller = tx.from orelse primitives.Address.ZERO_ADDRESS;
     const EvmType = guillotine_mini.Evm(.{});
     var evm: EvmType = undefined;
     evm.init(
@@ -2128,20 +2369,6 @@ fn executeOnceWithOptions(
     defer evm.deinit();
     if (options.tracer) |tracer| evm.setTracer(tracer);
     if (options.inspector) |insp| evm.setInspector(insp);
-    // Combine caller-supplied precompile overrides with the Hardhat console.log
-    // capture override when active.
-    var override_buf: [17]guillotine_mini.PrecompileOverride = undefined;
-    const effective_overrides: []const guillotine_mini.PrecompileOverride = blk: {
-        if (adapter.console_logs != null) {
-            const n = precompile_overrides.len;
-            if (n < override_buf.len) {
-                @memcpy(override_buf[0..n], precompile_overrides);
-                override_buf[n] = rt.console_logs.precompileOverride();
-                break :blk override_buf[0 .. n + 1];
-            }
-        }
-        break :blk precompile_overrides;
-    };
     evm.precompile_overrides = effective_overrides;
     // EIP-2930: the declared access list is charged in `intrinsicGas`, so its
     // entries must be warm during execution.
@@ -2149,23 +2376,10 @@ fn executeOnceWithOptions(
     // EIP-4844: BLOBHASH reads the request's versioned hashes.
     if (tx.blob_versioned_hashes.len != 0) evm.setBlobVersionedHashes(tx.blob_versioned_hashes);
 
-    var result: ExecutionResult = if (tx.to) |to|
-        try executeCall(allocator, &evm, &adapter, caller, to, tx, execution_gas, intrinsic, options.allow_failure)
-    else blk: {
-        break :blk try executeCreate(allocator, &evm, &adapter, tx, execution_gas, intrinsic, options.allow_failure);
-    };
-    errdefer result.deinit(allocator);
-
-    if (options.persist_state) {
-        rt.state.commit();
-    } else {
-        rt.state.revert();
-    }
-    checkpoint_open = false;
-    // A successful execution leaves no error for the dispatcher to attach.
-    clearLastExecutionErrorData();
-    clearLastSimulationRpcError();
-    return result;
+    return if (tx.to) |to|
+        executeCall(allocator, &evm, caller, to, tx, execution_gas, intrinsic, options.allow_failure)
+    else
+        executeCreate(allocator, &evm, host, tx, execution_gas, intrinsic, options.allow_failure);
 }
 
 /// Price GASPRICE reports. EIP-1559: `min(maxFeePerGas, baseFee + tip)`,
@@ -2184,7 +2398,6 @@ fn warmingError(err: anyerror) error{ OutOfMemory, ExecutionFailed } {
 fn executeCall(
     allocator: std.mem.Allocator,
     evm: anytype,
-    adapter: *host_adapter.HostAdapter,
     caller: primitives.Address,
     to: primitives.Address,
     tx: TransactionRequest,
@@ -2205,10 +2418,9 @@ fn executeCall(
     var owned = evm.call(call_params).toOwnedResult(allocator) catch return error.OutOfMemory;
     defer owned.deinit(allocator);
 
-    // The console precompile override records calldata for nested calls and for
-    // a top-level call straight to the console address, so nothing is recorded here.
-
-    if (adapter.takeHostError() != null) return error.ExecutionFailed;
+    if (owned.error_info) |info| {
+        if (std.mem.eql(u8, info, @errorName(error.OutOfMemory))) return error.OutOfMemory;
+    }
     if (!owned.success and !allow_failure) {
         if (owned.error_info) |info| {
             if (std.mem.eql(u8, info, "OutOfGas")) setSimulationRpcErrorStatic(-32000, "out of gas");
@@ -2228,7 +2440,7 @@ fn executeCall(
 fn executeCreate(
     allocator: std.mem.Allocator,
     evm: anytype,
-    adapter: *host_adapter.HostAdapter,
+    host: guillotine_mini.HostInterface,
     tx: TransactionRequest,
     execution_gas: u64,
     intrinsic: u64,
@@ -2244,8 +2456,8 @@ fn executeCreate(
         evm.access_list_manager.pre_warm_from_access_list(tx.processor_access_list) catch |err| return warmingError(err);
     }
 
-    const result = evm.inner_create(tx.value, tx.data, execution_gas, null) catch return error.ExecutionFailed;
-    if (adapter.takeHostError() != null) return error.ExecutionFailed;
+    const result = evm.inner_create(tx.value, tx.data, execution_gas, null) catch |err| return warmingError(err);
+    if (result.err) |err| if (err == error.OutOfMemory) return error.OutOfMemory;
     if (!result.success and !allow_failure) {
         recordExecutionErrorData(result.output);
         return error.ExecutionFailed;
@@ -2256,7 +2468,7 @@ fn executeCreate(
         .success = result.success,
         // CREATE opcode return data is empty on success. eth_call creation
         // must return the constructor output, which is the installed code.
-        .output = try allocator.dupe(u8, if (result.success) try adapter.getCode(result.address) else result.output),
+        .output = try allocator.dupe(u8, if (result.success) host.getCode(result.address) else result.output),
         .gas_used = intrinsic + gas_consumed,
     };
 }
@@ -2277,7 +2489,7 @@ fn gasLimit(tx: TransactionRequest, block_ctx: guillotine_mini.BlockContext) u64
     return tx.gas orelse block_ctx.block_gas_limit;
 }
 
-fn intrinsicGas(rt: *const runtime.NodeRuntime, tx: TransactionRequest, block_ctx: guillotine_mini.BlockContext) u64 {
+fn intrinsicGas(rt: anytype, tx: TransactionRequest, block_ctx: guillotine_mini.BlockContext) u64 {
     var gas = tx_processor.intrinsicGasForFork(tx.data, tx.to == null, rt.hardforkForBlockContext(block_ctx));
     if (rt.hardforkForBlockContext(block_ctx).isAtLeast(.BERLIN)) {
         gas +|= tx.access_list_addresses *| @as(u64, 2400);

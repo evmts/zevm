@@ -13,11 +13,12 @@ Use JSON-RPC reference pages for exact method signatures, params, payloads, and 
 | Capability family | Trusted mode | Light mode | Method details |
 | --- | --- | --- | --- |
 | Core reads (`eth_chainId`, `eth_blockNumber`, account/code/storage/nonce reads, trusted batch storage reads) | yes | yes for the light subset (`eth_chainId` always; proof-backed account/code/storage/nonce reads and `eth_blockNumber` require `ready = true`; proof-backed numeric selectors are limited to block `0` plus the retained verified-history window); trusted batch storage reads are not in the light subset | [Core Reads](../reference/json-rpc/core-reads), [Verified Light-Mode Reads](../reference/json-rpc/verified-light-mode-reads) |
-| Simulation and execution testing (`eth_call`, `eth_estimateGas`, `eth_createAccessList`, `eth_simulateV1`, `testing_buildBlockV1`) | yes | no (`-32010`; these methods are trusted-only in phase 1, and `eth_call` remains a deferred light-mode proof-backed target) | [Simulation](../reference/json-rpc/simulation), [Unsupported And Deferred](../reference/json-rpc/unsupported-and-deferred) |
-| Transaction submission and mining | yes | no | [Transactions And Mining](../reference/json-rpc/transactions-and-mining) |
+| Simulation and execution testing | yes | proof-backed `eth_call`, `eth_estimateGas`, and `eth_createAccessList` | [Simulation](../reference/json-rpc/simulation), [Unsupported And Deferred](../reference/json-rpc/unsupported-and-deferred) |
+| Transaction submission and mining | yes | signed envelope relay with `eth_sendRawTransaction` | [Transactions And Mining](../reference/json-rpc/transactions-and-mining) |
+| Fee quotes | yes | `eth_gasPrice`, `eth_maxPriorityFeePerGas`, and `eth_blobBaseFee` | [Core Reads](../reference/json-rpc/core-reads) |
 | Compatibility utilities (`web3_*`, `net_*`, `eth_mining`, `eth_syncing`, `eth_protocolVersion`) | yes | no (`-32010`) | [JSON-RPC Overview](../reference/json-rpc/overview) |
 | Txpool introspection (`txpool_content`, `txpool_contentFrom`, `txpool_status`, `txpool_inspect`) | yes | no (`-32010`) | [Transactions And Mining](../reference/json-rpc/transactions-and-mining) |
-| Canonical block/transaction/receipt/log queries, including block tx counts, tx-by-block-index lookups, and `eth_getLogs` | yes | no | [Blocks, Receipts, And Logs](../reference/json-rpc/blocks-receipts-and-logs) |
+| Block, transaction, receipt, and log queries | yes | authenticated `eth_getBlockByNumber`, `eth_getBlockByHash`, `eth_getTransactionByHash`, `eth_getBlockReceipts`, `eth_getTransactionReceipt`, and `eth_getLogs` | [Blocks, Receipts, And Logs](../reference/json-rpc/blocks-receipts-and-logs) |
 | ZEVM trusted namespace (`zevm_*` except `zevm_lightSyncStatus`) | yes | no | [ZEVM Controls](../reference/json-rpc/dev-controls) |
 | ZEVM light namespace (`zevm_lightSyncStatus`) | no | yes | [Verified Light-Mode Reads](../reference/json-rpc/verified-light-mode-reads) |
 | Trusted compatibility aliases (`anvil_*`, selected `hardhat_*`, selected `evm_*`) | yes | no | [ZEVM Controls](../reference/json-rpc/dev-controls), [Transactions And Mining](../reference/json-rpc/transactions-and-mining) |
@@ -33,10 +34,10 @@ Use JSON-RPC reference pages for exact method signatures, params, payloads, and 
 - compatibility alias acceptance is closed-world: only aliases explicitly enumerated on JSON-RPC reference pages are accepted
 - deferred-surface promotion and phase-1 boundary/graduation criteria are canonicalized in [Specs And Process](../reference/specs-and-process#deferred-surface-promotion-and-phase-1-boundary-and-graduation-criteria)
 - in light mode, `eth_chainId` is always callable
-- in light mode, while `ready = false`, proof-backed reads and `eth_blockNumber` fail with `-32011`
+- in light mode, while `ready = false`, head-dependent calls fail with `-32011`
 - in light mode, numeric selectors are limited to block `0` plus the retained verified-history window
 - in light mode, numeric selectors outside that retained window fail with `-32602`
-- in light mode, canonical query methods on the blocks/receipts/logs page (`eth_getBlockBy*`, `eth_getBlockTransactionCountBy*`, `eth_getTransactionBy*`, `eth_getTransactionReceipt`, `eth_getBlockReceipts`, `eth_getLogs`) fail with `-32010`
+- in light mode, execution queries require a verified commitment for each requested block
 - trusted-mode `pending`, `safe`, and `finalized` are aliases of `latest`
 - light-mode `safe` and `finalized` are consensus-anchored heads
 

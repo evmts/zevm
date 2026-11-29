@@ -32,7 +32,7 @@
       "title": "Beacon Light Client & Cryptographic Proof Verification",
       "status": "landed",
       "wikiPage": "Beacon-Light-Client.md",
-      "paths": ["src/beacon_api.zig", "src/consensus_sync.zig", "src/consensus_verifier.zig", "src/light_proof.zig", "src/mpt_proof.zig", "src/light_default_checkpoints.zig"]
+      "paths": ["src/beacon_api.zig", "src/consensus_sync.zig", "src/consensus_verifier.zig", "src/light_proof.zig", "src/mpt_proof.zig", "src/light_default_checkpoints.zig", "src/light_exec.zig", "src/light_history.zig", "src/light_query.zig", "src/browser_light.zig"]
     },
     {
       "id": "E5",

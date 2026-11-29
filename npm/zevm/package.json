@@ -30,16 +30,24 @@
   "module": "./src/index.js",
   "exports": {
     ".": {
-      "browser": "./src/browser.js",
+      "browser": {
+        "types": "./src/browser.d.ts",
+        "default": "./src/browser.js"
+      },
       "default": "./src/index.js"
     },
     "./package.json": "./package.json",
-    "./browser": "./src/browser.js",
+    "./browser": {
+      "types": "./src/browser.d.ts",
+      "default": "./src/browser.js"
+    },
     "./zevm.wasm": "./src/zevm.wasm"
   },
   "files": [
     "src/index.js",
     "src/browser.js",
+    "src/browser-fetch.js",
+    "src/browser.d.ts",
     "src/zevm.wasm",
     "LICENSE",
     "README.md"
@@ -49,7 +57,7 @@
     "registry": "https://registry.npmjs.org"
   },
   "scripts": {
-    "build": "node --check src/index.js && node --check src/browser.js",
+    "build": "node --check src/index.js && node --check src/browser.js && node --check src/browser-fetch.js",
     "publish:all": "node scripts/publish-all.cjs",
     "publish:all:dry": "node scripts/publish-all.cjs --dry-run",
     "stage:artifacts": "node scripts/stage-artifacts.cjs",

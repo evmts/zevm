@@ -442,7 +442,7 @@ test "dispatch wiring reaches simulation handlers" {
     try std.testing.expectEqualStrings(EXPECTED_32_BYTE_42, response.result.?.string);
 }
 
-test "light mode estimateGas is mode unsupported for well-formed tx-only tuple" {
+test "light mode estimateGas accepts a tx-only tuple and waits for a verified head" {
     var rt = try runtime.NodeRuntime.init(std.testing.allocator, .{
         .mode = .light,
         .light = .{
@@ -467,7 +467,7 @@ test "light mode estimateGas is mode unsupported for well-formed tx-only tuple" 
     defer response.deinit(std.testing.allocator);
 
     try std.testing.expect(response.error_value != null);
-    try std.testing.expectEqual(@as(i32, -32010), response.error_value.?.code);
+    try std.testing.expectEqual(dispatcher.RuntimeErrorCode.LIGHT_NOT_READY, response.error_value.?.code);
 }
 
 fn parseJson(bytes: []const u8) !std.json.Parsed(std.json.Value) {

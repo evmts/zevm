@@ -33,7 +33,7 @@ export fn zevm_node_destroy(node: ?*node_runtime.NodeRuntime) void {
     std.heap.c_allocator.destroy(runtime);
 }
 
-export fn zevm_node_rpc(
+pub export fn zevm_node_rpc(
     node: ?*node_runtime.NodeRuntime,
     request: ?[*]const u8,
     request_len: usize,

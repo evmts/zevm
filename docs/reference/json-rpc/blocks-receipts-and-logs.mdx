@@ -12,7 +12,7 @@ This page covers trusted-mode query methods for blocks, transactions, receipts, 
 > This page is an operational summary. For API-contract disputes, follow those normative sources.
 
 - trusted mode: supported
-- light mode: unsupported (`-32010`) for every method on this page
+- light mode supports block lookups by hash and number, transaction lookup by hash, block and transaction receipts, and log queries. See [Verified Light-Mode Reads](./verified-light-mode-reads) for the verified history and error rules.
 
 Malformed hashes, selectors, indexes, quantities, tuple lengths, booleans, and filters return `-32602`.
 

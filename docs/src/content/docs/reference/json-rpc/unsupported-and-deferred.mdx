@@ -20,18 +20,14 @@ Not part of the current contract:
 - Supported methods unavailable in the active mode return `-32010`.
 - HTTP requests to `eth_subscribe` or `eth_unsubscribe` return `-32601`.
 
-### Deferred light-mode simulation target
-
-- `eth_call` (deferred light-mode proof-backed target; trusted-only in phase 1)
-
 ### Current mode-gated simulation behavior
 
-- `eth_call`, `eth_estimateGas`, `eth_createAccessList`, `eth_simulateV1`, and `testing_buildBlockV1` are trusted-only methods in phase 1
+- `eth_simulateV1` and `testing_buildBlockV1` are trusted-only
 - in light mode, well-formed requests to those methods return JSON-RPC `-32010` (unsupported in active mode)
 
 ### Mode-gated trusted-only read extensions
 
-- `eth_accounts`, `eth_coinbase`, `eth_gasPrice`, `eth_maxPriorityFeePerGas`, `eth_blobBaseFee`, `eth_feeHistory`, `eth_getProof`, and `eth_getStorageValues` are trusted-only
+- `eth_accounts`, `eth_coinbase`, `eth_feeHistory`, `eth_getProof`, and `eth_getStorageValues` are trusted-only
 - in light mode, well-formed requests to those methods return JSON-RPC `-32010` (unsupported in active mode)
 
 ### Mode-gated trusted-only compatibility utilities

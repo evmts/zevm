@@ -1,24 +1,21 @@
 ---
 title: Simulation
-description: Trusted-mode execution simulation contract, including TransactionRequest and override sets.
+description: Execution simulation requests, overrides, and runtime mode availability.
 ---
 
 # Simulation
 
-`eth_call`, `eth_estimateGas`, `eth_createAccessList`, `eth_simulateV1`, and `testing_buildBlockV1` are trusted-mode execution simulation methods.
-
-- trusted mode: supported
-- light mode: unsupported (`-32010`)
+Trusted mode supports all simulation methods on this page. Light mode runs `eth_call`, `eth_estimateGas`, and `eth_createAccessList` against the selected verified execution state. See [Verified Light-Mode Reads](./verified-light-mode-reads) for selectors, readiness, and proof errors.
 
 These methods execute on a checkpoint-and-revert path and do not mutate canonical state.
 
-## Methods
+## Trusted-Mode Methods
 
 | Method | Exact params | Exact result | Errors |
 | --- | --- | --- | --- |
-| `eth_call` | `[tx, block]` or `[tx, block, stateOverrides]` | `HexData` | `-32602` malformed tx, selector, or overrides; `3` revert with revert data; `-32000` out of gas; `-32010` in light mode |
-| `eth_estimateGas` | `[tx]`, `[tx, block]`, or `[tx, block, stateOverrides]` | `QuantityHex` | `-32602` malformed tx, selector, or overrides; `3` revert with revert data; `-32000` out of gas; `-32010` in light mode |
-| `eth_createAccessList` | `[tx]` or `[tx, block]` | object with `accessList` and `gasUsed` | `-32602` malformed tx or selector; `-32603` unrecoverable execution failure; `-32010` in light mode |
+| `eth_call` | `[tx, block]` or `[tx, block, stateOverrides]` | `HexData` | `-32602` malformed tx, selector, or overrides; `3` revert with revert data; `-32000` out of gas |
+| `eth_estimateGas` | `[tx]`, `[tx, block]`, or `[tx, block, stateOverrides]` | `QuantityHex` | `-32602` malformed tx, selector, or overrides; `3` revert with revert data; `-32000` out of gas |
+| `eth_createAccessList` | `[tx]` or `[tx, block]` | object with `accessList` and `gasUsed` | `-32602` malformed tx or selector; `-32603` unrecoverable execution failure |
 | `eth_simulateV1` | `[payload]` or `[payload, block]` | array of simulated block result objects | `-32602` malformed payload or selector; per-call execution failures are returned inside call results; `-32010` in light mode |
 | `testing_buildBlockV1` | `[parentHash, payloadAttributes, transactions|null, extraData]` | engine API builder payload envelope | `-32602` malformed params; `-32000` when supplied transactions cannot be applied; `-32010` in light mode |
 

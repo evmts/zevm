@@ -1154,30 +1154,32 @@ See section 15 for additional tracer programs outside the trusted-mode contract.
 | Method | Exact params | Exact result | Errors |
 | --- | --- | --- | --- |
 | `zevm_lightSyncStatus` | `[]` or omitted | light sync status object | `-32010` in trusted mode; `-32602` for non-empty params |
-| `eth_chainId` | `[]` or omitted | `QuantityHex` from network mapping (`0x1`, `0xaa36a7`, `0x4268`) | `-32602` for non-empty params |
+| `eth_chainId` | `[]` or omitted | `QuantityHex` from network mapping (`0x1`, `0xaa36a7`, `0x4268`, `0x88bb0`) | `-32602` for non-empty params |
 | `eth_blockNumber` | `[]` or omitted | `QuantityHex` | `-32602` for non-empty params; `-32011` while not ready |
 | `eth_getBalance` | `[address, block]` where `block` is `LightBlockSelector` | `QuantityHex` | `-32602`, `-32010`, `-32011`, `-32015`, `-32014` |
 | `eth_getCode` | `[address, block]` where `block` is `LightBlockSelector` | `HexData` | `-32602`, `-32010`, `-32011`, `-32015`, `-32014` |
 | `eth_getStorageAt` | `[address, slot, block]` where `block` is `LightBlockSelector` | `Bytes32` | `-32602`, `-32010`, `-32011`, `-32015`, `-32014` |
 | `eth_getTransactionCount` | `[address, block]` where `block` is `LightBlockSelector` | `QuantityHex` | `-32602`, `-32010`, `-32011`, `-32015`, `-32014` |
+| `eth_call` | `[tx, block, stateOverrides?, blockOverrides?]` | `HexData` | simulation errors from section 8.2 and light-mode proof errors |
+| `eth_estimateGas` | `[tx, block?, stateOverrides?, blockOverrides?]` | `QuantityHex` | simulation errors from section 8.2 and light-mode proof errors |
+| `eth_createAccessList` | `[tx, block?, stateOverrides?, blockOverrides?]` | access list and gas used | simulation errors from section 8.2 and light-mode proof errors |
+| `eth_getBlockByNumber`, `eth_getBlockByHash` | `[block, fullTransactions]`, `[blockHash, fullTransactions]` | authenticated block object | light-mode proof errors |
+| `eth_getBlockReceipts` | `[block]` (`LightBlockSelector` or block hash) | authenticated receipt array | light-mode proof errors |
+| `eth_getTransactionByHash`, `eth_getTransactionReceipt` | `[txHash]` | authenticated transaction or receipt | light-mode proof errors |
+| `eth_getLogs` | `[filter]` as in section 8.4 | matching authenticated logs | light-mode proof errors |
+| `eth_sendRawTransaction` | `[rawTx]` | locally computed transaction hash confirmed by the execution endpoint | `-32602` for malformed envelope, and relay or light-mode proof errors |
+| `eth_gasPrice`, `eth_maxPriorityFeePerGas`, `eth_blobBaseFee` | `[]` or omitted | `QuantityHex` | `-32602` for non-empty params and light-mode proof errors |
 
 Rules:
 
-- unsupported in light mode (-> `-32010`) includes:
-  - `eth_call` (trusted-only in phase 1; deferred light-mode proof-backed target)
-  - `eth_estimateGas`
-  - `eth_createAccessList`
-  - `eth_simulateV1`
-  - `testing_buildBlockV1`
-  - `eth_getProof`
-  - `eth_feeHistory`
-  - `eth_sendTransaction`, `eth_sendRawTransaction`
-  - `eth_getBlockByNumber`, `eth_getBlockByHash`
-  - `eth_getBlockTransactionCountByHash`, `eth_getBlockTransactionCountByNumber`
-  - `eth_getTransactionByHash`, `eth_getTransactionByBlockHashAndIndex`, `eth_getTransactionByBlockNumberAndIndex`, `eth_getTransactionReceipt`
-  - `eth_getBlockReceipts`, `eth_getLogs`
-  - `debug_traceCall`, `debug_traceTransaction`, `debug_traceBlockByNumber`, `debug_traceBlockByHash`
-  - all trusted-mode `zevm_*` mutation, mining, snapshot/revert, and impersonation controls
+- Head-dependent methods require readiness. `eth_chainId` and `zevm_lightSyncStatus` remain available during sync.
+- Simulations bind the block environment and proof requests to one verified execution head. State and block overrides apply within the request. The request discards all EVM writes when it finishes.
+- Block reads authenticate the execution header RLP against the Beacon-verified block hash. Transaction lists and receipts are checked against the corresponding execution trie commitments. The Beacon payload's SSZ transaction root and the execution header's transaction trie root are different commitments.
+- Log queries use the verified block bloom to skip candidate blocks. For each candidate, the client reconstructs the receipt trie and filters logs from its authenticated contents. A range must stay within verifiable history. Retained headers, verified parent links, and an EIP-2935 proof against a verified state root can authenticate the requested history.
+- A lookup without an authenticated block or transaction result fails with `-32014`. An upstream `null` cannot establish historical absence.
+- Raw transaction relay validates the signed encoding locally. The execution endpoint controls admission and propagation.
+- Gas-price quotes use the verified execution base fee and a bounded priority-fee suggestion. The blob fee uses the verified excess blob gas and the active fork schedule.
+- Light mode returns `-32010` for trusted-mode mutation, signing, mining, impersonation, snapshot/revert, txpool, filter lifecycle, and WebSocket subscription controls, as well as `eth_getProof`, `eth_feeHistory`, `eth_getStorageValues`, `eth_simulateV1`, `testing_buildBlockV1`, `debug_traceCall`, `debug_traceTransaction`, `debug_traceBlockByNumber`, `debug_traceBlockByHash`, block transaction counts, and transaction-by-block-index methods.
 - proof-backed read evaluation order in light mode is exact:
   1. malformed tuple/field/encoding input (including malformed selector token) -> `-32602`
   2. selector `pending` -> `-32010`
@@ -1185,12 +1187,12 @@ Rules:
   4. when `ready = true`, numeric selector outside retained set `{0}` union `[max(1, H - 8190), H]` -> `-32602`
   5. when `ready = true`, malformed upstream proof payload -> `-32015`
   6. when `ready = true`, well-formed proof payload that fails verification against resolved state root -> `-32014`
-- while not ready: proof-backed reads and `eth_blockNumber` fail with `-32011` after input validation and selector-support checks
+- head-dependent methods return `-32011` while syncing after input validation and selector-support checks
 - once ready: `eth_blockNumber` returns light-mode `latest` head number
 - light-mode numeric selector acceptance is exactly the retained-history rule in section 6.2
 - in phase 1, `${resolvedCheckpointDir}/checkpoint` is startup input only; `lastCheckpoint` runtime progression is not persisted to this file
 - phase-1 operator-facing light-mode startup inputs are `network`, `consensusRpcUrl`, `executionRpcUrl`, `checkpoint`, `checkpointDir`, `maxCheckpointAgeSeconds`, and `strictCheckpointAge`
-- `executionRpcUrl` is the execution JSON-RPC source used for proof-backed execution reads
+- `executionRpcUrl` is the execution JSON-RPC source for proofs, block and receipt data, fee suggestions, and transaction relay
 - deferred method families are listed in section 15
 - deferred/out-of-contract method names return JSON-RPC `-32601` (method not found), not `-32010`
 

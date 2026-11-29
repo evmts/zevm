@@ -59,11 +59,19 @@ pub fn readBalance(
     address: primitives.Address,
     block_tag: []const u8,
 ) !u256 {
+    return (try readAccount(allocator, source, state_root, address, block_tag)).balance;
+}
+
+pub fn readAccount(
+    allocator: std.mem.Allocator,
+    source: ProofSource,
+    state_root: [32]u8,
+    address: primitives.Address,
+    block_tag: []const u8,
+) !primitives.AccountState.AccountState {
     var proof = try fetchAccountProof(allocator, source, address, null, block_tag);
     defer proof.deinit(allocator);
-
-    const account = try verifyAccountProof(allocator, state_root, address, &proof);
-    return account.balance;
+    return verifyAccountProof(allocator, state_root, address, &proof);
 }
 
 pub fn readTransactionCount(
@@ -73,11 +81,7 @@ pub fn readTransactionCount(
     address: primitives.Address,
     block_tag: []const u8,
 ) !u64 {
-    var proof = try fetchAccountProof(allocator, source, address, null, block_tag);
-    defer proof.deinit(allocator);
-
-    const account = try verifyAccountProof(allocator, state_root, address, &proof);
-    return account.nonce;
+    return (try readAccount(allocator, source, state_root, address, block_tag)).nonce;
 }
 
 pub fn readStorage(
@@ -123,18 +127,26 @@ pub fn readCode(
     address: primitives.Address,
     block_tag: []const u8,
 ) ![]u8 {
-    var proof = try fetchAccountProof(allocator, source, address, null, block_tag);
-    defer proof.deinit(allocator);
+    const account = try readAccount(allocator, source, state_root, address, block_tag);
+    return readCodeByHash(allocator, source, account.code_hash, address, block_tag);
+}
 
-    const account = try verifyAccountProof(allocator, state_root, address, &proof);
-    if (std.mem.eql(u8, &account.code_hash, &primitives.AccountState.EMPTY_CODE_HASH)) {
+/// The caller obtained code_hash from an authenticated account leaf.
+pub fn readCodeByHash(
+    allocator: std.mem.Allocator,
+    source: ProofSource,
+    code_hash: [32]u8,
+    address: primitives.Address,
+    block_tag: []const u8,
+) ![]u8 {
+    if (std.mem.eql(u8, &code_hash, &primitives.AccountState.EMPTY_CODE_HASH)) {
         return try allocator.alloc(u8, 0);
     }
     const code = try fetchCode(allocator, source, address, block_tag);
     errdefer allocator.free(code);
 
-    const code_hash = primitives.Hash.keccak256(code);
-    if (!std.mem.eql(u8, &code_hash, &account.code_hash)) {
+    const actual_hash = primitives.Hash.keccak256(code);
+    if (!std.mem.eql(u8, &actual_hash, &code_hash)) {
         return error.ProofVerifyFailed;
     }
 
@@ -206,7 +218,7 @@ fn classifyParseError(err: anyerror) error{ OutOfMemory, MalformedProof } {
     };
 }
 
-fn resolveJsonRpc(
+pub fn resolveJsonRpc(
     allocator: std.mem.Allocator,
     source: ProofSource,
     method: []const u8,

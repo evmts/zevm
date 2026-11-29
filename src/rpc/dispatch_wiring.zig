@@ -21,6 +21,7 @@ const eth_config = @import("handlers/eth_config.zig");
 const host_adapter = @import("../host_adapter.zig");
 const mining_coordinator = @import("../mining_coordinator.zig");
 const runtime_mod = @import("../node/runtime.zig");
+const light_query = @import("../light_query.zig");
 const simulation = @import("handlers/simulation.zig");
 const trusted_fork_handlers = @import("trusted_fork_handlers.zig");
 const tx_encoding = @import("../transaction_encoding.zig");
@@ -169,15 +170,15 @@ fn addExecutionApiTimestamps(allocator: std.mem.Allocator, rt: *runtime_mod.Node
 }
 
 fn dispatchLocked(allocator: std.mem.Allocator, rt: *runtime_mod.NodeRuntime, method_name: []const u8, params: ?std.json.Value) anyerror!std.json.Value {
+    if (rt.mode == .light) {
+        if (rt.light == null) return error.ModeUnsupported;
+        return dispatchLightMethod(allocator, rt, method_name, params);
+    }
+
     if (rt.fixture_cache orelse installed_fixture_cache) |cache| {
         if (try matchFixtureResponse(allocator, cache, method_name, params)) |result| {
             return result;
         }
-    }
-
-    if (rt.mode == .light) {
-        if (rt.light == null) return error.ModeUnsupported;
-        return dispatchLightMethod(allocator, rt, method_name, params);
     }
 
     // O(1) fast path for the highest-frequency JSON-RPC methods (bypasses linear chain
@@ -851,7 +852,6 @@ fn dispatchLightMethod(
         return lightSyncStatusValue(allocator, rt);
     }
     if (std.mem.eql(u8, method_name, "tevm_drainConsoleLogs")) {
-        // Light mode executes no local EVM calls, so the buffer is always empty.
         try validateNoParams(params);
         return drainConsoleLogsValue(allocator, rt);
     }
@@ -868,6 +868,12 @@ fn dispatchLightMethod(
     if (methodIs(method_name, &.{ "eth_getBalance", "eth_getCode", "eth_getStorageAt", "eth_getTransactionCount" })) {
         return dispatchLightProofRead(allocator, rt, method_name, params);
     }
+    if (std.mem.eql(u8, method_name, "eth_call")) return simulation.handleEthCall(allocator, rt, params);
+    if (std.mem.eql(u8, method_name, "eth_estimateGas")) return simulation.handleEthEstimateGas(allocator, rt, params);
+    if (std.mem.eql(u8, method_name, "eth_createAccessList")) {
+        return simulation.handleEthCreateAccessList(allocator, rt, params);
+    }
+    if (light_query.supports(method_name)) return light_query.dispatch(allocator, rt, method_name, params);
     if (isKnownEngineMethod(method_name)) {
         try validateEngineMethodParams(method_name, params);
         return error.ModeUnsupported;
@@ -2862,9 +2868,6 @@ fn isLightModeUnsupportedMethod(method_name: []const u8) bool {
         "net_version",
         "net_listening",
         "net_peerCount",
-        "eth_gasPrice",
-        "eth_maxPriorityFeePerGas",
-        "eth_blobBaseFee",
         "eth_config",
         "eth_feeHistory",
         "eth_coinbase",
@@ -2876,14 +2879,10 @@ fn isLightModeUnsupportedMethod(method_name: []const u8) bool {
         "eth_submitHashrate",
         "eth_syncing",
         "eth_protocolVersion",
-        "eth_call",
-        "eth_estimateGas",
-        "eth_createAccessList",
         "eth_simulateV1",
         "eth_getProof",
         "testing_buildBlockV1",
         "eth_sendTransaction",
-        "eth_sendRawTransaction",
         "eth_sign",
         "eth_signTransaction",
         "eth_newBlockFilter",
@@ -2892,21 +2891,15 @@ fn isLightModeUnsupportedMethod(method_name: []const u8) bool {
         "eth_getFilterChanges",
         "eth_getFilterLogs",
         "eth_uninstallFilter",
-        "eth_getBlockByNumber",
-        "eth_getBlockByHash",
         "eth_getBlockTransactionCountByHash",
         "eth_getBlockTransactionCountByNumber",
         "eth_getUncleCountByBlockHash",
         "eth_getUncleCountByBlockNumber",
         "eth_getUncleByBlockHashAndIndex",
         "eth_getUncleByBlockNumberAndIndex",
-        "eth_getTransactionByHash",
         "eth_getTransactionByBlockHashAndIndex",
         "eth_getTransactionByBlockNumberAndIndex",
-        "eth_getTransactionReceipt",
-        "eth_getBlockReceipts",
         "eth_getBlockAccessList",
-        "eth_getLogs",
         "eth_getStorageValues",
         "txpool_content",
         "txpool_contentFrom",
@@ -3038,9 +3031,6 @@ fn validateLightUnsupportedParams(
         "net_version",
         "net_listening",
         "net_peerCount",
-        "eth_gasPrice",
-        "eth_maxPriorityFeePerGas",
-        "eth_blobBaseFee",
         "eth_config",
         "eth_coinbase",
         "eth_accounts",
@@ -3163,29 +3153,6 @@ fn validateLightUnsupportedParams(
         eth_read.deinitEthFeeHistoryParams(allocator, fee_history_params);
         return;
     }
-    if (std.mem.eql(u8, method_name, "eth_call")) {
-        const items = try paramsArrayItems(params);
-        if (items.len != 2 and items.len != 3) return error.InvalidParams;
-        try validateTransactionRequestJson(items[0]);
-        _ = try parseLightBlockSelectorJson(items[1]);
-        if (items.len == 3 and items[2] != .object) return error.InvalidParams;
-        return;
-    }
-    if (std.mem.eql(u8, method_name, "eth_estimateGas")) {
-        const items = try paramsArrayItems(params);
-        if (items.len < 1 or items.len > 3) return error.InvalidParams;
-        try validateTransactionRequestJson(items[0]);
-        if (items.len >= 2) _ = try parseLightBlockSelectorJson(items[1]);
-        if (items.len == 3 and items[2] != .object) return error.InvalidParams;
-        return;
-    }
-    if (std.mem.eql(u8, method_name, "eth_createAccessList")) {
-        const items = try paramsArrayItems(params);
-        if (items.len < 1 or items.len > 2) return error.InvalidParams;
-        try validateTransactionRequestJson(items[0]);
-        if (items.len == 2) _ = try parseLightBlockSelectorJson(items[1]);
-        return;
-    }
     if (std.mem.eql(u8, method_name, "eth_simulateV1")) {
         const items = try paramsArrayItems(params);
         if (items.len < 1 or items.len > 2) return error.InvalidParams;
@@ -3215,15 +3182,6 @@ fn validateLightUnsupportedParams(
         try validateTransactionRequestJson(items[0]);
         return;
     }
-    if (std.mem.eql(u8, method_name, "eth_sendRawTransaction")) {
-        const items = try paramsArrayItems(params);
-        if (items.len != 1) return error.InvalidParams;
-        switch (items[0]) {
-            .string => |s| try validateHexData(s),
-            else => return error.InvalidParams,
-        }
-        return;
-    }
     if (std.mem.eql(u8, method_name, "eth_sign")) {
         const items = try paramsArrayItems(params);
         if (items.len != 2) return error.InvalidParams;
@@ -3246,13 +3204,6 @@ fn validateLightUnsupportedParams(
         _ = try parseFilterId(params);
         return;
     }
-    if (std.mem.eql(u8, method_name, "eth_getBlockByNumber")) {
-        const items = try paramsArrayItems(params);
-        if (items.len != 2) return error.InvalidParams;
-        _ = try parseLightBlockSelectorJson(items[0]);
-        if (items[1] != .bool) return error.InvalidParams;
-        return;
-    }
     if (methodIs(method_name, &.{ "eth_getBlockTransactionCountByNumber", "eth_getUncleCountByBlockNumber" })) {
         const items = try paramsArrayItems(params);
         if (items.len != 1) return error.InvalidParams;
@@ -3273,35 +3224,15 @@ fn validateLightUnsupportedParams(
         _ = try parseU64Json(items[1]);
         return;
     }
-    if (std.mem.eql(u8, method_name, "eth_getBlockReceipts")) {
-        const items = try paramsArrayItems(params);
-        if (items.len != 1) return error.InvalidParams;
-        try validateReceiptSelectorJson(items[0]);
-        return;
-    }
     if (std.mem.eql(u8, method_name, "eth_getBlockAccessList")) {
         const items = try paramsArrayItems(params);
         if (items.len != 1) return error.InvalidParams;
         try validateBlockNumberOrTagOrHashValue(items[0]);
         return;
     }
-    if (std.mem.eql(u8, method_name, "eth_getLogs")) {
-        const items = try paramsArrayItems(params);
-        if (items.len != 1 or items[0] != .object) return error.InvalidParams;
-        return;
-    }
-    if (std.mem.eql(u8, method_name, "eth_getBlockByHash")) {
-        const items = try paramsArrayItems(params);
-        if (items.len != 2) return error.InvalidParams;
-        try validateHash32Json(items[0]);
-        if (items[1] != .bool) return error.InvalidParams;
-        return;
-    }
     if (methodIs(method_name, &.{
         "eth_getBlockTransactionCountByHash",
         "eth_getUncleCountByBlockHash",
-        "eth_getTransactionByHash",
-        "eth_getTransactionReceipt",
     })) {
         const items = try paramsArrayItems(params);
         if (items.len != 1) return error.InvalidParams;
@@ -3365,15 +3296,6 @@ fn validateTransactionRequestJson(value: std.json.Value) !void {
     if (data_value != null and input_value != null and !std.mem.eql(u8, data_value.?, input_value.?)) {
         return error.InvalidParams;
     }
-}
-
-fn validateReceiptSelectorJson(value: std.json.Value) !void {
-    if (value == .string) {
-        if (isHash32(value.string)) return;
-        _ = try parseLightBlockSelectorJson(value);
-        return;
-    }
-    return error.InvalidParams;
 }
 
 fn validateHash32Json(value: std.json.Value) !void {

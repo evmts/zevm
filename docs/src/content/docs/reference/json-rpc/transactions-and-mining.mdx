@@ -12,7 +12,7 @@ This page covers trusted-mode transaction submission plus mining, txpool, block-
 > This page is an operational summary. For API-contract disputes, follow those normative sources.
 
 - trusted mode: supported
-- light mode: unsupported (`-32010`) for every method and alias on this page
+- light mode validates and relays signed envelopes with `eth_sendRawTransaction`. See [Verified Light-Mode Reads](./verified-light-mode-reads).
 
 Malformed params return `-32602` unless a method-specific rule below says otherwise.
 

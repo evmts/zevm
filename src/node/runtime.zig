@@ -32,6 +32,7 @@ const blob_fee = @import("../blob_fee.zig");
 const blob_kzg = @import("../blob_kzg.zig");
 const beacon_api = @import("../beacon_api.zig");
 const light_proof = @import("../light_proof.zig");
+const light_history = @import("../light_history.zig");
 const tx_encoding = @import("../transaction_encoding.zig");
 const log = @import("../log.zig");
 const telemetry = @import("../telemetry.zig");
@@ -133,7 +134,41 @@ pub const LightNetwork = enum {
             .hoodi => consensus_sync.NetworkConfig.hoodi(consensus_rpc_url),
         };
     }
+
+    pub fn executionConfig(self: LightNetwork) hardfork_schedule.ChainConfig {
+        // Post-Merge testnet activation times from go-ethereum
+        // v1.16.7 params/config.go. Trusted devnets use their own schedule.
+        return switch (self) {
+            .mainnet => hardfork_schedule.MAINNET_CHAIN_CONFIG,
+            .sepolia => lightTestnetExecutionConfig(.{
+                1_677_557_088, 1_706_655_072, 1_741_159_776, 1_760_427_360, 1_761_017_184, 1_761_607_008,
+            }),
+            .holesky => lightTestnetExecutionConfig(.{
+                1_696_000_704, 1_707_305_664, 1_740_434_112, 1_759_308_480, 1_759_800_000, 1_760_389_824,
+            }),
+            .hoodi => lightTestnetExecutionConfig(.{
+                0, 0, 1_742_999_832, 1_761_677_592, 1_762_365_720, 1_762_955_544,
+            }),
+        };
+    }
 };
+
+fn lightTestnetExecutionConfig(comptime times: [6]u64) hardfork_schedule.ChainConfig {
+    var config = hardfork_schedule.DEVNET_OSAKA_CHAIN_CONFIG;
+    config.shanghai_timestamp = times[0];
+    config.cancun_timestamp = times[1];
+    config.prague_timestamp = times[2];
+    config.osaka_timestamp = times[3];
+    config.blob_schedule = comptime blk: {
+        var first = hardfork_schedule.MAINNET_BPO1;
+        var second = hardfork_schedule.MAINNET_BPO2;
+        first.timestamp = times[4];
+        second.timestamp = times[5];
+        break :blk hardfork_schedule.BlobSchedule.init(&.{ first, second }) catch
+            @compileError("invalid light testnet blob schedule");
+    };
+    return config;
+}
 
 pub const CheckpointSource = enum {
     explicit,
@@ -224,6 +259,22 @@ pub const LIGHT_RETAINED_HISTORY_BACKTRACK: u64 = 8190;
 pub const LightReadHead = struct {
     state_root: [32]u8,
     block_number: u64,
+    execution: ?primitives.LightClientHeader.LightClientHeader.ExecutionPayloadHeaderFields = null,
+
+    pub fn fromExecution(
+        execution: primitives.LightClientHeader.LightClientHeader.ExecutionPayloadHeaderFields,
+    ) LightReadHead {
+        return .{
+            .state_root = execution.state_root,
+            .block_number = execution.block_number,
+            .execution = execution,
+        };
+    }
+
+    fn matchesHash(self: LightReadHead, hash: [32]u8) bool {
+        const execution = self.execution orelse return false;
+        return !std.mem.allEqual(u8, &hash, 0) and std.mem.eql(u8, &execution.block_hash, &hash);
+    }
 };
 
 pub const LightModeState = struct {
@@ -286,7 +337,8 @@ pub const LightModeState = struct {
     }
 
     pub fn finalizedSlot(self: *const LightModeState) u64 {
-        return self.engine.store.finalized_header.beacon.slot;
+        if (self.engine.has_verified_store) return self.engine.verifiedFinalizedSlot();
+        return self.engine.finalizedSlot();
     }
 
     pub fn slotCoherent(self: *const LightModeState) bool {
@@ -294,17 +346,14 @@ pub const LightModeState = struct {
     }
 
     pub fn optimisticHead(self: *const LightModeState) LightReadHead {
-        return .{
-            .state_root = self.engine.store.optimistic_header.execution.state_root,
-            .block_number = self.engine.store.optimistic_header.execution.block_number,
-        };
+        return .fromExecution(self.engine.store.optimistic_header.execution);
     }
 
     pub fn finalizedHead(self: *const LightModeState) LightReadHead {
-        return .{
-            .state_root = self.engine.store.finalized_header.execution.state_root,
-            .block_number = self.engine.store.finalized_header.execution.block_number,
-        };
+        if (self.engine.has_verified_store) {
+            return .fromExecution(self.engine.verified_finalized_header.execution);
+        }
+        return .fromExecution(self.engine.store.finalized_header.execution);
     }
 
     pub fn findRetainedHead(self: *const LightModeState, block_number: u64) ?LightReadHead {
@@ -923,7 +972,11 @@ pub const NodeRuntime = struct {
         errdefer if (light_state) |*state| state.deinit(allocator);
 
         const runtime_chain_id = if (light_state) |state| state.engine.config.chain_id else config.chain_id;
-        var runtime_hardfork_config = config.hardfork_config orelse defaultHardforkConfigForChainId(runtime_chain_id);
+        const default_hardfork_config = if (config.mode == .light)
+            config.light.network.executionConfig()
+        else
+            defaultHardforkConfigForChainId(runtime_chain_id);
+        var runtime_hardfork_config = config.hardfork_config orelse default_hardfork_config;
         // An out-of-order schedule silently resolves the wrong fork for some
         // blocks; reject it before any state is built.
         try hardfork_schedule.validateForkOrder(runtime_hardfork_config);
@@ -1611,7 +1664,7 @@ pub const NodeRuntime = struct {
         try light.engine.sync(self.allocator, light.startup_checkpoint, .{
             .source = light.checkpoint_source.name(),
         });
-        light.safe_slot = light.engine.safeSlot();
+        light.safe_slot = light.finalizedSlot();
         self.head_block_number = light.engine.store.optimistic_header.execution.block_number;
         try light.recordCurrentHeads(self.allocator);
         light.persistLatestCheckpoint(self.allocator);
@@ -1621,7 +1674,7 @@ pub const NodeRuntime = struct {
         defer self.emitLightModeTransitions();
         const light = if (self.light) |*state| state else return error.NotLightMode;
         try light.engine.advance(self.allocator);
-        light.safe_slot = light.engine.safeSlot();
+        light.safe_slot = light.finalizedSlot();
         self.head_block_number = light.engine.store.optimistic_header.execution.block_number;
         try light.recordCurrentHeads(self.allocator);
         light.persistLatestCheckpoint(self.allocator);
@@ -1650,7 +1703,7 @@ pub const NodeRuntime = struct {
     }
 
     pub fn resolveLightReadHead(self: *const NodeRuntime, selector: LightReadSelector) !LightReadHead {
-        const light = self.light orelse return error.NotLightMode;
+        const light = if (self.light) |*state| state else return error.NotLightMode;
         return switch (selector) {
             .latest => light.optimisticHead(),
             .safe => light.safe_head,
@@ -1667,9 +1720,44 @@ pub const NodeRuntime = struct {
                 const finalized = light.finalizedHead();
                 if (block_number == finalized.block_number) break :blk finalized;
                 if (light.findRetainedHead(block_number)) |head| break :blk head;
-                break :blk error.ProofVerifyFailed;
+                const execution = optimistic.execution orelse return error.ProofVerifyFailed;
+                break :blk .fromExecution(try light_history.resolve(
+                    self.allocator,
+                    light.proof_source,
+                    &execution,
+                    self.hardforkAt(execution.block_number, execution.timestamp),
+                    block_number,
+                    LIGHT_RETAINED_HISTORY_BACKTRACK,
+                ));
             },
         };
+    }
+
+    pub fn resolveLightReadHeadByHash(self: *const NodeRuntime, hash: [32]u8) ?LightReadHead {
+        const light = if (self.light) |*state| state else return null;
+        const optimistic = light.optimisticHead();
+        if (optimistic.matchesHash(hash)) return optimistic;
+        if (light.safe_head.matchesHash(hash)) return light.safe_head;
+        const finalized = light.finalizedHead();
+        if (finalized.matchesHash(hash)) return finalized;
+        for (light.retained_heads.items) |head| {
+            if (head.matchesHash(hash)) return head;
+        }
+        return null;
+    }
+
+    pub fn resolveLightBlockHash(self: *const NodeRuntime, hash: [32]u8) !LightReadHead {
+        if (self.resolveLightReadHeadByHash(hash)) |head| return head;
+        const light = if (self.light) |*state| state else return error.NotLightMode;
+        const anchor = light.engine.store.optimistic_header.execution;
+        return .fromExecution(try light_history.resolveByHash(
+            self.allocator,
+            light.proof_source,
+            &anchor,
+            self.hardforkAt(anchor.block_number, anchor.timestamp),
+            hash,
+            LIGHT_RETAINED_HISTORY_BACKTRACK,
+        ));
     }
 
     pub fn lightGetBalance(self: *NodeRuntime, selector: LightReadSelector, address: primitives.Address) !u256 {
@@ -5528,10 +5616,7 @@ fn initLightModeState(
 
     var engine = consensus_sync.ConsensusSyncEngine.initWithServices(network_config, services);
     engine.last_checkpoint = selected.checkpoint_hash;
-    const finalized_head = LightReadHead{
-        .state_root = engine.store.finalized_header.execution.state_root,
-        .block_number = engine.store.finalized_header.execution.block_number,
-    };
+    const finalized_head = LightReadHead.fromExecution(engine.store.finalized_header.execution);
 
     const checkpoint_hex = std.fmt.bytesToHex(selected.checkpoint_hash, .lower);
     log.info(.startup, "light checkpoint resolved network={s} source={s} checkpoint=0x{s}", .{

@@ -1,7 +1,10 @@
 const std = @import("std");
+const builtin = @import("builtin");
 
 comptime {
     _ = @import("embedded_node.zig");
+    _ = @import("browser_light.zig");
+    if (builtin.cpu.arch.isWasm()) _ = @import("browser_bls_precompiles.zig");
 }
 
 export fn zevm_alloc(len: usize) ?[*]u8 {

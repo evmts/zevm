@@ -2211,7 +2211,7 @@ test "light mode pending selector is mode unsupported before readiness" {
     try expectErrorCode(&rt, "eth_getBalance", .{ .array = params }, dispatcher.RuntimeErrorCode.MODE_UNSUPPORTED);
 }
 
-test "light mode unsupported methods return mode unsupported after validation" {
+test "light simulations require a verified head" {
     var rt = try initLightRuntime(null);
     defer rt.deinit();
 
@@ -2224,7 +2224,33 @@ test "light mode unsupported methods return mode unsupported after validation" {
     try params.append(.{ .object = tx });
     try params.append(.{ .string = "latest" });
 
-    try expectErrorCode(&rt, "eth_call", .{ .array = params }, dispatcher.RuntimeErrorCode.MODE_UNSUPPORTED);
+    for ([_][]const u8{ "eth_call", "eth_estimateGas", "eth_createAccessList" }) |method| {
+        try expectErrorCode(&rt, method, .{ .array = params }, dispatcher.RuntimeErrorCode.LIGHT_NOT_READY);
+    }
+}
+
+test "light authenticated queries validate inputs before readiness" {
+    var rt = try initLightRuntime(null);
+    defer rt.deinit();
+
+    const zero_hash = "0x0000000000000000000000000000000000000000000000000000000000000000";
+    const cases = [_]struct { method: []const u8, params: []const u8 }{
+        .{ .method = "eth_getBlockByNumber", .params = "[\"latest\",false]" },
+        .{ .method = "eth_getBlockByHash", .params = "[\"" ++ zero_hash ++ "\",true]" },
+        .{ .method = "eth_getBlockReceipts", .params = "[\"latest\"]" },
+        .{ .method = "eth_getTransactionReceipt", .params = "[\"" ++ zero_hash ++ "\"]" },
+        .{ .method = "eth_getTransactionByHash", .params = "[\"" ++ zero_hash ++ "\"]" },
+        .{ .method = "eth_getLogs", .params = "[{}]" },
+    };
+    for (cases) |case| {
+        const params = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, case.params, .{});
+        defer params.deinit();
+        try expectErrorCode(&rt, case.method, params.value, dispatcher.RuntimeErrorCode.LIGHT_NOT_READY);
+        try expectErrorCode(&rt, case.method, null, jsonrpc.envelope.ErrorCode.INVALID_PARAMS);
+    }
+    for ([_][]const u8{ "eth_gasPrice", "eth_maxPriorityFeePerGas", "eth_blobBaseFee" }) |method| {
+        try expectErrorCode(&rt, method, null, dispatcher.RuntimeErrorCode.LIGHT_NOT_READY);
+    }
 }
 
 test "light mode compatibility methods validate params before unsupported error" {

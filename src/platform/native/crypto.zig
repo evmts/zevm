@@ -7,9 +7,12 @@ const blob_kzg = @import("../../blob_kzg.zig");
 const consensus_verifier = @import("../../consensus_verifier.zig");
 const transaction_encoding = @import("../../transaction_encoding.zig");
 const platform_crypto = @import("../crypto.zig");
+const blst = @cImport(@cInclude("blst.h"));
 
-/// True when Voltaire's native `blst` BLS12-381 bindings are compiled in.
-pub const native_bls_available = builtin.target.cpu.arch != .wasm32;
+/// Both supported build profiles link Voltaire's blst archive.
+pub const native_bls_available = true;
+/// Voltaire's cached Zig point wrappers currently require native c-kzg bindings.
+pub const cached_bls_available = builtin.target.cpu.arch != .wasm32;
 
 /// Thread-safe native BLS12-381 sync-committee signature verifier with an
 /// instance-owned 2-slot key aggregation cache (no global mutex).
@@ -69,6 +72,71 @@ pub const NativeBlsVerifier = struct {
             return error.InvalidSignature;
         };
         if (!valid) return error.InvalidSignature;
+    }
+};
+
+/// Portable blst verifier used by the browser host. Voltaire's Zig signature
+/// wrappers are native-only, so this adapter uses the same vendored C ABI.
+pub const PortableBlsVerifier = struct {
+    context: u8 = 0,
+
+    const vtable = platform_crypto.BlsVerifier.VTable{
+        .verifySyncCommitteeSignature = verifySignature,
+    };
+
+    pub fn verifier(self: *PortableBlsVerifier) platform_crypto.BlsVerifier {
+        return .{ .ptr = self, .vtable = &vtable };
+    }
+
+    fn verifySignature(
+        _: *anyopaque,
+        committee_pubkeys: *const [512][48]u8,
+        bits: *const [64]u8,
+        active_participants: u64,
+        signing_root: *const [32]u8,
+        signature_bytes: *const [96]u8,
+    ) platform_crypto.BlsVerifyError!void {
+        var participants: u64 = 0;
+        for (bits) |byte| participants += @popCount(byte);
+        if (participants == 0 or participants != active_participants) return error.InsufficientParticipation;
+
+        var signature: blst.blst_p2_affine = undefined;
+        if (blst.blst_p2_uncompress(&signature, signature_bytes) != blst.BLST_SUCCESS or
+            blst.blst_p2_affine_is_inf(&signature) or !blst.blst_p2_affine_in_g2(&signature))
+        {
+            return error.InvalidSignature;
+        }
+
+        var aggregate: blst.blst_p1 = std.mem.zeroes(blst.blst_p1);
+        for (committee_pubkeys, 0..) |*compressed, index| {
+            const bit: u3 = @truncate(index);
+            if (bits[index / 8] & (@as(u8, 1) << bit) == 0) continue;
+            var pubkey: blst.blst_p1_affine = undefined;
+            if (blst.blst_p1_uncompress(&pubkey, compressed) != blst.BLST_SUCCESS or
+                blst.blst_p1_affine_is_inf(&pubkey) or !blst.blst_p1_affine_in_g1(&pubkey))
+            {
+                return error.InvalidSignature;
+            }
+            blst.blst_p1_add_or_double_affine(&aggregate, &aggregate, &pubkey);
+        }
+
+        var pubkey: blst.blst_p1_affine = undefined;
+        blst.blst_p1_to_affine(&pubkey, &aggregate);
+        if (blst.blst_p1_affine_is_inf(&pubkey)) return error.InvalidSignature;
+
+        const dst = crypto.bls12_381.DST.ETH2_SIGNATURE;
+        const verified = blst.blst_core_verify_pk_in_g1(
+            &pubkey,
+            &signature,
+            true,
+            signing_root,
+            signing_root.len,
+            dst.ptr,
+            dst.len,
+            null,
+            0,
+        );
+        if (verified != blst.BLST_SUCCESS) return error.InvalidSignature;
     }
 };
 

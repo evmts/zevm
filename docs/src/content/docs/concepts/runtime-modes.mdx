@@ -10,7 +10,7 @@ ZEVM has exactly two runtime modes:
 > Normative sources: [`docs/specs/prd.md`](https://github.com/evmts/zevm/blob/main/docs/specs/prd.md) and [`docs/specs/json-rpc-contract.md`](https://github.com/evmts/zevm/blob/main/docs/specs/json-rpc-contract.md).
 
 - `trusted`: writable local development node
-- `light`: proof-backed, consensus-anchored read-only runtime
+- `light`: consensus-anchored runtime with verified execution and signed transaction relay
 
 Forking is configuration inside trusted mode, not a third mode.
 
@@ -26,12 +26,10 @@ Light-mode operator-facing startup inputs are `network`, `consensusRpcUrl`, and 
 If operators want persisted checkpoint-source behavior, they must manage `checkpointDir/checkpoint` themselves; ZEVM does not auto-populate it.
 Proof-source internals are not user-configurable in the public contract.
 
-## Current Sequencing Note
-
-The current public runtime/RPC scope remains trusted-first:
+## Runtime Availability
 
 - trusted mode carries the primary local dev-node surface (writes, simulation, mining, snapshots, and fork overlay controls)
-- light mode currently exposes readiness-gated proof-backed reads plus `zevm_lightSyncStatus`
+- light mode runs as a native node or a browser WASM client with an injected HTTP transport and clock
 - deferred or unsupported light-mode methods are tracked in [Unsupported And Deferred](../reference/json-rpc/unsupported-and-deferred)
 - deferred-surface promotion and phase-1 boundary/graduation criteria are canonicalized in [Specs And Process](../reference/specs-and-process#deferred-surface-promotion-and-phase-1-boundary-and-graduation-criteria)
 
@@ -40,9 +38,10 @@ The current public runtime/RPC scope remains trusted-first:
 | Surface | Trusted mode | Light mode |
 | --- | --- | --- |
 | Core reads (`eth_chainId`, `eth_blockNumber`, account/code/storage/nonce reads) | yes | yes (limited to `eth_chainId`, `eth_blockNumber`, and proof-backed account/code/storage/nonce reads) |
-| Simulation and execution testing (`eth_call`, `eth_estimateGas`, `eth_createAccessList`, `eth_simulateV1`, `testing_buildBlockV1`) | yes | no (`-32010`; these methods are trusted-only in phase 1, and `eth_call` remains a deferred light-mode proof-backed target) |
-| Transaction submission and mining | yes | no |
-| Canonical block, receipt, and log queries (including `eth_getLogs`) | yes | no |
+| Simulation | yes | `eth_call`, `eth_estimateGas`, and `eth_createAccessList` execute over verified state |
+| Transaction submission and mining | yes | signed transaction relay via `eth_sendRawTransaction` |
+| Block, transaction, receipt, and log queries | yes | verified block and transaction lookups, receipts, and `eth_getLogs` within verified history |
+| Fee quotes | yes | `eth_gasPrice`, `eth_maxPriorityFeePerGas`, and `eth_blobBaseFee` |
 | ZEVM trusted controls (`zevm_*` except `zevm_lightSyncStatus`) | yes | no |
 | Trusted compatibility aliases (`anvil_*`, selected `hardhat_*`, selected `evm_*`) | yes | no |
 | Light readiness/status (`zevm_lightSyncStatus`) | no | yes |
@@ -70,8 +69,7 @@ In light mode:
 - `ready = true` can be reached only after `status` transitions to `synced` and ZEVM has accepted verified optimistic (`latest`), safe (`safe`), and finalized (`finalized`) heads
 - while `ready = true`, verified-head ordering must hold: `finalized <= safe <= latest`
 - if `status` leaves `synced` or slot coherence no longer holds (`finalizedSlot <= safeSlot <= optimisticSlot`), ZEVM sets `ready = false` in the same transition before serving the next readiness-gated RPC call
-- while `ready = false`, proof-backed reads fail with `-32011`
-- while `ready = false`, `eth_blockNumber` also fails with `-32011`
+- while `ready = false`, head-dependent requests fail with `-32011`
 - once ready, `eth_blockNumber` returns the `latest` light-mode head number
 - numeric selectors are bounded to block `0` and retained verified-history blocks
 - numeric selectors outside that retained window fail with `-32602`

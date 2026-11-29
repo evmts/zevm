@@ -31,7 +31,7 @@ pub const NodeBuildConfig = struct {
     /// Full native node profile (all modes and capabilities enabled).
     pub const full: NodeBuildConfig = .{};
 
-    /// Lean browser / Cloudflare Worker profile (trusted local chain, zero telemetry/KZG/Engine).
+    /// Trusted local-chain profile for browser and Cloudflare Worker hosts.
     pub const browser: NodeBuildConfig = .{
         .enable_trusted = true,
         .enable_light = false,
@@ -42,7 +42,7 @@ pub const NodeBuildConfig = struct {
         .enable_console_log = true,
     };
 
-    /// Read-only light-client profile.
+    /// Light-client profile shared by native and browser hosts.
     pub const light_only: NodeBuildConfig = .{
         .enable_trusted = false,
         .enable_light = true,

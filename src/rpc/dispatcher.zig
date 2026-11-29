@@ -116,7 +116,7 @@ pub fn dispatch(allocator: std.mem.Allocator, request: jsonrpc.envelope.RequestE
         error.LightNotReady => {
             return jsonrpc.envelope.ResponseEnvelope.makeError(request.id, RuntimeErrorCode.LIGHT_NOT_READY, "Light mode not ready");
         },
-        error.MalformedProof => {
+        error.MalformedProof, error.InvalidUpstreamRpcResponse, error.ProofResponseTooLarge => {
             return jsonrpc.envelope.ResponseEnvelope.makeError(request.id, RuntimeErrorCode.MALFORMED_PROOF, "Malformed proof payload");
         },
         error.ProofVerifyFailed => {

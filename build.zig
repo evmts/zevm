@@ -165,7 +165,22 @@ pub fn build(b: *std.Build) void {
     wasm_root.root_source_file = b.path("src/browser.zig");
     wasm_root.strip = true;
     wasm_root.single_threaded = true;
-    wasm_root.export_symbol_names = &.{ "zevm_alloc", "zevm_free", "zevm_node_create", "zevm_node_destroy", "zevm_node_rpc", "zevm_node_free_response" };
+    wasm_root.export_symbol_names = &.{
+        "zevm_alloc",
+        "zevm_free",
+        "zevm_node_create",
+        "zevm_node_destroy",
+        "zevm_node_rpc",
+        "zevm_node_free_response",
+        "zevm_light_create",
+        "zevm_light_destroy",
+        "zevm_light_begin",
+        "zevm_light_step",
+        "zevm_light_respond",
+        "zevm_light_status_json",
+    };
+    // Voltaire builds this archive with __BLST_PORTABLE__ and __BLST_NO_ASM__ for WASM.
+    wasm_root.linkLibrary(wasm_deps.artifact("blst"));
     const reactor = b.addExecutable(.{ .name = "zevm", .root_module = wasm_root });
     reactor.entry = .disabled;
     reactor.wasi_exec_model = .reactor;

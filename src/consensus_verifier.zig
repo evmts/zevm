@@ -49,9 +49,9 @@ pub fn computeCommitteeSignRoot(header_root: [32]u8, fork_data_root: [32]u8) [32
     return computeSigningRoot(header_root, domain);
 }
 
-const native_bls_available = @import("platform/native/crypto.zig").native_bls_available;
+const native_crypto = @import("platform/native/crypto.zig");
 
-pub const SyncCommitteeKeyCache = if (native_bls_available) struct {
+pub const SyncCommitteeKeyCache = if (native_crypto.cached_bls_available) struct {
     const SLOTS = 2;
 
     const Entry = struct {
@@ -184,7 +184,7 @@ fn aggregateParticipatingWithCache(
     active_participants: u64,
     key_cache: ?*SyncCommitteeKeyCache,
 ) ConsensusVerifierError!crypto.bls12_381.PublicKey {
-    if (comptime !native_bls_available) {
+    if (comptime !native_crypto.cached_bls_available) {
         _ = .{ committee_pubkeys, sync_committee_bits, active_participants, key_cache };
         return ConsensusVerifierError.InvalidSignature;
     }
@@ -479,12 +479,40 @@ fn verifyUpdateWithOptions(
         fork_data_root,
     );
 
-    if (bls_verifier) |verifier| {
+    try verifyCommitteeSignature(
+        update,
+        signature_committee_pubkeys,
+        active_participants,
+        &signing_root,
+        key_cache,
+        bls_verifier,
+    );
+    if (update.attested_header.beacon.slot <= store.finalized_header.beacon.slot and !update_has_next_committee) {
+        return ConsensusVerifierError.NotRelevant;
+    }
+}
+
+fn verifyCommitteeSignature(
+    update: *const primitives.LightClientUpdate.GenericUpdate,
+    committee: *const [512][48]u8,
+    active_participants: u64,
+    signing_root: *const [32]u8,
+    key_cache: ?*SyncCommitteeKeyCache,
+    bls_verifier: ?platform_crypto.BlsVerifier,
+) !void {
+    var portable: native_crypto.PortableBlsVerifier = .{};
+    const verifier_opt: ?platform_crypto.BlsVerifier = if (bls_verifier) |injected| injected else if (comptime native_crypto.cached_bls_available)
+        null
+    else if (comptime native_crypto.native_bls_available)
+        portable.verifier()
+    else
+        return ConsensusVerifierError.InvalidSignature;
+    if (verifier_opt) |verifier| {
         verifier.verifySyncCommitteeSignature(
-            signature_committee_pubkeys,
+            committee,
             &update.sync_committee_bits,
             active_participants,
-            &signing_root,
+            signing_root,
             &update.sync_committee_signature,
         ) catch |err| return switch (err) {
             error.InsufficientParticipation => ConsensusVerifierError.InsufficientParticipation,
@@ -493,12 +521,10 @@ fn verifyUpdateWithOptions(
         return;
     }
 
-    if (comptime !native_bls_available) {
-        return ConsensusVerifierError.InvalidSignature;
-    }
+    if (comptime !native_crypto.cached_bls_available) return ConsensusVerifierError.InvalidSignature;
 
     const aggregate_public_key = try aggregateParticipatingWithCache(
-        signature_committee_pubkeys,
+        committee,
         &update.sync_committee_bits,
         active_participants,
         key_cache,
@@ -519,9 +545,6 @@ fn verifyUpdateWithOptions(
 
     if (!valid_signature) {
         return ConsensusVerifierError.InvalidSignature;
-    }
-    if (update.attested_header.beacon.slot <= store.finalized_header.beacon.slot and !update_has_next_committee) {
-        return ConsensusVerifierError.NotRelevant;
     }
 }
 
@@ -859,6 +882,9 @@ pub fn expectedHeaderFork(
     fork_config: primitives.ForkConfig.ForkConfig,
 ) ?primitives.LightClientHeader.Fork {
     const epoch = slot / primitives.ConsensusSpec.SLOTS_PER_EPOCH;
+    // Voltaire models the shared Electra/Fulu light-client SSZ layout as
+    // Electra. The signature domain still uses the configured Fulu version.
+    if (epoch >= fork_config.fulu.epoch) return .electra;
     if (epoch >= fork_config.electra.epoch) return .electra;
     if (epoch >= fork_config.deneb.epoch) return .deneb;
     if (epoch >= fork_config.capella.epoch) return .capella;
@@ -998,8 +1024,8 @@ fn isFinalityProofValid(
 }
 
 fn isElectraOrLater(slot: u64, fork_config: primitives.ForkConfig.ForkConfig) bool {
-    const epoch = slot / primitives.ConsensusSpec.SLOTS_PER_EPOCH;
-    return epoch >= fork_config.electra.epoch;
+    const fork = expectedHeaderFork(slot, fork_config) orelse return false;
+    return fork.isElectraOrLater();
 }
 
 fn isGeneralizedIndexProofValid(
@@ -1151,6 +1177,36 @@ test "finality proofs select Electra generalized indices at the fork epoch" {
         electra_slot,
         fork_config,
     ));
+}
+
+test "Fulu uses Electra execution and state proof layouts with a distinct signature fork" {
+    const config = primitives.ForkConfig.ForkConfig.mainnet();
+    const slot = config.fulu.epoch * primitives.ConsensusSpec.SLOTS_PER_EPOCH;
+    const expected = primitives.LightClientHeader.Fork.electra;
+    try std.testing.expectEqual(expected, expectedHeaderFork(slot - 1, config).?);
+    try std.testing.expectEqual(expected, expectedHeaderFork(slot, config).?);
+    try std.testing.expectEqual(config.electra.fork_version, config.forkVersionForEpoch(config.fulu.epoch - 1));
+    try std.testing.expectEqual(config.fulu.fork_version, config.forkVersionForEpoch(config.fulu.epoch));
+
+    var header = testLightClientHeader(slot, 0x40);
+    fillTestBranch(&header.execution_branch, 0x50);
+    const execution_root = try executionPayloadHeaderFieldsRoot(&header.execution, expected);
+    header.beacon.body_root = testRootFromBranch(execution_root, &header.execution_branch, 25);
+    try std.testing.expect(try isHeaderExecutionPayloadProofValid(&header, config));
+    header.execution.block_hash[0] ^= 1;
+    try std.testing.expect(!try isHeaderExecutionPayloadProofValid(&header, config));
+
+    const leaf = testHash(0x61);
+    var committee_branch: [6][32]u8 = undefined;
+    var finality_branch: [7][32]u8 = undefined;
+    fillTestBranch(&committee_branch, 0x70);
+    fillTestBranch(&finality_branch, 0x80);
+    const current_root = testRootFromBranch(leaf, &committee_branch, CURRENT_SYNC_COMMITTEE_GINDEX_ELECTRA);
+    const next_root = testRootFromBranch(leaf, &committee_branch, NEXT_SYNC_COMMITTEE_GINDEX_ELECTRA);
+    const finality_root = testRootFromBranch(leaf, &finality_branch, FINALIZED_ROOT_GINDEX_ELECTRA);
+    try std.testing.expect(isCurrentCommitteeProofValid(current_root, leaf, &committee_branch, slot, config));
+    try std.testing.expect(isNextCommitteeProofValid(next_root, leaf, &committee_branch, slot, config));
+    try std.testing.expect(isFinalityProofValid(finality_root, leaf, &finality_branch, slot, config));
 }
 
 fn testLightClientHeader(slot: u64, marker: u8) primitives.LightClientHeader.LightClientHeader {

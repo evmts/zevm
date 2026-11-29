@@ -1,12 +1,14 @@
-// Each backend owns its reactor, linear memory and trusted local chain.
+import { fetchExchange } from "./browser-fetch.js";
+
+// Each backend owns its reactor and linear memory.
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
+const defaultFetch = (...args) => globalThis.fetch(...args);
 
-export async function createWasmBackend({ chainId = 31337, wasm } = {}) {
-  if (!Number.isSafeInteger(chainId) || chainId < 1) throw new RangeError("chainId must be a positive safe integer");
+async function instantiate(wasm, fetcher) {
   if (wasm === undefined) {
     const wasmURL = new URL("./zevm.wasm", import.meta.url);
-    const response = await fetch(wasmURL);
+    const response = await fetcher(wasmURL);
     if (!response.ok) throw new Error(`Failed to fetch ZEVM wasm (HTTP ${response.status})`);
     wasm = await response.arrayBuffer();
   }
@@ -46,10 +48,14 @@ export async function createWasmBackend({ chainId = 31337, wasm } = {}) {
     env: { js_opcode_callback: () => 0, js_precompile_callback: () => 0 },
   })).exports;
   api._initialize();
+  return api;
+}
 
+function reactorMemory(api) {
+  const memory = () => new DataView(api.memory.buffer);
   function alloc(length) {
-    if (!Number.isSafeInteger(length) || length <= 0) {
-      throw new RangeError("ZEVM allocation length must be a positive safe integer");
+    if (!Number.isSafeInteger(length) || length <= 0 || length > 0x7fffffff) {
+      throw new RangeError("Invalid ZEVM allocation length");
     }
     const ptr = api.zevm_alloc(length);
     if (!ptr) throw new Error("ZEVM allocation failed");
@@ -67,54 +73,179 @@ export async function createWasmBackend({ chainId = 31337, wasm } = {}) {
     scratchCap = nextCap;
   }
 
-  const config = encoder.encode(JSON.stringify({ chain_id: chainId }) + "\0");
-  const configPtr = alloc(config.length);
-  let handle;
-  try {
-    new Uint8Array(api.memory.buffer, configPtr, config.length).set(config);
-    handle = api.zevm_node_create(configPtr);
-  } finally {
-    api.zevm_free(configPtr, config.length);
+  function withBytes(bytes, callback) {
+    if (bytes.length === 0) return callback(0, 0);
+    const ptr = alloc(bytes.length);
+    try {
+      new Uint8Array(api.memory.buffer, ptr, bytes.length).set(bytes);
+      return callback(ptr, bytes.length);
+    } finally {
+      api.zevm_free(ptr, bytes.length);
+    }
   }
+
+  function withInput(json, callback) {
+    // The first two aligned u32s hold the output pointer and length.
+    const maxInputBytes = json.length * 3;
+    ensureScratch(8 + maxInputBytes);
+    const input = scratchPtr + 8;
+    const { written } = encoder.encodeInto(json, new Uint8Array(api.memory.buffer, input, maxInputBytes));
+    return callback(input, written);
+  }
+
+  function invoke(callback) {
+    ensureScratch(8);
+    memory().setBigUint64(scratchPtr, 0n, true);
+    const status = callback(scratchPtr, scratchPtr + 4);
+    const view = memory();
+    const ptr = view.getUint32(scratchPtr, true);
+    const length = view.getUint32(scratchPtr + 4, true);
+    if (!ptr) return { status, value: null };
+    try {
+      return { status, value: decoder.decode(new Uint8Array(api.memory.buffer, ptr, length)) };
+    } finally {
+      api.zevm_node_free_response(ptr, length);
+    }
+  }
+
+  function close() {
+    if (scratchPtr) api.zevm_free(scratchPtr, scratchCap);
+    scratchPtr = 0;
+    scratchCap = 0;
+    api = undefined;
+  }
+
+  return { withBytes, withInput, invoke, close };
+}
+
+function requireSuccess(result, operation) {
+  if (result.status !== 0) {
+    throw new Error(`ZEVM ${operation} failed: ${result.value ?? `status ${result.status}`}`);
+  }
+  return result.value;
+}
+
+export async function createWasmBackend({ chainId = 31337, wasm } = {}) {
+  if (!Number.isSafeInteger(chainId) || chainId < 1) throw new RangeError("chainId must be a positive safe integer");
+  let api = await instantiate(wasm, defaultFetch);
+  const memory = reactorMemory(api);
+  const config = encoder.encode(JSON.stringify({ chain_id: chainId }) + "\0");
+  let handle = memory.withBytes(config, (ptr) => api.zevm_node_create(ptr));
   if (!handle) throw new Error("ZEVM initialization failed");
 
   return {
     rpc(json) {
       if (!handle) throw new Error("ZEVM backend is closed");
       if (typeof json !== "string") throw new TypeError("rpc expects a JSON string");
-      // The first two aligned u32s hold the response pointer and length.
-      // UTF-8 expansion is at most 3 bytes per UTF-16 code unit.
-      const maxInputBytes = json.length * 3;
-      ensureScratch(8 + maxInputBytes);
-      let inputLen = 0;
-      if (maxInputBytes > 0) {
-        const { written } = encoder.encodeInto(
-          json,
-          new Uint8Array(api.memory.buffer, scratchPtr + 8, maxInputBytes),
-        );
-        inputLen = written;
-      }
-      const status = api.zevm_node_rpc(handle, scratchPtr + 8, inputLen, scratchPtr, scratchPtr + 4);
-      if (status !== 0) throw new Error(`ZEVM RPC failed with status ${status}`);
-      const view = memory();
-      const result = view.getUint32(scratchPtr, true);
-      if (!result) return null;
-      const length = view.getUint32(scratchPtr + 4, true);
-      try {
-        if (length === 0) return "";
-        return decoder.decode(new Uint8Array(api.memory.buffer, result, length));
-      } finally {
-        api.zevm_node_free_response(result, length);
-      }
+      return memory.withInput(json, (ptr, length) => {
+        const result = memory.invoke((out, size) => api.zevm_node_rpc(handle, ptr, length, out, size));
+        return requireSuccess(result, "RPC");
+      });
     },
     close() {
-      if (api && scratchPtr) {
-        api.zevm_free(scratchPtr, scratchCap);
-        scratchPtr = 0;
-        scratchCap = 0;
-      }
-      if (handle) api.zevm_node_destroy(handle);
+      if (!handle) return;
+      memory.close();
+      api.zevm_node_destroy(handle);
       handle = 0;
+      api = undefined;
+    },
+  };
+}
+
+function endpoint(value, option) {
+  if (typeof value !== "string") throw new TypeError(`${option} must be an HTTP(S) URL`);
+  const url = new URL(value);
+  if (!["http:", "https:"].includes(url.protocol) || url.username || url.password || url.hash) {
+    throw new TypeError(`${option} must be an HTTP(S) URL without credentials or a fragment`);
+  }
+  return url;
+}
+
+export async function createWasmLightClient({
+  network = "mainnet",
+  consensusRpcUrl,
+  executionRpcUrl,
+  checkpoint,
+  fetch: fetcher = defaultFetch,
+  wasm,
+} = {}) {
+  if (!["mainnet", "sepolia", "holesky", "hoodi"].includes(network)) {
+    throw new RangeError("Unsupported ZEVM light-client network");
+  }
+  if (checkpoint !== undefined && (typeof checkpoint !== "string" || !/^0x[0-9a-f]{64}$/i.test(checkpoint))) {
+    throw new TypeError("checkpoint must be a 0x-prefixed 32-byte hash");
+  }
+  if (typeof fetcher !== "function") throw new TypeError("fetch must be a function");
+  const consensus = endpoint(consensusRpcUrl, "consensusRpcUrl");
+  const execution = endpoint(executionRpcUrl, "executionRpcUrl");
+  const beaconQuery = new URLSearchParams(consensus.search);
+  consensus.search = "";
+  const config = encoder.encode(JSON.stringify({
+    network,
+    consensus_rpc_url: consensus.href,
+    execution_rpc_url: execution.href,
+    checkpoint: checkpoint?.toLowerCase(),
+  }) + "\0");
+
+  let api = await instantiate(wasm, fetcher);
+  if (typeof api.zevm_light_create !== "function") throw new Error("ZEVM WASM lacks the light-client ABI");
+  const memory = reactorMemory(api);
+  let handle = memory.withBytes(config, (ptr) => api.zevm_light_create(ptr));
+  if (!handle) throw new Error("ZEVM light-client initialization failed");
+  const lifecycle = new AbortController();
+  let queue = Promise.resolve();
+
+  function status() {
+    lifecycle.signal.throwIfAborted();
+    const result = memory.invoke((out, size) => api.zevm_light_status_json(handle, out, size));
+    const response = JSON.parse(requireSuccess(result, "light-client status"));
+    if (response.error) throw new Error(response.error.message);
+    return response.result;
+  }
+
+  async function run(action, json) {
+    lifecycle.signal.throwIfAborted();
+    const now = BigInt(Math.floor(Date.now() / 1000));
+    const started = memory.withInput(json, (ptr, length) => api.zevm_light_begin(handle, action, now, ptr, length));
+    requireSuccess({ status: started }, "light-client operation start");
+    while (true) {
+      const step = memory.invoke((out, size) => api.zevm_light_step(handle, out, size));
+      if (step.status !== 2) {
+        const value = requireSuccess(step, action === 1 ? "light sync" : "light RPC");
+        return action === 1 ? status() : value;
+      }
+      const request = JSON.parse(step.value);
+      const response = await fetchExchange(fetcher, request, lifecycle.signal, beaconQuery);
+      lifecycle.signal.throwIfAborted();
+      const headers = encoder.encode(JSON.stringify(response.headers));
+      const accepted = memory.withBytes(headers, (hp, hl) => memory.withBytes(response.body, (bp, bl) =>
+        api.zevm_light_respond(handle, response.status, hp, hl, bp, bl)));
+      requireSuccess({ status: accepted }, "upstream response transfer");
+    }
+  }
+
+  function enqueue(action, json) {
+    const next = queue.then(() => run(action, json));
+    queue = next.then(() => undefined, () => undefined);
+    return next;
+  }
+
+  return {
+    sync() {
+      return enqueue(1, "");
+    },
+    status,
+    async rpc(json) {
+      if (typeof json !== "string") throw new TypeError("rpc expects a JSON string");
+      return enqueue(2, json);
+    },
+    close() {
+      if (!handle) return;
+      const client = handle;
+      handle = 0;
+      lifecycle.abort(new Error("ZEVM light client is closed"));
+      memory.close();
+      api.zevm_light_destroy(client);
       api = undefined;
     },
   };

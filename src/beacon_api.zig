@@ -306,7 +306,8 @@ pub fn parseFork(name: []const u8) error{UnsupportedConsensusFork}!primitives.Li
     if (std.ascii.eqlIgnoreCase(name, "bellatrix")) return .bellatrix;
     if (std.ascii.eqlIgnoreCase(name, "capella")) return .capella;
     if (std.ascii.eqlIgnoreCase(name, "deneb")) return .deneb;
-    // Fulu preserves Electra's 6-element post-Electra light-client branch depth.
+    // Fulu uses Electra's execution payload layout and generalized indices
+    // (six committee proof elements and seven for finality).
     if (std.ascii.eqlIgnoreCase(name, "electra") or std.ascii.eqlIgnoreCase(name, "fulu")) return .electra;
     return error.UnsupportedConsensusFork;
 }
@@ -800,9 +801,12 @@ fn parseSyncAggregate(value: std.json.Value) !primitives.SyncAggregate.SyncAggre
     };
 }
 
-test "parseFork rejects unknown explicit fork names" {
+test "parseFork recognizes Fulu as an Electra layout and rejects unknown forks" {
     try std.testing.expectEqual(primitives.LightClientHeader.Fork.deneb, try parseFork("Deneb"));
-    try std.testing.expectEqual(primitives.LightClientHeader.Fork.electra, try parseFork("fulu"));
+    const fulu = try parseFork("FuLu");
+    try std.testing.expectEqual(primitives.LightClientHeader.Fork.electra, fulu);
+    try std.testing.expectEqual(@as(usize, 6), syncCommitteeBranchLen(fulu));
+    try std.testing.expectEqual(@as(usize, 7), finalityBranchLen(fulu));
     try std.testing.expectError(error.UnsupportedConsensusFork, parseFork("gloas"));
     try std.testing.expectError(error.UnsupportedConsensusFork, parseFork(""));
 }

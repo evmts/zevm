@@ -5,7 +5,7 @@
 ZEVM is one Zig binary (`zevm`) with two runtime modes:
 
 1. trusted mode: writable local Ethereum dev node
-2. light mode: read-only proof-backed client
+2. light mode: consensus-anchored execution client
 
 Forking is configuration inside trusted mode, not a third mode.
 
@@ -28,19 +28,14 @@ In this PRD, phase-1 scope is declared in sections 3.1, 3.3, 3.4, and 3.5, with 
 - HTTP and RFC 6455 WebSocket JSON-RPC 2.0 transports
 - trusted-mode WebSocket subscriptions for canonical heads, logs, and pending transactions
 - phase-1 trusted-mode JSON-RPC inventory includes standard reads (`eth_chainId`, `eth_blockNumber`, account/code/storage/proof reads, pricing/fee reads including `eth_feeHistory`), execution simulation and testing (`eth_call`, `eth_estimateGas`, `eth_createAccessList`, `eth_simulateV1`, `testing_buildBlockV1`, `debug_traceCall`, `debug_traceTransaction`, `debug_traceBlockByNumber`, `debug_traceBlockByHash`), submission (`eth_sendTransaction`, `eth_sendRawTransaction`), canonical block/receipt/log/access-list queries and filter lifecycle methods (`eth_newBlockFilter`, `eth_newPendingTransactionFilter`, `eth_newFilter`, `eth_getFilterChanges`, `eth_getFilterLogs`, `eth_uninstallFilter`), debug/raw inspection, Engine API listener methods, txpool methods, compatibility utilities, and trusted controls under canonical `zevm_*` methods (mining, snapshot/revert, state mutation, impersonation, and time controls); canonical tuples/errors are under `Trusted-Mode Standard Methods` and `Trusted-Mode zevm_* Methods` in `docs/specs/json-rpc-contract.md`
-- phase-1 light-mode JSON-RPC inventory is exactly `zevm_lightSyncStatus`, `eth_chainId`, `eth_blockNumber`, `eth_getBalance`, `eth_getCode`, `eth_getStorageAt`, and `eth_getTransactionCount`; canonical tuples/errors are under `Light-Mode Methods` in `docs/specs/json-rpc-contract.md`
-- in this PRD, "proof-backed reads" means exactly `eth_getBalance`, `eth_getCode`, `eth_getStorageAt`, and `eth_getTransactionCount` in light mode; it does not include `eth_chainId`, `zevm_lightSyncStatus`, or `eth_blockNumber`
-- while light mode is not ready, proof-backed reads and `eth_blockNumber` are readiness-gated (`-32011`) as defined in sections 4.2 and 10
-- in phase 1, `eth_call`, `eth_estimateGas`, `eth_createAccessList`, `eth_simulateV1`, and `testing_buildBlockV1` are trusted-only and return `-32010` in light mode; `eth_call` remains a deferred light-mode proof-backed target, and light-mode unsupported reads also include `eth_feeHistory`, `eth_getProof`, `eth_getStorageValues`, plus canonical block/receipt/log query methods (all mode-unsupported as `-32010`, per section 10)
-- phase-1 sequencing is trusted-first: trusted mode is the primary runtime surface while light mode ships the limited phase-1 read subset and expands in later phases
+- light mode provides account and storage proofs, local EVM simulation, authenticated execution data queries, fee suggestions, and raw signed transaction relay. The exact method inventory is defined under `Light-Mode Methods` in `docs/specs/json-rpc-contract.md`.
+- light-mode RPCs that depend on a verified head require readiness (`-32011`).
+- the browser WASM reactor provides the same light-mode RPC surface using a host HTTP transport and clock.
 - phase-1 installation contract limited to source-build installation
 
 ### 3.2 Out of scope
 
-- proof-backed `eth_call` in light mode
-- `eth_estimateGas` in light mode
-- `eth_feeHistory` and canonical block/receipt/log queries in light mode
-- expanded light-mode features beyond the phase-1 read subset
+- `eth_feeHistory`, local signing, and local mining in light mode
 - packaged binary distribution and installer/distribution-channel guarantees
 
 ### 3.3 Phase-1 source and package installation contract
@@ -57,7 +52,7 @@ Phase 1 installation scope is source-first with pinned native dependency checkou
 - operators obtain/install the pinned Zig version from official Zig distributions and build from the ZEVM repository root after `bash tools/checkout-native.sh` and `zig build --fetch`
 - phase 1 defines reproducibility as reproducing ZEVM behavior from the same pin tuple; byte-identical binary hashes across hosts are out of scope
 - successful canonical build installs one artifact at `zig-out/bin/zevm`
-- `zig build wasm` produces the local trusted execution reactor for the npm browser loader
+- `zig build wasm` produces the trusted and light execution reactor for the npm browser loader
 - `zig build release-binaries`, `zig build c-ffi`, and `zig build npm-platform-artifacts` produce release-style CLI, C ABI, and N-API artifacts for the selected target
 - multi-platform distribution is produced by running release artifact commands in an OS/architecture matrix; one-host cross-compilation guarantees remain out of scope
 - ZEVM guarantees this repository source-build path that produces one `zevm` binary from source and the pinned sibling checkouts
@@ -243,7 +238,7 @@ Trusted snapshot/revert boundary:
 
 ### 4.2 Light mode
 
-Light mode is read-only and proof-backed.
+Light mode verifies execution data against Beacon sync-committee commitments through Fulu. Local simulation uses temporary state, and raw transaction relay submits a locally validated signed envelope to the configured execution endpoint.
 
 Supported networks and fixed chain IDs:
 
@@ -271,7 +266,7 @@ Light block selectors:
 
 Light readiness rule:
 
-- readiness gating applies to proof-backed reads and `eth_blockNumber` only
+- readiness gating applies to the light-mode methods listed in the JSON-RPC contract that require a verified execution head
 - `eth_chainId` and `zevm_lightSyncStatus` are always callable in light mode regardless of `ready`
 - `ready` is derived runtime state (not operator-configurable) and is defined against verified light heads
 - proof-backed reads are allowed only when `ready = true`
@@ -639,7 +634,7 @@ The exact method surface (methods, params, results, aliases, and error mappings)
 
 Light-mode availability and selector handling remain governed by this PRD:
 
-- readiness gating in section 4.2 applies to proof-backed reads and `eth_blockNumber`
+- readiness gating in section 4.2 applies to head-dependent RPCs
 - numeric selector/window rules in section 10 apply when light mode is ready
 - phase-1 transaction/receipt/log payload contract excludes nonstandard `blockTimestamp` extension fields (see `docs/specs/json-rpc-contract.md`)
 
@@ -718,7 +713,7 @@ Implementation support context (non-normative): `docs/specs/internal/light-mode-
 - phase-1 canonical `zevm_lightSyncStatus` fields are `status`, `ready`, `network`, `checkpointSource`, `lastCheckpoint`, `optimisticSlot`, `safeSlot`, and `finalizedSlot`
 - `status`/`ready` coupling is exact: `status = "syncing"` implies `ready = false`; `status = "synced"` implies `ready = true`; `status = "error"` implies `ready = false`
 - lifecycle implications for `zevm_lightSyncStatus`: listener-start state is `status = "syncing"` with `ready = false`; first successful initial sync transition is `syncing -> synced`; failure after listener startup yields `syncing -> error` or `synced -> error`; phase-1 recovery from `error` requires operator action (fix cause + restart)
-- while `status != "synced"` (equivalently `ready = false`), proof-backed reads and `eth_blockNumber` remain readiness-gated as defined in section 4.2
+- while `status != "synced"` (equivalently `ready = false`), head-dependent RPCs remain readiness-gated as defined in section 4.2
 - `checkpointSource` in `zevm_lightSyncStatus` reflects the startup checkpoint winner and remains stable for the process lifetime:
   - `explicit`: selected from user-provided checkpoint input (CLI `--checkpoint` or config `mode.light.checkpoint`)
   - `persisted`: selected from `${resolvedCheckpointDir}/checkpoint`
@@ -727,7 +722,9 @@ Implementation support context (non-normative): `docs/specs/internal/light-mode-
 - `lastCheckpoint` is runtime-required and non-null once the HTTP listener is active
 - `optimisticSlot`, `safeSlot`, and `finalizedSlot` in `zevm_lightSyncStatus` are required non-null `QuantityHex` values and satisfy `finalizedSlot <= safeSlot <= optimisticSlot`
 - `safeSlot` reports the consensus-backed safe execution head slot and makes the `safe` selector state observable/testable via `zevm_lightSyncStatus`
-- in phase 1, `eth_call`, `eth_estimateGas`, `eth_createAccessList`, `eth_simulateV1`, and `testing_buildBlockV1` are trusted-only and return `-32010` in light mode; `eth_call` remains a deferred light-mode proof-backed target, and light-mode unsupported reads also include `eth_feeHistory`, `eth_getProof`, `eth_getStorageValues`, plus canonical block/receipt/log query methods (all mode-unsupported as `-32010`)
+- simulation authenticates lazy state reads against the selected execution state root and keeps writes and overrides request-local
+- execution queries authenticate header RLP against a verified block hash, reconstruct transaction and receipt trie roots, and filter logs from authenticated receipts
+- numeric position in the history window does not authenticate a block. A query needs a verified commitment for its requested block.
 
 ## 11. Compatibility Namespace Policy
 
@@ -748,7 +745,7 @@ ZEVM is an integration shell with a deliberate upstream-ownership split:
 Runtime composition boundary:
 
 - trusted mode: local writable execution runtime (optional fork-backed reads) with ZEVM-managed dev-node controls
-- light mode: read-only consensus-anchored runtime serving proof-backed read methods with readiness gating
+- light mode: consensus-anchored runtime serving verified reads and simulations, with raw signed transaction relay
 
 ZEVM does not redefine upstream execution internals in this contract; ZEVM defines how those upstream components are composed into one product surface.
 

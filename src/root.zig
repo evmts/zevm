@@ -50,6 +50,7 @@ pub const NodeBuildConfig = node_config.NodeBuildConfig;
 pub const ConfiguredNode = node.ConfiguredNode;
 pub const DefaultNode = node.DefaultNode;
 pub const BrowserNode = node.BrowserNode;
+pub const BrowserLightNode = node.BrowserLightNode;
 pub const LightOnlyNode = node.LightOnlyNode;
 pub const rpc = @import("rpc/root.zig");
 pub const release_metadata = @import("release_metadata.zig");

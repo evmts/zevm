@@ -5,40 +5,18 @@ description: ZEVM's proof-backed, consensus-anchored read mode with readiness-ga
 
 # Light Mode
 
-Light mode is ZEVM's read-only, proof-backed, consensus-anchored runtime.
+Light mode verifies Ethereum execution data against Beacon sync-committee commitments through Fulu. It can simulate calls and relay already-signed transactions.
 
-## What Light Mode Owns
-
-Light mode provides proof-backed, consensus-anchored reads and readiness reporting. It does not expose trusted-mode local-dev controls.
-
-Phase-1 operator-facing startup inputs are `network`, `consensusRpcUrl`, and `executionRpcUrl`, plus optional checkpoint controls (`checkpoint`, `checkpointDir`, `maxCheckpointAgeSeconds`, `strictCheckpointAge`).
-
-Supported light networks are a closed phase-1 set: `mainnet`, `sepolia`, `holesky`, and `hoodi`.
-Any other `network` value is invalid startup input.
-Selected `network` constrains both runtime `eth_chainId` and pre-listener startup handshake root validation (`GET /eth/v1/beacon/genesis`); mismatch is startup failure before the HTTP listener opens.
-
-For exact startup/config contract wording, see:
-
-- [Light-Mode Configuration](../reference/configuration/light-mode)
-- [Canonical Chain ID And Genesis Root Mapping](../reference/configuration/light-mode#canonical-chain-id-and-genesis-root-mapping)
-- [CLI And Config Field Map](../reference/configuration/light-mode#cli-and-config-field-map)
-- [Validation Rules](../reference/configuration/light-mode#validation-rules)
+Native startup takes `network`, `consensusRpcUrl`, and `executionRpcUrl`, plus optional checkpoint controls (`checkpoint`, `checkpointDir`, `maxCheckpointAgeSeconds`, `strictCheckpointAge`). The supported networks are `mainnet`, `sepolia`, `holesky`, and `hoodi`. The selected network supplies the chain ID and expected genesis validators root.
 
 ## Supported Surface
 
-Light mode supports:
-
-- `zevm_lightSyncStatus`
-- `eth_chainId`
-- `eth_blockNumber` (readiness-gated)
-- proof-backed `eth_getBalance`, `eth_getCode`, `eth_getStorageAt`, `eth_getTransactionCount`
-- consensus-anchored selector semantics for `latest`, `safe`, and `finalized`
-
-Not exposed in light mode:
-
-- trusted-mode `zevm_*` controls (except `zevm_lightSyncStatus`)
-- trusted compatibility aliases (`anvil_*`, `hardhat_*`, `evm_*`)
-- simulation, transaction submission, mining, and trusted canonical block/receipt/log query surfaces
+- `zevm_lightSyncStatus`, `eth_chainId`, and `eth_blockNumber`
+- `eth_getBalance`, `eth_getCode`, `eth_getStorageAt`, and `eth_getTransactionCount` via state proofs
+- `eth_call`, `eth_estimateGas`, and `eth_createAccessList` via local EVM execution over verified state
+- `eth_getBlockByNumber`, `eth_getBlockByHash`, `eth_getTransactionByHash`, `eth_getBlockReceipts`, `eth_getTransactionReceipt`, and `eth_getLogs` over authenticated data from verified history
+- `eth_gasPrice`, `eth_maxPriorityFeePerGas`, and `eth_blobBaseFee` for fee quotes
+- `eth_sendRawTransaction` for relay via the configured execution endpoint
 
 Method-level support and exact alias handling are defined in:
 
@@ -46,16 +24,40 @@ Method-level support and exact alias handling are defined in:
 - [ZEVM Controls](../reference/json-rpc/dev-controls)
 - [Transactions And Mining](../reference/json-rpc/transactions-and-mining)
 
+## Browser WASM
+
+Import `createWasmLightClient` from `@evmts/zevm/browser` and supply Beacon and execution endpoints that permit browser requests from your origin. The reactor verifies BLS signatures and execution proofs in WASM. JavaScript uses standard `fetch()` to fulfill the reactor's HTTP requests. If the Beacon endpoint sends its consensus version only as a header, its CORS policy must expose `Eth-Consensus-Version`.
+
+```js
+import { createWasmLightClient } from "@evmts/zevm/browser";
+
+const client = await createWasmLightClient({
+  network: "mainnet",
+  consensusRpcUrl,
+  executionRpcUrl,
+  checkpoint,
+});
+try {
+  await client.sync();
+  const status = client.status();
+  const response = await client.rpc(JSON.stringify({
+    jsonrpc: "2.0", id: 1, method: "eth_blockNumber", params: [],
+  }));
+} finally {
+  client.close();
+}
+```
+
 ## Readiness Model
 
 `zevm_lightSyncStatus` is the readiness control point for light mode.
 
 Operational guidance:
 
-- poll `zevm_lightSyncStatus` until `ready = true` and `status = "synced"` before treating proof-backed reads as serviceable
+- poll `zevm_lightSyncStatus` until `ready = true` and `status = "synced"` before treating head-dependent methods as serviceable
 - `ready` is non-monotonic: after `ready = true`, ZEVM can transition back to `ready = false` if `status` leaves `synced` or slot coherence no longer holds (`finalizedSlot <= safeSlot <= optimisticSlot`)
 - `eth_chainId` is available before readiness
-- while not ready, readiness-gated reads (including `eth_blockNumber`) are unavailable
+- while not ready, head-dependent methods return `-32011`
 - if status remains `error`, verify `network`, `consensusRpcUrl`, `executionRpcUrl`, and checkpoint inputs, then restart
 - `zevm_lightSyncStatus` observability uses slot fields `optimisticSlot`, `safeSlot`, and `finalizedSlot`; while ready, expect `finalizedSlot <= safeSlot <= optimisticSlot`
 
@@ -64,9 +66,9 @@ Canonical readiness/proof contract:
 - [Readiness And Proof Rules](../reference/json-rpc/verified-light-mode-reads#readiness-and-proof-rules)
 - [`zevm_lightSyncStatus` Result](../reference/json-rpc/verified-light-mode-reads#zevm_lightsyncstatus-result)
 
-Canonical error map for readiness-gated reads:
+Head-dependent methods use these error codes.
 
-- `-32011`: light mode is not ready (`eth_blockNumber` and proof-backed reads are gated)
+- `-32011`: light mode is still syncing or lacks coherent verified heads
 - `-32014`: proof verification failed at an otherwise supported selector
 - `-32015`: malformed data from upstream proof source
 

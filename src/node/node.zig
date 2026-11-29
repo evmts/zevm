@@ -99,6 +99,7 @@ pub fn ConfiguredNode(comptime build_config: NodeBuildConfig, comptime Extension
 pub const DefaultNode = ConfiguredNode(NodeBuildConfig.full, .{});
 pub const BrowserNode = ConfiguredNode(NodeBuildConfig.browser, .{});
 pub const LightOnlyNode = ConfiguredNode(NodeBuildConfig.light_only, .{});
+pub const BrowserLightNode = LightOnlyNode;
 
 test "ConfiguredNode enforces comptime build profiles and injects PlatformServices" {
     var clock = platform.ManualClock{ .unix_seconds = 1_750_000_000 };
