@@ -51,6 +51,10 @@ const slot_keys = [slot_count]u256{
 /// A storage key no operation ever writes; it must always read zero.
 const untouched_slot_key: u256 = 0xdead_beef;
 
+fn knownBugReprosEnabled() bool {
+    return std.process.hasEnvVarConstant("ZEVM_FUZZ_KNOWN_BUGS");
+}
+
 fn codeHash(code: []const u8) [32]u8 {
     if (code.len == 0) return primitives.State.EMPTY_CODE_HASH;
     var out: [32]u8 = undefined;
@@ -1214,6 +1218,8 @@ test "a deleted account disappears from the state root after syncCachedAccountsT
 }
 
 test "known bug: Accounts.remove must restore the root of the smaller trie" {
+    if (!knownBugReprosEnabled()) return error.SkipZigTest;
+
     // Upstream bug still open in voltaire `primitives/trie.zig` (`Trie.delete_at`):
     // deleting a child from a Branch only collapses when `new_branch.is_empty()`
     // and leaves a single-child Branch instead of collapsing it back into a Leaf

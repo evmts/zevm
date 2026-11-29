@@ -393,15 +393,20 @@ pub fn buildBlockWithOptions(
     block_scope.attach();
     errdefer block_scope.cancel();
     const prof = telemetry.currentBlockProfile();
+    const effective_fork = effectiveBlockBuilderFork(options, effective_block_ctx);
+    // Without a schedule, transactions execute at `options.fork`.
     const execution_fork = if (options.hardfork_config) |config|
         tx_processor.resolveHardforkWithConfig(config, effective_block_ctx)
     else
         evmHardforkFromBlockBuilderFork(options.fork);
-    const effective_fork = if (options.hardfork_config != null)
-        hardforkFromEvm(execution_fork)
+    // Without a schedule, block rules follow the later of `options.fork` and
+    // the mainnet fork at the block timestamp, so a caller that sets only one
+    // of them cannot build a block Osaka rejects (EIP-7825, EIP-7934).
+    const rules_fork = if (options.hardfork_config != null)
+        execution_fork
     else
-        options.fork;
-    const osaka_rules = atLeast(effective_fork, .osaka);
+        laterEvmFork(execution_fork, tx_processor.resolveHardfork(effective_block_ctx));
+    const osaka_rules = atLeast(effective_fork, .osaka) or rules_fork.isAtLeast(.OSAKA);
     const prague_rules = atLeast(effective_fork, .prague);
 
     if (!prague_rules and hasAnyRequests(options.requests)) return error.RequestsBeforePrague;
@@ -414,7 +419,7 @@ pub fn buildBlockWithOptions(
     // must invalidate a supplied block even when it would not fit remaining gas.
     if (!options.skip_invalid_transactions) {
         for (transactions) |*item| {
-            tx_processor.validateTransactionGasLimit(item.tx.gas_limit, execution_fork) catch
+            tx_processor.validateTransactionGasLimit(item.tx.gas_limit, rules_fork) catch
                 return error.InvalidIncludedTransaction;
         }
     }
@@ -937,13 +942,9 @@ pub fn validateBlock(allocator: std.mem.Allocator, input: BlockValidationInput) 
     } else if (evm_fork.isAtLeast(.OSAKA)) {
         if (input.transaction_envelopes) |envelopes| {
             for (envelopes) |env| {
-                const decoded = tx_encoding.decodeEnvelope(allocator, env.raw) catch |err| switch (err) {
-                    error.OutOfMemory => return error.OutOfMemory,
-                    else => return error.InvalidTransactionEnvelope,
-                };
-                defer decoded.deinit(allocator);
-                const tx = tx_encoding.envelopeToLegacyLikeTx(decoded);
-                tx_processor.validateTransactionGasLimit(tx.gas_limit, evm_fork) catch
+                const gas_limit = tx_encoding.envelopeGasLimit(env.raw) catch
+                    return error.InvalidTransactionEnvelope;
+                tx_processor.validateTransactionGasLimit(gas_limit, evm_fork) catch
                     return error.TransactionGasLimitExceeded;
             }
         }
@@ -2768,6 +2769,17 @@ fn requestsWithPragueSystemOutputs(base: RequestsByType, system: PragueSystemReq
         .withdrawals = if (system.withdrawals) |bytes| bytes else base.withdrawals,
         .consolidations = if (system.consolidations) |bytes| bytes else base.consolidations,
     };
+}
+
+fn laterEvmFork(a: guillotine_mini.Hardfork, b: guillotine_mini.Hardfork) guillotine_mini.Hardfork {
+    return if (a.isAtLeast(b)) a else b;
+}
+
+fn effectiveBlockBuilderFork(options: BuildBlockOptions, block_ctx: guillotine_mini.BlockContext) Hardfork {
+    if (options.hardfork_config) |config| {
+        return hardforkFromEvm(tx_processor.resolveHardforkWithConfig(config, block_ctx));
+    }
+    return options.fork;
 }
 
 fn evmHardforkFromBlockBuilderFork(fork: Hardfork) guillotine_mini.Hardfork {

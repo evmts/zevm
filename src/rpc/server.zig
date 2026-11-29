@@ -884,25 +884,25 @@ fn handleRequest(
     }
 
     const req_headers = extractRequestHeaders(request);
-    if (req_headers.duplicate_host) {
-        return respondEarlyAndClose(request, .bad_request, cors_headers);
-    }
-
-    if (limits.validate_host != null and !isAllowedHostHeader(req_headers.host, limits.validate_host)) {
-        return respondEarlyAndClose(request, .bad_request, cors_headers);
-    }
-
     if (!isRootTarget(request.head.target)) {
         return respondEarlyAndClose(request, .not_found, cors_headers);
     }
 
+    // A CORS preflight is answered only for an allowed Host. Other methods
+    // than POST get 405 before Host validation, so the published head limit
+    // and method errors do not depend on the Host header.
     if (request.head.method == .OPTIONS and req_headers.is_cors_preflight and limits.cors_allow_origin != null) {
+        if (!isAcceptedHost(req_headers, limits)) return respondEarlyAndClose(request, .bad_request, cors_headers);
         var preflight_buffer: [4]std.http.Header = undefined;
         return respondEarlyAndClose(request, .no_content, corsPreflightHeaders(&preflight_buffer, limits));
     }
 
     if (request.head.method != .POST) {
         return respondEarlyAndClose(request, .method_not_allowed, cors_headers);
+    }
+
+    if (!isAcceptedHost(req_headers, limits)) {
+        return respondEarlyAndClose(request, .bad_request, cors_headers);
     }
 
     if (limits.jwt_secret) |jwt_secret| {
@@ -1039,6 +1039,11 @@ fn hostWithoutPort(host: []const u8) ?[]const u8 {
         return host[0..colon];
     }
     return host;
+}
+
+fn isAcceptedHost(req_headers: RequestHeaders, limits: RpcServer.Options) bool {
+    if (req_headers.duplicate_host) return false;
+    return isAllowedHostHeader(req_headers.host, limits.validate_host);
 }
 
 fn isAllowedHostHeader(host_header: ?[]const u8, validate_host: ?[]const u8) bool {

@@ -394,8 +394,9 @@ const CompiledFilter = struct {
             }
         };
         if (filter.topics) |raw_topics| {
+            // A wildcard position still requires the log to have that topic.
+            if (raw_topics.len > 0) out.is_unfiltered = false;
             const topics = effectiveTopics(raw_topics);
-            if (topics.len > 0) out.is_unfiltered = false;
             for (topics) |maybe_topic_set| {
                 if (maybe_topic_set) |topic_set| {
                     if (topic_set.len == 0) continue;
@@ -530,9 +531,9 @@ fn matchesFilter(entry: IndexedLog, filter: LogFilter) bool {
         if (!found) return false;
     };
 
-    // Topic filter (trailing null/empty wildcards do not require topics to exist, matching Geth).
-    if (filter.topics) |raw_topics| {
-        const topics = effectiveTopics(raw_topics);
+    // Topic filter. Every position, wildcards included, needs a topic in the
+    // log: Geth's `filterLogs` skips a log when `len(topics) > len(log.Topics)`.
+    if (filter.topics) |topics| {
         if (topics.len > entry.log.topics.len) return false;
         for (topics, 0..) |maybe_topic_set, i| {
             if (maybe_topic_set) |topic_set| {

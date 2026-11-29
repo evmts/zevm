@@ -530,7 +530,7 @@ test "log_index: failed append leaves the index unchanged" {
     try testing.expectEqual(@as(usize, 3), result.len);
 }
 
-test "log_index: trailing wildcard topics match LOG0 and shorter topic lists (Geth parity)" {
+test "log_index: wildcard topic positions still require that many topics (Geth parity)" {
     const allocator = testing.allocator;
     var idx = log_index.LogIndex.init();
     defer idx.deinit(allocator);
@@ -546,18 +546,27 @@ test "log_index: trailing wildcard topics match LOG0 and shorter topic lists (Ge
 
     try idx.appendBlockLogs(allocator, 1, bh, &[_]primitives.Receipt.Receipt{ log0_receipt, log1_receipt });
 
-    // [null] must match both LOG0 and LOG1.
+    // Geth `filterLogs`: `len(topics) > len(log.Topics)` skips the log, and
+    // `FilterCriteria.UnmarshalJSON` keeps trailing nulls.
+    // [null] matches LOG1 only: LOG0 has no topic at position 0.
     const trailing_null = [_]?[]const [32]u8{null};
     const res_all = try idx.query(allocator, .{ .from_block = 1, .to_block = 1, .topics = &trailing_null }, 1);
     defer allocator.free(res_all);
-    try testing.expectEqual(@as(usize, 2), res_all.len);
+    try testing.expectEqual(@as(usize, 1), res_all.len);
+    try testing.expectEqual(@as(usize, 1), res_all[0].log.topics.len);
 
-    // [topic_a, null] must match LOG1 (1 topic) since trailing null is trimmed.
+    // [topic_a, null] needs two topics, so LOG1 does not match.
     const topic_a_slice = [_][32]u8{topic_a};
     const topic_with_trailing = [_]?[]const [32]u8{ &topic_a_slice, null };
     const res_one = try idx.query(allocator, .{ .from_block = 1, .to_block = 1, .topics = &topic_with_trailing }, 1);
     defer allocator.free(res_one);
-    try testing.expectEqual(@as(usize, 1), res_one.len);
+    try testing.expectEqual(@as(usize, 0), res_one.len);
+
+    // [topic_a] matches LOG1.
+    const topic_only = [_]?[]const [32]u8{&topic_a_slice};
+    const res_topic = try idx.query(allocator, .{ .from_block = 1, .to_block = 1, .topics = &topic_only }, 1);
+    defer allocator.free(res_topic);
+    try testing.expectEqual(@as(usize, 1), res_topic.len);
 
     // [null, topic_a] requires at least 2 topics so matches neither LOG0 nor LOG1.
     const non_trailing = [_]?[]const [32]u8{ null, &topic_a_slice };

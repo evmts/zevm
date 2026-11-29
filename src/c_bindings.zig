@@ -765,3 +765,10 @@ test "setError truncates long messages with prefix and ellipsis" {
 comptime {
     _ = @import("embedded_node.zig");
 }
+
+// The browser reactor root (`src/browser.zig`) is only compiled for wasm32.
+// Its allocator exports use `std.heap.c_allocator`, so its tests run here,
+// where libc is linked and no other module exports `zevm_alloc`/`zevm_free`.
+test {
+    _ = @import("browser.zig");
+}

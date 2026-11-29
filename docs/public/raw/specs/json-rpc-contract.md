@@ -950,6 +950,10 @@ Field contract:
 | `hardhat_setLoggingEnabled` | `[enabled]` | `true` | none |
 | `zevm_metadata` | `[]` or omitted | `NodeMetadata` | `anvil_metadata`, `hardhat_metadata` |
 | `zevm_nodeInfo` | `[]` or omitted | `NodeInfo` | `anvil_nodeInfo` |
+| `zevm_telemetry` | `[]` or omitted | `TelemetrySnapshot` (per-stage block execution timings, operational counters, and per-RPC-method latency histograms) | none |
+| `zevm_resetTelemetry` | `[]` or omitted | `true` (clears accumulated block/RPC telemetry counters and Chrome trace ring buffer) | none |
+| `zevm_setTelemetry` | `[enabled]` | `true` (toggles runtime telemetry/tracing collection; zero overhead when disabled) | none |
+| `zevm_chromeTrace` | `[]` or omitted | Chrome Trace / Perfetto JSON trace object (`{ "traceEvents": [...] }`) of recent block stage and RPC spans | none |
 | `tevm_drainConsoleLogs` | `[]` or omitted | `DataHex[]`: raw calldata of each call to the Hardhat console address `0x000000000000000000636f6e736f6c652e6c6f67` since the last drain, in FIFO order. Each executed console call is recorded once; gas estimate search probes and the gas estimates that `eth_sendTransaction`, `eth_signTransaction` and `eth_createAccessList` run internally record nothing. The call clears the buffer; always `[]` in light mode | none |
 
 Parameter token typing contract (applies to the `Exact params` column above):

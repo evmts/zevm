@@ -123,6 +123,28 @@ pub const DecodedEnvelope = union(enum) {
     }
 };
 
+/// Reads the gas limit of a canonical transaction envelope from its RLP
+/// framing alone, without allocating or validating signatures. Block
+/// validation uses it to apply EIP-7825 to envelope-only blocks.
+pub fn envelopeGasLimit(raw: []const u8) TransactionEncodingError!u64 {
+    if (raw.len == 0) return error.InputTooShort;
+    const payload, const gas_index: usize = if (raw[0] >= 0xc0) legacy: {
+        var index: usize = 0;
+        const top = try parseRlpItem(raw, &index);
+        if (index != raw.len) return error.InvalidRemainder;
+        break :legacy .{ try rlpItemList(top), 2 };
+    } else switch (raw[0]) {
+        0x01 => .{ try decodeTypedPayload(raw, 0x01), 3 },
+        0x02, 0x03, 0x04 => .{ try decodeTypedPayload(raw, raw[0]), 4 },
+        else => return error.InvalidTransactionType,
+    };
+    std.debug.assert(gas_index <= 4);
+    var payload_index: usize = 0;
+    var field: RlpItem = undefined;
+    for (0..gas_index + 1) |_| field = try parseRlpItem(payload, &payload_index);
+    return rlpStringToU64(try rlpItemString(field));
+}
+
 pub const CanonicalEnvelope = struct {
     bytes: []const u8,
     owned: ?[]u8 = null,
@@ -153,16 +175,9 @@ pub fn canonicalTransactionEnvelope(
     allocator: std.mem.Allocator,
     raw: []const u8,
 ) TransactionEncodingError!CanonicalEnvelope {
-    if (raw.len == 0) return error.InputTooShort;
-    if (raw[0] == 0x03) {
-        const wrapper = try decodeBlobNetworkWrapper(raw) orelse {
-            try requireCanonicalEnvelope(raw);
-            return .{ .bytes = raw };
-        };
-        return wrapper.canonicalEnvelope(allocator);
-    }
-    try requireCanonicalEnvelope(raw);
-    return .{ .bytes = raw };
+    if (raw.len == 0 or raw[0] != 0x03) return .{ .bytes = raw };
+    const wrapper = try decodeBlobNetworkWrapper(raw) orelse return .{ .bytes = raw };
+    return wrapper.canonicalEnvelope(allocator);
 }
 
 /// Decodes and structurally validates a type-3 network wrapper (EIP-4844 v0 or
@@ -232,29 +247,15 @@ pub fn validateWrapperCommitments(
     }
 }
 
-/// Validates canonical RLP envelope framing for all supported transaction types
-/// (legacy, 0x01, 0x02, 0x03, 0x04) and rejects network-wrapped blob
-/// transactions in canonical block bodies and Engine execution payloads.
+/// Rejects network-wrapped blob transactions in canonical block bodies and
+/// Engine execution payloads. Other bytes pass through: chain import is
+/// decode-only and `engine_newPayload*` must answer an undecodable body with
+/// an INVALID payload status, not a parameter error.
 pub fn requireCanonicalEnvelope(raw: []const u8) TransactionEncodingError!void {
-    if (raw.len == 0) return error.InputTooShort;
-    if (raw[0] >= 0xc0) {
-        var index: usize = 0;
-        const top = try parseRlpItem(raw, &index);
-        if (index != raw.len) return error.InvalidRemainder;
-        if (top != .list) return error.UnexpectedInput;
-        return;
-    }
-    return switch (raw[0]) {
-        0x01, 0x02, 0x04 => {
-            _ = try decodeTypedPayload(raw, raw[0]);
-        },
-        0x03 => {
-            const payload = try decodeTypedPayload(raw, 0x03);
-            var index: usize = 0;
-            if ((try parseRlpItem(payload, &index)) == .list) return error.UnexpectedInput;
-        },
-        else => error.InvalidTransactionType,
-    };
+    if (raw.len == 0 or raw[0] != 0x03) return;
+    const payload = try decodeTypedPayload(raw, 0x03);
+    var index: usize = 0;
+    if ((try parseRlpItem(payload, &index)) == .list) return error.UnexpectedInput;
 }
 
 /// Encodes a signed canonical type-3 envelope with the supplied sidecars into
@@ -1965,17 +1966,15 @@ test "eip7702 authorization chain ids decode across the full u256 range" {
     try std.testing.expectError(error.InvalidLength, decodeEnvelope(allocator, &oversized_raw));
 }
 
-test "requireCanonicalEnvelope validates framing for all tx types and streaming signing hashes allocate nothing" {
-    try std.testing.expectError(error.InputTooShort, requireCanonicalEnvelope(&.{}));
-    try std.testing.expectError(error.InvalidTransactionType, requireCanonicalEnvelope(&.{ 0x05, 0xc0 }));
-    try std.testing.expectError(error.InvalidTransactionType, requireCanonicalEnvelope(&.{ 0x80, 0xc0 }));
-    try std.testing.expectError(error.UnexpectedInput, requireCanonicalEnvelope(&.{ 0x02, 0x02 }));
-    try std.testing.expectError(error.InvalidRemainder, requireCanonicalEnvelope(&.{ 0x02, 0xc0, 0x00 }));
-    try std.testing.expectError(error.InvalidRemainder, requireCanonicalEnvelope(&.{ 0xc0, 0x00 }));
+test "requireCanonicalEnvelope rejects only network wrappers and streaming signing hashes allocate nothing" {
+    // Non-wrapper bytes pass through; full decoding rejects malformed bodies later.
+    try requireCanonicalEnvelope(&.{});
+    try requireCanonicalEnvelope(&.{ 0xde, 0xad, 0xbe, 0xef });
+    try requireCanonicalEnvelope(&.{ 0x02, 0xc0, 0x00 });
     try requireCanonicalEnvelope(&.{0xc0});
-    try requireCanonicalEnvelope(&.{ 0x01, 0xc0 });
-    try requireCanonicalEnvelope(&.{ 0x02, 0xc0 });
-    try requireCanonicalEnvelope(&.{ 0x04, 0xc0 });
+    try requireCanonicalEnvelope(&.{ 0x03, 0xc1, 0x80 });
+    try std.testing.expectError(error.UnexpectedInput, requireCanonicalEnvelope(&.{ 0x03, 0xc1, 0xc0 }));
+    try std.testing.expectError(error.InputTooShort, requireCanonicalEnvelope(&.{0x03}));
 
     var zero_alloc = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
     const legacy_tx = primitives.Transaction.LegacyTransaction{
@@ -2012,4 +2011,30 @@ test "requireCanonicalEnvelope validates framing for all tx types and streaming 
     defer std.testing.allocator.free(ref_1559);
     const actual_1559_hash = try typedSigningHash(zero_alloc.allocator(), 0x02, eip1559_tx);
     try std.testing.expectEqualSlices(u8, &transactionHash(ref_1559), &actual_1559_hash);
+}
+
+test "envelopeGasLimit reads the gas limit from framing without signature checks" {
+    const unsigned_legacy = try encodeLegacyTransactionEnvelope(std.testing.allocator, .{
+        .nonce = 1,
+        .gas_price = 2,
+        .gas_limit = 16_777_217,
+        .to = null,
+        .value = 0,
+        .data = &.{},
+        .v = 0,
+        .r = [_]u8{0} ** 32,
+        .s = [_]u8{0} ** 32,
+    });
+    defer std.testing.allocator.free(unsigned_legacy);
+    try std.testing.expectError(error.InvalidSignatureV, decodeLegacyEnvelope(unsigned_legacy));
+    try std.testing.expectEqual(@as(u64, 16_777_217), try envelopeGasLimit(unsigned_legacy));
+
+    // [chain_id, nonce, gas_price, gas_limit = 0x5208, ...] and
+    // [chain_id, nonce, tip, max_fee, gas_limit = 0x5208, ...].
+    try std.testing.expectEqual(@as(u64, 21_000), try envelopeGasLimit(&.{ 0x01, 0xc6, 0x01, 0x80, 0x01, 0x82, 0x52, 0x08 }));
+    try std.testing.expectEqual(@as(u64, 21_000), try envelopeGasLimit(&.{ 0x02, 0xc7, 0x01, 0x80, 0x01, 0x01, 0x82, 0x52, 0x08 }));
+    try std.testing.expectError(error.InputTooShort, envelopeGasLimit(&.{}));
+    try std.testing.expectError(error.InvalidTransactionType, envelopeGasLimit(&.{ 0x05, 0xc0 }));
+    try std.testing.expectError(error.InputTooShort, envelopeGasLimit(&.{ 0x02, 0xc2, 0x01, 0x80 }));
+    try std.testing.expectError(error.InvalidRemainder, envelopeGasLimit(&.{ 0xc0, 0x00 }));
 }

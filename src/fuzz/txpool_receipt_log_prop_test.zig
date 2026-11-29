@@ -149,10 +149,13 @@ fn poolStream(_: void, input: []const u8) !void {
                 .blob_sidecars = if (e.kind >= 2 and !(duplicate and op == 10)) &sides else &.{},
             });
             const is_new_blob = e.kind >= 2;
-            const bad_replacement = slot.* != null and !duplicate and (is_old_blob != is_new_blob or
+            // Resubmitting a pooled cell-proof blob tx with blob proofs is a
+            // forbidden downgrade; the pool keeps the cell proofs.
+            const proof_downgrade = duplicate and op == 11 and old.kind == 3;
+            const bad_replacement = proof_downgrade or (slot.* != null and !duplicate and (is_old_blob != is_new_blob or
                 e.cap < old.cap + cap_bump or
                 e.tip < old.tip + tip_bump or
-                (is_old_blob and e.blob_fee < old.blob_fee + blob_bump));
+                (is_old_blob and e.blob_fee < old.blob_fee + blob_bump)));
             if (bad_replacement) {
                 try std.testing.expectError(error.ReplacementUnderpriced, result);
             } else {
