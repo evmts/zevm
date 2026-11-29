@@ -32,6 +32,9 @@ pub const Tag = enum(u8) {
     chain_truncate = 6,
     commit = 7,
     snapshot_header = 8,
+    kv_put = 9,
+    kv_delete = 10,
+    kv_manifest = 11,
     _,
 };
 
