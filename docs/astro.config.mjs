@@ -50,6 +50,7 @@ export default defineConfig({
             { label: "Light Mode", slug: "concepts/light-mode" },
             { label: "State Fork And Snapshots", slug: "concepts/state-fork-and-snapshots" },
             { label: "Method Support By Mode", slug: "concepts/method-support-by-mode" },
+            { label: "P2P Sync", slug: "concepts/p2p-sync" },
             { label: "Architecture And Upstream Ownership", slug: "concepts/architecture-and-upstream-ownership" },
           ],
         },

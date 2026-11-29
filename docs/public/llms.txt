@@ -24,6 +24,7 @@
 - [Architecture And Upstream Ownership](https://zevm.sh/docs/raw/concepts/architecture-and-upstream-ownership.md): Concise ownership boundary between ZEVM and upstream execution components.
 - [Light Mode](https://zevm.sh/docs/raw/concepts/light-mode.md): ZEVM's proof-backed, consensus-anchored read mode with readiness-gated selectors.
 - [Method Support By Mode](https://zevm.sh/docs/raw/concepts/method-support-by-mode.md): Practical capability matrix for trusted and light mode without duplicating method reference pages.
+- [P2P Sync](https://zevm.sh/docs/raw/concepts/p2p-sync.md): How ZEVM downloads blocks from several peers, serves and syncs state over snap/1, and backfills Engine API ancestors.
 - [Runtime Modes](https://zevm.sh/docs/raw/concepts/runtime-modes.md): ZEVM has two runtime modes with explicit startup selection and mode-gated JSON-RPC surfaces.
 - [State Fork And Snapshots](https://zevm.sh/docs/raw/concepts/state-fork-and-snapshots.md): Trusted-mode fork overlay, snapshot boundary, and reset semantics.
 - [Trusted Mode](https://zevm.sh/docs/raw/concepts/trusted-mode.md): ZEVM's writable local dev-node mode and canonical control surface.

@@ -298,6 +298,37 @@ Light sync lifecycle (`status`/`ready`):
 - while `status = "syncing"` or `status = "error"`, proof-backed reads and `eth_blockNumber` stay gated (`-32011`)
 - recovery from `status = "error"` in phase 1 requires operator action: fix upstream/configuration cause and restart ZEVM
 
+### 4.3 Devp2p peer sync (trusted mode)
+
+Devp2p starts when `--p2p-port`, `--bootnodes`, or `--max-peers` is set. Peers speak `eth/68` and, when both sides advertise it, `snap/1` over RLPx.
+
+Block sync contract:
+
+- one downloader coordinates all peers: it follows the peer with the highest head, assigns disjoint header ranges and disjoint body batches across idle peers, and imports blocks strictly in ascending order through the Engine import path (full execution and validation)
+- headers are verified top-down against the target hash before any body is requested; a body is accepted only when its transactions root, ommers hash, and withdrawals root match its header
+- before downloading, the downloader bisects the target peer for the common ancestor with the local canonical chain; when the peer chain forks below the local head, fork blocks are imported as a side chain and become canonical (a reorg) once the fork is longer than the local chain; an equal-height fork is not adopted
+- a request that times out, an unlinked header run, or a mismatching body lowers the peer's score; at the ban threshold the peer is disconnected and its node key is refused for the ban period; its work is reassigned
+- a block that fails execution bans the peer that advertised that chain and ends the session without changing the canonical head
+- `eth_syncing` reports an active session; `net_peerCount` reports connected peers
+
+Snap serving contract:
+
+- `GetAccountRange`, `GetStorageRanges`, `GetByteCodes`, and `GetTrieNodes` are answered from a hashed snapshot of the head state; replies carry boundary Merkle proofs and are capped at 512 KiB
+- only state roots the node has snapshotted (the head and the most recent few heads it was asked for) are served; any other root gets the empty reply that `snap/1` defines for unavailable state
+- a snapshot whose root does not equal the head header state root is never served
+
+Snap client contract (library surface, not wired to a CLI sync mode):
+
+- the client state machine downloads account ranges, storage ranges, and bytecode for a pivot block, verifies every range proof against the pivot state root or the account storage root, re-pivots when the serving peer no longer has the root, repairs ranges from older pivots with `GetTrieNodes` healing, and persists progress so a restarted sync resumes
+- the result is hashed flat state whose root equals the pivot header state root; the executing state manager is keyed by address and slot preimages, which `snap/1` does not carry, so a snap-synced state is not adopted as the node head in this phase
+
+Engine ancestor backfill contract:
+
+- when `engine_newPayload` or `engine_forkchoiceUpdated` references a block whose ancestors are unknown, the node fetches the missing ancestors from connected peers (`GetBlockHeaders` by hash in reverse, then `GetBlockBodies`), verifies hash linkage and body roots, and imports them before the payload; the HTTP fallback URL remains the second source
+- when no peer serves the ancestors, the payload status stays `SYNCING`
+
+Validation boundary: these contracts are validated between ZEVM nodes on loopback; interoperability with other execution clients over devp2p is not part of the phase-1 qualification.
+
 ## 5. Startup And Configuration
 
 Implementation support context (non-normative): `docs/specs/internal/startup-and-configuration.md`.

@@ -21,6 +21,7 @@ Forking is a trusted-mode configuration, not a separate runtime mode.
 - [[Fusaka-and-Osaka]]: Osaka/Fusaka EIPs, blob schedules, and Prague/Osaka genesis system contracts
 - [[JSON-RPC-and-Engine-API]]: JSON-RPC dispatch, Engine API JWT auth, and Hive `rpc-compat` parity
 - [[Beacon-Light-Client]]: sync-committee BLS verification, checkpoints, and MPT state proofs
+- [[P2P-Sync]]: multi-peer block download, snap/1 serving and state sync, Engine ancestor backfill
 - [[ExEx-and-Rebase-Fork]]: Execution Extensions event streams and upstream-following rebase forks
 - [[Formal-Verification-and-Fuzzing]]: Lean 4 reference spec, 140k differential fuzz cases, and 30 Zig fuzz targets
 - [[Native-Bindings-and-Releases]]: C ABI, N-API 11-platform matrix, WASM, and reproducible release tuples

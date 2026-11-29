@@ -586,6 +586,15 @@ pub fn isDeterministicPayloadError(err: anyerror) bool {
     };
 }
 
+/// Optional peer-to-peer source for ancestors that `engine_newPayload` /
+/// `engine_forkchoiceUpdated` reference but the node does not have. Installed
+/// by the P2P service; called with `runtime_mutex` held.
+pub const EngineAncestorSource = struct {
+    ctx: *anyopaque,
+    /// Block RLP for `hash` allocated with `allocator`, or null when no peer served it.
+    fetch: *const fn (ctx: *anyopaque, allocator: std.mem.Allocator, hash: [32]u8) anyerror!?[]u8,
+};
+
 const FetchedEngineFallbackBlock = struct {
     block: primitives.Block.Block,
     owned_body: chain_import.OwnedBlockBody,
@@ -979,6 +988,8 @@ pub const NodeRuntime = struct {
     p2p_highest_block: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
     /// `enode://` URL of an attached P2P service, borrowed from it (`admin_nodeInfo`).
     p2p_enode: ?[]const u8 = null,
+    /// Peers that can backfill unknown Engine API ancestors (see `EngineAncestorSource`).
+    engine_ancestor_source: ?EngineAncestorSource = null,
 
     pub fn init(allocator: std.mem.Allocator, config_opt: ?NodeConfig) !NodeRuntime {
         const config = config_opt orelse NodeConfig{};
@@ -2650,7 +2661,7 @@ pub const NodeRuntime = struct {
     }
 
     fn importEngineMissingAncestors(self: *NodeRuntime, missing_hash: [32]u8) anyerror!bool {
-        const fallback_url = self.engine_sync_fallback_url orelse return false;
+        if (self.engine_sync_fallback_url == null and self.engine_ancestor_source == null) return false;
         var fetched = std.ArrayList(FetchedEngineFallbackBlock){};
         defer {
             for (fetched.items) |*item| item.deinit(self.allocator);
@@ -2667,7 +2678,7 @@ pub const NodeRuntime = struct {
                 return false;
             }
 
-            var fetched_block = self.fetchEngineFallbackBlock(fallback_url, cursor) catch |err| switch (err) {
+            var fetched_block = self.fetchEngineAncestor(cursor) catch |err| switch (err) {
                 error.OutOfMemory => return err,
                 else => {
                     const cursor_hex = std.fmt.bytesToHex(cursor, .lower);
@@ -2703,6 +2714,24 @@ pub const NodeRuntime = struct {
         }
 
         return self.blockchain.getBlockLocal(missing_hash) != null or self.engine_invalid_payloads.contains(missing_hash);
+    }
+
+    /// Fetches one missing ancestor: connected peers first, then the HTTP fallback.
+    fn fetchEngineAncestor(self: *NodeRuntime, block_hash: [32]u8) anyerror!FetchedEngineFallbackBlock {
+        if (self.engine_ancestor_source) |source| {
+            if (try source.fetch(source.ctx, self.allocator, block_hash)) |raw| {
+                defer self.allocator.free(raw);
+                var decoded = try chain_import.decodeNextBlock(self.allocator, raw);
+                errdefer decoded.owned_body.deinit(self.allocator);
+                return .{
+                    .block = decoded.block,
+                    .owned_body = decoded.owned_body,
+                    .requests_hash = decoded.owned_body.requests_hash,
+                };
+            }
+        }
+        const fallback_url = self.engine_sync_fallback_url orelse return error.EngineSyncFallbackBlockMissing;
+        return self.fetchEngineFallbackBlock(fallback_url, block_hash);
     }
 
     fn fetchEngineFallbackBlock(

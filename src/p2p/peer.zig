@@ -1,34 +1,60 @@
-//! One connected devp2p peer speaking `eth/68` over RLPx.
+//! One connected devp2p peer speaking `eth/68` (and `snap/1` when both sides
+//! advertise it) over RLPx.
 //!
 //! `Peer.handshake` runs Hello + Status synchronously on the dialing or
 //! accepting thread. After that a dedicated reader thread owns all inbound
 //! traffic: it answers requests from the runtime, submits gossiped
-//! transactions, and drives a small sync state machine:
+//! transactions, and forwards everything sync-related to the `Host`:
 //!
 //! ```text
-//! learn remote head --GetBlockHeaders(hash, 1)--> number N
-//! N > local head    --GetBlockHeaders(local+1, k)--> headers
-//! headers           --GetBlockBodies(hashes)--> bodies --> import --> repeat
+//! BlockHeaders / BlockBodies / snap replies --> Host.onResponse
+//! NewBlockHashes / NewBlock                 --> Host.onAnnounce
+//! snap requests                             --> Host.serveSnap
 //! ```
 //!
-//! Writes come from the reader thread and the service's announce loop, so
-//! they are serialized by `write_mutex`.
+//! The peer itself keeps no sync state; the downloader coordinates all peers.
+//! Writes come from several threads, so they are serialized by `write_mutex`.
 const std = @import("std");
 const rlpx = @import("rlpx.zig");
 const eth68 = @import("eth68.zig");
 const chain = @import("chain.zig");
 const eth68_rlp = @import("eth68_rlp.zig");
+const snap_messages = @import("snap_messages.zig");
 const runtime_mod = @import("../node/runtime.zig");
 const log = @import("../log.zig");
 
 pub const client_id = "zevm/v0/zig";
-pub const max_headers_per_request: u64 = 128;
 const base_protocol_length: u64 = 0x10;
+/// snap/1 follows eth/68 in the shared capability list ("eth" < "snap").
+pub const snap_offset: u64 = base_protocol_length + eth68.protocol_length;
+
+pub const Response = union(enum) {
+    headers,
+    bodies,
+    snap: snap_messages.MessageCode,
+};
 
 /// Callbacks into the owning service (kept as a narrow seam for testing).
 pub const Host = struct {
     ctx: *anyopaque,
     submitRawTransaction: *const fn (ctx: *anyopaque, raw: []const u8) void,
+    /// A peer advertised a head; `number` is null when only the hash is known.
+    onAnnounce: *const fn (ctx: *anyopaque, peer: u64, hash: [32]u8, number: ?u64) void,
+    /// A reply to one of our requests arrived (payload still encoded).
+    onResponse: *const fn (ctx: *anyopaque, peer: u64, kind: Response, data: []const u8) void,
+    /// Answers a snap request; returns the encoded reply the caller frees.
+    serveSnap: *const fn (ctx: *anyopaque, code: snap_messages.MessageCode, data: []const u8) anyerror![]u8,
+    /// True while another thread holds the runtime lock *and* waits for a
+    /// peer reply (engine ancestor backfill). Readers must not block on the
+    /// runtime lock then, or the reply could never be read.
+    runtimeHeldForReply: *const fn (ctx: *anyopaque) bool,
+};
+
+pub const HandshakeOptions = struct {
+    local_public_key: [64]u8,
+    listen_port: u16,
+    id: u64,
+    snap: bool = true,
 };
 
 pub const Peer = struct {
@@ -36,20 +62,18 @@ pub const Peer = struct {
     rt: *runtime_mod.NodeRuntime,
     host: Host,
     conn: rlpx.Conn,
+    id: u64,
     remote_status: eth68.Status,
+    /// True when both sides advertised snap/1.
+    snap: bool,
     write_mutex: std.Thread.Mutex = .{},
     thread: ?std.Thread = null,
     alive: std.atomic.Value(bool) = std.atomic.Value(bool).init(true),
     /// Hashes this peer already knows (sent by or announced to it). Guarded by `write_mutex`.
     known_txs: std.AutoHashMapUnmanaged([32]u8, void) = .empty,
-    announced_head: u64 = 0,
-    // Sync state: touched only by the reader thread.
+    /// Hash of the last head announced to this peer.
+    announced_head: [32]u8 = [_]u8{0} ** 32,
     next_request_id: u64 = 1,
-    head_request: ?u64 = null,
-    range_request: ?u64 = null,
-    bodies_request: ?u64 = null,
-    pending_headers: ?eth68.BlockHeaders = null,
-    remote_head_number: u64 = 0,
 
     /// Hello + eth/68 Status exchange. Takes ownership of `conn` on success.
     pub fn handshake(
@@ -57,20 +81,24 @@ pub const Peer = struct {
         rt: *runtime_mod.NodeRuntime,
         host: Host,
         conn_in: rlpx.Conn,
-        local_public_key: [64]u8,
-        listen_port: u16,
+        options: HandshakeOptions,
     ) !*Peer {
         var conn = conn_in;
-        const caps = [_]rlpx.p2p.Capability{.{ .name = "eth", .version = eth68.protocol_version }};
+        const caps = [_]rlpx.p2p.Capability{
+            .{ .name = "eth", .version = eth68.protocol_version },
+            .{ .name = "snap", .version = snap_messages.protocol_version },
+        };
         var remote_hello = try conn.doHello(allocator, .{
             .client_id = client_id,
-            .capabilities = &caps,
-            .listen_port = listen_port,
-            .node_id = local_public_key,
+            .capabilities = caps[0..if (options.snap) 2 else 1],
+            .listen_port = options.listen_port,
+            .node_id = options.local_public_key,
         });
         defer remote_hello.deinit(allocator);
         if (!std.mem.eql(u8, &remote_hello.hello.node_id, &conn.remote_public_key)) return error.NodeIdMismatch;
-        if (!hasEth68(remote_hello.hello.capabilities)) return error.NoMatchingProtocol;
+        const remote_caps = remote_hello.hello.capabilities;
+        if (!hasCapability(remote_caps, "eth", eth68.protocol_version)) return error.NoMatchingProtocol;
+        const snap = options.snap and hasCapability(remote_caps, "snap", snap_messages.protocol_version);
 
         const local = blk: {
             rt.runtime_mutex.lock();
@@ -87,7 +115,15 @@ pub const Peer = struct {
             try chain.validateStatus(rt, remote);
         }
         const peer = try allocator.create(Peer);
-        peer.* = .{ .allocator = allocator, .rt = rt, .host = host, .conn = conn, .remote_status = remote };
+        peer.* = .{
+            .allocator = allocator,
+            .rt = rt,
+            .host = host,
+            .conn = conn,
+            .id = options.id,
+            .remote_status = remote,
+            .snap = snap,
+        };
         return peer;
     }
 
@@ -95,15 +131,19 @@ pub const Peer = struct {
         self.thread = try std.Thread.spawn(.{}, readLoop, .{self});
     }
 
-    /// Unblocks the reader, joins it, and frees the peer.
-    pub fn destroy(self: *Peer) void {
+    /// Marks the peer dead and unblocks its reader; the service reaps it.
+    pub fn kick(self: *Peer) void {
         self.alive.store(false, .seq_cst);
         std.posix.shutdown(self.conn.stream.handle, .both) catch |err| {
             log.debug(.p2p, "peer_shutdown_failed error={s}", .{@errorName(err)});
         };
+    }
+
+    /// Unblocks the reader, joins it, and frees the peer.
+    pub fn destroy(self: *Peer) void {
+        self.kick();
         if (self.thread) |thread| thread.join();
         self.conn.close();
-        if (self.pending_headers) |*headers| headers.deinit(self.allocator);
         self.known_txs.deinit(self.allocator);
         self.allocator.destroy(self);
     }
@@ -122,8 +162,12 @@ pub const Peer = struct {
         try self.send(ethCode(code), data);
     }
 
+    pub fn sendSnap(self: *Peer, code: snap_messages.MessageCode, data: []const u8) !void {
+        if (!self.snap) return error.NoSnapCapability;
+        try self.send(snap_offset + @intFromEnum(code), data);
+    }
+
     fn readLoop(self: *Peer) void {
-        self.requestHead(self.remote_status.best_hash) catch |err| return self.fail(err);
         while (self.isAlive()) {
             var msg = self.conn.readMsg(self.allocator) catch |err| return self.fail(err);
             defer msg.deinit(self.allocator);
@@ -134,7 +178,6 @@ pub const Peer = struct {
     fn fail(self: *Peer, err: anyerror) void {
         if (self.isAlive()) log.info(.p2p, "peer_disconnected reason={s}", .{@errorName(err)});
         self.alive.store(false, .seq_cst);
-        self.rt.p2p_syncing.store(false, .seq_cst);
     }
 
     fn handle(self: *Peer, code: u64, data: []const u8) !void {
@@ -144,9 +187,14 @@ pub const Peer = struct {
             rlpx.p2p.disconnect_code => return error.RemoteDisconnected,
             else => {},
         }
-        if (code < base_protocol_length or code >= base_protocol_length + eth68.protocol_length) return;
-        const eth_code = std.meta.intToEnum(eth68.MessageCode, code - base_protocol_length) catch return;
-        try self.handleEth(eth_code, data);
+        if (code < base_protocol_length) return;
+        if (code < snap_offset) {
+            const eth_code = std.meta.intToEnum(eth68.MessageCode, code - base_protocol_length) catch return;
+            return self.handleEth(eth_code, data);
+        }
+        if (!self.snap or code >= snap_offset + snap_messages.protocol_length) return;
+        const snap_code = std.meta.intToEnum(snap_messages.MessageCode, code - snap_offset) catch return;
+        try self.handleSnap(snap_code, data);
     }
 
     fn handleEth(self: *Peer, code: eth68.MessageCode, data: []const u8) !void {
@@ -156,8 +204,8 @@ pub const Peer = struct {
             .get_block_bodies => try self.serve(.block_bodies, data, serveBodies),
             .get_receipts => try self.serve(.receipts, data, serveReceipts),
             .get_pooled_transactions => try self.serve(.pooled_transactions, data, servePooled),
-            .block_headers => try self.onHeaders(data),
-            .block_bodies => try self.onBodies(data),
+            .block_headers => self.host.onResponse(self.host.ctx, self.id, .headers, data),
+            .block_bodies => self.host.onResponse(self.host.ctx, self.id, .bodies, data),
             .new_block_hashes => try self.onNewBlockHashes(data),
             .new_block => try self.onNewBlock(data),
             .transactions => try self.onTransactions(data),
@@ -167,11 +215,36 @@ pub const Peer = struct {
         }
     }
 
+    fn handleSnap(self: *Peer, code: snap_messages.MessageCode, data: []const u8) !void {
+        const reply_code: snap_messages.MessageCode = switch (code) {
+            .get_account_range => .account_range,
+            .get_storage_ranges => .storage_ranges,
+            .get_byte_codes => .byte_codes,
+            .get_trie_nodes => .trie_nodes,
+            else => return self.host.onResponse(self.host.ctx, self.id, .{ .snap = code }, data),
+        };
+        const response = try self.host.serveSnap(self.host.ctx, code, data);
+        defer self.allocator.free(response);
+        try self.sendSnap(reply_code, response);
+    }
+
+    /// Takes the runtime lock unless its holder is itself waiting on a peer
+    /// reply; returns false in that case so the reader stays responsive.
+    pub fn lockRuntime(self: *Peer) bool {
+        while (!self.rt.runtime_mutex.tryLock()) {
+            if (self.host.runtimeHeldForReply(self.host.ctx)) return false;
+            if (!self.isAlive()) return false;
+            std.Thread.sleep(100 * std.time.ns_per_us);
+        }
+        return true;
+    }
+
     const ServeFn = *const fn (std.mem.Allocator, *runtime_mod.NodeRuntime, []const u8) anyerror![]u8;
 
     fn serve(self: *Peer, reply: eth68.MessageCode, data: []const u8, serve_fn: ServeFn) !void {
         const response = blk: {
-            self.rt.runtime_mutex.lock();
+            // An empty reply is valid for every eth request.
+            if (!self.lockRuntime()) break :blk try emptyReply(self.allocator, data);
             defer self.rt.runtime_mutex.unlock();
             break :blk try serve_fn(self.allocator, self.rt, data);
         };
@@ -179,117 +252,16 @@ pub const Peer = struct {
         try self.sendEth(reply, response);
     }
 
-    // ---- sync ----
-
     fn takeRequestId(self: *Peer) u64 {
         const id = self.next_request_id;
         self.next_request_id += 1;
         return id;
     }
 
-    fn requestHead(self: *Peer, hash: [32]u8) !void {
-        if (self.range_request != null or self.bodies_request != null) return;
-        const id = self.takeRequestId();
-        self.head_request = id;
-        const req = eth68.GetBlockHeaders{
-            .request_id = id,
-            .origin = .{ .hash = hash },
-            .amount = 1,
-            .skip = 0,
-            .reverse = false,
-        };
-        const bytes = try req.encode(self.allocator);
-        defer self.allocator.free(bytes);
-        try self.sendEth(.get_block_headers, bytes);
-    }
-
-    fn localHead(self: *Peer) u64 {
-        self.rt.runtime_mutex.lock();
-        defer self.rt.runtime_mutex.unlock();
-        return self.rt.head_block_number;
-    }
-
-    fn requestRange(self: *Peer) !void {
-        const local = self.localHead();
-        if (self.remote_head_number <= local) {
-            self.rt.p2p_syncing.store(false, .seq_cst);
-            return;
-        }
-        self.rt.p2p_syncing.store(true, .seq_cst);
-        const advertised = std.math.cast(u32, self.remote_head_number) orelse std.math.maxInt(u32);
-        _ = self.rt.p2p_highest_block.fetchMax(advertised, .seq_cst);
-        const id = self.takeRequestId();
-        self.range_request = id;
-        const amount = @min(self.remote_head_number - local, max_headers_per_request);
-        const req = eth68.GetBlockHeaders{
-            .request_id = id,
-            .origin = .{ .number = local + 1 },
-            .amount = amount,
-            .skip = 0,
-            .reverse = false,
-        };
-        const bytes = try req.encode(self.allocator);
-        defer self.allocator.free(bytes);
-        try self.sendEth(.get_block_headers, bytes);
-    }
-
-    fn onHeaders(self: *Peer, data: []const u8) !void {
-        var headers = try eth68.BlockHeaders.decode(self.allocator, data);
-        var keep = false;
-        defer if (!keep) headers.deinit(self.allocator);
-        if (self.head_request != null and headers.request_id == self.head_request.?) {
-            self.head_request = null;
-            if (headers.items.items.len != 1) return;
-            const number = try chain.headNumberOfHeader(headers.items.items[0]);
-            self.remote_head_number = @max(self.remote_head_number, number);
-            return self.requestRange();
-        }
-        if (self.range_request == null or headers.request_id != self.range_request.?) return;
-        self.range_request = null;
-        if (headers.items.items.len == 0) return;
-        if (headers.items.items.len > max_headers_per_request) return error.TooManyHeaders;
-        const hashes = try self.allocator.alloc([32]u8, headers.items.items.len);
-        defer self.allocator.free(hashes);
-        for (headers.items.items, hashes) |raw, *hash| hash.* = chain.hashOfHeader(raw);
-        const id = self.takeRequestId();
-        self.bodies_request = id;
-        self.pending_headers = headers;
-        keep = true;
-        const req = eth68.GetBlockBodies{ .request_id = id, .hashes = hashes };
-        const bytes = try req.encode(self.allocator);
-        defer self.allocator.free(bytes);
-        try self.sendEth(.get_block_bodies, bytes);
-    }
-
-    fn onBodies(self: *Peer, data: []const u8) !void {
-        var bodies = try eth68.BlockBodies.decode(self.allocator, data);
-        defer bodies.deinit(self.allocator);
-        if (self.bodies_request == null or bodies.request_id != self.bodies_request.?) return;
-        self.bodies_request = null;
-        var headers = self.pending_headers orelse return;
-        self.pending_headers = null;
-        defer headers.deinit(self.allocator);
-        const count = @min(headers.items.items.len, bodies.items.items.len);
-        for (headers.items.items[0..count], bodies.items.items[0..count]) |header, body| {
-            const block_rlp = try chain.assembleBlock(self.allocator, header, body);
-            defer self.allocator.free(block_rlp);
-            self.rt.runtime_mutex.lock();
-            defer self.rt.runtime_mutex.unlock();
-            const head = try chain.importBlock(self.allocator, self.rt, block_rlp);
-            log.info(.p2p, "p2p_block_imported number={}", .{head});
-        }
-        try self.requestRange();
-    }
-
     fn onNewBlockHashes(self: *Peer, data: []const u8) !void {
         var msg = try eth68.NewBlockHashes.decode(self.allocator, data);
         defer msg.deinit(self.allocator);
-        for (msg.entries) |entry| {
-            if (entry.number > self.remote_head_number) self.remote_head_number = entry.number;
-        }
-        if (self.range_request == null and self.bodies_request == null and self.head_request == null) {
-            try self.requestRange();
-        }
+        for (msg.entries) |entry| self.host.onAnnounce(self.host.ctx, self.id, entry.hash, entry.number);
     }
 
     fn onNewBlock(self: *Peer, data: []const u8) !void {
@@ -297,7 +269,8 @@ pub const Peer = struct {
         defer msg.deinit(self.allocator);
         var iter = try eth68_rlp.openMessage(msg.block);
         const header = (try iter.need()).raw(msg.block);
-        try self.requestHead(chain.hashOfHeader(header));
+        const number = try chain.headNumberOfHeader(header);
+        self.host.onAnnounce(self.host.ctx, self.id, chain.hashOfHeader(header), number);
     }
 
     // ---- transactions ----
@@ -344,7 +317,7 @@ pub const Peer = struct {
         var wanted = std.ArrayListUnmanaged([32]u8).empty;
         defer wanted.deinit(self.allocator);
         {
-            self.rt.runtime_mutex.lock();
+            if (!self.lockRuntime()) return;
             defer self.rt.runtime_mutex.unlock();
             const cap = @min(msg.hashes.len, max_pooled_hashes_per_message);
             for (msg.hashes[0..cap]) |hash| {
@@ -371,11 +344,35 @@ pub fn ethCode(code: eth68.MessageCode) u64 {
     return base_protocol_length + @intFromEnum(code);
 }
 
-fn hasEth68(caps: []const rlpx.p2p.Capability) bool {
+fn hasCapability(caps: []const rlpx.p2p.Capability, name: []const u8, version: u32) bool {
     for (caps) |cap| {
-        if (std.mem.eql(u8, cap.name, "eth") and cap.version == eth68.protocol_version) return true;
+        if (std.mem.eql(u8, cap.name, name) and cap.version == version) return true;
     }
     return false;
+}
+
+/// `[request_id, []]`: the empty form of every eth/68 reply.
+fn emptyReply(allocator: std.mem.Allocator, request: []const u8) ![]u8 {
+    var iter = try eth68_rlp.openMessage(request);
+    const request_id = try eth68_rlp.decodeUint(u64, request, try iter.need());
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    try eth68_rlp.appendUint(&out, allocator, request_id);
+    try out.append(allocator, 0xc0);
+    try eth68_rlp.endList(&out, allocator, 0);
+    return out.toOwnedSlice(allocator);
+}
+
+test "p2p peer: empty reply echoes the request id" {
+    const allocator = std.testing.allocator;
+    const request = try (eth68.GetBlockBodies{ .request_id = 0x1234, .hashes = &.{[_]u8{7} ** 32} }).encode(allocator);
+    defer allocator.free(request);
+    const reply = try emptyReply(allocator, request);
+    defer allocator.free(reply);
+    var decoded = try eth68.BlockBodies.decode(allocator, reply);
+    defer decoded.deinit(allocator);
+    try std.testing.expectEqual(@as(u64, 0x1234), decoded.request_id);
+    try std.testing.expectEqual(@as(usize, 0), decoded.items.items.len);
 }
 
 fn readStatus(allocator: std.mem.Allocator, conn: *rlpx.Conn) !eth68.Status {

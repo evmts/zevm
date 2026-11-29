@@ -10,6 +10,10 @@ pub const discv4 = @import("discv4.zig");
 pub const chain = @import("chain.zig");
 pub const peer = @import("peer.zig");
 pub const announce = @import("announce.zig");
+pub const downloader = @import("downloader.zig");
+pub const backfill = @import("backfill.zig");
+pub const snap = @import("snap_messages.zig");
+pub const snap_trie = @import("snap_trie.zig");
 pub const service = @import("service.zig");
 pub const Service = service.Service;
 
@@ -24,4 +28,12 @@ test {
     _ = @import("chain.zig");
     _ = @import("peer.zig");
     _ = @import("service.zig");
+    _ = @import("sync_scheduler.zig");
+    _ = @import("sync_mailbox.zig");
+    _ = @import("sync_ancestor.zig");
+    _ = @import("sync_header.zig");
+    _ = @import("sync_peers.zig");
+    _ = @import("snap_messages.zig");
+    _ = @import("snap_trie.zig");
+    _ = @import("snap_store.zig");
 }

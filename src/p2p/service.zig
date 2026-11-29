@@ -2,9 +2,12 @@
 //!
 //! - TCP listener on `--p2p-port` accepts RLPx peers; `--bootnodes` and peers
 //!   found through Discovery v4 (UDP, same port) are dialed up to `--max-peers`.
-//! - Each peer runs eth/68 (`peer.zig`): it serves headers, bodies, receipts
-//!   and pooled transactions from the `NodeRuntime`, and downloads + imports
-//!   blocks it is missing.
+//! - Each peer runs eth/68 (`peer.zig`) and serves headers, bodies, receipts
+//!   and pooled transactions from the `NodeRuntime`.
+//! - One `Downloader` coordinates block sync across all peers: disjoint
+//!   header/body ranges, timeouts, scoring and bans, ordered import, reorgs.
+//! - `Mailbox` carries synchronous request/reply exchanges (engine ancestor
+//!   backfill, snap state sync) on top of the same peer connections.
 //! - An announce loop gossips new canonical heads (`NewBlockHashes`) and new
 //!   pool transactions (`NewPooledTransactionHashes`) to every peer.
 //! - `rt.p2p_peer_count` / `rt.p2p_syncing` / `rt.p2p_enode` feed
@@ -19,13 +22,23 @@ const eth68 = @import("eth68.zig");
 const discv4 = @import("discv4.zig");
 const peer_mod = @import("peer.zig");
 const announce = @import("announce.zig");
+const downloader_mod = @import("downloader.zig");
+const sync_scheduler = @import("sync_scheduler.zig");
+const sync_mailbox = @import("sync_mailbox.zig");
+const sync_link = @import("sync_link.zig");
+const backfill = @import("backfill.zig");
+const node_identity = @import("node_identity.zig");
+const service_link = @import("service_link.zig");
+const snap_client = @import("snap_client.zig");
+const snap_messages = @import("snap_messages.zig");
+const snap_serve = @import("snap_serve.zig");
+const eth68_rlp = @import("eth68_rlp.zig");
 const runtime_mod = @import("../node/runtime.zig");
 const dispatcher = @import("../rpc/dispatcher.zig");
 const dispatch_wiring = @import("../rpc/dispatch_wiring.zig");
 const pipeline = @import("../rpc/pipeline.zig");
 const log = @import("../log.zig");
 
-pub const nodekey_file_name = "nodekey";
 const announce_interval_ms: u64 = 50;
 const discovery_interval_ms: i64 = 3000;
 
@@ -37,6 +50,13 @@ pub const Config = struct {
     max_peers: u32 = 25,
     node_key: enode.NodeKey,
     discovery: bool = true,
+    /// Follow the longest peer chain. Disable on Engine-API-driven nodes:
+    /// peers then only serve data and answer ancestor backfill requests.
+    auto_sync: bool = true,
+    /// Advertise and serve snap/1.
+    snap: bool = true,
+    sync: sync_scheduler.Config = .{},
+    peer_ban_ms: i64 = 60_000,
 };
 
 pub const Service = struct {
@@ -53,6 +73,15 @@ pub const Service = struct {
     announce_thread: ?std.Thread = null,
     discovery_thread: ?std.Thread = null,
     enode_text: []u8 = &.{},
+    downloader: *downloader_mod.Downloader = undefined,
+    mailbox: sync_mailbox.Mailbox,
+    snap_server: snap_serve.Server,
+    backfill_source: backfill.Source = undefined,
+    /// Set while the engine import path waits for a peer reply under the runtime lock.
+    backfill_active: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    next_peer_id: u64 = 1,
+    /// Node public key -> ban expiry (ms). Guarded by `peers_mutex`.
+    bans: std.AutoHashMapUnmanaged([64]u8, i64) = .empty,
 
     /// Binds the listener, publishes the enode, and starts background threads.
     pub fn start(allocator: std.mem.Allocator, rt: *runtime_mod.NodeRuntime, config: Config) !*Service {
@@ -68,8 +97,17 @@ pub const Service = struct {
             .rt = rt,
             .config = owned_config,
             .server = try address.listen(.{ .reuse_address = true }),
+            .mailbox = sync_mailbox.Mailbox.init(allocator),
+            .snap_server = snap_serve.Server.init(allocator),
         };
         errdefer self.server.deinit();
+        var sync_config = config.sync;
+        sync_config.follow = config.auto_sync;
+        self.downloader = try downloader_mod.Downloader.create(allocator, rt, self.net(), sync_config);
+        errdefer self.downloader.destroy();
+        self.backfill_source = backfill.Source.init(allocator, self.link(), &self.backfill_active);
+        rt.engine_ancestor_source = self.backfill_source.runtimeHook();
+        errdefer rt.engine_ancestor_source = null;
         dispatch_wiring.install(&self.handlers, rt);
         const bound_port = self.listenPort();
         if (config.discovery) {
@@ -119,10 +157,16 @@ pub const Service = struct {
         if (self.accept_thread) |t| t.join();
         if (self.announce_thread) |t| t.join();
         if (self.discovery_thread) |t| t.join();
+        self.rt.engine_ancestor_source = null;
+        self.downloader.destroy();
         self.peers_mutex.lock();
         for (self.peers.items) |peer| peer.destroy();
         self.peers.clearRetainingCapacity();
         self.peers_mutex.unlock();
+        self.backfill_source.deinit();
+        self.snap_server.deinit();
+        self.mailbox.deinit();
+        self.bans.deinit(self.allocator);
         self.rt.p2p_peer_count.store(0, .seq_cst);
         self.rt.p2p_enode = null;
         self.peers.deinit(self.allocator);
@@ -146,7 +190,87 @@ pub const Service = struct {
     }
 
     fn host(self: *Service) peer_mod.Host {
-        return .{ .ctx = self, .submitRawTransaction = submitRawTransaction };
+        return .{
+            .ctx = self,
+            .submitRawTransaction = submitRawTransaction,
+            .onAnnounce = onAnnounce,
+            .onResponse = onResponse,
+            .serveSnap = serveSnap,
+            .runtimeHeldForReply = runtimeHeldForReply,
+        };
+    }
+
+    fn net(self: *Service) downloader_mod.Net {
+        return .{ .ctx = self, .sendEth = service_link.sendEth, .drop = service_link.drop };
+    }
+
+    /// Synchronous request/reply access to the peer set (backfill, snap sync).
+    pub fn link(self: *Service) sync_link.Link {
+        return .{
+            .ctx = self,
+            .mailbox = &self.mailbox,
+            .sendFn = service_link.send,
+            .peersFn = service_link.peers,
+            .dropFn = service_link.drop,
+        };
+    }
+
+    /// A snap state-sync client over this service's peers (see `snap_client.run`).
+    pub fn snapClient(self: *Service, config: snap_client.Config) snap_client.Client {
+        return .{ .link = self.link(), .heads = .{ .ctx = self, .bestHead = bestHead }, .config = config };
+    }
+
+    fn bestHead(ctx: *anyopaque) ?snap_client.HeadSource.Head {
+        const self: *Service = @ptrCast(@alignCast(ctx));
+        const head = self.downloader.bestHead() orelse return null;
+        return .{ .peer = head.peer, .hash = head.hash, .number = head.number };
+    }
+
+    pub fn findPeer(self: *Service, id: u64) ?*peer_mod.Peer {
+        for (self.peers.items) |peer| {
+            if (peer.id == id and peer.isAlive()) return peer;
+        }
+        return null;
+    }
+
+    pub fn isBanned(self: *Service, pubkey: [64]u8) bool {
+        self.peers_mutex.lock();
+        defer self.peers_mutex.unlock();
+        const until = self.bans.get(pubkey) orelse return false;
+        if (until > std.time.milliTimestamp()) return true;
+        _ = self.bans.remove(pubkey);
+        return false;
+    }
+
+    fn onAnnounce(ctx: *anyopaque, id: u64, hash: [32]u8, number: ?u64) void {
+        const self: *Service = @ptrCast(@alignCast(ctx));
+        self.downloader.announce(id, hash, number);
+    }
+
+    /// Routes a reply by its request id: mailbox ids go to the waiting
+    /// thread, everything else to the block downloader.
+    fn onResponse(ctx: *anyopaque, id: u64, kind: peer_mod.Response, data: []const u8) void {
+        const self: *Service = @ptrCast(@alignCast(ctx));
+        const request_id = requestIdOf(data) catch return;
+        if (sync_mailbox.Mailbox.isMailboxId(request_id)) {
+            _ = self.mailbox.deliver(request_id, id, data);
+            return;
+        }
+        switch (kind) {
+            .headers => self.downloader.deliver(id, .headers, data),
+            .bodies => self.downloader.deliver(id, .bodies, data),
+            .snap => {},
+        }
+    }
+
+    fn serveSnap(ctx: *anyopaque, code: snap_messages.MessageCode, data: []const u8) anyerror![]u8 {
+        const self: *Service = @ptrCast(@alignCast(ctx));
+        return self.snap_server.handle(self.rt, code, data, &self.backfill_active);
+    }
+
+    fn runtimeHeldForReply(ctx: *anyopaque) bool {
+        const self: *Service = @ptrCast(@alignCast(ctx));
+        return self.backfill_active.load(.seq_cst);
     }
 
     fn isConnected(self: *Service, pubkey: [64]u8) bool {
@@ -162,6 +286,7 @@ pub const Service = struct {
     pub fn dial(self: *Service, node: enode.Enode) !void {
         if (std.mem.eql(u8, &node.pubkey, &self.config.node_key.public_key)) return error.DialSelf;
         if (self.isConnected(node.pubkey)) return;
+        if (self.isBanned(node.pubkey)) return error.PeerBanned;
         if (self.peerCount() >= self.config.max_peers) return error.TooManyPeers;
         const address = std.net.Address.initIp4(node.ip, node.tcp_port);
         const conn = try rlpx.Conn.dial(self.allocator, std.crypto.random, address, self.localKey(), node.pubkey);
@@ -180,14 +305,13 @@ pub const Service = struct {
         errdefer if (!conn_transferred) owned_conn.close();
 
         try rlpx.setTimeouts(owned_conn.stream, 5000);
-        const peer = try peer_mod.Peer.handshake(
-            self.allocator,
-            self.rt,
-            self.host(),
-            owned_conn,
-            self.config.node_key.public_key,
-            self.listenPort(),
-        );
+        if (self.isBanned(owned_conn.remote_public_key)) return error.PeerBanned;
+        const peer = try peer_mod.Peer.handshake(self.allocator, self.rt, self.host(), owned_conn, .{
+            .local_public_key = self.config.node_key.public_key,
+            .listen_port = self.listenPort(),
+            .id = @atomicRmw(u64, &self.next_peer_id, .Add, 1, .seq_cst),
+            .snap = self.config.snap,
+        });
         conn_transferred = true;
         var registered = false;
         errdefer if (!registered) peer.destroy();
@@ -213,7 +337,9 @@ pub const Service = struct {
         }
         try self.peers.append(self.allocator, peer);
         registered = true;
+        self.downloader.addPeer(peer.id, peer.remote_status.best_hash);
         peer.start() catch |err| {
+            self.downloader.removePeer(peer.id);
             _ = self.peers.pop();
             peer.destroy();
             return err;
@@ -267,20 +393,30 @@ pub const Service = struct {
         }
     }
 
+    /// Dead peers leave the list under the lock and are joined outside it,
+    /// so a reader blocked on its way out never stalls senders.
     fn reapDeadPeers(self: *Service) void {
-        self.peers_mutex.lock();
-        defer self.peers_mutex.unlock();
-        var index: usize = 0;
-        while (index < self.peers.items.len) {
-            const peer = self.peers.items[index];
-            if (peer.isAlive()) {
-                index += 1;
-                continue;
+        var dead: [16]*peer_mod.Peer = undefined;
+        var dead_count: usize = 0;
+        {
+            self.peers_mutex.lock();
+            defer self.peers_mutex.unlock();
+            var index: usize = 0;
+            while (index < self.peers.items.len and dead_count < dead.len) {
+                const peer = self.peers.items[index];
+                if (peer.isAlive()) {
+                    index += 1;
+                    continue;
+                }
+                dead[dead_count] = self.peers.swapRemove(index);
+                dead_count += 1;
             }
-            _ = self.peers.swapRemove(index);
+            self.rt.p2p_peer_count.store(@intCast(self.peers.items.len), .seq_cst);
+        }
+        for (dead[0..dead_count]) |peer| {
+            self.downloader.removePeer(peer.id);
             peer.destroy();
         }
-        self.rt.p2p_peer_count.store(@intCast(self.peers.items.len), .seq_cst);
     }
 
     fn announceOnce(self: *Service) !void {
@@ -335,6 +471,12 @@ pub const Service = struct {
     }
 };
 
+/// First element of every eth/66+ and snap reply.
+fn requestIdOf(data: []const u8) !u64 {
+    var iter = try eth68_rlp.openMessage(data);
+    return eth68_rlp.decodeUint(u64, data, try iter.need());
+}
+
 fn enodeEndpoint(node: enode.Enode) discv4.Endpoint {
     return .{ .ip = .{ .v4 = node.ip }, .udp_port = node.udp_port, .tcp_port = node.tcp_port };
 }
@@ -347,6 +489,8 @@ fn advertisedIp(listen_ip: [4]u8) [4]u8 {
 /// path so pool validation is identical to RPC submissions.
 fn submitRawTransaction(ctx: *anyopaque, raw: []const u8) void {
     const self: *Service = @ptrCast(@alignCast(ctx));
+    // The RPC path takes the runtime lock; skip gossip while backfill holds it.
+    if (self.backfill_active.load(.seq_cst)) return;
     const body = std.fmt.allocPrint(
         self.allocator,
         "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"eth_sendRawTransaction\",\"params\":[\"0x{x}\"]}}",
@@ -360,40 +504,16 @@ fn submitRawTransaction(ctx: *anyopaque, raw: []const u8) void {
     defer self.allocator.free(response);
 }
 
-/// Parses a comma-separated `--bootnodes` list into caller-owned enodes.
-pub fn parseBootnodes(allocator: std.mem.Allocator, text: []const u8) ![]enode.Enode {
-    var list = std.ArrayListUnmanaged(enode.Enode).empty;
-    errdefer list.deinit(allocator);
-    var it = std.mem.tokenizeScalar(u8, text, ',');
-    while (it.next()) |item| {
-        try list.append(allocator, try enode.Enode.parse(std.mem.trim(u8, item, " \t")));
-    }
-    return list.toOwnedSlice(allocator);
-}
-
-/// Loads `<datadir>/nodekey` (64 hex chars), creating it on first start.
-/// Without a datadir the identity is ephemeral.
-pub fn loadOrCreateNodeKey(allocator: std.mem.Allocator, datadir: ?[]const u8) !enode.NodeKey {
-    const dir_path = datadir orelse return enode.NodeKey.generate(std.crypto.random);
-    var dir = try std.fs.cwd().makeOpenPath(dir_path, .{});
-    defer dir.close();
-    if (dir.readFileAlloc(allocator, nodekey_file_name, 256)) |text| {
-        defer allocator.free(text);
-        return enode.NodeKey.fromPrivateKey(try enode.parseNodeKeyHex(text));
-    } else |err| switch (err) {
-        error.FileNotFound => {},
-        else => return err,
-    }
-    const key = try enode.NodeKey.generate(std.crypto.random);
-    const hex = enode.formatNodeKeyHex(key.private_key);
-    const file = try dir.createFile(nodekey_file_name, .{ .truncate = true, .mode = 0o600 });
-    defer file.close();
-    try file.writeAll(&hex);
-    try file.sync();
-    return key;
-}
+pub const parseBootnodes = node_identity.parseBootnodes;
+pub const loadOrCreateNodeKey = node_identity.loadOrCreateNodeKey;
+pub const nodekey_file_name = node_identity.nodekey_file_name;
 
 test {
     _ = @import("announce.zig");
     _ = @import("service_test.zig");
+    _ = @import("sync_loopback_test.zig");
+    _ = @import("snap_loopback_test.zig");
+    _ = @import("snap_sync.zig");
+    _ = @import("snap_progress.zig");
+    _ = @import("snap_tasks.zig");
 }

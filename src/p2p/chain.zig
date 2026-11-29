@@ -161,20 +161,63 @@ pub fn assembleBlock(allocator: std.mem.Allocator, header: []const u8, body: []c
     return out.toOwnedSlice(allocator);
 }
 
-/// Executes and imports one downloaded block, advancing the canonical head
-/// only when the imported block is strictly higher than the local head.
-pub fn importBlock(allocator: std.mem.Allocator, rt: *runtime_mod.NodeRuntime, block_rlp: []const u8) !u64 {
+pub const ImportOutcome = enum {
+    /// The block extended the canonical head.
+    extended,
+    /// A fork block at or below the local head height: stored, not canonical.
+    side,
+    /// A fork block that passed the local head: the fork is now canonical.
+    reorged,
+};
+
+/// Executes and imports one downloaded block through the Engine import path
+/// (full execution + validation). The block becomes the canonical head as soon
+/// as its number exceeds the local head, which reorgs the chain when the block
+/// is on a fork; the new head is then persisted.
+pub fn importSyncedBlock(
+    allocator: std.mem.Allocator,
+    rt: *runtime_mod.NodeRuntime,
+    block_rlp: []const u8,
+) !ImportOutcome {
     var decoded = try chain_import.decodeNextBlock(allocator, block_rlp);
     defer decoded.deinit(allocator);
+    const old_head = rt.head_block_number;
+    const old_head_hash = rt.blockchain.getCanonicalHash(old_head) orelse return error.MissingHeadBlock;
     const imported = try rt.importEnginePayloadBlock(decoded.block, decoded.owned_body.requests_hash);
     if (imported.status != .valid) return error.InvalidPeerBlock;
-    if (decoded.block.header.number > rt.head_block_number) {
-        const head = try rt.setEngineCanonicalHead(decoded.block.hash);
-        if (head.status != .valid) return error.InvalidPeerBlock;
-        try rt.persistToDisk();
-        std.debug.assert(rt.head_block_number == decoded.block.header.number);
-    }
-    return rt.head_block_number;
+    if (decoded.block.header.number <= old_head) return .side;
+    const head = try rt.setEngineCanonicalHead(decoded.block.hash);
+    if (head.status != .valid) return error.InvalidPeerBlock;
+    try rt.persistToDisk();
+    std.debug.assert(rt.head_block_number == decoded.block.header.number);
+    const extends = std.mem.eql(u8, &decoded.block.header.parent_hash, &old_head_hash);
+    return if (extends) .extended else .reorged;
+}
+
+/// True when the raw body `[txs, uncles, withdrawals?]` is the body committed
+/// to by the raw header (transactions root, ommers hash, withdrawals root).
+pub fn bodyMatchesHeader(allocator: std.mem.Allocator, header_raw: []const u8, body: []const u8) !bool {
+    const block_rlp = assembleBlock(allocator, header_raw, body) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => return false,
+    };
+    defer allocator.free(block_rlp);
+    var decoded = chain_import.decodeNextBlock(allocator, block_rlp) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => return false,
+    };
+    defer decoded.deinit(allocator);
+    const header = &decoded.block.header;
+    const tx_root = try block_builder.computeRawTransactionsRoot(allocator, decoded.block.body.transactions);
+    if (!std.mem.eql(u8, &tx_root, &header.transactions_root)) return false;
+    const parts = eth68.splitBody(body) catch return false;
+    var ommers_hash: [32]u8 = undefined;
+    std.crypto.hash.sha3.Keccak256.hash(parts.uncles, &ommers_hash, .{});
+    if (!std.mem.eql(u8, &ommers_hash, &header.ommers_hash)) return false;
+    const want_root = header.withdrawals_root orelse return parts.withdrawals == null;
+    const withdrawals = decoded.block.body.withdrawals orelse return false;
+    const got_root = try block_builder.computeWithdrawalsRoot(allocator, withdrawals);
+    return std.mem.eql(u8, &got_root, &want_root);
 }
 
 /// Block number (header field 8) of a raw header RLP list.

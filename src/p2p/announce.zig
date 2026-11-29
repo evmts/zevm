@@ -43,12 +43,12 @@ pub const Snapshot = struct {
 
     /// Announces a new head and any pool transactions `peer` has not seen.
     pub fn sendTo(self: *const Snapshot, allocator: std.mem.Allocator, peer: *peer_mod.Peer) !void {
-        if (self.head_number > peer.announced_head) {
+        if (!std.mem.eql(u8, &self.head_hash, &peer.announced_head)) {
             const entries = [_]eth68.BlockHashNumber{.{ .hash = self.head_hash, .number = self.head_number }};
             const bytes = try (eth68.NewBlockHashes{ .entries = &entries }).encode(allocator);
             defer allocator.free(bytes);
             try peer.sendEth(.new_block_hashes, bytes);
-            peer.announced_head = self.head_number;
+            peer.announced_head = self.head_hash;
         }
         var types = std.ArrayListUnmanaged(u8).empty;
         defer types.deinit(allocator);

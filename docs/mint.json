@@ -36,6 +36,7 @@
         "concepts/light-mode",
         "concepts/state-fork-and-snapshots",
         "concepts/method-support-by-mode",
+        "concepts/p2p-sync",
         "concepts/architecture-and-upstream-ownership"
       ]
     },
