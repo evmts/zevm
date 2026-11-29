@@ -66,7 +66,11 @@ try {
   const blockFilter = rpc('eth_newBlockFilter').result;
   assert.match(blockFilter, /^0x[0-9a-f]+$/i);
   assert.equal(rpc('eth_uninstallFilter', [blockFilter]).result, true);
-  assert.equal(rpc('debug_traceTransaction', ['0x' + '00'.repeat(32)]).error.code, -32601);
+  const txTrace = rpc('debug_traceTransaction', [logged]).result;
+  assert.equal(txTrace.failed, false);
+  assert.ok(Array.isArray(txTrace.structLogs) && txTrace.structLogs.length > 0);
+  assert.equal(rpc('debug_traceTransaction', ['0x' + '00'.repeat(32)]).error.code, -32000);
+  assert.equal(rpc('debug_traceUnsupported', []).error.code, -32601);
   rpc('anvil_setCode', [address, '0x5b600056']);
   const exhausted = rpc('eth_call', [{to:address,gas:'0x5300'}, 'latest']);
   assert.deepEqual(exhausted.error, {code:-32000,message:'out of gas'});
