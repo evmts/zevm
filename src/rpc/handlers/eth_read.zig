@@ -4,6 +4,7 @@ const jsonrpc = @import("jsonrpc");
 const primitives = @import("primitives");
 const state_manager = @import("state-manager");
 const runtime = @import("../../node/runtime.zig");
+const history_index = @import("../../node/history_index.zig");
 const block_builder = @import("../../block_builder.zig");
 const blob_fee = @import("../../blob_fee.zig");
 const mpt_proof = @import("../../mpt_proof.zig");
@@ -87,8 +88,7 @@ pub fn handleEthGetBalance(
     params: jsonrpc.eth.GetBalance.Params,
 ) !jsonrpc.eth.GetBalance.Result {
     const selected = resolveStateReadBlockNumber(rt, params.block) catch |err| return stateSelectorError(err);
-    const read_state = try rt.readStateAtBlock(selected);
-    const balance = try read_state.getBalance(.{ .bytes = params.address.bytes });
+    const balance = try history_index.balanceAt(rt, selected, .{ .bytes = params.address.bytes });
     return .{ .value = try quantityHexU256(allocator, balance) };
 }
 
@@ -98,8 +98,8 @@ pub fn handleEthGetCode(
     params: jsonrpc.eth.GetCode.Params,
 ) !jsonrpc.eth.GetCode.Result {
     const selected = resolveStateReadBlockNumber(rt, params.block) catch |err| return stateSelectorError(err);
-    const read_state = try rt.readStateAtBlock(selected);
-    const code = try read_state.getCode(.{ .bytes = params.address.bytes });
+    const code = try history_index.codeAt(allocator, rt, selected, .{ .bytes = params.address.bytes });
+    defer allocator.free(code);
     return .{ .value = try dataHexBytes(allocator, code) };
 }
 
@@ -110,8 +110,7 @@ pub fn handleEthGetStorageAt(
 ) !jsonrpc.eth.GetStorageAt.Result {
     const selected = resolveStateReadBlockNumber(rt, params.block) catch |err| return stateSelectorError(err);
     const slot = parseStorageSlotToU256(params.storage_slot) catch return error.InvalidParams;
-    const read_state = try rt.readStateAtBlock(selected);
-    const value = try read_state.getStorage(.{ .bytes = params.address.bytes }, slot);
+    const value = try history_index.storageAt(rt, selected, .{ .bytes = params.address.bytes }, slot);
     return .{ .value = try dataHexU256(allocator, value) };
 }
 
@@ -121,9 +120,8 @@ pub fn handleEthGetTransactionCount(
     params: jsonrpc.eth.GetTransactionCount.Params,
 ) !jsonrpc.eth.GetTransactionCount.Result {
     const selected = resolveStateReadBlockNumber(rt, params.block) catch |err| return stateSelectorError(err);
-    const read_state = try rt.readStateAtBlock(selected);
     const address = primitives.Address{ .bytes = params.address.bytes };
-    const nonce = try read_state.getNonce(address);
+    const nonce = try history_index.nonceAt(rt, selected, address);
     // For the "pending" tag, eth_getTransactionCount must return the next usable
     // nonce, accounting for transactions already accepted into the mempool but not
     // yet mined (Geth/Anvil semantics). Under manual/interval mining the pool

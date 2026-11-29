@@ -144,3 +144,13 @@ test "--fork-follow counts as a trusted-only flag and part of the fork unit" {
 test "usage documents --fork-follow" {
     try std.testing.expect(std.mem.indexOf(u8, cli.usage, "--fork-follow") != null);
 }
+
+test "parse --history-retention accepts a block count or all" {
+    const windowed = try cli.parse(&[_][]const u8{ "--datadir", "data", "--history-retention", "128" });
+    try std.testing.expectEqual(@as(?u64, 128), windowed.history_retention);
+    try std.testing.expect(windowed.hasTrustedOnly());
+    const archive = try cli.parse(&[_][]const u8{ "--history-retention", "all" });
+    try std.testing.expectEqual(@as(?u64, std.math.maxInt(u64)), archive.history_retention);
+    try std.testing.expectError(error.InvalidFlagValue, cli.parse(&[_][]const u8{ "--history-retention", "many" }));
+    try std.testing.expect(std.mem.indexOf(u8, cli.usage, "--history-retention") != null);
+}

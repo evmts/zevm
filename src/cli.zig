@@ -56,6 +56,7 @@ pub const usage =
     \\  --execution-apis                   Loopback execution-apis compatibility profile
     \\  --execution-fixture-rpc-dir <dir>  Serve recorded .io fixtures (opt-in)
     \\  --datadir <path>                   Persist state and chain (crash-safe WAL); reload on restart
+    \\  --history-retention <blocks|all>   Blocks of historical state kept in --datadir (default 10064)
     \\  --network <mainnet|sepolia|hoodi>  Public-network preset: chain id, verified genesis, forks,
     \\                                     bootnodes; mining defaults to manual. Conflicts with
     \\                                     --genesis, --fork-url and a different --chain-id
@@ -116,6 +117,8 @@ pub const Options = struct {
     execution_apis: bool = false,
     execution_fixture_rpc_dir: ?[]const u8 = null,
     datadir: ?[]const u8 = null,
+    /// `--history-retention`: `maxInt(u64)` encodes `all`.
+    history_retention: ?u64 = null,
     p2p_port: ?u16 = null,
     bootnodes: ?[]const u8 = null,
     max_peers: ?u32 = null,
@@ -146,7 +149,7 @@ pub const Options = struct {
             self.genesis_alloc_path != null or
             self.chain_rlp_path != null or
             self.execution_apis or self.execution_fixture_rpc_dir != null or
-            self.datadir != null or self.hasP2p();
+            self.datadir != null or self.history_retention != null or self.hasP2p();
     }
 
     pub fn hasP2p(self: Options) bool {
@@ -331,6 +334,10 @@ fn parseFullNodeFlag(options: *Options, args: []const []const u8, index: *usize)
     const arg = args[index.*];
     if (std.mem.eql(u8, arg, "--datadir")) {
         options.datadir = try nonEmptyValue(try nextValue(args, index));
+    } else if (std.mem.eql(u8, arg, "--history-retention")) {
+        const value = try nextValue(args, index);
+        const all = std.mem.eql(u8, value, "all");
+        options.history_retention = if (all) std.math.maxInt(u64) else try parseIntValue(u64, value);
     } else if (std.mem.eql(u8, arg, "--p2p-port")) {
         options.p2p_port = try parseIntValue(u16, try nextValue(args, index));
     } else if (std.mem.eql(u8, arg, "--bootnodes")) {

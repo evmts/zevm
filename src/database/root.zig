@@ -10,6 +10,12 @@ pub const disk_codec = @import("disk_codec.zig");
 pub const disk_meta = @import("disk_meta.zig");
 pub const disk_state_store = @import("disk_state_store.zig");
 pub const disk_store = @import("disk_store.zig");
+pub const block_record = @import("block_record.zig");
+pub const dirty_tracker = @import("dirty_tracker.zig");
+pub const disk_legacy = @import("disk_legacy.zig");
+pub const history_store = @import("history_store.zig");
+pub const keys = @import("keys.zig");
+pub const kv = @import("kv/db.zig");
 pub const DiskStateStore = disk_state_store.DiskStateStore;
 pub const DiskStore = disk_store.DiskStore;
 
@@ -23,4 +29,11 @@ test {
     _ = @import("disk_meta.zig");
     _ = @import("disk_state_store.zig");
     _ = @import("disk_store.zig");
+    _ = @import("block_record.zig");
+    _ = @import("dirty_tracker.zig");
+    _ = @import("disk_legacy.zig");
+    _ = @import("history_store.zig");
+    _ = @import("history_store_test.zig");
+    _ = @import("keys.zig");
+    _ = @import("kv/db.zig");
 }

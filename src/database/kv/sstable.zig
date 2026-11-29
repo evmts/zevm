@@ -15,6 +15,7 @@ const std = @import("std");
 const block = @import("block.zig");
 const block_cache = @import("block_cache.zig");
 const memtable = @import("memtable.zig");
+const durable = @import("durable.zig");
 
 pub const magic = [8]u8{ 'Z', 'E', 'V', 'M', 'S', 'S', 'T', '1' };
 pub const footer_len: usize = 32;
@@ -88,7 +89,7 @@ pub const TableWriter = struct {
     }
 
     /// Writes the remaining blocks and the footer, then fsyncs the file.
-    pub fn finish(self: *TableWriter) !void {
+    pub fn finish(self: *TableWriter, full_sync: bool) !void {
         try self.flushData();
         try self.flushIndex();
         const top_handle = try self.writeBlock(self.top.items);
@@ -100,7 +101,7 @@ pub const TableWriter = struct {
         std.mem.writeInt(u32, footer[28..32], crc(footer[0..28]), .little);
         try self.file.pwriteAll(&footer, self.offset);
         self.offset += footer_len;
-        try self.file.sync();
+        try durable.syncFile(self.file, full_sync);
     }
 };
 
@@ -262,7 +263,7 @@ fn writeTestTable(allocator: std.mem.Allocator, dir: std.fs.Dir, id: u64, count:
         const text = try std.fmt.bufPrint(&value, "value-{d}", .{i});
         try writer.add(&key, if (i % 7 == 3) null else text);
     }
-    try writer.finish();
+    try writer.finish(false);
 }
 
 test "table seeks across multi-level indexes and reports tombstones" {

@@ -1,82 +1,94 @@
-//! Crash-safe `--datadir` store: append-only WALs plus a compacted snapshot.
+//! Crash-safe, disk-native `--datadir` store.
 //!
-//! Layout inside `<datadir>/`:
+//! Everything lives in one ordered KV store under `<datadir>/kv/` (see
+//! `kv/db.zig` for the file layout and `keys.zig` for the key schema): world
+//! state, canonical blocks with receipts, per-block reverse changesets with
+//! their history index, and the head metadata.
 //!
-//! ```text
-//! state.wal      account / storage / code records, batches end in commit{seq}
-//! chain.wal      canonical block (+receipts) and truncate records, same batching
-//! snapshot.bin   compacted full image: snapshot_header{seq}, records, commit{seq}
-//! meta.json      chain identity + committed seq + head metadata (temp + rename)
-//! ```
+//! `commit` gathers the staged state writes, staged chain changes, the history
+//! entries derived from them and the new head metadata into one KV batch. The
+//! batch is appended to the KV write-ahead log and fsynced as a unit, so after
+//! a crash the datadir holds either all of a commit or none of it. Nothing but
+//! the staged batch and a bounded block cache is kept in memory.
 //!
-//! A commit appends one batch to each WAL, fsyncs both, then atomically
-//! replaces `meta.json`. `meta.json` is written last, so its `seq` names the
-//! newest batch present in both WALs. Recovery replays batches with
-//! `snapshot_seq < seq <= meta.seq` and truncates anything after: a torn or
-//! never-acknowledged batch from a power loss is discarded, never replayed.
+//! A version-1 datadir (`state.wal`, `chain.wal`, `snapshot.bin`,
+//! `meta.json`) is migrated into the KV store the first time it is opened.
 const std = @import("std");
-const wal = @import("wal.zig");
-const disk_codec = @import("disk_codec.zig");
+const block_record = @import("block_record.zig");
+const dirty_tracker = @import("dirty_tracker.zig");
+const disk_legacy = @import("disk_legacy.zig");
 const disk_meta = @import("disk_meta.zig");
 const disk_state_store = @import("disk_state_store.zig");
+const history_store = @import("history_store.zig");
+const keys = @import("keys.zig");
+const kv = @import("kv/db.zig");
+const durable = @import("kv/durable.zig");
+const write_batch = @import("kv/write_batch.zig");
 
 pub const Meta = disk_meta.Meta;
 pub const DiskStateStore = disk_state_store.DiskStateStore;
+pub const StoredBlock = block_record.StoredBlock;
 
-pub const state_wal_name = "state.wal";
-pub const chain_wal_name = "chain.wal";
-pub const snapshot_name = "snapshot.bin";
-pub const snapshot_tmp_name = "snapshot.bin.tmp";
-const max_file_bytes: usize = @min(std.math.maxInt(usize), 4 * 1024 * 1024 * 1024);
+pub const kv_dir_name = "kv";
+/// Default history window: reads older than this fall back to block replay.
+pub const default_history_retention: u64 = 10_064;
+/// Entries per KV batch while migrating a version-1 datadir.
+const migrate_batch_entries: usize = 4096;
 
-/// One canonical block as persisted: full block RLP plus encoded receipts.
-pub const StoredBlock = struct {
-    number: u64,
-    hash: [32]u8,
-    requests_hash: ?[32]u8,
-    rlp: []u8,
-    receipts: []u8,
-
-    pub fn deinit(self: *StoredBlock, allocator: std.mem.Allocator) void {
-        allocator.free(self.rlp);
-        allocator.free(self.receipts);
-    }
+pub const Options = struct {
+    /// Blocks of reverse changesets kept behind the head. Null keeps all of
+    /// them; zero records none.
+    history_retention: ?u64 = default_history_retention,
+    kv: kv.Options = .{},
 };
 
 pub const DiskStore = struct {
     allocator: std.mem.Allocator,
     dir: std.fs.Dir,
+    /// Heap-allocated so `state` can keep a stable pointer to it.
+    db: *kv.Db,
     state: DiskStateStore,
-    /// `blocks.items[i]` is canonical block number `i + 1` (genesis is implied).
-    blocks: std.ArrayListUnmanaged(StoredBlock) = .empty,
+    options: Options,
     meta: ?Meta = null,
-    snapshot_seq: u64 = 0,
-    state_wal: std.fs.File,
-    chain_wal: std.fs.File,
-    pending_chain: std.ArrayListUnmanaged(u8) = .empty,
+    /// Canonical head number as committed on disk.
+    committed_head: u64 = 0,
+    /// Lowest head the staged batch cuts the chain back to, if any.
+    truncate_to: ?u64 = null,
+    /// Staged blocks; `staged.items[i]` is block `stagedBase() + 1 + i`.
+    staged: std.ArrayListUnmanaged(StoredBlock) = .empty,
+    /// Reads at blocks below the floor are not served from history.
+    history_floor: u64 = 0,
+    tracker: dirty_tracker.DirtyTracker,
     recovered_torn_bytes: u64 = 0,
-    /// Set when a commit failed part-way; the in-memory mirror may then be
-    /// ahead of disk, so every later commit is refused.
+    migrated_legacy: bool = false,
+    /// Set when a commit failed part-way; every later commit is refused.
     failed: bool = false,
+    scratch: std.ArrayList(u8) = .{},
+
+    pub fn open(allocator: std.mem.Allocator, path: []const u8) !DiskStore {
+        return openWithOptions(allocator, path, .{});
+    }
 
     /// Opens (creating if needed) `path` and recovers the last committed state.
-    pub fn open(allocator: std.mem.Allocator, path: []const u8) !DiskStore {
+    pub fn openWithOptions(allocator: std.mem.Allocator, path: []const u8, options: Options) !DiskStore {
         try std.fs.cwd().makePath(path);
-        // syncDir fsyncs this descriptor. Without `iterate`, Linux opens the
-        // directory with O_PATH, and fsync on an O_PATH descriptor is EBADF.
         var dir = try std.fs.cwd().openDir(path, .{ .iterate = true });
         errdefer dir.close();
-        const state_file = try dir.createFile(state_wal_name, .{ .read = true, .truncate = false });
-        errdefer state_file.close();
-        const chain_file = try dir.createFile(chain_wal_name, .{ .read = true, .truncate = false });
-        errdefer chain_file.close();
-        try syncDir(dir);
+        const kv_path = try std.fs.path.join(allocator, &.{ path, kv_dir_name });
+        defer allocator.free(kv_path);
+        const db = try allocator.create(kv.Db);
+        errdefer allocator.destroy(db);
+        db.* = try kv.Db.open(allocator, kv_path, options.kv);
+        errdefer db.deinit();
+        try durable.syncDir(dir);
         var store = DiskStore{
             .allocator = allocator,
             .dir = dir,
-            .state = DiskStateStore.init(allocator),
-            .state_wal = state_file,
-            .chain_wal = chain_file,
+            .db = db,
+            .state = DiskStateStore.init(allocator, db),
+            .options = options,
+            .tracker = dirty_tracker.DirtyTracker.init(allocator),
+            .recovered_torn_bytes = db.recovered_torn_bytes,
         };
         errdefer store.releaseMemory();
         try store.recover();
@@ -85,29 +97,145 @@ pub const DiskStore = struct {
 
     pub fn deinit(self: *DiskStore) void {
         self.releaseMemory();
-        self.state_wal.close();
-        self.chain_wal.close();
+        self.db.deinit();
+        self.allocator.destroy(self.db);
         self.dir.close();
     }
 
     fn releaseMemory(self: *DiskStore) void {
-        for (self.blocks.items) |*block| block.deinit(self.allocator);
-        self.blocks.deinit(self.allocator);
-        self.pending_chain.deinit(self.allocator);
+        self.dropStaged();
+        self.staged.deinit(self.allocator);
         self.state.deinit();
+        self.tracker.deinit();
+        self.scratch.deinit(self.allocator);
+    }
+
+    fn dropStaged(self: *DiskStore) void {
+        for (self.staged.items) |*block| block.deinit(self.allocator);
+        self.staged.clearRetainingCapacity();
+        self.truncate_to = null;
+    }
+
+    fn recover(self: *DiskStore) !void {
+        if (!try self.db.contains(keys.meta)) {
+            if (try disk_legacy.load(self.allocator, self.dir)) |loaded| {
+                var legacy = loaded;
+                defer legacy.deinit();
+                try self.importLegacy(&legacy);
+                self.migrated_legacy = true;
+            }
+        }
+        if (disk_legacy.present(self.dir) and try self.db.contains(keys.meta)) try disk_legacy.remove(self.dir);
+        if (!try self.db.get(keys.meta, &self.scratch)) return;
+        const meta = try disk_meta.decode(self.allocator, self.scratch.items);
+        self.meta = meta;
+        self.committed_head = meta.head_number;
+        if (try self.db.get(keys.history_floor, &self.scratch)) {
+            if (self.scratch.items.len != 8) return error.CorruptDataDir;
+            self.history_floor = std.mem.readInt(u64, self.scratch.items[0..8], .little);
+        }
+        if (self.committed_head > 0 and (try self.blockHashAt(self.committed_head)) == null) {
+            return error.CorruptDataDir;
+        }
+    }
+
+    /// Copies a version-1 datadir into the KV store. The meta key is written
+    /// last, so a crash mid-way leaves no meta and the import simply reruns.
+    fn importLegacy(self: *DiskStore, legacy: *disk_legacy.Legacy) !void {
+        const allocator = self.allocator;
+        var batch = write_batch.WriteBatch{};
+        defer batch.deinit(allocator);
+        var code_it = legacy.codes.iterator();
+        while (code_it.next()) |entry| {
+            try batch.put(allocator, &keys.code(entry.key_ptr.*), entry.value_ptr.*);
+            try self.flushMigration(&batch, false);
+        }
+        var acct_it = legacy.accounts.iterator();
+        while (acct_it.next()) |entry| {
+            const record = disk_state_store.encodeAccount(entry.value_ptr.*);
+            try batch.put(allocator, &keys.account(entry.key_ptr.*), &record);
+            try self.flushMigration(&batch, false);
+        }
+        var slot_it = legacy.storage.iterator();
+        while (slot_it.next()) |entry| {
+            const key = keys.storage(entry.key_ptr.address, entry.key_ptr.slot);
+            try batch.put(allocator, &key, &disk_state_store.encodeSlotValue(entry.value_ptr.*));
+            try self.flushMigration(&batch, false);
+        }
+        for (legacy.blocks.items) |block| {
+            self.scratch.clearRetainingCapacity();
+            try block_record.encode(
+                allocator,
+                &self.scratch,
+                block.number,
+                block.hash,
+                block.requests_hash,
+                block.rlp,
+                block.receipts,
+            );
+            try batch.put(allocator, &keys.numbered(keys.block_prefix, block.number), self.scratch.items);
+            try batch.put(allocator, &keys.numbered(keys.block_hash_prefix, block.number), &block.hash);
+            try self.flushMigration(&batch, true);
+        }
+        // No changesets exist for the migrated chain: history starts at its head.
+        var floor: [8]u8 = undefined;
+        std.mem.writeInt(u64, &floor, legacy.meta.head_number, .little);
+        try batch.put(allocator, keys.history_floor, &floor);
+        const meta_bytes = try disk_meta.encode(allocator, legacy.meta);
+        defer allocator.free(meta_bytes);
+        try batch.put(allocator, keys.meta, meta_bytes);
+        try self.db.write(&batch);
+    }
+
+    fn flushMigration(self: *DiskStore, batch: *write_batch.WriteBatch, force: bool) !void {
+        if (!force and batch.count < migrate_batch_entries) return;
+        try self.db.write(batch);
+        batch.clear();
     }
 
     pub fn hasData(self: *const DiskStore) bool {
         return self.meta != null;
     }
 
-    pub fn headNumber(self: *const DiskStore) u64 {
-        return self.blocks.items.len;
+    fn stagedBase(self: *const DiskStore) u64 {
+        return @min(self.committed_head, self.truncate_to orelse self.committed_head);
     }
 
-    pub fn blockAt(self: *const DiskStore, number: u64) ?*const StoredBlock {
-        if (number == 0 or number > self.blocks.items.len) return null;
-        return &self.blocks.items[@intCast(number - 1)];
+    /// Head number including staged blocks and truncation.
+    pub fn headNumber(self: *const DiskStore) u64 {
+        return self.stagedBase() + self.staged.items.len;
+    }
+
+    pub fn blockHashAt(self: *DiskStore, number: u64) !?[32]u8 {
+        if (number == 0 or number > self.headNumber()) return null;
+        const base = self.stagedBase();
+        if (number > base) return self.staged.items[@intCast(number - base - 1)].hash;
+        const key = keys.numbered(keys.block_hash_prefix, number);
+        if (!try self.db.get(&key, &self.scratch)) return error.CorruptDataDir;
+        if (self.scratch.items.len != 32) return error.CorruptDataDir;
+        return self.scratch.items[0..32].*;
+    }
+
+    /// Returns an owned copy of canonical block `number`, or null when absent.
+    pub fn readBlock(self: *DiskStore, allocator: std.mem.Allocator, number: u64) !?StoredBlock {
+        if (number == 0 or number > self.headNumber()) return null;
+        const base = self.stagedBase();
+        if (number > base) {
+            const block = &self.staged.items[@intCast(number - base - 1)];
+            const rlp = try allocator.dupe(u8, block.rlp);
+            errdefer allocator.free(rlp);
+            return .{
+                .number = block.number,
+                .hash = block.hash,
+                .requests_hash = block.requests_hash,
+                .rlp = rlp,
+                .receipts = try allocator.dupe(u8, block.receipts),
+            };
+        }
+        if (!try self.db.get(&keys.numbered(keys.block_prefix, number), &self.scratch)) return error.CorruptDataDir;
+        const block = try block_record.decode(allocator, self.scratch.items);
+        std.debug.assert(block.number == number);
+        return block;
     }
 
     // ---- staging (not durable until `commit`) ----
@@ -122,7 +250,7 @@ pub const DiskStore = struct {
         receipts: []const u8,
     ) !void {
         if (self.failed) return error.DiskStoreFailed;
-        if (number != self.blocks.items.len + 1) return error.NonContiguousBlock;
+        if (number != self.headNumber() + 1) return error.NonContiguousBlock;
         var stored = StoredBlock{
             .number = number,
             .hash = hash,
@@ -133,252 +261,140 @@ pub const DiskStore = struct {
         errdefer self.allocator.free(stored.rlp);
         stored.receipts = try self.allocator.dupe(u8, receipts);
         errdefer self.allocator.free(stored.receipts);
-        try self.blocks.ensureUnusedCapacity(self.allocator, 1);
-        try encodeBlockRecord(self.allocator, &self.pending_chain, &stored);
-        self.blocks.appendAssumeCapacity(stored);
+        try self.staged.append(self.allocator, stored);
     }
 
     /// Stages removal of every stored block above `keep_through` (a reorg).
     pub fn truncateChain(self: *DiskStore, keep_through: u64) !void {
         if (self.failed) return error.DiskStoreFailed;
-        if (keep_through >= self.blocks.items.len) return;
-        var payload: [8]u8 = undefined;
-        std.mem.writeInt(u64, &payload, keep_through, .little);
-        try wal.appendRecord(self.allocator, &self.pending_chain, .chain_truncate, &payload);
-        self.dropBlocksAbove(keep_through);
-    }
-
-    fn dropBlocksAbove(self: *DiskStore, keep_through: u64) void {
-        while (self.blocks.items.len > keep_through) {
-            var block = self.blocks.pop() orelse break;
-            block.deinit(self.allocator);
+        if (keep_through >= self.headNumber()) return;
+        const base = self.stagedBase();
+        if (keep_through >= base) {
+            while (self.staged.items.len > keep_through - base) {
+                var block = self.staged.pop() orelse break;
+                block.deinit(self.allocator);
+            }
+            return;
         }
+        for (self.staged.items) |*block| block.deinit(self.allocator);
+        self.staged.clearRetainingCapacity();
+        self.truncate_to = keep_through;
     }
 
     pub fn hasPendingChanges(self: *const DiskStore) bool {
-        return self.pending_chain.items.len > 0 or self.state.hasPendingChanges();
+        return self.staged.items.len > 0 or self.truncate_to != null or self.state.hasPendingChanges();
     }
 
     // ---- durability ----
 
-    /// Durably commits staged state + chain records and the new head `meta`.
+    /// Durably commits staged state + chain changes and the new head `meta`.
     pub fn commit(self: *DiskStore, meta: Meta) !void {
         if (self.failed) return error.DiskStoreFailed;
         if (self.meta) |current| {
-            if (!self.hasPendingChanges() and current.eql(meta)) return;
             if (current.chain_id != meta.chain_id) return error.ChainIdMismatch;
         }
-        const seq = (if (self.meta) |m| m.seq else self.snapshot_seq) + 1;
-        var next = meta;
-        next.seq = seq;
+        if (meta.head_number != self.headNumber()) return error.HeadNumberMismatch;
+        const allocator = self.allocator;
+        var batch = write_batch.WriteBatch{};
+        defer batch.deinit(allocator);
+        var changes = disk_state_store.ChangeSet{};
+        defer changes.deinit(allocator);
+        try self.state.collectWrites(&batch, &changes);
+        const chain_staged = self.staged.items.len > 0 or self.truncate_to != null;
+        if (batch.count == 0 and !chain_staged) {
+            if (self.meta) |current| if (current.eql(meta)) return self.state.clearPending();
+        }
 
         self.failed = true;
-        var state_batch = std.ArrayList(u8){};
-        defer state_batch.deinit(self.allocator);
-        try self.state.drainBatch(&state_batch);
-        try appendCommit(self.allocator, &state_batch, seq);
-        try appendCommit(self.allocator, &self.pending_chain, seq);
+        const transition = history_store.Transition{
+            .old_head = self.committed_head,
+            .base = self.stagedBase(),
+            .new_head = meta.head_number,
+        };
+        try self.stageChain(&batch, transition);
+        try self.stageHistory(&batch, &changes, transition);
+        var next = meta;
+        next.seq = (if (self.meta) |m| m.seq else 0) + 1;
+        const meta_bytes = try disk_meta.encode(allocator, next);
+        defer allocator.free(meta_bytes);
+        try batch.put(allocator, keys.meta, meta_bytes);
+        try self.db.write(&batch);
 
-        try appendDurable(self.state_wal, state_batch.items);
-        try appendDurable(self.chain_wal, self.pending_chain.items);
-        try disk_meta.writeAtomic(self.allocator, self.dir, next);
-        try syncDir(self.dir);
-        self.pending_chain.clearRetainingCapacity();
-        self.state.clearJournal();
         self.meta = next;
+        self.committed_head = next.head_number;
+        self.dropStaged();
+        self.state.clearPending();
         self.failed = false;
     }
 
-    /// Writes a fresh snapshot (temp file + fsync + rename) and empties both
-    /// WALs, bounding disk usage to one image of the current state.
+    fn stageChain(self: *DiskStore, batch: *write_batch.WriteBatch, t: history_store.Transition) !void {
+        const allocator = self.allocator;
+        var number = t.base + 1;
+        while (number <= t.old_head) : (number += 1) {
+            try batch.delete(allocator, &keys.numbered(keys.block_prefix, number));
+            try batch.delete(allocator, &keys.numbered(keys.block_hash_prefix, number));
+        }
+        for (self.staged.items) |block| {
+            self.scratch.clearRetainingCapacity();
+            try block_record.encode(
+                allocator,
+                &self.scratch,
+                block.number,
+                block.hash,
+                block.requests_hash,
+                block.rlp,
+                block.receipts,
+            );
+            try batch.put(allocator, &keys.numbered(keys.block_prefix, block.number), self.scratch.items);
+            try batch.put(allocator, &keys.numbered(keys.block_hash_prefix, block.number), &block.hash);
+        }
+    }
+
+    fn stageHistory(
+        self: *DiskStore,
+        batch: *write_batch.WriteBatch,
+        changes: *const disk_state_store.ChangeSet,
+        t: history_store.Transition,
+    ) !void {
+        const retention = self.options.history_retention;
+        var floor = self.history_floor;
+        const disabled = retention != null and retention.? == 0;
+        if (disabled or t.base < self.history_floor) {
+            // History is off, or a reorg reached below the pruned window so
+            // the pre-images at its base are gone: restart history at the head.
+            floor = t.new_head;
+            _ = try history_store.prune(self.allocator, self.db, batch, std.math.maxInt(u64));
+        } else {
+            try history_store.record(self.allocator, self.db, batch, changes, t);
+            if (retention) |window| floor = @max(floor, t.new_head -| window);
+            if (floor > self.history_floor) _ = try history_store.prune(self.allocator, self.db, batch, floor);
+        }
+        if (floor == self.history_floor) return;
+        var bytes: [8]u8 = undefined;
+        std.mem.writeInt(u64, &bytes, floor, .little);
+        try batch.put(self.allocator, keys.history_floor, &bytes);
+        self.history_floor = floor;
+    }
+
+    /// True when reads at `block` can be answered from the history index.
+    pub fn historyCovers(self: *DiskStore, block: u64) !bool {
+        if (block < self.history_floor or block > self.committed_head) return false;
+        // The configured window applies at once, before the next commit prunes.
+        if (self.options.history_retention) |window| {
+            if (block < self.committed_head and block < self.committed_head -| window) return false;
+            if (window == 0 and block < self.committed_head) return false;
+        }
+        return !try history_store.inUnrecordedRange(self.db, block);
+    }
+
+    /// Flushes the memtable and merges all tables into one, bounding disk
+    /// usage to one image of the live data. The KV log is empty afterwards.
     pub fn compact(self: *DiskStore) !void {
         if (self.failed) return error.DiskStoreFailed;
-        const meta = self.meta orelse return;
         if (self.hasPendingChanges()) return error.UncommittedChanges;
-        var image = std.ArrayList(u8){};
-        defer image.deinit(self.allocator);
-        var seq_bytes: [8]u8 = undefined;
-        std.mem.writeInt(u64, &seq_bytes, meta.seq, .little);
-        try wal.appendRecord(self.allocator, &image, .snapshot_header, &seq_bytes);
-        try self.state.writeFull(&image);
-        for (self.blocks.items) |*block| try encodeBlockRecord(self.allocator, &image, block);
-        try appendCommit(self.allocator, &image, meta.seq);
-
-        {
-            const tmp = try self.dir.createFile(snapshot_tmp_name, .{ .truncate = true });
-            defer tmp.close();
-            try tmp.writeAll(image.items);
-            try tmp.sync();
-        }
-        try self.dir.rename(snapshot_tmp_name, snapshot_name);
-        try syncDir(self.dir);
-        self.snapshot_seq = meta.seq;
-        // Old batches all have seq <= snapshot_seq; dropping them is safe even
-        // if we crash before both truncations land.
-        try truncateFile(self.state_wal, 0);
-        try truncateFile(self.chain_wal, 0);
-    }
-
-    // ---- recovery ----
-
-    fn recover(self: *DiskStore) !void {
-        self.meta = try disk_meta.read(self.allocator, self.dir);
-        try self.loadSnapshot();
-        const committed = if (self.meta) |m| m.seq else 0;
-        if (committed < self.snapshot_seq) return error.CorruptDataDir;
-        const state_replay = try self.replayWal(self.state_wal, committed);
-        const chain_replay = try self.replayWal(self.chain_wal, committed);
-        self.recovered_torn_bytes += state_replay.torn_bytes + chain_replay.torn_bytes;
-        if (self.meta) |m| {
-            if (m.head_number != self.blocks.items.len) return error.CorruptDataDir;
-        }
-    }
-
-    fn loadSnapshot(self: *DiskStore) !void {
-        const bytes = self.dir.readFileAlloc(self.allocator, snapshot_name, max_file_bytes) catch |err| switch (err) {
-            error.FileNotFound => return,
-            else => return err,
-        };
-        defer self.allocator.free(bytes);
-        var scanner = wal.Scanner.init(bytes);
-        const header = scanner.next() orelse return error.CorruptSnapshot;
-        if (header.tag != .snapshot_header or header.payload.len != 8) return error.CorruptSnapshot;
-        const seq = std.mem.readInt(u64, header.payload[0..8], .little);
-        while (scanner.next()) |record| {
-            if (record.tag == .commit) {
-                const commit_seq = readSeq(record.payload) catch return error.CorruptSnapshot;
-                if (commit_seq != seq or scanner.torn()) return error.CorruptSnapshot;
-                self.snapshot_seq = seq;
-                return;
-            }
-            try self.applyRecord(record);
-        }
-        return error.CorruptSnapshot;
-    }
-
-    const ReplayOutcome = struct {
-        torn_bytes: u64,
-        last_seq: u64,
-    };
-
-    /// Replays committed batches newer than the snapshot; truncates the file
-    /// after the last batch with `seq <= committed`. Requires every committed
-    /// sequence number in `(snapshot_seq, committed]` to be present before
-    /// truncating so silent WAL loss or mid-file corruption never boots stale state.
-    fn replayWal(self: *DiskStore, file: std.fs.File, committed: u64) !ReplayOutcome {
-        const bytes = try readWholeFile(self.allocator, file);
-        defer self.allocator.free(bytes);
-        var batch = std.ArrayListUnmanaged(wal.Record).empty;
-        defer batch.deinit(self.allocator);
-        var keep_len: usize = 0;
-        var last_seq: u64 = self.snapshot_seq;
-        var scanner = wal.Scanner.init(bytes);
-        while (scanner.next()) |record| {
-            if (record.tag != .commit) {
-                try batch.append(self.allocator, record);
-                continue;
-            }
-            const seq = try readSeq(record.payload);
-            if (seq > committed) break;
-            if (seq > self.snapshot_seq) {
-                if (seq != last_seq + 1) return error.CorruptDataDir;
-                for (batch.items) |item| try self.applyRecord(item);
-                last_seq = seq;
-            }
-            batch.clearRetainingCapacity();
-            keep_len = record.end_offset;
-        }
-        if (committed > self.snapshot_seq and last_seq != committed) {
-            return error.CorruptDataDir;
-        }
-        try truncateFile(file, keep_len);
-        return .{ .torn_bytes = bytes.len - keep_len, .last_seq = last_seq };
-    }
-
-    fn applyRecord(self: *DiskStore, record: wal.Record) !void {
-        switch (record.tag) {
-            .block => {
-                var block = try decodeBlockRecord(self.allocator, record.payload);
-                errdefer block.deinit(self.allocator);
-                if (block.number != self.blocks.items.len + 1) return error.CorruptDataDir;
-                try self.blocks.append(self.allocator, block);
-            },
-            .chain_truncate => {
-                if (record.payload.len != 8) return error.CorruptRecord;
-                self.dropBlocksAbove(std.mem.readInt(u64, record.payload[0..8], .little));
-            },
-            .commit, .snapshot_header => return error.CorruptRecord,
-            else => try self.state.applyRecord(record.tag, record.payload),
-        }
+        try self.db.compactAll();
     }
 };
-
-fn appendCommit(allocator: std.mem.Allocator, out: *std.ArrayList(u8), seq: u64) !void {
-    var payload: [8]u8 = undefined;
-    std.mem.writeInt(u64, &payload, seq, .little);
-    try wal.appendRecord(allocator, out, .commit, &payload);
-}
-
-fn readSeq(payload: []const u8) !u64 {
-    if (payload.len != 8) return error.CorruptRecord;
-    return std.mem.readInt(u64, payload[0..8], .little);
-}
-
-fn encodeBlockRecord(allocator: std.mem.Allocator, out: *std.ArrayList(u8), block: *const StoredBlock) !void {
-    var payload = std.ArrayList(u8){};
-    defer payload.deinit(allocator);
-    const w = disk_codec.Writer{ .allocator = allocator, .out = &payload };
-    try w.int(u64, block.number);
-    try w.bytes(&block.hash);
-    try w.optHash(block.requests_hash);
-    try w.blob(block.rlp);
-    try w.blob(block.receipts);
-    try wal.appendRecord(allocator, out, .block, payload.items);
-}
-
-fn decodeBlockRecord(allocator: std.mem.Allocator, payload: []const u8) !StoredBlock {
-    var r = disk_codec.Reader.init(payload);
-    const number = try r.int(u64);
-    const hash = try r.fixed(32);
-    const requests_hash = try r.optHash();
-    const rlp = try allocator.dupe(u8, try r.blob());
-    errdefer allocator.free(rlp);
-    const receipts = try allocator.dupe(u8, try r.blob());
-    errdefer allocator.free(receipts);
-    if (!r.done()) return error.CorruptRecord;
-    return .{ .number = number, .hash = hash, .requests_hash = requests_hash, .rlp = rlp, .receipts = receipts };
-}
-
-fn readWholeFile(allocator: std.mem.Allocator, file: std.fs.File) ![]u8 {
-    const size = try file.getEndPos();
-    if (size > max_file_bytes) return error.FileTooBig;
-    const bytes = try allocator.alloc(u8, @intCast(size));
-    errdefer allocator.free(bytes);
-    const read = try file.preadAll(bytes, 0);
-    if (read != bytes.len) return error.UnexpectedEndOfFile;
-    return bytes;
-}
-
-fn appendDurable(file: std.fs.File, bytes: []const u8) !void {
-    const end = try file.getEndPos();
-    try file.pwriteAll(bytes, end);
-    try file.sync();
-}
-
-fn truncateFile(file: std.fs.File, len: u64) !void {
-    if ((try file.getEndPos()) == len) return;
-    try file.setEndPos(len);
-    try file.sync();
-}
-
-fn syncDir(dir: std.fs.Dir) !void {
-    std.posix.fsync(dir.fd) catch |err| switch (err) {
-        // Some virtual or read-only filesystems refuse fsync on directories;
-        // real hardware I/O errors (EIO) must still propagate.
-        error.AccessDenied => return,
-        else => return err,
-    };
-}
 
 test {
     _ = @import("disk_store_test.zig");

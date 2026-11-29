@@ -22,6 +22,7 @@
 const std = @import("std");
 const wal = @import("../wal.zig");
 const block_cache = @import("block_cache.zig");
+const durable = @import("durable.zig");
 const manifest_mod = @import("manifest.zig");
 const memtable = @import("memtable.zig");
 const merge_iter = @import("merge_iter.zig");
@@ -54,6 +55,8 @@ pub const Options = struct {
     cache_bytes: usize = 64 * 1024 * 1024,
     block_bytes: usize = 4096,
     max_tables: usize = 8,
+    /// Ask the drive to flush its cache on every sync (`F_FULLFSYNC` on macOS).
+    full_sync: bool = true,
     fault: ?*Fault = null,
 };
 
@@ -86,6 +89,8 @@ pub const Db = struct {
         errdefer dir.close();
         const wal_file = try dir.createFile(wal_name, .{ .read = true, .truncate = false });
         errdefer wal_file.close();
+        // Make the log's directory entry durable before any batch relies on it.
+        try durable.syncDir(dir);
         var db = Db{
             .allocator = allocator,
             .dir = dir,
@@ -188,7 +193,7 @@ pub const Db = struct {
         }
         if (keep_len != bytes.len) {
             try self.wal_file.setEndPos(keep_len);
-            try self.wal_file.sync();
+            try durable.syncFile(self.wal_file, self.options.full_sync);
         }
         self.wal_len = keep_len;
         self.recovered_torn_bytes = bytes.len - keep_len;
@@ -229,7 +234,7 @@ pub const Db = struct {
         }
         try self.wal_file.pwriteAll(batch.bytes.items, self.wal_len);
         try self.wal_file.pwriteAll(commit.items, self.wal_len + batch.bytes.items.len);
-        try self.wal_file.sync();
+        try durable.syncFile(self.wal_file, self.options.full_sync);
         if (self.hit(.wal_synced)) return error.InjectedCrash;
 
         try self.applyRecords(batch.bytes.items);
@@ -269,7 +274,7 @@ pub const Db = struct {
         if (self.hit(.flush_manifest_written)) return error.InjectedCrash;
         if (self.wal_len != 0) {
             try self.wal_file.setEndPos(0);
-            try self.wal_file.sync();
+            try durable.syncFile(self.wal_file, self.options.full_sync);
             self.wal_len = 0;
         }
         self.mem.reset();
@@ -290,7 +295,7 @@ pub const Db = struct {
             var writer = sstable.TableWriter.init(self.allocator, file, self.options.block_bytes);
             defer writer.deinit();
             while (try merged.next()) |entry| try writer.add(entry.key, entry.value);
-            try writer.finish();
+            try writer.finish(self.options.full_sync);
             entries = writer.entries;
         }
         if (entries == 0) {
@@ -298,6 +303,7 @@ pub const Db = struct {
             return 0;
         }
         try self.dir.rename(tmp_name, name);
+        try durable.syncDir(self.dir);
         return entries;
     }
 
@@ -309,7 +315,7 @@ pub const Db = struct {
             .next_table_id = self.next_table_id,
             .flushed_seq = self.flushed_seq,
             .tables = ids,
-        });
+        }, self.options.full_sync);
     }
 
     fn compactIfNeeded(self: *Db) !void {
@@ -357,7 +363,8 @@ pub const Db = struct {
         var replaced = std.ArrayList(sstable.Table){};
         defer replaced.deinit(self.allocator);
         try replaced.appendSlice(self.allocator, self.tables.items[start..]);
-        var merged_table: ?sstable.Table = if (entries > 0) try sstable.Table.open(self.allocator, self.dir, id) else null;
+        var merged_table: ?sstable.Table = null;
+        if (entries > 0) merged_table = try sstable.Table.open(self.allocator, self.dir, id);
         errdefer if (merged_table) |*table| table.close(self.allocator);
         self.tables.shrinkRetainingCapacity(start);
         if (merged_table) |table| self.tables.appendAssumeCapacity(table);
@@ -450,6 +457,7 @@ pub const Db = struct {
 test {
     _ = @import("block.zig");
     _ = @import("block_cache.zig");
+    _ = @import("durable.zig");
     _ = @import("manifest.zig");
     _ = @import("memtable.zig");
     _ = @import("merge_iter.zig");

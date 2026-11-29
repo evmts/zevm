@@ -6,6 +6,7 @@
 //! so a crash leaves either the previous or the next table set, never a mix.
 const std = @import("std");
 const wal = @import("../wal.zig");
+const durable = @import("durable.zig");
 
 pub const file_name = "MANIFEST";
 pub const tmp_name = "MANIFEST.tmp";
@@ -72,7 +73,7 @@ pub fn read(allocator: std.mem.Allocator, dir: std.fs.Dir) !Manifest {
     return decode(allocator, bytes);
 }
 
-pub fn writeAtomic(allocator: std.mem.Allocator, dir: std.fs.Dir, manifest: Manifest) !void {
+pub fn writeAtomic(allocator: std.mem.Allocator, dir: std.fs.Dir, manifest: Manifest, full_sync: bool) !void {
     var bytes = std.ArrayList(u8){};
     defer bytes.deinit(allocator);
     try encode(allocator, &bytes, manifest);
@@ -80,18 +81,10 @@ pub fn writeAtomic(allocator: std.mem.Allocator, dir: std.fs.Dir, manifest: Mani
         const tmp = try dir.createFile(tmp_name, .{ .truncate = true });
         defer tmp.close();
         try tmp.writeAll(bytes.items);
-        try tmp.sync();
+        try durable.syncFile(tmp, full_sync);
     }
     try dir.rename(tmp_name, file_name);
-    try syncDir(dir);
-}
-
-pub fn syncDir(dir: std.fs.Dir) !void {
-    std.posix.fsync(dir.fd) catch |err| switch (err) {
-        // Some file systems refuse fsync on directories; rename is still atomic.
-        error.AccessDenied, error.InputOutput => return,
-        else => return err,
-    };
+    try durable.syncDir(dir);
 }
 
 test "manifest roundtrip and corruption detection" {
@@ -103,7 +96,7 @@ test "manifest roundtrip and corruption detection" {
     try std.testing.expectEqual(@as(usize, 0), empty.tables.len);
 
     var ids = [_]u64{ 3, 9, 12 };
-    try writeAtomic(allocator, tmp.dir, .{ .next_table_id = 13, .flushed_seq = 77, .tables = &ids });
+    try writeAtomic(allocator, tmp.dir, .{ .next_table_id = 13, .flushed_seq = 77, .tables = &ids }, false);
     var loaded = try read(allocator, tmp.dir);
     defer loaded.deinit(allocator);
     try std.testing.expectEqual(@as(u64, 13), loaded.next_table_id);

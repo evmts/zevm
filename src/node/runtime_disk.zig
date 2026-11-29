@@ -3,12 +3,18 @@
 //! - `attach` opens the datadir. A fresh datadir is seeded from the runtime's
 //!   genesis; an existing one hydrates state, canonical blocks, receipts, logs
 //!   and head metadata after checking `chain_id` and the genesis hash.
-//! - `sync` is the single persistence point. It diffs the runtime against the
-//!   store's mirror (changed accounts, slots, new code; canonical blocks past
-//!   the stored head; reorg truncation) and commits one crash-safe batch.
+//! - `sync` is the single persistence point. It stages what changed since the
+//!   previous sync (accounts whose record fingerprint moved, storage slots the
+//!   dirty tracker saw, new code; canonical blocks past the stored head; reorg
+//!   truncation) and commits one crash-safe batch, which also records the
+//!   reverse changeset that serves historical reads.
 //!
 //! Callers invoke `sync` after every mutating RPC, interval-mined block, and
 //! P2P import, so every block commit and state mutation reaches disk.
+//!
+//! The live world state still lives in the in-memory `StateManager`; the disk
+//! store no longer mirrors it, so the node holds one copy of the state plus a
+//! 36-byte fingerprint per account instead of two full copies.
 const std = @import("std");
 const builtin = @import("builtin");
 const primitives = @import("primitives");
@@ -19,16 +25,17 @@ const block_builder = @import("../block_builder.zig");
 const log = @import("../log.zig");
 const runtime_mod = @import("runtime.zig");
 
-/// WAL growth past which `sync` compacts into a fresh snapshot.
-pub const compact_threshold_bytes: u64 = 64 * 1024 * 1024;
+/// KV log + table growth past which `sync` merges all tables into one.
+pub const compact_threshold_tables: usize = 6;
 
-pub fn attach(rt: *runtime_mod.NodeRuntime, path: []const u8) !void {
+pub fn attach(rt: *runtime_mod.NodeRuntime, path: []const u8, options: database.disk_store.Options) !void {
     if (comptime builtin.target.cpu.arch == .wasm32) return error.DataDirUnsupportedMode;
     std.debug.assert(rt.disk == null);
     const store = try rt.allocator.create(database.DiskStore);
     errdefer rt.allocator.destroy(store);
-    store.* = try database.DiskStore.open(rt.allocator, path);
+    store.* = try database.DiskStore.openWithOptions(rt.allocator, path, options);
     errdefer store.deinit();
+    errdefer store.tracker.uninstall(&rt.state.journaled_state.storage_cache);
     if (store.hasData()) {
         try hydrate(rt, store);
         log.info(.startup, "datadir_loaded path={s} head_block_number={} torn_bytes_discarded={}", .{
@@ -50,6 +57,7 @@ pub fn detach(rt: *runtime_mod.NodeRuntime) void {
     sync(rt, store) catch |err| {
         log.err(.startup, "datadir_final_sync_failed error={s}", .{@errorName(err)});
     };
+    store.tracker.uninstall(&rt.state.journaled_state.storage_cache);
     store.deinit();
     rt.allocator.destroy(store);
     rt.disk = null;
@@ -58,19 +66,14 @@ pub fn detach(rt: *runtime_mod.NodeRuntime) void {
 pub fn sync(rt: *runtime_mod.NodeRuntime, store: *database.DiskStore) !void {
     if (comptime builtin.target.cpu.arch == .wasm32) return;
     if (store.failed) return error.DiskStoreFailed;
-    var staged = false;
-    errdefer if (staged) {
+    // A sync that stops part-way leaves a mix of old and new values staged. No
+    // later commit may write it; the datadir keeps its last complete commit.
+    errdefer if (store.hasPendingChanges()) {
         store.failed = true;
     };
     try syncChain(rt, store);
-    staged = store.hasPendingChanges();
     try syncState(rt, store);
-    staged = staged or store.hasPendingChanges();
     try store.commit(try currentMeta(rt));
-    staged = false;
-    if ((try store.state_wal.getEndPos()) + (try store.chain_wal.getEndPos()) > compact_threshold_bytes) {
-        try store.compact();
-    }
 }
 
 fn genesisHash(rt: *runtime_mod.NodeRuntime) ![32]u8 {
@@ -96,9 +99,9 @@ fn syncChain(rt: *runtime_mod.NodeRuntime, store: *database.DiskStore) !void {
     // proves the whole prefix below it matches too.
     var common = @min(store.headNumber(), rt.head_block_number);
     while (common > 0) : (common -= 1) {
-        const stored = store.blockAt(common) orelse return error.CorruptDataDir;
+        const stored = (try store.blockHashAt(common)) orelse return error.CorruptDataDir;
         const canonical = rt.blockchain.getCanonicalHash(common) orelse continue;
-        if (std.mem.eql(u8, &stored.hash, &canonical)) break;
+        if (std.mem.eql(u8, &stored, &canonical)) break;
     }
     try store.truncateChain(common);
     var number = common + 1;
@@ -131,66 +134,125 @@ fn liveRecord(sm: *state_manager.StateManager, address: primitives.Address) data
 }
 
 fn syncState(rt: *runtime_mod.NodeRuntime, store: *database.DiskStore) !void {
-    const allocator = rt.allocator;
-    const sm = &rt.state;
-    var live = std.AutoHashMapUnmanaged(primitives.Address, void).empty;
-    defer live.deinit(allocator);
-    var acct_it = sm.journaled_state.account_cache.cache.keyIterator();
-    while (acct_it.next()) |address| try live.put(allocator, address.*, {});
-    var code_it = sm.journaled_state.contract_cache.cache.iterator();
-    while (code_it.next()) |entry| {
-        try live.put(allocator, entry.key_ptr.*, {});
-        if (sm.journaled_state.contract_cache.getCodeHash(entry.key_ptr.*)) |hash| {
-            if (store.state.codes.contains(hash)) continue;
-        }
-        _ = try store.state.putCode(entry.value_ptr.*);
-    }
-    var slot_owner_it = sm.journaled_state.storage_cache.cache.keyIterator();
-    while (slot_owner_it.next()) |address| try live.put(allocator, address.*, {});
-
-    var live_it = live.keyIterator();
-    while (live_it.next()) |address| {
-        const record = liveRecord(sm, address.*);
-        const stored = store.state.getAccount(address.*);
-        if (stored == null or !std.meta.eql(stored.?, record)) try store.state.putAccount(address.*, record);
-    }
-    try dropDeadAccounts(allocator, store, &live);
+    const journal = &rt.state.journaled_state;
+    const tracker = &store.tracker;
+    // A swapped state or a replaced observer loses slot tracking: `install`
+    // then schedules one full storage diff.
+    tracker.install(&journal.storage_cache);
+    tracker.epoch += 1;
+    var acct_it = journal.account_cache.cache.keyIterator();
+    while (acct_it.next()) |address| try syncAccount(rt, store, address.*);
+    var code_it = journal.contract_cache.cache.keyIterator();
+    while (code_it.next()) |address| try syncAccount(rt, store, address.*);
+    var owner_it = journal.storage_cache.cache.keyIterator();
+    while (owner_it.next()) |address| try syncAccount(rt, store, address.*);
+    try dropDeadAccounts(rt.allocator, store);
     try syncStorage(rt, store);
+    tracker.resetStorage();
 }
 
-fn dropDeadAccounts(
-    allocator: std.mem.Allocator,
-    store: *database.DiskStore,
-    live: *const std.AutoHashMapUnmanaged(primitives.Address, void),
-) !void {
+/// Stages `address` when its record differs from the one last persisted.
+fn syncAccount(rt: *runtime_mod.NodeRuntime, store: *database.DiskStore, address: primitives.Address) !void {
+    const tracker = &store.tracker;
+    const record = liveRecord(&rt.state, address);
+    const hash = database.dirty_tracker.fingerprint(record);
+    const slot = try tracker.accounts.getOrPut(tracker.allocator, address);
+    if (slot.found_existing and slot.value_ptr.epoch == tracker.epoch) return;
+    const changed = !slot.found_existing or slot.value_ptr.hash != hash;
+    slot.value_ptr.* = .{ .hash = hash, .epoch = tracker.epoch };
+    if (!changed) return;
+    if (!try store.state.hasCode(record.code_hash)) {
+        if (rt.state.journaled_state.contract_cache.get(address)) |code| _ = try store.state.putCode(code);
+    }
+    try store.state.putAccount(address, record);
+}
+
+/// Deletes accounts the tracker persisted earlier that no cache holds now.
+fn dropDeadAccounts(allocator: std.mem.Allocator, store: *database.DiskStore) !void {
+    const tracker = &store.tracker;
     var dead = std.ArrayListUnmanaged(primitives.Address).empty;
     defer dead.deinit(allocator);
-    var it = store.state.accounts.keyIterator();
-    while (it.next()) |address| {
-        if (!live.contains(address.*)) try dead.append(allocator, address.*);
+    var it = tracker.accounts.iterator();
+    while (it.next()) |entry| {
+        if (entry.value_ptr.epoch != tracker.epoch) try dead.append(allocator, entry.key_ptr.*);
     }
-    for (dead.items) |address| try store.state.deleteAccount(address);
+    for (dead.items) |address| {
+        try store.state.deleteAccount(address);
+        _ = tracker.accounts.remove(address);
+    }
 }
 
 fn syncStorage(rt: *runtime_mod.NodeRuntime, store: *database.DiskStore) !void {
-    const allocator = rt.allocator;
-    const cache = &rt.state.journaled_state.storage_cache.cache;
-    var owner_it = cache.iterator();
+    const cache = &rt.state.journaled_state.storage_cache;
+    const tracker = &store.tracker;
+    if (tracker.all_storage) return syncAllStorage(rt.allocator, cache, store);
+    var slot_it = tracker.slots.keyIterator();
+    while (slot_it.next()) |key| {
+        try store.state.putStorageValue(key.*, cache.get(key.address, key.slot) orelse 0);
+    }
+    var owner_it = tracker.addresses.keyIterator();
+    while (owner_it.next()) |address| try syncAddressStorage(rt.allocator, cache, store, address.*);
+}
+
+/// Restates every live slot of `address` and zeroes stored slots it no longer has.
+fn syncAddressStorage(
+    allocator: std.mem.Allocator,
+    cache: *state_manager.StorageCache,
+    store: *database.DiskStore,
+    address: primitives.Address,
+) !void {
+    const live = cache.cache.getPtr(address);
+    if (live) |slots| {
+        var it = slots.iterator();
+        while (it.next()) |slot| {
+            try store.state.putStorageValue(.{ .address = address, .slot = slot.key_ptr.* }, slot.value_ptr.*);
+        }
+    }
+    var stale = std.ArrayListUnmanaged(u256).empty;
+    defer stale.deinit(allocator);
+    const prefix = database.keys.storageOf(address);
+    {
+        var it = try store.db.iterator(&prefix);
+        defer it.deinit();
+        while (try it.next()) |entry| {
+            if (!std.mem.startsWith(u8, entry.key, &prefix)) break;
+            if (entry.key.len != 53) return error.CorruptDataDir;
+            const slot = std.mem.readInt(u256, entry.key[21..53], .big);
+            const present = if (live) |slots| slots.contains(slot) else false;
+            if (!present) try stale.append(allocator, slot);
+        }
+    }
+    for (stale.items) |slot| try store.state.putStorageValue(.{ .address = address, .slot = slot }, 0);
+}
+
+/// Fallback when slot tracking was lost: diffs all live storage against disk.
+fn syncAllStorage(
+    allocator: std.mem.Allocator,
+    cache: *state_manager.StorageCache,
+    store: *database.DiskStore,
+) !void {
+    var owner_it = cache.cache.iterator();
     while (owner_it.next()) |owner| {
         var slot_it = owner.value_ptr.iterator();
         while (slot_it.next()) |slot| {
             const key = database.disk_state_store.StorageKey{ .address = owner.key_ptr.*, .slot = slot.key_ptr.* };
-            const stored = store.state.storage.get(key) orelse 0;
-            if (stored != slot.value_ptr.*) try store.state.putStorageValue(key, slot.value_ptr.*);
+            try store.state.putStorageValue(key, slot.value_ptr.*);
         }
     }
     var stale = std.ArrayListUnmanaged(database.disk_state_store.StorageKey).empty;
     defer stale.deinit(allocator);
-    var stored_it = store.state.storage.keyIterator();
-    while (stored_it.next()) |key| {
-        const slots = cache.getPtr(key.address);
-        const present = if (slots) |map| map.contains(key.slot) else false;
-        if (!present) try stale.append(allocator, key.*);
+    {
+        var it = try store.db.iterator(&[_]u8{database.keys.storage_prefix});
+        defer it.deinit();
+        while (try it.next()) |entry| {
+            if (entry.key[0] != database.keys.storage_prefix) break;
+            if (entry.key.len != 53) return error.CorruptDataDir;
+            const address = primitives.Address{ .bytes = entry.key[1..21].* };
+            const slot = std.mem.readInt(u256, entry.key[21..53], .big);
+            const slots = cache.cache.getPtr(address);
+            const present = if (slots) |map| map.contains(slot) else false;
+            if (!present) try stale.append(allocator, .{ .address = address, .slot = slot });
+        }
     }
     for (stale.items) |key| try store.state.putStorageValue(key, 0);
 }
@@ -204,10 +266,13 @@ fn hydrate(rt: *runtime_mod.NodeRuntime, store: *database.DiskStore) !void {
     try hydrateState(rt, store);
     var number: u64 = 1;
     while (number <= store.headNumber()) : (number += 1) {
-        try hydrateBlock(rt, store.blockAt(number) orelse return error.CorruptDataDir);
+        var stored = (try store.readBlock(rt.allocator, number)) orelse return error.CorruptDataDir;
+        defer stored.deinit(rt.allocator);
+        try hydrateBlock(rt, &stored);
     }
     if (store.headNumber() > 0) {
-        try rt.blockchain.setCanonicalHead(store.blockAt(store.headNumber()).?.hash);
+        const head_hash = (try store.blockHashAt(store.headNumber())) orelse return error.CorruptDataDir;
+        try rt.blockchain.setCanonicalHead(head_hash);
     }
     rt.head_block_number = meta.head_number;
     rt.head_block_timestamp = meta.head_timestamp;
@@ -217,36 +282,57 @@ fn hydrate(rt: *runtime_mod.NodeRuntime, store: *database.DiskStore) !void {
     if (!std.mem.eql(u8, &head_hash, &meta.head_hash)) return error.CorruptDataDir;
 }
 
-const empty_code_hash: [32]u8 = .{
-    0xc5, 0xd2, 0x46, 0x01, 0x86, 0xf7, 0x23, 0x3c,
-    0x92, 0x7e, 0x7d, 0xb2, 0xdc, 0xc7, 0x03, 0xc0,
-    0xe5, 0x00, 0xb6, 0x53, 0xca, 0x82, 0x27, 0x3b,
-    0x7b, 0xfa, 0xd8, 0x04, 0x5d, 0x85, 0xa4, 0x70,
-};
-
+/// Loads the committed state into the in-memory `StateManager` and primes the
+/// dirty tracker so the next sync writes only what changes from here on.
 fn hydrateState(rt: *runtime_mod.NodeRuntime, store: *database.DiskStore) !void {
     const js = &rt.state.journaled_state;
+    const tracker = &store.tracker;
     js.clearCaches();
     rt.storage_trie_cache.invalidateAll();
-    var acct_it = store.state.accounts.iterator();
-    while (acct_it.next()) |entry| {
-        const code_hash = entry.value_ptr.code_hash;
-        const code = store.state.codeByHash(code_hash);
-        const expects_code = !std.mem.allEqual(u8, &code_hash, 0) and !std.mem.eql(u8, &code_hash, &empty_code_hash);
-        if (expects_code and code.len == 0) return error.CorruptDataDir;
-        if (code.len > 0) try js.contract_cache.put(entry.key_ptr.*, code);
-        try js.account_cache.put(entry.key_ptr.*, .{
-            .nonce = entry.value_ptr.nonce,
-            .balance = entry.value_ptr.balance,
-            .code_hash = code_hash,
-            .storage_root = entry.value_ptr.storage_root,
-        });
+    {
+        var it = try store.db.iterator(&[_]u8{database.keys.account_prefix});
+        defer it.deinit();
+        while (try it.next()) |entry| {
+            if (entry.key[0] != database.keys.account_prefix) break;
+            if (entry.key.len != 21) return error.CorruptDataDir;
+            const address = primitives.Address{ .bytes = entry.key[1..21].* };
+            const record = try database.disk_state_store.decodeAccount(entry.value orelse return error.CorruptDataDir);
+            try js.account_cache.put(address, .{
+                .nonce = record.nonce,
+                .balance = record.balance,
+                .code_hash = record.code_hash,
+                .storage_root = record.storage_root,
+            });
+            try tracker.accounts.put(tracker.allocator, address, .{
+                .hash = database.dirty_tracker.fingerprint(record),
+                .epoch = tracker.epoch,
+            });
+        }
     }
-    var slot_it = store.state.storage.iterator();
-    while (slot_it.next()) |entry| {
-        try js.storage_cache.put(entry.key_ptr.address, entry.key_ptr.slot, entry.value_ptr.*);
+    try hydrateCode(rt, store);
+    {
+        var it = try store.db.iterator(&[_]u8{database.keys.storage_prefix});
+        defer it.deinit();
+        while (try it.next()) |entry| {
+            if (entry.key[0] != database.keys.storage_prefix) break;
+            if (entry.key.len != 53) return error.CorruptDataDir;
+            const value = try database.disk_state_store.decodeSlotValue(entry.value orelse return error.CorruptDataDir);
+            const slot = std.mem.readInt(u256, entry.key[21..53], .big);
+            try js.storage_cache.put(.{ .bytes = entry.key[1..21].* }, slot, value);
+        }
     }
     rt.state.commit();
+    tracker.install(&js.storage_cache);
+    tracker.resetStorage();
+}
+
+fn hydrateCode(rt: *runtime_mod.NodeRuntime, store: *database.DiskStore) !void {
+    const js = &rt.state.journaled_state;
+    var it = js.account_cache.cache.iterator();
+    while (it.next()) |entry| {
+        const code = try store.state.codeByHash(entry.value_ptr.code_hash);
+        if (code.len > 0) try js.contract_cache.put(entry.key_ptr.*, code);
+    }
 }
 
 fn hydrateBlock(rt: *runtime_mod.NodeRuntime, stored: *const database.disk_store.StoredBlock) !void {

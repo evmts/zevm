@@ -8,6 +8,7 @@ const dispatch_wiring = @import("../rpc/dispatch_wiring.zig");
 const pipeline = @import("../rpc/pipeline.zig");
 const wal = @import("../database/wal.zig");
 const disk_store = @import("../database/disk_store.zig");
+const kv = @import("../database/kv/db.zig");
 
 const sender = "0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266";
 const recipient = "0x00000000000000000000000000000000000000b0";
@@ -164,9 +165,11 @@ test "datadir recovers from a torn WAL tail to the last committed block" {
 
     var torn = std.ArrayList(u8){};
     defer torn.deinit(allocator);
-    try wal.appendRecord(allocator, &torn, .block, &([_]u8{0x5a} ** 300));
-    for ([_][]const u8{ disk_store.state_wal_name, disk_store.chain_wal_name }) |name| {
-        const file = try tmp.dir.openFile(name, .{ .mode = .read_write });
+    try wal.appendRecord(allocator, &torn, .kv_put, &([_]u8{0x5a} ** 300));
+    {
+        var kv_dir = try tmp.dir.openDir(disk_store.kv_dir_name, .{});
+        defer kv_dir.close();
+        const file = try kv_dir.openFile(kv.wal_name, .{ .mode = .read_write });
         defer file.close();
         try file.pwriteAll(torn.items[0 .. torn.items.len / 2], try file.getEndPos());
     }
@@ -180,7 +183,10 @@ test "datadir recovers from a torn WAL tail to the last committed block" {
 
     // Compaction keeps the same answers and survives another restart.
     try rt.disk.?.compact();
-    try std.testing.expectEqual(@as(u64, 0), (try tmp.dir.statFile(disk_store.chain_wal_name)).size);
+    try std.testing.expectEqual(@as(u64, 0), rt.disk.?.db.wal_len);
+    var again = try Observed.capture(allocator, &rt);
+    defer again.deinit(allocator);
+    try before.expectEqual(&again);
 }
 
 test "datadir rejects a different chain id" {

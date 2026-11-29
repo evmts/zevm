@@ -122,6 +122,9 @@ pub const TrustedConfig = struct {
     execution_fixture_rpc_dir: ?[]const u8 = null,
     /// `--datadir`: crash-safe persistent state + chain directory.
     datadir: ?[]const u8 = null,
+    /// `--history-retention`: blocks of reverse changesets kept in the
+    /// datadir. Null keeps all; zero keeps none.
+    history_retention: ?u64 = node_runtime.DEFAULT_HISTORY_RETENTION,
     /// devp2p settings; null when P2P networking is disabled (the default).
     p2p: ?P2pConfig = null,
     /// `--network` preset (mainnet, sepolia, hoodi). Startup materializes its
@@ -150,6 +153,7 @@ pub const TrustedConfig = struct {
             .expected_genesis_hash = self.expected_genesis_hash,
             .chain_rlp_path = self.chain_rlp_path,
             .datadir = self.datadir,
+            .history_retention = self.history_retention,
         };
     }
 };
@@ -533,6 +537,7 @@ fn resolveTrusted(
         .execution_apis = options.execution_apis,
         .execution_fixture_rpc_dir = execution_fixture_rpc_dir,
         .datadir = datadir,
+        .history_retention = resolveHistoryRetention(options),
         .p2p = p2p,
         .network = if (preset) |value| value.network else null,
         .expected_genesis_hash = if (preset) |value| value.genesis_hash else null,
@@ -560,6 +565,11 @@ fn resolvePreset(options: cli.Options, file_value: FileTrusted) LoadError!?*cons
     return preset;
 }
 
+/// `--history-retention all` arrives as `maxInt(u64)` and means "never prune".
+fn resolveHistoryRetention(options: cli.Options) ?u64 {
+    const value = options.history_retention orelse return node_runtime.DEFAULT_HISTORY_RETENTION;
+    return if (value == std.math.maxInt(u64)) null else value;
+}
 /// `--datadir` persists a local chain, so it cannot be combined with forking.
 fn resolveDatadir(allocator: std.mem.Allocator, options: cli.Options, file_value: FileTrusted, forked: bool) LoadError!?[]u8 {
     const path = options.datadir orelse file_value.datadir orelse return null;

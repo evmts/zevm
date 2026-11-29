@@ -314,6 +314,8 @@ Implementation support context (non-normative): `docs/specs/internal/startup-and
 | `--mode` | `trusted` or `light` | `trusted` (effective only when neither user-supplied `--mode` nor `--config` selects mode; if `--config` is provided it must include exactly one `mode` branch, and user-supplied `--mode` must match that branch) |
 | `--host` | bind host | `127.0.0.1` |
 | `--port` | TCP port | `8545` |
+| `--datadir` | directory path | none (state and chain stay in memory) |
+| `--history-retention` | block count, or `all` | `10064` |
 | `--engine-host` | Engine API bind host | disabled unless Engine API is enabled |
 | `--engine-port` | Engine API TCP port | `8551` when Engine API is enabled |
 
@@ -361,6 +363,11 @@ Trusted-mode validation:
 - `--fork-follow` CLI semantics are presence-based: present means `true`, omitted means `false`, and explicit assignment forms (for example `--fork-follow=false`) are invalid
 - `--fork-follow` is trusted-mode only; in light mode it is startup failure before opening the HTTP listener
 - `--genesis`, `--chain-rlp`, `--engine-host`, and `--engine-port` are trusted-mode only
+- `--datadir` persists world state, canonical blocks with receipts, and head metadata in an ordered key-value store under `<datadir>/kv/` (write-ahead log, sorted table files, manifest). Each commit is one fsynced batch, so after a crash the datadir holds all of a commit or none of it. A version-1 datadir (`state.wal`, `chain.wal`, `snapshot.bin`, `meta.json`) is migrated on first open and its files are removed.
+- `--datadir` is trusted-mode only and cannot be combined with `--fork-url`.
+- With `--datadir`, every commit also records the previous value of each account and storage slot it changed. `eth_getBalance`, `eth_getTransactionCount`, `eth_getCode`, `eth_getStorageAt`, `eth_getStorageValues`, `eth_getProof`, and `eth_simulateV1` at a past block read those records instead of re-executing blocks from genesis. Results are identical to block replay.
+- `--history-retention <blocks>` bounds those records to the newest `<blocks>` blocks; `all` keeps every block and `0` records none. A read older than the window, and a read at a block that was committed together with later blocks in one batch (for example the middle blocks of `anvil_mine 3`), is answered by block replay as before.
+- A state override made at an unchanged head (`anvil_setBalance`, `anvil_setStorageAt`, and similar) is part of that head's recorded state.
 - RLP chain import preserves header and ommer `extraData` bytes. Imported bodies own the decoded ommer data and release it during body cleanup.
 - Engine API is disabled unless `--engine-host`, `--engine-port`, or top-level config `engineRpc` is supplied
 - trusted-only flags are invalid in light mode

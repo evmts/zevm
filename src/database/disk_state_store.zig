@@ -1,15 +1,22 @@
-//! `DiskStateStore`: the durable world-state mirror behind `--datadir`.
+//! `DiskStateStore`: the durable world state behind `--datadir`.
 //!
-//! It holds the last committed world state (accounts, storage, deduplicated
-//! bytecode) in memory, satisfies the `database.checkStateStore` contract, and
-//! tracks which keys changed since the last `drainBatch`. `DiskStore` turns
-//! each drained batch into checksummed WAL records, so disk writes stay
-//! proportional to what changed rather than to total state size.
+//! Committed accounts, storage slots and bytecode live only in the on-disk KV
+//! store and are read through its bounded block cache. The only state held in
+//! memory is the overlay of writes staged since the last commit, so memory
+//! grows with the size of one batch, not with the size of the world state.
+//!
+//! `collectWrites` turns the overlay into KV mutations. It compares every
+//! staged value with the committed one, drops no-ops, and reports the previous
+//! value of each real change so `history_store` can record a reverse changeset.
+//!
+//! The store satisfies the `database.checkStateStore` contract. Slices returned
+//! by `getCode` and `codeByHash` stay valid until the next call on the store.
 const std = @import("std");
 const primitives = @import("primitives");
 const state_store = @import("state_store.zig");
-const wal = @import("wal.zig");
-const disk_codec = @import("disk_codec.zig");
+const keys = @import("keys.zig");
+const kv = @import("kv/db.zig");
+const write_batch = @import("kv/write_batch.zig");
 
 pub const empty_code_hash: [32]u8 = primitives.State.EMPTY_CODE_HASH;
 pub const empty_storage_root: [32]u8 = primitives.State.EMPTY_TRIE_ROOT;
@@ -26,56 +33,138 @@ pub const StorageKey = struct {
     slot: u256,
 };
 
+pub const account_record_len: usize = 8 + 32 + 32 + 32;
+
+pub fn encodeAccount(record: AccountRecord) [account_record_len]u8 {
+    var out: [account_record_len]u8 = undefined;
+    std.mem.writeInt(u64, out[0..8], record.nonce, .little);
+    std.mem.writeInt(u256, out[8..40], record.balance, .little);
+    out[40..72].* = record.code_hash;
+    out[72..104].* = record.storage_root;
+    return out;
+}
+
+pub fn decodeAccount(bytes: []const u8) !AccountRecord {
+    if (bytes.len != account_record_len) return error.CorruptDataDir;
+    return .{
+        .nonce = std.mem.readInt(u64, bytes[0..8], .little),
+        .balance = std.mem.readInt(u256, bytes[8..40], .little),
+        .code_hash = bytes[40..72].*,
+        .storage_root = bytes[72..104].*,
+    };
+}
+
+pub fn encodeSlotValue(value: u256) [32]u8 {
+    var out: [32]u8 = undefined;
+    std.mem.writeInt(u256, &out, value, .big);
+    return out;
+}
+
+pub fn decodeSlotValue(bytes: []const u8) !u256 {
+    if (bytes.len != 32) return error.CorruptDataDir;
+    return std.mem.readInt(u256, bytes[0..32], .big);
+}
+
+pub const AccountChange = struct {
+    address: primitives.Address,
+    /// Null when the account did not exist before the change.
+    previous: ?AccountRecord,
+};
+
+pub const StorageChange = struct {
+    key: StorageKey,
+    previous: u256,
+};
+
+/// Previous values of everything one commit really changed.
+pub const ChangeSet = struct {
+    accounts: std.ArrayListUnmanaged(AccountChange) = .empty,
+    storage: std.ArrayListUnmanaged(StorageChange) = .empty,
+
+    pub fn deinit(self: *ChangeSet, allocator: std.mem.Allocator) void {
+        self.accounts.deinit(allocator);
+        self.storage.deinit(allocator);
+    }
+};
+
 const Undo = union(enum) {
-    account: struct { address: primitives.Address, previous: ?AccountRecord },
-    storage: struct { key: StorageKey, previous: ?u256 },
+    /// `had_entry` is false when the overlay had no entry for the address.
+    account: struct { address: primitives.Address, had_entry: bool, staged: ?AccountRecord },
+    storage: struct { key: StorageKey, staged: ?u256 },
 };
 
 pub const DiskStateStore = struct {
     allocator: std.mem.Allocator,
-    accounts: std.AutoHashMapUnmanaged(primitives.Address, AccountRecord) = .empty,
+    db: *kv.Db,
+    /// Staged account writes; a null value stages a deletion.
+    accounts: std.AutoHashMapUnmanaged(primitives.Address, ?AccountRecord) = .empty,
+    /// Staged slot writes; zero stages a deletion.
     storage: std.AutoHashMapUnmanaged(StorageKey, u256) = .empty,
+    /// Staged bytecode not yet known to be on disk.
     codes: std.AutoHashMapUnmanaged([32]u8, []u8) = .empty,
-    dirty_accounts: std.AutoHashMapUnmanaged(primitives.Address, void) = .empty,
-    dirty_storage: std.AutoHashMapUnmanaged(StorageKey, void) = .empty,
-    new_codes: std.ArrayListUnmanaged([32]u8) = .empty,
     undo_log: std.ArrayListUnmanaged(Undo) = .empty,
     checkpoints: std.ArrayListUnmanaged(usize) = .empty,
     snapshots: std.AutoHashMapUnmanaged(u64, usize) = .empty,
     next_snapshot_id: u64 = 1,
+    scratch: std.ArrayList(u8) = .{},
+    code_scratch: std.ArrayList(u8) = .{},
 
-    pub fn init(allocator: std.mem.Allocator) DiskStateStore {
-        return .{ .allocator = allocator };
+    pub fn init(allocator: std.mem.Allocator, db: *kv.Db) DiskStateStore {
+        return .{ .allocator = allocator, .db = db };
     }
 
     pub fn deinit(self: *DiskStateStore) void {
-        var code_it = self.codes.valueIterator();
-        while (code_it.next()) |bytes| self.allocator.free(bytes.*);
+        self.freeCodes();
         self.codes.deinit(self.allocator);
         self.accounts.deinit(self.allocator);
         self.storage.deinit(self.allocator);
-        self.dirty_accounts.deinit(self.allocator);
-        self.dirty_storage.deinit(self.allocator);
-        self.new_codes.deinit(self.allocator);
         self.undo_log.deinit(self.allocator);
         self.checkpoints.deinit(self.allocator);
         self.snapshots.deinit(self.allocator);
+        self.scratch.deinit(self.allocator);
+        self.code_scratch.deinit(self.allocator);
+    }
+
+    fn freeCodes(self: *DiskStateStore) void {
+        var it = self.codes.valueIterator();
+        while (it.next()) |bytes| self.allocator.free(bytes.*);
+        self.codes.clearRetainingCapacity();
     }
 
     // ---- account-level primitives used by the runtime sync ----
 
-    pub fn getAccount(self: *const DiskStateStore, address: primitives.Address) ?AccountRecord {
-        return self.accounts.get(address);
+    pub fn committedAccount(self: *DiskStateStore, address: primitives.Address) !?AccountRecord {
+        if (!try self.db.get(&keys.account(address), &self.scratch)) return null;
+        return try decodeAccount(self.scratch.items);
     }
 
-    pub fn putAccount(self: *DiskStateStore, address: primitives.Address, record: AccountRecord) !void {
+    pub fn committedStorage(self: *DiskStateStore, key: StorageKey) !u256 {
+        if (!try self.db.get(&keys.storage(key.address, key.slot), &self.scratch)) return 0;
+        return decodeSlotValue(self.scratch.items);
+    }
+
+    pub fn getAccount(self: *DiskStateStore, address: primitives.Address) !?AccountRecord {
+        if (self.accounts.get(address)) |staged| return staged;
+        return self.committedAccount(address);
+    }
+
+    fn stageAccount(self: *DiskStateStore, address: primitives.Address, record: ?AccountRecord) !void {
         try self.undo_log.ensureUnusedCapacity(self.allocator, 1);
-        try self.dirty_accounts.put(self.allocator, address, {});
         const previous = try self.accounts.fetchPut(self.allocator, address, record);
         self.undo_log.appendAssumeCapacity(.{ .account = .{
             .address = address,
-            .previous = if (previous) |kv| kv.value else null,
+            .had_entry = previous != null,
+            .staged = if (previous) |kv_entry| kv_entry.value else null,
         } });
+    }
+
+    pub fn putAccount(self: *DiskStateStore, address: primitives.Address, record: AccountRecord) !void {
+        try self.stageAccount(address, record);
+    }
+
+    pub fn hasCode(self: *DiskStateStore, hash: [32]u8) !bool {
+        if (std.mem.eql(u8, &hash, &empty_code_hash) or self.codes.contains(hash)) return true;
+        return self.db.contains(&keys.code(hash));
     }
 
     /// Stores `code` under its keccak hash (deduplicated) and returns the hash.
@@ -83,71 +172,90 @@ pub const DiskStateStore = struct {
         if (code.len == 0) return empty_code_hash;
         var hash: [32]u8 = undefined;
         std.crypto.hash.sha3.Keccak256.hash(code, &hash, .{});
-        if (self.codes.contains(hash)) return hash;
-        try self.new_codes.ensureUnusedCapacity(self.allocator, 1);
+        if (try self.hasCode(hash)) return hash;
         const owned = try self.allocator.dupe(u8, code);
         errdefer self.allocator.free(owned);
         try self.codes.put(self.allocator, hash, owned);
-        self.new_codes.appendAssumeCapacity(hash);
         return hash;
     }
 
-    /// Inserts code loaded from disk without marking it dirty.
-    pub fn loadCode(self: *DiskStateStore, hash: [32]u8, code: []const u8) !void {
-        if (self.codes.contains(hash)) return;
-        const owned = try self.allocator.dupe(u8, code);
-        errdefer self.allocator.free(owned);
-        try self.codes.put(self.allocator, hash, owned);
-    }
-
-    pub fn codeByHash(self: *const DiskStateStore, hash: [32]u8) []const u8 {
-        return self.codes.get(hash) orelse &.{};
+    /// Bytecode stored under `hash`; empty for an account without code. A hash
+    /// that names code the store does not hold is corruption, never "no code".
+    pub fn codeByHash(self: *DiskStateStore, hash: [32]u8) ![]const u8 {
+        if (self.codes.get(hash)) |staged| return staged;
+        if (std.mem.eql(u8, &hash, &empty_code_hash) or std.mem.allEqual(u8, &hash, 0)) return &.{};
+        if (!try self.db.get(&keys.code(hash), &self.code_scratch)) return error.CorruptDataDir;
+        return self.code_scratch.items;
     }
 
     pub fn putStorageValue(self: *DiskStateStore, key: StorageKey, value: u256) !void {
         try self.undo_log.ensureUnusedCapacity(self.allocator, 1);
-        try self.dirty_storage.put(self.allocator, key, {});
-        const previous: ?u256 = if (value == 0)
-            if (self.storage.fetchRemove(key)) |kv| kv.value else null
-        else if (try self.storage.fetchPut(self.allocator, key, value)) |kv| kv.value else null;
-        self.undo_log.appendAssumeCapacity(.{ .storage = .{ .key = key, .previous = previous } });
+        const previous = try self.storage.fetchPut(self.allocator, key, value);
+        self.undo_log.appendAssumeCapacity(.{ .storage = .{
+            .key = key,
+            .staged = if (previous) |kv_entry| kv_entry.value else null,
+        } });
+    }
+
+    /// Stages zero for every committed or staged slot of `address`.
+    pub fn clearStorage(self: *DiskStateStore, address: primitives.Address) !void {
+        var doomed = std.ArrayListUnmanaged(u256).empty;
+        defer doomed.deinit(self.allocator);
+        const prefix = keys.storageOf(address);
+        {
+            var it = try self.db.iterator(&prefix);
+            defer it.deinit();
+            while (try it.next()) |entry| {
+                if (!std.mem.startsWith(u8, entry.key, &prefix)) break;
+                if (entry.key.len != 53) return error.CorruptDataDir;
+                try doomed.append(self.allocator, std.mem.readInt(u256, entry.key[21..53], .big));
+            }
+        }
+        var staged = self.storage.iterator();
+        while (staged.next()) |entry| {
+            const same = std.mem.eql(u8, &entry.key_ptr.address.bytes, &address.bytes);
+            if (same and entry.value_ptr.* != 0) try doomed.append(self.allocator, entry.key_ptr.slot);
+        }
+        for (doomed.items) |slot| try self.putStorageValue(.{ .address = address, .slot = slot }, 0);
     }
 
     // ---- StateStore contract (database.checkStateStore) ----
 
     pub fn getBalance(self: *DiskStateStore, address: primitives.Address) anyerror!u256 {
-        return (self.getAccount(address) orelse AccountRecord{}).balance;
+        return ((try self.getAccount(address)) orelse AccountRecord{}).balance;
     }
 
     pub fn setBalance(self: *DiskStateStore, address: primitives.Address, balance: u256) anyerror!void {
-        var record = self.getAccount(address) orelse AccountRecord{};
+        var record = (try self.getAccount(address)) orelse AccountRecord{};
         record.balance = balance;
         try self.putAccount(address, record);
     }
 
     pub fn getNonce(self: *DiskStateStore, address: primitives.Address) anyerror!u64 {
-        return (self.getAccount(address) orelse AccountRecord{}).nonce;
+        return ((try self.getAccount(address)) orelse AccountRecord{}).nonce;
     }
 
     pub fn setNonce(self: *DiskStateStore, address: primitives.Address, nonce: u64) anyerror!void {
-        var record = self.getAccount(address) orelse AccountRecord{};
+        var record = (try self.getAccount(address)) orelse AccountRecord{};
         record.nonce = nonce;
         try self.putAccount(address, record);
     }
 
     pub fn getCode(self: *DiskStateStore, address: primitives.Address) anyerror![]const u8 {
-        const record = self.getAccount(address) orelse return &.{};
+        const record = (try self.getAccount(address)) orelse return &.{};
         return self.codeByHash(record.code_hash);
     }
 
     pub fn setCode(self: *DiskStateStore, address: primitives.Address, code: []const u8) anyerror!void {
-        var record = self.getAccount(address) orelse AccountRecord{};
+        var record = (try self.getAccount(address)) orelse AccountRecord{};
         record.code_hash = try self.putCode(code);
         try self.putAccount(address, record);
     }
 
     pub fn getStorage(self: *DiskStateStore, address: primitives.Address, slot: u256) anyerror!u256 {
-        return self.storage.get(.{ .address = address, .slot = slot }) orelse 0;
+        const key = StorageKey{ .address = address, .slot = slot };
+        if (self.storage.get(key)) |staged| return staged;
+        return self.committedStorage(key);
     }
 
     pub fn setStorage(self: *DiskStateStore, address: primitives.Address, slot: u256, value: u256) anyerror!void {
@@ -155,24 +263,12 @@ pub const DiskStateStore = struct {
     }
 
     pub fn accountExists(self: *DiskStateStore, address: primitives.Address) anyerror!bool {
-        return self.accounts.contains(address);
+        return (try self.getAccount(address)) != null;
     }
 
     pub fn deleteAccount(self: *DiskStateStore, address: primitives.Address) anyerror!void {
-        var doomed = std.ArrayListUnmanaged(StorageKey).empty;
-        defer doomed.deinit(self.allocator);
-        var it = self.storage.keyIterator();
-        while (it.next()) |key| {
-            if (std.mem.eql(u8, &key.address.bytes, &address.bytes)) try doomed.append(self.allocator, key.*);
-        }
-        for (doomed.items) |key| try self.putStorageValue(key, 0);
-        try self.undo_log.ensureUnusedCapacity(self.allocator, 1);
-        try self.dirty_accounts.put(self.allocator, address, {});
-        const previous = self.accounts.fetchRemove(address);
-        self.undo_log.appendAssumeCapacity(.{ .account = .{
-            .address = address,
-            .previous = if (previous) |kv| kv.value else null,
-        } });
+        try self.clearStorage(address);
+        try self.stageAccount(address, null);
     }
 
     pub fn checkpoint(self: *DiskStateStore) anyerror!void {
@@ -203,22 +299,20 @@ pub const DiskStateStore = struct {
         self.rollbackTo(entry.value);
     }
 
+    /// Restores overlay entries. Every restored key already has a slot in its
+    /// map (the write being undone created it), so no allocation can fail.
     fn rollbackTo(self: *DiskStateStore, mark: usize) void {
         std.debug.assert(mark <= self.undo_log.items.len);
         while (self.undo_log.items.len > mark) {
             const entry = self.undo_log.pop() orelse break;
             switch (entry) {
-                .account => |a| if (a.previous) |prev| {
-                    self.accounts.put(self.allocator, a.address, prev) catch |err| {
-                        std.log.err("disk_state_store rollback put failed: {s}", .{@errorName(err)});
-                    };
+                .account => |a| if (a.had_entry) {
+                    self.accounts.putAssumeCapacity(a.address, a.staged);
                 } else {
                     _ = self.accounts.remove(a.address);
                 },
-                .storage => |s| if (s.previous) |prev| {
-                    self.storage.put(self.allocator, s.key, prev) catch |err| {
-                        std.log.err("disk_state_store rollback put failed: {s}", .{@errorName(err)});
-                    };
+                .storage => |s| if (s.staged) |staged| {
+                    self.storage.putAssumeCapacity(s.key, staged);
                 } else {
                     _ = self.storage.remove(s.key);
                 },
@@ -226,132 +320,94 @@ pub const DiskStateStore = struct {
         }
     }
 
-    /// Drops undo history after the runtime has flushed a durable batch: the
-    /// mirror only ever rolls back within a single runtime sync.
-    pub fn clearJournal(self: *DiskStateStore) void {
+    // ---- commit support used by `DiskStore` ----
+
+    pub fn hasPendingChanges(self: *const DiskStateStore) bool {
+        return self.accounts.count() > 0 or self.storage.count() > 0 or self.codes.count() > 0;
+    }
+
+    /// Appends the KV mutations for every staged value that differs from the
+    /// committed one, and records each previous value in `changes`.
+    pub fn collectWrites(
+        self: *DiskStateStore,
+        batch: *write_batch.WriteBatch,
+        changes: *ChangeSet,
+    ) !void {
+        const allocator = self.allocator;
+        var code_it = self.codes.iterator();
+        while (code_it.next()) |entry| {
+            const key = keys.code(entry.key_ptr.*);
+            if (!try self.db.contains(&key)) try batch.put(allocator, &key, entry.value_ptr.*);
+        }
+        var acct_it = self.accounts.iterator();
+        while (acct_it.next()) |entry| {
+            const previous = try self.committedAccount(entry.key_ptr.*);
+            if (std.meta.eql(previous, entry.value_ptr.*)) continue;
+            const key = keys.account(entry.key_ptr.*);
+            if (entry.value_ptr.*) |record| {
+                try batch.put(allocator, &key, &encodeAccount(record));
+            } else try batch.delete(allocator, &key);
+            try changes.accounts.append(allocator, .{ .address = entry.key_ptr.*, .previous = previous });
+        }
+        var slot_it = self.storage.iterator();
+        while (slot_it.next()) |entry| {
+            const previous = try self.committedStorage(entry.key_ptr.*);
+            if (previous == entry.value_ptr.*) continue;
+            const key = keys.storage(entry.key_ptr.address, entry.key_ptr.slot);
+            if (entry.value_ptr.* != 0) {
+                try batch.put(allocator, &key, &encodeSlotValue(entry.value_ptr.*));
+            } else try batch.delete(allocator, &key);
+            try changes.storage.append(allocator, .{ .key = entry.key_ptr.*, .previous = previous });
+        }
+    }
+
+    /// Drops the overlay and journal after a durable commit.
+    pub fn clearPending(self: *DiskStateStore) void {
+        self.freeCodes();
+        self.accounts.clearRetainingCapacity();
+        self.storage.clearRetainingCapacity();
         self.undo_log.clearRetainingCapacity();
         self.checkpoints.clearRetainingCapacity();
         self.snapshots.clearRetainingCapacity();
     }
-
-    pub fn hasPendingChanges(self: *const DiskStateStore) bool {
-        return self.dirty_accounts.count() > 0 or self.dirty_storage.count() > 0 or self.new_codes.items.len > 0;
-    }
-
-    /// Serializes every key changed since the last drain as WAL records and
-    /// clears the dirty sets.
-    pub fn drainBatch(self: *DiskStateStore, out: *std.ArrayList(u8)) !void {
-        var payload = std.ArrayList(u8){};
-        defer payload.deinit(self.allocator);
-        const w = disk_codec.Writer{ .allocator = self.allocator, .out = &payload };
-        for (self.new_codes.items) |hash| {
-            payload.clearRetainingCapacity();
-            try w.bytes(&hash);
-            try w.bytes(self.codeByHash(hash));
-            try wal.appendRecord(self.allocator, out, .code, payload.items);
-        }
-        var acct_it = self.dirty_accounts.keyIterator();
-        while (acct_it.next()) |address| {
-            payload.clearRetainingCapacity();
-            if (self.accounts.get(address.*)) |record| {
-                try encodeAccount(w, address.*, record);
-                try wal.appendRecord(self.allocator, out, .account, payload.items);
-            } else {
-                try w.bytes(&address.bytes);
-                try wal.appendRecord(self.allocator, out, .account_delete, payload.items);
-            }
-        }
-        var slot_it = self.dirty_storage.keyIterator();
-        while (slot_it.next()) |key| {
-            payload.clearRetainingCapacity();
-            try encodeStorage(w, key.*, self.storage.get(key.*) orelse 0);
-            try wal.appendRecord(self.allocator, out, .storage, payload.items);
-        }
-        self.new_codes.clearRetainingCapacity();
-        self.dirty_accounts.clearRetainingCapacity();
-        self.dirty_storage.clearRetainingCapacity();
-    }
-
-    /// Serializes the full state (for compaction snapshots).
-    pub fn writeFull(self: *const DiskStateStore, out: *std.ArrayList(u8)) !void {
-        var payload = std.ArrayList(u8){};
-        defer payload.deinit(self.allocator);
-        const w = disk_codec.Writer{ .allocator = self.allocator, .out = &payload };
-        var code_it = self.codes.iterator();
-        while (code_it.next()) |entry| {
-            payload.clearRetainingCapacity();
-            try w.bytes(entry.key_ptr);
-            try w.bytes(entry.value_ptr.*);
-            try wal.appendRecord(self.allocator, out, .code, payload.items);
-        }
-        var acct_it = self.accounts.iterator();
-        while (acct_it.next()) |entry| {
-            payload.clearRetainingCapacity();
-            try encodeAccount(w, entry.key_ptr.*, entry.value_ptr.*);
-            try wal.appendRecord(self.allocator, out, .account, payload.items);
-        }
-        var slot_it = self.storage.iterator();
-        while (slot_it.next()) |entry| {
-            payload.clearRetainingCapacity();
-            try encodeStorage(w, entry.key_ptr.*, entry.value_ptr.*);
-            try wal.appendRecord(self.allocator, out, .storage, payload.items);
-        }
-    }
-
-    /// Applies one replayed state record without marking anything dirty.
-    pub fn applyRecord(self: *DiskStateStore, tag: wal.Tag, payload: []const u8) !void {
-        var r = disk_codec.Reader.init(payload);
-        switch (tag) {
-            .code => {
-                const hash = try r.fixed(32);
-                try self.loadCode(hash, r.data[r.pos..]);
-            },
-            .account => {
-                const address = try r.address();
-                const record = AccountRecord{
-                    .nonce = try r.int(u64),
-                    .balance = try r.int(u256),
-                    .code_hash = try r.fixed(32),
-                    .storage_root = try r.fixed(32),
-                };
-                try self.accounts.put(self.allocator, address, record);
-            },
-            .account_delete => _ = self.accounts.remove(try r.address()),
-            .storage => {
-                const key = StorageKey{ .address = try r.address(), .slot = try r.int(u256) };
-                const value = try r.int(u256);
-                if (value == 0) {
-                    _ = self.storage.remove(key);
-                } else {
-                    try self.storage.put(self.allocator, key, value);
-                }
-            },
-            else => return error.CorruptRecord,
-        }
-    }
 };
-
-fn encodeAccount(w: disk_codec.Writer, address: primitives.Address, record: AccountRecord) !void {
-    try w.bytes(&address.bytes);
-    try w.int(u64, record.nonce);
-    try w.int(u256, record.balance);
-    try w.bytes(&record.code_hash);
-    try w.bytes(&record.storage_root);
-}
-
-fn encodeStorage(w: disk_codec.Writer, key: StorageKey, value: u256) !void {
-    try w.bytes(&key.address.bytes);
-    try w.int(u256, key.slot);
-    try w.int(u256, value);
-}
 
 comptime {
     state_store.checkStateStore(DiskStateStore);
 }
 
+const TestDb = struct {
+    tmp: std.testing.TmpDir,
+    db: kv.Db,
+
+    fn init(self: *TestDb) !void {
+        self.tmp = std.testing.tmpDir(.{});
+        errdefer self.tmp.cleanup();
+        const path = try self.tmp.dir.realpathAlloc(std.testing.allocator, ".");
+        defer std.testing.allocator.free(path);
+        self.db = try kv.Db.open(std.testing.allocator, path, .{});
+    }
+
+    fn deinit(self: *TestDb) void {
+        self.db.deinit();
+        self.tmp.cleanup();
+    }
+};
+
+fn commitForTest(store: *DiskStateStore, changes: *ChangeSet) !void {
+    var batch = write_batch.WriteBatch{};
+    defer batch.deinit(store.allocator);
+    try store.collectWrites(&batch, changes);
+    try store.db.write(&batch);
+    store.clearPending();
+}
+
 test "disk state store satisfies the StateStore contract with journaling" {
     const allocator = std.testing.allocator;
-    var store = DiskStateStore.init(allocator);
+    var env: TestDb = undefined;
+    try env.init();
+    defer env.deinit();
+    var store = DiskStateStore.init(allocator, &env.db);
     defer store.deinit();
     const alice = primitives.Address{ .bytes = [_]u8{0xa1} ** 20 };
 
@@ -379,25 +435,43 @@ test "disk state store satisfies the StateStore contract with journaling" {
     try std.testing.expectError(error.SnapshotNotFound, store.revertToSnapshot(snap));
 }
 
-test "disk state store drains dirty keys and replays them" {
+test "disk state store commits real changes only and reports their pre-images" {
     const allocator = std.testing.allocator;
-    var store = DiskStateStore.init(allocator);
+    var env: TestDb = undefined;
+    try env.init();
+    defer env.deinit();
+    var store = DiskStateStore.init(allocator, &env.db);
     defer store.deinit();
     const bob = primitives.Address{ .bytes = [_]u8{0xb0} ** 20 };
     try store.setBalance(bob, 7);
     try store.setCode(bob, "code");
     try store.setStorage(bob, 9, 99);
+    try store.setStorage(bob, 10, 0);
+    {
+        var changes = ChangeSet{};
+        defer changes.deinit(allocator);
+        try commitForTest(&store, &changes);
+        try std.testing.expect(!store.hasPendingChanges());
+        try std.testing.expectEqual(@as(usize, 1), changes.accounts.items.len);
+        try std.testing.expect(changes.accounts.items[0].previous == null);
+        // Slot 10 was staged as zero over an absent slot: not a change.
+        try std.testing.expectEqual(@as(usize, 1), changes.storage.items.len);
+    }
+    // The overlay is empty now, so every read below comes from disk.
+    try std.testing.expectEqual(@as(u256, 7), try store.getBalance(bob));
+    try std.testing.expectEqualStrings("code", try store.getCode(bob));
+    try std.testing.expectEqual(@as(u256, 99), try store.getStorage(bob, 9));
 
-    var batch = std.ArrayList(u8){};
-    defer batch.deinit(allocator);
-    try store.drainBatch(&batch);
-    try std.testing.expect(!store.hasPendingChanges());
-
-    var replica = DiskStateStore.init(allocator);
-    defer replica.deinit();
-    var scanner = wal.Scanner.init(batch.items);
-    while (scanner.next()) |record| try replica.applyRecord(record.tag, record.payload);
-    try std.testing.expectEqual(@as(u256, 7), try replica.getBalance(bob));
-    try std.testing.expectEqualStrings("code", try replica.getCode(bob));
-    try std.testing.expectEqual(@as(u256, 99), try replica.getStorage(bob, 9));
+    try store.setBalance(bob, 7);
+    try store.setStorage(bob, 9, 100);
+    try store.deleteAccount(bob);
+    var changes = ChangeSet{};
+    defer changes.deinit(allocator);
+    try commitForTest(&store, &changes);
+    try std.testing.expectEqual(@as(u256, 7), changes.accounts.items[0].previous.?.balance);
+    try std.testing.expectEqual(@as(usize, 1), changes.storage.items.len);
+    try std.testing.expectEqual(@as(u256, 99), changes.storage.items[0].previous);
+    try std.testing.expect(!try store.accountExists(bob));
+    try std.testing.expectEqual(@as(u256, 0), try store.getStorage(bob, 9));
+    try std.testing.expectEqualStrings("code", try store.codeByHash((try store.putCode("code"))));
 }

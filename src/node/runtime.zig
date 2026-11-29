@@ -40,6 +40,7 @@ const rpc_parse = @import("../rpc/parse.zig");
 const guillotine_mini = @import("guillotine_mini");
 const database = @import("../database/root.zig");
 const runtime_disk = @import("runtime_disk.zig");
+const history_index = @import("history_index.zig");
 
 /// Hardhat/Anvil-style deterministic dev accounts.
 /// These are the same 10 accounts used by Hardhat/Anvil (derived from mnemonic
@@ -57,6 +58,8 @@ fn devAccountAddresses() [genesis.DEV_ACCOUNTS.len]primitives.Address {
 /// Default initial balance: 10,000 ETH in wei
 pub const DEFAULT_BALANCE: u256 = 10_000 * 1_000_000_000_000_000_000;
 
+/// Default `--history-retention` window in blocks.
+pub const DEFAULT_HISTORY_RETENTION: u64 = database.disk_store.default_history_retention;
 /// Default chain ID matching Hardhat/Anvil
 pub const DEFAULT_CHAIN_ID: u64 = 31337;
 
@@ -247,6 +250,9 @@ pub const NodeConfig = struct {
     /// `--datadir`: persist state and the canonical chain under this directory
     /// and hydrate from it on startup. Null keeps the node purely in-memory.
     datadir: ?[]const u8 = null,
+    /// `--history-retention`: blocks of reverse changesets a `--datadir` keeps
+    /// behind the head for historical reads. Null keeps all; zero keeps none.
+    history_retention: ?u64 = DEFAULT_HISTORY_RETENTION,
     light: LightConfig = .{},
     /// Injected platform capabilities (clock, HTTP transport, scheduler,
     /// checkpoint/artifact stores, crypto verifiers, log sink, entropy).
@@ -982,7 +988,7 @@ pub const NodeRuntime = struct {
         var rt = try initInMemory(allocator, config);
         if (config.datadir) |path| {
             errdefer rt.deinit();
-            try runtime_disk.attach(&rt, path);
+            try runtime_disk.attach(&rt, path, .{ .history_retention = config.history_retention });
         }
         return rt;
     }
@@ -3528,6 +3534,8 @@ pub const NodeRuntime = struct {
     pub fn replayStateToBlock(self: *NodeRuntime, block_number: u64) !state_manager.StateManager {
         if (self.fork_backend != null) return error.HistoricalStateUnavailable;
         if (block_number > self.head_block_number) return error.InvalidParams;
+        // Reverse changesets rebuild the state without executing any block.
+        if (try history_index.materialize(self, block_number)) |state| return state;
 
         var materialized = try self.materializeCanonicalStateAndIndexes(block_number);
         materialized.receipt_index.deinit(self.allocator);
@@ -3567,6 +3575,12 @@ pub const NodeRuntime = struct {
             self.clearReplayStateCache();
         }
 
+        if (try history_index.materialize(self, block_number)) |state| {
+            self.replay_state_cache = state;
+            self.replay_state_cache_number = block_number;
+            self.replay_state_cache_hash = target_hash;
+            return &self.replay_state_cache.?;
+        }
         var materialized = try self.materializeCanonicalStateAndIndexes(block_number);
         materialized.receipt_index.deinit(self.allocator);
         materialized.log_index.deinit(self.allocator);

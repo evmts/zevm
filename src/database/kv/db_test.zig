@@ -2,7 +2,7 @@ const std = @import("std");
 const db_mod = @import("db.zig");
 const write_batch = @import("write_batch.zig");
 
-const small = db_mod.Options{ .memtable_bytes = 2048, .cache_bytes = 8192, .block_bytes = 128, .max_tables = 3 };
+const small = db_mod.Options{ .memtable_bytes = 2048, .cache_bytes = 8192, .block_bytes = 128, .max_tables = 3, .full_sync = false };
 
 fn tmpPath(allocator: std.mem.Allocator, tmp: *std.testing.TmpDir) ![]u8 {
     return tmp.dir.realpathAlloc(allocator, ".");
@@ -307,7 +307,12 @@ test "kv heap stays bounded while the data set is far larger than the cache" {
     defer tmp.cleanup();
     const path = try tmpPath(std.testing.allocator, &tmp);
     defer std.testing.allocator.free(path);
-    const options = db_mod.Options{ .memtable_bytes = 256 * 1024, .cache_bytes = 256 * 1024, .max_tables = 4 };
+    const options = db_mod.Options{
+        .memtable_bytes = 256 * 1024,
+        .cache_bytes = 256 * 1024,
+        .max_tables = 4,
+        .full_sync = false,
+    };
     const entries: u32 = 120_000;
     var value: [128]u8 = undefined;
     {

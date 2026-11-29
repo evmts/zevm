@@ -115,6 +115,7 @@ test {
     _ = @import("node_test.zig");
     _ = @import("node/runtime_test.zig");
     _ = @import("node/runtime_disk_test.zig");
+    _ = @import("node/history_index.zig");
     _ = @import("node/node.zig");
     _ = @import("receipt_index_test.zig");
     _ = @import("safety_rpc_fuzz_test.zig");
