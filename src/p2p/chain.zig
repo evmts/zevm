@@ -1,0 +1,179 @@
+//! eth/68 <-> `NodeRuntime` bridge: builds our `Status`, serves header, body,
+//! receipt and pooled-transaction requests from the runtime, and imports
+//! blocks downloaded from peers through the Engine API import path (full
+//! execution + validation, then canonical head update and `--datadir` sync).
+//!
+//! Every function here expects the caller to hold `rt.runtime_mutex`.
+const std = @import("std");
+const primitives = @import("primitives");
+const eth68 = @import("eth68.zig");
+const eth68_rlp = @import("eth68_rlp.zig");
+const forkid = @import("forkid.zig");
+const runtime_mod = @import("../node/runtime.zig");
+const chain_import = @import("../chain_import.zig");
+const block_builder = @import("../block_builder.zig");
+
+/// Request caps (geth uses the same order of magnitude).
+pub const max_headers_served: u64 = 1024;
+pub const max_bodies_served: usize = 256;
+
+fn forkFilter(rt: *runtime_mod.NodeRuntime, schedule: *const forkid.ForkSchedule) !forkid.Filter {
+    return .{
+        .genesis_hash = rt.blockchain.getCanonicalHash(0) orelse return error.MissingGenesisBlock,
+        .schedule = schedule,
+        .head_number = rt.head_block_number,
+        .head_time = rt.head_block_timestamp,
+    };
+}
+
+pub fn localStatus(rt: *runtime_mod.NodeRuntime) !eth68.Status {
+    const schedule = forkid.ForkSchedule.fromChainConfig(&rt.hardfork_config, rt.genesis_header.timestamp);
+    const filter = try forkFilter(rt, &schedule);
+    const genesis = (try rt.blockchain.getBlockByNumber(0)) orelse return error.MissingGenesisBlock;
+    return .{
+        .network_id = rt.chain_id,
+        .total_difficulty = genesis.header.difficulty,
+        .best_hash = rt.blockchain.getCanonicalHash(rt.head_block_number) orelse return error.MissingHeadBlock,
+        .genesis_hash = filter.genesis_hash,
+        .fork_id = filter.current(),
+    };
+}
+
+/// Rejects peers on another network, genesis, or incompatible fork (EIP-2124).
+pub fn validateStatus(rt: *runtime_mod.NodeRuntime, remote: eth68.Status) !void {
+    if (remote.version != eth68.protocol_version) return error.ProtocolVersionMismatch;
+    if (remote.network_id != rt.chain_id) return error.NetworkIdMismatch;
+    const schedule = forkid.ForkSchedule.fromChainConfig(&rt.hardfork_config, rt.genesis_header.timestamp);
+    const filter = try forkFilter(rt, &schedule);
+    if (!std.mem.eql(u8, &remote.genesis_hash, &filter.genesis_hash)) return error.GenesisMismatch;
+    try forkid.validate(filter, remote.fork_id);
+}
+
+fn originNumber(rt: *runtime_mod.NodeRuntime, origin: eth68.HeaderOrigin) ?u64 {
+    return switch (origin) {
+        .number => |n| n,
+        .hash => |h| blk: {
+            const block = rt.blockchain.getBlockLocal(h) orelse break :blk null;
+            if (!rt.blockchain.isCanonical(h)) break :blk null;
+            break :blk block.header.number;
+        },
+    };
+}
+
+/// Encoded `BlockHeaders` answering `req` from the canonical chain.
+pub fn serveHeaders(allocator: std.mem.Allocator, rt: *runtime_mod.NodeRuntime, req: eth68.GetBlockHeaders) ![]u8 {
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    var headers = std.ArrayListUnmanaged([]const u8).empty;
+    if (originNumber(rt, req.origin)) |start| {
+        const step = std.math.add(u64, req.skip, 1) catch 1;
+        var number = start;
+        var served: u64 = 0;
+        while (served < @min(req.amount, max_headers_served) and number <= rt.head_block_number) : (served += 1) {
+            const block = (try rt.blockchain.getBlockByNumber(number)) orelse break;
+            try headers.append(scratch, try primitives.BlockHeader.rlpEncode(&block.header, scratch));
+            if (req.reverse) {
+                number = std.math.sub(u64, number, step) catch break;
+            } else {
+                number = std.math.add(u64, number, step) catch break;
+            }
+        }
+    }
+    const msg = eth68.BlockHeaders{ .request_id = req.request_id, .items = .{ .items = headers.items } };
+    return msg.encode(allocator);
+}
+
+/// Raw body RLP `[txs, uncles, withdrawals?]` of a stored block.
+fn bodyRlp(allocator: std.mem.Allocator, block: *const primitives.Block.Block) ![]u8 {
+    const full = try primitives.Block.rlpEncode(block, allocator);
+    defer allocator.free(full);
+    var iter = try eth68_rlp.openMessage(full);
+    _ = try iter.need(); // header
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    while (try iter.next()) |item| try eth68_rlp.appendRaw(&out, allocator, item.raw(full));
+    try eth68_rlp.endList(&out, allocator, 0);
+    return out.toOwnedSlice(allocator);
+}
+
+pub fn serveBodies(allocator: std.mem.Allocator, rt: *runtime_mod.NodeRuntime, req: eth68.GetBlockBodies) ![]u8 {
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    var bodies = std.ArrayListUnmanaged([]const u8).empty;
+    for (req.hashes[0..@min(req.hashes.len, max_bodies_served)]) |hash| {
+        const block = rt.blockchain.getBlockLocal(hash) orelse continue;
+        try bodies.append(scratch, try bodyRlp(scratch, &block));
+    }
+    const msg = eth68.BlockBodies{ .request_id = req.request_id, .items = .{ .items = bodies.items } };
+    return msg.encode(allocator);
+}
+
+pub fn serveReceipts(allocator: std.mem.Allocator, rt: *runtime_mod.NodeRuntime, req: eth68.GetReceipts) ![]u8 {
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    var blocks = std.ArrayListUnmanaged([]const []const u8).empty;
+    for (req.hashes[0..@min(req.hashes.len, max_bodies_served)]) |hash| {
+        const receipts = rt.receipt_index.getByBlockHash(hash) orelse continue;
+        const encoded = try scratch.alloc([]const u8, receipts.len);
+        for (receipts, encoded) |receipt, *slot| slot.* = try block_builder.encodeReceiptEnvelope(scratch, receipt);
+        try blocks.append(scratch, encoded);
+    }
+    const msg = eth68.Receipts{ .request_id = req.request_id, .blocks = blocks.items };
+    return msg.encode(allocator);
+}
+
+pub fn servePooled(allocator: std.mem.Allocator, rt: *runtime_mod.NodeRuntime, req: eth68.GetPooledTransactions) ![]u8 {
+    var found = std.ArrayListUnmanaged([]const u8).empty;
+    defer found.deinit(allocator);
+    for (req.hashes) |hash| {
+        for (rt.pool.items()) |tx| {
+            if (tx.raw.len > 0 and std.mem.eql(u8, &tx.hash, &hash)) try found.append(allocator, tx.raw);
+        }
+    }
+    const msg = eth68.PooledTransactions{ .request_id = req.request_id, .items = .{ .items = found.items } };
+    return msg.encode(allocator);
+}
+
+/// Block RLP `[header, txs, uncles, withdrawals?]` from a header and body.
+pub fn assembleBlock(allocator: std.mem.Allocator, header: []const u8, body: []const u8) ![]u8 {
+    const parts = try eth68.splitBody(body);
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    try eth68_rlp.appendRaw(&out, allocator, header);
+    try eth68_rlp.appendRaw(&out, allocator, parts.transactions);
+    try eth68_rlp.appendRaw(&out, allocator, parts.uncles);
+    if (parts.withdrawals) |w| try eth68_rlp.appendRaw(&out, allocator, w);
+    try eth68_rlp.endList(&out, allocator, 0);
+    return out.toOwnedSlice(allocator);
+}
+
+/// Executes and imports one downloaded block, then makes it the canonical
+/// head and persists it. Returns the new head number.
+pub fn importBlock(allocator: std.mem.Allocator, rt: *runtime_mod.NodeRuntime, block_rlp: []const u8) !u64 {
+    var decoded = try chain_import.decodeNextBlock(allocator, block_rlp);
+    defer decoded.deinit(allocator);
+    const imported = try rt.importEnginePayloadBlock(decoded.block, decoded.owned_body.requests_hash);
+    if (imported.status != .valid) return error.InvalidPeerBlock;
+    const head = try rt.setEngineCanonicalHead(decoded.block.hash);
+    if (head.status != .valid) return error.InvalidPeerBlock;
+    try rt.persistToDisk();
+    std.debug.assert(rt.head_block_number == decoded.block.header.number);
+    return rt.head_block_number;
+}
+
+/// Block number (header field 8) of a raw header RLP list.
+pub fn headNumberOfHeader(header_raw: []const u8) !u64 {
+    var iter = try eth68_rlp.openMessage(header_raw);
+    var index: usize = 0;
+    while (index < 8) : (index += 1) _ = try iter.need();
+    return eth68_rlp.decodeUint(u64, header_raw, try iter.need());
+}
+
+pub fn hashOfHeader(header_raw: []const u8) [32]u8 {
+    var out: [32]u8 = undefined;
+    std.crypto.hash.sha3.Keccak256.hash(header_raw, &out, .{});
+    return out;
+}

@@ -86,6 +86,9 @@ pub fn main() !void {
             runtime.startBackgroundServices() catch |err| exitStartupError("startup failed phase=background_services mode=trusted error={s}", .{@errorName(err)});
             defer runtime.stopBackgroundServices();
 
+            const p2p_service = startP2p(allocator, runtime, trusted_config);
+            defer if (p2p_service) |service| service.stop();
+
             var fixture_cache_ptr: ?*zevm.rpc.dispatch_wiring.FixtureCache = null;
             defer if (fixture_cache_ptr) |ptr| {
                 ptr.deinit(allocator);
@@ -260,6 +263,31 @@ fn resolveEngineJwtSecret(
     defer std.crypto.secureZero(u8, &hex);
     try file.writeAll(&hex);
     zevm.log.warn(.startup, "engine jwt secret generated path={s} hint=pass_--authrpc.jwtsecret_to_pin_a_secret", .{GENERATED_JWT_SECRET_PATH});
+}
+
+/// Starts devp2p when `--p2p-port`, `--bootnodes` or `--max-peers` is set.
+/// The node identity persists in `<datadir>/nodekey` when `--datadir` is set.
+fn startP2p(
+    allocator: std.mem.Allocator,
+    runtime: *zevm.node_runtime.NodeRuntime,
+    trusted_config: zevm.config.TrustedConfig,
+) ?*zevm.p2p.Service {
+    const p2p_config = trusted_config.p2p orelse return null;
+    const bootnodes = if (p2p_config.bootnodes) |text|
+        zevm.p2p.service.parseBootnodes(allocator, text) catch |err|
+            exitStartupError("startup failed phase=p2p_bootnodes error={s}", .{@errorName(err)})
+    else
+        &.{};
+    defer if (bootnodes.len > 0) allocator.free(bootnodes);
+    const node_key = zevm.p2p.service.loadOrCreateNodeKey(allocator, trusted_config.datadir) catch |err|
+        exitStartupError("startup failed phase=p2p_nodekey error={s}", .{@errorName(err)});
+    return zevm.p2p.Service.start(allocator, runtime, .{
+        .port = p2p_config.port,
+        .bootnodes = bootnodes,
+        .max_peers = p2p_config.max_peers,
+        .node_key = node_key,
+    }) catch |err|
+        exitStartupError("startup failed phase=p2p_listener port={} error={s}", .{ p2p_config.port, @errorName(err) });
 }
 
 fn printEarlyAction(action: zevm.cli.EarlyAction) !void {

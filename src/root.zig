@@ -10,6 +10,7 @@ pub const std_options: std.Options = .{
 };
 
 pub const database = @import("database/root.zig");
+pub const p2p = @import("p2p/root.zig");
 pub const platform = @import("platform/root.zig");
 pub const blockchain = @import("blockchain");
 pub const host_adapter = @import("host_adapter.zig");
@@ -68,6 +69,7 @@ pub fn Node(comptime Extensions: anytype) type {
 test {
     _ = @import("log.zig");
     _ = @import("database/root.zig");
+    _ = @import("p2p/root.zig");
     _ = @import("platform/root.zig");
     _ = @import("host_adapter_test.zig");
     _ = @import("evm_backend.zig");
@@ -107,6 +109,7 @@ test {
     _ = @import("main_test.zig");
     _ = @import("node_test.zig");
     _ = @import("node/runtime_test.zig");
+    _ = @import("node/runtime_disk_test.zig");
     _ = @import("node/node.zig");
     _ = @import("receipt_index_test.zig");
     _ = @import("safety_rpc_fuzz_test.zig");

@@ -1,0 +1,27 @@
+//! Ethereum devp2p networking: enode identities, RLPx v4/EIP-8 transport,
+//! Snappy framing, Discovery v4, and the eth/68 wire protocol.
+pub const snappy = @import("snappy.zig");
+pub const enode = @import("enode.zig");
+pub const forkid = @import("forkid.zig");
+pub const eth68 = @import("eth68.zig");
+pub const ecies = @import("ecies.zig");
+pub const rlpx = @import("rlpx.zig");
+pub const discv4 = @import("discv4.zig");
+pub const chain = @import("chain.zig");
+pub const peer = @import("peer.zig");
+pub const announce = @import("announce.zig");
+pub const service = @import("service.zig");
+pub const Service = service.Service;
+
+test {
+    _ = @import("snappy.zig");
+    _ = @import("enode.zig");
+    _ = @import("forkid.zig");
+    _ = @import("eth68.zig");
+    _ = @import("ecies.zig");
+    _ = @import("rlpx.zig");
+    _ = @import("discv4.zig");
+    _ = @import("chain.zig");
+    _ = @import("peer.zig");
+    _ = @import("service.zig");
+}

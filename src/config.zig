@@ -119,6 +119,10 @@ pub const TrustedConfig = struct {
     /// Explicit opt-in directory of recorded `.io` JSON-RPC fixtures
     /// (`--execution-fixture-rpc-dir`). Never inferred from other paths.
     execution_fixture_rpc_dir: ?[]const u8 = null,
+    /// `--datadir`: crash-safe persistent state + chain directory.
+    datadir: ?[]const u8 = null,
+    /// devp2p settings; null when P2P networking is disabled (the default).
+    p2p: ?P2pConfig = null,
 
     pub fn toNodeConfig(self: TrustedConfig) node_runtime.NodeConfig {
         return .{
@@ -138,8 +142,19 @@ pub const TrustedConfig = struct {
             .engine_sync_fallback_url = self.engine_sync_fallback_url,
             .genesis_alloc_path = self.genesis_alloc_path,
             .chain_rlp_path = self.chain_rlp_path,
+            .datadir = self.datadir,
         };
     }
+};
+
+pub const DEFAULT_P2P_PORT: u16 = 30303;
+pub const DEFAULT_MAX_PEERS: u32 = 25;
+
+pub const P2pConfig = struct {
+    port: u16 = DEFAULT_P2P_PORT,
+    /// Comma-separated `enode://` URLs, owned.
+    bootnodes: ?[]const u8 = null,
+    max_peers: u32 = DEFAULT_MAX_PEERS,
 };
 
 pub const CheckpointSource = enum {
@@ -237,6 +252,10 @@ const FileTrusted = struct {
     genesis_alloc_path: ?[]const u8 = null,
     chain_rlp_path: ?[]const u8 = null,
     execution_fixture_rpc_dir: ?[]const u8 = null,
+    datadir: ?[]const u8 = null,
+    p2p_port: ?u16 = null,
+    bootnodes: ?[]const u8 = null,
+    max_peers: ?u32 = null,
 };
 
 const FileHardforkConfig = struct {
@@ -480,6 +499,10 @@ fn resolveTrusted(
     else
         null;
     errdefer if (execution_fixture_rpc_dir) |path| allocator.free(path);
+    const datadir = try resolveDatadir(allocator, options, file_value, fork != null);
+    errdefer if (datadir) |path| allocator.free(path);
+    const p2p = try resolveP2p(allocator, options, file_value);
+    errdefer freeP2p(allocator, p2p);
 
     // Zero values are syntactically valid but semantically broken: chain id 0
     // disables EIP-155 replay protection and a zero gas limit mines nothing.
@@ -505,7 +528,36 @@ fn resolveTrusted(
         .chain_rlp_path = chain_rlp_path,
         .execution_apis = options.execution_apis,
         .execution_fixture_rpc_dir = execution_fixture_rpc_dir,
+        .datadir = datadir,
+        .p2p = p2p,
     };
+}
+
+/// `--datadir` persists a local chain, so it cannot be combined with forking.
+fn resolveDatadir(allocator: std.mem.Allocator, options: cli.Options, file_value: FileTrusted, forked: bool) LoadError!?[]u8 {
+    const path = options.datadir orelse file_value.datadir orelse return null;
+    if (forked) return error.InvalidConfig;
+    return try allocator.dupe(u8, path);
+}
+
+/// P2P turns on when any of `--p2p-port`, `--bootnodes`, `--max-peers` (or the
+/// file equivalents) is set; otherwise the node opens no P2P sockets.
+fn resolveP2p(allocator: std.mem.Allocator, options: cli.Options, file_value: FileTrusted) LoadError!?P2pConfig {
+    const port = options.p2p_port orelse file_value.p2p_port;
+    const bootnodes = options.bootnodes orelse file_value.bootnodes;
+    const max_peers = options.max_peers orelse file_value.max_peers;
+    if (port == null and bootnodes == null and max_peers == null) return null;
+    if (max_peers) |count| if (count == 0) return error.InvalidConfig;
+    return .{
+        .port = port orelse DEFAULT_P2P_PORT,
+        .bootnodes = if (bootnodes) |text| try allocator.dupe(u8, text) else null,
+        .max_peers = max_peers orelse DEFAULT_MAX_PEERS,
+    };
+}
+
+fn freeP2p(allocator: std.mem.Allocator, p2p: ?P2pConfig) void {
+    const value = p2p orelse return;
+    if (value.bootnodes) |text| allocator.free(text);
 }
 
 fn resolveHardforkConfig(chain_id: u64, file_config: ?FileHardforkConfig) LoadError!hardfork_schedule.ChainConfig {
@@ -849,6 +901,14 @@ fn parseTrusted(value: std.json.Value) LoadError!FileTrusted {
             trusted.chain_rlp_path = try parseOptionalString(entry.value_ptr.*);
         } else if (std.mem.eql(u8, key, "executionFixtureRpcDir")) {
             trusted.execution_fixture_rpc_dir = try parseOptionalString(entry.value_ptr.*);
+        } else if (std.mem.eql(u8, key, "datadir")) {
+            trusted.datadir = try parseOptionalString(entry.value_ptr.*);
+        } else if (std.mem.eql(u8, key, "bootnodes")) {
+            trusted.bootnodes = try parseOptionalString(entry.value_ptr.*);
+        } else if (std.mem.eql(u8, key, "p2pPort")) {
+            trusted.p2p_port = std.math.cast(u16, try parseU64(entry.value_ptr.*)) orelse return error.InvalidConfig;
+        } else if (std.mem.eql(u8, key, "maxPeers")) {
+            trusted.max_peers = std.math.cast(u32, try parseU64(entry.value_ptr.*)) orelse return error.InvalidConfig;
         } else {
             return error.InvalidConfig;
         }
@@ -1136,6 +1196,8 @@ fn deinitModeConfig(allocator: std.mem.Allocator, mode_config: ModeConfig) void 
             if (trusted.genesis_alloc_path) |path| allocator.free(path);
             if (trusted.chain_rlp_path) |path| allocator.free(path);
             if (trusted.execution_fixture_rpc_dir) |path| allocator.free(path);
+            if (trusted.datadir) |path| allocator.free(path);
+            freeP2p(allocator, trusted.p2p);
         },
         .light => |light| {
             allocator.free(light.consensus_rpc_url);

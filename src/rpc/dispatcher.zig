@@ -248,6 +248,7 @@ const locally_handled_methods = std.StaticStringMap(void).initComptime(.{
     .{ "net_version", {} },
     .{ "net_listening", {} },
     .{ "net_peerCount", {} },
+    .{ "admin_nodeInfo", {} },
     .{ "txpool_content", {} },
     .{ "txpool_contentFrom", {} },
     .{ "txpool_status", {} },

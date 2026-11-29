@@ -55,6 +55,12 @@ pub const usage =
     \\  --chain-rlp <path>                 Chain RLP to import
     \\  --execution-apis                   Loopback execution-apis compatibility profile
     \\  --execution-fixture-rpc-dir <dir>  Serve recorded .io fixtures (opt-in)
+    \\  --datadir <path>                   Persist state and chain (crash-safe WAL); reload on restart
+    \\
+    \\P2P networking (trusted mode, disabled by default):
+    \\  --p2p-port <u16>                   devp2p RLPx/eth68 TCP + discv4 UDP port
+    \\  --bootnodes <enode,...>            Comma-separated enode:// URLs to dial (enables P2P)
+    \\  --max-peers <u32>                  Maximum connected peers (default: 25)
     \\
     \\Light mode:
     \\  --network <mainnet|sepolia|holesky|hoodi>
@@ -105,6 +111,10 @@ pub const Options = struct {
     chain_rlp_path: ?[]const u8 = null,
     execution_apis: bool = false,
     execution_fixture_rpc_dir: ?[]const u8 = null,
+    datadir: ?[]const u8 = null,
+    p2p_port: ?u16 = null,
+    bootnodes: ?[]const u8 = null,
+    max_peers: ?u32 = null,
 
     network: ?Network = null,
     consensus_rpc_url: ?[]const u8 = null,
@@ -131,7 +141,12 @@ pub const Options = struct {
             self.fork_follow or
             self.genesis_alloc_path != null or
             self.chain_rlp_path != null or
-            self.execution_apis or self.execution_fixture_rpc_dir != null;
+            self.execution_apis or self.execution_fixture_rpc_dir != null or
+            self.datadir != null or self.hasP2p();
+    }
+
+    pub fn hasP2p(self: Options) bool {
+        return self.p2p_port != null or self.bootnodes != null or self.max_peers != null;
     }
 
     pub fn hasEngineRpc(self: Options) bool {
@@ -217,6 +232,8 @@ pub fn parse(args: []const []const u8) ParseError!Options {
             options.execution_apis = true;
         } else if (std.mem.eql(u8, arg, "--execution-fixture-rpc-dir")) {
             options.execution_fixture_rpc_dir = try nonEmptyValue(try nextValue(args, &index));
+        } else if (try parseFullNodeFlag(&options, args, &index)) {
+            // --datadir / --p2p-port / --bootnodes / --max-peers
         } else if (std.mem.eql(u8, arg, "--network")) {
             options.network = networkFromString(try nextValue(args, &index)) orelse return error.InvalidFlagValue;
         } else if (std.mem.eql(u8, arg, "--consensus-rpc-url")) {
@@ -302,6 +319,24 @@ pub fn parseUnprefixedHash32(value: []const u8) ParseError![32]u8 {
     var hash: [32]u8 = undefined;
     _ = std.fmt.hexToBytes(hash[0..], value) catch return error.InvalidFlagValue;
     return hash;
+}
+
+/// Parses the persistence and P2P flags. Returns false when `args[index]`
+/// is not one of them.
+fn parseFullNodeFlag(options: *Options, args: []const []const u8, index: *usize) ParseError!bool {
+    const arg = args[index.*];
+    if (std.mem.eql(u8, arg, "--datadir")) {
+        options.datadir = try nonEmptyValue(try nextValue(args, index));
+    } else if (std.mem.eql(u8, arg, "--p2p-port")) {
+        options.p2p_port = try parseIntValue(u16, try nextValue(args, index));
+    } else if (std.mem.eql(u8, arg, "--bootnodes")) {
+        options.bootnodes = try nonEmptyValue(try nextValue(args, index));
+    } else if (std.mem.eql(u8, arg, "--max-peers")) {
+        options.max_peers = try parseIntValue(u32, try nextValue(args, index));
+    } else {
+        return false;
+    }
+    return true;
 }
 
 fn nextValue(args: []const []const u8, index: *usize) ParseError![]const u8 {

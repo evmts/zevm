@@ -38,6 +38,8 @@ const log = @import("../log.zig");
 const telemetry = @import("../telemetry.zig");
 const rpc_parse = @import("../rpc/parse.zig");
 const guillotine_mini = @import("guillotine_mini");
+const database = @import("../database/root.zig");
+const runtime_disk = @import("runtime_disk.zig");
 
 /// Hardhat/Anvil-style deterministic dev accounts.
 /// These are the same 10 accounts used by Hardhat/Anvil (derived from mnemonic
@@ -239,6 +241,9 @@ pub const NodeConfig = struct {
     engine_sync_fallback_url: ?[]const u8 = null,
     genesis_alloc_path: ?[]const u8 = null,
     chain_rlp_path: ?[]const u8 = null,
+    /// `--datadir`: persist state and the canonical chain under this directory
+    /// and hydrate from it on startup. Null keeps the node purely in-memory.
+    datadir: ?[]const u8 = null,
     light: LightConfig = .{},
     /// Injected platform capabilities (clock, HTTP transport, scheduler,
     /// checkpoint/artifact stores, crypto verifiers, log sink, entropy).
@@ -941,9 +946,43 @@ pub const NodeRuntime = struct {
     interval_stop_requested: std.atomic.Value(bool),
     light_sync_task: ?platform_mod.scheduler.TaskHandle,
     light_sync_stop_requested: std.atomic.Value(bool),
+    /// Crash-safe `--datadir` store; null for the default in-memory node.
+    disk: ?*database.DiskStore = null,
+    /// Live peer count reported by an attached P2P service (`net_peerCount`).
+    p2p_peer_count: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+    /// Set while an attached P2P service is downloading missing blocks.
+    p2p_syncing: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    /// Highest block number advertised by a P2P peer (for `eth_syncing`),
+    /// saturated to u32 because wasm32 has no 64-bit atomics.
+    p2p_highest_block: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+    /// `enode://` URL of an attached P2P service, borrowed from it (`admin_nodeInfo`).
+    p2p_enode: ?[]const u8 = null,
 
     pub fn init(allocator: std.mem.Allocator, config_opt: ?NodeConfig) !NodeRuntime {
         const config = config_opt orelse NodeConfig{};
+        if (config.datadir != null and (config.mode != .trusted or config.fork_url != null)) {
+            return error.DataDirUnsupportedMode;
+        }
+        var rt = try initInMemory(allocator, config);
+        if (config.datadir) |path| {
+            errdefer rt.deinit();
+            try runtime_disk.attach(&rt, path);
+        }
+        return rt;
+    }
+
+    /// Persists every state mutation and canonical block since the last call
+    /// as one crash-safe batch. No-op without `--datadir`. Callers hold the
+    /// runtime mutex (RPC dispatch, interval mining, P2P import).
+    pub fn persistToDisk(self: *NodeRuntime) !void {
+        const store = self.disk orelse return;
+        runtime_disk.sync(self, store) catch |err| {
+            log.err(.startup, "datadir_persist_failed error={s}", .{@errorName(err)});
+            return err;
+        };
+    }
+
+    fn initInMemory(allocator: std.mem.Allocator, config: NodeConfig) !NodeRuntime {
         const services = config.platform orelse platform_mod.native.defaultServices();
 
         if (config.mode == .light and !services.hasHttp() and config.light.proof_resolver == null) {
@@ -1465,7 +1504,10 @@ pub const NodeRuntime = struct {
 
         self.mineIntervalTick(block_time) catch |err| {
             log.err(.mining, "interval_mining_tick_failed block_time_seconds={} error={s}", .{ block_time, @errorName(err) });
+            return;
         };
+        // persistToDisk logs its own failure; the in-memory node keeps mining.
+        self.persistToDisk() catch return;
     }
 
     fn lockRuntimeUntilIntervalStop(self: *NodeRuntime) bool {
@@ -3387,6 +3429,7 @@ pub const NodeRuntime = struct {
 
     pub fn deinit(self: *NodeRuntime) void {
         self.stopBackgroundServices();
+        runtime_disk.detach(self);
         self.destroyTracker();
         self.runtime_mutex.pool_before.deinit(self.allocator);
         self.blob_verifier.deinit();

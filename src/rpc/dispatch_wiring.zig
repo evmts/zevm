@@ -135,12 +135,61 @@ fn dispatchMethod(
 
     var result = try dispatchLocked(allocator, rt, method_name, params);
     errdefer deinitJsonValue(allocator, &result);
+    if (rt.disk != null and !isReadOnlyMethod(method_name)) try rt.persistToDisk();
     if (rt.execution_api_timestamps and methodIs(method_name, &.{
         "eth_getBlockByHash",                    "eth_getBlockByNumber",                    "eth_getBlockReceipts",     "eth_getLogs",
         "eth_getTransactionByBlockHashAndIndex", "eth_getTransactionByBlockNumberAndIndex", "eth_getTransactionByHash", "eth_getTransactionReceipt",
         "eth_simulateV1",                        "txpool_content",                          "txpool_contentFrom",
     })) try addExecutionApiTimestamps(allocator, rt, &result, null);
     return result;
+}
+
+/// `false` unless an attached P2P service is downloading blocks from a peer.
+fn ethSyncingValue(allocator: std.mem.Allocator, rt: *runtime_mod.NodeRuntime) !std.json.Value {
+    const highest = rt.p2p_highest_block.load(.seq_cst);
+    if (!rt.p2p_syncing.load(.seq_cst) or highest <= rt.head_block_number) return .{ .bool = false };
+    var obj = std.json.ObjectMap.init(allocator);
+    errdefer {
+        var value = std.json.Value{ .object = obj };
+        deinitJsonValue(allocator, &value);
+    }
+    try putOwnedJson(&obj, allocator, "startingBlock", try hexQuantity(allocator, 0));
+    try putOwnedJson(&obj, allocator, "currentBlock", try hexQuantity(allocator, rt.head_block_number));
+    try putOwnedJson(&obj, allocator, "highestBlock", try hexQuantity(allocator, highest));
+    return .{ .object = obj };
+}
+
+/// geth-style `admin_nodeInfo`; `enode` is null when P2P is disabled.
+fn adminNodeInfoValue(allocator: std.mem.Allocator, rt: *runtime_mod.NodeRuntime) !std.json.Value {
+    var obj = std.json.ObjectMap.init(allocator);
+    errdefer {
+        var value = std.json.Value{ .object = obj };
+        deinitJsonValue(allocator, &value);
+    }
+    try putOwnedJson(&obj, allocator, "name", .{ .string = try allocator.dupe(u8, "zevm") });
+    const enode_value: std.json.Value = if (rt.p2p_enode) |text| .{ .string = try allocator.dupe(u8, text) } else .null;
+    try putOwnedJson(&obj, allocator, "enode", enode_value);
+    try putOwnedJson(&obj, allocator, "chainId", try hexQuantity(allocator, rt.chain_id));
+    try putOwnedJson(&obj, allocator, "headBlockNumber", try hexQuantity(allocator, rt.head_block_number));
+    try putOwnedJson(&obj, allocator, "peerCount", try hexQuantity(allocator, rt.p2p_peer_count.load(.seq_cst)));
+    return .{ .object = obj };
+}
+
+/// Hot read-only methods that skip the `--datadir` diff scan. Every other
+/// method is synced to disk afterwards; for a read that sync is a no-op batch.
+const read_only_methods = std.StaticStringMap(void).initComptime(.{
+    .{ "eth_chainId", {} },              .{ "eth_blockNumber", {} },           .{ "eth_getBalance", {} },
+    .{ "eth_getTransactionCount", {} },  .{ "eth_getCode", {} },               .{ "eth_getStorageAt", {} },
+    .{ "eth_call", {} },                 .{ "eth_estimateGas", {} },           .{ "eth_gasPrice", {} },
+    .{ "eth_maxPriorityFeePerGas", {} }, .{ "eth_feeHistory", {} },            .{ "eth_getLogs", {} },
+    .{ "eth_getBlockByNumber", {} },     .{ "eth_getBlockByHash", {} },        .{ "eth_getBlockReceipts", {} },
+    .{ "eth_getTransactionByHash", {} }, .{ "eth_getTransactionReceipt", {} }, .{ "eth_getProof", {} },
+    .{ "eth_syncing", {} },              .{ "net_version", {} },               .{ "net_peerCount", {} },
+    .{ "net_listening", {} },            .{ "web3_clientVersion", {} },        .{ "admin_nodeInfo", {} },
+});
+
+fn isReadOnlyMethod(method_name: []const u8) bool {
+    return read_only_methods.has(method_name);
 }
 
 // The execution-apis wire profile extends transactions and logs with their block
@@ -288,7 +337,11 @@ fn dispatchLocked(allocator: std.mem.Allocator, rt: *runtime_mod.NodeRuntime, me
     }
     if (std.mem.eql(u8, method_name, "net_peerCount")) {
         try validateNoParams(params);
-        return hexQuantity(allocator, 0);
+        return hexQuantity(allocator, rt.p2p_peer_count.load(.seq_cst));
+    }
+    if (std.mem.eql(u8, method_name, "admin_nodeInfo")) {
+        try validateNoParams(params);
+        return adminNodeInfoValue(allocator, rt);
     }
 
     if (std.mem.eql(u8, method_name, "eth_chainId")) {
@@ -354,7 +407,7 @@ fn dispatchLocked(allocator: std.mem.Allocator, rt: *runtime_mod.NodeRuntime, me
     }
     if (std.mem.eql(u8, method_name, "eth_syncing")) {
         try validateNoParams(params);
-        return .{ .bool = false };
+        return ethSyncingValue(allocator, rt);
     }
     if (std.mem.eql(u8, method_name, "eth_protocolVersion")) {
         try validateNoParams(params);
