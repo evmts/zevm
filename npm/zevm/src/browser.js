@@ -153,13 +153,22 @@ export async function createWasmBackend({ chainId = 31337, wasm } = {}) {
   };
 }
 
-function endpoint(value, option) {
-  if (typeof value !== "string") throw new TypeError(`${option} must be an HTTP(S) URL`);
-  const url = new URL(value);
-  if (!["http:", "https:"].includes(url.protocol) || url.username || url.password || url.hash) {
-    throw new TypeError(`${option} must be an HTTP(S) URL without credentials or a fragment`);
+function endpointList(value, option) {
+  // A comma inside a URL can be literal. In a string, split at the start of
+  // the next absolute URL. Use an array to delimit URLs explicitly.
+  const entries = typeof value === "string" ? value.split(/,\s*(?=[a-z][a-z\d+.-]*:\/\/)/i) : value;
+  if (!Array.isArray(entries) || entries.length === 0 || entries.length > 8) {
+    throw new TypeError(`${option} must contain one to eight HTTP(S) URLs`);
   }
-  return url;
+  return Array.from(entries, (entry) => {
+    if (typeof entry !== "string") throw new TypeError(`${option} must contain HTTP(S) URL strings`);
+    const url = new URL(entry);
+    if (!["http:", "https:"].includes(url.protocol) || url.username || url.password || url.href.includes("#")) {
+      throw new TypeError(`${option} must contain HTTP(S) URLs without credentials or fragments`);
+    }
+    if (url.hostname.includes(",")) throw new TypeError(`${option} must contain valid endpoint hostnames`);
+    return url.href.replaceAll(",", "%2C");
+  }).join(",");
 }
 
 export async function createWasmLightClient({
@@ -177,14 +186,12 @@ export async function createWasmLightClient({
     throw new TypeError("checkpoint must be a 0x-prefixed 32-byte hash");
   }
   if (typeof fetcher !== "function") throw new TypeError("fetch must be a function");
-  const consensus = endpoint(consensusRpcUrl, "consensusRpcUrl");
-  const execution = endpoint(executionRpcUrl, "executionRpcUrl");
-  const beaconQuery = new URLSearchParams(consensus.search);
-  consensus.search = "";
+  const consensus = endpointList(consensusRpcUrl, "consensusRpcUrl");
+  const execution = endpointList(executionRpcUrl, "executionRpcUrl");
   const config = encoder.encode(JSON.stringify({
     network,
-    consensus_rpc_url: consensus.href,
-    execution_rpc_url: execution.href,
+    consensus_rpc_url: consensus,
+    execution_rpc_url: execution,
     checkpoint: checkpoint?.toLowerCase(),
   }) + "\0");
 
@@ -216,7 +223,7 @@ export async function createWasmLightClient({
         return action === 1 ? status() : value;
       }
       const request = JSON.parse(step.value);
-      const response = await fetchExchange(fetcher, request, lifecycle.signal, beaconQuery);
+      const response = await fetchExchange(fetcher, request, lifecycle.signal);
       lifecycle.signal.throwIfAborted();
       const headers = encoder.encode(JSON.stringify(response.headers));
       const accepted = memory.withBytes(headers, (hp, hl) => memory.withBytes(response.body, (bp, bl) =>

@@ -119,33 +119,15 @@ pub const BeaconApi = struct {
         allocator: std.mem.Allocator,
         checkpoint: [32]u8,
     ) ![]u8 {
-        const endpoint = endpointWithoutTrailingSlash(self.endpoint_url);
-        if (endpoint.len == 0) {
-            return error.InvalidEndpointUrl;
-        }
-
         const checkpoint_hex = bytesToHex(32, checkpoint);
-        return try std.fmt.allocPrint(
-            allocator,
-            "{s}/eth/v1/beacon/light_client/bootstrap/{s}",
-            .{ endpoint, checkpoint_hex[0..] },
-        );
+        return self.buildUrl(allocator, "light_client/bootstrap/{s}", .{checkpoint_hex[0..]});
     }
 
     pub fn buildGenesisUrl(
         self: BeaconApi,
         allocator: std.mem.Allocator,
     ) ![]u8 {
-        const endpoint = endpointWithoutTrailingSlash(self.endpoint_url);
-        if (endpoint.len == 0) {
-            return error.InvalidEndpointUrl;
-        }
-
-        return try std.fmt.allocPrint(
-            allocator,
-            "{s}/eth/v1/beacon/genesis",
-            .{endpoint},
-        );
+        return self.buildUrl(allocator, "genesis", .{});
     }
 
     pub fn buildHeaderUrl(
@@ -153,17 +135,8 @@ pub const BeaconApi = struct {
         allocator: std.mem.Allocator,
         block_root: [32]u8,
     ) ![]u8 {
-        const endpoint = endpointWithoutTrailingSlash(self.endpoint_url);
-        if (endpoint.len == 0) {
-            return error.InvalidEndpointUrl;
-        }
-
         const root_hex = bytesToHex(32, block_root);
-        return try std.fmt.allocPrint(
-            allocator,
-            "{s}/eth/v1/beacon/headers/{s}",
-            .{ endpoint, root_hex[0..] },
-        );
+        return self.buildUrl(allocator, "headers/{s}", .{root_hex[0..]});
     }
 
     pub fn buildUpdatesUrl(
@@ -172,47 +145,36 @@ pub const BeaconApi = struct {
         start_period: u64,
         count: u8,
     ) ![]u8 {
-        const endpoint = endpointWithoutTrailingSlash(self.endpoint_url);
-        if (endpoint.len == 0) {
-            return error.InvalidEndpointUrl;
-        }
-
-        return try std.fmt.allocPrint(
-            allocator,
-            "{s}/eth/v1/beacon/light_client/updates?start_period={d}&count={d}",
-            .{ endpoint, start_period, count },
-        );
+        return self.buildUrl(allocator, "light_client/updates?start_period={d}&count={d}", .{ start_period, count });
     }
 
     pub fn buildFinalityUpdateUrl(
         self: BeaconApi,
         allocator: std.mem.Allocator,
     ) ![]u8 {
-        const endpoint = endpointWithoutTrailingSlash(self.endpoint_url);
-        if (endpoint.len == 0) {
-            return error.InvalidEndpointUrl;
-        }
-
-        return try std.fmt.allocPrint(
-            allocator,
-            "{s}/eth/v1/beacon/light_client/finality_update",
-            .{endpoint},
-        );
+        return self.buildUrl(allocator, "light_client/finality_update", .{});
     }
 
     pub fn buildOptimisticUpdateUrl(
         self: BeaconApi,
         allocator: std.mem.Allocator,
     ) ![]u8 {
-        const endpoint = endpointWithoutTrailingSlash(self.endpoint_url);
-        if (endpoint.len == 0) {
-            return error.InvalidEndpointUrl;
-        }
+        return self.buildUrl(allocator, "light_client/optimistic_update", .{});
+    }
 
-        return try std.fmt.allocPrint(
+    fn buildUrl(self: BeaconApi, allocator: std.mem.Allocator, comptime path: []const u8, args: anytype) ![]u8 {
+        var parts = std.mem.splitScalar(u8, self.endpoint_url, '?');
+        const base = std.mem.trimEnd(u8, parts.first(), "/");
+        if (base.len == 0) return error.InvalidEndpointUrl;
+        const query = parts.rest();
+        const separator = if (query.len == 0) "" else if (comptime std.mem.indexOfScalar(u8, path, '?') != null)
+            "&"
+        else
+            "?";
+        return std.fmt.allocPrint(
             allocator,
-            "{s}/eth/v1/beacon/light_client/optimistic_update",
-            .{endpoint},
+            "{s}/eth/v1/beacon/" ++ path ++ "{s}{s}",
+            .{base} ++ args ++ .{ separator, query },
         );
     }
 
@@ -520,12 +482,6 @@ pub fn bytesToHex(comptime N: usize, bytes: [N]u8) [2 + (N * 2)]u8 {
     const encoded = std.fmt.bytesToHex(bytes, .lower);
     @memcpy(out[2..], encoded[0..]);
     return out;
-}
-
-fn endpointWithoutTrailingSlash(endpoint: []const u8) []const u8 {
-    var end = endpoint.len;
-    while (end > 0 and endpoint[end - 1] == '/') : (end -= 1) {}
-    return endpoint[0..end];
 }
 
 fn getDataField(value: std.json.Value) !std.json.Value {

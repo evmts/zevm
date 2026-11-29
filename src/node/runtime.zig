@@ -33,6 +33,9 @@ const blob_kzg = @import("../blob_kzg.zig");
 const beacon_api = @import("../beacon_api.zig");
 const light_proof = @import("../light_proof.zig");
 const light_history = @import("../light_history.zig");
+const light_endpoints = @import("../light_endpoints.zig");
+const light_follow = @import("../light_follow.zig");
+const light_subscriptions = @import("../light_subscriptions.zig");
 const tx_encoding = @import("../transaction_encoding.zig");
 const log = @import("../log.zig");
 const telemetry = @import("../telemetry.zig");
@@ -309,6 +312,8 @@ pub const LightModeState = struct {
     checkpoint_store: ?platform_mod.CheckpointStore = null,
     /// Last checkpoint written to (or loaded from) `checkpoint_dir`.
     persisted_checkpoint: ?[32]u8 = null,
+    /// Bounded backoff between automatic re-syncs after `status = "error"`.
+    recovery: light_endpoints.Backoff = .{},
 
     pub fn deinit(self: *LightModeState, allocator: std.mem.Allocator) void {
         if (self.checkpoint_dir) |dir| allocator.free(dir);
@@ -1621,6 +1626,8 @@ pub const NodeRuntime = struct {
             self.runtime_mutex.unlock();
             log.err(.consensus_sync, "light_sync_background_failed error={s}", .{@errorName(err)});
         };
+        // Follows the verified head and recovers from `error` until stopped.
+        light_follow.run(self);
     }
 
     fn runLightStartupSyncDetached(self: *NodeRuntime) !void {
@@ -1755,17 +1762,30 @@ pub const NodeRuntime = struct {
     pub fn advanceLightSync(self: *NodeRuntime) !void {
         defer self.emitLightModeTransitions();
         const light = if (self.light) |*state| state else return error.NotLightMode;
-        try light.engine.advance(self.allocator);
+        const previous_head = light.optimisticHead();
+        // Publish consensus, safe slot, and retained heads together. An
+        // endpoint can fail after the engine has applied a finality update.
+        var engine = light.engine;
+        engine.advance(self.allocator) catch |err| {
+            light.engine.active_endpoint = engine.active_endpoint;
+            light.engine.consecutive_advance_failures = engine.consecutive_advance_failures;
+            return err;
+        };
+        try light.retained_heads.ensureUnusedCapacity(self.allocator, 2);
+        light.engine = engine;
         light.safe_slot = light.finalizedSlot();
         self.head_block_number = light.engine.store.optimistic_header.execution.block_number;
         try light.recordCurrentHeads(self.allocator);
         light.persistLatestCheckpoint(self.allocator);
+        light_subscriptions.publishAdvance(self, previous_head);
     }
 
     pub fn refreshLightSyncForRequest(self: *NodeRuntime) !void {
         defer self.emitLightModeTransitions();
         const light = if (self.light) |*state| state else return error.NotLightMode;
-        if (!light.advance_on_request or !light.ready()) return;
+        if (!light.advance_on_request) return;
+        _ = light_follow.recoverIfDue(self);
+        if (!light.ready()) return;
         // A verified store already exists: a failed advance (beacon API
         // timeout, transient HTTP error) must not take reads offline. Serve
         // from the last verified heads and retry on the next request.
@@ -1778,7 +1798,9 @@ pub const NodeRuntime = struct {
     pub fn refreshLightSyncForStatus(self: *NodeRuntime) void {
         defer self.emitLightModeTransitions();
         const light = if (self.light) |*state| state else return;
-        if (!light.advance_on_request or !light.ready()) return;
+        if (!light.advance_on_request) return;
+        _ = light_follow.recoverIfDue(self);
+        if (!light.ready()) return;
         self.advanceLightSync() catch |err| {
             log.debug(.consensus_sync, "light_sync_status_refresh_failed error={s}", .{@errorName(err)});
         };
@@ -5733,6 +5755,8 @@ fn initLightModeState(
     services: platform_mod.PlatformServices,
 ) !LightModeState {
     if (config.consensus_rpc_url.len == 0) return error.MissingConsensusRpcUrl;
+    try light_endpoints.validateCount(config.consensus_rpc_url);
+    if (config.proof_rpc_url) |list| try light_endpoints.validateCount(list);
 
     const consensus_rpc_url = try allocator.dupe(u8, config.consensus_rpc_url);
     errdefer allocator.free(consensus_rpc_url);

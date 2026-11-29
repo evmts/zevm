@@ -71,7 +71,8 @@ Native startup takes `network`, `consensusRpcUrl`, and `executionRpcUrl`, plus o
 - `eth_getBalance`, `eth_getCode`, `eth_getStorageAt`, and `eth_getTransactionCount` via state proofs
 - `eth_call`, `eth_estimateGas`, and `eth_createAccessList` via local EVM execution over verified state
 - `eth_getBlockByNumber`, `eth_getBlockByHash`, `eth_getTransactionByHash`, `eth_getBlockReceipts`, `eth_getTransactionReceipt`, and `eth_getLogs` over authenticated data from verified history
-- `eth_gasPrice`, `eth_maxPriorityFeePerGas`, and `eth_blobBaseFee` for fee quotes
+- `eth_gasPrice`, `eth_maxPriorityFeePerGas`, and `eth_blobBaseFee` for fee quotes, and `eth_feeHistory` over up to 64 verified headers
+- `eth_subscribe` and `eth_unsubscribe` over WebSocket for `newHeads` and `logs`, sent as consensus sync verifies each new head
 - `eth_sendRawTransaction` for relay via the configured execution endpoint
 
 Method-level support and exact alias handling are defined in:
@@ -83,6 +84,8 @@ Method-level support and exact alias handling are defined in:
 ## Browser WASM
 
 Import `createWasmLightClient` from `@evmts/zevm/browser` and supply Beacon and execution endpoints that permit browser requests from your origin. The reactor verifies BLS signatures and execution proofs in WASM. JavaScript uses standard `fetch()` to fulfill the reactor's HTTP requests. If the Beacon endpoint sends its consensus version only as a header, its CORS policy must expose `Eth-Consensus-Version`.
+
+`consensusRpcUrl` and `executionRpcUrl` each accept a single URL, a comma-separated list, or an ordered array of up to eight HTTP(S) URLs. Each URL's query parameters stay with that provider. Beacon sync and verified execution reads can fall back to another endpoint. A transaction submission uses the active execution endpoint once per request.
 
 ```js
 import { createWasmLightClient } from "@evmts/zevm/browser";
@@ -114,7 +117,9 @@ Operational guidance:
 - `ready` is non-monotonic: after `ready = true`, ZEVM can transition back to `ready = false` if `status` leaves `synced` or slot coherence no longer holds (`finalizedSlot <= safeSlot <= optimisticSlot`)
 - `eth_chainId` is available before readiness
 - while not ready, head-dependent methods return `-32011`
-- if status remains `error`, verify `network`, `consensusRpcUrl`, `executionRpcUrl`, and checkpoint inputs, then restart
+- `error` recovers without a restart: ZEVM re-syncs from the last verified finalized checkpoint with bounded exponential backoff (1 second doubling to 60 seconds)
+- if status remains `error`, every configured endpoint is failing or serving unverifiable data: verify `network`, `consensusRpcUrl`, `executionRpcUrl`, and checkpoint inputs
+- `consensusRpcUrl` and `executionRpcUrl` each accept a comma-separated fallback list; a failed or unverifiable response moves the request to the next URL, and every response is verified
 - `zevm_lightSyncStatus` observability uses slot fields `optimisticSlot`, `safeSlot`, and `finalizedSlot`; while ready, expect `finalizedSlot <= safeSlot <= optimisticSlot`
 
 Canonical readiness/proof contract:
@@ -155,7 +160,7 @@ Startup checkpoint precedence:
 
 Operational notes:
 
-- persisted checkpoint file lifecycle is operator-managed
+- ZEVM writes each newly verified finalized checkpoint to `checkpointDir/checkpoint` atomically, so a restart resumes from the latest verified root
 - baked defaults are release/build-specific and can rotate
 - `checkpointSource` in `zevm_lightSyncStatus` reports which startup source won precedence
 
@@ -203,7 +208,7 @@ Use JSON-RPC reference pages for exact method signatures, params, payloads, and 
 | Trusted compatibility aliases (`anvil_*`, selected `hardhat_*`, selected `evm_*`) | yes | no | [ZEVM Controls](../reference/json-rpc/dev-controls), [Transactions And Mining](../reference/json-rpc/transactions-and-mining) |
 | Optional Engine API listener (`engine_*`) | yes, only when enabled at trusted startup | no (`-32010`) | [Trusted-Mode Configuration](../reference/configuration/trusted-mode#engine-api-listener) |
 | Filter lifecycle (`eth_newFilter`, `eth_newBlockFilter`, `eth_newPendingTransactionFilter`, `eth_getFilterChanges`, `eth_getFilterLogs`, `eth_uninstallFilter`) | yes | no (`-32010`) | [Blocks, Receipts, And Logs](../reference/json-rpc/blocks-receipts-and-logs) |
-| Subscriptions (`eth_subscribe`, `eth_unsubscribe`) | WebSocket only | `-32010` over WebSocket | [JSON-RPC Overview](../reference/json-rpc/overview) |
+| Subscriptions (`eth_subscribe`, `eth_unsubscribe`) | WebSocket only | WebSocket only: `newHeads` and `logs`; `newPendingTransactions` returns `-32010` | [JSON-RPC Overview](../reference/json-rpc/overview) |
 | WebSocket transport | Supported | Supported | [JSON-RPC Overview](../reference/json-rpc/overview) |
 | Historical tracing | Supported | `-32010` | [Simulation](../reference/json-rpc/simulation) |
 
@@ -1028,7 +1033,7 @@ When `--checkpoint` or a non-null `mode.light.checkpoint` is provided, that expl
 `checkpointSource` in `zevm_lightSyncStatus` reports which source won at startup:
 
 - `explicit`: selected from CLI `--checkpoint` or config `mode.light.checkpoint`
-- `persisted`: selected from operator-managed `checkpointDir/checkpoint`
+- `persisted`: selected from `checkpointDir/checkpoint`, which ZEVM keeps at the latest verified finalized checkpoint
 - `default`: selected from baked network default when explicit and persisted inputs are absent
 - this value is startup-source metadata and remains stable for the process lifetime
 
@@ -1086,7 +1091,7 @@ Example with explicit checkpoint:
 
 When `--checkpoint-dir` and `mode.light.checkpointDir` are both unset, ZEVM resolves `checkpointDir` to `.zevm/checkpoints/<network>`, so the default persisted startup path is `.zevm/checkpoints/<network>/checkpoint` (for this page: `.zevm/checkpoints/sepolia/checkpoint`). See [Light-Mode Configuration](../reference/configuration/light-mode#cli-and-config-field-map) for path-resolution details.
 
-If using persisted startup input, write 64 hex characters (no `0x`) to `checkpointDir/checkpoint`. This file is operator-managed startup input: ZEVM does not create, update, or delete it during runtime. Persisted startup input is considered only when both explicit checkpoint inputs (`--checkpoint`, `mode.light.checkpoint`) are absent.
+ZEVM writes each newly verified finalized checkpoint to `checkpointDir/checkpoint` with an atomic replace, so a restart without an explicit checkpoint resumes from the latest verified root. To seed the file yourself, write 64 hex characters (no `0x`) before startup. Persisted startup input is considered only when both explicit checkpoint inputs (`--checkpoint`, `mode.light.checkpoint`) are absent.
 
 ```bash
 CHECKPOINT_DIR=.zevm/checkpoints/sepolia
@@ -1813,8 +1818,8 @@ Use this mapping for both light-mode `eth_chainId` and startup handshake root va
 | CLI flag | Config field | Type | Default |
 | --- | --- | --- | --- |
 | `--network` | `mode.light.network` | `mainnet`, `sepolia`, `holesky`, `hoodi` | `mainnet` |
-| `--consensus-rpc-url` | `mode.light.consensusRpcUrl` | Beacon API URL | required |
-| `--execution-rpc-url` | `mode.light.executionRpcUrl` | Execution JSON-RPC URL with `eth_getProof`/`eth_getCode` | `consensusRpcUrl` |
+| `--consensus-rpc-url` | `mode.light.consensusRpcUrl` | Beacon API URL, or comma-separated fallback list (up to 8) | required |
+| `--execution-rpc-url` | `mode.light.executionRpcUrl` | Execution JSON-RPC URL with `eth_getProof`/`eth_getCode`, or comma-separated fallback list (up to 8) | `consensusRpcUrl` |
 | `--checkpoint` | `mode.light.checkpoint` | `0x`-prefixed 32-byte hash | none |
 | `--checkpoint-dir` | `mode.light.checkpointDir` | directory path | `.zevm/checkpoints/<network>` |
 | `--max-checkpoint-age-seconds` | `mode.light.maxCheckpointAgeSeconds` | `u64` | `1209600` |
@@ -1886,7 +1891,7 @@ When step 1 or step 2 wins, `zevm_lightSyncStatus.checkpointSource` is `explicit
 `checkpointSource` interpretation:
 
 - `explicit`: selected from user-provided checkpoint input (`--checkpoint` or `mode.light.checkpoint`; CLI wins when both are set)
-- `persisted`: selected from operator-managed `checkpointDir/checkpoint`
+- `persisted`: selected from `checkpointDir/checkpoint`, which ZEVM keeps at the latest verified finalized checkpoint
 - `default`: selected baked network default after no explicit or persisted startup checkpoint input is present
 
 Operator runbook cross-link: [Run Light Mode -> Choose Startup Checkpoint Input](../../quickstart/run-light-mode#2-choose-startup-checkpoint-input) and [Run Light Mode -> Check Readiness With `zevm_lightSyncStatus`](../../quickstart/run-light-mode#3-check-readiness-with-zevm_lightsyncstatus).
@@ -1899,9 +1904,9 @@ The baked default checkpoint is a startup precedence input, not a frozen public 
 Baked default values are bundled per ZEVM release/build and may rotate across releases.
 For published release identifiers, release-specific baked defaults are published in `light-default-checkpoints.json`; see [Canonical Specs And Docs-First Process](../specs-and-process#release-metadata-records), [Release Metadata Runbook](../release-metadata-runbook), and [ZEVM release metadata](https://github.com/evmts/zevm/releases).
 If a build has no published `light-default-checkpoints.json`, treat it as an unpublished source-build boundary and provide an explicit checkpoint when deterministic startup selection is required.
-Phase-1 persisted checkpoint contract: `checkpointDir/checkpoint` is startup input only. ZEVM does not create, update, or delete it during runtime, and runtime `lastCheckpoint` progression is not persisted there.
+Persisted checkpoint contract: `checkpointDir/checkpoint` is startup input and runtime output. ZEVM writes each newly verified finalized checkpoint root to `checkpointDir/checkpoint` with an atomic replace (temporary file, `fsync`, rename), so a restart resumes from the latest verified root. An unverified root is never written, and a write failure is logged without changing `status`.
 Operators who want persisted-source startup behavior (`checkpointSource = "persisted"`) must provision and manage `checkpointDir/checkpoint` themselves; ZEVM does not auto-populate it.
-ZEVM does not auto-create `checkpointDir` during startup.
+ZEVM does not create `checkpointDir` during startup checkpoint selection. The first verified checkpoint write creates it.
 
 Operator audit procedure for baked defaults on a running binary:
 
@@ -1994,7 +1999,7 @@ Checkpoint format bridge:
 - unreadable file is a startup failure before opening the HTTP listener
 - malformed content is a startup failure before opening the HTTP listener
 - malformed/corrupt explicit checkpoint input or persisted checkpoint content maps to startup-reserved code `-32013` (startup/pre-listener surface, not a runtime method error)
-- file lifecycle is operator-managed; ZEVM does not auto-create or rotate this file
+- ZEVM rotates this file itself as finality advances; operators may also seed or replace it between restarts
 
 Operator procedure to seed and rotate `checkpointDir/checkpoint`:
 
@@ -2050,7 +2055,7 @@ mv "$CHECKPOINT_DIR/checkpoint.next" "$CHECKPOINT_DIR/checkpoint"
 - `syncing`: startup validation passed and listener is live, but readiness gate is closed
 - `synced`: readiness gate is open and readiness-gated reads are serviceable while verified-head ordering holds (`finalized <= safe <= latest`) and slot ordering holds (`finalizedSlot <= safeSlot <= optimisticSlot`)
 - `error`: readiness gate is closed; while this state holds, `eth_blockNumber` and proof-backed reads fail with `-32011`
-- do not assume operator-free recovery from a persistent `error`; if it persists, verify `network`, `consensusRpcUrl`, `executionRpcUrl`, and checkpoint inputs, then restart ZEVM
+- `error` recovers automatically: ZEVM re-syncs from the last verified finalized checkpoint with bounded exponential backoff (1 second doubling to 60 seconds). If `error` persists, every configured endpoint is failing or serving unverifiable data: verify `network`, `consensusRpcUrl`, `executionRpcUrl`, and checkpoint inputs. A restart is needed only to change configuration.
 
 Readiness semantics and selector contracts are defined in [Verified Light-Mode Reads](../json-rpc/verified-light-mode-reads#readiness-and-proof-rules).
 
@@ -2336,9 +2341,9 @@ Baked default values are bundled per ZEVM release/build and may rotate across re
 This docs page specifies selection behavior and precedence, not immutable checkpoint constants.
 For published release identifiers, release-specific baked defaults are published in `light-default-checkpoints.json`; use [Release Metadata Runbook](../release-metadata-runbook) and [ZEVM release metadata](https://github.com/evmts/zevm/releases) for exact release/build boundaries, provenance, and default-checkpoint audit flow.
 If a build has no published `light-default-checkpoints.json`, treat it as an unpublished source-build boundary and provide an explicit checkpoint when deterministic startup selection is required.
-Phase-1 persisted checkpoint contract: `checkpointDir/checkpoint` is startup input only. ZEVM does not create, update, or delete it during runtime, and runtime `lastCheckpoint` progression is not persisted there.
+Persisted checkpoint contract: `checkpointDir/checkpoint` is startup input and runtime output. ZEVM writes each newly verified finalized checkpoint root to `checkpointDir/checkpoint` with an atomic replace (temporary file, `fsync`, rename), so a restart resumes from the latest verified root. An unverified root is never written.
 Operators who want persisted-source startup behavior (`checkpointSource = "persisted"`) must provision and manage `checkpointDir/checkpoint` themselves; ZEVM does not auto-populate it.
-ZEVM does not auto-create `checkpointDir` during startup.
+ZEVM does not create `checkpointDir` during startup checkpoint selection. The first verified checkpoint write creates it.
 Selected startup checkpoint input must match the selected light network; mismatch is startup failure before opening the HTTP listener.
 
 Checkpoint age policy for the selected startup checkpoint:
@@ -2379,7 +2384,7 @@ In light mode:
 - `status = "synced"` is the only state where `ready = true`; readiness transitions to `true` only after synced state with verified optimistic, safe, and finalized heads
 - while `ready = true`, verified heads maintain `finalized <= safe <= latest`
 - on any sync-state degradation from ready conditions (including slot coherence no longer holding: `finalizedSlot <= safeSlot <= optimisticSlot`), ZEVM sets `ready = false` immediately before serving readiness-gated calls
-- `status = "error"` keeps `ready = false`; if persistent, operators should verify `network`, `consensusRpcUrl`, `executionRpcUrl`, and checkpoint inputs, then restart
+- `status = "error"` keeps `ready = false` and recovers automatically with bounded backoff; if it persists, verify `network`, `consensusRpcUrl`, `executionRpcUrl`, and checkpoint inputs
 
 ## Startup Failures
 
@@ -3168,7 +3173,8 @@ Result rules:
 
 ## Mode Gating
 
-- `eth_accounts`, `eth_coinbase`, `eth_feeHistory`, `eth_getStorageValues`, `eth_getProof`, and `eth_config` are trusted-mode only and return `-32010` in light mode.
+- `eth_accounts`, `eth_coinbase`, `eth_getStorageValues`, `eth_getProof`, and `eth_config` are trusted-mode only and return `-32010` in light mode.
+- `eth_feeHistory` is also served in light mode from verified headers, with a maximum effective `blockCount` of `64`. See [Verified Light-Mode Reads](./verified-light-mode-reads).
 - The account and head reads above and `eth_gasPrice`, `eth_maxPriorityFeePerGas`, and `eth_blobBaseFee` are available in light mode with a separate contract and distinct error surface: [Verified Light-Mode Reads](./verified-light-mode-reads).
 
 ## Example: `eth_getBalance`
@@ -3624,7 +3630,7 @@ In JSON-RPC docs, the current public ZEVM RPC contract is:
 - HTTP headers are capped by an `8,192` byte read buffer; oversized or malformed headers close the connection without a JSON-RPC body
 - listener concurrency is bounded at `64` active TCP connections; each connection has `15,000` ms read and write socket timeouts
 - slow clients do not block unrelated accepted clients; JSON-RPC handler dispatch is serialized within one ZEVM process to protect runtime state
-- WebSocket accepts single requests and batches in text messages. Trusted-mode clients can call `eth_subscribe` for `newHeads`, `logs` with optional `address` and `topics`, or `newPendingTransactions` with an optional full-transaction boolean. Notifications arrive as `eth_subscription` messages. Call `eth_unsubscribe` with the returned ID to stop one subscription. HTTP calls to either method return `-32601`.
+- WebSocket accepts single requests and batches in text messages. Clients can call `eth_subscribe` for `newHeads`, `logs` with optional `address` and `topics`, or `newPendingTransactions` with an optional full-transaction boolean. Light mode serves `newHeads` and `logs` from consensus-verified heads and returns `-32010` for `newPendingTransactions`. Notifications arrive as `eth_subscription` messages. Call `eth_unsubscribe` with the returned ID to stop one subscription. HTTP calls to either method return `-32601`.
 - For transport-level debugging/remediation of `404`/`405`/`413`/`415`/`204`, see [Troubleshooting -> HTTP Transport Statuses (JSON-RPC)](../../quickstart/troubleshooting#http-transport-statuses-json-rpc)
 
 HTTP and WebSocket share ZEVM’s JSON-RPC parser and dispatcher. Notification-only HTTP requests return `204`. Notification-only WebSocket requests produce no response frame.
@@ -4267,7 +4273,7 @@ This page lists surfaces intentionally outside the current public ZEVM contract.
 Not part of the current contract:
 
 - Debug tracers other than the default struct logger and historical `callTracer`. See [Simulation](./simulation).
-- WebSocket subscription topics other than `newHeads`, `logs`, and `newPendingTransactions`.
+- WebSocket subscription topics other than `newHeads`, `logs`, and `newPendingTransactions`. Light mode serves `newHeads` and `logs`; `newPendingTransactions` returns `-32010` there because light mode has no transaction pool.
 
 ### Integrator Error Boundaries
 
@@ -4282,7 +4288,7 @@ Not part of the current contract:
 
 ### Mode-gated trusted-only read extensions
 
-- `eth_accounts`, `eth_coinbase`, `eth_feeHistory`, `eth_getProof`, and `eth_getStorageValues` are trusted-only
+- `eth_accounts`, `eth_coinbase`, `eth_getProof`, and `eth_getStorageValues` are trusted-only
 - in light mode, well-formed requests to those methods return JSON-RPC `-32010` (unsupported in active mode)
 
 ### Mode-gated trusted-only compatibility utilities
@@ -4401,7 +4407,7 @@ This page defines the exact light-mode JSON-RPC contract.
   4. when `ready = true`, numeric selector outside retained set `{0}` union `[max(1, H - 8190), H]` -> `-32602`
   5. when `ready = true`, malformed upstream proof payload -> `-32015`
   6. when `ready = true`, well-formed proof payload that fails verification against resolved state root -> `-32014`
-- `status = "error"` is an operator-recovery state: remediate the underlying startup/sync input issue, then restart the ZEVM process before expecting readiness-gated reads to recover
+- `status = "error"` recovers automatically: ZEVM re-syncs from the last verified finalized checkpoint with bounded exponential backoff (1 second doubling to 60 seconds) and sets `ready = true` once a fully verified store exists. No restart is needed.
 - phase-1 operator-facing startup inputs are `network`, `consensusRpcUrl`, and `executionRpcUrl`, with optional checkpoint controls (`checkpoint`, `checkpointDir`, `maxCheckpointAgeSeconds`, `strictCheckpointAge`); for startup consensus-network handshake details, see [Light-Mode Configuration](../configuration/light-mode#validation-rules) and [Run Light Mode](../../quickstart/run-light-mode#1-start-light-mode)
 
 ## `zevm_lightSyncStatus` Result
@@ -4434,7 +4440,7 @@ Field rules:
 - `network`: `mainnet`, `sepolia`, `holesky`, or `hoodi`
 - `checkpointSource`: startup checkpoint-source winner
 - `checkpointSource = "explicit"`: startup used user-provided checkpoint input (`--checkpoint` or `mode.light.checkpoint`; CLI wins if both are supplied)
-- `checkpointSource = "persisted"`: startup used operator-managed `checkpointDir/checkpoint`
+- `checkpointSource = "persisted"`: startup used `checkpointDir/checkpoint`, which ZEVM keeps at the latest verified finalized checkpoint
 - `checkpointSource = "default"`: startup used baked network default after no explicit or persisted startup checkpoint input was present
 - operators get `checkpointSource = "persisted"` only when they provide/manage `checkpointDir/checkpoint` themselves; ZEVM does not auto-populate that file
 - `checkpointSource` is startup-source metadata only: it remains stable for the process lifetime and does not change when `lastCheckpoint` advances during sync
@@ -4460,6 +4466,20 @@ Operator runbook cross-link: [Run Light Mode -> Choose Startup Checkpoint Input]
 - Block and transaction queries authenticate the execution header RLP and signed transaction trie. Receipt queries reconstruct the receipts trie, and `eth_getLogs` filters the authenticated logs.
 - `eth_gasPrice` combines the verified base fee with a bounded `eth_maxPriorityFeePerGas` suggestion. `eth_blobBaseFee` uses the verified excess blob gas and the network fork schedule.
 - `eth_sendRawTransaction` validates a signed envelope and relays it to the configured execution endpoint.
+- `eth_feeHistory` reads base fees, gas ratios, and blob fees from verified headers. It authenticates each older header by the parent hash of its verified child, and computes `reward` rows from receipts verified against the header. The maximum effective `blockCount` is `64`.
+
+## Subscriptions
+
+Over WebSocket, light mode serves `eth_subscribe` for `newHeads` and `logs`.
+
+- `newHeads` sends each execution header that consensus sync newly verifies, oldest first. Each header is authenticated by its RLP hash against the Beacon-verified block hash or the parent hash of a verified child. One advance sends at most 32 blocks.
+- `logs` sends matching logs from each such block. Logs come from receipts verified against the header's receipt trie root and bloom.
+- `newPendingTransactions` returns `-32010`. Light mode has no transaction pool, and an upstream pending feed cannot be verified against a consensus commitment.
+- A block that fails verification on every execution endpoint is not sent.
+
+## Endpoint Fallback
+
+`consensusRpcUrl` and `executionRpcUrl` each accept a comma-separated list of up to 8 URLs. A request that fails in transport or returns data that fails verification is repeated on the next URL. The endpoint that answered stays active. Every response is verified, so a fallback endpoint needs no more trust than the primary.
 
 The [JSON-RPC contract](https://github.com/evmts/zevm/blob/main/docs/specs/json-rpc-contract.md#13-light-mode-methods) defines the complete method inventory and parameters.
 
@@ -4468,14 +4488,14 @@ The [JSON-RPC contract](https://github.com/evmts/zevm/blob/main/docs/specs/json-
 In light mode, these supported trusted-mode method families are mode-gated and return `-32010`:
 
 - `eth_simulateV1` and `testing_buildBlockV1`
-- trusted-only read extensions such as `eth_feeHistory`, `eth_getProof`, and `eth_getStorageValues`
+- trusted-only read extensions such as `eth_getProof` and `eth_getStorageValues`
 - local transaction signing and managed-account submission (`eth_sendTransaction`)
 - mining, snapshots, mutation controls, impersonation controls
 - block transaction counts, transaction-by-block-index queries, filter lifecycle, and debug/raw inspection
 
 Out-of-contract note:
 
-- Tracing, filter lifecycle, and WebSocket subscriptions return `-32010` in light mode.
+- Tracing, filter lifecycle, and the `newPendingTransactions` subscription return `-32010` in light mode.
 
 Transport note:
 
@@ -5727,8 +5747,8 @@ It defines:
 - startup checkpoint precedence fallthrough is absence-driven only; once a checkpoint source is selected, any validation/derivation failure for that selected source is startup failure before listening and must not trigger fallback to lower-precedence sources
 - if `${resolvedCheckpointDir}/checkpoint` exists but is unreadable, startup fails before listening
 - malformed initial checkpoint input or malformed readable persisted checkpoint file is startup failure before listening
-- ZEVM does not auto-create `${resolvedCheckpointDir}` during startup
-- in phase 1, `${resolvedCheckpointDir}/checkpoint` is startup input only; ZEVM does not create, update, or delete this file after the HTTP listener has started
+- ZEVM does not create `${resolvedCheckpointDir}` during startup checkpoint selection; the first verified checkpoint write creates it
+- ZEVM writes each newly verified finalized checkpoint root to `${resolvedCheckpointDir}/checkpoint` with an atomic replace (temporary file, `fsync`, rename), so a restart resumes from the latest verified root; an unverified root is never written
 - `-32012` and `-32013` remain reserved at runtime and are not emitted after the HTTP listener has started
 
 ## 6. Selector And Mode Semantics
@@ -6764,6 +6784,7 @@ See section 15 for additional tracer programs outside the trusted-mode contract.
 | `eth_getLogs` | `[filter]` as in section 8.4 | matching authenticated logs | light-mode proof errors |
 | `eth_sendRawTransaction` | `[rawTx]` | locally computed transaction hash confirmed by the execution endpoint | `-32602` for malformed envelope, and relay or light-mode proof errors |
 | `eth_gasPrice`, `eth_maxPriorityFeePerGas`, `eth_blobBaseFee` | `[]` or omitted | `QuantityHex` | `-32602` for non-empty params and light-mode proof errors |
+| `eth_feeHistory` | `[blockCount, newestBlock, rewardPercentiles?]` where `newestBlock` is `LightBlockSelector` | `FeeHistoryResult` as in section 11 | `-32602`, `-32010` for `pending`, `-32011`, `-32015`, `-32014` |
 
 Rules:
 
@@ -6774,7 +6795,8 @@ Rules:
 - A lookup without an authenticated block or transaction result fails with `-32014`. An upstream `null` cannot establish historical absence.
 - Raw transaction relay validates the signed encoding locally. The execution endpoint controls admission and propagation.
 - Gas-price quotes use the verified execution base fee and a bounded priority-fee suggestion. The blob fee uses the verified excess blob gas and the active fork schedule.
-- Light mode returns `-32010` for trusted-mode mutation, signing, mining, impersonation, snapshot/revert, txpool, filter lifecycle, and WebSocket subscription controls, as well as `eth_getProof`, `eth_feeHistory`, `eth_getStorageValues`, `eth_simulateV1`, `testing_buildBlockV1`, `debug_traceCall`, `debug_traceTransaction`, `debug_traceBlockByNumber`, `debug_traceBlockByHash`, block transaction counts, and transaction-by-block-index methods.
+- `eth_feeHistory` in light mode uses the validation rules of section 11 with a `LightBlockSelector`. It authenticates the newest header through the light store and each older header through the parent hash of its verified child. `baseFeePerGas`, `gasUsedRatio`, `baseFeePerBlobGas`, and `blobGasUsedRatio` come from those headers. The trailing next-block entries apply the EIP-1559 and EIP-4844 update rules to the newest verified header, with the next block assumed one slot later. `reward` rows come from receipts verified against each header's receipt trie root. The maximum effective `blockCount` in light mode is `64`; a larger count is truncated without an error, and the range is truncated at genesis.
+- Light mode returns `-32010` for trusted-mode mutation, signing, mining, impersonation, snapshot/revert, txpool, and filter lifecycle controls, the `newPendingTransactions` subscription, as well as `eth_getProof`, `eth_getStorageValues`, `eth_simulateV1`, `testing_buildBlockV1`, `debug_traceCall`, `debug_traceTransaction`, `debug_traceBlockByNumber`, `debug_traceBlockByHash`, block transaction counts, and transaction-by-block-index methods.
 - proof-backed read evaluation order in light mode is exact:
   1. malformed tuple/field/encoding input (including malformed selector token) -> `-32602`
   2. selector `pending` -> `-32010`
@@ -6785,7 +6807,9 @@ Rules:
 - head-dependent methods return `-32011` while syncing after input validation and selector-support checks
 - once ready: `eth_blockNumber` returns light-mode `latest` head number
 - light-mode numeric selector acceptance is exactly the retained-history rule in section 6.2
-- in phase 1, `${resolvedCheckpointDir}/checkpoint` is startup input only; `lastCheckpoint` runtime progression is not persisted to this file
+- `${resolvedCheckpointDir}/checkpoint` is both startup input and runtime output: `lastCheckpoint` progression is written to it atomically after verification, and startup precedence (explicit, then persisted, then baked default) is unchanged
+- `consensusRpcUrl` and `executionRpcUrl` each accept one URL or a comma-separated fallback list of up to 8 URLs. A failed or unverifiable response moves the request to the next URL. Every response is verified, and a request fails with its normal code when every endpoint fails.
+- `status = "error"` recovers automatically: ZEVM re-syncs from the last verified finalized checkpoint with bounded exponential backoff (1 to 60 seconds) and no restart
 - phase-1 operator-facing light-mode startup inputs are `network`, `consensusRpcUrl`, `executionRpcUrl`, `checkpoint`, `checkpointDir`, `maxCheckpointAgeSeconds`, and `strictCheckpointAge`
 - `executionRpcUrl` is the execution JSON-RPC source for proofs, block and receipt data, fee suggestions, and transaction relay
 - deferred method families are listed in section 15
@@ -6800,7 +6824,15 @@ Rules:
 
 The server sends `{"jsonrpc":"2.0","method":"eth_subscription","params":{"subscription":"0x…","result":…}}`. Heads use the block header fields from `eth_getBlockByNumber`. Logs use the `eth_getLogs` shape and accept the same `address` and positional `topics` filters. Pending transactions default to hashes. Set `fullTransactions` to true for pending transaction objects. Closing the connection removes its subscriptions. Slow clients with a full notification queue are disconnected.
 
-Both methods return `-32601` over HTTP. Valid WebSocket subscription requests return `-32010` in light mode.
+Both methods return `-32601` over HTTP.
+
+Light mode supports `newHeads` and `logs`:
+
+- `newHeads` sends each execution header that consensus sync newly verifies, oldest first. The header is fetched from the execution endpoint and authenticated by its RLP hash against the Beacon-verified block hash. When sync advances by more than one block, each intermediate header is authenticated by the parent hash of its verified child. At most 32 blocks are sent for one advance; older blocks of a larger jump are skipped. A new head on a different branch at or below the previous height sends that head only.
+- `logs` sends the logs of each such block that match the subscription filter. The verified header bloom skips blocks that cannot match. For a candidate block the client reconstructs the receipt trie and sends logs from its authenticated contents, as `eth_getLogs` does. Light mode sends no `removed: true` notifications.
+- A block that fails verification on every configured execution endpoint is not sent.
+- `["newPendingTransactions", ...]` returns `-32010` in light mode: light mode has no transaction pool, and an upstream pending feed cannot be verified against a consensus commitment. Malformed params return `-32602` before the mode check.
+- A native light node advances verified heads in the background once per slot, so notifications do not depend on other requests.
 
 ## 15. Unsupported Public Surface
 
@@ -7044,7 +7076,7 @@ In this PRD, phase-1 scope is declared in sections 3.1, 3.3, 3.4, and 3.5, with 
 
 - startup and configuration for trusted and light mode
 - HTTP and RFC 6455 WebSocket JSON-RPC 2.0 transports
-- trusted-mode WebSocket subscriptions for canonical heads, logs, and pending transactions
+- WebSocket subscriptions: trusted mode serves canonical heads, logs, and pending transactions; light mode serves `newHeads` and `logs` from consensus-verified heads
 - phase-1 trusted-mode JSON-RPC inventory includes standard reads (`eth_chainId`, `eth_blockNumber`, account/code/storage/proof reads, pricing/fee reads including `eth_feeHistory`), execution simulation and testing (`eth_call`, `eth_estimateGas`, `eth_createAccessList`, `eth_simulateV1`, `testing_buildBlockV1`, `debug_traceCall`, `debug_traceTransaction`, `debug_traceBlockByNumber`, `debug_traceBlockByHash`), submission (`eth_sendTransaction`, `eth_sendRawTransaction`), canonical block/receipt/log/access-list queries and filter lifecycle methods (`eth_newBlockFilter`, `eth_newPendingTransactionFilter`, `eth_newFilter`, `eth_getFilterChanges`, `eth_getFilterLogs`, `eth_uninstallFilter`), debug/raw inspection, Engine API listener methods, txpool methods, compatibility utilities, and trusted controls under canonical `zevm_*` methods (mining, snapshot/revert, state mutation, impersonation, and time controls); canonical tuples/errors are under `Trusted-Mode Standard Methods` and `Trusted-Mode zevm_* Methods` in `docs/specs/json-rpc-contract.md`
 - light mode provides account and storage proofs, local EVM simulation, authenticated execution data queries, fee suggestions, and raw signed transaction relay. The exact method inventory is defined under `Light-Mode Methods` in `docs/specs/json-rpc-contract.md`.
 - light-mode RPCs that depend on a verified head require readiness (`-32011`).
@@ -7053,7 +7085,7 @@ In this PRD, phase-1 scope is declared in sections 3.1, 3.3, 3.4, and 3.5, with 
 
 ### 3.2 Out of scope
 
-- `eth_feeHistory`, local signing, and local mining in light mode
+- local signing, local mining, and `newPendingTransactions` subscriptions in light mode (light mode has no transaction pool, so a pending-transaction feed has no verified source)
 - packaged binary distribution and installer/distribution-channel guarantees
 
 ### 3.3 Phase-1 source and package installation contract
@@ -7305,6 +7337,9 @@ Light readiness rule:
 - `zevm_lightSyncStatus` fields/invariants (including `ready`/`status` coupling, `checkpointSource`, `lastCheckpoint`, slot-field constraints, and lifecycle implications) are defined canonically in section 10 and apply uniformly to light-mode behavior in this section
 - phase-1 operator-facing light-mode startup inputs are `--network`, `--consensus-rpc-url`, `--execution-rpc-url`, `--checkpoint`, `--checkpoint-dir`, `--max-checkpoint-age-seconds`, and `--strict-checkpoint-age`
 - `--execution-rpc-url` is the execution JSON-RPC source used for proof-backed execution reads
+- `--consensus-rpc-url` and `--execution-rpc-url` each accept one URL or a comma-separated list of up to 8 URLs; the first entry is the primary endpoint
+- endpoint fallback: when a Beacon request or the verification of its response fails, consensus sync repeats the step on the next Beacon URL; when an execution read fails in transport, returns a malformed payload, or fails proof verification, the request is repeated on the next execution URL; each list is tried once per request and the endpoint that answered stays active
+- fallback never relaxes verification: every endpoint's response passes the same consensus and proof checks, and a request fails with its normal error code when every endpoint fails
 - no additional operator-facing proof-source tuning knobs are part of the phase-1 public contract
 
 Light sync lifecycle (`status`/`ready`):
@@ -7314,7 +7349,9 @@ Light sync lifecycle (`status`/`ready`):
 - `syncing -> error`: light sync fails after listener startup; `ready` remains `false`
 - `synced -> error`: previously synced runtime later fails to advance/verify or loses slot coherence; this transition must also set `ready = false`
 - while `status = "syncing"` or `status = "error"`, proof-backed reads and `eth_blockNumber` stay gated (`-32011`)
-- recovery from `status = "error"` in phase 1 requires operator action: fix upstream/configuration cause and restart ZEVM
+- `error -> synced`: recovery from `status = "error"` is automatic; ZEVM re-runs consensus sync from the last verified finalized checkpoint (the startup checkpoint when none was verified) with bounded exponential backoff (1 second doubling to a 60 second cap) and sets `ready = true` only after a fully verified store exists
+- startup sync failures retry in the background with bounded exponential backoff (1 second doubling to a 30 second cap) while `status = "syncing"`
+- a native light node advances its verified heads in the background once per slot; an operator restart is needed only to change configuration
 
 ### 4.3 Devp2p peer sync (trusted mode)
 
@@ -7436,8 +7473,8 @@ Trusted-mode validation:
 | Flag | Type | Default |
 | --- | --- | --- |
 | `--network` | `mainnet`, `sepolia`, `holesky`, `hoodi` | `mainnet` |
-| `--consensus-rpc-url` | Beacon API URL | required |
-| `--execution-rpc-url` | Execution JSON-RPC URL with `eth_getProof`/`eth_getCode` | `--consensus-rpc-url` |
+| `--consensus-rpc-url` | Beacon API URL, or comma-separated fallback list | required |
+| `--execution-rpc-url` | Execution JSON-RPC URL with `eth_getProof`/`eth_getCode`, or comma-separated fallback list | `--consensus-rpc-url` |
 | `--checkpoint` | `0x`-prefixed 32-byte hash | none |
 | `--checkpoint-dir` | directory path | `.zevm/checkpoints/<network>` |
 | `--max-checkpoint-age-seconds` | `u64` | `1209600` |
@@ -7619,12 +7656,13 @@ Persisted checkpoint input contract in light mode:
 - `lastCheckpoint` referenced below is the `zevm_lightSyncStatus` runtime field defined canonically in section 10
 - if the file exists but is unreadable, startup fails before opening the HTTP listener
 - if the file is readable but trimmed content is malformed, startup fails before opening the HTTP listener (`-32013`, reserved startup code)
-- ZEVM does not auto-create `${resolvedCheckpointDir}` (including `<network>` directory expansion targets) during startup
-- in phase 1, ZEVM treats `${resolvedCheckpointDir}/checkpoint` as startup input only and does not create, update, or delete this file during runtime
-- seeding and management are operator-only workflows: operators seed `${resolvedCheckpointDir}/checkpoint` by creating/updating it before process start or between restarts
-- ZEVM does not seed `${resolvedCheckpointDir}/checkpoint` from baked defaults, explicit startup checkpoint inputs, or `lastCheckpoint` at startup, runtime, or shutdown
+- ZEVM does not create `${resolvedCheckpointDir}` during startup checkpoint selection; the directory is created on the first verified checkpoint write
+- ZEVM writes each newly verified finalized checkpoint root to `${resolvedCheckpointDir}/checkpoint` with an atomic replace (temporary file, `fsync`, rename), so a restart resumes from the latest verified root
+- only a root accepted by consensus verification is written: the bootstrap-verified startup checkpoint after the initial sync, then each finalized root backed by a verified finality proof; a write failure is logged and does not change `status`
+- operators may also seed or replace `${resolvedCheckpointDir}/checkpoint` before process start or between restarts
+- ZEVM never writes an unverified value: a baked default or explicit startup checkpoint reaches the file only after its bootstrap verified
 - startup reads `${resolvedCheckpointDir}/checkpoint` once as part of precedence resolution; runtime writes or external file changes after listener start do not change the active process checkpoint source
-- `lastCheckpoint` progression reported by `zevm_lightSyncStatus` is process-local runtime state and is not persisted to `${resolvedCheckpointDir}/checkpoint` in phase 1
+- `lastCheckpoint` progression reported by `zevm_lightSyncStatus` is persisted to `${resolvedCheckpointDir}/checkpoint` as it advances; `checkpointSource` keeps reporting the startup winner
 - operators may manage `${resolvedCheckpointDir}/checkpoint` between restarts; startup checkpoint precedence is re-evaluated on every process start
 
 ### 5.7 Checkpoint age policy
@@ -7696,7 +7734,7 @@ Implementation support context (non-normative): `docs/specs/internal/transport-a
 
 Transport requirements:
 
-- JSON-RPC is served on HTTP `POST /` and RFC 6455 WebSocket `GET /` upgrades. Trusted mode supports `eth_subscribe` and `eth_unsubscribe` over WebSocket for canonical heads, logs, and pending transactions.
+- JSON-RPC is served on HTTP `POST /` and RFC 6455 WebSocket `GET /` upgrades. Trusted mode supports `eth_subscribe` and `eth_unsubscribe` over WebSocket for canonical heads, logs, and pending transactions. Light mode supports them for `newHeads` and `logs`.
 - no built-in TLS termination or JSON-RPC authentication in phase 1
 - request path other than `/`: HTTP `404` with no JSON-RPC body
 - non-`POST` to `/`: HTTP `405` with no JSON-RPC body
@@ -7795,7 +7833,7 @@ Implementation support context (non-normative): `docs/specs/internal/light-mode-
 - for light-mode proof-backed reads, error precedence is exact: malformed input `-32602` -> selector `pending` unsupported `-32010` -> readiness gate `-32011` -> ready-only retained-window numeric check `-32602` -> malformed upstream proof payload `-32015` -> proof verification failure `-32014`
 - phase-1 canonical `zevm_lightSyncStatus` fields are `status`, `ready`, `network`, `checkpointSource`, `lastCheckpoint`, `optimisticSlot`, `safeSlot`, and `finalizedSlot`
 - `status`/`ready` coupling is exact: `status = "syncing"` implies `ready = false`; `status = "synced"` implies `ready = true`; `status = "error"` implies `ready = false`
-- lifecycle implications for `zevm_lightSyncStatus`: listener-start state is `status = "syncing"` with `ready = false`; first successful initial sync transition is `syncing -> synced`; failure after listener startup yields `syncing -> error` or `synced -> error`; phase-1 recovery from `error` requires operator action (fix cause + restart)
+- lifecycle implications for `zevm_lightSyncStatus`: listener-start state is `status = "syncing"` with `ready = false`; first successful initial sync transition is `syncing -> synced`; failure after listener startup yields `syncing -> error` or `synced -> error`; recovery from `error` is automatic with bounded backoff (section 4.2) and yields `error -> synced`
 - while `status != "synced"` (equivalently `ready = false`), head-dependent RPCs remain readiness-gated as defined in section 4.2
 - `checkpointSource` in `zevm_lightSyncStatus` reflects the startup checkpoint winner and remains stable for the process lifetime:
   - `explicit`: selected from user-provided checkpoint input (CLI `--checkpoint` or config `mode.light.checkpoint`)

@@ -16,8 +16,10 @@ export type LightNetwork = "mainnet" | "sepolia" | "holesky" | "hoodi";
 
 export interface WasmLightClientOptions {
   network?: LightNetwork;
-  consensusRpcUrl: string;
-  executionRpcUrl: string;
+  /** A URL, a comma-separated list, or an ordered array of up to eight endpoints. */
+  consensusRpcUrl: string | readonly string[];
+  /** A URL, a comma-separated list, or an ordered array of up to eight endpoints. */
+  executionRpcUrl: string | readonly string[];
   checkpoint?: `0x${string}`;
   fetch?: typeof globalThis.fetch;
   wasm?: WasmSource;

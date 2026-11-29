@@ -23,7 +23,6 @@ Unsupported in light mode (`-32010`) includes:
 
 - `eth_call` (proof-backed target deferred in phase 1)
 - `eth_estimateGas`
-- `eth_feeHistory`
 - `eth_sendTransaction`, `eth_sendRawTransaction`
 - `eth_getBlockByNumber`, `eth_getBlockByHash`
 - `eth_getBlockTransactionCountByHash`, `eth_getBlockTransactionCountByNumber`
@@ -127,8 +126,8 @@ Persisted checkpoint file contract:
 - this format split is intentional: CLI/config checkpoint inputs use `0x`-prefixed 32-byte hashes, while persisted `${resolvedCheckpointDir}/checkpoint` uses 64 hex chars without `0x`
 - if the file exists but is unreadable, startup fails before opening the HTTP listener
 - if the file is readable but trimmed content is malformed, startup fails before opening the HTTP listener
-- in phase 1, ZEVM treats `${resolvedCheckpointDir}/checkpoint` as startup input only and does not create, update, or delete this file during runtime
-- `lastCheckpoint` runtime progression is not persisted to `${resolvedCheckpointDir}/checkpoint` in phase 1
+- ZEVM writes each newly verified finalized checkpoint root to `${resolvedCheckpointDir}/checkpoint` with an atomic replace (temporary file, `fsync`, rename), so a restart resumes from the latest verified root
+- `lastCheckpoint` runtime progression is persisted to `${resolvedCheckpointDir}/checkpoint`; only consensus-verified roots are written
 - operators may update `${resolvedCheckpointDir}/checkpoint` between restarts; startup precedence is re-evaluated on each process start
 
 Age policy:
@@ -197,7 +196,7 @@ Lifecycle transitions:
 - `syncing -> synced`: initial light sync has accepted verified optimistic, safe, and finalized heads; this transition also sets `ready = true`
 - `syncing -> error`: light sync fails after listener startup
 - `synced -> error`: previously synced runtime later fails to advance/verify or loses slot coherence; this transition also sets `ready = false` before serving subsequent gated RPC calls
-- phase-1 recovery from `error` requires operator action: fix upstream/configuration cause and restart ZEVM
+- recovery from `error` is automatic: re-sync from the last verified finalized checkpoint with bounded exponential backoff (1 to 60 seconds)
 
 Operational implications by state:
 

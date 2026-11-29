@@ -243,9 +243,9 @@ Baked default values are bundled per ZEVM release/build and may rotate across re
 This docs page specifies selection behavior and precedence, not immutable checkpoint constants.
 For published release identifiers, release-specific baked defaults are published in `light-default-checkpoints.json`; use [Release Metadata Runbook](../release-metadata-runbook) and [ZEVM release metadata](https://github.com/evmts/zevm/releases) for exact release/build boundaries, provenance, and default-checkpoint audit flow.
 If a build has no published `light-default-checkpoints.json`, treat it as an unpublished source-build boundary and provide an explicit checkpoint when deterministic startup selection is required.
-Phase-1 persisted checkpoint contract: `checkpointDir/checkpoint` is startup input only. ZEVM does not create, update, or delete it during runtime, and runtime `lastCheckpoint` progression is not persisted there.
+Persisted checkpoint contract: `checkpointDir/checkpoint` is startup input and runtime output. ZEVM writes each newly verified finalized checkpoint root to `checkpointDir/checkpoint` with an atomic replace (temporary file, `fsync`, rename), so a restart resumes from the latest verified root. An unverified root is never written.
 Operators who want persisted-source startup behavior (`checkpointSource = "persisted"`) must provision and manage `checkpointDir/checkpoint` themselves; ZEVM does not auto-populate it.
-ZEVM does not auto-create `checkpointDir` during startup.
+ZEVM does not create `checkpointDir` during startup checkpoint selection. The first verified checkpoint write creates it.
 Selected startup checkpoint input must match the selected light network; mismatch is startup failure before opening the HTTP listener.
 
 Checkpoint age policy for the selected startup checkpoint:
@@ -286,7 +286,7 @@ In light mode:
 - `status = "synced"` is the only state where `ready = true`; readiness transitions to `true` only after synced state with verified optimistic, safe, and finalized heads
 - while `ready = true`, verified heads maintain `finalized <= safe <= latest`
 - on any sync-state degradation from ready conditions (including slot coherence no longer holding: `finalizedSlot <= safeSlot <= optimisticSlot`), ZEVM sets `ready = false` immediately before serving readiness-gated calls
-- `status = "error"` keeps `ready = false`; if persistent, operators should verify `network`, `consensusRpcUrl`, `executionRpcUrl`, and checkpoint inputs, then restart
+- `status = "error"` keeps `ready = false` and recovers automatically with bounded backoff; if it persists, verify `network`, `consensusRpcUrl`, `executionRpcUrl`, and checkpoint inputs
 
 ## Startup Failures
 

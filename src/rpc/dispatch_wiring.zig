@@ -22,6 +22,7 @@ const host_adapter = @import("../host_adapter.zig");
 const mining_coordinator = @import("../mining_coordinator.zig");
 const runtime_mod = @import("../node/runtime.zig");
 const light_query = @import("../light_query.zig");
+const light_follow = @import("../light_follow.zig");
 const simulation = @import("handlers/simulation.zig");
 const trusted_fork_handlers = @import("trusted_fork_handlers.zig");
 const tx_encoding = @import("../transaction_encoding.zig");
@@ -970,7 +971,29 @@ fn dispatchLocked(allocator: std.mem.Allocator, rt: *runtime_mod.NodeRuntime, me
     return error.MethodNotFound;
 }
 
+/// Repeats a light request on the next execution endpoint after an upstream
+/// or proof-verification failure. Every endpoint's answer is verified.
 fn dispatchLightMethod(
+    allocator: std.mem.Allocator,
+    rt: *runtime_mod.NodeRuntime,
+    method_name: []const u8,
+    params: ?std.json.Value,
+) !std.json.Value {
+    // A relay can succeed upstream even if its response is lost. A retry on a
+    // different endpoint would repeat the submission.
+    if (std.mem.eql(u8, method_name, "eth_sendRawTransaction")) {
+        return dispatchLightMethodOnce(allocator, rt, method_name, params);
+    }
+    var attempt: usize = 0;
+    while (true) : (attempt += 1) {
+        return dispatchLightMethodOnce(allocator, rt, method_name, params) catch |err| {
+            if (light_follow.retryOnNextProofEndpoint(rt, err, attempt)) continue;
+            return err;
+        };
+    }
+}
+
+fn dispatchLightMethodOnce(
     allocator: std.mem.Allocator,
     rt: *runtime_mod.NodeRuntime,
     method_name: []const u8,

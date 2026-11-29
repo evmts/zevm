@@ -211,12 +211,12 @@ Persisted checkpoint startup-input contract:
 - if `${resolvedCheckpointDir}/checkpoint` is missing, persisted checkpoint input is treated as absent and precedence falls through
 - if `${resolvedCheckpointDir}/checkpoint` exists but is unreadable, startup fails before opening the HTTP listener
 - if the file is readable but trimmed content is malformed, startup fails before opening the HTTP listener
-- ZEVM does not auto-create `${resolvedCheckpointDir}` (including `<network>` directory expansion targets) during startup
-- ZEVM does not create, update, or delete `${resolvedCheckpointDir}/checkpoint` after listener startup
-- seeding and management are operator-only workflows: operators seed `${resolvedCheckpointDir}/checkpoint` by creating/updating it before process start or between restarts
-- ZEVM does not seed `${resolvedCheckpointDir}/checkpoint` from baked defaults, explicit startup checkpoint inputs, or `zevm_lightSyncStatus.lastCheckpoint`
+- ZEVM does not create `${resolvedCheckpointDir}` during startup checkpoint selection; the first verified checkpoint write creates it
+- ZEVM writes each newly verified finalized checkpoint root to `${resolvedCheckpointDir}/checkpoint` with an atomic replace (temporary file, `fsync`, rename), so a restart resumes from the latest verified root
+- operators may also seed or replace `${resolvedCheckpointDir}/checkpoint` before process start or between restarts
+- ZEVM never writes an unverified value to `${resolvedCheckpointDir}/checkpoint`
 - startup reads `${resolvedCheckpointDir}/checkpoint` once during precedence resolution; runtime writes or external file changes after listener startup do not change the active process checkpoint source
-- `zevm_lightSyncStatus.lastCheckpoint` progression is runtime state only and is not persisted to `${resolvedCheckpointDir}/checkpoint` in phase 1
+- `zevm_lightSyncStatus.lastCheckpoint` progression is persisted to `${resolvedCheckpointDir}/checkpoint` as it advances
 - operators may update `${resolvedCheckpointDir}/checkpoint` between restarts; startup precedence is re-evaluated on each process start
 
 Checkpoint age policy for the selected startup checkpoint:

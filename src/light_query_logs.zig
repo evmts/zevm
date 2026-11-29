@@ -99,7 +99,8 @@ fn contains(bloom: *const [256]u8, value: []const u8) bool {
     return true;
 }
 
-fn mayMatch(bloom: *const [256]u8, filter: log_index.LogFilter) bool {
+/// Bloom prefilter: false proves no log in the block matches `filter`.
+pub fn mayMatch(bloom: *const [256]u8, filter: log_index.LogFilter) bool {
     if (std.mem.allEqual(u8, bloom, 0)) return false;
     if (filter.addresses) |addresses| {
         for (addresses) |address| {

@@ -9,6 +9,7 @@ const block_queries = @import("block_queries.zig");
 const block_query_handlers = @import("handlers/block_query_handlers.zig");
 const txpool_handlers = @import("handlers/txpool.zig");
 const rpc_parse = @import("parse.zig");
+const light_query_logs = @import("../light_query_logs.zig");
 
 const max_subscriptions = 64;
 const max_queue_messages = 4096;
@@ -25,6 +26,17 @@ const Filter = union(enum) {
 };
 
 const Subscription = struct { id: u64, filter: Filter };
+
+pub const SubscribeOptions = struct {
+    /// Light mode has no transaction pool, so `newPendingTransactions` has
+    /// no verified source and is refused with `error.ModeUnsupported`.
+    allow_pending: bool = true,
+};
+
+pub const FilterKind = enum { new_heads, logs };
+
+/// A log with its already encoded `eth_getLogs`-shaped JSON object.
+pub const EncodedLog = struct { entry: log_index.IndexedLog, json: []const u8 };
 const Message = struct { id: u64, bytes: []u8 };
 
 pub const Client = struct {
@@ -88,10 +100,23 @@ pub const SubscriptionManager = struct {
         allocator: std.mem.Allocator,
         params: ?std.json.Value,
     ) !std.json.Value {
+        return self.subscribeWith(client, allocator, params, .{});
+    }
+
+    /// Params are validated before the mode check, so a malformed request is
+    /// `error.InvalidParams` in every mode.
+    pub fn subscribeWith(
+        self: *SubscriptionManager,
+        client: *Client,
+        allocator: std.mem.Allocator,
+        params: ?std.json.Value,
+        options: SubscribeOptions,
+    ) !std.json.Value {
         const items = try paramItems(params);
         if (items.len == 0 or items.len > 2 or items[0] != .string) return error.InvalidParams;
         var filter = try parseFilter(client.allocator, items[0].string, if (items.len == 2) items[1] else null);
         errdefer filter.deinit(client.allocator);
+        if (filter == .pending and !options.allow_pending) return error.ModeUnsupported;
 
         self.mutex.lock();
         defer self.mutex.unlock();
@@ -174,6 +199,68 @@ pub const SubscriptionManager = struct {
         defer self.mutex.unlock();
         if (self.head == null) return;
         self.publishLocked(rt, .{ .pending = tx }, self.next_id);
+    }
+
+    pub fn hasFilter(self: *SubscriptionManager, kind: FilterKind) bool {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        return self.hasFilterLocked(switch (kind) {
+            .new_heads => .new_heads,
+            .logs => .logs,
+        }, self.next_id);
+    }
+
+    /// True when at least one `logs` subscription could match a block with
+    /// this header bloom. A false result proves the block has no match.
+    pub fn logsFilterMayMatch(self: *SubscriptionManager, bloom: *const [256]u8) bool {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        var next = self.head;
+        while (next) |client| : (next = client.next) {
+            if (client.overflow) continue;
+            for (client.subscriptions.items) |sub| {
+                if (sub.filter == .logs and light_query_logs.mayMatch(bloom, sub.filter.logs)) return true;
+            }
+        }
+        return false;
+    }
+
+    /// Queues an already verified and encoded header for every `newHeads`
+    /// subscriber. Light mode uses this: it has no local block store.
+    pub fn publishEncodedHead(self: *SubscriptionManager, json: []const u8) void {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        self.deliverLocked(null, json);
+    }
+
+    /// Queues already verified and encoded logs for each matching `logs`
+    /// subscriber, in the order given.
+    pub fn publishEncodedLogs(self: *SubscriptionManager, logs: []const EncodedLog) void {
+        for (logs) |log| {
+            // Lock per log so writers drain during a log-heavy block.
+            self.mutex.lock();
+            defer self.mutex.unlock();
+            self.deliverLocked(log.entry, log.json);
+        }
+    }
+
+    fn deliverLocked(self: *SubscriptionManager, entry: ?log_index.IndexedLog, json: []const u8) void {
+        var next = self.head;
+        while (next) |client| : (next = client.next) {
+            if (client.overflow) continue;
+            for (client.subscriptions.items) |sub| {
+                const matches = switch (sub.filter) {
+                    .new_heads => entry == null,
+                    .logs => |criteria| if (entry) |log| log_index.matchesFilter(log, criteria) else false,
+                    .pending => false,
+                };
+                if (!matches) continue;
+                client.enqueue(sub.id, json) catch {
+                    client.overflow = true;
+                    break;
+                };
+            }
+        }
     }
 
     fn hasFilterLocked(self: *SubscriptionManager, tag: std.meta.Tag(Filter), subscribed_before: u64) bool {
@@ -329,4 +416,60 @@ test "ids are scoped to their connection and detach releases queued messages" {
     try std.testing.expect((try manager.unsubscribe(&first, .{ .array = params })).bool);
     try std.testing.expect((try manager.take(&first)) == null);
     try second.enqueue(2, "null");
+}
+
+test "encoded heads and logs reach only matching subscriptions and pending is refused on request" {
+    const allocator = std.testing.allocator;
+    var manager: SubscriptionManager = .{};
+    var client: Client = .{ .allocator = allocator };
+    manager.attach(&client);
+    defer manager.detach(&client);
+
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const heads = try std.json.parseFromSliceLeaky(std.json.Value, a, "[\"newHeads\"]", .{});
+    const logs = try std.json.parseFromSliceLeaky(
+        std.json.Value,
+        a,
+        "[\"logs\",{\"address\":\"0x" ++ "11" ** 20 ++ "\"}]",
+        .{},
+    );
+    const pending = try std.json.parseFromSliceLeaky(std.json.Value, a, "[\"newPendingTransactions\"]", .{});
+    const malformed = try std.json.parseFromSliceLeaky(std.json.Value, a, "[\"newPendingTransactions\",1]", .{});
+    try std.testing.expectError(
+        error.ModeUnsupported,
+        manager.subscribeWith(&client, a, pending, .{ .allow_pending = false }),
+    );
+    try std.testing.expectError(
+        error.InvalidParams,
+        manager.subscribeWith(&client, a, malformed, .{ .allow_pending = false }),
+    );
+    try std.testing.expect(!manager.hasFilter(.new_heads));
+    _ = try manager.subscribeWith(&client, a, heads, .{ .allow_pending = false });
+    _ = try manager.subscribeWith(&client, a, logs, .{ .allow_pending = false });
+    try std.testing.expect(manager.hasFilter(.new_heads) and manager.hasFilter(.logs));
+
+    var entry = log_index.IndexedLog{ .block_hash = @splat(1), .log = .{
+        .address = .{ .bytes = @splat(0x22) },
+        .topics = &.{},
+        .data = "",
+        .block_number = 1,
+        .transaction_hash = null,
+        .transaction_index = null,
+        .log_index = 0,
+        .removed = false,
+    } };
+    manager.publishEncodedLogs(&.{.{ .entry = entry, .json = "\"other\"" }});
+    try std.testing.expect((try manager.take(&client)) == null);
+    entry.log.address = .{ .bytes = @splat(0x11) };
+    manager.publishEncodedHead("\"head\"");
+    manager.publishEncodedLogs(&.{.{ .entry = entry, .json = "\"log\"" }});
+    const first = (try manager.take(&client)).?;
+    defer allocator.free(first);
+    const second = (try manager.take(&client)).?;
+    defer allocator.free(second);
+    try std.testing.expect(std.mem.indexOf(u8, first, "\"subscription\":\"0x1\",\"result\":\"head\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, second, "\"subscription\":\"0x2\",\"result\":\"log\"") != null);
+    try std.testing.expect((try manager.take(&client)) == null);
 }

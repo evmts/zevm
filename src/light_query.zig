@@ -12,6 +12,7 @@ const receipts = @import("light_query_receipts.zig");
 const logs = @import("light_query_logs.zig");
 const tx = @import("transaction_encoding.zig");
 const heads = @import("light_query_head.zig");
+const fee_history = @import("light_query_fees.zig");
 
 const Method = enum {
     eth_getBlockByNumber,
@@ -24,6 +25,7 @@ const Method = enum {
     eth_gasPrice,
     eth_maxPriorityFeePerGas,
     eth_blobBaseFee,
+    eth_feeHistory,
 };
 
 pub fn supports(name: []const u8) bool {
@@ -51,6 +53,8 @@ fn execute(
     method: Method,
     args: []const std.json.Value,
 ) !std.json.Value {
+    // `eth_feeHistory` takes two or three arguments and checks them itself.
+    if (method == .eth_feeHistory) return fee_history.query(a, rt, args);
     const count: usize = switch (method) {
         .eth_getBlockByNumber, .eth_getBlockByHash => 2,
         .eth_gasPrice, .eth_maxPriorityFeePerGas, .eth_blobBaseFee => 0,
@@ -84,6 +88,7 @@ fn execute(
             break :blk (try receipts.load(a, light.proof_source, &b, price)).json;
         },
         .eth_blobBaseFee, .eth_gasPrice, .eth_maxPriorityFeePerGas => fees(a, rt, method),
+        .eth_feeHistory => error.MethodNotFound,
     };
 }
 

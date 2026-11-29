@@ -2,6 +2,7 @@ const std = @import("std");
 const primitives = @import("primitives");
 const platform_http = @import("platform/http.zig");
 const platform_native_http = @import("platform/native/http.zig");
+const light_endpoints = @import("light_endpoints.zig");
 
 /// Upper bound on a single execution JSON-RPC response used for light proofs.
 /// `eth_getCode` for a 24 KiB contract is ~48 KiB of hex; account and storage
@@ -20,7 +21,10 @@ pub const RpcResolver = struct {
 };
 
 pub const ProofSource = struct {
+    /// One execution JSON-RPC URL or a comma-separated fallback list.
     url: []const u8,
+    /// Index of the endpoint in `url` that requests are sent to.
+    active: usize = 0,
     resolver: ?RpcResolver = null,
     http_transport: ?platform_http.HttpTransport = null,
 };
@@ -224,14 +228,19 @@ pub fn resolveJsonRpc(
     method: []const u8,
     params_json: []const u8,
 ) ![]u8 {
+    // An injected resolver owns the meaning of `url` and receives it whole.
+    if (source.resolver) |resolver| {
+        return resolver.resolve(resolver.context, allocator, .{
+            .url = source.url,
+            .method = method,
+            .params_json = params_json,
+        });
+    }
     const request = RpcRequest{
-        .url = source.url,
+        .url = light_endpoints.at(source.url, source.active),
         .method = method,
         .params_json = params_json,
     };
-    if (source.resolver) |resolver| {
-        return resolver.resolve(resolver.context, allocator, request);
-    }
     if (source.http_transport) |transport| {
         return resolveViaTransport(transport, allocator, request);
     }

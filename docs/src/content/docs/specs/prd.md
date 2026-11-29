@@ -30,7 +30,7 @@ In this PRD, phase-1 scope is declared in sections 3.1, 3.3, 3.4, and 3.5, with 
 
 - startup and configuration for trusted and light mode
 - HTTP and RFC 6455 WebSocket JSON-RPC 2.0 transports
-- trusted-mode WebSocket subscriptions for canonical heads, logs, and pending transactions
+- WebSocket subscriptions: trusted mode serves canonical heads, logs, and pending transactions; light mode serves `newHeads` and `logs` from consensus-verified heads
 - phase-1 trusted-mode JSON-RPC inventory includes standard reads (`eth_chainId`, `eth_blockNumber`, account/code/storage/proof reads, pricing/fee reads including `eth_feeHistory`), execution simulation and testing (`eth_call`, `eth_estimateGas`, `eth_createAccessList`, `eth_simulateV1`, `testing_buildBlockV1`, `debug_traceCall`, `debug_traceTransaction`, `debug_traceBlockByNumber`, `debug_traceBlockByHash`), submission (`eth_sendTransaction`, `eth_sendRawTransaction`), canonical block/receipt/log/access-list queries and filter lifecycle methods (`eth_newBlockFilter`, `eth_newPendingTransactionFilter`, `eth_newFilter`, `eth_getFilterChanges`, `eth_getFilterLogs`, `eth_uninstallFilter`), debug/raw inspection, Engine API listener methods, txpool methods, compatibility utilities, and trusted controls under canonical `zevm_*` methods (mining, snapshot/revert, state mutation, impersonation, and time controls); canonical tuples/errors are under `Trusted-Mode Standard Methods` and `Trusted-Mode zevm_* Methods` in `docs/specs/json-rpc-contract.md`
 - light mode provides account and storage proofs, local EVM simulation, authenticated execution data queries, fee suggestions, and raw signed transaction relay. The exact method inventory is defined under `Light-Mode Methods` in `docs/specs/json-rpc-contract.md`.
 - light-mode RPCs that depend on a verified head require readiness (`-32011`).
@@ -39,7 +39,7 @@ In this PRD, phase-1 scope is declared in sections 3.1, 3.3, 3.4, and 3.5, with 
 
 ### 3.2 Out of scope
 
-- `eth_feeHistory`, local signing, and local mining in light mode
+- local signing, local mining, and `newPendingTransactions` subscriptions in light mode (light mode has no transaction pool, so a pending-transaction feed has no verified source)
 - packaged binary distribution and installer/distribution-channel guarantees
 
 ### 3.3 Phase-1 source and package installation contract
@@ -291,6 +291,9 @@ Light readiness rule:
 - `zevm_lightSyncStatus` fields/invariants (including `ready`/`status` coupling, `checkpointSource`, `lastCheckpoint`, slot-field constraints, and lifecycle implications) are defined canonically in section 10 and apply uniformly to light-mode behavior in this section
 - phase-1 operator-facing light-mode startup inputs are `--network`, `--consensus-rpc-url`, `--execution-rpc-url`, `--checkpoint`, `--checkpoint-dir`, `--max-checkpoint-age-seconds`, and `--strict-checkpoint-age`
 - `--execution-rpc-url` is the execution JSON-RPC source used for proof-backed execution reads
+- `--consensus-rpc-url` and `--execution-rpc-url` each accept one URL or a comma-separated list of up to 8 URLs; the first entry is the primary endpoint
+- endpoint fallback: when a Beacon request or the verification of its response fails, consensus sync repeats the step on the next Beacon URL; when an execution read fails in transport, returns a malformed payload, or fails proof verification, the request is repeated on the next execution URL; each list is tried once per request and the endpoint that answered stays active
+- fallback never relaxes verification: every endpoint's response passes the same consensus and proof checks, and a request fails with its normal error code when every endpoint fails
 - no additional operator-facing proof-source tuning knobs are part of the phase-1 public contract
 
 Light sync lifecycle (`status`/`ready`):
@@ -300,7 +303,9 @@ Light sync lifecycle (`status`/`ready`):
 - `syncing -> error`: light sync fails after listener startup; `ready` remains `false`
 - `synced -> error`: previously synced runtime later fails to advance/verify or loses slot coherence; this transition must also set `ready = false`
 - while `status = "syncing"` or `status = "error"`, proof-backed reads and `eth_blockNumber` stay gated (`-32011`)
-- recovery from `status = "error"` in phase 1 requires operator action: fix upstream/configuration cause and restart ZEVM
+- `error -> synced`: recovery from `status = "error"` is automatic; ZEVM re-runs consensus sync from the last verified finalized checkpoint (the startup checkpoint when none was verified) with bounded exponential backoff (1 second doubling to a 60 second cap) and sets `ready = true` only after a fully verified store exists
+- startup sync failures retry in the background with bounded exponential backoff (1 second doubling to a 30 second cap) while `status = "syncing"`
+- a native light node advances its verified heads in the background once per slot; an operator restart is needed only to change configuration
 
 ### 4.3 Devp2p peer sync (trusted mode)
 
@@ -422,8 +427,8 @@ Trusted-mode validation:
 | Flag | Type | Default |
 | --- | --- | --- |
 | `--network` | `mainnet`, `sepolia`, `holesky`, `hoodi` | `mainnet` |
-| `--consensus-rpc-url` | Beacon API URL | required |
-| `--execution-rpc-url` | Execution JSON-RPC URL with `eth_getProof`/`eth_getCode` | `--consensus-rpc-url` |
+| `--consensus-rpc-url` | Beacon API URL, or comma-separated fallback list | required |
+| `--execution-rpc-url` | Execution JSON-RPC URL with `eth_getProof`/`eth_getCode`, or comma-separated fallback list | `--consensus-rpc-url` |
 | `--checkpoint` | `0x`-prefixed 32-byte hash | none |
 | `--checkpoint-dir` | directory path | `.zevm/checkpoints/<network>` |
 | `--max-checkpoint-age-seconds` | `u64` | `1209600` |
@@ -605,12 +610,13 @@ Persisted checkpoint input contract in light mode:
 - `lastCheckpoint` referenced below is the `zevm_lightSyncStatus` runtime field defined canonically in section 10
 - if the file exists but is unreadable, startup fails before opening the HTTP listener
 - if the file is readable but trimmed content is malformed, startup fails before opening the HTTP listener (`-32013`, reserved startup code)
-- ZEVM does not auto-create `${resolvedCheckpointDir}` (including `<network>` directory expansion targets) during startup
-- in phase 1, ZEVM treats `${resolvedCheckpointDir}/checkpoint` as startup input only and does not create, update, or delete this file during runtime
-- seeding and management are operator-only workflows: operators seed `${resolvedCheckpointDir}/checkpoint` by creating/updating it before process start or between restarts
-- ZEVM does not seed `${resolvedCheckpointDir}/checkpoint` from baked defaults, explicit startup checkpoint inputs, or `lastCheckpoint` at startup, runtime, or shutdown
+- ZEVM does not create `${resolvedCheckpointDir}` during startup checkpoint selection; the directory is created on the first verified checkpoint write
+- ZEVM writes each newly verified finalized checkpoint root to `${resolvedCheckpointDir}/checkpoint` with an atomic replace (temporary file, `fsync`, rename), so a restart resumes from the latest verified root
+- only a root accepted by consensus verification is written: the bootstrap-verified startup checkpoint after the initial sync, then each finalized root backed by a verified finality proof; a write failure is logged and does not change `status`
+- operators may also seed or replace `${resolvedCheckpointDir}/checkpoint` before process start or between restarts
+- ZEVM never writes an unverified value: a baked default or explicit startup checkpoint reaches the file only after its bootstrap verified
 - startup reads `${resolvedCheckpointDir}/checkpoint` once as part of precedence resolution; runtime writes or external file changes after listener start do not change the active process checkpoint source
-- `lastCheckpoint` progression reported by `zevm_lightSyncStatus` is process-local runtime state and is not persisted to `${resolvedCheckpointDir}/checkpoint` in phase 1
+- `lastCheckpoint` progression reported by `zevm_lightSyncStatus` is persisted to `${resolvedCheckpointDir}/checkpoint` as it advances; `checkpointSource` keeps reporting the startup winner
 - operators may manage `${resolvedCheckpointDir}/checkpoint` between restarts; startup checkpoint precedence is re-evaluated on every process start
 
 ### 5.7 Checkpoint age policy
@@ -682,7 +688,7 @@ Implementation support context (non-normative): `docs/specs/internal/transport-a
 
 Transport requirements:
 
-- JSON-RPC is served on HTTP `POST /` and RFC 6455 WebSocket `GET /` upgrades. Trusted mode supports `eth_subscribe` and `eth_unsubscribe` over WebSocket for canonical heads, logs, and pending transactions.
+- JSON-RPC is served on HTTP `POST /` and RFC 6455 WebSocket `GET /` upgrades. Trusted mode supports `eth_subscribe` and `eth_unsubscribe` over WebSocket for canonical heads, logs, and pending transactions. Light mode supports them for `newHeads` and `logs`.
 - no built-in TLS termination or JSON-RPC authentication in phase 1
 - request path other than `/`: HTTP `404` with no JSON-RPC body
 - non-`POST` to `/`: HTTP `405` with no JSON-RPC body
@@ -781,7 +787,7 @@ Implementation support context (non-normative): `docs/specs/internal/light-mode-
 - for light-mode proof-backed reads, error precedence is exact: malformed input `-32602` -> selector `pending` unsupported `-32010` -> readiness gate `-32011` -> ready-only retained-window numeric check `-32602` -> malformed upstream proof payload `-32015` -> proof verification failure `-32014`
 - phase-1 canonical `zevm_lightSyncStatus` fields are `status`, `ready`, `network`, `checkpointSource`, `lastCheckpoint`, `optimisticSlot`, `safeSlot`, and `finalizedSlot`
 - `status`/`ready` coupling is exact: `status = "syncing"` implies `ready = false`; `status = "synced"` implies `ready = true`; `status = "error"` implies `ready = false`
-- lifecycle implications for `zevm_lightSyncStatus`: listener-start state is `status = "syncing"` with `ready = false`; first successful initial sync transition is `syncing -> synced`; failure after listener startup yields `syncing -> error` or `synced -> error`; phase-1 recovery from `error` requires operator action (fix cause + restart)
+- lifecycle implications for `zevm_lightSyncStatus`: listener-start state is `status = "syncing"` with `ready = false`; first successful initial sync transition is `syncing -> synced`; failure after listener startup yields `syncing -> error` or `synced -> error`; recovery from `error` is automatic with bounded backoff (section 4.2) and yields `error -> synced`
 - while `status != "synced"` (equivalently `ready = false`), head-dependent RPCs remain readiness-gated as defined in section 4.2
 - `checkpointSource` in `zevm_lightSyncStatus` reflects the startup checkpoint winner and remains stable for the process lifetime:
   - `explicit`: selected from user-provided checkpoint input (CLI `--checkpoint` or config `mode.light.checkpoint`)

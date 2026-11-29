@@ -134,8 +134,8 @@ It defines:
 - startup checkpoint precedence fallthrough is absence-driven only; once a checkpoint source is selected, any validation/derivation failure for that selected source is startup failure before listening and must not trigger fallback to lower-precedence sources
 - if `${resolvedCheckpointDir}/checkpoint` exists but is unreadable, startup fails before listening
 - malformed initial checkpoint input or malformed readable persisted checkpoint file is startup failure before listening
-- ZEVM does not auto-create `${resolvedCheckpointDir}` during startup
-- in phase 1, `${resolvedCheckpointDir}/checkpoint` is startup input only; ZEVM does not create, update, or delete this file after the HTTP listener has started
+- ZEVM does not create `${resolvedCheckpointDir}` during startup checkpoint selection; the first verified checkpoint write creates it
+- ZEVM writes each newly verified finalized checkpoint root to `${resolvedCheckpointDir}/checkpoint` with an atomic replace (temporary file, `fsync`, rename), so a restart resumes from the latest verified root; an unverified root is never written
 - `-32012` and `-32013` remain reserved at runtime and are not emitted after the HTTP listener has started
 
 ## 6. Selector And Mode Semantics
@@ -1171,6 +1171,7 @@ See section 15 for additional tracer programs outside the trusted-mode contract.
 | `eth_getLogs` | `[filter]` as in section 8.4 | matching authenticated logs | light-mode proof errors |
 | `eth_sendRawTransaction` | `[rawTx]` | locally computed transaction hash confirmed by the execution endpoint | `-32602` for malformed envelope, and relay or light-mode proof errors |
 | `eth_gasPrice`, `eth_maxPriorityFeePerGas`, `eth_blobBaseFee` | `[]` or omitted | `QuantityHex` | `-32602` for non-empty params and light-mode proof errors |
+| `eth_feeHistory` | `[blockCount, newestBlock, rewardPercentiles?]` where `newestBlock` is `LightBlockSelector` | `FeeHistoryResult` as in section 11 | `-32602`, `-32010` for `pending`, `-32011`, `-32015`, `-32014` |
 
 Rules:
 
@@ -1181,7 +1182,8 @@ Rules:
 - A lookup without an authenticated block or transaction result fails with `-32014`. An upstream `null` cannot establish historical absence.
 - Raw transaction relay validates the signed encoding locally. The execution endpoint controls admission and propagation.
 - Gas-price quotes use the verified execution base fee and a bounded priority-fee suggestion. The blob fee uses the verified excess blob gas and the active fork schedule.
-- Light mode returns `-32010` for trusted-mode mutation, signing, mining, impersonation, snapshot/revert, txpool, filter lifecycle, and WebSocket subscription controls, as well as `eth_getProof`, `eth_feeHistory`, `eth_getStorageValues`, `eth_simulateV1`, `testing_buildBlockV1`, `debug_traceCall`, `debug_traceTransaction`, `debug_traceBlockByNumber`, `debug_traceBlockByHash`, block transaction counts, and transaction-by-block-index methods.
+- `eth_feeHistory` in light mode uses the validation rules of section 11 with a `LightBlockSelector`. It authenticates the newest header through the light store and each older header through the parent hash of its verified child. `baseFeePerGas`, `gasUsedRatio`, `baseFeePerBlobGas`, and `blobGasUsedRatio` come from those headers. The trailing next-block entries apply the EIP-1559 and EIP-4844 update rules to the newest verified header, with the next block assumed one slot later. `reward` rows come from receipts verified against each header's receipt trie root. The maximum effective `blockCount` in light mode is `64`; a larger count is truncated without an error, and the range is truncated at genesis.
+- Light mode returns `-32010` for trusted-mode mutation, signing, mining, impersonation, snapshot/revert, txpool, and filter lifecycle controls, the `newPendingTransactions` subscription, as well as `eth_getProof`, `eth_getStorageValues`, `eth_simulateV1`, `testing_buildBlockV1`, `debug_traceCall`, `debug_traceTransaction`, `debug_traceBlockByNumber`, `debug_traceBlockByHash`, block transaction counts, and transaction-by-block-index methods.
 - proof-backed read evaluation order in light mode is exact:
   1. malformed tuple/field/encoding input (including malformed selector token) -> `-32602`
   2. selector `pending` -> `-32010`
@@ -1192,7 +1194,9 @@ Rules:
 - head-dependent methods return `-32011` while syncing after input validation and selector-support checks
 - once ready: `eth_blockNumber` returns light-mode `latest` head number
 - light-mode numeric selector acceptance is exactly the retained-history rule in section 6.2
-- in phase 1, `${resolvedCheckpointDir}/checkpoint` is startup input only; `lastCheckpoint` runtime progression is not persisted to this file
+- `${resolvedCheckpointDir}/checkpoint` is both startup input and runtime output: `lastCheckpoint` progression is written to it atomically after verification, and startup precedence (explicit, then persisted, then baked default) is unchanged
+- `consensusRpcUrl` and `executionRpcUrl` each accept one URL or a comma-separated fallback list of up to 8 URLs. A failed or unverifiable response moves the request to the next URL. Every response is verified, and a request fails with its normal code when every endpoint fails.
+- `status = "error"` recovers automatically: ZEVM re-syncs from the last verified finalized checkpoint with bounded exponential backoff (1 to 60 seconds) and no restart
 - phase-1 operator-facing light-mode startup inputs are `network`, `consensusRpcUrl`, `executionRpcUrl`, `checkpoint`, `checkpointDir`, `maxCheckpointAgeSeconds`, and `strictCheckpointAge`
 - `executionRpcUrl` is the execution JSON-RPC source for proofs, block and receipt data, fee suggestions, and transaction relay
 - deferred method families are listed in section 15
@@ -1207,7 +1211,15 @@ Rules:
 
 The server sends `{"jsonrpc":"2.0","method":"eth_subscription","params":{"subscription":"0x…","result":…}}`. Heads use the block header fields from `eth_getBlockByNumber`. Logs use the `eth_getLogs` shape and accept the same `address` and positional `topics` filters. Pending transactions default to hashes. Set `fullTransactions` to true for pending transaction objects. Closing the connection removes its subscriptions. Slow clients with a full notification queue are disconnected.
 
-Both methods return `-32601` over HTTP. Valid WebSocket subscription requests return `-32010` in light mode.
+Both methods return `-32601` over HTTP.
+
+Light mode supports `newHeads` and `logs`:
+
+- `newHeads` sends each execution header that consensus sync newly verifies, oldest first. The header is fetched from the execution endpoint and authenticated by its RLP hash against the Beacon-verified block hash. When sync advances by more than one block, each intermediate header is authenticated by the parent hash of its verified child. At most 32 blocks are sent for one advance; older blocks of a larger jump are skipped. A new head on a different branch at or below the previous height sends that head only.
+- `logs` sends the logs of each such block that match the subscription filter. The verified header bloom skips blocks that cannot match. For a candidate block the client reconstructs the receipt trie and sends logs from its authenticated contents, as `eth_getLogs` does. Light mode sends no `removed: true` notifications.
+- A block that fails verification on every configured execution endpoint is not sent.
+- `["newPendingTransactions", ...]` returns `-32010` in light mode: light mode has no transaction pool, and an upstream pending feed cannot be verified against a consensus commitment. Malformed params return `-32602` before the mode check.
+- A native light node advances verified heads in the background once per slot, so notifications do not depend on other requests.
 
 ## 15. Unsupported Public Surface
 

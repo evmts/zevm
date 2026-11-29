@@ -15,7 +15,8 @@ Native startup takes `network`, `consensusRpcUrl`, and `executionRpcUrl`, plus o
 - `eth_getBalance`, `eth_getCode`, `eth_getStorageAt`, and `eth_getTransactionCount` via state proofs
 - `eth_call`, `eth_estimateGas`, and `eth_createAccessList` via local EVM execution over verified state
 - `eth_getBlockByNumber`, `eth_getBlockByHash`, `eth_getTransactionByHash`, `eth_getBlockReceipts`, `eth_getTransactionReceipt`, and `eth_getLogs` over authenticated data from verified history
-- `eth_gasPrice`, `eth_maxPriorityFeePerGas`, and `eth_blobBaseFee` for fee quotes
+- `eth_gasPrice`, `eth_maxPriorityFeePerGas`, and `eth_blobBaseFee` for fee quotes, and `eth_feeHistory` over up to 64 verified headers
+- `eth_subscribe` and `eth_unsubscribe` over WebSocket for `newHeads` and `logs`, sent as consensus sync verifies each new head
 - `eth_sendRawTransaction` for relay via the configured execution endpoint
 
 Method-level support and exact alias handling are defined in:
@@ -27,6 +28,8 @@ Method-level support and exact alias handling are defined in:
 ## Browser WASM
 
 Import `createWasmLightClient` from `@evmts/zevm/browser` and supply Beacon and execution endpoints that permit browser requests from your origin. The reactor verifies BLS signatures and execution proofs in WASM. JavaScript uses standard `fetch()` to fulfill the reactor's HTTP requests. If the Beacon endpoint sends its consensus version only as a header, its CORS policy must expose `Eth-Consensus-Version`.
+
+`consensusRpcUrl` and `executionRpcUrl` each accept a single URL, a comma-separated list, or an ordered array of up to eight HTTP(S) URLs. Each URL's query parameters stay with that provider. Beacon sync and verified execution reads can fall back to another endpoint. A transaction submission uses the active execution endpoint once per request.
 
 ```js
 import { createWasmLightClient } from "@evmts/zevm/browser";
@@ -58,7 +61,9 @@ Operational guidance:
 - `ready` is non-monotonic: after `ready = true`, ZEVM can transition back to `ready = false` if `status` leaves `synced` or slot coherence no longer holds (`finalizedSlot <= safeSlot <= optimisticSlot`)
 - `eth_chainId` is available before readiness
 - while not ready, head-dependent methods return `-32011`
-- if status remains `error`, verify `network`, `consensusRpcUrl`, `executionRpcUrl`, and checkpoint inputs, then restart
+- `error` recovers without a restart: ZEVM re-syncs from the last verified finalized checkpoint with bounded exponential backoff (1 second doubling to 60 seconds)
+- if status remains `error`, every configured endpoint is failing or serving unverifiable data: verify `network`, `consensusRpcUrl`, `executionRpcUrl`, and checkpoint inputs
+- `consensusRpcUrl` and `executionRpcUrl` each accept a comma-separated fallback list; a failed or unverifiable response moves the request to the next URL, and every response is verified
 - `zevm_lightSyncStatus` observability uses slot fields `optimisticSlot`, `safeSlot`, and `finalizedSlot`; while ready, expect `finalizedSlot <= safeSlot <= optimisticSlot`
 
 Canonical readiness/proof contract:
@@ -99,7 +104,7 @@ Startup checkpoint precedence:
 
 Operational notes:
 
-- persisted checkpoint file lifecycle is operator-managed
+- ZEVM writes each newly verified finalized checkpoint to `checkpointDir/checkpoint` atomically, so a restart resumes from the latest verified root
 - baked defaults are release/build-specific and can rotate
 - `checkpointSource` in `zevm_lightSyncStatus` reports which startup source won precedence
 

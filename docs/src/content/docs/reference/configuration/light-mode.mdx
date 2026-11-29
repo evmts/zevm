@@ -36,8 +36,8 @@ Use this mapping for both light-mode `eth_chainId` and startup handshake root va
 | CLI flag | Config field | Type | Default |
 | --- | --- | --- | --- |
 | `--network` | `mode.light.network` | `mainnet`, `sepolia`, `holesky`, `hoodi` | `mainnet` |
-| `--consensus-rpc-url` | `mode.light.consensusRpcUrl` | Beacon API URL | required |
-| `--execution-rpc-url` | `mode.light.executionRpcUrl` | Execution JSON-RPC URL with `eth_getProof`/`eth_getCode` | `consensusRpcUrl` |
+| `--consensus-rpc-url` | `mode.light.consensusRpcUrl` | Beacon API URL, or comma-separated fallback list (up to 8) | required |
+| `--execution-rpc-url` | `mode.light.executionRpcUrl` | Execution JSON-RPC URL with `eth_getProof`/`eth_getCode`, or comma-separated fallback list (up to 8) | `consensusRpcUrl` |
 | `--checkpoint` | `mode.light.checkpoint` | `0x`-prefixed 32-byte hash | none |
 | `--checkpoint-dir` | `mode.light.checkpointDir` | directory path | `.zevm/checkpoints/<network>` |
 | `--max-checkpoint-age-seconds` | `mode.light.maxCheckpointAgeSeconds` | `u64` | `1209600` |
@@ -109,7 +109,7 @@ When step 1 or step 2 wins, `zevm_lightSyncStatus.checkpointSource` is `explicit
 `checkpointSource` interpretation:
 
 - `explicit`: selected from user-provided checkpoint input (`--checkpoint` or `mode.light.checkpoint`; CLI wins when both are set)
-- `persisted`: selected from operator-managed `checkpointDir/checkpoint`
+- `persisted`: selected from `checkpointDir/checkpoint`, which ZEVM keeps at the latest verified finalized checkpoint
 - `default`: selected baked network default after no explicit or persisted startup checkpoint input is present
 
 Operator runbook cross-link: [Run Light Mode -> Choose Startup Checkpoint Input](../../quickstart/run-light-mode#2-choose-startup-checkpoint-input) and [Run Light Mode -> Check Readiness With `zevm_lightSyncStatus`](../../quickstart/run-light-mode#3-check-readiness-with-zevm_lightsyncstatus).
@@ -122,9 +122,9 @@ The baked default checkpoint is a startup precedence input, not a frozen public 
 Baked default values are bundled per ZEVM release/build and may rotate across releases.
 For published release identifiers, release-specific baked defaults are published in `light-default-checkpoints.json`; see [Canonical Specs And Docs-First Process](../specs-and-process#release-metadata-records), [Release Metadata Runbook](../release-metadata-runbook), and [ZEVM release metadata](https://github.com/evmts/zevm/releases).
 If a build has no published `light-default-checkpoints.json`, treat it as an unpublished source-build boundary and provide an explicit checkpoint when deterministic startup selection is required.
-Phase-1 persisted checkpoint contract: `checkpointDir/checkpoint` is startup input only. ZEVM does not create, update, or delete it during runtime, and runtime `lastCheckpoint` progression is not persisted there.
+Persisted checkpoint contract: `checkpointDir/checkpoint` is startup input and runtime output. ZEVM writes each newly verified finalized checkpoint root to `checkpointDir/checkpoint` with an atomic replace (temporary file, `fsync`, rename), so a restart resumes from the latest verified root. An unverified root is never written, and a write failure is logged without changing `status`.
 Operators who want persisted-source startup behavior (`checkpointSource = "persisted"`) must provision and manage `checkpointDir/checkpoint` themselves; ZEVM does not auto-populate it.
-ZEVM does not auto-create `checkpointDir` during startup.
+ZEVM does not create `checkpointDir` during startup checkpoint selection. The first verified checkpoint write creates it.
 
 Operator audit procedure for baked defaults on a running binary:
 
@@ -217,7 +217,7 @@ Checkpoint format bridge:
 - unreadable file is a startup failure before opening the HTTP listener
 - malformed content is a startup failure before opening the HTTP listener
 - malformed/corrupt explicit checkpoint input or persisted checkpoint content maps to startup-reserved code `-32013` (startup/pre-listener surface, not a runtime method error)
-- file lifecycle is operator-managed; ZEVM does not auto-create or rotate this file
+- ZEVM rotates this file itself as finality advances; operators may also seed or replace it between restarts
 
 Operator procedure to seed and rotate `checkpointDir/checkpoint`:
 
@@ -273,7 +273,7 @@ mv "$CHECKPOINT_DIR/checkpoint.next" "$CHECKPOINT_DIR/checkpoint"
 - `syncing`: startup validation passed and listener is live, but readiness gate is closed
 - `synced`: readiness gate is open and readiness-gated reads are serviceable while verified-head ordering holds (`finalized <= safe <= latest`) and slot ordering holds (`finalizedSlot <= safeSlot <= optimisticSlot`)
 - `error`: readiness gate is closed; while this state holds, `eth_blockNumber` and proof-backed reads fail with `-32011`
-- do not assume operator-free recovery from a persistent `error`; if it persists, verify `network`, `consensusRpcUrl`, `executionRpcUrl`, and checkpoint inputs, then restart ZEVM
+- `error` recovers automatically: ZEVM re-syncs from the last verified finalized checkpoint with bounded exponential backoff (1 second doubling to 60 seconds). If `error` persists, every configured endpoint is failing or serving unverifiable data: verify `network`, `consensusRpcUrl`, `executionRpcUrl`, and checkpoint inputs. A restart is needed only to change configuration.
 
 Readiness semantics and selector contracts are defined in [Verified Light-Mode Reads](../json-rpc/verified-light-mode-reads#readiness-and-proof-rules).
 

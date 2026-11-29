@@ -143,7 +143,8 @@ Result rules:
 
 ## Mode Gating
 
-- `eth_accounts`, `eth_coinbase`, `eth_feeHistory`, `eth_getStorageValues`, `eth_getProof`, and `eth_config` are trusted-mode only and return `-32010` in light mode.
+- `eth_accounts`, `eth_coinbase`, `eth_getStorageValues`, `eth_getProof`, and `eth_config` are trusted-mode only and return `-32010` in light mode.
+- `eth_feeHistory` is also served in light mode from verified headers, with a maximum effective `blockCount` of `64`. See [Verified Light-Mode Reads](./verified-light-mode-reads).
 - The account and head reads above and `eth_gasPrice`, `eth_maxPriorityFeePerGas`, and `eth_blobBaseFee` are available in light mode with a separate contract and distinct error surface: [Verified Light-Mode Reads](./verified-light-mode-reads).
 
 ## Example: `eth_getBalance`

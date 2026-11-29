@@ -40,24 +40,26 @@ pub fn dispatchSubscription(
     const response = jsonrpc.envelope.ResponseEnvelope;
     const connection = client orelse
         return response.makeError(request.id, -32601, "Subscriptions require WebSocket transport");
-    if (handlers.mode_name) |mode_name| {
-        if (std.mem.eql(u8, mode_name(handlers.context), "light")) {
-            return response.makeError(
-                request.id,
-                RuntimeErrorCode.MODE_UNSUPPORTED,
-                "Method unsupported in active mode",
-            );
-        }
-    }
     const manager = handlers.subscriptions orelse
         return response.makeError(request.id, -32601, "Subscriptions are unavailable");
+    // Light mode serves `newHeads` and `logs` from consensus-verified heads.
+    // It has no transaction pool, so `newPendingTransactions` is refused.
+    const light = if (handlers.mode_name) |mode_name|
+        std.mem.eql(u8, mode_name(handlers.context), "light")
+    else
+        false;
     const result = if (std.mem.eql(u8, request.method, "eth_subscribe"))
-        manager.subscribe(connection, allocator, request.params)
+        manager.subscribeWith(connection, allocator, request.params, .{ .allow_pending = !light })
     else
         manager.unsubscribe(connection, request.params);
     const value = result catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.TooManySubscriptions => return response.makeError(request.id, -32000, "Subscription limit reached"),
+        error.ModeUnsupported => return response.makeError(
+            request.id,
+            RuntimeErrorCode.MODE_UNSUPPORTED,
+            "Method unsupported in active mode",
+        ),
         else => return response.makeError(request.id, -32602, "Invalid params"),
     };
     return response.makeSuccess(request.id, value);

@@ -3,6 +3,7 @@
 const std = @import("std");
 const browser_http = @import("browser_http.zig");
 const embedded_node = @import("embedded_node.zig");
+const light_endpoints = @import("light_endpoints.zig");
 const node = @import("node/node.zig");
 const node_runtime = @import("node/runtime.zig");
 const platform = @import("platform/root.zig");
@@ -41,9 +42,9 @@ const LightClient = struct {
     fn sync(self: *LightClient) !void {
         const rt = self.node.runtime();
         const light = if (rt.light) |*state| state else return error.NotLightMode;
-        // Reserve the finalized, safe, and optimistic head slots before
+        // Reserve the retained finalized and safe head slots before
         // running consensus, so publishing a successful step cannot allocate.
-        try light.retained_heads.ensureUnusedCapacity(allocator, 3);
+        try light.retained_heads.ensureUnusedCapacity(allocator, 2);
         const checkpoint = light.engine;
         const result = if (checkpoint.has_verified_store) rt.advanceLightSync() else rt.startLightSync();
         if (result) |_| {
@@ -63,7 +64,7 @@ export fn zevm_light_create(config_json: ?[*:0]const u8) ?*LightClient {
     const parsed = std.json.parseFromSlice(Config, allocator, std.mem.span(raw), .{}) catch return null;
     defer parsed.deinit();
     const config = parsed.value;
-    if (!validUrl(config.consensus_rpc_url) or !validUrl(config.execution_rpc_url)) return null;
+    if (!validEndpointList(config.consensus_rpc_url) or !validEndpointList(config.execution_rpc_url)) return null;
     const checkpoint = if (config.checkpoint) |hex| parseCheckpoint(hex) orelse return null else null;
 
     const client = allocator.create(LightClient) catch return null;
@@ -186,6 +187,14 @@ fn syncStep(self: *LightClient) !?[]u8 {
 }
 
 fn rpcStep(self: *LightClient, input: []const u8) !?[]u8 {
+    const rt = self.node.runtime();
+    const light = if (rt.light) |*state| state else return error.NotLightMode;
+    const active_endpoint = light.proof_source.active;
+    // A batch can rotate endpoints before a later exchange pauses it. Replay
+    // starts at the first request, using the batch's original endpoint.
+    defer if (self.http.paused()) {
+        light.proof_source.active = active_endpoint;
+    };
     const handlers = rpc_dispatcher.HandlerRegistry{
         .context = self,
         .on_method_with_context = dispatchWhileRunning,
@@ -221,11 +230,9 @@ fn readSlice(ptr: ?[*]const u8, len: usize) ?[]const u8 {
     return if (ptr) |p| p[0..len] else null;
 }
 
-fn validUrl(raw: []const u8) bool {
-    const uri = std.Uri.parse(raw) catch return false;
-    const host = uri.host orelse return false;
-    return !host.isEmpty() and uri.user == null and uri.password == null and
-        (std.mem.eql(u8, uri.scheme, "http") or std.mem.eql(u8, uri.scheme, "https"));
+fn validEndpointList(raw: []const u8) bool {
+    light_endpoints.validate(raw) catch return false;
+    return true;
 }
 
 fn parseCheckpoint(hex: []const u8) ?[32]u8 {
@@ -235,9 +242,21 @@ fn parseCheckpoint(hex: []const u8) ?[32]u8 {
     return checkpoint;
 }
 
-test "browser light checkpoint and URL validation" {
+test "browser light checkpoint validation" {
     try std.testing.expectEqual([_]u8{0x5a} ** 32, parseCheckpoint("0x" ++ "5a" ** 32).?);
     try std.testing.expect(parseCheckpoint("0x" ++ "z0" ** 32) == null);
-    try std.testing.expect(validUrl("https://beacon.example/prefix"));
-    try std.testing.expect(!validUrl("https://user:pass@beacon.example/"));
+}
+
+test "browser light accepts a single URL and up to eight fallback endpoints" {
+    try std.testing.expect(validEndpointList("https://beacon.example/prefix"));
+    try std.testing.expect(validEndpointList("https://beacon.example/prefix, http://localhost:5052"));
+    try std.testing.expect(validEndpointList("https://beacon.example" ++ ",https://other.example" ** 7));
+    try std.testing.expect(!validEndpointList("https://beacon.example" ++ ",https://other.example" ** 8));
+}
+
+test "browser light rejects credentials and non-HTTP URLs anywhere in an endpoint list" {
+    try std.testing.expect(!validEndpointList("https://user:pass@beacon.example/"));
+    try std.testing.expect(!validEndpointList("https://beacon.example, http://user@localhost:5052"));
+    try std.testing.expect(!validEndpointList("https://beacon.example, ftp://other.example"));
+    try std.testing.expect(!validEndpointList("https://beacon.example/#fragment"));
 }

@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+- Light mode serves `eth_subscribe` and `eth_unsubscribe` over WebSocket for `newHeads` and
+  `logs`. Each notification is built from data authenticated against a Beacon-verified
+  block hash. `newPendingTransactions` returns `-32010` in light mode, which has no
+  transaction pool. Valid light subscription requests previously returned `-32010`.
+- A native light node follows the verified head in the background once per slot and
+  recovers from `status = "error"` without a restart: it re-syncs from the last verified
+  finalized checkpoint with bounded exponential backoff (1 to 60 seconds).
+- `--consensus-rpc-url` and `--execution-rpc-url` each accept a comma-separated fallback
+  list of up to 8 URLs. A failed or unverifiable response moves the request to the next
+  URL. Every response is verified.
+- Light mode answers `eth_feeHistory` from parent-hash-verified headers and
+  receipt-verified rewards, for up to 64 blocks. It previously returned `-32010`.
+- The light-mode docs now state that each verified finalized checkpoint is written
+  atomically to `checkpointDir/checkpoint` and that a restart resumes from it.
 - Omit `totalDifficulty` from block responses to match the execution-apis `Block`
   schema. Hive `ethereum/rpc-compat` requires an exact match and failed 11 block
   transcripts on the extra field. The external verifier now signs its Engine API

@@ -64,7 +64,7 @@ Non-normative summary of `docs/specs/prd.md` section 3.3:
 - metadata-backed qualification records include explicit release-asset mapping rows for both required artifacts, including URL/identifier binding, schema-field conformance, and cross-field equality checks
 - qualification includes real listener-socket smoke coverage for trusted runtime startup/request flow and light startup plus restart/resume from persisted checkpoint input path
 - light startup checkpoint precedence is absence-driven (`CLI > config > persisted > baked default`); once a checkpoint source is selected, selected-source validation/derivation failure is startup-terminal before listener bind with no fallback to lower-precedence sources
-- persisted checkpoint lifecycle is operator-managed: ZEVM reads `${resolvedCheckpointDir}/checkpoint` at startup precedence only, does not auto-seed/write it from runtime state, and re-evaluates it on each restart
+- persisted checkpoint lifecycle: ZEVM reads `${resolvedCheckpointDir}/checkpoint` at startup precedence, writes each newly verified finalized checkpoint to it atomically during runtime, and re-evaluates precedence on each restart
 - qualification verifies notification-only HTTP `204` semantics and one canonical ZEVM-owned shipping transport/parser stack
 
 ## 5. Phase 1 Public Capabilities (Summary)
@@ -86,7 +86,6 @@ Exact inventory, params, return payloads, and alias mapping are defined in `docs
 - filter lifecycle APIs beyond `eth_getLogs`
 - debug tracing APIs
 - proof-backed `eth_call` in light mode
-- `eth_feeHistory` and canonical block/receipt/log queries in light mode
 - expanded light-mode features beyond the phase-1 read subset
 - packaged binary distribution and installer/distribution-channel guarantees
 

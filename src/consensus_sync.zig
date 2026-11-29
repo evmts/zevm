@@ -3,6 +3,7 @@ const primitives = @import("primitives");
 const beacon_api = @import("beacon_api.zig");
 const consensus_verifier = @import("consensus_verifier.zig");
 const light_default_checkpoints = @import("light_default_checkpoints.zig");
+const light_endpoints = @import("light_endpoints.zig");
 const log = @import("log.zig");
 const platform = @import("platform/root.zig");
 
@@ -15,6 +16,7 @@ pub const NetworkConfig = struct {
     genesis_validators_root: [32]u8,
     fork_config: primitives.ForkConfig.ForkConfig,
     default_checkpoint: [32]u8,
+    /// One beacon API URL or a comma-separated fallback list (primary first).
     consensus_rpc: []const u8,
     max_checkpoint_age: u64,
     strict_checkpoint_age: bool,
@@ -105,6 +107,9 @@ pub const ConsensusSyncEngine = struct {
     /// Number of `advance()` calls that failed since the last success.
     consecutive_advance_failures: u32 = 0,
     last_advance_slot: ?u64 = null,
+    /// Index into the `config.consensus_rpc` endpoint list. A failed sync
+    /// step moves to the next endpoint and stays there while it works.
+    active_endpoint: usize = 0,
     /// Optional injected platform services. When set, `ConsensusSyncEngine`
     /// never allocates `std.http.Client` or calls wall-clock `std.time`.
     http_transport: ?platform.HttpTransport = null,
@@ -134,16 +139,37 @@ pub const ConsensusSyncEngine = struct {
 
     fn makeBeaconApi(self: *const ConsensusSyncEngine) beacon_api.BeaconApi {
         return .{
-            .endpoint_url = self.config.consensus_rpc,
+            .endpoint_url = light_endpoints.at(self.config.consensus_rpc, self.active_endpoint),
             .transport = self.http_transport,
         };
     }
 
-    fn nowUnixSeconds(self: *const ConsensusSyncEngine) u64 {
+    /// Moves to the next configured beacon endpoint after `err`. Returns
+    /// false when `attempt` already covered every endpoint or `err` does not
+    /// depend on the endpoint.
+    fn failOver(self: *ConsensusSyncEngine, phase: []const u8, err: anyerror, attempt: usize) bool {
+        const total = light_endpoints.count(self.config.consensus_rpc);
+        if (attempt + 1 >= total or !light_endpoints.isBeaconEndpointFailure(err)) return false;
+        const previous = self.active_endpoint % total;
+        self.active_endpoint = (previous + 1) % total;
+        log.warn(.consensus_sync, "beacon endpoint failover phase={s} error={s} from_index={} to_index={} endpoints={}", .{
+            phase,
+            @errorName(err),
+            previous,
+            self.active_endpoint,
+            total,
+        });
+        return true;
+    }
+
+    pub fn nowUnixSeconds(self: *const ConsensusSyncEngine) u64 {
         if (self.clock) |c| return c.nowUnixSeconds();
         return platform.native.clock.NativeClock.clock().nowUnixSeconds();
     }
 
+    /// Bootstraps from `checkpoint` and verifies up to the current head.
+    /// Each configured beacon endpoint is tried once, starting with the
+    /// active one, before the failure is returned.
     pub fn sync(
         self: *ConsensusSyncEngine,
         allocator: std.mem.Allocator,
@@ -163,8 +189,35 @@ pub const ConsensusSyncEngine = struct {
         const checkpoint_hex = std.fmt.bytesToHex(checkpoint, .lower);
         log.info(.consensus_sync, "light checkpoint resolved checkpoint=0x{s}", .{checkpoint_hex[0..]});
 
-        const api = self.makeBeaconApi();
+        try self.syncAcrossEndpoints(allocator, checkpoint, startup_context);
 
+        self.has_verified_store = true;
+        self.setStatus(.synced);
+    }
+
+    fn syncAcrossEndpoints(
+        self: *ConsensusSyncEngine,
+        allocator: std.mem.Allocator,
+        checkpoint: [32]u8,
+        startup_context: CheckpointStartupContext,
+    ) anyerror!void {
+        var attempt: usize = 0;
+        while (true) : (attempt += 1) {
+            if (self.syncWithApi(allocator, self.makeBeaconApi(), checkpoint, startup_context)) |_| {
+                return;
+            } else |failure| {
+                if (!self.failOver("initial", failure, attempt)) return failure;
+            }
+        }
+    }
+
+    fn syncWithApi(
+        self: *ConsensusSyncEngine,
+        allocator: std.mem.Allocator,
+        api: beacon_api.BeaconApi,
+        checkpoint: [32]u8,
+        startup_context: CheckpointStartupContext,
+    ) anyerror!void {
         // Do not wipe an already-verified store before bootstrap succeeds.
         try self.bootstrapWithApi(allocator, api, checkpoint, startup_context);
 
@@ -182,9 +235,6 @@ pub const ConsensusSyncEngine = struct {
         if (self.last_checkpoint == null) {
             self.last_checkpoint = checkpoint;
         }
-
-        self.has_verified_store = true;
-        self.setStatus(.synced);
     }
 
     pub fn bootstrap(
@@ -247,7 +297,34 @@ pub const ConsensusSyncEngine = struct {
             }
         }
 
-        const api = self.makeBeaconApi();
+        try self.advanceAcrossEndpoints(allocator, current_slot);
+
+        self.consecutive_advance_failures = 0;
+        self.last_advance_slot = current_slot;
+        self.setStatus(.synced);
+    }
+
+    fn advanceAcrossEndpoints(
+        self: *ConsensusSyncEngine,
+        allocator: std.mem.Allocator,
+        current_slot: u64,
+    ) anyerror!void {
+        var attempt: usize = 0;
+        while (true) : (attempt += 1) {
+            if (self.advanceWithApi(allocator, self.makeBeaconApi(), current_slot)) |_| {
+                return;
+            } else |failure| {
+                if (!self.failOver("advance", failure, attempt)) return failure;
+            }
+        }
+    }
+
+    fn advanceWithApi(
+        self: *ConsensusSyncEngine,
+        allocator: std.mem.Allocator,
+        api: beacon_api.BeaconApi,
+        current_slot: u64,
+    ) anyerror!void {
         self.forceUpdateIfTimedOut(current_slot);
 
         // Step across sync committee periods missed while the node was idle.
@@ -275,10 +352,6 @@ pub const ConsensusSyncEngine = struct {
                 }
             }
         }
-
-        self.consecutive_advance_failures = 0;
-        self.last_advance_slot = current_slot;
-        self.setStatus(.synced);
     }
 
     fn processUpdatesStream(

@@ -5,7 +5,7 @@ This page lists surfaces intentionally outside the current public ZEVM contract.
 Not part of the current contract:
 
 - Debug tracers other than the default struct logger and historical `callTracer`. See [Simulation](./simulation).
-- WebSocket subscription topics other than `newHeads`, `logs`, and `newPendingTransactions`.
+- WebSocket subscription topics other than `newHeads`, `logs`, and `newPendingTransactions`. Light mode serves `newHeads` and `logs`; `newPendingTransactions` returns `-32010` there because light mode has no transaction pool.
 
 ### Integrator Error Boundaries
 
@@ -20,7 +20,7 @@ Not part of the current contract:
 
 ### Mode-gated trusted-only read extensions
 
-- `eth_accounts`, `eth_coinbase`, `eth_feeHistory`, `eth_getProof`, and `eth_getStorageValues` are trusted-only
+- `eth_accounts`, `eth_coinbase`, `eth_getProof`, and `eth_getStorageValues` are trusted-only
 - in light mode, well-formed requests to those methods return JSON-RPC `-32010` (unsupported in active mode)
 
 ### Mode-gated trusted-only compatibility utilities

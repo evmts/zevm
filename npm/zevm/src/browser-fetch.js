@@ -3,7 +3,7 @@ const tooLarge = Symbol("upstream response too large");
 
 // Each descriptor is consumed once. The reactor retains its outcome for replay,
 // including failed fetches whose server-side effects may already have occurred.
-export async function fetchExchange(fetcher, request, signal, beaconQuery) {
+export async function fetchExchange(fetcher, request, signal) {
   signal.throwIfAborted();
   const controller = new AbortController();
   const close = () => controller.abort(signal.reason);
@@ -26,7 +26,7 @@ export async function fetchExchange(fetcher, request, signal, beaconQuery) {
   try {
     return await Promise.race([
       aborted,
-      fetchResponse(fetcher, request, controller.signal, beaconQuery, progress),
+      fetchResponse(fetcher, request, controller.signal, progress),
     ]);
   } catch (error) {
     if (signal.aborted) throw signal.reason;
@@ -41,11 +41,8 @@ export async function fetchExchange(fetcher, request, signal, beaconQuery) {
   }
 }
 
-async function fetchResponse(fetcher, request, signal, beaconQuery, progress) {
+async function fetchResponse(fetcher, request, signal, progress) {
   const url = new URL(request.url);
-  if (request.method === "GET") {
-    for (const [name, value] of beaconQuery) url.searchParams.append(name, value);
-  }
   const headers = new Headers();
   for (const { name, value } of request.headers) headers.append(name, value);
   if (!headers.has("accept")) headers.set("accept", "application/json");

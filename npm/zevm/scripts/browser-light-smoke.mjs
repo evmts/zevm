@@ -56,7 +56,7 @@ export async function testLightClient(wasm) {
           const response = structuredClone(beaconResponses[name]);
           if (name === "optimistic_update" && corruptSignature) {
             corruptSignature = false;
-            response.data.sync_aggregate.sync_committee_signature = "0x" + "00".repeat(96);
+            response.data.sync_aggregate.sync_committee_signature = "0xc0" + "00".repeat(95);
           }
           const headers = name === "bootstrap" ? { "Eth-Consensus-Version": "fulu" } : undefined;
           return Response.json(response, { headers });
@@ -167,4 +167,72 @@ export async function testLightClient(wasm) {
   closing.close();
   await Promise.all([assert.rejects(queued, /closed/), assert.rejects(nextRpc, /closed/)]);
   assert.equal(signal.aborted, true);
+
+  await testEndpointFallback(wasm, raw);
+}
+
+async function testEndpointFallback(wasm, raw) {
+  const calls = [];
+  const options = {
+    wasm, checkpoint,
+    consensusRpcUrl: ["https://beacon.example/primary?key=first", "https://beacon.example/backup/?key=second"],
+    executionRpcUrl: "https://rpc.example/primary?key=first, https://rpc.example/backup?key=second",
+    async fetch(input, init) {
+      const url = new URL(input);
+      calls.push({ path: url.pathname, query: [...url.searchParams], method: init.method });
+      if (init.method === "GET") {
+        const version = url.pathname.startsWith("/primary") ? "unknown" : "fulu";
+        const name = Object.keys(beaconResponses).find((key) => url.pathname.split("/").includes(key));
+        return Response.json(beaconResponses[name], { headers: { "Eth-Consensus-Version": version } });
+      }
+      if (url.pathname === "/primary") return new Response(null, { status: 503 });
+      const rpc = JSON.parse(init.body);
+      if (rpc.method === "eth_sendRawTransaction") throw new Error("connection lost after submission");
+      const result = {
+        address, balance: "0x0", nonce: "0x0", accountProof: [], storageProof: [],
+        storageHash: emptyTrie,
+        codeHash: "0xc5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a470",
+      };
+      return Response.json({ jsonrpc: "2.0", id: rpc.id, result });
+    },
+  };
+  await assert.rejects(createWasmLightClient({
+    ...options, consensusRpcUrl: Array(9).fill("https://beacon.example"),
+  }), /eight/);
+  await assert.rejects(createWasmLightClient({
+    ...options, executionRpcUrl: "https://rpc.example, https://user:secret@backup.example",
+  }), /credentials/);
+
+  const client = await createWasmLightClient(options);
+  const dateNow = Date.now;
+  Date.now = () => fixtureTime;
+  try {
+    assert.equal((await client.sync()).ready, true);
+    assert.ok(calls[0].path.startsWith("/primary/eth/v1/beacon/"));
+    assert.deepEqual(calls[0].query, [["key", "first"]]);
+    assert.ok(calls.slice(1).every(({ path }) => path.startsWith("/backup/eth/v1/beacon/")));
+    for (const { path, query } of calls.slice(1)) {
+      const params = new Map(query);
+      assert.equal(params.get("key"), "second");
+      assert.equal(query.filter(([name]) => name === "key").length, 1);
+      if (path.endsWith("/updates")) assert.equal(params.get("count"), "1");
+    }
+    calls.length = 0;
+
+    const batch = [
+      request(1, "eth_getBalance", [address, "latest"]),
+      request(2, "eth_getTransactionCount", [address, "latest"]),
+      request(3, "eth_sendRawTransaction", [raw]),
+    ];
+    const result = JSON.parse(await client.rpc(JSON.stringify(batch)));
+    assert.deepEqual(result.map(({ result, error }) => result ?? error.code), ["0x0", "0x0", -32603]);
+    assert.deepEqual(calls.map(({ path }) => path), ["/primary", "/backup", "/backup", "/backup"]);
+    assert.deepEqual(calls.map(({ query }) => query), [
+      [["key", "first"]], [["key", "second"]], [["key", "second"]], [["key", "second"]],
+    ]);
+    assert.ok(calls.every(({ method }) => method === "POST"));
+  } finally {
+    Date.now = dateNow;
+    client.close();
+  }
 }

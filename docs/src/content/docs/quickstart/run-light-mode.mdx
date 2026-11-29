@@ -91,7 +91,7 @@ When `--checkpoint` or a non-null `mode.light.checkpoint` is provided, that expl
 `checkpointSource` in `zevm_lightSyncStatus` reports which source won at startup:
 
 - `explicit`: selected from CLI `--checkpoint` or config `mode.light.checkpoint`
-- `persisted`: selected from operator-managed `checkpointDir/checkpoint`
+- `persisted`: selected from `checkpointDir/checkpoint`, which ZEVM keeps at the latest verified finalized checkpoint
 - `default`: selected from baked network default when explicit and persisted inputs are absent
 - this value is startup-source metadata and remains stable for the process lifetime
 
@@ -149,7 +149,7 @@ Example with explicit checkpoint:
 
 When `--checkpoint-dir` and `mode.light.checkpointDir` are both unset, ZEVM resolves `checkpointDir` to `.zevm/checkpoints/<network>`, so the default persisted startup path is `.zevm/checkpoints/<network>/checkpoint` (for this page: `.zevm/checkpoints/sepolia/checkpoint`). See [Light-Mode Configuration](../reference/configuration/light-mode#cli-and-config-field-map) for path-resolution details.
 
-If using persisted startup input, write 64 hex characters (no `0x`) to `checkpointDir/checkpoint`. This file is operator-managed startup input: ZEVM does not create, update, or delete it during runtime. Persisted startup input is considered only when both explicit checkpoint inputs (`--checkpoint`, `mode.light.checkpoint`) are absent.
+ZEVM writes each newly verified finalized checkpoint to `checkpointDir/checkpoint` with an atomic replace, so a restart without an explicit checkpoint resumes from the latest verified root. To seed the file yourself, write 64 hex characters (no `0x`) before startup. Persisted startup input is considered only when both explicit checkpoint inputs (`--checkpoint`, `mode.light.checkpoint`) are absent.
 
 ```bash
 CHECKPOINT_DIR=.zevm/checkpoints/sepolia
