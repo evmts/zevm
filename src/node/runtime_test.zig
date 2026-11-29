@@ -1717,6 +1717,41 @@ test "engine newPayload then forkchoice executes each block once" {
     try std.testing.expect(std.mem.indexOf(u8, snapshot, "engine_fcu_replay") == null);
 }
 
+test "engine newPayload on the canonical head after a datadir restart does not replay from genesis" {
+    const allocator = std.testing.allocator;
+    var src = try runtime.NodeRuntime.init(allocator, null);
+    defer src.deinit();
+    var tx_hashes: [6][32]u8 = undefined;
+    try mineEngineTestChain(&src, &tx_hashes);
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmp.dir.realpathAlloc(allocator, ".");
+    defer allocator.free(path);
+
+    {
+        var dst = try runtime.NodeRuntime.init(allocator, .{ .datadir = path });
+        defer dst.deinit();
+        for (1..3) |number| {
+            try importAndForkchoice(&dst, (try src.blockchain.getBlockByNumber(number)).?);
+            try dst.persistToDisk();
+        }
+        // The first payload of a fresh node builds on genesis, which is the
+        // canonical head, so even it needs no replay.
+        try std.testing.expectEqual(@as(u64, 0), dst.engine_import_genesis_replays);
+    }
+
+    var dst = try runtime.NodeRuntime.init(allocator, .{ .datadir = path });
+    defer dst.deinit();
+    try std.testing.expectEqual(@as(u64, 2), dst.head_block_number);
+    try importAndForkchoice(&dst, (try src.blockchain.getBlockByNumber(3)).?);
+    try expectEngineHeadMatches(&dst, &src, 3);
+    try std.testing.expectEqual(@as(u64, 0), dst.engine_import_genesis_replays);
+    try std.testing.expectEqual(@as(u64, 1), dst.engine_fcu_fast_path_blocks);
+    try std.testing.expectEqual(@as(u64, 0), dst.engine_fcu_replayed_blocks);
+    try expectSameReceipts(&dst, &src, tx_hashes[4..6]);
+}
+
 test "engine fast path covers chained payloads, reorgs, invalid payloads, and snapshots" {
     var src = try runtime.NodeRuntime.init(std.testing.allocator, null);
     defer src.deinit();
@@ -1753,7 +1788,7 @@ test "engine fast path covers chained payloads, reorgs, invalid payloads, and sn
     try std.testing.expectEqual(runtime.EnginePayloadImportStatus.invalid, (try dst.importEnginePayloadBlock(invalid, null)).status);
 
     // A snapshot revert drops the engine import state; the next payload
-    // replays from genesis and still promotes without re-execution.
+    // copies the canonical head state and still promotes without re-execution.
     const snap = try dst.snapshot();
     try importAndForkchoice(&dst, block_3);
     try expectEngineHeadMatches(&dst, &src, 3);

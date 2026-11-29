@@ -8,19 +8,58 @@ Modeled directly on the Ethereum ecosystem's canonical client benchmarking stand
 - Paradigm `flood` (concurrent JSON-RPC throughput & p50/p95 latency)
 - `revme bench` / `evmone-bench` (pure EVM interpreter benchmarks: `snailtracer`, `transfer`, `analysis`)
 
+## Status of the numbers (2026-11-29)
+
+No benchmark-grade cross-client numbers are published in this repository today.
+
+- The 2026-11-25 result files predate perf commit `ada8115c` and were never committed (`bench/.results/` is
+  ignored). Treat any number quoted from them as stale.
+- On 2026-11-29 the suite ran once per client on a 16-core arm64 Mac whose 1-minute load average was 37 to 50
+  from unrelated compile jobs. Those single-round files are kept in
+  [`results/2026-11-29-smoke/`](results/2026-11-29-smoke/) as functional evidence: every client returned `VALID`
+  for every sealed payload and ended on the same head hash and state root, in both storage modes and across a
+  restart. One round under that load is noise for timing claims. Do not quote the MGas/s values.
+- A publishable run needs `--rounds=3` or more on a machine whose load average stays below its core count.
+  `--max-load` makes the script wait for that and records whether each round met it.
+
 ## Methodology & Fairness Guarantees
 
-1. **100% Consensus-Verified Payload Replay**:
-   - Deterministic Cancun genesis (`chainId=31337`, `gasLimit=60M`, 64 funded EOAs + 4 benchmark contracts + optional `--accounts=N` state bloat).
-   - Canonical `ExecutionPayloadV3` blocks are sealed once by **Geth** (reference EL) and cached in `.cache/sealed_payloads*.json`.
-   - Every client imports the **exact same sealed payloads** via JWT-authenticated `engine_newPayloadV3` + `engine_forkchoiceUpdatedV3`.
-   - The harness asserts **100% agreement** on `genesisHash`, `VALID` payload status, `blockHash`, and post-block `stateRoot`.
-2. **Zero Precompile Cache Cheating**:
-   - Every precompile stress block (`ecrecover`, `modexp256`, `bn254mul`) mutates a 32-byte input word (`+1`) on **every iteration** and starts from a distinct per-tx seed, defeating input-memoization caches (such as Reth's `PrecompileCache`).
-3. **Same-Kernel Linux Docker Comparison**:
-   - `zevm-docker` runs a `ReleaseFast` Linux container (`Dockerfile.zevm`) on the exact same Linux kernel and Docker network stack as `reth`, `nethermind`, and `geth`.
-4. **Honest Persistence Accounting**:
-   - ZEVM currently runs an in-memory state database (no persistent disk MDBX/Pebble/MonadDb yet). Storage-heavy workloads (`storage_cold_1200slots`) and `--accounts=N` prestate scaling runs explicitly annotate this distinction.
+1. **Consensus-verified payload replay**:
+   - Deterministic Cancun genesis (`chainId=31337`, `gasLimit=60M`, 64 funded EOAs + 4 benchmark contracts +
+     optional `--accounts=N` prestate accounts and `--holders=N` ERC-20 holder slots).
+   - Canonical `ExecutionPayloadV3` blocks are sealed once by **Geth** (reference EL) and cached in
+     `.cache/sealed_payloads*.json`.
+   - Every client imports the **exact same sealed payloads** via JWT-authenticated `engine_newPayloadV3` +
+     `engine_forkchoiceUpdatedV3`.
+   - The harness fails unless every client agrees on `genesisHash`, returns `VALID` for every payload and
+     forkchoice update, and reports the last sealed block's `blockHash` and `stateRoot` as its canonical head.
+     After a `--restart-after` restart it also checks that the head survived.
+2. **Precompile inputs differ on every call, which does not defeat every cache**:
+   - Every precompile stress block (`ecrecover`, `modexp256`, `bn254mul`) mutates a 32-byte input word (`+1`) on
+     **every iteration** and starts from a distinct per-tx seed, so a cache keyed on input never hits within one
+     execution of a block.
+   - Reth also runs a block's transactions on prewarming threads before the canonical pass, and its precompile
+     cache can serve the canonical pass from those results. The `reth-serial` client
+     (`--engine.disable-prewarming --engine.disable-precompile-cache`) exists to measure that share. It has not
+     been run yet, so the size of the effect is unmeasured.
+3. **Same-kernel Linux Docker comparison**:
+   - `zevm-docker` runs a `ReleaseFast` Linux container (`Dockerfile.zevm`) on the same Linux kernel and Docker
+     network stack as `reth`, `nethermind`, and `geth`. The native `zevm` client runs on the host OS and skips
+     the Docker port forward, so compare the Docker clients with `zevm-docker`.
+4. **Storage is labeled on every row**:
+   - `--storage=ram` (default, the original suite): ZEVM keeps all state in memory with no `--datadir`. Reth,
+     Geth, and Nethermind use their normal on-disk databases in a bind-mounted host temp directory. ZEVM rows
+     carry `"storage": "in-ram"` and the other clients `"storage": "on-disk"`.
+   - `--storage=disk`: every client persists. ZEVM runs with `--datadir` (WAL + snapshot, fsync per commit) and
+     the Docker clients keep their database on a Docker named volume, which lives on the VM's own file system.
+     Every row carries `"storage": "on-disk"`.
+   - ZEVM's `--datadir` store is durable but not disk-backed for reads: the whole state is loaded into memory on
+     start. Reth (MDBX), Geth (Pebble), and Nethermind (RocksDB) read state from disk on demand.
+5. **Spread and machine load are recorded**:
+   - `--rounds=N` restarts each client on a fresh data location N times. Result rows hold the median plus
+     `min`, `max`, and every sample (`newPayloadMsSpread`, `fcuMsSpread`, `totalMsSpread`, `rpsSpread`).
+   - Each round records the host load average at start and end, the client's `web3_clientVersion`, and the
+     Docker image id, because the Docker clients use `:latest` tags.
 
 ## Quick Start
 
@@ -32,31 +71,92 @@ docker build -f bench/cross-client/Dockerfile.zevm \
   -t zevm-bench:local .
 ```
 
-### 2. Run Full Cross-Client Suite (Engine API + Telemetry + RPC Flood)
+### 2. Run Full Cross-Client Suite (Engine API + Telemetry + RPC Flood, in-RAM ZEVM)
 ```bash
 node bench/cross-client/engine_gas_bench.mjs \
   --reseal \
   --clients=reth,nethermind,geth,zevm-docker,zevm,zevm-profile \
-  --rpc-secs=2
+  --rounds=3 --max-load=12 --rpc-secs=2
 ```
 
-### 3. Run Large-Prestate Scaling Test (10,000 Genesis Accounts)
+### 3. Run the On-Disk, Large-Prestate, Cold-Restart Suite
 ```bash
 node bench/cross-client/engine_gas_bench.mjs \
-  --accounts=10000 \
-  --clients=reth,nethermind,geth,zevm-docker,zevm-profile \
-  --rpc-secs=0
+  --storage=disk \
+  --accounts=200000 --holders=200000 --cold-workloads \
+  --restart-after=prestate_erc20_500tx \
+  --clients=reth,reth-durable,nethermind,geth,zevm-docker,zevm,zevm-profile \
+  --rounds=3 --max-load=12 --rpc-secs=0
 ```
 
-### 4. Run Pure EVM Interpreter Benchmark (`revme` vs `guillotine`)
+What this run does for each client:
+
+```
+start on an empty data location
+  -> import 11 blocks (8 original workloads + prestate_accounts_1000tx + prestate_erc20_500tx)
+  -> graceful stop (SIGTERM, up to 60 s)
+  -> drop the Docker VM page cache (Docker clients only)
+  -> restart on the same data location, time until JSON-RPC answers
+  -> check the head is still block 11; re-import and count any block the client lost
+  -> import cold_accounts_1000tx and cold_erc20_500tx (targets never read before the restart)
+  -> check the final head hash and state root
+```
+
+- `prestate_*` and `cold_*` have the same shape and touch disjoint prestate accounts and holder slots spread
+  across the whole prestate, so `cold_*` minus `prestate_*` is the cost of reading state the process has not
+  cached.
+- `reth-durable` adds `--engine.persistence-threshold 0 --engine.memory-block-buffer-target 0`, which makes Reth
+  write each block to MDBX before answering. Default Reth persists in the background.
+- The native `zevm` client keeps its datadir on the macOS host. macOS `fsync` does not flush the drive cache
+  and the host page cache cannot be dropped without root, so use `zevm-docker` for the same-file-system row.
+- This is a cold-cache test, not a larger-than-memory test. 200,000 accounts and 200,000 slots fit in memory on
+  any modern machine. A prestate larger than RAM has not been built or run.
+
+### 4. Render Result Tables
+```bash
+node tools/bench_cross_client_report.mjs bench/.results/cross-client-latest.json --out report.md
+```
+
+### 5. Run Pure EVM Interpreter Benchmark (`revme` vs `guillotine`)
 ```bash
 node bench/cross-client/evm_engine_bench.mjs
 ```
 
-### 5. Run Artifact Size, Cold-Start & RSS Measurement
+### 6. Run Artifact Size, Cold-Start & RSS Measurement
 ```bash
 node tools/measure_artifacts.mjs
 ```
+
+## Flags
+
+| Flag | Default | Effect |
+|---|---|---|
+| `--clients=a,b` | all six original clients | `reth`, `reth-durable`, `reth-serial`, `nethermind`, `geth`, `zevm-docker`, `zevm`, `zevm-profile` |
+| `--rounds=N` | 1 | Fresh client and data location per round; medians plus min, max, samples |
+| `--storage=ram\|disk` | `ram` | See methodology item 4 |
+| `--restart-after=<workload>` | off | Graceful stop, page-cache drop, restart, head check (needs `--storage=disk`) |
+| `--accounts=N` | 0 | Extra funded prestate accounts |
+| `--holders=N` | 0 | Give the first N extra accounts an ERC-20 balance (N storage slots) |
+| `--cold-workloads` | off | Append `prestate_*` and `cold_*` blocks (needs `--accounts >= 4000`) |
+| `--max-load=N`, `--load-wait-secs=S` | off, 600 | Wait for the 1-minute load average to drop below N before each round |
+| `--rpc-secs=S` | 2 | Seconds per JSON-RPC flood workload; 0 skips the flood |
+| `--reseal` | off | Reseal payloads with Geth instead of reading `.cache/` |
+| `--zevm-bin=PATH`, `--zevm-image=TAG` | `zig-out/bin/zevm`, `zevm-bench:local` | ZEVM build under test |
+| `--geth-image`, `--reth-image`, `--nethermind-image` | `:latest` tags | Pin a client image |
+| `--out=PATH` | `bench/.results/cross-client<suffix>-latest.json` | Result file |
+
+## What the 2026-11-29 single-round runs showed
+
+These are observations from one round at load 37 to 50, kept because they point at defects that do not depend
+on timing precision. Full tables: [`results/2026-11-29-smoke/tables.md`](results/2026-11-29-smoke/tables.md).
+
+| Observation | Evidence (file in `results/2026-11-29-smoke/`) |
+|---|---|
+| All clients agree on consensus in both modes and across a restart | Every run completed; the harness throws on any `VALID`, head hash, or state root mismatch |
+| No client lost a block across a graceful restart | `restart.blocksLost` is 0 for zevm, geth, reth, reth-durable, nethermind in `on-disk-restart-20k-1round.json` |
+| ZEVM re-executed the whole chain on the first payload after a `--datadir` restart | `cold_accounts_1000tx`: 2,222 ms on ZEVM against 54 to 453 ms on the other clients; telemetry `stateReplay` 2,094 ms of a 2,249 ms block in `zevm-profile-on-disk-restart-20k-before-fix.json`. Fixed in `src/node/runtime.zig` (`copyCanonicalHeadState`); the after-fix timing has not been measured |
+| ZEVM `--datadir` adds a state-sized cost to every mutating RPC | With 20,000 accounts and 20,000 slots, `engine_newPayloadV3` wall time exceeds the telemetry block total by 17 to 45 ms on every pre-restart block, and `engine_forkchoiceUpdatedV3` costs 22 to 177 ms against 0.6 to 10 ms in RAM mode |
+| ZEVM restart is fast at this size | Ready 0.3 s after restart with a 9 MiB datadir; Reth 0.7 s, Reth durable 1.5 s, Nethermind 23.9 s, Geth 29.5 s (Docker start included for those four, under load) |
 
 ## ZEVM Built-in Telemetry & Perfetto Tracing
 

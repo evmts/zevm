@@ -2,10 +2,10 @@
 # Native Linux ReleaseFast ZEVM container built from the live local workspace
 # so ZEVM runs on the exact same Linux kernel & Docker network as Reth and Geth.
 #
-# Build from /Users/williamcory/zevm:
+# Build from the repository root:
 #   docker build -f bench/cross-client/Dockerfile.zevm \
-#     --build-context voltaire=/Users/williamcory/voltaire \
-#     --build-context guillotine_mini=/Users/williamcory/guillotine-mini \
+#     --build-context voltaire=../voltaire \
+#     --build-context guillotine_mini=../guillotine-mini \
 #     -t zevm-bench:local .
 
 FROM alpine:3.23 AS builder

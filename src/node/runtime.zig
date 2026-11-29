@@ -966,6 +966,10 @@ pub const NodeRuntime = struct {
     engine_fcu_fast_path_blocks: u64 = 0,
     /// Blocks forkchoice made canonical by re-executing them.
     engine_fcu_replayed_blocks: u64 = 0,
+    /// Payload imports that rebuilt the parent state by re-executing the chain
+    /// from genesis because neither the engine import state nor the canonical
+    /// head state was at the parent.
+    engine_import_genesis_replays: u64 = 0,
     // Dev state overrides are outside the transaction stream. Retain the
     // pre-block state at each override boundary so tracing can replay it.
     historical_prestate_dirty: bool = false,
@@ -3675,6 +3679,19 @@ pub const NodeRuntime = struct {
         }
     }
 
+    /// A copy of the canonical head state when `block_hash` is the canonical
+    /// head, or null when the caller must replay. Dev state overrides move
+    /// `state` off the transaction stream, so any recorded override, like a
+    /// fork backend, forces the replay path.
+    fn copyCanonicalHeadState(self: *NodeRuntime, block_hash: [32]u8) !?state_manager.StateManager {
+        if (self.fork_backend != null) return null;
+        if (self.historical_prestate_dirty or self.historical_prestates.count() != 0) return null;
+        const head_hash = self.blockchain.getCanonicalHash(self.head_block_number) orelse return null;
+        if (!std.mem.eql(u8, &head_hash, &block_hash)) return null;
+        std.debug.assert(self.blockchain.getBlockLocal(block_hash) != null);
+        return try copyOverlay(self.allocator, &self.state);
+    }
+
     pub fn replayStateToBlockHash(self: *NodeRuntime, block_hash: [32]u8) !state_manager.StateManager {
         if (self.fork_backend != null) return error.HistoricalStateUnavailable;
         return self.replayBlockPath(block_hash, false);
@@ -4011,7 +4028,13 @@ pub const NodeRuntime = struct {
                 }
             }
 
-            replayed_state = try self.replayStateToBlockHash(parent.hash);
+            // After a restart, a snapshot revert, or on the first payload,
+            // the parent is usually the canonical head `state` already holds.
+            replayed_state = try self.copyCanonicalHeadState(parent.hash);
+            if (replayed_state == null) {
+                self.engine_import_genesis_replays += 1;
+                replayed_state = try self.replayStateToBlockHash(parent.hash);
+            }
             break :blk &replayed_state.?;
         };
         if (prof) |p| p.state_replay_ns +|= telemetry.elapsedNs(t_replay);

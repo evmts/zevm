@@ -53,6 +53,31 @@ const RESEAL = args.reseal === 'true';
 const RPC_SECS = Number(args['rpc-secs'] || 2);
 const ROUNDS = Math.max(1, Number(args.rounds || 1));
 const EXTRA_ACCOUNTS = Number(args.accounts || 0);
+// --holders=N gives the first N prestate-bloat accounts an ERC-20 balance (N extra storage slots).
+const EXTRA_HOLDERS = Math.min(Number(args.holders || 0), EXTRA_ACCOUNTS);
+// --storage=ram  (default) the original suite: ZEVM keeps state in RAM, the other clients use their
+//                normal on-disk database in a bind-mounted host temp directory.
+// --storage=disk every client persists: ZEVM runs with --datadir (WAL + snapshot, fsync per commit) and
+//                the Docker clients keep their database on a Docker named volume (VM-native file system).
+const STORAGE = args.storage || 'ram';
+if (STORAGE !== 'ram' && STORAGE !== 'disk') throw new Error(`--storage must be ram or disk, got ${STORAGE}`);
+// --restart-after=<workload name>: stop every client after that block, drop the Linux page cache, restart
+// on the same data directory, check the head survived, then replay the remaining blocks cold.
+const RESTART_AFTER = args['restart-after'] || null;
+if (RESTART_AFTER && STORAGE !== 'disk') throw new Error('--restart-after needs --storage=disk');
+// --cold-workloads appends prestate-touching blocks (needs --accounts, and --holders for the ERC-20 one).
+const COLD_WORKLOADS = args['cold-workloads'] === 'true';
+if (COLD_WORKLOADS && EXTRA_ACCOUNTS < 4000) throw new Error('--cold-workloads needs --accounts >= 4000');
+// --max-load=N waits (up to --load-wait-secs, default 600) for the 1-minute load average to fall below N
+// before each client round, and records whether the round started under the limit.
+const MAX_LOAD = args['max-load'] ? Number(args['max-load']) : null;
+const LOAD_WAIT_SECS = Number(args['load-wait-secs'] || 600);
+const IMAGES = {
+  geth: args['geth-image'] || 'ethereum/client-go:latest',
+  reth: args['reth-image'] || 'ghcr.io/paradigmxyz/reth:latest',
+  nethermind: args['nethermind-image'] || 'nethermind/nethermind:latest',
+  zevm: args['zevm-image'] || 'zevm-bench:local',
+};
 const CHAIN_ID = 31337;
 const GAS_LIMIT = 60_000_000;
 const JWT_SECRET = '7365637265747365637265747365637265747365637265747365637265747365';
@@ -83,6 +108,7 @@ function buildGenesis() {
   for (let i = 0; i < EXTRA_ACCOUNTS; i++) {
     const addr = (BigInt(0x10000000) + BigInt(i)).toString(16).padStart(40, '0');
     alloc[addr] = { balance: '0xde0b6b3a7640000' };
+    if (i < EXTRA_HOLDERS) erc20Storage['0x' + addrWordHex('0x' + addr)] = initTokenBal;
   }
   alloc[FEE_RECIPIENT.slice(2)] = { balance: '0x1' };
   alloc[CONTRACT_COMPUTE.slice(2)] = { balance: '0x0', code: buildComputeLoopCode() };
@@ -276,7 +302,38 @@ function buildWorkloadBatches() {
     batches.push({ name: 'erc20_500tx_warm', category: 'defi_erc20', txs });
   }
 
+  if (COLD_WORKLOADS) appendPrestateWorkloads(batches, sign);
   return batches;
+}
+
+// Prestate-bloat account i (see buildGenesis).
+function bloatAddress(i) {
+  return '0x' + (BigInt(0x10000000) + BigInt(i)).toString(16).padStart(40, '0');
+}
+
+// Blocks that read and write accounts and storage slots that exist only in the large genesis prestate.
+// The `prestate_*` pair runs before a --restart-after=erc20_500tx_warm restart and the `cold_*` pair
+// after it. Both pairs have the same shape and touch disjoint, never-before-read targets, spread
+// across the whole prestate with a fixed stride, so `cold_*` pays cold database reads.
+function appendPrestateWorkloads(batches, sign) {
+  const stride = Math.floor(EXTRA_ACCOUNTS / 2000);
+  const holderStride = Math.floor(EXTRA_HOLDERS / 1000);
+  for (const [prefix, phase] of [['prestate', 0], ['cold', 1]]) {
+    const txs = [];
+    for (let i = 0; i < 1000; i++) {
+      const target = bloatAddress((phase * 1000 + i) * stride);
+      txs.push(sign(i % 64, { to: target, value: 777n, gasLimit: 21_000 }));
+    }
+    batches.push({ name: `${prefix}_accounts_1000tx`, category: 'prestate_account_trie', txs });
+    if (holderStride < 1) continue;
+    const tokenTxs = [];
+    for (let i = 0; i < 500; i++) {
+      const holder = bloatAddress((phase * 500 + i) * holderStride);
+      const data = '0xa9059cbb' + addrWordHex(holder) + u256Hex(3000 + i);
+      tokenTxs.push(sign(i % 64, { to: CONTRACT_ERC20, data, gasLimit: 80_000 }));
+    }
+    batches.push({ name: `${prefix}_erc20_500tx`, category: 'prestate_storage_trie', txs: tokenTxs });
+  }
 }
 
 // --- HTTP JSON-RPC Helper ---
@@ -326,7 +383,7 @@ async function waitForRpc(port, timeoutMs = 30_000) {
       await rpcCall(port, 'eth_chainId', []);
       return;
     } catch {
-      await new Promise((r) => setTimeout(r, 100));
+      await new Promise((r) => setTimeout(r, 20));
     }
   }
   throw new Error(`Timed out waiting for RPC on port ${port}`);
@@ -344,164 +401,236 @@ function getFreePort() {
 }
 
 // --- Client Lifecycle Managers ---
-async function startGeth({ genesisPath, jwtPath, rpcPort, enginePort, extraArgs = [] }) {
-  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'zevm-bench-geth-'));
+// A data location outlives one client process so --restart-after can reopen it.
+//   bind:   host temp directory (the original suite; Docker reaches it through the VM file share)
+//   volume: Docker named volume on the VM's own file system (--storage=disk)
+//   host:   host temp directory used by the native ZEVM binary with --datadir
+//   none:   no data directory (ZEVM in --storage=ram keeps everything in memory)
+let dataSeq = 0;
+function createDataLocation(clientKey) {
+  const docker = clientKey !== 'zevm' && clientKey !== 'zevm-profile';
+  const isZevm = clientKey.startsWith('zevm');
+  if (STORAGE === 'ram') {
+    if (isZevm) return { kind: 'none', destroy: () => {} };
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), `zevm-bench-${clientKey}-`));
+    return { kind: 'bind', mount: dir, destroy: () => fs.rmSync(dir, { recursive: true, force: true }) };
+  }
+  if (!docker) {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), `zevm-bench-${clientKey}-data-`));
+    return { kind: 'host', dir, destroy: () => fs.rmSync(dir, { recursive: true, force: true }) };
+  }
+  const volume = `bench-${clientKey}-${process.pid}-${dataSeq++}`;
+  execFileSync('docker', ['volume', 'create', volume], { stdio: 'ignore' });
+  return {
+    kind: 'volume',
+    mount: volume,
+    destroy: () => { try { execFileSync('docker', ['volume', 'rm', '-f', volume], { stdio: 'ignore' }); } catch {} },
+  };
+}
+
+// Bytes a data location holds on disk (du), or null when it cannot be measured.
+function dataLocationBytes(data) {
+  try {
+    if (data.kind === 'volume') {
+      const out = execFileSync('docker', [
+        'run', '--rm', '-v', `${data.mount}:/data:ro`, 'alpine:3.20', 'du', '-sk', '/data',
+      ], { encoding: 'utf8' });
+      return Number(out.split(/\s+/)[0]) * 1024;
+    }
+    const dir = data.kind === 'host' ? data.dir : data.mount;
+    if (!dir) return null;
+    return Number(execFileSync('du', ['-sk', dir], { encoding: 'utf8' }).split(/\s+/)[0]) * 1024;
+  } catch {
+    return null;
+  }
+}
+
+// Drops the Linux page cache of the Docker VM so a restarted client reads its database from disk.
+// The native macOS binary has no unprivileged equivalent, so its restart rows stay page-cache warm.
+function dropLinuxPageCache() {
+  try {
+    execFileSync('docker', [
+      'run', '--rm', '--privileged', 'alpine:3.20', 'sh', '-c', 'sync; echo 3 > /proc/sys/vm/drop_caches',
+    ], { stdio: 'ignore' });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function imageDigest(image) {
+  try {
+    return execFileSync('docker', ['image', 'inspect', '--format', '{{.Id}}', image], { encoding: 'utf8' }).trim();
+  } catch {
+    return null;
+  }
+}
+
+// Runs one Docker client container and waits for its JSON-RPC port.
+async function runDockerClient({ label, name, image, runArgs, clientArgs, rpcPort, enginePort, readyMs, data }) {
+  const proc = spawn('docker', [
+    'run', '--rm', '--name', name,
+    '-p', `127.0.0.1:${rpcPort}:8545`,
+    '-p', `127.0.0.1:${enginePort}:8551`,
+    ...runArgs,
+    image,
+    ...clientArgs,
+  ], { stdio: ['ignore', 'pipe', 'pipe'] });
+  let stderr = '';
+  let stdout = '';
+  proc.stderr.on('data', (d) => { stderr += d.toString(); });
+  proc.stdout.on('data', (d) => { stdout += d.toString(); });
+  const exited = new Promise((resolve) => proc.on('exit', resolve));
+  try {
+    await waitForRpc(rpcPort, readyMs);
+  } catch (e) {
+    try { execFileSync('docker', ['rm', '-f', name], { stdio: 'ignore' }); } catch {}
+    throw new Error(`${label} failed to start: ${e.message}\nSTDERR:\n${stderr.slice(-1000)}\nSTDOUT:\n${stdout.slice(-1000)}`);
+  }
+  return {
+    name: label,
+    image,
+    imageId: imageDigest(image),
+    rpcPort,
+    enginePort,
+    data,
+    // graceful: SIGTERM and wait (up to 60 s) so the client can flush; otherwise remove at once.
+    stop: async ({ graceful = false } = {}) => {
+      if (graceful) {
+        try { execFileSync('docker', ['stop', '-t', '60', name], { stdio: 'ignore' }); } catch {}
+        await Promise.race([exited, new Promise((r) => setTimeout(r, 5_000))]);
+      }
+      try { execFileSync('docker', ['rm', '-f', name], { stdio: 'ignore' }); } catch {}
+    },
+  };
+}
+
+async function startGeth({ genesisPath, jwtPath, rpcPort, enginePort, data, fresh = true, extraArgs = [] }) {
   const name = `bench-geth-${process.pid}-${rpcPort}`;
-  execFileSync('docker', [
-    'run', '--rm',
-    '-v', `${dataDir}:/data`,
-    '-v', `${genesisPath}:/genesis.json:ro`,
-    'ethereum/client-go:latest',
-    '--datadir', '/data', '--state.scheme=path', 'init', '/genesis.json',
-  ], { stdio: 'pipe' });
-
-  const proc = spawn('docker', [
-    'run', '--rm', '--name', name,
-    '-p', `127.0.0.1:${rpcPort}:8545`,
-    '-p', `127.0.0.1:${enginePort}:8551`,
-    '-v', `${dataDir}:/data`,
-    '-v', `${jwtPath}:/jwt.hex:ro`,
-    'ethereum/client-go:latest',
-    '--datadir', '/data',
-    '--state.scheme=path',
-    '--syncmode', 'full',
-    '--networkid', String(CHAIN_ID),
-    '--nodiscover', '--maxpeers', '0',
-    '--http', '--http.addr', '0.0.0.0', '--http.port', '8545', '--http.api', 'eth,net,web3,txpool,debug', '--http.vhosts', '*',
-    '--authrpc.addr', '0.0.0.0', '--authrpc.port', '8551', '--authrpc.jwtsecret', '/jwt.hex', '--authrpc.vhosts', '*',
-    '--txpool.globalslots', '8192', '--txpool.accountslots', '2048', '--txpool.globalqueue', '8192', '--txpool.accountqueue', '2048',
-    '--miner.gaslimit', String(GAS_LIMIT),
-    '--verbosity', '2',
-    ...extraArgs,
-  ], { stdio: ['ignore', 'pipe', 'pipe'] });
-
-  let stderr = '';
-  proc.stderr.on('data', (d) => { stderr += d.toString(); });
-  try {
-    await waitForRpc(rpcPort, 30_000);
-  } catch (e) {
-    try { execFileSync('docker', ['rm', '-f', name], { stdio: 'ignore' }); } catch {}
-    throw new Error(`Geth failed to start: ${e.message}\n${stderr.slice(-1000)}`);
+  if (fresh) {
+    execFileSync('docker', [
+      'run', '--rm',
+      '-v', `${data.mount}:/data`,
+      '-v', `${genesisPath}:/genesis.json:ro`,
+      IMAGES.geth,
+      '--datadir', '/data', '--state.scheme=path', 'init', '/genesis.json',
+    ], { stdio: 'pipe' });
   }
-  return {
-    name: 'geth-1.17 (docker)',
+  return runDockerClient({
+    label: 'geth (docker)',
+    name,
+    image: IMAGES.geth,
+    runArgs: ['-v', `${data.mount}:/data`, '-v', `${jwtPath}:/jwt.hex:ro`],
+    clientArgs: [
+      '--datadir', '/data',
+      '--state.scheme=path',
+      '--syncmode', 'full',
+      '--networkid', String(CHAIN_ID),
+      '--nodiscover', '--maxpeers', '0',
+      '--http', '--http.addr', '0.0.0.0', '--http.port', '8545', '--http.api', 'eth,net,web3,txpool,debug', '--http.vhosts', '*',
+      '--authrpc.addr', '0.0.0.0', '--authrpc.port', '8551', '--authrpc.jwtsecret', '/jwt.hex', '--authrpc.vhosts', '*',
+      '--txpool.globalslots', '8192', '--txpool.accountslots', '2048', '--txpool.globalqueue', '8192', '--txpool.accountqueue', '2048',
+      '--miner.gaslimit', String(GAS_LIMIT),
+      '--verbosity', '2',
+      ...extraArgs,
+    ],
     rpcPort,
     enginePort,
-    stop: async () => {
-      try { execFileSync('docker', ['rm', '-f', name], { stdio: 'ignore' }); } catch {}
-      fs.rmSync(dataDir, { recursive: true, force: true });
-    },
-  };
+    readyMs: 60_000,
+    data,
+  });
 }
 
-async function startReth({ genesisPath, jwtPath, rpcPort, enginePort }) {
-  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'zevm-bench-reth-'));
-  const name = `bench-reth-${process.pid}-${rpcPort}`;
-  const proc = spawn('docker', [
-    'run', '--rm', '--name', name,
-    '-p', `127.0.0.1:${rpcPort}:8545`,
-    '-p', `127.0.0.1:${enginePort}:8551`,
-    '-v', `${dataDir}:/data`,
-    '-v', `${genesisPath}:/genesis.json:ro`,
-    '-v', `${jwtPath}:/jwt.hex:ro`,
-    'ghcr.io/paradigmxyz/reth:latest',
-    'node',
-    '--chain', '/genesis.json',
-    '--datadir', '/data',
-    '--disable-discovery', '--no-persist-peers',
-    '--http', '--http.addr', '0.0.0.0', '--http.port', '8545', '--http.api', 'eth,net,web3,txpool,debug',
-    '--authrpc.addr', '0.0.0.0', '--authrpc.port', '8551', '--authrpc.jwtsecret', '/jwt.hex',
-    '-q',
-  ], { stdio: ['ignore', 'pipe', 'pipe'] });
-
-  let stderr = '';
-  proc.stderr.on('data', (d) => { stderr += d.toString(); });
-  try {
-    await waitForRpc(rpcPort, 45_000);
-  } catch (e) {
-    try { execFileSync('docker', ['rm', '-f', name], { stdio: 'ignore' }); } catch {}
-    throw new Error(`Reth failed to start: ${e.message}\n${stderr.slice(-1000)}`);
-  }
-  return {
-    name: 'reth-2.11 (docker)',
+// `durable` makes Reth write every block to MDBX before it answers (persistence threshold 0, no
+// in-memory block buffer). Default Reth keeps recent blocks in memory and persists them in the background.
+//
+// `serial` turns off Reth's parallel transaction prewarming and its precompile result cache. Prewarming
+// runs a block's transactions on worker threads ahead of the canonical pass, and the precompile cache
+// lets that pass reuse their results, so per-iteration input mutation does not defeat it. The serial
+// row shows how much of Reth's lead on a workload comes from those extra cores.
+async function startReth({ genesisPath, jwtPath, rpcPort, enginePort, data, durable = false, serial = false }) {
+  return runDockerClient({
+    label: durable ? 'reth-durable (docker)' : serial ? 'reth-serial (docker)' : 'reth (docker)',
+    name: `bench-reth-${process.pid}-${rpcPort}`,
+    image: IMAGES.reth,
+    runArgs: ['-v', `${data.mount}:/data`, '-v', `${genesisPath}:/genesis.json:ro`, '-v', `${jwtPath}:/jwt.hex:ro`],
+    clientArgs: [
+      'node',
+      '--chain', '/genesis.json',
+      '--datadir', '/data',
+      '--disable-discovery', '--no-persist-peers',
+      '--http', '--http.addr', '0.0.0.0', '--http.port', '8545', '--http.api', 'eth,net,web3,txpool,debug',
+      '--authrpc.addr', '0.0.0.0', '--authrpc.port', '8551', '--authrpc.jwtsecret', '/jwt.hex',
+      ...(durable ? ['--engine.persistence-threshold', '0', '--engine.memory-block-buffer-target', '0'] : []),
+      ...(serial ? ['--engine.disable-prewarming', '--engine.disable-precompile-cache'] : []),
+      '-q',
+    ],
     rpcPort,
     enginePort,
-    stop: async () => {
-      try { execFileSync('docker', ['rm', '-f', name], { stdio: 'ignore' }); } catch {}
-      fs.rmSync(dataDir, { recursive: true, force: true });
-    },
-  };
+    readyMs: 120_000,
+    data,
+  });
 }
 
-async function startNethermind({ genesisPath, jwtPath, rpcPort, enginePort }) {
-  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'zevm-bench-nm-'));
-  const nmGenesisPath = path.join(dataDir, 'genesis-nm.json');
+async function startNethermind({ genesisPath, jwtPath, rpcPort, enginePort, data }) {
+  const cfgDir = fs.mkdtempSync(path.join(os.tmpdir(), 'zevm-bench-nm-cfg-'));
+  const nmGenesisPath = path.join(cfgDir, 'genesis-nm.json');
   const rawGen = JSON.parse(fs.readFileSync(genesisPath, 'utf8'));
   const prefixedAlloc = {};
   for (const [k, v] of Object.entries(rawGen.alloc || {})) {
     prefixedAlloc[k.startsWith('0x') ? k : '0x' + k] = v;
   }
   fs.writeFileSync(nmGenesisPath, JSON.stringify({ ...rawGen, alloc: prefixedAlloc }, null, 2));
-  const name = `bench-nm-${process.pid}-${rpcPort}`;
-  const proc = spawn('docker', [
-    'run', '--rm', '--name', name,
-    '-p', `127.0.0.1:${rpcPort}:8545`,
-    '-p', `127.0.0.1:${enginePort}:8551`,
-    '-v', `${dataDir}:/data`,
-    '-v', `${nmGenesisPath}:/genesis.json:ro`,
-    '-v', `${jwtPath}:/jwt.hex:ro`,
-    'nethermind/nethermind:latest',
-    '--config', 'none',
-    '--Init.ChainSpecPath', '/genesis.json',
-    '--Init.BaseDbPath', '/data',
-    '--Init.DiscoveryEnabled', 'false',
-    '--Init.PeerManagerEnabled', 'false',
-    '--Network.MaxActivePeers', '0',
-    '--JsonRpc.Enabled', 'true',
-    '--JsonRpc.Host', '0.0.0.0',
-    '--JsonRpc.Port', '8545',
-    '--JsonRpc.EngineHost', '0.0.0.0',
-    '--JsonRpc.EnginePort', '8551',
-    '--JsonRpc.JwtSecretFile', '/jwt.hex',
-    '--JsonRpc.EnabledModules', '[Eth,Net,Web3,TxPool,Debug]',
-    '--Merge.Enabled', 'true',
-    '--log', 'ERROR',
-  ], { stdio: ['ignore', 'pipe', 'pipe'] });
-
-  let stderr = '';
-  let stdout = '';
-  proc.stderr.on('data', (d) => { stderr += d.toString(); });
-  proc.stdout.on('data', (d) => { stdout += d.toString(); });
   try {
-    await waitForRpc(rpcPort, 60_000);
+    const client = await runDockerClient({
+      label: 'nethermind (docker)',
+      name: `bench-nm-${process.pid}-${rpcPort}`,
+      image: IMAGES.nethermind,
+      runArgs: ['-v', `${data.mount}:/data`, '-v', `${nmGenesisPath}:/genesis.json:ro`, '-v', `${jwtPath}:/jwt.hex:ro`],
+      clientArgs: [
+        '--config', 'none',
+        '--Init.ChainSpecPath', '/genesis.json',
+        '--Init.BaseDbPath', '/data',
+        '--Init.DiscoveryEnabled', 'false',
+        '--Init.PeerManagerEnabled', 'false',
+        '--Network.MaxActivePeers', '0',
+        '--JsonRpc.Enabled', 'true',
+        '--JsonRpc.Host', '0.0.0.0',
+        '--JsonRpc.Port', '8545',
+        '--JsonRpc.EngineHost', '0.0.0.0',
+        '--JsonRpc.EnginePort', '8551',
+        '--JsonRpc.JwtSecretFile', '/jwt.hex',
+        '--JsonRpc.EnabledModules', '[Eth,Net,Web3,TxPool,Debug]',
+        '--Merge.Enabled', 'true',
+        '--log', 'ERROR',
+      ],
+      rpcPort,
+      enginePort,
+      readyMs: 180_000,
+      data,
+    });
+    const stop = client.stop;
+    client.stop = async (opts) => {
+      await stop(opts);
+      fs.rmSync(cfgDir, { recursive: true, force: true });
+    };
+    return client;
   } catch (e) {
-    try { execFileSync('docker', ['rm', '-f', name], { stdio: 'ignore' }); } catch {}
-    throw new Error(`Nethermind failed to start: ${e.message}\nSTDERR:\n${stderr.slice(-1000)}\nSTDOUT:\n${stdout.slice(-1000)}`);
+    fs.rmSync(cfgDir, { recursive: true, force: true });
+    throw e;
   }
-  return {
-    name: 'nethermind-2.2 (docker)',
-    rpcPort,
-    enginePort,
-    stop: async () => {
-      try { execFileSync('docker', ['rm', '-f', name], { stdio: 'ignore' }); } catch {}
-      fs.rmSync(dataDir, { recursive: true, force: true });
-    },
-  };
 }
 
-async function startZevmDocker({ genesisPath, jwtPath, rpcPort, enginePort, image = 'zevm-bench:local' }) {
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'zevm-bench-zevm-dkr-'));
-  const cfgPath = path.join(tmpDir, 'zevm.json');
-  const name = `bench-zevm-${process.pid}-${rpcPort}`;
-  const cfg = {
-    rpc: { host: '0.0.0.0', port: 8545 },
-    engineRpc: { host: '0.0.0.0', port: 8551 },
+function zevmConfig({ rpc, engineRpc, genesis }) {
+  return {
+    rpc,
+    engineRpc,
     mode: {
       trusted: {
         chainId: CHAIN_ID,
         blobBaseFee: '1',
         mining: { type: 'manual' },
-        genesis: '/genesis.json',
+        genesis,
         hardfork: {
           homesteadBlock: 0,
           tangerineWhistleBlock: 0,
@@ -523,39 +652,51 @@ async function startZevmDocker({ genesisPath, jwtPath, rpcPort, enginePort, imag
       },
     },
   };
+}
+
+async function startZevmDocker({ genesisPath, jwtPath, rpcPort, enginePort, data }) {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'zevm-bench-zevm-dkr-'));
+  const cfgPath = path.join(tmpDir, 'zevm.json');
+  const cfg = zevmConfig({
+    rpc: { host: '0.0.0.0', port: 8545 },
+    engineRpc: { host: '0.0.0.0', port: 8551 },
+    genesis: '/genesis.json',
+  });
   fs.writeFileSync(cfgPath, JSON.stringify(cfg, null, 2));
-
-  const proc = spawn('docker', [
-    'run', '--rm', '--name', name,
-    '-p', `127.0.0.1:${rpcPort}:8545`,
-    '-p', `127.0.0.1:${enginePort}:8551`,
-    '-v', `${cfgPath}:/zevm.json:ro`,
-    '-v', `${genesisPath}:/genesis.json:ro`,
-    '-v', `${jwtPath}:/jwt.hex:ro`,
-    '-e', 'ZEVM_LOG_LEVEL=err',
-    image,
-    '--config', '/zevm.json',
-    '--authrpc.jwtsecret', '/jwt.hex',
-  ], { stdio: ['ignore', 'pipe', 'pipe'] });
-
-  let stderr = '';
-  proc.stderr.on('data', (d) => { stderr += d.toString(); });
+  const persist = data.kind === 'volume';
   try {
-    await waitForRpc(rpcPort, 20_000);
-  } catch (e) {
-    try { execFileSync('docker', ['rm', '-f', name], { stdio: 'ignore' }); } catch {}
-    throw new Error(`ZEVM Docker failed to start: ${e.message}\n${stderr.slice(-1000)}`);
-  }
-  return {
-    name: 'zevm (docker)',
-    rpcPort,
-    enginePort,
-    isZevm: true,
-    stop: async () => {
-      try { execFileSync('docker', ['rm', '-f', name], { stdio: 'ignore' }); } catch {}
+    const client = await runDockerClient({
+      label: 'zevm (docker)',
+      name: `bench-zevm-${process.pid}-${rpcPort}`,
+      image: IMAGES.zevm,
+      runArgs: [
+        '-v', `${cfgPath}:/zevm.json:ro`,
+        '-v', `${genesisPath}:/genesis.json:ro`,
+        '-v', `${jwtPath}:/jwt.hex:ro`,
+        ...(persist ? ['-v', `${data.mount}:/data`] : []),
+        '-e', 'ZEVM_LOG_LEVEL=err',
+      ],
+      clientArgs: [
+        '--config', '/zevm.json',
+        '--authrpc.jwtsecret', '/jwt.hex',
+        ...(persist ? ['--datadir', '/data'] : []),
+      ],
+      rpcPort,
+      enginePort,
+      readyMs: 120_000,
+      data,
+    });
+    client.isZevm = true;
+    const stop = client.stop;
+    client.stop = async (opts) => {
+      await stop(opts);
       fs.rmSync(tmpDir, { recursive: true, force: true });
-    },
-  };
+    };
+    return client;
+  } catch (e) {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+    throw e;
+  }
 }
 
 // Aggregate the telemetry rows recorded for one block number (newPayload plus
@@ -578,43 +719,18 @@ function blockTelemetry(snapshot, blockNumber) {
   };
 }
 
-async function startZevm({ genesisPath, jwtPath, rpcPort, enginePort, profile = false, binPath = null }) {
+async function startZevm({ genesisPath, jwtPath, rpcPort, enginePort, data, profile = false, binPath = null }) {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'zevm-bench-zevm-'));
   const cfgPath = path.join(tmpDir, 'zevm.json');
   const tracePath = path.join(RESULTS_DIR, 'zevm-engine-trace.json');
-  const cfg = {
+  const cfg = zevmConfig({
     rpc: { host: '127.0.0.1', port: rpcPort },
     engineRpc: { host: '127.0.0.1', port: enginePort },
-    mode: {
-      trusted: {
-        chainId: CHAIN_ID,
-        blobBaseFee: '1',
-        mining: { type: 'manual' },
-        genesis: genesisPath,
-        hardfork: {
-          homesteadBlock: 0,
-          tangerineWhistleBlock: 0,
-          spuriousDragonBlock: 0,
-          byzantiumBlock: 0,
-          constantinopleBlock: 0,
-          petersburgBlock: 0,
-          istanbulBlock: 0,
-          muirGlacierBlock: 0,
-          berlinBlock: 0,
-          londonBlock: 0,
-          arrowGlacierBlock: 0,
-          grayGlacierBlock: 0,
-          mergeBlock: 0,
-          shanghaiTimestamp: 0,
-          cancunTimestamp: 0,
-          pragueTimestamp: 9223372036854775807,
-        },
-      },
-    },
-  };
+    genesis: genesisPath,
+  });
   fs.writeFileSync(cfgPath, JSON.stringify(cfg, null, 2));
 
-  const zevmBin = binPath || path.join(ROOT, 'zig-out/bin/zevm');
+  const zevmBin = binPath || args['zevm-bin'] || path.join(ROOT, 'zig-out/bin/zevm');
   const env = {
     ...process.env,
     ZEVM_LOG_LEVEL: 'err',
@@ -623,26 +739,32 @@ async function startZevm({ genesisPath, jwtPath, rpcPort, enginePort, profile = 
   const proc = spawn(zevmBin, [
     '--config', cfgPath,
     '--authrpc.jwtsecret', jwtPath,
+    ...(data.kind === 'host' ? ['--datadir', data.dir] : []),
   ], { env, stdio: ['ignore', 'pipe', 'pipe'] });
 
   let stderr = '';
   proc.stderr.on('data', (d) => { stderr += d.toString(); });
+  proc.stdout.on('data', () => {});
+  const exited = new Promise((resolve) => proc.on('exit', resolve));
   try {
-    await waitForRpc(rpcPort, 15_000);
+    await waitForRpc(rpcPort, 120_000);
   } catch (e) {
     proc.kill('SIGKILL');
     throw new Error(`ZEVM failed to start: ${e.message}\n${stderr.slice(-1000)}`);
   }
   return {
     name: profile ? 'zevm (profiled)' : 'zevm (ReleaseFast)',
+    image: null,
+    imageId: null,
     rpcPort,
     enginePort,
+    data,
     isZevm: true,
     profile,
     tracePath,
-    stop: async () => {
+    stop: async ({ graceful = false } = {}) => {
       proc.kill('SIGINT');
-      await new Promise((r) => setTimeout(r, 150));
+      await Promise.race([exited, new Promise((r) => setTimeout(r, graceful ? 60_000 : 150))]);
       try { proc.kill('SIGKILL'); } catch {}
       fs.rmSync(tmpDir, { recursive: true, force: true });
     },
@@ -654,7 +776,8 @@ async function sealWorkloadsWithGeth(genesisPath, jwtPath, cachePath) {
   console.log('[seal] Sealing canonical ExecutionPayloadV3 blocks using Geth 1.17...');
   const rpcPort = await getFreePort();
   const enginePort = await getFreePort();
-  const geth = await startGeth({ genesisPath, jwtPath, rpcPort, enginePort });
+  const data = createDataLocation('geth');
+  const geth = await startGeth({ genesisPath, jwtPath, rpcPort, enginePort, data });
   try {
     const genesisBlock = (await rpcCall(rpcPort, 'eth_getBlockByNumber', ['0x0', false])).result;
     let headHash = genesisBlock.hash;
@@ -740,88 +863,198 @@ async function sealWorkloadsWithGeth(genesisPath, jwtPath, cachePath) {
     return bundle;
   } finally {
     await geth.stop();
+    data.destroy();
   }
 }
 
 // --- Phase 2: Replay Sealed Chain on a Client ---
-async function benchmarkClient(clientKey, genesisPath, jwtPath, bundle) {
+const CLIENT_STARTERS = {
+  geth: (o) => startGeth(o),
+  reth: (o) => startReth(o),
+  'reth-durable': (o) => startReth({ ...o, durable: true }),
+  'reth-serial': (o) => startReth({ ...o, serial: true }),
+  nethermind: (o) => startNethermind(o),
+  'zevm-docker': (o) => startZevmDocker(o),
+  zevm: (o) => startZevm({ ...o, profile: false }),
+  'zevm-profile': (o) => startZevm({ ...o, profile: true }),
+};
+
+// Where a run's state lives, for the `storage` label on every result row.
+function storageLabel(clientKey) {
+  if (STORAGE === 'ram' && clientKey.startsWith('zevm')) return 'in-ram';
+  return 'on-disk';
+}
+
+async function launchClient(clientKey, genesisPath, jwtPath, data, fresh) {
+  const starter = CLIENT_STARTERS[clientKey];
+  if (!starter) throw new Error(`Unknown client: ${clientKey}`);
   const rpcPort = await getFreePort();
   const enginePort = await getFreePort();
-  let client;
-  if (clientKey === 'geth') client = await startGeth({ genesisPath, jwtPath, rpcPort, enginePort });
-  else if (clientKey === 'reth') client = await startReth({ genesisPath, jwtPath, rpcPort, enginePort });
-  else if (clientKey === 'nethermind') client = await startNethermind({ genesisPath, jwtPath, rpcPort, enginePort });
-  else if (clientKey === 'zevm-docker') client = await startZevmDocker({ genesisPath, jwtPath, rpcPort, enginePort });
-  else if (clientKey === 'zevm') client = await startZevm({ genesisPath, jwtPath, rpcPort, enginePort, profile: false });
-  else if (clientKey === 'zevm-profile') client = await startZevm({ genesisPath, jwtPath, rpcPort, enginePort, profile: true });
-  else throw new Error(`Unknown client: ${clientKey}`);
+  const t0 = process.hrtime.bigint();
+  const client = await starter({ genesisPath, jwtPath, rpcPort, enginePort, data, fresh });
+  client.readyMs = Number(process.hrtime.bigint() - t0) / 1e6;
+  return client;
+}
 
+async function importBlock(client, item) {
+  const np = await rpcCall(client.enginePort, 'engine_newPayloadV3', [
+    item.payload,
+    [],
+    item.parentBeaconBlockRoot,
+  ], JWT_SECRET);
+  if (np.result.status !== 'VALID') {
+    throw new Error(`${client.name} returned ${JSON.stringify(np.result)} on ${item.name}`);
+  }
+  const fcu = await rpcCall(client.enginePort, 'engine_forkchoiceUpdatedV3', [
+    {
+      headBlockHash: item.payload.blockHash,
+      safeBlockHash: item.payload.blockHash,
+      finalizedBlockHash: item.payload.blockHash,
+    },
+    null,
+  ], JWT_SECRET);
+  if (fcu.result.payloadStatus?.status !== 'VALID') {
+    throw new Error(`${client.name} FCU failed on ${item.name}: ${JSON.stringify(fcu.result)}`);
+  }
+  return { npMs: np.dtMs, fcuMs: fcu.dtMs };
+}
+
+// Polls until the canonical head is `payload`. Reth applies forkchoice asynchronously.
+async function assertHead(client, payload, what) {
+  let head = null;
+  for (let i = 0; i < 100; i++) {
+    head = (await rpcCall(client.rpcPort, 'eth_getBlockByNumber', ['latest', false])).result;
+    if (head.hash === payload.blockHash) break;
+    await new Promise((r) => setTimeout(r, 50));
+  }
+  if (head.hash !== payload.blockHash || head.stateRoot !== payload.stateRoot) {
+    throw new Error(
+      `${client.name} ${what}: head ${head.number} ${head.hash} (stateRoot ${head.stateRoot}) != ` +
+        `sealed ${payload.blockNumber} ${payload.blockHash} (stateRoot ${payload.stateRoot})`,
+    );
+  }
+}
+
+// Stops the client gracefully, drops the Linux page cache, restarts it on the same data location, and
+// re-imports whatever the client did not keep. Returns the restarted client and the restart record.
+async function restartClient(clientKey, client, genesisPath, jwtPath, bundle, importedCount) {
+  const data = client.data;
+  const tStop = process.hrtime.bigint();
+  await client.stop({ graceful: true });
+  const stopMs = Number(process.hrtime.bigint() - tStop) / 1e6;
+  const dataBytes = dataLocationBytes(data);
+  const pageCacheDropped = data.kind === 'volume' ? dropLinuxPageCache() : false;
+
+  const restarted = await launchClient(clientKey, genesisPath, jwtPath, data, false);
+  const expected = bundle.sealed[importedCount - 1].payload;
+  const head = (await rpcCall(restarted.rpcPort, 'eth_getBlockByNumber', ['latest', false])).result;
+  const headNumber = Number(BigInt(head.number));
+  if (headNumber > importedCount || head.hash !== bundle.sealed[headNumber - 1]?.payload.blockHash) {
+    throw new Error(`${restarted.name} restarted on a head that is not in the sealed chain: ${head.number} ${head.hash}`);
+  }
+  // Blocks the client accepted as VALID but did not have after a graceful restart.
+  const blocksLost = importedCount - headNumber;
+  const tRecover = process.hrtime.bigint();
+  for (let i = headNumber; i < importedCount; i++) await importBlock(restarted, bundle.sealed[i]);
+  const recoveryMs = Number(process.hrtime.bigint() - tRecover) / 1e6;
+  await assertHead(restarted, expected, 'after restart');
+  return {
+    client: restarted,
+    restart: {
+      afterBlock: RESTART_AFTER,
+      stopMs,
+      dataBytes,
+      pageCacheDropped,
+      readyMs: restarted.readyMs,
+      headAfterRestart: headNumber,
+      expectedHead: importedCount,
+      blocksLost,
+      recoveryMs,
+    },
+  };
+}
+
+// Waits for a quiet machine. Returns how long it waited and whether the limit was met.
+async function waitForLoad() {
+  if (MAX_LOAD == null) return { limit: null, waitedSecs: 0, met: null };
+  const t0 = Date.now();
+  while (os.loadavg()[0] >= MAX_LOAD && (Date.now() - t0) / 1000 < LOAD_WAIT_SECS) {
+    await new Promise((r) => setTimeout(r, 5_000));
+  }
+  return { limit: MAX_LOAD, waitedSecs: Math.round((Date.now() - t0) / 1000), met: os.loadavg()[0] < MAX_LOAD };
+}
+
+async function benchmarkClient(clientKey, genesisPath, jwtPath, bundle) {
+  const loadGate = await waitForLoad();
+  const data = createDataLocation(clientKey);
+  const loadStart = os.loadavg();
+  let client = null;
   try {
+    client = await launchClient(clientKey, genesisPath, jwtPath, data, true);
+    const firstReadyMs = client.readyMs;
     // Verify genesis hash agrees 100%!
-    const gen = (await rpcCall(rpcPort, 'eth_getBlockByNumber', ['0x0', false])).result;
+    const gen = (await rpcCall(client.rpcPort, 'eth_getBlockByNumber', ['0x0', false])).result;
     if (gen.hash !== bundle.genesisHash) {
       throw new Error(
         `Genesis hash mismatch on ${client.name}!\n  expected: ${bundle.genesisHash} (stateRoot ${bundle.genesisStateRoot})\n  got:      ${gen.hash} (stateRoot ${gen.stateRoot})`,
       );
     }
+    let clientVersion = null;
+    try {
+      clientVersion = (await rpcCall(client.rpcPort, 'web3_clientVersion', [])).result;
+    } catch {}
 
     const results = [];
+    let restart = null;
     // Nodes started from an external genesis refuse dev mutators such as
     // zevm_resetTelemetry. Without a reset, per-block telemetry comes from the
     // `recentBlocks` ring filtered by block number (see blockTelemetry).
     let canResetTelemetry = client.profile;
-    for (const item of bundle.sealed) {
+    for (const [index, item] of bundle.sealed.entries()) {
       if (canResetTelemetry) {
         try {
-          await rpcCall(rpcPort, 'zevm_resetTelemetry', []);
+          await rpcCall(client.rpcPort, 'zevm_resetTelemetry', []);
         } catch {
           canResetTelemetry = false;
         }
       }
 
-      const np = await rpcCall(enginePort, 'engine_newPayloadV3', [
-        item.payload,
-        [],
-        item.parentBeaconBlockRoot,
-      ], JWT_SECRET);
-
-      if (np.result.status !== 'VALID') {
-        throw new Error(`${client.name} returned ${JSON.stringify(np.result)} on ${item.name}`);
-      }
-
-      const fcu = await rpcCall(enginePort, 'engine_forkchoiceUpdatedV3', [
-        {
-          headBlockHash: item.payload.blockHash,
-          safeBlockHash: item.payload.blockHash,
-          finalizedBlockHash: item.payload.blockHash,
-        },
-        null,
-      ], JWT_SECRET);
-      if (fcu.result.payloadStatus?.status !== 'VALID') {
-        throw new Error(`${client.name} FCU failed on ${item.name}: ${JSON.stringify(fcu.result)}`);
-      }
-
+      const { npMs, fcuMs } = await importBlock(client, item);
       const gasUsed = Number(BigInt(item.payload.gasUsed));
-      const totalMs = np.dtMs + fcu.dtMs;
+      const totalMs = npMs + fcuMs;
       let telemetry = null;
       if (client.profile) {
-        const snapshot = (await rpcCall(rpcPort, 'zevm_telemetry', [])).result;
+        const snapshot = (await rpcCall(client.rpcPort, 'zevm_telemetry', [])).result;
         telemetry = canResetTelemetry ? snapshot : blockTelemetry(snapshot, Number(BigInt(item.payload.blockNumber)));
       }
 
       results.push({
         name: item.name,
         category: item.category,
+        storage: storageLabel(clientKey),
+        phase: restart ? 'post-restart' : 'pre-restart',
         txCount: item.payload.transactions.length,
         gasUsed,
-        newPayloadMs: np.dtMs,
-        fcuMs: fcu.dtMs,
+        newPayloadMs: npMs,
+        fcuMs,
         totalMs,
-        newPayloadMgasS: gasUsed / (np.dtMs * 1000),
+        newPayloadMgasS: gasUsed / (npMs * 1000),
         endToEndMgasS: gasUsed / (totalMs * 1000),
         telemetry,
       });
+
+      if (RESTART_AFTER === item.name) {
+        const profile = client.profile;
+        const out = await restartClient(clientKey, client, genesisPath, jwtPath, bundle, index + 1);
+        client = out.client;
+        restart = out.restart;
+        canResetTelemetry = profile;
+      }
     }
+    if (RESTART_AFTER && !restart) throw new Error(`--restart-after=${RESTART_AFTER} matches no workload`);
+
+    // 100% consensus agreement: the client's canonical head is the last sealed block, with its state root.
+    await assertHead(client, bundle.sealed[bundle.sealed.length - 1].payload, 'final head');
 
     // Phase 3: Flood-style JSON-RPC benchmark against the populated chain
     const rpcBench = {};
@@ -835,13 +1068,34 @@ async function benchmarkClient(clientKey, genesisPath, jwtPath, bundle) {
         { name: 'eth_getLogs_erc20', method: 'eth_getLogs', params: [{ fromBlock: '0x1', toBlock: 'latest', address: CONTRACT_ERC20 }] },
       ];
       for (const w of rpcWorkloads) {
-        rpcBench[w.name] = await floodRpc(rpcPort, w.method, w.params, 8, RPC_SECS);
+        rpcBench[w.name] = await floodRpc(client.rpcPort, w.method, w.params, 8, RPC_SECS);
       }
     }
 
-    return { client: client.name, key: clientKey, blocks: results, rpc: rpcBench };
+    return {
+      client: client.name,
+      key: clientKey,
+      storage: storageLabel(clientKey),
+      dataLocation: data.kind,
+      clientVersion,
+      image: client.image,
+      imageId: client.imageId,
+      firstReadyMs,
+      restart,
+      finalDataBytes: STORAGE === 'disk' ? dataLocationBytes(data) : null,
+      consensus: {
+        genesisHash: bundle.genesisHash,
+        validPayloads: bundle.sealed.length,
+        headHash: bundle.sealed[bundle.sealed.length - 1].payload.blockHash,
+        headStateRoot: bundle.sealed[bundle.sealed.length - 1].payload.stateRoot,
+      },
+      loadavg: { start: loadStart, end: os.loadavg(), gate: loadGate },
+      blocks: results,
+      rpc: rpcBench,
+    };
   } finally {
-    await client.stop();
+    if (client) await client.stop();
+    data.destroy();
   }
 }
 
@@ -919,29 +1173,62 @@ function median(values) {
   return sorted.length % 2 === 1 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
 }
 
+function spread(values) {
+  return { median: median(values), min: Math.min(...values), max: Math.max(...values), samples: values };
+}
+
+// Medians across rounds, with min/max/samples kept beside them so the spread is visible.
 function aggregateRounds(rounds) {
-  if (rounds.length === 1) return rounds[0];
   const base = rounds[0];
   const blocks = base.blocks.map((b, idx) => {
-    const npMs = median(rounds.map((r) => r.blocks[idx].newPayloadMs));
-    const fcuMs = median(rounds.map((r) => r.blocks[idx].fcuMs));
-    const totalMs = npMs + fcuMs;
+    const np = spread(rounds.map((r) => r.blocks[idx].newPayloadMs));
+    const fcu = spread(rounds.map((r) => r.blocks[idx].fcuMs));
+    const total = spread(rounds.map((r) => r.blocks[idx].totalMs));
     return {
       ...b,
-      newPayloadMs: npMs,
-      fcuMs,
-      totalMs,
-      newPayloadMgasS: b.gasUsed / (npMs * 1000),
-      endToEndMgasS: b.gasUsed / (totalMs * 1000),
+      newPayloadMs: np.median,
+      fcuMs: fcu.median,
+      totalMs: total.median,
+      newPayloadMgasS: b.gasUsed / (np.median * 1000),
+      endToEndMgasS: b.gasUsed / (total.median * 1000),
       rounds: rounds.length,
+      newPayloadMsSpread: np,
+      fcuMsSpread: fcu,
+      totalMsSpread: total,
     };
   });
-  return { ...base, blocks, rounds: rounds.length };
+  const rpc = {};
+  for (const name of Object.keys(base.rpc)) {
+    const rps = spread(rounds.map((r) => r.rpc[name].rps));
+    const p50 = spread(rounds.map((r) => r.rpc[name].p50Us));
+    const p95 = spread(rounds.map((r) => r.rpc[name].p95Us));
+    rpc[name] = { ...base.rpc[name], rps: Math.round(rps.median), p50Us: p50.median, p95Us: p95.median, rpsSpread: rps };
+  }
+  const restart = base.restart && {
+    ...base.restart,
+    stopMs: median(rounds.map((r) => r.restart.stopMs)),
+    readyMs: median(rounds.map((r) => r.restart.readyMs)),
+    recoveryMs: median(rounds.map((r) => r.restart.recoveryMs)),
+    readyMsSpread: spread(rounds.map((r) => r.restart.readyMs)),
+    blocksLostSamples: rounds.map((r) => r.restart.blocksLost),
+  };
+  return {
+    ...base,
+    blocks,
+    rpc,
+    restart,
+    rounds: rounds.length,
+    firstReadyMs: median(rounds.map((r) => r.firstReadyMs)),
+    loadavg: rounds.map((r) => r.loadavg),
+  };
 }
 
 // --- Main ---
 async function main() {
-  const suffix = EXTRA_ACCOUNTS > 0 ? `_acct${EXTRA_ACCOUNTS}` : '';
+  const suffix = (EXTRA_ACCOUNTS > 0 ? `_acct${EXTRA_ACCOUNTS}` : '') +
+    (EXTRA_HOLDERS > 0 ? `_hold${EXTRA_HOLDERS}` : '') +
+    (COLD_WORKLOADS ? '_cold' : '');
+  const outSuffix = suffix + (STORAGE === 'disk' ? '_disk' : '');
   const genesisPath = path.join(CACHE_DIR, `genesis${suffix}.json`);
   const jwtPath = path.join(CACHE_DIR, 'jwt.hex');
   const cachePath = path.join(CACHE_DIR, `sealed_payloads${suffix}.json`);
@@ -957,9 +1244,11 @@ async function main() {
   console.log(`\n=== Cross-Client Ethereum Engine API Gas-Benchmark ===`);
   console.log(`Genesis: ${bundle.genesisHash} | Workloads: ${bundle.sealed.length - 1} measured blocks | Clients: ${CLIENTS.join(', ')}\n`);
 
+  const loadavgStart = os.loadavg();
+  console.log(`Storage mode: ${STORAGE}${RESTART_AFTER ? ` | restart after ${RESTART_AFTER}` : ''} | rounds: ${ROUNDS} | load average: ${loadavgStart.map((v) => v.toFixed(2)).join(' ')}`);
   const allRuns = [];
   for (const key of CLIENTS) {
-    const clientRounds = key === 'zevm-profile' ? 1 : ROUNDS;
+    const clientRounds = ROUNDS;
     const roundResults = [];
     for (let r = 0; r < clientRounds; r++) {
       console.log(`[run] Benchmarking ${key}${clientRounds > 1 ? ` (round ${r + 1}/${clientRounds})` : ''}...`);
@@ -974,7 +1263,7 @@ async function main() {
   console.log('\n### Engine API `engine_newPayloadV3` Throughput (MGas/s — higher is better)');
   console.log('| Workload | Gas | Txs | ' + nonProfile.map((r) => `${r.client} (newPayload)`).join(' | ') + ' | ' + nonProfile.map((r) => `${r.client} (NP+FCU)`).join(' | ') + ' |');
   console.log('|---|---:|---:|' + nonProfile.map(() => '---:').join('|') + '|' + nonProfile.map(() => '---:').join('|') + '|');
-  for (const name of measuredNames) {
+  for (const name of nonProfile.length > 0 ? measuredNames : []) {
     const sample = nonProfile[0].blocks.find((b) => b.name === name);
     const npCols = nonProfile.map((r) => {
       const b = r.blocks.find((x) => x.name === name);
@@ -1022,8 +1311,24 @@ async function main() {
 
   const outPath = args.out
     ? path.resolve(args.out)
-    : path.join(RESULTS_DIR, `cross-client${suffix}-latest.json`);
-  fs.writeFileSync(outPath, JSON.stringify({ timestamp: new Date().toISOString(), host: os.hostname(), arch: os.arch(), cpus: os.cpus().length, extraAccounts: EXTRA_ACCOUNTS, runs: allRuns }, null, 2));
+    : path.join(RESULTS_DIR, `cross-client${outSuffix}-latest.json`);
+  fs.writeFileSync(outPath, JSON.stringify({
+    timestamp: new Date().toISOString(),
+    arch: os.arch(),
+    platform: os.platform(),
+    cpus: os.cpus().length,
+    cpuModel: os.cpus()[0]?.model ?? null,
+    storageMode: STORAGE,
+    restartAfter: RESTART_AFTER,
+    rounds: ROUNDS,
+    extraAccounts: EXTRA_ACCOUNTS,
+    extraHolders: EXTRA_HOLDERS,
+    coldWorkloads: COLD_WORKLOADS,
+    genesisHash: bundle.genesisHash,
+    loadavgStart,
+    loadavgEnd: os.loadavg(),
+    runs: allRuns,
+  }, null, 2));
   console.log(`\nSaved full results to ${outPath}`);
 }
 
