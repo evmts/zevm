@@ -18,9 +18,13 @@ const state_manager = @import("state-manager");
 const database = @import("../database/root.zig");
 const runtime_mod = @import("runtime.zig");
 
+/// WebAssembly builds have no datadir, so every read there is a replay and no
+/// disk code is compiled in.
+const no_disk = builtin.target.cpu.arch == .wasm32;
+
 /// The attached store when history is exact for `block`, else null.
 fn exactStore(rt: *runtime_mod.NodeRuntime, block: u64) !?*database.DiskStore {
-    if (comptime builtin.target.cpu.arch == .wasm32) return null;
+    if (comptime no_disk) return null;
     const store = rt.disk orelse return null;
     if (rt.fork_backend != null or store.failed or store.hasPendingChanges()) return null;
     if (block >= rt.head_block_number or store.committed_head != rt.head_block_number) return null;
@@ -33,6 +37,7 @@ fn exactStore(rt: *runtime_mod.NodeRuntime, block: u64) !?*database.DiskStore {
 
 /// True when reads at `block` are answered from the history index.
 pub fn covers(rt: *runtime_mod.NodeRuntime, block: u64) !bool {
+    if (comptime no_disk) return false;
     return (try exactStore(rt, block)) != null;
 }
 
@@ -52,6 +57,7 @@ fn accountAt(rt: *runtime_mod.NodeRuntime, block: u64, address: primitives.Addre
 }
 
 pub fn balanceAt(rt: *runtime_mod.NodeRuntime, block: u64, address: primitives.Address) !u256 {
+    if (comptime no_disk) return (try rt.readStateAtBlock(block)).getBalance(address);
     switch (try accountAt(rt, block, address)) {
         .account => |record| return if (record) |r| r.balance else 0,
         .replay => return (try rt.readStateAtBlock(block)).getBalance(address),
@@ -59,6 +65,7 @@ pub fn balanceAt(rt: *runtime_mod.NodeRuntime, block: u64, address: primitives.A
 }
 
 pub fn nonceAt(rt: *runtime_mod.NodeRuntime, block: u64, address: primitives.Address) !u64 {
+    if (comptime no_disk) return (try rt.readStateAtBlock(block)).getNonce(address);
     switch (try accountAt(rt, block, address)) {
         .account => |record| return if (record) |r| r.nonce else 0,
         .replay => return (try rt.readStateAtBlock(block)).getNonce(address),
@@ -72,6 +79,7 @@ pub fn codeAt(
     block: u64,
     address: primitives.Address,
 ) ![]u8 {
+    if (comptime no_disk) return allocator.dupe(u8, try (try rt.readStateAtBlock(block)).getCode(address));
     switch (try accountAt(rt, block, address)) {
         .account => |record| {
             const found = record orelse return allocator.alloc(u8, 0);
@@ -82,6 +90,7 @@ pub fn codeAt(
 }
 
 pub fn storageAt(rt: *runtime_mod.NodeRuntime, block: u64, address: primitives.Address, slot: u256) !u256 {
+    if (comptime no_disk) return (try rt.readStateAtBlock(block)).getStorage(address, slot);
     const store = (try exactStore(rt, block)) orelse {
         return (try rt.readStateAtBlock(block)).getStorage(address, slot);
     };
@@ -142,6 +151,7 @@ fn restoreSlot(state: *state_manager.StateManager, subject: *const database.keys
 /// reverse changesets after it. Returns null when history is not exact for
 /// `block`; the caller then replays blocks. The caller owns the result.
 pub fn materialize(rt: *runtime_mod.NodeRuntime, block: u64) !?state_manager.StateManager {
+    if (comptime no_disk) return null;
     const store = (try exactStore(rt, block)) orelse return null;
     var state = try cloneState(rt.allocator, &rt.state);
     errdefer state.deinit();

@@ -52,9 +52,14 @@ pub const Transition = struct {
     new_head: u64,
 };
 
-const Images = std.StringArrayHashMapUnmanaged([]const u8);
-
-fn addImage(arena: std.mem.Allocator, images: *Images, subject: []const u8, image: []const u8) !void {
+/// Records `image` for `subject` unless one is already present. The map goes
+/// from subject bytes to pre-image bytes in first-seen order.
+fn addImage(
+    arena: std.mem.Allocator,
+    images: *std.StringArrayHashMapUnmanaged([]const u8),
+    subject: []const u8,
+    image: []const u8,
+) !void {
     const slot = try images.getOrPut(arena, subject);
     if (slot.found_existing) return;
     slot.key_ptr.* = try arena.dupe(u8, subject);
@@ -73,7 +78,7 @@ pub fn record(
     var arena_state = std.heap.ArenaAllocator.init(allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var images = Images{};
+    var images = std.StringArrayHashMapUnmanaged([]const u8){};
     // Older pre-images win, so fold dropped changesets (ascending) first.
     if (t.base < t.old_head) try foldAbove(allocator, arena, db, batch, &images, t.base);
     for (changes.accounts.items) |change| {
@@ -111,7 +116,7 @@ fn foldAbove(
     arena: std.mem.Allocator,
     db: *kv.Db,
     batch: *write_batch.WriteBatch,
-    images: *Images,
+    images: *std.StringArrayHashMapUnmanaged([]const u8),
     base: u64,
 ) !void {
     {
@@ -140,7 +145,8 @@ fn foldAbove(
     }
 }
 
-/// Stages deletion of every changeset and unrecorded range at or below `floor`.
+/// Stages deletion of every changeset at or below `floor` and every
+/// unrecorded range that ends below it.
 pub fn prune(allocator: std.mem.Allocator, db: *kv.Db, batch: *write_batch.WriteBatch, floor: u64) !u64 {
     var removed: u64 = 0;
     {
@@ -160,7 +166,8 @@ pub fn prune(allocator: std.mem.Allocator, db: *kv.Db, batch: *write_batch.Write
     defer it.deinit();
     while (try it.next()) |entry| {
         if (entry.key[0] != keys.gap_prefix) break;
-        if (try keys.numberOf(entry.key) > floor) break;
+        // The floor block itself stays readable, so a range ending there is kept.
+        if (try keys.numberOf(entry.key) >= floor) break;
         try batch.delete(allocator, entry.key);
     }
     return removed;

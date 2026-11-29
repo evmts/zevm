@@ -25,9 +25,6 @@ const block_builder = @import("../block_builder.zig");
 const log = @import("../log.zig");
 const runtime_mod = @import("runtime.zig");
 
-/// KV log + table growth past which `sync` merges all tables into one.
-pub const compact_threshold_tables: usize = 6;
-
 pub fn attach(rt: *runtime_mod.NodeRuntime, path: []const u8, options: database.disk_store.Options) !void {
     if (comptime builtin.target.cpu.arch == .wasm32) return error.DataDirUnsupportedMode;
     std.debug.assert(rt.disk == null);

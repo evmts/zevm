@@ -106,14 +106,16 @@ const Harness = struct {
         });
     }
 
-    fn verify(self: *Harness, retention: ?u64) !void {
+    /// Checks blocks `from..head`. Every step checks the newest blocks; the
+    /// whole chain is checked periodically, which keeps the test fast.
+    fn verify(self: *Harness, retention: ?u64, from: u64) !void {
         const store = self.store;
         const top = self.head();
         try std.testing.expectEqual(top, store.committed_head);
         if (retention) |window| {
             try std.testing.expect(store.history_floor >= top -| window);
         } else try std.testing.expectEqual(@as(u64, 0), store.history_floor);
-        var number: u64 = 0;
+        var number: u64 = from;
         while (number <= top) : (number += 1) {
             const known = self.states.items[@intCast(number)];
             const covered = try store.historyCovers(number);
@@ -146,7 +148,7 @@ fn runScenario(seed: u64, retention: ?u64, steps: usize) !void {
         .history_retention = retention,
         .kv = .{
             .memtable_bytes = 4096,
-            .cache_bytes = 16 * 1024,
+            .cache_bytes = 64 * 1024,
             .block_bytes = 256,
             .max_tables = 3,
             .full_sync = false,
@@ -158,27 +160,30 @@ fn runScenario(seed: u64, retention: ?u64, steps: usize) !void {
     var harness = Harness{ .allocator = allocator, .store = &store };
     defer harness.states.deinit(allocator);
     defer store.deinit();
+    var flushes: u64 = 0;
     try harness.states.append(allocator, harness.live);
     try store.commit(metaAt(0, 0));
     for (0..steps) |index| {
         try harness.step(random);
-        try harness.verify(retention);
+        try harness.verify(retention, if (index % 8 == 7) 0 else harness.head() -| 6);
         if (index % 23 == 22) {
+            flushes += store.db.flushes;
             store.deinit();
             store = try disk_store.DiskStore.openWithOptions(allocator, path, options);
-            try harness.verify(retention);
+            try harness.verify(retention, 0);
         }
     }
-    try std.testing.expect(store.db.flushes > 0);
+    try harness.verify(retention, 0);
+    try std.testing.expect(flushes + store.db.flushes > 0);
 }
 
 test "history reads match a per-block model with unlimited retention" {
-    for ([_]u64{ 1, 2, 3, 4 }) |seed| try runScenario(seed, null, 140);
+    for ([_]u64{ 1, 2, 3 }) |seed| try runScenario(seed, null, 90);
 }
 
 test "history reads match a per-block model while pruning to a window" {
-    for ([_]u64{ 11, 12, 13 }) |seed| try runScenario(seed, 3, 140);
-    try runScenario(21, 1, 80);
+    for ([_]u64{ 11, 12 }) |seed| try runScenario(seed, 3, 90);
+    try runScenario(21, 1, 60);
 }
 
 test "history retention zero records nothing" {

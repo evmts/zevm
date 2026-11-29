@@ -42,3 +42,13 @@ flowchart TD
 - Owning structs release all resources in `deinit` and guard partial initialization with `errdefer`.
 - Zero leaks enforced under `std.testing.allocator` across unit and fuzz suites.
 - No private top-level imported-symbol aliases (enforced by Uphill `style/no-private-import-aliases`).
+
+## Datadir Storage & History
+
+`--datadir` keeps world state, canonical blocks, receipts and head metadata in one ordered key-value store under `<datadir>/kv/`.
+
+- `src/database/kv/db.zig` is a pure-Zig LSM tree: a write-ahead log, a skip-list memtable (`src/database/kv/memtable.zig`), immutable sorted tables (`src/database/kv/sstable.zig`), a manifest (`src/database/kv/manifest.zig`) and a byte-bounded block cache (`src/database/kv/block_cache.zig`). Memory is bounded by the memtable and cache budgets, not by the amount of state on disk.
+- `src/database/disk_store.zig` commits state writes, chain changes, history records and head metadata as one fsynced batch, so a crash leaves all of a commit or none of it. `src/database/keys.zig` defines the key schema and `src/database/disk_legacy.zig` migrates the earlier WAL-plus-snapshot layout.
+- `src/database/history_store.zig` records the previous value of every account and slot a commit changes, plus an index from subject to changing blocks. `src/node/history_index.zig` answers past-block reads from those records and falls back to block replay outside the `--history-retention` window.
+- `src/node/runtime_disk.zig` stages only what changed since the last sync, using `src/database/dirty_tracker.zig` (a storage observer plus per-account fingerprints).
+- The live state still lives in the in-memory Voltaire `StateManager`; a state larger than RAM needs a disk-backed state backend there.
