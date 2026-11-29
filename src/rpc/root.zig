@@ -20,6 +20,9 @@ test {
     _ = @import("dispatch_wiring_test.zig");
     _ = @import("listener_smoke_test.zig");
     _ = @import("server_test.zig");
+    _ = @import("websocket.zig");
+    _ = @import("websocket_test.zig");
+    _ = @import("subscriptions.zig");
     _ = @import("parse.zig");
     _ = @import("trusted_fork_handlers.zig");
     _ = @import("handlers/block_query_handlers_test.zig");

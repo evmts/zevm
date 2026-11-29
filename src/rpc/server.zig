@@ -5,6 +5,8 @@ const app_config = @import("../config.zig");
 const dispatcher = @import("dispatcher.zig");
 const log = @import("../log.zig");
 const telemetry = @import("../telemetry.zig");
+const websocket = @import("websocket.zig");
+const subscriptions = @import("subscriptions.zig");
 
 pub const ServerConfig = app_config.RpcConfig;
 
@@ -75,6 +77,7 @@ pub const TransportLimits = RpcServer.Options;
 
 /// Per-request JSON-RPC policy applied before dispatch.
 pub const RequestPolicy = struct {
+    subscription_client: ?*subscriptions.Client = null,
     /// In-process callers (`handlePost`, C bindings) are trusted and may call
     /// `engine_*`. Network listeners derive this from `RpcServer.Options`.
     allow_engine_methods: bool = true,
@@ -888,6 +891,13 @@ fn handleRequest(
         return respondEarlyAndClose(request, .not_found, cors_headers);
     }
 
+    if (request.head.method == .GET) {
+        const upgrade = websocket.Upgrade.inspect(request);
+        if (upgrade.requested) {
+            return handleUpgrade(allocator, handlers, request, connection_reader, limits, req_headers, upgrade);
+        }
+    }
+
     // A CORS preflight is answered only for an allowed Host. Other methods
     // than POST get 405 before Host validation, so the published head limit
     // and method errors do not depend on the Host header.
@@ -984,6 +994,127 @@ fn handleRequest(
         .extra_headers = cors_headers,
     });
     return keep_alive;
+}
+
+fn handleUpgrade(
+    allocator: std.mem.Allocator,
+    handlers: *const dispatcher.HandlerRegistry,
+    request: *std.http.Server.Request,
+    reader: *DeadlineStreamReader,
+    limits: RpcServer.Options,
+    headers: RequestHeaders,
+    upgrade: websocket.Upgrade,
+) !bool {
+    var cors_buffer: [4]std.http.Header = undefined;
+    const cors = corsResponseHeaders(&cors_buffer, limits);
+    const host = headers.host orelse return respondEarlyAndClose(request, .bad_request, cors);
+    if (!isAcceptedHost(headers, limits) or request.head.version != .@"HTTP/1.1" or
+        request.head.transfer_encoding != .none or (request.head.content_length orelse 0) != 0 or
+        request.head.expect != null or host.len == 0)
+    {
+        return respondEarlyAndClose(request, .bad_request, cors);
+    }
+    const key = upgrade.validKey() orelse {
+        var supported: [5]std.http.Header = undefined;
+        @memcpy(supported[0..cors.len], cors);
+        supported[cors.len] = .{ .name = "sec-websocket-version", .value = "13" };
+        return respondEarlyAndClose(request, .bad_request, supported[0 .. cors.len + 1]);
+    };
+    if (!upgrade.originAllowed(host, limits.cors_allow_origin)) {
+        return respondEarlyAndClose(request, .forbidden, cors);
+    }
+    if (limits.jwt_secret) |secret| {
+        const authorization = headers.authorization orelse "";
+        const authorized = validateJwtAuthorizationNoAlloc(
+            authorization,
+            secret,
+            std.time.timestamp(),
+            limits.jwt_max_time_drift_seconds,
+        );
+        if (!authorized) {
+            return respondEarlyAndClose(request, .unauthorized, &.{jwt_authenticate_header});
+        }
+    }
+
+    var connection = try request.respondWebSocket(.{ .key = key, .extra_headers = cors });
+    try connection.flush();
+    try serveWebSocket(allocator, handlers, reader, connection.output, limits);
+    return false;
+}
+
+fn serveWebSocket(
+    allocator: std.mem.Allocator,
+    handlers: *const dispatcher.HandlerRegistry,
+    reader: *DeadlineStreamReader,
+    writer: *std.Io.Writer,
+    limits: RpcServer.Options,
+) !void {
+    var client: subscriptions.Client = .{ .allocator = allocator };
+    const manager = handlers.subscriptions;
+    if (manager) |source| source.attach(&client);
+    defer if (manager) |source| source.detach(&client);
+    var policy = limits.requestPolicy();
+    policy.subscription_client = &client;
+    var messages: websocket.Messages = .{};
+    defer messages.deinit(allocator);
+    var control: [125]u8 = undefined;
+
+    while (true) {
+        const sent = if (manager) |source|
+            flushWebSocketNotifications(source, &client, writer) catch |err| switch (err) {
+                error.QueueFull => return websocket.writeClose(writer, 1013),
+                else => return err,
+            }
+        else
+            false;
+        if (reader.isExpired()) return websocket.writeClose(writer, 1008);
+        const poll_timeout_ms: i32 = if (sent) 0 else 10;
+        if (reader.interface.bufferedLen() == 0 and !try webSocketReadable(reader.stream, poll_timeout_ms)) continue;
+        if (!messages.fragmented) reader.beginBodyPhase(REQUEST_BODY_DEADLINE_MS);
+        const event = messages.read(allocator, &reader.interface, limits.bodyLimit(), &control) catch |err| {
+            return switch (err) {
+                error.Protocol => websocket.writeClose(writer, 1002),
+                error.UnsupportedData => websocket.writeClose(writer, 1003),
+                error.InvalidUtf8 => websocket.writeClose(writer, 1007),
+                error.MessageTooLarge => websocket.writeClose(writer, 1009),
+                error.EndOfStream => {},
+                error.ReadFailed => if (reader.timed_out) websocket.writeClose(writer, 1008) else err,
+                else => err,
+            };
+        };
+        if (!messages.fragmented) reader.clearDeadline();
+        switch (event) {
+            .incomplete, .pong => {},
+            .ping => |bytes| try websocket.writeFrame(writer, .pong, bytes),
+            .close => |bytes| return websocket.writeFrame(writer, .close, bytes),
+            .text => |bytes| if (try handlePostWithPolicy(allocator, bytes, handlers, policy)) |response| {
+                defer allocator.free(response);
+                try websocket.writeFrame(writer, .text, response);
+            },
+        }
+    }
+}
+
+fn flushWebSocketNotifications(
+    manager: *subscriptions.SubscriptionManager,
+    client: *subscriptions.Client,
+    writer: *std.Io.Writer,
+) !bool {
+    var sent = false;
+    // Bound a burst so incoming requests and close frames have a chance to run.
+    for (0..16) |_| {
+        const bytes = (try manager.take(client)) orelse break;
+        defer client.allocator.free(bytes);
+        try websocket.writeFrame(writer, .text, bytes);
+        sent = true;
+    }
+    return sent;
+}
+
+fn webSocketReadable(stream: std.net.Stream, timeout_ms: i32) !bool {
+    var fds = [1]std.posix.pollfd{.{ .fd = stream.handle, .events = std.posix.POLL.IN, .revents = 0 }};
+    // Idle sockets periodically check their bounded notification queues.
+    return try std.posix.poll(&fds, timeout_ms) != 0;
 }
 
 fn corsResponseHeaders(buffer: *[4]std.http.Header, limits: RpcServer.Options) []const std.http.Header {
@@ -1664,6 +1795,9 @@ fn dispatchWithPolicy(
         (!policy.allow_dev_methods and !testing_build and isDevNamespaceMethod(request.method)))
     {
         return jsonrpc.envelope.ResponseEnvelope.makeError(request.id, jsonrpc.envelope.ErrorCode.METHOD_NOT_FOUND, "Method not found");
+    }
+    if (dispatcher.isSubscriptionMethod(request.method)) {
+        return dispatcher.dispatchSubscription(allocator, request, handlers, policy.subscription_client);
     }
     return dispatcher.dispatch(allocator, request, handlers);
 }

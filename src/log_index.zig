@@ -247,6 +247,12 @@ pub const LogIndex = struct {
         self.logs.shrinkRetainingCapacity(new_len);
     }
 
+    /// Borrow the canonical logs of a block while the caller holds the runtime lock.
+    pub fn logsForBlock(self: *const LogIndex, hash: [32]u8) []const IndexedLog {
+        const range = self.block_hash_range.get(hash) orelse return &.{};
+        return self.logs.items[range.start..range.end];
+    }
+
     /// Execute a filter query. Returns owned slice of matching logs (caller frees).
     pub fn query(
         self: *const LogIndex,
@@ -518,7 +524,7 @@ fn bloomMayMatchFilter(bloom: [4]u64, filter: LogFilter) bool {
     return true;
 }
 
-fn matchesFilter(entry: IndexedLog, filter: LogFilter) bool {
+pub fn matchesFilter(entry: IndexedLog, filter: LogFilter) bool {
     // Address filter. An empty list is no address constraint (matches Geth).
     if (filter.addresses) |addrs| if (addrs.len != 0) {
         var found = false;

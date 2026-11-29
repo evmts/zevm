@@ -66,7 +66,7 @@ pub fn handleGetBlockByNumberValue(
         tag,
         params.hydrated_transactions,
     );
-    if (internal) |resp| return try blockResponseValue(allocator, ctx, resp);
+    if (internal) |resp| return try blockResponseValue(allocator, ctx, resp, true);
     return .null;
 }
 
@@ -107,7 +107,7 @@ pub fn handleGetBlockByHashValue(
         params.block_hash.bytes,
         params.hydrated_transactions,
     );
-    if (internal) |resp| return try blockResponseValue(allocator, ctx, resp);
+    if (internal) |resp| return try blockResponseValue(allocator, ctx, resp, true);
     return .null;
 }
 
@@ -610,10 +610,22 @@ fn blockTransactionsValue(
     return .{ .array = array };
 }
 
+/// Uses the same field rendering as eth_getBlockByNumber.
+pub fn subscriptionHeadValue(
+    allocator: std.mem.Allocator,
+    ctx: *const BlockQueryContext,
+    block: primitives.Block.Block,
+) !std.json.Value {
+    var header_only = block;
+    header_only.body.transactions = &.{};
+    return blockResponseValue(allocator, ctx, try block_queries.blockToResponse(allocator, header_only, false), false);
+}
+
 fn blockResponseValue(
     allocator: std.mem.Allocator,
     ctx: *const BlockQueryContext,
     resp: block_queries.BlockResponse,
+    include_body: bool,
 ) !std.json.Value {
     var obj = std.json.ObjectMap.init(allocator);
 
@@ -632,14 +644,19 @@ fn blockResponseValue(
     try putJson(&obj, allocator, "extraData", try bytesValue(allocator, resp.extraData));
     try putJson(&obj, allocator, "mixHash", try hashValue(allocator, resp.mixHash));
     try putJson(&obj, allocator, "nonce", try bytesValue(allocator, resp.nonce[0..]));
-    try putJson(&obj, allocator, "size", try quantityValue(allocator, resp.size));
-    try putJson(&obj, allocator, "transactions", try blockTransactionsValue(allocator, resp.transactions));
-    try putJson(&obj, allocator, "uncles", try hashArrayValue(allocator, resp.uncleHashes));
+    if (include_body) {
+        try putJson(&obj, allocator, "size", try quantityValue(allocator, resp.size));
+        try putJson(&obj, allocator, "transactions", try blockTransactionsValue(allocator, resp.transactions));
+        try putJson(&obj, allocator, "uncles", try hashArrayValue(allocator, resp.uncleHashes));
+    }
     try putJson(&obj, allocator, "difficulty", try quantityValue(allocator, resp.difficulty));
     if (resp.baseFeePerGas) |bfpg| try putJson(&obj, allocator, "baseFeePerGas", try quantityValue(allocator, bfpg));
     if (resp.withdrawalsRoot) |wr| {
         try putJson(&obj, allocator, "withdrawalsRoot", try hashValue(allocator, wr));
-        try putJson(&obj, allocator, "withdrawals", try withdrawalsValue(allocator, resp.withdrawals orelse &.{}));
+        if (include_body) {
+            const withdrawals = try withdrawalsValue(allocator, resp.withdrawals orelse &.{});
+            try putJson(&obj, allocator, "withdrawals", withdrawals);
+        }
     }
     if (resp.blobGasUsed) |bgu| try putJson(&obj, allocator, "blobGasUsed", try quantityValue(allocator, bgu));
     if (resp.excessBlobGas) |ebg| try putJson(&obj, allocator, "excessBlobGas", try quantityValue(allocator, ebg));
@@ -796,7 +813,7 @@ fn logsArrayValue(
     return .{ .array = array };
 }
 
-fn logResponseValue(
+pub fn logResponseValue(
     allocator: std.mem.Allocator,
     resp: block_queries.LogResponse,
 ) !std.json.Value {
@@ -1168,7 +1185,7 @@ fn parseAddressValue(value: std.json.Value) !primitives.Address.Address {
     return rpc_parse.parseAddressValue(value);
 }
 
-fn parseAddressFilter(
+pub fn parseAddressFilter(
     allocator: std.mem.Allocator,
     value: std.json.Value,
 ) ![]const primitives.Address.Address {
@@ -1191,7 +1208,7 @@ fn parseAddressFilter(
     }
 }
 
-fn parseTopicsFilter(
+pub fn parseTopicsFilter(
     allocator: std.mem.Allocator,
     value: std.json.Value,
 ) ![]const ?[]const [32]u8 {

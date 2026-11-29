@@ -3,11 +3,14 @@ const builtin = @import("builtin");
 const jsonrpc = @import("jsonrpc");
 const log = @import("../log.zig");
 const simulation = @import("handlers/simulation.zig");
+const subscriptions = @import("subscriptions.zig");
+const debug_trace = @import("handlers/debug_trace.zig");
 
 pub const HandlerRegistry = struct {
     on_method: ?*const fn (allocator: std.mem.Allocator, method_name: []const u8, params: ?std.json.Value) anyerror!std.json.Value = null,
     context: ?*anyopaque = null,
     on_method_with_context: ?*const fn (context: ?*anyopaque, allocator: std.mem.Allocator, method_name: []const u8, params: ?std.json.Value) anyerror!std.json.Value = null,
+    subscriptions: ?*subscriptions.SubscriptionManager = null,
     mode_name: ?*const fn (context: ?*anyopaque) []const u8 = null,
 };
 
@@ -24,7 +27,44 @@ pub const RuntimeErrorCode = struct {
     pub const ENGINE_UNSUPPORTED_FORK: i32 = -38005;
 };
 
+pub fn isSubscriptionMethod(method: []const u8) bool {
+    return std.mem.eql(u8, method, "eth_subscribe") or std.mem.eql(u8, method, "eth_unsubscribe");
+}
+
+pub fn dispatchSubscription(
+    allocator: std.mem.Allocator,
+    request: jsonrpc.envelope.RequestEnvelope,
+    handlers: *const HandlerRegistry,
+    client: ?*subscriptions.Client,
+) !jsonrpc.envelope.ResponseEnvelope {
+    const response = jsonrpc.envelope.ResponseEnvelope;
+    const connection = client orelse
+        return response.makeError(request.id, -32601, "Subscriptions require WebSocket transport");
+    if (handlers.mode_name) |mode_name| {
+        if (std.mem.eql(u8, mode_name(handlers.context), "light")) {
+            return response.makeError(
+                request.id,
+                RuntimeErrorCode.MODE_UNSUPPORTED,
+                "Method unsupported in active mode",
+            );
+        }
+    }
+    const manager = handlers.subscriptions orelse
+        return response.makeError(request.id, -32601, "Subscriptions are unavailable");
+    const result = if (std.mem.eql(u8, request.method, "eth_subscribe"))
+        manager.subscribe(connection, allocator, request.params)
+    else
+        manager.unsubscribe(connection, request.params);
+    const value = result catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.TooManySubscriptions => return response.makeError(request.id, -32000, "Subscription limit reached"),
+        else => return response.makeError(request.id, -32602, "Invalid params"),
+    };
+    return response.makeSuccess(request.id, value);
+}
+
 pub fn dispatch(allocator: std.mem.Allocator, request: jsonrpc.envelope.RequestEnvelope, handlers: *const HandlerRegistry) !jsonrpc.envelope.ResponseEnvelope {
+    if (isSubscriptionMethod(request.method)) return dispatchSubscription(allocator, request, handlers, null);
     validateParamsForMethod(allocator, request.method, request.params) catch |err| switch (err) {
         error.UnknownMethod => {
             return jsonrpc.envelope.ResponseEnvelope.makeError(request.id, jsonrpc.envelope.ErrorCode.METHOD_NOT_FOUND, "Method not found");
@@ -97,6 +137,9 @@ pub fn dispatch(allocator: std.mem.Allocator, request: jsonrpc.envelope.RequestE
         error.UnsupportedFork => {
             return jsonrpc.envelope.ResponseEnvelope.makeError(request.id, RuntimeErrorCode.ENGINE_UNSUPPORTED_FORK, "Unsupported fork");
         },
+        error.TraceTransactionUnavailable => {
+            return jsonrpc.envelope.ResponseEnvelope.makeError(request.id, -32000, "Transaction not found");
+        },
         error.BlockUnavailable => {
             return jsonrpc.envelope.ResponseEnvelope.makeError(request.id, RuntimeErrorCode.BUILD_BLOCK_FAILED, "Block not available");
         },
@@ -133,13 +176,9 @@ fn isTestBuild() bool {
     return if (@hasDecl(root, "is_test")) root.is_test else false;
 }
 
-/// Subscriptions and debug tracing methods other than `debug_traceCall` are outside the public RPC contract.
 pub fn isDeferredMethod(method: []const u8) bool {
-    const names = std.StaticStringMap(void).initComptime(.{
-        .{ "eth_subscribe", {} },
-        .{ "eth_unsubscribe", {} },
-    });
-    return names.has(method) or (std.mem.startsWith(u8, method, "debug_trace") and !std.mem.eql(u8, method, "debug_traceCall"));
+    return std.mem.startsWith(u8, method, "debug_trace") and
+        !std.mem.eql(u8, method, "debug_traceCall") and debug_trace.Method.parse(method) == null;
 }
 
 fn validateParamsForMethod(allocator: std.mem.Allocator, method_name: []const u8, params: ?std.json.Value) !void {
@@ -165,7 +204,7 @@ fn validateParamsForMethod(allocator: std.mem.Allocator, method_name: []const u8
         return;
     } else |_| {}
 
-    if (std.mem.eql(u8, method_name, "debug_traceCall")) return;
+    if (std.mem.eql(u8, method_name, "debug_traceCall") or debug_trace.Method.parse(method_name) != null) return;
     if (isEngineNamespaceMethod(method_name)) {
         return;
     }

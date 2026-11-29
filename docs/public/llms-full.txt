@@ -200,8 +200,9 @@ Use JSON-RPC reference pages for exact method signatures, params, payloads, and 
 | Trusted compatibility aliases (`anvil_*`, selected `hardhat_*`, selected `evm_*`) | yes | no | [ZEVM Controls](../reference/json-rpc/dev-controls), [Transactions And Mining](../reference/json-rpc/transactions-and-mining) |
 | Optional Engine API listener (`engine_*`) | yes, only when enabled at trusted startup | no (`-32010`) | [Trusted-Mode Configuration](../reference/configuration/trusted-mode#engine-api-listener) |
 | Filter lifecycle (`eth_newFilter`, `eth_newBlockFilter`, `eth_newPendingTransactionFilter`, `eth_getFilterChanges`, `eth_getFilterLogs`, `eth_uninstallFilter`) | yes | no (`-32010`) | [Blocks, Receipts, And Logs](../reference/json-rpc/blocks-receipts-and-logs) |
-| Subscriptions (`eth_subscribe`, `eth_unsubscribe`) | not part of current contract (deferred method surface) | not part of current contract (deferred method surface) | [Unsupported And Deferred](../reference/json-rpc/unsupported-and-deferred) |
-| WebSocket transport | transport-level unsupported (HTTP JSON-RPC only; outside JSON-RPC method dispatch, not a method-level deferred mapping) | transport-level unsupported (HTTP JSON-RPC only; outside JSON-RPC method dispatch, not a method-level deferred mapping) | [Unsupported And Deferred](../reference/json-rpc/unsupported-and-deferred) |
+| Subscriptions (`eth_subscribe`, `eth_unsubscribe`) | WebSocket only | `-32010` over WebSocket | [JSON-RPC Overview](../reference/json-rpc/overview) |
+| WebSocket transport | Supported | Supported | [JSON-RPC Overview](../reference/json-rpc/overview) |
+| Historical tracing | Supported | `-32010` | [Simulation](../reference/json-rpc/simulation) |
 
 ## Selector And Readiness Rules
 
@@ -3343,11 +3344,10 @@ In JSON-RPC docs, the current public ZEVM RPC contract is:
 
 ## Transport
 
-- HTTP only
+- HTTP `POST /` and WebSocket `GET /` upgrades
 - JSON-RPC endpoint path is `/` only
 - request path other than `/` returns HTTP `404` with no JSON-RPC body
-- `POST` only on `/`
-- non-`POST` request to `/` returns HTTP `405` with no JSON-RPC body
+- Requests using other HTTP methods at `/` return `405` unless they are WebSocket upgrades or enabled CORS preflights.
 - `POST /` request content type must be `application/json` (media-type parameters allowed)
 - unsupported or missing request content type returns HTTP `415` with no JSON-RPC body
 - JSON-RPC success and error envelopes return HTTP `200`
@@ -3357,14 +3357,10 @@ In JSON-RPC docs, the current public ZEVM RPC contract is:
 - HTTP headers are capped by an `8,192` byte read buffer; oversized or malformed headers close the connection without a JSON-RPC body
 - listener concurrency is bounded at `64` active TCP connections; each connection has `15,000` ms read and write socket timeouts
 - slow clients do not block unrelated accepted clients; JSON-RPC handler dispatch is serialized within one ZEVM process to protect runtime state
-- WebSocket transport is unsupported; transport absence is handled at HTTP transport level, not as JSON-RPC `-32010`
+- WebSocket accepts single requests and batches in text messages. Trusted-mode clients can call `eth_subscribe` for `newHeads`, `logs` with optional `address` and `topics`, or `newPendingTransactions` with an optional full-transaction boolean. Notifications arrive as `eth_subscription` messages. Call `eth_unsubscribe` with the returned ID to stop one subscription. HTTP calls to either method return `-32601`.
 - For transport-level debugging/remediation of `404`/`405`/`413`/`415`/`204`, see [Troubleshooting -> HTTP Transport Statuses (JSON-RPC)](../../quickstart/troubleshooting#http-transport-statuses-json-rpc)
 
-Canonical ZEVM-owned transport/parser shipping-path requirement:
-
-- ZEVM phase-1 shipping path uses one canonical ZEVM-owned HTTP transport/parser stack for request framing, JSON parsing, and envelope dispatch
-- shipped behavior for notification-only single requests and notification-only batches must be produced by that same canonical stack and must return HTTP `204` with empty body
-- alternate transport/parser stacks are out of contract for shipped phase-1 behavior claims
+HTTP and WebSocket share ZEVM’s JSON-RPC parser and dispatcher. Notification-only HTTP requests return `204`. Notification-only WebSocket requests produce no response frame.
 
 ## Normative Sources
 
@@ -3488,7 +3484,7 @@ Startup policy context:
 - Txpool introspection: `txpool_content`, `txpool_contentFrom`, `txpool_status`, `txpool_inspect`
 - Block-environment/time/reset/fork-source controls: trusted `zevm_*` block-environment/time/reset/fork-source controls (plus accepted aliases)
 - Queries: `eth_getBlockByNumber`, `eth_getBlockByHash`, `eth_getBlockTransactionCountByNumber`, `eth_getBlockTransactionCountByHash`, `eth_getUncleCountByBlockNumber`, `eth_getUncleCountByBlockHash`, `eth_getUncleByBlockNumberAndIndex`, `eth_getUncleByBlockHashAndIndex`, `eth_getTransactionByHash`, `eth_getTransactionByBlockNumberAndIndex`, `eth_getTransactionByBlockHashAndIndex`, `eth_getTransactionReceipt`, `eth_getBlockReceipts`, `eth_getBlockAccessList`, `eth_getLogs`, and filter lifecycle methods
-- Debug/raw inspection: `debug_traceCall`, `debug_getBadBlocks`, `debug_getRawBlock`, `debug_getRawHeader`, `debug_getRawReceipts`, `debug_getRawTransaction`
+- Debug/raw inspection: `debug_traceCall`, `debug_traceTransaction`, `debug_traceBlockByNumber`, `debug_traceBlockByHash`, `debug_getBadBlocks`, `debug_getRawBlock`, `debug_getRawHeader`, `debug_getRawReceipts`, `debug_getRawTransaction`
 - Account/state/chain-id/snapshot/impersonation/funding/metadata controls: trusted `zevm_*` account/state/chain-id/snapshot/impersonation/funding/metadata controls (plus accepted aliases)
 - Optional Engine API listener: `engine_*` methods from the generated execution API surface when trusted startup enables `engineRpc` or `--engine-host` / `--engine-port`; supports local payload build jobs, strict `newPayload` import for known local parents, `getPayload` by payload id, payload-body lookup, and null blob sidecar lookup for unavailable blobs
 
@@ -3714,7 +3710,7 @@ Response:
 
 ## `debug_traceCall`
 
-Trusted mode traces one call with Guillotine Mini's tracer on the same checkpoint-and-revert path. Light mode returns `-32010`.
+Trusted mode traces one call with Guillotine Mini's tracer on the same checkpoint-and-revert path. Light mode returns `-32010`. See [Geth’s tracer reference](https://geth.ethereum.org/docs/developers/evm-tracing/built-in-tracers).
 
 | Method | Exact params | Exact result | Errors |
 | --- | --- | --- | --- |
@@ -3731,6 +3727,19 @@ Trusted mode traces one call with Guillotine Mini's tracer on the same checkpoin
 - [Transactions And Mining](./transactions-and-mining)
 - [ZEVM Controls](./dev-controls)
 - [Unsupported And Deferred](./unsupported-and-deferred)
+
+
+## Historical tracing
+
+| Method | Params | Result |
+| --- | --- | --- |
+| `debug_traceTransaction` | `[transactionHash, options?]` | Trace for a mined transaction |
+| `debug_traceBlockByNumber` | `[blockTagOrNumber, options?]` | Array of `{txHash, result}` in block order |
+| `debug_traceBlockByHash` | `[blockHash, options?]` | Array of `{txHash, result}` in block order |
+
+The default struct logger accepts `disableStack`, `disableStorage`, `disableMemory`, `enableMemory`, and `enableReturnData`. Pass `{"tracer":"callTracer","tracerConfig":{"withLog":true}}` for a nested call tree with logs. Set `onlyTopCall` in `tracerConfig` to omit nested frames.
+
+Historical requests replay earlier transactions in the selected block on an isolated state. Unavailable blocks, transactions, or historical state return `-32000`. Malformed options return `-32602`. Light mode returns `-32010`. See [Geth’s tracer reference](https://geth.ethereum.org/docs/developers/evm-tracing/built-in-tracers).
 
 ---
 Source: https://zevm.sh/docs/raw/reference/json-rpc/transactions-and-mining.md
@@ -3991,25 +4000,14 @@ This page lists surfaces intentionally outside the current public ZEVM contract.
 
 Not part of the current contract:
 
-- debug tracing methods other than `debug_traceCall` (trusted mode serves `debug_traceCall`, see [Simulation](./simulation))
-- subscriptions
-- WebSocket transport (`ws://` / `wss://`) is outside the current public contract scope (ZEVM JSON-RPC is HTTP-only)
+- Debug tracers other than the default struct logger and historical `callTracer`. See [Simulation](./simulation).
+- WebSocket subscription topics other than `newHeads`, `logs`, and `newPendingTransactions`.
 
 ### Integrator Error Boundaries
 
-- out-of-contract/deferred method names: well-formed JSON-RPC requests to names not in the current ZEVM method contract return `-32601` (`Method not found`)
-- mode-unsupported for supported families: when a method family is part of the ZEVM contract but unavailable in the active mode, well-formed requests return `-32010`
-- transport-level unsupported WebSocket behavior: ZEVM exposes HTTP JSON-RPC only, so WebSocket absence is handled at the transport layer (no JSON-RPC `-32010` envelope)
-
-### Deferred tracing/subscription inventory
-
-- `debug_traceTransaction`
-- `eth_subscribe`
-- `eth_unsubscribe`
-
-### Transport-level unsupported inventory
-
-- WebSocket transport (`ws://` / `wss://`) is transport-level unsupported and outside JSON-RPC method dispatch
+- Unknown JSON-RPC method names return `-32601`.
+- Supported methods unavailable in the active mode return `-32010`.
+- HTTP requests to `eth_subscribe` or `eth_unsubscribe` return `-32601`.
 
 ### Deferred light-mode simulation target
 
@@ -4040,11 +4038,10 @@ Not part of the current contract:
 
 - deferred/out-of-contract method inventories on this page map to JSON-RPC `-32601`
 - mode-gated method families listed on this page map to JSON-RPC `-32010` when called in an unsupported active mode
-- transport absence (for example, WebSocket) is outside JSON-RPC method dispatch and does not map to JSON-RPC `-32010`
 
 ## Deferred Trusted Helpers
 
-No trusted helper methods are deferred in the current trusted-mode contract. Debug tracing methods remain outside the public surface above.
+No trusted helper methods are deferred in the current trusted-mode contract.
 
 ## Notes For Integrators
 
@@ -4207,11 +4204,11 @@ In light mode, these supported trusted-mode method families are mode-gated and r
 
 Out-of-contract note:
 
-- subscriptions and debug tracing methods other than `debug_traceCall` are deferred/out of contract and return `-32601`, not `-32010`; trusted-only `debug_traceCall` and filter lifecycle methods return `-32010` in light mode
+- Tracing, filter lifecycle, and WebSocket subscriptions return `-32010` in light mode.
 
 Transport note:
 
-- ZEVM JSON-RPC is HTTP-only. WebSocket transport is unavailable and is not a `-32010` method error.
+- Light mode serves JSON-RPC over HTTP and WebSocket. Subscription methods called over HTTP return `-32601`.
 
 ## Example: `zevm_lightSyncStatus`
 
@@ -5349,11 +5346,10 @@ It defines:
 
 ## 3. Transport
 
-- HTTP only
+- HTTP `POST /` and RFC 6455 WebSocket upgrades over HTTP/1.1 `GET /`
 - JSON-RPC endpoint path is `/` only
-- request method for JSON-RPC endpoint is `POST` only
 - request path other than `/` -> HTTP `404` with no JSON-RPC body
-- non-`POST` request to `/` -> HTTP `405` with no JSON-RPC body
+- non-`POST` request to `/` without a WebSocket upgrade or enabled CORS preflight -> HTTP `405` with no JSON-RPC body
 - `POST /` request content type must be `application/json` (media-type parameters allowed); unsupported or missing content type -> HTTP `415` with no JSON-RPC body
 - JSON-RPC success responses -> HTTP `200`
 - JSON-RPC error responses -> HTTP `200`
@@ -5363,7 +5359,8 @@ It defines:
 - listener accepts up to `64` active TCP connections; slow clients are isolated at the connection layer and do not block other accepted clients
 - accepted connections use `15,000` ms read and write socket timeouts
 - handler dispatch is serialized within a ZEVM process so concurrent transport connections cannot race the runtime state
-- one canonical ZEVM-owned HTTP transport/parser stack is the shipping path for request parsing and envelope dispatch; divergent production parser stacks are out of contract for phase 1
+- WebSocket text messages dispatch JSON-RPC requests and batches. Clients mask frames. The listener reassembles fragmented messages up to its request body limit and responds to ping and close frames. Protocol errors close with code 1002 and oversized messages with code 1009.
+- Upgrades use the HTTP listener’s Host, connection, and authentication limits. Browser origins must match the request host or the configured CORS origin (`*` allows any origin).
 - whenever a JSON-RPC body is returned, content type is `application/json`
 
 ## 4. JSON-RPC Envelope
@@ -5416,7 +5413,7 @@ It defines:
 
 - malformed addresses, quantities, hex bytes, selectors, filters, tuple lengths, or invalid object field combinations -> `-32602`
 - well-formed requests for methods defined by this contract but unavailable in active mode -> `-32010`
-- well-formed requests that use deferred/out-of-contract JSON-RPC method names (section 14) -> `-32601`
+- well-formed requests that use deferred/out-of-contract JSON-RPC method names (section 15) -> `-32601`
 - trusted block/tx lookup miss -> `null`
 - `eth_getLogs` no matches -> `[]`
 - selected light checkpoint is stale only when `age > maxCheckpointAgeSeconds`; `age == maxCheckpointAgeSeconds` is valid
@@ -6009,12 +6006,16 @@ These methods are trusted-mode only. In light mode, well-formed requests return 
 
 | Method | Exact params | Exact result | Errors |
 | --- | --- | --- | --- |
+| `debug_traceTransaction` | `[transactionHash, options?]` | Historical transaction trace | `-32000` if the transaction or historical state is unavailable |
+| `debug_traceBlockByNumber`, `debug_traceBlockByHash` | `[blockTagOrNumber, options?]`, `[blockHash, options?]` | Ordered array of `{txHash, result}` | `-32000` if the block or historical state is unavailable |
 | `debug_traceCall` | `[transaction, blockSelector, options?]` | `{gas, failed, returnValue, structLogs, truncated}` with native pre-op stack and optional memory/return data | `-32602` for malformed or unsupported options |
 | `debug_getBadBlocks` | `[]` or omitted | bad-block array; phase-1 trusted mode returns `[]` | `-32602` for non-empty params |
 | `debug_getRawBlock` | `[blockNumber]` | raw RLP block `HexData` or `null` | `-32602` for malformed block number |
 | `debug_getRawHeader` | `[blockNumber]` | raw RLP header `HexData` or `null` | `-32602` for malformed block number |
 | `debug_getRawReceipts` | `[blockNumber]` | array of raw receipt `HexData` values or `null` when block is unknown | `-32602` for malformed block number |
 | `debug_getRawTransaction` | `[transactionHash]` | raw transaction `HexData` or `null` | `-32602` for malformed transaction hash |
+
+Historical tracing replays transactions in order against the parent state without changing canonical state. The default struct logger supports `disableStack`, `disableMemory`, `disableStorage`, `enableMemory`, and `enableReturnData`. Set `tracer` to `callTracer` for a call tree. Its `tracerConfig` supports `onlyTopCall` and `withLog`. Pending blocks are unavailable to historical tracing. Malformed or unsupported options return `-32602`. Light mode returns `-32010` for valid historical trace requests.
 
 Trace options are boolean `disableStack`, `enableMemory`, `enableReturnData`, and `disableStorage: true`. Custom tracer programs and storage capture are unsupported. Capture stops at 100,000 entries and sets `truncated`; execution still completes. Only the current local state is traceable. Trace failures preserve EVM return data and never commit state.
 
@@ -6454,7 +6455,7 @@ Result construction:
 
 ## 12. Deferred Trusted Helpers
 
-No trusted helper methods are deferred in the current trusted-mode contract. Debug tracing methods remain outside the public surface in section 14.
+See section 15 for additional tracer programs outside the trusted-mode contract.
 
 ## 13. Light-Mode Methods
 
@@ -6483,6 +6484,7 @@ Rules:
   - `eth_getBlockTransactionCountByHash`, `eth_getBlockTransactionCountByNumber`
   - `eth_getTransactionByHash`, `eth_getTransactionByBlockHashAndIndex`, `eth_getTransactionByBlockNumberAndIndex`, `eth_getTransactionReceipt`
   - `eth_getBlockReceipts`, `eth_getLogs`
+  - `debug_traceCall`, `debug_traceTransaction`, `debug_traceBlockByNumber`, `debug_traceBlockByHash`
   - all trusted-mode `zevm_*` mutation, mining, snapshot/revert, and impersonation controls
 - proof-backed read evaluation order in light mode is exact:
   1. malformed tuple/field/encoding input (including malformed selector token) -> `-32602`
@@ -6497,23 +6499,29 @@ Rules:
 - in phase 1, `${resolvedCheckpointDir}/checkpoint` is startup input only; `lastCheckpoint` runtime progression is not persisted to this file
 - phase-1 operator-facing light-mode startup inputs are `network`, `consensusRpcUrl`, `executionRpcUrl`, `checkpoint`, `checkpointDir`, `maxCheckpointAgeSeconds`, and `strictCheckpointAge`
 - `executionRpcUrl` is the execution JSON-RPC source used for proof-backed execution reads
-- deferred/out-of-contract method families (for example subscriptions, filter lifecycle, and debug tracing) are listed in section 14
+- deferred method families are listed in section 15
 - deferred/out-of-contract method names return JSON-RPC `-32601` (method not found), not `-32010`
-- WebSocket transport is unsupported at transport layer (section 3) and is not a JSON-RPC method mapping
 
-## 14. Unsupported Public Surface
+## 14. WebSocket Subscriptions
+
+| Method | Params | Result |
+| --- | --- | --- |
+| `eth_subscribe` | `["newHeads"]`, `["logs", filter?]`, or `["newPendingTransactions", fullTransactions?]` | Connection-scoped hexadecimal subscription ID |
+| `eth_unsubscribe` | `[subscriptionId]` | Boolean indicating whether the connection owned the subscription |
+
+The server sends `{"jsonrpc":"2.0","method":"eth_subscription","params":{"subscription":"0x…","result":…}}`. Heads use the block header fields from `eth_getBlockByNumber`. Logs use the `eth_getLogs` shape and accept the same `address` and positional `topics` filters. Pending transactions default to hashes. Set `fullTransactions` to true for pending transaction objects. Closing the connection removes its subscriptions. Slow clients with a full notification queue are disconnected.
+
+Both methods return `-32601` over HTTP. Valid WebSocket subscription requests return `-32010` in light mode.
+
+## 15. Unsupported Public Surface
 
 Not part of the current contract:
 
-- debug tracing methods
-- filter lifecycle methods beyond `eth_getLogs`
-- subscriptions
-- WebSocket transport
+- Debug tracers other than the default struct logger and historical `callTracer`
 
 JSON-RPC mapping for this deferred/out-of-contract surface:
 
 - requesting a deferred/out-of-contract JSON-RPC method name returns `-32601` (method not found)
-- WebSocket remains transport-level unsupported (section 3) rather than a JSON-RPC method-level mapping
 
 ---
 Source: https://zevm.sh/docs/raw/specs/maintainer-decisions.md
@@ -6745,8 +6753,9 @@ In this PRD, phase-1 scope is declared in sections 3.1, 3.3, 3.4, and 3.5, with 
 ### 3.1 In scope
 
 - startup and configuration for trusted and light mode
-- HTTP JSON-RPC 2.0 transport
-- phase-1 trusted-mode JSON-RPC inventory includes standard reads (`eth_chainId`, `eth_blockNumber`, account/code/storage/proof reads, pricing/fee reads including `eth_feeHistory`), execution simulation and testing (`eth_call`, `eth_estimateGas`, `eth_createAccessList`, `eth_simulateV1`, `testing_buildBlockV1`, `debug_traceCall`), submission (`eth_sendTransaction`, `eth_sendRawTransaction`), canonical block/receipt/log/access-list queries and filter lifecycle methods (`eth_newBlockFilter`, `eth_newPendingTransactionFilter`, `eth_newFilter`, `eth_getFilterChanges`, `eth_getFilterLogs`, `eth_uninstallFilter`), debug/raw inspection, Engine API listener methods, txpool methods, compatibility utilities, and trusted controls under canonical `zevm_*` methods (mining, snapshot/revert, state mutation, impersonation, and time controls); canonical tuples/errors are under `Trusted-Mode Standard Methods` and `Trusted-Mode zevm_* Methods` in `docs/specs/json-rpc-contract.md`
+- HTTP and RFC 6455 WebSocket JSON-RPC 2.0 transports
+- trusted-mode WebSocket subscriptions for canonical heads, logs, and pending transactions
+- phase-1 trusted-mode JSON-RPC inventory includes standard reads (`eth_chainId`, `eth_blockNumber`, account/code/storage/proof reads, pricing/fee reads including `eth_feeHistory`), execution simulation and testing (`eth_call`, `eth_estimateGas`, `eth_createAccessList`, `eth_simulateV1`, `testing_buildBlockV1`, `debug_traceCall`, `debug_traceTransaction`, `debug_traceBlockByNumber`, `debug_traceBlockByHash`), submission (`eth_sendTransaction`, `eth_sendRawTransaction`), canonical block/receipt/log/access-list queries and filter lifecycle methods (`eth_newBlockFilter`, `eth_newPendingTransactionFilter`, `eth_newFilter`, `eth_getFilterChanges`, `eth_getFilterLogs`, `eth_uninstallFilter`), debug/raw inspection, Engine API listener methods, txpool methods, compatibility utilities, and trusted controls under canonical `zevm_*` methods (mining, snapshot/revert, state mutation, impersonation, and time controls); canonical tuples/errors are under `Trusted-Mode Standard Methods` and `Trusted-Mode zevm_* Methods` in `docs/specs/json-rpc-contract.md`
 - phase-1 light-mode JSON-RPC inventory is exactly `zevm_lightSyncStatus`, `eth_chainId`, `eth_blockNumber`, `eth_getBalance`, `eth_getCode`, `eth_getStorageAt`, and `eth_getTransactionCount`; canonical tuples/errors are under `Light-Mode Methods` in `docs/specs/json-rpc-contract.md`
 - in this PRD, "proof-backed reads" means exactly `eth_getBalance`, `eth_getCode`, `eth_getStorageAt`, and `eth_getTransactionCount` in light mode; it does not include `eth_chainId`, `zevm_lightSyncStatus`, or `eth_blockNumber`
 - while light mode is not ready, proof-backed reads and `eth_blockNumber` are readiness-gated (`-32011`) as defined in sections 4.2 and 10
@@ -6756,8 +6765,6 @@ In this PRD, phase-1 scope is declared in sections 3.1, 3.3, 3.4, and 3.5, with 
 
 ### 3.2 Out of scope
 
-- WebSocket transport and subscriptions (`eth_subscribe`, `eth_unsubscribe`)
-- debug tracing APIs other than `debug_traceCall` (such as `debug_traceTransaction` and `debug_traceBlockByHash`)
 - proof-backed `eth_call` in light mode
 - `eth_estimateGas` in light mode
 - `eth_feeHistory` and canonical block/receipt/log queries in light mode
@@ -7339,7 +7346,7 @@ Implementation support context (non-normative): `docs/specs/internal/transport-a
 
 Transport requirements:
 
-- HTTP only; JSON-RPC is served only on `POST /`
+- JSON-RPC is served on HTTP `POST /` and RFC 6455 WebSocket `GET /` upgrades. Trusted mode supports `eth_subscribe` and `eth_unsubscribe` over WebSocket for canonical heads, logs, and pending transactions.
 - no built-in TLS termination or JSON-RPC authentication in phase 1
 - request path other than `/`: HTTP `404` with no JSON-RPC body
 - non-`POST` to `/`: HTTP `405` with no JSON-RPC body

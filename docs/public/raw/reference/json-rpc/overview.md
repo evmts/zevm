@@ -12,11 +12,10 @@ In JSON-RPC docs, the current public ZEVM RPC contract is:
 
 ## Transport
 
-- HTTP only
+- HTTP `POST /` and WebSocket `GET /` upgrades
 - JSON-RPC endpoint path is `/` only
 - request path other than `/` returns HTTP `404` with no JSON-RPC body
-- `POST` only on `/`
-- non-`POST` request to `/` returns HTTP `405` with no JSON-RPC body
+- Requests using other HTTP methods at `/` return `405` unless they are WebSocket upgrades or enabled CORS preflights.
 - `POST /` request content type must be `application/json` (media-type parameters allowed)
 - unsupported or missing request content type returns HTTP `415` with no JSON-RPC body
 - JSON-RPC success and error envelopes return HTTP `200`
@@ -26,14 +25,10 @@ In JSON-RPC docs, the current public ZEVM RPC contract is:
 - HTTP headers are capped by an `8,192` byte read buffer; oversized or malformed headers close the connection without a JSON-RPC body
 - listener concurrency is bounded at `64` active TCP connections; each connection has `15,000` ms read and write socket timeouts
 - slow clients do not block unrelated accepted clients; JSON-RPC handler dispatch is serialized within one ZEVM process to protect runtime state
-- WebSocket transport is unsupported; transport absence is handled at HTTP transport level, not as JSON-RPC `-32010`
+- WebSocket accepts single requests and batches in text messages. Trusted-mode clients can call `eth_subscribe` for `newHeads`, `logs` with optional `address` and `topics`, or `newPendingTransactions` with an optional full-transaction boolean. Notifications arrive as `eth_subscription` messages. Call `eth_unsubscribe` with the returned ID to stop one subscription. HTTP calls to either method return `-32601`.
 - For transport-level debugging/remediation of `404`/`405`/`413`/`415`/`204`, see [Troubleshooting -> HTTP Transport Statuses (JSON-RPC)](../../quickstart/troubleshooting#http-transport-statuses-json-rpc)
 
-Canonical ZEVM-owned transport/parser shipping-path requirement:
-
-- ZEVM phase-1 shipping path uses one canonical ZEVM-owned HTTP transport/parser stack for request framing, JSON parsing, and envelope dispatch
-- shipped behavior for notification-only single requests and notification-only batches must be produced by that same canonical stack and must return HTTP `204` with empty body
-- alternate transport/parser stacks are out of contract for shipped phase-1 behavior claims
+HTTP and WebSocket share ZEVM’s JSON-RPC parser and dispatcher. Notification-only HTTP requests return `204`. Notification-only WebSocket requests produce no response frame.
 
 ## Normative Sources
 
@@ -157,7 +152,7 @@ Startup policy context:
 - Txpool introspection: `txpool_content`, `txpool_contentFrom`, `txpool_status`, `txpool_inspect`
 - Block-environment/time/reset/fork-source controls: trusted `zevm_*` block-environment/time/reset/fork-source controls (plus accepted aliases)
 - Queries: `eth_getBlockByNumber`, `eth_getBlockByHash`, `eth_getBlockTransactionCountByNumber`, `eth_getBlockTransactionCountByHash`, `eth_getUncleCountByBlockNumber`, `eth_getUncleCountByBlockHash`, `eth_getUncleByBlockNumberAndIndex`, `eth_getUncleByBlockHashAndIndex`, `eth_getTransactionByHash`, `eth_getTransactionByBlockNumberAndIndex`, `eth_getTransactionByBlockHashAndIndex`, `eth_getTransactionReceipt`, `eth_getBlockReceipts`, `eth_getBlockAccessList`, `eth_getLogs`, and filter lifecycle methods
-- Debug/raw inspection: `debug_traceCall`, `debug_getBadBlocks`, `debug_getRawBlock`, `debug_getRawHeader`, `debug_getRawReceipts`, `debug_getRawTransaction`
+- Debug/raw inspection: `debug_traceCall`, `debug_traceTransaction`, `debug_traceBlockByNumber`, `debug_traceBlockByHash`, `debug_getBadBlocks`, `debug_getRawBlock`, `debug_getRawHeader`, `debug_getRawReceipts`, `debug_getRawTransaction`
 - Account/state/chain-id/snapshot/impersonation/funding/metadata controls: trusted `zevm_*` account/state/chain-id/snapshot/impersonation/funding/metadata controls (plus accepted aliases)
 - Optional Engine API listener: `engine_*` methods from the generated execution API surface when trusted startup enables `engineRpc` or `--engine-host` / `--engine-port`; supports local payload build jobs, strict `newPayload` import for known local parents, `getPayload` by payload id, payload-body lookup, and null blob sidecar lookup for unavailable blobs
 

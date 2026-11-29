@@ -4,25 +4,14 @@ This page lists surfaces intentionally outside the current public ZEVM contract.
 
 Not part of the current contract:
 
-- debug tracing methods other than `debug_traceCall` (trusted mode serves `debug_traceCall`, see [Simulation](./simulation))
-- subscriptions
-- WebSocket transport (`ws://` / `wss://`) is outside the current public contract scope (ZEVM JSON-RPC is HTTP-only)
+- Debug tracers other than the default struct logger and historical `callTracer`. See [Simulation](./simulation).
+- WebSocket subscription topics other than `newHeads`, `logs`, and `newPendingTransactions`.
 
 ### Integrator Error Boundaries
 
-- out-of-contract/deferred method names: well-formed JSON-RPC requests to names not in the current ZEVM method contract return `-32601` (`Method not found`)
-- mode-unsupported for supported families: when a method family is part of the ZEVM contract but unavailable in the active mode, well-formed requests return `-32010`
-- transport-level unsupported WebSocket behavior: ZEVM exposes HTTP JSON-RPC only, so WebSocket absence is handled at the transport layer (no JSON-RPC `-32010` envelope)
-
-### Deferred tracing/subscription inventory
-
-- `debug_traceTransaction`
-- `eth_subscribe`
-- `eth_unsubscribe`
-
-### Transport-level unsupported inventory
-
-- WebSocket transport (`ws://` / `wss://`) is transport-level unsupported and outside JSON-RPC method dispatch
+- Unknown JSON-RPC method names return `-32601`.
+- Supported methods unavailable in the active mode return `-32010`.
+- HTTP requests to `eth_subscribe` or `eth_unsubscribe` return `-32601`.
 
 ### Deferred light-mode simulation target
 
@@ -53,11 +42,10 @@ Not part of the current contract:
 
 - deferred/out-of-contract method inventories on this page map to JSON-RPC `-32601`
 - mode-gated method families listed on this page map to JSON-RPC `-32010` when called in an unsupported active mode
-- transport absence (for example, WebSocket) is outside JSON-RPC method dispatch and does not map to JSON-RPC `-32010`
 
 ## Deferred Trusted Helpers
 
-No trusted helper methods are deferred in the current trusted-mode contract. Debug tracing methods remain outside the public surface above.
+No trusted helper methods are deferred in the current trusted-mode contract.
 
 ## Notes For Integrators
 

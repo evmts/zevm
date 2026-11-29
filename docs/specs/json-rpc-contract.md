@@ -38,11 +38,10 @@ It defines:
 
 ## 3. Transport
 
-- HTTP only
+- HTTP `POST /` and RFC 6455 WebSocket upgrades over HTTP/1.1 `GET /`
 - JSON-RPC endpoint path is `/` only
-- request method for JSON-RPC endpoint is `POST` only
 - request path other than `/` -> HTTP `404` with no JSON-RPC body
-- non-`POST` request to `/` -> HTTP `405` with no JSON-RPC body
+- non-`POST` request to `/` without a WebSocket upgrade or enabled CORS preflight -> HTTP `405` with no JSON-RPC body
 - `POST /` request content type must be `application/json` (media-type parameters allowed); unsupported or missing content type -> HTTP `415` with no JSON-RPC body
 - JSON-RPC success responses -> HTTP `200`
 - JSON-RPC error responses -> HTTP `200`
@@ -52,7 +51,8 @@ It defines:
 - listener accepts up to `64` active TCP connections; slow clients are isolated at the connection layer and do not block other accepted clients
 - accepted connections use `15,000` ms read and write socket timeouts
 - handler dispatch is serialized within a ZEVM process so concurrent transport connections cannot race the runtime state
-- one canonical ZEVM-owned HTTP transport/parser stack is the shipping path for request parsing and envelope dispatch; divergent production parser stacks are out of contract for phase 1
+- WebSocket text messages dispatch JSON-RPC requests and batches. Clients mask frames. The listener reassembles fragmented messages up to its request body limit and responds to ping and close frames. Protocol errors close with code 1002 and oversized messages with code 1009.
+- Upgrades use the HTTP listener’s Host, connection, and authentication limits. Browser origins must match the request host or the configured CORS origin (`*` allows any origin).
 - whenever a JSON-RPC body is returned, content type is `application/json`
 
 ## 4. JSON-RPC Envelope
@@ -105,7 +105,7 @@ It defines:
 
 - malformed addresses, quantities, hex bytes, selectors, filters, tuple lengths, or invalid object field combinations -> `-32602`
 - well-formed requests for methods defined by this contract but unavailable in active mode -> `-32010`
-- well-formed requests that use deferred/out-of-contract JSON-RPC method names (section 14) -> `-32601`
+- well-formed requests that use deferred/out-of-contract JSON-RPC method names (section 15) -> `-32601`
 - trusted block/tx lookup miss -> `null`
 - `eth_getLogs` no matches -> `[]`
 - selected light checkpoint is stale only when `age > maxCheckpointAgeSeconds`; `age == maxCheckpointAgeSeconds` is valid
@@ -698,12 +698,16 @@ These methods are trusted-mode only. In light mode, well-formed requests return 
 
 | Method | Exact params | Exact result | Errors |
 | --- | --- | --- | --- |
+| `debug_traceTransaction` | `[transactionHash, options?]` | Historical transaction trace | `-32000` if the transaction or historical state is unavailable |
+| `debug_traceBlockByNumber`, `debug_traceBlockByHash` | `[blockTagOrNumber, options?]`, `[blockHash, options?]` | Ordered array of `{txHash, result}` | `-32000` if the block or historical state is unavailable |
 | `debug_traceCall` | `[transaction, blockSelector, options?]` | `{gas, failed, returnValue, structLogs, truncated}` with native pre-op stack and optional memory/return data | `-32602` for malformed or unsupported options |
 | `debug_getBadBlocks` | `[]` or omitted | bad-block array; phase-1 trusted mode returns `[]` | `-32602` for non-empty params |
 | `debug_getRawBlock` | `[blockNumber]` | raw RLP block `HexData` or `null` | `-32602` for malformed block number |
 | `debug_getRawHeader` | `[blockNumber]` | raw RLP header `HexData` or `null` | `-32602` for malformed block number |
 | `debug_getRawReceipts` | `[blockNumber]` | array of raw receipt `HexData` values or `null` when block is unknown | `-32602` for malformed block number |
 | `debug_getRawTransaction` | `[transactionHash]` | raw transaction `HexData` or `null` | `-32602` for malformed transaction hash |
+
+Historical tracing replays transactions in order against the parent state without changing canonical state. The default struct logger supports `disableStack`, `disableMemory`, `disableStorage`, `enableMemory`, and `enableReturnData`. Set `tracer` to `callTracer` for a call tree. Its `tracerConfig` supports `onlyTopCall` and `withLog`. Pending blocks are unavailable to historical tracing. Malformed or unsupported options return `-32602`. Light mode returns `-32010` for valid historical trace requests.
 
 Trace options are boolean `disableStack`, `enableMemory`, `enableReturnData`, and `disableStorage: true`. Custom tracer programs and storage capture are unsupported. Capture stops at 100,000 entries and sets `truncated`; execution still completes. Only the current local state is traceable. Trace failures preserve EVM return data and never commit state.
 
@@ -1143,7 +1147,7 @@ Result construction:
 
 ## 12. Deferred Trusted Helpers
 
-No trusted helper methods are deferred in the current trusted-mode contract. Debug tracing methods remain outside the public surface in section 14.
+See section 15 for additional tracer programs outside the trusted-mode contract.
 
 ## 13. Light-Mode Methods
 
@@ -1172,6 +1176,7 @@ Rules:
   - `eth_getBlockTransactionCountByHash`, `eth_getBlockTransactionCountByNumber`
   - `eth_getTransactionByHash`, `eth_getTransactionByBlockHashAndIndex`, `eth_getTransactionByBlockNumberAndIndex`, `eth_getTransactionReceipt`
   - `eth_getBlockReceipts`, `eth_getLogs`
+  - `debug_traceCall`, `debug_traceTransaction`, `debug_traceBlockByNumber`, `debug_traceBlockByHash`
   - all trusted-mode `zevm_*` mutation, mining, snapshot/revert, and impersonation controls
 - proof-backed read evaluation order in light mode is exact:
   1. malformed tuple/field/encoding input (including malformed selector token) -> `-32602`
@@ -1186,20 +1191,26 @@ Rules:
 - in phase 1, `${resolvedCheckpointDir}/checkpoint` is startup input only; `lastCheckpoint` runtime progression is not persisted to this file
 - phase-1 operator-facing light-mode startup inputs are `network`, `consensusRpcUrl`, `executionRpcUrl`, `checkpoint`, `checkpointDir`, `maxCheckpointAgeSeconds`, and `strictCheckpointAge`
 - `executionRpcUrl` is the execution JSON-RPC source used for proof-backed execution reads
-- deferred/out-of-contract method families (for example subscriptions, filter lifecycle, and debug tracing) are listed in section 14
+- deferred method families are listed in section 15
 - deferred/out-of-contract method names return JSON-RPC `-32601` (method not found), not `-32010`
-- WebSocket transport is unsupported at transport layer (section 3) and is not a JSON-RPC method mapping
 
-## 14. Unsupported Public Surface
+## 14. WebSocket Subscriptions
+
+| Method | Params | Result |
+| --- | --- | --- |
+| `eth_subscribe` | `["newHeads"]`, `["logs", filter?]`, or `["newPendingTransactions", fullTransactions?]` | Connection-scoped hexadecimal subscription ID |
+| `eth_unsubscribe` | `[subscriptionId]` | Boolean indicating whether the connection owned the subscription |
+
+The server sends `{"jsonrpc":"2.0","method":"eth_subscription","params":{"subscription":"0x…","result":…}}`. Heads use the block header fields from `eth_getBlockByNumber`. Logs use the `eth_getLogs` shape and accept the same `address` and positional `topics` filters. Pending transactions default to hashes. Set `fullTransactions` to true for pending transaction objects. Closing the connection removes its subscriptions. Slow clients with a full notification queue are disconnected.
+
+Both methods return `-32601` over HTTP. Valid WebSocket subscription requests return `-32010` in light mode.
+
+## 15. Unsupported Public Surface
 
 Not part of the current contract:
 
-- debug tracing methods
-- filter lifecycle methods beyond `eth_getLogs`
-- subscriptions
-- WebSocket transport
+- Debug tracers other than the default struct logger and historical `callTracer`
 
 JSON-RPC mapping for this deferred/out-of-contract surface:
 
 - requesting a deferred/out-of-contract JSON-RPC method name returns `-32601` (method not found)
-- WebSocket remains transport-level unsupported (section 3) rather than a JSON-RPC method-level mapping

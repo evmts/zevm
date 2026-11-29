@@ -20,7 +20,7 @@ const SIMULATE_DEFAULT_GAS_CAP: u64 = 50_000_000;
 /// empty blocks synthesized to fill a `blockOverrides.number` gap.
 const MAX_SIMULATE_BLOCKS: usize = 256;
 /// Upper bound on live tracer allocations for one debug_traceCall request.
-const MAX_TRACE_BYTES: usize = 32 * 1024 * 1024;
+pub const MAX_TRACE_BYTES: usize = 32 * 1024 * 1024;
 const SIMULATE_BLOCK_TIME_INCREMENT: u64 = 12;
 
 threadlocal var last_execution_error_data_buf: [MAX_RPC_ERROR_DATA_HEX_BYTES]u8 = undefined;
@@ -330,7 +330,7 @@ pub fn handleDebugTraceCall(allocator: std.mem.Allocator, rt: *runtime.NodeRunti
     return std.json.parseFromSliceLeaky(std.json.Value, allocator, json, .{ .allocate = .alloc_always, .parse_numbers = false });
 }
 
-fn traceBudgetExceeded() error{SimulationRpcError} {
+pub fn traceBudgetExceeded() error{SimulationRpcError} {
     setSimulationRpcErrorStatic(-32000, "trace exceeds the 32 MiB memory budget; disable stack, memory, or return data capture");
     return error.SimulationRpcError;
 }
@@ -338,12 +338,12 @@ fn traceBudgetExceeded() error{SimulationRpcError} {
 /// Allocator that caps the tracer's live bytes. The tracer copies the stack,
 /// memory, and return data on every step, so an unbounded tracer lets one
 /// request allocate gigabytes.
-const TraceBudgetAllocator = struct {
+pub const TraceBudgetAllocator = struct {
     parent: std.mem.Allocator,
     remaining: usize,
     exhausted: bool = false,
 
-    fn allocator(self: *TraceBudgetAllocator) std.mem.Allocator {
+    pub fn allocator(self: *TraceBudgetAllocator) std.mem.Allocator {
         return .{ .ptr = self, .vtable = &.{
             .alloc = alloc,
             .resize = resize,

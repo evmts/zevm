@@ -134,11 +134,11 @@ In light mode, these supported trusted-mode method families are mode-gated and r
 
 Out-of-contract note:
 
-- subscriptions and debug tracing methods other than `debug_traceCall` are deferred/out of contract and return `-32601`, not `-32010`; trusted-only `debug_traceCall` and filter lifecycle methods return `-32010` in light mode
+- Tracing, filter lifecycle, and WebSocket subscriptions return `-32010` in light mode.
 
 Transport note:
 
-- ZEVM JSON-RPC is HTTP-only. WebSocket transport is unavailable and is not a `-32010` method error.
+- Light mode serves JSON-RPC over HTTP and WebSocket. Subscription methods called over HTTP return `-32601`.
 
 ## Example: `zevm_lightSyncStatus`
 

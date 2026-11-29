@@ -3,6 +3,7 @@ const jsonrpc = @import("jsonrpc");
 const primitives = @import("primitives");
 const dispatcher = @import("dispatcher.zig");
 const dispatch_wiring = @import("dispatch_wiring.zig");
+const debug_trace = @import("handlers/debug_trace.zig");
 const genesis_mod = @import("../genesis.zig");
 const light_proof = @import("../light_proof.zig");
 const mining = @import("../mining.zig");
@@ -164,7 +165,8 @@ fn collectContractMethodInventory(allocator: std.mem.Allocator, methods: *Contra
     const docs = try std.fs.cwd().readFileAlloc(allocator, "docs/specs/json-rpc-contract.md", 2 * 1024 * 1024);
 
     try collectMethodsFromSection(methods, docs, "## 8. Trusted-Mode Standard Methods", "## 12. Deferred Trusted Helpers");
-    try collectMethodsFromSection(methods, docs, "## 13. Light-Mode Methods", "## 14. Unsupported Public Surface");
+    try collectMethodsFromSection(methods, docs, "## 13. Light-Mode Methods", "## 14. WebSocket Subscriptions");
+    try collectMethodsFromSection(methods, docs, "## 14. WebSocket Subscriptions", "\nThe server sends");
 }
 
 fn collectSourceMethodInventory(allocator: std.mem.Allocator, methods: *ContractMethodInventory) !void {
@@ -173,6 +175,7 @@ fn collectSourceMethodInventory(allocator: std.mem.Allocator, methods: *Contract
 
     try collectQuotedMethodTokens(methods, dispatcher_source);
     try collectQuotedMethodTokens(methods, wiring_source);
+    inline for (std.meta.fields(debug_trace.Method)) |method| try methods.put(method.name, {});
 }
 
 fn collectUpstreamExecutionApiMethodInventory(allocator: std.mem.Allocator, methods: *ContractMethodInventory) !void {
@@ -322,6 +325,11 @@ fn expectContractMethodRouted(mode: enum { trusted, light }, method: []const u8)
     var response = try dispatchForTest(&rt, method, params);
     defer response.deinit(std.testing.allocator);
 
+    if (dispatcher.isSubscriptionMethod(method)) {
+        // The live WebSocket tests cover request routing on the required transport.
+        try std.testing.expectEqual(@as(i32, -32601), response.error_value.?.code);
+        return;
+    }
     if (response.error_value) |err| {
         if (err.code == jsonrpc.envelope.ErrorCode.METHOD_NOT_FOUND) {
             std.debug.print("documented JSON-RPC method fell through in {s} mode: {s}\n", .{ @tagName(mode), method });
@@ -331,6 +339,17 @@ fn expectContractMethodRouted(mode: enum { trusted, light }, method: []const u8)
 }
 
 fn contractProbeParams(allocator: std.mem.Allocator, method: []const u8) !?std.json.Value {
+    if (debug_trace.Method.parse(method)) |trace| {
+        const selector: std.json.Value = if (trace == .debug_traceBlockByNumber)
+            .{ .string = "latest" }
+        else
+            hash32Value();
+        return try arrayParams(allocator, &.{selector});
+    }
+    if (dispatcher.isSubscriptionMethod(method)) {
+        const param = if (std.mem.eql(u8, method, "eth_subscribe")) "newHeads" else "0x1";
+        return try arrayParams(allocator, &.{.{ .string = param }});
+    }
     if (methodIs(method, &.{
         "eth_chainId",
         "eth_blockNumber",
@@ -1007,8 +1026,7 @@ test "deferred RPC families return method not found in both modes before validat
         var rt = if (light) try initLightRuntime(null) else try runtime_mod.NodeRuntime.init(std.testing.allocator, null);
         defer rt.deinit();
         for ([_][]const u8{
-            "debug_traceTransaction",
-            "debug_traceBlockByHash",
+            "debug_traceUnknown",
             "eth_subscribe",
             "eth_unsubscribe",
         }) |method| {
@@ -2246,7 +2264,7 @@ test "light mode unknown prefixed methods return method not found" {
     }
 }
 
-test "deferred tracing and subscription methods return method not found in both modes" {
+test "historical tracing validates its tuple before the light-mode boundary" {
     var trusted = try runtime_mod.NodeRuntime.init(std.testing.allocator, null);
     defer trusted.deinit();
     var light = try initLightRuntime(null);
@@ -2256,11 +2274,16 @@ test "deferred tracing and subscription methods return method not found in both 
         "debug_traceTransaction",
         "debug_traceBlockByNumber",
         "debug_traceBlockByHash",
-        "eth_subscribe",
-        "eth_unsubscribe",
     }) |method| {
-        try expectErrorCode(&trusted, method, null, jsonrpc.envelope.ErrorCode.METHOD_NOT_FOUND);
-        try expectErrorCode(&light, method, null, jsonrpc.envelope.ErrorCode.METHOD_NOT_FOUND);
+        try expectErrorCode(&trusted, method, null, -32602);
+        try expectErrorCode(&light, method, null, -32602);
+        var params = std.json.Array.init(std.testing.allocator);
+        defer params.deinit();
+        try params.append(.{ .string = if (std.mem.eql(u8, method, "debug_traceBlockByNumber"))
+            "latest"
+        else
+            "0x" ++ "00" ** 32 });
+        try expectErrorCode(&light, method, .{ .array = params }, -32010);
     }
 }
 

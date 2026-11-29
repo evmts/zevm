@@ -15,6 +15,7 @@ const log_index_mod = @import("../log_index.zig");
 
 const block_query_handlers = @import("handlers/block_query_handlers.zig");
 const debug_raw_handlers = @import("handlers/debug_raw.zig");
+const debug_trace = @import("handlers/debug_trace.zig");
 const eth_read = @import("handlers/eth_read.zig");
 const eth_config = @import("handlers/eth_config.zig");
 const host_adapter = @import("../host_adapter.zig");
@@ -56,6 +57,7 @@ pub fn install(registry: *dispatcher_mod.HandlerRegistry, rt: *runtime_mod.NodeR
     registry.context = rt;
     registry.on_method_with_context = dispatchMethod;
     registry.mode_name = runtimeModeName;
+    registry.subscriptions = &rt.rpc_subscriptions;
 }
 
 fn runtimeModeName(context: ?*anyopaque) []const u8 {
@@ -587,6 +589,9 @@ fn dispatchLocked(allocator: std.mem.Allocator, rt: *runtime_mod.NodeRuntime, me
             try parseGetLogsParams(params),
         );
     }
+    if (debug_trace.Method.parse(method_name)) |method| {
+        return debug_trace.handle(allocator, rt, method, params);
+    }
     if (std.mem.eql(u8, method_name, "debug_traceCall")) {
         return simulation.handleDebugTraceCall(allocator, rt, params);
     }
@@ -995,7 +1000,7 @@ fn isKnownEngineMethod(method_name: []const u8) bool {
 }
 
 fn isKnownDebugMethod(method_name: []const u8) bool {
-    if (std.mem.eql(u8, method_name, "debug_traceCall")) return true;
+    if (std.mem.eql(u8, method_name, "debug_traceCall") or debug_trace.Method.parse(method_name) != null) return true;
     _ = jsonrpc.debug.DebugMethod.fromMethodName(method_name) catch return false;
     return true;
 }
@@ -1318,6 +1323,7 @@ fn validateEngineMethodParams(method_name: []const u8, params: ?std.json.Value) 
 }
 
 fn validateDebugMethodParams(method_name: []const u8, params: ?std.json.Value) !void {
+    if (debug_trace.Method.parse(method_name)) |method| return debug_trace.validate(method, params);
     if (std.mem.eql(u8, method_name, "debug_traceCall")) {
         const items = try paramsArrayItems(params);
         if (items.len < 2 or items.len > 3 or items[0] != .object) return error.InvalidParams;
@@ -4086,7 +4092,7 @@ fn blockValueFromReceipts(
     return total;
 }
 
-fn cloneOwnedJsonValue(allocator: std.mem.Allocator, value: std.json.Value) std.mem.Allocator.Error!std.json.Value {
+pub fn cloneOwnedJsonValue(allocator: std.mem.Allocator, value: std.json.Value) std.mem.Allocator.Error!std.json.Value {
     return switch (value) {
         .null => .null,
         .bool => |b| .{ .bool = b },
@@ -4129,7 +4135,7 @@ fn cloneOwnedJsonValue(allocator: std.mem.Allocator, value: std.json.Value) std.
     };
 }
 
-fn deinitOwnedJsonValue(allocator: std.mem.Allocator, value: std.json.Value) void {
+pub fn deinitOwnedJsonValue(allocator: std.mem.Allocator, value: std.json.Value) void {
     switch (value) {
         .null, .bool, .integer, .float => {},
         .number_string, .string => |s| allocator.free(s),
@@ -4896,6 +4902,7 @@ fn parseSingleHexDataBytesArg(allocator: std.mem.Allocator, params: ?std.json.Va
 }
 
 fn clearLocalState(rt: *runtime_mod.NodeRuntime) void {
+    rt.historical_prestate_dirty = true;
     rt.state.journaled_state.account_cache.clear();
     rt.state.journaled_state.storage_cache.clear();
     rt.state.journaled_state.contract_cache.clear();

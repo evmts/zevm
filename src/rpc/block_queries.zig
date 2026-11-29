@@ -450,27 +450,31 @@ pub fn getLogs(
 
     const responses = try allocator.alloc(LogResponse, indexed_logs.len);
     for (indexed_logs, 0..) |entry, i| {
-        responses[i] = .{
-            .address = entry.log.address,
-            .topics = entry.log.topics,
-            .data = entry.log.data,
-            .blockNumber = entry.log.block_number,
-            .blockHash = entry.block_hash,
-            .transactionHash = if (entry.log.transaction_hash) |h| h else null,
-            .transactionIndex = entry.log.transaction_index,
-            .logIndex = entry.log.log_index,
-            .removed = entry.log.removed,
-        };
+        responses[i] = logResponse(entry);
     }
 
     return responses;
+}
+
+pub fn logResponse(entry: log_index_mod.IndexedLog) LogResponse {
+    return .{
+        .address = entry.log.address,
+        .topics = entry.log.topics,
+        .data = entry.log.data,
+        .blockNumber = entry.log.block_number,
+        .blockHash = entry.block_hash,
+        .transactionHash = entry.log.transaction_hash,
+        .transactionIndex = entry.log.transaction_index,
+        .logIndex = entry.log.log_index,
+        .removed = entry.log.removed,
+    };
 }
 
 // ============================================================================
 // Internal Helpers
 // ============================================================================
 
-fn blockToResponse(
+pub fn blockToResponse(
     allocator: std.mem.Allocator,
     block: primitives.Block.Block,
     full_txs: bool,

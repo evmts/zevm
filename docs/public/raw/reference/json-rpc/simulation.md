@@ -178,7 +178,7 @@ Response:
 
 ## `debug_traceCall`
 
-Trusted mode traces one call with Guillotine Mini's tracer on the same checkpoint-and-revert path. Light mode returns `-32010`.
+Trusted mode traces one call with Guillotine Mini's tracer on the same checkpoint-and-revert path. Light mode returns `-32010`. See [Geth’s tracer reference](https://geth.ethereum.org/docs/developers/evm-tracing/built-in-tracers).
 
 | Method | Exact params | Exact result | Errors |
 | --- | --- | --- | --- |
@@ -195,3 +195,16 @@ Trusted mode traces one call with Guillotine Mini's tracer on the same checkpoin
 - [Transactions And Mining](./transactions-and-mining)
 - [ZEVM Controls](./dev-controls)
 - [Unsupported And Deferred](./unsupported-and-deferred)
+
+
+## Historical tracing
+
+| Method | Params | Result |
+| --- | --- | --- |
+| `debug_traceTransaction` | `[transactionHash, options?]` | Trace for a mined transaction |
+| `debug_traceBlockByNumber` | `[blockTagOrNumber, options?]` | Array of `{txHash, result}` in block order |
+| `debug_traceBlockByHash` | `[blockHash, options?]` | Array of `{txHash, result}` in block order |
+
+The default struct logger accepts `disableStack`, `disableStorage`, `disableMemory`, `enableMemory`, and `enableReturnData`. Pass `{"tracer":"callTracer","tracerConfig":{"withLog":true}}` for a nested call tree with logs. Set `onlyTopCall` in `tracerConfig` to omit nested frames.
+
+Historical requests replay earlier transactions in the selected block on an isolated state. Unavailable blocks, transactions, or historical state return `-32000`. Malformed options return `-32602`. Light mode returns `-32010`. See [Geth’s tracer reference](https://geth.ethereum.org/docs/developers/evm-tracing/built-in-tracers).
