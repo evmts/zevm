@@ -24,6 +24,9 @@ concurrency:
 
 env:
   ZIG_VERSION: "0.15.2"
+  # Official fixture revisions. .gitmodules names these paths, but the tree has no gitlinks.
+  EXECUTION_APIS_REVISION: e263bc914fcd417d53ba71566ad03a8c49edd043
+  ETHEREUM_TESTS_REVISION: c67e485ff8b5be9abc8ad15345ec21aa22e290d9
 
 jobs:
   fast:
@@ -36,9 +39,21 @@ jobs:
         with:
           path: zevm
 
-      - name: Checkout execution-apis and ethereum-tests fixtures
-        working-directory: zevm
-        run: git submodule update --init --depth 1 -- lib/execution-apis lib/ethereum-tests
+      - name: Checkout pinned execution-apis fixtures
+        uses: actions/checkout@v7
+        with:
+          repository: ethereum/execution-apis
+          ref: ${{ env.EXECUTION_APIS_REVISION }}
+          path: zevm/lib/execution-apis
+          persist-credentials: false
+
+      - name: Checkout pinned ethereum-tests fixtures
+        uses: actions/checkout@v7
+        with:
+          repository: ethereum/tests
+          ref: ${{ env.ETHEREUM_TESTS_REVISION }}
+          path: zevm/lib/ethereum-tests
+          persist-credentials: false
 
       - name: Checkout pinned native dependencies
         working-directory: zevm
@@ -166,7 +181,7 @@ jobs:
           node tools/wiki_sync.mjs --check
           node .smithers/playground/csp.mjs --check
           node npm/zevm/scripts/verify-release.cjs
-          node --test tools/audit_report.test.mjs tools/wiki_sync.test.mjs tools/sandbox_auth.test.mjs tools/generate_llms_txt.test.mjs
+          node --test tools/audit_report.test.mjs tools/wiki_sync.test.mjs tools/sandbox_auth.test.mjs tools/generate_llms_txt.test.mjs tools/ci_fixture_checkout.test.mjs
 
       - name: Qualification map structural check
         working-directory: zevm
@@ -208,9 +223,13 @@ jobs:
           path: zevm
           persist-credentials: false
 
-      - name: Checkout execution-apis test fixtures
-        working-directory: zevm
-        run: git submodule update --init --depth 1 -- lib/execution-apis
+      - name: Checkout pinned execution-apis fixtures
+        uses: actions/checkout@v7
+        with:
+          repository: ethereum/execution-apis
+          ref: ${{ env.EXECUTION_APIS_REVISION }}
+          path: zevm/lib/execution-apis
+          persist-credentials: false
 
       - name: Checkout pinned native dependencies
         working-directory: zevm
@@ -273,9 +292,13 @@ jobs:
           path: zevm
           persist-credentials: false
 
-      - name: Checkout execution-apis test fixtures
-        working-directory: zevm
-        run: git submodule update --init --depth 1 -- lib/execution-apis
+      - name: Checkout pinned execution-apis fixtures
+        uses: actions/checkout@v7
+        with:
+          repository: ethereum/execution-apis
+          ref: ${{ env.EXECUTION_APIS_REVISION }}
+          path: zevm/lib/execution-apis
+          persist-credentials: false
 
       - name: Checkout pinned native dependencies
         working-directory: zevm
@@ -337,9 +360,13 @@ jobs:
         with:
           path: zevm
 
-      - name: Checkout execution-apis test fixtures
-        working-directory: zevm
-        run: git submodule update --init --depth 1 -- lib/execution-apis
+      - name: Checkout pinned execution-apis fixtures
+        uses: actions/checkout@v7
+        with:
+          repository: ethereum/execution-apis
+          ref: ${{ env.EXECUTION_APIS_REVISION }}
+          path: zevm/lib/execution-apis
+          persist-credentials: false
 
       - name: Checkout pinned native dependencies
         working-directory: zevm
