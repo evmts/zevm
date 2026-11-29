@@ -47,7 +47,13 @@ pub fn build(b: *std.Build) void {
         true
     else
         std.debug.panic("unsupported -Devm-backend={s} (expected 'guillotine-mini' or 'guillotine')", .{evm_backend_opt});
-    const enable_guillotine = (b.option(bool, "enable-guillotine", "Compile the optional ../guillotine EVM backend") orelse false) or default_use_guillotine;
+    const enable_guillotine = (b.option(bool, "enable-guillotine", "Compile the optional Guillotine EVM backend") orelse false) or default_use_guillotine;
+    const guillotine_path_opt = b.option(
+        []const u8,
+        "guillotine-path",
+        "Guillotine source root (contains src/); defaults to the native-dependencies.json pin under .zig-cache/native",
+    );
+    const guillotine_root: ?std.Build.LazyPath = if (enable_guillotine) resolveGuillotineRoot(b, guillotine_path_opt) else null;
     const fuzz_filter = b.option([]const u8, "fuzz-filter", "Filter tests in the fuzz and fuzz-c-abi steps");
     const fuzz_filters: []const []const u8 = if (fuzz_filter) |filter| &.{filter} else &.{};
 
@@ -160,7 +166,7 @@ pub fn build(b: *std.Build) void {
     const npm_platform_step = b.step("npm-platform-artifacts", "Build the selected target's release Node-API addon under zig-out/npm/prebuilds");
     const wasm_target = b.resolveTargetQuery(.{ .cpu_arch = .wasm32, .os_tag = .wasi });
     const wasm_deps = voltaireDependency(b, wasm_target, .ReleaseSmall);
-    const wasm_modules = createModuleSet(b, wasm_target, .ReleaseSmall, "zevm_browser", wasm_deps, configureRustCrypto(b, wasm_target, "wasm32-unknown-unknown", .ReleaseSmall, wasm_deps, true), false, false);
+    const wasm_modules = createModuleSet(b, wasm_target, .ReleaseSmall, "zevm_browser", wasm_deps, configureRustCrypto(b, wasm_target, "wasm32-unknown-unknown", .ReleaseSmall, wasm_deps, true), false, null);
     const wasm_root = createCBindingsModule(b, wasm_target, .ReleaseSmall, wasm_modules);
     wasm_root.root_source_file = b.path("src/browser.zig");
     wasm_root.strip = true;
@@ -201,7 +207,7 @@ pub fn build(b: *std.Build) void {
 
     const voltaire = voltaireDependency(b, target, optimize);
     const rust_crypto = configureRustCrypto(b, target, rust_target, optimize, voltaire, skip_rust_build);
-    const modules = createModuleSet(b, target, optimize, "zevm", voltaire, rust_crypto, default_use_guillotine, enable_guillotine);
+    const modules = createModuleSet(b, target, optimize, "zevm", voltaire, rust_crypto, default_use_guillotine, guillotine_root);
     const mod = modules.zevm_mod;
 
     const exe = addZevmCli(b, target, optimize, modules, want_lto);
@@ -687,7 +693,7 @@ pub fn build(b: *std.Build) void {
             rust_crypto
         else
             configureRustCrypto(b, target, rust_target, release_optimize, release_voltaire, skip_rust_build);
-        const release_modules = createModuleSet(b, target, release_optimize, "zevm_release", release_voltaire, release_rust_crypto, default_use_guillotine, enable_guillotine);
+        const release_modules = createModuleSet(b, target, release_optimize, "zevm_release", release_voltaire, release_rust_crypto, default_use_guillotine, guillotine_root);
         if (release_name) |name| {
             const release_exe = addZevmCli(b, target, release_optimize, release_modules, release_want_lto);
             release_exe.root_module.strip = true;
@@ -792,6 +798,27 @@ pub fn build(b: *std.Build) void {
         suite_step.dependOn(&run_bench.step);
         bench_all_step.dependOn(&run_bench.step);
     }
+
+    if (guillotine_root != null) requireLlvmForGuillotine(b);
+}
+
+/// Guillotine dispatches opcodes with `.always_tail` calls. Zig 0.15's
+/// self-hosted x86_64 backend (the Debug default on x86_64 Linux) rejects them
+/// with "unable to perform tail call", so every compile step reachable from a
+/// top-level step uses LLVM when the Guillotine backend is compiled in.
+fn requireLlvmForGuillotine(b: *std.Build) void {
+    var visited = std.AutoHashMap(*std.Build.Step, void).init(b.allocator);
+    var pending = std.ArrayList(*std.Build.Step){};
+    var top_level = b.top_level_steps.iterator();
+    while (top_level.next()) |entry| pending.append(b.allocator, &entry.value_ptr.*.step) catch @panic("OOM");
+    while (pending.pop()) |step| {
+        const seen = visited.getOrPut(step) catch @panic("OOM");
+        if (seen.found_existing) continue;
+        if (step.cast(std.Build.Step.Compile)) |compile| {
+            if (compile.use_llvm == null) compile.use_llvm = true;
+        }
+        pending.appendSlice(b.allocator, step.dependencies.items) catch @panic("OOM");
+    }
 }
 
 const GuillotineModules = struct {
@@ -799,8 +826,53 @@ const GuillotineModules = struct {
     guillotine_precompiles_mod: *std.Build.Module,
 };
 
+/// Reads the pinned 40-hex Guillotine revision from `native-dependencies.json`.
+fn pinnedGuillotineRevision(b: *std.Build) []const u8 {
+    const pins_path = b.pathFromRoot("native-dependencies.json");
+    const pins = std.fs.cwd().readFileAlloc(b.allocator, pins_path, 64 * 1024) catch |err|
+        std.debug.panic("cannot read native-dependencies.json: {s}", .{@errorName(err)});
+    const parsed = std.json.parseFromSliceLeaky(std.json.Value, b.allocator, pins, .{}) catch |err|
+        std.debug.panic("native-dependencies.json is not valid JSON: {s}", .{@errorName(err)});
+    const revision = switch (parsed) {
+        .object => |root| switch (root.get("guillotine") orelse .null) {
+            .object => |entry| switch (entry.get("revision") orelse .null) {
+                .string => |text| text,
+                else => "",
+            },
+            else => "",
+        },
+        else => "",
+    };
+    if (revision.len != 40) std.debug.panic("native-dependencies.json: guillotine.revision must be a 40-hex commit", .{});
+    for (revision) |char| {
+        if (!std.ascii.isHex(char)) std.debug.panic("native-dependencies.json: guillotine.revision is not hex", .{});
+    }
+    return revision;
+}
+
+/// Resolves the Guillotine source root. `-Dguillotine-path` wins; otherwise
+/// the build consumes the export of the pinned revision that
+/// `tools/checkout-native.sh` writes to `.zig-cache/native/guillotine-<revision>`.
+/// The build never reads an unpinned sibling `../guillotine` checkout.
+fn resolveGuillotineRoot(b: *std.Build, override: ?[]const u8) std.Build.LazyPath {
+    const root: std.Build.LazyPath = if (override) |path|
+        (if (std.fs.path.isAbsolute(path)) .{ .cwd_relative = path } else b.path(path))
+    else
+        b.path(b.fmt(".zig-cache/native/guillotine-{s}", .{pinnedGuillotineRevision(b)}));
+    const probe = root.path(b, "src/evm.zig").getPath(b);
+    std.fs.cwd().access(probe, .{}) catch {
+        std.debug.panic(
+            "Guillotine sources not found at {s}; run `bash tools/checkout-native.sh --with-guillotine` " ++
+                "or pass -Dguillotine-path=<checkout at the native-dependencies.json pin>",
+            .{root.getPath(b)},
+        );
+    };
+    return root;
+}
+
 fn createGuillotineModule(
     b: *std.Build,
+    guillotine_root: std.Build.LazyPath,
     target: std.Build.ResolvedTarget,
     optimize: std.builtin.OptimizeMode,
     zevm_module_name: []const u8,
@@ -809,6 +881,7 @@ fn createGuillotineModule(
     precompiles_mod: *std.Build.Module,
     guillotine_mini_mod: *std.Build.Module,
 ) GuillotineModules {
+    const guillotine_src = guillotine_root.path(b, "src");
     const g_build_options = b.addOptions();
     g_build_options.addOption(bool, "enable_tracing", false);
     g_build_options.addOption(bool, "disable_tailcall_dispatch", false);
@@ -848,21 +921,20 @@ fn createGuillotineModule(
     });
 
     const g_limits_mod = b.createModule(.{
-        .root_source_file = b.path("../guillotine/src/limits.zig"),
+        .root_source_file = guillotine_src.path(b, "limits.zig"),
         .target = target,
         .optimize = optimize,
     });
 
-    // Stage ../guillotine/src into a build-cache WriteFiles overlay so we can
+    // Stage the pinned Guillotine `src/` into a build-cache WriteFiles overlay so we can
     // enable `config.DatabaseType` in `evm.zig`, gate the hardcoded EIP-4788 /
     // EIP-2935 intercepts on `config.enable_beacon_roots` /
     // `config.enable_historical_block_hashes`, allow zero-gas `inner_call` in
     // Debug/ReleaseSafe, and honor ZEVM's precompile override & EIP-7702 rules
-    // without modifying the sibling `../guillotine` checkout on disk.
-    const guillotine_src = b.path("../guillotine/src");
+    // without modifying the pinned Guillotine sources on disk.
     const evm_src_path = guillotine_src.path(b, "evm.zig");
     const evm_source = std.fs.cwd().readFileAlloc(b.allocator, evm_src_path.getPath(b), 2 * 1024 * 1024) catch |err|
-        std.debug.panic("cannot read ../guillotine/src/evm.zig: {s}", .{@errorName(err)});
+        std.debug.panic("cannot read guillotine src/evm.zig: {s}", .{@errorName(err)});
 
     var patched_evm = evm_source;
     const replacements = [_]struct { old: []const u8, new: []const u8 }{
@@ -914,7 +986,7 @@ fn createGuillotineModule(
     // instead of casting `self.database` to the concrete `*Database`.
     const frame_src_path = guillotine_src.path(b, "frame/frame.zig");
     const frame_source = std.fs.cwd().readFileAlloc(b.allocator, frame_src_path.getPath(b), 2 * 1024 * 1024) catch |err|
-        std.debug.panic("cannot read ../guillotine/src/frame/frame.zig: {s}", .{@errorName(err)});
+        std.debug.panic("cannot read guillotine src/frame/frame.zig: {s}", .{@errorName(err)});
     const frame_old =
         \\        pub inline fn getDatabase(self: *const Self) *Database {
         \\            return @as(*Database, @ptrCast(@alignCast(self.database)));
@@ -935,7 +1007,7 @@ fn createGuillotineModule(
     // initcode limit in Shanghai).
     const eips_src_path = guillotine_src.path(b, "eips_and_hardforks/eips.zig");
     const eips_source = std.fs.cwd().readFileAlloc(b.allocator, eips_src_path.getPath(b), 2 * 1024 * 1024) catch |err|
-        std.debug.panic("cannot read ../guillotine/src/eips_and_hardforks/eips.zig: {s}", .{@errorName(err)});
+        std.debug.panic("cannot read guillotine src/eips_and_hardforks/eips.zig: {s}", .{@errorName(err)});
     const eips_old =
         \\    pub fn size_limit(self: Self) u64 {
         \\        if (self.is_eip_active(3860)) return limits.max_initcode_size;
@@ -990,8 +1062,9 @@ fn createModuleSet(
     voltaire: *std.Build.Dependency,
     rust_crypto: RustCrypto,
     default_use_guillotine: bool,
-    enable_guillotine: bool,
+    guillotine_root: ?std.Build.LazyPath,
 ) ModuleSet {
+    const enable_guillotine = guillotine_root != null;
     const primitives_mod = voltaire.module("primitives");
     const state_manager_mod = voltaire.module("state-manager");
     const blockchain_mod = voltaire.module("blockchain");
@@ -1030,9 +1103,10 @@ fn createModuleSet(
         },
     });
 
-    const g_mods: ?GuillotineModules = if (enable_guillotine)
+    const g_mods: ?GuillotineModules = if (guillotine_root) |g_root|
         createGuillotineModule(
             b,
+            g_root,
             target,
             optimize,
             zevm_module_name,

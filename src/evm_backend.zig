@@ -357,6 +357,10 @@ fn executeGuillotineMini(
     });
 }
 
+test {
+    _ = @import("evm_backend_test.zig");
+}
+
 test "default backend matches build option" {
     const expected: BackendKind = if (zevm_build_options.default_use_guillotine) .guillotine else .guillotine_mini;
     try std.testing.expectEqual(expected, std.meta.activeTag(default_backend));
@@ -432,79 +436,4 @@ test "ExecutionResult.initOwned frees partial copies on allocation failure" {
             result.deinit(allocator);
         }
     }.run, .{@as([]const guillotine_mini.Log, &logs)});
-}
-
-test "ReusableEvm.init pins its bound allocator across transient per-call arenas" {
-    const state_manager = @import("state-manager");
-    const host_adapter = @import("host_adapter.zig");
-
-    var sm = try state_manager.StateManager.init(std.testing.allocator, null);
-    defer sm.deinit();
-    var adapter = host_adapter.HostAdapter{ .state = &sm };
-
-    const caller = primitives.Address.fromU256(0x1001);
-    const target = primitives.Address.fromU256(0x1002);
-    // PUSH1 0x42 PUSH1 0x00 MSTORE8 PUSH1 0x01 PUSH1 0x00 RETURN
-    const bytecode = [_]u8{ 0x60, 0x42, 0x60, 0x00, 0x53, 0x60, 0x01, 0x60, 0x00, 0xf3 };
-    try sm.setCode(target, &bytecode);
-
-    var reusable = ReusableEvm.init(std.testing.allocator);
-    defer reusable.deinit();
-
-    const block_ctx = guillotine_mini.BlockContext{
-        .chain_id = 1,
-        .block_number = 1,
-        .block_timestamp = 1000,
-        .block_difficulty = 0,
-        .block_prevrandao = 0,
-        .block_coinbase = primitives.Address.fromU256(3),
-        .block_gas_limit = 30_000_000,
-        .block_base_fee = 0,
-        .blob_base_fee = 0,
-    };
-
-    // First call uses a transient arena that is destroyed before the second call.
-    {
-        var transient = std.heap.ArenaAllocator.init(std.testing.allocator);
-        defer transient.deinit();
-
-        var res1 = try default_backend.execute(transient.allocator(), .{
-            .host = adapter.hostInterface(),
-            .hardfork = .CANCUN,
-            .block_context = block_ctx,
-            .caller = caller,
-            .to = target,
-            .value = 0,
-            .input = &.{},
-            .gas = 100_000,
-            .gas_price = 0,
-            .code = &bytecode,
-            .reusable_evm = &reusable,
-            .borrow_reusable_result = true,
-        });
-        defer res1.deinit(transient.allocator());
-        try std.testing.expect(res1.success);
-        try std.testing.expect(!res1.owned);
-        try std.testing.expectEqualSlices(u8, &[_]u8{0x42}, res1.output);
-    }
-
-    // Second call runs cleanly after the first call's arena is gone.
-    var res2 = try default_backend.execute(std.testing.allocator, .{
-        .host = adapter.hostInterface(),
-        .hardfork = .CANCUN,
-        .block_context = block_ctx,
-        .caller = caller,
-        .to = target,
-        .value = 0,
-        .input = &.{},
-        .gas = 100_000,
-        .gas_price = 0,
-        .code = &bytecode,
-        .reusable_evm = &reusable,
-        .capture_output = false,
-        .borrow_reusable_result = true,
-    });
-    defer res2.deinit(std.testing.allocator);
-    try std.testing.expect(res2.success);
-    try std.testing.expectEqual(@as(usize, 0), res2.output.len);
 }

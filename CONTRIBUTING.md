@@ -23,6 +23,8 @@ zig build
 
 `build.zig.zon` resolves `../voltaire` and `../guillotine-mini` by path, so native builds compile those sibling checkouts directly. `tools/checkout-native.sh` clones a missing sibling at the commit pinned in `native-dependencies.json`; it never resets an existing checkout and fails when one is at a different commit. To change a native dependency, fix it in the sibling, push it upstream, and bump `native-dependencies.json` to the pushed revision.
 
+The full Guillotine interpreter is an optional second EVM backend. `native-dependencies.json` pins it to a commit, and `bash tools/checkout-native.sh --with-guillotine` exports that commit's `src/` tree to `.zig-cache/native/guillotine-<revision>` (it reads a local `../guillotine` object store with `git archive` and never checks it out or modifies it). Build and test it with `zig build -Devm-backend=guillotine` and `zig build test -Devm-backend=guillotine`; pass `-Dguillotine-path=<dir>` to build against another checkout that is at the pinned commit. The pinned commit is the newest Guillotine revision that builds with Zig `0.15.2`.
+
 ## Local Gates
 
 ```bash

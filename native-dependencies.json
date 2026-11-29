@@ -6,5 +6,9 @@
   "guillotine-mini": {
     "repository": "evmts/guillotine-mini",
     "revision": "046265e7791ac2c3be47d6fa84dd44c418443b9d"
+  },
+  "guillotine": {
+    "repository": "evmts/guillotine",
+    "revision": "9d575f000333697ee98cb15f63409fda0d36dc4d"
   }
 }

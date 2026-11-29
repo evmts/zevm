@@ -21,6 +21,7 @@ const guillotine = @import("guillotine");
 const guillotine_precompiles = @import("guillotine_precompiles");
 const evm_backend = @import("evm_backend.zig");
 const host_adapter = @import("host_adapter.zig");
+const log = @import("log.zig");
 
 const Account = guillotine.Account;
 const Hardfork = primitives.Hardfork;
@@ -608,6 +609,13 @@ fn EvmTypeFor(comptime fork: CanonicalFork) type {
     });
 }
 
+/// Reports whether Guillotine can run `request` itself. A request that carries
+/// an inspector needs per-opcode and per-frame events that only guillotine-mini
+/// produces; `ReusableEvm.execute` routes it there.
+pub fn handles(request: evm_backend.ExecutionRequest) bool {
+    return request.inspector == null;
+}
+
 /// Persistent per-hardfork Guillotine EVM cache.
 ///
 /// Reuses dispatch schedules & jump tables (`analysis_cache`), per-depth stack
@@ -664,6 +672,11 @@ pub const ReusableEvm = struct {
         result_allocator: std.mem.Allocator,
         request: evm_backend.ExecutionRequest,
     ) evm_backend.ExecuteError!evm_backend.ExecutionResult {
+        // Guillotine emits no `guillotine_mini.Inspector` events. Tracing,
+        // access-list generation, and light-client witness collection observe
+        // execution only through the inspector, so those requests run on
+        // guillotine-mini, which shares the host and returns the same result.
+        if (!handles(request)) return evm_backend.Backend.execute(.guillotine_mini, result_allocator, request);
         const canonical = CanonicalFork.fromHardfork(request.hardfork);
         return switch (canonical) {
             inline else => |fork| self.executeFork(fork, result_allocator, request),
@@ -936,7 +949,11 @@ fn resetEvmTxState(comptime EvmT: type, evm: *EvmT) void {
     evm.tx_max_depth = 0;
     evm.current_snapshot_id = 0;
     evm.tx_sender_nonce_incremented = false;
-    evm.call_arena.resetRetainCapacity() catch {};
+    // A failed reset costs only retained capacity: the arena stays valid and
+    // the next transaction allocates what it needs.
+    evm.call_arena.resetRetainCapacity() catch |err| {
+        log.warn(.evm, "guillotine_call_arena_reset_failed error={s}", .{@errorName(err)});
+    };
 }
 
 // Thread-local reusable EVM for non-test builds so stateless `Backend.guillotine`
