@@ -11,6 +11,7 @@ const host_adapter = @import("host_adapter.zig");
 const system_contracts = @import("system_contracts.zig");
 const evm_backend = @import("evm_backend.zig");
 const incremental_trie = @import("incremental_trie.zig");
+const account_trie_cache = @import("account_trie_cache.zig");
 const telemetry = @import("telemetry.zig");
 
 const INITIAL_BASE_FEE_PER_GAS: u256 = 1_000_000_000;
@@ -286,6 +287,8 @@ pub const BuildBlockOptions = struct {
     reusable_evm: ?*evm_backend.ReusableEvm = null,
     /// Optional caller-owned incremental storage trie cache attached to `sm`'s storage observer.
     storage_trie_cache: ?*StorageTrieCache = null,
+    /// Optional caller-owned incremental account trie kept across blocks.
+    account_trie_cache: ?*account_trie_cache.AccountTrieCache = null,
 
     /// The deposit contract this build reads EIP-6110 logs from.
     pub fn effectiveDepositContractAddress(self: BuildBlockOptions) primitives.Address {
@@ -600,7 +603,10 @@ pub fn buildBlockWithOptions(
                     try pruneEmptyAccounts(allocator, sm, accounts, &touched_accounts);
                 }
                 receipt.status = null;
-                receipt.root = try computeStateRootForForkWithCache(allocator, sm, effective_fork, options.storage_trie_cache);
+                receipt.root = try computeStateRootWithCaches(allocator, sm, .{
+                    .storage_trie_cache = options.storage_trie_cache,
+                    .account_trie_cache = options.account_trie_cache,
+                });
             }
             total_gas_used = next_gas_used;
             total_blob_gas_used = next_blob_gas_used;
@@ -678,7 +684,10 @@ pub fn buildBlockWithOptions(
     if (prague_rules) execution_requests = try encodeExecutionRequests(allocator, effective_requests);
 
     const t_state_root = if (prof != null) telemetry.nowNs() else 0;
-    const state_root = try computeStateRootForForkWithCache(allocator, sm, effective_fork, options.storage_trie_cache);
+    const state_root = try computeStateRootWithCaches(allocator, sm, .{
+        .storage_trie_cache = options.storage_trie_cache,
+        .account_trie_cache = options.account_trie_cache,
+    });
     if (prof) |p| {
         const sr_total = telemetry.elapsedNs(t_state_root);
         p.state_root_ns +|= sr_total -| p.storage_roots_ns;
@@ -1226,16 +1235,29 @@ pub fn computeStateRootForFork(
     sm: *state_manager.StateManager,
     fork: Hardfork,
 ) ![32]u8 {
-    return computeStateRootForForkWithCache(allocator, sm, fork, null);
+    _ = fork;
+    return computeStateRootWithCaches(allocator, sm, .{});
 }
 
-fn computeStateRootForForkWithCache(
+/// Caller-owned caches that make `computeStateRootWithCaches` incremental.
+/// `storage_trie_cache` must be the observer attached to `sm`'s storage cache;
+/// `account_trie_cache` diffs against `sm` on every call and needs no hook.
+pub const StateRootCaches = struct {
+    storage_trie_cache: ?*StorageTrieCache = null,
+    account_trie_cache: ?*account_trie_cache.AccountTrieCache = null,
+};
+
+/// Yellow Paper state root of `sm`. The result is identical with or without
+/// caches; caches only change the cost.
+pub fn computeStateRootWithCaches(
     allocator: std.mem.Allocator,
     sm: *state_manager.StateManager,
-    fork: Hardfork,
-    storage_trie_cache: ?*StorageTrieCache,
+    caches: StateRootCaches,
 ) ![32]u8 {
-    _ = fork;
+    if (caches.account_trie_cache) |cache| {
+        return computeStateRootIncremental(allocator, sm, cache, caches.storage_trie_cache);
+    }
+    const storage_trie_cache = caches.storage_trie_cache;
 
     const code_count = sm.journaled_state.contract_cache.cache.count();
     const storage_count = sm.journaled_state.storage_cache.cache.count();
@@ -1313,6 +1335,61 @@ fn computeStateRootForForkWithCache(
     }
 
     return try primitives.TrieHash.secure_trie_root(arena_alloc, keys[0..idx], values[0..idx]);
+}
+
+/// Sync every account leaf of `sm` into `cache` and return the root. Visits
+/// the same address set as the full rebuild: cached accounts, then code-only
+/// and storage-only addresses (as empty accounts).
+fn computeStateRootIncremental(
+    allocator: std.mem.Allocator,
+    sm: *state_manager.StateManager,
+    cache: *account_trie_cache.AccountTrieCache,
+    storage_trie_cache: ?*StorageTrieCache,
+) ![32]u8 {
+    const journal = &sm.journaled_state;
+    cache.beginRound();
+    errdefer cache.invalidate();
+
+    var account_it = sm.accountIterator();
+    while (account_it.next()) |entry| {
+        try syncAccountLeaf(allocator, sm, cache, entry.key_ptr.*, entry.value_ptr.*, storage_trie_cache);
+    }
+    var code_it = journal.contract_cache.cache.keyIterator();
+    while (code_it.next()) |address| {
+        if (journal.account_cache.has(address.*)) continue;
+        try syncAccountLeaf(allocator, sm, cache, address.*, state_manager.AccountState.init(), storage_trie_cache);
+    }
+    var storage_it = journal.storage_cache.cache.keyIterator();
+    while (storage_it.next()) |address| {
+        if (journal.account_cache.has(address.*) or journal.contract_cache.has(address.*)) continue;
+        try syncAccountLeaf(allocator, sm, cache, address.*, state_manager.AccountState.init(), storage_trie_cache);
+    }
+    const root = try cache.finishRound();
+    if (telemetry.currentBlockProfile()) |p| {
+        p.account_trie_incremental_updates +|= cache.last_round_updates + cache.last_round_removals;
+    }
+    return root;
+}
+
+fn syncAccountLeaf(
+    allocator: std.mem.Allocator,
+    sm: *state_manager.StateManager,
+    cache: *account_trie_cache.AccountTrieCache,
+    address: primitives.Address,
+    account: state_manager.AccountState,
+    storage_trie_cache: ?*StorageTrieCache,
+) !void {
+    const storage_root = try computeAccountStorageRootWithCache(
+        allocator,
+        sm,
+        address,
+        account.storage_root,
+        storage_trie_cache,
+    );
+    const code_hash = computeAccountCodeHash(sm, address, account.code_hash);
+    var buf: [110]u8 = undefined;
+    const rlp = encodeAccountRlpBuf(&buf, account.nonce, account.balance, storage_root, code_hash);
+    try cache.syncLeaf(address, rlp);
 }
 
 pub fn computeStorageRoot(

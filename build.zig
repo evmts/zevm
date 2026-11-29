@@ -18,9 +18,12 @@ const ModuleSet = struct {
     blst_include_path: std.Build.LazyPath,
 };
 
+/// Native crypto every ZEVM artifact links: Voltaire's Rust archive and the
+/// C libsecp256k1 that sender recovery and ECRECOVER call.
 const RustCrypto = struct {
     build_step: ?*std.Build.Step,
     archive: std.Build.LazyPath,
+    secp256k1: *std.Build.Step.Compile,
 };
 
 pub fn build(b: *std.Build) void {
@@ -29,7 +32,7 @@ pub fn build(b: *std.Build) void {
 
     const skip_rust_build = b.option(bool, "skip-rust-build", "Skip invoking cargo build for Voltaire Rust crypto (caller pre-built it)") orelse false;
     const lto_option = b.option(bool, "lto", "Enable LLVM LTO for release executables and shared libraries (defaults to true for ReleaseFast/ReleaseSmall)");
-    const want_lto = lto_option orelse (optimize == .ReleaseFast or optimize == .ReleaseSmall);
+    const want_lto = lto_option orelse defaultWantsLto(target, optimize);
     const release_optimize = b.option(
         std.builtin.OptimizeMode,
         "release-optimize",
@@ -167,6 +170,7 @@ pub fn build(b: *std.Build) void {
     reactor.entry = .disabled;
     reactor.wasi_exec_model = .reactor;
     reactor.linkLibC();
+    reactor.root_module.linkLibrary(wasm_modules.rust_crypto.secp256k1);
     const wasm_install = b.addInstallFile(reactor.getEmittedBin(), "npm/browser/zevm.wasm");
     b.step("wasm", "Build the browser execution reactor").dependOn(&wasm_install.step);
     const rust_target = rustTargetTriple(target) orelse {
@@ -661,7 +665,7 @@ pub fn build(b: *std.Build) void {
     const release_name = releaseTargetName(b, target);
     const npm_platform_name = npmPlatformName(b, target);
     if (release_name != null or npm_platform_name != null) {
-        const release_want_lto = lto_option orelse (release_optimize == .ReleaseFast or release_optimize == .ReleaseSmall);
+        const release_want_lto = lto_option orelse defaultWantsLto(target, release_optimize);
         const release_voltaire = voltaireDependency(b, target, release_optimize);
         const same_rust_profile = usesRustReleaseFast(release_optimize) == usesRustReleaseFast(optimize);
         const release_rust_crypto = if (same_rust_profile)
@@ -1109,6 +1113,48 @@ fn voltaireDependency(
     return dependency;
 }
 
+/// Zig links Mach-O with its own linker, and LLVM LTO requires LLD, so the
+/// release default enables LTO only where LLD links (ELF, COFF, Wasm).
+/// An explicit `-Dlto=true` still requests it on every target.
+fn defaultWantsLto(target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode) bool {
+    if (optimize != .ReleaseFast and optimize != .ReleaseSmall) return false;
+    return target.result.ofmt != .macho;
+}
+
+/// Bitcoin Core's libsecp256k1 (vendored in Voltaire's libwally-core) with the
+/// recovery module, for transaction sender recovery and ECRECOVER (0x01).
+/// The library has no config header: modules and table sizes are -D flags.
+fn addSecp256k1Library(
+    b: *std.Build,
+    target: std.Build.ResolvedTarget,
+    optimize: std.builtin.OptimizeMode,
+    voltaire: *std.Build.Dependency,
+) *std.Build.Step.Compile {
+    const lib = b.addLibrary(.{
+        .name = "secp256k1",
+        .linkage = .static,
+        .root_module = b.createModule(.{
+            .target = target,
+            .optimize = if (optimize == .Debug) .ReleaseSafe else optimize,
+            .link_libc = true,
+        }),
+    });
+    const flags: []const []const u8 = &.{
+        "-std=c89",
+        "-DENABLE_MODULE_RECOVERY=1",
+        "-DECMULT_WINDOW_SIZE=15",
+        "-DECMULT_GEN_PREC_BITS=4",
+        "-DSECP256K1_STATIC",
+        "-fno-sanitize=undefined",
+    };
+    lib.root_module.addCSourceFiles(.{
+        .root = voltaire.path("packages/voltaire-zig/lib/libwally-core/src/secp256k1/src"),
+        .files = &.{ "secp256k1.c", "precomputed_ecmult.c", "precomputed_ecmult_gen.c" },
+        .flags = flags,
+    });
+    return lib;
+}
+
 fn usesRustReleaseFast(optimize: std.builtin.OptimizeMode) bool {
     return optimize == .ReleaseFast or optimize == .ReleaseSafe;
 }
@@ -1145,7 +1191,8 @@ fn configureRustCrypto(
     else
         b.fmt("{s}/{s}", .{ profile_dir, filename });
     const archive = cargo_output.path(b, archive_path);
-    if (skip_rust_build) return .{ .build_step = null, .archive = archive };
+    const secp256k1 = addSecp256k1Library(b, target, optimize, voltaire);
+    if (skip_rust_build) return .{ .build_step = null, .archive = archive, .secp256k1 = secp256k1 };
 
     const cargo_build = if (use_release_fast)
         b.addSystemCommand(&.{ "cargo", "build", "--profile", "release-fast" })
@@ -1159,7 +1206,7 @@ fn configureRustCrypto(
     if (!supportsKeccakAsm(target)) {
         cargo_build.addArgs(&.{ "--no-default-features", "--features", "portable" });
     }
-    return .{ .build_step = &cargo_build.step, .archive = archive };
+    return .{ .build_step = &cargo_build.step, .archive = archive, .secp256k1 = secp256k1 };
 }
 
 fn rustTargetTriple(target: std.Build.ResolvedTarget) ?[]const u8 {
@@ -1388,6 +1435,7 @@ fn addNapiAddon(
 
 fn linkRustSupport(compile: *std.Build.Step.Compile, target: std.Build.ResolvedTarget, rust_crypto: RustCrypto) void {
     if (rust_crypto.build_step) |step| compile.step.dependOn(step);
+    compile.root_module.linkLibrary(rust_crypto.secp256k1);
     if (target.result.cpu.arch != .wasm32) compile.root_module.addObjectFile(rust_crypto.archive);
     if (target.result.os.tag == .linux) {
         compile.linkSystemLibrary(if (target.result.abi == .musl) "unwind" else "gcc_s");

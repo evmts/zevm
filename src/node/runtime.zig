@@ -10,6 +10,10 @@ const blockchain_mod = @import("blockchain");
 const mining = @import("../mining.zig");
 const mining_coordinator = @import("../mining_coordinator.zig");
 const block_builder = @import("../block_builder.zig");
+const account_trie_cache = @import("../account_trie_cache.zig");
+const state_diff = @import("../state_diff.zig");
+const engine_pending = @import("engine_pending.zig");
+const sender_recovery = @import("sender_recovery.zig");
 const tx_processor = @import("../tx_processor.zig");
 const txpool = @import("../txpool.zig");
 const genesis = @import("../genesis.zig");
@@ -813,6 +817,8 @@ pub const NodeRuntime = struct {
     state: state_manager.StateManager,
     reusable_evm: evm_backend.ReusableEvm = .{},
     storage_trie_cache: *block_builder.StorageTrieCache,
+    /// Incremental account trie for `state`'s root computations.
+    account_trie_cache: account_trie_cache.AccountTrieCache,
     blockchain: blockchain_mod.Blockchain,
     owned_block_bodies: std.ArrayList(chain_import.OwnedBlockBody),
     genesis_alloc_path: ?[]u8,
@@ -843,6 +849,18 @@ pub const NodeRuntime = struct {
     engine_finalized_hash: ?[32]u8,
     engine_import_state: ?state_manager.StateManager,
     engine_import_state_hash: ?[32]u8,
+    /// Storage trie cache observing `engine_import_state`'s storage writes.
+    engine_storage_trie_cache: *block_builder.StorageTrieCache,
+    /// Incremental account trie for `engine_import_state`'s root computations.
+    engine_account_trie_cache: account_trie_cache.AccountTrieCache,
+    /// Payloads executed on `engine_import_state` that forkchoice has not made
+    /// canonical yet, with the receipts and state diffs that let forkchoice
+    /// skip re-execution.
+    engine_pending: engine_pending.PendingChain = .{},
+    /// Blocks forkchoice made canonical by replaying captured diffs.
+    engine_fcu_fast_path_blocks: u64 = 0,
+    /// Blocks forkchoice made canonical by re-executing them.
+    engine_fcu_replayed_blocks: u64 = 0,
     replay_state_cache: ?state_manager.StateManager,
     replay_state_cache_number: ?u64,
     replay_state_cache_hash: ?[32]u8,
@@ -912,6 +930,13 @@ pub const NodeRuntime = struct {
         errdefer {
             storage_trie_cache.deinit();
             allocator.destroy(storage_trie_cache);
+        }
+
+        const engine_storage_trie_cache = try allocator.create(block_builder.StorageTrieCache);
+        engine_storage_trie_cache.* = block_builder.StorageTrieCache.init(allocator);
+        errdefer {
+            engine_storage_trie_cache.deinit();
+            allocator.destroy(engine_storage_trie_cache);
         }
 
         var state = try state_manager.StateManager.init(allocator, fork_backend);
@@ -1155,6 +1180,7 @@ pub const NodeRuntime = struct {
             .state = state,
             .reusable_evm = .{},
             .storage_trie_cache = storage_trie_cache,
+            .account_trie_cache = account_trie_cache.AccountTrieCache.init(allocator),
             .blockchain = blockchain,
             .owned_block_bodies = owned_block_bodies,
             .genesis_alloc_path = owned_genesis_alloc_path,
@@ -1178,6 +1204,8 @@ pub const NodeRuntime = struct {
             .engine_finalized_hash = null,
             .engine_import_state = null,
             .engine_import_state_hash = null,
+            .engine_storage_trie_cache = engine_storage_trie_cache,
+            .engine_account_trie_cache = account_trie_cache.AccountTrieCache.init(allocator),
             .replay_state_cache = null,
             .replay_state_cache_number = null,
             .replay_state_cache_hash = null,
@@ -1968,6 +1996,7 @@ pub const NodeRuntime = struct {
                 .block_hooks = self.block_hooks,
                 .reusable_evm = &self.reusable_evm,
                 .storage_trie_cache = self.storage_trie_cache,
+                .account_trie_cache = &self.account_trie_cache,
             };
             const parent_hash = self.blockchain.getCanonicalHash(self.head_block_number) orelse return error.MissingParentBlock;
             const parent_block = self.blockchain.getBlockLocal(parent_hash) orelse return error.MissingParentBlock;
@@ -2375,10 +2404,23 @@ pub const NodeRuntime = struct {
 
     fn clearEngineImportState(self: *NodeRuntime) void {
         if (self.engine_import_state) |*state| {
+            state.journaled_state.storage_cache.observer = null;
             state.deinit();
         }
         self.engine_import_state = null;
         self.engine_import_state_hash = null;
+        self.engine_pending.reset(self.allocator, null);
+        self.engine_storage_trie_cache.invalidateAll();
+        self.engine_account_trie_cache.invalidate();
+    }
+
+    /// Adopt `import_state` (already at `head_hash`) as the engine import
+    /// state and attach the engine storage trie cache to it.
+    fn adoptEngineImportState(self: *NodeRuntime, import_state: state_manager.StateManager, head_hash: [32]u8) void {
+        self.clearEngineImportState();
+        self.engine_import_state = import_state;
+        self.engine_import_state_hash = head_hash;
+        self.engine_import_state.?.journaled_state.storage_cache.observer = self.engine_storage_trie_cache.observer();
     }
 
     fn clearReplayStateCache(self: *NodeRuntime) void {
@@ -3253,6 +3295,11 @@ pub const NodeRuntime = struct {
         self.state.deinit();
         self.storage_trie_cache.deinit();
         self.allocator.destroy(self.storage_trie_cache);
+        self.account_trie_cache.deinit();
+        self.engine_pending.deinit(self.allocator);
+        self.engine_storage_trie_cache.deinit();
+        self.allocator.destroy(self.engine_storage_trie_cache);
+        self.engine_account_trie_cache.deinit();
         destroyForkBackend(self.allocator, self.fork_backend);
         freeForkConfig(self.allocator, self.fork_config);
         if (self.engine_sync_fallback_url) |url| {
@@ -3263,10 +3310,11 @@ pub const NodeRuntime = struct {
         self.fork_config = null;
     }
 
-    fn replayMaterializeOptions(self: *const NodeRuntime) MaterializeImportedBlockOptions {
+    fn replayMaterializeOptions(self: *NodeRuntime) MaterializeImportedBlockOptions {
         return .{
             .infer_legacy_hardfork = self.legacy_fixture_chain,
             .allow_impersonated_legacy = self.genesis_alloc_path == null,
+            .reusable_evm = &self.reusable_evm,
         };
     }
 
@@ -3469,6 +3517,11 @@ pub const NodeRuntime = struct {
         var state_committed = false;
         defer if (!state_committed) self.state.revert();
 
+        var options = self.replayMaterializeOptions();
+        options.state_root_caches = .{
+            .storage_trie_cache = self.storage_trie_cache,
+            .account_trie_cache = &self.account_trie_cache,
+        };
         var number = from_block_number + 1;
         while (number <= to_block_number) : (number += 1) {
             const block = (try self.blockchain.getBlockByNumber(number)) orelse return error.ImportedBlockMissing;
@@ -3482,7 +3535,7 @@ pub const NodeRuntime = struct {
                 self.hardfork_config,
                 self.blob_base_fee,
                 block,
-                self.replayMaterializeOptions(),
+                options,
             );
         }
 
@@ -3574,13 +3627,20 @@ pub const NodeRuntime = struct {
         defer temp_receipt_index.deinit(self.allocator);
         var temp_log_index = log_index_mod.LogIndex.init();
         defer temp_log_index.deinit(self.allocator);
+        var captured = engine_pending.CapturedBlock{};
+        var captured_owned = true;
+        defer if (captured_owned) captured.deinit(self.allocator);
 
         const t_replay = if (prof != null) telemetry.nowNs() else 0;
+        var state_root_caches = block_builder.StateRootCaches{ .account_trie_cache = &self.engine_account_trie_cache };
         const sm = blk: {
             if (self.engine_import_state_hash) |cached_hash| {
                 if (self.engine_import_state != null and std.mem.eql(u8, &cached_hash, &parent.hash)) {
                     try self.engine_import_state.?.checkpoint();
                     checkpointed_import_state = true;
+                    // Only the reused import state carries the engine storage
+                    // trie cache's observer; a fresh replay must not feed it.
+                    state_root_caches.storage_trie_cache = self.engine_storage_trie_cache;
                     break :blk &self.engine_import_state.?;
                 }
             }
@@ -3605,6 +3665,9 @@ pub const NodeRuntime = struct {
                 .validate_tx_chain_id = true,
                 .requests_hash = requests_hash,
                 .require_system_contracts = self.genesis_alloc_path != null,
+                .reusable_evm = &self.reusable_evm,
+                .state_root_caches = state_root_caches,
+                .capture = &captured,
             },
         ) catch |err| {
             block_scope.cancel();
@@ -3636,11 +3699,17 @@ pub const NodeRuntime = struct {
         } else {
             const import_state = replayed_state orelse return error.ImportedBlockMissing;
             replayed_state = null;
-            self.clearEngineImportState();
             self.clearReplayStateCache();
-            self.engine_import_state = import_state;
-            self.engine_import_state_hash = block.hash;
+            self.adoptEngineImportState(import_state, block.hash);
+            self.engine_pending.reset(self.allocator, parent.hash);
         }
+        captured_owned = false;
+        self.engine_pending.append(self.allocator, .{
+            .hash = block.hash,
+            .parent_hash = parent.hash,
+            .number = block.header.number,
+            .captured = captured,
+        });
         if (prof) |p| p.persist_ns +|= telemetry.elapsedNs(t_persist);
         block_scope.end(block.body.transactions.len, block.header.gas_used);
 
@@ -3685,7 +3754,7 @@ pub const NodeRuntime = struct {
 
             try self.blockchain.setCanonicalHead(head_hash);
             if (can_extend_current) {
-                self.materializeCanonicalExtension(previous_head_number, head_block.header.number) catch |err| {
+                self.extendCanonicalHead(previous_head_hash.?, previous_head_number, head_block) catch |err| {
                     if (previous_head_hash) |hash| {
                         self.blockchain.setCanonicalHead(hash) catch |rollback_err| {
                             log.warn(.startup, "canonical_head_rollback_failed error={s}", .{@errorName(rollback_err)});
@@ -3706,6 +3775,7 @@ pub const NodeRuntime = struct {
                 };
                 var materialized_assigned = false;
                 defer if (!materialized_assigned) materialized.deinit(self.allocator);
+                self.engine_fcu_replayed_blocks += head_block.header.number;
                 self.clearSnapshots();
                 self.state.deinit();
                 self.receipt_index.deinit(self.allocator);
@@ -3742,6 +3812,61 @@ pub const NodeRuntime = struct {
             );
         }
         return .{ .status = .valid, .latest_valid_hash = head_hash };
+    }
+
+    /// Advance `state` and the indexes from the canonical head
+    /// (`previous_head_hash`) to its descendant `head_block`. Replays the diffs
+    /// `engine_newPayload` captured when they cover the whole path, and
+    /// re-executes the blocks otherwise.
+    fn extendCanonicalHead(
+        self: *NodeRuntime,
+        previous_head_hash: [32]u8,
+        previous_head_number: u64,
+        head_block: primitives.Block.Block,
+    ) !void {
+        std.debug.assert(head_block.header.number >= previous_head_number);
+        self.engine_pending.trimTo(self.allocator, previous_head_hash);
+        if (self.engine_pending.prefixLength(previous_head_hash, head_block.hash)) |count| {
+            std.debug.assert(count == head_block.header.number - previous_head_number);
+            try self.promoteEnginePendingBlocks(previous_head_number, count);
+            return;
+        }
+        try self.materializeCanonicalExtension(previous_head_number, head_block.header.number);
+        self.engine_fcu_replayed_blocks += head_block.header.number - previous_head_number;
+        self.engine_pending.trimTo(self.allocator, head_block.hash);
+        // Re-execution brought `state` level with the engine import state, so
+        // later payloads on top of it can take the fast path again.
+        if (self.engine_import_state_hash) |hash| {
+            if (std.mem.eql(u8, &hash, &head_block.hash)) self.engine_pending.reset(self.allocator, hash);
+        }
+    }
+
+    /// Make the first `count` pending engine blocks canonical: replay their
+    /// state diffs onto `state` and index their receipts and logs, with no
+    /// transaction execution and no state root computation. All-or-nothing.
+    fn promoteEnginePendingBlocks(self: *NodeRuntime, previous_head_number: u64, count: usize) !void {
+        const blocks = self.engine_pending.blocks.items[0..count];
+        try self.state.checkpoint();
+        var committed = false;
+        defer if (!committed) self.state.revert();
+        var indexed: usize = 0;
+        errdefer {
+            for (blocks[0..indexed]) |block| self.receipt_index.removeBlockReceipts(self.allocator, block.hash);
+            self.log_index.removeBlocksAbove(previous_head_number);
+        }
+
+        for (blocks, 0..) |*block, index| {
+            std.debug.assert(block.number == previous_head_number + index + 1);
+            try state_diff.apply(&block.captured.diff.?, &self.state);
+            try self.receipt_index.putBlockReceipts(self.allocator, block.hash, block.captured.receipts);
+            indexed += 1;
+            try self.log_index.appendBlockLogs(self.allocator, block.number, block.hash, block.captured.receipts);
+        }
+
+        self.state.commit();
+        committed = true;
+        self.engine_pending.dropPrefix(self.allocator, count);
+        self.engine_fcu_fast_path_blocks += count;
     }
 
     fn pruneCanonicalChainAbove(self: *NodeRuntime, head_number: u64, previous_max_number: u64) void {
@@ -4359,6 +4484,14 @@ const MaterializeImportedBlockOptions = struct {
     /// before indexing or committing so a partial import never exposes a
     /// mismatching block as head.
     reject_commitment_mismatch: bool = false,
+    /// EVM instance reused across the block's transactions (and blocks).
+    reusable_evm: ?*evm_backend.ReusableEvm = null,
+    /// Incremental trie caches for `sm`. The storage trie cache must be the
+    /// observer attached to `sm`'s storage cache.
+    state_root_caches: block_builder.StateRootCaches = .{},
+    /// When set, the block's receipts and post-state diff move here and the
+    /// receipt and log indexes stay untouched.
+    capture: ?*engine_pending.CapturedBlock = null,
 };
 
 fn materializeImportedChain(
@@ -4433,6 +4566,7 @@ fn materializeImportedBlock(
     try sm.checkpoint();
     var committed = false;
     errdefer if (!committed) sm.revert();
+    const journal_marks = state_diff.JournalMarks.current(sm);
 
     var adapter = host_adapter.HostAdapter{ .state = sm };
     var recent_hashes: [256][32]u8 = undefined;
@@ -4494,21 +4628,16 @@ fn materializeImportedBlock(
         receipts.deinit(allocator);
     }
 
+    var prepared = try PreparedTransactions.init(allocator, block, options.allow_impersonated_legacy, hardfork);
+    defer prepared.deinit(allocator);
+
     var cumulative_gas_used: u64 = 0;
     var next_log_index: u32 = 0;
     for (block.body.transactions, 0..) |transaction_data, tx_index| {
         const t_dec = if (active_prof != null) telemetry.nowNs() else 0;
-        var impersonated_legacy = false;
-        var decoded = tx_encoding.decodeEnvelope(allocator, transaction_data.raw) catch |err| switch (err) {
-            error.InvalidSignatureV => blk: {
-                if (!options.allow_impersonated_legacy) return err;
-                const legacy = tx_encoding.decodeLegacyEnvelopeAllowInvalidSignature(transaction_data.raw) catch return err;
-                impersonated_legacy = true;
-                break :blk tx_encoding.DecodedEnvelope{ .legacy = legacy };
-            },
-            else => return err,
-        };
-        defer decoded.deinit(allocator);
+        if (prepared.decodeErrorAt(tx_index)) |err| return err;
+        const decoded = prepared.inputs[tx_index].decoded;
+        const impersonated_legacy = !prepared.inputs[tx_index].recover;
         if (options.validate_tx_chain_id and !impersonated_legacy) {
             if (tx_encoding.envelopeChainId(decoded)) |tx_chain_id| {
                 if (tx_chain_id != chain_id) return error.InvalidTransactionChainId;
@@ -4517,12 +4646,8 @@ fn materializeImportedBlock(
         const tx = tx_encoding.envelopeToLegacyLikeTx(decoded);
         if (active_prof) |p| p.tx_decode_ns +|= telemetry.elapsedNs(t_dec);
 
-        const t_sig = if (active_prof != null) telemetry.nowNs() else 0;
-        const sender = if (impersonated_legacy)
-            block.header.beneficiary
-        else
-            try tx_encoding.recoverEnvelopeSenderForFork(allocator, decoded, hardfork);
-        if (active_prof) |p| p.sig_recovery_ns +|= telemetry.elapsedNs(t_sig);
+        if (prepared.recoveryErrorAt(tx_index)) |err| return err;
+        const sender = if (impersonated_legacy) block.header.beneficiary else prepared.senders[tx_index];
 
         const t_dec2 = if (active_prof != null) telemetry.nowNs() else 0;
         const access_list = try processorAccessListFromEnvelope(allocator, tx_encoding.envelopeAccessList(decoded));
@@ -4554,6 +4679,7 @@ fn materializeImportedBlock(
                 .remaining_block_gas = remaining_block_gas,
                 .canonical_tx_hash = canonical_tx_hash,
                 .touched_accounts = if (preserved_empty_accounts != null) &touched_accounts else null,
+                .reusable_evm = options.reusable_evm,
             },
         );
         var receipt_owned = true;
@@ -4563,7 +4689,7 @@ fn materializeImportedBlock(
             if (preserved_empty_accounts) |*accounts| {
                 try block_builder.pruneEmptyAccounts(allocator, sm, accounts, &touched_accounts);
             }
-            receipt.root = try block_builder.computeStateRootForFork(allocator, sm, blockBuilderHardfork(hardfork));
+            receipt.root = try block_builder.computeStateRootWithCaches(allocator, sm, options.state_root_caches);
             receipt.status = null;
         }
 
@@ -4651,7 +4777,7 @@ fn materializeImportedBlock(
 
     const stor_before = if (active_prof) |p| p.storage_roots_ns else 0;
     const t_sr = if (active_prof != null) telemetry.nowNs() else 0;
-    const state_root = try block_builder.computeStateRootForFork(allocator, sm, blockBuilderHardfork(hardfork));
+    const state_root = try block_builder.computeStateRootWithCaches(allocator, sm, options.state_root_caches);
     if (active_prof) |p| {
         const sr_total = telemetry.elapsedNs(t_sr);
         const stor_delta = p.storage_roots_ns -| stor_before;
@@ -4683,9 +4809,13 @@ fn materializeImportedBlock(
     }
 
     const t_idx = if (active_prof != null) telemetry.nowNs() else 0;
-    try receipt_index.putBlockReceipts(allocator, block.hash, receipts.items);
-    errdefer receipt_index.removeBlockReceipts(allocator, block.hash);
-    try log_index.appendBlockLogs(allocator, block.header.number, block.hash, receipts.items);
+    if (options.capture) |out| {
+        try captureImportedBlock(allocator, sm, journal_marks, &receipts, out);
+    } else {
+        try receipt_index.putBlockReceipts(allocator, block.hash, receipts.items);
+        errdefer receipt_index.removeBlockReceipts(allocator, block.hash);
+        try log_index.appendBlockLogs(allocator, block.header.number, block.hash, receipts.items);
+    }
 
     sm.commit();
     committed = true;
@@ -4693,6 +4823,122 @@ fn materializeImportedBlock(
     local_scope.end(block.body.transactions.len, cumulative_gas_used);
 
     return stats;
+}
+
+/// A block's transactions, decoded and sender-recovered before execution.
+/// Senders recover in parallel for large blocks (`sender_recovery`). An error
+/// is kept with its transaction index and raised only when execution reaches
+/// that transaction, so a block fails exactly as sequential decoding would.
+const PreparedTransactions = struct {
+    /// Decoded envelopes of the leading `inputs.len` transactions.
+    /// `recover == false` marks an impersonated legacy transaction.
+    inputs: []sender_recovery.Input,
+    senders: []primitives.Address,
+    /// Error decoding transaction `inputs.len`, when decoding stopped early.
+    decode_error: ?anyerror,
+    recovery_failure: ?sender_recovery.Failure,
+
+    fn init(
+        allocator: std.mem.Allocator,
+        block: primitives.Block.Block,
+        allow_impersonated_legacy: bool,
+        hardfork: primitives.Hardfork,
+    ) !PreparedTransactions {
+        const transactions = block.body.transactions;
+        const inputs = try allocator.alloc(sender_recovery.Input, transactions.len);
+        var decoded_count: usize = 0;
+        errdefer {
+            for (inputs[0..decoded_count]) |*input| input.decoded.deinit(allocator);
+            allocator.free(inputs);
+        }
+        const senders = try allocator.alloc(primitives.Address, transactions.len);
+        errdefer allocator.free(senders);
+
+        const prof = telemetry.currentBlockProfile();
+        const t_dec = if (prof != null) telemetry.nowNs() else 0;
+        var decode_error: ?anyerror = null;
+        for (transactions) |transaction_data| {
+            const raw = transaction_data.raw;
+            inputs[decoded_count] = decodeImportedTransaction(allocator, raw, allow_impersonated_legacy) catch |err| {
+                if (err == error.OutOfMemory) return error.OutOfMemory;
+                decode_error = err;
+                break;
+            };
+            decoded_count += 1;
+        }
+        if (prof) |p| p.tx_decode_ns +|= telemetry.elapsedNs(t_dec);
+
+        const t_sig = if (prof != null) telemetry.nowNs() else 0;
+        const failure = sender_recovery.recoverSenders(
+            allocator,
+            inputs[0..decoded_count],
+            hardfork,
+            senders[0..decoded_count],
+        );
+        if (prof) |p| p.sig_recovery_ns +|= telemetry.elapsedNs(t_sig);
+        if (failure) |f| if (f.err == error.OutOfMemory) return error.OutOfMemory;
+
+        return .{
+            .inputs = inputs[0..decoded_count],
+            .senders = senders,
+            .decode_error = decode_error,
+            .recovery_failure = failure,
+        };
+    }
+
+    fn deinit(self: *PreparedTransactions, allocator: std.mem.Allocator) void {
+        const capacity = self.senders.len;
+        for (self.inputs) |*input| input.decoded.deinit(allocator);
+        allocator.free(self.inputs.ptr[0..capacity]);
+        allocator.free(self.senders);
+    }
+
+    fn decodeErrorAt(self: *const PreparedTransactions, index: usize) ?anyerror {
+        if (index < self.inputs.len) return null;
+        std.debug.assert(index == self.inputs.len);
+        return self.decode_error;
+    }
+
+    fn recoveryErrorAt(self: *const PreparedTransactions, index: usize) ?anyerror {
+        const failure = self.recovery_failure orelse return null;
+        std.debug.assert(index <= failure.index);
+        return if (failure.index == index) failure.err else null;
+    }
+};
+
+fn decodeImportedTransaction(
+    allocator: std.mem.Allocator,
+    raw: []const u8,
+    allow_impersonated_legacy: bool,
+) !sender_recovery.Input {
+    const decoded = tx_encoding.decodeEnvelope(allocator, raw) catch |err| switch (err) {
+        error.InvalidSignatureV => {
+            if (!allow_impersonated_legacy) return err;
+            const legacy = tx_encoding.decodeLegacyEnvelopeAllowInvalidSignature(raw) catch return err;
+            return .{ .decoded = .{ .legacy = legacy }, .recover = false };
+        },
+        else => return err,
+    };
+    return .{ .decoded = decoded };
+}
+
+/// Move the block's receipts and post-state diff into `out`. A journal the
+/// diff cannot express leaves `out.diff` null so forkchoice re-executes the
+/// block instead of failing the import.
+fn captureImportedBlock(
+    allocator: std.mem.Allocator,
+    sm: *state_manager.StateManager,
+    marks: state_diff.JournalMarks,
+    receipts: *std.ArrayList(primitives.Receipt.Receipt),
+    out: *engine_pending.CapturedBlock,
+) !void {
+    var diff: ?state_diff.BlockStateDiff = state_diff.capture(allocator, sm, marks) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.UnsupportedStateDiff, error.InvalidJournalMarks => null,
+    };
+    errdefer if (diff) |*d| d.deinit(allocator);
+    const owned_receipts = try receipts.toOwnedSlice(allocator);
+    out.* = .{ .receipts = owned_receipts, .diff = diff };
 }
 
 fn importedBlockContext(

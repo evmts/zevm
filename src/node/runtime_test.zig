@@ -8,6 +8,7 @@ const primitives = @import("primitives");
 const guillotine_mini = @import("guillotine_mini");
 const tx_encoding = @import("../transaction_encoding.zig");
 const checkpoint = @import("../checkpoint.zig");
+const telemetry = @import("../telemetry.zig");
 
 const STORE_BLOCKHASH_ZERO = [_]u8{ 0x60, 0x00, 0x40, 0x60, 0x00, 0x55, 0x00 };
 
@@ -1551,4 +1552,205 @@ test "revertToSnapshot propagates OOM distinctly from invalid snapshot" {
 
     const result = try rt.revertToSnapshot(99999);
     try std.testing.expect(!result);
+}
+
+// Runtime code: SSTORE(i, CALLVALUE) for i in 0..20; LOG0(0, 0); STOP.
+// Twenty slots put the contract on the incremental storage trie path.
+const ENGINE_TEST_RUNTIME = blk: {
+    var code: [86]u8 = undefined;
+    for (0..20) |i| code[i * 4 ..][0..4].* = .{ 0x34, 0x60, @intCast(i), 0x55 };
+    code[80..86].* = .{ 0x60, 0x00, 0x60, 0x00, 0xa0, 0x00 };
+    break :blk code;
+};
+// Init code: SSTORE(0, 0x2a); LOG0(0, 0); return ENGINE_TEST_RUNTIME (at offset 22).
+const ENGINE_TEST_INITCODE = [_]u8{
+    0x60, 0x2a, 0x60, 0x00, 0x55, 0x60, 0x00, 0x60, 0x00, 0xa0, 0x60,
+    0x56, 0x60, 0x16, 0x60, 0x00, 0x39, 0x60, 0x56, 0x60, 0x00, 0xf3,
+} ++ ENGINE_TEST_RUNTIME;
+
+fn queueEngineTestTx(
+    rt: *runtime.NodeRuntime,
+    sender_index: usize,
+    nonce: u64,
+    to: ?primitives.Address,
+    value: u256,
+    data: []const u8,
+) ![32]u8 {
+    const account = genesis.DEV_ACCOUNTS[sender_index];
+    const unsigned = primitives.Transaction.LegacyTransaction{
+        .nonce = nonce,
+        .gas_price = runtime.DEFAULT_GAS_PRICE,
+        .gas_limit = 1_000_000,
+        .to = to,
+        .value = value,
+        .data = data,
+        .v = 0,
+        .r = [_]u8{0} ** 32,
+        .s = [_]u8{0} ** 32,
+    };
+    const signed = try tx_encoding.signLegacyTransaction(std.testing.allocator, unsigned, account.private_key, rt.chain_id);
+    const raw = try tx_encoding.encodeLegacyTransactionEnvelope(std.testing.allocator, signed);
+    defer std.testing.allocator.free(raw);
+    const tx_hash = tx_encoding.transactionHash(raw);
+    try rt.pool.setNonce(account.address, nonce);
+    try rt.pool.add(std.testing.allocator, .{
+        .sender = account.address,
+        .nonce = signed.nonce,
+        .gas_limit = signed.gas_limit,
+        .max_fee_per_gas = signed.gas_price,
+        .max_priority_fee_per_gas = signed.gas_price,
+        .hash = tx_hash,
+        .to = signed.to,
+        .value = signed.value,
+        .input = signed.data,
+        .raw = &.{},
+        .v = signed.v,
+        .r = signed.r,
+        .s = signed.s,
+    });
+    return tx_hash;
+}
+
+/// Mine three blocks with a contract creation, contract calls that write
+/// storage and emit logs, and plain transfers (one to a fresh address).
+fn mineEngineTestChain(rt: *runtime.NodeRuntime, tx_hashes: *[6][32]u8) !void {
+    // Dev mining keeps the configured base fee for block 1; strict engine
+    // validation wants the EIP-1559 child of the genesis header.
+    const genesis_block = (try rt.blockchain.getBlockByNumber(0)).?;
+    rt.base_fee = try block_builder.expectedBaseFeePerGas(&genesis_block.header);
+    tx_hashes[0] = try queueEngineTestTx(rt, 0, 0, null, 0, &ENGINE_TEST_INITCODE);
+    tx_hashes[1] = try queueEngineTestTx(rt, 1, 0, genesis.DEV_ACCOUNTS[5].address, 1000, &.{});
+    try rt.mineBlocks(1, 0);
+    const contract = rt.receipt_index.getByTxHash(tx_hashes[0]).?.contract_address.?;
+
+    tx_hashes[2] = try queueEngineTestTx(rt, 0, 1, contract, 7, &.{});
+    tx_hashes[3] = try queueEngineTestTx(rt, 2, 0, genesis.DEV_ACCOUNTS[6].address, 2000, &.{});
+    try rt.mineBlocks(1, 0);
+
+    const fresh = primitives.Address{ .bytes = [_]u8{0xfe} ** 20 };
+    tx_hashes[4] = try queueEngineTestTx(rt, 1, 1, contract, 9, &.{});
+    tx_hashes[5] = try queueEngineTestTx(rt, 3, 0, fresh, 3000, &.{});
+    try rt.mineBlocks(1, 0);
+}
+
+fn expectEngineHeadMatches(
+    dst: *runtime.NodeRuntime,
+    src: *runtime.NodeRuntime,
+    number: u64,
+) !void {
+    const expected = (try src.blockchain.getBlockByNumber(number)).?;
+    try std.testing.expectEqual(number, dst.head_block_number);
+    const full_root = try block_builder.computeStateRoot(std.testing.allocator, &dst.state);
+    try std.testing.expectEqualSlices(u8, &expected.header.state_root, &full_root);
+    const cached_root = try block_builder.computeStateRootWithCaches(std.testing.allocator, &dst.state, .{
+        .storage_trie_cache = dst.storage_trie_cache,
+        .account_trie_cache = &dst.account_trie_cache,
+    });
+    try std.testing.expectEqualSlices(u8, &expected.header.state_root, &cached_root);
+}
+
+fn expectSameReceipts(dst: *runtime.NodeRuntime, src: *runtime.NodeRuntime, tx_hashes: []const [32]u8) !void {
+    for (tx_hashes) |tx_hash| {
+        const want = src.receipt_index.getByTxHash(tx_hash).?;
+        const got = dst.receipt_index.getByTxHash(tx_hash) orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqualSlices(u8, &want.block_hash, &got.block_hash);
+        try std.testing.expectEqual(want.transaction_index, got.transaction_index);
+        try std.testing.expectEqual(want.gas_used, got.gas_used);
+        try std.testing.expectEqual(want.cumulative_gas_used, got.cumulative_gas_used);
+        try std.testing.expectEqual(want.status, got.status);
+        try std.testing.expectEqual(want.contract_address, got.contract_address);
+        try std.testing.expectEqual(want.logs.len, got.logs.len);
+        try std.testing.expectEqualSlices(u8, &want.logs_bloom, &got.logs_bloom);
+    }
+    try std.testing.expectEqual(src.log_index.live_len, dst.log_index.live_len);
+}
+
+fn importAndForkchoice(dst: *runtime.NodeRuntime, block: primitives.Block.Block) !void {
+    const imported = try dst.importEnginePayloadBlock(block, null);
+    try std.testing.expectEqual(runtime.EnginePayloadImportStatus.valid, imported.status);
+    const applied = try dst.setEngineCanonicalHead(block.hash);
+    try std.testing.expectEqual(runtime.EnginePayloadImportStatus.valid, applied.status);
+}
+
+test "engine newPayload then forkchoice executes each block once" {
+    var src = try runtime.NodeRuntime.init(std.testing.allocator, null);
+    defer src.deinit();
+    var tx_hashes: [6][32]u8 = undefined;
+    try mineEngineTestChain(&src, &tx_hashes);
+
+    var dst = try runtime.NodeRuntime.init(std.testing.allocator, null);
+    defer dst.deinit();
+
+    telemetry.reset();
+    telemetry.setEnabled(true);
+    defer {
+        telemetry.setEnabled(false);
+        telemetry.reset();
+    }
+
+    for (1..4) |number| {
+        const block = (try src.blockchain.getBlockByNumber(number)).?;
+        try importAndForkchoice(&dst, block);
+        try expectEngineHeadMatches(&dst, &src, number);
+    }
+
+    try std.testing.expectEqual(@as(u64, 3), dst.engine_fcu_fast_path_blocks);
+    try std.testing.expectEqual(@as(u64, 0), dst.engine_fcu_replayed_blocks);
+    try expectSameReceipts(&dst, &src, &tx_hashes);
+
+    // Three newPayload executions and no forkchoice replays.
+    const snapshot = try telemetry.exportSnapshotJson(std.testing.allocator);
+    defer std.testing.allocator.free(snapshot);
+    try std.testing.expect(std.mem.indexOf(u8, snapshot, "\"totalBlocksRecorded\":3,") != null);
+    try std.testing.expect(std.mem.indexOf(u8, snapshot, "engine_fcu_replay") == null);
+}
+
+test "engine fast path covers chained payloads, reorgs, invalid payloads, and snapshots" {
+    var src = try runtime.NodeRuntime.init(std.testing.allocator, null);
+    defer src.deinit();
+    var tx_hashes: [6][32]u8 = undefined;
+    try mineEngineTestChain(&src, &tx_hashes);
+    const block_1 = (try src.blockchain.getBlockByNumber(1)).?;
+    const block_2 = (try src.blockchain.getBlockByNumber(2)).?;
+    const block_3 = (try src.blockchain.getBlockByNumber(3)).?;
+
+    var dst = try runtime.NodeRuntime.init(std.testing.allocator, null);
+    defer dst.deinit();
+
+    // Two payloads ahead of forkchoice: one forkchoice promotes both.
+    try std.testing.expectEqual(runtime.EnginePayloadImportStatus.valid, (try dst.importEnginePayloadBlock(block_1, null)).status);
+    try std.testing.expectEqual(runtime.EnginePayloadImportStatus.valid, (try dst.importEnginePayloadBlock(block_2, null)).status);
+    try std.testing.expectEqual(runtime.EnginePayloadImportStatus.valid, (try dst.setEngineCanonicalHead(block_2.hash)).status);
+    try expectEngineHeadMatches(&dst, &src, 2);
+    try std.testing.expectEqual(@as(u64, 2), dst.engine_fcu_fast_path_blocks);
+    try std.testing.expectEqual(@as(u64, 0), dst.engine_fcu_replayed_blocks);
+
+    // Reorg back to block 1 rebuilds state; returning to block 2 re-executes
+    // it because its diff was consumed.
+    try std.testing.expectEqual(runtime.EnginePayloadImportStatus.valid, (try dst.setEngineCanonicalHead(block_1.hash)).status);
+    try expectEngineHeadMatches(&dst, &src, 1);
+    try std.testing.expectEqual(runtime.EnginePayloadImportStatus.valid, (try dst.setEngineCanonicalHead(block_2.hash)).status);
+    try expectEngineHeadMatches(&dst, &src, 2);
+    try std.testing.expectEqual(@as(u64, 2), dst.engine_fcu_replayed_blocks);
+
+    // An invalid payload reverts the engine import state and leaves the
+    // pending chain usable.
+    var invalid = block_3;
+    invalid.header.state_root[31] ^= 0x01;
+    invalid.hash = try block_builder.computeHeaderHashWithRequestsHash(std.testing.allocator, &invalid.header, null);
+    try std.testing.expectEqual(runtime.EnginePayloadImportStatus.invalid, (try dst.importEnginePayloadBlock(invalid, null)).status);
+
+    // A snapshot revert drops the engine import state; the next payload
+    // replays from genesis and still promotes without re-execution.
+    const snap = try dst.snapshot();
+    try importAndForkchoice(&dst, block_3);
+    try expectEngineHeadMatches(&dst, &src, 3);
+    try std.testing.expectEqual(@as(u64, 3), dst.engine_fcu_fast_path_blocks);
+    try std.testing.expect(try dst.revertToSnapshot(snap));
+    try expectEngineHeadMatches(&dst, &src, 2);
+    try importAndForkchoice(&dst, block_3);
+    try expectEngineHeadMatches(&dst, &src, 3);
+    try std.testing.expectEqual(@as(u64, 4), dst.engine_fcu_fast_path_blocks);
+    try std.testing.expectEqual(@as(u64, 2), dst.engine_fcu_replayed_blocks);
+    try expectSameReceipts(&dst, &src, &tx_hashes);
 }

@@ -68,6 +68,8 @@ pub const BlockStageProfile = struct {
     storage_root_cache_hits: u64 = 0,
     storage_root_cache_misses: u64 = 0,
     storage_trie_incremental_hits: u64 = 0,
+    /// Account leaves the incremental account trie wrote or deleted.
+    account_trie_incremental_updates: u64 = 0,
     code_hash_cache_hits: u64 = 0,
     code_hash_cache_misses: u64 = 0,
     evm_instances_created: u64 = 0,
@@ -451,6 +453,7 @@ pub fn exportSnapshotJson(allocator: std.mem.Allocator) ![]u8 {
         sum.storage_root_cache_hits +|= b.storage_root_cache_hits;
         sum.storage_root_cache_misses +|= b.storage_root_cache_misses;
         sum.storage_trie_incremental_hits +|= b.storage_trie_incremental_hits;
+        sum.account_trie_incremental_updates +|= b.account_trie_incremental_updates;
         sum.code_hash_cache_hits +|= b.code_hash_cache_hits;
         sum.code_hash_cache_misses +|= b.code_hash_cache_misses;
         sum.evm_instances_created +|= b.evm_instances_created;
@@ -520,7 +523,7 @@ fn writeBlockJson(w: anytype, b: BlockStageProfile) !void {
         },
     );
     try w.print(
-        "\"counters\":{{\"hostSload\":{},\"hostSstore\":{},\"hostAccountReads\":{},\"hostCodeReads\":{},\"storageRootCacheHits\":{},\"storageRootCacheMisses\":{},\"storageTrieIncrementalHits\":{},\"codeHashCacheHits\":{},\"codeHashCacheMisses\":{},\"evmCreated\":{},\"evmReused\":{}}}}}",
+        "\"counters\":{{\"hostSload\":{},\"hostSstore\":{},\"hostAccountReads\":{},\"hostCodeReads\":{},\"storageRootCacheHits\":{},\"storageRootCacheMisses\":{},\"storageTrieIncrementalHits\":{},\"accountTrieIncrementalUpdates\":{},\"codeHashCacheHits\":{},\"codeHashCacheMisses\":{},\"evmCreated\":{},\"evmReused\":{}}}}}",
         .{
             b.host_sload_count,
             b.host_sstore_count,
@@ -529,6 +532,7 @@ fn writeBlockJson(w: anytype, b: BlockStageProfile) !void {
             b.storage_root_cache_hits,
             b.storage_root_cache_misses,
             b.storage_trie_incremental_hits,
+            b.account_trie_incremental_updates,
             b.code_hash_cache_hits,
             b.code_hash_cache_misses,
             b.evm_instances_created,

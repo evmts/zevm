@@ -18,6 +18,7 @@ pub const tx_processor = @import("tx_processor.zig");
 pub const evm_backend = @import("evm_backend.zig");
 pub const guillotine_backend = evm_backend.guillotine_backend;
 pub const transaction_encoding = @import("transaction_encoding.zig");
+pub const secp256k1_c = @import("secp256k1_c.zig");
 pub const block_builder = @import("block_builder.zig");
 pub const blob_fee = @import("blob_fee.zig");
 pub const blob_kzg = @import("blob_kzg.zig");
@@ -30,6 +31,8 @@ pub const checkpoint = @import("checkpoint.zig");
 pub const chain_import = @import("chain_import.zig");
 pub const mpt_proof = @import("mpt_proof.zig");
 pub const incremental_trie = @import("incremental_trie.zig");
+pub const account_trie_cache = @import("account_trie_cache.zig");
+pub const state_diff = @import("state_diff.zig");
 pub const mining = @import("mining.zig");
 pub const mining_coordinator = @import("mining_coordinator.zig");
 pub const txpool = @import("txpool.zig");
@@ -71,6 +74,9 @@ test {
         _ = @import("guillotine_backend.zig");
     }
     _ = @import("transaction_encoding.zig");
+    _ = @import("secp256k1_c.zig");
+    _ = @import("precompile_compat.zig");
+    _ = @import("node/sender_recovery.zig");
     _ = @import("hardfork_schedule.zig");
     _ = @import("blob_fee.zig");
     _ = @import("blob_kzg.zig");
@@ -87,6 +93,9 @@ test {
     _ = @import("console_log_fuzz_test.zig");
     _ = @import("mpt_proof.zig");
     _ = @import("incremental_trie.zig");
+    _ = @import("account_trie_cache.zig");
+    _ = @import("state_diff.zig");
+    _ = @import("node/engine_pending.zig");
     _ = @import("mining_test.zig");
     _ = @import("cli_test.zig");
     _ = @import("config_test.zig");

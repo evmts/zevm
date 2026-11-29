@@ -1,0 +1,245 @@
+//! Parallel transaction sender recovery for block import.
+//!
+//! ECDSA public-key recovery dominates import time for transfer-heavy blocks
+//! and each recovery is independent, so `recoverSenders` splits a block's
+//! transactions into contiguous chunks and recovers them on up to
+//! `MAX_WORKERS` threads. The result is identical to recovering in order on
+//! one thread: the reported failure is always the lowest failing index.
+//!
+//! Small batches, single-threaded builds, Wasm, and single-core hosts take
+//! the sequential path with no thread overhead.
+
+const std = @import("std");
+const builtin = @import("builtin");
+const primitives = @import("primitives");
+const crypto = @import("crypto");
+const tx_encoding = @import("../transaction_encoding.zig");
+
+/// Batches shorter than this recover on the calling thread.
+pub const PARALLEL_THRESHOLD: usize = 16;
+/// Upper bound on recovery threads, including the calling thread.
+pub const MAX_WORKERS: usize = 8;
+/// Fewest transactions a worker is given; smaller chunks cost more to spawn than to recover.
+const MIN_CHUNK: usize = 8;
+
+const threads_available = !builtin.single_threaded and !builtin.target.cpu.arch.isWasm();
+
+pub const Input = struct {
+    decoded: tx_encoding.DecodedEnvelope,
+    /// False leaves `out[i]` untouched, for senders the caller sets itself
+    /// (for example impersonated legacy transactions).
+    recover: bool = true,
+};
+
+/// The first transaction, in block order, whose sender did not recover.
+pub const Failure = struct {
+    index: usize,
+    err: anyerror,
+};
+
+/// Recover the sender of every `inputs[i]` with `recover == true` into
+/// `out[i]` under `fork` rules (see `tx_encoding.recoverEnvelopeSenderForFork`).
+/// Returns null on success, or the lowest-index failure. `allocator` is used
+/// only on the sequential path; parallel workers recover into private arenas
+/// on `std.heap.page_allocator`, so `allocator` need not be thread-safe.
+/// `out.len` must equal `inputs.len`.
+pub fn recoverSenders(
+    allocator: std.mem.Allocator,
+    inputs: []const Input,
+    fork: primitives.Hardfork,
+    out: []primitives.Address,
+) ?Failure {
+    std.debug.assert(inputs.len == out.len);
+    // Comptime gate: single-threaded and Wasm builds never analyze `std.Thread.spawn`.
+    if (comptime !threads_available) return recoverRange(allocator, inputs, fork, out, 0);
+    const workers = workerCount(inputs.len);
+    if (workers <= 1) return recoverRange(allocator, inputs, fork, out, 0);
+    return recoverParallel(inputs, fork, out, workers);
+}
+
+/// Number of threads (calling thread included) used for `count` transactions.
+pub fn workerCount(count: usize) usize {
+    if (!threads_available or count < PARALLEL_THRESHOLD) return 1;
+    const cpus = std.Thread.getCpuCount() catch 1;
+    const by_size = std.math.divCeil(usize, count, MIN_CHUNK) catch 1;
+    return @max(1, @min(@min(cpus, MAX_WORKERS), by_size));
+}
+
+fn recoverRange(
+    allocator: std.mem.Allocator,
+    inputs: []const Input,
+    fork: primitives.Hardfork,
+    out: []primitives.Address,
+    base_index: usize,
+) ?Failure {
+    for (inputs, out, 0..) |input, *sender, i| {
+        if (!input.recover) continue;
+        sender.* = tx_encoding.recoverEnvelopeSenderForFork(allocator, input.decoded, fork) catch |err| {
+            return .{ .index = base_index + i, .err = err };
+        };
+    }
+    return null;
+}
+
+const Chunk = struct {
+    inputs: []const Input,
+    fork: primitives.Hardfork,
+    out: []primitives.Address,
+    base_index: usize,
+    failure: ?Failure = null,
+
+    fn run(self: *Chunk) void {
+        var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+        defer arena.deinit();
+        for (self.inputs, self.out, 0..) |input, *sender, i| {
+            if (!input.recover) continue;
+            defer _ = arena.reset(.retain_capacity);
+            const scratch = arena.allocator();
+            sender.* = tx_encoding.recoverEnvelopeSenderForFork(scratch, input.decoded, self.fork) catch |err| {
+                self.failure = .{ .index = self.base_index + i, .err = err };
+                return;
+            };
+        }
+    }
+};
+
+fn recoverParallel(
+    inputs: []const Input,
+    fork: primitives.Hardfork,
+    out: []primitives.Address,
+    workers: usize,
+) ?Failure {
+    std.debug.assert(workers >= 2 and workers <= MAX_WORKERS);
+    var chunks: [MAX_WORKERS]Chunk = undefined;
+    var threads: [MAX_WORKERS]?std.Thread = [_]?std.Thread{null} ** MAX_WORKERS;
+    const chunk_len = std.math.divCeil(usize, inputs.len, workers) catch inputs.len;
+
+    var start: usize = 0;
+    var used: usize = 0;
+    while (start < inputs.len) : (used += 1) {
+        const end = @min(inputs.len, start + chunk_len);
+        chunks[used] = .{
+            .inputs = inputs[start..end],
+            .fork = fork,
+            .out = out[start..end],
+            .base_index = start,
+        };
+        start = end;
+    }
+    std.debug.assert(used <= workers);
+
+    // Chunk 0 runs on the calling thread; a chunk whose thread fails to
+    // spawn runs there too, so a spawn failure only costs parallelism.
+    for (chunks[1..used], threads[1..used]) |*chunk, *thread| {
+        thread.* = std.Thread.spawn(.{}, Chunk.run, .{chunk}) catch null;
+    }
+    chunks[0].run();
+    for (chunks[1..used], threads[1..used]) |*chunk, thread| {
+        if (thread) |t| t.join() else chunk.run();
+    }
+
+    // Chunks are in block order, and each stops at its own first failure.
+    for (chunks[0..used]) |chunk| {
+        if (chunk.failure) |failure| return failure;
+    }
+    return null;
+}
+
+const TestBlock = struct {
+    inputs: []Input,
+    expected: []primitives.Address,
+
+    fn deinit(self: *TestBlock, allocator: std.mem.Allocator) void {
+        allocator.free(self.inputs);
+        allocator.free(self.expected);
+    }
+};
+
+fn testPrivateKey(index: usize) [32]u8 {
+    var key = [_]u8{0} ** 32;
+    key[0] = 0x5A;
+    std.mem.writeInt(u64, key[24..32], @as(u64, index) + 1, .big);
+    return key;
+}
+
+fn makeTestBlock(allocator: std.mem.Allocator, count: usize) !TestBlock {
+    const inputs = try allocator.alloc(Input, count);
+    errdefer allocator.free(inputs);
+    const expected = try allocator.alloc(primitives.Address, count);
+    errdefer allocator.free(expected);
+    for (inputs, expected, 0..) |*input, *signer, i| {
+        const key = testPrivateKey(i % 12);
+        const unsigned = primitives.Transaction.LegacyTransaction{
+            .nonce = i,
+            .gas_price = 1_000_000_000,
+            .gas_limit = 21_000,
+            .to = primitives.Address{ .bytes = [_]u8{0x22} ** 20 },
+            .value = i,
+            .data = &.{},
+            .v = 0,
+            .r = [_]u8{0} ** 32,
+            .s = [_]u8{0} ** 32,
+        };
+        const signed = try tx_encoding.signLegacyTransaction(allocator, unsigned, key, 1);
+        input.* = .{ .decoded = .{ .legacy = signed } };
+        signer.* = (try crypto.Crypto.unaudited_getPublicKey(key)).toAddress();
+    }
+    return .{ .inputs = inputs, .expected = expected };
+}
+
+test "recoverSenders parallel result equals sequential recovery" {
+    const allocator = std.testing.allocator;
+    var block = try makeTestBlock(allocator, 96);
+    defer block.deinit(allocator);
+
+    const parallel = try allocator.alloc(primitives.Address, block.inputs.len);
+    defer allocator.free(parallel);
+    const sequential = try allocator.alloc(primitives.Address, block.inputs.len);
+    defer allocator.free(sequential);
+
+    try std.testing.expect(recoverSenders(allocator, block.inputs, .CANCUN, parallel) == null);
+    try std.testing.expect(recoverRange(allocator, block.inputs, .CANCUN, sequential, 0) == null);
+    for (block.expected, parallel, sequential) |want, got_parallel, got_sequential| {
+        try std.testing.expectEqualSlices(u8, &want.bytes, &got_parallel.bytes);
+        try std.testing.expectEqualSlices(u8, &want.bytes, &got_sequential.bytes);
+    }
+}
+
+test "recoverSenders reports the lowest failing index" {
+    const allocator = std.testing.allocator;
+    var block = try makeTestBlock(allocator, 80);
+    defer block.deinit(allocator);
+    // Break two signatures in different chunks; the earlier one must win.
+    for ([_]usize{ 61, 37 }) |index| {
+        block.inputs[index].decoded.legacy.s = [_]u8{0} ** 32;
+    }
+    const out = try allocator.alloc(primitives.Address, block.inputs.len);
+    defer allocator.free(out);
+
+    const failure = recoverSenders(allocator, block.inputs, .CANCUN, out) orelse return error.TestExpectedFailure;
+    try std.testing.expectEqual(@as(usize, 37), failure.index);
+    try std.testing.expectEqual(error.InvalidSignature, failure.err);
+}
+
+test "recoverSenders skips inputs the caller resolves and handles small batches" {
+    const allocator = std.testing.allocator;
+    var block = try makeTestBlock(allocator, 4);
+    defer block.deinit(allocator);
+    block.inputs[2].recover = false;
+    block.inputs[2].decoded.legacy.s = [_]u8{0} ** 32;
+    const placeholder = primitives.Address{ .bytes = [_]u8{0xEE} ** 20 };
+    var out = [_]primitives.Address{placeholder} ** 4;
+
+    try std.testing.expectEqual(@as(usize, 1), workerCount(block.inputs.len));
+    try std.testing.expect(recoverSenders(allocator, block.inputs, .CANCUN, &out) == null);
+    try std.testing.expectEqualSlices(u8, &placeholder.bytes, &out[2].bytes);
+    try std.testing.expectEqualSlices(u8, &block.expected[3].bytes, &out[3].bytes);
+}
+
+test "workerCount stays within bounds" {
+    try std.testing.expectEqual(@as(usize, 1), workerCount(0));
+    try std.testing.expectEqual(@as(usize, 1), workerCount(PARALLEL_THRESHOLD - 1));
+    const many = workerCount(10_000);
+    try std.testing.expect(many >= 1 and many <= MAX_WORKERS);
+    try std.testing.expect(workerCount(PARALLEL_THRESHOLD) <= PARALLEL_THRESHOLD / MIN_CHUNK);
+}

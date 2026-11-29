@@ -558,6 +558,26 @@ async function startZevmDocker({ genesisPath, jwtPath, rpcPort, enginePort, imag
   };
 }
 
+// Aggregate the telemetry rows recorded for one block number (newPayload plus
+// any forkchoice replay) into the `{ totalBlocksRecorded, summary }` shape a
+// freshly reset `zevm_telemetry` snapshot has.
+function blockTelemetry(snapshot, blockNumber) {
+  const rows = (snapshot.recentBlocks || []).filter((b) => b.blockNumber === blockNumber);
+  const summary = { stagesNs: {}, counters: {} };
+  for (const row of rows) {
+    for (const group of ['stagesNs', 'counters']) {
+      for (const [k, v] of Object.entries(row[group] || {})) summary[group][k] = (summary[group][k] || 0) + v;
+    }
+  }
+  return {
+    enabled: snapshot.enabled,
+    totalBlocksRecorded: rows.length,
+    kinds: rows.map((r) => r.kind),
+    summary,
+    recentBlocks: rows,
+  };
+}
+
 async function startZevm({ genesisPath, jwtPath, rpcPort, enginePort, profile = false, binPath = null }) {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'zevm-bench-zevm-'));
   const cfgPath = path.join(tmpDir, 'zevm.json');
@@ -746,9 +766,17 @@ async function benchmarkClient(clientKey, genesisPath, jwtPath, bundle) {
     }
 
     const results = [];
+    // Nodes started from an external genesis refuse dev mutators such as
+    // zevm_resetTelemetry. Without a reset, per-block telemetry comes from the
+    // `recentBlocks` ring filtered by block number (see blockTelemetry).
+    let canResetTelemetry = client.profile;
     for (const item of bundle.sealed) {
-      if (client.profile) {
-        await rpcCall(rpcPort, 'zevm_resetTelemetry', []);
+      if (canResetTelemetry) {
+        try {
+          await rpcCall(rpcPort, 'zevm_resetTelemetry', []);
+        } catch {
+          canResetTelemetry = false;
+        }
       }
 
       const np = await rpcCall(enginePort, 'engine_newPayloadV3', [
@@ -777,7 +805,8 @@ async function benchmarkClient(clientKey, genesisPath, jwtPath, bundle) {
       const totalMs = np.dtMs + fcu.dtMs;
       let telemetry = null;
       if (client.profile) {
-        telemetry = (await rpcCall(rpcPort, 'zevm_telemetry', [])).result;
+        const snapshot = (await rpcCall(rpcPort, 'zevm_telemetry', [])).result;
+        telemetry = canResetTelemetry ? snapshot : blockTelemetry(snapshot, Number(BigInt(item.payload.blockNumber)));
       }
 
       results.push({

@@ -4,6 +4,7 @@ const state_manager = @import("state-manager");
 const guillotine_mini = @import("guillotine_mini");
 const tx_processor = @import("tx_processor.zig");
 const block_builder = @import("block_builder.zig");
+const account_trie_cache = @import("account_trie_cache.zig");
 const evm_backend = @import("evm_backend.zig");
 const host_adapter = @import("host_adapter.zig");
 const dev_runtime = @import("rpc/dev_runtime.zig");
@@ -54,6 +55,7 @@ pub const MiningBlockOptions = struct {
     block_hooks: ?guillotine_mini.BlockHooks = null,
     reusable_evm: ?*evm_backend.ReusableEvm = null,
     storage_trie_cache: ?*block_builder.StorageTrieCache = null,
+    account_trie_cache: ?*account_trie_cache.AccountTrieCache = null,
 };
 
 pub fn resolveHardfork(block_number: u64, timestamp: u64) primitives.Hardfork {
@@ -379,6 +381,7 @@ pub const MiningCoordinator = struct {
                 .block_hooks = options.block_hooks,
                 .reusable_evm = options.reusable_evm,
                 .storage_trie_cache = options.storage_trie_cache,
+                .account_trie_cache = options.account_trie_cache,
             },
         );
         errdefer result.deinit(allocator);

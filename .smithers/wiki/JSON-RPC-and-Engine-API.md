@@ -25,3 +25,15 @@ See [[Overview]], [[Execution-Engine]], and `docs/specs/json-rpc-contract.md`.
 ## Hive `ethereum/rpc-compat` Parity
 
 `tools/hive_rpc_compat_smoke.js` builds `tools/hive/zevm-client/` and runs the official `lib/execution-apis` `rpc-compat` transcripts against a real ZEVM container. Block responses strictly match the `execution-apis` `Block` schema (omitting extra `totalDifficulty` fields).
+
+## Engine Payload Import Pipeline
+
+`engine_newPayload` executes a block once, and `engine_forkchoiceUpdated` makes it canonical without running it again.
+
+1. `NodeRuntime.importEnginePayloadBlock` (`src/node/runtime.zig`) executes the payload on `engine_import_state`, the post-state of the last valid payload. When the payload's parent is not that state's head, it replays from genesis.
+2. Before the block commits, `materializeImportedBlock` reads the block's undo-log entries. `src/state_diff.zig` turns them into a post-state write set: accounts, storage slots, storage maps, code, and cleared-storage marks. The block's receipts and that write set are appended to `engine_pending` (`src/node/engine_pending.zig`), a chain of up to 64 payloads rooted at a canonical block hash.
+3. `NodeRuntime.setEngineCanonicalHead` extends the canonical head. If the pending chain starts at the current head and reaches the new one, `promoteEnginePendingBlocks` replays the write sets onto `state` and indexes the stored receipts and logs. It runs no transactions and computes no state roots. In any other case it falls back to re-executing the blocks (`materializeCanonicalExtension`) or, on a reorg, to a full replay (`materializeCanonicalStateAndIndexes`). `engine_fcu_fast_path_blocks` and `engine_fcu_replayed_blocks` count the blocks each path handled.
+4. State roots are incremental on every path that keeps a state alive:
+   - `block_builder.StorageTrieCache` follows the storage observer of `state` or `engine_import_state`.
+   - `src/account_trie_cache.zig` keeps the account-level trie. Every round diffs it against the live state, so a revert, reorg, or `anvil_set*` call cannot leave a stale root.
+5. Sender recovery for blocks of 16 or more transactions runs on up to 8 threads (`src/node/sender_recovery.zig`). The calls go to libsecp256k1 (`src/secp256k1_c.zig`), and failures are reported in transaction order.

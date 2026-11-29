@@ -162,6 +162,26 @@ pub fn main() !void {
         }
     }.f, .{});
 
+    try runner.run("tx_encoding/recover_pubkey_zig", &ctx, struct {
+        fn f(c: *Ctx) !void {
+            const tx = c.signed_legacy;
+            const hash = try zevm.transaction_encoding.legacySigningHash(c.allocator, tx);
+            const id: u8 = @intCast((tx.v - 35) % 2);
+            const pubkey = try crypto.secp256k1.recoverPubkeyAllowHighS(&hash, &tx.r, &tx.s, id);
+            std.mem.doNotOptimizeAway(&pubkey);
+        }
+    }.f, .{});
+
+    try runner.run("tx_encoding/recover_pubkey_libsecp256k1", &ctx, struct {
+        fn f(c: *Ctx) !void {
+            const tx = c.signed_legacy;
+            const hash = try zevm.transaction_encoding.legacySigningHash(c.allocator, tx);
+            const id: u8 = @intCast((tx.v - 35) % 2);
+            const pubkey = try zevm.secp256k1_c.recoverPubkey64(&hash, &tx.r, &tx.s, id, false);
+            std.mem.doNotOptimizeAway(&pubkey);
+        }
+    }.f, .{});
+
     try runner.run("tx_encoding/sign_legacy", &ctx, struct {
         fn f(c: *Ctx) !void {
             const signed = try zevm.transaction_encoding.signLegacyTransaction(c.allocator, c.signed_legacy, c.priv_key, 1);
