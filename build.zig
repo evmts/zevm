@@ -170,11 +170,26 @@ pub fn build(b: *std.Build) void {
     const release_binaries_step = b.step("release-binaries", "Build the selected target's release ZEVM CLI under zig-out/dist/<target>/bin");
     const npm_platform_step = b.step("npm-platform-artifacts", "Build the selected target's release Node-API addon under zig-out/npm/prebuilds");
     const wasm_target = b.resolveTargetQuery(.{ .cpu_arch = .wasm32, .os_tag = .wasi });
+    const requested_ecmult_window = b.option(
+        u8,
+        "wasm-ecmult-window",
+        "libsecp256k1 ECMULT_WINDOW_SIZE for the browser reactor, 2..15 (default: 10, a 32 KiB table; 15 is 1 MiB)",
+    ) orelse 10;
+    if (requested_ecmult_window < 2 or requested_ecmult_window > 15) {
+        // Same path as a malformed -D value: the build runner exits non-zero
+        // for every requested step instead of building some of them.
+        std.log.err(
+            "-Dwasm-ecmult-window={d} is out of range: use 2..15 (the vendored table stops at 15)",
+            .{requested_ecmult_window},
+        );
+        b.invalid_user_input = true;
+    }
+    wasm_ecmult_window = std.math.clamp(requested_ecmult_window, 2, 15);
     const wasm_deps = voltaireDependency(b, wasm_target, .ReleaseSmall);
     const wasm_modules = createModuleSet(b, wasm_target, .ReleaseSmall, "zevm_browser", wasm_deps, configureRustCrypto(b, wasm_target, "wasm32-unknown-unknown", .ReleaseSmall, wasm_deps, true), false, null);
     const wasm_root = createCBindingsModule(b, wasm_target, .ReleaseSmall, wasm_modules);
     wasm_root.root_source_file = b.path("src/browser.zig");
-    wasm_root.strip = true;
+    wasm_root.strip = b.option(bool, "wasm-strip", "Strip the browser reactor name section (default: true)") orelse true;
     wasm_root.single_threaded = true;
     wasm_root.export_symbol_names = &.{
         "zevm_alloc",
@@ -199,6 +214,21 @@ pub fn build(b: *std.Build) void {
     reactor.root_module.linkLibrary(wasm_modules.rust_crypto.secp256k1);
     const wasm_install = b.addInstallFile(reactor.getEmittedBin(), "npm/browser/zevm.wasm");
     b.step("wasm", "Build the browser execution reactor").dependOn(&wasm_install.step);
+    // Release size pass. Binaryen is a host tool, not a Zig dependency: the step
+    // fails with a spawn error naming `wasm-opt` when it is not on PATH.
+    const wasm_opt = b.addSystemCommand(&.{
+        "wasm-opt",             "-Oz",
+        "--enable-bulk-memory", "--enable-nontrapping-float-to-int",
+        "--enable-sign-ext",    "--enable-mutable-globals",
+        "--enable-multivalue",
+    });
+    wasm_opt.setName("wasm-opt -Oz zevm.wasm");
+    wasm_opt.addFileArg(reactor.getEmittedBin());
+    const wasm_opt_out = wasm_opt.addPrefixedOutputFileArg("-o", "zevm.wasm");
+    // A separate file: `zig build wasm wasm-opt` must not race two installs to one path.
+    const wasm_opt_install = b.addInstallFile(wasm_opt_out, "npm/browser/zevm.opt.wasm");
+    b.step("wasm-opt", "Also write npm/browser/zevm.opt.wasm via Binaryen wasm-opt -Oz (needs wasm-opt on PATH)")
+        .dependOn(&wasm_opt_install.step);
     const rust_target = rustTargetTriple(target) orelse {
         const failure = b.addFail(if (target.result.cpu.arch == .wasm64)
             "ZEVM does not support wasm64"
@@ -1229,6 +1259,10 @@ fn defaultWantsLto(target: std.Build.ResolvedTarget, optimize: std.builtin.Optim
     return target.result.ofmt != .macho;
 }
 
+/// Set once by `build` before any library is configured. The G table costs
+/// 2^(window - 2) * 128 bytes of incompressible data: 1 MiB at 15, 32 KiB at 10.
+var wasm_ecmult_window: u8 = 10;
+
 /// Bitcoin Core's libsecp256k1 (vendored in Voltaire's libwally-core) with the
 /// recovery module, for transaction sender recovery and ECRECOVER (0x01).
 /// The library has no config header: modules and table sizes are -D flags.
@@ -1250,7 +1284,7 @@ fn addSecp256k1Library(
     const flags: []const []const u8 = &.{
         "-std=c89",
         "-DENABLE_MODULE_RECOVERY=1",
-        "-DECMULT_WINDOW_SIZE=15",
+        b.fmt("-DECMULT_WINDOW_SIZE={d}", .{if (target.result.cpu.arch == .wasm32) wasm_ecmult_window else 15}),
         "-DECMULT_GEN_PREC_BITS=4",
         "-DSECP256K1_STATIC",
         "-fno-sanitize=undefined",

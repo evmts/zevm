@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Shrink the browser reactor's embedded tables. libsecp256k1 uses `ECMULT_WINDOW_SIZE=10`
+  on WASM (32 KiB instead of 1 MiB; override with `-Dwasm-ecmult-window`), and blob and cell
+  KZG proof verification builds verify-only settings from 9,312 bytes of the ceremony file
+  instead of loading all 399,456 bytes and the FK20 proving tables. Native builds are unchanged.
+  `zig build wasm-opt` also writes `zevm.opt.wasm` through an optional Binaryen `-Oz` pass.
 - Light mode serves `eth_subscribe` and `eth_unsubscribe` over WebSocket for `newHeads` and
   `logs`. Each notification is built from data authenticated against a Beacon-verified
   block hash. `newPendingTransactions` returns `-32010` in light mode, which has no

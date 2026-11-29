@@ -57,6 +57,9 @@ Phase 1 installation scope is source-first with pinned native dependency checkou
 - phase 1 defines reproducibility as reproducing ZEVM behavior from the same pin tuple; byte-identical binary hashes across hosts are out of scope
 - successful canonical build installs one artifact at `zig-out/bin/zevm`
 - `zig build wasm` produces the trusted and light execution reactor for the npm browser loader
+- `zig build wasm-opt` additionally writes `zig-out/npm/browser/zevm.opt.wasm`, the same reactor after Binaryen `wasm-opt -Oz`; it requires `wasm-opt` on `PATH` and fails when the tool is absent; release packaging ships the plain `zig build wasm` output
+- the browser reactor links libsecp256k1 with `ECMULT_WINDOW_SIZE=10` (a 32 KiB generator table; native builds keep 15, a 1 MiB table); `-Dwasm-ecmult-window=<2..15>` overrides it, and a value outside that range fails every build step
+- the browser reactor verifies blob and cell KZG proofs with verify-only settings built from 9,312 bytes of the 399,456 byte ceremony file (64 monomial G1 points and 65 G2 points); it contains no commitment or proof generation, so the Lagrange points and FK20 tables are not loaded; the subset's SHA-256 is checked at compile time
 - `zig build release-binaries`, `zig build c-ffi`, and `zig build npm-platform-artifacts` produce release-style CLI, C ABI, and N-API artifacts for the selected target
 - multi-platform distribution is produced by running release artifact commands in an OS/architecture matrix; one-host cross-compilation guarantees remain out of scope
 - ZEVM guarantees this repository source-build path that produces one `zevm` binary from source and the pinned `.deps/` checkouts

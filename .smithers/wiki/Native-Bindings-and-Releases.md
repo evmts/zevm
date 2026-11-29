@@ -11,7 +11,7 @@ See [[Overview]], [[Architecture]], and [[Smithers-Factory-and-Trust]].
 
 - **C ABI:** `include/zevm.h` + `src/c_bindings.zig`, verified by `zig build c-smoke` (`tools/c_smoke.c`) and `zig build fuzz-c-abi`.
 - **Node-API (`@evmts/zevm`):** `npm/zevm/native/zevm_napi.c` + `npm/zevm/src/index.js` + 11 optional platform packages under `npm/platforms/*` (`darwin`, `linux` gnu/musl, `freebsd`, `win32` msvc), verified by `zig build npm-smoke`.
-- **Browser WebAssembly:** `src/browser.zig` + `npm/zevm/src/browser.js`, built with `zig build wasm` and exercised in Node and Chromium smoke tests during release packing.
+- **Browser WebAssembly:** `src/browser.zig` + `npm/zevm/src/browser.js`, built with `zig build wasm` (`zig build wasm-opt` also writes `zevm.opt.wasm` through Binaryen `-Oz`) and exercised in Node and Chromium smoke tests during release packing. The reactor uses a 32 KiB secp256k1 table (`-Dwasm-ecmult-window`) and verify-only KZG settings from `src/browser_kzg_setup.zig`. From a checkout, `node npm/zevm/scripts/browser-smoke.mjs` sends a public blob transaction through the reactor, `node npm/zevm/scripts/browser-bench.mjs [zevm.wasm]` checks 153 precompile vectors and prints timings, and `node tools/measure_artifacts.mjs --wasm-only --wasm <file>` prints raw, gzip, and brotli sizes.
 
 ## Automated Release & Docs Pipeline
 

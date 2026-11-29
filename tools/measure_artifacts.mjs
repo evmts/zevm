@@ -19,6 +19,8 @@ let safeBin = "zig-out/meas-safe/bin/zevm";
 let smallBin = "zig-out/meas-small/bin/zevm";
 let cffiDir = "zig-out/meas-cffi/lib";
 let wasmPath = "zig-out/meas-wasm/npm/browser/zevm.wasm";
+// --wasm-only measures the browser reactor alone: no native binaries are read or started.
+let wasmOnly = false;
 
 for (let i = 0; i < args.length; i++) {
   const a = args[i];
@@ -29,6 +31,7 @@ for (let i = 0; i < args.length; i++) {
   else if (a === "--small-bin") smallBin = args[++i];
   else if (a === "--cffi-dir") cffiDir = args[++i];
   else if (a === "--wasm") wasmPath = args[++i];
+  else if (a === "--wasm-only") wasmOnly = true;
 }
 
 function fmtBytes(n) {
@@ -94,6 +97,57 @@ function measureFile(filePath, includeBrotli = false) {
     res.brotli_bytes = zlib.brotliCompressSync(buf).length;
   }
   return res;
+}
+
+// Byte size of each WebAssembly section, keyed by section name (custom sections by their own name).
+// Returns null for a file that is not a complete WebAssembly module.
+function wasmSections(buf) {
+  const names = ["custom", "type", "import", "function", "table", "memory", "global", "export", "start",
+    "element", "code", "data", "data_count"];
+  // Returns null at the end of the buffer, so a truncated file cannot loop forever.
+  const leb = (offset) => {
+    let value = 0;
+    for (let shift = 0; shift < 35; shift += 7) {
+      if (offset >= buf.length) return null;
+      const byte = buf[offset++];
+      value += (byte & 0x7f) * 2 ** shift;
+      if (byte < 0x80) return [value, offset];
+    }
+    return null;
+  };
+  if (buf.length < 8 || buf.readUInt32LE(0) !== 0x6d736100) return null;
+  const sections = {};
+  let offset = 8;
+  while (offset < buf.length) {
+    const id = buf[offset];
+    const header = leb(offset + 1);
+    if (!header || header[1] + header[0] > buf.length) return null;
+    const [size, body] = header;
+    let name = names[id] ?? `section_${id}`;
+    if (id === 0) {
+      const label = leb(body);
+      if (!label || label[1] + label[0] > body + size) return null;
+      name = `custom:${buf.toString("utf8", label[1], label[1] + label[0])}`;
+    }
+    sections[name] = (sections[name] ?? 0) + size;
+    offset = body + size;
+  }
+  return sections;
+}
+
+// Browser reactor: raw, gzip -9 and brotli -q11 sizes plus the section split.
+function measureWasm(filePath) {
+  if (!fs.existsSync(filePath)) return null;
+  const buf = fs.readFileSync(filePath);
+  return {
+    path: filePath,
+    raw_bytes: buf.length,
+    gzip_bytes: zlib.gzipSync(buf, { level: 9 }).length,
+    brotli_bytes: zlib.brotliCompressSync(buf, {
+      params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 11, [zlib.constants.BROTLI_PARAM_SIZE_HINT]: buf.length },
+    }).length,
+    wasm_sections: wasmSections(buf),
+  };
 }
 
 function measureStartup(filePath, runs = 15) {
@@ -329,15 +383,15 @@ const report = {
   schemaVersion: "zevm-artifacts.v1",
   timestamp: new Date().toISOString(),
   platform: `${process.arch}-${process.platform}`,
-  artifacts: {
+  artifacts: wasmOnly ? { browser_wasm: measureWasm(wasmPath) } : {
     cli_release_fast: measureBinary(fastBin),
     cli_release_safe: measureBinary(safeBin),
     cli_release_small: measureBinary(smallBin),
     libzevm_static: measureFile(path.join(cffiDir, "libzevm.a")),
     libzevm_dynamic: measureBinary(path.join(cffiDir, process.platform === "darwin" ? "libzevm.dylib" : "libzevm.so")),
-    browser_wasm: measureFile(wasmPath, true),
+    browser_wasm: measureWasm(wasmPath),
   },
-  runtime: {
+  runtime: wasmOnly ? {} : {
     cli_fast_startup: measureStartup(fastBin),
     cli_safe_startup: measureStartup(safeBin),
     live_devnet_fast: await measureLiveNode(fastBin),
@@ -359,6 +413,14 @@ for (const [k, v] of Object.entries(report.artifacts)) {
   const gzStr = v.gzip_bytes != null ? ` | gz: ${fmtBytes(v.gzip_bytes)}` : "";
   const brStr = v.brotli_bytes != null ? ` | br: ${fmtBytes(v.brotli_bytes)}` : "";
   console.log(`  ${k.padEnd(20)} raw: ${fmtBytes(v.raw_bytes)}${stripStr}${gzStr}${brStr} ${rawDelta}`);
+  if (v.wasm_sections === null) console.log("    sections: not a complete WebAssembly module");
+  if (v.wasm_sections) {
+    const gzDelta = fmtDeltaBytes(v.gzip_bytes, b?.gzip_bytes);
+    const brDelta = fmtDeltaBytes(v.brotli_bytes, b?.brotli_bytes);
+    if (gzDelta) console.log(`    vs baseline: gz ${gzDelta}  br ${brDelta}`);
+    const split = ["code", "data"].map((name) => `${name}=${fmtBytes(v.wasm_sections[name] ?? 0)}`).join("  ");
+    console.log(`    sections: ${split}`);
+  }
   if (v.sections && Object.keys(v.sections).length > 0) {
     const s = v.sections;
     console.log(

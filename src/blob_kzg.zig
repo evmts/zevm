@@ -1,9 +1,12 @@
 const std = @import("std");
+const builtin = @import("builtin");
+const browser_kzg_setup = @import("browser_kzg_setup.zig");
 const crypto = @import("crypto");
 const transaction_encoding = @import("transaction_encoding.zig");
 const ckzg = @cImport(@cInclude("ckzg.h"));
 
 const KZG_PRECOMPUTE: u64 = 8;
+const verify_only_target = builtin.target.cpu.arch.isWasm();
 
 const CELL_INDICES: [ckzg.CELLS_PER_EXT_BLOB]u64 = blk: {
     var indices: [ckzg.CELLS_PER_EXT_BLOB]u64 = undefined;
@@ -18,6 +21,9 @@ pub const Verifier = struct {
     settings: ckzg.KZGSettings = undefined,
     initialized: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     mutex: std.Thread.Mutex = .{},
+    /// Load only the fields verification reads (see `browser_kzg_setup.zig`).
+    /// Always on for WASM, where the full ceremony file is not embedded.
+    verify_only: bool = verify_only_target,
 
     pub fn deinit(self: *Verifier) void {
         self.mutex.lock();
@@ -35,7 +41,7 @@ pub const Verifier = struct {
         self.mutex.lock();
         defer self.mutex.unlock();
         if (!self.initialized.load(.monotonic)) {
-            self.settings = try loadSettings(allocator);
+            self.settings = try loadSettings(allocator, self.verify_only);
             self.initialized.store(true, .release);
         }
         return &self.settings;
@@ -149,8 +155,24 @@ fn check(result: ckzg.C_KZG_RET) !void {
     };
 }
 
-fn loadSettings(allocator: std.mem.Allocator) !ckzg.KZGSettings {
+fn loadSettings(allocator: std.mem.Allocator, verify_only: bool) !ckzg.KZGSettings {
     _ = allocator;
+    // The condition is comptime-true on WASM, so the full loader and the
+    // 399,456 byte ceremony file it reads are never compiled into the reactor.
+    return if (verify_only_target or verify_only) loadVerifyOnlySettings() else loadFullSettings();
+}
+
+fn loadVerifyOnlySettings() !ckzg.KZGSettings {
+    var subset: ckzg.KZGSettings = undefined;
+    browser_kzg_setup.load(ckzg, &subset) catch |err| return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.InvalidTrustedSetup => error.KzgFailure,
+    };
+    std.debug.assert(subset.g2_values_monomial != null and subset.brp_roots_of_unity != null);
+    return subset;
+}
+
+fn loadFullSettings() !ckzg.KZGSettings {
     try crypto.kzg_trusted_setup.verifyBinaryIntegrity();
     const bin = crypto.kzg_trusted_setup.binary_data;
     const lagrange_len = 4096 * 48;
@@ -200,4 +222,49 @@ test "both v0 blob proof and v1 cell proof formats verify the zero polynomial an
         sidecars[0].blob[31] = 1;
         try std.testing.expectError(error.InvalidBlobProof, verifier.verify(allocator, sidecars[0..1]));
     }
+}
+
+test "verify-only browser KZG setup accepts real blob and cell proofs and rejects tampering" {
+    const allocator = std.testing.allocator;
+    var prover = try loadSettings(allocator, false);
+    defer ckzg.free_trusted_setup(&prover);
+
+    const sidecars = try allocator.alloc(transaction_encoding.BlobSidecar, 2);
+    defer allocator.free(sidecars);
+    const cells = try allocator.alloc(ckzg.Cell, ckzg.CELLS_PER_EXT_BLOB);
+    defer allocator.free(cells);
+    var cell_proofs: [2][ckzg.CELLS_PER_EXT_BLOB][48]u8 = undefined;
+    var blob_proofs: [2][48]u8 = undefined;
+    for (sidecars, 0..) |*sidecar, n| {
+        // 4096 distinct canonical field elements: the top byte stays zero.
+        @memset(&sidecar.blob, 0);
+        for (0..ckzg.FIELD_ELEMENTS_PER_BLOB) |i| {
+            const element = @as(u64, i + 1) *% (@as(u64, n) + 3) *% 0x9e3779b97f4a7c15;
+            std.mem.writeInt(u64, sidecar.blob[i * 32 + 24 ..][0..8], element, .big);
+        }
+        try check(ckzg.blob_to_kzg_commitment(@ptrCast(&sidecar.commitment), @ptrCast(&sidecar.blob), &prover));
+        try check(ckzg.compute_blob_kzg_proof(
+            @ptrCast(&blob_proofs[n]),
+            @ptrCast(&sidecar.blob),
+            @ptrCast(&sidecar.commitment),
+            &prover,
+        ));
+        const proofs_out: [*]ckzg.KZGProof = @ptrCast(&cell_proofs[n]);
+        try check(ckzg.compute_cells_and_kzg_proofs(cells.ptr, proofs_out, @ptrCast(&sidecar.blob), &prover));
+    }
+
+    var verifier = Verifier{ .verify_only = true };
+    defer verifier.deinit();
+    inline for (.{ false, true }) |use_cells| {
+        for (sidecars, 0..) |*sidecar, n| {
+            sidecar.proofs = if (use_cells) .{ .cells = cell_proofs[n] } else .{ .blob = blob_proofs[n] };
+        }
+        try verifier.verify(allocator, sidecars[0..1]);
+        try verifier.verify(allocator, sidecars);
+        // A proof for the other blob is a valid point but the wrong opening.
+        sidecars[1].proofs = if (use_cells) .{ .cells = cell_proofs[0] } else .{ .blob = blob_proofs[0] };
+        try std.testing.expectError(error.InvalidBlobProof, verifier.verify(allocator, sidecars));
+        try std.testing.expectError(error.InvalidBlobProof, verifier.verify(allocator, sidecars[1..2]));
+    }
+    try std.testing.expect(verifier.settings.g1_values_lagrange_brp == null);
 }
