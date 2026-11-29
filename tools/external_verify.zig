@@ -99,6 +99,9 @@ const VerifyOptions = struct {
     latest_fork_state: bool = false,
     latest_fork_state_archive: []const u8 = latest_fork_state_archive_path,
     latest_fork_state_baseline: []const u8 = latest_fork_state_baseline_path,
+    /// When set, the latest-fork report writes one tab-separated line per
+    /// failed post case (fork, category, error, fixture label) to this path.
+    latest_fork_state_failures: ?[]const u8 = null,
 };
 
 const ProgressState = struct {
@@ -281,6 +284,8 @@ fn parseVerifyOptions(allocator: std.mem.Allocator, args: []const []const u8) !V
             options.latest_fork_state_archive = arg["--latest-fork-state-archive=".len..];
         } else if (std.mem.startsWith(u8, arg, "--latest-fork-state-baseline=")) {
             options.latest_fork_state_baseline = arg["--latest-fork-state-baseline=".len..];
+        } else if (std.mem.startsWith(u8, arg, "--latest-fork-state-failures=")) {
+            options.latest_fork_state_failures = arg["--latest-fork-state-failures=".len..];
         } else {
             return VerifyError.InvalidArgument;
         }
@@ -822,6 +827,8 @@ fn runLegacyStatePostCase(
 
     const block_ctx = try blockContextFromFixture(fixture, hardfork);
     var adapter = zevm.host_adapter.HostAdapter{ .state = &sm };
+    var tx_options = tx.options.withHardfork(hardfork);
+    tx_options.remaining_block_blob_gas = stateTestBlockBlobGas(hardfork, block_ctx.block_timestamp);
     const receipt_result = zevm.tx_processor.processTransactionWithOptions(
         allocator,
         &sm,
@@ -829,7 +836,7 @@ fn runLegacyStatePostCase(
         tx.sender,
         tx.tx,
         block_ctx,
-        tx.options.withHardfork(hardfork),
+        tx_options,
     );
 
     if (post_case.object.get("expectException")) |expected_exception| {
@@ -844,6 +851,14 @@ fn runLegacyStatePostCase(
 
     try assertLegacyStateRoot(allocator, &sm, hardfork, block_ctx.block_coinbase, try field(fixture, "pre"), post_case, indexes, dump_state_on_mismatch);
     try assertLegacyLogsHash(allocator, receipt.logs, post_case);
+}
+
+/// Blob gas budget of the block a state test models: its transaction is the
+/// only one in the block, so the whole `max_blob_gas` of the fixture fork's
+/// mainnet blob schedule is available. Null before Cancun.
+fn stateTestBlockBlobGas(hardfork: guillotine_mini.Hardfork, timestamp: u64) ?u64 {
+    if (hardfork.isBefore(.CANCUN)) return null;
+    return zevm.blob_fee.blobParamsForFork(zevm.hardfork_schedule.MAINNET_CHAIN_CONFIG, hardfork, timestamp).max_blob_gas;
 }
 
 // ---------------------------------------------------------------------------
@@ -883,8 +898,12 @@ const LatestForkStateTally = struct {
 const LatestForkStateReport = struct {
     tallies: std.StringArrayHashMapUnmanaged(LatestForkStateTally) = .empty,
     other_fork_cases: usize = 0,
+    /// One `fork\tcategory\terror\tlabel` line per failed post case, in run order.
+    failures: std.ArrayList([]const u8) = .empty,
 
     fn deinit(self: *LatestForkStateReport, allocator: std.mem.Allocator) void {
+        for (self.failures.items) |line| allocator.free(line);
+        self.failures.deinit(allocator);
         for (self.tallies.keys(), self.tallies.values()) |key, entry| {
             allocator.free(key);
             allocator.free(entry.category);
@@ -909,6 +928,27 @@ const LatestForkStateReport = struct {
             entry.value_ptr.* = .{ .fork = fork_name, .category = try allocator.dupe(u8, category) };
         }
         return entry.value_ptr;
+    }
+
+    fn recordFailure(
+        self: *LatestForkStateReport,
+        allocator: std.mem.Allocator,
+        fork: []const u8,
+        category: []const u8,
+        err: anyerror,
+        label: []const u8,
+    ) !void {
+        const line = try std.fmt.allocPrint(allocator, "{s}\t{s}\t{s}\t{s}\n", .{ fork, category, @errorName(err), label });
+        errdefer allocator.free(line);
+        try self.failures.append(allocator, line);
+    }
+
+    /// Writes the failure lines to `path`, replacing the file. An empty file
+    /// means the run had no failures.
+    fn writeFailures(self: *const LatestForkStateReport, path: []const u8) !void {
+        var file = try std.fs.createFileAbsolute(path, .{ .truncate = true });
+        defer file.close();
+        for (self.failures.items) |line| try file.writeAll(line);
     }
 
     fn get(self: *const LatestForkStateReport, allocator: std.mem.Allocator, fork: []const u8, category: []const u8) !?LatestForkStateTally {
@@ -1008,6 +1048,12 @@ fn runLatestForkStateReport(allocator: std.mem.Allocator, repo_root: []const u8,
 
     report.sort();
     printLatestForkStateReport(&report);
+    if (ctx.options.latest_fork_state_failures) |relative_path| {
+        const failures_path = try resolveRepoPath(allocator, repo_root, relative_path);
+        defer allocator.free(failures_path);
+        try report.writeFailures(failures_path);
+        std.debug.print("latest-fork-state: wrote {d} failures to {s}\n", .{ report.failures.items.len, relative_path });
+    }
 
     const full_run = ctx.options.match == null and ctx.options.shard_total == 1;
     if (!full_run) {
@@ -1067,6 +1113,7 @@ fn runLatestForkStateFixture(
             } else |err| {
                 if (err == error.OutOfMemory) return err;
                 tally.failed += 1;
+                try report.recordFailure(allocator, fork_key, category, err, task_label);
                 _ = ctx.progress.failed.fetchAdd(1, .monotonic);
                 ctx.progress.clearCurrentTask();
                 std.debug.print("latest-fork-state: FAIL #{d} fixture=\"{s}\" error={s}\n", .{ task_id, task_label, @errorName(err) });
@@ -2588,24 +2635,32 @@ fn expectFixtureTxError(
     exception_match: ExceptionMatch,
 ) !void {
     if (expected_exception != .string) return VerifyError.InvalidFixture;
-    const expected = txErrorFromFixtureException(expected_exception.string);
-    if (expected == null and exception_match == .exact) return VerifyError.InvalidFixture;
-    if (actual) |receipt| {
+    const rejection = if (actual) |receipt| {
         var owned_receipt = receipt;
         owned_receipt.deinit(allocator);
         return VerifyError.UnexpectedTransactionResult;
-    } else |err| {
-        if (expected) |expected_err| {
-            if (err != expected_err) return VerifyError.UnexpectedTransactionResult;
-        }
+    } else |err| err;
+
+    // EEST joins the exceptions a fixture accepts with `|`. The rejection
+    // must be one of them. A name without a `TxError` mapping cannot be
+    // compared: `.exact` refuses the fixture, `.any_rejection` accepts.
+    var unmapped = false;
+    var names = std.mem.splitScalar(u8, expected_exception.string, '|');
+    while (names.next()) |name| {
+        const expected = txErrorFromFixtureException(name) orelse {
+            unmapped = true;
+            continue;
+        };
+        if (rejection == expected) return;
     }
+    if (!unmapped) return VerifyError.UnexpectedTransactionResult;
+    if (exception_match == .exact) return VerifyError.InvalidFixture;
 }
 
 /// How a fixture's `expectException` is compared with ZEVM's rejection.
 /// `.exact` requires a mapped exception name and the matching `TxError`.
 /// `.any_rejection` also accepts any rejection for exception names that have
-/// no `TxError` mapping (for example EEST `TransactionException.*` names);
-/// the post-state root check still applies.
+/// no `TxError` mapping; the post-state root check still applies.
 const ExceptionMatch = enum { exact, any_rejection };
 
 fn txErrorFromFixtureException(name: []const u8) ?zevm.tx_processor.TxError {
@@ -2619,8 +2674,32 @@ fn txErrorFromFixtureException(name: []const u8) ?zevm.tx_processor.TxError {
     if (std.ascii.eqlIgnoreCase(name, "TR_TipGtFeeCap")) return zevm.tx_processor.TxError.TipExceedsFeeCap;
     if (std.ascii.eqlIgnoreCase(name, "TR_NoFunds")) return zevm.tx_processor.TxError.InsufficientBalance;
     if (std.ascii.eqlIgnoreCase(name, "TR_GasLimitReached")) return zevm.tx_processor.TxError.BlockGasLimitExceeded;
+    const prefix = "TransactionException.";
+    if (!std.mem.startsWith(u8, name, prefix)) return null;
+    for (eest_transaction_exceptions) |entry| {
+        if (std.mem.eql(u8, name[prefix.len..], entry.name)) return entry.err;
+    }
     return null;
 }
+
+const EestTransactionException = struct { name: []const u8, err: zevm.tx_processor.TxError };
+
+/// EEST `TransactionException.*` names and the `TxError` ZEVM rejects with.
+/// ZEVM has no dedicated error for a maximal nonce or an overflowing gas
+/// cost: it reports the nonce mismatch and the unaffordable cost they imply.
+const eest_transaction_exceptions = [_]EestTransactionException{
+    .{ .name = "SENDER_NOT_EOA", .err = zevm.tx_processor.TxError.SenderNotEOA },
+    .{ .name = "INSUFFICIENT_ACCOUNT_FUNDS", .err = zevm.tx_processor.TxError.InsufficientBalance },
+    .{ .name = "GASLIMIT_PRICE_PRODUCT_OVERFLOW", .err = zevm.tx_processor.TxError.InsufficientBalance },
+    .{ .name = "INSUFFICIENT_MAX_FEE_PER_GAS", .err = zevm.tx_processor.TxError.GasPriceBelowBaseFee },
+    .{ .name = "PRIORITY_GREATER_THAN_MAX_FEE_PER_GAS", .err = zevm.tx_processor.TxError.TipExceedsFeeCap },
+    .{ .name = "GAS_ALLOWANCE_EXCEEDED", .err = zevm.tx_processor.TxError.BlockGasLimitExceeded },
+    .{ .name = "NONCE_IS_MAX", .err = zevm.tx_processor.TxError.NonceMismatch },
+    .{ .name = "TYPE_3_TX_BLOB_COUNT_EXCEEDED", .err = zevm.tx_processor.TxError.TooManyBlobs },
+    .{ .name = "TYPE_3_TX_CONTRACT_CREATION", .err = zevm.tx_processor.TxError.ContractCreationNotAllowed },
+    .{ .name = "TYPE_3_TX_INVALID_BLOB_VERSIONED_HASH", .err = zevm.tx_processor.TxError.InvalidBlobVersionedHash },
+    .{ .name = "TYPE_3_TX_ZERO_BLOBS", .err = zevm.tx_processor.TxError.EmptyBlobHashes },
+};
 
 fn parseAddressValue(value: std.json.Value) !primitives.Address {
     if (value != .string) return VerifyError.InvalidAddress;
@@ -2866,6 +2945,55 @@ test "unmapped expectException names accept any rejection only in any_rejection 
     try std.testing.expectError(VerifyError.InvalidFixture, expectFixtureTxError(allocator, unmapped, rejected, .exact));
     const mapped = std.json.Value{ .string = "TR_NoFunds" };
     try std.testing.expectError(VerifyError.UnexpectedTransactionResult, expectFixtureTxError(allocator, mapped, rejected, .any_rejection));
+}
+
+test "expectException alternatives accept any listed rejection and no other" {
+    const allocator = std.testing.allocator;
+    const Result = zevm.tx_processor.TxError!primitives.Receipt.Receipt;
+    const either = std.json.Value{
+        .string = "TransactionException.INSUFFICIENT_ACCOUNT_FUNDS|TransactionException.INTRINSIC_GAS_TOO_LOW",
+    };
+    const no_funds: Result = zevm.tx_processor.TxError.InsufficientBalance;
+    const intrinsic: Result = zevm.tx_processor.TxError.IntrinsicGasExceedsLimit;
+    const nonce: Result = zevm.tx_processor.TxError.NonceMismatch;
+    try expectFixtureTxError(allocator, either, no_funds, .any_rejection);
+    try expectFixtureTxError(allocator, either, intrinsic, .exact);
+    try std.testing.expectError(VerifyError.UnexpectedTransactionResult, expectFixtureTxError(allocator, either, nonce, .any_rejection));
+
+    const blob_count = std.json.Value{ .string = "TransactionException.TYPE_3_TX_BLOB_COUNT_EXCEEDED" };
+    const too_many: Result = zevm.tx_processor.TxError.TooManyBlobs;
+    try expectFixtureTxError(allocator, blob_count, too_many, .exact);
+    try std.testing.expectError(VerifyError.UnexpectedTransactionResult, expectFixtureTxError(allocator, blob_count, no_funds, .any_rejection));
+}
+
+test "state test blob gas budget follows the fixture fork" {
+    try std.testing.expectEqual(@as(?u64, null), stateTestBlockBlobGas(.SHANGHAI, 1000));
+    try std.testing.expectEqual(@as(?u64, 6 * zevm.blob_fee.GAS_PER_BLOB), stateTestBlockBlobGas(.CANCUN, 1000));
+    try std.testing.expectEqual(@as(?u64, 9 * zevm.blob_fee.GAS_PER_BLOB), stateTestBlockBlobGas(.PRAGUE, 1000));
+}
+
+test "latest-fork state report writes one line per failure" {
+    const allocator = std.testing.allocator;
+    var report = LatestForkStateReport{};
+    defer report.deinit(allocator);
+    try report.recordFailure(allocator, "Cancun", "stCreate2", VerifyError.UnexpectedState, "a.json :: a :: Cancun post=0");
+    try report.recordFailure(allocator, "Prague", "stCreate2", VerifyError.UnexpectedTransactionResult, "b.json :: b :: Prague post=1");
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    defer allocator.free(dir_path);
+    const path = try std.fs.path.join(allocator, &.{ dir_path, "failures.tsv" });
+    defer allocator.free(path);
+    try report.writeFailures(path);
+
+    const written = try tmp.dir.readFileAlloc(allocator, "failures.tsv", 4096);
+    defer allocator.free(written);
+    try std.testing.expectEqualStrings(
+        "Cancun\tstCreate2\tUnexpectedState\ta.json :: a :: Cancun post=0\n" ++
+            "Prague\tstCreate2\tUnexpectedTransactionResult\tb.json :: b :: Prague post=1\n",
+        written,
+    );
 }
 
 test "latest-fork state baseline flags categories below their floor" {

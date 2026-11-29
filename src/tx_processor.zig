@@ -75,6 +75,11 @@ pub const ProcessTransactionOptions = struct {
     /// Gas still available in the block. A transaction whose gas limit exceeds
     /// it is rejected with `BlockGasLimitExceeded` before any state change.
     remaining_block_gas: ?u64 = null,
+    /// Blob gas still available in the block: the fork's `max_blob_gas` minus
+    /// the blob gas of earlier transactions (EIP-4844, raised by EIP-7691). A
+    /// blob transaction that needs more is rejected with `TooManyBlobs` before
+    /// any state change. Null leaves the block budget to the caller.
+    remaining_block_blob_gas: ?u64 = null,
     /// Canonical transaction hash for the receipt. Typed transactions must
     /// pass it: without it the receipt hash falls back to the legacy envelope
     /// hash of the execution fields, which is only right for legacy transactions.
@@ -106,7 +111,8 @@ pub const ProcessTransactionOptions = struct {
 };
 
 pub const TxError = error{
-    /// EIP-7594 / Fusaka: blob transaction carries more than 6 blobs on Osaka+.
+    /// Blob transaction carries more than 6 blobs on Osaka or later
+    /// (EIP-7594), or more blob gas than the block has left (EIP-4844).
     TooManyBlobs,
     InsufficientBalance,
     NonceMismatch,
@@ -604,6 +610,9 @@ pub fn processTransactionWithOptions(
         0;
     if (hardfork.isAtLeast(.OSAKA) and blob_gas_used > @as(u256, tx_encoding.MAX_BLOBS_PER_TRANSACTION) * @as(u256, blob_fee.GAS_PER_BLOB)) {
         return TxError.TooManyBlobs;
+    }
+    if (options.remaining_block_blob_gas) |remaining| {
+        if (blob_gas_used > remaining) return TxError.TooManyBlobs;
     }
     if (!options.skip_fee_validation and options.receipt_type == .eip4844) {
         if (blob_hashes.len == 0) return TxError.EmptyBlobHashes;

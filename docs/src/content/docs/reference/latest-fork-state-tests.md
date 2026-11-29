@@ -9,7 +9,10 @@ title: "Latest-Fork State Tests"
 ```bash
 zig build verify-latest-state -Doptimize=ReleaseFast
 zig build verify-latest-state -Doptimize=ReleaseFast -- --match=stEIP7702 --dump-state-on-mismatch
+zig build verify-latest-state -Doptimize=ReleaseFast -- --latest-fork-state-failures=failures.tsv
 ```
+
+`--latest-fork-state-failures=<path>` writes one tab-separated line per failed post case: fork, category, error, fixture label. The path is relative to the repository root unless absolute. A run with no failures writes an empty file.
 
 ## Fixture source
 
@@ -41,35 +44,46 @@ Post cases for other forks are counted as `other_fork_cases`.
 
 The category is the directory below `GeneralStateTests/`, for example `stCreate2` or `Cancun/stEIP4844-blobtransactions`.
 
-For `expectException` cases, exception names that map to a ZEVM `TxError` must match that error exactly. Unmapped names, such as EEST `TransactionException.*` names, accept any rejection. The state-root check still applies.
+For `expectException` cases, ZEVM must reject the transaction with the `TxError` the exception name maps to. EEST joins alternatives with `|`; the rejection must match one of them. Every exception name in the pinned Cancun and Prague cases is mapped:
+
+| Fixture exception (`TransactionException.*`) | `TxError` |
+| --- | --- |
+| `INTRINSIC_GAS_TOO_LOW` | `IntrinsicGasExceedsLimit` |
+| `INITCODE_SIZE_EXCEEDED` | `InitcodeTooLarge` |
+| `INSUFFICIENT_ACCOUNT_FUNDS`, `GASLIMIT_PRICE_PRODUCT_OVERFLOW` | `InsufficientBalance` |
+| `INSUFFICIENT_MAX_FEE_PER_GAS` | `GasPriceBelowBaseFee` |
+| `PRIORITY_GREATER_THAN_MAX_FEE_PER_GAS` | `TipExceedsFeeCap` |
+| `GAS_ALLOWANCE_EXCEEDED` | `BlockGasLimitExceeded` |
+| `NONCE_IS_MAX` | `NonceMismatch` |
+| `SENDER_NOT_EOA` | `SenderNotEOA` |
+| `TYPE_3_TX_BLOB_COUNT_EXCEEDED` | `TooManyBlobs` |
+| `TYPE_3_TX_CONTRACT_CREATION` | `ContractCreationNotAllowed` |
+| `TYPE_3_TX_INVALID_BLOB_VERSIONED_HASH` | `InvalidBlobVersionedHash` |
+| `TYPE_3_TX_ZERO_BLOBS` | `EmptyBlobHashes` |
+
+A name without a mapping accepts any rejection. The state-root check applies in every case.
+
+A state test models a block that holds one transaction. The runner passes the fork's whole blob gas budget (6 blobs on Cancun, 9 on Prague) as `ProcessTransactionOptions.remaining_block_blob_gas`, so `tx_processor` rejects a blob transaction that cannot fit the block.
 
 ## Baseline
 
 `tools/latest_fork_state_baseline.json` holds the minimum `passed` count for each fork and category. A full run fails with `LatestForkStateRegression` when a category falls below its floor or disappears. Runs filtered with `--match` or `--shard` skip the check.
 
-When a fix raises a pass count, raise the floor in the same change. The baseline records the current pass level. It is not a claim that the suite fully passes. The `failed` count in the report is the remaining work.
+When a fix raises a pass count, raise the floor in the same change. Floors only move up.
 
 ## Current results
 
-Pinned `ethereum/tests` `c67e485f`, ZEVM ReleaseFast, about 6 minutes on 4 vCPUs:
+Pinned `ethereum/tests` `c67e485f`, ZEVM ReleaseFast, about 7 minutes on a shared 16-core host:
 
 ```
 fork     passed   failed   unsupported   total
-Cancun   19527    205      0             19732
-Prague   17767    225      0             17992
+Cancun   19732    0        0             19732
+Prague   17992    0        0             17992
 ```
 
-Failures by cluster. Each needs its own EVM fix:
+Every floor in `tools/latest_fork_state_baseline.json` equals its category total, so any failing case fails the gate.
 
-| Cluster | Failed (Cancun + Prague) | Symptom |
-| --- | --- | --- |
-| `stSStoreTest/sstore_*`, `InitCollisionParis` | 286 | State root mismatch on SSTORE refund and storage collision paths |
-| `stPreCompiledContracts`, `stPreCompiledContracts2`, `stStaticCall` | 74 | State root mismatch on precompile calls, including ecrecover through STATICCALL; 22 are Prague-only |
-| `stCreateTest`, `stCreate2` OOG-after-initcode and collision cases | 30 | State root mismatch |
-| `Cancun/stEIP4844-blobtransactions` | 11 | `tx_processor` accepts blob transactions the fixture rejects: empty hash list, wrong version byte, contract creation, too many blobs |
-| `stStaticFlagEnabled`, other single cases | 29 | State root mismatch |
-
-Run one cluster with `-- --match=<fixture path fragment> --dump-state-on-mismatch`.
+Run one fixture with `-- --match=<fixture path fragment> --dump-state-on-mismatch`.
 
 ## CI
 

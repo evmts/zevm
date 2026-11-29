@@ -24,7 +24,7 @@ ZEVM combines formal methods, coverage-guided fuzzing, official Ethereum test fi
 
 - `zig build verify` runs fast unit/smoke checks plus `tools/abi_tests.zig`, `tools/trie_tests.zig`, and `tools/rlp_tests.zig` (55/55 RLP cases).
 - `zig build transaction-tests` (`tools/transaction_tests.zig`) runs the pinned `TransactionTests` corpus.
-- `zig build verify-early-state` (Frontier–Istanbul), `zig build verify-mid-forks` (491 Berlin + 585 Shanghai), and `zig build verify-latest-state` (19,527/19,732 Cancun = 99.0%, 17,767/17,992 Prague = 98.7%, regression-guarded by `tools/latest_fork_state_baseline.json`).
+- `zig build verify-early-state` (Frontier–Istanbul), `zig build verify-mid-forks` (491 Berlin + 585 Shanghai), and `zig build verify-latest-state` (19,732/19,732 Cancun, 17,992/17,992 Prague, regression-guarded by `tools/latest_fork_state_baseline.json`).
 - `bun tools/hive_rpc_compat_smoke.js` validates full `ethereum/rpc-compat` transcripts.
 
 ## Continuous Lighthouse Backpressure
