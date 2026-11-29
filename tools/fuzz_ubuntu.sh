@@ -121,12 +121,12 @@ run_local_linux() {
     echo "=== Host: $(hostname) ($(uname -srm)) | Zig: $("$zig_bin" version) | Jobs: $JOBS | Seconds/target: $SECONDS_PER_TARGET ==="
 
     # Pre-build Voltaire Rust crypto once so parallel workers never contend on cargo locks.
-    if [[ -d "../voltaire" ]]; then
+    if [[ -d ".deps/voltaire" ]]; then
         echo ">>> Building voltaire Rust crypto..."
         if [[ "$OPTIMIZE" == "ReleaseFast" || "$OPTIMIZE" == "ReleaseSafe" ]]; then
-            (cd ../voltaire && cargo build --profile release-fast --quiet)
+            (cd .deps/voltaire && cargo build --profile release-fast --quiet)
         else
-            (cd ../voltaire && cargo build --release --quiet)
+            (cd .deps/voltaire && cargo build --release --quiet)
         fi
     fi
 
@@ -332,8 +332,8 @@ if [[ ! "$REMOTE_DIR" =~ ^(/[[:alnum:]_.-]+)+$ || "$REMOTE_DIR/" == *'/../'* || 
     exit 2
 fi
 
-echo ">>> Syncing zevm, voltaire, and guillotine-mini to $REMOTE_HOST:$REMOTE_DIR..."
-ssh_remote mkdir -p "$REMOTE_DIR/zevm" "$REMOTE_DIR/voltaire" "$REMOTE_DIR/guillotine-mini"
+echo ">>> Syncing zevm and its .deps (voltaire, guillotine-mini) to $REMOTE_HOST:$REMOTE_DIR..."
+ssh_remote mkdir -p "$REMOTE_DIR/zevm/.deps/voltaire" "$REMOTE_DIR/zevm/.deps/guillotine-mini"
 
 RSYNC_EXCLUDES=(
     --exclude='.git'
@@ -354,6 +354,7 @@ RSYNC_EXCLUDES=(
 
 ZEVM_RSYNC_EXCLUDES=(
     "${RSYNC_EXCLUDES[@]}"
+    --exclude='/.deps'
     --exclude='/lib'
     --exclude='/npm'
     --exclude='/docs'
@@ -369,12 +370,16 @@ if [[ -f "$REPO_ROOT/lib/execution-apis/tests/chain.rlp" ]]; then
         "$REPO_ROOT/lib/execution-apis/tests/genesis.json" \
         "$REMOTE_HOST:$REMOTE_DIR/zevm/lib/execution-apis/tests/"
 fi
-if [[ -d "$PARENT_DIR/voltaire" ]]; then
-    rsync -az -e "$RSYNC_RSH" "${RSYNC_EXCLUDES[@]}" "$PARENT_DIR/voltaire/" "$REMOTE_HOST:$REMOTE_DIR/voltaire/"
-fi
-if [[ -d "$PARENT_DIR/guillotine-mini" ]]; then
-    rsync -az -e "$RSYNC_RSH" "${RSYNC_EXCLUDES[@]}" "$PARENT_DIR/guillotine-mini/" "$REMOTE_HOST:$REMOTE_DIR/guillotine-mini/"
-fi
+# .deps/<name> may be a link to a maintainer checkout; the trailing slash makes
+# rsync copy the checkout's contents instead of the link.
+for dependency in voltaire guillotine-mini; do
+    if [[ ! -d "$REPO_ROOT/.deps/$dependency" ]]; then
+        echo "ERROR: .deps/$dependency is missing; run bash tools/checkout-native.sh" >&2
+        exit 1
+    fi
+    rsync -az -e "$RSYNC_RSH" "${RSYNC_EXCLUDES[@]}" \
+        "$REPO_ROOT/.deps/$dependency/" "$REMOTE_HOST:$REMOTE_DIR/zevm/.deps/$dependency/"
+done
 
 REMOTE_ARGS=(--local --seconds "$SECONDS_PER_TARGET" --jobs "$JOBS" --optimize "$OPTIMIZE")
 if [[ -n "$FILTER" ]]; then

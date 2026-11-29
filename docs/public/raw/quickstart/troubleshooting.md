@@ -1,4 +1,4 @@
-Before troubleshooting startup/runtime behavior, confirm [Installation](./installation) prerequisites are satisfied (Zig version, Rust/Cargo, pinned sibling checkouts of `voltaire` and `guillotine-mini`, and successful source build output at `./zig-out/bin/zevm`).
+Before troubleshooting startup/runtime behavior, confirm [Installation](./installation) prerequisites are satisfied (Zig version, Rust/Cargo, pinned `voltaire` and `guillotine-mini` checkouts in `.deps/`, and successful source build output at `./zig-out/bin/zevm`).
 
 ## Capture Startup Logs (Phase 1)
 
@@ -63,7 +63,7 @@ Logs intentionally omit raw JSON-RPC bodies, request params, private keys, raw t
 
 | Symptom | Likely cause | Fix |
 | --- | --- | --- |
-| `zig build` fails to resolve dependencies | Missing `../voltaire` or `../guillotine-mini` checkout, or missing package fetch | Run `bash tools/checkout-native.sh` and `zig build --fetch`, then `zig build dependency-preflight -- --zig-version 0.15.2` |
+| `zig build` fails to resolve dependencies | Missing `.deps/voltaire` or `.deps/guillotine-mini` checkout, or missing package fetch | Run `bash tools/checkout-native.sh` and `zig build --fetch`, then `zig build dependency-preflight -- --zig-version 0.15.2`. `bash tools/checkout-native.sh --status` prints what `.deps/` holds |
 | Startup fails with unknown flag | Unsupported CLI argument | Use only documented startup flags from configuration reference pages |
 | Startup fails loading `--config` | Missing file, unreadable file, or malformed JSON | Use the reported path/failure class to fix the config file; ZEVM exits non-zero and does not fall back to defaults |
 | Startup fails with `--mode` + `--config` mode mismatch | User-supplied `--mode` disagrees with the single selected config mode branch | Ensure exactly one mode branch is set in config and it matches `--mode` (`mode.trusted` with `--mode trusted`, `mode.light` with `--mode light`); see [Configuration Overview -> Mode-branch Rules](../reference/configuration/overview#mode-branch-rules) |

@@ -34,9 +34,18 @@ Trusted mode is the default runtime. It provides local execution and local mutat
 | `--mining` | `mode.trusted.mining.type` | `auto`, `manual`, `interval` | `auto` |
 | `--block-time` | `mode.trusted.mining.blockTime` | seconds (`u64`) | none |
 | `--fork-url` | `mode.trusted.fork.url` | execution RPC URL | none |
-| `--fork-block-number` | `mode.trusted.fork.blockNumber` | `u64` | none (when omitted with `--fork-url`, follow upstream head) |
+| `--fork-block-number` | `mode.trusted.fork.blockNumber` | `u64` | none (when omitted with `--fork-url`, read upstream state at the `latest` tag) |
+| `--fork-follow` | `mode.trusted.fork.follow` | presence flag / boolean | `false` |
 | `--genesis` | `mode.trusted.genesis` | genesis JSON path | none |
 | `--chain-rlp` | `mode.trusted.chainRlp` | concatenated RLP block stream path | none |
+| `--network` | `mode.trusted.network` | `mainnet`, `sepolia`, `hoodi` | none (dev chain) |
+| `--datadir` | `mode.trusted.datadir` | directory path | none (in-memory chain) |
+| `--p2p-port` | `mode.trusted.p2pPort` | `u16`, TCP and UDP | `30303` when P2P is enabled |
+| `--bootnodes` | `mode.trusted.bootnodes` | comma-separated `enode://` URLs | none |
+| `--max-peers` | `mode.trusted.maxPeers` | `u32`, non-zero | `25` when P2P is enabled |
+| `--execution-apis` | none (CLI only) | presence flag; needs a loopback `--host` | off |
+| `--execution-fixture-rpc-dir` | `mode.trusted.executionFixtureRpcDir` | directory of recorded `.io` fixtures | none |
+| none | `mode.trusted.engineSyncFallbackRpc` | execution RPC URL | none |
 
 Fork block-number representation bridge: startup CLI/config values are decimal `u64`, while JSON-RPC `zevm_reset` uses `QuantityHex` for `forkConfig.blockNumber` (example: `22000000` -> `"0x14fb180"`).
 
@@ -72,7 +81,11 @@ null
 { "url": "https://rpc.example", "blockNumber": 22000000 }
 ```
 
-When `fork.url` is set and `fork.blockNumber` is omitted, ZEVM follows the upstream head by default.
+```json
+{ "url": "https://rpc.example", "follow": true }
+```
+
+When `fork.url` is set and `fork.blockNumber` is omitted, ZEVM reads upstream state at the `latest` tag. `follow` (CLI `--fork-follow`) starts a poller that moves the fork base to each new upstream head and replays local transactions on top; replayed results are reused when their access sets do not overlap the upstream changes.
 
 ## Genesis Allocation
 
@@ -83,6 +96,67 @@ When `fork.url` is set and `fork.blockNumber` is omitted, ZEVM follows the upstr
 ```
 
 ZEVM reads the file at startup and imports the top-level `alloc` object. Account entries support `balance` or legacy `wei`, and optional `nonce`, `code`, and `storage` fields. Supplying a genesis file replaces default dev-account pre-funding; the deterministic managed accounts still exist for signing and `eth_accounts`.
+
+## Network Presets
+
+`--network mainnet|sepolia|hoodi` (`mode.trusted.network`) configures trusted mode for a public network. The constants are transcribed from go-ethereum v1.17.10.
+
+| Preset sets | `mainnet` | `sepolia` | `hoodi` |
+| --- | --- | --- | --- |
+| Chain id | `1` | `11155111` | `560048` |
+| Genesis hash | `0xd4e56740…b1cb8fa3` | `0x25a5cc10…993e6dd9` | `0xbbe31286…557c971b` |
+| Embedded genesis accounts | 8,893 | 15 | 335 |
+| Hardfork and BPO blob schedule, deposit contract, fork ID inputs | yes | yes | yes |
+| Default bootnodes | 4 | 5 | 3 |
+
+| Behavior | Detail |
+| --- | --- |
+| Genesis | Startup writes the embedded genesis to `<datadir>/genesis-<network>.json`, or to `$TMPDIR/zevm-<uid>/` without `--datadir`, rewrites it on every start, and fails with `GenesisHashMismatch` before the listener opens unless the built genesis block hashes to the well-known value |
+| Mining | Defaults to `manual`, so the node does not produce its own blocks; an explicit `--mining` wins |
+| P2P | Stays off. When P2P is enabled and `--bootnodes` is not set, the preset bootnodes are used |
+| Invalid with a preset | a different `--chain-id`, `--genesis`, any fork flag or `mode.trusted.fork`, and `mode.trusted.hardfork` |
+| Allowed with a preset | `--chain-rlp`, `--datadir`, Engine API and P2P flags |
+| `holesky` | Light mode only; invalid in trusted mode |
+
+A restart with the same `--datadir` and another network fails the genesis check.
+
+Tests assert each genesis hash, every go-ethereum fork ID vector the schedule can express, the blob schedules, and that the bootnodes parse. Syncing a public network end to end is not validated.
+
+## Persistence
+
+`--datadir <path>` (`mode.trusted.datadir`) persists the chain and reloads it on restart.
+
+| Item | Behavior |
+| --- | --- |
+| Files | `state.wal`, `chain.wal`, `snapshot.bin`, `meta.json`, plus `nodekey` when P2P is enabled |
+| Persisted | accounts, storage, code, canonical blocks with receipts and logs, and the head |
+| Not persisted | the transaction pool, snapshots (`evm_snapshot`), filters, and impersonation |
+| Commit | after each state-changing RPC, interval-mined block, and P2P import: append to both logs, `fsync`, then atomically replace `meta.json` |
+| Recovery | a torn log tail is truncated; batches newer than `meta.json` are discarded |
+| Restart checks | startup fails when the directory holds another chain id or genesis, or is corrupt |
+| Memory | the full state is also held in memory; there is no on-disk trie database |
+
+`--datadir` cannot be combined with forking, and light mode rejects it.
+
+<!-- COORDINATOR: storage-lane numbers and any new on-disk format notes go here. -->
+
+## P2P Networking
+
+P2P is off by default. Setting any of `--p2p-port`, `--bootnodes`, or `--max-peers` (or the config keys) turns it on; TCP and UDP share the port.
+
+| Layer | Implemented |
+| --- | --- |
+| Discovery | discv4 over UDP |
+| Transport | RLPx v4 with EIP-8, Snappy |
+| Capability | `eth/68` only: Status, block header, body, and receipt exchange, block-hash and pooled-transaction-hash announcements, pooled transaction exchange |
+| Sync | headers, then bodies, with every block executed and validated |
+| Not implemented | `snap`, discv5, `eth/69` |
+
+The node key is stored at `<datadir>/nodekey` when `--datadir` is set. `net_peerCount`, `eth_syncing`, and `admin_nodeInfo` report P2P state.
+
+P2P is validated by protocol test vectors and a two-node loopback sync and transaction-gossip test. It is not validated against public-network peers.
+
+<!-- COORDINATOR: sync-lane validation results go here. -->
 
 ## Chain RLP Import
 
@@ -98,13 +172,15 @@ ZEVM imports the stream after genesis initialization as query-only block history
 
 ## Engine API Listener
 
-Trusted mode can expose a second HTTP Engine API listener with top-level `engineRpc` or CLI `--engine-host` / `--engine-port`:
+Trusted mode can expose a second HTTP Engine API listener with top-level `engineRpc` or CLI `--engine-host` / `--engine-port` / `--authrpc.jwtsecret`:
 
 ```json
-{ "engineRpc": { "host": "127.0.0.1", "port": 8551 } }
+{ "engineRpc": { "host": "127.0.0.1", "port": 8551, "jwtSecretFile": "./jwt.hex" } }
 ```
 
-On that listener, every request needs an `Authorization: Bearer` HS256 JWT whose `iat` is within 60 seconds of the node clock, signed with the fixed secret `secretsecretsecretsecretsecretse` (the Hive default; no flag or config key changes it); other requests get HTTP `401`.
+On that listener, every request needs an `Authorization: Bearer` HS256 JWT whose `iat` is within 60 seconds of the node clock, signed with the listener's 32-byte secret; other requests get HTTP `401`. The secret is read from the file named by `--authrpc.jwtsecret` or `engineRpc.jwtSecretFile` (64 hex characters, optional `0x` prefix). Without one, ZEVM loads `.zevm/jwtsecret` from the working directory, or creates it with a random secret and mode `0600` on first start.
+
+Enabling the Engine listener turns off the `anvil_*`, `hardhat_*`, `evm_*`, `zevm_*`, `testing_*`, and `tevm_*` dev methods on the public JSON-RPC listener.
 
 The implemented Engine surface covers capability exchange, transition configuration exchange, forkchoice updates that validate referenced hashes against ZEVM's local block history, payload attribute build jobs, strict local payload import for known canonical parents, getPayload lookup for known payload ids, payload body lookup against local blocks, and blob lookup nulls for unavailable sidecars. It does not make ZEVM a full consensus-client-facing execution engine yet; remote P2P sync and blob sidecar retention remain out of scope.
 
@@ -127,11 +203,15 @@ Implemented Engine listener methods:
 
 - `--block-time` is required when `--mining interval`
 - `--block-time` is invalid for `auto` and `manual`
-- `--fork-block-number` without `--fork-url` reuses `mode.trusted.fork.url` from the config file and fails when no URL is available
-- `--fork-url` without `--fork-block-number` is valid and follows upstream head
+- any CLI fork flag replaces `mode.trusted.fork` entirely, so `--fork-block-number` or `--fork-follow` without `--fork-url` fails startup
+- `--fork-url` without `--fork-block-number` is valid and reads upstream state at the `latest` tag
+- `--datadir` is invalid with a fork
+- `--network` accepts `mainnet`, `sepolia`, and `hoodi` in trusted mode and is invalid with `--genesis`, a fork, `mode.trusted.hardfork`, or a different `--chain-id`
+- `--max-peers 0` is invalid
+- `--execution-apis` requires a loopback `--host`
 - `--genesis` is trusted-mode only and must point to a readable genesis file
 - `--chain-rlp` is trusted-mode only, query-only in phase 1, and the stream must link to the configured genesis/imported parent chain
-- `--engine-host`, `--engine-port`, and top-level `engineRpc` are trusted-mode only
+- `--engine-host`, `--engine-port`, `--authrpc.jwtsecret`, and top-level `engineRpc` are trusted-mode only
 - trusted-only flags are invalid in light mode
 - `coinbaseIndex` must be within `0..9`
 

@@ -56,10 +56,14 @@ pub const usage =
     \\  --execution-apis                   Loopback execution-apis compatibility profile
     \\  --execution-fixture-rpc-dir <dir>  Serve recorded .io fixtures (opt-in)
     \\  --datadir <path>                   Persist state and chain (crash-safe WAL); reload on restart
+    \\  --network <mainnet|sepolia|hoodi>  Public-network preset: chain id, verified genesis, forks,
+    \\                                     bootnodes; mining defaults to manual. Conflicts with
+    \\                                     --genesis, --fork-url and a different --chain-id
     \\
     \\P2P networking (trusted mode, disabled by default):
     \\  --p2p-port <u16>                   devp2p RLPx/eth68 TCP + discv4 UDP port
-    \\  --bootnodes <enode,...>            Comma-separated enode:// URLs to dial (enables P2P)
+    \\  --bootnodes <enode,...>            Comma-separated enode:// URLs to dial (enables P2P);
+    \\                                     replaces the --network preset bootnodes
     \\  --max-peers <u32>                  Maximum connected peers (default: 25)
     \\
     \\Light mode:
@@ -153,9 +157,9 @@ pub const Options = struct {
         return self.engine_host != null or self.engine_port != null or self.engine_jwt_secret_file != null;
     }
 
+    /// `--network` is absent on purpose: trusted mode takes it as a preset.
     pub fn hasLightOnly(self: Options) bool {
-        return self.network != null or
-            self.consensus_rpc_url != null or
+        return self.consensus_rpc_url != null or
             self.execution_rpc_url != null or
             self.checkpoint != null or
             self.checkpoint_dir != null or

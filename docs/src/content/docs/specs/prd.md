@@ -46,11 +46,14 @@ In this PRD, phase-1 scope is declared in sections 3.1, 3.3, 3.4, and 3.5, with 
 
 Phase 1 installation scope is source-first with pinned native dependency checkouts and release artifact jobs.
 
-- canonical build commands: `bash tools/checkout-native.sh`, then `zig build --fetch` and `zig build`
+- canonical build commands: `bash tools/checkout-native.sh`, then `zig build --fetch` and `zig build`; `bash tools/build.sh` runs the checkout and `zig build` as one command
 - minimum Zig version: `0.15.2`
-- required upstream dependencies are sibling checkouts of `voltaire` and `guillotine-mini` at `../voltaire` and `../guillotine-mini`, which `build.zig.zon` resolves by path; `native-dependencies.json` pins each to a full git commit ID, and `tools/checkout-native.sh` clones missing siblings at those commits
-- optional EVM backend: `zig build -Devm-backend=guillotine` (or `-Denable-guillotine=true` to compile it without making it the default) builds the full Guillotine interpreter behind the `evm_backend` seam; `native-dependencies.json` pins `guillotine` to a full git commit ID, `bash tools/checkout-native.sh --with-guillotine` exports that commit's `src/` to `.zig-cache/native/guillotine-<revision>`, and `-Dguillotine-path=<dir>` overrides the source root; the build never reads an unpinned `../guillotine` checkout; the default backend is `guillotine-mini`, the browser wasm build always uses `guillotine-mini`, and a request that carries an execution inspector (tracing, access-list generation, light-client witness collection) always runs on `guillotine-mini`
-- phase-1 architecture/dependency boundary: ZEVM is built as one `zevm` binary from this repository plus those pinned sibling checkouts
+- required upstream dependencies are checkouts of `voltaire` and `guillotine-mini` in the ZEVM-owned, untracked `.deps/` directory (`.deps/voltaire`, `.deps/guillotine-mini`), which `build.zig.zon` resolves by path; `native-dependencies.json` pins each to a full git commit ID, and `tools/checkout-native.sh` clones both at those commits
+- every repository operation in the source-build tooling uses `jj`; the tooling never invokes `git` directly, and nested dependencies recorded as git submodules are separate owned `jj` clones at the commit id the parent tree records
+- the source build never reads a checkout outside the ZEVM repository unless the operator opts in: `bash tools/checkout-native.sh --link <name>=<path>` links a maintainer checkout into `.deps/`, and `-Dguillotine-mini-path=<dir>` overrides Guillotine Mini for one build
+- `tools/checkout-native.sh` writes only inside `.deps/`: it moves an unedited owned clone to a new pin, refuses an owned clone with local edits, and never fetches into, moves, or snapshots a linked checkout
+- optional EVM backend: `tools/checkout-native.sh --with-guillotine` provisions the pinned full Guillotine sources at `.deps/guillotine`. `zig build -Devm-backend=guillotine` selects that backend. `-Denable-guillotine=true` builds both backends and keeps Guillotine Mini as the default. The browser reactor and requests that carry an execution inspector use Guillotine Mini.
+- phase-1 architecture/dependency boundary: ZEVM is built as one `zevm` binary from this repository plus those pinned `.deps/` checkouts
 - source-build reproducibility for this contract requires one explicit pin tuple: `(zevmGitRevision, voltaireGitRevision, guillotineMiniGitRevision, zigVersion)`
 - required pin format is full immutable git commit IDs for the three repositories plus one exact Zig toolchain version string
 - release metadata artifacts and operator provenance requirements for this pin tuple are defined in section 3.4
@@ -60,7 +63,7 @@ Phase 1 installation scope is source-first with pinned native dependency checkou
 - `zig build wasm` produces the trusted and light execution reactor for the npm browser loader
 - `zig build release-binaries`, `zig build c-ffi`, and `zig build npm-platform-artifacts` produce release-style CLI, C ABI, and N-API artifacts for the selected target
 - multi-platform distribution is produced by running release artifact commands in an OS/architecture matrix; one-host cross-compilation guarantees remain out of scope
-- ZEVM guarantees this repository source-build path that produces one `zevm` binary from source and the pinned sibling checkouts
+- ZEVM guarantees this repository source-build path that produces one `zevm` binary from source and the pinned `.deps/` checkouts
 - repository build instructions and declared build-toolchain requirements are part of this phase-1 contract
 - when source-build succeeds, the resulting `zevm` binary must satisfy this PRD and `docs/specs/json-rpc-contract.md`
 - out of scope for this contract: installer UX, signing/notarization, byte-identical reproducible-build hash guarantees, one-host cross-compilation guarantees, and host/toolchain provisioning automation
@@ -152,7 +155,7 @@ reason: Fixed release-tuple.json zevmGitRevision value mismatch.
 
 Phase-1 release qualification requires all criteria below to pass for the candidate source state and pinned package/toolchain tuple.
 
-- clean-checkout source-build verification: from a clean checkout of the pinned ZEVM commit, `bash tools/checkout-native.sh`, `zig build --fetch`, `zig build`, and `zig build test` must succeed without manual sibling repair, ad-hoc path rewriting, or post-checkout dependency edits
+- clean-checkout source-build verification: from a clean checkout of the pinned ZEVM commit, `bash tools/checkout-native.sh`, `zig build --fetch`, `zig build`, and `zig build test` must succeed with no checkout of `voltaire` or `guillotine-mini` outside the ZEVM repository and without manual dependency repair, ad-hoc path rewriting, or post-checkout dependency edits
 - shipped phase-1 surface definition: a shipped surface is any normative phase-1 behavior requirement in this PRD sections 3.1, 3.3, 3.4, and 4 through 12, excluding section 3.2 out-of-scope items
 - assertion mapping record definition: each record must identify exactly one shipped surface and include, at minimum, `surfaceId`, `surfaceSection`, `surfaceCategory` (`startup`, `configuration`, `runtime`, `transport`, `method`, or `release-asset`), `assertionType` (`default-graph-test` or `release-asset-validation`), `assertionIdentifier`, and expected contract outcome
 - default test-graph shipping coverage: the default `zig build test` graph means the tests executed by invoking `zig build test` from repository root with no additional target selection; that default graph must cover shipped executable startup/configuration/runtime/transport/method behaviors from sections 3.1 and 4 through 12
@@ -333,8 +336,19 @@ Implementation support context (non-normative): `docs/specs/internal/startup-and
 | `--fork-follow` | presence flag | `false` |
 | `--genesis` | genesis JSON path | none |
 | `--chain-rlp` | concatenated RLP block stream path | none |
+| `--network` | `mainnet`, `sepolia`, `hoodi` | none (dev chain) |
 | `--engine-host` | Engine API bind host | disabled unless Engine API is enabled |
 | `--engine-port` | Engine API TCP port | `8551` when Engine API is enabled |
+
+Trusted-mode network preset (`--network` / `mode.trusted.network`):
+
+- the preset sets the chain id (`1`, `11155111`, `560048`), the embedded genesis allocation and header, the hardfork and BPO blob schedule, the deposit contract, and the EIP-2124/6122 fork ID inputs, all from go-ethereum v1.17.10
+- startup writes the genesis as `<datadir>/genesis-<network>.json` (a per-user temp directory without `--datadir`), rewrites it atomically on every start, and fails before opening the HTTP listener with `GenesisHashMismatch` unless the built genesis block hashes to the network's well-known genesis hash
+- `holesky` is light-mode only; `--network holesky` in trusted mode is invalid configuration
+- invalid with a preset: a `--chain-id`/`chainId` other than the preset's, `--genesis`/`genesis`, any fork unit (`--fork-url`, `--fork-block-number`, `--fork-follow`, `mode.trusted.fork`), and `mode.trusted.hardfork`
+- `--chain-rlp` and `--datadir` are valid with a preset; a datadir created for another chain id fails startup with `DataDirChainIdMismatch`
+- the mining default with a preset is `manual`; `--mining` or `mode.trusted.mining` overrides it
+- a preset opens no P2P sockets; when P2P is enabled and no `--bootnodes`/`bootnodes` is given, the preset's `enode://` bootnodes are used, and an explicit list replaces them
 
 Trusted-mode validation:
 
@@ -381,7 +395,7 @@ Light-mode validation:
 - checkpoint startup inputs from CLI/config are nullable for precedence selection: `--checkpoint` absent and `mode.light.checkpoint` absent or `null` are treated as absent startup inputs
 - only non-null CLI/config checkpoint values (`--checkpoint`, `mode.light.checkpoint`) must be `0x`-prefixed 32-byte hashes (`Hash32`)
 - selected startup checkpoint hash must resolve on the configured light network via the configured consensus source (`--consensus-rpc-url`); network mismatch is startup failure before opening the HTTP listener
-- light-only flags are invalid in trusted mode
+- light-only flags are invalid in trusted mode; `--network` is not light-only (section 5.2 defines its trusted-mode preset meaning)
 
 Light-mode startup consensus-network handshake (before listener):
 
@@ -460,7 +474,7 @@ Trusted config object sub-shapes (exact):
 
 - `mode.trusted.mining` must be exactly one of `{ "type": "auto" }`, `{ "type": "manual" }`, or `{ "type": "interval", "blockTime": <u64> }`
 - for `mode.trusted.mining`, `blockTime` is required only for `type = "interval"` and invalid for `type = "auto"` and `type = "manual"`
-- `mode.trusted.hardfork` is an optional object of decimal `u64` activation overrides; allowed keys are `homesteadBlock`, `daoBlock`, `tangerineWhistleBlock`, `spuriousDragonBlock`, `byzantiumBlock`, `petersburgBlock`, `istanbulBlock`, `muirGlacierBlock`, `berlinBlock`, `londonBlock`, `arrowGlacierBlock`, `grayGlacierBlock`, `mergeBlock`, `shanghaiTimestamp`, `cancunTimestamp`, `pragueTimestamp`, `osakaTimestamp`, and `secondsPerSlot`
+- `mode.trusted.hardfork` is an optional object of decimal `u64` activation overrides; allowed keys are `homesteadBlock`, `daoBlock`, `tangerineWhistleBlock`, `spuriousDragonBlock`, `byzantiumBlock`, `petersburgBlock`, `istanbulBlock`, `muirGlacierBlock`, `berlinBlock`, `londonBlock`, `arrowGlacierBlock`, `grayGlacierBlock`, `mergeBlock`, `mergeNetsplitBlock` (fork ID only), `shanghaiTimestamp`, `cancunTimestamp`, `pragueTimestamp`, `osakaTimestamp`, and `secondsPerSlot`
 - default hardfork policy is explicit: `chainId = 1` uses the mainnet activation schedule, while non-mainnet trusted defaults use a dev schedule with Cancun active from genesis and Prague/Osaka inactive until configured
 - `mode.trusted.fork` must be exactly one of `null`, `{ "url": "<execution-rpc-url>" }`, `{ "url": "<execution-rpc-url>", "blockNumber": <u64> }`, `{ "url": "<execution-rpc-url>", "follow": <boolean> }`, or `{ "url": "<execution-rpc-url>", "blockNumber": <u64>, "follow": <boolean> }`
 - for `mode.trusted.fork`, `blockNumber` is invalid without `url`
@@ -493,7 +507,7 @@ Structured trusted-setting resolution:
 
 - `mining` resolves as one unit from CLI `--mining` and `--block-time`; if either flag is present, ZEVM builds `mining` from CLI and ignores `mode.trusted.mining`
 - `hardfork` has no phase-1 CLI flags; ZEVM starts from the default schedule for the resolved `chainId`, then applies any `mode.trusted.hardfork` field overrides
-- `fork` resolves as one unit from CLI `--fork-url`, `--fork-block-number`, and `--fork-follow`; if any of them is present, ZEVM builds `fork` from CLI, taking the URL from `mode.trusted.fork.url` when only `--fork-block-number` is present, and ignores the rest of `mode.trusted.fork`, including `follow`
+- `fork` resolves as one unit from CLI `--fork-url`, `--fork-block-number`, and `--fork-follow`; if any of them is present, ZEVM builds `fork` from CLI and ignores `mode.trusted.fork` entirely, including `url` and `follow`; a CLI fork unit without `--fork-url` fails startup with invalid configuration
 - the CLI-built `fork` has `follow = true` only when `--fork-follow` is present; `mode.trusted.fork.follow` never combines with CLI fork flags
 - when no related CLI flags are present for that unit, ZEVM uses config value for that unit, then mode default
 - resolved trusted `fork` with `url` and no `blockNumber` uses unpinned upstream-head (`latest`) semantics; resolved trusted `fork` with `blockNumber` is pinned to that block

@@ -51,9 +51,14 @@ pub fn build(b: *std.Build) void {
     const guillotine_path_opt = b.option(
         []const u8,
         "guillotine-path",
-        "Guillotine source root (contains src/); defaults to the native-dependencies.json pin under .zig-cache/native",
+        "Guillotine source root (contains src/); defaults to .deps/guillotine",
     );
     const guillotine_root: ?std.Build.LazyPath = if (enable_guillotine) resolveGuillotineRoot(b, guillotine_path_opt) else null;
+    guillotine_mini_path_override = b.option(
+        []const u8,
+        "guillotine-mini-path",
+        "Guillotine Mini checkout to compile instead of .deps/guillotine-mini (absolute or cwd-relative)",
+    );
     const fuzz_filter = b.option([]const u8, "fuzz-filter", "Filter tests in the fuzz and fuzz-c-abi steps");
     const fuzz_filters: []const []const u8 = if (fuzz_filter) |filter| &.{filter} else &.{};
 
@@ -826,44 +831,18 @@ const GuillotineModules = struct {
     guillotine_precompiles_mod: *std.Build.Module,
 };
 
-/// Reads the pinned 40-hex Guillotine revision from `native-dependencies.json`.
-fn pinnedGuillotineRevision(b: *std.Build) []const u8 {
-    const pins_path = b.pathFromRoot("native-dependencies.json");
-    const pins = std.fs.cwd().readFileAlloc(b.allocator, pins_path, 64 * 1024) catch |err|
-        std.debug.panic("cannot read native-dependencies.json: {s}", .{@errorName(err)});
-    const parsed = std.json.parseFromSliceLeaky(std.json.Value, b.allocator, pins, .{}) catch |err|
-        std.debug.panic("native-dependencies.json is not valid JSON: {s}", .{@errorName(err)});
-    const revision = switch (parsed) {
-        .object => |root| switch (root.get("guillotine") orelse .null) {
-            .object => |entry| switch (entry.get("revision") orelse .null) {
-                .string => |text| text,
-                else => "",
-            },
-            else => "",
-        },
-        else => "",
-    };
-    if (revision.len != 40) std.debug.panic("native-dependencies.json: guillotine.revision must be a 40-hex commit", .{});
-    for (revision) |char| {
-        if (!std.ascii.isHex(char)) std.debug.panic("native-dependencies.json: guillotine.revision is not hex", .{});
-    }
-    return revision;
-}
-
-/// Resolves the Guillotine source root. `-Dguillotine-path` wins; otherwise
-/// the build consumes the export of the pinned revision that
-/// `tools/checkout-native.sh` writes to `.zig-cache/native/guillotine-<revision>`.
-/// The build never reads an unpinned sibling `../guillotine` checkout.
+/// The checkout tool provisions the pin under .deps/guillotine. An explicit
+/// path overrides that checkout for this build.
 fn resolveGuillotineRoot(b: *std.Build, override: ?[]const u8) std.Build.LazyPath {
     const root: std.Build.LazyPath = if (override) |path|
         (if (std.fs.path.isAbsolute(path)) .{ .cwd_relative = path } else b.path(path))
     else
-        b.path(b.fmt(".zig-cache/native/guillotine-{s}", .{pinnedGuillotineRevision(b)}));
+        b.path(".deps/guillotine");
     const probe = root.path(b, "src/evm.zig").getPath(b);
     std.fs.cwd().access(probe, .{}) catch {
         std.debug.panic(
             "Guillotine sources not found at {s}; run `bash tools/checkout-native.sh --with-guillotine` " ++
-                "or pass -Dguillotine-path=<checkout at the native-dependencies.json pin>",
+                "or pass -Dguillotine-path=<checkout>",
             .{root.getPath(b)},
         );
     };
@@ -1091,7 +1070,7 @@ fn createModuleSet(
     const gm_build_options_mod = gm_build_options.createModule();
 
     const guillotine_mini_mod = b.addModule(b.fmt("guillotine_mini_for_{s}", .{zevm_module_name}), .{
-        .root_source_file = b.path("../guillotine-mini/src/root.zig"),
+        .root_source_file = guillotineMiniPath(b, "src/root.zig"),
         .target = target,
         .optimize = optimize,
         .imports = &.{
@@ -1159,6 +1138,26 @@ fn createModuleSet(
         .c_kzg_include_path = c_kzg_include_path,
         .blst_include_path = blst_include_path,
     };
+}
+
+/// Set once from `-Dguillotine-mini-path` in `build`; null selects the pinned
+/// checkout that `tools/checkout-native.sh` places in `.deps/guillotine-mini`.
+var guillotine_mini_path_override: ?[]const u8 = null;
+
+/// Resolves `sub_path` inside the Guillotine Mini checkout. Voltaire has no
+/// equivalent build option because Zig resolves `build.zig.zon` path
+/// dependencies before `build.zig` runs: link a Voltaire checkout with
+/// `tools/checkout-native.sh --link voltaire=<path>` instead.
+fn guillotineMiniPath(b: *std.Build, sub_path: []const u8) std.Build.LazyPath {
+    if (guillotine_mini_path_override) |root| {
+        return .{ .cwd_relative = b.pathJoin(&.{ root, sub_path }) };
+    }
+    const default_root = ".deps/guillotine-mini";
+    b.build_root.handle.access(b.pathJoin(&.{ default_root, sub_path }), .{}) catch |err| std.debug.panic(
+        "cannot read {s}/{s}: {s}. Run `bash tools/checkout-native.sh` or pass -Dguillotine-mini-path=<dir>.",
+        .{ default_root, sub_path, @errorName(err) },
+    );
+    return b.path(b.pathJoin(&.{ default_root, sub_path }));
 }
 
 fn voltaireDependency(

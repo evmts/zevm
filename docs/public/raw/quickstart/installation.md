@@ -1,60 +1,85 @@
-ZEVM can be built from source or from release artifact jobs. Source builds compile sibling checkouts of Voltaire and Guillotine Mini: `build.zig.zon` resolves `../voltaire` and `../guillotine-mini` by path, and `native-dependencies.json` pins each to a commit.
+| I want | Install path | Status |
+| --- | --- | --- |
+| ZEVM inside Node.js or a browser | `npm install @evmts/zevm` | Published; prebuilt addons for 11 platforms plus WebAssembly |
+| The `zevm` CLI node | Build from source (below) | One command; no prebuilt binaries, container images, or installers yet |
+| A C or Zig library | Build from source, then `zig build c-ffi` | Source only |
 
-## Prerequisites
+## npm
 
-- Zig `0.15.2` (`minimum_zig_version` in `build.zig.zon` and the version CI pins)
+```bash
+npm install @evmts/zevm
+```
+
+```js
+import { NativeNode } from '@evmts/zevm'
+
+const node = new NativeNode({ chain_id: 31337 })
+console.log(node.rpc('{"jsonrpc":"2.0","id":1,"method":"eth_chainId"}'))
+node.close()
+```
+
+The package needs Node `22.12.0` or newer and does not install the `zevm` CLI. Browsers import `createWasmBackend` and `createWasmLightClient` from `@evmts/zevm/browser`.
+
+## Build From Source
+
+### Prerequisites
+
+- Zig `0.15.2` (`minimum_zig_version` in `build.zig.zon`, `mise.toml`, and the version CI pins)
 - Rust/Cargo for Voltaire's Rust crypto archive
-- Git and `jq` for `tools/checkout-native.sh`
+- [jj](https://jj-vcs.dev) (Jujutsu); the build tooling uses it for every repository operation and never runs `git` directly
 - Node `22.12.0` or newer for N-API package checks
 
-## Clone And Fetch Dependencies
-
-Clone ZEVM, check out the pinned native dependencies beside it, and let Zig fetch the remaining package dependencies:
+### One Command
 
 ```bash
-mkdir -p ~/code/zevm-workspace
-cd ~/code/zevm-workspace
-
-git clone git@github.com:evmts/zevm.git zevm
+jj git clone https://github.com/evmts/zevm.git
 cd zevm
-bash tools/checkout-native.sh
-zig build --fetch
+bash tools/build.sh
 ```
 
-`tools/checkout-native.sh` clones `~/code/zevm-workspace/voltaire` and `~/code/zevm-workspace/guillotine-mini` at the commits in `native-dependencies.json`. It never resets an existing checkout and fails when one is at a different commit.
-
-If you use HTTPS, replace the clone URL accordingly.
-
-For canonical release-metadata reproducibility, use [Release Metadata Runbook](../reference/release-metadata-runbook).
-That runbook is the authoritative phase-1 flow for selecting `releaseIdentifier`, validating `release-tuple.json` and `light-default-checkpoints.json`, handling metadata-invalid identifiers, and recording operator provenance.
-Its default artifact output path (`.ops/release-metadata/$RELEASE_IDENTIFIER/`) is reused by [Run Light Mode](./run-light-mode) when selecting startup checkpoints from release metadata defaults.
-
-## Optional: Pin Build Inputs From Release Tuple
-
-If you want a pinned source build without running the full runbook automation:
-
-1. Open the selected release on [ZEVM release metadata](https://github.com/evmts/zevm/releases) and fetch both `release-tuple.json` and `light-default-checkpoints.json` for the same `releaseIdentifier`.
-2. Check out `zevm` to the pinned `zevmGitRevision`, then run `bash tools/checkout-native.sh`. At that revision, `native-dependencies.json` pins `voltaireGitRevision` and `guillotineMiniGitRevision`; check out existing sibling checkouts at those commits first.
-3. Confirm local Zig matches tuple `zigVersion` with `zig version`.
-4. Run `zig build dependency-preflight -- --voltaire-revision "$VOLTAIRE_REVISION" --guillotine-mini-revision "$GUILLOTINE_MINI_REVISION" --zig-version "$PINNED_ZIG_VERSION"`.
-5. Keep `light-default-checkpoints.json` available for [Run Light Mode](./run-light-mode#2-choose-startup-checkpoint-input) checkpoint selection.
-
-For canonical public reproducibility claims, do not stop at tuple pinning alone; complete the full [Release Metadata Runbook](../reference/release-metadata-runbook).
-
-## Build ZEVM
-
-From the `zevm` repository root:
-
-```bash
-zig build --fetch
-zig build
-```
+`tools/build.sh` clones the two native dependencies into `.deps/` and runs `zig build` with Zig `0.15.2` (through `mise` when the `zig` on `PATH` is another version). Arguments go to `zig build`, for example `bash tools/build.sh -Doptimize=ReleaseFast`.
 
 The executable is installed to:
 
 ```text
 ./zig-out/bin/zevm
 ```
+
+### Step By Step
+
+```bash
+bash tools/checkout-native.sh
+zig build --fetch
+zig build
+```
+
+`build.zig.zon` resolves Voltaire and Guillotine Mini by path from `.deps/voltaire` and `.deps/guillotine-mini`. `.deps/` is untracked and belongs to this checkout, so the build needs no sibling repository. `tools/checkout-native.sh` clones both with `jj git clone` at the commits in `native-dependencies.json` from `github.com/evmts`. jj does not materialize git submodules, so the Voltaire build inputs that are submodules (`libwally-core`, its `secp256k1`, and `execution-apis`) become separate owned clones at the exact commit id the parent tree records. Set `ZEVM_NATIVE_URL_BASE` to clone from a mirror that serves `<base>/<owner>/<repo>.git`; the mirror must advertise a branch that contains each pin, because jj fetches branches and not bare commit ids. `zig build --fetch` downloads the remaining Zig packages; after it succeeds, `zig build` needs no network except for Cargo crates on the first Rust build.
+
+| Command | Effect |
+| --- | --- |
+| `bash tools/checkout-native.sh` | Clone both dependencies at their pins. Move an unedited clone to a new pin. Refuse a clone that has local edits. |
+| `bash tools/checkout-native.sh --status` | Print what `.deps/` holds. Change nothing. |
+| `bash tools/checkout-native.sh --link voltaire=<path>` | Build against a checkout you maintain. The script never fetches into, moves, or snapshots a linked checkout. |
+| `bash tools/checkout-native.sh --unlink voltaire` | Remove the link and clone the pin again. |
+| `zig build -Dguillotine-mini-path=<dir>` | Compile another Guillotine Mini checkout for one build. |
+
+For the optional full Guillotine backend, run `bash tools/checkout-native.sh --with-guillotine` and build with `zig build -Devm-backend=guillotine`. Use `--guillotine-only` to provision just the pinned `.deps/guillotine` checkout or `--link guillotine=<path>` to build against your own checkout.
+
+For canonical release-metadata reproducibility, use [Release Metadata Runbook](../reference/release-metadata-runbook).
+That runbook is the authoritative phase-1 flow for selecting `releaseIdentifier`, validating `release-tuple.json` and `light-default-checkpoints.json`, handling metadata-invalid identifiers, and recording operator provenance.
+Its default artifact output path (`.ops/release-metadata/$RELEASE_IDENTIFIER/`) is reused by [Run Light Mode](./run-light-mode) when selecting startup checkpoints from release metadata defaults.
+
+### Optional: Pin Build Inputs From Release Tuple
+
+If you want a pinned source build without running the full runbook automation:
+
+1. Open the selected release on [ZEVM release metadata](https://github.com/evmts/zevm/releases) and fetch both `release-tuple.json` and `light-default-checkpoints.json` for the same `releaseIdentifier`.
+2. Check out `zevm` to the pinned `zevmGitRevision`, then run `bash tools/checkout-native.sh`. At that revision, `native-dependencies.json` pins `voltaireGitRevision` and `guillotineMiniGitRevision`, and the script moves `.deps/` to those commits.
+3. Confirm local Zig matches tuple `zigVersion` with `zig version`.
+4. Run `zig build dependency-preflight -- --voltaire-revision "$VOLTAIRE_REVISION" --guillotine-mini-revision "$GUILLOTINE_MINI_REVISION" --zig-version "$PINNED_ZIG_VERSION"`.
+5. Keep `light-default-checkpoints.json` available for [Run Light Mode](./run-light-mode#2-choose-startup-checkpoint-input) checkpoint selection.
+
+For canonical public reproducibility claims, do not stop at tuple pinning alone; complete the full [Release Metadata Runbook](../reference/release-metadata-runbook).
 
 ## Run ZEVM
 
@@ -104,13 +129,13 @@ Multi-platform releases should run those commands in an OS/architecture matrix. 
 
 ## Setup Notes
 
-- In this docs site, **phase 1** means the current public ZEVM contract: two runtime modes (`trusted`, `light`) and HTTP JSON-RPC only (no built-in TLS/auth).
-- `build.zig.zon` resolves `voltaire` and `guillotine-mini` from sibling checkouts; `native-dependencies.json` holds the pinned commits that CI and `release-tuple.json` use.
+- In this docs site, **phase 1** means the current public ZEVM contract: two runtime modes (`trusted`, `light`) and JSON-RPC over HTTP and WebSocket on one port (no built-in TLS/auth).
+- `build.zig.zon` resolves `voltaire` and `guillotine-mini` from `.deps/`; `native-dependencies.json` holds the pinned commits that CI and `release-tuple.json` use.
 - Align `zevm`, `voltaire`, and `guillotine-mini` revisions through release tuple metadata before making reproducibility claims.
 - For canonical release-metadata reproducibility, follow [Release Metadata Runbook](../reference/release-metadata-runbook) end-to-end.
 - If the selected `releaseIdentifier` does not publish valid `release-tuple.json` and `light-default-checkpoints.json`, treat it as an unpublished source-build boundary in this workflow.
 - Phase-1 limitation: ZEVM does not expose `releaseIdentifier` via runtime JSON-RPC or CLI; keep operator provenance records for release/build identity.
-- ZEVM phase 1 serves JSON-RPC over plain HTTP only and does not provide built-in TLS or JSON-RPC authentication.
+- ZEVM serves JSON-RPC over plain HTTP and WebSocket on the same port and does not provide built-in TLS or authentication on that port. Only the optional Engine API listener checks a JWT.
 - Default RPC listener is `127.0.0.1:8545`; binding `--host` beyond localhost exposes RPC to reachable networks.
 - Keep `--host 127.0.0.1` unless remote access is required; if remote access is required, restrict ingress and place TLS/auth in front of ZEVM (reverse proxy or gateway).
 

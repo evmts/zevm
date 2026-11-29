@@ -3,6 +3,7 @@ const cli = @import("cli.zig");
 const consensus_sync = @import("consensus_sync.zig");
 const hardfork_schedule = @import("hardfork_schedule.zig");
 const mining = @import("mining.zig");
+const network_presets = @import("network_presets.zig");
 const node_runtime = @import("node/runtime.zig");
 
 pub const Mode = cli.Mode;
@@ -123,6 +124,11 @@ pub const TrustedConfig = struct {
     datadir: ?[]const u8 = null,
     /// devp2p settings; null when P2P networking is disabled (the default).
     p2p: ?P2pConfig = null,
+    /// `--network` preset (mainnet, sepolia, hoodi). Startup materializes its
+    /// genesis file and passes the path as `NodeConfig.genesis_alloc_path`.
+    network: ?Network = null,
+    /// The preset's well-known genesis hash, checked by runtime init.
+    expected_genesis_hash: ?[32]u8 = null,
 
     pub fn toNodeConfig(self: TrustedConfig) node_runtime.NodeConfig {
         return .{
@@ -141,6 +147,7 @@ pub const TrustedConfig = struct {
             .fork_follow = if (self.fork) |fork| fork.follow else false,
             .engine_sync_fallback_url = self.engine_sync_fallback_url,
             .genesis_alloc_path = self.genesis_alloc_path,
+            .expected_genesis_hash = self.expected_genesis_hash,
             .chain_rlp_path = self.chain_rlp_path,
             .datadir = self.datadir,
         };
@@ -256,6 +263,7 @@ const FileTrusted = struct {
     p2p_port: ?u16 = null,
     bootnodes: ?[]const u8 = null,
     max_peers: ?u32 = null,
+    network: ?Network = null,
 };
 
 const FileHardforkConfig = struct {
@@ -273,6 +281,7 @@ const FileHardforkConfig = struct {
     arrow_glacier_block: ?u64 = null,
     gray_glacier_block: ?u64 = null,
     merge_block: ?u64 = null,
+    merge_netsplit_block: ?u64 = null,
     shanghai_timestamp: ?u64 = null,
     cancun_timestamp: ?u64 = null,
     prague_timestamp: ?u64 = null,
@@ -473,43 +482,35 @@ fn resolveTrusted(
     if (coinbase_index >= node_runtime.DEFAULT_DEV_ACCOUNTS.len) {
         return error.InvalidConfig;
     }
+    const preset = try resolvePreset(options, file_value);
 
     const fork = try resolveFork(allocator, options, file_value.fork);
     errdefer freeFork(allocator, fork);
-    const genesis_alloc_path_value = if (options.genesis_alloc_path) |path| path else file_value.genesis_alloc_path;
-    const genesis_alloc_path = if (genesis_alloc_path_value) |path|
-        try allocator.dupe(u8, path)
-    else
-        null;
+    const genesis_path_value = options.genesis_alloc_path orelse file_value.genesis_alloc_path;
+    const genesis_alloc_path = try dupeOptional(allocator, genesis_path_value);
     errdefer if (genesis_alloc_path) |path| allocator.free(path);
-    const chain_rlp_path_value = if (options.chain_rlp_path) |path| path else file_value.chain_rlp_path;
-    const chain_rlp_path = if (chain_rlp_path_value) |path|
-        try allocator.dupe(u8, path)
-    else
-        null;
+    const chain_rlp_path = try dupeOptional(allocator, options.chain_rlp_path orelse file_value.chain_rlp_path);
     errdefer if (chain_rlp_path) |path| allocator.free(path);
-    const engine_sync_fallback_url = if (file_value.engine_sync_fallback_url) |url|
-        try allocator.dupe(u8, url)
-    else
-        null;
+    const engine_sync_fallback_url = try dupeOptional(allocator, file_value.engine_sync_fallback_url);
     errdefer if (engine_sync_fallback_url) |url| allocator.free(url);
-    const execution_fixture_rpc_dir_value = options.execution_fixture_rpc_dir orelse file_value.execution_fixture_rpc_dir;
-    const execution_fixture_rpc_dir = if (execution_fixture_rpc_dir_value) |path|
-        try allocator.dupe(u8, path)
-    else
-        null;
+    const execution_fixture_rpc_dir = try dupeOptional(
+        allocator,
+        options.execution_fixture_rpc_dir orelse file_value.execution_fixture_rpc_dir,
+    );
     errdefer if (execution_fixture_rpc_dir) |path| allocator.free(path);
     const datadir = try resolveDatadir(allocator, options, file_value, fork != null);
     errdefer if (datadir) |path| allocator.free(path);
-    const p2p = try resolveP2p(allocator, options, file_value);
+    const p2p = try resolveP2p(allocator, options, file_value, preset);
     errdefer freeP2p(allocator, p2p);
 
     // Zero values are syntactically valid but semantically broken: chain id 0
     // disables EIP-155 replay protection and a zero gas limit mines nothing.
-    const chain_id = options.chain_id orelse file_value.chain_id orelse node_runtime.DEFAULT_CHAIN_ID;
+    const default_chain_id = if (preset) |value| value.chain_id else node_runtime.DEFAULT_CHAIN_ID;
+    const chain_id = options.chain_id orelse file_value.chain_id orelse default_chain_id;
     if (chain_id == 0) return error.InvalidConfig;
     const block_gas_limit = options.block_gas_limit orelse file_value.block_gas_limit orelse DEFAULT_BLOCK_GAS_LIMIT;
     if (block_gas_limit == 0) return error.InvalidConfig;
+    if (preset) |value| std.debug.assert(chain_id == value.chain_id and genesis_alloc_path == null and fork == null);
 
     return .{
         .chain_id = chain_id,
@@ -520,8 +521,11 @@ fn resolveTrusted(
         .blob_base_fee = options.blob_base_fee orelse file_value.blob_base_fee orelse node_runtime.DEFAULT_BLOB_BASE_FEE,
         .max_priority_fee_per_gas = options.max_priority_fee_per_gas orelse file_value.max_priority_fee_per_gas orelse node_runtime.DEFAULT_MAX_PRIORITY_FEE,
         .block_gas_limit = block_gas_limit,
-        .mining_config = try resolveMining(options, file_value.mining_config),
-        .hardfork_config = try resolveHardforkConfig(chain_id, file_value.hardfork_config),
+        .mining_config = try resolveMining(options, file_value.mining_config, preset != null),
+        .hardfork_config = if (preset) |value|
+            value.chain_config
+        else
+            try resolveHardforkConfig(chain_id, file_value.hardfork_config),
         .fork = fork,
         .engine_sync_fallback_url = engine_sync_fallback_url,
         .genesis_alloc_path = genesis_alloc_path,
@@ -530,7 +534,30 @@ fn resolveTrusted(
         .execution_fixture_rpc_dir = execution_fixture_rpc_dir,
         .datadir = datadir,
         .p2p = p2p,
+        .network = if (preset) |value| value.network else null,
+        .expected_genesis_hash = if (preset) |value| value.genesis_hash else null,
     };
+}
+
+fn dupeOptional(allocator: std.mem.Allocator, value: ?[]const u8) LoadError!?[]u8 {
+    return if (value) |text| try allocator.dupe(u8, text) else null;
+}
+
+/// `--network` / `mode.trusted.network` selects a public-network preset. The
+/// preset owns the chain id, genesis and fork schedule, so settings that would
+/// redefine them are rejected: a different chain id, a genesis file, a fork,
+/// and a `hardfork` override. Holesky has no trusted preset.
+fn resolvePreset(options: cli.Options, file_value: FileTrusted) LoadError!?*const network_presets.Preset {
+    const network = options.network orelse file_value.network orelse return null;
+    const preset = network_presets.get(network) orelse return error.InvalidConfig;
+    if (options.chain_id orelse file_value.chain_id) |chain_id| {
+        if (chain_id != preset.chain_id) return error.InvalidConfig;
+    }
+    if (options.genesis_alloc_path != null or file_value.genesis_alloc_path != null) return error.InvalidConfig;
+    if (options.hasForkUnit() or file_value.fork != null) return error.InvalidConfig;
+    if (file_value.hardfork_config != null) return error.InvalidConfig;
+    hardfork_schedule.validateForkOrder(preset.chain_config) catch return error.InvalidConfig;
+    return preset;
 }
 
 /// `--datadir` persists a local chain, so it cannot be combined with forking.
@@ -541,8 +568,14 @@ fn resolveDatadir(allocator: std.mem.Allocator, options: cli.Options, file_value
 }
 
 /// P2P turns on when any of `--p2p-port`, `--bootnodes`, `--max-peers` (or the
-/// file equivalents) is set; otherwise the node opens no P2P sockets.
-fn resolveP2p(allocator: std.mem.Allocator, options: cli.Options, file_value: FileTrusted) LoadError!?P2pConfig {
+/// file equivalents) is set; otherwise the node opens no P2P sockets. A network
+/// preset never enables P2P: it only supplies bootnodes when none are given.
+fn resolveP2p(
+    allocator: std.mem.Allocator,
+    options: cli.Options,
+    file_value: FileTrusted,
+    preset: ?*const network_presets.Preset,
+) LoadError!?P2pConfig {
     const port = options.p2p_port orelse file_value.p2p_port;
     const bootnodes = options.bootnodes orelse file_value.bootnodes;
     const max_peers = options.max_peers orelse file_value.max_peers;
@@ -550,7 +583,12 @@ fn resolveP2p(allocator: std.mem.Allocator, options: cli.Options, file_value: Fi
     if (max_peers) |count| if (count == 0) return error.InvalidConfig;
     return .{
         .port = port orelse DEFAULT_P2P_PORT,
-        .bootnodes = if (bootnodes) |text| try allocator.dupe(u8, text) else null,
+        .bootnodes = if (bootnodes) |text|
+            try allocator.dupe(u8, text)
+        else if (preset) |value|
+            try network_presets.bootnodeList(allocator, value)
+        else
+            null,
         .max_peers = max_peers orelse DEFAULT_MAX_PEERS,
     };
 }
@@ -577,6 +615,7 @@ fn resolveHardforkConfig(chain_id: u64, file_config: ?FileHardforkConfig) LoadEr
     if (overrides.arrow_glacier_block) |value| config.arrow_glacier_block = value;
     if (overrides.gray_glacier_block) |value| config.gray_glacier_block = value;
     if (overrides.merge_block) |value| config.merge_block = value;
+    if (overrides.merge_netsplit_block) |value| config.merge_netsplit_block = value;
     if (overrides.shanghai_timestamp) |value| config.shanghai_timestamp = value;
     if (overrides.cancun_timestamp) |value| config.cancun_timestamp = value;
     if (overrides.prague_timestamp) |value| config.prague_timestamp = value;
@@ -587,13 +626,19 @@ fn resolveHardforkConfig(chain_id: u64, file_config: ?FileHardforkConfig) LoadEr
     return config;
 }
 
-fn resolveMining(options: cli.Options, file_mining: ?mining.MiningConfig) LoadError!mining.MiningConfig {
+/// A node on a public-network preset never mines unless asked to: its default
+/// is `manual`, where a dev chain defaults to `auto`.
+fn resolveMining(
+    options: cli.Options,
+    file_mining: ?mining.MiningConfig,
+    has_preset: bool,
+) LoadError!mining.MiningConfig {
     if (options.hasMiningUnit()) {
         const mining_type = options.mining orelse .auto;
         return makeMiningConfig(mining_type, options.block_time);
     }
 
-    return file_mining orelse mining.MiningConfig.default();
+    return file_mining orelse if (has_preset) .manual else mining.MiningConfig.default();
 }
 
 fn makeMiningConfig(mining_type: cli.MiningType, block_time: ?u64) LoadError!mining.MiningConfig {
@@ -909,6 +954,9 @@ fn parseTrusted(value: std.json.Value) LoadError!FileTrusted {
             trusted.p2p_port = std.math.cast(u16, try parseU64(entry.value_ptr.*)) orelse return error.InvalidConfig;
         } else if (std.mem.eql(u8, key, "maxPeers")) {
             trusted.max_peers = std.math.cast(u32, try parseU64(entry.value_ptr.*)) orelse return error.InvalidConfig;
+        } else if (std.mem.eql(u8, key, "network")) {
+            const name = try parseString(entry.value_ptr.*);
+            trusted.network = cli.networkFromString(name) orelse return error.InvalidConfig;
         } else {
             return error.InvalidConfig;
         }
@@ -954,6 +1002,8 @@ fn parseHardforkConfig(value: std.json.Value) LoadError!FileHardforkConfig {
             config.gray_glacier_block = try parseU64(entry.value_ptr.*);
         } else if (std.mem.eql(u8, key, "mergeBlock")) {
             config.merge_block = try parseU64(entry.value_ptr.*);
+        } else if (std.mem.eql(u8, key, "mergeNetsplitBlock")) {
+            config.merge_netsplit_block = try parseU64(entry.value_ptr.*);
         } else if (std.mem.eql(u8, key, "shanghaiTimestamp")) {
             config.shanghai_timestamp = try parseU64(entry.value_ptr.*);
         } else if (std.mem.eql(u8, key, "cancunTimestamp")) {

@@ -1,9 +1,9 @@
 #!/usr/bin/env node
-// Writes a content digest of the sibling native dependencies that build.zig.zon
-// resolves by path (../voltaire and ../guillotine-mini).
+// Writes a content digest of the native dependencies that build.zig.zon
+// resolves by path (.deps/voltaire and .deps/guillotine-mini).
 //
 // Smithers cache keys only cover files inside this workspace, so every Zig
-// target declares the digest file as an input: editing a sibling checkout, or
+// target declares the digest file as an input: editing a dependency checkout, or
 // checking out a different pin, changes the digest and invalidates dependent
 // results. scripts/smthrs and CI regenerate it before every smthrs run. The
 // digest is VCS-agnostic (git, colocated jj, and plain jj workspaces).
@@ -63,11 +63,11 @@ const walk = (dir, files, seenDirs) => {
 
 const lines = []
 for (const name of dependencies) {
-  const base = join(root, "..", name)
+  const base = join(root, ".deps", name)
   const files = []
   walk(base, files, new Set())
   if (files.length === 0) {
-    console.error(`native-deps-digest: ../${name} is missing; run tools/checkout-native.sh`)
+    console.error(`native-deps-digest: .deps/${name} is missing; run tools/checkout-native.sh`)
     process.exit(1)
   }
   files.sort()

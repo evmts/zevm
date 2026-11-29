@@ -24,8 +24,8 @@ RUN set -eu; \
 
 WORKDIR /src/zevm
 COPY native-dependencies.json ./
-COPY tools/checkout-native.sh ./tools/
-RUN bash tools/checkout-native.sh
+COPY tools/checkout-native.sh tools/install-jj.sh ./tools/
+RUN bash tools/install-jj.sh /usr/local/bin && bash tools/checkout-native.sh
 COPY build.zig build.zig.zon LICENSE README.md ./
 COPY include ./include
 COPY npm ./npm

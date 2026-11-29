@@ -23,10 +23,16 @@ Pinned fork:
   --mining manual
 ```
 
-Follow upstream latest instead of pinning:
+Read upstream state at the `latest` tag instead of pinning:
 
 ```bash
 ./zig-out/bin/zevm --mode trusted --fork-url https://rpc.example
+```
+
+Move the fork base to each new upstream head and replay local transactions on top:
+
+```bash
+./zig-out/bin/zevm --mode trusted --fork-url https://rpc.example --fork-follow
 ```
 
 ## 2. Confirm Forked Runtime State
@@ -100,8 +106,9 @@ curl -s -X POST http://127.0.0.1:8545 \
 
 ## Fork Rules
 
-- `--fork-block-number` without `--fork-url` re-pins the fork URL from `mode.trusted.fork.url` in `--config`; with no URL from either source, startup fails.
-- `--fork-url` without `--fork-block-number` follows upstream head by default.
+- Any CLI fork flag (`--fork-url`, `--fork-block-number`, `--fork-follow`) replaces `mode.trusted.fork` from `--config` entirely, so `--fork-block-number` or `--fork-follow` without `--fork-url` fails startup.
+- `--fork-url` without `--fork-block-number` reads upstream state at the `latest` tag. `--fork-follow` adds a poller that rebases local transactions onto each new upstream head.
+- `--datadir` cannot be combined with forking.
 - Forking does not create a third mode and does not implicitly change `chainId`.
 - Writes, mining, snapshots, and impersonation remain local to ZEVM.
 

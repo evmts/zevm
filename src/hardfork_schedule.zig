@@ -152,6 +152,10 @@ pub const ChainConfig = struct {
     arrow_glacier_block: u64 = 13_773_000,
     gray_glacier_block: u64 = 15_050_000,
     merge_block: u64 = 15_537_394,
+    /// geth `mergeNetsplitBlock`: an optional post-Merge block that only keys
+    /// the EIP-2124 fork ID (Sepolia sets 1735371). It changes no execution
+    /// rule. Null on mainnet and on dev chains.
+    merge_netsplit_block: ?u64 = null,
     shanghai_timestamp: u64 = 1_681_338_455,
     cancun_timestamp: u64 = 1_710_338_135,
     prague_timestamp: u64 = 1_746_612_311,

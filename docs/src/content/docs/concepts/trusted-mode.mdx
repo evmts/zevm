@@ -5,7 +5,7 @@ description: ZEVM's writable local dev-node mode and canonical control surface.
 
 # Trusted Mode
 
-Trusted mode is ZEVM's writable local development node.
+Trusted mode is ZEVM's writable execution node: a local development chain by default, and optionally a fork of an upstream RPC or a node driven by the Engine API and devp2p.
 
 > Normative sources: [`docs/specs/prd.md`](https://github.com/evmts/zevm/blob/main/docs/specs/prd.md) and [`docs/specs/json-rpc-contract.md`](https://github.com/evmts/zevm/blob/main/docs/specs/json-rpc-contract.md).
 >
@@ -22,7 +22,19 @@ Trusted mode is the mode for local execution and local writes:
 - snapshots, revert, impersonation, state mutation, and time controls
 - optional fork-backed reads with a local writable overlay
 
-Both modes return `-32601` for filter lifecycle methods (`eth_newFilter`, `eth_newBlockFilter`, `eth_newPendingTransactionFilter`, `eth_getFilterChanges`, `eth_getFilterLogs`, `eth_uninstallFilter`).
+- filter lifecycle methods (`eth_newFilter`, `eth_newBlockFilter`, `eth_newPendingTransactionFilter`, `eth_getFilterChanges`, `eth_getFilterLogs`, `eth_uninstallFilter`) and WebSocket `eth_subscribe`
+- historical tracing with `debug_traceTransaction`, `debug_traceBlockByNumber`, and `debug_traceBlockByHash`
+
+Trusted mode is also the mode for running a node on a network. These parts are opt-in and documented in [Trusted-Mode Configuration](../reference/configuration/trusted-mode):
+
+| Capability | Enabled by |
+| --- | --- |
+| Persistent chain and state | `--datadir` |
+| Engine API listener for a consensus client | `--engine-port`, `--engine-host`, `--authrpc.jwtsecret` |
+| devp2p (discv4, RLPx, `eth/68`) | `--p2p-port`, `--bootnodes`, `--max-peers` |
+| Public network genesis, fork schedule, and bootnodes | `--network mainnet\|sepolia\|hoodi` |
+
+The dev node is the validated use. P2P and the network presets are not validated against public networks.
 
 Trusted mode also ships one exact deterministic managed dev-wallet contract. For mnemonic, derivation root, full address/key set, and signing behavior, see [Managed Dev Wallet (Trusted Mode)](../reference/json-rpc/managed-dev-wallet).
 

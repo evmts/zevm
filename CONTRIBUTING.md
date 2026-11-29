@@ -1,29 +1,47 @@
 # Contributing
 
-ZEVM uses docs-first changes and the maintained sibling Zig sources.
+ZEVM uses docs-first changes and compiles two native dependencies that we also maintain: Voltaire and Guillotine Mini.
 
 ## Prerequisites
 
 - Zig `0.15.2`
 - Rust/Cargo
-- `git` and `jq` for `tools/checkout-native.sh`
+- `jj` (Jujutsu) for `tools/checkout-native.sh` and for all version-control work in this repository; the tooling never runs `git` directly
 - Node `22.12.0` or newer for npm package checks (`engines.node` in `npm/zevm/package.json`)
 - Bun for Hive and release audit tooling; Docker and Go for the Hive smoke
-- `jj` for local version-control work in this repository
 
 ## Setup
+
+```bash
+bash tools/build.sh
+npm --prefix npm/zevm install --ignore-scripts
+```
+
+`tools/build.sh` runs `tools/checkout-native.sh` and then `zig build` with Zig `0.15.2`; arguments go to `zig build` (`bash tools/build.sh test`). The two steps also run separately:
 
 ```bash
 bash tools/checkout-native.sh
 zig build --fetch
 zig build dependency-preflight -- --zig-version 0.15.2
-npm --prefix npm/zevm install --ignore-scripts
 zig build
 ```
 
-`build.zig.zon` resolves `../voltaire` and `../guillotine-mini` by path, so native builds compile those sibling checkouts directly. `tools/checkout-native.sh` clones a missing sibling at the commit pinned in `native-dependencies.json`; it never resets an existing checkout and fails when one is at a different commit. To change a native dependency, fix it in the sibling, push it upstream, and bump `native-dependencies.json` to the pushed revision.
+### Native dependencies
 
-The full Guillotine interpreter is an optional second EVM backend. `native-dependencies.json` pins it to a commit, and `bash tools/checkout-native.sh --with-guillotine` exports that commit's `src/` tree to `.zig-cache/native/guillotine-<revision>` (it reads a local `../guillotine` object store with `git archive` and never checks it out or modifies it). Build and test it with `zig build -Devm-backend=guillotine` and `zig build test -Devm-backend=guillotine`; pass `-Dguillotine-path=<dir>` to build against another checkout that is at the pinned commit. The pinned commit is the newest Guillotine revision that builds with Zig `0.15.2`.
+`build.zig.zon` resolves `.deps/voltaire` and `.deps/guillotine-mini` by path. `.deps/` is untracked and owned by this checkout: a fresh clone needs no sibling repository, and a sibling checkout that moves does not change your build.
+
+| Command | Effect |
+| --- | --- |
+| `bash tools/checkout-native.sh` | Clones both dependencies with `jj git clone` into `.deps/` at the commits in `native-dependencies.json`. The Voltaire build inputs that are git submodules (`libwally-core`, its `secp256k1`, `execution-apis`) become separate owned clones at the exact commit the parent tree records. Moves an unedited clone to a new pin. Refuses a clone that has local edits. |
+| `bash tools/checkout-native.sh --status` | Prints what `.deps/` holds and changes nothing. |
+| `bash tools/checkout-native.sh --link voltaire=../voltaire` | Links a checkout you maintain into `.deps/`. The script reports its commit and the pin when the checkout is a jj repository, and never fetches into it, moves it, or snapshots it. |
+| `bash tools/checkout-native.sh --unlink voltaire` | Removes the link and clones the pin again. |
+| `ZEVM_NATIVE_URL_BASE=<base>` | Clones from a mirror that serves `<base>/<owner>/<repo>.git` instead of `https://github.com`. The mirror must advertise a branch that contains each pin, because jj fetches branches and not bare commit ids. |
+| `zig build -Dguillotine-mini-path=<dir>` | Compiles another Guillotine Mini checkout for one build. Voltaire has no build option, because Zig resolves `build.zig.zon` paths before `build.zig` runs; use `--link`. |
+
+To change a native dependency, link your checkout, fix it there, push it upstream, and set `native-dependencies.json` to the pushed revision. `zig build dependency-preflight` reads each checkout's commit with `jj` and fails while a checkout is not at the pin or is not a jj repository.
+
+To build with full Guillotine, run `bash tools/checkout-native.sh --with-guillotine` and then `zig build -Devm-backend=guillotine`. Use `--guillotine-only` to provision just `.deps/guillotine`, or `--link guillotine=<path>` to use a checkout you maintain. For a one-build override, pass `-Dguillotine-path=<dir>`. `-Denable-guillotine=true` compiles both backends and keeps Guillotine Mini as the default.
 
 ## Local Gates
 
@@ -59,7 +77,7 @@ bun tools/hive_rpc_compat_smoke.js
 zig build verify-rlp
 ```
 
-It runs every case in `lib/ethereum-tests/RLPTests` against the voltaire RLP codec and prints `rlp-tests: files=3 cases=55 passed=55 failed=0 skipped=0`. The suite has no skips. Fix codec failures upstream in `../voltaire`.
+It runs every case in `lib/ethereum-tests/RLPTests` against the voltaire RLP codec and prints `rlp-tests: files=3 cases=55 passed=55 failed=0 skipped=0`. The suite has no skips. Fix codec failures upstream in Voltaire.
 
 ## Ethereum TransactionTests
 

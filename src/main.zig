@@ -59,23 +59,17 @@ pub fn main() !void {
     switch (app_config.mode) {
         .trusted => |trusted_config| {
             zevm.log.info(.startup, "mode selected mode=trusted", .{});
-            if (trusted_config.fork) |fork| {
-                var url_buffer: [256]u8 = undefined;
-                const safe_url = zevm.log.redactUrl(&url_buffer, fork.url);
-                if (fork.block_number) |fork_block_number| {
-                    zevm.log.info(.startup, "fork url url={s} block_number={}", .{ safe_url, fork_block_number });
-                } else {
-                    zevm.log.info(.startup, "fork url url={s} block_number=latest", .{safe_url});
-                }
-            } else {
-                zevm.log.info(.startup, "fork url url=null", .{});
-            }
+            logForkUrl(trusted_config.fork);
+            var node_config = trusted_config.toNodeConfig();
+            const preset_genesis_path = materializePresetGenesis(allocator, trusted_config);
+            defer if (preset_genesis_path) |path| allocator.free(path);
+            if (preset_genesis_path) |path| node_config.genesis_alloc_path = path;
 
             // Runtime initialization validates startup config before the listener opens.
             var node: zevm.exex.NodeWith(zevm.node_runtime.NodeRuntime, .{}) = undefined;
             node.init(
                 allocator,
-                trusted_config.toNodeConfig(),
+                node_config,
             ) catch |err| exitStartupError("startup failed phase=runtime_init mode=trusted error={s}", .{@errorName(err)});
             defer node.deinit();
             const runtime = &node.runtime;
@@ -263,6 +257,39 @@ fn resolveEngineJwtSecret(
     defer std.crypto.secureZero(u8, &hex);
     try file.writeAll(&hex);
     zevm.log.warn(.startup, "engine jwt secret generated path={s} hint=pass_--authrpc.jwtsecret_to_pin_a_secret", .{GENERATED_JWT_SECRET_PATH});
+}
+
+fn logForkUrl(fork_config: ?zevm.config.ForkConfig) void {
+    const fork = fork_config orelse return zevm.log.info(.startup, "fork url url=null", .{});
+    var url_buffer: [256]u8 = undefined;
+    const safe_url = zevm.log.redactUrl(&url_buffer, fork.url);
+    if (fork.block_number) |fork_block_number| {
+        zevm.log.info(.startup, "fork url url={s} block_number={}", .{ safe_url, fork_block_number });
+    } else {
+        zevm.log.info(.startup, "fork url url={s} block_number=latest", .{safe_url});
+    }
+}
+
+/// Writes the `--network` preset genesis file (`<datadir>/genesis-<network>.json`,
+/// or a per-user temp directory without `--datadir`) and returns its path.
+/// Returns null when no preset is selected.
+fn materializePresetGenesis(allocator: std.mem.Allocator, trusted_config: zevm.config.TrustedConfig) ?[]u8 {
+    const network = trusted_config.network orelse return null;
+    const preset = zevm.network_presets.get(network) orelse
+        exitStartupError("startup failed phase=preset_genesis error=UnsupportedNetwork", .{});
+    const path = zevm.network_presets_genesis.materialize(allocator, preset, trusted_config.datadir) catch |err|
+        exitStartupError("startup failed phase=preset_genesis network={s} error={s}", .{
+            preset.name(),
+            @errorName(err),
+        });
+    const hash_hex = std.fmt.bytesToHex(preset.genesis_hash, .lower);
+    zevm.log.info(.startup, "network preset network={s} chain_id={} genesis_hash=0x{s} genesis_file={s}", .{
+        preset.name(),
+        preset.chain_id,
+        &hash_hex,
+        path,
+    });
+    return path;
 }
 
 /// Starts devp2p when `--p2p-port`, `--bootnodes` or `--max-peers` is set.

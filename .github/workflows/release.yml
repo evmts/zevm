@@ -83,13 +83,13 @@ jobs:
         with:
           repository: evmts/voltaire
           ref: ${{ needs.prepare.outputs.voltaire }}
-          path: voltaire
+          path: zevm/.deps/voltaire
           persist-credentials: false
       - uses: actions/checkout@v7
         with:
           repository: evmts/guillotine-mini
           ref: ${{ needs.prepare.outputs.guillotine }}
-          path: guillotine-mini
+          path: zevm/.deps/guillotine-mini
           persist-credentials: false
       - uses: mlugg/setup-zig@v2.2.1
         with:
@@ -162,6 +162,8 @@ jobs:
       - name: Build and exercise browser artifact
         working-directory: zevm
         run: |
+          bash tools/install-jj.sh
+          export PATH="$HOME/.local/bin:$PATH"
           bash tools/checkout-native.sh
           rustup target add wasm32-unknown-unknown
           zig build wasm
@@ -253,6 +255,8 @@ jobs:
       - name: Generate canonical release metadata tuple and checkpoints
         working-directory: zevm
         run: |
+          bash tools/install-jj.sh
+          export PATH="$HOME/.local/bin:$PATH"
           bash tools/checkout-native.sh
           zig build --fetch
           zig build release-metadata -- \

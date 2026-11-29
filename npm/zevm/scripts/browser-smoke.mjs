@@ -22,7 +22,7 @@ const address = "0x0000000000000000000000000000000000000123";
 const request = (method, params = []) => ({ jsonrpc: "2.0", id: 42, method, params });
 const rpc = (method, params) => JSON.parse(node.rpc(JSON.stringify(request(method, params))));
 const otherRpc = (method, params) => JSON.parse(other.rpc(JSON.stringify(request(method, params))));
-const precompileVectors = "../../../../voltaire/packages/voltaire-zig/src/evm/precompiles/vectors/";
+const precompileVectors = "../../../.deps/voltaire/packages/voltaire-zig/src/evm/precompiles/vectors/";
 try {
   assert.equal(rpc("eth_chainId").result, "0x7a69");
   assert.equal(otherRpc("eth_chainId").result, "0x1");

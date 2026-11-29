@@ -15,14 +15,14 @@ For current scope, route to canonical sources instead of restated checklists:
 - startup/config precedence and operator contract: [Configuration Overview](./reference/configuration/overview)
 - deferred-surface promotion and boundary/graduation criteria: [Specs And Process](./reference/specs-and-process#deferred-surface-promotion-and-phase-1-boundary-and-graduation-criteria)
 
-The current contract remains source-first. Release artifact jobs may publish CLI binaries, C ABI libraries, and npm native packages, but byte-identical reproducible-build guarantees, signing/notarization, and installer UX are still out of scope.
+The CLI is source-built: [Installation](./quickstart/installation) builds it with one command. The release workflow publishes the `@evmts/zevm` npm package (Node-API addons for 11 platforms and the browser WebAssembly module) and release metadata; it publishes no CLI binaries, C ABI libraries, or container images. Byte-identical reproducible-build guarantees, signing/notarization, and installer UX are out of scope.
 For release/build metadata routing, see [Release Metadata And Behavior Deltas](#release-metadata-and-behavior-deltas).
 
 ## Choose Your Path
 
 | I want to... | Start here |
 | --- | --- |
-| Install from source and run ZEVM locally | [Installation](./quickstart/installation) |
+| Install from npm or build the CLI from source | [Installation](./quickstart/installation) |
 | Start a local trusted dev node | [Run Trusted Mode](./quickstart/run-trusted-mode) |
 | Start trusted mode against an upstream fork | [Forked Dev Node](./quickstart/forked-dev-node) |
 | Run the proof-backed, consensus-anchored light client | [Run Light Mode](./quickstart/run-light-mode) |

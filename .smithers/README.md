@@ -20,7 +20,7 @@ ZEVM (`evmts/zevm`) is built, audited, and published through its public Smithers
 
 ## Native Dependency Keys
 
-`build.zig.zon` resolves `../voltaire` and `../guillotine-mini` by path outside the workspace. `tools/native_deps_digest.mjs` hashes both sibling source trees (with symlink-cycle protection) into `.native-deps.digest` (gitignored), and every Zig target keys on that file. Check out pinned siblings with `bash tools/checkout-native.sh`.
+`build.zig.zon` resolves `.deps/voltaire` and `.deps/guillotine-mini` by path; `.deps/` is untracked. `tools/native_deps_digest.mjs` hashes both dependency source trees (with symlink-cycle protection) into `.native-deps.digest` (gitignored), and every Zig target keys on that file. Fetch the pinned dependencies with `bash tools/checkout-native.sh`.
 
 ## Commands
 

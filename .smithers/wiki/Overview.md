@@ -5,7 +5,7 @@ tags: [overview, index, zevm, smithers]
 
 # ZEVM Overview
 
-ZEVM (`evmts/zevm`) is an embeddable Zig Ethereum execution and proof-backed light-client node built on pinned sibling sources of Voltaire (`evmts/voltaire`) and Guillotine Mini (`evmts/guillotine-mini`). It exposes one shared native core through a CLI binary, a C ABI (`include/zevm.h`), Node-API bindings (`@evmts/zevm` across 11 platforms), and a browser WebAssembly build.
+ZEVM (`evmts/zevm`) is an embeddable Zig Ethereum execution and proof-backed light-client node built on pinned sources of Voltaire (`evmts/voltaire`) and Guillotine Mini (`evmts/guillotine-mini`). It exposes one shared native core through a CLI binary, a C ABI (`include/zevm.h`), Node-API bindings (`@evmts/zevm` across 11 platforms), and a browser WebAssembly build.
 
 ## Runtime Modes
 
@@ -16,7 +16,7 @@ Forking is a trusted-mode configuration, not a separate runtime mode.
 
 ## Wiki Map
 
-- [[Architecture]]: layered Zig architecture, sibling dependency pins, and pluggable EVM backend seam
+- [[Architecture]]: layered Zig architecture, native dependency pins, and pluggable EVM backend seam
 - [[Execution-Engine]]: transaction pipeline, block builder, state database, and hardfork schedule
 - [[Fusaka-and-Osaka]]: Osaka/Fusaka EIPs, blob schedules, and Prague/Osaka genesis system contracts
 - [[JSON-RPC-and-Engine-API]]: JSON-RPC dispatch, Engine API JWT auth, and Hive `rpc-compat` parity

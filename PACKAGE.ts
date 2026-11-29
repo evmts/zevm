@@ -11,8 +11,8 @@ const bun = S.Host.bin("bun")
 const sh = S.Host.bin("sh")
 
 // Everything `zig build` reads. Docs, README, CI, and the factory never
-// invalidate Zig results. build.zig.zon resolves ../voltaire and
-// ../guillotine-mini by path, outside the workspace, so their source digest
+// invalidate Zig results. build.zig.zon resolves .deps/voltaire and
+// .deps/guillotine-mini by path; .deps/ is untracked, so their source digest
 // (.native-deps.digest, written by tools/native_deps_digest.mjs from
 // scripts/smthrs and CI before planning) stands in for them in every key.
 const zigSources = S.Filegroup({

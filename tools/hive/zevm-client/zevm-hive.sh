@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Fail honestly for Ethereum client features that ZEVM does not implement
-# instead of silently proxying Hive traffic to a sidecar Geth instance.
+# This adapter starts ZEVM with RPC and Engine API listeners. Hive bootnode
+# configuration and discovery v5 are outside the adapter's devp2p support.
 if [ "${HIVE_GRAPHQL_ENABLED:-}" = "1" ]; then
   echo "error: ZEVM does not implement Ethereum GraphQL API (HIVE_GRAPHQL_ENABLED=1)" >&2
   exit 1
 fi
 if [ -n "${HIVE_BOOTNODE:-}" ] || [ -n "${HIVE_DISCV5:-}" ]; then
-  echo "error: ZEVM does not implement devp2p networking (HIVE_BOOTNODE/HIVE_DISCV5 unsupported)" >&2
+  echo "error: the ZEVM Hive adapter does not configure bootnodes or discovery v5 (HIVE_BOOTNODE/HIVE_DISCV5 unsupported)" >&2
   exit 1
 fi
 

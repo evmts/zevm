@@ -59,7 +59,7 @@ Release identifier contract:
 `RELEASE_IDENTIFIER` must exactly match the GitHub release entry that publishes both files.
 Inside those files, `.releaseIdentifier` must exactly equal `RELEASE_IDENTIFIER`.
 Do not mix tuple/checkpoint files from different release identifiers.
-Run the checkout steps below from the parent workspace that contains the `zevm/` checkout. Voltaire and Guillotine Mini are sibling checkouts in the same workspace (`voltaire/`, `guillotine-mini/`), which `build.zig.zon` resolves by path.
+Run the checkout steps below from the directory that contains the `zevm/` checkout. Voltaire and Guillotine Mini are fetched into `zevm/.deps/` (`.deps/voltaire`, `.deps/guillotine-mini`), which `build.zig.zon` resolves by path.
 
 ### Deterministic Publication And Supersession Policy
 
@@ -256,16 +256,16 @@ PINNED_ZIG_VERSION="$(jq -r '.zigVersion' "$ARTIFACT_DIR/release-tuple.json")"
 Materialize the ZEVM checkout and its pinned native dependencies:
 
 ```bash
-git -C zevm checkout "$ZEVM_REVISION"
+(cd zevm && jj new "$ZEVM_REVISION")
 bash zevm/tools/checkout-native.sh
 ```
 
-`tools/checkout-native.sh` clones missing `voltaire/` and `guillotine-mini/` checkouts at the commits in `native-dependencies.json`, which `release-tuple.json` records as `voltaireGitRevision` and `guillotineMiniGitRevision`. It never resets an existing checkout and fails when one is at a different commit, so check existing checkouts out at the tuple revisions first.
+`tools/checkout-native.sh` clones `.deps/voltaire` and `.deps/guillotine-mini` with `jj` at the commits in `native-dependencies.json`, which `release-tuple.json` records as `voltaireGitRevision` and `guillotineMiniGitRevision`. It moves an unedited owned clone to the pinned commit and refuses one with local edits. It leaves a checkout linked with `--link` untouched, so run `bash zevm/tools/checkout-native.sh --unlink voltaire --unlink guillotine-mini` first if you linked maintainer checkouts.
 
 Verify local state matches tuple pins:
 
 ```bash
-test "$(git -C zevm rev-parse HEAD)" = "$ZEVM_REVISION"
+test "$(jj -R zevm --ignore-working-copy log -r @- --no-graph -T commit_id)" = "$ZEVM_REVISION"
 test "$(zig version)" = "$PINNED_ZIG_VERSION"
 cd zevm
 zig build --fetch

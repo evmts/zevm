@@ -3,7 +3,12 @@
 ZEVM runs Ethereum bytecode using the same Zig runtime in Node.js and browsers. Node.js loads the platform-specific Node-API addon. Browsers load a WebAssembly reactor.
 
 ```sh
-cd ~/zevm
+npm install @evmts/zevm
+```
+
+To use a locally built addon instead of the platform package, run this from the repository root:
+
+```sh
 zig build npm-smoke -Doptimize=ReleaseSafe
 cp zig-out/npm/native/zevm.node npm/zevm/native/zevm.node
 ```
@@ -41,4 +46,4 @@ try {
 
 The loader fetches `zevm.wasm` next to its JavaScript module. Bundlers can resolve the asset through `new URL(..., import.meta.url)`. Hosts can also pass a compiled `WebAssembly.Module` or bytes as `{ wasm }`. Pass `{ chainId }` to override 31337. Each instance owns its local chain and implements TEVM's `ZevmBackend` interface.
 
-The browser runtime supports local trusted execution, manual mining, and automining. The native package provides network forks, the consensus light client, Engine API, and background interval mining. Build locally with Zig 0.15.2 and the Rust `wasm32-unknown-unknown` target using `zig build wasm`. The output is `zig-out/npm/browser/zevm.wasm`.
+The browser runtime supports local trusted execution, manual mining, and automining, and `createWasmLightClient` runs the consensus light client over `fetch`. Only the native package provides network forks, the Engine API, and background interval mining. Build locally with Zig 0.15.2 and the Rust `wasm32-unknown-unknown` target using `zig build wasm`. The output is `zig-out/npm/browser/zevm.wasm`.

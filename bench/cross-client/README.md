@@ -27,8 +27,8 @@ Modeled directly on the Ethereum ecosystem's canonical client benchmarking stand
 ### 1. Build Linux ReleaseFast ZEVM Container
 ```bash
 docker build -f bench/cross-client/Dockerfile.zevm \
-  --build-context voltaire=../voltaire \
-  --build-context guillotine_mini=../guillotine-mini \
+  --build-context voltaire=.deps/voltaire \
+  --build-context guillotine_mini=.deps/guillotine-mini \
   -t zevm-bench:local .
 ```
 

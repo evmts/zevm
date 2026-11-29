@@ -240,6 +240,9 @@ pub const NodeConfig = struct {
     fork_rpc_resolver: ?ForkRpcResolver = null,
     engine_sync_fallback_url: ?[]const u8 = null,
     genesis_alloc_path: ?[]const u8 = null,
+    /// Network presets pin the genesis block hash; startup fails with
+    /// `error.GenesisHashMismatch` when the built genesis differs.
+    expected_genesis_hash: ?[32]u8 = null,
     chain_rlp_path: ?[]const u8 = null,
     /// `--datadir`: persist state and the canonical chain under this directory
     /// and hydrate from it on startup. Null keeps the node purely in-memory.
@@ -1119,6 +1122,10 @@ pub const NodeRuntime = struct {
             &owned_block_bodies,
         );
         errdefer blockchain.deinit();
+        if (config.expected_genesis_hash) |expected| {
+            const built = blockchain.getCanonicalHash(0) orelse return error.GenesisHashMismatch;
+            if (!std.mem.eql(u8, &built, &expected)) return error.GenesisHashMismatch;
+        }
 
         var receipt_index = receipt_index_mod.ReceiptIndex.init(allocator);
         errdefer receipt_index.deinit(allocator);

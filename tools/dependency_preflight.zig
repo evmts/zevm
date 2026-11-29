@@ -11,8 +11,8 @@ const Dependency = struct {
 const Options = struct {
     manifest_path: []const u8 = "build.zig.zon",
     native_deps_path: []const u8 = "native-dependencies.json",
-    voltaire_path: []const u8 = "../voltaire",
-    guillotine_mini_path: []const u8 = "../guillotine-mini",
+    voltaire_path: []const u8 = ".deps/voltaire",
+    guillotine_mini_path: []const u8 = ".deps/guillotine-mini",
     voltaire_revision: ?[]const u8 = null,
     guillotine_mini_revision: ?[]const u8 = null,
     zig_version: ?[]const u8 = null,
@@ -159,31 +159,41 @@ fn parseArgs(args: []const []const u8) !Options {
     return options;
 }
 
+/// Reads the commit a dependency checkout is based on (`@-`) with Jujutsu.
+/// `jj` searches parent directories, so a checkout without its own `.jj`
+/// inside a jj-managed ZEVM checkout would report ZEVM's commit: such a path
+/// is `error.DependencyNotJjCheckout`. `--ignore-working-copy` keeps the
+/// query read-only, so a linked maintainer checkout is never snapshotted.
 fn readLocalRevision(allocator: std.mem.Allocator, local_path: []const u8) ![]u8 {
-    // Prefer Jujutsu (`jj`) when available in a jj-managed checkout, falling back to git.
-    if (std.process.Child.run(.{
+    if (!hasOwnJjRepo(allocator, local_path)) {
+        std.debug.print(
+            "dependency-preflight: {s} is not a jj checkout; fetch it with tools/checkout-native.sh\n",
+            .{local_path},
+        );
+        return error.DependencyNotJjCheckout;
+    }
+    const result = std.process.Child.run(.{
         .allocator = allocator,
-        .cwd = local_path,
-        .argv = &.{ "jj", "--no-pager", "log", "-r", "@", "--no-graph", "-T", "commit_id" },
-    })) |jj_res| {
-        defer allocator.free(jj_res.stdout);
-        defer allocator.free(jj_res.stderr);
-        if (jj_res.term == .Exited and jj_res.term.Exited == 0) {
-            const trimmed = std.mem.trim(u8, jj_res.stdout, " \t\r\n");
-            if (isGitRevision(trimmed)) return try allocator.dupe(u8, trimmed);
-        }
-    } else |_| {}
-
-    const child = try std.process.Child.run(.{
-        .allocator = allocator,
-        .argv = &.{ "git", "-C", local_path, "rev-parse", "HEAD" },
-    });
-    defer allocator.free(child.stdout);
-    defer allocator.free(child.stderr);
-    if (child.term != .Exited or child.term.Exited != 0) return error.DependencyRevisionUnavailable;
-    const trimmed = std.mem.trim(u8, child.stdout, " \t\r\n");
+        .argv = &.{
+            "jj",                   "--no-pager", "--ignore-working-copy", "-R",         local_path,
+            "log",                  "-r",         "@-",                    "--no-graph", "-T",
+            "commit_id ++ \"\\n\"",
+        },
+    }) catch return error.DependencyRevisionUnavailable;
+    defer allocator.free(result.stdout);
+    defer allocator.free(result.stderr);
+    if (result.term != .Exited or result.term.Exited != 0) return error.DependencyRevisionUnavailable;
+    // A merge working copy prints two parents and is never a single pin.
+    const trimmed = std.mem.trim(u8, result.stdout, " \t\r\n");
     if (!isGitRevision(trimmed)) return error.MalformedGitRevision;
     return try allocator.dupe(u8, trimmed);
+}
+
+fn hasOwnJjRepo(allocator: std.mem.Allocator, local_path: []const u8) bool {
+    const jj_path = std.fs.path.join(allocator, &.{ local_path, ".jj" }) catch return false;
+    defer allocator.free(jj_path);
+    std.fs.cwd().access(jj_path, .{}) catch return false;
+    return true;
 }
 
 fn checkDependency(
@@ -441,7 +451,33 @@ test "isGitRevision validates lowercase full object ids" {
     try std.testing.expect(!isGitRevision("zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"));
 }
 
-test "local dependencies use the maintained sibling checkouts" {
-    try std.testing.expect(try containsLocalPathDependency(std.testing.allocator, ".path = \"../voltaire\"", "../voltaire"));
-    try checkDependency(std.testing.allocator, ".path = \"../voltaire\"", .{ .name = "voltaire", .repo = "voltaire", .local_path = "../voltaire" });
+test "local dependencies resolve inside the zevm-owned .deps directory" {
+    const manifest = ".path = \".deps/voltaire\"";
+    try std.testing.expect(try containsLocalPathDependency(std.testing.allocator, manifest, ".deps/voltaire"));
+    try std.testing.expect(!try containsLocalPathDependency(std.testing.allocator, manifest, "../voltaire"));
+    try checkDependency(std.testing.allocator, manifest, .{
+        .name = "voltaire",
+        .repo = "voltaire",
+        .local_path = ".deps/voltaire",
+    });
+}
+
+test "the checked-in manifest never resolves a sibling checkout" {
+    const manifest = try std.fs.cwd().readFileAlloc(std.testing.allocator, "build.zig.zon", 1024 * 1024);
+    defer std.testing.allocator.free(manifest);
+    try std.testing.expect(try containsLocalPathDependency(std.testing.allocator, manifest, ".deps/voltaire"));
+    try std.testing.expect(try containsLocalPathDependency(std.testing.allocator, manifest, ".deps/guillotine-mini"));
+    try std.testing.expect(!try containsLocalPathDependency(std.testing.allocator, manifest, "../voltaire"));
+    try std.testing.expect(!try containsLocalPathDependency(std.testing.allocator, manifest, "../guillotine-mini"));
+}
+
+test "a checkout without its own jj repository is refused, never read through a parent" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    defer std.testing.allocator.free(path);
+    try std.testing.expect(!hasOwnJjRepo(std.testing.allocator, path));
+    try std.testing.expectError(error.DependencyNotJjCheckout, readLocalRevision(std.testing.allocator, path));
+    try tmp.dir.makeDir(".jj");
+    try std.testing.expect(hasOwnJjRepo(std.testing.allocator, path));
 }

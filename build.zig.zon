@@ -32,11 +32,16 @@
     // Once all dependencies are fetched, `zig build` no longer requires
     // internet connectivity.
     .dependencies = .{
+        // Both native dependencies live in the zevm-owned `.deps/` directory.
+        // `tools/checkout-native.sh` fills it at the revisions pinned in
+        // `native-dependencies.json` (or links a maintainer checkout with
+        // `--link <name>=<path>`). Voltaire needs git submodules and a cargo
+        // workspace, which a `url` + `hash` archive does not carry.
         .voltaire = .{
-            .path = "../voltaire",
+            .path = ".deps/voltaire",
         },
         .@"guillotine-mini" = .{
-            .path = "../guillotine-mini",
+            .path = ".deps/guillotine-mini",
             .lazy = true,
         },
     },

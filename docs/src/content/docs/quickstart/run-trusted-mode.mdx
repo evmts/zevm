@@ -127,11 +127,48 @@ curl -s -X POST http://127.0.0.1:8545 \
   --data '{"jsonrpc":"2.0","id":7,"method":"zevm_mine","params":["0x3"]}'
 ```
 
+## 5. Keep The Chain Across Restarts (Optional)
+
+```bash
+./zig-out/bin/zevm --datadir ./zevm-data
+```
+
+`--datadir` writes state and the canonical chain to a write-ahead log after each state-changing request and reloads them on restart. It cannot be combined with `--fork-url`. Details: [Persistence](../reference/configuration/trusted-mode#persistence).
+
+## 6. Subscribe Over WebSocket (Optional)
+
+The JSON-RPC port also accepts WebSocket connections at `ws://127.0.0.1:8545`. Trusted mode supports `eth_subscribe` for `newHeads`, `logs`, and `newPendingTransactions`:
+
+```json
+{"jsonrpc":"2.0","id":1,"method":"eth_subscribe","params":["newHeads"]}
+```
+
+`eth_subscribe` over HTTP returns `-32601`.
+
+## 7. Use A Public Network Preset (Optional)
+
+```bash
+./zig-out/bin/zevm --network sepolia --datadir ./sepolia \
+  --engine-port 8551 --authrpc.jwtsecret ./jwt.hex \
+  --p2p-port 30303
+```
+
+`--network mainnet|sepolia|hoodi` sets the chain id, the hash-verified genesis block, the hardfork and blob schedule, and the default bootnodes, and switches the mining default to `manual`. P2P and the Engine API stay off unless their flags are set. Confirm the genesis:
+
+```bash
+curl -s -X POST -H 'content-type: application/json' \
+  --data '{"jsonrpc":"2.0","id":1,"method":"eth_getBlockByNumber","params":["0x0",false]}' \
+  http://127.0.0.1:8545
+```
+
+For Sepolia the `hash` is `0x25a5cc106eea7138acab33231d7160d69cb777ee0c2c553fcddf5138993e6dd9`. The presets are checked against well-known genesis hashes and fork IDs in tests; syncing a public network end to end is not validated. Details: [Network Presets](../reference/configuration/trusted-mode#network-presets).
+
 ## Validation Rules You Will Hit Most Often
 
 - `--block-time` is valid only with `--mining interval`.
 - `--mining interval` requires `--block-time <seconds>`.
 - `coinbaseIndex` must be in `0..9`.
+- Dev methods (`anvil_*`, `hardhat_*`, `evm_*`, `zevm_*`) return `-32601` when `--host` is not loopback or the Engine API listener is enabled.
 
 ## Next Steps
 

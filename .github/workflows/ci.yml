@@ -57,7 +57,10 @@ jobs:
 
       - name: Checkout pinned native dependencies
         working-directory: zevm
-        run: bash tools/checkout-native.sh
+        run: |
+          bash tools/install-jj.sh
+          export PATH="$HOME/.local/bin:$PATH"
+          bash tools/checkout-native.sh
 
       - name: Set up Zig
         uses: mlugg/setup-zig@v2.2.1
@@ -233,7 +236,10 @@ jobs:
 
       - name: Checkout pinned native dependencies
         working-directory: zevm
-        run: bash tools/checkout-native.sh
+        run: |
+          bash tools/install-jj.sh
+          export PATH="$HOME/.local/bin:$PATH"
+          bash tools/checkout-native.sh
 
       - name: Set up Zig
         uses: mlugg/setup-zig@v2.2.1
@@ -302,7 +308,10 @@ jobs:
 
       - name: Checkout pinned native dependencies
         working-directory: zevm
-        run: bash tools/checkout-native.sh
+        run: |
+          bash tools/install-jj.sh
+          export PATH="$HOME/.local/bin:$PATH"
+          bash tools/checkout-native.sh
 
       - name: Set up Zig
         uses: mlugg/setup-zig@v2.2.1
@@ -370,7 +379,10 @@ jobs:
 
       - name: Checkout pinned native dependencies
         working-directory: zevm
-        run: bash tools/checkout-native.sh
+        run: |
+          bash tools/install-jj.sh
+          export PATH="$HOME/.local/bin:$PATH"
+          bash tools/checkout-native.sh
 
       - name: Set up Zig
         uses: mlugg/setup-zig@v2.2.1
@@ -406,7 +418,10 @@ jobs:
 
       - name: Checkout pinned native dependencies
         working-directory: zevm
-        run: bash tools/checkout-native.sh
+        run: |
+          bash tools/install-jj.sh
+          export PATH="$HOME/.local/bin:$PATH"
+          bash tools/checkout-native.sh
 
       - name: Set up Zig
         uses: mlugg/setup-zig@v2.2.1
@@ -510,7 +525,10 @@ jobs:
 
       - name: Checkout pinned native dependencies
         working-directory: zevm
-        run: bash tools/checkout-native.sh
+        run: |
+          bash tools/install-jj.sh
+          export PATH="$HOME/.local/bin:$PATH"
+          bash tools/checkout-native.sh
 
       - name: Download required release metadata assets
         working-directory: zevm
