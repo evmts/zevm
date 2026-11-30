@@ -115,6 +115,13 @@ const Harness = struct {
         if (retention) |window| {
             try std.testing.expect(store.history_floor >= top -| window);
         } else try std.testing.expectEqual(@as(u64, 0), store.history_floor);
+        // Nothing at or below the floor is kept: pruning that starts its scan
+        // above the previous floor must not leave older entries behind.
+        {
+            var changes = try history_store.ChangeIterator.init(store.db, 0);
+            defer changes.deinit();
+            if (try changes.next()) |oldest| try std.testing.expect(oldest.block > store.history_floor);
+        }
         var number: u64 = from;
         while (number <= top) : (number += 1) {
             const known = self.states.items[@intCast(number)];

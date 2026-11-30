@@ -13,8 +13,9 @@
 //! P2P import, so every block commit and state mutation reaches disk.
 //!
 //! The live world state still lives in the in-memory `StateManager`; the disk
-//! store no longer mirrors it, so the node holds one copy of the state plus a
-//! 36-byte fingerprint per account instead of two full copies.
+//! store no longer mirrors it, so the node holds one copy of the state plus one
+//! tracker entry per account (a 20-byte address and a 32-byte fingerprint
+//! record, before hash-map overhead) instead of two full copies.
 const std = @import("std");
 const builtin = @import("builtin");
 const primitives = @import("primitives");
@@ -148,20 +149,26 @@ fn syncState(rt: *runtime_mod.NodeRuntime, store: *database.DiskStore) !void {
     tracker.resetStorage();
 }
 
-/// Stages `address` when its record differs from the one last persisted.
+/// Stages `address` when its record differs from the one last persisted. The
+/// fingerprint is stored only after staging succeeded, so a failed sync leaves
+/// the account marked as changed and the next sync stages it again.
 fn syncAccount(rt: *runtime_mod.NodeRuntime, store: *database.DiskStore, address: primitives.Address) !void {
     const tracker = &store.tracker;
     const record = liveRecord(&rt.state, address);
     const hash = database.dirty_tracker.fingerprint(record);
-    const slot = try tracker.accounts.getOrPut(tracker.allocator, address);
-    if (slot.found_existing and slot.value_ptr.epoch == tracker.epoch) return;
-    const changed = !slot.found_existing or slot.value_ptr.hash != hash;
-    slot.value_ptr.* = .{ .hash = hash, .epoch = tracker.epoch };
-    if (!changed) return;
+    if (tracker.accounts.getPtr(address)) |seen| {
+        if (seen.epoch == tracker.epoch) return;
+        if (seen.hash == hash) {
+            seen.epoch = tracker.epoch;
+            return;
+        }
+    }
+    try tracker.accounts.ensureUnusedCapacity(tracker.allocator, 1);
     if (!try store.state.hasCode(record.code_hash)) {
         if (rt.state.journaled_state.contract_cache.get(address)) |code| _ = try store.state.putCode(code);
     }
     try store.state.putAccount(address, record);
+    tracker.accounts.putAssumeCapacity(address, .{ .hash = hash, .epoch = tracker.epoch });
 }
 
 /// Deletes accounts the tracker persisted earlier that no cache holds now.
@@ -191,22 +198,18 @@ fn syncStorage(rt: *runtime_mod.NodeRuntime, store: *database.DiskStore) !void {
     while (owner_it.next()) |address| try syncAddressStorage(rt.allocator, cache, store, address.*);
 }
 
-/// Restates every live slot of `address` and zeroes stored slots it no longer has.
+/// Stages the slots of `address` whose live value differs from the stored
+/// one, and zero for stored slots it no longer has. One ordered scan reads the
+/// stored slots; memory is bounded by the storage of this one account, and
+/// only real differences enter the staging overlay.
 fn syncAddressStorage(
     allocator: std.mem.Allocator,
     cache: *state_manager.StorageCache,
     store: *database.DiskStore,
     address: primitives.Address,
 ) !void {
-    const live = cache.cache.getPtr(address);
-    if (live) |slots| {
-        var it = slots.iterator();
-        while (it.next()) |slot| {
-            try store.state.putStorageValue(.{ .address = address, .slot = slot.key_ptr.* }, slot.value_ptr.*);
-        }
-    }
-    var stale = std.ArrayListUnmanaged(u256).empty;
-    defer stale.deinit(allocator);
+    var stored = std.AutoHashMapUnmanaged(u256, u256).empty;
+    defer stored.deinit(allocator);
     const prefix = database.keys.storageOf(address);
     {
         var it = try store.db.iterator(&prefix);
@@ -214,28 +217,35 @@ fn syncAddressStorage(
         while (try it.next()) |entry| {
             if (!std.mem.startsWith(u8, entry.key, &prefix)) break;
             if (entry.key.len != 53) return error.CorruptDataDir;
-            const slot = std.mem.readInt(u256, entry.key[21..53], .big);
-            const present = if (live) |slots| slots.contains(slot) else false;
-            if (!present) try stale.append(allocator, slot);
+            const value = try database.disk_state_store.decodeSlotValue(entry.value orelse return error.CorruptDataDir);
+            try stored.put(allocator, std.mem.readInt(u256, entry.key[21..53], .big), value);
         }
     }
-    for (stale.items) |slot| try store.state.putStorageValue(.{ .address = address, .slot = slot }, 0);
+    const live = cache.cache.getPtr(address);
+    if (live) |slots| {
+        var it = slots.iterator();
+        while (it.next()) |slot| {
+            if ((stored.get(slot.key_ptr.*) orelse 0) == slot.value_ptr.*) continue;
+            try store.state.putStorageValue(.{ .address = address, .slot = slot.key_ptr.* }, slot.value_ptr.*);
+        }
+    }
+    var it = stored.keyIterator();
+    while (it.next()) |slot| {
+        const present = if (live) |slots| slots.contains(slot.*) else false;
+        if (!present) try store.state.putStorageValue(.{ .address = address, .slot = slot.* }, 0);
+    }
 }
 
-/// Fallback when slot tracking was lost: diffs all live storage against disk.
+/// Fallback when slot tracking was lost: diffs all live storage against disk,
+/// one account at a time, then zeroes the stored slots of accounts that have
+/// no live storage at all.
 fn syncAllStorage(
     allocator: std.mem.Allocator,
     cache: *state_manager.StorageCache,
     store: *database.DiskStore,
 ) !void {
-    var owner_it = cache.cache.iterator();
-    while (owner_it.next()) |owner| {
-        var slot_it = owner.value_ptr.iterator();
-        while (slot_it.next()) |slot| {
-            const key = database.disk_state_store.StorageKey{ .address = owner.key_ptr.*, .slot = slot.key_ptr.* };
-            try store.state.putStorageValue(key, slot.value_ptr.*);
-        }
-    }
+    var owner_it = cache.cache.keyIterator();
+    while (owner_it.next()) |address| try syncAddressStorage(allocator, cache, store, address.*);
     var stale = std.ArrayListUnmanaged(database.disk_state_store.StorageKey).empty;
     defer stale.deinit(allocator);
     {
@@ -245,10 +255,9 @@ fn syncAllStorage(
             if (entry.key[0] != database.keys.storage_prefix) break;
             if (entry.key.len != 53) return error.CorruptDataDir;
             const address = primitives.Address{ .bytes = entry.key[1..21].* };
+            if (cache.cache.contains(address)) continue;
             const slot = std.mem.readInt(u256, entry.key[21..53], .big);
-            const slots = cache.cache.getPtr(address);
-            const present = if (slots) |map| map.contains(slot) else false;
-            if (!present) try stale.append(allocator, .{ .address = address, .slot = slot });
+            try stale.append(allocator, .{ .address = address, .slot = slot });
         }
     }
     for (stale.items) |key| try store.state.putStorageValue(key, 0);

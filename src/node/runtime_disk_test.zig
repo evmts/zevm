@@ -211,3 +211,54 @@ test "datadir is refused for fork and light modes" {
         runtime.NodeRuntime.init(std.testing.allocator, .{ .datadir = "unused", .fork_url = "http://127.0.0.1:1" }),
     );
 }
+
+test "datadir sync stays exact after the runtime replaces the storage observer" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try datadirPath(allocator, &tmp);
+    defer allocator.free(path);
+
+    var before = blk: {
+        var rt = try runtime.NodeRuntime.init(allocator, .{ .datadir = path });
+        defer rt.deinit();
+        const rpc = Rpc.init(&rt);
+        try buildChain(allocator, &rpc);
+        // What the runtime does after it swaps its state: its own observer goes
+        // back in and the store's slot tracking is lost for the next sync.
+        const cache = &rt.state.journaled_state.storage_cache;
+        try std.testing.expect(rt.disk.?.tracker.installed(cache));
+        cache.observer = rt.storage_trie_cache.observer();
+        try std.testing.expect(!rt.disk.?.tracker.installed(cache));
+        // One slot changes and one is cleared, each unseen by the tracker.
+        try rpc.ok(allocator, "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"anvil_setStorageAt\",\"params\":[\"" ++ contract ++
+            "\",\"0x5\",\"0x0000000000000000000000000000000000000000000000000000000000000011\"]}");
+        cache.observer = rt.storage_trie_cache.observer();
+        try rpc.ok(allocator, "{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"anvil_setStorageAt\",\"params\":[\"" ++ contract ++
+            "\",\"0x0\",\"0x0000000000000000000000000000000000000000000000000000000000000000\"]}");
+        // Each sync reinstalled the tracker and ended with a clean slate.
+        try std.testing.expect(rt.disk.?.tracker.installed(cache));
+        try std.testing.expect(!rt.disk.?.tracker.all_storage);
+        break :blk try Observed.capture(allocator, &rt);
+    };
+    defer before.deinit(allocator);
+    try std.testing.expect(std.mem.indexOf(u8, before.responses[8], "11\"") != null);
+
+    var rt = try runtime.NodeRuntime.init(allocator, .{ .datadir = path });
+    defer rt.deinit();
+    var after = try Observed.capture(allocator, &rt);
+    defer after.deinit(allocator);
+    try before.expectEqual(&after);
+    const target = addressOf(contract);
+    try std.testing.expectEqual(@as(u256, 0x11), try rt.disk.?.state.getStorage(target, 5));
+    try std.testing.expectEqual(@as(u256, 0), try rt.disk.?.state.getStorage(target, 0));
+}
+
+fn addressOf(comptime hex: []const u8) @import("primitives").Address {
+    const bytes = comptime blk: {
+        var out: [20]u8 = undefined;
+        _ = std.fmt.hexToBytes(&out, hex[2..]) catch unreachable;
+        break :blk out;
+    };
+    return .{ .bytes = bytes };
+}

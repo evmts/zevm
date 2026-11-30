@@ -64,6 +64,8 @@ pub const DiskStore = struct {
     tracker: dirty_tracker.DirtyTracker,
     recovered_torn_bytes: u64 = 0,
     migrated_legacy: bool = false,
+    /// Set once history was cleared while retention is zero.
+    history_cleared: bool = false,
     /// Set when a commit failed part-way; every later commit is refused.
     failed: bool = false,
     scratch: std.ArrayList(u8) = .{},
@@ -445,17 +447,22 @@ pub const DiskStore = struct {
         t: history_store.Transition,
     ) !void {
         const retention = self.options.history_retention;
-        var floor = self.history_floor;
+        const previous = self.history_floor;
+        var floor = previous;
         const disabled = retention != null and retention.? == 0;
-        if (disabled or t.base < self.history_floor) {
+        if (disabled or t.base < previous) {
             // History is off, or a reorg reached below the pruned window so
             // the pre-images at its base are gone: restart history at the head.
             floor = t.new_head;
-            _ = try history_store.prune(self.allocator, self.db, batch, std.math.maxInt(u64));
+            // With history off nothing is recorded, so one full clear suffices.
+            if (!(disabled and self.history_cleared)) {
+                _ = try history_store.prune(self.allocator, self.db, batch, 0, std.math.maxInt(u64));
+            }
+            self.history_cleared = disabled;
         } else {
-            try history_store.record(self.allocator, self.db, batch, changes, t);
             if (retention) |window| floor = @max(floor, t.new_head -| window);
-            if (floor > self.history_floor) _ = try history_store.prune(self.allocator, self.db, batch, floor);
+            try history_store.record(self.allocator, self.db, batch, changes, t, floor);
+            if (floor > previous) _ = try history_store.prune(self.allocator, self.db, batch, previous, floor);
         }
         if (floor == self.history_floor) return;
         var bytes: [8]u8 = undefined;

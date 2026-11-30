@@ -73,6 +73,9 @@ pub fn record(
     batch: *write_batch.WriteBatch,
     changes: *const disk_state_store.ChangeSet,
     t: Transition,
+    /// History floor after this commit. A changeset at or below it could
+    /// only serve blocks below the floor, so it is not written.
+    floor: u64,
 ) !void {
     std.debug.assert(t.base <= t.old_head and t.base <= t.new_head);
     var arena_state = std.heap.ArenaAllocator.init(allocator);
@@ -94,7 +97,9 @@ pub fn record(
     const target = if (advanced) t.base + 1 else t.base;
     // Genesis has no earlier block whose state a pre-image could describe.
     if (target == 0) return;
+    const wanted = target > floor;
     for (images.keys(), images.values()) |subject_bytes, image| {
+        if (!wanted) break;
         const subject = try keys.Subject.fromBytes(subject_bytes);
         const change_key = keys.change(target, &subject);
         // An existing entry under `target` is older than this commit: keep it.
@@ -146,11 +151,20 @@ fn foldAbove(
 }
 
 /// Stages deletion of every changeset at or below `floor` and every
-/// unrecorded range that ends below it.
-pub fn prune(allocator: std.mem.Allocator, db: *kv.Db, batch: *write_batch.WriteBatch, floor: u64) !u64 {
+/// unrecorded range that ends below it. `from` is the floor of the previous
+/// prune: nothing at or below it is left, so the scan starts just above it
+/// instead of stepping over every entry deleted earlier. Pass 0 to scan all.
+pub fn prune(
+    allocator: std.mem.Allocator,
+    db: *kv.Db,
+    batch: *write_batch.WriteBatch,
+    from: u64,
+    floor: u64,
+) !u64 {
+    std.debug.assert(from <= floor);
     var removed: u64 = 0;
     {
-        var it = try db.iterator(&[_]u8{keys.change_prefix});
+        var it = try db.iterator(&keys.numbered(keys.change_prefix, from +| 1));
         defer it.deinit();
         while (try it.next()) |entry| {
             if (entry.key[0] != keys.change_prefix) break;
@@ -162,7 +176,7 @@ pub fn prune(allocator: std.mem.Allocator, db: *kv.Db, batch: *write_batch.Write
             removed += 1;
         }
     }
-    var it = try db.iterator(&[_]u8{keys.gap_prefix});
+    var it = try db.iterator(&keys.numbered(keys.gap_prefix, from));
     defer it.deinit();
     while (try it.next()) |entry| {
         if (entry.key[0] != keys.gap_prefix) break;

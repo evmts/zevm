@@ -3564,7 +3564,9 @@ pub const NodeRuntime = struct {
 
             if (cache_still_canonical) {
                 if (cached_number == block_number) return &self.replay_state_cache.?;
-                if (cached_number < block_number) {
+                // Extend by replay only where history cannot answer, so one
+                // block is never served from both sources.
+                if (cached_number < block_number and !(try history_index.covers(self, block_number))) {
                     try self.extendReplayStateCache(cached_number + 1, block_number);
                     self.replay_state_cache_number = block_number;
                     self.replay_state_cache_hash = target_hash;
