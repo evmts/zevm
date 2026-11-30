@@ -1,5 +1,6 @@
-//! Read-only loader for the version-1 `--datadir` layout, used once to
-//! migrate an existing datadir into the KV store.
+//! Loader and archiver for the version-1 `--datadir` layout, used once to
+//! migrate an existing datadir into the KV store. The loader only reads; the
+//! archiver moves the files aside and never deletes them.
 //!
 //! ```text
 //! state.wal      account / storage / code records, batches end in commit{seq}
@@ -17,6 +18,7 @@ const disk_codec = @import("disk_codec.zig");
 const disk_meta = @import("disk_meta.zig");
 const disk_state_store = @import("disk_state_store.zig");
 const block_record = @import("block_record.zig");
+const durable = @import("kv/durable.zig");
 
 pub const state_wal_name = "state.wal";
 pub const chain_wal_name = "chain.wal";
@@ -134,11 +136,6 @@ fn readSeq(payload: []const u8) !u64 {
     return std.mem.readInt(u64, payload[0..8], .little);
 }
 
-pub fn present(dir: std.fs.Dir) bool {
-    dir.access(disk_meta.file_name, .{}) catch return false;
-    return true;
-}
-
 /// Loads the last committed version-1 state, or null when `dir` holds none.
 pub fn load(allocator: std.mem.Allocator, dir: std.fs.Dir) !?Legacy {
     const meta = (try disk_meta.read(allocator, dir)) orelse return null;
@@ -152,16 +149,60 @@ pub fn load(allocator: std.mem.Allocator, dir: std.fs.Dir) !?Legacy {
     return legacy;
 }
 
-/// Deletes the version-1 files. `meta.json` goes last, so an interrupted
-/// removal is detected and finished on the next open.
-pub fn remove(dir: std.fs.Dir) !void {
-    const names = [_][]const u8{
-        state_wal_name, chain_wal_name, snapshot_name, snapshot_tmp_name, disk_meta.tmp_name, disk_meta.file_name,
-    };
-    for (names) |name| {
-        dir.deleteFile(name) catch |err| switch (err) {
+/// Files of the version-1 layout, in the order `archive` moves them.
+/// `meta.json` goes last: while it is still in place the datadir reads as
+/// version 1, so an interrupted archive is detected and finished on the next
+/// open.
+pub const file_names = [_][]const u8{
+    state_wal_name, chain_wal_name, snapshot_name, snapshot_tmp_name, disk_meta.tmp_name, disk_meta.file_name,
+};
+
+pub const archive_dir_name = "legacy-v1";
+const max_archives: u32 = 1000;
+
+/// Name of the directory the version-1 files are moved into: `legacy-v1`, or
+/// `legacy-v1.<n>` when earlier complete archives exist. A directory without
+/// `meta.json` is an archive that was interrupted, and is resumed.
+fn archiveName(dir: std.fs.Dir, buf: *[32]u8) ![]const u8 {
+    var index: u32 = 0;
+    while (index < max_archives) : (index += 1) {
+        const name = if (index == 0)
+            try std.fmt.bufPrint(buf, "{s}", .{archive_dir_name})
+        else
+            try std.fmt.bufPrint(buf, "{s}.{d}", .{ archive_dir_name, index });
+        var existing = dir.openDir(name, .{}) catch |err| switch (err) {
+            error.FileNotFound => return name,
+            else => return err,
+        };
+        defer existing.close();
+        existing.access(disk_meta.file_name, .{}) catch |err| switch (err) {
+            error.FileNotFound => return name,
+            else => return err,
+        };
+    }
+    return error.TooManyLegacyArchives;
+}
+
+/// Moves the version-1 files into an archive directory inside `dir`. Nothing
+/// is deleted: the archive is a complete version-1 datadir that the previous
+/// release can open after it is moved back. Renames stay on one file system,
+/// so each file is either in place or in the archive, never partial.
+pub fn archive(dir: std.fs.Dir) !void {
+    var name_buf: [32]u8 = undefined;
+    const name = try archiveName(dir, &name_buf);
+    try dir.makePath(name);
+    var target = try dir.openDir(name, .{});
+    defer target.close();
+    for (file_names) |file_name| {
+        std.fs.rename(dir, file_name, target, file_name) catch |err| switch (err) {
             error.FileNotFound => continue,
             else => return err,
         };
     }
+    try durable.syncDir(target);
+    try durable.syncDir(dir);
+}
+
+test {
+    _ = @import("disk_legacy_test.zig");
 }

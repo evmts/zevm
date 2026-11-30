@@ -13,6 +13,9 @@
 //!
 //! A version-1 datadir (`state.wal`, `chain.wal`, `snapshot.bin`,
 //! `meta.json`) is migrated into the KV store the first time it is opened.
+//! The import is verified before it is marked complete, the version-1 files
+//! are then moved to `<datadir>/legacy-v1/` and never deleted, and `meta.json`
+//! is rewritten as a version-2 marker that a version-1 binary refuses.
 const std = @import("std");
 const block_record = @import("block_record.zig");
 const dirty_tracker = @import("dirty_tracker.zig");
@@ -116,18 +119,49 @@ pub const DiskStore = struct {
         self.truncate_to = null;
     }
 
+    /// Recognizes the datadir layout by its explicit version and brings it to
+    /// the key-value layout:
+    ///
+    /// ```text
+    /// meta.json   kv has meta   action
+    /// absent      no            fresh datadir
+    /// version 1   no            import (verified), then archive and mark
+    /// version 1   yes           import finished earlier: archive and mark
+    /// absent      yes           write the marker
+    /// version 2   yes           nothing to do
+    /// version 2   no            error.CorruptDataDir
+    /// other       any           error.UnsupportedDataDirVersion
+    /// ```
+    ///
+    /// The version-1 files are read-only until the import is durable and
+    /// verified, so an interrupted conversion leaves them usable and the next
+    /// open repeats it from the start.
     fn recover(self: *DiskStore) !void {
-        if (!try self.db.contains(keys.meta)) {
-            if (try disk_legacy.load(self.allocator, self.dir)) |loaded| {
-                var legacy = loaded;
-                defer legacy.deinit();
-                try self.importLegacy(&legacy);
-                self.migrated_legacy = true;
-            }
+        const layout = try disk_meta.readVersion(self.allocator, self.dir);
+        if (layout) |version| {
+            const known = version == disk_meta.format_version or version == disk_meta.kv_format_version;
+            if (!known) return error.UnsupportedDataDirVersion;
         }
-        if (disk_legacy.present(self.dir) and try self.db.contains(keys.meta)) try disk_legacy.remove(self.dir);
-        if (!try self.db.get(keys.meta, &self.scratch)) return;
-        const meta = try disk_meta.decode(self.allocator, self.scratch.items);
+        const legacy_present = layout != null and layout.? == disk_meta.format_version;
+        var has_meta = try self.db.contains(keys.meta);
+        if (!has_meta and legacy_present) {
+            var legacy = (try disk_legacy.load(self.allocator, self.dir)) orelse return error.CorruptDataDir;
+            defer legacy.deinit();
+            // Keys of an interrupted earlier attempt may describe an older
+            // version-1 state; start from an empty store every time.
+            try self.clearStore();
+            try self.importLegacy(&legacy);
+            self.migrated_legacy = true;
+            has_meta = true;
+        }
+        if (!has_meta) {
+            if (layout != null) return error.CorruptDataDir;
+            return;
+        }
+        if (!try self.db.get(keys.meta, &self.scratch)) return error.CorruptDataDir;
+        const meta = try disk_meta.decodeVersion(self.allocator, self.scratch.items, disk_meta.kv_format_version);
+        if (legacy_present) try disk_legacy.archive(self.dir);
+        if (layout == null or legacy_present) try self.writeMarker(meta);
         self.meta = meta;
         self.committed_head = meta.head_number;
         if (try self.db.get(keys.history_floor, &self.scratch)) {
@@ -136,6 +170,30 @@ pub const DiskStore = struct {
         }
         if (self.committed_head > 0 and (try self.blockHashAt(self.committed_head)) == null) {
             return error.CorruptDataDir;
+        }
+    }
+
+    /// Writes the layout marker `meta.json` (see `disk_meta.zig`).
+    fn writeMarker(self: *DiskStore, meta: Meta) !void {
+        try disk_meta.writeAtomicVersion(self.allocator, self.dir, meta, disk_meta.kv_format_version);
+    }
+
+    /// Deletes every key of the store, a bounded batch at a time.
+    fn clearStore(self: *DiskStore) !void {
+        var batch = write_batch.WriteBatch{};
+        defer batch.deinit(self.allocator);
+        while (true) {
+            batch.clear();
+            {
+                var it = try self.db.iterator("");
+                defer it.deinit();
+                while (batch.count < migrate_batch_entries) {
+                    const entry = (try it.next()) orelse break;
+                    try batch.delete(self.allocator, entry.key);
+                }
+            }
+            if (batch.count == 0) return;
+            try self.db.write(&batch);
         }
     }
 
@@ -177,14 +235,42 @@ pub const DiskStore = struct {
             try batch.put(allocator, &keys.numbered(keys.block_hash_prefix, block.number), &block.hash);
             try self.flushMigration(&batch, true);
         }
+        try self.flushMigration(&batch, true);
+        try self.verifyImport(legacy);
         // No changesets exist for the migrated chain: history starts at its head.
         var floor: [8]u8 = undefined;
         std.mem.writeInt(u64, &floor, legacy.meta.head_number, .little);
         try batch.put(allocator, keys.history_floor, &floor);
-        const meta_bytes = try disk_meta.encode(allocator, legacy.meta);
+        const meta_bytes = try disk_meta.encodeVersion(allocator, legacy.meta, disk_meta.kv_format_version);
         defer allocator.free(meta_bytes);
         try batch.put(allocator, keys.meta, meta_bytes);
         try self.db.write(&batch);
+    }
+
+    /// Reads every imported record back from the store and compares it with
+    /// the version-1 source. The meta key, which marks the import complete, is
+    /// written only after this passes.
+    fn verifyImport(self: *DiskStore, legacy: *disk_legacy.Legacy) !void {
+        var code_it = legacy.codes.iterator();
+        while (code_it.next()) |entry| {
+            if (!try self.db.get(&keys.code(entry.key_ptr.*), &self.scratch)) return error.MigrationVerifyFailed;
+            if (!std.mem.eql(u8, self.scratch.items, entry.value_ptr.*)) return error.MigrationVerifyFailed;
+        }
+        var acct_it = legacy.accounts.iterator();
+        while (acct_it.next()) |entry| {
+            const stored = (try self.state.committedAccount(entry.key_ptr.*)) orelse return error.MigrationVerifyFailed;
+            if (!std.meta.eql(stored, entry.value_ptr.*)) return error.MigrationVerifyFailed;
+        }
+        var slot_it = legacy.storage.iterator();
+        while (slot_it.next()) |entry| {
+            const stored = try self.state.committedStorage(entry.key_ptr.*);
+            if (stored != entry.value_ptr.*) return error.MigrationVerifyFailed;
+        }
+        for (legacy.blocks.items) |block| {
+            const key = keys.numbered(keys.block_hash_prefix, block.number);
+            if (!try self.db.get(&key, &self.scratch)) return error.MigrationVerifyFailed;
+            if (!std.mem.eql(u8, self.scratch.items, &block.hash)) return error.MigrationVerifyFailed;
+        }
     }
 
     fn flushMigration(self: *DiskStore, batch: *write_batch.WriteBatch, force: bool) !void {
@@ -315,10 +401,12 @@ pub const DiskStore = struct {
         try self.stageHistory(&batch, &changes, transition);
         var next = meta;
         next.seq = (if (self.meta) |m| m.seq else 0) + 1;
-        const meta_bytes = try disk_meta.encode(allocator, next);
+        const meta_bytes = try disk_meta.encodeVersion(allocator, next, disk_meta.kv_format_version);
         defer allocator.free(meta_bytes);
         try batch.put(allocator, keys.meta, meta_bytes);
         try self.db.write(&batch);
+        // The first commit also marks the directory as a key-value datadir.
+        if (self.meta == null) try self.writeMarker(next);
 
         self.meta = next;
         self.committed_head = next.head_number;

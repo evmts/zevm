@@ -2,9 +2,8 @@ const std = @import("std");
 const primitives = @import("primitives");
 const disk_store = @import("disk_store.zig");
 const disk_legacy = @import("disk_legacy.zig");
+const legacy_fixture = @import("disk_legacy_test.zig");
 const disk_meta = @import("disk_meta.zig");
-const disk_codec = @import("disk_codec.zig");
-const block_record = @import("block_record.zig");
 const kv = @import("kv/db.zig");
 const kv_test = @import("kv/db_test.zig");
 const wal = @import("wal.zig");
@@ -199,71 +198,27 @@ test "disk store stages truncation and replacement blocks before commit" {
     try std.testing.expect(!store.hasPendingChanges());
 }
 
-fn legacyAccount(allocator: std.mem.Allocator, out: *std.ArrayList(u8), balance: u256) !void {
-    var payload = std.ArrayList(u8){};
-    defer payload.deinit(allocator);
-    const w = disk_codec.Writer{ .allocator = allocator, .out = &payload };
-    try w.bytes(&alice.bytes);
-    try w.int(u64, 3);
-    try w.int(u256, balance);
-    try w.bytes(&([_]u8{0xc0} ** 32));
-    try w.bytes(&primitives.State.EMPTY_TRIE_ROOT);
-    try wal.appendRecord(allocator, out, .account, payload.items);
+fn readAll(dir: std.fs.Dir, name: []const u8) ![]u8 {
+    return dir.readFileAlloc(std.testing.allocator, name, 1 << 20);
 }
 
-fn legacyCommit(allocator: std.mem.Allocator, out: *std.ArrayList(u8), seq: u64) !void {
-    var bytes: [8]u8 = undefined;
-    std.mem.writeInt(u64, &bytes, seq, .little);
-    try wal.appendRecord(allocator, out, .commit, &bytes);
+fn expectSameFile(dir: std.fs.Dir, name: []const u8, expected: []const u8) !void {
+    const bytes = try readAll(dir, name);
+    defer std.testing.allocator.free(bytes);
+    try std.testing.expectEqualSlices(u8, expected, bytes);
 }
 
-/// Writes a version-1 datadir: one committed batch, then a complete batch
-/// that `meta.json` never acknowledged.
-fn writeLegacyDatadir(allocator: std.mem.Allocator, dir: std.fs.Dir) !void {
-    var state = std.ArrayList(u8){};
-    defer state.deinit(allocator);
-    var chain = std.ArrayList(u8){};
-    defer chain.deinit(allocator);
-    var payload = std.ArrayList(u8){};
-    defer payload.deinit(allocator);
-    const w = disk_codec.Writer{ .allocator = allocator, .out = &payload };
-
-    try w.bytes(&([_]u8{0xc0} ** 32));
-    try w.bytes("legacy-code");
-    try wal.appendRecord(allocator, &state, .code, payload.items);
-    try legacyAccount(allocator, &state, 555);
-    payload.clearRetainingCapacity();
-    try w.bytes(&alice.bytes);
-    try w.int(u256, 9);
-    try w.int(u256, 99);
-    try wal.appendRecord(allocator, &state, .storage, payload.items);
-    try legacyCommit(allocator, &state, 1);
-    try legacyAccount(allocator, &state, 777);
-    try legacyCommit(allocator, &state, 2);
-
-    payload.clearRetainingCapacity();
-    try block_record.encode(allocator, &payload, 1, [_]u8{0x11} ** 32, null, "legacy-rlp", "legacy-receipts");
-    try wal.appendRecord(allocator, &chain, .block, payload.items);
-    try legacyCommit(allocator, &chain, 1);
-    payload.clearRetainingCapacity();
-    try block_record.encode(allocator, &payload, 2, [_]u8{0x22} ** 32, null, "unacked", "");
-    try wal.appendRecord(allocator, &chain, .block, payload.items);
-    try legacyCommit(allocator, &chain, 2);
-
-    try dir.writeFile(.{ .sub_path = disk_legacy.state_wal_name, .data = state.items });
-    try dir.writeFile(.{ .sub_path = disk_legacy.chain_wal_name, .data = chain.items });
-    var meta = metaAt(1, 0x11);
-    meta.seq = 1;
-    try disk_meta.writeAtomic(allocator, dir, meta);
-}
-
-test "disk store migrates a version-1 datadir and removes its files" {
+test "disk store migrates a version-1 datadir and keeps its files as an archive" {
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const path = try tmpPath(allocator, &tmp);
     defer allocator.free(path);
-    try writeLegacyDatadir(allocator, tmp.dir);
+    try legacy_fixture.writeWalOnly(allocator, tmp.dir);
+    const state_wal = try readAll(tmp.dir, disk_legacy.state_wal_name);
+    defer allocator.free(state_wal);
+    const old_meta = try readAll(tmp.dir, disk_meta.file_name);
+    defer allocator.free(old_meta);
     {
         var store = try disk_store.DiskStore.open(allocator, path);
         defer store.deinit();
@@ -272,22 +227,146 @@ test "disk store migrates a version-1 datadir and removes its files" {
         try std.testing.expectEqual(@as(u256, 555), try store.state.getBalance(alice));
         try std.testing.expectEqual(@as(u64, 3), try store.state.getNonce(alice));
         try std.testing.expectEqual(@as(u256, 99), try store.state.getStorage(alice, 9));
-        try std.testing.expectEqualStrings("legacy-code", try store.state.getCode(alice));
-        try expectBlockRlp(&store, 1, "legacy-rlp");
+        try std.testing.expectEqualStrings(legacy_fixture.code, try store.state.getCode(alice));
+        try expectBlockRlp(&store, 1, "legacy-rlp-1");
         // No changesets exist for the migrated chain, so history starts at its head.
         try std.testing.expectEqual(@as(u64, 1), store.history_floor);
         try std.testing.expect(!try store.historyCovers(0));
-        try commitBlock(&store, 2, 600);
+        try store.state.setBalance(alice, 600);
+        try store.appendBlock(2, [_]u8{2} ** 32, null, "block-rlp", "receipts");
+        try store.commit(legacy_fixture.metaAt(2, 0));
         try std.testing.expect(try store.historyCovers(1));
     }
-    for ([_][]const u8{ disk_meta.file_name, disk_legacy.state_wal_name, disk_legacy.chain_wal_name }) |name| {
-        try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(name));
-    }
+    // The version-1 files moved, byte for byte, into the archive directory.
+    var archive = try tmp.dir.openDir(disk_legacy.archive_dir_name, .{});
+    defer archive.close();
+    try expectSameFile(archive, disk_legacy.state_wal_name, state_wal);
+    try expectSameFile(archive, disk_meta.file_name, old_meta);
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(disk_legacy.state_wal_name, .{}));
+    // The root marker names the new layout; a version-1 binary refuses it.
+    try std.testing.expectEqual(@as(?u32, 2), try disk_meta.readVersion(allocator, tmp.dir));
+    try std.testing.expectError(error.UnsupportedDataDirVersion, disk_meta.read(allocator, tmp.dir));
+
     var store = try disk_store.DiskStore.open(allocator, path);
     defer store.deinit();
     try std.testing.expect(!store.migrated_legacy);
     try std.testing.expectEqual(@as(u64, 2), store.headNumber());
     try std.testing.expectEqual(@as(u256, 600), try store.state.getBalance(alice));
+}
+
+test "disk store migrates the datadir a version-1 compaction abort leaves behind" {
+    const allocator = std.testing.allocator;
+    for ([_]bool{ false, true }) |later_batch| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const path = try tmpPath(allocator, &tmp);
+        defer allocator.free(path);
+        try legacy_fixture.writePostCompactionAbort(allocator, tmp.dir, later_batch);
+        var store = try disk_store.DiskStore.open(allocator, path);
+        defer store.deinit();
+        const head: u64 = if (later_batch) 3 else 2;
+        try std.testing.expect(store.migrated_legacy);
+        try std.testing.expectEqual(head, store.headNumber());
+        try std.testing.expectEqual(@as(u256, head * 100), try store.state.getBalance(alice));
+        try std.testing.expectEqual(@as(u256, 0), try store.state.getStorage(alice, 8));
+        try std.testing.expectEqual(@as(u256, 99), try store.state.getStorage(alice, 9));
+        try expectBlockRlp(&store, 2, "legacy-rlp-2");
+        try std.testing.expect((try store.blockHashAt(head + 1)) == null);
+    }
+}
+
+test "disk store leaves a version-1 datadir untouched when conversion is interrupted, then retries" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmpPath(allocator, &tmp);
+    defer allocator.free(path);
+    try legacy_fixture.writeWalOnly(allocator, tmp.dir);
+    const state_wal = try readAll(tmp.dir, disk_legacy.state_wal_name);
+    defer allocator.free(state_wal);
+    const old_meta = try readAll(tmp.dir, disk_meta.file_name);
+    defer allocator.free(old_meta);
+
+    // The import writes its records first and the completing meta key last.
+    // Stop on that last batch: the records are in the store, the import is not complete.
+    var fault = kv.Fault{ .point = .wal_torn, .skip = 1 };
+    const interrupted = disk_store.DiskStore.openWithOptions(allocator, path, .{ .kv = .{ .fault = &fault } });
+    try std.testing.expectError(error.InjectedCrash, interrupted);
+    try std.testing.expect(fault.fired);
+    try expectSameFile(tmp.dir, disk_legacy.state_wal_name, state_wal);
+    try expectSameFile(tmp.dir, disk_meta.file_name, old_meta);
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(disk_legacy.archive_dir_name, .{}));
+    // The version-1 datadir still loads, so the previous release can keep using it.
+    {
+        var legacy = (try disk_legacy.load(allocator, tmp.dir)).?;
+        defer legacy.deinit();
+        try std.testing.expectEqual(@as(u64, 1), legacy.meta.head_number);
+    }
+
+    // The previous release then moves on: slot 7 no longer exists in its state.
+    try legacy_fixture.writePostCompactionAbort(allocator, tmp.dir, true);
+    var store = try disk_store.DiskStore.open(allocator, path);
+    defer store.deinit();
+    try std.testing.expect(store.migrated_legacy);
+    try std.testing.expectEqual(@as(u64, 3), store.headNumber());
+    try std.testing.expectEqual(@as(u256, 300), try store.state.getBalance(alice));
+    // Slot 7 was imported by the interrupted attempt; the retry starts clean.
+    try std.testing.expectEqual(@as(u256, 0), try store.state.getStorage(alice, 7));
+    try std.testing.expectEqual(@as(?u32, 2), try disk_meta.readVersion(allocator, tmp.dir));
+}
+
+test "disk store finishes an interrupted archive and refuses unknown layouts" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmpPath(allocator, &tmp);
+    defer allocator.free(path);
+    try legacy_fixture.writeWalOnly(allocator, tmp.dir);
+    {
+        var store = try disk_store.DiskStore.open(allocator, path);
+        store.deinit();
+    }
+    // Rewind to the moment the archive had moved the WALs but not `meta.json`.
+    const archived_meta = disk_legacy.archive_dir_name ++ "/" ++ disk_meta.file_name;
+    try tmp.dir.rename(archived_meta, disk_meta.file_name);
+    try std.testing.expectEqual(@as(?u32, 1), try disk_meta.readVersion(allocator, tmp.dir));
+    {
+        var store = try disk_store.DiskStore.open(allocator, path);
+        defer store.deinit();
+        try std.testing.expect(!store.migrated_legacy);
+        try std.testing.expectEqual(@as(u256, 555), try store.state.getBalance(alice));
+    }
+    try tmp.dir.access(archived_meta, .{});
+    try std.testing.expectEqual(@as(?u32, 2), try disk_meta.readVersion(allocator, tmp.dir));
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(disk_legacy.archive_dir_name ++ ".1", .{}));
+
+    const future = "{\"version\":7}";
+    try tmp.dir.writeFile(.{ .sub_path = disk_meta.file_name, .data = future });
+    try std.testing.expectError(error.UnsupportedDataDirVersion, disk_store.DiskStore.open(allocator, path));
+    try expectSameFile(tmp.dir, disk_meta.file_name, future);
+}
+
+test "disk store marks a fresh datadir on its first commit and rejects a marker without data" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmpPath(allocator, &tmp);
+    defer allocator.free(path);
+    {
+        var store = try disk_store.DiskStore.open(allocator, path);
+        defer store.deinit();
+        try std.testing.expectEqual(@as(?u32, null), try disk_meta.readVersion(allocator, tmp.dir));
+        try commitBlock(&store, 1, 100);
+        try std.testing.expectEqual(@as(?u32, 2), try disk_meta.readVersion(allocator, tmp.dir));
+    }
+    try std.testing.expectError(error.UnsupportedDataDirVersion, disk_meta.read(allocator, tmp.dir));
+
+    var empty = std.testing.tmpDir(.{});
+    defer empty.cleanup();
+    const empty_path = try tmpPath(allocator, &empty);
+    defer allocator.free(empty_path);
+    try disk_meta.writeAtomicVersion(allocator, empty.dir, metaAt(1, 1), disk_meta.kv_format_version);
+    try std.testing.expectError(error.CorruptDataDir, disk_store.DiskStore.open(allocator, empty_path));
 }
 
 test "disk store heap stays bounded while state is far larger than the cache" {
