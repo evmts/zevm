@@ -1,35 +1,93 @@
 //! Durability primitives of the KV store.
 //!
-//! `syncFile` asks the OS to put a file's bytes on stable storage. On macOS a
-//! plain `fsync` only hands data to the drive, which may keep it in a volatile
-//! cache; `F_FULLFSYNC` asks the drive to flush it. `syncDir` makes a rename or
-//! create durable. It reopens the directory for reading first, because a
-//! directory handle opened only for path lookups (`O_PATH` on Linux) cannot be
-//! fsynced.
+//! `syncFile` puts a file's bytes on stable storage. On macOS a plain `fsync`
+//! only hands data to the drive, which may keep it in a volatile cache;
+//! `F_FULLFSYNC` asks the drive to flush it.
+//!
+//! `syncDir` makes a create or rename durable. It reopens the directory for
+//! reading first, because a handle opened only for path lookups (`O_PATH` on
+//! Linux) cannot be fsynced.
+//!
+//! Both call the `fsync` system call directly and map its result here.
+//! `std.posix.fsync` treats `EBADF`, `EINVAL` and `EROFS` as unreachable, which
+//! aborts the process on file systems that do not implement directory fsync.
+//! The mapping is:
+//!
+//! | errno | file | directory |
+//! | --- | --- | --- |
+//! | `EINVAL` | `error.SyncUnsupported` | skipped (see `syncDir`) |
+//! | `EIO` | `error.InputOutput` | `error.InputOutput` |
+//! | `ENOSPC`, `EDQUOT` | `error.NoSpaceLeft`, `error.DiskQuota` | same |
+//! | `EROFS` | `error.ReadOnlyFileSystem` | same |
+//! | `EBADF` | `error.BadSyncHandle` | same |
+//!
+//! A genuine storage failure is therefore always returned to the caller.
 const std = @import("std");
 const builtin = @import("builtin");
 
 /// `F_FULLFSYNC` from `<sys/fcntl.h>` on Darwin.
 const darwin_full_fsync: i32 = 51;
+const max_interrupts: u32 = 64;
+
+pub const SyncError = error{
+    SyncUnsupported,
+    InputOutput,
+    NoSpaceLeft,
+    DiskQuota,
+    ReadOnlyFileSystem,
+    BadSyncHandle,
+    Unexpected,
+};
+
+const Outcome = enum { synced, unsupported };
+
+/// One `fsync` call with every errno mapped to a value, never to a trap.
+fn fsyncDescriptor(fd: std.posix.fd_t) SyncError!Outcome {
+    var interrupts: u32 = 0;
+    while (interrupts < max_interrupts) : (interrupts += 1) {
+        switch (std.posix.errno(std.posix.system.fsync(fd))) {
+            .SUCCESS => return .synced,
+            .INTR => continue,
+            .INVAL => return .unsupported,
+            .IO => return error.InputOutput,
+            .NOSPC => return error.NoSpaceLeft,
+            .DQUOT => return error.DiskQuota,
+            .ROFS => return error.ReadOnlyFileSystem,
+            .BADF => return error.BadSyncHandle,
+            else => return error.Unexpected,
+        }
+    }
+    return error.Unexpected;
+}
+
+/// True on targets where the raw `fsync` call above exists.
+const has_posix_fsync = switch (builtin.os.tag) {
+    .windows, .wasi, .freestanding => false,
+    else => true,
+};
 
 pub fn syncFile(file: std.fs.File, full: bool) !void {
+    if (comptime !has_posix_fsync) return file.sync();
     if (comptime builtin.os.tag.isDarwin()) {
         if (full) {
             // Not every file system supports the full flush; fall back to fsync.
             if (std.posix.fcntl(file.handle, darwin_full_fsync, 0)) |_| return else |_| {}
         }
     }
-    try file.sync();
+    switch (try fsyncDescriptor(file.handle)) {
+        .synced => {},
+        // A data file that cannot be synced gives no durability at all.
+        .unsupported => return error.SyncUnsupported,
+    }
 }
 
 pub fn syncDir(dir: std.fs.Dir) !void {
+    if (comptime !has_posix_fsync) return;
     var readable = try dir.openDir(".", .{ .iterate = true });
     defer readable.close();
-    std.posix.fsync(readable.fd) catch |err| switch (err) {
-        // Some file systems refuse fsync on directories; rename is still atomic.
-        error.AccessDenied, error.InputOutput => return,
-        else => return err,
-    };
+    // `unsupported` means the file system has no directory fsync. The rename
+    // or create it would have covered is still atomic, so this is not an error.
+    _ = try fsyncDescriptor(readable.fd);
 }
 
 test "syncDir accepts a directory handle opened without iterate" {
@@ -45,4 +103,24 @@ test "syncDir accepts a directory handle opened without iterate" {
     var buf: [7]u8 = undefined;
     try std.testing.expectEqual(@as(usize, 7), try file.preadAll(&buf, 0));
     try std.testing.expectEqualStrings("payload", &buf);
+}
+
+test "fsync on a closed descriptor is an error, not a trap" {
+    if (comptime !has_posix_fsync) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const file = try tmp.dir.createFile("gone", .{});
+    const stale = file.handle;
+    file.close();
+    try std.testing.expectError(error.BadSyncHandle, fsyncDescriptor(stale));
+}
+
+test "fsync on a read-only descriptor of a regular file still succeeds" {
+    if (comptime !has_posix_fsync) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(.{ .sub_path = "ro", .data = "x" });
+    const file = try tmp.dir.openFile("ro", .{});
+    defer file.close();
+    try std.testing.expectEqual(Outcome.synced, try fsyncDescriptor(file.handle));
 }
