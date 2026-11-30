@@ -69,6 +69,8 @@ pub const Peer = struct {
     write_mutex: std.Thread.Mutex = .{},
     thread: ?std.Thread = null,
     alive: std.atomic.Value(bool) = std.atomic.Value(bool).init(true),
+    /// Senders that hold this peer outside the service's peer lock; `destroy` waits for them.
+    pins: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
     /// Hashes this peer already knows (sent by or announced to it). Guarded by `write_mutex`.
     known_txs: std.AutoHashMapUnmanaged([32]u8, void) = .empty,
     /// Hash of the last head announced to this peer.
@@ -143,9 +145,20 @@ pub const Peer = struct {
     pub fn destroy(self: *Peer) void {
         self.kick();
         if (self.thread) |thread| thread.join();
+        // The socket is shut down, so a pinned sender fails fast and unpins.
+        while (self.pins.load(.seq_cst) != 0) std.Thread.sleep(100 * std.time.ns_per_us);
         self.conn.close();
         self.known_txs.deinit(self.allocator);
         self.allocator.destroy(self);
+    }
+
+    pub fn pin(self: *Peer) void {
+        _ = self.pins.fetchAdd(1, .seq_cst);
+    }
+
+    pub fn unpin(self: *Peer) void {
+        const before = self.pins.fetchSub(1, .seq_cst);
+        std.debug.assert(before > 0);
     }
 
     pub fn isAlive(self: *const Peer) bool {

@@ -990,6 +990,9 @@ pub const NodeRuntime = struct {
     p2p_enode: ?[]const u8 = null,
     /// Peers that can backfill unknown Engine API ancestors (see `EngineAncestorSource`).
     engine_ancestor_source: ?EngineAncestorSource = null,
+    /// True once `engine_forkchoiceUpdated` has run: a consensus client owns
+    /// the canonical head, so peer sync must not move it.
+    engine_forkchoice_seen: bool = false,
 
     pub fn init(allocator: std.mem.Allocator, config_opt: ?NodeConfig) !NodeRuntime {
         const config = config_opt orelse NodeConfig{};
@@ -4294,6 +4297,7 @@ pub const NodeRuntime = struct {
     ) void {
         self.engine_safe_hash = safe_hash;
         self.engine_finalized_hash = finalized_hash;
+        self.engine_forkchoice_seen = true;
     }
 
     pub fn engineSafeBlockNumber(self: *const NodeRuntime) ?u64 {

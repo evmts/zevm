@@ -4,9 +4,15 @@
 //! Reader threads only append to `inbox` (short critical section). The
 //! coordinator thread owns the scheduler: it drains the inbox, sends the
 //! scheduled requests through `Net`, and imports ready blocks under
-//! `rt.runtime_mutex`. Blocks above the common ancestor go through the Engine
-//! import path, so a longer fork is executed as a side chain first and becomes
-//! canonical (a reorg) once it passes the local head.
+//! `rt.runtime_mutex` through the Engine import path.
+//!
+//! This is a follow-mode loop: it runs until `destroy`, and a session that no
+//! connected peer can serve ends as `unavailable` (see `sync_scheduler.zig`)
+//! so the loop is free to follow whoever connects next. The local canonical
+//! tip is the authority: by default peers only extend it, and once the Engine
+//! API has issued a forkchoice the downloader does not move the head at all.
+//! Import failures of our own (memory, storage) pause following; they are
+//! never charged to a peer.
 const std = @import("std");
 const eth68 = @import("eth68.zig");
 const chain = @import("chain.zig");
@@ -20,8 +26,10 @@ pub const Net = struct {
     ctx: *anyopaque,
     /// Sends an eth message to a peer; false when the peer is gone.
     sendEth: *const fn (ctx: *anyopaque, peer: sync_peers.PeerId, code: eth68.MessageCode, data: []const u8) bool,
-    /// Disconnects and bans a misbehaving peer.
+    /// Disconnects and bans a peer whose data failed verification.
     drop: *const fn (ctx: *anyopaque, peer: sync_peers.PeerId) void,
+    /// Disconnects an unresponsive peer without banning it.
+    disconnect: *const fn (ctx: *anyopaque, peer: sync_peers.PeerId) void,
 };
 
 pub const ResponseKind = enum { headers, bodies };
@@ -35,7 +43,9 @@ const Event = union(enum) {
 
 pub const Head = struct { peer: sync_peers.PeerId, hash: [32]u8, number: u64 };
 
-const idle_sleep_ns: u64 = 2 * std.time.ns_per_ms;
+/// Pause between rounds with nothing to do: short while a session runs, long otherwise.
+const syncing_sleep_ns: u64 = 2 * std.time.ns_per_ms;
+const idle_sleep_ns: u64 = 20 * std.time.ns_per_ms;
 const max_imports_per_round: usize = 32;
 
 pub const Downloader = struct {
@@ -53,6 +63,16 @@ pub const Downloader = struct {
     reorgs: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
     /// Peers that currently hold a positive score (delivered verified data).
     rewarded_peers: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+    /// Sessions that ended because no connected peer could serve them.
+    sessions_unavailable: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+    /// Sessions that ended because the peer is on another branch.
+    sessions_diverged: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+    /// Imports that failed for local reasons (memory, state backend).
+    local_failures: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+    /// Blocks imported whose datadir write failed.
+    persist_failures: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+    /// Peers banned for data that failed verification.
+    peers_banned: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
     thread: ?std.Thread = null,
 
     pub fn create(
@@ -66,7 +86,7 @@ pub const Downloader = struct {
         self.* = .{ .allocator = allocator, .rt = rt, .net = net, .sched = undefined };
         self.sched = sync_scheduler.Scheduler.init(allocator, config, .{
             .ctx = self,
-            .headNumber = localHead,
+            .tip = localTip,
             .canonicalHash = localCanonicalHash,
             .bodyMatches = bodyMatches,
         });
@@ -140,7 +160,7 @@ pub const Downloader = struct {
             };
             self.execute(actions.items);
             self.publish();
-            if (!busy) std.Thread.sleep(idle_sleep_ns);
+            if (!busy) std.Thread.sleep(if (self.sched.isSyncing()) syncing_sleep_ns else idle_sleep_ns);
         }
     }
 
@@ -199,7 +219,12 @@ pub const Downloader = struct {
         for (actions) |action| switch (action) {
             .drop_peer => |peer| {
                 log.info(.p2p, "sync_peer_banned peer={}", .{peer});
+                _ = self.peers_banned.fetchAdd(1, .seq_cst);
                 self.net.drop(self.net.ctx, peer);
+            },
+            .disconnect_peer => |peer| {
+                log.info(.p2p, "sync_peer_unresponsive peer={}", .{peer});
+                self.net.disconnect(self.net.ctx, peer);
             },
             .get_headers => |req| self.sendHeaders(req.peer, req.request_id, req.origin, req.amount) catch |err| {
                 log.debug(.p2p, "sync_request_failed error={s}", .{@errorName(err)});
@@ -243,6 +268,8 @@ pub const Downloader = struct {
     fn publish(self: *Downloader) void {
         const syncing = self.sched.isSyncing();
         self.rt.p2p_syncing.store(syncing, .seq_cst);
+        self.sessions_unavailable.store(self.sched.sessions_unavailable, .seq_cst);
+        self.sessions_diverged.store(self.sched.sessions_diverged, .seq_cst);
         const highest = self.sched.table.highestHead();
         _ = self.rt.p2p_highest_block.fetchMax(std.math.cast(u32, highest) orelse std.math.maxInt(u32), .seq_cst);
         var best: ?Head = null;
@@ -263,35 +290,57 @@ pub const Downloader = struct {
         var count: usize = 0;
         while (count < max_imports_per_round and !self.stop_requested.load(.seq_cst)) : (count += 1) {
             const item = self.sched.nextImport() orelse break;
-            const ok = self.importOne(item);
-            try self.sched.completeImport(ok, now, actions);
-            if (!ok) break;
+            const result = self.importOne(item);
+            try self.sched.completeImport(result, now, actions);
+            if (result != .imported) break;
         }
         return count > 0;
     }
 
-    fn importOne(self: *Downloader, item: sync_scheduler.ImportItem) bool {
-        const block_rlp = chain.assembleBlock(self.allocator, item.header, item.body) catch return false;
+    /// Imports one block and sorts the outcome: the block is bad (the peer's
+    /// chain), or the node itself failed (never the peer's fault).
+    fn importOne(self: *Downloader, item: sync_scheduler.ImportItem) sync_scheduler.ImportResult {
+        const block_rlp = chain.assembleBlock(self.allocator, item.header, item.body) catch |err| {
+            return if (err == error.OutOfMemory) self.localFailure(item.number, err) else .invalid;
+        };
         defer self.allocator.free(block_rlp);
+        const allow_reorg = self.sched.config.fork_policy == .longest_chain;
         self.rt.runtime_mutex.lock();
         defer self.rt.runtime_mutex.unlock();
-        const outcome = chain.importSyncedBlock(self.allocator, self.rt, block_rlp) catch |err| {
-            log.warn(.p2p, "p2p_block_rejected number={} error={s}", .{ item.number, @errorName(err) });
-            return false;
+        const result = chain.importSyncedBlock(self.allocator, self.rt, block_rlp, allow_reorg) catch |err| {
+            return self.localFailure(item.number, err);
+        };
+        const imported = switch (result) {
+            .invalid => {
+                log.warn(.p2p, "p2p_block_rejected number={}", .{item.number});
+                return .invalid;
+            },
+            .imported => |done| done,
         };
         _ = self.blocks_imported.fetchAdd(1, .seq_cst);
-        if (outcome == .reorged) _ = self.reorgs.fetchAdd(1, .seq_cst);
-        log.info(.p2p, "p2p_block_imported number={} outcome={s}", .{ item.number, @tagName(outcome) });
-        return true;
+        if (imported.outcome == .reorged) _ = self.reorgs.fetchAdd(1, .seq_cst);
+        if (!imported.persisted) _ = self.persist_failures.fetchAdd(1, .seq_cst);
+        log.info(.p2p, "p2p_block_imported number={} outcome={s}", .{ item.number, @tagName(imported.outcome) });
+        return .imported;
+    }
+
+    fn localFailure(self: *Downloader, number: u64, err: anyerror) sync_scheduler.ImportResult {
+        _ = self.local_failures.fetchAdd(1, .seq_cst);
+        log.warn(.p2p, "p2p_import_local_failure number={} error={s}", .{ number, @errorName(err) });
+        return .local_failure;
     }
 
     // ---- scheduler chain callbacks (coordinator thread) ----
 
-    fn localHead(ctx: *anyopaque) u64 {
+    fn localTip(ctx: *anyopaque) sync_scheduler.Tip {
         const self: *Downloader = @ptrCast(@alignCast(ctx));
         self.rt.runtime_mutex.lock();
         defer self.rt.runtime_mutex.unlock();
-        return self.rt.head_block_number;
+        return .{
+            .number = self.rt.head_block_number,
+            .engine_authorized = self.rt.engine_forkchoice_seen,
+            .finalized = self.rt.engineFinalizedBlockNumber() orelse 0,
+        };
     }
 
     fn localCanonicalHash(ctx: *anyopaque, number: u64) ?[32]u8 {

@@ -5,7 +5,7 @@ description: How ZEVM downloads blocks from several peers, serves and syncs stat
 
 # P2P Sync
 
-ZEVM speaks `eth/68` and `snap/1` over RLPx. Devp2p starts when you pass `--p2p-port`, `--bootnodes`, or `--max-peers`.
+ZEVM speaks `eth/68` over RLPx. Devp2p starts when you pass `--p2p-port`, `--bootnodes`, or `--max-peers`. `snap/1` is implemented but off by default; it is a library option, not a CLI flag.
 
 ```bash
 zevm --p2p-port 30303 --bootnodes enode://<node-id>@127.0.0.1:30304
@@ -23,9 +23,39 @@ One downloader coordinates every connected peer.
 | Bodies | Disjoint body batches go to idle peers. A body must match its header's transactions root, ommers hash, and withdrawals root. |
 | Import | Blocks are executed and imported in ascending order. |
 
-When the peer chain forks below the local head, ZEVM imports the fork as a side chain and switches to it once it is longer than the local chain. ZEVM does not adopt a fork of equal height.
+### Who Chooses The Head
 
-A peer that times out or sends data that does not verify loses score. At the ban threshold ZEVM disconnects it, refuses its node key for 60 seconds, and reassigns its work. A peer whose advertised chain fails execution is banned at once.
+The local canonical tip is the authority. Peers extend it; they do not replace it.
+
+| Situation | What ZEVM does |
+| --- | --- |
+| A peer's chain contains the local head and is longer | Downloads and imports the missing blocks. |
+| A peer is on another branch, even a longer one | Keeps its head. The peer stays connected and is not penalized. |
+| The Engine API has issued a forkchoice | Stops following peers. The consensus client owns the head; peers serve data and ancestor backfill. |
+
+A library option (`fork_policy = longest_chain`) lets a network without a consensus client adopt a longer fork. It never reorgs below the finalized block.
+
+### How A Session Ends
+
+| Outcome | Meaning |
+| --- | --- |
+| `completed` | Every block up to the target was imported. |
+| `unavailable` | Data was still needed and no connected peer could serve it. |
+| `diverged` | The target is on another branch. |
+| `invalid_chain` | A block of the advertised chain failed validation. |
+| `local_failure` | The node itself failed to import (memory, storage). |
+
+The download loop runs until shutdown. After any outcome it waits for the next usable peer head.
+
+### How Peers Are Treated
+
+| Peer behavior | Result |
+| --- | --- |
+| Sends data that fails verification | Loses score; banned for 60 seconds at the threshold. |
+| Does not answer three requests in a row | Disconnected, not banned. It can reconnect at once. |
+| Lacks the requested blocks or answers from another branch | Left out of the current session only. |
+
+A local import failure is never charged to a peer.
 
 ## Snap Serving
 

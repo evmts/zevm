@@ -2,10 +2,10 @@
 //! clock, no runtime. The driver (`downloader.zig`) feeds events and executes
 //! the returned `Action`s.
 //!
-//! One sync *session* follows the best peer's head:
+//! One sync *session* extends the local canonical tip toward a peer's head:
 //!
 //! ```text
-//! ancestor  bisect the target peer for the common ancestor A (sync_ancestor)
+//! ancestor  compare the target peer's chain with the local canonical chain
 //! anchor    cap the session at A + max_session_blocks, pin the anchor hash
 //! download  header chunks [A+1 .. T] go to any idle peer in disjoint ranges;
 //!           chunks arrive out of order and are verified top-down against the
@@ -13,60 +13,48 @@
 //!           blocks are handed out for import strictly in ascending order
 //! ```
 //!
-//! A peer that times out, sends unlinked headers, or sends bodies that do not
-//! match their headers loses score; at `Policy.ban_threshold` it is banned
-//! and a `drop_peer` action is emitted. Its work returns to the queue.
+//! Fork choice. The local canonical tip is the authority. With the default
+//! `ForkPolicy.extend_only` a session only starts when the peer's chain
+//! contains the local head; a peer on another branch is left alone (its head
+//! is remembered as divergent, at no cost to it). Once the Engine API has
+//! chosen a head (`Tip.engine_authorized`) the scheduler stops following
+//! peers altogether: the consensus client owns the head, peers serve data.
+//! `ForkPolicy.longest_chain` is an opt-in for networks without a consensus
+//! client; it never reorgs below the finalized block.
+//!
+//! Every session ends with an `Outcome`. A session that still needs data but
+//! has no peer able to serve it ends as `unavailable` instead of waiting.
+//!
+//! Peer handling: data that fails verification is a fault and lowers the
+//! score (ban at `Policy.ban_threshold`). An unanswered request is only
+//! counted; `Policy.max_timeouts` in a row disconnect the peer without a ban.
+//! A short reply or a well-formed chunk from another branch excludes the peer
+//! from the current session and nothing else. A local import failure ends the
+//! session and pauses following; no peer is blamed.
 const std = @import("std");
 const sync_peers = @import("sync_peers.zig");
 const sync_ancestor = @import("sync_ancestor.zig");
-const sync_header = @import("sync_header.zig");
 const session_mod = @import("sync_session.zig");
+const responses = @import("sync_responses.zig");
+const types = @import("sync_types.zig");
 
-pub const Config = struct {
-    header_batch: u64 = 128,
-    body_batch: usize = 64,
-    request_timeout_ms: i64 = 5_000,
-    /// Upper bound of blocks per session; bounds scheduler memory.
-    max_session_blocks: u64 = 8_192,
-    /// When false the scheduler only tracks peer heads and never downloads
-    /// (an Engine-API-driven node lets the consensus client pick the chain).
-    follow: bool = true,
-    policy: sync_peers.Policy = .{},
-};
+pub const ForkPolicy = types.ForkPolicy;
+pub const Config = types.Config;
+pub const Tip = types.Tip;
+pub const Chain = types.Chain;
+pub const Origin = types.Origin;
+pub const Action = types.Action;
+pub const RequestKind = types.RequestKind;
+pub const Request = types.Request;
+pub const ImportItem = types.ImportItem;
+pub const ImportResult = types.ImportResult;
+pub const Outcome = types.Outcome;
 
-/// Read access to the local canonical chain.
-pub const Chain = struct {
-    ctx: *anyopaque,
-    headNumber: *const fn (ctx: *anyopaque) u64,
-    canonicalHash: *const fn (ctx: *anyopaque, number: u64) ?[32]u8,
-    /// True when `body` (raw `[txs, uncles, withdrawals?]`) matches `header`.
-    bodyMatches: *const fn (ctx: *anyopaque, header: []const u8, body: []const u8) bool,
-};
+const FailReason = enum { removed, timeout };
 
-pub const Origin = union(enum) { hash: [32]u8, number: u64 };
-
-pub const Action = union(enum) {
-    get_headers: struct { peer: sync_peers.PeerId, request_id: u64, origin: Origin, amount: u64 },
-    /// Hashes are `bodyHashes(first, count)`.
-    get_bodies: struct { peer: sync_peers.PeerId, request_id: u64, first: usize, count: usize },
-    drop_peer: sync_peers.PeerId,
-};
-
-const RequestKind = union(enum) {
-    head_probe: [32]u8,
-    ancestor_probe: u64,
-    anchor_probe: u64,
-    headers: usize,
-    bodies: struct { first: usize, count: usize },
-};
-
-const Request = struct {
-    peer: sync_peers.PeerId,
-    deadline_ms: i64,
-    kind: RequestKind,
-};
-
-pub const ImportItem = struct { number: u64, header: []const u8, body: []const u8 };
+/// How often the local tip is re-read while there is nothing to follow.
+const idle_recheck_ms: i64 = 100;
+const engine_recheck_ms: i64 = 1_000;
 
 pub const Scheduler = struct {
     allocator: std.mem.Allocator,
@@ -76,9 +64,14 @@ pub const Scheduler = struct {
     requests: std.AutoArrayHashMapUnmanaged(u64, Request) = .empty,
     next_request_id: u64 = 1,
     session: ?session_mod.Session = null,
-    /// Sessions that ended with every block imported.
+    session_seq: u64 = 0,
+    follow_not_before_ms: i64 = 0,
+    last_outcome: Outcome = .none,
     sessions_completed: u64 = 0,
+    /// Sessions that ended with any outcome other than `completed`.
     sessions_aborted: u64 = 0,
+    sessions_unavailable: u64 = 0,
+    sessions_diverged: u64 = 0,
 
     pub fn init(allocator: std.mem.Allocator, config: Config, chain: Chain) Scheduler {
         std.debug.assert(config.header_batch > 0 and config.body_batch > 0 and config.max_session_blocks > 0);
@@ -97,12 +90,13 @@ pub const Scheduler = struct {
 
     pub fn removePeer(self: *Scheduler, id: sync_peers.PeerId, now_ms: i64) void {
         if (self.table.get(id)) |peer| {
-            if (peer.busy) |request_id| self.failRequest(request_id, now_ms, 0);
+            if (peer.busy) |request_id| _ = self.failRequest(request_id, now_ms, .removed);
         }
         self.table.remove(id);
-        if (self.session) |*session| {
-            if (session.target_peer == id and session.phase != .download) self.abortSession();
-        }
+        const session = &(self.session orelse return);
+        // Without its target a session cannot finish the ancestor or anchor
+        // step; in the download phase `poll` decides whether others can serve it.
+        if (session.target_peer == id and session.phase != .download) self.endSession(.unavailable);
     }
 
     /// Records an announced head. With an unknown number the scheduler first
@@ -115,6 +109,8 @@ pub const Scheduler = struct {
             peer.head_number = n;
         } else {
             peer.pending_probe = hash;
+            peer.probe_attempts = 0;
+            peer.probe_not_before_ms = 0;
         }
     }
 
@@ -132,21 +128,22 @@ pub const Scheduler = struct {
 
     // ---- driving ----
 
-    /// Expires requests, starts a session when a peer is ahead, and assigns
-    /// work to idle peers. Appends the resulting actions to `out`.
+    /// Expires requests, ends a session nobody can serve, starts a session
+    /// when a peer extends the local tip, and assigns work to idle peers.
     pub fn poll(self: *Scheduler, now_ms: i64, out: *std.ArrayListUnmanaged(Action)) !void {
         try self.expire(now_ms, out);
+        if (self.session != null and !self.serviceable(now_ms)) self.endSession(.unavailable);
         if (self.session == null) self.startSession(now_ms);
         for (self.table.peers.values()) |*peer| {
             if (!peer.idle(now_ms)) continue;
-            const kind = self.pickWork(peer) orelse continue;
+            const kind = self.pickWork(peer, now_ms) orelse continue;
             const request_id = self.next_request_id;
             try self.requests.put(self.allocator, request_id, .{
                 .peer = peer.id,
                 .deadline_ms = now_ms +| self.config.request_timeout_ms,
                 .kind = kind,
             });
-            errdefer self.failRequest(request_id, now_ms, 0);
+            errdefer _ = self.failRequest(request_id, now_ms, .removed);
             self.next_request_id += 1;
             peer.busy = request_id;
             try out.append(self.allocator, self.actionFor(peer.id, request_id, kind));
@@ -162,36 +159,65 @@ pub const Scheduler = struct {
                 index += 1;
                 continue;
             }
-            self.failRequest(request_id, now_ms, 1);
-            if (self.bannedNow(request.peer, now_ms)) try out.append(self.allocator, .{ .drop_peer = request.peer });
+            const unresponsive = self.failRequest(request_id, now_ms, .timeout);
+            if (unresponsive) try out.append(self.allocator, .{ .disconnect_peer = request.peer });
+            // `failRequest` may have ended the session and removed more requests.
+            index = 0;
         }
     }
 
-    fn bannedNow(self: *Scheduler, id: sync_peers.PeerId, now_ms: i64) bool {
-        const peer = self.table.get(id) orelse return false;
-        return !peer.usable(now_ms);
+    /// True when some connected peer can still provide what the session needs.
+    fn serviceable(self: *Scheduler, now_ms: i64) bool {
+        const session = &self.session.?;
+        if (session.phase != .download) {
+            const target = self.table.get(session.target_peer) orelse return false;
+            return target.usable(now_ms);
+        }
+        if (!session.needsPeers()) return true;
+        for (self.table.peers.values()) |*peer| {
+            if (!peer.usable(now_ms) or peer.skip_session == session.id) continue;
+            if ((peer.head_number orelse 0) >= session.target_number) return true;
+        }
+        return false;
     }
 
     fn startSession(self: *Scheduler, now_ms: i64) void {
-        if (!self.config.follow) return;
-        const local_head = self.chain.headNumber(self.chain.ctx);
-        const target = self.table.best(now_ms, local_head) orelse return;
+        if (!self.config.follow or now_ms < self.follow_not_before_ms) return;
+        // Cheap pre-check: reading the local tip takes the runtime lock.
+        if (self.table.best(now_ms, 0) == null) return;
+        const tip = self.chain.tip(self.chain.ctx);
+        if (tip.engine_authorized) {
+            // The consensus client owns the head; look again once in a while.
+            self.follow_not_before_ms = now_ms +| engine_recheck_ms;
+            return;
+        }
+        const target = self.table.best(now_ms, tip.number) orelse {
+            self.follow_not_before_ms = now_ms +| idle_recheck_ms;
+            return;
+        };
         const target_hash = target.head_hash orelse return;
+        self.session_seq += 1;
         self.session = .{
+            .id = self.session_seq,
+            .local_head = tip.number,
+            .finalized = tip.finalized,
             .target_peer = target.id,
             .target_hash = target_hash,
             .target_number = target.head_number.?,
-            .search = sync_ancestor.Search.init(local_head, target.head_number.?),
+            .search = sync_ancestor.Search.init(tip.number, target.head_number.?),
         };
-        if (self.session.?.search.next() == null) self.onAncestorKnown();
+        if (self.session.?.search.next() == null) responses.onAncestorKnown(self);
     }
 
-    fn pickWork(self: *Scheduler, peer: *sync_peers.Peer) ?RequestKind {
+    fn pickWork(self: *Scheduler, peer: *sync_peers.Peer, now_ms: i64) ?RequestKind {
         if (peer.pending_probe) |hash| {
-            peer.pending_probe = null;
-            return .{ .head_probe = hash };
+            if (now_ms >= peer.probe_not_before_ms) {
+                peer.pending_probe = null;
+                return .{ .head_probe = hash };
+            }
         }
         const session = &(self.session orelse return null);
+        if (peer.skip_session == session.id) return null;
         switch (session.phase) {
             .ancestor => {
                 if (peer.id != session.target_peer or session.probe_outstanding) return null;
@@ -245,29 +271,57 @@ pub const Scheduler = struct {
         };
     }
 
-    /// Releases a request's work back to the queue and optionally penalizes.
-    fn failRequest(self: *Scheduler, request_id: u64, now_ms: i64, penalty: i32) void {
-        const entry = self.requests.fetchSwapRemove(request_id) orelse return;
-        const request = entry.value;
-        if (self.table.get(request.peer)) |peer| {
-            if (peer.busy == request_id) peer.busy = null;
-        }
-        if (penalty > 0) _ = self.table.penalize(request.peer, penalty, now_ms);
-        const session = &(self.session orelse return);
-        switch (request.kind) {
-            .head_probe => {},
-            .ancestor_probe, .anchor_probe => self.abortSession(),
-            .headers => |chunk_index| session.releaseChunk(chunk_index),
-            .bodies => |run| session.releaseBodies(run.first, run.count),
-        }
+    /// Schedules another attempt at resolving `hash`, up to the retry limit.
+    pub fn retryProbe(self: *Scheduler, peer_id: sync_peers.PeerId, hash: [32]u8, now_ms: i64) void {
+        const peer = self.table.get(peer_id) orelse return;
+        if (peer.pending_probe != null) return; // a newer announcement superseded it
+        peer.probe_attempts +|= 1;
+        if (peer.probe_attempts >= self.table.policy.max_probe_attempts) return;
+        peer.pending_probe = hash;
+        peer.probe_not_before_ms = now_ms +| self.table.policy.probe_retry_ms;
     }
 
-    fn abortSession(self: *Scheduler) void {
-        if (self.session) |*session| {
-            session.deinit(self.allocator);
-            self.sessions_aborted += 1;
+    /// Closes an unanswered request and returns its work to the queue.
+    /// Returns true when the peer has now timed out too often in a row.
+    fn failRequest(self: *Scheduler, request_id: u64, now_ms: i64, reason: FailReason) bool {
+        const entry = self.requests.fetchSwapRemove(request_id) orelse return false;
+        const request = entry.value;
+        var unresponsive = false;
+        if (self.table.get(request.peer)) |peer| {
+            if (peer.busy == request_id) peer.busy = null;
+            if (reason == .timeout) {
+                peer.timeouts +|= 1;
+                unresponsive = peer.timeouts >= self.table.policy.max_timeouts;
+            }
         }
+        switch (request.kind) {
+            .head_probe => |hash| if (reason == .timeout) self.retryProbe(request.peer, hash, now_ms),
+            // The target did not answer: this session cannot proceed.
+            .ancestor_probe, .anchor_probe => if (self.session != null) self.endSession(.unavailable),
+            .headers => |chunk_index| if (self.session) |*session| session.releaseChunk(chunk_index),
+            .bodies => |run| if (self.session) |*session| session.releaseBodies(run.first, run.count),
+        }
+        return unresponsive;
+    }
+
+    /// Ends the session with `outcome` and drops its in-flight requests.
+    pub fn endSession(self: *Scheduler, outcome: Outcome) void {
+        std.debug.assert(outcome != .none);
+        if (self.session) |*session| session.deinit(self.allocator) else return;
         self.session = null;
+        self.last_outcome = outcome;
+        switch (outcome) {
+            .completed => self.sessions_completed += 1,
+            .unavailable => {
+                self.sessions_unavailable += 1;
+                self.sessions_aborted += 1;
+            },
+            .diverged => {
+                self.sessions_diverged += 1;
+                self.sessions_aborted += 1;
+            },
+            else => self.sessions_aborted += 1,
+        }
         // Session work is void; only head probes stay in flight.
         var index: usize = 0;
         while (index < self.requests.count()) {
@@ -281,18 +335,21 @@ pub const Scheduler = struct {
         }
     }
 
-    /// Takes the request `request_id` if `peer` owns it.
-    fn takeRequest(self: *Scheduler, peer_id: sync_peers.PeerId, request_id: u64) ?Request {
+    /// Takes the request `request_id` if `peer_id` owns it. Any reply shows
+    /// the peer is responsive.
+    pub fn takeRequest(self: *Scheduler, peer_id: sync_peers.PeerId, request_id: u64) ?Request {
         const request = self.requests.get(request_id) orelse return null;
         if (request.peer != peer_id) return null;
         _ = self.requests.swapRemove(request_id);
         if (self.table.get(peer_id)) |peer| {
             if (peer.busy == request_id) peer.busy = null;
+            peer.timeouts = 0;
         }
         return request;
     }
 
-    fn punish(
+    /// Lowers the score of a peer whose data failed verification.
+    pub fn punish(
         self: *Scheduler,
         peer: sync_peers.PeerId,
         amount: i32,
@@ -302,7 +359,19 @@ pub const Scheduler = struct {
         if (self.table.penalize(peer, amount, now_ms)) try out.append(self.allocator, .{ .drop_peer = peer });
     }
 
-    // ---- responses ----
+    /// Stops giving `peer` work for the current session, at no cost to it.
+    pub fn excludeFromSession(self: *Scheduler, peer_id: sync_peers.PeerId) void {
+        const session = &(self.session orelse return);
+        if (self.table.get(peer_id)) |peer| peer.skip_session = session.id;
+    }
+
+    /// Remembers that the target's advertised head is on another branch.
+    pub fn markTargetDivergent(self: *Scheduler) void {
+        const session = &(self.session orelse return);
+        if (self.table.get(session.target_peer)) |peer| peer.divergent_head = session.target_hash;
+    }
+
+    // ---- responses (see sync_responses.zig) ----
 
     pub fn onHeaders(
         self: *Scheduler,
@@ -312,107 +381,7 @@ pub const Scheduler = struct {
         now_ms: i64,
         out: *std.ArrayListUnmanaged(Action),
     ) !void {
-        const request = self.takeRequest(peer_id, request_id) orelse return;
-        switch (request.kind) {
-            .head_probe => |hash| self.onHeadProbe(peer_id, hash, headers),
-            .ancestor_probe => |number| try self.onAncestorProbe(number, headers, now_ms, out),
-            .anchor_probe => |number| try self.onAnchorProbe(number, headers, now_ms, out),
-            .headers => |chunk_index| try self.onChunk(peer_id, chunk_index, headers, now_ms, out),
-            .bodies => try self.punish(peer_id, 1, now_ms, out),
-        }
-    }
-
-    fn onHeadProbe(self: *Scheduler, peer_id: sync_peers.PeerId, hash: [32]u8, headers: []const []const u8) void {
-        if (headers.len != 1) return;
-        const info = sync_header.parse(headers[0]) catch return;
-        if (!std.mem.eql(u8, &info.hash, &hash)) return;
-        self.announce(peer_id, hash, info.number);
-    }
-
-    fn probeInfo(headers: []const []const u8, number: u64) ?sync_header.Info {
-        if (headers.len != 1) return null;
-        const info = sync_header.parse(headers[0]) catch return null;
-        return if (info.number == number) info else null;
-    }
-
-    fn onAncestorProbe(
-        self: *Scheduler,
-        number: u64,
-        headers: []const []const u8,
-        now_ms: i64,
-        out: *std.ArrayListUnmanaged(Action),
-    ) !void {
-        const session = &(self.session orelse return);
-        session.probe_outstanding = false;
-        const info = probeInfo(headers, number) orelse {
-            const target = session.target_peer;
-            self.abortSession();
-            return self.punish(target, 1, now_ms, out);
-        };
-        const local = self.chain.canonicalHash(self.chain.ctx, number);
-        const matches = if (local) |hash| std.mem.eql(u8, &hash, &info.hash) else false;
-        session.search.onResult(number, matches);
-        if (session.search.next() == null) self.onAncestorKnown();
-    }
-
-    fn onAncestorKnown(self: *Scheduler) void {
-        const session = &self.session.?;
-        const base = session.search.result();
-        const base_hash = self.chain.canonicalHash(self.chain.ctx, base) orelse return self.abortSession();
-        session.base = base;
-        session.base_hash = base_hash;
-        std.debug.assert(session.target_number > base);
-        if (session.target_number - base > self.config.max_session_blocks) {
-            session.target_number = base + self.config.max_session_blocks;
-            session.phase = .anchor;
-            return;
-        }
-        session.beginDownload(self.allocator, self.config.header_batch) catch self.abortSession();
-    }
-
-    fn onAnchorProbe(
-        self: *Scheduler,
-        number: u64,
-        headers: []const []const u8,
-        now_ms: i64,
-        out: *std.ArrayListUnmanaged(Action),
-    ) !void {
-        const session = &(self.session orelse return);
-        session.probe_outstanding = false;
-        const info = probeInfo(headers, number) orelse {
-            const target = session.target_peer;
-            self.abortSession();
-            return self.punish(target, 1, now_ms, out);
-        };
-        session.target_hash = info.hash;
-        session.beginDownload(self.allocator, self.config.header_batch) catch self.abortSession();
-    }
-
-    fn onChunk(
-        self: *Scheduler,
-        peer_id: sync_peers.PeerId,
-        chunk_index: usize,
-        headers: []const []const u8,
-        now_ms: i64,
-        out: *std.ArrayListUnmanaged(Action),
-    ) !void {
-        const session = &(self.session orelse return);
-        const accepted = try session.storeChunk(self.allocator, chunk_index, peer_id, headers);
-        if (!accepted) {
-            session.releaseChunk(chunk_index);
-            return self.punish(peer_id, 1, now_ms, out);
-        }
-        self.table.reward(peer_id);
-        switch (try session.verify(self.allocator)) {
-            .ok => {},
-            .bad_chunk => |culprit| try self.punish(culprit, 1, now_ms, out),
-            .bad_base => {
-                // The chain no longer attaches to the ancestor: restart.
-                const target = session.target_peer;
-                self.abortSession();
-                try self.punish(target, 1, now_ms, out);
-            },
-        }
+        return responses.onHeaders(self, peer_id, request_id, headers, now_ms, out);
     }
 
     pub fn onBodies(
@@ -423,24 +392,7 @@ pub const Scheduler = struct {
         now_ms: i64,
         out: *std.ArrayListUnmanaged(Action),
     ) !void {
-        const request = self.takeRequest(peer_id, request_id) orelse return;
-        const run = switch (request.kind) {
-            .bodies => |run| run,
-            else => return self.punish(peer_id, 1, now_ms, out),
-        };
-        const session = &(self.session orelse return);
-        var accepted: usize = 0;
-        for (bodies[0..@min(bodies.len, run.count)], 0..) |body, offset| {
-            const slot = &session.slots[run.first + offset];
-            if (!self.chain.bodyMatches(self.chain.ctx, slot.header, body)) break;
-            slot.body = try self.allocator.dupe(u8, body);
-            slot.state = .ready;
-            accepted += 1;
-        }
-        session.releaseBodies(run.first + accepted, run.count - accepted);
-        const mismatch = accepted < bodies.len;
-        if (accepted == 0 or mismatch) return self.punish(peer_id, 1, now_ms, out);
-        self.table.reward(peer_id);
+        return responses.onBodies(self, peer_id, request_id, bodies, now_ms, out);
     }
 
     // ---- ordered import ----
@@ -455,28 +407,32 @@ pub const Scheduler = struct {
         return .{ .number = session.base + 1 + session.next_import, .header = slot.header, .body = slot.body.? };
     }
 
-    /// Reports the outcome of importing the block from `nextImport`. A
-    /// rejected block proves the target peer vouched for an invalid chain.
-    pub fn completeImport(self: *Scheduler, ok: bool, now_ms: i64, out: *std.ArrayListUnmanaged(Action)) !void {
+    /// Reports the outcome of importing the block from `nextImport`.
+    pub fn completeImport(
+        self: *Scheduler,
+        result: ImportResult,
+        now_ms: i64,
+        out: *std.ArrayListUnmanaged(Action),
+    ) !void {
         const session = &(self.session orelse return);
-        if (!ok) {
-            const target = session.target_peer;
-            self.abortSession();
-            return self.punish(target, self.config.policy.max_score * 2, now_ms, out);
+        switch (result) {
+            .imported => {
+                session.finishSlot(self.allocator);
+                if (session.next_import == session.slots.len) self.endSession(.completed);
+            },
+            .invalid => {
+                // The target vouched for a chain that does not validate.
+                const target = session.target_peer;
+                self.endSession(.invalid_chain);
+                const policy = self.config.policy;
+                try self.punish(target, policy.max_score - policy.ban_threshold, now_ms, out);
+            },
+            .local_failure => {
+                // Our own fault: blame nobody, and do not retry in a tight loop.
+                self.endSession(.local_failure);
+                self.follow_not_before_ms = now_ms +| self.config.local_failure_backoff_ms;
+            },
         }
-        session.finishSlot(self.allocator);
-        if (session.next_import < session.slots.len) return;
-        session.deinit(self.allocator);
-        self.session = null;
-        self.sessions_completed += 1;
-        std.debug.assert(self.requests.count() == 0 or self.onlyProbesInFlight());
-    }
-
-    fn onlyProbesInFlight(self: *const Scheduler) bool {
-        for (self.requests.values()) |request| {
-            if (request.kind != .head_probe) return false;
-        }
-        return true;
     }
 };
 

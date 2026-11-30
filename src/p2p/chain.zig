@@ -12,6 +12,7 @@ const forkid = @import("forkid.zig");
 const runtime_mod = @import("../node/runtime.zig");
 const chain_import = @import("../chain_import.zig");
 const block_builder = @import("../block_builder.zig");
+const log = @import("../log.zig");
 
 /// Request caps (geth uses the same order of magnitude).
 pub const max_headers_served: u64 = 1024;
@@ -164,34 +165,62 @@ pub fn assembleBlock(allocator: std.mem.Allocator, header: []const u8, body: []c
 pub const ImportOutcome = enum {
     /// The block extended the canonical head.
     extended,
-    /// A fork block at or below the local head height: stored, not canonical.
+    /// A fork block that did not become canonical: stored, head unchanged.
     side,
     /// A fork block that passed the local head: the fork is now canonical.
     reorged,
 };
 
+pub const Imported = struct {
+    outcome: ImportOutcome,
+    /// False when the block was imported but the datadir write failed.
+    persisted: bool = true,
+};
+
+/// `invalid`: the block itself is bad (the peer's chain). Every returned
+/// error is a local failure (memory, state backend) and says nothing about
+/// the block.
+pub const ImportResult = union(enum) { imported: Imported, invalid };
+
 /// Executes and imports one downloaded block through the Engine import path
-/// (full execution + validation). The block becomes the canonical head as soon
-/// as its number exceeds the local head, which reorgs the chain when the block
-/// is on a fork; the new head is then persisted.
+/// (full execution + validation).
+///
+/// A block whose parent is the canonical head extends it. A fork block only
+/// becomes canonical when `allow_reorg` is set and its number exceeds the
+/// local head; otherwise it is stored as a side block and the head stays
+/// where local authority (mining or the Engine API) put it.
 pub fn importSyncedBlock(
     allocator: std.mem.Allocator,
     rt: *runtime_mod.NodeRuntime,
     block_rlp: []const u8,
-) !ImportOutcome {
-    var decoded = try chain_import.decodeNextBlock(allocator, block_rlp);
+    allow_reorg: bool,
+) !ImportResult {
+    var decoded = chain_import.decodeNextBlock(allocator, block_rlp) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => return .invalid,
+    };
     defer decoded.deinit(allocator);
     const old_head = rt.head_block_number;
     const old_head_hash = rt.blockchain.getCanonicalHash(old_head) orelse return error.MissingHeadBlock;
     const imported = try rt.importEnginePayloadBlock(decoded.block, decoded.owned_body.requests_hash);
-    if (imported.status != .valid) return error.InvalidPeerBlock;
-    if (decoded.block.header.number <= old_head) return .side;
-    const head = try rt.setEngineCanonicalHead(decoded.block.hash);
-    if (head.status != .valid) return error.InvalidPeerBlock;
-    try rt.persistToDisk();
-    std.debug.assert(rt.head_block_number == decoded.block.header.number);
+    switch (imported.status) {
+        .valid => {},
+        .invalid, .invalid_block_hash => return .invalid,
+        .syncing => return error.MissingParentBlock,
+    }
     const extends = std.mem.eql(u8, &decoded.block.header.parent_hash, &old_head_hash);
-    return if (extends) .extended else .reorged;
+    if (decoded.block.header.number <= old_head) return .{ .imported = .{ .outcome = .side } };
+    if (!extends and !allow_reorg) return .{ .imported = .{ .outcome = .side } };
+    const head = try rt.setEngineCanonicalHead(decoded.block.hash);
+    if (head.status != .valid) return error.CanonicalHeadRejected;
+    std.debug.assert(rt.head_block_number == decoded.block.header.number);
+    var result = Imported{ .outcome = if (extends) .extended else .reorged };
+    rt.persistToDisk() catch |err| {
+        // The head already moved in memory; the next block persists again.
+        log.warn(.p2p, "p2p_persist_failed number={} error={s}", .{ rt.head_block_number, @errorName(err) });
+        result.persisted = false;
+    };
+    return .{ .imported = result };
 }
 
 /// True when the raw body `[txs, uncles, withdrawals?]` is the body committed

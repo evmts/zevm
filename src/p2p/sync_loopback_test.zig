@@ -193,7 +193,11 @@ test "p2p sync loopback: a node on a shorter fork reorgs to the longer peer chai
     try t.expect(!std.mem.eql(u8, &node_a.blockchain.getCanonicalHash(3).?, &node_b.blockchain.getCanonicalHash(3).?));
     const b_root = try stateRoot(&node_b);
 
-    const svc_a = try startService(&node_a, &.{}, .{ .node_key = no_key });
+    // Adopting a longer fork is an explicit opt-in (a network without a consensus client).
+    const svc_a = try startService(&node_a, &.{}, .{
+        .node_key = no_key,
+        .sync = .{ .fork_policy = .longest_chain },
+    });
     defer svc_a.stop();
     const svc_b = try startService(&node_b, &.{try enodeOf(&node_a)}, .{ .node_key = no_key });
     defer svc_b.stop();
@@ -206,6 +210,101 @@ test "p2p sync loopback: a node on a shorter fork reorgs to the longer peer chai
     // The longer chain's owner never moved, and the peers stayed connected.
     try t.expectEqual(@as(u64, 0), svc_b.downloader.blocks_imported.load(.seq_cst));
     try t.expectEqual(@as(usize, 1), svc_a.peerCount());
+}
+
+fn waitCounter(counter: *const std.atomic.Value(u64), want: u64) !void {
+    var waited_ms: u64 = 0;
+    while (waited_ms < 15_000) : (waited_ms += 10) {
+        if (counter.load(.seq_cst) >= want) return;
+        std.Thread.sleep(10 * std.time.ns_per_ms);
+    }
+    return error.Timeout;
+}
+
+fn waitPeerCount(svc: *service_mod.Service, want: usize) !void {
+    var waited_ms: u64 = 0;
+    while (waited_ms < 15_000) : (waited_ms += 10) {
+        if (svc.peerCount() == want) return;
+        std.Thread.sleep(10 * std.time.ns_per_ms);
+    }
+    return error.Timeout;
+}
+
+test "p2p sync loopback: two well-behaved peers on different heads keep their heads and stay connected" {
+    var node_a = try runtime_mod.NodeRuntime.init(t.allocator, node_config);
+    defer node_a.deinit();
+    var node_b = try runtime_mod.NodeRuntime.init(t.allocator, node_config);
+    defer node_b.deinit();
+    try disableAutomine(&node_a);
+    try disableAutomine(&node_b);
+    try mineTransfer(&node_a, 1, 0, 0xa1); // A: 1 (own branch)
+    try mine(&node_a, 2); // A: 3
+    try mineTransfer(&node_b, 2, 0, 0xb2); // B: 1 (other branch)
+    try mine(&node_b, 5); // B: 6
+    const a_head = node_a.blockchain.getCanonicalHash(3).?;
+    const b_head = node_b.blockchain.getCanonicalHash(6).?;
+    try t.expect(!std.mem.eql(u8, &node_a.blockchain.getCanonicalHash(1).?, &node_b.blockchain.getCanonicalHash(1).?));
+
+    // Default configuration on both sides.
+    const svc_a = try startService(&node_a, &.{}, .{ .node_key = no_key });
+    defer svc_a.stop();
+    const svc_b = try startService(&node_b, &.{try enodeOf(&node_a)}, .{ .node_key = no_key });
+    defer svc_b.stop();
+    // A sees a longer chain on B and recognizes it as another branch.
+    try waitCounter(&svc_a.downloader.sessions_diverged, 1);
+    std.Thread.sleep(500 * std.time.ns_per_ms);
+
+    // A longer, different branch is not authority to switch heads.
+    try t.expectEqual(@as(u64, 3), head(&node_a));
+    try t.expectEqual(a_head, node_a.blockchain.getCanonicalHash(3).?);
+    try t.expectEqual(@as(u64, 6), head(&node_b));
+    try t.expectEqual(b_head, node_b.blockchain.getCanonicalHash(6).?);
+    for ([_]*service_mod.Service{ svc_a, svc_b }) |svc| {
+        try t.expectEqual(@as(u64, 0), svc.downloader.blocks_imported.load(.seq_cst));
+        try t.expectEqual(@as(u64, 0), svc.downloader.reorgs.load(.seq_cst));
+        // Being on another branch is not a fault: nobody is banned or dropped.
+        try t.expectEqual(@as(u64, 0), svc.downloader.peers_banned.load(.seq_cst));
+        try t.expectEqual(@as(usize, 1), svc.peerCount());
+    }
+    try t.expect(!node_a.p2p_syncing.load(.seq_cst));
+}
+
+test "p2p sync loopback: a peer goes offline, comes back, and sync resumes" {
+    var node_a = try runtime_mod.NodeRuntime.init(t.allocator, node_config);
+    defer node_a.deinit();
+    var node_b = try runtime_mod.NodeRuntime.init(t.allocator, node_config);
+    defer node_b.deinit();
+    try disableAutomine(&node_a);
+    try disableAutomine(&node_b);
+    try mine(&node_a, 30);
+
+    const svc_b = try startService(&node_b, &.{}, .{ .node_key = no_key });
+    defer svc_b.stop();
+    {
+        const svc_a = try startService(&node_a, &.{}, .{ .node_key = no_key });
+        defer svc_a.stop();
+        try svc_b.dial(try enodeOf(&node_a));
+        try waitHead(&node_b, 30);
+    }
+    // A is offline. B notices, stays healthy, and reports that it is not syncing.
+    try waitPeerCount(svc_b, 0);
+    std.Thread.sleep(200 * std.time.ns_per_ms);
+    try t.expectEqual(@as(u64, 30), head(&node_b));
+    try t.expect(!node_b.p2p_syncing.load(.seq_cst));
+
+    // A produces more blocks while away, then comes back on a new port.
+    try mineTransfer(&node_a, 1, 0, 0xe0);
+    try mine(&node_a, 19);
+    try t.expectEqual(@as(u64, 50), head(&node_a));
+    const svc_a = try startService(&node_a, &.{}, .{ .node_key = no_key });
+    defer svc_a.stop();
+    try svc_b.dial(try enodeOf(&node_a));
+    try waitHead(&node_b, 50);
+    try expectSameChain(&node_a, &node_b, 50);
+    try t.expectEqual(@as(u64, 50), svc_b.downloader.blocks_imported.load(.seq_cst));
+    try t.expectEqual(@as(u64, 0), svc_b.downloader.peers_banned.load(.seq_cst));
+    try t.expectEqual(@as(u64, 0), svc_b.downloader.local_failures.load(.seq_cst));
+    try t.expectEqual(@as(usize, 1), svc_b.peerCount());
 }
 
 test "p2p sync loopback: engine import backfills unknown ancestors from peers" {

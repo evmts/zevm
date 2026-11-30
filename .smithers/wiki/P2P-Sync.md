@@ -11,9 +11,9 @@ ZEVM speaks `eth/68` and `snap/1` over RLPx. Peers keep no sync state; one downl
 
 ## Block Download
 
-1. **Scheduler (`src/p2p/sync_scheduler.zig`, `src/p2p/sync_session.zig`):** a pure state machine. It follows the best peer head, assigns disjoint header chunks and body batches to idle peers, verifies headers top-down against the anchor hash, and hands blocks out for import in ascending order.
-2. **Common ancestor (`src/p2p/sync_ancestor.zig`):** bisects the target peer against the local canonical chain, so a fork below the local head becomes a reorg instead of a disconnect.
-3. **Peer reputation (`src/p2p/sync_peers.zig`):** timeouts and unverifiable data lower a score; at the threshold the peer is banned and its work is reassigned.
+1. **Scheduler (`src/p2p/sync_scheduler.zig`, `src/p2p/sync_responses.zig`, `src/p2p/sync_session.zig`, `src/p2p/sync_types.zig`):** a pure state machine. It follows a peer whose chain contains the local head, assigns disjoint header chunks and body batches to idle peers, verifies headers top-down against the anchor hash, and hands blocks out for import in ascending order. Every session ends with an outcome; one that no connected peer can serve ends as `unavailable`.
+2. **Fork choice (`src/p2p/sync_ancestor.zig`):** the local canonical tip is the authority. A peer on another branch is left alone, and once the Engine API issues a forkchoice the downloader stops moving the head. `longest_chain` is an opt-in for networks without a consensus client.
+3. **Peer handling (`src/p2p/sync_peers.zig`):** unverifiable data lowers a score and bans at the threshold; unanswered requests end in a disconnect without a ban; a peer on another branch is only left out of the current session.
 4. **Coordinator (`src/p2p/downloader.zig`, `src/p2p/chain.zig`):** one thread drains peer replies, sends scheduled requests, and imports through the Engine import path.
 
 ## snap/1

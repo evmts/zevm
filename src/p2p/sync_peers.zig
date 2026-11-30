@@ -1,5 +1,12 @@
 //! Peer table for the block downloader: advertised heads, a reputation score
 //! and time-bounded bans. Pure data, no IO; time is passed in by the caller.
+//!
+//! Three things are kept apart on purpose:
+//! - `score` only moves on data that fails verification (a fault);
+//! - `timeouts` counts consecutive unanswered requests, which end in a plain
+//!   disconnect, never a ban;
+//! - `divergent_head` and `skip_session` mark a healthy peer that is simply on
+//!   another branch, which costs it nothing.
 const std = @import("std");
 
 pub const PeerId = u64;
@@ -9,6 +16,11 @@ pub const Policy = struct {
     ban_threshold: i32 = -3,
     max_score: i32 = 8,
     ban_ms: i64 = 60_000,
+    /// Consecutive unanswered requests before an unresponsive peer is disconnected.
+    max_timeouts: u32 = 3,
+    /// Delay before a lost head probe is sent again, and how often it is retried.
+    probe_retry_ms: i64 = 500,
+    max_probe_attempts: u8 = 5,
 };
 
 pub const Peer = struct {
@@ -21,6 +33,15 @@ pub const Peer = struct {
     busy: ?u64 = null,
     /// Announced head whose number still has to be resolved.
     pending_probe: ?[32]u8 = null,
+    probe_attempts: u8 = 0,
+    probe_not_before_ms: i64 = 0,
+    /// Consecutive requests this peer did not answer in time.
+    timeouts: u32 = 0,
+    /// A head of this peer that is on another branch than ours; it is not
+    /// followed until the peer announces a different head.
+    divergent_head: ?[32]u8 = null,
+    /// Id of the session this peer cannot serve (other branch, pruned data).
+    skip_session: u64 = 0,
 
     pub fn usable(self: *const Peer, now_ms: i64) bool {
         return self.banned_until_ms <= now_ms;
@@ -28,6 +49,13 @@ pub const Peer = struct {
 
     pub fn idle(self: *const Peer, now_ms: i64) bool {
         return self.busy == null and self.usable(now_ms);
+    }
+
+    /// True when the peer's current head is one we already found divergent.
+    pub fn headIsDivergent(self: *const Peer) bool {
+        const head = self.head_hash orelse return false;
+        const divergent = self.divergent_head orelse return false;
+        return std.mem.eql(u8, &head, &divergent);
     }
 };
 
@@ -73,7 +101,7 @@ pub const Table = struct {
         var found: ?*Peer = null;
         for (self.peers.values()) |*peer| {
             const number = peer.head_number orelse continue;
-            if (number <= above or !peer.usable(now_ms)) continue;
+            if (number <= above or !peer.usable(now_ms) or peer.headIsDivergent()) continue;
             if (found) |current| {
                 const current_number = current.head_number.?;
                 if (number < current_number) continue;
@@ -117,6 +145,13 @@ test "p2p sync peers: scoring, ban and best selection" {
     var i: usize = 0;
     while (i < 20) : (i += 1) table.reward(1);
     try std.testing.expectEqual(@as(i32, 8), table.get(1).?.score);
+    // A divergent head is skipped without touching the score, until the head changes.
+    table.get(2).?.head_hash = [_]u8{7} ** 32;
+    table.get(2).?.divergent_head = [_]u8{7} ** 32;
+    try std.testing.expect(table.best(200, 5) == null or table.best(200, 5).?.id != 2);
+    table.get(2).?.head_hash = [_]u8{8} ** 32;
+    try std.testing.expectEqual(@as(i32, 1), table.get(2).?.score);
+    try std.testing.expect(!table.get(2).?.headIsDivergent());
     table.remove(1);
     try std.testing.expect(table.get(1) == null);
 }

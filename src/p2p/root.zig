@@ -28,6 +28,14 @@ test {
     _ = @import("chain.zig");
     _ = @import("peer.zig");
     _ = @import("service.zig");
+    _ = @import("service_test.zig");
+    _ = @import("announce.zig");
+    _ = @import("sync_loopback_test.zig");
+    _ = @import("snap_loopback_test.zig");
+    _ = @import("snap_sync.zig");
+    _ = @import("snap_progress.zig");
+    _ = @import("snap_tasks.zig");
+    _ = @import("tx_relay.zig");
     _ = @import("sync_scheduler.zig");
     _ = @import("sync_mailbox.zig");
     _ = @import("sync_ancestor.zig");

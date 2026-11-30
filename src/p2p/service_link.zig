@@ -6,26 +6,53 @@ const std = @import("std");
 const eth68 = @import("eth68.zig");
 const sync_link = @import("sync_link.zig");
 const service_mod = @import("service.zig");
+const peer_mod = @import("peer.zig");
+const announce = @import("announce.zig");
 const log = @import("../log.zig");
 
 pub fn sendEth(ctx: *anyopaque, id: u64, code: eth68.MessageCode, data: []const u8) bool {
     return send(ctx, id, .{ .eth = code }, data);
 }
 
-pub fn send(ctx: *anyopaque, id: u64, code: sync_link.Code, data: []const u8) bool {
-    const self: *service_mod.Service = @ptrCast(@alignCast(ctx));
+/// Looks the peer up under the lock and pins it, so the socket write below
+/// happens without holding `peers_mutex`.
+fn pinPeer(self: *service_mod.Service, id: u64) ?*peer_mod.Peer {
     self.peers_mutex.lock();
     defer self.peers_mutex.unlock();
-    const peer = self.findPeer(id) orelse return false;
+    const peer = self.findPeer(id) orelse return null;
+    peer.pin();
+    return peer;
+}
+
+pub fn send(ctx: *anyopaque, id: u64, code: sync_link.Code, data: []const u8) bool {
+    const self: *service_mod.Service = @ptrCast(@alignCast(ctx));
+    const peer = pinPeer(self, id) orelse return false;
+    defer peer.unpin();
     const sent = switch (code) {
         .eth => |eth_code| peer.sendEth(eth_code, data),
         .snap => |snap_code| peer.sendSnap(snap_code, data),
     };
     sent catch |err| {
+        // A failed or timed-out write leaves the frame stream undefined.
         log.debug(.p2p, "peer_send_failed error={s}", .{@errorName(err)});
+        peer.kick();
         return false;
     };
     return true;
+}
+
+/// Sends the gossip snapshot to every live peer, one pinned peer at a time.
+pub fn announceAll(self: *service_mod.Service, snapshot: *const announce.Snapshot) void {
+    var ids: [64]u64 = undefined;
+    const count = peers(self, false, &ids);
+    for (ids[0..count]) |id| {
+        const peer = pinPeer(self, id) orelse continue;
+        defer peer.unpin();
+        snapshot.sendTo(self.allocator, peer) catch |err| {
+            log.debug(.p2p, "peer_announce_failed error={s}", .{@errorName(err)});
+            peer.kick();
+        };
+    }
 }
 
 /// Fills `out` with live peer ids (snap-capable only when `snap_only`).
@@ -53,5 +80,14 @@ pub fn drop(ctx: *anyopaque, id: u64) void {
     self.bans.put(self.allocator, peer.conn.remote_public_key, until) catch |err| {
         log.debug(.p2p, "peer_ban_record_failed error={s}", .{@errorName(err)});
     };
+    peer.kick();
+}
+
+/// Disconnects an unresponsive peer. It is not banned and may reconnect.
+pub fn disconnect(ctx: *anyopaque, id: u64) void {
+    const self: *service_mod.Service = @ptrCast(@alignCast(ctx));
+    self.peers_mutex.lock();
+    defer self.peers_mutex.unlock();
+    const peer = self.findPeer(id) orelse return;
     peer.kick();
 }

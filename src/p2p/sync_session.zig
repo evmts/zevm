@@ -14,8 +14,6 @@ pub const Phase = enum { ancestor, anchor, download };
 
 /// Bodies are requested only for the next `body_window` blocks to import.
 pub const body_window: usize = 512;
-/// Rejections of the chunk under verification before the anchor is distrusted.
-pub const max_chunk_rejections: u32 = 3;
 
 pub const ChunkState = enum { pending, requested, delivered, verified };
 
@@ -46,11 +44,29 @@ pub const Slot = struct {
     state: SlotState = .no_header,
 };
 
-pub const VerifyResult = union(enum) { ok, bad_chunk: sync_peers.PeerId, bad_base };
+/// `other_branch`: a well-formed chunk that does not hash to the expected
+/// block, delivered by a peer on another branch. `detached`: the verified
+/// chain does not reach the common ancestor (or no peer agreed with the anchor).
+pub const VerifyResult = union(enum) { ok, other_branch: sync_peers.PeerId, detached };
+
+pub const StoreResult = enum {
+    stored,
+    /// The request is no longer open (late or duplicate reply).
+    stale,
+    /// Fewer headers than requested: the peer does not have the range.
+    short,
+    /// Headers that are not a linked run at the requested numbers.
+    malformed,
+};
 
 pub const Run = struct { first: usize, count: usize };
 
 pub const Session = struct {
+    /// Unique per scheduler; peers that cannot serve this session carry it in `skip_session`.
+    id: u64,
+    /// Local head and finalized block when the session started.
+    local_head: u64,
+    finalized: u64 = 0,
     target_peer: sync_peers.PeerId,
     target_hash: [32]u8,
     target_number: u64,
@@ -64,7 +80,6 @@ pub const Session = struct {
     /// Chunks `[0, unverified)` still await top-down verification.
     unverified: usize = 0,
     expected_hash: [32]u8 = [_]u8{0} ** 32,
-    rejections: u32 = 0,
     next_import: usize = 0,
 
     pub fn deinit(self: *Session, allocator: std.mem.Allocator) void {
@@ -120,20 +135,20 @@ pub const Session = struct {
         if (self.chunks[index].state == .requested) self.chunks[index].state = .pending;
     }
 
-    /// Stores a delivered chunk. Returns false when the delivery is short or
-    /// its headers are not a linked run starting at the chunk's first number.
+    /// Stores a delivered chunk when it is a complete linked run.
     pub fn storeChunk(
         self: *Session,
         allocator: std.mem.Allocator,
         index: usize,
         peer: sync_peers.PeerId,
         headers: []const []const u8,
-    ) !bool {
-        if (index >= self.chunks.len) return false;
+    ) !StoreResult {
+        if (index >= self.chunks.len) return .stale;
         const chunk = &self.chunks[index];
-        if (chunk.state != .requested or chunk.peer != peer) return false;
-        if (headers.len != chunk.count) return false;
-        _ = sync_header.checkRun(headers, chunk.first) catch return false;
+        if (chunk.state != .requested or chunk.peer != peer) return .stale;
+        if (headers.len < chunk.count) return .short;
+        if (headers.len > chunk.count) return .malformed;
+        _ = sync_header.checkRun(headers, chunk.first) catch return .malformed;
         const raws = try allocator.alloc([]u8, headers.len);
         var copied: usize = 0;
         errdefer {
@@ -146,24 +161,36 @@ pub const Session = struct {
         }
         chunk.raws = raws;
         chunk.state = .delivered;
-        return true;
+        return .stored;
+    }
+
+    /// True while the session still needs data only a peer can provide.
+    pub fn needsPeers(self: *const Session) bool {
+        if (self.phase != .download or self.unverified > 0) return true;
+        for (self.slots[self.next_import..]) |slot| {
+            if (slot.state != .ready) return true;
+        }
+        return false;
     }
 
     /// Verifies delivered chunks from the anchor downwards and turns their
-    /// headers into body-fetchable slots.
-    pub fn verify(self: *Session, allocator: std.mem.Allocator) !VerifyResult {
+    /// headers into body-fetchable slots. The deliverer of every chunk that
+    /// verified in this call is appended to `verified_by`.
+    pub fn verify(
+        self: *Session,
+        allocator: std.mem.Allocator,
+        verified_by: *std.ArrayListUnmanaged(sync_peers.PeerId),
+    ) !VerifyResult {
         while (self.unverified > 0 and self.chunks[self.unverified - 1].state == .delivered) {
             const chunk = &self.chunks[self.unverified - 1];
             const last_info = try sync_header.parse(chunk.raws[chunk.raws.len - 1]);
             if (!std.mem.eql(u8, &last_info.hash, &self.expected_hash)) {
                 chunk.freeRaws(allocator);
                 chunk.state = .pending;
-                self.rejections += 1;
-                if (self.rejections >= max_chunk_rejections) return .bad_base;
-                return .{ .bad_chunk = chunk.peer };
+                return .{ .other_branch = chunk.peer };
             }
-            self.rejections = 0;
             const first_info = try sync_header.parse(chunk.raws[0]);
+            try verified_by.append(allocator, chunk.peer);
             const offset: usize = @intCast(chunk.first - self.base - 1);
             for (chunk.raws, self.slots[offset .. offset + chunk.raws.len]) |raw, *slot| {
                 std.debug.assert(slot.state == .no_header);
@@ -175,7 +202,7 @@ pub const Session = struct {
             self.expected_hash = first_info.parent_hash;
             self.unverified -= 1;
         }
-        if (self.unverified == 0 and !std.mem.eql(u8, &self.expected_hash, &self.base_hash)) return .bad_base;
+        if (self.unverified == 0 and !std.mem.eql(u8, &self.expected_hash, &self.base_hash)) return .detached;
         return .ok;
     }
 

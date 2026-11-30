@@ -300,15 +300,20 @@ Light sync lifecycle (`status`/`ready`):
 
 ### 4.3 Devp2p peer sync (trusted mode)
 
-Devp2p starts when `--p2p-port`, `--bootnodes`, or `--max-peers` is set. Peers speak `eth/68` and, when both sides advertise it, `snap/1` over RLPx.
+Devp2p starts when `--p2p-port`, `--bootnodes`, or `--max-peers` is set. Peers speak `eth/68` over RLPx. `snap/1` is off by default and is a library configuration (`Service.Config.snap`); the CLI does not enable it.
 
 Block sync contract:
 
-- one downloader coordinates all peers: it follows the peer with the highest head, assigns disjoint header ranges and disjoint body batches across idle peers, and imports blocks strictly in ascending order through the Engine import path (full execution and validation)
+- the local canonical tip is the authority; peers never choose the head
+- one downloader coordinates all peers: it follows a peer whose chain contains the local head, assigns disjoint header ranges and disjoint body batches across idle peers, and imports blocks strictly in ascending order through the Engine import path (full execution and validation)
+- a peer that advertises a longer chain on another branch is not followed: the local head stays, the peer is not penalized and stays connected, and it is considered again when it announces a different head
+- once `engine_forkchoiceUpdated` has run, the downloader does not move the head at all; peers then serve data and Engine ancestor backfill
+- adopting a longer fork is an explicit library opt-in (`fork_policy = longest_chain`) for networks without a consensus client; it never reorgs below the finalized block
 - headers are verified top-down against the target hash before any body is requested; a body is accepted only when its transactions root, ommers hash, and withdrawals root match its header
-- before downloading, the downloader bisects the target peer for the common ancestor with the local canonical chain; when the peer chain forks below the local head, fork blocks are imported as a side chain and become canonical (a reorg) once the fork is longer than the local chain; an equal-height fork is not adopted
-- a request that times out, an unlinked header run, or a mismatching body lowers the peer's score; at the ban threshold the peer is disconnected and its node key is refused for the ban period; its work is reassigned
-- a block that fails execution bans the peer that advertised that chain and ends the session without changing the canonical head
+- every download session ends with one outcome: `completed`, `unavailable` (data was still needed and no connected peer could serve it), `diverged`, `invalid_chain`, or `local_failure`; the follow loop then waits for the next peer head until shutdown
+- peer handling separates three cases: data that fails verification (unlinked headers, a body for another block, a block that fails execution) lowers the score and bans at the threshold; three unanswered requests in a row disconnect the peer without a ban; a short reply or a well-formed reply from another branch only excludes the peer from the current session
+- a local import failure (memory, state backend) ends the session and pauses following for 2 seconds without blaming a peer; a failed datadir write after a successful import is logged and the head keeps the imported block
+- a head probe that gets no usable reply is retried up to 5 times, 500 ms apart
 - `eth_syncing` reports an active session; `net_peerCount` reports connected peers
 
 Snap serving contract:

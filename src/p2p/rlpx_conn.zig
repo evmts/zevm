@@ -57,6 +57,7 @@ pub fn setTimeouts(stream: std.net.Stream, milliseconds: u32) !void {
     try setSendTimeout(stream, milliseconds);
 }
 
+/// Bounds blocking reads only; zero waits for the next message forever.
 pub fn setRecvTimeout(stream: std.net.Stream, milliseconds: u32) !void {
     const timeout: std.posix.timeval = .{
         .sec = @intCast(milliseconds / 1000),
@@ -65,6 +66,7 @@ pub fn setRecvTimeout(stream: std.net.Stream, milliseconds: u32) !void {
     try std.posix.setsockopt(stream.handle, std.posix.SOL.SOCKET, std.posix.SO.RCVTIMEO, std.mem.asBytes(&timeout));
 }
 
+/// Bounds blocking writes only; reads keep waiting for the next message.
 pub fn setSendTimeout(stream: std.net.Stream, milliseconds: u32) !void {
     const timeout: std.posix.timeval = .{
         .sec = @intCast(milliseconds / 1000),

@@ -55,6 +55,8 @@ pub const Stats = struct {
     heal: snap_heal.Stats = .{},
     pivots: u64 = 0,
     resumed: bool = false,
+    /// An unreadable progress file was ignored and the sync started clean.
+    progress_discarded: bool = false,
 };
 
 pub const Step = enum { progress, stale, done };
@@ -77,7 +79,17 @@ pub const Syncer = struct {
     pub fn init(allocator: std.mem.Allocator, fetcher: snap_fetch.Fetcher, options: Options) !Syncer {
         var self = Syncer{ .allocator = allocator, .fetcher = fetcher, .options = options };
         if (options.progress_path) |path| {
-            if (try snap_progress.load(allocator, path, &self.store)) |progress| {
+            // A progress file that cannot be read (corrupt, oversize) is not
+            // fatal: the sync starts clean and overwrites it.
+            const loaded = snap_progress.load(allocator, path, &self.store) catch |err| switch (err) {
+                error.OutOfMemory => return err,
+                else => blk: {
+                    self.store.deinit(allocator);
+                    self.stats.progress_discarded = true;
+                    break :blk null;
+                },
+            };
+            if (loaded) |progress| {
                 self.progress = progress;
                 self.stats.resumed = true;
             }

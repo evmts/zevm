@@ -94,13 +94,14 @@ test "p2p snap loopback: zevm state-syncs a zevm peer and matches the header sta
     try loopback.mine(&node_a, 4);
     try t.expectEqual(@as(u64, 8), loopback.head(&node_a));
 
-    const svc_a = try loopback.startService(&node_a, &.{}, .{ .node_key = no_key });
+    // snap/1 is off by default; both sides opt in.
+    const svc_a = try loopback.startService(&node_a, &.{}, .{ .node_key = no_key, .snap = true });
     defer svc_a.stop();
     // B only state-syncs here; it must not execute A's blocks.
     const svc_b = try loopback.startService(
         &node_b,
         &.{try loopback.enodeOf(&node_a)},
-        .{ .node_key = no_key, .auto_sync = false },
+        .{ .node_key = no_key, .auto_sync = false, .snap = true },
     );
     defer svc_b.stop();
     try loopback.waitPeers(svc_b, 1);
@@ -151,12 +152,15 @@ test "p2p snap loopback: a peer without snap/1 is not used for state sync" {
     const svc_b = try loopback.startService(
         &node_b,
         &.{try loopback.enodeOf(&node_a)},
-        .{ .node_key = no_key, .auto_sync = false },
+        .{ .node_key = no_key, .auto_sync = false, .snap = true },
     );
     defer svc_b.stop();
     try loopback.waitPeers(svc_b, 1);
     // eth/68 still works with the eth-only peer; snap finds no capable peer.
     var client = svc_b.snapClient(.{ .repivot_wait_ms = 3_000 });
     try t.expectError(error.NoSnapPeer, snap_client.run(t.allocator, &client, .{}));
+    // The one-shot sync ended with an explicit "unavailable" result instead of waiting.
+    try t.expect(snap_client.isUnavailable(error.NoSnapPeer));
+    try t.expect(!snap_client.isUnavailable(error.BadAccountRange));
     try t.expectEqual(@as(u64, 0), svc_a.snap_server.requests_served.load(.seq_cst));
 }

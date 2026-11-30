@@ -187,7 +187,19 @@ pub const Client = struct {
     }
 };
 
-/// Runs a snap state sync against the connected peers. The caller owns the
+/// True when `err` means "no peer could serve the sync": the explicit result
+/// of a one-shot `run` that cannot proceed. The run is finite; it never waits
+/// for a peer to appear.
+pub fn isUnavailable(err: anyerror) bool {
+    return switch (err) {
+        error.NoSnapPeer, error.NoPivot, error.PivotUnavailable, error.CodeUnavailable => true,
+        else => false,
+    };
+}
+
+/// Runs one snap state sync against the connected peers and returns. When no
+/// peer can serve it, the error satisfies `isUnavailable`.
+/// Original summary: runs a snap state sync against the connected peers. The caller owns the
 /// returned syncer (its `store` holds the verified state) and calls `deinit`.
 pub fn run(
     allocator: std.mem.Allocator,
