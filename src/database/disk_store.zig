@@ -62,7 +62,9 @@ pub const DiskStore = struct {
     /// Opens (creating if needed) `path` and recovers the last committed state.
     pub fn open(allocator: std.mem.Allocator, path: []const u8) !DiskStore {
         try std.fs.cwd().makePath(path);
-        var dir = try std.fs.cwd().openDir(path, .{});
+        // syncDir fsyncs this descriptor. Without `iterate`, Linux opens the
+        // directory with O_PATH, and fsync on an O_PATH descriptor is EBADF.
+        var dir = try std.fs.cwd().openDir(path, .{ .iterate = true });
         errdefer dir.close();
         const state_file = try dir.createFile(state_wal_name, .{ .read = true, .truncate = false });
         errdefer state_file.close();
