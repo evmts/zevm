@@ -11,7 +11,7 @@ const txpool_handlers = @import("handlers/txpool.zig");
 const rpc_parse = @import("parse.zig");
 
 const max_subscriptions = 64;
-const max_queue_messages = 256;
+const max_queue_messages = 4096;
 const max_queue_bytes = 8 * 1024 * 1024;
 
 const Filter = union(enum) {
@@ -231,6 +231,7 @@ fn parseFilter(allocator: std.mem.Allocator, name: []const u8, option: ?std.json
     if (std.mem.eql(u8, name, "newPendingTransactions")) {
         const full = if (option) |value| switch (value) {
             .bool => value.bool,
+            .null => false,
             else => return error.InvalidParams,
         } else false;
         return .{ .pending = full };
@@ -238,14 +239,19 @@ fn parseFilter(allocator: std.mem.Allocator, name: []const u8, option: ?std.json
     if (!std.mem.eql(u8, name, "logs")) return error.InvalidParams;
     var filter: log_index.LogFilter = .{};
     const value = option orelse return .{ .logs = filter };
+    if (value == .null) return .{ .logs = filter };
     if (value != .object) return error.InvalidParams;
     errdefer log_index.deinitLogFilter(allocator, &filter);
     var fields = value.object.iterator();
     while (fields.next()) |field| {
         if (std.mem.eql(u8, field.key_ptr.*, "address")) {
-            filter.addresses = try block_query_handlers.parseAddressFilter(allocator, field.value_ptr.*);
+            if (field.value_ptr.* != .null) {
+                filter.addresses = try block_query_handlers.parseAddressFilter(allocator, field.value_ptr.*);
+            }
         } else if (std.mem.eql(u8, field.key_ptr.*, "topics")) {
-            filter.topics = try block_query_handlers.parseTopicsFilter(allocator, field.value_ptr.*);
+            if (field.value_ptr.* != .null) {
+                filter.topics = try block_query_handlers.parseTopicsFilter(allocator, field.value_ptr.*);
+            }
         } else return error.InvalidParams;
     }
     return .{ .logs = filter };

@@ -186,6 +186,9 @@ const read_only_methods = std.StaticStringMap(void).initComptime(.{
     .{ "eth_getTransactionByHash", {} }, .{ "eth_getTransactionReceipt", {} }, .{ "eth_getProof", {} },
     .{ "eth_syncing", {} },              .{ "net_version", {} },               .{ "net_peerCount", {} },
     .{ "net_listening", {} },            .{ "web3_clientVersion", {} },        .{ "admin_nodeInfo", {} },
+    .{ "debug_traceTransaction", {} },   .{ "debug_traceBlockByNumber", {} },  .{ "debug_traceBlockByHash", {} },
+    .{ "debug_traceCall", {} },          .{ "debug_getRawBlock", {} },         .{ "debug_getRawHeader", {} },
+    .{ "debug_getRawReceipts", {} },     .{ "debug_getRawTransaction", {} },
 });
 
 fn isReadOnlyMethod(method_name: []const u8) bool {

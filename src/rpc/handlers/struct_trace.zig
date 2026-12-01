@@ -13,10 +13,17 @@ const PendingStep = struct {
     address: [20]u8,
 };
 
+const StorageUndo = struct {
+    key: StorageKey,
+    prev: ?u256,
+};
+
 pub const Logger = struct {
     tracer: guillotine_mini.trace.Tracer,
     steps: std.ArrayList(PendingStep) = .empty,
     storage: std.AutoArrayHashMapUnmanaged(StorageKey, u256) = .{},
+    frame_marks: std.ArrayList(usize) = .empty,
+    storage_undo: std.ArrayList(StorageUndo) = .empty,
     failed: ?std.mem.Allocator.Error = null,
 
     pub fn init(
@@ -33,6 +40,8 @@ pub const Logger = struct {
     pub fn deinit(self: *Logger) void {
         self.steps.deinit(self.tracer.allocator);
         self.storage.deinit(self.tracer.allocator);
+        self.frame_marks.deinit(self.tracer.allocator);
+        self.storage_undo.deinit(self.tracer.allocator);
         self.tracer.deinit();
     }
 
@@ -40,12 +49,40 @@ pub const Logger = struct {
         return .{
             .ptr = self,
             .vtable = &.{
+                .onEnter = enterFrame,
+                .onExit = exitFrame,
                 .onOpcode = beginOpcode,
                 .onOpcodeEnd = endOpcode,
                 .onStorageChange = observeStorage,
             },
             .capture_memory = self.tracer.config.tracksMemory(),
         };
+    }
+
+    fn enterFrame(ctx: *anyopaque, _: guillotine_mini.inspector.FrameEnterEvent) void {
+        const self: *Logger = @ptrCast(@alignCast(ctx));
+        if (self.failed != null or !self.tracer.config.tracksStorage()) return;
+        self.frame_marks.append(self.tracer.allocator, self.storage_undo.items.len) catch |err| {
+            self.failed = err;
+        };
+    }
+
+    fn exitFrame(ctx: *anyopaque, event: guillotine_mini.inspector.FrameExitEvent) void {
+        const self: *Logger = @ptrCast(@alignCast(ctx));
+        if (self.failed != null or !self.tracer.config.tracksStorage()) return;
+        const mark = self.frame_marks.pop() orelse return;
+        if (!event.reverted) return;
+        while (self.storage_undo.items.len > mark) {
+            const undo = self.storage_undo.pop().?;
+            if (undo.prev) |prev| {
+                self.storage.put(self.tracer.allocator, undo.key, prev) catch |err| {
+                    self.failed = err;
+                    return;
+                };
+            } else {
+                _ = self.storage.swapRemove(undo.key);
+            }
+        }
     }
 
     fn beginOpcode(ctx: *anyopaque, event: guillotine_mini.inspector.OpcodeEvent) void {
@@ -101,8 +138,16 @@ pub const Logger = struct {
 
     fn observeStorage(ctx: *anyopaque, event: guillotine_mini.inspector.StorageChangeEvent) void {
         const self: *Logger = @ptrCast(@alignCast(ctx));
-        if (self.failed != null or !self.tracer.config.tracksStorage() or !self.tracer.willCapture()) return;
+        if (self.failed != null or !self.tracer.config.tracksStorage()) return;
+        // Track storage mutations even on the final captured step (when
+        // entries.len == max_entries and willCapture() is now false) and
+        // across reverted frames so parent snapshots stay exact.
         const key: StorageKey = .{ .address = event.address.bytes, .slot = event.slot };
+        const prev = self.storage.get(key);
+        self.storage_undo.append(self.tracer.allocator, .{ .key = key, .prev = prev }) catch |err| {
+            self.failed = err;
+            return;
+        };
         self.storage.put(self.tracer.allocator, key, event.new_value) catch |err| {
             self.failed = err;
         };

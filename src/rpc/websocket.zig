@@ -50,9 +50,13 @@ pub const Upgrade = struct {
         if (allowed) |value| {
             if (std.mem.eql(u8, value, "*") or std.mem.eql(u8, value, origin)) return true;
         }
-        const prefix = "http://";
-        if (!std.mem.startsWith(u8, origin, prefix)) return false;
-        return std.ascii.eqlIgnoreCase(origin[prefix.len..], host);
+        const origin_host = if (origin.len >= 7 and std.ascii.eqlIgnoreCase(origin[0..7], "http://"))
+            origin[7..]
+        else if (origin.len >= 8 and std.ascii.eqlIgnoreCase(origin[0..8], "https://"))
+            origin[8..]
+        else
+            return false;
+        return std.ascii.eqlIgnoreCase(origin_host, host);
     }
 };
 
@@ -183,7 +187,11 @@ pub const Messages = struct {
             .text, .binary => {
                 if (self.fragmented) return error.Protocol;
                 if (frame.opcode == .binary) return error.UnsupportedData;
-                self.payload.clearRetainingCapacity();
+                if (self.payload.capacity > 64 * 1024) {
+                    self.payload.clearAndFree(allocator);
+                } else {
+                    self.payload.clearRetainingCapacity();
+                }
             },
         }
 

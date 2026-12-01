@@ -1185,6 +1185,9 @@ fn parseAddressValue(value: std.json.Value) !primitives.Address.Address {
     return rpc_parse.parseAddressValue(value);
 }
 
+const MAX_LOG_FILTER_ADDRESSES: usize = 256;
+const MAX_LOG_FILTER_TOPIC_OR: usize = 256;
+
 pub fn parseAddressFilter(
     allocator: std.mem.Allocator,
     value: std.json.Value,
@@ -1197,6 +1200,7 @@ pub fn parseAddressFilter(
             return addresses;
         },
         .array => |array| {
+            if (array.items.len > MAX_LOG_FILTER_ADDRESSES) return error.InvalidParams;
             const addresses = try allocator.alloc(primitives.Address.Address, array.items.len);
             errdefer allocator.free(addresses);
             for (array.items, 0..) |item, i| {
@@ -1238,6 +1242,7 @@ pub fn parseTopicsFilter(
                 topics[i] = hashes;
             },
             .array => |array| {
+                if (array.items.len > MAX_LOG_FILTER_TOPIC_OR) return error.InvalidParams;
                 const hashes = try allocator.alloc([32]u8, array.items.len);
                 errdefer allocator.free(hashes);
                 for (array.items, 0..) |hash_value, j| {

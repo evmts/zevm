@@ -367,6 +367,7 @@ pub const RpcServer = struct {
     fn tryRegisterConnection(self: *RpcServer, ctx: *ConnectionContext) ?usize {
         self.active_mutex.lock();
         defer self.active_mutex.unlock();
+        if (self.stop_requested.load(.acquire)) return null;
 
         var ip_count: usize = 0;
         var node = self.active_head;
@@ -600,7 +601,7 @@ fn connectionThread(ctx: *ConnectionContext) void {
         return;
     };
 
-    handleConnection(ctx.server.allocator, ctx.server.handlers, ctx.connection, null, ctx.server.limits) catch |err| {
+    handleConnection(ctx.server.allocator, ctx.server.handlers, ctx.connection, null, ctx.server.limits, &ctx.server.stop_requested) catch |err| {
         if (!ctx.server.stop_requested.load(.seq_cst)) {
             log.warn(.rpc, "connection failed remote={any} error={s}", .{ ctx.connection.address, @errorName(err) });
         }
@@ -780,6 +781,7 @@ fn handleConnection(
     connection: std.net.Server.Connection,
     dispatch_mutex: ?*std.Thread.Mutex,
     limits: RpcServer.Options,
+    stop_requested: ?*const std.atomic.Value(bool),
 ) !void {
     var receive_buffer: [MAX_HTTP_HEAD_BYTES]u8 = undefined;
     var send_buffer: [SEND_BUFFER_BYTES]u8 = undefined;
@@ -817,7 +819,7 @@ fn handleConnection(
         }
         connection_reader.clearDeadline();
 
-        const keep_alive = try handleRequest(allocator, handlers, &request, &connection_reader, dispatch_mutex, limits);
+        const keep_alive = try handleRequest(allocator, handlers, &request, &connection_reader, dispatch_mutex, limits, stop_requested);
         if (!keep_alive) return;
     }
 }
@@ -874,6 +876,7 @@ fn handleRequest(
     connection_reader: *DeadlineStreamReader,
     dispatch_mutex: ?*std.Thread.Mutex,
     limits: RpcServer.Options,
+    stop_requested: ?*const std.atomic.Value(bool),
 ) !bool {
     var cors_headers_buffer: [4]std.http.Header = undefined;
     const cors_headers = corsResponseHeaders(&cors_headers_buffer, limits);
@@ -894,7 +897,7 @@ fn handleRequest(
     if (request.head.method == .GET) {
         const upgrade = websocket.Upgrade.inspect(request);
         if (upgrade.requested) {
-            return handleUpgrade(allocator, handlers, request, connection_reader, limits, req_headers, upgrade);
+            return handleUpgrade(allocator, handlers, request, connection_reader, dispatch_mutex, limits, req_headers, upgrade, stop_requested);
         }
     }
 
@@ -1001,9 +1004,11 @@ fn handleUpgrade(
     handlers: *const dispatcher.HandlerRegistry,
     request: *std.http.Server.Request,
     reader: *DeadlineStreamReader,
+    dispatch_mutex: ?*std.Thread.Mutex,
     limits: RpcServer.Options,
     headers: RequestHeaders,
     upgrade: websocket.Upgrade,
+    stop_requested: ?*const std.atomic.Value(bool),
 ) !bool {
     var cors_buffer: [4]std.http.Header = undefined;
     const cors = corsResponseHeaders(&cors_buffer, limits);
@@ -1038,7 +1043,7 @@ fn handleUpgrade(
 
     var connection = try request.respondWebSocket(.{ .key = key, .extra_headers = cors });
     try connection.flush();
-    try serveWebSocket(allocator, handlers, reader, connection.output, limits);
+    try serveWebSocket(allocator, handlers, reader, connection.output, dispatch_mutex, limits, stop_requested);
     return false;
 }
 
@@ -1047,7 +1052,9 @@ fn serveWebSocket(
     handlers: *const dispatcher.HandlerRegistry,
     reader: *DeadlineStreamReader,
     writer: *std.Io.Writer,
+    dispatch_mutex: ?*std.Thread.Mutex,
     limits: RpcServer.Options,
+    stop_requested: ?*const std.atomic.Value(bool),
 ) !void {
     var client: subscriptions.Client = .{ .allocator = allocator };
     const manager = handlers.subscriptions;
@@ -1060,6 +1067,9 @@ fn serveWebSocket(
     var control: [125]u8 = undefined;
 
     while (true) {
+        if (stop_requested) |flag| {
+            if (flag.load(.acquire)) return websocket.writeClose(writer, 1001);
+        }
         const sent = if (manager) |source|
             flushWebSocketNotifications(source, &client, writer) catch |err| switch (err) {
                 error.QueueFull => return websocket.writeClose(writer, 1013),
@@ -1087,9 +1097,13 @@ fn serveWebSocket(
             .incomplete, .pong => {},
             .ping => |bytes| try websocket.writeFrame(writer, .pong, bytes),
             .close => |bytes| return websocket.writeFrame(writer, .close, bytes),
-            .text => |bytes| if (try handlePostWithPolicy(allocator, bytes, handlers, policy)) |response| {
-                defer allocator.free(response);
-                try websocket.writeFrame(writer, .text, response);
+            .text => |bytes| {
+                if (dispatch_mutex) |mutex| mutex.lock();
+                defer if (dispatch_mutex) |mutex| mutex.unlock();
+                if (try handlePostWithPolicy(allocator, bytes, handlers, policy)) |response| {
+                    defer allocator.free(response);
+                    try websocket.writeFrame(writer, .text, response);
+                }
             },
         }
     }
@@ -1112,6 +1126,7 @@ fn flushWebSocketNotifications(
 }
 
 fn webSocketReadable(stream: std.net.Stream, timeout_ms: i32) !bool {
+    if (builtin.os.tag == .windows or builtin.os.tag == .wasi) return true;
     var fds = [1]std.posix.pollfd{.{ .fd = stream.handle, .events = std.posix.POLL.IN, .revents = 0 }};
     // Idle sockets periodically check their bounded notification queues.
     return try std.posix.poll(&fds, timeout_ms) != 0;

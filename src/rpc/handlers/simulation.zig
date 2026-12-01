@@ -441,7 +441,11 @@ pub fn handleDebugTraceCall(allocator: std.mem.Allocator, rt: *runtime.NodeRunti
         }
     }
     tracer.enable();
-    var result = executeOnceWithOptions(allocator, rt, tx, ctx, gasLimit(tx, ctx), .{ .tracer = &tracer, .allow_failure = true }) catch |err| {
+    var result = executeOnceWithOptions(allocator, rt, tx, ctx, gasLimit(tx, ctx), .{
+        .tracer = &tracer,
+        .allow_failure = true,
+        .capture_console_logs = false,
+    }) catch |err| {
         if (trace_budget.exhausted) return traceBudgetExceeded();
         return err;
     };
@@ -544,7 +548,7 @@ const TraceResponse = struct {
         try writer.objectField("returnValue");
         try writeTraceData(writer, self.result.output);
         try writer.objectField("truncated");
-        try writer.write(self.tracer.entries.items.len >= self.tracer.max_entries);
+        try writer.write(self.tracer.truncated);
         try writer.objectField("structLogs");
         try writer.beginArray();
         for (self.tracer.entries.items) |entry| {
@@ -559,6 +563,10 @@ const TraceResponse = struct {
             try writer.write(entry.gasCost);
             try writer.objectField("depth");
             try writer.write(entry.depth);
+            if (entry.refund != 0) {
+                try writer.objectField("refund");
+                try writer.write(entry.refund);
+            }
             if (!self.tracer.config.disable_stack) {
                 try writer.objectField("stack");
                 try writer.beginArray();
@@ -588,6 +596,23 @@ const TraceResponse = struct {
             if (entry.returnData) |data| {
                 try writer.objectField("returnData");
                 try writeTraceData(writer, data);
+            }
+            if (entry.storage) |slots| {
+                try writer.objectField("storage");
+                try writer.beginObject();
+                for (slots) |slot| {
+                    var key_raw: [32]u8 = undefined;
+                    std.mem.writeInt(u256, &key_raw, slot.slot, .big);
+                    var key_hex: [64]u8 = undefined;
+                    writeHexLower(&key_hex, &key_raw);
+                    var val_raw: [32]u8 = undefined;
+                    std.mem.writeInt(u256, &val_raw, slot.value, .big);
+                    var val_hex: [64]u8 = undefined;
+                    writeHexLower(&val_hex, &val_raw);
+                    try writer.objectField(&key_hex);
+                    try writer.write(&val_hex);
+                }
+                try writer.endObject();
             }
             if (entry.error_msg) |message| {
                 try writer.objectField("error");
