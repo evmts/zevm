@@ -170,7 +170,10 @@ pub const Backend = union(BackendKind) {
         return switch (self) {
             .guillotine_mini => executeGuillotineMini(allocator, request),
             .guillotine => if (comptime guillotine_supported)
-                guillotine_backend.execute(allocator, request)
+                if (request.inspector != null)
+                    executeGuillotineMini(allocator, request)
+                else
+                    guillotine_backend.execute(allocator, request)
             else
                 executeGuillotineMini(allocator, request),
             .external => |runner| runner.execute(runner.context, allocator, request),

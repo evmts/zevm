@@ -2842,6 +2842,7 @@ pub const NodeRuntime = struct {
                 else => return err,
             };
             self.historical_prestate_dirty = true;
+            self.clearEngineImportState();
             if (old) |before| {
                 if (before != balance) self.emitExEx(.{ .state_change = .{ .address = address.bytes, .field = .balance, .old_u256 = before, .new_u256 = balance } });
             }
@@ -2860,6 +2861,7 @@ pub const NodeRuntime = struct {
                 else => return err,
             };
             self.historical_prestate_dirty = true;
+            self.clearEngineImportState();
             if (old) |before| {
                 if (before != nonce) self.emitExEx(.{ .state_change = .{ .address = address.bytes, .field = .nonce, .old_u256 = before, .new_u256 = nonce } });
             }
@@ -2872,6 +2874,7 @@ pub const NodeRuntime = struct {
         defer if (old) |before| self.allocator.free(before);
         try self.state.setCode(address, code);
         self.historical_prestate_dirty = true;
+        self.clearEngineImportState();
         if (old) |before| {
             const current = try self.getCode(address);
             if (!std.mem.eql(u8, before, current)) self.emitExEx(.{ .state_change = .{ .address = address.bytes, .field = .code, .old_bytes = before, .new_bytes = @constCast(current) } });
@@ -2882,6 +2885,7 @@ pub const NodeRuntime = struct {
         const old = if (self.event_hub != null) try self.getStorage(address, slot) else null;
         try self.state.setStorage(address, slot, value);
         self.historical_prestate_dirty = true;
+        self.clearEngineImportState();
         if (old) |before| {
             if (before != value) self.emitExEx(.{ .state_change = .{ .address = address.bytes, .field = .storage, .old_u256 = before, .new_u256 = value, .storage_slot = slot } });
         }
@@ -3306,6 +3310,13 @@ pub const NodeRuntime = struct {
         self.engine_finalized_hash = null;
         inline for (.{ "state", "fork_backend", "blockchain", "owned_block_bodies", "receipt_index", "log_index", "head_block_number", "head_block_timestamp", "genesis_header", "genesis_extra_data", "fork_proof_unavailable", "base_fee", "blob_base_fee" }) |field|
             std.mem.swap(@FieldType(NodeRuntime, field), &@field(self, field), &@field(stage, field));
+        // Rebind storage_cache observers immediately after swapping `state` so
+        // `self.state` never retains a dangling pointer to `stage.storage_trie_cache`
+        // once `stage.deinit()` runs.
+        stage.state.journaled_state.storage_cache.observer = null;
+        self.storage_trie_cache.invalidateAll();
+        self.account_trie_cache.invalidate();
+        self.state.journaled_state.storage_cache.observer = self.storage_trie_cache.observer();
         self.clearHistoricalPrestates();
         self.fork_backend.?.sync_resolver = null;
         self.enableSynchronousForkReads();
@@ -4932,7 +4943,12 @@ fn materializeImportedBlock(
     var prepared = try PreparedTransactions.init(allocator, block, options.allow_impersonated_legacy, hardfork);
     defer prepared.deinit(allocator);
     const original_receipts = if (options.source_receipts) |source| source.getByBlockHash(block.hash) else null;
+    const max_block_blob_gas: ?u64 = if (hardfork.isAtLeast(.CANCUN))
+        blob_fee.blobParamsForFork(hardfork_config, hardfork, block.header.timestamp).max_blob_gas
+    else
+        null;
     var cumulative_gas_used: u64 = 0;
+    var cumulative_blob_gas_used: u64 = 0;
     var next_log_index: u32 = 0;
     for (block.body.transactions, 0..) |transaction_data, tx_index| {
         const t_dec = if (active_prof != null) telemetry.nowNs() else 0;
@@ -4963,6 +4979,10 @@ fn materializeImportedBlock(
         const canonical_tx_hash = tx_encoding.transactionHash(transaction_data.raw);
         if (active_prof) |p| p.tx_decode_ns +|= telemetry.elapsedNs(t_dec2);
         const remaining_block_gas = std.math.sub(u64, block.header.gas_limit, cumulative_gas_used) catch return error.BlockGasLimitExceeded;
+        const remaining_block_blob_gas: ?u64 = if (max_block_blob_gas) |max_blob|
+            std.math.sub(u64, max_blob, cumulative_blob_gas_used) catch return error.TooManyBlobs
+        else
+            null;
 
         const trace_this = if (options.trace) |trace|
             tx_index >= trace.first and tx_index <= trace.last
@@ -4993,6 +5013,7 @@ fn materializeImportedBlock(
                 .blob_versioned_hashes = blob_versioned_hashes,
                 .hardfork_override = hardfork,
                 .remaining_block_gas = remaining_block_gas,
+                .remaining_block_blob_gas = remaining_block_blob_gas,
                 .canonical_tx_hash = canonical_tx_hash,
                 .touched_accounts = if (preserved_empty_accounts != null) &touched_accounts else null,
                 .reusable_evm = options.reusable_evm,
@@ -5025,6 +5046,10 @@ fn materializeImportedBlock(
 
         const gas_used = std.math.cast(u64, receipt.gas_used) orelse return error.GasOverflow;
         cumulative_gas_used = std.math.add(u64, cumulative_gas_used, gas_used) catch return error.GasOverflow;
+        if (receipt.blob_gas_used) |tx_blob_gas| {
+            const tx_blob_gas_u64 = std.math.cast(u64, tx_blob_gas) orelse return error.TooManyBlobs;
+            cumulative_blob_gas_used = std.math.add(u64, cumulative_blob_gas_used, tx_blob_gas_u64) catch return error.TooManyBlobs;
+        }
         receipt.transaction_hash = canonical_tx_hash;
         receipt.transaction_index = @intCast(tx_index);
         receipt.block_hash = block.hash;

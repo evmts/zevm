@@ -70,6 +70,7 @@ pub const DiskStore = struct {
         errdefer state_file.close();
         const chain_file = try dir.createFile(chain_wal_name, .{ .read = true, .truncate = false });
         errdefer chain_file.close();
+        try syncDir(dir);
         var store = DiskStore{
             .allocator = allocator,
             .dir = dir,
@@ -120,6 +121,7 @@ pub const DiskStore = struct {
         rlp: []const u8,
         receipts: []const u8,
     ) !void {
+        if (self.failed) return error.DiskStoreFailed;
         if (number != self.blocks.items.len + 1) return error.NonContiguousBlock;
         var stored = StoredBlock{
             .number = number,
@@ -138,6 +140,7 @@ pub const DiskStore = struct {
 
     /// Stages removal of every stored block above `keep_through` (a reorg).
     pub fn truncateChain(self: *DiskStore, keep_through: u64) !void {
+        if (self.failed) return error.DiskStoreFailed;
         if (keep_through >= self.blocks.items.len) return;
         var payload: [8]u8 = undefined;
         std.mem.writeInt(u64, &payload, keep_through, .little);
@@ -179,6 +182,7 @@ pub const DiskStore = struct {
         try appendDurable(self.state_wal, state_batch.items);
         try appendDurable(self.chain_wal, self.pending_chain.items);
         try disk_meta.writeAtomic(self.allocator, self.dir, next);
+        try syncDir(self.dir);
         self.pending_chain.clearRetainingCapacity();
         self.state.clearJournal();
         self.meta = next;
@@ -188,6 +192,7 @@ pub const DiskStore = struct {
     /// Writes a fresh snapshot (temp file + fsync + rename) and empties both
     /// WALs, bounding disk usage to one image of the current state.
     pub fn compact(self: *DiskStore) !void {
+        if (self.failed) return error.DiskStoreFailed;
         const meta = self.meta orelse return;
         if (self.hasPendingChanges()) return error.UncommittedChanges;
         var image = std.ArrayList(u8){};
@@ -221,8 +226,9 @@ pub const DiskStore = struct {
         try self.loadSnapshot();
         const committed = if (self.meta) |m| m.seq else 0;
         if (committed < self.snapshot_seq) return error.CorruptDataDir;
-        self.recovered_torn_bytes += try self.replayWal(self.state_wal, committed);
-        self.recovered_torn_bytes += try self.replayWal(self.chain_wal, committed);
+        const state_replay = try self.replayWal(self.state_wal, committed);
+        const chain_replay = try self.replayWal(self.chain_wal, committed);
+        self.recovered_torn_bytes += state_replay.torn_bytes + chain_replay.torn_bytes;
         if (self.meta) |m| {
             if (m.head_number != self.blocks.items.len) return error.CorruptDataDir;
         }
@@ -240,7 +246,8 @@ pub const DiskStore = struct {
         const seq = std.mem.readInt(u64, header.payload[0..8], .little);
         while (scanner.next()) |record| {
             if (record.tag == .commit) {
-                if (readSeq(record.payload) != seq or scanner.torn()) return error.CorruptSnapshot;
+                const commit_seq = readSeq(record.payload) catch return error.CorruptSnapshot;
+                if (commit_seq != seq or scanner.torn()) return error.CorruptSnapshot;
                 self.snapshot_seq = seq;
                 return;
             }
@@ -249,30 +256,43 @@ pub const DiskStore = struct {
         return error.CorruptSnapshot;
     }
 
+    const ReplayOutcome = struct {
+        torn_bytes: u64,
+        last_seq: u64,
+    };
+
     /// Replays committed batches newer than the snapshot; truncates the file
-    /// after the last batch with `seq <= committed`. Returns discarded bytes.
-    fn replayWal(self: *DiskStore, file: std.fs.File, committed: u64) !u64 {
+    /// after the last batch with `seq <= committed`. Requires every committed
+    /// sequence number in `(snapshot_seq, committed]` to be present before
+    /// truncating so silent WAL loss or mid-file corruption never boots stale state.
+    fn replayWal(self: *DiskStore, file: std.fs.File, committed: u64) !ReplayOutcome {
         const bytes = try readWholeFile(self.allocator, file);
         defer self.allocator.free(bytes);
         var batch = std.ArrayListUnmanaged(wal.Record).empty;
         defer batch.deinit(self.allocator);
         var keep_len: usize = 0;
+        var last_seq: u64 = self.snapshot_seq;
         var scanner = wal.Scanner.init(bytes);
         while (scanner.next()) |record| {
             if (record.tag != .commit) {
                 try batch.append(self.allocator, record);
                 continue;
             }
-            const seq = readSeq(record.payload);
+            const seq = try readSeq(record.payload);
             if (seq > committed) break;
             if (seq > self.snapshot_seq) {
+                if (seq != last_seq + 1) return error.CorruptDataDir;
                 for (batch.items) |item| try self.applyRecord(item);
+                last_seq = seq;
             }
             batch.clearRetainingCapacity();
             keep_len = record.end_offset;
         }
+        if (committed > self.snapshot_seq and last_seq != committed) {
+            return error.CorruptDataDir;
+        }
         try truncateFile(file, keep_len);
-        return bytes.len - keep_len;
+        return .{ .torn_bytes = bytes.len - keep_len, .last_seq = last_seq };
     }
 
     fn applyRecord(self: *DiskStore, record: wal.Record) !void {
@@ -299,8 +319,8 @@ fn appendCommit(allocator: std.mem.Allocator, out: *std.ArrayList(u8), seq: u64)
     try wal.appendRecord(allocator, out, .commit, &payload);
 }
 
-fn readSeq(payload: []const u8) u64 {
-    if (payload.len != 8) return std.math.maxInt(u64);
+fn readSeq(payload: []const u8) !u64 {
+    if (payload.len != 8) return error.CorruptRecord;
     return std.mem.readInt(u64, payload[0..8], .little);
 }
 
@@ -353,8 +373,9 @@ fn truncateFile(file: std.fs.File, len: u64) !void {
 
 fn syncDir(dir: std.fs.Dir) !void {
     std.posix.fsync(dir.fd) catch |err| switch (err) {
-        // Some file systems refuse fsync on directories; rename is still atomic.
-        error.AccessDenied, error.InputOutput => return,
+        // Some virtual or read-only filesystems refuse fsync on directories;
+        // real hardware I/O errors (EIO) must still propagate.
+        error.AccessDenied => return,
         else => return err,
     };
 }

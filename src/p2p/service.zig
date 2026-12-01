@@ -85,6 +85,14 @@ pub const Service = struct {
         }).format(allocator);
         errdefer allocator.free(self.enode_text);
         rt.p2p_enode = self.enode_text;
+        errdefer {
+            self.stop_requested.store(true, .seq_cst);
+            self.wakeAccept();
+            if (self.accept_thread) |t| t.join();
+            if (self.announce_thread) |t| t.join();
+            if (self.discovery_thread) |t| t.join();
+            rt.p2p_enode = null;
+        }
         self.accept_thread = try std.Thread.spawn(.{}, acceptLoop, .{self});
         self.announce_thread = try std.Thread.spawn(.{}, announceLoop, .{self});
         if (self.udp != null) self.discovery_thread = try std.Thread.spawn(.{}, discoveryLoop, .{self});
@@ -95,12 +103,19 @@ pub const Service = struct {
         return self;
     }
 
-    pub fn stop(self: *Service) void {
-        self.stop_requested.store(true, .seq_cst);
-        // Wake the blocking accept() with a throwaway loopback connection.
-        if (std.net.tcpConnectToAddress(std.net.Address.initIp4(.{ 127, 0, 0, 1 }, self.listenPort()))) |stream| {
+    fn wakeAccept(self: *const Service) void {
+        const ip = if (std.mem.eql(u8, &self.config.listen_ip, &[_]u8{ 0, 0, 0, 0 }))
+            [4]u8{ 127, 0, 0, 1 }
+        else
+            self.config.listen_ip;
+        if (std.net.tcpConnectToAddress(std.net.Address.initIp4(ip, self.listenPort()))) |stream| {
             stream.close();
         } else |err| log.debug(.p2p, "accept_wake_failed error={s}", .{@errorName(err)});
+    }
+
+    pub fn stop(self: *Service) void {
+        self.stop_requested.store(true, .seq_cst);
+        self.wakeAccept();
         if (self.accept_thread) |t| t.join();
         if (self.announce_thread) |t| t.join();
         if (self.discovery_thread) |t| t.join();
@@ -149,8 +164,7 @@ pub const Service = struct {
         if (self.isConnected(node.pubkey)) return;
         if (self.peerCount() >= self.config.max_peers) return error.TooManyPeers;
         const address = std.net.Address.initIp4(node.ip, node.tcp_port);
-        var conn = try rlpx.Conn.dial(self.allocator, std.crypto.random, address, self.localKey(), node.pubkey);
-        errdefer conn.close();
+        const conn = try rlpx.Conn.dial(self.allocator, std.crypto.random, address, self.localKey(), node.pubkey);
         try self.adopt(conn);
     }
 
@@ -158,31 +172,52 @@ pub const Service = struct {
         return .{ .private_key = self.config.node_key.private_key, .public_key = self.config.node_key.public_key };
     }
 
+    /// Takes unconditional ownership of `conn` (closing it on any error path)
+    /// so callers can never double-close the underlying socket descriptor.
     fn adopt(self: *Service, conn: rlpx.Conn) !void {
-        try rlpx.setTimeouts(conn.stream, 5000);
+        var owned_conn = conn;
+        var conn_transferred = false;
+        errdefer if (!conn_transferred) owned_conn.close();
+
+        try rlpx.setTimeouts(owned_conn.stream, 5000);
         const peer = try peer_mod.Peer.handshake(
             self.allocator,
             self.rt,
             self.host(),
-            conn,
+            owned_conn,
             self.config.node_key.public_key,
             self.listenPort(),
         );
-        // Sync and gossip are event-driven; only the handshake is time-bounded.
-        rlpx.setTimeouts(peer.conn.stream, 0) catch |err| {
-            log.debug(.p2p, "peer_timeout_reset_failed error={s}", .{@errorName(err)});
+        conn_transferred = true;
+        var registered = false;
+        errdefer if (!registered) peer.destroy();
+
+        // Keep reads event-driven, but retain a bounded send timeout so a
+        // stalled peer can never block gossip or shutdown indefinitely.
+        rlpx.setRecvTimeout(peer.conn.stream, 0) catch |err| {
+            log.debug(.p2p, "peer_recv_timeout_reset_failed error={s}", .{@errorName(err)});
         };
+        rlpx.setSendTimeout(peer.conn.stream, 5000) catch |err| {
+            log.debug(.p2p, "peer_send_timeout_failed error={s}", .{@errorName(err)});
+        };
+
         self.peers_mutex.lock();
         defer self.peers_mutex.unlock();
         if (self.peers.items.len >= self.config.max_peers) {
-            peer.destroy();
             return error.TooManyPeers;
         }
-        self.peers.append(self.allocator, peer) catch |err| {
+        for (self.peers.items) |existing| {
+            if (existing.isAlive() and std.mem.eql(u8, &existing.conn.remote_public_key, &peer.conn.remote_public_key)) {
+                return error.AlreadyConnected;
+            }
+        }
+        try self.peers.append(self.allocator, peer);
+        registered = true;
+        peer.start() catch |err| {
+            _ = self.peers.pop();
             peer.destroy();
             return err;
         };
-        try peer.start();
         self.rt.p2p_peer_count.store(@intCast(self.peers.items.len), .seq_cst);
         log.info(.p2p, "peer_connected peers={}", .{self.peers.items.len});
     }
@@ -197,18 +232,21 @@ pub const Service = struct {
                 connection.stream.close();
                 return;
             }
+            if (self.peerCount() >= self.config.max_peers) {
+                connection.stream.close();
+                continue;
+            }
             rlpx.setTimeouts(connection.stream, 5000) catch |err| {
                 log.debug(.p2p, "accept_timeout_failed error={s}", .{@errorName(err)});
             };
             const random = std.crypto.random;
-            var conn = rlpx.Conn.accept(self.allocator, random, connection.stream, self.localKey()) catch |err| {
+            const conn = rlpx.Conn.accept(self.allocator, random, connection.stream, self.localKey()) catch |err| {
                 log.info(.p2p, "p2p_inbound_handshake_failed error={s}", .{@errorName(err)});
                 connection.stream.close();
                 continue;
             };
             self.adopt(conn) catch |err| {
                 log.info(.p2p, "p2p_inbound_peer_rejected error={s}", .{@errorName(err)});
-                conn.close();
             };
         }
     }
@@ -254,6 +292,8 @@ pub const Service = struct {
             if (!peer.isAlive()) continue;
             snapshot.sendTo(self.allocator, peer) catch |err| {
                 log.debug(.p2p, "peer_announce_failed error={s}", .{@errorName(err)});
+                peer.alive.store(false, .seq_cst);
+                std.posix.shutdown(peer.conn.stream.handle, .both) catch {};
             };
         }
     }

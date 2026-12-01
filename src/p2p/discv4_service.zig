@@ -48,6 +48,25 @@ fn now() u64 {
     return @intCast(@max(std.time.timestamp(), 0));
 }
 
+const PendingPing = struct {
+    active: bool = false,
+    hash: [32]u8 = [_]u8{0} ** 32,
+    target_ip: discv4.Ip = .{ .v4 = .{ 0, 0, 0, 0 } },
+    target_udp_port: u16 = 0,
+    target_tcp_port: u16 = 0,
+    expires_at: u64 = 0,
+};
+
+fn endpointMatchesAddress(ip: discv4.Ip, udp_port: u16, address: std.net.Address) bool {
+    if (address.getPort() != udp_port) return false;
+    return switch (ip) {
+        .v4 => |v4| address.any.family == std.posix.AF.INET and
+            std.mem.eql(u8, &v4, &@as([4]u8, @bitCast(address.in.sa.addr))),
+        .v6 => |v6| address.any.family == std.posix.AF.INET6 and
+            std.mem.eql(u8, &v6, &address.in6.sa.addr),
+    };
+}
+
 pub const Service = struct {
     allocator: std.mem.Allocator,
     socket: std.posix.socket_t,
@@ -55,8 +74,7 @@ pub const Service = struct {
     public_key: [64]u8,
     endpoint: discv4.Endpoint,
     table: table_mod.Table,
-    pending_pings: [pending_capacity][32]u8 = undefined,
-    pending_len: usize = 0,
+    pending_pings: [pending_capacity]PendingPing = [_]PendingPing{.{}} ** pending_capacity,
     pending_next: usize = 0,
 
     /// Binds a UDP socket. Port 0 picks an ephemeral port; `endpoint` reports the bound one.
@@ -99,14 +117,21 @@ pub const Service = struct {
 
     /// Sends a Ping and remembers its hash so the matching Pong proves the endpoint.
     pub fn ping(self: *Service, to: discv4.Endpoint) ![32]u8 {
+        const expires_at = now() + expiration_seconds;
         const hash = try self.send(to, .{ .ping = .{
             .from = self.endpoint,
             .to = to,
-            .expiration = now() + expiration_seconds,
+            .expiration = expires_at,
         } });
-        self.pending_pings[self.pending_next] = hash;
+        self.pending_pings[self.pending_next] = .{
+            .active = true,
+            .hash = hash,
+            .target_ip = to.ip,
+            .target_udp_port = to.udp_port,
+            .target_tcp_port = to.tcp_port,
+            .expires_at = expires_at,
+        };
         self.pending_next = (self.pending_next + 1) % pending_capacity;
-        self.pending_len = @min(self.pending_len + 1, pending_capacity);
         return hash;
     }
 
@@ -158,22 +183,26 @@ pub const Service = struct {
                 return .{ .kind = .ping, .sender = sender };
             },
             .pong => |packet| {
-                if (packet.expiration < now() or !self.takePending(packet.ping_hash)) {
+                const tcp_port = if (packet.expiration >= now())
+                    self.takePending(packet.ping_hash, source)
+                else
+                    null;
+                if (tcp_port == null) {
                     return .{ .kind = .rejected, .sender = sender };
                 }
-                const from = try addressToEndpoint(source, source.getPort());
+                const from = try addressToEndpoint(source, tcp_port.?);
                 _ = try self.table.add(self.allocator, table_mod.Table.newEntry(sender, from, true));
                 return .{ .kind = .pong, .sender = sender };
             },
             .find_node => |packet| {
-                if (packet.expiration < now() or !self.isProven(sender)) {
+                if (packet.expiration < now() or !self.isProvenFrom(sender, source)) {
                     return .{ .kind = .rejected, .sender = sender };
                 }
                 try self.sendNeighbors(try addressToEndpoint(source, 0), packet.target);
                 return .{ .kind = .find_node, .sender = sender };
             },
             .neighbors => |packet| {
-                if (packet.expiration < now() or !self.isProven(sender)) {
+                if (packet.expiration < now() or !self.isProvenFrom(sender, source)) {
                     return .{ .kind = .rejected, .sender = sender };
                 }
                 var added: usize = 0;
@@ -186,18 +215,26 @@ pub const Service = struct {
         }
     }
 
-    fn isProven(self: *Service, id: [64]u8) bool {
+    fn isProvenFrom(self: *Service, id: [64]u8, source: std.net.Address) bool {
         const entry = self.table.find(id) orelse return false;
-        return entry.proven;
+        if (!entry.proven) return false;
+        return endpointMatchesAddress(entry.endpoint.ip, entry.endpoint.udp_port, source);
     }
 
-    fn takePending(self: *Service, hash: [32]u8) bool {
-        for (self.pending_pings[0..self.pending_len]) |*pending| {
-            if (!std.mem.eql(u8, pending, &hash)) continue;
-            @memset(pending, 0);
-            return true;
+    fn takePending(self: *Service, hash: [32]u8, source: std.net.Address) ?u16 {
+        const current = now();
+        for (&self.pending_pings) |*pending| {
+            if (!pending.active) continue;
+            if (pending.expires_at < current) {
+                pending.active = false;
+                continue;
+            }
+            if (!std.mem.eql(u8, &pending.hash, &hash)) continue;
+            if (!endpointMatchesAddress(pending.target_ip, pending.target_udp_port, source)) continue;
+            pending.active = false;
+            return pending.target_tcp_port;
         }
-        return false;
+        return null;
     }
 
     fn sendNeighbors(self: *Service, to: discv4.Endpoint, target: [64]u8) !void {

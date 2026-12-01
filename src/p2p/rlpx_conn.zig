@@ -53,13 +53,24 @@ fn readHandshakeMessage(allocator: std.mem.Allocator, stream: std.net.Stream) ![
 
 /// Sets SO_RCVTIMEO and SO_SNDTIMEO so blocking reads and writes fail instead of hanging.
 pub fn setTimeouts(stream: std.net.Stream, milliseconds: u32) !void {
+    try setRecvTimeout(stream, milliseconds);
+    try setSendTimeout(stream, milliseconds);
+}
+
+pub fn setRecvTimeout(stream: std.net.Stream, milliseconds: u32) !void {
     const timeout: std.posix.timeval = .{
         .sec = @intCast(milliseconds / 1000),
         .usec = @intCast((milliseconds % 1000) * 1000),
     };
-    const bytes = std.mem.asBytes(&timeout);
-    try std.posix.setsockopt(stream.handle, std.posix.SOL.SOCKET, std.posix.SO.RCVTIMEO, bytes);
-    try std.posix.setsockopt(stream.handle, std.posix.SOL.SOCKET, std.posix.SO.SNDTIMEO, bytes);
+    try std.posix.setsockopt(stream.handle, std.posix.SOL.SOCKET, std.posix.SO.RCVTIMEO, std.mem.asBytes(&timeout));
+}
+
+pub fn setSendTimeout(stream: std.net.Stream, milliseconds: u32) !void {
+    const timeout: std.posix.timeval = .{
+        .sec = @intCast(milliseconds / 1000),
+        .usec = @intCast((milliseconds % 1000) * 1000),
+    };
+    try std.posix.setsockopt(stream.handle, std.posix.SOL.SOCKET, std.posix.SO.SNDTIMEO, std.mem.asBytes(&timeout));
 }
 
 pub const Conn = struct {

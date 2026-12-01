@@ -86,8 +86,8 @@ fn decodeBody(src: []const u8, out: []u8) Error!void {
                     lit = readLe(src[s .. s + extra]);
                     s += extra;
                 }
+                if (lit >= src.len - s) return error.Truncated;
                 length = lit + 1;
-                if (src.len - s < length) return error.Truncated;
                 if (out.len - d < length) return error.LengthMismatch;
                 @memcpy(out[d .. d + length], src[s .. s + length]);
                 s += length;

@@ -223,6 +223,15 @@ test "masked fragments handle interleaved ping and close" {
     try std.testing.expectEqualStrings("\x03\xe8", close.close);
 }
 
+test "originAllowed permits both http and https same-origin upgrades" {
+    const http_upgrade: Upgrade = .{ .origin = "http://rpc.example.com:8545" };
+    const https_upgrade: Upgrade = .{ .origin = "HTTPS://rpc.example.com" };
+    const evil_upgrade: Upgrade = .{ .origin = "https://evil.example.com" };
+    try std.testing.expect(http_upgrade.originAllowed("rpc.example.com:8545", null));
+    try std.testing.expect(https_upgrade.originAllowed("rpc.example.com", null));
+    try std.testing.expect(!evil_upgrade.originAllowed("rpc.example.com", null));
+}
+
 test "invalid frame flags, sizes, close payloads and continuations" {
     var control: [125]u8 = undefined;
     var messages: Messages = .{};

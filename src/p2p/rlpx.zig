@@ -16,6 +16,8 @@ pub const Conn = @import("rlpx_conn.zig").Conn;
 pub const LocalKey = @import("rlpx_conn.zig").LocalKey;
 pub const Msg = @import("rlpx_conn.zig").Msg;
 pub const setTimeouts = @import("rlpx_conn.zig").setTimeouts;
+pub const setRecvTimeout = @import("rlpx_conn.zig").setRecvTimeout;
+pub const setSendTimeout = @import("rlpx_conn.zig").setSendTimeout;
 
 /// Plaintext sizes of the pre-EIP-8 handshake messages.
 const legacy_auth_size: usize = 194;

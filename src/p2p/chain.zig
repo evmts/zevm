@@ -67,12 +67,13 @@ pub fn serveHeaders(allocator: std.mem.Allocator, rt: *runtime_mod.NodeRuntime, 
     const scratch = arena.allocator();
     var headers = std.ArrayListUnmanaged([]const u8).empty;
     if (originNumber(rt, req.origin)) |start| {
-        const step = std.math.add(u64, req.skip, 1) catch 1;
+        const step_opt: ?u64 = std.math.add(u64, req.skip, 1) catch null;
         var number = start;
         var served: u64 = 0;
         while (served < @min(req.amount, max_headers_served) and number <= rt.head_block_number) : (served += 1) {
             const block = (try rt.blockchain.getBlockByNumber(number)) orelse break;
             try headers.append(scratch, try primitives.BlockHeader.rlpEncode(&block.header, scratch));
+            const step = step_opt orelse break;
             if (req.reverse) {
                 number = std.math.sub(u64, number, step) catch break;
             } else {
@@ -125,12 +126,22 @@ pub fn serveReceipts(allocator: std.mem.Allocator, rt: *runtime_mod.NodeRuntime,
     return msg.encode(allocator);
 }
 
+const max_pooled_served: usize = 256;
+const max_pooled_response_bytes: usize = 2 * 1024 * 1024;
+
 pub fn servePooled(allocator: std.mem.Allocator, rt: *runtime_mod.NodeRuntime, req: eth68.GetPooledTransactions) ![]u8 {
     var found = std.ArrayListUnmanaged([]const u8).empty;
     defer found.deinit(allocator);
-    for (req.hashes) |hash| {
+    var total_bytes: usize = 0;
+    const cap = @min(req.hashes.len, max_pooled_served);
+    for (req.hashes[0..cap]) |hash| {
         for (rt.pool.items()) |tx| {
-            if (tx.raw.len > 0 and std.mem.eql(u8, &tx.hash, &hash)) try found.append(allocator, tx.raw);
+            if (tx.raw.len > 0 and std.mem.eql(u8, &tx.hash, &hash)) {
+                if (found.items.len > 0 and total_bytes +| tx.raw.len > max_pooled_response_bytes) break;
+                try found.append(allocator, tx.raw);
+                total_bytes +|= tx.raw.len;
+                break;
+            }
         }
     }
     const msg = eth68.PooledTransactions{ .request_id = req.request_id, .items = .{ .items = found.items } };
@@ -150,17 +161,19 @@ pub fn assembleBlock(allocator: std.mem.Allocator, header: []const u8, body: []c
     return out.toOwnedSlice(allocator);
 }
 
-/// Executes and imports one downloaded block, then makes it the canonical
-/// head and persists it. Returns the new head number.
+/// Executes and imports one downloaded block, advancing the canonical head
+/// only when the imported block is strictly higher than the local head.
 pub fn importBlock(allocator: std.mem.Allocator, rt: *runtime_mod.NodeRuntime, block_rlp: []const u8) !u64 {
     var decoded = try chain_import.decodeNextBlock(allocator, block_rlp);
     defer decoded.deinit(allocator);
     const imported = try rt.importEnginePayloadBlock(decoded.block, decoded.owned_body.requests_hash);
     if (imported.status != .valid) return error.InvalidPeerBlock;
-    const head = try rt.setEngineCanonicalHead(decoded.block.hash);
-    if (head.status != .valid) return error.InvalidPeerBlock;
-    try rt.persistToDisk();
-    std.debug.assert(rt.head_block_number == decoded.block.header.number);
+    if (decoded.block.header.number > rt.head_block_number) {
+        const head = try rt.setEngineCanonicalHead(decoded.block.hash);
+        if (head.status != .valid) return error.InvalidPeerBlock;
+        try rt.persistToDisk();
+        std.debug.assert(rt.head_block_number == decoded.block.header.number);
+    }
     return rt.head_block_number;
 }
 

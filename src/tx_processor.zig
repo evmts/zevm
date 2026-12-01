@@ -710,6 +710,7 @@ pub fn processTransactionWithOptions(
         target_code.len == 0 and
         adapter != null and
         adapter.?.balance_changes == null and
+        options.inspector == null and
         findPrecompileOverride(effective_precompile_overrides, tx.to.?) == null and
         options.backend == .guillotine_mini and
         hardfork.isAtLeast(.SPURIOUS_DRAGON) and

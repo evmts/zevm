@@ -238,3 +238,34 @@ test "p2p discv4 findnode from unproven sender is ignored" {
     try std.testing.expectEqual(discv4.EventKind.rejected, (try pollUntil(&b, .rejected)).kind);
     try std.testing.expectEqual(discv4.EventKind.timeout, (try a.poll(50)).kind);
 }
+
+test "p2p discv4 rejects zero ping_hash pong replay after consuming a legitimate pong" {
+    const allocator = std.testing.allocator;
+    var prng = std.Random.DefaultPrng.init(6);
+    const loopback = try std.net.Address.parseIp4("127.0.0.1", 0);
+    var a = try discv4.Service.bind(allocator, try ecies.randomPrivateKey(prng.random()), loopback);
+    defer a.deinit();
+    var b = try discv4.Service.bind(allocator, try ecies.randomPrivateKey(prng.random()), loopback);
+    defer b.deinit();
+    var attacker = try discv4.Service.bind(allocator, try ecies.randomPrivateKey(prng.random()), loopback);
+    defer attacker.deinit();
+
+    // Legitimate ping/pong populates and consumes a pending_pings slot on A.
+    _ = try a.ping(b.endpoint);
+    _ = try pollUntil(&b, .ping);
+    _ = try pollUntil(&a, .pong);
+
+    // Attacker sends a Pong with ping_hash = 0x00..00 attempting to match a cleared slot.
+    const spoofed = try discv4.encodePacket(allocator, attacker.private_key, .{ .pong = .{
+        .to = a.endpoint,
+        .ping_hash = [_]u8{0} ** 32,
+        .expiration = @as(u64, @intCast(@max(std.time.timestamp(), 0))) + 20,
+    } });
+    defer allocator.free(spoofed);
+    const target_addr = std.net.Address.initIp4(.{ 127, 0, 0, 1 }, a.endpoint.udp_port);
+    _ = try std.posix.sendto(attacker.socket, spoofed, 0, &target_addr.any, target_addr.getOsSockLen());
+
+    const event = try pollUntil(&a, .rejected);
+    try std.testing.expectEqualSlices(u8, &attacker.public_key, &event.sender);
+    try std.testing.expect(a.table.find(attacker.public_key) == null);
+}

@@ -141,3 +141,25 @@ test "disk store compaction bounds the WAL and survives reopen" {
     try std.testing.expectEqual(@as(u256, 30), try store.state.getStorage(alice, 3));
     try std.testing.expectEqual(@as(u64, 5), store.snapshot_seq);
 }
+
+test "disk store refuses to boot when state.wal is missing a committed batch below meta.seq" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmpPath(allocator, &tmp);
+    defer allocator.free(path);
+    var seq1_state_size: u64 = 0;
+    {
+        var store = try disk_store.DiskStore.open(allocator, path);
+        defer store.deinit();
+        try commitBlock(&store, 1, 100);
+        seq1_state_size = (try tmp.dir.statFile(disk_store.state_wal_name)).size;
+        try commitBlock(&store, 2, 200);
+    }
+    // Truncate state.wal back to seq 1 while meta.json still commits seq 2.
+    const file = try tmp.dir.openFile(disk_store.state_wal_name, .{ .mode = .read_write });
+    defer file.close();
+    try file.setEndPos(seq1_state_size);
+
+    try std.testing.expectError(error.CorruptDataDir, disk_store.DiskStore.open(allocator, path));
+}

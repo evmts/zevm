@@ -57,9 +57,17 @@ pub fn detach(rt: *runtime_mod.NodeRuntime) void {
 
 pub fn sync(rt: *runtime_mod.NodeRuntime, store: *database.DiskStore) !void {
     if (comptime builtin.target.cpu.arch == .wasm32) return;
+    if (store.failed) return error.DiskStoreFailed;
+    var staged = false;
+    errdefer if (staged) {
+        store.failed = true;
+    };
     try syncChain(rt, store);
+    staged = store.hasPendingChanges();
     try syncState(rt, store);
+    staged = staged or store.hasPendingChanges();
     try store.commit(try currentMeta(rt));
+    staged = false;
     if ((try store.state_wal.getEndPos()) + (try store.chain_wal.getEndPos()) > compact_threshold_bytes) {
         try store.compact();
     }
@@ -209,18 +217,28 @@ fn hydrate(rt: *runtime_mod.NodeRuntime, store: *database.DiskStore) !void {
     if (!std.mem.eql(u8, &head_hash, &meta.head_hash)) return error.CorruptDataDir;
 }
 
+const empty_code_hash: [32]u8 = .{
+    0xc5, 0xd2, 0x46, 0x01, 0x86, 0xf7, 0x23, 0x3c,
+    0x92, 0x7e, 0x7d, 0xb2, 0xdc, 0xc7, 0x03, 0xc0,
+    0xe5, 0x00, 0xb6, 0x53, 0xca, 0x82, 0x27, 0x3b,
+    0x7b, 0xfa, 0xd8, 0x04, 0x5d, 0x85, 0xa4, 0x70,
+};
+
 fn hydrateState(rt: *runtime_mod.NodeRuntime, store: *database.DiskStore) !void {
     const js = &rt.state.journaled_state;
     js.clearCaches();
     rt.storage_trie_cache.invalidateAll();
     var acct_it = store.state.accounts.iterator();
     while (acct_it.next()) |entry| {
-        const code = store.state.codeByHash(entry.value_ptr.code_hash);
+        const code_hash = entry.value_ptr.code_hash;
+        const code = store.state.codeByHash(code_hash);
+        const expects_code = !std.mem.allEqual(u8, &code_hash, 0) and !std.mem.eql(u8, &code_hash, &empty_code_hash);
+        if (expects_code and code.len == 0) return error.CorruptDataDir;
         if (code.len > 0) try js.contract_cache.put(entry.key_ptr.*, code);
         try js.account_cache.put(entry.key_ptr.*, .{
             .nonce = entry.value_ptr.nonce,
             .balance = entry.value_ptr.balance,
-            .code_hash = entry.value_ptr.code_hash,
+            .code_hash = code_hash,
             .storage_root = entry.value_ptr.storage_root,
         });
     }
@@ -246,6 +264,7 @@ fn hydrateBlock(rt: *runtime_mod.NodeRuntime, stored: *const database.disk_store
     var reader = database.disk_codec.Reader.init(stored.receipts);
     const receipts = try database.disk_codec.decodeReceipts(allocator, &reader);
     defer database.disk_codec.freeReceipts(allocator, receipts);
+    if (!reader.done()) return error.CorruptDataDir;
     try rt.receipt_index.putBlockReceipts(allocator, stored.hash, receipts);
     errdefer rt.receipt_index.removeBlockReceipts(allocator, stored.hash);
     try rt.log_index.appendBlockLogs(allocator, stored.number, stored.hash, receipts);

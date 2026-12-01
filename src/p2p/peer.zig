@@ -69,6 +69,7 @@ pub const Peer = struct {
             .node_id = local_public_key,
         });
         defer remote_hello.deinit(allocator);
+        if (!std.mem.eql(u8, &remote_hello.hello.node_id, &conn.remote_public_key)) return error.NodeIdMismatch;
         if (!hasEth68(remote_hello.hello.capabilities)) return error.NoMatchingProtocol;
 
         const local = blk: {
@@ -246,6 +247,7 @@ pub const Peer = struct {
         if (self.range_request == null or headers.request_id != self.range_request.?) return;
         self.range_request = null;
         if (headers.items.items.len == 0) return;
+        if (headers.items.items.len > max_headers_per_request) return error.TooManyHeaders;
         const hashes = try self.allocator.alloc([32]u8, headers.items.items.len);
         defer self.allocator.free(hashes);
         for (headers.items.items, hashes) |raw, *hash| hash.* = chain.hashOfHeader(raw);
@@ -300,11 +302,18 @@ pub const Peer = struct {
 
     // ---- transactions ----
 
+    const max_known_txs: usize = 10_000;
+    const max_pooled_hashes_per_message: usize = 4096;
+    const max_get_pooled_txs: usize = 256;
+
     fn rememberTx(self: *Peer, raw: []const u8) void {
         var hash: [32]u8 = undefined;
         std.crypto.hash.sha3.Keccak256.hash(raw, &hash, .{});
         self.write_mutex.lock();
         defer self.write_mutex.unlock();
+        if (self.known_txs.count() >= max_known_txs) {
+            self.known_txs.clearRetainingCapacity();
+        }
         self.known_txs.put(self.allocator, hash, {}) catch |err| {
             log.debug(.p2p, "peer_known_tx_insert_failed error={s}", .{@errorName(err)});
         };
@@ -337,7 +346,9 @@ pub const Peer = struct {
         {
             self.rt.runtime_mutex.lock();
             defer self.rt.runtime_mutex.unlock();
-            for (msg.hashes) |hash| {
+            const cap = @min(msg.hashes.len, max_pooled_hashes_per_message);
+            for (msg.hashes[0..cap]) |hash| {
+                if (wanted.items.len >= max_get_pooled_txs) break;
                 if (!poolHas(self.rt, hash)) try wanted.append(self.allocator, hash);
             }
         }
