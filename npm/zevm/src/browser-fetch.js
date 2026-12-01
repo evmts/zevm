@@ -63,7 +63,16 @@ async function fetchResponse(fetcher, request, signal, beaconQuery, progress) {
   }
   const body = await readBody(response, request.max_response_bytes, signal, progress);
   const responseHeaders = [];
-  response.headers?.forEach((value, name) => responseHeaders.push({ name, value }));
+  if (request.method === "GET") {
+    let headerBytes = 0;
+    response.headers?.forEach((value, name) => {
+      const lower = name.toLowerCase();
+      if (lower !== "eth-consensus-version" && lower !== "consensus_version") return;
+      headerBytes += lower.length + value.length + 16;
+      if (headerBytes > 64 * 1024) throw tooLarge;
+      responseHeaders.push({ name: lower, value });
+    });
+  }
   return { status: response.status, headers: responseHeaders, body };
 }
 

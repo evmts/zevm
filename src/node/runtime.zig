@@ -371,9 +371,22 @@ pub const LightModeState = struct {
     pub fn recordCurrentHeads(self: *LightModeState, allocator: std.mem.Allocator) !void {
         self.refreshSafeHeadFromSlots();
         const current_head_number = self.optimisticHead().block_number;
-        try self.recordRetainedHead(allocator, self.finalizedHead(), current_head_number);
-        try self.recordRetainedHead(allocator, self.safe_head, current_head_number);
-        try self.recordRetainedHead(allocator, self.optimisticHead(), current_head_number);
+        const finalized = self.finalizedHead();
+        // Drop any previously retained unfinalized entries so optimistic Beacon
+        // reorgs cannot leave orphaned fork blocks cached across future reads.
+        var index: usize = 0;
+        while (index < self.retained_heads.items.len) {
+            const block_number = self.retained_heads.items[index].block_number;
+            if (block_number != 0 and block_number > finalized.block_number) {
+                _ = self.retained_heads.orderedRemove(index);
+                continue;
+            }
+            index += 1;
+        }
+        try self.recordRetainedHead(allocator, finalized, current_head_number);
+        if (self.safe_head.block_number <= finalized.block_number) {
+            try self.recordRetainedHead(allocator, self.safe_head, current_head_number);
+        }
     }
 
     pub fn recordRetainedHead(self: *LightModeState, allocator: std.mem.Allocator, head: LightReadHead, current_head_number: u64) !void {
@@ -1626,7 +1639,7 @@ pub const NodeRuntime = struct {
         // skip committing the result so deinit can join promptly.
         if (self.light_sync_stop_requested.load(.seq_cst)) return error.Canceled;
 
-        const safe_slot = engine.safeSlot();
+        const safe_slot = engine.verifiedFinalizedSlot();
         const head_block_number = engine.store.optimistic_header.execution.block_number;
 
         self.runtime_mutex.lock();

@@ -152,6 +152,11 @@ pub const SyncCommitteeKeyCache = if (native_crypto.cached_bls_available) struct
         var full_agg: crypto.bls12_381.G1Point = undefined;
         for (committee_pubkeys, 0..) |*pubkey_bytes, i| {
             if (crypto.bls12_381.G1Point.fromCompressed(pubkey_bytes)) |pt| {
+                if (pt.isInfinity()) {
+                    entry.point_valid[i] = false;
+                    all_valid = false;
+                    continue;
+                }
                 entry.points[i] = pt;
                 entry.point_valid[i] = true;
                 if (!has_full_agg) {
@@ -533,6 +538,7 @@ fn verifyCommitteeSignature(
     const signature = crypto.bls12_381.Signature.fromCompressed(&update.sync_committee_signature) catch {
         return ConsensusVerifierError.InvalidSignature;
     };
+    if (signature.isInfinity()) return ConsensusVerifierError.InvalidSignature;
 
     const valid_signature = crypto.bls12_381.verify(
         &signature,

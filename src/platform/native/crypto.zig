@@ -62,6 +62,7 @@ pub const NativeBlsVerifier = struct {
         const signature = crypto.bls12_381.Signature.fromCompressed(signature_bytes) catch {
             return error.InvalidSignature;
         };
+        if (signature.isInfinity()) return error.InvalidSignature;
 
         const valid = crypto.bls12_381.verify(
             &signature,

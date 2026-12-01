@@ -206,7 +206,7 @@ fn dispatchWhileRunning(
 }
 
 fn setOutput(out: *?[*]u8, len: *usize, bytes: []u8) void {
-    out.* = bytes.ptr;
+    out.* = if (bytes.len == 0) null else bytes.ptr;
     len.* = bytes.len;
 }
 

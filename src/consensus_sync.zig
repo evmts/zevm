@@ -508,7 +508,7 @@ pub const ConsensusSyncEngine = struct {
     }
 
     pub fn safeSlot(self: *const ConsensusSyncEngine) u64 {
-        return self.finalizedSlot();
+        return if (self.has_verified_store) self.verifiedFinalizedSlot() else self.finalizedSlot();
     }
 
     pub fn optimisticSlot(self: *const ConsensusSyncEngine) u64 {

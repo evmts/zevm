@@ -51,11 +51,16 @@ pub fn executionFork(
     network: runtime.LightNetwork,
     execution: primitives.LightClientHeader.LightClientHeader.ExecutionPayloadHeaderFields,
 ) primitives.Hardfork {
+    const cfg = network.executionConfig();
     return switch (execution.fork) {
         .bellatrix => .MERGE,
         .capella => .SHANGHAI,
-        .deneb => .CANCUN,
-        .electra => if (execution.timestamp >= network.executionConfig().osaka_timestamp) .OSAKA else .PRAGUE,
+        .deneb, .electra => if (execution.timestamp >= cfg.osaka_timestamp)
+            .OSAKA
+        else if (execution.timestamp >= cfg.prague_timestamp)
+            .PRAGUE
+        else
+            .CANCUN,
     };
 }
 
@@ -88,4 +93,13 @@ test "light query blob pricing changes at the network BPO timestamp" {
     try std.testing.expectEqual(before, blobPrice(.hoodi, e));
     e.fork = .capella;
     try std.testing.expectEqual(@as(u256, 0), blobPrice(.sepolia, e));
+}
+
+test "light query executionFork derives Prague/Osaka from verified timestamp even if wire tag says deneb" {
+    var e = std.mem.zeroes(primitives.LightClientHeader.LightClientHeader.ExecutionPayloadHeaderFields);
+    e.fork = .deneb;
+    e.timestamp = runtime.LightNetwork.mainnet.executionConfig().prague_timestamp;
+    try std.testing.expectEqual(primitives.Hardfork.PRAGUE, executionFork(.mainnet, e));
+    e.timestamp = runtime.LightNetwork.mainnet.executionConfig().osaka_timestamp;
+    try std.testing.expectEqual(primitives.Hardfork.OSAKA, executionFork(.mainnet, e));
 }

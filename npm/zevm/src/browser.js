@@ -100,8 +100,9 @@ function reactorMemory(api) {
     const view = memory();
     const ptr = view.getUint32(scratchPtr, true);
     const length = view.getUint32(scratchPtr + 4, true);
-    if (!ptr) return { status, value: null };
+    if (!ptr) return { status, value: length === 0 ? null : "" };
     try {
+      if (length === 0) return { status, value: "" };
       return { status, value: decoder.decode(new Uint8Array(api.memory.buffer, ptr, length)) };
     } finally {
       api.zevm_node_free_response(ptr, length);
