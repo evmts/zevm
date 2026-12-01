@@ -7,7 +7,13 @@ const suite = benchSuite({
     "src/database/accounts.zig",
     "src/database/contracts.zig",
     "src/database/database.zig",
+    "src/database/disk_codec.zig",
+    "src/database/disk_meta.zig",
+    "src/database/disk_state_store.zig",
+    "src/database/disk_store.zig",
     "src/database/root.zig",
+    "src/database/state_store.zig",
+    "src/database/wal.zig",
   ],
 })
 

@@ -5,9 +5,16 @@ const suite = benchSuite({
   summary: "Beacon API JSON parsing, consensus header hashing/signing roots, participating keys, and checkpoint I/O",
   srcs: [
     "src/beacon_api.zig",
+    "src/blob_kzg.zig",
     "src/checkpoint.zig",
     "src/consensus_verifier.zig",
     "src/log.zig",
+    "src/platform/crypto.zig",
+    "src/platform/http.zig",
+    "src/platform/native/crypto.zig",
+    "src/platform/native/http.zig",
+    "src/secp256k1_c.zig",
+    "src/transaction_encoding.zig",
   ],
 })
 

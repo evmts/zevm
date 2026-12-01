@@ -79,7 +79,7 @@ pub fn main() !void {
                 sidecar.blob[fe * 32 + b] = @truncate((fe * 31 + b * 17 + 5) & 0xff);
             }
         }
-        const settings: *const ckzg.KZGSettings = @ptrCast(&verifier.settings.?);
+        const settings: *const ckzg.KZGSettings = @ptrCast(&verifier.settings);
         if (ckzg.blob_to_kzg_commitment(@ptrCast(&sidecar.commitment), @ptrCast(&sidecar.blob), settings) != ckzg.C_KZG_OK) {
             return error.KzgSetupCommitmentFailed;
         }
