@@ -11,7 +11,7 @@ archive=$stage/fixtures_stable.tar.gz
 curl -fLsS --retry 3 https://github.com/ethereum/execution-spec-tests/releases/download/v5.4.0/fixtures_stable.tar.gz -o "$archive"
 echo "92cf1b47ad12fb27163261fc3c1cea5df72439cab507983d06b56c94f8741909  $archive" | shasum -a 256 -c -
 manifest=tools/early_state_files.txt
-grep '^fixtures/' "$manifest" | tar -xzf "$archive" -C "$stage" -T -
+grep '^fixtures/' "$manifest" | tar -xzf "$archive" -C "$stage" -T /dev/stdin
 
 # The legacytests revision pinned by lib/ethereum-tests supplies the original
 # Constantinople rules, which EEST v5.4.0 omits.

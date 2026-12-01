@@ -2018,6 +2018,67 @@ test "EIP-4844 derives blob_gas_used from hashes when omitted and enforces Osaka
     );
 }
 
+test "EIP-4844 rejects a blob transaction that exceeds the remaining block blob gas" {
+    const call = makeLegacyTx(.{ .to = r1_recipient, .value = 0, .data = &.{}, .gas_limit = 21_000, .gas_price = 1, .nonce = 0 });
+    const h1 = [_]u8{0x01} ++ [_]u8{0x11} ** 31;
+    const seven_hashes = [_][32]u8{ h1, h1, h1, h1, h1, h1, h1 };
+    const cancun_max_blob_gas = 6 * blob_fee.GAS_PER_BLOB;
+    const prague_max_blob_gas = 9 * blob_fee.GAS_PER_BLOB;
+
+    var options = tx_processor.ProcessTransactionOptions{
+        .receipt_type = .eip4844,
+        .max_fee_per_gas = 1,
+        .max_priority_fee_per_gas = 1,
+        .blob_gas_price = 1,
+        .max_fee_per_blob_gas = 1,
+        .blob_versioned_hashes = &seven_hashes,
+        .hardfork_override = .CANCUN,
+        .remaining_block_blob_gas = cancun_max_blob_gas,
+    };
+    // Seven blobs do not fit Cancun's six-blob block: rejected before any state change.
+    try expectRejectedWithoutStateChange(tx_processor.TxError.TooManyBlobs, call, defaultBlockContext(), options);
+
+    // An explicit `blob_gas_used` is held to the same budget as the hash count.
+    options.blob_versioned_hashes = seven_hashes[0..1];
+    options.blob_gas_used = cancun_max_blob_gas + 1;
+    try expectRejectedWithoutStateChange(tx_processor.TxError.TooManyBlobs, call, defaultBlockContext(), options);
+
+    // The same seven blobs fit Prague's nine-blob block.
+    options.blob_versioned_hashes = &seven_hashes;
+    options.blob_gas_used = null;
+    options.hardfork_override = .PRAGUE;
+    options.remaining_block_blob_gas = prague_max_blob_gas;
+    var sm = try state_manager.StateManager.init(std.testing.allocator, null);
+    defer sm.deinit();
+    var adapter = host_adapter.HostAdapter{ .state = &sm };
+    try sm.setBalance(r1_sender, r1_sender_balance);
+    var receipt = try tx_processor.processTransactionWithOptions(
+        std.testing.allocator,
+        &sm,
+        adapter.hostInterface(),
+        r1_sender,
+        call,
+        defaultBlockContext(),
+        options,
+    );
+    defer receipt.deinit(std.testing.allocator);
+    try std.testing.expect(receipt.status.?.success);
+    try std.testing.expectEqual(@as(?u256, 7 * @as(u256, blob_fee.GAS_PER_BLOB)), receipt.blob_gas_used);
+
+    // Blob gas already used by earlier transactions shrinks the budget.
+    options.remaining_block_blob_gas = 6 * blob_fee.GAS_PER_BLOB;
+    try std.testing.expectError(tx_processor.TxError.TooManyBlobs, tx_processor.processTransactionWithOptions(
+        std.testing.allocator,
+        &sm,
+        adapter.hostInterface(),
+        r1_sender,
+        makeLegacyTx(.{ .to = r1_recipient, .value = 0, .data = &.{}, .gas_limit = 21_000, .gas_price = 1, .nonce = 1 }),
+        defaultBlockContext(),
+        options,
+    ));
+    try std.testing.expectEqual(@as(u64, 1), try sm.getNonce(r1_sender));
+}
+
 test "validateEnvelope enforces EIP-4844 and EIP-7702 structural checks and blob fee overflow" {
     const good_hash = primitives.Blob.VersionedHash{ .bytes = [_]u8{0x01} ++ [_]u8{0xaa} ** 31 };
     const bad_hash = primitives.Blob.VersionedHash{ .bytes = [_]u8{0x02} ++ [_]u8{0xaa} ** 31 };
