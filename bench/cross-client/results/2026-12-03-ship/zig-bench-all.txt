@@ -1,29 +1,191 @@
 
+=== Benchmark Suite: database (ReleaseFast, zig 0.15.2) ===
+Benchmark                                             p50         mean          p95        ops/s      iters
+------------------------------------------------------------------------------------------------------------
+database/state_get_balance_hot                     7.7 ns       7.6 ns       7.7 ns    130.66M/s    6553600
+database/state_set_balance                        20.6 ns      20.6 ns      21.0 ns     48.63M/s    3276800
+database/state_get_storage_hot                    11.1 ns      11.1 ns      11.3 ns     90.45M/s    4915200
+database/state_set_storage                        17.0 ns      17.1 ns      17.7 ns     58.66M/s    3276800
+database/checkpoint_revert_shallow               101.0 ns     101.3 ns     104.6 ns      9.90M/s     409600
+database/checkpoint_commit_8_levels              184.0 ns     184.5 ns     190.8 ns      5.44M/s     307200
+database/contracts_get_2kb                         1.4 ns       1.4 ns       1.4 ns    715.55M/s   50000000  (1397564.5 MiB/s)
+database/contracts_put_2kb                        54.8 ns      54.7 ns      56.2 ns     18.24M/s     819200  (35629.8 MiB/s)
+database/sync_account_to_trie_eoa                395.4 ns     396.3 ns     407.5 ns      2.53M/s     102400
+database/sync_account_to_trie_32slots            619.0 ns     621.2 ns     636.9 ns      1.62M/s      70400
+database/sync_cached_accounts_64                150.48 us    152.04 us    160.95 us      6.65K/s        550
+
+=== Benchmark Suite: host-adapter (ReleaseFast, zig 0.15.2) ===
+Benchmark                                             p50         mean          p95        ops/s      iters
+------------------------------------------------------------------------------------------------------------
+host_adapter/get_balance_direct                    5.2 ns       5.2 ns       5.3 ns    192.15M/s    8192000
+host_adapter/get_balance_vtable                   13.1 ns      13.1 ns      13.3 ns     76.41M/s    4915200
+host_adapter/get_code_vtable                       7.6 ns       7.6 ns       7.8 ns    132.29M/s    6553600
+host_adapter/get_storage_vtable                   17.2 ns      17.2 ns      17.7 ns     58.01M/s    3072000
+host_adapter/set_storage_vtable                   16.7 ns      16.7 ns      17.0 ns     59.99M/s    3072000
+host_adapter/set_balance_vtable                   22.8 ns      22.8 ns      23.2 ns     43.90M/s    3276800
+host_adapter/account_exists_vtable                10.8 ns      10.8 ns      11.2 ns     92.36M/s    4915200
+
+=== Benchmark Suite: tx-encoding (ReleaseFast, zig 0.15.2) ===
+Benchmark                                             p50         mean          p95        ops/s      iters
+------------------------------------------------------------------------------------------------------------
+tx_encoding/encode_legacy                         41.3 ns      41.6 ns      43.9 ns     24.21M/s    1024000  (4109.9 MiB/s)
+tx_encoding/decode_legacy                         44.1 ns      43.9 ns      45.0 ns     22.68M/s    1024000  (3850.1 MiB/s)
+tx_encoding/decode_eip1559                        71.4 ns      71.8 ns      72.9 ns     14.01M/s     512000  (2498.4 MiB/s)
+tx_encoding/tx_hash                              265.9 ns     266.2 ns     271.8 ns      3.76M/s     204800  (670.6 MiB/s)
+tx_encoding/recover_legacy_sender                21.97 us     22.00 us     22.47 us     45.51K/s       2000
+tx_encoding/recover_eip1559_sender               21.92 us     21.89 us     22.44 us     45.61K/s       2000
+tx_encoding/recover_pubkey_zig                   30.42 us     30.41 us     31.24 us     32.87K/s       1600
+tx_encoding/recover_pubkey_libsecp256k1          21.42 us     21.54 us     22.28 us     46.68K/s       2000
+tx_encoding/sign_legacy                         136.98 us    137.42 us    141.37 us      7.30K/s        300
+
+=== Benchmark Suite: blob-kzg (ReleaseFast, zig 0.15.2) ===
+Benchmark                                             p50         mean          p95        ops/s      iters
+------------------------------------------------------------------------------------------------------------
+blob_fee/fake_exponential                        318.7 ns     318.9 ns     326.2 ns      3.14M/s     179200
+blob_fee/calc_blob_base_fee                      210.8 ns     209.9 ns     216.4 ns      4.74M/s     204800
+blob_fee/resolve_blob_params_mainnet               2.2 ns       2.2 ns       2.3 ns    450.72M/s   21299200
+hardfork_schedule/resolve_mainnet                  0.6 ns       0.6 ns       0.6 ns   1802.82M/s   50000000
+blob_kzg/verify_v0_blob_proof                    1.417 ms     1.413 ms     1.434 ms      705.5/s         50  (88.2 MiB/s)
+blob_kzg/verify_v1_cell_proof_batch             15.011 ms    15.021 ms    15.344 ms       66.6/s         25  (8.3 MiB/s)
+
+=== Benchmark Suite: tx-processor (ReleaseFast, zig 0.15.2) ===
+Benchmark                                             p50         mean          p95        ops/s      iters
+------------------------------------------------------------------------------------------------------------
+tx_processor/intrinsic_gas_1kb                    35.3 ns      35.6 ns      36.8 ns     28.35M/s    1228800  (27687.6 MiB/s)
+tx_processor/compute_logs_bloom_8                 3.31 us      3.30 us      3.36 us    302.09K/s      12800
+tx_processor/eth_transfer                        848.1 ns     849.0 ns     869.2 ns      1.18M/s      51200  (24761.71 Mgas/s)
+tx_processor/contract_storage_log_call           617.0 ns     622.7 ns     649.4 ns      1.62M/s      70400
+tx_processor/evm_keccak_loop_128                 640.8 ns     643.5 ns     654.0 ns      1.56M/s      64000
+tx_processor/contract_create                      1.61 us      1.62 us      1.64 us    619.21K/s      25600
+tx_processor/precompile_sha256_1kb                2.26 us      2.29 us      2.35 us    441.59K/s      19200  (431.2 MiB/s)
+tx_processor/nested_staticcall_ecrecover_400     9.428 ms     9.543 ms    10.191 ms      106.1/s         25  (137.21 Mgas/s)
+tx_processor/nested_staticcall_identity_400      35.06 us     35.06 us     36.03 us     28.52K/s       1200
+
+=== Benchmark Suite: evm-exec (ReleaseFast, zig 0.15.2) ===
+Benchmark                                             p50         mean          p95        ops/s      iters
+------------------------------------------------------------------------------------------------------------
+evm/fib_200_loop                                  7.37 us      7.45 us      8.16 us    135.61K/s       6400  (1498.03 Mgas/s)
+evm/arith_div_mulmod_128                         13.79 us     13.79 us     14.65 us     72.49K/s       4000  (847.80 Mgas/s)
+evm/mem_mcopy_keccak_64                          25.10 us     25.43 us     26.79 us     39.84K/s       2000  (394.87 Mgas/s)
+evm/nested_staticcall_depth_16                   10.43 us     10.61 us     11.88 us     95.84K/s       5200  (252.55 Mgas/s)
+evm/erc20_transfer_direct                         7.21 us      7.28 us      7.92 us    138.61K/s       6000  (1656.45 Mgas/s)
+evm/fib_200_reused                                1.60 us      1.59 us      1.65 us    626.06K/s      51200  (6916.09 Mgas/s)
+evm/fib_1000_reused                               6.97 us      6.95 us      7.25 us    143.56K/s       6000  (7902.66 Mgas/s)
+evm/arith_div_mulmod_128_reused                   7.67 us      7.67 us      7.84 us    130.44K/s       5600  (1525.47 Mgas/s)
+evm/mem_mcopy_keccak_64_reused                   18.95 us     19.17 us     19.67 us     52.78K/s       2400  (523.14 Mgas/s)
+evm/nested_staticcall_depth_16_reused             3.92 us      3.95 us      4.08 us    255.14K/s      12800  (672.29 Mgas/s)
+evm/erc20_transfer_reused                         1.03 us      1.04 us      1.08 us    969.29K/s      38400  (11583.00 Mgas/s)
+precompile/ecrecover_0x01                        22.82 us     22.94 us     23.60 us     43.82K/s       2000  (131.47 Mgas/s)
+precompile/sha256_4kb_0x02                        2.02 us      2.03 us      2.07 us    494.24K/s      38400  (1930.6 MiB/s)
+precompile/modexp_256bit_0x05                     6.44 us      6.41 us      6.60 us    155.29K/s      12000  (210.26 Mgas/s)
+precompile/bn254_add_0x06                         1.10 us      1.10 us      1.12 us    909.93K/s      38400  (136.49 Mgas/s)
+precompile/bn254_mul_0x07                        26.82 us     26.88 us     27.55 us     37.29K/s       1600  (223.75 Mgas/s)
+precompile/blake2f_12rounds_0x09                 413.1 ns     413.7 ns     423.9 ns      2.42M/s     192000
+crypto/keccak256_std_32b                         153.8 ns     154.3 ns     160.2 ns      6.50M/s     307200  (198.4 MiB/s)
+crypto/keccak256_std_4kb                          4.75 us      4.80 us      5.08 us    210.72K/s      12800  (823.1 MiB/s)
+crypto/keccak256_asm_32b                         140.0 ns     140.3 ns     146.4 ns      7.14M/s     307200  (218.0 MiB/s)
+crypto/keccak256_asm_4kb                          4.28 us      4.28 us      4.31 us    233.90K/s      12800  (913.7 MiB/s)
+state_scale/checkpoint_revert_500_accts           69.7 ns      69.3 ns      71.0 ns     14.35M/s     614400
+state_scale/build_100tx_500_accts               395.67 us    402.40 us    437.26 us      2.53K/s        100  (5307.50 Mgas/s)
+
+=== Benchmark Suite: txpool (ReleaseFast, zig 0.15.2) ===
+Benchmark                                             p50         mean          p95        ops/s      iters
+------------------------------------------------------------------------------------------------------------
+txpool/insert_250_multi_sender                   55.72 us     55.50 us     63.02 us     17.95K/s        800
+txpool/pending_count_200                          1.17 us      1.17 us      1.19 us    855.95K/s      38400
+txpool/get_ready_200                             17.19 us     17.32 us     18.40 us     58.18K/s       4800
+txpool/pending_nonce_200                          86.9 ns      87.2 ns      87.8 ns     11.50M/s     499200
+txpool/get_ready_max_single_sender                8.64 us      8.69 us      9.26 us    115.71K/s      11200
+txpool/remove_mined_50_of_250                     9.31 us      9.41 us     10.05 us    107.47K/s       4800
+txpool/replace_under_250_pool                    331.2 ns     336.7 ns     354.1 ns      3.02M/s     204800
+
+=== Benchmark Suite: block-builder (ReleaseFast, zig 0.15.2) ===
+Benchmark                                             p50         mean          p95        ops/s      iters
+------------------------------------------------------------------------------------------------------------
+block_builder/build_empty_block                  154.4 ns     151.6 ns     168.0 ns      6.48M/s     313600
+block_builder/build_10_tx_block                  22.57 us     22.46 us     22.89 us     44.30K/s       2000  (9302.97 Mgas/s)
+block_builder/build_50_tx_block                 109.21 us    110.37 us    114.22 us      9.16K/s        375  (9614.89 Mgas/s)
+block_builder/compute_txs_root_50                11.85 us     11.91 us     12.23 us     84.37K/s       3600
+block_builder/compute_receipts_root_50           32.32 us     32.34 us     32.88 us     30.94K/s       1600
+block_builder/aggregate_logs_bloom_50             90.9 ns      90.4 ns      92.4 ns     11.00M/s     512000
+block_builder/compute_state_root_64              23.48 us     23.69 us     24.32 us     42.59K/s       2000
+block_builder/state_root_cold_trie_20k_accounts    11.653 ms    11.655 ms    12.587 ms       85.8/s         25
+block_builder/state_root_warm_trie_20k_accounts_1k_changed     1.677 ms     1.707 ms     1.953 ms      596.4/s         25
+block_builder/storage_root_20k_slots_batch       9.507 ms     9.491 ms     9.717 ms      105.2/s         25
+block_builder/storage_root_20k_slots_cold_trie_cache     9.847 ms     9.932 ms    10.587 ms      101.6/s         25
+
+=== Benchmark Suite: indexes (ReleaseFast, zig 0.15.2) ===
+Benchmark                                             p50         mean          p95        ops/s      iters
+------------------------------------------------------------------------------------------------------------
+receipt_index/get_by_tx_hash_2k                  716.7 ns     717.9 ns     747.2 ns      1.40M/s      64000
+receipt_index/get_by_block_hash_200               78.6 ns      78.8 ns      80.7 ns     12.73M/s     512000
+log_index/query_by_block_hash_2k_logs             93.7 ns      94.3 ns      97.3 ns     10.67M/s     409600
+log_index/query_addr_topic_200_blocks             3.86 us      3.87 us      4.04 us    259.34K/s      12800
+log_index/query_sparse_range_100k_blocks          3.65 us      3.69 us      3.93 us    273.72K/s      12000
+log_index/query_no_match_addr_200_blocks         216.5 ns     215.1 ns     218.9 ns      4.62M/s     204800
+
+=== Benchmark Suite: mpt-proof (ReleaseFast, zig 0.15.2) ===
+Benchmark                                             p50         mean          p95        ops/s      iters
+------------------------------------------------------------------------------------------------------------
+mpt_proof/secure_proof_64_keys                   20.64 us     20.81 us     21.56 us     48.44K/s       2000
+mpt_proof/secure_proof_512_keys                 163.52 us    164.48 us    172.24 us      6.12K/s        250
+mpt_proof/secure_trie_root_256_keys              82.40 us     82.90 us     85.25 us     12.14K/s        800
+
+=== Benchmark Suite: consensus-light (ReleaseFast, zig 0.15.2) ===
+Benchmark                                             p50         mean          p95        ops/s      iters
+------------------------------------------------------------------------------------------------------------
+beacon_api/hex_to_bytes_32                        27.0 ns      27.1 ns      27.6 ns     37.01M/s    2867200  (1129.6 MiB/s)
+beacon_api/parse_finality_update_json            12.99 us     13.10 us     13.68 us     76.99K/s       3200  (361.2 MiB/s)
+consensus_verifier/beacon_header_root            300.2 ns     301.8 ns     312.2 ns      3.33M/s     204800
+consensus_verifier/compute_committee_sign_root     352.8 ns     355.1 ns     367.2 ns      2.83M/s     204800
+consensus_verifier/get_participating_keys_512      1.33 us      1.33 us      1.37 us    751.32K/s      32000
+checkpoint/save_and_load_roundtrip              167.70 us    169.49 us    180.95 us      5.96K/s        400
+
+=== Benchmark Suite: chain-genesis (ReleaseFast, zig 0.15.2) ===
+Benchmark                                             p50         mean          p95        ops/s      iters
+------------------------------------------------------------------------------------------------------------
+genesis/create_devnet_block                       6.68 us      6.72 us      6.83 us    149.77K/s       6000
+genesis/init_genesis_state                       29.61 us     29.78 us     32.62 us     33.77K/s       1600
+genesis/state_root_100_premine                   32.92 us     32.99 us     33.61 us     30.38K/s       1600
+chain_import/decode_single_block_rlp             692.4 ns     694.8 ns     710.6 ns      1.44M/s      64000  (721.8 MiB/s)
+chain_import/import_20_blocks_rlp                16.29 us     16.35 us     16.57 us     61.37K/s       2800  (613.4 MiB/s)
+
+=== Benchmark Suite: mining-node (ReleaseFast, zig 0.15.2) ===
+Benchmark                                             p50         mean          p95        ops/s      iters
+------------------------------------------------------------------------------------------------------------
+node_runtime/init_devnet                         17.50 us     17.56 us     17.82 us     57.15K/s       2400
+node_runtime/get_balance                           5.4 ns       5.4 ns       5.5 ns    186.18M/s   14336000
+node_runtime/snapshot_and_revert                 359.0 ns     359.4 ns     365.3 ns      2.79M/s     204800
+node_runtime/mine_1_empty_block                   3.84 us      3.86 us      4.06 us    260.71K/s      12800
+node_runtime/mine_block_10_txs_with_revert       23.34 us     23.78 us     25.77 us     42.85K/s       1600  (8997.49 Mgas/s)
+
 === Benchmark Suite: rpc (ReleaseFast, zig 0.15.2) ===
 Benchmark                                             p50         mean          p95        ops/s      iters
 ------------------------------------------------------------------------------------------------------------
-rpc/parse_quantity_u64                            10.0 ns      10.1 ns      10.3 ns    100.14M/s    4915200
-rpc/parse_address                                 12.7 ns      12.7 ns      12.9 ns     78.58M/s    3276800
-rpc/parse_hash32                                  19.6 ns      19.7 ns      20.0 ns     50.96M/s    3276800
-rpc/http_eth_chainId                             853.6 ns     859.0 ns     894.4 ns      1.17M/s      51200
-rpc/http_eth_blockNumber                         894.5 ns     894.6 ns     919.1 ns      1.12M/s      44800
-rpc/http_eth_getBalance                           1.22 us      1.22 us      1.26 us    820.52K/s      64000
-rpc/http_eth_getBlockByNumber                     5.62 us      5.62 us      5.69 us    177.82K/s      12800
-rpc/http_eth_call                                10.51 us     10.66 us     11.73 us     95.12K/s       4800
-rpc/http_eth_estimateGas                        116.36 us    118.97 us    129.41 us      8.59K/s        325
-rpc/http_eth_getLogs                              1.54 us      1.52 us      1.57 us    651.04K/s      25600
-rpc/http_batch_20_eth_getBalance                 23.72 us     23.72 us     24.25 us     42.16K/s       2000  (93.3 MiB/s)
-rpc/dispatch_direct_eth_chainId                   64.9 ns      64.9 ns      66.7 ns     15.42M/s     716800
-1.36 us      1.36 us      1.38 us    737.56K/s      32000  (8813.81 Mgas/s)
-precompile/ecrecover_0x01                        30.85 us     30.84 us     31.44 us     32.42K/s       1600  (97.26 Mgas/s)
-precompile/sha256_4kb_0x02                        2.83 us      2.82 us      2.86 us    353.84K/s      19200  (1382.2 MiB/s)
-precompile/modexp_256bit_0x05                     8.87 us      8.93 us      9.11 us    112.77K/s       4800  (152.69 Mgas/s)
-precompile/bn254_add_0x06                         1.52 us      1.53 us      1.54 us    656.26K/s      51200  (98.44 Mgas/s)
-precompile/bn254_mul_0x07                        36.91 us     37.06 us     38.35 us     27.09K/s       1200  (162.56 Mgas/s)
-precompile/blake2f_12rounds_0x09                 604.2 ns     605.4 ns     615.8 ns      1.66M/s      70400
-crypto/keccak256_std_32b                         215.6 ns     216.0 ns     220.4 ns      4.64M/s     204800  (141.5 MiB/s)
-crypto/keccak256_std_4kb                          6.47 us      6.49 us      6.59 us    154.56K/s       6400  (603.8 MiB/s)
-crypto/keccak256_asm_32b                         184.3 ns     184.5 ns     187.0 ns      5.43M/s     307200  (165.6 MiB/s)
-crypto/keccak256_asm_4kb                          5.76 us      5.77 us      5.84 us    173.56K/s      12800  (678.0 MiB/s)
-state_scale/checkpoint_revert_500_accts           91.2 ns      91.4 ns      92.9 ns     10.97M/s     409600
-state_scale/build_100tx_500_accts               506.28 us    511.20 us    538.91 us      1.98K/s         75  (4147.92 Mgas/s)
+rpc/parse_quantity_u64                             7.2 ns       7.3 ns       7.5 ns    138.44M/s    4915200
+rpc/parse_address                                  9.1 ns       9.1 ns       9.4 ns    109.55M/s    4915200
+rpc/parse_hash32                                  14.1 ns      14.1 ns      14.5 ns     70.96M/s    3276800
+rpc/http_eth_chainId                             678.1 ns     682.9 ns     707.2 ns      1.47M/s      64000
+rpc/http_eth_blockNumber                         706.3 ns     709.3 ns     730.8 ns      1.42M/s      64000
+rpc/http_eth_getBalance                          968.1 ns     968.9 ns     995.0 ns      1.03M/s      44800
+rpc/http_eth_getBlockByNumber                    869.7 ns     871.8 ns     893.6 ns      1.15M/s      51200
+rpc/http_eth_call                                 8.74 us      8.86 us     10.52 us    114.45K/s       5600
+rpc/http_eth_estimateGas                         92.42 us     97.79 us    113.57 us     10.82K/s        800
+rpc/http_eth_getLogs                              1.04 us      1.04 us      1.07 us    965.57K/s      76800
+rpc/http_batch_20_eth_getBalance                 18.56 us     18.50 us     18.90 us     53.87K/s       2400  (119.2 MiB/s)
+rpc/dispatch_direct_eth_chainId                   48.9 ns      48.8 ns      49.8 ns     20.43M/s     921600
+
+=== Benchmark Suite: config-cli-log (ReleaseFast, zig 0.15.2) ===
+Benchmark                                             p50         mean          p95        ops/s      iters
+------------------------------------------------------------------------------------------------------------
+cli/parse_dev_args                                39.8 ns      39.8 ns      40.6 ns     25.13M/s    1126400
+cli/parse_light_args                             120.5 ns     120.4 ns     121.3 ns      8.30M/s     409600
+config/load_dev_defaults                         244.7 ns     244.8 ns     247.9 ns      4.09M/s     204800
+log/filtered_info_noop                             1.5 ns       1.5 ns       1.5 ns    666.07M/s   50000000
+
+=== Benchmark Suite: c-ffi (ReleaseFast, zig 0.15.2) ===
+Benchmark                                             p50         mean          p95        ops/s      iters
+------------------------------------------------------------------------------------------------------------
+c_ffi/abi_version                                  1.4 ns       1.4 ns       1.4 ns    713.18M/s   50000000
+c_ffi/node_rpc_eth_chainId                       853.0 ns     856.1 ns     870.2 ns      1.17M/s      51200
+c_ffi/node_rpc_eth_getBalance                     1.08 us      1.08 us      1.13 us    927.14K/s      38400

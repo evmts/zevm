@@ -1,23 +1,23 @@
 {
   "schemaVersion": "zevm-artifacts.v1",
-  "timestamp": "2026-12-04T07:28:33.181Z",
+  "timestamp": "2026-12-04T08:37:35.955Z",
   "platform": "arm64-darwin",
   "artifacts": {
     "cli_release_fast": {
       "path": "zig-out/meas-fast/bin/zevm",
-      "raw_bytes": 9860920,
-      "stripped_bytes": 8863888,
-      "gzip_bytes": 4399846,
+      "raw_bytes": 9941256,
+      "stripped_bytes": 8929936,
+      "gzip_bytes": 4299949,
       "sections": {
-        "seg:__TEXT": 8666916,
-        "__text": 5394512,
+        "seg:__TEXT": 8732556,
+        "__text": 5448780,
         "__stubs": 1380,
         "__stub_helper": 1404,
-        "__const": 3007992,
-        "__cstring": 51580,
+        "__const": 3012840,
+        "__cstring": 52474,
         "__gcc_except_tab": 3228,
-        "__unwind_info": 29476,
-        "__eh_frame": 257732,
+        "__unwind_info": 33584,
+        "__eh_frame": 259252,
         "seg:__DATA_CONST": 56,
         "__got": 56,
         "seg:__DATA": 918960,
@@ -27,24 +27,24 @@
         "__thread_data": 40,
         "__thread_bss": 34516,
         "__bss": 797616,
-        "seg:__LINKEDIT": 1081344
+        "seg:__LINKEDIT": 1097728
       }
     },
     "cli_release_safe": {
       "path": "zig-out/meas-safe/bin/zevm",
-      "raw_bytes": 27112728,
-      "stripped_bytes": 21281168,
-      "gzip_bytes": 7045346,
+      "raw_bytes": 27229416,
+      "stripped_bytes": 21314192,
+      "gzip_bytes": 6874441,
       "sections": {
-        "seg:__TEXT": 20973516,
-        "__text": 17066460,
+        "seg:__TEXT": 21014260,
+        "__text": 17099720,
         "__stubs": 1440,
         "__stub_helper": 1464,
-        "__const": 2937544,
-        "__cstring": 98045,
+        "__const": 2941512,
+        "__cstring": 99696,
         "__gcc_except_tab": 3228,
         "__unwind_info": 95208,
-        "__eh_frame": 846868,
+        "__eh_frame": 848748,
         "seg:__DATA_CONST": 64,
         "__got": 64,
         "seg:__DATA": 915600,
@@ -54,24 +54,24 @@
         "__thread_data": 40,
         "__thread_bss": 34572,
         "__bss": 797712,
-        "seg:__LINKEDIT": 6012928
+        "seg:__LINKEDIT": 6094848
       }
     },
     "cli_release_small": {
       "path": "zig-out/meas-small/bin/zevm",
-      "raw_bytes": 7247448,
-      "stripped_bytes": 5759712,
-      "gzip_bytes": 3597120,
+      "raw_bytes": 7283096,
+      "stripped_bytes": 5776224,
+      "gzip_bytes": 3532281,
       "sections": {
-        "seg:__TEXT": 5573244,
-        "__text": 2369828,
+        "seg:__TEXT": 5595140,
+        "__text": 2384396,
         "__stubs": 1380,
         "__stub_helper": 1404,
-        "__const": 2991672,
-        "__cstring": 52656,
+        "__const": 2996648,
+        "__cstring": 53550,
         "__gcc_except_tab": 3212,
         "__unwind_info": 41864,
-        "__eh_frame": 198516,
+        "__eh_frame": 199980,
         "seg:__DATA_CONST": 56,
         "__got": 56,
         "seg:__DATA": 930160,
@@ -81,29 +81,29 @@
         "__thread_data": 40,
         "__thread_bss": 34516,
         "__bss": 801776,
-        "seg:__LINKEDIT": 1556480
+        "seg:__LINKEDIT": 1572864
       }
     },
     "libzevm_static": {
       "path": "zig-out/meas-cffi/lib/libzevm.a",
-      "raw_bytes": 21244884,
-      "gzip_bytes": 6175122
+      "raw_bytes": 21327020,
+      "gzip_bytes": 6003680
     },
     "libzevm_dynamic": {
       "path": "zig-out/meas-cffi/lib/libzevm.dylib",
-      "raw_bytes": 9275296,
+      "raw_bytes": 9339120,
       "stripped_bytes": null,
-      "gzip_bytes": 4112798,
+      "gzip_bytes": 4013315,
       "sections": {
-        "seg:__TEXT": 8070184,
-        "__text": 5114796,
+        "seg:__TEXT": 8125296,
+        "__text": 5162684,
         "__stubs": 1272,
         "__stub_helper": 1296,
-        "__const": 2702424,
-        "__cstring": 44724,
+        "__const": 2707336,
+        "__cstring": 45642,
         "__gcc_except_tab": 3228,
         "__unwind_info": 29500,
-        "__eh_frame": 243336,
+        "__eh_frame": 244712,
         "seg:__DATA_CONST": 56,
         "__got": 56,
         "seg:__DATA": 909056,
@@ -113,74 +113,74 @@
         "__thread_data": 40,
         "__thread_bss": 34516,
         "__bss": 797568,
-        "seg:__LINKEDIT": 1114112
+        "seg:__LINKEDIT": 1130496
       }
     },
     "browser_wasm": {
       "path": "zig-out/npm/browser/zevm.wasm",
-      "raw_bytes": 1862792,
-      "gzip_bytes": 763848,
-      "brotli_bytes": 591292,
+      "raw_bytes": 1874353,
+      "gzip_bytes": 762872,
+      "brotli_bytes": 596047,
       "wasm_sections": {
         "type": 1222,
         "import": 499,
-        "function": 2465,
+        "function": 2485,
         "table": 7,
         "memory": 4,
         "global": 9,
         "export": 266,
-        "element": 269,
+        "element": 271,
         "data_count": 2,
-        "code": 1734690,
-        "data": 123320
+        "code": 1745323,
+        "data": 124226
       }
     },
     "browser_wasm_light": {
       "path": "zig-out/npm/browser/zevm-light.wasm",
-      "raw_bytes": 1083803,
-      "gzip_bytes": 454722,
-      "brotli_bytes": 360240,
+      "raw_bytes": 1085203,
+      "gzip_bytes": 451905,
+      "brotli_bytes": 361646,
       "wasm_sections": {
         "type": 820,
         "import": 271,
-        "function": 1413,
+        "function": 1420,
         "table": 5,
         "memory": 4,
         "global": 9,
         "export": 208,
         "element": 164,
         "data_count": 2,
-        "code": 986655,
-        "data": 94213
+        "code": 988016,
+        "data": 94245
       }
     }
   },
   "runtime": {
     "cli_fast_startup": {
-      "min_ms": 2.6,
-      "p50_ms": 2.92,
-      "p95_ms": 3.3,
+      "min_ms": 2.14,
+      "p50_ms": 2.45,
+      "p95_ms": 4.66,
       "version_max_rss_bytes": 1867776
     },
     "cli_safe_startup": {
-      "min_ms": 2.66,
-      "p50_ms": 2.76,
-      "p95_ms": 3.46,
-      "version_max_rss_bytes": 1982464
+      "min_ms": 2.14,
+      "p50_ms": 2.52,
+      "p95_ms": 2.85,
+      "version_max_rss_bytes": 1998848
     },
     "live_devnet_fast": {
-      "boot_to_rpc_ms": 7.49,
-      "idle_rss_bytes": 4243456,
-      "loopback_http_chainid_rps": 10954,
-      "loopback_tcp1_chainid_rps": 20929,
-      "loopback_tcp16_chainid_rps": 104200
+      "boot_to_rpc_ms": 6.4,
+      "idle_rss_bytes": 4259840,
+      "loopback_http_chainid_rps": 12095,
+      "loopback_tcp1_chainid_rps": 22210,
+      "loopback_tcp16_chainid_rps": 111712
     },
     "live_devnet_safe": {
-      "boot_to_rpc_ms": 4,
-      "idle_rss_bytes": 4308992,
-      "loopback_http_chainid_rps": 12980,
-      "loopback_tcp1_chainid_rps": 29565,
-      "loopback_tcp16_chainid_rps": 108075
+      "boot_to_rpc_ms": 4.08,
+      "idle_rss_bytes": 4276224,
+      "loopback_http_chainid_rps": 16545,
+      "loopback_tcp1_chainid_rps": 34573,
+      "loopback_tcp16_chainid_rps": 111490
     }
   }
 }

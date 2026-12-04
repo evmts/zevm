@@ -8,19 +8,18 @@ Modeled directly on the Ethereum ecosystem's canonical client benchmarking stand
 - Paradigm `flood` (concurrent JSON-RPC throughput & p50/p95 latency)
 - `revme bench` / `evmone-bench` (pure EVM interpreter benchmarks: `snailtracer`, `transfer`, `analysis`)
 
-## Status of the numbers (2026-11-29)
+## Status of the numbers (2026-12-03/04)
 
-No benchmark-grade cross-client numbers are published in this repository today.
+Published 3-round quiet-host cross-client results (Apple Silicon arm64, 16 CPUs, load average 7.0–11.5, full Guillotine default backend, Linux Docker vs Docker) live in [`results/2026-12-03-ship/`](results/2026-12-03-ship/):
 
-- The 2026-11-25 result files predate perf commit `ada8115c` and were never committed (`bench/.results/` is
-  ignored). Treat any number quoted from them as stale.
-- On 2026-11-29 the suite ran once per client on a 16-core arm64 Mac whose 1-minute load average was 37 to 50
-  from unrelated compile jobs. Those single-round files are kept in
-  [`results/2026-11-29-smoke/`](results/2026-11-29-smoke/) as functional evidence: every client returned `VALID`
-  for every sealed payload and ended on the same head hash and state root, in both storage modes and across a
-  restart. One round under that load is noise for timing claims. Do not quote the MGas/s values.
-- A publishable run needs `--rounds=3` or more on a machine whose load average stays below its core count.
-  `--max-load` makes the script wait for that and records whether each round met it.
+- [`report.md`](results/2026-12-03-ship/report.md) — formatted tables for both `ram` and `disk` (20k accounts / 20k holders + cold restart) 3-round runs with min-max spreads, versions, and per-round load averages.
+- [`ram-r3.json`](results/2026-12-03-ship/ram-r3.json) & [`disk-cold-r3.json`](results/2026-12-03-ship/disk-cold-r3.json) — raw consensus-verified Engine API + JSON-RPC samples across `reth`, `reth-durable`, `reth-serial`, `nethermind`, `geth`, `zevm-docker`, and native `zevm`.
+- [`artifacts.json`](results/2026-12-03-ship/artifacts.json), [`wasm-full-bench.json`](results/2026-12-03-ship/wasm-full-bench.json), [`wasm-light-bench.json`](results/2026-12-03-ship/wasm-light-bench.json), [`guillotine-vs-mini.txt`](results/2026-12-03-ship/guillotine-vs-mini.txt), and [`zig-bench-all.txt`](results/2026-12-03-ship/zig-bench-all.txt) — binary/WASM artifact telemetry, browser WASM benchmarks, Guillotine vs `guillotine-mini`, and all 16 Zig microbenchmark suites.
+
+Every client in both runs returned `VALID` for every sealed payload and ended on the identical canonical `blockHash` and `stateRoot`, with `0` blocks lost across cold restart. Key caveats:
+- ZEVM's `--storage=disk` mode persists durably via its pure-Zig LSM KV store (`fsync` per commit) and recovers cold with 0 lost blocks, but hydrates live state into Voltaire's in-memory `StateManager` rather than paging an on-disk trie (larger-than-RAM prestates are not yet tested).
+- `reth` runs multi-core transaction prewarming + precompile caching; `reth-serial` disables both to isolate single-threaded execution (where ZEVM matches `ecrecover_4k` at 141 vs 141 MGas/s and beats `reth-serial` 1.5× on `modexp256_5k` and `bn254mul_2k`).
+- The older single-round smoke files in [`results/2026-11-29-smoke/`](results/2026-11-29-smoke/) are retained as historical reference only.
 
 ## Methodology & Fairness Guarantees
 
@@ -68,6 +67,7 @@ No benchmark-grade cross-client numbers are published in this repository today.
 docker build -f bench/cross-client/Dockerfile.zevm \
   --build-context voltaire=.deps/voltaire \
   --build-context guillotine_mini=.deps/guillotine-mini \
+  --build-context guillotine=.deps/guillotine \
   -t zevm-bench:local .
 ```
 

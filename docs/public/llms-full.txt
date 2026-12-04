@@ -2551,21 +2551,20 @@ Tests assert each genesis hash, every go-ethereum fork ID vector the schedule ca
 
 ## Persistence
 
-`--datadir <path>` (`mode.trusted.datadir`) persists the chain and reloads it on restart.
+`--datadir <path>` (`mode.trusted.datadir`) persists the chain and state in a pure-Zig crash-safe ordered LSM key-value store and reloads them on restart.
 
 | Item | Behavior |
 | --- | --- |
-| Files | `state.wal`, `chain.wal`, `snapshot.bin`, `meta.json`, plus `nodekey` when P2P is enabled |
-| Persisted | accounts, storage, code, canonical blocks with receipts and logs, and the head |
+| Files | `<datadir>/kv/` (`kv.wal`, `MANIFEST`, `NNNNNNNNNNNN.sst` immutable sorted tables), `meta.json` (version 2 marker), plus `nodekey` when P2P is enabled |
+| Persisted | accounts, storage, contract code, canonical blocks with receipts and logs, per-block reverse changesets + history index, and head metadata |
 | Not persisted | the transaction pool, snapshots (`evm_snapshot`), filters, and impersonation |
-| Commit | after each state-changing RPC, interval-mined block, and P2P import: append to both logs, `fsync`, then atomically replace `meta.json` |
-| Recovery | a torn log tail is truncated; batches newer than `meta.json` are discarded |
+| Commit | after each canonical-state-changing RPC, interval-mined block, Engine forkchoice advance, and P2P import: stage diffs (`O(diff)` on the Engine FCU fast path), append one atomic batch to `kv.wal`, `fsync` (`F_FULLFSYNC` on macOS), and flush/compact SSTables when the memtable threshold is reached. Read-only RPCs, `engine_newPayload*`, and `engine_getPayload*` never scan or write disk |
+| History & past-block reads | `--history-retention <blocks>` (default `10064`; `0` disables) retains reverse changesets so historical state reads, `eth_call`, `eth_estimateGas`, and `eth_createAccessList` at past blocks reconstruct pre-images directly from disk without replaying from genesis |
+| Recovery & migration | a torn WAL tail is truncated cleanly; a damaged batch before a later commit is refused (`CorruptKvWal`); version-1 datadirs (`state.wal`, `chain.wal`, `snapshot.bin`) are automatically imported, verified, and archived to `<datadir>/legacy-v1/` without deleting user data |
 | Restart checks | startup fails when the directory holds another chain id or genesis, or is corrupt |
-| Memory | the full state is also held in memory; there is no on-disk trie database |
+| Memory | live world state is hydrated into Voltaire's in-memory `StateManager` on startup (the disk store itself holds no full RAM mirror and bounds resident memory by `memtable_bytes + cache_bytes`); larger-than-RAM trie paging is not yet implemented |
 
-`--datadir` cannot be combined with forking, and light mode rejects it.
-
-<!-- COORDINATOR: storage-lane numbers and any new on-disk format notes go here. -->
+`--datadir` cannot be combined with forking, and light mode rejects it. On the 20,000-account / 20,000-ERC-20-holder cross-client cold-restart suite, ZEVM stops gracefully in 258 ms (Docker) / 98 ms (native), reopens to RPC readiness in 334 ms (Docker) / 128 ms (native) with 0 blocks lost, and occupies 8.4 MiB on disk.
 
 ## P2P Networking
 
@@ -2573,17 +2572,15 @@ P2P is off by default. Setting any of `--p2p-port`, `--bootnodes`, or `--max-pee
 
 | Layer | Implemented |
 | --- | --- |
-| Discovery | discv4 over UDP |
+| Discovery | `discv4` over UDP |
 | Transport | RLPx v4 with EIP-8, Snappy |
-| Capability | `eth/68` only: Status, block header, body, and receipt exchange, block-hash and pooled-transaction-hash announcements, pooled transaction exchange |
-| Sync | headers, then bodies, with every block executed and validated |
-| Not implemented | `snap`, discv5, `eth/69` |
+| Capabilities | `eth/68` (Status, headers, bodies, receipts, block-hash and pooled-tx announcements/exchange) and `snap/1` (account/storage range serving, bytecodes, trie nodes, client fetcher, and trie healing) |
+| Sync & backfill | multi-peer coordinated header/body/receipt downloader, Engine API ancestor backfill on unknown parents, `--snap`, and `--fork-policy` |
+| Not implemented | `discv5`, `eth/69`, live address-keyed `snap/1` state adoption into `StateManager` |
 
 The node key is stored at `<datadir>/nodekey` when `--datadir` is set. `net_peerCount`, `eth_syncing`, and `admin_nodeInfo` report P2P state.
 
-P2P is validated by protocol test vectors and a two-node loopback sync and transaction-gossip test. It is not validated against public-network peers.
-
-<!-- COORDINATOR: sync-lane validation results go here. -->
+P2P is validated by protocol test vectors, multi-peer loopback sync + transaction-gossip tests, `snap/1` loopback serving/healing tests, and Engine ancestor backfill tests. It is not yet validated against public-network peers.
 
 ## Chain RLP Import
 
