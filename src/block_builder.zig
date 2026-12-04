@@ -13,6 +13,7 @@ const evm_backend = @import("evm_backend.zig");
 const incremental_trie = @import("incremental_trie.zig");
 const account_trie_cache = @import("account_trie_cache.zig");
 const telemetry = @import("telemetry.zig");
+const zevm_build_options = @import("zevm_build_options");
 
 const INITIAL_BASE_FEE_PER_GAS: u256 = 1_000_000_000;
 const BASE_FEE_CHANGE_DENOMINATOR: u256 = 8;
@@ -248,16 +249,30 @@ pub const StorageTrieCache = struct {
     }
 };
 
+/// Pluggable state-root callback used by disk-backed `FullNode` execution so
+/// `buildBlockWithOptions` computes both pre-Byzantium intermediate receipt
+/// roots and final block roots over `FlatDb` + `PathTrie` without hydrating RAM.
+pub const StateRootHook = struct {
+    ctx: *anyopaque,
+    compute: *const fn (ctx: *anyopaque, allocator: std.mem.Allocator, sm: *state_manager.StateManager) anyerror![32]u8,
+};
+
 pub const BuildBlockOptions = struct {
     fork: Hardfork = .paris,
     hardfork_config: ?hardfork_schedule.ChainConfig = null,
     withdrawals: ?[]const primitives.BlockBody.Withdrawal = null,
+    ommers: []const primitives.BlockBody.UncleHeader = &.{},
     parent_beacon_block_root: ?[32]u8 = null,
     parent_hash: ?[32]u8 = null,
     requests: RequestsByType = .{},
     state_root: ?[32]u8 = null,
     dev_runtime: ?*dev_runtime.DevRuntime = null,
     skip_invalid_transactions: bool = false,
+    /// When true (default), applies the EIP-779 Mainnet DAO irregular balance
+    /// sweep before tx 0 on `chain_id == 1 && block_number == 1_920_000`.
+    apply_dao_fork: bool = true,
+    /// Optional pluggable state-root computer (used by disk-backed `FullNode`).
+    state_root_hook: ?StateRootHook = null,
     /// EIP-7934: size of each transaction as encoded in the block body's
     /// transaction list, parallel to the `transactions` argument. Callers that
     /// hold the raw envelopes pass exact sizes; when null the builder derives
@@ -479,6 +494,13 @@ pub fn buildBlockWithOptions(
         const parent_hash = options.parent_hash orelse return error.MissingParentHash;
         try applyHistoricalBlockHashSystemCallInternal(allocator, sm, host_iface, effective_block_ctx, system_call_fork, parent_hash, block_evm);
     }
+    if (!zevm_build_options.light_only_wasm and
+        options.apply_dao_fork and
+        effective_block_ctx.chain_id == 1 and
+        effective_block_ctx.block_number == primitives.Dao.MAINNET_DAO_BLOCK)
+    {
+        try applyMainnetDaoTransition(sm);
+    }
     if (prof) |p| p.system_calls_pre_ns +|= telemetry.elapsedNs(t_sys_pre);
 
     var receipts = std.array_list.Managed(primitives.Receipt.Receipt).init(allocator);
@@ -603,10 +625,13 @@ pub fn buildBlockWithOptions(
                     try pruneEmptyAccounts(allocator, sm, accounts, &touched_accounts);
                 }
                 receipt.status = null;
-                receipt.root = try computeStateRootWithCaches(allocator, sm, .{
-                    .storage_trie_cache = options.storage_trie_cache,
-                    .account_trie_cache = options.account_trie_cache,
-                });
+                receipt.root = if (!zevm_build_options.light_only_wasm and options.state_root_hook != null)
+                    try options.state_root_hook.?.compute(options.state_root_hook.?.ctx, allocator, sm)
+                else
+                    try computeStateRootWithCaches(allocator, sm, .{
+                        .storage_trie_cache = options.storage_trie_cache,
+                        .account_trie_cache = options.account_trie_cache,
+                    });
             }
             total_gas_used = next_gas_used;
             total_blob_gas_used = next_blob_gas_used;
@@ -662,7 +687,13 @@ pub fn buildBlockWithOptions(
     if (prof) |p| p.prune_empty_ns +|= telemetry.elapsedNs(t_prune);
 
     if (!atLeast(effective_fork, .paris)) {
-        try applyMinerReward(sm, effective_block_ctx.block_coinbase, effective_fork);
+        try applyBlockRewards(
+            sm,
+            effective_block_ctx.block_coinbase,
+            options.ommers,
+            effective_block_ctx.block_number,
+            effective_fork,
+        );
     }
 
     const t_txs_root = if (prof != null) telemetry.nowNs() else 0;
@@ -684,10 +715,13 @@ pub fn buildBlockWithOptions(
     if (prague_rules) execution_requests = try encodeExecutionRequests(allocator, effective_requests);
 
     const t_state_root = if (prof != null) telemetry.nowNs() else 0;
-    const state_root = try computeStateRootWithCaches(allocator, sm, .{
-        .storage_trie_cache = options.storage_trie_cache,
-        .account_trie_cache = options.account_trie_cache,
-    });
+    const state_root = if (!zevm_build_options.light_only_wasm and options.state_root_hook != null)
+        try options.state_root_hook.?.compute(options.state_root_hook.?.ctx, allocator, sm)
+    else
+        try computeStateRootWithCaches(allocator, sm, .{
+            .storage_trie_cache = options.storage_trie_cache,
+            .account_trie_cache = options.account_trie_cache,
+        });
     if (prof) |p| {
         const sr_total = telemetry.elapsedNs(t_state_root);
         p.state_root_ns +|= sr_total -| p.storage_roots_ns;
@@ -1503,8 +1537,34 @@ pub fn pruneEmptyAccounts(
         try recordDelete(allocator, &stack_buf, &stack_len, &heap_list, address);
     }
 
+    if (!zevm_build_options.light_only_wasm and sm.hasBackend()) {
+        for (stack_buf[0..stack_len]) |address| try sm.deleteAccount(address);
+        for (heap_list.items) |address| try sm.deleteAccount(address);
+        if (touched) |set| {
+            var tit = set.keyIterator();
+            while (tit.next()) |addr_ptr| {
+                if ((try sm.accountPresence(addr_ptr.*)) == .empty) {
+                    try sm.deleteAccount(addr_ptr.*);
+                }
+            }
+        }
+        return;
+    }
+
     for (stack_buf[0..stack_len]) |address| removeCachedAccount(sm, address);
     for (heap_list.items) |address| removeCachedAccount(sm, address);
+}
+
+fn applyMainnetDaoTransition(sm: *state_manager.StateManager) !void {
+    const refund = primitives.Dao.REFUND_CONTRACT;
+    var refund_balance = try sm.getBalance(refund);
+    for (primitives.Dao.DRAIN_LIST) |addr| {
+        const drained = try sm.getBalance(addr);
+        if (drained == 0) continue;
+        refund_balance = std.math.add(u256, refund_balance, drained) catch return error.BalanceOverflow;
+        try sm.setBalance(addr, 0);
+    }
+    try sm.setBalance(refund, refund_balance);
 }
 
 /// EIP-161 emptiness: an account is empty iff `nonce == 0`, `balance == 0`,

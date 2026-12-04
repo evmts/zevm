@@ -4,6 +4,7 @@ pub const snappy = @import("snappy.zig");
 pub const enode = @import("enode.zig");
 pub const forkid = @import("forkid.zig");
 pub const eth68 = @import("eth68.zig");
+pub const eth69 = @import("eth69.zig");
 pub const ecies = @import("ecies.zig");
 pub const rlpx = @import("rlpx.zig");
 pub const discv4 = @import("discv4.zig");
@@ -22,11 +23,13 @@ test {
     _ = @import("enode.zig");
     _ = @import("forkid.zig");
     _ = @import("eth68.zig");
+    _ = @import("eth69.zig");
     _ = @import("ecies.zig");
     _ = @import("rlpx.zig");
     _ = @import("discv4.zig");
     _ = @import("chain.zig");
     _ = @import("peer.zig");
+    _ = @import("peer_eth69_test.zig");
     _ = @import("service.zig");
     _ = @import("service_test.zig");
     _ = @import("announce.zig");
@@ -44,4 +47,5 @@ test {
     _ = @import("snap_messages.zig");
     _ = @import("snap_trie.zig");
     _ = @import("snap_store.zig");
+    _ = @import("snap_flat_serve_test.zig");
 }

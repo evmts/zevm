@@ -1,0 +1,315 @@
+//! Disk-backed `snap/1` state sink and pivot adoption over `platform.KvBackend`.
+//!
+//! Pure OS-free module (`std.fs` and `std.Thread` forbidden). Unlike the legacy
+//! in-memory `p2p/snap_store.Store`, verified account ranges, storage ranges,
+//! and bytecodes stream directly into `FlatDb` columns (`.accounts`, `.storage`,
+//! `.code`) in bounded batches with resumable cursor persistence in `.meta`.
+//! Because `FlatDb` is keyed by `keccak256(address)` and
+//! `keccak256(address) || keccak256(slot)`, `adoptPivot` verifies and builds
+//! `trie_storage` + `trie_accounts` directly and commits `meta.persisted` with
+//! zero preimage gap.
+const std = @import("std");
+const kv_mod = @import("../platform/kv.zig");
+const flat_keys = @import("../flat/keys.zig");
+const flat_codec = @import("../flat/codec.zig");
+const path_key = @import("../pathtrie/path_key.zig");
+const path_trie = @import("../pathtrie/trie.zig");
+const node_codec = @import("../pathtrie/node_codec.zig");
+
+pub const AccountLeaf = struct {
+    account_hash: [32]u8,
+    /// `snap/1` slim RLP account body (written verbatim to `.accounts`).
+    slim_rlp: []const u8,
+};
+
+pub const StorageLeaf = struct {
+    slot_hash: [32]u8,
+    /// Minimal non-zero big-endian value bytes (empty deletes).
+    value_bytes: []const u8,
+};
+
+pub const SnapCursor = struct {
+    pivot_number: u64,
+    pivot_hash: [32]u8,
+    pivot_state_root: [32]u8,
+    account_cursor: [32]u8 = [_]u8{0} ** 32,
+    accounts_complete: bool = false,
+
+    pub const encoded_len: usize = 8 + 32 + 32 + 32 + 1;
+
+    pub fn encode(self: SnapCursor) [encoded_len]u8 {
+        var out: [encoded_len]u8 = undefined;
+        std.mem.writeInt(u64, out[0..8], self.pivot_number, .big);
+        out[8..40].* = self.pivot_hash;
+        out[40..72].* = self.pivot_state_root;
+        out[72..104].* = self.account_cursor;
+        out[104] = if (self.accounts_complete) 1 else 0;
+        return out;
+    }
+
+    pub fn decode(bytes: []const u8) error{Corrupt}!SnapCursor {
+        if (bytes.len != encoded_len) return error.Corrupt;
+        if (bytes[104] > 1) return error.Corrupt;
+        return .{
+            .pivot_number = std.mem.readInt(u64, bytes[0..8], .big),
+            .pivot_hash = bytes[8..40].*,
+            .pivot_state_root = bytes[40..72].*,
+            .account_cursor = bytes[72..104].*,
+            .accounts_complete = bytes[104] == 1,
+        };
+    }
+};
+
+/// Streams verified `snap/1` ranges into `KvBackend` with bounded RAM.
+pub const FlatSnapSink = struct {
+    allocator: std.mem.Allocator,
+    kv: kv_mod.KvBackend,
+
+    pub fn init(allocator: std.mem.Allocator, kv: kv_mod.KvBackend) FlatSnapSink {
+        return .{ .allocator = allocator, .kv = kv };
+    }
+
+    pub fn loadCursor(self: *FlatSnapSink) !?SnapCursor {
+        var buf = std.ArrayList(u8){};
+        defer buf.deinit(self.allocator);
+        if (!try self.kv.get(.meta, flat_keys.meta_snap_cursor, &buf, self.allocator)) return null;
+        return try SnapCursor.decode(buf.items);
+    }
+
+    /// Atomically writes one verified account range and advances the persisted cursor.
+    pub fn writeAccountRange(
+        self: *FlatSnapSink,
+        leaves: []const AccountLeaf,
+        next_cursor: SnapCursor,
+        durable: bool,
+    ) !void {
+        var ops = try self.allocator.alloc(kv_mod.Op, leaves.len + 1);
+        defer self.allocator.free(ops);
+        for (leaves, 0..) |leaf, i| {
+            _ = try flat_codec.decodeAccount(leaf.slim_rlp);
+            ops[i] = .{ .column = .accounts, .key = &leaf.account_hash, .value = leaf.slim_rlp };
+        }
+        const cur_bytes = next_cursor.encode();
+        ops[leaves.len] = .{ .column = .meta, .key = flat_keys.meta_snap_cursor, .value = &cur_bytes };
+        try self.kv.write(ops, durable);
+    }
+
+    /// Atomically writes one verified contract storage range.
+    pub fn writeStorageRange(
+        self: *FlatSnapSink,
+        account_hash: [32]u8,
+        slots: []const StorageLeaf,
+        durable: bool,
+    ) !void {
+        const key_bufs = try self.allocator.alloc([64]u8, slots.len);
+        defer self.allocator.free(key_bufs);
+        const ops = try self.allocator.alloc(kv_mod.Op, slots.len);
+        defer self.allocator.free(ops);
+        for (slots, 0..) |slot, i| {
+            key_bufs[i] = flat_keys.storageKey(account_hash, slot.slot_hash);
+            ops[i] = .{
+                .column = .storage,
+                .key = &key_bufs[i],
+                .value = if (slot.value_bytes.len > 0) slot.value_bytes else null,
+            };
+        }
+        try self.kv.write(ops, durable);
+    }
+
+    /// Writes verified bytecodes checked against their keccak256 hashes.
+    pub fn writeBytecodes(self: *FlatSnapSink, codes: []const []const u8, durable: bool) !void {
+        const hashes = try self.allocator.alloc([32]u8, codes.len);
+        defer self.allocator.free(hashes);
+        const ops = try self.allocator.alloc(kv_mod.Op, codes.len);
+        defer self.allocator.free(ops);
+        for (codes, 0..) |code, i| {
+            hashes[i] = flat_keys.keccak256(code);
+            ops[i] = .{ .column = .code, .key = &hashes[i], .value = code };
+        }
+        try self.kv.write(ops, durable);
+    }
+
+    /// Builds `trie_storage` and `trie_accounts` from flat state, verifies every
+    /// contract's storage root, bytecode presence, and the final state root
+    /// against `expected_state_root`, then atomically adopts the pivot into
+    /// `meta.persisted` and clears `meta.snap_cursor`.
+    pub fn verifyAndAdoptPivot(
+        self: *FlatSnapSink,
+        pivot_number: u64,
+        pivot_hash: [32]u8,
+        expected_state_root: [32]u8,
+        durable: bool,
+    ) !void {
+        var acct_store = KvPathStore{ .allocator = self.allocator, .kv = self.kv, .column = .trie_accounts };
+        var acct_muts = std.ArrayListUnmanaged(path_trie.Mutation).empty;
+        var acct_vals = std.ArrayListUnmanaged([]u8).empty;
+        defer {
+            for (acct_vals.items) |v| self.allocator.free(v);
+            acct_vals.deinit(self.allocator);
+            acct_muts.deinit(self.allocator);
+        }
+
+        const it = try self.kv.iterate(self.allocator, .accounts, &.{});
+        defer it.deinit();
+        var code_scratch = std.ArrayList(u8){};
+        defer code_scratch.deinit(self.allocator);
+
+        while (try it.next()) |entry| {
+            if (entry.key.len != 32) return error.Corrupt;
+            const ah = entry.key[0..32].*;
+            const acct = try flat_codec.decodeAccount(entry.value);
+            if (!std.mem.eql(u8, &acct.code_hash, &flat_codec.empty_code_hash)) {
+                if (!try self.kv.get(.code, &acct.code_hash, &code_scratch, self.allocator)) {
+                    return error.MissingCode;
+                }
+            }
+            const sroot = try self.buildContractStorageTrie(ah);
+            if (!std.mem.eql(u8, &sroot, &acct.storage_root)) return error.StorageRootMismatch;
+
+            var full_buf: [flat_codec.max_account_rlp_len]u8 = undefined;
+            const full_rlp = try self.allocator.dupe(u8, flat_codec.encodeFullAccount(&full_buf, acct));
+            try acct_vals.append(self.allocator, full_rlp);
+            try acct_muts.append(self.allocator, .{ .key_hash = ah, .value = full_rlp });
+        }
+
+        const computed_root = try path_trie.applyMutations(self.allocator, acct_store.store(), acct_muts.items);
+        if (!std.mem.eql(u8, &computed_root, &expected_state_root)) return error.StateRootMismatch;
+
+        const marker = flat_codec.encodePersistedMarker(.{
+            .number = pivot_number,
+            .hash = pivot_hash,
+            .state_root = expected_state_root,
+        });
+        try self.kv.write(&.{
+            .{ .column = .meta, .key = flat_keys.meta_persisted, .value = &marker },
+            .{ .column = .meta, .key = flat_keys.meta_snap_cursor, .value = null },
+        }, durable);
+    }
+
+    fn buildContractStorageTrie(self: *FlatSnapSink, account_hash: [32]u8) ![32]u8 {
+        var slot_muts = std.ArrayListUnmanaged(path_trie.Mutation).empty;
+        var slot_vals = std.ArrayListUnmanaged([]u8).empty;
+        defer {
+            for (slot_vals.items) |v| self.allocator.free(v);
+            slot_vals.deinit(self.allocator);
+            slot_muts.deinit(self.allocator);
+        }
+
+        const it = try self.kv.iterate(self.allocator, .storage, &account_hash);
+        defer it.deinit();
+        while (try it.next()) |entry| {
+            if (entry.key.len != 64 or !std.mem.eql(u8, entry.key[0..32], &account_hash)) break;
+            const val = try flat_codec.decodeSlotValue(entry.value);
+            if (val == 0) continue;
+            var rlp_buf: [33]u8 = undefined;
+            const rlp = try self.allocator.dupe(u8, flat_codec.encodeSlotRlp(&rlp_buf, val));
+            try slot_vals.append(self.allocator, rlp);
+            try slot_muts.append(self.allocator, .{ .key_hash = entry.key[32..64].*, .value = rlp });
+        }
+        if (slot_muts.items.len == 0) return node_codec.empty_trie_root;
+        var sstore = KvPathStore{
+            .allocator = self.allocator,
+            .kv = self.kv,
+            .column = .trie_storage,
+            .account_prefix = account_hash,
+        };
+        return path_trie.applyMutations(self.allocator, sstore.store(), slot_muts.items);
+    }
+};
+
+const KvPathStore = struct {
+    allocator: std.mem.Allocator,
+    kv: kv_mod.KvBackend,
+    column: kv_mod.Column,
+    account_prefix: ?[32]u8 = null,
+
+    const vtable = path_trie.Store.VTable{
+        .get = getVTable,
+        .put = putVTable,
+    };
+
+    fn store(self: *KvPathStore) path_trie.Store {
+        return .{ .ptr = @ptrCast(self), .vtable = &vtable };
+    }
+
+    fn getVTable(
+        ptr: *anyopaque,
+        nibbles: []const u8,
+        out: *std.ArrayList(u8),
+        allocator: std.mem.Allocator,
+    ) anyerror!bool {
+        const self: *KvPathStore = @ptrCast(@alignCast(ptr));
+        if (self.account_prefix) |ah| {
+            const sk = path_key.encodeStoragePath(ah, nibbles);
+            return self.kv.get(self.column, sk.slice(), out, allocator);
+        }
+        const pk = path_key.encodePath(nibbles);
+        return self.kv.get(self.column, pk.slice(), out, allocator);
+    }
+
+    fn putVTable(ptr: *anyopaque, nibbles: []const u8, rlp: ?[]const u8) anyerror!void {
+        const self: *KvPathStore = @ptrCast(@alignCast(ptr));
+        if (self.account_prefix) |ah| {
+            const sk = path_key.encodeStoragePath(ah, nibbles);
+            return self.kv.write(&.{.{ .column = self.column, .key = sk.slice(), .value = rlp }}, false);
+        }
+        const pk = path_key.encodePath(nibbles);
+        return self.kv.write(&.{.{ .column = self.column, .key = pk.slice(), .value = rlp }}, false);
+    }
+};
+
+test "FlatSnapSink streams hashed accounts, storage, code, verifies roots, and adopts pivot" {
+    const allocator = std.testing.allocator;
+    var mem = kv_mod.MemKv.init(allocator);
+    defer mem.deinit();
+    var sink = FlatSnapSink.init(allocator, mem.backend());
+
+    const alice = [_]u8{0xa1} ** 20;
+    const ah = flat_keys.accountHash(alice);
+    const sh = flat_keys.slotHash(1);
+    const code = "\x60\x2a\x60\x00\x52";
+    const code_hash = flat_keys.keccak256(code);
+
+    // Compute expected storage root and state root independently.
+    var sbuf: [33]u8 = undefined;
+    var tmp_s = @import("../pathtrie/parallel.zig").MemPathStore.init(allocator);
+    defer tmp_s.deinit();
+    const sroot = try path_trie.applyMutations(allocator, tmp_s.store(), &.{
+        .{ .key_hash = sh, .value = flat_codec.encodeSlotRlp(&sbuf, 42) },
+    });
+
+    const acct = flat_codec.AccountRecord{
+        .nonce = 3,
+        .balance = 1000,
+        .storage_root = sroot,
+        .code_hash = code_hash,
+    };
+    var slim_buf: [flat_codec.max_account_rlp_len]u8 = undefined;
+    var full_buf: [flat_codec.max_account_rlp_len]u8 = undefined;
+    var tmp_a = @import("../pathtrie/parallel.zig").MemPathStore.init(allocator);
+    defer tmp_a.deinit();
+    const expected_root = try path_trie.applyMutations(allocator, tmp_a.store(), &.{
+        .{ .key_hash = ah, .value = flat_codec.encodeFullAccount(&full_buf, acct) },
+    });
+
+    const pivot_hash = [_]u8{0x77} ** 32;
+    try sink.writeAccountRange(
+        &.{.{ .account_hash = ah, .slim_rlp = flat_codec.encodeSlimAccount(&slim_buf, acct) }},
+        .{ .pivot_number = 100, .pivot_hash = pivot_hash, .pivot_state_root = expected_root, .accounts_complete = true },
+        true,
+    );
+    var vbuf: [32]u8 = undefined;
+    try sink.writeStorageRange(ah, &.{.{ .slot_hash = sh, .value_bytes = flat_codec.encodeSlotValue(&vbuf, 42) }}, true);
+    try sink.writeBytecodes(&.{code}, true);
+
+    try std.testing.expect((try sink.loadCursor()).?.accounts_complete);
+    try sink.verifyAndAdoptPivot(100, pivot_hash, expected_root, true);
+    try std.testing.expect((try sink.loadCursor()) == null);
+
+    // FlatDb opens directly on the adopted pivot with zero RAM hydration!
+    var fdb = try @import("../flat/flat_db.zig").FlatDb.open(allocator, mem.backend(), .{ .cache_bytes = 4096 });
+    defer fdb.deinit();
+    try std.testing.expectEqual(@as(u64, 100), fdb.persistedMarker().number);
+    try std.testing.expectEqual(@as(u256, 1000), (try fdb.getAccount(pivot_hash, alice)).?.balance);
+    try std.testing.expectEqual(@as(u256, 42), try fdb.getStorage(pivot_hash, alice, 1));
+}

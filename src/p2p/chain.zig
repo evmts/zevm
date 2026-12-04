@@ -127,6 +127,64 @@ pub fn serveReceipts(allocator: std.mem.Allocator, rt: *runtime_mod.NodeRuntime,
     return msg.encode(allocator);
 }
 
+/// EIP-7642 receipt: `[tx_type, post_state_or_status, cumulative_gas_used, logs]`.
+/// The bloom is dropped; the requester recomputes it from the logs.
+pub fn encodeReceipt69(allocator: std.mem.Allocator, receipt: *const primitives.Receipt.Receipt) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    const tx_type: u8 = switch (receipt.type) {
+        .legacy => 0,
+        .eip2930 => 1,
+        .eip1559 => 2,
+        .eip4844 => 3,
+        .eip7702 => 4,
+    };
+    try eth68_rlp.appendUint(&out, allocator, tx_type);
+    if (receipt.root) |root| {
+        try eth68_rlp.appendString(&out, allocator, &root);
+    } else if (receipt.status) |status| {
+        try eth68_rlp.appendBool(&out, allocator, status.success);
+    } else return error.InvalidReceipt;
+    try eth68_rlp.appendUint(&out, allocator, receipt.cumulative_gas_used);
+    const logs_start = eth68_rlp.beginList(&out);
+    for (receipt.logs) |event_log| {
+        const log_start = eth68_rlp.beginList(&out);
+        try eth68_rlp.appendString(&out, allocator, &event_log.address.bytes);
+        const topics_start = eth68_rlp.beginList(&out);
+        for (event_log.topics) |*topic| try eth68_rlp.appendString(&out, allocator, topic);
+        try eth68_rlp.endList(&out, allocator, topics_start);
+        try eth68_rlp.appendString(&out, allocator, event_log.data);
+        try eth68_rlp.endList(&out, allocator, log_start);
+    }
+    try eth68_rlp.endList(&out, allocator, logs_start);
+    try eth68_rlp.endList(&out, allocator, 0);
+    std.debug.assert(out.items.len >= 4 and out.items[0] >= 0xc0);
+    return out.toOwnedSlice(allocator);
+}
+
+/// eth/69 `Receipts`: the eth/68 envelope holding bloom-less EIP-7642 receipts.
+pub fn serveReceipts69(allocator: std.mem.Allocator, rt: *runtime_mod.NodeRuntime, req: eth68.GetReceipts) ![]u8 {
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    var blocks = std.ArrayListUnmanaged([]const []const u8).empty;
+    for (req.hashes[0..@min(req.hashes.len, max_bodies_served)]) |hash| {
+        const receipts = rt.receipt_index.getByBlockHash(hash) orelse continue;
+        const encoded = try scratch.alloc([]const u8, receipts.len);
+        for (receipts, encoded) |*receipt, *slot| slot.* = try encodeReceipt69(scratch, receipt);
+        try blocks.append(scratch, encoded);
+    }
+    const msg = eth68.Receipts{ .request_id = req.request_id, .blocks = blocks.items };
+    return msg.encode(allocator);
+}
+
+/// Decodes a raw `GetReceipts` and answers it in the eth/69 encoding.
+pub fn serveReceipts69Raw(allocator: std.mem.Allocator, rt: *runtime_mod.NodeRuntime, data: []const u8) anyerror![]u8 {
+    var req = try eth68.GetReceipts.decode(allocator, data);
+    defer req.deinit(allocator);
+    return serveReceipts69(allocator, rt, req);
+}
+
 const max_pooled_served: usize = 256;
 const max_pooled_response_bytes: usize = 2 * 1024 * 1024;
 
@@ -261,4 +319,92 @@ pub fn hashOfHeader(header_raw: []const u8) [32]u8 {
     var out: [32]u8 = undefined;
     std.crypto.hash.sha3.Keccak256.hash(header_raw, &out, .{});
     return out;
+}
+
+fn testReceipt(kind: primitives.Receipt.TransactionType, gas: u256) primitives.Receipt.Receipt {
+    return .{
+        .transaction_hash = @splat(@as(u8, @intCast(gas & 0xff))),
+        .transaction_index = 0,
+        .block_hash = @splat(0xb1),
+        .block_number = 1,
+        .sender = .{ .bytes = @splat(0x01) },
+        .to = null,
+        .cumulative_gas_used = gas,
+        .gas_used = gas,
+        .contract_address = null,
+        .logs = &.{},
+        .logs_bloom = @splat(0xff),
+        .status = .{ .success = true, .gas_used = gas },
+        .root = null,
+        .effective_gas_price = 1,
+        .type = kind,
+        .blob_gas_used = null,
+        .blob_gas_price = null,
+    };
+}
+
+test "p2p chain: serveReceipts69 encodes legacy and typed receipts without the bloom (EIP-7642)" {
+    const allocator = std.testing.allocator;
+    var rt = try runtime_mod.NodeRuntime.init(allocator, .{ .base_fee = 875_000_000 });
+    defer rt.deinit();
+
+    const topic: [32]u8 = @splat(0x22);
+    const logs = [_]primitives.EventLog.EventLog{.{
+        .address = .{ .bytes = @splat(0x11) },
+        .topics = &.{topic},
+        .data = "\xde\xad",
+        .block_number = null,
+        .transaction_hash = null,
+        .transaction_index = null,
+        .log_index = null,
+        .removed = false,
+    }};
+    var typed = testReceipt(.eip1559, 100_000);
+    typed.status = .{ .success = false, .gas_used = 79_000 };
+    typed.logs = &logs;
+    var pre_byzantium = testReceipt(.legacy, 121_000);
+    pre_byzantium.status = null;
+    pre_byzantium.root = @splat(0x33);
+    const block_hash: [32]u8 = @splat(0xb1);
+    const receipts = [_]primitives.Receipt.Receipt{ testReceipt(.legacy, 21_000), typed, pre_byzantium };
+    try rt.receipt_index.putBlockReceipts(rt.allocator, block_hash, &receipts);
+
+    const missing: [32]u8 = @splat(0xee);
+    const reply = try serveReceipts69(allocator, &rt, .{ .request_id = 77, .hashes = &.{ missing, block_hash } });
+    defer allocator.free(reply);
+    var decoded = try eth68.Receipts.decode(allocator, reply);
+    defer decoded.deinit(allocator);
+    try std.testing.expectEqual(@as(u64, 77), decoded.request_id);
+    try std.testing.expectEqual(@as(usize, 1), decoded.blocks.len);
+    const got = decoded.blocks[0];
+    try std.testing.expectEqual(@as(usize, 3), got.len);
+
+    // [0x80 (type 0), 0x01 (status), 0x825208 (21000), 0xc0 (no logs)]
+    try std.testing.expectEqualSlices(u8, &.{ 0xc6, 0x80, 0x01, 0x82, 0x52, 0x08, 0xc0 }, got[0]);
+    // [0x02, 0x80 (failed), 0x830186a0, [[address, [topic], data]]]
+    const log_rlp = [_]u8{ 0xf8, 0x3a, 0x94 } ++ [_]u8{0x11} ** 20 ++ [_]u8{ 0xe1, 0xa0 } ++ [_]u8{0x22} ** 32 ++
+        [_]u8{ 0x82, 0xde, 0xad };
+    const typed_rlp = [_]u8{ 0xf8, 0x44, 0x02, 0x80, 0x83, 0x01, 0x86, 0xa0, 0xf8, 0x3c } ++ log_rlp;
+    try std.testing.expectEqualSlices(u8, &typed_rlp, got[1]);
+    // [0x80, 32-byte post-state root, 0x8301d8a8 (121000), 0xc0]
+    const root_rlp = [_]u8{ 0xe7, 0x80, 0xa0 } ++ [_]u8{0x33} ** 32 ++ [_]u8{ 0x83, 0x01, 0xd8, 0xa8, 0xc0 };
+    try std.testing.expectEqualSlices(u8, &root_rlp, got[2]);
+
+    // Every eth/69 receipt is a 4-item list far smaller than the 256-byte bloom
+    // that each eth/68 receipt carries.
+    for (got) |receipt| {
+        try std.testing.expect(receipt.len < 256);
+        try std.testing.expectEqual(@as(usize, 4), try (try eth68_rlp.openMessage(receipt)).count());
+    }
+    const legacy_reply = try serveReceipts(allocator, &rt, .{ .request_id = 77, .hashes = &.{block_hash} });
+    defer allocator.free(legacy_reply);
+    try std.testing.expect(legacy_reply.len > reply.len + 3 * 256);
+    try std.testing.expect(std.mem.indexOf(u8, legacy_reply, &([_]u8{0xff} ** 256)) != null);
+    try std.testing.expect(std.mem.indexOf(u8, reply, &([_]u8{0xff} ** 256)) == null);
+
+    const raw_req = try (eth68.GetReceipts{ .request_id = 5, .hashes = &.{block_hash} }).encode(allocator);
+    defer allocator.free(raw_req);
+    const raw_reply = try serveReceipts69Raw(allocator, &rt, raw_req);
+    defer allocator.free(raw_reply);
+    try std.testing.expect(std.mem.indexOf(u8, raw_reply, &typed_rlp) != null);
 }

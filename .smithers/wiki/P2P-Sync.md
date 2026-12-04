@@ -1,13 +1,13 @@
 ---
-title: P2P Sync (eth/68, snap/1, Engine Backfill)
-tags: [p2p, devp2p, sync, snap, engine-api]
+title: P2P Sync (eth/69, eth/68, snap/1, Engine Backfill)
+tags: [p2p, devp2p, sync, snap, eth69, engine-api]
 ---
 
-# P2P Sync (eth/68, snap/1, Engine Backfill)
+# P2P Sync (eth/69, eth/68, snap/1, Engine Backfill)
 
 See [[Overview]], [[Architecture]] and [[JSON-RPC-and-Engine-API]].
 
-ZEVM speaks `eth/68` and `snap/1` over RLPx. Peers keep no sync state; one downloader coordinates all of them. `snap/1` is off unless `--snap` (`mode.trusted.p2p.snap`) is set; `src/main.zig` forwards both flags to `Service.start`.
+ZEVM negotiates `eth/69` (EIP-7642, with fallback to `eth/68`) and `snap/1` over RLPx, tracking dynamic `snap_offset`, exchanging `Status69` / `BlockRangeUpdate` (`0x11`), and serving bloom-less `eth/69` receipts (`serveReceipts69`). Peers keep no sync state; one downloader coordinates all of them. `snap/1` is enabled with `--snap` (`mode.trusted.p2p.snap`) or `--sync-mode snap`.
 
 ## Block Download
 
@@ -20,10 +20,12 @@ ZEVM speaks `eth/68` and `snap/1` over RLPx. Peers keep no sync state; one downl
 
 1. **Codecs (`src/p2p/snap_messages.zig`, `src/p2p/snap_account.zig`):** the eight messages and slim account encoding.
 2. **Trie (`src/p2p/snap_trie.zig`, `src/p2p/snap_trie_verify.zig`):** a sorted-leaf Merkle Patricia Trie with proof generation and range-proof verification.
-3. **Serving (`src/p2p/snap_serve.zig`, `src/p2p/snap_reply.zig`, `src/p2p/snap_state.zig`):** replies come from a hashed snapshot of the head state and are refused when the snapshot root differs from the head header state root.
-4. **Client (`src/p2p/snap_sync.zig`, `src/p2p/snap_heal.zig`, `src/p2p/snap_progress.zig`):** pivot selection, proven range download, `GetTrieNodes` healing after a pivot move, and resumable progress.
+3. **Serving (`src/p2p/snap_serve.zig`, `src/p2p/snap_flat_serve.zig`, `src/p2p/snap_reply.zig`, `src/p2p/snap_state.zig`):** on `.flat_lsm` full nodes (`rt.full != null`), `snap/1` replies stream directly from `FlatDb` and `PathTrie` without materializing an in-memory snapshot (`snapshots_built == 0`); legacy in-memory nodes fall back to hashed head snapshots.
+4. **Client & Zero-Preimage-Gap Adoption (`src/p2p/snap_sync.zig`, `src/p2p/snap_heal.zig`, `src/p2p/snap_progress.zig`, `src/snapsync/flat_sink.zig`):** pivot selection, proven range download, `GetTrieNodes` healing after a pivot move, resumable cursor persistence, and direct adoption into `FlatDb` (`FlatSnapSink.verifyAndAdoptPivot` + `runtime_full.adoptSnapPivot`) so execution of block `pivot + 1` starts immediately with zero preimage gap.
 
-The client produces hashed flat state. The executing state manager is keyed by address and slot preimages, so a snap-synced state is not yet adopted as the node head.
+## Pre-Merge Full Sync (`era1`)
+
+Pre-Merge Ethereum history has expired on post-EIP-4444 peers. `--era1-dir <path>` streams Snappy-framed `.era1` archives through `src/era/` and `src/fullnode/era1_import.zig`, validating PoW difficulty, ommers, and EIP-779 Mainnet DAO transition before committing O(diff) to `FlatDb`.
 
 ## Engine Ancestor Backfill
 
@@ -31,4 +33,4 @@ The client produces hashed flat state. The executing state manager is keyed by a
 
 ## Validation Boundary
 
-Loopback tests (`src/p2p/sync_loopback_test.zig`, `src/p2p/snap_loopback_test.zig`) run two or three in-process ZEVM nodes over real TCP. Interoperability with other clients over devp2p is not validated.
+Loopback tests (`src/p2p/sync_loopback_test.zig`, `src/p2p/snap_loopback_test.zig`, `src/p2p/peer_eth69_test.zig`, `src/p2p/snap_flat_serve_test.zig`) verify `eth/69`, `eth/68` fallback, `BlockRangeUpdate`, `serveReceipts69`, and zero-RAM `FlatDb` `snap/1` serving over real TCP and on-disk `NativeFlatKv`.

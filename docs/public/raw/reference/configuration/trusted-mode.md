@@ -39,7 +39,12 @@ Trusted mode is the default runtime. It provides local execution and local mutat
 | `--genesis` | `mode.trusted.genesis` | genesis JSON path | none |
 | `--chain-rlp` | `mode.trusted.chainRlp` | concatenated RLP block stream path | none |
 | `--network` | `mode.trusted.network` | `mainnet`, `sepolia`, `hoodi` | none (dev chain) |
-| `--datadir` | `mode.trusted.datadir` | directory path | none (in-memory chain) |
+| `--datadir` | `mode.trusted.datadir` | directory path | `~/.zevm/<network>` with `--network`, else none (in-memory dev chain) |
+| `--in-memory` | `mode.trusted.inMemory` | presence flag / boolean | `false` (opts out of default file datadir on `--network`) |
+| `--sync-mode` | `mode.trusted.syncMode` | `snap`, `full` | `snap` with `--network`, else `full` |
+| `--cache-mb` | `mode.trusted.cacheMb` | `u32` (MiB, min `16`) | `2048` |
+| `--era1-dir` | `mode.trusted.era1Dir` | directory path | none (pre-Merge `era1` archives for genesis full sync) |
+| `--history-retention` | none (CLI only) | `u64` or `all` | `10064` |
 | `--p2p-port` | `mode.trusted.p2pPort` | `u16`, TCP and UDP | `30303` when P2P is enabled |
 | `--bootnodes` | `mode.trusted.bootnodes` | comma-separated `enode://` URLs | none |
 | `--max-peers` | `mode.trusted.maxPeers` | `u32`, non-zero | `25` when P2P is enabled |

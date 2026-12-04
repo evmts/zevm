@@ -9,6 +9,8 @@ const pure_modules = [_][]const u8{
     "src/platform/http.zig",
     "src/platform/scheduler.zig",
     "src/platform/store.zig",
+    "src/platform/kv.zig",
+    "src/platform/executor.zig",
     "src/platform/crypto.zig",
     "src/platform/entropy.zig",
     "src/platform/observability.zig",
@@ -18,6 +20,17 @@ const pure_modules = [_][]const u8{
     "src/node/node.zig",
     "src/rpc/router.zig",
     "src/rpc/pipeline.zig",
+};
+
+/// Pure OS-free full-node subsystems checked recursively when present.
+const pure_dirs = [_][]const u8{
+    "src/flat",
+    "src/pathtrie",
+    "src/chainstore",
+    "src/prewarm",
+    "src/era",
+    "src/snapsync",
+    "src/fullnode",
 };
 
 const forbidden_in_pure = [_][]const u8{
@@ -73,6 +86,9 @@ pub fn main() !void {
     for (pure_modules) |path| {
         violations += try checkFile(allocator, path, &forbidden_in_pure);
     }
+    for (pure_dirs) |dir_path| {
+        violations += try checkDir(allocator, dir_path, &forbidden_in_pure);
+    }
     for (no_target_gate_modules) |path| {
         violations += try checkFile(allocator, path, &forbidden_target_gates);
     }
@@ -84,6 +100,29 @@ pub fn main() !void {
         std.debug.print("arch-purity-check failed with {} violation(s)\n", .{violations});
         std.process.exit(1);
     }
+}
+
+fn checkDir(
+    allocator: std.mem.Allocator,
+    dir_path: []const u8,
+    forbidden: []const []const u8,
+) !usize {
+    var dir = std.fs.cwd().openDir(dir_path, .{ .iterate = true }) catch |err| switch (err) {
+        error.FileNotFound => return 0,
+        else => return err,
+    };
+    defer dir.close();
+
+    var walker = try dir.walk(allocator);
+    defer walker.deinit();
+    var violations: usize = 0;
+    while (try walker.next()) |entry| {
+        if (entry.kind != .file or !std.mem.endsWith(u8, entry.path, ".zig")) continue;
+        const full = try std.fs.path.join(allocator, &.{ dir_path, entry.path });
+        defer allocator.free(full);
+        violations += try checkFile(allocator, full, forbidden);
+    }
+    return violations;
 }
 
 fn checkFile(

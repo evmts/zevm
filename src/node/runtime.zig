@@ -43,6 +43,7 @@ const rpc_parse = @import("../rpc/parse.zig");
 const guillotine_mini = @import("guillotine_mini");
 const database = @import("../database/root.zig");
 const runtime_disk = @import("runtime_disk.zig");
+const runtime_full = if (zevm_build_options.light_only_wasm) struct {} else @import("runtime_full.zig");
 const history_index = @import("history_index.zig");
 const zevm_build_options = @import("zevm_build_options");
 
@@ -111,6 +112,8 @@ pub fn defaultHardforkConfigForChainId(chain_id: u64) hardfork_schedule.ChainCon
 }
 
 pub const Mode = enum { trusted, light };
+
+pub const StorageEngine = enum { legacy_disk, flat_lsm };
 
 pub const LightNetwork = enum {
     mainnet,
@@ -251,8 +254,8 @@ pub const NodeConfig = struct {
     /// `error.GenesisHashMismatch` when the built genesis differs.
     expected_genesis_hash: ?[32]u8 = null,
     chain_rlp_path: ?[]const u8 = null,
-    /// `--datadir`: persist state and the canonical chain under this directory
-    /// and hydrate from it on startup. Null keeps the node purely in-memory.
+    /// `--datadir`: persist state and the canonical chain under this directory.
+    /// Null keeps the node purely in-memory.
     datadir: ?[]const u8 = null,
     /// `--history-retention`: blocks of reverse changesets a `--datadir` keeps
     /// behind the head for historical reads. Null keeps all; zero keeps none.
@@ -262,7 +265,7 @@ pub const NodeConfig = struct {
     /// checkpoint/artifact stores, crypto verifiers, log sink, entropy).
     /// When null, resolves target-appropriate defaults at the platform boundary.
     platform: ?platform_mod.PlatformServices = null,
-    /// Pluggable EVM execution backend (defaults to guillotine-mini).
+    /// Pluggable EVM execution backend (defaults to Guillotine on 64-bit native).
     evm_backend: evm_backend.Backend = evm_backend.default_backend,
     /// Optional per-transaction EVM execution inspector.
     inspector: ?guillotine_mini.Inspector = null,
@@ -270,6 +273,15 @@ pub const NodeConfig = struct {
     block_hooks: ?guillotine_mini.BlockHooks = null,
     /// Optional per-node execution-apis fixture cache.
     fixture_cache: ?*const execution_fixture_rpc.Cache = null,
+    /// Persistent storage engine used when `datadir != null` (omitted from `light_only_wasm`).
+    storage_engine: if (zevm_build_options.light_only_wasm) void else StorageEngine =
+        if (zevm_build_options.light_only_wasm) {} else .legacy_disk,
+    /// `--cache-mb`: bounded RAM cache budget (MiB) for `.flat_lsm` full-node storage.
+    cache_mb: if (zevm_build_options.light_only_wasm) void else u32 =
+        if (zevm_build_options.light_only_wasm) {} else 2048,
+    /// `--era1-dir`: optional directory of pre-Merge `.era1` archives to import on startup.
+    era1_dir: if (zevm_build_options.light_only_wasm) void else ?[]const u8 =
+        if (zevm_build_options.light_only_wasm) {} else null,
 };
 
 pub const LIGHT_RETAINED_HISTORY_BACKTRACK: u64 = 8190;
@@ -1016,6 +1028,9 @@ pub const NodeRuntime = struct {
     /// Bounded cache of serialized JSON for immutable blocks keyed by
     /// `(block_hash, requests_hash, full_txs, execution_api_timestamps)`.
     block_json_cache: BlockJsonCache = .{},
+    /// Disk-backed mainnet full-node engine (`FlatDb` + `PathTrie` + `NativeFlatKv`),
+    /// comptime-omitted from `zevm-light.wasm`.
+    full: if (light_only_build) void else ?*runtime_full.FullNodeHost = if (light_only_build) {} else null,
 
     pub const BlockJsonCache = struct {
         pub const capacity: usize = 8;
@@ -1096,7 +1111,19 @@ pub const NodeRuntime = struct {
         var rt = try initInMemory(allocator, config);
         if (config.datadir) |path| {
             errdefer rt.deinit();
-            try runtime_disk.attach(&rt, path, .{ .history_retention = config.history_retention });
+            if (comptime !light_only_build) {
+                if (config.storage_engine == .flat_lsm) {
+                    try runtime_full.attach(&rt, path, .{
+                        .cache_mb = config.cache_mb,
+                        .history_retention = config.history_retention,
+                        .era1_dir = config.era1_dir,
+                    });
+                } else {
+                    try runtime_disk.attach(&rt, path, .{ .history_retention = config.history_retention });
+                }
+            } else {
+                try runtime_disk.attach(&rt, path, .{ .history_retention = config.history_retention });
+            }
         }
         return rt;
     }
@@ -3672,6 +3699,7 @@ pub const NodeRuntime = struct {
 
     pub fn deinit(self: *NodeRuntime) void {
         self.stopBackgroundServices();
+        if (comptime !light_only_build) runtime_full.detach(self);
         runtime_disk.detach(self);
         self.destroyTracker();
         self.runtime_mutex.pool_before.deinit(self.allocator);
@@ -4164,9 +4192,34 @@ pub const NodeRuntime = struct {
         var captured_owned = true;
         defer if (captured_owned) captured.deinit(self.allocator);
 
+        var full_sm: if (light_only_build) void else ?state_manager.StateManager = if (light_only_build) {} else null;
+        defer if (comptime !light_only_build) {
+            if (full_sm) |*s| s.deinit();
+        };
+        var full_hook_ctx: if (light_only_build) void else runtime_full.PreviewRootHookCtx = undefined;
+        const using_full = if (comptime !light_only_build) self.full != null else false;
+
         const t_replay = if (prof != null) telemetry.nowNs() else 0;
         var state_root_caches = block_builder.StateRootCaches{ .account_trie_cache = &self.engine_account_trie_cache };
         const sm = blk: {
+            if (comptime !light_only_build) {
+                if (self.full) |host| {
+                    full_sm = try state_manager.StateManager.init(self.allocator, null);
+                    host.node.attachStateManager(&full_sm.?, parent.hash);
+                    runtime_full.prewarmBlock(self, .{ .addresses = &.{block.header.beneficiary.bytes} });
+                    const fork_at_block = hardfork_schedule.resolveHardforkWithConfig(
+                        self.hardfork_config,
+                        block.header.number,
+                        block.header.timestamp,
+                    );
+                    full_hook_ctx = .{
+                        .host = host,
+                        .parent_hash = parent.hash,
+                        .prune_empty = fork_at_block.isAtLeast(.SPURIOUS_DRAGON),
+                    };
+                    break :blk &full_sm.?;
+                }
+            }
             if (self.engine_import_state_hash) |cached_hash| {
                 if (self.engine_import_state != null and std.mem.eql(u8, &cached_hash, &parent.hash)) {
                     try self.engine_import_state.?.checkpoint();
@@ -4186,6 +4239,9 @@ pub const NodeRuntime = struct {
             self.attachEngineTrieCaches(&replayed_state.?, &state_root_caches);
             break :blk &replayed_state.?;
         };
+        defer if (comptime !light_only_build) {
+            if (using_full) runtime_full.stopPrewarm(self);
+        };
         if (prof) |p| p.state_replay_ns +|= telemetry.elapsedNs(t_replay);
 
         _ = materializeImportedBlock(
@@ -4199,6 +4255,7 @@ pub const NodeRuntime = struct {
             self.blob_base_fee,
             block,
             .{
+                .backend = self.evm_backend,
                 .strict = true,
                 .validate_tx_chain_id = true,
                 .requests_hash = requests_hash,
@@ -4206,6 +4263,7 @@ pub const NodeRuntime = struct {
                 .reusable_evm = &self.reusable_evm,
                 .state_root_caches = state_root_caches,
                 .capture = &captured,
+                .state_root_hook = if (comptime light_only_build) {} else if (using_full) full_hook_ctx.hook() else null,
             },
         ) catch |err| {
             block_scope.cancel();
@@ -4230,6 +4288,16 @@ pub const NodeRuntime = struct {
         self.owned_block_bodies.appendAssumeCapacity(owned_body);
         owned = true;
 
+        if (comptime !light_only_build) {
+            if (using_full) {
+                try runtime_full.stageEngineBlock(self, &full_sm.?, block, parent.hash, full_hook_ctx.prune_empty);
+                try self.receipt_index.putBlockReceipts(self.allocator, block.hash, captured.receipts);
+                try self.log_index.appendBlockLogs(self.allocator, block.header.number, block.hash, captured.receipts);
+                if (prof) |p| p.persist_ns +|= telemetry.elapsedNs(t_persist);
+                block_scope.end(block.body.transactions.len, block.header.gas_used);
+                return .{ .status = .valid, .latest_valid_hash = block.hash };
+            }
+        }
         if (checkpointed_import_state) {
             self.engine_import_state.?.commit();
             checkpointed_import_state = false;
@@ -4296,7 +4364,14 @@ pub const NodeRuntime = struct {
                 false;
 
             try self.blockchain.setCanonicalHead(head_hash);
-            if (can_extend_current) {
+            const full_promoted = if (comptime !light_only_build) blk: {
+                if (self.full != null) {
+                    try runtime_full.promoteEngineHead(self, head_hash, head_block.header.number);
+                    break :blk true;
+                }
+                break :blk false;
+            } else false;
+            if (full_promoted) {} else if (can_extend_current) {
                 self.extendCanonicalHead(previous_head_hash.?, previous_head_number, head_block) catch |err| {
                     if (previous_head_hash) |hash| {
                         self.blockchain.setCanonicalHead(hash) catch |rollback_err| {
@@ -5062,6 +5137,8 @@ const MaterializeImportedBlockOptions = struct {
     /// When set, the block's receipts and post-state diff move here and the
     /// receipt and log indexes stay untouched.
     capture: ?*engine_pending.CapturedBlock = null,
+    /// Optional O(diff) state-root hook used by disk-backed `FullNode`.
+    state_root_hook: if (zevm_build_options.light_only_wasm) void else ?block_builder.StateRootHook = if (zevm_build_options.light_only_wasm) {} else null,
 };
 
 fn materializeImportedChain(
@@ -5298,7 +5375,10 @@ fn materializeImportedBlock(
             if (preserved_empty_accounts) |*accounts| {
                 try block_builder.pruneEmptyAccounts(allocator, sm, accounts, &touched_accounts);
             }
-            receipt.root = try block_builder.computeStateRootWithCaches(allocator, sm, options.state_root_caches);
+            receipt.root = if (!zevm_build_options.light_only_wasm and options.state_root_hook != null)
+                try options.state_root_hook.?.compute(options.state_root_hook.?.ctx, allocator, sm)
+            else
+                try block_builder.computeStateRootWithCaches(allocator, sm, options.state_root_caches);
             receipt.status = null;
         }
 
@@ -5397,7 +5477,10 @@ fn materializeImportedBlock(
 
     const stor_before = if (active_prof) |p| p.storage_roots_ns else 0;
     const t_sr = if (active_prof != null) telemetry.nowNs() else 0;
-    const state_root = try block_builder.computeStateRootWithCaches(allocator, sm, options.state_root_caches);
+    const state_root = if (!zevm_build_options.light_only_wasm and options.state_root_hook != null)
+        try options.state_root_hook.?.compute(options.state_root_hook.?.ctx, allocator, sm)
+    else
+        try block_builder.computeStateRootWithCaches(allocator, sm, options.state_root_caches);
     if (active_prof) |p| {
         const sr_total = telemetry.elapsedNs(t_sr);
         const stor_delta = p.storage_roots_ns -| stor_before;

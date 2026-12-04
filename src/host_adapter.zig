@@ -5,6 +5,7 @@ const guillotine_mini = @import("guillotine_mini");
 const console_log = @import("console_log.zig");
 const telemetry = @import("telemetry.zig");
 const state_store = @import("database/state_store.zig");
+const zevm_build_options = @import("zevm_build_options");
 
 pub const HostAdapter = struct {
     state: *state_manager.StateManager,
@@ -190,6 +191,11 @@ pub const HostAdapter = struct {
     /// existence: reads of a forked account and zero-value writes both create
     /// cache entries for accounts that are not in the state.
     pub fn accountExists(self: *HostAdapter, address: primitives.Address) Error!bool {
+        if (!zevm_build_options.light_only_wasm and self.state.hasBackend()) {
+            const presence = self.state.accountPresence(address) catch |err|
+                return hostErrorToError(mapStateReadError(err));
+            return presence == .non_empty;
+        }
         const journal = &self.state.journaled_state;
         const account = journal.getAccount(address) catch |err| return hostErrorToError(mapStateReadError(err));
         if (account.nonce != 0 or account.balance != 0) return true;
@@ -203,9 +209,15 @@ pub const HostAdapter = struct {
     }
 
     /// EIP-7610: returns true if `address` has any non-zero storage slot
-    /// locally, or (when backed by a fork and not locally cleared) a non-empty
-    /// remote storage trie root.
+    /// locally, or (when backed by a fork or persistent backend and not
+    /// locally cleared) a non-empty storage trie root.
     pub fn accountHasStorage(self: *HostAdapter, address: primitives.Address) bool {
+        if (!zevm_build_options.light_only_wasm and self.state.hasBackend()) {
+            return self.state.hasStorage(address) catch |err| {
+                self.recordError(mapStateReadError(err));
+                return false;
+            };
+        }
         const journal = &self.state.journaled_state;
         if (journal.storage_cache.cache.getPtr(address)) |slots| {
             var it = slots.valueIterator();
@@ -226,6 +238,11 @@ pub const HostAdapter = struct {
     }
 
     pub fn accountIsEmpty(self: *HostAdapter, address: primitives.Address) Error!bool {
+        if (!zevm_build_options.light_only_wasm and self.state.hasBackend()) {
+            const presence = self.state.accountPresence(address) catch |err|
+                return hostErrorToError(mapStateReadError(err));
+            return presence != .non_empty;
+        }
         const account = self.state.journaled_state.getAccount(address) catch |err|
             return hostErrorToError(mapStateReadError(err));
         if (account.balance != 0 or account.nonce != 0) return false;

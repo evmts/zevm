@@ -15,6 +15,7 @@
 
 - [Forked Dev Node](https://zevm.sh/docs/raw/quickstart/forked-dev-node.md): Run trusted mode with an upstream fork and validate local overlay behavior.
 - [Installation](https://zevm.sh/docs/raw/quickstart/installation.md): Build ZEVM from source and run it locally.
+- [Run A Full Node](https://zevm.sh/docs/raw/quickstart/run-full-node.md): Start ZEVM as a disk-backed Ethereum full node with Guillotine, Engine API, devp2p, and snap or genesis full sync.
 - [Run Light Mode](https://zevm.sh/docs/raw/quickstart/run-light-mode.md): Start ZEVM light mode, check readiness, and run proof-backed reads.
 - [Run Trusted Mode](https://zevm.sh/docs/raw/quickstart/run-trusted-mode.md): Start ZEVM as a local trusted dev node and validate core RPC flows.
 - [Troubleshooting](https://zevm.sh/docs/raw/quickstart/troubleshooting.md): Diagnose common ZEVM build, startup, configuration, and RPC errors.
@@ -27,6 +28,7 @@
 - [P2P Sync](https://zevm.sh/docs/raw/concepts/p2p-sync.md): How ZEVM downloads blocks from several peers, serves and syncs state over snap/1, and backfills Engine API ancestors.
 - [Runtime Modes](https://zevm.sh/docs/raw/concepts/runtime-modes.md): ZEVM has two runtime modes with explicit startup selection and mode-gated JSON-RPC surfaces.
 - [State Fork And Snapshots](https://zevm.sh/docs/raw/concepts/state-fork-and-snapshots.md): Trusted-mode fork overlay, snapshot boundary, and reset semantics.
+- [Storage And Sync Architecture](https://zevm.sh/docs/raw/concepts/storage-and-sync.md): Nethermind-inspired FlatDB column families, HalfPath on-disk PathTrie, layered reorg buffers, parallel prewarming, and platform-injectable storage.
 - [Trusted Mode](https://zevm.sh/docs/raw/concepts/trusted-mode.md): ZEVM's writable local dev-node mode and canonical control surface.
 
 ## Configuration Reference

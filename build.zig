@@ -191,6 +191,7 @@ pub fn build(b: *std.Build) void {
     }
     wasm_ecmult_window = std.math.clamp(requested_ecmult_window, 2, 15);
     const wasm_deps = voltaireDependency(b, wasm_target, .ReleaseSmall);
+    const wasm_light_deps = voltaireDependencyWithOptions(b, wasm_target, .ReleaseSmall, false);
     const wasm_rust_crypto = configureRustCrypto(b, wasm_target, "wasm32-unknown-unknown", .ReleaseSmall, wasm_deps, true);
     const wasm_strip = b.option(bool, "wasm-strip", "Strip the browser reactor name section (default: true)") orelse true;
     // Binaryen is a host tool, not a Zig dependency. Default: optimize the
@@ -236,8 +237,9 @@ pub fn build(b: *std.Build) void {
     b.step("wasm-opt", "Also write npm/browser/zevm.opt.wasm via Binaryen wasm-opt -Oz (needs wasm-opt on PATH)")
         .dependOn(&wasm_opt_install.step);
 
-    // Light-only reactor: `light_only_wasm` comptime-removes trusted mode.
-    const light_reactor = addBrowserReactor(b, wasm_target, wasm_deps, wasm_rust_crypto, .{
+    // Light-only reactor: `light_only_wasm` comptime-removes trusted mode and
+    // `wasm_light_deps` compiles out `StateBackend` so light WASM stays 0-byte overhead.
+    const light_reactor = addBrowserReactor(b, wasm_target, wasm_light_deps, wasm_rust_crypto, .{
         .name = "zevm-light",
         .root_source = "src/browser_light_entry.zig",
         .light_only = true,
@@ -1247,7 +1249,20 @@ fn voltaireDependency(
     target: std.Build.ResolvedTarget,
     optimize: std.builtin.OptimizeMode,
 ) *std.Build.Dependency {
-    const dependency = b.dependency("voltaire", .{ .target = target, .optimize = optimize });
+    return voltaireDependencyWithOptions(b, target, optimize, true);
+}
+
+fn voltaireDependencyWithOptions(
+    b: *std.Build,
+    target: std.Build.ResolvedTarget,
+    optimize: std.builtin.OptimizeMode,
+    state_backend: bool,
+) *std.Build.Dependency {
+    const dependency = b.dependency("voltaire", .{
+        .target = target,
+        .optimize = optimize,
+        .@"state-backend" = state_backend,
+    });
     if (target.result.os.tag == .windows) {
         // MSVC translates the C KeccakResult enum as signed. Keep the upstream
         // wrapper and select its actual ABI type in the generated crypto module.

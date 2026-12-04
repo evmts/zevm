@@ -36,6 +36,7 @@ export default defineConfig({
           label: "Quickstart",
           items: [
             { label: "Installation", slug: "quickstart/installation" },
+            { label: "Run A Full Node", slug: "quickstart/run-full-node" },
             { label: "Run Trusted Mode", slug: "quickstart/run-trusted-mode" },
             { label: "Forked Dev Node", slug: "quickstart/forked-dev-node" },
             { label: "Run Light Mode", slug: "quickstart/run-light-mode" },
@@ -46,6 +47,7 @@ export default defineConfig({
           label: "Concepts",
           items: [
             { label: "Runtime Modes", slug: "concepts/runtime-modes" },
+            { label: "Storage And Sync Architecture", slug: "concepts/storage-and-sync" },
             { label: "Trusted Mode", slug: "concepts/trusted-mode" },
             { label: "Light Mode", slug: "concepts/light-mode" },
             { label: "State Fork And Snapshots", slug: "concepts/state-fork-and-snapshots" },

@@ -48,6 +48,16 @@ The public declarations come from [`database/root.zig`](https://github.com/evmts
 
 `StateManager` is the account-state source of truth. Call a sync method before reading the account trie root after state mutations.
 
+## Disk-Backed Full-Node Storage
+
+For persistent, bounded-RAM full nodes, ZEVM also ships a Nethermind-inspired multi-column storage stack behind the platform-injectable `platform.KvBackend` interface:
+
+- `src/platform/kv.zig` (`KvBackend`, `Column`, pure `MemKv`) and `src/platform/executor.zig` (`Executor`, `InlineExecutor`)
+- `src/lsm/` (`NativeFlatKv`: pure-Zig multi-column LSM with 10-bit Bloom filters, restart-point binary-search SSTables, 16-shard thread-safe block cache, shared atomic WAL, and leveled compaction)
+- `src/flat/` (`FlatDb`, `LayerTree`, byte-bounded `ReadCache`), `src/pathtrie/` (HalfPath on-disk `PathTrie`), `src/chainstore/` (`DiskChainStore`), and `src/snapsync/` (`FlatSnapSink`)
+
+See [Storage And Sync Architecture](../../concepts/storage-and-sync) and [Run A Full Node](../../quickstart/run-full-node).
+
 ## Neighbours
 
 [Execution library](./execution-library) · [Genesis and chain import](./genesis-and-chain-import) · [State, fork, and snapshots](../../concepts/state-fork-and-snapshots)

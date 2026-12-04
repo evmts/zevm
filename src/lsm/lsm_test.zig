@@ -1,0 +1,691 @@
+//! Behavior of `NativeFlatKv` through the platform contract, including crashes,
+//! compaction and concurrency. `MemKv` runs the same conformance suite.
+const std = @import("std");
+const bloom = @import("bloom.zig");
+const compaction = @import("compaction.zig");
+const kv = @import("../platform/kv.zig");
+const native_flat_kv = @import("native_flat_kv.zig");
+const version_mod = @import("version.zig");
+const wal = @import("wal.zig");
+
+test {
+    _ = @import("block_cache_test.zig");
+    _ = @import("block_test.zig");
+    _ = @import("bloom_test.zig");
+    _ = @import("compaction_test.zig");
+    _ = @import("manifest_test.zig");
+    _ = @import("memtable_test.zig");
+    _ = @import("ref_count_test.zig");
+    _ = @import("sstable_test.zig");
+    _ = @import("version_test.zig");
+    _ = @import("wal_test.zig");
+}
+
+const testing = std.testing;
+
+/// Levels small enough that a few thousand keys reach the deepest one.
+const small = compaction.Options{
+    .memtable_bytes = 16 * 1024,
+    .cache_bytes = 12 * 64 * 1024,
+    .block_bytes = 512,
+    .level_bytes = .{ 8 << 10, 16 << 10, 32 << 10, 64 << 10, 128 << 10 },
+    .table_bytes = .{ 0, 4 << 10, 4 << 10, 8 << 10, 16 << 10 },
+    .full_sync = false,
+};
+
+const Harness = struct {
+    tmp: std.testing.TmpDir,
+    path: []u8,
+    store: native_flat_kv.NativeFlatKv,
+
+    fn init(self: *Harness, options: compaction.Options) !void {
+        self.tmp = testing.tmpDir(.{});
+        errdefer self.tmp.cleanup();
+        self.path = try self.tmp.dir.realpathAlloc(testing.allocator, ".");
+        errdefer testing.allocator.free(self.path);
+        try self.store.init(testing.allocator, self.path, options);
+    }
+
+    fn deinit(self: *Harness) void {
+        self.store.deinit();
+        self.release();
+    }
+
+    fn release(self: *Harness) void {
+        testing.allocator.free(self.path);
+        self.tmp.cleanup();
+    }
+
+    fn reopen(self: *Harness) !void {
+        const options = self.store.options;
+        self.store.deinit();
+        try self.store.init(testing.allocator, self.path, options);
+    }
+
+    fn logBytes(self: *Harness) ![]u8 {
+        return self.tmp.dir.readFileAlloc(testing.allocator, "kv/wal.log", 1 << 26);
+    }
+};
+
+fn expectValue(store: kv.KvBackend, column: kv.Column, key: []const u8, expected: ?[]const u8) !void {
+    var out = std.ArrayList(u8){};
+    defer out.deinit(testing.allocator);
+    const found = try store.get(column, key, &out, testing.allocator);
+    try testing.expectEqual(expected != null, found);
+    if (expected) |value| try testing.expectEqualStrings(value, out.items);
+}
+
+/// Iterates from `start` and compares with "key=value" strings.
+fn expectScan(store: kv.KvBackend, column: kv.Column, start: []const u8, expected: []const []const u8) !void {
+    const it = try store.iterate(testing.allocator, column, start);
+    defer it.deinit();
+    var buffer: [256]u8 = undefined;
+    for (expected) |want| {
+        const entry = (try it.next()) orelse return error.TestUnexpectedResult;
+        try testing.expectEqualStrings(want, try std.fmt.bufPrint(&buffer, "{s}={s}", .{ entry.key, entry.value }));
+    }
+    try testing.expect(try it.next() == null);
+    try testing.expect(try it.next() == null);
+}
+
+// ---- conformance ----
+
+fn conformPointOperations(store: kv.KvBackend) !void {
+    for (std.enums.values(kv.Column)) |column| {
+        try expectValue(store, column, "k", null);
+        try store.write(&.{.{ .column = column, .key = "k", .value = column.name() }}, true);
+    }
+    for (std.enums.values(kv.Column)) |column| {
+        try expectValue(store, column, "k", column.name());
+        try store.write(&.{.{ .column = column, .key = "k", .value = "over" }}, false);
+        try expectValue(store, column, "k", "over");
+        try store.write(&.{.{ .column = column, .key = "k", .value = null }}, true);
+        try expectValue(store, column, "k", null);
+        // Deleting an absent key succeeds.
+        try store.write(&.{.{ .column = column, .key = "k", .value = null }}, true);
+    }
+    try store.write(&.{
+        .{ .column = .meta, .key = "", .value = "empty key" },
+        .{ .column = .meta, .key = "empty value", .value = "" },
+    }, true);
+    try expectValue(store, .meta, "", "empty key");
+    try expectValue(store, .meta, "empty value", "");
+    try store.write(&.{}, true);
+
+    // A miss leaves the caller's buffer alone.
+    var out = std.ArrayList(u8){};
+    defer out.deinit(testing.allocator);
+    try out.appendSlice(testing.allocator, "kept");
+    try testing.expect(!try store.get(.meta, "missing", &out, testing.allocator));
+    try testing.expectEqualStrings("kept", out.items);
+}
+
+fn conformBatches(store: kv.KvBackend) !void {
+    try store.write(&.{
+        .{ .column = .headers, .key = "1", .value = "h1" },
+        .{ .column = .bodies, .key = "1", .value = "b1" },
+        .{ .column = .headers, .key = "2", .value = "dropped" },
+        .{ .column = .headers, .key = "2", .value = null },
+        .{ .column = .headers, .key = "3", .value = "first" },
+        .{ .column = .headers, .key = "3", .value = "last" },
+    }, true);
+    try expectScan(store, .headers, "", &.{ "1=h1", "3=last" });
+    try expectScan(store, .bodies, "", &.{"1=b1"});
+}
+
+fn conformRanges(store: kv.KvBackend) !void {
+    for ([_][]const u8{ "d", "b", "a", "e", "c", "bb" }) |key| {
+        try store.write(&.{.{ .column = .storage, .key = key, .value = key }}, false);
+    }
+    try expectScan(store, .storage, "", &.{ "a=a", "b=b", "bb=bb", "c=c", "d=d", "e=e" });
+    try expectScan(store, .storage, "ba", &.{ "bb=bb", "c=c", "d=d", "e=e" });
+    try expectScan(store, .storage, "f", &.{});
+    try store.deleteRange(.storage, "c", "c");
+    try store.deleteRange(.storage, "d", "b");
+    try store.deleteRange(.storage, "x", "z");
+    try store.deleteRange(.storage, "b", "d");
+    try expectScan(store, .storage, "", &.{ "a=a", "d=d", "e=e" });
+    try expectValue(store, .storage, "bb", null);
+    try store.write(&.{.{ .column = .storage, .key = "bb", .value = "again" }}, true);
+    try expectScan(store, .storage, "", &.{ "a=a", "bb=again", "d=d", "e=e" });
+
+    // An iterator keeps the state it started on.
+    const it = try store.iterate(testing.allocator, .storage, "");
+    defer it.deinit();
+    try store.write(&.{.{ .column = .storage, .key = "a", .value = "changed" }}, true);
+    try store.deleteRange(.storage, "b", "z");
+    try testing.expectEqualStrings("a", (try it.next()).?.value);
+    try testing.expectEqualStrings("again", (try it.next()).?.value);
+    try testing.expectEqualStrings("d", (try it.next()).?.value);
+    try testing.expectEqualStrings("e", (try it.next()).?.value);
+    try testing.expect(try it.next() == null);
+    try expectScan(store, .storage, "", &.{"a=changed"});
+}
+
+fn conform(store: kv.KvBackend) !void {
+    try conformPointOperations(store);
+    try conformBatches(store);
+    try conformRanges(store);
+    store.setCacheBudget(.storage, 4096);
+}
+
+fn expectConformed(store: kv.KvBackend) !void {
+    try expectScan(store, .meta, "", &.{ "=empty key", "empty value=" });
+    try expectScan(store, .headers, "", &.{ "1=h1", "3=last" });
+    try expectScan(store, .storage, "", &.{"a=changed"});
+    try expectScan(store, .accounts, "", &.{});
+}
+
+test "conformance: MemKv" {
+    var store = kv.MemKv.init(testing.allocator);
+    defer store.deinit();
+    try conform(store.backend());
+    try expectConformed(store.backend());
+}
+
+test "conformance: NativeFlatKv, across reopen and flush" {
+    var h: Harness = undefined;
+    try h.init(small);
+    defer h.deinit();
+    try conform(h.store.backend());
+    try h.reopen();
+    try expectConformed(h.store.backend());
+    try h.store.flush();
+    try expectConformed(h.store.backend());
+    try h.reopen();
+    try expectConformed(h.store.backend());
+}
+
+test "conformance: NativeFlatKv flushing before every write" {
+    var h: Harness = undefined;
+    var options = small;
+    options.memtable_bytes = 1;
+    try h.init(options);
+    defer h.deinit();
+    try conform(h.store.backend());
+    try h.reopen();
+    try expectConformed(h.store.backend());
+    try testing.expect(h.store.stats.recovered_torn_bytes == 0);
+}
+
+test "full sync options work end to end" {
+    var h: Harness = undefined;
+    try h.init(.{});
+    defer h.deinit();
+    try h.store.backend().write(&.{.{ .column = .code, .key = "c", .value = "60" }}, true);
+    try h.store.flush();
+    try h.reopen();
+    try expectValue(h.store.backend(), .code, "c", "60");
+}
+
+test "a closed store reports Closed and a second open is refused" {
+    var h: Harness = undefined;
+    try h.init(small);
+    defer h.release();
+    var second: native_flat_kv.NativeFlatKv = undefined;
+    try testing.expectError(error.Io, second.init(testing.allocator, h.path, small));
+    const store = h.store.backend();
+    h.store.deinit();
+    var out = std.ArrayList(u8){};
+    try testing.expectError(error.Closed, store.get(.meta, "k", &out, testing.allocator));
+    try testing.expectError(error.Closed, store.write(&.{}, true));
+    try testing.expectError(error.Closed, store.iterate(testing.allocator, .meta, ""));
+    try testing.expectError(error.Closed, store.deleteRange(.meta, "a", "b"));
+}
+
+test "oversized keys are rejected without applying any of the batch" {
+    var h: Harness = undefined;
+    try h.init(small);
+    defer h.deinit();
+    const store = h.store.backend();
+    const huge = try testing.allocator.alloc(u8, 70_000);
+    defer testing.allocator.free(huge);
+    @memset(huge, 'x');
+    try testing.expectError(error.Io, store.write(&.{
+        .{ .column = .meta, .key = "ok", .value = "1" },
+        .{ .column = .meta, .key = huge, .value = "2" },
+    }, true));
+    try expectValue(store, .meta, "ok", null);
+    try store.write(&.{.{ .column = .meta, .key = "big", .value = huge }}, true);
+    try h.store.flush();
+    try expectValue(store, .meta, "big", huge);
+}
+
+// ---- Bloom filter ----
+
+test "bloom filter false positives stay under 1.5%" {
+    const key_count = 10_000;
+    const hashes = try testing.allocator.alloc(u64, key_count);
+    defer testing.allocator.free(hashes);
+    var key: [32]u8 = @splat(0);
+    for (hashes, 0..) |*hash, i| {
+        std.mem.writeInt(u64, key[24..], i, .big);
+        hash.* = bloom.hashKey(&key);
+    }
+    const filter = try bloom.build(testing.allocator, hashes);
+    defer testing.allocator.free(filter);
+    var false_positives: usize = 0;
+    for (0..2 * key_count) |i| {
+        std.mem.writeInt(u64, key[24..], i, .big);
+        const hit = bloom.mayContain(filter, &key);
+        if (i < key_count) try testing.expect(hit) else false_positives += @intFromBool(hit);
+    }
+    try testing.expect(false_positives * 1000 < 15 * key_count);
+}
+
+// ---- crashes ----
+
+/// Batch `i` writes the same number to three columns.
+fn writeNumbered(store: kv.KvBackend, i: u32, durable: bool) !void {
+    var key: [4]u8 = undefined;
+    std.mem.writeInt(u32, &key, i, .big);
+    try store.write(&.{
+        .{ .column = .accounts, .key = &key, .value = &key },
+        .{ .column = .storage, .key = &key, .value = &key },
+        .{ .column = .history, .key = "latest", .value = &key },
+    }, durable);
+}
+
+/// Checks that exactly batches 0..count are present, each in full.
+fn expectNumbered(store: kv.KvBackend, count: u32) !void {
+    var key: [4]u8 = undefined;
+    for ([_]kv.Column{ .accounts, .storage }) |column| {
+        const it = try store.iterate(testing.allocator, column, "");
+        defer it.deinit();
+        for (0..count) |i| {
+            std.mem.writeInt(u32, &key, @intCast(i), .big);
+            try testing.expectEqualSlices(u8, &key, (try it.next()).?.value);
+        }
+        try testing.expect(try it.next() == null);
+    }
+    if (count > 0) try expectValue(store, .history, "latest", &key);
+}
+
+test "crash: a log torn at any byte of the last batch recovers the batches before it" {
+    var h: Harness = undefined;
+    try h.init(small);
+    defer h.deinit();
+    for (0..4) |i| try writeNumbered(h.store.backend(), @intCast(i), true);
+    const before: usize = @intCast(h.store.log_file.len);
+    try writeNumbered(h.store.backend(), 4, true);
+    const image = try h.logBytes();
+    defer testing.allocator.free(image);
+    for (before + 1..image.len) |len| {
+        h.store.deinit();
+        try h.tmp.dir.writeFile(.{ .sub_path = "kv/wal.log", .data = image[0..len] });
+        try h.store.init(testing.allocator, h.path, small);
+        try testing.expectEqual(@as(u64, len - before), h.store.stats.recovered_torn_bytes);
+        try expectNumbered(h.store.backend(), 4);
+    }
+    // The truncated log accepts new batches.
+    try writeNumbered(h.store.backend(), 4, true);
+    try h.reopen();
+    try expectNumbered(h.store.backend(), 5);
+}
+
+test "crash: damage in the middle of the log fails with Corrupt and changes nothing" {
+    var h: Harness = undefined;
+    try h.init(small);
+    defer h.release();
+    for (0..5) |i| try writeNumbered(h.store.backend(), @intCast(i), true);
+    h.store.deinit();
+    const image = try h.logBytes();
+    defer testing.allocator.free(image);
+    for ([_]usize{ 4, @sizeOf(wal.FileHeader) + 5, @sizeOf(wal.FileHeader) + 40, image.len / 2 }) |at| {
+        image[at] ^= 0x10;
+        defer image[at] ^= 0x10;
+        try h.tmp.dir.writeFile(.{ .sub_path = "kv/wal.log", .data = image });
+        try testing.expectError(error.Corrupt, h.store.init(testing.allocator, h.path, small));
+        const after = try h.logBytes();
+        defer testing.allocator.free(after);
+        try testing.expectEqualSlices(u8, image, after);
+    }
+    try h.tmp.dir.writeFile(.{ .sub_path = "kv/wal.log", .data = image });
+    try h.store.init(testing.allocator, h.path, small);
+    defer h.store.deinit();
+    try expectNumbered(h.store.backend(), 5);
+}
+
+test "crash: between manifest swap and log reset the old log is skipped" {
+    var h: Harness = undefined;
+    try h.init(small);
+    defer h.deinit();
+    for (0..5) |i| try writeNumbered(h.store.backend(), @intCast(i), true);
+    const image = try h.logBytes();
+    defer testing.allocator.free(image);
+    try h.store.flush();
+    h.store.deinit();
+    try h.tmp.dir.writeFile(.{ .sub_path = "kv/wal.log", .data = image });
+    try h.store.init(testing.allocator, h.path, small);
+    try expectNumbered(h.store.backend(), 5);
+    try testing.expectEqual(@as(usize, 0), h.store.memtableBytes());
+    try writeNumbered(h.store.backend(), 5, true);
+    try h.reopen();
+    try expectNumbered(h.store.backend(), 6);
+}
+
+test "crash: an unlisted table and a half-written manifest are ignored" {
+    var h: Harness = undefined;
+    try h.init(small);
+    defer h.deinit();
+    for (0..5) |i| try writeNumbered(h.store.backend(), @intCast(i), true);
+    try h.store.flush();
+    h.store.deinit();
+    try h.tmp.dir.writeFile(.{ .sub_path = "kv/accounts/000000000099.sst", .data = "partial" });
+    try h.tmp.dir.writeFile(.{ .sub_path = "kv/MANIFEST.tmp", .data = "partial" });
+    try h.store.init(testing.allocator, h.path, small);
+    try testing.expectError(error.FileNotFound, h.tmp.dir.access("kv/accounts/000000000099.sst", .{}));
+    try writeNumbered(h.store.backend(), 5, true);
+    try h.store.flush();
+    try expectNumbered(h.store.backend(), 6);
+}
+
+test "a missing log, a missing table and a damaged data block are Corrupt" {
+    var h: Harness = undefined;
+    try h.init(small);
+    defer h.release();
+    for (0..5) |i| try writeNumbered(h.store.backend(), @intCast(i), true);
+    try h.store.flush();
+    const table = h.store.columns[0].version.levels[0][0].id;
+    h.store.deinit();
+
+    var name: [64]u8 = undefined;
+    const path = try std.fmt.bufPrint(&name, "kv/accounts/{d:0>12}.sst", .{table});
+    {
+        const file = try h.tmp.dir.openFile(path, .{ .mode = .read_write });
+        defer file.close();
+        try file.pwriteAll("\xee", 8);
+    }
+    try h.store.init(testing.allocator, h.path, small);
+    var out = std.ArrayList(u8){};
+    defer out.deinit(testing.allocator);
+    const store = h.store.backend();
+    try testing.expectError(error.Corrupt, store.get(.accounts, &.{ 0, 0, 0, 1 }, &out, testing.allocator));
+    try testing.expectError(error.Corrupt, store.iterate(testing.allocator, .accounts, ""));
+    h.store.deinit();
+
+    try h.tmp.dir.rename(path, "aside");
+    try testing.expectError(error.Corrupt, h.store.init(testing.allocator, h.path, small));
+    try h.tmp.dir.rename("aside", path);
+    try h.tmp.dir.deleteFile("kv/wal.log");
+    try testing.expectError(error.Corrupt, h.store.init(testing.allocator, h.path, small));
+}
+
+test "every allocation failure leaves the store consistent and leaks nothing" {
+    var fail_at: usize = 0;
+    while (fail_at < 4000) : (fail_at += 7) {
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+        defer testing.allocator.free(path);
+        var failing = testing.FailingAllocator.init(testing.allocator, .{ .fail_index = fail_at });
+        var options = small;
+        options.memtable_bytes = 600;
+        var store: native_flat_kv.NativeFlatKv = undefined;
+        store.init(failing.allocator(), path, options) catch |err| {
+            try testing.expectEqual(error.OutOfMemory, err);
+            continue;
+        };
+        var written: u32 = 0;
+        const failure: ?anyerror = while (written < 30) : (written += 1) {
+            writeNumbered(store.backend(), written, false) catch |err| break err;
+        } else null;
+        store.deinit();
+        if (failure) |err| try testing.expectEqual(error.OutOfMemory, err);
+        try store.init(testing.allocator, path, options);
+        defer store.deinit();
+        try expectNumbered(store.backend(), written);
+        if (!failing.has_induced_failure) break;
+    } else return error.TestUnexpectedResult;
+}
+
+test "a failed manifest swap loses nothing and is retried" {
+    var h: Harness = undefined;
+    var options = small;
+    options.memtable_bytes = 600;
+    try h.init(options);
+    defer h.deinit();
+    const store = h.store.backend();
+    for (0..40) |i| try writeNumbered(store, @intCast(i), true);
+    // A directory in place of the temporary file makes every publish fail.
+    try h.tmp.dir.makePath("kv/MANIFEST.tmp");
+    var written: u32 = 40;
+    for (0..100) |_| {
+        writeNumbered(store, written, true) catch |err| {
+            try testing.expectEqual(error.Io, err);
+            continue;
+        };
+        written += 1;
+    }
+    try testing.expect(h.store.retired.items.len > 0);
+    try expectNumbered(store, written);
+    try h.reopen();
+    try expectNumbered(store, written);
+    try testing.expectError(error.Io, h.store.flush());
+    try h.tmp.dir.deleteDir("kv/MANIFEST.tmp");
+    for (0..40) |_| {
+        try writeNumbered(store, written, true);
+        written += 1;
+    }
+    try expectNumbered(store, written);
+    try h.reopen();
+    try expectNumbered(store, written);
+}
+
+// ---- compaction ----
+
+/// Applies the same random puts, deletes and range deletes to both stores.
+fn churn(random: std.Random, stores: [2]kv.KvBackend, rounds: usize) !void {
+    var value: [120]u8 = undefined;
+    for (0..rounds) |_| {
+        var keys: [16][4]u8 = undefined;
+        var ops: [16]kv.Op = undefined;
+        for (&ops, &keys) |*op, *key| {
+            std.mem.writeInt(u32, key, random.uintLessThan(u32, 6000), .big);
+            const len = random.uintLessThan(usize, value.len);
+            random.bytes(value[0..len]);
+            const column: kv.Column = if (random.boolean()) .accounts else .storage;
+            op.* = .{ .column = column, .key = key, .value = if (random.uintLessThan(u8, 4) == 0) null else key };
+        }
+        // Values share one buffer, so give each batch a distinct payload.
+        random.bytes(&value);
+        for (&ops, 0..) |*op, i| {
+            if (op.value != null) op.value = value[i .. i + 1 + random.uintLessThan(usize, 100)];
+        }
+        const range = random.uintLessThan(u8, 40) == 0;
+        var bounds: [2][4]u8 = undefined;
+        const start = random.uintLessThan(u32, 6000);
+        std.mem.writeInt(u32, &bounds[0], start, .big);
+        std.mem.writeInt(u32, &bounds[1], start + random.uintLessThan(u32, 300), .big);
+        for (stores) |store| {
+            try store.write(&ops, false);
+            if (range) try store.deleteRange(.accounts, &bounds[0], &bounds[1]);
+        }
+    }
+}
+
+fn expectSameContents(expected: kv.KvBackend, actual: kv.KvBackend, column: kv.Column) !void {
+    for ([_]u32{ 0, 1234, 5999, 7000 }) |start| {
+        var key: [4]u8 = undefined;
+        std.mem.writeInt(u32, &key, start, .big);
+        const want = try expected.iterate(testing.allocator, column, &key);
+        defer want.deinit();
+        const got = try actual.iterate(testing.allocator, column, &key);
+        defer got.deinit();
+        while (try want.next()) |entry| {
+            const other = (try got.next()) orelse return error.TestUnexpectedResult;
+            try testing.expectEqualSlices(u8, entry.key, other.key);
+            try testing.expectEqualSlices(u8, entry.value, other.value);
+        }
+        try testing.expect(try got.next() == null);
+    }
+    var want = std.ArrayList(u8){};
+    defer want.deinit(testing.allocator);
+    var got = std.ArrayList(u8){};
+    defer got.deinit(testing.allocator);
+    for (0..6100) |i| {
+        var key: [4]u8 = undefined;
+        std.mem.writeInt(u32, &key, @intCast(i), .big);
+        const found = try expected.get(column, &key, &want, testing.allocator);
+        try testing.expectEqual(found, try actual.get(column, &key, &got, testing.allocator));
+        if (found) try testing.expectEqualSlices(u8, want.items, got.items);
+    }
+}
+
+test "compaction: random churn matches MemKv through flushes, levels and reopens" {
+    var h: Harness = undefined;
+    try h.init(small);
+    defer h.deinit();
+    var model = kv.MemKv.init(testing.allocator);
+    defer model.deinit();
+    var prng = std.Random.DefaultPrng.init(7);
+    const stores = [2]kv.KvBackend{ model.backend(), h.store.backend() };
+    for (0..4) |_| {
+        try churn(prng.random(), stores, 500);
+        try testing.expect(h.store.stats.flushes > 5 and h.store.stats.compactions > 5);
+        try expectSameContents(stores[0], stores[1], .accounts);
+        try expectSameContents(stores[0], stores[1], .storage);
+        try h.reopen();
+        try expectSameContents(stores[0], stores[1], .accounts);
+        try expectSameContents(stores[0], stores[1], .storage);
+    }
+    for (h.store.columns[1].version.levels[1..4]) |level| try testing.expect(level.len > 0);
+}
+
+fn tableFiles(h: *Harness, column: []const u8) !usize {
+    var kv_dir = try h.tmp.dir.openDir("kv", .{});
+    defer kv_dir.close();
+    var dir = try kv_dir.openDir(column, .{ .iterate = true });
+    defer dir.close();
+    var it = dir.iterate();
+    var count: usize = 0;
+    while (try it.next()) |_| count += 1;
+    return count;
+}
+
+test "compaction: levels obey their limits, ascending keys move, deletes reclaim files" {
+    var h: Harness = undefined;
+    try h.init(small);
+    defer h.deinit();
+    const store = h.store.backend();
+    var key: [4]u8 = undefined;
+    const value = "header payload" ** 4;
+    for (0..8000) |i| {
+        std.mem.writeInt(u32, &key, @intCast(i), .big);
+        try store.write(&.{.{ .column = .headers, .key = &key, .value = value }}, false);
+    }
+    try h.store.flush();
+    const version = h.store.columns[@intFromEnum(kv.Column.headers)].version;
+    var live: usize = 0;
+    for (version.levels, 0..) |level, depth| {
+        live += level.len;
+        if (depth + 1 < version_mod.level_count) {
+            try testing.expect(version_mod.weigh(level) < small.level_bytes[depth]);
+        }
+    }
+    try testing.expect(version.levels[4].len > 0);
+    try testing.expect(h.store.stats.moves > 0);
+    try testing.expectEqual(live, try tableFiles(&h, "headers"));
+
+    // An iterator opened before the deletion still reads the files it pinned.
+    const pinned = try store.iterate(testing.allocator, .headers, "");
+    try store.deleteRange(.headers, "", "\xff");
+    for (0..12) |_| {
+        try store.write(&.{.{ .column = .headers, .key = "\x00", .value = "x" }}, false);
+        try h.store.flush();
+    }
+    var seen: usize = 0;
+    while (try pinned.next()) |_| seen += 1;
+    try testing.expectEqual(@as(usize, 8000), seen);
+    pinned.deinit();
+    try expectScan(store, .headers, "", &.{"\x00=x"});
+    try h.reopen();
+    try expectScan(store, .headers, "", &.{"\x00=x"});
+    const after = h.store.columns[@intFromEnum(kv.Column.headers)].version;
+    var kept: usize = 0;
+    for (after.levels) |level| kept += level.len;
+    try testing.expectEqual(kept, try tableFiles(&h, "headers"));
+    try testing.expect(kept * 2 < live);
+}
+
+// ---- concurrency ----
+
+const Reader = struct {
+    store: kv.KvBackend,
+    done: *std.atomic.Value(bool),
+    seed: u64,
+    reads: usize = 0,
+    failure: ?anyerror = null,
+
+    fn run(self: *Reader) void {
+        self.loop() catch |err| {
+            self.failure = err;
+        };
+    }
+
+    fn loop(self: *Reader) !void {
+        var prng = std.Random.DefaultPrng.init(self.seed);
+        var out = std.ArrayList(u8){};
+        defer out.deinit(testing.allocator);
+        while (!self.done.load(.acquire) or self.reads < 2000) : (self.reads += 1) {
+            var key: [4]u8 = undefined;
+            std.mem.writeInt(u32, &key, prng.random().uintLessThan(u32, 2000), .big);
+            if (!try self.store.get(.accounts, &key, &out, testing.allocator)) return error.KeyLost;
+            if (!std.mem.eql(u8, out.items[0..4], &key)) return error.WrongValue;
+            if (self.reads % 64 == 0) try self.checkSnapshot();
+        }
+    }
+
+    /// Every writer batch stores one generation under both ends of a column.
+    fn checkSnapshot(self: *Reader) !void {
+        const it = try self.store.iterate(testing.allocator, .meta, "");
+        defer it.deinit();
+        var first: [8]u8 = undefined;
+        @memcpy(&first, (try it.next() orelse return error.KeyLost).value);
+        const second = try it.next() orelse return error.KeyLost;
+        if (!std.mem.eql(u8, &first, second.value)) return error.TornBatch;
+    }
+};
+
+test "four readers see complete batches while a writer flushes and compacts" {
+    var h: Harness = undefined;
+    try h.init(small);
+    defer h.deinit();
+    const store = h.store.backend();
+    const Writer = struct {
+        fn write(target: kv.KvBackend, i: usize) !void {
+            var key: [4]u8 = undefined;
+            std.mem.writeInt(u32, &key, @intCast(i % 2000), .big);
+            var value: [64]u8 = @splat(0);
+            value[0..4].* = key;
+            var generation: [8]u8 = undefined;
+            std.mem.writeInt(u64, &generation, i, .big);
+            try target.write(&.{
+                .{ .column = .meta, .key = "a", .value = &generation },
+                .{ .column = .accounts, .key = &key, .value = &value },
+                .{ .column = .meta, .key = "z", .value = &generation },
+            }, false);
+        }
+    };
+    for (0..2000) |i| try Writer.write(store, i);
+
+    var done = std.atomic.Value(bool).init(false);
+    var readers: [4]Reader = undefined;
+    var threads: [4]std.Thread = undefined;
+    for (&readers, &threads, 1..) |*reader, *thread, seed| {
+        reader.* = .{ .store = store, .done = &done, .seed = seed };
+        thread.* = try std.Thread.spawn(.{}, Reader.run, .{reader});
+    }
+    const outcome: anyerror!void = for (0..2500) |i| {
+        Writer.write(store, i * 7) catch |err| break err;
+        if (i % 500 == 0) store.setCacheBudget(.accounts, (i % 3) * 32 * 1024);
+    } else {};
+    done.store(true, .release);
+    for (threads) |thread| thread.join();
+    try outcome;
+    for (readers) |reader| {
+        if (reader.failure) |err| return err;
+        try testing.expect(reader.reads >= 2000);
+    }
+    try testing.expect(h.store.stats.compactions > 10);
+}
