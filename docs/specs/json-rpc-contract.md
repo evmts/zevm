@@ -613,7 +613,9 @@ Simulation semantics:
   - requires the upper bound to execute successfully, then binary-searches for the lowest successful gas limit in `[intrinsic, upperBound]`
 - block environment:
   - current-head simulations use the trusted runtime chain ID, coinbase, head block number, head timestamp, gas limit, base fee, blob base fee, and active one-shot block-environment overrides
-  - state-backed simulation is current-head only; selectors that resolve to a non-head block return `-32602`
+  - a past-block simulation runs on the state at the end of the selected block, with that block's header fields and the block hashes before it; pending block-environment overrides do not apply
+  - `eth_call`, `eth_estimateGas`, and `eth_createAccessList` accept any block at or below the head. With `--datadir` the state comes from the recorded pre-images inside the `--history-retention` window; otherwise the node re-executes blocks from genesis. A selector above the head returns `-32602`. In fork mode a past block returns `-32603` because the local node holds no upstream history
+  - `debug_traceCall` is current-head only; a selector that resolves to a non-head block returns `-32602`
   - omitted `gas` defaults to the selected simulation block gas limit
 
 ### 8.3 Submission

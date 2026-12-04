@@ -33,7 +33,7 @@ This page defines trusted-mode core reads and marks the subset that is also avai
 
 Malformed selectors return `-32602`.
 
-For trusted-mode state-backed reads (`eth_getBalance`, `eth_getCode`, `eth_getStorageAt`, `eth_getStorageValues`, `eth_getProof`, and `eth_getTransactionCount`), selectors must resolve to the current local head. `latest`, `pending`, `safe`, and `finalized` are accepted because they alias the head; `earliest` is accepted only while the current head is genesis; numeric selectors are accepted only when equal to the current head. Other resolved non-head selectors return `-32602`.
+For trusted-mode state-backed reads (`eth_getBalance`, `eth_getCode`, `eth_getStorageAt`, `eth_getStorageValues`, `eth_getProof`, and `eth_getTransactionCount`), a selector names the state at the end of any block at or below the current local head. `earliest`, numeric selectors, and canonical block hashes are accepted. A selector above the head returns `-32602`. In fork mode a past-block read fails because the local node holds no upstream history.
 
 ## Shared Read Methods (Trusted + Light)
 
@@ -50,7 +50,7 @@ For this table, the `Errors` column is trusted-mode scoped. In light mode, these
 | `eth_getStorageAt` | `[address, slot, block]` | `Bytes32` | trusted mode: `-32602` malformed address, slot, or selector; light mode: see [Verified Light-Mode Reads](./verified-light-mode-reads) |
 | `eth_getTransactionCount` | `[address, block]` | `QuantityHex` | trusted mode: `-32602` malformed address or selector; light mode: see [Verified Light-Mode Reads](./verified-light-mode-reads) |
 
-Trusted-mode state-backed read selectors follow the current-head-only constraint above.
+Trusted-mode state-backed read selectors follow the rule above.
 
 ## Trusted-Only Read Extensions
 
@@ -78,7 +78,7 @@ These methods are trusted-mode only and return `-32010` in light mode.
 }
 ```
 
-The `block` selector follows the same current-head-only rule as other trusted-mode state-backed reads.
+The `block` selector follows the same rule as other trusted-mode state-backed reads.
 
 ## Managed Accounts (Summary)
 

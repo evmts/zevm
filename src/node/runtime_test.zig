@@ -1,5 +1,6 @@
 const std = @import("std");
 const runtime = @import("runtime.zig");
+const simulation = @import("../rpc/handlers/simulation.zig");
 const genesis = @import("../genesis.zig");
 const block_builder = @import("../block_builder.zig");
 const hardfork_schedule = @import("../hardfork_schedule.zig");
@@ -1542,6 +1543,17 @@ test "readStateAtBlock rejects fork mode for historical blocks" {
     try rt.mineBlocks(2, 1);
     try std.testing.expectEqual(@as(u64, 2), rt.head_block_number);
     try std.testing.expectError(error.HistoricalStateUnavailable, rt.readStateAtBlock(1));
+    var params = try std.json.parseFromSlice(
+        std.json.Value,
+        std.testing.allocator,
+        "[{\"to\":\"0x1000000000000000000000000000000000000001\"},\"0x1\"]",
+        .{},
+    );
+    defer params.deinit();
+    try std.testing.expectError(
+        error.HistoricalStateUnavailable,
+        simulation.handleEthCall(std.testing.allocator, &rt, params.value),
+    );
     const current_state = try rt.readStateAtBlock(2);
     _ = current_state;
 }

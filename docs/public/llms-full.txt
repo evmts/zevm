@@ -2965,7 +2965,7 @@ This page defines trusted-mode core reads and marks the subset that is also avai
 
 Malformed selectors return `-32602`.
 
-For trusted-mode state-backed reads (`eth_getBalance`, `eth_getCode`, `eth_getStorageAt`, `eth_getStorageValues`, `eth_getProof`, and `eth_getTransactionCount`), selectors must resolve to the current local head. `latest`, `pending`, `safe`, and `finalized` are accepted because they alias the head; `earliest` is accepted only while the current head is genesis; numeric selectors are accepted only when equal to the current head. Other resolved non-head selectors return `-32602`.
+For trusted-mode state-backed reads (`eth_getBalance`, `eth_getCode`, `eth_getStorageAt`, `eth_getStorageValues`, `eth_getProof`, and `eth_getTransactionCount`), a selector names the state at the end of any block at or below the current local head. `earliest`, numeric selectors, and canonical block hashes are accepted. A selector above the head returns `-32602`. In fork mode a past-block read fails because the local node holds no upstream history.
 
 ## Shared Read Methods (Trusted + Light)
 
@@ -2982,7 +2982,7 @@ For this table, the `Errors` column is trusted-mode scoped. In light mode, these
 | `eth_getStorageAt` | `[address, slot, block]` | `Bytes32` | trusted mode: `-32602` malformed address, slot, or selector; light mode: see [Verified Light-Mode Reads](./verified-light-mode-reads) |
 | `eth_getTransactionCount` | `[address, block]` | `QuantityHex` | trusted mode: `-32602` malformed address or selector; light mode: see [Verified Light-Mode Reads](./verified-light-mode-reads) |
 
-Trusted-mode state-backed read selectors follow the current-head-only constraint above.
+Trusted-mode state-backed read selectors follow the rule above.
 
 ## Trusted-Only Read Extensions
 
@@ -3010,7 +3010,7 @@ These methods are trusted-mode only and return `-32010` in light mode.
 }
 ```
 
-The `block` selector follows the same current-head-only rule as other trusted-mode state-backed reads.
+The `block` selector follows the same rule as other trusted-mode state-backed reads.
 
 ## Managed Accounts (Summary)
 
@@ -3747,7 +3747,9 @@ Execution outcome semantics:
   - requires the upper bound to execute successfully, then binary-searches for the lowest successful gas limit in `[intrinsic, upperBound]`
 - block environment:
   - current-head simulations use the trusted runtime chain ID, coinbase, head block number, head timestamp, gas limit, base fee, blob base fee, and active one-shot block-environment overrides
-  - state-backed simulation is current-head only; selectors that resolve to a non-head block return `-32602`
+  - a past-block simulation runs on the state at the end of the selected block, with that block's header fields and the block hashes before it; pending block-environment overrides do not apply
+  - `eth_call`, `eth_estimateGas`, and `eth_createAccessList` accept any block at or below the head. With `--datadir` the state comes from the recorded pre-images inside the `--history-retention` window; otherwise the node re-executes blocks from genesis. A selector above the head returns `-32602`. In fork mode a past block returns `-32603` because the local node holds no upstream history
+  - `debug_traceCall` is current-head only; a selector that resolves to a non-head block returns `-32602`
   - omitted `gas` defaults to the selected simulation block gas limit
 
 ## `TransactionRequest`
@@ -3816,10 +3818,10 @@ Simulation selectors use trusted-mode selector semantics:
 
 - `latest`: current local head
 - `pending`, `safe`, `finalized`: aliases of `latest`
-- `earliest`: block `0`, accepted only while the current head is genesis
-- numeric quantity: accepted only when equal to the current local head
+- `earliest`: block `0`
+- numeric quantity: any block at or below the current local head
 
-Malformed selectors and selectors that resolve to a non-head block return `-32602`.
+Malformed selectors and selectors above the head return `-32602`. `debug_traceCall` accepts only the current head.
 
 ## Example: `eth_call`
 
@@ -6111,7 +6113,9 @@ Simulation semantics:
   - requires the upper bound to execute successfully, then binary-searches for the lowest successful gas limit in `[intrinsic, upperBound]`
 - block environment:
   - current-head simulations use the trusted runtime chain ID, coinbase, head block number, head timestamp, gas limit, base fee, blob base fee, and active one-shot block-environment overrides
-  - state-backed simulation is current-head only; selectors that resolve to a non-head block return `-32602`
+  - a past-block simulation runs on the state at the end of the selected block, with that block's header fields and the block hashes before it; pending block-environment overrides do not apply
+  - `eth_call`, `eth_estimateGas`, and `eth_createAccessList` accept any block at or below the head. With `--datadir` the state comes from the recorded pre-images inside the `--history-retention` window; otherwise the node re-executes blocks from genesis. A selector above the head returns `-32602`. In fork mode a past block returns `-32603` because the local node holds no upstream history
+  - `debug_traceCall` is current-head only; a selector that resolves to a non-head block returns `-32602`
   - omitted `gas` defaults to the selected simulation block gas limit
 
 ### 8.3 Submission
@@ -7282,7 +7286,7 @@ Trusted-mode validation:
 - `--genesis`, `--chain-rlp`, `--engine-host`, and `--engine-port` are trusted-mode only
 - `--datadir` persists world state, canonical blocks with receipts, and head metadata in an ordered key-value store under `<datadir>/kv/` (write-ahead log, sorted table files, manifest). Each commit is one fsynced batch, so after a crash the datadir holds all of a commit or none of it. A version-1 datadir (`state.wal`, `chain.wal`, `snapshot.bin`, `meta.json`) is converted on first open. The conversion only reads those files, verifies every imported record, and marks itself complete last, so an interrupted conversion leaves the version-1 datadir usable and the next start repeats it. The version-1 files are then moved to `<datadir>/legacy-v1/` and are never deleted; moving them back restores a datadir the previous release can open. `<datadir>/meta.json` names the layout version: a release that only knows version 1 refuses a converted datadir instead of starting a new chain in it, and this release refuses a version it does not know.
 - `--datadir` is trusted-mode only and cannot be combined with `--fork-url`.
-- With `--datadir`, every commit also records the previous value of each account and storage slot it changed. `eth_getBalance`, `eth_getTransactionCount`, `eth_getCode`, `eth_getStorageAt`, `eth_getStorageValues`, `eth_getProof`, and `eth_simulateV1` at a past block read those records instead of re-executing blocks from genesis. On a chain built only from transactions the results equal block replay. On a chain with dev state overrides they differ by design (next rules).
+- With `--datadir`, every commit also records the previous value of each account and storage slot it changed. `eth_getBalance`, `eth_getTransactionCount`, `eth_getCode`, `eth_getStorageAt`, `eth_getStorageValues`, `eth_getProof`, `eth_call`, `eth_estimateGas`, `eth_createAccessList`, and `eth_simulateV1` at a past block read those records instead of re-executing blocks from genesis. On a chain built only from transactions the results equal block replay. On a chain with dev state overrides they differ by design (next rules).
 - `--history-retention <blocks>` bounds those records to the newest `<blocks>` blocks; `all` keeps every block and `0` records none. A read older than the window, and a read at a block that was committed together with later blocks in one batch (for example the middle blocks of `anvil_mine 3`), is answered by block replay as before.
 - A state override made at an unchanged head (`anvil_setBalance`, `anvil_setStorageAt`, and similar) is part of that head's recorded state. Block replay re-executes transactions only and never sees such an override, so for those chains a block served from the records and a block served by replay can give different values. Within the recorded window every state-backed read of one block uses the records; replay serves only blocks the records cannot answer.
 - RLP chain import preserves header and ommer `extraData` bytes. Imported bodies own the decoded ommer data and release it during body cleanup.

@@ -17,6 +17,9 @@ const init_code = "0x602a60005560006000a06a600760015560006000a000600052600b6015f
 /// CREATE address of the sender's first transaction (nonce 0).
 const contract = "0x5fbdb2315678afecb367f032d93f642f64180aa3";
 
+/// Runtime `return SLOAD(0)`.
+const getter_code = "0x60005460005260206000f3";
+
 const deploy = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"eth_sendTransaction\",\"params\":[{\"from\":\"" ++ sender ++
     "\",\"data\":\"" ++ init_code ++ "\",\"gas\":\"0x30000\"}]}";
 const poke = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"eth_sendTransaction\",\"params\":[{\"from\":\"" ++ sender ++
@@ -156,6 +159,12 @@ const historical_queries = [_][]const u8{
     "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"eth_getProof\",\"params\":[\"" ++ contract ++
         "\",[\"0x0\",\"0x1\"],\"{s}\"]}",
     "{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"eth_getProof\",\"params\":[\"" ++ recipient ++ "\",[],\"{s}\"]}",
+    "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"eth_call\",\"params\":[{\"to\":\"" ++ contract ++
+        "\"},\"{s}\",{\"" ++ contract ++ "\":{\"code\":\"" ++ getter_code ++ "\"}}]}",
+    "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"eth_estimateGas\",\"params\":[{\"from\":\"" ++ sender ++
+        "\",\"to\":\"" ++ contract ++ "\"},\"{s}\"]}",
+    "{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"eth_createAccessList\",\"params\":[{\"from\":\"" ++ sender ++
+        "\",\"to\":\"" ++ contract ++ "\"},\"{s}\"]}",
 };
 
 /// Runs every historical query at every block and returns the joined responses.
@@ -242,4 +251,64 @@ test "history keeps a dev override made at an unchanged head" {
     try std.testing.expectEqual(@as(u256, 0xff), try history_index.storageAt(&rt, 2, target, 5));
     try std.testing.expectEqual(@as(u256, 0xff), try history_index.storageAt(&rt, 3, target, 5));
     try std.testing.expect(try history_index.covers(&rt, 2));
+}
+
+/// Sends `body` and returns the `result` string, owned by `allocator`.
+fn resultString(allocator: std.mem.Allocator, rt: *runtime.NodeRuntime, body: []const u8) ![]u8 {
+    const response = try rpc(allocator, rt, body);
+    defer allocator.free(response);
+    const parsed = try std.json.parseFromSlice(std.json.Value, allocator, response, .{});
+    defer parsed.deinit();
+    const result = parsed.value.object.get("result") orelse {
+        std.log.err("rpc error for {s}: {s}", .{ body, response });
+        return error.RpcFailed;
+    };
+    return allocator.dupe(u8, result.string);
+}
+
+test "historical eth_call reads past contract state from the history index without block replay" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmp.dir.realpathAlloc(allocator, ".");
+    defer allocator.free(path);
+    var rt = try runtime.NodeRuntime.init(allocator, .{ .datadir = path, .history_retention = null });
+    defer rt.deinit();
+
+    // Code and values are dev overrides. Block replay never re-executes those,
+    // so only the history index can return the values expected below.
+    const set_code = "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"anvil_setCode\",\"params\":[\"" ++ contract ++
+        "\",\"" ++ getter_code ++ "\"]}";
+    try send(allocator, &rt, set_code);
+    var block: u64 = 0;
+    while (block < 4) : (block += 1) {
+        var buf: [256]u8 = undefined;
+        const set_slot = try std.fmt.bufPrint(&buf, "{{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"anvil_setStorageAt\"," ++
+            "\"params\":[\"" ++ contract ++ "\",\"0x0\",\"0x{x:0>64}\"]}}", .{0x100 + block});
+        try send(allocator, &rt, set_slot);
+        try send(allocator, &rt, mine_one);
+    }
+    try std.testing.expectEqual(@as(u64, 4), rt.head_block_number);
+    const seq = rt.disk.?.meta.?.seq;
+
+    // Any order, with repeats, so cached states are entered and left as well.
+    for ([_]u64{ 3, 1, 1, 0, 2, 4, 1 }) |number| {
+        if (number < rt.head_block_number) try std.testing.expect(try history_index.covers(&rt, number));
+        var buf: [256]u8 = undefined;
+        const call = try std.fmt.bufPrint(&buf, "{{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"eth_call\"," ++
+            "\"params\":[{{\"to\":\"" ++ contract ++ "\"}},\"0x{x}\"]}}", .{number});
+        const result = try resultString(allocator, &rt, call);
+        defer allocator.free(result);
+        var expected: [66]u8 = undefined;
+        // Slot 0 was set to 0x100 + n while block n was the head; block 4 kept block 3's value.
+        _ = try std.fmt.bufPrint(&expected, "0x{x:0>64}", .{0x100 + @as(u64, @min(number, 3))});
+        try std.testing.expectEqualStrings(&expected, result);
+    }
+    try std.testing.expectEqual(seq, rt.disk.?.meta.?.seq);
+
+    // The same past block by replay: the override contract does not exist there.
+    const hash = rt.blockchain.getCanonicalHash(1) orelse return error.TestMissingBlock;
+    var replayed = try rt.replayStateToBlockHash(hash);
+    defer replayed.deinit();
+    try std.testing.expectEqual(@as(usize, 0), (try replayed.getCode(addressOf(contract))).len);
 }

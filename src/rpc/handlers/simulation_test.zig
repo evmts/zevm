@@ -358,7 +358,7 @@ test "eth_call uses runtime base fee override" {
     try expectCallResultU256(&rt, parsed.value, 42);
 }
 
-test "eth_call rejects non-head selector instead of using current state" {
+test "eth_call at a past block uses that block's state, not the current state" {
     var rt = try runtime.NodeRuntime.init(std.testing.allocator, null);
     defer rt.deinit();
     try rt.mineBlocks(1, 0);
@@ -366,25 +366,77 @@ test "eth_call rejects non-head selector instead of using current state" {
     const target = try parseAddress(TARGET);
     try rt.setCode(target, &RETURN_32_BYTE_42);
 
-    var parsed = try parseJson(
-        \\[{"to":"0x1000000000000000000000000000000000000001"},"0x0"]
-    );
-    defer parsed.deinit();
-
-    try std.testing.expectError(error.InvalidParams, simulation.handleEthCall(std.testing.allocator, &rt, parsed.value));
+    // The code exists only at the head, so the same call at block 0 hits an empty account.
+    for ([_][]const u8{ "0x1", "0x0", "earliest", "latest" }, [_][]const u8{
+        EXPECTED_32_BYTE_42, "0x", "0x", EXPECTED_32_BYTE_42,
+    }) |selector, expected| {
+        var parsed = try parsePastCall(selector);
+        defer parsed.deinit();
+        const result = try simulation.handleEthCall(std.testing.allocator, &rt, parsed.value);
+        defer std.testing.allocator.free(result.string);
+        try std.testing.expectEqualStrings(expected, result.string);
+    }
+    try std.testing.expectEqualSlices(u8, &RETURN_32_BYTE_42, try rt.getCode(target));
 }
 
-test "eth_estimateGas rejects non-head selector instead of using current state" {
+test "simulation rejects a selector above the head" {
     var rt = try runtime.NodeRuntime.init(std.testing.allocator, null);
     defer rt.deinit();
     try rt.mineBlocks(1, 0);
 
+    const allocator = std.testing.allocator;
+    var parsed = try parsePastCall("0x2");
+    defer parsed.deinit();
+    try std.testing.expectError(error.InvalidParams, simulation.handleEthCall(allocator, &rt, parsed.value));
+    try std.testing.expectError(error.InvalidParams, simulation.handleEthEstimateGas(allocator, &rt, parsed.value));
+    try std.testing.expectError(
+        error.InvalidParams,
+        simulation.handleEthCreateAccessList(allocator, &rt, parsed.value),
+    );
+}
+
+test "eth_call at a past block uses that block's header, not pending overrides" {
+    var rt = try runtime.NodeRuntime.init(std.testing.allocator, null);
+    defer rt.deinit();
+    try rt.mineBlocks(2, 7);
+    const past = (try rt.blockchain.getBlockByNumber(1)) orelse return error.TestMissingBlock;
+    rt.dev_runtime.config.next_block_timestamp = past.header.timestamp + 1000;
+
     var parsed = try parseJson(
-        \\[{"from":"0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266","to":"0x70997970C51812dc3A010C7d01b50e0d17dc79C8"},"0x0"]
+        \\[{"to":"0x1000000000000000000000000000000000000001"},"0x1",
+        \\ {"0x1000000000000000000000000000000000000001":{"code":"0x4260005260206000f3"}}]
     );
     defer parsed.deinit();
+    try expectCallResultU256(&rt, parsed.value, past.header.timestamp);
+}
 
-    try std.testing.expectError(error.InvalidParams, simulation.handleEthEstimateGas(std.testing.allocator, &rt, parsed.value));
+test "a failed eth_call at a past block restores the live state" {
+    var rt = try runtime.NodeRuntime.init(std.testing.allocator, null);
+    defer rt.deinit();
+    try rt.mineBlocks(1, 0);
+    const target = try parseAddress(TARGET);
+    try rt.setCode(target, &RETURN_32_BYTE_42);
+
+    var parsed = try parseJson(
+        \\[{"to":"0x1000000000000000000000000000000000000001"},"0x0",
+        \\ {"0x1000000000000000000000000000000000000001":{"code":"0x600160005560006000fd"}}]
+    );
+    defer parsed.deinit();
+    try std.testing.expectError(
+        error.ExecutionFailed,
+        simulation.handleEthCall(std.testing.allocator, &rt, parsed.value),
+    );
+    try std.testing.expectEqualSlices(u8, &RETURN_32_BYTE_42, try rt.getCode(target));
+    // The cached past state was reverted too: no override code, no stored slot.
+    const past = try rt.readStateAtBlock(0);
+    try std.testing.expectEqual(@as(usize, 0), (try past.getCode(target)).len);
+    try std.testing.expectEqual(@as(u256, 0), try past.getStorage(target, 0));
+}
+
+fn parsePastCall(selector: []const u8) !std.json.Parsed(std.json.Value) {
+    var buf: [160]u8 = undefined;
+    const text = try std.fmt.bufPrint(&buf, "[{{\"to\":\"" ++ TARGET ++ "\"}},\"{s}\"]", .{selector});
+    return std.json.parseFromSlice(std.json.Value, std.testing.allocator, text, .{ .allocate = .alloc_always });
 }
 
 test "eth_estimateGas defaults to runtime gas limit" {

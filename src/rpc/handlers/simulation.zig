@@ -379,7 +379,8 @@ fn trustedCallOrEstimate(
     capture_console_logs: bool,
 ) !std.json.Value {
     const selected = if (parsed.block) |block| try resolveTrustedBlockSelector(rt, block) else rt.head_block_number;
-    try ensureCurrentStateSelector(rt, selected);
+    const view = try SelectedState.enter(rt, selected);
+    defer view.leave();
     var hashes: [256][32]u8 = undefined;
     const ctx = try blockContext(rt, selected, &hashes);
     try rt.state.checkpoint();
@@ -670,7 +671,8 @@ pub fn handleEthCreateAccessList(
         try resolveTrustedBlockSelector(rt, block)
     else
         rt.head_block_number;
-    try ensureCurrentStateSelector(rt, selected_block_number);
+    const view = try SelectedState.enter(rt, selected_block_number);
+    defer view.leave();
     var recent_block_hashes: [256][32]u8 = undefined;
     const block_ctx = try blockContext(rt, selected_block_number, &recent_block_hashes);
 
@@ -1326,6 +1328,32 @@ fn resolveTrustedBlockSelector(rt: *const runtime.NodeRuntime, value: std.json.V
     }
     return rpc_parse.resolveTrustedBlockSelector(rt.head_block_number, value);
 }
+
+/// Runs a simulation against the state at the end of one canonical block.
+///
+/// Execution reads `rt.state`, so for a past block `enter` swaps in the state
+/// `readStateAtBlock` rebuilt and `leave` swaps the live state back. Callers
+/// hold the runtime mutex. They checkpoint and revert `rt.state` in between,
+/// because the rebuilt state stays cached for the next read of that block.
+const SelectedState = struct {
+    rt: *runtime.NodeRuntime,
+    /// Null at the head, which executes on the live state in place.
+    past: ?*@FieldType(runtime.NodeRuntime, "state"),
+
+    /// Fails with `InvalidParams` above the head, and with
+    /// `HistoricalStateUnavailable` for a past block in fork mode.
+    fn enter(rt: *runtime.NodeRuntime, block_number: u64) !SelectedState {
+        const selected = try rt.readStateAtBlock(block_number);
+        if (selected == &rt.state) return .{ .rt = rt, .past = null };
+        std.mem.swap(@TypeOf(rt.state), &rt.state, selected);
+        return .{ .rt = rt, .past = selected };
+    }
+
+    fn leave(self: SelectedState) void {
+        const past = self.past orelse return;
+        std.mem.swap(@TypeOf(self.rt.state), &self.rt.state, past);
+    }
+};
 
 fn ensureCurrentStateSelector(rt: *const runtime.NodeRuntime, block_number: u64) !void {
     if (block_number != rt.head_block_number) return error.InvalidParams;
@@ -2560,7 +2588,11 @@ fn blockContext(
         else
             rt.blob_base_fee,
     };
-    var effective = block_builder.blockContextWithEnvironmentOverrides(&rt.dev_runtime, ctx);
+    // Pending overrides describe the next block, so a past block keeps its header.
+    var effective = if (block_number == rt.head_block_number)
+        block_builder.blockContextWithEnvironmentOverrides(&rt.dev_runtime, ctx)
+    else
+        ctx;
     effective.block_hashes = try rt.recentBlockHashesForExecution(effective.block_number, recent_block_hashes);
     return effective;
 }
