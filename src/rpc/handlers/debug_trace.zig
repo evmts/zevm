@@ -118,7 +118,7 @@ pub fn handle(
     params: ?std.json.Value,
 ) !std.json.Value {
     const request = try parseRequest(method, params);
-    if (rt.mode == .light) return error.ModeUnsupported;
+    if (rt.isLightMode()) return error.ModeUnsupported;
     const single = method == .debug_traceTransaction;
     const location = if (single)
         rt.receipt_index.locateByTxHash(try rpc_parse.parseHash32Value(request.selector)) orelse

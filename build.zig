@@ -186,49 +186,74 @@ pub fn build(b: *std.Build) void {
     }
     wasm_ecmult_window = std.math.clamp(requested_ecmult_window, 2, 15);
     const wasm_deps = voltaireDependency(b, wasm_target, .ReleaseSmall);
-    const wasm_modules = createModuleSet(b, wasm_target, .ReleaseSmall, "zevm_browser", wasm_deps, configureRustCrypto(b, wasm_target, "wasm32-unknown-unknown", .ReleaseSmall, wasm_deps, true), false, null);
-    const wasm_root = createCBindingsModule(b, wasm_target, .ReleaseSmall, wasm_modules);
-    wasm_root.root_source_file = b.path("src/browser.zig");
-    wasm_root.strip = b.option(bool, "wasm-strip", "Strip the browser reactor name section (default: true)") orelse true;
-    wasm_root.single_threaded = true;
-    wasm_root.export_symbol_names = &.{
-        "zevm_alloc",
-        "zevm_free",
-        "zevm_node_create",
-        "zevm_node_destroy",
-        "zevm_node_rpc",
-        "zevm_node_free_response",
-        "zevm_light_create",
-        "zevm_light_destroy",
-        "zevm_light_begin",
-        "zevm_light_step",
-        "zevm_light_respond",
-        "zevm_light_status_json",
-    };
-    // Voltaire builds this archive with __BLST_PORTABLE__ and __BLST_NO_ASM__ for WASM.
-    wasm_root.linkLibrary(wasm_deps.artifact("blst"));
-    const reactor = b.addExecutable(.{ .name = "zevm", .root_module = wasm_root });
-    reactor.entry = .disabled;
-    reactor.wasi_exec_model = .reactor;
-    reactor.linkLibC();
-    reactor.root_module.linkLibrary(wasm_modules.rust_crypto.secp256k1);
-    const wasm_install = b.addInstallFile(reactor.getEmittedBin(), "npm/browser/zevm.wasm");
-    b.step("wasm", "Build the browser execution reactor").dependOn(&wasm_install.step);
-    // Release size pass. Binaryen is a host tool, not a Zig dependency: the step
-    // fails with a spawn error naming `wasm-opt` when it is not on PATH.
-    const wasm_opt = b.addSystemCommand(&.{
-        "wasm-opt",             "-Oz",
-        "--enable-bulk-memory", "--enable-nontrapping-float-to-int",
-        "--enable-sign-ext",    "--enable-mutable-globals",
-        "--enable-multivalue",
+    const wasm_rust_crypto = configureRustCrypto(b, wasm_target, "wasm32-unknown-unknown", .ReleaseSmall, wasm_deps, true);
+    const wasm_strip = b.option(bool, "wasm-strip", "Strip the browser reactor name section (default: true)") orelse true;
+    // Binaryen is a host tool, not a Zig dependency. Default: optimize the
+    // installed reactors when a `wasm-opt` that accepts `--skip-pass` is on
+    // PATH (tested: Binaryen version_116 and version_123); -Dwasm-opt=true requires one.
+    const wasm_opt_mode = b.option(bool, "wasm-opt", "Run Binaryen wasm-opt -Oz on zevm.wasm and zevm-light.wasm (default: when a wasm-opt with --skip-pass is on PATH)");
+    const wasm_opt_program = findWasmOpt(b);
+    const run_wasm_opt = wasm_opt_mode orelse (wasm_opt_program != null);
+    const wasm_opt_missing: ?*std.Build.Step = if (wasm_opt_program == null)
+        &b.addFail("wasm-opt: put a Binaryen wasm-opt that accepts --skip-pass on PATH, or pass -Dwasm-opt=false").step
+    else
+        null;
+
+    // Combined reactor: trusted dev node, blob KZG, and the light client.
+    const reactor = addBrowserReactor(b, wasm_target, wasm_deps, wasm_rust_crypto, .{
+        .name = "zevm",
+        .root_source = "src/browser.zig",
+        .light_only = false,
+        .strip = wasm_strip,
+        .exports = &.{
+            "zevm_alloc",
+            "zevm_free",
+            "zevm_node_create",
+            "zevm_node_destroy",
+            "zevm_node_rpc",
+            "zevm_node_free_response",
+            "zevm_light_create",
+            "zevm_light_destroy",
+            "zevm_light_begin",
+            "zevm_light_step",
+            "zevm_light_respond",
+            "zevm_light_status_json",
+        },
     });
-    wasm_opt.setName("wasm-opt -Oz zevm.wasm");
-    wasm_opt.addFileArg(reactor.getEmittedBin());
-    const wasm_opt_out = wasm_opt.addPrefixedOutputFileArg("-o", "zevm.wasm");
+    const reactor_bin = if (run_wasm_opt) addWasmOpt(b, wasm_opt_program, reactor.getEmittedBin(), "zevm.wasm") else reactor.getEmittedBin();
+    const wasm_install = b.addInstallFile(reactor_bin, "npm/browser/zevm.wasm");
+    if (run_wasm_opt) if (wasm_opt_missing) |failure| wasm_install.step.dependOn(failure);
+    b.step("wasm", "Build the browser execution reactor (wasm-opt -Oz when available)").dependOn(&wasm_install.step);
+    // Explicit optimized copy; fails when no suitable wasm-opt is on PATH.
     // A separate file: `zig build wasm wasm-opt` must not race two installs to one path.
-    const wasm_opt_install = b.addInstallFile(wasm_opt_out, "npm/browser/zevm.opt.wasm");
+    const wasm_opt_install = b.addInstallFile(addWasmOpt(b, wasm_opt_program, reactor.getEmittedBin(), "zevm.wasm"), "npm/browser/zevm.opt.wasm");
+    if (wasm_opt_missing) |failure| wasm_opt_install.step.dependOn(failure);
     b.step("wasm-opt", "Also write npm/browser/zevm.opt.wasm via Binaryen wasm-opt -Oz (needs wasm-opt on PATH)")
         .dependOn(&wasm_opt_install.step);
+
+    // Light-only reactor: `light_only_wasm` comptime-removes trusted mode.
+    const light_reactor = addBrowserReactor(b, wasm_target, wasm_deps, wasm_rust_crypto, .{
+        .name = "zevm-light",
+        .root_source = "src/browser_light_entry.zig",
+        .light_only = true,
+        .strip = wasm_strip,
+        .exports = &.{
+            "zevm_alloc",
+            "zevm_free",
+            "zevm_node_free_response",
+            "zevm_light_create",
+            "zevm_light_destroy",
+            "zevm_light_begin",
+            "zevm_light_step",
+            "zevm_light_respond",
+            "zevm_light_status_json",
+        },
+    });
+    const light_bin = if (run_wasm_opt) addWasmOpt(b, wasm_opt_program, light_reactor.getEmittedBin(), "zevm-light.wasm") else light_reactor.getEmittedBin();
+    const wasm_light_install = b.addInstallFile(light_bin, "npm/browser/zevm-light.wasm");
+    if (run_wasm_opt) if (wasm_opt_missing) |failure| wasm_light_install.step.dependOn(failure);
+    b.step("wasm-light", "Build the light-client-only browser reactor (wasm-opt -Oz when available)")
+        .dependOn(&wasm_light_install.step);
     const rust_target = rustTargetTriple(target) orelse {
         const failure = b.addFail(if (target.result.cpu.arch == .wasm64)
             "ZEVM does not support wasm64"
@@ -242,7 +267,7 @@ pub fn build(b: *std.Build) void {
 
     const voltaire = voltaireDependency(b, target, optimize);
     const rust_crypto = configureRustCrypto(b, target, rust_target, optimize, voltaire, skip_rust_build);
-    const modules = createModuleSet(b, target, optimize, "zevm", voltaire, rust_crypto, default_use_guillotine, guillotine_root);
+    const modules = createModuleSet(b, target, optimize, "zevm", voltaire, rust_crypto, default_use_guillotine, guillotine_root, false);
     const mod = modules.zevm_mod;
 
     const exe = addZevmCli(b, target, optimize, modules, want_lto);
@@ -737,7 +762,7 @@ pub fn build(b: *std.Build) void {
             rust_crypto
         else
             configureRustCrypto(b, target, rust_target, release_optimize, release_voltaire, skip_rust_build);
-        const release_modules = createModuleSet(b, target, release_optimize, "zevm_release", release_voltaire, release_rust_crypto, default_use_guillotine, guillotine_root);
+        const release_modules = createModuleSet(b, target, release_optimize, "zevm_release", release_voltaire, release_rust_crypto, default_use_guillotine, guillotine_root, false);
         if (release_name) |name| {
             const release_exe = addZevmCli(b, target, release_optimize, release_modules, release_want_lto);
             release_exe.root_module.strip = true;
@@ -1081,6 +1106,7 @@ fn createModuleSet(
     rust_crypto: RustCrypto,
     default_use_guillotine: bool,
     guillotine_root: ?std.Build.LazyPath,
+    light_only_wasm: bool,
 ) ModuleSet {
     const enable_guillotine = guillotine_root != null;
     const primitives_mod = voltaire.module("primitives");
@@ -1104,6 +1130,7 @@ fn createModuleSet(
     const zevm_build_options = b.addOptions();
     zevm_build_options.addOption(bool, "default_use_guillotine", default_use_guillotine);
     zevm_build_options.addOption(bool, "enable_guillotine", enable_guillotine);
+    zevm_build_options.addOption(bool, "light_only_wasm", light_only_wasm);
     const zevm_build_options_mod = zevm_build_options.createModule();
 
     // Import the maintained interpreter sources using the same Voltaire modules
@@ -1281,14 +1308,26 @@ fn addSecp256k1Library(
             .link_libc = true,
         }),
     });
-    const flags: []const []const u8 = &.{
+    const is_wasm = target.result.cpu.arch == .wasm32;
+    const common_flags = [_][]const u8{
         "-std=c89",
         "-DENABLE_MODULE_RECOVERY=1",
-        b.fmt("-DECMULT_WINDOW_SIZE={d}", .{if (target.result.cpu.arch == .wasm32) wasm_ecmult_window else 15}),
+        b.fmt("-DECMULT_WINDOW_SIZE={d}", .{if (is_wasm) wasm_ecmult_window else 15}),
         "-DECMULT_GEN_PREC_BITS=4",
         "-DSECP256K1_STATIC",
         "-fno-sanitize=undefined",
     };
+    // WASM: src/secp256k1_c.zig supplies abort-only default callbacks, so the
+    // reactor links no libc printf. wasm32 has native i64 multiply but emulates
+    // __int128, so the 10x26 field is 4.4x smaller (133 KiB -> 30 KiB of code)
+    // and recovers senders about 2x faster than the 5x52 field.
+    const flags: []const []const u8 = if (is_wasm)
+        b.dupeStrings(&(common_flags ++ [_][]const u8{
+            "-DUSE_EXTERNAL_DEFAULT_CALLBACKS=1",
+            "-DUSE_FORCE_WIDEMUL_INT64=1",
+        }))
+    else
+        b.dupeStrings(&common_flags);
     lib.root_module.addCSourceFiles(.{
         .root = voltaire.path("packages/voltaire-zig/lib/libwally-core/src/secp256k1/src"),
         .files = &.{ "secp256k1.c", "precomputed_ecmult.c", "precomputed_ecmult_gen.c" },
@@ -1470,6 +1509,83 @@ fn addZevmCli(
     if (want_lto) exe.want_lto = true;
     linkRustSupport(exe, target, modules.rust_crypto);
     return exe;
+}
+
+const BrowserReactorOptions = struct {
+    name: []const u8,
+    root_source: []const u8,
+    light_only: bool,
+    strip: bool,
+    exports: []const []const u8,
+};
+
+/// One WASI reactor per entry point. Each gets its own module set so the
+/// `light_only_wasm` build option can differ between reactors.
+fn addBrowserReactor(
+    b: *std.Build,
+    wasm_target: std.Build.ResolvedTarget,
+    wasm_deps: *std.Build.Dependency,
+    rust_crypto: RustCrypto,
+    options: BrowserReactorOptions,
+) *std.Build.Step.Compile {
+    const module_name = b.fmt("zevm_browser_{s}", .{if (options.light_only) "light" else "full"});
+    const modules = createModuleSet(b, wasm_target, .ReleaseSmall, module_name, wasm_deps, rust_crypto, false, null, options.light_only);
+    const root = createCBindingsModule(b, wasm_target, .ReleaseSmall, modules);
+    root.root_source_file = b.path(options.root_source);
+    root.strip = options.strip;
+    root.single_threaded = true;
+    root.export_symbol_names = options.exports;
+    // Voltaire builds this archive with __BLST_PORTABLE__ and __BLST_NO_ASM__ for WASM.
+    root.linkLibrary(wasm_deps.artifact("blst"));
+    const reactor = b.addExecutable(.{ .name = options.name, .root_module = root });
+    reactor.entry = .disabled;
+    reactor.wasi_exec_model = .reactor;
+    reactor.linkLibC();
+    reactor.root_module.linkLibrary(modules.rust_crypto.secp256k1);
+    return reactor;
+}
+
+/// Returns the `wasm-opt` on PATH when it supports `--skip-pass`.
+fn findWasmOpt(b: *std.Build) ?[]const u8 {
+    const path = b.findProgram(&.{"wasm-opt"}, &.{}) catch return null;
+    const result = std.process.Child.run(.{
+        .allocator = b.allocator,
+        .argv = &.{ path, "--help" },
+        .max_output_bytes = 1 << 20,
+    }) catch return null;
+    if (std.mem.indexOf(u8, result.stdout, "--skip-pass") == null) return null;
+    return path;
+}
+
+/// Binaryen size pass shared by both reactors. Two -Oz defaults slow the EVM
+/// interpreter loop in V8 (200k-iteration eth_call, 2.88 ms unoptimized):
+/// inlining every single-caller function makes the dispatch function so large
+/// that tier-up to TurboFan lags (7.2 ms), and `remove-unused-brs` costs 3%
+/// even in TurboFan (2.96 ms). Without both: 2.87 ms, 1.4 KB more gzip.
+fn addWasmOpt(
+    b: *std.Build,
+    program: ?[]const u8,
+    input: std.Build.LazyPath,
+    basename: []const u8,
+) std.Build.LazyPath {
+    const run = b.addSystemCommand(&.{
+        program orelse "wasm-opt",
+        "-Oz",
+        "--one-caller-inline-max-function-size=0",
+        "--skip-pass=remove-unused-brs",
+        "--enable-bulk-memory",
+        "--enable-nontrapping-float-to-int",
+        "--enable-sign-ext",
+        "--enable-mutable-globals",
+        "--enable-multivalue",
+        "--strip-debug",
+        "--strip-producers",
+    });
+    run.setName(b.fmt("wasm-opt -Oz {s}", .{basename}));
+    run.addFileArg(input);
+    // Binaryen parses `-o <path>` as two arguments; `-o<path>` is an unknown option.
+    run.addArg("-o");
+    return run.addOutputFileArg(basename);
 }
 
 fn createCBindingsModule(

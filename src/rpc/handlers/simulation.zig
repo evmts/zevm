@@ -365,7 +365,7 @@ pub fn handleEthCall(
 ) !std.json.Value {
     clearLastExecutionErrorData();
     clearLastSimulationRpcError();
-    if (rt.mode == .light) return handleLightSimulation(allocator, rt, params, .call);
+    if (rt.isLightMode()) return handleLightSimulation(allocator, rt, params, .call);
     var parsed = try parseCallParams(allocator, params);
     defer parsed.deinit(allocator);
     return trustedCallOrEstimate(allocator, rt, parsed, .call, true);
@@ -650,7 +650,7 @@ pub fn handleEthEstimateGasWithOptions(
 ) !std.json.Value {
     clearLastExecutionErrorData();
     clearLastSimulationRpcError();
-    if (rt.mode == .light) return handleLightSimulation(allocator, rt, params, .estimate_gas);
+    if (rt.isLightMode()) return handleLightSimulation(allocator, rt, params, .estimate_gas);
     var parsed = try parseCallParams(allocator, params);
     defer parsed.deinit(allocator);
     return trustedCallOrEstimate(allocator, rt, parsed, .estimate_gas, options.capture_console_logs);
@@ -663,7 +663,7 @@ pub fn handleEthCreateAccessList(
 ) !std.json.Value {
     clearLastExecutionErrorData();
     clearLastSimulationRpcError();
-    if (rt.mode == .light) return handleLightSimulation(allocator, rt, params, .create_access_list);
+    if (rt.isLightMode()) return handleLightSimulation(allocator, rt, params, .create_access_list);
     var parsed = try parseCreateAccessListParams(allocator, params);
     defer parsed.deinit(allocator);
 

@@ -159,21 +159,30 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: 22
-      - name: Build and exercise browser artifact
+      - name: Install Binaryen wasm-opt
+        run: |
+          # Pinned: the light reactor's 475 KB gzip budget is measured after wasm-opt -Oz.
+          curl -fsSL https://github.com/WebAssembly/binaryen/releases/download/version_123/binaryen-version_123-x86_64-linux.tar.gz \
+            | tar -xz -C "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/binaryen-version_123/bin" >> "$GITHUB_PATH"
+      - name: Build and exercise browser artifacts
         working-directory: zevm
         run: |
           bash tools/install-jj.sh
           export PATH="$HOME/.local/bin:$PATH"
           bash tools/checkout-native.sh
           rustup target add wasm32-unknown-unknown
-          zig build wasm
+          zig build wasm wasm-light -Dwasm-opt=true
           npm --prefix npm/zevm run build
           node npm/zevm/scripts/browser-smoke.mjs
           node npm/zevm/scripts/chromium-smoke.mjs
+          node tools/measure_artifacts.mjs --wasm-only --wasm zig-out/npm/browser/zevm.wasm
       - uses: actions/upload-artifact@v4
         with:
           name: browser
-          path: zevm/zig-out/npm/browser/zevm.wasm
+          path: |
+            zevm/zig-out/npm/browser/zevm.wasm
+            zevm/zig-out/npm/browser/zevm-light.wasm
           if-no-files-found: error
 
   pack:
@@ -199,6 +208,7 @@ jobs:
           cd "$dir"
           node --input-type=module -e "import { NativeNode } from '@evmts/zevm'; const n = new NativeNode(); n.close()"
           node --conditions=browser --input-type=module -e "import { createWasmBackend } from '@evmts/zevm'; import {readFile} from 'node:fs/promises'; const n = await createWasmBackend({wasm:await readFile(new URL(import.meta.resolve('@evmts/zevm/zevm.wasm')))}); n.close()"
+          node --conditions=browser --input-type=module -e "import { readFile } from 'node:fs/promises'; const m = await WebAssembly.compile(await readFile(new URL(import.meta.resolve('@evmts/zevm/zevm-light.wasm')))); if (!WebAssembly.Module.exports(m).some((e) => e.name === 'zevm_light_create')) throw new Error('zevm-light.wasm lacks the light-client ABI')"
       - uses: actions/upload-artifact@v4
         with:
           name: npm-tarballs

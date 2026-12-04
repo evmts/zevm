@@ -1,24 +1,33 @@
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
-import { createWasmBackend } from "../src/browser.js";
-import { testLightClient } from "./browser-light-smoke.mjs";
+import { gzipSync } from "node:zlib";
+import { createWasmBackend, createWasmLightClient } from "../src/browser.js";
+import { createTransaction, lightMethodTranscript, testLightClient } from "./browser-light-smoke.mjs";
 
-// ZEVM_WASM selects another build of the reactor, such as zig-out/npm/browser/zevm.opt.wasm.
+// ZEVM_WASM selects another build of the combined reactor, such as zig-out/npm/browser/zevm.opt.wasm.
+// ZEVM_LIGHT_WASM selects another build of the light-only reactor.
 const wasmFile = process.env.ZEVM_WASM ?? new URL("../../../zig-out/npm/browser/zevm.wasm", import.meta.url);
+const lightWasmFile = process.env.ZEVM_LIGHT_WASM ??
+  new URL("../../../zig-out/npm/browser/zevm-light.wasm", import.meta.url);
+// Half of the 948 KB gzip combined reactor this split replaced (gzip -9, decimal KB).
+const LIGHT_GZIP_BUDGET = 475_000;
 const wasmBytes = await readFile(wasmFile);
 const wasm = await WebAssembly.compile(wasmBytes);
 const wasiFunctions = new Set([
   "clock_time_get", "fd_close", "fd_fdstat_get", "fd_filestat_get", "fd_pwrite",
   "fd_prestat_get", "fd_prestat_dir_name", "fd_read", "fd_seek", "fd_write", "path_open", "proc_exit",
 ]);
-for (const { module, name, kind } of WebAssembly.Module.imports(wasm)) {
-  assert.equal(kind, "function");
-  assert.ok(
-    module === "wasi_snapshot_preview1" && wasiFunctions.has(name) ||
-    module === "env" && ["js_opcode_callback", "js_precompile_callback"].includes(name),
-    `Unexpected ZEVM WASM import: ${module}.${name}`,
-  );
+function checkImports(module) {
+  for (const { module: namespace, name, kind } of WebAssembly.Module.imports(module)) {
+    assert.equal(kind, "function");
+    assert.ok(
+      namespace === "wasi_snapshot_preview1" && wasiFunctions.has(name) ||
+      namespace === "env" && ["js_opcode_callback", "js_precompile_callback"].includes(name),
+      `Unexpected ZEVM WASM import: ${namespace}.${name}`,
+    );
+  }
 }
+checkImports(wasm);
 await testBlobTransaction();
 const node = await createWasmBackend({ wasm });
 const other = await createWasmBackend({ wasm, chainId: 1 });
@@ -64,6 +73,7 @@ assert.throws(() => node.rpc("{}"), /closed/);
 console.log("browser reactor execution smoke passed");
 await testLightClient(wasm);
 console.log("browser light-client sync, proof and mutation replay smoke passed");
+await testLightOnlyReactor();
 
 // Sends the public execution-apis blob transaction (one blob with its KZG commitment and proof)
 // through eth_sendRawTransaction. Acceptance requires the reactor to load its KZG settings and
@@ -117,4 +127,49 @@ async function testBlobTransaction() {
   } finally {
     backend.close();
   }
+}
+
+// zevm-light.wasm: the same light client without the trusted dev node or blob KZG.
+async function testLightOnlyReactor() {
+  const lightBytes = await readFile(lightWasmFile);
+  const gzipBytes = gzipSync(lightBytes, { level: 9 }).length;
+  assert.ok(gzipBytes <= LIGHT_GZIP_BUDGET, `zevm-light.wasm is ${gzipBytes} gzip bytes; budget ${LIGHT_GZIP_BUDGET}`);
+  const lightWasm = await WebAssembly.compile(lightBytes);
+  checkImports(lightWasm);
+  assert.deepEqual(WebAssembly.Module.exports(lightWasm).map(({ name }) => name).sort(), [
+    "_initialize", "memory", "zevm_alloc", "zevm_free", "zevm_light_begin", "zevm_light_create",
+    "zevm_light_destroy", "zevm_light_respond", "zevm_light_status_json", "zevm_light_step",
+    "zevm_node_free_response",
+  ]);
+  await assert.rejects(createWasmBackend({ wasm: lightWasm }), /zevm_node_create is not a function/);
+
+  await testLightClient(lightWasm, wasm);
+
+  // Every light method answers byte-for-byte like the combined reactor in light mode.
+  const transaction = await createTransaction(wasm);
+  const combined = await lightMethodTranscript(wasm, transaction);
+  const lightOnly = await lightMethodTranscript(lightWasm, transaction);
+  assert.deepEqual(lightOnly, combined);
+  const byId = Object.fromEntries(lightOnly.responses.map((response) => [response.id, response]));
+  assert.equal(lightOnly.status.ready, true);
+  assert.equal(byId[8].result, `0x${"00".repeat(31)}2a`, "eth_call executes init code");
+  assert.equal(byId[9].result, "0xe3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855", "SHA-256 precompile");
+  assert.equal(byId[10].result, "0xdeadbeef", "identity precompile");
+  assert.equal(byId[14].result, "0x5208", "eth_estimateGas for a plain transfer");
+  assert.equal(byId[30].result, transaction.hash, "eth_sendRawTransaction relays");
+  for (const id of [25, 26, 27, 28]) assert.equal(byId[id].error?.code, -32010, `light mode rejects request ${id}`);
+
+  // With no `wasm`, createWasmLightClient fetches zevm-light.wasm next to browser.js.
+  const fetched = [];
+  const client = await createWasmLightClient({
+    consensusRpcUrl: "https://consensus.example/",
+    executionRpcUrl: "https://execution.example/",
+    async fetch(input) {
+      fetched.push(String(input));
+      return new Response(lightBytes, { headers: { "Content-Type": "application/wasm" } });
+    },
+  });
+  client.close();
+  assert.deepEqual(fetched.map((url) => url.split("/").pop()), ["zevm-light.wasm"]);
+  console.log(`browser light-only reactor smoke passed (${gzipBytes} gzip bytes, budget ${LIGHT_GZIP_BUDGET})`);
 }

@@ -5,9 +5,10 @@ const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 const defaultFetch = (...args) => globalThis.fetch(...args);
 
-async function instantiate(wasm, fetcher) {
+// `defaultAsset` is fetched next to this module when the caller passes no `wasm`.
+async function instantiate(wasm, fetcher, defaultAsset) {
   if (wasm === undefined) {
-    const wasmURL = new URL("./zevm.wasm", import.meta.url);
+    const wasmURL = new URL(defaultAsset, import.meta.url);
     const response = await fetcher(wasmURL);
     if (!response.ok) throw new Error(`Failed to fetch ZEVM wasm (HTTP ${response.status})`);
     wasm = await response.arrayBuffer();
@@ -128,7 +129,7 @@ function requireSuccess(result, operation) {
 
 export async function createWasmBackend({ chainId = 31337, wasm } = {}) {
   if (!Number.isSafeInteger(chainId) || chainId < 1) throw new RangeError("chainId must be a positive safe integer");
-  let api = await instantiate(wasm, defaultFetch);
+  let api = await instantiate(wasm, defaultFetch, "./zevm.wasm");
   const memory = reactorMemory(api);
   const config = encoder.encode(JSON.stringify({ chain_id: chainId }) + "\0");
   let handle = memory.withBytes(config, (ptr) => api.zevm_node_create(ptr));
@@ -195,7 +196,8 @@ export async function createWasmLightClient({
     checkpoint: checkpoint?.toLowerCase(),
   }) + "\0");
 
-  let api = await instantiate(wasm, fetcher);
+  // zevm-light.wasm carries only light mode; a caller-supplied zevm.wasm also works.
+  let api = await instantiate(wasm, fetcher, "./zevm-light.wasm");
   if (typeof api.zevm_light_create !== "function") throw new Error("ZEVM WASM lacks the light-client ABI");
   const memory = reactorMemory(api);
   let handle = memory.withBytes(config, (ptr) => api.zevm_light_create(ptr));

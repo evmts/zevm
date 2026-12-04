@@ -2,7 +2,6 @@
 //! between reactor calls. Every step runs with the same inputs and clock.
 const std = @import("std");
 const browser_http = @import("browser_http.zig");
-const embedded_node = @import("embedded_node.zig");
 const light_endpoints = @import("light_endpoints.zig");
 const node = @import("node/node.zig");
 const node_runtime = @import("node/runtime.zig");
@@ -177,8 +176,15 @@ export fn zevm_light_respond(
 
 export fn zevm_light_status_json(client: ?*LightClient, output: ?*?[*]u8, length: ?*usize) c_int {
     const self = client orelse return invalid;
+    const out = output orelse return invalid;
+    const len = length orelse return invalid;
+    out.* = null;
+    len.* = 0;
     const request = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"zevm_lightSyncStatus\"}";
-    return embedded_node.zevm_node_rpc(self.node.runtime(), request.ptr, request.len, output, length);
+    // The light-only reactor has no `zevm_node_rpc`; dispatch through this client's handlers.
+    const response = rpc_pipeline.handleJsonRpcBytes(allocator, request, &self.handlers, .{}) catch return failed;
+    if (response) |bytes| setOutput(out, len, bytes);
+    return ok;
 }
 
 fn syncStep(self: *LightClient) !?[]u8 {
@@ -259,4 +265,20 @@ test "browser light rejects credentials and non-HTTP URLs anywhere in an endpoin
     try std.testing.expect(!validEndpointList("https://beacon.example, http://user@localhost:5052"));
     try std.testing.expect(!validEndpointList("https://beacon.example, ftp://other.example"));
     try std.testing.expect(!validEndpointList("https://beacon.example/#fragment"));
+}
+
+test "browser light status JSON dispatches through the client's own handlers" {
+    const config = "{\"consensus_rpc_url\":\"https://beacon.example/\",\"execution_rpc_url\":\"https://rpc.example/\"," ++
+        "\"checkpoint\":\"0x" ++ "5a" ** 32 ++ "\"}";
+    const client = zevm_light_create(config) orelse return error.TestUnexpectedResult;
+    defer zevm_light_destroy(client);
+
+    var output: ?[*]u8 = null;
+    var length: usize = 0;
+    try std.testing.expectEqual(@as(c_int, ok), zevm_light_status_json(client, &output, &length));
+    const bytes = (output orelse return error.TestUnexpectedResult)[0..length];
+    defer allocator.free(bytes);
+    try std.testing.expect(std.mem.indexOf(u8, bytes, "\"status\":\"syncing\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, bytes, "\"lastCheckpoint\":\"0x" ++ "5a" ** 32 ++ "\"") != null);
+    try std.testing.expectEqual(@as(c_int, invalid), zevm_light_status_json(client, null, &length));
 }

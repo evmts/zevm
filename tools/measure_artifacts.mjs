@@ -19,7 +19,9 @@ let safeBin = "zig-out/meas-safe/bin/zevm";
 let smallBin = "zig-out/meas-small/bin/zevm";
 let cffiDir = "zig-out/meas-cffi/lib";
 let wasmPath = "zig-out/meas-wasm/npm/browser/zevm.wasm";
-// --wasm-only measures the browser reactor alone: no native binaries are read or started.
+// Default: zevm-light.wasm beside --wasm. Measured when present.
+let wasmLightPath = null;
+// --wasm-only measures the browser reactors alone: no native binaries are read or started.
 let wasmOnly = false;
 
 for (let i = 0; i < args.length; i++) {
@@ -31,8 +33,10 @@ for (let i = 0; i < args.length; i++) {
   else if (a === "--small-bin") smallBin = args[++i];
   else if (a === "--cffi-dir") cffiDir = args[++i];
   else if (a === "--wasm") wasmPath = args[++i];
+  else if (a === "--wasm-light") wasmLightPath = args[++i];
   else if (a === "--wasm-only") wasmOnly = true;
 }
+wasmLightPath ??= path.join(path.dirname(wasmPath), "zevm-light.wasm");
 
 function fmtBytes(n) {
   if (n == null) return "n/a";
@@ -383,13 +387,17 @@ const report = {
   schemaVersion: "zevm-artifacts.v1",
   timestamp: new Date().toISOString(),
   platform: `${process.arch}-${process.platform}`,
-  artifacts: wasmOnly ? { browser_wasm: measureWasm(wasmPath) } : {
+  artifacts: wasmOnly ? {
+    browser_wasm: measureWasm(wasmPath),
+    browser_wasm_light: measureWasm(wasmLightPath),
+  } : {
     cli_release_fast: measureBinary(fastBin),
     cli_release_safe: measureBinary(safeBin),
     cli_release_small: measureBinary(smallBin),
     libzevm_static: measureFile(path.join(cffiDir, "libzevm.a")),
     libzevm_dynamic: measureBinary(path.join(cffiDir, process.platform === "darwin" ? "libzevm.dylib" : "libzevm.so")),
     browser_wasm: measureWasm(wasmPath),
+    browser_wasm_light: measureWasm(wasmLightPath),
   },
   runtime: wasmOnly ? {} : {
     cli_fast_startup: measureStartup(fastBin),

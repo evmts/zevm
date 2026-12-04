@@ -14,7 +14,7 @@ const packages = Object.keys(main.optionalDependencies).sort().map((name) => ({
   dir: path.join(root, "npm/platforms", name.slice("@evmts/zevm-".length)),
   files: ["zevm.node"],
 }));
-packages.push({ name: main.name, dir: path.join(root, "npm/zevm"), files: ["src/index.js", "src/browser.js", "src/zevm.wasm"] });
+packages.push({ name: main.name, dir: path.join(root, "npm/zevm"), files: ["src/index.js", "src/browser.js", "src/browser-fetch.js", "src/browser.d.ts", "src/zevm.wasm", "src/zevm-light.wasm"] });
 
 function filename(name) {
   return name.slice(1).replace("/", "-") + "-" + main.version + ".tgz";

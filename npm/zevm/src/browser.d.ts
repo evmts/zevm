@@ -22,6 +22,7 @@ export interface WasmLightClientOptions {
   executionRpcUrl: string | readonly string[];
   checkpoint?: `0x${string}`;
   fetch?: typeof globalThis.fetch;
+  /** Defaults to `zevm-light.wasm` next to this module; `zevm.wasm` also works. */
   wasm?: WasmSource;
 }
 

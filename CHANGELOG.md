@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- Add `zevm-light.wasm`, a light-client-only browser reactor (`zig build wasm-light`): 1,110,492
+  bytes raw, 463,145 gzip, 367,795 brotli, down from 3,064,148 / 829,450 / 622,684 for the
+  combined reactor it replaces as `createWasmLightClient`'s default. The `light_only_wasm` build
+  option comptime-removes trusted mode. `zevm.wasm` shrinks to 1,847,838 / 750,127 / 586,016:
+  `wasm` and `wasm-light` run Binaryen `wasm-opt -Oz` when it is on `PATH`, minus single-caller
+  inlining and `remove-unused-brs`, which slowed the 200k-iteration `eth_call` loop from 2.9 ms
+  to 7.2 ms in V8. libsecp256k1 uses the 10x26 field on WASM (133 KiB to 30 KiB of code; sender
+  recovery 2x faster), links no libc `printf`, and the browser roots discard `std.log` records
+  the loader never showed. Fix `zig build wasm-opt`, which passed `-o<path>` as one argument
+  that Binaryen rejects.
 - Shrink the browser reactor's embedded tables. libsecp256k1 uses `ECMULT_WINDOW_SIZE=10`
   on WASM (32 KiB instead of 1 MiB; override with `-Dwasm-ecmult-window`), and blob and cell
   KZG proof verification builds verify-only settings from 9,312 bytes of the ceremony file

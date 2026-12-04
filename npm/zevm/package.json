@@ -41,7 +41,8 @@
       "types": "./src/browser.d.ts",
       "default": "./src/browser.js"
     },
-    "./zevm.wasm": "./src/zevm.wasm"
+    "./zevm.wasm": "./src/zevm.wasm",
+    "./zevm-light.wasm": "./src/zevm-light.wasm"
   },
   "files": [
     "src/index.js",
@@ -49,6 +50,7 @@
     "src/browser-fetch.js",
     "src/browser.d.ts",
     "src/zevm.wasm",
+    "src/zevm-light.wasm",
     "LICENSE",
     "README.md"
   ],

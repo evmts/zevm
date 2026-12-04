@@ -64,7 +64,10 @@ for (const [platformName, packageName] of platformPackages) {
   }
 }
 
-const wasmDestination = path.join(packageRoot, "src/zevm.wasm");
-if (!copyIfPresent(path.join(zigOutNpm, "browser/zevm.wasm"), wasmDestination)) {
-  fs.rmSync(wasmDestination, { force: true });
+// zevm.wasm: trusted dev node + light client. zevm-light.wasm: light client only.
+for (const name of ["zevm.wasm", "zevm-light.wasm"]) {
+  const wasmDestination = path.join(packageRoot, "src", name);
+  if (!copyIfPresent(path.join(zigOutNpm, "browser", name), wasmDestination)) {
+    fs.rmSync(wasmDestination, { force: true });
+  }
 }

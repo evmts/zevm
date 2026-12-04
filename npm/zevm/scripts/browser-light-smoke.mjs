@@ -5,8 +5,9 @@ import { beaconResponses, checkpoint, emptyTrie, fixtureTime } from "./browser-l
 const request = (id, method, params = []) => ({ jsonrpc: "2.0", id, method, params });
 const address = "0x0000000000000000000000000000000000000123";
 
-async function createTransaction(wasm) {
-  const node = await createWasmBackend({ wasm, chainId: 1 });
+// `signerWasm` must carry the trusted dev node (zevm.wasm); the light-only reactor cannot sign.
+async function createTransaction(signerWasm) {
+  const node = await createWasmBackend({ wasm: signerWasm, chainId: 1 });
   const rpc = (method, params) => JSON.parse(node.rpc(JSON.stringify(request(1, method, params)))).result;
   try {
     const [from] = rpc("eth_accounts");
@@ -18,8 +19,8 @@ async function createTransaction(wasm) {
   }
 }
 
-export async function testLightClient(wasm) {
-  const { raw, hash } = await createTransaction(wasm);
+export async function testLightClient(wasm, signerWasm = wasm) {
+  const { raw, hash } = await createTransaction(signerWasm);
   const calls = [];
   let transient = true;
   let corruptSignature = true;
@@ -236,3 +237,110 @@ async function testEndpointFallback(wasm, raw) {
     client.close();
   }
 }
+
+// Light RPCs that must behave identically on zevm.wasm and zevm-light.wasm.
+// Every upstream account is empty and every block or transaction lookup misses,
+// so the transcript covers proof verification, EVM execution (including
+// precompiles), and each method's error path.
+const word = (hex) => hex.padStart(64, "0");
+const precompile = (id) => `0x${id.toString(16).padStart(40, "0")}`;
+export const lightMethodRequests = [
+  request(1, "zevm_lightSyncStatus"),
+  request(2, "eth_chainId"),
+  request(3, "eth_blockNumber"),
+  request(4, "eth_getBalance", [address, "latest"]),
+  request(5, "eth_getTransactionCount", [address, "latest"]),
+  request(6, "eth_getCode", [address, "latest"]),
+  request(7, "eth_getStorageAt", [address, "0x0", "latest"]),
+  // Init code that returns 42.
+  request(8, "eth_call", [{ data: "0x602a60005260206000f3" }, "latest"]),
+  request(9, "eth_call", [{ to: precompile(2), data: "0x" }, "latest"]),
+  request(10, "eth_call", [{ to: precompile(4), data: "0xdeadbeef" }, "latest"]),
+  request(11, "eth_call", [{ to: precompile(1), data: `0x${"00".repeat(128)}` }, "latest"]),
+  request(12, "eth_call", [{ to: precompile(6), data: `0x${word("1")}${word("2")}${word("1")}${word("2")}` }, "latest"]),
+  request(13, "eth_call", [{ to: precompile(0x0a), data: "0x" }, "latest"]),
+  request(14, "eth_estimateGas", [{ to: address, value: "0x0" }, "latest"]),
+  request(15, "eth_createAccessList", [{ to: address, data: "0x" }, "latest"]),
+  request(16, "eth_gasPrice"),
+  request(17, "eth_maxPriorityFeePerGas"),
+  request(18, "eth_blobBaseFee"),
+  request(19, "eth_getBlockByNumber", ["latest", false]),
+  request(20, "eth_getBlockByHash", [`0x${"11".repeat(32)}`, true]),
+  request(21, "eth_getBlockReceipts", ["latest"]),
+  request(22, "eth_getTransactionByHash", [`0x${"22".repeat(32)}`]),
+  request(23, "eth_getTransactionReceipt", [`0x${"22".repeat(32)}`]),
+  request(24, "eth_getLogs", [{ fromBlock: "latest", toBlock: "latest", address }]),
+  request(25, "eth_simulateV1", [{ blockStateCalls: [] }, "latest"]),
+  request(26, "engine_exchangeCapabilities", [[]]),
+  request(27, "debug_traceCall", [{ to: address }, "latest"]),
+  request(28, "anvil_mine", ["0x1"]),
+  request(29, "zevm_noSuchMethod"),
+];
+
+// A light client whose upstreams serve the fixture beacon chain, empty accounts,
+// and no blocks or transactions. Call `close()` to restore `Date.now`.
+export async function createFixtureLightClient(wasm, { hash }) {
+  const upstream = [];
+  const client = await createWasmLightClient({
+    wasm, checkpoint, network: "mainnet",
+    consensusRpcUrl: "https://consensus.example/",
+    executionRpcUrl: "https://execution.example/",
+    async fetch(input, init) {
+      const url = new URL(input);
+      if (init.method === "GET") {
+        const name = Object.keys(beaconResponses).find((key) => url.pathname.split("/").includes(key));
+        upstream.push(name ?? url.pathname);
+        if (!name) return new Response("not found", { status: 404 });
+        const headers = name === "bootstrap" ? { "Eth-Consensus-Version": "fulu" } : undefined;
+        return Response.json(beaconResponses[name], { headers });
+      }
+      const rpc = JSON.parse(init.body);
+      upstream.push(rpc.method);
+      let result = null;
+      if (rpc.method === "eth_getProof") {
+        result = {
+          address: rpc.params[0], balance: "0x0", nonce: "0x0", accountProof: [], storageProof: [],
+          storageHash: emptyTrie,
+          codeHash: "0xc5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a470",
+        };
+        if (rpc.params[1].length > 0) {
+          result.storageProof = rpc.params[1].map((key) => ({ key, value: "0x0", proof: [] }));
+        }
+      } else if (rpc.method === "eth_sendRawTransaction") {
+        result = hash;
+      }
+      return Response.json({ jsonrpc: "2.0", id: rpc.id, result });
+    },
+  });
+  const dateNow = Date.now;
+  Date.now = () => fixtureTime;
+  const status = await client.sync().catch((error) => {
+    Date.now = dateNow;
+    client.close();
+    throw error;
+  });
+  return {
+    status,
+    upstream,
+    rpc: (entry) => client.rpc(JSON.stringify(entry)),
+    close() {
+      Date.now = dateNow;
+      client.close();
+    },
+  };
+}
+
+export async function lightMethodTranscript(wasm, transaction) {
+  const fixture = await createFixtureLightClient(wasm, transaction);
+  try {
+    const responses = [];
+    for (const entry of [...lightMethodRequests, request(30, "eth_sendRawTransaction", [transaction.raw])]) {
+      responses.push(JSON.parse(await fixture.rpc(entry)));
+    }
+    return { status: fixture.status, responses, upstream: fixture.upstream };
+  } finally {
+    fixture.close();
+  }
+}
+
+export { createTransaction };

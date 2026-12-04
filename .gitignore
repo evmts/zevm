@@ -260,6 +260,7 @@ npm/platforms/*/LICENSE
 .smithers/migrated.json
 
 /npm/zevm/src/zevm.wasm
+/npm/zevm/src/zevm-light.wasm
 /spec/lean/.lake/
 
 # Uphill generated reports

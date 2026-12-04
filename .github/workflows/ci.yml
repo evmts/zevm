@@ -166,11 +166,18 @@ jobs:
         working-directory: zevm
         run: zig build npm-platform-artifacts -Doptimize=ReleaseSafe
 
+      - name: Install Binaryen wasm-opt
+        run: |
+          # Pinned: the light reactor's 475 KB gzip budget is measured after wasm-opt -Oz.
+          curl -fsSL https://github.com/WebAssembly/binaryen/releases/download/version_123/binaryen-version_123-x86_64-linux.tar.gz \
+            | tar -xz -C "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/binaryen-version_123/bin" >> "$GITHUB_PATH"
+
       - name: Browser WASM execution
         working-directory: zevm
         run: |
           rustup target add wasm32-unknown-unknown
-          zig build wasm
+          zig build wasm wasm-light -Dwasm-opt=true
           node npm/zevm/scripts/browser-smoke.mjs
           node npm/zevm/scripts/chromium-smoke.mjs
 

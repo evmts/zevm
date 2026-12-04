@@ -12,8 +12,25 @@
 //! before the library runs.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const primitives = @import("primitives");
 const crypto = @import("crypto");
+
+// WASM builds compile libsecp256k1 with USE_EXTERNAL_DEFAULT_CALLBACKS: the
+// library's defaults fprintf to stderr, which pulls in libc printf. The browser
+// host drops stderr, so aborting without a message is the same observable result.
+comptime {
+    if (builtin.cpu.arch.isWasm()) {
+        @export(&abortCallback, .{ .name = "secp256k1_default_illegal_callback_fn" });
+        @export(&abortCallback, .{ .name = "secp256k1_default_error_callback_fn" });
+    }
+}
+
+fn abortCallback(message: [*:0]const u8, data: ?*anyopaque) callconv(.c) void {
+    _ = message;
+    _ = data;
+    std.process.abort();
+}
 
 /// secp256k1 group order `n`.
 pub const SECP256K1_N: u256 = 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD0364141;

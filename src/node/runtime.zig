@@ -44,6 +44,7 @@ const guillotine_mini = @import("guillotine_mini");
 const database = @import("../database/root.zig");
 const runtime_disk = @import("runtime_disk.zig");
 const history_index = @import("history_index.zig");
+const zevm_build_options = @import("zevm_build_options");
 
 /// Hardhat/Anvil-style deterministic dev accounts.
 /// These are the same 10 accounts used by Hardhat/Anvil (derived from mnemonic
@@ -875,6 +876,16 @@ pub const HistoricalTrace = struct {
 };
 
 pub const NodeRuntime = struct {
+    /// The light-only browser reactor build. Trusted-mode code behind
+    /// `isLightMode()` is comptime-removed from that binary.
+    pub const light_only_build = zevm_build_options.light_only_wasm;
+
+    /// Comptime `true` in the light-only build, so callers' trusted-mode
+    /// branches are never analyzed there.
+    pub inline fn isLightMode(self: *const NodeRuntime) bool {
+        return light_only_build or self.mode == .light;
+    }
+
     execution_api_timestamps: bool = false,
     event_hub: ?*exex.EventHub = null,
     rebase_tracker: ?*rebase_fork.RebaseTracker = null,
@@ -1029,21 +1040,33 @@ pub const NodeRuntime = struct {
 
     fn initInMemory(allocator: std.mem.Allocator, config: NodeConfig) !NodeRuntime {
         const services = config.platform orelse platform_mod.native.defaultServices();
+        // The light-only build serves light mode alone: comptime-null trusted
+        // inputs so genesis files, chain import, and forking are never analyzed.
+        if (comptime light_only_build) {
+            if (config.mode != .light or config.fork_url != null or config.genesis_alloc_path != null or
+                config.chain_rlp_path != null)
+            {
+                return error.ModeUnsupported;
+            }
+        }
+        const fork_url: ?[]const u8 = if (comptime light_only_build) null else config.fork_url;
+        const genesis_alloc_path: ?[]const u8 = if (comptime light_only_build) null else config.genesis_alloc_path;
+        const chain_rlp_path: ?[]const u8 = if (comptime light_only_build) null else config.chain_rlp_path;
 
         if (config.mode == .light and !services.hasHttp() and config.light.proof_resolver == null) {
             return error.ModeUnsupported;
         }
-        if (config.fork_url != null and !services.hasHttp() and config.fork_rpc_resolver == null) {
+        if (fork_url != null and !services.hasHttp() and config.fork_rpc_resolver == null) {
             return error.ModeUnsupported;
         }
-        if (config.fork_block_number != null and config.fork_url == null) {
+        if (config.fork_block_number != null and fork_url == null) {
             return error.InvalidForkConfig;
         }
         if (config.coinbase_index >= DEFAULT_DEV_ACCOUNTS.len) {
             return error.InvalidCoinbaseIndex;
         }
 
-        const owned_genesis_alloc_path = if (config.genesis_alloc_path) |path|
+        const owned_genesis_alloc_path = if (genesis_alloc_path) |path|
             try allocator.dupe(u8, path)
         else
             null;
@@ -1065,8 +1088,8 @@ pub const NodeRuntime = struct {
         // blocks; reject it before any state is built.
         try hardfork_schedule.validateForkOrder(runtime_hardfork_config);
 
-        const initial_fork_config = try allocForkConfig(allocator, if (config.mode == .trusted and config.fork_url != null) .{
-            .url = config.fork_url.?,
+        const initial_fork_config: ?ForkConfig = if (comptime light_only_build) null else try allocForkConfig(allocator, if (config.mode == .trusted and fork_url != null) .{
+            .url = fork_url.?,
             .block_number = config.fork_block_number,
             .follow = config.fork_follow,
         } else null);
@@ -1078,7 +1101,10 @@ pub const NodeRuntime = struct {
             null;
         errdefer if (owned_engine_sync_fallback_url) |url| allocator.free(url);
 
-        const fork_backend = try createForkBackend(allocator, initial_fork_config);
+        const fork_backend: ?*state_manager.ForkBackend = if (comptime light_only_build)
+            null
+        else
+            try createForkBackend(allocator, initial_fork_config);
         errdefer destroyForkBackend(allocator, fork_backend);
 
         const storage_trie_cache = try allocator.create(block_builder.StorageTrieCache);
@@ -1106,7 +1132,7 @@ pub const NodeRuntime = struct {
         var genesis_extra_data: ?[]u8 = null;
         errdefer if (genesis_extra_data) |bytes| allocator.free(bytes);
 
-        const genesis_account_count = if (config.genesis_alloc_path) |path| blk: {
+        const genesis_account_count = if (genesis_alloc_path) |path| blk: {
             const loaded = try genesis_alloc.loadGenesisFile(allocator, &state, path);
             genesis_header = loaded.header;
             genesis_extra_data = genesis_header.extra_data;
@@ -1121,7 +1147,7 @@ pub const NodeRuntime = struct {
             break :blk managed_accounts.len;
         };
         const genesis_state_root = try block_builder.computeStateRoot(allocator, &state);
-        if (config.genesis_alloc_path) |path| {
+        if (genesis_alloc_path) |path| {
             const genesis_state_root_hex = std.fmt.bytesToHex(genesis_state_root, .lower);
             log.info(.startup, "genesis_allocation_loaded path={s} account_count={} state_root=0x{s}", .{
                 path,
@@ -1130,7 +1156,7 @@ pub const NodeRuntime = struct {
             });
         }
         const genesis_gas_limit = genesis_header.gas_limit orelse config.block_gas_limit;
-        const genesis_fallback_coinbase = if (config.genesis_alloc_path != null)
+        const genesis_fallback_coinbase = if (genesis_alloc_path != null)
             primitives.Address.ZERO_ADDRESS
         else
             default_coinbase;
@@ -1170,7 +1196,7 @@ pub const NodeRuntime = struct {
         else
             config.blob_base_fee;
         var startup_blob_fee = genesis_blob_fee;
-        if (config.chain_rlp_path) |path| {
+        if (chain_rlp_path) |path| {
             const stats = try chain_import.importChainFileWithOptions(allocator, &blockchain, &owned_block_bodies, path, .{
                 .hardfork_config = runtime_hardfork_config,
             });
@@ -1346,11 +1372,11 @@ pub const NodeRuntime = struct {
             .genesis_alloc_path = owned_genesis_alloc_path,
             .genesis_extra_data = genesis_extra_data,
             .genesis_header = genesis_header,
-            .legacy_fixture_chain = config.chain_rlp_path != null,
+            .legacy_fixture_chain = chain_rlp_path != null,
             .receipt_index = receipt_index,
             .log_index = log_index,
             .fork_config = initial_fork_config,
-            .rebase_tracker = try createTracker(allocator, initial_fork_config),
+            .rebase_tracker = if (comptime light_only_build) null else try createTracker(allocator, initial_fork_config),
             .fork_backend = fork_backend,
             .fork_rpc_resolver = resolver,
             .engine_sync_fallback_url = owned_engine_sync_fallback_url,
@@ -4487,6 +4513,8 @@ pub const NodeRuntime = struct {
     /// Attach only after NodeRuntime reaches its final address; this callback
     /// allows state reads inside RPC handlers and the interpreter to complete.
     pub fn enableSynchronousForkReads(self: *NodeRuntime) void {
+        // The light-only build never creates a fork backend.
+        if (comptime light_only_build) return;
         if (self.fork_backend) |backend| {
             if (backend.sync_resolver == null) backend.sync_resolver = .{
                 .context = self,

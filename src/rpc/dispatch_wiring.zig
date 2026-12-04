@@ -135,6 +135,8 @@ fn dispatchMethod(
     defer rt.runtime_mutex.unlock();
 
     var result = try dispatchLocked(allocator, rt, method_name, params);
+    // The light-only reactor has no datadir and never enables execution-apis timestamps.
+    if (comptime runtime_mod.NodeRuntime.light_only_build) return result;
     errdefer deinitJsonValue(allocator, &result);
     if (rt.disk != null and !isReadOnlyMethod(method_name)) try rt.persistToDisk();
     if (rt.execution_api_timestamps and methodIs(method_name, &.{
@@ -297,8 +299,8 @@ fn addExecutionApiTimestamps(allocator: std.mem.Allocator, rt: *runtime_mod.Node
 }
 
 fn dispatchLocked(allocator: std.mem.Allocator, rt: *runtime_mod.NodeRuntime, method_name: []const u8, params: ?std.json.Value) anyerror!std.json.Value {
-    if (rt.mode == .light) {
-        if (rt.light == null) return error.ModeUnsupported;
+    if (rt.isLightMode()) {
+        if (rt.mode != .light or rt.light == null) return error.ModeUnsupported;
         return dispatchLightMethod(allocator, rt, method_name, params);
     }
 
