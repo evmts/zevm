@@ -304,7 +304,14 @@ Light sync lifecycle (`status`/`ready`):
 
 ### 4.3 Devp2p peer sync (trusted mode)
 
-Devp2p starts when `--p2p-port`, `--bootnodes`, or `--max-peers` is set. Peers speak `eth/68` over RLPx. `snap/1` is off by default and is a library configuration (`Service.Config.snap`); the CLI does not enable it.
+Devp2p starts when `--p2p-port`, `--bootnodes`, `--max-peers`, `--snap`, or `--fork-policy` is set. Peers speak `eth/68` over RLPx.
+
+P2P sync flags (trusted mode only; light mode rejects them; CLI overrides the config file):
+
+| Flag | Config key | Default | Values |
+| --- | --- | --- | --- |
+| `--snap` | `mode.trusted.p2p.snap` | `false` | presence flag; config takes a boolean. Advertises and serves `snap/1` |
+| `--fork-policy` | `mode.trusted.p2p.forkPolicy` | `extend-only` | `extend-only`, `longest-chain`; any other value is a startup error |
 
 Block sync contract:
 
@@ -312,7 +319,7 @@ Block sync contract:
 - one downloader coordinates all peers: it follows a peer whose chain contains the local head, assigns disjoint header ranges and disjoint body batches across idle peers, and imports blocks strictly in ascending order through the Engine import path (full execution and validation)
 - a peer that advertises a longer chain on another branch is not followed: the local head stays, the peer is not penalized and stays connected, and it is considered again when it announces a different head
 - once `engine_forkchoiceUpdated` has run, the downloader does not move the head at all; peers then serve data and Engine ancestor backfill
-- adopting a longer fork is an explicit library opt-in (`fork_policy = longest_chain`) for networks without a consensus client; it never reorgs below the finalized block
+- adopting a longer fork is an explicit opt-in (`--fork-policy longest-chain`) for networks without a consensus client; it never reorgs below the finalized block
 - headers are verified top-down against the target hash before any body is requested; a body is accepted only when its transactions root, ommers hash, and withdrawals root match its header
 - every download session ends with one outcome: `completed`, `unavailable` (data was still needed and no connected peer could serve it), `diverged`, `invalid_chain`, or `local_failure`; the follow loop then waits for the next peer head until shutdown
 - peer handling separates three cases: data that fails verification (unlinked headers, a body for another block, a block that fails execution) lowers the score and bans at the threshold; three unanswered requests in a row disconnect the peer without a ban; a short reply or a well-formed reply from another branch only excludes the peer from the current session

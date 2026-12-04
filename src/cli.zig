@@ -18,6 +18,16 @@ pub const MiningType = enum {
     interval,
 };
 
+/// Whether P2P sync may replace the local canonical tip with a longer fork.
+/// Mirrors `p2p.sync_scheduler.ForkPolicy`; kept here so config parsing does
+/// not pull the native-only P2P stack into WASM builds.
+pub const P2pForkPolicy = enum {
+    /// Only extend the local tip; never reorg it from peers (default).
+    extend_only,
+    /// Follow the longest valid peer chain (for networks without a consensus client).
+    longest_chain,
+};
+
 /// Matches `web3_clientVersion` (`zevm/<VERSION>`).
 pub const VERSION = "0.1.0";
 
@@ -66,6 +76,9 @@ pub const usage =
     \\  --bootnodes <enode,...>            Comma-separated enode:// URLs to dial (enables P2P);
     \\                                     replaces the --network preset bootnodes
     \\  --max-peers <u32>                  Maximum connected peers (default: 25)
+    \\  --snap                             Advertise and serve snap/1 state ranges (default: off)
+    \\  --fork-policy <extend-only|longest-chain>
+    \\                                     Whether peers may reorg the local tip (default: extend-only)
     \\
     \\Light mode:
     \\  --network <mainnet|sepolia|holesky|hoodi>
@@ -122,6 +135,9 @@ pub const Options = struct {
     p2p_port: ?u16 = null,
     bootnodes: ?[]const u8 = null,
     max_peers: ?u32 = null,
+    /// `--snap` presence flag.
+    snap: bool = false,
+    fork_policy: ?P2pForkPolicy = null,
 
     network: ?Network = null,
     consensus_rpc_url: ?[]const u8 = null,
@@ -153,7 +169,8 @@ pub const Options = struct {
     }
 
     pub fn hasP2p(self: Options) bool {
-        return self.p2p_port != null or self.bootnodes != null or self.max_peers != null;
+        return self.p2p_port != null or self.bootnodes != null or self.max_peers != null or
+            self.snap or self.fork_policy != null;
     }
 
     pub fn hasEngineRpc(self: Options) bool {
@@ -240,7 +257,7 @@ pub fn parse(args: []const []const u8) ParseError!Options {
         } else if (std.mem.eql(u8, arg, "--execution-fixture-rpc-dir")) {
             options.execution_fixture_rpc_dir = try nonEmptyValue(try nextValue(args, &index));
         } else if (try parseFullNodeFlag(&options, args, &index)) {
-            // --datadir / --p2p-port / --bootnodes / --max-peers
+            // --datadir / --p2p-port / --bootnodes / --max-peers / --snap / --fork-policy
         } else if (std.mem.eql(u8, arg, "--network")) {
             options.network = networkFromString(try nextValue(args, &index)) orelse return error.InvalidFlagValue;
         } else if (std.mem.eql(u8, arg, "--consensus-rpc-url")) {
@@ -303,6 +320,12 @@ pub fn networkName(network: Network) []const u8 {
     };
 }
 
+pub fn forkPolicyFromString(value: []const u8) ?P2pForkPolicy {
+    if (std.mem.eql(u8, value, "extend-only")) return .extend_only;
+    if (std.mem.eql(u8, value, "longest-chain")) return .longest_chain;
+    return null;
+}
+
 pub fn miningTypeFromString(value: []const u8) ?MiningType {
     if (std.mem.eql(u8, value, "auto")) return .auto;
     if (std.mem.eql(u8, value, "manual")) return .manual;
@@ -344,6 +367,12 @@ fn parseFullNodeFlag(options: *Options, args: []const []const u8, index: *usize)
         options.bootnodes = try nonEmptyValue(try nextValue(args, index));
     } else if (std.mem.eql(u8, arg, "--max-peers")) {
         options.max_peers = try parseIntValue(u32, try nextValue(args, index));
+    } else if (std.mem.eql(u8, arg, "--snap")) {
+        options.snap = true;
+    } else if (std.mem.startsWith(u8, arg, "--snap=")) {
+        return error.InvalidFlagValue;
+    } else if (std.mem.eql(u8, arg, "--fork-policy")) {
+        options.fork_policy = forkPolicyFromString(try nextValue(args, index)) orelse return error.InvalidFlagValue;
     } else {
         return false;
     }

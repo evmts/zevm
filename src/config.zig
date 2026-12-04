@@ -166,6 +166,10 @@ pub const P2pConfig = struct {
     /// Comma-separated `enode://` URLs, owned.
     bootnodes: ?[]const u8 = null,
     max_peers: u32 = DEFAULT_MAX_PEERS,
+    /// Advertise and serve snap/1 (`--snap`, `mode.trusted.p2p.snap`).
+    snap: bool = false,
+    /// `--fork-policy`, `mode.trusted.p2p.forkPolicy`.
+    fork_policy: cli.P2pForkPolicy = .extend_only,
 };
 
 pub const CheckpointSource = enum {
@@ -268,6 +272,13 @@ const FileTrusted = struct {
     bootnodes: ?[]const u8 = null,
     max_peers: ?u32 = null,
     network: ?Network = null,
+    p2p: FileP2p = .{},
+};
+
+/// `mode.trusted.p2p` object.
+const FileP2p = struct {
+    snap: ?bool = null,
+    fork_policy: ?cli.P2pForkPolicy = null,
 };
 
 const FileHardforkConfig = struct {
@@ -577,9 +588,10 @@ fn resolveDatadir(allocator: std.mem.Allocator, options: cli.Options, file_value
     return try allocator.dupe(u8, path);
 }
 
-/// P2P turns on when any of `--p2p-port`, `--bootnodes`, `--max-peers` (or the
-/// file equivalents) is set; otherwise the node opens no P2P sockets. A network
-/// preset never enables P2P: it only supplies bootnodes when none are given.
+/// P2P turns on when any of `--p2p-port`, `--bootnodes`, `--max-peers`,
+/// `--snap`, `--fork-policy` (or the file equivalents) is set; otherwise the
+/// node opens no P2P sockets. A network preset never enables P2P: it only
+/// supplies bootnodes when none are given.
 fn resolveP2p(
     allocator: std.mem.Allocator,
     options: cli.Options,
@@ -589,7 +601,9 @@ fn resolveP2p(
     const port = options.p2p_port orelse file_value.p2p_port;
     const bootnodes = options.bootnodes orelse file_value.bootnodes;
     const max_peers = options.max_peers orelse file_value.max_peers;
-    if (port == null and bootnodes == null and max_peers == null) return null;
+    const snap: ?bool = if (options.snap) true else file_value.p2p.snap;
+    const fork_policy = options.fork_policy orelse file_value.p2p.fork_policy;
+    if (port == null and bootnodes == null and max_peers == null and snap == null and fork_policy == null) return null;
     if (max_peers) |count| if (count == 0) return error.InvalidConfig;
     return .{
         .port = port orelse DEFAULT_P2P_PORT,
@@ -600,6 +614,8 @@ fn resolveP2p(
         else
             null,
         .max_peers = max_peers orelse DEFAULT_MAX_PEERS,
+        .snap = snap orelse false,
+        .fork_policy = fork_policy orelse .extend_only,
     };
 }
 
@@ -967,11 +983,34 @@ fn parseTrusted(value: std.json.Value) LoadError!FileTrusted {
         } else if (std.mem.eql(u8, key, "network")) {
             const name = try parseString(entry.value_ptr.*);
             trusted.network = cli.networkFromString(name) orelse return error.InvalidConfig;
+        } else if (std.mem.eql(u8, key, "p2p")) {
+            trusted.p2p = try parseP2p(entry.value_ptr.*);
         } else {
             return error.InvalidConfig;
         }
     }
     return trusted;
+}
+
+fn parseP2p(value: std.json.Value) LoadError!FileP2p {
+    const object = switch (value) {
+        .object => |object| object,
+        else => return error.InvalidConfig,
+    };
+    var p2p = FileP2p{};
+    var iterator = object.iterator();
+    while (iterator.next()) |entry| {
+        const key = entry.key_ptr.*;
+        if (std.mem.eql(u8, key, "snap")) {
+            p2p.snap = try parseBool(entry.value_ptr.*);
+        } else if (std.mem.eql(u8, key, "forkPolicy")) {
+            const text = try parseString(entry.value_ptr.*);
+            p2p.fork_policy = cli.forkPolicyFromString(text) orelse return error.InvalidConfig;
+        } else {
+            return error.InvalidConfig;
+        }
+    }
+    return p2p;
 }
 
 fn parseHardforkConfig(value: std.json.Value) LoadError!FileHardforkConfig {

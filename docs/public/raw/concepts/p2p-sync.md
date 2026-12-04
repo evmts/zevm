@@ -1,7 +1,18 @@
-ZEVM speaks `eth/68` over RLPx. Devp2p starts when you pass `--p2p-port`, `--bootnodes`, or `--max-peers`. `snap/1` is implemented but off by default; it is a library option, not a CLI flag.
+ZEVM speaks `eth/68` over RLPx. Devp2p starts when you pass `--p2p-port`, `--bootnodes`, `--max-peers`, `--snap`, or `--fork-policy`. `snap/1` is off by default; `--snap` advertises and serves it.
 
 ```bash
 zevm --p2p-port 30303 --bootnodes enode://<node-id>@127.0.0.1:30304
+```
+
+| Flag | Config key | Default | Effect |
+| --- | --- | --- | --- |
+| `--snap` | `mode.trusted.p2p.snap` (boolean) | `false` | Advertise `snap/1` and serve state ranges. |
+| `--fork-policy <extend-only\|longest-chain>` | `mode.trusted.p2p.forkPolicy` (string) | `extend-only` | Whether peers may reorg the local tip. |
+
+Both are trusted-mode flags; light mode rejects them. A CLI flag overrides the config file.
+
+```json
+{ "mode": { "trusted": { "p2pPort": 30303, "p2p": { "snap": true, "forkPolicy": "extend-only" } } } }
 ```
 
 ## Block Download
@@ -26,7 +37,7 @@ The local canonical tip is the authority. Peers extend it; they do not replace i
 | A peer is on another branch, even a longer one | Keeps its head. The peer stays connected and is not penalized. |
 | The Engine API has issued a forkchoice | Stops following peers. The consensus client owns the head; peers serve data and ancestor backfill. |
 
-A library option (`fork_policy = longest_chain`) lets a network without a consensus client adopt a longer fork. It never reorgs below the finalized block.
+`--fork-policy longest-chain` lets a network without a consensus client adopt a longer fork. It never reorgs below the finalized block.
 
 ### How A Session Ends
 

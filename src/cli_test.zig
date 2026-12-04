@@ -154,3 +154,32 @@ test "parse --history-retention accepts a block count or all" {
     try std.testing.expectError(error.InvalidFlagValue, cli.parse(&[_][]const u8{ "--history-retention", "many" }));
     try std.testing.expect(std.mem.indexOf(u8, cli.usage, "--history-retention") != null);
 }
+
+test "parse reads --snap and --fork-policy as trusted P2P flags" {
+    const defaults = try cli.parse(&[_][]const u8{});
+    try std.testing.expect(!defaults.snap);
+    try std.testing.expect(defaults.fork_policy == null);
+    try std.testing.expect(!defaults.hasP2p());
+
+    const snap = try cli.parse(&[_][]const u8{"--snap"});
+    try std.testing.expect(snap.snap);
+    try std.testing.expect(snap.hasP2p());
+    try std.testing.expect(snap.hasTrustedOnly());
+
+    const extend = try cli.parse(&[_][]const u8{ "--fork-policy", "extend-only" });
+    try std.testing.expectEqual(cli.P2pForkPolicy.extend_only, extend.fork_policy.?);
+    try std.testing.expect(extend.hasP2p());
+    try std.testing.expect(extend.hasTrustedOnly());
+
+    const longest = try cli.parse(&[_][]const u8{ "--fork-policy", "longest-chain", "--snap" });
+    try std.testing.expectEqual(cli.P2pForkPolicy.longest_chain, longest.fork_policy.?);
+    try std.testing.expect(longest.snap);
+}
+
+test "parse rejects invalid --snap and --fork-policy values" {
+    try std.testing.expectError(error.InvalidFlagValue, cli.parse(&[_][]const u8{"--snap=true"}));
+    try std.testing.expectError(error.InvalidFlagValue, cli.parse(&[_][]const u8{ "--fork-policy", "longest_chain" }));
+    try std.testing.expectError(error.InvalidFlagValue, cli.parse(&[_][]const u8{ "--fork-policy", "reorg" }));
+    try std.testing.expectError(error.InvalidFlagValue, cli.parse(&[_][]const u8{ "--fork-policy", "" }));
+    try std.testing.expectError(error.MissingFlagValue, cli.parse(&[_][]const u8{"--fork-policy"}));
+}

@@ -743,3 +743,84 @@ test "LightNetwork names round-trip and map to distinct chain ids" {
     try std.testing.expectEqual(@as(u64, 17000), node_runtime.LightNetwork.holesky.networkConfig("").chain_id);
     try std.testing.expectEqual(@as(u64, 560048), node_runtime.LightNetwork.hoodi.networkConfig("").chain_id);
 }
+
+test "load leaves P2P off and defaults snap and fork policy" {
+    var app_config = try config.load(std.testing.allocator, &[_][]const u8{});
+    defer app_config.deinit(std.testing.allocator);
+    try std.testing.expect((try expectTrusted(app_config)).p2p == null);
+
+    var with_port = try config.load(std.testing.allocator, &[_][]const u8{ "--p2p-port", "30304" });
+    defer with_port.deinit(std.testing.allocator);
+    const p2p = (try expectTrusted(with_port)).p2p.?;
+    try std.testing.expect(!p2p.snap);
+    try std.testing.expectEqual(cli.P2pForkPolicy.extend_only, p2p.fork_policy);
+}
+
+test "load enables P2P from --snap and --fork-policy" {
+    var snap_config = try config.load(std.testing.allocator, &[_][]const u8{"--snap"});
+    defer snap_config.deinit(std.testing.allocator);
+    const snap = (try expectTrusted(snap_config)).p2p.?;
+    try std.testing.expect(snap.snap);
+    try std.testing.expectEqual(config.DEFAULT_P2P_PORT, snap.port);
+    try std.testing.expectEqual(cli.P2pForkPolicy.extend_only, snap.fork_policy);
+
+    var policy_config = try config.load(std.testing.allocator, &[_][]const u8{ "--fork-policy", "longest-chain" });
+    defer policy_config.deinit(std.testing.allocator);
+    const policy = (try expectTrusted(policy_config)).p2p.?;
+    try std.testing.expect(!policy.snap);
+    try std.testing.expectEqual(cli.P2pForkPolicy.longest_chain, policy.fork_policy);
+}
+
+test "load rejects --snap and --fork-policy in light mode" {
+    try std.testing.expectError(error.InvalidConfig, config.load(std.testing.allocator, &[_][]const u8{
+        "--mode", "light", "--snap", "--consensus-rpc-url", "https://beacon.example",
+    }));
+    try std.testing.expectError(error.InvalidConfig, config.load(std.testing.allocator, &[_][]const u8{
+        "--mode", "light", "--fork-policy", "extend-only", "--consensus-rpc-url", "https://beacon.example",
+    }));
+}
+
+test "load parses mode.trusted.p2p snap and forkPolicy with CLI precedence" {
+    var tmp_dir = std.testing.tmpDir(.{});
+    defer tmp_dir.cleanup();
+    const path = try writeTmpFile(std.testing.allocator, &tmp_dir, "p2p.json",
+        \\{ "mode": { "trusted": { "p2p": { "snap": true, "forkPolicy": "longest-chain" } } } }
+    );
+    defer std.testing.allocator.free(path);
+
+    var from_file = try config.load(std.testing.allocator, &[_][]const u8{ "--config", path });
+    defer from_file.deinit(std.testing.allocator);
+    const file_p2p = (try expectTrusted(from_file)).p2p.?;
+    try std.testing.expect(file_p2p.snap);
+    try std.testing.expectEqual(cli.P2pForkPolicy.longest_chain, file_p2p.fork_policy);
+
+    var overridden = try config.load(std.testing.allocator, &[_][]const u8{ "--config", path, "--fork-policy", "extend-only" });
+    defer overridden.deinit(std.testing.allocator);
+    const cli_p2p = (try expectTrusted(overridden)).p2p.?;
+    try std.testing.expect(cli_p2p.snap);
+    try std.testing.expectEqual(cli.P2pForkPolicy.extend_only, cli_p2p.fork_policy);
+}
+
+test "load rejects invalid mode.trusted.p2p values" {
+    var tmp_dir = std.testing.tmpDir(.{});
+    defer tmp_dir.cleanup();
+    const bodies = [_][]const u8{
+        \\{ "mode": { "trusted": { "p2p": { "forkPolicy": "reorg" } } } }
+        ,
+        \\{ "mode": { "trusted": { "p2p": { "forkPolicy": 1 } } } }
+        ,
+        \\{ "mode": { "trusted": { "p2p": { "snap": "yes" } } } }
+        ,
+        \\{ "mode": { "trusted": { "p2p": { "unknown": true } } } }
+        ,
+        \\{ "mode": { "trusted": { "p2p": true } } }
+        ,
+    };
+    for (bodies, 0..) |body, index| {
+        var name_buf: [32]u8 = undefined;
+        const name = try std.fmt.bufPrint(&name_buf, "bad-p2p-{d}.json", .{index});
+        const path = try writeTmpFile(std.testing.allocator, &tmp_dir, name, body);
+        defer std.testing.allocator.free(path);
+        try std.testing.expectError(error.InvalidConfig, config.load(std.testing.allocator, &[_][]const u8{ "--config", path }));
+    }
+}

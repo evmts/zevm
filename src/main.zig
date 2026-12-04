@@ -292,7 +292,8 @@ fn materializePresetGenesis(allocator: std.mem.Allocator, trusted_config: zevm.c
     return path;
 }
 
-/// Starts devp2p when `--p2p-port`, `--bootnodes` or `--max-peers` is set.
+/// Starts devp2p when `--p2p-port`, `--bootnodes`, `--max-peers`, `--snap`
+/// or `--fork-policy` is set.
 /// The node identity persists in `<datadir>/nodekey` when `--datadir` is set.
 fn startP2p(
     allocator: std.mem.Allocator,
@@ -313,6 +314,11 @@ fn startP2p(
         .bootnodes = bootnodes,
         .max_peers = p2p_config.max_peers,
         .node_key = node_key,
+        .snap = p2p_config.snap,
+        .sync = .{ .fork_policy = switch (p2p_config.fork_policy) {
+            .extend_only => .extend_only,
+            .longest_chain => .longest_chain,
+        } },
     }) catch |err|
         exitStartupError("startup failed phase=p2p_listener port={} error={s}", .{ p2p_config.port, @errorName(err) });
 }
