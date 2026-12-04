@@ -582,3 +582,146 @@ test "rpcFilterToInternal: malformed filter frees address and topic allocations"
     try std.testing.expectEqual(@as(usize, 1), filter.addresses.?.len);
     try std.testing.expectEqual(@as(usize, 2), filter.topics.?.len);
 }
+
+fn expectJsonEqual(a: std.json.Value, b: std.json.Value) !void {
+    try std.testing.expectEqual(@as(std.meta.Tag(std.json.Value), a), @as(std.meta.Tag(std.json.Value), b));
+    switch (a) {
+        .null => {},
+        .bool => |v| try std.testing.expectEqual(v, b.bool),
+        .integer => |v| try std.testing.expectEqual(v, b.integer),
+        .float => |v| try std.testing.expectEqual(v, b.float),
+        .number_string => |v| try std.testing.expectEqualStrings(v, b.number_string),
+        .string => |v| try std.testing.expectEqualStrings(v, b.string),
+        .array => |arr| {
+            try std.testing.expectEqual(arr.items.len, b.array.items.len);
+            for (arr.items, b.array.items) |lhs, rhs| try expectJsonEqual(lhs, rhs);
+        },
+        .object => |obj| {
+            try std.testing.expectEqual(obj.count(), b.object.count());
+            var it = obj.iterator();
+            while (it.next()) |entry| {
+                const rhs = b.object.get(entry.key_ptr.*) orelse return error.TestExpectedEqual;
+                try expectJsonEqual(entry.value_ptr.*, rhs);
+            }
+        },
+    }
+}
+
+test "raw JSON streaming and cache match AST handlers for getBlockByNumber, getBlockByHash, and getLogs" {
+    const allocator = std.testing.allocator;
+    const pipeline = @import("../pipeline.zig");
+    const dispatcher = @import("../dispatcher.zig");
+    const dispatch_wiring = @import("../dispatch_wiring.zig");
+
+    var rt = try runtime.NodeRuntime.init(allocator, null);
+    defer rt.deinit();
+
+    var raw_handlers: dispatcher.HandlerRegistry = .{};
+    dispatch_wiring.install(&raw_handlers, &rt);
+    var ast_handlers: dispatcher.HandlerRegistry = .{};
+    dispatch_wiring.install(&ast_handlers, &rt);
+    ast_handlers.on_raw_result = null;
+
+    // Deploy a tiny contract that emits LOG1 with topic 0x...01 and returns empty runtime code.
+    const deploy_req =
+        \\{"jsonrpc":"2.0","id":1,"method":"eth_sendTransaction","params":[{"from":"0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266","data":"0x602a600052600160206000a100","gas":"0x30000"}]}
+    ;
+    const deploy_resp = (try pipeline.handleJsonRpcBytes(allocator, deploy_req, &raw_handlers, .{})).?;
+    defer allocator.free(deploy_resp);
+    try std.testing.expect(std.mem.indexOf(u8, deploy_resp, "\"error\"") == null);
+
+    var ctx = block_query_handlers.BlockQueryContext{
+        .rt = &rt,
+        .blockchain = &rt.blockchain,
+        .receipt_index = &rt.receipt_index,
+        .log_index = &rt.log_index,
+    };
+    const block_one = (try ctx.blockchain.getBlockByNumber(1)).?;
+    var block_hash_hex: [66]u8 = undefined;
+    block_hash_hex[0..2].* = "0x".*;
+    block_hash_hex[2..66].* = std.fmt.bytesToHex(block_one.hash, .lower);
+
+    for ([_]bool{ false, true }) |exec_ts| {
+        rt.execution_api_timestamps = exec_ts;
+        for ([_]bool{ false, true }) |full_txs| {
+            var arena = std.heap.ArenaAllocator.init(allocator);
+            defer arena.deinit();
+            const aa = arena.allocator();
+
+            // First call populates block_json_cache; second call serves from cache.
+            const raw_miss = try block_query_handlers.handleGetBlockByNumberRawJson(allocator, &ctx, .{
+                .block = .{ .value = .{ .string = "0x1" } },
+                .hydrated_transactions = full_txs,
+            });
+            defer allocator.free(raw_miss);
+            const raw_hit = try block_query_handlers.handleGetBlockByNumberRawJson(allocator, &ctx, .{
+                .block = .{ .value = .{ .string = "0x1" } },
+                .hydrated_transactions = full_txs,
+            });
+            defer allocator.free(raw_hit);
+            try std.testing.expectEqualStrings(raw_miss, raw_hit);
+
+            const raw_by_hash = try block_query_handlers.handleGetBlockByHashRawJson(allocator, &ctx, .{
+                .block_hash = .{ .bytes = block_one.hash },
+                .hydrated_transactions = full_txs,
+            });
+            defer allocator.free(raw_by_hash);
+            try std.testing.expectEqualStrings(raw_miss, raw_by_hash);
+
+            // Compare parsed JSON against AST reference path (via pipeline without raw hook).
+            const req = try std.fmt.allocPrint(
+                aa,
+                "{{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"eth_getBlockByNumber\",\"params\":[\"0x1\",{s}]}}",
+                .{if (full_txs) "true" else "false"},
+            );
+            const ast_bytes = (try pipeline.handleJsonRpcBytes(aa, req, &ast_handlers, .{})).?;
+            const raw_bytes = (try pipeline.handleJsonRpcBytes(aa, req, &raw_handlers, .{})).?;
+            const ast_val = try std.json.parseFromSliceLeaky(std.json.Value, aa, ast_bytes, .{});
+            const raw_val = try std.json.parseFromSliceLeaky(std.json.Value, aa, raw_bytes, .{});
+            try expectJsonEqual(ast_val, raw_val);
+
+            // Same check for eth_getBlockByHash via pipeline.
+            const hash_req = try std.fmt.allocPrint(
+                aa,
+                "{{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"eth_getBlockByHash\",\"params\":[\"{s}\",{s}]}}",
+                .{ &block_hash_hex, if (full_txs) "true" else "false" },
+            );
+            const hash_ast = (try pipeline.handleJsonRpcBytes(aa, hash_req, &ast_handlers, .{})).?;
+            const hash_raw = (try pipeline.handleJsonRpcBytes(aa, hash_req, &raw_handlers, .{})).?;
+            try expectJsonEqual(
+                try std.json.parseFromSliceLeaky(std.json.Value, aa, hash_ast, .{}),
+                try std.json.parseFromSliceLeaky(std.json.Value, aa, hash_raw, .{}),
+            );
+
+            // Missing block returns null identically.
+            const miss_req = "{\"jsonrpc\":\"2.0\",\"id\":\"str-id\",\"method\":\"eth_getBlockByNumber\",\"params\":[\"0x999\",false]}";
+            const miss_ast = (try pipeline.handleJsonRpcBytes(aa, miss_req, &ast_handlers, .{})).?;
+            const miss_raw = (try pipeline.handleJsonRpcBytes(aa, miss_req, &raw_handlers, .{})).?;
+            try expectJsonEqual(
+                try std.json.parseFromSliceLeaky(std.json.Value, aa, miss_ast, .{}),
+                try std.json.parseFromSliceLeaky(std.json.Value, aa, miss_raw, .{}),
+            );
+
+            // eth_getLogs raw streaming matches AST path (including blockTimestamp when enabled).
+            const logs_req = "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"eth_getLogs\",\"params\":[{\"fromBlock\":\"0x0\",\"toBlock\":\"latest\"}]}";
+            const logs_ast = (try pipeline.handleJsonRpcBytes(aa, logs_req, &ast_handlers, .{})).?;
+            const logs_raw = (try pipeline.handleJsonRpcBytes(aa, logs_req, &raw_handlers, .{})).?;
+            const logs_ast_val = try std.json.parseFromSliceLeaky(std.json.Value, aa, logs_ast, .{});
+            const logs_raw_val = try std.json.parseFromSliceLeaky(std.json.Value, aa, logs_raw, .{});
+            try std.testing.expectEqual(@as(usize, 1), logs_raw_val.object.get("result").?.array.items.len);
+            try expectJsonEqual(logs_ast_val, logs_raw_val);
+
+            // Batch mixing raw-JSON and standard handlers works identically.
+            const batch_req =
+                "[{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"eth_getBlockByNumber\",\"params\":[\"0x1\",false]}," ++
+                "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"eth_chainId\",\"params\":[]}," ++
+                "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"eth_getLogs\",\"params\":[{\"fromBlock\":\"0x0\",\"toBlock\":\"latest\"}]}]";
+            const batch_ast = (try pipeline.handleJsonRpcBytes(aa, batch_req, &ast_handlers, .{})).?;
+            const batch_raw = (try pipeline.handleJsonRpcBytes(aa, batch_req, &raw_handlers, .{})).?;
+            try expectJsonEqual(
+                try std.json.parseFromSliceLeaky(std.json.Value, aa, batch_ast, .{}),
+                try std.json.parseFromSliceLeaky(std.json.Value, aa, batch_raw, .{}),
+            );
+        }
+    }
+}

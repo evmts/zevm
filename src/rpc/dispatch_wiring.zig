@@ -58,6 +58,7 @@ pub fn install(registry: *dispatcher_mod.HandlerRegistry, rt: *runtime_mod.NodeR
     rt.enableSynchronousForkReads();
     registry.context = rt;
     registry.on_method_with_context = dispatchMethod;
+    registry.on_raw_result = if (comptime runtime_mod.NodeRuntime.light_only_build) null else dispatchRawMethod;
     registry.mode_name = runtimeModeName;
     registry.subscriptions = &rt.rpc_subscriptions;
 }
@@ -123,6 +124,47 @@ const hot_methods = std.StaticStringMap(HotMethod).initComptime(.{
     .{ "eth_maxPriorityFeePerGas", .eth_maxPriorityFeePerGas },
     .{ "eth_getLogs", .eth_getLogs },
 });
+
+fn dispatchRawMethod(
+    context: ?*anyopaque,
+    allocator: std.mem.Allocator,
+    method_name: []const u8,
+    params: ?std.json.Value,
+) anyerror!?[]u8 {
+    if (comptime runtime_mod.NodeRuntime.light_only_build) return null;
+    const is_by_num = std.mem.eql(u8, method_name, "eth_getBlockByNumber");
+    const is_by_hash = !is_by_num and std.mem.eql(u8, method_name, "eth_getBlockByHash");
+    const is_logs = !is_by_num and !is_by_hash and std.mem.eql(u8, method_name, "eth_getLogs");
+    if (!is_by_num and !is_by_hash and !is_logs) return null;
+
+    const rt: *runtime_mod.NodeRuntime = @ptrCast(@alignCast(context orelse return null));
+    rt.runtime_mutex.lock();
+    defer rt.runtime_mutex.unlock();
+
+    if (rt.isLightMode()) return null;
+    if ((rt.fixture_cache orelse installed_fixture_cache) != null) return null;
+
+    var ctx = blockQueryContext(rt);
+    if (is_by_num) {
+        return try block_query_handlers.handleGetBlockByNumberRawJson(
+            allocator,
+            &ctx,
+            try parseGetBlockByNumberParams(params),
+        );
+    }
+    if (is_by_hash) {
+        return try block_query_handlers.handleGetBlockByHashRawJson(
+            allocator,
+            &ctx,
+            try parseGetBlockByHashParams(allocator, params),
+        );
+    }
+    return try block_query_handlers.handleGetLogsRawJson(
+        allocator,
+        &ctx,
+        try parseGetLogsParams(params),
+    );
+}
 
 fn dispatchMethod(
     context: ?*anyopaque,

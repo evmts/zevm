@@ -1669,6 +1669,76 @@ fn handleSingleRequest(
         return @as(?[]u8, try writeErrorResponse(out_allocator, req_allocator, null, jsonrpc.envelope.ErrorCode.INVALID_REQUEST, "Invalid Request"));
     }
 
+    if (try dispatchRawWithPolicy(req_allocator, request, handlers, policy)) |raw_res| {
+        const dispatch_ns: u64 = if (profile_on) telemetry.elapsedNs(start_ns) else 0;
+        switch (raw_res) {
+            .raw_json => |raw| {
+                if (isNotification(request)) {
+                    if (profile_on) telemetry.recordRpc(request.method, parse_ns +| dispatch_ns, parse_ns, dispatch_ns, 0, false);
+                    if (trace_telemetry) logRequestTelemetry(req_allocator, .{
+                        .method = request.method,
+                        .id_present = false,
+                        .batch_size = 1,
+                        .status = "notification",
+                        .error_code = null,
+                        .duration_ns = elapsedSince(start_ns),
+                        .mode = activeModeName(handlers),
+                    });
+                    return null;
+                }
+                const t_ser = if (profile_on) telemetry.nowNs() else 0;
+                const response_body = try dispatcher.formatRawResultEnvelope(out_allocator, request.id, raw);
+                if (profile_on) {
+                    const ser_ns = telemetry.elapsedNs(t_ser);
+                    const tot_ns = parse_ns +| dispatch_ns +| ser_ns;
+                    telemetry.recordRpc(request.method, tot_ns, parse_ns, dispatch_ns, ser_ns, false);
+                }
+                if (trace_telemetry) logRequestTelemetry(req_allocator, .{
+                    .method = request.method,
+                    .id_present = true,
+                    .batch_size = 1,
+                    .status = "success",
+                    .error_code = null,
+                    .duration_ns = elapsedSince(start_ns),
+                    .mode = activeModeName(handlers),
+                });
+                return @as(?[]u8, response_body);
+            },
+            .envelope => |response| {
+                if (isNotification(request)) {
+                    if (profile_on) telemetry.recordRpc(request.method, parse_ns +| dispatch_ns, parse_ns, dispatch_ns, 0, response.error_value != null);
+                    if (trace_telemetry) logRequestTelemetry(req_allocator, .{
+                        .method = request.method,
+                        .id_present = false,
+                        .batch_size = 1,
+                        .status = "notification",
+                        .error_code = responseErrorCode(response),
+                        .duration_ns = elapsedSince(start_ns),
+                        .mode = activeModeName(handlers),
+                    });
+                    return null;
+                }
+                const t_ser = if (profile_on) telemetry.nowNs() else 0;
+                const response_body = try stringifyResponse(out_allocator, response);
+                if (profile_on) {
+                    const ser_ns = telemetry.elapsedNs(t_ser);
+                    const tot_ns = parse_ns +| dispatch_ns +| ser_ns;
+                    telemetry.recordRpc(request.method, tot_ns, parse_ns, dispatch_ns, ser_ns, response.error_value != null);
+                }
+                if (trace_telemetry) logRequestTelemetry(req_allocator, .{
+                    .method = request.method,
+                    .id_present = true,
+                    .batch_size = 1,
+                    .status = responseStatus(response),
+                    .error_code = responseErrorCode(response),
+                    .duration_ns = elapsedSince(start_ns),
+                    .mode = activeModeName(handlers),
+                });
+                return @as(?[]u8, response_body);
+            },
+        }
+    }
+
     const response = try dispatchWithPolicy(req_allocator, request, handlers, policy);
     const dispatch_ns: u64 = if (profile_on) telemetry.elapsedNs(start_ns) else 0;
 
@@ -1734,6 +1804,24 @@ fn handleBatch(
 
         const start_ns = if (trace_telemetry or profile_on) std.time.nanoTimestamp() else 0;
         if (isNotification(request)) {
+            if (try dispatchRawWithPolicy(item_allocator, request, handlers, policy)) |raw_res| {
+                const is_err = raw_res == .envelope and raw_res.envelope.error_value != null;
+                const err_code: ?i32 = if (raw_res == .envelope) responseErrorCode(raw_res.envelope) else null;
+                if (profile_on) {
+                    const dispatch_ns = telemetry.elapsedNs(start_ns);
+                    telemetry.recordRpc(request.method, per_item_parse_ns +| dispatch_ns, per_item_parse_ns, dispatch_ns, 0, is_err);
+                }
+                if (trace_telemetry) logRequestTelemetry(item_allocator, .{
+                    .method = request.method,
+                    .id_present = false,
+                    .batch_size = batch.len,
+                    .status = "notification",
+                    .error_code = err_code,
+                    .duration_ns = elapsedSince(start_ns),
+                    .mode = activeModeName(handlers),
+                });
+                continue;
+            }
             const response = try dispatchWithPolicy(item_allocator, request, handlers, policy);
             if (profile_on) {
                 const dispatch_ns = telemetry.elapsedNs(start_ns);
@@ -1767,6 +1855,43 @@ fn handleBatch(
                 .duration_ns = elapsedSince(start_ns),
                 .mode = activeModeName(handlers),
             });
+        } else if (try dispatchRawWithPolicy(item_allocator, request, handlers, policy)) |raw_res| {
+            const dispatch_ns: u64 = if (profile_on) telemetry.elapsedNs(start_ns) else 0;
+            const t_ser = if (profile_on) telemetry.nowNs() else 0;
+            switch (raw_res) {
+                .raw_json => |raw| {
+                    try dispatcher.writeRawResultEnvelope(&writer.writer, request.id, raw);
+                    if (profile_on) {
+                        const ser_ns = telemetry.elapsedNs(t_ser);
+                        telemetry.recordRpc(request.method, per_item_parse_ns +| dispatch_ns +| ser_ns, per_item_parse_ns, dispatch_ns, ser_ns, false);
+                    }
+                    if (trace_telemetry) logRequestTelemetry(item_allocator, .{
+                        .method = request.method,
+                        .id_present = request.id != null,
+                        .batch_size = batch.len,
+                        .status = "success",
+                        .error_code = null,
+                        .duration_ns = elapsedSince(start_ns),
+                        .mode = activeModeName(handlers),
+                    });
+                },
+                .envelope => |response| {
+                    try writeResponseJson(&writer.writer, response);
+                    if (profile_on) {
+                        const ser_ns = telemetry.elapsedNs(t_ser);
+                        telemetry.recordRpc(request.method, per_item_parse_ns +| dispatch_ns +| ser_ns, per_item_parse_ns, dispatch_ns, ser_ns, response.error_value != null);
+                    }
+                    if (trace_telemetry) logRequestTelemetry(item_allocator, .{
+                        .method = request.method,
+                        .id_present = request.id != null,
+                        .batch_size = batch.len,
+                        .status = responseStatus(response),
+                        .error_code = responseErrorCode(response),
+                        .duration_ns = elapsedSince(start_ns),
+                        .mode = activeModeName(handlers),
+                    });
+                },
+            }
         } else {
             const response = try dispatchWithPolicy(item_allocator, request, handlers, policy);
             const dispatch_ns: u64 = if (profile_on) telemetry.elapsedNs(start_ns) else 0;
@@ -1796,6 +1921,24 @@ fn handleBatch(
     try writer.writer.writeByte(']');
 
     return @as(?[]u8, try writer.toOwnedSlice());
+}
+
+/// Applies listener namespace policy before checking the raw-JSON fast path.
+fn dispatchRawWithPolicy(
+    allocator: std.mem.Allocator,
+    request: jsonrpc.envelope.RequestEnvelope,
+    handlers: *const dispatcher.HandlerRegistry,
+    policy: RequestPolicy,
+) !?dispatcher.RawDispatchResult {
+    if (handlers.on_raw_result == null) return null;
+    const testing_build = policy.allow_testing_build_block and std.mem.eql(u8, request.method, "testing_buildBlockV1");
+    if ((!policy.allow_engine_methods and dispatcher.isEngineNamespaceMethod(request.method)) or
+        (!policy.allow_dev_methods and !testing_build and isDevNamespaceMethod(request.method)))
+    {
+        return .{ .envelope = jsonrpc.envelope.ResponseEnvelope.makeError(request.id, jsonrpc.envelope.ErrorCode.METHOD_NOT_FOUND, "Method not found") };
+    }
+    if (dispatcher.isSubscriptionMethod(request.method)) return null;
+    return dispatcher.dispatchRaw(allocator, request, handlers);
 }
 
 /// Applies the listener namespace policy before any handler runs.

@@ -482,7 +482,7 @@ pub fn blockToResponse(
     return blockToResponseWithReceipts(allocator, block, full_txs, null);
 }
 
-fn blockToResponseWithReceipts(
+pub fn blockToResponseWithReceipts(
     allocator: std.mem.Allocator,
     block: primitives.Block.Block,
     full_txs: bool,

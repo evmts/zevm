@@ -70,6 +70,18 @@ pub fn handleGetBlockByNumberValue(
     return .null;
 }
 
+/// Fast path for `eth_getBlockByNumber` that serves cached immutable block JSON
+/// or streams JSON directly without constructing a `std.json.Value` AST.
+pub fn handleGetBlockByNumberRawJson(
+    allocator: std.mem.Allocator,
+    ctx: *const BlockQueryContext,
+    params: jsonrpc.eth.GetBlockByNumber.Params,
+) ![]u8 {
+    const number = (try resolveBlockNumberDirect(ctx, params.block)) orelse return try allocator.dupe(u8, "null");
+    const block = (try ctx.blockchain.getBlockByNumber(number)) orelse return try allocator.dupe(u8, "null");
+    return renderBlockRawJsonCached(allocator, ctx, block, params.hydrated_transactions);
+}
+
 // ============================================================================
 // eth_getBlockByHash
 // ============================================================================
@@ -109,6 +121,17 @@ pub fn handleGetBlockByHashValue(
     );
     if (internal) |resp| return try blockResponseValue(allocator, ctx, resp, true);
     return .null;
+}
+
+/// Fast path for `eth_getBlockByHash` that serves cached immutable block JSON
+/// or streams JSON directly without constructing a `std.json.Value` AST.
+pub fn handleGetBlockByHashRawJson(
+    allocator: std.mem.Allocator,
+    ctx: *const BlockQueryContext,
+    params: jsonrpc.eth.GetBlockByHash.Params,
+) ![]u8 {
+    const block = (try ctx.blockchain.getBlockByHash(params.block_hash.bytes)) orelse return try allocator.dupe(u8, "null");
+    return renderBlockRawJsonCached(allocator, ctx, block, params.hydrated_transactions);
 }
 
 // ============================================================================
@@ -380,6 +403,61 @@ pub fn handleGetLogsFilterValue(
         try array.append(try logResponseValue(allocator, resp));
     }
     return .{ .array = array };
+}
+
+/// Fast path for `eth_getLogs` that streams the JSON array directly without
+/// building per-log `std.json.ObjectMap`s or re-walking them for `blockTimestamp`.
+pub fn handleGetLogsRawJson(
+    allocator: std.mem.Allocator,
+    ctx: *const BlockQueryContext,
+    params: jsonrpc.eth.GetLogs.Params,
+) ![]u8 {
+    var scratch = std.heap.ArenaAllocator.init(allocator);
+    defer scratch.deinit();
+    const scratch_allocator = scratch.allocator();
+
+    const filter = rpcFilterToInternal(scratch_allocator, ctx, params.filter) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.InvalidParams,
+    };
+    const internal = block_queries.getLogs(scratch_allocator, ctx.blockchain, ctx.log_index, filter) catch |err| switch (err) {
+        error.InvalidFilter => return error.InvalidParams,
+        else => return err,
+    };
+    if (internal.len > MAX_GET_LOGS_RESULTS) return error.InvalidParams;
+
+    const est_bytes = internal.len *| 448 +| 2;
+    var out = try std.Io.Writer.Allocating.initCapacity(allocator, @min(est_bytes, 4 * 1024 * 1024));
+    errdefer out.deinit();
+    const w = &out.writer;
+
+    const include_ts = ctx.rt.execution_api_timestamps;
+    var cached_hash: ?[32]u8 = null;
+    var cached_ts: ?u64 = null;
+
+    try w.writeByte('[');
+    for (internal, 0..) |resp, i| {
+        if (i > 0) try w.writeByte(',');
+        var block_ts: ?u64 = null;
+        if (include_ts) {
+            if (cached_hash) |prev| {
+                if (std.mem.eql(u8, &prev, &resp.blockHash)) {
+                    block_ts = cached_ts;
+                } else {
+                    cached_hash = resp.blockHash;
+                    cached_ts = if (try ctx.blockchain.getBlockByHash(resp.blockHash)) |b| b.header.timestamp else null;
+                    block_ts = cached_ts;
+                }
+            } else {
+                cached_hash = resp.blockHash;
+                cached_ts = if (try ctx.blockchain.getBlockByHash(resp.blockHash)) |b| b.header.timestamp else null;
+                block_ts = cached_ts;
+            }
+        }
+        try writeLogResponseJson(w, resp, include_ts, block_ts);
+    }
+    try w.writeByte(']');
+    return out.toOwnedSlice();
 }
 
 // ============================================================================
@@ -679,7 +757,11 @@ pub fn requestsHashForHeader(
     number: u64,
     timestamp: u64,
 ) ?[32]u8 {
-    for (rt.owned_block_bodies.items) |owned| {
+    // Newest blocks sit at the tail; scan backwards so `latest` hits on the first check.
+    var i = rt.owned_block_bodies.items.len;
+    while (i > 0) {
+        i -= 1;
+        const owned = rt.owned_block_bodies.items[i];
         if (std.mem.eql(u8, &owned.block_hash, &block_hash)) return owned.requests_hash;
     }
 
@@ -689,6 +771,341 @@ pub fn requestsHashForHeader(
         return empty;
     }
     return null;
+}
+
+fn resolveBlockNumberDirect(ctx: *const BlockQueryContext, spec: jsonrpc.types.BlockSpec) !?u64 {
+    const s = switch (spec.value) {
+        .string => |text| text,
+        else => return error.InvalidParams,
+    };
+    if (!isTrustedBlockSelector(s)) return error.InvalidParams;
+    if (std.mem.eql(u8, s, "safe")) return ctx.rt.engineSafeBlockNumber();
+    if (std.mem.eql(u8, s, "finalized")) return ctx.rt.engineFinalizedBlockNumber();
+    if (std.mem.eql(u8, s, "latest") or std.mem.eql(u8, s, "pending")) return ctx.rt.head_block_number;
+    if (std.mem.eql(u8, s, "earliest")) return 0;
+    return rpc_parse.parseQuantityString(u64, s) catch return error.InvalidParams;
+}
+
+fn renderBlockRawJsonCached(
+    allocator: std.mem.Allocator,
+    ctx: *const BlockQueryContext,
+    block: primitives.Block.Block,
+    full_txs: bool,
+) ![]u8 {
+    const req_hash = requestsHashForHeader(ctx.rt, block.hash, block.header.number, block.header.timestamp);
+    const include_ts = ctx.rt.execution_api_timestamps;
+    if (ctx.rt.block_json_cache.get(block.hash, req_hash, full_txs, include_ts)) |cached| {
+        return try allocator.dupe(u8, cached);
+    }
+
+    var scratch = std.heap.ArenaAllocator.init(allocator);
+    defer scratch.deinit();
+    const resp = try block_queries.blockToResponseWithReceipts(
+        scratch.allocator(),
+        block,
+        full_txs,
+        ctx.receipt_index,
+    );
+
+    const tx_count: usize = switch (resp.transactions) {
+        .hashes => |h| h.len,
+        .full => |f| f.len,
+    };
+    const est_bytes = 2048 +| tx_count *| (if (full_txs) @as(usize, 512) else @as(usize, 70));
+    var out = try std.Io.Writer.Allocating.initCapacity(allocator, @min(est_bytes, 4 * 1024 * 1024));
+    errdefer out.deinit();
+    try writeBlockResponseJson(&out.writer, resp, req_hash, include_ts);
+    const owned = try out.toOwnedSlice();
+    errdefer allocator.free(owned);
+
+    try ctx.rt.block_json_cache.put(ctx.rt.allocator, block.hash, req_hash, full_txs, include_ts, owned);
+    return owned;
+}
+
+fn writeHashQuoted(w: *std.Io.Writer, hash: [32]u8) !void {
+    var buf: [68]u8 = undefined;
+    buf[0] = '"';
+    buf[1] = '0';
+    buf[2] = 'x';
+    writeHexLower(buf[3..67], &hash);
+    buf[67] = '"';
+    try w.writeAll(&buf);
+}
+
+fn writeAddressQuoted(w: *std.Io.Writer, address: primitives.Address.Address) !void {
+    var buf: [44]u8 = undefined;
+    buf[0] = '"';
+    buf[1] = '0';
+    buf[2] = 'x';
+    writeHexLower(buf[3..43], &address.bytes);
+    buf[43] = '"';
+    try w.writeAll(&buf);
+}
+
+fn writeBytesQuoted(w: *std.Io.Writer, bytes: []const u8) !void {
+    try w.writeAll("\"0x");
+    var buf: [512]u8 = undefined;
+    var offset: usize = 0;
+    while (offset < bytes.len) {
+        const chunk_len: usize = @min(bytes.len - offset, buf.len / 2);
+        writeHexLower(buf[0 .. chunk_len * 2], bytes[offset .. offset + chunk_len]);
+        try w.writeAll(buf[0 .. chunk_len * 2]);
+        offset += chunk_len;
+    }
+    try w.writeByte('"');
+}
+
+fn writeQuantityQuoted(w: *std.Io.Writer, value: anytype) !void {
+    var buf: [72]u8 = undefined;
+    const text = try std.fmt.bufPrint(&buf, "\"0x{x}\"", .{value});
+    try w.writeAll(text);
+}
+
+fn writeHashArrayJson(w: *std.Io.Writer, hashes: []const [32]u8) !void {
+    try w.writeByte('[');
+    for (hashes, 0..) |h, i| {
+        if (i > 0) try w.writeByte(',');
+        try writeHashQuoted(w, h);
+    }
+    try w.writeByte(']');
+}
+
+fn writeBlockResponseJson(
+    w: *std.Io.Writer,
+    resp: block_queries.BlockResponse,
+    requests_hash: ?[32]u8,
+    include_tx_block_timestamp: bool,
+) !void {
+    try w.writeAll("{\"hash\":");
+    try writeHashQuoted(w, resp.hash);
+    try w.writeAll(",\"parentHash\":");
+    try writeHashQuoted(w, resp.parentHash);
+    try w.writeAll(",\"sha3Uncles\":");
+    try writeHashQuoted(w, resp.ommersHash);
+    try w.writeAll(",\"miner\":");
+    try writeAddressQuoted(w, resp.miner);
+    try w.writeAll(",\"stateRoot\":");
+    try writeHashQuoted(w, resp.stateRoot);
+    try w.writeAll(",\"transactionsRoot\":");
+    try writeHashQuoted(w, resp.transactionsRoot);
+    try w.writeAll(",\"receiptsRoot\":");
+    try writeHashQuoted(w, resp.receiptsRoot);
+    try w.writeAll(",\"logsBloom\":");
+    try writeBytesQuoted(w, resp.logsBloom[0..]);
+    try w.writeAll(",\"number\":");
+    try writeQuantityQuoted(w, resp.number);
+    try w.writeAll(",\"gasLimit\":");
+    try writeQuantityQuoted(w, resp.gasLimit);
+    try w.writeAll(",\"gasUsed\":");
+    try writeQuantityQuoted(w, resp.gasUsed);
+    try w.writeAll(",\"timestamp\":");
+    try writeQuantityQuoted(w, resp.timestamp);
+    try w.writeAll(",\"extraData\":");
+    try writeBytesQuoted(w, resp.extraData);
+    try w.writeAll(",\"mixHash\":");
+    try writeHashQuoted(w, resp.mixHash);
+    try w.writeAll(",\"nonce\":");
+    try writeBytesQuoted(w, resp.nonce[0..]);
+    try w.writeAll(",\"size\":");
+    try writeQuantityQuoted(w, resp.size);
+    try w.writeAll(",\"transactions\":");
+    switch (resp.transactions) {
+        .hashes => |hashes| try writeHashArrayJson(w, hashes),
+        .full => |txs| {
+            try w.writeByte('[');
+            for (txs, 0..) |tx, i| {
+                if (i > 0) try w.writeByte(',');
+                try writeTransactionResponseJson(w, tx, include_tx_block_timestamp, resp.timestamp);
+            }
+            try w.writeByte(']');
+        },
+    }
+    try w.writeAll(",\"uncles\":");
+    try writeHashArrayJson(w, resp.uncleHashes);
+    try w.writeAll(",\"difficulty\":");
+    try writeQuantityQuoted(w, resp.difficulty);
+    if (resp.baseFeePerGas) |bfpg| {
+        try w.writeAll(",\"baseFeePerGas\":");
+        try writeQuantityQuoted(w, bfpg);
+    }
+    if (resp.withdrawalsRoot) |wr| {
+        try w.writeAll(",\"withdrawalsRoot\":");
+        try writeHashQuoted(w, wr);
+        try w.writeAll(",\"withdrawals\":");
+        try writeWithdrawalsJson(w, resp.withdrawals orelse &.{});
+    }
+    if (resp.blobGasUsed) |bgu| {
+        try w.writeAll(",\"blobGasUsed\":");
+        try writeQuantityQuoted(w, bgu);
+    }
+    if (resp.excessBlobGas) |ebg| {
+        try w.writeAll(",\"excessBlobGas\":");
+        try writeQuantityQuoted(w, ebg);
+    }
+    if (resp.parentBeaconBlockRoot) |pbbr| {
+        try w.writeAll(",\"parentBeaconBlockRoot\":");
+        try writeHashQuoted(w, pbbr);
+    }
+    if (requests_hash) |rh| {
+        try w.writeAll(",\"requestsHash\":");
+        try writeHashQuoted(w, rh);
+    }
+    try w.writeByte('}');
+}
+
+fn writeWithdrawalsJson(w: *std.Io.Writer, withdrawals: []const block_queries.WithdrawalResponse) !void {
+    try w.writeByte('[');
+    for (withdrawals, 0..) |withdrawal, i| {
+        if (i > 0) try w.writeByte(',');
+        try w.writeAll("{\"index\":");
+        try writeQuantityQuoted(w, withdrawal.index);
+        try w.writeAll(",\"validatorIndex\":");
+        try writeQuantityQuoted(w, withdrawal.validatorIndex);
+        try w.writeAll(",\"address\":");
+        try writeAddressQuoted(w, withdrawal.address);
+        try w.writeAll(",\"amount\":");
+        try writeQuantityQuoted(w, withdrawal.amount);
+        try w.writeByte('}');
+    }
+    try w.writeByte(']');
+}
+
+fn writeTransactionResponseJson(
+    w: *std.Io.Writer,
+    tx: block_queries.TxResponse,
+    include_block_timestamp: bool,
+    block_timestamp: u64,
+) !void {
+    try w.writeAll("{\"type\":");
+    try writeQuantityQuoted(w, tx.type_field);
+    try w.writeAll(",\"hash\":");
+    try writeHashQuoted(w, tx.hash);
+    try w.writeAll(",\"nonce\":");
+    try writeQuantityQuoted(w, tx.nonce);
+    try w.writeAll(",\"blockHash\":");
+    if (tx.blockHash) |hash| try writeHashQuoted(w, hash) else try w.writeAll("null");
+    try w.writeAll(",\"blockNumber\":");
+    if (tx.blockNumber) |n| try writeQuantityQuoted(w, n) else try w.writeAll("null");
+    try w.writeAll(",\"transactionIndex\":");
+    if (tx.transactionIndex) |i| try writeQuantityQuoted(w, i) else try w.writeAll("null");
+    try w.writeAll(",\"from\":");
+    try writeAddressQuoted(w, tx.from);
+    try w.writeAll(",\"to\":");
+    if (tx.to) |to| try writeAddressQuoted(w, to) else try w.writeAll("null");
+    try w.writeAll(",\"value\":");
+    try writeQuantityQuoted(w, tx.value);
+    try w.writeAll(",\"gas\":");
+    try writeQuantityQuoted(w, tx.gas);
+    try w.writeAll(",\"input\":");
+    try writeBytesQuoted(w, tx.input);
+    if (tx.gas_price) |gas_price| {
+        try w.writeAll(",\"gasPrice\":");
+        try writeQuantityQuoted(w, gas_price);
+    }
+    if (tx.max_priority_fee_per_gas) |value| {
+        try w.writeAll(",\"maxPriorityFeePerGas\":");
+        try writeQuantityQuoted(w, value);
+    }
+    if (tx.max_fee_per_gas) |value| {
+        try w.writeAll(",\"maxFeePerGas\":");
+        try writeQuantityQuoted(w, value);
+    }
+    if (tx.max_fee_per_blob_gas) |value| {
+        try w.writeAll(",\"maxFeePerBlobGas\":");
+        try writeQuantityQuoted(w, value);
+    }
+    if (tx.access_list) |access_list| {
+        try w.writeAll(",\"accessList\":[");
+        for (access_list, 0..) |entry, i| {
+            if (i > 0) try w.writeByte(',');
+            try w.writeAll("{\"address\":");
+            try writeAddressQuoted(w, entry.address);
+            try w.writeAll(",\"storageKeys\":");
+            try writeHashArrayJson(w, entry.storage_keys);
+            try w.writeByte('}');
+        }
+        try w.writeByte(']');
+    }
+    if (tx.blob_versioned_hashes) |hashes| {
+        try w.writeAll(",\"blobVersionedHashes\":");
+        try writeHashArrayJson(w, hashes);
+    }
+    if (tx.chain_id) |chain_id| {
+        try w.writeAll(",\"chainId\":");
+        try writeQuantityQuoted(w, chain_id);
+    }
+    if (tx.authorization_list) |auth_list| {
+        try w.writeAll(",\"authorizationList\":[");
+        for (auth_list, 0..) |entry, i| {
+            if (i > 0) try w.writeByte(',');
+            try w.writeAll("{\"chainId\":");
+            try writeQuantityQuoted(w, entry.chain_id);
+            try w.writeAll(",\"address\":");
+            try writeAddressQuoted(w, entry.address);
+            try w.writeAll(",\"nonce\":");
+            try writeQuantityQuoted(w, entry.nonce);
+            try w.writeAll(",\"yParity\":");
+            try writeQuantityQuoted(w, entry.y_parity);
+            try w.writeAll(",\"r\":");
+            try writeQuantityQuoted(w, entry.r);
+            try w.writeAll(",\"s\":");
+            try writeQuantityQuoted(w, entry.s);
+            try w.writeByte('}');
+        }
+        try w.writeByte(']');
+    }
+    if (tx.y_parity != null and tx.type_field != 0) {
+        try w.writeAll(",\"yParity\":");
+        try writeQuantityQuoted(w, tx.y_parity.?);
+    }
+    if (tx.v) |v| {
+        try w.writeAll(",\"v\":");
+        try writeQuantityQuoted(w, v);
+    }
+    if (tx.r) |r| {
+        try w.writeAll(",\"r\":");
+        try writeQuantityQuoted(w, r);
+    }
+    if (tx.s) |s| {
+        try w.writeAll(",\"s\":");
+        try writeQuantityQuoted(w, s);
+    }
+    if (include_block_timestamp) {
+        try w.writeAll(",\"blockTimestamp\":");
+        if (tx.blockHash != null) try writeQuantityQuoted(w, block_timestamp) else try w.writeAll("null");
+    }
+    try w.writeByte('}');
+}
+
+fn writeLogResponseJson(
+    w: *std.Io.Writer,
+    resp: block_queries.LogResponse,
+    include_block_timestamp: bool,
+    block_timestamp: ?u64,
+) !void {
+    try w.writeAll("{\"removed\":");
+    try w.writeAll(if (resp.removed) "true" else "false");
+    try w.writeAll(",\"logIndex\":");
+    if (resp.logIndex) |i| try writeQuantityQuoted(w, i) else try w.writeAll("null");
+    try w.writeAll(",\"transactionIndex\":");
+    if (resp.transactionIndex) |i| try writeQuantityQuoted(w, i) else try w.writeAll("null");
+    try w.writeAll(",\"transactionHash\":");
+    if (resp.transactionHash) |hash| try writeHashQuoted(w, hash) else try w.writeAll("null");
+    try w.writeAll(",\"blockHash\":");
+    try writeHashQuoted(w, resp.blockHash);
+    try w.writeAll(",\"blockNumber\":");
+    if (resp.blockNumber) |n| try writeQuantityQuoted(w, n) else try w.writeAll("null");
+    try w.writeAll(",\"address\":");
+    try writeAddressQuoted(w, resp.address);
+    try w.writeAll(",\"data\":");
+    try writeBytesQuoted(w, resp.data);
+    try w.writeAll(",\"topics\":");
+    try writeHashArrayJson(w, resp.topics);
+    if (include_block_timestamp) {
+        try w.writeAll(",\"blockTimestamp\":");
+        if (block_timestamp) |ts| try writeQuantityQuoted(w, ts) else try w.writeAll("null");
+    }
+    try w.writeByte('}');
 }
 
 fn transactionResponseValue(

@@ -117,17 +117,20 @@ pub fn handleJsonRpcBytes(
         .object => |obj| {
             const response = try dispatchObject(scratch, obj, handlers, policy);
             if (response == null) return null;
-            return try stringifyResponse(allocator, response.?);
+            return switch (response.?) {
+                .envelope => |env| try stringifyResponse(allocator, env),
+                .raw => |raw| try dispatcher.formatRawResultEnvelope(allocator, raw.id, raw.raw_json),
+            };
         },
         .array => |arr| {
             if (arr.items.len == 0 or arr.items.len > policy.max_batch_size) {
                 return try encodeErrorEnvelope(allocator, null, jsonrpc.envelope.ErrorCode.INVALID_REQUEST, "Invalid Request");
             }
-            var responses = std.ArrayListUnmanaged(jsonrpc.envelope.ResponseEnvelope){};
+            var responses = std.ArrayListUnmanaged(DispatchedItem){};
             for (arr.items) |item| {
-                const resp = switch (item) {
+                const resp: ?DispatchedItem = switch (item) {
                     .object => |obj| try dispatchObject(scratch, obj, handlers, policy),
-                    else => jsonrpc.envelope.ResponseEnvelope.makeError(null, jsonrpc.envelope.ErrorCode.INVALID_REQUEST, "Invalid Request"),
+                    else => .{ .envelope = jsonrpc.envelope.ResponseEnvelope.makeError(null, jsonrpc.envelope.ErrorCode.INVALID_REQUEST, "Invalid Request") },
                 };
                 if (resp) |r| try responses.append(scratch, r);
             }
@@ -138,41 +141,46 @@ pub fn handleJsonRpcBytes(
     }
 }
 
+const DispatchedItem = union(enum) {
+    envelope: jsonrpc.envelope.ResponseEnvelope,
+    raw: struct { id: ?jsonrpc.envelope.Id, raw_json: []const u8 },
+};
+
 fn dispatchObject(
     allocator: std.mem.Allocator,
     obj: std.json.ObjectMap,
     handlers: *const dispatcher.HandlerRegistry,
     policy: RequestPolicy,
-) !?jsonrpc.envelope.ResponseEnvelope {
+) !?DispatchedItem {
     const id_val = obj.get("id");
     const is_notification = id_val == null;
     const req_id: ?jsonrpc.envelope.Id = if (id_val) |v| switch (v) {
         .integer => |n| .{ .integer = n },
         .string => |s| .{ .string = s },
         .null => null,
-        else => return jsonrpc.envelope.ResponseEnvelope.makeError(null, jsonrpc.envelope.ErrorCode.INVALID_REQUEST, "Invalid Request"),
+        else => return .{ .envelope = jsonrpc.envelope.ResponseEnvelope.makeError(null, jsonrpc.envelope.ErrorCode.INVALID_REQUEST, "Invalid Request") },
     } else null;
 
     const version = obj.get("jsonrpc") orelse {
-        return if (is_notification) null else jsonrpc.envelope.ResponseEnvelope.makeError(req_id, jsonrpc.envelope.ErrorCode.INVALID_REQUEST, "Invalid Request");
+        return if (is_notification) null else .{ .envelope = jsonrpc.envelope.ResponseEnvelope.makeError(req_id, jsonrpc.envelope.ErrorCode.INVALID_REQUEST, "Invalid Request") };
     };
     if (version != .string or !std.mem.eql(u8, version.string, "2.0")) {
-        return if (is_notification) null else jsonrpc.envelope.ResponseEnvelope.makeError(req_id, jsonrpc.envelope.ErrorCode.INVALID_REQUEST, "Invalid Request");
+        return if (is_notification) null else .{ .envelope = jsonrpc.envelope.ResponseEnvelope.makeError(req_id, jsonrpc.envelope.ErrorCode.INVALID_REQUEST, "Invalid Request") };
     }
 
     const method_val = obj.get("method") orelse {
-        return if (is_notification) null else jsonrpc.envelope.ResponseEnvelope.makeError(req_id, jsonrpc.envelope.ErrorCode.INVALID_REQUEST, "Invalid Request");
+        return if (is_notification) null else .{ .envelope = jsonrpc.envelope.ResponseEnvelope.makeError(req_id, jsonrpc.envelope.ErrorCode.INVALID_REQUEST, "Invalid Request") };
     };
     if (method_val != .string) {
-        return if (is_notification) null else jsonrpc.envelope.ResponseEnvelope.makeError(req_id, jsonrpc.envelope.ErrorCode.INVALID_REQUEST, "Invalid Request");
+        return if (is_notification) null else .{ .envelope = jsonrpc.envelope.ResponseEnvelope.makeError(req_id, jsonrpc.envelope.ErrorCode.INVALID_REQUEST, "Invalid Request") };
     }
     const method = method_val.string;
 
     if (!policy.allow_engine_methods and std.mem.startsWith(u8, method, "engine_")) {
-        return if (is_notification) null else jsonrpc.envelope.ResponseEnvelope.makeError(req_id, jsonrpc.envelope.ErrorCode.METHOD_NOT_FOUND, "Method not found");
+        return if (is_notification) null else .{ .envelope = jsonrpc.envelope.ResponseEnvelope.makeError(req_id, jsonrpc.envelope.ErrorCode.METHOD_NOT_FOUND, "Method not found") };
     }
     if (!policy.allow_dev_methods and isDevMethod(method)) {
-        return if (is_notification) null else jsonrpc.envelope.ResponseEnvelope.makeError(req_id, jsonrpc.envelope.ErrorCode.METHOD_NOT_FOUND, "Method not found");
+        return if (is_notification) null else .{ .envelope = jsonrpc.envelope.ResponseEnvelope.makeError(req_id, jsonrpc.envelope.ErrorCode.METHOD_NOT_FOUND, "Method not found") };
     }
 
     const req = jsonrpc.envelope.RequestEnvelope{
@@ -181,8 +189,15 @@ fn dispatchObject(
         .method = method,
         .params = obj.get("params"),
     };
+    if (try dispatcher.dispatchRaw(allocator, req, handlers)) |raw_res| {
+        if (is_notification) return null;
+        return switch (raw_res) {
+            .raw_json => |raw| .{ .raw = .{ .id = req_id, .raw_json = raw } },
+            .envelope => |env| .{ .envelope = env },
+        };
+    }
     const response = try dispatcher.dispatch(allocator, req, handlers);
-    return if (is_notification) null else response;
+    return if (is_notification) null else .{ .envelope = response };
 }
 
 fn isDevMethod(method: []const u8) bool {
@@ -249,13 +264,16 @@ fn stringifyResponse(allocator: std.mem.Allocator, response: jsonrpc.envelope.Re
     return out.toOwnedSlice();
 }
 
-fn stringifyBatch(allocator: std.mem.Allocator, responses: []const jsonrpc.envelope.ResponseEnvelope) ![]u8 {
+fn stringifyBatch(allocator: std.mem.Allocator, responses: []const DispatchedItem) ![]u8 {
     var out = std.Io.Writer.Allocating.init(allocator);
     errdefer out.deinit();
     try out.writer.writeByte('[');
     for (responses, 0..) |resp, i| {
         if (i > 0) try out.writer.writeByte(',');
-        try std.json.Stringify.value(resp, .{}, &out.writer);
+        switch (resp) {
+            .envelope => |env| try std.json.Stringify.value(env, .{}, &out.writer),
+            .raw => |raw| try dispatcher.writeRawResultEnvelope(&out.writer, raw.id, raw.raw_json),
+        }
     }
     try out.writer.writeByte(']');
     return out.toOwnedSlice();

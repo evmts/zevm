@@ -1013,6 +1013,80 @@ pub const NodeRuntime = struct {
     /// True once `engine_forkchoiceUpdated` has run: a consensus client owns
     /// the canonical head, so peer sync must not move it.
     engine_forkchoice_seen: bool = false,
+    /// Bounded cache of serialized JSON for immutable blocks keyed by
+    /// `(block_hash, requests_hash, full_txs, execution_api_timestamps)`.
+    block_json_cache: BlockJsonCache = .{},
+
+    pub const BlockJsonCache = struct {
+        pub const capacity: usize = 8;
+
+        pub const Entry = struct {
+            block_hash: [32]u8 = [_]u8{0} ** 32,
+            requests_hash: ?[32]u8 = null,
+            full_txs: bool = false,
+            execution_api_timestamps: bool = false,
+            json: ?[]u8 = null,
+        };
+
+        entries: [capacity]Entry = [_]Entry{.{}} ** capacity,
+        next_slot: usize = 0,
+
+        pub fn clear(self: *BlockJsonCache, allocator: std.mem.Allocator) void {
+            for (&self.entries) |*entry| {
+                if (entry.json) |buf| allocator.free(buf);
+                entry.* = .{};
+            }
+            self.next_slot = 0;
+        }
+
+        pub fn get(
+            self: *const BlockJsonCache,
+            block_hash: [32]u8,
+            requests_hash: ?[32]u8,
+            full_txs: bool,
+            execution_api_timestamps: bool,
+        ) ?[]const u8 {
+            for (self.entries) |entry| {
+                const json = entry.json orelse continue;
+                if (entry.full_txs == full_txs and
+                    entry.execution_api_timestamps == execution_api_timestamps and
+                    std.mem.eql(u8, &entry.block_hash, &block_hash) and
+                    optHashEqual(entry.requests_hash, requests_hash))
+                {
+                    return json;
+                }
+            }
+            return null;
+        }
+
+        pub fn put(
+            self: *BlockJsonCache,
+            allocator: std.mem.Allocator,
+            block_hash: [32]u8,
+            requests_hash: ?[32]u8,
+            full_txs: bool,
+            execution_api_timestamps: bool,
+            json_bytes: []const u8,
+        ) !void {
+            const copy = try allocator.dupe(u8, json_bytes);
+            const slot = &self.entries[self.next_slot];
+            self.next_slot = (self.next_slot + 1) % capacity;
+            if (slot.json) |old| allocator.free(old);
+            slot.* = .{
+                .block_hash = block_hash,
+                .requests_hash = requests_hash,
+                .full_txs = full_txs,
+                .execution_api_timestamps = execution_api_timestamps,
+                .json = copy,
+            };
+        }
+
+        fn optHashEqual(a: ?[32]u8, b: ?[32]u8) bool {
+            if (a == null and b == null) return true;
+            if (a != null and b != null) return std.mem.eql(u8, &a.?, &b.?);
+            return false;
+        }
+    };
 
     pub fn init(allocator: std.mem.Allocator, config_opt: ?NodeConfig) !NodeRuntime {
         const config = config_opt orelse NodeConfig{};
@@ -3596,6 +3670,7 @@ pub const NodeRuntime = struct {
             self.light = null;
         }
         self.clearSnapshots();
+        self.block_json_cache.clear(self.allocator);
         self.clearRpcFilters();
         self.clearEnginePayloadJobs();
         self.clearEngineImportState();
@@ -3626,6 +3701,7 @@ pub const NodeRuntime = struct {
         self.reusable_evm.deinit();
         self.state.journaled_state.storage_cache.observer = null;
         self.clearHistoricalPrestates();
+        self.block_json_cache.clear(self.allocator);
         self.state.deinit();
         self.storage_trie_cache.deinit();
         self.allocator.destroy(self.storage_trie_cache);
@@ -4455,6 +4531,7 @@ pub const NodeRuntime = struct {
         }
 
         self.clearHistoricalPrestates();
+        self.block_json_cache.clear(self.allocator);
         self.state.deinit();
         destroyForkBackend(self.allocator, self.fork_backend);
         freeForkConfig(self.allocator, self.fork_config);
@@ -4638,6 +4715,7 @@ pub const NodeRuntime = struct {
         }
         self.snapshots.clearRetainingCapacity();
         self.next_snapshot_id = 1;
+        self.block_json_cache.clear(self.allocator);
     }
 
     fn resetQueryIndexes(self: *NodeRuntime) !void {
