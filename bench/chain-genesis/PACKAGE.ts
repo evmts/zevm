@@ -26,6 +26,7 @@ const suite = benchSuite({
     "src/hardfork_schedule.zig",
     "src/host_adapter.zig",
     "src/incremental_trie.zig",
+    "src/log.zig",
     "src/mining_coordinator.zig",
     "src/platform/clock.zig",
     "src/precompile_compat.zig",

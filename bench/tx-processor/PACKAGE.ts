@@ -12,6 +12,7 @@ const suite = benchSuite({
     "src/guillotine_backend.zig",
     "src/hardfork_schedule.zig",
     "src/host_adapter.zig",
+    "src/log.zig",
     "src/platform/clock.zig",
     "src/precompile_compat.zig",
     "src/secp256k1_c.zig",
