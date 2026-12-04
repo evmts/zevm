@@ -62,6 +62,28 @@ pub fn detach(rt: *runtime_mod.NodeRuntime) void {
     rt.disk = null;
 }
 
+/// Forces the next `--datadir` sync to perform a full account scan rather than
+/// relying on incremental Engine FCU diff tracking.
+pub fn invalidateAccounts(rt: *runtime_mod.NodeRuntime) void {
+    if (comptime builtin.target.cpu.arch == .wasm32) return;
+    const store = rt.disk orelse return;
+    store.tracker.invalidateAccounts();
+}
+
+/// Records every account touched by `diff` into the incremental dirty set when
+/// account tracking is currently clean.
+pub fn recordDiffAccounts(rt: *runtime_mod.NodeRuntime, diff: anytype) void {
+    if (comptime builtin.target.cpu.arch == .wasm32) return;
+    const store = rt.disk orelse return;
+    if (!store.tracker.accounts_clean) return;
+    for (diff.accounts.items) |w| store.tracker.recordDirtyAccount(w.address);
+    for (diff.code.items) |w| store.tracker.recordDirtyAccount(w.address);
+    for (diff.storage_maps.items) |w| store.tracker.recordDirtyAccount(w.address);
+    for (diff.slots.items) |w| store.tracker.recordDirtyAccount(w.address);
+    for (diff.reset_slots.items) |w| store.tracker.recordDirtyAccount(w.address);
+    for (diff.cleared.items) |addr| store.tracker.recordDirtyAccount(addr);
+}
+
 pub fn sync(rt: *runtime_mod.NodeRuntime, store: *database.DiskStore) !void {
     if (comptime builtin.target.cpu.arch == .wasm32) return;
     if (store.failed) return error.DiskStoreFailed;

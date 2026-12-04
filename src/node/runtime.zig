@@ -1115,9 +1115,7 @@ pub const NodeRuntime = struct {
     /// Forces the next `--datadir` sync to perform a full account scan rather
     /// than relying on incremental Engine FCU diff tracking.
     pub fn invalidateDiskAccountTracking(self: *NodeRuntime) void {
-        if (comptime @import("builtin").target.cpu.arch == .wasm32) return;
-        const store = self.disk orelse return;
-        store.tracker.invalidateAccounts();
+        runtime_disk.invalidateAccounts(self);
     }
 
     fn initInMemory(allocator: std.mem.Allocator, config: NodeConfig) !NodeRuntime {
@@ -4425,21 +4423,7 @@ pub const NodeRuntime = struct {
 
         self.state.commit();
         committed = true;
-        if (comptime @import("builtin").target.cpu.arch != .wasm32) {
-            if (self.disk) |store| {
-                if (store.tracker.accounts_clean) {
-                    for (blocks) |*block| {
-                        const diff = &block.captured.diff.?;
-                        for (diff.accounts.items) |w| store.tracker.recordDirtyAccount(w.address);
-                        for (diff.code.items) |w| store.tracker.recordDirtyAccount(w.address);
-                        for (diff.storage_maps.items) |w| store.tracker.recordDirtyAccount(w.address);
-                        for (diff.slots.items) |w| store.tracker.recordDirtyAccount(w.address);
-                        for (diff.reset_slots.items) |w| store.tracker.recordDirtyAccount(w.address);
-                        for (diff.cleared.items) |addr| store.tracker.recordDirtyAccount(addr);
-                    }
-                }
-            }
-        }
+        for (blocks) |*block| runtime_disk.recordDiffAccounts(self, &block.captured.diff.?);
         self.engine_pending.dropPrefix(self.allocator, count);
         self.engine_fcu_fast_path_blocks += count;
     }
