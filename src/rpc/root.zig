@@ -18,6 +18,7 @@ test {
     _ = @import("pipeline.zig");
     _ = @import("dispatch_wiring.zig");
     _ = @import("dispatch_wiring_test.zig");
+    _ = @import("read_only_methods_test.zig");
     _ = @import("listener_smoke_test.zig");
     _ = @import("server_test.zig");
     _ = @import("websocket.zig");
