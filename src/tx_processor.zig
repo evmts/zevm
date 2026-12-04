@@ -706,13 +706,15 @@ pub fn processTransactionWithOptions(
     // Fast path for plain EOA-to-EOA native ETH transfers on Spurious Dragon+:
     // skips the inner state checkpoint and full EVM instantiation when `to` has no
     // code, is not a precompile, and no external backend/precompile override targets `to`.
+    // Both built-in backends (guillotine-mini and Guillotine) produce exactly this
+    // result for such a transfer; only `.external` runners may observe or mock it.
     const is_fast_eoa_transfer = tx.to != null and
         target_code.len == 0 and
         adapter != null and
         adapter.?.balance_changes == null and
         options.inspector == null and
         findPrecompileOverride(effective_precompile_overrides, tx.to.?) == null and
-        options.backend == .guillotine_mini and
+        options.backend != .external and
         hardfork.isAtLeast(.SPURIOUS_DRAGON) and
         !guillotine_mini.evm.isPrecompileAddress(tx.to.?, hardfork);
 

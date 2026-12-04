@@ -120,10 +120,12 @@ pub const HostDatabase = struct {
         cleared_storage: struct { address: [20]u8, was_cleared: bool },
     };
 
+    /// Code the request supplies for its top-level `to`. It applies only when
+    /// the host reports no code there; its hash is computed on that first use.
     const TopLevelCodeOverride = struct {
         address: [20]u8,
         code: []const u8,
-        code_hash: [32]u8,
+        code_hash: ?[32]u8 = null,
     };
 
     allocator: std.mem.Allocator,
@@ -177,11 +179,11 @@ pub const HostDatabase = struct {
         self.hardfork = hardfork;
         self.synthetic_zero_nonce_sender = null;
         self.oom_occurred = false;
+        // Hashing `code` here cost one Keccak256 per transaction even though the
+        // host usually holds the same code; `overrideCodeFor` hashes on demand.
         self.top_level_code_override = if (to) |target| blk: {
             if (code.len == 0) break :blk null;
-            var hash: [32]u8 = undefined;
-            std.crypto.hash.sha3.Keccak256.hash(code, &hash, .{});
-            break :blk .{ .address = target.bytes, .code = code, .code_hash = hash };
+            break :blk .{ .address = target.bytes, .code = code };
         } else null;
 
         self.orig_accounts.clearRetainingCapacity();
@@ -202,28 +204,53 @@ pub const HostDatabase = struct {
         return Error.OutOfMemory;
     }
 
+    /// Return the top-level code override for `address` with its hash, and
+    /// register the code under that hash.
+    fn overrideCodeFor(self: *HostDatabase, address: [20]u8) Error!?[32]u8 {
+        const ovr = &(self.top_level_code_override orelse return null);
+        if (!std.mem.eql(u8, &ovr.address, &address)) return null;
+        const hash = ovr.code_hash orelse blk: {
+            var computed: [32]u8 = undefined;
+            std.crypto.hash.sha3.Keccak256.hash(ovr.code, &computed, .{});
+            ovr.code_hash = computed;
+            break :blk computed;
+        };
+        self.code_by_hash.put(self.allocator, hash, ovr.code) catch return self.noteOom();
+        return hash;
+    }
+
+    /// keccak256 of `code`, which `host.getCode(address)` just returned.
+    /// A `HostAdapter` host serves the hash from `ContractCache.getCodeHash`,
+    /// which hashes each deployed code once and drops the entry whenever the
+    /// code at `address` changes or reverts; other hosts hash every load.
+    fn hostCodeHash(host: guillotine_mini.HostInterface, address: Address, code: []const u8) [32]u8 {
+        std.debug.assert(code.len > 0);
+        if (host_adapter.HostAdapter.fromHostInterface(host)) |adapter| {
+            const contracts = &adapter.state.journaled_state.contract_cache;
+            if (contracts.getCodeHash(address)) |hash| return hash;
+        }
+        var hash: [32]u8 = undefined;
+        std.crypto.hash.sha3.Keccak256.hash(code, &hash, .{});
+        return hash;
+    }
+
     fn loadAccountFromHost(self: *HostDatabase, address: [20]u8) Error!?Account {
         if (self.accounts.get(address)) |cached| return cached;
 
         const host = self.host orelse return null;
         const addr = Address{ .bytes = address };
 
-        const host_exists = host.accountExists(addr);
         var loaded: ?Account = null;
-
-        if (host_exists) {
+        if (host.accountExists(addr)) {
             const balance = host.getBalance(addr);
             const nonce = host.getNonce(addr);
             const code = host.getCode(addr);
             var code_hash = ZERO_CODE_HASH;
             if (code.len > 0) {
-                std.crypto.hash.sha3.Keccak256.hash(code, &code_hash, .{});
+                code_hash = hostCodeHash(host, addr, code);
                 self.code_by_hash.put(self.allocator, code_hash, code) catch return self.noteOom();
-            } else if (self.top_level_code_override) |ovr| {
-                if (std.mem.eql(u8, &ovr.address, &address)) {
-                    code_hash = ovr.code_hash;
-                    self.code_by_hash.put(self.allocator, code_hash, ovr.code) catch return self.noteOom();
-                }
+            } else if (try self.overrideCodeFor(address)) |hash| {
+                code_hash = hash;
             }
             loaded = Account{
                 .balance = balance,
@@ -232,17 +259,14 @@ pub const HostDatabase = struct {
                 .storage_root = ZERO_CODE_HASH,
                 .delegated_address = null,
             };
-        } else if (self.top_level_code_override) |ovr| {
-            if (std.mem.eql(u8, &ovr.address, &address)) {
-                self.code_by_hash.put(self.allocator, ovr.code_hash, ovr.code) catch return self.noteOom();
-                loaded = Account{
-                    .balance = 0,
-                    .nonce = 0,
-                    .code_hash = ovr.code_hash,
-                    .storage_root = ZERO_CODE_HASH,
-                    .delegated_address = null,
-                };
-            }
+        } else if (try self.overrideCodeFor(address)) |hash| {
+            loaded = Account{
+                .balance = 0,
+                .nonce = 0,
+                .code_hash = hash,
+                .storage_root = ZERO_CODE_HASH,
+                .delegated_address = null,
+            };
         }
 
         self.orig_accounts.put(self.allocator, address, loaded) catch return self.noteOom();
@@ -592,7 +616,7 @@ pub const HostDatabase = struct {
     }
 };
 
-fn EvmTypeFor(comptime fork: CanonicalFork) type {
+pub fn EvmTypeFor(comptime fork: CanonicalFork) type {
     const hf = fork.toHardfork();
     return guillotine.Evm(.{
         .eips = .{ .hardfork = hf },
@@ -628,6 +652,10 @@ pub const ReusableEvm = struct {
     db: HostDatabase,
     /// Type-erased `*EvmTypeFor(fork)` pointers indexed by `@intFromEnum(CanonicalFork)`.
     instances: [fork_count]?*anyopaque = .{null} ** fork_count,
+    /// Per instance: how many leading `access_list.addresses` entries are the
+    /// fork's warm precompiles. They stay seeded across transactions; 0 means
+    /// not seeded yet.
+    warm_precompile_prefix: [fork_count]usize = .{0} ** fork_count,
 
     pub fn init(allocator: std.mem.Allocator) ReusableEvm {
         return .{
@@ -743,7 +771,8 @@ pub const ReusableEvm = struct {
 
         // Reset per-transaction transient state on exit while keeping `analysis_cache`,
         // `stack_pool`, `memory_pool`, and arena capacity warm for subsequent txs.
-        defer resetEvmTxState(EvmT, evm);
+        const warm_prefix = &self.warm_precompile_prefix[@intFromEnum(fork)];
+        defer resetEvmTxState(EvmT, evm, warm_prefix.*);
 
         // Populate BLOCKHASH ring buffer from `block_context.block_hashes`.
         // `block_hashes[len - 1]` is `block_number - 1`, `block_hashes[len - 1 - k]` is `block_number - 1 - k`.
@@ -757,7 +786,7 @@ pub const ReusableEvm = struct {
         }
 
         // Pre-warm EIP-2929 / EIP-3651 / EIP-2930 / EIP-7702 access lists.
-        try preWarmAccessList(EvmT, hardfork, evm, request);
+        try preWarmAccessList(EvmT, hardfork, evm, request, warm_prefix);
 
         // Top-level CREATE: `tx_processor` already incremented `caller`'s nonce before
         // calling the backend (unless `skip_nonce_state_increment` was set on a 0-nonce
@@ -889,8 +918,20 @@ fn preWarmAccessList(
     comptime fork: Hardfork,
     evm: *EvmT,
     request: evm_backend.ExecutionRequest,
+    warm_prefix: *usize,
 ) evm_backend.ExecuteError!void {
     if (comptime !fork.isAtLeast(.BERLIN)) return;
+
+    // The fork's precompiles are the same every transaction, so they are
+    // inserted once and kept as the access list's leading entries;
+    // `resetEvmTxState` rewinds to just past them.
+    if (warm_prefix.* == 0) {
+        std.debug.assert(evm.access_list.addresses.count() == 0);
+        try warmPrecompiles(fork, evm);
+        warm_prefix.* = evm.access_list.addresses.count();
+    }
+    std.debug.assert(evm.access_list.addresses.count() == warm_prefix.*);
+    std.debug.assert(evm.access_list.storage_slots.count() == 0);
 
     // Warm origin, target, and (on Shanghai+) coinbase.
     _ = evm.access_list.access_address(request.caller) catch return error.OutOfMemory;
@@ -899,16 +940,6 @@ fn preWarmAccessList(
     }
     if (comptime fork.isAtLeast(.SHANGHAI)) {
         _ = evm.access_list.access_address(request.block_context.block_coinbase) catch return error.OutOfMemory;
-    }
-
-    // Warm active native precompiles for this hardfork (EIP-2929).
-    const last = comptime guillotine_precompiles.lastContiguousPrecompile(fork);
-    var idx: u16 = 0x01;
-    while (idx <= last) : (idx += 1) {
-        _ = evm.access_list.access_address(Address.fromU256(idx)) catch return error.OutOfMemory;
-    }
-    if (comptime fork.isAtLeast(.OSAKA)) {
-        _ = evm.access_list.access_address(guillotine_precompiles.P256VERIFY_ADDRESS) catch return error.OutOfMemory;
     }
 
     // Warm EIP-2930 transaction access list entries (addresses + storage slots).
@@ -928,10 +959,24 @@ fn preWarmAccessList(
     }
 }
 
-fn resetEvmTxState(comptime EvmT: type, evm: *EvmT) void {
+/// Warm the native precompiles active in `fork` (EIP-2929).
+fn warmPrecompiles(comptime fork: Hardfork, evm: anytype) evm_backend.ExecuteError!void {
+    const last = comptime guillotine_precompiles.lastContiguousPrecompile(fork);
+    var idx: u16 = 0x01;
+    while (idx <= last) : (idx += 1) {
+        _ = evm.access_list.access_address(Address.fromU256(idx)) catch return error.OutOfMemory;
+    }
+    if (comptime fork.isAtLeast(.OSAKA)) {
+        _ = evm.access_list.access_address(guillotine_precompiles.P256VERIFY_ADDRESS) catch return error.OutOfMemory;
+    }
+}
+
+/// Reset per-transaction EVM state. `warm_prefix` leading access-list
+/// addresses (the fork's precompiles) survive; see `preWarmAccessList`.
+fn resetEvmTxState(comptime EvmT: type, evm: *EvmT, warm_prefix: usize) void {
     evm.depth = 0;
     evm.clear_return_data();
-    evm.access_list.clear();
+    evm.access_list.revertTo(.{ .addresses = warm_prefix, .storage_slots = 0 });
     evm.journal.clear();
     evm.gas_refund_counter = 0;
     evm.logs.clearRetainingCapacity();
@@ -949,11 +994,50 @@ fn resetEvmTxState(comptime EvmT: type, evm: *EvmT) void {
     evm.tx_max_depth = 0;
     evm.current_snapshot_id = 0;
     evm.tx_sender_nonce_incremented = false;
-    // A failed reset costs only retained capacity: the arena stays valid and
-    // the next transaction allocates what it needs.
-    evm.call_arena.resetRetainCapacity() catch |err| {
-        log.warn(.evm, "guillotine_call_arena_reset_failed error={s}", .{@errorName(err)});
-    };
+    resetStateDumpTracking(evm);
+    resetCallArena(&evm.call_arena);
+}
+
+/// Most touched addresses whose slot lists are kept (emptied) across transactions.
+const touched_storage_retain_max: u32 = 256;
+
+/// Clear Guillotine's state-dump trackers between transactions.
+///
+/// `touched_addresses` and `touched_storage` exist only for Guillotine's
+/// `dumpState` test helper, which ZEVM never calls. Pinned Guillotine fills
+/// them on every account and slot access and never clears them in
+/// `inner_call`, so a reused instance grew them without bound, and every
+/// SLOAD/SSTORE scanned a hot contract's ever-longer slot list linearly.
+fn resetStateDumpTracking(evm: anytype) void {
+    evm.touched_addresses.clearRetainingCapacity();
+    const retain = evm.touched_storage.count() <= touched_storage_retain_max;
+    var slots_it = evm.touched_storage.valueIterator();
+    while (slots_it.next()) |slots| {
+        if (retain) slots.clearRetainingCapacity() else slots.deinit(evm.allocator);
+    }
+    if (!retain) evm.touched_storage.clearRetainingCapacity();
+}
+
+/// Rewind Guillotine's per-transaction call arena, keeping at most
+/// `max_capacity` bytes mapped.
+///
+/// Pinned Guillotine `9d575f00`'s `GrowingArenaAllocator.resetRetainCapacity`
+/// compares `std.heap.ArenaAllocator.queryCapacity()` against `max_capacity`.
+/// `init` preheats exactly `max_capacity` (64 MiB), but std's arena sizes that
+/// node 1.5x larger, so the check always fails and every reset unmapped the
+/// whole arena and mapped a fresh one: about 18 µs per transaction, the bulk of
+/// the adapter's measured overhead. `retain_with_limit` shrinks the node once
+/// and is O(1) afterwards. Guillotine `main` resets the same way
+/// (`resetRetainCapacity` in `src/evm_arena_allocator.zig`), so this can go
+/// when the pin moves past it.
+fn resetCallArena(call_arena: anytype) void {
+    const limit = call_arena.max_capacity;
+    // A failed resize leaves the arena rewound and valid; only the preheated
+    // capacity is lost, and the next transaction maps what it needs.
+    if (!call_arena.arena.reset(.{ .retain_with_limit = limit })) {
+        log.warn(.evm, "guillotine_call_arena_reset_released capacity_limit={d}", .{limit});
+    }
+    call_arena.current_capacity = call_arena.arena.queryCapacity();
 }
 
 // Thread-local reusable EVM for non-test builds so stateless `Backend.guillotine`

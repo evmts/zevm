@@ -77,6 +77,7 @@ test {
     _ = @import("evm_backend.zig");
     if (evm_backend.guillotine_supported) {
         _ = @import("guillotine_backend.zig");
+        _ = @import("guillotine_backend_test.zig");
     }
     _ = @import("transaction_encoding.zig");
     _ = @import("precompile_compat.zig");
