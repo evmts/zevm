@@ -108,6 +108,46 @@ pub const HostDatabase = struct {
         key: u256,
     };
 
+    /// Fast fold-hash context for `(address, u256)` storage keys.
+    /// Avoids `AutoHashMap`'s padded-struct Wyhash over 64 bytes and checks
+    /// the slot word first because hot loops usually stay inside one contract.
+    const StorageKeyContext = struct {
+        const k0: u64 = 0x9e3779b97f4a7c15;
+        const k1: u64 = 0xbf58476d1ce4e5b9;
+        const k2: u64 = 0x94d049bb133111eb;
+        const k3: u64 = 0x243f6a8885a308d3;
+
+        inline fn foldMul(lhs: u64, rhs: u64) u64 {
+            const product = @as(u128, lhs) * @as(u128, rhs);
+            return @as(u64, @truncate(product)) ^ @as(u64, @truncate(product >> 64));
+        }
+
+        pub fn hash(_: @This(), sk: StorageKey) u64 {
+            const lo = std.mem.readInt(u64, sk.address[0..8], .little);
+            const mid = std.mem.readInt(u64, sk.address[8..16], .little);
+            const hi = std.mem.readInt(u32, sk.address[16..20], .little);
+            var h = foldMul(lo ^ k0, mid ^ k3) +% hi;
+            const w0: u64 = @truncate(sk.key);
+            const w1: u64 = @truncate(sk.key >> 64);
+            const w2: u64 = @truncate(sk.key >> 128);
+            const w3: u64 = @truncate(sk.key >> 192);
+            h = foldMul(h ^ w0 ^ k2, w1 ^ k1);
+            h = foldMul(h ^ w2 ^ k2, w3 ^ k1);
+            h ^= h >> 30;
+            h *%= k1;
+            h ^= h >> 27;
+            h *%= k2;
+            h ^= h >> 31;
+            return h;
+        }
+
+        pub fn eql(_: @This(), a: StorageKey, b: StorageKey) bool {
+            return a.key == b.key and std.mem.eql(u8, &a.address, &b.address);
+        }
+    };
+
+    const StorageMap = std.HashMapUnmanaged(StorageKey, u256, StorageKeyContext, std.hash_map.default_max_load_percentage);
+
     const Snapshot = struct {
         id: u64,
         undo_len: usize,
@@ -138,9 +178,9 @@ pub const HostDatabase = struct {
 
     orig_accounts: std.AutoHashMapUnmanaged([20]u8, ?Account) = .{},
     accounts: std.AutoHashMapUnmanaged([20]u8, ?Account) = .{},
-    orig_storage: std.AutoHashMapUnmanaged(StorageKey, u256) = .{},
-    storage: std.AutoHashMapUnmanaged(StorageKey, u256) = .{},
-    transient_storage: std.AutoHashMapUnmanaged(StorageKey, u256) = .{},
+    orig_storage: StorageMap = .{},
+    storage: StorageMap = .{},
+    transient_storage: StorageMap = .{},
     cleared_storage_addrs: std.AutoHashMapUnmanaged([20]u8, void) = .{},
     code_by_hash: std.AutoHashMapUnmanaged([32]u8, []const u8) = .{},
 
@@ -629,6 +669,7 @@ pub fn EvmTypeFor(comptime fork: CanonicalFork) type {
         .enable_historical_block_hashes = false,
         .enable_validator_deposits = false,
         .enable_validator_withdrawals = false,
+        .enable_state_dump = false,
         .DatabaseType = HostDatabase,
     });
 }
@@ -1009,6 +1050,7 @@ const touched_storage_retain_max: u32 = 256;
 /// `inner_call`, so a reused instance grew them without bound, and every
 /// SLOAD/SSTORE scanned a hot contract's ever-longer slot list linearly.
 fn resetStateDumpTracking(evm: anytype) void {
+    if (evm.touched_addresses.count() == 0 and evm.touched_storage.count() == 0) return;
     evm.touched_addresses.clearRetainingCapacity();
     const retain = evm.touched_storage.count() <= touched_storage_retain_max;
     var slots_it = evm.touched_storage.valueIterator();
