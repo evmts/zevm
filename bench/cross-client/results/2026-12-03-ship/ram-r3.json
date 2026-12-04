@@ -1,0 +1,3392 @@
+{
+  "timestamp": "2026-12-04T06:57:20.394Z",
+  "arch": "arm64",
+  "platform": "darwin",
+  "cpus": 16,
+  "cpuModel": "Apple M3 Max",
+  "storageMode": "ram",
+  "restartAfter": null,
+  "rounds": 3,
+  "extraAccounts": 0,
+  "extraHolders": 0,
+  "coldWorkloads": false,
+  "genesisHash": "0x0a96cf0b2c4843a53edf658e3daa3dd5654a6543f0735e3301ca6f915c10a667",
+  "loadavgStart": [
+    7.21630859375,
+    7.4892578125,
+    7.1591796875
+  ],
+  "loadavgEnd": [
+    14.0703125,
+    10.6220703125,
+    8.5244140625
+  ],
+  "runs": [
+    {
+      "client": "zevm (ReleaseFast)",
+      "key": "zevm",
+      "storage": "in-ram",
+      "dataLocation": "none",
+      "clientVersion": "zevm/0.1.0",
+      "image": null,
+      "imageId": null,
+      "firstReadyMs": 25.1335,
+      "restart": null,
+      "finalDataBytes": null,
+      "consensus": {
+        "genesisHash": "0x0a96cf0b2c4843a53edf658e3daa3dd5654a6543f0735e3301ca6f915c10a667",
+        "validPayloads": 9,
+        "headHash": "0xa3bd653e2798db7c9ae827e08deb61dd15239a9dc326f3d9642b525f0ecd58b5",
+        "headStateRoot": "0x919606463fd687f1a671184ce9d4a12d4c236a13359d576de2d16a16bb15a33e"
+      },
+      "loadavg": [
+        {
+          "start": [
+            7.21630859375,
+            7.4892578125,
+            7.1591796875
+          ],
+          "end": [
+            7.41650390625,
+            7.5224609375,
+            7.1748046875
+          ],
+          "gate": {
+            "limit": null,
+            "waitedSecs": 0,
+            "met": null
+          }
+        },
+        {
+          "start": [
+            7.41650390625,
+            7.5224609375,
+            7.1748046875
+          ],
+          "end": [
+            7.4189453125,
+            7.52099609375,
+            7.177734375
+          ],
+          "gate": {
+            "limit": null,
+            "waitedSecs": 0,
+            "met": null
+          }
+        },
+        {
+          "start": [
+            7.4189453125,
+            7.52099609375,
+            7.177734375
+          ],
+          "end": [
+            7.58154296875,
+            7.552734375,
+            7.1923828125
+          ],
+          "gate": {
+            "limit": null,
+            "waitedSecs": 0,
+            "met": null
+          }
+        }
+      ],
+      "blocks": [
+        {
+          "name": "warmup",
+          "category": "warmup",
+          "storage": "in-ram",
+          "phase": "pre-restart",
+          "txCount": 1,
+          "gasUsed": 21000,
+          "newPayloadMs": 0.738875,
+          "fcuMs": 0.197084,
+          "totalMs": 0.935959,
+          "newPayloadMgasS": 28.421586871933684,
+          "endToEndMgasS": 22.436880247959582,
+          "telemetry": null,
+          "rounds": 3,
+          "newPayloadMsSpread": {
+            "median": 0.738875,
+            "min": 0.726083,
+            "max": 1.37775,
+            "samples": [
+              1.37775,
+              0.738875,
+              0.726083
+            ]
+          },
+          "fcuMsSpread": {
+            "median": 0.197084,
+            "min": 0.178125,
+            "max": 0.35875,
+            "samples": [
+              0.35875,
+              0.197084,
+              0.178125
+            ]
+          },
+          "totalMsSpread": {
+            "median": 0.935959,
+            "min": 0.904208,
+            "max": 1.7365,
+            "samples": [
+              1.7365,
+              0.935959,
+              0.904208
+            ]
+          }
+        },
+        {
+          "name": "compute_keccak_alu",
+          "category": "evm_compute",
+          "storage": "in-ram",
+          "phase": "pre-restart",
+          "txCount": 10,
+          "gasUsed": 25592000,
+          "newPayloadMs": 42.24225,
+          "fcuMs": 0.285375,
+          "totalMs": 42.632709,
+          "newPayloadMgasS": 605.8389408708106,
+          "endToEndMgasS": 600.2902607010031,
+          "telemetry": null,
+          "rounds": 3,
+          "newPayloadMsSpread": {
+            "median": 42.24225,
+            "min": 41.416833,
+            "max": 43.547167,
+            "samples": [
+              42.24225,
+              43.547167,
+              41.416833
+            ]
+          },
+          "fcuMsSpread": {
+            "median": 0.285375,
+            "min": 0.214875,
+            "max": 0.390459,
+            "samples": [
+              0.390459,
+              0.285375,
+              0.214875
+            ]
+          },
+          "totalMsSpread": {
+            "median": 42.632709,
+            "min": 41.631707999999996,
+            "max": 43.832542000000004,
+            "samples": [
+              42.632709,
+              43.832542000000004,
+              41.631707999999996
+            ]
+          }
+        },
+        {
+          "name": "erc20_500tx",
+          "category": "defi_erc20",
+          "storage": "in-ram",
+          "phase": "pre-restart",
+          "txCount": 500,
+          "gasUsed": 16739968,
+          "newPayloadMs": 7.537833,
+          "fcuMs": 0.549708,
+          "totalMs": 8.087541,
+          "newPayloadMgasS": 2220.7931642953617,
+          "endToEndMgasS": 2069.846446528061,
+          "telemetry": null,
+          "rounds": 3,
+          "newPayloadMsSpread": {
+            "median": 7.537833,
+            "min": 7.495417,
+            "max": 7.613541,
+            "samples": [
+              7.613541,
+              7.495417,
+              7.537833
+            ]
+          },
+          "fcuMsSpread": {
+            "median": 0.549708,
+            "min": 0.542708,
+            "max": 0.776833,
+            "samples": [
+              0.776833,
+              0.542708,
+              0.549708
+            ]
+          },
+          "totalMsSpread": {
+            "median": 8.087541,
+            "min": 8.038124999999999,
+            "max": 8.390374,
+            "samples": [
+              8.390374,
+              8.038124999999999,
+              8.087541
+            ]
+          }
+        },
+        {
+          "name": "storage_cold_1200slots",
+          "category": "state_mpt",
+          "storage": "in-ram",
+          "phase": "pre-restart",
+          "txCount": 12,
+          "gasUsed": 26852844,
+          "newPayloadMs": 2.715583,
+          "fcuMs": 0.408042,
+          "totalMs": 3.1145,
+          "newPayloadMgasS": 9888.426905014503,
+          "endToEndMgasS": 8621.879595440681,
+          "telemetry": null,
+          "rounds": 3,
+          "newPayloadMsSpread": {
+            "median": 2.715583,
+            "min": 2.618417,
+            "max": 2.745375,
+            "samples": [
+              2.745375,
+              2.618417,
+              2.715583
+            ]
+          },
+          "fcuMsSpread": {
+            "median": 0.408042,
+            "min": 0.398917,
+            "max": 0.411583,
+            "samples": [
+              0.408042,
+              0.411583,
+              0.398917
+            ]
+          },
+          "totalMsSpread": {
+            "median": 3.1145,
+            "min": 3.03,
+            "max": 3.153417,
+            "samples": [
+              3.153417,
+              3.03,
+              3.1145
+            ]
+          }
+        },
+        {
+          "name": "eth_transfers_1000tx",
+          "category": "sig_and_trie",
+          "storage": "in-ram",
+          "phase": "pre-restart",
+          "txCount": 1000,
+          "gasUsed": 21000000,
+          "newPayloadMs": 9.884333,
+          "fcuMs": 0.595542,
+          "totalMs": 10.474458,
+          "newPayloadMgasS": 2124.574313714441,
+          "endToEndMgasS": 2004.8770065238696,
+          "telemetry": null,
+          "rounds": 3,
+          "newPayloadMsSpread": {
+            "median": 9.884333,
+            "min": 9.745875,
+            "max": 9.966,
+            "samples": [
+              9.884333,
+              9.966,
+              9.745875
+            ]
+          },
+          "fcuMsSpread": {
+            "median": 0.595542,
+            "min": 0.590125,
+            "max": 0.622125,
+            "samples": [
+              0.590125,
+              0.622125,
+              0.595542
+            ]
+          },
+          "totalMsSpread": {
+            "median": 10.474458,
+            "min": 10.341417,
+            "max": 10.588125,
+            "samples": [
+              10.474458,
+              10.588125,
+              10.341417
+            ]
+          }
+        },
+        {
+          "name": "precompile_ecrecover_4k",
+          "category": "precompile",
+          "storage": "in-ram",
+          "phase": "pre-restart",
+          "txCount": 10,
+          "gasUsed": 12996710,
+          "newPayloadMs": 125.928917,
+          "fcuMs": 0.299,
+          "totalMs": 126.238167,
+          "newPayloadMgasS": 103.20671621435449,
+          "endToEndMgasS": 102.95388715522145,
+          "telemetry": null,
+          "rounds": 3,
+          "newPayloadMsSpread": {
+            "median": 125.928917,
+            "min": 124.174209,
+            "max": 126.555459,
+            "samples": [
+              125.928917,
+              124.174209,
+              126.555459
+            ]
+          },
+          "fcuMsSpread": {
+            "median": 0.299,
+            "min": 0.225834,
+            "max": 0.30925,
+            "samples": [
+              0.30925,
+              0.225834,
+              0.299
+            ]
+          },
+          "totalMsSpread": {
+            "median": 126.238167,
+            "min": 124.40004300000001,
+            "max": 126.854459,
+            "samples": [
+              126.238167,
+              124.40004300000001,
+              126.854459
+            ]
+          }
+        },
+        {
+          "name": "precompile_modexp256_5k",
+          "category": "precompile",
+          "storage": "in-ram",
+          "phase": "pre-restart",
+          "txCount": 10,
+          "gasUsed": 7990750,
+          "newPayloadMs": 48.690833,
+          "fcuMs": 0.285,
+          "totalMs": 49.034875,
+          "newPayloadMgasS": 164.11200030198702,
+          "endToEndMgasS": 162.96054593796762,
+          "telemetry": null,
+          "rounds": 3,
+          "newPayloadMsSpread": {
+            "median": 48.690833,
+            "min": 48.582541,
+            "max": 49.1135,
+            "samples": [
+              48.690833,
+              48.582541,
+              49.1135
+            ]
+          },
+          "fcuMsSpread": {
+            "median": 0.285,
+            "min": 0.195084,
+            "max": 0.344042,
+            "samples": [
+              0.344042,
+              0.195084,
+              0.285
+            ]
+          },
+          "totalMsSpread": {
+            "median": 49.034875,
+            "min": 48.777625,
+            "max": 49.3985,
+            "samples": [
+              49.034875,
+              48.777625,
+              49.3985
+            ]
+          }
+        },
+        {
+          "name": "precompile_bn254mul_2k",
+          "category": "precompile",
+          "storage": "in-ram",
+          "phase": "pre-restart",
+          "txCount": 10,
+          "gasUsed": 12605900,
+          "newPayloadMs": 75.396459,
+          "fcuMs": 0.255459,
+          "totalMs": 75.684834,
+          "newPayloadMgasS": 167.1948546018587,
+          "endToEndMgasS": 166.55780734090004,
+          "telemetry": null,
+          "rounds": 3,
+          "newPayloadMsSpread": {
+            "median": 75.396459,
+            "min": 75.295583,
+            "max": 75.633084,
+            "samples": [
+              75.396459,
+              75.295583,
+              75.633084
+            ]
+          },
+          "fcuMsSpread": {
+            "median": 0.255459,
+            "min": 0.218917,
+            "max": 0.288375,
+            "samples": [
+              0.288375,
+              0.218917,
+              0.255459
+            ]
+          },
+          "totalMsSpread": {
+            "median": 75.684834,
+            "min": 75.5145,
+            "max": 75.888543,
+            "samples": [
+              75.684834,
+              75.5145,
+              75.888543
+            ]
+          }
+        },
+        {
+          "name": "erc20_500tx_warm",
+          "category": "defi_erc20",
+          "storage": "in-ram",
+          "phase": "pre-restart",
+          "txCount": 500,
+          "gasUsed": 16739980,
+          "newPayloadMs": 7.2985,
+          "fcuMs": 0.613209,
+          "totalMs": 7.944125,
+          "newPayloadMgasS": 2293.6192368294855,
+          "endToEndMgasS": 2107.2150803266563,
+          "telemetry": null,
+          "rounds": 3,
+          "newPayloadMsSpread": {
+            "median": 7.2985,
+            "min": 7.167792,
+            "max": 8.437333,
+            "samples": [
+              7.2985,
+              8.437333,
+              7.167792
+            ]
+          },
+          "fcuMsSpread": {
+            "median": 0.613209,
+            "min": 0.577958,
+            "max": 0.645625,
+            "samples": [
+              0.645625,
+              0.577958,
+              0.613209
+            ]
+          },
+          "totalMsSpread": {
+            "median": 7.944125,
+            "min": 7.781001000000001,
+            "max": 9.015291000000001,
+            "samples": [
+              7.944125,
+              9.015291000000001,
+              7.781001000000001
+            ]
+          }
+        }
+      ],
+      "rpc": {
+        "eth_chainId": {
+          "rps": 108191,
+          "p50Us": 69,
+          "p95Us": 124,
+          "count": 208883,
+          "rpsSpread": {
+            "median": 108191,
+            "min": 104441,
+            "max": 110245,
+            "samples": [
+              104441,
+              110245,
+              108191
+            ]
+          }
+        },
+        "eth_getBalance": {
+          "rps": 107812,
+          "p50Us": 69,
+          "p95Us": 124,
+          "count": 193753,
+          "rpsSpread": {
+            "median": 107812,
+            "min": 96888,
+            "max": 110558,
+            "samples": [
+              96888,
+              110558,
+              107812
+            ]
+          }
+        },
+        "eth_call_erc20_balanceOf": {
+          "rps": 53073,
+          "p50Us": 87,
+          "p95Us": 484,
+          "count": 100711,
+          "rpsSpread": {
+            "median": 53073,
+            "min": 50354,
+            "max": 56782,
+            "samples": [
+              50354,
+              56782,
+              53073
+            ]
+          }
+        },
+        "eth_getBlockByNumber": {
+          "rps": 3615,
+          "p50Us": 820,
+          "p95Us": 908,
+          "count": 7238,
+          "rpsSpread": {
+            "median": 3615,
+            "min": 3398,
+            "max": 3729,
+            "samples": [
+              3615,
+              3729,
+              3398
+            ]
+          }
+        },
+        "eth_getLogs_erc20": {
+          "rps": 1119,
+          "p50Us": 4474,
+          "p95Us": 5469,
+          "count": 2030,
+          "rpsSpread": {
+            "median": 1119,
+            "min": 1012,
+            "max": 1233,
+            "samples": [
+              1012,
+              1119,
+              1233
+            ]
+          }
+        }
+      },
+      "rounds": 3
+    },
+    {
+      "client": "zevm (docker)",
+      "key": "zevm-docker",
+      "storage": "in-ram",
+      "dataLocation": "none",
+      "clientVersion": "zevm/0.1.0",
+      "image": "zevm-bench:local",
+      "imageId": "sha256:17f677b91369f5f5896dca86fa8e0795d061ef1a63cfa9638f321680b66ffe57",
+      "firstReadyMs": 242.989042,
+      "restart": null,
+      "finalDataBytes": null,
+      "consensus": {
+        "genesisHash": "0x0a96cf0b2c4843a53edf658e3daa3dd5654a6543f0735e3301ca6f915c10a667",
+        "validPayloads": 9,
+        "headHash": "0xa3bd653e2798db7c9ae827e08deb61dd15239a9dc326f3d9642b525f0ecd58b5",
+        "headStateRoot": "0x919606463fd687f1a671184ce9d4a12d4c236a13359d576de2d16a16bb15a33e"
+      },
+      "loadavg": [
+        {
+          "start": [
+            7.58154296875,
+            7.552734375,
+            7.1923828125
+          ],
+          "end": [
+            7.5986328125,
+            7.55810546875,
+            7.19970703125
+          ],
+          "gate": {
+            "limit": null,
+            "waitedSecs": 0,
+            "met": null
+          }
+        },
+        {
+          "start": [
+            7.5986328125,
+            7.55810546875,
+            7.19970703125
+          ],
+          "end": [
+            7.81982421875,
+            7.60546875,
+            7.22021484375
+          ],
+          "gate": {
+            "limit": null,
+            "waitedSecs": 0,
+            "met": null
+          }
+        },
+        {
+          "start": [
+            7.81982421875,
+            7.60546875,
+            7.22021484375
+          ],
+          "end": [
+            7.82763671875,
+            7.6171875,
+            7.22900390625
+          ],
+          "gate": {
+            "limit": null,
+            "waitedSecs": 0,
+            "met": null
+          }
+        }
+      ],
+      "blocks": [
+        {
+          "name": "warmup",
+          "category": "warmup",
+          "storage": "in-ram",
+          "phase": "pre-restart",
+          "txCount": 1,
+          "gasUsed": 21000,
+          "newPayloadMs": 1.261708,
+          "fcuMs": 0.323208,
+          "totalMs": 1.567625,
+          "newPayloadMgasS": 16.64410465813009,
+          "endToEndMgasS": 13.396060920181803,
+          "telemetry": null,
+          "rounds": 3,
+          "newPayloadMsSpread": {
+            "median": 1.261708,
+            "min": 1.244417,
+            "max": 1.276458,
+            "samples": [
+              1.261708,
+              1.244417,
+              1.276458
+            ]
+          },
+          "fcuMsSpread": {
+            "median": 0.323208,
+            "min": 0.23225,
+            "max": 0.341167,
+            "samples": [
+              0.23225,
+              0.323208,
+              0.341167
+            ]
+          },
+          "totalMsSpread": {
+            "median": 1.567625,
+            "min": 1.4939580000000001,
+            "max": 1.617625,
+            "samples": [
+              1.4939580000000001,
+              1.567625,
+              1.617625
+            ]
+          }
+        },
+        {
+          "name": "compute_keccak_alu",
+          "category": "evm_compute",
+          "storage": "in-ram",
+          "phase": "pre-restart",
+          "txCount": 10,
+          "gasUsed": 25592000,
+          "newPayloadMs": 51.549042,
+          "fcuMs": 0.397458,
+          "totalMs": 52.083376,
+          "newPayloadMgasS": 496.4592746456859,
+          "endToEndMgasS": 491.3659974729748,
+          "telemetry": null,
+          "rounds": 3,
+          "newPayloadMsSpread": {
+            "median": 51.549042,
+            "min": 50.895667,
+            "max": 52.685667,
+            "samples": [
+              50.895667,
+              51.549042,
+              52.685667
+            ]
+          },
+          "fcuMsSpread": {
+            "median": 0.397458,
+            "min": 0.38575,
+            "max": 0.534334,
+            "samples": [
+              0.38575,
+              0.534334,
+              0.397458
+            ]
+          },
+          "totalMsSpread": {
+            "median": 52.083376,
+            "min": 51.281417000000005,
+            "max": 53.083125,
+            "samples": [
+              51.281417000000005,
+              52.083376,
+              53.083125
+            ]
+          }
+        },
+        {
+          "name": "erc20_500tx",
+          "category": "defi_erc20",
+          "storage": "in-ram",
+          "phase": "pre-restart",
+          "txCount": 500,
+          "gasUsed": 16739968,
+          "newPayloadMs": 8.653084,
+          "fcuMs": 0.813916,
+          "totalMs": 9.429416999999999,
+          "newPayloadMgasS": 1934.5666816593948,
+          "endToEndMgasS": 1775.2919401061595,
+          "telemetry": null,
+          "rounds": 3,
+          "newPayloadMsSpread": {
+            "median": 8.653084,
+            "min": 8.2795,
+            "max": 10.177041,
+            "samples": [
+              10.177041,
+              8.653084,
+              8.2795
+            ]
+          },
+          "fcuMsSpread": {
+            "median": 0.813916,
+            "min": 0.776333,
+            "max": 0.819958,
+            "samples": [
+              0.813916,
+              0.776333,
+              0.819958
+            ]
+          },
+          "totalMsSpread": {
+            "median": 9.429416999999999,
+            "min": 9.099458,
+            "max": 10.990957,
+            "samples": [
+              10.990957,
+              9.429416999999999,
+              9.099458
+            ]
+          }
+        },
+        {
+          "name": "storage_cold_1200slots",
+          "category": "state_mpt",
+          "storage": "in-ram",
+          "phase": "pre-restart",
+          "txCount": 12,
+          "gasUsed": 26852844,
+          "newPayloadMs": 2.842125,
+          "fcuMs": 0.411959,
+          "totalMs": 3.24875,
+          "newPayloadMgasS": 9448.157276685579,
+          "endToEndMgasS": 8265.592612543285,
+          "telemetry": null,
+          "rounds": 3,
+          "newPayloadMsSpread": {
+            "median": 2.842125,
+            "min": 2.751042,
+            "max": 2.872958,
+            "samples": [
+              2.751042,
+              2.842125,
+              2.872958
+            ]
+          },
+          "fcuMsSpread": {
+            "median": 0.411959,
+            "min": 0.406625,
+            "max": 0.54725,
+            "samples": [
+              0.411959,
+              0.406625,
+              0.54725
+            ]
+          },
+          "totalMsSpread": {
+            "median": 3.24875,
+            "min": 3.163001,
+            "max": 3.420208,
+            "samples": [
+              3.163001,
+              3.24875,
+              3.420208
+            ]
+          }
+        },
+        {
+          "name": "eth_transfers_1000tx",
+          "category": "sig_and_trie",
+          "storage": "in-ram",
+          "phase": "pre-restart",
+          "txCount": 1000,
+          "gasUsed": 21000000,
+          "newPayloadMs": 10.839041,
+          "fcuMs": 0.822125,
+          "totalMs": 11.667249,
+          "newPayloadMgasS": 1937.4407754339154,
+          "endToEndMgasS": 1799.9101587700752,
+          "telemetry": null,
+          "rounds": 3,
+          "newPayloadMsSpread": {
+            "median": 10.839041,
+            "min": 10.531875,
+            "max": 14.7265,
+            "samples": [
+              14.7265,
+              10.531875,
+              10.839041
+            ]
+          },
+          "fcuMsSpread": {
+            "median": 0.822125,
+            "min": 0.806583,
+            "max": 0.828208,
+            "samples": [
+              0.822125,
+              0.806583,
+              0.828208
+            ]
+          },
+          "totalMsSpread": {
+            "median": 11.667249,
+            "min": 11.338458,
+            "max": 15.548625,
+            "samples": [
+              15.548625,
+              11.338458,
+              11.667249
+            ]
+          }
+        },
+        {
+          "name": "precompile_ecrecover_4k",
+          "category": "precompile",
+          "storage": "in-ram",
+          "phase": "pre-restart",
+          "txCount": 10,
+          "gasUsed": 12996710,
+          "newPayloadMs": 128.43325,
+          "fcuMs": 0.373792,
+          "totalMs": 128.861958,
+          "newPayloadMgasS": 101.1942779615092,
+          "endToEndMgasS": 100.8576169547261,
+          "telemetry": null,
+          "rounds": 3,
+          "newPayloadMsSpread": {
+            "median": 128.43325,
+            "min": 127.413417,
+            "max": 128.582875,
+            "samples": [
+              127.413417,
+              128.582875,
+              128.43325
+            ]
+          },
+          "fcuMsSpread": {
+            "median": 0.373792,
+            "min": 0.363625,
+            "max": 0.428708,
+            "samples": [
+              0.373792,
+              0.363625,
+              0.428708
+            ]
+          },
+          "totalMsSpread": {
+            "median": 128.861958,
+            "min": 127.78720899999999,
+            "max": 128.94650000000001,
+            "samples": [
+              127.78720899999999,
+              128.94650000000001,
+              128.861958
+            ]
+          }
+        },
+        {
+          "name": "precompile_modexp256_5k",
+          "category": "precompile",
+          "storage": "in-ram",
+          "phase": "pre-restart",
+          "txCount": 10,
+          "gasUsed": 7990750,
+          "newPayloadMs": 46.462291,
+          "fcuMs": 0.363667,
+          "totalMs": 46.825958,
+          "newPayloadMgasS": 171.98355543853833,
+          "endToEndMgasS": 170.64787014074545,
+          "telemetry": null,
+          "rounds": 3,
+          "newPayloadMsSpread": {
+            "median": 46.462291,
+            "min": 46.295458,
+            "max": 46.572084,
+            "samples": [
+              46.295458,
+              46.572084,
+              46.462291
+            ]
+          },
+          "fcuMsSpread": {
+            "median": 0.363667,
+            "min": 0.346,
+            "max": 0.394458,
+            "samples": [
+              0.346,
+              0.394458,
+              0.363667
+            ]
+          },
+          "totalMsSpread": {
+            "median": 46.825958,
+            "min": 46.641458,
+            "max": 46.966542,
+            "samples": [
+              46.641458,
+              46.966542,
+              46.825958
+            ]
+          }
+        },
+        {
+          "name": "precompile_bn254mul_2k",
+          "category": "precompile",
+          "storage": "in-ram",
+          "phase": "pre-restart",
+          "txCount": 10,
+          "gasUsed": 12605900,
+          "newPayloadMs": 74.978792,
+          "fcuMs": 0.373958,
+          "totalMs": 75.348583,
+          "newPayloadMgasS": 168.1262082750013,
+          "endToEndMgasS": 167.30108912598928,
+          "telemetry": null,
+          "rounds": 3,
+          "newPayloadMsSpread": {
+            "median": 74.978792,
+            "min": 74.974625,
+            "max": 75.296833,
+            "samples": [
+              75.296833,
+              74.974625,
+              74.978792
+            ]
+          },
+          "fcuMsSpread": {
+            "median": 0.373958,
+            "min": 0.345875,
+            "max": 0.500625,
+            "samples": [
+              0.500625,
+              0.373958,
+              0.345875
+            ]
+          },
+          "totalMsSpread": {
+            "median": 75.348583,
+            "min": 75.324667,
+            "max": 75.797458,
+            "samples": [
+              75.797458,
+              75.348583,
+              75.324667
+            ]
+          }
+        },
+        {
+          "name": "erc20_500tx_warm",
+          "category": "defi_erc20",
+          "storage": "in-ram",
+          "phase": "pre-restart",
+          "txCount": 500,
+          "gasUsed": 16739980,
+          "newPayloadMs": 7.932667,
+          "fcuMs": 0.857667,
+          "totalMs": 8.786624,
+          "newPayloadMgasS": 2110.2587566073303,
+          "endToEndMgasS": 1905.1663073326001,
+          "telemetry": null,
+          "rounds": 3,
+          "newPayloadMsSpread": {
+            "median": 7.932667,
+            "min": 7.901041,
+            "max": 8.422208,
+            "samples": [
+              8.422208,
+              7.901041,
+              7.932667
+            ]
+          },
+          "fcuMsSpread": {
+            "median": 0.857667,
+            "min": 0.798625,
+            "max": 0.885583,
+            "samples": [
+              0.857667,
+              0.885583,
+              0.798625
+            ]
+          },
+          "totalMsSpread": {
+            "median": 8.786624,
+            "min": 8.731292,
+            "max": 9.279874999999999,
+            "samples": [
+              9.279874999999999,
+              8.786624,
+              8.731292
+            ]
+          }
+        }
+      ],
+      "rpc": {
+        "eth_chainId": {
+          "rps": 38283,
+          "p50Us": 199,
+          "p95Us": 313,
+          "count": 74315,
+          "rpsSpread": {
+            "median": 38283,
+            "min": 37158,
+            "max": 38608,
+            "samples": [
+              37158,
+              38283,
+              38608
+            ]
+          }
+        },
+        "eth_getBalance": {
+          "rps": 37845,
+          "p50Us": 201,
+          "p95Us": 316,
+          "count": 75687,
+          "rpsSpread": {
+            "median": 37845,
+            "min": 37460,
+            "max": 38377,
+            "samples": [
+              37845,
+              37460,
+              38377
+            ]
+          }
+        },
+        "eth_call_erc20_balanceOf": {
+          "rps": 32532,
+          "p50Us": 232,
+          "p95Us": 386,
+          "count": 61956,
+          "rpsSpread": {
+            "median": 32532,
+            "min": 30980,
+            "max": 32971,
+            "samples": [
+              30980,
+              32532,
+              32971
+            ]
+          }
+        },
+        "eth_getBlockByNumber": {
+          "rps": 2843,
+          "p50Us": 2779,
+          "p95Us": 4393,
+          "count": 5693,
+          "rpsSpread": {
+            "median": 2843,
+            "min": 2825,
+            "max": 2844,
+            "samples": [
+              2844,
+              2843,
+              2825
+            ]
+          }
+        },
+        "eth_getLogs_erc20": {
+          "rps": 1058,
+          "p50Us": 7392,
+          "p95Us": 13325,
+          "count": 2093,
+          "rpsSpread": {
+            "median": 1058,
+            "min": 1042,
+            "max": 1059,
+            "samples": [
+              1042,
+              1059,
+              1058
+            ]
+          }
+        }
+      },
+      "rounds": 3
+    },
+    {
+      "client": "reth (docker)",
+      "key": "reth",
+      "storage": "on-disk",
+      "dataLocation": "bind",
+      "clientVersion": "reth/v2.11.0-b9abbcc/aarch64-unknown-linux-gnu",
+      "image": "ghcr.io/paradigmxyz/reth:latest",
+      "imageId": "sha256:b3925840bbaaa63e58832deacf6bd05e080a47a3ded27e40d255de8f54a04b04",
+      "firstReadyMs": 316.482167,
+      "restart": null,
+      "finalDataBytes": null,
+      "consensus": {
+        "genesisHash": "0x0a96cf0b2c4843a53edf658e3daa3dd5654a6543f0735e3301ca6f915c10a667",
+        "validPayloads": 9,
+        "headHash": "0xa3bd653e2798db7c9ae827e08deb61dd15239a9dc326f3d9642b525f0ecd58b5",
+        "headStateRoot": "0x919606463fd687f1a671184ce9d4a12d4c236a13359d576de2d16a16bb15a33e"
+      },
+      "loadavg": [
+        {
+          "start": [
+            7.82763671875,
+            7.6171875,
+            7.22900390625
+          ],
+          "end": [
+            8.70263671875,
+            7.810546875,
+            7.3017578125
+          ],
+          "gate": {
+            "limit": null,
+            "waitedSecs": 0,
+            "met": null
+          }
+        },
+        {
+          "start": [
+            8.70263671875,
+            7.810546875,
+            7.3017578125
+          ],
+          "end": [
+            9.18994140625,
+            7.947265625,
+            7.35595703125
+          ],
+          "gate": {
+            "limit": null,
+            "waitedSecs": 0,
+            "met": null
+          }
+        },
+        {
+          "start": [
+            9.18994140625,
+            7.947265625,
+            7.35595703125
+          ],
+          "end": [
+            9.39404296875,
+            8.03076171875,
+            7.39208984375
+          ],
+          "gate": {
+            "limit": null,
+            "waitedSecs": 0,
+            "met": null
+          }
+        }
+      ],
+      "blocks": [
+        {
+          "name": "warmup",
+          "category": "warmup",
+          "storage": "on-disk",
+          "phase": "pre-restart",
+          "txCount": 1,
+          "gasUsed": 21000,
+          "newPayloadMs": 7.091875,
+          "fcuMs": 0.553708,
+          "totalMs": 7.733792,
+          "newPayloadMgasS": 2.961135101789019,
+          "endToEndMgasS": 2.715356192667193,
+          "telemetry": null,
+          "rounds": 3,
+          "newPayloadMsSpread": {
+            "median": 7.091875,
+            "min": 6.261958,
+            "max": 7.41825,
+            "samples": [
+              7.091875,
+              6.261958,
+              7.41825
+            ]
+          },
+          "fcuMsSpread": {
+            "median": 0.553708,
+            "min": 0.494959,
+            "max": 0.641917,
+            "samples": [
+              0.641917,
+              0.494959,
+              0.553708
+            ]
+          },
+          "totalMsSpread": {
+            "median": 7.733792,
+            "min": 6.756917,
+            "max": 7.971958,
+            "samples": [
+              7.733792,
+              6.756917,
+              7.971958
+            ]
+          }
+        },
+        {
+          "name": "compute_keccak_alu",
+          "category": "evm_compute",
+          "storage": "on-disk",
+          "phase": "pre-restart",
+          "txCount": 10,
+          "gasUsed": 25592000,
+          "newPayloadMs": 45.095375,
+          "fcuMs": 0.597208,
+          "totalMs": 45.640833,
+          "newPayloadMgasS": 567.5083087788936,
+          "endToEndMgasS": 560.725962210199,
+          "telemetry": null,
+          "rounds": 3,
+          "newPayloadMsSpread": {
+            "median": 45.095375,
+            "min": 44.849042,
+            "max": 47.906917,
+            "samples": [
+              45.095375,
+              44.849042,
+              47.906917
+            ]
+          },
+          "fcuMsSpread": {
+            "median": 0.597208,
+            "min": 0.545458,
+            "max": 0.620583,
+            "samples": [
+              0.545458,
+              0.620583,
+              0.597208
+            ]
+          },
+          "totalMsSpread": {
+            "median": 45.640833,
+            "min": 45.469625,
+            "max": 48.504125,
+            "samples": [
+              45.640833,
+              45.469625,
+              48.504125
+            ]
+          }
+        },
+        {
+          "name": "erc20_500tx",
+          "category": "defi_erc20",
+          "storage": "on-disk",
+          "phase": "pre-restart",
+          "txCount": 500,
+          "gasUsed": 16739968,
+          "newPayloadMs": 8.585542,
+          "fcuMs": 1.139625,
+          "totalMs": 9.978708000000001,
+          "newPayloadMgasS": 1949.7858143376388,
+          "endToEndMgasS": 1677.5686792318204,
+          "telemetry": null,
+          "rounds": 3,
+          "newPayloadMsSpread": {
+            "median": 8.585542,
+            "min": 7.589333,
+            "max": 10.069667,
+            "samples": [
+              8.585542,
+              10.069667,
+              7.589333
+            ]
+          },
+          "fcuMsSpread": {
+            "median": 1.139625,
+            "min": 0.852917,
+            "max": 1.393166,
+            "samples": [
+              1.393166,
+              0.852917,
+              1.139625
+            ]
+          },
+          "totalMsSpread": {
+            "median": 9.978708000000001,
+            "min": 8.728958,
+            "max": 10.922584,
+            "samples": [
+              9.978708000000001,
+              10.922584,
+              8.728958
+            ]
+          }
+        },
+        {
+          "name": "storage_cold_1200slots",
+          "category": "state_mpt",
+          "storage": "on-disk",
+          "phase": "pre-restart",
+          "txCount": 12,
+          "gasUsed": 26852844,
+          "newPayloadMs": 4.793125,
+          "fcuMs": 0.509208,
+          "totalMs": 5.2938339999999995,
+          "newPayloadMgasS": 5602.366723171209,
+          "endToEndMgasS": 5072.475638639217,
+          "telemetry": null,
+          "rounds": 3,
+          "newPayloadMsSpread": {
+            "median": 4.793125,
+            "min": 3.822959,
+            "max": 4.873708,
+            "samples": [
+              4.873708,
+              4.793125,
+              3.822959
+            ]
+          },
+          "fcuMsSpread": {
+            "median": 0.509208,
+            "min": 0.500709,
+            "max": 0.793,
+            "samples": [
+              0.793,
+              0.500709,
+              0.509208
+            ]
+          },
+          "totalMsSpread": {
+            "median": 5.2938339999999995,
+            "min": 4.332167,
+            "max": 5.666708,
+            "samples": [
+              5.666708,
+              5.2938339999999995,
+              4.332167
+            ]
+          }
+        },
+        {
+          "name": "eth_transfers_1000tx",
+          "category": "sig_and_trie",
+          "storage": "on-disk",
+          "phase": "pre-restart",
+          "txCount": 1000,
+          "gasUsed": 21000000,
+          "newPayloadMs": 12.499583,
+          "fcuMs": 1.141875,
+          "totalMs": 13.641458,
+          "newPayloadMgasS": 1680.056046669717,
+          "endToEndMgasS": 1539.4248913862432,
+          "telemetry": null,
+          "rounds": 3,
+          "newPayloadMsSpread": {
+            "median": 12.499583,
+            "min": 11.148584,
+            "max": 12.503,
+            "samples": [
+              12.499583,
+              12.503,
+              11.148584
+            ]
+          },
+          "fcuMsSpread": {
+            "median": 1.141875,
+            "min": 1.1145,
+            "max": 1.300459,
+            "samples": [
+              1.141875,
+              1.300459,
+              1.1145
+            ]
+          },
+          "totalMsSpread": {
+            "median": 13.641458,
+            "min": 12.263084,
+            "max": 13.803459,
+            "samples": [
+              13.641458,
+              13.803459,
+              12.263084
+            ]
+          }
+        },
+        {
+          "name": "precompile_ecrecover_4k",
+          "category": "precompile",
+          "storage": "on-disk",
+          "phase": "pre-restart",
+          "txCount": 10,
+          "gasUsed": 12996710,
+          "newPayloadMs": 27.116667,
+          "fcuMs": 0.647916,
+          "totalMs": 27.764583,
+          "newPayloadMgasS": 479.28862348753995,
+          "endToEndMgasS": 468.103914976861,
+          "telemetry": null,
+          "rounds": 3,
+          "newPayloadMsSpread": {
+            "median": 27.116667,
+            "min": 20.716791,
+            "max": 31.289791,
+            "samples": [
+              20.716791,
+              27.116667,
+              31.289791
+            ]
+          },
+          "fcuMsSpread": {
+            "median": 0.647916,
+            "min": 0.566083,
+            "max": 0.709375,
+            "samples": [
+              0.709375,
+              0.647916,
+              0.566083
+            ]
+          },
+          "totalMsSpread": {
+            "median": 27.764583,
+            "min": 21.426166000000002,
+            "max": 31.855874,
+            "samples": [
+              21.426166000000002,
+              27.764583,
+              31.855874
+            ]
+          }
+        },
+        {
+          "name": "precompile_modexp256_5k",
+          "category": "precompile",
+          "storage": "on-disk",
+          "phase": "pre-restart",
+          "txCount": 10,
+          "gasUsed": 7990750,
+          "newPayloadMs": 23.790875,
+          "fcuMs": 0.661292,
+          "totalMs": 24.307083,
+          "newPayloadMgasS": 335.87457375989743,
+          "endToEndMgasS": 328.74162646336464,
+          "telemetry": null,
+          "rounds": 3,
+          "newPayloadMsSpread": {
+            "median": 23.790875,
+            "min": 20.852708,
+            "max": 24.529333,
+            "samples": [
+              24.529333,
+              20.852708,
+              23.790875
+            ]
+          },
+          "fcuMsSpread": {
+            "median": 0.661292,
+            "min": 0.516208,
+            "max": 0.664042,
+            "samples": [
+              0.661292,
+              0.664042,
+              0.516208
+            ]
+          },
+          "totalMsSpread": {
+            "median": 24.307083,
+            "min": 21.51675,
+            "max": 25.190625,
+            "samples": [
+              25.190625,
+              21.51675,
+              24.307083
+            ]
+          }
+        },
+        {
+          "name": "precompile_bn254mul_2k",
+          "category": "precompile",
+          "storage": "on-disk",
+          "phase": "pre-restart",
+          "txCount": 10,
+          "gasUsed": 12605900,
+          "newPayloadMs": 24.958291,
+          "fcuMs": 0.613084,
+          "totalMs": 25.521998999999997,
+          "newPayloadMgasS": 505.0786530215551,
+          "endToEndMgasS": 493.92290940846766,
+          "telemetry": null,
+          "rounds": 3,
+          "newPayloadMsSpread": {
+            "median": 24.958291,
+            "min": 18.205708,
+            "max": 27.313833,
+            "samples": [
+              27.313833,
+              24.958291,
+              18.205708
+            ]
+          },
+          "fcuMsSpread": {
+            "median": 0.613084,
+            "min": 0.563708,
+            "max": 0.627084,
+            "samples": [
+              0.613084,
+              0.563708,
+              0.627084
+            ]
+          },
+          "totalMsSpread": {
+            "median": 25.521998999999997,
+            "min": 18.832792,
+            "max": 27.926917,
+            "samples": [
+              27.926917,
+              25.521998999999997,
+              18.832792
+            ]
+          }
+        },
+        {
+          "name": "erc20_500tx_warm",
+          "category": "defi_erc20",
+          "storage": "on-disk",
+          "phase": "pre-restart",
+          "txCount": 500,
+          "gasUsed": 16739980,
+          "newPayloadMs": 8.160709,
+          "fcuMs": 1.198042,
+          "totalMs": 8.983209,
+          "newPayloadMgasS": 2051.289906305935,
+          "endToEndMgasS": 1863.474399849764,
+          "telemetry": null,
+          "rounds": 3,
+          "newPayloadMsSpread": {
+            "median": 8.160709,
+            "min": 7.603167,
+            "max": 9.971875,
+            "samples": [
+              7.603167,
+              8.160709,
+              9.971875
+            ]
+          },
+          "fcuMsSpread": {
+            "median": 1.198042,
+            "min": 0.741292,
+            "max": 1.380042,
+            "samples": [
+              1.380042,
+              0.741292,
+              1.198042
+            ]
+          },
+          "totalMsSpread": {
+            "median": 8.983209,
+            "min": 8.902001,
+            "max": 11.169917000000002,
+            "samples": [
+              8.983209,
+              8.902001,
+              11.169917000000002
+            ]
+          }
+        }
+      ],
+      "rpc": {
+        "eth_chainId": {
+          "rps": 36173,
+          "p50Us": 214,
+          "p95Us": 325,
+          "count": 72551,
+          "rpsSpread": {
+            "median": 36173,
+            "min": 35526,
+            "max": 36282,
+            "samples": [
+              36282,
+              35526,
+              36173
+            ]
+          }
+        },
+        "eth_getBalance": {
+          "rps": 28475,
+          "p50Us": 273,
+          "p95Us": 398,
+          "count": 56942,
+          "rpsSpread": {
+            "median": 28475,
+            "min": 28331,
+            "max": 28791,
+            "samples": [
+              28475,
+              28331,
+              28791
+            ]
+          }
+        },
+        "eth_call_erc20_balanceOf": {
+          "rps": 26196,
+          "p50Us": 297,
+          "p95Us": 430,
+          "count": 52052,
+          "rpsSpread": {
+            "median": 26196,
+            "min": 26029,
+            "max": 26347,
+            "samples": [
+              26029,
+              26196,
+              26347
+            ]
+          }
+        },
+        "eth_getBlockByNumber": {
+          "rps": 19661,
+          "p50Us": 374,
+          "p95Us": 695,
+          "count": 40573,
+          "rpsSpread": {
+            "median": 19661,
+            "min": 18437,
+            "max": 20288,
+            "samples": [
+              20288,
+              19661,
+              18437
+            ]
+          }
+        },
+        "eth_getLogs_erc20": {
+          "rps": 2091,
+          "p50Us": 3615,
+          "p95Us": 5746,
+          "count": 4195,
+          "rpsSpread": {
+            "median": 2091,
+            "min": 1948,
+            "max": 2145,
+            "samples": [
+              2091,
+              2145,
+              1948
+            ]
+          }
+        }
+      },
+      "rounds": 3
+    },
+    {
+      "client": "reth-serial (docker)",
+      "key": "reth-serial",
+      "storage": "on-disk",
+      "dataLocation": "bind",
+      "clientVersion": "reth/v2.11.0-b9abbcc/aarch64-unknown-linux-gnu",
+      "image": "ghcr.io/paradigmxyz/reth:latest",
+      "imageId": "sha256:b3925840bbaaa63e58832deacf6bd05e080a47a3ded27e40d255de8f54a04b04",
+      "firstReadyMs": 335.5385,
+      "restart": null,
+      "finalDataBytes": null,
+      "consensus": {
+        "genesisHash": "0x0a96cf0b2c4843a53edf658e3daa3dd5654a6543f0735e3301ca6f915c10a667",
+        "validPayloads": 9,
+        "headHash": "0xa3bd653e2798db7c9ae827e08deb61dd15239a9dc326f3d9642b525f0ecd58b5",
+        "headStateRoot": "0x919606463fd687f1a671184ce9d4a12d4c236a13359d576de2d16a16bb15a33e"
+      },
+      "loadavg": [
+        {
+          "start": [
+            9.5224609375,
+            8.07958984375,
+            7.4130859375
+          ],
+          "end": [
+            9.30078125,
+            8.0771484375,
+            7.419921875
+          ],
+          "gate": {
+            "limit": null,
+            "waitedSecs": 0,
+            "met": null
+          }
+        },
+        {
+          "start": [
+            9.30078125,
+            8.0771484375,
+            7.419921875
+          ],
+          "end": [
+            9.8017578125,
+            8.22265625,
+            7.478515625
+          ],
+          "gate": {
+            "limit": null,
+            "waitedSecs": 0,
+            "met": null
+          }
+        },
+        {
+          "start": [
+            9.8017578125,
+            8.22265625,
+            7.478515625
+          ],
+          "end": [
+            17.42626953125,
+            9.857421875,
+            8.06396484375
+          ],
+          "gate": {
+            "limit": null,
+            "waitedSecs": 0,
+            "met": null
+          }
+        }
+      ],
+      "blocks": [
+        {
+          "name": "warmup",
+          "category": "warmup",
+          "storage": "on-disk",
+          "phase": "pre-restart",
+          "txCount": 1,
+          "gasUsed": 21000,
+          "newPayloadMs": 5.991125,
+          "fcuMs": 0.582458,
+          "totalMs": 6.7145,
+          "newPayloadMgasS": 3.505184752446327,
+          "endToEndMgasS": 3.1275597587311044,
+          "telemetry": null,
+          "rounds": 3,
+          "newPayloadMsSpread": {
+            "median": 5.991125,
+            "min": 5.64875,
+            "max": 8.457167,
+            "samples": [
+              8.457167,
+              5.991125,
+              5.64875
+            ]
+          },
+          "fcuMsSpread": {
+            "median": 0.582458,
+            "min": 0.547625,
+            "max": 0.723375,
+            "samples": [
+              0.582458,
+              0.723375,
+              0.547625
+            ]
+          },
+          "totalMsSpread": {
+            "median": 6.7145,
+            "min": 6.196375,
+            "max": 9.039625000000001,
+            "samples": [
+              9.039625000000001,
+              6.7145,
+              6.196375
+            ]
+          }
+        },
+        {
+          "name": "compute_keccak_alu",
+          "category": "evm_compute",
+          "storage": "on-disk",
+          "phase": "pre-restart",
+          "txCount": 10,
+          "gasUsed": 25592000,
+          "newPayloadMs": 45.1905,
+          "fcuMs": 0.680708,
+          "totalMs": 46.17875,
+          "newPayloadMgasS": 566.3137163784423,
+          "endToEndMgasS": 554.1942993259887,
+          "telemetry": null,
+          "rounds": 3,
+          "newPayloadMsSpread": {
+            "median": 45.1905,
+            "min": 42.067542,
+            "max": 47.582125,
+            "samples": [
+              47.582125,
+              45.1905,
+              42.067542
+            ]
+          },
+          "fcuMsSpread": {
+            "median": 0.680708,
+            "min": 0.555583,
+            "max": 0.98825,
+            "samples": [
+              0.555583,
+              0.98825,
+              0.680708
+            ]
+          },
+          "totalMsSpread": {
+            "median": 46.17875,
+            "min": 42.748250000000006,
+            "max": 48.137707999999996,
+            "samples": [
+              48.137707999999996,
+              46.17875,
+              42.748250000000006
+            ]
+          }
+        },
+        {
+          "name": "erc20_500tx",
+          "category": "defi_erc20",
+          "storage": "on-disk",
+          "phase": "pre-restart",
+          "txCount": 500,
+          "gasUsed": 16739968,
+          "newPayloadMs": 13.26225,
+          "fcuMs": 1.14475,
+          "totalMs": 13.92775,
+          "newPayloadMgasS": 1262.2268468774153,
+          "endToEndMgasS": 1201.914738561505,
+          "telemetry": null,
+          "rounds": 3,
+          "newPayloadMsSpread": {
+            "median": 13.26225,
+            "min": 8.282916,
+            "max": 13.979458,
+            "samples": [
+              13.26225,
+              8.282916,
+              13.979458
+            ]
+          },
+          "fcuMsSpread": {
+            "median": 1.14475,
+            "min": 0.6655,
+            "max": 1.238417,
+            "samples": [
+              0.6655,
+              1.14475,
+              1.238417
+            ]
+          },
+          "totalMsSpread": {
+            "median": 13.92775,
+            "min": 9.427666,
+            "max": 15.217875,
+            "samples": [
+              13.92775,
+              9.427666,
+              15.217875
+            ]
+          }
+        },
+        {
+          "name": "storage_cold_1200slots",
+          "category": "state_mpt",
+          "storage": "on-disk",
+          "phase": "pre-restart",
+          "txCount": 12,
+          "gasUsed": 26852844,
+          "newPayloadMs": 5.538916,
+          "fcuMs": 0.610167,
+          "totalMs": 6.340624,
+          "newPayloadMgasS": 4848.032358678124,
+          "endToEndMgasS": 4235.04752844515,
+          "telemetry": null,
+          "rounds": 3,
+          "newPayloadMsSpread": {
+            "median": 5.538916,
+            "min": 5.167625,
+            "max": 6.32825,
+            "samples": [
+              6.32825,
+              5.538916,
+              5.167625
+            ]
+          },
+          "fcuMsSpread": {
+            "median": 0.610167,
+            "min": 0.513417,
+            "max": 0.801708,
+            "samples": [
+              0.513417,
+              0.801708,
+              0.610167
+            ]
+          },
+          "totalMsSpread": {
+            "median": 6.340624,
+            "min": 5.777792,
+            "max": 6.841666999999999,
+            "samples": [
+              6.841666999999999,
+              6.340624,
+              5.777792
+            ]
+          }
+        },
+        {
+          "name": "eth_transfers_1000tx",
+          "category": "sig_and_trie",
+          "storage": "on-disk",
+          "phase": "pre-restart",
+          "txCount": 1000,
+          "gasUsed": 21000000,
+          "newPayloadMs": 12.378541,
+          "fcuMs": 1.183875,
+          "totalMs": 13.562416,
+          "newPayloadMgasS": 1696.4842625637382,
+          "endToEndMgasS": 1548.396686843996,
+          "telemetry": null,
+          "rounds": 3,
+          "newPayloadMsSpread": {
+            "median": 12.378541,
+            "min": 12.004125,
+            "max": 16.294417,
+            "samples": [
+              16.294417,
+              12.378541,
+              12.004125
+            ]
+          },
+          "fcuMsSpread": {
+            "median": 1.183875,
+            "min": 0.580917,
+            "max": 1.218875,
+            "samples": [
+              1.218875,
+              1.183875,
+              0.580917
+            ]
+          },
+          "totalMsSpread": {
+            "median": 13.562416,
+            "min": 12.585042,
+            "max": 17.513292,
+            "samples": [
+              17.513292,
+              13.562416,
+              12.585042
+            ]
+          }
+        },
+        {
+          "name": "precompile_ecrecover_4k",
+          "category": "precompile",
+          "storage": "on-disk",
+          "phase": "pre-restart",
+          "txCount": 10,
+          "gasUsed": 12996710,
+          "newPayloadMs": 125.967541,
+          "fcuMs": 0.667042,
+          "totalMs": 126.63458299999999,
+          "newPayloadMgasS": 103.17507110819922,
+          "endToEndMgasS": 102.6316010374512,
+          "telemetry": null,
+          "rounds": 3,
+          "newPayloadMsSpread": {
+            "median": 125.967541,
+            "min": 125.872792,
+            "max": 126.521834,
+            "samples": [
+              126.521834,
+              125.872792,
+              125.967541
+            ]
+          },
+          "fcuMsSpread": {
+            "median": 0.667042,
+            "min": 0.662834,
+            "max": 0.70875,
+            "samples": [
+              0.70875,
+              0.662834,
+              0.667042
+            ]
+          },
+          "totalMsSpread": {
+            "median": 126.63458299999999,
+            "min": 126.53562600000001,
+            "max": 127.230584,
+            "samples": [
+              127.230584,
+              126.53562600000001,
+              126.63458299999999
+            ]
+          }
+        },
+        {
+          "name": "precompile_modexp256_5k",
+          "category": "precompile",
+          "storage": "on-disk",
+          "phase": "pre-restart",
+          "txCount": 10,
+          "gasUsed": 7990750,
+          "newPayloadMs": 72.840458,
+          "fcuMs": 0.639792,
+          "totalMs": 73.48025,
+          "newPayloadMgasS": 109.70208342182582,
+          "endToEndMgasS": 108.74690818281103,
+          "telemetry": null,
+          "rounds": 3,
+          "newPayloadMsSpread": {
+            "median": 72.840458,
+            "min": 71.960916,
+            "max": 73.416167,
+            "samples": [
+              71.960916,
+              73.416167,
+              72.840458
+            ]
+          },
+          "fcuMsSpread": {
+            "median": 0.639792,
+            "min": 0.545916,
+            "max": 0.673959,
+            "samples": [
+              0.673959,
+              0.545916,
+              0.639792
+            ]
+          },
+          "totalMsSpread": {
+            "median": 73.48025,
+            "min": 72.634875,
+            "max": 73.962083,
+            "samples": [
+              72.634875,
+              73.962083,
+              73.48025
+            ]
+          }
+        },
+        {
+          "name": "precompile_bn254mul_2k",
+          "category": "precompile",
+          "storage": "on-disk",
+          "phase": "pre-restart",
+          "txCount": 10,
+          "gasUsed": 12605900,
+          "newPayloadMs": 113.440417,
+          "fcuMs": 0.594542,
+          "totalMs": 114.07508299999999,
+          "newPayloadMgasS": 111.12353368729242,
+          "endToEndMgasS": 110.50528887189151,
+          "telemetry": null,
+          "rounds": 3,
+          "newPayloadMsSpread": {
+            "median": 113.440417,
+            "min": 113.418584,
+            "max": 114.075209,
+            "samples": [
+              113.418584,
+              114.075209,
+              113.440417
+            ]
+          },
+          "fcuMsSpread": {
+            "median": 0.594542,
+            "min": 0.57775,
+            "max": 0.634666,
+            "samples": [
+              0.594542,
+              0.57775,
+              0.634666
+            ]
+          },
+          "totalMsSpread": {
+            "median": 114.07508299999999,
+            "min": 114.013126,
+            "max": 114.652959,
+            "samples": [
+              114.013126,
+              114.652959,
+              114.07508299999999
+            ]
+          }
+        },
+        {
+          "name": "erc20_500tx_warm",
+          "category": "defi_erc20",
+          "storage": "on-disk",
+          "phase": "pre-restart",
+          "txCount": 500,
+          "gasUsed": 16739980,
+          "newPayloadMs": 8.009041,
+          "fcuMs": 1.208083,
+          "totalMs": 9.217124,
+          "newPayloadMgasS": 2090.135385747182,
+          "endToEndMgasS": 1816.182574955051,
+          "telemetry": null,
+          "rounds": 3,
+          "newPayloadMsSpread": {
+            "median": 8.009041,
+            "min": 7.118,
+            "max": 10.254375,
+            "samples": [
+              8.009041,
+              10.254375,
+              7.118
+            ]
+          },
+          "fcuMsSpread": {
+            "median": 1.208083,
+            "min": 1.163708,
+            "max": 1.746,
+            "samples": [
+              1.208083,
+              1.746,
+              1.163708
+            ]
+          },
+          "totalMsSpread": {
+            "median": 9.217124,
+            "min": 8.281708,
+            "max": 12.000375,
+            "samples": [
+              9.217124,
+              12.000375,
+              8.281708
+            ]
+          }
+        }
+      ],
+      "rpc": {
+        "eth_chainId": {
+          "rps": 36244,
+          "p50Us": 213,
+          "p95Us": 323,
+          "count": 72396,
+          "rpsSpread": {
+            "median": 36244,
+            "min": 36204,
+            "max": 36531,
+            "samples": [
+              36204,
+              36244,
+              36531
+            ]
+          }
+        },
+        "eth_getBalance": {
+          "rps": 28587,
+          "p50Us": 271,
+          "p95Us": 395,
+          "count": 57158,
+          "rpsSpread": {
+            "median": 28587,
+            "min": 26252,
+            "max": 28793,
+            "samples": [
+              28587,
+              28793,
+              26252
+            ]
+          }
+        },
+        "eth_call_erc20_balanceOf": {
+          "rps": 26105,
+          "p50Us": 297,
+          "p95Us": 433,
+          "count": 52197,
+          "rpsSpread": {
+            "median": 26105,
+            "min": 24167,
+            "max": 26625,
+            "samples": [
+              26105,
+              26625,
+              24167
+            ]
+          }
+        },
+        "eth_getBlockByNumber": {
+          "rps": 19848,
+          "p50Us": 367,
+          "p95Us": 685,
+          "count": 40440,
+          "rpsSpread": {
+            "median": 19848,
+            "min": 16645,
+            "max": 20220,
+            "samples": [
+              20220,
+              19848,
+              16645
+            ]
+          }
+        },
+        "eth_getLogs_erc20": {
+          "rps": 1799,
+          "p50Us": 4258,
+          "p95Us": 6670,
+          "count": 3893,
+          "rpsSpread": {
+            "median": 1799,
+            "min": 1623,
+            "max": 1944,
+            "samples": [
+              1944,
+              1799,
+              1623
+            ]
+          }
+        }
+      },
+      "rounds": 3
+    },
+    {
+      "client": "geth (docker)",
+      "key": "geth",
+      "storage": "on-disk",
+      "dataLocation": "bind",
+      "clientVersion": "Geth/v1.17.12-unstable-074dcec3-20261204/linux-arm64/go1.27.4",
+      "image": "ethereum/client-go:latest",
+      "imageId": "sha256:f3887072600b49ba0d4fd0a3672d41f4e14168219fde03ac9eae4d0190284e67",
+      "firstReadyMs": 1232.742917,
+      "restart": null,
+      "finalDataBytes": null,
+      "consensus": {
+        "genesisHash": "0x0a96cf0b2c4843a53edf658e3daa3dd5654a6543f0735e3301ca6f915c10a667",
+        "validPayloads": 9,
+        "headHash": "0xa3bd653e2798db7c9ae827e08deb61dd15239a9dc326f3d9642b525f0ecd58b5",
+        "headStateRoot": "0x919606463fd687f1a671184ce9d4a12d4c236a13359d576de2d16a16bb15a33e"
+      },
+      "loadavg": [
+        {
+          "start": [
+            17.42626953125,
+            9.857421875,
+            8.06396484375
+          ],
+          "end": [
+            16.025390625,
+            9.9267578125,
+            8.1201171875
+          ],
+          "gate": {
+            "limit": null,
+            "waitedSecs": 0,
+            "met": null
+          }
+        },
+        {
+          "start": [
+            16.025390625,
+            9.9267578125,
+            8.1201171875
+          ],
+          "end": [
+            15.16552734375,
+            9.94482421875,
+            8.1474609375
+          ],
+          "gate": {
+            "limit": null,
+            "waitedSecs": 0,
+            "met": null
+          }
+        },
+        {
+          "start": [
+            15.16552734375,
+            9.94482421875,
+            8.1474609375
+          ],
+          "end": [
+            15.19970703125,
+            10.2080078125,
+            8.2724609375
+          ],
+          "gate": {
+            "limit": null,
+            "waitedSecs": 0,
+            "met": null
+          }
+        }
+      ],
+      "blocks": [
+        {
+          "name": "warmup",
+          "category": "warmup",
+          "storage": "on-disk",
+          "phase": "pre-restart",
+          "txCount": 1,
+          "gasUsed": 21000,
+          "newPayloadMs": 1.859958,
+          "fcuMs": 0.954667,
+          "totalMs": 2.767459,
+          "newPayloadMgasS": 11.290577529170013,
+          "endToEndMgasS": 7.588188298363227,
+          "telemetry": null,
+          "rounds": 3,
+          "newPayloadMsSpread": {
+            "median": 1.859958,
+            "min": 1.772375,
+            "max": 1.868125,
+            "samples": [
+              1.772375,
+              1.859958,
+              1.868125
+            ]
+          },
+          "fcuMsSpread": {
+            "median": 0.954667,
+            "min": 0.555792,
+            "max": 0.995084,
+            "samples": [
+              0.995084,
+              0.954667,
+              0.555792
+            ]
+          },
+          "totalMsSpread": {
+            "median": 2.767459,
+            "min": 2.423917,
+            "max": 2.814625,
+            "samples": [
+              2.767459,
+              2.814625,
+              2.423917
+            ]
+          }
+        },
+        {
+          "name": "compute_keccak_alu",
+          "category": "evm_compute",
+          "storage": "on-disk",
+          "phase": "pre-restart",
+          "txCount": 10,
+          "gasUsed": 25592000,
+          "newPayloadMs": 91.182125,
+          "fcuMs": 1.133209,
+          "totalMs": 93.676375,
+          "newPayloadMgasS": 280.6690456051556,
+          "endToEndMgasS": 273.19588316691375,
+          "telemetry": null,
+          "rounds": 3,
+          "newPayloadMsSpread": {
+            "median": 91.182125,
+            "min": 90.240416,
+            "max": 93.869958,
+            "samples": [
+              93.869958,
+              90.240416,
+              91.182125
+            ]
+          },
+          "fcuMsSpread": {
+            "median": 1.133209,
+            "min": 0.968125,
+            "max": 3.435959,
+            "samples": [
+              1.133209,
+              3.435959,
+              0.968125
+            ]
+          },
+          "totalMsSpread": {
+            "median": 93.676375,
+            "min": 92.15025,
+            "max": 95.00316699999999,
+            "samples": [
+              95.00316699999999,
+              93.676375,
+              92.15025
+            ]
+          }
+        },
+        {
+          "name": "erc20_500tx",
+          "category": "defi_erc20",
+          "storage": "on-disk",
+          "phase": "pre-restart",
+          "txCount": 500,
+          "gasUsed": 16739968,
+          "newPayloadMs": 24.119166,
+          "fcuMs": 7.450958,
+          "totalMs": 50.261042,
+          "newPayloadMgasS": 694.0525223799198,
+          "endToEndMgasS": 333.060504396228,
+          "telemetry": null,
+          "rounds": 3,
+          "newPayloadMsSpread": {
+            "median": 24.119166,
+            "min": 20.756542,
+            "max": 71.741792,
+            "samples": [
+              71.741792,
+              20.756542,
+              24.119166
+            ]
+          },
+          "fcuMsSpread": {
+            "median": 7.450958,
+            "min": 5.990291,
+            "max": 29.5045,
+            "samples": [
+              5.990291,
+              29.5045,
+              7.450958
+            ]
+          },
+          "totalMsSpread": {
+            "median": 50.261042,
+            "min": 31.570124,
+            "max": 77.732083,
+            "samples": [
+              77.732083,
+              50.261042,
+              31.570124
+            ]
+          }
+        },
+        {
+          "name": "storage_cold_1200slots",
+          "category": "state_mpt",
+          "storage": "on-disk",
+          "phase": "pre-restart",
+          "txCount": 12,
+          "gasUsed": 26852844,
+          "newPayloadMs": 14.143833,
+          "fcuMs": 0.664625,
+          "totalMs": 14.808458000000002,
+          "newPayloadMgasS": 1898.5549391031411,
+          "endToEndMgasS": 1813.3450491604187,
+          "telemetry": null,
+          "rounds": 3,
+          "newPayloadMsSpread": {
+            "median": 14.143833,
+            "min": 13.949542,
+            "max": 17.128625,
+            "samples": [
+              14.143833,
+              13.949542,
+              17.128625
+            ]
+          },
+          "fcuMsSpread": {
+            "median": 0.664625,
+            "min": 0.602417,
+            "max": 1.202292,
+            "samples": [
+              0.664625,
+              0.602417,
+              1.202292
+            ]
+          },
+          "totalMsSpread": {
+            "median": 14.808458000000002,
+            "min": 14.551959,
+            "max": 18.330917,
+            "samples": [
+              14.808458000000002,
+              14.551959,
+              18.330917
+            ]
+          }
+        },
+        {
+          "name": "eth_transfers_1000tx",
+          "category": "sig_and_trie",
+          "storage": "on-disk",
+          "phase": "pre-restart",
+          "txCount": 1000,
+          "gasUsed": 21000000,
+          "newPayloadMs": 22.806125,
+          "fcuMs": 4.067708,
+          "totalMs": 28.255292,
+          "newPayloadMgasS": 920.8052661291648,
+          "endToEndMgasS": 743.2236056877416,
+          "telemetry": null,
+          "rounds": 3,
+          "newPayloadMsSpread": {
+            "median": 22.806125,
+            "min": 20.596833,
+            "max": 24.2915,
+            "samples": [
+              20.596833,
+              22.806125,
+              24.2915
+            ]
+          },
+          "fcuMsSpread": {
+            "median": 4.067708,
+            "min": 3.963792,
+            "max": 67.486167,
+            "samples": [
+              67.486167,
+              4.067708,
+              3.963792
+            ]
+          },
+          "totalMsSpread": {
+            "median": 28.255292,
+            "min": 26.873833,
+            "max": 88.083,
+            "samples": [
+              88.083,
+              26.873833,
+              28.255292
+            ]
+          }
+        },
+        {
+          "name": "precompile_ecrecover_4k",
+          "category": "precompile",
+          "storage": "on-disk",
+          "phase": "pre-restart",
+          "txCount": 10,
+          "gasUsed": 12996710,
+          "newPayloadMs": 91.011042,
+          "fcuMs": 1.401583,
+          "totalMs": 92.82391700000001,
+          "newPayloadMgasS": 142.80366112059238,
+          "endToEndMgasS": 140.0146688487623,
+          "telemetry": null,
+          "rounds": 3,
+          "newPayloadMsSpread": {
+            "median": 91.011042,
+            "min": 90.60175,
+            "max": 102.8615,
+            "samples": [
+              91.011042,
+              102.8615,
+              90.60175
+            ]
+          },
+          "fcuMsSpread": {
+            "median": 1.401583,
+            "min": 1.343375,
+            "max": 1.812875,
+            "samples": [
+              1.812875,
+              1.343375,
+              1.401583
+            ]
+          },
+          "totalMsSpread": {
+            "median": 92.82391700000001,
+            "min": 92.003333,
+            "max": 104.204875,
+            "samples": [
+              92.82391700000001,
+              104.204875,
+              92.003333
+            ]
+          }
+        },
+        {
+          "name": "precompile_modexp256_5k",
+          "category": "precompile",
+          "storage": "on-disk",
+          "phase": "pre-restart",
+          "txCount": 10,
+          "gasUsed": 7990750,
+          "newPayloadMs": 154.455625,
+          "fcuMs": 0.718792,
+          "totalMs": 155.174417,
+          "newPayloadMgasS": 51.734923865673395,
+          "endToEndMgasS": 51.49527966327078,
+          "telemetry": null,
+          "rounds": 3,
+          "newPayloadMsSpread": {
+            "median": 154.455625,
+            "min": 153.117875,
+            "max": 164.525042,
+            "samples": [
+              154.455625,
+              164.525042,
+              153.117875
+            ]
+          },
+          "fcuMsSpread": {
+            "median": 0.718792,
+            "min": 0.667958,
+            "max": 0.830584,
+            "samples": [
+              0.718792,
+              0.667958,
+              0.830584
+            ]
+          },
+          "totalMsSpread": {
+            "median": 155.174417,
+            "min": 153.94845899999999,
+            "max": 165.193,
+            "samples": [
+              155.174417,
+              165.193,
+              153.94845899999999
+            ]
+          }
+        },
+        {
+          "name": "precompile_bn254mul_2k",
+          "category": "precompile",
+          "storage": "on-disk",
+          "phase": "pre-restart",
+          "txCount": 10,
+          "gasUsed": 12605900,
+          "newPayloadMs": 36.643166,
+          "fcuMs": 1.391416,
+          "totalMs": 40.551458,
+          "newPayloadMgasS": 344.0177630939423,
+          "endToEndMgasS": 310.8618190744215,
+          "telemetry": null,
+          "rounds": 3,
+          "newPayloadMsSpread": {
+            "median": 36.643166,
+            "min": 34.404208,
+            "max": 39.626208,
+            "samples": [
+              36.643166,
+              34.404208,
+              39.626208
+            ]
+          },
+          "fcuMsSpread": {
+            "median": 1.391416,
+            "min": 0.92525,
+            "max": 16.903792,
+            "samples": [
+              1.391416,
+              16.903792,
+              0.92525
+            ]
+          },
+          "totalMsSpread": {
+            "median": 40.551458,
+            "min": 38.034582,
+            "max": 51.30799999999999,
+            "samples": [
+              38.034582,
+              51.30799999999999,
+              40.551458
+            ]
+          }
+        },
+        {
+          "name": "erc20_500tx_warm",
+          "category": "defi_erc20",
+          "storage": "on-disk",
+          "phase": "pre-restart",
+          "txCount": 500,
+          "gasUsed": 16739980,
+          "newPayloadMs": 16.600333,
+          "fcuMs": 3.617458,
+          "totalMs": 19.860457999999998,
+          "newPayloadMgasS": 1008.4123011267305,
+          "endToEndMgasS": 842.879857050628,
+          "telemetry": null,
+          "rounds": 3,
+          "newPayloadMsSpread": {
+            "median": 16.600333,
+            "min": 11.9555,
+            "max": 18.505083,
+            "samples": [
+              11.9555,
+              18.505083,
+              16.600333
+            ]
+          },
+          "fcuMsSpread": {
+            "median": 3.617458,
+            "min": 3.260125,
+            "max": 8.019167,
+            "samples": [
+              3.617458,
+              8.019167,
+              3.260125
+            ]
+          },
+          "totalMsSpread": {
+            "median": 19.860457999999998,
+            "min": 15.572958,
+            "max": 26.52425,
+            "samples": [
+              15.572958,
+              26.52425,
+              19.860457999999998
+            ]
+          }
+        }
+      ],
+      "rpc": {
+        "eth_chainId": {
+          "rps": 26609,
+          "p50Us": 263,
+          "p95Us": 453,
+          "count": 50208,
+          "rpsSpread": {
+            "median": 26609,
+            "min": 25106,
+            "max": 27462,
+            "samples": [
+              25106,
+              27462,
+              26609
+            ]
+          }
+        },
+        "eth_getBalance": {
+          "rps": 25720,
+          "p50Us": 279,
+          "p95Us": 446,
+          "count": 41792,
+          "rpsSpread": {
+            "median": 25720,
+            "min": 20663,
+            "max": 26270,
+            "samples": [
+              20663,
+              26270,
+              25720
+            ]
+          }
+        },
+        "eth_call_erc20_balanceOf": {
+          "rps": 18148,
+          "p50Us": 351,
+          "p95Us": 671,
+          "count": 36371,
+          "rpsSpread": {
+            "median": 18148,
+            "min": 17331,
+            "max": 20957,
+            "samples": [
+              18148,
+              20957,
+              17331
+            ]
+          }
+        },
+        "eth_getBlockByNumber": {
+          "rps": 7660,
+          "p50Us": 687,
+          "p95Us": 3357,
+          "count": 15321,
+          "rpsSpread": {
+            "median": 7660,
+            "min": 7189,
+            "max": 9576,
+            "samples": [
+              7660,
+              9576,
+              7189
+            ]
+          }
+        },
+        "eth_getLogs_erc20": {
+          "rps": 237,
+          "p50Us": 32487,
+          "p95Us": 52181,
+          "count": 534,
+          "rpsSpread": {
+            "median": 237,
+            "min": 235,
+            "max": 264,
+            "samples": [
+              264,
+              237,
+              235
+            ]
+          }
+        }
+      },
+      "rounds": 3
+    },
+    {
+      "client": "nethermind (docker)",
+      "key": "nethermind",
+      "storage": "on-disk",
+      "dataLocation": "bind",
+      "clientVersion": "Nethermind/v2.3.0+8b187c8c-fit/linux-arm64/dotnet11.0.0",
+      "image": "nethermind/nethermind:latest",
+      "imageId": "sha256:659265e18d98c0d0acd3876d54d2c5177f5a57b0ab18c8ede66c19a8292bbd6f",
+      "firstReadyMs": 4229.748166,
+      "restart": null,
+      "finalDataBytes": null,
+      "consensus": {
+        "genesisHash": "0x0a96cf0b2c4843a53edf658e3daa3dd5654a6543f0735e3301ca6f915c10a667",
+        "validPayloads": 9,
+        "headHash": "0xa3bd653e2798db7c9ae827e08deb61dd15239a9dc326f3d9642b525f0ecd58b5",
+        "headStateRoot": "0x919606463fd687f1a671184ce9d4a12d4c236a13359d576de2d16a16bb15a33e"
+      },
+      "loadavg": [
+        {
+          "start": [
+            15.19970703125,
+            10.2080078125,
+            8.2724609375
+          ],
+          "end": [
+            14.9404296875,
+            10.40576171875,
+            8.376953125
+          ],
+          "gate": {
+            "limit": null,
+            "waitedSecs": 0,
+            "met": null
+          }
+        },
+        {
+          "start": [
+            14.9404296875,
+            10.40576171875,
+            8.376953125
+          ],
+          "end": [
+            14.23291015625,
+            10.4677734375,
+            8.43408203125
+          ],
+          "gate": {
+            "limit": null,
+            "waitedSecs": 0,
+            "met": null
+          }
+        },
+        {
+          "start": [
+            14.23291015625,
+            10.4677734375,
+            8.43408203125
+          ],
+          "end": [
+            14.0703125,
+            10.6220703125,
+            8.5244140625
+          ],
+          "gate": {
+            "limit": null,
+            "waitedSecs": 0,
+            "met": null
+          }
+        }
+      ],
+      "blocks": [
+        {
+          "name": "warmup",
+          "category": "warmup",
+          "storage": "on-disk",
+          "phase": "pre-restart",
+          "txCount": 1,
+          "gasUsed": 21000,
+          "newPayloadMs": 8.827958,
+          "fcuMs": 1.806958,
+          "totalMs": 10.634916,
+          "newPayloadMgasS": 2.3788060613790867,
+          "endToEndMgasS": 1.9746277262556655,
+          "telemetry": null,
+          "rounds": 3,
+          "newPayloadMsSpread": {
+            "median": 8.827958,
+            "min": 7.77225,
+            "max": 9.350375,
+            "samples": [
+              9.350375,
+              7.77225,
+              8.827958
+            ]
+          },
+          "fcuMsSpread": {
+            "median": 1.806958,
+            "min": 1.536583,
+            "max": 2.076166,
+            "samples": [
+              2.076166,
+              1.536583,
+              1.806958
+            ]
+          },
+          "totalMsSpread": {
+            "median": 10.634916,
+            "min": 9.308833,
+            "max": 11.426541,
+            "samples": [
+              11.426541,
+              9.308833,
+              10.634916
+            ]
+          }
+        },
+        {
+          "name": "compute_keccak_alu",
+          "category": "evm_compute",
+          "storage": "on-disk",
+          "phase": "pre-restart",
+          "txCount": 10,
+          "gasUsed": 25592000,
+          "newPayloadMs": 148.180083,
+          "fcuMs": 1.257166,
+          "totalMs": 149.437249,
+          "newPayloadMgasS": 172.7087708541775,
+          "endToEndMgasS": 171.25582926115027,
+          "telemetry": null,
+          "rounds": 3,
+          "newPayloadMsSpread": {
+            "median": 148.180083,
+            "min": 122.942708,
+            "max": 161.299208,
+            "samples": [
+              122.942708,
+              148.180083,
+              161.299208
+            ]
+          },
+          "fcuMsSpread": {
+            "median": 1.257166,
+            "min": 1.231,
+            "max": 1.388666,
+            "samples": [
+              1.388666,
+              1.257166,
+              1.231
+            ]
+          },
+          "totalMsSpread": {
+            "median": 149.437249,
+            "min": 124.331374,
+            "max": 162.530208,
+            "samples": [
+              124.331374,
+              149.437249,
+              162.530208
+            ]
+          }
+        },
+        {
+          "name": "erc20_500tx",
+          "category": "defi_erc20",
+          "storage": "on-disk",
+          "phase": "pre-restart",
+          "txCount": 500,
+          "gasUsed": 16739968,
+          "newPayloadMs": 50.328708,
+          "fcuMs": 1.42625,
+          "totalMs": 52.071125,
+          "newPayloadMgasS": 332.6127108210288,
+          "endToEndMgasS": 321.4827411545266,
+          "telemetry": null,
+          "rounds": 3,
+          "newPayloadMsSpread": {
+            "median": 50.328708,
+            "min": 39.669084,
+            "max": 56.505875,
+            "samples": [
+              50.328708,
+              39.669084,
+              56.505875
+            ]
+          },
+          "fcuMsSpread": {
+            "median": 1.42625,
+            "min": 1.161,
+            "max": 1.742417,
+            "samples": [
+              1.742417,
+              1.161,
+              1.42625
+            ]
+          },
+          "totalMsSpread": {
+            "median": 52.071125,
+            "min": 40.830084,
+            "max": 57.932125000000006,
+            "samples": [
+              52.071125,
+              40.830084,
+              57.932125000000006
+            ]
+          }
+        },
+        {
+          "name": "storage_cold_1200slots",
+          "category": "state_mpt",
+          "storage": "on-disk",
+          "phase": "pre-restart",
+          "txCount": 12,
+          "gasUsed": 26852844,
+          "newPayloadMs": 19.062,
+          "fcuMs": 1.534583,
+          "totalMs": 20.333583,
+          "newPayloadMgasS": 1408.7107333962858,
+          "endToEndMgasS": 1320.6154567052938,
+          "telemetry": null,
+          "rounds": 3,
+          "newPayloadMsSpread": {
+            "median": 19.062,
+            "min": 14.049083,
+            "max": 21.533041,
+            "samples": [
+              14.049083,
+              19.062,
+              21.533041
+            ]
+          },
+          "fcuMsSpread": {
+            "median": 1.534583,
+            "min": 1.271583,
+            "max": 2.123459,
+            "samples": [
+              2.123459,
+              1.271583,
+              1.534583
+            ]
+          },
+          "totalMsSpread": {
+            "median": 20.333583,
+            "min": 16.172542,
+            "max": 23.067624000000002,
+            "samples": [
+              16.172542,
+              20.333583,
+              23.067624000000002
+            ]
+          }
+        },
+        {
+          "name": "eth_transfers_1000tx",
+          "category": "sig_and_trie",
+          "storage": "on-disk",
+          "phase": "pre-restart",
+          "txCount": 1000,
+          "gasUsed": 21000000,
+          "newPayloadMs": 33.553334,
+          "fcuMs": 2.8695,
+          "totalMs": 35.928459,
+          "newPayloadMgasS": 625.8692504297784,
+          "endToEndMgasS": 584.4948707652617,
+          "telemetry": null,
+          "rounds": 3,
+          "newPayloadMsSpread": {
+            "median": 33.553334,
+            "min": 31.083625,
+            "max": 42.382417,
+            "samples": [
+              31.083625,
+              33.553334,
+              42.382417
+            ]
+          },
+          "fcuMsSpread": {
+            "median": 2.8695,
+            "min": 2.375125,
+            "max": 3.945583,
+            "samples": [
+              3.945583,
+              2.375125,
+              2.8695
+            ]
+          },
+          "totalMsSpread": {
+            "median": 35.928459,
+            "min": 35.029208000000004,
+            "max": 45.251917,
+            "samples": [
+              35.029208000000004,
+              35.928459,
+              45.251917
+            ]
+          }
+        },
+        {
+          "name": "precompile_ecrecover_4k",
+          "category": "precompile",
+          "storage": "on-disk",
+          "phase": "pre-restart",
+          "txCount": 10,
+          "gasUsed": 12996710,
+          "newPayloadMs": 48.975541,
+          "fcuMs": 1.986875,
+          "totalMs": 50.475749,
+          "newPayloadMgasS": 265.3714432679774,
+          "endToEndMgasS": 257.48424258152164,
+          "telemetry": null,
+          "rounds": 3,
+          "newPayloadMsSpread": {
+            "median": 48.975541,
+            "min": 33.249208,
+            "max": 69.323,
+            "samples": [
+              69.323,
+              33.249208,
+              48.975541
+            ]
+          },
+          "fcuMsSpread": {
+            "median": 1.986875,
+            "min": 1.500208,
+            "max": 2.205209,
+            "samples": [
+              1.986875,
+              2.205209,
+              1.500208
+            ]
+          },
+          "totalMsSpread": {
+            "median": 50.475749,
+            "min": 35.45441700000001,
+            "max": 71.30987499999999,
+            "samples": [
+              71.30987499999999,
+              35.45441700000001,
+              50.475749
+            ]
+          }
+        },
+        {
+          "name": "precompile_modexp256_5k",
+          "category": "precompile",
+          "storage": "on-disk",
+          "phase": "pre-restart",
+          "txCount": 10,
+          "gasUsed": 7990750,
+          "newPayloadMs": 30.430584,
+          "fcuMs": 1.182333,
+          "totalMs": 31.612917,
+          "newPayloadMgasS": 262.5894396242938,
+          "endToEndMgasS": 252.76851231412778,
+          "telemetry": null,
+          "rounds": 3,
+          "newPayloadMsSpread": {
+            "median": 30.430584,
+            "min": 27.0905,
+            "max": 41.464875,
+            "samples": [
+              30.430584,
+              27.0905,
+              41.464875
+            ]
+          },
+          "fcuMsSpread": {
+            "median": 1.182333,
+            "min": 0.97875,
+            "max": 1.421667,
+            "samples": [
+              1.182333,
+              0.97875,
+              1.421667
+            ]
+          },
+          "totalMsSpread": {
+            "median": 31.612917,
+            "min": 28.06925,
+            "max": 42.886542,
+            "samples": [
+              31.612917,
+              28.06925,
+              42.886542
+            ]
+          }
+        },
+        {
+          "name": "precompile_bn254mul_2k",
+          "category": "precompile",
+          "storage": "on-disk",
+          "phase": "pre-restart",
+          "txCount": 10,
+          "gasUsed": 12605900,
+          "newPayloadMs": 28.439041,
+          "fcuMs": 1.335375,
+          "totalMs": 29.774416,
+          "newPayloadMgasS": 443.26037576302235,
+          "endToEndMgasS": 423.38026042223635,
+          "telemetry": null,
+          "rounds": 3,
+          "newPayloadMsSpread": {
+            "median": 28.439041,
+            "min": 26.4815,
+            "max": 31.09,
+            "samples": [
+              28.439041,
+              26.4815,
+              31.09
+            ]
+          },
+          "fcuMsSpread": {
+            "median": 1.335375,
+            "min": 0.912625,
+            "max": 1.562166,
+            "samples": [
+              1.335375,
+              0.912625,
+              1.562166
+            ]
+          },
+          "totalMsSpread": {
+            "median": 29.774416,
+            "min": 27.394125,
+            "max": 32.652166,
+            "samples": [
+              29.774416,
+              27.394125,
+              32.652166
+            ]
+          }
+        },
+        {
+          "name": "erc20_500tx_warm",
+          "category": "defi_erc20",
+          "storage": "on-disk",
+          "phase": "pre-restart",
+          "txCount": 500,
+          "gasUsed": 16739980,
+          "newPayloadMs": 39.24825,
+          "fcuMs": 1.607375,
+          "totalMs": 41.608374999999995,
+          "newPayloadMgasS": 426.51532233921256,
+          "endToEndMgasS": 402.322368994223,
+          "telemetry": null,
+          "rounds": 3,
+          "newPayloadMsSpread": {
+            "median": 39.24825,
+            "min": 38.459459,
+            "max": 45.501958,
+            "samples": [
+              39.24825,
+              38.459459,
+              45.501958
+            ]
+          },
+          "fcuMsSpread": {
+            "median": 1.607375,
+            "min": 1.011083,
+            "max": 2.360125,
+            "samples": [
+              2.360125,
+              1.011083,
+              1.607375
+            ]
+          },
+          "totalMsSpread": {
+            "median": 41.608374999999995,
+            "min": 39.470542,
+            "max": 47.109333,
+            "samples": [
+              41.608374999999995,
+              39.470542,
+              47.109333
+            ]
+          }
+        }
+      ],
+      "rpc": {
+        "eth_chainId": {
+          "rps": 19506,
+          "p50Us": 380,
+          "p95Us": 680,
+          "count": 39017,
+          "rpsSpread": {
+            "median": 19506,
+            "min": 18200,
+            "max": 21852,
+            "samples": [
+              19506,
+              21852,
+              18200
+            ]
+          }
+        },
+        "eth_getBalance": {
+          "rps": 19914,
+          "p50Us": 385,
+          "p95Us": 651,
+          "count": 39827,
+          "rpsSpread": {
+            "median": 19914,
+            "min": 17019,
+            "max": 20251,
+            "samples": [
+              19914,
+              20251,
+              17019
+            ]
+          }
+        },
+        "eth_call_erc20_balanceOf": {
+          "rps": 17857,
+          "p50Us": 411,
+          "p95Us": 788,
+          "count": 35715,
+          "rpsSpread": {
+            "median": 17857,
+            "min": 13363,
+            "max": 18561,
+            "samples": [
+              17857,
+              18561,
+              13363
+            ]
+          }
+        },
+        "eth_getBlockByNumber": {
+          "rps": 19159,
+          "p50Us": 377,
+          "p95Us": 699,
+          "count": 40345,
+          "rpsSpread": {
+            "median": 19159,
+            "min": 18374,
+            "max": 20178,
+            "samples": [
+              20178,
+              18374,
+              19159
+            ]
+          }
+        },
+        "eth_getLogs_erc20": {
+          "rps": 1487,
+          "p50Us": 5140,
+          "p95Us": 8973,
+          "count": 3542,
+          "rpsSpread": {
+            "median": 1487,
+            "min": 1318,
+            "max": 1765,
+            "samples": [
+              1765,
+              1318,
+              1487
+            ]
+          }
+        }
+      },
+      "rounds": 3
+    }
+  ]
+}

@@ -1,0 +1,16 @@
+{
+  "wasm": "zig-out/npm/browser/zevm-light.wasm",
+  "wasm_bytes": 1083803,
+  "light_only": true,
+  "node": "v26.10.0",
+  "rounds": 5,
+  "precompile_vectors": 0,
+  "results": {
+    "light eth_getBalance (account proof verify) (ms/op)": 0.05749833500000023,
+    "light eth_call init code (proofs + EVM) (ms/op)": 0.10148833500000023,
+    "light eth_estimateGas transfer (ms/op)": 0.10200958000000128,
+    "light eth_sendRawTransaction (decode, sender recovery, relay) (ms/op)": 0.19145583500000043,
+    "light client smoke incl. BLS sync-committee verify (ms)": 4255.895083000001,
+    "WebAssembly.compile (ms)": 1.4210410000000024
+  }
+}

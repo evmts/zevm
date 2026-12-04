@@ -1,0 +1,14 @@
+
+=== Benchmark Suite: evm-exec (ReleaseFast, zig 0.15.2) ===
+Benchmark                                             p50         mean          p95        ops/s      iters
+------------------------------------------------------------------------------------------------------------
+evm_exec/fib_1000/guillotine_mini                37.63 us     40.20 us     61.06 us     26.58K/s        800  (1463.10 Mgas/s)
+evm_exec/fib_1000/guillotine                     15.31 us     15.36 us     15.59 us     65.31K/s       2800  (3595.21 Mgas/s)
+evm_exec/keccak_loop_128/guillotine_mini         58.68 us     59.87 us     75.05 us     17.04K/s       1200  (192.57 Mgas/s)
+evm_exec/keccak_loop_128/guillotine              33.61 us     33.68 us     34.87 us     29.75K/s       1600  (336.15 Mgas/s)
+evm_exec/sload_sstore_64/guillotine_mini         52.75 us     50.88 us     55.50 us     18.96K/s       1600  (1045.16 Mgas/s)
+evm_exec/sload_sstore_64/guillotine              15.51 us     15.53 us     15.72 us     64.47K/s       2800  (3554.05 Mgas/s)
+evm_exec/erc20_transfer/guillotine_mini          6.747 ms     6.761 ms     6.845 ms      148.2/s         25  (2037.92 Mgas/s)
+evm_exec/erc20_transfer/guillotine               6.231 ms     6.234 ms     6.268 ms      160.5/s         25  (2206.70 Mgas/s)
+evm_exec/snailtracer/guillotine_mini            35.573 ms    35.702 ms    36.062 ms       28.1/s         25  (6632.71 Mgas/s)
+evm_exec/snailtracer/guillotine                 60.237 ms    60.191 ms    60.549 ms       16.6/s         25  (3917.00 Mgas/s)

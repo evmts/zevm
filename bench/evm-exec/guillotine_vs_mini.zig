@@ -173,6 +173,7 @@ fn deployFixture(
 fn runWorkloadComparison(
     runner: *harness.Runner,
     allocator: std.mem.Allocator,
+    name_allocator: std.mem.Allocator,
     label: []const u8,
     sm_mini: *state_manager.StateManager,
     adapter_mini: *zevm.host_adapter.HostAdapter,
@@ -239,8 +240,7 @@ fn runWorkloadComparison(
         acc: u64 = 0,
     };
     var mini_ctx = MiniCtx{ .allocator = allocator, .req = req_mini };
-    const mini_name = try std.fmt.allocPrint(allocator, "evm_exec/{s}/guillotine_mini", .{label});
-    defer allocator.free(mini_name);
+    const mini_name = try std.fmt.allocPrint(name_allocator, "evm_exec/{s}/guillotine_mini", .{label});
     try runner.run(mini_name, &mini_ctx, struct {
         fn f(c: *MiniCtx) !void {
             var r = try zevm.evm_backend.Backend.execute(.guillotine_mini, c.allocator, c.req);
@@ -257,8 +257,7 @@ fn runWorkloadComparison(
         acc: u64 = 0,
     };
     var g_ctx = GuillotineCtx{ .allocator = allocator, .reusable = reusable_g, .req = req_g };
-    const g_name = try std.fmt.allocPrint(allocator, "evm_exec/{s}/guillotine", .{label});
-    defer allocator.free(g_name);
+    const g_name = try std.fmt.allocPrint(name_allocator, "evm_exec/{s}/guillotine", .{label});
     try runner.run(g_name, &g_ctx, struct {
         fn f(c: *GuillotineCtx) !void {
             var r = try c.reusable.execute(c.allocator, c.req);
@@ -275,6 +274,9 @@ pub fn main() !void {
     const allocator = gpa.allocator();
 
     const cfg = try harness.parseArgs(allocator, "evm-exec");
+    var name_arena = std.heap.ArenaAllocator.init(allocator);
+    defer name_arena.deinit();
+    const name_allocator = name_arena.allocator();
     var runner = harness.Runner.init(allocator, cfg);
     defer runner.deinit();
 
@@ -302,6 +304,7 @@ pub fn main() !void {
         try runWorkloadComparison(
             &runner,
             allocator,
+            name_allocator,
             "fib_1000",
             &sm_mini,
             &adapter_mini,
@@ -336,6 +339,7 @@ pub fn main() !void {
         try runWorkloadComparison(
             &runner,
             allocator,
+            name_allocator,
             "keccak_loop_128",
             &sm_mini,
             &adapter_mini,
@@ -372,6 +376,7 @@ pub fn main() !void {
         try runWorkloadComparison(
             &runner,
             allocator,
+            name_allocator,
             "sload_sstore_64",
             &sm_mini,
             &adapter_mini,
@@ -410,6 +415,7 @@ pub fn main() !void {
         try runWorkloadComparison(
             &runner,
             allocator,
+            name_allocator,
             "erc20_transfer",
             &sm_mini,
             &adapter_mini,
@@ -448,6 +454,7 @@ pub fn main() !void {
         try runWorkloadComparison(
             &runner,
             allocator,
+            name_allocator,
             "snailtracer",
             &sm_mini,
             &adapter_mini,
