@@ -1112,6 +1112,14 @@ pub const NodeRuntime = struct {
         };
     }
 
+    /// Forces the next `--datadir` sync to perform a full account scan rather
+    /// than relying on incremental Engine FCU diff tracking.
+    pub fn invalidateDiskAccountTracking(self: *NodeRuntime) void {
+        if (comptime @import("builtin").target.cpu.arch == .wasm32) return;
+        const store = self.disk orelse return;
+        store.tracker.invalidateAccounts();
+    }
+
     fn initInMemory(allocator: std.mem.Allocator, config: NodeConfig) !NodeRuntime {
         const services = config.platform orelse platform_mod.native.defaultServices();
         // The light-only build serves light mode alone: comptime-null trusted
@@ -1655,6 +1663,7 @@ pub const NodeRuntime = struct {
             log.err(.mining, "interval_mining_tick_failed block_time_seconds={} error={s}", .{ block_time, @errorName(err) });
             return;
         };
+        self.invalidateDiskAccountTracking();
         // persistToDisk logs its own failure; the in-memory node keeps mining.
         self.persistToDisk() catch return;
     }
@@ -3050,6 +3059,7 @@ pub const NodeRuntime = struct {
                 else => return err,
             };
             self.historical_prestate_dirty = true;
+            self.invalidateDiskAccountTracking();
             self.clearEngineImportState();
             if (old) |before| {
                 if (before != balance) self.emitExEx(.{ .state_change = .{ .address = address.bytes, .field = .balance, .old_u256 = before, .new_u256 = balance } });
@@ -3069,6 +3079,7 @@ pub const NodeRuntime = struct {
                 else => return err,
             };
             self.historical_prestate_dirty = true;
+            self.invalidateDiskAccountTracking();
             self.clearEngineImportState();
             if (old) |before| {
                 if (before != nonce) self.emitExEx(.{ .state_change = .{ .address = address.bytes, .field = .nonce, .old_u256 = before, .new_u256 = nonce } });
@@ -3082,6 +3093,7 @@ pub const NodeRuntime = struct {
         defer if (old) |before| self.allocator.free(before);
         try self.state.setCode(address, code);
         self.historical_prestate_dirty = true;
+        self.invalidateDiskAccountTracking();
         self.clearEngineImportState();
         if (old) |before| {
             const current = try self.getCode(address);
@@ -3093,6 +3105,7 @@ pub const NodeRuntime = struct {
         const old = if (self.event_hub != null) try self.getStorage(address, slot) else null;
         try self.state.setStorage(address, slot, value);
         self.historical_prestate_dirty = true;
+        self.invalidateDiskAccountTracking();
         self.clearEngineImportState();
         if (old) |before| {
             if (before != value) self.emitExEx(.{ .state_change = .{ .address = address.bytes, .field = .storage, .old_u256 = before, .new_u256 = value, .storage_slot = slot } });
@@ -4315,6 +4328,7 @@ pub const NodeRuntime = struct {
                 self.state = materialized.state;
                 self.storage_trie_cache.invalidateAll();
                 self.state.journaled_state.storage_cache.observer = self.storage_trie_cache.observer();
+                self.invalidateDiskAccountTracking();
                 self.receipt_index = materialized.receipt_index;
                 self.log_index = materialized.log_index;
                 materialized_assigned = true;
@@ -4377,6 +4391,7 @@ pub const NodeRuntime = struct {
             return;
         }
         try self.materializeCanonicalExtension(previous_head_number, head_block.header.number);
+        self.invalidateDiskAccountTracking();
         self.engine_fcu_replayed_blocks += head_block.header.number - previous_head_number;
         self.engine_pending.trimTo(self.allocator, head_block.hash);
         // Re-execution brought `state` level with the engine import state, so
@@ -4410,6 +4425,21 @@ pub const NodeRuntime = struct {
 
         self.state.commit();
         committed = true;
+        if (comptime @import("builtin").target.cpu.arch != .wasm32) {
+            if (self.disk) |store| {
+                if (store.tracker.accounts_clean) {
+                    for (blocks) |*block| {
+                        const diff = &block.captured.diff.?;
+                        for (diff.accounts.items) |w| store.tracker.recordDirtyAccount(w.address);
+                        for (diff.code.items) |w| store.tracker.recordDirtyAccount(w.address);
+                        for (diff.storage_maps.items) |w| store.tracker.recordDirtyAccount(w.address);
+                        for (diff.slots.items) |w| store.tracker.recordDirtyAccount(w.address);
+                        for (diff.reset_slots.items) |w| store.tracker.recordDirtyAccount(w.address);
+                        for (diff.cleared.items) |addr| store.tracker.recordDirtyAccount(addr);
+                    }
+                }
+            }
+        }
         self.engine_pending.dropPrefix(self.allocator, count);
         self.engine_fcu_fast_path_blocks += count;
     }
@@ -4539,6 +4569,7 @@ pub const NodeRuntime = struct {
         self.state = new_state;
         self.storage_trie_cache.invalidateAll();
         self.state.journaled_state.storage_cache.observer = self.storage_trie_cache.observer();
+        self.invalidateDiskAccountTracking();
         self.fork_backend = new_backend;
         self.fork_config = new_fork_config;
         self.fork_proof_unavailable = false;

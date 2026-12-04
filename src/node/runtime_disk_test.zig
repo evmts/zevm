@@ -294,3 +294,111 @@ test "datadir marks the store failed when a sync stops with writes staged" {
     defer rt.deinit();
     try std.testing.expectEqual(committed, try rt.getBalance(target));
 }
+
+test "datadir Engine API skips disk sync on newPayload and persists via diff-driven FCU fast path across restart" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try datadirPath(allocator, &tmp);
+    defer allocator.free(path);
+
+    const before = blk: {
+        var rt = try runtime.NodeRuntime.init(allocator, .{ .datadir = path });
+        defer rt.deinit();
+        const rpc = Rpc.init(&rt);
+        const store = rt.disk.?;
+
+        // Build a block via Engine API (deploying a contract with storage write + ETH transfer).
+        const head0 = (try rt.blockchain.getBlockByNumber(0)).?;
+        const head0_hex = try std.fmt.allocPrint(allocator, "0x{s}", .{std.fmt.bytesToHex(head0.hash, .lower)});
+        defer allocator.free(head0_hex);
+
+        // Disable automine so tx enters pool for engine_forkchoiceUpdated payload build.
+        try rpc.ok(allocator, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"evm_setAutomine\",\"params\":[false]}");
+        try rpc.ok(allocator, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"eth_sendTransaction\",\"params\":[{\"from\":\"" ++
+            sender ++ "\",\"data\":\"" ++ init_code ++ "\",\"gas\":\"0x30000\"}]}");
+
+        // Trigger payload build via FCU with payloadAttributes.
+        const fcu_build = try std.fmt.allocPrint(
+            allocator,
+            "{{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"engine_forkchoiceUpdatedV3\",\"params\":[{{\"headBlockHash\":\"{s}\",\"safeBlockHash\":\"{s}\",\"finalizedBlockHash\":\"{s}\"}},{{\"timestamp\":\"0x{x}\",\"prevRandao\":\"0x" ++ "00" ** 32 ++ "\",\"suggestedFeeRecipient\":\"" ++ recipient ++ "\",\"withdrawals\":[],\"parentBeaconBlockRoot\":\"0x" ++ "00" ** 32 ++ "\"}}]}}",
+            .{ head0_hex, head0_hex, head0_hex, head0.header.timestamp + 12 },
+        );
+        defer allocator.free(fcu_build);
+        const fcu_build_resp = try rpc.call(allocator, fcu_build);
+        defer allocator.free(fcu_build_resp);
+
+        const parsed_build = try std.json.parseFromSlice(std.json.Value, allocator, fcu_build_resp, .{});
+        defer parsed_build.deinit();
+        const payload_id = parsed_build.value.object.get("result").?.object.get("payloadId").?.string;
+
+        // engine_getPayloadV3 must not write to disk.
+        const seq_before_get = store.meta.?.seq;
+        const get_req = try std.fmt.allocPrint(
+            allocator,
+            "{{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"engine_getPayloadV3\",\"params\":[\"{s}\"]}}",
+            .{payload_id},
+        );
+        defer allocator.free(get_req);
+        const get_resp = try rpc.call(allocator, get_req);
+        defer allocator.free(get_resp);
+        try std.testing.expectEqual(seq_before_get, store.meta.?.seq);
+
+        const parsed_get = try std.json.parseFromSlice(std.json.Value, allocator, get_resp, .{});
+        defer parsed_get.deinit();
+        const payload_val = parsed_get.value.object.get("result").?.object.get("executionPayload").?;
+        const block_hash = payload_val.object.get("blockHash").?.string;
+
+        var payload_json = std.Io.Writer.Allocating.init(allocator);
+        defer payload_json.deinit();
+        try std.json.Stringify.value(payload_val, .{}, &payload_json.writer);
+
+        // engine_newPayloadV3 must NOT scan or commit disk (non-canonical staging).
+        const epoch_before_np = store.tracker.epoch;
+        const np_req = try std.fmt.allocPrint(
+            allocator,
+            "{{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"engine_newPayloadV3\",\"params\":[{s},[],\"0x" ++ "00" ** 32 ++ "\"]}}",
+            .{payload_json.written()},
+        );
+        defer allocator.free(np_req);
+        const np_resp = try rpc.call(allocator, np_req);
+        defer allocator.free(np_resp);
+        try std.testing.expect(std.mem.indexOf(u8, np_resp, "\"VALID\"") != null);
+        try std.testing.expectEqual(seq_before_get, store.meta.?.seq);
+        try std.testing.expectEqual(epoch_before_np, store.tracker.epoch);
+
+        // engine_forkchoiceUpdatedV3 promotes the block via diff-driven fast path
+        // WITHOUT bumping tracker.epoch (no full 20k-account scan!).
+        const fcu_commit = try std.fmt.allocPrint(
+            allocator,
+            "{{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"engine_forkchoiceUpdatedV3\",\"params\":[{{\"headBlockHash\":\"{s}\",\"safeBlockHash\":\"{s}\",\"finalizedBlockHash\":\"{s}\"}},null]}}",
+            .{ block_hash, block_hash, block_hash },
+        );
+        defer allocator.free(fcu_commit);
+        const fcu_commit_resp = try rpc.call(allocator, fcu_commit);
+        defer allocator.free(fcu_commit_resp);
+        try std.testing.expect(std.mem.indexOf(u8, fcu_commit_resp, "\"VALID\"") != null);
+        try std.testing.expectEqual(@as(u64, 1), rt.engine_fcu_fast_path_blocks);
+        try std.testing.expectEqual(epoch_before_np, store.tracker.epoch);
+        try std.testing.expect(store.meta.?.seq > seq_before_get);
+        try std.testing.expectEqual(@as(u64, 1), store.committed_head);
+
+        // Verify persisted storage and balance directly in the KV store before detach.
+        try std.testing.expectEqual(@as(u256, 42), try store.state.committedStorage(.{ .address = addressOf(contract), .slot = 0 }));
+        const root_before = try runtime_disk.currentStateRoot(&rt);
+        // Simulate sudden crash (drop store without final detach full scan).
+        store.tracker.uninstall(&rt.state.journaled_state.storage_cache);
+        store.deinit();
+        allocator.destroy(store);
+        rt.disk = null;
+        break :blk root_before;
+    };
+
+    // Reopen from disk after simulated crash and verify exact state root, contract code, and storage!
+    var reopened = try runtime.NodeRuntime.init(allocator, .{ .datadir = path });
+    defer reopened.deinit();
+    try std.testing.expectEqual(@as(u64, 1), reopened.head_block_number);
+    try std.testing.expectEqualSlices(u8, &before, &(try runtime_disk.currentStateRoot(&reopened)));
+    try std.testing.expectEqual(@as(u256, 42), try reopened.getStorage(addressOf(contract), 0));
+    try std.testing.expect((try reopened.getCode(addressOf(contract))).len > 0);
+}

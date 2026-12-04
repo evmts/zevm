@@ -39,6 +39,11 @@ pub const DirtyTracker = struct {
     /// True when storage tracking was lost: the next sync diffs all storage.
     all_storage: bool = true,
     accounts: std.AutoHashMapUnmanaged(primitives.Address, Fingerprint) = .empty,
+    /// Accounts modified by a diff-tracked Engine FCU fast path since the last sync.
+    dirty_accounts: std.AutoHashMapUnmanaged(primitives.Address, void) = .empty,
+    /// True when `dirty_accounts` is an exact superset of account mutations since
+    /// the last sync; cleared whenever any untracked mutation occurs.
+    accounts_clean: bool = false,
     epoch: u64 = 0,
 
     pub fn init(allocator: std.mem.Allocator) DirtyTracker {
@@ -49,6 +54,29 @@ pub const DirtyTracker = struct {
         self.slots.deinit(self.allocator);
         self.addresses.deinit(self.allocator);
         self.accounts.deinit(self.allocator);
+        self.dirty_accounts.deinit(self.allocator);
+    }
+
+    /// Marks `address` as modified for incremental account sync. Out-of-memory
+    /// degrades safely to a full account scan.
+    pub fn recordDirtyAccount(self: *DirtyTracker, address: primitives.Address) void {
+        if (!self.accounts_clean) return;
+        self.dirty_accounts.put(self.allocator, address, {}) catch {
+            self.accounts_clean = false;
+            self.dirty_accounts.clearRetainingCapacity();
+        };
+    }
+
+    /// Forces the next sync to perform a full account scan.
+    pub fn invalidateAccounts(self: *DirtyTracker) void {
+        self.accounts_clean = false;
+        self.dirty_accounts.clearRetainingCapacity();
+    }
+
+    /// Marks account tracking clean after a sync staged every account change.
+    pub fn resetAccounts(self: *DirtyTracker) void {
+        self.dirty_accounts.clearRetainingCapacity();
+        self.accounts_clean = true;
     }
 
     pub fn installed(self: *const DirtyTracker, cache: *const state_manager.StorageCache) bool {

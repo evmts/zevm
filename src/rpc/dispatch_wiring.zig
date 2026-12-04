@@ -180,7 +180,10 @@ fn dispatchMethod(
     // The light-only reactor has no datadir and never enables execution-apis timestamps.
     if (comptime runtime_mod.NodeRuntime.light_only_build) return result;
     errdefer deinitJsonValue(allocator, &result);
-    if (rt.disk != null and !isReadOnlyMethod(method_name)) try rt.persistToDisk();
+    if (rt.disk != null and mutatesCanonicalDiskState(method_name)) {
+        if (!isEngineForkchoiceMethod(method_name)) rt.invalidateDiskAccountTracking();
+        try rt.persistToDisk();
+    }
     if (rt.execution_api_timestamps and methodIs(method_name, &.{
         "eth_getBlockByHash",                    "eth_getBlockByNumber",                    "eth_getBlockReceipts",     "eth_getLogs",
         "eth_getTransactionByBlockHashAndIndex", "eth_getTransactionByBlockNumberAndIndex", "eth_getTransactionByHash", "eth_getTransactionReceipt",
@@ -312,6 +315,26 @@ pub const read_only_methods = std.StaticStringMap(void).initComptime(.{
 
 fn isReadOnlyMethod(method_name: []const u8) bool {
     return read_only_methods.has(method_name);
+}
+
+/// True when `method_name` may alter the canonical chain or world state held in
+/// `--datadir`. `engine_newPayload*` executes into the non-canonical staging
+/// state and `engine_getPayload*` only reads built payloads, so neither changes
+/// what `DiskStore` persists until `engine_forkchoiceUpdated*` promotes a head.
+fn mutatesCanonicalDiskState(method_name: []const u8) bool {
+    if (isReadOnlyMethod(method_name)) return false;
+    if (isEngineNewPayloadMethod(method_name)) return false;
+    if (isEngineGetPayloadMethod(method_name)) return false;
+    return true;
+}
+
+fn isEngineForkchoiceMethod(method_name: []const u8) bool {
+    return methodIs(method_name, &.{
+        "engine_forkchoiceUpdatedV1",
+        "engine_forkchoiceUpdatedV2",
+        "engine_forkchoiceUpdatedV3",
+        "engine_forkchoiceUpdatedV4",
+    });
 }
 
 // The execution-apis wire profile extends transactions and logs with their block

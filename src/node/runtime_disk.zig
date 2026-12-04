@@ -52,6 +52,7 @@ pub fn attach(rt: *runtime_mod.NodeRuntime, path: []const u8, options: database.
 pub fn detach(rt: *runtime_mod.NodeRuntime) void {
     if (comptime builtin.target.cpu.arch == .wasm32) return;
     const store = rt.disk orelse return;
+    store.tracker.invalidateAccounts();
     sync(rt, store) catch |err| {
         log.err(.startup, "datadir_final_sync_failed error={s}", .{@errorName(err)});
     };
@@ -137,16 +138,52 @@ fn syncState(rt: *runtime_mod.NodeRuntime, store: *database.DiskStore) !void {
     // A swapped state or a replaced observer loses slot tracking: `install`
     // then schedules one full storage diff.
     tracker.install(&journal.storage_cache);
-    tracker.epoch += 1;
-    var acct_it = journal.account_cache.cache.keyIterator();
-    while (acct_it.next()) |address| try syncAccount(rt, store, address.*);
-    var code_it = journal.contract_cache.cache.keyIterator();
-    while (code_it.next()) |address| try syncAccount(rt, store, address.*);
-    var owner_it = journal.storage_cache.cache.keyIterator();
-    while (owner_it.next()) |address| try syncAccount(rt, store, address.*);
-    try dropDeadAccounts(rt.allocator, store);
+    if (tracker.accounts_clean and !tracker.all_storage) {
+        try syncDirtyAccounts(rt, store);
+    } else {
+        tracker.epoch += 1;
+        var acct_it = journal.account_cache.cache.keyIterator();
+        while (acct_it.next()) |address| try syncAccount(rt, store, address.*);
+        var code_it = journal.contract_cache.cache.keyIterator();
+        while (code_it.next()) |address| try syncAccount(rt, store, address.*);
+        var owner_it = journal.storage_cache.cache.keyIterator();
+        while (owner_it.next()) |address| try syncAccount(rt, store, address.*);
+        try dropDeadAccounts(rt.allocator, store);
+    }
+    tracker.resetAccounts();
     try syncStorage(rt, store);
     tracker.resetStorage();
+}
+
+/// Incremental account sync used when only diff-tracked Engine FCU mutations
+/// touched `rt.state` since the previous sync (O(diff) instead of O(all accounts)).
+fn syncDirtyAccounts(rt: *runtime_mod.NodeRuntime, store: *database.DiskStore) !void {
+    const journal = &rt.state.journaled_state;
+    const tracker = &store.tracker;
+    var it = tracker.dirty_accounts.keyIterator();
+    while (it.next()) |addr_ptr| {
+        const address = addr_ptr.*;
+        const present = journal.account_cache.cache.contains(address) or
+            journal.contract_cache.cache.contains(address) or
+            journal.storage_cache.cache.contains(address);
+        if (!present) {
+            if (tracker.accounts.remove(address)) {
+                try store.state.deleteAccount(address);
+            }
+            continue;
+        }
+        const record = liveRecord(&rt.state, address);
+        const hash = database.dirty_tracker.fingerprint(record);
+        if (tracker.accounts.getPtr(address)) |seen| {
+            if (seen.hash == hash) continue;
+        }
+        try tracker.accounts.ensureUnusedCapacity(tracker.allocator, 1);
+        if (!try store.state.hasCode(record.code_hash)) {
+            if (journal.contract_cache.get(address)) |code| _ = try store.state.putCode(code);
+        }
+        try store.state.putAccount(address, record);
+        tracker.accounts.putAssumeCapacity(address, .{ .hash = hash, .epoch = tracker.epoch });
+    }
 }
 
 /// Stages `address` when its record differs from the one last persisted. The
@@ -330,6 +367,7 @@ fn hydrateState(rt: *runtime_mod.NodeRuntime, store: *database.DiskStore) !void 
     rt.state.commit();
     tracker.install(&js.storage_cache);
     tracker.resetStorage();
+    tracker.resetAccounts();
 }
 
 fn hydrateCode(rt: *runtime_mod.NodeRuntime, store: *database.DiskStore) !void {
