@@ -6,6 +6,7 @@ const suite = benchSuite({
   srcs: [
     "src/beacon_api.zig",
     "src/blob_kzg.zig",
+    "src/browser_kzg_setup.zig",
     "src/checkpoint.zig",
     "src/consensus_verifier.zig",
     "src/log.zig",

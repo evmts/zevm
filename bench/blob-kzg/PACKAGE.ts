@@ -6,6 +6,7 @@ const suite = benchSuite({
   srcs: [
     "src/blob_fee.zig",
     "src/blob_kzg.zig",
+    "src/browser_kzg_setup.zig",
     "src/hardfork_schedule.zig",
     "src/native_precompiles.zig",
     "src/secp256k1_c.zig",
