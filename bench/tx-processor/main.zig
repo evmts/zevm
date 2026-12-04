@@ -3,6 +3,7 @@ const primitives = @import("primitives");
 const state_manager = @import("state-manager");
 const guillotine_mini = @import("guillotine_mini");
 const zevm = @import("zevm");
+const crypto = @import("crypto");
 const harness = @import("harness");
 
 fn makeAddress(seed: u64) primitives.Address {
@@ -36,6 +37,18 @@ const STORAGE_LOG_BYTECODE = [_]u8{
     0x80, 0x60, 0x03, 0x02, 0x60, 0x01, 0x55, 0x60, 0x00, 0x52,
     0x60, 0xaa, 0x60, 0x20, 0x60, 0x00, 0xa1, 0x60, 0x20, 0x60,
     0x00, 0xf3,
+};
+
+// Copies the 128-byte ECRECOVER input from calldata, then 400 times:
+// STATICCALL(GAS, 0x01, 0, 128, 128, 32) and increment the hash word at mem[0].
+const ECRECOVER_LOOP_BYTECODE = [_]u8{
+    0x36, 0x60, 0x00, 0x60, 0x00, 0x37, // CALLDATACOPY(0, 0, CALLDATASIZE)
+    0x61, 0x01, 0x90, // PUSH2 400
+    0x5b, 0x80, 0x15, 0x60, 0x2c, 0x57, // 9: JUMPDEST DUP1 ISZERO PUSH1 end JUMPI
+    0x60, 0x20, 0x60, 0x80, 0x60, 0x80, 0x60, 0x00, 0x60, 0x01, 0x5a, 0xfa, 0x50, // STATICCALL, POP
+    0x60, 0x00, 0x51, 0x60, 0x01, 0x01, 0x60, 0x00, 0x52, // mem[0] += 1
+    0x60, 0x01, 0x90, 0x03, 0x60, 0x09, 0x56, // counter -= 1; JUMP 9
+    0x5b, 0x00, // 44: JUMPDEST STOP
 };
 
 // Compute loop contract: 128 iterations of keccak256 over 32 bytes in memory.
@@ -407,6 +420,97 @@ pub fn main() !void {
                 std.mem.doNotOptimizeAway(&receipt);
             }
         }.f, .{ .bytes_per_op = payload.len });
+    }
+
+    // 7. Contract making 400 nested STATICCALLs to ECRECOVER (0x01), each with a
+    // distinct hash, like the cross-client `precompile_ecrecover_4k` block.
+    {
+        var sm = try state_manager.StateManager.init(allocator, null);
+        defer sm.deinit();
+        try sm.setBalance(sender, 1_000_000_000_000_000_000_000);
+        const loop_addr = makeAddress(0xEC01);
+        try sm.setCode(loop_addr, &ECRECOVER_LOOP_BYTECODE);
+        // Same loop against IDENTITY (0x04): the per-call overhead baseline.
+        const identity_loop_addr = makeAddress(0x1D04);
+        var identity_loop_code = ECRECOVER_LOOP_BYTECODE;
+        identity_loop_code[24] = 0x04;
+        try sm.setCode(identity_loop_addr, &identity_loop_code);
+        var adapter = zevm.host_adapter.HostAdapter{ .state = &sm };
+
+        const msg_hash = [_]u8{0x33} ** 32;
+        const sig = try crypto.Crypto.unaudited_signHash(msg_hash, [_]u8{0x22} ** 32);
+        var input: [128]u8 = [_]u8{0} ** 128;
+        @memcpy(input[0..32], &msg_hash);
+        input[63] = sig.v;
+        std.mem.writeInt(u256, input[64..96], sig.r, .big);
+        std.mem.writeInt(u256, input[96..128], sig.s, .big);
+
+        const Ctx = struct {
+            allocator: std.mem.Allocator,
+            sm: *state_manager.StateManager,
+            adapter: *zevm.host_adapter.HostAdapter,
+            sender: primitives.Address,
+            to: primitives.Address,
+            block_ctx: guillotine_mini.BlockContext,
+            input: []const u8,
+            nonce: u64 = 0,
+
+            fn run(c: *@This()) !primitives.Receipt.Receipt {
+                const tx = primitives.Transaction.LegacyTransaction{
+                    .nonce = c.nonce,
+                    .gas_price = 2_000_000_000,
+                    .gas_limit = 3_000_000,
+                    .to = c.to,
+                    .value = 0,
+                    .data = c.input,
+                    .v = 27,
+                    .r = [_]u8{1} ** 32,
+                    .s = [_]u8{1} ** 32,
+                };
+                const receipt = try zevm.tx_processor.processTransaction(
+                    c.allocator,
+                    c.sm,
+                    c.adapter.hostInterface(),
+                    c.sender,
+                    tx,
+                    c.block_ctx,
+                );
+                c.nonce += 1;
+                return receipt;
+            }
+        };
+        var ctx = Ctx{
+            .allocator = allocator,
+            .sm = &sm,
+            .adapter = &adapter,
+            .sender = sender,
+            .to = loop_addr,
+            .block_ctx = block_ctx,
+            .input = &input,
+        };
+        // Probe: 400 calls at 3,000 gas each must all have run.
+        var probe = try ctx.run();
+        const probe_gas: u64 = @intCast(probe.cumulative_gas_used);
+        const probe_ok = if (probe.status) |status| status.success else false;
+        probe.deinit(allocator);
+        if (!probe_ok or probe_gas < 400 * 3000) return error.BenchmarkProbeFailed;
+
+        try runner.run("tx_processor/nested_staticcall_ecrecover_400", &ctx, struct {
+            fn f(c: *Ctx) !void {
+                var receipt = try c.run();
+                defer receipt.deinit(c.allocator);
+                std.mem.doNotOptimizeAway(&receipt);
+            }
+        }.f, .{ .gas_per_op = probe_gas });
+
+        ctx.to = identity_loop_addr;
+        try runner.run("tx_processor/nested_staticcall_identity_400", &ctx, struct {
+            fn f(c: *Ctx) !void {
+                var receipt = try c.run();
+                defer receipt.deinit(c.allocator);
+                std.mem.doNotOptimizeAway(&receipt);
+            }
+        }.f, .{});
     }
 
     try runner.finish();

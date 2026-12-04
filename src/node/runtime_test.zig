@@ -1801,3 +1801,58 @@ test "engine fast path covers chained payloads, reorgs, invalid payloads, and sn
     try std.testing.expectEqual(@as(u64, 2), dst.engine_fcu_replayed_blocks);
     try expectSameReceipts(&dst, &src, &tx_hashes);
 }
+
+/// Gives `rt` an account with 20 storage slots, enough for the state root to
+/// use the incremental storage trie cache (16 slots or more).
+fn seedLargeStorageAccount(rt: *runtime.NodeRuntime, address: primitives.Address) !void {
+    try rt.state.setBalance(address, 1);
+    for (1..21) |slot| try rt.state.setStorage(address, slot, slot * 0x1111);
+    rt.state.commit();
+}
+
+test "engine trie caches built on a fresh import state survive adoption and drop on a failed import" {
+    const allocator = std.testing.allocator;
+    const large = primitives.Address{ .bytes = [_]u8{0x5a} ** 20 };
+    var src = try runtime.NodeRuntime.init(allocator, null);
+    defer src.deinit();
+    try seedLargeStorageAccount(&src, large);
+    var tx_hashes: [6][32]u8 = undefined;
+    try mineEngineTestChain(&src, &tx_hashes);
+    const block_1 = (try src.blockchain.getBlockByNumber(1)).?;
+    const block_2 = (try src.blockchain.getBlockByNumber(2)).?;
+    const block_3 = (try src.blockchain.getBlockByNumber(3)).?;
+
+    var dst = try runtime.NodeRuntime.init(allocator, null);
+    defer dst.deinit();
+    try seedLargeStorageAccount(&dst, large);
+
+    // Block 1 runs on a copy of the head state. The trie caches it builds
+    // become the engine import state's caches instead of being rebuilt.
+    try importAndForkchoice(&dst, block_1);
+    try expectEngineHeadMatches(&dst, &src, 1);
+    try std.testing.expectEqual(@as(u64, 0), dst.engine_import_genesis_replays);
+    try std.testing.expect(dst.engine_storage_trie_cache.entries.get(large).?.valid);
+
+    // Block 2 reuses the import state: only changed account leaves are hashed.
+    const leaf_count = dst.engine_account_trie_cache.leaves.count();
+    try importAndForkchoice(&dst, block_2);
+    try expectEngineHeadMatches(&dst, &src, 2);
+    try std.testing.expect(dst.engine_account_trie_cache.last_round_updates <= 8);
+    try std.testing.expect(dst.engine_account_trie_cache.last_round_updates < leaf_count);
+    try std.testing.expect(dst.engine_storage_trie_cache.entries.get(large).?.valid);
+
+    // A sibling of block 2 replays from block 1 and fails: the storage trie
+    // entries it built describe the discarded state, so they must go.
+    var invalid = block_2;
+    invalid.header.state_root[0] ^= 0x01;
+    const requests_hash = invalid.header.requests_hash;
+    invalid.hash = try block_builder.computeHeaderHashWithRequestsHash(allocator, &invalid.header, requests_hash);
+    const rejected = try dst.importEnginePayloadBlock(invalid, null);
+    try std.testing.expectEqual(runtime.EnginePayloadImportStatus.invalid, rejected.status);
+    try std.testing.expect(!dst.engine_storage_trie_cache.entries.get(large).?.valid);
+
+    // The engine import state at block 2 still extends correctly.
+    try importAndForkchoice(&dst, block_3);
+    try expectEngineHeadMatches(&dst, &src, 3);
+    try expectSameReceipts(&dst, &src, &tx_hashes);
+}

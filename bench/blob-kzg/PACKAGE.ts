@@ -7,6 +7,7 @@ const suite = benchSuite({
     "src/blob_fee.zig",
     "src/blob_kzg.zig",
     "src/hardfork_schedule.zig",
+    "src/native_precompiles.zig",
     "src/secp256k1_c.zig",
     "src/transaction_encoding.zig",
   ],

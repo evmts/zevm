@@ -16,6 +16,7 @@ const suite = benchSuite({
     "src/host_adapter.zig",
     "src/incremental_trie.zig",
     "src/log.zig",
+    "src/native_precompiles.zig",
     "src/platform/clock.zig",
     "src/precompile_compat.zig",
     "src/rpc/dev_runtime.zig",

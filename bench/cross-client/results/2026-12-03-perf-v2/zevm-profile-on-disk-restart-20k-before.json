@@ -1,0 +1,1674 @@
+{
+  "timestamp": "2026-12-04T05:25:59.784Z",
+  "arch": "arm64",
+  "platform": "darwin",
+  "cpus": 16,
+  "cpuModel": "Apple M3 Max",
+  "storageMode": "disk",
+  "restartAfter": "prestate_erc20_500tx",
+  "rounds": 1,
+  "extraAccounts": 20000,
+  "extraHolders": 20000,
+  "coldWorkloads": true,
+  "genesisHash": "0x192939b80c61c227b54b88463ec7730e611a0795a81b38291837ec16f221b0ef",
+  "loadavgStart": [
+    15.8671875,
+    17.27685546875,
+    23.04443359375
+  ],
+  "loadavgEnd": [
+    15.8671875,
+    17.27685546875,
+    23.04443359375
+  ],
+  "runs": [
+    {
+      "client": "zevm (profiled)",
+      "key": "zevm-profile",
+      "storage": "on-disk",
+      "dataLocation": "host",
+      "clientVersion": "zevm/0.1.0",
+      "image": null,
+      "imageId": null,
+      "firstReadyMs": 580.04575,
+      "restart": {
+        "afterBlock": "prestate_erc20_500tx",
+        "stopMs": 64.612875,
+        "dataBytes": 9211904,
+        "pageCacheDropped": false,
+        "readyMs": 175.924125,
+        "headAfterRestart": 11,
+        "expectedHead": 11,
+        "blocksLost": 0,
+        "recoveryMs": 0.0005,
+        "readyMsSpread": {
+          "median": 175.924125,
+          "min": 175.924125,
+          "max": 175.924125,
+          "samples": [
+            175.924125
+          ]
+        },
+        "blocksLostSamples": [
+          0
+        ]
+      },
+      "finalDataBytes": 10260480,
+      "consensus": {
+        "genesisHash": "0x192939b80c61c227b54b88463ec7730e611a0795a81b38291837ec16f221b0ef",
+        "validPayloads": 13,
+        "headHash": "0xcf36c10f2de7da266c05273539b43215e682173e8f489791a48d856e2048996b",
+        "headStateRoot": "0x6fc09f0a942207e6c9a05bc81722a50f7963fc908c7d721f045bd2d0d16367e7"
+      },
+      "loadavg": [
+        {
+          "start": [
+            15.8671875,
+            17.27685546875,
+            23.04443359375
+          ],
+          "end": [
+            15.8671875,
+            17.27685546875,
+            23.04443359375
+          ],
+          "gate": {
+            "limit": null,
+            "waitedSecs": 0,
+            "met": null
+          }
+        }
+      ],
+      "blocks": [
+        {
+          "name": "warmup",
+          "category": "warmup",
+          "storage": "on-disk",
+          "phase": "pre-restart",
+          "txCount": 1,
+          "gasUsed": 21000,
+          "newPayloadMs": 96.538125,
+          "fcuMs": 17.0345,
+          "totalMs": 113.57262499999999,
+          "newPayloadMgasS": 0.2175306388020277,
+          "endToEndMgasS": 0.18490371249233697,
+          "telemetry": {
+            "enabled": true,
+            "totalBlocksRecorded": 1,
+            "kinds": [
+              "engine_new_payload"
+            ],
+            "summary": {
+              "stagesNs": {
+                "headerCheck": 3000,
+                "stateReplay": 21528000,
+                "txDecode": 4000,
+                "sigRecovery": 273000,
+                "systemCallsPre": 2000,
+                "txValidate": 0,
+                "evmExec": 0,
+                "hostState": 0,
+                "withdrawals": 0,
+                "systemCallsPost": 0,
+                "pruneEmpty": 199000,
+                "txsRoot": 36000,
+                "receiptsRoot": 18000,
+                "storageRoots": 17802000,
+                "stateRoot": 39390000,
+                "persist": 417000,
+                "total": 80115000
+              },
+              "counters": {
+                "hostSload": 0,
+                "hostSstore": 0,
+                "hostAccountReads": 0,
+                "hostCodeReads": 0,
+                "storageRootCacheHits": 0,
+                "storageRootCacheMisses": 1,
+                "storageTrieIncrementalHits": 0,
+                "accountTrieIncrementalUpdates": 20069,
+                "codeHashCacheHits": 0,
+                "codeHashCacheMisses": 0,
+                "evmCreated": 0,
+                "evmReused": 0
+              }
+            },
+            "recentBlocks": [
+              {
+                "kind": "engine_new_payload",
+                "blockNumber": 1,
+                "txCount": 1,
+                "gasUsed": 21000,
+                "mgasPerSec": 0.26,
+                "stagesNs": {
+                  "headerCheck": 3000,
+                  "stateReplay": 21528000,
+                  "txDecode": 4000,
+                  "sigRecovery": 273000,
+                  "systemCallsPre": 2000,
+                  "txValidate": 0,
+                  "evmExec": 0,
+                  "hostState": 0,
+                  "withdrawals": 0,
+                  "systemCallsPost": 0,
+                  "pruneEmpty": 199000,
+                  "txsRoot": 36000,
+                  "receiptsRoot": 18000,
+                  "storageRoots": 17802000,
+                  "stateRoot": 39390000,
+                  "persist": 417000,
+                  "total": 80115000
+                },
+                "counters": {
+                  "hostSload": 0,
+                  "hostSstore": 0,
+                  "hostAccountReads": 0,
+                  "hostCodeReads": 0,
+                  "storageRootCacheHits": 0,
+                  "storageRootCacheMisses": 1,
+                  "storageTrieIncrementalHits": 0,
+                  "accountTrieIncrementalUpdates": 20069,
+                  "codeHashCacheHits": 0,
+                  "codeHashCacheMisses": 0,
+                  "evmCreated": 0,
+                  "evmReused": 0
+                }
+              }
+            ]
+          },
+          "rounds": 1,
+          "newPayloadMsSpread": {
+            "median": 96.538125,
+            "min": 96.538125,
+            "max": 96.538125,
+            "samples": [
+              96.538125
+            ]
+          },
+          "fcuMsSpread": {
+            "median": 17.0345,
+            "min": 17.0345,
+            "max": 17.0345,
+            "samples": [
+              17.0345
+            ]
+          },
+          "totalMsSpread": {
+            "median": 113.57262499999999,
+            "min": 113.57262499999999,
+            "max": 113.57262499999999,
+            "samples": [
+              113.57262499999999
+            ]
+          }
+        },
+        {
+          "name": "compute_keccak_alu",
+          "category": "evm_compute",
+          "storage": "on-disk",
+          "phase": "pre-restart",
+          "txCount": 10,
+          "gasUsed": 25592000,
+          "newPayloadMs": 102.88175,
+          "fcuMs": 17.94575,
+          "totalMs": 120.8275,
+          "newPayloadMgasS": 248.7516007455161,
+          "endToEndMgasS": 211.8060871904161,
+          "telemetry": {
+            "enabled": true,
+            "totalBlocksRecorded": 1,
+            "kinds": [
+              "engine_new_payload"
+            ],
+            "summary": {
+              "stagesNs": {
+                "headerCheck": 2000,
+                "stateReplay": 1000,
+                "txDecode": 13000,
+                "sigRecovery": 1189000,
+                "systemCallsPre": 1000,
+                "txValidate": 0,
+                "evmExec": 58182000,
+                "hostState": 0,
+                "withdrawals": 0,
+                "systemCallsPost": 0,
+                "pruneEmpty": 223000,
+                "txsRoot": 30000,
+                "receiptsRoot": 16000,
+                "storageRoots": 782000,
+                "stateRoot": 24750000,
+                "persist": 28000,
+                "total": 85548000
+              },
+              "counters": {
+                "hostSload": 0,
+                "hostSstore": 0,
+                "hostAccountReads": 0,
+                "hostCodeReads": 10,
+                "storageRootCacheHits": 1,
+                "storageRootCacheMisses": 0,
+                "storageTrieIncrementalHits": 0,
+                "accountTrieIncrementalUpdates": 20069,
+                "codeHashCacheHits": 0,
+                "codeHashCacheMisses": 0,
+                "evmCreated": 1,
+                "evmReused": 9
+              }
+            },
+            "recentBlocks": [
+              {
+                "kind": "engine_new_payload",
+                "blockNumber": 2,
+                "txCount": 10,
+                "gasUsed": 25592000,
+                "mgasPerSec": 299.15,
+                "stagesNs": {
+                  "headerCheck": 2000,
+                  "stateReplay": 1000,
+                  "txDecode": 13000,
+                  "sigRecovery": 1189000,
+                  "systemCallsPre": 1000,
+                  "txValidate": 0,
+                  "evmExec": 58182000,
+                  "hostState": 0,
+                  "withdrawals": 0,
+                  "systemCallsPost": 0,
+                  "pruneEmpty": 223000,
+                  "txsRoot": 30000,
+                  "receiptsRoot": 16000,
+                  "storageRoots": 782000,
+                  "stateRoot": 24750000,
+                  "persist": 28000,
+                  "total": 85548000
+                },
+                "counters": {
+                  "hostSload": 0,
+                  "hostSstore": 0,
+                  "hostAccountReads": 0,
+                  "hostCodeReads": 10,
+                  "storageRootCacheHits": 1,
+                  "storageRootCacheMisses": 0,
+                  "storageTrieIncrementalHits": 0,
+                  "accountTrieIncrementalUpdates": 20069,
+                  "codeHashCacheHits": 0,
+                  "codeHashCacheMisses": 0,
+                  "evmCreated": 1,
+                  "evmReused": 9
+                }
+              }
+            ]
+          },
+          "rounds": 1,
+          "newPayloadMsSpread": {
+            "median": 102.88175,
+            "min": 102.88175,
+            "max": 102.88175,
+            "samples": [
+              102.88175
+            ]
+          },
+          "fcuMsSpread": {
+            "median": 17.94575,
+            "min": 17.94575,
+            "max": 17.94575,
+            "samples": [
+              17.94575
+            ]
+          },
+          "totalMsSpread": {
+            "median": 120.8275,
+            "min": 120.8275,
+            "max": 120.8275,
+            "samples": [
+              120.8275
+            ]
+          }
+        },
+        {
+          "name": "erc20_500tx",
+          "category": "defi_erc20",
+          "storage": "on-disk",
+          "phase": "pre-restart",
+          "txCount": 500,
+          "gasUsed": 16739968,
+          "newPayloadMs": 57.482917,
+          "fcuMs": 23.361584,
+          "totalMs": 80.84450100000001,
+          "newPayloadMgasS": 291.2163973863748,
+          "endToEndMgasS": 207.06378038006568,
+          "telemetry": {
+            "enabled": true,
+            "totalBlocksRecorded": 1,
+            "kinds": [
+              "engine_new_payload"
+            ],
+            "summary": {
+              "stagesNs": {
+                "headerCheck": 3000,
+                "stateReplay": 1000,
+                "txDecode": 401000,
+                "sigRecovery": 4776000,
+                "systemCallsPre": 1000,
+                "txValidate": 0,
+                "evmExec": 1324000,
+                "hostState": 548000,
+                "withdrawals": 0,
+                "systemCallsPost": 1000,
+                "pruneEmpty": 224000,
+                "txsRoot": 1154000,
+                "receiptsRoot": 658000,
+                "storageRoots": 25784000,
+                "stateRoot": 2568000,
+                "persist": 199000,
+                "total": 38815000
+              },
+              "counters": {
+                "hostSload": 5000,
+                "hostSstore": 1000,
+                "hostAccountReads": 0,
+                "hostCodeReads": 500,
+                "storageRootCacheHits": 0,
+                "storageRootCacheMisses": 1,
+                "storageTrieIncrementalHits": 1,
+                "accountTrieIncrementalUpdates": 66,
+                "codeHashCacheHits": 0,
+                "codeHashCacheMisses": 0,
+                "evmCreated": 0,
+                "evmReused": 500
+              }
+            },
+            "recentBlocks": [
+              {
+                "kind": "engine_new_payload",
+                "blockNumber": 3,
+                "txCount": 500,
+                "gasUsed": 16739968,
+                "mgasPerSec": 431.28,
+                "stagesNs": {
+                  "headerCheck": 3000,
+                  "stateReplay": 1000,
+                  "txDecode": 401000,
+                  "sigRecovery": 4776000,
+                  "systemCallsPre": 1000,
+                  "txValidate": 0,
+                  "evmExec": 1324000,
+                  "hostState": 548000,
+                  "withdrawals": 0,
+                  "systemCallsPost": 1000,
+                  "pruneEmpty": 224000,
+                  "txsRoot": 1154000,
+                  "receiptsRoot": 658000,
+                  "storageRoots": 25784000,
+                  "stateRoot": 2568000,
+                  "persist": 199000,
+                  "total": 38815000
+                },
+                "counters": {
+                  "hostSload": 5000,
+                  "hostSstore": 1000,
+                  "hostAccountReads": 0,
+                  "hostCodeReads": 500,
+                  "storageRootCacheHits": 0,
+                  "storageRootCacheMisses": 1,
+                  "storageTrieIncrementalHits": 1,
+                  "accountTrieIncrementalUpdates": 66,
+                  "codeHashCacheHits": 0,
+                  "codeHashCacheMisses": 0,
+                  "evmCreated": 0,
+                  "evmReused": 500
+                }
+              }
+            ]
+          },
+          "rounds": 1,
+          "newPayloadMsSpread": {
+            "median": 57.482917,
+            "min": 57.482917,
+            "max": 57.482917,
+            "samples": [
+              57.482917
+            ]
+          },
+          "fcuMsSpread": {
+            "median": 23.361584,
+            "min": 23.361584,
+            "max": 23.361584,
+            "samples": [
+              23.361584
+            ]
+          },
+          "totalMsSpread": {
+            "median": 80.84450100000001,
+            "min": 80.84450100000001,
+            "max": 80.84450100000001,
+            "samples": [
+              80.84450100000001
+            ]
+          }
+        },
+        {
+          "name": "storage_cold_1200slots",
+          "category": "state_mpt",
+          "storage": "on-disk",
+          "phase": "pre-restart",
+          "txCount": 12,
+          "gasUsed": 26852844,
+          "newPayloadMs": 22.510375,
+          "fcuMs": 18.231375,
+          "totalMs": 40.741749999999996,
+          "newPayloadMgasS": 1192.9096694302073,
+          "endToEndMgasS": 659.0989341400407,
+          "telemetry": {
+            "enabled": true,
+            "totalBlocksRecorded": 1,
+            "kinds": [
+              "engine_new_payload"
+            ],
+            "summary": {
+              "stagesNs": {
+                "headerCheck": 2000,
+                "stateReplay": 1000,
+                "txDecode": 12000,
+                "sigRecovery": 565000,
+                "systemCallsPre": 0,
+                "txValidate": 0,
+                "evmExec": 994000,
+                "hostState": 493000,
+                "withdrawals": 0,
+                "systemCallsPost": 0,
+                "pruneEmpty": 227000,
+                "txsRoot": 29000,
+                "receiptsRoot": 15000,
+                "storageRoots": 2013000,
+                "stateRoot": 2066000,
+                "persist": 381000,
+                "total": 6552000
+              },
+              "counters": {
+                "hostSload": 4800,
+                "hostSstore": 1200,
+                "hostAccountReads": 0,
+                "hostCodeReads": 12,
+                "storageRootCacheHits": 1,
+                "storageRootCacheMisses": 1,
+                "storageTrieIncrementalHits": 1,
+                "accountTrieIncrementalUpdates": 14,
+                "codeHashCacheHits": 0,
+                "codeHashCacheMisses": 0,
+                "evmCreated": 0,
+                "evmReused": 12
+              }
+            },
+            "recentBlocks": [
+              {
+                "kind": "engine_new_payload",
+                "blockNumber": 4,
+                "txCount": 12,
+                "gasUsed": 26852844,
+                "mgasPerSec": 4098.42,
+                "stagesNs": {
+                  "headerCheck": 2000,
+                  "stateReplay": 1000,
+                  "txDecode": 12000,
+                  "sigRecovery": 565000,
+                  "systemCallsPre": 0,
+                  "txValidate": 0,
+                  "evmExec": 994000,
+                  "hostState": 493000,
+                  "withdrawals": 0,
+                  "systemCallsPost": 0,
+                  "pruneEmpty": 227000,
+                  "txsRoot": 29000,
+                  "receiptsRoot": 15000,
+                  "storageRoots": 2013000,
+                  "stateRoot": 2066000,
+                  "persist": 381000,
+                  "total": 6552000
+                },
+                "counters": {
+                  "hostSload": 4800,
+                  "hostSstore": 1200,
+                  "hostAccountReads": 0,
+                  "hostCodeReads": 12,
+                  "storageRootCacheHits": 1,
+                  "storageRootCacheMisses": 1,
+                  "storageTrieIncrementalHits": 1,
+                  "accountTrieIncrementalUpdates": 14,
+                  "codeHashCacheHits": 0,
+                  "codeHashCacheMisses": 0,
+                  "evmCreated": 0,
+                  "evmReused": 12
+                }
+              }
+            ]
+          },
+          "rounds": 1,
+          "newPayloadMsSpread": {
+            "median": 22.510375,
+            "min": 22.510375,
+            "max": 22.510375,
+            "samples": [
+              22.510375
+            ]
+          },
+          "fcuMsSpread": {
+            "median": 18.231375,
+            "min": 18.231375,
+            "max": 18.231375,
+            "samples": [
+              18.231375
+            ]
+          },
+          "totalMsSpread": {
+            "median": 40.741749999999996,
+            "min": 40.741749999999996,
+            "max": 40.741749999999996,
+            "samples": [
+              40.741749999999996
+            ]
+          }
+        },
+        {
+          "name": "eth_transfers_1000tx",
+          "category": "sig_and_trie",
+          "storage": "on-disk",
+          "phase": "pre-restart",
+          "txCount": 1000,
+          "gasUsed": 21000000,
+          "newPayloadMs": 35.718125,
+          "fcuMs": 25.590458,
+          "totalMs": 61.308583,
+          "newPayloadMgasS": 587.9367967943446,
+          "endToEndMgasS": 342.5295280434063,
+          "telemetry": {
+            "enabled": true,
+            "totalBlocksRecorded": 1,
+            "kinds": [
+              "engine_new_payload"
+            ],
+            "summary": {
+              "stagesNs": {
+                "headerCheck": 3000,
+                "stateReplay": 1000,
+                "txDecode": 474000,
+                "sigRecovery": 7429000,
+                "systemCallsPre": 0,
+                "txValidate": 0,
+                "evmExec": 0,
+                "hostState": 0,
+                "withdrawals": 0,
+                "systemCallsPost": 1000,
+                "pruneEmpty": 232000,
+                "txsRoot": 1367000,
+                "receiptsRoot": 981000,
+                "storageRoots": 753000,
+                "stateRoot": 2461000,
+                "persist": 215000,
+                "total": 16213000
+              },
+              "counters": {
+                "hostSload": 0,
+                "hostSstore": 0,
+                "hostAccountReads": 0,
+                "hostCodeReads": 0,
+                "storageRootCacheHits": 2,
+                "storageRootCacheMisses": 0,
+                "storageTrieIncrementalHits": 0,
+                "accountTrieIncrementalUpdates": 65,
+                "codeHashCacheHits": 0,
+                "codeHashCacheMisses": 0,
+                "evmCreated": 0,
+                "evmReused": 0
+              }
+            },
+            "recentBlocks": [
+              {
+                "kind": "engine_new_payload",
+                "blockNumber": 5,
+                "txCount": 1000,
+                "gasUsed": 21000000,
+                "mgasPerSec": 1295.26,
+                "stagesNs": {
+                  "headerCheck": 3000,
+                  "stateReplay": 1000,
+                  "txDecode": 474000,
+                  "sigRecovery": 7429000,
+                  "systemCallsPre": 0,
+                  "txValidate": 0,
+                  "evmExec": 0,
+                  "hostState": 0,
+                  "withdrawals": 0,
+                  "systemCallsPost": 1000,
+                  "pruneEmpty": 232000,
+                  "txsRoot": 1367000,
+                  "receiptsRoot": 981000,
+                  "storageRoots": 753000,
+                  "stateRoot": 2461000,
+                  "persist": 215000,
+                  "total": 16213000
+                },
+                "counters": {
+                  "hostSload": 0,
+                  "hostSstore": 0,
+                  "hostAccountReads": 0,
+                  "hostCodeReads": 0,
+                  "storageRootCacheHits": 2,
+                  "storageRootCacheMisses": 0,
+                  "storageTrieIncrementalHits": 0,
+                  "accountTrieIncrementalUpdates": 65,
+                  "codeHashCacheHits": 0,
+                  "codeHashCacheMisses": 0,
+                  "evmCreated": 0,
+                  "evmReused": 0
+                }
+              }
+            ]
+          },
+          "rounds": 1,
+          "newPayloadMsSpread": {
+            "median": 35.718125,
+            "min": 35.718125,
+            "max": 35.718125,
+            "samples": [
+              35.718125
+            ]
+          },
+          "fcuMsSpread": {
+            "median": 25.590458,
+            "min": 25.590458,
+            "max": 25.590458,
+            "samples": [
+              25.590458
+            ]
+          },
+          "totalMsSpread": {
+            "median": 61.308583,
+            "min": 61.308583,
+            "max": 61.308583,
+            "samples": [
+              61.308583
+            ]
+          }
+        },
+        {
+          "name": "precompile_ecrecover_4k",
+          "category": "precompile",
+          "storage": "on-disk",
+          "phase": "pre-restart",
+          "txCount": 10,
+          "gasUsed": 12996710,
+          "newPayloadMs": 222.892583,
+          "fcuMs": 17.069917,
+          "totalMs": 239.9625,
+          "newPayloadMgasS": 58.30929780198204,
+          "endToEndMgasS": 54.16142105537323,
+          "telemetry": {
+            "enabled": true,
+            "totalBlocksRecorded": 1,
+            "kinds": [
+              "engine_new_payload"
+            ],
+            "summary": {
+              "stagesNs": {
+                "headerCheck": 1000,
+                "stateReplay": 0,
+                "txDecode": 15000,
+                "sigRecovery": 416000,
+                "systemCallsPre": 0,
+                "txValidate": 0,
+                "evmExec": 205082000,
+                "hostState": 2000,
+                "withdrawals": 0,
+                "systemCallsPost": 0,
+                "pruneEmpty": 195000,
+                "txsRoot": 25000,
+                "receiptsRoot": 18000,
+                "storageRoots": 669000,
+                "stateRoot": 1673000,
+                "persist": 9000,
+                "total": 208397000
+              },
+              "counters": {
+                "hostSload": 0,
+                "hostSstore": 0,
+                "hostAccountReads": 0,
+                "hostCodeReads": 10,
+                "storageRootCacheHits": 2,
+                "storageRootCacheMisses": 0,
+                "storageTrieIncrementalHits": 0,
+                "accountTrieIncrementalUpdates": 11,
+                "codeHashCacheHits": 0,
+                "codeHashCacheMisses": 0,
+                "evmCreated": 0,
+                "evmReused": 10
+              }
+            },
+            "recentBlocks": [
+              {
+                "kind": "engine_new_payload",
+                "blockNumber": 6,
+                "txCount": 10,
+                "gasUsed": 12996710,
+                "mgasPerSec": 62.37,
+                "stagesNs": {
+                  "headerCheck": 1000,
+                  "stateReplay": 0,
+                  "txDecode": 15000,
+                  "sigRecovery": 416000,
+                  "systemCallsPre": 0,
+                  "txValidate": 0,
+                  "evmExec": 205082000,
+                  "hostState": 2000,
+                  "withdrawals": 0,
+                  "systemCallsPost": 0,
+                  "pruneEmpty": 195000,
+                  "txsRoot": 25000,
+                  "receiptsRoot": 18000,
+                  "storageRoots": 669000,
+                  "stateRoot": 1673000,
+                  "persist": 9000,
+                  "total": 208397000
+                },
+                "counters": {
+                  "hostSload": 0,
+                  "hostSstore": 0,
+                  "hostAccountReads": 0,
+                  "hostCodeReads": 10,
+                  "storageRootCacheHits": 2,
+                  "storageRootCacheMisses": 0,
+                  "storageTrieIncrementalHits": 0,
+                  "accountTrieIncrementalUpdates": 11,
+                  "codeHashCacheHits": 0,
+                  "codeHashCacheMisses": 0,
+                  "evmCreated": 0,
+                  "evmReused": 10
+                }
+              }
+            ]
+          },
+          "rounds": 1,
+          "newPayloadMsSpread": {
+            "median": 222.892583,
+            "min": 222.892583,
+            "max": 222.892583,
+            "samples": [
+              222.892583
+            ]
+          },
+          "fcuMsSpread": {
+            "median": 17.069917,
+            "min": 17.069917,
+            "max": 17.069917,
+            "samples": [
+              17.069917
+            ]
+          },
+          "totalMsSpread": {
+            "median": 239.9625,
+            "min": 239.9625,
+            "max": 239.9625,
+            "samples": [
+              239.9625
+            ]
+          }
+        },
+        {
+          "name": "precompile_modexp256_5k",
+          "category": "precompile",
+          "storage": "on-disk",
+          "phase": "pre-restart",
+          "txCount": 10,
+          "gasUsed": 7990750,
+          "newPayloadMs": 76.436833,
+          "fcuMs": 14.70275,
+          "totalMs": 91.13958299999999,
+          "newPayloadMgasS": 104.54056881189727,
+          "endToEndMgasS": 87.67595524328877,
+          "telemetry": {
+            "enabled": true,
+            "totalBlocksRecorded": 1,
+            "kinds": [
+              "engine_new_payload"
+            ],
+            "summary": {
+              "stagesNs": {
+                "headerCheck": 2000,
+                "stateReplay": 1000,
+                "txDecode": 13000,
+                "sigRecovery": 476000,
+                "systemCallsPre": 1000,
+                "txValidate": 0,
+                "evmExec": 58965000,
+                "hostState": 2000,
+                "withdrawals": 0,
+                "systemCallsPost": 0,
+                "pruneEmpty": 195000,
+                "txsRoot": 23000,
+                "receiptsRoot": 13000,
+                "storageRoots": 620000,
+                "stateRoot": 1722000,
+                "persist": 6000,
+                "total": 62333000
+              },
+              "counters": {
+                "hostSload": 0,
+                "hostSstore": 0,
+                "hostAccountReads": 0,
+                "hostCodeReads": 10,
+                "storageRootCacheHits": 2,
+                "storageRootCacheMisses": 0,
+                "storageTrieIncrementalHits": 0,
+                "accountTrieIncrementalUpdates": 11,
+                "codeHashCacheHits": 0,
+                "codeHashCacheMisses": 0,
+                "evmCreated": 0,
+                "evmReused": 10
+              }
+            },
+            "recentBlocks": [
+              {
+                "kind": "engine_new_payload",
+                "blockNumber": 7,
+                "txCount": 10,
+                "gasUsed": 7990750,
+                "mgasPerSec": 128.19,
+                "stagesNs": {
+                  "headerCheck": 2000,
+                  "stateReplay": 1000,
+                  "txDecode": 13000,
+                  "sigRecovery": 476000,
+                  "systemCallsPre": 1000,
+                  "txValidate": 0,
+                  "evmExec": 58965000,
+                  "hostState": 2000,
+                  "withdrawals": 0,
+                  "systemCallsPost": 0,
+                  "pruneEmpty": 195000,
+                  "txsRoot": 23000,
+                  "receiptsRoot": 13000,
+                  "storageRoots": 620000,
+                  "stateRoot": 1722000,
+                  "persist": 6000,
+                  "total": 62333000
+                },
+                "counters": {
+                  "hostSload": 0,
+                  "hostSstore": 0,
+                  "hostAccountReads": 0,
+                  "hostCodeReads": 10,
+                  "storageRootCacheHits": 2,
+                  "storageRootCacheMisses": 0,
+                  "storageTrieIncrementalHits": 0,
+                  "accountTrieIncrementalUpdates": 11,
+                  "codeHashCacheHits": 0,
+                  "codeHashCacheMisses": 0,
+                  "evmCreated": 0,
+                  "evmReused": 10
+                }
+              }
+            ]
+          },
+          "rounds": 1,
+          "newPayloadMsSpread": {
+            "median": 76.436833,
+            "min": 76.436833,
+            "max": 76.436833,
+            "samples": [
+              76.436833
+            ]
+          },
+          "fcuMsSpread": {
+            "median": 14.70275,
+            "min": 14.70275,
+            "max": 14.70275,
+            "samples": [
+              14.70275
+            ]
+          },
+          "totalMsSpread": {
+            "median": 91.13958299999999,
+            "min": 91.13958299999999,
+            "max": 91.13958299999999,
+            "samples": [
+              91.13958299999999
+            ]
+          }
+        },
+        {
+          "name": "precompile_bn254mul_2k",
+          "category": "precompile",
+          "storage": "on-disk",
+          "phase": "pre-restart",
+          "txCount": 10,
+          "gasUsed": 12605900,
+          "newPayloadMs": 110.326125,
+          "fcuMs": 15.0635,
+          "totalMs": 125.38962500000001,
+          "newPayloadMgasS": 114.26033498412095,
+          "endToEndMgasS": 100.53383603308487,
+          "telemetry": {
+            "enabled": true,
+            "totalBlocksRecorded": 1,
+            "kinds": [
+              "engine_new_payload"
+            ],
+            "summary": {
+              "stagesNs": {
+                "headerCheck": 2000,
+                "stateReplay": 1000,
+                "txDecode": 18000,
+                "sigRecovery": 421000,
+                "systemCallsPre": 0,
+                "txValidate": 0,
+                "evmExec": 91854000,
+                "hostState": 0,
+                "withdrawals": 0,
+                "systemCallsPost": 0,
+                "pruneEmpty": 195000,
+                "txsRoot": 24000,
+                "receiptsRoot": 13000,
+                "storageRoots": 642000,
+                "stateRoot": 1743000,
+                "persist": 29000,
+                "total": 95222000
+              },
+              "counters": {
+                "hostSload": 0,
+                "hostSstore": 0,
+                "hostAccountReads": 0,
+                "hostCodeReads": 10,
+                "storageRootCacheHits": 2,
+                "storageRootCacheMisses": 0,
+                "storageTrieIncrementalHits": 0,
+                "accountTrieIncrementalUpdates": 11,
+                "codeHashCacheHits": 0,
+                "codeHashCacheMisses": 0,
+                "evmCreated": 0,
+                "evmReused": 10
+              }
+            },
+            "recentBlocks": [
+              {
+                "kind": "engine_new_payload",
+                "blockNumber": 8,
+                "txCount": 10,
+                "gasUsed": 12605900,
+                "mgasPerSec": 132.38,
+                "stagesNs": {
+                  "headerCheck": 2000,
+                  "stateReplay": 1000,
+                  "txDecode": 18000,
+                  "sigRecovery": 421000,
+                  "systemCallsPre": 0,
+                  "txValidate": 0,
+                  "evmExec": 91854000,
+                  "hostState": 0,
+                  "withdrawals": 0,
+                  "systemCallsPost": 0,
+                  "pruneEmpty": 195000,
+                  "txsRoot": 24000,
+                  "receiptsRoot": 13000,
+                  "storageRoots": 642000,
+                  "stateRoot": 1743000,
+                  "persist": 29000,
+                  "total": 95222000
+                },
+                "counters": {
+                  "hostSload": 0,
+                  "hostSstore": 0,
+                  "hostAccountReads": 0,
+                  "hostCodeReads": 10,
+                  "storageRootCacheHits": 2,
+                  "storageRootCacheMisses": 0,
+                  "storageTrieIncrementalHits": 0,
+                  "accountTrieIncrementalUpdates": 11,
+                  "codeHashCacheHits": 0,
+                  "codeHashCacheMisses": 0,
+                  "evmCreated": 0,
+                  "evmReused": 10
+                }
+              }
+            ]
+          },
+          "rounds": 1,
+          "newPayloadMsSpread": {
+            "median": 110.326125,
+            "min": 110.326125,
+            "max": 110.326125,
+            "samples": [
+              110.326125
+            ]
+          },
+          "fcuMsSpread": {
+            "median": 15.0635,
+            "min": 15.0635,
+            "max": 15.0635,
+            "samples": [
+              15.0635
+            ]
+          },
+          "totalMsSpread": {
+            "median": 125.38962500000001,
+            "min": 125.38962500000001,
+            "max": 125.38962500000001,
+            "samples": [
+              125.38962500000001
+            ]
+          }
+        },
+        {
+          "name": "erc20_500tx_warm",
+          "category": "defi_erc20",
+          "storage": "on-disk",
+          "phase": "pre-restart",
+          "txCount": 500,
+          "gasUsed": 16739980,
+          "newPayloadMs": 28.070083,
+          "fcuMs": 18.395791,
+          "totalMs": 46.465874,
+          "newPayloadMgasS": 596.3637514003789,
+          "endToEndMgasS": 360.2639649046524,
+          "telemetry": {
+            "enabled": true,
+            "totalBlocksRecorded": 1,
+            "kinds": [
+              "engine_new_payload"
+            ],
+            "summary": {
+              "stagesNs": {
+                "headerCheck": 2000,
+                "stateReplay": 1000,
+                "txDecode": 396000,
+                "sigRecovery": 3938000,
+                "systemCallsPre": 0,
+                "txValidate": 0,
+                "evmExec": 1115000,
+                "hostState": 418000,
+                "withdrawals": 0,
+                "systemCallsPost": 1000,
+                "pruneEmpty": 225000,
+                "txsRoot": 853000,
+                "receiptsRoot": 649000,
+                "storageRoots": 1159000,
+                "stateRoot": 2000000,
+                "persist": 157000,
+                "total": 12076000
+              },
+              "counters": {
+                "hostSload": 5000,
+                "hostSstore": 1000,
+                "hostAccountReads": 0,
+                "hostCodeReads": 500,
+                "storageRootCacheHits": 1,
+                "storageRootCacheMisses": 1,
+                "storageTrieIncrementalHits": 1,
+                "accountTrieIncrementalUpdates": 66,
+                "codeHashCacheHits": 0,
+                "codeHashCacheMisses": 0,
+                "evmCreated": 0,
+                "evmReused": 500
+              }
+            },
+            "recentBlocks": [
+              {
+                "kind": "engine_new_payload",
+                "blockNumber": 9,
+                "txCount": 500,
+                "gasUsed": 16739980,
+                "mgasPerSec": 1386.22,
+                "stagesNs": {
+                  "headerCheck": 2000,
+                  "stateReplay": 1000,
+                  "txDecode": 396000,
+                  "sigRecovery": 3938000,
+                  "systemCallsPre": 0,
+                  "txValidate": 0,
+                  "evmExec": 1115000,
+                  "hostState": 418000,
+                  "withdrawals": 0,
+                  "systemCallsPost": 1000,
+                  "pruneEmpty": 225000,
+                  "txsRoot": 853000,
+                  "receiptsRoot": 649000,
+                  "storageRoots": 1159000,
+                  "stateRoot": 2000000,
+                  "persist": 157000,
+                  "total": 12076000
+                },
+                "counters": {
+                  "hostSload": 5000,
+                  "hostSstore": 1000,
+                  "hostAccountReads": 0,
+                  "hostCodeReads": 500,
+                  "storageRootCacheHits": 1,
+                  "storageRootCacheMisses": 1,
+                  "storageTrieIncrementalHits": 1,
+                  "accountTrieIncrementalUpdates": 66,
+                  "codeHashCacheHits": 0,
+                  "codeHashCacheMisses": 0,
+                  "evmCreated": 0,
+                  "evmReused": 500
+                }
+              }
+            ]
+          },
+          "rounds": 1,
+          "newPayloadMsSpread": {
+            "median": 28.070083,
+            "min": 28.070083,
+            "max": 28.070083,
+            "samples": [
+              28.070083
+            ]
+          },
+          "fcuMsSpread": {
+            "median": 18.395791,
+            "min": 18.395791,
+            "max": 18.395791,
+            "samples": [
+              18.395791
+            ]
+          },
+          "totalMsSpread": {
+            "median": 46.465874,
+            "min": 46.465874,
+            "max": 46.465874,
+            "samples": [
+              46.465874
+            ]
+          }
+        },
+        {
+          "name": "prestate_accounts_1000tx",
+          "category": "prestate_account_trie",
+          "storage": "on-disk",
+          "phase": "pre-restart",
+          "txCount": 1000,
+          "gasUsed": 21000000,
+          "newPayloadMs": 35.90425,
+          "fcuMs": 23.452958,
+          "totalMs": 59.357208,
+          "newPayloadMgasS": 584.8889755391075,
+          "endToEndMgasS": 353.7902254432183,
+          "telemetry": {
+            "enabled": true,
+            "totalBlocksRecorded": 1,
+            "kinds": [
+              "engine_new_payload"
+            ],
+            "summary": {
+              "stagesNs": {
+                "headerCheck": 2000,
+                "stateReplay": 0,
+                "txDecode": 414000,
+                "sigRecovery": 6632000,
+                "systemCallsPre": 0,
+                "txValidate": 0,
+                "evmExec": 0,
+                "hostState": 0,
+                "withdrawals": 0,
+                "systemCallsPost": 0,
+                "pruneEmpty": 223000,
+                "txsRoot": 1426000,
+                "receiptsRoot": 899000,
+                "storageRoots": 693000,
+                "stateRoot": 4435000,
+                "persist": 520000,
+                "total": 16860000
+              },
+              "counters": {
+                "hostSload": 0,
+                "hostSstore": 0,
+                "hostAccountReads": 0,
+                "hostCodeReads": 0,
+                "storageRootCacheHits": 2,
+                "storageRootCacheMisses": 0,
+                "storageTrieIncrementalHits": 0,
+                "accountTrieIncrementalUpdates": 1065,
+                "codeHashCacheHits": 0,
+                "codeHashCacheMisses": 0,
+                "evmCreated": 0,
+                "evmReused": 0
+              }
+            },
+            "recentBlocks": [
+              {
+                "kind": "engine_new_payload",
+                "blockNumber": 10,
+                "txCount": 1000,
+                "gasUsed": 21000000,
+                "mgasPerSec": 1245.55,
+                "stagesNs": {
+                  "headerCheck": 2000,
+                  "stateReplay": 0,
+                  "txDecode": 414000,
+                  "sigRecovery": 6632000,
+                  "systemCallsPre": 0,
+                  "txValidate": 0,
+                  "evmExec": 0,
+                  "hostState": 0,
+                  "withdrawals": 0,
+                  "systemCallsPost": 0,
+                  "pruneEmpty": 223000,
+                  "txsRoot": 1426000,
+                  "receiptsRoot": 899000,
+                  "storageRoots": 693000,
+                  "stateRoot": 4435000,
+                  "persist": 520000,
+                  "total": 16860000
+                },
+                "counters": {
+                  "hostSload": 0,
+                  "hostSstore": 0,
+                  "hostAccountReads": 0,
+                  "hostCodeReads": 0,
+                  "storageRootCacheHits": 2,
+                  "storageRootCacheMisses": 0,
+                  "storageTrieIncrementalHits": 0,
+                  "accountTrieIncrementalUpdates": 1065,
+                  "codeHashCacheHits": 0,
+                  "codeHashCacheMisses": 0,
+                  "evmCreated": 0,
+                  "evmReused": 0
+                }
+              }
+            ]
+          },
+          "rounds": 1,
+          "newPayloadMsSpread": {
+            "median": 35.90425,
+            "min": 35.90425,
+            "max": 35.90425,
+            "samples": [
+              35.90425
+            ]
+          },
+          "fcuMsSpread": {
+            "median": 23.452958,
+            "min": 23.452958,
+            "max": 23.452958,
+            "samples": [
+              23.452958
+            ]
+          },
+          "totalMsSpread": {
+            "median": 59.357208,
+            "min": 59.357208,
+            "max": 59.357208,
+            "samples": [
+              59.357208
+            ]
+          }
+        },
+        {
+          "name": "prestate_erc20_500tx",
+          "category": "prestate_storage_trie",
+          "storage": "on-disk",
+          "phase": "pre-restart",
+          "txCount": 500,
+          "gasUsed": 16638724,
+          "newPayloadMs": 31.870083,
+          "fcuMs": 19.834416,
+          "totalMs": 51.704499,
+          "newPayloadMgasS": 522.0797197170775,
+          "endToEndMgasS": 321.8041818759331,
+          "telemetry": {
+            "enabled": true,
+            "totalBlocksRecorded": 1,
+            "kinds": [
+              "engine_new_payload"
+            ],
+            "summary": {
+              "stagesNs": {
+                "headerCheck": 2000,
+                "stateReplay": 1000,
+                "txDecode": 398000,
+                "sigRecovery": 4237000,
+                "systemCallsPre": 0,
+                "txValidate": 0,
+                "evmExec": 1256000,
+                "hostState": 516000,
+                "withdrawals": 0,
+                "systemCallsPost": 0,
+                "pruneEmpty": 225000,
+                "txsRoot": 984000,
+                "receiptsRoot": 648000,
+                "storageRoots": 2143000,
+                "stateRoot": 2222000,
+                "persist": 327000,
+                "total": 13943000
+              },
+              "counters": {
+                "hostSload": 5000,
+                "hostSstore": 1000,
+                "hostAccountReads": 0,
+                "hostCodeReads": 500,
+                "storageRootCacheHits": 1,
+                "storageRootCacheMisses": 1,
+                "storageTrieIncrementalHits": 1,
+                "accountTrieIncrementalUpdates": 66,
+                "codeHashCacheHits": 0,
+                "codeHashCacheMisses": 0,
+                "evmCreated": 0,
+                "evmReused": 500
+              }
+            },
+            "recentBlocks": [
+              {
+                "kind": "engine_new_payload",
+                "blockNumber": 11,
+                "txCount": 500,
+                "gasUsed": 16638724,
+                "mgasPerSec": 1193.34,
+                "stagesNs": {
+                  "headerCheck": 2000,
+                  "stateReplay": 1000,
+                  "txDecode": 398000,
+                  "sigRecovery": 4237000,
+                  "systemCallsPre": 0,
+                  "txValidate": 0,
+                  "evmExec": 1256000,
+                  "hostState": 516000,
+                  "withdrawals": 0,
+                  "systemCallsPost": 0,
+                  "pruneEmpty": 225000,
+                  "txsRoot": 984000,
+                  "receiptsRoot": 648000,
+                  "storageRoots": 2143000,
+                  "stateRoot": 2222000,
+                  "persist": 327000,
+                  "total": 13943000
+                },
+                "counters": {
+                  "hostSload": 5000,
+                  "hostSstore": 1000,
+                  "hostAccountReads": 0,
+                  "hostCodeReads": 500,
+                  "storageRootCacheHits": 1,
+                  "storageRootCacheMisses": 1,
+                  "storageTrieIncrementalHits": 1,
+                  "accountTrieIncrementalUpdates": 66,
+                  "codeHashCacheHits": 0,
+                  "codeHashCacheMisses": 0,
+                  "evmCreated": 0,
+                  "evmReused": 500
+                }
+              }
+            ]
+          },
+          "rounds": 1,
+          "newPayloadMsSpread": {
+            "median": 31.870083,
+            "min": 31.870083,
+            "max": 31.870083,
+            "samples": [
+              31.870083
+            ]
+          },
+          "fcuMsSpread": {
+            "median": 19.834416,
+            "min": 19.834416,
+            "max": 19.834416,
+            "samples": [
+              19.834416
+            ]
+          },
+          "totalMsSpread": {
+            "median": 51.704499,
+            "min": 51.704499,
+            "max": 51.704499,
+            "samples": [
+              51.704499
+            ]
+          }
+        },
+        {
+          "name": "cold_accounts_1000tx",
+          "category": "prestate_account_trie",
+          "storage": "on-disk",
+          "phase": "post-restart",
+          "txCount": 1000,
+          "gasUsed": 21000000,
+          "newPayloadMs": 109.456,
+          "fcuMs": 21.722792,
+          "totalMs": 131.178792,
+          "newPayloadMgasS": 191.85791550942844,
+          "endToEndMgasS": 160.08685306387028,
+          "telemetry": {
+            "enabled": true,
+            "totalBlocksRecorded": 1,
+            "kinds": [
+              "engine_new_payload"
+            ],
+            "summary": {
+              "stagesNs": {
+                "headerCheck": 5000,
+                "stateReplay": 21035000,
+                "txDecode": 511000,
+                "sigRecovery": 7604000,
+                "systemCallsPre": 3000,
+                "txValidate": 0,
+                "evmExec": 0,
+                "hostState": 0,
+                "withdrawals": 0,
+                "systemCallsPost": 1000,
+                "pruneEmpty": 225000,
+                "txsRoot": 1364000,
+                "receiptsRoot": 981000,
+                "storageRoots": 18872000,
+                "stateRoot": 37690000,
+                "persist": 1137000,
+                "total": 91747000
+              },
+              "counters": {
+                "hostSload": 0,
+                "hostSstore": 0,
+                "hostAccountReads": 0,
+                "hostCodeReads": 0,
+                "storageRootCacheHits": 0,
+                "storageRootCacheMisses": 2,
+                "storageTrieIncrementalHits": 0,
+                "accountTrieIncrementalUpdates": 20069,
+                "codeHashCacheHits": 0,
+                "codeHashCacheMisses": 0,
+                "evmCreated": 0,
+                "evmReused": 0
+              }
+            },
+            "recentBlocks": [
+              {
+                "kind": "engine_new_payload",
+                "blockNumber": 12,
+                "txCount": 1000,
+                "gasUsed": 21000000,
+                "mgasPerSec": 228.89,
+                "stagesNs": {
+                  "headerCheck": 5000,
+                  "stateReplay": 21035000,
+                  "txDecode": 511000,
+                  "sigRecovery": 7604000,
+                  "systemCallsPre": 3000,
+                  "txValidate": 0,
+                  "evmExec": 0,
+                  "hostState": 0,
+                  "withdrawals": 0,
+                  "systemCallsPost": 1000,
+                  "pruneEmpty": 225000,
+                  "txsRoot": 1364000,
+                  "receiptsRoot": 981000,
+                  "storageRoots": 18872000,
+                  "stateRoot": 37690000,
+                  "persist": 1137000,
+                  "total": 91747000
+                },
+                "counters": {
+                  "hostSload": 0,
+                  "hostSstore": 0,
+                  "hostAccountReads": 0,
+                  "hostCodeReads": 0,
+                  "storageRootCacheHits": 0,
+                  "storageRootCacheMisses": 2,
+                  "storageTrieIncrementalHits": 0,
+                  "accountTrieIncrementalUpdates": 20069,
+                  "codeHashCacheHits": 0,
+                  "codeHashCacheMisses": 0,
+                  "evmCreated": 0,
+                  "evmReused": 0
+                }
+              }
+            ]
+          },
+          "rounds": 1,
+          "newPayloadMsSpread": {
+            "median": 109.456,
+            "min": 109.456,
+            "max": 109.456,
+            "samples": [
+              109.456
+            ]
+          },
+          "fcuMsSpread": {
+            "median": 21.722792,
+            "min": 21.722792,
+            "max": 21.722792,
+            "samples": [
+              21.722792
+            ]
+          },
+          "totalMsSpread": {
+            "median": 131.178792,
+            "min": 131.178792,
+            "max": 131.178792,
+            "samples": [
+              131.178792
+            ]
+          }
+        },
+        {
+          "name": "cold_erc20_500tx",
+          "category": "prestate_storage_trie",
+          "storage": "on-disk",
+          "phase": "post-restart",
+          "txCount": 500,
+          "gasUsed": 16638880,
+          "newPayloadMs": 84.16575,
+          "fcuMs": 21.490875,
+          "totalMs": 105.656625,
+          "newPayloadMgasS": 197.69181644552563,
+          "endToEndMgasS": 157.48070695992797,
+          "telemetry": {
+            "enabled": true,
+            "totalBlocksRecorded": 1,
+            "kinds": [
+              "engine_new_payload"
+            ],
+            "summary": {
+              "stagesNs": {
+                "headerCheck": 2000,
+                "stateReplay": 1000,
+                "txDecode": 395000,
+                "sigRecovery": 5520000,
+                "systemCallsPre": 0,
+                "txValidate": 0,
+                "evmExec": 1451000,
+                "hostState": 686000,
+                "withdrawals": 0,
+                "systemCallsPost": 0,
+                "pruneEmpty": 225000,
+                "txsRoot": 1171000,
+                "receiptsRoot": 649000,
+                "storageRoots": 24066000,
+                "stateRoot": 28255000,
+                "persist": 405000,
+                "total": 63606000
+              },
+              "counters": {
+                "hostSload": 5000,
+                "hostSstore": 1000,
+                "hostAccountReads": 0,
+                "hostCodeReads": 500,
+                "storageRootCacheHits": 1,
+                "storageRootCacheMisses": 1,
+                "storageTrieIncrementalHits": 1,
+                "accountTrieIncrementalUpdates": 20069,
+                "codeHashCacheHits": 0,
+                "codeHashCacheMisses": 0,
+                "evmCreated": 1,
+                "evmReused": 499
+              }
+            },
+            "recentBlocks": [
+              {
+                "kind": "engine_new_payload",
+                "blockNumber": 13,
+                "txCount": 500,
+                "gasUsed": 16638880,
+                "mgasPerSec": 261.59,
+                "stagesNs": {
+                  "headerCheck": 2000,
+                  "stateReplay": 1000,
+                  "txDecode": 395000,
+                  "sigRecovery": 5520000,
+                  "systemCallsPre": 0,
+                  "txValidate": 0,
+                  "evmExec": 1451000,
+                  "hostState": 686000,
+                  "withdrawals": 0,
+                  "systemCallsPost": 0,
+                  "pruneEmpty": 225000,
+                  "txsRoot": 1171000,
+                  "receiptsRoot": 649000,
+                  "storageRoots": 24066000,
+                  "stateRoot": 28255000,
+                  "persist": 405000,
+                  "total": 63606000
+                },
+                "counters": {
+                  "hostSload": 5000,
+                  "hostSstore": 1000,
+                  "hostAccountReads": 0,
+                  "hostCodeReads": 500,
+                  "storageRootCacheHits": 1,
+                  "storageRootCacheMisses": 1,
+                  "storageTrieIncrementalHits": 1,
+                  "accountTrieIncrementalUpdates": 20069,
+                  "codeHashCacheHits": 0,
+                  "codeHashCacheMisses": 0,
+                  "evmCreated": 1,
+                  "evmReused": 499
+                }
+              }
+            ]
+          },
+          "rounds": 1,
+          "newPayloadMsSpread": {
+            "median": 84.16575,
+            "min": 84.16575,
+            "max": 84.16575,
+            "samples": [
+              84.16575
+            ]
+          },
+          "fcuMsSpread": {
+            "median": 21.490875,
+            "min": 21.490875,
+            "max": 21.490875,
+            "samples": [
+              21.490875
+            ]
+          },
+          "totalMsSpread": {
+            "median": 105.656625,
+            "min": 105.656625,
+            "max": 105.656625,
+            "samples": [
+              105.656625
+            ]
+          }
+        }
+      ],
+      "rpc": {},
+      "rounds": 1
+    }
+  ]
+}

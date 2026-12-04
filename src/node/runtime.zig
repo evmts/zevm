@@ -2628,6 +2628,12 @@ pub const NodeRuntime = struct {
     }
 
     fn clearEngineImportState(self: *NodeRuntime) void {
+        self.releaseEngineImportState();
+        self.engine_storage_trie_cache.invalidateAll();
+        self.engine_account_trie_cache.invalidate();
+    }
+
+    fn releaseEngineImportState(self: *NodeRuntime) void {
         if (self.engine_import_state) |*state| {
             state.journaled_state.storage_cache.observer = null;
             state.deinit();
@@ -2635,17 +2641,46 @@ pub const NodeRuntime = struct {
         self.engine_import_state = null;
         self.engine_import_state_hash = null;
         self.engine_pending.reset(self.allocator, null);
-        self.engine_storage_trie_cache.invalidateAll();
-        self.engine_account_trie_cache.invalidate();
     }
 
     /// Adopt `import_state` (already at `head_hash`) as the engine import
-    /// state and attach the engine storage trie cache to it.
+    /// state. `attachEngineTrieCaches` attached the engine trie caches before
+    /// it executed the block, so they already describe it and stay warm.
     fn adoptEngineImportState(self: *NodeRuntime, import_state: state_manager.StateManager, head_hash: [32]u8) void {
-        self.clearEngineImportState();
+        const observer = import_state.journaled_state.storage_cache.observer;
+        std.debug.assert(observer != null);
+        std.debug.assert(observer.?.ctx == @as(*anyopaque, @ptrCast(self.engine_storage_trie_cache)));
+        self.releaseEngineImportState();
         self.engine_import_state = import_state;
         self.engine_import_state_hash = head_hash;
-        self.engine_import_state.?.journaled_state.storage_cache.observer = self.engine_storage_trie_cache.observer();
+    }
+
+    /// Make the engine trie caches follow `state`, a fresh copy or replay that
+    /// becomes the engine import state if its payload is valid, so its block
+    /// builds the caches the next payload reuses. The storage trie cache
+    /// follows one state through its observer, so entries for the previous
+    /// import state go first. The account trie cache diffs against whatever
+    /// state it syncs and needs no reset.
+    fn attachEngineTrieCaches(
+        self: *NodeRuntime,
+        state: *state_manager.StateManager,
+        caches: *block_builder.StateRootCaches,
+    ) void {
+        std.debug.assert(state.journaled_state.storage_cache.observer == null);
+        self.engine_storage_trie_cache.invalidateAll();
+        state.journaled_state.storage_cache.observer = self.engine_storage_trie_cache.observer();
+        caches.storage_trie_cache = self.engine_storage_trie_cache;
+    }
+
+    /// Free a fresh import state whose payload was not adopted. Storage trie
+    /// entries it built describe a discarded state and must not reach the
+    /// engine import state that shares the cache.
+    fn discardFreshEngineState(self: *NodeRuntime, state: *state_manager.StateManager) void {
+        if (state.journaled_state.storage_cache.observer != null) {
+            state.journaled_state.storage_cache.observer = null;
+            self.engine_storage_trie_cache.invalidateAll();
+        }
+        state.deinit();
     }
 
     fn clearReplayStateCache(self: *NodeRuntime) void {
@@ -4003,7 +4038,7 @@ pub const NodeRuntime = struct {
         };
 
         var replayed_state: ?state_manager.StateManager = null;
-        defer if (replayed_state) |*state| state.deinit();
+        defer if (replayed_state) |*state| self.discardFreshEngineState(state);
         var checkpointed_import_state = false;
         defer if (checkpointed_import_state) self.engine_import_state.?.revert();
         var temp_receipt_index = receipt_index_mod.ReceiptIndex.init(self.allocator);
@@ -4021,8 +4056,6 @@ pub const NodeRuntime = struct {
                 if (self.engine_import_state != null and std.mem.eql(u8, &cached_hash, &parent.hash)) {
                     try self.engine_import_state.?.checkpoint();
                     checkpointed_import_state = true;
-                    // Only the reused import state carries the engine storage
-                    // trie cache's observer; a fresh replay must not feed it.
                     state_root_caches.storage_trie_cache = self.engine_storage_trie_cache;
                     break :blk &self.engine_import_state.?;
                 }
@@ -4035,6 +4068,7 @@ pub const NodeRuntime = struct {
                 self.engine_import_genesis_replays += 1;
                 replayed_state = try self.replayStateToBlockHash(parent.hash);
             }
+            self.attachEngineTrieCaches(&replayed_state.?, &state_root_caches);
             break :blk &replayed_state.?;
         };
         if (prof) |p| p.state_replay_ns +|= telemetry.elapsedNs(t_replay);

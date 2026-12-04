@@ -44,6 +44,7 @@ const suite = benchSuite({
     "src/log_index.zig",
     "src/mining.zig",
     "src/mining_coordinator.zig",
+    "src/native_precompiles.zig",
     "src/node/engine_pending.zig",
     "src/node/runtime.zig",
     "src/node/runtime_disk.zig",

@@ -28,6 +28,10 @@ function parseRootExports() {
   return exports;
 }
 
+// Named modules whose root file lives in src/ (build.zig `createModuleSet`).
+// Importing one by name pulls its whole file tree into the dependency set.
+const LOCAL_MODULE_ROOTS = new Map([["precompiles", "src/native_precompiles.zig"]]);
+
 function collectTransitiveZigImports(entryFiles) {
   const visited = new Set();
   const queue = [...entryFiles];
@@ -44,6 +48,10 @@ function collectTransitiveZigImports(entryFiles) {
       if (target.startsWith("src/") && !target.endsWith("_test.zig") && !visited.has(target)) {
         queue.push(target);
       }
+    }
+    for (const m of text.matchAll(/@import\("(\w+)"\)/g)) {
+      const moduleRoot = LOCAL_MODULE_ROOTS.get(m[1]);
+      if (moduleRoot && !visited.has(moduleRoot)) queue.push(moduleRoot);
     }
   }
   return [...visited].filter((p) => p.startsWith("src/")).sort();
@@ -113,6 +121,10 @@ for (const suite of suites) {
   }
   if (mainSrc.includes("zevm_node_create") || mainSrc.includes("zevm_abi_version")) {
     seeds.add("src/c_bindings.zig");
+  }
+  for (const m of mainSrc.matchAll(/@import\("(\w+)"\)/g)) {
+    const moduleRoot = LOCAL_MODULE_ROOTS.get(m[1]);
+    if (moduleRoot) seeds.add(moduleRoot);
   }
 
   const required = collectTransitiveZigImports([...seeds]);

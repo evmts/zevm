@@ -53,6 +53,7 @@ const suite = benchSuite({
     "src/mining.zig",
     "src/mining_coordinator.zig",
     "src/mpt_proof.zig",
+    "src/native_precompiles.zig",
     "src/network_presets.zig",
     "src/node/engine_pending.zig",
     "src/node/runtime.zig",

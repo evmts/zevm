@@ -3,11 +3,9 @@ const primitives = @import("primitives");
 const guillotine_mini = @import("guillotine_mini");
 const precompiles = @import("precompiles");
 const crypto = @import("crypto");
-const secp256k1_c = @import("secp256k1_c.zig");
 
-const ECRECOVER_GAS: u64 = 3000;
-const ECRECOVER_ADDRESS: primitives.Address = primitives.Address.fromU256(1);
-
+/// Runs one precompile through ZEVM's `precompiles` module (Voltaire's table,
+/// ECRECOVER on libsecp256k1) and adapts the result to guillotine-mini's type.
 pub fn execute(
     allocator: std.mem.Allocator,
     address: primitives.Address,
@@ -15,62 +13,10 @@ pub fn execute(
     gas_limit: u64,
     fork: guillotine_mini.Hardfork,
 ) anyerror!guillotine_mini.PrecompileOutput {
-    if (address.equals(ECRECOVER_ADDRESS)) {
-        return executeEcrecover(allocator, input, gas_limit);
-    }
-
     const result = try precompiles.execute(allocator, address, input, gas_limit, fork);
     return .{
         .output = result.output,
         .gas_used = result.gas_used,
-        .success = true,
-    };
-}
-
-fn executeEcrecover(
-    allocator: std.mem.Allocator,
-    input: []const u8,
-    gas_limit: u64,
-) anyerror!guillotine_mini.PrecompileOutput {
-    if (gas_limit < ECRECOVER_GAS) return error.OutOfGas;
-
-    var input_buf: [128]u8 = undefined;
-    const copy_len = @min(input.len, input_buf.len);
-    @memcpy(input_buf[0..copy_len], input[0..copy_len]);
-    if (copy_len < input_buf.len) {
-        @memset(input_buf[copy_len..], 0);
-    }
-
-    const hash = input_buf[0..32];
-    const v_word = std.mem.readInt(u256, input_buf[32..64], .big);
-    if (v_word != 27 and v_word != 28) return emptyEcrecoverOutput();
-
-    const r = input_buf[64..96];
-    const s = input_buf[96..128];
-    // Yellow Paper Appendix E: ECRECOVER accepts any s in [1, n-1]. EIP-2's
-    // low-s rule restricts transaction signatures only, never precompile 0x01.
-    const recovery_id: u8 = @intCast(v_word - 27);
-    const pubkey = secp256k1_c.recoverPubkey64(hash, r, s, recovery_id, true) catch {
-        return emptyEcrecoverOutput();
-    };
-
-    var hash_output: [32]u8 = undefined;
-    try crypto.keccak_asm.keccak256(&pubkey, &hash_output);
-
-    const output = try allocator.alloc(u8, 32);
-    @memset(output[0..12], 0);
-    @memcpy(output[12..32], hash_output[12..32]);
-    return .{
-        .output = output,
-        .gas_used = ECRECOVER_GAS,
-        .success = true,
-    };
-}
-
-fn emptyEcrecoverOutput() guillotine_mini.PrecompileOutput {
-    return .{
-        .output = &.{},
-        .gas_used = ECRECOVER_GAS,
         .success = true,
     };
 }
@@ -81,15 +27,15 @@ test "precompile_compat ecrecover rejects insufficient gas and invalid v values"
 
     try std.testing.expectError(
         error.OutOfGas,
-        execute(allocator, ecrecover_addr, &.{}, ECRECOVER_GAS - 1, .OSAKA),
+        execute(allocator, ecrecover_addr, &.{}, precompiles.ECRECOVER_GAS - 1, .OSAKA),
     );
 
     var bad_v = [_]u8{0} ** 128;
     bad_v[63] = 29;
-    const res = try execute(allocator, ecrecover_addr, &bad_v, ECRECOVER_GAS, .OSAKA);
+    const res = try execute(allocator, ecrecover_addr, &bad_v, precompiles.ECRECOVER_GAS, .OSAKA);
     defer allocator.free(res.output);
     try std.testing.expect(res.success);
-    try std.testing.expectEqual(ECRECOVER_GAS, res.gas_used);
+    try std.testing.expectEqual(precompiles.ECRECOVER_GAS, res.gas_used);
     try std.testing.expectEqual(@as(usize, 0), res.output.len);
 }
 
@@ -121,9 +67,9 @@ test "precompile_compat ecrecover accepts high-s and matches the Zig recovery" {
     @memcpy(input[0..32], &hash);
     input[63] = 27 + (1 - signature.recoveryId());
     std.mem.writeInt(u256, input[64..96], signature.r, .big);
-    std.mem.writeInt(u256, input[96..128], secp256k1_c.SECP256K1_N - signature.s, .big);
+    std.mem.writeInt(u256, input[96..128], precompiles.secp256k1_c.SECP256K1_N - signature.s, .big);
 
-    const res = try execute(allocator, ecrecover_addr, &input, ECRECOVER_GAS, .OSAKA);
+    const res = try execute(allocator, ecrecover_addr, &input, precompiles.ECRECOVER_GAS, .OSAKA);
     defer allocator.free(res.output);
     try std.testing.expectEqual(@as(usize, 32), res.output.len);
     try std.testing.expectEqualSlices(u8, &([_]u8{0} ** 12), res.output[0..12]);
@@ -135,5 +81,5 @@ test "precompile_compat ecrecover accepts high-s and matches the Zig recovery" {
         input[96..128],
         input[63],
     );
-    try std.testing.expectEqualSlices(u8, &signer.bytes, &secp256k1_c.addressFromPubkey(&zig_pubkey).bytes);
+    try std.testing.expectEqualSlices(u8, &signer.bytes, &precompiles.secp256k1_c.addressFromPubkey(&zig_pubkey).bytes);
 }

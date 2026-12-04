@@ -2163,3 +2163,113 @@ test "plain EOA transfer keeps fast path when console_logs buffer is attached" {
     try std.testing.expectEqual(@as(u256, 500), try sm.getBalance(r1_recipient));
     try std.testing.expectEqual(@as(u256, 21_000), receipt.gas_used);
 }
+
+const NestedEcrecoverResult = struct {
+    success: u256,
+    return_size: u256,
+    word: u256,
+};
+
+/// Runs a contract that STATICCALLs ECRECOVER (0x01) with calldata[0..128] as
+/// input and calldata[128..160] as call gas, then stores the call's success
+/// flag, RETURNDATASIZE and first output word in slots 0, 1 and 2.
+fn runNestedEcrecover(input: *const [128]u8, call_gas: u64) !NestedEcrecoverResult {
+    const allocator = std.testing.allocator;
+    var sm = try state_manager.StateManager.init(allocator, null);
+    defer sm.deinit();
+    var adapter = host_adapter.HostAdapter{ .state = &sm };
+
+    const sender = primitives.Address.fromU256(0xA11CE);
+    const contract = primitives.Address.fromU256(0xEC0);
+    try sm.setBalance(sender, 1_000_000_000);
+    try sm.setCode(contract, &.{
+        0x60, 0x80, 0x60, 0x00, 0x60, 0x00, 0x37, // CALLDATACOPY(0, 0, 128)
+        0x60, 0x20, 0x60, 0x80, 0x60, 0x80, 0x60, 0x00, 0x60, 0x01, // ret 0x80..0xa0, args 0..128, to 0x01
+        0x60, 0x80, 0x35, 0xfa, // gas = CALLDATALOAD(128); STATICCALL
+        0x60, 0x00, 0x55, // SSTORE(0, success)
+        0x3d, 0x60, 0x01, 0x55, // SSTORE(1, RETURNDATASIZE)
+        0x60, 0x80, 0x51, 0x60, 0x02, 0x55, // SSTORE(2, MLOAD(0x80))
+        0x00,
+    });
+
+    var calldata: [160]u8 = undefined;
+    @memcpy(calldata[0..128], input);
+    std.mem.writeInt(u256, calldata[128..160], call_gas, .big);
+
+    var receipt = try tx_processor.processTransaction(allocator, &sm, adapter.hostInterface(), sender, makeLegacyTx(.{
+        .to = contract,
+        .value = 0,
+        .data = &calldata,
+        .gas_limit = 200_000,
+        .gas_price = 1,
+        .nonce = 0,
+    }), defaultBlockContext());
+    defer receipt.deinit(allocator);
+    try std.testing.expect(receipt.status.?.success);
+    return .{
+        .success = try sm.getStorage(contract, 0),
+        .return_size = try sm.getStorage(contract, 1),
+        .word = try sm.getStorage(contract, 2),
+    };
+}
+
+test "nested STATICCALL to ecrecover (0x01) recovers low-s and high-s signers like Voltaire" {
+    const private_key = [_]u8{0x42} ** 32;
+    const message_hash = [_]u8{0x7E} ** 32;
+    const signature = try crypto.Crypto.unaudited_signHash(message_hash, private_key);
+    const signer = (try crypto.Crypto.unaudited_getPublicKey(private_key)).toAddress();
+    const secp256k1_n: u256 = 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD0364141;
+
+    for ([_]bool{ false, true }) |high_s| {
+        var input = [_]u8{0} ** 128;
+        @memcpy(input[0..32], &message_hash);
+        const parity = signature.recoveryId();
+        // (r, n - s) with the other parity is the same signature in high-s form.
+        input[63] = 27 + (if (high_s) 1 - parity else parity);
+        std.mem.writeInt(u256, input[64..96], signature.r, .big);
+        std.mem.writeInt(u256, input[96..128], if (high_s) secp256k1_n - signature.s else signature.s, .big);
+
+        // The pure-Zig Voltaire recovery is the reference for the native path.
+        const reference = try crypto.secp256k1.recoverPubkeyAllowHighS(
+            input[0..32],
+            input[64..96],
+            input[96..128],
+            input[63],
+        );
+        var digest: [32]u8 = undefined;
+        std.crypto.hash.sha3.Keccak256.hash(&reference, &digest, .{});
+        try std.testing.expectEqualSlices(u8, &signer.bytes, digest[12..32]);
+
+        const result = try runNestedEcrecover(&input, 3000);
+        try std.testing.expectEqual(@as(u256, 1), result.success);
+        try std.testing.expectEqual(@as(u256, 32), result.return_size);
+        try std.testing.expectEqual(signer.toU256(), result.word);
+    }
+}
+
+test "nested STATICCALL to ecrecover (0x01) fails below 3000 gas and returns empty output on malformed input" {
+    const private_key = [_]u8{0x42} ** 32;
+    const message_hash = [_]u8{0x7E} ** 32;
+    const signature = try crypto.Crypto.unaudited_signHash(message_hash, private_key);
+    var input = [_]u8{0} ** 128;
+    @memcpy(input[0..32], &message_hash);
+    input[63] = 27 + signature.recoveryId();
+    std.mem.writeInt(u256, input[64..96], signature.r, .big);
+    std.mem.writeInt(u256, input[96..128], signature.s, .big);
+
+    // OutOfGas consumes the forwarded gas and reports failure to the caller.
+    const starved = try runNestedEcrecover(&input, 2999);
+    try std.testing.expectEqual(@as(u256, 0), starved.success);
+    try std.testing.expectEqual(@as(u256, 0), starved.return_size);
+
+    var bad_v = input;
+    bad_v[63] = 29;
+    var zero_r = input;
+    @memset(zero_r[64..96], 0);
+    for ([_][128]u8{ bad_v, zero_r }) |malformed| {
+        const result = try runNestedEcrecover(&malformed, 3000);
+        try std.testing.expectEqual(@as(u256, 1), result.success);
+        try std.testing.expectEqual(@as(u256, 0), result.return_size);
+        try std.testing.expectEqual(@as(u256, 0), result.word);
+    }
+}

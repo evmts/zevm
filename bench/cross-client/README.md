@@ -154,9 +154,27 @@ on timing precision. Full tables: [`results/2026-11-29-smoke/tables.md`](results
 |---|---|
 | All clients agree on consensus in both modes and across a restart | Every run completed; the harness throws on any `VALID`, head hash, or state root mismatch |
 | No client lost a block across a graceful restart | `restart.blocksLost` is 0 for zevm, geth, reth, reth-durable, nethermind in `on-disk-restart-20k-1round.json` |
-| ZEVM re-executed the whole chain on the first payload after a `--datadir` restart | `cold_accounts_1000tx`: 2,222 ms on ZEVM against 54 to 453 ms on the other clients; telemetry `stateReplay` 2,094 ms of a 2,249 ms block in `zevm-profile-on-disk-restart-20k-before-fix.json`. Fixed in `src/node/runtime.zig` (`copyCanonicalHeadState`); the after-fix timing has not been measured |
+| ZEVM re-executed the whole chain on the first payload after a `--datadir` restart | `cold_accounts_1000tx`: 2,222 ms on ZEVM against 54 to 453 ms on the other clients; telemetry `stateReplay` 2,094 ms of a 2,249 ms block in `zevm-profile-on-disk-restart-20k-before-fix.json`. Fixed in `src/node/runtime.zig` (`copyCanonicalHeadState`); measured on 2026-12-03 below |
 | ZEVM `--datadir` adds a state-sized cost to every mutating RPC | With 20,000 accounts and 20,000 slots, `engine_newPayloadV3` wall time exceeds the telemetry block total by 17 to 45 ms on every pre-restart block, and `engine_forkchoiceUpdatedV3` costs 22 to 177 ms against 0.6 to 10 ms in RAM mode |
 | ZEVM restart is fast at this size | Ready 0.3 s after restart with a 9 MiB datadir; Reth 0.7 s, Reth durable 1.5 s, Nethermind 23.9 s, Geth 29.5 s (Docker start included for those four, under load) |
+
+## 2026-12-03 ZEVM before/after runs (load 12 to 19)
+
+ZEVM-only runs on the same 16-core arm64 Mac, `before` = commit `7f48c64e`, `after` = native ECRECOVER and warm
+engine trie caches. Files: [`results/2026-12-03-perf-v2/`](results/2026-12-03-perf-v2/). The load is below the
+core count, but other jobs shared the host; compare only the paired rows.
+
+| Block (`engine_newPayloadV3`, ms) | before | after | Note |
+|---|---:|---:|---|
+| `precompile_ecrecover_4k`, in-RAM, median of 3, two pairs | 209, 202 | 130, 133 | ECRECOVER on libsecp256k1 in nested calls |
+| `precompile_modexp256_5k`, same runs | 56, 57 | 53, 53 | Unchanged code; noise level |
+| `precompile_bn254mul_2k`, same runs | 89, 91 | 85, 89 | Unchanged code; noise level |
+| `cold_accounts_1000tx`, first block after a 20k restart | 109.5 | 153.1 | Both builds rebuild the tries once; one round, noise |
+| `cold_erc20_500tx`, second block after the restart | 84.2 | 37.5 | Telemetry total 63.6 to 15.7 ms; account leaves hashed 20,069 to 66 |
+
+The 888 ms `stateRoot` of the 2026-11-29 profile was nested inside the 2,094 ms `stateReplay`: it summed the
+state roots of the replayed blocks. With the replay gone, a cold rebuild of the 20,000-account trie costs about
+6 to 24 ms and the 20,000-slot storage trie about 20 to 50 ms, paid once on the first block after a restart.
 
 ## ZEVM Built-in Telemetry & Perfetto Tracing
 

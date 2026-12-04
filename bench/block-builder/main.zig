@@ -5,6 +5,19 @@ const guillotine_mini = @import("guillotine_mini");
 const zevm = @import("zevm");
 const harness = @import("harness");
 
+/// RLP string of `value`'s minimal big-endian bytes (value > 0).
+fn rlpUint(allocator: std.mem.Allocator, value: u256) ![]const u8 {
+    var be: [32]u8 = undefined;
+    std.mem.writeInt(u256, &be, value, .big);
+    const start = 32 - (256 - @clz(value) + 7) / 8;
+    const bytes = be[start..];
+    if (bytes.len == 1 and bytes[0] < 0x80) return allocator.dupe(u8, bytes);
+    const out = try allocator.alloc(u8, bytes.len + 1);
+    out[0] = 0x80 + @as(u8, @intCast(bytes.len));
+    @memcpy(out[1..], bytes);
+    return out;
+}
+
 fn makeAddress(seed: u64) primitives.Address {
     var addr = primitives.Address.ZERO;
     std.mem.writeInt(u64, addr.bytes[12..20], seed, .big);
@@ -233,6 +246,104 @@ pub fn main() !void {
         try runner.run("block_builder/compute_state_root_64", &ctx, struct {
             fn f(c: *Ctx) !void {
                 const root = try zevm.block_builder.computeStateRoot(c.allocator, c.sm);
+                std.mem.doNotOptimizeAway(&root);
+            }
+        }.f, .{});
+    }
+
+    // 5. State root over 20,000 accounts through the incremental account trie:
+    // cold (empty cache, as after a --datadir restart) and warm (1,000 changed).
+    {
+        var sm = try state_manager.StateManager.init(allocator, null);
+        defer sm.deinit();
+        const account_count = 20_000;
+        for (0..account_count) |i| {
+            const addr = makeAddress(10_000 + i);
+            try sm.setBalance(addr, (i + 1) * 1_000_000_000);
+            try sm.setNonce(addr, i % 7);
+        }
+        sm.commit();
+
+        const Ctx = struct {
+            allocator: std.mem.Allocator,
+            sm: *state_manager.StateManager,
+            cache: zevm.account_trie_cache.AccountTrieCache,
+            tick: u64 = 0,
+        };
+        var ctx = Ctx{
+            .allocator = allocator,
+            .sm = &sm,
+            .cache = zevm.account_trie_cache.AccountTrieCache.init(allocator),
+        };
+        defer ctx.cache.deinit();
+
+        try runner.run("block_builder/state_root_cold_trie_20k_accounts", &ctx, struct {
+            fn f(c: *Ctx) !void {
+                c.cache.invalidate();
+                const root = try zevm.block_builder.computeStateRootWithCaches(c.allocator, c.sm, .{
+                    .account_trie_cache = &c.cache,
+                });
+                std.mem.doNotOptimizeAway(&root);
+            }
+        }.f, .{});
+
+        try runner.run("block_builder/state_root_warm_trie_20k_accounts_1k_changed", &ctx, struct {
+            fn f(c: *Ctx) !void {
+                c.tick += 1;
+                for (0..1000) |i| {
+                    try c.sm.setBalance(makeAddress(10_000 + i * 20), c.tick * 1_000 + i);
+                }
+                const root = try zevm.block_builder.computeStateRootWithCaches(c.allocator, c.sm, .{
+                    .account_trie_cache = &c.cache,
+                });
+                std.mem.doNotOptimizeAway(&root);
+            }
+        }.f, .{});
+    }
+
+    // 6. Storage root of one 20,000-slot account: batch build vs a cold
+    // StorageTrieCache build (the first block after a restart pays one of them).
+    {
+        var slots = std.AutoHashMap(u256, u256).init(allocator);
+        defer slots.deinit();
+        for (0..20_000) |i| try slots.put(i * 7 + 3, i + 1);
+
+        const Ctx = struct {
+            allocator: std.mem.Allocator,
+            slots: *std.AutoHashMap(u256, u256),
+            cache: zevm.block_builder.StorageTrieCache,
+        };
+        var ctx = Ctx{
+            .allocator = allocator,
+            .slots = &slots,
+            .cache = zevm.block_builder.StorageTrieCache.init(allocator),
+        };
+        defer ctx.cache.deinit();
+
+        try runner.run("block_builder/storage_root_20k_slots_batch", &ctx, struct {
+            fn f(c: *Ctx) !void {
+                var arena = std.heap.ArenaAllocator.init(c.allocator);
+                defer arena.deinit();
+                const a = arena.allocator();
+                const keys = try a.alloc([]const u8, c.slots.count());
+                const values = try a.alloc([]const u8, c.slots.count());
+                var i: usize = 0;
+                var it = c.slots.iterator();
+                while (it.next()) |kv| : (i += 1) {
+                    const key = try a.alloc(u8, 32);
+                    std.mem.writeInt(u256, key[0..32], kv.key_ptr.*, .big);
+                    keys[i] = key;
+                    values[i] = try rlpUint(a, kv.value_ptr.*);
+                }
+                const root = try primitives.TrieHash.secure_trie_root(a, keys, values);
+                std.mem.doNotOptimizeAway(&root);
+            }
+        }.f, .{});
+
+        try runner.run("block_builder/storage_root_20k_slots_cold_trie_cache", &ctx, struct {
+            fn f(c: *Ctx) !void {
+                c.cache.invalidateAll();
+                const root = try c.cache.computeRoot(primitives.Address.ZERO, c.slots);
                 std.mem.doNotOptimizeAway(&root);
             }
         }.f, .{});

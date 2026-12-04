@@ -236,6 +236,14 @@ pub fn build(b: *std.Build) void {
     const run_mod_tests = b.addRunArtifact(mod_tests);
     run_mod_tests.step.dependOn(launch_policy_preflight_step);
 
+    const precompiles_tests = b.addTest(.{
+        .root_module = modules.precompiles_mod,
+        .filters = test_filters,
+    });
+    linkRustSupport(precompiles_tests, target, rust_crypto);
+    const run_precompiles_tests = b.addRunArtifact(precompiles_tests);
+    run_precompiles_tests.step.dependOn(launch_policy_preflight_step);
+
     const c_bindings_test_mod = createCBindingsModule(b, target, optimize, modules);
     const c_bindings_tests = b.addTest(.{
         .root_module = c_bindings_test_mod,
@@ -412,6 +420,7 @@ pub fn build(b: *std.Build) void {
         test_step.dependOn(&run_c_abi_fuzz_tests.step);
     }
     test_step.dependOn(&run_mod_tests.step);
+    test_step.dependOn(&run_precompiles_tests.step);
     test_step.dependOn(&run_c_bindings_tests.step);
     test_step.dependOn(&run_qualification_check_tests.step);
     test_step.dependOn(&run_dependency_preflight_tests.step);
@@ -1048,8 +1057,19 @@ fn createModuleSet(
     const state_manager_mod = voltaire.module("state-manager");
     const blockchain_mod = voltaire.module("blockchain");
     const crypto_mod = voltaire.module("crypto");
-    const precompiles_mod = voltaire.module("precompiles");
     const jsonrpc_mod = voltaire.module("jsonrpc");
+    // Every ZEVM module, guillotine-mini and Guillotine import this one
+    // `precompiles` module: Voltaire's table with ECRECOVER on libsecp256k1.
+    const precompiles_mod = b.createModule(.{
+        .root_source_file = b.path("src/native_precompiles.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "primitives", .module = primitives_mod },
+            .{ .name = "crypto", .module = crypto_mod },
+            .{ .name = "voltaire_precompiles", .module = voltaire.module("precompiles") },
+        },
+    });
 
     const zevm_build_options = b.addOptions();
     zevm_build_options.addOption(bool, "default_use_guillotine", default_use_guillotine);

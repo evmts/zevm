@@ -1,7 +1,7 @@
 const std = @import("std");
 const primitives = @import("primitives");
 const crypto = @import("crypto");
-const secp256k1_c = @import("secp256k1_c.zig");
+const precompiles = @import("precompiles");
 
 pub const CELLS_PER_EXT_BLOB: usize = 128;
 pub const MAX_BLOBS_PER_TRANSACTION: usize = 6;
@@ -1107,7 +1107,7 @@ fn recoverSignerForFork(
 ) !primitives.Address {
     if (recovery_id > 1) return error.InvalidRecoveryId;
     // EIP-2 (Homestead): s <= n / 2. Frontier: any r and s in [1, n - 1].
-    return secp256k1_c.recoverAddress(&signing_hash, &r, &s, recovery_id, !fork.isAtLeast(.HOMESTEAD));
+    return precompiles.secp256k1_c.recoverAddress(&signing_hash, &r, &s, recovery_id, !fork.isAtLeast(.HOMESTEAD));
 }
 
 fn typedSigningHash(

@@ -19,7 +19,7 @@ pub const tx_processor = @import("tx_processor.zig");
 pub const evm_backend = @import("evm_backend.zig");
 pub const guillotine_backend = evm_backend.guillotine_backend;
 pub const transaction_encoding = @import("transaction_encoding.zig");
-pub const secp256k1_c = @import("secp256k1_c.zig");
+pub const secp256k1_c = @import("precompiles").secp256k1_c;
 pub const block_builder = @import("block_builder.zig");
 pub const blob_fee = @import("blob_fee.zig");
 pub const blob_kzg = @import("blob_kzg.zig");
@@ -79,7 +79,6 @@ test {
         _ = @import("guillotine_backend.zig");
     }
     _ = @import("transaction_encoding.zig");
-    _ = @import("secp256k1_c.zig");
     _ = @import("precompile_compat.zig");
     _ = @import("node/sender_recovery.zig");
     _ = @import("hardfork_schedule.zig");
