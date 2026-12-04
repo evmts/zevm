@@ -4,8 +4,9 @@
 #
 # Build from the repository root:
 #   docker build -f bench/cross-client/Dockerfile.zevm \
-#     --build-context voltaire=../voltaire \
-#     --build-context guillotine_mini=../guillotine-mini \
+#     --build-context voltaire=.deps/voltaire \
+#     --build-context guillotine_mini=.deps/guillotine-mini \
+#     --build-context guillotine=.deps/guillotine \
 #     -t zevm-bench:local .
 
 FROM alpine:3.23 AS builder
@@ -25,16 +26,16 @@ RUN set -eu; \
     ln -s /opt/zig/zig /usr/local/bin/zig; \
     rm -f /tmp/zig.tar.xz
 
-WORKDIR /src
-COPY --from=guillotine_mini build.zig build.zig.zon ./guillotine-mini/
-COPY --from=guillotine_mini src ./guillotine-mini/src
-COPY --from=guillotine_mini examples ./guillotine-mini/examples
-COPY --from=guillotine_mini test/differential ./guillotine-mini/test/differential
-COPY --from=voltaire build.zig build.zig.zon Cargo.toml Cargo.lock ./voltaire/
-COPY --from=voltaire packages/voltaire-zig ./voltaire/packages/voltaire-zig
-COPY --from=voltaire scripts/filter-wasm-archive.py ./voltaire/scripts/filter-wasm-archive.py
-
 WORKDIR /src/zevm
+COPY --from=guillotine_mini build.zig build.zig.zon ./.deps/guillotine-mini/
+COPY --from=guillotine_mini src ./.deps/guillotine-mini/src
+COPY --from=guillotine_mini examples ./.deps/guillotine-mini/examples
+COPY --from=guillotine_mini test/differential ./.deps/guillotine-mini/test/differential
+COPY --from=guillotine src ./.deps/guillotine/src
+COPY --from=voltaire build.zig build.zig.zon Cargo.toml Cargo.lock ./.deps/voltaire/
+COPY --from=voltaire packages/voltaire-zig ./.deps/voltaire/packages/voltaire-zig
+COPY --from=voltaire scripts/filter-wasm-archive.py ./.deps/voltaire/scripts/filter-wasm-archive.py
+
 COPY build.zig build.zig.zon LICENSE README.md native-dependencies.json ./
 COPY include ./include
 COPY npm ./npm

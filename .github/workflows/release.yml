@@ -24,6 +24,7 @@ jobs:
     outputs:
       voltaire: ${{ steps.pins.outputs.voltaire }}
       guillotine: ${{ steps.pins.outputs.guillotine }}
+      guillotine_full: ${{ steps.pins.outputs.guillotine_full }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -38,7 +39,7 @@ jobs:
           node npm/zevm/scripts/verify-release.cjs
       - id: pins
         run: |
-          jq -er '"voltaire=" + .voltaire.revision, "guillotine=" + .["guillotine-mini"].revision' native-dependencies.json >> "$GITHUB_OUTPUT"
+          jq -er '"voltaire=" + .voltaire.revision, "guillotine=" + .["guillotine-mini"].revision, "guillotine_full=" + .guillotine.revision' native-dependencies.json >> "$GITHUB_OUTPUT"
 
   native:
     needs: prepare
@@ -90,6 +91,12 @@ jobs:
           repository: evmts/guillotine-mini
           ref: ${{ needs.prepare.outputs.guillotine }}
           path: zevm/.deps/guillotine-mini
+          persist-credentials: false
+      - uses: actions/checkout@v7
+        with:
+          repository: evmts/guillotine
+          ref: ${{ needs.prepare.outputs.guillotine_full }}
+          path: zevm/.deps/guillotine
           persist-credentials: false
       - uses: mlugg/setup-zig@v2.2.1
         with:

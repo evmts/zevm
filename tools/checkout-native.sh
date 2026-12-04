@@ -26,8 +26,8 @@ cd "$(dirname "$0")/.."
 deps_dir=.deps
 manifest=native-dependencies.json
 url_base=${ZEVM_NATIVE_URL_BASE:-https://github.com}
-required=(voltaire guillotine-mini)
-with_guillotine=${ZEVM_WITH_GUILLOTINE:-0}
+required=(voltaire guillotine-mini guillotine)
+with_guillotine=${ZEVM_WITH_GUILLOTINE:-1}
 guillotine_only=0
 # Build inputs that the pinned Voltaire commit records as git submodules:
 # "<parent path under .deps> <path in parent> <owner/repo>". Order matters: a
@@ -268,5 +268,6 @@ if [ "$status_only" = 0 ]; then
 fi
 if [ "$guillotine_only" = 0 ]; then
   for name in "${required[@]}"; do sync_dependency "$name"; done
+else
+  sync_dependency guillotine
 fi
-if [ "$with_guillotine" = 1 ]; then sync_dependency guillotine; fi

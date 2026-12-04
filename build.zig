@@ -40,14 +40,19 @@ pub fn build(b: *std.Build) void {
     ) orelse (if (optimize != .Debug) optimize else .ReleaseFast);
     const test_filter = b.option([]const u8, "test-filter", "Run matching ZEVM module tests (e.g. safety_rpc_fuzz_test)");
     const test_filters: []const []const u8 = if (test_filter) |filter| &.{filter} else &.{};
-    const evm_backend_opt = b.option([]const u8, "evm-backend", "Default EVM backend: guillotine-mini (default) or guillotine") orelse "guillotine-mini";
+    const target_supports_guillotine = !target.result.cpu.arch.isWasm() and target.result.ptrBitWidth() >= 64;
+    const evm_backend_opt = b.option(
+        []const u8,
+        "evm-backend",
+        "Default native EVM backend: guillotine (default on 64-bit native) or guillotine-mini",
+    ) orelse (if (target_supports_guillotine) "guillotine" else "guillotine-mini");
     const default_use_guillotine = if (std.mem.eql(u8, evm_backend_opt, "guillotine-mini"))
         false
     else if (std.mem.eql(u8, evm_backend_opt, "guillotine"))
-        true
+        target_supports_guillotine
     else
         std.debug.panic("unsupported -Devm-backend={s} (expected 'guillotine-mini' or 'guillotine')", .{evm_backend_opt});
-    const enable_guillotine = (b.option(bool, "enable-guillotine", "Compile the optional Guillotine EVM backend") orelse false) or default_use_guillotine;
+    const enable_guillotine = ((b.option(bool, "enable-guillotine", "Compile the Guillotine EVM backend (default: true on 64-bit native)") orelse default_use_guillotine) or default_use_guillotine) and target_supports_guillotine;
     const guillotine_path_opt = b.option(
         []const u8,
         "guillotine-path",
@@ -905,8 +910,8 @@ fn resolveGuillotineRoot(b: *std.Build, override: ?[]const u8) std.Build.LazyPat
     const probe = root.path(b, "src/evm.zig").getPath(b);
     std.fs.cwd().access(probe, .{}) catch {
         std.debug.panic(
-            "Guillotine sources not found at {s}; run `bash tools/checkout-native.sh --with-guillotine` " ++
-                "or pass -Dguillotine-path=<checkout>",
+            "Guillotine sources not found at {s}; run `bash tools/checkout-native.sh` " ++
+                "or pass -Dguillotine-path=<checkout> (or -Devm-backend=guillotine-mini)",
             .{root.getPath(b)},
         );
     };

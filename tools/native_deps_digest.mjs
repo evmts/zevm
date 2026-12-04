@@ -16,7 +16,7 @@ import { dirname, join, relative } from "node:path"
 const root = join(dirname(new URL(import.meta.url).pathname), "..")
 const out = process.argv[2] ?? ".native-deps.digest"
 
-const dependencies = ["voltaire", "guillotine-mini"]
+const dependencies = ["voltaire", "guillotine-mini", "guillotine"]
 const skipDirs = new Set([
   ".git", ".jj", ".zig-cache", "zig-cache", "zig-out", "target", "node_modules",
   ".smithers", ".flows", ".worktrees", ".cache", "dist", "docs", "skills",
