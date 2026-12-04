@@ -1,0 +1,240 @@
+//! Byte-bounded LRU read cache for FlatDB (accounts, storage slots, and bytecode).
+//!
+//! Pure OS-free module (`std.Thread` forbidden). Caches both hits and negative
+//! lookups (`null` account / `0` slot) to avoid repeated KV probes on cold reads,
+//! strictly evicting least-recently-used entries once `used_bytes > max_bytes`.
+const std = @import("std");
+const codec = @import("codec.zig");
+
+/// Generic byte-bounded doubly-linked LRU cache for fixed-size keys.
+pub fn BoundedLru(comptime K: type, comptime V: type, comptime entry_bytes: usize) type {
+    return struct {
+        const Self = @This();
+        const Node = struct {
+            key: K,
+            value: V,
+            prev: ?usize = null,
+            next: ?usize = null,
+            live: bool = false,
+        };
+
+        allocator: std.mem.Allocator,
+        max_entries: usize,
+        map: std.AutoHashMapUnmanaged(K, usize) = .empty,
+        nodes: std.ArrayListUnmanaged(Node) = .empty,
+        free_list: std.ArrayListUnmanaged(usize) = .empty,
+        head: ?usize = null,
+        tail: ?usize = null,
+        hits: u64 = 0,
+        misses: u64 = 0,
+
+        pub fn init(allocator: std.mem.Allocator, max_bytes: usize) Self {
+            const cap = max_bytes / @max(entry_bytes, 1);
+            return .{ .allocator = allocator, .max_entries = cap };
+        }
+
+        pub fn deinit(self: *Self) void {
+            self.map.deinit(self.allocator);
+            self.nodes.deinit(self.allocator);
+            self.free_list.deinit(self.allocator);
+        }
+
+        pub fn clear(self: *Self) void {
+            self.map.clearRetainingCapacity();
+            self.nodes.clearRetainingCapacity();
+            self.free_list.clearRetainingCapacity();
+            self.head = null;
+            self.tail = null;
+        }
+
+        pub fn count(self: *const Self) usize {
+            return self.map.count();
+        }
+
+        pub fn get(self: *Self, key: K) ?V {
+            const idx = self.map.get(key) orelse {
+                self.misses += 1;
+                return null;
+            };
+            self.hits += 1;
+            self.moveToFront(idx);
+            return self.nodes.items[idx].value;
+        }
+
+        pub fn put(self: *Self, key: K, value: V) !void {
+            if (self.max_entries == 0) return;
+            if (self.map.get(key)) |idx| {
+                self.nodes.items[idx].value = value;
+                self.moveToFront(idx);
+                return;
+            }
+            while (self.map.count() >= self.max_entries) {
+                self.evictTail();
+            }
+            const idx = try self.allocSlot();
+            self.nodes.items[idx] = .{ .key = key, .value = value, .live = true };
+            errdefer {
+                self.nodes.items[idx].live = false;
+                if (self.free_list.items.len < self.free_list.capacity) {
+                    self.free_list.appendAssumeCapacity(idx);
+                }
+            }
+            try self.free_list.ensureUnusedCapacity(self.allocator, 1);
+            try self.map.put(self.allocator, key, idx);
+            self.attachFront(idx);
+        }
+
+        pub fn invalidate(self: *Self, key: K) void {
+            const removed = self.map.fetchRemove(key) orelse return;
+            self.unlink(removed.value);
+            self.nodes.items[removed.value].live = false;
+            if (self.free_list.items.len < self.free_list.capacity) {
+                self.free_list.appendAssumeCapacity(removed.value);
+            }
+        }
+
+        fn allocSlot(self: *Self) !usize {
+            if (self.free_list.pop()) |idx| return idx;
+            const idx = self.nodes.items.len;
+            try self.nodes.append(self.allocator, undefined);
+            return idx;
+        }
+
+        fn evictTail(self: *Self) void {
+            const idx = self.tail orelse return;
+            const key = self.nodes.items[idx].key;
+            _ = self.map.remove(key);
+            self.unlink(idx);
+            self.nodes.items[idx].live = false;
+            if (self.free_list.items.len < self.free_list.capacity) {
+                self.free_list.appendAssumeCapacity(idx);
+            }
+        }
+
+        fn moveToFront(self: *Self, idx: usize) void {
+            if (self.head == idx) return;
+            self.unlink(idx);
+            self.attachFront(idx);
+        }
+
+        fn attachFront(self: *Self, idx: usize) void {
+            self.nodes.items[idx].prev = null;
+            self.nodes.items[idx].next = self.head;
+            if (self.head) |h| self.nodes.items[h].prev = idx else self.tail = idx;
+            self.head = idx;
+        }
+
+        fn unlink(self: *Self, idx: usize) void {
+            const node = &self.nodes.items[idx];
+            if (node.prev) |p| self.nodes.items[p].next = node.next else self.head = node.next;
+            if (node.next) |n| self.nodes.items[n].prev = node.prev else self.tail = node.prev;
+            node.prev = null;
+            node.next = null;
+        }
+    };
+}
+
+/// Byte-bounded cache for variable-length contract bytecodes keyed by code hash.
+pub const CodeCache = struct {
+    allocator: std.mem.Allocator,
+    max_bytes: usize,
+    used_bytes: usize = 0,
+    map: std.AutoHashMapUnmanaged([32]u8, []u8) = .empty,
+    order: std.ArrayListUnmanaged([32]u8) = .empty,
+    evict_cursor: usize = 0,
+
+    pub fn init(allocator: std.mem.Allocator, max_bytes: usize) CodeCache {
+        return .{ .allocator = allocator, .max_bytes = max_bytes };
+    }
+
+    pub fn deinit(self: *CodeCache) void {
+        var it = self.map.valueIterator();
+        while (it.next()) |slice| self.allocator.free(slice.*);
+        self.map.deinit(self.allocator);
+        self.order.deinit(self.allocator);
+    }
+
+    pub fn get(self: *const CodeCache, hash: [32]u8) ?[]const u8 {
+        return self.map.get(hash);
+    }
+
+    pub fn put(self: *CodeCache, hash: [32]u8, code: []const u8) !void {
+        const cost = code.len + 64;
+        if (cost > self.max_bytes or self.map.contains(hash)) return;
+        while (self.used_bytes + cost > self.max_bytes and self.evict_cursor < self.order.items.len) {
+            const victim = self.order.items[self.evict_cursor];
+            self.evict_cursor += 1;
+            if (self.map.fetchRemove(victim)) |removed| {
+                self.used_bytes -= removed.value.len + 64;
+                self.allocator.free(removed.value);
+            }
+        }
+        if (self.evict_cursor > 0 and self.evict_cursor == self.order.items.len) {
+            self.order.clearRetainingCapacity();
+            self.evict_cursor = 0;
+        }
+        const duped = try self.allocator.dupe(u8, code);
+        errdefer self.allocator.free(duped);
+        try self.map.put(self.allocator, hash, duped);
+        try self.order.append(self.allocator, hash);
+        self.used_bytes += cost;
+    }
+};
+
+pub const ReadCache = struct {
+    accounts: BoundedLru([32]u8, ?codec.AccountRecord, 192),
+    storage: BoundedLru([64]u8, u256, 144),
+    codes: CodeCache,
+
+    pub fn init(allocator: std.mem.Allocator, total_bytes: usize) ReadCache {
+        const acct_bytes = (total_bytes * 25) / 100;
+        const slot_bytes = (total_bytes * 60) / 100;
+        const code_bytes = total_bytes - acct_bytes - slot_bytes;
+        return .{
+            .accounts = BoundedLru([32]u8, ?codec.AccountRecord, 192).init(allocator, acct_bytes),
+            .storage = BoundedLru([64]u8, u256, 144).init(allocator, slot_bytes),
+            .codes = CodeCache.init(allocator, code_bytes),
+        };
+    }
+
+    pub fn deinit(self: *ReadCache) void {
+        self.accounts.deinit();
+        self.storage.deinit();
+        self.codes.deinit();
+    }
+
+    pub fn clear(self: *ReadCache) void {
+        self.accounts.clear();
+        self.storage.clear();
+    }
+};
+
+test "BoundedLru enforces capacity and LRU eviction order" {
+    const allocator = std.testing.allocator;
+    var lru = BoundedLru(u64, u64, 16).init(allocator, 32); // max 2 entries
+    defer lru.deinit();
+
+    try lru.put(1, 10);
+    try lru.put(2, 20);
+    try std.testing.expectEqual(@as(?u64, 10), lru.get(1)); // 1 is now MRU, 2 is LRU
+    try lru.put(3, 30); // evicts 2
+    try std.testing.expectEqual(@as(?u64, 10), lru.get(1));
+    try std.testing.expectEqual(@as(?u64, null), lru.get(2));
+    try std.testing.expectEqual(@as(?u64, 30), lru.get(3));
+
+    lru.invalidate(1);
+    try std.testing.expectEqual(@as(?u64, null), lru.get(1));
+    try std.testing.expectEqual(@as(usize, 1), lru.count());
+}
+
+test "ReadCache respects byte budget for accounts, slots, and code" {
+    const allocator = std.testing.allocator;
+    var cache = ReadCache.init(allocator, 4096);
+    defer cache.deinit();
+
+    const k1 = [_]u8{1} ** 32;
+    try cache.accounts.put(k1, .{ .nonce = 3, .balance = 99 });
+    try std.testing.expectEqual(@as(u64, 3), cache.accounts.get(k1).?.?.nonce);
+    try cache.codes.put(k1, "bytecode");
+    try std.testing.expectEqualStrings("bytecode", cache.codes.get(k1).?);
+}

@@ -210,3 +210,24 @@ test "config file hardfork accepts mergeNetsplitBlock on a custom chain" {
     defer app_config.deinit(allocator);
     try std.testing.expectEqual(@as(?u64, 42), (try expectTrusted(app_config)).hardfork_config.merge_netsplit_block);
 }
+
+test "trusted --network defaults to file-based datadir and snap sync mode" {
+    var app_config = try config.load(allocator, &.{ "--network", "mainnet" });
+    defer app_config.deinit(allocator);
+    const trusted = try expectTrusted(app_config);
+    try std.testing.expect(trusted.datadir != null);
+    try std.testing.expect(std.mem.endsWith(u8, trusted.datadir.?, "mainnet"));
+    try std.testing.expectEqual(@import("cli.zig").SyncMode.snap, trusted.sync_mode);
+    try std.testing.expectEqual(config.DEFAULT_CACHE_MB, trusted.cache_mb);
+
+    var mem_cfg = try config.load(allocator, &.{ "--network", "sepolia", "--in-memory", "--sync-mode", "full", "--cache-mb", "512", "--era1-dir", "/tmp/era1" });
+    defer mem_cfg.deinit(allocator);
+    const mem_trusted = try expectTrusted(mem_cfg);
+    try std.testing.expectEqual(@as(?[]const u8, null), mem_trusted.datadir);
+    try std.testing.expectEqual(@import("cli.zig").SyncMode.full, mem_trusted.sync_mode);
+    try std.testing.expectEqual(@as(u32, 512), mem_trusted.cache_mb);
+    try std.testing.expectEqualStrings("/tmp/era1", mem_trusted.era1_dir.?);
+
+    try expectInvalid(&.{ "--network", "mainnet", "--datadir", "./d", "--in-memory" });
+    try expectInvalid(&.{ "--network", "mainnet", "--cache-mb", "8" });
+}

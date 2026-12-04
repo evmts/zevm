@@ -1,0 +1,431 @@
+//! O(diff) block commit: extracts dirty writes from Voltaire `StateManager`,
+//! runs parallel per-contract `PathTrie` updates via `platform.Executor`,
+//! verifies `state_root`, pushes a `flat.BlockLayer`, and calls `resetOverlay()`.
+//!
+//! Pure OS-free module (`std.fs` and `std.Thread` forbidden). Memory stays
+//! O(single_block_writes) regardless of total world state size.
+const std = @import("std");
+const primitives = @import("primitives");
+const state_manager = @import("state-manager");
+const executor_mod = @import("../platform/executor.zig");
+const flat_keys = @import("../flat/keys.zig");
+const flat_codec = @import("../flat/codec.zig");
+const flat_layer = @import("../flat/layer.zig");
+const flat_db = @import("../flat/flat_db.zig");
+const path_key = @import("../pathtrie/path_key.zig");
+const path_trie = @import("../pathtrie/trie.zig");
+const path_parallel = @import("../pathtrie/parallel.zig");
+const node_codec = @import("../pathtrie/node_codec.zig");
+
+pub const CommitInput = struct {
+    block_number: u64,
+    block_hash: [32]u8,
+    parent_hash: [32]u8,
+    expected_state_root: ?[32]u8 = null,
+    /// When true (Spurious Dragon+ / EIP-161), touched empty accounts are pruned.
+    prune_empty: bool = true,
+};
+
+/// Computes the state root of `sm`'s current dirty overlay atop `db` at
+/// `parent_hash` without pushing a layer or resetting `sm`. Used for
+/// pre-Byzantium per-transaction `receipt.root` commitments.
+pub fn computePreviewStateRoot(
+    allocator: std.mem.Allocator,
+    db: *flat_db.FlatDb,
+    exec: executor_mod.Executor,
+    sm: *state_manager.StateManager,
+    parent_hash: [32]u8,
+    prune_empty: bool,
+) ![32]u8 {
+    var scratch = flat_layer.BlockLayer.init(
+        allocator,
+        0,
+        [_]u8{0} ** 32,
+        parent_hash,
+        flat_codec.empty_trie_root,
+    );
+    defer scratch.deinit();
+    return buildLayerAndRoot(allocator, db, exec, sm, parent_hash, prune_empty, &scratch);
+}
+
+/// Commits one executed block's `StateManager` overlay into `db.layers` as an
+/// immutable `BlockLayer`, returning the computed canonical state root and
+/// resetting `sm`'s overlay so `StateManager` RAM returns to zero.
+pub fn commitBlock(
+    allocator: std.mem.Allocator,
+    db: *flat_db.FlatDb,
+    exec: executor_mod.Executor,
+    sm: *state_manager.StateManager,
+    input: CommitInput,
+) ![32]u8 {
+    var layer = flat_layer.BlockLayer.init(
+        allocator,
+        input.block_number,
+        input.block_hash,
+        input.parent_hash,
+        flat_codec.empty_trie_root,
+    );
+    errdefer layer.deinit();
+
+    const state_root = try buildLayerAndRoot(
+        allocator,
+        db,
+        exec,
+        sm,
+        input.parent_hash,
+        input.prune_empty,
+        &layer,
+    );
+    if (input.expected_state_root) |expected| {
+        if (!std.mem.eql(u8, &state_root, &expected)) return error.InvalidStateRoot;
+    }
+    layer.state_root = state_root;
+    try db.pushLayer(layer);
+    sm.resetOverlay();
+    return state_root;
+}
+
+const SlotWrite = struct {
+    slot_hash: [32]u8,
+    value: u256,
+};
+
+const StorageJob = struct {
+    account_hash: [32]u8,
+    store: ScratchStorageTrieStore,
+    mutations: []path_trie.Mutation,
+    rlp_bufs: [][33]u8,
+
+    fn deinit(self: *StorageJob, allocator: std.mem.Allocator) void {
+        self.store.deinit();
+        allocator.free(self.mutations);
+        allocator.free(self.rlp_bufs);
+    }
+};
+
+fn buildLayerAndRoot(
+    allocator: std.mem.Allocator,
+    db: *flat_db.FlatDb,
+    exec: executor_mod.Executor,
+    sm: *state_manager.StateManager,
+    parent_hash: [32]u8,
+    prune_empty: bool,
+    layer: *flat_layer.BlockLayer,
+) ![32]u8 {
+    var dirty_addrs = std.AutoHashMapUnmanaged(primitives.Address, void).empty;
+    defer dirty_addrs.deinit(allocator);
+    try collectDirtyAddresses(allocator, sm, &dirty_addrs);
+
+    try stageWipesAndCode(sm, layer);
+
+    var slots_by_acct = std.AutoHashMapUnmanaged([32]u8, std.ArrayListUnmanaged(SlotWrite)).empty;
+    defer {
+        var it = slots_by_acct.valueIterator();
+        while (it.next()) |list| list.deinit(allocator);
+        slots_by_acct.deinit(allocator);
+    }
+    try stageDirtyStorage(allocator, sm, layer, &slots_by_acct);
+
+    // Parallel per-contract storage trie merkleization via `platform.Executor`.
+    var storage_roots = std.AutoHashMapUnmanaged([32]u8, [32]u8).empty;
+    defer storage_roots.deinit(allocator);
+    try runParallelStorageTries(allocator, db, exec, parent_hash, layer, &slots_by_acct, &storage_roots);
+
+    return stageAccountsAndComputeRoot(
+        allocator,
+        db,
+        sm,
+        parent_hash,
+        prune_empty,
+        layer,
+        &dirty_addrs,
+        &storage_roots,
+    );
+}
+
+fn stageWipesAndCode(sm: *state_manager.StateManager, layer: *flat_layer.BlockLayer) !void {
+    var cleared_it = sm.clearedStorageAccounts();
+    while (cleared_it.next()) |addr| try layer.markStorageWiped(flat_keys.accountHash(addr.bytes));
+    var deleted_it = sm.deletedAccounts();
+    while (deleted_it.next()) |addr| try layer.markStorageWiped(flat_keys.accountHash(addr.bytes));
+    var code_it = sm.dirtyCode();
+    while (code_it.next()) |entry| {
+        if (entry.value_ptr.*.len > 0) {
+            try layer.putCode(flat_keys.keccak256(entry.value_ptr.*), entry.value_ptr.*);
+        }
+    }
+}
+
+fn stageDirtyStorage(
+    allocator: std.mem.Allocator,
+    sm: *state_manager.StateManager,
+    layer: *flat_layer.BlockLayer,
+    slots_by_acct: *std.AutoHashMapUnmanaged([32]u8, std.ArrayListUnmanaged(SlotWrite)),
+) !void {
+    var slot_it = sm.dirtyStorage();
+    while (slot_it.next()) |entry| {
+        const ah = flat_keys.accountHash(entry.address.bytes);
+        const sh = flat_keys.slotHash(entry.slot);
+        try layer.putStorage(flat_keys.storageKey(ah, sh), entry.value);
+        const gop = try slots_by_acct.getOrPut(allocator, ah);
+        if (!gop.found_existing) gop.value_ptr.* = .empty;
+        try gop.value_ptr.append(allocator, .{ .slot_hash = sh, .value = entry.value });
+    }
+}
+
+fn runParallelStorageTries(
+    allocator: std.mem.Allocator,
+    db: *flat_db.FlatDb,
+    exec: executor_mod.Executor,
+    parent_hash: [32]u8,
+    layer: *flat_layer.BlockLayer,
+    slots_by_acct: *const std.AutoHashMapUnmanaged([32]u8, std.ArrayListUnmanaged(SlotWrite)),
+    storage_roots: *std.AutoHashMapUnmanaged([32]u8, [32]u8),
+) !void {
+    const count = slots_by_acct.count();
+    if (count == 0) return;
+
+    var jobs = try std.ArrayListUnmanaged(StorageJob).initCapacity(allocator, count);
+    defer {
+        for (jobs.items) |*j| j.deinit(allocator);
+        jobs.deinit(allocator);
+    }
+    const batches = try allocator.alloc(path_parallel.StorageBatch, count);
+    defer allocator.free(batches);
+
+    var it = slots_by_acct.iterator();
+    while (it.next()) |entry| {
+        const ah = entry.key_ptr.*;
+        const writes = entry.value_ptr.items;
+        const muts = try allocator.alloc(path_trie.Mutation, writes.len);
+        errdefer allocator.free(muts);
+        const bufs = try allocator.alloc([33]u8, writes.len);
+        errdefer allocator.free(bufs);
+        for (writes, 0..) |w, i| {
+            muts[i] = .{
+                .key_hash = w.slot_hash,
+                .value = if (w.value == 0) null else flat_codec.encodeSlotRlp(&bufs[i], w.value),
+            };
+        }
+        jobs.appendAssumeCapacity(.{
+            .account_hash = ah,
+            .store = .{
+                .allocator = allocator,
+                .db = db,
+                .parent_hash = parent_hash,
+                .account_hash = ah,
+                .wiped = layer.wiped_storage.contains(ah),
+            },
+            .mutations = muts,
+            .rlp_bufs = bufs,
+        });
+    }
+
+    for (jobs.items, 0..) |*j, i| {
+        batches[i] = .{
+            .account_hash = j.account_hash,
+            .store = j.store.store(),
+            .mutations = j.mutations,
+        };
+    }
+
+    try path_parallel.updateStorageTries(allocator, exec, batches);
+
+    for (jobs.items, batches) |*j, b| {
+        try storage_roots.put(allocator, j.account_hash, b.result_root);
+        var sit = j.store.staged.iterator();
+        while (sit.next()) |e| {
+            try layer.putTrieStorage(e.key_ptr.*, e.value_ptr.*);
+        }
+    }
+}
+
+fn stageAccountsAndComputeRoot(
+    allocator: std.mem.Allocator,
+    db: *flat_db.FlatDb,
+    sm: *state_manager.StateManager,
+    parent_hash: [32]u8,
+    prune_empty: bool,
+    layer: *flat_layer.BlockLayer,
+    dirty_addrs: *const std.AutoHashMapUnmanaged(primitives.Address, void),
+    storage_roots: *const std.AutoHashMapUnmanaged([32]u8, [32]u8),
+) ![32]u8 {
+    var acct_muts = std.ArrayListUnmanaged(path_trie.Mutation).empty;
+    var acct_rlps = std.ArrayListUnmanaged([]u8).empty;
+    defer {
+        for (acct_rlps.items) |r| allocator.free(r);
+        acct_rlps.deinit(allocator);
+        acct_muts.deinit(allocator);
+    }
+
+    var addr_it = dirty_addrs.keyIterator();
+    while (addr_it.next()) |addr_ptr| {
+        const addr = addr_ptr.*;
+        const ah = flat_keys.accountHash(addr.bytes);
+        if (sm.isAccountDeleted(addr)) {
+            try layer.putAccount(ah, null);
+            try acct_muts.append(allocator, .{ .key_hash = ah, .value = null });
+            continue;
+        }
+        const live = try buildAccountRecord(db, layer, parent_hash, sm, addr, ah, storage_roots.get(ah));
+        if (prune_empty and live.isEmpty()) {
+            try layer.putAccount(ah, null);
+            try acct_muts.append(allocator, .{ .key_hash = ah, .value = null });
+            continue;
+        }
+        try layer.putAccount(ah, live);
+        var full_buf: [flat_codec.max_account_rlp_len]u8 = undefined;
+        const full_rlp = try allocator.dupe(u8, flat_codec.encodeFullAccount(&full_buf, live));
+        try acct_rlps.append(allocator, full_rlp);
+        try acct_muts.append(allocator, .{ .key_hash = ah, .value = full_rlp });
+    }
+
+    var acct_trie_store = LayerAccountTrieStore{
+        .db = db,
+        .parent_hash = parent_hash,
+        .layer = layer,
+    };
+    return path_trie.applyMutations(allocator, acct_trie_store.store(), acct_muts.items);
+}
+
+fn collectDirtyAddresses(
+    allocator: std.mem.Allocator,
+    sm: *state_manager.StateManager,
+    out: *std.AutoHashMapUnmanaged(primitives.Address, void),
+) !void {
+    var a_it = sm.dirtyAccounts();
+    while (a_it.next()) |e| try out.put(allocator, e.key_ptr.*, {});
+    var c_it = sm.dirtyCode();
+    while (c_it.next()) |e| try out.put(allocator, e.key_ptr.*, {});
+    var s_it = sm.dirtyStorage();
+    while (s_it.next()) |e| try out.put(allocator, e.address, {});
+    var w_it = sm.clearedStorageAccounts();
+    while (w_it.next()) |a| try out.put(allocator, a.*, {});
+    var d_it = sm.deletedAccounts();
+    while (d_it.next()) |a| try out.put(allocator, a.*, {});
+}
+
+fn buildAccountRecord(
+    db: *flat_db.FlatDb,
+    layer: *const flat_layer.BlockLayer,
+    parent_hash: [32]u8,
+    sm: *state_manager.StateManager,
+    addr: primitives.Address,
+    ah: [32]u8,
+    updated_storage_root: ?[32]u8,
+) !flat_codec.AccountRecord {
+    const prev = try db.getAccountByHash(parent_hash, ah);
+    const wiped = layer.wiped_storage.contains(ah);
+    const storage_root: [32]u8 = updated_storage_root orelse if (wiped)
+        node_codec.empty_trie_root
+    else if (prev) |p|
+        p.storage_root
+    else
+        node_codec.empty_trie_root;
+
+    const code = try sm.getCode(addr);
+    const code_hash: [32]u8 = if (code.len > 0) flat_keys.keccak256(code) else flat_codec.empty_code_hash;
+    return .{
+        .nonce = try sm.getNonce(addr),
+        .balance = try sm.getBalance(addr),
+        .storage_root = storage_root,
+        .code_hash = code_hash,
+    };
+}
+
+const LayerAccountTrieStore = struct {
+    db: *flat_db.FlatDb,
+    parent_hash: [32]u8,
+    layer: *flat_layer.BlockLayer,
+
+    const vtable = path_trie.Store.VTable{ .get = getVTable, .put = putVTable };
+
+    fn store(self: *LayerAccountTrieStore) path_trie.Store {
+        return .{ .ptr = @ptrCast(self), .vtable = &vtable };
+    }
+
+    fn getVTable(
+        ptr: *anyopaque,
+        nibbles: []const u8,
+        out: *std.ArrayList(u8),
+        allocator: std.mem.Allocator,
+    ) anyerror!bool {
+        const self: *LayerAccountTrieStore = @ptrCast(@alignCast(ptr));
+        const pk = path_key.encodePath(nibbles);
+        if (self.layer.trie_accounts.get(pk.slice())) |maybe| {
+            out.clearRetainingCapacity();
+            if (maybe) |bytes| {
+                try out.appendSlice(allocator, bytes);
+                return true;
+            }
+            return false;
+        }
+        return self.db.getTrieAccount(self.parent_hash, pk.slice(), out, allocator);
+    }
+
+    fn putVTable(ptr: *anyopaque, nibbles: []const u8, rlp: ?[]const u8) anyerror!void {
+        const self: *LayerAccountTrieStore = @ptrCast(@alignCast(ptr));
+        const pk = path_key.encodePath(nibbles);
+        try self.layer.putTrieAccount(pk.slice(), rlp);
+    }
+};
+
+/// Per-contract lock-free scratch store used by parallel storage trie workers.
+const ScratchStorageTrieStore = struct {
+    allocator: std.mem.Allocator,
+    db: *flat_db.FlatDb,
+    parent_hash: [32]u8,
+    account_hash: [32]u8,
+    wiped: bool,
+    staged: std.StringHashMapUnmanaged(?[]u8) = .empty,
+
+    const vtable = path_trie.Store.VTable{ .get = getVTable, .put = putVTable };
+
+    fn deinit(self: *ScratchStorageTrieStore) void {
+        var it = self.staged.iterator();
+        while (it.next()) |e| {
+            self.allocator.free(e.key_ptr.*);
+            if (e.value_ptr.*) |v| self.allocator.free(v);
+        }
+        self.staged.deinit(self.allocator);
+    }
+
+    fn store(self: *ScratchStorageTrieStore) path_trie.Store {
+        return .{ .ptr = @ptrCast(self), .vtable = &vtable };
+    }
+
+    fn getVTable(
+        ptr: *anyopaque,
+        nibbles: []const u8,
+        out: *std.ArrayList(u8),
+        allocator: std.mem.Allocator,
+    ) anyerror!bool {
+        const self: *ScratchStorageTrieStore = @ptrCast(@alignCast(ptr));
+        const sk = path_key.encodeStoragePath(self.account_hash, nibbles);
+        if (self.staged.get(sk.slice())) |maybe| {
+            out.clearRetainingCapacity();
+            if (maybe) |bytes| {
+                try out.appendSlice(allocator, bytes);
+                return true;
+            }
+            return false;
+        }
+        if (self.wiped) return false;
+        return self.db.getTrieStorage(self.parent_hash, self.account_hash, sk.slice(), out, allocator);
+    }
+
+    fn putVTable(ptr: *anyopaque, nibbles: []const u8, rlp: ?[]const u8) anyerror!void {
+        const self: *ScratchStorageTrieStore = @ptrCast(@alignCast(ptr));
+        const sk = path_key.encodeStoragePath(self.account_hash, nibbles);
+        const dup_val: ?[]u8 = if (rlp) |b| try self.allocator.dupe(u8, b) else null;
+        errdefer if (dup_val) |v| self.allocator.free(v);
+        if (self.staged.getPtr(sk.slice())) |existing| {
+            if (existing.*) |old| self.allocator.free(old);
+            existing.* = dup_val;
+            return;
+        }
+        const dup_key = try self.allocator.dupe(u8, sk.slice());
+        errdefer self.allocator.free(dup_key);
+        try self.staged.put(self.allocator, dup_key, dup_val);
+    }
+};

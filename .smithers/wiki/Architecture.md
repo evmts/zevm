@@ -34,7 +34,7 @@ flowchart TD
 
 ## Pluggable EVM Backend Seam
 
-`src/evm_backend.zig` abstracts EVM execution behind a typed backend interface (defaulting to `guillotine_mini` with support for external runners). This seam enables differential verification against reference interpreters and keeps `src/tx_processor.zig` decoupled from interpreter internals. See [[Execution-Engine]] and [[Formal-Verification-and-Fuzzing]].
+`src/evm_backend.zig` abstracts EVM execution behind a typed backend interface, defaulting to the full **Guillotine** performance EVM (`.deps/guillotine`) on 64-bit native targets and `guillotine_mini` on WASM/32-bit targets. This seam enables differential verification against reference interpreters and keeps `src/tx_processor.zig` decoupled from interpreter internals. See [[Execution-Engine]] and [[Formal-Verification-and-Fuzzing]].
 
 ## Zig 0.15.2 Ownership Rules
 
@@ -43,12 +43,13 @@ flowchart TD
 - Zero leaks enforced under `std.testing.allocator` across unit and fuzz suites.
 - No private top-level imported-symbol aliases (enforced by Uphill `style/no-private-import-aliases`).
 
-## Datadir Storage & History
+## Full-Node FlatDB Storage & Platform Seams
 
-`--datadir` keeps world state, canonical blocks, receipts and head metadata in one ordered key-value store under `<datadir>/kv/`.
+Full-node runs (`--network mainnet|sepolia|holesky|hoodi`, `--era1-dir`, or `StorageEngine.flat_lsm`) default to an on-disk datadir (`~/.zevm/<network>`) backed by a Nethermind-inspired, platform-injectable storage stack whose core modules are pure OS-free Zig (enforced by `zig build arch-purity-check`) and comptime-excluded from `zevm-light.wasm` (enforced by `tools/wasm_light_guard.mjs`):
 
-- `src/database/kv/db.zig` is a pure-Zig LSM tree: a write-ahead log, a skip-list memtable (`src/database/kv/memtable.zig`), immutable sorted tables (`src/database/kv/sstable.zig`), a manifest (`src/database/kv/manifest.zig`) and a byte-bounded block cache (`src/database/kv/block_cache.zig`). Memory is bounded by the memtable and cache budgets, not by the amount of state on disk.
-- `src/database/disk_store.zig` commits state writes, chain changes, history records and head metadata as one fsynced batch, so a crash leaves all of a commit or none of it. `src/database/keys.zig` defines the key schema. `src/database/disk_legacy.zig` converts the earlier WAL-plus-snapshot layout and archives its files under `legacy-v1/` without deleting them; `src/database/disk_meta.zig` carries the explicit layout version.
-- `src/database/history_store.zig` records the previous value of every account and slot a commit changes, plus an index from subject to changing blocks. `src/node/history_index.zig` answers past-block reads and simulations (`eth_call`, `eth_estimateGas`, `eth_createAccessList`, `eth_simulateV1`) from those records and falls back to block replay outside the `--history-retention` window.
-- `src/node/runtime_disk.zig` stages only what changed since the last sync, using `src/database/dirty_tracker.zig` (a storage observer plus per-account fingerprints).
-- The live state still lives in the in-memory Voltaire `StateManager`; a state larger than RAM needs a disk-backed state backend there.
+- **Platform seams (`src/platform/kv.zig`, `src/platform/executor.zig`):** 12-column `KvBackend` vtable (`accounts`, `storage`, `code`, `trie_accounts`, `trie_storage`, `headers`, `bodies`, `receipts`, `tx_index`, `log_blooms`, `history`, `meta`) and `Executor` vtable (`NativeExecutor` over `std.Thread.Pool`, `InlineExecutor` for browser/WASM).
+- **Multi-column pure-Zig LSM (`src/lsm/native_flat_kv.zig`):** 10-bit per-table Bloom filters, restart-point binary-searchable SSTable v2 blocks, 16-shard thread-safe byte-bounded LRU block cache, shared atomic cross-column WAL with crash-safe recovery, and leveled compaction.
+- **Hashed FlatDB (`src/flat/`):** hashed state (`keccak256(address)`, `keccak256(address) || keccak256(slot)`), `LayerTree` of unpersisted per-block diffs for instant O(1) reorgs, byte-bounded `ReadCache`, and reverse history for bounded historical reads.
+- **HalfPath on-disk `PathTrie` (`src/pathtrie/`):** incremental dirty-path merkleization with lock-free parallel per-contract storage trie updates via `platform.Executor`.
+- **DiskChainStore, Prewarmer, Era1, & Snap Adoption (`src/chainstore/`, `src/prewarm/`, `src/era/`, `src/snapsync/`, `src/fullnode/`):** O(1) cold restart with zero RAM state hydration via Voltaire's `StateBackend` (`StateManager.attachBackend`), advisory read prefetching, Snappy-framed pre-Merge `era1` import with EIP-779 DAO transition & PoW difficulty/ommer rules, and zero-preimage-gap `FlatSnapSink` pivot adoption.
+- **Legacy dev `--datadir` (`src/database/disk_store.zig`, `src/node/runtime_disk.zig`):** preserved for backwards compatibility with existing dev-mode `--datadir` workflows and historical tests.

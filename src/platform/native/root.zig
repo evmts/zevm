@@ -8,6 +8,7 @@ pub const clock = @import("clock.zig");
 pub const http = @import("http.zig");
 pub const scheduler = @import("scheduler.zig");
 pub const store = @import("store.zig");
+pub const executor = @import("executor.zig");
 pub const crypto = @import("crypto.zig");
 pub const entropy = @import("entropy.zig");
 pub const observability = @import("observability.zig");

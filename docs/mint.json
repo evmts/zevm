@@ -22,6 +22,7 @@
       "group": "Quickstart",
       "pages": [
         "quickstart/installation",
+        "quickstart/run-full-node",
         "quickstart/run-trusted-mode",
         "quickstart/forked-dev-node",
         "quickstart/run-light-mode",
@@ -32,6 +33,7 @@
       "group": "Concepts",
       "pages": [
         "concepts/runtime-modes",
+        "concepts/storage-and-sync",
         "concepts/trusted-mode",
         "concepts/light-mode",
         "concepts/state-fork-and-snapshots",

@@ -7,7 +7,7 @@ description: Run a local trusted dev node or a proof-backed, consensus-anchored 
 
 ZEVM is a Zig Ethereum client with two runtime modes:
 
-- **Trusted mode**: a writable local dev node with mining controls, transaction submission, and ZEVM dev methods.
+- **Trusted mode**: a writable execution node — either a local dev chain, a forked dev node, or a disk-backed full node driven by the Engine API and devp2p (`eth/68`, `eth/69`, `snap/1`).
 - **Light mode**: a read-only, proof-backed, consensus-anchored client for execution reads.
 
 Forking is trusted-mode configuration, not a separate runtime mode.
@@ -30,6 +30,8 @@ For release/build metadata routing, see [Release Metadata And Behavior Deltas](#
 | I want to... | Start here |
 | --- | --- |
 | Install from npm or build the CLI from source | [Installation](./quickstart/installation) |
+| Run a disk-backed full node (Engine API + P2P + snap/full sync) | [Run A Full Node](./quickstart/run-full-node) |
+| Understand FlatDB storage, PathTrie, and bounded RAM | [Storage And Sync Architecture](./concepts/storage-and-sync) |
 | Start a local trusted dev node | [Run Trusted Mode](./quickstart/run-trusted-mode) |
 | Start trusted mode against an upstream fork | [Forked Dev Node](./quickstart/forked-dev-node) |
 | Run the proof-backed, consensus-anchored light client | [Run Light Mode](./quickstart/run-light-mode) |

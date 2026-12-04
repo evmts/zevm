@@ -1,16 +1,19 @@
 //! snap/1 server: answers the four snap requests from the node's state.
 //!
-//! zevm keeps state flat and address-keyed, so the server materializes a
-//! hashed snapshot (`snap_state.build`) of the head state the first time a
-//! root is requested and keeps the most recent few. Roots it cannot
-//! reproduce get an empty reply, which the snap spec defines as "state not
-//! available" and which tells a syncing client to pick a newer pivot.
+//! A full node (`rt.full != null`) answers straight from its on-disk `FlatDb`
+//! (`snap_flat_serve.zig`) and never builds a snapshot. Otherwise zevm keeps
+//! state flat and address-keyed, so the server materializes a hashed snapshot
+//! (`snap_state.build`) of the head state the first time a root is requested
+//! and keeps the most recent few. Roots it cannot reproduce get an empty
+//! reply, which the snap spec defines as "state not available" and which
+//! tells a syncing client to pick a newer pivot.
 const std = @import("std");
 const snap_messages = @import("snap_messages.zig");
 const snap_store = @import("snap_store.zig");
 const snap_state = @import("snap_state.zig");
 const snap_trie = @import("snap_trie.zig");
 const snap_reply = @import("snap_reply.zig");
+const snap_flat_serve = @import("snap_flat_serve.zig");
 const runtime_mod = @import("../node/runtime.zig");
 const log = @import("../log.zig");
 
@@ -55,6 +58,12 @@ pub const Server = struct {
         defer self.mutex.unlock();
         _ = self.requests_served.fetchAdd(1, .seq_cst);
         const allocator = self.allocator;
+        if (snap_flat_serve.sourceOf(rt)) |source| {
+            // The flat columns are only stable under the runtime lock.
+            const locked = lockRuntime(rt, runtime_busy);
+            defer if (locked) rt.runtime_mutex.unlock();
+            return snap_flat_serve.handle(allocator, if (locked) source else null, code, data);
+        }
         switch (code) {
             .get_account_range => {
                 const req = try snap_messages.GetAccountRange.decode(data);
@@ -116,10 +125,7 @@ pub const Server = struct {
 
     /// Snapshots the head state unless it is already cached.
     fn buildHead(self: *Server, rt: *runtime_mod.NodeRuntime, runtime_busy: *const std.atomic.Value(bool)) !?*Snapshot {
-        while (!rt.runtime_mutex.tryLock()) {
-            if (runtime_busy.load(.seq_cst)) return null;
-            std.Thread.sleep(100 * std.time.ns_per_us);
-        }
+        if (!lockRuntime(rt, runtime_busy)) return null;
         defer rt.runtime_mutex.unlock();
         const head = (try rt.blockchain.getBlockByNumber(rt.head_block_number)) orelse return null;
         const head_root = head.header.state_root;
@@ -151,3 +157,12 @@ pub const Server = struct {
         evicted.store.deinit(self.allocator);
     }
 };
+
+/// Takes the runtime lock; false when its holder is waiting on a peer reply.
+fn lockRuntime(rt: *runtime_mod.NodeRuntime, runtime_busy: *const std.atomic.Value(bool)) bool {
+    while (!rt.runtime_mutex.tryLock()) {
+        if (runtime_busy.load(.seq_cst)) return false;
+        std.Thread.sleep(100 * std.time.ns_per_us);
+    }
+    return true;
+}

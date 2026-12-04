@@ -1,0 +1,5 @@
+{
+  "artifact": "zig-out/npm/browser/zevm-light.wasm",
+  "bytes": 1085203,
+  "sha256": "5c447c07606626fbe751f12dbec12a06361e91c6d3d4d02b68502c89fc0b9968"
+}

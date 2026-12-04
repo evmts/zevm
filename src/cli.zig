@@ -28,6 +28,13 @@ pub const P2pForkPolicy = enum {
     longest_chain,
 };
 
+pub const SyncMode = enum {
+    /// Sync flat state + PathTrie from a recent pivot over snap/1, then execute forward.
+    snap,
+    /// Execute every block from genesis (reading pre-Merge history from --era1-dir or peers).
+    full,
+};
+
 /// Matches `web3_clientVersion` (`zevm/<VERSION>`).
 pub const VERSION = "0.1.0";
 
@@ -65,7 +72,12 @@ pub const usage =
     \\  --chain-rlp <path>                 Chain RLP to import
     \\  --execution-apis                   Loopback execution-apis compatibility profile
     \\  --execution-fixture-rpc-dir <dir>  Serve recorded .io fixtures (opt-in)
-    \\  --datadir <path>                   Persist state and chain (crash-safe WAL); reload on restart
+    \\  --datadir <path>                   Persist state and chain (disk-backed FlatDB); defaults to
+    \\                                     ~/.zevm/<network> when --network is set
+    \\  --in-memory                        Disable the default file-based --datadir on --network
+    \\  --sync-mode <snap|full>            Full-node sync strategy (default: snap with --network)
+    \\  --cache-mb <MiB>                   Bounded RAM cache budget in MiB (default: 2048, min: 16)
+    \\  --era1-dir <path>                  Directory of pre-Merge era1 files for genesis full sync
     \\  --history-retention <blocks|all>   Blocks of historical state kept in --datadir (default 10064)
     \\  --network <mainnet|sepolia|hoodi>  Public-network preset: chain id, verified genesis, forks,
     \\                                     bootnodes; mining defaults to manual. Conflicts with
@@ -130,6 +142,11 @@ pub const Options = struct {
     execution_apis: bool = false,
     execution_fixture_rpc_dir: ?[]const u8 = null,
     datadir: ?[]const u8 = null,
+    /// `--in-memory` presence flag: opt out of default file datadir on `--network`.
+    in_memory: bool = false,
+    sync_mode: ?SyncMode = null,
+    cache_mb: ?u32 = null,
+    era1_dir: ?[]const u8 = null,
     /// `--history-retention`: `maxInt(u64)` encodes `all`.
     history_retention: ?u64 = null,
     p2p_port: ?u16 = null,
@@ -165,7 +182,9 @@ pub const Options = struct {
             self.genesis_alloc_path != null or
             self.chain_rlp_path != null or
             self.execution_apis or self.execution_fixture_rpc_dir != null or
-            self.datadir != null or self.history_retention != null or self.hasP2p();
+            self.datadir != null or self.in_memory or self.sync_mode != null or
+            self.cache_mb != null or self.era1_dir != null or
+            self.history_retention != null or self.hasP2p();
     }
 
     pub fn hasP2p(self: Options) bool {
@@ -326,6 +345,12 @@ pub fn forkPolicyFromString(value: []const u8) ?P2pForkPolicy {
     return null;
 }
 
+pub fn syncModeFromString(value: []const u8) ?SyncMode {
+    if (std.mem.eql(u8, value, "snap")) return .snap;
+    if (std.mem.eql(u8, value, "full")) return .full;
+    return null;
+}
+
 pub fn miningTypeFromString(value: []const u8) ?MiningType {
     if (std.mem.eql(u8, value, "auto")) return .auto;
     if (std.mem.eql(u8, value, "manual")) return .manual;
@@ -357,6 +382,16 @@ fn parseFullNodeFlag(options: *Options, args: []const []const u8, index: *usize)
     const arg = args[index.*];
     if (std.mem.eql(u8, arg, "--datadir")) {
         options.datadir = try nonEmptyValue(try nextValue(args, index));
+    } else if (std.mem.eql(u8, arg, "--in-memory")) {
+        options.in_memory = true;
+    } else if (std.mem.startsWith(u8, arg, "--in-memory=")) {
+        return error.InvalidFlagValue;
+    } else if (std.mem.eql(u8, arg, "--sync-mode")) {
+        options.sync_mode = syncModeFromString(try nextValue(args, index)) orelse return error.InvalidFlagValue;
+    } else if (std.mem.eql(u8, arg, "--cache-mb")) {
+        options.cache_mb = try parseIntValue(u32, try nextValue(args, index));
+    } else if (std.mem.eql(u8, arg, "--era1-dir")) {
+        options.era1_dir = try nonEmptyValue(try nextValue(args, index));
     } else if (std.mem.eql(u8, arg, "--history-retention")) {
         const value = try nextValue(args, index);
         const all = std.mem.eql(u8, value, "all");

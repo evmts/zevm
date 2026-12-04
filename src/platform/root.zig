@@ -9,6 +9,8 @@ pub const clock = @import("clock.zig");
 pub const http = @import("http.zig");
 pub const scheduler = @import("scheduler.zig");
 pub const store = @import("store.zig");
+pub const kv = @import("kv.zig");
+pub const executor = @import("executor.zig");
 pub const crypto = @import("crypto.zig");
 pub const entropy = @import("entropy.zig");
 pub const observability = @import("observability.zig");
@@ -36,6 +38,17 @@ pub const ArtifactStore = store.ArtifactStore;
 pub const MemoryCheckpointStore = store.MemoryCheckpointStore;
 pub const MemoryArtifactStore = store.MemoryArtifactStore;
 
+pub const Column = kv.Column;
+pub const KvBackend = kv.KvBackend;
+pub const KvOp = kv.Op;
+pub const KvEntry = kv.Entry;
+pub const KvIterator = kv.Iterator;
+pub const MemKv = kv.MemKv;
+
+pub const Executor = executor.Executor;
+pub const ExecutorTask = executor.Task;
+pub const InlineExecutor = executor.InlineExecutor;
+
 pub const BlsVerifier = crypto.BlsVerifier;
 pub const KzgVerifier = crypto.KzgVerifier;
 pub const UnsupportedBlsVerifier = crypto.UnsupportedBlsVerifier;
@@ -56,6 +69,8 @@ test {
     _ = @import("http.zig");
     _ = @import("scheduler.zig");
     _ = @import("store.zig");
+    _ = @import("kv.zig");
+    _ = @import("executor.zig");
     _ = @import("crypto.zig");
     _ = @import("entropy.zig");
     _ = @import("observability.zig");

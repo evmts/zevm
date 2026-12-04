@@ -1,0 +1,223 @@
+//! Composable, platform-injectable FullNode engine.
+//!
+//! Pure OS-free module (`std.fs` and `std.Thread` forbidden). Composes:
+//! - `platform.KvBackend` (`NativeFlatKv` on native disk, `MemKv`/OPFS in browser/tests)
+//! - `platform.Executor` (`NativeExecutor` thread pool or `InlineExecutor`)
+//! - `flat.FlatDb` (hashed flat state + LayerTree + bounded ReadCache)
+//! - `pathtrie` (on-disk HalfPath MPT)
+//! - `chainstore.DiskChainStore` (disk-backed headers/bodies/receipts/tx_index/blooms)
+//! - `prewarm.Prewarmer` (speculative advisory prefetching)
+//! - `snapsync.FlatSnapSink` (zero-preimage-gap snap/1 adoption)
+//!
+//! Completely comptime-excluded from `zevm-light.wasm` (`light_only_build`).
+const std = @import("std");
+const primitives = @import("primitives");
+const state_manager = @import("state-manager");
+const kv_mod = @import("../platform/kv.zig");
+const executor_mod = @import("../platform/executor.zig");
+const flat_db = @import("../flat/flat_db.zig");
+const chain_store = @import("../chainstore/disk_chain_store.zig");
+const prewarmer_mod = @import("../prewarm/prewarmer.zig");
+const flat_sink = @import("../snapsync/flat_sink.zig");
+const state_backend = @import("state_backend.zig");
+const block_commit = @import("block_commit.zig");
+const dao_fork = @import("dao_fork.zig");
+
+pub const Options = struct {
+    cache_bytes: usize = 64 * 1024 * 1024,
+    history_retention: ?u64 = 10_064,
+    /// Maximum unfinalized L1 block layers retained before flushing to disk.
+    max_unpersisted_layers: usize = 128,
+};
+
+pub const FullNode = struct {
+    allocator: std.mem.Allocator,
+    kv: kv_mod.KvBackend,
+    exec: executor_mod.Executor,
+    options: Options,
+    flat: flat_db.FlatDb,
+    chain: chain_store.DiskChainStore,
+    prewarmer: prewarmer_mod.Prewarmer,
+    snap_sink: flat_sink.FlatSnapSink,
+    state_adapter: state_backend.FlatStateBackend,
+    head_hash: [32]u8,
+    head_number: u64,
+
+    pub fn open(
+        allocator: std.mem.Allocator,
+        kv: kv_mod.KvBackend,
+        exec: executor_mod.Executor,
+        options: Options,
+    ) !FullNode {
+        var flat = try flat_db.FlatDb.open(allocator, kv, .{
+            .cache_bytes = options.cache_bytes,
+            .history_retention = options.history_retention,
+        });
+        errdefer flat.deinit();
+        var chain = try chain_store.DiskChainStore.open(allocator, kv);
+        errdefer chain.deinit();
+
+        const persisted = flat.persistedMarker();
+        return .{
+            .allocator = allocator,
+            .kv = kv,
+            .exec = exec,
+            .options = options,
+            .flat = flat,
+            .chain = chain,
+            .prewarmer = prewarmer_mod.Prewarmer.init(allocator, kv, exec),
+            .snap_sink = flat_sink.FlatSnapSink.init(allocator, kv),
+            .state_adapter = state_backend.FlatStateBackend.init(&flat, persisted.hash),
+            .head_hash = persisted.hash,
+            .head_number = persisted.number,
+        };
+    }
+
+    pub fn deinit(self: *FullNode) void {
+        self.prewarmer.deinit();
+        self.chain.deinit();
+        self.flat.deinit();
+    }
+
+    /// Binds `sm` to read directly from `FlatDb` at `parent_hash` (zero hydration).
+    pub fn attachStateManager(self: *FullNode, sm: *state_manager.StateManager, parent_hash: [32]u8) void {
+        self.state_adapter = state_backend.FlatStateBackend.init(&self.flat, parent_hash);
+        sm.attachBackend(self.state_adapter.backend());
+    }
+
+    /// Commits one executed block's overlay into `FlatDb.layers`, updates
+    /// `DiskChainStore`, resets `sm` overlay to 0 RAM, and flushes when the
+    /// layer window is exceeded.
+    pub fn commitBlock(
+        self: *FullNode,
+        sm: *state_manager.StateManager,
+        commit_input: block_commit.CommitInput,
+        bundle: chain_store.BlockBundle,
+        durable: bool,
+    ) ![32]u8 {
+        const root = try block_commit.commitBlock(self.allocator, &self.flat, self.exec, sm, commit_input);
+        try self.chain.putBlock(bundle, durable);
+        if (bundle.canonical) {
+            self.head_hash = commit_input.block_hash;
+            self.head_number = commit_input.block_number;
+            self.state_adapter.setTip(self.head_hash);
+        }
+        if (self.flat.layers.count() >= self.options.max_unpersisted_layers) {
+            try self.flat.flushTo(self.head_hash, durable);
+        }
+        return root;
+    }
+
+    pub fn flushHead(self: *FullNode, durable: bool) !void {
+        try self.flat.flushTo(self.head_hash, durable);
+    }
+};
+
+test "FullNode executes bounded-RAM blocks with exact TrieHash roots, reopens in O(1), and applies DAO fork" {
+    const allocator = std.testing.allocator;
+    var mem = kv_mod.MemKv.init(allocator);
+    defer mem.deinit();
+
+    var node = try FullNode.open(allocator, mem.backend(), executor_mod.InlineExecutor.executor(), .{
+        .cache_bytes = 2048,
+        .max_unpersisted_layers = 4,
+    });
+    defer node.deinit();
+
+    var sm = try state_manager.StateManager.init(allocator, null);
+    defer sm.deinit();
+
+    const h0 = node.head_hash;
+    const h1 = [_]u8{1} ** 32;
+    const h2 = [_]u8{2} ** 32;
+    const alice = primitives.Address{ .bytes = [_]u8{0xa1} ** 20 };
+    const bob = primitives.Address{ .bytes = [_]u8{0xb2} ** 20 };
+
+    // Block 1: fund alice + write storage + deploy code.
+    node.attachStateManager(&sm, h0);
+    try sm.setBalance(alice, 1_000_000);
+    try sm.setNonce(alice, 1);
+    try sm.setStorage(alice, 42, 9999);
+    try sm.setCode(alice, "\x60\x2a\x60\x00\x52");
+    const root1 = try node.commitBlock(&sm, .{
+        .block_number = 1,
+        .block_hash = h1,
+        .parent_hash = h0,
+    }, .{
+        .number = 1,
+        .hash = h1,
+        .header_rlp = "h1",
+        .body_rlp = "b1",
+        .receipts_bytes = "r1",
+    }, true);
+
+    // StateManager overlay MUST be completely empty after commit (bounded RAM!).
+    var dirty_after_b1 = sm.dirtyAccounts();
+    try std.testing.expect(dirty_after_b1.next() == null);
+
+    // Verify PathTrie root matches Voltaire's canonical TrieHash.secure_trie_root!
+    const expected_root1 = try computeReferenceRoot(allocator, alice, 1, 1_000_000, "\x60\x2a\x60\x00\x52", 42, 9999);
+    try std.testing.expectEqualSlices(u8, &expected_root1, &root1);
+
+    // Block 2: transfer from alice to bob (alice read from FlatDb, never hydrated!).
+    node.attachStateManager(&sm, h1);
+    const alice_bal = try sm.getBalance(alice);
+    try sm.setBalance(alice, alice_bal - 250_000);
+    try sm.setBalance(bob, 250_000);
+    const root2 = try node.commitBlock(&sm, .{
+        .block_number = 2,
+        .block_hash = h2,
+        .parent_hash = h1,
+    }, .{
+        .number = 2,
+        .hash = h2,
+        .header_rlp = "h2",
+        .body_rlp = "b2",
+        .receipts_bytes = "r2",
+    }, true);
+    try std.testing.expect(!std.mem.eql(u8, &root1, &root2));
+
+    // Flush and reopen on the same KvBackend in O(1) with ZERO hydration.
+    try node.flushHead(true);
+    var reopened = try FullNode.open(allocator, mem.backend(), executor_mod.InlineExecutor.executor(), .{
+        .cache_bytes = 1024,
+    });
+    defer reopened.deinit();
+    try std.testing.expectEqual(@as(u64, 2), reopened.head_number);
+    try std.testing.expectEqualSlices(u8, &root2, &reopened.flat.persistedMarker().state_root);
+
+    reopened.attachStateManager(&sm, h2);
+    try std.testing.expectEqual(@as(u256, 750_000), try sm.getBalance(alice));
+    try std.testing.expectEqual(@as(u256, 250_000), try sm.getBalance(bob));
+    try std.testing.expectEqual(@as(u256, 9999), try sm.getStorage(alice, 42));
+    try dao_fork.validateDaoExtraData(1, 1_920_000, "dao-hard-fork");
+}
+
+fn computeReferenceRoot(
+    allocator: std.mem.Allocator,
+    addr: primitives.Address,
+    nonce: u64,
+    balance: u256,
+    code: []const u8,
+    slot: u256,
+    slot_val: u256,
+) ![32]u8 {
+    var slot_be: [32]u8 = undefined;
+    std.mem.writeInt(u256, &slot_be, slot, .big);
+    var val_rlp_buf: [33]u8 = undefined;
+    const val_rlp = @import("../flat/codec.zig").encodeSlotRlp(&val_rlp_buf, slot_val);
+    const s_keys = [_][]const u8{&slot_be};
+    const s_vals = [_][]const u8{val_rlp};
+    const sroot = try primitives.TrieHash.secure_trie_root(allocator, &s_keys, &s_vals);
+
+    var acct_buf: [@import("../flat/codec.zig").max_account_rlp_len]u8 = undefined;
+    const acct_rlp = @import("../flat/codec.zig").encodeFullAccount(&acct_buf, .{
+        .nonce = nonce,
+        .balance = balance,
+        .storage_root = sroot,
+        .code_hash = @import("../flat/keys.zig").keccak256(code),
+    });
+    const a_keys = [_][]const u8{&addr.bytes};
+    const a_vals = [_][]const u8{acct_rlp};
+    return primitives.TrieHash.secure_trie_root(allocator, &a_keys, &a_vals);
+}

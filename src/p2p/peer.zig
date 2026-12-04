@@ -1,5 +1,5 @@
-//! One connected devp2p peer speaking `eth/68` (and `snap/1` when both sides
-//! advertise it) over RLPx.
+//! One connected devp2p peer speaking `eth/69` or `eth/68` (the highest both
+//! sides advertise), plus `snap/1` when both sides advertise it, over RLPx.
 //!
 //! `Peer.handshake` runs Hello + Status synchronously on the dialing or
 //! accepting thread. After that a dedicated reader thread owns all inbound
@@ -8,7 +8,8 @@
 //!
 //! ```text
 //! BlockHeaders / BlockBodies / snap replies --> Host.onResponse
-//! NewBlockHashes / NewBlock                 --> Host.onAnnounce
+//! NewBlockHashes / NewBlock (eth/68)        --> Host.onAnnounce
+//! BlockRangeUpdate (eth/69)                 --> Host.onAnnounce
 //! snap requests                             --> Host.serveSnap
 //! ```
 //!
@@ -17,6 +18,7 @@
 const std = @import("std");
 const rlpx = @import("rlpx.zig");
 const eth68 = @import("eth68.zig");
+const eth69 = @import("eth69.zig");
 const chain = @import("chain.zig");
 const eth68_rlp = @import("eth68_rlp.zig");
 const snap_messages = @import("snap_messages.zig");
@@ -25,8 +27,12 @@ const log = @import("../log.zig");
 
 pub const client_id = "zevm/v0/zig";
 const base_protocol_length: u64 = 0x10;
-/// snap/1 follows eth/68 in the shared capability list ("eth" < "snap").
-pub const snap_offset: u64 = base_protocol_length + eth68.protocol_length;
+
+/// First snap/1 message ID: snap follows the negotiated eth version ("eth" < "snap").
+pub fn snapOffset(eth_version: u32) u64 {
+    const eth_length = if (eth_version >= eth69.protocol_version) eth69.protocol_length else eth68.protocol_length;
+    return base_protocol_length + eth_length;
+}
 
 pub const Response = union(enum) {
     headers,
@@ -64,6 +70,12 @@ pub const Peer = struct {
     conn: rlpx.Conn,
     id: u64,
     remote_status: eth68.Status,
+    /// Negotiated eth version (68 or 69) and the snap/1 message-ID base that follows it.
+    eth_version: u32,
+    snap_offset: u64,
+    /// Block range the remote serves (eth/69 Status, then BlockRangeUpdate); zero on eth/68.
+    remote_earliest_block: u64 = 0,
+    remote_latest_block: u64 = 0,
     /// True when both sides advertised snap/1.
     snap: bool,
     write_mutex: std.Thread.Mutex = .{},
@@ -77,7 +89,7 @@ pub const Peer = struct {
     announced_head: [32]u8 = [_]u8{0} ** 32,
     next_request_id: u64 = 1,
 
-    /// Hello + eth/68 Status exchange. Takes ownership of `conn` on success.
+    /// Hello + eth Status exchange. Takes ownership of `conn` on success.
     pub fn handshake(
         allocator: std.mem.Allocator,
         rt: *runtime_mod.NodeRuntime,
@@ -88,34 +100,22 @@ pub const Peer = struct {
         var conn = conn_in;
         const caps = [_]rlpx.p2p.Capability{
             .{ .name = "eth", .version = eth68.protocol_version },
+            .{ .name = "eth", .version = eth69.protocol_version },
             .{ .name = "snap", .version = snap_messages.protocol_version },
         };
         var remote_hello = try conn.doHello(allocator, .{
             .client_id = client_id,
-            .capabilities = caps[0..if (options.snap) 2 else 1],
+            .capabilities = caps[0..if (options.snap) 3 else 2],
             .listen_port = options.listen_port,
             .node_id = options.local_public_key,
         });
         defer remote_hello.deinit(allocator);
         if (!std.mem.eql(u8, &remote_hello.hello.node_id, &conn.remote_public_key)) return error.NodeIdMismatch;
         const remote_caps = remote_hello.hello.capabilities;
-        if (!hasCapability(remote_caps, "eth", eth68.protocol_version)) return error.NoMatchingProtocol;
+        const eth_version = try negotiateEth(remote_caps);
         const snap = options.snap and hasCapability(remote_caps, "snap", snap_messages.protocol_version);
 
-        const local = blk: {
-            rt.runtime_mutex.lock();
-            defer rt.runtime_mutex.unlock();
-            break :blk try chain.localStatus(rt);
-        };
-        const status_bytes = try local.encode(allocator);
-        defer allocator.free(status_bytes);
-        try conn.writeMsg(allocator, ethCode(.status), status_bytes);
-        const remote = try readStatus(allocator, &conn);
-        {
-            rt.runtime_mutex.lock();
-            defer rt.runtime_mutex.unlock();
-            try chain.validateStatus(rt, remote);
-        }
+        const remote = try exchangeStatus(allocator, rt, &conn, eth_version);
         const peer = try allocator.create(Peer);
         peer.* = .{
             .allocator = allocator,
@@ -123,7 +123,11 @@ pub const Peer = struct {
             .host = host,
             .conn = conn,
             .id = options.id,
-            .remote_status = remote,
+            .remote_status = remote.status,
+            .eth_version = eth_version,
+            .snap_offset = snapOffset(eth_version),
+            .remote_earliest_block = remote.earliest,
+            .remote_latest_block = remote.latest,
             .snap = snap,
         };
         return peer;
@@ -172,12 +176,45 @@ pub const Peer = struct {
     }
 
     pub fn sendEth(self: *Peer, code: eth68.MessageCode, data: []const u8) !void {
+        // eth/69 removed NewBlockHashes and NewBlock; the head travels as a BlockRangeUpdate.
+        if (self.eth_version >= eth69.protocol_version and code == .new_block) return;
+        if (self.eth_version >= eth69.protocol_version and code == .new_block_hashes) return self.sendHeadAsRange(data);
         try self.send(ethCode(code), data);
+    }
+
+    fn sendHeadAsRange(self: *Peer, new_block_hashes: []const u8) !void {
+        var msg = try eth68.NewBlockHashes.decode(self.allocator, new_block_hashes);
+        defer msg.deinit(self.allocator);
+        if (msg.entries.len == 0) return;
+        const head = msg.entries[msg.entries.len - 1];
+        try self.sendBlockRangeUpdate(0, head.number, head.hash);
+    }
+
+    /// Announces the block range we serve (eth/69 `BlockRangeUpdate`); a no-op on eth/68.
+    pub fn sendBlockRangeUpdate(self: *Peer, earliest: u64, latest: u64, latest_hash: [32]u8) !void {
+        if (self.eth_version < eth69.protocol_version) return;
+        const upd = eth69.BlockRangeUpdate{
+            .earliest_block = earliest,
+            .latest_block = latest,
+            .latest_block_hash = latest_hash,
+        };
+        const bytes = try upd.encode(self.allocator);
+        defer self.allocator.free(bytes);
+        try self.send(base_protocol_length + eth69.block_range_update_code, bytes);
+    }
+
+    fn onBlockRangeUpdate(self: *Peer, data: []const u8) !void {
+        const upd = try eth69.BlockRangeUpdate.decode(data);
+        const moved = !std.mem.eql(u8, &upd.latest_block_hash, &self.remote_status.best_hash);
+        self.remote_earliest_block = upd.earliest_block;
+        self.remote_latest_block = upd.latest_block;
+        self.remote_status.best_hash = upd.latest_block_hash;
+        if (moved) self.host.onAnnounce(self.host.ctx, self.id, upd.latest_block_hash, upd.latest_block);
     }
 
     pub fn sendSnap(self: *Peer, code: snap_messages.MessageCode, data: []const u8) !void {
         if (!self.snap) return error.NoSnapCapability;
-        try self.send(snap_offset + @intFromEnum(code), data);
+        try self.send(self.snap_offset + @intFromEnum(code), data);
     }
 
     fn readLoop(self: *Peer) void {
@@ -201,12 +238,13 @@ pub const Peer = struct {
             else => {},
         }
         if (code < base_protocol_length) return;
-        if (code < snap_offset) {
+        if (code < self.snap_offset) {
+            if (code - base_protocol_length == eth69.block_range_update_code) return self.onBlockRangeUpdate(data);
             const eth_code = std.meta.intToEnum(eth68.MessageCode, code - base_protocol_length) catch return;
             return self.handleEth(eth_code, data);
         }
-        if (!self.snap or code >= snap_offset + snap_messages.protocol_length) return;
-        const snap_code = std.meta.intToEnum(snap_messages.MessageCode, code - snap_offset) catch return;
+        if (!self.snap or code >= self.snap_offset + snap_messages.protocol_length) return;
+        const snap_code = std.meta.intToEnum(snap_messages.MessageCode, code - self.snap_offset) catch return;
         try self.handleSnap(snap_code, data);
     }
 
@@ -215,7 +253,10 @@ pub const Peer = struct {
             .status => return error.UnexpectedStatus,
             .get_block_headers => try self.serve(.block_headers, data, serveHeaders),
             .get_block_bodies => try self.serve(.block_bodies, data, serveBodies),
-            .get_receipts => try self.serve(.receipts, data, serveReceipts),
+            .get_receipts => {
+                const bloomless = self.eth_version >= eth69.protocol_version; // EIP-7642
+                try self.serve(.receipts, data, if (bloomless) chain.serveReceipts69Raw else serveReceipts);
+            },
             .get_pooled_transactions => try self.serve(.pooled_transactions, data, servePooled),
             .block_headers => self.host.onResponse(self.host.ctx, self.id, .headers, data),
             .block_bodies => self.host.onResponse(self.host.ctx, self.id, .bodies, data),
@@ -256,7 +297,6 @@ pub const Peer = struct {
 
     fn serve(self: *Peer, reply: eth68.MessageCode, data: []const u8, serve_fn: ServeFn) !void {
         const response = blk: {
-            // An empty reply is valid for every eth request.
             if (!self.lockRuntime()) break :blk try emptyReply(self.allocator, data);
             defer self.rt.runtime_mutex.unlock();
             break :blk try serve_fn(self.allocator, self.rt, data);
@@ -365,7 +405,7 @@ fn hasCapability(caps: []const rlpx.p2p.Capability, name: []const u8, version: u
 }
 
 /// `[request_id, []]`: the empty form of every eth/68 reply.
-fn emptyReply(allocator: std.mem.Allocator, request: []const u8) ![]u8 {
+pub fn emptyReply(allocator: std.mem.Allocator, request: []const u8) ![]u8 {
     var iter = try eth68_rlp.openMessage(request);
     const request_id = try eth68_rlp.decodeUint(u64, request, try iter.need());
     var out: std.ArrayList(u8) = .empty;
@@ -376,24 +416,64 @@ fn emptyReply(allocator: std.mem.Allocator, request: []const u8) ![]u8 {
     return out.toOwnedSlice(allocator);
 }
 
-test "p2p peer: empty reply echoes the request id" {
-    const allocator = std.testing.allocator;
-    const request = try (eth68.GetBlockBodies{ .request_id = 0x1234, .hashes = &.{[_]u8{7} ** 32} }).encode(allocator);
-    defer allocator.free(request);
-    const reply = try emptyReply(allocator, request);
-    defer allocator.free(reply);
-    var decoded = try eth68.BlockBodies.decode(allocator, reply);
-    defer decoded.deinit(allocator);
-    try std.testing.expectEqual(@as(u64, 0x1234), decoded.request_id);
-    try std.testing.expectEqual(@as(usize, 0), decoded.items.items.len);
+/// Highest eth version both sides speak.
+fn negotiateEth(remote_caps: []const rlpx.p2p.Capability) !u32 {
+    if (hasCapability(remote_caps, "eth", eth69.protocol_version)) return eth69.protocol_version;
+    if (hasCapability(remote_caps, "eth", eth68.protocol_version)) return eth68.protocol_version;
+    return error.NoMatchingProtocol;
 }
 
-fn readStatus(allocator: std.mem.Allocator, conn: *rlpx.Conn) !eth68.Status {
+const RemoteHead = struct { status: eth68.Status, earliest: u64 = 0, latest: u64 = 0 };
+
+/// Sends our Status and validates the remote's, both in the format of eth version `v`.
+fn exchangeStatus(allocator: std.mem.Allocator, rt: *runtime_mod.NodeRuntime, conn: *rlpx.Conn, v: u32) !RemoteHead {
+    const local, const head = blk: {
+        rt.runtime_mutex.lock();
+        defer rt.runtime_mutex.unlock();
+        break :blk .{ try chain.localStatus(rt), rt.head_block_number };
+    };
+    const local69 = eth69.Status69{
+        .network_id = local.network_id,
+        .genesis_hash = local.genesis_hash,
+        .fork_id = local.fork_id,
+        .earliest_block = 0,
+        .latest_block = head,
+        .latest_block_hash = local.best_hash,
+    };
+    const eth68_only = v < eth69.protocol_version;
+    const status_bytes = if (eth68_only) try local.encode(allocator) else try local69.encode(allocator);
+    defer allocator.free(status_bytes);
+    try conn.writeMsg(allocator, ethCode(.status), status_bytes);
+    var remote = try readStatus(allocator, conn, v);
+    {
+        rt.runtime_mutex.lock();
+        defer rt.runtime_mutex.unlock();
+        try chain.validateStatus(rt, remote.status);
+    }
+    remote.status.version = v;
+    return remote;
+}
+
+/// An eth/69 Status maps onto `eth68.Status` with version 68 so `chain.validateStatus` checks the rest.
+fn readStatus(allocator: std.mem.Allocator, conn: *rlpx.Conn, eth_version: u32) !RemoteHead {
     var msg = try conn.readMsg(allocator);
     defer msg.deinit(allocator);
     if (msg.code == rlpx.p2p.disconnect_code) return error.RemoteDisconnected;
     if (msg.code != ethCode(.status)) return error.ExpectedStatus;
-    return eth68.Status.decode(msg.data);
+    if (eth_version < eth69.protocol_version) return .{ .status = try eth68.Status.decode(msg.data) };
+    const s69 = try eth69.Status69.decode(msg.data);
+    if (s69.version != eth69.protocol_version) return error.ProtocolVersionMismatch;
+    return .{
+        .status = .{
+            .network_id = s69.network_id,
+            .total_difficulty = 0,
+            .best_hash = s69.latest_block_hash,
+            .genesis_hash = s69.genesis_hash,
+            .fork_id = s69.fork_id,
+        },
+        .earliest = s69.earliest_block,
+        .latest = s69.latest_block,
+    };
 }
 
 fn serveHeaders(allocator: std.mem.Allocator, rt: *runtime_mod.NodeRuntime, data: []const u8) anyerror![]u8 {

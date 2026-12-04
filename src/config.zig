@@ -122,6 +122,12 @@ pub const TrustedConfig = struct {
     execution_fixture_rpc_dir: ?[]const u8 = null,
     /// `--datadir`: crash-safe persistent state + chain directory.
     datadir: ?[]const u8 = null,
+    /// `--sync-mode`: full-node sync strategy (`snap` default for `--network`, `full` otherwise).
+    sync_mode: cli.SyncMode = .full,
+    /// `--cache-mb`: bounded RAM cache budget in MiB (default 2048).
+    cache_mb: u32 = DEFAULT_CACHE_MB,
+    /// `--era1-dir`: optional directory of pre-Merge era1 files for genesis full sync.
+    era1_dir: ?[]const u8 = null,
     /// `--history-retention`: blocks of reverse changesets kept in the
     /// datadir. Null keeps all; zero keeps none.
     history_retention: ?u64 = node_runtime.DEFAULT_HISTORY_RETENTION,
@@ -153,6 +159,12 @@ pub const TrustedConfig = struct {
             .expected_genesis_hash = self.expected_genesis_hash,
             .chain_rlp_path = self.chain_rlp_path,
             .datadir = self.datadir,
+            .storage_engine = if (@import("zevm_build_options").light_only_wasm) {} else if (self.network != null or self.era1_dir != null)
+                .flat_lsm
+            else
+                .legacy_disk,
+            .cache_mb = if (@import("zevm_build_options").light_only_wasm) {} else self.cache_mb,
+            .era1_dir = if (@import("zevm_build_options").light_only_wasm) {} else self.era1_dir,
             .history_retention = self.history_retention,
         };
     }
@@ -160,6 +172,8 @@ pub const TrustedConfig = struct {
 
 pub const DEFAULT_P2P_PORT: u16 = 30303;
 pub const DEFAULT_MAX_PEERS: u32 = 25;
+pub const DEFAULT_CACHE_MB: u32 = 2048;
+pub const MIN_CACHE_MB: u32 = 16;
 
 pub const P2pConfig = struct {
     port: u16 = DEFAULT_P2P_PORT,
@@ -268,6 +282,10 @@ const FileTrusted = struct {
     chain_rlp_path: ?[]const u8 = null,
     execution_fixture_rpc_dir: ?[]const u8 = null,
     datadir: ?[]const u8 = null,
+    in_memory: ?bool = null,
+    sync_mode: ?cli.SyncMode = null,
+    cache_mb: ?u32 = null,
+    era1_dir: ?[]const u8 = null,
     p2p_port: ?u16 = null,
     bootnodes: ?[]const u8 = null,
     max_peers: ?u32 = null,
@@ -513,8 +531,14 @@ fn resolveTrusted(
         options.execution_fixture_rpc_dir orelse file_value.execution_fixture_rpc_dir,
     );
     errdefer if (execution_fixture_rpc_dir) |path| allocator.free(path);
-    const datadir = try resolveDatadir(allocator, options, file_value, fork != null);
+    const datadir = try resolveDatadir(allocator, options, file_value, fork != null, preset);
     errdefer if (datadir) |path| allocator.free(path);
+    const era1_dir = try dupeOptional(allocator, options.era1_dir orelse file_value.era1_dir);
+    errdefer if (era1_dir) |path| allocator.free(path);
+    const cache_mb = options.cache_mb orelse file_value.cache_mb orelse DEFAULT_CACHE_MB;
+    if (cache_mb < MIN_CACHE_MB) return error.InvalidConfig;
+    const sync_mode = options.sync_mode orelse file_value.sync_mode orelse
+        if (preset != null) cli.SyncMode.snap else cli.SyncMode.full;
     const p2p = try resolveP2p(allocator, options, file_value, preset);
     errdefer freeP2p(allocator, p2p);
 
@@ -548,6 +572,9 @@ fn resolveTrusted(
         .execution_apis = options.execution_apis,
         .execution_fixture_rpc_dir = execution_fixture_rpc_dir,
         .datadir = datadir,
+        .sync_mode = sync_mode,
+        .cache_mb = cache_mb,
+        .era1_dir = era1_dir,
         .history_retention = resolveHistoryRetention(options),
         .p2p = p2p,
         .network = if (preset) |value| value.network else null,
@@ -581,11 +608,44 @@ fn resolveHistoryRetention(options: cli.Options) ?u64 {
     const value = options.history_retention orelse return node_runtime.DEFAULT_HISTORY_RETENTION;
     return if (value == std.math.maxInt(u64)) null else value;
 }
-/// `--datadir` persists a local chain, so it cannot be combined with forking.
-fn resolveDatadir(allocator: std.mem.Allocator, options: cli.Options, file_value: FileTrusted, forked: bool) LoadError!?[]u8 {
-    const path = options.datadir orelse file_value.datadir orelse return null;
-    if (forked) return error.InvalidConfig;
-    return try allocator.dupe(u8, path);
+/// `--datadir` persists a local chain, so it cannot be combined with forking or
+/// `--in-memory`. When `--network` is selected without `--datadir` or
+/// `--in-memory`, defaults to a standard file-based datadir (`~/.zevm/<network>`).
+fn resolveDatadir(
+    allocator: std.mem.Allocator,
+    options: cli.Options,
+    file_value: FileTrusted,
+    forked: bool,
+    preset: ?*const network_presets.Preset,
+) LoadError!?[]u8 {
+    const in_memory = options.in_memory or (file_value.in_memory orelse false);
+    if (options.datadir orelse file_value.datadir) |path| {
+        if (forked or in_memory) return error.InvalidConfig;
+        return try allocator.dupe(u8, path);
+    }
+    if (in_memory or forked) return null;
+    const net = preset orelse return null;
+    return try defaultNetworkDatadir(allocator, net.network);
+}
+
+fn envVarOrNull(allocator: std.mem.Allocator, name: []const u8) LoadError!?[]u8 {
+    return std.process.getEnvVarOwned(allocator, name) catch |err| switch (err) {
+        error.EnvironmentVariableNotFound, error.InvalidWtf8 => null,
+        error.OutOfMemory => error.OutOfMemory,
+    };
+}
+
+fn defaultNetworkDatadir(allocator: std.mem.Allocator, network: Network) LoadError![]u8 {
+    const net_name = cli.networkName(network);
+    if (try envVarOrNull(allocator, "XDG_DATA_HOME")) |xdg| {
+        defer allocator.free(xdg);
+        if (xdg.len > 0) return try std.fs.path.join(allocator, &.{ xdg, "zevm", net_name });
+    }
+    if (try envVarOrNull(allocator, "HOME")) |home| {
+        defer allocator.free(home);
+        if (home.len > 0) return try std.fs.path.join(allocator, &.{ home, ".zevm", net_name });
+    }
+    return try std.fs.path.join(allocator, &.{ ".zevm", net_name });
 }
 
 /// P2P turns on when any of `--p2p-port`, `--bootnodes`, `--max-peers`,
@@ -974,6 +1034,15 @@ fn parseTrusted(value: std.json.Value) LoadError!FileTrusted {
             trusted.execution_fixture_rpc_dir = try parseOptionalString(entry.value_ptr.*);
         } else if (std.mem.eql(u8, key, "datadir")) {
             trusted.datadir = try parseOptionalString(entry.value_ptr.*);
+        } else if (std.mem.eql(u8, key, "inMemory")) {
+            trusted.in_memory = try parseBool(entry.value_ptr.*);
+        } else if (std.mem.eql(u8, key, "syncMode")) {
+            const text = try parseString(entry.value_ptr.*);
+            trusted.sync_mode = cli.syncModeFromString(text) orelse return error.InvalidConfig;
+        } else if (std.mem.eql(u8, key, "cacheMb")) {
+            trusted.cache_mb = std.math.cast(u32, try parseU64(entry.value_ptr.*)) orelse return error.InvalidConfig;
+        } else if (std.mem.eql(u8, key, "era1Dir")) {
+            trusted.era1_dir = try parseOptionalString(entry.value_ptr.*);
         } else if (std.mem.eql(u8, key, "bootnodes")) {
             trusted.bootnodes = try parseOptionalString(entry.value_ptr.*);
         } else if (std.mem.eql(u8, key, "p2pPort")) {
@@ -1296,6 +1365,7 @@ fn deinitModeConfig(allocator: std.mem.Allocator, mode_config: ModeConfig) void 
             if (trusted.chain_rlp_path) |path| allocator.free(path);
             if (trusted.execution_fixture_rpc_dir) |path| allocator.free(path);
             if (trusted.datadir) |path| allocator.free(path);
+            if (trusted.era1_dir) |path| allocator.free(path);
             freeP2p(allocator, trusted.p2p);
         },
         .light => |light| {

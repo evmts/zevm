@@ -12,6 +12,7 @@
 const std = @import("std");
 const primitives = @import("primitives");
 const state_manager = @import("state-manager");
+const zevm_build_options = @import("zevm_build_options");
 
 pub const Error = error{
     StateReadFailed,
@@ -206,15 +207,22 @@ pub const VoltaireStateStore = struct {
     }
 
     pub fn accountExists(self: *VoltaireStateStore, address: primitives.Address) anyerror!bool {
+        if (!zevm_build_options.light_only_wasm and self.state.hasBackend()) {
+            return (try self.state.accountPresence(address)) != .absent;
+        }
         if ((try self.state.getBalance(address)) != 0) return true;
         if ((try self.state.getNonce(address)) != 0) return true;
         if ((try self.state.getCode(address)).len != 0) return true;
         return self.state.journaled_state.account_cache.get(address) != null;
     }
 
-    /// Encapsulates local vs. forked account deletion (tombstone semantics) so
+    /// Encapsulates local vs. forked/disk-backed account deletion (tombstone semantics) so
     /// callers never reach directly into `journaled_state.*`.
     pub fn deleteAccount(self: *VoltaireStateStore, address: primitives.Address) anyerror!void {
+        if (!zevm_build_options.light_only_wasm and self.state.hasBackend()) {
+            try self.state.deleteAccount(address);
+            return;
+        }
         const journal = &self.state.journaled_state;
         if (journal.fork_backend == null) {
             _ = journal.account_cache.delete(address);

@@ -1,6 +1,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const log_mod = @import("log.zig");
+const zevm_build_options = @import("zevm_build_options");
 
 pub const is_test = builtin.is_test;
 
@@ -10,6 +11,17 @@ pub const std_options: std.Options = .{
 };
 
 pub const database = @import("database/root.zig");
+pub const flat = if (zevm_build_options.light_only_wasm) struct {} else @import("flat/root.zig");
+pub const pathtrie = if (zevm_build_options.light_only_wasm) struct {} else @import("pathtrie/root.zig");
+pub const chainstore = if (zevm_build_options.light_only_wasm) struct {} else @import("chainstore/root.zig");
+pub const prewarm = if (zevm_build_options.light_only_wasm) struct {} else @import("prewarm/root.zig");
+pub const era = if (zevm_build_options.light_only_wasm) struct {} else @import("era/root.zig");
+pub const snapsync = if (zevm_build_options.light_only_wasm) struct {} else @import("snapsync/root.zig");
+pub const lsm = if (zevm_build_options.light_only_wasm or builtin.target.cpu.arch == .wasm32)
+    struct {}
+else
+    @import("lsm/root.zig");
+pub const fullnode = if (zevm_build_options.light_only_wasm) struct {} else @import("fullnode/root.zig");
 pub const p2p = @import("p2p/root.zig");
 pub const platform = @import("platform/root.zig");
 pub const blockchain = @import("blockchain");
@@ -72,6 +84,16 @@ pub fn Node(comptime Extensions: anytype) type {
 test {
     _ = @import("log.zig");
     _ = @import("database/root.zig");
+    if (!zevm_build_options.light_only_wasm) {
+        _ = @import("flat/root.zig");
+        _ = @import("pathtrie/root.zig");
+        _ = @import("chainstore/root.zig");
+        _ = @import("prewarm/root.zig");
+        _ = @import("era/root.zig");
+        _ = @import("snapsync/root.zig");
+        if (builtin.target.cpu.arch != .wasm32) _ = @import("lsm/root.zig");
+        _ = @import("fullnode/root.zig");
+    }
     _ = @import("p2p/root.zig");
     _ = @import("platform/root.zig");
     _ = @import("host_adapter_test.zig");
@@ -118,6 +140,9 @@ test {
     _ = @import("node_test.zig");
     _ = @import("node/runtime_test.zig");
     _ = @import("node/runtime_disk_test.zig");
+    if (!zevm_build_options.light_only_wasm and builtin.target.cpu.arch != .wasm32) {
+        _ = @import("node/runtime_full_test.zig");
+    }
     _ = @import("node/history_index.zig");
     _ = @import("node/node.zig");
     _ = @import("receipt_index_test.zig");

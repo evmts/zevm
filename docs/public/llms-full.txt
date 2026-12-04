@@ -506,6 +506,78 @@ These families are separate and should not be conflated:
 - [Method Support By Mode](./method-support-by-mode)
 
 ---
+Source: https://zevm.sh/docs/raw/concepts/storage-and-sync.md
+---
+
+ZEVM's full-node storage engine is modeled on **Nethermind FlatDB** and **HalfPath**, built in pure Zig over injectable platform seams so core state, trie, and chain logic stay OS-free and can compile for both native servers and browser/WASM hosts while adding **0 bytes** to the light-client binary (`zevm-light.wasm`).
+
+## Clean Layering
+
+```text
+Guillotine (64-bit native default EVM)
+   -> HostAdapter -> Voltaire StateManager (per-block journal + read cache + tombstones)
+                         | miss: Voltaire StateBackend vtable
+                  FlatDb (LayerTree -> Bounded ReadCache -> KvBackend)
+                         |
+     +-------------------+-------------------+
+     |                   |                   |
+Flat State           PathTrie          DiskChainStore
+(accounts, storage,  (trie_accounts,   (headers, bodies, receipts,
+ code, history)       trie_storage)     tx_index, log_blooms)
+     |                   |                   |
+     +-------------------+-------------------+
+                         |
+                 platform.KvBackend
+         MemKv (pure/WASM) | NativeFlatKv (src/lsm/ on-disk)
+```
+
+- **Voltaire** owns reusable Ethereum primitives (`StateBackend` vtable, `JournaledState` overlay/tombstones/read-cache, `Dao` fork constants). Its `-Dstate-backend=false` build option removes all backend fields from `zevm-light.wasm` at compile time.
+- **Guillotine** is the default high-performance 64-bit native EVM backend; `guillotine-mini` stays default for 32-bit/WASM and opcode-level inspector tracing.
+- **ZEVM** composes Voltaire + Guillotine with pure OS-free `src/flat/`, `src/pathtrie/`, `src/chainstore/`, `src/prewarm/`, `src/era/`, and `src/snapsync/` subsystems enforced by `zig build arch-purity-check`.
+
+## Column-Family Key Layout
+
+Inspired by Nethermind FlatDB's isolated RocksDB column families, `platform.KvBackend` separates 12 logical columns (`src/platform/kv.zig`) so cold storage lookups, trie updates, and history prunes never thrash each other's caches:
+
+| Column | Key | Value |
+| --- | --- | --- |
+| `accounts` | `keccak256(address)` (32 B) | `snap/1` slim RLP account record |
+| `storage` | `keccak256(address) \|\| keccak256(slot)` (64 B) | Minimal big-endian non-zero `u256` |
+| `code` | `code_hash` (32 B) | Raw contract bytecode |
+| `trie_accounts` | `packed_nibbles \|\| len:u8` (1..33 B) | Canonical MPT node RLP (in-place path key) |
+| `trie_storage` | `keccak256(address) \|\| packed_nibbles \|\| len:u8` | Per-contract storage MPT node RLP |
+| `headers` | `'h'\|num\|hash`, `'n'\|hash`, `'c'\|num`, `'t'\|num\|hash` | Header RLP, hash index, canonical hash, TD |
+| `bodies` | `num_be8 \|\| hash` | Block body RLP |
+| `receipts` | `num_be8 \|\| hash` | Compact receipts |
+| `tx_index` | `tx_hash` (32 B) | `num_be8 \|\| tx_index_be4` |
+| `log_blooms` | `num_be8` | 256-byte logs bloom |
+| `history` | `'d'\|num\|kind\|subject_hash`, `'i'\|kind\|subject_hash\|num` | Hashed reverse state pre-images |
+| `meta` | ASCII keys | Schema version, persisted marker, head/safe/finalized, snap cursor |
+
+### Why Hashed Flat Keys
+
+1. **Direct flat reads:** EVM `SLOAD` and account lookups go straight to `accounts`/`storage` without walking the Merkle Patricia Trie.
+2. **Zero-preimage-gap `snap/1` adoption:** `snap/1` delivers hashed account and storage ranges. `FlatSnapSink` (`src/snapsync/`) streams verified ranges directly into `accounts`, `storage`, and `code`, builds `PathTrie` nodes, verifies the pivot root, and atomically advances `meta.persisted` without needing raw address preimages.
+3. **In-place trie updates:** `PathTrie` (`src/pathtrie/`) addresses every node by its nibble path (`packed_nibbles || len`), overwriting nodes in place on disk so there is no orphan trie garbage and no pruning pass.
+
+## Layered Snapshots, Prewarming & Pure-Zig LSM
+
+- **LayerTree (`src/flat/layer_tree.zig`):** Unfinalized blocks sit in a parent-linked in-memory tree of per-block diffs (`BlockLayer`) above `meta.persisted`. Side branches and unfinalized reorgs cost `O(diff)` with zero disk rewrites, and `flushTo()` merges canonical ancestors into one atomic cross-column batch.
+- **Parallel Merkleization & Prewarming (`src/pathtrie/parallel.zig`, `src/prewarm/`):** Dirty contract storage tries hash concurrently through `platform.Executor.runBatch`, while `Prewarmer` prefetches transaction accounts and slots into the thread-safe sharded block cache via `platform.Executor.spawnAdvisory` (a deterministic no-op on `InlineExecutor` / WASM).
+- **Pure-Zig Multi-Column LSM (`src/lsm/`):** Native file-backed `NativeFlatKv` implements `platform.KvBackend` with 10-bit/key Bloom filters (`< 1%` false-positive rate), restart-point binary-search SSTable v2 blocks (eliminating linear index scans), a 16-shard thread-safe LRU block cache, a shared atomic cross-column WAL, and leveled compaction.
+
+## Light-Mode Isolation Guarantee
+
+Every full-node subsystem is comptime-excluded when `light_only_wasm` is set, and `tools/wasm_light_guard.mjs` enforces exact byte/SHA-256 identity of `zevm-light.wasm`.
+
+## Related Pages
+
+- [Run A Full Node](../quickstart/run-full-node)
+- [P2P Sync](./p2p-sync)
+- [Database Library Reference](../reference/library/database)
+- [Trusted-Mode Configuration](../reference/configuration/trusted-mode)
+
+---
 Source: https://zevm.sh/docs/raw/concepts/trusted-mode.md
 ---
 
@@ -608,7 +680,7 @@ Source: https://zevm.sh/docs/raw/index.md
 
 ZEVM is a Zig Ethereum client with two runtime modes:
 
-- **Trusted mode**: a writable local dev node with mining controls, transaction submission, and ZEVM dev methods.
+- **Trusted mode**: a writable execution node — either a local dev chain, a forked dev node, or a disk-backed full node driven by the Engine API and devp2p (`eth/68`, `eth/69`, `snap/1`).
 - **Light mode**: a read-only, proof-backed, consensus-anchored client for execution reads.
 
 Forking is trusted-mode configuration, not a separate runtime mode.
@@ -631,6 +703,8 @@ For release/build metadata routing, see [Release Metadata And Behavior Deltas](#
 | I want to... | Start here |
 | --- | --- |
 | Install from npm or build the CLI from source | [Installation](./quickstart/installation) |
+| Run a disk-backed full node (Engine API + P2P + snap/full sync) | [Run A Full Node](./quickstart/run-full-node) |
+| Understand FlatDB storage, PathTrie, and bounded RAM | [Storage And Sync Architecture](./concepts/storage-and-sync) |
 | Start a local trusted dev node | [Run Trusted Mode](./quickstart/run-trusted-mode) |
 | Start trusted mode against an upstream fork | [Forked Dev Node](./quickstart/forked-dev-node) |
 | Run the proof-backed, consensus-anchored light client | [Run Light Mode](./quickstart/run-light-mode) |
@@ -951,6 +1025,125 @@ Multi-platform releases should run those commands in an OS/architecture matrix. 
 
 - [Run Trusted Mode](./run-trusted-mode)
 - [Forked Dev Node](./forked-dev-node)
+- [Run Light Mode](./run-light-mode)
+
+---
+Source: https://zevm.sh/docs/raw/quickstart/run-full-node.md
+---
+
+ZEVM runs as an Ethereum execution client in `trusted` mode when configured with `--network mainnet|sepolia|hoodi`, the Engine API listener, and devp2p.
+
+On 64-bit native targets, ZEVM defaults to the full **Guillotine** EVM backend and a **file-based on-disk datadir** (`$XDG_DATA_HOME/zevm/<network>` or `~/.zevm/<network>`).
+
+> Normative sources: [`docs/specs/prd.md`](https://github.com/evmts/zevm/blob/main/docs/specs/prd.md) and [`docs/specs/json-rpc-contract.md`](https://github.com/evmts/zevm/blob/main/docs/specs/json-rpc-contract.md).
+
+## 1. Build ReleaseFast With Guillotine
+
+Complete [Installation](./installation), then build the native `ReleaseFast` binary (64-bit native builds enable full **Guillotine** by default):
+
+```bash
+bash tools/build.sh -Doptimize=ReleaseFast
+```
+
+## 2. Generate A Shared JWT Secret
+
+Consensus clients authenticate Engine API requests with a shared 32-byte hex secret:
+
+```bash
+openssl rand -hex 32 > ./jwt.hex
+chmod 600 ./jwt.hex
+```
+
+## 3. Start ZEVM (Snap Sync Or Genesis Full Sync)
+
+### Snap sync (default with `--network`)
+
+```bash
+./zig-out/bin/zevm \
+  --network mainnet \
+  --sync-mode snap \
+  --cache-mb 4096 \
+  --engine-host 127.0.0.1 \
+  --engine-port 8551 \
+  --authrpc.jwtsecret ./jwt.hex \
+  --p2p-port 30303 \
+  --snap
+```
+
+By default `--network mainnet` stores its chain and state on disk at `~/.zevm/mainnet` (or `$XDG_DATA_HOME/zevm/mainnet`). Pass `--datadir /path/to/data` to pick a custom location, or `--in-memory` for an ephemeral test run.
+
+### Full sync from genesis (with `era1` pre-Merge history)
+
+Because public P2P peers expire pre-Merge history (EIP-4444), genesis full sync reads pre-Merge blocks `0..15,537,393` from local `era1` archives via `--era1-dir` and executes every block from genesis to head:
+
+```bash
+./zig-out/bin/zevm \
+  --network mainnet \
+  --datadir /mnt/nvme/zevm-mainnet \
+  --sync-mode full \
+  --era1-dir /mnt/nvme/mainnet-era1 \
+  --cache-mb 4096 \
+  --engine-host 127.0.0.1 \
+  --engine-port 8551 \
+  --authrpc.jwtsecret ./jwt.hex \
+  --p2p-port 30303
+```
+
+### Testnets (Hoodi & Sepolia)
+
+Replace `--network mainnet` with `--network hoodi` or `--network sepolia`:
+
+```bash
+./zig-out/bin/zevm \
+  --network hoodi \
+  --engine-port 8551 \
+  --authrpc.jwtsecret ./jwt.hex \
+  --p2p-port 30303
+```
+
+## 4. Pair With A Consensus Client
+
+Point any Ethereum consensus client (Lighthouse, Lodestar, Prysm, Nimbus, Teku) at ZEVM's Engine API endpoint and the same JWT secret. Example with Lighthouse:
+
+```bash
+lighthouse bn \
+  --network mainnet \
+  --execution-endpoint http://127.0.0.1:8551 \
+  --execution-jwt ./jwt.hex \
+  --checkpoint-sync-url https://mainnet.checkpoint.sigp.io
+```
+
+Enabling the Engine API listener automatically disables dev-only RPC methods (`anvil_*`, `hardhat_*`, `evm_*`, `zevm_*`, `tevm_*`, `testing_*`).
+
+## Full-Node CLI Flags
+
+| Flag | Config key | Default | Purpose |
+| --- | --- | --- | --- |
+| `--network <mainnet\|sepolia\|hoodi>` | `mode.trusted.network` | none (dev chain) | Embedded genesis, fork schedule, bootnodes, manual mining, default file datadir |
+| `--datadir <path>` | `mode.trusted.datadir` | `~/.zevm/<network>` (with `--network`) | On-disk database directory |
+| `--in-memory` | `mode.trusted.inMemory` | `false` | Opt out of default file-based `--datadir` on `--network` |
+| `--sync-mode <snap\|full>` | `mode.trusted.syncMode` | `snap` (with `--network`) | `snap` adopts hashed flat state from pivot; `full` executes from genesis |
+| `--cache-mb <MiB>` | `mode.trusted.cacheMb` | `2048` (min `16`) | Total bounded RAM budget for flat read cache, trie cache, and LSM block caches |
+| `--era1-dir <path>` | `mode.trusted.era1Dir` | none | Pre-Merge `era1` archive directory for genesis full sync |
+| `--history-retention <blocks\|all>` | — | `10064` | Reverse state pre-images retained for past-block reads (`0` disables, `all` archives) |
+| `--engine-port <u16>` | `engineRpc.port` | off (`8551`) | Authenticated Engine API listener |
+| `--p2p-port <u16>` | `mode.trusted.p2pPort` | off (`30303`) | devp2p RLPx (`eth/68`, `eth/69`, `snap/1`) + `discv4` UDP port |
+
+## Hardware & Memory Expectations
+
+| Workload | Recommended RAM (`--cache-mb`) | Disk |
+| --- | --- | --- |
+| Local devnet with `--datadir` | 512 MiB – 2 GiB | < 1 GiB |
+| Hoodi / Sepolia full node | 8 – 16 GiB (`--cache-mb 2048`) | 200 – 400 GiB NVMe |
+| Mainnet full node (snap / pruned) | 16 – 32 GiB (`--cache-mb 4096`) | 1.5 – 2 TB NVMe |
+
+RAM usage stays bounded by `--cache-mb` plus the unfinalized block diff buffer (`LayerTree`), independent of total database size on disk.
+
+## Related Pages
+
+- [Storage And Sync Architecture](../concepts/storage-and-sync)
+- [Trusted-Mode Configuration](../reference/configuration/trusted-mode)
+- [P2P Sync](../concepts/p2p-sync)
 - [Run Light Mode](./run-light-mode)
 
 ---
@@ -2476,7 +2669,12 @@ Trusted mode is the default runtime. It provides local execution and local mutat
 | `--genesis` | `mode.trusted.genesis` | genesis JSON path | none |
 | `--chain-rlp` | `mode.trusted.chainRlp` | concatenated RLP block stream path | none |
 | `--network` | `mode.trusted.network` | `mainnet`, `sepolia`, `hoodi` | none (dev chain) |
-| `--datadir` | `mode.trusted.datadir` | directory path | none (in-memory chain) |
+| `--datadir` | `mode.trusted.datadir` | directory path | `~/.zevm/<network>` with `--network`, else none (in-memory dev chain) |
+| `--in-memory` | `mode.trusted.inMemory` | presence flag / boolean | `false` (opts out of default file datadir on `--network`) |
+| `--sync-mode` | `mode.trusted.syncMode` | `snap`, `full` | `snap` with `--network`, else `full` |
+| `--cache-mb` | `mode.trusted.cacheMb` | `u32` (MiB, min `16`) | `2048` |
+| `--era1-dir` | `mode.trusted.era1Dir` | directory path | none (pre-Merge `era1` archives for genesis full sync) |
+| `--history-retention` | none (CLI only) | `u64` or `all` | `10064` |
 | `--p2p-port` | `mode.trusted.p2pPort` | `u16`, TCP and UDP | `30303` when P2P is enabled |
 | `--bootnodes` | `mode.trusted.bootnodes` | comma-separated `enode://` URLs | none |
 | `--max-peers` | `mode.trusted.maxPeers` | `u32`, non-zero | `25` when P2P is enabled |
@@ -4776,6 +4974,16 @@ The public declarations come from [`database/root.zig`](https://github.com/evmts
 | `Contracts` | `init`, `deinit`, `get`, `put`, `remove` |
 
 `StateManager` is the account-state source of truth. Call a sync method before reading the account trie root after state mutations.
+
+## Disk-Backed Full-Node Storage
+
+For persistent, bounded-RAM full nodes, ZEVM also ships a Nethermind-inspired multi-column storage stack behind the platform-injectable `platform.KvBackend` interface:
+
+- `src/platform/kv.zig` (`KvBackend`, `Column`, pure `MemKv`) and `src/platform/executor.zig` (`Executor`, `InlineExecutor`)
+- `src/lsm/` (`NativeFlatKv`: pure-Zig multi-column LSM with 10-bit Bloom filters, restart-point binary-search SSTables, 16-shard thread-safe block cache, shared atomic WAL, and leveled compaction)
+- `src/flat/` (`FlatDb`, `LayerTree`, byte-bounded `ReadCache`), `src/pathtrie/` (HalfPath on-disk `PathTrie`), `src/chainstore/` (`DiskChainStore`), and `src/snapsync/` (`FlatSnapSink`)
+
+See [Storage And Sync Architecture](../../concepts/storage-and-sync) and [Run A Full Node](../../quickstart/run-full-node).
 
 ## Neighbours
 
