@@ -1,33 +1,29 @@
 
-=== Benchmark Suite: mining-node (ReleaseFast, zig 0.15.2) ===
+=== Benchmark Suite: rpc (ReleaseFast, zig 0.15.2) ===
 Benchmark                                             p50         mean          p95        ops/s      iters
 ------------------------------------------------------------------------------------------------------------
-node_runtime/init_devnet         
-Build Summary: 51/53 steps succeeded; 1 failed
-bench transitive failure
-+- run exe bench-evm-guillotine-vs-mini failure
-
-error: the following build command failed with exit code 1:
-.zig-cache/o/b6100c7e69c8fe2a312e0b46f8533aef/build /Users/williamcory/.zvm/0.15.2/zig /Users/williamcory/.zvm/0.15.2/lib /Users/williamcory/zevm .zig-cache /Users/williamcory/.cache/zig --seed 0xfb2e0f8 -Zccb5fa75ba09a645 bench -Doptimize=ReleaseFast -j4
-ert       34.42 us     34.41 us     38.16 us     29.06K/s       1200  (6101.85 Mgas/s)
-1.24M/s      51200
-tx_processor/contract_create                      2.02 us      2.02 us      2.07 us    494.32K/s      25600
-tx_processor/precompile_sha256_1kb                3.01 us      3.03 us      3.10 us    331.70K/s      19200  (323.9 MiB/s)
-tx_processor/nested_staticcall_ecrecover_400    12.521 ms    12.573 ms    12.923 ms       79.9/s         25  (103.31 Mgas/s)
-tx_processor/nested_staticcall_identity_400      54.96 us     54.96 us     56.02 us     18.20K/s        800
-.58 us    653.92K/s      32000
-rpc/http_batch_20_eth_getBalance                 23.54 us     23.50 us     23.96 us     42.49K/s       2000  (94.0 MiB/s)
-rpc/dispatch_direct_eth_chainId                   63.5 ns      63.6 ns      66.3 ns     15.76M/s     716800
-46 us      1.47 us      1.51 us    685.77K/s      25600  (8194.97 Mgas/s)
-precompile/ecrecover_0x01                        32.76 us     32.95 us     33.74 us     30.53K/s       1200  (91.58 Mgas/s)
-precompile/sha256_4kb_0x02                        2.84 us      2.87 us      3.01 us    351.57K/s      19200  (1373.3 MiB/s)
-precompile/modexp_256bit_0x05                     8.81 us      8.84 us      8.99 us    113.47K/s       4800  (153.63 Mgas/s)
-precompile/bn254_add_0x06                         1.49 us      1.49 us      1.53 us    672.87K/s      32000  (100.93 Mgas/s)
-precompile/bn254_mul_0x07                        37.45 us     37.55 us     38.32 us     26.70K/s       1200  (160.23 Mgas/s)
-precompile/blake2f_12rounds_0x09                 570.1 ns     571.2 ns     578.5 ns      1.75M/s      76800
-crypto/keccak256_std_32b                         214.0 ns     215.4 ns     220.7 ns      4.67M/s     204800  (142.6 MiB/s)
-crypto/keccak256_std_4kb                          6.47 us      6.48 us      6.56 us    154.57K/s       6400  (603.8 MiB/s)
-crypto/keccak256_asm_32b                         183.7 ns     184.5 ns     187.6 ns      5.44M/s     307200  (166.1 MiB/s)
-crypto/keccak256_asm_4kb                          5.77 us      5.80 us      5.93 us    173.19K/s      12800  (676.5 MiB/s)
-state_scale/checkpoint_revert_500_accts           91.7 ns      92.1 ns      94.0 ns     10.91M/s     409600
-state_scale/build_100tx_500_accts               507.64 us    515.14 us    559.94 us      1.97K/s         75  (4136.80 Mgas/s)
+rpc/parse_quantity_u64                            10.0 ns      10.1 ns      10.3 ns    100.14M/s    4915200
+rpc/parse_address                                 12.7 ns      12.7 ns      12.9 ns     78.58M/s    3276800
+rpc/parse_hash32                                  19.6 ns      19.7 ns      20.0 ns     50.96M/s    3276800
+rpc/http_eth_chainId                             853.6 ns     859.0 ns     894.4 ns      1.17M/s      51200
+rpc/http_eth_blockNumber                         894.5 ns     894.6 ns     919.1 ns      1.12M/s      44800
+rpc/http_eth_getBalance                           1.22 us      1.22 us      1.26 us    820.52K/s      64000
+rpc/http_eth_getBlockByNumber                     5.62 us      5.62 us      5.69 us    177.82K/s      12800
+rpc/http_eth_call                                10.51 us     10.66 us     11.73 us     95.12K/s       4800
+rpc/http_eth_estimateGas                        116.36 us    118.97 us    129.41 us      8.59K/s        325
+rpc/http_eth_getLogs                              1.54 us      1.52 us      1.57 us    651.04K/s      25600
+rpc/http_batch_20_eth_getBalance                 23.72 us     23.72 us     24.25 us     42.16K/s       2000  (93.3 MiB/s)
+rpc/dispatch_direct_eth_chainId                   64.9 ns      64.9 ns      66.7 ns     15.42M/s     716800
+1.36 us      1.36 us      1.38 us    737.56K/s      32000  (8813.81 Mgas/s)
+precompile/ecrecover_0x01                        30.85 us     30.84 us     31.44 us     32.42K/s       1600  (97.26 Mgas/s)
+precompile/sha256_4kb_0x02                        2.83 us      2.82 us      2.86 us    353.84K/s      19200  (1382.2 MiB/s)
+precompile/modexp_256bit_0x05                     8.87 us      8.93 us      9.11 us    112.77K/s       4800  (152.69 Mgas/s)
+precompile/bn254_add_0x06                         1.52 us      1.53 us      1.54 us    656.26K/s      51200  (98.44 Mgas/s)
+precompile/bn254_mul_0x07                        36.91 us     37.06 us     38.35 us     27.09K/s       1200  (162.56 Mgas/s)
+precompile/blake2f_12rounds_0x09                 604.2 ns     605.4 ns     615.8 ns      1.66M/s      70400
+crypto/keccak256_std_32b                         215.6 ns     216.0 ns     220.4 ns      4.64M/s     204800  (141.5 MiB/s)
+crypto/keccak256_std_4kb                          6.47 us      6.49 us      6.59 us    154.56K/s       6400  (603.8 MiB/s)
+crypto/keccak256_asm_32b                         184.3 ns     184.5 ns     187.0 ns      5.43M/s     307200  (165.6 MiB/s)
+crypto/keccak256_asm_4kb                          5.76 us      5.77 us      5.84 us    173.56K/s      12800  (678.0 MiB/s)
+state_scale/checkpoint_revert_500_accts           91.2 ns      91.4 ns      92.9 ns     10.97M/s     409600
+state_scale/build_100tx_500_accts               506.28 us    511.20 us    538.91 us      1.98K/s         75  (4147.92 Mgas/s)

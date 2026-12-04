@@ -207,9 +207,11 @@ function rpcCall(port, bodyStr) {
         port,
         path: "/",
         method: "POST",
+        agent: false,
         headers: {
           "content-type": "application/json",
           "content-length": Buffer.byteLength(bodyStr),
+          connection: "close",
         },
       },
       (res) => {
