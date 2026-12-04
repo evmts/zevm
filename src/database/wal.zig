@@ -115,6 +115,47 @@ pub const Scanner = struct {
     }
 };
 
+/// Highest commit sequence framed at or after `offset`, stepping over records
+/// whose checksum fails. `Scanner` stops at the first invalid record; this
+/// tells a torn final append (nothing newer behind it) from damage inside the
+/// log (later batches were acknowledged). Records are followed by their length
+/// fields only, so bytes inside a payload are never taken for a commit. A
+/// damaged length field ends the walk.
+pub fn lastCommitAfter(bytes: []const u8, offset: usize) ?u64 {
+    var last: ?u64 = null;
+    var at = offset;
+    while (at < bytes.len and bytes.len - at >= overhead) {
+        const rest = bytes[at..];
+        if (!std.mem.eql(u8, rest[0..2], &magic)) break;
+        const payload_len = std.mem.readInt(u32, rest[3..7], .little);
+        if (payload_len > max_payload_len or rest.len < overhead + @as(usize, payload_len)) break;
+        var scanner = Scanner.init(rest);
+        if (scanner.next()) |record| {
+            if (record.tag == .commit and record.payload.len == 8) {
+                last = @max(last orelse 0, std.mem.readInt(u64, record.payload[0..8], .little));
+            }
+        }
+        at += overhead + @as(usize, payload_len);
+    }
+    return last;
+}
+
+test "wal finds commits behind a damaged record but not inside a payload" {
+    const allocator = std.testing.allocator;
+    var embedded = std.ArrayList(u8){};
+    defer embedded.deinit(allocator);
+    try appendRecord(allocator, &embedded, .commit, &[_]u8{ 99, 0, 0, 0, 0, 0, 0, 0 });
+    var buf = std.ArrayList(u8){};
+    defer buf.deinit(allocator);
+    try appendRecord(allocator, &buf, .kv_put, embedded.items);
+    try std.testing.expectEqual(@as(?u64, null), lastCommitAfter(buf.items, 0));
+    try appendRecord(allocator, &buf, .commit, &[_]u8{ 7, 0, 0, 0, 0, 0, 0, 0 });
+    buf.items[header_len] ^= 0xff;
+    try std.testing.expectEqual(@as(?u64, 7), lastCommitAfter(buf.items, 0));
+    // A half-written record ends the walk.
+    try std.testing.expectEqual(@as(?u64, null), lastCommitAfter(buf.items[0 .. buf.items.len - 1], 0));
+}
+
 test "wal record roundtrip and checksum" {
     const allocator = std.testing.allocator;
     var buf = std.ArrayList(u8){};

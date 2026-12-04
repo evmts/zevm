@@ -17,7 +17,8 @@
 //! Recovery loads the manifest, deletes table files it does not list, and
 //! replays WAL batches newer than `flushed_seq`. A batch without its commit
 //! record (a torn append) is truncated away, so a batch is applied entirely or
-//! not at all. The store is single-writer and not thread-safe; callers hold
+//! not at all. A damaged batch followed by later commits is refused with
+//! `error.CorruptKvWal` and the log is left as it is. The store is single-writer and not thread-safe; callers hold
 //! the runtime mutex.
 const std = @import("std");
 const wal = @import("../wal.zig");
@@ -192,6 +193,11 @@ pub const Db = struct {
             batch_start = record.end_offset;
         }
         if (keep_len != bytes.len) {
+            // Batch `seq + 1` may be a torn append that was never acknowledged.
+            // A commit beyond it proves that batch was, so this is damage.
+            if (wal.lastCommitAfter(bytes, keep_len)) |last| {
+                if (last > self.seq + 1) return error.CorruptKvWal;
+            }
             try self.wal_file.setEndPos(keep_len);
             try durable.syncFile(self.wal_file, self.options.full_sync);
         }

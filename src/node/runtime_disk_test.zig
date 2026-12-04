@@ -262,3 +262,35 @@ fn addressOf(comptime hex: []const u8) @import("primitives").Address {
     };
     return .{ .bytes = bytes };
 }
+
+test "datadir marks the store failed when a sync stops with writes staged" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try datadirPath(allocator, &tmp);
+    defer allocator.free(path);
+    const target = addressOf(contract);
+    const committed = blk: {
+        var rt = try runtime.NodeRuntime.init(allocator, .{ .datadir = path });
+        defer rt.deinit();
+        const store = rt.disk.?;
+        const committed = try store.state.getBalance(target);
+        try rt.setBalance(target, committed + 1);
+        // The commit is refused after the new balance was staged.
+        const chain_id = rt.chain_id;
+        rt.chain_id += 1;
+        try std.testing.expectError(error.ChainIdMismatch, runtime_disk.sync(&rt, store));
+        rt.chain_id = chain_id;
+        try std.testing.expect(store.failed);
+        try std.testing.expectError(error.DiskStoreFailed, runtime_disk.sync(&rt, store));
+        // Drop the store as a crash would: `detach` logs the failed final sync.
+        store.tracker.uninstall(&rt.state.journaled_state.storage_cache);
+        store.deinit();
+        allocator.destroy(store);
+        rt.disk = null;
+        break :blk committed;
+    };
+    var rt = try runtime.NodeRuntime.init(allocator, .{ .datadir = path });
+    defer rt.deinit();
+    try std.testing.expectEqual(committed, try rt.getBalance(target));
+}

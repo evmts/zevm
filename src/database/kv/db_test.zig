@@ -257,6 +257,34 @@ test "kv store discards a corrupted wal tail and stray table files" {
     try std.testing.expectError(error.FileNotFound, tmp.dir.statFile("000000000043.sst.tmp"));
 }
 
+test "kv store refuses a log damaged before its last committed batch" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmp.dir.realpathAlloc(allocator, ".");
+    defer allocator.free(path);
+    {
+        var db = try db_mod.Db.open(allocator, path, .{});
+        defer db.deinit();
+        for ([_][]const u8{ "first", "second", "third" }) |key| {
+            var batch = write_batch.WriteBatch{};
+            defer batch.deinit(allocator);
+            try batch.put(allocator, key, "value");
+            try db.write(&batch);
+        }
+    }
+    const before = try tmp.dir.readFileAlloc(allocator, db_mod.wal_name, 1 << 20);
+    defer allocator.free(before);
+    const at = std.mem.indexOf(u8, before, "second") orelse return error.TestMissingRecord;
+    before[at] ^= 0x01;
+    try tmp.dir.writeFile(.{ .sub_path = db_mod.wal_name, .data = before });
+    try std.testing.expectError(error.CorruptKvWal, db_mod.Db.open(allocator, path, .{}));
+    // The refused log keeps every byte for manual recovery.
+    const after = try tmp.dir.readFileAlloc(allocator, db_mod.wal_name, 1 << 20);
+    defer allocator.free(after);
+    try std.testing.expectEqualSlices(u8, before, after);
+}
+
 /// Allocator wrapper recording the high-water mark of live bytes.
 pub const PeakAllocator = struct {
     parent: std.mem.Allocator,

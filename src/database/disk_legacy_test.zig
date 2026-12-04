@@ -190,6 +190,22 @@ test "legacy loader skips WAL batches the snapshot already holds" {
     }
 }
 
+test "legacy loader refuses a log that is missing an acknowledged batch" {
+    const allocator = std.testing.allocator;
+    for ([_][]const u8{ disk_legacy.state_wal_name, disk_legacy.chain_wal_name }) |name| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try writePostCompactionAbort(allocator, tmp.dir, true);
+        const bytes = try tmp.dir.readFileAlloc(allocator, name, 1 << 20);
+        defer allocator.free(bytes);
+        // `meta.json` acknowledges batch 3; cut the log inside its commit record.
+        try tmp.dir.writeFile(.{ .sub_path = name, .data = bytes[0 .. bytes.len - 1] });
+        try std.testing.expectError(error.CorruptDataDir, disk_legacy.load(allocator, tmp.dir));
+        try tmp.dir.deleteFile(name);
+        try std.testing.expectError(error.CorruptDataDir, disk_legacy.load(allocator, tmp.dir));
+    }
+}
+
 test "legacy loader rejects a truncated snapshot" {
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
