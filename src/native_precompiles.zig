@@ -74,6 +74,9 @@ pub const ECRECOVER_GAS: u64 = voltaire_precompiles.ecrecover.GAS;
 
 /// Voltaire's `execute`, with ECRECOVER on libsecp256k1. Same signature, so
 /// callers that derive types from it (`@TypeOf(precompiles.execute)`) see no change.
+/// Dispatches directly to Voltaire's individual precompile implementations so
+/// Voltaire's pure-Zig secp256k1 (`ecrecover`) is not linked into release/WASM
+/// binaries alongside libsecp256k1.
 pub fn execute(
     allocator: std.mem.Allocator,
     address: primitives.Address,
@@ -81,10 +84,31 @@ pub fn execute(
     gas_limit: u64,
     hardfork: primitives.Hardfork,
 ) voltaire_precompiles.PrecompileError!voltaire_precompiles.PrecompileResult {
-    // ECRECOVER exists in every fork, so the fork check `isPrecompile` makes
-    // inside Voltaire's dispatcher cannot reject 0x01.
-    if (address.equals(ECRECOVER_ADDRESS)) return executeEcrecover(allocator, input, gas_limit);
-    return voltaire_precompiles.execute(allocator, address, input, gas_limit, hardfork);
+    if (!isPrecompile(address, hardfork)) {
+        return error.NotImplemented;
+    }
+
+    return switch (address.toU256()) {
+        0x01 => executeEcrecover(allocator, input, gas_limit),
+        0x02 => sha256.execute(allocator, input, gas_limit),
+        0x03 => ripemd160.execute(allocator, input, gas_limit),
+        0x04 => identity.execute(allocator, input, gas_limit),
+        0x05 => modexp.execute(allocator, input, gas_limit, hardfork),
+        0x06 => bn254_add.executeWithHardfork(allocator, input, gas_limit, hardfork),
+        0x07 => bn254_mul.executeWithHardfork(allocator, input, gas_limit, hardfork),
+        0x08 => bn254_pairing.executeWithHardfork(allocator, input, gas_limit, hardfork),
+        0x09 => blake2f.execute(allocator, input, gas_limit),
+        0x0A => point_evaluation.execute(allocator, input, gas_limit),
+        0x0B => bls12_g1_add.execute(allocator, input, gas_limit),
+        0x0C => bls12_g1_msm.execute(allocator, input, gas_limit),
+        0x0D => bls12_g2_add.execute(allocator, input, gas_limit),
+        0x0E => bls12_g2_msm.execute(allocator, input, gas_limit),
+        0x0F => bls12_pairing.execute(allocator, input, gas_limit),
+        0x10 => bls12_map_fp_to_g1.execute(allocator, input, gas_limit),
+        0x11 => bls12_map_fp2_to_g2.execute(allocator, input, gas_limit),
+        0x0100 => p256verify.execute(allocator, input, gas_limit),
+        else => error.NotImplemented,
+    };
 }
 
 /// ECRECOVER (0x01) with Voltaire's exact semantics:

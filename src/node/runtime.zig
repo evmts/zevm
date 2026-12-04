@@ -1807,10 +1807,11 @@ pub const NodeRuntime = struct {
         self.head_block_number = light.engine.store.optimistic_header.execution.block_number;
         try light.recordCurrentHeads(self.allocator);
         light.persistLatestCheckpoint(self.allocator);
-        light_subscriptions.publishAdvance(self, previous_head);
+        if (comptime !light_only_build) light_subscriptions.publishAdvance(self, previous_head);
     }
 
     pub fn refreshLightSyncForRequest(self: *NodeRuntime) !void {
+        if (comptime light_only_build) return;
         defer self.emitLightModeTransitions();
         const light = if (self.light) |*state| state else return error.NotLightMode;
         if (!light.advance_on_request) return;
@@ -1826,6 +1827,7 @@ pub const NodeRuntime = struct {
     }
 
     pub fn refreshLightSyncForStatus(self: *NodeRuntime) void {
+        if (comptime light_only_build) return;
         defer self.emitLightModeTransitions();
         const light = if (self.light) |*state| state else return;
         if (!light.advance_on_request) return;
