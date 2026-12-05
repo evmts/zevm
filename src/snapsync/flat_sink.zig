@@ -85,7 +85,7 @@ pub const FlatSnapSink = struct {
     ) !void {
         var ops = try self.allocator.alloc(kv_mod.Op, leaves.len + 1);
         defer self.allocator.free(ops);
-        for (leaves, 0..) |leaf, i| {
+        for (leaves, 0..) |*leaf, i| {
             _ = try flat_codec.decodeAccount(leaf.slim_rlp);
             ops[i] = .{ .column = .accounts, .key = &leaf.account_hash, .value = leaf.slim_rlp };
         }
@@ -140,7 +140,8 @@ pub const FlatSnapSink = struct {
         expected_state_root: [32]u8,
         durable: bool,
     ) !void {
-        var acct_store = KvPathStore{ .allocator = self.allocator, .kv = self.kv, .column = .trie_accounts };
+        var acct_store = BatchedKvPathStore.init(self.allocator, self.kv, .trie_accounts, null);
+        defer acct_store.deinit();
         var acct_muts = std.ArrayListUnmanaged(path_trie.Mutation).empty;
         var acct_vals = std.ArrayListUnmanaged([]u8).empty;
         defer {
@@ -173,6 +174,7 @@ pub const FlatSnapSink = struct {
         }
 
         const computed_root = try path_trie.applyMutations(self.allocator, acct_store.store(), acct_muts.items);
+        try acct_store.flush();
         if (!std.mem.eql(u8, &computed_root, &expected_state_root)) return error.StateRootMismatch;
 
         const marker = flat_codec.encodePersistedMarker(.{
@@ -207,29 +209,78 @@ pub const FlatSnapSink = struct {
             try slot_muts.append(self.allocator, .{ .key_hash = entry.key[32..64].*, .value = rlp });
         }
         if (slot_muts.items.len == 0) return node_codec.empty_trie_root;
-        var sstore = KvPathStore{
-            .allocator = self.allocator,
-            .kv = self.kv,
-            .column = .trie_storage,
-            .account_prefix = account_hash,
-        };
-        return path_trie.applyMutations(self.allocator, sstore.store(), slot_muts.items);
+        var sstore = BatchedKvPathStore.init(self.allocator, self.kv, .trie_storage, account_hash);
+        defer sstore.deinit();
+        const root = try path_trie.applyMutations(self.allocator, sstore.store(), slot_muts.items);
+        try sstore.flush();
+        return root;
     }
 };
 
-const KvPathStore = struct {
+/// Buffered `pathtrie.Store` that batches trie node writes in bounded chunks
+/// while serving read-your-own-writes from the pending overlay map.
+const BatchedKvPathStore = struct {
+    const flush_threshold: usize = 2048;
+
     allocator: std.mem.Allocator,
     kv: kv_mod.KvBackend,
     column: kv_mod.Column,
-    account_prefix: ?[32]u8 = null,
+    account_prefix: ?[32]u8,
+    pending: std.StringHashMapUnmanaged(?[]u8) = .empty,
 
-    const vtable = path_trie.Store.VTable{
-        .get = getVTable,
-        .put = putVTable,
-    };
+    const vtable = path_trie.Store.VTable{ .get = getVTable, .put = putVTable };
 
-    fn store(self: *KvPathStore) path_trie.Store {
+    fn init(
+        allocator: std.mem.Allocator,
+        kv: kv_mod.KvBackend,
+        column: kv_mod.Column,
+        account_prefix: ?[32]u8,
+    ) BatchedKvPathStore {
+        return .{ .allocator = allocator, .kv = kv, .column = column, .account_prefix = account_prefix };
+    }
+
+    fn deinit(self: *BatchedKvPathStore) void {
+        self.clearPending();
+        self.pending.deinit(self.allocator);
+    }
+
+    fn clearPending(self: *BatchedKvPathStore) void {
+        var it = self.pending.iterator();
+        while (it.next()) |e| {
+            self.allocator.free(e.key_ptr.*);
+            if (e.value_ptr.*) |v| self.allocator.free(v);
+        }
+        self.pending.clearRetainingCapacity();
+    }
+
+    fn store(self: *BatchedKvPathStore) path_trie.Store {
         return .{ .ptr = @ptrCast(self), .vtable = &vtable };
+    }
+
+    fn flush(self: *BatchedKvPathStore) !void {
+        if (self.pending.count() == 0) return;
+        const ops = try self.allocator.alloc(kv_mod.Op, self.pending.count());
+        defer self.allocator.free(ops);
+        var i: usize = 0;
+        var it = self.pending.iterator();
+        while (it.next()) |e| : (i += 1) {
+            ops[i] = .{ .column = self.column, .key = e.key_ptr.*, .value = e.value_ptr.* };
+        }
+        try self.kv.write(ops, false);
+        self.clearPending();
+    }
+
+    fn encodeKey(self: *const BatchedKvPathStore, nibbles: []const u8, buf: *[65]u8) []const u8 {
+        if (self.account_prefix) |ah| {
+            const sk = path_key.encodeStoragePath(ah, nibbles);
+            const s = sk.slice();
+            @memcpy(buf[0..s.len], s);
+            return buf[0..s.len];
+        }
+        const pk = path_key.encodePath(nibbles);
+        const s = pk.slice();
+        @memcpy(buf[0..s.len], s);
+        return buf[0..s.len];
     }
 
     fn getVTable(
@@ -238,23 +289,36 @@ const KvPathStore = struct {
         out: *std.ArrayList(u8),
         allocator: std.mem.Allocator,
     ) anyerror!bool {
-        const self: *KvPathStore = @ptrCast(@alignCast(ptr));
-        if (self.account_prefix) |ah| {
-            const sk = path_key.encodeStoragePath(ah, nibbles);
-            return self.kv.get(self.column, sk.slice(), out, allocator);
+        const self: *BatchedKvPathStore = @ptrCast(@alignCast(ptr));
+        var kbuf: [65]u8 = undefined;
+        const key = self.encodeKey(nibbles, &kbuf);
+        if (self.pending.get(key)) |maybe| {
+            out.clearRetainingCapacity();
+            if (maybe) |val| {
+                try out.appendSlice(allocator, val);
+                return true;
+            }
+            return false;
         }
-        const pk = path_key.encodePath(nibbles);
-        return self.kv.get(self.column, pk.slice(), out, allocator);
+        return self.kv.get(self.column, key, out, allocator);
     }
 
     fn putVTable(ptr: *anyopaque, nibbles: []const u8, rlp: ?[]const u8) anyerror!void {
-        const self: *KvPathStore = @ptrCast(@alignCast(ptr));
-        if (self.account_prefix) |ah| {
-            const sk = path_key.encodeStoragePath(ah, nibbles);
-            return self.kv.write(&.{.{ .column = self.column, .key = sk.slice(), .value = rlp }}, false);
+        const self: *BatchedKvPathStore = @ptrCast(@alignCast(ptr));
+        var kbuf: [65]u8 = undefined;
+        const key = self.encodeKey(nibbles, &kbuf);
+        const owned_val: ?[]u8 = if (rlp) |v| try self.allocator.dupe(u8, v) else null;
+        errdefer if (owned_val) |v| self.allocator.free(v);
+
+        if (self.pending.getPtr(key)) |slot| {
+            if (slot.*) |old| self.allocator.free(old);
+            slot.* = owned_val;
+        } else {
+            const owned_key = try self.allocator.dupe(u8, key);
+            errdefer self.allocator.free(owned_key);
+            try self.pending.put(self.allocator, owned_key, owned_val);
         }
-        const pk = path_key.encodePath(nibbles);
-        return self.kv.write(&.{.{ .column = self.column, .key = pk.slice(), .value = rlp }}, false);
+        if (self.pending.count() >= flush_threshold) try self.flush();
     }
 };
 

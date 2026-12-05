@@ -56,6 +56,7 @@ pub const MiningBlockOptions = struct {
     reusable_evm: ?*evm_backend.ReusableEvm = null,
     storage_trie_cache: ?*block_builder.StorageTrieCache = null,
     account_trie_cache: ?*account_trie_cache.AccountTrieCache = null,
+    state_root_hook: ?block_builder.StateRootHook = null,
 };
 
 pub fn resolveHardfork(block_number: u64, timestamp: u64) primitives.Hardfork {
@@ -382,6 +383,7 @@ pub const MiningCoordinator = struct {
                 .reusable_evm = options.reusable_evm,
                 .storage_trie_cache = options.storage_trie_cache,
                 .account_trie_cache = options.account_trie_cache,
+                .state_root_hook = options.state_root_hook,
             },
         );
         errdefer result.deinit(allocator);

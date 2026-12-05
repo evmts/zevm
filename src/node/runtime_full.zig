@@ -21,7 +21,9 @@ const chain_store = if (enabled) @import("../chainstore/disk_chain_store.zig") e
 const prewarmer_mod = if (enabled) @import("../prewarm/prewarmer.zig") else struct {};
 const evm_backend = if (enabled) @import("../evm_backend.zig") else struct {};
 const block_builder = if (enabled) @import("../block_builder.zig") else struct {};
+const blob_fee = if (enabled) @import("../blob_fee.zig") else struct {};
 const state_manager = if (enabled) @import("state-manager") else struct {};
+pub const queries = if (enabled) @import("runtime_full_queries.zig") else struct {};
 
 pub const AttachOptions = struct {
     cache_mb: u32 = 2048,
@@ -95,9 +97,10 @@ pub fn attach(rt: *runtime_mod.NodeRuntime, datadir: []const u8, options: Attach
     if (is_fresh) {
         try seedGenesisFromRuntime(rt, host);
     } else {
-        // Cold reopen in O(1): drop in-memory genesis overlay and attach disk directly.
+        // Cold reopen in O(1): drop in-memory genesis overlay, restore head
+        // metadata/header from DiskChainStore, and attach disk directly.
         rt.state.resetOverlay();
-        rt.head_block_number = host.node.head_number;
+        try restoreHeadOnReopen(rt, host);
         log.info(.startup, "fullnode_opened path={s} head_block_number={}", .{ datadir, host.node.head_number });
     }
 
@@ -176,19 +179,32 @@ pub const PreviewRootHookCtx = if (enabled) struct {
 } else struct {};
 
 /// Commits a validated Engine/P2P block overlay as a non-canonical `BlockLayer`
-/// in `FlatDb.layers` and persists its header/body/receipts in `DiskChainStore`,
-/// resetting `sm` overlay to 0 RAM.
+/// in `FlatDb.layers` and persists its real RLP header/body, lossless receipts,
+/// and tx hashes in `DiskChainStore`, resetting `sm` overlay to 0 RAM.
 pub fn stageEngineBlock(
     rt: *runtime_mod.NodeRuntime,
     sm: *if (enabled) state_manager.StateManager else void,
     block: primitives.Block.Block,
     parent_hash: [32]u8,
+    receipts: []const primitives.Receipt.Receipt,
     prune_empty: bool,
 ) !void {
     if (comptime !enabled) return;
     const host = rt.full orelse return;
     const header_rlp = try primitives.BlockHeader.rlpEncode(&block.header, rt.allocator);
     defer rt.allocator.free(header_rlp);
+    const body_rlp = try queries.encodeBlockBodyRlp(rt.allocator, &block);
+    defer rt.allocator.free(body_rlp);
+    const receipts_bytes = try queries.encodeBlockReceipts(rt.allocator, receipts);
+    defer rt.allocator.free(receipts_bytes);
+    const tx_hashes = try queries.collectTxHashes(rt.allocator, &block);
+    defer rt.allocator.free(tx_hashes);
+
+    const parent_td: u256 = if (block.header.number > 0)
+        (try host.node.chain.getTotalDifficulty(block.header.number - 1, parent_hash)) orelse 0
+    else
+        0;
+
     _ = try host.node.commitBlock(sm, .{
         .block_number = block.header.number,
         .block_hash = block.hash,
@@ -199,19 +215,84 @@ pub fn stageEngineBlock(
         .number = block.header.number,
         .hash = block.hash,
         .header_rlp = header_rlp,
-        .body_rlp = "\xc2\xc0\xc0",
-        .receipts_bytes = "\xc0",
+        .body_rlp = body_rlp,
+        .receipts_bytes = receipts_bytes,
         .canonical = false,
         .logs_bloom = block.header.logs_bloom,
-        .total_difficulty = block.header.difficulty,
+        .total_difficulty = parent_td +| block.header.difficulty,
+        .tx_hashes = tx_hashes,
     }, false);
 }
 
-/// Switches `FullNode` canonical head in O(1) (both extension and reorgs) and
-/// re-attaches `rt.state` to the new tip with zero RAM hydration.
-pub fn promoteEngineHead(rt: *runtime_mod.NodeRuntime, head_hash: [32]u8, head_number: u64) !void {
+/// Switches `FullNode` canonical head atomically (both extension and reorgs),
+/// updates canonical pointers / `tx_index` / `log_blooms` in `DiskChainStore`,
+/// and re-attaches `rt.state` to the new tip with zero RAM hydration.
+pub fn promoteEngineHead(
+    rt: *runtime_mod.NodeRuntime,
+    head_hash: [32]u8,
+    head_number: u64,
+    previous_head_hash: ?[32]u8,
+    previous_head_number: u64,
+) !void {
     if (comptime !enabled) return;
     const host = rt.full orelse return;
+
+    var arena_state = std.heap.ArenaAllocator.init(rt.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // Collect newly canonical blocks walking back from `head_hash` to the fork point.
+    var rev_new = std.ArrayListUnmanaged(chain_store.CanonicalBlockMeta).empty;
+    var cursor_hash = head_hash;
+    var cursor_num = head_number;
+    var common_ancestor_num: ?u64 = null;
+    while (true) {
+        if (try host.node.chain.getCanonicalHash(cursor_num)) |existing| {
+            if (std.mem.eql(u8, &existing, &cursor_hash)) {
+                common_ancestor_num = cursor_num;
+                break;
+            }
+        }
+        const blk = try loadLocalOrDiskBlock(arena, rt, host, cursor_num, cursor_hash) orelse break;
+        const tx_hashes = try queries.collectTxHashes(arena, &blk);
+        try rev_new.append(arena, .{
+            .number = blk.header.number,
+            .hash = blk.hash,
+            .logs_bloom = blk.header.logs_bloom,
+            .tx_hashes = tx_hashes,
+        });
+        if (blk.header.number == 0) break;
+        cursor_hash = blk.header.parent_hash;
+        cursor_num = blk.header.number - 1;
+    }
+
+    // Reverse into ascending order.
+    std.mem.reverse(chain_store.CanonicalBlockMeta, rev_new.items);
+
+    // Collect disconnected tx hashes from old canonical heights above the fork point.
+    var disconnected = std.ArrayListUnmanaged([32]u8).empty;
+    if (previous_head_hash != null) {
+        const start_num = if (common_ancestor_num) |ca| ca + 1 else 0;
+        var n = start_num;
+        while (n <= previous_head_number) : (n += 1) {
+            const old_hash = (try host.node.chain.getCanonicalHash(n)) orelse continue;
+            if (try loadLocalOrDiskBlock(arena, rt, host, n, old_hash)) |old_blk| {
+                const old_txs = try queries.collectTxHashes(arena, &old_blk);
+                try disconnected.appendSlice(arena, old_txs);
+            }
+        }
+    }
+
+    try host.node.chain.promoteCanonicalChain(
+        rev_new.items,
+        disconnected.items,
+        if (previous_head_hash != null) previous_head_number else null,
+        .{ .number = head_number, .hash = head_hash },
+        host.node.chain.safe,
+        host.node.chain.finalized,
+        true,
+    );
+
     host.node.head_hash = head_hash;
     host.node.head_number = head_number;
     rt.state.resetOverlay();
@@ -219,6 +300,95 @@ pub fn promoteEngineHead(rt: *runtime_mod.NodeRuntime, head_hash: [32]u8, head_n
     if (host.node.flat.layers.count() >= host.node.options.max_unpersisted_layers) {
         try host.node.flushHead(true);
     }
+}
+
+/// Persists `safe` and `finalized` forkchoice pointers in `DiskChainStore` and
+/// flushes `FlatDb` up to `finalized` (Nethermind PersistenceManager pattern).
+pub fn syncFinalityHeads(
+    rt: *runtime_mod.NodeRuntime,
+    safe_hash: ?[32]u8,
+    finalized_hash: ?[32]u8,
+) void {
+    if (comptime !enabled) return;
+    const host = rt.full orelse return;
+
+    const safe_ptr = resolveBlockPointer(rt, host, safe_hash);
+    const fin_ptr = resolveBlockPointer(rt, host, finalized_hash);
+    host.node.chain.setForkchoice(
+        .{ .number = host.node.head_number, .hash = host.node.head_hash },
+        safe_ptr,
+        fin_ptr,
+        true,
+    ) catch |err| {
+        log.warn(.startup, "fullnode_forkchoice_persist_failed error={s}", .{@errorName(err)});
+    };
+
+    if (finalized_hash) |fh| {
+        if (host.node.flat.layers.layers.contains(fh)) {
+            host.node.flat.flushTo(fh, true) catch |err| {
+                log.warn(.startup, "fullnode_finalized_flush_failed error={s}", .{@errorName(err)});
+            };
+        }
+    }
+}
+
+/// Commits a locally mined block from `rt.state` into `FullNode` with real
+/// body/receipts/tx_index and resets `rt.state` overlay RAM back to zero.
+pub fn commitMinedBlock(
+    rt: *runtime_mod.NodeRuntime,
+    block: primitives.Block.Block,
+    parent_hash: [32]u8,
+    receipts: []const primitives.Receipt.Receipt,
+    prune_empty: bool,
+) !void {
+    if (comptime !enabled) return;
+    const host = rt.full orelse return;
+    const header_rlp = try primitives.BlockHeader.rlpEncode(&block.header, rt.allocator);
+    defer rt.allocator.free(header_rlp);
+    const body_rlp = try queries.encodeBlockBodyRlp(rt.allocator, &block);
+    defer rt.allocator.free(body_rlp);
+    const receipts_bytes = try queries.encodeBlockReceipts(rt.allocator, receipts);
+    defer rt.allocator.free(receipts_bytes);
+    const tx_hashes = try queries.collectTxHashes(rt.allocator, &block);
+    defer rt.allocator.free(tx_hashes);
+
+    const parent_td: u256 = if (block.header.number > 0)
+        (try host.node.chain.getTotalDifficulty(block.header.number - 1, parent_hash)) orelse 0
+    else
+        0;
+
+    _ = try host.node.commitBlock(&rt.state, .{
+        .block_number = block.header.number,
+        .block_hash = block.hash,
+        .parent_hash = parent_hash,
+        .expected_state_root = block.header.state_root,
+        .prune_empty = prune_empty,
+    }, .{
+        .number = block.header.number,
+        .hash = block.hash,
+        .header_rlp = header_rlp,
+        .body_rlp = body_rlp,
+        .receipts_bytes = receipts_bytes,
+        .canonical = true,
+        .logs_bloom = block.header.logs_bloom,
+        .total_difficulty = parent_td +| block.header.difficulty,
+        .tx_hashes = tx_hashes,
+    }, true);
+    rt.head_block_number = block.header.number;
+}
+
+/// Fills up to 256 ancestor canonical hashes from `DiskChainStore` so
+/// `BLOCKHASH` works immediately after cold reopen or snap pivot adoption.
+pub fn fillRecentBlockHashes(
+    rt: *runtime_mod.NodeRuntime,
+    execution_block_number: u64,
+    out: *[256][32]u8,
+) !?[]const [32]u8 {
+    if (comptime !enabled) return null;
+    const host = rt.full orelse return null;
+    const hashes = try queries.fillRecentCanonicalHashes(&host.node.chain, execution_block_number, out);
+    if (hashes.len == 0 and execution_block_number > 0) return null;
+    return hashes;
 }
 
 /// Adopts a verified `FlatSnapSink` pivot directly into `FullNode` and binds
@@ -250,12 +420,90 @@ pub fn adoptSnapPivot(
     rt.head_block_number = pivot_number;
     rt.state.resetOverlay();
     host.node.attachStateManager(&rt.state, pivot_hash);
+    try restoreHeadOnReopen(rt, host);
+}
+
+fn restoreHeadOnReopen(rt: *runtime_mod.NodeRuntime, host: *FullNodeHost) !void {
+    rt.head_block_number = host.node.head_number;
+    if (host.node.chain.safe) |s| rt.engine_safe_hash = s.hash;
+    if (host.node.chain.finalized) |f| rt.engine_finalized_hash = f.hash;
+
+    // Load persisted head block (O(1): single block, never hydrating 1..head-1).
+    var decoded = queries.loadBlockByNumberAndHash(
+        rt.allocator,
+        &host.node.chain,
+        host.node.head_number,
+        host.node.head_hash,
+    ) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => null,
+    };
+    if (decoded) |*d| {
+        var owned_transferred = false;
+        defer if (!owned_transferred) d.deinit(rt.allocator);
+
+        const hdr = d.block.header;
+        rt.head_block_timestamp = hdr.timestamp;
+        if (hdr.base_fee_per_gas) |bf| {
+            const child_fork = rt.hardforkAt(hdr.number + 1, hdr.timestamp + 1);
+            rt.base_fee = if (child_fork.isAtLeast(.LONDON))
+                block_builder.expectedBaseFeePerGas(&hdr) catch bf
+            else
+                bf;
+        }
+        if (hdr.excess_blob_gas) |excess| {
+            rt.blob_base_fee = blob_fee.blobBaseFeeAt(rt.hardfork_config, hdr.number, hdr.timestamp, excess);
+        }
+
+        // Seed head block cleanly into `rt.blockchain` without orphan status so
+        // `getBlockByNumber(head)` and parent lookups work immediately in O(1).
+        try rt.owned_block_bodies.ensureUnusedCapacity(rt.allocator, 1);
+        try rt.blockchain.block_store.blocks.put(d.block.hash, d.block);
+        _ = rt.blockchain.block_store.orphans.remove(d.block.hash);
+        try rt.blockchain.block_store.canonical_chain.put(d.block.header.number, d.block.hash);
+        rt.blockchain.block_store.cached_head = d.block.header.number;
+        rt.blockchain.block_store.cached_head_count = rt.blockchain.block_store.canonical_chain.count();
+        rt.owned_block_bodies.appendAssumeCapacity(d.owned_body);
+        owned_transferred = true;
+    }
+}
+
+fn loadLocalOrDiskBlock(
+    arena: std.mem.Allocator,
+    rt: *runtime_mod.NodeRuntime,
+    host: *FullNodeHost,
+    number: u64,
+    hash: [32]u8,
+) !?primitives.Block.Block {
+    if (rt.blockchain.getBlockLocal(hash)) |blk| return blk;
+    const decoded = queries.loadBlockByNumberAndHash(arena, &host.node.chain, number, hash) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => return null,
+    };
+    return if (decoded) |d| d.block else null;
+}
+
+fn resolveBlockPointer(
+    rt: *runtime_mod.NodeRuntime,
+    host: *FullNodeHost,
+    maybe_hash: ?[32]u8,
+) ?chain_store.BlockPointer {
+    const hash = maybe_hash orelse return null;
+    if (rt.blockchain.getBlockLocal(hash)) |blk| {
+        return .{ .number = blk.header.number, .hash = hash };
+    }
+    const num = (host.node.chain.getBlockNumberByHash(hash) catch return null) orelse return null;
+    return .{ .number = num, .hash = hash };
 }
 
 fn seedGenesisFromRuntime(rt: *runtime_mod.NodeRuntime, host: *FullNodeHost) !void {
     const genesis_block = (try rt.blockchain.getBlockByNumber(0)) orelse return error.MissingGenesisBlock;
     const header_rlp = try primitives.BlockHeader.rlpEncode(&genesis_block.header, rt.allocator);
     defer rt.allocator.free(header_rlp);
+    const body_rlp = try queries.encodeBlockBodyRlp(rt.allocator, &genesis_block);
+    defer rt.allocator.free(body_rlp);
+    const receipts_bytes = try queries.encodeBlockReceipts(rt.allocator, &.{});
+    defer rt.allocator.free(receipts_bytes);
 
     const parent_zero = [_]u8{0} ** 32;
     _ = try host.node.commitBlock(&rt.state, .{
@@ -267,12 +515,17 @@ fn seedGenesisFromRuntime(rt: *runtime_mod.NodeRuntime, host: *FullNodeHost) !vo
         .number = 0,
         .hash = genesis_block.hash,
         .header_rlp = header_rlp,
-        .body_rlp = "\xc2\xc0\xc0",
-        .receipts_bytes = "\xc0",
+        .body_rlp = body_rlp,
+        .receipts_bytes = receipts_bytes,
+        .logs_bloom = genesis_block.header.logs_bloom,
         .total_difficulty = genesis_block.header.difficulty,
     }, true);
     try host.node.flushHead(true);
     log.info(.startup, "fullnode_genesis_seeded head_hash=0x{x}", .{genesis_block.hash});
+}
+
+test {
+    if (comptime enabled) _ = @import("runtime_full_queries.zig");
 }
 
 fn importEra1Directory(rt: *runtime_mod.NodeRuntime, host: *FullNodeHost, dir_path: []const u8) !void {

@@ -29,6 +29,15 @@ pub const BlockBundle = struct {
     canonical: bool = true,
 };
 
+/// Metadata needed to promote a previously stored side/staged block onto the
+/// canonical chain during `engine_forkchoiceUpdated` or a chain reorg.
+pub const CanonicalBlockMeta = struct {
+    number: u64,
+    hash: [32]u8,
+    logs_bloom: [256]u8 = [_]u8{0} ** 256,
+    tx_hashes: []const [32]u8 = &.{},
+};
+
 const meta_head = "chain_head";
 const meta_safe = "chain_safe";
 const meta_finalized = "chain_finalized";
@@ -133,6 +142,98 @@ pub const DiskChainStore = struct {
         self.head = head;
         if (safe) |s| self.safe = s;
         if (finalized) |f| self.finalized = f;
+    }
+
+    /// Atomically promotes a sequence of canonical blocks (extensions or reorgs),
+    /// removing disconnected `tx_index` entries and orphaned heights above
+    /// `new_head.number` in one `KvBackend.write` batch along with `head`/`safe`/`finalized`.
+    pub fn promoteCanonicalChain(
+        self: *DiskChainStore,
+        new_canonical: []const CanonicalBlockMeta,
+        disconnected_tx_hashes: []const [32]u8,
+        old_head_number: ?u64,
+        new_head: BlockPointer,
+        safe: ?BlockPointer,
+        finalized: ?BlockPointer,
+        durable: bool,
+    ) !void {
+        var arena_state = std.heap.ArenaAllocator.init(self.allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+
+        var ops = std.ArrayListUnmanaged(kv_mod.Op).empty;
+
+        for (disconnected_tx_hashes) |tx_hash| {
+            const tx_k = try arena.dupe(u8, &tx_hash);
+            try ops.append(arena, .{ .column = .tx_index, .key = tx_k, .value = null });
+        }
+
+        if (old_head_number) |old_max| {
+            var n: u64 = new_head.number + 1;
+            while (n <= old_max) : (n += 1) {
+                const ck = try arena.dupe(u8, &canonicalHashKey(n));
+                try ops.append(arena, .{ .column = .headers, .key = ck, .value = null });
+                const bk = try arena.dupe(u8, &encodeU64(n));
+                try ops.append(arena, .{ .column = .log_blooms, .key = bk, .value = null });
+            }
+        }
+
+        for (new_canonical) |blk| {
+            const ck = try arena.dupe(u8, &canonicalHashKey(blk.number));
+            const h_val = try arena.dupe(u8, &blk.hash);
+            try ops.append(arena, .{ .column = .headers, .key = ck, .value = h_val });
+
+            const bloom_k = try arena.dupe(u8, &encodeU64(blk.number));
+            const bloom_v = try arena.dupe(u8, &blk.logs_bloom);
+            try ops.append(arena, .{ .column = .log_blooms, .key = bloom_k, .value = bloom_v });
+
+            for (blk.tx_hashes, 0..) |tx_hash, i| {
+                const tx_k = try arena.dupe(u8, &tx_hash);
+                const loc_v = try arena.dupe(u8, &encodeTxLoc(.{
+                    .block_number = blk.number,
+                    .tx_index = @intCast(i),
+                }));
+                try ops.append(arena, .{ .column = .tx_index, .key = tx_k, .value = loc_v });
+            }
+        }
+
+        const head_v = try arena.dupe(u8, &encodePointer(new_head));
+        try ops.append(arena, .{ .column = .meta, .key = meta_head, .value = head_v });
+        if (safe) |s| {
+            const safe_v = try arena.dupe(u8, &encodePointer(s));
+            try ops.append(arena, .{ .column = .meta, .key = meta_safe, .value = safe_v });
+        }
+        if (finalized) |f| {
+            const fin_v = try arena.dupe(u8, &encodePointer(f));
+            try ops.append(arena, .{ .column = .meta, .key = meta_finalized, .value = fin_v });
+        }
+
+        try self.kv.write(ops.items, durable);
+        self.head = new_head;
+        if (safe) |s| self.safe = s;
+        if (finalized) |f| self.finalized = f;
+    }
+
+    pub fn getCanonicalHeader(
+        self: *DiskChainStore,
+        number: u64,
+        out: *std.ArrayList(u8),
+        allocator: std.mem.Allocator,
+    ) !?[32]u8 {
+        const hash = (try self.getCanonicalHash(number)) orelse return null;
+        if (!try self.getHeader(number, hash, out, allocator)) return null;
+        return hash;
+    }
+
+    pub fn getHeaderByHash(
+        self: *DiskChainStore,
+        hash: [32]u8,
+        out: *std.ArrayList(u8),
+        allocator: std.mem.Allocator,
+    ) !?u64 {
+        const number = (try self.getBlockNumberByHash(hash)) orelse return null;
+        if (!try self.getHeader(number, hash, out, allocator)) return null;
+        return number;
     }
 
     pub fn getCanonicalHash(self: *DiskChainStore, number: u64) !?[32]u8 {
@@ -319,4 +420,97 @@ test "DiskChainStore persists blocks, tx index, blooms, and forkchoice with O(1)
     defer buf.deinit(allocator);
     try std.testing.expect(try reopened.getBody(1, h1, &buf, allocator));
     try std.testing.expectEqualStrings("body-1", buf.items);
+}
+
+test "DiskChainStore promoteCanonicalChain handles extensions, reorgs, tx_index cleanup, and shortened tips" {
+    const allocator = std.testing.allocator;
+    var mem = kv_mod.MemKv.init(allocator);
+    defer mem.deinit();
+
+    var store = try DiskChainStore.open(allocator, mem.backend());
+    defer store.deinit();
+
+    const h1 = [_]u8{0x01} ** 32;
+    const h2a = [_]u8{0x2a} ** 32;
+    const h3a = [_]u8{0x3a} ** 32;
+    const h2b = [_]u8{0x2b} ** 32;
+    const tx_old2 = [_]u8{0xa2} ** 32;
+    const tx_old3 = [_]u8{0xa3} ** 32;
+    const tx_new2 = [_]u8{0xb2} ** 32;
+    var bloom_a = [_]u8{0} ** 256;
+    bloom_a[1] = 0x11;
+    var bloom_b = [_]u8{0} ** 256;
+    bloom_b[1] = 0x22;
+
+    try store.putBlock(.{
+        .number = 1,
+        .hash = h1,
+        .header_rlp = "h1",
+        .body_rlp = "b1",
+        .receipts_bytes = "r1",
+        .canonical = true,
+    }, true);
+    try store.putBlock(.{
+        .number = 2,
+        .hash = h2a,
+        .header_rlp = "h2a",
+        .body_rlp = "b2a",
+        .receipts_bytes = "r2a",
+        .logs_bloom = bloom_a,
+        .tx_hashes = &.{tx_old2},
+        .canonical = true,
+    }, true);
+    try store.putBlock(.{
+        .number = 3,
+        .hash = h3a,
+        .header_rlp = "h3a",
+        .body_rlp = "b3a",
+        .receipts_bytes = "r3a",
+        .logs_bloom = bloom_a,
+        .tx_hashes = &.{tx_old3},
+        .canonical = true,
+    }, true);
+
+    // Stage competing fork block 2b (non-canonical), then reorg to shorter head 2b!
+    try store.putBlock(.{
+        .number = 2,
+        .hash = h2b,
+        .header_rlp = "h2b",
+        .body_rlp = "b2b",
+        .receipts_bytes = "r2b",
+        .logs_bloom = bloom_b,
+        .tx_hashes = &.{tx_new2},
+        .canonical = false,
+    }, false);
+    try std.testing.expectEqualSlices(u8, &h2a, &(try store.getCanonicalHash(2)).?);
+    try std.testing.expect((try store.getTxLocation(tx_new2)) == null);
+
+    try store.promoteCanonicalChain(
+        &.{.{ .number = 2, .hash = h2b, .logs_bloom = bloom_b, .tx_hashes = &.{tx_new2} }},
+        &.{ tx_old2, tx_old3 },
+        3,
+        .{ .number = 2, .hash = h2b },
+        .{ .number = 2, .hash = h2b },
+        .{ .number = 1, .hash = h1 },
+        true,
+    );
+
+    var reopened = try DiskChainStore.open(allocator, mem.backend());
+    defer reopened.deinit();
+    try std.testing.expectEqual(@as(u64, 2), reopened.head.?.number);
+    try std.testing.expectEqualSlices(u8, &h2b, &reopened.head.?.hash);
+    try std.testing.expectEqualSlices(u8, &h1, &reopened.finalized.?.hash);
+    try std.testing.expectEqualSlices(u8, &h2b, &(try reopened.getCanonicalHash(2)).?);
+    try std.testing.expect((try reopened.getCanonicalHash(3)) == null);
+    try std.testing.expect((try reopened.getLogBloom(3)) == null);
+    try std.testing.expectEqual(@as(u8, 0x22), (try reopened.getLogBloom(2)).?[1]);
+    try std.testing.expect((try reopened.getTxLocation(tx_old2)) == null);
+    try std.testing.expect((try reopened.getTxLocation(tx_old3)) == null);
+    try std.testing.expectEqual(@as(u64, 2), (try reopened.getTxLocation(tx_new2)).?.block_number);
+
+    var hdr = std.ArrayList(u8){};
+    defer hdr.deinit(allocator);
+    const got_hash = (try reopened.getCanonicalHeader(2, &hdr, allocator)).?;
+    try std.testing.expectEqualSlices(u8, &h2b, &got_hash);
+    try std.testing.expectEqualStrings("h2b", hdr.items);
 }

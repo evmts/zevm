@@ -6,6 +6,8 @@ const block_queries = @import("../block_queries.zig");
 const log_index_mod = @import("../../log_index.zig");
 const receipt_index_mod = @import("../../receipt_index.zig");
 const runtime = @import("../../node/runtime.zig");
+const runtime_full = @import("../../node/runtime_full.zig");
+const full_fallback = @import("full_chain_fallback.zig");
 const rpc_parse = @import("../parse.zig");
 const txpool_handlers = @import("txpool.zig");
 
@@ -32,15 +34,21 @@ pub fn handleGetBlockByNumber(
     };
     defer allocator.free(tag);
 
-    const internal = try block_queries.getBlockByNumberWithReceipts(
+    if (try block_queries.getBlockByNumberWithReceipts(
         allocator,
         ctx.blockchain,
         ctx.receipt_index,
         tag,
         params.hydrated_transactions,
-    );
-    if (internal) |resp| {
+    )) |resp| {
         return .{ .block = try internalBlockToRpc(allocator, resp) };
+    }
+    if (comptime runtime_full.enabled) {
+        var disk_arena = std.heap.ArenaAllocator.init(allocator);
+        defer disk_arena.deinit();
+        if (try full_fallback.getBlockByNumber(disk_arena.allocator(), ctx.rt, tag, params.hydrated_transactions)) |resp| {
+            return .{ .block = try internalBlockToRpc(allocator, resp) };
+        }
     }
     return .{ .block = null };
 }
@@ -65,7 +73,12 @@ pub fn handleGetBlockByNumberValue(
         ctx.receipt_index,
         tag,
         params.hydrated_transactions,
-    );
+    ) orelse blk: {
+        if (comptime runtime_full.enabled) {
+            break :blk try full_fallback.getBlockByNumber(scratch_allocator, ctx.rt, tag, params.hydrated_transactions);
+        }
+        break :blk null;
+    };
     if (internal) |resp| return try blockResponseValue(allocator, ctx, resp, true);
     return .null;
 }
@@ -78,8 +91,17 @@ pub fn handleGetBlockByNumberRawJson(
     params: jsonrpc.eth.GetBlockByNumber.Params,
 ) ![]u8 {
     const number = (try resolveBlockNumberDirect(ctx, params.block)) orelse return try allocator.dupe(u8, "null");
-    const block = (try ctx.blockchain.getBlockByNumber(number)) orelse return try allocator.dupe(u8, "null");
-    return renderBlockRawJsonCached(allocator, ctx, block, params.hydrated_transactions);
+    if (try ctx.blockchain.getBlockByNumber(number)) |block| {
+        return renderBlockRawJsonCached(allocator, ctx, block, params.hydrated_transactions);
+    }
+    if (comptime runtime_full.enabled) {
+        var scratch = std.heap.ArenaAllocator.init(allocator);
+        defer scratch.deinit();
+        if (try full_fallback.getRawBlockByNumber(scratch.allocator(), ctx.rt, number)) |disk_block| {
+            return renderBlockRawJsonCached(allocator, ctx, disk_block, params.hydrated_transactions);
+        }
+    }
+    return try allocator.dupe(u8, "null");
 }
 
 // ============================================================================
@@ -91,15 +113,21 @@ pub fn handleGetBlockByHash(
     ctx: *const BlockQueryContext,
     params: jsonrpc.eth.GetBlockByHash.Params,
 ) !jsonrpc.eth.GetBlockByHash.Result {
-    const internal = try block_queries.getBlockByHashWithReceipts(
+    if (try block_queries.getBlockByHashWithReceipts(
         allocator,
         ctx.blockchain,
         ctx.receipt_index,
         params.block_hash.bytes,
         params.hydrated_transactions,
-    );
-    if (internal) |resp| {
+    )) |resp| {
         return .{ .block = try internalBlockToRpc(allocator, resp) };
+    }
+    if (comptime runtime_full.enabled) {
+        var disk_arena = std.heap.ArenaAllocator.init(allocator);
+        defer disk_arena.deinit();
+        if (try full_fallback.getBlockByHash(disk_arena.allocator(), ctx.rt, params.block_hash.bytes, params.hydrated_transactions)) |resp| {
+            return .{ .block = try internalBlockToRpc(allocator, resp) };
+        }
     }
     return .{ .block = null };
 }
@@ -118,7 +146,12 @@ pub fn handleGetBlockByHashValue(
         ctx.receipt_index,
         params.block_hash.bytes,
         params.hydrated_transactions,
-    );
+    ) orelse blk: {
+        if (comptime runtime_full.enabled) {
+            break :blk try full_fallback.getBlockByHash(scratch.allocator(), ctx.rt, params.block_hash.bytes, params.hydrated_transactions);
+        }
+        break :blk null;
+    };
     if (internal) |resp| return try blockResponseValue(allocator, ctx, resp, true);
     return .null;
 }
@@ -130,8 +163,17 @@ pub fn handleGetBlockByHashRawJson(
     ctx: *const BlockQueryContext,
     params: jsonrpc.eth.GetBlockByHash.Params,
 ) ![]u8 {
-    const block = (try ctx.blockchain.getBlockByHash(params.block_hash.bytes)) orelse return try allocator.dupe(u8, "null");
-    return renderBlockRawJsonCached(allocator, ctx, block, params.hydrated_transactions);
+    if (try ctx.blockchain.getBlockByHash(params.block_hash.bytes)) |block| {
+        return renderBlockRawJsonCached(allocator, ctx, block, params.hydrated_transactions);
+    }
+    if (comptime runtime_full.enabled) {
+        var scratch = std.heap.ArenaAllocator.init(allocator);
+        defer scratch.deinit();
+        if (try full_fallback.getRawBlockByHash(scratch.allocator(), ctx.rt, params.block_hash.bytes)) |disk_block| {
+            return renderBlockRawJsonCached(allocator, ctx, disk_block, params.hydrated_transactions);
+        }
+    }
+    return try allocator.dupe(u8, "null");
 }
 
 // ============================================================================
@@ -221,9 +263,20 @@ pub fn handleGetTransactionReceipt(
     ctx: *const BlockQueryContext,
     params: jsonrpc.eth.GetTransactionReceipt.Params,
 ) !jsonrpc.eth.GetTransactionReceipt.Result {
-    const internal = try block_queries.getTransactionReceiptWithBlock(allocator, ctx.blockchain, ctx.receipt_index, params.transaction_hash.bytes);
-    if (internal) |resp| {
+    if (try block_queries.getTransactionReceiptWithBlock(
+        allocator,
+        ctx.blockchain,
+        ctx.receipt_index,
+        params.transaction_hash.bytes,
+    )) |resp| {
         return .{ .value = try internalReceiptToRpc(allocator, resp) };
+    }
+    if (comptime runtime_full.enabled) {
+        var disk_arena = std.heap.ArenaAllocator.init(allocator);
+        defer disk_arena.deinit();
+        if (try full_fallback.getReceiptByTxHash(disk_arena.allocator(), ctx.rt, params.transaction_hash.bytes)) |resp| {
+            return .{ .value = try internalReceiptToRpc(allocator, resp) };
+        }
     }
     return .{ .value = null };
 }
@@ -236,7 +289,17 @@ pub fn handleGetTransactionReceiptValue(
     var scratch = std.heap.ArenaAllocator.init(allocator);
     defer scratch.deinit();
 
-    const internal = try block_queries.getTransactionReceiptWithBlock(scratch.allocator(), ctx.blockchain, ctx.receipt_index, params.transaction_hash.bytes);
+    const internal = try block_queries.getTransactionReceiptWithBlock(
+        scratch.allocator(),
+        ctx.blockchain,
+        ctx.receipt_index,
+        params.transaction_hash.bytes,
+    ) orelse blk: {
+        if (comptime runtime_full.enabled) {
+            break :blk try full_fallback.getReceiptByTxHash(scratch.allocator(), ctx.rt, params.transaction_hash.bytes);
+        }
+        break :blk null;
+    };
     if (internal) |resp| return try receiptResponseValue(allocator, resp);
     return .null;
 }
@@ -250,12 +313,13 @@ pub fn handleGetBlockReceipts(
     ctx: *const BlockQueryContext,
     params: jsonrpc.eth.GetBlockReceipts.Params,
 ) !jsonrpc.eth.GetBlockReceipts.Result {
-    const maybe_receipts = blockReceiptsFromSpec(allocator, ctx, params.block) catch |err| switch (err) {
+    var scratch = std.heap.ArenaAllocator.init(allocator);
+    defer scratch.deinit();
+    const maybe_receipts = blockReceiptsFromSpec(scratch.allocator(), ctx, params.block) catch |err| switch (err) {
         error.InvalidBlockSpec => return error.InvalidParams,
         else => return err,
     };
     if (maybe_receipts) |resps| {
-        defer allocator.free(resps);
         const rpc_receipts = try allocator.alloc(jsonrpc.types.ReceiptResponse, resps.len);
         for (resps, 0..) |resp, i| {
             rpc_receipts[i] = try internalReceiptToRpc(allocator, resp);
@@ -297,11 +361,21 @@ fn blockReceiptsFromSpec(
     switch (spec.value) {
         .string => |s| {
             if (parseBlockHashString(s)) |hash_bytes| {
-                return try block_queries.getBlockReceiptsByHash(allocator, ctx.blockchain, ctx.receipt_index, hash_bytes);
+                return try block_queries.getBlockReceiptsByHash(allocator, ctx.blockchain, ctx.receipt_index, hash_bytes) orelse blk: {
+                    if (comptime runtime_full.enabled) {
+                        break :blk try full_fallback.getBlockReceiptsByHash(allocator, ctx.rt, hash_bytes);
+                    }
+                    break :blk null;
+                };
             }
             if (!isTrustedBlockSelector(s)) return error.InvalidBlockSpec;
             const tag = try blockSelectorStringToTag(allocator, ctx, s);
-            return try block_queries.getBlockReceipts(allocator, ctx.blockchain, ctx.receipt_index, tag);
+            return try block_queries.getBlockReceipts(allocator, ctx.blockchain, ctx.receipt_index, tag) orelse blk: {
+                if (comptime runtime_full.enabled) {
+                    break :blk try full_fallback.getBlockReceiptsByNumber(allocator, ctx.rt, tag);
+                }
+                break :blk null;
+            };
         },
         .object => |obj| {
             if (obj.get("blockHash")) |bh_value| {
@@ -310,14 +384,24 @@ fn blockReceiptsFromSpec(
                     else => return error.InvalidBlockSpec,
                 };
                 const hash_bytes = parseBlockHashString(bh_str) orelse return error.InvalidBlockSpec;
-                return try block_queries.getBlockReceiptsByHash(allocator, ctx.blockchain, ctx.receipt_index, hash_bytes);
+                return try block_queries.getBlockReceiptsByHash(allocator, ctx.blockchain, ctx.receipt_index, hash_bytes) orelse blk: {
+                    if (comptime runtime_full.enabled) {
+                        break :blk try full_fallback.getBlockReceiptsByHash(allocator, ctx.rt, hash_bytes);
+                    }
+                    break :blk null;
+                };
             }
             if (obj.get("blockNumber")) |bn_value| {
                 switch (bn_value) {
                     .string => |s| {
                         if (!isTrustedBlockSelector(s)) return error.InvalidBlockSpec;
                         const tag = try blockSelectorStringToTag(allocator, ctx, s);
-                        return try block_queries.getBlockReceipts(allocator, ctx.blockchain, ctx.receipt_index, tag);
+                        return try block_queries.getBlockReceipts(allocator, ctx.blockchain, ctx.receipt_index, tag) orelse blk: {
+                            if (comptime runtime_full.enabled) {
+                                break :blk try full_fallback.getBlockReceiptsByNumber(allocator, ctx.rt, tag);
+                            }
+                            break :blk null;
+                        };
                     },
                     else => return error.InvalidBlockSpec,
                 }
@@ -344,6 +428,15 @@ pub const MAX_GET_LOGS_RESULTS: usize = 10_000;
 /// A log carries at most four topics (LOG0 through LOG4).
 const MAX_LOG_FILTER_TOPICS: usize = 4;
 
+fn shouldUseDiskLogs(ctx: *const BlockQueryContext, filter: log_index_mod.LogFilter) bool {
+    if (comptime !runtime_full.enabled) return false;
+    if (ctx.rt.full == null) return false;
+    if (filter.block_hash) |bh| return !ctx.log_index.block_hash_range.contains(bh);
+    if (ctx.log_index.block_entries.items.len == 0) return ctx.rt.head_block_number > 0;
+    const from = filter.from_block orelse 0;
+    return from < ctx.log_index.block_entries.items[0].block_number;
+}
+
 pub fn handleGetLogs(
     allocator: std.mem.Allocator,
     ctx: *const BlockQueryContext,
@@ -356,11 +449,17 @@ pub fn handleGetLogs(
 
     defer log_index_mod.deinitLogFilter(allocator, &filter);
 
-    const internal = block_queries.getLogs(allocator, ctx.blockchain, ctx.log_index, filter) catch |err| switch (err) {
-        error.InvalidFilter => return error.InvalidParams,
-        else => return err,
-    };
-    defer allocator.free(internal);
+    var disk_arena = std.heap.ArenaAllocator.init(allocator);
+    defer disk_arena.deinit();
+    const use_disk = shouldUseDiskLogs(ctx, filter);
+    const internal = if (use_disk)
+        try full_fallback.getLogs(disk_arena.allocator(), ctx.rt, filter)
+    else
+        block_queries.getLogs(allocator, ctx.blockchain, ctx.log_index, filter) catch |err| switch (err) {
+            error.InvalidFilter => return error.InvalidParams,
+            else => return err,
+        };
+    defer if (!use_disk) allocator.free(internal);
     if (internal.len > MAX_GET_LOGS_RESULTS) return error.InvalidParams;
 
     const rpc_logs = try allocator.alloc(jsonrpc.types.LogEntry, internal.len);
@@ -392,10 +491,13 @@ pub fn handleGetLogsFilterValue(
     ctx: *const BlockQueryContext,
     filter: log_index_mod.LogFilter,
 ) !std.json.Value {
-    const internal = block_queries.getLogs(scratch_allocator, ctx.blockchain, ctx.log_index, filter) catch |err| switch (err) {
-        error.InvalidFilter => return error.InvalidParams,
-        else => return err,
-    };
+    const internal = if (shouldUseDiskLogs(ctx, filter))
+        try full_fallback.getLogs(scratch_allocator, ctx.rt, filter)
+    else
+        block_queries.getLogs(scratch_allocator, ctx.blockchain, ctx.log_index, filter) catch |err| switch (err) {
+            error.InvalidFilter => return error.InvalidParams,
+            else => return err,
+        };
     if (internal.len > MAX_GET_LOGS_RESULTS) return error.InvalidParams;
 
     var array = std.json.Array.init(allocator);
@@ -420,10 +522,13 @@ pub fn handleGetLogsRawJson(
         error.OutOfMemory => return error.OutOfMemory,
         else => return error.InvalidParams,
     };
-    const internal = block_queries.getLogs(scratch_allocator, ctx.blockchain, ctx.log_index, filter) catch |err| switch (err) {
-        error.InvalidFilter => return error.InvalidParams,
-        else => return err,
-    };
+    const internal = if (shouldUseDiskLogs(ctx, filter))
+        try full_fallback.getLogs(scratch_allocator, ctx.rt, filter)
+    else
+        block_queries.getLogs(scratch_allocator, ctx.blockchain, ctx.log_index, filter) catch |err| switch (err) {
+            error.InvalidFilter => return error.InvalidParams,
+            else => return err,
+        };
     if (internal.len > MAX_GET_LOGS_RESULTS) return error.InvalidParams;
 
     const est_bytes = internal.len *| 448 +| 2;
@@ -469,14 +574,20 @@ pub fn handleGetTransactionByHash(
     ctx: *const BlockQueryContext,
     params: jsonrpc.eth.GetTransactionByHash.Params,
 ) !jsonrpc.eth.GetTransactionByHash.Result {
-    const internal = block_queries.getTransactionByHash(
+    if (try block_queries.getTransactionByHash(
         allocator,
         ctx.blockchain,
         ctx.receipt_index,
         params.transaction_hash.bytes,
-    ) catch |err| return err;
-    if (internal) |tx| {
+    )) |tx| {
         return .{ .value = try internalTxToRpc(allocator, tx) };
+    }
+    if (comptime runtime_full.enabled) {
+        var disk_arena = std.heap.ArenaAllocator.init(allocator);
+        defer disk_arena.deinit();
+        if (try full_fallback.getTxByHash(disk_arena.allocator(), ctx.rt, params.transaction_hash.bytes)) |tx| {
+            return .{ .value = try internalTxToRpc(allocator, tx) };
+        }
     }
     return .{ .value = null };
 }
@@ -505,7 +616,17 @@ pub fn handleGetTransactionByHashValue(
             return txpool_handlers.transactionObject(allocator, pooled);
         }
     }
-    const tx = try block_queries.getTransactionByHash(scratch.allocator(), ctx.blockchain, ctx.receipt_index, params.transaction_hash.bytes);
+    const tx = try block_queries.getTransactionByHash(
+        scratch.allocator(),
+        ctx.blockchain,
+        ctx.receipt_index,
+        params.transaction_hash.bytes,
+    ) orelse blk: {
+        if (comptime runtime_full.enabled) {
+            break :blk try full_fallback.getTxByHash(scratch.allocator(), ctx.rt, params.transaction_hash.bytes);
+        }
+        break :blk null;
+    };
     return if (tx) |mined| try transactionResponseValue(allocator, mined) else .null;
 }
 
@@ -1676,4 +1797,5 @@ pub fn parseTopicsFilter(
 
 test {
     _ = @import("block_query_handlers_test.zig");
+    _ = @import("full_chain_fallback.zig");
 }

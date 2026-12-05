@@ -577,7 +577,7 @@ fn uncleHashes(
     return hashes;
 }
 
-fn txResponseFromRaw(
+pub fn txResponseFromRaw(
     allocator: std.mem.Allocator,
     raw: []const u8,
     block_hash: [32]u8,
@@ -965,7 +965,7 @@ fn txTypeToU8(t: primitives.Receipt.TransactionType) u8 {
     };
 }
 
-fn receiptToResponse(
+pub fn receiptToResponse(
     allocator: std.mem.Allocator,
     receipt: primitives.Receipt.Receipt,
 ) !ReceiptResponse {

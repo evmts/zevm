@@ -17,10 +17,20 @@ const primitives = @import("primitives");
 const state_manager = @import("state-manager");
 const database = @import("../database/root.zig");
 const runtime_mod = @import("runtime.zig");
+const runtime_full = @import("runtime_full.zig");
 
 /// WebAssembly builds have no datadir, so every read there is a replay and no
 /// disk code is compiled in.
 const no_disk = builtin.target.cpu.arch == .wasm32;
+
+fn exactFullHost(rt: *runtime_mod.NodeRuntime, block: u64) ?*runtime_full.FullNodeHost {
+    if (comptime !runtime_full.enabled) return null;
+    const host = rt.full orelse return null;
+    if (rt.fork_backend != null) return null;
+    if (block >= rt.head_block_number or host.node.head_number != rt.head_block_number) return null;
+    if (!host.node.flat.historyCovers(block)) return null;
+    return host;
+}
 
 /// The attached store when history is exact for `block`, else null.
 fn exactStore(rt: *runtime_mod.NodeRuntime, block: u64) !?*database.DiskStore {
@@ -38,6 +48,9 @@ fn exactStore(rt: *runtime_mod.NodeRuntime, block: u64) !?*database.DiskStore {
 /// True when reads at `block` are answered from the history index.
 pub fn covers(rt: *runtime_mod.NodeRuntime, block: u64) !bool {
     if (comptime no_disk) return false;
+    if (comptime runtime_full.enabled) {
+        if (exactFullHost(rt, block) != null) return true;
+    }
     return (try exactStore(rt, block)) != null;
 }
 
@@ -58,6 +71,12 @@ fn accountAt(rt: *runtime_mod.NodeRuntime, block: u64, address: primitives.Addre
 
 pub fn balanceAt(rt: *runtime_mod.NodeRuntime, block: u64, address: primitives.Address) !u256 {
     if (comptime no_disk) return (try rt.readStateAtBlock(block)).getBalance(address);
+    if (comptime runtime_full.enabled) {
+        if (exactFullHost(rt, block)) |host| {
+            const acct = try host.node.flat.getAccountAt(host.node.head_hash, block, address.bytes);
+            return if (acct) |a| a.balance else 0;
+        }
+    }
     switch (try accountAt(rt, block, address)) {
         .account => |record| return if (record) |r| r.balance else 0,
         .replay => return (try rt.readStateAtBlock(block)).getBalance(address),
@@ -66,6 +85,12 @@ pub fn balanceAt(rt: *runtime_mod.NodeRuntime, block: u64, address: primitives.A
 
 pub fn nonceAt(rt: *runtime_mod.NodeRuntime, block: u64, address: primitives.Address) !u64 {
     if (comptime no_disk) return (try rt.readStateAtBlock(block)).getNonce(address);
+    if (comptime runtime_full.enabled) {
+        if (exactFullHost(rt, block)) |host| {
+            const acct = try host.node.flat.getAccountAt(host.node.head_hash, block, address.bytes);
+            return if (acct) |a| a.nonce else 0;
+        }
+    }
     switch (try accountAt(rt, block, address)) {
         .account => |record| return if (record) |r| r.nonce else 0,
         .replay => return (try rt.readStateAtBlock(block)).getNonce(address),
@@ -80,6 +105,16 @@ pub fn codeAt(
     address: primitives.Address,
 ) ![]u8 {
     if (comptime no_disk) return allocator.dupe(u8, try (try rt.readStateAtBlock(block)).getCode(address));
+    if (comptime runtime_full.enabled) {
+        if (exactFullHost(rt, block)) |host| {
+            const acct = (try host.node.flat.getAccountAt(host.node.head_hash, block, address.bytes)) orelse
+                return allocator.alloc(u8, 0);
+            var buf = std.ArrayList(u8){};
+            errdefer buf.deinit(allocator);
+            _ = try host.node.flat.getCode(host.node.head_hash, acct.code_hash, &buf, allocator);
+            return buf.toOwnedSlice(allocator);
+        }
+    }
     switch (try accountAt(rt, block, address)) {
         .account => |record| {
             const found = record orelse return allocator.alloc(u8, 0);
@@ -91,6 +126,11 @@ pub fn codeAt(
 
 pub fn storageAt(rt: *runtime_mod.NodeRuntime, block: u64, address: primitives.Address, slot: u256) !u256 {
     if (comptime no_disk) return (try rt.readStateAtBlock(block)).getStorage(address, slot);
+    if (comptime runtime_full.enabled) {
+        if (exactFullHost(rt, block)) |host| {
+            return host.node.flat.getStorageAt(host.node.head_hash, block, address.bytes, slot);
+        }
+    }
     const store = (try exactStore(rt, block)) orelse {
         return (try rt.readStateAtBlock(block)).getStorage(address, slot);
     };

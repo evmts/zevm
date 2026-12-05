@@ -44,6 +44,7 @@ const guillotine_mini = @import("guillotine_mini");
 const database = @import("../database/root.zig");
 const runtime_disk = @import("runtime_disk.zig");
 const runtime_full = if (zevm_build_options.light_only_wasm) struct {} else @import("runtime_full.zig");
+const prewarmer_mod = if (zevm_build_options.light_only_wasm) struct {} else @import("../prewarm/prewarmer.zig");
 const history_index = @import("history_index.zig");
 const zevm_build_options = @import("zevm_build_options");
 
@@ -2351,6 +2352,18 @@ pub const NodeRuntime = struct {
             };
             const parent_hash = self.blockchain.getCanonicalHash(self.head_block_number) orelse return error.MissingParentBlock;
             const parent_block = self.blockchain.getBlockLocal(parent_hash) orelse return error.MissingParentBlock;
+            var mine_full_hook_ctx: if (light_only_build) void else runtime_full.PreviewRootHookCtx = undefined;
+            if (comptime !light_only_build) {
+                if (self.full) |host| {
+                    const mine_fork = self.hardforkAt(parent_block.header.number + 1, coordinator.current_timestamp);
+                    mine_full_hook_ctx = .{
+                        .host = host,
+                        .parent_hash = parent_hash,
+                        .prune_empty = mine_fork.isAtLeast(.SPURIOUS_DRAGON),
+                    };
+                    block_options.state_root_hook = mine_full_hook_ctx.hook();
+                }
+            }
             const parent_fork = self.hardforkAt(parent_block.header.number, parent_block.header.timestamp);
             coordinator.parent_blob_fees = if (parent_fork.isAtLeast(.CANCUN)) .{
                 .excess = parent_block.header.excess_blob_gas orelse 0,
@@ -2466,6 +2479,18 @@ pub const NodeRuntime = struct {
             self.revalidatePoolNonces();
 
             const block = (try self.blockchain.getBlockByHash(block_hash)) orelse return error.MinedBlockMissing;
+            if (comptime !light_only_build) {
+                if (self.full != null) {
+                    const mined_fork = self.hardforkForBlockContext(block_ctx);
+                    try runtime_full.commitMinedBlock(
+                        self,
+                        block,
+                        parent_hash,
+                        result.receipts,
+                        mined_fork.isAtLeast(.SPURIOUS_DRAGON),
+                    );
+                }
+            }
             self.head_block_number = block.header.number;
             self.head_block_timestamp = block.header.timestamp;
             self.blob_base_fee = block_ctx.blob_base_fee;
@@ -3068,6 +3093,11 @@ pub const NodeRuntime = struct {
         out: *[256][32]u8,
     ) ![]const [32]u8 {
         if (execution_block_number == 0) return out[0..0];
+        if (comptime !light_only_build) {
+            if (try runtime_full.fillRecentBlockHashes(self, execution_block_number, out)) |hashes| {
+                return hashes;
+            }
+        }
         const tip_number = execution_block_number - 1;
         const tip_hash = self.blockchain.getCanonicalHash(tip_number) orelse return error.MissingParentBlock;
         return try self.blockchain.last256BlockHashesLocal(tip_hash, out);
@@ -4197,6 +4227,9 @@ pub const NodeRuntime = struct {
             if (full_sm) |*s| s.deinit();
         };
         var full_hook_ctx: if (light_only_build) void else runtime_full.PreviewRootHookCtx = undefined;
+        var prewarm_hints: if (light_only_build) void else prewarmer_mod.OwnedBlockHints =
+            if (light_only_build) {} else .{};
+        defer if (comptime !light_only_build) prewarm_hints.deinit(self.allocator);
         const using_full = if (comptime !light_only_build) self.full != null else false;
 
         const t_replay = if (prof != null) telemetry.nowNs() else 0;
@@ -4206,7 +4239,8 @@ pub const NodeRuntime = struct {
                 if (self.full) |host| {
                     full_sm = try state_manager.StateManager.init(self.allocator, null);
                     host.node.attachStateManager(&full_sm.?, parent.hash);
-                    runtime_full.prewarmBlock(self, .{ .addresses = &.{block.header.beneficiary.bytes} });
+                    prewarm_hints = prewarmer_mod.extractBlockHints(self.allocator, &block, &.{}) catch .{};
+                    runtime_full.prewarmBlock(self, prewarm_hints.asHints());
                     const fork_at_block = hardfork_schedule.resolveHardforkWithConfig(
                         self.hardfork_config,
                         block.header.number,
@@ -4290,7 +4324,14 @@ pub const NodeRuntime = struct {
 
         if (comptime !light_only_build) {
             if (using_full) {
-                try runtime_full.stageEngineBlock(self, &full_sm.?, block, parent.hash, full_hook_ctx.prune_empty);
+                try runtime_full.stageEngineBlock(
+                    self,
+                    &full_sm.?,
+                    block,
+                    parent.hash,
+                    captured.receipts,
+                    full_hook_ctx.prune_empty,
+                );
                 try self.receipt_index.putBlockReceipts(self.allocator, block.hash, captured.receipts);
                 try self.log_index.appendBlockLogs(self.allocator, block.header.number, block.hash, captured.receipts);
                 if (prof) |p| p.persist_ns +|= telemetry.elapsedNs(t_persist);
@@ -4366,7 +4407,13 @@ pub const NodeRuntime = struct {
             try self.blockchain.setCanonicalHead(head_hash);
             const full_promoted = if (comptime !light_only_build) blk: {
                 if (self.full != null) {
-                    try runtime_full.promoteEngineHead(self, head_hash, head_block.header.number);
+                    try runtime_full.promoteEngineHead(
+                        self,
+                        head_hash,
+                        head_block.header.number,
+                        previous_head_hash,
+                        previous_head_number,
+                    );
                     break :blk true;
                 }
                 break :blk false;
@@ -4570,18 +4617,37 @@ pub const NodeRuntime = struct {
         self.engine_safe_hash = safe_hash;
         self.engine_finalized_hash = finalized_hash;
         self.engine_forkchoice_seen = true;
+        if (comptime !light_only_build) {
+            runtime_full.syncFinalityHeads(self, safe_hash, finalized_hash);
+        }
     }
 
     pub fn engineSafeBlockNumber(self: *const NodeRuntime) ?u64 {
         const hash = self.engine_safe_hash orelse return null;
-        const block = @constCast(&self.blockchain).getBlockLocal(hash) orelse return null;
-        return block.header.number;
+        if (@constCast(&self.blockchain).getBlockLocal(hash)) |block| return block.header.number;
+        if (comptime !light_only_build) {
+            if (self.full) |host| {
+                if (host.node.chain.safe) |s| {
+                    if (std.mem.eql(u8, &s.hash, &hash)) return s.number;
+                }
+                return host.node.chain.getBlockNumberByHash(hash) catch null;
+            }
+        }
+        return null;
     }
 
     pub fn engineFinalizedBlockNumber(self: *const NodeRuntime) ?u64 {
         const hash = self.engine_finalized_hash orelse return null;
-        const block = @constCast(&self.blockchain).getBlockLocal(hash) orelse return null;
-        return block.header.number;
+        if (@constCast(&self.blockchain).getBlockLocal(hash)) |block| return block.header.number;
+        if (comptime !light_only_build) {
+            if (self.full) |host| {
+                if (host.node.chain.finalized) |f| {
+                    if (std.mem.eql(u8, &f.hash, &hash)) return f.number;
+                }
+                return host.node.chain.getBlockNumberByHash(hash) catch null;
+            }
+        }
+        return null;
     }
 
     pub fn localBlockIsAncestorOf(

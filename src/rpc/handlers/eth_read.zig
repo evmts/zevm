@@ -4,6 +4,7 @@ const jsonrpc = @import("jsonrpc");
 const primitives = @import("primitives");
 const state_manager = @import("state-manager");
 const runtime = @import("../../node/runtime.zig");
+const runtime_full = @import("../../node/runtime_full.zig");
 const history_index = @import("../../node/history_index.zig");
 const block_builder = @import("../../block_builder.zig");
 const blob_fee = @import("../../blob_fee.zig");
@@ -208,6 +209,11 @@ pub fn handleEthGetProofValue(
     };
     if (storage_keys.len > MAX_PROOF_KEYS) return error.InvalidParams;
     const selected = resolveStateReadBlockNumberValue(rt, items[2]) catch |err| return stateSelectorError(err);
+    if (comptime runtime_full.enabled) {
+        if (try tryFlatNodeProofValue(allocator, rt, selected, address, storage_keys)) |flat_proof| {
+            return flat_proof;
+        }
+    }
     const read_state = try rt.readStateAtBlock(selected);
 
     const balance = try read_state.getBalance(address);
@@ -1018,6 +1024,75 @@ fn accountProofValue(
     defer proof.deinit(allocator);
 
     return proofNodesValue(allocator, proof.nodes);
+}
+
+fn tryFlatNodeProofValue(
+    allocator: std.mem.Allocator,
+    rt: *runtime.NodeRuntime,
+    selected: u64,
+    address: primitives.Address,
+    storage_keys: []const std.json.Value,
+) !?std.json.Value {
+    if (comptime !runtime_full.enabled) return null;
+    const host = rt.full orelse return null;
+    if (rt.fork_backend != null) return null;
+    // If uncommitted dev overrides sit in `rt.state`, fall back to overlay proof.
+    var dirty = rt.state.dirtyAccounts();
+    if (dirty.next() != null) return null;
+
+    const tip_hash: [32]u8 = if (selected == rt.head_block_number and selected == host.node.head_number)
+        host.node.head_hash
+    else blk: {
+        const hash = (try host.node.chain.getCanonicalHash(selected)) orelse return null;
+        if (!host.node.flat.layers.contains(hash)) return null;
+        break :blk hash;
+    };
+
+    const parsed_slots = try allocator.alloc(u256, storage_keys.len);
+    defer allocator.free(parsed_slots);
+    for (storage_keys, parsed_slots) |kv_item, *out| {
+        out.* = try parseProofStorageKey(kv_item);
+    }
+
+    var proof = try runtime_full.queries.proveAccountAndStorage(
+        allocator,
+        &host.node.flat,
+        tip_hash,
+        address.bytes,
+        parsed_slots,
+    );
+    defer proof.deinit(allocator);
+
+    var obj = std.json.ObjectMap.init(allocator);
+    errdefer {
+        var cleanup = std.json.Value{ .object = obj };
+        deinitJsonValue(allocator, &cleanup);
+    }
+    try putOwnedJsonValue(&obj, allocator, "address", try addressValue(allocator, address));
+    try putOwnedJsonValue(&obj, allocator, "accountProof", try proofNodesValue(allocator, proof.account_proof));
+    try putOwnedJsonValue(&obj, allocator, "balance", try quantityValueHexU256(allocator, proof.balance));
+    try putOwnedJsonValue(&obj, allocator, "codeHash", try hash32Value(allocator, proof.code_hash));
+    try putOwnedJsonValue(&obj, allocator, "nonce", try quantityValueHexU64(allocator, proof.nonce));
+    try putOwnedJsonValue(&obj, allocator, "storageHash", try hash32Value(allocator, proof.storage_hash));
+
+    var sp_array = std.json.Array.init(allocator);
+    errdefer {
+        for (sp_array.items) |*item| deinitJsonValue(allocator, item);
+        sp_array.deinit();
+    }
+    for (proof.storage_proofs) |sp| {
+        var entry = std.json.ObjectMap.init(allocator);
+        errdefer {
+            var cleanup = std.json.Value{ .object = entry };
+            deinitJsonValue(allocator, &cleanup);
+        }
+        try putOwnedJsonValue(&entry, allocator, "key", try quantityValueHexU256(allocator, sp.slot));
+        try putOwnedJsonValue(&entry, allocator, "value", try quantityValueHexU256(allocator, sp.value));
+        try putOwnedJsonValue(&entry, allocator, "proof", try proofNodesValue(allocator, sp.nodes));
+        try sp_array.append(.{ .object = entry });
+    }
+    try putOwnedJsonValue(&obj, allocator, "storageProof", .{ .array = sp_array });
+    return .{ .object = obj };
 }
 
 fn proofNodesValue(allocator: std.mem.Allocator, nodes: []const []const u8) !std.json.Value {

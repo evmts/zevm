@@ -10,6 +10,7 @@ const eth68 = @import("eth68.zig");
 const eth68_rlp = @import("eth68_rlp.zig");
 const forkid = @import("forkid.zig");
 const runtime_mod = @import("../node/runtime.zig");
+const runtime_full = @import("../node/runtime_full.zig");
 const chain_import = @import("../chain_import.zig");
 const block_builder = @import("../block_builder.zig");
 const log = @import("../log.zig");
@@ -54,14 +55,23 @@ fn originNumber(rt: *runtime_mod.NodeRuntime, origin: eth68.HeaderOrigin) ?u64 {
     return switch (origin) {
         .number => |n| n,
         .hash => |h| blk: {
-            const block = rt.blockchain.getBlockLocal(h) orelse break :blk null;
-            if (!rt.blockchain.isCanonical(h)) break :blk null;
-            break :blk block.header.number;
+            if (rt.blockchain.getBlockLocal(h)) |block| {
+                if (!rt.blockchain.isCanonical(h)) break :blk null;
+                break :blk block.header.number;
+            }
+            if (comptime runtime_full.enabled) {
+                if (rt.full) |host| {
+                    const num = (host.node.chain.getBlockNumberByHash(h) catch null) orelse break :blk null;
+                    const canon = (host.node.chain.getCanonicalHash(num) catch null) orelse break :blk null;
+                    if (std.mem.eql(u8, &canon, &h)) break :blk num;
+                }
+            }
+            break :blk null;
         },
     };
 }
 
-/// Encoded `BlockHeaders` answering `req` from the canonical chain.
+/// Encoded `BlockHeaders` answering `req` from the canonical chain (RAM or `DiskChainStore`).
 pub fn serveHeaders(allocator: std.mem.Allocator, rt: *runtime_mod.NodeRuntime, req: eth68.GetBlockHeaders) ![]u8 {
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
@@ -72,8 +82,16 @@ pub fn serveHeaders(allocator: std.mem.Allocator, rt: *runtime_mod.NodeRuntime, 
         var number = start;
         var served: u64 = 0;
         while (served < @min(req.amount, max_headers_served) and number <= rt.head_block_number) : (served += 1) {
-            const block = (try rt.blockchain.getBlockByNumber(number)) orelse break;
-            try headers.append(scratch, try primitives.BlockHeader.rlpEncode(&block.header, scratch));
+            if (try rt.blockchain.getBlockByNumber(number)) |block| {
+                try headers.append(scratch, try primitives.BlockHeader.rlpEncode(&block.header, scratch));
+            } else if (comptime runtime_full.enabled) {
+                const host = rt.full orelse break;
+                var hdr_buf = std.ArrayList(u8){};
+                if ((try host.node.chain.getCanonicalHeader(number, &hdr_buf, scratch)) == null) break;
+                try headers.append(scratch, hdr_buf.items);
+            } else {
+                break;
+            }
             const step = step_opt orelse break;
             if (req.reverse) {
                 number = std.math.sub(u64, number, step) catch break;
@@ -105,8 +123,20 @@ pub fn serveBodies(allocator: std.mem.Allocator, rt: *runtime_mod.NodeRuntime, r
     const scratch = arena.allocator();
     var bodies = std.ArrayListUnmanaged([]const u8).empty;
     for (req.hashes[0..@min(req.hashes.len, max_bodies_served)]) |hash| {
-        const block = rt.blockchain.getBlockLocal(hash) orelse continue;
-        try bodies.append(scratch, try bodyRlp(scratch, &block));
+        if (rt.blockchain.getBlockLocal(hash)) |block| {
+            try bodies.append(scratch, try bodyRlp(scratch, &block));
+            continue;
+        }
+        if (comptime runtime_full.enabled) {
+            if (rt.full) |host| {
+                if (try host.node.chain.getBlockNumberByHash(hash)) |num| {
+                    var body_buf = std.ArrayList(u8){};
+                    if (try host.node.chain.getBody(num, hash, &body_buf, scratch)) {
+                        try bodies.append(scratch, body_buf.items);
+                    }
+                }
+            }
+        }
     }
     const msg = eth68.BlockBodies{ .request_id = req.request_id, .items = .{ .items = bodies.items } };
     return msg.encode(allocator);
@@ -118,7 +148,12 @@ pub fn serveReceipts(allocator: std.mem.Allocator, rt: *runtime_mod.NodeRuntime,
     const scratch = arena.allocator();
     var blocks = std.ArrayListUnmanaged([]const []const u8).empty;
     for (req.hashes[0..@min(req.hashes.len, max_bodies_served)]) |hash| {
-        const receipts = rt.receipt_index.getByBlockHash(hash) orelse continue;
+        const receipts: []const primitives.Receipt.Receipt = if (rt.receipt_index.getByBlockHash(hash)) |mem|
+            mem
+        else if (comptime runtime_full.enabled) blk: {
+            const host = rt.full orelse continue;
+            break :blk (try runtime_full.queries.loadReceiptsByHash(scratch, &host.node.chain, hash)) orelse continue;
+        } else continue;
         const encoded = try scratch.alloc([]const u8, receipts.len);
         for (receipts, encoded) |receipt, *slot| slot.* = try block_builder.encodeReceiptEnvelope(scratch, receipt);
         try blocks.append(scratch, encoded);
@@ -169,7 +204,12 @@ pub fn serveReceipts69(allocator: std.mem.Allocator, rt: *runtime_mod.NodeRuntim
     const scratch = arena.allocator();
     var blocks = std.ArrayListUnmanaged([]const []const u8).empty;
     for (req.hashes[0..@min(req.hashes.len, max_bodies_served)]) |hash| {
-        const receipts = rt.receipt_index.getByBlockHash(hash) orelse continue;
+        const receipts: []const primitives.Receipt.Receipt = if (rt.receipt_index.getByBlockHash(hash)) |mem|
+            mem
+        else if (comptime runtime_full.enabled) blk: {
+            const host = rt.full orelse continue;
+            break :blk (try runtime_full.queries.loadReceiptsByHash(scratch, &host.node.chain, hash)) orelse continue;
+        } else continue;
         const encoded = try scratch.alloc([]const u8, receipts.len);
         for (receipts, encoded) |*receipt, *slot| slot.* = try encodeReceipt69(scratch, receipt);
         try blocks.append(scratch, encoded);

@@ -246,3 +246,160 @@ test "NodeRuntime flat_lsm adopts snap/1 pivot and executes block pivot+1 with z
     const expected101 = try block_builder.computeStateRoot(allocator, &expected_sm);
     try std.testing.expectEqualSlices(u8, &expected101, &root101);
 }
+
+test "NodeRuntime flat_lsm cold reopen serves history, PathTrie EIP-1186 proofs, DiskChainStore RPC/P2P, and BLOCKHASH" {
+    if (comptime !runtime_full.enabled) return;
+    const allocator = std.testing.allocator;
+    const history_index = @import("history_index.zig");
+    const pathtrie = @import("../pathtrie/root.zig");
+    const eth_read = @import("../rpc/handlers/eth_read.zig");
+    const block_query_handlers = @import("../rpc/handlers/block_query_handlers.zig");
+    const p2p_chain = @import("../p2p/chain.zig");
+    const eth68 = @import("../p2p/eth68.zig");
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const datadir = try tmp.dir.realpathAlloc(allocator, ".");
+    defer allocator.free(datadir);
+
+    const alice = primitives.Address{ .bytes = [_]u8{0x31} ** 20 };
+    const code = "\x60\x01\x60\x00\x55\x00";
+    var block1_hash: [32]u8 = undefined;
+    var block3_root: [32]u8 = undefined;
+
+    // Session 1: mine 3 blocks evolving balance, code, and storage across blocks.
+    {
+        var rt = try runtime_mod.NodeRuntime.init(allocator, .{
+            .datadir = datadir,
+            .storage_engine = .flat_lsm,
+            .cache_mb = 16,
+            .history_retention = 100,
+        });
+        defer rt.deinit();
+
+        try rt.setBalance(alice, 1_000);
+        try rt.setCode(alice, code);
+        try rt.setStorage(alice, 5, 11);
+        try rt.mineBlocks(1, 12);
+        block1_hash = rt.blockchain.getCanonicalHash(1).?;
+
+        try rt.setBalance(alice, 2_000);
+        try rt.setStorage(alice, 5, 22);
+        try rt.mineBlocks(1, 12);
+
+        try rt.setBalance(alice, 3_000);
+        try rt.setStorage(alice, 5, 33);
+        try rt.mineBlocks(1, 12);
+        block3_root = (try rt.blockchain.getBlockByNumber(3)).?.header.state_root;
+    }
+
+    // Session 2: cold reopen in O(1) — block 1 is NOT in rt.blockchain RAM!
+    {
+        var rt = try runtime_mod.NodeRuntime.init(allocator, .{
+            .datadir = datadir,
+            .storage_engine = .flat_lsm,
+            .cache_mb = 16,
+            .history_retention = 100,
+        });
+        defer rt.deinit();
+
+        try std.testing.expectEqual(@as(u64, 3), rt.head_block_number);
+        try std.testing.expect(rt.head_block_timestamp > 0);
+        try std.testing.expect((try rt.blockchain.getBlockByNumber(1)) == null);
+
+        // 1. Historical O(log N) state reads across flushed disk history!
+        try std.testing.expect(try history_index.covers(&rt, 1));
+        try std.testing.expect(try history_index.covers(&rt, 2));
+        try std.testing.expectEqual(@as(u256, 1_000), try history_index.balanceAt(&rt, 1, alice));
+        try std.testing.expectEqual(@as(u256, 2_000), try history_index.balanceAt(&rt, 2, alice));
+        try std.testing.expectEqual(@as(u256, 3_000), try history_index.balanceAt(&rt, 3, alice));
+        try std.testing.expectEqual(@as(u256, 11), try history_index.storageAt(&rt, 1, alice, 5));
+        try std.testing.expectEqual(@as(u256, 22), try history_index.storageAt(&rt, 2, alice, 5));
+        try std.testing.expectEqual(@as(u256, 33), try history_index.storageAt(&rt, 3, alice, 5));
+
+        // 2. Canonical PathTrie EIP-1186 proof directly from FlatDb verified against block 3 state_root!
+        var proof = try runtime_full.queries.proveAccountAndStorage(
+            allocator,
+            &rt.full.?.node.flat,
+            rt.full.?.node.head_hash,
+            alice.bytes,
+            &.{5},
+        );
+        defer proof.deinit(allocator);
+        try std.testing.expectEqual(@as(u256, 3_000), proof.balance);
+        try std.testing.expectEqual(@as(u256, 33), proof.storage_proofs[0].value);
+        try std.testing.expect(proof.account_proof.len > 0);
+        try std.testing.expect(proof.storage_proofs[0].nodes.len > 0);
+        const verified_acct = (try pathtrie.proof.verifyProof(
+            allocator,
+            block3_root,
+            flat_keys.accountHash(alice.bytes),
+            proof.account_proof,
+        )).?;
+        defer allocator.free(verified_acct);
+        const verified_slot = (try pathtrie.proof.verifyProof(
+            allocator,
+            proof.storage_hash,
+            flat_keys.slotHash(5),
+            proof.storage_proofs[0].nodes,
+        )).?;
+        defer allocator.free(verified_slot);
+        try std.testing.expectEqual(@as(u8, 33), verified_slot[0]);
+
+        // Also verify JSON-RPC eth_getProof returns the FlatDb proof cleanly.
+        var arena = std.heap.ArenaAllocator.init(allocator);
+        defer arena.deinit();
+        const aa = arena.allocator();
+        var keys_arr = std.json.Array.init(aa);
+        try keys_arr.append(.{ .string = "0x5" });
+        var params_arr = std.json.Array.init(aa);
+        try params_arr.append(.{ .string = "0x3131313131313131313131313131313131313131" });
+        try params_arr.append(.{ .array = keys_arr });
+        try params_arr.append(.{ .string = "latest" });
+        const rpc_proof = try eth_read.handleEthGetProofValue(aa, &rt, .{ .array = params_arr });
+        try std.testing.expectEqualStrings("0xbb8", rpc_proof.object.get("balance").?.string);
+        try std.testing.expect(rpc_proof.object.get("accountProof").?.array.items.len > 0);
+
+        // 3. On-disk RPC fallback serves historical block 1 (absent from RAM) directly from DiskChainStore!
+        const bq_ctx = block_query_handlers.BlockQueryContext{
+            .rt = &rt,
+            .blockchain = &rt.blockchain,
+            .receipt_index = &rt.receipt_index,
+            .log_index = &rt.log_index,
+        };
+        const b1_val = try block_query_handlers.handleGetBlockByNumberValue(aa, &bq_ctx, .{
+            .block = .{ .value = .{ .string = "0x1" } },
+            .hydrated_transactions = false,
+        });
+        try std.testing.expect(b1_val == .object);
+        try std.testing.expectEqualStrings("0x1", b1_val.object.get("number").?.string);
+
+        // 4. BLOCKHASH recent 256 hashes resolve from DiskChainStore after cold reopen!
+        var recent_buf: [256][32]u8 = undefined;
+        const recent = try rt.recentBlockHashesForExecution(4, &recent_buf);
+        try std.testing.expectEqual(@as(usize, 4), recent.len);
+        try std.testing.expectEqualSlices(u8, &block1_hash, &recent[2]);
+
+        // 5. P2P serveHeaders & serveBodies serve historical block 1 directly from DiskChainStore!
+        const hdr_reply = try p2p_chain.serveHeaders(allocator, &rt, .{
+            .request_id = 7,
+            .origin = .{ .number = 1 },
+            .amount = 2,
+            .skip = 0,
+            .reverse = false,
+        });
+        defer allocator.free(hdr_reply);
+        var decoded_hdrs = try eth68.BlockHeaders.decode(allocator, hdr_reply);
+        defer decoded_hdrs.deinit(allocator);
+        try std.testing.expectEqual(@as(usize, 2), decoded_hdrs.items.items.len);
+
+        const body_reply = try p2p_chain.serveBodies(allocator, &rt, .{
+            .request_id = 8,
+            .hashes = &.{block1_hash},
+        });
+        defer allocator.free(body_reply);
+        var decoded_bodies = try eth68.BlockBodies.decode(allocator, body_reply);
+        defer decoded_bodies.deinit(allocator);
+        try std.testing.expectEqual(@as(usize, 1), decoded_bodies.items.items.len);
+    }
+}
