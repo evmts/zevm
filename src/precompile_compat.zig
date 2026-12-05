@@ -3,6 +3,7 @@ const primitives = @import("primitives");
 const guillotine_mini = @import("guillotine_mini");
 const precompiles = @import("precompiles");
 const crypto = @import("crypto");
+const post_quantum = @import("post_quantum.zig");
 
 /// Runs one precompile through ZEVM's `precompiles` module (Voltaire's table,
 /// ECRECOVER on libsecp256k1) and adapts the result to guillotine-mini's type.
@@ -19,6 +20,27 @@ pub fn execute(
         .gas_used = result.gas_used,
         .success = true,
     };
+}
+
+/// Runs one precompile with optional opt-in post-quantum precompile dispatch (`0x0203` NTT,
+/// `0x0204` LeanSphincs). Mainnet L1 forks pass `enable_pq_precompiles = false`.
+pub fn executeWithPq(
+    allocator: std.mem.Allocator,
+    address: primitives.Address,
+    input: []const u8,
+    gas_limit: u64,
+    fork: guillotine_mini.Hardfork,
+    enable_pq_precompiles: bool,
+) anyerror!guillotine_mini.PrecompileOutput {
+    if (enable_pq_precompiles and post_quantum.isOptInPqPrecompile(address)) {
+        const res = try post_quantum.executeOptInPqPrecompile(allocator, address, input, gas_limit);
+        return .{
+            .output = res.output,
+            .gas_used = res.gas_used,
+            .success = true,
+        };
+    }
+    return execute(allocator, address, input, gas_limit, fork);
 }
 
 test "precompile_compat ecrecover rejects insufficient gas and invalid v values" {

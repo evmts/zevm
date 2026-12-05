@@ -62,6 +62,7 @@ pub const eof = @import("eof.zig");
 pub const exex = @import("exex.zig");
 pub const rebase_fork = @import("rebase_fork.zig");
 pub const telemetry = @import("telemetry.zig");
+pub const post_quantum = @import("post_quantum.zig");
 pub const log = log_mod;
 
 pub fn Node(comptime Extensions: anytype) type {
@@ -81,6 +82,7 @@ test {
     }
     _ = @import("transaction_encoding.zig");
     _ = @import("precompile_compat.zig");
+    _ = @import("post_quantum.zig");
     _ = @import("node/sender_recovery.zig");
     _ = @import("hardfork_schedule.zig");
     _ = @import("blob_fee.zig");
