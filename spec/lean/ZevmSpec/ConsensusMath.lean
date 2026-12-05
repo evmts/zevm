@@ -650,6 +650,263 @@ theorem validateBlockRlpSize_osaka_iff (s : Nat) :
     validateBlockRlpSize .osaka s = true ↔ s ≤ MAX_RLP_BLOCK_SIZE_OSAKA := by
   simp [validateBlockRlpSize, Hardfork.isAtLeast, Hardfork.rank]
 
+/-- Decreasing a valid block size keeps it valid under EIP-7934. -/
+theorem validateBlockRlpSize_mono (fork : Hardfork) (s1 s2 : Nat)
+    (hle : s1 ≤ s2) (h : validateBlockRlpSize fork s2 = true) :
+    validateBlockRlpSize fork s1 = true := by
+  unfold validateBlockRlpSize at h ⊢
+  cases hfork : fork.isAtLeast .osaka
+  · simp
+  · rw [hfork] at h
+    simp only [Bool.true_and, Bool.not_eq_true', decide_eq_false_iff_not, gt_iff_lt,
+      Nat.not_lt] at h ⊢
+    omega
+
+/-- The `fakeExpLoop` accumulator is non-decreasing: the final sum is always at least
+the starting `output`. -/
+theorem fakeExpLoop_ge_output (numerator denominator : Nat) (limit : Option Nat)
+    (i output acc : Nat) :
+    output ≤ fakeExpLoop numerator denominator limit i output acc := by
+  fun_induction fakeExpLoop numerator denominator limit i output acc with
+  | case1 => exact Nat.le_refl _
+  | case2 => omega
+  | case3 _ _ _ _ _ _ ih => omega
+
+/-- With zero numerator and positive denominator, `fakeExponential` returns `factor` exactly. -/
+theorem fakeExponential_zero_num (factor denominator : Nat) (hd : denominator > 0) :
+    fakeExponential factor 0 denominator = factor := by
+  unfold fakeExponential
+  by_cases hf : factor = 0
+  · subst hf
+    simp [fakeExpLoop]
+  · have hacc : factor * denominator ≠ 0 := Nat.mul_ne_zero hf (Nat.ne_of_gt hd)
+    unfold fakeExpLoop
+    rw [if_neg hacc]
+    simp only [Option.any, Bool.false_eq_true, ↓reduceIte, Nat.zero_add, Nat.mul_zero, Nat.zero_div]
+    unfold fakeExpLoop
+    simp only [↓reduceIte]
+    exact Nat.mul_div_cancel factor hd
+
+/-- For positive denominator, `fakeExponential` is always at least `factor`. -/
+theorem fakeExponential_ge_factor (factor numerator denominator : Nat) (hd : denominator > 0) :
+    factor ≤ fakeExponential factor numerator denominator := by
+  unfold fakeExponential
+  by_cases hf : factor = 0
+  · subst hf; exact Nat.zero_le _
+  · have hacc : factor * denominator ≠ 0 := Nat.mul_ne_zero hf (Nat.ne_of_gt hd)
+    have hstep :
+        fakeExpLoop numerator denominator none 1 0 (factor * denominator) =
+          fakeExpLoop numerator denominator none 2 (factor * denominator)
+            (factor * denominator * numerator / (denominator * 1)) := by
+      conv => lhs; unfold fakeExpLoop
+      simp [hacc]
+    rw [hstep]
+    have hge :
+        factor * denominator ≤
+          fakeExpLoop numerator denominator none 2 (factor * denominator)
+            (factor * denominator * numerator / (denominator * 1)) :=
+      fakeExpLoop_ge_output _ _ _ _ _ _
+    have hdiv := Nat.div_le_div_right (c := denominator) hge
+    rwa [Nat.mul_div_cancel factor hd] at hdiv
+
+/-- With zero excess blob gas and positive update fraction, `calcBlobBaseFee` equals
+`MIN_BASE_FEE_PER_BLOB_GAS` (`1`). -/
+theorem calcBlobBaseFee_zero_excess (fraction : Nat) (hf : fraction > 0) :
+    calcBlobBaseFee 0 fraction = MIN_BASE_FEE_PER_BLOB_GAS := by
+  unfold calcBlobBaseFee fakeExponentialU256 MIN_BASE_FEE_PER_BLOB_GAS
+  have hf0 : fraction ≠ 0 := Nat.ne_of_gt hf
+  rw [if_neg hf0, if_neg hf0]
+  have hlt : fraction < (U256_MAX + 1) * fraction := by
+    have : 1 < U256_MAX + 1 := by decide
+    calc
+      fraction = 1 * fraction := (Nat.one_mul fraction).symm
+      _ < (U256_MAX + 1) * fraction := Nat.mul_lt_mul_of_pos_right this hf
+  have hnotle : ¬ ((U256_MAX + 1) * fraction ≤ fraction) := Nat.not_le.mpr hlt
+  have hloop :
+      fakeExpLoop 0 fraction (some ((U256_MAX + 1) * fraction)) 1 0 (1 * fraction) = fraction := by
+    conv => lhs; unfold fakeExpLoop
+    simp only [Nat.one_mul, hf0, ↓reduceIte, Nat.zero_add, Option.any, decide_eq_true_eq,
+      hnotle, Nat.mul_zero, Nat.zero_div]
+    unfold fakeExpLoop
+    simp
+  rw [hloop, Nat.div_self hf]
+  have h1 : 1 ≤ U256_MAX := by decide
+  exact Nat.min_eq_right h1
+
+/-- For any positive update fraction, `calcBlobBaseFee` is strictly positive (`≥ 1`). -/
+theorem calcBlobBaseFee_pos (excess fraction : Nat) (hf : fraction > 0) :
+    calcBlobBaseFee excess fraction ≥ 1 := by
+  unfold calcBlobBaseFee fakeExponentialU256 MIN_BASE_FEE_PER_BLOB_GAS
+  have hf0 : fraction ≠ 0 := Nat.ne_of_gt hf
+  rw [if_neg hf0, if_neg hf0]
+  have hge :
+      fraction ≤
+        fakeExpLoop excess fraction (some ((U256_MAX + 1) * fraction)) 1 0 (1 * fraction) := by
+    conv => rhs; unfold fakeExpLoop
+    simp only [Nat.one_mul, hf0, ↓reduceIte, Nat.zero_add, Option.any]
+    split
+    · exact Nat.le_refl _
+    · exact fakeExpLoop_ge_output _ _ _ _ _ _
+  have hdiv :
+      1 ≤ fakeExpLoop excess fraction (some ((U256_MAX + 1) * fraction)) 1 0 (1 * fraction) /
+        fraction := by
+    have := Nat.div_le_div_right (c := fraction) hge
+    rwa [Nat.div_self hf] at this
+  have h1 : 1 ≤ U256_MAX := by decide
+  exact Nat.le_min.mpr ⟨h1, hdiv⟩
+
+/-- EIP-7918 economic safety theorem: for any valid block (`parentUsed ≤ max * GAS_PER_BLOB`)
+with `target ≤ max` and `max > 0`, the EIP-7918 reserve branch never yields less excess blob
+gas than the standard EIP-4844 formula. -/
+theorem calcExcessBlobGas_reserve_ge_standard
+    (target max parentExcess parentUsed : Nat)
+    (hMax : max > 0) (hLe : target ≤ max)
+    (hValid : parentUsed ≤ max * GAS_PER_BLOB) :
+    parentExcess + parentUsed - target * GAS_PER_BLOB ≤
+      parentExcess + parentUsed * (max - target) / max := by
+  have h1 : parentUsed * target ≤ max * (target * GAS_PER_BLOB) := by
+    have := Nat.mul_le_mul_right target hValid
+    calc
+      parentUsed * target ≤ max * GAS_PER_BLOB * target := this
+      _ = max * (target * GAS_PER_BLOB) := by
+        rw [Nat.mul_assoc, Nat.mul_comm GAS_PER_BLOB target]
+  have h2 : parentUsed * max = parentUsed * (max - target) + parentUsed * target := by
+    rw [← Nat.mul_add, Nat.sub_add_cancel hLe]
+  have h3 : parentUsed * max ≤ parentUsed * (max - target) + max * (target * GAS_PER_BLOB) := by
+    omega
+  have hdiv :
+      parentUsed ≤
+        (parentUsed * (max - target) + max * (target * GAS_PER_BLOB)) / max := by
+    have := Nat.div_le_div_right (c := max) h3
+    rwa [Nat.mul_div_cancel _ hMax] at this
+  have hadd :
+      (parentUsed * (max - target) + max * (target * GAS_PER_BLOB)) / max =
+        parentUsed * (max - target) / max + target * GAS_PER_BLOB := by
+    rw [Nat.add_comm, Nat.mul_add_div hMax, Nat.add_comm]
+  have hle2 : parentUsed ≤ parentUsed * (max - target) / max + target * GAS_PER_BLOB := by
+    rwa [hadd] at hdiv
+  apply Nat.sub_le_of_le_add
+  calc
+    parentExcess + parentUsed
+      ≤ parentExcess + (parentUsed * (max - target) / max + target * GAS_PER_BLOB) :=
+        Nat.add_le_add_left hle2 parentExcess
+    _ = parentExcess + parentUsed * (max - target) / max + target * GAS_PER_BLOB :=
+        (Nat.add_assoc _ _ _).symm
+
+/-- With a zero parent base fee at or below gas target, EIP-1559 keeps base fee at 0. -/
+theorem expectedBaseFee_zero_at_or_below_target (used limit : Nat)
+    (hLimit : limit ≥ 2) (hUsed : used ≤ limit / 2) :
+    expectedBaseFeePerGas 0 used limit = some 0 := by
+  have ht : ¬ (limit / 2 = 0) := by omega
+  have h0u : ¬ (0 > U256_MAX) := by decide
+  unfold expectedBaseFeePerGas ELASTICITY_MULTIPLIER
+  rw [if_neg ht, if_neg h0u]
+  by_cases heq : used = limit / 2
+  · rw [if_pos heq]
+  · have hng : ¬ (used > limit / 2) := by omega
+    rw [if_neg heq, if_neg hng]
+    simp
+
+/-- EIP-1559 12.5% per-block increase bound: for any block using at most `2 * target` gas
+above target, the base fee increases by at most `max 1 (bf / 8)`. -/
+theorem expectedBaseFee_max_increase_bound (bf used limit next : Nat)
+    (hUsedGt : used > limit / 2)
+    (hUsedLe : used ≤ 2 * (limit / 2))
+    (hRes : expectedBaseFeePerGas bf used limit = some next) :
+    next ≤ bf + Nat.max 1 (bf / BASE_FEE_MAX_CHANGE_DENOMINATOR) := by
+  unfold expectedBaseFeePerGas ELASTICITY_MULTIPLIER at hRes
+  by_cases ht : limit / 2 = 0
+  · rw [if_pos ht] at hRes; cases hRes
+  · rw [if_neg ht] at hRes
+    by_cases ho : bf > U256_MAX
+    · rw [if_pos ho] at hRes; cases hRes
+    · rw [if_neg ho] at hRes
+      have hne : used ≠ limit / 2 := by omega
+      rw [if_neg hne, if_pos hUsedGt] at hRes
+      split at hRes
+      · cases hRes
+      · have hEq := Option.some.inj hRes
+        rw [← hEq]
+        have hdelta : used - limit / 2 ≤ limit / 2 := by omega
+        have hpos : limit / 2 > 0 := Nat.pos_of_ne_zero ht
+        have hmul : bf * (used - limit / 2) ≤ bf * (limit / 2) := Nat.mul_le_mul_left bf hdelta
+        have hdiv1 : bf * (used - limit / 2) / (limit / 2) ≤ bf := by
+          have := Nat.div_le_div_right (c := limit / 2) hmul
+          rwa [Nat.mul_div_cancel _ hpos] at this
+        have hdiv2 :
+            bf * (used - limit / 2) / (limit / 2) / BASE_FEE_MAX_CHANGE_DENOMINATOR ≤
+              bf / BASE_FEE_MAX_CHANGE_DENOMINATOR :=
+          Nat.div_le_div_right hdiv1
+        have hmax :
+            Nat.max 1 (bf * (used - limit / 2) / (limit / 2) / BASE_FEE_MAX_CHANGE_DENOMINATOR) ≤
+              Nat.max 1 (bf / BASE_FEE_MAX_CHANGE_DENOMINATOR) :=
+          Nat.max_le.mpr ⟨Nat.le_max_left _ _, Nat.le_trans hdiv2 (Nat.le_max_right _ _)⟩
+        exact Nat.add_le_add_left hmax bf
+
+/-- EIP-1559 12.5% per-block decrease floor: below gas target, the base fee drops by at most
+`bf / 8`. -/
+theorem expectedBaseFee_max_decrease_bound (bf used limit next : Nat)
+    (hUsedLt : used < limit / 2)
+    (hRes : expectedBaseFeePerGas bf used limit = some next) :
+    bf - bf / BASE_FEE_MAX_CHANGE_DENOMINATOR ≤ next := by
+  unfold expectedBaseFeePerGas ELASTICITY_MULTIPLIER at hRes
+  by_cases ht : limit / 2 = 0
+  · rw [if_pos ht] at hRes; cases hRes
+  · rw [if_neg ht] at hRes
+    by_cases ho : bf > U256_MAX
+    · rw [if_pos ho] at hRes; cases hRes
+    · rw [if_neg ho] at hRes
+      have hne : used ≠ limit / 2 := by omega
+      have hng : ¬ (used > limit / 2) := by omega
+      rw [if_neg hne, if_neg hng] at hRes
+      have hEq := Option.some.inj hRes
+      rw [← hEq]
+      have hdelta : limit / 2 - used ≤ limit / 2 := Nat.sub_le _ _
+      have hpos : limit / 2 > 0 := Nat.pos_of_ne_zero ht
+      have hmul : bf * (limit / 2 - used) ≤ bf * (limit / 2) := Nat.mul_le_mul_left bf hdelta
+      have hdiv1 : bf * (limit / 2 - used) / (limit / 2) ≤ bf := by
+        have := Nat.div_le_div_right (c := limit / 2) hmul
+        rwa [Nat.mul_div_cancel _ hpos] at this
+      have hdiv2 :
+          bf * (limit / 2 - used) / (limit / 2) / BASE_FEE_MAX_CHANGE_DENOMINATOR ≤
+            bf / BASE_FEE_MAX_CHANGE_DENOMINATOR :=
+        Nat.div_le_div_right hdiv1
+      omega
+
+/-- EIP-3529: London's refund cap never exceeds pre-London's refund cap. -/
+theorem maxRefund_london_le_pre_london (g : Nat) :
+    maxRefund .london g ≤ maxRefund .berlin g := by
+  have hl : maxRefund .london g = g / 5 := by
+    simp [maxRefund, Hardfork.isAtLeast, Hardfork.rank]
+  have hb : maxRefund .berlin g = g / 2 := by
+    simp [maxRefund, Hardfork.isAtLeast, Hardfork.rank]
+  rw [hl, hb]
+  omega
+
+/-- Consuming more execution gas never reduces the final effective gas billed, even after
+applying the EIP-3529 / pre-London refund cap and EIP-7623 calldata floor. -/
+theorem effectiveGasUsed_mono_execGas (fork : Hardfork) (g1 g2 refund z nz : Nat)
+    (h : g1 ≤ g2) :
+    effectiveGasUsed fork g1 refund z nz ≤ effectiveGasUsed fork g2 refund z nz := by
+  unfold effectiveGasUsed maxRefund
+  have hsub :
+      g1 - Nat.min refund (if fork.isAtLeast .london then g1 / 5 else g1 / 2) ≤
+        g2 - Nat.min refund (if fork.isAtLeast .london then g2 / 5 else g2 / 2) := by
+    cases fork.isAtLeast .london
+    · simp only [Bool.false_eq_true, ↓reduceIte, Nat.min_def]
+      split <;> split <;> omega
+    · simp only [↓reduceIte, Nat.min_def]
+      split <;> split <;> omega
+  exact Nat.max_le.mpr ⟨Nat.le_trans hsub (Nat.le_max_left _ _), Nat.le_max_right _ _⟩
+
+/-- Increasing zero or nonzero calldata bytes never reduces effective gas billed. -/
+theorem effectiveGasUsed_mono_calldata (fork : Hardfork) (execGas refund z1 z2 nz1 nz2 : Nat)
+    (hz : z1 ≤ z2) (hnz : nz1 ≤ nz2) :
+    effectiveGasUsed fork execGas refund z1 nz1 ≤ effectiveGasUsed fork execGas refund z2 nz2 := by
+  unfold effectiveGasUsed
+  exact Nat.max_le.mpr ⟨Nat.le_max_left _ _,
+    Nat.le_trans (calldataFloor_mono fork z1 z2 nz1 nz2 hz hnz) (Nat.le_max_right _ _)⟩
+
 /-! ## Executable checks
 
 Vectors from go-ethereum `TestFakeExponential` and the zevm unit tests in

@@ -573,4 +573,708 @@ theorem execEvm_empty_code_empty_output (fork : Hardfork) (calldata : ByteArray)
     (execEvm fork ByteArray.empty calldata gasLimit).output = ByteArray.empty := by
   simp [execEvm, Evm.run, ByteArray.size]
 
+/-- Exact leading-zero count for any power of two `2^k` with `k < 256`. -/
+theorem clz256_pow2 (k : Nat) : clz256 (2 ^ k) = 255 - k := by
+  unfold clz256
+  have h0 : (2 ^ k : Nat) ≠ 0 := Nat.ne_of_gt (Nat.pow_pos (by decide))
+  have hlog : Nat.log2 (2 ^ k) = k := by
+    have h1 : 2 ^ k ≤ 2 ^ k := Nat.le_refl _
+    have h2 : 2 ^ k < 2 ^ (k + 1) := by
+      have : 2 ^ (k + 1) = 2 ^ k * 2 := Nat.pow_succ 2 k
+      omega
+    have hge : k ≤ Nat.log2 (2 ^ k) := (Nat.le_log2 h0).2 h1
+    have hlt : Nat.log2 (2 ^ k) < k + 1 := (Nat.log2_lt h0).2 h2
+    omega
+  simp [hlog]
+
+/-- `Evm.memCost` is monotone in the word count. -/
+theorem memCost_mono (w1 w2 : Nat) (h : w1 ≤ w2) : Evm.memCost w1 ≤ Evm.memCost w2 := by
+  unfold Evm.memCost
+  have hmul : w1 * w1 ≤ w2 * w2 := Nat.mul_le_mul h h
+  have hdiv : w1 * w1 / 512 ≤ w2 * w2 / 512 := Nat.div_le_div_right hmul
+  omega
+
+/-- `Evm.zeros n` always has size `n`. -/
+theorem zeros_size (n : Nat) : (Evm.zeros n).size = n := by
+  unfold Evm.zeros
+  induction n with
+  | zero => rfl
+  | succ k ih =>
+    simp only [Nat.repeat, ByteArray.size_push]
+    omega
+
+/-- `Evm.expandMem` never shrinks active memory. -/
+theorem expandMem_ge_size (mem : ByteArray) (endByte : Nat) :
+    mem.size ≤ (Evm.expandMem mem endByte).size := by
+  unfold Evm.expandMem
+  dsimp only
+  split
+  · exact Nat.le_refl _
+  · simp only [ByteArray.size_append, zeros_size]
+    omega
+
+/-- `Evm.expandMem` preserves 32-byte word alignment of memory size. -/
+theorem expandMem_aligned (mem : ByteArray) (endByte : Nat) (h : mem.size % 32 = 0) :
+    (Evm.expandMem mem endByte).size % 32 = 0 := by
+  unfold Evm.expandMem
+  dsimp only
+  split
+  · exact h
+  · simp only [ByteArray.size_append, zeros_size]
+    omega
+
+/-- Successful `Evm.charge` subtracts `cost` from gas and preserves the stack. -/
+theorem charge_spec (s s' : Evm.State) (cost : Nat) (h : Evm.charge s cost = some s') :
+    cost ≤ s.gas ∧ s'.gas = s.gas - cost ∧ s'.stack = s.stack := by
+  unfold Evm.charge at h
+  split at h
+  · have hEq := Option.some.inj h
+    subst hEq
+    exact ⟨by assumption, rfl, rfl⟩
+  · cases h
+
+/-- Successful `Evm.touchMem` deducts at least `cost` gas and preserves the stack. -/
+theorem touchMem_spec (s s' : Evm.State) (cost off len : Nat)
+    (h : Evm.touchMem s cost off len = some s') :
+    cost ≤ s.gas ∧ s'.gas ≤ s.gas - cost ∧ s'.stack = s.stack := by
+  unfold Evm.touchMem at h
+  split at h
+  · have ⟨hle, hgas, hst⟩ := charge_spec s s' cost h
+    exact ⟨hle, by omega, hst⟩
+  · cases hc : Evm.charge s (cost + Evm.expansionCost s.mem.size (off + len)) with
+    | none => simp [hc] at h
+    | some s1 =>
+      simp only [hc, bind, Option.bind, pure] at h
+      have hEq := Option.some.inj h
+      subst hEq
+      have ⟨hle, hgas, hst⟩ := charge_spec s s1 _ hc
+      exact ⟨by omega, by dsimp only; omega, hst⟩
+
+private theorem pushAdv_gas (s s' : Evm.State) (v width : Nat)
+    (h : Evm.pushAdv s v width = some (.next s')) : s'.gas = s.gas := by
+  unfold Evm.pushAdv at h
+  split at h
+  · have hEq := Evm.StepOut.next.inj (Option.some.inj h); subst hEq; rfl
+  · cases h
+
+private theorem op0_gas_lt (s s' : Evm.State) (cost : Nat) (f : Evm.State → Nat) (hc : cost > 0)
+    (h : Evm.op0 s cost f = some (.next s')) : s'.gas < s.gas := by
+  unfold Evm.op0 at h
+  cases hchg : Evm.charge s cost with
+  | none => simp [hchg] at h
+  | some s1 =>
+    simp only [hchg, bind, Option.bind] at h
+    have ⟨hle, hgas, _⟩ := charge_spec s s1 cost hchg
+    have hp := pushAdv_gas s1 s' (f s1) 1 h
+    omega
+
+private theorem op1_gas_lt (s s' : Evm.State) (cost : Nat) (f : Nat → Nat) (hc : cost > 0)
+    (h : Evm.op1 s cost f = some (.next s')) : s'.gas < s.gas := by
+  unfold Evm.op1 at h
+  cases hchg : Evm.charge s cost with
+  | none => simp [hchg] at h
+  | some s1 =>
+    simp only [hchg, bind, Option.bind, pure] at h
+    cases hst : s1.stack with
+    | nil => simp [hst] at h
+    | cons a rest =>
+      simp only [hst] at h
+      have ⟨hle, hgas, _⟩ := charge_spec s s1 cost hchg
+      have hEq := Evm.StepOut.next.inj (Option.some.inj h)
+      subst hEq; dsimp only; omega
+
+private theorem op2_gas_lt (s s' : Evm.State) (cost : Nat) (f : Nat → Nat → Nat) (hc : cost > 0)
+    (h : Evm.op2 s cost f = some (.next s')) : s'.gas < s.gas := by
+  unfold Evm.op2 at h
+  cases hchg : Evm.charge s cost with
+  | none => simp [hchg] at h
+  | some s1 =>
+    simp only [hchg, bind, Option.bind, pure] at h
+    cases hst : s1.stack with
+    | nil => simp [hst] at h
+    | cons a r1 =>
+      cases r1 with
+      | nil => simp [hst] at h
+      | cons b rest =>
+        simp only [hst] at h
+        have ⟨hle, hgas, _⟩ := charge_spec s s1 cost hchg
+        have hEq := Evm.StepOut.next.inj (Option.some.inj h)
+        subst hEq; dsimp only; omega
+
+private theorem op3_gas_lt (s s' : Evm.State) (cost : Nat) (f : Nat → Nat → Nat → Nat) (hc : cost > 0)
+    (h : Evm.op3 s cost f = some (.next s')) : s'.gas < s.gas := by
+  unfold Evm.op3 at h
+  cases hchg : Evm.charge s cost with
+  | none => simp [hchg] at h
+  | some s1 =>
+    simp only [hchg, bind, Option.bind, pure] at h
+    cases hst : s1.stack with
+    | nil => simp [hst] at h
+    | cons a r1 =>
+      cases r1 with
+      | nil => simp [hst] at h
+      | cons b r2 =>
+        cases r2 with
+        | nil => simp [hst] at h
+        | cons c rest =>
+          simp only [hst] at h
+          have ⟨hle, hgas, _⟩ := charge_spec s s1 cost hchg
+          have hEq := Evm.StepOut.next.inj (Option.some.inj h)
+          subst hEq; dsimp only; omega
+
+private theorem copyOp_gas_lt (s s' : Evm.State) (src : ByteArray)
+    (h : Evm.copyOp s src = some (.next s')) : s'.gas < s.gas := by
+  unfold Evm.copyOp at h
+  cases hst : s.stack with
+  | nil => simp [hst] at h
+  | cons dest r1 =>
+    cases r1 with
+    | nil => simp [hst] at h
+    | cons off r2 =>
+      cases r2 with
+      | nil => simp [hst] at h
+      | cons len rest =>
+        simp only [hst] at h
+        cases ht : Evm.touchMem { s with stack := rest } (3 + 3 * ((len + 31) / 32)) dest len with
+        | none => simp [ht] at h
+        | some s1 =>
+          simp only [ht, bind, Option.bind, pure] at h
+          have ⟨hle, hgas, _⟩ := touchMem_spec { s with stack := rest } s1 _ dest len ht
+          have hEq := Evm.StepOut.next.inj (Option.some.inj h)
+          subst hEq; dsimp only at hle hgas ⊢; omega
+
+private theorem haltOp_no_next (s s' : Evm.State) (ok : Bool)
+    (h : Evm.haltOp s ok = some (.next s')) : False := by
+  unfold Evm.haltOp at h
+  cases hst : s.stack with
+  | nil => simp [hst] at h
+  | cons off r1 =>
+    cases r1 with
+    | nil => simp [hst] at h
+    | cons len rest =>
+      simp only [hst] at h
+      cases ht : Evm.touchMem s 0 off len with
+      | none => simp [ht] at h
+      | some s1 => simp [ht, bind, Option.bind, pure] at h
+
+private theorem haltOp_gas_le (s : Evm.State) (ok ok' : Bool) (gl : Nat) (out : ByteArray)
+    (h : Evm.haltOp s ok = some (.halt ok' gl out)) : gl ≤ s.gas := by
+  unfold Evm.haltOp at h
+  cases hst : s.stack with
+  | nil => simp [hst] at h
+  | cons off r1 =>
+    cases r1 with
+    | nil => simp [hst] at h
+    | cons len rest =>
+      simp only [hst] at h
+      cases ht : Evm.touchMem s 0 off len with
+      | none => simp [ht] at h
+      | some s1 =>
+        simp only [ht, bind, Option.bind, pure] at h
+        have ⟨_, hgas, _⟩ := touchMem_spec s s1 0 off len ht
+        have ⟨_, hg, _⟩ := Evm.StepOut.halt.inj (Option.some.inj h)
+        subst hg; omega
+
+private theorem op0_no_halt (s : Evm.State) (cost : Nat) (f : Evm.State → Nat)
+    (ok : Bool) (gl : Nat) (out : ByteArray)
+    (h : Evm.op0 s cost f = some (.halt ok gl out)) : False := by
+  unfold Evm.op0 Evm.pushAdv at h
+  cases hc : Evm.charge s cost with
+  | none => simp [hc] at h
+  | some s1 => simp only [hc, bind, Option.bind] at h; split at h <;> cases h
+
+private theorem op1_no_halt (s : Evm.State) (cost : Nat) (f : Nat → Nat)
+    (ok : Bool) (gl : Nat) (out : ByteArray)
+    (h : Evm.op1 s cost f = some (.halt ok gl out)) : False := by
+  unfold Evm.op1 at h
+  cases hc : Evm.charge s cost with
+  | none => simp [hc] at h
+  | some s1 =>
+    simp only [hc, bind, Option.bind, pure] at h
+    cases hst : s1.stack <;> simp [hst] at h
+
+private theorem op2_no_halt (s : Evm.State) (cost : Nat) (f : Nat → Nat → Nat)
+    (ok : Bool) (gl : Nat) (out : ByteArray)
+    (h : Evm.op2 s cost f = some (.halt ok gl out)) : False := by
+  unfold Evm.op2 at h
+  cases hc : Evm.charge s cost with
+  | none => simp [hc] at h
+  | some s1 =>
+    simp only [hc, bind, Option.bind, pure] at h
+    cases hst : s1.stack with
+    | nil => simp [hst] at h
+    | cons _ r => cases r <;> simp [hst] at h
+
+private theorem op3_no_halt (s : Evm.State) (cost : Nat) (f : Nat → Nat → Nat → Nat)
+    (ok : Bool) (gl : Nat) (out : ByteArray)
+    (h : Evm.op3 s cost f = some (.halt ok gl out)) : False := by
+  unfold Evm.op3 at h
+  cases hc : Evm.charge s cost with
+  | none => simp [hc] at h
+  | some s1 =>
+    simp only [hc, bind, Option.bind, pure] at h
+    cases hst : s1.stack with
+    | nil => simp [hst] at h
+    | cons _ r1 =>
+      cases r1 with
+      | nil => simp [hst] at h
+      | cons _ r2 => cases r2 <;> simp [hst] at h
+
+private theorem copyOp_no_halt (s : Evm.State) (src : ByteArray)
+    (ok : Bool) (gl : Nat) (out : ByteArray)
+    (h : Evm.copyOp s src = some (.halt ok gl out)) : False := by
+  unfold Evm.copyOp at h
+  cases hst : s.stack with
+  | nil => simp [hst] at h
+  | cons dest r1 =>
+    cases r1 with
+    | nil => simp [hst] at h
+    | cons off r2 =>
+      cases r2 with
+      | nil => simp [hst] at h
+      | cons len rest =>
+        simp only [hst] at h
+        cases ht : Evm.touchMem { s with stack := rest } (3 + 3 * ((len + 31) / 32)) dest len with
+        | none => simp [ht] at h
+        | some s1 => simp [ht, bind, Option.bind, pure] at h
+
+/-- Every continuing EVM step strictly decreases gas (proving `fuel = gasLimit + 1` always
+suffices to reach a halt). -/
+theorem step_gas_strict_decrease (fork : Hardfork) (code calldata : ByteArray) (jd : Array Bool)
+    (s s' : Evm.State) (h : Evm.step fork code calldata jd s = some (.next s')) :
+    s'.gas < s.gas := by
+  unfold Evm.step at h
+  dsimp only at h
+  split at h
+  · -- PUSH1..PUSH32
+    cases hc : Evm.charge s 3 with
+    | none => simp [hc] at h
+    | some s1 =>
+      simp only [hc, bind, Option.bind] at h
+      have ⟨hle, hgas, _⟩ := charge_spec s s1 3 hc
+      have hp := pushAdv_gas s1 s' _ _ h
+      omega
+  · split at h
+    · -- DUP1..DUP16
+      cases hc : Evm.charge s 3 with
+      | none => simp [hc] at h
+      | some s1 =>
+        simp only [hc, bind, Option.bind] at h
+        cases hget : s1.stack[Evm.byteAt code s.pc - 128]? with
+        | none => simp [hget] at h
+        | some v =>
+          simp only [hget] at h
+          have ⟨hle, hgas, _⟩ := charge_spec s s1 3 hc
+          have hp := pushAdv_gas s1 s' v 1 h
+          omega
+    · split at h
+      · -- SWAP1..SWAP16
+        cases hc : Evm.charge s 3 with
+        | none => simp [hc] at h
+        | some s1 =>
+          simp only [hc, bind, Option.bind, pure] at h
+          cases hst : s1.stack with
+          | nil => simp [hst] at h
+          | cons top rest =>
+            simp only [hst] at h
+            cases hget : rest[Evm.byteAt code s.pc - 143 - 1]? with
+            | none => simp [hget] at h
+            | some v =>
+              simp only [hget] at h
+              have ⟨hle, hgas, _⟩ := charge_spec s s1 3 hc
+              have hEq := Evm.StepOut.next.inj (Option.some.inj h)
+              subst hEq; dsimp only; omega
+      · -- Individual opcodes
+        split at h
+        · cases h -- STOP
+        · exact op2_gas_lt s s' 3 _ (by omega) h
+        · exact op2_gas_lt s s' 5 _ (by omega) h
+        · exact op2_gas_lt s s' 3 _ (by omega) h
+        · exact op2_gas_lt s s' 5 _ (by omega) h
+        · exact op2_gas_lt s s' 5 _ (by omega) h
+        · exact op2_gas_lt s s' 5 _ (by omega) h
+        · exact op2_gas_lt s s' 5 _ (by omega) h
+        · exact op3_gas_lt s s' 8 _ (by omega) h
+        · exact op3_gas_lt s s' 8 _ (by omega) h
+        · -- EXP
+          cases hst : s.stack with
+          | nil => simp [hst] at h
+          | cons base r1 =>
+            cases r1 with
+            | nil => simp [hst] at h
+            | cons e rest =>
+              simp only [hst] at h
+              cases hc : Evm.charge s (10 + (if fork.isAtLeast .spuriousDragon then 50 else 10) * Evm.expByteLen e) with
+              | none => simp [hc] at h
+              | some s1 =>
+                simp only [hc, bind, Option.bind, pure] at h
+                have ⟨hle, hgas, _⟩ := charge_spec s s1 _ hc
+                have hEq := Evm.StepOut.next.inj (Option.some.inj h)
+                subst hEq; dsimp only; omega
+        · exact op2_gas_lt s s' 5 _ (by omega) h
+        · exact op2_gas_lt s s' 3 _ (by omega) h
+        · exact op2_gas_lt s s' 3 _ (by omega) h
+        · exact op2_gas_lt s s' 3 _ (by omega) h
+        · exact op2_gas_lt s s' 3 _ (by omega) h
+        · exact op2_gas_lt s s' 3 _ (by omega) h
+        · exact op1_gas_lt s s' 3 _ (by omega) h
+        · exact op2_gas_lt s s' 3 _ (by omega) h
+        · exact op2_gas_lt s s' 3 _ (by omega) h
+        · exact op2_gas_lt s s' 3 _ (by omega) h
+        · exact op1_gas_lt s s' 3 _ (by omega) h
+        · exact op2_gas_lt s s' 3 _ (by omega) h
+        · split at h
+          · exact op2_gas_lt s s' 3 _ (by omega) h
+          · cases h
+        · split at h
+          · exact op2_gas_lt s s' 3 _ (by omega) h
+          · cases h
+        · split at h
+          · exact op2_gas_lt s s' 3 _ (by omega) h
+          · cases h
+        · split at h
+          · exact op1_gas_lt s s' 5 _ (by omega) h
+          · cases h
+        · exact op1_gas_lt s s' 3 _ (by omega) h
+        · exact op0_gas_lt s s' 2 _ (by omega) h
+        · exact copyOp_gas_lt s s' calldata h
+        · exact op0_gas_lt s s' 2 _ (by omega) h
+        · exact copyOp_gas_lt s s' code h
+        · -- POP
+          cases hc : Evm.charge s 2 with
+          | none => simp [hc] at h
+          | some s1 =>
+            simp only [hc, bind, Option.bind, pure] at h
+            cases hst : s1.stack with
+            | nil => simp [hst] at h
+            | cons _ rest =>
+              simp only [hst] at h
+              have ⟨hle, hgas, _⟩ := charge_spec s s1 2 hc
+              have hEq := Evm.StepOut.next.inj (Option.some.inj h)
+              subst hEq; dsimp only; omega
+        · -- MLOAD
+          cases hst : s.stack with
+          | nil => simp [hst] at h
+          | cons off rest =>
+            simp only [hst] at h
+            cases ht : Evm.touchMem s 3 off 32 with
+            | none => simp [ht] at h
+            | some s1 =>
+              simp only [ht, bind, Option.bind, pure] at h
+              have ⟨hle, hgas, _⟩ := touchMem_spec s s1 3 off 32 ht
+              have hEq := Evm.StepOut.next.inj (Option.some.inj h)
+              subst hEq; dsimp only; omega
+        · -- MSTORE
+          cases hst : s.stack with
+          | nil => simp [hst] at h
+          | cons off r1 =>
+            cases r1 with
+            | nil => simp [hst] at h
+            | cons v rest =>
+              simp only [hst] at h
+              cases ht : Evm.touchMem { s with stack := rest } 3 off 32 with
+              | none => simp [ht] at h
+              | some s1 =>
+                simp only [ht, bind, Option.bind, pure] at h
+                have ⟨hle, hgas, _⟩ := touchMem_spec { s with stack := rest } s1 3 off 32 ht
+                have hEq := Evm.StepOut.next.inj (Option.some.inj h)
+                subst hEq; dsimp only at hle hgas ⊢; omega
+        · -- MSTORE8
+          cases hst : s.stack with
+          | nil => simp [hst] at h
+          | cons off r1 =>
+            cases r1 with
+            | nil => simp [hst] at h
+            | cons v rest =>
+              simp only [hst] at h
+              cases ht : Evm.touchMem { s with stack := rest } 3 off 1 with
+              | none => simp [ht] at h
+              | some s1 =>
+                simp only [ht, bind, Option.bind, pure] at h
+                have ⟨hle, hgas, _⟩ := touchMem_spec { s with stack := rest } s1 3 off 1 ht
+                have hEq := Evm.StepOut.next.inj (Option.some.inj h)
+                subst hEq; dsimp only at hle hgas ⊢; omega
+        · -- JUMP
+          cases hc : Evm.charge s 8 with
+          | none => simp [hc] at h
+          | some s1 =>
+            simp only [hc, bind, Option.bind, pure] at h
+            cases hst : s1.stack with
+            | nil => simp [hst] at h
+            | cons dest rest =>
+              simp only [hst] at h
+              split at h
+              · have ⟨hle, hgas, _⟩ := charge_spec s s1 8 hc
+                have hEq := Evm.StepOut.next.inj (Option.some.inj h)
+                subst hEq; dsimp only; omega
+              · cases h
+        · -- JUMPI
+          cases hc : Evm.charge s 10 with
+          | none => simp [hc] at h
+          | some s1 =>
+            simp only [hc, bind, Option.bind, pure] at h
+            cases hst : s1.stack with
+            | nil => simp [hst] at h
+            | cons dest r1 =>
+              cases r1 with
+              | nil => simp [hst] at h
+              | cons cond rest =>
+                simp only [hst] at h
+                have ⟨hle, hgas, _⟩ := charge_spec s s1 10 hc
+                split at h
+                · have hEq := Evm.StepOut.next.inj (Option.some.inj h)
+                  subst hEq; dsimp only; omega
+                · split at h
+                  · have hEq := Evm.StepOut.next.inj (Option.some.inj h)
+                    subst hEq; dsimp only; omega
+                  · cases h
+        · exact op0_gas_lt s s' 2 _ (by omega) h
+        · exact op0_gas_lt s s' 2 _ (by omega) h
+        · exact op0_gas_lt s s' 2 _ (by omega) h
+        · -- JUMPDEST
+          cases hc : Evm.charge s 1 with
+          | none => simp [hc] at h
+          | some s1 =>
+            simp only [hc, bind, Option.bind, pure] at h
+            have ⟨hle, hgas, _⟩ := charge_spec s s1 1 hc
+            have hEq := Evm.StepOut.next.inj (Option.some.inj h)
+            subst hEq; dsimp only; omega
+        · -- MCOPY
+          split at h
+          · cases hst : s.stack with
+            | nil => simp [hst] at h
+            | cons dest r1 =>
+              cases r1 with
+              | nil => simp [hst] at h
+              | cons src r2 =>
+                cases r2 with
+                | nil => simp [hst] at h
+                | cons len rest =>
+                  simp only [hst] at h
+                  cases ht : Evm.touchMem { s with stack := rest } (3 + 3 * ((len + 31) / 32)) (max dest src) len with
+                  | none => simp [ht] at h
+                  | some s1 =>
+                    simp only [ht, bind, Option.bind, pure] at h
+                    have ⟨hle, hgas, _⟩ := touchMem_spec { s with stack := rest } s1 _ (max dest src) len ht
+                    have hEq := Evm.StepOut.next.inj (Option.some.inj h)
+                    subst hEq; dsimp only at hle hgas ⊢; omega
+          · cases h
+        · -- PUSH0
+          split at h
+          · exact op0_gas_lt s s' 2 _ (by omega) h
+          · cases h
+        · exact False.elim (haltOp_no_next s s' true h)
+        · split at h
+          · exact False.elim (haltOp_no_next s s' false h)
+          · cases h
+        · cases h
+
+/-- A halting EVM step never increases remaining gas. -/
+theorem step_halt_gas_le (fork : Hardfork) (code calldata : ByteArray) (jd : Array Bool)
+    (s : Evm.State) (ok : Bool) (gl : Nat) (out : ByteArray)
+    (h : Evm.step fork code calldata jd s = some (.halt ok gl out)) :
+    gl ≤ s.gas := by
+  unfold Evm.step at h
+  dsimp only at h
+  split at h
+  · unfold Evm.pushAdv at h
+    cases hc : Evm.charge s 3 with
+    | none => simp [hc] at h
+    | some s1 => simp only [hc, bind, Option.bind] at h; split at h <;> cases h
+  · split at h
+    · unfold Evm.pushAdv at h
+      cases hc : Evm.charge s 3 with
+      | none => simp [hc] at h
+      | some s1 =>
+        simp only [hc, bind, Option.bind] at h
+        cases hget : s1.stack[Evm.byteAt code s.pc - 128]? with
+        | none => simp [hget] at h
+        | some v => simp only [hget] at h; split at h <;> cases h
+    · split at h
+      · cases hc : Evm.charge s 3 with
+        | none => simp [hc] at h
+        | some s1 =>
+          simp only [hc, bind, Option.bind, pure] at h
+          cases hst : s1.stack with
+          | nil => simp [hst] at h
+          | cons _ rest =>
+            simp only [hst] at h
+            cases hget : rest[Evm.byteAt code s.pc - 143 - 1]? <;> simp [hget] at h
+      · split at h
+        · have ⟨_, hg, _⟩ := Evm.StepOut.halt.inj (Option.some.inj h); subst hg; exact Nat.le_refl _
+        · exact False.elim (op2_no_halt _ _ _ _ _ _ h)
+        · exact False.elim (op2_no_halt _ _ _ _ _ _ h)
+        · exact False.elim (op2_no_halt _ _ _ _ _ _ h)
+        · exact False.elim (op2_no_halt _ _ _ _ _ _ h)
+        · exact False.elim (op2_no_halt _ _ _ _ _ _ h)
+        · exact False.elim (op2_no_halt _ _ _ _ _ _ h)
+        · exact False.elim (op2_no_halt _ _ _ _ _ _ h)
+        · exact False.elim (op3_no_halt _ _ _ _ _ _ h)
+        · exact False.elim (op3_no_halt _ _ _ _ _ _ h)
+        · cases hst : s.stack with
+          | nil => simp [hst] at h
+          | cons _ r1 =>
+            cases r1 with
+            | nil => simp [hst] at h
+            | cons e _ =>
+              simp only [hst] at h
+              cases hc : Evm.charge s (10 + (if fork.isAtLeast .spuriousDragon then 50 else 10) * Evm.expByteLen e) with
+              | none => simp [hc] at h
+              | some _ => simp [hc, bind, Option.bind, pure] at h
+        · exact False.elim (op2_no_halt _ _ _ _ _ _ h)
+        · exact False.elim (op2_no_halt _ _ _ _ _ _ h)
+        · exact False.elim (op2_no_halt _ _ _ _ _ _ h)
+        · exact False.elim (op2_no_halt _ _ _ _ _ _ h)
+        · exact False.elim (op2_no_halt _ _ _ _ _ _ h)
+        · exact False.elim (op2_no_halt _ _ _ _ _ _ h)
+        · exact False.elim (op1_no_halt _ _ _ _ _ _ h)
+        · exact False.elim (op2_no_halt _ _ _ _ _ _ h)
+        · exact False.elim (op2_no_halt _ _ _ _ _ _ h)
+        · exact False.elim (op2_no_halt _ _ _ _ _ _ h)
+        · exact False.elim (op1_no_halt _ _ _ _ _ _ h)
+        · exact False.elim (op2_no_halt _ _ _ _ _ _ h)
+        · split at h
+          · exact False.elim (op2_no_halt _ _ _ _ _ _ h)
+          · cases h
+        · split at h
+          · exact False.elim (op2_no_halt _ _ _ _ _ _ h)
+          · cases h
+        · split at h
+          · exact False.elim (op2_no_halt _ _ _ _ _ _ h)
+          · cases h
+        · split at h
+          · exact False.elim (op1_no_halt _ _ _ _ _ _ h)
+          · cases h
+        · exact False.elim (op1_no_halt _ _ _ _ _ _ h)
+        · exact False.elim (op0_no_halt _ _ _ _ _ _ h)
+        · exact False.elim (copyOp_no_halt _ _ _ _ _ h)
+        · exact False.elim (op0_no_halt _ _ _ _ _ _ h)
+        · exact False.elim (copyOp_no_halt _ _ _ _ _ h)
+        · cases hc : Evm.charge s 2 with
+          | none => simp [hc] at h
+          | some s1 =>
+            simp only [hc, bind, Option.bind, pure] at h
+            cases hst : s1.stack <;> simp [hst] at h
+        · cases hst : s.stack with
+          | nil => simp [hst] at h
+          | cons off _ =>
+            simp only [hst] at h
+            cases ht : Evm.touchMem s 3 off 32 with
+            | none => simp [ht] at h
+            | some _ => simp [ht, bind, Option.bind, pure] at h
+        · cases hst : s.stack with
+          | nil => simp [hst] at h
+          | cons off r1 =>
+            cases r1 with
+            | nil => simp [hst] at h
+            | cons _ rest =>
+              simp only [hst] at h
+              cases ht : Evm.touchMem { s with stack := rest } 3 off 32 with
+              | none => simp [ht] at h
+              | some _ => simp [ht, bind, Option.bind, pure] at h
+        · cases hst : s.stack with
+          | nil => simp [hst] at h
+          | cons off r1 =>
+            cases r1 with
+            | nil => simp [hst] at h
+            | cons _ rest =>
+              simp only [hst] at h
+              cases ht : Evm.touchMem { s with stack := rest } 3 off 1 with
+              | none => simp [ht] at h
+              | some _ => simp [ht, bind, Option.bind, pure] at h
+        · cases hc : Evm.charge s 8 with
+          | none => simp [hc] at h
+          | some s1 =>
+            simp only [hc, bind, Option.bind, pure] at h
+            cases hst : s1.stack with
+            | nil => simp [hst] at h
+            | cons _ _ =>
+              simp only [hst] at h
+              split at h <;> cases h
+        · cases hc : Evm.charge s 10 with
+          | none => simp [hc] at h
+          | some s1 =>
+            simp only [hc, bind, Option.bind, pure] at h
+            cases hst : s1.stack with
+            | nil => simp [hst] at h
+            | cons _ r1 =>
+              cases r1 with
+              | nil => simp [hst] at h
+              | cons _ _ =>
+                simp only [hst] at h
+                split at h
+                · cases h
+                · split at h <;> cases h
+        · exact False.elim (op0_no_halt _ _ _ _ _ _ h)
+        · exact False.elim (op0_no_halt _ _ _ _ _ _ h)
+        · exact False.elim (op0_no_halt _ _ _ _ _ _ h)
+        · cases hc : Evm.charge s 1 with
+          | none => simp [hc] at h
+          | some _ => simp [hc, bind, Option.bind, pure] at h
+        · split at h
+          · cases hst : s.stack with
+            | nil => simp [hst] at h
+            | cons dest r1 =>
+              cases r1 with
+              | nil => simp [hst] at h
+              | cons src r2 =>
+                cases r2 with
+                | nil => simp [hst] at h
+                | cons len rest =>
+                  simp only [hst] at h
+                  cases ht : Evm.touchMem { s with stack := rest } (3 + 3 * ((len + 31) / 32)) (max dest src) len with
+                  | none => simp [ht] at h
+                  | some _ => simp [ht, bind, Option.bind, pure] at h
+          · cases h
+        · split at h
+          · exact False.elim (op0_no_halt _ _ _ _ _ _ h)
+          · cases h
+        · exact haltOp_gas_le s true ok gl out h
+        · split at h
+          · exact haltOp_gas_le s false ok gl out h
+          · cases h
+        · cases h
+
+/-- `Evm.run` never finishes with more gas than it started with. -/
+theorem run_gas_le (fork : Hardfork) (code calldata : ByteArray) (jd : Array Bool)
+    (fuel : Nat) (s : Evm.State) (ok : Bool) (gasLeft : Nat) (out : ByteArray)
+    (h : Evm.run fork code calldata jd fuel s = .halted ok gasLeft out) :
+    gasLeft ≤ s.gas := by
+  induction fuel generalizing s with
+  | zero => simp [Evm.run] at h
+  | succ f ih =>
+    unfold Evm.run at h
+    split at h
+    · cases h; exact Nat.le_refl _
+    · cases hs : Evm.step fork code calldata jd s with
+      | none => simp [hs] at h
+      | some stepOut =>
+        simp only [hs] at h
+        cases stepOut with
+        | halt ok' gl' out' =>
+          have ⟨_, hgl, _⟩ := Evm.RunOut.halted.inj h
+          subst hgl
+          exact step_halt_gas_le fork code calldata jd s ok' gl' out' hs
+        | next s' =>
+          have hlt := step_gas_strict_decrease fork code calldata jd s s' hs
+          have hle := ih s' h
+          omega
+
+/-- EIP-7823 (Osaka): MODEXP rejects any input with `baseLen > 1024`, `expLen > 1024`, or
+`modLen > 1024` as `"InvalidInput"`, regardless of `gasLimit`. -/
+theorem modexpSpec_osaka_rejects_oversize (fork : Hardfork) (input : ByteArray) (gasLimit : Nat)
+    (hfork : fork.isAtLeast .osaka = true)
+    (hover : Evm.beNat input 0 32 > 1024 ∨ Evm.beNat input 32 32 > 1024 ∨
+      Evm.beNat input 64 32 > 1024) :
+    modexpSpec fork input gasLimit = .error "InvalidInput" := by
+  unfold modexpSpec
+  have hcond :
+      (fork.isAtLeast .osaka &&
+        (decide (Evm.beNat input 0 32 > 1024) ||
+          decide (Evm.beNat input 32 32 > 1024) ||
+          decide (Evm.beNat input 64 32 > 1024))) = true := by
+    rw [hfork]
+    rcases hover with h | h | h <;> simp [h]
+  simp [hcond]
+
 end ZevmSpec

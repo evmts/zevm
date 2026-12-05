@@ -516,6 +516,51 @@ theorem encodePath_size (nibbles : Array UInt8) (isLeaf : Bool) :
   simp [hpTail]
   omega
 
+theorem hpOddBit :
+    ∀ (f : Fin 4) (m : Fin 16),
+      (UInt8.ofNat (16 * f.val + m.val) &&& 0x10 = 0x10) ↔ f.val % 2 = 1 := by
+  decide
+
+/-- The first byte of a hex-prefix path has bit `0x10` set iff the nibble count is odd. -/
+theorem encodePath_odd_flag (nibbles : Array UInt8) (isLeaf : Bool) :
+    (byteAt (encodePath nibbles isLeaf) 0 &&& 0x10 = 0x10) ↔ nibbles.size % 2 = 1 := by
+  rw [encodePath_first]
+  unfold hpFirstByte
+  cases isLeaf <;> cases h : (nibbles.size % 2 == 1)
+  · have h0 : nibbles.size % 2 ≠ 1 := by simpa using h
+    exact (hpOddBit ⟨0, by omega⟩ ⟨0, by omega⟩).trans (by simp [h0])
+  · have h1 : nibbles.size % 2 = 1 := by simpa using h
+    exact (hpOddBit ⟨1, by omega⟩ ⟨nibbleAt nibbles 0, Nat.mod_lt _ (by omega)⟩).trans (by simp [h1])
+  · have h0 : nibbles.size % 2 ≠ 1 := by simpa using h
+    exact (hpOddBit ⟨2, by omega⟩ ⟨0, by omega⟩).trans (by simp [h0])
+  · have h1 : nibbles.size % 2 = 1 := by simpa using h
+    exact (hpOddBit ⟨3, by omega⟩ ⟨nibbleAt nibbles 0, Nat.mod_lt _ (by omega)⟩).trans (by simp [h1])
+
+/-- Hex-prefix encoding always produces at least one byte. -/
+theorem encodePath_nonempty (nibbles : Array UInt8) (isLeaf : Bool) :
+    (encodePath nibbles isLeaf).size ≥ 1 := by
+  rw [encodePath_size]
+  omega
+
+/-- Strict RLP decoding always rejects empty input. -/
+theorem rlpDecode_empty : rlpDecode ByteArray.empty = .error "rlp: empty input" := by
+  rfl
+
+/-- Transaction envelope decoding always rejects empty input. -/
+theorem decodeTxSummary_empty : decodeTxSummary ByteArray.empty = .error "tx: empty input" := by
+  rfl
+
+/-- A single ASCII byte (`< 128`) is its own canonical RLP encoding. -/
+theorem rlpEncode_single_ascii (b : UInt8) (h : b.toNat < 128) :
+    rlpEncode (.bytes (ByteArray.mk #[b])) = ByteArray.mk #[b] := by
+  conv => lhs; unfold rlpEncode
+  have hsize : (ByteArray.mk #[b]).size = 1 := rfl
+  have hbyte : (byteAt (ByteArray.mk #[b]) 0).toNat < 128 := by
+    have heq : byteAt (ByteArray.mk #[b]) 0 = b := rfl
+    rw [heq]
+    exact h
+  simp [hsize, hbyte]
+
 /-! ## Elaboration-time test vectors -/
 
 def hexOk (s : String) : ByteArray :=

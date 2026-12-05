@@ -1,0 +1,25 @@
+{
+  "name": "@evmts/zevm-freebsd-arm64",
+  "version": "0.1.0",
+  "description": "ZEVM native Node-API addon for FreeBSD arm64.",
+  "license": "MIT",
+  "os": [
+    "freebsd"
+  ],
+  "cpu": [
+    "arm64"
+  ],
+  "main": "./zevm.node",
+  "files": [
+    "zevm.node",
+    "README.md"
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/evmts/zevm.git",
+    "directory": "npm/platforms/freebsd-arm64"
+  }
+}
