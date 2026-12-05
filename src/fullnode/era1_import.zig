@@ -119,7 +119,10 @@ pub fn importEra1Bytes(
                 options.durable_per_block,
             );
         } else {
-            const parent = if (prev_header) |*ph| ph else return error.MissingParentHeader;
+            if (prev_header == null) {
+                prev_header = try loadParentHeaderFromChain(allocator, node, num - 1, header.parent_hash);
+            }
+            const parent = &prev_header.?;
             try executeAndCommitEra1Block(
                 allocator,
                 node,
@@ -145,6 +148,45 @@ pub fn importEra1Bytes(
 
     try node.flushHead(true);
     return report;
+}
+
+fn loadParentHeaderFromChain(
+    allocator: std.mem.Allocator,
+    node: *full_node.FullNode,
+    parent_number: u64,
+    expected_parent_hash: [32]u8,
+) !primitives.BlockHeader.BlockHeader {
+    var hdr_buf = std.ArrayList(u8){};
+    defer hdr_buf.deinit(allocator);
+    if (!try node.chain.getHeader(parent_number, expected_parent_hash, &hdr_buf, allocator)) {
+        return error.MissingParentHeader;
+    }
+    return try primitives.BlockHeader.rlpDecode(allocator, hdr_buf.items);
+}
+
+fn validateEra1Ommers(
+    allocator: std.mem.Allocator,
+    node: *full_node.FullNode,
+    header: *const primitives.BlockHeader.BlockHeader,
+    ommers: []const primitives.BlockBody.UncleHeader,
+    ommer_hashes: []const [32]u8,
+    ommer_list_raw: []const u8,
+) !void {
+    const computed_ommers_hash = computeKeccak(ommer_list_raw);
+    if (!std.mem.eql(u8, &computed_ommers_hash, &header.ommers_hash)) return error.InvalidOmmersHash;
+    if (ommers.len == 0) return;
+
+    var ancestor_hashes: [6][32]u8 = undefined;
+    var anc_count: usize = 0;
+    var depth: u64 = 1;
+    while (depth <= 6 and header.number >= depth) : (depth += 1) {
+        if (try node.chain.getCanonicalHash(header.number - depth)) |ah| {
+            ancestor_hashes[anc_count] = ah;
+            anc_count += 1;
+        }
+    }
+    _ = allocator;
+    try premerge.validateOmmers(header.number, ommers, ommer_hashes, ancestor_hashes[0..anc_count], &.{});
 }
 
 fn storeGenesisBlock(
@@ -194,8 +236,21 @@ fn executeAndCommitEra1Block(
 
     var body = try decodePreMergeBody(allocator, body_rlp, evm_fork, options.chain_id);
     defer body.deinit(allocator);
+    try validateEra1Ommers(allocator, node, header, body.ommers.items, body.ommer_hashes.items, body.ommer_list_raw);
 
     node.attachStateManager(sm, header.parent_hash);
+    var hint_addrs = std.ArrayListUnmanaged([20]u8).empty;
+    defer hint_addrs.deinit(allocator);
+    try hint_addrs.append(allocator, header.beneficiary.bytes);
+    for (body.txs.items) |tx| {
+        try hint_addrs.append(allocator, tx.caller.bytes);
+        if (tx.tx.to) |to_addr| try hint_addrs.append(allocator, to_addr.bytes);
+    }
+    _ = node.prewarmer.start(.{ .addresses = hint_addrs.items }) catch |err| {
+        @import("../log.zig").debug(.startup, "era1_prewarm_failed error={s}", .{@errorName(err)});
+    };
+    defer node.prewarmer.cancelAndDrain();
+
     var adapter = @import("../host_adapter.zig").HostAdapter{ .state = sm };
     const prune_empty = evm_fork.isAtLeast(.SPURIOUS_DRAGON);
     var hook_ctx = HookCtx{ .node = node, .parent_hash = header.parent_hash, .prune_empty = prune_empty };
@@ -235,6 +290,19 @@ fn executeAndCommitEra1Block(
     if (!std.mem.eql(u8, &built.receipts_root, &header.receipts_root)) return error.InvalidReceiptsRoot;
     if (built.total_gas_used != header.gas_used) return error.InvalidGasUsed;
 
+    const tx_hashes = try allocator.alloc([32]u8, body.txs.items.len);
+    defer allocator.free(tx_hashes);
+    for (body.txs.items, tx_hashes, 0..) |t, *h, idx| {
+        h.* = if (t.tx_hash) |th|
+            th
+        else if (t.raw) |raw|
+            computeKeccak(raw)
+        else if (idx < built.receipts.len)
+            built.receipts[idx].transaction_hash
+        else
+            return error.InvalidTransaction;
+    }
+
     _ = try node.commitBlock(sm, .{
         .block_number = header.number,
         .block_hash = block_hash,
@@ -249,6 +317,7 @@ fn executeAndCommitEra1Block(
         .receipts_bytes = receipts_rlp,
         .total_difficulty = total_difficulty,
         .logs_bloom = header.logs_bloom,
+        .tx_hashes = tx_hashes,
     }, options.durable_per_block);
 }
 
@@ -256,6 +325,8 @@ const DecodedPreMergeBody = struct {
     txs: std.ArrayList(tx_processor.ExecutionTx) = .{},
     raw_txs: std.ArrayList([]u8) = .{},
     ommers: std.ArrayList(primitives.BlockBody.UncleHeader) = .{},
+    ommer_hashes: std.ArrayList([32]u8) = .{},
+    ommer_list_raw: []const u8 = "\xc0",
 
     fn deinit(self: *DecodedPreMergeBody, allocator: std.mem.Allocator) void {
         for (self.txs.items) |t| {
@@ -267,6 +338,7 @@ const DecodedPreMergeBody = struct {
         self.txs.deinit(allocator);
         self.raw_txs.deinit(allocator);
         self.ommers.deinit(allocator);
+        self.ommer_hashes.deinit(allocator);
     }
 };
 
@@ -282,6 +354,7 @@ fn decodePreMergeBody(
     const tx_list_item = try body_it.need();
     const ommer_list_item = try body_it.need();
     if (!tx_list_item.is_list or !ommer_list_item.is_list) return error.InvalidBlockBody;
+    out.ommer_list_raw = ommer_list_item.raw(body_rlp);
 
     var tx_it = try eth68_rlp.ListIter.init(body_rlp, tx_list_item);
     while (try tx_it.next()) |item| {
@@ -306,7 +379,9 @@ fn decodePreMergeBody(
     var ommer_it = try eth68_rlp.ListIter.init(body_rlp, ommer_list_item);
     while (try ommer_it.next()) |o_item| {
         if (!o_item.is_list) return error.InvalidBlockBody;
-        var hdr = try primitives.BlockHeader.rlpDecode(allocator, o_item.raw(body_rlp));
+        const ommer_raw = o_item.raw(body_rlp);
+        var hdr = try primitives.BlockHeader.rlpDecode(allocator, ommer_raw);
+        try out.ommer_hashes.append(allocator, computeKeccak(ommer_raw));
         try out.ommers.append(allocator, .{
             .parent_hash = hdr.parent_hash,
             .ommers_hash = hdr.ommers_hash,
@@ -396,11 +471,66 @@ test "importEra1Bytes executes Snappy-framed Frontier blocks with miner rewards 
     defer sm.deinit();
     node.attachStateManager(&sm, h1_hash);
     try std.testing.expectEqual(@as(u256, 5 * 1_000_000_000_000_000_000), try sm.getBalance(miner));
+
+    // Multi-epoch continuity: import a second Era1 archive starting at block 2.
+    var expected_sm2 = try state_manager.StateManager.init(allocator, null);
+    defer expected_sm2.deinit();
+    try expected_sm2.setBalance(miner, 10 * 1_000_000_000_000_000_000);
+    const expected_root2 = try block_builder.computeStateRoot(allocator, &expected_sm2);
+
+    var h2 = primitives.BlockHeader.BlockHeader{};
+    h2.parent_hash = h1_hash;
+    h2.ommers_hash = primitives.BlockHeader.EMPTY_OMMERS_HASH;
+    h2.beneficiary = miner;
+    h2.state_root = expected_root2;
+    h2.transactions_root = primitives.BlockHeader.EMPTY_TRANSACTIONS_ROOT;
+    h2.receipts_root = primitives.BlockHeader.EMPTY_RECEIPTS_ROOT;
+    h2.number = 2;
+    h2.timestamp = h1.timestamp + 15;
+    h2.gas_limit = h1.gas_limit;
+    h2.difficulty = @import("../difficulty.zig").calcDifficulty(.frontier, h1.timestamp, h2.timestamp, h1.difficulty, 2, false);
+    const h2_rlp = try primitives.BlockHeader.rlpEncode(&h2, allocator);
+    defer allocator.free(h2_rlp);
+    const h2_hash = computeKeccak(h2_rlp);
+
+    const era1_epoch2 = try buildTestEra1StartingAt(allocator, 2, &.{
+        .{ .hdr = h2_rlp, .body = empty_body, .rcpt = empty_receipts, .td = h0.difficulty + h1.difficulty + h2.difficulty },
+    });
+    defer allocator.free(era1_epoch2);
+
+    const report2 = try importEra1Bytes(allocator, &node, era1_epoch2, .{});
+    try std.testing.expectEqual(@as(u64, 1), report2.blocks_imported);
+    try std.testing.expectEqual(@as(u64, 2), report2.last_block);
+    try std.testing.expectEqualSlices(u8, &h2_hash, &report2.last_hash);
+
+    var sm2 = try state_manager.StateManager.init(allocator, null);
+    defer sm2.deinit();
+    node.attachStateManager(&sm2, h2_hash);
+    try std.testing.expectEqual(@as(u256, 10 * 1_000_000_000_000_000_000), try sm2.getBalance(miner));
+
+    // Corrupt ommers_hash must be rejected during Era1 import.
+    var h3_bad = h2;
+    h3_bad.parent_hash = h2_hash;
+    h3_bad.number = 3;
+    h3_bad.timestamp = h2.timestamp + 15;
+    h3_bad.ommers_hash = [_]u8{0xde} ** 32;
+    h3_bad.difficulty = @import("../difficulty.zig").calcDifficulty(.frontier, h2.timestamp, h3_bad.timestamp, h2.difficulty, 3, false);
+    const h3_bad_rlp = try primitives.BlockHeader.rlpEncode(&h3_bad, allocator);
+    defer allocator.free(h3_bad_rlp);
+    const era1_bad_ommer = try buildTestEra1StartingAt(allocator, 3, &.{
+        .{ .hdr = h3_bad_rlp, .body = empty_body, .rcpt = empty_receipts, .td = h0.difficulty + h1.difficulty + h2.difficulty + h3_bad.difficulty },
+    });
+    defer allocator.free(era1_bad_ommer);
+    try std.testing.expectError(error.InvalidOmmersHash, importEra1Bytes(allocator, &node, era1_bad_ommer, .{}));
 }
 
 const TestBlockTuple = struct { hdr: []const u8, body: []const u8, rcpt: []const u8, td: u256 };
 
 fn buildTestEra1(allocator: std.mem.Allocator, blocks: []const TestBlockTuple) ![]u8 {
+    return buildTestEra1StartingAt(allocator, 0, blocks);
+}
+
+fn buildTestEra1StartingAt(allocator: std.mem.Allocator, start_block: u64, blocks: []const TestBlockTuple) ![]u8 {
     var buf = std.ArrayList(u8){};
     errdefer buf.deinit(allocator);
     try era_mod.e2store.appendEntry(allocator, &buf, era_mod.EntryType.version, &.{});
@@ -426,7 +556,7 @@ fn buildTestEra1(allocator: std.mem.Allocator, blocks: []const TestBlockTuple) !
     const idx_off = buf.items.len;
     const idx_payload = try allocator.alloc(u8, 8 + blocks.len * 8 + 8);
     defer allocator.free(idx_payload);
-    std.mem.writeInt(u64, idx_payload[0..8], 0, .little);
+    std.mem.writeInt(u64, idx_payload[0..8], start_block, .little);
     for (offs, 0..) |o, i| {
         const rel = @as(i64, @intCast(o)) - @as(i64, @intCast(idx_off));
         std.mem.writeInt(i64, idx_payload[8 + i * 8 ..][0..8], rel, .little);

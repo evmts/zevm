@@ -76,7 +76,7 @@ pub const UpstreamDeadline = struct {
         done.timedWait(budget_ns -| timer.read()) catch {
             if (!done.isSet()) {
                 interrupted.store(true, .release);
-                std.posix.shutdown(socket, .both) catch {};
+                std.posix.shutdown(socket, .both) catch return;
             }
         };
     }

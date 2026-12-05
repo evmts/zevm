@@ -444,12 +444,10 @@ pub const IncrementalSecureTrie = struct {
     }
 
     fn putAt(self: *IncrementalSecureTrie, ref: NodeRef, key_hash: *const Hash32, depth: usize, value: []const u8) !NodeRef {
-        if (ref.isNone()) {
-            return try self.allocLeaf(PackedNibbles.fromHashSlice(key_hash, depth, 64 - depth), value);
-        }
-
         switch (ref.tag) {
-            .empty => unreachable,
+            .empty => {
+                return try self.allocLeaf(PackedNibbles.fromHashSlice(key_hash, depth, 64 - depth), value);
+            },
             .leaf => {
                 const existing = self.leaves.items[ref.index].path;
                 const rem_len = 64 - depth;
@@ -546,10 +544,8 @@ pub const IncrementalSecureTrie = struct {
     }
 
     fn removeAt(self: *IncrementalSecureTrie, ref: NodeRef, key_hash: *const Hash32, depth: usize) !NodeRef {
-        if (ref.isNone()) return NodeRef.none;
-
         switch (ref.tag) {
-            .empty => unreachable,
+            .empty => return NodeRef.none,
             .leaf => {
                 const leaf = &self.leaves.items[ref.index];
                 if (leaf.path.len != 64 - depth or !leaf.path.eqlHashSlice(key_hash, depth)) return ref;
@@ -562,17 +558,16 @@ pub const IncrementalSecureTrie = struct {
                 if (!existing.eqlHashSlice(key_hash, depth)) return ref;
 
                 const new_child = try self.removeAt(ext_child, key_hash, depth + existing.len);
-                if (new_child.isNone()) {
-                    self.freeExt(ref);
-                    return NodeRef.none;
-                }
                 const ext = &self.exts.items[ref.index];
                 ext.child = new_child;
                 ext.dirty = true;
 
                 // Collapse extension + (leaf | extension) with zero allocations.
                 switch (new_child.tag) {
-                    .empty => unreachable,
+                    .empty => {
+                        self.freeExt(ref);
+                        return NodeRef.none;
+                    },
                     .leaf => {
                         const child_leaf = &self.leaves.items[new_child.index];
                         child_leaf.path.prependPacked(&ext.path);
@@ -617,7 +612,10 @@ pub const IncrementalSecureTrie = struct {
 
                 const only_child = br.children[only_nib];
                 switch (only_child.tag) {
-                    .empty => unreachable,
+                    .empty => {
+                        self.freeBranch(ref);
+                        return NodeRef.none;
+                    },
                     .leaf => {
                         const child_leaf = &self.leaves.items[only_child.index];
                         child_leaf.path.prependNibble(only_nib);

@@ -4,6 +4,7 @@ pub const codec = @import("codec.zig");
 pub const read_cache = @import("read_cache.zig");
 pub const layer = @import("layer.zig");
 pub const layer_tree = @import("layer_tree.zig");
+pub const history = @import("history.zig");
 pub const flat_db = @import("flat_db.zig");
 
 pub const AccountRecord = codec.AccountRecord;
@@ -19,5 +20,6 @@ test {
     _ = @import("read_cache.zig");
     _ = @import("layer.zig");
     _ = @import("layer_tree.zig");
+    _ = @import("history.zig");
     _ = @import("flat_db.zig");
 }

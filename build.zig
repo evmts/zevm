@@ -299,7 +299,16 @@ pub fn build(b: *std.Build) void {
     run_mod_tests.step.dependOn(launch_policy_preflight_step);
 
     const precompiles_tests = b.addTest(.{
-        .root_module = modules.precompiles_mod,
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/native_precompiles.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "primitives", .module = modules.primitives_mod },
+                .{ .name = "crypto", .module = modules.crypto_mod },
+                .{ .name = "voltaire_precompiles", .module = voltaire.module("precompiles") },
+            },
+        }),
         .filters = test_filters,
     });
     linkRustSupport(precompiles_tests, target, rust_crypto);
@@ -1294,6 +1303,35 @@ fn voltaireDependencyWithOptions(
                 }
             }
         }
+    }
+    if (target.result.cpu.arch != .wasm32) {
+        // Voltaire attaches `libcrypto_wrappers.a` via `addObjectFile` on its
+        // exported `crypto` module. Every native ZEVM executable, test, and
+        // shared library already links ZEVM's Cargo-built `rust_crypto.archive`
+        // via `linkRustSupport`. Stripping the duplicate `.a` from `crypto_mod`
+        // prevents Zig + LLVM on ELF from packing a nested `.a` archive inside
+        // `libzevm.a`, which LLD rejects with a warning during `c-smoke`.
+        const crypto_mod = dependency.module("crypto");
+        var keep: usize = 0;
+        for (crypto_mod.link_objects.items) |obj| {
+            const is_rust_archive = switch (obj) {
+                .static_path => |lp| switch (lp) {
+                    .generated => |g| std.mem.endsWith(u8, g.sub_path, "libcrypto_wrappers.a") or
+                        std.mem.endsWith(u8, g.sub_path, "crypto_wrappers.lib"),
+                    .src_path => |sp| std.mem.endsWith(u8, sp.sub_path, "libcrypto_wrappers.a") or
+                        std.mem.endsWith(u8, sp.sub_path, "crypto_wrappers.lib"),
+                    .cwd_relative => |p| std.mem.endsWith(u8, p, "libcrypto_wrappers.a") or
+                        std.mem.endsWith(u8, p, "crypto_wrappers.lib"),
+                    else => false,
+                },
+                else => false,
+            };
+            if (!is_rust_archive) {
+                crypto_mod.link_objects.items[keep] = obj;
+                keep += 1;
+            }
+        }
+        crypto_mod.link_objects.items.len = keep;
     }
     return dependency;
 }

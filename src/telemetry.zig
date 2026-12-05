@@ -360,7 +360,7 @@ pub fn recordBlock(profile: BlockStageProfile) void {
                 profile.evm_instances_reused + profile.evm_instances_created,
             },
         ) catch return;
-        std.fs.File.stderr().writeAll(line) catch {};
+        std.fs.File.stderr().writeAll(line) catch return;
     }
 }
 
@@ -588,7 +588,7 @@ pub fn flushTraceFileIfConfigured(allocator: std.mem.Allocator) void {
     defer allocator.free(json);
     const file = std.fs.cwd().createFile(path_copy[0..path_len], .{}) catch return;
     defer file.close();
-    file.writeAll(json) catch {};
+    file.writeAll(json) catch return;
 }
 
 test "telemetry: block profile, RPC histogram, and Chrome trace JSON roundtrip" {

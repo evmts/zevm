@@ -85,7 +85,7 @@ pub fn execute(
     hardfork: primitives.Hardfork,
 ) voltaire_precompiles.PrecompileError!voltaire_precompiles.PrecompileResult {
     if (!isPrecompile(address, hardfork)) {
-        return error.NotImplemented;
+        return voltaire_precompiles.PrecompileError.NotImplemented;
     }
 
     return switch (address.toU256()) {
@@ -107,7 +107,7 @@ pub fn execute(
         0x10 => bls12_map_fp_to_g1.execute(allocator, input, gas_limit),
         0x11 => bls12_map_fp2_to_g2.execute(allocator, input, gas_limit),
         0x0100 => p256verify.execute(allocator, input, gas_limit),
-        else => error.NotImplemented,
+        else => voltaire_precompiles.PrecompileError.NotImplemented,
     };
 }
 

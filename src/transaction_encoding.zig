@@ -910,16 +910,14 @@ pub fn legacyChainId(tx: primitives.Transaction.LegacyTransaction) ?u64 {
     return null;
 }
 
-const Keccak256 = std.crypto.hash.sha3.Keccak256;
-
-fn hashRlpHeader(hasher: *Keccak256, base: u8, payload_len: usize) void {
+fn hashRlpHeader(hasher: *std.crypto.hash.sha3.Keccak256, base: u8, payload_len: usize) void {
     var buf: [1 + @sizeOf(usize)]u8 = undefined;
     var offset: usize = 0;
     writeRlpHeader(&buf, &offset, base, payload_len);
     hasher.update(buf[0..offset]);
 }
 
-fn hashRlpBytes(hasher: *Keccak256, bytes: []const u8) void {
+fn hashRlpBytes(hasher: *std.crypto.hash.sha3.Keccak256, bytes: []const u8) void {
     if (bytes.len == 1 and bytes[0] < 0x80) {
         hasher.update(bytes);
         return;
@@ -928,7 +926,7 @@ fn hashRlpBytes(hasher: *Keccak256, bytes: []const u8) void {
     hasher.update(bytes);
 }
 
-fn hashRlpUint(comptime T: type, hasher: *Keccak256, value: T) void {
+fn hashRlpUint(comptime T: type, hasher: *std.crypto.hash.sha3.Keccak256, value: T) void {
     var buf: [1 + @sizeOf(T)]u8 = undefined;
     var offset: usize = 0;
     writeRlpUint(T, &buf, &offset, value);
@@ -945,7 +943,11 @@ fn rlpAccessListPayloadLen(access_list: []const primitives.Transaction.AccessLis
     return payload_len;
 }
 
-fn hashRlpAccessList(hasher: *Keccak256, access_list: []const primitives.Transaction.AccessListItem, payload_len: usize) void {
+fn hashRlpAccessList(
+    hasher: *std.crypto.hash.sha3.Keccak256,
+    access_list: []const primitives.Transaction.AccessListItem,
+    payload_len: usize,
+) void {
     hashRlpHeader(hasher, 0xc0, payload_len);
     for (access_list) |entry| {
         const keys_payload_len = entry.storage_keys.len * 33;
@@ -978,7 +980,11 @@ fn rlpAuthorizationListPayloadLen(auth_list: []const primitives.Authorization.Au
     return payload_len;
 }
 
-fn hashRlpAuthorizationList(hasher: *Keccak256, auth_list: []const primitives.Authorization.Authorization, payload_len: usize) void {
+fn hashRlpAuthorizationList(
+    hasher: *std.crypto.hash.sha3.Keccak256,
+    auth_list: []const primitives.Authorization.Authorization,
+    payload_len: usize,
+) void {
     hashRlpHeader(hasher, 0xc0, payload_len);
     for (auth_list) |auth| {
         const tuple_payload_len = rlpAuthorizationTuplePayloadLen(auth);
@@ -1008,7 +1014,7 @@ fn legacySigningHashForChainId(
         payload_len += rlpUintLen(u64, id) + 2;
     }
 
-    var hasher = Keccak256.init(.{});
+    var hasher = std.crypto.hash.sha3.Keccak256.init(.{});
     hashRlpHeader(&hasher, 0xc0, payload_len);
     hashRlpUint(u64, &hasher, tx.nonce);
     hashRlpUint(u256, &hasher, tx.gas_price);

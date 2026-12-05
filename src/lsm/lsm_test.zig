@@ -624,21 +624,32 @@ const Reader = struct {
     }
 
     fn loop(self: *Reader) !void {
+        var gpa = std.heap.GeneralPurposeAllocator(.{
+            .thread_safe = false,
+            .safety = true,
+            .stack_trace_frames = 0,
+        }){};
+        defer {
+            if (gpa.deinit() != .ok and self.failure == null) {
+                self.failure = error.MemoryLeak;
+            }
+        }
+        const alloc = gpa.allocator();
         var prng = std.Random.DefaultPrng.init(self.seed);
         var out = std.ArrayList(u8){};
-        defer out.deinit(testing.allocator);
+        defer out.deinit(alloc);
         while (!self.done.load(.acquire) or self.reads < 2000) : (self.reads += 1) {
             var key: [4]u8 = undefined;
             std.mem.writeInt(u32, &key, prng.random().uintLessThan(u32, 2000), .big);
-            if (!try self.store.get(.accounts, &key, &out, testing.allocator)) return error.KeyLost;
+            if (!try self.store.get(.accounts, &key, &out, alloc)) return error.KeyLost;
             if (!std.mem.eql(u8, out.items[0..4], &key)) return error.WrongValue;
-            if (self.reads % 64 == 0) try self.checkSnapshot();
+            if (self.reads % 64 == 0) try self.checkSnapshot(alloc);
         }
     }
 
     /// Every writer batch stores one generation under both ends of a column.
-    fn checkSnapshot(self: *Reader) !void {
-        const it = try self.store.iterate(testing.allocator, .meta, "");
+    fn checkSnapshot(self: *Reader, alloc: std.mem.Allocator) !void {
+        const it = try self.store.iterate(alloc, .meta, "");
         defer it.deinit();
         var first: [8]u8 = undefined;
         @memcpy(&first, (try it.next() orelse return error.KeyLost).value);
@@ -648,44 +659,60 @@ const Reader = struct {
 };
 
 test "four readers see complete batches while a writer flushes and compacts" {
-    var h: Harness = undefined;
-    try h.init(small);
-    defer h.deinit();
-    const store = h.store.backend();
-    const Writer = struct {
-        fn write(target: kv.KvBackend, i: usize) !void {
-            var key: [4]u8 = undefined;
-            std.mem.writeInt(u32, &key, @intCast(i % 2000), .big);
-            var value: [64]u8 = @splat(0);
-            value[0..4].* = key;
-            var generation: [8]u8 = undefined;
-            std.mem.writeInt(u64, &generation, i, .big);
-            try target.write(&.{
-                .{ .column = .meta, .key = "a", .value = &generation },
-                .{ .column = .accounts, .key = &key, .value = &value },
-                .{ .column = .meta, .key = "z", .value = &generation },
-            }, false);
-        }
-    };
-    for (0..2000) |i| try Writer.write(store, i);
+    // Use a leak-checked GPA without per-allocation DWARF stack unwinding so
+    // five concurrent threads do not serialize on Debug ELF symbolization.
+    var store_gpa = std.heap.GeneralPurposeAllocator(.{
+        .thread_safe = true,
+        .safety = true,
+        .stack_trace_frames = 0,
+    }){};
+    const store_alloc = store_gpa.allocator();
 
-    var done = std.atomic.Value(bool).init(false);
-    var readers: [4]Reader = undefined;
-    var threads: [4]std.Thread = undefined;
-    for (&readers, &threads, 1..) |*reader, *thread, seed| {
-        reader.* = .{ .store = store, .done = &done, .seed = seed };
-        thread.* = try std.Thread.spawn(.{}, Reader.run, .{reader});
+    {
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const path = try tmp.dir.realpathAlloc(store_alloc, ".");
+        defer store_alloc.free(path);
+        var store_impl: native_flat_kv.NativeFlatKv = undefined;
+        try store_impl.init(store_alloc, path, small);
+        defer store_impl.deinit();
+        const store = store_impl.backend();
+        const Writer = struct {
+            fn write(target: kv.KvBackend, i: usize) !void {
+                var key: [4]u8 = undefined;
+                std.mem.writeInt(u32, &key, @intCast(i % 2000), .big);
+                var value: [64]u8 = @splat(0);
+                value[0..4].* = key;
+                var generation: [8]u8 = undefined;
+                std.mem.writeInt(u64, &generation, i, .big);
+                try target.write(&.{
+                    .{ .column = .meta, .key = "a", .value = &generation },
+                    .{ .column = .accounts, .key = &key, .value = &value },
+                    .{ .column = .meta, .key = "z", .value = &generation },
+                }, false);
+            }
+        };
+        for (0..2000) |i| try Writer.write(store, i);
+
+        var done = std.atomic.Value(bool).init(false);
+        var readers: [4]Reader = undefined;
+        var threads: [4]std.Thread = undefined;
+        for (&readers, &threads, 1..) |*reader, *thread, seed| {
+            reader.* = .{ .store = store, .done = &done, .seed = seed };
+            thread.* = try std.Thread.spawn(.{}, Reader.run, .{reader});
+        }
+        const outcome: anyerror!void = for (0..2500) |i| {
+            Writer.write(store, i * 7) catch |err| break err;
+            if (i % 500 == 0) store.setCacheBudget(.accounts, (i % 3) * 32 * 1024);
+        } else {};
+        done.store(true, .release);
+        for (threads) |thread| thread.join();
+        try outcome;
+        for (readers) |reader| {
+            if (reader.failure) |err| return err;
+            try testing.expect(reader.reads >= 2000);
+        }
+        try testing.expect(store_impl.stats.compactions > 10);
     }
-    const outcome: anyerror!void = for (0..2500) |i| {
-        Writer.write(store, i * 7) catch |err| break err;
-        if (i % 500 == 0) store.setCacheBudget(.accounts, (i % 3) * 32 * 1024);
-    } else {};
-    done.store(true, .release);
-    for (threads) |thread| thread.join();
-    try outcome;
-    for (readers) |reader| {
-        if (reader.failure) |err| return err;
-        try testing.expect(reader.reads >= 2000);
-    }
-    try testing.expect(h.store.stats.compactions > 10);
+    try testing.expect(store_gpa.deinit() == .ok);
 }

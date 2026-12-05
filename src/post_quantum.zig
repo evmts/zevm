@@ -8,15 +8,13 @@
 
 const std = @import("std");
 const primitives = @import("primitives");
-const Address = primitives.Address;
-const Hardfork = primitives.Hardfork;
 const lean_sphincs = @import("lean_sphincs.zig");
 
-pub const MLDSA44_ADDRESS: Address = Address.fromU256(0x0200);
-pub const MLDSA65_ADDRESS: Address = Address.fromU256(0x0201);
-pub const MLDSA87_ADDRESS: Address = Address.fromU256(0x0202);
-pub const NTT_ADDRESS: Address = Address.fromU256(0x0203);
-pub const LEAN_SPHINCS_ADDRESS: Address = Address.fromU256(0x0204);
+pub const MLDSA44_ADDRESS: primitives.Address = primitives.Address.fromU256(0x0200);
+pub const MLDSA65_ADDRESS: primitives.Address = primitives.Address.fromU256(0x0201);
+pub const MLDSA87_ADDRESS: primitives.Address = primitives.Address.fromU256(0x0202);
+pub const NTT_ADDRESS: primitives.Address = primitives.Address.fromU256(0x0203);
+pub const LEAN_SPHINCS_ADDRESS: primitives.Address = primitives.Address.fromU256(0x0204);
 
 pub const NTT_BASE_GAS: u64 = 600;
 pub const NTT_PER_COEFF_GAS: u64 = 1;
@@ -32,7 +30,7 @@ pub const PostQuantumConfig = struct {
 };
 
 pub const ResolvedFork = struct {
-    hardfork: Hardfork,
+    hardfork: primitives.Hardfork,
     post_quantum: PostQuantumConfig,
 };
 
@@ -47,14 +45,14 @@ pub fn resolveForkName(name: []const u8) ?ResolvedFork {
             },
         };
     }
-    const fork = Hardfork.fromString(name) orelse return null;
+    const fork = primitives.Hardfork.fromString(name) orelse return null;
     return .{
         .hardfork = fork,
         .post_quantum = .{},
     };
 }
 
-pub fn isOptInPqPrecompile(address: Address) bool {
+pub fn isOptInPqPrecompile(address: primitives.Address) bool {
     return address.equals(NTT_ADDRESS) or address.equals(LEAN_SPHINCS_ADDRESS);
 }
 
@@ -214,7 +212,7 @@ pub fn executeLeanSphincs(allocator: std.mem.Allocator, input: []const u8, gas_l
 
 pub fn executeOptInPqPrecompile(
     allocator: std.mem.Allocator,
-    address: Address,
+    address: primitives.Address,
     input: []const u8,
     gas_limit: u64,
 ) !PqPrecompileResult {
@@ -225,7 +223,7 @@ pub fn executeOptInPqPrecompile(
 
 test "resolveForkName maps bogota/hegota to EIP-8141 post-quantum config" {
     const bogota = resolveForkName("bogota").?;
-    try std.testing.expectEqual(Hardfork.AMSTERDAM, bogota.hardfork);
+    try std.testing.expectEqual(primitives.Hardfork.AMSTERDAM, bogota.hardfork);
     try std.testing.expect(bogota.post_quantum.enable_eip8141);
     try std.testing.expect(!bogota.post_quantum.enable_pq_precompiles);
 
@@ -233,7 +231,7 @@ test "resolveForkName maps bogota/hegota to EIP-8141 post-quantum config" {
     try std.testing.expect(hegota.post_quantum.enable_eip8141);
 
     const osaka = resolveForkName("osaka").?;
-    try std.testing.expectEqual(Hardfork.OSAKA, osaka.hardfork);
+    try std.testing.expectEqual(primitives.Hardfork.OSAKA, osaka.hardfork);
     try std.testing.expect(!osaka.post_quantum.enable_eip8141);
 }
 

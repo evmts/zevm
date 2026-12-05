@@ -287,22 +287,46 @@ pub const NativeFlatKv = struct {
         return from(ptr).exclusively("delete_range", deleteRange, .{ column, start, end });
     }
 
-    /// Deletes [`start`, `end`) as one durable batch; memory grows with its keys.
+    /// Deletes [`start`, `end`) in bounded durable batches so huge prefix wipes
+    /// never exceed `wal.max_payload_len` or OOM on unbounded arenas.
     fn deleteRange(self: *Self, column: kv.Column, start: []const u8, end: []const u8) !void {
         if (block.order(start, end) != .lt) return;
-        var arena = std.heap.ArenaAllocator.init(self.allocator);
-        defer arena.deinit();
-        var ops = std.ArrayList(kv.Op){};
-        {
-            const pinned = try Snapshot.create(self, self.allocator, column, start);
-            defer pinned.destroy();
-            while (try pinned.next()) |entry| {
-                if (block.order(entry.key, end) != .lt) break;
-                const key = try arena.allocator().dupe(u8, entry.key);
-                try ops.append(arena.allocator(), .{ .column = column, .key = key, .value = null });
+        const max_chunk_ops: usize = 8192;
+        const max_chunk_bytes: usize = 32 * 1024 * 1024;
+        var cursor = try self.allocator.dupe(u8, start);
+        defer self.allocator.free(cursor);
+
+        while (true) {
+            var arena = std.heap.ArenaAllocator.init(self.allocator);
+            defer arena.deinit();
+            var ops = std.ArrayList(kv.Op){};
+            var batch_bytes: usize = 0;
+            var hit_limit = false;
+            var last_key: ?[]const u8 = null;
+            {
+                const pinned = try Snapshot.create(self, self.allocator, column, cursor);
+                defer pinned.destroy();
+                while (try pinned.next()) |entry| {
+                    if (block.order(entry.key, end) != .lt) break;
+                    if (ops.items.len > 0 and
+                        (ops.items.len >= max_chunk_ops or batch_bytes + entry.key.len + 16 > max_chunk_bytes))
+                    {
+                        hit_limit = true;
+                        break;
+                    }
+                    const key = try arena.allocator().dupe(u8, entry.key);
+                    try ops.append(arena.allocator(), .{ .column = column, .key = key, .value = null });
+                    batch_bytes += key.len + 16;
+                    last_key = key;
+                }
             }
+            if (ops.items.len == 0) return;
+            try self.commit(ops.items, true);
+            if (!hit_limit) return;
+            const next_cursor = try self.allocator.dupe(u8, last_key.?);
+            self.allocator.free(cursor);
+            cursor = next_cursor;
         }
-        if (ops.items.len > 0) try self.commit(ops.items, true);
     }
 
     /// Writes all memtables to tables, compacts and empties the log.

@@ -12,6 +12,7 @@ const codec = @import("codec.zig");
 const read_cache = @import("read_cache.zig");
 const layer_mod = @import("layer.zig");
 const layer_tree = @import("layer_tree.zig");
+const history = @import("history.zig");
 
 pub const Options = struct {
     cache_bytes: usize = 64 * 1024 * 1024,
@@ -192,146 +193,50 @@ pub const FlatDb = struct {
     }
 
     /// Atomically flushes every layer on the chain `persisted -> target_hash`
-    /// into `KvBackend`, recording hashed reverse pre-images and advancing
-    /// `meta.persisted` in a single atomic batch.
+    /// into `KvBackend`, recording hashed reverse pre-images, tombstoning wiped
+    /// contract prefixes, pruning expired history, and advancing `meta.persisted`
+    /// in a single atomic batch.
     pub fn flushTo(self: *FlatDb, target_hash: [32]u8, durable: bool) !void {
         if (std.mem.eql(u8, &target_hash, &self.layers.persisted.hash)) return;
         const chain = try self.layers.collectChain(self.allocator, target_hash);
         defer self.allocator.free(chain);
 
-        var arena_state = std.heap.ArenaAllocator.init(self.allocator);
-        defer arena_state.deinit();
-        const arena = arena_state.allocator();
-
-        var ops = std.ArrayListUnmanaged(kv_mod.Op).empty;
-        var wiped = std.AutoHashMapUnmanaged([32]u8, void).empty;
-        const record_history = self.options.history_retention == null or self.options.history_retention.? > 0;
-
-        for (chain) |blk| {
-            try self.stageLayerOps(arena, blk, record_history, &ops, &wiped);
-        }
-
-        const last = chain[chain.len - 1];
-        const marker = codec.PersistedMarker{
-            .number = last.block_number,
-            .hash = last.block_hash,
-            .state_root = last.state_root,
-        };
-        const marker_bytes = try arena.dupe(u8, &codec.encodePersistedMarker(marker));
-        try ops.append(arena, .{ .column = .meta, .key = keys.meta_persisted, .value = marker_bytes });
-
-        // Delete wiped contract storage prefixes before writing post-wipe ops.
-        var wipe_it = wiped.keyIterator();
-        while (wipe_it.next()) |ah_ptr| {
-            try self.deleteStoragePrefix(ah_ptr.*);
-        }
-        try self.kv.write(ops.items, durable);
+        try history.flushChainAtomic(self, chain, durable);
 
         // Invalidate touched entries in ReadCache before advancing layers.
         for (chain) |blk| self.invalidateCacheForLayer(blk);
         try self.layers.advancePersisted(target_hash);
     }
 
-    fn stageLayerOps(
-        self: *FlatDb,
-        arena: std.mem.Allocator,
-        blk: *const layer_mod.BlockLayer,
-        record_history: bool,
-        ops: *std.ArrayListUnmanaged(kv_mod.Op),
-        wiped: *std.AutoHashMapUnmanaged([32]u8, void),
-    ) !void {
-        var wipe_it = blk.wiped_storage.keyIterator();
-        while (wipe_it.next()) |ah| try wiped.put(arena, ah.*, {});
-
-        var code_it = blk.codes.iterator();
-        while (code_it.next()) |entry| {
-            const k = try arena.dupe(u8, &entry.key_ptr.*);
-            try ops.append(arena, .{ .column = .code, .key = k, .value = entry.value_ptr.* });
-        }
-
-        var acct_it = blk.accounts.iterator();
-        while (acct_it.next()) |entry| {
-            const ah = entry.key_ptr.*;
-            if (record_history) try self.appendAccountHistory(arena, blk.block_number, ah, ops);
-            const k = try arena.dupe(u8, &ah);
-            if (entry.value_ptr.*) |rec| {
-                var rlp_buf: [codec.max_account_rlp_len]u8 = undefined;
-                const val = try arena.dupe(u8, codec.encodeSlimAccount(&rlp_buf, rec));
-                try ops.append(arena, .{ .column = .accounts, .key = k, .value = val });
-            } else {
-                try ops.append(arena, .{ .column = .accounts, .key = k, .value = null });
-            }
-        }
-
-        var slot_it = blk.storage.iterator();
-        while (slot_it.next()) |entry| {
-            const sk = entry.key_ptr.*;
-            if (record_history) try self.appendStorageHistory(arena, blk.block_number, sk, ops);
-            const k = try arena.dupe(u8, &sk);
-            if (entry.value_ptr.* != 0) {
-                var sbuf: [32]u8 = undefined;
-                const val = try arena.dupe(u8, codec.encodeSlotValue(&sbuf, entry.value_ptr.*));
-                try ops.append(arena, .{ .column = .storage, .key = k, .value = val });
-            } else {
-                try ops.append(arena, .{ .column = .storage, .key = k, .value = null });
-            }
-        }
-
-        try appendTrieOps(arena, .trie_accounts, &blk.trie_accounts, ops);
-        try appendTrieOps(arena, .trie_storage, &blk.trie_storage, ops);
+    pub fn historyCovers(self: *const FlatDb, block_number: u64) bool {
+        return history.historyCovers(self, block_number);
     }
 
-    fn appendAccountHistory(
+    pub fn getAccountAt(self: *FlatDb, tip_hash: [32]u8, block_number: u64, address: [20]u8) !?codec.AccountRecord {
+        return history.accountAt(self, tip_hash, block_number, keys.accountHash(address));
+    }
+
+    pub fn getAccountByHashAt(
         self: *FlatDb,
-        arena: std.mem.Allocator,
+        tip_hash: [32]u8,
         block_number: u64,
         account_hash: [32]u8,
-        ops: *std.ArrayListUnmanaged(kv_mod.Op),
-    ) !void {
-        const hk = keys.historyAccountChange(block_number, account_hash);
-        const ik = keys.historyAccountIndex(account_hash, block_number);
-        const prev: []const u8 = if (try self.kv.get(.accounts, &account_hash, &self.scratch, self.allocator))
-            try arena.dupe(u8, self.scratch.items)
-        else
-            &.{};
-        try ops.append(arena, .{ .column = .history, .key = try arena.dupe(u8, hk.slice()), .value = prev });
-        try ops.append(arena, .{ .column = .history, .key = try arena.dupe(u8, ik.slice()), .value = &.{} });
+    ) !?codec.AccountRecord {
+        return history.accountAt(self, tip_hash, block_number, account_hash);
     }
 
-    fn appendStorageHistory(
+    pub fn getStorageAt(self: *FlatDb, tip_hash: [32]u8, block_number: u64, address: [20]u8, slot: u256) !u256 {
+        return history.storageAt(self, tip_hash, block_number, keys.accountHash(address), keys.slotHash(slot));
+    }
+
+    pub fn getStorageByHashAt(
         self: *FlatDb,
-        arena: std.mem.Allocator,
+        tip_hash: [32]u8,
         block_number: u64,
-        storage_key: [64]u8,
-        ops: *std.ArrayListUnmanaged(kv_mod.Op),
-    ) !void {
-        const hk = keys.historyStorageChange(block_number, storage_key);
-        const ik = keys.historyStorageIndex(storage_key, block_number);
-        const prev: []const u8 = if (try self.kv.get(.storage, &storage_key, &self.scratch, self.allocator))
-            try arena.dupe(u8, self.scratch.items)
-        else
-            &.{};
-        try ops.append(arena, .{ .column = .history, .key = try arena.dupe(u8, hk.slice()), .value = prev });
-        try ops.append(arena, .{ .column = .history, .key = try arena.dupe(u8, ik.slice()), .value = &.{} });
-    }
-
-    fn appendTrieOps(
-        arena: std.mem.Allocator,
-        column: kv_mod.Column,
-        map: *const std.StringHashMapUnmanaged(?[]u8),
-        ops: *std.ArrayListUnmanaged(kv_mod.Op),
-    ) !void {
-        var it = map.iterator();
-        while (it.next()) |entry| {
-            try ops.append(arena, .{ .column = column, .key = entry.key_ptr.*, .value = entry.value_ptr.* });
-        }
-    }
-
-    fn deleteStoragePrefix(self: *FlatDb, account_hash: [32]u8) !void {
-        if (keys.prefixEnd32(account_hash)) |end| {
-            try self.kv.deleteRange(.storage, &account_hash, &end);
-            try self.kv.deleteRange(.trie_storage, &account_hash, &end);
-        }
+        account_hash: [32]u8,
+        slot_hash: [32]u8,
+    ) !u256 {
+        return history.storageAt(self, tip_hash, block_number, account_hash, slot_hash);
     }
 
     fn invalidateCacheForLayer(self: *FlatDb, blk: *const layer_mod.BlockLayer) void {

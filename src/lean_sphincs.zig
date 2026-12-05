@@ -9,7 +9,6 @@
 //! (`@tevm/voltaire` `LeanSphincs`) for cross-platform wallet and EIP-8141 verification.
 
 const std = @import("std");
-const Keccak256 = std.crypto.hash.sha3.Keccak256;
 
 pub const N: usize = 16; // 128-bit security parameter
 pub const W: usize = 16; // Winternitz parameter (4 bits per digit)
@@ -89,7 +88,7 @@ const Adrs = struct {
 };
 
 fn deriveDomainSeed(pk_seed: *const [N]u8, preset: Preset) [N]u8 {
-    var h = Keccak256.init(.{});
+    var h = std.crypto.hash.sha3.Keccak256.init(.{});
     h.update("LEANSPHINCS-V2-SEED");
     h.update(&[_]u8{@intFromEnum(preset)});
     h.update(pk_seed);
@@ -98,7 +97,7 @@ fn deriveDomainSeed(pk_seed: *const [N]u8, preset: Preset) [N]u8 {
     return out[0..N].*;
 }
 
-fn writeAdrs(h: *Keccak256, pk_seed: *const [N]u8, adrs: Adrs) void {
+fn writeAdrs(h: *std.crypto.hash.sha3.Keccak256, pk_seed: *const [N]u8, adrs: Adrs) void {
     h.update("LEANSPHINCS-V2");
     h.update(pk_seed);
     h.update(&[_]u8{adrs.tag});
@@ -112,7 +111,7 @@ fn writeAdrs(h: *Keccak256, pk_seed: *const [N]u8, adrs: Adrs) void {
 }
 
 fn tweakHash(pk_seed: *const [N]u8, adrs: Adrs, input: []const u8) [N]u8 {
-    var h = Keccak256.init(.{});
+    var h = std.crypto.hash.sha3.Keccak256.init(.{});
     writeAdrs(&h, pk_seed, adrs);
     h.update(input);
     var out: [32]u8 = undefined;
@@ -121,7 +120,7 @@ fn tweakHash(pk_seed: *const [N]u8, adrs: Adrs, input: []const u8) [N]u8 {
 }
 
 fn tweakHash2(pk_seed: *const [N]u8, adrs: Adrs, left: *const [N]u8, right: *const [N]u8) [N]u8 {
-    var h = Keccak256.init(.{});
+    var h = std.crypto.hash.sha3.Keccak256.init(.{});
     writeAdrs(&h, pk_seed, adrs);
     h.update(left);
     h.update(right);
@@ -135,7 +134,7 @@ fn prfKey(sk_seed: *const [N]u8, pk_seed: *const [N]u8, adrs: Adrs) [N]u8 {
 }
 
 fn prfMsg(sk_prf: *const [N]u8, opt_rand: *const [N]u8, msg: []const u8, preset: Preset) [N]u8 {
-    var h = Keccak256.init(.{});
+    var h = std.crypto.hash.sha3.Keccak256.init(.{});
     h.update("LEANSPHINCS-R2");
     h.update(&[_]u8{@intFromEnum(preset)});
     h.update(sk_prf);
@@ -150,7 +149,7 @@ fn hMsgExpand(r: *const [N]u8, pk_seed: *const [N]u8, pk_root: *const [N]u8, msg
     var counter: u32 = 0;
     var offset: usize = 0;
     while (offset < out.len) : (counter += 1) {
-        var h = Keccak256.init(.{});
+        var h = std.crypto.hash.sha3.Keccak256.init(.{});
         h.update("LEANSPHINCS-M2");
         h.update(&[_]u8{@intFromEnum(preset)});
         h.update(r);
@@ -197,7 +196,7 @@ fn wotsDigestToBaseW(msg: *const [N]u8) [WOTS_LEN]u4 {
 }
 
 fn wotsPkGen(sk_seed: *const [N]u8, pk_seed: *const [N]u8, layer: u32, tree: u64, kp: u32) [N]u8 {
-    var h = Keccak256.init(.{});
+    var h = std.crypto.hash.sha3.Keccak256.init(.{});
     writeAdrs(&h, pk_seed, .{ .tag = TAG_WOTS_PK, .layer = layer, .tree = tree, .kp = kp });
     for (0..WOTS_LEN) |i| {
         const sk_i = prfKey(sk_seed, pk_seed, .{
@@ -244,7 +243,7 @@ fn wotsSign(sk_seed: *const [N]u8, pk_seed: *const [N]u8, msg: *const [N]u8, lay
 
 fn wotsPkFromSig(pk_seed: *const [N]u8, msg: *const [N]u8, sig: *const [WOTS_LEN * N]u8, layer: u32, tree: u64, kp: u32) [N]u8 {
     const digits = wotsDigestToBaseW(msg);
-    var h = Keccak256.init(.{});
+    var h = std.crypto.hash.sha3.Keccak256.init(.{});
     writeAdrs(&h, pk_seed, .{ .tag = TAG_WOTS_PK, .layer = layer, .tree = tree, .kp = kp });
     for (0..WOTS_LEN) |i| {
         const sig_i: [N]u8 = sig[i * N ..][0..N].*;
@@ -479,7 +478,7 @@ pub fn sign(
     pos += N;
 
     // 1. FORS signature
-    var fors_hasher = Keccak256.init(.{});
+    var fors_hasher = std.crypto.hash.sha3.Keccak256.init(.{});
     writeAdrs(&fors_hasher, &dom_seed, .{ .tag = TAG_FORS_ROOTS, .tree = tree_addr, .kp = leaf_idx });
     const fors_tree_sig_len: usize = (1 + p.fors_a) * N;
     for (0..p.fors_k) |k| {
@@ -547,7 +546,7 @@ pub fn verify(
     const leaf_idx: u32 = @intCast(extractBits(&digest_buf, fors_bits + tree_bits, p.hp));
 
     // 1. Reconstruct FORS public key
-    var fors_hasher = Keccak256.init(.{});
+    var fors_hasher = std.crypto.hash.sha3.Keccak256.init(.{});
     writeAdrs(&fors_hasher, &dom_seed, .{ .tag = TAG_FORS_ROOTS, .tree = tree_addr, .kp = leaf_idx });
     const fors_tree_sig_len: usize = (1 + p.fors_a) * N;
     for (0..p.fors_k) |k| {
@@ -588,10 +587,10 @@ pub fn verify(
     return std.crypto.timing_safe.eql([N]u8, cur_root, pk_root.*);
 }
 
-/// Derive a 20-byte Ethereum address as `Keccak256(public_key)[12..32]`.
+/// Derive a 20-byte Ethereum address as `std.crypto.hash.sha3.Keccak256(public_key)[12..32]`.
 pub fn deriveAddress(public_key: *const [PUBLIC_KEY_LENGTH]u8) [20]u8 {
     var digest: [32]u8 = undefined;
-    Keccak256.hash(public_key, &digest, .{});
+    std.crypto.hash.sha3.Keccak256.hash(public_key, &digest, .{});
     return digest[12..32].*;
 }
 

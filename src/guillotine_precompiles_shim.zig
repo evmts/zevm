@@ -7,9 +7,6 @@ const primitives = @import("primitives");
 const real_precompiles = @import("precompiles");
 const guillotine_mini = @import("guillotine_mini");
 
-const Address = primitives.Address;
-const Hardfork = primitives.Hardfork;
-
 pub const common = real_precompiles.common;
 pub const PrecompileResult = real_precompiles.PrecompileResult;
 pub const PrecompileError = real_precompiles.PrecompileError;
@@ -78,19 +75,19 @@ pub const OverrideGuard = struct {
     }
 };
 
-pub fn findOverride(address: Address) ?guillotine_mini.PrecompileOverride {
+pub fn findOverride(address: primitives.Address) ?guillotine_mini.PrecompileOverride {
     for (active_overrides) |override| {
         if (override.address.equals(address)) return override;
     }
     return null;
 }
 
-pub fn hasOverride(address: Address) bool {
+pub fn hasOverride(address: primitives.Address) bool {
     return findOverride(address) != null;
 }
 
 /// Highest contiguous precompile address (starting at 0x01) active in `hardfork`.
-pub fn lastContiguousPrecompile(hardfork: Hardfork) u8 {
+pub fn lastContiguousPrecompile(hardfork: primitives.Hardfork) u8 {
     if (hardfork.isAtLeast(.PRAGUE)) return 0x11;
     if (hardfork.isAtLeast(.CANCUN)) return 0x0A;
     if (hardfork.isAtLeast(.ISTANBUL)) return 0x09;
@@ -99,12 +96,12 @@ pub fn lastContiguousPrecompile(hardfork: Hardfork) u8 {
 }
 
 /// True if `address` is a native precompile in `hardfork` (ignoring overrides).
-pub fn isNativePrecompile(address: Address, hardfork: Hardfork) bool {
+pub fn isNativePrecompile(address: primitives.Address, hardfork: primitives.Hardfork) bool {
     return real_precompiles.isPrecompile(address, hardfork);
 }
 
 /// True if `address` is either a runtime override or a native precompile in `hardfork`.
-pub fn isPrecompile(address: Address, hardfork: Hardfork) bool {
+pub fn isPrecompile(address: primitives.Address, hardfork: primitives.Hardfork) bool {
     if (hasOverride(address)) return true;
     return real_precompiles.isPrecompile(address, hardfork);
 }
@@ -112,10 +109,10 @@ pub fn isPrecompile(address: Address, hardfork: Hardfork) bool {
 /// Execute either a runtime override (if installed for `address`) or the native precompile.
 pub fn execute(
     allocator: std.mem.Allocator,
-    address: Address,
+    address: primitives.Address,
     input: []const u8,
     gas_limit: u64,
-    hardfork: Hardfork,
+    hardfork: primitives.Hardfork,
 ) PrecompileError!PrecompileResult {
     if (findOverride(address)) |override| {
         const out = override.execute(override.context, allocator, input, gas_limit) catch |err| {

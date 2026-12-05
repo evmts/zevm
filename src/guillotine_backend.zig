@@ -23,12 +23,7 @@ const evm_backend = @import("evm_backend.zig");
 const host_adapter = @import("host_adapter.zig");
 const log = @import("log.zig");
 
-const Account = guillotine.Account;
-const Hardfork = primitives.Hardfork;
-const Address = primitives.Address;
-
 const ZERO_CODE_HASH = [_]u8{0} ** 32;
-const EMPTY_CODE_HASH = primitives.EMPTY_CODE_HASH;
 
 /// Distinct EVM hardforks recognized by Guillotine's comptime configuration.
 /// Hardforks with identical EVM rules share one specialization to keep compile
@@ -49,7 +44,7 @@ pub const CanonicalFork = enum(u8) {
     PRAGUE,
     OSAKA,
 
-    pub fn fromHardfork(fork: Hardfork) CanonicalFork {
+    pub fn fromHardfork(fork: primitives.Hardfork) CanonicalFork {
         return switch (fork) {
             .FRONTIER => .FRONTIER,
             .HOMESTEAD, .DAO => .HOMESTEAD,
@@ -68,7 +63,7 @@ pub const CanonicalFork = enum(u8) {
         };
     }
 
-    pub fn toHardfork(comptime self: CanonicalFork) Hardfork {
+    pub fn toHardfork(comptime self: CanonicalFork) primitives.Hardfork {
         return switch (self) {
             .FRONTIER => .FRONTIER,
             .HOMESTEAD => .HOMESTEAD,
@@ -90,7 +85,7 @@ pub const CanonicalFork = enum(u8) {
 
 fn isEmptyCodeHash(hash: [32]u8) bool {
     return std.mem.eql(u8, &hash, &ZERO_CODE_HASH) or
-        std.mem.eql(u8, &hash, &EMPTY_CODE_HASH);
+        std.mem.eql(u8, &hash, &primitives.EMPTY_CODE_HASH);
 }
 
 /// Lazy host-backed database implementing Guillotine's `Database` contract.
@@ -154,7 +149,7 @@ pub const HostDatabase = struct {
     };
 
     const UndoEntry = union(enum) {
-        account: struct { address: [20]u8, prev: ?(?Account) },
+        account: struct { address: [20]u8, prev: ?(?guillotine.Account) },
         storage: struct { key: StorageKey, prev: ?u256 },
         transient: struct { key: StorageKey, prev: ?u256 },
         cleared_storage: struct { address: [20]u8, was_cleared: bool },
@@ -171,13 +166,13 @@ pub const HostDatabase = struct {
     allocator: std.mem.Allocator,
     code_arena: std.heap.ArenaAllocator,
     host: ?guillotine_mini.HostInterface = null,
-    hardfork: Hardfork = .OSAKA,
+    hardfork: primitives.Hardfork = .OSAKA,
     top_level_code_override: ?TopLevelCodeOverride = null,
     synthetic_zero_nonce_sender: ?[20]u8 = null,
     oom_occurred: bool = false,
 
-    orig_accounts: std.AutoHashMapUnmanaged([20]u8, ?Account) = .{},
-    accounts: std.AutoHashMapUnmanaged([20]u8, ?Account) = .{},
+    orig_accounts: std.AutoHashMapUnmanaged([20]u8, ?guillotine.Account) = .{},
+    accounts: std.AutoHashMapUnmanaged([20]u8, ?guillotine.Account) = .{},
     orig_storage: StorageMap = .{},
     storage: StorageMap = .{},
     transient_storage: StorageMap = .{},
@@ -211,8 +206,8 @@ pub const HostDatabase = struct {
     pub fn resetForTx(
         self: *HostDatabase,
         host: guillotine_mini.HostInterface,
-        hardfork: Hardfork,
-        to: ?Address,
+        hardfork: primitives.Hardfork,
+        to: ?primitives.Address,
         code: []const u8,
     ) void {
         self.host = host;
@@ -263,7 +258,7 @@ pub const HostDatabase = struct {
     /// A `HostAdapter` host serves the hash from `ContractCache.getCodeHash`,
     /// which hashes each deployed code once and drops the entry whenever the
     /// code at `address` changes or reverts; other hosts hash every load.
-    fn hostCodeHash(host: guillotine_mini.HostInterface, address: Address, code: []const u8) [32]u8 {
+    fn hostCodeHash(host: guillotine_mini.HostInterface, address: primitives.Address, code: []const u8) [32]u8 {
         std.debug.assert(code.len > 0);
         if (host_adapter.HostAdapter.fromHostInterface(host)) |adapter| {
             const contracts = &adapter.state.journaled_state.contract_cache;
@@ -274,13 +269,13 @@ pub const HostDatabase = struct {
         return hash;
     }
 
-    fn loadAccountFromHost(self: *HostDatabase, address: [20]u8) Error!?Account {
+    fn loadAccountFromHost(self: *HostDatabase, address: [20]u8) Error!?guillotine.Account {
         if (self.accounts.get(address)) |cached| return cached;
 
         const host = self.host orelse return null;
-        const addr = Address{ .bytes = address };
+        const addr = primitives.Address{ .bytes = address };
 
-        var loaded: ?Account = null;
+        var loaded: ?guillotine.Account = null;
         if (host.accountExists(addr)) {
             const balance = host.getBalance(addr);
             const nonce = host.getNonce(addr);
@@ -292,7 +287,7 @@ pub const HostDatabase = struct {
             } else if (try self.overrideCodeFor(address)) |hash| {
                 code_hash = hash;
             }
-            loaded = Account{
+            loaded = guillotine.Account{
                 .balance = balance,
                 .nonce = nonce,
                 .code_hash = code_hash,
@@ -300,7 +295,7 @@ pub const HostDatabase = struct {
                 .delegated_address = null,
             };
         } else if (try self.overrideCodeFor(address)) |hash| {
-            loaded = Account{
+            loaded = guillotine.Account{
                 .balance = 0,
                 .nonce = 0,
                 .code_hash = hash,
@@ -314,11 +309,11 @@ pub const HostDatabase = struct {
         return loaded;
     }
 
-    pub fn get_account(self: *HostDatabase, address: [20]u8) Error!?Account {
+    pub fn get_account(self: *HostDatabase, address: [20]u8) Error!?guillotine.Account {
         return self.loadAccountFromHost(address);
     }
 
-    pub fn set_account(self: *HostDatabase, address: [20]u8, account: Account) Error!void {
+    pub fn set_account(self: *HostDatabase, address: [20]u8, account: guillotine.Account) Error!void {
         // Ensure original state is captured before first write so flush diffs accurately.
         if (!self.orig_accounts.contains(address)) {
             _ = try self.loadAccountFromHost(address);
@@ -377,7 +372,7 @@ pub const HostDatabase = struct {
     }
 
     pub fn set_balance(self: *HostDatabase, address: [20]u8, balance: u256) Error!void {
-        var account = (try self.get_account(address)) orelse Account.zero();
+        var account = (try self.get_account(address)) orelse guillotine.Account.zero();
         account.balance = balance;
         try self.set_account(address, account);
     }
@@ -388,7 +383,7 @@ pub const HostDatabase = struct {
     }
 
     pub fn set_nonce(self: *HostDatabase, address: [20]u8, nonce: u64) Error!void {
-        var account = (try self.get_account(address)) orelse Account.zero();
+        var account = (try self.get_account(address)) orelse guillotine.Account.zero();
         account.nonce = nonce;
         try self.set_account(address, account);
     }
@@ -430,7 +425,7 @@ pub const HostDatabase = struct {
         // Check underlying StateManager storage cache if backed by HostAdapter (EIP-7610).
         if (self.host) |h| {
             if (host_adapter.HostAdapter.fromHostInterface(h)) |adapter| {
-                const addr = Address{ .bytes = address };
+                const addr = primitives.Address{ .bytes = address };
                 if (adapter.state.journaled_state.storage_cache.cache.get(addr)) |slots| {
                     var slot_it = slots.iterator();
                     while (slot_it.next()) |slot_entry| {
@@ -588,7 +583,7 @@ pub const HostDatabase = struct {
         var acc_it = self.accounts.iterator();
         while (acc_it.next()) |entry| {
             const addr_bytes = entry.key_ptr.*;
-            const addr = Address{ .bytes = addr_bytes };
+            const addr = primitives.Address{ .bytes = addr_bytes };
             const final_opt = entry.value_ptr.*;
             const orig_opt = self.orig_accounts.get(addr_bytes) orelse null;
 
@@ -758,7 +753,7 @@ pub const ReusableEvm = struct {
         block_info: guillotine.BlockInfo,
         tx_context: guillotine.TransactionContext,
         gas_price: u256,
-        origin: Address,
+        origin: primitives.Address,
     ) evm_backend.ExecuteError!*EvmTypeFor(fork) {
         const idx = @intFromEnum(fork);
         const EvmT = EvmTypeFor(fork);
@@ -841,7 +836,7 @@ pub const ReusableEvm = struct {
             if (caller_nonce == 0) {
                 // `skip_nonce_state_increment` simulation with nonce 0: temporarily expose
                 // nonce 1 to Guillotine so `nonce - 1 == 0`, then subtract 1 on flush.
-                var synthetic = caller_acc orelse Account.zero();
+                var synthetic = caller_acc orelse guillotine.Account.zero();
                 synthetic.nonce = 1;
                 self.db.set_account(request.caller.bytes, synthetic) catch |err| return mapDbError(err);
                 self.db.synthetic_zero_nonce_sender = request.caller.bytes;
@@ -929,7 +924,7 @@ fn mapDbError(err: HostDatabase.Error) evm_backend.ExecuteError {
     return if (err == error.OutOfMemory) error.OutOfMemory else error.EvmInitError;
 }
 
-fn mapBlockInfo(ctx: guillotine_mini.BlockContext, hardfork: Hardfork) guillotine.BlockInfo {
+fn mapBlockInfo(ctx: guillotine_mini.BlockContext, hardfork: primitives.Hardfork) guillotine.BlockInfo {
     var prev_randao: [32]u8 = undefined;
     std.mem.writeInt(u256, &prev_randao, ctx.block_prevrandao, .big);
 
@@ -956,7 +951,7 @@ fn mapBlockInfo(ctx: guillotine_mini.BlockContext, hardfork: Hardfork) guillotin
 
 fn preWarmAccessList(
     comptime EvmT: type,
-    comptime fork: Hardfork,
+    comptime fork: primitives.Hardfork,
     evm: *EvmT,
     request: evm_backend.ExecutionRequest,
     warm_prefix: *usize,
@@ -1001,11 +996,11 @@ fn preWarmAccessList(
 }
 
 /// Warm the native precompiles active in `fork` (EIP-2929).
-fn warmPrecompiles(comptime fork: Hardfork, evm: anytype) evm_backend.ExecuteError!void {
+fn warmPrecompiles(comptime fork: primitives.Hardfork, evm: anytype) evm_backend.ExecuteError!void {
     const last = comptime guillotine_precompiles.lastContiguousPrecompile(fork);
     var idx: u16 = 0x01;
     while (idx <= last) : (idx += 1) {
-        _ = evm.access_list.access_address(Address.fromU256(idx)) catch return error.OutOfMemory;
+        _ = evm.access_list.access_address(primitives.Address.fromU256(idx)) catch return error.OutOfMemory;
     }
     if (comptime fork.isAtLeast(.OSAKA)) {
         _ = evm.access_list.access_address(guillotine_precompiles.P256VERIFY_ADDRESS) catch return error.OutOfMemory;
@@ -1121,8 +1116,8 @@ test "guillotine backend executes bytecode and ReusableEvm caches analysis acros
     var sm = try state_manager.StateManager.init(allocator, null);
     defer sm.deinit();
 
-    const caller = Address.fromU256(0x100);
-    const target = Address.fromU256(0x200);
+    const caller = primitives.Address.fromU256(0x100);
+    const target = primitives.Address.fromU256(0x200);
     // PUSH1 0x2a, PUSH1 0x00, MSTORE, PUSH1 0x20, PUSH1 0x00, RETURN
     const code = [_]u8{ 0x60, 0x2a, 0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xf3 };
     try sm.setBalance(caller, 1_000_000);
@@ -1141,7 +1136,7 @@ test "guillotine backend executes bytecode and ReusableEvm caches analysis acros
             .block_timestamp = 1_760_000_000,
             .block_difficulty = 0,
             .block_prevrandao = 0x11,
-            .block_coinbase = Address.fromU256(0x300),
+            .block_coinbase = primitives.Address.fromU256(0x300),
             .block_gas_limit = 30_000_000,
             .block_base_fee = 1,
             .blob_base_fee = 1,
@@ -1183,8 +1178,8 @@ test "guillotine differential: mergeExample CREATE matches guillotine-mini" {
         0x44, 0x60, 0x01, 0x55, 0x60, 0x06, 0x80, 0x60, 0x11, 0x60, 0x00, 0x39,
         0x60, 0x00, 0xf3, 0x00, 0xfe, 0x60, 0x0f, 0x60, 0x00, 0x55, 0x00,
     };
-    const caller = try Address.fromHex("0xa94f5374fce5edbc8e2a8697c15331677e6ebf0b");
-    const coinbase = try Address.fromHex("0x2adc25665018aa1fe0e6bc666dac8fc2697ff9ba");
+    const caller = try primitives.Address.fromHex("0xa94f5374fce5edbc8e2a8697c15331677e6ebf0b");
+    const coinbase = try primitives.Address.fromHex("0x2adc25665018aa1fe0e6bc666dac8fc2697ff9ba");
     const block_ctx = guillotine_mini.BlockContext{
         .chain_id = 1,
         .block_number = 1,
@@ -1240,9 +1235,9 @@ test "guillotine differential: SSTORE refund, LOG1, REVERT, BLOCKHASH, BLOBHASH,
     const allocator = std.testing.allocator;
     const state_manager = @import("state-manager");
 
-    const caller = Address.fromU256(0x1000);
-    const target = Address.fromU256(0x2000);
-    const coinbase = Address.fromU256(0x3000);
+    const caller = primitives.Address.fromU256(0x1000);
+    const target = primitives.Address.fromU256(0x2000);
+    const coinbase = primitives.Address.fromU256(0x3000);
     const prev_hash = [_]u8{0xab} ** 32;
     const blob_hash = [_]u8{0x01} ++ [_]u8{0xcd} ** 31;
     const block_hashes = [_][32]u8{prev_hash};
@@ -1289,7 +1284,7 @@ test "guillotine differential: SSTORE refund, LOG1, REVERT, BLOCKHASH, BLOBHASH,
         const access_entries = [_]primitives.AccessList.AccessListEntry{
             .{ .address = target, .storage_keys = &storage_keys },
         };
-        const warm_addrs = [_]Address{Address.fromU256(0x9999)};
+        const warm_addrs = [_]primitives.Address{primitives.Address.fromU256(0x9999)};
 
         var sm_mini = try state_manager.StateManager.init(allocator, null);
         defer sm_mini.deinit();
@@ -1374,7 +1369,7 @@ test "guillotine differential: SSTORE refund, LOG1, REVERT, BLOCKHASH, BLOBHASH,
 
     // 3. Nested STATICCALL to a runtime precompile override (e.g. Hardhat console.log)
     {
-        const override_addr = Address.fromU256(0x7777);
+        const override_addr = primitives.Address.fromU256(0x7777);
         const Hook = struct {
             called: usize = 0,
             fn exec(ctx: ?*anyopaque, alloc: std.mem.Allocator, input: []const u8, gas_limit: u64) anyerror!guillotine_mini.PrecompileOutput {

@@ -743,12 +743,18 @@ const DeadlineStreamReader = struct {
             else
                 @max(@as(u32, 1), @min(self.read_timeout_ms, clamped_remaining));
             if (effective_ms != self.last_timeout_ms) {
-                setSocketReadTimeout(self.stream, effective_ms) catch {};
-                self.last_timeout_ms = effective_ms;
+                if (setSocketReadTimeout(self.stream, effective_ms)) |_| {
+                    self.last_timeout_ms = effective_ms;
+                } else |err| {
+                    log.debug(.rpc, "socket read timeout update failed: {s}", .{@errorName(err)});
+                }
             }
         } else if (self.last_timeout_ms != self.read_timeout_ms) {
-            setSocketReadTimeout(self.stream, self.read_timeout_ms) catch {};
-            self.last_timeout_ms = self.read_timeout_ms;
+            if (setSocketReadTimeout(self.stream, self.read_timeout_ms)) |_| {
+                self.last_timeout_ms = self.read_timeout_ms;
+            } else |err| {
+                log.debug(.rpc, "socket read timeout reset failed: {s}", .{@errorName(err)});
+            }
         }
 
         const dest = limit.slice(try w.writableSliceGreedy(1));
@@ -1435,7 +1441,12 @@ fn setConnectionTimeouts(stream: std.net.Stream, limits: RpcServer.Options) !voi
 
     // Disable Nagle's algorithm so small JSON-RPC responses flush immediately without delayed-ACK stalls.
     const nodelay: c_int = 1;
-    std.posix.setsockopt(stream.handle, std.posix.IPPROTO.TCP, std.posix.TCP.NODELAY, std.mem.asBytes(&nodelay)) catch {};
+    std.posix.setsockopt(
+        stream.handle,
+        std.posix.IPPROTO.TCP,
+        std.posix.TCP.NODELAY,
+        std.mem.asBytes(&nodelay),
+    ) catch |err| log.debug(.rpc, "tcp_nodelay_failed: {s}", .{@errorName(err)});
 
     try setSocketReadTimeout(stream, limits.read_timeout_ms);
 
@@ -2063,7 +2074,7 @@ fn writeResponseJson(w: *std.Io.Writer, response: jsonrpc.envelope.ResponseEnvel
                 if (response.result) |res| {
                     if (res == .string and isPlainJsonAscii(res.string)) {
                         var id_buf: [24]u8 = undefined;
-                        const id_str = std.fmt.bufPrint(&id_buf, "{d}", .{id.integer}) catch unreachable;
+                        const id_str = try std.fmt.bufPrint(&id_buf, "{d}", .{id.integer});
                         try w.writeAll("{\"jsonrpc\":\"2.0\",\"id\":");
                         try w.writeAll(id_str);
                         try w.writeAll(",\"result\":\"");
@@ -2088,7 +2099,7 @@ fn stringifyResponse(allocator: std.mem.Allocator, response: jsonrpc.envelope.Re
                 if (response.result) |res| {
                     if (res == .string and isPlainJsonAscii(res.string)) {
                         var id_buf: [24]u8 = undefined;
-                        const id_str = std.fmt.bufPrint(&id_buf, "{d}", .{id.integer}) catch unreachable;
+                        const id_str = try std.fmt.bufPrint(&id_buf, "{d}", .{id.integer});
                         const prefix = "{\"jsonrpc\":\"2.0\",\"id\":";
                         const mid = ",\"result\":\"";
                         const suffix = "\"}";
