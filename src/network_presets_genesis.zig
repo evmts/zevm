@@ -221,7 +221,8 @@ pub fn materialize(
 
     const dir_path = if (datadir) |path| try allocator.dupe(u8, path) else try userTempDirPath(allocator);
     defer allocator.free(dir_path);
-    var dir = try std.fs.cwd().makeOpenPath(dir_path, .{});
+    // Open with `.iterate = true` so Linux does not use `O_PATH`, which rejects `fchmod`.
+    var dir = try std.fs.cwd().makeOpenPath(dir_path, .{ .iterate = true });
     defer dir.close();
     // A shared temp root is world-writable: refuse a directory another user
     // owns or can write, since the runtime re-reads the file after startup.

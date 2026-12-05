@@ -208,11 +208,12 @@ pub const NativeFlatKv = struct {
     }
 
     fn get(self: *Self, column: kv.Column, key: []const u8, out: sstable.Sink) !bool {
-        self.state_lock.lockShared();
-        defer self.state_lock.unlockShared();
-        if (self.closed) return error.Closed;
-        const state = &self.columns[@intFromEnum(column)];
-        const entry = state.memory.get(key, self.visible_seq.load(.acquire)) orelse
+        // Pin refcounted memtable + version under the shared lock for O(1) ns,
+        // then run skip-list / Bloom / SSTable I/O completely outside `state_lock`
+        // so concurrent flushes and compactions never stall behind disk reads.
+        const state, const seq = try self.pin(column);
+        defer state.release();
+        const entry = state.memory.get(key, seq) orelse
             return state.version.get(&self.cache, key, out);
         try out.set(entry.value orelse return false);
         return true;

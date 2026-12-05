@@ -162,11 +162,13 @@ pub const Service = struct {
         if (self.announce_thread) |t| t.join();
         if (self.discovery_thread) |t| t.join();
         self.rt.engine_ancestor_source = null;
-        self.downloader.destroy();
+        // Stop and join every peer reader thread BEFORE destroying `downloader`,
+        // `mailbox`, or `snap_server`, which peer callbacks invoke concurrently.
         self.peers_mutex.lock();
         for (self.peers.items) |peer| peer.destroy();
         self.peers.clearRetainingCapacity();
         self.peers_mutex.unlock();
+        self.downloader.destroy();
         self.backfill_source.deinit();
         self.snap_server.deinit();
         self.mailbox.deinit();
