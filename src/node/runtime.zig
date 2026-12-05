@@ -28,6 +28,7 @@ const log_index_mod = @import("../log_index.zig");
 const checkpoint = @import("../checkpoint.zig");
 const consensus_sync = @import("../consensus_sync.zig");
 const hardfork_schedule = @import("../hardfork_schedule.zig");
+const post_quantum = @import("../post_quantum.zig");
 const blob_fee = @import("../blob_fee.zig");
 const blob_kzg = @import("../blob_kzg.zig");
 const beacon_api = @import("../beacon_api.zig");
@@ -246,6 +247,8 @@ pub const NodeConfig = struct {
     block_gas_limit: u64 = DEFAULT_BLOCK_GAS_LIMIT,
     mining_config: mining.MiningConfig = mining.MiningConfig.default(),
     hardfork_config: ?hardfork_schedule.ChainConfig = null,
+    /// Opt-in EIP-8141 and post-quantum precompile flags (`post_quantum.zig`).
+    post_quantum: post_quantum.PostQuantumConfig = .{},
     fork_url: ?[]const u8 = null,
     fork_block_number: ?u64 = null,
     fork_rpc_resolver: ?ForkRpcResolver = null,
@@ -926,6 +929,7 @@ pub const NodeRuntime = struct {
     default_max_priority_fee: u256,
     default_mining_config: mining.MiningConfig,
     hardfork_config: hardfork_schedule.ChainConfig,
+    post_quantum: post_quantum.PostQuantumConfig,
     blob_verifier: blob_kzg.Verifier = .{},
     coinbase: primitives.Address,
     head_block_number: u64,
@@ -1454,6 +1458,7 @@ pub const NodeRuntime = struct {
             .default_max_priority_fee = config.max_priority_fee,
             .default_mining_config = config.mining_config,
             .hardfork_config = runtime_hardfork_config,
+            .post_quantum = config.post_quantum,
             .coinbase = default_coinbase,
             .head_block_number = startup_head_block_number,
             .head_block_timestamp = startup_head_block_timestamp,
@@ -2245,6 +2250,7 @@ pub const NodeRuntime = struct {
             .blob_versioned_hashes = tx.blob_versioned_hashes,
             .hardfork_override = self.hardforkForBlockContext(ctx),
             .canonical_tx_hash = pooled.hash,
+            .pq_precompiles = self.post_quantum.enable_pq_precompiles,
         });
     }
     fn captureEntry(
@@ -3167,6 +3173,24 @@ pub const NodeRuntime = struct {
         }
     }
 
+    /// A rollback point for re-running a request whose upstream fork reads
+    /// are still in flight (`embedded_node.zig`). Taking one never evicts a
+    /// caller snapshot, and rolling back restores caller-visible snapshot ids.
+    pub const ProbeSnapshot = struct { id: u64, next_snapshot_id: u64 };
+
+    pub fn takeProbeSnapshot(self: *NodeRuntime) !ProbeSnapshot {
+        if (self.snapshots.count() >= MAX_SNAPSHOTS) return error.TooManySnapshots;
+        const next_snapshot_id = self.next_snapshot_id;
+        const id = try self.snapshot();
+        std.debug.assert(id == next_snapshot_id);
+        return .{ .id = id, .next_snapshot_id = next_snapshot_id };
+    }
+
+    pub fn rollbackProbeSnapshot(self: *NodeRuntime, probe: ProbeSnapshot) !void {
+        if (!try self.revertToSnapshot(probe.id)) return error.InvalidSnapshot;
+        self.next_snapshot_id = probe.next_snapshot_id;
+    }
+
     pub fn snapshot(self: *NodeRuntime) !u64 {
         self.runtime_mutex.lock();
         defer self.runtime_mutex.unlock();
@@ -3452,6 +3476,7 @@ pub const NodeRuntime = struct {
             .chain_id = self.chain_id,
             .initial_balance = self.initial_balance,
             .hardfork_config = self.hardfork_config,
+            .post_quantum = self.post_quantum,
             .genesis_alloc_path = self.genesis_alloc_path,
             .block_gas_limit = self.dev_runtime.default_block_gas_limit,
             .base_fee = self.default_base_fee,
@@ -3794,6 +3819,7 @@ pub const NodeRuntime = struct {
             .infer_legacy_hardfork = self.legacy_fixture_chain,
             .allow_impersonated_legacy = self.genesis_alloc_path == null,
             .reusable_evm = &self.reusable_evm,
+            .pq_precompiles = self.post_quantum.enable_pq_precompiles,
         };
     }
 
@@ -4295,6 +4321,7 @@ pub const NodeRuntime = struct {
                 .requests_hash = requests_hash,
                 .require_system_contracts = self.genesis_alloc_path != null,
                 .reusable_evm = &self.reusable_evm,
+                .pq_precompiles = self.post_quantum.enable_pq_precompiles,
                 .state_root_caches = state_root_caches,
                 .capture = &captured,
                 .state_root_hook = if (comptime light_only_build) {} else if (using_full) full_hook_ctx.hook() else null,
@@ -4825,13 +4852,23 @@ pub const NodeRuntime = struct {
             })) |payload| {
                 return payload;
             } else |err| {
+                // `ModeUnsupported`: no transport, or a browser replay paused
+                // for the host to fetch. The scalar fallback would fail too.
+                if (err == error.ModeUnsupported) {
+                    log.debug(.fork, "fork upstream request deferred method={s}", .{method_name});
+                    return err;
+                }
                 log.warn(.fork, "fork upstream request failed method={s} error={s}", .{ method_name, @errorName(err) });
                 if (!is_proof or err == error.OutOfMemory) return err;
             }
         }
 
         const payload = forkProofFromScalarReads(self.allocator, resolver, url, request) catch |err| {
-            log.warn(.fork, "fork upstream scalar fallback failed error={s}", .{@errorName(err)});
+            if (err == error.ModeUnsupported) {
+                log.debug(.fork, "fork upstream scalar fallback deferred", .{});
+            } else {
+                log.warn(.fork, "fork upstream scalar fallback failed error={s}", .{@errorName(err)});
+            }
             return err;
         };
         if (!self.fork_proof_unavailable) {
@@ -5170,6 +5207,9 @@ const ImportedBlockStats = struct {
 
 const MaterializeImportedBlockOptions = struct {
     trace: ?HistoricalTrace = null,
+    /// Runs the opt-in post-quantum precompiles, matching how the node mined
+    /// the block (`post_quantum.enable_pq_precompiles`).
+    pq_precompiles: bool = false,
     replay_only: bool = false,
     source_receipts: ?*const receipt_index_mod.ReceiptIndex = null,
     backend: evm_backend.Backend = .guillotine_mini,
@@ -5418,6 +5458,7 @@ fn materializeImportedBlock(
                 .canonical_tx_hash = canonical_tx_hash,
                 .touched_accounts = if (preserved_empty_accounts != null) &touched_accounts else null,
                 .reusable_evm = options.reusable_evm,
+                .pq_precompiles = options.pq_precompiles,
             },
         );
         var receipt_owned = true;
@@ -5799,7 +5840,8 @@ fn isDefaultDevHardforkConfig(config: hardfork_schedule.ChainConfig) bool {
         config.shanghai_timestamp == DEFAULT_DEV_HARDFORK_CONFIG.shanghai_timestamp and
         config.cancun_timestamp == DEFAULT_DEV_HARDFORK_CONFIG.cancun_timestamp and
         config.prague_timestamp == DEFAULT_DEV_HARDFORK_CONFIG.prague_timestamp and
-        config.osaka_timestamp == DEFAULT_DEV_HARDFORK_CONFIG.osaka_timestamp;
+        config.osaka_timestamp == DEFAULT_DEV_HARDFORK_CONFIG.osaka_timestamp and
+        config.amsterdam_timestamp == DEFAULT_DEV_HARDFORK_CONFIG.amsterdam_timestamp;
 }
 
 fn blockBuilderHardfork(hardfork: guillotine_mini.Hardfork) block_builder.Hardfork {
@@ -6043,6 +6085,7 @@ fn miningCoordinatorFromRuntime(rt: *const NodeRuntime) mining_coordinator.Minin
     coordinator.current_timestamp = rt.pendingBlockTimestamp();
     coordinator.chain_id = rt.chain_id;
     coordinator.chain_config = rt.hardfork_config;
+    coordinator.pq_precompiles = rt.post_quantum.enable_pq_precompiles;
     coordinator.coinbase = rt.coinbase;
     coordinator.block_gas_limit = rt.dev_runtime.config.block_gas_limit;
     coordinator.current_base_fee_per_gas = rt.base_fee;

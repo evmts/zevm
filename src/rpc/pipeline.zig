@@ -208,7 +208,7 @@ fn isDevMethod(method: []const u8) bool {
         std.mem.startsWith(u8, method, "tevm_");
 }
 
-fn withinJsonLimits(input: []const u8, max_depth: usize, max_values: usize) bool {
+pub fn withinJsonLimits(input: []const u8, max_depth: usize, max_values: usize) bool {
     var depth: usize = 0;
     var values: usize = 0;
     var in_string = false;

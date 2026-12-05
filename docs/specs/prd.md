@@ -31,6 +31,8 @@ In this PRD, phase-1 scope is declared in sections 3.1, 3.3, 3.4, and 3.5, with 
 - light mode provides account and storage proofs, local EVM simulation, authenticated execution data queries, fee suggestions, and raw signed transaction relay. The exact method inventory is defined under `Light-Mode Methods` in `docs/specs/json-rpc-contract.md`.
 - light-mode RPCs that depend on a verified head require readiness (`-32011`).
 - the browser WASM reactor provides the same light-mode RPC surface using a host HTTP transport and clock.
+- the browser WASM reactor forks a trusted dev node from an upstream JSON-RPC URL (`createWasmBackend({ fork })` or `anvil_reset` with `forking`); uncached upstream reads yield to the host through the `zevm_node_begin` / `zevm_node_step` / `zevm_node_respond` step ABI and `fetch`, and the node caches every answer. Requests that may change node state run first as rolled-back probes, so a paused attempt leaves no side effects. `zevm_node_rpc` stays synchronous and fails uncached fork reads in the browser.
+- embedded nodes (`zevm_node_create`, `NativeNode`, `createWasmBackend`) accept `hardfork` (any fork name through `amsterdam`, plus `bogota` / `hegota`), which activates every fork through it at genesis, and the post-quantum flags `enable_eip8141` and `enable_pq_precompiles`; an unknown fork name fails creation.
 - phase-1 installation contract limited to source-build installation
 
 ### 3.2 Out of scope

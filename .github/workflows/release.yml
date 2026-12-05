@@ -182,6 +182,7 @@ jobs:
           zig build wasm wasm-light -Dwasm-opt=true
           npm --prefix npm/zevm run build
           node npm/zevm/scripts/browser-smoke.mjs
+          node npm/zevm/scripts/browser-fork-smoke.mjs
           node npm/zevm/scripts/chromium-smoke.mjs
           node tools/measure_artifacts.mjs --wasm-only --wasm zig-out/npm/browser/zevm.wasm
       - uses: actions/upload-artifact@v4

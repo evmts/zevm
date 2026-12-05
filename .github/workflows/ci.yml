@@ -179,6 +179,7 @@ jobs:
           rustup target add wasm32-unknown-unknown
           zig build wasm wasm-light -Dwasm-opt=true
           node npm/zevm/scripts/browser-smoke.mjs
+          node npm/zevm/scripts/browser-fork-smoke.mjs
           node npm/zevm/scripts/chromium-smoke.mjs
 
       - name: JavaScript package and factory checks

@@ -1863,6 +1863,7 @@ fn processSimulatedTransaction(
         .max_fee_per_blob_gas = simulated_tx.max_fee_per_blob_gas,
         .blob_versioned_hashes = if (receipt_type == .eip4844) simulated_tx.blob_versioned_hashes else null,
         .precompile_overrides = precompile_overrides,
+        .pq_precompiles = rt.post_quantum.enable_pq_precompiles,
         .hardfork_override = rt.hardforkForBlockContext(block_ctx),
         .skip_sender_eoa_check = true,
         .skip_nonce_validation = true,
@@ -2304,20 +2305,18 @@ fn executeOnceWithOptions(
     // and an implicit override would shadow moves or let 0x01 bytecode win).
     const precompile_overrides = options.extra_precompile_overrides;
 
-    // Combine caller-supplied precompile overrides with the Hardhat console.log
-    // capture override when active.
-    var override_buf: [17]guillotine_mini.PrecompileOverride = undefined;
-    const effective_overrides: []const guillotine_mini.PrecompileOverride = blk: {
-        if (adapter.console_logs != null) {
-            const n = precompile_overrides.len;
-            if (n < override_buf.len) {
-                @memcpy(override_buf[0..n], precompile_overrides);
-                override_buf[n] = rt.console_logs.precompileOverride();
-                break :blk override_buf[0 .. n + 1];
-            }
-        }
-        break :blk precompile_overrides;
-    };
+    // Combine caller-supplied precompile overrides with the opt-in
+    // post-quantum precompiles and the Hardhat console.log capture override.
+    var override_buf: [combined_override_stack_len]guillotine_mini.PrecompileOverride = undefined;
+    const effective_overrides = try combinePrecompileOverrides(
+        allocator,
+        &override_buf,
+        precompile_overrides,
+        if (rt.post_quantum.enable_pq_precompiles) &precompile_compat.pq_precompile_overrides else &.{},
+        if (adapter.console_logs != null) rt.console_logs.precompileOverride() else null,
+    );
+    defer if (combinedOverridesOwned(&override_buf, precompile_overrides, effective_overrides))
+        allocator.free(effective_overrides);
     var result = executeMessage(
         allocator,
         adapter.hostInterface(),
@@ -2391,6 +2390,36 @@ fn executeLightOnce(
     errdefer result.deinit(allocator);
     try session.check();
     return result;
+}
+
+const combined_override_stack_len = 19;
+
+/// Caller overrides first, then the post-quantum precompiles, then the
+/// console sink. Returns `caller` when there are no extras, `buf` when they
+/// fit, and otherwise a slice from `allocator` the caller frees.
+pub fn combinePrecompileOverrides(
+    allocator: std.mem.Allocator,
+    buf: []guillotine_mini.PrecompileOverride,
+    caller: []const guillotine_mini.PrecompileOverride,
+    pq: []const guillotine_mini.PrecompileOverride,
+    console: ?guillotine_mini.PrecompileOverride,
+) ![]const guillotine_mini.PrecompileOverride {
+    const total = caller.len + pq.len + @intFromBool(console != null);
+    if (total == caller.len) return caller;
+    const out = if (total <= buf.len) buf[0..total] else try allocator.alloc(guillotine_mini.PrecompileOverride, total);
+    @memcpy(out[0..caller.len], caller);
+    @memcpy(out[caller.len..][0..pq.len], pq);
+    if (console) |sink| out[total - 1] = sink;
+    return out;
+}
+
+/// True when `combinePrecompileOverrides` allocated `combined`.
+pub fn combinedOverridesOwned(
+    buf: []const guillotine_mini.PrecompileOverride,
+    caller: []const guillotine_mini.PrecompileOverride,
+    combined: []const guillotine_mini.PrecompileOverride,
+) bool {
+    return combined.len > buf.len and combined.ptr != caller.ptr;
 }
 
 fn executeMessage(

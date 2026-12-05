@@ -9,6 +9,7 @@ import { beaconResponses, checkpoint, emptyTrie, fixtureTime } from "./browser-l
 
 const loader = await readFile(new URL("../src/browser.js", import.meta.url));
 const fetchBridge = await readFile(new URL("../src/browser-fetch.js", import.meta.url));
+const nodeConfig = await readFile(new URL("../src/node-config.js", import.meta.url));
 const wasm = await readFile(new URL("../../../zig-out/npm/browser/zevm.wasm", import.meta.url));
 const lightWasm = await readFile(new URL("../../../zig-out/npm/browser/zevm-light.wasm", import.meta.url));
 const result = Promise.withResolvers();
@@ -76,6 +77,7 @@ const server = createServer(async (req, res) => {
     "/": ["text/html", page],
     "/browser.js": ["text/javascript", loader],
     "/browser-fetch.js": ["text/javascript", fetchBridge],
+    "/node-config.js": ["text/javascript", nodeConfig],
     "/zevm.wasm": ["application/wasm", wasm],
     // createWasmLightClient's default asset.
     "/zevm-light.wasm": ["application/wasm", lightWasm],

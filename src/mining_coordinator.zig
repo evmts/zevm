@@ -227,6 +227,8 @@ pub const MiningCoordinator = struct {
     parent_blob_fees: ?ParentBlobFees = null,
     current_blob_gas_used: u64,
     next_prevrandao: u256,
+    /// Expose the opt-in post-quantum precompiles to mined transactions.
+    pq_precompiles: bool = false,
     mined_blocks: std.ArrayList(block_builder.BlockResult),
 
     pub fn init() MiningCoordinator {
@@ -372,6 +374,7 @@ pub const MiningCoordinator = struct {
                 .fork = block_builder.hardforkFromEvm(active_hardfork),
                 .dev_runtime = options.dev_runtime,
                 .hardfork_config = self.chain_config,
+                .pq_precompiles = self.pq_precompiles,
                 .parent_hash = options.parent_hash,
                 .withdrawals = if (active_hardfork.isAtLeast(.SHANGHAI)) empty_withdrawals else null,
                 .parent_beacon_block_root = if (active_hardfork.isAtLeast(.CANCUN)) primitives.Hash.ZERO else null,

@@ -48,6 +48,7 @@
     "src/index.js",
     "src/browser.js",
     "src/browser-fetch.js",
+    "src/node-config.js",
     "src/browser.d.ts",
     "src/zevm.wasm",
     "src/zevm-light.wasm",
@@ -59,13 +60,13 @@
     "registry": "https://registry.npmjs.org"
   },
   "scripts": {
-    "build": "node --check src/index.js && node --check src/browser.js && node --check src/browser-fetch.js",
+    "build": "node --check src/index.js && node --check src/browser.js && node --check src/browser-fetch.js && node --check src/node-config.js",
     "publish:all": "node scripts/publish-all.cjs",
     "publish:all:dry": "node scripts/publish-all.cjs --dry-run",
     "stage:artifacts": "node scripts/stage-artifacts.cjs",
     "smoke:native": "node scripts/smoke.cjs ../../zig-out/npm/native/zevm.node",
     "verify:release": "node scripts/verify-release.cjs",
-    "test": "npm run smoke:native && node scripts/execution-smoke.cjs ../../zig-out/npm/native/zevm.node && node scripts/browser-smoke.mjs"
+    "test": "npm run smoke:native && node scripts/execution-smoke.cjs ../../zig-out/npm/native/zevm.node && node scripts/browser-smoke.mjs && node scripts/browser-fork-smoke.mjs"
   },
   "dependencies": {},
   "optionalDependencies": {

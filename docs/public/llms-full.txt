@@ -3566,6 +3566,11 @@ Field contract:
     "url": null,
     "blockNumber": null,
     "follow": false
+  },
+  "hardFork": "cancun",
+  "postQuantum": {
+    "enableEip8141": false,
+    "enablePqPrecompiles": false
   }
 }
 ```
@@ -3582,6 +3587,15 @@ Field contract:
 | `managedAccounts` | yes | array of `Address` | non-null; exact 10 managed addresses in ascending index order |
 | `mining` | yes | object | non-null; see nested contract below |
 | `fork` | yes | object | non-null; see nested contract below |
+| `hardFork` | yes | string | non-null; lowercase fork name active for the pending block (for example `cancun`, `osaka`, `amsterdam`) |
+| `postQuantum` | yes | object | non-null; see nested contract below |
+
+`NodeInfo.postQuantum` nested contract:
+
+| Field | Required | Type | Nullability / rule |
+| --- | --- | --- | --- |
+| `enableEip8141` | yes | boolean | the configured EIP-8141 capability flag; `true` by default for `bogota` / `hegota`. Frame transactions are not decoded yet, so the flag changes no execution |
+| `enablePqPrecompiles` | yes | boolean | `true` when `eth_call`, `eth_estimateGas`, and mined transactions see the opt-in precompiles `0x0203` (NTT) and `0x0204` (LeanSphincs) |
 
 `NodeInfo.mining` nested contract:
 
@@ -6696,6 +6710,11 @@ Forked rebase example (`anvil_metadata` and `hardhat_metadata` return the same s
     "url": null,
     "blockNumber": null,
     "follow": false
+  },
+  "hardFork": "cancun",
+  "postQuantum": {
+    "enableEip8141": false,
+    "enablePqPrecompiles": false
   }
 }
 ```
@@ -6710,6 +6729,15 @@ Field contract:
 | `managedAccounts` | yes | array of `Address` | non-null; addresses are returned in managed index order |
 | `mining` | yes | object | non-null; see nested contract below |
 | `fork` | yes | object | non-null; see nested contract below |
+| `hardFork` | yes | string | non-null; lowercase fork name active for the pending block (for example `cancun`, `osaka`, `amsterdam`) |
+| `postQuantum` | yes | object | non-null; see nested contract below |
+
+`NodeInfo.postQuantum` nested contract:
+
+| Field | Required | Type | Nullability / rule |
+| --- | --- | --- | --- |
+| `enableEip8141` | yes | boolean | the configured EIP-8141 capability flag; `true` by default for `bogota` / `hegota`. Frame transactions are not decoded yet, so the flag changes no execution |
+| `enablePqPrecompiles` | yes | boolean | `true` when `eth_call`, `eth_estimateGas`, and mined transactions see the opt-in precompiles `0x0203` (NTT) and `0x0204` (LeanSphincs) |
 
 `NodeInfo.mining` nested contract:
 
@@ -7296,6 +7324,8 @@ In this PRD, phase-1 scope is declared in sections 3.1, 3.3, 3.4, and 3.5, with 
 - light mode provides account and storage proofs, local EVM simulation, authenticated execution data queries, fee suggestions, and raw signed transaction relay. The exact method inventory is defined under `Light-Mode Methods` in `docs/specs/json-rpc-contract.md`.
 - light-mode RPCs that depend on a verified head require readiness (`-32011`).
 - the browser WASM reactor provides the same light-mode RPC surface using a host HTTP transport and clock.
+- the browser WASM reactor forks a trusted dev node from an upstream JSON-RPC URL (`createWasmBackend({ fork })` or `anvil_reset` with `forking`); uncached upstream reads yield to the host through the `zevm_node_begin` / `zevm_node_step` / `zevm_node_respond` step ABI and `fetch`, and the node caches every answer. Requests that may change node state run first as rolled-back probes, so a paused attempt leaves no side effects. `zevm_node_rpc` stays synchronous and fails uncached fork reads in the browser.
+- embedded nodes (`zevm_node_create`, `NativeNode`, `createWasmBackend`) accept `hardfork` (any fork name through `amsterdam`, plus `bogota` / `hegota`), which activates every fork through it at genesis, and the post-quantum flags `enable_eip8141` and `enable_pq_precompiles`; an unknown fork name fails creation.
 - phase-1 installation contract limited to source-build installation
 
 ### 3.2 Out of scope

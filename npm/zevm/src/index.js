@@ -2,6 +2,7 @@ import { createRequire } from "node:module";
 import { existsSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { nodeConfigJson } from "./node-config.js";
 export const ZEVM_NETWORK_MAINNET = 0;
 export const ZEVM_NETWORK_SEPOLIA = 1;
 export const ZEVM_NETWORK_HOLESKY = 2;
@@ -171,11 +172,16 @@ export class LightClient {
     }
 }
 
-/** An isolated native execution node. Call close to release native memory. */
+/**
+ * An isolated native execution node. Call close to release native memory.
+ * `config` takes `chainId`, `hardfork`, `postQuantum: { enableEip8141,
+ * enablePqPrecompiles }`, and `fork: { url, blockNumber }`; snake_case
+ * `zevm_node_create` keys pass through unchanged.
+ */
 export class NativeNode {
     #handle;
     constructor(config = {}) {
-        this.#handle = native.nodeCreate(JSON.stringify(config));
+        this.#handle = native.nodeCreate(nodeConfigJson(config));
     }
     /** Dispatch a JSON-RPC string once; notifications return null. */
     rpc(request) {

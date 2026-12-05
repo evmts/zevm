@@ -5150,6 +5150,20 @@ fn nodeInfoValue(allocator: std.mem.Allocator, rt: *const runtime_mod.NodeRuntim
     try putOwnedJson(&obj, allocator, "managedAccounts", try accountsResponse(allocator, rt));
     try putOwnedJson(&obj, allocator, "mining", try miningInfoValue(allocator, rt));
     try putOwnedJson(&obj, allocator, "fork", try forkInfoValue(allocator, rt));
+    const head_fork = rt.hardforkAt(rt.head_block_number + 1, rt.pendingBlockTimestamp());
+    try putOwnedJson(&obj, allocator, "hardFork", .{ .string = try std.ascii.allocLowerString(allocator, @tagName(head_fork)) });
+    try putOwnedJson(&obj, allocator, "postQuantum", try postQuantumInfoValue(allocator, rt));
+    return .{ .object = obj };
+}
+
+fn postQuantumInfoValue(allocator: std.mem.Allocator, rt: *const runtime_mod.NodeRuntime) !std.json.Value {
+    var obj = std.json.ObjectMap.init(allocator);
+    errdefer {
+        var value = std.json.Value{ .object = obj };
+        deinitJsonValue(allocator, &value);
+    }
+    try putOwnedJson(&obj, allocator, "enableEip8141", .{ .bool = rt.post_quantum.enable_eip8141 });
+    try putOwnedJson(&obj, allocator, "enablePqPrecompiles", .{ .bool = rt.post_quantum.enable_pq_precompiles });
     return .{ .object = obj };
 }
 

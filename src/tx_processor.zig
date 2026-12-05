@@ -8,6 +8,7 @@ const tx_encoding = @import("transaction_encoding.zig");
 const hardfork_schedule = @import("hardfork_schedule.zig");
 const evm_backend = @import("evm_backend.zig");
 const console_log = @import("console_log.zig");
+const precompile_compat = @import("precompile_compat.zig");
 const INTRINSIC_GAS: u64 = 21_000;
 const CALLDATA_ZERO_BYTE_GAS: u64 = 4;
 const CALLDATA_NONZERO_BYTE_GAS: u64 = 16;
@@ -91,6 +92,8 @@ pub const ProcessTransactionOptions = struct {
     /// Explicit Hardhat console.log sink. When null, falls back to any sink
     /// attached to `HostAdapter` for backwards compatibility.
     console_logs: ?*console_log.ConsoleLogBuffer = null,
+    /// Append the opt-in post-quantum precompiles (`0x0203`, `0x0204`).
+    pq_precompiles: bool = false,
     /// Optional reusable guillotine-mini EVM instance (e.g. block-scoped) to
     /// amortize frame allocation and preserve compiled bytecode across txs.
     reusable_evm: ?*evm_backend.ReusableEvm = null,
@@ -524,11 +527,15 @@ pub fn processTransactionWithOptions(
     // its address run, so an implicit override for 0x01 would let state
     // shadow native ECRECOVER. The console.log address is not a precompile.
     const console_logs = options.console_logs orelse if (adapter) |a| a.console_logs else null;
+    const pq_overrides: []const guillotine_mini.PrecompileOverride =
+        if (options.pq_precompiles) &precompile_compat.pq_precompile_overrides else &.{};
     var precompile_stack_buf: [8]guillotine_mini.PrecompileOverride = undefined;
     var owned_precompile_overrides: ?[]guillotine_mini.PrecompileOverride = null;
     defer if (owned_precompile_overrides) |overrides| allocator.free(overrides);
-    const effective_precompile_overrides: []const guillotine_mini.PrecompileOverride = if (console_logs) |buffer| blk: {
-        const total = options.precompile_overrides.len + 1;
+    const extra_count = @intFromBool(console_logs != null) + pq_overrides.len;
+    const effective_precompile_overrides: []const guillotine_mini.PrecompileOverride = if (extra_count > 0) blk: {
+        const base = options.precompile_overrides.len;
+        const total = base + extra_count;
         const overrides: []guillotine_mini.PrecompileOverride = if (total <= precompile_stack_buf.len)
             precompile_stack_buf[0..total]
         else heap_blk: {
@@ -536,8 +543,9 @@ pub fn processTransactionWithOptions(
             owned_precompile_overrides = allocated;
             break :heap_blk allocated;
         };
-        @memcpy(overrides[0..options.precompile_overrides.len], options.precompile_overrides);
-        overrides[options.precompile_overrides.len] = buffer.precompileOverride();
+        @memcpy(overrides[0..base], options.precompile_overrides);
+        @memcpy(overrides[base..][0..pq_overrides.len], pq_overrides);
+        if (console_logs) |buffer| overrides[total - 1] = buffer.precompileOverride();
         break :blk overrides;
     } else options.precompile_overrides;
 

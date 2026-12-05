@@ -866,6 +866,11 @@ Forked rebase example (`anvil_metadata` and `hardhat_metadata` return the same s
     "url": null,
     "blockNumber": null,
     "follow": false
+  },
+  "hardFork": "cancun",
+  "postQuantum": {
+    "enableEip8141": false,
+    "enablePqPrecompiles": false
   }
 }
 ```
@@ -880,6 +885,15 @@ Field contract:
 | `managedAccounts` | yes | array of `Address` | non-null; addresses are returned in managed index order |
 | `mining` | yes | object | non-null; see nested contract below |
 | `fork` | yes | object | non-null; see nested contract below |
+| `hardFork` | yes | string | non-null; lowercase fork name active for the pending block (for example `cancun`, `osaka`, `amsterdam`) |
+| `postQuantum` | yes | object | non-null; see nested contract below |
+
+`NodeInfo.postQuantum` nested contract:
+
+| Field | Required | Type | Nullability / rule |
+| --- | --- | --- | --- |
+| `enableEip8141` | yes | boolean | the configured EIP-8141 capability flag; `true` by default for `bogota` / `hegota`. Frame transactions are not decoded yet, so the flag changes no execution |
+| `enablePqPrecompiles` | yes | boolean | `true` when `eth_call`, `eth_estimateGas`, and mined transactions see the opt-in precompiles `0x0203` (NTT) and `0x0204` (LeanSphincs) |
 
 `NodeInfo.mining` nested contract:
 

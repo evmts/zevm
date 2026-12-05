@@ -1,4 +1,5 @@
 import { fetchExchange } from "./browser-fetch.js";
+import { nodeConfigJson } from "./node-config.js";
 
 // Each backend owns its reactor and linear memory.
 const encoder = new TextEncoder();
@@ -127,28 +128,87 @@ function requireSuccess(result, operation) {
   return result.value;
 }
 
-export async function createWasmBackend({ chainId = 31337, wasm } = {}) {
-  if (!Number.isSafeInteger(chainId) || chainId < 1) throw new RangeError("chainId must be a positive safe integer");
-  let api = await instantiate(wasm, defaultFetch, "./zevm.wasm");
+const PENDING = 2;
+
+// Answers each pending upstream request with `fetchExchange` until the
+// reactor finishes the operation.
+async function drainSteps(api, memory, handle, fetcher, signal, descriptor, label) {
+  let value = descriptor;
+  while (true) {
+    const response = await fetchExchange(fetcher, JSON.parse(value), signal);
+    signal.throwIfAborted();
+    const headers = encoder.encode(JSON.stringify(response.headers));
+    const accepted = memory.withBytes(headers, (hp, hl) => memory.withBytes(response.body, (bp, bl) =>
+      api.zevm_node_respond(handle(), response.status, hp, hl, bp, bl)));
+    requireSuccess({ status: accepted }, "upstream response transfer");
+    const step = memory.invoke((out, size) => api.zevm_node_step(handle(), out, size));
+    if (step.status !== PENDING) return requireSuccess(step, label);
+    value = step.value;
+  }
+}
+
+export async function createWasmBackend(options = {}) {
+  const { fetch: fetcher = defaultFetch, wasm } = options;
+  if (typeof fetcher !== "function") throw new TypeError("fetch must be a function");
+  const config = encoder.encode(nodeConfigJson(options) + "\0");
+  let api = await instantiate(wasm, fetcher, "./zevm.wasm");
   const memory = reactorMemory(api);
-  const config = encoder.encode(JSON.stringify({ chain_id: chainId }) + "\0");
   let handle = memory.withBytes(config, (ptr) => api.zevm_node_create(ptr));
   if (!handle) throw new Error("ZEVM initialization failed");
+  // Reactors built before the step ABI only run requests synchronously.
+  const stepped = typeof api.zevm_node_begin === "function";
+  const lifecycle = new AbortController();
+  const current = () => {
+    if (!handle) throw new Error("ZEVM backend is closed");
+    return handle;
+  };
+  let inflight = 0;
+  let tail = Promise.resolve();
+
+  // Runs requests in order once any request is waiting on upstream fetches.
+  function schedule(task) {
+    inflight += 1;
+    // Settle the count before the caller's await resumes.
+    const run = tail.then(task).finally(() => { inflight -= 1; });
+    tail = run.catch(() => undefined);
+    return run;
+  }
+
+  // Returns the response, or the descriptor of the first upstream fetch.
+  function start(json) {
+    lifecycle.signal.throwIfAborted();
+    if (!stepped) {
+      return memory.withInput(json, (ptr, length) =>
+        memory.invoke((out, size) => api.zevm_node_rpc(current(), ptr, length, out, size)));
+    }
+    const begun = memory.withInput(json, (ptr, length) => api.zevm_node_begin(current(), ptr, length));
+    requireSuccess({ status: begun }, "RPC start");
+    return memory.invoke((out, size) => api.zevm_node_step(current(), out, size));
+  }
+
+  function finish(step) {
+    if (step.status !== PENDING) return requireSuccess(step, "RPC");
+    return drainSteps(api, memory, current, fetcher, lifecycle.signal, step.value, "RPC");
+  }
 
   return {
+    // Synchronous unless the request needs upstream fork data, or an earlier
+    // request is still fetching; then it returns a promise.
     rpc(json) {
-      if (!handle) throw new Error("ZEVM backend is closed");
+      current();
       if (typeof json !== "string") throw new TypeError("rpc expects a JSON string");
-      return memory.withInput(json, (ptr, length) => {
-        const result = memory.invoke((out, size) => api.zevm_node_rpc(handle, ptr, length, out, size));
-        return requireSuccess(result, "RPC");
-      });
+      if (inflight > 0) return schedule(() => finish(start(json)));
+      const step = start(json);
+      if (step.status !== PENDING) return requireSuccess(step, "RPC");
+      return schedule(() => finish(step));
     },
     close() {
       if (!handle) return;
-      memory.close();
-      api.zevm_node_destroy(handle);
+      const node = handle;
       handle = 0;
+      lifecycle.abort(new Error("ZEVM backend is closed"));
+      memory.close();
+      api.zevm_node_destroy(node);
       api = undefined;
     },
   };

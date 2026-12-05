@@ -1,6 +1,8 @@
 //! Operation-scoped HTTP replay for the single-threaded browser reactor.
 //! An unanswered request yields to the host. The next step consumes the same
 //! ordered transcript, including errors and POSTs, before issuing another request.
+//! `keyed` replays answer by request instead of by position, for callers such
+//! as fork reads that cache answers and skip already-fetched requests on retry.
 const std = @import("std");
 const http = @import("platform/http.zig");
 
@@ -26,6 +28,7 @@ pub const Replay = struct {
     bytes: usize = 0,
     pending: ?struct { json: []u8, response_limit: usize } = null,
     fault: ?anyerror = null,
+    keyed: bool = false,
 
     const vtable = http.HttpTransport.VTable{ .send = send };
     const allocator = std.heap.c_allocator;
@@ -38,7 +41,7 @@ pub const Replay = struct {
         for (self.entries.items) |entry| entry.deinit(allocator);
         self.entries.deinit(allocator);
         if (self.pending) |request| allocator.free(request.json);
-        self.* = .{};
+        self.* = .{ .keyed = self.keyed };
     }
 
     pub fn paused(self: *const Replay) bool {
@@ -72,7 +75,13 @@ pub const Replay = struct {
             self.fault = err;
             return error.OutOfMemory;
         };
-        if (self.cursor < self.entries.items.len) {
+        if (self.keyed) {
+            for (self.entries.items) |entry| {
+                if (!std.mem.eql(u8, entry.request_json, json)) continue;
+                allocator.free(json);
+                return readResponse(target_allocator, entry);
+            }
+        } else if (self.cursor < self.entries.items.len) {
             defer allocator.free(json);
             const entry = self.entries.items[self.cursor];
             self.cursor += 1;
@@ -152,4 +161,31 @@ test "browser HTTP replay sends one request per step and preserves ordered POST 
     replay.cursor = 0;
     try std.testing.expectError(error.InvalidResponse, transport.send(allocator, second));
     try std.testing.expectEqual(error.ReplayDiverged, replay.fault.?);
+}
+
+test "keyed browser HTTP replay answers by request and ignores order" {
+    var replay = Replay{ .keyed = true };
+    defer replay.reset();
+    const transport = replay.transport();
+    const allocator = std.testing.allocator;
+    const first = http.Request{ .method = .POST, .url = "https://rpc.example/", .body = "first" };
+    const second = http.Request{ .method = .POST, .url = first.url, .body = "second" };
+
+    try std.testing.expectError(error.TransportUnavailable, transport.send(allocator, first));
+    try replay.respond(200, "[]", "one");
+    try std.testing.expectError(error.TransportUnavailable, transport.send(allocator, second));
+    try replay.respond(200, "[]", "two");
+
+    // A retry that skips `first` still gets `second`'s answer.
+    var response = try transport.send(allocator, second);
+    defer response.deinit(allocator);
+    try std.testing.expectEqualStrings("two", response.body);
+    var again = try transport.send(allocator, first);
+    defer again.deinit(allocator);
+    try std.testing.expectEqualStrings("one", again.body);
+    try std.testing.expect(replay.fault == null);
+
+    replay.reset();
+    try std.testing.expect(replay.keyed);
+    try std.testing.expectEqual(@as(usize, 0), replay.entries.items.len);
 }

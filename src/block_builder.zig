@@ -304,6 +304,8 @@ pub const BuildBlockOptions = struct {
     storage_trie_cache: ?*StorageTrieCache = null,
     /// Optional caller-owned incremental account trie kept across blocks.
     account_trie_cache: ?*account_trie_cache.AccountTrieCache = null,
+    /// Expose the opt-in post-quantum precompiles to every transaction.
+    pq_precompiles: bool = false,
 
     /// The deposit contract this build reads EIP-6110 logs from.
     pub fn effectiveDepositContractAddress(self: BuildBlockOptions) primitives.Address {
@@ -563,6 +565,7 @@ pub fn buildBlockWithOptions(
             .max_fee_per_blob_gas = item.max_fee_per_blob_gas,
             .blob_versioned_hashes = item.blob_versioned_hashes,
             .hardfork_override = execution_fork,
+            .pq_precompiles = options.pq_precompiles,
             .remaining_block_gas = remaining,
             .canonical_tx_hash = item.tx_hash,
             .backend = options.backend,

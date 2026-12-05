@@ -137,6 +137,40 @@ pub const DEVNET_OSAKA_CHAIN_CONFIG = ChainConfig{
     .blob_schedule = BlobSchedule.empty,
 };
 
+/// Dev schedule with every hardfork through `fork` active from genesis and
+/// every later fork unscheduled. Starts from `DEVNET_OSAKA_CHAIN_CONFIG`, so
+/// BPO blob entries stay opt-in.
+pub fn chainConfigForHardfork(fork: primitives.Hardfork) ChainConfig {
+    var config = DEVNET_OSAKA_CHAIN_CONFIG;
+    const block_forks = [_]struct { primitives.Hardfork, *u64 }{
+        .{ .HOMESTEAD, &config.homestead_block },
+        .{ .DAO, &config.dao_block },
+        .{ .TANGERINE_WHISTLE, &config.tangerine_whistle_block },
+        .{ .SPURIOUS_DRAGON, &config.spurious_dragon_block },
+        .{ .BYZANTIUM, &config.byzantium_block },
+        .{ .CONSTANTINOPLE, &config.constantinople_block },
+        .{ .PETERSBURG, &config.petersburg_block },
+        .{ .ISTANBUL, &config.istanbul_block },
+        .{ .MUIR_GLACIER, &config.muir_glacier_block },
+        .{ .BERLIN, &config.berlin_block },
+        .{ .LONDON, &config.london_block },
+        .{ .ARROW_GLACIER, &config.arrow_glacier_block },
+        .{ .GRAY_GLACIER, &config.gray_glacier_block },
+        .{ .MERGE, &config.merge_block },
+        .{ .SHANGHAI, &config.shanghai_timestamp },
+        .{ .CANCUN, &config.cancun_timestamp },
+        .{ .PRAGUE, &config.prague_timestamp },
+        .{ .OSAKA, &config.osaka_timestamp },
+        .{ .AMSTERDAM, &config.amsterdam_timestamp },
+    };
+    for (block_forks) |entry| {
+        entry[1].* = if (fork.isAtLeast(entry[0])) 0 else UNSCHEDULED;
+    }
+    const resolved = resolveHardforkWithConfigPtr(&config, 0, 0);
+    std.debug.assert(resolved == fork or (fork.isAtLeast(.AMSTERDAM) and resolved == .AMSTERDAM));
+    return config;
+}
+
 pub const ChainConfig = struct {
     homestead_block: u64 = 1_150_000,
     dao_block: u64 = 1_920_000,
@@ -160,6 +194,9 @@ pub const ChainConfig = struct {
     cancun_timestamp: u64 = 1_710_338_135,
     prague_timestamp: u64 = 1_746_612_311,
     osaka_timestamp: u64 = 1_764_798_551,
+    /// Amsterdam (Glamsterdam). Unscheduled on every public network; dev
+    /// chains opt in with `chainConfigForHardfork(.AMSTERDAM)`.
+    amsterdam_timestamp: u64 = UNSCHEDULED,
     seconds_per_slot: u64 = 12,
     cancun_blob_config: BlobConfig = MAINNET_CANCUN_BLOB_CONFIG,
     prague_blob_config: BlobConfig = MAINNET_PRAGUE_BLOB_CONFIG,
@@ -229,6 +266,7 @@ pub fn validateForkOrderPtr(config: *const ChainConfig) ForkOrderError!void {
         config.cancun_timestamp,
         config.prague_timestamp,
         config.osaka_timestamp,
+        config.amsterdam_timestamp,
     };
     if (!isNonDecreasing(&timestamp_forks)) return error.UnorderedTimestampForks;
 
@@ -256,6 +294,7 @@ pub fn resolveHardforkWithConfig(config: ChainConfig, block_number: u64, timesta
 }
 
 pub fn resolveHardforkWithConfigPtr(config: *const ChainConfig, block_number: u64, timestamp: u64) primitives.Hardfork {
+    if (isActivated(timestamp, config.amsterdam_timestamp)) return .AMSTERDAM;
     if (isActivated(timestamp, config.osaka_timestamp)) return .OSAKA;
     if (isActivated(timestamp, config.prague_timestamp)) return .PRAGUE;
     if (isActivated(timestamp, config.cancun_timestamp)) return .CANCUN;
@@ -275,6 +314,34 @@ pub fn resolveHardforkWithConfigPtr(config: *const ChainConfig, block_number: u6
     if (isActivated(block_number, config.dao_block)) return .DAO;
     if (isActivated(block_number, config.homestead_block)) return .HOMESTEAD;
     return .FRONTIER;
+}
+
+test "chainConfigForHardfork activates the named fork at genesis and nothing later" {
+    const osaka = chainConfigForHardfork(.OSAKA);
+    try validateForkOrder(osaka);
+    try std.testing.expectEqual(primitives.Hardfork.OSAKA, resolveHardforkWithConfig(osaka, 0, 0));
+    try std.testing.expectEqual(primitives.Hardfork.OSAKA, resolveHardforkWithConfig(osaka, 1 << 40, 1 << 40));
+
+    const amsterdam = chainConfigForHardfork(.AMSTERDAM);
+    try validateForkOrder(amsterdam);
+    try std.testing.expectEqual(primitives.Hardfork.AMSTERDAM, resolveHardforkWithConfig(amsterdam, 0, 0));
+
+    const cancun = chainConfigForHardfork(.CANCUN);
+    try validateForkOrder(cancun);
+    try std.testing.expect(!cancun.hasPrague());
+    try std.testing.expectEqual(primitives.Hardfork.CANCUN, resolveHardforkWithConfig(cancun, 5, 5));
+
+    const berlin = chainConfigForHardfork(.BERLIN);
+    try validateForkOrder(berlin);
+    try std.testing.expectEqual(primitives.Hardfork.BERLIN, resolveHardforkWithConfig(berlin, 5, 5));
+    try std.testing.expectEqual(UNSCHEDULED, berlin.london_block);
+}
+
+test "amsterdam must not activate before osaka" {
+    var config = DEVNET_OSAKA_CHAIN_CONFIG;
+    config.osaka_timestamp = 10;
+    config.amsterdam_timestamp = 5;
+    try std.testing.expectError(error.UnorderedTimestampForks, validateForkOrder(config));
 }
 
 test "mainnet blob schedule matches EIP-7892 BPO1 and BPO2" {

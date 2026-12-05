@@ -27,7 +27,7 @@ for (let i = 0; i < args.length; i++) {
 assert.ok(Number.isSafeInteger(rounds) && rounds > 0, "--rounds must be a positive integer");
 
 const bytes = await readFile(wasmPath);
-const vectors = new URL("../../../../voltaire/packages/voltaire-zig/src/evm/precompiles/vectors/", import.meta.url);
+const vectors = new URL("../../../.deps/voltaire/packages/voltaire-zig/src/evm/precompiles/vectors/", import.meta.url);
 const vector = async (file, name) => {
   const text = await readFile(new URL(file, vectors), "utf8");
   const line = text.split("\n").find((entry) => entry.startsWith(`${name}|`));

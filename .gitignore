@@ -267,4 +267,4 @@ npm/platforms/*/LICENSE
 .uphill/
 
 # Native dependencies fetched by tools/checkout-native.sh
-/.deps/
+/.deps

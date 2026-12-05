@@ -43,6 +43,47 @@ pub fn executeWithPq(
     return execute(allocator, address, input, gas_limit, fork);
 }
 
+/// EVM precompile overrides for the opt-in post-quantum precompiles. Nodes
+/// with `post_quantum.enable_pq_precompiles` append these after any
+/// caller-supplied overrides.
+pub const pq_precompile_overrides = [_]guillotine_mini.PrecompileOverride{
+    .{ .address = post_quantum.NTT_ADDRESS, .execute = executeNttOverride },
+    .{ .address = post_quantum.LEAN_SPHINCS_ADDRESS, .execute = executeLeanSphincsOverride },
+};
+
+fn executeNttOverride(
+    _: ?*anyopaque,
+    allocator: std.mem.Allocator,
+    input: []const u8,
+    gas_limit: u64,
+) anyerror!guillotine_mini.PrecompileOutput {
+    const res = try post_quantum.executeNtt(allocator, input, gas_limit);
+    return .{ .output = res.output, .gas_used = res.gas_used, .success = true };
+}
+
+fn executeLeanSphincsOverride(
+    _: ?*anyopaque,
+    allocator: std.mem.Allocator,
+    input: []const u8,
+    gas_limit: u64,
+) anyerror!guillotine_mini.PrecompileOutput {
+    const res = try post_quantum.executeLeanSphincs(allocator, input, gas_limit);
+    return .{ .output = res.output, .gas_used = res.gas_used, .success = true };
+}
+
+test "pq precompile overrides dispatch NTT and reject malformed input" {
+    const allocator = std.testing.allocator;
+    try std.testing.expect(pq_precompile_overrides[0].address.equals(post_quantum.NTT_ADDRESS));
+    try std.testing.expect(pq_precompile_overrides[1].address.equals(post_quantum.LEAN_SPHINCS_ADDRESS));
+    var input = [_]u8{0} ** (2 + 512 * 2);
+    const out = try pq_precompile_overrides[0].execute(null, allocator, &input, 10_000);
+    defer allocator.free(out.output);
+    try std.testing.expect(out.success);
+    try std.testing.expectEqual(@as(usize, 1024), out.output.len);
+    const ntt = pq_precompile_overrides[0];
+    try std.testing.expectError(error.InvalidInput, ntt.execute(null, allocator, input[0..1], 10_000));
+}
+
 test "precompile_compat ecrecover rejects insufficient gas and invalid v values" {
     const allocator = std.testing.allocator;
     const ecrecover_addr = primitives.Address.fromU256(1);

@@ -31,6 +31,14 @@ checkImports(wasm);
 await testBlobTransaction();
 const node = await createWasmBackend({ wasm });
 const other = await createWasmBackend({ wasm, chainId: 1 });
+// Snake_case `chain_id` reaches the node; no camelCase default overwrites it.
+const snake = await createWasmBackend({ wasm, chain_id: 5 });
+assert.equal(JSON.parse(snake.rpc(JSON.stringify({ jsonrpc: "2.0", id: 1, method: "eth_chainId" }))).result, "0x5");
+snake.close();
+await assert.rejects(createWasmBackend({ wasm, chainId: 1, chain_id: 5 }), /chainId and chain_id disagree/);
+const both = await createWasmBackend({ wasm, chainId: 5, chain_id: 5 });
+assert.equal(JSON.parse(both.rpc(JSON.stringify({ jsonrpc: "2.0", id: 1, method: "eth_chainId" }))).result, "0x5");
+both.close();
 const address = "0x0000000000000000000000000000000000000123";
 const request = (method, params = []) => ({ jsonrpc: "2.0", id: 42, method, params });
 const rpc = (method, params) => JSON.parse(node.rpc(JSON.stringify(request(method, params))));
@@ -80,7 +88,7 @@ await testLightOnlyReactor();
 // verify the proof, and the reactor carries only the verify-only subset of the ceremony file.
 async function testBlobTransaction() {
   // Voltaire vendors execution-apis, so this needs no checkout beyond the pinned native dependencies.
-  const fixtures = new URL("../../../../voltaire/vendor/execution-apis/tests/", import.meta.url);
+  const fixtures = new URL("../../../.deps/voltaire/vendor/execution-apis/tests/", import.meta.url);
   const exchange = await readFile(new URL("eth_sendRawTransaction/send-blob-tx.io", fixtures), "utf8");
   const sent = JSON.parse(exchange.split("\n").find((line) => line.startsWith(">> ")).slice(3));
   const expected = JSON.parse(exchange.split("\n").find((line) => line.startsWith("<< ")).slice(3));
@@ -89,7 +97,7 @@ async function testBlobTransaction() {
 
   // The ceremony file lists 4096 Lagrange G1, 65 G2, then 4096 monomial G1 points.
   const setup = (await readFile(
-    new URL("../../../../voltaire/packages/voltaire-zig/lib/c-kzg-4844/src/trusted_setup.txt", import.meta.url),
+    new URL("../../../.deps/voltaire/packages/voltaire-zig/lib/c-kzg-4844/src/trusted_setup.txt", import.meta.url),
     "utf8",
   )).split(/\s+/);
   assert.deepEqual(setup.slice(0, 2), ["4096", "65"]);

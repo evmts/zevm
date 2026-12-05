@@ -50,12 +50,13 @@ pub const ForkSchedule = struct {
         };
         var schedule = ForkSchedule{};
         schedule.block_len = gather(&schedule.block_buffer, &block_forks, 0);
-        var time_forks: [4 + hardfork_schedule.MAX_BLOB_SCHEDULE_ENTRIES]u64 = undefined;
+        var time_forks: [5 + hardfork_schedule.MAX_BLOB_SCHEDULE_ENTRIES]u64 = undefined;
         time_forks[0] = config.shanghai_timestamp;
         time_forks[1] = config.cancun_timestamp;
         time_forks[2] = config.prague_timestamp;
         time_forks[3] = config.osaka_timestamp;
-        var count: usize = 4;
+        time_forks[4] = config.amsterdam_timestamp;
+        var count: usize = 5;
         if (config.hasOsaka()) {
             for (config.blob_schedule.entries()) |entry| {
                 time_forks[count] = entry.timestamp;

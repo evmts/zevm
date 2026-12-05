@@ -1,12 +1,50 @@
 export type WasmSource = BufferSource | WebAssembly.Module;
 
+/** Fork names accepted by `zevm_node_create`, case-insensitive. */
+export type WasmHardfork =
+  | "frontier" | "homestead" | "dao" | "tangerineWhistle" | "spuriousDragon" | "byzantium"
+  | "constantinople" | "petersburg" | "istanbul" | "muirGlacier" | "berlin" | "london"
+  | "arrowGlacier" | "grayGlacier" | "merge" | "paris" | "shanghai" | "cancun" | "prague"
+  | "osaka" | "amsterdam" | "glamsterdam" | "bogota" | "hegota";
+
+export interface WasmPostQuantumOptions {
+  /**
+   * The node's EIP-8141 capability flag, reported as
+   * `postQuantum.enableEip8141` by `zevm_nodeInfo`. It does not enable frame
+   * transactions yet: ZEVM rejects frame transactions with every
+   * setting. Defaults to on for `bogota` / `hegota`.
+   */
+  enableEip8141?: boolean;
+  /** Opt-in post-quantum precompiles `0x0203` (NTT) and `0x0204` (LeanSphincs). Defaults to off. */
+  enablePqPrecompiles?: boolean;
+}
+
+export interface WasmForkOptions {
+  /** Upstream HTTP(S) JSON-RPC URL. Requests go through `fetch`. */
+  url: string;
+  /** Pinned upstream block. Defaults to `latest`. */
+  blockNumber?: number | bigint;
+}
+
 export interface WasmBackendOptions {
   chainId?: number;
+  /** Activates every fork through this one at genesis. Defaults to Cancun. */
+  hardfork?: WasmHardfork;
+  postQuantum?: WasmPostQuantumOptions;
+  /** Fork upstream state lazily over `fetch`. `anvil_reset` can also enable forking later. */
+  fork?: WasmForkOptions;
+  /** Used for the wasm asset and upstream fork reads. Defaults to `globalThis.fetch`. */
+  fetch?: typeof globalThis.fetch;
   wasm?: WasmSource;
 }
 
 export interface WasmBackend {
-  rpc(json: string): string | null;
+  /**
+   * Runs one JSON-RPC request or batch. Returns synchronously unless the
+   * request needs uncached upstream fork data or an earlier request is still
+   * fetching; then it returns a promise. Requests run in call order.
+   */
+  rpc(json: string): string | null | Promise<string | null>;
   close(): void;
 }
 
