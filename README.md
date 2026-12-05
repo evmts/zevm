@@ -25,12 +25,12 @@ ZEVM is version `0.1.0` and under active development. Read this table before you
 
 | Area | What is validated today | What is not |
 | --- | --- | --- |
-| EVM and state transition | Full **Guillotine** is the default 64-bit native EVM backend (`guillotine-mini` stays default for 32-bit/WASM and opcode-level inspector tracing). **37,724 / 37,724 (100.00%)** Ethereum `GeneralStateTests` pass across Cancun (19,732/19,732) and Prague (17,992/17,992); see [`tools/latest_fork_state_baseline.json`](./tools/latest_fork_state_baseline.json) and [Latest Fork State Tests](./docs/reference/latest-fork-state-tests.md). Blockchain, transaction, difficulty, EOF, trie, RLP, and ABI fixture suites run under `zig build verify` | Osaka state fixtures are not in the gate yet |
+| EVM and state transition | Full **Guillotine** is the default 64-bit native EVM backend (`guillotine-mini` stays default for 32-bit/WASM and opcode-level inspector tracing). **37,724 / 37,724 (100.00%)** Ethereum `GeneralStateTests` pass across Cancun (19,732/19,732) and Prague (17,992/17,992); see [`tools/latest_fork_state_baseline.json`](./tools/latest_fork_state_baseline.json) and [Latest Fork State Tests](./docs/reference/latest-fork-state-tests.md). Blockchain, transaction, difficulty, EOF, trie, RLP, and ABI fixture suites run under `zig build verify`. Opt-in post-quantum precompiles (`0x0203` negacyclic NTT, `0x0204` LeanSphincs V2 128-bit) and `AMSTERDAM`/`BOGOTA` (`EIP-8141`) mapping are available; see [Post-Quantum & Hegotá Readiness](./docs/concepts/post-quantum.mdx) | Osaka state fixtures are not in the gate yet |
 | Dev node and JSON-RPC | Unit, integration, and fuzz suites; Hive `ethereum/rpc-compat` smoke; WebSocket `eth_subscribe` in both trusted and light modes; past-block `eth_call`/`eth_estimateGas`/`eth_createAccessList` | |
 | Engine API | Unit, fuzz, and cross-client sealed-payload consensus tests against Reth, Geth, and Nethermind; P2P ancestor backfill on unknown parents | The Hive `engine` and `consensus` simulators are not wired into CI |
-| devp2p (`discv4`, RLPx, `eth/68`, `snap/1`) | Protocol test vectors, multi-peer coordinated header/body/receipt downloader, `snap/1` serving + client + trie healing, `--snap` and `--fork-policy`, and multi-peer loopback sync + transaction-gossip tests | **Not validated against public-network peers**; live `snap/1` state adoption into `StateManager` awaits address-keyed import |
-| `--network mainnet\|sepolia\|hoodi` presets | Embedded hash-verified genesis blocks, fork IDs, blob schedules, and bootnode lists checked against well-known values in tests | **Syncing a public network end to end is not validated** |
-| `--datadir` persistence | Pure-Zig crash-safe ordered LSM KV store (`<datadir>/kv/`) with WAL+SSTable crash-injection tests, reverse changesets, history index (`--history-retention`, default 10,064 blocks), automatic v1→v2 migration, and O(diff) Engine FCU persistence (0 blocks lost across cold restart) | Live world state is still hydrated into Voltaire's in-memory `StateManager`; larger-than-RAM on-disk trie paging is not yet implemented |
+| devp2p (`discv4`, RLPx, `eth/69`, `eth/68`, `snap/1`) | Protocol test vectors, `eth/69` (EIP-7642) `Status69` / `BlockRangeUpdate` / bloom-less receipts with `eth/68` fallback, multi-peer coordinated header/body/receipt downloader, zero-RAM `FlatDb` `snap/1` serving + client + trie healing + zero-preimage-gap pivot adoption (`FlatSnapSink`), `--snap`, `--sync-mode`, `--era1-dir`, `--fork-policy`, and multi-peer loopback sync + transaction-gossip tests | **Not validated against public-network peers** |
+| `--network mainnet\|sepolia\|hoodi` presets | Embedded hash-verified genesis blocks, fork IDs, blob schedules, and bootnode lists checked against well-known values in tests; pre-Merge `era1` import (`--era1-dir`) with EIP-779 Mainnet DAO transition | **Syncing a public network end to end is not validated** |
+| `--datadir` persistence | Full nodes (`--network`) default to file-backed `~/.zevm/<network>` using a 12-column pure-Zig LSM (`NativeFlatKv`), hashed `FlatDB` + `LayerTree` O(1) reorgs, HalfPath on-disk `PathTrie`, and zero startup RAM state hydration; dev-mode `--datadir` retains WAL+SSTable crash-safe LSM persistence, reverse changesets, history index (`--history-retention`, default 10,064 blocks), automatic v1→v2 migration, and O(diff) Engine FCU persistence (0 blocks lost across cold restart) | Multi-hundred-GB mainnet state stress benchmarks are not published yet |
 | Light mode | Proof and consensus verification unit and fuzz tests, `eth_subscribe` (`newHeads`, `logs`), `eth_feeHistory`, multi-endpoint fallback (up to 8 URLs), exponential-backoff auto-recovery, checkpoint persistence, and Node + headless Chromium WASM smoke | |
 
 ## Install
@@ -139,10 +139,10 @@ Missing state is read from the upstream RPC; writes and mining stay local. Add `
 | --- | --- |
 | `--network mainnet\|sepolia\|hoodi` | Sets the chain id, the hash-verified genesis block, the hardfork and blob schedule, the fork ID, and the default bootnodes |
 | `--engine-port`, `--engine-host`, `--authrpc.jwtsecret` | Opens the Engine API listener for a consensus client. JWT (HS256) is required; without a secret file ZEVM creates one at `.zevm/jwtsecret` |
-| `--p2p-port`, `--bootnodes`, `--max-peers`, `--snap`, `--fork-policy` | Turns on devp2p: `discv4` discovery, RLPx, `eth/68` multi-peer block sync + tx gossip, `snap/1` state sync/serving, and Engine ancestor backfill. P2P is off unless one of these is set |
-| `--datadir`, `--history-retention` | Persists state, canonical blocks, receipts, and reverse changesets in a crash-safe pure-Zig LSM KV store (`<datadir>/kv/`) and serves past-block reads without genesis replay |
+| `--p2p-port`, `--bootnodes`, `--max-peers`, `--snap`, `--sync-mode`, `--fork-policy` | Turns on devp2p: `discv4` discovery, RLPx, `eth/69` / `eth/68` multi-peer block sync + tx gossip, `snap/1` state sync/serving with zero-preimage-gap `FlatDB` adoption, and Engine ancestor backfill. P2P is off unless one of these is set |
+| `--datadir`, `--cache-mb`, `--era1-dir`, `--in-memory`, `--history-retention` | Persists flat state, HalfPath on-disk `PathTrie`, canonical blocks, receipts, and reverse changesets in a 12-column pure-Zig LSM (`NativeFlatKv`), optionally imports pre-Merge `.era1` archives, and serves past-block reads without genesis replay |
 
-Public-network sync is not validated yet; see [Status](#status). Custom networks use `--chain-id` with `--genesis` and explicit `--bootnodes`.
+Public-network sync is not validated yet; see [Status](#status), [Run Full Node](./docs/quickstart/run-full-node.mdx), and [Storage & Sync Architecture](./docs/concepts/storage-and-sync.mdx). Custom networks use `--chain-id` with `--genesis` and explicit `--bootnodes`.
 
 ### Light client
 
@@ -165,7 +165,7 @@ Light mode follows the beacon chain's sync committee from a checkpoint, then ans
 | Dev controls | `anvil_*`, `hardhat_*`, `evm_*`, and `zevm_*`: impersonation, snapshots, state overrides, time travel, mining control, runtime fork reset |
 | `txpool_*`, `net_*`, `web3_*`, `admin_nodeInfo` | Pool inspection, peer count, client version, node identity |
 | Engine API | `engine_newPayloadV1`-`V5`, `engine_forkchoiceUpdatedV1`-`V4`, `engine_getPayloadV1`-`V6`, payload bodies, blobs, and capability exchange, on a separate JWT-authenticated port |
-| Hardforks | Frontier through Osaka, including the EIP-7892 blob-parameter schedule |
+| Hardforks | Frontier through Osaka (including EIP-7892 BPO blob schedules), plus Amsterdam/Bogotá (`EIP-8141`) fork mapping and opt-in PQ precompiles (`0x0203`–`0x0204`); see [Post-Quantum & Hegotá Readiness](./docs/concepts/post-quantum.mdx) |
 
 The exact method list, parameters, and error codes are in [docs/specs/json-rpc-contract.md](./docs/specs/json-rpc-contract.md). [Method Support By Mode](./docs/concepts/method-support-by-mode.mdx) shows which mode serves what. There is no IPC transport.
 
@@ -210,7 +210,8 @@ The exact method list, parameters, and error codes are in [docs/specs/json-rpc-c
 
 The docs are authored under [docs/](./docs/) and published at <https://zevm.sh/docs>. Start with:
 
-- [Installation](./docs/quickstart/installation.mdx), [Run Trusted Mode](./docs/quickstart/run-trusted-mode.mdx), [Forked Dev Node](./docs/quickstart/forked-dev-node.mdx), [Run Light Mode](./docs/quickstart/run-light-mode.mdx)
+- [Installation](./docs/quickstart/installation.mdx), [Run Trusted Mode](./docs/quickstart/run-trusted-mode.mdx), [Run Full Node](./docs/quickstart/run-full-node.mdx), [Forked Dev Node](./docs/quickstart/forked-dev-node.mdx), [Run Light Mode](./docs/quickstart/run-light-mode.mdx)
+- [Storage & Sync Architecture](./docs/concepts/storage-and-sync.mdx) and [Post-Quantum & Hegotá Readiness](./docs/concepts/post-quantum.mdx)
 - [Trusted-Mode Configuration](./docs/reference/configuration/trusted-mode.mdx) and [Light-Mode Configuration](./docs/reference/configuration/light-mode.mdx): every flag and config-file key
 - [docs/specs/prd.md](./docs/specs/prd.md): product, startup, runtime, release, and qualification contract
 - [docs/specs/json-rpc-contract.md](./docs/specs/json-rpc-contract.md): exact JSON-RPC methods, params, payloads, selectors, and errors

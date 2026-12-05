@@ -5,7 +5,7 @@ tags: [overview, index, zevm, smithers]
 
 # ZEVM Overview
 
-ZEVM (`evmts/zevm`) is an embeddable Zig Ethereum execution and proof-backed light-client node built on pinned sources of Voltaire (`evmts/voltaire`) and Guillotine Mini (`evmts/guillotine-mini`). It exposes one shared native core through a CLI binary, a C ABI (`include/zevm.h`), Node-API bindings (`@evmts/zevm` across 11 platforms), and a browser WebAssembly build.
+ZEVM (`evmts/zevm`) is an embeddable Zig Ethereum execution and proof-backed light-client node built on pinned sources of Voltaire (`evmts/voltaire`), full Guillotine (`evmts/guillotine`, default 64-bit native EVM backend), and Guillotine Mini (`evmts/guillotine-mini`, default for 32-bit/WASM and opcode-level inspector tracing). It exposes one shared native core through a CLI binary, a C ABI (`include/zevm.h`), Node-API bindings (`@evmts/zevm` across 11 platforms), and a browser WebAssembly build.
 
 ## Runtime Modes
 
@@ -23,7 +23,7 @@ Forking is a trusted-mode configuration, not a separate runtime mode.
 - [[Beacon-Light-Client]]: sync-committee BLS verification, checkpoints, and MPT state proofs
 - [[P2P-Sync]]: multi-peer block download, snap/1 serving and state sync, Engine ancestor backfill
 - [[ExEx-and-Rebase-Fork]]: Execution Extensions event streams and upstream-following rebase forks
-- [[Formal-Verification-and-Fuzzing]]: Lean 4 reference spec, 140k differential fuzz cases, and 30 Zig fuzz targets
+- [[Formal-Verification-and-Fuzzing]]: Lean 4 reference spec (92 theorems, 0 `sorry`), 140k differential fuzz cases, and 50 Zig fuzz targets
 - [[Native-Bindings-and-Releases]]: C ABI, N-API 11-platform matrix, WASM, and reproducible release tuples
 - [[Smithers-Factory-and-Trust]]: Smithers Cloud factory, shared cache trust boundary, Lighthouse backpressure, and MCP auth
 - [[Mythical-History]]: clean architectural evolution of ZEVM from initial prototype to native Zig 0.1.0
