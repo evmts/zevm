@@ -14,6 +14,7 @@ const light_proof = @import("../../light_proof.zig");
 const hardfork_schedule = @import("../../hardfork_schedule.zig");
 const light_heads = @import("../../light_query_head.zig");
 const rpc_parse = @import("../parse.zig");
+const trace_call = @import("trace_call.zig");
 
 pub const MODE_UNSUPPORTED_ERROR_CODE: i32 = -32010;
 pub const MODE_UNSUPPORTED_MESSAGE = "mode-unsupported";
@@ -89,6 +90,7 @@ const ExecutionResult = struct {
     success: bool = true,
     output: []u8,
     gas_used: u64,
+    refund_counter: u64 = 0,
 
     fn deinit(self: *ExecutionResult, allocator: std.mem.Allocator) void {
         allocator.free(self.output);
@@ -421,6 +423,9 @@ fn runSimulation(
 pub fn handleDebugTraceCall(allocator: std.mem.Allocator, rt: *runtime.NodeRuntime, params: ?std.json.Value) !std.json.Value {
     const items = try paramsArrayItems(params);
     if (items.len < 2 or items.len > 3) return error.InvalidParams;
+    if (items.len == 3 and items[2] == .object and items[2].object.contains("tracer")) {
+        return trace_call.handle(allocator, rt, items);
+    }
     var tx = try parseTransactionRequest(allocator, items[0]);
     defer tx.deinit(allocator);
     const selected = try resolveTrustedBlockSelector(rt, items[1]);
@@ -461,6 +466,68 @@ pub fn handleDebugTraceCall(allocator: std.mem.Allocator, rt: *runtime.NodeRunti
     // numbers into scalars without freeing their token allocation otherwise.
     // ResponseEnvelope frees number_string and serializes it as a JSON number.
     return std.json.parseFromSliceLeaky(std.json.Value, allocator, json, .{ .allocate = .alloc_always, .parse_numbers = false });
+}
+
+/// One debug_traceCall execution observed by a native tracer.
+pub const TracedCall = struct {
+    success: bool,
+    output: []u8,
+    gas_used: u64,
+    gas_limit: u64,
+    from: primitives.Address,
+    to: ?primitives.Address,
+    coinbase: primitives.Address,
+    value: u256,
+
+    pub fn deinit(self: *TracedCall, allocator: std.mem.Allocator) void {
+        allocator.free(self.output);
+    }
+};
+
+pub const TracedCallOptions = struct {
+    inspector: guillotine_mini.Inspector,
+    /// Keep the writes in `rt.state`. The caller checkpoints `rt.state` first
+    /// and reverts it after reading the post-state.
+    persist_state: bool = false,
+    /// Bump the sender nonce for a call, as a mined transaction would.
+    increment_nonce: bool = false,
+};
+
+/// Execute the debug_traceCall request `tx_value` at block `block_value` with
+/// `options.inspector` attached. A failed execution still returns a result.
+pub fn executeTracedCall(
+    allocator: std.mem.Allocator,
+    rt: *runtime.NodeRuntime,
+    tx_value: std.json.Value,
+    block_value: std.json.Value,
+    options: TracedCallOptions,
+) !TracedCall {
+    var tx = try parseTransactionRequest(allocator, tx_value);
+    defer tx.deinit(allocator);
+    const selected = try resolveTrustedBlockSelector(rt, block_value);
+    try ensureCurrentStateSelector(rt, selected);
+    var hashes: [256][32]u8 = undefined;
+    const ctx = try blockContext(rt, selected, &hashes);
+    const gas_limit = gasLimit(tx, ctx);
+    const hardfork = rt.hardforkForBlockContext(ctx);
+    const gas_floor = try tx_processor.transactionGasFloorForFork(tx.data, hardfork);
+    const result = try executeOnceWithOptions(allocator, rt, tx, ctx, gas_limit, .{
+        .inspector = options.inspector,
+        .allow_failure = true,
+        .persist_state = options.persist_state,
+        .increment_nonce = options.increment_nonce,
+        .capture_console_logs = false,
+    });
+    return .{
+        .success = result.success,
+        .output = result.output,
+        .gas_used = tx_processor.effectiveGasUsed(result.gas_used, gas_floor, result.refund_counter, hardfork),
+        .gas_limit = gas_limit,
+        .from = tx.from orelse primitives.Address.ZERO_ADDRESS,
+        .to = tx.to,
+        .coinbase = ctx.block_coinbase,
+        .value = tx.value,
+    };
 }
 
 pub fn traceBudgetExceeded() error{SimulationRpcError} {
@@ -2516,6 +2583,7 @@ fn executeCall(
         .success = owned.success,
         .output = try allocator.dupe(u8, owned.output),
         .gas_used = intrinsic + gas_consumed,
+        .refund_counter = if (owned.success) owned.refund_counter else 0,
     };
 }
 
@@ -2552,6 +2620,7 @@ fn executeCreate(
         // must return the constructor output, which is the installed code.
         .output = try allocator.dupe(u8, if (result.success) host.getCode(result.address) else result.output),
         .gas_used = intrinsic + gas_consumed,
+        .refund_counter = if (result.success) evm.get_effective_refund() else 0,
     };
 }
 

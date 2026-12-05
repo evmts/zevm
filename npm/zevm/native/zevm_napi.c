@@ -17,6 +17,7 @@ typedef struct {
 extern napi_status napi_type_tag_object(napi_env env, napi_value value, const zevm_napi_type_tag* type_tag);
 extern napi_status napi_check_object_type_tag(napi_env env, napi_value value, const zevm_napi_type_tag* type_tag, bool* result);
 extern napi_status napi_is_exception_pending(napi_env env, bool* result);
+extern napi_status napi_get_and_clear_last_exception(napi_env env, napi_value* result);
 
 #define ZEVM_NAPI_AUTO_LENGTH ((size_t)-1)
 #define ZEVM_MAX_SAFE_JS_INTEGER 9007199254740991.0
@@ -36,9 +37,24 @@ typedef struct {
   ZevmHandle* handle;
 } ZevmNativeHandle;
 
+/* Lifetime of a node wrapper shared by the JS External and async work.
+ *
+ * At most one nodeRpcAsync request runs per node (`in_flight`). While it runs
+ * the worker thread owns `node`, so main-thread entry points never touch it:
+ * nodeRpc and nodeRpcAsync fail fast with ZEVM_BUSY, and nodeDestroy only sets
+ * `close_requested`. The async complete callback (main thread) then destroys
+ * the node. The async request holds a strong reference to the External, so
+ * the GC finalizer cannot run mid-request; if environment teardown finalizes
+ * it anyway, `finalized` hands ownership of the wrapper to the complete
+ * callback (or leaks it if Node never runs that callback, which is safe). */
 typedef struct {
   ZevmNode* node;
+  bool in_flight;
+  bool close_requested;
+  bool finalized;
 } ZevmExecutionHandle;
+
+#define ZEVM_BUSY_MESSAGE "ZEVM node is busy with an in-flight rpcAsync request"
 
 /* Throwing is the last action on a failure path. If the throw itself fails an
  * exception is already pending, and there is nothing further to report. */
@@ -643,10 +659,13 @@ static void finalize_node(napi_env env, void* data, void* hint) {
   (void)env;
   (void)hint;
   ZevmExecutionHandle* wrapper = (ZevmExecutionHandle*)data;
-  if (wrapper != NULL) {
-    zevm_node_destroy(wrapper->node);
-    free(wrapper);
+  if (wrapper == NULL) return;
+  if (wrapper->in_flight) {
+    wrapper->finalized = true;
+    return;
   }
+  zevm_node_destroy(wrapper->node);
+  free(wrapper);
 }
 
 static ZevmExecutionHandle* execution_handle(napi_env env, napi_value value) {
@@ -676,6 +695,9 @@ static napi_value node_create(napi_env env, napi_callback_info info) {
     return NULL;
   }
   wrapper->node = node;
+  wrapper->in_flight = false;
+  wrapper->close_requested = false;
+  wrapper->finalized = false;
   return make_tagged_external(env, wrapper, finalize_node, &ZEVM_NODE_HANDLE_TAG);
 }
 
@@ -683,22 +705,37 @@ static napi_value node_destroy(napi_env env, napi_callback_info info) {
   napi_value argv[1];
   if (!get_args(env, info, 1, argv)) return NULL;
   ZevmExecutionHandle* wrapper = execution_handle(env, argv[0]);
-  if (wrapper != NULL) {
-    zevm_node_destroy(wrapper->node);
-    wrapper->node = NULL;
+  if (wrapper == NULL) return NULL;
+  if (wrapper->in_flight) {
+    /* The worker still uses the node: the async complete callback frees it. */
+    wrapper->close_requested = true;
+    return NULL;
   }
+  zevm_node_destroy(wrapper->node);
+  wrapper->node = NULL;
   return NULL;
+}
+
+/* Returns the wrapper only when it can accept a request now. */
+static ZevmExecutionHandle* ready_execution_handle(napi_env env, napi_value value) {
+  ZevmExecutionHandle* wrapper = execution_handle(env, value);
+  if (wrapper == NULL) return NULL;
+  if (wrapper->node == NULL || wrapper->close_requested) {
+    throw_error(env, "ZEVM_CLOSED", "node is closed");
+    return NULL;
+  }
+  if (wrapper->in_flight) {
+    throw_error(env, "ZEVM_BUSY", ZEVM_BUSY_MESSAGE);
+    return NULL;
+  }
+  return wrapper;
 }
 
 static napi_value node_rpc(napi_env env, napi_callback_info info) {
   napi_value argv[2];
   if (!get_args(env, info, 2, argv)) return NULL;
-  ZevmExecutionHandle* wrapper = execution_handle(env, argv[0]);
+  ZevmExecutionHandle* wrapper = ready_execution_handle(env, argv[0]);
   if (wrapper == NULL) return NULL;
-  if (wrapper->node == NULL) {
-    throw_error(env, "ZEVM_CLOSED", "node is closed");
-    return NULL;
-  }
   ZevmString request;
   if (!get_string(env, argv[1], &request)) return NULL;
   unsigned char* response = NULL;
@@ -714,11 +751,164 @@ static napi_value node_rpc(napi_env env, napi_callback_info info) {
   return result;
 }
 
+typedef struct {
+  ZevmExecutionHandle* wrapper;
+  napi_ref handle_ref;
+  napi_deferred deferred;
+  napi_async_work work;
+  char* request;
+  size_t request_len;
+  unsigned char* response;
+  size_t response_len;
+  int code;
+} ZevmRpcAsyncWork;
+
+/* Worker thread: touches only the node and owned buffers, never napi_env. */
+static void node_rpc_async_execute(napi_env env, void* data) {
+  (void)env;
+  ZevmRpcAsyncWork* job = (ZevmRpcAsyncWork*)data;
+  job->code = zevm_node_rpc(job->wrapper->node, job->request, job->request_len, &job->response, &job->response_len);
+}
+
+static napi_value make_error_value(napi_env env, const char* code, const char* message) {
+  napi_value code_value = make_string(env, code, ZEVM_NAPI_AUTO_LENGTH);
+  if (code_value == NULL) return NULL;
+  napi_value message_value = make_string(env, message, ZEVM_NAPI_AUTO_LENGTH);
+  if (message_value == NULL) return NULL;
+  napi_value error = NULL;
+  napi_status status = napi_create_error(env, code_value, message_value, &error);
+  return checked(env, status, error, "napi_create_error");
+}
+
+static napi_value take_pending_exception(napi_env env) {
+  bool pending = false;
+  napi_value exception = NULL;
+  if (napi_is_exception_pending(env, &pending) != napi_ok || !pending) return NULL;
+  if (napi_get_and_clear_last_exception(env, &exception) != napi_ok) return NULL;
+  return exception;
+}
+
+static void reject_rpc_async(napi_env env, napi_deferred deferred, const char* code, const char* message) {
+  napi_value reason = take_pending_exception(env);
+  if (reason == NULL) reason = make_error_value(env, code, message);
+  if (reason == NULL) reason = take_pending_exception(env);
+  if (reason == NULL) (void)napi_get_undefined(env, &reason);
+  if (reason != NULL) (void)napi_reject_deferred(env, deferred, reason);
+}
+
+static void release_rpc_async_handle(ZevmExecutionHandle* wrapper) {
+  wrapper->in_flight = false;
+  if (wrapper->close_requested || wrapper->finalized) {
+    zevm_node_destroy(wrapper->node);
+    wrapper->node = NULL;
+  }
+  if (wrapper->finalized) free(wrapper);
+}
+
+static void free_rpc_async_job(napi_env env, ZevmRpcAsyncWork* job) {
+  if (job->work != NULL) (void)napi_delete_async_work(env, job->work);
+  if (job->handle_ref != NULL) (void)napi_delete_reference(env, job->handle_ref);
+  free(job->request);
+  free(job);
+}
+
+static void queue_rpc_async(napi_env env, ZevmRpcAsyncWork* job) {
+  if (napi_queue_async_work(env, job->work) != napi_ok) {
+    reject_rpc_async(env, job->deferred, "ZEVM_NAPI_ERROR", "napi_queue_async_work failed");
+    release_rpc_async_handle(job->wrapper);
+    free_rpc_async_job(env, job);
+  }
+}
+
+/* Main thread: settles the promise, then finishes any close or finalize that
+ * arrived while the worker owned the node. */
+static void node_rpc_async_complete(napi_env env, napi_status work_status, void* data) {
+  ZevmRpcAsyncWork* job = (ZevmRpcAsyncWork*)data;
+  if (work_status == napi_cancelled) {
+    reject_rpc_async(env, job->deferred, "ZEVM_CANCELLED", "rpcAsync request was cancelled");
+  } else if (work_status != napi_ok || job->code != ZEVM_OK) {
+    int code = work_status != napi_ok ? ZEVM_ERR_INTERNAL : job->code;
+    reject_rpc_async(env, job->deferred, "ZEVM_RPC_FAILED", zevm_error_message(code));
+  } else {
+    napi_value result = job->response == NULL ? make_null(env)
+                                             : make_string(env, (const char*)job->response, job->response_len);
+    if (result != NULL) (void)napi_resolve_deferred(env, job->deferred, result);
+    else reject_rpc_async(env, job->deferred, "ZEVM_NAPI_ERROR", "failed to create rpcAsync result");
+  }
+
+  zevm_node_free_response(job->response, job->response_len);
+  release_rpc_async_handle(job->wrapper);
+  free_rpc_async_job(env, job);
+}
+
+/* Copies the request into owned memory so the worker never reads JS memory. */
+static bool rpc_async_job_init(napi_env env, napi_value handle, napi_value request_value, ZevmRpcAsyncWork* job) {
+  ZevmString request;
+  if (!get_string(env, request_value, &request)) return false;
+  job->request = (char*)malloc(request.len + 1);
+  if (job->request == NULL) {
+    zevm_string_free(&request);
+    throw_error(env, "ZEVM_OOM", "allocation failed");
+    return false;
+  }
+  memcpy(job->request, request.data, request.len + 1);
+  job->request_len = request.len;
+  zevm_string_free(&request);
+
+  napi_status status = napi_create_reference(env, handle, 1, &job->handle_ref);
+  if (status != napi_ok) {
+    throw_status(env, status, "napi_create_reference");
+    return false;
+  }
+  napi_value name = make_string(env, "zevm.nodeRpcAsync", ZEVM_NAPI_AUTO_LENGTH);
+  if (name == NULL) return false;
+  status = napi_create_async_work(env, NULL, name, node_rpc_async_execute, node_rpc_async_complete, job, &job->work);
+  if (status != napi_ok) {
+    throw_status(env, status, "napi_create_async_work");
+    return false;
+  }
+  return true;
+}
+
+/* nodeRpcAsync(handle, json): Promise<string | null>. Runs zevm_node_rpc on the
+ * libuv thread pool. Argument, closed, and busy errors throw synchronously. */
+static napi_value node_rpc_async(napi_env env, napi_callback_info info) {
+  napi_value argv[2];
+  if (!get_args(env, info, 2, argv)) return NULL;
+  ZevmExecutionHandle* wrapper = ready_execution_handle(env, argv[0]);
+  if (wrapper == NULL) return NULL;
+
+  ZevmRpcAsyncWork* job = (ZevmRpcAsyncWork*)calloc(1, sizeof(*job));
+  if (job == NULL) {
+    throw_error(env, "ZEVM_OOM", "allocation failed");
+    return NULL;
+  }
+  job->wrapper = wrapper;
+  /* Promise and async-work initialization can synchronously run async_hooks. */
+  wrapper->in_flight = true;
+  if (!rpc_async_job_init(env, argv[0], argv[1], job)) {
+    release_rpc_async_handle(wrapper);
+    free_rpc_async_job(env, job);
+    return NULL;
+  }
+  napi_value promise = NULL;
+  napi_status status = napi_create_promise(env, &job->deferred, &promise);
+  if (status != napi_ok) {
+    release_rpc_async_handle(wrapper);
+    free_rpc_async_job(env, job);
+    throw_status(env, status, "napi_create_promise");
+    return NULL;
+  }
+  queue_rpc_async(env, job);
+  return promise;
+}
+
 NAPI_MODULE_EXPORT napi_value napi_register_module_v1(napi_env env, napi_value exports) {
   napi_property_descriptor descriptors[] = {
     {"nodeCreate", NULL, node_create, NULL, NULL, NULL, napi_default, NULL},
     {"nodeDestroy", NULL, node_destroy, NULL, NULL, NULL, napi_default, NULL},
     {"nodeRpc", NULL, node_rpc, NULL, NULL, NULL, napi_default, NULL},
+    {"nodeRpcAsync", NULL, node_rpc_async, NULL, NULL, NULL, napi_default, NULL},
     {"abiVersion", NULL, abi_version, NULL, NULL, NULL, napi_default, NULL},
     {"version", NULL, version, NULL, NULL, NULL, napi_default, NULL},
     {"errorMessage", NULL, error_message, NULL, NULL, NULL, napi_default, NULL},

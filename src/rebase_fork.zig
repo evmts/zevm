@@ -11,7 +11,8 @@
 //! - `RebaseTracker.planReplay` marks each local tx `.carry_forward` (reuse its
 //!   cached deltas, skip execution) or `.reexecute`. Taint cascades in order: a
 //!   re-executed tx adds its writes to the working diff, so later txs that read
-//!   or write those keys re-execute too.
+//!   or write those keys re-execute too. This plan assumes the block context is
+//!   held fixed. Fork follow re-executes all local transactions on advancement.
 //! - `RebaseTracker.startPolling` runs a background loop that calls a supplied
 //!   poll function every `poll_interval_ms` until `stopPolling`.
 //!

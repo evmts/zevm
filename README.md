@@ -125,7 +125,13 @@ curl -s -X POST -H 'content-type: application/json' \
 ./zig-out/bin/zevm --fork-url "$RPC_URL" --fork-block-number 21000000
 ```
 
-Missing state is read from the upstream RPC; writes and mining stay local. Add `--fork-follow` to move the fork base to each new upstream head and replay local transactions on top. `--datadir` cannot be combined with forking.
+Missing state is read from the upstream RPC; writes and mining stay local. The local chain starts at the fork block: `eth_blockNumber` returns `21000000`, `NUMBER` and `TIMESTAMP` match that upstream block, and the next mined block is `21000001`. Add `--fork-follow` to move the fork base to each new upstream head and replay local transactions on top. `--datadir` cannot be combined with forking.
+
+At runtime, `anvil_reset` re-forks and can cache pinned upstream reads on disk, so test suites stop re-fetching the same accounts and storage:
+
+```json
+{"method":"anvil_reset","params":[{"forking":{"jsonRpcUrl":"https://...","blockNumber":21000000,"cacheDir":".zevm-fork-cache"}}]}
+```
 
 ### Full node
 
@@ -161,7 +167,7 @@ Light mode follows the beacon chain's sync committee from a checkpoint, then ans
 | HTTP JSON-RPC | `POST /`, batches up to 256 requests. No TLS and no authentication on this port: keep `--host` on loopback or put a proxy in front |
 | WebSocket | Same port as HTTP. `eth_subscribe` supports `newHeads`, `logs`, and `newPendingTransactions` in trusted mode, and `newHeads` + `logs` in light mode |
 | `eth_*` | Reads, filters, `eth_getProof`, `eth_feeHistory`, `eth_simulateV1`, `eth_createAccessList`, raw and managed-wallet transaction submission |
-| Tracing | `debug_traceTransaction`, `debug_traceBlockByNumber`, and `debug_traceBlockByHash` with the struct logger or `callTracer`; `debug_traceCall` with the struct logger; `debug_getRaw*`. No `prestateTracer`, JavaScript tracers, or `trace_*` |
+| Tracing | `debug_traceTransaction`, `debug_traceBlockByNumber`, and `debug_traceBlockByHash` with the struct logger or `callTracer`; `debug_traceCall` with the struct logger or `callTracer`; `prestateTracer` for `debug_traceCall` and `debug_traceTransaction`; `debug_getRaw*`. No JavaScript tracers or `trace_*` |
 | Dev controls | `anvil_*`, `hardhat_*`, `evm_*`, and `zevm_*`: impersonation, snapshots, state overrides, time travel, mining control, runtime fork reset |
 | `txpool_*`, `net_*`, `web3_*`, `admin_nodeInfo` | Pool inspection, peer count, client version, node identity |
 | Engine API | `engine_newPayloadV1`-`V5`, `engine_forkchoiceUpdatedV1`-`V4`, `engine_getPayloadV1`-`V6`, payload bodies, blobs, and capability exchange, on a separate JWT-authenticated port |

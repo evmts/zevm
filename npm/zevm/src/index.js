@@ -188,6 +188,27 @@ export class NativeNode {
         if (!this.#handle) throw new Error('node is closed');
         return native.nodeRpc(this.#handle, request);
     }
+    /**
+     * Dispatch a JSON-RPC string on the libuv thread pool so fork upstream
+     * fetches do not block the event loop. Resolves like rpc (null for
+     * notifications). One request may be in flight per node: rpc and rpcAsync
+     * on the same node reject with a busy error until it settles. close()
+     * while a request is in flight frees the node after the request settles.
+     * @param {string} request
+     * @returns {Promise<string | null>}
+     */
+    rpcAsync(request) {
+        try {
+            if (!this.#handle) throw new Error('node is closed');
+            if (typeof native.nodeRpcAsync !== 'function') {
+                throw new Error('ZEVM addon does not support rpcAsync; rebuild the native addon');
+            }
+            return native.nodeRpcAsync(this.#handle, request);
+        }
+        catch (err) {
+            return Promise.reject(err);
+        }
+    }
     close() {
         if (!this.#handle) return;
         native.nodeDestroy(this.#handle);

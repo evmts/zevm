@@ -275,6 +275,7 @@ const Upstream = struct {
     const second_url = "http://replacement.invalid";
     const outsider: Address = .{ .bytes = @splat(0xcc) };
     const recipient: Address = .{ .bytes = @splat(0xbb) };
+    const recorder: Address = .{ .bytes = @splat(0xaa) };
     head: u64 = 100,
     expected_url: []const u8 = first_url,
     head_queries: usize = 0,
@@ -308,7 +309,10 @@ const Upstream = struct {
         const address = try parse.parseAddressString(args[0]);
         const block = try parse.parseQuantityString(u64, args[args.len - 1]);
         try expect(block == 100 or block == 101);
-        if (std.mem.eql(u8, method, "eth_getCode")) return a.dupe(u8, "\"0x\"");
+        if (std.mem.eql(u8, method, "eth_getCode")) {
+            // NUMBER PUSH1 0 SSTORE STOP
+            return a.dupe(u8, if (address.equals(recorder)) "\"0x4360005500\"" else "\"0x\"");
+        }
         const value: u256 = if (std.mem.eql(u8, method, "eth_getBalance")) balance: {
             if (std.meta.eql(address, outsider)) break :balance runtime.DEFAULT_BALANCE;
             if (std.meta.eql(address, recipient)) break :balance if (block == 100) 7 else 70;
@@ -423,7 +427,7 @@ test "fork follow requires a trusted fork with an upstream URL" {
     try std.testing.expectError(error.InvalidConfig, config.load(allocator, &.{ "--config", path }));
 }
 
-test "a new upstream head carries, drops and reexecutes local transactions in mining order" {
+test "a new upstream head drops and reexecutes local transactions in mining order" {
     var upstream = Upstream{};
     var f: RecordedNode(.single) = .{};
     try f.init(upstream.nodeConfig(true));
@@ -456,8 +460,9 @@ test "a new upstream head carries, drops and reexecutes local transactions in mi
     try expectEqual(101, summary.new_fork_block);
     try expectEqual(2, summary.replayed_count);
     try expectEqual(1, summary.dropped_count);
-    try expectEqual(1, summary.skipped_reexecution_count);
+    try expectEqual(0, summary.skipped_reexecution_count);
     try expectEqual(101, rt.rebase_tracker.?.current_fork_block);
+    try expectEqual(@as(?u64, 101), rt.fork_config.?.block_number);
     try expect((try rt.pollUpstreamAndRebase()) == null);
     try expectEqual(3, upstream.head_queries);
 
@@ -505,10 +510,10 @@ test "a new upstream head carries, drops and reexecutes local transactions in mi
     const started = try cursor.take(.rebase_started);
     try expectEqual(100, started.old_fork_block);
     try expectEqual(101, started.new_upstream_head);
-    const cached = try cursor.take(.rebase_tx_replayed);
-    try expectEqual(carried, cached.tx_hash);
-    try expectEqual(first_height, cached.new_block_number);
-    try expect(cached.skipped_execution);
+    const first_replay = try cursor.take(.rebase_tx_replayed);
+    try expectEqual(carried, first_replay.tx_hash);
+    try expectEqual(first_height, first_replay.new_block_number);
+    try expect(!first_replay.skipped_execution);
     const dropped = try cursor.take(.rebase_tx_dropped);
     try expectEqual(conflicted, dropped.tx_hash);
     try expectEqualStrings("NonceMismatch", dropped.reason);
@@ -520,6 +525,28 @@ test "a new upstream head carries, drops and reexecutes local transactions in mi
     try expectEqual(summary.new_fork_block, completed.new_fork_block);
     try expectEqual(summary.replayed_count, completed.replayed_count);
     try expectEqual(summary.dropped_count, completed.dropped_count);
+}
+
+test "fork follow reexecutes a transaction that reads NUMBER after the fork advances" {
+    var upstream = Upstream{};
+    var rt = try Runtime.init(allocator, upstream.nodeConfig(true));
+    defer rt.deinit();
+
+    var params: [200]u8 = undefined;
+    const sent = try rpc(&rt, "eth_sendTransaction", try std.fmt.bufPrint(
+        &params,
+        "[{{\"from\":\"0x{x}\",\"to\":\"0x{x}\",\"gas\":\"0x186a0\"}}]",
+        .{ &rt.managedAccountAddress(1).bytes, &Upstream.recorder.bytes },
+    ));
+    defer sent.deinit();
+    try rt.mineBlocks(1, 0);
+    try expectEqual(101, try rt.getStorage(Upstream.recorder, 0));
+
+    upstream.head = 101;
+    const summary = (try rt.pollUpstreamAndRebase()) orelse return error.MissingRebase;
+    try expectEqual(1, summary.replayed_count);
+    try expectEqual(0, summary.skipped_reexecution_count);
+    try expectEqual(102, try rt.getStorage(Upstream.recorder, 0));
 }
 
 fn objectField(value: std.json.Value, key: []const u8) !std.json.Value {

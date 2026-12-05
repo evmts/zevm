@@ -234,6 +234,7 @@ fn encodeHeader(
     header: *const primitives.BlockHeader.BlockHeader,
     requests_hash: ?[32]u8,
 ) ![]u8 {
+    if (header.requests_hash != null) return primitives.BlockHeader.rlpEncode(header, allocator);
     const hash = requests_hash orelse return primitives.BlockHeader.rlpEncode(header, allocator);
     const base_fee = header.base_fee_per_gas orelse return error.MissingBaseFeePerGas;
     const withdrawals_root = header.withdrawals_root orelse return error.MissingWithdrawalsRoot;

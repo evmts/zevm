@@ -307,6 +307,17 @@ pub fn getTransactionByHash(
     ri: *const receipt_index_mod.ReceiptIndex,
     tx_hash: [32]u8,
 ) !?TxResponse {
+    return getTransactionByHashFromRoot(allocator, bc, ri, 0, tx_hash);
+}
+
+/// Use the first local canonical height when the chain is rooted at a fork.
+pub fn getTransactionByHashFromRoot(
+    allocator: std.mem.Allocator,
+    bc: *blockchain_mod.Blockchain,
+    ri: *const receipt_index_mod.ReceiptIndex,
+    local_root: u64,
+    tx_hash: [32]u8,
+) !?TxResponse {
     if (ri.getByTxHash(tx_hash)) |receipt| {
         if (bc.getCanonicalHash(receipt.block_number)) |canonical| {
             if (std.mem.eql(u8, &canonical, &receipt.block_hash)) {
@@ -315,31 +326,35 @@ pub fn getTransactionByHash(
         }
     }
     // Imported canonical blocks can lack receipts even after a later block was indexed.
-    return try findTransactionByHashInBlocks(allocator, bc, tx_hash);
+    return try findTransactionByHashInBlocks(allocator, bc, local_root, tx_hash);
 }
 
 fn findTransactionByHashInBlocks(
     allocator: std.mem.Allocator,
     bc: *blockchain_mod.Blockchain,
+    local_root: u64,
     tx_hash: [32]u8,
 ) !?TxResponse {
     const head = bc.getHeadBlockNumber() orelse return null;
-    var block_number: u64 = 0;
-    while (block_number <= head) : (block_number += 1) {
-        const block = (try bc.getBlockByNumber(block_number)) orelse continue;
-        for (block.body.transactions, 0..) |tx_data, index| {
-            if (!std.mem.eql(u8, &computeTxHash(tx_data.raw), &tx_hash)) continue;
-            if (index > std.math.maxInt(u32)) return null;
-            return try txResponseFromRaw(
-                allocator,
-                tx_data.raw,
-                block.hash,
-                block.header.number,
-                @intCast(index),
-                null,
-                null,
-            );
+    if (local_root > head) return null;
+    var block_number = local_root;
+    while (true) : (block_number += 1) {
+        if (try bc.getBlockByNumber(block_number)) |block| {
+            for (block.body.transactions, 0..) |tx_data, index| {
+                if (!std.mem.eql(u8, &computeTxHash(tx_data.raw), &tx_hash)) continue;
+                if (index > std.math.maxInt(u32)) return null;
+                return try txResponseFromRaw(
+                    allocator,
+                    tx_data.raw,
+                    block.hash,
+                    block.header.number,
+                    @intCast(index),
+                    null,
+                    null,
+                );
+            }
         }
+        if (block_number == head) break;
     }
     return null;
 }

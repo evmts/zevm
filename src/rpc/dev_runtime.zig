@@ -11,6 +11,7 @@ pub const NodeDevConfig = struct {
     next_block_timestamp: ?u64,
     prev_randao: ?u256,
     block_gas_limit: u64,
+    block_gas_limit_overridden: bool = false,
     blob_base_fee: ?u256,
 };
 

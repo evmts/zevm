@@ -53,14 +53,21 @@ pub fn parseResetMode(params: ?std.json.Value) ?runtime.ResetForkMode {
                     };
                 }
                 const follow = parseFollow(config) orelse return null;
+                const cache_dir = parseCacheDir(config) orelse return null;
                 var keys = config.iterator();
                 while (keys.next()) |entry| {
                     const key = entry.key_ptr.*;
                     if (!std.mem.eql(u8, key, "jsonRpcUrl") and
                         !std.mem.eql(u8, key, "blockNumber") and
+                        !std.mem.eql(u8, key, "cacheDir") and
                         !std.mem.eql(u8, key, "follow")) return null;
                 }
-                break :blk .{ .replace = .{ .url = url_value.string, .block_number = block_number, .follow = follow } };
+                break :blk .{ .replace = .{
+                    .url = url_value.string,
+                    .block_number = block_number,
+                    .follow = follow,
+                    .cache_dir = cache_dir.path,
+                } };
             }
             const url = switch (obj.get("url") orelse return null) {
                 .string => |value| value,
@@ -73,6 +80,7 @@ pub fn parseResetMode(params: ?std.json.Value) ?runtime.ResetForkMode {
             }
 
             const follow = parseFollow(obj) orelse return null;
+            const cache_dir = parseCacheDir(obj) orelse return null;
 
             // Enforce exact object forms from contract.
             var it = obj.iterator();
@@ -80,6 +88,7 @@ pub fn parseResetMode(params: ?std.json.Value) ?runtime.ResetForkMode {
                 const key = entry.key_ptr.*;
                 if (!std.mem.eql(u8, key, "url") and
                     !std.mem.eql(u8, key, "blockNumber") and
+                    !std.mem.eql(u8, key, "cacheDir") and
                     !std.mem.eql(u8, key, "follow")) return null;
             }
 
@@ -87,6 +96,7 @@ pub fn parseResetMode(params: ?std.json.Value) ?runtime.ResetForkMode {
                 .url = url,
                 .block_number = block_number,
                 .follow = follow,
+                .cache_dir = cache_dir.path,
             } };
         },
         else => null,
@@ -97,6 +107,19 @@ fn parseFollow(obj: std.json.ObjectMap) ?bool {
     const value = obj.get("follow") orelse return false;
     return switch (value) {
         .bool => |follow| follow,
+        else => null,
+    };
+}
+
+/// Optional `cacheDir`: absent or null disables the disk cache; any other
+/// non-string value makes the whole reset object invalid (outer null).
+const CacheDirParam = struct { path: ?[]const u8 };
+
+fn parseCacheDir(obj: std.json.ObjectMap) ?CacheDirParam {
+    const value = obj.get("cacheDir") orelse return .{ .path = null };
+    return switch (value) {
+        .null => .{ .path = null },
+        .string => |path| if (runtime.isValidForkCacheDir(path)) .{ .path = path } else null,
         else => null,
     };
 }

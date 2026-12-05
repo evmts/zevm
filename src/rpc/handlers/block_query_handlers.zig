@@ -574,10 +574,11 @@ pub fn handleGetTransactionByHash(
     ctx: *const BlockQueryContext,
     params: jsonrpc.eth.GetTransactionByHash.Params,
 ) !jsonrpc.eth.GetTransactionByHash.Result {
-    if (try block_queries.getTransactionByHash(
+    if (try block_queries.getTransactionByHashFromRoot(
         allocator,
         ctx.blockchain,
         ctx.receipt_index,
+        ctx.rt.chain_base_number,
         params.transaction_hash.bytes,
     )) |tx| {
         return .{ .value = try internalTxToRpc(allocator, tx) };
@@ -602,10 +603,11 @@ pub fn handleGetTransactionByHashValue(
 
     // Fast path 1: O(1) mined receipt lookup.
     if (ctx.receipt_index.getByTxHash(params.transaction_hash.bytes) != null) {
-        const internal = try block_queries.getTransactionByHash(
+        const internal = try block_queries.getTransactionByHashFromRoot(
             scratch.allocator(),
             ctx.blockchain,
             ctx.receipt_index,
+            ctx.rt.chain_base_number,
             params.transaction_hash.bytes,
         );
         if (internal) |tx| return try transactionResponseValue(allocator, tx);
@@ -616,10 +618,11 @@ pub fn handleGetTransactionByHashValue(
             return txpool_handlers.transactionObject(allocator, pooled);
         }
     }
-    const tx = try block_queries.getTransactionByHash(
+    const tx = try block_queries.getTransactionByHashFromRoot(
         scratch.allocator(),
         ctx.blockchain,
         ctx.receipt_index,
+        ctx.rt.chain_base_number,
         params.transaction_hash.bytes,
     ) orelse blk: {
         if (comptime runtime_full.enabled) {

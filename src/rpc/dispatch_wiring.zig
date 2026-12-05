@@ -142,6 +142,7 @@ fn dispatchRawMethod(
     defer rt.runtime_mutex.unlock();
 
     if (rt.isLightMode()) return null;
+    rt.hydrateForkHeader();
     if ((rt.fixture_cache orelse installed_fixture_cache) != null) return null;
 
     var ctx = blockQueryContext(rt);
@@ -176,6 +177,9 @@ fn dispatchMethod(
     rt.runtime_mutex.lock();
     defer rt.runtime_mutex.unlock();
 
+    if (comptime !runtime_mod.NodeRuntime.light_only_build) {
+        if (!skipsForkHeaderHydration(method_name)) rt.hydrateForkHeader();
+    }
     var result = try dispatchLocked(allocator, rt, method_name, params);
     // The light-only reactor has no datadir and never enables execution-apis timestamps.
     if (comptime runtime_mod.NodeRuntime.light_only_build) return result;
@@ -190,6 +194,15 @@ fn dispatchMethod(
         "eth_simulateV1",                        "txpool_content",                          "txpool_contentFrom",
     })) try addExecutionApiTimestamps(allocator, rt, &result, null);
     return result;
+}
+
+/// Methods that never read upstream fork data and must not trigger the lazy
+/// fork header fetch: identity queries and calls that replace the fork.
+fn skipsForkHeaderHydration(method_name: []const u8) bool {
+    return methodIs(method_name, &.{
+        "eth_chainId",   "net_version", "web3_clientVersion", "web3_sha3",       "anvil_reset",
+        "hardhat_reset", "zevm_reset",  "tevm_reset",         "anvil_setRpcUrl", "zevm_setRpcUrl",
+    });
 }
 
 /// `false` unless an attached P2P service is downloading blocks from a peer.

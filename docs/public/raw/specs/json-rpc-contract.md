@@ -698,9 +698,9 @@ These methods are trusted-mode only. In light mode, well-formed requests return 
 
 | Method | Exact params | Exact result | Errors |
 | --- | --- | --- | --- |
-| `debug_traceTransaction` | `[transactionHash, options?]` | Historical transaction trace | `-32000` if the transaction or historical state is unavailable |
+| `debug_traceTransaction` | `[transactionHash, options?]` | Historical transaction trace using the struct logger, `callTracer`, or `prestateTracer` | `-32000` if the transaction or historical state is unavailable |
 | `debug_traceBlockByNumber`, `debug_traceBlockByHash` | `[blockTagOrNumber, options?]`, `[blockHash, options?]` | Ordered array of `{txHash, result}` | `-32000` if the block or historical state is unavailable |
-| `debug_traceCall` | `[transaction, blockSelector, options?]` | `{gas, failed, returnValue, structLogs, truncated}` with native pre-op stack and optional memory/return data | `-32602` for malformed or unsupported options |
+| `debug_traceCall` | `[transaction, blockSelector, options?]` | `{gas, failed, returnValue, structLogs, truncated}` by default, or the native `callTracer` or `prestateTracer` result | `-32602` for malformed or unsupported options |
 | `debug_getBadBlocks` | `[]` or omitted | bad-block array; phase-1 trusted mode returns `[]` | `-32602` for non-empty params |
 | `debug_getRawBlock` | `[blockNumber]` | raw RLP block `HexData` or `null` | `-32602` for malformed block number |
 | `debug_getRawHeader` | `[blockNumber]` | raw RLP header `HexData` or `null` | `-32602` for malformed block number |
@@ -709,7 +709,9 @@ These methods are trusted-mode only. In light mode, well-formed requests return 
 
 Historical tracing replays transactions in order against the parent state without changing canonical state. The default struct logger supports `disableStack`, `disableMemory`, `disableStorage`, `enableMemory`, and `enableReturnData`. Set `tracer` to `callTracer` for a call tree. Its `tracerConfig` supports `onlyTopCall` and `withLog`. Pending blocks are unavailable to historical tracing. Malformed or unsupported options return `-32602`. Light mode returns `-32010` for valid historical trace requests.
 
-Trace options are boolean `disableStack`, `enableMemory`, `enableReturnData`, and `disableStorage: true`. Custom tracer programs and storage capture are unsupported. Capture stops at 100,000 entries and sets `truncated`; execution still completes. Only the current local state is traceable. Trace failures preserve EVM return data and never commit state.
+For `debug_traceCall`, the struct logger accepts boolean `disableStack`, `enableMemory`, `enableReturnData`, and `disableStorage: true`. Capture stops at 100,000 entries and sets `truncated`. Call tracing uses the current local state and never commits changes.
+
+The native `prestateTracer` accepts boolean `diffMode` and `disableCode` in `tracerConfig`. Diff mode returns `{pre, post}`. A newly funded empty account appears only in `post`. The tracer emits `codeHash` for nonempty prestate code and code changes even when `disableCode` suppresses bytecode. Native tracer working allocations and serialization are limited to 32 MiB per transaction.
 
 ### 8.7 Engine API listener methods
 
@@ -993,7 +995,7 @@ Parameter token typing contract (applies to the `Exact params` column above):
 | `compilerInput`, `compilerOutput` | JSON object | accepted as compatibility input |
 | `seconds`, `count`, `intervalSeconds`, `chainId`, `balance`, `delta`, `nonce`, `snapshotId`, `timestamp`, `gasLimit`, `baseFee`, `gasPrice`, `value` | `QuantityHex` | section 1 `QuantityHex` |
 | `url` | string | non-empty `http://` or `https://` URL string |
-| `forkConfig` | `null` or object | exact forms: `null`, `{ "url": "https://..." }`, `{ "url": "https://...", "blockNumber": "0x..." }`, `{ "url": "https://...", "follow": true }`, or `{ "url": "https://...", "blockNumber": "0x...", "follow": true }`; when present, `blockNumber` is `QuantityHex` and `follow` is a JSON boolean; `"follow": false` is equivalent to omitting `follow`; any other field, or `follow` without `url`, -> `-32602` |
+| `forkConfig` | `null` or object | exact forms: `null`, `{ "url": "https://..." }`, `{ "url": "https://...", "blockNumber": "0x..." }`, `{ "url": "https://...", "follow": true }`, or `{ "url": "https://...", "blockNumber": "0x...", "follow": true }`, each with an optional `cacheDir`; when present, `blockNumber` is `QuantityHex`, `follow` is a JSON boolean, and `cacheDir` is a non-empty directory path string without NUL bytes or `null`; `"follow": false` is equivalent to omitting `follow`; any other field, or `follow` without `url`, -> `-32602`. The Anvil form `{ "forking": { "jsonRpcUrl", "blockNumber"?, "follow"?, "cacheDir"? } }` is also accepted, with `blockNumber` as a JSON integer or `QuantityHex` |
 
 Rules:
 
@@ -1015,7 +1017,7 @@ Rules:
   - `[null]`: reset trusted runtime state, disable fork backing, and stop any active rebase task
   - `[forkConfig]` object: reset trusted runtime state and replace fork backing with the provided URL, optional pinned block, and optional `follow`
 - successful reset always:
-  - sets canonical local chain back to trusted genesis (`0x0`)
+  - sets the canonical local chain back to its root block: trusted genesis (`0x0`) without forking, or the fork block (section 9.4.1) with forking
   - clears pending transaction pool
   - invalidates previously created snapshot IDs
   - clears impersonation state and one-shot time/timestamp overrides
@@ -1029,6 +1031,29 @@ Rules:
   - `"follow": false` or omitted `follow`: static fork backing; a successful reset stops any active rebase task
   - a successful reset with `follow: true` starts the rebase task after the new fork base is established; `zevm_metadata.forkFollow` and `zevm_nodeInfo.fork.follow` report `true` from then on
 - if fork initialization fails (for example unreachable upstream or invalid fork block), call fails with `-32603`
+- `cacheDir` enables the persistent fork read cache (section 9.4.2) for the new fork
+
+### 9.4.1 Fork block height
+
+A fork roots the local chain at the upstream fork block, not at `0x0`:
+
+- a fork pinned at `blockNumber = N` (startup `--fork-block-number`, `zevm_reset`, or `anvil_reset`) reports `eth_blockNumber = N` immediately, with no upstream request during startup
+- the first RPC request after the fork activates, other than `eth_chainId`, `net_version`, `web3_*`, and the reset/`setRpcUrl` methods, fetches `eth_getBlockByNumber(N)` once; the local root adopts the upstream block hash and header fields, including the miner, state, transaction and receipt roots, and gas usage
+- a fork at upstream head (no `blockNumber`) resolves `latest` on that first request, then pins the fork to that height; `zevm_nodeInfo.fork.blockNumber` reports the pinned height
+- `eth_call`, `eth_estimateGas`, and tracing at the root run with `NUMBER = N` and `TIMESTAMP` = the fork block timestamp. `GASLIMIT` uses the upstream header limit unless explicitly overridden via `evm_setBlockGasLimit`. The next mined block is `N + 1` and its `parentHash` is the upstream block hash
+- fork follow re-executes local transactions at the new heights so block-context opcodes use the rebased environment
+- if the header fetch fails, the root keeps height `N` with the dev-genesis timestamp and base fee; the fetch is not retried until the next reset
+- local blocks below `N` are unknown: `eth_getBlockByNumber` returns `null` for them and `BLOCKHASH` of a pre-fork height returns zero
+
+### 9.4.2 Persistent fork cache
+
+`cacheDir` stores immutable upstream reads on disk so repeated runs against the same pinned block make no upstream requests:
+
+- active only while the fork is pinned to a block number (an upstream-head fork becomes pinned after its first request, per section 9.4.1)
+- cached methods: `eth_getProof`, `eth_getBalance`, `eth_getTransactionCount`, `eth_getCode`, `eth_getStorageAt`, and `eth_getBlockByNumber`, only when no param is a moving tag (`latest`, `pending`, `safe`, `finalized`); `null` results and upstream errors are never cached
+- layout: `<cacheDir>/endpoints/<sha256(url)>/<chainId>/<blockNumber>/<method>/<sha256(method, params)>.json`; `<cacheDir>/endpoints/<sha256(url)>.chainid` maps the upstream URL hash to its `eth_chainId` so a warm cache needs no request at all; the URL itself is never written
+- each entry is written to a unique temp file and renamed into place, so concurrent processes sharing `cacheDir` never read a partial entry
+- a cache write failure is logged and the upstream answer is still returned
 
 ### 9.5 `zevm_setRpcUrl` semantics
 

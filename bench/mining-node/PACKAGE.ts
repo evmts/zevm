@@ -67,6 +67,8 @@ const suite = benchSuite({
     "src/mining_coordinator.zig",
     "src/native_precompiles.zig",
     "src/node/engine_pending.zig",
+    "src/node/fork_disk_cache.zig",
+    "src/node/fork_header.zig",
     "src/node/history_index.zig",
     "src/node/runtime.zig",
     "src/node/runtime_disk.zig",

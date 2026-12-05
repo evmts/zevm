@@ -1,4 +1,6 @@
 const assert = require('node:assert/strict');
+const { createHook } = require('node:async_hooks');
+const http = require('node:http');
 const native = require(require('node:path').resolve(process.argv[2]));
 const node = native.nodeCreate('{"chain_id":31337}');
 const other = native.nodeCreate('{}');
@@ -85,3 +87,142 @@ try {
 assert.throws(() => native.nodeRpc(node, '{}'), /closed/);
 native.nodeDestroy(node);
 console.log('native execution smoke passed');
+
+// rpcAsync: fork reads against an upstream served by this same process. The
+// sync nodeRpc would deadlock here because the mock needs the event loop.
+const FORK_BLOCK = 0x10;
+const FORKED_ADDRESS = '0x00000000000000000000000000000000000f0a2c';
+const FORKED_BALANCE = '0xde0b6b3a7640000';
+const zero32 = '0x' + '0'.repeat(64);
+function mockResult(method, params) {
+  const hex = (n) => '0x' + n.toString(16);
+  switch (method) {
+    case 'eth_chainId': return hex(31337);
+    case 'net_version': return '31337';
+    case 'eth_blockNumber': return hex(FORK_BLOCK);
+    case 'eth_getBlockByNumber':
+    case 'eth_getBlockByHash': {
+      const number = method === 'eth_getBlockByNumber' && /^0x[0-9a-f]+$/i.test(params[0]) ? Number(params[0]) : FORK_BLOCK;
+      return {
+        number: hex(number), hash: '0x' + (number + 1).toString(16).padStart(64, '0'),
+        parentHash: '0x' + number.toString(16).padStart(64, '0'), timestamp: hex(1700000000 + number * 12),
+        gasLimit: hex(30000000), gasUsed: '0x0', baseFeePerGas: hex(1000000000), miner: '0x' + '0'.repeat(40),
+        difficulty: '0x0', mixHash: zero32, nonce: '0x0000000000000000', stateRoot: zero32,
+        transactionsRoot: zero32, receiptsRoot: zero32, sha3Uncles: zero32, logsBloom: '0x' + '0'.repeat(512),
+        extraData: '0x', size: '0x0', totalDifficulty: '0x0', uncles: [], transactions: [],
+        withdrawals: [], withdrawalsRoot: zero32, blobGasUsed: '0x0', excessBlobGas: '0x0', parentBeaconBlockRoot: zero32,
+      };
+    }
+    case 'eth_getBalance': return String(params[0]).toLowerCase() === FORKED_ADDRESS ? FORKED_BALANCE : '0x0';
+    case 'eth_getTransactionCount': return '0x0';
+    case 'eth_getCode': return '0x';
+    case 'eth_getStorageAt': return zero32;
+    default: return undefined; // eth_getProof included: forces the scalar fallback
+  }
+}
+function startMockUpstream() {
+  const seen = [];
+  const answer = (call) => {
+    seen.push(call.method);
+    const result = mockResult(call.method, call.params ?? []);
+    return result === undefined
+      ? { jsonrpc: '2.0', id: call.id, error: { code: -32601, message: 'Method not found' } }
+      : { jsonrpc: '2.0', id: call.id, result };
+  };
+  const server = http.createServer((req, res) => {
+    let body = '';
+    req.on('data', (chunk) => { body += chunk; });
+    req.on('end', () => {
+      const parsed = JSON.parse(body);
+      const reply = Array.isArray(parsed) ? parsed.map(answer) : answer(parsed);
+      // Delay so the async request stays in flight while the test probes it.
+      setTimeout(() => {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify(reply));
+      }, 20);
+    });
+  });
+  return new Promise((resolve) => server.listen(0, '127.0.0.1', () => resolve({ server, seen })));
+}
+
+async function asyncSmoke() {
+  const { server, seen } = await startMockUpstream();
+  const url = `http://127.0.0.1:${server.address().port}`;
+  const forked = native.nodeCreate('{"chain_id":31337}');
+  const call = (method, params = []) => JSON.stringify({ jsonrpc: '2.0', id: 1, method, params });
+  const rpcAsync = async (method, params, handle = forked) => JSON.parse(await native.nodeRpcAsync(handle, call(method, params)));
+  try {
+    assert.equal(typeof native.nodeRpcAsync, 'function');
+    const reset = await rpcAsync('anvil_reset', [{ forking: { jsonRpcUrl: url, blockNumber: FORK_BLOCK } }]);
+    assert.equal(reset.error, undefined, JSON.stringify(reset.error));
+
+    // Busy guard: one in-flight request per node, deterministic because the
+    // flag is set before nodeRpcAsync returns.
+    const pending = native.nodeRpcAsync(forked, call('eth_getBalance', [FORKED_ADDRESS, 'latest']));
+    assert.ok(pending instanceof Promise);
+    assert.throws(() => native.nodeRpc(forked, call('eth_chainId')), { code: 'ZEVM_BUSY', message: /busy with an in-flight rpcAsync/ });
+    assert.throws(() => native.nodeRpcAsync(forked, call('eth_chainId')), { code: 'ZEVM_BUSY' });
+    const balance = JSON.parse(await pending);
+    assert.equal(balance.error, undefined, JSON.stringify(balance.error));
+    assert.equal(balance.result, FORKED_BALANCE);
+    assert.ok(seen.includes('eth_getBalance') || seen.includes('eth_getProof'), `upstream saw ${seen.join(',')}`);
+
+    // Same results and error contract as the sync path.
+    assert.equal(JSON.parse(native.nodeRpc(forked, call('eth_chainId'))).result, '0x7a69');
+    assert.equal((await rpcAsync('eth_chainId')).result, '0x7a69');
+    assert.equal(await native.nodeRpcAsync(forked, JSON.stringify({ jsonrpc: '2.0', method: 'eth_chainId', params: [] })), null);
+    assert.equal(JSON.parse(await native.nodeRpcAsync(forked, '{')).error.code, -32700);
+    assert.throws(() => native.nodeRpcAsync(forked, 42), /expected a string/);
+    assert.equal((await rpcAsync('eth_chainId')).result, '0x7a69');
+
+    // Both resource constructors can run an init hook before returning.
+    const attempted = new Map();
+    const hook = createHook({
+      init(_id, type) {
+        if (!['PROMISE', 'zevm.nodeRpcAsync'].includes(type) || attempted.has(type)) return;
+        attempted.set(type, undefined);
+        try {
+          native.nodeRpcAsync(forked, call('eth_chainId'));
+        } catch (error) {
+          attempted.set(type, error.code);
+        }
+      },
+    });
+    hook.enable();
+    let hooked;
+    try {
+      hooked = native.nodeRpcAsync(forked, call('eth_chainId'));
+    } finally {
+      hook.disable();
+    }
+    assert.equal(JSON.parse(await hooked).result, '0x7a69');
+    assert.equal(attempted.get('PROMISE'), 'ZEVM_BUSY');
+    assert.equal(attempted.get('zevm.nodeRpcAsync'), 'ZEVM_BUSY');
+
+    // close() during an in-flight request defers the destroy to completion.
+    const other = '0x00000000000000000000000000000000000f0a2d';
+    const inflight = native.nodeRpcAsync(forked, call('eth_getBalance', [other, 'latest']));
+    native.nodeDestroy(forked);
+    assert.throws(() => native.nodeRpc(forked, call('eth_chainId')), /closed/);
+    assert.throws(() => native.nodeRpcAsync(forked, call('eth_chainId')), /closed/);
+    assert.equal(JSON.parse(await inflight).result, '0x0');
+    assert.throws(() => native.nodeRpc(forked, call('eth_chainId')), /closed/);
+    native.nodeDestroy(forked);
+
+    // GC path: drop the only JS reference while a request is in flight.
+    let dropped = native.nodeCreate('{}');
+    const orphan = native.nodeRpcAsync(dropped, call('eth_chainId'));
+    dropped = undefined;
+    if (typeof global.gc === 'function') global.gc();
+    assert.equal(JSON.parse(await orphan).result, '0x7a69');
+  } finally {
+    native.nodeDestroy(forked);
+    await new Promise((resolve) => server.close(resolve));
+  }
+  console.log('native rpcAsync smoke passed');
+}
+
+asyncSmoke().catch((err) => {
+  console.error(err);
+  process.exitCode = 1;
+});

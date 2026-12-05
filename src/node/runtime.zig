@@ -46,6 +46,8 @@ const database = @import("../database/root.zig");
 const runtime_disk = @import("runtime_disk.zig");
 const runtime_full = if (zevm_build_options.light_only_wasm) struct {} else @import("runtime_full.zig");
 const prewarmer_mod = if (zevm_build_options.light_only_wasm) struct {} else @import("../prewarm/prewarmer.zig");
+const fork_header = @import("fork_header.zig");
+const fork_disk_cache = @import("fork_disk_cache.zig");
 const history_index = @import("history_index.zig");
 const zevm_build_options = @import("zevm_build_options");
 
@@ -215,18 +217,14 @@ pub const ForkConfig = struct {
     follow: bool = false,
     url: []const u8,
     block_number: ?u64 = null,
+    /// Directory for the persistent fork read cache. Active only while
+    /// `block_number` pins the fork; see `fork_disk_cache.zig`.
+    cache_dir: ?[]const u8 = null,
 };
 
 pub const ForkRpcRequest = platform_mod.RpcRequest;
 
-pub const ForkRpcResolver = struct {
-    context: ?*anyopaque,
-    resolve: *const fn (
-        context: ?*anyopaque,
-        allocator: std.mem.Allocator,
-        request: ForkRpcRequest,
-    ) anyerror![]u8,
-};
+pub const ForkRpcResolver = fork_disk_cache.Resolver;
 
 pub const ResetForkMode = union(enum) {
     keep_current,
@@ -251,6 +249,8 @@ pub const NodeConfig = struct {
     post_quantum: post_quantum.PostQuantumConfig = .{},
     fork_url: ?[]const u8 = null,
     fork_block_number: ?u64 = null,
+    /// Persistent cache directory for pinned fork reads (`forking.cacheDir`).
+    fork_cache_dir: ?[]const u8 = null,
     fork_rpc_resolver: ?ForkRpcResolver = null,
     engine_sync_fallback_url: ?[]const u8 = null,
     genesis_alloc_path: ?[]const u8 = null,
@@ -889,6 +889,10 @@ pub const HistoricalTrace = struct {
         primitives.Receipt.Receipt,
         []const u8,
     ) anyerror!void,
+    /// Optional. Receives the replay state before `begin` for each traced
+    /// transaction; the pointer stays valid until `end` returns. A tracer that
+    /// opens a checkpoint here must close it by the time `end` returns.
+    prepare: ?*const fn (*anyopaque, *state_manager.StateManager) anyerror!void = null,
 };
 
 pub const NodeRuntime = struct {
@@ -970,6 +974,11 @@ pub const NodeRuntime = struct {
     /// scalar read methods, so later reads skip the failing call. Cleared
     /// whenever the fork upstream changes.
     fork_proof_unavailable: bool = false,
+    /// Height of the local root block. A fork pinned at upstream block `N`
+    /// roots the local chain at `N`; non-forked chains root at genesis `0`.
+    chain_base_number: u64 = 0,
+    /// Upstream header adopted by the fork root once hydrated.
+    fork_header_status: fork_header.Status = .none,
     engine_sync_fallback_url: ?[]u8,
     snapshots: std.AutoHashMap(u64, SnapshotEntry),
     next_snapshot_id: u64,
@@ -1110,6 +1119,9 @@ pub const NodeRuntime = struct {
 
     pub fn init(allocator: std.mem.Allocator, config_opt: ?NodeConfig) !NodeRuntime {
         const config = config_opt orelse NodeConfig{};
+        if (config.fork_cache_dir) |dir| {
+            if (!isValidForkCacheDir(dir)) return error.InvalidForkCacheDir;
+        }
         if (config.datadir != null and (config.mode != .trusted or config.fork_url != null)) {
             return error.DataDirUnsupportedMode;
         }
@@ -1204,7 +1216,9 @@ pub const NodeRuntime = struct {
             .url = fork_url.?,
             .block_number = config.fork_block_number,
             .follow = config.fork_follow,
+            .cache_dir = config.fork_cache_dir,
         } else null);
+        const chain_base_number: u64 = if (initial_fork_config) |fork| fork.block_number orelse 0 else 0;
         errdefer freeForkConfig(allocator, initial_fork_config);
 
         const owned_engine_sync_fallback_url = if (config.engine_sync_fallback_url) |url|
@@ -1287,6 +1301,7 @@ pub const NodeRuntime = struct {
             genesis_header,
             runtime_hardfork_config,
             &owned_block_bodies,
+            .{ .number = chain_base_number },
         );
         errdefer blockchain.deinit();
         if (config.expected_genesis_hash) |expected| {
@@ -1300,7 +1315,7 @@ pub const NodeRuntime = struct {
         var log_index = log_index_mod.LogIndex.init();
         errdefer log_index.deinit(allocator);
 
-        var startup_head_block_number: u64 = 0;
+        var startup_head_block_number: u64 = chain_base_number;
         var startup_head_block_timestamp: u64 = genesis_header.timestamp;
         var startup_base_fee = config.base_fee;
         const genesis_blob_fee = if (genesis_header.excess_blob_gas) |excess|
@@ -1492,6 +1507,8 @@ pub const NodeRuntime = struct {
             .rebase_tracker = if (comptime light_only_build) null else try createTracker(allocator, initial_fork_config),
             .fork_backend = fork_backend,
             .fork_rpc_resolver = resolver,
+            .chain_base_number = chain_base_number,
+            .fork_header_status = if (initial_fork_config != null) .pending else .none,
             .engine_sync_fallback_url = owned_engine_sync_fallback_url,
             .snapshots = snapshots,
             .next_snapshot_id = 1,
@@ -1555,6 +1572,7 @@ pub const NodeRuntime = struct {
     pub fn setBlockGasLimit(self: *NodeRuntime, limit: u64) void {
         const old = self.dev_runtime.config.block_gas_limit;
         self.dev_runtime.config.block_gas_limit = limit;
+        self.dev_runtime.config.block_gas_limit_overridden = true;
         if (self.runtime_mutex.observing) self.runtime_mutex.gas_limit = limit;
         self.emitExEx(.{ .block_gas_limit_changed = .{ .old_gas_limit = old, .new_gas_limit = limit } });
     }
@@ -3098,7 +3116,7 @@ pub const NodeRuntime = struct {
         execution_block_number: u64,
         out: *[256][32]u8,
     ) ![]const [32]u8 {
-        if (execution_block_number == 0) return out[0..0];
+        if (execution_block_number <= self.chain_base_number) return out[0..0];
         if (comptime !light_only_build) {
             if (try runtime_full.fillRecentBlockHashes(self, execution_block_number, out)) |hashes| {
                 return hashes;
@@ -3106,7 +3124,7 @@ pub const NodeRuntime = struct {
         }
         const tip_number = execution_block_number - 1;
         const tip_hash = self.blockchain.getCanonicalHash(tip_number) orelse return error.MissingParentBlock;
-        return try self.blockchain.last256BlockHashesLocal(tip_hash, out);
+        return try recentLocalBlockHashes(&self.blockchain, tip_hash, out);
     }
 
     pub fn setBalance(self: *NodeRuntime, address: primitives.Address, balance: u256) !void {
@@ -3356,32 +3374,6 @@ pub const NodeRuntime = struct {
     fn fetchRebaseHead(ctx: ?*anyopaque, a: std.mem.Allocator, url: []const u8) !u64 {
         return forkScalarQuantity(u64, a, rpcResolver(ctx), url, "eth_blockNumber", "[]");
     }
-    fn fetchAccountChanged(ctx: ?*anyopaque, a: std.mem.Allocator, url: []const u8, addr: [20]u8, old: u64, new: u64) !bool {
-        const resolver = rpcResolver(ctx);
-        const hex = std.fmt.bytesToHex(addr, .lower);
-        var params: [2][96]u8 = undefined;
-        const lhs = try std.fmt.bufPrint(&params[0], "[\"0x{s}\",\"0x{x}\"]", .{ &hex, old });
-        const rhs = try std.fmt.bufPrint(&params[1], "[\"0x{s}\",\"0x{x}\"]", .{ &hex, new });
-        for ([_][]const u8{ "eth_getBalance", "eth_getTransactionCount" }) |method| {
-            if (try forkScalarQuantity(u256, a, resolver, url, method, lhs) != try forkScalarQuantity(u256, a, resolver, url, method, rhs)) return true;
-        }
-        const left = try resolver.resolve(resolver.context, a, .{ .url = url, .method = "eth_getCode", .params_json = lhs });
-        defer a.free(left);
-        const right = try resolver.resolve(resolver.context, a, .{ .url = url, .method = "eth_getCode", .params_json = rhs });
-        defer a.free(right);
-        return !std.ascii.eqlIgnoreCase(try forkScalarString(left), try forkScalarString(right));
-    }
-    fn fetchStorageChanged(ctx: ?*anyopaque, a: std.mem.Allocator, url: []const u8, addr: [20]u8, slot: u256, old: u64, new: u64) !bool {
-        const resolver = rpcResolver(ctx);
-        const hex = std.fmt.bytesToHex(addr, .lower);
-        var values: [2]u256 = undefined;
-        for ([_]u64{ old, new }, &values) |block, *value| {
-            var buf: [160]u8 = undefined;
-            const params = try std.fmt.bufPrint(&buf, "[\"0x{s}\",\"0x{x}\",\"0x{x}\"]", .{ &hex, slot, block });
-            value.* = try forkScalarQuantity(u256, a, resolver, url, "eth_getStorageAt", params);
-        }
-        return values[0] != values[1];
-    }
     fn pooledFromEntry(a: std.mem.Allocator, entry: rebase_fork.LocalTxEntry) !txpool.PooledTransaction {
         const decoded = tx_encoding.decodeEnvelope(a, entry.raw_tx) catch |err| switch (err) {
             error.InvalidSignatureV => tx_encoding.DecodedEnvelope{ .legacy = try tx_encoding.decodeLegacyEnvelopeAllowInvalidSignature(entry.raw_tx) },
@@ -3454,10 +3446,10 @@ pub const NodeRuntime = struct {
         if (new_upstream_head <= old) return summary;
         self.emitExEx(.{ .rebase_started = .{ .old_fork_block = old, .new_upstream_head = new_upstream_head } });
         const a = self.allocator;
-        var diff = try tracker.computeUpstreamDiff(a, .{ .context = self, .fetch_block_number = fetchRebaseHead, .fetch_account_changed = fetchAccountChanged, .fetch_storage_changed = fetchStorageChanged }, old, new_upstream_head);
-        defer diff.deinit(a);
-        const plan = try tracker.planReplay(a, &diff);
-        defer a.free(plan);
+        // The access sets track state reads but omit block context. Advancing
+        // the fork changes NUMBER, and may also change fees and timestamps.
+        // Re-execute every transaction against the new chain.
+        const local_txs = tracker.local_txs.items;
 
         // Build and index a private chain. Allocation, upstream and pool errors
         // can abandon the candidate without invalidating the live snapshots.
@@ -3472,6 +3464,7 @@ pub const NodeRuntime = struct {
             .coinbase_index = coinbase_index,
             .fork_url = cfg.url,
             .fork_block_number = new_upstream_head,
+            .fork_cache_dir = cfg.cache_dir,
             .fork_rpc_resolver = self.fork_rpc_resolver,
             .chain_id = self.chain_id,
             .initial_balance = self.initial_balance,
@@ -3486,18 +3479,22 @@ pub const NodeRuntime = struct {
         stage.enableSynchronousForkReads();
         stage.coinbase = self.coinbase;
         stage.dev_runtime.config = self.dev_runtime.config;
+        if (!stage.dev_runtime.config.block_gas_limit_overridden) {
+            stage.dev_runtime.config.block_gas_limit = stage.dev_runtime.default_block_gas_limit;
+        }
+        stage.hydrateForkHeader();
         var pending = try self.pool.clone(a);
         defer pending.deinit();
         var scratch = std.heap.ArenaAllocator.init(a);
         defer scratch.deinit();
         const arena = scratch.allocator();
-        const outcomes = try arena.alloc(exex.Event, plan.len);
-        const replacements = try arena.alloc(?rebase_fork.LocalTxEntry, plan.len);
+        const outcomes = try arena.alloc(exex.Event, local_txs.len);
+        const replacements = try arena.alloc(?rebase_fork.LocalTxEntry, local_txs.len);
         @memset(replacements, null);
         defer for (replacements) |*replacement| {
             if (replacement.*) |*entry| entry.deinit(a);
         };
-        for (tracker.local_txs.items, plan, 0..) |entry, disposition, index| {
+        for (local_txs, 0..) |entry, index| {
             var replay_arena = std.heap.ArenaAllocator.init(a);
             defer replay_arena.deinit();
             const temporary = replay_arena.allocator();
@@ -3520,39 +3517,22 @@ pub const NodeRuntime = struct {
             var preserved_empty = if (fork.isAtLeast(.SPURIOUS_DRAGON)) try block_builder.collectEmptyAccounts(temporary, &stage.state) else null;
             if (fork.isAtLeast(.CANCUN)) try block_builder.applyBeaconRootsSystemCallWithContext(temporary, &stage.state, block_adapter.hostInterface(), ctx, fork, primitives.Hash.ZERO);
             if (fork.isAtLeast(.PRAGUE)) try block_builder.applyHistoricalBlockHashSystemCallWithContext(temporary, &stage.state, block_adapter.hostInterface(), ctx, fork, parent_hash);
-            var receipt: primitives.Receipt.Receipt = undefined;
-            var owns_receipt = false;
-            defer if (owns_receipt) receipt.deinit(a);
-            if (disposition == .carry_forward) {
-                receipt = self.receipt_index.getByTxHash(entry.tx_hash) orelse return error.MissingReplayReceipt;
-                // Finalization rewrites log indexes in place.
-                receipt.logs = try temporary.dupe(@TypeOf(receipt.logs[0]), receipt.logs);
-                for (entry.cached_account_deltas.items) |delta| {
-                    const addr = primitives.Address{ .bytes = delta.address };
-                    try stage.state.setBalance(addr, delta.balance);
-                    try stage.state.setNonce(addr, delta.nonce);
-                    if (delta.code) |code| try stage.state.setCode(addr, code);
+            var prior = try copyOverlay(temporary, &stage.state);
+            defer prior.deinit();
+            var access = rebase_fork.TxAccessSet{};
+            var receipt = stage.executeRecordedTx(temporary, &stage.state, pooled, ctx, &access) catch |err| {
+                stage.state.revert();
+                switch (err) {
+                    error.OutOfMemory, error.StateError, error.EvmInitError => return err,
+                    else => {},
                 }
-                for (entry.cached_storage_deltas.items) |delta| try stage.state.setStorage(.{ .bytes = delta.address }, delta.slot, delta.value);
-                summary.skipped_reexecution_count += 1;
-            } else {
-                var prior = try copyOverlay(temporary, &stage.state);
-                defer prior.deinit();
-                var access = rebase_fork.TxAccessSet{};
-                receipt = stage.executeRecordedTx(temporary, &stage.state, pooled, ctx, &access) catch |err| {
-                    stage.state.revert();
-                    switch (err) {
-                        error.OutOfMemory, error.StateError, error.EvmInitError => return err,
-                        else => {},
-                    }
-                    try pending.addWithBaseNonce(pooled, pooled.nonce);
-                    outcomes[index] = .{ .rebase_tx_dropped = .{ .tx_hash = entry.tx_hash, .reason = @constCast(@errorName(err)) } };
-                    summary.dropped_count += 1;
-                    continue;
-                };
-                owns_receipt = true;
-                replacements[index] = try stage.captureEntry(temporary, &prior, &stage.state, pooled, receipt, ctx, &access);
-            }
+                try pending.addWithBaseNonce(pooled, pooled.nonce);
+                outcomes[index] = .{ .rebase_tx_dropped = .{ .tx_hash = entry.tx_hash, .reason = @constCast(@errorName(err)) } };
+                summary.dropped_count += 1;
+                continue;
+            };
+            defer receipt.deinit(a);
+            replacements[index] = try stage.captureEntry(temporary, &prior, &stage.state, pooled, receipt, ctx, &access);
             receipt.cumulative_gas_used = receipt.gas_used;
             var receipts = [_]primitives.Receipt.Receipt{receipt};
             var indexes = [_]usize{0};
@@ -3566,7 +3546,6 @@ pub const NodeRuntime = struct {
             } else null;
             if (preserved_empty) |*preserved| {
                 var touched = std.AutoHashMap(primitives.Address, void).init(temporary);
-                const access = if (replacements[index]) |new_entry| new_entry.access_set else entry.access_set;
                 for (access.accounts_written.items) |address| try touched.put(.{ .bytes = address }, {});
                 try block_builder.pruneEmptyAccounts(temporary, &stage.state, preserved, &touched);
             }
@@ -3597,7 +3576,7 @@ pub const NodeRuntime = struct {
             stage.dev_runtime.config.next_block_timestamp = null;
             stage.head_block_number = ctx.block_number;
             stage.head_block_timestamp = ctx.block_timestamp;
-            outcomes[index] = .{ .rebase_tx_replayed = .{ .tx_hash = entry.tx_hash, .new_block_number = ctx.block_number, .skipped_execution = disposition == .carry_forward } };
+            outcomes[index] = .{ .rebase_tx_replayed = .{ .tx_hash = entry.tx_hash, .new_block_number = ctx.block_number, .skipped_execution = false } };
             summary.replayed_count += 1;
         }
         const next_snapshot = self.next_snapshot_id;
@@ -3609,7 +3588,12 @@ pub const NodeRuntime = struct {
         self.clearEngineInvalidPayloads();
         self.engine_safe_hash = null;
         self.engine_finalized_hash = null;
-        inline for (.{ "state", "fork_backend", "blockchain", "owned_block_bodies", "receipt_index", "log_index", "head_block_number", "head_block_timestamp", "genesis_header", "genesis_extra_data", "fork_proof_unavailable", "base_fee", "blob_base_fee" }) |field|
+        inline for (.{
+            "state",                "fork_backend",   "fork_config",        "blockchain",
+            "owned_block_bodies",   "receipt_index",  "log_index",          "head_block_number",
+            "head_block_timestamp", "genesis_header", "genesis_extra_data", "fork_proof_unavailable",
+            "base_fee",             "blob_base_fee",  "chain_base_number",  "fork_header_status",
+        }) |field|
             std.mem.swap(@FieldType(NodeRuntime, field), &@field(self, field), &@field(stage, field));
         // Rebind storage_cache observers immediately after swapping `state` so
         // `self.state` never retains a dangling pointer to `stage.storage_trie_cache`
@@ -3621,6 +3605,7 @@ pub const NodeRuntime = struct {
         self.clearHistoricalPrestates();
         self.fork_backend.?.sync_resolver = null;
         self.enableSynchronousForkReads();
+        self.dev_runtime.config.block_gas_limit = stage.dev_runtime.config.block_gas_limit;
         std.mem.swap(txpool.TransactionPool, &self.pool, &pending);
         tracker.mutex.lock();
         var retained: usize = 0;
@@ -3654,7 +3639,7 @@ pub const NodeRuntime = struct {
         }
         summary.new_fork_block = new_upstream_head;
         if (self.rpc_subscriptions.hasClients()) {
-            var number: u64 = 1;
+            var number: u64 = self.chain_base_number + 1;
             while (number <= self.head_block_number) : (number += 1) {
                 if (self.blockchain.getBlockByNumberLocal(number)) |block| {
                     self.rpc_subscriptions.publishBlock(self, block, true);
@@ -3698,7 +3683,7 @@ pub const NodeRuntime = struct {
         self.destroyTracker();
         self.rebase_tracker = replacement;
         self.coinbase = self.default_coinbase;
-        self.head_block_number = 0;
+        self.head_block_number = self.chain_base_number;
         self.head_block_timestamp = self.genesis_header.timestamp;
         self.engine_safe_hash = null;
         self.engine_finalized_hash = null;
@@ -3719,7 +3704,7 @@ pub const NodeRuntime = struct {
         self.dev_runtime.resetConfig(self.default_coinbase);
         self.impersonated_accounts.clearRetainingCapacity();
         self.auto_impersonate_account = false;
-        try self.resetQueryIndexes();
+        try self.resetQueryIndexes(null);
         self.clearSnapshots();
         self.emitForkChanged();
         if (self.background_started or self.mining_config == .interval) try self.startBackgroundServices();
@@ -3941,7 +3926,7 @@ pub const NodeRuntime = struct {
 
         var checkpoint_state: ?*state_manager.StateManager = null;
         var cursor = self.blockchain.getBlockLocal(block_hash) orelse return error.ImportedBlockMissing;
-        while (cursor.header.number > 0) {
+        while (cursor.header.number > self.chain_base_number) {
             try path.append(self.allocator, cursor);
             if (for_trace) {
                 checkpoint_state = self.historical_prestates.getPtr(cursor.hash);
@@ -4079,7 +4064,7 @@ pub const NodeRuntime = struct {
         var log_index = log_index_mod.LogIndex.init();
         errdefer log_index.deinit(self.allocator);
 
-        var number: u64 = 1;
+        var number: u64 = self.chain_base_number + 1;
         while (number <= block_number) : (number += 1) {
             const block = (try self.blockchain.getBlockByNumber(number)) orelse return error.ImportedBlockMissing;
             _ = try materializeImportedBlock(
@@ -4725,6 +4710,8 @@ pub const NodeRuntime = struct {
         self.fork_backend = new_backend;
         self.fork_config = new_fork_config;
         self.fork_proof_unavailable = false;
+        self.chain_base_number = if (new_fork_config) |fork| fork.block_number orelse 0 else 0;
+        self.fork_header_status = if (new_fork_config != null) .pending else .none;
         self.enableSynchronousForkReads();
         if (new_fork_config != null and self.fork_rpc_resolver == null) {
             self.fork_rpc_resolver = .{
@@ -4790,21 +4777,110 @@ pub const NodeRuntime = struct {
         try self.serviceForkRequests();
     }
 
-    fn serviceForkRequests(self: *NodeRuntime) !void {
-        const resolver: ForkRpcResolver = blk: {
-            if (self.fork_rpc_resolver) |configured| {
-                if (configured.context == null and configured.resolve == &resolveForkRpcViaHttp) {
-                    if (self.platform.http) |*transport| {
-                        break :blk .{ .context = @ptrCast(@constCast(transport)), .resolve = &resolveForkRpcViaHttp };
-                    }
+    /// The upstream resolver for fork reads, before the disk cache layer.
+    fn upstreamForkResolver(self: *NodeRuntime) !ForkRpcResolver {
+        if (self.fork_rpc_resolver) |configured| {
+            if (configured.context == null and configured.resolve == &resolveForkRpcViaHttp) {
+                if (self.platform.http) |*transport| {
+                    return .{ .context = @ptrCast(@constCast(transport)), .resolve = &resolveForkRpcViaHttp };
                 }
-                break :blk configured;
             }
-            if (self.platform.http) |*transport| {
-                break :blk .{ .context = @ptrCast(@constCast(transport)), .resolve = &resolveForkRpcViaHttp };
-            }
-            return error.ForkResolverUnavailable;
+            return configured;
+        }
+        if (self.platform.http) |*transport| {
+            return .{ .context = @ptrCast(@constCast(transport)), .resolve = &resolveForkRpcViaHttp };
+        }
+        return error.ForkResolverUnavailable;
+    }
+
+    /// Wraps `upstream` with the persistent disk cache when the active fork
+    /// is pinned to a block and names a cache directory. `cache` must outlive
+    /// the returned resolver.
+    fn cachedForkResolver(
+        self: *NodeRuntime,
+        upstream: ForkRpcResolver,
+        cache: *fork_disk_cache.CachingResolver,
+    ) ForkRpcResolver {
+        const fork_cfg = self.fork_config orelse return upstream;
+        const dir = fork_cfg.cache_dir orelse return upstream;
+        const block_number = fork_cfg.block_number orelse return upstream;
+        if (dir.len == 0) return upstream;
+        cache.* = .{ .inner = upstream, .dir = dir, .url = fork_cfg.url, .block_number = block_number };
+        return cache.resolver();
+    }
+
+    /// Fetches the upstream fork block header once per fork activation and
+    /// re-roots the still-empty local chain on it, so the root block carries
+    /// the upstream number, timestamp, gas limit, base fee, and hash. A failed
+    /// fetch keeps the dev-genesis fields and is not retried until reset.
+    /// Callers hold `runtime_mutex`.
+    pub fn hydrateForkHeader(self: *NodeRuntime) void {
+        if (comptime light_only_build) return;
+        if (self.fork_header_status != .pending) return;
+        if (self.head_block_number != self.chain_base_number) {
+            self.fork_header_status = .none;
+            return;
+        }
+        self.fork_header_status = .failed;
+        self.applyForkHeader() catch |err| {
+            log.warn(.fork, "fork_header_unavailable error={s}", .{@errorName(err)});
+            return;
         };
+        self.fork_header_status = .hydrated;
+    }
+
+    fn applyForkHeader(self: *NodeRuntime) !void {
+        const fork_cfg = self.fork_config orelse return error.ForkNotEnabled;
+        var cache: fork_disk_cache.CachingResolver = undefined;
+        const resolver = self.cachedForkResolver(try self.upstreamForkResolver(), &cache);
+        var params_buffer: [64]u8 = undefined;
+        const params = try fork_header.requestParams(&params_buffer, fork_cfg.block_number);
+        const payload = try resolver.resolve(resolver.context, self.allocator, .{
+            .url = fork_cfg.url,
+            .method = "eth_getBlockByNumber",
+            .params_json = params,
+        });
+        defer self.allocator.free(payload);
+        const header = try fork_header.parseBlockJson(self.allocator, payload);
+        defer header.deinit(self.allocator);
+        const backend = self.fork_backend orelse return error.ForkNotEnabled;
+        const tag = if (fork_cfg.block_number) |pinned| blk: {
+            if (pinned != header.block.number) return error.InvalidForkHeader;
+            break :blk null;
+        } else try std.fmt.allocPrint(backend.allocator, "0x{x}", .{header.block.number});
+        errdefer if (tag) |bytes| backend.allocator.free(bytes);
+        try self.resetQueryIndexes(header);
+        if (tag) |bytes| self.pinForkBlock(backend, header.block.number, bytes);
+        self.chain_base_number = header.block.number;
+        std.debug.assert(self.blockchain.getCanonicalHash(header.block.number) != null);
+        self.adoptForkRootHead(header.block);
+    }
+
+    /// Pins a `latest` fork to the resolved upstream height so every later
+    /// read, snapshot, and reset observes one consistent upstream block.
+    fn pinForkBlock(self: *NodeRuntime, backend: *state_manager.ForkBackend, block_number: u64, tag: []u8) void {
+        backend.allocator.free(backend.block_tag);
+        backend.block_tag = tag;
+        self.fork_config.?.block_number = block_number;
+        if (self.rebase_tracker) |tracker| {
+            if (tracker.current_fork_block == 0) tracker.current_fork_block = block_number;
+        }
+        self.state.clearForkCache();
+    }
+
+    fn adoptForkRootHead(self: *NodeRuntime, header: primitives.BlockHeader.BlockHeader) void {
+        self.head_block_number = header.number;
+        self.head_block_timestamp = header.timestamp;
+        self.block_json_cache.clear(self.allocator);
+        self.base_fee = header.base_fee_per_gas orelse 0;
+        if (!self.dev_runtime.config.block_gas_limit_overridden) {
+            self.dev_runtime.config.block_gas_limit = header.gas_limit;
+        }
+    }
+
+    fn serviceForkRequests(self: *NodeRuntime) !void {
+        var cache: fork_disk_cache.CachingResolver = undefined;
+        const resolver = self.cachedForkResolver(try self.upstreamForkResolver(), &cache);
         const backend = self.fork_backend orelse return error.ForkNotEnabled;
         const fork_cfg = self.fork_config orelse return error.ForkNotEnabled;
 
@@ -4911,8 +4987,11 @@ pub const NodeRuntime = struct {
         self.block_json_cache.clear(self.allocator);
     }
 
-    fn resetQueryIndexes(self: *NodeRuntime) !void {
-        const genesis_state_root = try block_builder.computeStateRoot(self.allocator, &self.state);
+    fn resetQueryIndexes(self: *NodeRuntime, upstream: ?fork_header.Header) !void {
+        const state_root = if (upstream) |header|
+            header.block.state_root
+        else
+            try block_builder.computeStateRoot(self.allocator, &self.state);
         var new_owned_block_bodies = std.ArrayList(chain_import.OwnedBlockBody){};
         errdefer {
             clearOwnedBlockBodyList(self.allocator, &new_owned_block_bodies);
@@ -4921,12 +5000,13 @@ pub const NodeRuntime = struct {
         var new_blockchain = try initBlockchainWithGenesis(
             self.allocator,
             self.chain_id,
-            genesis_state_root,
+            state_root,
             if (self.genesis_alloc_path != null) primitives.Address.ZERO_ADDRESS else self.default_coinbase,
             self.genesis_header.gas_limit orelse self.dev_runtime.default_block_gas_limit,
             self.genesis_header,
             self.hardfork_config,
             &new_owned_block_bodies,
+            .{ .number = if (upstream) |header| header.block.number else self.chain_base_number, .upstream = upstream },
         );
         errdefer new_blockchain.deinit();
 
@@ -5431,6 +5511,7 @@ fn materializeImportedBlock(
             false;
         var output: []u8 = &.{};
         defer allocator.free(output);
+        if (trace_this) if (options.trace.?.prepare) |prepare| try prepare(options.trace.?.context, sm);
         const inspector = if (trace_this) options.trace.?.begin(options.trace.?.context) else null;
         var receipt = try tx_processor.processTransactionWithOptions(
             allocator,
@@ -5751,6 +5832,30 @@ fn captureImportedBlock(
     out.* = .{ .receipts = owned_receipts, .diff = diff };
 }
 
+/// Up to 256 ancestor hashes ending at `tip_hash`. A chain rooted at genesis
+/// must hold every ancestor; a fork-rooted chain (no local block 0) stops at
+/// its root, so `BLOCKHASH` of pre-fork heights reads zero.
+fn recentLocalBlockHashes(
+    blockchain: *blockchain_mod.Blockchain,
+    tip_hash: [32]u8,
+    out: *[256][32]u8,
+) ![]const [32]u8 {
+    if (blockchain.getCanonicalHash(0) != null) return blockchain.last256BlockHashesLocal(tip_hash, out);
+    var cursor = blockchain.getBlockLocal(tip_hash) orelse return error.MissingTipBlock;
+    var cursor_hash = tip_hash;
+    var write_start: usize = out.len;
+    while (write_start > 0) {
+        write_start -= 1;
+        out[write_start] = cursor_hash;
+        if (cursor.header.number == 0) break;
+        const parent = blockchain.getBlockLocal(cursor.header.parent_hash) orelse break;
+        if (parent.header.number + 1 != cursor.header.number) return error.MalformedAncestorBlock;
+        cursor_hash = cursor.header.parent_hash;
+        cursor = parent;
+    }
+    return out[write_start..];
+}
+
 fn importedBlockContext(
     blockchain: *blockchain_mod.Blockchain,
     chain_id: u64,
@@ -5776,7 +5881,7 @@ fn importedBlockContext(
         .block_hashes = if (block.header.number == 0)
             recent_hashes[0..0]
         else
-            try blockchain.last256BlockHashesLocal(block.header.parent_hash, recent_hashes),
+            try recentLocalBlockHashes(blockchain, block.header.parent_hash, recent_hashes),
     };
 }
 
@@ -5894,6 +5999,13 @@ fn u256ToHash(value: u256) [32]u8 {
     return out;
 }
 
+/// Placement of the local root block. A fork root sits at the upstream fork
+/// height and, once hydrated, carries the upstream block hash.
+const RootBlock = struct {
+    number: u64 = 0,
+    upstream: ?fork_header.Header = null,
+};
+
 fn initBlockchainWithGenesis(
     allocator: std.mem.Allocator,
     chain_id: u64,
@@ -5903,17 +6015,18 @@ fn initBlockchainWithGenesis(
     genesis_header: genesis_alloc.HeaderConfig,
     hardfork_config: hardfork_schedule.ChainConfig,
     owned_block_bodies: *std.ArrayList(chain_import.OwnedBlockBody),
+    root: RootBlock,
 ) !blockchain_mod.Blockchain {
     _ = chain_id;
     var blockchain = try blockchain_mod.Blockchain.init(allocator, null);
     errdefer blockchain.deinit();
 
-    const genesis_fork = hardfork_schedule.resolveHardforkWithConfig(hardfork_config, 0, genesis_header.timestamp);
+    const genesis_fork = hardfork_schedule.resolveHardforkWithConfig(hardfork_config, root.number, genesis_header.timestamp);
     const genesis_base_fee = genesis_header.base_fee_per_gas orelse if (genesis_fork.isAtLeast(.LONDON))
         DEFAULT_BASE_FEE
     else
         null;
-    const header = primitives.BlockHeader.BlockHeader{
+    var header = if (root.upstream) |upstream| upstream.block else primitives.BlockHeader.BlockHeader{
         .parent_hash = genesis_header.parent_hash,
         .ommers_hash = primitives.BlockHeader.EMPTY_OMMERS_HASH,
         .beneficiary = genesis_header.beneficiary orelse coinbase,
@@ -5922,7 +6035,7 @@ fn initBlockchainWithGenesis(
         .receipts_root = primitives.BlockHeader.EMPTY_RECEIPTS_ROOT,
         .logs_bloom = [_]u8{0} ** primitives.BlockHeader.BLOOM_SIZE,
         .difficulty = genesis_header.difficulty,
-        .number = 0,
+        .number = root.number,
         .gas_limit = gas_limit,
         .gas_used = 0,
         .timestamp = genesis_header.timestamp,
@@ -5941,6 +6054,12 @@ fn initBlockchainWithGenesis(
         else
             null,
     };
+    var owned = chain_import.OwnedBlockBody{};
+    errdefer owned.deinit(allocator);
+    if (root.upstream != null and header.extra_data.len != 0) {
+        owned.header_extra_data = try allocator.dupe(u8, header.extra_data);
+        header.extra_data = owned.header_extra_data.?;
+    }
     var body = primitives.BlockBody.init();
     // EIP-4895: a Shanghai+ genesis carries an empty withdrawals list so body
     // RPCs and RLP encoding match its EMPTY_WITHDRAWALS_ROOT header field.
@@ -5953,19 +6072,25 @@ fn initBlockchainWithGenesis(
 
     // EIP-7685: a Prague+ genesis commits to an empty requests list unless
     // the genesis JSON explicitly overrides `requestsHash`.
-    const genesis_requests_hash: ?[32]u8 = genesis_header.requests_hash orelse
-        if (genesis_fork.isAtLeast(.PRAGUE)) emptyRequestsHash() else null;
-    if (genesis_requests_hash) |requests_hash| {
-        genesis_block.hash = try block_builder.computeHeaderHashWithRequestsHash(allocator, &header, requests_hash);
+    if (root.upstream) |upstream| {
+        genesis_block.hash = upstream.hash;
+        owned.requests_hash = header.requests_hash;
+    } else {
+        owned.requests_hash = genesis_header.requests_hash orelse
+            if (genesis_fork.isAtLeast(.PRAGUE)) emptyRequestsHash() else null;
+        if (owned.requests_hash) |requests_hash| {
+            genesis_block.hash = try block_builder.computeHeaderHashWithRequestsHash(allocator, &header, requests_hash);
+        }
     }
 
     try blockchain.putBlock(genesis_block);
+    // A fork root has no local parent; BlockStore files it as an orphan.
+    // It is the chain root, so clear that mark before making it canonical.
+    if (root.number != 0) _ = blockchain.block_store.orphans.remove(genesis_block.hash);
     try blockchain.setCanonicalHead(genesis_block.hash);
-    if (genesis_requests_hash != null) {
-        try owned_block_bodies.append(allocator, .{
-            .block_hash = genesis_block.hash,
-            .requests_hash = genesis_requests_hash,
-        });
+    if (root.upstream != null or owned.requests_hash != null) {
+        owned.block_hash = genesis_block.hash;
+        try owned_block_bodies.append(allocator, owned);
     }
     return blockchain;
 }
@@ -6015,6 +6140,7 @@ test "Hive rpc-compat chain materializes canonical state roots" {
         loaded.header,
         hive_hardfork_config,
         &owned_block_bodies,
+        .{},
     );
     defer blockchain.deinit();
     const import_stats = try chain_import.importChainFile(
@@ -6231,13 +6357,23 @@ fn validateForkUrl(url: []const u8) !void {
     if (host.isEmpty()) return error.InvalidForkUrl;
 }
 
+pub fn isValidForkCacheDir(dir: []const u8) bool {
+    return dir.len != 0 and std.mem.indexOfScalar(u8, dir, 0) == null;
+}
+
 fn allocForkConfig(allocator: std.mem.Allocator, fork: ?ForkConfig) !?ForkConfig {
     if (fork) |value| {
         try validateForkUrl(value.url);
+        if (value.cache_dir) |dir| {
+            if (!isValidForkCacheDir(dir)) return error.InvalidForkCacheDir;
+        }
+        const url = try allocator.dupe(u8, value.url);
+        errdefer allocator.free(url);
         return .{
-            .url = try allocator.dupe(u8, value.url),
+            .url = url,
             .block_number = value.block_number,
             .follow = value.follow,
+            .cache_dir = if (value.cache_dir) |dir| try allocator.dupe(u8, dir) else null,
         };
     }
     return null;
@@ -6246,6 +6382,7 @@ fn allocForkConfig(allocator: std.mem.Allocator, fork: ?ForkConfig) !?ForkConfig
 fn freeForkConfig(allocator: std.mem.Allocator, fork: ?ForkConfig) void {
     if (fork) |value| {
         allocator.free(value.url);
+        if (value.cache_dir) |dir| allocator.free(dir);
     }
 }
 
