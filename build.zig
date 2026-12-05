@@ -400,6 +400,41 @@ pub fn build(b: *std.Build) void {
         fuzz_step.dependOn(&run_c_abi_fuzz_tests.step);
     }
 
+    const fuzz_campaign_mod = b.createModule(.{
+        .root_source_file = b.path("src/fuzz_campaign_main.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "primitives", .module = modules.primitives_mod },
+            .{ .name = "state-manager", .module = modules.state_manager_mod },
+            .{ .name = "blockchain", .module = modules.blockchain_mod },
+            .{ .name = "crypto", .module = modules.crypto_mod },
+            .{ .name = "precompiles", .module = modules.precompiles_mod },
+            .{ .name = "guillotine_mini", .module = modules.guillotine_mini_mod },
+            .{ .name = "zevm_build_options", .module = modules.zevm_build_options_mod },
+            .{ .name = "jsonrpc", .module = modules.jsonrpc_mod },
+        },
+    });
+    if (modules.guillotine_mod) |g_mod| fuzz_campaign_mod.addImport("guillotine", g_mod);
+    if (modules.guillotine_precompiles_mod) |gp_mod| fuzz_campaign_mod.addImport("guillotine_precompiles", gp_mod);
+    fuzz_campaign_mod.addIncludePath(modules.c_kzg_include_path);
+    fuzz_campaign_mod.addIncludePath(modules.blst_include_path);
+
+    const fuzz_campaign_exe = b.addExecutable(.{
+        .name = "zevm-fuzz-campaign",
+        .root_module = fuzz_campaign_mod,
+        .use_llvm = true,
+    });
+    linkRustSupport(fuzz_campaign_exe, target, rust_crypto);
+    const run_fuzz_campaign = b.addRunArtifact(fuzz_campaign_exe);
+    run_fuzz_campaign.step.dependOn(launch_policy_preflight_step);
+    if (b.args) |args| run_fuzz_campaign.addArgs(args);
+    const fuzz_campaign_step = b.step(
+        "fuzz-campaign",
+        "Run multi-threaded havoc fuzz campaign across FullNode/FlatDB/PathTrie/LSM/SnapSync/P2P targets",
+    );
+    fuzz_campaign_step.dependOn(&run_fuzz_campaign.step);
+
     const lean_diff_fuzz = b.addExecutable(.{
         .name = "lean-diff-fuzz",
         .root_module = b.createModule(.{

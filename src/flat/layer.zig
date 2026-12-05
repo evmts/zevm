@@ -69,6 +69,18 @@ pub const BlockLayer = struct {
     pub fn markStorageWiped(self: *BlockLayer, account_hash: [32]u8) !void {
         const gop = try self.wiped_storage.getOrPut(self.allocator, account_hash);
         if (!gop.found_existing) self.approx_bytes += 48;
+        // Purge any pre-wipe storage slots already staged in this layer for `account_hash`.
+        var to_remove = std.ArrayListUnmanaged([64]u8).empty;
+        defer to_remove.deinit(self.allocator);
+        var sit = self.storage.keyIterator();
+        while (sit.next()) |sk| {
+            if (std.mem.eql(u8, sk[0..32], &account_hash)) {
+                try to_remove.append(self.allocator, sk.*);
+            }
+        }
+        for (to_remove.items) |sk| {
+            if (self.storage.remove(sk)) self.approx_bytes -|= 112;
+        }
     }
 
     pub fn putCode(self: *BlockLayer, code_hash: [32]u8, bytes: []const u8) !void {
@@ -129,8 +141,10 @@ test "BlockLayer stores flat diffs, wipes, code, and trie nodes without leaks" {
     const ah = [_]u8{0xaa} ** 32;
     const sk = [_]u8{0xaa} ** 32 ++ [_]u8{0xbb} ** 32;
     try layer.putAccount(ah, .{ .nonce = 1, .balance = 50 });
-    try layer.putStorage(sk, 999);
+    try layer.putStorage(sk, 111);
     try layer.markStorageWiped(ah);
+    try std.testing.expect(layer.storage.get(sk) == null);
+    try layer.putStorage(sk, 999);
     try layer.putCode([_]u8{0xcc} ** 32, "\x60\x00");
     try layer.putTrieAccount("p1", "node-v1");
     try layer.putTrieAccount("p1", "node-v2");

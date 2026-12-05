@@ -84,6 +84,7 @@ pub const Reader = struct {
     }
 
     fn nextRecord(self: *Reader) !bool {
+        if (self.offset > self.bytes.len) return false;
         while (RecordHeader.decode(self.salt, self.bytes[self.offset..])) |header| {
             const rest = self.bytes[self.offset + @sizeOf(RecordHeader) ..];
             if (header.payload_len > rest.len or @min(header.payload_len, header.count) == 0) break;

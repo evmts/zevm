@@ -262,7 +262,7 @@ fn stageAccountsAndComputeRoot(
     while (addr_it.next()) |addr_ptr| {
         const addr = addr_ptr.*;
         const ah = flat_keys.accountHash(addr.bytes);
-        if (sm.isAccountDeleted(addr)) {
+        if (sm.isAccountDeleted(addr) and !hasOverlayWrites(sm, addr)) {
             try layer.putAccount(ah, null);
             try acct_muts.append(allocator, .{ .key_hash = ah, .value = null });
             continue;
@@ -286,6 +286,15 @@ fn stageAccountsAndComputeRoot(
         .layer = layer,
     };
     return path_trie.applyMutations(allocator, acct_trie_store.store(), acct_muts.items);
+}
+
+fn hasOverlayWrites(sm: *const state_manager.StateManager, addr: primitives.Address) bool {
+    if (sm.journaled_state.account_cache.cache.contains(addr)) return true;
+    if (sm.journaled_state.contract_cache.cache.contains(addr)) return true;
+    if (sm.journaled_state.storage_cache.cache.getPtr(addr)) |slots| {
+        if (slots.count() > 0) return true;
+    }
+    return false;
 }
 
 fn collectDirtyAddresses(
