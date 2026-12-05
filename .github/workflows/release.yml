@@ -86,6 +86,9 @@ jobs:
           ref: ${{ needs.prepare.outputs.voltaire }}
           path: zevm/.deps/voltaire
           persist-credentials: false
+      - name: Initialize Voltaire native C submodules (libwally-core + secp256k1)
+        working-directory: zevm/.deps/voltaire
+        run: git submodule update --init --recursive --depth 1 packages/voltaire-zig/lib/libwally-core
       - uses: actions/checkout@v7
         with:
           repository: evmts/guillotine-mini

@@ -1030,8 +1030,9 @@ fn createGuillotineModule(
     // Debug/ReleaseSafe, and honor ZEVM's precompile override & EIP-7702 rules
     // without modifying the pinned Guillotine sources on disk.
     const evm_src_path = guillotine_src.path(b, "evm.zig");
-    const evm_source = std.fs.cwd().readFileAlloc(b.allocator, evm_src_path.getPath(b), 2 * 1024 * 1024) catch |err|
+    const evm_source_raw = std.fs.cwd().readFileAlloc(b.allocator, evm_src_path.getPath(b), 2 * 1024 * 1024) catch |err|
         std.debug.panic("cannot read guillotine src/evm.zig: {s}", .{@errorName(err)});
+    const evm_source = std.mem.replaceOwned(u8, b.allocator, evm_source_raw, "\r\n", "\n") catch @panic("OOM");
 
     var patched_evm = evm_source;
     const replacements = [_]struct { old: []const u8, new: []const u8 }{
@@ -1082,8 +1083,9 @@ fn createGuillotineModule(
     // Patch frame/frame.zig so `getDatabase()` returns `*config.DatabaseType`
     // instead of casting `self.database` to the concrete `*Database`.
     const frame_src_path = guillotine_src.path(b, "frame/frame.zig");
-    const frame_source = std.fs.cwd().readFileAlloc(b.allocator, frame_src_path.getPath(b), 2 * 1024 * 1024) catch |err|
+    const frame_source_raw = std.fs.cwd().readFileAlloc(b.allocator, frame_src_path.getPath(b), 2 * 1024 * 1024) catch |err|
         std.debug.panic("cannot read guillotine src/frame/frame.zig: {s}", .{@errorName(err)});
+    const frame_source = std.mem.replaceOwned(u8, b.allocator, frame_source_raw, "\r\n", "\n") catch @panic("OOM");
     const frame_old =
         \\        pub inline fn getDatabase(self: *const Self) *Database {
         \\            return @as(*Database, @ptrCast(@alignCast(self.database)));
@@ -1103,8 +1105,9 @@ fn createGuillotineModule(
     // (EIP-170 capped runtime bytecode, not initcode; EIP-3860 added the 48 KiB
     // initcode limit in Shanghai).
     const eips_src_path = guillotine_src.path(b, "eips_and_hardforks/eips.zig");
-    const eips_source = std.fs.cwd().readFileAlloc(b.allocator, eips_src_path.getPath(b), 2 * 1024 * 1024) catch |err|
+    const eips_source_raw = std.fs.cwd().readFileAlloc(b.allocator, eips_src_path.getPath(b), 2 * 1024 * 1024) catch |err|
         std.debug.panic("cannot read guillotine src/eips_and_hardforks/eips.zig: {s}", .{@errorName(err)});
+    const eips_source = std.mem.replaceOwned(u8, b.allocator, eips_source_raw, "\r\n", "\n") catch @panic("OOM");
     const eips_old =
         \\    pub fn size_limit(self: Self) u64 {
         \\        if (self.is_eip_active(3860)) return limits.max_initcode_size;
