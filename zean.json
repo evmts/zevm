@@ -1,0 +1,12 @@
+{
+  "schema": "zean.project.v1",
+  "clients": [
+    "verify/zean/zevm_client_ops.json"
+  ],
+  "leanDir": "verify/lean",
+  "sourceMap": {},
+  "captureTarget": {
+    "triple": "x86_64-linux-gnu",
+    "cpu": "baseline"
+  }
+}

@@ -1,4 +1,9 @@
 import ZevmSpec.ConsensusMath
 import ZevmSpec.RlpTx
 import ZevmSpec.Evm
+import ZevmSpec.FlatLayerSpec
+import ZevmSpec.PathTrieSpec
+import ZevmSpec.LsmSpec
+import ZevmSpec.P2pSnapSpec
+import ZevmSpec.Audit
 import ZevmSpec.Main

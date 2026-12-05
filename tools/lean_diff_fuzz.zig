@@ -90,6 +90,10 @@ const domains = [_]Domain{
     .{ .name = "TX_DECODE", .generate = generateTxDecode },
     .{ .name = "MODEXP", .generate = generateModexp },
     .{ .name = "EVM_EXEC", .generate = generateEvmExec },
+    .{ .name = "HISTORY_FLOOR", .generate = generateHistoryFloor },
+    .{ .name = "PATH_KEY", .generate = generatePathKey },
+    .{ .name = "PREMERGE_DIFFICULTY", .generate = generatePremergeDifficulty },
+    .{ .name = "BLOOM_BITS", .generate = generateBloomBits },
 };
 
 const DomainStats = struct {
@@ -1348,6 +1352,120 @@ fn generateEvmExec(fuzzer: *Fuzzer, allocator: std.mem.Allocator, case: *Case) a
     try appendHex(allocator, &case.request, calldata.items);
 
     try appendZigEvmExec(allocator, named.fork, code.items, calldata.items, gas_limit, &case.expected);
+}
+
+// ---------------------------------------------------------------------------
+// HISTORY_FLOOR (src/flat/history.zig)
+// ---------------------------------------------------------------------------
+
+fn generateHistoryFloor(fuzzer: *Fuzzer, allocator: std.mem.Allocator, case: *Case) anyerror!void {
+    const random = fuzzer.random;
+    const cur_floor = randomU64(random);
+    const has_ret = random.uintLessThan(u8, 5) != 0;
+    const ret = if (random.uintLessThan(u8, 6) == 0) 0 else randomU64(random);
+    const persisted = randomU64(random);
+    const retention: ?u64 = if (has_ret) ret else null;
+    const expected = zevm.flat.history.computeHistoryFloor(cur_floor, retention, persisted);
+    try case.request.print(allocator, "HISTORY_FLOOR {d} {d} {d} {d}", .{
+        cur_floor, @intFromBool(has_ret), ret, persisted,
+    });
+    try case.expected.print(allocator, "OK {d}", .{expected});
+}
+
+// ---------------------------------------------------------------------------
+// PATH_KEY (src/pathtrie/path_key.zig)
+// ---------------------------------------------------------------------------
+
+fn generatePathKey(fuzzer: *Fuzzer, allocator: std.mem.Allocator, case: *Case) anyerror!void {
+    const random = fuzzer.random;
+    const len: usize = switch (random.uintLessThan(u8, 8)) {
+        0 => 0,
+        1 => 1,
+        2 => 63,
+        3 => 64,
+        else => random.uintAtMost(usize, 64),
+    };
+    var nibs: [64]u8 = undefined;
+    for (0..len) |i| nibs[i] = random.uintLessThan(u8, 16);
+    const pk = zevm.pathtrie.path_key.encodePath(nibs[0..len]);
+    try case.request.appendSlice(allocator, "PATH_KEY ");
+    try appendHex(allocator, &case.request, nibs[0..len]);
+    try case.expected.appendSlice(allocator, "OK ");
+    try appendHex(allocator, &case.expected, pk.slice());
+}
+
+// ---------------------------------------------------------------------------
+// PREMERGE_DIFFICULTY (src/difficulty.zig)
+// ---------------------------------------------------------------------------
+
+const NamedDiffFork = struct {
+    name: []const u8,
+    fork: zevm.difficulty.DifficultyFork,
+};
+
+const diff_forks = [_]NamedDiffFork{
+    .{ .name = "frontier", .fork = .frontier },
+    .{ .name = "homestead", .fork = .homestead },
+    .{ .name = "byzantium", .fork = .byzantium },
+    .{ .name = "constantinople", .fork = .constantinople },
+    .{ .name = "muir_glacier", .fork = .muir_glacier },
+    .{ .name = "london", .fork = .london },
+    .{ .name = "arrow_glacier", .fork = .arrow_glacier },
+    .{ .name = "gray_glacier", .fork = .gray_glacier },
+    .{ .name = "merge", .fork = .merge },
+};
+
+fn generatePremergeDifficulty(fuzzer: *Fuzzer, allocator: std.mem.Allocator, case: *Case) anyerror!void {
+    const random = fuzzer.random;
+    const named = diff_forks[random.uintLessThan(usize, diff_forks.len)];
+    const parent_ts: u64 = switch (random.uintLessThan(u8, 4)) {
+        0 => 0,
+        1 => 1_438_269_973 + random.uintLessThan(u64, 300_000_000),
+        else => randomU64(random),
+    };
+    const cur_ts: u64 = switch (random.uintLessThan(u8, 5)) {
+        0 => parent_ts +| random.uintLessThan(u64, 30),
+        1 => parent_ts +| random.uintLessThan(u64, 1_500),
+        2 => parent_ts -| random.uintLessThan(u64, 30),
+        else => randomU64(random),
+    };
+    const parent_diff = randomU256(random);
+    const cur_block: u64 = switch (random.uintLessThan(u8, 6)) {
+        0 => random.uintLessThan(u64, 300_000),
+        1 => random.uintLessThan(u64, 16_000_000),
+        2 => 25_700_000 + random.uintLessThan(u64, 300_000),
+        else => randomU64(random),
+    };
+    const has_uncles = random.boolean();
+    const expected = zevm.difficulty.calcDifficulty(named.fork, parent_ts, cur_ts, parent_diff, cur_block, has_uncles);
+    try case.request.print(allocator, "PREMERGE_DIFFICULTY {s} {d} {d} {d} {d} {d}", .{
+        named.name, parent_ts, cur_ts, parent_diff, cur_block, @intFromBool(has_uncles),
+    });
+    try case.expected.print(allocator, "OK {d}", .{expected});
+}
+
+// ---------------------------------------------------------------------------
+// BLOOM_BITS (Yellow Paper 2048-bit LogsBloom indexing in full_chain_fallback.zig)
+// ---------------------------------------------------------------------------
+
+fn generateBloomBits(fuzzer: *Fuzzer, allocator: std.mem.Allocator, case: *Case) anyerror!void {
+    const random = fuzzer.random;
+    var digest: [6]u8 = undefined;
+    random.bytes(&digest);
+    var idxs: [3]usize = undefined;
+    var masks: [3]u8 = undefined;
+    var i: usize = 0;
+    while (i < 6) : (i += 2) {
+        const bit: u11 = @truncate((@as(u16, digest[i]) << 8) | digest[i + 1]);
+        idxs[i / 2] = 255 - (bit >> 3);
+        masks[i / 2] = @as(u8, 1) << @as(u3, @truncate(bit & 7));
+    }
+    try case.request.print(allocator, "BLOOM_BITS {d} {d} {d} {d} {d} {d}", .{
+        digest[0], digest[1], digest[2], digest[3], digest[4], digest[5],
+    });
+    try case.expected.print(allocator, "OK {d} {d} {d} {d} {d} {d}", .{
+        idxs[0], masks[0], idxs[1], masks[1], idxs[2], masks[2],
+    });
 }
 
 // ---------------------------------------------------------------------------

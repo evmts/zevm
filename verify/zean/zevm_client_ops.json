@@ -1,0 +1,18 @@
+{
+  "schema": "zean.client.v1",
+  "source": "zevm_client_ops.zig",
+  "sources": [],
+  "roots": [
+    "zevm_client_ops.history_floor_some",
+    "zevm_client_ops.path_key_encoded_len",
+    "zevm_client_ops.logs_bloom_byte_idx",
+    "zevm_client_ops.eth69_range_valid",
+    "zevm_client_ops.premerge_ommer_depth_valid",
+    "zevm_client_ops.eip7918_reserve_u64"
+  ],
+  "profile": "scalar",
+  "generatedModule": "ZevmZean.ClientOps.Programs",
+  "libraries": ["Compiler.ZigAir.Scalar"],
+  "proofs": [],
+  "theorems": []
+}

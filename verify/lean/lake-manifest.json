@@ -1,0 +1,16 @@
+{"version": "1.3.0",
+ "packagesDir": ".lake/packages",
+ "packages":
+ [{"url": "https://github.com/okcontract/zean",
+   "type": "git",
+   "subDir": null,
+   "scope": "",
+   "rev": "68f76f88e57704c54c64f8885fbe44f27fe4019f",
+   "name": "zean",
+   "manifestFile": "lake-manifest.json",
+   "inputRev": "68f76f88e57704c54c64f8885fbe44f27fe4019f",
+   "inherited": false,
+   "configFile": "lakefile.lean"}],
+ "name": "ZevmZean",
+ "lakeDir": ".lake",
+ "fixedToolchain": false}

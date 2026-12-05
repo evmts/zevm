@@ -1,6 +1,10 @@
 import ZevmSpec.ConsensusMath
 import ZevmSpec.RlpTx
 import ZevmSpec.Evm
+import ZevmSpec.FlatLayerSpec
+import ZevmSpec.PathTrieSpec
+import ZevmSpec.LsmSpec
+import ZevmSpec.P2pSnapSpec
 
 /-!
 # `zevm-spec` batch CLI
@@ -134,6 +138,48 @@ def handleEvmExec (args : List String) : Option String := do
   let flag := if result.success then "1" else "0"
   pure s!"OK {flag} {result.gasUsed} {renderHex result.output}"
 
+def handleHistoryFloor (args : List String) : Option String := do
+  let [curFloor, hasRet, ret, persisted] := args | none
+  let cf ← curFloor.toNat?
+  let hr ← hasRet.toNat?
+  let r ← ret.toNat?
+  let p ← persisted.toNat?
+  let retention : Option Nat := if hr == 0 then none else some r
+  pure s!"OK {ZevmSpec.FlatLayer.computeHistoryFloor cf retention p}"
+
+def handlePathKey (args : List String) : Option String := do
+  let [nibsHex] := args | none
+  let bytes ← parseHex nibsHex
+  let nibs := bytes.data.toList.map (fun b => b.toNat)
+  if nibs.length > 64 || nibs.any (· >= 16) then none
+  let encoded := ZevmSpec.PathTrie.encodePath nibs
+  let outBytes : ByteArray := ByteArray.mk (encoded.map (fun n => UInt8.ofNat n)).toArray
+  pure s!"OK {renderHex outBytes}"
+
+def handlePremergeDifficulty (args : List String) : Option String := do
+  let [forkStr, pts, cts, pd, bn, uncles] := args | none
+  let fork ← ZevmSpec.P2pSnap.DifficultyFork.ofString? forkStr
+  let parentTs ← pts.toNat?
+  let curTs ← cts.toNat?
+  let parentDiff ← pd.toNat?
+  let curBlock ← bn.toNat?
+  let u ← uncles.toNat?
+  let hasUncles := u != 0
+  pure s!"OK {ZevmSpec.P2pSnap.calcDifficulty fork parentTs curTs parentDiff curBlock hasUncles}"
+
+def handleBloomBits (args : List String) : Option String := do
+  let [h0, l0, h1, l1, h2, l2] := args | none
+  let hi0 ← h0.toNat?
+  let lo0 ← l0.toNat?
+  let hi1 ← h1.toNat?
+  let lo1 ← l1.toNat?
+  let hi2 ← h2.toNat?
+  let lo2 ← l2.toNat?
+  let b0 := ZevmSpec.P2pSnap.bloomBit11 hi0 lo0
+  let b1 := ZevmSpec.P2pSnap.bloomBit11 hi1 lo1
+  let b2 := ZevmSpec.P2pSnap.bloomBit11 hi2 lo2
+  pure s!"OK {ZevmSpec.P2pSnap.bloomByteIdx b0} {ZevmSpec.P2pSnap.bloomBitMask b0} {ZevmSpec.P2pSnap.bloomByteIdx b1} {ZevmSpec.P2pSnap.bloomBitMask b1} {ZevmSpec.P2pSnap.bloomByteIdx b2} {ZevmSpec.P2pSnap.bloomBitMask b2}"
+
 /-- Maps one request line to its response line (without the trailing newline). -/
 def respond (line : String) : String :=
   let answer : Option String :=
@@ -145,6 +191,10 @@ def respond (line : String) : String :=
     | "TX_DECODE" :: args => handleTxDecode args
     | "MODEXP" :: args => handleModexp args
     | "EVM_EXEC" :: args => handleEvmExec args
+    | "HISTORY_FLOOR" :: args => handleHistoryFloor args
+    | "PATH_KEY" :: args => handlePathKey args
+    | "PREMERGE_DIFFICULTY" :: args => handlePremergeDifficulty args
+    | "BLOOM_BITS" :: args => handleBloomBits args
     | _ => none
   answer.getD "ERR"
 

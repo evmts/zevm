@@ -463,6 +463,61 @@ pub fn build(b: *std.Build) void {
     const diff_fuzz_lean_step = b.step("diff-fuzz-lean", "Run differential fuzzing comparing Zig implementations against the Lean 4 reference spec");
     diff_fuzz_lean_step.dependOn(&run_lean_diff_fuzz.step);
 
+    // 4-Layer Formal Verification (Guillotine style: SMT-LIB2, LLVM 20 SSA IR, Lean 4, Zean AIR)
+    const verify_voltaire = if (optimize == .ReleaseFast) voltaire else voltaireDependency(b, target, .ReleaseFast);
+    const verify_modules = if (optimize == .ReleaseFast)
+        modules
+    else
+        createModuleSet(b, target, .ReleaseFast, "zevm-verify", verify_voltaire, rust_crypto, false, null, false);
+    const verify_exports_mod = b.createModule(.{
+        .root_source_file = b.path("verify/zig/verify_exports.zig"),
+        .target = target,
+        .optimize = .ReleaseFast,
+        .imports = &.{
+            .{ .name = "zevm", .module = verify_modules.zevm_mod },
+        },
+    });
+    const verify_exports_obj = b.addObject(.{
+        .name = "zevm_verify_exports",
+        .root_module = verify_exports_mod,
+        .use_llvm = true,
+    });
+    const run_verify_ir = b.addSystemCommand(&.{ "python3", "verify/llvm/llvm_ir_verify.py" });
+    run_verify_ir.addFileArg(verify_exports_obj.getEmittedLlvmIr());
+    const verify_ir_step = b.step("verify-ir", "Verify compiled Zig ReleaseFast LLVM 20 SSA IR equivalence and Alive2 UB-freedom via Bitwuzla/Z3");
+    verify_ir_step.dependOn(&run_verify_ir.step);
+
+    const run_verify_smt = b.addSystemCommand(&.{ "python3", "verify/smt/run_smt_suite.py", "--solver", "auto" });
+    const verify_smt_step = b.step("verify-smt", "Run Bitwuzla/Z3 SMT-LIB2 bitvector formal proofs with SHA-256 source-pin drift guard");
+    verify_smt_step.dependOn(&run_verify_smt.step);
+
+    const run_verify_lean = b.addSystemCommand(&.{
+        "bash",
+        "-c",
+        "export PATH=\"$HOME/.elan/bin:$PATH\" && cd spec/lean && lake build",
+    });
+    const verify_lean_step = b.step("verify-lean", "Build and kernel-check Lean 4 ZevmSpec proofs and executable reference oracle");
+    verify_lean_step.dependOn(&run_verify_lean.step);
+
+    const run_verify_zean = b.addSystemCommand(&.{
+        "bash",
+        "-c",
+        "export PATH=\"$HOME/.elan/bin:$PATH\" && " ++
+            "if [ -n \"${ZEAN_BIN:-}\" ] && [ -n \"${ZEAN_TOOLCHAIN:-}\" ]; then " ++
+            "ev=$(mktemp -d) && rmdir \"$ev\" && trap 'rm -rf \"$ev\"' EXIT && " ++
+            "\"$ZEAN_BIN\" verify/zean/zevm_client_ops.json --check --toolchain \"$ZEAN_TOOLCHAIN\" --evidence \"$ev\"; " ++
+            "fi && " ++
+            "cd verify/lean && lake build ZevmZean",
+    });
+    const verify_zean_step = b.step("verify-zean", "Kernel-check direct Zig 0.17.1 AIR -> Lean 4 Zean proofs in verify/lean/ZevmZean/");
+    verify_zean_step.dependOn(&run_verify_zean.step);
+
+    const verify_formal_step = b.step("verify-formal", "Run all 4 formal verification layers: SMT-LIB2, ReleaseFast LLVM IR, Lean 4, and Zean AIR");
+    verify_formal_step.dependOn(verify_smt_step);
+    verify_formal_step.dependOn(verify_ir_step);
+    verify_formal_step.dependOn(verify_lean_step);
+    verify_formal_step.dependOn(verify_zean_step);
+
     const startup_smoke_step = b.step("startup-smoke", "Run executable startup failure smoke tests");
     const startup_smoke_files = b.addWriteFiles();
 
