@@ -404,6 +404,10 @@ test "forked step ABI fails a probed request when no snapshot slot is free" {
     const rt = &node.runtime;
     var upstream = Upstream{};
     defer upstream.deinit();
+    // Settle initial fork header hydration before filling the snapshot table.
+    const warmup = try drive(rt, &upstream, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"eth_blockNumber\",\"params\":[]}");
+    defer std.testing.allocator.free(warmup.body);
+    try std.testing.expectEqual(@as(c_int, 0), warmup.status);
     for (0..node_runtime.MAX_SNAPSHOTS) |_| _ = try rt.snapshot();
 
     const set_balance = "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"anvil_setBalance\",\"params\":[\"" ++ funded ++ "\",\"0x64\"]}";

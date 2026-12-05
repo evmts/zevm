@@ -899,6 +899,7 @@ pub const NodeRuntime = struct {
     /// The light-only browser reactor build. Trusted-mode code behind
     /// `isLightMode()` is comptime-removed from that binary.
     pub const light_only_build = zevm_build_options.light_only_wasm;
+    pub const full_node_enabled = if (light_only_build) false else runtime_full.enabled;
 
     /// Comptime `true` in the light-only build, so callers' trusted-mode
     /// branches are never analyzed there.
@@ -2376,8 +2377,8 @@ pub const NodeRuntime = struct {
             };
             const parent_hash = self.blockchain.getCanonicalHash(self.head_block_number) orelse return error.MissingParentBlock;
             const parent_block = self.blockchain.getBlockLocal(parent_hash) orelse return error.MissingParentBlock;
-            var mine_full_hook_ctx: if (light_only_build) void else runtime_full.PreviewRootHookCtx = undefined;
-            if (comptime !light_only_build) {
+            var mine_full_hook_ctx: if (full_node_enabled) runtime_full.PreviewRootHookCtx else void = undefined;
+            if (comptime full_node_enabled) {
                 if (self.full) |host| {
                     const mine_fork = self.hardforkAt(parent_block.header.number + 1, coordinator.current_timestamp);
                     mine_full_hook_ctx = .{
@@ -4237,16 +4238,16 @@ pub const NodeRuntime = struct {
         defer if (comptime !light_only_build) {
             if (full_sm) |*s| s.deinit();
         };
-        var full_hook_ctx: if (light_only_build) void else runtime_full.PreviewRootHookCtx = undefined;
+        var full_hook_ctx: if (full_node_enabled) runtime_full.PreviewRootHookCtx else void = undefined;
         var prewarm_hints: if (light_only_build) void else prewarmer_mod.OwnedBlockHints =
             if (light_only_build) {} else .{};
         defer if (comptime !light_only_build) prewarm_hints.deinit(self.allocator);
-        const using_full = if (comptime !light_only_build) self.full != null else false;
+        const using_full = if (comptime full_node_enabled) self.full != null else false;
 
         const t_replay = if (prof != null) telemetry.nowNs() else 0;
         var state_root_caches = block_builder.StateRootCaches{ .account_trie_cache = &self.engine_account_trie_cache };
         const sm = blk: {
-            if (comptime !light_only_build) {
+            if (comptime full_node_enabled) {
                 if (self.full) |host| {
                     full_sm = try state_manager.StateManager.init(self.allocator, null);
                     host.node.attachStateManager(&full_sm.?, parent.hash);
@@ -4309,7 +4310,12 @@ pub const NodeRuntime = struct {
                 .pq_precompiles = self.post_quantum.enable_pq_precompiles,
                 .state_root_caches = state_root_caches,
                 .capture = &captured,
-                .state_root_hook = if (comptime light_only_build) {} else if (using_full) full_hook_ctx.hook() else null,
+                .state_root_hook = if (comptime light_only_build) {} else if (comptime !full_node_enabled)
+                    null
+                else if (using_full)
+                    full_hook_ctx.hook()
+                else
+                    null,
             },
         ) catch |err| {
             block_scope.cancel();
@@ -4637,7 +4643,7 @@ pub const NodeRuntime = struct {
     pub fn engineSafeBlockNumber(self: *const NodeRuntime) ?u64 {
         const hash = self.engine_safe_hash orelse return null;
         if (@constCast(&self.blockchain).getBlockLocal(hash)) |block| return block.header.number;
-        if (comptime !light_only_build) {
+        if (comptime full_node_enabled) {
             if (self.full) |host| {
                 if (host.node.chain.safe) |s| {
                     if (std.mem.eql(u8, &s.hash, &hash)) return s.number;
@@ -4651,7 +4657,7 @@ pub const NodeRuntime = struct {
     pub fn engineFinalizedBlockNumber(self: *const NodeRuntime) ?u64 {
         const hash = self.engine_finalized_hash orelse return null;
         if (@constCast(&self.blockchain).getBlockLocal(hash)) |block| return block.header.number;
-        if (comptime !light_only_build) {
+        if (comptime full_node_enabled) {
             if (self.full) |host| {
                 if (host.node.chain.finalized) |f| {
                     if (std.mem.eql(u8, &f.hash, &hash)) return f.number;
@@ -4872,7 +4878,10 @@ pub const NodeRuntime = struct {
         self.head_block_number = header.number;
         self.head_block_timestamp = header.timestamp;
         self.block_json_cache.clear(self.allocator);
-        self.base_fee = header.base_fee_per_gas orelse 0;
+        self.base_fee = if (header.base_fee_per_gas) |parent_base|
+            block_builder.expectedBaseFeePerGas(&header) catch parent_base
+        else
+            0;
         if (!self.dev_runtime.config.block_gas_limit_overridden) {
             self.dev_runtime.config.block_gas_limit = header.gas_limit;
         }

@@ -260,6 +260,14 @@ const ItemStep = union(enum) { pending, done: ?[]u8, failed: anyerror };
 /// Advances one item. A read re-runs after each fetch; a probed item runs for
 /// real only once its probe needed no fetch, and never re-runs after that.
 fn stepItem(self: *EmbeddedNode, op: *EmbeddedNode.Operation, item: embedded_node_plan.Item) ItemStep {
+    if (self.runtime.fork_header_status == .pending) {
+        self.runtime.hydrateForkHeader();
+        if (self.http.pending != null) {
+            self.runtime.fork_header_status = .pending;
+            return .pending;
+        }
+        if (self.http.fault) |fault| return .{ .failed = fault };
+    }
     if (item.probe and !op.probed and self.runtime.fork_backend != null) {
         const settled = probeStep(self, item.request) catch |err| return .{ .failed = err };
         if (!settled) return .pending;

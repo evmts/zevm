@@ -17,11 +17,44 @@ const SLOT0 = "0x" + "00".repeat(31) + "2a";
 
 const served = [];
 const blockTags = new Set();
+const ZERO32 = "0x" + "00".repeat(32);
+const MOCK_BLOCK_100 = {
+  number: "0x64",
+  hash: "0x" + "11".repeat(32),
+  parentHash: "0x" + "22".repeat(32),
+  timestamp: "0x6553f100",
+  gasLimit: "0x1c9c380",
+  gasUsed: "0x0",
+  baseFeePerGas: "0x3b9aca00",
+  miner: "0x" + "00".repeat(20),
+  difficulty: "0x0",
+  mixHash: ZERO32,
+  nonce: "0x0000000000000000",
+  stateRoot: ZERO32,
+  transactionsRoot: ZERO32,
+  receiptsRoot: ZERO32,
+  sha3Uncles: ZERO32,
+  logsBloom: "0x" + "00".repeat(256),
+  extraData: "0x",
+  size: "0x0",
+  totalDifficulty: "0x0",
+  uncles: [],
+  transactions: [],
+  withdrawals: [],
+  withdrawalsRoot: ZERO32,
+  blobGasUsed: "0x0",
+  excessBlobGas: "0x0",
+  parentBeaconBlockRoot: ZERO32,
+};
 function answer({ id, method, params }) {
   served.push(method);
   const address = typeof params?.[0] === "string" ? params[0].toLowerCase() : "";
-  blockTags.add(params?.at(-1));
+  const tag = method === "eth_getBlockByNumber" ? params?.[0] : params?.at(-1);
+  if (typeof tag === "string") blockTags.add(tag);
   const result = {
+    eth_chainId: "0x7a69",
+    eth_blockNumber: "0x64",
+    eth_getBlockByNumber: MOCK_BLOCK_100,
     eth_getBalance: address === FUNDED ? "0xde0b6b3a7640000" : "0x0",
     eth_getTransactionCount: address === FUNDED ? "0x7" : "0x0",
     eth_getCode: address === CONTRACT ? CODE : "0x",
@@ -96,13 +129,22 @@ try {
   const [dev] = await rpc(forked, "eth_accounts");
   assert.equal(await rpc(forked, "anvil_setBalance", [dev, "0xffffffffffffffffffff"]), true);
   assert.match(await rpc(forked, "eth_sendTransaction", [{ from: dev, to: CONTRACT, value: "0x5" }]), /^0x[0-9a-f]{64}$/);
-  assert.equal(await rpc(forked, "eth_blockNumber"), "0x1");
+  assert.equal(await rpc(forked, "eth_blockNumber"), "0x65");
   assert.equal(await rpc(forked, "eth_getBalance", [CONTRACT, "latest"]), "0x5");
 
   // anvil_reset enables forking on a local node.
   assert.equal(await rpc(plain, "eth_getCode", [CONTRACT, "latest"]), "0x");
   await rpc(plain, "anvil_reset", [{ forking: { jsonRpcUrl: url, blockNumber: FORK_BLOCK } }]);
   assert.equal(await rpc(plain, "eth_getCode", [CONTRACT, "latest"]), CODE);
+
+  // Fresh unpinned browser fork hydrates upstream height before non-probed RPCs run once.
+  const unpinned = await createWasmBackend({ wasm, fork: { url }, fetch: countingFetch });
+  try {
+    assert.equal(await rpc(unpinned, "eth_newBlockFilter"), "0x1");
+    assert.equal(await rpc(unpinned, "eth_blockNumber"), "0x64");
+  } finally {
+    unpinned.close();
+  }
 
   // Upstream failures surface as JSON-RPC errors, not hangs.
   const offline = await createWasmBackend({
