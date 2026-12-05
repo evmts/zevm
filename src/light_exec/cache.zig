@@ -132,3 +132,56 @@ pub const LightProofHost = struct {
         .setStorage = rejectSlot,
     };
 };
+
+test "LightProofHost sticky poison, read-only write rejection, and empty-trie/code short-circuits" {
+    const DummyResolver = struct {
+        calls: usize = 0,
+        fn resolve(
+            ctx: ?*anyopaque,
+            _: std.mem.Allocator,
+            _: proof.RpcRequest,
+        ) anyerror![]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            self.calls += 1;
+            return error.SourceUnavailable;
+        }
+    };
+
+    var dummy = DummyResolver{};
+    const addr = primitives.Address.fromU256(0x1234);
+
+    // Pre-seeded account with EMPTY_TRIE_ROOT and EMPTY_CODE_HASH must short-circuit without RPC calls.
+    var host_state = LightProofHost{
+        .allocator = std.testing.allocator,
+        .source = .{
+            .url = "http://127.0.0.1:0",
+            .resolver = .{ .context = &dummy, .resolve = DummyResolver.resolve },
+        },
+        .root = [_]u8{0xaa} ** 32,
+        .block_tag = "latest",
+    };
+    defer host_state.deinit();
+    try host_state.accounts.put(std.testing.allocator, addr, .{
+        .nonce = 4,
+        .balance = 777,
+        .storage_root = primitives.AccountState.EMPTY_TRIE_ROOT,
+        .code_hash = primitives.AccountState.EMPTY_CODE_HASH,
+    });
+
+    const iface = host_state.host();
+    try std.testing.expectEqual(@as(u256, 777), iface.getBalance(addr));
+    try std.testing.expectEqual(@as(u64, 4), iface.getNonce(addr));
+    try std.testing.expectEqual(@as(usize, 0), iface.getCode(addr).len);
+    try std.testing.expectEqual(@as(u256, 0), iface.getStorage(addr, 99));
+    try std.testing.expect(!iface.accountHasStorage(addr));
+    try std.testing.expectEqual(@as(usize, 0), dummy.calls);
+    try std.testing.expectEqual(@as(?anyerror, null), host_state.failure);
+
+    // Any state mutation poisons the host with error.ReadOnlyState and stays sticky.
+    iface.setBalance(addr, 1);
+    try std.testing.expectEqual(@as(?anyerror, error.ReadOnlyState), host_state.failure);
+    try std.testing.expectError(error.ReadOnlyState, host_state.account(addr));
+    // Subsequent errors must not overwrite the first failure cause.
+    host_state.fail(error.SourceUnavailable);
+    try std.testing.expectEqual(@as(?anyerror, error.ReadOnlyState), host_state.failure);
+}

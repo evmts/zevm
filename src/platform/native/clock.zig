@@ -27,3 +27,12 @@ pub const NativeClock = struct {
         return std.time.nanoTimestamp();
     }
 };
+
+test "NativeClock reports valid unix time and non-decreasing monotonic timestamps" {
+    const clk = NativeClock.clock();
+    const unix_s = clk.nowUnixSeconds();
+    try std.testing.expect(unix_s > 1_700_000_000);
+    const t0 = clk.nowMonotonicNs();
+    const t1 = clk.nowMonotonicNs();
+    try std.testing.expect(t1 >= t0);
+}

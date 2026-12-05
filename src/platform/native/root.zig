@@ -73,3 +73,12 @@ pub const NativePlatform = struct {
         };
     }
 };
+
+test {
+    if (builtin.os.tag != .wasi and builtin.os.tag != .freestanding) {
+        _ = @import("crypto.zig");
+        _ = @import("clock.zig");
+        _ = @import("entropy.zig");
+        _ = @import("observability.zig");
+    }
+}

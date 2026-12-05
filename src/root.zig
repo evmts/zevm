@@ -116,6 +116,7 @@ test {
     _ = @import("consensus_sync_test.zig");
     _ = @import("browser_light.zig");
     _ = @import("light_proof.zig");
+    _ = @import("light_exec/cache.zig");
     _ = @import("light_default_checkpoints_test.zig");
     _ = @import("checkpoint_test.zig");
     _ = @import("chain_import_test.zig");
@@ -144,6 +145,7 @@ test {
         _ = @import("node/runtime_full_test.zig");
     }
     _ = @import("node/history_index.zig");
+    _ = @import("node/config.zig");
     _ = @import("node/node.zig");
     _ = @import("receipt_index_test.zig");
     _ = @import("safety_rpc_fuzz_test.zig");

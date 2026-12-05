@@ -58,3 +58,21 @@ pub const NodeBuildConfig = struct {
         return if (self.enable_telemetry) telemetry else telemetry.NoopTelemetry;
     }
 };
+
+test "NodeBuildConfig profiles enforce mode boundaries and comptime telemetry selection" {
+    const std = @import("std");
+    try std.testing.expect(NodeBuildConfig.full.enable_trusted);
+    try std.testing.expect(NodeBuildConfig.full.enable_light);
+    try std.testing.expect(NodeBuildConfig.full.enable_engine_api);
+    try std.testing.expect(NodeBuildConfig.full.TelemetryType() == telemetry);
+
+    try std.testing.expect(NodeBuildConfig.browser.enable_trusted);
+    try std.testing.expect(!NodeBuildConfig.browser.enable_light);
+    try std.testing.expect(!NodeBuildConfig.browser.enable_engine_api);
+    try std.testing.expect(NodeBuildConfig.browser.TelemetryType() == telemetry.NoopTelemetry);
+
+    try std.testing.expect(!NodeBuildConfig.light_only.enable_trusted);
+    try std.testing.expect(NodeBuildConfig.light_only.enable_light);
+    try std.testing.expect(!NodeBuildConfig.light_only.enable_kzg);
+    try std.testing.expect(NodeBuildConfig.light_only.TelemetryType() == telemetry.NoopTelemetry);
+}

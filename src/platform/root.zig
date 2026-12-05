@@ -75,4 +75,5 @@ test {
     _ = @import("entropy.zig");
     _ = @import("observability.zig");
     _ = @import("services.zig");
+    _ = @import("native/root.zig");
 }

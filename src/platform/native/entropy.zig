@@ -20,3 +20,13 @@ pub const NativeEntropy = struct {
         std.crypto.random.bytes(buf);
     }
 };
+
+test "NativeEntropy produces distinct non-zero 32-byte fills" {
+    const ent = NativeEntropy.entropy();
+    var a: [32]u8 = [_]u8{0} ** 32;
+    var b: [32]u8 = [_]u8{0} ** 32;
+    ent.fillBytes(&a);
+    ent.fillBytes(&b);
+    try std.testing.expect(!std.mem.allEqual(u8, &a, 0));
+    try std.testing.expect(!std.mem.eql(u8, &a, &b));
+}

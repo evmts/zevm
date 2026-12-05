@@ -174,3 +174,43 @@ pub const NativeKzgVerifier = struct {
         };
     }
 };
+
+test "NativeBlsVerifier and PortableBlsVerifier reject zero participation, mismatch, and infinity sig" {
+    const pubkeys: [512][48]u8 = [_][48]u8{[_]u8{0} ** 48} ** 512;
+    const zero_bits: [64]u8 = [_]u8{0} ** 64;
+    var one_bit: [64]u8 = [_]u8{0} ** 64;
+    one_bit[0] = 0x01;
+    const root: [32]u8 = [_]u8{0xab} ** 32;
+    const zero_sig: [96]u8 = [_]u8{0} ** 96;
+
+    var native = NativeBlsVerifier{};
+    const nv = native.verifier();
+    try std.testing.expectError(
+        error.InsufficientParticipation,
+        nv.verifySyncCommitteeSignature(&pubkeys, &zero_bits, 0, &root, &zero_sig),
+    );
+    try std.testing.expectError(
+        error.InsufficientParticipation,
+        nv.verifySyncCommitteeSignature(&pubkeys, &one_bit, 2, &root, &zero_sig),
+    );
+    try std.testing.expectError(
+        error.InvalidSignature,
+        nv.verifySyncCommitteeSignature(&pubkeys, &one_bit, 1, &root, &zero_sig),
+    );
+    native.reset();
+
+    var portable = PortableBlsVerifier{};
+    const pv = portable.verifier();
+    try std.testing.expectError(
+        error.InsufficientParticipation,
+        pv.verifySyncCommitteeSignature(&pubkeys, &zero_bits, 0, &root, &zero_sig),
+    );
+    try std.testing.expectError(
+        error.InsufficientParticipation,
+        pv.verifySyncCommitteeSignature(&pubkeys, &one_bit, 2, &root, &zero_sig),
+    );
+    try std.testing.expectError(
+        error.InvalidSignature,
+        pv.verifySyncCommitteeSignature(&pubkeys, &one_bit, 1, &root, &zero_sig),
+    );
+}

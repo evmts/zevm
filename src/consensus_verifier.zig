@@ -79,7 +79,11 @@ pub const SyncCommitteeKeyCache = if (native_crypto.cached_bls_available) struct
         sync_committee_bits: *const [64]u8,
         active_participants: u64,
     ) ConsensusVerifierError!crypto.bls12_381.PublicKey {
-        if (active_participants == 0) return ConsensusVerifierError.InsufficientParticipation;
+        var participants: u64 = 0;
+        for (sync_committee_bits) |byte| participants += @popCount(byte);
+        if (participants == 0 or participants != active_participants) {
+            return ConsensusVerifierError.InsufficientParticipation;
+        }
 
         const entry = self.getOrPopulate(committee_pubkeys);
 

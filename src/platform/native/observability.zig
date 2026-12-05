@@ -31,3 +31,16 @@ pub const StderrLogSink = struct {
         return log.currentLevel();
     }
 };
+
+test "StderrLogSink shouldLog reflects configured log level" {
+    const saved = log.currentLevel();
+    defer log.init(saved);
+    const s = StderrLogSink.sink();
+    log.init(.warn);
+    try std.testing.expect(s.shouldLog(.err));
+    try std.testing.expect(s.shouldLog(.warn));
+    try std.testing.expect(!s.shouldLog(.info));
+    log.init(.info);
+    try std.testing.expect(s.shouldLog(.info));
+    try std.testing.expect(!s.shouldLog(.debug));
+}
