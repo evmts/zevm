@@ -53,7 +53,20 @@ pub const FullNodeHost = if (enabled) struct {
         const lsm_cache = options.lsm_cache_bytes_override orelse (total_cache / 2);
         const flat_cache: usize = options.flat_cache_bytes_override orelse @intCast(total_cache / 4);
 
-        try kv_ptr.init(allocator, datadir, .{ .cache_bytes = lsm_cache });
+        const mib: u64 = 1024 * 1024;
+        const lsm_opts: lsm.Options = if (options.lsm_cache_bytes_override == null and options.cache_mb >= 512) .{
+            // Scale LSM geometry for Mainnet-size state (100+ GB): larger memtable
+            // and 8x leveled fanout prevent synchronous L3->L4 write amplification
+            // stalls during high-throughput snap sync and live block ingestion.
+            .memtable_bytes = if (options.cache_mb >= 2048) 128 * 1024 * 1024 else 64 * 1024 * 1024,
+            .cache_bytes = lsm_cache,
+            .level_bytes = .{ 256 * mib, 1024 * mib, 8192 * mib, 65536 * mib, 524288 * mib },
+            .table_bytes = .{ 0, 32 * mib, 64 * mib, 128 * mib, 256 * mib },
+            .level0_tables = 8,
+        } else .{
+            .cache_bytes = lsm_cache,
+        };
+        try kv_ptr.init(allocator, datadir, lsm_opts);
         errdefer kv_ptr.deinit();
 
         const exec_ptr = try allocator.create(native_exec.NativeExecutor);

@@ -28,6 +28,7 @@ pub const NodeSnapshot = struct {
     light_ready: bool = false,
     storage_engine: []const u8 = "memory",
     peers: u32 = 0,
+    snap_peers: u32 = 0,
     syncing: bool = false,
     highest_block: u32 = 0,
     cl_target_active: bool = false,
@@ -112,6 +113,7 @@ fn captureNodeStateOnlyLocked(rt: *runtime_mod.NodeRuntime) NodeSnapshot {
     snap.mode = if (snap.is_light_mode) "light" else "trusted";
     snap.light_ready = if (snap.is_light_mode) rt.isLightReady() else false;
     snap.peers = rt.p2p_peer_count.load(.monotonic);
+    snap.snap_peers = rt.p2p_snap_peer_count.load(.monotonic);
     snap.syncing = rt.p2p_syncing.load(.monotonic);
     snap.highest_block = rt.p2p_highest_block.load(.monotonic);
     snap.cl_target_active = rt.cl_sync_target_active.load(.monotonic);
@@ -240,6 +242,7 @@ fn writeCoreMetrics(w: anytype, s: NodeSnapshot) !void {
             "# HELP zevm_chain_head_block Current canonical head block number.\n" ++
             "# TYPE zevm_chain_head_block gauge\nzevm_chain_head_block {d}\n" ++
             "# HELP zevm_p2p_peers Active devp2p peer count.\n# TYPE zevm_p2p_peers gauge\nzevm_p2p_peers {d}\n" ++
+            "# HELP zevm_p2p_snap_peers Active snap/1-capable devp2p peer count.\n# TYPE zevm_p2p_snap_peers gauge\nzevm_p2p_snap_peers {d}\n" ++
             "# HELP zevm_p2p_syncing 1 while initial/catch-up sync is active.\n" ++
             "# TYPE zevm_p2p_syncing gauge\nzevm_p2p_syncing {d}\n" ++
             "# HELP zevm_p2p_highest_block Highest block number observed from peers or CL.\n" ++
@@ -255,11 +258,11 @@ fn writeCoreMetrics(w: anytype, s: NodeSnapshot) !void {
             "# HELP zevm_process_uptime_seconds Process uptime in seconds.\n" ++
             "# TYPE zevm_process_uptime_seconds gauge\nzevm_process_uptime_seconds {d}\n",
         .{
-            cli.VERSION,                      s.mode,                  s.storage_engine,
-            @intFromBool(isReady(s)),         s.chain_id,              s.head_block,
-            s.peers,                          @intFromBool(s.syncing), s.highest_block,
-            @intFromBool(s.cl_target_active), s.txpool_pending,        s.txpool_queued,
-            s.txpool_bytes,                   s.uptime_seconds,
+            cli.VERSION,              s.mode,                           s.storage_engine,
+            @intFromBool(isReady(s)), s.chain_id,                       s.head_block,
+            s.peers,                  s.snap_peers,                     @intFromBool(s.syncing),
+            s.highest_block,          @intFromBool(s.cl_target_active), s.txpool_pending,
+            s.txpool_queued,          s.txpool_bytes,                   s.uptime_seconds,
         },
     );
     if (s.rss_bytes) |rss| {
@@ -513,6 +516,7 @@ pub fn renderHealthJson(allocator: std.mem.Allocator, s: NodeSnapshot, ready_pro
         .chainId = s.chain_id,
         .headBlock = s.head_block,
         .peers = s.peers,
+        .snapPeers = s.snap_peers,
         .syncing = s.syncing,
         .highestBlock = s.highest_block,
         .clTargetActive = s.cl_target_active,

@@ -9,10 +9,10 @@ const table_mod = @import("discv4_table.zig");
 pub const max_neighbors_per_packet: usize = 12;
 pub const expiration_seconds: u64 = 20;
 /// Lookup concurrency (alpha).
-pub const lookup_alpha: usize = 6;
+pub const lookup_alpha: usize = 8;
 const pending_capacity: usize = 1024;
 const max_neighbor_pings_per_packet: usize = 16;
-const recent_neighbors_cap: usize = 128;
+const recent_neighbors_cap: usize = 256;
 
 pub const EventKind = enum { timeout, rejected, ping, pong, find_node, neighbors };
 

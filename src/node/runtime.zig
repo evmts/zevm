@@ -1028,6 +1028,8 @@ pub const NodeRuntime = struct {
     disk: ?*database.DiskStore = null,
     /// Live peer count reported by an attached P2P service (`net_peerCount`).
     p2p_peer_count: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+    /// Live `snap/1`-capable peer count reported by an attached P2P service.
+    p2p_snap_peer_count: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
     /// Set while an attached P2P service is downloading missing blocks.
     p2p_syncing: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     /// Highest block number advertised by a P2P peer (for `eth_syncing`),

@@ -192,14 +192,27 @@ fn fetchStorageTasks(syncer: anytype, tasks: []const ContractTask) !void {
             continue;
         }
         empty_streak = 0;
-        const applied = try applyStorageReply(syncer, slice[0..count], null, res);
+        const applied = try applyStorageReply(syncer, p.state_root, slice[0..count], null, res);
         if (applied.continuation) |cont| try drainSingleContractStorage(syncer, cont.task, cont.next_slot);
         pos += @max(applied.consumed, 1);
     }
 }
 
+fn refreshContractAccount(
+    syncer: anytype,
+    arena: std.mem.Allocator,
+    state_root: [32]u8,
+    account_hash: [32]u8,
+) !?[32]u8 {
+    const slim_rlp = (try syncer.client.fetchSingleAccount(arena, state_root, account_hash)) orelse return null;
+    const acct = flat_codec.decodeAccount(slim_rlp) catch return null;
+    try syncer.host.node.kv.write(&.{.{ .column = .accounts, .key = &account_hash, .value = slim_rlp }}, false);
+    return acct.storage_root;
+}
+
 fn applyStorageReply(
     syncer: anytype,
+    state_root: [32]u8,
     tasks: []const ContractTask,
     origin: ?[32]u8,
     res: stream_client.StorageRangesReply,
@@ -212,7 +225,7 @@ fn applyStorageReply(
     const n = @min(tasks.len, slot_lists.len);
     var cont: ?StorageContinuation = null;
     for (0..n) |i| {
-        const task = tasks[i];
+        var task = tasks[i];
         const entries = slot_lists[i];
         const list_origin = if (i == 0) origin orelse zero_hash else zero_hash;
         const list_proof: []const []const u8 = if (i + 1 == n) res.ranges.proof else &.{};
@@ -228,10 +241,19 @@ fn applyStorageReply(
             };
             ss.* = .{ .slot_hash = e.hash, .value_bytes = flat_codec.encodeSlotValue(vb, scalar) };
         }
-        const verified = snap_trie.verifyRange(arena, task.storage_root, list_origin, leaves, list_proof) catch |err| {
+        const verified = snap_trie.verifyRange(arena, task.storage_root, list_origin, leaves, list_proof) catch |err| blk: {
             if (err == error.OutOfMemory) return err;
-            if (syncer.repivots.load(.monotonic) == 0) syncer.client.dropPeer(res.peer);
-            continue;
+            if (syncer.repivots.load(.monotonic) == 0) {
+                syncer.client.dropPeer(res.peer);
+                continue;
+            }
+            if (entries.len == 0) continue;
+            const fresh_root = (try refreshContractAccount(syncer, arena, state_root, task.account_hash)) orelse continue;
+            task.storage_root = fresh_root;
+            break :blk snap_trie.verifyRange(arena, fresh_root, list_origin, leaves, list_proof) catch |err2| {
+                if (err2 == error.OutOfMemory) return err2;
+                continue;
+            };
         };
         if (sink_slots.len > 0) {
             try syncer.host.node.snap_sink.writeStorageRange(task.account_hash, sink_slots, false);
@@ -246,7 +268,8 @@ fn applyStorageReply(
     return .{ .consumed = n, .continuation = cont };
 }
 
-fn drainSingleContractStorage(syncer: anytype, task: ContractTask, start_slot: [32]u8) !void {
+fn drainSingleContractStorage(syncer: anytype, initial_task: ContractTask, start_slot: [32]u8) !void {
+    var task = initial_task;
     var origin = start_slot;
     var empty_streak: u32 = 0;
     while (!syncer.isStopped()) {
@@ -272,10 +295,13 @@ fn drainSingleContractStorage(syncer: anytype, task: ContractTask, start_slot: [
             continue;
         }
         empty_streak = 0;
-        const applied = try applyStorageReply(syncer, &.{task}, origin, res);
+        const applied = try applyStorageReply(syncer, p.state_root, &.{task}, origin, res);
         syncer.syncTelemetry();
         syncer.maybeLogProgress("storage_and_code");
-        if (applied.continuation) |next| origin = next.next_slot else return;
+        if (applied.continuation) |next| {
+            task = next.task;
+            origin = next.next_slot;
+        } else return;
     }
     return error.Interrupted;
 }

@@ -90,12 +90,17 @@ pub const DiskHealer = struct {
         while (idx < self.storage_jobs.items.len) : (idx += 1) {
             if (self.isStopped()) return error.Interrupted;
             const job = self.storage_jobs.items[idx];
-            if (try self.healSingleTrie(job.account_hash, job.storage_root) == .stale) {
+            // Resolve the live storage root from `.accounts` (which was just healed
+            // to `self.state_root`), so pre-repivot seeded jobs never chase stale roots.
+            const live_root: [32]u8 = if (try self.kv.get(.accounts, &job.account_hash, &self.scratch, self.allocator)) blk: {
+                const acct = flat_codec.decodeAccount(self.scratch.items) catch break :blk job.storage_root;
+                break :blk acct.storage_root;
+            } else snap_trie.empty_root;
+            if (try self.healSingleTrie(job.account_hash, live_root) == .stale) {
                 return .stale;
             }
         }
-        try self.fetchMissingCodes();
-        return .healed;
+        return self.fetchMissingCodes();
     }
 
     fn isStopped(self: *const DiskHealer) bool {
@@ -274,7 +279,7 @@ pub const DiskHealer = struct {
         }
     }
 
-    fn fetchMissingCodes(self: *DiskHealer) !void {
+    fn fetchMissingCodes(self: *DiskHealer) !Outcome {
         var pos: usize = 0;
         while (pos < self.missing_codes.items.len) {
             if (self.isStopped()) return error.Interrupted;
@@ -288,14 +293,27 @@ pub const DiskHealer = struct {
                 batch_len += 1;
             }
             if (batch_len == 0) break;
-            var reply = (try self.fetcher.byteCodes(
-                self.fetcher.ctx,
-                self.allocator,
-                batch[0..batch_len],
-                response_bytes,
-            )) orelse return error.NoSnapPeer;
+            var reply_opt: ?snap_messages.ByteCodes = null;
+            var retries: usize = 0;
+            while (retries < 8 and !self.isStopped()) : (retries += 1) {
+                if (try self.fetcher.byteCodes(
+                    self.fetcher.ctx,
+                    self.allocator,
+                    batch[0..batch_len],
+                    response_bytes,
+                )) |r| {
+                    if (r.items.len > 0) {
+                        reply_opt = r;
+                        break;
+                    }
+                    var empty_r = r;
+                    empty_r.deinit(self.allocator);
+                }
+                std.Thread.sleep(250 * std.time.ns_per_ms);
+            }
+            if (self.isStopped()) return error.Interrupted;
+            var reply = reply_opt orelse return .stale;
             defer reply.deinit(self.allocator);
-            if (reply.items.len == 0) return error.CodeUnavailable;
             var written: usize = 0;
             for (reply.items) |code| {
                 const h = flat_keys.keccak256(code);
@@ -305,6 +323,7 @@ pub const DiskHealer = struct {
             }
             if (written < batch_len) pos = batch_start;
         }
+        return .healed;
     }
 
     fn localNodeMatches(self: *DiskHealer, account: ?[32]u8, nibbles: []const u8, expected: [32]u8) !bool {

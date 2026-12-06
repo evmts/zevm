@@ -99,9 +99,9 @@ pub const Conn = struct {
         const stream = std.net.Stream{ .handle = sock };
         errdefer stream.close();
         try setSendTimeout(stream, 1500);
-        try setRecvTimeout(stream, 5000);
+        try setRecvTimeout(stream, 3000);
         try std.posix.connect(sock, &address.any, address.getOsSockLen());
-        try setTimeouts(stream, 5000);
+        try setTimeouts(stream, 3000);
         return initiate(allocator, random, stream, local, remote_public_key);
     }
 

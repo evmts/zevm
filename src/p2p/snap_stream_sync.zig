@@ -21,7 +21,7 @@ const stream_client = @import("snap_stream_client.zig");
 
 pub const Options = struct {
     response_bytes: u64 = 512 * 1024,
-    request_timeout_ms: u64 = 2_500,
+    request_timeout_ms: u64 = 6_000,
     pivot_distance: u64 = 0,
     ancestor_headers: u64 = 256,
     /// Number of parallel hash-space shards (`1` for tests, `16` for Mainnet).

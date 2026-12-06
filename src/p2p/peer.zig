@@ -239,7 +239,14 @@ pub const Peer = struct {
     }
 
     fn fail(self: *Peer, err: anyerror) void {
-        if (self.isAlive()) log.info(.p2p, "peer_disconnected reason={s}", .{@errorName(err)});
+        if (self.isAlive()) {
+            log.info(.p2p, "peer_disconnected id={} snap={} client={s} reason={s}", .{
+                self.id,
+                self.snap,
+                self.clientId(),
+                @errorName(err),
+            });
+        }
         self.alive.store(false, .seq_cst);
     }
 
@@ -247,7 +254,16 @@ pub const Peer = struct {
         switch (code) {
             rlpx.p2p.ping_code => return self.send(rlpx.p2p.pong_code, &rlpx.p2p.empty_list),
             rlpx.p2p.pong_code => return,
-            rlpx.p2p.disconnect_code => return error.RemoteDisconnected,
+            rlpx.p2p.disconnect_code => {
+                const reason_code: u8 = if (rlpx.p2p.decodeDisconnect(data)) |r| @intFromEnum(r) else |_| 0xff;
+                log.info(.p2p, "peer_remote_disconnect id={} snap={} client={s} code={}", .{
+                    self.id,
+                    self.snap,
+                    self.clientId(),
+                    reason_code,
+                });
+                return error.RemoteDisconnected;
+            },
             else => {},
         }
         if (code < base_protocol_length) return;

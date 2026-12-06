@@ -44,9 +44,10 @@ const log = @import("../log.zig");
 const announce_interval_ms: u64 = 50;
 const send_timeout_ms: u32 = 5_000;
 const discovery_interval_ms: i64 = 250;
+const fast_discovery_interval_ms: i64 = 150;
 const dial_retry_cooldown_ms: i64 = 30_000;
-const dial_worker_count: usize = 16;
-const max_dial_queue_len: usize = 512;
+const dial_worker_count: usize = 32;
+const max_dial_queue_len: usize = 1024;
 
 pub const Config = struct {
     /// TCP (RLPx) and UDP (discv4) port. 0 picks an ephemeral port.
@@ -209,6 +210,7 @@ pub const Service = struct {
         self.bans.deinit(self.allocator);
         self.tx_relay.deinit(self.allocator);
         self.rt.p2p_peer_count.store(0, .seq_cst);
+        self.rt.p2p_snap_peer_count.store(0, .seq_cst);
         self.rt.p2p_enode = null;
         self.peers.deinit(self.allocator);
         if (self.udp) |*udp| udp.deinit();
@@ -333,6 +335,19 @@ pub const Service = struct {
         return false;
     }
 
+    /// Caller holds `peers_mutex`.
+    fn updatePeerCountsLocked(self: *Service) void {
+        var total: u32 = 0;
+        var snap_total: u32 = 0;
+        for (self.peers.items) |peer| {
+            if (!peer.isAlive()) continue;
+            total += 1;
+            if (peer.snap) snap_total += 1;
+        }
+        self.rt.p2p_peer_count.store(total, .seq_cst);
+        self.rt.p2p_snap_peer_count.store(snap_total, .seq_cst);
+    }
+
     /// Dials `node` and completes RLPx + Hello + Status synchronously.
     pub fn dial(self: *Service, node: enode.Enode) !void {
         if (std.mem.eql(u8, &node.pubkey, &self.config.node_key.public_key)) return error.DialSelf;
@@ -393,7 +408,7 @@ pub const Service = struct {
             for (self.peers.items) |existing| {
                 if (!existing.snap) non_snap_count += 1;
             }
-            if (non_snap_count >= 4) return error.TooManyPeers;
+            if (non_snap_count >= 2) return error.TooManyPeers;
         }
         if (self.hasLivePeerLocked(peer.conn.remote_public_key)) return error.AlreadyConnected;
         try self.peers.append(self.allocator, peer);
@@ -408,9 +423,10 @@ pub const Service = struct {
             peer.destroy();
             return err;
         };
-        self.rt.p2p_peer_count.store(@intCast(self.peers.items.len), .seq_cst);
-        log.info(.p2p, "peer_connected peers={} snap={} eth_v={} head={} client={s}", .{
+        self.updatePeerCountsLocked();
+        log.info(.p2p, "peer_connected peers={} snap_peers={} snap={} eth_v={} head={} client={s}", .{
             self.peers.items.len,
+            self.rt.p2p_snap_peer_count.load(.monotonic),
             peer.snap,
             peer.eth_version,
             peer.remote_latest_block,
@@ -469,12 +485,19 @@ pub const Service = struct {
     fn reapDeadPeers(self: *Service) void {
         var dead: [16]*peer_mod.Peer = undefined;
         var dead_count: usize = 0;
+        const evict_stale = self.config.auto_snap and self.rt.p2p_syncing.load(.monotonic);
+        const highest = self.rt.p2p_highest_block.load(.monotonic);
         {
             self.peers_mutex.lock();
             defer self.peers_mutex.unlock();
             var index: usize = 0;
             while (index < self.peers.items.len and dead_count < dead.len) {
                 const peer = self.peers.items[index];
+                if (evict_stale and highest > 2048 and peer.isAlive() and peer.eth_version >= 69 and
+                    (peer.remote_latest_block == 0 or peer.remote_latest_block + 2048 < highest))
+                {
+                    peer.kick();
+                }
                 if (peer.isAlive()) {
                     index += 1;
                     continue;
@@ -482,7 +505,7 @@ pub const Service = struct {
                 dead[dead_count] = self.peers.swapRemove(index);
                 dead_count += 1;
             }
-            self.rt.p2p_peer_count.store(@intCast(self.peers.items.len), .seq_cst);
+            self.updatePeerCountsLocked();
         }
         for (dead[0..dead_count]) |peer| {
             self.downloader.removePeer(peer.id);
@@ -511,8 +534,12 @@ pub const Service = struct {
         var last_lookup = std.time.milliTimestamp();
         var tick: u64 = 0;
         while (!self.stop_requested.load(.seq_cst)) {
+            const need_snap_peers = self.config.auto_snap and
+                self.rt.p2p_syncing.load(.monotonic) and
+                self.rt.p2p_snap_peer_count.load(.monotonic) < 16;
+            const max_drain: usize = if (need_snap_peers) 64 else 32;
             var drained: usize = 0;
-            while (drained < 32 and !self.stop_requested.load(.seq_cst)) : (drained += 1) {
+            while (drained < max_drain and !self.stop_requested.load(.seq_cst)) : (drained += 1) {
                 const ev = udp.poll(if (drained == 0) 20 else 0) catch |err| {
                     log.debug(.p2p, "discv4_poll_failed error={s}", .{@errorName(err)});
                     break;
@@ -521,7 +548,8 @@ pub const Service = struct {
             }
             const now = std.time.milliTimestamp();
             self.enqueueRecentNeighbors(&dial_cooldown, now);
-            if (now - last_lookup < discovery_interval_ms) continue;
+            const interval = if (need_snap_peers) fast_discovery_interval_ms else discovery_interval_ms;
+            if (now - last_lookup < interval) continue;
             last_lookup = now;
             tick += 1;
 
