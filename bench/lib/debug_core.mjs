@@ -869,13 +869,27 @@ export function analyzeWorkloadJson(workloadJson) {
   const calldataHex = cleanHex(workloadJson.tx?.input || "");
   const calldataSelector = calldataHex.length >= 8 ? `0x${calldataHex.slice(0, 8)}` : null;
 
+  // Detect direct precompile transaction target (tx.to = 0x00..01..0x11 or 0x0100 with 0 contract code)
+  let directPrecompile = null;
+  if (txTo) {
+    try {
+      const addrBig = BigInt(txTo.startsWith("0x") ? txTo : `0x${txTo}`);
+      if (addrBig <= 0xffffn && PRECOMPILE_NAMES[Number(addrBig)]) {
+        directPrecompile = {
+          address: workloadJson.tx.to,
+          name: PRECOMPILE_NAMES[Number(addrBig)],
+        };
+      }
+    } catch {}
+  }
+
   // Aggregate opcode stats across all contracts in workload
   const aggCats = {};
   let aggOps = 0;
   let aggFusedCollapsed = 0;
   let aggLoops = 0;
   let aggJumpdests = 0;
-  const aggPrecompiles = [];
+  const aggPrecompiles = directPrecompile ? [directPrecompile.name] : [];
   for (const c of contracts) {
     aggOps += c.totalOps;
     aggFusedCollapsed += c.totalOps - c.fusedDispatches;
@@ -899,6 +913,7 @@ export function analyzeWorkloadJson(workloadJson) {
     tx: {
       caller: workloadJson.tx?.caller || null,
       to: workloadJson.tx?.to || null,
+      directPrecompile,
       calldataBytes: calldataHex.length / 2,
       calldataSelector,
       calldataSelectorName: calldataSelector ? KNOWN_SELECTORS[calldataSelector] || null : null,
@@ -928,7 +943,31 @@ export function analyzeWorkloadJson(workloadJson) {
           pct: aggOps > 0 ? Number(((count / aggOps) * 100).toFixed(1)) : 0,
         })),
     },
-    primaryContract: primary,
+    primaryContract: primary || (directPrecompile
+      ? {
+          address: directPrecompile.address,
+          isTarget: true,
+          bytesLen: 0,
+          totalOps: 0,
+          fusedDispatches: 0,
+          dispatchReductionPct: 0,
+          basicBlocks: 0,
+          loopCount: 0,
+          precompileCalls: [directPrecompile],
+          bottleneck: {
+            primaryRegime: "precompile",
+            primaryRegimeLabel: `Direct Native Precompile (${directPrecompile.name})`,
+            factors: [
+              {
+                id: "precompile",
+                label: `Native Precompile Kernel (${directPrecompile.name})`,
+                weightPct: 100,
+                evidence: `Transaction targets precompile ${directPrecompile.address} (${directPrecompile.name}) directly with ${calldataHex.length / 2} B calldata and 0 B EVM bytecode.`,
+              },
+            ],
+          },
+        }
+      : null),
     contracts,
   };
 }
