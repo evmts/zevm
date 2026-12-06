@@ -172,8 +172,13 @@ pub const Backend = union(BackendKind) {
             .guillotine => if (comptime guillotine_supported)
                 if (request.inspector != null)
                     executeGuillotineMini(allocator, request)
-                else
-                    guillotine_backend.execute(allocator, request)
+                else blk: {
+                    const prof = telemetry.currentBlockProfile();
+                    const t0 = if (prof != null) telemetry.nowNs() else 0;
+                    const res = guillotine_backend.execute(allocator, request);
+                    if (prof) |p| p.evm_exec_ns +|= telemetry.elapsedNs(t0);
+                    break :blk res;
+                }
             else
                 executeGuillotineMini(allocator, request),
             .external => |runner| runner.execute(runner.context, allocator, request),

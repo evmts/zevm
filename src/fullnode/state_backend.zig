@@ -7,10 +7,14 @@ const std = @import("std");
 const primitives = @import("primitives");
 const state_manager = @import("state-manager");
 const flat_db = @import("../flat/flat_db.zig");
+const flat_codec = @import("../flat/codec.zig");
 
 pub const FlatStateBackend = struct {
     db: *flat_db.FlatDb,
     tip_hash: [32]u8,
+    /// When set, serves historical state at `block_number` via `FlatDb`'s
+    /// O(log N) reverse changeset index instead of the current tip.
+    historical_block: ?u64 = null,
 
     const vtable = state_manager.StateBackend.VTable{
         .getAccount = getAccountVTable,
@@ -20,11 +24,16 @@ pub const FlatStateBackend = struct {
     };
 
     pub fn init(db: *flat_db.FlatDb, tip_hash: [32]u8) FlatStateBackend {
-        return .{ .db = db, .tip_hash = tip_hash };
+        return .{ .db = db, .tip_hash = tip_hash, .historical_block = null };
+    }
+
+    pub fn initAtBlock(db: *flat_db.FlatDb, tip_hash: [32]u8, block_number: u64) FlatStateBackend {
+        return .{ .db = db, .tip_hash = tip_hash, .historical_block = block_number };
     }
 
     pub fn setTip(self: *FlatStateBackend, tip_hash: [32]u8) void {
         self.tip_hash = tip_hash;
+        self.historical_block = null;
     }
 
     pub fn backend(self: *FlatStateBackend) state_manager.StateBackend {
@@ -44,7 +53,10 @@ pub const FlatStateBackend = struct {
         address: primitives.Address,
     ) state_manager.StateBackendError!?state_manager.AccountState {
         const self: *FlatStateBackend = @ptrCast(@alignCast(ptr));
-        const rec = self.db.getAccount(self.tip_hash, address.bytes) catch |e| return mapErr(e);
+        const rec = if (self.historical_block) |blk_num|
+            (self.db.getAccountAt(self.tip_hash, blk_num, address.bytes) catch |e| return mapErr(e))
+        else
+            (self.db.getAccount(self.tip_hash, address.bytes) catch |e| return mapErr(e));
         const acct = rec orelse return null;
         return .{
             .nonce = acct.nonce,
@@ -60,6 +72,9 @@ pub const FlatStateBackend = struct {
         slot: u256,
     ) state_manager.StateBackendError!u256 {
         const self: *FlatStateBackend = @ptrCast(@alignCast(ptr));
+        if (self.historical_block) |blk_num| {
+            return self.db.getStorageAt(self.tip_hash, blk_num, address.bytes, slot) catch |e| return mapErr(e);
+        }
         return self.db.getStorage(self.tip_hash, address.bytes, slot) catch |e| return mapErr(e);
     }
 
@@ -78,6 +93,11 @@ pub const FlatStateBackend = struct {
         address: primitives.Address,
     ) state_manager.StateBackendError!bool {
         const self: *FlatStateBackend = @ptrCast(@alignCast(ptr));
+        if (self.historical_block) |blk_num| {
+            const rec = self.db.getAccountAt(self.tip_hash, blk_num, address.bytes) catch |e| return mapErr(e);
+            const acct = rec orelse return false;
+            return !std.mem.eql(u8, &acct.storage_root, &flat_codec.empty_trie_root);
+        }
         return self.db.hasStorage(self.tip_hash, address.bytes) catch |e| return mapErr(e);
     }
 };

@@ -166,6 +166,7 @@ fn buildLayerAndRoot(
     return stageAccountsAndComputeRoot(
         allocator,
         db,
+        exec,
         sm,
         parent_hash,
         prune_empty,
@@ -261,7 +262,16 @@ fn runParallelStorageTries(
         };
     }
 
-    try path_parallel.updateStorageTries(allocator, exec, batches);
+    if (count == 1 and jobs.items[0].mutations.len >= path_parallel.PARALLEL_ROOT_THRESHOLD) {
+        batches[0].result_root = try path_parallel.applyMutationsParallel(
+            allocator,
+            exec,
+            batches[0].store,
+            batches[0].mutations,
+        );
+    } else {
+        try path_parallel.updateStorageTries(allocator, exec, batches);
+    }
 
     for (jobs.items, batches) |*j, b| {
         try storage_roots.put(allocator, j.account_hash, b.result_root);
@@ -275,6 +285,7 @@ fn runParallelStorageTries(
 fn stageAccountsAndComputeRoot(
     allocator: std.mem.Allocator,
     db: *flat_db.FlatDb,
+    exec: executor_mod.Executor,
     sm: *state_manager.StateManager,
     parent_hash: [32]u8,
     prune_empty: bool,
@@ -317,7 +328,7 @@ fn stageAccountsAndComputeRoot(
         .parent_hash = parent_hash,
         .layer = layer,
     };
-    return path_trie.applyMutations(allocator, acct_trie_store.store(), acct_muts.items);
+    return path_parallel.applyMutationsParallel(allocator, exec, acct_trie_store.store(), acct_muts.items);
 }
 
 fn hasOverlayWrites(sm: *const state_manager.StateManager, addr: primitives.Address) bool {
@@ -364,11 +375,21 @@ fn buildAccountRecord(
     else
         node_codec.empty_trie_root;
 
-    const code = try sm.getCode(addr);
-    const code_hash: [32]u8 = if (code.len > 0) flat_keys.keccak256(code) else flat_codec.empty_code_hash;
+    // Fast path: only hash bytecode when this block wrote dirty code for `addr`.
+    // Avoids reading & re-hashing unchanged contract code (or querying disk for EOAs)
+    // on every balance/nonce/storage mutation.
+    const code_hash: [32]u8 = if (sm.journaled_state.contract_cache.cache.get(addr)) |dirty_code|
+        (if (dirty_code.len > 0) flat_keys.keccak256(dirty_code) else flat_codec.empty_code_hash)
+    else if (prev) |p|
+        p.code_hash
+    else
+        flat_codec.empty_code_hash;
+    const overlay_acct = sm.journaled_state.account_cache.get(addr);
+    const nonce: u64 = if (overlay_acct) |a| a.nonce else if (prev) |p| p.nonce else 0;
+    const balance: u256 = if (overlay_acct) |a| a.balance else if (prev) |p| p.balance else 0;
     return .{
-        .nonce = try sm.getNonce(addr),
-        .balance = try sm.getBalance(addr),
+        .nonce = nonce,
+        .balance = balance,
         .storage_root = storage_root,
         .code_hash = code_hash,
     };

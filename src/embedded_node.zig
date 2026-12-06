@@ -45,6 +45,20 @@ pub const Config = struct {
     enable_pq_precompiles: ?bool = null,
     fork_url: ?[]const u8 = null,
     fork_block_number: ?u64 = null,
+    /// Persistent full-node data directory (native only; rejected on WASM).
+    datadir: ?[]const u8 = null,
+    /// Disk storage engine: `"flat_lsm"` or `"legacy_disk"` (native only).
+    storage_engine: ?[]const u8 = null,
+    /// Bounded RAM cache budget in MiB for `flat_lsm` (native only).
+    cache_mb: ?u32 = null,
+    /// Blocks of historical state retained behind persisted head.
+    history_retention: ?u64 = null,
+    /// Optional directory of pre-Merge `.era1` archives (native only).
+    era1_dir: ?[]const u8 = null,
+    /// Optional genesis JSON path (native only).
+    genesis_alloc_path: ?[]const u8 = null,
+    /// Enable `engine_*` Consensus Layer RPC methods on this embedded node.
+    allow_engine_methods: bool = false,
 };
 
 pub const Resolved = struct {
@@ -82,6 +96,7 @@ pub const EmbeddedNode = struct {
     http: browser_http.Replay = .{ .keyed = true },
     handlers: rpc_dispatcher.HandlerRegistry = .{},
     operation: ?Operation = null,
+    allow_engine_methods: bool = false,
 
     /// One `zevm_node_begin` request: a single item, or each batch element
     /// as its own item. Items run in order and each finishes exactly once.
@@ -117,11 +132,25 @@ fn stringFieldsAreStrings(config_json: []const u8) bool {
     defer arena.deinit();
     const value = std.json.parseFromSliceLeaky(std.json.Value, arena.allocator(), config_json, .{}) catch return false;
     if (value != .object) return false;
-    for ([_][]const u8{ "hardfork", "fork_url" }) |name| {
+    for ([_][]const u8{
+        "hardfork",
+        "fork_url",
+        "datadir",
+        "storage_engine",
+        "era1_dir",
+        "genesis_alloc_path",
+    }) |name| {
         const field = value.object.get(name) orelse continue;
         if (field != .string and field != .null) return false;
     }
     return true;
+}
+
+fn parseStorageEngine(name: ?[]const u8, has_era1: bool) ?node_runtime.StorageEngine {
+    const raw = name orelse return if (has_era1) .flat_lsm else .legacy_disk;
+    if (std.mem.eql(u8, raw, "flat_lsm")) return .flat_lsm;
+    if (std.mem.eql(u8, raw, "legacy_disk")) return .legacy_disk;
+    return null;
 }
 
 pub fn createNode(config_json: []const u8, transport: Transport) ?*EmbeddedNode {
@@ -130,19 +159,35 @@ pub fn createNode(config_json: []const u8, transport: Transport) ?*EmbeddedNode 
     defer parsed.deinit();
     const config = parsed.value;
     const resolved = resolveConfig(config) orelse return null;
+    if (comptime builtin.cpu.arch.isWasm()) {
+        if (config.datadir != null or config.storage_engine != null or
+            config.era1_dir != null or config.genesis_alloc_path != null) return null;
+    }
+    const engine = if (comptime !builtin.cpu.arch.isWasm())
+        (parseStorageEngine(config.storage_engine, config.era1_dir != null) orelse return null)
+    else {};
 
     const node = allocator.create(EmbeddedNode) catch return null;
-    node.* = .{ .runtime = undefined };
+    node.* = .{ .runtime = undefined, .allow_engine_methods = config.allow_engine_methods };
     var services = platform.native.defaultServices();
     if (transport == .replay) services.http = node.http.transport();
-    node.runtime = node_runtime.NodeRuntime.init(allocator, .{
+    var rt_cfg = node_runtime.NodeConfig{
         .chain_id = config.chain_id,
         .hardfork_config = resolved.hardfork_config,
         .post_quantum = resolved.post_quantum,
         .fork_url = config.fork_url,
         .fork_block_number = config.fork_block_number,
+        .datadir = config.datadir,
+        .genesis_alloc_path = config.genesis_alloc_path,
         .platform = services,
-    }) catch {
+    };
+    if (config.history_retention) |ret| rt_cfg.history_retention = ret;
+    if (comptime !builtin.cpu.arch.isWasm()) {
+        rt_cfg.storage_engine = engine;
+        if (config.cache_mb) |mb| rt_cfg.cache_mb = mb;
+        rt_cfg.era1_dir = config.era1_dir;
+    }
+    node.runtime = node_runtime.NodeRuntime.init(allocator, rt_cfg) catch {
         allocator.destroy(node);
         return null;
     };
@@ -189,7 +234,7 @@ pub export fn zevm_node_rpc(
         allocator,
         input[0..request_len],
         &self.handlers,
-        .{},
+        .{ .allow_engine_methods = self.allow_engine_methods },
     ) catch return ZEVM_ERR_INTERNAL;
     if (result) |bytes| {
         output.* = bytes.ptr;
@@ -367,7 +412,12 @@ fn runRequest(self: *EmbeddedNode, input: []const u8) !?[]u8 {
         .subscriptions = self.handlers.subscriptions,
         .mode_name = modeName,
     };
-    return rpc_pipeline.handleJsonRpcBytes(allocator, input, &handlers, .{});
+    return rpc_pipeline.handleJsonRpcBytes(
+        allocator,
+        input,
+        &handlers,
+        .{ .allow_engine_methods = self.allow_engine_methods },
+    );
 }
 
 /// Once a request pauses on a fetch, later reads in it fail fast; it re-runs
@@ -432,32 +482,4 @@ fn readSlice(ptr: ?[*]const u8, len: usize) ?[]const u8 {
 test {
     _ = @import("embedded_node_test.zig");
     _ = @import("embedded_node_plan.zig");
-}
-
-test "embedded_node create, eth_chainId RPC, invalid args, and destroy" {
-    try std.testing.expectEqual(@as(?*node_runtime.NodeRuntime, null), zevm_node_create("{\"chain_id\":0}"));
-
-    // Use a non-default chain ID (Sepolia 11155111 = 0xaa36a7) so the test
-    // proves zevm_node_create actually honors config_json.
-    const node = zevm_node_create("{\"chain_id\":11155111}") orelse return error.TestUnexpectedResult;
-    defer zevm_node_destroy(node);
-
-    var response_ptr: ?[*]u8 = null;
-    var response_len: usize = 0;
-    const req = "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"eth_chainId\",\"params\":[]}";
-    try std.testing.expectEqual(
-        @as(c_int, ZEVM_ERR_INVALID_ARG),
-        zevm_node_rpc(null, req.ptr, req.len, &response_ptr, &response_len),
-    );
-    try std.testing.expectEqual(
-        @as(c_int, ZEVM_OK),
-        zevm_node_rpc(node, req.ptr, req.len, &response_ptr, &response_len),
-    );
-    defer zevm_node_free_response(response_ptr, response_len);
-
-    const body = (response_ptr orelse return error.TestUnexpectedResult)[0..response_len];
-    const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, body, .{});
-    defer parsed.deinit();
-    try std.testing.expectEqual(@as(i64, 7), parsed.value.object.get("id").?.integer);
-    try std.testing.expectEqualStrings("0xaa36a7", parsed.value.object.get("result").?.string);
 }

@@ -18,7 +18,7 @@ const tx_encoding = @import("../transaction_encoding.zig");
 /// Batches shorter than this recover on the calling thread.
 pub const PARALLEL_THRESHOLD: usize = 16;
 /// Upper bound on recovery threads, including the calling thread.
-pub const MAX_WORKERS: usize = 8;
+pub const MAX_WORKERS: usize = 16;
 /// Fewest transactions a worker is given; smaller chunks cost more to spawn than to recover.
 const MIN_CHUNK: usize = 8;
 

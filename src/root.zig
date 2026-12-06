@@ -74,6 +74,18 @@ pub const eof = @import("eof.zig");
 pub const exex = @import("exex.zig");
 pub const rebase_fork = @import("rebase_fork.zig");
 pub const telemetry = @import("telemetry.zig");
+pub const otel = if (zevm_build_options.light_only_wasm or builtin.target.cpu.arch == .wasm32)
+    struct {}
+else
+    @import("otel.zig");
+pub const metrics = if (zevm_build_options.light_only_wasm or builtin.target.cpu.arch == .wasm32)
+    struct {}
+else
+    @import("metrics.zig");
+pub const mcp = if (zevm_build_options.light_only_wasm or builtin.target.cpu.arch == .wasm32)
+    struct {}
+else
+    @import("mcp.zig");
 pub const post_quantum = @import("post_quantum.zig");
 pub const log = log_mod;
 
@@ -160,6 +172,13 @@ test {
     _ = @import("exex.zig");
     _ = @import("rebase_fork.zig");
     _ = @import("telemetry.zig");
+    if (!zevm_build_options.light_only_wasm and builtin.target.cpu.arch != .wasm32) {
+        _ = @import("otel.zig");
+        _ = @import("metrics.zig");
+        _ = @import("metrics_render.zig");
+        _ = @import("mcp.zig");
+        _ = @import("mcp_catalog.zig");
+    }
     _ = @import("exex_rebase_integration_test.zig");
     _ = @import("execution_fixture_rpc.zig");
     _ = @import("fuzz/root.zig");

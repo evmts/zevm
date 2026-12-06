@@ -111,8 +111,22 @@ pub const usage =
     \\  --max-checkpoint-age-seconds <u64>
     \\  --strict-checkpoint-age
     \\
+    \\Observability & Geth shadow debug mode:
+    \\  --metrics-host <ip|localhost>      Prometheus/healthz/trace bind host (default: 127.0.0.1)
+    \\  --metrics-port <u16>               Enable Prometheus /metrics, /healthz, /debug/trace listener
+    \\  --debug-shadow-rpc <url>           Mirror every JSON-RPC call to reference Geth and diff
+    \\  --debug-shadow-engine <url>        Mirror every Engine API call to reference Geth and diff
+    \\  --debug-shadow-no-abort            Log divergences without violent fail-fast exit(134)
+    \\  --debug-shadow-dump <path>         Write JSON divergence artifact to <path>
+    \\
+    \\Subcommands:
+    \\  zevm mcp                           Run the built-in ZEVM Model Context Protocol server (stdio)
+    \\
     \\Environment:
     \\  ZEVM_LOG_LEVEL=<err|warn|info|debug>
+    \\  ZEVM_PROFILE=<1|log>               Enable nanosecond per-stage telemetry
+    \\  ZEVM_TRACE_FILE=<path>             Flush Chrome Trace / Perfetto JSON on exit
+    \\  ZEVM_SHADOW_DUMP_PATH=<path>       Default shadow-diff divergence dump path
     \\
 ;
 
@@ -175,6 +189,13 @@ pub const Options = struct {
     max_checkpoint_age_seconds: ?u64 = null,
     strict_checkpoint_age: bool = false,
     strict_checkpoint_age_present: bool = false,
+
+    metrics_host: ?[]const u8 = null,
+    metrics_port: ?u16 = null,
+    debug_shadow_rpc: ?[]const u8 = null,
+    debug_shadow_engine: ?[]const u8 = null,
+    debug_shadow_no_abort: bool = false,
+    debug_shadow_dump: ?[]const u8 = null,
 
     pub fn hasTrustedOnly(self: Options) bool {
         return self.chain_id != null or
@@ -305,6 +326,8 @@ pub fn parse(args: []const []const u8) ParseError!Options {
             options.strict_checkpoint_age_present = true;
         } else if (std.mem.startsWith(u8, arg, "--strict-checkpoint-age=")) {
             return error.InvalidFlagValue;
+        } else if (try parseObservabilityFlag(&options, args, &index)) {
+            // --metrics-* / --debug-shadow-*
         } else {
             return error.UnknownArgument;
         }
@@ -428,6 +451,26 @@ fn parseFullNodeFlag(options: *Options, args: []const []const u8, index: *usize)
         return error.InvalidFlagValue;
     } else if (std.mem.eql(u8, arg, "--fork-policy")) {
         options.fork_policy = forkPolicyFromString(try nextValue(args, index)) orelse return error.InvalidFlagValue;
+    } else {
+        return false;
+    }
+    return true;
+}
+
+fn parseObservabilityFlag(options: *Options, args: []const []const u8, index: *usize) ParseError!bool {
+    const arg = args[index.*];
+    if (std.mem.eql(u8, arg, "--metrics-host")) {
+        options.metrics_host = try nonEmptyValue(try nextValue(args, index));
+    } else if (std.mem.eql(u8, arg, "--metrics-port")) {
+        options.metrics_port = try parseIntValue(u16, try nextValue(args, index));
+    } else if (std.mem.eql(u8, arg, "--debug-shadow-rpc")) {
+        options.debug_shadow_rpc = try nonEmptyValue(try nextValue(args, index));
+    } else if (std.mem.eql(u8, arg, "--debug-shadow-engine")) {
+        options.debug_shadow_engine = try nonEmptyValue(try nextValue(args, index));
+    } else if (std.mem.eql(u8, arg, "--debug-shadow-no-abort")) {
+        options.debug_shadow_no_abort = true;
+    } else if (std.mem.eql(u8, arg, "--debug-shadow-dump")) {
+        options.debug_shadow_dump = try nonEmptyValue(try nextValue(args, index));
     } else {
         return false;
     }

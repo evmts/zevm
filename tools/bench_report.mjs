@@ -9,6 +9,7 @@ const args = process.argv.slice(2);
 let baselinePath = "bench/baseline.json";
 let outJsonPath = null;
 let outMdPath = null;
+let emitArtifactsDir = null;
 let updateBaseline = false;
 let failRegressionPct = null;
 let suiteFilter = null;
@@ -22,6 +23,8 @@ for (let i = 0; i < args.length; i += 1) {
     outJsonPath = args[++i];
   } else if (arg === "--out-md") {
     outMdPath = args[++i];
+  } else if (arg === "--emit-artifacts") {
+    emitArtifactsDir = args[++i];
   } else if (arg === "--update-baseline") {
     updateBaseline = true;
   } else if (arg === "--fail-regression-pct") {
@@ -139,6 +142,7 @@ for (const file of files) {
       name: b.name,
       p50_ns: b.p50_ns,
       p95_ns: b.p95_ns,
+      cv_pct: b.cv_pct ?? null,
       ops_per_sec: b.ops_per_sec,
       baseline_p50_ns: prev?.p50_ns ?? null,
       delta_pct: deltaPct,
@@ -244,6 +248,69 @@ if (outMdPath) {
     ``,
   ].join("\n");
   fs.writeFileSync(outMdPath, md);
+}
+
+if (emitArtifactsDir) {
+  fs.mkdirSync(emitArtifactsDir, { recursive: true });
+  const issues = [];
+  let seq = 1;
+  for (const r of rows) {
+    if (r.delta_pct !== null && r.delta_pct >= 10) {
+      issues.push({
+        id: `MB-${String(seq++).padStart(3, "0")}`,
+        severity: r.delta_pct >= 25 ? "high" : "medium",
+        category: "microbench_regression",
+        suite: r.suite,
+        benchmark: r.name,
+        metric: `${formatDuration(r.baseline_p50_ns)} -> ${formatDuration(r.p50_ns)} (+${r.delta_pct.toFixed(1)}%)`,
+        reproCmd: `zig build bench-${r.suite} -Doptimize=ReleaseFast -- --filter ${r.name}`,
+      });
+    }
+    if (r.cv_pct !== null && r.cv_pct >= 15) {
+      issues.push({
+        id: `MB-${String(seq++).padStart(3, "0")}`,
+        severity: "low",
+        category: "high_variance",
+        suite: r.suite,
+        benchmark: r.name,
+        metric: `CV=${r.cv_pct.toFixed(1)}%, p50=${formatDuration(r.p50_ns)}, p95=${formatDuration(r.p95_ns)}`,
+        reproCmd: `zig build bench-${r.suite} -Doptimize=ReleaseFast -- --filter ${r.name} --samples 50`,
+      });
+    } else if (r.p50_ns > 0 && r.p95_ns / r.p50_ns >= 1.8) {
+      issues.push({
+        id: `MB-${String(seq++).padStart(3, "0")}`,
+        severity: "low",
+        category: "tail_latency_spike",
+        suite: r.suite,
+        benchmark: r.name,
+        metric: `p95/p50=${(r.p95_ns / r.p50_ns).toFixed(2)}x (${formatDuration(r.p95_ns)} vs ${formatDuration(r.p50_ns)})`,
+        reproCmd: `zig build bench-${r.suite} -Doptimize=ReleaseFast -- --filter ${r.name} --samples 50`,
+      });
+    }
+  }
+  const artifactPayload = {
+    schemaVersion: "zevm-microbench-debug.v1",
+    generatedAt: new Date().toISOString(),
+    environment: { arch: report.arch, os: report.os, optimize: report.optimize, zigVersion: report.zigVersion },
+    warnings,
+    missingSuites,
+    missingMetrics,
+    issueCount: issues.length,
+    issues,
+    rows,
+  };
+  fs.writeFileSync(path.join(emitArtifactsDir, "microbench-debug.json"), JSON.stringify(artifactPayload, null, 2) + "\n");
+  fs.writeFileSync(path.join(emitArtifactsDir, "microbench-issues.json"), JSON.stringify({ generatedAt: artifactPayload.generatedAt, count: issues.length, issues }, null, 2) + "\n");
+  const llms = [
+    "# ZEVM Microbenchmark Debug & Regression Index (Agent Artifact)",
+    "",
+    `Suites: ${report.suiteCount} | Benchmarks: ${report.benchmarkCount} | Optimize: ${report.optimize} | Zig: ${report.zigVersion} | Host: ${report.arch}-${report.os}`,
+    `Flagged issues: ${issues.length}`,
+    "",
+    ...issues.map((i) => `- [${i.severity.toUpperCase()}] ${i.id} (${i.category}) ${i.suite}/${i.benchmark}: ${i.metric} | Repro: \`${i.reproCmd}\``),
+    "",
+  ].join("\n");
+  fs.writeFileSync(path.join(emitArtifactsDir, "microbench-llms.txt"), llms);
 }
 
 if (updateBaseline) {

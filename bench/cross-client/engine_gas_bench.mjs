@@ -34,6 +34,12 @@ import {
   u256Hex,
   addrWordHex,
 } from './eth_tx.mjs';
+import {
+  analyzeCrossClientResult,
+  analyzeGenesisContracts,
+  writeCrossClientDebugArtifacts,
+  writeCrossClientFailureArtifact,
+} from '../lib/client_debug.mjs';
 
 const ROOT = path.resolve(path.dirname(new URL(import.meta.url).pathname), '../..');
 const CACHE_DIR = path.join(ROOT, 'bench/cross-client/.cache');
@@ -1049,8 +1055,18 @@ async function benchmarkClient(clientKey, genesisPath, jwtPath, bundle) {
     // Verify genesis hash agrees 100%!
     const gen = (await rpcCall(client.rpcPort, 'eth_getBlockByNumber', ['0x0', false])).result;
     if (gen.hash !== bundle.genesisHash) {
+      const failArt = writeCrossClientFailureArtifact(path.join(RESULTS_DIR, 'artifacts'), {
+        client: client.name,
+        clientKey,
+        workload: 'genesis',
+        category: 'genesis_hash_mismatch',
+        reason: `Genesis hash mismatch on ${client.name}`,
+        expected: { genesisHash: bundle.genesisHash, stateRoot: bundle.genesisStateRoot },
+        actual: { genesisHash: gen.hash, stateRoot: gen.stateRoot },
+        reproCmd: `node bench/cross-client/engine_gas_bench.mjs --clients=${clientKey} --storage=${STORAGE}`,
+      });
       throw new Error(
-        `Genesis hash mismatch on ${client.name}!\n  expected: ${bundle.genesisHash} (stateRoot ${bundle.genesisStateRoot})\n  got:      ${gen.hash} (stateRoot ${gen.stateRoot})`,
+        `Genesis hash mismatch on ${client.name}!\n  expected: ${bundle.genesisHash} (stateRoot ${bundle.genesisStateRoot})\n  got:      ${gen.hash} (stateRoot ${gen.stateRoot})\n  debug artifact: ${failArt.jsonPath}`,
       );
     }
     let clientVersion = null;
@@ -1078,7 +1094,24 @@ async function benchmarkClient(clientKey, genesisPath, jwtPath, bundle) {
         imported = await importBlock(client, item);
       } catch (e) {
         const tail = client.stderrTail ? client.stderrTail() : '';
-        throw new Error(`${client.name} failed on ${item.name}: ${e.message}${tail ? `\nSTDERR:\n${tail}` : ''}`);
+        const failArt = writeCrossClientFailureArtifact(path.join(RESULTS_DIR, 'artifacts'), {
+          client: client.name,
+          clientKey,
+          workload: item.name,
+          category: 'payload_import_failure',
+          reason: e.message,
+          expected: {
+            blockNumber: item.payload.blockNumber,
+            blockHash: item.payload.blockHash,
+            stateRoot: item.payload.stateRoot,
+            receiptsRoot: item.payload.receiptsRoot,
+            gasUsed: item.payload.gasUsed,
+            txCount: item.payload.transactions.length,
+          },
+          actual: { error: e.message, stderrTail: tail.slice(-4000) },
+          reproCmd: `node bench/cross-client/engine_gas_bench.mjs --clients=${clientKey} --storage=${STORAGE}`,
+        });
+        throw new Error(`${client.name} failed on ${item.name}: ${e.message}\nDebug artifact: ${failArt.jsonPath}${tail ? `\nSTDERR:\n${tail}` : ''}`);
       }
       const { npMs, fcuMs } = imported;
       const gasUsed = Number(BigInt(item.payload.gasUsed));
@@ -1373,7 +1406,8 @@ async function main() {
   const outPath = args.out
     ? path.resolve(args.out)
     : path.join(RESULTS_DIR, `cross-client${outSuffix}-latest.json`);
-  fs.writeFileSync(outPath, JSON.stringify({
+  const workloadBytecodeDebug = analyzeGenesisContracts(genesis);
+  const fullOutput = {
     timestamp: new Date().toISOString(),
     arch: os.arch(),
     platform: os.platform(),
@@ -1388,9 +1422,14 @@ async function main() {
     genesisHash: bundle.genesisHash,
     loadavgStart,
     loadavgEnd: os.loadavg(),
+    workloadBytecodeDebug,
     runs: allRuns,
-  }, null, 2));
+  };
+  fs.writeFileSync(outPath, JSON.stringify(fullOutput, null, 2));
+  const debugReport = analyzeCrossClientResult(fullOutput, { genesis });
+  const debugArtifacts = writeCrossClientDebugArtifacts(path.join(RESULTS_DIR, 'artifacts'), debugReport);
   console.log(`\nSaved full results to ${outPath}`);
+  console.log(`Saved agent debug artifacts to ${debugArtifacts.jsonPath} (${debugReport.issues.length} flagged issues, llms.txt at ${debugArtifacts.llmsPath})`);
 }
 
 main().catch((err) => {

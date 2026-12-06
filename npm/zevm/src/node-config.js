@@ -5,7 +5,22 @@ export const DEFAULT_CHAIN_ID = 31337;
 // `chainId` and `chain_id` name the same option; both set to different values throws.
 export function nodeConfigJson(options = {}) {
   if (options === null || typeof options !== "object") throw new TypeError("node options must be an object");
-  const { chainId, hardfork, postQuantum, fork, fetch: _fetch, wasm: _wasm, ...rest } = options;
+  const {
+    chainId,
+    hardfork,
+    postQuantum,
+    fork,
+    datadir,
+    storageEngine,
+    cacheMb,
+    historyRetention,
+    era1Dir,
+    genesisAllocPath,
+    allowEngineMethods,
+    fetch: _fetch,
+    wasm: _wasm,
+    ...rest
+  } = options;
   const config = { ...rest };
   if (chainId !== undefined && rest.chain_id !== undefined && chainId !== rest.chain_id) {
     throw new RangeError("chainId and chain_id disagree");
@@ -34,6 +49,39 @@ export function nodeConfigJson(options = {}) {
     if (!["http:", "https:"].includes(url.protocol)) throw new TypeError("fork.url must be an HTTP(S) URL");
     config.fork_url = url.href;
     if (fork.blockNumber !== undefined) config.fork_block_number = blockNumber(fork.blockNumber);
+  }
+  if (datadir !== undefined) {
+    if (typeof datadir !== "string" || datadir.length === 0) throw new TypeError("datadir must be a non-empty path");
+    config.datadir = datadir;
+  }
+  if (storageEngine !== undefined) {
+    if (storageEngine !== "flat_lsm" && storageEngine !== "legacy_disk") {
+      throw new TypeError("storageEngine must be 'flat_lsm' or 'legacy_disk'");
+    }
+    config.storage_engine = storageEngine;
+  }
+  if (cacheMb !== undefined) {
+    if (!Number.isSafeInteger(cacheMb) || cacheMb < 16) throw new RangeError("cacheMb must be an integer >= 16");
+    config.cache_mb = cacheMb;
+  }
+  if (historyRetention !== undefined) {
+    const ret = typeof historyRetention === "bigint" ? Number(historyRetention) : historyRetention;
+    if (!Number.isSafeInteger(ret) || ret < 0) throw new RangeError("historyRetention must be a non-negative integer");
+    config.history_retention = ret;
+  }
+  if (era1Dir !== undefined) {
+    if (typeof era1Dir !== "string" || era1Dir.length === 0) throw new TypeError("era1Dir must be a non-empty path");
+    config.era1_dir = era1Dir;
+  }
+  if (genesisAllocPath !== undefined) {
+    if (typeof genesisAllocPath !== "string" || genesisAllocPath.length === 0) {
+      throw new TypeError("genesisAllocPath must be a non-empty path");
+    }
+    config.genesis_alloc_path = genesisAllocPath;
+  }
+  if (allowEngineMethods !== undefined) {
+    if (typeof allowEngineMethods !== "boolean") throw new TypeError("allowEngineMethods must be a boolean");
+    config.allow_engine_methods = allowEngineMethods;
   }
   return JSON.stringify(config);
 }

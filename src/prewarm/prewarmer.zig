@@ -71,36 +71,85 @@ pub fn extractBlockHints(
     for (block.body.transactions) |tx_data| {
         _ = tx_arena.reset(.retain_capacity);
         const decoded = tx_encoding.decodeEnvelope(tx_arena.allocator(), tx_data.raw) catch continue;
-        switch (decoded) {
-            .legacy => |tx| {
-                if (tx.to) |to| try addUniqueAddr(allocator, &seen_addrs, &addrs, to.bytes);
-            },
-            .eip2930 => |tx| {
-                if (tx.to) |to| try addUniqueAddr(allocator, &seen_addrs, &addrs, to.bytes);
-                try addAccessListHints(allocator, &seen_addrs, &addrs, &seen_slots, &slots, tx.access_list);
-            },
-            .eip1559 => |tx| {
-                if (tx.to) |to| try addUniqueAddr(allocator, &seen_addrs, &addrs, to.bytes);
-                try addAccessListHints(allocator, &seen_addrs, &addrs, &seen_slots, &slots, tx.access_list);
-            },
-            .eip4844 => |tx| {
-                try addUniqueAddr(allocator, &seen_addrs, &addrs, tx.to.bytes);
-                try addAccessListHints(allocator, &seen_addrs, &addrs, &seen_slots, &slots, tx.access_list);
-            },
-            .eip7702 => |tx| {
-                try addUniqueAddr(allocator, &seen_addrs, &addrs, tx.to.bytes);
-                try addAccessListHints(allocator, &seen_addrs, &addrs, &seen_slots, &slots, tx.access_list);
-                for (tx.authorization_list) |auth| {
-                    try addUniqueAddr(allocator, &seen_addrs, &addrs, auth.address.bytes);
-                }
-            },
-        }
+        try addEnvelopeHints(allocator, &seen_addrs, &addrs, &seen_slots, &slots, decoded);
     }
 
     return .{
         .addresses = try addrs.toOwnedSlice(allocator),
         .slots = try slots.toOwnedSlice(allocator),
     };
+}
+
+/// Extracts deduplicated prefetch hints directly from already-decoded
+/// transactions and parallel-recovered senders, avoiding duplicate RLP parsing
+/// and prewarming every cold sender account before EVM execution starts.
+pub fn extractPreparedHints(
+    allocator: std.mem.Allocator,
+    block: *const primitives.Block.Block,
+    envelopes: []const tx_encoding.DecodedEnvelope,
+    senders: []const primitives.Address,
+) !OwnedBlockHints {
+    var seen_addrs = std.AutoHashMapUnmanaged([20]u8, void).empty;
+    defer seen_addrs.deinit(allocator);
+    var seen_slots = std.AutoHashMapUnmanaged(SlotHint, void).empty;
+    defer seen_slots.deinit(allocator);
+
+    var addrs = std.ArrayListUnmanaged([20]u8).empty;
+    errdefer addrs.deinit(allocator);
+    var slots = std.ArrayListUnmanaged(SlotHint).empty;
+    errdefer slots.deinit(allocator);
+
+    try addUniqueAddr(allocator, &seen_addrs, &addrs, block.header.beneficiary.bytes);
+    for (senders) |sender| {
+        try addUniqueAddr(allocator, &seen_addrs, &addrs, sender.bytes);
+    }
+    if (block.body.withdrawals) |withdrawals| {
+        for (withdrawals) |w| {
+            try addUniqueAddr(allocator, &seen_addrs, &addrs, w.address.bytes);
+        }
+    }
+    for (envelopes) |decoded| {
+        try addEnvelopeHints(allocator, &seen_addrs, &addrs, &seen_slots, &slots, decoded);
+    }
+
+    return .{
+        .addresses = try addrs.toOwnedSlice(allocator),
+        .slots = try slots.toOwnedSlice(allocator),
+    };
+}
+
+fn addEnvelopeHints(
+    allocator: std.mem.Allocator,
+    seen_addrs: *std.AutoHashMapUnmanaged([20]u8, void),
+    addrs: *std.ArrayListUnmanaged([20]u8),
+    seen_slots: *std.AutoHashMapUnmanaged(SlotHint, void),
+    slots: *std.ArrayListUnmanaged(SlotHint),
+    decoded: tx_encoding.DecodedEnvelope,
+) !void {
+    switch (decoded) {
+        .legacy => |tx| {
+            if (tx.to) |to| try addUniqueAddr(allocator, seen_addrs, addrs, to.bytes);
+        },
+        .eip2930 => |tx| {
+            if (tx.to) |to| try addUniqueAddr(allocator, seen_addrs, addrs, to.bytes);
+            try addAccessListHints(allocator, seen_addrs, addrs, seen_slots, slots, tx.access_list);
+        },
+        .eip1559 => |tx| {
+            if (tx.to) |to| try addUniqueAddr(allocator, seen_addrs, addrs, to.bytes);
+            try addAccessListHints(allocator, seen_addrs, addrs, seen_slots, slots, tx.access_list);
+        },
+        .eip4844 => |tx| {
+            try addUniqueAddr(allocator, seen_addrs, addrs, tx.to.bytes);
+            try addAccessListHints(allocator, seen_addrs, addrs, seen_slots, slots, tx.access_list);
+        },
+        .eip7702 => |tx| {
+            try addUniqueAddr(allocator, seen_addrs, addrs, tx.to.bytes);
+            try addAccessListHints(allocator, seen_addrs, addrs, seen_slots, slots, tx.access_list);
+            for (tx.authorization_list) |auth| {
+                try addUniqueAddr(allocator, seen_addrs, addrs, auth.address.bytes);
+            }
+        },
+    }
 }
 
 fn addUniqueAddr(

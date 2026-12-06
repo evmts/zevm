@@ -175,8 +175,10 @@ export class LightClient {
 /**
  * An isolated native execution node. Call close to release native memory.
  * `config` takes `chainId`, `hardfork`, `postQuantum: { enableEip8141,
- * enablePqPrecompiles }`, and `fork: { url, blockNumber }`; snake_case
- * `zevm_node_create` keys pass through unchanged.
+ * enablePqPrecompiles }`, `fork: { url, blockNumber }`, and full-client
+ * persistence options (`datadir`, `storageEngine: 'flat_lsm' | 'legacy_disk'`,
+ * `cacheMb`, `historyRetention`, `era1Dir`, `genesisAllocPath`,
+ * `allowEngineMethods`); snake_case `zevm_node_create` keys pass through unchanged.
  */
 export class NativeNode {
     #handle;
@@ -214,4 +216,20 @@ export class NativeNode {
         native.nodeDestroy(this.#handle);
         this.#handle = undefined;
     }
+}
+
+/**
+ * Convenience factory creating a persistent Nethermind-style `flat_lsm` full
+ * client node backed by FlatDB, PathTrie, and NativeFlatKv LSM storage.
+ * Requires `options.datadir`.
+ */
+export function createFullClient(options) {
+    if (options === null || typeof options !== "object" || typeof options.datadir !== "string" || options.datadir.length === 0) {
+        throw new TypeError("createFullClient requires a non-empty datadir path");
+    }
+    return new NativeNode({
+        storageEngine: "flat_lsm",
+        allowEngineMethods: true,
+        ...options,
+    });
 }

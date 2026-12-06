@@ -674,7 +674,15 @@ fn contractProbeParams(allocator: std.mem.Allocator, method: []const u8) !?std.j
     if (methodIs(method, &.{"zevm_setTelemetry"})) {
         return try arrayParams(allocator, &.{.{ .bool = false }});
     }
-    if (methodIs(method, &.{ "zevm_telemetry", "zevm_resetTelemetry", "zevm_chromeTrace" })) {
+    if (methodIs(method, &.{
+        "zevm_telemetry",
+        "zevm_resetTelemetry",
+        "zevm_chromeTrace",
+        "zevm_otelTrace",
+        "zevm_storageStats",
+        "zevm_syncStatus",
+        "zevm_shadowDiffStatus",
+    })) {
         return emptyArrayValueForTest(allocator);
     }
     if (methodIs(method, &.{ "zevm_addCompilationResult", "hardhat_addCompilationResult" })) {

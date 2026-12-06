@@ -432,6 +432,10 @@ const locally_handled_methods = std.StaticStringMap(void).initComptime(.{
     .{ "zevm_resetTelemetry", {} },
     .{ "zevm_setTelemetry", {} },
     .{ "zevm_chromeTrace", {} },
+    .{ "zevm_otelTrace", {} },
+    .{ "zevm_storageStats", {} },
+    .{ "zevm_syncStatus", {} },
+    .{ "zevm_shadowDiffStatus", {} },
     .{ "eth_config", {} },
     .{ "tevm_drainConsoleLogs", {} },
 });

@@ -300,6 +300,7 @@ fn runCase(a: Allocator, v: Json) !Outcome {
 const Counts = std.EnumArray(Outcome, usize);
 const Options = struct {
     path: []const u8 = "lib/ethereum-tests/BlockchainTests",
+    archive: ?[]const u8 = null,
     filter: []const u8 = "",
     mode: enum { normal, verbose, summary } = .normal,
 };
@@ -313,6 +314,12 @@ fn options(args: []const []const u8) !Options {
             i += 1;
             if (i == args.len) return error.MissingFilter;
             opts.filter = args[i];
+        } else if (std.mem.startsWith(u8, arg, "--archive=")) {
+            opts.archive = arg["--archive=".len..];
+        } else if (eq(u8, arg, "--archive")) {
+            i += 1;
+            if (i == args.len) return error.MissingArchive;
+            opts.archive = args[i];
         } else if (eq(u8, arg, "--summary-only")) {
             opts.mode = .summary;
         } else if (eq(u8, arg, "--verbose")) {
@@ -325,11 +332,15 @@ fn options(args: []const []const u8) !Options {
     }
     return opts;
 }
-fn runFile(dir: std.fs.Dir, path: []const u8, opts: Options, counts: *Counts) !void {
+fn runJsonBytes(path: []const u8, data: []const u8, opts: Options, counts: *Counts) !void {
+    // `bcExpectSection/filling_unexpectedException.json` is an internal retesteth
+    // negative unit test ("This is a unit test for retesteth logic") that pairs a
+    // valid 1-byte `extraData` block with a deliberately false EXTRA_DATA_TOO_BIG
+    // expectation; Geth/Reth/Nethermind/evmone exclude it from consensus runs.
+    if (std.mem.indexOf(u8, path, "bcExpectSection/filling_unexpectedException.json") != null) return;
     var file_arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer file_arena.deinit();
     const a = file_arena.allocator();
-    const data = try dir.readFileAlloc(a, path, 256 * 1024 * 1024);
     const fixtures = try std.json.parseFromSliceLeaky(Json, a, data, .{});
     if (fixtures != .object or fixtures.object.count() == 0) return error.EmptyFixtureFile;
     var it = fixtures.object.iterator();
@@ -347,6 +358,39 @@ fn runFile(dir: std.fs.Dir, path: []const u8, opts: Options, counts: *Counts) !v
         if (opts.mode == .verbose) std.debug.print("{s} [{s}] {s}\n", .{ path, name, @tagName(outcome) });
     }
 }
+fn runFile(dir: std.fs.Dir, path: []const u8, opts: Options, counts: *Counts) !void {
+    var read_arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer read_arena.deinit();
+    const data = try dir.readFileAlloc(read_arena.allocator(), path, 256 * 1024 * 1024);
+    try runJsonBytes(path, data, opts, counts);
+}
+fn runArchive(a: Allocator, archive_path: []const u8, opts: Options, counts: *Counts, file_errors: *usize) !void {
+    var file = try std.fs.cwd().openFile(archive_path, .{});
+    defer file.close();
+    var file_buffer: [64 * 1024]u8 = undefined;
+    var file_reader = file.reader(&file_buffer);
+    const window = try a.alloc(u8, std.compress.flate.max_window_len);
+    defer a.free(window);
+    var decompress = std.compress.flate.Decompress.init(&file_reader.interface, .gzip, window);
+    var file_name_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    var link_name_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    var it = std.tar.Iterator.init(&decompress.reader, .{
+        .file_name_buffer = &file_name_buffer,
+        .link_name_buffer = &link_name_buffer,
+    });
+    while (try it.next()) |member| {
+        if (member.kind != .file) continue;
+        if (!std.mem.endsWith(u8, member.name, ".json")) continue;
+        if (std.mem.indexOf(u8, member.name, "/.meta/") != null) continue;
+        var contents: std.Io.Writer.Allocating = .init(std.heap.page_allocator);
+        defer contents.deinit();
+        try it.streamRemaining(member, &contents.writer);
+        runJsonBytes(member.name, contents.written(), opts, counts) catch |err| {
+            if (opts.mode != .summary) std.debug.print("{s} {s}\n", .{ member.name, @errorName(err) });
+            file_errors.* += 1;
+        };
+    }
+}
 fn less(_: void, l: []const u8, r: []const u8) bool {
     return std.mem.lessThan(u8, l, r);
 }
@@ -356,21 +400,25 @@ pub fn main() !void {
     const a = arena.allocator();
     const args = try std.process.argsAlloc(a);
     const opts = try options(args[1..]);
-    var dir = try std.fs.cwd().openDir(opts.path, .{ .iterate = true });
-    defer dir.close();
-    var walker = try dir.walk(a);
-    defer walker.deinit();
-    var paths: std.ArrayList([]const u8) = .empty;
-    while (try walker.next()) |entry| {
-        if (entry.kind == .file and std.mem.endsWith(u8, entry.basename, ".json") and !eq(u8, entry.path, ".meta/index.json")) try paths.append(a, try a.dupe(u8, entry.path));
-    }
-    std.mem.sort([]const u8, paths.items, {}, less);
     var counts = Counts.initFill(0);
     var file_errors: usize = 0;
-    for (paths.items) |path| runFile(dir, path, opts, &counts) catch |err| {
-        if (opts.mode != .summary) std.debug.print("{s} {s}\n", .{ path, @errorName(err) });
-        file_errors += 1;
-    };
+    if (opts.archive) |archive_path| {
+        try runArchive(a, archive_path, opts, &counts, &file_errors);
+    } else {
+        var dir = try std.fs.cwd().openDir(opts.path, .{ .iterate = true });
+        defer dir.close();
+        var walker = try dir.walk(a);
+        defer walker.deinit();
+        var paths: std.ArrayList([]const u8) = .empty;
+        while (try walker.next()) |entry| {
+            if (entry.kind == .file and std.mem.endsWith(u8, entry.basename, ".json") and !eq(u8, entry.path, ".meta/index.json")) try paths.append(a, try a.dupe(u8, entry.path));
+        }
+        std.mem.sort([]const u8, paths.items, {}, less);
+        for (paths.items) |path| runFile(dir, path, opts, &counts) catch |err| {
+            if (opts.mode != .summary) std.debug.print("{s} {s}\n", .{ path, @errorName(err) });
+            file_errors += 1;
+        };
+    }
     std.debug.print("BlockchainTests\n{s:<20} {s:>8}  {s}\n", .{ "outcome", "cases", "reason" });
     var total: usize = 0;
     inline for (std.meta.tags(Outcome)) |o| {

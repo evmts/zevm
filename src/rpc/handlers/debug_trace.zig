@@ -9,6 +9,8 @@ const simulation = @import("simulation.zig");
 const struct_trace = @import("struct_trace.zig");
 const prestate_trace = @import("prestate_trace.zig");
 const state_manager = @import("state-manager");
+const runtime_full = @import("../../node/runtime_full.zig");
+const full_fallback = @import("full_chain_fallback.zig");
 
 pub const Method = enum {
     debug_traceTransaction,
@@ -128,22 +130,42 @@ pub fn handle(
 ) !std.json.Value {
     const request = try parseRequest(method, params);
     if (rt.isLightMode()) return error.ModeUnsupported;
+    var disk_arena = std.heap.ArenaAllocator.init(allocator);
+    defer disk_arena.deinit();
+
     const single = method == .debug_traceTransaction;
-    const location = if (single)
-        rt.receipt_index.locateByTxHash(try rpc_parse.parseHash32Value(request.selector)) orelse
-            return error.TraceTransactionUnavailable
-    else
-        null;
+    const TxLoc = struct { block_hash: [32]u8, tx_index: u32 };
+    const location: ?TxLoc = if (single) blk: {
+        const tx_hash = try rpc_parse.parseHash32Value(request.selector);
+        if (rt.receipt_index.locateByTxHash(tx_hash)) |loc| {
+            break :blk .{ .block_hash = loc.block_hash, .tx_index = loc.tx_index };
+        }
+        if (comptime runtime_full.enabled) {
+            if (try full_fallback.getTxLocationByHash(rt, tx_hash)) |loc| {
+                break :blk .{ .block_hash = loc.block_hash, .tx_index = loc.tx_index };
+            }
+        }
+        return error.TraceTransactionUnavailable;
+    } else null;
     const block = if (location) |loc|
-        rt.blockchain.getBlockLocal(loc.block_hash) orelse return error.TraceTransactionUnavailable
+        rt.blockchain.getBlockLocal(loc.block_hash) orelse blk: {
+            if (comptime runtime_full.enabled) {
+                break :blk try full_fallback.getRawBlockByHash(disk_arena.allocator(), rt, loc.block_hash);
+            }
+            break :blk null;
+        } orelse return error.TraceTransactionUnavailable
     else
-        try resolveBlock(rt, method, request.selector);
+        try resolveBlock(disk_arena.allocator(), rt, method, request.selector);
     const first = if (location) |loc| loc.tx_index else 0;
     const count = if (single) 1 else block.body.transactions.len;
     if (first + count > block.body.transactions.len) return error.TraceTransactionUnavailable;
     if (location != null) {
-        const canonical = rt.blockchain.getCanonicalHash(block.header.number) orelse
-            return error.TraceTransactionUnavailable;
+        const canonical = rt.blockchain.getCanonicalHash(block.header.number) orelse blk: {
+            if (comptime runtime_full.enabled) {
+                break :blk try full_fallback.getCanonicalHash(rt, block.header.number);
+            }
+            break :blk null;
+        } orelse return error.TraceTransactionUnavailable;
         if (!std.mem.eql(u8, &canonical, &block.hash)) return error.TraceTransactionUnavailable;
     }
 
@@ -172,9 +194,19 @@ pub fn handle(
     return .{ .array = results };
 }
 
-fn resolveBlock(rt: *runtime.NodeRuntime, method: Method, selector: std.json.Value) !primitives.Block.Block {
+fn resolveBlock(
+    arena: std.mem.Allocator,
+    rt: *runtime.NodeRuntime,
+    method: Method,
+    selector: std.json.Value,
+) !primitives.Block.Block {
     if (method == .debug_traceBlockByHash) {
-        return rt.blockchain.getBlockLocal(try rpc_parse.parseHash32Value(selector)) orelse error.BlockUnavailable;
+        const hash = try rpc_parse.parseHash32Value(selector);
+        if (rt.blockchain.getBlockLocal(hash)) |b| return b;
+        if (comptime runtime_full.enabled) {
+            if (try full_fallback.getRawBlockByHash(arena, rt, hash)) |b| return b;
+        }
+        return error.BlockUnavailable;
     }
     const text = selector.string;
     const number = if (std.mem.eql(u8, text, "safe"))
@@ -185,7 +217,11 @@ fn resolveBlock(rt: *runtime.NodeRuntime, method: Method, selector: std.json.Val
         return error.BlockUnavailable
     else
         try rpc_parse.resolveTrustedBlockSelector(rt.head_block_number, selector);
-    return rt.blockchain.getBlockByNumberLocal(number) orelse error.BlockUnavailable;
+    if (rt.blockchain.getBlockByNumberLocal(number)) |b| return b;
+    if (comptime runtime_full.enabled) {
+        if (try full_fallback.getRawBlockByNumber(arena, rt, number)) |b| return b;
+    }
+    return error.BlockUnavailable;
 }
 
 const Session = struct {

@@ -982,6 +982,10 @@ Field contract:
 | `zevm_resetTelemetry` | `[]` or omitted | `true` (clears accumulated block/RPC telemetry counters and Chrome trace ring buffer) | none |
 | `zevm_setTelemetry` | `[enabled]` | `true` (toggles runtime telemetry/tracing collection; zero overhead when disabled) | none |
 | `zevm_chromeTrace` | `[]` or omitted | Chrome Trace / Perfetto JSON trace object (`{ "traceEvents": [...] }`) of recent block stage and RPC spans | none |
+| `zevm_otelTrace` | `[]` or omitted | OpenTelemetry OTLP/JSON (`resourceSpans` v1) trace document exported from recent block and RPC spans | none |
+| `zevm_storageStats` | `[]` or omitted | `StorageStats` JSON reporting active storage engine (`flat_lsm` / `legacy_disk` / `memory`), FlatDB hot layers, account/storage/code read cache hits/misses, LSM block cache stats, and RSS | none |
+| `zevm_syncStatus` | `[]` or omitted | `SyncStatus` JSON reporting node version, mode, storage engine, chain ID, head block, peer count, syncing state, txpool counts, uptime, and RSS | none |
+| `zevm_shadowDiffStatus` | `[]` or omitted | `ShadowDiffStatus` JSON reporting live side-by-side Geth shadow-diff state (`active`, `failFast`, `comparedTotal`, `matchedTotal`, `divergedTotal`, `transportErrors`, `lastMethod`, `lastDiff`) | none |
 | `tevm_drainConsoleLogs` | `[]` or omitted | `DataHex[]`: raw calldata of each call to the Hardhat console address `0x000000000000000000636f6e736f6c652e6c6f67` since the last drain, in FIFO order. Each executed console call is recorded once; gas estimate search probes and the gas estimates that `eth_sendTransaction`, `eth_signTransaction` and `eth_createAccessList` run internally record nothing. The call clears the buffer; always `[]` in light mode | none |
 
 Parameter token typing contract (applies to the `Exact params` column above):

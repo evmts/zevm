@@ -1046,6 +1046,9 @@ pub const NodeRuntime = struct {
     /// Disk-backed mainnet full-node engine (`FlatDb` + `PathTrie` + `NativeFlatKv`),
     /// comptime-omitted from `zevm-light.wasm`.
     full: if (light_only_build) void else ?*runtime_full.FullNodeHost = if (light_only_build) {} else null,
+    /// Stable storage for the `FlatStateBackend` attached to `replay_state_cache`
+    /// during O(log N) historical reads (`eth_call`, `debug_traceCall`, etc.).
+    replay_flat_backend: if (light_only_build) void else ?runtime_full.state_backend.FlatStateBackend = if (light_only_build) {} else null,
 
     pub const BlockJsonCache = struct {
         pub const capacity: usize = 8;
@@ -2871,11 +2874,15 @@ pub const NodeRuntime = struct {
 
     fn clearReplayStateCache(self: *NodeRuntime) void {
         if (self.replay_state_cache) |*state| {
+            state.detachBackend();
             state.deinit();
         }
         self.replay_state_cache = null;
         self.replay_state_cache_number = null;
         self.replay_state_cache_hash = null;
+        if (comptime full_node_enabled) {
+            self.replay_flat_backend = null;
+        }
     }
 
     fn clearEngineInvalidPayloads(self: *NodeRuntime) void {
@@ -3838,6 +3845,26 @@ pub const NodeRuntime = struct {
         if (block_number > self.head_block_number) return error.InvalidParams;
         if (block_number == self.head_block_number) return &self.state;
         if (self.fork_backend != null) return error.HistoricalStateUnavailable;
+        if (comptime full_node_enabled) {
+            if (self.full) |host| {
+                if (!host.node.flat.historyCovers(block_number)) return error.HistoricalStatePruned;
+                const target_hash = (try host.node.chain.getCanonicalHash(block_number)) orelse
+                    return error.ImportedBlockMissing;
+                self.clearReplayStateCache();
+                var sm = try state_manager.StateManager.init(self.allocator, null);
+                errdefer sm.deinit();
+                self.replay_flat_backend = runtime_full.state_backend.FlatStateBackend.initAtBlock(
+                    &host.node.flat,
+                    host.node.head_hash,
+                    block_number,
+                );
+                sm.attachBackend(self.replay_flat_backend.?.backend());
+                self.replay_state_cache = sm;
+                self.replay_state_cache_number = block_number;
+                self.replay_state_cache_hash = target_hash;
+                return &self.replay_state_cache.?;
+            }
+        }
         return self.cachedReplayStateToBlock(block_number);
     }
 
@@ -3993,11 +4020,37 @@ pub const NodeRuntime = struct {
     ) !void {
         std.debug.assert(trace.first <= trace.last);
         std.debug.assert(trace.last < block.body.transactions.len);
+        var flat_trace_backend: if (full_node_enabled) runtime_full.state_backend.FlatStateBackend else void = undefined;
+        var recent_hashes_buf: [256][32]u8 = undefined;
+        var precomputed_recent_hashes: ?[]const [32]u8 = null;
+
         var historical = if (self.historical_prestates.getPtr(block.hash)) |state|
             try copyOverlay(self.allocator, state)
-        else
-            try self.replayBlockPath(block.header.parent_hash, true);
-        defer historical.deinit();
+        else if (comptime full_node_enabled) blk: {
+            if (self.full) |host| {
+                if (block.header.number > 0 and host.node.flat.historyCovers(block.header.number - 1)) {
+                    var sm = try state_manager.StateManager.init(self.allocator, null);
+                    errdefer sm.deinit();
+                    flat_trace_backend = runtime_full.state_backend.FlatStateBackend.initAtBlock(
+                        &host.node.flat,
+                        host.node.head_hash,
+                        block.header.number - 1,
+                    );
+                    sm.attachBackend(flat_trace_backend.backend());
+                    precomputed_recent_hashes = try runtime_full.queries.fillRecentCanonicalHashes(
+                        &host.node.chain,
+                        block.header.number,
+                        &recent_hashes_buf,
+                    );
+                    break :blk sm;
+                }
+            }
+            break :blk try self.replayBlockPath(block.header.parent_hash, true);
+        } else try self.replayBlockPath(block.header.parent_hash, true);
+        defer {
+            historical.detachBackend();
+            historical.deinit();
+        }
 
         var receipts = receipt_index_mod.ReceiptIndex.init(self.allocator);
         defer receipts.deinit(self.allocator);
@@ -4007,6 +4060,7 @@ pub const NodeRuntime = struct {
         options.trace = trace;
         options.source_receipts = &self.receipt_index;
         options.backend = self.evm_backend;
+        options.precomputed_recent_hashes = precomputed_recent_hashes;
         _ = try materializeImportedBlock(
             self.allocator,
             &historical,
@@ -4272,8 +4326,6 @@ pub const NodeRuntime = struct {
                 if (self.full) |host| {
                     full_sm = try state_manager.StateManager.init(self.allocator, null);
                     host.node.attachStateManager(&full_sm.?, parent.hash);
-                    prewarm_hints = prewarmer_mod.extractBlockHints(self.allocator, &block, &.{}) catch .{};
-                    runtime_full.prewarmBlock(self, prewarm_hints.asHints());
                     const fork_at_block = hardfork_schedule.resolveHardforkWithConfig(
                         self.hardfork_config,
                         block.header.number,
@@ -4326,6 +4378,10 @@ pub const NodeRuntime = struct {
         else
             null;
 
+        var prewarm_target = if (comptime !light_only_build)
+            PrewarmTarget{ .rt = self, .hints = &prewarm_hints }
+        else {};
+
         _ = materializeImportedBlock(
             self.allocator,
             sm,
@@ -4347,6 +4403,7 @@ pub const NodeRuntime = struct {
                 .state_root_caches = state_root_caches,
                 .capture = &captured,
                 .precomputed_recent_hashes = precomputed_recent_hashes,
+                .prewarm_target = if (comptime light_only_build) {} else if (using_full) &prewarm_target else null,
                 .state_root_hook = if (comptime light_only_build) {} else if (comptime !full_node_enabled)
                     null
                 else if (using_full)
@@ -5339,6 +5396,11 @@ const ImportedBlockStats = struct {
     state_root_mismatch: bool = false,
 };
 
+const PrewarmTarget = if (zevm_build_options.light_only_wasm) void else struct {
+    rt: *NodeRuntime,
+    hints: *prewarmer_mod.OwnedBlockHints,
+};
+
 const MaterializeImportedBlockOptions = struct {
     trace: ?HistoricalTrace = null,
     /// Runs the opt-in post-quantum precompiles, matching how the node mined
@@ -5379,6 +5441,8 @@ const MaterializeImportedBlockOptions = struct {
     capture: ?*engine_pending.CapturedBlock = null,
     /// Optional pre-resolved 256 ancestor hashes (oldest-to-newest) from `DiskChainStore`.
     precomputed_recent_hashes: ?[]const [32]u8 = null,
+    /// Optional advisory prewarmer target fired once txs are decoded & senders recovered.
+    prewarm_target: if (zevm_build_options.light_only_wasm) void else ?*PrewarmTarget = if (zevm_build_options.light_only_wasm) {} else null,
     /// Optional O(diff) state-root hook used by disk-backed `FullNode`.
     state_root_hook: if (zevm_build_options.light_only_wasm) void else ?block_builder.StateRootHook = if (zevm_build_options.light_only_wasm) {} else null,
 };
@@ -5526,6 +5590,25 @@ fn materializeImportedBlock(
 
     var prepared = try PreparedTransactions.init(allocator, block, options.allow_impersonated_legacy, hardfork);
     defer prepared.deinit(allocator);
+    if (comptime !zevm_build_options.light_only_wasm and NodeRuntime.full_node_enabled) {
+        if (options.prewarm_target) |pt| {
+            if (prepared.inputs.len > 0) {
+                const envs = allocator.alloc(tx_encoding.DecodedEnvelope, prepared.inputs.len) catch null;
+                if (envs) |slice| {
+                    defer allocator.free(slice);
+                    for (prepared.inputs, 0..) |inp, i| slice[i] = inp.decoded;
+                    const sender_count = if (prepared.recovery_failure) |f| f.index else prepared.inputs.len;
+                    pt.hints.* = prewarmer_mod.extractPreparedHints(
+                        pt.rt.allocator,
+                        &block,
+                        slice,
+                        prepared.senders[0..sender_count],
+                    ) catch .{};
+                    runtime_full.prewarmBlock(pt.rt, pt.hints.asHints());
+                }
+            }
+        }
+    }
     const original_receipts = if (options.source_receipts) |source| source.getByBlockHash(block.hash) else null;
     const max_block_blob_gas: ?u64 = if (hardfork.isAtLeast(.CANCUN))
         blob_fee.blobParamsForFork(hardfork_config, hardfork, block.header.timestamp).max_blob_gas

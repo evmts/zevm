@@ -717,6 +717,16 @@ pub fn build(b: *std.Build) void {
     const blockchain_tests_step = b.step("blockchain-tests", "Run the ethereum-tests BlockchainTests fixtures");
     blockchain_tests_step.dependOn(&run_blockchain_tests.step);
 
+    const run_blockchain_tests_archive = b.addRunArtifact(blockchain_tests);
+    run_blockchain_tests_archive.step.dependOn(launch_policy_preflight_step);
+    run_blockchain_tests_archive.addArg("--archive=lib/ethereum-tests/fixtures_blockchain_tests.tgz");
+    if (b.args) |args| run_blockchain_tests_archive.addArgs(args);
+    const blockchain_tests_archive_step = b.step(
+        "blockchain-tests-archive",
+        "Run all 3,006 ethereum-tests BlockchainTests JSON files from fixtures_blockchain_tests.tgz",
+    );
+    blockchain_tests_archive_step.dependOn(&run_blockchain_tests_archive.step);
+
     const blockchain_tests_unit = b.addTest(.{ .root_module = blockchain_tests_module, .filters = test_filters });
     linkRustSupport(blockchain_tests_unit, target, rust_crypto);
     const run_blockchain_tests_unit = b.addRunArtifact(blockchain_tests_unit);
@@ -790,6 +800,30 @@ pub fn build(b: *std.Build) void {
     abi_tests_step.dependOn(&run_abi_tests_tests.step);
     abi_tests_step.dependOn(&run_abi_tests.step);
     verify_step.dependOn(&run_abi_tests.step);
+
+    const genesis_basic_tests_exe = b.addExecutable(.{
+        .name = "genesis-basic-tests",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tools/genesis_basic_tests.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "zevm", .module = mod },
+                .{ .name = "primitives", .module = modules.primitives_mod },
+                .{ .name = "crypto", .module = modules.crypto_mod },
+            },
+        }),
+    });
+    linkRustSupport(genesis_basic_tests_exe, target, rust_crypto);
+    const run_genesis_basic_tests = b.addRunArtifact(genesis_basic_tests_exe);
+    run_genesis_basic_tests.step.dependOn(launch_policy_preflight_step);
+    run_genesis_basic_tests.addDirectoryArg(b.path("."));
+    const genesis_basic_tests_step = b.step(
+        "genesis-basic-tests",
+        "Run ethereum-tests/GenesisTests and BasicTests (genesis RLP, HP encode, keyaddr, tx)",
+    );
+    genesis_basic_tests_step.dependOn(&run_genesis_basic_tests.step);
+    verify_step.dependOn(&run_genesis_basic_tests.step);
 
     // C ABI libraries for embedding in non-Zig hosts (Swift, C/C++, N-API).
     // Additive only: the default `zig build` step still produces the CLI.
@@ -1468,6 +1502,7 @@ fn addSecp256k1Library(
         }),
     });
     const is_wasm = target.result.cpu.arch == .wasm32;
+    const use_x86_64_asm = !is_wasm and target.result.cpu.arch == .x86_64 and target.result.abi != .msvc;
     const common_flags = [_][]const u8{
         "-std=c89",
         "-DENABLE_MODULE_RECOVERY=1",
@@ -1484,6 +1519,10 @@ fn addSecp256k1Library(
         b.dupeStrings(&(common_flags ++ [_][]const u8{
             "-DUSE_EXTERNAL_DEFAULT_CALLBACKS=1",
             "-DUSE_FORCE_WIDEMUL_INT64=1",
+        }))
+    else if (use_x86_64_asm)
+        b.dupeStrings(&(common_flags ++ [_][]const u8{
+            "-DUSE_ASM_X86_64=1",
         }))
     else
         b.dupeStrings(&common_flags);

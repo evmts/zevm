@@ -7,6 +7,7 @@ const log = @import("../log.zig");
 const telemetry = @import("../telemetry.zig");
 const websocket = @import("websocket.zig");
 const subscriptions = @import("subscriptions.zig");
+const shadow_diff_mod = @import("shadow_diff.zig");
 
 pub const ServerConfig = app_config.RpcConfig;
 
@@ -147,6 +148,9 @@ pub const RpcServer = struct {
         /// names and this value. Set automatically from the bind host when
         /// it resolves to a loopback address. Null disables Host validation.
         validate_host: ?[]const u8 = null,
+        /// Optional side-by-side Geth shadow differential verifier (aborts
+        /// violently in fail-fast mode if any response diverges).
+        shadow_diff: ?*shadow_diff_mod.ShadowDiff = null,
 
         pub fn bodyLimit(self: Options) usize {
             return self.max_request_body_bytes orelse self.max_body_bytes;
@@ -985,6 +989,9 @@ fn handleRequest(
     const keep_alive = request.head.keep_alive;
     if (response_body) |body| {
         defer resp_alloc.free(body);
+        if (limits.shadow_diff) |shadow| {
+            shadow.observe(allocator, limits.allow_engine_methods, request_body.slice, body);
+        }
 
         var ok_headers_buffer: [5]std.http.Header = undefined;
         ok_headers_buffer[0] = json_content_type_header;
@@ -1978,7 +1985,11 @@ fn isDevNamespaceMethod(method: []const u8) bool {
     // Allow read-only telemetry inspection when explicitly opted in via ZEVM_PROFILE.
     // Never exempt mutators like `zevm_resetTelemetry` when `allow_dev_methods == false`.
     if (telemetry.isEnabled() and (std.mem.eql(u8, method, "zevm_telemetry") or
-        std.mem.eql(u8, method, "zevm_chromeTrace")))
+        std.mem.eql(u8, method, "zevm_chromeTrace") or
+        std.mem.eql(u8, method, "zevm_otelTrace") or
+        std.mem.eql(u8, method, "zevm_storageStats") or
+        std.mem.eql(u8, method, "zevm_syncStatus") or
+        std.mem.eql(u8, method, "zevm_shadowDiffStatus")))
     {
         return false;
     }

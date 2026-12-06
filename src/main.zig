@@ -20,6 +20,14 @@ pub fn main() !void {
     const args = try std.process.argsAlloc(allocator);
     defer std.process.argsFree(allocator, args);
 
+    if (args.len >= 2 and std.mem.eql(u8, args[1], "mcp")) {
+        if (comptime zevm.mcp.enabled) {
+            try zevm.mcp.runStdio(allocator, args[2..]);
+            return;
+        }
+        exitStartupError("mcp subcommand unsupported on this target", .{});
+    }
+
     if (zevm.cli.earlyAction(args[1..])) |action| {
         try printEarlyAction(action);
         return;
@@ -103,8 +111,31 @@ pub fn main() !void {
             var engine_listener: ?zevm.rpc.server.RpcServer = null;
             defer if (engine_listener) |*listener| listener.deinit();
 
+            var shadow_diff_inst: ?zevm.rpc.shadow_diff.ShadowDiff = null;
+            var shadow_diff_ptr: ?*zevm.rpc.shadow_diff.ShadowDiff = null;
+            defer zevm.rpc.shadow_diff.installGlobal(null);
+
             if (app_config.engine_rpc) |engine_rpc| {
                 resolveEngineJwtSecret(allocator, engine_rpc, &engine_jwt_secret) catch |err| exitStartupError("startup failed phase=engine_jwt_secret mode=trusted error={s}", .{@errorName(err)});
+            }
+            if (app_config.shadow_diff) |sd_cfg| {
+                shadow_diff_inst = zevm.rpc.shadow_diff.ShadowDiff.init(.{
+                    .rpc_url = sd_cfg.rpc_url,
+                    .engine_url = sd_cfg.engine_url,
+                    .jwt_secret = if (app_config.engine_rpc != null) engine_jwt_secret else null,
+                    .fail_fast = sd_cfg.fail_fast,
+                    .dump_path = sd_cfg.dump_path,
+                });
+                shadow_diff_ptr = &shadow_diff_inst.?;
+                zevm.rpc.shadow_diff.installGlobal(shadow_diff_ptr);
+                zevm.log.info(.startup, "shadow_diff enabled fail_fast={} rpc={s} engine={s}", .{
+                    sd_cfg.fail_fast,
+                    sd_cfg.rpc_url orelse "none",
+                    sd_cfg.engine_url orelse "none",
+                });
+            }
+
+            if (app_config.engine_rpc) |engine_rpc| {
                 const engine_cfg = engine_rpc.listener();
                 engine_listener = zevm.rpc.server.RpcServer.init(
                     allocator,
@@ -118,6 +149,7 @@ pub fn main() !void {
                         .max_body_bytes = zevm.rpc.server.ENGINE_MAX_BODY_BYTES,
                         .cors_allow_origin = null,
                         .validate_host = if (zevm.rpc.server.isLoopbackHost(engine_cfg.host)) engine_cfg.host else null,
+                        .shadow_diff = shadow_diff_ptr,
                     },
                 ) catch |err| exitStartupError("startup failed phase=engine_rpc_listener mode=trusted host={s} port={} error={s}", .{
                     engine_rpc.host,
@@ -130,7 +162,34 @@ pub fn main() !void {
                     @errorName(err),
                 });
             }
-            servePublicRpc(allocator, app_config.rpc, runtime, &handlers, "trusted", allow_dev_methods, trusted_config.execution_apis);
+            var metrics_server: ?zevm.metrics.MetricsServer = null;
+            defer if (metrics_server) |*ms| ms.deinit();
+            if (app_config.metrics) |m_cfg| {
+                metrics_server = zevm.metrics.MetricsServer.init(allocator, m_cfg.host, m_cfg.port, runtime) catch |err|
+                    exitStartupError("startup failed phase=metrics_server host={s} port={} error={s}", .{
+                        m_cfg.host,
+                        m_cfg.port,
+                        @errorName(err),
+                    });
+                metrics_server.?.start() catch |err|
+                    exitStartupError("startup failed phase=metrics_server host={s} port={} error={s}", .{
+                        m_cfg.host,
+                        m_cfg.port,
+                        @errorName(err),
+                    });
+                zevm.log.info(.startup, "metrics server listening host={s} port={}", .{ m_cfg.host, metrics_server.?.port() });
+            }
+
+            servePublicRpc(
+                allocator,
+                app_config.rpc,
+                runtime,
+                &handlers,
+                "trusted",
+                allow_dev_methods,
+                trusted_config.execution_apis,
+                shadow_diff_ptr,
+            );
         },
         .light => |light_config| {
             zevm.log.info(.startup, "mode selected mode=light", .{});
@@ -148,7 +207,36 @@ pub fn main() !void {
             zevm.rpc.dispatch_wiring.install(&handlers, runtime);
             runtime.startBackgroundServices() catch |err| exitStartupError("startup failed phase=background_services mode=light error={s}", .{@errorName(err)});
             defer runtime.stopBackgroundServices();
-            servePublicRpc(allocator, app_config.rpc, runtime, &handlers, "light", allow_dev_methods, false);
+
+            var shadow_diff_inst: ?zevm.rpc.shadow_diff.ShadowDiff = null;
+            var shadow_diff_ptr: ?*zevm.rpc.shadow_diff.ShadowDiff = null;
+            defer zevm.rpc.shadow_diff.installGlobal(null);
+            if (app_config.shadow_diff) |sd_cfg| {
+                shadow_diff_inst = zevm.rpc.shadow_diff.ShadowDiff.init(.{
+                    .rpc_url = sd_cfg.rpc_url,
+                    .fail_fast = sd_cfg.fail_fast,
+                    .dump_path = sd_cfg.dump_path,
+                });
+                shadow_diff_ptr = &shadow_diff_inst.?;
+                zevm.rpc.shadow_diff.installGlobal(shadow_diff_ptr);
+            }
+            var metrics_server: ?zevm.metrics.MetricsServer = null;
+            defer if (metrics_server) |*ms| ms.deinit();
+            if (app_config.metrics) |m_cfg| {
+                metrics_server = zevm.metrics.MetricsServer.init(allocator, m_cfg.host, m_cfg.port, runtime) catch |err|
+                    exitStartupError("startup failed phase=metrics_server mode=light host={s} port={} error={s}", .{
+                        m_cfg.host,
+                        m_cfg.port,
+                        @errorName(err),
+                    });
+                metrics_server.?.start() catch |err|
+                    exitStartupError("startup failed phase=metrics_server mode=light host={s} port={} error={s}", .{
+                        m_cfg.host,
+                        m_cfg.port,
+                        @errorName(err),
+                    });
+            }
+            servePublicRpc(allocator, app_config.rpc, runtime, &handlers, "light", allow_dev_methods, false, shadow_diff_ptr);
         },
     }
     zevm.log.info(.startup, "shutdown complete", .{});
@@ -164,11 +252,13 @@ fn servePublicRpc(
     comptime mode_name: []const u8,
     allow_dev_methods: bool,
     allow_testing_build_block: bool,
+    shadow_diff: ?*zevm.rpc.shadow_diff.ShadowDiff,
 ) void {
     var listener = zevm.rpc.server.RpcServer.init(allocator, rpc_config, handlers, .{
         .allow_dev_methods = allow_dev_methods,
         .allow_testing_build_block = allow_testing_build_block,
         .validate_host = if (zevm.rpc.server.isLoopbackHost(rpc_config.host)) rpc_config.host else null,
+        .shadow_diff = shadow_diff,
     }) catch |err| exitStartupError("startup failed phase=rpc_listener mode=" ++ mode_name ++ " host={s} port={} error={s}", .{
         rpc_config.host,
         rpc_config.port,

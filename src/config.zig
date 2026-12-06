@@ -231,14 +231,30 @@ pub const ModeConfig = union(Mode) {
     light: LightConfig,
 };
 
+pub const MetricsConfig = struct {
+    host: []u8,
+    port: u16,
+};
+
+pub const ShadowDiffConfig = struct {
+    rpc_url: ?[]u8 = null,
+    engine_url: ?[]u8 = null,
+    fail_fast: bool = true,
+    dump_path: ?[]u8 = null,
+};
+
 pub const AppConfig = struct {
     rpc: RpcConfig,
     engine_rpc: ?EngineRpcConfig = null,
+    metrics: ?MetricsConfig = null,
+    shadow_diff: ?ShadowDiffConfig = null,
     mode: ModeConfig,
 
     pub fn deinit(self: *AppConfig, allocator: std.mem.Allocator) void {
         allocator.free(self.rpc.host);
         if (self.engine_rpc) |engine_rpc| freeEngineRpc(allocator, engine_rpc);
+        if (self.metrics) |m| allocator.free(m.host);
+        if (self.shadow_diff) |sd| freeShadowDiff(allocator, sd);
         deinitModeConfig(allocator, self.mode);
     }
 };
@@ -436,6 +452,10 @@ fn resolve(
     if (options.execution_apis and !@import("rpc/server.zig").isLoopbackHost(rpc.host)) return error.InvalidConfig;
     const engine_rpc = try resolveEngineRpc(allocator, options, file_config, resolved_mode, rpc.host);
     errdefer if (engine_rpc) |value| freeEngineRpc(allocator, value);
+    const metrics = try resolveMetrics(allocator, options, rpc.host);
+    errdefer if (metrics) |m| allocator.free(m.host);
+    const shadow_diff = try resolveShadowDiff(allocator, options);
+    errdefer if (shadow_diff) |sd| freeShadowDiff(allocator, sd);
 
     const mode_config: ModeConfig = switch (resolved_mode) {
         .trusted => .{ .trusted = try resolveTrusted(allocator, options, fileTrusted(file_config)) },
@@ -446,8 +466,44 @@ fn resolve(
     return .{
         .rpc = rpc,
         .engine_rpc = engine_rpc,
+        .metrics = metrics,
+        .shadow_diff = shadow_diff,
         .mode = mode_config,
     };
+}
+
+fn resolveMetrics(allocator: std.mem.Allocator, options: cli.Options, fallback_host: []const u8) LoadError!?MetricsConfig {
+    const port = options.metrics_port orelse {
+        if (options.metrics_host != null) return error.InvalidConfig;
+        return null;
+    };
+    const host = options.metrics_host orelse fallback_host;
+    if (std.mem.trim(u8, host, " \t\r\n").len == 0) return error.InvalidConfig;
+    return .{ .host = try allocator.dupe(u8, host), .port = port };
+}
+
+fn resolveShadowDiff(allocator: std.mem.Allocator, options: cli.Options) LoadError!?ShadowDiffConfig {
+    if (options.debug_shadow_rpc == null and options.debug_shadow_engine == null) {
+        if (options.debug_shadow_no_abort or options.debug_shadow_dump != null) return error.InvalidConfig;
+        return null;
+    }
+    const rpc_url = if (options.debug_shadow_rpc) |u| try allocator.dupe(u8, u) else null;
+    errdefer if (rpc_url) |u| allocator.free(u);
+    const engine_url = if (options.debug_shadow_engine) |u| try allocator.dupe(u8, u) else null;
+    errdefer if (engine_url) |u| allocator.free(u);
+    const dump_path = if (options.debug_shadow_dump) |p| try allocator.dupe(u8, p) else null;
+    return .{
+        .rpc_url = rpc_url,
+        .engine_url = engine_url,
+        .fail_fast = !options.debug_shadow_no_abort,
+        .dump_path = dump_path,
+    };
+}
+
+fn freeShadowDiff(allocator: std.mem.Allocator, sd: ShadowDiffConfig) void {
+    if (sd.rpc_url) |u| allocator.free(u);
+    if (sd.engine_url) |u| allocator.free(u);
+    if (sd.dump_path) |p| allocator.free(p);
 }
 
 fn resolveMode(options: cli.Options, file_config: ?FileConfig) LoadError!Mode {

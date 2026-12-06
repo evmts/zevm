@@ -25,6 +25,7 @@ const block_builder = if (enabled) @import("../block_builder.zig") else struct {
 const blob_fee = if (enabled) @import("../blob_fee.zig") else struct {};
 const state_manager = if (enabled) @import("state-manager") else struct {};
 pub const queries = if (enabled) @import("runtime_full_queries.zig") else struct {};
+pub const state_backend = if (enabled) @import("../fullnode/state_backend.zig") else struct {};
 
 pub const AttachOptions = struct {
     cache_mb: u32 = 2048,
@@ -337,7 +338,7 @@ pub fn promoteEngineHead(
         .{ .number = head_number, .hash = head_hash },
         host.node.chain.safe,
         host.node.chain.finalized,
-        true,
+        false,
     );
 
     host.node.head_hash = head_hash;
@@ -345,7 +346,7 @@ pub fn promoteEngineHead(
     rt.state.resetOverlay();
     host.node.attachStateManager(&rt.state, head_hash);
     if (host.node.flat.layers.count() >= host.node.options.max_unpersisted_layers) {
-        try host.node.flushHead(true);
+        try host.node.flushHead(false);
     }
 }
 

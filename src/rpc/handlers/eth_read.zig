@@ -10,6 +10,7 @@ const block_builder = @import("../../block_builder.zig");
 const blob_fee = @import("../../blob_fee.zig");
 const mpt_proof = @import("../../mpt_proof.zig");
 const rpc_parse = @import("../parse.zig");
+const full_fallback = @import("full_chain_fallback.zig");
 
 pub const PRUNED_HISTORY_ERROR_CODE: i32 = 4444;
 pub const MAX_FEE_HISTORY_BLOCK_COUNT: u64 = 1024;
@@ -219,8 +220,10 @@ pub fn handleEthGetProofValue(
     const balance = try read_state.getBalance(address);
     const nonce = try read_state.getNonce(address);
     const code = try read_state.getCode(address);
-    const code_hash = codeHash(code);
-    const storage_hash = try block_builder.computeStorageRoot(allocator, read_state, address);
+    const exists = accountExistsInState(read_state, address, balance, nonce, code);
+    const zero_hash = [_]u8{0} ** 32;
+    const code_hash = if (exists) codeHash(code) else zero_hash;
+    const storage_hash = if (exists) try block_builder.computeStorageRoot(allocator, read_state, address) else zero_hash;
 
     var obj = std.json.ObjectMap.init(allocator);
     errdefer {
@@ -234,8 +237,24 @@ pub fn handleEthGetProofValue(
     try putOwnedJsonValue(&obj, allocator, "codeHash", try hash32Value(allocator, code_hash));
     try putOwnedJsonValue(&obj, allocator, "nonce", try quantityValueHexU64(allocator, nonce));
     try putOwnedJsonValue(&obj, allocator, "storageHash", try hash32Value(allocator, storage_hash));
-    try putOwnedJsonValue(&obj, allocator, "storageProof", try storageProofValue(allocator, read_state, address, storage_keys));
+    try putOwnedJsonValue(&obj, allocator, "storageProof", try storageProofValue(allocator, read_state, address, storage_keys, exists));
     return .{ .object = obj };
+}
+
+fn accountExistsInState(
+    sm: *state_manager.StateManager,
+    address: primitives.Address,
+    balance: u256,
+    nonce: u64,
+    code: []const u8,
+) bool {
+    if (balance != 0 or nonce != 0 or code.len != 0) return true;
+    if (sm.journaled_state.account_cache.get(address) != null) return true;
+    if (sm.journaled_state.contract_cache.cache.contains(address)) return true;
+    if (sm.journaled_state.storage_cache.cache.getPtr(address)) |slots| {
+        if (slots.count() > 0) return true;
+    }
+    return false;
 }
 
 pub fn parseEthGetBalanceParams(params: ?std.json.Value) !jsonrpc.eth.GetBalance.Params {
@@ -472,6 +491,18 @@ const FeeHistoryRange = struct {
     count: usize,
 };
 
+fn feeHistoryLoadBlock(
+    arena: std.mem.Allocator,
+    rt: *runtime.NodeRuntime,
+    block_number: u64,
+) !?primitives.Block.Block {
+    if (try rt.blockchain.getBlockByNumber(block_number)) |b| return b;
+    if (comptime runtime_full.enabled) {
+        return full_fallback.getRawBlockByNumber(arena, rt, block_number);
+    }
+    return null;
+}
+
 fn resolveFeeHistoryRange(rt: *runtime.NodeRuntime, params: FeeHistoryParams) !FeeHistoryRange {
     const requested_count = parseQuantityToU64(params.block_count) catch return error.InvalidParams;
     if (requested_count == 0) return error.InvalidParams;
@@ -481,7 +512,9 @@ fn resolveFeeHistoryRange(rt: *runtime.NodeRuntime, params: FeeHistoryParams) !F
 
     const effective_count = @min(requested_count, MAX_FEE_HISTORY_BLOCK_COUNT);
     const newest = try resolveBlockParam(rt, params.newest_block);
-    if ((try rt.blockchain.getBlockByNumber(newest)) == null) return error.InvalidParams;
+    var scratch = std.heap.ArenaAllocator.init(rt.allocator);
+    defer scratch.deinit();
+    if ((try feeHistoryLoadBlock(scratch.allocator(), rt, newest)) == null) return error.InvalidParams;
     const available = if (newest == std.math.maxInt(u64)) std.math.maxInt(u64) else newest + 1;
     const returned_count = @min(effective_count, available);
 
@@ -492,7 +525,9 @@ fn resolveFeeHistoryRange(rt: *runtime.NodeRuntime, params: FeeHistoryParams) !F
 }
 
 fn feeHistoryBaseFee(rt: *runtime.NodeRuntime, block_number: u64) !u256 {
-    if (try rt.blockchain.getBlockByNumber(block_number)) |block| {
+    var scratch = std.heap.ArenaAllocator.init(rt.allocator);
+    defer scratch.deinit();
+    if (try feeHistoryLoadBlock(scratch.allocator(), rt, block_number)) |block| {
         if (block.header.base_fee_per_gas) |base_fee| return base_fee;
         // A pre-London block has no base fee, so the history reports 0. A
         // London block whose stored header lacks the field (the dev genesis)
@@ -502,6 +537,14 @@ fn feeHistoryBaseFee(rt: *runtime.NodeRuntime, block_number: u64) !u256 {
     }
     // The entry after the newest block is the next block's base fee.
     if (rt.hardforkAt(block_number, rt.pendingBlockTimestamp()).isBefore(.LONDON)) return 0;
+    if (rt.dev_runtime.config.next_block_base_fee_per_gas) |override| return override;
+    if (block_number > 0) {
+        if (try feeHistoryLoadBlock(scratch.allocator(), rt, block_number - 1)) |parent| {
+            if (parent.header.base_fee_per_gas != null) {
+                return block_builder.expectedBaseFeePerGas(&parent.header) catch rt.base_fee;
+            }
+        }
+    }
     return rt.base_fee;
 }
 
@@ -529,8 +572,17 @@ fn feeHistoryBlockRewards(
     std.debug.assert(out.len == percentiles.len);
     @memset(out, 0);
     if (percentiles.len == 0) return;
-    const block = (try rt.blockchain.getBlockByNumber(block_number)) orelse return;
-    const receipts = rt.receipt_index.getByBlockHash(block.hash) orelse return;
+    var scratch = std.heap.ArenaAllocator.init(allocator);
+    defer scratch.deinit();
+    const block = (try feeHistoryLoadBlock(scratch.allocator(), rt, block_number)) orelse return;
+    const receipts: []const primitives.Receipt.Receipt = rt.receipt_index.getByBlockHash(block.hash) orelse blk: {
+        if (comptime runtime_full.enabled) {
+            if (try full_fallback.getRawReceiptsByHash(scratch.allocator(), rt, block.hash)) |disk_rs| {
+                break :blk disk_rs;
+            }
+        }
+        return;
+    };
     if (receipts.len == 0) return;
 
     const base_fee = block.header.base_fee_per_gas orelse 0;
@@ -630,20 +682,24 @@ fn feeHistoryRewardsValue(
 }
 
 fn feeHistoryGasUsedRatio(rt: *runtime.NodeRuntime, block_number: u64) !f64 {
-    const block = (try rt.blockchain.getBlockByNumber(block_number)) orelse return 0.0;
+    var scratch = std.heap.ArenaAllocator.init(rt.allocator);
+    defer scratch.deinit();
+    const block = (try feeHistoryLoadBlock(scratch.allocator(), rt, block_number)) orelse return 0.0;
     if (block.header.gas_limit == 0) return 0.0;
     return @as(f64, @floatFromInt(block.header.gas_used)) /
         @as(f64, @floatFromInt(block.header.gas_limit));
 }
 
 fn feeHistoryBlobBaseFee(rt: *runtime.NodeRuntime, block_number: u64) !u256 {
-    if (try rt.blockchain.getBlockByNumber(block_number)) |block| {
+    var scratch = std.heap.ArenaAllocator.init(rt.allocator);
+    defer scratch.deinit();
+    if (try feeHistoryLoadBlock(scratch.allocator(), rt, block_number)) |block| {
         const excess = block.header.excess_blob_gas orelse return 0;
         return blob_fee.blobBaseFeeAt(rt.hardfork_config, block.header.number, block.header.timestamp, excess);
     }
     if (rt.dev_runtime.config.blob_base_fee) |override| return override;
     if (block_number > 0) {
-        if (try rt.blockchain.getBlockByNumber(block_number - 1)) |parent| {
+        if (try feeHistoryLoadBlock(scratch.allocator(), rt, block_number - 1)) |parent| {
             const next_timestamp = if (block_number == rt.head_block_number +| 1)
                 rt.pendingBlockTimestamp()
             else
@@ -661,7 +717,9 @@ fn feeHistoryBlobBaseFee(rt: *runtime.NodeRuntime, block_number: u64) !u256 {
 }
 
 fn feeHistoryBlobGasUsedRatio(rt: *runtime.NodeRuntime, block_number: u64) !f64 {
-    const block = (try rt.blockchain.getBlockByNumber(block_number)) orelse return 0.0;
+    var scratch = std.heap.ArenaAllocator.init(rt.allocator);
+    defer scratch.deinit();
+    const block = (try feeHistoryLoadBlock(scratch.allocator(), rt, block_number)) orelse return 0.0;
     const blob_gas_used = block.header.blob_gas_used orelse return 0.0;
     const max_blob_gas = blob_fee.resolveBlobParams(
         rt.hardfork_config,
@@ -755,12 +813,23 @@ fn resolveStateReadBlockObject(rt: *runtime.NodeRuntime, object: std.json.Object
 /// request is invalid, and without it the block is unavailable. Returning the
 /// block's number would answer from the canonical block at that height.
 fn resolveBlockHashSelector(rt: *runtime.NodeRuntime, hash: [32]u8, require_canonical: bool) !u64 {
-    const block = (try rt.blockchain.getBlockByHash(hash)) orelse return error.InvalidParams;
-    const canonical = rt.blockchain.getCanonicalHash(block.header.number) orelse return error.InvalidParams;
-    if (!std.mem.eql(u8, &canonical, &hash)) {
-        return if (require_canonical) error.InvalidParams else error.BlockUnavailable;
+    if (try rt.blockchain.getBlockByHash(hash)) |block| {
+        const canonical = rt.blockchain.getCanonicalHash(block.header.number) orelse return error.InvalidParams;
+        if (!std.mem.eql(u8, &canonical, &hash)) {
+            return if (require_canonical) error.InvalidParams else error.BlockUnavailable;
+        }
+        return block.header.number;
     }
-    return block.header.number;
+    if (comptime runtime_full.enabled) {
+        if (try full_fallback.getBlockNumberByHash(rt, hash)) |num| {
+            const canonical = (try full_fallback.getCanonicalHash(rt, num)) orelse return error.InvalidParams;
+            if (!std.mem.eql(u8, &canonical, &hash)) {
+                return if (require_canonical) error.InvalidParams else error.BlockUnavailable;
+            }
+            return num;
+        }
+    }
+    return error.InvalidParams;
 }
 
 /// Keeps `BlockUnavailable` distinct; every other selector failure is a
@@ -958,6 +1027,7 @@ fn storageProofValue(
     sm: *state_manager.StateManager,
     address: primitives.Address,
     keys: []const std.json.Value,
+    account_exists: bool,
 ) !std.json.Value {
     var array = std.json.Array.init(allocator);
     errdefer {
@@ -979,16 +1049,13 @@ fn storageProofValue(
         for (trie_values.items) |value| allocator.free(value);
         trie_values.deinit(allocator);
     }
-    try collectStorageTrieEntries(allocator, sm, address, &trie_keys, &trie_values);
+    if (account_exists) {
+        try collectStorageTrieEntries(allocator, sm, address, &trie_keys, &trie_values);
+    }
 
     for (keys) |key_value| {
         const slot = try parseProofStorageKey(key_value);
-        const value = try sm.getStorage(address, slot);
-        var slot_bytes: [32]u8 = undefined;
-        std.mem.writeInt(u256, &slot_bytes, slot, .big);
-        var proof = try mpt_proof.secureProof(allocator, trie_keys.items, trie_values.items, &slot_bytes);
-        defer proof.deinit(allocator);
-
+        const value: u256 = if (account_exists) try sm.getStorage(address, slot) else 0;
         var entry = std.json.ObjectMap.init(allocator);
         errdefer {
             var cleanup = std.json.Value{ .object = entry };
@@ -996,7 +1063,15 @@ fn storageProofValue(
         }
         try putOwnedJsonValue(&entry, allocator, "key", try quantityValueHexU256(allocator, slot));
         try putOwnedJsonValue(&entry, allocator, "value", try quantityValueHexU256(allocator, value));
-        try putOwnedJsonValue(&entry, allocator, "proof", try proofNodesValue(allocator, proof.nodes));
+        if (!account_exists or trie_keys.items.len == 0) {
+            try putOwnedJsonValue(&entry, allocator, "proof", try proofNodesValue(allocator, &.{}));
+        } else {
+            var slot_bytes: [32]u8 = undefined;
+            std.mem.writeInt(u256, &slot_bytes, slot, .big);
+            var proof = try mpt_proof.secureProof(allocator, trie_keys.items, trie_values.items, &slot_bytes);
+            defer proof.deinit(allocator);
+            try putOwnedJsonValue(&entry, allocator, "proof", try proofNodesValue(allocator, proof.nodes));
+        }
         try array.append(.{ .object = entry });
     }
 

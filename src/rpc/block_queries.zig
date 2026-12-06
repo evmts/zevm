@@ -343,7 +343,7 @@ fn findTransactionByHashInBlocks(
             for (block.body.transactions, 0..) |tx_data, index| {
                 if (!std.mem.eql(u8, &computeTxHash(tx_data.raw), &tx_hash)) continue;
                 if (index > std.math.maxInt(u32)) return null;
-                return try txResponseFromRaw(
+                return try txResponseFromRawWithBaseFee(
                     allocator,
                     tx_data.raw,
                     block.hash,
@@ -351,6 +351,7 @@ fn findTransactionByHashInBlocks(
                     @intCast(index),
                     null,
                     null,
+                    block.header.base_fee_per_gas,
                 );
             }
         }
@@ -369,7 +370,7 @@ pub fn getTransactionByBlockHashAndIndex(
     if (index >= block.body.transactions.len) return null;
     if (index > std.math.maxInt(u32)) return null;
     const tx_index: usize = @intCast(index);
-    return try txResponseFromRaw(
+    return try txResponseFromRawWithBaseFee(
         allocator,
         block.body.transactions[tx_index].raw,
         block.hash,
@@ -377,6 +378,7 @@ pub fn getTransactionByBlockHashAndIndex(
         @intCast(index),
         null,
         null,
+        block.header.base_fee_per_gas,
     );
 }
 
@@ -392,7 +394,7 @@ pub fn getTransactionByBlockHashAndIndexWithReceipts(
     if (index > std.math.maxInt(u32)) return null;
     const tx_index: usize = @intCast(index);
     const receipt = receiptForIndex(ri, block.hash, @intCast(index));
-    return try txResponseFromRaw(
+    return try txResponseFromRawWithBaseFee(
         allocator,
         block.body.transactions[tx_index].raw,
         block.hash,
@@ -400,6 +402,7 @@ pub fn getTransactionByBlockHashAndIndexWithReceipts(
         @intCast(index),
         if (receipt) |r| r.sender else null,
         receipt,
+        block.header.base_fee_per_gas,
     );
 }
 
@@ -414,7 +417,7 @@ pub fn getTransactionByBlockNumberAndIndex(
     if (index >= block.body.transactions.len) return null;
     if (index > std.math.maxInt(u32)) return null;
     const tx_index: usize = @intCast(index);
-    return try txResponseFromRaw(
+    return try txResponseFromRawWithBaseFee(
         allocator,
         block.body.transactions[tx_index].raw,
         block.hash,
@@ -422,6 +425,7 @@ pub fn getTransactionByBlockNumberAndIndex(
         @intCast(index),
         null,
         null,
+        block.header.base_fee_per_gas,
     );
 }
 
@@ -438,7 +442,7 @@ pub fn getTransactionByBlockNumberAndIndexWithReceipts(
     if (index > std.math.maxInt(u32)) return null;
     const tx_index: usize = @intCast(index);
     const receipt = receiptForIndex(ri, block.hash, @intCast(index));
-    return try txResponseFromRaw(
+    return try txResponseFromRawWithBaseFee(
         allocator,
         block.body.transactions[tx_index].raw,
         block.hash,
@@ -446,6 +450,7 @@ pub fn getTransactionByBlockNumberAndIndexWithReceipts(
         @intCast(index),
         if (receipt) |r| r.sender else null,
         receipt,
+        block.header.base_fee_per_gas,
     );
 }
 
@@ -514,7 +519,7 @@ pub fn blockToResponseWithReceipts(
                 receiptForIndex(receipt_index, block.hash, @intCast(i))
             else
                 null;
-            full[i] = try txResponseFromRaw(
+            full[i] = try txResponseFromRawWithBaseFee(
                 allocator,
                 tx_data.raw,
                 block.hash,
@@ -522,6 +527,7 @@ pub fn blockToResponseWithReceipts(
                 @intCast(i),
                 fallback_sender,
                 receipt,
+                block.header.base_fee_per_gas,
             );
         }
         break :blk .{ .full = full };
@@ -601,6 +607,28 @@ pub fn txResponseFromRaw(
     fallback_sender: ?primitives.Address.Address,
     receipt: ?primitives.Receipt.Receipt,
 ) !TxResponse {
+    return txResponseFromRawWithBaseFee(
+        allocator,
+        raw,
+        block_hash,
+        block_number,
+        index,
+        fallback_sender,
+        receipt,
+        null,
+    );
+}
+
+pub fn txResponseFromRawWithBaseFee(
+    allocator: std.mem.Allocator,
+    raw: []const u8,
+    block_hash: [32]u8,
+    block_number: u64,
+    index: u32,
+    fallback_sender: ?primitives.Address.Address,
+    receipt: ?primitives.Receipt.Receipt,
+    base_fee_per_gas: ?u256,
+) !TxResponse {
     var decoded = tx_encoding.decodeEnvelope(allocator, raw) catch blk: {
         if (detectTxTypeField(raw) == 0 and raw.len > 0 and raw[0] >= 0xc0 and fallback_sender != null) {
             if (tx_encoding.decodeLegacyEnvelopeAllowInvalidSignature(raw)) |tx| {
@@ -620,11 +648,23 @@ pub fn txResponseFromRaw(
         index,
         fallback_sender,
         receipt,
+        base_fee_per_gas,
     )) |tx| {
         return tx;
     } else |_| {
         return fallbackTxResponse(raw, block_hash, block_number, index);
     }
+}
+
+fn effectiveGasPrice(
+    receipt: ?primitives.Receipt.Receipt,
+    base_fee_per_gas: ?u256,
+    max_fee_per_gas: u256,
+    max_priority_fee_per_gas: u256,
+) u256 {
+    if (receipt) |r| return r.effective_gas_price;
+    if (base_fee_per_gas) |bf| return @min(max_fee_per_gas, bf +| max_priority_fee_per_gas);
+    return max_fee_per_gas;
 }
 
 fn fallbackTxResponse(
@@ -669,6 +709,7 @@ fn txResponseFromDecoded(
     index: u32,
     fallback_sender: ?primitives.Address.Address,
     receipt: ?primitives.Receipt.Receipt,
+    base_fee_per_gas: ?u256,
 ) !TxResponse {
     return switch (decoded) {
         .legacy => |tx| txResponseFromLegacy(allocator, raw, tx, block_hash, block_number, index, fallback_sender),
@@ -710,7 +751,7 @@ fn txResponseFromDecoded(
             .input = tx.data,
             .type_field = 2,
             .chain_id = tx.chain_id,
-            .gas_price = if (receipt) |r| r.effective_gas_price else tx.max_fee_per_gas,
+            .gas_price = effectiveGasPrice(receipt, base_fee_per_gas, tx.max_fee_per_gas, tx.max_priority_fee_per_gas),
             .max_fee_per_gas = tx.max_fee_per_gas,
             .max_priority_fee_per_gas = tx.max_priority_fee_per_gas,
             .max_fee_per_blob_gas = null,
@@ -735,7 +776,7 @@ fn txResponseFromDecoded(
             .input = tx.data,
             .type_field = 3,
             .chain_id = tx.chain_id,
-            .gas_price = if (receipt) |r| r.effective_gas_price else tx.max_fee_per_gas,
+            .gas_price = effectiveGasPrice(receipt, base_fee_per_gas, tx.max_fee_per_gas, tx.max_priority_fee_per_gas),
             .max_fee_per_gas = tx.max_fee_per_gas,
             .max_priority_fee_per_gas = tx.max_priority_fee_per_gas,
             .max_fee_per_blob_gas = tx.max_fee_per_blob_gas,
@@ -760,7 +801,7 @@ fn txResponseFromDecoded(
             .input = tx.data,
             .type_field = 4,
             .chain_id = tx.chain_id,
-            .gas_price = if (receipt) |r| r.effective_gas_price else tx.max_fee_per_gas,
+            .gas_price = effectiveGasPrice(receipt, base_fee_per_gas, tx.max_fee_per_gas, tx.max_priority_fee_per_gas),
             .max_fee_per_gas = tx.max_fee_per_gas,
             .max_priority_fee_per_gas = tx.max_priority_fee_per_gas,
             .max_fee_per_blob_gas = null,

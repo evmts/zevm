@@ -9,8 +9,11 @@ pub const trusted_fork_handlers = @import("trusted_fork_handlers.zig");
 pub const simulation = @import("handlers/simulation.zig");
 pub const txpool = @import("handlers/txpool.zig");
 pub const dev_erc20_handlers = @import("handlers/dev_erc20.zig");
+pub const shadow_diff = @import("shadow_diff.zig");
 
 test {
+    _ = @import("shadow_diff.zig");
+    _ = @import("shadow_diff_compare.zig");
     _ = @import("block_queries_test.zig");
     _ = @import("dev_runtime.zig");
     _ = @import("dispatcher_test.zig");

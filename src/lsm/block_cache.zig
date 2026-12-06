@@ -60,20 +60,33 @@ const Shard = struct {
     map: std.AutoArrayHashMapUnmanaged(Key, *Block) = .empty,
     columns: [kv.Column.count]ColumnLru = @splat(.{}),
 
-    fn evictTo(self: *Shard, column: *ColumnLru, limit: u64) void {
+    fn evictTo(self: *Shard, column: *ColumnLru, limit: u64, evictions: *std.atomic.Value(u64)) void {
         while (column.used > limit) {
             const victim: *Block = @fieldParentPtr("node", column.list.pop() orelse break);
             const removed = self.map.swapRemove(victim.key);
             std.debug.assert(removed);
             column.used -= victim.charge();
+            _ = evictions.fetchAdd(1, .monotonic);
             victim.release();
         }
     }
 };
 
+pub const CacheStats = struct {
+    hits: u64 = 0,
+    misses: u64 = 0,
+    evictions: u64 = 0,
+    used_bytes: u64 = 0,
+    budget_bytes: u64 = 0,
+    entries: usize = 0,
+};
+
 pub const BlockCache = struct {
     allocator: std.mem.Allocator,
     shards: [shard_count]Shard = @splat(.{}),
+    hits: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+    misses: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+    evictions: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
 
     pub fn init(allocator: std.mem.Allocator, column_budget: u64) BlockCache {
         var self = BlockCache{ .allocator = allocator };
@@ -83,10 +96,33 @@ pub const BlockCache = struct {
 
     pub fn deinit(self: *BlockCache) void {
         for (&self.shards) |*shard| {
-            for (&shard.columns) |*column| shard.evictTo(column, 0);
+            for (&shard.columns) |*column| shard.evictTo(column, 0, &self.evictions);
             std.debug.assert(shard.map.count() == 0);
             shard.map.deinit(self.allocator);
         }
+    }
+
+    pub fn stats(self: *BlockCache) CacheStats {
+        var used: u64 = 0;
+        var budget: u64 = 0;
+        var entries: usize = 0;
+        for (&self.shards) |*shard| {
+            shard.mutex.lock();
+            defer shard.mutex.unlock();
+            entries += shard.map.count();
+            for (shard.columns) |col| {
+                used += col.used;
+                budget += col.budget;
+            }
+        }
+        return .{
+            .hits = self.hits.load(.monotonic),
+            .misses = self.misses.load(.monotonic),
+            .evictions = self.evictions.load(.monotonic),
+            .used_bytes = used,
+            .budget_bytes = budget,
+            .entries = entries,
+        };
     }
 
     fn lockShard(self: *BlockCache, key: Key) *Shard {
@@ -101,7 +137,11 @@ pub const BlockCache = struct {
     pub fn get(self: *BlockCache, key: Key) ?*Block {
         const shard = self.lockShard(key);
         defer shard.mutex.unlock();
-        const hit = shard.map.get(key) orelse return null;
+        const hit = shard.map.get(key) orelse {
+            _ = self.misses.fetchAdd(1, .monotonic);
+            return null;
+        };
+        _ = self.hits.fetchAdd(1, .monotonic);
         shard.columns[key.column].list.remove(&hit.node);
         shard.columns[key.column].list.prepend(&hit.node);
         hit.refs.retain();
@@ -115,7 +155,7 @@ pub const BlockCache = struct {
         const column = &shard.columns[key.column];
         const charge = fresh.charge();
         if (charge > column.budget or shard.map.contains(key)) return;
-        shard.evictTo(column, column.budget - charge);
+        shard.evictTo(column, column.budget - charge, &self.evictions);
         shard.map.put(self.allocator, key, fresh) catch return;
         fresh.refs.retain();
         fresh.key = key;
@@ -129,7 +169,7 @@ pub const BlockCache = struct {
             shard.mutex.lock();
             defer shard.mutex.unlock();
             shard.columns[column].budget = bytes / shard_count;
-            shard.evictTo(&shard.columns[column], bytes / shard_count);
+            shard.evictTo(&shard.columns[column], bytes / shard_count, &self.evictions);
         }
     }
 };

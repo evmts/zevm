@@ -286,11 +286,12 @@ pub fn proveAccountAndStorage(
     }
 
     const acct = maybe_acct orelse flat_codec.AccountRecord{};
+    const zero_hash = [_]u8{0} ** 32;
     return .{
         .balance = acct.balance,
         .nonce = acct.nonce,
-        .code_hash = if (maybe_acct != null) acct.code_hash else flat_codec.empty_code_hash,
-        .storage_hash = if (maybe_acct != null) acct.storage_root else flat_codec.empty_trie_root,
+        .code_hash = if (maybe_acct != null) acct.code_hash else zero_hash,
+        .storage_hash = if (maybe_acct != null) acct.storage_root else zero_hash,
         .account_proof = acct_proof.nodes,
         .storage_proofs = slot_proofs,
     };

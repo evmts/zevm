@@ -78,6 +78,92 @@ pub fn getBlockTxCountByHash(
     return @intCast(block.body.transactions.len);
 }
 
+pub fn getBlockNumberByHash(rt: *runtime.NodeRuntime, hash: [32]u8) !?u64 {
+    if (comptime !runtime_full.enabled) return null;
+    const host = rt.full orelse return null;
+    return host.node.chain.getBlockNumberByHash(hash);
+}
+
+pub fn getCanonicalHash(rt: *runtime.NodeRuntime, number: u64) !?[32]u8 {
+    if (comptime !runtime_full.enabled) return null;
+    const host = rt.full orelse return null;
+    return host.node.chain.getCanonicalHash(number);
+}
+
+pub fn getTxLocationByHash(
+    rt: *runtime.NodeRuntime,
+    tx_hash: [32]u8,
+) !?struct { block_number: u64, block_hash: [32]u8, tx_index: u32 } {
+    if (comptime !runtime_full.enabled) return null;
+    const host = rt.full orelse return null;
+    const loc = (try host.node.chain.getTxLocation(tx_hash)) orelse return null;
+    const bh = (try host.node.chain.getCanonicalHash(loc.block_number)) orelse return null;
+    return .{ .block_number = loc.block_number, .block_hash = bh, .tx_index = loc.tx_index };
+}
+
+pub fn getRawReceiptsByHash(
+    arena: std.mem.Allocator,
+    rt: *runtime.NodeRuntime,
+    hash: [32]u8,
+) !?[]primitives.Receipt.Receipt {
+    if (comptime !runtime_full.enabled) return null;
+    const host = rt.full orelse return null;
+    return runtime_full.queries.loadReceiptsByHash(arena, &host.node.chain, hash);
+}
+
+pub fn getRawTxByHash(
+    arena: std.mem.Allocator,
+    rt: *runtime.NodeRuntime,
+    tx_hash: [32]u8,
+) !?[]const u8 {
+    if (comptime !runtime_full.enabled) return null;
+    const host = rt.full orelse return null;
+    const loc = (try host.node.chain.getTxLocation(tx_hash)) orelse return null;
+    const block = (try getRawBlockByNumber(arena, rt, loc.block_number)) orelse return null;
+    if (loc.tx_index >= block.body.transactions.len) return null;
+    return block.body.transactions[loc.tx_index].raw;
+}
+
+pub fn getTxByBlockHashAndIndex(
+    arena: std.mem.Allocator,
+    rt: *runtime.NodeRuntime,
+    hash: [32]u8,
+    index: u64,
+) !?block_queries.TxResponse {
+    if (comptime !runtime_full.enabled) return null;
+    const host = rt.full orelse return null;
+    const block = (try getRawBlockByHash(arena, rt, hash)) orelse return null;
+    if (index >= block.body.transactions.len or index > std.math.maxInt(u32)) return null;
+    const idx: u32 = @intCast(index);
+    const receipts = try runtime_full.queries.loadReceiptsByHash(arena, &host.node.chain, block.hash);
+    const maybe_receipt: ?primitives.Receipt.Receipt = if (receipts) |rs|
+        (if (idx < rs.len) rs[idx] else null)
+    else
+        null;
+    return try block_queries.txResponseFromRawWithBaseFee(
+        arena,
+        block.body.transactions[idx].raw,
+        block.hash,
+        block.header.number,
+        idx,
+        if (maybe_receipt) |r| r.sender else null,
+        maybe_receipt,
+        block.header.base_fee_per_gas,
+    );
+}
+
+pub fn getTxByBlockNumberAndIndex(
+    arena: std.mem.Allocator,
+    rt: *runtime.NodeRuntime,
+    tag: []const u8,
+    index: u64,
+) !?block_queries.TxResponse {
+    if (comptime !runtime_full.enabled) return null;
+    const number = resolveNumber(rt, tag) orelse return null;
+    const hash = (try getCanonicalHash(rt, number)) orelse return null;
+    return getTxByBlockHashAndIndex(arena, rt, hash, index);
+}
+
 pub fn getTxByHash(
     arena: std.mem.Allocator,
     rt: *runtime.NodeRuntime,
@@ -93,7 +179,7 @@ pub fn getTxByHash(
         (if (loc.tx_index < rs.len) rs[loc.tx_index] else null)
     else
         null;
-    return try block_queries.txResponseFromRaw(
+    return try block_queries.txResponseFromRawWithBaseFee(
         arena,
         block.body.transactions[loc.tx_index].raw,
         block.hash,
@@ -101,6 +187,7 @@ pub fn getTxByHash(
         loc.tx_index,
         if (maybe_receipt) |r| r.sender else null,
         maybe_receipt,
+        block.header.base_fee_per_gas,
     );
 }
 

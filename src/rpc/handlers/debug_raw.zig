@@ -4,6 +4,8 @@ const runtime = @import("../../node/runtime.zig");
 const block_builder = @import("../../block_builder.zig");
 const rpc_parse = @import("../parse.zig");
 const block_query_handlers = @import("block_query_handlers.zig");
+const runtime_full = @import("../../node/runtime_full.zig");
+const full_fallback = @import("full_chain_fallback.zig");
 
 pub fn handleGetRawBlock(
     allocator: std.mem.Allocator,
@@ -11,7 +13,14 @@ pub fn handleGetRawBlock(
     params: ?std.json.Value,
 ) !std.json.Value {
     const block_number = try resolveSingleBlockNumber(rt, params);
-    const block = (try rt.blockchain.getBlockByNumber(block_number)) orelse return .null;
+    var scratch = std.heap.ArenaAllocator.init(allocator);
+    defer scratch.deinit();
+    const block = (try rt.blockchain.getBlockByNumber(block_number)) orelse blk: {
+        if (comptime runtime_full.enabled) {
+            break :blk try full_fallback.getRawBlockByNumber(scratch.allocator(), rt, block_number);
+        }
+        break :blk null;
+    } orelse return .null;
     const encoded = try encodeBlock(allocator, block, requestsHash(rt, block));
     defer allocator.free(encoded);
     return hexBytes(allocator, encoded);
@@ -23,7 +32,14 @@ pub fn handleGetRawHeader(
     params: ?std.json.Value,
 ) !std.json.Value {
     const block_number = try resolveSingleBlockNumber(rt, params);
-    const block = (try rt.blockchain.getBlockByNumber(block_number)) orelse return .null;
+    var scratch = std.heap.ArenaAllocator.init(allocator);
+    defer scratch.deinit();
+    const block = (try rt.blockchain.getBlockByNumber(block_number)) orelse blk: {
+        if (comptime runtime_full.enabled) {
+            break :blk try full_fallback.getRawBlockByNumber(scratch.allocator(), rt, block_number);
+        }
+        break :blk null;
+    } orelse return .null;
     const encoded = try encodeHeader(allocator, &block.header, requestsHash(rt, block));
     defer allocator.free(encoded);
     return hexBytes(allocator, encoded);
@@ -39,8 +55,22 @@ pub fn handleGetRawReceipts(
     params: ?std.json.Value,
 ) !std.json.Value {
     const block_number = try resolveSingleBlockNumber(rt, params);
-    const block = (try rt.blockchain.getBlockByNumber(block_number)) orelse return .null;
-    const receipts = rt.receipt_index.getByBlockHash(block.hash) orelse &.{};
+    var scratch = std.heap.ArenaAllocator.init(allocator);
+    defer scratch.deinit();
+    const block = (try rt.blockchain.getBlockByNumber(block_number)) orelse blk: {
+        if (comptime runtime_full.enabled) {
+            break :blk try full_fallback.getRawBlockByNumber(scratch.allocator(), rt, block_number);
+        }
+        break :blk null;
+    } orelse return .null;
+    const receipts: []const primitives.Receipt.Receipt = rt.receipt_index.getByBlockHash(block.hash) orelse blk: {
+        if (comptime runtime_full.enabled) {
+            if (try full_fallback.getRawReceiptsByHash(scratch.allocator(), rt, block.hash)) |disk_rs| {
+                break :blk disk_rs;
+            }
+        }
+        break :blk &.{};
+    };
 
     var array = std.json.Array.init(allocator);
     errdefer {
@@ -73,6 +103,13 @@ pub fn handleGetRawTransaction(
                 const tx = block.body.transactions[locator.tx_index];
                 if (std.mem.eql(u8, &transactionHash(tx.raw), &tx_hash)) return hexBytes(allocator, tx.raw);
             }
+        }
+    }
+    if (comptime runtime_full.enabled) {
+        var scratch = std.heap.ArenaAllocator.init(allocator);
+        defer scratch.deinit();
+        if (try full_fallback.getRawTxByHash(scratch.allocator(), rt, tx_hash)) |raw| {
+            return hexBytes(allocator, raw);
         }
     }
 

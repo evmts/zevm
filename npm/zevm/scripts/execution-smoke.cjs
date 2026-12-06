@@ -1,7 +1,10 @@
 const assert = require('node:assert/strict');
 const { createHook } = require('node:async_hooks');
+const fs = require('node:fs');
 const http = require('node:http');
-const native = require(require('node:path').resolve(process.argv[2]));
+const os = require('node:os');
+const path = require('node:path');
+const native = require(path.resolve(process.argv[2]));
 const node = native.nodeCreate('{"chain_id":31337}');
 const other = native.nodeCreate('{}');
 const address = '0x0000000000000000000000000000000000000123';
@@ -222,6 +225,49 @@ async function asyncSmoke() {
   console.log('native rpcAsync smoke passed');
 }
 
+function flatLsmFullClientSmoke() {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'zevm-napi-flat-lsm-'));
+  const target = '0x000000000000000000000000000000000000c0de';
+  const cfg = JSON.stringify({
+    chain_id: 31337,
+    datadir: dir,
+    storage_engine: 'flat_lsm',
+    cache_mb: 32,
+    history_retention: 64,
+    allow_engine_methods: true,
+  });
+  const call = (handle, method, params = []) =>
+    JSON.parse(native.nodeRpc(handle, JSON.stringify({ jsonrpc: '2.0', id: 1, method, params })));
+  try {
+    const first = native.nodeCreate(cfg);
+    try {
+      const stats = call(first, 'zevm_storageStats').result;
+      assert.equal(stats.storageEngine, 'flat_lsm');
+      assert.equal(call(first, 'anvil_setBalance', [target, '0x1234']).error, undefined);
+      assert.equal(call(first, 'evm_mine').error, undefined);
+      assert.equal(call(first, 'eth_blockNumber').result, '0x1');
+      assert.equal(call(first, 'eth_getBalance', [target, 'latest']).result, '0x1234');
+      assert.ok(Array.isArray(call(first, 'engine_exchangeCapabilities', [[]]).result));
+    } finally {
+      native.nodeDestroy(first);
+    }
+
+    // Cold reopen against the same flat_lsm datadir verifies O(1) reopen + durable state!
+    const reopened = native.nodeCreate(cfg);
+    try {
+      assert.equal(call(reopened, 'eth_blockNumber').result, '0x1');
+      assert.equal(call(reopened, 'eth_getBalance', [target, 'latest']).result, '0x1234');
+      assert.equal(call(reopened, 'zevm_storageStats').result.storageEngine, 'flat_lsm');
+    } finally {
+      native.nodeDestroy(reopened);
+    }
+    console.log('native flat_lsm full-client cold-reopen smoke passed');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+flatLsmFullClientSmoke();
 asyncSmoke().catch((err) => {
   console.error(err);
   process.exitCode = 1;

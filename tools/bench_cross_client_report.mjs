@@ -8,16 +8,20 @@
 //   node tools/bench_cross_client_report.mjs <results.json> [more.json ...] [--out report.md]
 
 import fs from "node:fs";
+import path from "node:path";
+import { analyzeCrossClientResult, writeCrossClientDebugArtifacts } from "../bench/lib/client_debug.mjs";
 
 const argv = process.argv.slice(2);
 const inputs = [];
 let outPath = null;
+let emitArtifactsDir = null;
 for (let i = 0; i < argv.length; i += 1) {
   if (argv[i] === "--out") outPath = argv[++i];
+  else if (argv[i] === "--emit-artifacts") emitArtifactsDir = argv[++i];
   else inputs.push(argv[i]);
 }
 if (inputs.length === 0) {
-  console.error("usage: node tools/bench_cross_client_report.mjs <results.json> [more.json ...] [--out report.md]");
+  console.error("usage: node tools/bench_cross_client_report.mjs <results.json> [more.json ...] [--out report.md] [--emit-artifacts <dir>]");
   process.exit(2);
 }
 
@@ -176,6 +180,28 @@ for (const input of inputs) {
   out.push(...restartTable(result));
   out.push(...rpcTable(result));
   out.push(...telemetryTable(result));
+
+  const debugReport = analyzeCrossClientResult(result);
+  if (debugReport.workloads.length > 0) {
+    out.push("#### Why Each Client Performs Where It Does (Stage & Bottleneck Attribution)", "");
+    for (const w of debugReport.workloads) {
+      out.push(`- **\`${w.name}\`**: ${w.whyExplanation}`);
+    }
+    out.push("");
+  }
+  if (debugReport.issues.length > 0) {
+    out.push(`#### Flagged Benchmark Issues & Optimization Targets (${debugReport.issues.length})`, "");
+    out.push("| ID | Severity | Category | Workload | Client | Observed | Diagnosis |");
+    out.push("|---|---|---|---|---|---|---|");
+    for (const iss of debugReport.issues) {
+      out.push(`| \`${iss.id}\` | **${iss.severity.toUpperCase()}** | \`${iss.category}\` | \`${iss.workload}\` | \`${iss.client}\` | ${iss.metric} | ${iss.why} |`);
+    }
+    out.push("");
+  }
+  if (emitArtifactsDir) {
+    const subDir = inputs.length === 1 ? emitArtifactsDir : path.join(emitArtifactsDir, path.basename(input, ".json"));
+    writeCrossClientDebugArtifacts(subDir, debugReport);
+  }
 }
 
 const text = out.join("\n");

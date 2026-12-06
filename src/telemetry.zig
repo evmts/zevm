@@ -572,6 +572,69 @@ pub fn exportChromeTraceJson(allocator: std.mem.Allocator) ![]u8 {
     return out.toOwnedSlice(allocator);
 }
 
+pub const MetricsSnapshot = struct {
+    enabled: bool = false,
+    total_blocks_recorded: u64 = 0,
+    summary: BlockStageProfile = .{},
+    last_block: ?BlockStageProfile = null,
+    rpc_methods: [MAX_RPC_METHODS]RpcMethodStats = undefined,
+    rpc_method_count: usize = 0,
+    traces: [MAX_TRACE_EVENTS]TraceEvent = undefined,
+    trace_count: usize = 0,
+    start_ns_ref: i128 = 0,
+};
+
+/// Copies a lock-free snapshot of telemetry aggregates, RPC histograms, and
+/// recent trace spans for Prometheus `/metrics` and OpenTelemetry OTLP export.
+pub fn copyMetricsSnapshot(out: *MetricsSnapshot) void {
+    global_registry.mutex.lock();
+    defer global_registry.mutex.unlock();
+
+    out.* = .{
+        .enabled = isEnabled(),
+        .total_blocks_recorded = global_registry.total_blocks_recorded,
+        .rpc_method_count = global_registry.rpc_method_count,
+        .start_ns_ref = start_ns_ref,
+    };
+
+    const bcount = global_registry.block_count;
+    const boldest = if (bcount == MAX_RECENT_BLOCKS) global_registry.block_head else 0;
+    for (0..bcount) |i| {
+        const b = global_registry.blocks[(boldest + i) % MAX_RECENT_BLOCKS];
+        out.summary.tx_count +|= b.tx_count;
+        out.summary.gas_used +|= b.gas_used;
+        out.summary.header_check_ns +|= b.header_check_ns;
+        out.summary.state_replay_ns +|= b.state_replay_ns;
+        out.summary.tx_decode_ns +|= b.tx_decode_ns;
+        out.summary.sig_recovery_ns +|= b.sig_recovery_ns;
+        out.summary.system_calls_pre_ns +|= b.system_calls_pre_ns;
+        out.summary.tx_validate_ns +|= b.tx_validate_ns;
+        out.summary.evm_exec_ns +|= b.evm_exec_ns;
+        out.summary.host_state_ns +|= b.host_state_ns;
+        out.summary.withdrawals_ns +|= b.withdrawals_ns;
+        out.summary.system_calls_post_ns +|= b.system_calls_post_ns;
+        out.summary.prune_empty_ns +|= b.prune_empty_ns;
+        out.summary.txs_root_ns +|= b.txs_root_ns;
+        out.summary.receipts_root_ns +|= b.receipts_root_ns;
+        out.summary.storage_roots_ns +|= b.storage_roots_ns;
+        out.summary.state_root_ns +|= b.state_root_ns;
+        out.summary.persist_ns +|= b.persist_ns;
+        out.summary.total_ns +|= b.total_ns;
+        if (i + 1 == bcount) out.last_block = b;
+    }
+
+    for (0..global_registry.rpc_method_count) |i| {
+        out.rpc_methods[i] = global_registry.rpc_methods[i];
+    }
+
+    const tcount = global_registry.trace_count;
+    const toldest = if (tcount == MAX_TRACE_EVENTS) global_registry.trace_head else 0;
+    out.trace_count = tcount;
+    for (0..tcount) |i| {
+        out.traces[i] = global_registry.traces[(toldest + i) % MAX_TRACE_EVENTS];
+    }
+}
+
 /// Flush Chrome Trace JSON to `ZEVM_TRACE_FILE` if configured.
 pub fn flushTraceFileIfConfigured(allocator: std.mem.Allocator) void {
     if (builtin.os.tag == .wasi) return;

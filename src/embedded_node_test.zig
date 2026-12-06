@@ -474,3 +474,27 @@ test "PQ precompiles answer the same through eth_call and eth_simulateV1, with c
         try std.testing.expectEqualStrings(ntt_output, call.get("returnData").?.string);
     }
 }
+
+test "embedded_node create, eth_chainId RPC, invalid args, and destroy" {
+    try std.testing.expectEqual(@as(?*node_runtime.NodeRuntime, null), embedded_node.zevm_node_create("{\"chain_id\":0}"));
+    const node = embedded_node.zevm_node_create("{\"chain_id\":11155111}") orelse return error.TestUnexpectedResult;
+    defer embedded_node.zevm_node_destroy(node);
+
+    var response_ptr: ?[*]u8 = null;
+    var response_len: usize = 0;
+    const req = "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"eth_chainId\",\"params\":[]}";
+    try std.testing.expectEqual(
+        @as(c_int, invalid),
+        embedded_node.zevm_node_rpc(null, req.ptr, req.len, &response_ptr, &response_len),
+    );
+    try std.testing.expectEqual(
+        @as(c_int, ok),
+        embedded_node.zevm_node_rpc(node, req.ptr, req.len, &response_ptr, &response_len),
+    );
+    defer embedded_node.zevm_node_free_response(response_ptr, response_len);
+    const body = (response_ptr orelse return error.TestUnexpectedResult)[0..response_len];
+    const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, body, .{});
+    defer parsed.deinit();
+    try std.testing.expectEqual(@as(i64, 7), parsed.value.object.get("id").?.integer);
+    try std.testing.expectEqualStrings("0xaa36a7", parsed.value.object.get("result").?.string);
+}

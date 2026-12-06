@@ -15,6 +15,8 @@ const hardfork_schedule = @import("../../hardfork_schedule.zig");
 const light_heads = @import("../../light_query_head.zig");
 const rpc_parse = @import("../parse.zig");
 const trace_call = @import("trace_call.zig");
+const runtime_full = @import("../../node/runtime_full.zig");
+const full_fallback = @import("full_chain_fallback.zig");
 
 pub const MODE_UNSUPPORTED_ERROR_CODE: i32 = -32010;
 pub const MODE_UNSUPPORTED_MESSAGE = "mode-unsupported";
@@ -968,8 +970,17 @@ pub fn handleEthSimulateV1(
 
     var recent_block_hashes: [256][32]u8 = undefined;
     const parent_ctx = try blockContext(rt, selected_block_number, &recent_block_hashes);
-    var parent_hash = rt.blockchain.getCanonicalHash(selected_block_number) orelse [_]u8{0} ** 32;
+    var sim_disk_arena = std.heap.ArenaAllocator.init(allocator);
+    defer sim_disk_arena.deinit();
+    const disk_parent = if ((try rt.blockchain.getBlockByNumber(selected_block_number)) == null and comptime runtime_full.enabled)
+        try full_fallback.getRawBlockByNumber(sim_disk_arena.allocator(), rt, selected_block_number)
+    else
+        null;
+    var parent_hash = rt.blockchain.getCanonicalHash(selected_block_number) orelse
+        (if (disk_parent) |b| b.hash else [_]u8{0} ** 32);
     var parent_header = if (try rt.blockchain.getBlockByNumber(selected_block_number)) |block|
+        block.header
+    else if (disk_parent) |block|
         block.header
     else
         primitives.BlockHeader.BlockHeader{
@@ -1967,7 +1978,7 @@ fn processSimulatedTransaction(
             return error.SimulationRpcError;
         },
         error.GasPriceBelowBaseFee => {
-            setSimulationRpcErrorStatic(-32602, "err: max fee per gas less than block base fee");
+            setSimulationRpcErrorStatic(-38012, "err: max fee per gas less than block base fee");
             return error.SimulationRpcError;
         },
         error.TipExceedsFeeCap, error.NonceMismatch => {
@@ -2654,7 +2665,16 @@ fn blockContext(
     block_number: u64,
     recent_block_hashes: *[256][32]u8,
 ) !guillotine_mini.BlockContext {
-    const block = (try rt.blockchain.getBlockByNumber(block_number)) orelse {
+    var disk_arena = std.heap.ArenaAllocator.init(rt.allocator);
+    defer disk_arena.deinit();
+    const block = (try rt.blockchain.getBlockByNumber(block_number)) orelse blk: {
+        if (comptime runtime_full.enabled) {
+            if (try full_fallback.getRawBlockByNumber(disk_arena.allocator(), rt, block_number)) |disk_blk| {
+                break :blk disk_blk;
+            }
+        }
+        break :blk null;
+    } orelse {
         if (block_number != rt.head_block_number) return error.InvalidParams;
         const ctx = guillotine_mini.BlockContext{
             .chain_id = rt.chain_id,

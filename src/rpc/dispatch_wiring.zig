@@ -14,6 +14,7 @@ const dispatcher_mod = @import("dispatcher.zig");
 const log_index_mod = @import("../log_index.zig");
 
 const block_query_handlers = @import("handlers/block_query_handlers.zig");
+const full_fallback = @import("handlers/full_chain_fallback.zig");
 const debug_raw_handlers = @import("handlers/debug_raw.zig");
 const debug_trace = @import("handlers/debug_trace.zig");
 const eth_read = @import("handlers/eth_read.zig");
@@ -36,6 +37,8 @@ const tx_submission = @import("handlers/tx_submission.zig");
 const txpool_handlers = @import("handlers/txpool.zig");
 const dev_erc20_handlers = @import("handlers/dev_erc20.zig");
 const execution_fixture_rpc = @import("../execution_fixture_rpc.zig");
+const shadow_diff = @import("shadow_diff.zig");
+const metrics = if (runtime_mod.NodeRuntime.light_only_build) struct {} else @import("../metrics.zig");
 
 pub const FixtureCache = execution_fixture_rpc.Cache;
 
@@ -306,6 +309,10 @@ pub const read_only_methods = std.StaticStringMap(void).initComptime(.{
     .{ "txpool_inspect", {} },
     .{ "zevm_telemetry", {} },
     .{ "zevm_chromeTrace", {} },
+    .{ "zevm_otelTrace", {} },
+    .{ "zevm_storageStats", {} },
+    .{ "zevm_syncStatus", {} },
+    .{ "zevm_shadowDiffStatus", {} },
     .{ "zevm_lightSyncStatus", {} },
     .{ "zevm_getAccount", {} },
     .{ "zevm_metadata", {} },
@@ -365,8 +372,17 @@ fn addExecutionApiTimestamps(allocator: std.mem.Allocator, rt: *runtime_mod.Node
                 if ((obj.contains("nonce") and obj.contains("transactionIndex")) or (obj.contains("logIndex") and obj.contains("topics"))) {
                     const timestamp = if (hash == .null) null else parent_time orelse blk: {
                         const block_hash = try rpc_parse.parseHash32Value(hash);
-                        const block = (try rt.blockchain.getBlockByHash(block_hash)) orelse break :blk null;
-                        break :blk block.header.timestamp;
+                        if (try rt.blockchain.getBlockByHash(block_hash)) |block| {
+                            break :blk block.header.timestamp;
+                        }
+                        if (comptime runtime_mod.NodeRuntime.full_node_enabled) {
+                            var scratch = std.heap.ArenaAllocator.init(allocator);
+                            defer scratch.deinit();
+                            if (try full_fallback.getRawBlockByHash(scratch.allocator(), rt, block_hash)) |block| {
+                                break :blk block.header.timestamp;
+                            }
+                        }
+                        break :blk null;
                     };
                     if (!obj.contains("blockTimestamp")) try putOwnedJson(obj, allocator, "blockTimestamp", if (timestamp) |t| try hexQuantity(allocator, t) else .null);
                     return;
@@ -460,6 +476,33 @@ fn dispatchLocked(allocator: std.mem.Allocator, rt: *runtime_mod.NodeRuntime, me
     if (std.mem.eql(u8, method_name, "zevm_chromeTrace")) {
         try validateNoParams(params);
         const raw = try telemetry.exportChromeTraceJson(allocator);
+        defer allocator.free(raw);
+        return try parseOwnedJsonValue(allocator, raw);
+    }
+    if (std.mem.eql(u8, method_name, "zevm_shadowDiffStatus")) {
+        try validateNoParams(params);
+        const raw = try shadow_diff.exportStatusJson(allocator);
+        defer allocator.free(raw);
+        return try parseOwnedJsonValue(allocator, raw);
+    }
+    if (std.mem.eql(u8, method_name, "zevm_storageStats")) {
+        try validateNoParams(params);
+        if (comptime runtime_mod.NodeRuntime.light_only_build) return error.ModeUnsupported;
+        const raw = try metrics.exportStorageStatsJsonLocked(allocator, rt);
+        defer allocator.free(raw);
+        return try parseOwnedJsonValue(allocator, raw);
+    }
+    if (std.mem.eql(u8, method_name, "zevm_syncStatus")) {
+        try validateNoParams(params);
+        if (comptime runtime_mod.NodeRuntime.light_only_build) return error.ModeUnsupported;
+        const raw = try metrics.exportSyncStatusJsonLocked(allocator, rt);
+        defer allocator.free(raw);
+        return try parseOwnedJsonValue(allocator, raw);
+    }
+    if (std.mem.eql(u8, method_name, "zevm_otelTrace")) {
+        try validateNoParams(params);
+        if (comptime runtime_mod.NodeRuntime.light_only_build) return error.ModeUnsupported;
+        const raw = try metrics.exportOtlpJsonLocked(allocator, rt);
         defer allocator.free(raw);
         return try parseOwnedJsonValue(allocator, raw);
     }
@@ -725,26 +768,20 @@ fn dispatchLocked(allocator: std.mem.Allocator, rt: *runtime_mod.NodeRuntime, me
         return typedResultToJsonValue(allocator, result);
     }
     if (std.mem.eql(u8, method_name, "eth_getUncleCountByBlockHash")) {
-        var arena = std.heap.ArenaAllocator.init(allocator);
-        defer arena.deinit();
         var ctx = blockQueryContext(rt);
-        const result = try block_query_handlers.handleGetUncleCountByBlockHash(
-            arena.allocator(),
+        return try block_query_handlers.handleGetUncleCountByBlockHashValue(
+            allocator,
             &ctx,
             try parseGetUncleCountByBlockHashParams(allocator, params),
         );
-        return typedResultToJsonValue(allocator, result);
     }
     if (std.mem.eql(u8, method_name, "eth_getUncleCountByBlockNumber")) {
-        var arena = std.heap.ArenaAllocator.init(allocator);
-        defer arena.deinit();
         var ctx = blockQueryContext(rt);
-        const result = try block_query_handlers.handleGetUncleCountByBlockNumber(
-            arena.allocator(),
+        return try block_query_handlers.handleGetUncleCountByBlockNumberValue(
+            allocator,
             &ctx,
             try parseGetUncleCountByBlockNumberParams(params),
         );
-        return typedResultToJsonValue(allocator, result);
     }
     if (std.mem.eql(u8, method_name, "eth_getUncleByBlockHashAndIndex")) {
         _ = try parseGetUncleByBlockHashAndIndexParams(allocator, params);
@@ -2579,6 +2616,14 @@ fn enginePayloadBodiesByHashValue(
         const hash = try rpc_parse.parseHash32Value(hash_value);
         if (rt.blockchain.getBlockLocal(hash)) |block| {
             try array.append(try enginePayloadBodyValue(allocator, block, include_block_access_list));
+        } else if (comptime runtime_mod.NodeRuntime.full_node_enabled) {
+            var scratch = std.heap.ArenaAllocator.init(allocator);
+            defer scratch.deinit();
+            if (try full_fallback.getRawBlockByHash(scratch.allocator(), rt, hash)) |disk_blk| {
+                try array.append(try enginePayloadBodyValue(allocator, disk_blk, include_block_access_list));
+            } else {
+                try array.append(.null);
+            }
         } else {
             try array.append(.null);
         }
@@ -2601,8 +2646,16 @@ fn enginePayloadBodiesByRangeValue(
     var offset: u64 = 0;
     while (offset < range.count) : (offset += 1) {
         const number = std.math.add(u64, range.start, offset) catch return error.InvalidParams;
-        const block = (try rt.blockchain.getBlockByNumber(number)) orelse break;
-        try array.append(try enginePayloadBodyValue(allocator, block, include_block_access_list));
+        if (try rt.blockchain.getBlockByNumber(number)) |block| {
+            try array.append(try enginePayloadBodyValue(allocator, block, include_block_access_list));
+        } else if (comptime runtime_mod.NodeRuntime.full_node_enabled) {
+            var scratch = std.heap.ArenaAllocator.init(allocator);
+            defer scratch.deinit();
+            const disk_blk = (try full_fallback.getRawBlockByNumber(scratch.allocator(), rt, number)) orelse break;
+            try array.append(try enginePayloadBodyValue(allocator, disk_blk, include_block_access_list));
+        } else {
+            break;
+        }
     }
     return .{ .array = array };
 }
@@ -3280,6 +3333,10 @@ fn isLightModeUnsupportedMethod(method_name: []const u8) bool {
         "zevm_resetTelemetry",
         "zevm_setTelemetry",
         "zevm_chromeTrace",
+        "zevm_otelTrace",
+        "zevm_storageStats",
+        "zevm_syncStatus",
+        "zevm_shadowDiffStatus",
     });
 }
 
@@ -3322,6 +3379,10 @@ fn validateLightUnsupportedParams(
         "zevm_telemetry",
         "zevm_resetTelemetry",
         "zevm_chromeTrace",
+        "zevm_otelTrace",
+        "zevm_storageStats",
+        "zevm_syncStatus",
+        "zevm_shadowDiffStatus",
         "zevm_enableTraces",
         "anvil_enableTraces",
         "zevm_removeBlockTimestampInterval",
