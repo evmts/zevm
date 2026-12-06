@@ -9,9 +9,10 @@ const table_mod = @import("discv4_table.zig");
 pub const max_neighbors_per_packet: usize = 12;
 pub const expiration_seconds: u64 = 20;
 /// Lookup concurrency (alpha).
-pub const lookup_alpha: usize = 3;
-const pending_capacity: usize = 256;
-const max_neighbor_pings_per_packet: usize = 8;
+pub const lookup_alpha: usize = 6;
+const pending_capacity: usize = 1024;
+const max_neighbor_pings_per_packet: usize = 16;
+const recent_neighbors_cap: usize = 128;
 
 pub const EventKind = enum { timeout, rejected, ping, pong, find_node, neighbors };
 
@@ -77,6 +78,8 @@ pub const Service = struct {
     table: table_mod.Table,
     pending_pings: [pending_capacity]PendingPing = [_]PendingPing{.{}} ** pending_capacity,
     pending_next: usize = 0,
+    recent_neighbors: [recent_neighbors_cap]discv4.Node = undefined,
+    recent_neighbors_len: usize = 0,
 
     /// Binds a UDP socket. Port 0 picks an ephemeral port; `endpoint` reports the bound one.
     pub fn bind(allocator: std.mem.Allocator, private_key: [32]u8, address: std.net.Address) !Service {
@@ -105,6 +108,19 @@ pub const Service = struct {
         self.table.deinit(self.allocator);
         std.posix.close(self.socket);
         std.crypto.secureZero(u8, &self.private_key);
+    }
+
+    pub fn drainRecentNeighbors(self: *Service, out: []discv4.Node) usize {
+        const count = @min(self.recent_neighbors_len, out.len);
+        @memcpy(out[0..count], self.recent_neighbors[0..count]);
+        if (count < self.recent_neighbors_len) {
+            const rem = self.recent_neighbors_len - count;
+            std.mem.copyForwards(discv4.Node, self.recent_neighbors[0..rem], self.recent_neighbors[count..self.recent_neighbors_len]);
+            self.recent_neighbors_len = rem;
+        } else {
+            self.recent_neighbors_len = 0;
+        }
+        return count;
     }
 
     fn send(self: *Service, to: discv4.Endpoint, packet: discv4.Packet) ![32]u8 {
@@ -149,7 +165,8 @@ pub const Service = struct {
         for (nearest) |entry| {
             if (sent == lookup_alpha) break;
             if (!entry.proven) continue;
-            try self.findNode(entry.endpoint, target);
+            if (std.meta.activeTag(entry.endpoint.ip) != std.meta.activeTag(self.endpoint.ip)) continue;
+            self.findNode(entry.endpoint, target) catch continue;
             sent += 1;
         }
         return sent;
@@ -209,12 +226,16 @@ pub const Service = struct {
                 var added: usize = 0;
                 var pinged: usize = 0;
                 for (packet.nodes) |node| {
+                    if (std.meta.activeTag(node.endpoint.ip) != std.meta.activeTag(self.endpoint.ip)) continue;
                     const entry = table_mod.Table.newEntry(node.id, node.endpoint, false);
-                    if (try self.table.add(self.allocator, entry) == .added) {
-                        added += 1;
-                        if (pinged < max_neighbor_pings_per_packet and
-                            node.endpoint.ip == .v4 and node.endpoint.udp_port != 0)
-                        {
+                    const res = try self.table.add(self.allocator, entry);
+                    if (res == .added) added += 1;
+                    if (res != .self and node.endpoint.ip == .v4 and node.endpoint.tcp_port != 0) {
+                        if (self.recent_neighbors_len < recent_neighbors_cap) {
+                            self.recent_neighbors[self.recent_neighbors_len] = node;
+                            self.recent_neighbors_len += 1;
+                        }
+                        if (pinged < max_neighbor_pings_per_packet and node.endpoint.udp_port != 0) {
                             _ = self.ping(node.endpoint) catch continue;
                             pinged += 1;
                         }

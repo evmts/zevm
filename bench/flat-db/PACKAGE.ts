@@ -1,5 +1,4 @@
 import { benchSuite } from "../suite.ts"
-        S.file("//src/modexp256.zig"),
 
 const suite = benchSuite({
   name: "flat-db",
@@ -18,6 +17,7 @@ const suite = benchSuite({
     "src/flat/read_cache.zig",
     "src/flat/root.zig",
     "src/log.zig",
+    "src/modexp256.zig",
     "src/native_precompiles.zig",
     "src/platform/clock.zig",
     "src/platform/crypto.zig",

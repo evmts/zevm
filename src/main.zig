@@ -128,10 +128,14 @@ pub fn main() !void {
                 });
                 shadow_diff_ptr = &shadow_diff_inst.?;
                 zevm.rpc.shadow_diff.installGlobal(shadow_diff_ptr);
+                var rpc_url_buf: [256]u8 = undefined;
+                var eng_url_buf: [256]u8 = undefined;
+                const safe_rpc = if (sd_cfg.rpc_url) |u| zevm.log.redactUrl(&rpc_url_buf, u) else "none";
+                const safe_eng = if (sd_cfg.engine_url) |u| zevm.log.redactUrl(&eng_url_buf, u) else "none";
                 zevm.log.info(.startup, "shadow_diff enabled fail_fast={} rpc={s} engine={s}", .{
                     sd_cfg.fail_fast,
-                    sd_cfg.rpc_url orelse "none",
-                    sd_cfg.engine_url orelse "none",
+                    safe_rpc,
+                    safe_eng,
                 });
             }
 
@@ -189,6 +193,12 @@ pub fn main() !void {
                 allow_dev_methods,
                 trusted_config.execution_apis,
                 shadow_diff_ptr,
+            );
+            zevm.otel.pushOtlpIfConfigured(
+                allocator,
+                zevm.cli.VERSION,
+                runtime.chain_id,
+                if (runtime.full != null) "flat_lsm" else if (runtime.disk != null) "legacy_disk" else "memory",
             );
         },
         .light => |light_config| {

@@ -1,6 +1,4 @@
 import { benchSuite } from "../suite.ts"
-        S.file("//src/modexp256.zig"),
-        S.file("//src/pathtrie/stack_trie.zig"),
 
 const suite = benchSuite({
   name: "mining-node",
@@ -100,6 +98,7 @@ const suite = benchSuite({
     "src/lsm/wal.zig",
     "src/mining.zig",
     "src/mining_coordinator.zig",
+    "src/modexp256.zig",
     "src/native_precompiles.zig",
     "src/node/engine_pending.zig",
     "src/node/fork_disk_cache.zig",
@@ -117,6 +116,7 @@ const suite = benchSuite({
     "src/pathtrie/path_key.zig",
     "src/pathtrie/proof.zig",
     "src/pathtrie/root.zig",
+    "src/pathtrie/stack_trie.zig",
     "src/pathtrie/trie.zig",
     "src/platform/clock.zig",
     "src/platform/crypto.zig",

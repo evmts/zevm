@@ -1,6 +1,4 @@
 import { benchSuite } from "../suite.ts"
-        S.file("//src/modexp256.zig"),
-        S.file("//src/pathtrie/stack_trie.zig"),
 
 const suite = benchSuite({
   name: "fullnode",
@@ -57,6 +55,7 @@ const suite = benchSuite({
     "src/lsm/sstable.zig",
     "src/lsm/version.zig",
     "src/lsm/wal.zig",
+    "src/modexp256.zig",
     "src/native_precompiles.zig",
     "src/p2p/eth68_rlp.zig",
     "src/p2p/snappy.zig",
@@ -65,6 +64,7 @@ const suite = benchSuite({
     "src/pathtrie/path_key.zig",
     "src/pathtrie/proof.zig",
     "src/pathtrie/root.zig",
+    "src/pathtrie/stack_trie.zig",
     "src/pathtrie/trie.zig",
     "src/platform/clock.zig",
     "src/platform/crypto.zig",

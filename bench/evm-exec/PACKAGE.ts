@@ -1,5 +1,4 @@
 import { benchSuite } from "../suite.ts"
-        S.file("//src/modexp256.zig"),
 
 const suite = benchSuite({
   name: "evm-exec",
@@ -18,6 +17,7 @@ const suite = benchSuite({
     "src/incremental_trie.zig",
     "src/lean_sphincs.zig",
     "src/log.zig",
+    "src/modexp256.zig",
     "src/native_precompiles.zig",
     "src/platform/clock.zig",
     "src/post_quantum.zig",

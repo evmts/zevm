@@ -38,6 +38,7 @@ const txpool_handlers = @import("handlers/txpool.zig");
 const dev_erc20_handlers = @import("handlers/dev_erc20.zig");
 const execution_fixture_rpc = @import("../execution_fixture_rpc.zig");
 const shadow_diff = @import("shadow_diff.zig");
+const cli = @import("../cli.zig");
 const metrics = if (runtime_mod.NodeRuntime.light_only_build) struct {} else @import("../metrics.zig");
 
 pub const FixtureCache = execution_fixture_rpc.Cache;
@@ -458,29 +459,34 @@ fn dispatchLocked(allocator: std.mem.Allocator, rt: *runtime_mod.NodeRuntime, me
     }
     if (std.mem.eql(u8, method_name, "zevm_telemetry")) {
         try validateNoParams(params);
+        if (comptime runtime_mod.NodeRuntime.light_only_build) return error.ModeUnsupported;
         const raw = try telemetry.exportSnapshotJson(allocator);
         defer allocator.free(raw);
         return try parseOwnedJsonValue(allocator, raw);
     }
     if (std.mem.eql(u8, method_name, "zevm_resetTelemetry")) {
         try validateNoParams(params);
+        if (comptime runtime_mod.NodeRuntime.light_only_build) return error.ModeUnsupported;
         telemetry.reset();
         return .{ .bool = true };
     }
     if (std.mem.eql(u8, method_name, "zevm_setTelemetry")) {
         const items = try paramsArrayItems(params);
         if (items.len != 1 or items[0] != .bool) return error.InvalidParams;
+        if (comptime runtime_mod.NodeRuntime.light_only_build) return error.ModeUnsupported;
         telemetry.setEnabled(items[0].bool);
         return .{ .bool = telemetry.isEnabled() };
     }
     if (std.mem.eql(u8, method_name, "zevm_chromeTrace")) {
         try validateNoParams(params);
+        if (comptime runtime_mod.NodeRuntime.light_only_build) return error.ModeUnsupported;
         const raw = try telemetry.exportChromeTraceJson(allocator);
         defer allocator.free(raw);
         return try parseOwnedJsonValue(allocator, raw);
     }
     if (std.mem.eql(u8, method_name, "zevm_shadowDiffStatus")) {
         try validateNoParams(params);
+        if (comptime runtime_mod.NodeRuntime.light_only_build) return error.ModeUnsupported;
         const raw = try shadow_diff.exportStatusJson(allocator);
         defer allocator.free(raw);
         return try parseOwnedJsonValue(allocator, raw);
@@ -517,7 +523,7 @@ fn dispatchLocked(allocator: std.mem.Allocator, rt: *runtime_mod.NodeRuntime, me
     }
     if (std.mem.eql(u8, method_name, "web3_clientVersion")) {
         try validateNoParams(params);
-        return .{ .string = try allocator.dupe(u8, "zevm/0.1.0") };
+        return .{ .string = try allocator.dupe(u8, "zevm/" ++ cli.VERSION) };
     }
     if (std.mem.eql(u8, method_name, "web3_sha3")) {
         const items = try paramsArrayItems(params);
@@ -1125,6 +1131,11 @@ fn dispatchLightMethodOnce(
         rt.refreshLightSyncForStatus();
         return lightSyncStatusValue(allocator, rt);
     }
+    if (comptime !runtime_mod.NodeRuntime.light_only_build) {
+        if (try dispatchReadOnlyObservability(allocator, rt, method_name, params)) |obs_val| {
+            return obs_val;
+        }
+    }
     if (std.mem.eql(u8, method_name, "tevm_drainConsoleLogs")) {
         try validateNoParams(params);
         return drainConsoleLogsValue(allocator, rt);
@@ -1348,6 +1359,7 @@ fn dispatchEngineMethod(
 
 fn validateEngineClientVersionParams(params: ?std.json.Value) !void {
     const items = try paramsArrayItems(params);
+    if (items.len == 0) return;
     if (items.len != 1 or items[0] != .object) return error.InvalidParams;
     const obj = items[0].object;
     if (obj.get("code")) |value| try validateStringLen(value, 2);
@@ -1358,8 +1370,14 @@ fn validateEngineClientVersionParams(params: ?std.json.Value) !void {
             .string => |s| s,
             else => return error.InvalidParams,
         };
-        try validateHexData(text);
-        if (text.len != 10) return error.InvalidParams;
+        const hex = if (std.mem.startsWith(u8, text, "0x") or std.mem.startsWith(u8, text, "0X"))
+            text[2..]
+        else
+            text;
+        if (hex.len == 0 or hex.len > 40) return error.InvalidParams;
+        for (hex) |c| {
+            if (!std.ascii.isHex(c)) return error.InvalidParams;
+        }
     }
 }
 
@@ -1401,7 +1419,7 @@ pub fn engineClientVersionValue(allocator: std.mem.Allocator) !std.json.Value {
     };
     try putOwnedJson(&obj, allocator, "code", .{ .string = try allocator.dupe(u8, "ZE") });
     try putOwnedJson(&obj, allocator, "name", .{ .string = try allocator.dupe(u8, "zevm") });
-    try putOwnedJson(&obj, allocator, "version", .{ .string = try allocator.dupe(u8, "v0.1.0") });
+    try putOwnedJson(&obj, allocator, "version", .{ .string = try allocator.dupe(u8, "v" ++ cli.VERSION) });
     try putOwnedJson(&obj, allocator, "commit", .{ .string = try allocator.dupe(u8, "0x00000000") });
 
     var array = std.json.Array.init(allocator);
@@ -1454,19 +1472,23 @@ fn parseEngineForkchoiceParams(
     params: ?std.json.Value,
 ) !EngineForkchoiceParams {
     const items = try paramsArrayItems(params);
-    if (items.len < 1 or items.len > 2) return error.InvalidParams;
+    const max_items: usize = if (enginePayloadVersion(method_name) >= 4) 3 else 2;
+    if (items.len < 1 or items.len > max_items) return error.InvalidParams;
 
     const object = switch (items[0]) {
         .object => |object| object,
         else => return error.InvalidParams,
     };
+    if (items.len == 3 and items[2] != .null) {
+        try validateHexDataValue(items[2]);
+    }
     return .{
         .state = .{
             .head_hash = try rpc_parse.parseHash32Value(object.get("headBlockHash") orelse return error.InvalidParams),
             .safe_hash = try rpc_parse.parseHash32Value(object.get("safeBlockHash") orelse return error.InvalidParams),
             .finalized_hash = try rpc_parse.parseHash32Value(object.get("finalizedBlockHash") orelse return error.InvalidParams),
         },
-        .payload_attrs = if (items.len == 2 and items[1] != .null)
+        .payload_attrs = if (items.len >= 2 and items[1] != .null)
             try parseEnginePayloadAttributes(allocator, method_name, items[1])
         else
             null,
@@ -1475,7 +1497,8 @@ fn parseEngineForkchoiceParams(
 
 fn validateEngineForkchoiceParams(method_name: []const u8, params: ?std.json.Value) !void {
     const items = try paramsArrayItems(params);
-    if (items.len < 1 or items.len > 2) return error.InvalidParams;
+    const max_items: usize = if (enginePayloadVersion(method_name) >= 4) 3 else 2;
+    if (items.len < 1 or items.len > max_items) return error.InvalidParams;
     const object = switch (items[0]) {
         .object => |object| object,
         else => return error.InvalidParams,
@@ -1483,8 +1506,11 @@ fn validateEngineForkchoiceParams(method_name: []const u8, params: ?std.json.Val
     try validateHash32Json(object.get("headBlockHash") orelse return error.InvalidParams);
     try validateHash32Json(object.get("safeBlockHash") orelse return error.InvalidParams);
     try validateHash32Json(object.get("finalizedBlockHash") orelse return error.InvalidParams);
-    if (items.len == 2 and items[1] != .null) {
+    if (items.len >= 2 and items[1] != .null) {
         try validateEnginePayloadAttributes(method_name, items[1]);
+    }
+    if (items.len == 3 and items[2] != .null) {
+        try validateHexDataValue(items[2]);
     }
 }
 
@@ -3338,15 +3364,57 @@ fn isLightModeUnsupportedMethod(method_name: []const u8) bool {
         "hardhat_metadata",
         "zevm_nodeInfo",
         "anvil_nodeInfo",
-        "zevm_telemetry",
         "zevm_resetTelemetry",
         "zevm_setTelemetry",
-        "zevm_chromeTrace",
-        "zevm_otelTrace",
-        "zevm_storageStats",
-        "zevm_syncStatus",
-        "zevm_shadowDiffStatus",
     });
+}
+
+fn dispatchReadOnlyObservability(
+    allocator: std.mem.Allocator,
+    rt: *runtime_mod.NodeRuntime,
+    method_name: []const u8,
+    params: ?std.json.Value,
+) !?std.json.Value {
+    if (std.mem.eql(u8, method_name, "zevm_telemetry")) {
+        try validateNoParams(params);
+        const raw = try telemetry.exportSnapshotJson(allocator);
+        defer allocator.free(raw);
+        return try parseOwnedJsonValue(allocator, raw);
+    }
+    if (std.mem.eql(u8, method_name, "zevm_chromeTrace")) {
+        try validateNoParams(params);
+        const raw = try telemetry.exportChromeTraceJson(allocator);
+        defer allocator.free(raw);
+        return try parseOwnedJsonValue(allocator, raw);
+    }
+    if (std.mem.eql(u8, method_name, "zevm_shadowDiffStatus")) {
+        try validateNoParams(params);
+        const raw = try shadow_diff.exportStatusJson(allocator);
+        defer allocator.free(raw);
+        return try parseOwnedJsonValue(allocator, raw);
+    }
+    if (std.mem.eql(u8, method_name, "zevm_storageStats")) {
+        try validateNoParams(params);
+        if (comptime runtime_mod.NodeRuntime.light_only_build) return error.ModeUnsupported;
+        const raw = try metrics.exportStorageStatsJsonLocked(allocator, rt);
+        defer allocator.free(raw);
+        return try parseOwnedJsonValue(allocator, raw);
+    }
+    if (std.mem.eql(u8, method_name, "zevm_syncStatus")) {
+        try validateNoParams(params);
+        if (comptime runtime_mod.NodeRuntime.light_only_build) return error.ModeUnsupported;
+        const raw = try metrics.exportSyncStatusJsonLocked(allocator, rt);
+        defer allocator.free(raw);
+        return try parseOwnedJsonValue(allocator, raw);
+    }
+    if (std.mem.eql(u8, method_name, "zevm_otelTrace")) {
+        try validateNoParams(params);
+        if (comptime runtime_mod.NodeRuntime.light_only_build) return error.ModeUnsupported;
+        const raw = try metrics.exportOtlpJsonLocked(allocator, rt);
+        defer allocator.free(raw);
+        return try parseOwnedJsonValue(allocator, raw);
+    }
+    return null;
 }
 
 fn validateLightUnsupportedParams(

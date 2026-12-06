@@ -61,6 +61,32 @@ pub const SnapCursor = struct {
     }
 };
 
+pub const ShardCursor = struct {
+    next_origin: [32]u8,
+    done: bool,
+
+    pub const encoded_len: usize = 33;
+
+    pub fn encode(self: ShardCursor) [encoded_len]u8 {
+        var out: [encoded_len]u8 = undefined;
+        out[0..32].* = self.next_origin;
+        out[32] = if (self.done) 1 else 0;
+        return out;
+    }
+
+    pub fn decode(bytes: []const u8) error{Corrupt}!ShardCursor {
+        if (bytes.len != encoded_len or bytes[32] > 1) return error.Corrupt;
+        return .{ .next_origin = bytes[0..32].*, .done = bytes[32] == 1 };
+    }
+};
+
+fn shardMetaKey(shard_id: u8) [12]u8 {
+    std.debug.assert(shard_id < 16);
+    var k: [12]u8 = "snap_shard_0".*;
+    k[11] = if (shard_id < 10) ('0' + shard_id) else ('a' + shard_id - 10);
+    return k;
+}
+
 /// Streams verified `snap/1` ranges into `KvBackend` with bounded RAM.
 pub const FlatSnapSink = struct {
     allocator: std.mem.Allocator,
@@ -75,6 +101,46 @@ pub const FlatSnapSink = struct {
         defer buf.deinit(self.allocator);
         if (!try self.kv.get(.meta, flat_keys.meta_snap_cursor, &buf, self.allocator)) return null;
         return try SnapCursor.decode(buf.items);
+    }
+
+    pub fn loadShardCursor(self: *FlatSnapSink, shard_id: u8) !?ShardCursor {
+        var buf = std.ArrayList(u8){};
+        defer buf.deinit(self.allocator);
+        const key = shardMetaKey(shard_id);
+        if (!try self.kv.get(.meta, &key, &buf, self.allocator)) return null;
+        return try ShardCursor.decode(buf.items);
+    }
+
+    pub fn clearShardCursors(self: *FlatSnapSink) !void {
+        var keys: [16][12]u8 = undefined;
+        var ops: [16]kv_mod.Op = undefined;
+        for (0..16) |i| {
+            keys[i] = shardMetaKey(@intCast(i));
+            ops[i] = .{ .column = .meta, .key = &keys[i], .value = null };
+        }
+        try self.kv.write(&ops, false);
+    }
+
+    /// Thread-safe shard write: atomically writes verified accounts and advances
+    /// this shard's own `.meta` cursor without colliding with sibling shards.
+    pub fn writeAccountShardRange(
+        self: *FlatSnapSink,
+        allocator: std.mem.Allocator,
+        shard_id: u8,
+        leaves: []const AccountLeaf,
+        cursor: ShardCursor,
+        durable: bool,
+    ) !void {
+        const ops = try allocator.alloc(kv_mod.Op, leaves.len + 1);
+        defer allocator.free(ops);
+        for (leaves, 0..) |*leaf, i| {
+            _ = try flat_codec.decodeAccount(leaf.slim_rlp);
+            ops[i] = .{ .column = .accounts, .key = &leaf.account_hash, .value = leaf.slim_rlp };
+        }
+        const key = shardMetaKey(shard_id);
+        const cur_bytes = cursor.encode();
+        ops[leaves.len] = .{ .column = .meta, .key = &key, .value = &cur_bytes };
+        try self.kv.write(ops, durable);
     }
 
     /// Atomically writes one verified account range and advances the persisted cursor.

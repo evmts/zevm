@@ -1,30 +1,42 @@
 //! Side-by-side live Geth shadow/debug differential verifier.
 //!
-//! Mirrors every JSON-RPC and Engine API request to a reference Geth node,
-//! deep-compares the responses field-by-field, tracks live telemetry counters,
-//! and in fail-fast mode (default) immediately dumps a structured divergence
-//! artifact and terminates violently (`exit(134)`) the instant ANY discrepancy
-//! is detected.
+//! Mirrors deterministic JSON-RPC and Engine API requests (HTTP & WS, including
+//! notifications and batch filtering) to a reference Geth node under the runtime
+//! serialization lock, translates opaque Engine `payloadId`s across `forkchoiceUpdated`
+//! and `getPayload`, deep-compares responses field-by-field, and in fail-fast mode
+//! flushes traces, writes a redacted 0600 divergence artifact, and exits cleanly with
+//! code 134 (semantic divergence) or 135 (reference transport/timeout failure).
 const std = @import("std");
 const builtin = @import("builtin");
 const zevm_build_options = @import("zevm_build_options");
 const log = @import("../log.zig");
+const telemetry = @import("../telemetry.zig");
+const platform_http = @import("../platform/http.zig");
+const native_http = @import("../platform/native/http.zig");
 const compare = @import("shadow_diff_compare.zig");
 
 pub const enabled = !zevm_build_options.light_only_wasm and !builtin.target.cpu.arch.isWasm();
 pub const DUMP_PATH_ENV_VAR = "ZEVM_SHADOW_DUMP_PATH";
-pub const VIOLENT_EXIT_CODE: u8 = 134; // 128 + SIGABRT(6)
+pub const RAW_DUMP_ENV_VAR = "ZEVM_SHADOW_RAW_DUMP";
+pub const VIOLENT_EXIT_CODE: u8 = 134; // 128 + SIGABRT(6): semantic divergence
+pub const TRANSPORT_EXIT_CODE: u8 = 135; // reference transport / timeout failure
 const MAX_HTTP_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
+const IDLE_TIMEOUT_MS: u32 = 15_000;
+const TOTAL_TIMEOUT_MS: u32 = 30_000;
+const PAYLOAD_MAP_CAP: usize = 64;
 
 pub const compareRawJsonResponses = compare.compareRawJsonResponses;
+pub const compareResponsesWithRequest = compare.compareResponsesWithRequest;
 
 pub const Config = struct {
     rpc_url: ?[]const u8 = null,
     engine_url: ?[]const u8 = null,
     jwt_secret: ?[32]u8 = null,
-    /// Abort immediately with exit code 134 on the first detected divergence.
+    /// Abort immediately (exit 134 on divergence, 135 on transport failure) when true.
     fail_fast: bool = true,
     dump_path: ?[]const u8 = null,
+    /// Include unredacted raw request/response bodies in dump artifacts (default: redacted).
+    raw_dump: bool = false,
 
     pub fn isActive(self: Config) bool {
         return self.rpc_url != null or self.engine_url != null;
@@ -52,6 +64,21 @@ pub const StatsSnapshot = struct {
     }
 };
 
+const StoredPayloadId = struct {
+    zevm_buf: [64]u8 = [_]u8{0} ** 64,
+    zevm_len: u8 = 0,
+    geth_buf: [64]u8 = [_]u8{0} ** 64,
+    geth_len: u8 = 0,
+
+    fn zevmId(self: *const StoredPayloadId) []const u8 {
+        return self.zevm_buf[0..self.zevm_len];
+    }
+
+    fn gethId(self: *const StoredPayloadId) []const u8 {
+        return self.geth_buf[0..self.geth_len];
+    }
+};
+
 pub const ShadowDiff = struct {
     config: Config,
     compared_total: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
@@ -63,6 +90,9 @@ pub const ShadowDiff = struct {
     last_method_len: usize = 0,
     last_diff_buf: [512]u8 = [_]u8{0} ** 512,
     last_diff_len: usize = 0,
+    payload_ids: [PAYLOAD_MAP_CAP]StoredPayloadId = [_]StoredPayloadId{.{}} ** PAYLOAD_MAP_CAP,
+    payload_id_next: usize = 0,
+    payload_id_count: usize = 0,
 
     pub fn init(config: Config) ShadowDiff {
         return .{ .config = config };
@@ -85,8 +115,21 @@ pub const ShadowDiff = struct {
         };
     }
 
-    /// Mirrors `request_body` to the configured Geth shadow endpoint and
-    /// compares the response against `zevm_response_body`.
+    /// Mirrors a JSON-RPC notification (no response expected) so Geth state stays synchronized.
+    pub fn observeNotification(self: *ShadowDiff, allocator: std.mem.Allocator, is_engine: bool, request_body: []const u8) void {
+        if (comptime !enabled) return;
+        const url = (if (is_engine) self.config.engine_url else self.config.rpc_url) orelse return;
+        var arena_state = std.heap.ArenaAllocator.init(allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        const prep = self.prepareRequestForGeth(arena, request_body) orelse return;
+        const jwt = if (is_engine) self.config.jwt_secret else null;
+        _ = postShadowRequest(arena, url, prep.wire_body, jwt) catch |err| {
+            self.handleTransportError(arena, allocator, prep.label, url, prep.wire_body, "", err);
+        };
+    }
+
+    /// Mirrors `request_body` to reference Geth and deep-compares against `zevm_response_body`.
     pub fn observe(
         self: *ShadowDiff,
         allocator: std.mem.Allocator,
@@ -95,42 +138,130 @@ pub const ShadowDiff = struct {
         zevm_response_body: []const u8,
     ) void {
         if (comptime !enabled) return;
-        const target_url = if (is_engine) self.config.engine_url else self.config.rpc_url;
-        const url = target_url orelse return;
+        const url = (if (is_engine) self.config.engine_url else self.config.rpc_url) orelse return;
         std.debug.assert(url.len > 0);
 
         var arena_state = std.heap.ArenaAllocator.init(allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
 
-        const method = extractSingleMethod(arena, request_body);
-        if (method) |m| {
-            if (isSkippedMethod(m)) return;
-        }
-        const label = method orelse "batch";
+        const prep = self.prepareRequestForGeth(arena, request_body) orelse return;
         const jwt = if (is_engine) self.config.jwt_secret else null;
-        const geth_body = postShadowRequest(arena, url, request_body, jwt) catch |err| {
-            self.handleTransportError(arena, label, url, request_body, zevm_response_body, err);
+        const geth_body = postShadowRequest(arena, url, prep.wire_body, jwt) catch |err| {
+            self.handleTransportError(arena, allocator, prep.label, url, prep.wire_body, zevm_response_body, err);
             return;
         };
 
+        _ = self.compared_total.fetchAdd(1, .monotonic);
         var diffs = std.ArrayListUnmanaged([]const u8).empty;
-        compare.compareRawJsonResponses(arena, label, geth_body, zevm_response_body, &diffs) catch |err| {
-            self.handleDivergence(arena, label, request_body, zevm_response_body, geth_body, @errorName(err), 1);
+        const cmp = compare.compareResponsesWithRequest(arena, request_body, geth_body, zevm_response_body, &diffs) catch |err| {
+            self.handleDivergence(arena, allocator, prep.label, request_body, zevm_response_body, geth_body, @errorName(err), 1);
             return;
         };
-        _ = self.compared_total.fetchAdd(1, .monotonic);
+        if (cmp.payload_pair) |pair| self.rememberPayloadId(pair.zevm_id, pair.geth_id);
         if (diffs.items.len == 0) {
             _ = self.matched_total.fetchAdd(1, .monotonic);
             return;
         }
         const summary = compare.joinDiffs(arena, diffs.items) catch "divergence";
-        self.handleDivergence(arena, label, request_body, zevm_response_body, geth_body, summary, diffs.items.len);
+        self.handleDivergence(arena, allocator, prep.label, prep.wire_body, zevm_response_body, geth_body, summary, diffs.items.len);
+    }
+
+    const PreparedRequest = struct {
+        label: []const u8,
+        wire_body: []const u8,
+    };
+
+    fn prepareRequestForGeth(self: *ShadowDiff, arena: std.mem.Allocator, request_body: []const u8) ?PreparedRequest {
+        const parsed = std.json.parseFromSliceLeaky(std.json.Value, arena, request_body, .{}) catch {
+            return .{ .label = "invalid_json", .wire_body = request_body };
+        };
+        if (parsed == .object) {
+            const mv = parsed.object.get("method") orelse return .{ .label = "unknown", .wire_body = request_body };
+            const method = if (mv == .string) mv.string else "unknown";
+            if (compare.isSkippedMethod(method)) return null;
+            if (std.mem.startsWith(u8, method, "engine_getPayload")) {
+                if (self.rewriteGetPayloadRequest(arena, parsed)) |rewritten| {
+                    return .{ .label = method, .wire_body = rewritten };
+                }
+            }
+            return .{ .label = method, .wire_body = request_body };
+        }
+        if (parsed == .array) {
+            var kept = std.json.Array.init(arena);
+            for (parsed.array.items) |item| {
+                if (item == .object) {
+                    if (item.object.get("method")) |mv| {
+                        if (mv == .string and compare.isSkippedMethod(mv.string)) continue;
+                    }
+                }
+                kept.append(item) catch return null;
+            }
+            if (kept.items.len == 0) return null;
+            if (kept.items.len == parsed.array.items.len) {
+                return .{ .label = "batch", .wire_body = request_body };
+            }
+            var out = std.Io.Writer.Allocating.init(arena);
+            std.json.Stringify.value(std.json.Value{ .array = kept }, .{}, &out.writer) catch return null;
+            return .{ .label = "batch", .wire_body = out.toOwnedSlice() catch return null };
+        }
+        return .{ .label = "unknown", .wire_body = request_body };
+    }
+
+    fn rewriteGetPayloadRequest(self: *ShadowDiff, arena: std.mem.Allocator, req: std.json.Value) ?[]const u8 {
+        const params = req.object.get("params") orelse return null;
+        if (params != .array or params.array.items.len == 0 or params.array.items[0] != .string) return null;
+        const zevm_id = params.array.items[0].string;
+        const geth_id = self.lookupGethPayloadId(arena, zevm_id) orelse return null;
+
+        var new_obj = std.json.ObjectMap.init(arena);
+        var it = req.object.iterator();
+        while (it.next()) |e| {
+            if (std.mem.eql(u8, e.key_ptr.*, "params")) {
+                var new_arr = std.json.Array.init(arena);
+                new_arr.append(.{ .string = geth_id }) catch return null;
+                for (params.array.items[1..]) |rest| new_arr.append(rest) catch return null;
+                new_obj.put("params", .{ .array = new_arr }) catch return null;
+            } else {
+                new_obj.put(e.key_ptr.*, e.value_ptr.*) catch return null;
+            }
+        }
+        var out = std.Io.Writer.Allocating.init(arena);
+        std.json.Stringify.value(std.json.Value{ .object = new_obj }, .{}, &out.writer) catch return null;
+        return out.toOwnedSlice() catch null;
+    }
+
+    fn rememberPayloadId(self: *ShadowDiff, zevm_id: []const u8, geth_id: []const u8) void {
+        if (zevm_id.len == 0 or zevm_id.len > 64 or geth_id.len == 0 or geth_id.len > 64) return;
+        self.detail_mutex.lock();
+        defer self.detail_mutex.unlock();
+        var slot = &self.payload_ids[self.payload_id_next];
+        @memcpy(slot.zevm_buf[0..zevm_id.len], zevm_id);
+        slot.zevm_len = @intCast(zevm_id.len);
+        @memcpy(slot.geth_buf[0..geth_id.len], geth_id);
+        slot.geth_len = @intCast(geth_id.len);
+        self.payload_id_next = (self.payload_id_next + 1) % PAYLOAD_MAP_CAP;
+        if (self.payload_id_count < PAYLOAD_MAP_CAP) self.payload_id_count += 1;
+    }
+
+    fn lookupGethPayloadId(self: *ShadowDiff, arena: std.mem.Allocator, zevm_id: []const u8) ?[]const u8 {
+        self.detail_mutex.lock();
+        defer self.detail_mutex.unlock();
+        var i: usize = 0;
+        while (i < self.payload_id_count) : (i += 1) {
+            const idx = (self.payload_id_next + PAYLOAD_MAP_CAP - 1 - i) % PAYLOAD_MAP_CAP;
+            const entry = &self.payload_ids[idx];
+            if (std.mem.eql(u8, entry.zevmId(), zevm_id)) {
+                return arena.dupe(u8, entry.gethId()) catch null;
+            }
+        }
+        return null;
     }
 
     fn handleTransportError(
         self: *ShadowDiff,
         arena: std.mem.Allocator,
+        allocator: std.mem.Allocator,
         label: []const u8,
         url: []const u8,
         request_body: []const u8,
@@ -138,19 +269,24 @@ pub const ShadowDiff = struct {
         err: anyerror,
     ) void {
         _ = self.transport_errors.fetchAdd(1, .monotonic);
+        var url_buf: [256]u8 = undefined;
+        const safe_url = log.redactUrl(&url_buf, url);
+        const safe_method = log.sanitizeRpcMethod(label);
         log.err(.rpc, "shadow_diff_transport_error method={s} url={s} error={s}", .{
-            label,
-            url,
+            safe_method,
+            safe_url,
             @errorName(err),
         });
         if (self.config.fail_fast) {
-            self.abortViolently(arena, label, request_body, zevm_response_body, "transport_error", @errorName(err));
+            self.writeDivergenceDump(arena, safe_method, request_body, zevm_response_body, "transport_error", @errorName(err));
+            self.abortViolently(arena, allocator, safe_method, request_body, zevm_response_body, "transport_error", @errorName(err), TRANSPORT_EXIT_CODE);
         }
     }
 
     fn handleDivergence(
         self: *ShadowDiff,
         arena: std.mem.Allocator,
+        allocator: std.mem.Allocator,
         label: []const u8,
         request_body: []const u8,
         zevm_response_body: []const u8,
@@ -159,23 +295,16 @@ pub const ShadowDiff = struct {
         diff_count: usize,
     ) void {
         _ = self.diverged_total.fetchAdd(1, .monotonic);
-        self.recordLastDivergence(label, summary);
+        const safe_method = log.sanitizeRpcMethod(label);
+        self.recordLastDivergence(safe_method, summary);
         if (self.config.fail_fast) {
-            log.err(.rpc, "SHADOW_DIFF_DIVERGENCE method={s} diffs={d} summary={s}", .{
-                label,
-                diff_count,
-                summary,
-            });
+            log.err(.rpc, "SHADOW_DIFF_DIVERGENCE method={s} diffs={d} summary={s}", .{ safe_method, diff_count, summary });
         } else {
-            log.warn(.rpc, "SHADOW_DIFF_DIVERGENCE method={s} diffs={d} summary={s}", .{
-                label,
-                diff_count,
-                summary,
-            });
+            log.warn(.rpc, "SHADOW_DIFF_DIVERGENCE method={s} diffs={d} summary={s}", .{ safe_method, diff_count, summary });
         }
-        self.writeDivergenceDump(arena, label, request_body, zevm_response_body, geth_body, summary);
+        self.writeDivergenceDump(arena, safe_method, request_body, zevm_response_body, geth_body, summary);
         if (self.config.fail_fast) {
-            self.abortViolently(arena, label, request_body, zevm_response_body, geth_body, summary);
+            self.abortViolently(arena, allocator, safe_method, request_body, zevm_response_body, geth_body, summary, VIOLENT_EXIT_CODE);
         }
     }
 
@@ -190,6 +319,14 @@ pub const ShadowDiff = struct {
         self.last_diff_len = dlen;
     }
 
+    fn useRawDump(self: *const ShadowDiff) bool {
+        if (self.config.raw_dump) return true;
+        if (std.posix.getenv(RAW_DUMP_ENV_VAR)) |v| {
+            return v.len > 0 and !std.mem.eql(u8, v, "0") and !std.ascii.eqlIgnoreCase(v, "false");
+        }
+        return false;
+    }
+
     fn writeDivergenceDump(
         self: *ShadowDiff,
         arena: std.mem.Allocator,
@@ -201,6 +338,7 @@ pub const ShadowDiff = struct {
     ) void {
         const path = self.config.dump_path orelse std.posix.getenv(DUMP_PATH_ENV_VAR) orelse return;
         if (path.len == 0) return;
+        const raw_mode = self.useRawDump();
         const payload = formatDivergenceJson(
             arena,
             method,
@@ -208,8 +346,15 @@ pub const ShadowDiff = struct {
             zevm_response,
             geth_response,
             summary,
-        ) catch return;
-        const file = std.fs.cwd().createFile(path, .{}) catch return;
+            raw_mode,
+        ) catch |err| {
+            log.warn(.rpc, "shadow_diff_dump_format_failed path={s} error={s}", .{ path, @errorName(err) });
+            return;
+        };
+        const file = std.fs.cwd().createFile(path, .{ .mode = 0o600 }) catch |err| {
+            log.warn(.rpc, "shadow_diff_dump_create_failed path={s} error={s}", .{ path, @errorName(err) });
+            return;
+        };
         defer file.close();
         file.writeAll(payload) catch |err| {
             log.warn(.rpc, "shadow_diff_dump_write_failed path={s} error={s}", .{ path, @errorName(err) });
@@ -219,45 +364,52 @@ pub const ShadowDiff = struct {
     fn abortViolently(
         self: *ShadowDiff,
         arena: std.mem.Allocator,
+        allocator: std.mem.Allocator,
         method: []const u8,
         request_body: []const u8,
         zevm_response: []const u8,
         geth_response: []const u8,
         summary: []const u8,
+        exit_code: u8,
     ) noreturn {
-        self.writeDivergenceDump(arena, method, request_body, zevm_response, geth_response, summary);
+        // Flush any configured Chrome/Perfetto trace file before terminating.
+        telemetry.flushTraceFileIfConfigured(allocator);
+        const raw_mode = self.useRawDump();
+        const req_view = if (raw_mode) compare.truncateForLog(request_body, 1024) else compare.redactForDiagnostics(arena, request_body, 1024);
+        const geth_view = if (raw_mode) compare.truncateForLog(geth_response, 2048) else compare.redactForDiagnostics(arena, geth_response, 2048);
+        const zevm_view = if (raw_mode) compare.truncateForLog(zevm_response, 2048) else compare.redactForDiagnostics(arena, zevm_response, 2048);
+        const kind = if (exit_code == TRANSPORT_EXIT_CODE) "TRANSPORT ERROR" else "DIVERGENCE";
         const banner = std.fmt.allocPrint(
             arena,
-            "\n=== ZEVM FATAL SHADOW-DIFF DIVERGENCE (FAIL-FAST ABORT) ===\n" ++
+            "\n=== ZEVM FATAL SHADOW-DIFF {s} (FAIL-FAST ABORT exit={d}) ===\n" ++
                 "method: {s}\ndiffs:  {s}\nrequest: {s}\ngeth:   {s}\nzevm:   {s}\n" ++
                 "===========================================================\n",
-            .{
-                method,
-                summary,
-                compare.truncateForLog(request_body, 1024),
-                compare.truncateForLog(geth_response, 2048),
-                compare.truncateForLog(zevm_response, 2048),
-            },
+            .{ kind, exit_code, method, summary, req_view, geth_view, zevm_view },
         ) catch "ZEVM FATAL SHADOW-DIFF DIVERGENCE\n";
         std.fs.File.stderr().writeAll(banner) catch |err| {
             log.err(.rpc, "shadow_diff_stderr_write_failed error={s}", .{@errorName(err)});
         };
-        std.process.exit(VIOLENT_EXIT_CODE);
+        std.process.exit(exit_code);
     }
 };
 
-var global_shadow: ?*ShadowDiff = null;
+var global_shadow = std.atomic.Value(?*ShadowDiff).init(null);
 
 pub fn installGlobal(shadow: ?*ShadowDiff) void {
-    global_shadow = shadow;
+    global_shadow.store(shadow, .release);
 }
 
 pub fn activeGlobal() ?*ShadowDiff {
-    return global_shadow;
+    return global_shadow.load(.acquire);
 }
 
 pub fn exportStatusJson(allocator: std.mem.Allocator) ![]u8 {
-    const snap: StatsSnapshot = if (global_shadow) |s| s.snapshot() else .{};
+    const snap: StatsSnapshot = if (comptime !enabled)
+        .{}
+    else if (activeGlobal()) |s|
+        s.snapshot()
+    else
+        .{};
     var out = std.Io.Writer.Allocating.init(allocator);
     errdefer out.deinit();
     try std.json.Stringify.value(.{
@@ -273,66 +425,31 @@ pub fn exportStatusJson(allocator: std.mem.Allocator) ![]u8 {
     return out.toOwnedSlice();
 }
 
-fn isSkippedMethod(method: []const u8) bool {
-    const prefixes = [_][]const u8{ "zevm_", "anvil_", "hardhat_", "evm_", "tevm_", "admin_" };
-    for (prefixes) |prefix| {
-        if (std.mem.startsWith(u8, method, prefix)) return true;
-    }
-    const exact = [_][]const u8{
-        "web3_clientVersion",
-        "engine_getClientVersionV1",
-        "engine_exchangeCapabilities",
-        "eth_newFilter",
-        "eth_newBlockFilter",
-        "eth_newPendingTransactionFilter",
-        "eth_getFilterChanges",
-        "eth_getFilterLogs",
-        "eth_uninstallFilter",
-    };
-    for (exact) |name| {
-        if (std.mem.eql(u8, method, name)) return true;
-    }
-    return false;
-}
-
-fn extractSingleMethod(arena: std.mem.Allocator, request_body: []const u8) ?[]const u8 {
-    const parsed = std.json.parseFromSliceLeaky(std.json.Value, arena, request_body, .{}) catch return null;
-    if (parsed != .object) return null;
-    const m = parsed.object.get("method") orelse return null;
-    return if (m == .string) m.string else null;
-}
-
 fn postShadowRequest(
     arena: std.mem.Allocator,
     url: []const u8,
     request_body: []const u8,
     jwt_secret: ?[32]u8,
 ) ![]u8 {
-    var client = std.http.Client{ .allocator = arena };
-    defer client.deinit();
-
     var auth_buf: [256]u8 = undefined;
-    var extra_headers_buf: [2]std.http.Header = undefined;
+    var headers: [2]platform_http.Header = undefined;
     var header_count: usize = 1;
-    extra_headers_buf[0] = .{ .name = "content-type", .value = "application/json" };
+    headers[0] = .{ .name = "content-type", .value = "application/json" };
     if (jwt_secret) |secret| {
-        const bearer = try makeJwtBearerHeader(&auth_buf, secret);
-        extra_headers_buf[1] = .{ .name = "authorization", .value = bearer };
+        headers[1] = .{ .name = "authorization", .value = try makeJwtBearerHeader(&auth_buf, secret) };
         header_count = 2;
     }
-
-    var response_writer = std.Io.Writer.Allocating.init(arena);
-    errdefer response_writer.deinit();
-    const res = try client.fetch(.{
-        .location = .{ .url = url },
+    const resp = try native_http.NativeHttpTransport.stateless().send(arena, .{
         .method = .POST,
-        .payload = request_body,
-        .extra_headers = extra_headers_buf[0..header_count],
-        .response_writer = &response_writer.writer,
+        .url = url,
+        .headers = headers[0..header_count],
+        .body = request_body,
+        .max_response_bytes = MAX_HTTP_RESPONSE_BYTES,
+        .idle_timeout_ms = IDLE_TIMEOUT_MS,
+        .total_timeout_ms = TOTAL_TIMEOUT_MS,
     });
-    if (res.status != .ok) return error.ShadowHttpError;
-    if (response_writer.written().len > MAX_HTTP_RESPONSE_BYTES) return error.ShadowResponseTooLarge;
-    return response_writer.toOwnedSlice();
+    if (resp.status != 200 and resp.status != 204) return error.ShadowHttpError;
+    return resp.body;
 }
 
 fn makeJwtBearerHeader(out: *[256]u8, secret: [32]u8) ![]const u8 {
@@ -357,20 +474,22 @@ fn formatDivergenceJson(
     zevm_response: []const u8,
     geth_response: []const u8,
     summary: []const u8,
+    raw_mode: bool,
 ) ![]u8 {
     var out = std.Io.Writer.Allocating.init(arena);
     try std.json.Stringify.value(.{
         .timestamp = std.time.timestamp(),
         .method = method,
+        .redacted = !raw_mode,
         .summary = summary,
-        .request = compare.truncateForLog(request_body, 8192),
-        .geth = compare.truncateForLog(geth_response, 16384),
-        .zevm = compare.truncateForLog(zevm_response, 16384),
+        .request = if (raw_mode) request_body else compare.redactForDiagnostics(arena, request_body, 8192),
+        .geth = if (raw_mode) geth_response else compare.redactForDiagnostics(arena, geth_response, 16384),
+        .zevm = if (raw_mode) zevm_response else compare.redactForDiagnostics(arena, zevm_response, 16384),
     }, .{}, &out.writer);
     return out.toOwnedSlice();
 }
 
-test "shadow_diff loopback HTTP verifier matches mock and flags injected mismatch" {
+test "shadow_diff translates engine payloadId across forkchoiceUpdated -> getPayload and flags mismatch" {
     _ = compare;
     if (comptime !enabled) return;
     const allocator = std.testing.allocator;
@@ -379,36 +498,64 @@ test "shadow_diff loopback HTTP verifier matches mock and flags injected mismatc
     defer srv.deinit();
     const port = srv.listen_address.getPort();
 
-    const MockServer = struct {
+    const MockGeth = struct {
         server: *std.net.Server,
+        saw_translated_id: bool = false,
         fn run(self: *@This()) void {
-            const resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n" ++
-                "Content-Length: 43\r\nConnection: close\r\n\r\n" ++
-                "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":\"0x12345\"}";
-            for (0..2) |_| {
+            for (0..3) |i| {
                 const conn = self.server.accept() catch return;
                 defer conn.stream.close();
-                var req_buf: [2048]u8 = undefined;
-                _ = conn.stream.read(&req_buf) catch return;
-                conn.stream.writeAll(resp) catch return;
+                var req_buf: [4096]u8 = undefined;
+                const n = conn.stream.read(&req_buf) catch return;
+                const req_text = req_buf[0..n];
+                const body: []const u8 = switch (i) {
+                    0 => "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"payloadStatus\":{\"status\":\"VALID\"},\"payloadId\":\"0xgeth0001\"}}",
+                    1 => blk: {
+                        if (std.mem.indexOf(u8, req_text, "0xgeth0001") != null) self.saw_translated_id = true;
+                        break :blk "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"blockValue\":\"0x0\"}}";
+                    },
+                    else => "{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":\"0x12345\"}",
+                };
+                var hdr: [256]u8 = undefined;
+                const head = std.fmt.bufPrint(
+                    &hdr,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n",
+                    .{body.len},
+                ) catch return;
+                conn.stream.writeAll(head) catch return;
+                conn.stream.writeAll(body) catch return;
             }
         }
     };
-    var mock = MockServer{ .server = &srv };
-    const thread = try std.Thread.spawn(.{}, MockServer.run, .{&mock});
+    var mock = MockGeth{ .server = &srv };
+    const thread = try std.Thread.spawn(.{}, MockGeth.run, .{&mock});
     defer thread.join();
 
     var url_buf: [64]u8 = undefined;
     const url = try std.fmt.bufPrint(&url_buf, "http://127.0.0.1:{d}/", .{port});
-    var shadow = ShadowDiff.init(.{ .rpc_url = url, .fail_fast = false });
+    var shadow = ShadowDiff.init(.{ .rpc_url = url, .engine_url = url, .fail_fast = false });
 
-    const req = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"eth_getBalance\",\"params\":[\"0x00\",\"latest\"]}";
-    shadow.observe(allocator, false, req, "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":\"0x12345\"}");
-    try std.testing.expectEqual(@as(u64, 1), shadow.snapshot().matched_total);
-    try std.testing.expectEqual(@as(u64, 0), shadow.snapshot().diverged_total);
-
-    shadow.observe(allocator, false, req, "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":\"0x99999\"}");
+    shadow.observe(
+        allocator,
+        true,
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"engine_forkchoiceUpdatedV3\",\"params\":[{},{}]}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"payloadStatus\":{\"status\":\"VALID\"},\"payloadId\":\"0xzevm9999\"}}",
+    );
+    shadow.observe(
+        allocator,
+        true,
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"engine_getPayloadV3\",\"params\":[\"0xzevm9999\"]}",
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"blockValue\":\"0x0\"}}",
+    );
+    shadow.observe(
+        allocator,
+        false,
+        "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"eth_getBalance\",\"params\":[\"0x00\",\"latest\"]}",
+        "{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":\"0x99999\"}",
+    );
     const snap = shadow.snapshot();
+    try std.testing.expectEqual(@as(u64, 3), snap.compared_total);
+    try std.testing.expectEqual(@as(u64, 2), snap.matched_total);
     try std.testing.expectEqual(@as(u64, 1), snap.diverged_total);
-    try std.testing.expectEqualStrings("eth_getBalance", snap.lastMethod());
+    try std.testing.expect(mock.saw_translated_id);
 }

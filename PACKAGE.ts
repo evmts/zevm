@@ -284,6 +284,19 @@ const changesetReviewRun = S.Shell.Run({
   timeout: "5m",
 })
 
+const testShadowObservability = S.Shell.Run({
+  summary: "Run live Geth shadow-diff, observability HTTP, and native zevm mcp integration test suite (requires geth or podman/docker)",
+  bin: node,
+  args: ["tools/test_shadow_and_observability.mjs"],
+  data: [
+    zigSources,
+    S.file("tools/test_shadow_and_observability.mjs"),
+  ],
+  sandbox: "none",
+  manual: true,
+  timeout: "10m",
+})
+
 export const Package = S.Package({
   targets: {
     "zig-sources": zigSources,
@@ -309,6 +322,7 @@ export const Package = S.Package({
     "arch-purity": archPurity,
     "test-graph": testGraph,
     "test-microarch": testMicroarch,
+    "test-shadow-observability": testShadowObservability,
     "evals-check": S.Alias(evalsPkg["check-suite"]),
     "evals-self-check": S.Alias(evalsPkg["self-check"]),
     "changeset-review-test": changesetReviewTest,

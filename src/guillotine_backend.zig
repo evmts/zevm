@@ -22,6 +22,7 @@ const guillotine_precompiles = @import("guillotine_precompiles");
 const evm_backend = @import("evm_backend.zig");
 const host_adapter = @import("host_adapter.zig");
 const log = @import("log.zig");
+const telemetry = @import("telemetry.zig");
 
 const ZERO_CODE_HASH = [_]u8{0} ** 32;
 
@@ -753,6 +754,7 @@ pub const ReusableEvm = struct {
         const idx = @intFromEnum(fork);
         const EvmT = EvmTypeFor(fork);
         if (self.instances[idx]) |raw| {
+            if (telemetry.currentBlockProfile()) |p| p.evm_instances_reused +|= 1;
             const evm_ptr: *EvmT = @ptrCast(@alignCast(raw));
             evm_ptr.database = &self.db;
             evm_ptr.block_info = block_info;
@@ -773,6 +775,7 @@ pub const ReusableEvm = struct {
             origin,
         ) catch |err| return mapInitError(err);
         self.instances[idx] = evm_ptr;
+        if (telemetry.currentBlockProfile()) |p| p.evm_instances_created +|= 1;
         return evm_ptr;
     }
 

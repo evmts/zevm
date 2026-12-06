@@ -228,7 +228,7 @@ pub const RpcServer = struct {
 
         self.shutdownActiveConnections();
         self.waitForConnections();
-        log.info(.rpc, "listener stopped address={any}", .{self.address()});
+        log.info(.rpc, "listener stopped address={f}", .{self.address()});
     }
 
     pub fn deinit(self: *RpcServer) void {
@@ -282,7 +282,7 @@ pub const RpcServer = struct {
                 if (self.stop_requested.load(.acquire)) break;
 
                 self.setServeError(err);
-                log.warn(.rpc, "accept failed address={any} error={s}", .{ self.address(), @errorName(err) });
+                log.warn(.rpc, "accept failed address={f} error={s}", .{ self.address(), @errorName(err) });
                 // Persistent failures such as EMFILE would otherwise spin the CPU.
                 backoff_ns = nextAcceptBackoff(backoff_ns);
                 std.Thread.sleep(backoff_ns);
@@ -298,7 +298,7 @@ pub const RpcServer = struct {
 
             self.spawnConnection(connection) catch |err| {
                 self.setServeError(err);
-                log.warn(.rpc, "connection spawn failed remote={any} error={s}", .{ connection.address, @errorName(err) });
+                log.warn(.rpc, "connection spawn failed remote={f} error={s}", .{ connection.address, @errorName(err) });
             };
         }
     }
@@ -316,7 +316,7 @@ pub const RpcServer = struct {
             const ready = std.posix.poll(&poll_fds, ACCEPT_POLL_TIMEOUT_MS) catch |err| {
                 if (self.stop_requested.load(.acquire)) return false;
                 self.setServeError(err);
-                log.warn(.rpc, "accept poll failed address={any} error={s}", .{ self.address(), @errorName(err) });
+                log.warn(.rpc, "accept poll failed address={f} error={s}", .{ self.address(), @errorName(err) });
                 std.Thread.sleep(ACCEPT_BACKOFF_INITIAL_NS);
                 continue;
             };
@@ -351,7 +351,7 @@ pub const RpcServer = struct {
 
         const active_count = self.tryRegisterConnection(ctx) orelse {
             self.allocator.destroy(ctx);
-            log.warn(.rpc, "per-ip connection limit reached remote={any} limit={}", .{ connection.address, MAX_CONNECTIONS_PER_IP });
+            log.warn(.rpc, "per-ip connection limit reached remote={f} limit={}", .{ connection.address, MAX_CONNECTIONS_PER_IP });
             connection.stream.close();
             self.connection_slots.post();
             return;
@@ -362,7 +362,7 @@ pub const RpcServer = struct {
         const thread = try std.Thread.spawn(.{}, connectionThread, .{ctx});
         thread.detach();
 
-        log.info(.rpc, "connection accepted remote={any} active_connections={}", .{
+        log.info(.rpc, "connection accepted remote={f} active_connections={}", .{
             connection.address,
             active_count,
         });
@@ -447,7 +447,7 @@ pub const RpcServer = struct {
     }
 
     fn logListenerBound(self: *const RpcServer) void {
-        log.info(.rpc, "listener bound address={any} max_active_connections={} read_timeout_ms={} write_timeout_ms={} max_request_body_bytes={} max_json_depth={} max_batch_size={} allow_engine_methods={}", .{
+        log.info(.rpc, "listener bound address={f} max_active_connections={} read_timeout_ms={} write_timeout_ms={} max_request_body_bytes={} max_json_depth={} max_batch_size={} allow_engine_methods={}", .{
             self.address(),
             self.limits.max_active_connections,
             self.limits.read_timeout_ms,
@@ -601,17 +601,17 @@ fn connectionThread(ctx: *ConnectionContext) void {
     defer ctx.server.unregisterConnection(ctx);
 
     setConnectionTimeouts(ctx.connection.stream, ctx.server.limits) catch |err| {
-        log.warn(.rpc, "connection timeout setup failed remote={any} error={s}", .{ ctx.connection.address, @errorName(err) });
+        log.warn(.rpc, "connection timeout setup failed remote={f} error={s}", .{ ctx.connection.address, @errorName(err) });
         return;
     };
 
     handleConnection(ctx.server.allocator, ctx.server.handlers, ctx.connection, null, ctx.server.limits, &ctx.server.stop_requested) catch |err| {
         if (!ctx.server.stop_requested.load(.seq_cst)) {
-            log.warn(.rpc, "connection failed remote={any} error={s}", .{ ctx.connection.address, @errorName(err) });
+            log.warn(.rpc, "connection failed remote={f} error={s}", .{ ctx.connection.address, @errorName(err) });
         }
     };
 
-    log.info(.rpc, "connection closed remote={any} duration_us={}", .{
+    log.info(.rpc, "connection closed remote={f} duration_us={}", .{
         ctx.connection.address,
         @divTrunc(elapsedSince(start_ns), 1000),
     });
@@ -980,18 +980,33 @@ fn handleRequest(
         if (dispatch_mutex) |mutex| {
             mutex.lock();
             defer mutex.unlock();
-            break :blk try handlePostWithPolicyAllocators(resp_alloc, allocator, request_body.slice, handlers, policy);
+            const res = try handlePostWithPolicyAllocators(resp_alloc, allocator, request_body.slice, handlers, policy);
+            // Run shadow comparison inside `dispatch_mutex` so concurrent mutating RPCs
+            // always reach reference Geth in the exact same execution order as ZEVM.
+            if (limits.shadow_diff) |shadow| {
+                if (res) |body| {
+                    shadow.observe(allocator, limits.allow_engine_methods, request_body.slice, body);
+                } else {
+                    shadow.observeNotification(allocator, limits.allow_engine_methods, request_body.slice);
+                }
+            }
+            break :blk res;
         }
 
-        break :blk try handlePostWithPolicyAllocators(resp_alloc, allocator, request_body.slice, handlers, policy);
+        const res = try handlePostWithPolicyAllocators(resp_alloc, allocator, request_body.slice, handlers, policy);
+        if (limits.shadow_diff) |shadow| {
+            if (res) |body| {
+                shadow.observe(allocator, limits.allow_engine_methods, request_body.slice, body);
+            } else {
+                shadow.observeNotification(allocator, limits.allow_engine_methods, request_body.slice);
+            }
+        }
+        break :blk res;
     };
 
     const keep_alive = request.head.keep_alive;
     if (response_body) |body| {
         defer resp_alloc.free(body);
-        if (limits.shadow_diff) |shadow| {
-            shadow.observe(allocator, limits.allow_engine_methods, request_body.slice, body);
-        }
 
         var ok_headers_buffer: [5]std.http.Header = undefined;
         ok_headers_buffer[0] = json_content_type_header;
@@ -1115,7 +1130,12 @@ fn serveWebSocket(
                 defer if (dispatch_mutex) |mutex| mutex.unlock();
                 if (try handlePostWithPolicy(allocator, bytes, handlers, policy)) |response| {
                     defer allocator.free(response);
+                    if (limits.shadow_diff) |shadow| {
+                        shadow.observe(allocator, limits.allow_engine_methods, bytes, response);
+                    }
                     try websocket.writeFrame(writer, .text, response);
+                } else if (limits.shadow_diff) |shadow| {
+                    shadow.observeNotification(allocator, limits.allow_engine_methods, bytes);
                 }
             },
         }
@@ -1779,7 +1799,10 @@ fn handleSingleRequest(
     if (profile_on) {
         const ser_ns = telemetry.elapsedNs(t_ser);
         const tot_ns = parse_ns +| dispatch_ns +| ser_ns;
-        telemetry.recordRpc(request.method, tot_ns, parse_ns, dispatch_ns, ser_ns, response.error_value != null);
+        const is_unknown = response.error_value != null and
+            response.error_value.?.code == jsonrpc.envelope.ErrorCode.METHOD_NOT_FOUND;
+        const metric_method = if (is_unknown) "_unknown" else request.method;
+        telemetry.recordRpc(metric_method, tot_ns, parse_ns, dispatch_ns, ser_ns, response.error_value != null);
     }
     if (trace_telemetry) logRequestTelemetry(req_allocator, .{
         .method = request.method,

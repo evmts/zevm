@@ -2,7 +2,7 @@
 //!
 //! Serves Prometheus `/metrics`, `/healthz`, `/readyz`, `/debug/telemetry`,
 //! `/debug/trace` (Chrome Trace / Perfetto), `/debug/otel` (OTLP/JSON),
-//! `/debug/storage`, and `/debug/shadow` without touching the JSON-RPC hot path.
+//! `/debug/storage`, and `/debug/shadow` with bounded socket timeouts and HEAD support.
 const std = @import("std");
 const builtin = @import("builtin");
 const zevm_build_options = @import("zevm_build_options");
@@ -13,24 +13,25 @@ const runtime_mod = @import("node/runtime.zig");
 const render = @import("metrics_render.zig");
 
 pub const enabled = !zevm_build_options.light_only_wasm and !builtin.target.cpu.arch.isWasm();
+const SOCKET_IO_TIMEOUT_SEC: i64 = 2;
 
 pub const exportStorageStatsJsonLocked = struct {
     pub fn call(allocator: std.mem.Allocator, rt: *runtime_mod.NodeRuntime) ![]u8 {
-        const snap = render.captureNodeSnapshotLocked(rt, std.time.timestamp());
+        const snap = render.captureNodeSnapshotLocked(rt, render.processStartTs());
         return render.renderStorageStatsJson(allocator, snap);
     }
 }.call;
 
 pub const exportSyncStatusJsonLocked = struct {
     pub fn call(allocator: std.mem.Allocator, rt: *runtime_mod.NodeRuntime) ![]u8 {
-        const snap = render.captureNodeSnapshotLocked(rt, std.time.timestamp());
-        return render.renderHealthJson(allocator, snap);
+        const snap = render.captureNodeSnapshotLocked(rt, render.processStartTs());
+        return render.renderHealthJson(allocator, snap, false);
     }
 }.call;
 
 pub const exportOtlpJsonLocked = struct {
     pub fn call(allocator: std.mem.Allocator, rt: *runtime_mod.NodeRuntime) ![]u8 {
-        const snap = render.captureNodeSnapshotLocked(rt, std.time.timestamp());
+        const snap = render.captureNodeSnapshotLocked(rt, render.processStartTs());
         return render.renderOtlpJson(allocator, snap);
     }
 }.call;
@@ -56,7 +57,7 @@ pub const MetricsServer = struct {
             .allocator = allocator,
             .runtime = runtime,
             .server = srv,
-            .start_ts_s = std.time.timestamp(),
+            .start_ts_s = render.processStartTs(),
         };
     }
 
@@ -99,23 +100,29 @@ pub const MetricsServer = struct {
     }
 
     fn handleConnection(self: *MetricsServer, stream: std.net.Stream) void {
+        setSocketTimeouts(stream.handle, SOCKET_IO_TIMEOUT_SEC);
         var req_buf: [2048]u8 = undefined;
         const n = stream.read(&req_buf) catch return;
         if (n == 0) return;
 
-        const target = parseRequestTarget(req_buf[0..n]) orelse {
-            writeHttpResponse(stream, "400 Bad Request", "text/plain", "bad request\n");
+        const parsed = parseRequestLine(req_buf[0..n]) orelse {
+            writeHttpResponse(stream, "400 Bad Request", "text/plain", "bad request\n", false);
             return;
         };
-        const path = stripQuery(target);
+        const is_head = std.mem.eql(u8, parsed.method, "HEAD");
+        if (!is_head and !std.mem.eql(u8, parsed.method, "GET")) {
+            writeHttpResponse(stream, "405 Method Not Allowed", "text/plain", "method not allowed\n", false);
+            return;
+        }
+        const path = stripQuery(parsed.target);
 
         const resp = self.dispatchPath(path) catch |err| {
             log.warn(.rpc, "metrics_dispatch_failed path={s} error={s}", .{ path, @errorName(err) });
-            writeHttpResponse(stream, "500 Internal Server Error", "text/plain", "internal error\n");
+            writeHttpResponse(stream, "500 Internal Server Error", "text/plain", "internal error\n", is_head);
             return;
         };
         defer self.allocator.free(resp.body);
-        writeHttpResponse(stream, resp.status, resp.content_type, resp.body);
+        writeHttpResponse(stream, resp.status, resp.content_type, resp.body, is_head);
     }
 
     const DispatchResult = struct {
@@ -134,15 +141,16 @@ pub const MetricsServer = struct {
             };
         }
         if (std.mem.eql(u8, path, "/healthz") or std.mem.eql(u8, path, "/readyz")) {
+            const is_ready_probe = std.mem.eql(u8, path, "/readyz");
             const snap = render.captureNodeSnapshot(self.runtime, self.start_ts_s);
-            const status = if (std.mem.eql(u8, path, "/readyz") and snap.syncing and snap.head_block == 0)
+            const status = if (is_ready_probe and !render.isReady(snap))
                 "503 Service Unavailable"
             else
                 "200 OK";
             return .{
                 .status = status,
                 .content_type = "application/json",
-                .body = try render.renderHealthJson(self.allocator, snap),
+                .body = try render.renderHealthJson(self.allocator, snap, is_ready_probe),
             };
         }
         if (std.mem.eql(u8, path, "/debug/telemetry")) {
@@ -194,11 +202,27 @@ pub const MetricsServer = struct {
     }
 };
 
-fn parseRequestTarget(raw: []const u8) ?[]const u8 {
+fn setSocketTimeouts(fd: std.posix.socket_t, seconds: i64) void {
+    const tv = std.posix.timeval{ .sec = @intCast(seconds), .usec = 0 };
+    std.posix.setsockopt(fd, std.posix.SOL.SOCKET, std.posix.SO.RCVTIMEO, std.mem.asBytes(&tv)) catch |err| {
+        log.debug(.rpc, "metrics_rcvtimeo_failed error={s}", .{@errorName(err)});
+    };
+    std.posix.setsockopt(fd, std.posix.SOL.SOCKET, std.posix.SO.SNDTIMEO, std.mem.asBytes(&tv)) catch |err| {
+        log.debug(.rpc, "metrics_sndtimeo_failed error={s}", .{@errorName(err)});
+    };
+}
+
+const RequestLine = struct {
+    method: []const u8,
+    target: []const u8,
+};
+
+fn parseRequestLine(raw: []const u8) ?RequestLine {
     const line_end = std.mem.indexOf(u8, raw, "\r\n") orelse std.mem.indexOfScalar(u8, raw, '\n') orelse raw.len;
     var it = std.mem.tokenizeScalar(u8, raw[0..line_end], ' ');
-    _ = it.next() orelse return null;
-    return it.next();
+    const method = it.next() orelse return null;
+    const target = it.next() orelse return null;
+    return .{ .method = method, .target = target };
 }
 
 fn stripQuery(target: []const u8) []const u8 {
@@ -210,6 +234,7 @@ fn writeHttpResponse(
     status: []const u8,
     content_type: []const u8,
     body: []const u8,
+    head_only: bool,
 ) void {
     var hdr_buf: [256]u8 = undefined;
     const hdr = std.fmt.bufPrint(
@@ -218,10 +243,25 @@ fn writeHttpResponse(
         .{ status, content_type, body.len },
     ) catch return;
     stream.writeAll(hdr) catch return;
-    stream.writeAll(body) catch return;
+    if (!head_only) stream.writeAll(body) catch return;
 }
 
-test "MetricsServer serves /metrics, /healthz, /debug/otel, and /debug/storage over HTTP" {
+fn sendRawHttp(allocator: std.mem.Allocator, addr: std.net.Address, raw_req: []const u8) ![]u8 {
+    const stream = try std.net.tcpConnectToAddress(addr);
+    defer stream.close();
+    try stream.writeAll(raw_req);
+    var resp = std.ArrayList(u8){};
+    errdefer resp.deinit(allocator);
+    var tmp: [4096]u8 = undefined;
+    while (true) {
+        const got = try stream.read(&tmp);
+        if (got == 0) break;
+        try resp.appendSlice(allocator, tmp[0..got]);
+    }
+    return resp.toOwnedSlice(allocator);
+}
+
+test "MetricsServer serves /metrics, /healthz, /readyz 503 while syncing, HEAD, and /debug/*" {
     _ = render;
     if (comptime !enabled) return;
     const allocator = std.testing.allocator;
@@ -235,19 +275,25 @@ test "MetricsServer serves /metrics, /healthz, /debug/otel, and /debug/storage o
 
     const paths = [_][]const u8{ "/metrics", "/healthz", "/readyz", "/debug/otel", "/debug/storage", "/debug/shadow" };
     for (paths) |p| {
-        const stream = try std.net.tcpConnectToAddress(srv.server.listen_address);
-        defer stream.close();
         var req_buf: [128]u8 = undefined;
         const req = try std.fmt.bufPrint(&req_buf, "GET {s} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n", .{p});
-        try stream.writeAll(req);
-        var resp = std.ArrayList(u8){};
-        defer resp.deinit(allocator);
-        var tmp: [4096]u8 = undefined;
-        while (true) {
-            const got = try stream.read(&tmp);
-            if (got == 0) break;
-            try resp.appendSlice(allocator, tmp[0..got]);
-        }
-        try std.testing.expect(std.mem.startsWith(u8, resp.items, "HTTP/1.1 200 OK"));
+        const resp = try sendRawHttp(allocator, srv.server.listen_address, req);
+        defer allocator.free(resp);
+        try std.testing.expect(std.mem.startsWith(u8, resp, "HTTP/1.1 200 OK"));
     }
+
+    // Verify HEAD returns headers with zero body.
+    const head_resp = try sendRawHttp(allocator, srv.server.listen_address, "HEAD /healthz HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+    defer allocator.free(head_resp);
+    try std.testing.expect(std.mem.startsWith(u8, head_resp, "HTTP/1.1 200 OK"));
+    try std.testing.expect(std.mem.endsWith(u8, head_resp, "\r\n\r\n"));
+
+    // Verify /readyz returns 503 + status=not_ready when syncing even at non-zero head.
+    rt.head_block_number = 100;
+    rt.p2p_syncing.store(true, .seq_cst);
+    const not_ready = try sendRawHttp(allocator, srv.server.listen_address, "GET /readyz HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+    defer allocator.free(not_ready);
+    try std.testing.expect(std.mem.startsWith(u8, not_ready, "HTTP/1.1 503 Service Unavailable"));
+    try std.testing.expect(std.mem.indexOf(u8, not_ready, "\"status\":\"not_ready\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, not_ready, "\"ready\":false") != null);
 }

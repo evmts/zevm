@@ -78,6 +78,8 @@ pub const Peer = struct {
     remote_latest_block: u64 = 0,
     /// True when both sides advertised snap/1.
     snap: bool,
+    client_id_buf: [64]u8 = [_]u8{0} ** 64,
+    client_id_len: u8 = 0,
     write_mutex: std.Thread.Mutex = .{},
     thread: ?std.Thread = null,
     alive: std.atomic.Value(bool) = std.atomic.Value(bool).init(true),
@@ -117,6 +119,11 @@ pub const Peer = struct {
 
         const remote = try exchangeStatus(allocator, rt, &conn, eth_version);
         const peer = try allocator.create(Peer);
+        var cid_buf = [_]u8{0} ** 64;
+        const cid_len: usize = @min(remote_hello.hello.client_id.len, cid_buf.len);
+        for (remote_hello.hello.client_id[0..cid_len], 0..) |ch, idx| {
+            cid_buf[idx] = if (ch >= 0x20 and ch <= 0x7e and ch != ' ' and ch != '"') ch else '_';
+        }
         peer.* = .{
             .allocator = allocator,
             .rt = rt,
@@ -129,8 +136,14 @@ pub const Peer = struct {
             .remote_earliest_block = remote.earliest,
             .remote_latest_block = remote.latest,
             .snap = snap,
+            .client_id_buf = cid_buf,
+            .client_id_len = @intCast(cid_len),
         };
         return peer;
+    }
+
+    pub fn clientId(self: *const Peer) []const u8 {
+        return self.client_id_buf[0..self.client_id_len];
     }
 
     pub fn start(self: *Peer) !void {

@@ -1,5 +1,4 @@
 import { benchSuite } from "../suite.ts"
-        S.file("//src/modexp256.zig"),
 
 const suite = benchSuite({
   name: "lsm",
@@ -23,6 +22,7 @@ const suite = benchSuite({
     "src/lsm/sstable.zig",
     "src/lsm/version.zig",
     "src/lsm/wal.zig",
+    "src/modexp256.zig",
     "src/native_precompiles.zig",
     "src/platform/clock.zig",
     "src/platform/crypto.zig",

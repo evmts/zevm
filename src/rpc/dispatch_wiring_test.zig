@@ -856,7 +856,7 @@ test "installed dispatch wiring exposes trusted compatibility utility methods" {
         var response = try dispatchForTest(&rt, "web3_clientVersion", null);
         defer response.deinit(std.testing.allocator);
         try std.testing.expect(response.error_value == null);
-        try std.testing.expectEqualStrings("zevm/0.1.0", response.result.?.string);
+        try std.testing.expectEqualStrings("zevm/0.2.0", response.result.?.string);
     }
 
     {

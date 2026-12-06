@@ -1,11 +1,12 @@
 //! High-resolution observability, per-stage execution timing, RPC latency histograms,
-//! and Chrome Trace / Perfetto span recording for ZEVM.
+//! and Chrome Trace / Perfetto / OpenTelemetry span recording for ZEVM.
 //!
 //! Designed for zero overhead when disabled: every instrumentation site gates on
 //! `isEnabled()` (a single monotonic atomic load). When enabled via `ZEVM_PROFILE=1`,
-//! `ZEVM_TRACE_FILE=<path>`, or `zevm_setTelemetry`, records nanosecond breakdowns
-//! across block execution, Engine API import, EVM execution, HostAdapter state access,
-//! MPT merklization, and JSON-RPC handling.
+//! `ZEVM_TRACE_FILE=<path>`, or `zevm_setTelemetry`, records monotonic nanosecond
+//! breakdowns, parent/child block-stage spans, and RPC spans with capture-time IDs.
+//! Note: `host_state_ns` measures host state lookups that occur inside `evm_exec_ns`
+//! and `system_calls_*_ns` (it is a sub-timing breakdown, not disjoint from `evm_exec_ns`).
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -14,10 +15,11 @@ const platform_clock = @import("platform/clock.zig");
 pub const PROFILE_ENV_VAR = "ZEVM_PROFILE";
 pub const TRACE_FILE_ENV_VAR = "ZEVM_TRACE_FILE";
 
-const MAX_RECENT_BLOCKS: usize = 256;
-const MAX_RPC_METHODS: usize = 64;
-const MAX_TRACE_EVENTS: usize = 8192;
-const HIST_BUCKETS: usize = 32;
+pub const MAX_RECENT_BLOCKS: usize = 256;
+pub const MAX_RPC_METHODS: usize = 64;
+pub const MAX_TRACE_EVENTS: usize = 8192;
+pub const HIST_BUCKETS: usize = 64;
+const OVERFLOW_METHOD_NAME = "_other";
 
 pub const BlockKind = enum {
     build_block,
@@ -35,13 +37,27 @@ pub const BlockKind = enum {
     }
 };
 
+pub const TraceCategory = enum(u8) {
+    block = 0,
+    stage = 1,
+    rpc = 2,
+
+    pub fn name(self: TraceCategory) []const u8 {
+        return switch (self) {
+            .block => "block",
+            .stage => "stage",
+            .rpc => "rpc",
+        };
+    }
+};
+
 pub const BlockStageProfile = struct {
     kind: BlockKind = .build_block,
     block_number: u64 = 0,
     tx_count: u32 = 0,
     gas_used: u64 = 0,
 
-    // Stage timings (nanoseconds)
+    // Stage timings (nanoseconds). `host_state_ns` is nested inside `evm_exec_ns` / system calls.
     header_check_ns: u64 = 0,
     state_replay_ns: u64 = 0,
     tx_decode_ns: u64 = 0,
@@ -79,6 +95,40 @@ pub const BlockStageProfile = struct {
         if (self.total_ns == 0 or self.gas_used == 0) return 0.0;
         return (@as(f64, @floatFromInt(self.gas_used)) * 1_000.0) / @as(f64, @floatFromInt(self.total_ns));
     }
+
+    pub fn addFrom(self: *BlockStageProfile, other: BlockStageProfile) void {
+        self.tx_count +|= other.tx_count;
+        self.gas_used +|= other.gas_used;
+        self.header_check_ns +|= other.header_check_ns;
+        self.state_replay_ns +|= other.state_replay_ns;
+        self.tx_decode_ns +|= other.tx_decode_ns;
+        self.sig_recovery_ns +|= other.sig_recovery_ns;
+        self.system_calls_pre_ns +|= other.system_calls_pre_ns;
+        self.tx_validate_ns +|= other.tx_validate_ns;
+        self.evm_exec_ns +|= other.evm_exec_ns;
+        self.host_state_ns +|= other.host_state_ns;
+        self.withdrawals_ns +|= other.withdrawals_ns;
+        self.system_calls_post_ns +|= other.system_calls_post_ns;
+        self.prune_empty_ns +|= other.prune_empty_ns;
+        self.txs_root_ns +|= other.txs_root_ns;
+        self.receipts_root_ns +|= other.receipts_root_ns;
+        self.storage_roots_ns +|= other.storage_roots_ns;
+        self.state_root_ns +|= other.state_root_ns;
+        self.persist_ns +|= other.persist_ns;
+        self.total_ns +|= other.total_ns;
+        self.host_sload_count +|= other.host_sload_count;
+        self.host_sstore_count +|= other.host_sstore_count;
+        self.host_account_reads +|= other.host_account_reads;
+        self.host_code_reads +|= other.host_code_reads;
+        self.storage_root_cache_hits +|= other.storage_root_cache_hits;
+        self.storage_root_cache_misses +|= other.storage_root_cache_misses;
+        self.storage_trie_incremental_hits +|= other.storage_trie_incremental_hits;
+        self.account_trie_incremental_updates +|= other.account_trie_incremental_updates;
+        self.code_hash_cache_hits +|= other.code_hash_cache_hits;
+        self.code_hash_cache_misses +|= other.code_hash_cache_misses;
+        self.evm_instances_created +|= other.evm_instances_created;
+        self.evm_instances_reused +|= other.evm_instances_reused;
+    }
 };
 
 pub const RpcMethodStats = struct {
@@ -92,7 +142,7 @@ pub const RpcMethodStats = struct {
     parse_ns: u64 = 0,
     dispatch_ns: u64 = 0,
     serialize_ns: u64 = 0,
-    /// Log2 latency histogram in nanoseconds: bucket i covers [2^i, 2^(i+1)) ns.
+    /// Log2 latency histogram in nanoseconds: bucket i covers [2^i, 2^(i+1)) ns up to 2^63 ns.
     buckets: [HIST_BUCKETS]u64 = [_]u64{0} ** HIST_BUCKETS,
 
     pub fn methodName(self: *const RpcMethodStats) []const u8 {
@@ -114,19 +164,58 @@ pub const RpcMethodStats = struct {
     }
 };
 
+/// Compact 64-byte cache-line-aligned trace span with stable capture-time identity.
 pub const TraceEvent = struct {
-    name: []const u8,
-    cat: []const u8,
+    name_ptr: [*]const u8,
     ts_ns: u64,
     dur_ns: u64,
-    tid: u64,
+    span_id: u64,
+    parent_span_id: u64 = 0,
     arg_val: u64 = 0,
+    block_number: u64 = 0,
+    tid: u32 = 1,
+    name_len: u16 = 0,
+    cat: TraceCategory = .block,
+    is_error: bool = false,
+
+    pub fn name(self: TraceEvent) []const u8 {
+        return self.name_ptr[0..self.name_len];
+    }
+
+    pub fn catName(self: TraceEvent) []const u8 {
+        return self.cat.name();
+    }
+
+    pub fn traceRootId(self: TraceEvent) u64 {
+        return if (self.parent_span_id != 0) self.parent_span_id else self.span_id;
+    }
 };
 
+comptime {
+    if (@sizeOf(TraceEvent) > 64) {
+        @compileError("TraceEvent exceeded 64-byte cache-line budget");
+    }
+    if (@sizeOf(BlockStageProfile) > 256) {
+        @compileError("BlockStageProfile exceeded 256-byte budget");
+    }
+}
+
+const has_u64_atomics = !builtin.target.cpu.arch.isWasm();
 var enabled_flag = std.atomic.Value(bool).init(false);
 var log_blocks_flag = std.atomic.Value(bool).init(false);
-var start_ns_ref: i128 = 0;
+var start_ns_ref: if (has_u64_atomics) std.atomic.Value(i64) else i64 = if (has_u64_atomics) std.atomic.Value(i64).init(0) else 0;
+var wall_origin_ns: if (has_u64_atomics) std.atomic.Value(u64) else u64 = if (has_u64_atomics) std.atomic.Value(u64).init(0) else 0;
+var clock_mutex: std.Thread.Mutex = .{};
 var injected_clock: ?platform_clock.Clock = null;
+var has_injected_clock = std.atomic.Value(bool).init(false);
+
+fn loadStartNsRef() i64 {
+    return if (comptime has_u64_atomics) start_ns_ref.load(.acquire) else start_ns_ref;
+}
+
+fn loadWallOriginNs() u64 {
+    return if (comptime has_u64_atomics) wall_origin_ns.load(.acquire) else wall_origin_ns;
+}
 
 /// Zero-overhead comptime telemetry stub for `Node(comptime config)` profiles
 /// that disable telemetry at compile time.
@@ -137,6 +226,7 @@ pub const NoopTelemetry = struct {
         }
         pub inline fn attach(_: *@This()) void {}
         pub inline fn end(_: *@This(), _: u32, _: u64) void {}
+        pub inline fn cancel(_: *@This()) void {}
     };
 
     pub inline fn isEnabled() bool {
@@ -157,10 +247,12 @@ pub const NoopTelemetry = struct {
 };
 
 /// Injects an explicit monotonic clock for telemetry timestamps (e.g. `ManualClock`
-/// in deterministic tests or a host JS timer in WASM). Pass `null` to restore
-/// the native default.
+/// in deterministic tests or a host JS timer in WASM). Pass `null` to restore native default.
 pub fn setClock(clock: ?platform_clock.Clock) void {
+    clock_mutex.lock();
+    defer clock_mutex.unlock();
     injected_clock = clock;
+    has_injected_clock.store(clock != null, .release);
 }
 
 const Registry = struct {
@@ -169,6 +261,7 @@ const Registry = struct {
     block_head: usize = 0,
     block_count: usize = 0,
     total_blocks_recorded: u64 = 0,
+    lifetime_stages: BlockStageProfile = .{},
 
     rpc_methods: [MAX_RPC_METHODS]RpcMethodStats = undefined,
     rpc_method_count: usize = 0,
@@ -176,6 +269,7 @@ const Registry = struct {
     traces: [MAX_TRACE_EVENTS]TraceEvent = undefined,
     trace_head: usize = 0,
     trace_count: usize = 0,
+    next_span_id: u64 = 1,
 
     trace_file_path_buf: [512]u8 = undefined,
     trace_file_path_len: usize = 0,
@@ -183,19 +277,39 @@ const Registry = struct {
 
 var global_registry: Registry = .{};
 
-/// Thread-local active block profile pointer so nested calls (`HostAdapter`,
-/// `computeAccountStorageRoot`, `evm_backend`) accumulate counters & timings
+/// Thread-local active block profile pointer so nested calls accumulate timings
 /// without changing every intermediate function signature.
 threadlocal var tls_active_block: ?*BlockStageProfile = null;
 
 pub inline fn isEnabled() bool {
+    if (comptime builtin.target.cpu.arch.isWasm()) return false;
     return enabled_flag.load(.monotonic);
 }
 
-pub fn setEnabled(on: bool) void {
-    if (on and start_ns_ref == 0) {
-        start_ns_ref = nowNs();
+fn currentWallUnixNs() u64 {
+    if (builtin.os.tag == .wasi or builtin.target.cpu.arch.isWasm()) return 0;
+    const ts = std.time.nanoTimestamp();
+    return if (ts > 0) @intCast(@min(ts, std.math.maxInt(u64))) else 0;
+}
+
+fn anchorClockOrigin(force: bool) void {
+    if (!force and loadStartNsRef() != 0) return;
+    const mono = @as(i64, @intCast(@min(@max(nowNs(), 1), std.math.maxInt(i64))));
+    if (comptime has_u64_atomics) {
+        if (force) {
+            start_ns_ref.store(mono, .release);
+            wall_origin_ns.store(currentWallUnixNs(), .release);
+        } else if (start_ns_ref.cmpxchgStrong(0, mono, .acq_rel, .acquire) == null) {
+            wall_origin_ns.store(currentWallUnixNs(), .release);
+        }
+    } else {
+        start_ns_ref = mono;
+        wall_origin_ns = currentWallUnixNs();
     }
+}
+
+pub fn setEnabled(on: bool) void {
+    if (on) anchorClockOrigin(false);
     enabled_flag.store(on, .release);
 }
 
@@ -213,7 +327,7 @@ pub fn setTraceFilePath(path: []const u8) void {
 }
 
 pub fn initFromEnv() void {
-    if (builtin.os.tag == .wasi) return;
+    if (builtin.os.tag == .wasi or builtin.target.cpu.arch.isWasm()) return;
     if (std.posix.getenv(PROFILE_ENV_VAR)) |val| {
         if (val.len > 0 and !std.mem.eql(u8, val, "0") and !std.ascii.eqlIgnoreCase(val, "false")) {
             setEnabled(true);
@@ -223,9 +337,7 @@ pub fn initFromEnv() void {
         }
     }
     if (std.posix.getenv(TRACE_FILE_ENV_VAR)) |path| {
-        if (path.len > 0) {
-            setTraceFilePath(path);
-        }
+        if (path.len > 0) setTraceFilePath(path);
     }
 }
 
@@ -235,15 +347,25 @@ pub fn reset() void {
     global_registry.block_head = 0;
     global_registry.block_count = 0;
     global_registry.total_blocks_recorded = 0;
+    global_registry.lifetime_stages = .{};
     global_registry.rpc_method_count = 0;
     global_registry.trace_head = 0;
     global_registry.trace_count = 0;
-    start_ns_ref = nowNs();
+    anchorClockOrigin(true);
 }
 
+/// Monotonic timestamp in nanoseconds (immune to NTP wall-clock jumps).
 pub inline fn nowNs() i128 {
-    if (injected_clock) |c| return c.nowMonotonicNs();
-    if (builtin.os.tag == .wasi) return 0;
+    if (has_injected_clock.load(.acquire)) {
+        clock_mutex.lock();
+        defer clock_mutex.unlock();
+        if (injected_clock) |c| return c.nowMonotonicNs();
+    }
+    if (builtin.os.tag == .wasi or builtin.target.cpu.arch.isWasm()) return 0;
+    if (comptime builtin.os.tag == .linux or builtin.os.tag == .macos) {
+        const ts = std.posix.clock_gettime(.MONOTONIC) catch return std.time.nanoTimestamp();
+        return @as(i128, ts.sec) * std.time.ns_per_s + ts.nsec;
+    }
     return std.time.nanoTimestamp();
 }
 
@@ -283,12 +405,13 @@ pub const BlockScope = struct {
 
     pub fn end(self: *BlockScope, tx_count: usize, gas_used: u64) void {
         if (!self.active) return;
+        self.active = false;
         tls_active_block = self.prev;
         self.profile.tx_count = @intCast(@min(tx_count, std.math.maxInt(u32)));
         self.profile.gas_used = gas_used;
         self.profile.total_ns = elapsedNs(self.start_ns);
         recordBlock(self.profile);
-        recordSpan(self.profile.kind.name(), "block", self.start_ns, self.profile.total_ns, gas_used);
+        recordBlockWithStageSpans(self.profile, self.start_ns);
     }
 
     pub fn cancel(self: *BlockScope) void {
@@ -298,24 +421,113 @@ pub const BlockScope = struct {
     }
 };
 
-pub fn recordSpan(name: []const u8, cat: []const u8, start_ns: i128, dur_ns: u64, arg_val: u64) void {
-    if (!isEnabled()) return;
-    const rel_ns: u64 = if (start_ns > start_ns_ref) @intCast(@min(start_ns - start_ns_ref, std.math.maxInt(u64))) else 0;
-    const tid: u64 = if (builtin.single_threaded or builtin.os.tag == .wasi) 1 else @intCast(std.Thread.getCurrentId());
+fn currentTid() u32 {
+    if (builtin.single_threaded or builtin.os.tag == .wasi or builtin.target.cpu.arch.isWasm()) return 1;
+    return @truncate(std.Thread.getCurrentId());
+}
+
+fn relNsFromStart(ts_ns: i128) u64 {
+    const origin: i128 = loadStartNsRef();
+    if (origin == 0 or ts_ns <= origin) return 0;
+    return @intCast(@min(ts_ns - origin, std.math.maxInt(u64)));
+}
+
+fn appendTraceLocked(
+    name_slice: []const u8,
+    cat: TraceCategory,
+    ts_ns: u64,
+    dur_ns: u64,
+    parent_span_id: u64,
+    arg_val: u64,
+    block_number: u64,
+    tid: u32,
+    is_error: bool,
+) u64 {
+    const id = global_registry.next_span_id;
+    global_registry.next_span_id +%= 1;
+    if (global_registry.next_span_id == 0) global_registry.next_span_id = 1;
+    global_registry.traces[global_registry.trace_head] = .{
+        .name_ptr = name_slice.ptr,
+        .name_len = @intCast(@min(name_slice.len, std.math.maxInt(u16))),
+        .cat = cat,
+        .ts_ns = ts_ns,
+        .dur_ns = dur_ns,
+        .span_id = id,
+        .parent_span_id = parent_span_id,
+        .arg_val = arg_val,
+        .block_number = block_number,
+        .tid = tid,
+        .is_error = is_error,
+    };
+    global_registry.trace_head = (global_registry.trace_head + 1) % MAX_TRACE_EVENTS;
+    if (global_registry.trace_count < MAX_TRACE_EVENTS) global_registry.trace_count += 1;
+    return id;
+}
+
+pub fn recordSpan(name_slice: []const u8, cat: TraceCategory, start_ns: i128, dur_ns: u64, arg_val: u64) u64 {
+    if (!isEnabled()) return 0;
+    const rel_ns = relNsFromStart(start_ns);
+    const tid = currentTid();
+    global_registry.mutex.lock();
+    defer global_registry.mutex.unlock();
+    return appendTraceLocked(name_slice, cat, rel_ns, dur_ns, 0, arg_val, 0, tid, false);
+}
+
+fn recordBlockWithStageSpans(profile: BlockStageProfile, start_ns: i128) void {
+    const rel_start = relNsFromStart(start_ns);
+    const tid = currentTid();
+    const stages = [_]struct { label: []const u8, dur: u64, nested_in_prev: bool }{
+        .{ .label = "header_check", .dur = profile.header_check_ns, .nested_in_prev = false },
+        .{ .label = "state_replay", .dur = profile.state_replay_ns, .nested_in_prev = false },
+        .{ .label = "tx_decode", .dur = profile.tx_decode_ns, .nested_in_prev = false },
+        .{ .label = "sig_recovery", .dur = profile.sig_recovery_ns, .nested_in_prev = false },
+        .{ .label = "system_calls_pre", .dur = profile.system_calls_pre_ns, .nested_in_prev = false },
+        .{ .label = "tx_validate", .dur = profile.tx_validate_ns, .nested_in_prev = false },
+        .{ .label = "evm_exec", .dur = profile.evm_exec_ns, .nested_in_prev = false },
+        .{ .label = "host_state", .dur = profile.host_state_ns, .nested_in_prev = true },
+        .{ .label = "withdrawals", .dur = profile.withdrawals_ns, .nested_in_prev = false },
+        .{ .label = "system_calls_post", .dur = profile.system_calls_post_ns, .nested_in_prev = false },
+        .{ .label = "prune_empty", .dur = profile.prune_empty_ns, .nested_in_prev = false },
+        .{ .label = "txs_root", .dur = profile.txs_root_ns, .nested_in_prev = false },
+        .{ .label = "receipts_root", .dur = profile.receipts_root_ns, .nested_in_prev = false },
+        .{ .label = "storage_roots", .dur = profile.storage_roots_ns, .nested_in_prev = false },
+        .{ .label = "state_root", .dur = profile.state_root_ns, .nested_in_prev = false },
+        .{ .label = "persist", .dur = profile.persist_ns, .nested_in_prev = false },
+    };
 
     global_registry.mutex.lock();
     defer global_registry.mutex.unlock();
-    global_registry.traces[global_registry.trace_head] = .{
-        .name = name,
-        .cat = cat,
-        .ts_ns = rel_ns,
-        .dur_ns = dur_ns,
-        .tid = tid,
-        .arg_val = arg_val,
-    };
-    global_registry.trace_head = (global_registry.trace_head + 1) % MAX_TRACE_EVENTS;
-    if (global_registry.trace_count < MAX_TRACE_EVENTS) {
-        global_registry.trace_count += 1;
+    const block_span_id = appendTraceLocked(
+        profile.kind.name(),
+        .block,
+        rel_start,
+        profile.total_ns,
+        0,
+        profile.gas_used,
+        profile.block_number,
+        tid,
+        false,
+    );
+    var cursor: u64 = rel_start;
+    var prev_start: u64 = rel_start;
+    for (stages) |st| {
+        if (st.dur == 0) continue;
+        const st_start = if (st.nested_in_prev) prev_start else cursor;
+        _ = appendTraceLocked(
+            st.label,
+            .stage,
+            st_start,
+            st.dur,
+            block_span_id,
+            profile.gas_used,
+            profile.block_number,
+            tid,
+            false,
+        );
+        if (!st.nested_in_prev) {
+            prev_start = st_start;
+            cursor +|= st.dur;
+        }
     }
 }
 
@@ -330,38 +542,50 @@ pub fn recordBlock(profile: BlockStageProfile) void {
             global_registry.block_count += 1;
         }
         global_registry.total_blocks_recorded += 1;
+        global_registry.lifetime_stages.addFrom(profile);
     }
-    if (log_blocks_flag.load(.monotonic) and builtin.os.tag != .wasi) {
-        var buf: [1024]u8 = undefined;
-        const line = std.fmt.bufPrint(
-            &buf,
-            "[zevm-profile] kind={s} block={} txs={} gas={} total_us={d:.1} mgas_s={d:.1} | replay_us={d:.1} decode_us={d:.1} sig_us={d:.1} sys_us={d:.1} evm_us={d:.1} host_us={d:.1} txs_root_us={d:.1} rcpt_root_us={d:.1} stor_trie_us={d:.1} state_trie_us={d:.1} persist_us={d:.1} | sload={} sstore={} evm_reuse={}/{}\n",
-            .{
-                profile.kind.name(),
-                profile.block_number,
-                profile.tx_count,
-                profile.gas_used,
-                @as(f64, @floatFromInt(profile.total_ns)) / 1_000.0,
-                profile.mgasPerSec(),
-                @as(f64, @floatFromInt(profile.state_replay_ns)) / 1_000.0,
-                @as(f64, @floatFromInt(profile.tx_decode_ns)) / 1_000.0,
-                @as(f64, @floatFromInt(profile.sig_recovery_ns)) / 1_000.0,
-                @as(f64, @floatFromInt(profile.system_calls_pre_ns + profile.system_calls_post_ns)) / 1_000.0,
-                @as(f64, @floatFromInt(profile.evm_exec_ns)) / 1_000.0,
-                @as(f64, @floatFromInt(profile.host_state_ns)) / 1_000.0,
-                @as(f64, @floatFromInt(profile.txs_root_ns)) / 1_000.0,
-                @as(f64, @floatFromInt(profile.receipts_root_ns)) / 1_000.0,
-                @as(f64, @floatFromInt(profile.storage_roots_ns)) / 1_000.0,
-                @as(f64, @floatFromInt(profile.state_root_ns)) / 1_000.0,
-                @as(f64, @floatFromInt(profile.persist_ns)) / 1_000.0,
-                profile.host_sload_count,
-                profile.host_sstore_count,
-                profile.evm_instances_reused,
-                profile.evm_instances_reused + profile.evm_instances_created,
-            },
-        ) catch return;
-        std.fs.File.stderr().writeAll(line) catch return;
+    if (log_blocks_flag.load(.monotonic) and builtin.os.tag != .wasi and !builtin.target.cpu.arch.isWasm()) {
+        logBlockProfileStderr(profile);
     }
+}
+
+fn logBlockProfileStderr(profile: BlockStageProfile) void {
+    var buf: [1024]u8 = undefined;
+    const line = std.fmt.bufPrint(
+        &buf,
+        "[zevm-profile] kind={s} block={} txs={} gas={} total_us={d:.1} mgas_s={d:.1} | " ++
+            "replay_us={d:.1} decode_us={d:.1} sig_us={d:.1} sys_us={d:.1} evm_us={d:.1} host_us={d:.1} " ++
+            "txs_root_us={d:.1} rcpt_root_us={d:.1} stor_trie_us={d:.1} state_trie_us={d:.1} persist_us={d:.1} | " ++
+            "sload={} sstore={} evm_reuse={}/{}\n",
+        .{
+            profile.kind.name(),                                          profile.block_number,
+            profile.tx_count,                                             profile.gas_used,
+            @as(f64, @floatFromInt(profile.total_ns)) / 1_000.0,          profile.mgasPerSec(),
+            @as(f64, @floatFromInt(profile.state_replay_ns)) / 1_000.0,   @as(f64, @floatFromInt(profile.tx_decode_ns)) / 1_000.0,
+            @as(f64, @floatFromInt(profile.sig_recovery_ns)) / 1_000.0,   @as(f64, @floatFromInt(profile.system_calls_pre_ns + profile.system_calls_post_ns)) / 1_000.0,
+            @as(f64, @floatFromInt(profile.evm_exec_ns)) / 1_000.0,       @as(f64, @floatFromInt(profile.host_state_ns)) / 1_000.0,
+            @as(f64, @floatFromInt(profile.txs_root_ns)) / 1_000.0,       @as(f64, @floatFromInt(profile.receipts_root_ns)) / 1_000.0,
+            @as(f64, @floatFromInt(profile.storage_roots_ns)) / 1_000.0,  @as(f64, @floatFromInt(profile.state_root_ns)) / 1_000.0,
+            @as(f64, @floatFromInt(profile.persist_ns)) / 1_000.0,        profile.host_sload_count,
+            profile.host_sstore_count,                                    profile.evm_instances_reused,
+            profile.evm_instances_reused + profile.evm_instances_created,
+        },
+    ) catch return;
+    std.fs.File.stderr().writeAll(line) catch return;
+}
+
+/// Sanitizes an arbitrary RPC method name to safe ASCII label characters `[A-Za-z0-9_.:/-]`.
+pub fn sanitizeMethodLabel(method: []const u8, out: *[64]u8) []const u8 {
+    if (method.len == 0) {
+        @memcpy(out[0..OVERFLOW_METHOD_NAME.len], OVERFLOW_METHOD_NAME);
+        return out[0..OVERFLOW_METHOD_NAME.len];
+    }
+    const n = @min(method.len, out.len);
+    for (method[0..n], 0..) |ch, i| {
+        const ok = std.ascii.isAlphanumeric(ch) or ch == '_' or ch == '.' or ch == ':' or ch == '/' or ch == '-';
+        out[i] = if (ok) ch else '_';
+    }
+    return out[0..n];
 }
 
 pub fn recordRpc(
@@ -373,41 +597,57 @@ pub fn recordRpc(
     is_error: bool,
 ) void {
     if (!isEnabled()) return;
+    var clean_buf: [64]u8 = undefined;
+    const clean = sanitizeMethodLabel(method, &clean_buf);
     const bucket: usize = if (total_ns == 0) 0 else @min(HIST_BUCKETS - 1, @as(usize, 63 - @clz(total_ns)));
+    const end_mono = nowNs();
+    const rel_end = relNsFromStart(end_mono);
+    const rel_start = rel_end -| total_ns;
+    const tid = currentTid();
 
     global_registry.mutex.lock();
     defer global_registry.mutex.unlock();
 
-    var target: ?*RpcMethodStats = null;
-    for (global_registry.rpc_methods[0..global_registry.rpc_method_count]) |*entry| {
-        if (std.mem.eql(u8, entry.methodName(), method)) {
-            target = entry;
-            break;
-        }
-    }
-    if (target == null and global_registry.rpc_method_count < MAX_RPC_METHODS) {
-        var slot = &global_registry.rpc_methods[global_registry.rpc_method_count];
-        slot.* = .{};
-        const len = @min(method.len, slot.name_buf.len);
-        @memcpy(slot.name_buf[0..len], method[0..len]);
-        slot.name_len = @intCast(len);
-        global_registry.rpc_method_count += 1;
-        target = slot;
-    }
-    if (target) |s| {
-        s.count += 1;
-        if (is_error) s.errors += 1;
-        s.total_ns +|= total_ns;
-        s.min_ns = @min(s.min_ns, total_ns);
-        s.max_ns = @max(s.max_ns, total_ns);
-        s.parse_ns +|= parse_ns;
-        s.dispatch_ns +|= dispatch_ns;
-        s.serialize_ns +|= serialize_ns;
-        s.buckets[bucket] += 1;
-    }
+    const slot = findOrCreateRpcSlotLocked(clean);
+    slot.count += 1;
+    if (is_error) slot.errors += 1;
+    slot.total_ns +|= total_ns;
+    slot.min_ns = @min(slot.min_ns, total_ns);
+    slot.max_ns = @max(slot.max_ns, total_ns);
+    slot.parse_ns +|= parse_ns;
+    slot.dispatch_ns +|= dispatch_ns;
+    slot.serialize_ns +|= serialize_ns;
+    slot.buckets[bucket] += 1;
+
+    // Emit a live RPC span pointing into the stable `slot.name_buf` storage.
+    _ = appendTraceLocked(slot.methodName(), .rpc, rel_start, total_ns, 0, dispatch_ns, 0, tid, is_error);
 }
 
-/// Export full telemetry snapshot as JSON (used by `zevm_telemetry` RPC).
+fn findOrCreateRpcSlotLocked(clean: []const u8) *RpcMethodStats {
+    const reserve_cap = MAX_RPC_METHODS - 1;
+    for (global_registry.rpc_methods[0..global_registry.rpc_method_count]) |*entry| {
+        if (std.mem.eql(u8, entry.methodName(), clean)) return entry;
+    }
+    if (global_registry.rpc_method_count < reserve_cap) {
+        return allocRpcSlotLocked(clean);
+    }
+    for (global_registry.rpc_methods[0..global_registry.rpc_method_count]) |*entry| {
+        if (std.mem.eql(u8, entry.methodName(), OVERFLOW_METHOD_NAME)) return entry;
+    }
+    return allocRpcSlotLocked(OVERFLOW_METHOD_NAME);
+}
+
+fn allocRpcSlotLocked(label: []const u8) *RpcMethodStats {
+    const slot = &global_registry.rpc_methods[global_registry.rpc_method_count];
+    slot.* = .{};
+    const len = @min(label.len, slot.name_buf.len);
+    @memcpy(slot.name_buf[0..len], label[0..len]);
+    slot.name_len = @intCast(len);
+    global_registry.rpc_method_count += 1;
+    return slot;
+}
+
+/// Export full telemetry snapshot as JSON (used by `zevm_telemetry` RPC and `/debug/telemetry`).
 pub fn exportSnapshotJson(allocator: std.mem.Allocator) ![]u8 {
     global_registry.mutex.lock();
     defer global_registry.mutex.unlock();
@@ -421,47 +661,17 @@ pub fn exportSnapshotJson(allocator: std.mem.Allocator) ![]u8 {
         global_registry.total_blocks_recorded,
     });
 
-    // Aggregate summary across retained blocks
     var sum = BlockStageProfile{};
     const count = global_registry.block_count;
     const oldest = if (count == MAX_RECENT_BLOCKS) global_registry.block_head else 0;
     for (0..count) |i| {
-        const b = global_registry.blocks[(oldest + i) % MAX_RECENT_BLOCKS];
-        sum.tx_count +|= b.tx_count;
-        sum.gas_used +|= b.gas_used;
-        sum.header_check_ns +|= b.header_check_ns;
-        sum.state_replay_ns +|= b.state_replay_ns;
-        sum.tx_decode_ns +|= b.tx_decode_ns;
-        sum.sig_recovery_ns +|= b.sig_recovery_ns;
-        sum.system_calls_pre_ns +|= b.system_calls_pre_ns;
-        sum.tx_validate_ns +|= b.tx_validate_ns;
-        sum.evm_exec_ns +|= b.evm_exec_ns;
-        sum.host_state_ns +|= b.host_state_ns;
-        sum.withdrawals_ns +|= b.withdrawals_ns;
-        sum.system_calls_post_ns +|= b.system_calls_post_ns;
-        sum.prune_empty_ns +|= b.prune_empty_ns;
-        sum.txs_root_ns +|= b.txs_root_ns;
-        sum.receipts_root_ns +|= b.receipts_root_ns;
-        sum.storage_roots_ns +|= b.storage_roots_ns;
-        sum.state_root_ns +|= b.state_root_ns;
-        sum.persist_ns +|= b.persist_ns;
-        sum.total_ns +|= b.total_ns;
-        sum.host_sload_count +|= b.host_sload_count;
-        sum.host_sstore_count +|= b.host_sstore_count;
-        sum.host_account_reads +|= b.host_account_reads;
-        sum.host_code_reads +|= b.host_code_reads;
-        sum.storage_root_cache_hits +|= b.storage_root_cache_hits;
-        sum.storage_root_cache_misses +|= b.storage_root_cache_misses;
-        sum.storage_trie_incremental_hits +|= b.storage_trie_incremental_hits;
-        sum.account_trie_incremental_updates +|= b.account_trie_incremental_updates;
-        sum.code_hash_cache_hits +|= b.code_hash_cache_hits;
-        sum.code_hash_cache_misses +|= b.code_hash_cache_misses;
-        sum.evm_instances_created +|= b.evm_instances_created;
-        sum.evm_instances_reused +|= b.evm_instances_reused;
+        sum.addFrom(global_registry.blocks[(oldest + i) % MAX_RECENT_BLOCKS]);
     }
 
     try w.writeAll("\"summary\":");
     try writeBlockJson(w, sum);
+    try w.writeAll(",\"lifetimeSummary\":");
+    try writeBlockJson(w, global_registry.lifetime_stages);
     try w.writeAll(",\"recentBlocks\":[");
     for (0..count) |i| {
         if (i > 0) try w.writeByte(',');
@@ -470,78 +680,87 @@ pub fn exportSnapshotJson(allocator: std.mem.Allocator) ![]u8 {
     try w.writeAll("],\"rpcMethods\":{");
     for (global_registry.rpc_methods[0..global_registry.rpc_method_count], 0..) |*m, i| {
         if (i > 0) try w.writeByte(',');
-        const mean_ns: u64 = if (m.count > 0) m.total_ns / m.count else 0;
-        try w.print(
-            "\"{s}\":{{\"count\":{},\"errors\":{},\"totalNs\":{},\"meanNs\":{},\"minNs\":{},\"maxNs\":{},\"p50Ns\":{},\"p95Ns\":{},\"p99Ns\":{},\"parseNs\":{},\"dispatchNs\":{},\"serializeNs\":{}}}",
-            .{
-                m.methodName(),
-                m.count,
-                m.errors,
-                m.total_ns,
-                mean_ns,
-                if (m.count > 0) m.min_ns else 0,
-                m.max_ns,
-                m.percentileNs(0.50),
-                m.percentileNs(0.95),
-                m.percentileNs(0.99),
-                m.parse_ns,
-                m.dispatch_ns,
-                m.serialize_ns,
-            },
-        );
+        try writeRpcMethodJson(w, m);
     }
     try w.writeAll("}}");
     return out.toOwnedSlice(allocator);
 }
 
-fn writeBlockJson(w: anytype, b: BlockStageProfile) !void {
+fn writeRpcMethodJson(w: anytype, m: *const RpcMethodStats) !void {
+    const mean_ns: u64 = if (m.count > 0) m.total_ns / m.count else 0;
+    try writeJsonString(w, m.methodName());
     try w.print(
-        "{{\"kind\":\"{s}\",\"blockNumber\":{},\"txCount\":{},\"gasUsed\":{},\"mgasPerSec\":{d:.2},\"stagesNs\":{{\"headerCheck\":{},\"stateReplay\":{},\"txDecode\":{},\"sigRecovery\":{},\"systemCallsPre\":{},\"txValidate\":{},\"evmExec\":{},\"hostState\":{},\"withdrawals\":{},\"systemCallsPost\":{},\"pruneEmpty\":{},\"txsRoot\":{},\"receiptsRoot\":{},\"storageRoots\":{},\"stateRoot\":{},\"persist\":{},\"total\":{}}},",
+        ":{{\"count\":{},\"errors\":{},\"totalNs\":{},\"meanNs\":{},\"minNs\":{},\"maxNs\":{}," ++
+            "\"p50Ns\":{},\"p95Ns\":{},\"p99Ns\":{},\"parseNs\":{},\"dispatchNs\":{},\"serializeNs\":{}}}",
         .{
-            b.kind.name(),
-            b.block_number,
-            b.tx_count,
-            b.gas_used,
-            b.mgasPerSec(),
-            b.header_check_ns,
-            b.state_replay_ns,
-            b.tx_decode_ns,
-            b.sig_recovery_ns,
-            b.system_calls_pre_ns,
-            b.tx_validate_ns,
-            b.evm_exec_ns,
-            b.host_state_ns,
-            b.withdrawals_ns,
-            b.system_calls_post_ns,
-            b.prune_empty_ns,
-            b.txs_root_ns,
-            b.receipts_root_ns,
-            b.storage_roots_ns,
-            b.state_root_ns,
-            b.persist_ns,
-            b.total_ns,
-        },
-    );
-    try w.print(
-        "\"counters\":{{\"hostSload\":{},\"hostSstore\":{},\"hostAccountReads\":{},\"hostCodeReads\":{},\"storageRootCacheHits\":{},\"storageRootCacheMisses\":{},\"storageTrieIncrementalHits\":{},\"accountTrieIncrementalUpdates\":{},\"codeHashCacheHits\":{},\"codeHashCacheMisses\":{},\"evmCreated\":{},\"evmReused\":{}}}}}",
-        .{
-            b.host_sload_count,
-            b.host_sstore_count,
-            b.host_account_reads,
-            b.host_code_reads,
-            b.storage_root_cache_hits,
-            b.storage_root_cache_misses,
-            b.storage_trie_incremental_hits,
-            b.account_trie_incremental_updates,
-            b.code_hash_cache_hits,
-            b.code_hash_cache_misses,
-            b.evm_instances_created,
-            b.evm_instances_reused,
+            m.count,
+            m.errors,
+            m.total_ns,
+            mean_ns,
+            if (m.count > 0) m.min_ns else 0,
+            m.max_ns,
+            m.percentileNs(0.50),
+            m.percentileNs(0.95),
+            m.percentileNs(0.99),
+            m.parse_ns,
+            m.dispatch_ns,
+            m.serialize_ns,
         },
     );
 }
 
-/// Export recorded spans in Chrome Trace Event Format (loadable in Perfetto UI).
+fn writeBlockJson(w: anytype, b: BlockStageProfile) !void {
+    try w.print(
+        "{{\"kind\":\"{s}\",\"blockNumber\":{},\"txCount\":{},\"gasUsed\":{},\"mgasPerSec\":{d:.2}," ++
+            "\"stagesNs\":{{\"headerCheck\":{},\"stateReplay\":{},\"txDecode\":{},\"sigRecovery\":{}," ++
+            "\"systemCallsPre\":{},\"txValidate\":{},\"evmExec\":{},\"hostState\":{},\"withdrawals\":{}," ++
+            "\"systemCallsPost\":{},\"pruneEmpty\":{},\"txsRoot\":{},\"receiptsRoot\":{},\"storageRoots\":{}," ++
+            "\"stateRoot\":{},\"persist\":{},\"total\":{}}},",
+        .{
+            b.kind.name(),     b.block_number,        b.tx_count,             b.gas_used,
+            b.mgasPerSec(),    b.header_check_ns,     b.state_replay_ns,      b.tx_decode_ns,
+            b.sig_recovery_ns, b.system_calls_pre_ns, b.tx_validate_ns,       b.evm_exec_ns,
+            b.host_state_ns,   b.withdrawals_ns,      b.system_calls_post_ns, b.prune_empty_ns,
+            b.txs_root_ns,     b.receipts_root_ns,    b.storage_roots_ns,     b.state_root_ns,
+            b.persist_ns,      b.total_ns,
+        },
+    );
+    try w.print(
+        "\"counters\":{{\"hostSload\":{},\"hostSstore\":{},\"hostAccountReads\":{},\"hostCodeReads\":{}," ++
+            "\"storageRootCacheHits\":{},\"storageRootCacheMisses\":{},\"storageTrieIncrementalHits\":{}," ++
+            "\"accountTrieIncrementalUpdates\":{},\"codeHashCacheHits\":{},\"codeHashCacheMisses\":{}," ++
+            "\"evmCreated\":{},\"evmReused\":{}}}}}",
+        .{
+            b.host_sload_count,              b.host_sstore_count,                b.host_account_reads,
+            b.host_code_reads,               b.storage_root_cache_hits,          b.storage_root_cache_misses,
+            b.storage_trie_incremental_hits, b.account_trie_incremental_updates, b.code_hash_cache_hits,
+            b.code_hash_cache_misses,        b.evm_instances_created,            b.evm_instances_reused,
+        },
+    );
+}
+
+pub fn writeJsonString(w: anytype, raw: []const u8) !void {
+    try w.writeByte('"');
+    for (raw) |c| {
+        switch (c) {
+            '"' => try w.writeAll("\\\""),
+            '\\' => try w.writeAll("\\\\"),
+            '\n' => try w.writeAll("\\n"),
+            '\r' => try w.writeAll("\\r"),
+            '\t' => try w.writeAll("\\t"),
+            else => {
+                if (c < 0x20) {
+                    try w.print("\\u{x:0>4}", .{c});
+                } else {
+                    try w.writeByte(c);
+                }
+            },
+        }
+    }
+    try w.writeByte('"');
+}
+
+/// Export recorded block, stage, and RPC spans in Chrome Trace Event Format (Perfetto UI).
 pub fn exportChromeTraceJson(allocator: std.mem.Allocator) ![]u8 {
     global_registry.mutex.lock();
     defer global_registry.mutex.unlock();
@@ -556,15 +775,22 @@ pub fn exportChromeTraceJson(allocator: std.mem.Allocator) ![]u8 {
     for (0..count) |i| {
         if (i > 0) try w.writeByte(',');
         const ev = global_registry.traces[(oldest + i) % MAX_TRACE_EVENTS];
+        try w.writeAll("{\"name\":");
+        try writeJsonString(w, ev.name());
+        try w.writeAll(",\"cat\":");
+        try writeJsonString(w, ev.catName());
         try w.print(
-            "{{\"name\":\"{s}\",\"cat\":\"{s}\",\"ph\":\"X\",\"ts\":{d:.3},\"dur\":{d:.3},\"pid\":1,\"tid\":{},\"args\":{{\"val\":{}}}}}",
+            ",\"ph\":\"X\",\"ts\":{d:.3},\"dur\":{d:.3},\"pid\":1,\"tid\":{}," ++
+                "\"args\":{{\"spanId\":{},\"parentSpanId\":{},\"blockNumber\":{},\"val\":{},\"isError\":{}}}}}",
             .{
-                ev.name,
-                ev.cat,
                 @as(f64, @floatFromInt(ev.ts_ns)) / 1_000.0,
                 @as(f64, @floatFromInt(ev.dur_ns)) / 1_000.0,
                 ev.tid,
+                ev.span_id,
+                ev.parent_span_id,
+                ev.block_number,
                 ev.arg_val,
+                ev.is_error,
             },
         );
     }
@@ -572,61 +798,48 @@ pub fn exportChromeTraceJson(allocator: std.mem.Allocator) ![]u8 {
     return out.toOwnedSlice(allocator);
 }
 
-pub const MetricsSnapshot = struct {
+/// Lightweight mutex-synchronized snapshot for Prometheus `/metrics` scrapes (no trace ring copy).
+pub const PrometheusSnapshot = struct {
     enabled: bool = false,
     total_blocks_recorded: u64 = 0,
-    summary: BlockStageProfile = .{},
+    lifetime_stages: BlockStageProfile = .{},
     last_block: ?BlockStageProfile = null,
     rpc_methods: [MAX_RPC_METHODS]RpcMethodStats = undefined,
     rpc_method_count: usize = 0,
-    traces: [MAX_TRACE_EVENTS]TraceEvent = undefined,
-    trace_count: usize = 0,
-    start_ns_ref: i128 = 0,
 };
 
-/// Copies a lock-free snapshot of telemetry aggregates, RPC histograms, and
-/// recent trace spans for Prometheus `/metrics` and OpenTelemetry OTLP export.
-pub fn copyMetricsSnapshot(out: *MetricsSnapshot) void {
+/// Copies a mutex-synchronized snapshot of monotonic lifetime stage totals and RPC stats.
+pub fn copyPrometheusSnapshot(out: *PrometheusSnapshot) void {
     global_registry.mutex.lock();
     defer global_registry.mutex.unlock();
 
     out.* = .{
         .enabled = isEnabled(),
         .total_blocks_recorded = global_registry.total_blocks_recorded,
+        .lifetime_stages = global_registry.lifetime_stages,
         .rpc_method_count = global_registry.rpc_method_count,
-        .start_ns_ref = start_ns_ref,
     };
-
-    const bcount = global_registry.block_count;
-    const boldest = if (bcount == MAX_RECENT_BLOCKS) global_registry.block_head else 0;
-    for (0..bcount) |i| {
-        const b = global_registry.blocks[(boldest + i) % MAX_RECENT_BLOCKS];
-        out.summary.tx_count +|= b.tx_count;
-        out.summary.gas_used +|= b.gas_used;
-        out.summary.header_check_ns +|= b.header_check_ns;
-        out.summary.state_replay_ns +|= b.state_replay_ns;
-        out.summary.tx_decode_ns +|= b.tx_decode_ns;
-        out.summary.sig_recovery_ns +|= b.sig_recovery_ns;
-        out.summary.system_calls_pre_ns +|= b.system_calls_pre_ns;
-        out.summary.tx_validate_ns +|= b.tx_validate_ns;
-        out.summary.evm_exec_ns +|= b.evm_exec_ns;
-        out.summary.host_state_ns +|= b.host_state_ns;
-        out.summary.withdrawals_ns +|= b.withdrawals_ns;
-        out.summary.system_calls_post_ns +|= b.system_calls_post_ns;
-        out.summary.prune_empty_ns +|= b.prune_empty_ns;
-        out.summary.txs_root_ns +|= b.txs_root_ns;
-        out.summary.receipts_root_ns +|= b.receipts_root_ns;
-        out.summary.storage_roots_ns +|= b.storage_roots_ns;
-        out.summary.state_root_ns +|= b.state_root_ns;
-        out.summary.persist_ns +|= b.persist_ns;
-        out.summary.total_ns +|= b.total_ns;
-        if (i + 1 == bcount) out.last_block = b;
+    if (global_registry.block_count > 0) {
+        const last_idx = (global_registry.block_head + MAX_RECENT_BLOCKS - 1) % MAX_RECENT_BLOCKS;
+        out.last_block = global_registry.blocks[last_idx];
     }
-
     for (0..global_registry.rpc_method_count) |i| {
         out.rpc_methods[i] = global_registry.rpc_methods[i];
     }
+}
 
+/// Mutex-synchronized snapshot of trace spans and wall-clock origin for OTLP export.
+pub const TraceSnapshot = struct {
+    traces: [MAX_TRACE_EVENTS]TraceEvent = undefined,
+    trace_count: usize = 0,
+    wall_origin_ns: u64 = 0,
+};
+
+pub fn copyTraceSnapshot(out: *TraceSnapshot) void {
+    global_registry.mutex.lock();
+    defer global_registry.mutex.unlock();
+
+    out.wall_origin_ns = loadWallOriginNs();
     const tcount = global_registry.trace_count;
     const toldest = if (tcount == MAX_TRACE_EVENTS) global_registry.trace_head else 0;
     out.trace_count = tcount;
@@ -635,9 +848,9 @@ pub fn copyMetricsSnapshot(out: *MetricsSnapshot) void {
     }
 }
 
-/// Flush Chrome Trace JSON to `ZEVM_TRACE_FILE` if configured.
+/// Flush Chrome Trace JSON to `ZEVM_TRACE_FILE` if configured, reporting I/O errors to stderr.
 pub fn flushTraceFileIfConfigured(allocator: std.mem.Allocator) void {
-    if (builtin.os.tag == .wasi) return;
+    if (builtin.os.tag == .wasi or builtin.target.cpu.arch.isWasm()) return;
     var path_copy: [512]u8 = undefined;
     var path_len: usize = 0;
     {
@@ -647,14 +860,30 @@ pub fn flushTraceFileIfConfigured(allocator: std.mem.Allocator) void {
         if (path_len == 0) return;
         @memcpy(path_copy[0..path_len], global_registry.trace_file_path_buf[0..path_len]);
     }
-    const json = exportChromeTraceJson(allocator) catch return;
+    const path = path_copy[0..path_len];
+    const json = exportChromeTraceJson(allocator) catch |err| {
+        reportTraceFlushError(path, err);
+        return;
+    };
     defer allocator.free(json);
-    const file = std.fs.cwd().createFile(path_copy[0..path_len], .{}) catch return;
+    const file = std.fs.cwd().createFile(path, .{}) catch |err| {
+        reportTraceFlushError(path, err);
+        return;
+    };
     defer file.close();
-    file.writeAll(json) catch return;
+    file.writeAll(json) catch |err| reportTraceFlushError(path, err);
 }
 
-test "telemetry: block profile, RPC histogram, and Chrome trace JSON roundtrip" {
+fn reportTraceFlushError(path: []const u8, err: anyerror) void {
+    var buf: [512]u8 = undefined;
+    const msg = std.fmt.bufPrint(&buf, "[zevm-telemetry] failed to flush trace file path={s} error={s}\n", .{
+        path,
+        @errorName(err),
+    }) catch return;
+    std.fs.File.stderr().writeAll(msg) catch return;
+}
+
+test "telemetry: child stage spans, RPC spans, lifetime monotonicity, and multi-second percentiles" {
     const allocator = std.testing.allocator;
     reset();
     setEnabled(true);
@@ -663,33 +892,53 @@ test "telemetry: block profile, RPC histogram, and Chrome trace JSON roundtrip" 
         reset();
     }
 
-    var scope = BlockScope.begin(.engine_new_payload, 42);
-    scope.attach();
-    if (currentBlockProfile()) |p| {
-        p.evm_exec_ns += 500_000;
-        p.sig_recovery_ns += 120_000;
-        p.state_root_ns += 250_000;
-        p.host_sload_count += 17;
-        p.storage_trie_incremental_hits += 2;
+    // Roll over MAX_RECENT_BLOCKS (256) to verify lifetime stage counters never decrease.
+    var prev_evm_ns: u64 = 0;
+    for (0..270) |i| {
+        var scope = BlockScope.begin(.engine_new_payload, i + 1);
+        scope.attach();
+        defer scope.cancel();
+        if (currentBlockProfile()) |p| {
+            p.evm_exec_ns += 500_000;
+            p.sig_recovery_ns += 120_000;
+            p.storage_roots_ns += 80_000;
+            p.state_root_ns += 250_000;
+        }
+        scope.end(10, 3_000_000);
+        const snap = try allocator.create(PrometheusSnapshot);
+        defer allocator.destroy(snap);
+        copyPrometheusSnapshot(snap);
+        try std.testing.expect(snap.lifetime_stages.evm_exec_ns >= prev_evm_ns);
+        prev_evm_ns = snap.lifetime_stages.evm_exec_ns;
     }
-    scope.end(10, 3_000_000);
+    try std.testing.expectEqual(@as(u64, 270 * 500_000), prev_evm_ns);
 
-    recordRpc("engine_newPayloadV3", 1_000_000, 50_000, 900_000, 50_000, false);
-    recordRpc("engine_newPayloadV3", 2_000_000, 60_000, 1_880_000, 60_000, false);
+    // Multi-second latency (10s) must not cap at 4.295s!
+    recordRpc("engine_newPayloadV3", 10_000_000_000, 50_000, 9_999_900_000, 50_000, false);
+    recordRpc("bad\"method\ninject", 1_000_000, 10_000, 980_000, 10_000, true);
 
     const snapshot = try exportSnapshotJson(allocator);
     defer allocator.free(snapshot);
     var parsed = try std.json.parseFromSlice(std.json.Value, allocator, snapshot, .{});
     defer parsed.deinit();
-
-    try std.testing.expect(parsed.value.object.get("enabled").?.bool);
-    try std.testing.expectEqual(@as(i64, 1), parsed.value.object.get("totalBlocksRecorded").?.integer);
     const rpc_obj = parsed.value.object.get("rpcMethods").?.object.get("engine_newPayloadV3").?.object;
-    try std.testing.expectEqual(@as(i64, 2), rpc_obj.get("count").?.integer);
+    try std.testing.expect(rpc_obj.get("p99Ns").?.integer >= 10_000_000_000);
 
     const trace = try exportChromeTraceJson(allocator);
     defer allocator.free(trace);
     var trace_parsed = try std.json.parseFromSlice(std.json.Value, allocator, trace, .{});
     defer trace_parsed.deinit();
-    try std.testing.expect(trace_parsed.value.object.get("traceEvents").?.array.items.len >= 1);
+    const events = trace_parsed.value.object.get("traceEvents").?.array.items;
+    var has_stage = false;
+    var has_rpc = false;
+    for (events) |ev| {
+        const cat = ev.object.get("cat").?.string;
+        if (std.mem.eql(u8, cat, "stage")) {
+            has_stage = true;
+            try std.testing.expect(ev.object.get("args").?.object.get("parentSpanId").?.integer > 0);
+        }
+        if (std.mem.eql(u8, cat, "rpc")) has_rpc = true;
+    }
+    try std.testing.expect(has_stage);
+    try std.testing.expect(has_rpc);
 }

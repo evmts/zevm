@@ -1,5 +1,4 @@
 import { benchSuite } from "../suite.ts"
-        S.file("//src/modexp256.zig"),
 
 const suite = benchSuite({
   name: "blob-kzg",
@@ -9,6 +8,7 @@ const suite = benchSuite({
     "src/blob_kzg.zig",
     "src/browser_kzg_setup.zig",
     "src/hardfork_schedule.zig",
+    "src/modexp256.zig",
     "src/native_precompiles.zig",
     "src/secp256k1_c.zig",
     "src/transaction_encoding.zig",

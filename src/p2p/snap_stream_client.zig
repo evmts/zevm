@@ -24,12 +24,61 @@ pub const AncestorHeader = struct {
     header_rlp: []u8,
 };
 
+pub const RoundTripReply = struct {
+    wire: []u8,
+    peer: u64,
+};
+
+pub const AccountRangeReply = struct {
+    range: snap_messages.AccountRange,
+    peer: u64,
+};
+
+pub const StorageRangesReply = struct {
+    ranges: snap_messages.StorageRanges,
+    peer: u64,
+};
+
+const UnableEntry = struct { peer: u64, root: [32]u8 };
+
 pub const SnapPeerClient = struct {
     svc: *service_mod.Service,
     link: sync_link.Link,
     timeout_ms: u64,
-    rr_cursor: usize = 0,
-    last_peer: ?u64 = null,
+    rr_cursor: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
+    unable_mutex: std.Thread.Mutex = .{},
+    unable: [64]UnableEntry = undefined,
+    unable_len: usize = 0,
+
+    fn isUnableForRoot(self: *SnapPeerClient, peer: u64, root: [32]u8) bool {
+        self.unable_mutex.lock();
+        defer self.unable_mutex.unlock();
+        for (self.unable[0..self.unable_len]) |e| {
+            if (e.peer == peer and std.mem.eql(u8, &e.root, &root)) return true;
+        }
+        return false;
+    }
+
+    fn markUnableForRoot(self: *SnapPeerClient, peer: u64, root: [32]u8) void {
+        self.unable_mutex.lock();
+        defer self.unable_mutex.unlock();
+        for (self.unable[0..self.unable_len]) |e| {
+            if (e.peer == peer and std.mem.eql(u8, &e.root, &root)) return;
+        }
+        if (self.unable_len < self.unable.len) {
+            self.unable[self.unable_len] = .{ .peer = peer, .root = root };
+            self.unable_len += 1;
+        } else {
+            self.unable[0] = .{ .peer = peer, .root = root };
+            self.unable_len = 1;
+        }
+    }
+
+    pub fn clearUnable(self: *SnapPeerClient) void {
+        self.unable_mutex.lock();
+        defer self.unable_mutex.unlock();
+        self.unable_len = 0;
+    }
 
     pub fn fetcher(self: *SnapPeerClient) snap_fetch.Fetcher {
         return .{
@@ -46,9 +95,8 @@ pub const SnapPeerClient = struct {
         return null;
     }
 
-    pub fn dropLast(self: *SnapPeerClient) void {
-        if (self.last_peer) |peer| self.link.drop(peer);
-        self.last_peer = null;
+    pub fn dropPeer(self: *SnapPeerClient, peer: u64) void {
+        self.link.drop(peer);
     }
 
     pub fn roundTrip(
@@ -56,12 +104,11 @@ pub const SnapPeerClient = struct {
         allocator: std.mem.Allocator,
         code: snap_messages.MessageCode,
         request: anytype,
-    ) !?[]u8 {
-        var ids: [32]u64 = undefined;
+    ) !?RoundTripReply {
+        var ids: [64]u64 = undefined;
         const peers = self.link.peers(true, &ids);
         if (peers.len == 0) return null;
-        const start = self.rr_cursor % peers.len;
-        self.rr_cursor +%= 1;
+        const start = self.rr_cursor.fetchAdd(1, .monotonic) % peers.len;
 
         for (0..peers.len) |offset| {
             const peer = peers[(start + offset) % peers.len];
@@ -74,8 +121,65 @@ pub const SnapPeerClient = struct {
             };
             defer allocator.free(wire);
             const reply = self.link.exchange(peer, req_id, .{ .snap = code }, wire, self.timeout_ms) orelse continue;
-            self.last_peer = peer;
-            return reply;
+            return .{ .wire = reply, .peer = peer };
+        }
+        return null;
+    }
+
+    pub fn roundTripPeer(
+        self: *SnapPeerClient,
+        allocator: std.mem.Allocator,
+        peer: u64,
+        code: snap_messages.MessageCode,
+        request: anytype,
+    ) !?[]u8 {
+        const req_id = try self.link.reserve(peer);
+        var msg = request;
+        msg.request_id = req_id;
+        const wire = msg.encode(allocator) catch |err| {
+            self.link.mailbox.cancel(req_id);
+            return err;
+        };
+        defer allocator.free(wire);
+        return self.link.exchange(peer, req_id, .{ .snap = code }, wire, self.timeout_ms);
+    }
+
+    pub fn accountRangeBounded(
+        self: *SnapPeerClient,
+        allocator: std.mem.Allocator,
+        root: [32]u8,
+        origin: [32]u8,
+        limit: [32]u8,
+        response_bytes: u64,
+    ) !?AccountRangeReply {
+        var ids: [64]u64 = undefined;
+        const peers = self.link.peers(true, &ids);
+        if (peers.len == 0) return null;
+        const start = self.rr_cursor.fetchAdd(1, .monotonic) % peers.len;
+        const req = snap_messages.GetAccountRange{
+            .request_id = 0,
+            .root = root,
+            .origin = origin,
+            .limit = limit,
+            .response_bytes = response_bytes,
+        };
+        var last_empty_peer: ?u64 = null;
+        for (0..peers.len) |offset| {
+            const peer = peers[(start + offset) % peers.len];
+            if (self.isUnableForRoot(peer, root)) continue;
+            const wire = (try self.roundTripPeer(allocator, peer, .get_account_range, req)) orelse continue;
+            defer allocator.free(wire);
+            var decoded = try snap_messages.AccountRange.decode(allocator, wire);
+            if (decoded.accounts.len == 0 and decoded.proof.len == 0) {
+                decoded.deinit(allocator);
+                self.markUnableForRoot(peer, root);
+                last_empty_peer = peer;
+                continue;
+            }
+            return .{ .range = decoded, .peer = peer };
+        }
+        if (last_empty_peer) |peer| {
+            return .{ .range = .{ .request_id = 0, .accounts = &.{}, .proof = &.{} }, .peer = peer };
         }
         return null;
     }
@@ -88,15 +192,49 @@ pub const SnapPeerClient = struct {
         response_bytes: u64,
     ) anyerror!?snap_messages.AccountRange {
         const self: *SnapPeerClient = @ptrCast(@alignCast(ctx));
-        const wire = (try self.roundTrip(allocator, .get_account_range, snap_messages.GetAccountRange{
+        const res = (try self.accountRangeBounded(allocator, root, origin, max_hash, response_bytes)) orelse return null;
+        return res.range;
+    }
+
+    pub fn storageRangesWithPeer(
+        self: *SnapPeerClient,
+        allocator: std.mem.Allocator,
+        root: [32]u8,
+        accounts: []const [32]u8,
+        origin: ?[32]u8,
+        response_bytes: u64,
+    ) !?StorageRangesReply {
+        var ids: [64]u64 = undefined;
+        const peers = self.link.peers(true, &ids);
+        if (peers.len == 0) return null;
+        const start = self.rr_cursor.fetchAdd(1, .monotonic) % peers.len;
+        const req = snap_messages.GetStorageRanges{
             .request_id = 0,
             .root = root,
+            .accounts = accounts,
             .origin = origin,
-            .limit = max_hash,
+            .limit = null,
             .response_bytes = response_bytes,
-        })) orelse return null;
-        defer allocator.free(wire);
-        return try snap_messages.AccountRange.decode(allocator, wire);
+        };
+        var last_empty_peer: ?u64 = null;
+        for (0..peers.len) |offset| {
+            const peer = peers[(start + offset) % peers.len];
+            if (self.isUnableForRoot(peer, root)) continue;
+            const wire = (try self.roundTripPeer(allocator, peer, .get_storage_ranges, req)) orelse continue;
+            defer allocator.free(wire);
+            var decoded = try snap_messages.StorageRanges.decode(allocator, wire);
+            if (decoded.slots.len == 0) {
+                decoded.deinit(allocator);
+                self.markUnableForRoot(peer, root);
+                last_empty_peer = peer;
+                continue;
+            }
+            return .{ .ranges = decoded, .peer = peer };
+        }
+        if (last_empty_peer) |peer| {
+            return .{ .ranges = .{ .request_id = 0, .slots = &.{}, .proof = &.{} }, .peer = peer };
+        }
+        return null;
     }
 
     pub fn storageRanges(
@@ -108,16 +246,8 @@ pub const SnapPeerClient = struct {
         response_bytes: u64,
     ) anyerror!?snap_messages.StorageRanges {
         const self: *SnapPeerClient = @ptrCast(@alignCast(ctx));
-        const wire = (try self.roundTrip(allocator, .get_storage_ranges, snap_messages.GetStorageRanges{
-            .request_id = 0,
-            .root = root,
-            .accounts = accounts,
-            .origin = origin,
-            .limit = null,
-            .response_bytes = response_bytes,
-        })) orelse return null;
-        defer allocator.free(wire);
-        return try snap_messages.StorageRanges.decode(allocator, wire);
+        const res = (try self.storageRangesWithPeer(allocator, root, accounts, origin, response_bytes)) orelse return null;
+        return res.ranges;
     }
 
     pub fn byteCodes(
@@ -127,13 +257,13 @@ pub const SnapPeerClient = struct {
         response_bytes: u64,
     ) anyerror!?snap_messages.ByteCodes {
         const self: *SnapPeerClient = @ptrCast(@alignCast(ctx));
-        const wire = (try self.roundTrip(allocator, .get_byte_codes, snap_messages.GetByteCodes{
+        const res = (try self.roundTrip(allocator, .get_byte_codes, snap_messages.GetByteCodes{
             .request_id = 0,
             .hashes = hashes,
             .response_bytes = response_bytes,
         })) orelse return null;
-        defer allocator.free(wire);
-        return try snap_messages.ByteCodes.decode(allocator, wire);
+        defer allocator.free(res.wire);
+        return try snap_messages.ByteCodes.decode(allocator, res.wire);
     }
 
     pub fn trieNodes(
@@ -144,22 +274,61 @@ pub const SnapPeerClient = struct {
         response_bytes: u64,
     ) anyerror!?snap_messages.TrieNodes {
         const self: *SnapPeerClient = @ptrCast(@alignCast(ctx));
-        const wire = (try self.roundTrip(allocator, .get_trie_nodes, snap_messages.GetTrieNodes{
+        const res = (try self.roundTrip(allocator, .get_trie_nodes, snap_messages.GetTrieNodes{
             .request_id = 0,
             .root = root,
             .paths = paths,
             .response_bytes = response_bytes,
         })) orelse return null;
+        defer allocator.free(res.wire);
+        return try snap_messages.TrieNodes.decode(allocator, res.wire);
+    }
+
+    pub fn probeAccountRoot(self: *SnapPeerClient, allocator: std.mem.Allocator, peer: u64, root: [32]u8) !bool {
+        const req = snap_messages.GetAccountRange{
+            .request_id = 0,
+            .root = root,
+            .origin = [_]u8{0} ** 32,
+            .limit = max_hash,
+            .response_bytes = 4096,
+        };
+        const wire = (try self.roundTripPeer(allocator, peer, .get_account_range, req)) orelse return false;
         defer allocator.free(wire);
-        return try snap_messages.TrieNodes.decode(allocator, wire);
+        var decoded = snap_messages.AccountRange.decode(allocator, wire) catch return false;
+        defer decoded.deinit(allocator);
+        return decoded.accounts.len > 0;
+    }
+
+    fn tryCandidatePivot(
+        self: *SnapPeerClient,
+        allocator: std.mem.Allocator,
+        peer: u64,
+        origin: eth68.HeaderOrigin,
+        pivot_distance: u64,
+        min_number: u64,
+        snap_peers: []const u64,
+    ) !?snap_fetch.Pivot {
+        const distances = [_]u64{ pivot_distance, 0, 64 };
+        for (distances, 0..) |dist, idx| {
+            if (idx > 0 and dist == pivot_distance) continue;
+            const p = (try self.fetchPivotFromOrigin(allocator, peer, origin, dist)) orelse continue;
+            if (p.number < min_number) continue;
+            if (try self.probeAccountRoot(allocator, peer, p.state_root)) return p;
+            for (snap_peers) |other| {
+                if (other == peer) continue;
+                if (try self.probeAccountRoot(allocator, other, p.state_root)) return p;
+            }
+        }
+        return null;
     }
 
     pub fn selectPivot(
         self: *SnapPeerClient,
         allocator: std.mem.Allocator,
         pivot_distance: u64,
+        min_number: u64,
     ) !snap_fetch.Pivot {
-        var peer_ids: [32]u64 = undefined;
+        var peer_ids: [64]u64 = undefined;
         const snap_peers = self.link.peers(true, &peer_ids);
         if (snap_peers.len == 0) return error.NoSnapPeer;
 
@@ -170,17 +339,40 @@ pub const SnapPeerClient = struct {
         };
         if (cl_target) |target| {
             for (snap_peers) |peer| {
-                if (try self.fetchPivotFromOrigin(allocator, peer, .{ .hash = target.head_hash }, pivot_distance)) |p| {
+                if (try self.tryCandidatePivot(
+                    allocator,
+                    peer,
+                    .{ .hash = target.head_hash },
+                    pivot_distance,
+                    min_number,
+                    snap_peers,
+                )) |p| {
                     return p;
                 }
             }
+            return error.NoPivot;
         }
         if (self.svc.downloader.bestHead()) |head| {
-            if (try self.fetchPivotFromOrigin(allocator, head.peer, .{ .hash = head.hash }, pivot_distance)) |p| {
+            if (try self.tryCandidatePivot(
+                allocator,
+                head.peer,
+                .{ .hash = head.hash },
+                pivot_distance,
+                min_number,
+                snap_peers,
+            )) |p| {
                 return p;
             }
             for (snap_peers) |peer| {
-                if (try self.fetchPivotFromOrigin(allocator, peer, .{ .hash = head.hash }, pivot_distance)) |p| {
+                if (peer == head.peer) continue;
+                if (try self.tryCandidatePivot(
+                    allocator,
+                    peer,
+                    .{ .hash = head.hash },
+                    pivot_distance,
+                    min_number,
+                    snap_peers,
+                )) |p| {
                     return p;
                 }
             }

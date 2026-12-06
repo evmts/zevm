@@ -11,6 +11,7 @@ const blob_fee = @import("../../blob_fee.zig");
 const mpt_proof = @import("../../mpt_proof.zig");
 const rpc_parse = @import("../parse.zig");
 const full_fallback = @import("full_chain_fallback.zig");
+const cli = @import("../../cli.zig");
 
 pub const PRUNED_HISTORY_ERROR_CODE: i32 = 4444;
 pub const MAX_FEE_HISTORY_BLOCK_COUNT: u64 = 1024;
@@ -480,7 +481,7 @@ pub fn handleWeb3ClientVersion(
     _: *const runtime.NodeRuntime,
     _: void,
 ) !std.json.Value {
-    return .{ .string = try std.fmt.allocPrint(allocator, "zevm/v0.1.0/{s}/{s}/zig0.15.2", .{
+    return .{ .string = try std.fmt.allocPrint(allocator, "zevm/v" ++ cli.VERSION ++ "/{s}/{s}/zig0.15.2", .{
         @tagName(builtin.os.tag),
         @tagName(builtin.cpu.arch),
     }) };

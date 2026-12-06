@@ -73,7 +73,18 @@ pub const Table = struct {
             bucket.appendAssumeCapacity(updated);
             return .updated;
         }
-        if (bucket.items.len >= bucket_size) return .full;
+        if (bucket.items.len >= bucket_size) {
+            if (entry.proven) {
+                for (bucket.items, 0..) |existing, idx| {
+                    if (!existing.proven) {
+                        _ = bucket.orderedRemove(idx);
+                        bucket.appendAssumeCapacity(entry);
+                        return .added;
+                    }
+                }
+            }
+            return .full;
+        }
         try bucket.ensureTotalCapacity(allocator, bucket_size);
         bucket.appendAssumeCapacity(entry);
         std.debug.assert(bucket.items.len <= bucket_size);

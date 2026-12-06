@@ -82,3 +82,79 @@ test "snap_stream_sync loopback: disk-streaming sync, ancestor headers, adopt pi
     try node_b.mineBlocks(1, 12);
     try std.testing.expectEqual(@as(u64, 4), node_b.head_block_number);
 }
+
+test "snap_stream_sync loopback: 16-way parallel account, storage, and parallel StackTrie sync" {
+    if (comptime !runtime_full.enabled) return;
+    const allocator = std.testing.allocator;
+    const no_key = enode.NodeKey{ .private_key = [_]u8{0} ** 32, .public_key = [_]u8{0} ** 64 };
+
+    var tmp_a = std.testing.tmpDir(.{});
+    defer tmp_a.cleanup();
+    const dir_a = try tmp_a.dir.realpathAlloc(allocator, ".");
+    defer allocator.free(dir_a);
+    var tmp_b = std.testing.tmpDir(.{});
+    defer tmp_b.cleanup();
+    const dir_b = try tmp_b.dir.realpathAlloc(allocator, ".");
+    defer allocator.free(dir_b);
+
+    var node_a = try runtime_mod.NodeRuntime.init(allocator, .{
+        .datadir = dir_a,
+        .storage_engine = .flat_lsm,
+        .cache_mb = 16,
+        .base_fee = 875_000_000,
+    });
+    defer node_a.deinit();
+    var node_b = try runtime_mod.NodeRuntime.init(allocator, .{
+        .datadir = dir_b,
+        .storage_engine = .flat_lsm,
+        .cache_mb = 16,
+        .base_fee = 875_000_000,
+    });
+    defer node_b.deinit();
+
+    // Seed 24 diverse accounts + contracts across multiple top-level hash nibbles.
+    for (1..25) |i| {
+        var addr_bytes = [_]u8{0} ** 20;
+        addr_bytes[19] = @intCast(i);
+        addr_bytes[0] = @intCast(i * 7);
+        const addr = primitives.Address{ .bytes = addr_bytes };
+        try node_a.setBalance(addr, @as(u256, i) * 100_000);
+        if (i % 4 == 0) {
+            try node_a.setCode(addr, "\x60\x01\x60\x00\x55\x00");
+            try node_a.setStorage(addr, i, @as(u256, 0xaa00) + i);
+        }
+    }
+    try node_a.mineBlocks(2, 12);
+    try node_a.full.?.node.flushHead(true);
+
+    const head_a = (try node_a.blockchain.getBlockByNumber(2)).?;
+    const svc_a = try loopback.startService(&node_a, &.{}, .{ .node_key = no_key, .snap = true });
+    defer svc_a.stop();
+    const svc_b = try loopback.startService(
+        &node_b,
+        &.{try loopback.enodeOf(&node_a)},
+        .{ .node_key = no_key, .auto_sync = false, .snap = true },
+    );
+    defer svc_b.stop();
+    try loopback.waitPeers(svc_b, 1);
+
+    var waits: usize = 0;
+    while (svc_b.downloader.bestHead() == null and waits < 100) : (waits += 1) {
+        std.Thread.sleep(20 * std.time.ns_per_ms);
+    }
+    const report = try snap_stream_sync.syncIntoFullNode(allocator, svc_b, .{
+        .response_bytes = 2048,
+        .ancestor_headers = 8,
+        .parallel_workers = 16,
+    });
+    try std.testing.expectEqual(@as(u64, 2), report.pivot.number);
+    try std.testing.expectEqualSlices(u8, &head_a.hash, &report.pivot.hash);
+    try std.testing.expect(report.accounts_synced >= 24);
+    try std.testing.expect(report.storage_slots_synced >= 6);
+    try std.testing.expect(report.bytecodes_synced >= 1);
+
+    var check_addr = [_]u8{0} ** 20;
+    check_addr[19] = 8;
+    check_addr[0] = 56;
+    try std.testing.expectEqual(@as(u256, 0xaa08), try node_b.state.getStorage(.{ .bytes = check_addr }, 8));
+}

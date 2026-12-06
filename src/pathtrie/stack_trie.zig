@@ -75,6 +75,13 @@ pub const StackTrie = struct {
 
     /// Inserts one leaf in strictly ascending `key_hash` order.
     pub fn update(self: *StackTrie, key_hash: [32]u8, value: []const u8) !void {
+        return self.updateSharded(key_hash, value, 0);
+    }
+
+    /// Inserts one leaf for a full trie (`start_depth == 0`) or a top-level
+    /// nibble shard (`start_depth == 1`, keys sharing their leading nibble).
+    pub fn updateSharded(self: *StackTrie, key_hash: [32]u8, value: []const u8, start_depth: usize) !void {
+        std.debug.assert(start_depth <= 1);
         if (self.has_prev) {
             switch (std.mem.order(u8, &self.prev_key, &key_hash)) {
                 .lt => {},
@@ -88,7 +95,8 @@ pub const StackTrie = struct {
 
         const full = path_key.Nibbles.fromHash(key_hash);
         var cur_path: [64]u8 = undefined;
-        try self.insertAt(&self.root, &cur_path, 0, full.slice(), value);
+        if (start_depth == 1) cur_path[0] = full.buf[0];
+        try self.insertAt(&self.root, &cur_path, start_depth, full.slice()[start_depth..], value);
     }
 
     /// Flushes all remaining active spine nodes and returns the canonical root.
@@ -102,6 +110,16 @@ pub const StackTrie = struct {
         defer self.allocator.free(root_rlp);
         try self.store.put(&.{}, root_rlp);
         return node_codec.rootHashOfRlp(root_rlp);
+    }
+
+    /// Flushes a single top-level nibble shard (`prefix_nibble` in `0..15`)
+    /// built via `updateSharded(..., 1)` and returns its root-branch `ChildRef`.
+    pub fn finishShard(self: *StackTrie, prefix_nibble: u8) !node_codec.ChildRef {
+        std.debug.assert(prefix_nibble < 16);
+        if (self.root == .empty) return .empty;
+        var path_buf: [64]u8 = undefined;
+        path_buf[0] = prefix_nibble;
+        return try self.flushSubtree(&self.root, &path_buf, 1);
     }
 
     fn insertAt(

@@ -1,0 +1,259 @@
+//! Parallel contract storage & bytecode downloader for `snap/1` streaming sync.
+const std = @import("std");
+const flat_codec = @import("../flat/codec.zig");
+const node_codec = @import("../pathtrie/node_codec.zig");
+const snapsync = @import("../snapsync/root.zig");
+const snap_trie = @import("snap_trie.zig");
+const snap_tasks = @import("snap_tasks.zig");
+const stream_client = @import("snap_stream_client.zig");
+
+const zero_hash = [_]u8{0} ** 32;
+const max_hash = [_]u8{0xff} ** 32;
+
+const ContractTask = struct { account_hash: [32]u8, storage_root: [32]u8 };
+const StorageContinuation = struct { task: ContractTask, next_slot: [32]u8 };
+
+pub fn downloadStorageAndCode(syncer: anytype) !void {
+    syncer.setPhase(.storage_and_code);
+    if (syncer.options.parallel_workers <= 1) {
+        try downloadStorageShard(syncer, zero_hash, max_hash);
+        return;
+    }
+    const SyncerPtr = @TypeOf(syncer);
+    const Worker = struct {
+        fn run(s: SyncerPtr, shard_id: u8, out_err: *?anyerror) void {
+            var start_k = zero_hash;
+            start_k[0] = shard_id << 4;
+            var limit_k = max_hash;
+            limit_k[0] = (shard_id << 4) | 0x0f;
+            downloadStorageShard(s, start_k, limit_k) catch |err| {
+                out_err.* = err;
+            };
+        }
+    };
+    var errs = [_]?anyerror{null} ** 16;
+    var threads = [_]?std.Thread{null} ** 16;
+    for (0..16) |i| {
+        const sid: u8 = @intCast(i);
+        threads[i] = std.Thread.spawn(.{}, Worker.run, .{ syncer, sid, &errs[i] }) catch null;
+        if (threads[i] == null) Worker.run(syncer, sid, &errs[i]);
+    }
+    for (threads) |mt| {
+        if (mt) |t| t.join();
+    }
+    for (errs) |maybe_err| {
+        if (maybe_err) |e| return e;
+    }
+}
+
+fn downloadStorageShard(syncer: anytype, start_key: [32]u8, limit_key: [32]u8) !void {
+    var scan_start = start_key;
+    var has_more = true;
+    var code_scratch = std.ArrayList(u8){};
+    defer code_scratch.deinit(syncer.allocator);
+    var storage_tasks = std.ArrayListUnmanaged(ContractTask).empty;
+    defer storage_tasks.deinit(syncer.allocator);
+    var code_hashes = std.ArrayListUnmanaged([32]u8).empty;
+    defer code_hashes.deinit(syncer.allocator);
+
+    while (has_more and !syncer.isStopped()) {
+        storage_tasks.clearRetainingCapacity();
+        code_hashes.clearRetainingCapacity();
+        const last_seen = try collectScanWindow(
+            syncer,
+            scan_start,
+            limit_key,
+            &code_scratch,
+            &code_hashes,
+            &storage_tasks,
+            &has_more,
+        );
+        if (code_hashes.items.len > 0) try fetchCodeList(syncer, code_hashes.items);
+        if (storage_tasks.items.len > 0) try fetchStorageTasks(syncer, storage_tasks.items);
+        syncer.syncTelemetry();
+        syncer.maybeLogProgress("storage_and_code");
+        if (!has_more) break;
+        const prev = last_seen orelse break;
+        const next = snap_tasks.successor(prev) orelse break;
+        if (std.mem.order(u8, &next, &limit_key) == .gt) break;
+        scan_start = next;
+    }
+    if (syncer.isStopped()) return error.Interrupted;
+}
+
+fn collectScanWindow(
+    syncer: anytype,
+    scan_start: [32]u8,
+    limit_key: [32]u8,
+    code_scratch: *std.ArrayList(u8),
+    code_hashes: *std.ArrayListUnmanaged([32]u8),
+    storage_tasks: *std.ArrayListUnmanaged(ContractTask),
+    has_more: *bool,
+) !?[32]u8 {
+    const it = try syncer.host.node.kv.iterate(syncer.allocator, .accounts, &scan_start);
+    defer it.deinit();
+    var last_seen: ?[32]u8 = null;
+    var scanned: usize = 0;
+    while (scanned < syncer.options.scan_window) : (scanned += 1) {
+        const entry = (try it.next()) orelse {
+            has_more.* = false;
+            break;
+        };
+        if (entry.key.len != 32) continue;
+        const ah = entry.key[0..32].*;
+        if (std.mem.order(u8, &ah, &limit_key) == .gt) {
+            has_more.* = false;
+            break;
+        }
+        last_seen = ah;
+        const acct = flat_codec.decodeAccount(entry.value) catch continue;
+        if (!std.mem.eql(u8, &acct.code_hash, &flat_codec.empty_code_hash)) {
+            if (!try syncer.host.node.kv.get(.code, &acct.code_hash, code_scratch, syncer.allocator)) {
+                try stream_client.appendUniqueHash(syncer.allocator, code_hashes, acct.code_hash);
+            }
+        }
+        if (!std.mem.eql(u8, &acct.storage_root, &node_codec.empty_trie_root)) {
+            try storage_tasks.append(syncer.allocator, .{ .account_hash = ah, .storage_root = acct.storage_root });
+        }
+    }
+    return last_seen;
+}
+
+fn fetchCodeList(syncer: anytype, hashes: []const [32]u8) !void {
+    var pos: usize = 0;
+    while (pos < hashes.len and !syncer.isStopped()) {
+        const end = @min(pos + syncer.options.code_batch, hashes.len);
+        var reply = (try stream_client.SnapPeerClient.byteCodes(
+            &syncer.client,
+            syncer.allocator,
+            hashes[pos..end],
+            syncer.options.response_bytes,
+        )) orelse {
+            std.Thread.sleep(250 * std.time.ns_per_ms);
+            continue;
+        };
+        defer reply.deinit(syncer.allocator);
+        if (reply.items.len > 0) {
+            try syncer.host.node.snap_sink.writeBytecodes(reply.items, false);
+            _ = syncer.bytecodes_synced.fetchAdd(reply.items.len, .monotonic);
+        }
+        pos = end;
+    }
+}
+
+fn fetchStorageTasks(syncer: anytype, tasks: []const ContractTask) !void {
+    var pos: usize = 0;
+    var empty_streak: u32 = 0;
+    while (pos < tasks.len and !syncer.isStopped()) {
+        const p = syncer.currentPivot();
+        const end = @min(pos + syncer.options.storage_batch, tasks.len);
+        const slice = tasks[pos..end];
+        var ah_buf: [32][32]u8 = undefined;
+        const count = @min(slice.len, ah_buf.len);
+        for (slice[0..count], 0..) |t, i| ah_buf[i] = t.account_hash;
+
+        var res = (try syncer.client.storageRangesWithPeer(
+            syncer.allocator,
+            p.state_root,
+            ah_buf[0..count],
+            null,
+            syncer.options.response_bytes,
+        )) orelse {
+            std.Thread.sleep(250 * std.time.ns_per_ms);
+            continue;
+        };
+        defer res.ranges.deinit(syncer.allocator);
+
+        if (res.ranges.slots.len == 0) {
+            empty_streak += 1;
+            if (empty_streak >= 2) {
+                try syncer.repivotIfUnchanged(p.state_root);
+                empty_streak = 0;
+            }
+            continue;
+        }
+        empty_streak = 0;
+        const applied = try applyStorageReply(syncer, slice[0..count], null, res);
+        if (applied.continuation) |cont| try drainSingleContractStorage(syncer, cont.task, cont.next_slot);
+        pos += @max(applied.consumed, 1);
+    }
+}
+
+fn applyStorageReply(
+    syncer: anytype,
+    tasks: []const ContractTask,
+    origin: ?[32]u8,
+    res: stream_client.StorageRangesReply,
+) !struct { consumed: usize, continuation: ?StorageContinuation } {
+    var arena_state = std.heap.ArenaAllocator.init(syncer.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const slot_lists = res.ranges.slots;
+    const n = @min(tasks.len, slot_lists.len);
+    var cont: ?StorageContinuation = null;
+    for (0..n) |i| {
+        const task = tasks[i];
+        const entries = slot_lists[i];
+        const list_origin = if (i == 0) origin orelse zero_hash else zero_hash;
+        const list_proof: []const []const u8 = if (i + 1 == n) res.ranges.proof else &.{};
+
+        const leaves = try arena.alloc(snap_trie.Leaf, entries.len);
+        const sink_slots = try arena.alloc(snapsync.StorageLeaf, entries.len);
+        const val_bufs = try arena.alloc([32]u8, entries.len);
+        for (entries, leaves, sink_slots, val_bufs) |e, *lf, *ss, *vb| {
+            lf.* = .{ .key = e.hash, .value = e.data };
+            const scalar = stream_client.decodeSlotRlpScalar(e.data) catch {
+                if (syncer.repivots.load(.monotonic) == 0) syncer.client.dropPeer(res.peer);
+                return .{ .consumed = i + 1, .continuation = null };
+            };
+            ss.* = .{ .slot_hash = e.hash, .value_bytes = flat_codec.encodeSlotValue(vb, scalar) };
+        }
+        const verified = snap_trie.verifyRange(arena, task.storage_root, list_origin, leaves, list_proof) catch |err| {
+            if (err == error.OutOfMemory) return err;
+            if (syncer.repivots.load(.monotonic) == 0) syncer.client.dropPeer(res.peer);
+            continue;
+        };
+        if (sink_slots.len > 0) {
+            try syncer.host.node.snap_sink.writeStorageRange(task.account_hash, sink_slots, false);
+            _ = syncer.storage_slots_synced.fetchAdd(sink_slots.len, .monotonic);
+        }
+        if (verified.more and entries.len > 0) {
+            if (snap_tasks.successor(entries[entries.len - 1].hash)) |next_slot| {
+                cont = .{ .task = task, .next_slot = next_slot };
+            }
+        }
+    }
+    return .{ .consumed = n, .continuation = cont };
+}
+
+fn drainSingleContractStorage(syncer: anytype, task: ContractTask, start_slot: [32]u8) !void {
+    var origin = start_slot;
+    var empty_streak: u32 = 0;
+    while (!syncer.isStopped()) {
+        const p = syncer.currentPivot();
+        var res = (try syncer.client.storageRangesWithPeer(
+            syncer.allocator,
+            p.state_root,
+            &.{task.account_hash},
+            origin,
+            syncer.options.response_bytes,
+        )) orelse {
+            std.Thread.sleep(250 * std.time.ns_per_ms);
+            continue;
+        };
+        defer res.ranges.deinit(syncer.allocator);
+        if (res.ranges.slots.len == 0) {
+            empty_streak += 1;
+            if (empty_streak >= 2) {
+                try syncer.repivotIfUnchanged(p.state_root);
+                return;
+            }
+            continue;
+        }
+        empty_streak = 0;
+        const applied = try applyStorageReply(syncer, &.{task}, origin, res);
+        if (applied.continuation) |next| origin = next.next_slot else return;
+    }
+    return error.Interrupted;
+}

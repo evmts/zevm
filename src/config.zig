@@ -443,7 +443,7 @@ fn resolve(
     if (resolved_mode == .light and options.hasTrustedOnly()) {
         return error.InvalidConfig;
     }
-    if (resolved_mode == .light and options.hasEngineRpc()) {
+    if (resolved_mode == .light and (options.hasEngineRpc() or options.debug_shadow_engine != null)) {
         return error.InvalidConfig;
     }
 
@@ -472,12 +472,12 @@ fn resolve(
     };
 }
 
-fn resolveMetrics(allocator: std.mem.Allocator, options: cli.Options, fallback_host: []const u8) LoadError!?MetricsConfig {
+fn resolveMetrics(allocator: std.mem.Allocator, options: cli.Options, _: []const u8) LoadError!?MetricsConfig {
     const port = options.metrics_port orelse {
         if (options.metrics_host != null) return error.InvalidConfig;
         return null;
     };
-    const host = options.metrics_host orelse fallback_host;
+    const host = options.metrics_host orelse "127.0.0.1";
     if (std.mem.trim(u8, host, " \t\r\n").len == 0) return error.InvalidConfig;
     return .{ .host = try allocator.dupe(u8, host), .port = port };
 }

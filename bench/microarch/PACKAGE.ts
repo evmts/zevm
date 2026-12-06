@@ -1,5 +1,4 @@
 import { benchSuite } from "../suite.ts"
-        S.file("//src/pathtrie/stack_trie.zig"),
 
 const suite = benchSuite({
   name: "microarch",
@@ -32,6 +31,7 @@ const suite = benchSuite({
     "src/pathtrie/path_key.zig",
     "src/pathtrie/proof.zig",
     "src/pathtrie/root.zig",
+    "src/pathtrie/stack_trie.zig",
     "src/pathtrie/trie.zig",
     "src/platform/clock.zig",
     "src/platform/executor.zig",

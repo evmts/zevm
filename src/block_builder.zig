@@ -411,7 +411,7 @@ pub fn buildBlockWithOptions(
     const effective_block_ctx = blockContextWithEnvironmentOverrides(options.dev_runtime, block_ctx);
     var block_scope = telemetry.BlockScope.begin(.build_block, effective_block_ctx.block_number);
     block_scope.attach();
-    errdefer block_scope.cancel();
+    defer block_scope.cancel();
     const prof = telemetry.currentBlockProfile();
     const effective_fork = effectiveBlockBuilderFork(options, effective_block_ctx);
     // Without a schedule, transactions execute at `options.fork`.

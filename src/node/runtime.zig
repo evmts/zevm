@@ -4299,7 +4299,7 @@ pub const NodeRuntime = struct {
         var block = payload_block;
         var block_scope = telemetry.BlockScope.begin(.engine_new_payload, block.header.number);
         block_scope.attach();
-        errdefer block_scope.cancel();
+        defer block_scope.cancel();
         const prof = telemetry.currentBlockProfile();
         const t_hdr = if (prof != null) telemetry.nowNs() else 0;
         const computed_hash = block_builder.computeHeaderHashWithRequestsHash(self.allocator, &block.header, requests_hash) catch |err| {
@@ -5608,7 +5608,7 @@ fn materializeImportedBlock(
     else
         telemetry.BlockScope{ .active = false, .prev = null, .profile = .{}, .start_ns = 0 };
     local_scope.attach();
-    errdefer local_scope.cancel();
+    defer local_scope.cancel();
     const active_prof = telemetry.currentBlockProfile();
 
     try sm.checkpoint();

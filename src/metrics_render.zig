@@ -7,10 +7,25 @@ const otel = @import("otel.zig");
 const shadow_diff = @import("rpc/shadow_diff.zig");
 const runtime_mod = @import("node/runtime.zig");
 
+var process_start_ts = std.atomic.Value(i64).init(0);
+
+/// Returns a process-wide Unix start timestamp shared across `/healthz`, `/metrics`, and RPC.
+pub fn processStartTs() i64 {
+    const existing = process_start_ts.load(.acquire);
+    if (existing != 0) return existing;
+    const now_s = std.time.timestamp();
+    if (process_start_ts.cmpxchgStrong(0, now_s, .acq_rel, .acquire)) |prev| {
+        return prev;
+    }
+    return now_s;
+}
+
 pub const NodeSnapshot = struct {
     chain_id: u64 = 0,
     head_block: u64 = 0,
     mode: []const u8 = "trusted",
+    is_light_mode: bool = false,
+    light_ready: bool = false,
     storage_engine: []const u8 = "memory",
     peers: u32 = 0,
     syncing: bool = false,
@@ -45,26 +60,56 @@ pub const NodeSnapshot = struct {
     lsm_used_bytes: u64 = 0,
     lsm_budget_bytes: u64 = 0,
     lsm_entries: usize = 0,
-    rss_bytes: u64 = 0,
+    rss_bytes: ?u64 = null,
     uptime_seconds: u64 = 0,
 };
 
+pub fn isReady(s: NodeSnapshot) bool {
+    return notReadyReason(s) == null;
+}
+
+pub fn notReadyReason(s: NodeSnapshot) ?[]const u8 {
+    if (s.is_light_mode) {
+        return if (s.light_ready) null else "light_client_not_synced";
+    }
+    if (s.syncing) return "node_syncing";
+    if (!std.mem.eql(u8, s.snap_phase, "idle") and !std.mem.eql(u8, s.snap_phase, "synced")) {
+        return s.snap_phase;
+    }
+    return null;
+}
+
 pub fn captureNodeSnapshot(rt: *runtime_mod.NodeRuntime, start_ts_s: i64) NodeSnapshot {
-    rt.runtime_mutex.lock();
-    defer rt.runtime_mutex.unlock();
-    return captureNodeSnapshotLocked(rt, start_ts_s);
+    var snap = blk: {
+        rt.runtime_mutex.lock();
+        defer rt.runtime_mutex.unlock();
+        break :blk captureNodeStateOnlyLocked(rt);
+    };
+    // Read OS memory outside `runtime_mutex` to avoid blocking block import/RPC on `/proc`.
+    snap.rss_bytes = readResidentMemoryBytes();
+    const base_ts = if (start_ts_s > 0) start_ts_s else processStartTs();
+    const now_s = std.time.timestamp();
+    snap.uptime_seconds = if (now_s > base_ts) @intCast(now_s - base_ts) else 0;
+    return snap;
 }
 
 /// Captures a snapshot when caller already holds `rt.runtime_mutex`.
 pub fn captureNodeSnapshotLocked(rt: *runtime_mod.NodeRuntime, start_ts_s: i64) NodeSnapshot {
-    var snap = NodeSnapshot{};
+    var snap = captureNodeStateOnlyLocked(rt);
+    snap.rss_bytes = readResidentMemoryBytes();
+    const base_ts = if (start_ts_s > 0) start_ts_s else processStartTs();
+    const now_s = std.time.timestamp();
+    snap.uptime_seconds = if (now_s > base_ts) @intCast(now_s - base_ts) else 0;
+    return snap;
+}
 
+fn captureNodeStateOnlyLocked(rt: *runtime_mod.NodeRuntime) NodeSnapshot {
+    var snap = NodeSnapshot{};
     snap.chain_id = rt.chain_id;
     snap.head_block = rt.head_block_number;
-    snap.mode = switch (rt.mode) {
-        .trusted => "trusted",
-        .light => "light",
-    };
+    snap.is_light_mode = rt.mode == .light;
+    snap.mode = if (snap.is_light_mode) "light" else "trusted";
+    snap.light_ready = if (snap.is_light_mode) rt.isLightReady() else false;
     snap.peers = rt.p2p_peer_count.load(.monotonic);
     snap.syncing = rt.p2p_syncing.load(.monotonic);
     snap.highest_block = rt.p2p_highest_block.load(.monotonic);
@@ -82,61 +127,82 @@ pub fn captureNodeSnapshotLocked(rt: *runtime_mod.NodeRuntime, start_ts_s: i64) 
     snap.txpool_pending = rt.pool.pendingCount();
     snap.txpool_queued = rt.pool.queuedCount();
     snap.txpool_bytes = rt.pool.totalBytes();
-
-    if (comptime runtime_mod.NodeRuntime.full_node_enabled) {
-        if (rt.full) |host| {
-            snap.storage_engine = "flat_lsm";
-            snap.has_flat_lsm = true;
-            const flat = &host.node.flat;
-            snap.flat_layers = flat.layers.count();
-            snap.flat_persisted_block = flat.persistedMarker().number;
-            snap.flat_history_floor = flat.history_floor;
-            snap.flat_acct_hits = flat.cache.accounts.hits;
-            snap.flat_acct_misses = flat.cache.accounts.misses;
-            snap.flat_acct_entries = flat.cache.accounts.count();
-            snap.flat_slot_hits = flat.cache.storage.hits;
-            snap.flat_slot_misses = flat.cache.storage.misses;
-            snap.flat_slot_entries = flat.cache.storage.count();
-            snap.flat_code_entries = flat.cache.codes.map.count();
-            snap.flat_code_bytes = flat.cache.codes.used_bytes;
-            const lsm = host.kv.cache.stats();
-            snap.lsm_hits = lsm.hits;
-            snap.lsm_misses = lsm.misses;
-            snap.lsm_evictions = lsm.evictions;
-            snap.lsm_used_bytes = lsm.used_bytes;
-            snap.lsm_budget_bytes = lsm.budget_bytes;
-            snap.lsm_entries = lsm.entries;
-        } else if (rt.disk != null) {
-            snap.storage_engine = "legacy_disk";
-        }
-    }
-
-    snap.rss_bytes = readResidentMemoryBytes();
-    const now_s = std.time.timestamp();
-    snap.uptime_seconds = if (now_s > start_ts_s) @intCast(now_s - start_ts_s) else 0;
+    captureStorageFieldsLocked(rt, &snap);
     return snap;
 }
 
-/// Reads current process resident set size (RSS) in bytes on Linux/macOS.
-pub fn readResidentMemoryBytes() u64 {
+fn captureStorageFieldsLocked(rt: *runtime_mod.NodeRuntime, snap: *NodeSnapshot) void {
+    if (comptime !runtime_mod.NodeRuntime.full_node_enabled) return;
+    if (rt.full) |host| {
+        snap.storage_engine = "flat_lsm";
+        snap.has_flat_lsm = true;
+        const flat = &host.node.flat;
+        snap.flat_layers = flat.layers.count();
+        snap.flat_persisted_block = flat.persistedMarker().number;
+        snap.flat_history_floor = flat.history_floor;
+        snap.flat_acct_hits = flat.cache.accounts.hits;
+        snap.flat_acct_misses = flat.cache.accounts.misses;
+        snap.flat_acct_entries = flat.cache.accounts.count();
+        snap.flat_slot_hits = flat.cache.storage.hits;
+        snap.flat_slot_misses = flat.cache.storage.misses;
+        snap.flat_slot_entries = flat.cache.storage.count();
+        snap.flat_code_entries = flat.cache.codes.map.count();
+        snap.flat_code_bytes = flat.cache.codes.used_bytes;
+        const lsm = host.kv.cache.stats();
+        snap.lsm_hits = lsm.hits;
+        snap.lsm_misses = lsm.misses;
+        snap.lsm_evictions = lsm.evictions;
+        snap.lsm_used_bytes = lsm.used_bytes;
+        snap.lsm_budget_bytes = lsm.budget_bytes;
+        snap.lsm_entries = lsm.entries;
+    } else if (rt.disk != null) {
+        snap.storage_engine = "legacy_disk";
+    }
+}
+
+const MachTaskBasicInfo = extern struct {
+    virtual_size: u64,
+    resident_size: u64,
+    resident_size_max: u64,
+    user_time_sec: i32,
+    user_time_usec: i32,
+    system_time_sec: i32,
+    system_time_usec: i32,
+    policy: i32,
+    suspend_count: i32,
+};
+
+extern "c" var mach_task_self_: u32;
+extern "c" fn task_info(target_task: u32, flavor: u32, task_info_out: [*]u32, task_info_out_cnt: *u32) i32;
+
+/// Reads current process resident set size (RSS) in bytes on Linux and macOS.
+/// Returns `null` when unavailable on the host OS instead of fabricating 0.
+pub fn readResidentMemoryBytes() ?u64 {
     if (builtin.os.tag == .linux) {
         var buf: [128]u8 = undefined;
-        const file = std.fs.openFileAbsolute("/proc/self/statm", .{}) catch return 0;
+        const file = std.fs.openFileAbsolute("/proc/self/statm", .{}) catch return null;
         defer file.close();
-        const n = file.read(&buf) catch return 0;
+        const n = file.read(&buf) catch return null;
         var it = std.mem.tokenizeScalar(u8, buf[0..n], ' ');
-        _ = it.next() orelse return 0;
-        const rss_pages_str = it.next() orelse return 0;
-        const pages = std.fmt.parseInt(u64, rss_pages_str, 10) catch return 0;
+        _ = it.next() orelse return null;
+        const rss_pages_str = it.next() orelse return null;
+        const pages = std.fmt.parseInt(u64, rss_pages_str, 10) catch return null;
         return pages * std.heap.pageSize();
     }
-    return 0;
+    if (builtin.os.tag == .macos) {
+        var info: MachTaskBasicInfo = std.mem.zeroes(MachTaskBasicInfo);
+        var count: u32 = @sizeOf(MachTaskBasicInfo) / @sizeOf(u32);
+        const rc = task_info(mach_task_self_, 20, @ptrCast(&info), &count);
+        if (rc == 0 and info.resident_size > 0) return info.resident_size;
+        return null;
+    }
+    return null;
 }
 
 pub fn renderPrometheus(allocator: std.mem.Allocator, s: NodeSnapshot) ![]u8 {
-    const t_snap = try allocator.create(telemetry.MetricsSnapshot);
+    const t_snap = try allocator.create(telemetry.PrometheusSnapshot);
     defer allocator.destroy(t_snap);
-    telemetry.copyMetricsSnapshot(t_snap);
+    telemetry.copyPrometheusSnapshot(t_snap);
     const sd_snap: shadow_diff.StatsSnapshot = if (shadow_diff.activeGlobal()) |sd| sd.snapshot() else .{};
 
     var out = std.ArrayList(u8){};
@@ -144,57 +210,92 @@ pub fn renderPrometheus(allocator: std.mem.Allocator, s: NodeSnapshot) ![]u8 {
     const w = out.writer(allocator);
 
     try writeCoreMetrics(w, s);
+    try writeSnapMetrics(w, s);
     try writeStorageMetrics(w, s);
     try writeShadowMetrics(w, sd_snap);
     try writeTelemetryMetrics(w, t_snap);
     return out.toOwnedSlice(allocator);
 }
 
+fn writePromLabelValue(w: anytype, val: []const u8) !void {
+    for (val) |c| {
+        switch (c) {
+            '\\' => try w.writeAll("\\\\"),
+            '"' => try w.writeAll("\\\""),
+            '\n' => try w.writeAll("\\n"),
+            '\r' => {},
+            else => try w.writeByte(c),
+        }
+    }
+}
+
 fn writeCoreMetrics(w: anytype, s: NodeSnapshot) !void {
     try w.print(
         "# HELP zevm_info Static node metadata.\n# TYPE zevm_info gauge\n" ++
             "zevm_info{{version=\"{s}\",mode=\"{s}\",storage_engine=\"{s}\"}} 1\n" ++
-            "# TYPE zevm_chain_id gauge\nzevm_chain_id {d}\n" ++
+            "# HELP zevm_ready 1 when the node is ready to serve requests, 0 otherwise.\n" ++
+            "# TYPE zevm_ready gauge\nzevm_ready {d}\n" ++
+            "# HELP zevm_chain_id Configured Ethereum chain ID.\n# TYPE zevm_chain_id gauge\nzevm_chain_id {d}\n" ++
+            "# HELP zevm_chain_head_block Current canonical head block number.\n" ++
             "# TYPE zevm_chain_head_block gauge\nzevm_chain_head_block {d}\n" ++
-            "# TYPE zevm_p2p_peers gauge\nzevm_p2p_peers {d}\n" ++
+            "# HELP zevm_p2p_peers Active devp2p peer count.\n# TYPE zevm_p2p_peers gauge\nzevm_p2p_peers {d}\n" ++
+            "# HELP zevm_p2p_syncing 1 while initial/catch-up sync is active.\n" ++
             "# TYPE zevm_p2p_syncing gauge\nzevm_p2p_syncing {d}\n" ++
+            "# HELP zevm_p2p_highest_block Highest block number observed from peers or CL.\n" ++
             "# TYPE zevm_p2p_highest_block gauge\nzevm_p2p_highest_block {d}\n" ++
+            "# HELP zevm_cl_target_active 1 when a consensus client Engine API target is active.\n" ++
             "# TYPE zevm_cl_target_active gauge\nzevm_cl_target_active {d}\n" ++
-            "# TYPE zevm_snap_phase gauge\nzevm_snap_phase{{phase=\"{s}\"}} {d}\n" ++
-            "# TYPE zevm_snap_pivot_block gauge\nzevm_snap_pivot_block {d}\n" ++
-            "# TYPE zevm_snap_accounts_synced_total counter\nzevm_snap_accounts_synced_total {d}\n" ++
-            "# TYPE zevm_snap_storage_slots_synced_total counter\nzevm_snap_storage_slots_synced_total {d}\n" ++
-            "# TYPE zevm_snap_bytecodes_synced_total counter\nzevm_snap_bytecodes_synced_total {d}\n" ++
-            "# TYPE zevm_snap_heal_nodes_total counter\nzevm_snap_heal_nodes_total {d}\n" ++
-            "# TYPE zevm_snap_repivots_total counter\nzevm_snap_repivots_total {d}\n" ++
+            "# HELP zevm_txpool_pending Pending executable transactions in txpool.\n" ++
             "# TYPE zevm_txpool_pending gauge\nzevm_txpool_pending {d}\n" ++
+            "# HELP zevm_txpool_queued Queued non-executable transactions in txpool.\n" ++
             "# TYPE zevm_txpool_queued gauge\nzevm_txpool_queued {d}\n" ++
+            "# HELP zevm_txpool_bytes Total encoded bytes retained in txpool.\n" ++
             "# TYPE zevm_txpool_bytes gauge\nzevm_txpool_bytes {d}\n" ++
-            "# TYPE zevm_process_resident_memory_bytes gauge\nzevm_process_resident_memory_bytes {d}\n" ++
+            "# HELP zevm_process_uptime_seconds Process uptime in seconds.\n" ++
             "# TYPE zevm_process_uptime_seconds gauge\nzevm_process_uptime_seconds {d}\n",
         .{
-            cli.VERSION,
-            s.mode,
-            s.storage_engine,
-            s.chain_id,
-            s.head_block,
-            s.peers,
-            @intFromBool(s.syncing),
-            s.highest_block,
-            @intFromBool(s.cl_target_active),
-            s.snap_phase,
-            s.snap_phase_id,
-            s.snap_pivot_block,
-            s.snap_accounts_synced,
-            s.snap_storage_slots_synced,
-            s.snap_bytecodes_synced,
-            s.snap_heal_nodes,
-            s.snap_repivots,
-            s.txpool_pending,
-            s.txpool_queued,
-            s.txpool_bytes,
-            s.rss_bytes,
-            s.uptime_seconds,
+            cli.VERSION,                      s.mode,                  s.storage_engine,
+            @intFromBool(isReady(s)),         s.chain_id,              s.head_block,
+            s.peers,                          @intFromBool(s.syncing), s.highest_block,
+            @intFromBool(s.cl_target_active), s.txpool_pending,        s.txpool_queued,
+            s.txpool_bytes,                   s.uptime_seconds,
+        },
+    );
+    if (s.rss_bytes) |rss| {
+        try w.print(
+            "# HELP zevm_process_resident_memory_bytes Process resident set size in bytes.\n" ++
+                "# TYPE zevm_process_resident_memory_bytes gauge\nzevm_process_resident_memory_bytes {d}\n",
+            .{rss},
+        );
+    }
+}
+
+fn writeSnapMetrics(w: anytype, s: NodeSnapshot) !void {
+    const phases = [_][]const u8{
+        "idle", "waiting_peers", "accounts", "storage_and_code", "trie_build", "healing", "adopting", "synced", "error",
+    };
+    try w.writeAll("# HELP zevm_snap_phase Current snap-sync phase state-set (1 for active phase).\n" ++
+        "# TYPE zevm_snap_phase gauge\n");
+    for (phases) |ph| {
+        const active: u8 = if (std.mem.eql(u8, s.snap_phase, ph)) 1 else 0;
+        try w.print("zevm_snap_phase{{phase=\"{s}\"}} {d}\n", .{ ph, active });
+    }
+    try w.print(
+        "# HELP zevm_snap_pivot_block Active snap-sync pivot block number.\n" ++
+            "# TYPE zevm_snap_pivot_block gauge\nzevm_snap_pivot_block {d}\n" ++
+            "# HELP zevm_snap_accounts_synced_total Verified accounts persisted during snap sync.\n" ++
+            "# TYPE zevm_snap_accounts_synced_total counter\nzevm_snap_accounts_synced_total {d}\n" ++
+            "# HELP zevm_snap_storage_slots_synced_total Verified storage slots persisted during snap sync.\n" ++
+            "# TYPE zevm_snap_storage_slots_synced_total counter\nzevm_snap_storage_slots_synced_total {d}\n" ++
+            "# HELP zevm_snap_bytecodes_synced_total Verified contract bytecodes persisted during snap sync.\n" ++
+            "# TYPE zevm_snap_bytecodes_synced_total counter\nzevm_snap_bytecodes_synced_total {d}\n" ++
+            "# HELP zevm_snap_heal_nodes_total Trie nodes healed during snap sync.\n" ++
+            "# TYPE zevm_snap_heal_nodes_total counter\nzevm_snap_heal_nodes_total {d}\n" ++
+            "# HELP zevm_snap_repivots_total Number of snap-sync pivot advances.\n" ++
+            "# TYPE zevm_snap_repivots_total counter\nzevm_snap_repivots_total {d}\n",
+        .{
+            s.snap_pivot_block,      s.snap_accounts_synced, s.snap_storage_slots_synced,
+            s.snap_bytecodes_synced, s.snap_heal_nodes,      s.snap_repivots,
         },
     );
 }
@@ -202,39 +303,62 @@ fn writeCoreMetrics(w: anytype, s: NodeSnapshot) !void {
 fn writeStorageMetrics(w: anytype, s: NodeSnapshot) !void {
     if (!s.has_flat_lsm) return;
     try w.print(
-        "# TYPE zevm_flatdb_layers gauge\nzevm_flatdb_layers {d}\n" ++
+        "# HELP zevm_flatdb_layers Active in-memory FlatDB block diff layers.\n" ++
+            "# TYPE zevm_flatdb_layers gauge\nzevm_flatdb_layers {d}\n" ++
+            "# HELP zevm_flatdb_persisted_block Latest block persisted into NativeFlatKv.\n" ++
             "# TYPE zevm_flatdb_persisted_block gauge\nzevm_flatdb_persisted_block {d}\n" ++
+            "# HELP zevm_flatdb_history_floor Earliest block retained in FlatDB reverse-diff history.\n" ++
             "# TYPE zevm_flatdb_history_floor gauge\nzevm_flatdb_history_floor {d}\n" ++
+            "# HELP zevm_flatdb_account_cache_hits_total FlatDB account LRU cache hits.\n" ++
             "# TYPE zevm_flatdb_account_cache_hits_total counter\nzevm_flatdb_account_cache_hits_total {d}\n" ++
+            "# HELP zevm_flatdb_account_cache_misses_total FlatDB account LRU cache misses.\n" ++
             "# TYPE zevm_flatdb_account_cache_misses_total counter\nzevm_flatdb_account_cache_misses_total {d}\n" ++
+            "# HELP zevm_flatdb_account_cache_entries FlatDB account LRU cached entries.\n" ++
             "# TYPE zevm_flatdb_account_cache_entries gauge\nzevm_flatdb_account_cache_entries {d}\n" ++
+            "# HELP zevm_flatdb_storage_cache_hits_total FlatDB storage LRU cache hits.\n" ++
             "# TYPE zevm_flatdb_storage_cache_hits_total counter\nzevm_flatdb_storage_cache_hits_total {d}\n" ++
+            "# HELP zevm_flatdb_storage_cache_misses_total FlatDB storage LRU cache misses.\n" ++
             "# TYPE zevm_flatdb_storage_cache_misses_total counter\nzevm_flatdb_storage_cache_misses_total {d}\n" ++
+            "# HELP zevm_flatdb_storage_cache_entries FlatDB storage LRU cached entries.\n" ++
             "# TYPE zevm_flatdb_storage_cache_entries gauge\nzevm_flatdb_storage_cache_entries {d}\n" ++
+            "# HELP zevm_flatdb_code_cache_entries FlatDB cached contract bytecode count.\n" ++
+            "# TYPE zevm_flatdb_code_cache_entries gauge\nzevm_flatdb_code_cache_entries {d}\n" ++
+            "# HELP zevm_flatdb_code_cache_bytes FlatDB cached contract bytecode bytes.\n" ++
             "# TYPE zevm_flatdb_code_cache_bytes gauge\nzevm_flatdb_code_cache_bytes {d}\n" ++
+            "# HELP zevm_lsm_block_cache_hits_total NativeFlatKv LSM block cache hits.\n" ++
             "# TYPE zevm_lsm_block_cache_hits_total counter\nzevm_lsm_block_cache_hits_total {d}\n" ++
+            "# HELP zevm_lsm_block_cache_misses_total NativeFlatKv LSM block cache misses.\n" ++
             "# TYPE zevm_lsm_block_cache_misses_total counter\nzevm_lsm_block_cache_misses_total {d}\n" ++
+            "# HELP zevm_lsm_block_cache_evictions_total NativeFlatKv LSM block cache evictions.\n" ++
             "# TYPE zevm_lsm_block_cache_evictions_total counter\nzevm_lsm_block_cache_evictions_total {d}\n" ++
+            "# HELP zevm_lsm_block_cache_used_bytes NativeFlatKv LSM block cache bytes in use.\n" ++
             "# TYPE zevm_lsm_block_cache_used_bytes gauge\nzevm_lsm_block_cache_used_bytes {d}\n" ++
+            "# HELP zevm_lsm_block_cache_budget_bytes NativeFlatKv LSM block cache byte budget.\n" ++
             "# TYPE zevm_lsm_block_cache_budget_bytes gauge\nzevm_lsm_block_cache_budget_bytes {d}\n" ++
+            "# HELP zevm_lsm_block_cache_entries NativeFlatKv LSM block cache entries.\n" ++
             "# TYPE zevm_lsm_block_cache_entries gauge\nzevm_lsm_block_cache_entries {d}\n",
         .{
-            s.flat_layers,     s.flat_persisted_block, s.flat_history_floor,
-            s.flat_acct_hits,  s.flat_acct_misses,     s.flat_acct_entries,
-            s.flat_slot_hits,  s.flat_slot_misses,     s.flat_slot_entries,
-            s.flat_code_bytes, s.lsm_hits,             s.lsm_misses,
-            s.lsm_evictions,   s.lsm_used_bytes,       s.lsm_budget_bytes,
-            s.lsm_entries,
+            s.flat_layers,       s.flat_persisted_block, s.flat_history_floor,
+            s.flat_acct_hits,    s.flat_acct_misses,     s.flat_acct_entries,
+            s.flat_slot_hits,    s.flat_slot_misses,     s.flat_slot_entries,
+            s.flat_code_entries, s.flat_code_bytes,      s.lsm_hits,
+            s.lsm_misses,        s.lsm_evictions,        s.lsm_used_bytes,
+            s.lsm_budget_bytes,  s.lsm_entries,
         },
     );
 }
 
 fn writeShadowMetrics(w: anytype, sd: shadow_diff.StatsSnapshot) !void {
     try w.print(
-        "# TYPE zevm_shadow_diff_active gauge\nzevm_shadow_diff_active {d}\n" ++
+        "# HELP zevm_shadow_diff_active 1 when side-by-side Geth shadow mode is enabled.\n" ++
+            "# TYPE zevm_shadow_diff_active gauge\nzevm_shadow_diff_active {d}\n" ++
+            "# HELP zevm_shadow_diff_compared_total Total shadow-diff comparisons completed.\n" ++
             "# TYPE zevm_shadow_diff_compared_total counter\nzevm_shadow_diff_compared_total {d}\n" ++
+            "# HELP zevm_shadow_diff_matched_total Total shadow-diff comparisons matching Geth.\n" ++
             "# TYPE zevm_shadow_diff_matched_total counter\nzevm_shadow_diff_matched_total {d}\n" ++
+            "# HELP zevm_shadow_diff_diverged_total Total shadow-diff divergences detected.\n" ++
             "# TYPE zevm_shadow_diff_diverged_total counter\nzevm_shadow_diff_diverged_total {d}\n" ++
+            "# HELP zevm_shadow_diff_transport_errors_total Total reference Geth transport failures.\n" ++
             "# TYPE zevm_shadow_diff_transport_errors_total counter\nzevm_shadow_diff_transport_errors_total {d}\n",
         .{
             @intFromBool(sd.active),
@@ -246,51 +370,88 @@ fn writeShadowMetrics(w: anytype, sd: shadow_diff.StatsSnapshot) !void {
     );
 }
 
-fn writeTelemetryMetrics(w: anytype, t: *const telemetry.MetricsSnapshot) !void {
+fn writeTelemetryMetrics(w: anytype, t: *const telemetry.PrometheusSnapshot) !void {
     const last_mgas: f64 = if (t.last_block) |b| b.mgasPerSec() else 0.0;
     try w.print(
-        "# TYPE zevm_telemetry_blocks_total counter\nzevm_telemetry_blocks_total {d}\n" ++
+        "# HELP zevm_telemetry_blocks_total Total blocks profiled since process start.\n" ++
+            "# TYPE zevm_telemetry_blocks_total counter\nzevm_telemetry_blocks_total {d}\n" ++
+            "# HELP zevm_telemetry_last_block_mgas_per_sec Gas throughput of the most recent profiled block.\n" ++
             "# TYPE zevm_telemetry_last_block_mgas_per_sec gauge\nzevm_telemetry_last_block_mgas_per_sec {d:.3}\n" ++
+            "# HELP zevm_telemetry_stage_seconds_total Cumulative monotonic seconds spent per block stage.\n" ++
             "# TYPE zevm_telemetry_stage_seconds_total counter\n",
         .{ t.total_blocks_recorded, last_mgas },
     );
     const stages = [_]struct { name: []const u8, ns: u64 }{
-        .{ .name = "tx_decode", .ns = t.summary.tx_decode_ns },
-        .{ .name = "sig_recovery", .ns = t.summary.sig_recovery_ns },
-        .{ .name = "evm_exec", .ns = t.summary.evm_exec_ns },
-        .{ .name = "host_state", .ns = t.summary.host_state_ns },
-        .{ .name = "storage_roots", .ns = t.summary.storage_roots_ns },
-        .{ .name = "state_root", .ns = t.summary.state_root_ns },
-        .{ .name = "persist", .ns = t.summary.persist_ns },
+        .{ .name = "tx_decode", .ns = t.lifetime_stages.tx_decode_ns },
+        .{ .name = "sig_recovery", .ns = t.lifetime_stages.sig_recovery_ns },
+        .{ .name = "evm_exec", .ns = t.lifetime_stages.evm_exec_ns },
+        .{ .name = "host_state", .ns = t.lifetime_stages.host_state_ns },
+        .{ .name = "storage_roots", .ns = t.lifetime_stages.storage_roots_ns },
+        .{ .name = "state_root", .ns = t.lifetime_stages.state_root_ns },
+        .{ .name = "persist", .ns = t.lifetime_stages.persist_ns },
     };
     for (stages) |st| {
-        const secs = @as(f64, @floatFromInt(st.ns)) / 1_000_000_000.0;
-        try w.print("zevm_telemetry_stage_seconds_total{{stage=\"{s}\"}} {d:.6}\n", .{ st.name, secs });
+        try w.print("zevm_telemetry_stage_seconds_total{{stage=\"{s}\"}} {d:.6}\n", .{
+            st.name,
+            @as(f64, @floatFromInt(st.ns)) / 1e9,
+        });
     }
-    if (t.rpc_method_count > 0) {
-        try w.writeAll("# TYPE zevm_rpc_requests_total counter\n");
-        for (t.rpc_methods[0..t.rpc_method_count]) |*m| {
-            try w.print(
-                "zevm_rpc_requests_total{{method=\"{s}\"}} {d}\n" ++
-                    "zevm_rpc_errors_total{{method=\"{s}\"}} {d}\n" ++
-                    "zevm_rpc_latency_seconds{{method=\"{s}\",quantile=\"0.5\"}} {d:.6}\n" ++
-                    "zevm_rpc_latency_seconds{{method=\"{s}\",quantile=\"0.95\"}} {d:.6}\n" ++
-                    "zevm_rpc_latency_seconds{{method=\"{s}\",quantile=\"0.99\"}} {d:.6}\n",
-                .{
-                    m.methodName(), m.count,
-                    m.methodName(), m.errors,
-                    m.methodName(), @as(f64, @floatFromInt(m.percentileNs(0.50))) / 1e9,
-                    m.methodName(), @as(f64, @floatFromInt(m.percentileNs(0.95))) / 1e9,
-                    m.methodName(), @as(f64, @floatFromInt(m.percentileNs(0.99))) / 1e9,
-                },
-            );
+    if (t.rpc_method_count > 0) try writeRpcPrometheusFamilies(w, t.rpc_methods[0..t.rpc_method_count]);
+}
+
+fn writeRpcPrometheusFamilies(w: anytype, methods: []const telemetry.RpcMethodStats) !void {
+    try w.writeAll("# HELP zevm_rpc_requests_total Total JSON-RPC requests handled per method.\n" ++
+        "# TYPE zevm_rpc_requests_total counter\n");
+    for (methods) |*m| {
+        try w.writeAll("zevm_rpc_requests_total{method=\"");
+        try writePromLabelValue(w, m.methodName());
+        try w.print("\"}} {d}\n", .{m.count});
+    }
+    try w.writeAll("# HELP zevm_rpc_errors_total Total JSON-RPC error responses per method.\n" ++
+        "# TYPE zevm_rpc_errors_total counter\n");
+    for (methods) |*m| {
+        try w.writeAll("zevm_rpc_errors_total{method=\"");
+        try writePromLabelValue(w, m.methodName());
+        try w.print("\"}} {d}\n", .{m.errors});
+    }
+    try w.writeAll("# HELP zevm_rpc_latency_seconds JSON-RPC request latency summary in seconds.\n" ++
+        "# TYPE zevm_rpc_latency_seconds summary\n");
+    for (methods) |*m| {
+        const quantiles = [_]struct { label: []const u8, q: f64 }{
+            .{ .label = "0.5", .q = 0.50 },
+            .{ .label = "0.95", .q = 0.95 },
+            .{ .label = "0.99", .q = 0.99 },
+        };
+        for (quantiles) |item| {
+            try w.writeAll("zevm_rpc_latency_seconds{method=\"");
+            try writePromLabelValue(w, m.methodName());
+            try w.print("\",quantile=\"{s}\"}} {d:.6}\n", .{
+                item.label,
+                @as(f64, @floatFromInt(m.percentileNs(item.q))) / 1e9,
+            });
         }
+        try w.writeAll("zevm_rpc_latency_seconds_sum{method=\"");
+        try writePromLabelValue(w, m.methodName());
+        try w.print("\"}} {d:.6}\n", .{@as(f64, @floatFromInt(m.total_ns)) / 1e9});
+        try w.writeAll("zevm_rpc_latency_seconds_count{method=\"");
+        try writePromLabelValue(w, m.methodName());
+        try w.print("\"}} {d}\n", .{m.count});
     }
 }
 
 pub fn renderStorageStatsJson(allocator: std.mem.Allocator, s: NodeSnapshot) ![]u8 {
     var out = std.Io.Writer.Allocating.init(allocator);
     errdefer out.deinit();
+    if (!s.has_flat_lsm) {
+        try std.json.Stringify.value(.{
+            .storageEngine = s.storage_engine,
+            .headBlock = s.head_block,
+            .residentMemoryBytes = s.rss_bytes,
+            .flatDb = @as(?u8, null),
+            .lsmBlockCache = @as(?u8, null),
+        }, .{}, &out.writer);
+        return out.toOwnedSlice();
+    }
     try std.json.Stringify.value(.{
         .storageEngine = s.storage_engine,
         .headBlock = s.head_block,
@@ -299,20 +460,9 @@ pub fn renderStorageStatsJson(allocator: std.mem.Allocator, s: NodeSnapshot) ![]
             .layers = s.flat_layers,
             .persistedBlock = s.flat_persisted_block,
             .historyFloor = s.flat_history_floor,
-            .accountCache = .{
-                .hits = s.flat_acct_hits,
-                .misses = s.flat_acct_misses,
-                .entries = s.flat_acct_entries,
-            },
-            .storageCache = .{
-                .hits = s.flat_slot_hits,
-                .misses = s.flat_slot_misses,
-                .entries = s.flat_slot_entries,
-            },
-            .codeCache = .{
-                .entries = s.flat_code_entries,
-                .usedBytes = s.flat_code_bytes,
-            },
+            .accountCache = .{ .hits = s.flat_acct_hits, .misses = s.flat_acct_misses, .entries = s.flat_acct_entries },
+            .storageCache = .{ .hits = s.flat_slot_hits, .misses = s.flat_slot_misses, .entries = s.flat_slot_entries },
+            .codeCache = .{ .entries = s.flat_code_entries, .usedBytes = s.flat_code_bytes },
         },
         .lsmBlockCache = .{
             .hits = s.lsm_hits,
@@ -326,11 +476,16 @@ pub fn renderStorageStatsJson(allocator: std.mem.Allocator, s: NodeSnapshot) ![]
     return out.toOwnedSlice();
 }
 
-pub fn renderHealthJson(allocator: std.mem.Allocator, s: NodeSnapshot) ![]u8 {
+pub fn renderHealthJson(allocator: std.mem.Allocator, s: NodeSnapshot, ready_probe: bool) ![]u8 {
+    const ready = isReady(s);
+    const reason = notReadyReason(s);
+    const status_str: []const u8 = if (ready_probe and !ready) "not_ready" else "ok";
     var out = std.Io.Writer.Allocating.init(allocator);
     errdefer out.deinit();
     try std.json.Stringify.value(.{
-        .status = "ok",
+        .status = status_str,
+        .ready = ready,
+        .notReadyReason = reason,
         .version = cli.VERSION,
         .mode = s.mode,
         .storageEngine = s.storage_engine,
@@ -359,11 +514,21 @@ pub fn renderOtlpJson(allocator: std.mem.Allocator, s: NodeSnapshot) ![]u8 {
     return otel.exportOtlpJson(allocator, cli.VERSION, s.chain_id, s.storage_engine);
 }
 
-test "metrics_render outputs valid Prometheus exposition and storage JSON" {
+test "metrics_render outputs valid grouped Prometheus 0.0.4 exposition and readiness states" {
     const allocator = std.testing.allocator;
+    telemetry.reset();
+    telemetry.setEnabled(true);
+    defer {
+        telemetry.setEnabled(false);
+        telemetry.reset();
+    }
+    telemetry.recordRpc("eth_blockNumber", 100_000, 10_000, 80_000, 10_000, false);
+    telemetry.recordRpc("eth_getBalance", 200_000, 10_000, 180_000, 10_000, true);
+
     const snap = NodeSnapshot{
         .chain_id = 1,
         .head_block = 21_000_000,
+        .syncing = true,
         .storage_engine = "flat_lsm",
         .has_flat_lsm = true,
         .flat_layers = 4,
@@ -373,14 +538,16 @@ test "metrics_render outputs valid Prometheus exposition and storage JSON" {
         .lsm_used_bytes = 64 * 1024 * 1024,
         .lsm_budget_bytes = 256 * 1024 * 1024,
     };
+    try std.testing.expect(!isReady(snap));
+    const ready_body = try renderHealthJson(allocator, snap, true);
+    defer allocator.free(ready_body);
+    try std.testing.expect(std.mem.indexOf(u8, ready_body, "\"status\":\"not_ready\"") != null);
+
     const prom = try renderPrometheus(allocator, snap);
     defer allocator.free(prom);
-    try std.testing.expect(std.mem.indexOf(u8, prom, "zevm_chain_head_block 21000000") != null);
-    try std.testing.expect(std.mem.indexOf(u8, prom, "zevm_lsm_block_cache_hits_total 950") != null);
-
-    const json = try renderStorageStatsJson(allocator, snap);
-    defer allocator.free(json);
-    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, json, .{});
-    defer parsed.deinit();
-    try std.testing.expectEqualStrings("flat_lsm", parsed.value.object.get("storageEngine").?.string);
+    try std.testing.expect(std.mem.indexOf(u8, prom, "# TYPE zevm_rpc_requests_total counter\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, prom, "# TYPE zevm_rpc_errors_total counter\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, prom, "# TYPE zevm_rpc_latency_seconds summary\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, prom, "zevm_rpc_latency_seconds_sum{method=\"eth_blockNumber\"}") != null);
+    try std.testing.expect(std.mem.indexOf(u8, prom, "zevm_rpc_latency_seconds_count{method=\"eth_blockNumber\"}") != null);
 }

@@ -267,7 +267,7 @@ pub const Downloader = struct {
 
     fn publish(self: *Downloader) void {
         const syncing = self.sched.isSyncing();
-        self.rt.p2p_syncing.store(syncing, .seq_cst);
+        if (self.sched.config.follow) self.rt.p2p_syncing.store(syncing, .seq_cst);
         self.sessions_unavailable.store(self.sched.sessions_unavailable, .seq_cst);
         self.sessions_diverged.store(self.sched.sessions_diverged, .seq_cst);
         const highest = self.sched.table.highestHead();

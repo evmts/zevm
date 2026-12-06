@@ -16,6 +16,7 @@ const path_key = @import("../pathtrie/path_key.zig");
 const path_trie = @import("../pathtrie/trie.zig");
 const path_parallel = @import("../pathtrie/parallel.zig");
 const node_codec = @import("../pathtrie/node_codec.zig");
+const telemetry = @import("../telemetry.zig");
 
 pub const CommitInput = struct {
     block_number: u64,
@@ -161,7 +162,10 @@ fn buildLayerAndRoot(
     // Parallel per-contract storage trie merkleization via `platform.Executor`.
     var storage_roots = std.AutoHashMapUnmanaged([32]u8, [32]u8).empty;
     defer storage_roots.deinit(allocator);
+    const prof = telemetry.currentBlockProfile();
+    const t_stor = if (prof != null) telemetry.nowNs() else 0;
     try runParallelStorageTries(allocator, db, exec, parent_hash, layer, &slots_by_acct, &storage_roots);
+    if (prof) |p| p.storage_roots_ns +|= telemetry.elapsedNs(t_stor);
 
     return stageAccountsAndComputeRoot(
         allocator,

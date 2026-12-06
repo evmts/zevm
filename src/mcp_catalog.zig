@@ -1,48 +1,80 @@
-//! Static MCP tool schemas, resource catalog, and CLI reference for `zevm mcp`.
+//! Static MCP tool schemas, annotations, resource catalog, and CLI reference for `zevm mcp`.
 const std = @import("std");
 const cli = @import("cli.zig");
+
+pub const MCP_USAGE =
+    \\Usage: zevm mcp [options]
+    \\
+    \\Runs the built-in ZEVM Model Context Protocol (MCP) JSON-RPC 2.0 server over stdio.
+    \\
+    \\Options:
+    \\  --rpc-url <url>                    Default JSON-RPC URL (env: ZEVM_RPC_URL, default: http://127.0.0.1:8545)
+    \\  --engine-url <url>                 Operator-bound Engine API URL (env: ZEVM_ENGINE_URL, default: http://127.0.0.1:8551)
+    \\  --metrics-url <url>                Default observability HTTP URL (env: ZEVM_METRICS_URL, default: http://127.0.0.1:6060)
+    \\  --jwt-secret <path>                Hex-encoded 32-byte Engine JWT secret (env: ZEVM_JWT_SECRET)
+    \\  --authrpc.jwtsecret <path>         Alias for --jwt-secret
+    \\  --allow-arbitrary-urls             Allow non-loopback per-call rpcUrl/metricsUrl overrides (never applies to Engine JWT)
+    \\  -h, --help                         Print this help and exit
+    \\
+;
 
 pub const TOOLS_LIST_JSON =
     "{\"tools\":[" ++
     "{\"name\":\"zevm_rpc\",\"description\":\"Invoke any JSON-RPC method " ++
     "(eth_*, debug_*, txpool_*, net_*, web3_*, zevm_*, anvil_*) on a running ZEVM node.\"," ++
+    "\"annotations\":{\"readOnlyHint\":false,\"destructiveHint\":true,\"idempotentHint\":false,\"openWorldHint\":false}," ++
     "\"inputSchema\":{\"type\":\"object\",\"properties\":{" ++
     "\"method\":{\"type\":\"string\",\"description\":\"JSON-RPC method name\"}," ++
     "\"params\":{\"type\":\"array\",\"description\":\"Positional JSON-RPC params array\"}," ++
-    "\"rpcUrl\":{\"type\":\"string\",\"description\":\"Optional RPC URL override\"}}," ++
+    "\"rpcUrl\":{\"type\":\"string\",\"description\":\"Optional loopback/allowlisted RPC URL override\"}}," ++
     "\"required\":[\"method\"]}}," ++
     "{\"name\":\"zevm_engine_rpc\",\"description\":\"Invoke a JWT-authenticated Engine API " ++
-    "method (engine_*) on a ZEVM node using automatic HS256 Bearer auth.\"," ++
+    "method (engine_*) on the operator-configured --engine-url using automatic HS256 Bearer auth. " ++
+    "Per-call URL overrides are forbidden to prevent JWT credential exfiltration.\"," ++
+    "\"annotations\":{\"readOnlyHint\":false,\"destructiveHint\":true,\"idempotentHint\":false,\"openWorldHint\":false}," ++
     "\"inputSchema\":{\"type\":\"object\",\"properties\":{" ++
     "\"method\":{\"type\":\"string\",\"description\":\"Engine API method\"}," ++
-    "\"params\":{\"type\":\"array\",\"description\":\"Positional Engine API params\"}," ++
-    "\"engineUrl\":{\"type\":\"string\",\"description\":\"Optional Engine API URL override\"}}," ++
+    "\"params\":{\"type\":\"array\",\"description\":\"Positional Engine API params\"}}," ++
     "\"required\":[\"method\"]}}," ++
-    "{\"name\":\"zevm_node_health\",\"description\":\"Fetch node health, chain head, sync state, " ++
-    "peer count, storage engine, and txpool counts.\"," ++
+    "{\"name\":\"zevm_node_health\",\"description\":\"Fetch node health, readiness, chain head, sync/snap state, " ++
+    "peer count, storage engine, uptime, RSS, and txpool counts.\"," ++
+    "\"annotations\":{\"readOnlyHint\":true,\"destructiveHint\":false,\"idempotentHint\":true,\"openWorldHint\":false}," ++
     "\"inputSchema\":{\"type\":\"object\",\"properties\":{" ++
     "\"rpcUrl\":{\"type\":\"string\"},\"metricsUrl\":{\"type\":\"string\"}}}}," ++
+    "{\"name\":\"zevm_light_sync_status\",\"description\":\"Fetch trustless Helios-style light client sync status " ++
+    "(zevm_lightSyncStatus) including checkpoint, verified beacon slot, and finality.\"," ++
+    "\"annotations\":{\"readOnlyHint\":true,\"destructiveHint\":false,\"idempotentHint\":true,\"openWorldHint\":false}," ++
+    "\"inputSchema\":{\"type\":\"object\",\"properties\":{\"rpcUrl\":{\"type\":\"string\"}}}}," ++
     "{\"name\":\"zevm_storage_stats\",\"description\":\"Inspect ZEVM flat_lsm storage engine: " ++
-    "FlatDB hot layers, read cache hit ratios, LSM block cache bytes/evictions, and RSS.\"," ++
-    "\"inputSchema\":{\"type\":\"object\",\"properties\":{\"rpcUrl\":{\"type\":\"string\"}}}}," ++
+    "FlatDB hot layers, account/storage LRU hit/miss counts, code cache entries/bytes, LSM block cache, and RSS.\"," ++
+    "\"annotations\":{\"readOnlyHint\":true,\"destructiveHint\":false,\"idempotentHint\":true,\"openWorldHint\":false}," ++
+    "\"inputSchema\":{\"type\":\"object\",\"properties\":{" ++
+    "\"rpcUrl\":{\"type\":\"string\"},\"metricsUrl\":{\"type\":\"string\"}}}}," ++
     "{\"name\":\"zevm_telemetry\",\"description\":\"Fetch per-stage block execution timings " ++
-    "(Mgas/s, sig recovery, EVM exec, PathTrie state root, persist) and RPC p50/p95/p99 histograms.\"," ++
-    "\"inputSchema\":{\"type\":\"object\",\"properties\":{\"rpcUrl\":{\"type\":\"string\"}}}}," ++
-    "{\"name\":\"zevm_trace\",\"description\":\"Export execution and RPC trace spans in Chrome " ++
+    "(Mgas/s, sig recovery, EVM exec, PathTrie storage/state roots, persist) and RPC p50/p95/p99 histograms.\"," ++
+    "\"annotations\":{\"readOnlyHint\":true,\"destructiveHint\":false,\"idempotentHint\":true,\"openWorldHint\":false}," ++
+    "\"inputSchema\":{\"type\":\"object\",\"properties\":{" ++
+    "\"rpcUrl\":{\"type\":\"string\"},\"metricsUrl\":{\"type\":\"string\"}}}}," ++
+    "{\"name\":\"zevm_trace\",\"description\":\"Export parent/child block-stage and RPC trace spans in Chrome " ++
     "Trace / Perfetto JSON or OpenTelemetry OTLP/JSON format.\"," ++
+    "\"annotations\":{\"readOnlyHint\":true,\"destructiveHint\":false,\"idempotentHint\":true,\"openWorldHint\":false}," ++
     "\"inputSchema\":{\"type\":\"object\",\"properties\":{" ++
     "\"format\":{\"type\":\"string\",\"enum\":[\"chrome\",\"otel\"]," ++
     "\"description\":\"Trace format: chrome (Perfetto) or otel (OTLP/JSON)\"}," ++
     "\"rpcUrl\":{\"type\":\"string\"},\"metricsUrl\":{\"type\":\"string\"}}}}," ++
     "{\"name\":\"zevm_shadow_diff\",\"description\":\"Inspect live side-by-side Geth shadow-diff " ++
-    "counters (comparedTotal, matchedTotal, divergedTotal, lastMethod, lastDiff).\"," ++
-    "\"inputSchema\":{\"type\":\"object\",\"properties\":{\"rpcUrl\":{\"type\":\"string\"}}}}," ++
+    "counters (comparedTotal, matchedTotal, divergedTotal, transportErrors, lastMethod, lastDiff).\"," ++
+    "\"annotations\":{\"readOnlyHint\":true,\"destructiveHint\":false,\"idempotentHint\":true,\"openWorldHint\":false}," ++
+    "\"inputSchema\":{\"type\":\"object\",\"properties\":{" ++
+    "\"rpcUrl\":{\"type\":\"string\"},\"metricsUrl\":{\"type\":\"string\"}}}}," ++
     "{\"name\":\"zevm_metrics\",\"description\":\"Fetch raw Prometheus 0.0.4 metrics exposition " ++
     "from the ZEVM observability server (/metrics).\"," ++
+    "\"annotations\":{\"readOnlyHint\":true,\"destructiveHint\":false,\"idempotentHint\":true,\"openWorldHint\":false}," ++
     "\"inputSchema\":{\"type\":\"object\",\"properties\":{\"metricsUrl\":{\"type\":\"string\"}}}}," ++
     "{\"name\":\"zevm_cli_reference\",\"description\":\"Return ZEVM CLI usage, flags, and " ++
     "operational recipes for full-node flat_lsm, light client, dev/fork, Engine API, shadow-diff, " ++
-    "and observability.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{" ++
+    "and observability.\",\"annotations\":{\"readOnlyHint\":true,\"destructiveHint\":false,\"idempotentHint\":true,\"openWorldHint\":false}," ++
+    "\"inputSchema\":{\"type\":\"object\",\"properties\":{" ++
     "\"topic\":{\"type\":\"string\",\"enum\":" ++
     "[\"all\",\"fullnode\",\"light\",\"dev\",\"shadow\",\"observability\"]}}}}" ++
     "]}";
@@ -50,7 +82,7 @@ pub const TOOLS_LIST_JSON =
 pub const RESOURCES_LIST_JSON =
     "{\"resources\":[" ++
     "{\"uri\":\"zevm://node/health\",\"name\":\"ZEVM Node Health\"," ++
-    "\"description\":\"Live node health, chain head, sync status, peers, and txpool\"," ++
+    "\"description\":\"Live node health, readiness, chain head, sync/snap status, peers, and txpool\"," ++
     "\"mimeType\":\"application/json\"}," ++
     "{\"uri\":\"zevm://node/storage\",\"name\":\"ZEVM Storage Stats\"," ++
     "\"description\":\"FlatDB layers, read caches, LSM block cache, and RSS\"," ++
@@ -69,50 +101,61 @@ pub const RESOURCES_LIST_JSON =
     "\"mimeType\":\"text/plain\"}" ++
     "]}";
 
-pub fn cliReferenceForTopic(topic: []const u8) []const u8 {
+pub fn cliReferenceForTopic(topic: []const u8) ?[]const u8 {
+    if (std.mem.eql(u8, topic, "all")) return cli.usage;
     if (std.mem.eql(u8, topic, "fullnode")) {
         return "ZEVM Full Node (Nethermind-inspired flat_lsm):\n" ++
             "  zevm --network mainnet --datadir /data/zevm --storage-engine flat_lsm \\\n" ++
-            "    --cache-mb 4096 --history-retention 10064 --p2p-port 30303 --snap \\\n" ++
+            "    --sync-mode snap --cache-mb 4096 --history-retention 10064 \\\n" ++
+            "    --p2p-port 30303 --max-peers 50 --snap \\\n" ++
             "    --engine-host 127.0.0.1 --engine-port 8551 --authrpc.jwtsecret /data/jwt.hex \\\n" ++
-            "    --metrics-port 6060 --host 127.0.0.1 --port 8545\n";
+            "    --metrics-host 127.0.0.1 --metrics-port 6060 --host 127.0.0.1 --port 8545\n";
     }
     if (std.mem.eql(u8, topic, "shadow")) {
         return "ZEVM Live Side-by-Side Geth Fail-Fast Shadow Mode:\n" ++
-            "  zevm --datadir /tmp/zevm --storage-engine flat_lsm --engine-port 8551 \\\n" ++
-            "    --authrpc.jwtsecret /tmp/jwt.hex --debug-shadow-rpc http://127.0.0.1:18545 \\\n" ++
+            "  zevm --datadir /tmp/zevm --storage-engine flat_lsm --genesis /tmp/genesis.json \\\n" ++
+            "    --engine-host 127.0.0.1 --engine-port 8551 --authrpc.jwtsecret /tmp/jwt.hex \\\n" ++
+            "    --debug-shadow-rpc http://127.0.0.1:18545 \\\n" ++
             "    --debug-shadow-engine http://127.0.0.1:18551 \\\n" ++
             "    --debug-shadow-dump /tmp/zevm-divergence.json\n" ++
-            "  Exits immediately with code 134 on the first JSON-RPC or Engine API discrepancy.\n" ++
+            "  Exits immediately with code 134 on semantic divergence (135 on transport error).\n" ++
             "  Pass --debug-shadow-no-abort to log and count divergences without aborting.\n";
     }
     if (std.mem.eql(u8, topic, "observability")) {
         return "ZEVM Observability & Tracing:\n" ++
             "  Flags: --metrics-host 127.0.0.1 --metrics-port 6060\n" ++
-            "  Env:   ZEVM_PROFILE=1 ZEVM_TRACE_FILE=/tmp/zevm-trace.json ZEVM_LOG_LEVEL=debug\n" ++
-            "  HTTP:  /metrics (Prometheus), /healthz, /readyz, /debug/telemetry,\n" ++
+            "  Env:   ZEVM_PROFILE=1 ZEVM_TRACE_FILE=/tmp/zevm-trace.json OTEL_EXPORTER_OTLP_ENDPOINT=...\n" ++
+            "  HTTP:  /metrics (Prometheus 0.0.4), /healthz, /readyz, /debug/telemetry,\n" ++
             "         /debug/trace (Chrome/Perfetto), /debug/otel (OTLP/JSON),\n" ++
             "         /debug/storage, /debug/shadow\n" ++
             "  RPC:   zevm_telemetry, zevm_chromeTrace, zevm_otelTrace,\n" ++
-            "         zevm_storageStats, zevm_syncStatus, zevm_shadowDiffStatus\n";
+            "         zevm_storageStats, zevm_syncStatus, zevm_shadowDiffStatus, zevm_lightSyncStatus\n";
     }
     if (std.mem.eql(u8, topic, "light")) {
         return "ZEVM Trustless Helios-style Light Client:\n" ++
             "  zevm --mode light --network mainnet --consensus-rpc-url <beacon-url> \\\n" ++
-            "    --execution-rpc-url <el-url> --port 8545\n";
+            "    --execution-rpc-url <el-url> --port 8545 --metrics-port 6060\n";
     }
     if (std.mem.eql(u8, topic, "dev")) {
         return "ZEVM Dev / Fork Server:\n" ++
             "  zevm --port 8545 --fork-url <rpc-url> --fork-block-number <num>\n";
     }
-    return cli.usage;
+    return null;
 }
 
-test "mcp_catalog embeds valid JSON tool and resource schemas" {
+test "mcp_catalog embeds valid JSON tool and resource schemas with annotations" {
     const allocator = std.testing.allocator;
     var tools = try std.json.parseFromSlice(std.json.Value, allocator, TOOLS_LIST_JSON, .{});
     defer tools.deinit();
-    try std.testing.expectEqual(@as(usize, 9), tools.value.object.get("tools").?.array.items.len);
+    const list = tools.value.object.get("tools").?.array.items;
+    try std.testing.expectEqual(@as(usize, 10), list.len);
+    for (list) |tool| {
+        try std.testing.expect(tool.object.get("annotations") != null);
+        if (std.mem.eql(u8, tool.object.get("name").?.string, "zevm_engine_rpc")) {
+            const props = tool.object.get("inputSchema").?.object.get("properties").?.object;
+            try std.testing.expect(props.get("engineUrl") == null);
+        }
+    }
 
     var resources = try std.json.parseFromSlice(std.json.Value, allocator, RESOURCES_LIST_JSON, .{});
     defer resources.deinit();

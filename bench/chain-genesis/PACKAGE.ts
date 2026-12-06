@@ -1,5 +1,4 @@
 import { benchSuite } from "../suite.ts"
-        S.file("//src/modexp256.zig"),
 
 const suite = benchSuite({
   name: "chain-genesis",
@@ -44,6 +43,7 @@ const suite = benchSuite({
     "src/lean_sphincs.zig",
     "src/log.zig",
     "src/mining_coordinator.zig",
+    "src/modexp256.zig",
     "src/native_precompiles.zig",
     "src/platform/clock.zig",
     "src/post_quantum.zig",

@@ -43,9 +43,10 @@ const log = @import("../log.zig");
 
 const announce_interval_ms: u64 = 50;
 const send_timeout_ms: u32 = 5_000;
-const discovery_interval_ms: i64 = 1500;
+const discovery_interval_ms: i64 = 250;
 const dial_retry_cooldown_ms: i64 = 30_000;
-const max_dials_per_tick: usize = 4;
+const dial_worker_count: usize = 16;
+const max_dial_queue_len: usize = 512;
 
 pub const Config = struct {
     /// TCP (RLPx) and UDP (discv4) port. 0 picks an ephemeral port.
@@ -83,7 +84,10 @@ pub const Service = struct {
     accept_thread: ?std.Thread = null,
     announce_thread: ?std.Thread = null,
     discovery_thread: ?std.Thread = null,
+    dial_threads: [dial_worker_count]?std.Thread = .{null} ** dial_worker_count,
     snap_thread: ?std.Thread = null,
+    dial_mutex: std.Thread.Mutex = .{},
+    dial_queue: std.ArrayListUnmanaged(enode.Enode) = .empty,
     enode_text: []u8 = &.{},
     downloader: *downloader_mod.Downloader = undefined,
     mailbox: sync_mailbox.Mailbox,
@@ -143,12 +147,21 @@ pub const Service = struct {
             if (self.accept_thread) |t| t.join();
             if (self.announce_thread) |t| t.join();
             if (self.discovery_thread) |t| t.join();
+            for (&self.dial_threads) |*mt| {
+                if (mt.*) |t| t.join();
+            }
             if (self.snap_thread) |t| t.join();
+            self.dial_queue.deinit(self.allocator);
             rt.p2p_enode = null;
         }
         self.accept_thread = try std.Thread.spawn(.{}, acceptLoop, .{self});
         self.announce_thread = try std.Thread.spawn(.{}, announceLoop, .{self});
-        if (self.udp != null) self.discovery_thread = try std.Thread.spawn(.{}, discoveryLoop, .{self});
+        if (self.udp != null) {
+            for (&self.dial_threads) |*mt| {
+                mt.* = try std.Thread.spawn(.{}, dialerLoop, .{self});
+            }
+            self.discovery_thread = try std.Thread.spawn(.{}, discoveryLoop, .{self});
+        }
         if (comptime runtime_full.enabled) {
             if (config.auto_snap and config.snap and rt.full != null) {
                 self.snap_thread = try std.Thread.spawn(.{}, snapSyncLoop, .{self});
@@ -177,7 +190,11 @@ pub const Service = struct {
         if (self.accept_thread) |t| t.join();
         if (self.announce_thread) |t| t.join();
         if (self.discovery_thread) |t| t.join();
+        for (&self.dial_threads) |*mt| {
+            if (mt.*) |t| t.join();
+        }
         if (self.snap_thread) |t| t.join();
+        self.dial_queue.deinit(self.allocator);
         self.rt.engine_ancestor_source = null;
         // Stop and join every peer reader thread BEFORE destroying `downloader`,
         // `mailbox`, or `snap_server`, which peer callbacks invoke concurrently.
@@ -359,6 +376,12 @@ pub const Service = struct {
             log.debug(.p2p, "peer_send_timeout_failed error={s}", .{@errorName(err)});
         };
 
+        const highest = self.rt.p2p_highest_block.load(.monotonic);
+        if (self.config.auto_snap and highest > 2048 and peer.remote_latest_block > 0 and
+            peer.remote_latest_block + 2048 < highest)
+        {
+            return error.StalePeer;
+        }
         self.peers_mutex.lock();
         defer self.peers_mutex.unlock();
         if (self.peers.items.len >= self.config.max_peers) return error.TooManyPeers;
@@ -376,7 +399,13 @@ pub const Service = struct {
             return err;
         };
         self.rt.p2p_peer_count.store(@intCast(self.peers.items.len), .seq_cst);
-        log.info(.p2p, "peer_connected peers={}", .{self.peers.items.len});
+        log.info(.p2p, "peer_connected peers={} snap={} eth_v={} head={} client={s}", .{
+            self.peers.items.len,
+            peer.snap,
+            peer.eth_version,
+            peer.remote_latest_block,
+            peer.clientId(),
+        });
     }
 
     fn acceptLoop(self: *Service) void {
@@ -466,18 +495,22 @@ pub const Service = struct {
             _ = udp.ping(enodeEndpoint(node)) catch |err| {
                 log.debug(.p2p, "discv4_ping_failed error={s}", .{@errorName(err)});
             };
-        }
-        // Best-effort initial TCP dial for non-UDP-only static bootnodes (e.g. local peers).
-        for (self.config.bootnodes) |node| {
-            if (self.stop_requested.load(.seq_cst)) return;
-            self.dial(node) catch |err| log.debug(.p2p, "bootnode_dial_failed error={s}", .{@errorName(err)});
+            self.enqueueDial(node);
         }
 
         var last_lookup = std.time.milliTimestamp();
         var tick: u64 = 0;
         while (!self.stop_requested.load(.seq_cst)) {
-            _ = udp.poll(100) catch |err| log.debug(.p2p, "discv4_poll_failed error={s}", .{@errorName(err)});
+            var drained: usize = 0;
+            while (drained < 32 and !self.stop_requested.load(.seq_cst)) : (drained += 1) {
+                const ev = udp.poll(if (drained == 0) 20 else 0) catch |err| {
+                    log.debug(.p2p, "discv4_poll_failed error={s}", .{@errorName(err)});
+                    break;
+                };
+                if (ev.kind == .timeout) break;
+            }
             const now = std.time.milliTimestamp();
+            self.enqueueRecentNeighbors(&dial_cooldown, now);
             if (now - last_lookup < discovery_interval_ms) continue;
             last_lookup = now;
             tick += 1;
@@ -493,11 +526,72 @@ pub const Service = struct {
                     _ = udp.ping(enodeEndpoint(node)) catch continue;
                 }
             }
-            self.dialDiscovered(target, &dial_cooldown, now);
+            self.enqueueDiscovered(target, &dial_cooldown, now);
         }
     }
 
-    fn dialDiscovered(
+    fn enqueueRecentNeighbors(
+        self: *Service,
+        dial_cooldown: *std.AutoHashMapUnmanaged([64]u8, i64),
+        now_ms: i64,
+    ) void {
+        if (self.peerCount() >= self.config.max_peers) return;
+        const udp = &self.udp.?;
+        var buf: [64]discv4.Node = undefined;
+        const count = udp.drainRecentNeighbors(&buf);
+        for (buf[0..count]) |node| {
+            if (self.stop_requested.load(.seq_cst)) return;
+            if (node.endpoint.ip != .v4 or node.endpoint.tcp_port == 0) continue;
+            if (self.isConnected(node.id) or self.isBanned(node.id)) continue;
+            if (dial_cooldown.get(node.id)) |until| {
+                if (until > now_ms) continue;
+            }
+            dial_cooldown.put(self.allocator, node.id, now_ms + dial_retry_cooldown_ms) catch continue;
+            self.enqueueDial(.{
+                .pubkey = node.id,
+                .ip = node.endpoint.ip.v4,
+                .tcp_port = node.endpoint.tcp_port,
+                .udp_port = node.endpoint.udp_port,
+            });
+        }
+    }
+
+    fn enqueueDial(self: *Service, node: enode.Enode) void {
+        self.dial_mutex.lock();
+        defer self.dial_mutex.unlock();
+        if (self.dial_queue.items.len >= max_dial_queue_len) return;
+        for (self.dial_queue.items) |existing| {
+            if (std.mem.eql(u8, &existing.pubkey, &node.pubkey)) return;
+        }
+        self.dial_queue.append(self.allocator, node) catch |err| {
+            log.debug(.p2p, "dial_queue_append_failed error={s}", .{@errorName(err)});
+        };
+    }
+
+    fn popDial(self: *Service) ?enode.Enode {
+        self.dial_mutex.lock();
+        defer self.dial_mutex.unlock();
+        if (self.dial_queue.items.len == 0) return null;
+        return self.dial_queue.orderedRemove(0);
+    }
+
+    fn dialerLoop(self: *Service) void {
+        while (!self.stop_requested.load(.seq_cst)) {
+            if (self.peerCount() >= self.config.max_peers) {
+                if (!self.sleepUnlessStopped(250)) return;
+                continue;
+            }
+            const node = self.popDial() orelse {
+                if (!self.sleepUnlessStopped(50)) return;
+                continue;
+            };
+            self.dial(node) catch |err| {
+                log.debug(.p2p, "discovered_dial_failed error={s}", .{@errorName(err)});
+            };
+        }
+    }
+
+    fn enqueueDiscovered(
         self: *Service,
         target: [64]u8,
         dial_cooldown: *std.AutoHashMapUnmanaged([64]u8, i64),
@@ -507,33 +601,29 @@ pub const Service = struct {
         const udp = &self.udp.?;
         const candidates = udp.table.closest(self.allocator, target, 32) catch return;
         defer self.allocator.free(candidates);
-        var tried: usize = 0;
         for (candidates) |entry| {
             if (self.stop_requested.load(.seq_cst)) return;
-            if (tried >= max_dials_per_tick or self.peerCount() >= self.config.max_peers) return;
             if (!entry.proven or entry.endpoint.ip != .v4 or entry.endpoint.tcp_port == 0) continue;
             if (self.isConnected(entry.id) or self.isBanned(entry.id)) continue;
             if (dial_cooldown.get(entry.id)) |until| {
                 if (until > now_ms) continue;
             }
-            tried += 1;
-            self.dial(.{
+            dial_cooldown.put(self.allocator, entry.id, now_ms + dial_retry_cooldown_ms) catch |err| {
+                log.debug(.p2p, "dial_cooldown_put_failed error={s}", .{@errorName(err)});
+            };
+            self.enqueueDial(.{
                 .pubkey = entry.id,
                 .ip = entry.endpoint.ip.v4,
                 .tcp_port = entry.endpoint.tcp_port,
                 .udp_port = entry.endpoint.udp_port,
-            }) catch |err| {
-                dial_cooldown.put(self.allocator, entry.id, now_ms + dial_retry_cooldown_ms) catch |put_err| {
-                    log.debug(.p2p, "dial_cooldown_put_failed error={s}", .{@errorName(put_err)});
-                };
-                log.debug(.p2p, "discovered_dial_failed error={s}", .{@errorName(err)});
-            };
+            });
         }
     }
 
     fn snapSyncLoop(self: *Service) void {
         if (comptime !runtime_full.enabled) return;
         const full_host = self.rt.full orelse return;
+        var peer_wait_ticks: usize = 0;
         while (self.sleepUnlessStopped(1_000)) {
             const needs_snap = blk: {
                 self.rt.runtime_mutex.lock();
@@ -546,18 +636,25 @@ pub const Service = struct {
                 self.rt.snap_phase.store(@intFromEnum(runtime_mod.NodeRuntime.SnapPhase.synced), .seq_cst);
                 return;
             }
-            var snap_ids: [16]u64 = undefined;
-            if (self.link().peers(true, &snap_ids).len == 0) {
+            var snap_ids: [32]u64 = undefined;
+            const snap_count = self.link().peers(true, &snap_ids).len;
+            if (snap_count == 0) {
                 self.rt.snap_phase.store(@intFromEnum(runtime_mod.NodeRuntime.SnapPhase.waiting_peers), .seq_cst);
+                continue;
+            }
+            if (self.rt.chain_id == 1 and snap_count < 4 and peer_wait_ticks < 6) {
+                peer_wait_ticks += 1;
                 continue;
             }
             const has_target = self.rt.cl_sync_target_active.load(.seq_cst) or self.downloader.bestHead() != null;
             if (!has_target) continue;
 
             const pivot_dist: u64 = if (self.rt.chain_id == 1) 16 else 0;
+            const workers: usize = if (self.rt.chain_id == 1) 16 else 1;
             _ = snap_stream_sync.syncIntoFullNode(self.allocator, self, .{
                 .pivot_distance = pivot_dist,
                 .ancestor_headers = 256,
+                .parallel_workers = workers,
             }) catch |err| {
                 if (self.stop_requested.load(.seq_cst) or err == error.Interrupted) return;
                 self.rt.snap_phase.store(@intFromEnum(runtime_mod.NodeRuntime.SnapPhase.err), .seq_cst);
@@ -585,8 +682,10 @@ fn advertisedIp(listen_ip: [4]u8) [4]u8 {
 }
 
 /// Queues a gossiped transaction; the announce thread submits it (see tx_relay.zig).
+/// Drops incoming mempool gossip while initial block/snap sync is in progress.
 fn submitRawTransaction(ctx: *anyopaque, raw: []const u8) void {
     const self: *Service = @ptrCast(@alignCast(ctx));
+    if (self.rt.p2p_syncing.load(.monotonic)) return;
     self.tx_relay.push(self.allocator, raw);
 }
 

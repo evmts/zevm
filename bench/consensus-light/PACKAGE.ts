@@ -1,5 +1,4 @@
 import { benchSuite } from "../suite.ts"
-        S.file("//src/modexp256.zig"),
 
 const suite = benchSuite({
   name: "consensus-light",
@@ -11,6 +10,7 @@ const suite = benchSuite({
     "src/checkpoint.zig",
     "src/consensus_verifier.zig",
     "src/log.zig",
+    "src/modexp256.zig",
     "src/native_precompiles.zig",
     "src/platform/crypto.zig",
     "src/platform/http.zig",
