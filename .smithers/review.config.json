@@ -642,6 +642,11 @@
       "regressionWarnPct": 8,
       "regressionFailPct": 15,
       "crossClientReportDir": "bench/cross-client/results",
+      "fairnessNotes": [
+        "Every benchmark table explicitly labels whether latencies come from a Fresh Measured run, a Committed Cross-Client Snapshot, or the Committed Baseline Reference — never silently conflated.",
+        "Changes within ±5% fall inside the noise band; warnings trigger at +8% and regression alerts at +15% p50 slowdown.",
+        "Cross-client full-node numbers compare ZEVM flat_lsm against Nethermind v2.3.0, Reth, and Geth on the identical 20k-prestate bare-metal x86-64 harness with exact state-root & receipt parity."
+      ],
       "crossClientReference": {
         "title": "Full-Node flat_lsm Performance Budgets vs. Nethermind v2.3.0, Reth & Geth",
         "subtitle": "Consensus-verified 20k-prestate bare-metal x86-64 medians (bench/cross-client/results/2026-12-06-fullnode)",
@@ -664,11 +669,15 @@
     "formalVerification": {
       "enabled": true,
       "smtPinsPath": "verify/smt/model_pins.json",
+      "smtProofsDir": "verify/smt/proofs",
       "leanDir": "spec/lean",
       "llvmExportsPath": "verify/zig/verify_exports.zig",
       "zeanDir": "verify/zean",
+      "fuzzDirs": ["src/fuzz"],
       "fuzzGlobs": ["src/fuzz/**/*.zig", "**/*_fuzz_test.zig"],
-      "qualificationMapPath": "docs/specs/qualification/assertion-map.json"
+      "qualificationMapPath": "docs/specs/qualification/assertion-map.json",
+      "smtRunCommand": "python3 verify/smt/run_smt_suite.py",
+      "leanBuildCommand": "(cd spec/lean && lake build --wfail ZevmSpec zevm-spec)"
     },
     "governance": {
       "factoryPath": ".smithers/FACTORY.ts",
@@ -693,6 +702,26 @@
         "spec/lean"
       ]
     },
+    "ciTargets": [
+      { "label": "//:fmt", "summary": "Zig formatting check (zig fmt --check)", "tier": "fast", "globs": ["build.zig", "build.zig.zon", "src/**/*.zig", "tools/**/*.zig", "bench/**/*.zig"] },
+      { "label": "//:js-check", "summary": "Node syntax check for npm JS and tools/**/*.mjs", "tier": "fast", "globs": ["npm/zevm/src/**", "npm/zevm/scripts/**", "tools/*.mjs", "tools/*.js", "tools/**/*.mjs"] },
+      { "label": "//:docs-mirror", "summary": "Astro/Starlight docs mirror parity", "tier": "fast", "globs": ["tools/docs_mirror.mjs", "docs/**/*.md", "docs/**/*.mdx"] },
+      { "label": "//:llms-check", "summary": "docs/public/llms.txt synchronization", "tier": "fast", "globs": ["tools/generate_llms_txt.mjs", "docs/astro.config.mjs", "docs/**/*.md", "docs/**/*.mdx", "docs/public/llms*.txt"] },
+      { "label": "//.smithers:factory-check", "summary": "Smithers FACTORY.ts -> factory.json projection check", "tier": "fast", "globs": [".smithers/FACTORY.ts", ".smithers/factory.json", ".smithers/flows/**"] },
+      { "label": "//.smithers:home-check", "summary": "3-audience HOME.mjs -> home.json projection check", "tier": "fast", "globs": [".smithers/HOME.mjs", ".smithers/home.json", "tools/home_projection.mjs"] },
+      { "label": "//.smithers:wiki-check", "summary": "Obsidian wiki links & mythical history check", "tier": "fast", "globs": [".smithers/wiki/**", ".smithers/history/**", ".smithers/coding-project.json", "tools/wiki_sync.mjs"] },
+      { "label": "//:review-config-check", "summary": "Validate ZEVM & Guillotine Changeset Review configs", "tier": "fast", "globs": [".smithers/review.config.json", "tools/changeset_review/**"] },
+      { "label": "//:changeset-review-test", "summary": "Changeset Review engine unit & end-to-end tests", "tier": "fast", "globs": ["tools/changeset_review/**", "tools/changeset_review.mjs", ".smithers/review.config.json"] },
+      { "label": "//:factory-tools-test", "summary": "Node unit tests for factory & audit tooling", "tier": "fast", "globs": ["tools/*.mjs", ".smithers/HOME.mjs", ".smithers/wiki/**"] },
+      { "label": "//bench:deps-check", "summary": "Exact transitive Zig source soundness for bench PACKAGE.ts", "tier": "fast", "globs": ["src/**/*.zig", "bench/**/*.zig", "bench/**/PACKAGE.ts", "tools/bench_deps_check.mjs"] },
+      { "label": "//:dependency-preflight", "summary": "Zig 0.15.2 & build.zig.zon pin validation", "tier": "core", "globs": ["build.zig", "build.zig.zon", "native-dependencies.json", "src/**", "tools/**", "include/**"] },
+      { "label": "//:build", "summary": "Build ZEVM CLI binary", "tier": "core", "globs": ["build.zig", "build.zig.zon", "native-dependencies.json", "src/**", "include/**"] },
+      { "label": "//:test", "summary": "Fast Zig unit, startup-smoke & test-graph suite", "tier": "core", "globs": ["build.zig", "build.zig.zon", "native-dependencies.json", "src/**", "include/**"] },
+      { "label": "//:c-smoke", "summary": "C ABI static-library smoke test", "tier": "core", "globs": ["build.zig", "src/**", "include/**"] },
+      { "label": "//:npm-smoke", "summary": "Node-API native addon smoke test", "tier": "core", "globs": ["build.zig", "src/**", "include/**", "npm/zevm/**"] },
+      { "label": "//:qualification-check", "summary": "Release qualification assertion map validation", "tier": "release", "globs": ["src/**", "docs/specs/qualification/**"] },
+      { "label": "//:release-binaries", "summary": "ReleaseSafe ZEVM CLI binary artifact", "tier": "release", "globs": ["build.zig", "build.zig.zon", "native-dependencies.json", "src/**", "include/**"] }
+    ],
     "history": {
       "lookbackCommits": 120,
       "coChangeMinCommits": 3,

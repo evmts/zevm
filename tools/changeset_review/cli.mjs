@@ -64,7 +64,8 @@ Commands:
     --base <rev>              Base revision (default: main or @-)
     --head <rev>              Head revision (default: @ or @-)
     --config <path>           Config path (default: .smithers/review.config.json)
-    --llm <off|auto|claude|codex>  Narrative synthesis mode (default: off)
+    --llm <off|auto|claude|codex|claude-rr|codex-rr>  Narrative synthesis mode (default: off)
+    --llm-strategy <single|multi-lens>                Single pass or specialist multi-lens + critique pass
     --model <name>            Optional LLM model override
     --narrative <path>        Use agent-authored changeset-narrative.v1 JSON
     --run-uphill              Execute uphill --compact before scoring
@@ -225,6 +226,7 @@ export function runCli(argv = process.argv.slice(2), cwd = process.cwd()) {
     const { config } = loadReviewConfig(repoRoot, typeof flags.config === "string" ? flags.config : null);
     const narrative = synthesizeNarrative(telemetry, config, {
       llmMode: typeof flags.llm === "string" ? flags.llm : "off",
+      llmStrategy: typeof flags["llm-strategy"] === "string" ? flags["llm-strategy"] : "single",
       model: typeof flags.model === "string" ? flags.model : null,
       narrativeFile: typeof flags.narrative === "string" ? path.resolve(repoRoot, flags.narrative) : null,
     });
@@ -259,6 +261,7 @@ export function runCli(argv = process.argv.slice(2), cwd = process.cwd()) {
       config = collected.config;
       narrative = synthesizeNarrative(telemetry, config, {
         llmMode: typeof flags.llm === "string" ? flags.llm : "off",
+        llmStrategy: typeof flags["llm-strategy"] === "string" ? flags["llm-strategy"] : "single",
         model: typeof flags.model === "string" ? flags.model : null,
         narrativeFile: typeof flags.narrative === "string" ? path.resolve(repoRoot, flags.narrative) : null,
       });

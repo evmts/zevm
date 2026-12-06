@@ -95,11 +95,12 @@ export function detectRepoProfile(repoRoot) {
   }
 
   const vcs = has(".jj") ? "jj" : "git";
-  const hasSmithers = has(".smithers/WORKSPACE.ts") || has(".smithers/FACTORY.ts") || has("PACKAGE.ts");
-  const hasUphill = has(".agents/uphill/uphill.yaml");
-  const hasBenchBaseline = has("bench/baseline.json");
+  const hasSmithers = has(".smithers/WORKSPACE.ts") || has(".smithers/FACTORY.ts") || has(".smithers/PACKAGE.ts") || has("PACKAGE.ts");
+  const hasUphill = has(".agents/uphill/uphill.yaml") || has(".uphill/report.json");
+  const hasBenchBaseline = has("bench/baseline.json") || has("docs/public/benchmarks/evm2-linux.json");
   const hasSmtPins = has("verify/smt/model_pins.json");
-  const hasLean = has("spec/lean");
+  const hasLean = has("spec/lean") || has("verify/lean");
+  const hasZean = has("verify/zean");
   const hasQualificationMap = has("docs/specs/qualification/assertion-map.json");
   const hasNativePins = has("native-dependencies.json");
   const hasWiki = has(".smithers/wiki");
@@ -145,6 +146,8 @@ export function detectRepoProfile(repoRoot) {
     hasBenchBaseline,
     hasSmtPins,
     hasLean,
+    hasZean,
+    leanDir: has("spec/lean") ? "spec/lean" : has("verify/lean") ? "verify/lean" : "spec/lean",
     hasQualificationMap,
     hasNativePins,
     hasWiki,
@@ -439,12 +442,14 @@ export function synthesizeGenericConfig(profile) {
         maxGrowthPct: 5,
       },
       formalVerification: {
-        enabled: profile.hasSmtPins || profile.hasLean,
+        enabled: profile.hasSmtPins || profile.hasLean || profile.hasZean,
         smtPinsPath: "verify/smt/model_pins.json",
-        leanDir: "spec/lean",
+        smtProofsDir: "verify/smt/proofs",
+        leanDir: profile.leanDir || "spec/lean",
         llvmExportsPath: "verify/zig/verify_exports.zig",
         zeanDir: "verify/zean",
-        fuzzGlobs: ["src/fuzz/**/*.zig", "**/*_fuzz_test.zig"],
+        fuzzDirs: ["src/fuzz", "test/fuzz"],
+        fuzzGlobs: ["src/fuzz/**/*.zig", "test/fuzz/**/*.zig", "**/*_fuzz_test.zig"],
         qualificationMapPath: "docs/specs/qualification/assertion-map.json",
       },
       governance: {
@@ -604,6 +609,16 @@ export function validateConfig(config) {
       new RegExp(pat.regex);
     } catch (err) {
       errors.push(`perfHazardPattern "${pat.id}" has invalid regex: ${err.message}`);
+    }
+  }
+  for (const t of config.metrics?.ciTargets ?? []) {
+    if (!t?.label || !Array.isArray(t.globs) || t.globs.length === 0) {
+      errors.push(`metrics.ciTargets entry "${t?.label ?? "unknown"}" requires label and non-empty globs`);
+    }
+  }
+  for (const s of config.metrics?.benchmarks?.suiteDefinitions ?? []) {
+    if (!s?.suite || !Array.isArray(s.globs) || s.globs.length === 0) {
+      errors.push(`metrics.benchmarks.suiteDefinitions entry "${s?.suite ?? "unknown"}" requires suite and non-empty globs`);
     }
   }
 

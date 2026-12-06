@@ -13,8 +13,9 @@ import fs from "node:fs";
 import path from "node:path";
 import { normalizeRelPath } from "./glob.mjs";
 
-const MAX_HUNK_LINES_PER_FILE = 450;
-const MAX_HUNK_LINES_DATA_FILE = 60;
+const MAX_HUNK_LINES_PER_FILE = 260;
+const MAX_HUNK_LINES_PROOF_FILE = 95;
+const MAX_HUNK_LINES_DATA_FILE = 45;
 const MAX_BUFFER = 64 * 1024 * 1024;
 
 function isLargeDataOrSnapshotFile(filePath) {
@@ -26,6 +27,11 @@ function isLargeDataOrSnapshotFile(filePath) {
     lower.includes("docs/public/") ||
     lower.includes("/results/")
   );
+}
+
+function isGeneratedProofFile(filePath) {
+  const lower = String(filePath || "").toLowerCase();
+  return lower.endsWith(".smt2") || lower.endsWith(".ll") || lower.includes("_fuzz");
 }
 
 function runCmd(cmd, args, cwd, { allowFail = false } = {}) {
@@ -171,6 +177,7 @@ export function listCommitsInRange(repoRoot, vcs, baseExpr, headExpr) {
       'author.name()',
       'committer.timestamp().format("%Y-%m-%dT%H:%M:%SZ")',
       'description.first_line()',
+      'diff.files().map(|f| f.path()).join("\\n")',
     ].join(' ++ "\\x1f" ++ ') + ' ++ "\\x1e"';
     const res = runCmd(
       "jj",
@@ -184,7 +191,11 @@ export function listCommitsInRange(repoRoot, vcs, baseExpr, headExpr) {
       .map((s) => s.trim())
       .filter(Boolean)
       .map((row) => {
-        const [commitId, changeId, bookmarks, author, timestamp, summary] = row.split("\x1f");
+        const [commitId, changeId, bookmarks, author, timestamp, summary, filesRaw] = row.split("\x1f");
+        const files = (filesRaw || "")
+          .split("\n")
+          .map((p) => normalizeRelPath(p.trim()))
+          .filter(Boolean);
         return {
           commitId: commitId || "",
           shortSha: (commitId || "").slice(0, 8),
@@ -193,24 +204,31 @@ export function listCommitsInRange(repoRoot, vcs, baseExpr, headExpr) {
           author: author || "unknown",
           timestamp: timestamp || "",
           summary: summary || "(no description set)",
+          files: files.slice(0, 200),
+          filesCount: files.length,
         };
       });
   }
 
   const res = runCmd(
     "git",
-    ["log", "--reverse", "--format=%H%x1f%h%x1f%an%x1f%aI%x1f%s%x1e", `${baseExpr}..${headExpr}`],
+    ["log", "--reverse", "--name-only", "--format=COMMIT:%H%x1f%h%x1f%an%x1f%aI%x1f%s", `${baseExpr}..${headExpr}`],
     repoRoot,
     { allowFail: true },
   );
   if (!res.ok || !res.stdout.trim()) return [];
-  return res.stdout
-    .split("\x1e")
-    .map((s) => s.trim())
-    .filter(Boolean)
-    .map((row) => {
-      const [commitId, shortSha, author, timestamp, summary] = row.split("\x1f");
-      return {
+  const commits = [];
+  let cur = null;
+  for (const rawLine of res.stdout.split("\n")) {
+    const line = rawLine.trim();
+    if (line.startsWith("COMMIT:")) {
+      if (cur) {
+        cur.filesCount = cur.files.length;
+        cur.files = cur.files.slice(0, 200);
+        commits.push(cur);
+      }
+      const [commitId, shortSha, author, timestamp, summary] = line.slice("COMMIT:".length).split("\x1f");
+      cur = {
         commitId: commitId || "",
         shortSha: shortSha || (commitId || "").slice(0, 8),
         changeId: "",
@@ -218,8 +236,19 @@ export function listCommitsInRange(repoRoot, vcs, baseExpr, headExpr) {
         author: author || "unknown",
         timestamp: timestamp || "",
         summary: summary || "(no description set)",
+        files: [],
+        filesCount: 0,
       };
-    });
+    } else if (cur && line) {
+      cur.files.push(normalizeRelPath(line));
+    }
+  }
+  if (cur) {
+    cur.filesCount = cur.files.length;
+    cur.files = cur.files.slice(0, 200);
+    commits.push(cur);
+  }
+  return commits;
 }
 
 export function getRawUnifiedDiff(repoRoot, vcs, baseExpr, headExpr) {
@@ -327,7 +356,11 @@ export function parseUnifiedDiff(diffText) {
     if (!currentHunk) continue;
     if (line.startsWith("\\ No newline at end of file")) continue;
 
-    const fileCap = isLargeDataOrSnapshotFile(current.path) ? MAX_HUNK_LINES_DATA_FILE : MAX_HUNK_LINES_PER_FILE;
+    const fileCap = isLargeDataOrSnapshotFile(current.path)
+      ? MAX_HUNK_LINES_DATA_FILE
+      : isGeneratedProofFile(current.path)
+        ? MAX_HUNK_LINES_PROOF_FILE
+        : MAX_HUNK_LINES_PER_FILE;
     if (line.startsWith("+")) {
       current.additions += 1;
       if (storedLines < fileCap) {

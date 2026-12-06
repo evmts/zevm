@@ -13,6 +13,11 @@ function fmtNs(ns) {
   return `${ns.toFixed(1)} ns`;
 }
 
+function riskBar(score) {
+  const filled = Math.max(0, Math.min(10, Math.round(score / 10)));
+  return "█".repeat(filled) + "░".repeat(10 - filled);
+}
+
 export function renderMarkdownSummary(telemetry, narrative, config, { artifactUrl = null } = {}) {
   const ds = telemetry.diffStats;
   const br = telemetry.blastRadius.summary;
@@ -22,11 +27,12 @@ export function renderMarkdownSummary(telemetry, narrative, config, { artifactUr
   const highs = findings.filter((f) => f.severity === "high").length;
   const mediums = findings.filter((f) => f.severity === "medium").length;
   const wins = findings.filter((f) => f.severity === "praise").length;
+  const smtMod = (telemetry.formal?.smtPinsTouched ?? []).filter((p) => p.status === "function-modified").length;
 
   const lines = [
     `## Smithers Changeset Review — ${config.repo.name} (\`${telemetry.vcs.base.shortSha}..${telemetry.vcs.head.shortSha}\`)`,
     "",
-    `> **${risk.verdict.label}** · Risk **${risk.composite}/100 (${risk.band.toUpperCase()})** · Est. Review **~${risk.reviewMinutes} min** · Trust: **${telemetry.trust.label}** · Synthesis: \`${narrative.engine.model}\``,
+    `> **${risk.verdict.label}** · Risk \`${riskBar(risk.composite)}\` **${risk.composite}/100 (${risk.band.toUpperCase()})** · Est. Review **~${risk.reviewMinutes} min** · Trust: **${telemetry.trust.label}** · Synthesis: \`${narrative.engine.model}\``,
     "",
     `### ${narrative.executive.headline}`,
     "",
@@ -48,15 +54,15 @@ export function renderMarkdownSummary(telemetry, narrative, config, { artifactUr
     `| Public Surfaces | ${br.publicSurfaces.length ? br.publicSurfaces.map((s) => `\`${s}\``).join(", ") : "None directly exposed"} |`,
     `| Benchmark Suites | **${telemetry.benchmarks.affectedSuites.length}/${telemetry.benchmarks.totalSuites}** invalidated (${telemetry.benchmarks.cachedSuites.length} cached · source: \`${telemetry.benchmarks.observationSource}\`) |`,
     `| Uphill Lighthouse | ${telemetry.uphill.available ? `**${telemetry.uphill.overallScore}/100** (${telemetry.uphill.source})` : "Not measured"} |`,
-    `| Formal & SMT Pins | **${(telemetry.formal?.smtPinsTouched ?? []).filter((p) => p.status === "function-modified").length}** modified pin(s) · Lean 4: ${telemetry.formal?.lean ? `${telemetry.formal.lean.theoremCount} theorems (${telemetry.formal.lean.zeroSorry ? "0 sorry" : `${telemetry.formal.lean.sorryCount} sorry!`})` : "n/a"} |`,
+    `| Formal & SMT Pins | **${smtMod}** modified pin(s) of ${telemetry.formal?.smtPinsTotal || 0}${telemetry.formal?.smtProofFilesTotal ? ` (${telemetry.formal.smtProofFilesTotal} proofs)` : ""} · Lean 4: ${telemetry.formal?.lean ? `${telemetry.formal.lean.theoremCount} theorems (${telemetry.formal.lean.zeroSorry ? "0 sorry" : `${telemetry.formal.lean.sorryCount} sorry!`})` : "n/a"}${telemetry.formal?.zeanUnitsTotal ? ` · Zean: ${telemetry.formal.zeanUnitsTotal} units` : ""} |`,
     `| Governance & CI | **${telemetry.governance.protectedHits.length}** protected path(s) · CI cache hit **${telemetry.governance.ciSummary.cacheHitRatePct}%** (${telemetry.governance.ciSummary.invalidated}/${telemetry.governance.ciSummary.total} invalidated) |`,
-    `| Findings | **${blockers}** blocker · **${highs}** high · **${mediums}** medium · **${wins}** engineering win(s) |`,
+    `| Findings | **${blockers}** blocker · **${highs}** high · **${mediums}** medium · **${wins}** engineering win(s)${narrative.verification ? ` (grounding: ${narrative.verification.verifiedExact} exact, ${narrative.verification.prunedUngrounded} pruned)` : ""} |`,
     "",
     "### 7-Axis Risk Scorecard",
     "",
-    "| Axis | Score | Primary Driver |",
-    "| --- | ---: | --- |",
-    ...risk.axes.map((a) => `| ${a.label} | ${a.score}/100 | ${a.factors[0]} |`),
+    "| Axis | Bar | Score | Primary Driver |",
+    "| --- | --- | ---: | --- |",
+    ...risk.axes.map((a) => `| ${a.label} | \`${riskBar(a.score)}\` | ${a.score}/100 | ${a.factors[0]} |`),
     "",
   );
 

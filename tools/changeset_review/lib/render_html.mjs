@@ -59,6 +59,7 @@ html {
   font-size: 15px;
   line-height: 1.6;
   -webkit-font-smoothing: antialiased;
+  overflow-x: clip;
 }
 
 body {
@@ -68,7 +69,7 @@ body {
     radial-gradient(820px 380px at 88% 4%, rgba(168, 85, 247, 0.065), transparent 60%),
     var(--bg);
   color: var(--text);
-  overflow-x: hidden;
+  overflow-x: clip;
 }
 
 a { color: #cbd5e1; text-decoration: none; transition: color 0.15s ease; }
@@ -122,16 +123,16 @@ body[data-audience="first-time"] .maintainer-highlight { opacity: 0.92; }
   max-width: 1360px;
   margin: 0 auto;
   height: 100%;
-  padding: 0 20px;
+  padding: 0 14px;
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 12px;
+  gap: 8px;
 }
 .brand {
   display: inline-flex;
   align-items: center;
-  gap: 9px;
+  gap: 8px;
   font-weight: 600;
   color: var(--text);
   letter-spacing: -0.02em;
@@ -150,7 +151,7 @@ body[data-audience="first-time"] .maintainer-highlight { opacity: 0.92; }
   color: #090c12;
   box-shadow: 0 2px 10px rgba(249, 115, 22, 0.35);
 }
-.brand-title { font-size: 13px; font-family: var(--font-mono); }
+.brand-title { font-size: 12.5px; font-family: var(--font-mono); }
 .brand-sub {
   font-size: 11px;
   font-family: var(--font-mono);
@@ -163,11 +164,14 @@ body[data-audience="first-time"] .maintainer-highlight { opacity: 0.92; }
 @media (max-width: 1440px) {
   .brand-sub { display: none; }
 }
+@media (max-width: 1360px) {
+  .brand-title { max-width: 118px; overflow: hidden; text-overflow: ellipsis; }
+}
 
 .chapter-nav {
   display: flex;
   align-items: center;
-  gap: 2px;
+  gap: 1px;
   overflow-x: auto;
   scrollbar-width: none;
   min-width: 0;
@@ -177,7 +181,7 @@ body[data-audience="first-time"] .maintainer-highlight { opacity: 0.92; }
   font-size: 11.5px;
   font-weight: 500;
   color: var(--text-muted);
-  padding: 5px 6.5px;
+  padding: 5px 5.5px;
   border-radius: 7px;
   white-space: nowrap;
   transition: color 0.15s, background 0.15s;
@@ -267,6 +271,7 @@ body[data-audience="first-time"] .maintainer-highlight { opacity: 0.92; }
 
 /* Editorial Main Container */
 .editorial-shell {
+  width: 100%;
   max-width: 1180px;
   margin: 0 auto;
   padding: 0 24px 96px;
@@ -483,6 +488,8 @@ body[data-audience="first-time"] .maintainer-highlight { opacity: 0.92; }
   border-radius: var(--radius);
   padding: 20px 22px;
   margin-bottom: 16px;
+  min-width: 0;
+  max-width: 100%;
 }
 .panel-head {
   display: flex;
@@ -515,6 +522,7 @@ body[data-audience="first-time"] .maintainer-highlight { opacity: 0.92; }
   margin-bottom: 16px;
 }
 .two-col-grid .panel, .three-col-grid .panel { margin-bottom: 0; }
+.two-col-grid > *, .three-col-grid > *, .diff-layout > *, .fairness-strip > *, .fairness-item > div { min-width: 0; max-width: 100%; }
 
 .pill {
   display: inline-flex;
@@ -675,7 +683,7 @@ body[data-audience="first-time"] .maintainer-highlight { opacity: 0.92; }
 .svg-legend-swatch { width: 10px; height: 10px; border-radius: 3px; display: inline-block; }
 
 /* Tables */
-.table-wrap { width: 100%; overflow-x: auto; }
+.table-wrap { width: 100%; max-width: 100%; overflow-x: auto; -webkit-overflow-scrolling: touch; }
 table.data-table {
   width: 100%;
   border-collapse: collapse;
@@ -781,6 +789,10 @@ table.data-table tbody tr:hover { background: rgba(148, 163, 184, 0.05); }
   padding: 4px 9px;
   border-radius: 6px;
   cursor: pointer;
+  max-width: 100%;
+  white-space: normal;
+  text-align: left;
+  word-break: break-word;
 }
 .cmd-chip:hover { border-color: var(--accent); color: #fff; }
 
@@ -918,6 +930,102 @@ table.data-table tbody tr:hover { background: rgba(148, 163, 184, 0.05); }
 .diff-row-del { background: rgba(244, 63, 94, 0.11); }
 .diff-row-del .diff-ln { color: #fb7185; }
 .diff-row-hunk { background: rgba(56, 189, 248, 0.08); color: #7dd3fc; font-weight: 600; }
+@keyframes diffLinePulse {
+  0% { background: rgba(249, 115, 22, 0.42); box-shadow: inset 3px 0 0 #f97316; }
+  45% { background: rgba(250, 204, 21, 0.28); box-shadow: inset 3px 0 0 #facc15; }
+  100% { background: rgba(249, 115, 22, 0.14); box-shadow: inset 3px 0 0 #f97316; }
+}
+.diff-row-flash {
+  animation: diffLinePulse 1.8s ease-out forwards;
+}
+.tour-progress-bar-wrap {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 10px 14px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-elev);
+  border: 1px solid var(--border);
+  margin-bottom: 12px;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+.tour-progress-track {
+  flex: 1;
+  min-width: 140px;
+  height: 7px;
+  border-radius: 999px;
+  background: rgba(148, 163, 184, 0.14);
+  overflow: hidden;
+}
+.tour-progress-fill {
+  height: 100%;
+  background: linear-gradient(90deg, var(--accent), var(--emerald));
+  border-radius: 999px;
+  transition: width 0.25s ease;
+}
+.commit-chip-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 9px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--bg-elev);
+  color: var(--text-muted);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  cursor: pointer;
+  transition: all 0.14s ease;
+}
+.commit-chip-btn:hover { border-color: var(--border-strong); color: #fff; background: var(--bg-hover); }
+.commit-chip-btn.active {
+  background: var(--accent-soft);
+  border-color: rgba(249, 115, 22, 0.55);
+  color: #fff;
+}
+.fairness-notes-box {
+  background: rgba(14, 19, 29, 0.9);
+  border: 1px solid rgba(56, 189, 248, 0.24);
+  border-left: 3px solid var(--sky);
+  border-radius: var(--radius);
+  padding: 13px 16px;
+  margin-bottom: 14px;
+  font-size: 12.5px;
+  color: var(--text-muted);
+}
+.fairness-notes-box ul { margin: 6px 0 0; padding-left: 18px; }
+.fairness-notes-box li { margin-bottom: 4px; }
+.shortcuts-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+  padding: 14px;
+}
+.shortcut-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 11px;
+  border-radius: 7px;
+  background: var(--bg-card);
+  border: 1px solid var(--border);
+  font-size: 12.5px;
+  color: var(--text-muted);
+}
+.shortcut-row kbd {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 600;
+  color: #fff;
+  background: var(--bg-code);
+  border: 1px solid var(--border-strong);
+  border-radius: 5px;
+  padding: 2px 7px;
+}
 .diff-inline-finding {
   background: rgba(249, 115, 22, 0.1);
   border-top: 1px solid rgba(249, 115, 22, 0.35);
@@ -1088,15 +1196,37 @@ details.mode-fold > .mode-fold-body {
   color: var(--text-dim);
 }
 
+@media (max-width: 1160px) {
+  .chapter-nav { display: none; }
+}
 @media (max-width: 1080px) {
   .kpi-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
   .diff-layout { grid-template-columns: 1fr; }
   .diff-sidebar { position: static; max-height: 280px; }
 }
+@media (max-width: 860px) {
+  .two-col-grid, .three-col-grid, .fairness-strip, .shortcuts-grid { grid-template-columns: 1fr; }
+}
 @media (max-width: 760px) {
+  .editorial-shell { padding: 0 14px 72px; }
+  .header-inner { padding: 0 10px; gap: 6px; }
+  .header-actions { gap: 5px; }
+  .brand-title { display: none; }
+  #open-methodology-btn, #open-shortcuts-btn { display: none; }
+  .hdr-btn { padding: 5px 7px; font-size: 11.5px; }
+  .cta-primary { padding: 5px 9px; font-size: 11.5px; }
+  .aud-btn { padding: 4px 7px; font-size: 11px; }
   .kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .two-col-grid, .three-col-grid, .fairness-strip { grid-template-columns: 1fr; }
-  .chapter-nav { display: none; }
+  table.data-table.compact-matrix { table-layout: auto; min-width: 580px; }
+}
+@media (max-width: 520px) {
+  .hide-xs { display: none; }
+  .kpi-grid { grid-template-columns: 1fr; }
+  .hero-section { padding: 28px 0 26px; }
+  .panel { padding: 14px 13px; }
+  .finding-card { padding: 13px 13px; }
+  .tour-card { padding: 14px 13px; }
+  #open-search-btn span:first-child { display: none; }
 }
 @media print {
   .site-header, .read-progress-track, .drawer-backdrop, .info-drawer, .search-modal, .toast { display: none !important; }
@@ -1104,9 +1234,32 @@ details.mode-fold > .mode-fold-body {
 }
 `;
 
+function compactTelemetryForHtml(telemetry) {
+  const typeCode = { add: "a", del: "d", ctx: "c" };
+  return {
+    ...telemetry,
+    files: (telemetry.files ?? []).map((f) => ({
+      ...f,
+      hunks: (f.hunks ?? []).map((h) => ({
+        oldStart: h.oldStart,
+        oldCount: h.oldCount,
+        newStart: h.newStart,
+        newCount: h.newCount,
+        header: h.header,
+        lines: (h.lines ?? []).map((ln) => [
+          typeCode[ln.type] || "c",
+          ln.oldLine ?? null,
+          ln.newLine ?? null,
+          ln.text ?? "",
+        ]),
+      })),
+    })),
+  };
+}
+
 export function renderChangesetReviewHtml(telemetry, narrative, config, markdownSummary) {
   const payload = {
-    telemetry,
+    telemetry: compactTelemetryForHtml(telemetry),
     narrative,
     config: {
       repo: config.repo,
@@ -1172,11 +1325,14 @@ export function renderChangesetReviewHtml(telemetry, narrative, config, markdown
         <button type="button" class="hdr-btn" id="open-search-btn" title="Search files, symbols, findings, benchmarks (/)">
           <span>Search</span><span class="hdr-kbd">/</span>
         </button>
-        <button type="button" class="hdr-btn" id="open-methodology-btn" title="Scoring formulas, trust provenance, and reproduction commands">
+        <button type="button" class="hdr-btn" id="open-shortcuts-btn" title="Keyboard shortcuts (?)" aria-label="Keyboard shortcuts">
+          <span class="hdr-kbd">?</span>
+        </button>
+        <button type="button" class="hdr-btn" id="open-methodology-btn" title="Scoring formulas, trust provenance, and reproduction commands (E)">
           <span>Methodology</span>
         </button>
         <button type="button" class="cta-primary" id="copy-pr-review-btn" title="Copy formatted GitHub PR / Smithers Change review Markdown">
-          Copy PR Review
+          Copy PR<span class="hide-xs"> Review</span>
         </button>
       </div>
     </div>
@@ -1293,7 +1449,7 @@ export function renderChangesetReviewHtml(telemetry, narrative, config, markdown
           <h2>Performance, Benchmark Invalidation &amp; Footprint Impact</h2>
           <button type="button" class="info-btn" data-drawer="performance" aria-label="Performance benchmark methodology">i</button>
         </div>
-        <p class="chapter-lead">Maps modified source files against exact transitive <code>bench/*/PACKAGE.ts</code> inputs to isolate invalidated suites from cached ones, compares p50/p95 deltas against baseline, and scans hot paths for allocation or footprint regressions.</p>
+        <p class="chapter-lead">Maps modified source files against declared benchmark suites to isolate invalidated suites from cached ones, compares p50/p95 latencies against baseline, discloses fairness regimes openly, and scans hot paths for allocation or footprint regressions.</p>
       </div>
       <div class="panel">
         <div class="panel-head">
@@ -1305,6 +1461,7 @@ export function renderChangesetReviewHtml(telemetry, narrative, config, markdown
         </div>
         <div class="svg-wrap" id="bench-matrix-svg"></div>
       </div>
+      <div id="bench-fairness-host"></div>
       <div class="two-col-grid">
         <div class="panel">
           <div class="panel-head">
@@ -1400,6 +1557,7 @@ export function renderChangesetReviewHtml(telemetry, narrative, config, markdown
             </div>
           </div>
           <div class="svg-wrap" id="hotspot-quadrant-svg"></div>
+          <div id="hotspot-ownership-strip" style="margin-top:10px;"></div>
         </div>
         <div class="panel">
           <div class="panel-head">
@@ -1439,6 +1597,7 @@ export function renderChangesetReviewHtml(telemetry, narrative, config, markdown
         </div>
         <p class="chapter-lead">Instead of reading diffs alphabetically, step through this changeset in logical architectural order — contracts and invariants first, core execution next, verification and benchmarks last.</p>
       </div>
+      <div class="tour-progress-bar-wrap" id="tour-progress-wrap"></div>
       <div class="tour-stepper" id="tour-stepper"></div>
       <div class="tour-card" id="tour-card"></div>
     </section>
@@ -1484,15 +1643,15 @@ export function renderChangesetReviewHtml(telemetry, narrative, config, markdown
         <p class="chapter-lead">Confirms SMT pin integrity, Lean 4 zero-sorry status, qualification assertions, exact Smithers CI target cache invalidation, and human merge-gate readiness.</p>
       </div>
       <div class="two-col-grid">
-        <div class="panel">
-          <div class="panel-head">
-            <div>
-              <h3>Formal Verification &amp; Qualification Coverage</h3>
-              <p class="panel-sub">Lean 4 &middot; Dual-Solver SMT Pins &middot; LLVM 20 IR &middot; Fuzz Targets &middot; PRD Assertions</p>
-            </div>
+      <div class="panel">
+        <div class="panel-head">
+          <div>
+            <h3>Formal Verification &amp; Qualification Coverage</h3>
+            <p class="panel-sub">Lean 4 &middot; Dual-Solver SMT Pins &middot; LLVM 20 IR &middot; Zean Zig-AIR &middot; Fuzz Targets</p>
           </div>
-          <div id="formal-panel-body"></div>
         </div>
+        <div id="formal-panel-body"></div>
+      </div>
         <div class="panel">
           <div class="panel-head">
             <div>
@@ -1555,6 +1714,25 @@ export function renderChangesetReviewHtml(telemetry, narrative, config, markdown
       <button type="button" class="hdr-btn" id="close-search-btn">Esc</button>
     </div>
     <div class="search-results" id="global-search-results"></div>
+  </div>
+
+  <!-- Keyboard Shortcuts Modal (?) -->
+  <div id="shortcuts-backdrop" class="drawer-backdrop hidden"></div>
+  <div id="shortcuts-modal" class="search-modal hidden" role="dialog" aria-label="Keyboard Shortcuts">
+    <div class="drawer-head">
+      <strong style="font-size:14.5px; color:#fff;">Keyboard Shortcuts</strong>
+      <button type="button" class="hdr-btn" id="close-shortcuts-btn">Esc</button>
+    </div>
+    <div class="shortcuts-grid">
+      <div class="shortcut-row"><span>Global Quick Search</span><kbd>/</kbd></div>
+      <div class="shortcut-row"><span>Next Tour Step</span><kbd>J</kbd></div>
+      <div class="shortcut-row"><span>Previous Tour Step</span><kbd>K</kbd></div>
+      <div class="shortcut-row"><span>Unified Diff View</span><kbd>U</kbd></div>
+      <div class="shortcut-row"><span>Side-by-Side Split Diff</span><kbd>S</kbd></div>
+      <div class="shortcut-row"><span>Switch First-Time / Maintainer</span><kbd>M</kbd></div>
+      <div class="shortcut-row"><span>Methodology &amp; Evidence Drawer</span><kbd>E</kbd></div>
+      <div class="shortcut-row"><span>Close Modals / Drawer</span><kbd>Esc</kbd></div>
+    </div>
   </div>
 
   <!-- Toast -->

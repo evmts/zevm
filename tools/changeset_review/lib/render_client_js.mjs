@@ -13,6 +13,15 @@ export function buildClientScript() {
   const DATA = window.__REVIEW_DATA__;
   if (!DATA) return;
   const { telemetry: T, narrative: N, config: C, markdownSummary: MD } = DATA;
+  // Hydrate compact tuple-encoded diff lines ([code, oldLine, newLine, text]) back to objects
+  const TYPE_MAP = { a: "add", d: "del", c: "ctx" };
+  for (const f of T.files || []) {
+    for (const h of f.hunks || []) {
+      if (Array.isArray(h.lines) && Array.isArray(h.lines[0])) {
+        h.lines = h.lines.map((row) => ({ type: TYPE_MAP[row[0]] || "ctx", oldLine: row[1], newLine: row[2], text: row[3] }));
+      }
+    }
+  }
   const STORE_KEY = "smithers-changeset-review:" + (T.vcs.diffDigest || "default");
 
   const $ = (sel, root = document) => root.querySelector(sel);
@@ -78,6 +87,7 @@ export function buildClientScript() {
   function compactSourceLabel(src) {
     const s = String(src || "baseline");
     if (s.startsWith("committed-snapshot:")) return "snap " + s.slice("committed-snapshot:".length, "committed-snapshot:".length + 10);
+    if (s.startsWith("evm2-receipt:")) return "evm2 " + s.slice(-10);
     if (s === "baseline-reference" || s === "baseline-only") return "baseline ref";
     if (s === "fresh-measured") return "fresh run";
     return trunc(s, 18);
@@ -143,10 +153,17 @@ export function buildClientScript() {
     reviewedFiles: new Set(persisted.reviewedFiles || []),
     checkedItems: new Set(persisted.checkedItems || []),
     activeDiffFile: (T.files || [])[0]?.path || null,
+    activeCommitSha: null,
     diffMode: "unified",
     diffFilter: "",
     activeBlastNode: null,
   };
+
+  function getActiveCommitFileSet() {
+    if (!state.activeCommitSha) return null;
+    const c = (T.vcs.commits || []).find((x) => x.shortSha === state.activeCommitSha);
+    return c && Array.isArray(c.files) && c.files.length > 0 ? new Set(c.files) : null;
+  }
 
   const fileMap = new Map((T.files || []).map((f) => [f.path, f]));
   const findingsByFile = new Map();
@@ -288,7 +305,7 @@ export function buildClientScript() {
         tag: regCount > 0 ? regCount + " reg" : "0 reg",
         tagCls: regCount > 0 ? "tag-danger" : affBench > 0 ? "tag-amber" : "tag-emerald",
         val: affBench + '<span style="font-size:13px;color:var(--text-muted)">/' + totBench + " suites</span>",
-        sub: "<strong>" + (totBench - affBench) + "</strong> cached &middot; " + esc(compactSourceLabel(T.benchmarks.observationSource)),
+        sub: "<strong>" + (totBench - affBench) + '</strong> cached &middot; <span style="white-space:nowrap">' + esc(compactSourceLabel(T.benchmarks.observationSource)) + "</span>",
       },
       {
         href: "#code-health",
@@ -335,7 +352,7 @@ export function buildClientScript() {
         text:
           pinDiffs.length > 0
             ? "<strong>Native Upstream Pins Updated:</strong> " + pinDiffs.map((p) => "<code>" + esc(p.dependency) + "</code> " + esc((p.before || "none").slice(0, 8)) + "&rarr;" + esc((p.after || "none").slice(0, 8))).join("; ")
-            : "<strong>Native Upstream Pins:</strong> Unchanged (voltaire, guillotine-mini, guillotine locked).",
+            : "<strong>Native Upstream Pins:</strong> Unchanged (upstream dependency pins locked).",
       },
       {
         dot: T.governance.ciSummary.cacheHitRatePct >= 60 ? "dot-emerald" : "dot-amber",
@@ -350,23 +367,50 @@ export function buildClientScript() {
       .map((it) => '<div class="fairness-item"><span class="fairness-dot ' + it.dot + '"></span><div>' + it.text + "</div></div>")
       .join("");
 
-    // Commit stack pills
+    // Commit stack pills (interactive stacked-commit filter when >1 commit)
     const commits = T.vcs.commits || [];
     if (commits.length > 0) {
+      const multi = commits.length > 1;
       $("#commit-stack-strip").innerHTML =
         '<div style="display:flex;flex-wrap:wrap;gap:6px;align-items:center;font-size:12px;color:var(--text-dim);">' +
-        '<span class="mono" style="text-transform:uppercase;font-size:10.5px;">Changeset Stack:</span>' +
+        '<span class="mono" style="text-transform:uppercase;font-size:10.5px;">Changeset Stack' + (multi ? " (click to filter):" : ":") + "</span>" +
+        (multi
+          ? '<button type="button" class="commit-chip-btn ' + (!state.activeCommitSha ? "active" : "") + '" data-commit-filter="all">All ' + commits.length + " commits</button>"
+          : "") +
         commits
-          .slice(0, 8)
-          .map(
-            (c) =>
-              '<span class="pill pill-muted" data-tip="' + esc(c.shortSha + (c.changeId ? " (" + c.changeId + ")" : "") + " · " + c.author + " · " + c.timestamp + " — " + c.summary) + '">' +
-              esc(c.shortSha) + " &middot; " + esc((c.summary || "").slice(0, 44)) + ((c.summary || "").length > 44 ? "…" : "") +
-              "</span>",
-          )
+          .slice(0, 10)
+          .map((c) => {
+            const tip = c.shortSha + (c.changeId ? " (" + c.changeId + ")" : "") + " · " + c.author + " · " + c.timestamp + (c.filesCount ? " · " + c.filesCount + " file(s)" : "") + " — " + c.summary;
+            if (multi) {
+              return (
+                '<button type="button" class="commit-chip-btn ' + (state.activeCommitSha === c.shortSha ? "active" : "") + '" data-commit-filter="' + esc(c.shortSha) + '" data-tip="' + esc(tip) + '">' +
+                esc(c.shortSha) + " &middot; " + esc((c.summary || "").slice(0, 38)) + ((c.summary || "").length > 38 ? "…" : "") +
+                (c.filesCount ? ' <span style="color:var(--text-dim)">(' + c.filesCount + "f)</span>" : "") +
+                "</button>"
+              );
+            }
+            return (
+              '<span class="pill pill-muted" data-tip="' + esc(tip) + '">' +
+              esc(c.shortSha) + " &middot; " + esc((c.summary || "").slice(0, 56)) + ((c.summary || "").length > 56 ? "…" : "") +
+              "</span>"
+            );
+          })
           .join("") +
-        (commits.length > 8 ? '<span class="pill pill-muted">+' + (commits.length - 8) + " more commits</span>" : "") +
+        (commits.length > 10 ? '<span class="pill pill-muted">+' + (commits.length - 10) + " more commits</span>" : "") +
         "</div>";
+
+      if (multi) {
+        $$("[data-commit-filter]", $("#commit-stack-strip")).forEach((btn) => {
+          btn.addEventListener("click", () => {
+            const val = btn.getAttribute("data-commit-filter");
+            state.activeCommitSha = val === "all" || state.activeCommitSha === val ? null : val;
+            renderHero();
+            renderFileMatrix();
+            renderDiffExplorer();
+            toast(state.activeCommitSha ? "Filtered files & diffs to commit " + state.activeCommitSha : "Showing all " + commits.length + " commits");
+          });
+        });
+      }
     }
   }
 
@@ -434,9 +478,28 @@ export function buildClientScript() {
       '<span class="pill pill-orange">' + modCount + " changed stage(s)</span>" +
       '<span class="pill pill-muted">' + nodes.length + " stages</span>";
 
-    const W = 1080, padX = 18, gap = 24, boxH = 74, padY = 18;
+    const W = 1080, padX = 16, gap = 20, boxH = 84, padY = 16;
     const boxW = Math.floor((W - padX * 2 - (nodes.length - 1) * gap) / nodes.length);
-    const H = padY * 2 + boxH + 14;
+    const H = padY * 2 + boxH + 12;
+
+    const wrapTwo = (text, maxC) => {
+      const clean = String(text || "").trim();
+      if (clean.length <= maxC) return [clean, ""];
+      const words = clean.split(/\s+/);
+      let l1 = "";
+      let idx = 0;
+      while (idx < words.length) {
+        const next = l1 ? l1 + " " + words[idx] : words[idx];
+        if (next.length <= maxC || !l1) {
+          l1 = next;
+          idx += 1;
+        } else {
+          break;
+        }
+      }
+      const l2 = words.slice(idx).join(" ");
+      return [trunc(l1, maxC), l2 ? trunc(l2, maxC) : ""];
+    };
 
     let arrowsSvg = "";
     let boxesSvg = "";
@@ -450,15 +513,17 @@ export function buildClientScript() {
       const fill = isAdd ? "rgba(16,185,129,0.14)" : isMod ? "rgba(249,115,22,0.15)" : isImp ? "rgba(56,189,248,0.10)" : "#121926";
       const tagCol = isAdd ? "#6ee7b7" : isMod ? "#fdba74" : isImp ? "#7dd3fc" : "#64748b";
       const tagTxt = isAdd ? "NEW" : isMod ? "CHANGED" : isImp ? "IMPACTED" : "STEADY";
-      const maxChars = Math.max(10, Math.floor((boxW - 18) / 6.7));
+      const maxChars = Math.max(12, Math.floor((boxW - 18) / 6.1));
+      const [line1, line2] = wrapTwo(n.label, maxChars);
       const tip = n.label + " (" + tagTxt + "): " + (n.sublabel || "");
 
       boxesSvg +=
         '<g data-tip="' + esc(tip) + '">' +
         '<rect x="' + x + '" y="' + y + '" width="' + boxW + '" height="' + boxH + '" rx="9" fill="' + fill + '" stroke="' + stroke + '" stroke-width="' + (isMod || isAdd ? "1.8" : "1.1") + '"/>' +
-        '<text x="' + (x + 10) + '" y="' + (y + 18) + '" fill="' + tagCol + '" font-size="9.5" font-weight="700" font-family="JetBrains Mono, monospace">' + tagTxt + "</text>" +
-        '<text x="' + (x + 10) + '" y="' + (y + 38) + '" fill="#f8fafc" font-size="11.5" font-weight="600">' + esc(trunc(n.label, maxChars)) + "</text>" +
-        '<text x="' + (x + 10) + '" y="' + (y + 56) + '" fill="#94a3b8" font-size="10">' + esc(trunc(n.sublabel || "", maxChars + 2)) + "</text>" +
+        '<text x="' + (x + 9) + '" y="' + (y + 17) + '" fill="' + tagCol + '" font-size="9" font-weight="700" font-family="JetBrains Mono, monospace">' + tagTxt + "</text>" +
+        '<text x="' + (x + 9) + '" y="' + (y + 34) + '" fill="#f8fafc" font-size="11" font-weight="600">' + esc(line1) + "</text>" +
+        (line2 ? '<text x="' + (x + 9) + '" y="' + (y + 48) + '" fill="#f8fafc" font-size="11" font-weight="600">' + esc(line2) + "</text>" : "") +
+        '<text x="' + (x + 9) + '" y="' + (y + (line2 ? 68 : 58)) + '" fill="#94a3b8" font-size="9.5">' + esc(trunc(n.sublabel || "", maxChars + 2)) + "</text>" +
         "</g>";
 
       if (i < nodes.length - 1) {
@@ -888,10 +953,14 @@ export function buildClientScript() {
       });
     });
 
-    const filtered = (T.files || []).filter(
+    const commitSet = getActiveCommitFileSet();
+    const baseFiles = commitSet ? (T.files || []).filter((f) => commitSet.has(f.path)) : T.files || [];
+    const filtered = baseFiles.filter(
       (f) => state.fileCategoryFilter === "all" || f.category === state.fileCategoryFilter,
     );
-    $("#file-matrix-badges").innerHTML = '<span class="pill pill-muted">' + filtered.length + " shown</span>";
+    $("#file-matrix-badges").innerHTML =
+      (state.activeCommitSha ? '<span class="pill pill-orange">commit ' + esc(state.activeCommitSha) + "</span>" : "") +
+      '<span class="pill pill-muted">' + filtered.length + " shown</span>";
 
     const getSortVal = (f, k) => {
       if (k === "path") return f.path;
@@ -1022,6 +1091,24 @@ export function buildClientScript() {
         '<svg viewBox="0 0 ' + W + " " + H + '" width="100%" role="img" aria-label="Incremental benchmark suite invalidation matrix">' + tiles + "</svg>";
     }
 
+    // Honest Benchmark Methodology & Fairness Disclosures (benchmarks.smithers.sh protocol)
+    const fNotes = b.fairnessNotes || [];
+    const fHost = $("#bench-fairness-host");
+    if (fHost) {
+      if (fNotes.length > 0 || b.platformMismatch) {
+        const extra = b.platformMismatch
+          ? ["Platform Notice: Observed measurements (" + (b.observedMeta?.os || "?") + "/" + (b.observedMeta?.arch || "?") + ") differ from committed baseline (" + (b.baselineMeta?.os || "?") + "/" + (b.baselineMeta?.arch || "?") + "); treat absolute deltas as advisory until verified on matched bare metal."]
+          : [];
+        fHost.innerHTML =
+          '<div class="fairness-notes-box">' +
+          '<div class="mono" style="font-size:11px;text-transform:uppercase;letter-spacing:0.06em;color:#7dd3fc;">Methodology &amp; Fairness Disclosures &middot; Observation Source: ' + esc(b.observationSource) + "</div>" +
+          "<ul>" + [...extra, ...fNotes].map((n) => "<li>" + mdInline(n) + "</li>").join("") + "</ul>" +
+          "</div>";
+      } else {
+        fHost.innerHTML = "";
+      }
+    }
+
     // Benchmark Delta Butterfly Chart OR Log-Scale Measured Latency Lollipop Chart (never empty!)
     const withDelta = (b.metrics || []).filter((m) => m.delta_pct !== null);
     const chartRows = (withDelta.filter((m) => m.affected).length > 0 ? withDelta.filter((m) => m.affected) : withDelta).slice(0, 12);
@@ -1078,13 +1165,23 @@ export function buildClientScript() {
         const H = padT + measured.length * rowH + padB;
         const plotW = W - padL - padR;
         const xOf = (ns) => padL + ((Math.log10(Math.max(1, ns)) - minLog) / Math.max(0.5, maxLog - minLog)) * plotW;
-        const ticks = [10, 100, 1e3, 1e4, 1e5, 1e6, 1e7].filter((t) => Math.log10(t) >= minLog && Math.log10(t) <= maxLog);
+        const rawTicks = [10, 100, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9].filter((t) => Math.log10(t) >= minLog && Math.log10(t) <= maxLog);
+        const fmtTick = (t) => (t >= 1e9 ? t / 1e9 + "s" : t >= 1e6 ? t / 1e6 + "ms" : t >= 1e3 ? t / 1e3 + "µs" : t + "ns");
+        const ticks = [];
+        let lastTickX = -999;
+        for (const t of rawTicks) {
+          const tx = xOf(t);
+          if (tx - lastTickX >= 52) {
+            ticks.push(t);
+            lastTickX = tx;
+          }
+        }
 
         const gridSvg = ticks
           .map(
             (t) =>
               '<line x1="' + xOf(t).toFixed(1) + '" y1="' + padT + '" x2="' + xOf(t).toFixed(1) + '" y2="' + (H - padB) + '" stroke="rgba(148,163,184,0.14)" stroke-dasharray="2,3"/>' +
-              '<text x="' + xOf(t).toFixed(1) + '" y="' + (H - padB + 16) + '" text-anchor="middle" fill="#94a3b8" font-size="9.5" font-family="JetBrains Mono, monospace">' + esc(fmtNs(t)) + "</text>",
+              '<text x="' + xOf(t).toFixed(1) + '" y="' + (H - padB + 16) + '" text-anchor="middle" fill="#94a3b8" font-size="9.5" font-family="JetBrains Mono, monospace">' + esc(fmtTick(t)) + "</text>",
           )
           .join("");
 
@@ -1141,7 +1238,7 @@ export function buildClientScript() {
         .map(
           (h) =>
             '<div style="padding:8px 10px;border-radius:7px;background:var(--bg-card);border:1px solid rgba(250,204,21,0.3);margin-bottom:6px;font-size:12px;">' +
-            '<div style="display:flex;justify-content:space-between;gap:8px;"><strong style="color:#fde047">' + esc(h.label) + '</strong><button type="button" class="cmd-chip jump-diff-btn" data-file="' + esc(h.file) + '">' + esc(h.file) + ":" + h.line + "</button></div>" +
+            '<div style="display:flex;justify-content:space-between;gap:8px;"><strong style="color:#fde047">' + esc(h.label) + '</strong><button type="button" class="cmd-chip jump-diff-btn" data-file="' + esc(h.file) + '" data-line="' + (h.line || 1) + '">' + esc(h.file) + ":" + h.line + "</button></div>" +
             '<div style="color:var(--text-muted);margin-top:3px;">' + esc(h.explanation) + "</div>" +
             "</div>",
         )
@@ -1429,6 +1526,19 @@ export function buildClientScript() {
         '<text x="' + (padL + plotW / 2) + '" y="' + (H - 8) + '" text-anchor="middle" fill="#94a3b8" font-size="10.5" font-family="JetBrains Mono, monospace">Historical Commit Churn (last ' + T.history.analyzedCommits + ' commits) &rarr;</text>' +
         '<text x="14" y="' + (padT + plotH / 2) + '" text-anchor="middle" fill="#94a3b8" font-size="10.5" font-family="JetBrains Mono, monospace" transform="rotate(-90 14 ' + (padT + plotH / 2) + ')">Complexity &rarr;</text>' +
         bubbles + "</svg>";
+
+      const busHost = $("#hotspot-ownership-strip");
+      if (busHost) {
+        const withHist = (T.files || []).filter((f) => (f.history?.churnCommits || 0) > 0);
+        const singleOwner = withHist.filter((f) => (f.history?.distinctAuthors || 0) <= 1).length;
+        const sharedOwner = withHist.length - singleOwner;
+        const topHot = scored[0];
+        busHost.innerHTML =
+          '<div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;font-size:11.5px;color:var(--text-muted);">' +
+          '<span class="pill ' + (singleOwner > sharedOwner && withHist.length >= 3 ? "pill-amber" : "pill-sky") + '">Bus-Factor: ' + singleOwner + " single-author / " + sharedOwner + " shared</span>" +
+          (topHot ? '<span class="mono">Hottest file: <code>' + esc(topHot.label) + "</code> (" + topHot.churn + " commits, owner: " + esc(topHot.author) + ")</span>" : "") +
+          "</div>";
+      }
     }
 
     const missing = T.history.missingCoupledFiles || [];
@@ -1549,8 +1659,13 @@ export function buildClientScript() {
           '<div class="finding-footer">' +
           '<div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">' +
           (f.file && fileMap.has(f.file)
-            ? '<button type="button" class="cmd-chip jump-diff-btn" data-file="' + esc(f.file) + '">Jump to ' + esc(f.file) + ":" + f.line + " &rarr;</button>"
+            ? '<button type="button" class="cmd-chip jump-diff-btn" data-file="' + esc(f.file) + '" data-line="' + (f.line || 1) + '">Jump to ' + esc(f.file) + ":" + f.line + " &rarr;</button>"
             : '<span class="mono" style="color:var(--text-dim)">' + esc(f.file || "") + "</span>") +
+          (f.grounding === "exact-hunk-line"
+            ? '<span class="pill pill-emerald" data-tip="Anchored directly to a verified line inside this diff">diff-grounded</span>'
+            : f.grounding === "nearest-hunk-adjusted"
+              ? '<span class="pill pill-sky" data-tip="Line snapped to the nearest changed hunk in this file">hunk-anchored</span>'
+              : "") +
           "</div>" +
           (f.verificationCommand
             ? '<button type="button" class="cmd-chip copy-cmd-btn" data-cmd="' + esc(f.verificationCommand) + '" title="Copy command">$ ' + esc(f.verificationCommand) + "</button>"
@@ -1573,6 +1688,17 @@ export function buildClientScript() {
     if (state.tourIdx >= steps.length) state.tourIdx = 0;
     const step = steps[state.tourIdx];
     const isRev = state.reviewedSteps.has(step.id);
+
+    const progWrap = $("#tour-progress-wrap");
+    if (progWrap) {
+      const pct = steps.length ? Math.round((state.reviewedSteps.size / steps.length) * 100) : 0;
+      const totalFiles = (T.files || []).length;
+      const totalChks = (N.verificationChecklist || []).length;
+      progWrap.innerHTML =
+        '<span class="mono" style="color:#fff;font-weight:600;">Review Progress: ' + pct + "%</span>" +
+        '<div class="tour-progress-track"><div class="tour-progress-fill" style="width:' + pct + '%;"></div></div>' +
+        '<span class="mono">' + state.reviewedSteps.size + "/" + steps.length + " steps &middot; " + state.reviewedFiles.size + "/" + totalFiles + " files &middot; " + state.checkedItems.size + "/" + totalChks + " checks</span>";
+    }
 
     $("#tour-stepper").innerHTML = steps
       .map((s, idx) => {
@@ -1688,7 +1814,7 @@ export function buildClientScript() {
           const cur = lines[i];
           if (cur.type === "ctx") {
             const hl = highlightLine(cur.text, file.language);
-            rows.push('<tr><td class="diff-ln">' + (cur.oldLine ?? "") + '</td><td class="diff-code" style="width:50%">' + hl + '</td><td class="diff-ln">' + (cur.newLine ?? "") + '</td><td class="diff-code" style="width:50%">' + hl + "</td></tr>");
+            rows.push('<tr data-old-line="' + (cur.oldLine ?? "") + '" data-new-line="' + (cur.newLine ?? "") + '"><td class="diff-ln">' + (cur.oldLine ?? "") + '</td><td class="diff-code" style="width:50%">' + hl + '</td><td class="diff-ln">' + (cur.newLine ?? "") + '</td><td class="diff-code" style="width:50%">' + hl + "</td></tr>");
             i += 1;
           } else {
             const dels = [];
@@ -1700,7 +1826,7 @@ export function buildClientScript() {
               const d = dels[k];
               const a = adds[k];
               rows.push(
-                "<tr>" +
+                '<tr data-old-line="' + (d ? d.oldLine : "") + '" data-new-line="' + (a ? a.newLine : "") + '">' +
                 '<td class="diff-ln ' + (d ? "diff-row-del" : "") + '">' + (d ? d.oldLine : "") + "</td>" +
                 '<td class="diff-code ' + (d ? "diff-row-del" : "") + '" style="width:50%">' + (d ? highlightLine(d.text, file.language) : "") + "</td>" +
                 '<td class="diff-ln ' + (a ? "diff-row-add" : "") + '">' + (a ? a.newLine : "") + "</td>" +
@@ -1711,7 +1837,7 @@ export function buildClientScript() {
           }
         }
       }
-      bodyHtml = '<table class="diff-code-table"><tbody>' + rows.join("") + "</tbody></table>";
+      bodyHtml = '<div class="table-wrap"><table class="diff-code-table"><tbody>' + rows.join("") + "</tbody></table></div>";
     } else {
       const rows = [];
       for (const h of hunks) {
@@ -1720,7 +1846,7 @@ export function buildClientScript() {
           const cls = ln.type === "add" ? "diff-row-add" : ln.type === "del" ? "diff-row-del" : "";
           const prefix = ln.type === "add" ? "+" : ln.type === "del" ? "-" : " ";
           rows.push(
-            '<tr class="' + cls + '">' +
+            '<tr class="' + cls + '" data-old-line="' + (ln.oldLine ?? "") + '" data-new-line="' + (ln.newLine ?? "") + '">' +
             '<td class="diff-ln">' + (ln.oldLine ?? "") + "</td>" +
             '<td class="diff-ln">' + (ln.newLine ?? "") + "</td>" +
             '<td class="diff-code">' + prefix + highlightLine(ln.text, file.language) + "</td>" +
@@ -1735,7 +1861,7 @@ export function buildClientScript() {
           }
         }
       }
-      bodyHtml = '<table class="diff-code-table"><tbody>' + rows.join("") + "</tbody></table>";
+      bodyHtml = '<div class="table-wrap"><table class="diff-code-table"><tbody>' + rows.join("") + "</tbody></table></div>";
     }
 
     const truncNote =
@@ -1761,7 +1887,9 @@ export function buildClientScript() {
 
   function renderDiffExplorer() {
     const q = state.diffFilter.trim().toLowerCase();
-    const files = (T.files || []).filter(
+    const commitSet = getActiveCommitFileSet();
+    const baseFiles = commitSet ? (T.files || []).filter((f) => commitSet.has(f.path)) : T.files || [];
+    const files = baseFiles.filter(
       (f) => !q || f.path.toLowerCase().includes(q) || f.subsystemTitle.toLowerCase().includes(q),
     );
     $("#diff-file-list").innerHTML = files
@@ -1783,7 +1911,7 @@ export function buildClientScript() {
       });
     });
 
-    const active = fileMap.get(state.activeDiffFile) || files[0] || null;
+    const active = files.find((f) => f.path === state.activeDiffFile) || files[0] || null;
     if (!active) {
       $("#diff-active-summary").textContent = "No matching files.";
       $("#diff-viewer-host").innerHTML = "";
@@ -1791,8 +1919,10 @@ export function buildClientScript() {
     }
     state.activeDiffFile = active.path;
     const rev = state.reviewedFiles.has(active.path);
+    const revInScope = files.filter((f) => state.reviewedFiles.has(f.path)).length;
     $("#diff-active-summary").textContent =
-      active.path + " · " + active.language + " · " + (active.blast?.directCallersCount || 0) + " direct caller(s) · " + state.reviewedFiles.size + "/" + (T.files || []).length + " files reviewed";
+      active.path + " · " + active.language + " · " + (active.blast?.directCallersCount || 0) + " direct caller(s) · " +
+      revInScope + "/" + files.length + (state.activeCommitSha ? " files in " + state.activeCommitSha + " reviewed" : " files reviewed");
     $("#toggle-file-reviewed-btn").textContent = rev ? "✓ File Reviewed" : "Mark File Reviewed";
     $("#diff-viewer-host").innerHTML = renderFileDiffCard(active);
   }
@@ -1805,45 +1935,64 @@ export function buildClientScript() {
     const smtPins = f.smtPinsTouched || [];
     const qualHits = f.qualificationHits || [];
 
+    const modPins = smtPins.filter((p) => p.status === "function-modified");
+    const pinChips = modPins.length > 0
+      ? '<div style="display:flex;flex-wrap:wrap;gap:5px;margin-top:6px;">' +
+        modPins.slice(0, 6).map((p) => '<button type="button" class="cmd-chip jump-diff-btn" data-file="' + esc(p.file) + '" data-line="' + (p.line || 1) + '">' + esc(p.functionName) + " (" + esc(p.file.split("/").pop()) + ":" + (p.line || 1) + ")</button>").join("") +
+        (modPins.length > 6 ? '<span class="pill pill-muted">+' + (modPins.length - 6) + " more pins</span>" : "") +
+        "</div>"
+      : "";
+
     const formalRows = [
       {
         title: "Layer 1 — Lean 4 Reference Spec",
-        status: f.lean ? (f.lean.zeroSorry ? "PASS" : "BLOCKED") : "N/A",
+        status: f.lean ? (f.lean.zeroSorry ? "PASS (0 SORRY)" : "BLOCKED") : "N/A",
         pill: f.lean ? (f.lean.zeroSorry ? "pill-emerald" : "pill-danger") : "pill-muted",
-        detail: f.lean ? f.lean.theoremCount + " theorems across " + f.lean.leanFiles + " files (" + f.lean.sorryCount + " sorry)" : "No spec/lean directory detected",
+        detail: f.lean
+          ? f.lean.theoremCount + " theorems across " + f.lean.leanFiles + " files (" + f.lean.sorryCount + " sorry)" + ((f.lean.touchedLeanFiles || []).length ? " · updated: " + f.lean.touchedLeanFiles.slice(0, 3).map((x) => x.split("/").pop()).join(", ") : "")
+          : "No Lean 4 directory configured",
       },
       {
         title: "Layer 2 — Dual-Solver SMT Model Pins",
-        status: smtPins.some((p) => p.status === "function-modified") ? "PIN TOUCHED" : "CLEAN",
-        pill: smtPins.some((p) => p.status === "function-modified") ? "pill-orange" : "pill-emerald",
-        detail: f.smtPinsTotal + " total pinned functions · " + smtPins.length + " touched (" + smtPins.filter((p) => p.status === "function-modified").length + " function bodies modified)",
+        status: modPins.length > 0 ? modPins.length + " PIN(S) MODIFIED" : "CLEAN",
+        pill: modPins.length > 0 ? "pill-orange" : "pill-emerald",
+        detail: f.smtPinsTotal + " SHA-256 pinned functions" + (f.smtProofFilesTotal ? " across " + f.smtProofFilesTotal + " SMT-LIB2 proofs" : "") + " · " + smtPins.length + " touched (" + modPins.length + " bodies modified)",
+        extraHtml: pinChips,
       },
       {
         title: "Layer 3 — ReleaseFast LLVM 20 IR Kernels",
-        status: (f.llvmTouched || []).length > 0 ? "RE-VERIFY" : "UNCHANGED",
+        status: (f.llvmTouched || []).length > 0 ? "RE-VERIFY" : (f.llvmExportCount || 0) > 0 ? "UNCHANGED" : "N/A",
         pill: (f.llvmTouched || []).length > 0 ? "pill-amber" : "pill-emerald",
         detail: (f.llvmExportCount || 0) + " exported verification kernels" + ((f.llvmTouched || []).length ? " · touched: " + f.llvmTouched.join(", ") : ""),
       },
       {
+        title: "Layer 4 — Zean Zig-AIR Verification",
+        status: (f.zeanUnitsTotal || 0) > 0 ? f.zeanUnitsTotal + " UNITS" : "N/A",
+        pill: (f.zeanTouched || []).length > 0 ? "pill-sky" : "pill-emerald",
+        detail: (f.zeanUnitsTotal || 0) > 0 ? f.zeanUnitsTotal + " Zig-AIR proof unit(s)" + ((f.zeanTouched || []).length ? " · touched: " + f.zeanTouched.join(", ") : " · zero units modified") : "No verify/zean directory detected",
+      },
+      {
         title: "Native Coverage-Guided Fuzz Targets",
-        status: f.fuzzTargetsTotal + " TARGETS",
+        status: (f.fuzzTargetsTotal || 0) + " TARGETS",
         pill: "pill-sky",
         detail: (f.touchedFuzzFiles || []).length + " fuzz file(s) touched in this changeset",
       },
-      {
+    ];
+    if ((f.qualificationTotal || 0) > 0) {
+      formalRows.push({
         title: "Release Qualification Assertion Map",
-        status: f.qualificationTotal ? f.qualificationCovered + "/" + f.qualificationTotal : "N/A",
+        status: f.qualificationCovered + "/" + f.qualificationTotal,
         pill: qualHits.length > 0 ? "pill-amber" : "pill-emerald",
         detail: qualHits.length > 0 ? qualHits.length + " PRD qualification surface(s) touched: " + qualHits.slice(0, 3).map((q) => q.surfaceId).join(", ") : "No qualification surface assertions directly impacted",
-      },
-    ];
+      });
+    }
 
     $("#formal-panel-body").innerHTML = formalRows
       .map(
         (r) =>
           '<div style="padding:10px 12px;border-radius:8px;background:var(--bg-card);border:1px solid var(--border);margin-bottom:8px;">' +
           '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:3px;"><strong style="font-size:13px;color:#fff">' + esc(r.title) + '</strong><span class="pill ' + r.pill + '">' + esc(r.status) + "</span></div>" +
-          '<div style="font-size:12px;color:var(--text-muted)">' + esc(r.detail) + "</div></div>",
+          '<div style="font-size:12px;color:var(--text-muted)">' + esc(r.detail) + "</div>" + (r.extraHtml || "") + "</div>",
       )
       .join("");
 
@@ -1900,6 +2049,7 @@ export function buildClientScript() {
         else state.checkedItems.delete(id);
         saveLocalState({ checkedItems: [...state.checkedItems] });
         renderVerificationSection();
+        renderTourSection();
       });
     });
 
@@ -1941,18 +2091,28 @@ export function buildClientScript() {
           '<td style="color:var(--text-muted);font-size:12px;">' + esc(a.factors[0]) + "</td></tr>",
       )
       .join("");
+    const quickCmds = (C.onboarding?.quickStartCommands || []).slice(0, 2).map((q) => q.command);
+    const reproLines = [cmdRun, ...(quickCmds.length ? quickCmds : ["sh .smithers/checks/fast-check.sh", "scripts/smthrs ci '//...'"])];
+    const ver = N.verification || null;
+    const groundingHtml = ver
+      ? "<h4>AI Synthesis &amp; Evidence Grounding Audit</h4>" +
+        "<p>Engine: <code>" + esc(N.engine.mode) + "</code> (<code>" + esc(N.engine.model) + "</code>, strategy: <code>" + esc(N.engine.strategy || "single") + "</code>)</p>" +
+        "<p>LLM findings in: <strong>" + ver.llmFindingsIn + "</strong> &middot; Exact diff-line verified: <strong style=\"color:#6ee7b7\">" + ver.verifiedExact + "</strong> &middot; Hunk-anchored: <strong>" + ver.adjustedToHunk + "</strong> &middot; Ungrounded pruned: <strong style=\"color:#fde047\">" + ver.prunedUngrounded + "</strong> &middot; Deterministic hard gates merged: <strong>" + ver.staticHardGatesMerged + "</strong></p>"
+      : "<h4>Narrative Synthesis Provenance</h4><p>Engine: <code>" + esc(N.engine.mode) + "</code> (<code>" + esc(N.engine.model) + "</code>)" + (N.engine.fallbackReason ? " &mdash; Fallback reason: <code>" + esc(N.engine.fallbackReason) + "</code>" : "") + "</p>";
+
     body.innerHTML =
       "<h4>Changeset Provenance</h4>" +
       "<p>Repository: <code>" + esc(C.repo.slug) + "</code> &middot; VCS: <code>" + esc(T.vcs.kind) + "</code> &middot; Digest: <code>" + esc(T.vcs.diffDigest) + "</code></p>" +
       "<p>Config source: <code>" + esc(T.configMeta.path || T.configMeta.source) + "</code> (" + esc(T.configMeta.schemaVersion) + ")</p>" +
       "<p>Trust tier: <strong>" + esc(T.trust.label) + "</strong> &mdash; " + esc(T.trust.summary) + "</p>" +
+      groundingHtml +
       "<h4>7-Axis Composite Risk Formula (" + T.risk.composite + "/100)</h4>" +
       "<p>" + esc(T.risk.formula) + "</p>" +
       '<div class="table-wrap"><table class="data-table"><thead><tr><th>Axis</th><th class="num">Score</th><th class="num">Wt</th><th>Primary Driver</th></tr></thead><tbody>' + riskRows + "</tbody></table></div>" +
       "<h4>Reproduce Locally</h4>" +
-      "<pre>" + esc(cmdRun + "\nsh .smithers/checks/fast-check.sh\nscripts/smthrs ci '//...'") + "</pre>" +
+      "<pre>" + esc(reproLines.join("\n")) + "</pre>" +
       "<h4>Honest Measurement Protocol</h4>" +
-      "<p>Every metric explicitly distinguishes <strong>fresh-measured</strong> runs from <strong>cached observations</strong> and <strong>committed baselines</strong>. Static findings are deterministically merged so LLM synthesis can never silently drop a safety, SMT pin, or protected-path warning.</p>";
+      "<p>Every metric explicitly distinguishes <strong>fresh-measured</strong> runs from <strong>cached observations</strong> and <strong>committed baselines</strong>. Static findings are deterministically merged and LLM citations are verified against diff hunks so hallucinations are pruned and hard safety/SMT/policy warnings can never be dropped.</p>";
 
     $("#drawer-backdrop").classList.remove("hidden");
     $("#info-drawer").classList.remove("hidden");
@@ -2009,10 +2169,51 @@ export function buildClientScript() {
     });
   }
 
-  function jumpToDiff(filePath) {
+  function openShortcuts() {
+    $("#shortcuts-backdrop")?.classList.remove("hidden");
+    $("#shortcuts-modal")?.classList.remove("hidden");
+  }
+
+  function closeShortcuts() {
+    $("#shortcuts-backdrop")?.classList.add("hidden");
+    $("#shortcuts-modal")?.classList.add("hidden");
+  }
+
+  function jumpToDiff(filePath, lineNum = null) {
     if (!filePath || !fileMap.has(filePath)) return;
+    if (state.activeCommitSha) {
+      const cSet = getActiveCommitFileSet();
+      if (cSet && !cSet.has(filePath)) {
+        state.activeCommitSha = null;
+        renderHero();
+        renderFileMatrix();
+      }
+    }
     state.activeDiffFile = filePath;
     renderDiffExplorer();
+    const parsedLine = Number(lineNum);
+    if (parsedLine > 0) {
+      const host = $("#diff-viewer-host");
+      let targetRow = host?.querySelector('tr[data-new-line="' + parsedLine + '"]');
+      if (!targetRow && host) {
+        let bestDist = 999999;
+        for (const tr of $$("tr[data-new-line]", host)) {
+          const ln = Number(tr.getAttribute("data-new-line"));
+          if (ln > 0 && Math.abs(ln - parsedLine) < bestDist) {
+            bestDist = Math.abs(ln - parsedLine);
+            targetRow = tr;
+          }
+        }
+      }
+      if (targetRow) {
+        targetRow.scrollIntoView({ behavior: "smooth", block: "center" });
+        targetRow.classList.remove("diff-row-flash");
+        void targetRow.offsetWidth;
+        targetRow.classList.add("diff-row-flash");
+        toast("Jumped to " + filePath.split("/").pop() + ":" + parsedLine);
+        return;
+      }
+    }
     $("#diffs")?.scrollIntoView({ behavior: "smooth" });
   }
 
@@ -2100,6 +2301,7 @@ export function buildClientScript() {
       else state.reviewedFiles.add(state.activeDiffFile);
       saveLocalState({ reviewedFiles: [...state.reviewedFiles] });
       renderDiffExplorer();
+      renderTourSection();
     });
 
     $("#open-methodology-btn")?.addEventListener("click", () => openDrawer("methodology"));
@@ -2108,6 +2310,9 @@ export function buildClientScript() {
     $("#open-search-btn")?.addEventListener("click", openSearch);
     $("#close-search-btn")?.addEventListener("click", closeSearch);
     $("#search-backdrop")?.addEventListener("click", closeSearch);
+    $("#open-shortcuts-btn")?.addEventListener("click", openShortcuts);
+    $("#close-shortcuts-btn")?.addEventListener("click", closeShortcuts);
+    $("#shortcuts-backdrop")?.addEventListener("click", closeShortcuts);
     $("#global-search-input")?.addEventListener("input", (e) => renderSearchResults(e.target.value));
     $("#copy-pr-review-btn")?.addEventListener("click", copyPrReview);
     $("#copy-pr-review-btn-2")?.addEventListener("click", copyPrReview);
@@ -2117,7 +2322,7 @@ export function buildClientScript() {
     document.addEventListener("click", (e) => {
       const jump = e.target.closest(".jump-diff-btn");
       if (jump) {
-        jumpToDiff(jump.getAttribute("data-file"));
+        jumpToDiff(jump.getAttribute("data-file"), jump.getAttribute("data-line"));
         return;
       }
       const copyBtn = e.target.closest(".copy-cmd-btn");
@@ -2151,23 +2356,42 @@ export function buildClientScript() {
       if (e.target.closest("[data-tip]") && tipEl) tipEl.classList.add("hidden");
     });
 
-    // Keyboard shortcuts (/, j, k, Esc)
+    // Keyboard shortcuts (/, ?, j, k, u, s, m, e, Esc)
     document.addEventListener("keydown", (e) => {
       if (e.key === "Escape") {
         closeDrawer();
         closeSearch();
+        closeShortcuts();
         return;
       }
       if (["INPUT", "TEXTAREA"].includes(document.activeElement?.tagName)) return;
       if (e.key === "/") {
         e.preventDefault();
         openSearch();
+      } else if (e.key === "?") {
+        e.preventDefault();
+        if ($("#shortcuts-modal")?.classList.contains("hidden")) openShortcuts();
+        else closeShortcuts();
       } else if (e.key === "j" && state.tourIdx < (N.tourSteps || []).length - 1) {
         state.tourIdx += 1;
         renderTourSection();
       } else if (e.key === "k" && state.tourIdx > 0) {
         state.tourIdx -= 1;
         renderTourSection();
+      } else if (e.key === "u") {
+        state.diffMode = "unified";
+        $$("[data-diffmode]").forEach((x) => x.classList.toggle("active", x.getAttribute("data-diffmode") === "unified"));
+        renderDiffExplorer();
+        toast("Switched to Unified Diff");
+      } else if (e.key === "s") {
+        state.diffMode = "split";
+        $$("[data-diffmode]").forEach((x) => x.classList.toggle("active", x.getAttribute("data-diffmode") === "split"));
+        renderDiffExplorer();
+        toast("Switched to Split Diff");
+      } else if (e.key === "m") {
+        setAudience(state.audience === "first-time" ? "maintainer" : "first-time");
+      } else if (e.key === "e") {
+        openDrawer("methodology");
       }
     });
   }

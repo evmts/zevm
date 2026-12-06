@@ -3,12 +3,20 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { runCli } from "../cli.mjs";
 import { analyzeSourceMetrics, buildRepoImportGraph, computeBlastRadius, scanDiffHazards } from "../lib/code_analysis.mjs";
 import { collectChangesetTelemetry } from "../lib/collect.mjs";
 import { generateConfigForRepo, loadReviewConfig, validateConfig } from "../lib/config.mjs";
 import { renderChangesetReviewHtml } from "../lib/render_html.mjs";
 import { buildFactoryFeedPayload, renderMarkdownSummary } from "../lib/render_outputs.mjs";
-import { mergeNarrativeWithBaseline, synthesizeDeterministicNarrative, validateNarrative } from "../lib/synthesize.mjs";
+import {
+  buildLensPrompt,
+  extractJsonObject,
+  groundFindingToTelemetry,
+  mergeNarrativeWithBaseline,
+  synthesizeDeterministicNarrative,
+  validateNarrative,
+} from "../lib/synthesize.mjs";
 import { parseUnifiedDiff } from "../lib/vcs.mjs";
 
 const REPO_ROOT = path.resolve(import.meta.dirname, "../../..");
@@ -28,6 +36,13 @@ test("active ZEVM config and Guillotine preset both validate with zero errors", 
   const gRes = validateConfig(guillotineCfg);
   assert.equal(gRes.valid, true, `Guillotine preset errors: ${gRes.errors.join("; ")}`);
   assert.equal(guillotineCfg.repo.slug, "evmts/guillotine");
+  assert.ok(guillotineCfg.onboarding.architectureLayers.length >= 7);
+  assert.ok(guillotineCfg.subsystems.length >= 12);
+  assert.ok(guillotineCfg.lenses.length >= 9);
+  assert.ok(guillotineCfg.onboarding.glossary.length >= 15);
+  assert.ok((guillotineCfg.metrics.ciTargets || []).length >= 20);
+  assert.ok((guillotineCfg.metrics.benchmarks.suiteDefinitions || []).length >= 6);
+  assert.ok((guillotineCfg.metrics.benchmarks.fairnessNotes || []).length >= 2);
 });
 
 test("validateConfig rejects broken layer links, invalid regexes, and wrong schemaVersion", () => {
@@ -215,4 +230,118 @@ test("buildRepoImportGraph resolves real Zig @import edges inside ZEVM", () => {
   assert.ok(graph.allFiles.includes("src/tx_processor.zig"));
   const br = computeBlastRadius(graph, [{ path: "src/blob_fee.zig", additions: 10, deletions: 2 }], config);
   assert.ok(br.summary.directCallersCount >= 1, "src/blob_fee.zig should have direct Zig callers");
+});
+
+test("extractJsonObject repairs fenced JSON, trailing commas, and surrounding prose", () => {
+  const fenced = 'Here is the review:\n```json\n{"executive":{"headline":"Hi",},"tourSteps":[],"findings":[],}\n```\nDone!';
+  const parsed = extractJsonObject(fenced);
+  assert.equal(parsed?.executive?.headline, "Hi");
+  assert.deepEqual(parsed?.findings, []);
+
+  const bare = 'prefix {"ok": 42, "arr": [1, 2,]} suffix';
+  assert.deepEqual(extractJsonObject(bare), { ok: 42, arr: [1, 2] });
+  assert.equal(extractJsonObject("not json at all"), null);
+});
+
+test("groundFindingToTelemetry verifies exact lines, snaps out-of-hunk lines, resolves basenames, and prunes hallucinations", () => {
+  const telemetry = {
+    files: [
+      {
+        path: "src/lsm/bloom.zig",
+        basename: "bloom.zig",
+        hunks: [
+          {
+            newStart: 40,
+            newCount: 8,
+            lines: [
+              { type: "ctx", newLine: 40, text: "pub fn check() bool {" },
+              { type: "add", newLine: 42, text: "    return true;" },
+              { type: "add", newLine: 45, text: "}" },
+            ],
+          },
+        ],
+      },
+    ],
+  };
+  const lensMap = new Map([["storage-flat-lsm", "FlatDB & LSM"]]);
+
+  const exact = groundFindingToTelemetry(
+    { lens: "storage-flat-lsm", file: "src/lsm/bloom.zig", line: 42, title: "Exact hit", severity: "high" },
+    telemetry,
+    lensMap,
+    "test-llm",
+  );
+  assert.equal(exact.kept, true);
+  assert.equal(exact.grounding, "exact-hunk-line");
+  assert.equal(exact.finding.line, 42);
+
+  const snapped = groundFindingToTelemetry(
+    { lens: "storage-flat-lsm", file: "bloom.zig", line: 999, title: "Off-hunk line", severity: "medium" },
+    telemetry,
+    lensMap,
+    "test-llm",
+  );
+  assert.equal(snapped.kept, true);
+  assert.equal(snapped.grounding, "nearest-hunk-adjusted");
+  assert.equal(snapped.finding.file, "src/lsm/bloom.zig");
+  assert.equal(snapped.finding.line, 45);
+
+  const hallucinated = groundFindingToTelemetry(
+    { lens: "storage-flat-lsm", file: "src/nonexistent/ghost.zig", line: 10, title: "Ghost file", severity: "high" },
+    telemetry,
+    lensMap,
+    "test-llm",
+  );
+  assert.equal(hallucinated.kept, false);
+  assert.equal(hallucinated.reason, "file-not-in-diff");
+});
+
+test("buildLensPrompt scopes diff excerpts to files matching the requested lens", () => {
+  const { config } = loadReviewConfig(REPO_ROOT);
+  const lens = config.lenses.find((l) => l.id === "consensus");
+  const telemetry = {
+    files: [
+      {
+        path: "src/blob_fee.zig",
+        status: "M",
+        additions: 4,
+        deletions: 1,
+        changedLines: 5,
+        triggeredLenses: ["consensus"],
+        hunks: [{ oldStart: 1, oldCount: 2, newStart: 1, newCount: 3, header: "calcBlobBaseFee", lines: [{ type: "add", newLine: 2, text: "const x = 1;" }] }],
+      },
+      {
+        path: "docs/README.md",
+        status: "M",
+        additions: 100,
+        deletions: 0,
+        changedLines: 100,
+        triggeredLenses: ["build-trust"],
+        hunks: [],
+      },
+    ],
+  };
+  const prompt = buildLensPrompt(telemetry, config, lens);
+  assert.ok(prompt.includes("src/blob_fee.zig"));
+  assert.ok(!prompt.includes("docs/README.md"));
+  assert.ok(prompt.includes("Consensus & Hardfork Safety"));
+});
+
+test("CLI subcommands check-config and HTML v2 interactive anchors render cleanly", () => {
+  const rc = runCli(["check-config", "--all-presets"], REPO_ROOT);
+  assert.equal(rc, 0);
+
+  const { telemetry, config } = collectChangesetTelemetry(REPO_ROOT, {
+    rev: "2dec1baacea5",
+    trustMode: "local",
+  });
+  const narrative = synthesizeDeterministicNarrative(telemetry, config);
+  const md = renderMarkdownSummary(telemetry, narrative, config);
+  const html = renderChangesetReviewHtml(telemetry, narrative, config, md);
+  assert.ok(md.includes("█") || md.includes("░"), "PR Markdown should include visual risk bar");
+  assert.ok(html.includes('id="shortcuts-modal"'), "HTML should include keyboard shortcuts modal");
+  assert.ok(html.includes('id="tour-progress-wrap"'), "HTML should include walkthrough progress bar");
+  assert.ok(html.includes('id="bench-fairness-host"'), "HTML should include benchmark fairness disclosures host");
+  assert.ok(html.includes("data-new-line="), "Client diff renderer should tag rows with data-new-line for exact jumps");
+  assert.ok(html.includes("Layer 4 — Zean Zig-AIR"), "HTML should include Layer 4 Zean verification row");
 });

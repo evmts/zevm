@@ -210,6 +210,21 @@ export function collectBenchmarkMetrics(repoRoot, changedPaths, config, { runBen
 
   const touchedSet = new Set(changedPaths.map(normalizeRelPath));
   const discoveredSuites = discoverBenchSuites(repoRoot);
+  const discoveredNames = new Set(discoveredSuites.map((s) => s.suite));
+
+  // Merge config-declared benchmark suite definitions (for repos without per-suite bench/*/PACKAGE.ts, e.g. Guillotine)
+  const configuredSuites = (benchCfg.suiteDefinitions ?? [])
+    .filter((sd) => sd?.suite && !discoveredNames.has(sd.suite))
+    .map((sd) => ({
+      suite: sd.suite,
+      target: sd.target || `//bench:${sd.suite}`,
+      summary: sd.summary || `${sd.suite} benchmark suite`,
+      globs: sd.globs || [],
+      srcs: [],
+      sharedInputs: sd.sharedInputs || [],
+      isGlobDefined: true,
+    }));
+  const allSuiteDefs = [...discoveredSuites, ...configuredSuites].sort((a, b) => a.suite.localeCompare(b.suite));
 
   // Baseline benchmarks map: suite:name -> entry
   const baselinePath = path.join(repoRoot, benchCfg.baselinePath || "bench/baseline.json");
@@ -293,13 +308,79 @@ export function collectBenchmarkMetrics(repoRoot, changedPaths, config, { runBen
     }
   }
 
+  // Optional published evm2 / cross-engine Linux receipt JSON (e.g., Guillotine docs/public/benchmarks/evm2-linux.json)
+  if (benchCfg.evm2ReportPath) {
+    const evm2Json = safeReadJson(path.join(repoRoot, benchCfg.evm2ReportPath));
+    if (evm2Json) {
+      const hostTag = evm2Json.host?.hostname || "linux";
+      const snapLabel = `evm2-receipt:${hostTag}:${String(evm2Json.started_at || "").slice(0, 10)}`;
+      if (!observedMeta && evm2Json.host) {
+        observedMeta = {
+          arch: evm2Json.host.arch || null,
+          os: evm2Json.host.platform || null,
+          optimize: "ReleaseFast",
+          zigVersion: null,
+        };
+      }
+      if (evm2Json.micro?.cold && typeof evm2Json.micro.cold === "object") {
+        for (const [workload, entry] of Object.entries(evm2Json.micro.cold)) {
+          const results = entry?.results || {};
+          const engineKey = results.guillotine ? "guillotine" : results["evm2-nightly"] ? "evm2-nightly" : results.evm2 ? "evm2" : Object.keys(results)[0];
+          const primary = engineKey ? results[engineKey] : null;
+          if (primary?.median_ns > 0) {
+            const key = `45-workload-compare:${workload}`;
+            if (!observedMap.has(key)) {
+              const p95 = Array.isArray(primary.runs) && primary.runs.length
+                ? Math.max(...primary.runs.map((r) => r.max_ns || r.median_ns || 0))
+                : primary.median_ns;
+              const isPeerOnly = engineKey !== "guillotine";
+              observedMap.set(key, {
+                suite: "45-workload-compare",
+                name: isPeerOnly ? `${workload} [${engineKey} ref]` : `${workload} (cold)`,
+                p50_ns: primary.median_ns,
+                p95_ns: p95,
+                ops_per_sec: primary.median_ns > 0 ? 1e9 / primary.median_ns : null,
+                source: snapLabel,
+              });
+              if (observationSource === "baseline-only") observationSource = snapLabel;
+            }
+          }
+        }
+      }
+      if (evm2Json.blocks?.results && typeof evm2Json.blocks.results === "object") {
+        for (const [engine, res] of Object.entries(evm2Json.blocks.results)) {
+          if (res?.cold > 0) {
+            const key = `1000-block-osaka:${engine}_100blk_cold`;
+            if (!observedMap.has(key)) {
+              observedMap.set(key, {
+                suite: "1000-block-osaka",
+                name: `${engine} (100-blk cold)`,
+                p50_ns: res.cold * 1e6,
+                p95_ns: (res.warm || res.cold) * 1e6,
+                ops_per_sec: res.gas && res.cold > 0 ? (res.gas / 1e6) / (res.cold / 1e3) : null,
+                source: snapLabel,
+              });
+              if (observationSource === "baseline-only") observationSource = snapLabel;
+            }
+          }
+        }
+      }
+    }
+  }
+
   // Determine exact invalidated vs cached suites
   const affectedSuites = [];
   const cachedSuites = [];
-  for (const s of discoveredSuites) {
+  for (const s of allSuiteDefs) {
     const triggeredBy = [];
-    for (const src of s.srcs) {
-      if (touchedSet.has(src)) triggeredBy.push(src);
+    if (s.isGlobDefined) {
+      for (const p of touchedSet) {
+        if (matchAnyGlob(p, s.globs)) triggeredBy.push(p);
+      }
+    } else {
+      for (const src of s.srcs) {
+        if (touchedSet.has(src)) triggeredBy.push(src);
+      }
     }
     const sharedHits = [];
     for (const sh of s.sharedInputs) {
@@ -313,7 +394,7 @@ export function collectBenchmarkMetrics(repoRoot, changedPaths, config, { runBen
       status: isAffected ? "invalidated" : "cached",
       triggeredBy: triggeredBy.length > 0 ? triggeredBy : sharedHits,
       triggerKind: triggeredBy.length > 0 ? "direct-source" : sharedHits.length > 0 ? "shared-build-input" : "none",
-      sourceCount: s.srcs.length,
+      sourceCount: s.isGlobDefined ? s.globs.length : s.srcs.length,
     };
     if (isAffected) affectedSuites.push(entry);
     else cachedSuites.push(entry);
@@ -419,7 +500,7 @@ export function collectBenchmarkMetrics(repoRoot, changedPaths, config, { runBen
     noiseThresholdPct: noisePct,
     regressionWarnPct: warnPct,
     regressionFailPct: failPct,
-    totalSuites: discoveredSuites.length,
+    totalSuites: allSuiteDefs.length,
     affectedSuites,
     cachedSuites,
     metricsCount: metrics.length,
@@ -428,6 +509,7 @@ export function collectBenchmarkMetrics(repoRoot, changedPaths, config, { runBen
     improvements,
     latestCrossClientRun,
     crossClientReference: benchCfg.crossClientReference || null,
+    fairnessNotes: Array.isArray(benchCfg.fairnessNotes) ? benchCfg.fairnessNotes : [],
   };
 }
 
@@ -623,9 +705,14 @@ export function collectFormalAndQualification(repoRoot, changedFiles, fileMetric
 
   const changedMap = new Map(changedFiles.map((f) => [normalizeRelPath(f.path), f]));
 
-  // 1. SMT Model Pins (file::fnName -> sha)
+  // 1. SMT Model Pins (file::fnName -> sha) + SMT-LIB2 proof count
   const smtPinsRaw = safeReadJson(path.join(repoRoot, fCfg.smtPinsPath || "verify/smt/model_pins.json")) || {};
   const smtPinsTotal = Object.keys(smtPinsRaw).length;
+  const smtProofsDir = path.join(repoRoot, fCfg.smtProofsDir || "verify/smt/proofs");
+  let smtProofFilesTotal = 0;
+  if (fs.existsSync(smtProofsDir)) {
+    smtProofFilesTotal = fs.readdirSync(smtProofsDir).filter((x) => x.endsWith(".smt2")).length;
+  }
   const smtPinsTouched = [];
   for (const [pinKey, hash] of Object.entries(smtPinsRaw)) {
     const [pinFile, fnName] = pinKey.split("::");
@@ -707,18 +794,36 @@ export function collectFormalAndQualification(repoRoot, changedFiles, fileMetric
     }
   }
 
-  // 4. Fuzz targets count
-  let fuzzTargetsTotal = 0;
-  const fuzzDir = path.join(repoRoot, "src/fuzz");
-  if (fs.existsSync(fuzzDir)) {
-    for (const f of fs.readdirSync(fuzzDir).filter((x) => x.endsWith(".zig"))) {
-      const txt = safeReadText(path.join(fuzzDir, f));
-      fuzzTargetsTotal += (txt.match(/std\.testing\.fuzz\s*\(/g) || []).length;
+  // 4. Zean Zig-AIR formal verification units
+  let zeanUnitsTotal = 0;
+  const zeanTouched = [];
+  const zeanDir = path.join(repoRoot, fCfg.zeanDir || "verify/zean");
+  if (fs.existsSync(zeanDir)) {
+    for (const f of fs.readdirSync(zeanDir).filter((x) => x.endsWith(".zig"))) {
+      zeanUnitsTotal += 1;
+      const rel = normalizeRelPath(path.relative(repoRoot, path.join(zeanDir, f)));
+      if (changedMap.has(rel)) zeanTouched.push(rel);
     }
   }
-  const touchedFuzzFiles = [...changedMap.keys()].filter((p) => matchAnyGlob(p, fCfg.fuzzGlobs || ["src/fuzz/**/*.zig", "**/*_fuzz_test.zig"]));
 
-  // 5. Release qualification assertion map hits
+  // 5. Fuzz targets count (supports ZEVM src/fuzz and Guillotine test/fuzz)
+  let fuzzTargetsTotal = 0;
+  const fuzzDirs = Array.isArray(fCfg.fuzzDirs) && fCfg.fuzzDirs.length > 0 ? fCfg.fuzzDirs : ["src/fuzz", "test/fuzz"];
+  for (const relFuzzDir of fuzzDirs) {
+    const fuzzDir = path.join(repoRoot, relFuzzDir);
+    if (!fs.existsSync(fuzzDir)) continue;
+    for (const f of fs.readdirSync(fuzzDir).filter((x) => x.endsWith(".zig"))) {
+      const txt = safeReadText(path.join(fuzzDir, f));
+      const stdFuzz = (txt.match(/std\.testing\.fuzz\s*\(/g) || []).length;
+      const campaignFuzz = stdFuzz > 0 ? 0 : (txt.match(/^\s*pub\s+fn\s+fuzz[A-Za-z0-9_]*\s*\(/gm) || []).length;
+      fuzzTargetsTotal += stdFuzz + campaignFuzz;
+    }
+  }
+  const touchedFuzzFiles = [...changedMap.keys()].filter((p) =>
+    matchAnyGlob(p, fCfg.fuzzGlobs || ["src/fuzz/**/*.zig", "test/fuzz/**/*.zig", "**/*_fuzz*.zig"]),
+  );
+
+  // 6. Release qualification assertion map hits
   const qualPath = path.join(repoRoot, fCfg.qualificationMapPath || "docs/specs/qualification/assertion-map.json");
   const qualJson = safeReadJson(qualPath);
   const qualificationHits = [];
@@ -742,15 +847,20 @@ export function collectFormalAndQualification(repoRoot, changedFiles, fileMetric
   return {
     enabled: true,
     smtPinsTotal,
+    smtProofFilesTotal,
     smtPinsTouched,
     lean,
     llvmExportCount,
     llvmTouched: [...new Set(llvmTouched)],
+    zeanUnitsTotal,
+    zeanTouched,
     fuzzTargetsTotal,
     touchedFuzzFiles,
     qualificationTotal: totalQualRecords,
     qualificationCovered: coveredQualRecords,
     qualificationHits,
+    smtRunCommand: fCfg.smtRunCommand || "python3 verify/smt/run_smt_suite.py",
+    leanBuildCommand: fCfg.leanBuildCommand || "(cd spec/lean && lake build --wfail ZevmSpec zevm-spec)",
   };
 }
 
@@ -802,7 +912,7 @@ export function collectGovernanceAndCi(repoRoot, changedFiles, baseNativePinsTex
     }
   }
 
-  // Smithers CI target impact estimation (matching PACKAGE.ts & .smithers/PACKAGE.ts rules)
+  // Smithers CI target impact estimation (config-driven first, fallback to PACKAGE.ts defaults)
   const ciTargets = [];
   const addTarget = (label, summary, globs, tier = "fast") => {
     const hits = changedPaths.filter((p) => matchAnyGlob(p, globs));
@@ -816,8 +926,13 @@ export function collectGovernanceAndCi(repoRoot, changedFiles, baseNativePinsTex
     });
   };
 
-  const zigSourceGlobs = ["build.zig", "build.zig.zon", "native-dependencies.json", "src/**", "tools/**", "include/**", "bench/**/*.zig", "npm/zevm/native/**", "npm/platforms/**"];
-  if (fs.existsSync(path.join(repoRoot, "PACKAGE.ts"))) {
+  const configuredTargets = config.metrics?.ciTargets;
+  if (Array.isArray(configuredTargets) && configuredTargets.length > 0) {
+    for (const t of configuredTargets) {
+      addTarget(t.label, t.summary || t.label, t.globs || [], t.tier || "fast");
+    }
+  } else if (fs.existsSync(path.join(repoRoot, "PACKAGE.ts"))) {
+    const zigSourceGlobs = ["build.zig", "build.zig.zon", "native-dependencies.json", "src/**", "tools/**", "include/**", "bench/**/*.zig", "npm/zevm/native/**", "npm/platforms/**"];
     addTarget("//:fmt", "Zig formatting check (zig fmt --check)", ["build.zig", "build.zig.zon", "src/**/*.zig", "tools/**/*.zig", "bench/**/*.zig"], "fast");
     addTarget("//:js-check", "Node syntax check for npm JS and tools/*.mjs", ["npm/zevm/src/**", "npm/zevm/scripts/**", "tools/*.mjs", "tools/*.js", "tools/**/*.mjs"], "fast");
     addTarget("//:docs-mirror", "Astro/Starlight docs mirror parity", ["tools/docs_mirror.mjs", "docs/**/*.md", "docs/**/*.mdx"], "fast");
