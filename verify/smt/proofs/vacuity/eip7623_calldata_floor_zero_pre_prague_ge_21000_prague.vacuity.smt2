@@ -8,11 +8,20 @@
 ;; are consistent, so the companion `unsat` proof is not vacuous.
 ;; Modeled Zig source:
 ;; --- src/tx_processor.zig:232 (transactionGasFloorFromZeroBytes)
-;;   | fn transactionGasFloorFromZeroBytes(
+;;   | pub fn transactionGasFloorFromZeroBytes(
 ;;   |     data_len: usize,
 ;;   |     zero_bytes: u64,
 ;;   |     hardfork: guillotine_mini.Hardfork,
-;;   | ) error{IntrinsicGasExceedsLimit}
+;;   | ) error{IntrinsicGasExceedsLimit}!u64 {
+;;   |     if (hardfork.isBefore(.PRAGUE)) return 0;
+;;   |     const total_bytes = std.math.cast(u64, data_len) orelse return error.IntrinsicGasExceedsLimit;
+;;   |     const nonzero_bytes = total_bytes - zero_bytes;
+;;   |     const zero_tokens = std.math.mul(u64, zero_bytes, CALLDATA_ZERO_TOKEN_COUNT) catch return error.IntrinsicGasExceedsLimit;
+;;   |     const nonzero_tokens = std.math.mul(u64, nonzero_bytes, CALLDATA_NONZERO_TOKEN_COUNT) catch return error.IntrinsicGasExceedsLimit;
+;;   |     const tokens = std.math.add(u64, zero_tokens, nonzero_tokens) catch return error.IntrinsicGasExceedsLimit;
+;;   |     const data_floor = std.math.mul(u64, tokens, PRAGUE_CALLDATA_FLOOR_GAS_PER_TOKEN) catch return error.IntrinsicGasExceedsLimit;
+;;   |     return std.math.add(u64, INTRINSIC_GAS, data_floor) catch return error.IntrinsicGasExceedsLimit;
+;;   | }
 ;; ==========================================================================
 (set-info :smt-lib-version 2.6)
 (set-info :status sat)

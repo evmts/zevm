@@ -68,6 +68,8 @@ pub fn BoundedLru(comptime K: type, comptime V: type, comptime entry_bytes: usiz
                 self.moveToFront(idx);
                 return;
             }
+            // Keep room for every slot so invalidate/evict never drop a freed one.
+            try self.free_list.ensureTotalCapacity(self.allocator, self.nodes.items.len + 1);
             while (self.map.count() >= self.max_entries) {
                 self.evictTail();
             }
@@ -79,7 +81,6 @@ pub fn BoundedLru(comptime K: type, comptime V: type, comptime entry_bytes: usiz
                     self.free_list.appendAssumeCapacity(idx);
                 }
             }
-            try self.free_list.ensureUnusedCapacity(self.allocator, 1);
             try self.map.put(self.allocator, key, idx);
             self.attachFront(idx);
         }
@@ -169,14 +170,20 @@ pub const CodeCache = struct {
                 self.allocator.free(removed.value);
             }
         }
-        if (self.evict_cursor > 0 and self.evict_cursor == self.order.items.len) {
-            self.order.clearRetainingCapacity();
+        if (self.evict_cursor > 0 and self.evict_cursor * 2 >= self.order.items.len) {
+            // Drop the consumed prefix so `order` stays proportional to `map`.
+            const live = self.order.items[self.evict_cursor..];
+            std.mem.copyForwards([32]u8, self.order.items[0..live.len], live);
+            self.order.shrinkRetainingCapacity(live.len);
             self.evict_cursor = 0;
         }
+        // Reserve before inserting: a failed append after `map.put` would free
+        // bytes the map still references.
+        try self.order.ensureUnusedCapacity(self.allocator, 1);
         const duped = try self.allocator.dupe(u8, code);
         errdefer self.allocator.free(duped);
         try self.map.put(self.allocator, hash, duped);
-        try self.order.append(self.allocator, hash);
+        self.order.appendAssumeCapacity(hash);
         self.used_bytes += cost;
     }
 };
@@ -237,4 +244,36 @@ test "ReadCache respects byte budget for accounts, slots, and code" {
     try std.testing.expectEqual(@as(u64, 3), cache.accounts.get(k1).?.?.nonce);
     try cache.codes.put(k1, "bytecode");
     try std.testing.expectEqualStrings("bytecode", cache.codes.get(k1).?);
+}
+
+fn putOneCodeForTest(allocator: std.mem.Allocator) !void {
+    var cache = CodeCache.init(allocator, 4096);
+    defer cache.deinit();
+    try cache.put([_]u8{7} ** 32, "bytecode");
+    try std.testing.expectEqualStrings("bytecode", cache.get([_]u8{7} ** 32).?);
+}
+
+test "memaudit: CodeCache.put frees nothing the map still references on OOM" {
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, putOneCodeForTest, .{});
+}
+
+test "memaudit: CodeCache eviction order stays proportional to live entries under churn" {
+    var cache = CodeCache.init(std.testing.allocator, 200);
+    defer cache.deinit();
+    for (0..1000) |i| {
+        var hash = [_]u8{0} ** 32;
+        std.mem.writeInt(u64, hash[0..8], i, .little);
+        try cache.put(hash, "code");
+    }
+    try std.testing.expect(cache.order.items.len <= 2 * cache.map.count() + 1);
+}
+
+test "memaudit: BoundedLru reuses invalidated slots instead of growing" {
+    var lru = BoundedLru(u64, u64, 16).init(std.testing.allocator, 16 * 64);
+    defer lru.deinit();
+    for (0..10) |_| {
+        for (0..64) |key| try lru.put(key, key);
+        for (0..64) |key| lru.invalidate(key);
+    }
+    try std.testing.expect(lru.nodes.items.len <= 64);
 }

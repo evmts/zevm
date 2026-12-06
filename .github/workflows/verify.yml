@@ -1,0 +1,168 @@
+name: Formal Verification
+
+# Proof and audit gates. Each job fails closed: a mutated source pin, a stale
+# generated proof, a `sorry`, or an undocumented allocation fails the run.
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: verify-${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  # Keep in sync with build.zig.zon, mise.toml, and ci.yml.
+  ZIG_VERSION: "0.15.2"
+
+jobs:
+  memory-audit:
+    name: MEMORY.md Allocation And FFI Audit
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Linter self-test
+        run: python3 scripts/check-memory-audit.py --self-test
+
+      - name: MEMORY.md tables match the generator
+        run: python3 scripts/memory-audit-rows.py --check
+
+      - name: Every allocation, free, thread spawn, and FFI symbol is audited
+        run: python3 scripts/check-memory-audit.py --stats
+
+  smt:
+    name: SMT-LIB2 Proofs And Source Pins
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Install Z3
+        run: sudo apt-get update && sudo apt-get install -y z3
+
+      - name: Suite fails closed on a mutated pin, source body, or proof file
+        run: python3 verify/smt/run_smt_suite.py --self-test
+
+      - name: Pins, committed proofs, and every query
+        run: python3 verify/smt/run_smt_suite.py --check --solver z3
+
+  lean:
+    name: Lean 4 Spec, Zean Proofs, And Axiom Audit
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Install elan
+        run: |
+          curl -sSf https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh \
+            | sh -s -- -y --default-toolchain none
+          "$HOME/.elan/bin/elan" toolchain install "$(cat spec/lean/lean-toolchain)"
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+
+      - name: Build the reference spec with warnings as errors
+        working-directory: spec/lean
+        run: lake build --wfail ZevmSpec zevm-spec
+
+      - name: Reject sorry and axiom declarations in the reference spec
+        working-directory: spec/lean
+        run: |
+          audit_dir="$(mktemp -d "$RUNNER_TEMP/zevm-lean.XXXXXXXX")"
+          cat > "$audit_dir/Audit.lean" <<'LEAN'
+          import Lean
+          import ZevmSpec
+
+          open Lean Elab Command
+
+          run_cmd do
+            let env ← getEnv
+            for (name, info) in env.constants do
+              let some idx := env.getModuleIdxFor? name | continue
+              unless (`ZevmSpec).isPrefixOf env.header.moduleNames[idx.toNat]! do continue
+              if let .axiomInfo _ := info then
+                throwError "reference spec declares axiom {name}"
+              if info.type.hasSorry || (info.value? (allowOpaque := true)).any Expr.hasSorry then
+                throwError "reference spec declaration {name} uses sorry"
+          LEAN
+          lake env lean "$audit_dir/Audit.lean"
+
+      - name: Kernel-check the Zean AIR proofs
+        working-directory: verify/lean
+        run: lake build ZevmZean
+
+      - name: Upload the reference oracle
+        uses: actions/upload-artifact@v4
+        with:
+          name: zevm-spec-oracle
+          path: spec/lean/.lake/build/bin/zevm-spec
+          retention-days: 1
+
+  llvm-ir-and-oracle:
+    name: LLVM IR Verification And Lean Differential Oracle
+    needs: lean
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Checkout pinned native dependencies
+        run: |
+          bash tools/install-jj.sh
+          export PATH="$HOME/.local/bin:$PATH"
+          bash tools/checkout-native.sh
+
+      - uses: mlugg/setup-zig@v2.2.1
+        with:
+          version: ${{ env.ZIG_VERSION }}
+
+      - name: Install native build dependencies, Z3, and pinned Bitwuzla 0.11.1
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update && sudo apt-get install -y cargo perl rustc unzip z3
+          BITWUZLA_VER="0.11.1"
+          BITWUZLA_URL="https://github.com/bitwuzla/bitwuzla/releases/download/${BITWUZLA_VER}/Bitwuzla-Linux-x86_64-static.zip"
+          BITWUZLA_SHA256="d826fd0ea337f30f988657b44ce3e4867fc81f093f54c8b92178093fad3b4cbb"
+          curl -fsSL "$BITWUZLA_URL" -o "$RUNNER_TEMP/bitwuzla.zip"
+          echo "${BITWUZLA_SHA256}  $RUNNER_TEMP/bitwuzla.zip" | sha256sum -c -
+          unzip -q "$RUNNER_TEMP/bitwuzla.zip" -d "$RUNNER_TEMP/bitwuzla"
+          chmod +x "$RUNNER_TEMP/bitwuzla/Bitwuzla-Linux-x86_64-static/bin/bitwuzla"
+          echo "$RUNNER_TEMP/bitwuzla/Bitwuzla-Linux-x86_64-static/bin" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/bitwuzla/Bitwuzla-Linux-x86_64-static/bin/bitwuzla" --version
+
+      - name: Fetch Zig package dependencies
+        run: zig build --fetch
+
+      - name: Verify ReleaseFast LLVM IR against the SMT models
+        run: zig build verify-ir
+
+      - name: Download the reference oracle
+        uses: actions/download-artifact@v4
+        with:
+          name: zevm-spec-oracle
+          path: spec/lean/.lake/build/bin
+
+      - name: Differential fuzzing against the Lean oracle
+        run: |
+          chmod +x spec/lean/.lake/build/bin/zevm-spec
+          zig build diff-fuzz-lean -Doptimize=ReleaseSafe -- \
+            --lean-bin spec/lean/.lake/build/bin/zevm-spec --cases 2000
+
+      - name: Dirty worktree preflight
+        run: git diff --exit-code -- .

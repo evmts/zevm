@@ -45,7 +45,9 @@ pub fn provePath(allocator: std.mem.Allocator, store: trie.Store, key_hash: [32]
                 return error.CorruptTrie;
             }
             // Only root and hashed nodes (>=32B) appear as standalone EIP-1186 proof items.
-            try nodes.append(allocator, try allocator.dupe(u8, buf.items));
+            const duped = try allocator.dupe(u8, buf.items);
+            errdefer allocator.free(duped);
+            try nodes.append(allocator, duped);
             break :blk buf.items;
         };
         inline_rlp = null;
@@ -58,6 +60,7 @@ pub fn provePath(allocator: std.mem.Allocator, store: trie.Store, key_hash: [32]
             .leaf => |leaf| {
                 const matched = std.mem.eql(u8, leaf.suffix.slice(), rest);
                 const val: ?[]u8 = if (matched) try allocator.dupe(u8, leaf.value) else null;
+                errdefer if (val) |v| allocator.free(v);
                 return .{ .nodes = try nodes.toOwnedSlice(allocator), .value = val };
             },
             .extension => |ext| {

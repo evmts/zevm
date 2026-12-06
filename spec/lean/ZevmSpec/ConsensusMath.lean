@@ -333,7 +333,7 @@ theorem calcExcessBlobGas_floor_zero (fork : Hardfork)
   split
   all_goals first
     | rfl
-    | rw [if_pos h]
+    | rw [ite_eq_left_of_eq_true _ _ (eq_true h)]
 
 /-- `calcExcessBlobGas` never exceeds `U64_MAX`. -/
 theorem calcExcessBlobGas_le_u64 (fork : Hardfork)
@@ -354,7 +354,7 @@ theorem expectedBaseFee_at_target (parentBaseFee parentGasUsed parentGasLimit : 
   have hTarget : ¬ (parentGasLimit / 2 = 0) := by omega
   have hNotOver : ¬ (parentBaseFee > U256_MAX) := Nat.not_lt.mpr hFee
   unfold expectedBaseFeePerGas ELASTICITY_MULTIPLIER
-  rw [if_neg hTarget, if_neg hNotOver, if_pos hUsed]
+  rw [ite_eq_right_of_eq_false _ _ (eq_false hTarget), ite_eq_right_of_eq_false _ _ (eq_false hNotOver), ite_eq_left_of_eq_true _ _ (eq_true hUsed)]
 
 /-- A defined base fee always fits in a u256. -/
 theorem expectedBaseFee_le_u256 (parentBaseFee parentGasUsed parentGasLimit next : Nat)
@@ -507,15 +507,15 @@ theorem expectedBaseFee_zero_target_none (bf used limit : Nat) (h : limit < 2) :
     expectedBaseFeePerGas bf used limit = none := by
   unfold expectedBaseFeePerGas ELASTICITY_MULTIPLIER
   have h0 : limit / 2 = 0 := by omega
-  rw [if_pos h0]
+  rw [ite_eq_left_of_eq_true _ _ (eq_true h0)]
 
 /-- EIP-1559 rejects parent base fees exceeding `U256_MAX`. -/
 theorem expectedBaseFee_over_u256_none (bf used limit : Nat) (h : bf > U256_MAX) :
     expectedBaseFeePerGas bf used limit = none := by
   unfold expectedBaseFeePerGas ELASTICITY_MULTIPLIER
   by_cases ht : limit / 2 = 0
-  · rw [if_pos ht]
-  · rw [if_neg ht, if_pos h]
+  · rw [ite_eq_left_of_eq_true _ _ (eq_true ht)]
+  · rw [ite_eq_right_of_eq_false _ _ (eq_false ht), ite_eq_left_of_eq_true _ _ (eq_true h)]
 
 /-- Above target gas usage, a defined next EIP-1559 base fee strictly increases. -/
 theorem expectedBaseFee_increases_above_target (bf used limit next : Nat)
@@ -524,13 +524,13 @@ theorem expectedBaseFee_increases_above_target (bf used limit next : Nat)
     next > bf := by
   unfold expectedBaseFeePerGas ELASTICITY_MULTIPLIER at hRes
   by_cases ht : limit / 2 = 0
-  · rw [if_pos ht] at hRes; cases hRes
-  · rw [if_neg ht] at hRes
+  · rw [ite_eq_left_of_eq_true _ _ (eq_true ht)] at hRes; cases hRes
+  · rw [ite_eq_right_of_eq_false _ _ (eq_false ht)] at hRes
     by_cases ho : bf > U256_MAX
-    · rw [if_pos ho] at hRes; cases hRes
-    · rw [if_neg ho] at hRes
+    · rw [ite_eq_left_of_eq_true _ _ (eq_true ho)] at hRes; cases hRes
+    · rw [ite_eq_right_of_eq_false _ _ (eq_false ho)] at hRes
       have hne : used ≠ limit / 2 := by omega
-      rw [if_neg hne, if_pos hUsed] at hRes
+      rw [ite_eq_right_of_eq_false _ _ (eq_false hne), ite_eq_left_of_eq_true _ _ (eq_true hUsed)] at hRes
       split at hRes
       · cases hRes
       · have hEq := Option.some.inj hRes
@@ -545,14 +545,14 @@ theorem expectedBaseFee_decreases_below_target (bf used limit next : Nat)
     next ≤ bf := by
   unfold expectedBaseFeePerGas ELASTICITY_MULTIPLIER at hRes
   by_cases ht : limit / 2 = 0
-  · rw [if_pos ht] at hRes; cases hRes
-  · rw [if_neg ht] at hRes
+  · rw [ite_eq_left_of_eq_true _ _ (eq_true ht)] at hRes; cases hRes
+  · rw [ite_eq_right_of_eq_false _ _ (eq_false ht)] at hRes
     by_cases ho : bf > U256_MAX
-    · rw [if_pos ho] at hRes; cases hRes
-    · rw [if_neg ho] at hRes
+    · rw [ite_eq_left_of_eq_true _ _ (eq_true ho)] at hRes; cases hRes
+    · rw [ite_eq_right_of_eq_false _ _ (eq_false ho)] at hRes
       have hne : used ≠ limit / 2 := by omega
       have hng : ¬ used > limit / 2 := by omega
-      rw [if_neg hne, if_neg hng] at hRes
+      rw [ite_eq_right_of_eq_false _ _ (eq_false hne), ite_eq_right_of_eq_false _ _ (eq_false hng)] at hRes
       have hEq := Option.some.inj hRes
       rw [← hEq]
       exact Nat.sub_le _ _
@@ -681,7 +681,7 @@ theorem fakeExponential_zero_num (factor denominator : Nat) (hd : denominator > 
     simp [fakeExpLoop]
   · have hacc : factor * denominator ≠ 0 := Nat.mul_ne_zero hf (Nat.ne_of_gt hd)
     unfold fakeExpLoop
-    rw [if_neg hacc]
+    rw [ite_eq_right_of_eq_false _ _ (eq_false hacc)]
     simp only [Option.any, Bool.false_eq_true, ↓reduceIte, Nat.zero_add, Nat.mul_zero, Nat.zero_div]
     unfold fakeExpLoop
     simp only [↓reduceIte]
@@ -715,7 +715,7 @@ theorem calcBlobBaseFee_zero_excess (fraction : Nat) (hf : fraction > 0) :
     calcBlobBaseFee 0 fraction = MIN_BASE_FEE_PER_BLOB_GAS := by
   unfold calcBlobBaseFee fakeExponentialU256 MIN_BASE_FEE_PER_BLOB_GAS
   have hf0 : fraction ≠ 0 := Nat.ne_of_gt hf
-  rw [if_neg hf0, if_neg hf0]
+  rw [ite_eq_right_of_eq_false _ _ (eq_false hf0), ite_eq_right_of_eq_false _ _ (eq_false hf0)]
   have hlt : fraction < (U256_MAX + 1) * fraction := by
     have : 1 < U256_MAX + 1 := by decide
     calc
@@ -738,7 +738,7 @@ theorem calcBlobBaseFee_pos (excess fraction : Nat) (hf : fraction > 0) :
     calcBlobBaseFee excess fraction ≥ 1 := by
   unfold calcBlobBaseFee fakeExponentialU256 MIN_BASE_FEE_PER_BLOB_GAS
   have hf0 : fraction ≠ 0 := Nat.ne_of_gt hf
-  rw [if_neg hf0, if_neg hf0]
+  rw [ite_eq_right_of_eq_false _ _ (eq_false hf0), ite_eq_right_of_eq_false _ _ (eq_false hf0)]
   have hge :
       fraction ≤
         fakeExpLoop excess fraction (some ((U256_MAX + 1) * fraction)) 1 0 (1 * fraction) := by
@@ -800,11 +800,11 @@ theorem expectedBaseFee_zero_at_or_below_target (used limit : Nat)
   have ht : ¬ (limit / 2 = 0) := by omega
   have h0u : ¬ (0 > U256_MAX) := by decide
   unfold expectedBaseFeePerGas ELASTICITY_MULTIPLIER
-  rw [if_neg ht, if_neg h0u]
+  rw [ite_eq_right_of_eq_false _ _ (eq_false ht), ite_eq_right_of_eq_false _ _ (eq_false h0u)]
   by_cases heq : used = limit / 2
-  · rw [if_pos heq]
+  · rw [ite_eq_left_of_eq_true _ _ (eq_true heq)]
   · have hng : ¬ (used > limit / 2) := by omega
-    rw [if_neg heq, if_neg hng]
+    rw [ite_eq_right_of_eq_false _ _ (eq_false heq), ite_eq_right_of_eq_false _ _ (eq_false hng)]
     simp
 
 /-- EIP-1559 12.5% per-block increase bound: for any block using at most `2 * target` gas
@@ -816,13 +816,13 @@ theorem expectedBaseFee_max_increase_bound (bf used limit next : Nat)
     next ≤ bf + Nat.max 1 (bf / BASE_FEE_MAX_CHANGE_DENOMINATOR) := by
   unfold expectedBaseFeePerGas ELASTICITY_MULTIPLIER at hRes
   by_cases ht : limit / 2 = 0
-  · rw [if_pos ht] at hRes; cases hRes
-  · rw [if_neg ht] at hRes
+  · rw [ite_eq_left_of_eq_true _ _ (eq_true ht)] at hRes; cases hRes
+  · rw [ite_eq_right_of_eq_false _ _ (eq_false ht)] at hRes
     by_cases ho : bf > U256_MAX
-    · rw [if_pos ho] at hRes; cases hRes
-    · rw [if_neg ho] at hRes
+    · rw [ite_eq_left_of_eq_true _ _ (eq_true ho)] at hRes; cases hRes
+    · rw [ite_eq_right_of_eq_false _ _ (eq_false ho)] at hRes
       have hne : used ≠ limit / 2 := by omega
-      rw [if_neg hne, if_pos hUsedGt] at hRes
+      rw [ite_eq_right_of_eq_false _ _ (eq_false hne), ite_eq_left_of_eq_true _ _ (eq_true hUsedGt)] at hRes
       split at hRes
       · cases hRes
       · have hEq := Option.some.inj hRes
@@ -851,14 +851,14 @@ theorem expectedBaseFee_max_decrease_bound (bf used limit next : Nat)
     bf - bf / BASE_FEE_MAX_CHANGE_DENOMINATOR ≤ next := by
   unfold expectedBaseFeePerGas ELASTICITY_MULTIPLIER at hRes
   by_cases ht : limit / 2 = 0
-  · rw [if_pos ht] at hRes; cases hRes
-  · rw [if_neg ht] at hRes
+  · rw [ite_eq_left_of_eq_true _ _ (eq_true ht)] at hRes; cases hRes
+  · rw [ite_eq_right_of_eq_false _ _ (eq_false ht)] at hRes
     by_cases ho : bf > U256_MAX
-    · rw [if_pos ho] at hRes; cases hRes
-    · rw [if_neg ho] at hRes
+    · rw [ite_eq_left_of_eq_true _ _ (eq_true ho)] at hRes; cases hRes
+    · rw [ite_eq_right_of_eq_false _ _ (eq_false ho)] at hRes
       have hne : used ≠ limit / 2 := by omega
       have hng : ¬ (used > limit / 2) := by omega
-      rw [if_neg hne, if_neg hng] at hRes
+      rw [ite_eq_right_of_eq_false _ _ (eq_false hne), ite_eq_right_of_eq_false _ _ (eq_false hng)] at hRes
       have hEq := Option.some.inj hRes
       rw [← hEq]
       have hdelta : limit / 2 - used ≤ limit / 2 := Nat.sub_le _ _

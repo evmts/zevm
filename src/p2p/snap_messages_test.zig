@@ -266,3 +266,18 @@ test "p2p snap decoders survive arbitrary bytes without leaking" {
         if (snap.decodeSlim(data)) |_| {} else |_| {}
     }
 }
+
+test "memaudit: p2p snap range decoders reject impossible entry counts before allocating" {
+    const junk = [_]u8{0x01} ** 64;
+    // [request_id=1, [64 one-byte items], []]
+    const accounts = [_]u8{ 0xf8, 0x44, 0x01, 0xf8, 0x40 } ++ junk ++ [_]u8{0xc0};
+    // Only the backing copy may allocate (index 0); the forged count must not.
+    var failing = t.FailingAllocator.init(t.allocator, .{ .fail_index = 1 });
+    try t.expectError(error.InvalidRlp, snap.AccountRange.decode(failing.allocator(), &accounts));
+
+    // [request_id=1, [[64 one-byte items]], []]
+    const storage = [_]u8{ 0xf8, 0x46, 0x01, 0xf8, 0x42, 0xf8, 0x40 } ++ junk ++ [_]u8{0xc0};
+    // Backing (0) and the one-group slots array (1) may allocate; the flat array must not.
+    failing = t.FailingAllocator.init(t.allocator, .{ .fail_index = 2 });
+    try t.expectError(error.InvalidRlp, snap.StorageRanges.decode(failing.allocator(), &storage));
+}

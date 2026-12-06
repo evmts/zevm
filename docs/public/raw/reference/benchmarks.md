@@ -99,9 +99,40 @@ Measured with `bench/harness.zig` (`x86_64/linux`, `-Doptimize=ReleaseFast`, 25 
 | `bench/fullnode` | `prewarmer_64_accts_64_slots` | **251.20 µs** | 256.34 µs | 3.98k jobs/s |
 | `bench/fullnode` | `commit_block_64_dirty_accts` | **1.31 ms** | 1.60 ms | 763.0 blocks/s |
 
+## Differential Parity Gate (`bench/parity`)
+
+`zig build bench-parity` compares every pair of independent ZEVM implementations on identical seeded inputs before it reports any timing. Tolerance is zero: every compared field must be byte-identical.
+
+| Pair | Compared on every run |
+| --- | --- |
+| Guillotine vs Guillotine Mini (production `Backend` selectors and explicit reusable instances) | Per receipt: status, gas used, cumulative gas, effective gas price, type, blob gas, contract address, every log (address, topics, data), logs bloom. Per block: receipts, transactions, withdrawals and state roots, logs bloom, requests hash, gas totals. |
+| `block_builder` full rebuild vs `AccountTrieCache` + `StorageTrieCache`, `IncrementalSecureTrie`, `PathTrie` over `MemPathStore`, `FullNode` over `MemKv`, `FullNode` over the native LSM | State root after every round, and per-account storage roots where the engine exposes them. Rounds include balance, nonce and code updates, slot writes and clears, account deletion, and resurrection with empty storage. |
+| `MemKv` vs `NativeFlatKv` | Every key of the key space, every column's full ordered scan, and seeded seek scans after each phase and after each LSM close and reopen. Phases mix batched puts, deletes, same-batch overwrites, empty values, and range deletes; a small memtable forces flushes and compactions. |
+
+The EVM workload is a seeded Prague chain followed by an Osaka chain. Its first block per chain holds one transaction of every kind: transfers (including zero-value to a new account), storage writes and clears, logs, reverts, out-of-gas, an invalid opcode, all precompiles, environment opcodes (`TSTORE`, `BLOBHASH`, `MCOPY`, `BLOBBASEFEE`), `CREATE`, `CREATE2` collisions, same-transaction `SELFDESTRUCT`, nested value calls, and calls into EIP-7702 delegated accounts. Envelopes cover legacy, EIP-2930, EIP-1559, EIP-4844, and EIP-7702 with applied and skipped authorizations.
+
+Run order:
+
+1. **Fail-closed self-check.** Every pair runs again with one side perturbed (one extra wei of genesis balance, one extra wei on an account, or one extra LSM key). Each pair must report at least one mismatch; otherwise the run is void and exits `1`.
+2. **Parity gate.** Any mismatch prints the pair, workload, index, field, first differing byte, and both values in hex, writes them to the reports, withholds all timing, and exits `1`. `bench/parity/gate.zig` holds an explicit known-divergence list, empty by default; a listed divergence still prints as `KNOWN DIVERGENCE` and still suppresses timing.
+3. **Interleaved timing.** Each round takes one sample of every implementation and rotates which implementation goes first. Cold samples build fresh state and fresh EVM instances in untimed setup; warm samples reuse one state and instance. All implementations use `std.heap.smp_allocator` and the same optimize mode. Reports give samples, min, median, p95, p99, IQR, mean, stddev, CV%, ops/s, and the ratio of medians against the first implementation of each group.
+4. **Post-timing re-verification.** The warm (reused) EVM state must reproduce the fresh-run results, and every warm state-root engine must end on the reference root.
+
+```bash
+zig build bench-parity -Doptimize=ReleaseFast -- --json-out parity.json --md-out parity.md
+zig build bench-parity -Doptimize=ReleaseFast -- --quick              # 2 blocks per chain, 5 samples
+zig build bench-parity -Doptimize=ReleaseFast -- --seed 7             # another deterministic workload
+zig build bench-parity -Doptimize=ReleaseFast -- --inject-mismatch    # perturbed run; must exit 1
+```
+
+The JSON report keeps the `zevm-bench.v1` `benchmarks` array (each entry adds `p25_ns`, `p75_ns`, and `iqr_ns`) and adds `environment`, `parity`, and `timing` members. Apart from timing values, both reports are deterministic for a given seed, build, and machine.
+
 ## Reproducing Locally
 
 ```bash
+# Differential parity gate, then interleaved timing
+zig build bench-parity -Doptimize=ReleaseFast
+
 # Subsystem microbenchmarks
 zig build bench-flat-db -Doptimize=ReleaseFast
 zig build bench-pathtrie -Doptimize=ReleaseFast

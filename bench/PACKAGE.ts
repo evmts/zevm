@@ -16,6 +16,7 @@ import { Package as hostAdapter } from "./host-adapter/PACKAGE.ts"
 import { Package as indexes } from "./indexes/PACKAGE.ts"
 import { Package as miningNode } from "./mining-node/PACKAGE.ts"
 import { Package as mptProof } from "./mpt-proof/PACKAGE.ts"
+import { Package as parity } from "./parity/PACKAGE.ts"
 import { Package as rpc } from "./rpc/PACKAGE.ts"
 import { Package as txEncoding } from "./tx-encoding/PACKAGE.ts"
 import { Package as txProcessor } from "./tx-processor/PACKAGE.ts"
@@ -45,6 +46,7 @@ const suites = [
   rpc,
   configCliLog,
   cFfi,
+  parity,
 ] as const
 const allSuites = suites.map((suite) => suite.bench)
 const zigSources = S.Filegroup({

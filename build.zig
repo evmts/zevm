@@ -518,6 +518,21 @@ pub fn build(b: *std.Build) void {
     verify_formal_step.dependOn(verify_lean_step);
     verify_formal_step.dependOn(verify_zean_step);
 
+    // MEMORY.md audit: every production allocation, free, thread spawn, and FFI
+    // symbol must carry an exact operation signature, proof links, and a
+    // safety argument. Any undocumented memory operation fails this step.
+    const run_memory_audit_self_test = b.addSystemCommand(&.{ "python3", "scripts/check-memory-audit.py", "--self-test" });
+    const run_memory_audit_rows = b.addSystemCommand(&.{ "python3", "scripts/memory-audit-rows.py", "--check" });
+    const run_memory_audit = b.addSystemCommand(&.{ "python3", "scripts/check-memory-audit.py", "--stats" });
+    run_memory_audit.step.dependOn(&run_memory_audit_self_test.step);
+    run_memory_audit.step.dependOn(&run_memory_audit_rows.step);
+    const check_memory_audit_step = b.step(
+        "check-memory-audit",
+        "Fail if any production allocation, free, thread spawn, or FFI symbol is missing from MEMORY.md",
+    );
+    check_memory_audit_step.dependOn(&run_memory_audit.step);
+    verify_formal_step.dependOn(check_memory_audit_step);
+
     const startup_smoke_step = b.step("startup-smoke", "Run executable startup failure smoke tests");
     const startup_smoke_files = b.addWriteFiles();
 
@@ -970,6 +985,7 @@ pub fn build(b: *std.Build) void {
         .{ .name = "microarch", .root = "bench/microarch/main.zig" },
         .{ .name = "c-ffi", .root = "bench/c-ffi/main.zig", .link_c_abi = true },
         .{ .name = "evm-guillotine-vs-mini", .root = "bench/evm-exec/guillotine_vs_mini.zig" },
+        .{ .name = "parity", .root = "bench/parity/main.zig" },
     };
 
     const bench_all_step = b.step("bench", "Run all performance benchmark suites");

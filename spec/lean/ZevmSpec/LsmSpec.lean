@@ -104,6 +104,7 @@ theorem bloom_monotone_insert (f : BloomSet) (p1 p2 : List Nat)
     (f.insertProbes p2).mayContain p1 = true := by
   unfold BloomSet.mayContain at h ⊢
   unfold BloomSet.insertProbes
+  change p1.all (fun i => f i) = true at h
   rw [List.all_eq_true] at h ⊢
   intro p hp
   have hf := h p hp
@@ -114,6 +115,7 @@ theorem bloom_union_preserves_contains (a b : BloomSet) (probes : List Nat)
     (a.union b).mayContain probes = true := by
   unfold BloomSet.mayContain at h ⊢
   unfold BloomSet.union
+  change probes.all (fun i => a i) = true at h
   rw [List.all_eq_true] at h ⊢
   intro p hp
   simp [h p hp]

@@ -127,7 +127,7 @@ pub const Table = struct {
     /// Size as seen by compaction. A table of mostly deletions counts several
     /// times, so it soon reaches the data it shadows.
     pub fn weight(self: *const Table) u64 {
-        return if (self.footer.deletions * 2 >= self.footer.entries) self.size *| 8 else self.size;
+        return weightOf(self.size, self.footer.entries, self.footer.deletions);
     }
 
     pub fn covers(self: *const Table, key: []const u8) bool {
@@ -155,9 +155,22 @@ pub const Table = struct {
     }
 };
 
+/// Compaction weight of a table of `size` bytes. The footer counts come from
+/// disk unchecked, so the deletion test saturates instead of trapping on a
+/// corrupt `deletions` value.
+pub fn weightOf(size: u64, entries: u64, deletions: u64) u64 {
+    return if (deletions *| 2 >= entries) size *| 8 else size;
+}
+
+/// Whether a block payload of `len` bytes at `offset`, plus its CRC, lies
+/// inside a file of `size` bytes. Never overflows.
+pub fn blockInFile(size: u64, offset: u64, len: u32) bool {
+    const total = @as(u64, len) + block.crc_len;
+    return total <= size and offset <= size - total;
+}
+
 fn readBlock(allocator: std.mem.Allocator, file: std.fs.File, size: u64, handle: block.Handle) !*block_cache.Block {
-    const total = @as(u64, handle.len) + block.crc_len;
-    if (total > size or handle.offset > size - total) return error.Corrupt;
+    if (!blockInFile(size, handle.offset, handle.len)) return error.Corrupt;
     const fresh = try block_cache.Block.create(allocator, handle.len);
     errdefer fresh.release();
     if (try file.preadAll(fresh.bytes, handle.offset) != fresh.bytes.len) return error.Corrupt;
@@ -303,6 +316,25 @@ pub const TableWriter = struct {
         try self.out.interface.flush();
     }
 };
+
+test "sstable blockInFile bounds payload and CRC without overflow" {
+    const max = std.math.maxInt(u64);
+    try std.testing.expect(blockInFile(100, 0, 96));
+    try std.testing.expect(!blockInFile(100, 1, 96));
+    try std.testing.expect(!blockInFile(3, 0, 0));
+    try std.testing.expect(blockInFile(max, max - 4 - std.math.maxInt(u32), std.math.maxInt(u32)));
+    try std.testing.expect(!blockInFile(max, max, 0));
+}
+
+test "sstable weightOf saturates corrupt footer deletion counts" {
+    const max = std.math.maxInt(u64);
+    // A corrupt footer used to trap on `deletions * 2`.
+    try std.testing.expectEqual(@as(u64, 8000), weightOf(1000, 10, max));
+    try std.testing.expectEqual(@as(u64, 8000), weightOf(1000, max, max / 2 + 1));
+    try std.testing.expectEqual(@as(u64, 1000), weightOf(1000, max, max / 2));
+    try std.testing.expectEqual(@as(u64, max), weightOf(max, 1, 1));
+    try std.testing.expectEqual(@as(u64, 1000), weightOf(1000, 3, 1));
+}
 
 test "sstable TableWriter and Table round-trip point gets and bloom rejection" {
     const allocator = std.testing.allocator;

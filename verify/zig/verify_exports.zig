@@ -441,3 +441,99 @@ export fn dao_extra_window_fast(chain_id: u64, block_number: u64) bool {
     const res = zevm.fullnode.dao_fork.validateDaoExtraData(chain_id, block_number, "wrong");
     return if (res) |_| false else |_| true;
 }
+
+// ============================================================================
+// 11. LSM Compaction Score, Table Weight, and Block Bounds (src/lsm/*.zig)
+// ============================================================================
+
+export fn lsm_level_score_ref(weight: u64, level_bytes: u64) u64 {
+    const scaled = @as(u128, weight) * 1024;
+    const clamped: u64 = if (scaled > std.math.maxInt(u64)) std.math.maxInt(u64) else @intCast(scaled);
+    const budget: u64 = if (level_bytes == 0) 1 else level_bytes;
+    return clamped / budget;
+}
+
+export fn lsm_level_score_fast(weight: u64, level_bytes: u64) u64 {
+    return zevm.lsm.compaction.levelScore(weight, level_bytes);
+}
+
+export fn lsm_table_weight_ref(size: u64, entries: u64, deletions: u64) u64 {
+    if (@as(u128, deletions) * 2 < entries) return size;
+    const scaled = @as(u128, size) * 8;
+    return if (scaled > std.math.maxInt(u64)) std.math.maxInt(u64) else @intCast(scaled);
+}
+
+export fn lsm_table_weight_fast(size: u64, entries: u64, deletions: u64) u64 {
+    return zevm.lsm.sstable.weightOf(size, entries, deletions);
+}
+
+export fn lsm_block_in_file_ref(size: u64, offset: u64, len: u32) bool {
+    return @as(u128, offset) + len + 4 <= size;
+}
+
+export fn lsm_block_in_file_fast(size: u64, offset: u64, len: u32) bool {
+    return zevm.lsm.sstable.blockInFile(size, offset, len);
+}
+
+// ============================================================================
+// 12. Engine Testing Child Gas Limit (src/rpc/dispatch_wiring.zig)
+// ============================================================================
+
+export fn engine_child_gas_limit_ref(parent_limit: u64, desired_limit: u64) u64 {
+    const p: u128 = parent_limit;
+    const d: u128 = desired_limit;
+    const step: u128 = if (p / 1024 == 0) 0 else p / 1024 - 1;
+    const up = @min(@min(p + step, std.math.maxInt(u64)), d);
+    const down = @max(p - step, d);
+    const child: u128 = if (p == d) p else if (d > p) up else down;
+    return @intCast(child);
+}
+
+export fn engine_child_gas_limit_fast(parent_limit: u64, desired_limit: u64) u64 {
+    return zevm.rpc.dispatch_wiring.childTestingBlockGasLimit(parent_limit, desired_limit);
+}
+
+// ============================================================================
+// 13. Intrinsic Gas and EIP-7623 Calldata Floor (src/tx_processor.zig)
+// ============================================================================
+
+/// Exact intrinsic gas in u128; maxInt(u64) when it does not fit (the error path).
+fn intrinsicSpec(data_len: u64, zero_raw: u64, is_create: bool, pre_istanbul: bool, shanghai: bool) u64 {
+    const zero = @min(zero_raw, data_len);
+    var gas: u128 = 21_000;
+    if (is_create) gas += 32_000;
+    if (is_create and shanghai) gas += 2 * ((@as(u128, data_len) + 31) / 32);
+    gas += @as(u128, zero) * 4;
+    gas += @as(u128, data_len - zero) * @as(u128, if (pre_istanbul) 68 else 16);
+    return if (gas > std.math.maxInt(u64)) std.math.maxInt(u64) else @intCast(gas);
+}
+
+export fn tx_intrinsic_gas_create_prague_ref(data_len: u64, zero_raw: u64) u64 {
+    return intrinsicSpec(data_len, zero_raw, true, false, true);
+}
+
+export fn tx_intrinsic_gas_create_prague_fast(data_len: u64, zero_raw: u64) u64 {
+    const zero = @min(zero_raw, data_len);
+    return @call(.always_inline, zevm.tx_processor.intrinsicGasFromZeroBytes, .{ data_len, zero, true, .PRAGUE }) catch std.math.maxInt(u64);
+}
+
+export fn tx_intrinsic_gas_call_byzantium_ref(data_len: u64, zero_raw: u64) u64 {
+    return intrinsicSpec(data_len, zero_raw, false, true, false);
+}
+
+export fn tx_intrinsic_gas_call_byzantium_fast(data_len: u64, zero_raw: u64) u64 {
+    const zero = @min(zero_raw, data_len);
+    return @call(.always_inline, zevm.tx_processor.intrinsicGasFromZeroBytes, .{ data_len, zero, false, .BYZANTIUM }) catch std.math.maxInt(u64);
+}
+
+export fn tx_calldata_floor_prague_ref(data_len: u64, zero_raw: u64) u64 {
+    const zero = @min(zero_raw, data_len);
+    const tokens = @as(u128, zero) + 4 * @as(u128, data_len - zero);
+    const floor = 21_000 + 10 * tokens;
+    return if (floor > std.math.maxInt(u64)) std.math.maxInt(u64) else @intCast(floor);
+}
+
+export fn tx_calldata_floor_prague_fast(data_len: u64, zero_raw: u64) u64 {
+    const zero = @min(zero_raw, data_len);
+    return zevm.tx_processor.transactionGasFloorFromZeroBytes(data_len, zero, .PRAGUE) catch std.math.maxInt(u64);
+}

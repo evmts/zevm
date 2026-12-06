@@ -109,8 +109,10 @@ pub fn handleJsonRpcBytes(
         return try encodeErrorEnvelope(allocator, null, jsonrpc.envelope.ErrorCode.INVALID_REQUEST, "Invalid Request");
     }
 
-    const parsed = std.json.parseFromSlice(std.json.Value, scratch, body, .{}) catch {
-        return try encodeErrorEnvelope(allocator, null, jsonrpc.envelope.ErrorCode.PARSE_ERROR, "Parse error");
+    const parsed = std.json.parseFromSlice(std.json.Value, scratch, body, .{}) catch |err| switch (err) {
+        // Running out of memory is not the client's fault; do not call valid JSON a parse error.
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return try encodeErrorEnvelope(allocator, null, jsonrpc.envelope.ErrorCode.PARSE_ERROR, "Parse error"),
     };
 
     switch (parsed.value) {
@@ -260,22 +262,22 @@ fn encodeErrorEnvelope(
 fn stringifyResponse(allocator: std.mem.Allocator, response: jsonrpc.envelope.ResponseEnvelope) ![]u8 {
     var out = std.Io.Writer.Allocating.init(allocator);
     errdefer out.deinit();
-    try std.json.Stringify.value(response, .{}, &out.writer);
+    std.json.Stringify.value(response, .{}, &out.writer) catch return error.OutOfMemory;
     return out.toOwnedSlice();
 }
 
 fn stringifyBatch(allocator: std.mem.Allocator, responses: []const DispatchedItem) ![]u8 {
     var out = std.Io.Writer.Allocating.init(allocator);
     errdefer out.deinit();
-    try out.writer.writeByte('[');
+    out.writer.writeByte('[') catch return error.OutOfMemory;
     for (responses, 0..) |resp, i| {
-        if (i > 0) try out.writer.writeByte(',');
+        if (i > 0) out.writer.writeByte(',') catch return error.OutOfMemory;
         switch (resp) {
-            .envelope => |env| try std.json.Stringify.value(env, .{}, &out.writer),
-            .raw => |raw| try dispatcher.writeRawResultEnvelope(&out.writer, raw.id, raw.raw_json),
+            .envelope => |env| std.json.Stringify.value(env, .{}, &out.writer) catch return error.OutOfMemory,
+            .raw => |raw| dispatcher.writeRawResultEnvelope(&out.writer, raw.id, raw.raw_json) catch return error.OutOfMemory,
         }
     }
-    try out.writer.writeByte(']');
+    out.writer.writeByte(']') catch return error.OutOfMemory;
     return out.toOwnedSlice();
 }
 

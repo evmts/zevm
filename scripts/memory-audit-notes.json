@@ -1,0 +1,134 @@
+{
+  "sections": [
+    {
+      "title": "1. Storage engine: native LSM, flat layers, PathTrie",
+      "prefixes": [
+        "src/lsm/",
+        "src/flat/",
+        "src/pathtrie/",
+        "src/incremental_trie.zig",
+        "src/account_trie_cache.zig"
+      ],
+      "summary": "The flat_lsm stack. `NativeFlatKv` owns the memtable, WAL, manifest, block cache, and the reference-counted `Version` set; flat layers and PathTrie nodes are stored through it."
+    },
+    {
+      "title": "2. Databases, chain store, history and indexes",
+      "prefixes": [
+        "src/database/",
+        "src/chainstore/",
+        "src/era/",
+        "src/log_index.zig",
+        "src/receipt_index.zig",
+        "src/state_diff.zig"
+      ],
+      "summary": "Account and contract stores, the disk chain store, era1 import framing, and the log and receipt indexes. Each store keeps the allocator it was opened with and frees through it in `deinit`."
+    },
+    {
+      "title": "3. Execution: full node, chain import, block building, transaction pool",
+      "prefixes": [
+        "src/fullnode/",
+        "src/prewarm/",
+        "src/snapsync/",
+        "src/chain_import.zig",
+        "src/block_builder.zig",
+        "src/tx_processor.zig",
+        "src/txpool.zig",
+        "src/mining.zig",
+        "src/mining_coordinator.zig",
+        "src/genesis.zig",
+        "src/genesis_alloc.zig",
+        "src/host_adapter.zig",
+        "src/evm_backend.zig",
+        "src/guillotine_backend.zig",
+        "src/guillotine_precompiles_shim.zig",
+        "src/guillotine_voltaire_shim.zig",
+        "src/system_contracts.zig",
+        "src/transaction_encoding.zig",
+        "src/eof.zig",
+        "src/blob_kzg.zig",
+        "src/blob_fee.zig",
+        "src/native_precompiles.zig",
+        "src/precompile_compat.zig",
+        "src/difficulty.zig",
+        "src/hardfork_schedule.zig",
+        "src/network_presets",
+        "src/execution_fixture_rpc.zig",
+        "src/console_log.zig",
+        "src/post_quantum.zig",
+        "src/lean_sphincs.zig",
+        "src/secp256k1_c.zig"
+      ],
+      "summary": "Block and transaction execution. Per-block and per-transaction work uses caller-supplied allocators or arenas that the block commit path releases."
+    },
+    {
+      "title": "4. Peer-to-peer: discovery, RLPx, eth/68, eth/69, snap",
+      "prefixes": [
+        "src/p2p/"
+      ],
+      "summary": "Everything that parses untrusted network bytes. Message decoders bound lengths before allocating; peer and service threads are joined on shutdown."
+    },
+    {
+      "title": "5. Node runtime and JSON-RPC",
+      "prefixes": [
+        "src/node/",
+        "src/rpc/",
+        "src/mcp.zig",
+        "src/mcp_catalog.zig",
+        "src/exex.zig",
+        "src/rebase_fork.zig",
+        "src/node.zig"
+      ],
+      "summary": "`NodeRuntime` and `RpcServer` are the long-lived owners. Request handling allocates in a per-request arena that the dispatcher frees after the response is written."
+    },
+    {
+      "title": "6. Light client: consensus sync, proofs, light queries",
+      "prefixes": [
+        "src/light_",
+        "src/consensus_",
+        "src/beacon_api.zig",
+        "src/checkpoint.zig",
+        "src/mpt_proof.zig"
+      ],
+      "summary": "Beacon API decoding, sync-committee verification, and Merkle-Patricia proof checking. Fetched JSON and proof nodes live in arenas scoped to one request."
+    },
+    {
+      "title": "7. FFI surfaces: C ABI, embedded node, browser reactor",
+      "prefixes": [
+        "src/c_bindings.zig",
+        "src/embedded_node",
+        "src/browser"
+      ],
+      "summary": "The Zig side of the exported ABIs. Section 5 lists every exported symbol; this section lists the allocations behind them."
+    },
+    {
+      "title": "8. Platform services",
+      "prefixes": [
+        "src/platform/"
+      ],
+      "summary": "Clock, entropy, HTTP, key-value, scheduler, and observability adapters. Native adapters own their threads and buffers; core modules reach them only through `PlatformServices`."
+    },
+    {
+      "title": "9. CLI, configuration, telemetry",
+      "prefixes": [
+        "src/"
+      ],
+      "summary": "Process entry point, configuration parsing, logging, metrics, and release metadata. Allocations here live for the process or for one parse."
+    }
+  ],
+  "files": {},
+  "ffi_proofs": {
+    "default": "[FUZZ] `tools/c_abi_fuzz_test.zig`; [TEST] `src/c_bindings.zig`; [ARG]"
+  },
+  "evidence": {
+    "src/browser_light_entry.zig": {
+      "test": [
+        "npm/zevm/scripts/browser-light-smoke.mjs"
+      ]
+    },
+    "src/guillotine_precompiles_shim.zig": {
+      "test": [
+        "src/guillotine_backend_test.zig"
+      ]
+    }
+  }
+}

@@ -94,6 +94,23 @@ function matchesSimpleGlob(filePath, pattern) {
   return filePath === normalized;
 }
 
+/** main.zig and the bench-local `.zig` files it reaches through relative imports. */
+function collectSuiteSources(suiteDir) {
+  const visited = new Set();
+  const queue = [path.join(suiteDir, "main.zig")];
+  while (queue.length > 0) {
+    const file = queue.shift();
+    if (visited.has(file) || !fs.existsSync(file)) continue;
+    visited.add(file);
+    const text = fs.readFileSync(file, "utf8");
+    for (const m of text.matchAll(/@import\("([^"]+\.zig)"\)/g)) {
+      const target = path.resolve(path.dirname(file), m[1]);
+      if (target.startsWith(suiteDir + path.sep)) queue.push(target);
+    }
+  }
+  return [...visited];
+}
+
 const rootExports = parseRootExports();
 const benchDir = path.join(root, "bench");
 const suites = fs
@@ -113,7 +130,10 @@ for (const suite of suites) {
     continue;
   }
 
-  const mainSrc = fs.readFileSync(mainPath, "utf8");
+  // main.zig plus every bench-local file it imports (e.g. bench/parity/gate.zig).
+  const mainSrc = collectSuiteSources(path.join(benchDir, suite))
+    .map((file) => fs.readFileSync(file, "utf8"))
+    .join("\n");
   const seeds = new Set();
   for (const m of mainSrc.matchAll(/\bzevm\.(\w+)\b/g)) {
     const exported = rootExports.get(m[1]);

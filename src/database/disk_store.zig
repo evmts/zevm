@@ -321,8 +321,11 @@ pub const DiskStore = struct {
             };
         }
         if (!try self.db.get(&keys.numbered(keys.block_prefix, number), &self.scratch)) return error.CorruptDataDir;
-        const block = try block_record.decode(allocator, self.scratch.items);
-        std.debug.assert(block.number == number);
+        var block = try block_record.decode(allocator, self.scratch.items);
+        if (block.number != number) {
+            block.deinit(allocator);
+            return error.CorruptDataDir;
+        }
         return block;
     }
 

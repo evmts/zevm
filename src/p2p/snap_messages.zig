@@ -131,7 +131,7 @@ pub const AccountRange = struct {
         var iter = try rlp.openMessage(backing);
         const request_id = try rlp.decodeUint(u64, backing, try iter.need());
         var entry_iter = try rlp.ListIter.init(backing, try iter.need());
-        const accounts = try allocator.alloc(AccountEntry, try entry_iter.count());
+        const accounts = try allocator.alloc(AccountEntry, try entry_iter.countMin(rlp.hash_pair_item_len));
         errdefer allocator.free(accounts);
         for (accounts) |*entry| {
             var pair = try rlp.ListIter.init(backing, try entry_iter.need());
@@ -269,6 +269,8 @@ pub const StorageRanges = struct {
         errdefer allocator.free(slots);
         var total: usize = 0;
         while (try account_iter.next()) |list| total += try (try rlp.ListIter.init(backing, list)).count();
+        // Every slot pair encodes in at least `hash_pair_item_len` bytes of `outer`.
+        if (total > outer.payload_len / rlp.hash_pair_item_len) return error.InvalidRlp;
 
         const flat = try allocator.alloc(SlotEntry, total);
         errdefer allocator.free(flat);

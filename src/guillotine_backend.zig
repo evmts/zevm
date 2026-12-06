@@ -259,6 +259,12 @@ pub const HostDatabase = struct {
         return hash;
     }
 
+    fn parseDelegationTarget(code: []const u8) ?primitives.Address {
+        if (code.len != 23) return null;
+        if (code[0] != 0xef or code[1] != 0x01 or code[2] != 0x00) return null;
+        return .{ .bytes = code[3..23].* };
+    }
+
     fn loadAccountFromHost(self: *HostDatabase, address: [20]u8) Error!?guillotine.Account {
         if (self.accounts.get(address)) |cached| return cached;
 
@@ -271,9 +277,17 @@ pub const HostDatabase = struct {
             const nonce = host.getNonce(addr);
             const code = host.getCode(addr);
             var code_hash = ZERO_CODE_HASH;
+            var delegated_address: ?primitives.Address = null;
             if (code.len > 0) {
-                code_hash = hostCodeHash(host, addr, code);
-                self.code_by_hash.put(self.allocator, code_hash, code) catch return self.noteOom();
+                if (self.hardfork.isAtLeast(.PRAGUE)) {
+                    if (parseDelegationTarget(code)) |target| {
+                        delegated_address = target;
+                    }
+                }
+                if (delegated_address == null) {
+                    code_hash = hostCodeHash(host, addr, code);
+                    self.code_by_hash.put(self.allocator, code_hash, code) catch return self.noteOom();
+                }
             } else if (try self.overrideCodeFor(address)) |hash| {
                 code_hash = hash;
             }
@@ -282,7 +296,7 @@ pub const HostDatabase = struct {
                 .nonce = nonce,
                 .code_hash = code_hash,
                 .storage_root = ZERO_CODE_HASH,
-                .delegated_address = null,
+                .delegated_address = delegated_address,
             };
         } else if (try self.overrideCodeFor(address)) |hash| {
             loaded = guillotine.Account{
@@ -475,7 +489,9 @@ pub const HostDatabase = struct {
     pub fn get_code_by_address(self: *HostDatabase, address: [20]u8) Error![]const u8 {
         const account = (try self.get_account(address)) orelse return Error.AccountNotFound;
         if (account.get_effective_code_address()) |delegated_addr| {
-            return self.get_code_by_address(delegated_addr.bytes);
+            const target = (try self.get_account(delegated_addr.bytes)) orelse return Error.AccountNotFound;
+            if (isEmptyCodeHash(target.code_hash)) return &.{};
+            return self.get_code(target.code_hash);
         }
         if (isEmptyCodeHash(account.code_hash)) return &.{};
         return self.get_code(account.code_hash);
@@ -984,10 +1000,15 @@ fn preWarmAccessList(
     std.debug.assert(evm.access_list.addresses.count() == warm_prefix.*);
     std.debug.assert(evm.access_list.storage_slots.count() == 0);
 
-    // Warm origin, target, and (on Shanghai+) coinbase.
+    // Warm origin, target (plus its EIP-7702 delegate if any), and (on Shanghai+) coinbase.
     _ = evm.access_list.access_address(request.caller) catch return error.OutOfMemory;
     if (request.to) |to| {
         _ = evm.access_list.access_address(to) catch return error.OutOfMemory;
+        if (comptime fork.isAtLeast(.PRAGUE)) {
+            if (HostDatabase.parseDelegationTarget(request.host.getCode(to))) |delegate| {
+                _ = evm.access_list.access_address(delegate) catch return error.OutOfMemory;
+            }
+        }
     }
     if (comptime fork.isAtLeast(.SHANGHAI)) {
         _ = evm.access_list.access_address(request.block_context.block_coinbase) catch return error.OutOfMemory;

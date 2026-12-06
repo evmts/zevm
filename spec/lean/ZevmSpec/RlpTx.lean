@@ -496,7 +496,7 @@ theorem hpFlagBit :
 theorem encodePath_first (nibbles : Array UInt8) (isLeaf : Bool) :
     byteAt (encodePath nibbles isLeaf) 0 = hpFirstByte nibbles isLeaf := by
   unfold byteAt encodePath
-  rw [dif_pos (by show 0 < (List.toArray _).size; simp)]
+  rw [dite_eq_left_of_eq_true (eq_true (by show 0 < (List.toArray _).size; simp))]
   rfl
 
 /-- The first byte of a hex-prefix path has bit `0x20` set iff the node is a leaf. -/

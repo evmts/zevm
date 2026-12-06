@@ -70,40 +70,62 @@ class SourceRef:
     fn: str
 
 
-_source_cache: Dict[str, str] = {}
+_source_cache: Dict[Tuple[Path, str], str] = {}
 
 
-def read_source(rel: str) -> str:
-    if rel not in _source_cache:
-        _source_cache[rel] = (REPO / rel).read_text()
-    return _source_cache[rel]
+def read_source(rel: str, root: Path = REPO) -> str:
+    key = (root, rel)
+    if key not in _source_cache:
+        _source_cache[key] = (root / rel).read_text()
+    return _source_cache[key]
 
 
-def extract_fn(ref: SourceRef) -> Tuple[int, str]:
-    """Return (1-based line, full text) of `fn <name>(` in `ref.path` by brace matching."""
-    text = read_source(ref.path)
+def _match_close(text: str, i: int, open_c: str, close_c: str) -> int:
+    """Index of the bracket closing the one at `i` (text[i] == open_c)."""
+    depth = 0
+    while i < len(text):
+        if text[i] == open_c:
+            depth += 1
+        elif text[i] == close_c:
+            depth -= 1
+            if depth == 0:
+                return i
+        i += 1
+    raise LookupError("unbalanced brackets")
+
+
+# A `{` in a Zig return type follows one of these keywords (or `union(enum)`); the
+# function body brace follows anything else. Without this, `fn f() error{X}!u64 {`
+# would hash only the signature and body edits would slip past the pin check.
+_TYPE_BRACE_KEYWORDS = ("error", "struct", "union", "enum", "opaque")
+
+
+def extract_fn(ref: SourceRef, root: Path = REPO) -> Tuple[int, str]:
+    """Return (1-based line, full text) of `fn <name>(` in `ref.path`, signature through body."""
+    text = read_source(ref.path, root)
     m = re.search(r"^[ \t]*(?:pub )?(?:inline )?fn " + re.escape(ref.fn) + r"\(", text, re.M)
     if not m:
         raise LookupError(f"{ref.path}: function `{ref.fn}` not found (model is stale)")
     start = m.start()
-    brace = text.index("{", m.end())
-    depth = 0
-    i = brace
-    while i < len(text):
-        c = text[i]
-        if c == "{":
-            depth += 1
-        elif c == "}":
-            depth -= 1
-            if depth == 0:
-                break
-        i += 1
+    i = _match_close(text, m.end() - 1, "(", ")") + 1
+    while True:
+        i = text.index("{", i)
+        before = text[start:i].rstrip()
+        if before.endswith(")") and re.search(r"union\s*\(\s*enum\s*\)$", before):
+            i = _match_close(text, i, "{", "}") + 1
+            continue
+        word = re.search(r"([A-Za-z_][A-Za-z0-9_]*)$", before)
+        if word and word.group(1) in _TYPE_BRACE_KEYWORDS:
+            i = _match_close(text, i, "{", "}") + 1
+            continue
+        break
+    end = _match_close(text, i, "{", "}")
     line = text.count("\n", 0, start) + 1
-    return line, text[start : i + 1]
+    return line, text[start : end + 1]
 
 
-def fn_hash(ref: SourceRef) -> str:
-    _, body = extract_fn(ref)
+def fn_hash(ref: SourceRef, root: Path = REPO) -> str:
+    _, body = extract_fn(ref, root)
     normalized = "\n".join(l.rstrip() for l in body.strip().splitlines())
     return hashlib.sha256(normalized.encode()).hexdigest()[:16]
 
@@ -923,6 +945,8 @@ theorem(Theorem(
          (not (= mask #x00))
          (= (bvand mask (bvsub mask #x01)) #x00)))))""",
     sources=src(LSM_BLOOM, "init", "next"),
+    # Z3 needs ~30-60 s on the variable-divisor 64-bit urem; Bitwuzla is fast.
+    timeout=180,
 ))
 
 theorem(Theorem(
@@ -1506,28 +1530,1095 @@ theorem(Theorem(
 
 
 # ===========================================================================
+# 10. Engine API: Payload IDs, Quantity Codecs, Gas Limit & Range Arithmetic
+# ===========================================================================
+
+DISPATCH = "src/rpc/dispatch_wiring.zig"
+RPC_PARSE = "src/rpc/parse.zig"
+RUNTIME = "src/node/runtime.zig"
+ENGINE_PENDING = "src/node/engine_pending.zig"
+LSM_BLOCK = "src/lsm/block.zig"
+LSM_SSTABLE = "src/lsm/sstable.zig"
+LSM_VERSION = "src/lsm/version.zig"
+LSM_MANIFEST = "src/lsm/manifest.zig"
+DB_WAL = "src/database/wal.zig"
+TXPOOL = "src/txpool.zig"
+CHAINSTORE = "src/chainstore/disk_chain_store.zig"
+CHAIN_IMPORT = "src/chain_import.zig"
+
+MAX64 = (1 << 64) - 1
+MAX256 = (1 << 256) - 1
+
+
+def sat_mul_u64(name: str) -> str:
+    """Zig `a *| b` on u64: min(a * b, 2^64 - 1), computed in 128 bits."""
+    return f"""(define-fun {name} ((a U64) (b U64)) U64
+  (let ((p (bvmul {zext("a", 64, 128)} {zext("b", 64, 128)})))
+    (ite (bvugt p {w128(MAX64)}) {w64(MAX64)} ((_ extract 63 0) p))))"""
+
+
+def sat_add_u64(name: str) -> str:
+    """Zig `a +| b` on u64."""
+    return f"""(define-fun {name} ((a U64) (b U64)) U64
+  (let ((s (bvadd {zext("a", 64, 65)} {zext("b", 64, 65)})))
+    (ite (= ((_ extract 64 64) s) #b1) {w64(MAX64)} ((_ extract 63 0) s))))"""
+
+
+def sat_sub_u64(name: str) -> str:
+    """Zig `a -| b` on u64."""
+    return f"(define-fun {name} ((a U64) (b U64)) U64 (ite (bvuge a b) (bvsub a b) {w64(0)}))"
+
+
+def lex_lt(name: str, nbytes: int) -> str:
+    """std.mem.order(u8, a, b) == .lt for two equal-length byte strings packed big-endian
+    (byte 0 is the most significant), as a first-difference chain over individual bytes."""
+    width = nbytes * 8
+    expr = "false"
+    for i in reversed(range(nbytes)):
+        hi = width - 1 - 8 * i
+        lo = hi - 7
+        a = f"((_ extract {hi} {lo}) x)"
+        b = f"((_ extract {hi} {lo}) y)"
+        expr = f"(ite (= {a} {b}) {expr} (bvult {a} {b}))"
+    return f"(define-fun {name} ((x (_ BitVec {width})) (y (_ BitVec {width}))) Bool\n  {expr})"
+
+
+GASLIMIT_DEFS = f"""(declare-const c U64)
+(declare-const pl U64)
+; block_builder.zig validateGasLimit, after the London-fork-block elasticity step:
+;   max_delta = parent_gas_limit / 1024
+;   delta = |gas_limit - parent_gas_limit| (branch-selected u64 subtraction)
+;   reject when delta >= max_delta or gas_limit < 5000
+(define-fun maxDelta ((p U64)) U64 (bvudiv p {w64(1024)}))
+(define-fun absDelta ((g U64) (p U64)) U64 (ite (bvugt g p) (bvsub g p) (bvsub p g)))
+(define-fun gasLimitOk ((g U64) (p U64)) Bool
+  (and (not (bvuge (absDelta g p) (maxDelta p))) (not (bvult g {w64(5000)}))))
+; 128-bit unbounded spec of the Yellow Paper rule
+(define-fun gasLimitSpec ((g U64) (p U64)) Bool
+  (let ((G {zext("g", 64, 128)}) (P {zext("p", 64, 128)}))
+    (and (bvult (ite (bvugt G P) (bvsub G P) (bvsub P G)) (bvudiv P {w128(1024)}))
+         (bvuge G {w128(5000)}))))"""
+
+theorem(Theorem(
+    name="engine_gas_limit_delta_rule_exact_u128",
+    claim="""For ALL u64 gas_limit and (post-elasticity) parent_gas_limit:
+  validateGasLimit accepts iff |gas_limit - parent| < floor(parent / 1024) AND gas_limit >= 5000,
+  evaluated in unbounded (128-bit) arithmetic; the branch-selected u64 subtraction never wraps
+  and equals the exact absolute difference.""",
+    logic="QF_BV",
+    decls=GASLIMIT_DEFS,
+    hyps=[],
+    goal=f"""(let ((G {zext("c", 64, 128)}) (P {zext("pl", 64, 128)}))
+  (and (= (gasLimitOk c pl) (gasLimitSpec c pl))
+       (= {zext("(absDelta c pl)", 64, 128)} (ite (bvugt G P) (bvsub G P) (bvsub P G)))))""",
+    sources=src(BLOCK_BUILDER, "validateGasLimit"),
+))
+
+theorem(Theorem(
+    name="engine_gas_limit_london_fork_block_elasticity_saturates",
+    claim="""For ALL u64 parent.gas_limit and child gas_limit:
+  on the London fork block the parent limit becomes parent *| 2 = min(2 * parent, 2^64 - 1);
+  for every parent <= 2^63 - 1 this is exact doubling, so the child is accepted iff
+  |child - 2 * parent| < floor(2 * parent / 1024) and child >= 5000 in unbounded arithmetic.""",
+    logic="QF_BV",
+    decls=GASLIMIT_DEFS + "\n" + sat_mul_u64("satMul") + """
+(declare-const parent U64)
+(declare-const fork_block Bool)
+(define-fun effParent () U64 (ite fork_block (satMul parent #x0000000000000002) parent))""",
+    hyps=[],
+    goal=f"""(let ((P {zext("parent", 64, 128)}) (G {zext("c", 64, 128)}))
+  (let ((P2 (bvmul P {w128(2)})))
+  (and (= {zext("effParent", 64, 128)}
+          (ite fork_block (ite (bvugt P2 {w128(MAX64)}) {w128(MAX64)} P2) P))
+       (=> (and fork_block (bvule parent {w64((1 << 63) - 1)}))
+           (= (gasLimitOk c effParent)
+              (and (bvult (ite (bvugt G P2) (bvsub G P2) (bvsub P2 G)) (bvudiv P2 {w128(1024)}))
+                   (bvuge G {w128(5000)})))))))""",
+    sources=src(BLOCK_BUILDER, "validateGasLimit"),
+))
+
+theorem(Theorem(
+    name="engine_gas_limit_parent_below_1024_has_no_valid_child",
+    claim="""For ALL u64 parent_gas_limit < 1024 and ANY u64 child gas_limit:
+  max_delta = parent / 1024 = 0, so validateGasLimit rejects every child (even an unchanged limit).""",
+    logic="QF_BV",
+    decls=GASLIMIT_DEFS,
+    hyps=[("parent_gas_limit < 1024", f"(bvult pl {w64(1024)})")],
+    goal="(not (gasLimitOk c pl))",
+    sources=src(BLOCK_BUILDER, "validateGasLimit"),
+))
+
+CHILD_LIMIT_DEFS = GASLIMIT_DEFS + "\n" + sat_add_u64("satAdd") + "\n" + sat_sub_u64("satSub") + f"""
+(declare-const d U64)
+; dispatch_wiring.zig childTestingBlockGasLimit(parent_limit, desired_limit)
+(define-fun stepDelta ((p U64)) U64 (satSub (bvudiv p {w64(1024)}) {w64(1)}))
+(define-fun childLimit ((p U64) (want U64)) U64
+  (ite (= p want) p
+    (ite (bvugt want p)
+      (let ((up (satAdd p (stepDelta p)))) (ite (bvult up want) up want))
+      (let ((dn (bvsub p (stepDelta p)))) (ite (bvugt dn want) dn want)))))"""
+
+CHILD_LIMIT_INT_DEFS = f"""(declare-const pl Int) (declare-const d Int)
+(define-fun maxDelta ((p Int)) Int (div p 1024))
+(define-fun stepDelta ((p Int)) Int (let ((m (maxDelta p))) (ite (>= m 1) (- m 1) 0)))
+(define-fun satAdd64 ((a Int) (b Int)) Int (ite (> (+ a b) {MAX64}) {MAX64} (+ a b)))
+(define-fun absDelta ((a Int) (b Int)) Int (ite (>= a b) (- a b) (- b a)))
+(define-fun gasLimitOk ((c Int) (p Int)) Bool (and (>= c 5000) (< (absDelta c p) (maxDelta p))))
+(define-fun childLimit ((p Int) (want Int)) Int
+  (ite (= p want) p
+    (ite (> want p)
+      (let ((up (satAdd64 p (stepDelta p)))) (ite (< up want) up want))
+      (let ((dn (- p (stepDelta p)))) (ite (> dn want) dn want)))))"""
+
+theorem(Theorem(
+    name="engine_testing_child_gas_limit_always_header_valid",
+    claim="""For ALL u64 parent_limit >= 1024 and desired_limit:
+  (1) parent - delta never underflows (delta = parent/1024 -| 1 <= parent),
+  (2) the child limit always satisfies the validateGasLimit delta rule |child - parent| < parent / 1024,
+  (3) if parent >= 5000 and desired >= 5000 the child passes validateGasLimit outright.""",
+    logic="QF_LIA",
+    decls=CHILD_LIMIT_INT_DEFS,
+    hyps=[
+        ("u64 bounds and parent_limit >= 1024", f"(and (>= pl 1024) (<= pl {MAX64}) (>= d 0) (<= d {MAX64}))"),
+    ],
+    goal="""(let ((ch (childLimit pl d)))
+  (and (<= (stepDelta pl) pl)
+       (< (absDelta ch pl) (maxDelta pl))
+       (=> (and (>= pl 5000) (>= d 5000)) (gasLimitOk ch pl))))""",
+    sources=src(DISPATCH, "childTestingBlockGasLimit") + src(BLOCK_BUILDER, "validateGasLimit"),
+    solver="z3",
+))
+
+theorem(Theorem(
+    name="engine_testing_child_gas_limit_converges_to_desired",
+    claim="""For ALL u64 parent_limit and desired_limit:
+  (1) the child limit lies between parent and desired (inclusive), never overshooting,
+  (2) if |desired - parent| < parent / 1024 the child equals desired exactly,
+  (3) if parent >= 2048 and desired != parent the child strictly moves toward desired.""",
+    logic="QF_LIA",
+    decls=CHILD_LIMIT_INT_DEFS,
+    hyps=[
+        ("u64 bounds", f"(and (>= pl 0) (<= pl {MAX64}) (>= d 0) (<= d {MAX64}))"),
+    ],
+    goal="""(let ((ch (childLimit pl d)))
+  (and (<= (ite (<= pl d) pl d) ch)
+       (<= ch (ite (<= pl d) d pl))
+       (=> (< (absDelta d pl) (maxDelta pl)) (= ch d))
+       (=> (and (>= pl 2048) (not (= d pl))) (not (= ch pl)))))""",
+    sources=src(DISPATCH, "childTestingBlockGasLimit"),
+    solver="z3",
+))
+
+theorem(Theorem(
+    name="engine_payload_id_counter_nonzero_and_monotone",
+    claim="""For ALL u64 next_engine_payload_id >= 1 (initial value 1, reset to 1):
+  the issued id is >= 1 and the successor counter is >= 1; below 2^64 - 1 the successor is id + 1
+  (strictly increasing, so live ids are unique); at 2^64 - 1 it saturates, and the `== 0` reset
+  branch is unreachable because `+|= 1` can never produce 0.""",
+    logic="QF_BV",
+    decls=sat_add_u64("satAdd") + """
+(declare-const n U64)
+; runtime.zig createEnginePayloadJob: id = next; next +|= 1; if (next == 0) next = 1;
+(define-fun bumped () U64 (satAdd n #x0000000000000001))
+(define-fun nextId () U64 (ite (= bumped #x0000000000000000) #x0000000000000001 bumped))""",
+    hyps=[("counter invariant: next >= 1", f"(bvuge n {w64(1)})")],
+    goal=f"""(and (bvuge n {w64(1)})
+     (bvuge nextId {w64(1)})
+     (not (= bumped {w64(0)}))
+     (=> (bvult n {w64(MAX64)}) (and (= nextId (bvadd n {w64(1)})) (bvugt nextId n)))
+     (=> (= n {w64(MAX64)}) (= nextId n)))""",
+    sources=src(RUNTIME, "createEnginePayloadJob"),
+))
+
+
+def _payload_id_roundtrip_decls() -> str:
+    lines = ["(declare-const id U64)",
+             "; enginePayloadIdValue: writeInt(u64, id, .big) then writeHexLower: nibble -> '0'..'9' | 'a'..'f'",
+             "(define-fun hexChar ((d (_ BitVec 8))) (_ BitVec 8) (ite (bvult d #x0a) (bvadd #x30 d) (bvadd #x57 d)))",
+             "; std.fmt.charToDigit for lowercase hex as accepted by validateHexData",
+             "(define-fun charDigit ((ch (_ BitVec 8))) (_ BitVec 8) (ite (bvule ch #x39) (bvsub ch #x30) (bvsub ch #x57)))"]
+    for i in range(16):
+        hi = 63 - 4 * i
+        lines.append(f"(define-fun ch{i} () (_ BitVec 8) (hexChar ((_ zero_extend 4) ((_ extract {hi} {hi - 3}) id))))")
+    lines.append("; parseEnginePayloadIdParams: std.fmt.parseInt(u64, text[2..18], 16) = fold x = x * 16 + digit, checked")
+    lines.append(f"(define-fun v0 () U64 {w64(0)})")
+    for i in range(16):
+        dig = f"((_ zero_extend 56) (charDigit ch{i}))"
+        lines.append(f"(define-fun ovf{i} () Bool (bvugt (bvadd (bvmul {zext(f'v{i}', 64, 128)} {w128(16)}) ((_ zero_extend 64) {dig})) {w128(MAX64)}))")
+        lines.append(f"(define-fun v{i + 1} () U64 (bvadd (bvmul v{i} {w64(16)}) {dig}))")
+    return "\n".join(lines)
+
+
+theorem(Theorem(
+    name="engine_payload_id_hex_roundtrip_exact",
+    claim="""For ALL 2^64 payload ids:
+  enginePayloadIdValue renders exactly 16 lowercase hex digits ("0x" + 16 = 18 chars, as
+  parseEnginePayloadIdParams requires), every digit parses back to a nibble < 16, the checked
+  parseInt fold never overflows, and the parsed value equals the original id (lossless round trip).""",
+    logic="QF_BV",
+    decls=_payload_id_roundtrip_decls(),
+    hyps=[],
+    goal="(and " + " ".join(f"(not ovf{i}) (bvult (charDigit ch{i}) #x10)" for i in range(16))
+         + " (= v16 id))",
+    sources=src(DISPATCH, "enginePayloadIdValue", "hexBytes", "writeHexLower", "parseEnginePayloadIdParams"),
+))
+
+
+def clz64_fun(name: str) -> str:
+    expr = w64(64)
+    for bit in range(64):
+        expr = f"(ite (= ((_ extract {bit} {bit}) x) #b1) {w64(63 - bit)} {expr})"
+    return f"(define-fun {name} ((x U64)) U64\n  {expr})"
+
+
+theorem(Theorem(
+    name="rpc_hex_quantity_digit_count_minimal_and_in_buffer",
+    claim="""For ALL nonzero u64 n: hexQuantity's digits = (64 - @clz(n) + 3) / 4 satisfies
+  1 <= digits <= 16, 2 + digits <= 18 (fits buf), 16^(digits-1) <= n < 16^digits,
+  so the output has no leading zero (canonical QUANTITY) and loses no digit.""",
+    logic="QF_BV",
+    decls=clz64_fun("clz64") + f"""
+(declare-const n U64)
+(define-fun digits () U64 (bvudiv (bvadd (bvsub {w64(64)} (clz64 n)) {w64(3)}) {w64(4)}))""",
+    hyps=[("n != 0 (the zero case returns \"0x0\")", f"(not (= n {w64(0)}))")],
+    goal=f"""(let ((N {zext("n", 64, 128)}) (D {zext("digits", 64, 128)}))
+  (and (bvuge digits {w64(1)}) (bvule digits {w64(16)})
+       (bvule (bvadd {w64(2)} digits) {w64(18)})
+       (bvult N (bvshl {w128(1)} (bvmul D {w128(4)})))
+       (bvuge N (bvshl {w128(1)} (bvmul (bvsub D {w128(1)}) {w128(4)})))))""",
+    sources=src(DISPATCH, "hexQuantity"),
+))
+
+theorem(Theorem(
+    name="rpc_parse_quantity_u64_shift_never_overflows_within_16_digits",
+    claim="""For parseQuantityString(u64): max_hex_digits = (64 + 3) / 4 = 16 and, for ALL loop states
+  value < 16^k with k <= 15 and ALL nibbles < 16, @shlWithOverflow(value, 4) never reports overflow,
+  the new value (value << 4) | nibble = 16 * value + nibble exactly, and the invariant
+  value < 16^(k+1) is preserved, so any accepted <= 16-digit quantity is parsed exactly.""",
+    logic="QF_BV",
+    decls=f"""(declare-const v U64) (declare-const nib (_ BitVec 8)) (declare-const k (_ BitVec 8))
+(define-fun bound ((kk (_ BitVec 8))) (_ BitVec 128) (bvshl {w128(1)} (bvmul ((_ zero_extend 120) kk) {w128(4)})))
+(define-fun shifted () U64 (bvshl v {w64(4)}))
+(define-fun shlOverflow () Bool (not (= (bvlshr shifted {w64(4)}) v)))
+(define-fun nextV () U64 (bvor shifted ((_ zero_extend 56) nib)))""",
+    hyps=[
+        ("k <= 15 digits consumed so far", "(bvule k #x0f)"),
+        ("loop invariant value < 16^k", f"(bvult {zext('v', 64, 128)} (bound k))"),
+        ("HEX_LUT nibble < 16", "(bvult nib #x10)"),
+    ],
+    goal=f"""(and (= (bvudiv (bvadd {w64(64)} {w64(3)}) {w64(4)}) {w64(16)})
+     (not shlOverflow)
+     (= {zext("nextV", 64, 128)} (bvadd (bvmul {zext("v", 64, 128)} {w128(16)}) ((_ zero_extend 120) nib)))
+     (bvult {zext("nextV", 64, 128)} (bound (bvadd k #x01))))""",
+    sources=src(RPC_PARSE, "parseQuantityString"),
+))
+
+theorem(Theorem(
+    name="engine_payload_bodies_by_range_checked_add_exact",
+    claim="""For ALL u64 start >= 1, count in [1, 1024] (parseEnginePayloadBodiesRangeParams) and offset < count:
+  if start + count - 1 <= 2^64 - 1 then std.math.add(start, offset) never fails and yields a
+  block number in [start, start + count - 1]; otherwise the last offset (count - 1) fails, so the
+  handler returns InvalidParams instead of wrapping to low block numbers.""",
+    logic="QF_BV",
+    decls=f"""(declare-const start U64) (declare-const count U64) (declare-const off U64)
+(define-fun addOk ((o U64)) Bool (bvule (bvadd {zext("start", 64, 128)} {zext("o", 64, 128)}) {w128(MAX64)}))
+(define-fun lastFits () Bool (bvule (bvsub (bvadd {zext("start", 64, 128)} {zext("count", 64, 128)}) {w128(1)}) {w128(MAX64)}))""",
+    hyps=[
+        ("parseEnginePayloadBodiesRangeParams accepted", f"(and (bvuge start {w64(1)}) (bvuge count {w64(1)}) (bvule count {w64(1024)}))"),
+        ("loop offset < count", "(bvult off count)"),
+    ],
+    goal=f"""(and (=> lastFits (and (addOk off)
+                            (bvuge (bvadd start off) start)
+                            (bvule (bvadd start off) (bvsub (bvadd start count) {w64(1)}))))
+     (=> (not lastFits) (not (addOk (bvsub count {w64(1)})))))""",
+    sources=src(DISPATCH, "parseEnginePayloadBodiesRangeParams", "enginePayloadBodiesByRangeValue"),
+))
+
+theorem(Theorem(
+    name="engine_pending_chain_bounded_and_drop_prefix_in_bounds",
+    claim="""For ALL usize len, index and MAX_PENDING_BLOCKS = 64:
+  (1) append only grows when len < 64, so len + 1 <= 64 (the debug assert holds),
+  (2) trimTo calls dropPrefix(index + 1) with index < len, so count - 1 indexes a live block,
+      remaining = len - count never underflows and remaining + count = len.""",
+    logic="QF_BV",
+    decls="(declare-const len U64) (declare-const idx U64)",
+    hyps=[
+        ("chain invariant len <= 64", f"(bvule len {w64(64)})"),
+        ("trimTo found block at index < len", "(bvult idx len)"),
+    ],
+    goal=f"""(and (=> (bvult len {w64(64)}) (bvule (bvadd len {w64(1)}) {w64(64)}))
+     (let ((cnt (bvadd idx {w64(1)})))
+       (and (bvugt cnt {w64(0)}) (bvule cnt len)
+            (bvult (bvsub cnt {w64(1)}) len)
+            (bvule (bvsub len cnt) len)
+            (= (bvadd (bvsub len cnt) cnt) len))))""",
+    sources=src(ENGINE_PENDING, "append", "trimTo", "dropPrefix"),
+))
+
+theorem(Theorem(
+    name="tx_blob_gas_default_u256_exact_and_osaka_cap",
+    claim="""For ALL usize blob_hashes.len (< 2^64): the default blob_gas_used = len * 131072 computed in u256
+  never wraps, and the Osaka per-transaction cap blob_gas_used > 6 * 131072 fires iff len > 6
+  (MAX_BLOBS_PER_TRANSACTION).""",
+    logic="QF_BV",
+    decls="(declare-const nb U64)",
+    hyps=[],
+    goal=f"""(let ((g (bvmul {zext("nb", 64, 256)} {w256(131072)})))
+  (and (= {zext("g", 256, 320)} (bvmul {zext("nb", 64, 320)} {bv(131072, 320)}))
+       (bvult g (bvshl {w256(1)} {w256(81)}))
+       (= (bvugt g (bvmul {w256(6)} {w256(131072)})) (bvugt nb {w64(6)}))))""",
+    sources=src(TX_PROCESSOR, "processTransactionWithOptions"),
+))
+
+# ===========================================================================
+# 11. LSM Compaction, Table, Block, Manifest & WAL Framing Bounds
+# ===========================================================================
+
+SCORE_DEFS = sat_mul_u64("satMul") + f"""
+; compaction.zig levelScore: weight *| 1024 / @max(1, level_bytes)
+(define-fun score ((w U64) (lb U64)) U64
+  (bvudiv (satMul w {w64(1024)}) (ite (bvugt lb {w64(1)}) lb {w64(1)})))"""
+
+theorem(Theorem(
+    name="lsm_compaction_score_saturating_trigger_exact_all_weights",
+    claim="""For ALL 2^64 level weights and ALL level budgets 1 <= level_bytes < 2^54 (16 PiB):
+  levelScore(weight, level_bytes) > 1023 iff weight >= level_bytes, INCLUDING weights whose
+  `*| 1024` saturates (the saturated score still exceeds 1023).""",
+    logic="QF_BV",
+    decls=SCORE_DEFS + "\n(declare-const w U64) (declare-const lb U64)",
+    hyps=[("1 <= level_bytes < 2^54", f"(and (bvuge lb {w64(1)}) (bvult lb {w64(1 << 54)}))")],
+    goal=f"(= (bvugt (score w lb) {w64(1023)}) (bvuge w lb))",
+    sources=src(LSM_COMPACT, "levelScore", "pick"),
+))
+
+SCORE_INT_DEFS = f"""(define-fun satMul1024 ((w Int)) Int (let ((p (* w 1024))) (ite (> p {MAX64}) {MAX64} p)))
+; compaction.zig levelScore: weight *| 1024 / @max(1, level_bytes)
+(define-fun score ((w Int) (lb Int)) Int (div (satMul1024 w) (ite (> lb 1) lb 1)))"""
+
+theorem(Theorem(
+    name="lsm_compaction_score_monotone_in_weight",
+    claim="For ALL u64 w1 <= w2 and ANY u64 level_bytes: levelScore(w1, lb) <= levelScore(w2, lb).",
+    logic="QF_NIA",
+    decls=SCORE_INT_DEFS + "\n(declare-const w1 Int) (declare-const w2 Int) (declare-const lb Int)",
+    hyps=[("u64 bounds and w1 <= w2", f"(and (>= w1 0) (<= w1 w2) (<= w2 {MAX64}) (>= lb 0) (<= lb {MAX64}))")],
+    goal="(<= (score w1 lb) (score w2 lb))",
+    sources=src(LSM_COMPACT, "levelScore"),
+    solver="z3",
+))
+
+theorem(Theorem(
+    name="lsm_compaction_score_antitone_in_level_budget",
+    claim="For ALL u64 weight and level budgets lb1 <= lb2: levelScore(w, lb1) >= levelScore(w, lb2) (bigger budget, never more urgent).",
+    logic="QF_NIA",
+    decls=SCORE_INT_DEFS + "\n(declare-const w Int) (declare-const lb1 Int) (declare-const lb2 Int)",
+    hyps=[("u64 bounds and lb1 <= lb2", f"(and (>= w 0) (<= w {MAX64}) (>= lb1 0) (<= lb1 lb2) (<= lb2 {MAX64}))")],
+    goal="(>= (score w lb1) (score w lb2))",
+    sources=src(LSM_COMPACT, "levelScore"),
+    solver="z3",
+))
+
+theorem(Theorem(
+    name="lsm_compaction_level0_table_count_trigger_exact",
+    claim="""For ALL level-0 table counts len < 2^54 and ANY level0_tables option:
+  len * 1024 never overflows usize and len * 1024 / @max(1, level0_tables) > 1023
+  iff len >= @max(1, level0_tables).""",
+    logic="QF_BV",
+    decls="(declare-const len U64) (declare-const l0 U64)\n"
+          f"(define-fun l0eff () U64 (ite (bvugt l0 {w64(1)}) l0 {w64(1)}))",
+    hyps=[("len < 2^54", f"(bvult len {w64(1 << 54)})")],
+    goal=f"""(and (= {zext("(bvmul len #x0000000000000400)", 64, 128)} (bvmul {zext("len", 64, 128)} {w128(1024)}))
+     (= (bvugt (bvudiv (bvmul len {w64(1024)}) l0eff) {w64(1023)}) (bvuge len l0eff)))""",
+    sources=src(LSM_COMPACT, "pick"),
+))
+
+theorem(Theorem(
+    name="lsm_version_weigh_saturating_accumulator",
+    claim="""For ALL u64 running total t and table weight x: one `total +|= weight` step yields
+  min(t + x, 2^64 - 1) exactly, never decreases the total, and is >= x (weigh is monotone and never wraps).""",
+    logic="QF_BV",
+    decls=sat_add_u64("satAdd") + "\n(declare-const t U64) (declare-const x U64)",
+    hyps=[],
+    goal=f"""(let ((n (satAdd t x)) (S (bvadd {zext("t", 64, 128)} {zext("x", 64, 128)})))
+  (and (= {zext("n", 64, 128)} (ite (bvugt S {w128(MAX64)}) {w128(MAX64)} S))
+       (bvuge n t) (bvuge n x)))""",
+    sources=src(LSM_VERSION, "weigh"),
+))
+
+theorem(Theorem(
+    name="lsm_table_weight_deletion_test_exact_for_corrupt_footers",
+    claim="""For ALL u64 size, entries, deletions (footer fields are read from disk unchecked):
+  weightOf's `deletions *| 2 >= entries` equals the exact test 2 * deletions >= entries
+  (no trap, no wrap), and the weight is size or size *| 8, always >= size.""",
+    logic="QF_BV",
+    decls=sat_mul_u64("satMul") + """
+(declare-const size U64) (declare-const entries U64) (declare-const dels U64)
+(define-fun heavy () Bool (bvuge (satMul dels #x0000000000000002) entries))
+(define-fun weight () U64 (ite heavy (satMul size #x0000000000000008) size))""",
+    hyps=[],
+    goal=f"""(and (= heavy (bvuge (bvmul {zext("dels", 64, 128)} {w128(2)}) {zext("entries", 64, 128)}))
+     (bvuge weight size)
+     (=> heavy (= {zext("weight", 64, 128)}
+                  (ite (bvugt (bvmul {zext("size", 64, 128)} {w128(8)}) {w128(MAX64)}) {w128(MAX64)}
+                       (bvmul {zext("size", 64, 128)} {w128(8)})))))""",
+    sources=src(LSM_SSTABLE, "weightOf", "weight"),
+))
+
+theorem(Theorem(
+    name="lsm_sstable_block_handle_in_file_exact",
+    claim="""For ALL u64 file sizes, block offsets, and u32 payload lengths:
+  blockInFile(size, offset, len) holds iff offset + len + 4 (CRC) <= size in unbounded arithmetic;
+  `len + 4` never overflows u64 and `size - total` is only evaluated when total <= size.
+  So readBlock's pread of len + 4 bytes at offset never reads past the file end.""",
+    logic="QF_BV",
+    decls=f"""(declare-const size U64) (declare-const off U64) (declare-const len (_ BitVec 32))
+(define-fun total () U64 (bvadd {zext("len", 32, 64)} {w64(4)}))
+(define-fun inFile () Bool (and (bvule total size) (bvule off (bvsub size total))))""",
+    hyps=[],
+    goal=f"""(and (= {zext("total", 64, 128)} (bvadd {zext("len", 32, 128)} {w128(4)}))
+     (= inFile (bvule (bvadd {zext("off", 64, 128)} {zext("len", 32, 128)} {w128(4)}) {zext("size", 64, 128)})))""",
+    sources=src(LSM_SSTABLE, "blockInFile", "readBlock"),
+))
+
+theorem(Theorem(
+    name="lsm_sstable_open_tail_block_exactly_ends_file",
+    claim="""For ALL u64 file sizes and u32 footer.bounds_len, with Footer.disk_len = @sizeOf(Footer) + 4 = 56:
+  when both checked subtractions in Table.open succeed (size >= 56, bounds_len <= size - 56),
+  `size - tail_at - 4` never underflows and equals 52 + bounds_len; the u32 cast succeeds iff
+  bounds_len <= 2^32 - 53; and then the tail block passes blockInFile with offset + len + 4 = size
+  exactly and bounds_len <= tail_len (the bounds slice is in range).""",
+    logic="QF_BV",
+    decls=f"""(declare-const size U64) (declare-const bl (_ BitVec 32))
+(define-fun FOOTER_SIZE () U64 {w64(52)}) ; Handle=12 (u64 align 4 + u32), 2 handles + 8 + 8 + 4 + magic 8 = 52
+(define-fun DISK_LEN () U64 (bvadd FOOTER_SIZE {w64(4)}))
+(define-fun footerAt () U64 (bvsub size DISK_LEN))
+(define-fun tailAt () U64 (bvsub footerAt {zext("bl", 32, 64)}))
+(define-fun tailLen64 () U64 (bvsub (bvsub size tailAt) {w64(4)}))
+(define-fun castOk () Bool (bvule tailLen64 {w64((1 << 32) - 1)}))
+(define-fun total () U64 (bvadd tailLen64 {w64(4)}))
+(define-fun inFile () Bool (and (bvule total size) (bvule tailAt (bvsub size total))))""",
+    hyps=[
+        ("footer_at subtraction succeeded", "(bvuge size DISK_LEN)"),
+        ("tail_at subtraction succeeded", f"(bvule {zext('bl', 32, 64)} footerAt)"),
+    ],
+    goal=f"""(and (bvuge (bvsub size tailAt) {w64(4)})
+     (= tailLen64 (bvadd FOOTER_SIZE {zext("bl", 32, 64)}))
+     (= castOk (bvule {zext("bl", 32, 64)} {w64((1 << 32) - 53)}))
+     (=> castOk (and inFile (= (bvadd tailAt tailLen64 {w64(4)}) size)
+                     (bvule {zext("bl", 32, 64)} tailLen64))))""",
+    sources=src(LSM_SSTABLE, "open", "blockInFile"),
+    notes="@sizeOf(Footer) = 52 follows from the extern struct layout in src/lsm/sstable.zig "
+          "(block.Handle = { offset: u64 align(4), len: u32 } = 12 bytes).",
+))
+
+theorem(Theorem(
+    name="lsm_block_view_init_partitions_payload_exactly",
+    claim="""For ALL usize payload lengths L and u32 restart counts (block.View.init):
+  when L >= 4 and count <= (L - 4) / 4, count * 4 never overflows, split = (L - 4) - count * 4 never
+  underflows, and entries.len + restarts.len + 4 = L exactly; after the (count == 0) != (split == 0)
+  check, an accepted view has count = 0 iff L = 4.""",
+    logic="QF_BV",
+    decls=f"""(declare-const L U64) (declare-const cnt32 (_ BitVec 32))
+(define-fun body () U64 (bvsub L {w64(4)}))
+(define-fun cnt () U64 {zext("cnt32", 32, 64)})
+(define-fun split () U64 (bvsub body (bvmul cnt {w64(4)})))
+(define-fun accepted () Bool (and (bvuge L {w64(4)}) (bvule cnt (bvudiv body {w64(4)}))
+                                  (= (= cnt {w64(0)}) (= split {w64(0)}))))""",
+    hyps=[("View.init accepted", "accepted")],
+    goal=f"""(and (= {zext("(bvmul cnt #x0000000000000004)", 64, 128)} (bvmul {zext("cnt", 64, 128)} {w128(4)}))
+     (bvule (bvmul cnt {w64(4)}) body)
+     (= (bvadd {zext("split", 64, 128)} (bvmul {zext("cnt", 64, 128)} {w128(4)}) {w128(4)}) {zext("L", 64, 128)})
+     (= (= cnt {w64(0)}) (= L {w64(4)})))""",
+    sources=src(LSM_BLOCK, "init"),
+))
+
+theorem(Theorem(
+    name="lsm_block_seek_bisection_in_bounds_and_terminates",
+    claim="""For ALL restart counts c = restarts.len / 4 < 2^62 and loop states 0 <= low < high <= c:
+  mid = low + (high - low) / 2 satisfies low <= mid < high, so `at(mid)` loads restarts[mid*4 .. mid*4+4]
+  within restarts.len; both successor intervals (mid+1, high) and (low, mid) keep low <= high <= c and
+  strictly shrink; and the final `at(low -| 1)` indexes a valid restart whenever c > 0.""",
+    logic="QF_BV",
+    decls=sat_sub_u64("satSub") + """
+(declare-const c U64) (declare-const low U64) (declare-const high U64) (declare-const lowF U64)
+(define-fun mid () U64 (bvadd low (bvudiv (bvsub high low) #x0000000000000002)))""",
+    hyps=[
+        ("restart count fits: restarts.len = 4 * c", f"(bvult c {w64(1 << 62)})"),
+        ("loop state", "(and (bvult low high) (bvule high c))"),
+        ("final low after loop", "(bvule lowF c)"),
+    ],
+    goal=f"""(and (bvule low mid) (bvult mid high)
+     (bvule (bvadd (bvmul mid {w64(4)}) {w64(4)}) (bvmul c {w64(4)}))
+     (bvule (bvadd mid {w64(1)}) high) (bvult (bvsub high (bvadd mid {w64(1)})) (bvsub high low))
+     (bvule low mid) (bvult (bvsub mid low) (bvsub high low))
+     (=> (bvugt c {w64(0)}) (bvult (satSub lowF {w64(1)}) c)))""",
+    sources=src(LSM_BLOCK, "seek", "at"),
+))
+
+theorem(Theorem(
+    name="lsm_block_cursor_next_strict_progress_in_bounds",
+    claim="""For ALL usize entries.len n, pos <= n, u16 key_len, u32 value_len (0xFFFFFFFF = tombstone):
+  when Cursor.next accepts (n - pos >= 6, body >= key_len, body - key_len >= value_len), the new
+  pos = pos + 6 + key_len + value_len never overflows, stays <= n, and strictly increases
+  (so iteration terminates); the key and value slices lie inside the block.""",
+    logic="QF_LIA",
+    decls="""(declare-const n Int) (declare-const pos Int) (declare-const kl Int) (declare-const vraw Int)
+(define-fun rest () Int (- n pos))
+(define-fun body () Int (- rest 6))
+(define-fun vl () Int (ite (= vraw 4294967295) 0 vraw))
+(define-fun accepted () Bool
+  (and (>= rest 6) (not (or (< body kl) (< (- body kl) vl)))))
+(define-fun newPos () Int (+ pos 6 kl vl))""",
+    hyps=[
+        ("integer domain bounds and cursor invariant pos <= n", f"(and (>= pos 0) (<= pos n) (<= n {MAX64}) (>= kl 0) (<= kl 65535) (>= vraw 0) (<= vraw 4294967295))"),
+        ("Cursor.next accepted the entry", "accepted"),
+    ],
+    goal=f"""(and (<= newPos {MAX64})
+     (<= newPos n) (> newPos pos)
+     (<= (+ pos 6 kl) newPos))""",
+    sources=src(LSM_BLOCK, "next"),
+    solver="z3",
+))
+
+theorem(Theorem(
+    name="lsm_block_builder_restart_count_invariant",
+    claim="""For ALL entry counts n < 2^63: if restarts = ceil(n / 16) = (n + 15) / 16 before Builder.add
+  (which appends a restart iff n % 16 == 0), then afterwards restarts = (n + 1 + 15) / 16,
+  so Builder.finish's assertion restart_count == (count + 16 - 1) / 16 always holds.""",
+    logic="QF_BV",
+    decls=f"""(declare-const n U64) (declare-const r U64)
+(define-fun ceil16 ((x U64)) U64 (bvudiv (bvadd x {w64(15)}) {w64(16)}))
+(define-fun r2 () U64 (bvadd r (ite (= (bvurem n {w64(16)}) {w64(0)}) {w64(1)} {w64(0)})))""",
+    hyps=[("n < 2^63", f"(bvult n {w64(1 << 63)})"), ("invariant r = ceil(n/16)", "(= r (ceil16 n))")],
+    goal=f"(= r2 (ceil16 (bvadd n {w64(1)})))",
+    sources=src(LSM_BLOCK, "add", "finish"),
+))
+
+theorem(Theorem(
+    name="lsm_wal_payload_len_never_wraps_even_on_32bit_usize",
+    claim="""For a 32-bit usize (wasm32 builds) and ALL running totals <= 2^31 (checked after every op),
+  key_len <= 65535 and value_len <= 256 MiB: total + 1 + 6 + key_len + value_len never wraps u32,
+  so payloadLen's BatchTooLarge check sees the exact sum and an accepted batch is <= 2^31 bytes.""",
+    logic="QF_BV",
+    decls="""(declare-const total (_ BitVec 32)) (declare-const kl (_ BitVec 32)) (declare-const vl (_ BitVec 32))
+(define-fun next32 () (_ BitVec 32) (bvadd total (bvadd #x00000001 (bvadd #x00000006 (bvadd kl vl)))))""",
+    hyps=[
+        ("previous total passed the check", f"(bvule total {w32(1 << 31)})"),
+        ("key_len <= max_key_len, value_len <= max_value_len", f"(and (bvule kl {w32(65535)}) (bvule vl {w32(1 << 28)}))"),
+    ],
+    goal=f"""(and (= ((_ zero_extend 32) next32)
+        (bvadd ((_ zero_extend 32) total) {w64(7)} ((_ zero_extend 32) kl) ((_ zero_extend 32) vl)))
+     (=> (bvule next32 {w32(1 << 31)}) (bvuge next32 total)))""",
+    sources=src(LSM_WAL, "payloadLen"),
+))
+
+theorem(Theorem(
+    name="lsm_manifest_framing_roundtrip_exact_row_count",
+    claim="""For ALL usize file lengths F <= 64 MiB (readFileAlloc max_bytes) and row counts k:
+  manifest.read's framing accepts F iff F = 24 + 10 * rows + 4 (Header=24, Row=10, crc32c=4),
+  every subtraction is underflow-free, and a manifest.write of k rows is re-read as exactly k rows.""",
+    logic="QF_BV",
+    decls=f"""(declare-const F U64) (declare-const k U64)
+(define-fun HDR () U64 {w64(24)}) (define-fun ROW () U64 {w64(10)}) (define-fun CRC () U64 {w64(4)})
+(define-fun framingOk ((f U64)) Bool
+  (and (bvuge f CRC) (bvuge (bvsub f CRC) HDR) (= (bvurem (bvsub (bvsub f CRC) HDR) ROW) {w64(0)})))
+(define-fun rows ((f U64)) U64 (bvudiv (bvsub (bvsub f CRC) HDR) ROW))
+(define-fun written ((kk U64)) U64 (bvadd (bvadd HDR (bvmul kk ROW)) CRC))""",
+    hyps=[("F <= 64 MiB", f"(bvule F {w64(64 * 1024 * 1024)})"), ("k fits in 64 MiB", f"(bvule k {w64(64 * 1024 * 1024)})")],
+    goal="""(and (=> (framingOk F) (= F (written (rows F))))
+     (framingOk (written k))
+     (= (rows (written k)) k))""",
+    sources=src(LSM_MANIFEST, "read", "write"),
+))
+
+theorem(Theorem(
+    name="database_wal_scanner_record_slices_in_bounds",
+    claim="""For ALL usize bytes.len, offset <= bytes.len and u32 payload_len (database/wal.zig Scanner.next):
+  when rest.len >= 11, payload_len <= 64 MiB and rest.len >= 11 + payload_len, the payload slice
+  [7, 7 + payload_len) and the CRC slice [7 + payload_len, 11 + payload_len) lie in rest, and
+  the new offset never overflows, stays <= bytes.len and strictly increases (the debug assert holds).""",
+    logic="QF_BV",
+    decls=f"""(declare-const blen U64) (declare-const off U64) (declare-const pl (_ BitVec 32))
+(define-fun rest () U64 (bvsub blen off))
+(define-fun P () U64 {zext("pl", 32, 64)})
+(define-fun total () U64 (bvadd {w64(11)} P))""",
+    hyps=[
+        ("scanner invariant offset <= len", "(bvule off blen)"),
+        ("record accepted", f"(and (bvuge rest {w64(11)}) (bvule P {w64(64 * 1024 * 1024)}) (bvuge rest total))"),
+    ],
+    goal=f"""(and (bvule (bvadd {w64(7)} P) rest)
+     (= (bvadd (bvadd {w64(7)} P) {w64(4)}) total)
+     (= {zext("(bvadd off total)", 64, 128)} (bvadd {zext("off", 64, 128)} {zext("total", 64, 128)}))
+     (bvule (bvadd off total) blen)
+     (bvugt (bvadd off total) off))""",
+    sources=src(DB_WAL, "next"),
+))
+
+theorem(Theorem(
+    name="database_wal_last_commit_after_walk_terminates_in_bounds",
+    claim="""For ALL usize bytes.len, at and u32 payload_len (lastCommitAfter): the loop guard evaluates
+  bytes.len - at only when at < bytes.len (no underflow), and an accepted step
+  at += 11 + payload_len strictly increases `at` without overflow and keeps at <= bytes.len,
+  so the walk terminates after at most bytes.len / 11 records.""",
+    logic="QF_BV",
+    decls=f"""(declare-const blen U64) (declare-const at U64) (declare-const pl (_ BitVec 32))
+(define-fun P () U64 {zext("pl", 32, 64)})
+(define-fun at2 () U64 (bvadd at (bvadd {w64(11)} P)))""",
+    hyps=[
+        ("loop guard", f"(and (bvult at blen) (bvuge (bvsub blen at) {w64(11)}))"),
+        ("length accepted", f"(and (bvule P {w64(64 * 1024 * 1024)}) (bvuge (bvsub blen at) (bvadd {w64(11)} P)))"),
+    ],
+    goal=f"""(and (bvule (bvsub blen at) blen)
+     (bvugt at2 at) (bvule at2 blen)
+     (bvuge (bvsub at2 at) {w64(11)})
+     (= {zext("at2", 64, 128)} (bvadd {zext("at", 64, 128)} {w128(11)} {zext("P", 64, 128)})))""",
+    sources=src(DB_WAL, "lastCommitAfter"),
+))
+
+# ===========================================================================
+# 12. Transaction Gas, Fee Settlement & Txpool Replacement Arithmetic
+# ===========================================================================
+
+EGP_DEFS = f"""(declare-const base Word) (declare-const tip Word) (declare-const maxfee Word)
+(define-fun satAdd256 ((a Word) (b Word)) Word
+  (let ((s (bvadd {zext("a", 256, 257)} {zext("b", 256, 257)})))
+    (ite (= ((_ extract 256 256) s) #b1) {w256(MAX256)} ((_ extract 255 0) s))))
+; tx_processor.zig: effective = @min(max_fee_per_gas, base_fee +| max_priority_fee_per_gas)
+(define-fun egp () Word (let ((s (satAdd256 base tip))) (ite (bvult maxfee s) maxfee s)))
+; coinbase: priority_per_gas = if (effective > base_fee) effective - base_fee else 0
+(define-fun prio () Word (ite (bvugt egp base) (bvsub egp base) {w256(0)}))"""
+
+EGP_INT_DEFS = f"""(declare-const base Int) (declare-const tip Int) (declare-const maxfee Int)
+(define-fun satAdd256 ((a Int) (b Int)) Int
+  (let ((s (+ a b))) (ite (> s {MAX256}) {MAX256} s)))
+; tx_processor.zig: effective = @min(max_fee_per_gas, base_fee +| max_priority_fee_per_gas)
+(define-fun egp () Int (let ((s (satAdd256 base tip))) (ite (< maxfee s) maxfee s)))
+; coinbase: priority_per_gas = if (effective > base_fee) effective - base_fee else 0
+(define-fun prio () Int (ite (> egp base) (- egp base) 0))"""
+
+theorem(Theorem(
+    name="tx_effective_gas_price_saturating_min_equals_eip1559_spec",
+    claim="""For ALL u256 base_fee, max_priority_fee, max_fee with max_fee >= base_fee (validated fee path):
+  @min(max_fee, base_fee +| tip) = base_fee + min(tip, max_fee - base_fee) exactly (257-bit spec),
+  base_fee <= effective_gas_price <= max_fee, and the coinbase priority fee per gas equals
+  min(tip, max_fee - base_fee) (saturation never changes the result).""",
+    logic="QF_LIA",
+    decls=EGP_INT_DEFS,
+    hyps=[
+        ("u256 bounds", f"(and (>= base 0) (<= base {MAX256}) (>= tip 0) (<= tip {MAX256}) (>= maxfee 0) (<= maxfee {MAX256}))"),
+        ("max_fee_per_gas >= base_fee (GasPriceBelowBaseFee check)", "(>= maxfee base)"),
+    ],
+    goal="""(let ((m (ite (< tip (- maxfee base)) tip (- maxfee base))))
+  (and (= egp (+ base m))
+       (<= base egp) (<= egp maxfee)
+       (= prio m)))""",
+    sources=src(TX_PROCESSOR, "processTransactionWithOptions"),
+    solver="z3",
+))
+
+theorem(Theorem(
+    name="tx_priority_fee_bounded_for_all_fee_inputs",
+    claim="""For ALL u256 base_fee, tip, max_fee (including skip_fee_validation callers with max_fee < base_fee):
+  effective_gas_price <= max_fee, the coinbase priority fee never underflows, and
+  priority_per_gas <= tip and <= max_fee; when max_fee < base_fee the coinbase earns nothing.""",
+    logic="QF_LIA",
+    decls=EGP_INT_DEFS,
+    hyps=[
+        ("u256 bounds", f"(and (>= base 0) (<= base {MAX256}) (>= tip 0) (<= tip {MAX256}) (>= maxfee 0) (<= maxfee {MAX256}))"),
+    ],
+    goal="""(and (<= egp maxfee) (<= prio tip) (<= prio maxfee)
+     (=> (< maxfee base) (= prio 0)))""",
+    sources=src(TX_PROCESSOR, "processTransactionWithOptions"),
+    solver="z3",
+))
+
+theorem(Theorem(
+    name="tx_effective_gas_used_within_gas_limit_so_refund_never_underflows",
+    claim="""For ALL u64 gas_limit, gas_used_without_floor <= gas_limit, gas_floor <= gas_limit
+  (IntrinsicGasExceedsLimit check), ANY refund_counter and fork: effectiveGasUsed <= gas_limit,
+  so charged = price * used <= prepaid = price * gas_limit and the refund subtraction cannot fail.""",
+    logic="QF_BV",
+    decls=EFFGAS_DEFS + "\n(declare-const gas_limit U64)",
+    hyps=[
+        ("execution gas within limit", "(bvule exec_gas gas_limit)"),
+        ("calldata floor within limit", "(bvule gas_floor gas_limit)"),
+    ],
+    goal="(bvule (effectiveGasUsed exec_gas gas_floor refund_counter is_london) gas_limit)",
+    sources=src(TX_PROCESSOR, "effectiveGasUsed", "processTransactionWithOptions"),
+))
+
+INTRINSIC_DEFS = f"""(declare-const len U64) (declare-const z U64)
+(declare-const is_create Bool) (declare-const homestead Bool) (declare-const shanghai Bool) (declare-const istanbul Bool)
+(define-fun W ((x U64)) (_ BitVec 128) ((_ zero_extend 64) x))
+(define-fun M () (_ BitVec 128) {w128(MAX64)})
+; Each std.math.add/mul(u64, ...) is computed exactly in 128 bits and fails iff it exceeds 2^64 - 1.
+(define-fun g0 () (_ BitVec 128) {w128(21000)})
+(define-fun g1 () (_ BitVec 128) (ite (and is_create homestead) (bvadd g0 {w128(32000)}) g0))
+(define-fun words () (_ BitVec 128) (bvudiv (bvadd (W len) {w128(31)}) {w128(32)})) ; std.math.divCeil(usize, len, 32)
+(define-fun g2 () (_ BitVec 128) (ite (and is_create shanghai) (bvadd g1 (bvmul words {w128(2)})) g1))
+(define-fun e2 () Bool (and is_create shanghai (bvugt (bvadd g1 (bvmul words {w128(2)})) M)))
+(define-fun nz () (_ BitVec 128) (W (bvsub len z)))
+(define-fun zg () (_ BitVec 128) (bvmul (W z) {w128(4)}))
+(define-fun nzg () (_ BitVec 128) (bvmul nz (ite istanbul {w128(16)} {w128(68)})))
+(define-fun e3 () Bool (or (bvugt zg M) (bvugt nzg M)))
+(define-fun g3 () (_ BitVec 128) (bvadd g2 zg))
+(define-fun g4 () (_ BitVec 128) (bvadd g3 nzg))
+(define-fun err () Bool (or e2 e3 (bvugt g3 M) (bvugt g4 M)))
+(define-fun result () U64 ((_ extract 63 0) g4))
+; unbounded spec
+(define-fun spec () (_ BitVec 128)
+  (bvadd {w128(21000)}
+         (ite (and is_create homestead) {w128(32000)} {w128(0)})
+         (ite (and is_create shanghai) (bvmul words {w128(2)}) {w128(0)})
+         (bvmul (W z) {w128(4)})
+         (bvmul nz (ite istanbul {w128(16)} {w128(68)}))))"""
+
+INTRINSIC_INT_DEFS = f"""(declare-const len Int) (declare-const z Int)
+(declare-const is_create Bool) (declare-const homestead Bool) (declare-const shanghai Bool) (declare-const istanbul Bool)
+(define-fun M () Int {MAX64})
+; Each std.math.add/mul(u64, ...) fails iff the exact intermediate exceeds 2^64 - 1.
+(define-fun g0 () Int 21000)
+(define-fun g1 () Int (ite (and is_create homestead) (+ g0 32000) g0))
+(define-fun words () Int (div (+ len 31) 32))
+(define-fun g2 () Int (ite (and is_create shanghai) (+ g1 (* words 2)) g1))
+(define-fun e2 () Bool (and is_create shanghai (> (+ g1 (* words 2)) M)))
+(define-fun nz () Int (- len z))
+(define-fun zg () Int (* z 4))
+(define-fun nzg () Int (ite istanbul (* nz 16) (* nz 68)))
+(define-fun e3 () Bool (or (> zg M) (> nzg M)))
+(define-fun g3 () Int (+ g2 zg))
+(define-fun g4 () Int (+ g3 nzg))
+(define-fun err () Bool (or e2 e3 (> g3 M) (> g4 M)))
+; unbounded spec
+(define-fun spec () Int
+  (+ 21000
+     (ite (and is_create homestead) 32000 0)
+     (ite (and is_create shanghai) (* words 2) 0)
+     (* z 4)
+     (ite istanbul (* nz 16) (* nz 68))))"""
+
+theorem(Theorem(
+    name="tx_intrinsic_gas_checked_ops_fail_iff_true_cost_exceeds_u64",
+    claim="""For ALL u64 data_len, zero_bytes <= data_len, creation flag and fork flags:
+  intrinsicGasFromZeroBytes returns IntrinsicGasExceedsLimit iff the exact intrinsic cost
+  21000 + 32000*create + 2*ceil(len/32)*create_shanghai + 4*zero + (16|68)*nonzero exceeds 2^64 - 1,
+  and otherwise returns that exact cost (no intermediate check rejects a representable cost).""",
+    logic="QF_LIA",
+    decls=INTRINSIC_INT_DEFS,
+    hyps=[("u64 bounds and countZeroBytes(data) <= data.len", f"(and (>= z 0) (<= z len) (<= len {MAX64}))")],
+    goal="(and (= err (> spec M)) (=> (not err) (and (<= g4 M) (= g4 spec))))",
+    sources=src(TX_PROCESSOR, "intrinsicGasFromZeroBytes"),
+    solver="z3",
+))
+
+theorem(Theorem(
+    name="tx_calldata_floor_checked_ops_fail_iff_true_floor_exceeds_u64",
+    claim="""For ALL u64 data_len and zero_bytes <= data_len on Prague+:
+  transactionGasFloorFromZeroBytes fails iff 21000 + 10 * (zero + 4 * nonzero) > 2^64 - 1 exactly,
+  and otherwise returns that exact floor; before Prague it returns 0.""",
+    logic="QF_BV",
+    decls=f"""(declare-const len U64) (declare-const z U64) (declare-const prague Bool)
+(define-fun W ((x U64)) (_ BitVec 128) ((_ zero_extend 64) x))
+(define-fun M () (_ BitVec 128) {w128(MAX64)})
+(define-fun ztok () (_ BitVec 128) (bvmul (W z) {w128(1)}))
+(define-fun ntok () (_ BitVec 128) (bvmul (W (bvsub len z)) {w128(4)}))
+(define-fun tok () (_ BitVec 128) (bvadd ztok ntok))
+(define-fun fl () (_ BitVec 128) (bvmul tok {w128(10)}))
+(define-fun tot () (_ BitVec 128) (bvadd {w128(21000)} fl))
+(define-fun err () Bool (and prague (or (bvugt ztok M) (bvugt ntok M) (bvugt tok M) (bvugt fl M) (bvugt tot M))))
+(define-fun result () (_ BitVec 128) (ite prague tot {w128(0)}))
+(define-fun spec () (_ BitVec 128) (bvadd {w128(21000)} (bvmul {w128(10)} (bvadd (W z) (bvmul {w128(4)} (W (bvsub len z)))))))""",
+    hyps=[("zero_bytes <= data.len", "(bvule z len)")],
+    goal=f"""(and (= err (and prague (bvugt spec M)))
+     (=> (not err) (= result (ite prague spec {w128(0)}))))""",
+    sources=src(TX_PROCESSOR, "transactionGasFloorFromZeroBytes"),
+))
+
+
+def euclid100(q: str, prod: str) -> str:
+    """q = floor(prod / 100) in 264 bits, characterized by 100q <= prod < 100q + 100 (unique)."""
+    Q = zext(q, 256, 264)
+    return f"(and (bvule (bvmul {Q} {bv(100, 264)}) {prod}) (bvult {prod} (bvadd (bvmul {Q} {bv(100, 264)}) {bv(100, 264)})))"
+
+
+BUMP_DEFS = f"""(declare-const e Word) (declare-const r Word) (declare-const et Word) (declare-const rt Word)
+(declare-const q Word) (declare-const qt Word)
+(define-fun MAXW () Word {w256(MAX256)})
+; txpool.zig bumpedFee(fee, percent) = std.math.mul(u256, fee, 100 + percent) catch maxInt(u256), then / 100.
+; prod is the exact 264-bit product; q/qt are the u256 quotients floor(prod / 100) (Euclidean characterization).
+(define-fun prod () (_ BitVec 264) (bvmul {zext("e", 256, 264)} {bv(110, 264)}))
+(define-fun prodT () (_ BitVec 264) (bvmul {zext("et", 256, 264)} {bv(110, 264)}))
+(define-fun ovf () Bool (bvugt prod {bv(MAX256, 264)}))
+(define-fun ovfT () Bool (bvugt prodT {bv(MAX256, 264)}))
+(define-fun bumped () Word (ite ovf MAXW q))
+(define-fun bumpedT () Word (ite ovfT MAXW qt))
+; isPriceReplacement for an execution (non-blob) transaction, percent = 10
+(define-fun accepted () Bool
+  (and (bvugt r e) (bvuge r bumped)
+       (=> (bvugt et {w256(0)}) (and (bvugt rt et) (bvuge rt bumpedT)))))"""
+
+BUMP_INT_DEFS = f"""(declare-const e Int) (declare-const r Int) (declare-const et Int) (declare-const rt Int)
+(define-fun MAXW () Int {MAX256})
+; txpool.zig bumpedFee(fee, percent) = std.math.mul(u256, fee, 100 + percent) catch maxInt(u256), then / 100.
+(define-fun prod () Int (* e 110))
+(define-fun prodT () Int (* et 110))
+(define-fun ovf () Bool (> prod MAXW))
+(define-fun ovfT () Bool (> prodT MAXW))
+(define-fun bumped () Int (ite ovf MAXW (div prod 100)))
+(define-fun bumpedT () Int (ite ovfT MAXW (div prodT 100)))
+; isPriceReplacement for an execution (non-blob) transaction, percent = 10
+(define-fun accepted () Bool
+  (and (> r e) (>= r bumped)
+       (=> (> et 0) (and (> rt et) (>= rt bumpedT)))))"""
+
+theorem(Theorem(
+    name="txpool_replacement_requires_10pct_bump_on_cap_and_tip",
+    claim="""For ALL u256 existing/replacement fee caps and tips:
+  (1) bumpedFee(fee, 10) >= fee, and (without saturation) equals fee exactly iff fee < 10, which is why
+      the strict `<=` guard is needed;
+  (2) an accepted replacement whose bump does not saturate pays 100 * new_cap >= 110 * old_cap - 99
+      (i.e. new_cap >= floor(1.1 * old_cap)) and new_cap > old_cap, and likewise for a nonzero tip;
+  (3) when 110 * old_cap overflows u256 the bump saturates and only new_cap = 2^256 - 1 is accepted.""",
+    logic="QF_LIA",
+    decls=BUMP_INT_DEFS,
+    hyps=[
+        ("u256 bounds", f"(and (>= e 0) (<= e {MAX256}) (>= r 0) (<= r {MAX256}) (>= et 0) (<= et {MAX256}) (>= rt 0) (<= rt {MAX256}))"),
+    ],
+    goal="""(and (>= bumped e)
+     (=> (not ovf) (= (= bumped e) (< e 10)))
+     (=> (and accepted (not ovf))
+         (and (> r e) (>= (+ (* r 100) 99) prod)))
+     (=> (and accepted (> et 0) (not ovfT))
+         (and (> rt et) (>= (+ (* rt 100) 99) prodT)))
+     (=> (and accepted ovf) (= r MAXW)))""",
+    sources=src(TXPOOL, "bumpedFee", "isPriceReplacement"),
+    solver="z3",
+))
+
+theorem(Theorem(
+    name="txpool_blob_replacement_requires_exact_doubling",
+    claim="""For ALL u256 existing/replacement blob fee caps (percent = 100):
+  bumpedFee(fee, 100) = floor(200 * fee / 100) = 2 * fee exactly whenever 200 * fee fits in u256,
+  so an accepted blob replacement pays at least double the old blob fee cap (and strictly more);
+  if 200 * fee overflows, only 2^256 - 1 is accepted.""",
+    logic="QF_LIA",
+    decls=f"""(declare-const eb Int) (declare-const rb Int)
+(define-fun MAXW () Int {MAX256})
+(define-fun prod () Int (* eb 200))
+(define-fun ovf () Bool (> prod MAXW))
+(define-fun q () Int (div prod 100))
+(define-fun bumped () Int (ite ovf MAXW q))
+(define-fun accepted () Bool (and (> rb eb) (>= rb bumped)))""",
+    hyps=[("u256 bounds", f"(and (>= eb 0) (<= eb {MAX256}) (>= rb 0) (<= rb {MAX256}))")],
+    goal="""(and (=> (not ovf) (= q (* eb 2)))
+     (=> (and accepted (not ovf)) (>= rb (* eb 2)))
+     (=> (and accepted ovf) (= rb MAXW)))""",
+    sources=src(TXPOOL, "bumpedFee", "isPriceReplacement"),
+    solver="z3",
+))
+
+READY_DEFS = """(declare-const ta Word) (declare-const fa Word) (declare-const ia U64)
+(declare-const tb Word) (declare-const fb Word) (declare-const ib U64)
+(declare-const tc Word) (declare-const fc Word) (declare-const ic U64)
+(define-fun eff ((t Word) (f Word)) Word (ite (bvult t f) t f))
+; txpool.zig readyHigherPriority(a, b)
+(define-fun hp ((t1 Word) (f1 Word) (i1 U64) (t2 Word) (f2 Word) (i2 U64)) Bool
+  (ite (not (= (eff t1 f1) (eff t2 f2))) (bvugt (eff t1 f1) (eff t2 f2))
+    (ite (not (= f1 f2)) (bvugt f1 f2) (bvult i1 i2))))"""
+
+theorem(Theorem(
+    name="txpool_ready_heap_priority_is_strict_total_order",
+    claim="""For ALL u256 tips/fee caps and distinct usize pool indexes of three transactions:
+  readyHigherPriority is irreflexive, asymmetric, transitive, and total on distinct indexes, so the
+  getReady binary heap orders by (min(tip, cap) desc, cap desc, index asc) deterministically.""",
+    logic="QF_BV",
+    decls=READY_DEFS,
+    hyps=[("distinct pool indexes", "(and (not (= ia ib)) (not (= ib ic)) (not (= ia ic)))")],
+    goal="""(and (not (hp ta fa ia ta fa ia))
+     (=> (hp ta fa ia tb fb ib) (not (hp tb fb ib ta fa ia)))
+     (=> (and (hp ta fa ia tb fb ib) (hp tb fb ib tc fc ic)) (hp ta fa ia tc fc ic))
+     (or (hp ta fa ia tb fb ib) (hp tb fb ib ta fa ia)))""",
+    sources=src(TXPOOL, "readyHigherPriority"),
+))
+
+# ===========================================================================
+# 13. Blob Params Saturation & Reserve-Path Bounds (src/blob_fee.zig)
+# ===========================================================================
+
+theorem(Theorem(
+    name="blob_params_from_config_saturating_exact_full_u64",
+    claim="""For ALL u64 config.target and config.max (no validation assumed):
+  target *| 131072 = min(target * 131072, 2^64 - 1) exactly, and target <= max implies
+  target_blob_gas <= max_blob_gas (saturation preserves the ordering).""",
+    logic="QF_BV",
+    decls=sat_mul_u64("satMul") + "\n(declare-const tb U64) (declare-const mb U64)",
+    hyps=[],
+    goal=f"""(let ((T (bvmul {zext("tb", 64, 128)} {w128(131072)})))
+  (and (= {zext("(satMul tb #x0000000000020000)", 64, 128)} (ite (bvugt T {w128(MAX64)}) {w128(MAX64)} T))
+       (=> (bvule tb mb) (bvule (satMul tb #x0000000000020000) (satMul mb #x0000000000020000)))))""",
+    sources=src(BLOB_FEE, "fromConfig"),
+))
+
+theorem(Theorem(
+    name="excess_blob_gas_reserve_path_bounded_by_parent_total",
+    claim="""For ALL u64 parent_excess, parent_blob_gas_used, target_blobs and max_blobs != 0 (no config validation):
+  delta = max -| target <= max, so scaled = used * delta / max <= used; the u128 sum never
+  overflows, and the EIP-7918 reserve excess lies in [parent_excess, saturate(parent_excess + used)].""",
+    logic="QF_NIA",
+    decls=f"""(declare-const pe Int) (declare-const pu Int) (declare-const tb Int) (declare-const mb Int)
+(define-fun saturateU64 ((v Int)) Int (ite (> v {MAX64}) {MAX64} v))
+(define-fun delta () Int (ite (>= mb tb) (- mb tb) 0))
+(define-fun scaled () Int (div (* pu delta) mb))
+(define-fun reserve () Int (saturateU64 (+ pe scaled)))""",
+    hyps=[("u64 bounds and max_blobs != 0 (reserve branch guard)", f"(and (>= pe 0) (<= pe {MAX64}) (>= pu 0) (<= pu {MAX64}) (>= tb 0) (<= tb {MAX64}) (> mb 0) (<= mb {MAX64}))")],
+    goal="""(and (<= delta mb)
+     (<= scaled pu)
+     (>= reserve pe)
+     (<= reserve (saturateU64 (+ pe pu))))""",
+    sources=src(BLOB_FEE, "calcExcessBlobGas"),
+    solver="z3",
+))
+
+# ===========================================================================
+# 14. Chain Store Keys, Reorg Sweep & Chain Import RLP Bounds
+# ===========================================================================
+
+theorem(Theorem(
+    name="chainstore_canonical_key_bytewise_order_equals_number_order",
+    claim="""For ALL u64 block numbers a, b: the 9-byte canonicalHashKey ('c' || be64(n)) and the 8-byte
+  encodeU64 log-bloom key compare under std.mem.order (byte-by-byte, first difference wins)
+  exactly as a < b, and both encodings are injective; number-keyed range scans and reorg
+  deletions therefore visit heights in numeric order.""",
+    logic="QF_BV",
+    decls="(declare-const a U64) (declare-const b U64)\n" + lex_lt("lex9", 9) + "\n" + lex_lt("lex8", 8) + """
+(define-fun ck ((n U64)) (_ BitVec 72) (concat #x63 n))""",
+    hyps=[],
+    goal="""(and (= (lex9 (ck a) (ck b)) (bvult a b))
+     (= (lex8 a b) (bvult a b))
+     (= (= (ck a) (ck b)) (= a b)))""",
+    sources=src(CHAINSTORE, "canonicalHashKey", "encodeU64"),
+))
+
+theorem(Theorem(
+    name="chainstore_header_and_td_keys_number_major_order",
+    claim="""For ALL u64 numbers and 256-bit hashes: the 41-byte headerKey/tdKey (prefix || be64(number) || hash)
+  orders number-major under byte-wise std.mem.order: a lower number sorts first regardless of hash,
+  equal numbers order by hash bytes, and keys are injective in (number, hash).""",
+    logic="QF_BV",
+    decls="(declare-const na U64) (declare-const nb U64) (declare-const ha Word) (declare-const hb Word)\n"
+          + lex_lt("lex41", 41) + """
+(define-fun hk ((n U64) (h Word)) (_ BitVec 328) (concat #x68 n h))""",
+    hyps=[],
+    goal="""(and (=> (bvult na nb) (lex41 (hk na ha) (hk nb hb)))
+     (=> (= na nb) (= (lex41 (hk na ha) (hk nb hb)) (bvult ha hb)))
+     (= (= (hk na ha) (hk nb hb)) (and (= na nb) (= ha hb))))""",
+    sources=src(CHAINSTORE, "headerKey", "tdKey"),
+))
+
+theorem(Theorem(
+    name="chainstore_reorg_orphan_sweep_loop_no_overflow_exact_heights",
+    claim="""For ALL u64 new_head.number < 2^64 - 1 and old_head_number < 2^64 - 1 (promoteCanonicalChain):
+  n starts at new_head + 1 without overflow; every iterated height n (new_head + 1 <= n <= old_max)
+  lies strictly above the new head (retained canonical heights are never deleted) and n += 1 never
+  wraps; the loop deletes exactly max(old_max - new_head, 0) heights.""",
+    logic="QF_BV",
+    decls="(declare-const nh U64) (declare-const om U64) (declare-const n U64)",
+    hyps=[
+        ("new head below u64 max", f"(bvult nh {w64(MAX64)})"),
+        ("old head below u64 max", f"(bvult om {w64(MAX64)})"),
+        ("loop invariant new_head + 1 <= n <= old_max + 1 (or n = new_head + 1)",
+         f"(and (bvuge n (bvadd nh {w64(1)})) (or (bvule n (bvadd om {w64(1)})) (= n (bvadd nh {w64(1)}))))"),
+    ],
+    goal=f"""(let ((n0 (bvadd nh {w64(1)})))
+  (and (bvugt n0 nh)
+       (=> (bvule n om) (and (bvugt n nh) (bvugt (bvadd n {w64(1)}) n) (bvule (bvadd n {w64(1)}) (bvadd om {w64(1)}))))
+       (= (ite (bvule n0 om) (bvadd (bvsub om n0) {w64(1)}) {w64(0)})
+          (ite (bvugt om nh) (bvsub om nh) {w64(0)}))))""",
+    sources=src(CHAINSTORE, "promoteCanonicalChain"),
+))
+
+
+def _rlp_u64_decls() -> str:
+    lines = ["(declare-const la (_ BitVec 8)) (declare-const lb (_ BitVec 8))"]
+    for p in "ab":
+        for i in range(8):
+            lines.append(f"(declare-const {p}{i} (_ BitVec 8))")
+    lines.append("; parseRlpU64: reject len > 8 or a leading zero byte; value = (value << 8) | byte over the first len bytes")
+    for p in "ab":
+        lines.append(f"(define-fun {p}v0 () U64 {w64(0)})")
+        for i in range(8):
+            lines.append(f"(define-fun {p}v{i + 1} () U64 (ite (bvult #x{i:02x} l{p}) "
+                         f"(bvor (bvshl {p}v{i} {w64(8)}) ((_ zero_extend 56) {p}{i})) {p}v{i}))")
+        lines.append(f"(define-fun ok{p} () Bool (and (bvule l{p} #x08) (=> (bvugt l{p} #x00) (not (= {p}0 #x00)))))")
+    return "\n".join(lines)
+
+
+theorem(Theorem(
+    name="chain_import_parse_rlp_u64_canonical_and_injective",
+    claim="""For ALL byte strings of length <= 8 (2^64+ inputs per side): parseRlpU64 accepts only canonical
+  encodings (no leading zero), and two accepted encodings decode to the same u64 iff they have the
+  same length and identical bytes (no aliasing of header numbers, gas fields, or timestamps).""",
+    logic="QF_BV",
+    decls=_rlp_u64_decls(),
+    hyps=[("both inputs accepted", "(and oka okb)"), ("same decoded value", "(= av8 bv8)")],
+    goal="(and (= la lb) " + " ".join(f"(=> (bvult #x{i:02x} la) (= a{i} b{i}))" for i in range(8)) + ")",
+    sources=src(CHAIN_IMPORT, "parseRlpU64"),
+))
+
+theorem(Theorem(
+    name="chain_import_sized_span_checked_bounds_exact",
+    claim="""For ALL usize start, prefix_len in [1, 9], payload_len and bytes.len (sizedSpan):
+  the span is accepted iff start + prefix_len + payload_len <= bytes.len in unbounded arithmetic,
+  and an accepted span satisfies start < payload_start <= payload_end = end <= bytes.len.""",
+    logic="QF_BV",
+    decls=f"""(declare-const start U64) (declare-const pfx U64) (declare-const plen U64) (declare-const blen U64)
+(define-fun ps128 () (_ BitVec 128) (bvadd {zext("start", 64, 128)} {zext("pfx", 64, 128)}))
+(define-fun add1Ok () Bool (bvule ps128 {w128(MAX64)}))
+(define-fun ps () U64 (bvadd start pfx))
+(define-fun add2Ok () Bool (bvule (bvadd {zext("ps", 64, 128)} {zext("plen", 64, 128)}) {w128(MAX64)}))
+(define-fun pe () U64 (bvadd ps plen))
+(define-fun accepted () Bool (and add1Ok add2Ok (bvule pe blen)))""",
+    hyps=[("prefix_len in [1, 9]", f"(and (bvuge pfx {w64(1)}) (bvule pfx {w64(9)}))")],
+    goal=f"""(and (= accepted (bvule (bvadd {zext("start", 64, 128)} {zext("pfx", 64, 128)} {zext("plen", 64, 128)}) {zext("blen", 64, 128)}))
+     (=> accepted (and (bvult start ps) (bvule ps pe) (bvule pe blen))))""",
+    sources=src(CHAIN_IMPORT, "sizedSpan"),
+))
+
+theorem(Theorem(
+    name="chain_import_item_span_prefix_arithmetic_total_and_canonical",
+    claim="""For ALL 256 RLP prefix bytes (itemSpan): every usize subtraction (prefix - 0x80/0xb7/0xc0/0xf7) is
+  taken only in its own range and never underflows; short string/list lengths are in [0, 55]; long-form
+  len_of_len is in [1, 8] so parseLength's `len_of_len > @sizeOf(usize)` rejection is unreachable on 64-bit;
+  and every short-form length is < 56, the bound parseLength requires long forms to meet (disjoint forms).""",
+    logic="QF_BV",
+    decls=f"""(declare-const p (_ BitVec 8))
+(define-fun P () U64 ((_ zero_extend 56) p))""",
+    hyps=[],
+    goal=f"""(and (=> (and (bvugt p #x7f) (bvule p #xb7)) (and (bvuge P {w64(0x80)}) (bvule (bvsub P {w64(0x80)}) {w64(55)})))
+     (=> (and (bvugt p #xb7) (bvule p #xbf)) (and (bvuge (bvsub P {w64(0xb7)}) {w64(1)}) (bvule (bvsub P {w64(0xb7)}) {w64(8)})))
+     (=> (and (bvugt p #xbf) (bvule p #xf7)) (and (bvuge P {w64(0xc0)}) (bvule (bvsub P {w64(0xc0)}) {w64(55)})))
+     (=> (bvugt p #xf7) (and (bvuge (bvsub P {w64(0xf7)}) {w64(1)}) (bvule (bvsub P {w64(0xf7)}) {w64(8)})))
+     (=> (and (bvugt p #x7f) (bvule p #xb7)) (bvult (bvsub P {w64(0x80)}) {w64(56)}))
+     (=> (and (bvugt p #xbf) (bvule p #xf7)) (bvult (bvsub P {w64(0xc0)}) {w64(56)})))""",
+    sources=src(CHAIN_IMPORT, "itemSpan", "parseLength"),
+))
+
+
+# ===========================================================================
 # Runner, Pin Checker, and Solver Driver
 # ===========================================================================
 
 
-def collect_pins() -> Dict[str, str]:
+def collect_pins(root: Path = REPO) -> Dict[str, str]:
     pins: Dict[str, str] = {}
     for thm in THEOREMS:
         for ref in thm.sources:
             key = f"{ref.path}::{ref.fn}"
             if key not in pins:
-                pins[key] = fn_hash(ref)
+                pins[key] = fn_hash(ref, root)
     return dict(sorted(pins.items()))
 
 
-def check_pins(update: bool) -> Tuple[bool, List[str]]:
-    current = collect_pins()
-    if update:
-        PINS_FILE.write_text(json.dumps(current, indent=2, sort_keys=True) + "\n")
-        return True, [f"Updated {len(current)} source-function pins in {PINS_FILE.relative_to(REPO)}"]
-    if not PINS_FILE.exists():
-        return False, [f"Missing {PINS_FILE.relative_to(REPO)}; run with --update-pins after reviewing models."]
-    saved = json.loads(PINS_FILE.read_text())
+def pin_diffs(current: Dict[str, str], saved: Dict[str, str]) -> List[str]:
     diffs: List[str] = []
     for k, v in current.items():
         if k not in saved:
@@ -1536,8 +2627,67 @@ def check_pins(update: bool) -> Tuple[bool, List[str]]:
             diffs.append(f"DRIFT in {k}: pinned={saved[k]} current={v}")
     for k in saved:
         if k not in current:
-            diffs.append(f"STALE pin in {PINS_FILE.name}: {k}")
+            diffs.append(f"STALE pin: {k}")
+    return diffs
+
+
+def check_pins(update: bool, pins_file: Path = PINS_FILE, root: Path = REPO) -> Tuple[bool, List[str]]:
+    """Exact comparison of model_pins.json against the hashed Zig bodies: any drift,
+    unpinned function, or stale pin fails. A missing pin file is never regenerated silently."""
+    current = collect_pins(root)
+    if update:
+        pins_file.write_text(json.dumps(current, indent=2, sort_keys=True) + "\n")
+        return True, [f"Updated {len(current)} source-function pins in {pins_file.name}"]
+    if not pins_file.exists():
+        return False, [f"Missing {pins_file.name}; review the models and run --update-pins."]
+    saved = json.loads(pins_file.read_text())
+    diffs = pin_diffs(current, saved)
     return len(diffs) == 0, diffs
+
+
+def expected_proofs(theorems: Sequence[Theorem]) -> Dict[str, str]:
+    """Every generated proof file, keyed by its path relative to proofs/."""
+    out: Dict[str, str] = {}
+    for thm in theorems:
+        out[f"{thm.name}.smt2"] = thm.render(vacuity=False)
+        if thm.hyps:
+            out[f"vacuity/{thm.name}.vacuity.smt2"] = thm.render(vacuity=True)
+    return out
+
+
+def committed_proofs(proofs_dir: Path) -> Dict[str, Path]:
+    found: Dict[str, Path] = {}
+    if proofs_dir.is_dir():
+        for path in proofs_dir.rglob("*"):
+            if path.is_file():
+                found[path.relative_to(proofs_dir).as_posix()] = path
+    return found
+
+
+def proof_diffs(expected: Dict[str, str], proofs_dir: Path) -> List[str]:
+    """Read-only comparison of committed proof files against in-memory regeneration."""
+    diffs: List[str] = []
+    committed = committed_proofs(proofs_dir)
+    for rel, text in sorted(expected.items()):
+        path = committed.get(rel)
+        if path is None:
+            diffs.append(f"MISSING committed proof: {rel}")
+        elif path.read_text() != text:
+            diffs.append(f"STALE committed proof (differs from generator): {rel}")
+    for rel in sorted(committed):
+        if rel not in expected:
+            diffs.append(f"EXTRA committed file not produced by the generator: {rel}")
+    return diffs
+
+
+def write_proofs(expected: Dict[str, str], proofs_dir: Path, purge: bool) -> None:
+    (proofs_dir / "vacuity").mkdir(parents=True, exist_ok=True)
+    if purge:
+        for rel, path in committed_proofs(proofs_dir).items():
+            if rel not in expected:
+                path.unlink()
+    for rel, text in expected.items():
+        (proofs_dir / rel).write_text(text)
 
 
 def solve_file(solver: str, path: Path, timeout_s: int) -> Tuple[str, float, str]:
@@ -1556,96 +2706,33 @@ def solve_file(solver: str, path: Path, timeout_s: int) -> Tuple[str, float, str
     return first, dt, out
 
 
-def main() -> int:
-    ap = argparse.ArgumentParser(description="ZEVM standalone SMT-LIB2 formal verification suite")
-    ap.add_argument("--solver", choices=["auto", "bitwuzla", "z3", "both"], default="auto")
-    ap.add_argument("--update-pins", action="store_true", help="Write current Zig function hashes to model_pins.json")
-    ap.add_argument("--write-only", action="store_true", help="Generate .smt2 files without invoking solvers")
-    ap.add_argument("--filter", type=str, default="", help="Only run theorems matching substring")
-    ap.add_argument("--timeout", type=int, default=30, help="Per-query solver timeout in seconds")
-    ap.add_argument("--jobs", type=int, default=8, help="Parallel solver workers")
-    args = ap.parse_args()
-
-    # Check unique theorem names
-    seen = set()
-    for thm in THEOREMS:
-        if thm.name in seen:
-            print(f"ERROR: duplicate theorem name {thm.name}", file=sys.stderr)
-            return 2
-        seen.add(thm.name)
-
-    pins_ok, pin_msgs = check_pins(args.update_pins)
-    for m in pin_msgs:
-        print(f"[pins] {m}")
-    if not pins_ok:
-        return 1
-
-    PROOFS.mkdir(parents=True, exist_ok=True)
-    vac_dir = PROOFS / "vacuity"
-    vac_dir.mkdir(parents=True, exist_ok=True)
-
-    selected = [t for t in THEOREMS if args.filter in t.name]
-    if not selected:
-        print(f"ERROR: no theorems matched --filter={args.filter!r}", file=sys.stderr)
-        return 2
-
-    # Clean stale proof files when running unfiltered
-    if not args.filter:
-        valid_main = {f"{t.name}.smt2" for t in selected}
-        valid_vac = {f"{t.name}.vacuity.smt2" for t in selected if t.hyps}
-        for p in PROOFS.glob("*.smt2"):
-            if p.name not in valid_main:
-                p.unlink()
-        for p in vac_dir.glob("*.smt2"):
-            if p.name not in valid_vac:
-                p.unlink()
-
-    jobs: List[Tuple[str, Path, str, int, str]] = []
-    for thm in selected:
-        main_path = PROOFS / f"{thm.name}.smt2"
-        main_path.write_text(thm.render(vacuity=False))
-        jobs.append((thm.name, main_path, "unsat", max(args.timeout, thm.timeout), thm.solver))
-        if thm.hyps:
-            vac_path = vac_dir / f"{thm.name}.vacuity.smt2"
-            vac_path.write_text(thm.render(vacuity=True))
-            jobs.append((f"{thm.name} [vacuity]", vac_path, "sat", max(args.timeout, thm.timeout), thm.solver))
-
-    if args.write_only:
-        print(f"[smt] wrote {len(selected)} theorems ({len(jobs)} queries) to {PROOFS.relative_to(REPO)}")
-        return 0
-
-    if args.solver == "auto":
+def pick_solvers(choice: str) -> Optional[List[str]]:
+    if choice == "auto":
         if shutil.which("bitwuzla"):
-            solvers = ["bitwuzla"]
-        elif shutil.which("z3"):
-            solvers = ["z3"]
-        else:
-            print("ERROR: neither bitwuzla nor z3 found in PATH", file=sys.stderr)
-            return 2
-    elif args.solver == "both":
-        solvers = ["bitwuzla", "z3"]
-        for s in solvers:
-            if not shutil.which(s):
-                print(f"ERROR: solver `{s}` not found in PATH", file=sys.stderr)
-                return 2
-    else:
-        solvers = [args.solver]
-        if not shutil.which(args.solver):
-            print(f"ERROR: solver `{args.solver}` not found in PATH", file=sys.stderr)
-            return 2
+            return ["bitwuzla"]
+        if shutil.which("z3"):
+            return ["z3"]
+        print("ERROR: neither bitwuzla nor z3 found in PATH", file=sys.stderr)
+        return None
+    solvers = ["bitwuzla", "z3"] if choice == "both" else [choice]
+    for s in solvers:
+        if not shutil.which(s):
+            print(f"ERROR: solver `{s}` not found in PATH", file=sys.stderr)
+            return None
+    return solvers
 
-    t_start = time.monotonic()
+
+def run_jobs(jobs: List[Tuple[str, Path, str, int, str]], solvers: List[str], both: bool, workers: int) -> Tuple[int, int]:
     total_queries = 0
     failed = 0
-
     for solver in solvers:
         work = [
             (label, path, expected, tmo, forced or solver)
             for (label, path, expected, tmo, forced) in jobs
-            if not (args.solver == "both" and forced and forced != solver)
+            if not (both and forced and forced != solver)
         ]
         print(f"[smt] running {len(work)} queries with {solver}...")
-        with concurrent.futures.ThreadPoolExecutor(max_workers=args.jobs) as pool:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
             futs = {
                 pool.submit(solve_file, s, p, tmo): (label, expected, s)
                 for (label, p, expected, tmo, s) in work
@@ -1658,10 +2745,252 @@ def main() -> int:
                     print(f"  [PASS] {label:58s} ({s}: {res} in {dt:.3f}s)")
                 else:
                     failed += 1
-                    print(f"  [FAIL] {label:58s} ({s}: got {res!r}, want {expected!r} in {dt:.3f}s) {detail[:200]}")
+                    print(f"  [FAIL] {label:58s} ({s}: got {res!r}, want {expected!r} in {dt:.3f}s) {detail[:400]}")
+    return total_queries, failed
 
+
+def build_jobs(theorems: Sequence[Theorem], proofs_dir: Path, timeout: int) -> List[Tuple[str, Path, str, int, str]]:
+    jobs: List[Tuple[str, Path, str, int, str]] = []
+    for thm in theorems:
+        tmo = max(timeout, thm.timeout)
+        jobs.append((thm.name, proofs_dir / f"{thm.name}.smt2", "unsat", tmo, thm.solver))
+        if thm.hyps:
+            vac = proofs_dir / "vacuity" / f"{thm.name}.vacuity.smt2"
+            jobs.append((f"{thm.name} [vacuity]", vac, "sat", tmo, thm.solver))
+    return jobs
+
+
+def tree_digest(paths: Sequence[Path]) -> str:
+    h = hashlib.sha256()
+    for base in paths:
+        files = sorted(p for p in base.rglob("*") if p.is_file()) if base.is_dir() else [base]
+        for f in files:
+            h.update(str(f).encode())
+            h.update(f.read_bytes())
+    return h.hexdigest()
+
+
+def _mutate_fn_body(root: Path, ref: SourceRef) -> None:
+    """Insert a statement right after the opening brace of the modeled function body under `root`."""
+    path = root / ref.path
+    text = path.read_text()
+    _, body = extract_fn(ref, root)
+    body_open = text.index(body) + _body_open_offset(body)
+    path.write_text(text[: body_open + 1] + "\n    _ = 0; // self-test mutation" + text[body_open + 1 :])
+
+
+def _body_open_offset(body: str) -> int:
+    """Offset of the function body `{` within an extracted function text (matches its last `}`)."""
+    depth = 0
+    for i in range(len(body) - 1, -1, -1):
+        if body[i] == "}":
+            depth += 1
+        elif body[i] == "{":
+            depth -= 1
+            if depth == 0:
+                return i
+    raise LookupError("no body brace")
+
+
+def self_test() -> int:
+    """Fail-closed tests on temporary copies; never writes the real repo."""
+    import tempfile
+
+    results: List[Tuple[str, bool, str]] = []
+
+    def record(name: str, ok: bool, detail: str) -> None:
+        results.append((name, ok, detail))
+        print(f"  [{'PASS' if ok else 'FAIL'}] {name}: {detail}")
+
+    guarded = [PINS_FILE, PROOFS] + sorted({REPO / r.path for t in THEOREMS for r in t.sources})
+    before = tree_digest(guarded)
+    expected = expected_proofs(THEOREMS)
+    refs = sorted({r for t in THEOREMS for r in t.sources}, key=lambda r: (r.path, r.fn))
+    print(f"[self-test] {len(THEOREMS)} theorems, {len(refs)} pinned functions, {len(expected)} proof files")
+
+    with tempfile.TemporaryDirectory(prefix="zevm-smt-selftest-") as tmp_s:
+        tmp = Path(tmp_s)
+        saved = json.loads(PINS_FILE.read_text())
+
+        # Control: the committed pins and proofs pass, so every failure below is caused by the mutation.
+        ok, msgs = check_pins(False, PINS_FILE, REPO)
+        record("control: committed pins match", ok, f"{len(msgs)} diffs")
+        diffs = proof_diffs(expected, PROOFS)
+        record("control: committed proofs match generator", not diffs, f"{len(diffs)} diffs")
+
+        # (i) A mutated pin hash fails.
+        pins_i = tmp / "pins_i.json"
+        key = sorted(saved)[0]
+        bad = dict(saved)
+        bad[key] = ("0" if bad[key][0] != "0" else "1") + bad[key][1:]
+        pins_i.write_text(json.dumps(bad))
+        ok, msgs = check_pins(False, pins_i, REPO)
+        record("(i) mutated pin hash fails", not ok and any("DRIFT" in m and key in m for m in msgs), "; ".join(msgs[:2]))
+
+        # (ii) A mutated modeled function body fails, for one function per pinned source file.
+        src_root = tmp / "src_copy"
+        for rel in sorted({r.path for r in refs}):
+            dst = src_root / rel
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            dst.write_text((REPO / rel).read_text())
+        ok, msgs = check_pins(False, PINS_FILE, src_root)
+        record("(ii) control: unmodified source copy matches pins", ok, f"{len(msgs)} diffs")
+        firsts: Dict[str, SourceRef] = {}
+        for r in refs:
+            firsts.setdefault(r.path, r)
+        caught = 0
+        for r in firsts.values():
+            rel_copy = src_root / r.path
+            original = rel_copy.read_text()
+            _mutate_fn_body(src_root, r)
+            _source_cache.clear()
+            ok, msgs = check_pins(False, PINS_FILE, src_root)
+            if not ok and any("DRIFT" in m and f"{r.path}::{r.fn}" in m for m in msgs):
+                caught += 1
+            else:
+                record(f"(ii) body mutation of {r.path}::{r.fn} fails", False, "mutation NOT detected")
+            rel_copy.write_text(original)
+            _source_cache.clear()
+        record("(ii) mutated function bodies fail", caught == len(firsts), f"{caught}/{len(firsts)} files caught")
+
+        # (ii-b) A body edit after a brace-bearing return type (`error{...}!T {`) is still caught.
+        brace_refs = [
+            r for r in refs
+            if re.search(r"\b(error|struct)\s*\{", extract_fn(r)[1][: _body_open_offset(extract_fn(r)[1])])
+        ]
+        if brace_refs:
+            r = brace_refs[0]
+            original = (src_root / r.path).read_text()
+            _mutate_fn_body(src_root, r)
+            _source_cache.clear()
+            ok, msgs = check_pins(False, PINS_FILE, src_root)
+            record(f"(ii-b) body edit after brace return type ({r.fn}) fails", not ok, "; ".join(msgs[:1]))
+            (src_root / r.path).write_text(original)
+            _source_cache.clear()
+
+        # (iii) Tampered, missing, and extra committed .smt2 files fail --check.
+        def proofs_copy(name: str) -> Path:
+            dst = tmp / name
+            for rel, path in committed_proofs(PROOFS).items():
+                (dst / rel).parent.mkdir(parents=True, exist_ok=True)
+                (dst / rel).write_text(path.read_text())
+            return dst
+
+        rel0 = sorted(expected)[0]
+        d = proofs_copy("proofs_tamper")
+        (d / rel0).write_text((d / rel0).read_text().replace("(check-sat)", "(assert false)\n(check-sat)"))
+        diffs = proof_diffs(expected, d)
+        record("(iii) tampered committed .smt2 fails", any(rel0 in x for x in diffs), "; ".join(diffs[:1]))
+        d = proofs_copy("proofs_missing")
+        (d / rel0).unlink()
+        diffs = proof_diffs(expected, d)
+        record("(iii) missing committed .smt2 fails", any("MISSING" in x for x in diffs), "; ".join(diffs[:1]))
+        d = proofs_copy("proofs_extra")
+        (d / "vacuity" / "zz_stale.vacuity.smt2").write_text("(check-sat)\n")
+        diffs = proof_diffs(expected, d)
+        record("(iii) extra stale .smt2 fails", any("EXTRA" in x for x in diffs), "; ".join(diffs[:1]))
+
+        # (iv) A stale extra pin and a missing pin file fail.
+        pins_iv = tmp / "pins_iv.json"
+        extra = dict(saved)
+        extra["src/removed.zig::gone"] = "0123456789abcdef"
+        pins_iv.write_text(json.dumps(extra))
+        ok, msgs = check_pins(False, pins_iv, REPO)
+        record("(iv) stale extra pin fails", not ok and any("STALE" in m for m in msgs), "; ".join(msgs[:1]))
+        pins_missing = tmp / "absent.json"
+        ok, msgs = check_pins(False, pins_missing, REPO)
+        record("(iv) missing pin file fails", not ok, "; ".join(msgs[:1]))
+        dropped = dict(saved)
+        dropped.pop(key)
+        pins_drop = tmp / "pins_drop.json"
+        pins_drop.write_text(json.dumps(dropped))
+        ok, msgs = check_pins(False, pins_drop, REPO)
+        record("(iv) unpinned modeled function fails", not ok and any("UNPINNED" in m for m in msgs), "; ".join(msgs[:1]))
+
+    _source_cache.clear()
+    after = tree_digest(guarded)
+    record("real repo files untouched", before == after, "sha256 of pins, proofs and modeled sources unchanged")
+    failed = [n for n, ok, _ in results if not ok]
+    print(f"[self-test] summary: {len(results) - len(failed)}/{len(results)} checks passed")
+    return 1 if failed else 0
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="ZEVM standalone SMT-LIB2 formal verification suite")
+    ap.add_argument("--solver", choices=["auto", "bitwuzla", "z3", "both"], default="auto")
+    ap.add_argument("--update-pins", action="store_true", help="Write current Zig function hashes to model_pins.json")
+    ap.add_argument("--write-only", action="store_true", help="Generate .smt2 files without invoking solvers")
+    ap.add_argument("--check", action="store_true",
+                    help="Read-only CI mode: exact pins, committed proofs identical to the generator, then solve")
+    ap.add_argument("--self-test", action="store_true", help="Prove the suite fails closed on temporary copies")
+    ap.add_argument("--filter", type=str, default="", help="Only run theorems matching substring")
+    ap.add_argument("--timeout", type=int, default=30, help="Per-query solver timeout in seconds")
+    ap.add_argument("--jobs", type=int, default=8, help="Parallel solver workers")
+    args = ap.parse_args()
+
+    seen = set()
+    for thm in THEOREMS:
+        if thm.name in seen:
+            print(f"ERROR: duplicate theorem name {thm.name}", file=sys.stderr)
+            return 2
+        seen.add(thm.name)
+
+    if args.self_test:
+        return self_test()
+
+    if args.check:
+        if args.update_pins or args.write_only or args.filter:
+            print("ERROR: --check is read-only and cannot be combined with --update-pins, --write-only or --filter",
+                  file=sys.stderr)
+            return 2
+        pins_ok, pin_msgs = check_pins(False)
+        for m in pin_msgs:
+            print(f"[check] pin: {m}")
+        diffs = proof_diffs(expected_proofs(THEOREMS), PROOFS)
+        for d in diffs:
+            print(f"[check] proof: {d}")
+        n_pins = len(collect_pins())
+        if not pins_ok or diffs:
+            print(f"[check] FAILED: {len(pin_msgs) if not pins_ok else 0} pin problem(s), {len(diffs)} proof file problem(s)")
+            return 1
+        print(f"[check] pins OK ({n_pins} functions); committed proofs identical to generator "
+              f"({len(expected_proofs(THEOREMS))} files)")
+        solvers = pick_solvers(args.solver)
+        if solvers is None:
+            return 2
+        jobs = build_jobs(THEOREMS, PROOFS, args.timeout)
+        t_start = time.monotonic()
+        total, failed = run_jobs(jobs, solvers, args.solver == "both", args.jobs)
+        print(f"[smt] summary: {total - failed}/{total} queries passed across {len(THEOREMS)} theorems "
+              f"({time.monotonic() - t_start:.2f}s)")
+        return 1 if failed else 0
+
+    pins_ok, pin_msgs = check_pins(args.update_pins)
+    for m in pin_msgs:
+        print(f"[pins] {m}")
+    if not pins_ok:
+        return 1
+
+    selected = [t for t in THEOREMS if args.filter in t.name]
+    if not selected:
+        print(f"ERROR: no theorems matched --filter={args.filter!r}", file=sys.stderr)
+        return 2
+
+    # Purge stale proof files only when running unfiltered.
+    write_proofs(expected_proofs(selected), PROOFS, purge=not args.filter)
+    jobs = build_jobs(selected, PROOFS, args.timeout)
+
+    if args.write_only:
+        print(f"[smt] wrote {len(selected)} theorems ({len(jobs)} queries) to {PROOFS.relative_to(REPO)}")
+        return 0
+
+    solvers = pick_solvers(args.solver)
+    if solvers is None:
+        return 2
+    t_start = time.monotonic()
+    total, failed = run_jobs(jobs, solvers, args.solver == "both", args.jobs)
     elapsed = time.monotonic() - t_start
-    print(f"[smt] summary: {total_queries - failed}/{total_queries} queries passed across {len(selected)} theorems ({elapsed:.2f}s)")
+    print(f"[smt] summary: {total - failed}/{total} queries passed across {len(selected)} theorems ({elapsed:.2f}s)")
     return 1 if failed else 0
 
 

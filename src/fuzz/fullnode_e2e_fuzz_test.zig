@@ -466,6 +466,8 @@ test "fuzz: FullNode cold reopen preserves exact account, storage, code, and his
             "\x00\x01\x10\x02\x01\x05\x00\x01\x20\x04\x01\x00",
             // Regression from havoc seed 12885326134: deleteAccount + same-block recreate
             "\xc7\x93\x4c\xd9\xaf\x9b\x4d\x41\xc3\x36\xa5\x51\x61\xd4\xc4\xe6\xb4\x3e\x3c\x22\x3f\x21\xa0\x99",
+            // Regression from havoc seed 6504700129546403853: setCode in block 1, then deleteAccount + setBalance in block 2
+            "\x00\x00\x00\xf3\x00\x00\x00\x01\x00\x20\x00\x00\x00\x1d\xac\x00\x64\xac\x00\x64",
         },
     });
 }

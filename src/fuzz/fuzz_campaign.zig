@@ -9,7 +9,11 @@
 //!
 //! Example:
 //!   zig build fuzz-campaign -Doptimize=ReleaseSafe -- --seconds=60 --threads=16
-//!   zig build fuzz-campaign -Doptimize=ReleaseSafe -- --iters=20000 --target=pathtrie_diff --seed=42
+//!   zig build fuzz-campaign -Doptimize=ReleaseSafe -- --iters 20000 --target pathtrie_diff --seed 42
+//!
+//! Flags take `--flag=value` or `--flag value`. Unknown or malformed flags exit 2
+//! with usage. The run exits 1 on any failure or leak and always ends with one
+//! `zevm-fuzz-campaign-summary` line listing per-target iteration counts.
 const std = @import("std");
 
 pub const std_options: std.Options = .{
@@ -25,6 +29,7 @@ const snap_fuzz = @import("snapsync_flat_fuzz_test.zig");
 const p2p_fuzz = @import("p2p_protocol_fuzz_test.zig");
 const fullnode_fuzz = @import("fullnode_e2e_fuzz_test.zig");
 const prewarm_fuzz = @import("prewarm_dao_premerge_fuzz_test.zig");
+const oom_audit = @import("memory_oom_audit_fuzz_test.zig");
 
 const TargetFn = *const fn (std.mem.Allocator, []const u8) anyerror!void;
 
@@ -101,6 +106,17 @@ const TARGETS = [_]TargetSpec{
     .{ .name = "dao_extra_data", .weight = 6, .max_len = 96, .func = prewarm_fuzz.runDaoExtraData },
     .{ .name = "premerge_header", .weight = 10, .max_len = 96, .func = prewarm_fuzz.runPreMergeHeaderValidation },
     .{ .name = "premerge_ommers", .weight = 8, .max_len = 96, .func = prewarm_fuzz.runPreMergeOmmers },
+    // Engine API, RLP / transactions, RPC parse, C ABI delegates
+    .{ .name = "engine_api_raw", .weight = 3, .max_len = 384, .func = oom_audit.runEngineApiRaw },
+    .{ .name = "engine_api_flow", .weight = 1, .max_len = 96, .func = oom_audit.runEngineFlowHavoc },
+    .{ .name = "tx_codec", .weight = 12, .max_len = 256, .func = oom_audit.runTxCodecHavoc },
+    .{ .name = "rlp_p2p_messages", .weight = 10, .max_len = 256, .func = oom_audit.runP2pMessagesHavoc },
+    .{ .name = "rlp_pathtrie_codec", .weight = 8, .max_len = 192, .func = oom_audit.runPathtrieCodecHavoc },
+    .{ .name = "rpc_parse", .weight = 10, .max_len = 256, .func = oom_audit.runRpcParseHavoc },
+    .{ .name = "c_abi_delegates", .weight = 8, .max_len = 384, .func = oom_audit.runCAbiDelegatesHavoc },
+    .{ .name = "c_abi_pipeline_raw", .weight = 10, .max_len = 384, .func = oom_audit.runCAbiPipelineRaw },
+    // FailingAllocator havoc: fuzzer-chosen target, fail index, and input
+    .{ .name = "oom_havoc", .weight = 24, .max_len = 192, .func = oom_audit.runOomHavoc },
 };
 
 const MAX_BUF_LEN: usize = 512;
@@ -112,6 +128,8 @@ const SEED_TEMPLATES = [_][]const u8{
     "e2\x00\x00\x00\x00\x00\x00",
     "\x00\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0a\x0b\x0c\x0d\x0e\x0f",
     "\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x00\x00\x1d\x4c\x00dao-hard-fork",
+    "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"eth_chainId\",\"params\":[]}",
+    "[\"0x0102\",\"latest\",{\"headBlockHash\":\"0x00\"},null]",
 };
 
 const INTERESTING_BYTES = [_]u8{
@@ -281,6 +299,116 @@ fn workerMain(cfg: WorkerConfig) void {
     }
 }
 
+const usage =
+    \\usage: zevm-fuzz-campaign [options]
+    \\  --seconds N    run for N seconds (default 15)
+    \\  --iters N      stop after N total iterations (overrides --seconds)
+    \\  --threads N    worker threads (default 4)
+    \\  --seed N       base seed (decimal or 0x hex)
+    \\  --target NAME  run only NAME (see --list)
+    \\  --list         print targets and exit
+    \\  --help         print this help and exit
+    \\Flags accept --flag=value or --flag value.
+    \\
+;
+
+const Options = struct {
+    seconds: ?u64 = 15,
+    max_iters: ?u64 = null,
+    threads: usize = 4,
+    seed: u64 = 0x5a45_564d_f00d_0001,
+    target: ?[]const u8 = null,
+    list: bool = false,
+    help: bool = false,
+};
+
+const ArgError = error{ UnknownArgument, MissingValue, InvalidValue };
+
+fn parseNumber(comptime T: type, flag: []const u8, text: []const u8) ArgError!T {
+    return std.fmt.parseInt(T, text, 0) catch {
+        std.debug.print("invalid value for {s}: '{s}'\n", .{ flag, text });
+        return error.InvalidValue;
+    };
+}
+
+/// Parses `--flag=value` and `--flag value`; rejects anything else.
+fn parseArgs(args: []const []const u8) ArgError!Options {
+    var opts = Options{};
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        const arg = args[i];
+        if (std.mem.eql(u8, arg, "--list")) {
+            opts.list = true;
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) {
+            opts.help = true;
+            continue;
+        }
+        const eq = std.mem.indexOfScalar(u8, arg, '=');
+        const flag = arg[0 .. eq orelse arg.len];
+        const known = [_][]const u8{ "--seconds", "--iters", "--threads", "--seed", "--target" };
+        for (known) |name| {
+            if (std.mem.eql(u8, flag, name)) break;
+        } else {
+            std.debug.print("unknown argument: '{s}'\n", .{arg});
+            return error.UnknownArgument;
+        }
+        const value = if (eq) |at| arg[at + 1 ..] else blk: {
+            i += 1;
+            if (i >= args.len) {
+                std.debug.print("missing value for {s}\n", .{flag});
+                return error.MissingValue;
+            }
+            break :blk args[i];
+        };
+        if (value.len == 0) {
+            std.debug.print("empty value for {s}\n", .{flag});
+            return error.InvalidValue;
+        }
+        if (std.mem.eql(u8, flag, "--seconds")) {
+            opts.seconds = try parseNumber(u64, flag, value);
+        } else if (std.mem.eql(u8, flag, "--iters")) {
+            opts.max_iters = try parseNumber(u64, flag, value);
+        } else if (std.mem.eql(u8, flag, "--threads")) {
+            opts.threads = try parseNumber(usize, flag, value);
+            if (opts.threads == 0) return error.InvalidValue;
+        } else if (std.mem.eql(u8, flag, "--seed")) {
+            opts.seed = try parseNumber(u64, flag, value);
+        } else {
+            opts.target = value;
+        }
+    }
+    if (opts.max_iters != null) opts.seconds = null;
+    return opts;
+}
+
+fn findTarget(name: []const u8) ?usize {
+    for (TARGETS, 0..) |t, i| {
+        if (std.mem.eql(u8, t.name, name)) return i;
+    }
+    return null;
+}
+
+fn printSummary(shared: *const SharedState, opts: Options, secs: f64) void {
+    const total = shared.total_iters.load(.acquire);
+    std.debug.print(
+        "zevm fuzz-campaign complete: targets={d} threads={d} iters={d} ({d:.1} exec/s) elapsed={d:.2}s crashes={d} leaks={d}\n",
+        .{ TARGETS.len, opts.threads, total, @as(f64, @floatFromInt(total)) / secs, secs, shared.crashes.load(.acquire), shared.leaks.load(.acquire) },
+    );
+    std.debug.print("zevm-fuzz-campaign-summary iters={d} failures={d} threads={d} seed={d} elapsed_s={d:.2} per_target=", .{
+        total,
+        shared.crashes.load(.acquire) + shared.leaks.load(.acquire),
+        opts.threads,
+        opts.seed,
+        secs,
+    });
+    for (TARGETS, 0..) |t, i| {
+        std.debug.print("{s}{s}:{d}", .{ if (i == 0) "" else ",", t.name, shared.target_iters[i].load(.acquire) });
+    }
+    std.debug.print("\n", .{});
+}
+
 pub fn main() !void {
     var gpa = std.heap.GeneralPurposeAllocator(.{}){};
     defer _ = gpa.deinit();
@@ -289,58 +417,37 @@ pub fn main() !void {
     const args = try std.process.argsAlloc(allocator);
     defer std.process.argsFree(allocator, args);
 
-    var seconds: ?u64 = 15;
-    var max_iters: ?u64 = null;
-    var threads_count: usize = 4;
-    var seed: u64 = 0x5a45_564d_f00d_0001;
-    var target_filter: ?[]const u8 = null;
-
-    for (args[1..]) |arg| {
-        if (std.mem.startsWith(u8, arg, "--seconds=")) {
-            seconds = try std.fmt.parseInt(u64, arg["--seconds=".len..], 10);
-        } else if (std.mem.startsWith(u8, arg, "--iters=")) {
-            max_iters = try std.fmt.parseInt(u64, arg["--iters=".len..], 10);
-            seconds = null;
-        } else if (std.mem.startsWith(u8, arg, "--threads=")) {
-            threads_count = @max(@as(usize, 1), try std.fmt.parseInt(usize, arg["--threads=".len..], 10));
-        } else if (std.mem.startsWith(u8, arg, "--seed=")) {
-            seed = try std.fmt.parseInt(u64, arg["--seed=".len..], 10);
-        } else if (std.mem.startsWith(u8, arg, "--target=")) {
-            target_filter = arg["--target=".len..];
-        } else if (std.mem.eql(u8, arg, "--list")) {
-            for (TARGETS) |t| std.debug.print("{s} (weight={d})\n", .{ t.name, t.weight });
-            return;
-        }
+    const opts = parseArgs(args[1..]) catch {
+        std.debug.print("{s}", .{usage});
+        std.process.exit(2);
+    };
+    if (opts.help) {
+        std.debug.print("{s}", .{usage});
+        return;
     }
-
-    var only_target: ?usize = null;
-    if (target_filter) |name| {
-        for (TARGETS, 0..) |t, i| {
-            if (std.mem.eql(u8, t.name, name)) {
-                only_target = i;
-                break;
-            }
-        }
-        if (only_target == null) {
-            std.debug.print("Unknown target: {s}\n", .{name});
-            std.process.exit(2);
-        }
+    if (opts.list) {
+        for (TARGETS) |t| std.debug.print("{s} (weight={d})\n", .{ t.name, t.weight });
+        return;
     }
+    const only_target: ?usize = if (opts.target) |name| findTarget(name) orelse {
+        std.debug.print("Unknown target: {s} (see --list)\n", .{name});
+        std.process.exit(2);
+    } else null;
 
     var total_weight: u32 = 0;
     for (TARGETS) |t| total_weight += t.weight;
 
     var shared = SharedState{};
     const start_ns = std.time.nanoTimestamp();
-    const end_ns: ?i128 = if (seconds) |s| start_ns + @as(i128, s) * std.time.ns_per_s else null;
+    const end_ns: ?i128 = if (opts.seconds) |s| start_ns + @as(i128, s) * std.time.ns_per_s else null;
 
-    const threads = try allocator.alloc(std.Thread, threads_count);
+    const threads = try allocator.alloc(std.Thread, opts.threads);
     defer allocator.free(threads);
     for (threads, 0..) |*t, i| {
         t.* = try std.Thread.spawn(.{}, workerMain, .{WorkerConfig{
             .worker_id = i,
-            .base_seed = seed,
-            .max_iters = max_iters,
+            .base_seed = opts.seed,
+            .max_iters = opts.max_iters,
             .end_ns = end_ns,
             .only_target = only_target,
             .total_weight = total_weight,
@@ -350,15 +457,24 @@ pub fn main() !void {
     for (threads) |t| t.join();
 
     const elapsed_ns = @max(@as(i128, 1), std.time.nanoTimestamp() - start_ns);
-    const total = shared.total_iters.load(.acquire);
-    const crashes = shared.crashes.load(.acquire);
-    const leaks = shared.leaks.load(.acquire);
-    const secs = @as(f64, @floatFromInt(elapsed_ns)) / 1e9;
-    const rate = @as(f64, @floatFromInt(total)) / secs;
+    printSummary(&shared, opts, @as(f64, @floatFromInt(elapsed_ns)) / 1e9);
+    if (shared.crashes.load(.acquire) > 0 or shared.leaks.load(.acquire) > 0) std.process.exit(1);
+}
 
-    std.debug.print(
-        "zevm fuzz-campaign complete: targets={d} threads={d} iters={d} ({d:.1} exec/s) elapsed={d:.2}s crashes={d} leaks={d}\n",
-        .{ TARGETS.len, threads_count, total, rate, secs, crashes, leaks },
-    );
-    if (crashes > 0 or leaks > 0) std.process.exit(1);
+test "campaign args accept both flag forms and reject unknown or malformed flags" {
+    const a = try parseArgs(&.{ "--iters", "5000", "--threads=4", "--seed", "0x10", "--target", "tx_codec" });
+    try std.testing.expectEqual(@as(?u64, 5000), a.max_iters);
+    try std.testing.expectEqual(@as(?u64, null), a.seconds);
+    try std.testing.expectEqual(@as(usize, 4), a.threads);
+    try std.testing.expectEqual(@as(u64, 16), a.seed);
+    try std.testing.expectEqualStrings("tx_codec", a.target.?);
+    const b = try parseArgs(&.{"--seconds=120"});
+    try std.testing.expectEqual(@as(?u64, 120), b.seconds);
+    try std.testing.expectError(error.UnknownArgument, parseArgs(&.{"--bogus"}));
+    try std.testing.expectError(error.UnknownArgument, parseArgs(&.{"5000"}));
+    try std.testing.expectError(error.MissingValue, parseArgs(&.{"--iters"}));
+    try std.testing.expectError(error.InvalidValue, parseArgs(&.{"--threads=x"}));
+    try std.testing.expectError(error.InvalidValue, parseArgs(&.{"--threads=0"}));
+    try std.testing.expectError(error.InvalidValue, parseArgs(&.{"--seconds="}));
+    try std.testing.expect(findTarget("oom_havoc") != null);
 }

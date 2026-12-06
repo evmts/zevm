@@ -422,10 +422,12 @@ pub const RpcServer = struct {
             self.active_mutex.lock();
             defer self.active_mutex.unlock();
             std.debug.assert(self.active_connections > 0);
+            // Post before the count drops: once waitForConnections observes
+            // zero, stop() returns and the caller may free `self`.
+            self.connection_slots.post();
             self.active_connections -= 1;
             self.active_cond.broadcast();
         }
-        self.connection_slots.post();
     }
 
     fn waitForConnections(self: *RpcServer) void {
@@ -1851,7 +1853,7 @@ fn handleBatch(
     var item_arena = std.heap.ArenaAllocator.init(item_fb.get());
     defer item_arena.deinit();
 
-    try writer.writer.writeByte('[');
+    writer.writer.writeByte('[') catch return error.OutOfMemory;
     var wrote_response = false;
     for (batch) |request| {
         _ = item_arena.reset(.{ .retain_with_limit = 65536 });
@@ -1889,12 +1891,12 @@ fn handleBatch(
         }
 
         if (wrote_response) {
-            try writer.writer.writeByte(',');
+            writer.writer.writeByte(',') catch return error.OutOfMemory;
         }
 
         if (request.invalid) {
             const err_resp = jsonrpc.envelope.ResponseEnvelope.makeError(null, jsonrpc.envelope.ErrorCode.INVALID_REQUEST, "Invalid Request");
-            try writeResponseJson(&writer.writer, err_resp);
+            writeResponseJson(&writer.writer, err_resp) catch return error.OutOfMemory;
             if (record_metrics) recordRpcMetric("_invalid", jsonrpc.envelope.ErrorCode.INVALID_REQUEST, per_item_parse_ns, 0, 0);
             if (trace_telemetry) logRequestTelemetry(item_allocator, .{
                 .method = "<invalid>",
@@ -1910,7 +1912,7 @@ fn handleBatch(
             const t_ser = if (record_metrics) telemetry.nowNs() else 0;
             switch (raw_res) {
                 .raw_json => |raw| {
-                    try dispatcher.writeRawResultEnvelope(&writer.writer, request.id, raw);
+                    dispatcher.writeRawResultEnvelope(&writer.writer, request.id, raw) catch return error.OutOfMemory;
                     if (record_metrics) recordRpcMetric(request.method, null, per_item_parse_ns, dispatch_ns, telemetry.elapsedNs(t_ser));
                     if (trace_telemetry) logRequestTelemetry(item_allocator, .{
                         .method = request.method,
@@ -1924,7 +1926,7 @@ fn handleBatch(
                 },
                 .envelope => |response| {
                     const err_code = responseErrorCode(response);
-                    try writeResponseJson(&writer.writer, response);
+                    writeResponseJson(&writer.writer, response) catch return error.OutOfMemory;
                     if (record_metrics) recordRpcMetric(request.method, err_code, per_item_parse_ns, dispatch_ns, telemetry.elapsedNs(t_ser));
                     if (trace_telemetry) logRequestTelemetry(item_allocator, .{
                         .method = request.method,
@@ -1942,7 +1944,7 @@ fn handleBatch(
             const dispatch_ns: u64 = if (record_metrics) telemetry.elapsedNs(start_ns) else 0;
             const t_ser = if (record_metrics) telemetry.nowNs() else 0;
             const err_code = responseErrorCode(response);
-            try writeResponseJson(&writer.writer, response);
+            writeResponseJson(&writer.writer, response) catch return error.OutOfMemory;
             if (record_metrics) recordRpcMetric(request.method, err_code, per_item_parse_ns, dispatch_ns, telemetry.elapsedNs(t_ser));
             if (trace_telemetry) logRequestTelemetry(item_allocator, .{
                 .method = request.method,
@@ -1961,7 +1963,7 @@ fn handleBatch(
         writer.deinit();
         return null;
     }
-    try writer.writer.writeByte(']');
+    writer.writer.writeByte(']') catch return error.OutOfMemory;
 
     return @as(?[]u8, try writer.toOwnedSlice());
 }
@@ -2158,7 +2160,7 @@ fn stringifyResponse(allocator: std.mem.Allocator, response: jsonrpc.envelope.Re
     var writer = std.Io.Writer.Allocating.init(allocator);
     defer writer.deinit();
 
-    try std.json.Stringify.value(response, .{}, &writer.writer);
+    std.json.Stringify.value(response, .{}, &writer.writer) catch return error.OutOfMemory;
 
     return writer.toOwnedSlice();
 }

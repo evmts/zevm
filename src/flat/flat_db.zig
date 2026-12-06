@@ -200,12 +200,17 @@ pub const FlatDb = struct {
         if (std.mem.eql(u8, &target_hash, &self.layers.persisted.hash)) return;
         const chain = try self.layers.collectChain(self.allocator, target_hash);
         defer self.allocator.free(chain);
+        // Plan the layer advance before the KV commit: once the batch is durable
+        // nothing may fail, or a retry would flush these layers again and record
+        // post-state as their history pre-images.
+        const plan = try self.layers.planAdvance(self.allocator, target_hash);
+        defer self.allocator.free(plan.doomed);
 
         try history.flushChainAtomic(self, chain, durable);
 
         // Invalidate touched entries in ReadCache before advancing layers.
         for (chain) |blk| self.invalidateCacheForLayer(blk);
-        try self.layers.advancePersisted(target_hash);
+        self.layers.applyAdvance(plan);
     }
 
     pub fn historyCovers(self: *const FlatDb, block_number: u64) bool {

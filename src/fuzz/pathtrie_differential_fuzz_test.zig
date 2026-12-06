@@ -215,6 +215,7 @@ pub fn runProofInclusionExclusionTamper(allocator: std.mem.Allocator, input: []c
             allocator.free(slot.*);
             slot.* = val;
         } else {
+            errdefer allocator.free(val);
             try oracle.put(allocator, kh, val);
         }
         _ = try pathtrie.applyMutations(allocator, store.store(), &.{.{ .key_hash = kh, .value = val }});

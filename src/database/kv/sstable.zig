@@ -127,7 +127,9 @@ pub const Table = struct {
             .offset = std.mem.readInt(u64, footer[0..8], .little),
             .len = std.mem.readInt(u32, footer[8..12], .little),
         };
-        if (handle.offset + handle.len + block.crc_len + footer_len != size) return error.CorruptKvTable;
+        // Subtract instead of add: a crafted footer offset must not overflow.
+        const top_span = @as(u64, handle.len) + block.crc_len + footer_len;
+        if (handle.offset > size or size - handle.offset != top_span) return error.CorruptKvTable;
         const top = try readPayload(allocator, file, handle);
         return .{
             .id = id,
@@ -297,6 +299,26 @@ test "table seeks across multi-level indexes and reports tombstones" {
     try std.testing.expect((try past.next()) == null);
     past.deinit();
     try std.testing.expect(cache.used_bytes <= 4096);
+}
+
+test "memaudit: table open rejects a footer offset that would overflow the size check" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try writeTestTable(allocator, tmp.dir, 6, 40, 64);
+    var name_buf: [32]u8 = undefined;
+    {
+        const file = try tmp.dir.openFile(fileName(&name_buf, 6), .{ .mode = .read_write });
+        defer file.close();
+        const footer_at = (try file.getEndPos()) - footer_len;
+        var footer: [footer_len]u8 = undefined;
+        _ = try file.preadAll(&footer, footer_at);
+        std.mem.writeInt(u64, footer[0..8], std.math.maxInt(u64) - 8, .little);
+        std.mem.writeInt(u32, footer[8..12], 0, .little);
+        std.mem.writeInt(u32, footer[28..32], crc(footer[0..28]), .little);
+        try file.pwriteAll(&footer, footer_at);
+    }
+    try std.testing.expectError(error.CorruptKvTable, Table.open(allocator, tmp.dir, 6));
 }
 
 test "table open rejects a flipped byte" {

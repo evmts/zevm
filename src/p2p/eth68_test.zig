@@ -245,3 +245,16 @@ test "p2p eth68 random and mutated bytes never crash decoders" {
         try decodeAll(allocator, buf[0..len]);
     }
 }
+
+// 64 one-byte items: a peer-sized count that 32-byte hashes could not fill.
+const one_byte_items = [_]u8{ 0xf8, 0x40 } ++ [_]u8{0x01} ** 64;
+
+test "memaudit: p2p eth68 hash lists reject impossible counts before allocating" {
+    // fail_index 0: any allocation sized from the forged count fails with OutOfMemory.
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
+    try std.testing.expectError(error.InvalidRlp, eth68.NewBlockHashes.decode(failing.allocator(), &one_byte_items));
+    const rlp = @import("eth68_rlp.zig");
+    const list = try rlp.single(&one_byte_items);
+    try std.testing.expectError(error.InvalidRlp, rlp.decodeHashes(failing.allocator(), &one_byte_items, list));
+    try std.testing.expectEqual(@as(usize, 0), failing.allocations);
+}

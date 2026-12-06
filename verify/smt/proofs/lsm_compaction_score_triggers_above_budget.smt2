@@ -7,13 +7,13 @@
 ;; Method  : assert hypotheses and NOT(claim). Expected `unsat`: no
 ;;           counterexample exists over the full bit-precise input space.
 ;; Modeled Zig source:
-;; --- src/lsm/compaction.zig:44 (pick)
+;; --- src/lsm/compaction.zig:50 (pick)
 ;;   | pub fn pick(version: *const version_mod.Version, options: *const Options) ?Plan {
 ;;   |     var worst: u64 = 1023;
 ;;   |     var chosen: ?usize = null;
 ;;   |     for (version.levels[0 .. version_mod.level_count - 1], 0..) |tables, level| {
 ;;   |         if (tables.len == 0) continue;
-;;   |         var score = version_mod.weigh(tables) *| 1024 / @max(1, options.level_bytes[level]);
+;;   |         var score = levelScore(version_mod.weigh(tables), options.level_bytes[level]);
 ;;   |         if (level == 0) score = @max(score, tables.len * 1024 / @max(1, options.level0_tables));
 ;;   |         if (score <= worst) continue;
 ;;   |         worst = score;

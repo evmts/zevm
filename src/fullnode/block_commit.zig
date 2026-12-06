@@ -381,7 +381,7 @@ fn buildAccountRecord(
     ah: [32]u8,
     updated_storage_root: ?[32]u8,
 ) !flat_codec.AccountRecord {
-    const prev = try db.getAccountByHash(parent_hash, ah);
+    const prev = if (sm.isAccountDeleted(addr)) null else try db.getAccountByHash(parent_hash, ah);
     const wiped = layer.wiped_storage.contains(ah);
     const storage_root: [32]u8 = updated_storage_root orelse if (wiped)
         node_codec.empty_trie_root

@@ -201,7 +201,7 @@ fn countZeroBytes(data: []const u8) u64 {
     return zero_bytes;
 }
 
-fn intrinsicGasFromZeroBytes(
+pub fn intrinsicGasFromZeroBytes(
     data_len: usize,
     zero_bytes: u64,
     is_create: bool,
@@ -229,7 +229,7 @@ fn intrinsicGasFromZeroBytes(
     return std.math.add(u64, gas, nonzero_gas) catch return error.IntrinsicGasExceedsLimit;
 }
 
-fn transactionGasFloorFromZeroBytes(
+pub fn transactionGasFloorFromZeroBytes(
     data_len: usize,
     zero_bytes: u64,
     hardfork: guillotine_mini.Hardfork,

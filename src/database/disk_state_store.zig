@@ -297,12 +297,20 @@ pub const DiskStateStore = struct {
     pub fn revertToSnapshot(self: *DiskStateStore, snapshot_id: u64) anyerror!void {
         const entry = self.snapshots.fetchRemove(snapshot_id) orelse return error.SnapshotNotFound;
         self.rollbackTo(entry.value);
+        // Snapshots taken after this one were reverted with it.
+        while (self.snapshotAbove(entry.value)) |stale| _ = self.snapshots.remove(stale);
+    }
+
+    fn snapshotAbove(self: *const DiskStateStore, mark: usize) ?u64 {
+        var it = self.snapshots.iterator();
+        while (it.next()) |snap| if (snap.value_ptr.* > mark) return snap.key_ptr.*;
+        return null;
     }
 
     /// Restores overlay entries. Every restored key already has a slot in its
     /// map (the write being undone created it), so no allocation can fail.
+    /// A checkpoint mark above the log was already undone by a snapshot revert.
     fn rollbackTo(self: *DiskStateStore, mark: usize) void {
-        std.debug.assert(mark <= self.undo_log.items.len);
         while (self.undo_log.items.len > mark) {
             const entry = self.undo_log.pop() orelse break;
             switch (entry) {
@@ -474,4 +482,8 @@ test "disk state store commits real changes only and reports their pre-images" {
     try std.testing.expect(!try store.accountExists(bob));
     try std.testing.expectEqual(@as(u256, 0), try store.getStorage(bob, 9));
     try std.testing.expectEqualStrings("code", try store.codeByHash((try store.putCode("code"))));
+}
+
+test {
+    _ = @import("disk_state_store_test.zig");
 }

@@ -40,12 +40,12 @@ theorem clz256_spec (x : Nat) (h0 : x ≠ 0) (h : x < 2 ^ 256) :
   have hl : x.log2 < 256 := (Nat.log2_lt h0).2 h
   have e1 : 255 - (255 - x.log2) = x.log2 := by omega
   have e2 : 256 - (255 - x.log2) = x.log2 + 1 := by omega
-  simp only [clz256, h0, if_false, e1, e2]
+  simp only [clz256, h0, ite_false, e1, e2]
   exact ⟨Nat.log2_self_le h0, Nat.lt_log2_self⟩
 
 /-- A nonzero 256-bit value has fewer than 256 leading zeros. -/
 theorem clz256_lt_256 (x : Nat) (h0 : x ≠ 0) : clz256 x < 256 := by
-  simp only [clz256, h0, if_false]
+  simp only [clz256, h0, ite_false]
   omega
 
 namespace Evm

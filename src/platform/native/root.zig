@@ -80,5 +80,6 @@ test {
         _ = @import("clock.zig");
         _ = @import("entropy.zig");
         _ = @import("observability.zig");
+        _ = @import("scheduler.zig");
     }
 }

@@ -15,7 +15,14 @@
 ;;   |     return out;
 ;;   | }
 ;; --- src/flat/codec.zig:58 (decodePersistedMarker)
-;;   | pub fn decodePersistedMarker(bytes: []const u8) error{Corrupt}
+;;   | pub fn decodePersistedMarker(bytes: []const u8) error{Corrupt}!PersistedMarker {
+;;   |     if (bytes.len != persisted_marker_len) return error.Corrupt;
+;;   |     return .{
+;;   |         .number = std.mem.readInt(u64, bytes[0..8], .big),
+;;   |         .hash = bytes[8..40].*,
+;;   |         .state_root = bytes[40..72].*,
+;;   |     };
+;;   | }
 ;; ==========================================================================
 (set-info :smt-lib-version 2.6)
 (set-info :status unsat)

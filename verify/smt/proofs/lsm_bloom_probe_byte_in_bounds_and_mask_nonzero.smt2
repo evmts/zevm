@@ -14,7 +14,11 @@
 ;;   |         return .{ .bits = filter.len * 8, .at = hash, .step = std.math.rotr(u64, hash, 33) | 1 };
 ;;   |     }
 ;; --- src/lsm/bloom.zig:22 (next)
-;;   |     fn next(self: *Probes) struct { usize, u8 }
+;;   |     fn next(self: *Probes) struct { usize, u8 } {
+;;   |         const bit = self.at % self.bits;
+;;   |         self.at +%= self.step;
+;;   |         return .{ @intCast(bit / 8), @as(u8, 1) << @intCast(bit % 8) };
+;;   |     }
 ;; ==========================================================================
 (set-info :smt-lib-version 2.6)
 (set-info :status unsat)

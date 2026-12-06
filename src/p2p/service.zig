@@ -120,11 +120,13 @@ pub const Service = struct {
             .snap_server = snap_serve.Server.init(allocator),
         };
         errdefer self.server.deinit();
+        self.backfill_source = backfill.Source.init(allocator, self.link(), &self.backfill_active);
+        // Runs after the downloader errdefer below, in the same order as `stop`.
+        errdefer self.deinitPeerState();
         var sync_config = config.sync;
         sync_config.follow = config.auto_sync;
         self.downloader = try downloader_mod.Downloader.create(allocator, rt, self.net(), sync_config);
         errdefer self.downloader.destroy();
-        self.backfill_source = backfill.Source.init(allocator, self.link(), &self.backfill_active);
         rt.engine_ancestor_source = self.backfill_source.runtimeHook();
         errdefer rt.engine_ancestor_source = null;
         dispatch_wiring.install(&self.handlers, rt);
@@ -143,16 +145,10 @@ pub const Service = struct {
         errdefer allocator.free(self.enode_text);
         rt.p2p_enode = self.enode_text;
         errdefer {
-            self.stop_requested.store(true, .seq_cst);
-            self.wakeAccept();
-            if (self.accept_thread) |t| t.join();
-            if (self.announce_thread) |t| t.join();
-            if (self.discovery_thread) |t| t.join();
-            for (&self.dial_threads) |*mt| {
-                if (mt.*) |t| t.join();
-            }
-            if (self.snap_thread) |t| t.join();
-            self.dial_queue.deinit(self.allocator);
+            // Peers adopted by the accept thread borrow `self`: destroy them too.
+            self.stopThreadsAndPeers();
+            rt.p2p_peer_count.store(0, .seq_cst);
+            rt.p2p_snap_peer_count.store(0, .seq_cst);
             rt.p2p_enode = null;
         }
         self.accept_thread = try std.Thread.spawn(.{}, acceptLoop, .{self});
@@ -185,7 +181,9 @@ pub const Service = struct {
         } else |err| log.debug(.p2p, "accept_wake_failed error={s}", .{@errorName(err)});
     }
 
-    pub fn stop(self: *Service) void {
+    /// Joins the service threads, then destroys every peer (joining its reader
+    /// thread). Shared by `stop` and the thread-spawn errdefer in `start`.
+    fn stopThreadsAndPeers(self: *Service) void {
         self.stop_requested.store(true, .seq_cst);
         self.wakeAccept();
         if (self.accept_thread) |t| t.join();
@@ -203,16 +201,26 @@ pub const Service = struct {
         for (self.peers.items) |peer| peer.destroy();
         self.peers.clearRetainingCapacity();
         self.peers_mutex.unlock();
-        self.downloader.destroy();
+    }
+
+    /// Frees the state peer callbacks and the downloader use. Callers have
+    /// already destroyed every peer and the downloader.
+    fn deinitPeerState(self: *Service) void {
         self.backfill_source.deinit();
         self.snap_server.deinit();
         self.mailbox.deinit();
         self.bans.deinit(self.allocator);
         self.tx_relay.deinit(self.allocator);
+        self.peers.deinit(self.allocator);
+    }
+
+    pub fn stop(self: *Service) void {
+        self.stopThreadsAndPeers();
+        self.downloader.destroy();
+        self.deinitPeerState();
         self.rt.p2p_peer_count.store(0, .seq_cst);
         self.rt.p2p_snap_peer_count.store(0, .seq_cst);
         self.rt.p2p_enode = null;
-        self.peers.deinit(self.allocator);
         if (self.udp) |*udp| udp.deinit();
         self.server.deinit();
         self.allocator.free(self.enode_text);

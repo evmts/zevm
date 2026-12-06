@@ -88,8 +88,9 @@ pub const NativeScheduler = struct {
         };
         self.mutex.unlock();
 
-        slot.thread = std.Thread.spawn(.{}, periodicLoop, .{ slot, interval_ms, ctx, callback }) catch {
-            self.removeSlot(handle);
+        slot.thread = spawnThread(periodicLoop, .{ slot, interval_ms, ctx, callback }) catch {
+            // The errdefer above destroys the slot; only unlink it here.
+            _ = self.detachSlot(handle);
             return error.SpawnFailed;
         };
         return handle;
@@ -118,8 +119,9 @@ pub const NativeScheduler = struct {
         };
         self.mutex.unlock();
 
-        slot.thread = std.Thread.spawn(.{}, onceRunner, .{ ctx, callback }) catch {
-            self.removeSlot(handle);
+        slot.thread = spawnThread(onceRunner, .{ ctx, callback }) catch {
+            // The errdefer above destroys the slot; only unlink it here.
+            _ = self.detachSlot(handle);
             return error.SpawnFailed;
         };
         return handle;
@@ -156,10 +158,16 @@ pub const NativeScheduler = struct {
         return null;
     }
 
-    fn removeSlot(self: *NativeScheduler, handle: platform_scheduler.TaskHandle) void {
-        if (self.detachSlot(handle)) |slot| {
-            self.allocator.destroy(slot);
+    /// Test seam: when set in a test build, the next spawn fails once. Release
+    /// builds never read it (`builtin.is_test` is comptime false).
+    var fail_next_spawn_for_test: bool = false;
+
+    fn spawnThread(comptime function: anytype, args: anytype) std.Thread.SpawnError!std.Thread {
+        if (builtin.is_test and fail_next_spawn_for_test) {
+            fail_next_spawn_for_test = false;
+            return error.SystemResources;
         }
+        return std.Thread.spawn(.{}, function, args);
     }
 
     fn periodicLoop(
@@ -187,3 +195,22 @@ pub const NativeScheduler = struct {
         callback(ctx);
     }
 };
+
+fn noopTaskForTest(_: ?*anyopaque) void {}
+
+test "memaudit: NativeScheduler spawn failure frees the task slot exactly once" {
+    if (comptime !native_threads_supported) return error.SkipZigTest;
+    var native = NativeScheduler.init(std.testing.allocator);
+    defer native.deinit();
+    const sched = native.scheduler();
+
+    NativeScheduler.fail_next_spawn_for_test = true;
+    try std.testing.expectError(error.SpawnFailed, sched.spawnOnce(null, noopTaskForTest));
+    NativeScheduler.fail_next_spawn_for_test = true;
+    try std.testing.expectError(error.SpawnFailed, sched.spawnPeriodic(1, null, noopTaskForTest));
+    try std.testing.expectEqual(@as(usize, 0), native.tasks.items.len);
+
+    const handle = try sched.spawnOnce(null, noopTaskForTest);
+    sched.cancel(handle);
+    try std.testing.expectEqual(@as(usize, 0), native.tasks.items.len);
+}

@@ -111,7 +111,7 @@ pub const NewBlockHashes = struct {
 
     pub fn decode(allocator: std.mem.Allocator, data: []const u8) !NewBlockHashes {
         var iter = try rlp.openMessage(data);
-        const entries = try allocator.alloc(BlockHashNumber, try iter.count());
+        const entries = try allocator.alloc(BlockHashNumber, try iter.countMin(rlp.hash_pair_item_len));
         errdefer allocator.free(entries);
         for (entries) |*entry| {
             var pair = try rlp.ListIter.init(data, try iter.need());

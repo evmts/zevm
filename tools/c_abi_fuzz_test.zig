@@ -59,6 +59,16 @@ extern fn zevm_node_rpc(
     response_len: ?*usize,
 ) callconv(.c) c_int;
 extern fn zevm_node_free_response(response: ?[*]u8, response_len: usize) callconv(.c) void;
+extern fn zevm_node_begin(node: ?*anyopaque, request: ?[*]const u8, request_len: usize) callconv(.c) c_int;
+extern fn zevm_node_step(node: ?*anyopaque, output: ?*?[*]u8, length: ?*usize) callconv(.c) c_int;
+extern fn zevm_node_respond(
+    node: ?*anyopaque,
+    status: i32,
+    headers: ?[*]const u8,
+    headers_len: usize,
+    body: ?[*]const u8,
+    body_len: usize,
+) callconv(.c) c_int;
 
 comptime {
     _ = c_bindings;
@@ -212,5 +222,63 @@ test "fuzz: C ABI zevm_node_create and zevm_node_rpc on arbitrary JSON configs a
         "\x01{\"chain_id\":1}",
         "\x01{\"chain_id\":99999999999999999999999}",
         "\x01not-json",
+    } });
+}
+
+/// Runs one request through the begin/step machine; returns the step code and frees output.
+fn stepRequest(node: ?*anyopaque, request: []const u8) !c_int {
+    try std.testing.expectEqual(@as(c_int, 0), zevm_node_begin(node, request.ptr, request.len));
+    var out: ?[*]u8 = null;
+    var len: usize = 0;
+    const rc = zevm_node_step(node, &out, &len);
+    if (out) |ptr| zevm_node_free_response(ptr, len);
+    return rc;
+}
+
+fn fuzzCAbiNodeStepMachine(_: void, input: []const u8) anyerror!void {
+    if (input.len > 4096) return;
+    var out: ?[*]u8 = null;
+    var len: usize = 0;
+    // Null handles and arguments are rejected without touching state.
+    try std.testing.expectEqual(@as(c_int, 1), zevm_node_begin(null, input.ptr, input.len));
+    try std.testing.expectEqual(@as(c_int, 1), zevm_node_step(null, &out, &len));
+    try std.testing.expectEqual(@as(c_int, 1), zevm_node_respond(null, 200, null, 0, null, 0));
+
+    const node = zevm_node_create(null) orelse return error.NodeCreateFailed;
+    defer zevm_node_destroy(node);
+    // No operation yet: step and respond refuse.
+    try std.testing.expectEqual(@as(c_int, 1), zevm_node_step(node, &out, &len));
+    try std.testing.expectEqual(@as(c_int, 1), zevm_node_respond(node, 200, null, 0, null, 0));
+    try std.testing.expectEqual(@as(c_int, 1), zevm_node_begin(node, null, 3));
+    try std.testing.expectEqual(@as(c_int, 1), zevm_node_step(node, null, &len));
+    try std.testing.expectEqual(@as(c_int, 1), zevm_node_step(node, &out, null));
+
+    // A begun operation that is replaced or abandoned must not leak or crash.
+    try std.testing.expectEqual(@as(c_int, 0), zevm_node_begin(node, input.ptr, input.len));
+    try std.testing.expectEqual(@as(c_int, 0), zevm_node_begin(node, input.ptr, input.len));
+    const rc = zevm_node_step(node, &out, &len);
+    try std.testing.expect(rc == 0 or rc == 7);
+    if (out) |ptr| zevm_node_free_response(ptr, len);
+    // The operation ended; a second step has nothing to run.
+    try std.testing.expectEqual(@as(c_int, 1), zevm_node_step(node, &out, &len));
+
+    // The synchronous path still works after the step machine.
+    const chain_id = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"eth_chainId\",\"params\":[]}";
+    try std.testing.expectEqual(@as(c_int, 0), try stepRequest(node, chain_id));
+    var resp: ?[*]u8 = null;
+    var resp_len: usize = 0;
+    try std.testing.expectEqual(@as(c_int, 0), zevm_node_rpc(node, chain_id.ptr, chain_id.len, &resp, &resp_len));
+    const ptr = resp orelse return error.MissingResponse;
+    defer zevm_node_free_response(ptr, resp_len);
+    try std.testing.expect(std.mem.indexOf(u8, ptr[0..resp_len], "\"result\"") != null);
+}
+
+test "fuzz: C ABI zevm_node_begin/step/respond lifecycle, null arguments, and abandoned operations" {
+    try fuzzCAbiNodeStepMachine({}, "");
+    try std.testing.fuzz({}, fuzzCAbiNodeStepMachine, .{ .corpus = &.{
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"eth_blockNumber\",\"params\":[]}",
+        "[{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"evm_mine\"},{\"jsonrpc\":\"2.0\",\"method\":\"eth_chainId\"}]",
+        "{malformed",
+        "[]",
     } });
 }

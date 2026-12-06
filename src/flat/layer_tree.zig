@@ -148,32 +148,50 @@ pub const LayerTree = struct {
         return reversed.toOwnedSlice(allocator);
     }
 
+    /// Layers to drop and the marker to adopt when `persisted` advances.
+    pub const AdvancePlan = struct {
+        marker: codec.PersistedMarker,
+        /// Owned by the caller of `planAdvance`.
+        doomed: []const [32]u8,
+    };
+
     /// Advances `persisted` to `target_hash` and frees `target_hash`, its
     /// ancestors, and any side branches that do not descend from `target_hash`.
     pub fn advancePersisted(self: *LayerTree, target_hash: [32]u8) !void {
-        if (std.mem.eql(u8, &target_hash, &self.persisted.hash)) return;
+        const plan = try self.planAdvance(self.allocator, target_hash);
+        defer self.allocator.free(plan.doomed);
+        self.applyAdvance(plan);
+    }
+
+    /// Computes everything `advancePersisted` allocates without changing the tree,
+    /// so callers can commit elsewhere first and then apply the plan infallibly.
+    pub fn planAdvance(self: *const LayerTree, allocator: std.mem.Allocator, target_hash: [32]u8) !AdvancePlan {
+        if (std.mem.eql(u8, &target_hash, &self.persisted.hash)) return .{ .marker = self.persisted, .doomed = &.{} };
         const target = self.layers.get(target_hash) orelse return error.UnknownLayerTarget;
-        const next_marker = codec.PersistedMarker{
-            .number = target.block_number,
-            .hash = target.block_hash,
-            .state_root = target.state_root,
-        };
         var doomed = std.ArrayListUnmanaged([32]u8).empty;
-        defer doomed.deinit(self.allocator);
+        errdefer doomed.deinit(allocator);
         var it = self.layers.keyIterator();
         while (it.next()) |hash_ptr| {
             if (!self.descendsFrom(hash_ptr.*, target_hash)) {
-                try doomed.append(self.allocator, hash_ptr.*);
+                try doomed.append(allocator, hash_ptr.*);
             }
         }
-        for (doomed.items) |h| {
+        return .{
+            .marker = .{ .number = target.block_number, .hash = target.block_hash, .state_root = target.state_root },
+            .doomed = try doomed.toOwnedSlice(allocator),
+        };
+    }
+
+    /// Applies a plan from `planAdvance`. Cannot fail.
+    pub fn applyAdvance(self: *LayerTree, plan: AdvancePlan) void {
+        for (plan.doomed) |h| {
             if (self.layers.fetchRemove(h)) |removed| {
                 self.total_bytes -= removed.value.approx_bytes;
                 removed.value.deinit();
                 self.allocator.destroy(removed.value);
             }
         }
-        self.persisted = next_marker;
+        self.persisted = plan.marker;
     }
 
     fn descendsFrom(self: *const LayerTree, candidate: [32]u8, ancestor: [32]u8) bool {

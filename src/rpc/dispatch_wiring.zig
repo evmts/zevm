@@ -4219,7 +4219,7 @@ fn handleTestingBuildBlockV1(
     );
 }
 
-fn childTestingBlockGasLimit(parent_limit: u64, desired_limit: u64) u64 {
+pub fn childTestingBlockGasLimit(parent_limit: u64, desired_limit: u64) u64 {
     if (parent_limit == desired_limit) return parent_limit;
     const delta = (parent_limit / 1024) -| 1;
     if (desired_limit > parent_limit) {

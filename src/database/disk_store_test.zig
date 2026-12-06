@@ -434,3 +434,26 @@ test "disk store heap stays bounded while state is far larger than the cache" {
     });
     return error.TestUnexpectedResult;
 }
+
+test "memaudit: disk store rejects a block record stored under the wrong number" {
+    const allocator = std.testing.allocator;
+    const block_record = @import("block_record.zig");
+    const keys = @import("keys.zig");
+    const write_batch = @import("kv/write_batch.zig");
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmpPath(allocator, &tmp);
+    defer allocator.free(path);
+    var store = try disk_store.DiskStore.open(allocator, path);
+    defer store.deinit();
+    try commitBlock(&store, 1, 100);
+
+    var record: std.ArrayList(u8) = .empty;
+    defer record.deinit(allocator);
+    try block_record.encode(allocator, &record, 5, [_]u8{5} ** 32, null, "block-rlp", "receipts");
+    var batch = write_batch.WriteBatch{};
+    defer batch.deinit(allocator);
+    try batch.put(allocator, &keys.numbered(keys.block_prefix, 1), record.items);
+    try store.db.write(&batch);
+    try std.testing.expectError(error.CorruptDataDir, store.readBlock(allocator, 1));
+}

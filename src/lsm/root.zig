@@ -6,6 +6,8 @@ pub const NativeFlatKv = native_flat_kv.NativeFlatKv;
 pub const Options = @import("compaction.zig").Options;
 pub const Stats = native_flat_kv.Stats;
 pub const bloom = @import("bloom.zig");
+pub const compaction = @import("compaction.zig");
+pub const sstable = @import("sstable.zig");
 
 test {
     _ = @import("ref_count.zig");

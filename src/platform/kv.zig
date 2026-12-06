@@ -219,28 +219,34 @@ pub const MemKv = struct {
         return lo;
     }
 
-    fn applyOp(self: *MemKv, op: Op) Error!void {
+    fn copyEntry(self: *MemKv, key: []const u8, value: []const u8) Error!OwnedEntry {
+        const owned_key = self.allocator.dupe(u8, key) catch return error.OutOfMemory;
+        errdefer self.allocator.free(owned_key);
+        const owned_value = self.allocator.dupe(u8, value) catch return error.OutOfMemory;
+        return .{ .key = owned_key, .value = owned_value };
+    }
+
+    fn freeEntry(self: *MemKv, entry: OwnedEntry) void {
+        self.allocator.free(entry.key);
+        self.allocator.free(entry.value);
+    }
+
+    /// Applies one op whose copy (`staged`) and insert capacity were reserved. Cannot fail.
+    fn applyStaged(self: *MemKv, op: Op, staged: ?OwnedEntry) void {
         const col = &self.columns[@intFromEnum(op.column)];
         const idx = lowerBound(col.items, op.key);
         const found = idx < col.items.len and std.mem.eql(u8, col.items[idx].key, op.key);
-        if (op.value) |val| {
-            const owned_val = self.allocator.dupe(u8, val) catch return error.OutOfMemory;
-            errdefer self.allocator.free(owned_val);
+        if (staged) |entry| {
             if (found) {
                 self.allocator.free(col.items[idx].value);
-                col.items[idx].value = owned_val;
-                return;
+                col.items[idx].value = entry.value;
+                self.allocator.free(entry.key);
+            } else {
+                col.insertAssumeCapacity(idx, entry);
             }
-            const owned_key = self.allocator.dupe(u8, op.key) catch return error.OutOfMemory;
-            errdefer self.allocator.free(owned_key);
-            col.insert(self.allocator, idx, .{ .key = owned_key, .value = owned_val }) catch return error.OutOfMemory;
             return;
         }
-        if (found) {
-            const removed = col.orderedRemove(idx);
-            self.allocator.free(removed.key);
-            self.allocator.free(removed.value);
-        }
+        if (found) self.freeEntry(col.orderedRemove(idx));
     }
 
     fn getVTable(
@@ -263,7 +269,22 @@ pub const MemKv = struct {
     fn writeVTable(ptr: *anyopaque, ops: []const Op, _: bool) Error!void {
         const self: *MemKv = @ptrCast(@alignCast(ptr));
         if (self.closed) return error.Closed;
-        for (ops) |op| try self.applyOp(op);
+        // Copy every value and reserve every insert before touching a column,
+        // so a batch applies completely or, on OOM, not at all.
+        const staged = self.allocator.alloc(?OwnedEntry, ops.len) catch return error.OutOfMemory;
+        defer self.allocator.free(staged);
+        @memset(staged, null);
+        errdefer for (staged) |slot| if (slot) |entry| self.freeEntry(entry);
+        var inserts = [_]usize{0} ** Column.count;
+        for (ops, staged) |op, *slot| {
+            const value = op.value orelse continue;
+            slot.* = try self.copyEntry(op.key, value);
+            inserts[@intFromEnum(op.column)] += 1;
+        }
+        for (&self.columns, inserts) |*col, count| {
+            col.ensureUnusedCapacity(self.allocator, count) catch return error.OutOfMemory;
+        }
+        for (ops, staged) |op, slot| self.applyStaged(op, slot);
     }
 
     fn iterateVTable(

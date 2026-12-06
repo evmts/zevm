@@ -686,6 +686,23 @@ class SMTBuilder:
                         ovf_bv = self.define(self.fresh("usub_o"), "(_ BitVec 1)", f"(ite (bvult {a0} {a1}) (_ bv1 1) (_ bv0 1))")
                         env[dst] = ("struct2", (w, diff_bv, pp, 1, ovf_bv, pp), None, "false")
                         continue
+                    if callee.startswith("llvm.umul.with.overflow.i"):
+                        w, a0, p0 = parse_typed_arg(args[0])
+                        _, a1, p1 = parse_typed_arg(args[1])
+                        pp = self.def_bool("umulp", smt_or(p0, p1))
+                        wide = self.define(
+                            self.fresh("umul_w"),
+                            f"(_ BitVec {2 * w})",
+                            f"(bvmul ((_ zero_extend {w}) {a0}) ((_ zero_extend {w}) {a1}))",
+                        )
+                        prod_bv = self.define(self.fresh("umul_p"), f"(_ BitVec {w})", f"((_ extract {w - 1} 0) {wide})")
+                        ovf_bv = self.define(
+                            self.fresh("umul_o"),
+                            "(_ BitVec 1)",
+                            f"(ite (= ((_ extract {2 * w - 1} {w}) {wide}) {bv_const(0, w)}) (_ bv0 1) (_ bv1 1))",
+                        )
+                        env[dst] = ("struct2", (w, prod_bv, pp, 1, ovf_bv, pp), None, "false")
+                        continue
                     if callee.startswith("llvm.umin.i"):
                         w, a0, p0 = parse_typed_arg(args[0])
                         _, a1, p1 = parse_typed_arg(args[1])

@@ -18,6 +18,8 @@ test {
     _ = @import("fullnode_e2e_fuzz_test.zig");
     _ = @import("light_consensus_fuzz_test.zig");
     _ = @import("lsm_crash_compaction_fuzz_test.zig");
+    _ = @import("memory_oom_audit_fuzz_test.zig");
+    _ = @import("fuzz_campaign.zig");
     _ = @import("mpt_kzg_fixture_fuzz_test.zig");
     _ = @import("node_runtime_rpc_stateful_fuzz_test.zig");
     _ = @import("p2p_protocol_fuzz_test.zig");

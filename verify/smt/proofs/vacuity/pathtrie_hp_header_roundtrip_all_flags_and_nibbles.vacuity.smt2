@@ -36,7 +36,27 @@
 ;;   |     return out[0..pos];
 ;;   | }
 ;; --- src/pathtrie/path_key.zig:135 (hpDecode)
-;;   | pub fn hpDecode(compact: []const u8) error{Corrupt}
+;;   | pub fn hpDecode(compact: []const u8) error{Corrupt}!HpDecoded {
+;;   |     if (compact.len == 0 or compact.len > 33) return error.Corrupt;
+;;   |     const prefix = compact[0] >> 4;
+;;   |     if (prefix > 3) return error.Corrupt;
+;;   |     const is_leaf = (prefix & 2) != 0;
+;;   |     const is_odd = (prefix & 1) != 0;
+;;   |     var nibs = Nibbles{};
+;;   |     if (is_odd) {
+;;   |         nibs.buf[nibs.len] = compact[0] & 0x0f;
+;;   |         nibs.len += 1;
+;;   |     } else if ((compact[0] & 0x0f) != 0) {
+;;   |         return error.Corrupt;
+;;   |     }
+;;   |     for (compact[1..]) |b| {
+;;   |         if (@as(usize, nibs.len) + 2 > max_nibbles) return error.Corrupt;
+;;   |         nibs.buf[nibs.len] = b >> 4;
+;;   |         nibs.buf[nibs.len + 1] = b & 0x0f;
+;;   |         nibs.len += 2;
+;;   |     }
+;;   |     return .{ .nibbles = nibs, .is_leaf = is_leaf };
+;;   | }
 ;; ==========================================================================
 (set-info :smt-lib-version 2.6)
 (set-info :status sat)

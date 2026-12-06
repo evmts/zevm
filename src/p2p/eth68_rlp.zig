@@ -115,7 +115,22 @@ pub const ListIter = struct {
         while (try copy.next()) |_| n += 1;
         return n;
     }
+
+    /// Counts the remaining children, rejecting a count that children of at
+    /// least `min_item_len` encoded bytes could not fit in the list. Bounds a
+    /// peer-controlled count before it sizes an allocation.
+    pub fn countMin(self: ListIter, min_item_len: usize) Error!usize {
+        std.debug.assert(min_item_len > 0);
+        const n = try self.count();
+        if (n > (self.limit - self.pos) / min_item_len) return error.InvalidRlp;
+        return n;
+    }
 };
+
+/// Minimum encoding of a 32-byte string: one header byte plus the payload.
+pub const hash_item_len: usize = 33;
+/// Minimum encoding of a `[hash32, x]` pair: list header, hash, one-byte `x`.
+pub const hash_pair_item_len: usize = 1 + hash_item_len + 1;
 
 /// Decodes a canonical big-endian unsigned integer of type `T`.
 pub fn decodeUint(comptime T: type, data: []const u8, item: Item) Error!T {
@@ -260,7 +275,7 @@ pub fn appendItems(
 
 pub fn decodeHashes(allocator: std.mem.Allocator, data: []const u8, list: Item) ![][32]u8 {
     var iter = try ListIter.init(data, list);
-    const hashes = try allocator.alloc([32]u8, try iter.count());
+    const hashes = try allocator.alloc([32]u8, try iter.countMin(hash_item_len));
     errdefer allocator.free(hashes);
     for (hashes) |*hash| hash.* = try decodeFixed(32, data, try iter.need());
     try iter.finish();
