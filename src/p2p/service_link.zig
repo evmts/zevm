@@ -76,6 +76,7 @@ pub fn drop(ctx: *anyopaque, id: u64) void {
     self.peers_mutex.lock();
     defer self.peers_mutex.unlock();
     const peer = self.findPeer(id) orelse return;
+    log.info(.p2p, "peer_dropped id={} snap={} client={s}", .{ peer.id, peer.snap, peer.clientId() });
     const until = std.time.milliTimestamp() +| self.config.peer_ban_ms;
     self.bans.put(self.allocator, peer.conn.remote_public_key, until) catch |err| {
         log.debug(.p2p, "peer_ban_record_failed error={s}", .{@errorName(err)});

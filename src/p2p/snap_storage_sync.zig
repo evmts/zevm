@@ -252,15 +252,19 @@ fn applyStorageReply(
         }
         const verified = snap_trie.verifyRange(arena, task.storage_root, list_origin, leaves, list_proof) catch |err| blk: {
             if (err == error.OutOfMemory) return err;
-            if (syncer.repivots.load(.monotonic) == 0) {
+            // `.accounts` may be from an earlier pivot (across repivots or restarts).
+            // Always verify against the current `state_root`'s live account before
+            // penalizing a peer; only drop the peer if its reply fails even for the
+            // freshly verified storage root at `state_root`.
+            const fresh_root = (try refreshContractAccount(syncer, arena, state_root, task.account_hash)) orelse continue;
+            if (std.mem.eql(u8, &fresh_root, &task.storage_root)) {
                 syncer.client.dropPeer(res.peer);
                 continue;
             }
-            if (entries.len == 0) continue;
-            const fresh_root = (try refreshContractAccount(syncer, arena, state_root, task.account_hash)) orelse continue;
             task.storage_root = fresh_root;
             break :blk snap_trie.verifyRange(arena, fresh_root, list_origin, leaves, list_proof) catch |err2| {
                 if (err2 == error.OutOfMemory) return err2;
+                syncer.client.dropPeer(res.peer);
                 continue;
             };
         };
