@@ -21,7 +21,13 @@ const bind = (
     | { readonly _tag: "Push"; readonly branches?: ReadonlyArray<string>; readonly tags?: ReadonlyArray<string> }
     | { readonly _tag: "PullRequest"; readonly branches?: ReadonlyArray<string>; readonly actions?: ReadonlyArray<string> }
     | { readonly _tag: "Manual" }
-    | { readonly _tag: "Cron"; readonly cron: string; readonly timezone?: string; readonly overlap?: "skip" | "buffer-one" | "supersede" },
+    | {
+        readonly _tag: "Cron"
+        readonly cron: string
+        readonly timezone?: string
+        readonly overlap?: "skip" | "buffer-one" | "supersede"
+        readonly catchUp?: "none" | "one" | "all"
+      },
   title: string
 ) => ({ _tag: "TriggerBinding" as const, flow, on, title })
 
@@ -97,7 +103,23 @@ export const factory = S.Factory({
     "docs-main": bind("docs-publish", { _tag: "Push", branches: ["main"] }, "Verify and build ZEVM docs + llms.txt"),
     "wiki-main": bind("wiki-refresh", { _tag: "Push", branches: ["main"] }, "Verify ZEVM wiki and mythical history"),
     "release-tag": bind("release-check", { _tag: "Push", tags: ["v*"] }, "Validate release parity and qualification metadata"),
-    "weekly-backpressure": bind("uphill", { _tag: "Cron", cron: "17 9 * * 1", timezone: "UTC", overlap: "skip" }, "Weekly backpressure and conformance audit")
+    "weekly-backpressure": bind("uphill", { _tag: "Cron", cron: "17 9 * * 1", timezone: "UTC", overlap: "skip" }, "Weekly backpressure and conformance audit"),
+    "gardening-daily": bind(
+      "gardening",
+      { _tag: "Cron", cron: "15 6 * * *", timezone: "America/Los_Angeles", overlap: "skip", catchUp: "none" },
+      "Daily repository gardening"
+    ),
+    "gardening-manual": bind("gardening", { _tag: "Manual" }, "Run Daily repository gardening"),
+    "deps-rebuild-daily": bind(
+      "deps-rebuild",
+      { _tag: "Cron", cron: "25 4 * * *", timezone: "America/Los_Angeles", overlap: "skip", catchUp: "none" },
+      "Daily native pin drift, Lean 0-sorry, and docs check"
+    ),
+    "deps-rebuild-manual": bind(
+      "deps-rebuild",
+      { _tag: "Manual" },
+      "Run Daily native pin drift, Lean 0-sorry, and docs check"
+    )
   },
   // Permanent Smithers Cloud switchover:
   // Smithers Cloud lands human-approved Changes and pushes main to GitHub,

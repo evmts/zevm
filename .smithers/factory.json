@@ -311,6 +311,52 @@
       "flows": []
     },
     {
+      "id": "deps-rebuild",
+      "description": "Daily upstream voltaire/guillotine-mini pin drift audit, Lean 4 0-sorry check, docs/wiki parity, and Zig hygiene/unit verification.",
+      "summary": null,
+      "featured": false,
+      "kind": "ts",
+      "path": ".smithers/workflows/deps-rebuild.ts",
+      "capabilities": [
+        "sandbox:job"
+      ],
+      "model": null,
+      "modelInvocable": true,
+      "inputSchema": {
+        "dialect": "draft-2020-12",
+        "schema": {
+          "type": "object",
+          "properties": {
+            "run": {
+              "type": "string"
+            },
+            "repo": {
+              "type": "string"
+            },
+            "sha": {
+              "type": "string"
+            },
+            "ref": {
+              "type": "string"
+            },
+            "event": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "run",
+            "repo",
+            "sha",
+            "ref",
+            "event"
+          ],
+          "additionalProperties": true
+        },
+        "definitions": {}
+      },
+      "flows": []
+    },
+    {
       "id": "docs-publish",
       "description": "Verify docs mirror parity, regenerate llms.txt, and build the ZEVM Starlight docs bundle.",
       "summary": null,
@@ -320,6 +366,52 @@
       "capabilities": [],
       "model": null,
       "modelInvocable": false,
+      "inputSchema": {
+        "dialect": "draft-2020-12",
+        "schema": {
+          "type": "object",
+          "properties": {
+            "run": {
+              "type": "string"
+            },
+            "repo": {
+              "type": "string"
+            },
+            "sha": {
+              "type": "string"
+            },
+            "ref": {
+              "type": "string"
+            },
+            "event": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "run",
+            "repo",
+            "sha",
+            "ref",
+            "event"
+          ],
+          "additionalProperties": true
+        },
+        "definitions": {}
+      },
+      "flows": []
+    },
+    {
+      "id": "gardening",
+      "description": "Daily repository gardening for evmts/zevm: prompt integrity, Lean 0-sorry, docs/wiki/home fast-check, Uphill factory/docs gates, and Zig hygiene.",
+      "summary": null,
+      "featured": false,
+      "kind": "ts",
+      "path": ".smithers/workflows/gardening.ts",
+      "capabilities": [
+        "sandbox:job"
+      ],
+      "model": null,
+      "modelInvocable": true,
       "inputSchema": {
         "dialect": "draft-2020-12",
         "schema": {
@@ -740,6 +832,34 @@
         "cron": "17 9 * * 1",
         "timezone": "UTC",
         "overlap": "skip"
+      },
+      {
+        "on": "cron",
+        "flow": "gardening",
+        "title": "Daily repository gardening",
+        "cron": "15 6 * * *",
+        "timezone": "America/Los_Angeles",
+        "overlap": "skip",
+        "catchUp": "none"
+      },
+      {
+        "on": "manual",
+        "flow": "gardening",
+        "title": "Run Daily repository gardening"
+      },
+      {
+        "on": "cron",
+        "flow": "deps-rebuild",
+        "title": "Daily native pin drift, Lean 0-sorry, and docs check",
+        "cron": "25 4 * * *",
+        "timezone": "America/Los_Angeles",
+        "overlap": "skip",
+        "catchUp": "none"
+      },
+      {
+        "on": "manual",
+        "flow": "deps-rebuild",
+        "title": "Run Daily native pin drift, Lean 0-sorry, and docs check"
       }
     ]
   }
