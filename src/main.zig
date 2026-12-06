@@ -113,9 +113,9 @@ pub fn main() !void {
 
             var engine_jwt_secret: [zevm.config.ENGINE_JWT_SECRET_BYTES]u8 = undefined;
             defer std.crypto.secureZero(u8, &engine_jwt_secret);
-            var engine_listener: ?zevm.rpc.server.RpcServer = null;
-            defer if (engine_listener) |*listener| listener.deinit();
 
+            // Declared before `engine_listener` so LIFO defers stop & join all Engine
+            // worker threads BEFORE clearing/zeroizing `shadow_diff_inst`.
             var shadow_diff_inst: ?zevm.rpc.shadow_diff.ShadowDiff = null;
             var shadow_diff_ptr: ?*zevm.rpc.shadow_diff.ShadowDiff = null;
             defer {
@@ -124,6 +124,9 @@ pub fn main() !void {
                     if (sd.config.jwt_secret) |*secret| std.crypto.secureZero(u8, secret);
                 }
             }
+
+            var engine_listener: ?zevm.rpc.server.RpcServer = null;
+            defer if (engine_listener) |*listener| listener.deinit();
 
             if (app_config.engine_rpc) |engine_rpc| {
                 resolveEngineJwtSecret(allocator, engine_rpc, &engine_jwt_secret) catch |err| exitStartupError("startup failed phase=engine_jwt_secret mode=trusted error={s}", .{@errorName(err)});

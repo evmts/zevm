@@ -161,7 +161,8 @@ pub const NativeHttpTransport = struct {
         const started = std.time.Timer.start() catch return error.NetworkFailed;
 
         // Plain stateless HTTP uses our connect-bounded client so total_timeout_ms
-        // bounds DNS/TCP connect as well as request/response I/O (zero extra sockets).
+        // bounds non-blocking IP/localhost connect and all request/response I/O
+        // (DNS resolution for hostnames remains synchronous).
         if (!keep_alive and std.ascii.eqlIgnoreCase(uri.scheme, "http")) {
             return http_plain.send(allocator, uri, req, started);
         }

@@ -103,7 +103,7 @@ pub fn exportOtlpJsonPage(
     try w.writeAll("},\"spans\":[");
 
     var ring_dropped: u64 = 0;
-    if (oldest_first and min_span_id > 0 and snap.trace_count > 0) {
+    if (oldest_first and snap.trace_count > 0) {
         const oldest_id = snap.traces[0].span_id;
         if (oldest_id > min_span_id + 1) ring_dropped = oldest_id - (min_span_id + 1);
     }
@@ -185,10 +185,16 @@ fn mixId(raw: u64) u64 {
     return if (out == 0) 1 else out;
 }
 
-/// Parses comma-separated `Key=Value` pairs from `OTEL_EXPORTER_OTLP_HEADERS`.
-fn parseOtlpHeaders(raw: ?[]const u8, out: *[16]platform_http.Header) usize {
+/// Parses comma-separated `Key=Value` pairs from `OTEL_EXPORTER_OTLP_HEADERS`,
+/// percent-decoding header values per the OpenTelemetry OTLP specification.
+fn parseOtlpHeaders(
+    raw: ?[]const u8,
+    out: *[16]platform_http.Header,
+    val_buf: *[2048]u8,
+) usize {
     out[0] = .{ .name = "content-type", .value = "application/json" };
     var count: usize = 1;
+    var val_pos: usize = 0;
     const hdrs = raw orelse return count;
     var it = std.mem.splitScalar(u8, hdrs, ',');
     while (it.next()) |pair| {
@@ -196,14 +202,43 @@ fn parseOtlpHeaders(raw: ?[]const u8, out: *[16]platform_http.Header) usize {
         const trimmed = std.mem.trim(u8, pair, " \t\r\n");
         const eq = std.mem.indexOfScalar(u8, trimmed, '=') orelse continue;
         const name = std.mem.trim(u8, trimmed[0..eq], " \t");
-        const val = std.mem.trim(u8, trimmed[eq + 1 ..], " \t");
-        if (name.len == 0 or val.len == 0) continue;
+        const raw_val = std.mem.trim(u8, trimmed[eq + 1 ..], " \t");
+        if (name.len == 0 or raw_val.len == 0) continue;
         if (std.ascii.eqlIgnoreCase(name, "content-type")) continue;
-        out[count] = .{ .name = name, .value = val };
+        const decoded = percentDecodeInto(raw_val, val_buf[val_pos..]) orelse continue;
+        val_pos += decoded.len;
+        out[count] = .{ .name = name, .value = decoded };
         count += 1;
     }
     return count;
 }
+
+fn percentDecodeInto(src: []const u8, dst: []u8) ?[]const u8 {
+    var out_len: usize = 0;
+    var i: usize = 0;
+    while (i < src.len) {
+        if (out_len >= dst.len) return null;
+        if (src[i] == '%' and i + 2 < src.len) {
+            if (std.fmt.parseInt(u8, src[i + 1 .. i + 3], 16)) |byte| {
+                if (byte == '\r' or byte == '\n') return null;
+                dst[out_len] = byte;
+                out_len += 1;
+                i += 3;
+                continue;
+            } else |_| {}
+        }
+        if (src[i] == '\r' or src[i] == '\n') return null;
+        dst[out_len] = src[i];
+        out_len += 1;
+        i += 1;
+    }
+    return dst[0..out_len];
+}
+
+pub const PushOptions = struct {
+    max_pages: usize = 8,
+    timeout_ms: u32 = 5_000,
+};
 
 /// Pushes all spans newer than `cursor.*` to `endpoint` across as many oldest-first pages
 /// as needed (never skipping spans in bursts), honoring `raw_headers` (`OTEL_EXPORTER_OTLP_HEADERS`)
@@ -218,6 +253,30 @@ pub fn pushOtlpToEndpoint(
     cursor: *u64,
     page_limit: usize,
 ) void {
+    pushOtlpToEndpointOpts(
+        allocator,
+        endpoint,
+        raw_headers,
+        service_version,
+        chain_id,
+        storage_engine,
+        cursor,
+        page_limit,
+        .{},
+    );
+}
+
+fn pushOtlpToEndpointOpts(
+    allocator: std.mem.Allocator,
+    endpoint: []const u8,
+    raw_headers: ?[]const u8,
+    service_version: []const u8,
+    chain_id: u64,
+    storage_engine: []const u8,
+    cursor: *u64,
+    page_limit: usize,
+    opts: PushOptions,
+) void {
     if (builtin.os.tag == .wasi or builtin.target.cpu.arch.isWasm()) return;
     if (endpoint.len == 0) return;
 
@@ -229,13 +288,13 @@ pub fn pushOtlpToEndpoint(
     defer allocator.free(url);
 
     var hdrs: [16]platform_http.Header = undefined;
-    const hdr_count = parseOtlpHeaders(raw_headers, &hdrs);
+    var hdr_val_buf: [2048]u8 = undefined;
+    const hdr_count = parseOtlpHeaders(raw_headers, &hdrs, &hdr_val_buf);
     var rbuf: [256]u8 = undefined;
     const safe_url = log.redactUrl(&rbuf, url);
 
-    // Drain up to 8 pages per cycle (8 * 2048 > 8192 ring capacity).
     var pages: usize = 0;
-    while (pages < 8) : (pages += 1) {
+    while (pages < opts.max_pages) : (pages += 1) {
         const exported = exportOtlpJsonPage(
             allocator,
             service_version,
@@ -261,8 +320,8 @@ pub fn pushOtlpToEndpoint(
             .headers = hdrs[0..hdr_count],
             .body = exported.json,
             .max_response_bytes = 64 * 1024,
-            .idle_timeout_ms = 5_000,
-            .total_timeout_ms = 5_000,
+            .idle_timeout_ms = opts.timeout_ms,
+            .total_timeout_ms = opts.timeout_ms,
         }) catch |err| {
             log.warn(.startup, "otlp_push_failed url={s} spans={d} error={s}", .{ safe_url, exported.span_count, @errorName(err) });
             return;
@@ -272,20 +331,33 @@ pub fn pushOtlpToEndpoint(
             log.warn(.startup, "otlp_push_http_error url={s} status={d} spans={d}", .{ safe_url, resp.status, exported.span_count });
             return;
         }
-        checkPartialSuccess(safe_url, resp.body);
+        checkPartialSuccess(allocator, safe_url, resp.body);
         cursor.* = exported.max_span_id;
         if (!exported.has_more) return;
     }
 }
 
-fn checkPartialSuccess(safe_url: []const u8, body: []const u8) void {
-    if (body.len == 0) return;
-    if (std.mem.indexOf(u8, body, "rejectedSpans") != null or std.mem.indexOf(u8, body, "partialSuccess") != null) {
-        if (std.mem.indexOf(u8, body, "\"rejectedSpans\":0") == null and
-            std.mem.indexOf(u8, body, "\"rejectedSpans\":\"0\"") == null)
-        {
-            log.warn(.startup, "otlp_push_partial_success url={s} body_len={d}", .{ safe_url, body.len });
-        }
+fn checkPartialSuccess(allocator: std.mem.Allocator, safe_url: []const u8, body: []const u8) void {
+    if (body.len == 0 or body.len > 64 * 1024) return;
+    var parsed = std.json.parseFromSlice(std.json.Value, allocator, body, .{}) catch return;
+    defer parsed.deinit();
+    if (parsed.value != .object) return;
+    const ps = parsed.value.object.get("partialSuccess") orelse return;
+    if (ps != .object) return;
+    var rejected: u64 = 0;
+    if (ps.object.get("rejectedSpans")) |rv| {
+        rejected = switch (rv) {
+            .integer => |n| if (n > 0) @intCast(n) else 0,
+            .string => |s| std.fmt.parseInt(u64, std.mem.trim(u8, s, " \t"), 10) catch 1,
+            else => 0,
+        };
+    }
+    const has_msg = if (ps.object.get("errorMessage")) |mv|
+        (mv == .string and mv.string.len > 0)
+    else
+        false;
+    if (rejected > 0 or has_msg) {
+        log.warn(.startup, "otlp_push_partial_success url={s} rejected_spans={d}", .{ safe_url, rejected });
     }
 }
 
@@ -390,18 +462,36 @@ pub const OtlpPusher = struct {
     }
 };
 
-/// Flushes pending OTLP spans immediately prior to fail-fast process termination.
+/// Best-effort bounded OTLP flush prior to fail-fast abort: non-blocking lock
+/// acquisition + 1 page / 1s cap so a slow collector never delays exit(134/135).
 pub fn flushOnAbort(allocator: std.mem.Allocator) void {
     if (builtin.os.tag == .wasi or builtin.target.cpu.arch.isWasm()) return;
+    const abort_opts = PushOptions{ .max_pages = 1, .timeout_ms = 1_000 };
     if (active_pusher.load(.acquire)) |pusher| {
-        pusher.flushNow();
+        if (!pusher.mutex.tryLock()) return;
+        defer pusher.mutex.unlock();
+        const ep = pusher.endpoint_override orelse (std.posix.getenv(OTLP_ENDPOINT_ENV_VAR) orelse return);
+        const hdrs = pusher.headers_override orelse std.posix.getenv(OTLP_HEADERS_ENV_VAR);
+        pushOtlpToEndpointOpts(
+            pusher.allocator,
+            ep,
+            hdrs,
+            pusher.service_version,
+            pusher.chain_id,
+            pusher.storage_engine,
+            &pusher.last_span_id,
+            pusher.page_limit,
+            abort_opts,
+        );
         return;
     }
+    const base = std.posix.getenv(OTLP_ENDPOINT_ENV_VAR) orelse return;
+    const raw_hdrs = std.posix.getenv(OTLP_HEADERS_ENV_VAR);
     var cursor: u64 = 0;
-    pushOtlpSince(allocator, "0.2.0", 0, "unknown", &cursor);
+    pushOtlpToEndpointOpts(allocator, base, raw_hdrs, "0.2.0", 0, "unknown", &cursor, MAX_EXPORT_SPANS, abort_opts);
 }
 
-test "exportOtlpJson preserves linkage/uniqueness and OtlpPusher paginates oldest-first with custom headers" {
+test "exportOtlpJson preserves linkage/uniqueness and OtlpPusher delivers every span once with decoded headers" {
     const allocator = std.testing.allocator;
     telemetry.reset();
     telemetry.setEnabled(true);
@@ -421,17 +511,18 @@ test "exportOtlpJson preserves linkage/uniqueness and OtlpPusher paginates oldes
     telemetry.recordRpc("eth_blockNumber", 150_000, 10_000, 130_000, 10_000, false);
     telemetry.recordRpc("eth_chainId", 90_000, 10_000, 70_000, 10_000, true);
 
-    // 1. Verify parent/child linkage, repeat-scrape stability, UNSET status, and cross-process uniqueness.
-    const json1 = try exportOtlpJson(allocator, "0.2.0", 1, "flat_lsm");
-    defer allocator.free(json1);
+    // 1. Verify parent/child linkage, cross-process uniqueness, and baseline span count.
+    const baseline = try exportOtlpJsonSince(allocator, "0.2.0", 1, "flat_lsm", telemetry.processTraceSeed(), 0);
+    defer allocator.free(baseline.json);
     const proc_a = try exportOtlpJsonSince(allocator, "0.2.0", 1, "flat_lsm", 0x1111_2222_3333_4444, 0);
     defer allocator.free(proc_a.json);
     const proc_b = try exportOtlpJsonSince(allocator, "0.2.0", 1, "flat_lsm", 0x5555_6666_7777_8888, 0);
     defer allocator.free(proc_b.json);
     try std.testing.expect(!std.mem.eql(u8, proc_a.json, proc_b.json));
-    try std.testing.expect(proc_a.span_count >= 5);
+    try std.testing.expectEqual(@as(usize, 5), baseline.span_count);
 
-    // 2. Live OtlpPusher pagination test: with page_limit=2 and 5 spans, MUST drain across 3 POSTs with ZERO skipped spans!
+    // 2. Live OtlpPusher pagination test: page_limit=2 across 5 spans MUST deliver every spanId
+    //    exactly once over 3 POSTs and percent-decode OTEL_EXPORTER_OTLP_HEADERS values!
     const addr = try std.net.Address.parseIp("127.0.0.1", 0);
     var srv = try addr.listen(.{ .reuse_address = true });
     defer srv.deinit();
@@ -440,17 +531,42 @@ test "exportOtlpJson preserves linkage/uniqueness and OtlpPusher paginates oldes
         server: *std.net.Server,
         posts: usize = 0,
         saw_auth_hdr: bool = false,
+        span_ids: [16][16]u8 = undefined,
+        span_count: usize = 0,
         fn run(self: *@This()) void {
             for (0..3) |_| {
                 const conn = self.server.accept() catch return;
                 defer conn.stream.close();
-                var rbuf: [8192]u8 = undefined;
-                const n = conn.stream.read(&rbuf) catch return;
-                if (std.mem.indexOf(u8, rbuf[0..n], "x-otlp-token: secret123") != null) {
+                var rbuf: [16384]u8 = undefined;
+                var total: usize = 0;
+                while (total < rbuf.len) {
+                    const n = conn.stream.read(rbuf[total..]) catch break;
+                    if (n == 0) break;
+                    total += n;
+                    if (std.mem.indexOf(u8, rbuf[0..total], "]}]}]}") != null) break;
+                }
+                const raw = rbuf[0..total];
+                if (std.mem.indexOf(u8, raw, "x-otlp-token: Bearer tok+1") != null) {
                     self.saw_auth_hdr = true;
                 }
+                if (std.mem.indexOf(u8, raw, "\r\n\r\n")) |hdr_end| {
+                    const body = raw[hdr_end + 4 ..];
+                    var pos: usize = 0;
+                    while (std.mem.indexOfPos(u8, body, pos, "\"spanId\":\"")) |idx| {
+                        const start = idx + 10;
+                        if (start + 16 <= body.len and self.span_count < self.span_ids.len) {
+                            @memcpy(&self.span_ids[self.span_count], body[start .. start + 16]);
+                            self.span_count += 1;
+                        }
+                        pos = start + 16;
+                    }
+                }
                 self.posts += 1;
-                conn.stream.writeAll("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}") catch return;
+                conn.stream.writeAll(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n" ++
+                        "Content-Length: 21\r\nConnection: close\r\n\r\n" ++
+                        "{\"partialSuccess\":{}}",
+                ) catch return;
             }
         }
     };
@@ -462,11 +578,17 @@ test "exportOtlpJson preserves linkage/uniqueness and OtlpPusher paginates oldes
     const ep = try std.fmt.bufPrint(&ep_buf, "http://127.0.0.1:{d}", .{port});
     var pusher = OtlpPusher.init(allocator, "0.2.0", 1, "flat_lsm");
     pusher.endpoint_override = ep;
-    pusher.headers_override = "x-otlp-token=secret123";
+    pusher.headers_override = "x-otlp-token=Bearer%20tok%2B1";
     pusher.page_limit = 2;
     pusher.flushNow();
 
     try std.testing.expectEqual(@as(usize, 3), col.posts);
     try std.testing.expect(col.saw_auth_hdr);
-    try std.testing.expect(pusher.last_span_id >= proc_a.max_span_id);
+    try std.testing.expectEqual(@as(usize, 5), col.span_count);
+    for (0..col.span_count) |i| {
+        for (i + 1..col.span_count) |j| {
+            try std.testing.expect(!std.mem.eql(u8, &col.span_ids[i], &col.span_ids[j]));
+        }
+    }
+    try std.testing.expect(pusher.last_span_id >= baseline.max_span_id);
 }

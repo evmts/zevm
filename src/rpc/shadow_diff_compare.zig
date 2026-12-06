@@ -131,25 +131,45 @@ fn compareBatchById(
     var g_by_id = std.StringHashMapUnmanaged(std.json.Value).empty;
     for (g.array.items, 0..) |gi, idx| {
         const key = if (gi == .object)
-            if (gi.object.get("id")) |id_v| try serializeJsonId(arena, id_v) else try std.fmt.allocPrint(arena, "__noid_{d}", .{idx})
+            if (gi.object.get("id")) |id_v|
+                try serializeJsonId(arena, id_v)
+            else
+                try std.fmt.allocPrint(arena, "__noid_{d}", .{idx})
         else
             try std.fmt.allocPrint(arena, "__nonobj_{d}", .{idx});
+        const method = req_methods.get(key) orelse "batch_item";
+        if (isSkippedMethod(method)) continue;
+        if (g_by_id.contains(key)) {
+            if (opts.include_values) {
+                try appendDiff(arena, diffs, "$[id={s}]: duplicate response id in geth", .{key});
+            } else {
+                try appendDiff(arena, diffs, "$[geth_idx={d}]: duplicate response id in geth", .{idx});
+            }
+            continue;
+        }
         try g_by_id.put(arena, key, gi);
     }
 
     var z_seen = std.StringHashMapUnmanaged(void).empty;
     for (z.array.items, 0..) |zi, idx| {
         const key = if (zi == .object)
-            if (zi.object.get("id")) |id_v| try serializeJsonId(arena, id_v) else try std.fmt.allocPrint(arena, "__noid_{d}", .{idx})
+            if (zi.object.get("id")) |id_v|
+                try serializeJsonId(arena, id_v)
+            else
+                try std.fmt.allocPrint(arena, "__noid_{d}", .{idx})
         else
             try std.fmt.allocPrint(arena, "__nonobj_{d}", .{idx});
         const method = req_methods.get(key) orelse "batch_item";
         if (isSkippedMethod(method)) continue;
-        try z_seen.put(arena, key, {});
         const item_label = if (opts.include_values)
             try std.fmt.allocPrint(arena, "$[id={s}]", .{key})
         else
             try std.fmt.allocPrint(arena, "$[idx={d}]", .{idx});
+        if (z_seen.contains(key)) {
+            try appendDiff(arena, diffs, "{s}: duplicate response id in zevm", .{item_label});
+            continue;
+        }
+        try z_seen.put(arena, key, {});
         const gi = g_by_id.get(key) orelse {
             try appendDiff(arena, diffs, "{s}: present in zevm but missing in geth", .{item_label});
             continue;
@@ -276,9 +296,27 @@ pub fn deepDiffJson(
     }
     switch (g) {
         .null => {},
-        .bool => |b| if (b != z.bool) try appendDiff(arena, diffs, "{s}: geth={} zevm={}", .{ path, b, z.bool }),
-        .integer => |n| if (n != z.integer) try appendDiff(arena, diffs, "{s}: geth={d} zevm={d}", .{ path, n, z.integer }),
-        .float => |f| if (@abs(f - z.float) > 1e-12) try appendDiff(arena, diffs, "{s}: float mismatch", .{path}),
+        .bool => |b| if (b != z.bool) {
+            if (opts.include_values) {
+                try appendDiff(arena, diffs, "{s}: geth={} zevm={}", .{ path, b, z.bool });
+            } else {
+                try appendDiff(arena, diffs, "{s}: bool mismatch (redacted)", .{path});
+            }
+        },
+        .integer => |n| if (n != z.integer) {
+            if (opts.include_values) {
+                try appendDiff(arena, diffs, "{s}: geth={d} zevm={d}", .{ path, n, z.integer });
+            } else {
+                try appendDiff(arena, diffs, "{s}: integer mismatch (redacted)", .{path});
+            }
+        },
+        .float => |f| if (@abs(f - z.float) > 1e-12) {
+            if (opts.include_values) {
+                try appendDiff(arena, diffs, "{s}: float mismatch (geth={d} zevm={d})", .{ path, f, z.float });
+            } else {
+                try appendDiff(arena, diffs, "{s}: float mismatch (redacted)", .{path});
+            }
+        },
         .number_string => |s| if (!std.mem.eql(u8, s, z.number_string)) {
             if (opts.include_values) {
                 try appendDiff(arena, diffs, "{s}: geth={s} zevm={s}", .{ path, s, z.number_string });
@@ -510,17 +548,29 @@ fn redactJsonValue(
             break :blk .{ .string = try std.fmt.allocPrint(arena, "[redacted len={d} sha256={s}]", .{ s.len, shortDigestHex(&d, s) }) };
         },
         .integer, .float, .number_string => blk: {
+            // Only preserve JSON-RPC error.code under top-level error object (never result.id / result.code).
             if (parent_key) |k| {
-                if (depth <= 2 and (std.mem.eql(u8, k, "code") or std.mem.eql(u8, k, "id"))) break :blk val;
+                if (depth <= 3 and std.mem.eql(u8, k, "code") and
+                    std.mem.eql(u8, grandparent_key orelse "", "error"))
+                {
+                    break :blk val;
+                }
             }
             break :blk .{ .string = "[redacted number]" };
         },
+        .bool => .{ .string = "[redacted bool]" },
         .array => |arr| blk: {
             var copy = std.json.Array.init(arena);
             const cap = @min(arr.items.len, 32);
-            for (arr.items[0..cap]) |item| try copy.append(try redactJsonValue(arena, item, null, parent_key, depth + 1));
+            for (arr.items[0..cap]) |item| {
+                try copy.append(try redactJsonValue(arena, item, null, parent_key, depth + 1));
+            }
             if (arr.items.len > cap) {
-                try copy.append(.{ .string = try std.fmt.allocPrint(arena, "[+{d} items redacted]", .{arr.items.len - cap}) });
+                try copy.append(.{ .string = try std.fmt.allocPrint(
+                    arena,
+                    "[+{d} items redacted]",
+                    .{arr.items.len - cap},
+                ) });
             }
             break :blk .{ .array = copy };
         },
@@ -529,10 +579,8 @@ fn redactJsonValue(
             var it = obj.iterator();
             while (it.next()) |e| {
                 const k = e.key_ptr.*;
-                const out_key = if (depth == 0 or (depth == 1 and (std.mem.eql(u8, parent_key orelse "", "error") or std.mem.eql(u8, parent_key orelse "", "result"))))
-                    k
-                else
-                    formatPathKey(arena, k, false);
+                // Always normalize/hash long or punctuation-bearing keys at every depth.
+                const out_key = formatPathKey(arena, k, false);
                 if (isSensitiveKey(k)) {
                     try copy.put(out_key, .{ .string = "[REDACTED]" });
                 } else {
@@ -619,4 +667,40 @@ test "shadow_diff_compare validates multi-FCU payloadId pairs, redacted summarie
 
     // 5. UTF-8 safe truncation never splits multi-byte codepoints.
     try std.testing.expectEqualStrings("ab", truncateForLog("ab\xc3\xa9cd", 3));
+
+    // 6. Redacted diff summary & dump NEVER leak integers, booleans, request ids, or punctuation/long keys.
+    diffs.clearRetainingCapacity();
+    const scalar_req =
+        "[{\"jsonrpc\":\"2.0\",\"id\":\"SECRET_REQ_ID\",\"method\":\"eth_call\",\"params\":[]}]";
+    const scalar_g =
+        "[{\"jsonrpc\":\"2.0\",\"id\":\"SECRET_REQ_ID\",\"result\":" ++
+        "{\"id\":987654321,\"code\":424242,\"flag\":true,\"secret!punct!key\":1}}]";
+    const scalar_z =
+        "[{\"jsonrpc\":\"2.0\",\"id\":\"SECRET_REQ_ID\",\"result\":" ++
+        "{\"id\":123456789,\"code\":999999,\"flag\":false,\"secret!punct!key\":2}}]";
+    _ = try compareResponsesWithOptions(arena, scalar_req, scalar_g, scalar_z, &diffs, .{ .include_values = false });
+    try std.testing.expect(diffs.items.len >= 3);
+    const joined = try joinDiffs(arena, diffs.items);
+    for ([_][]const u8{ "SECRET_REQ_ID", "987654321", "123456789", "424242", "true", "false", "secret!punct!key" }) |tok| {
+        try std.testing.expect(std.mem.indexOf(u8, joined, tok) == null);
+    }
+    const red_scalar = redactForDiagnostics(arena, scalar_g, 4096);
+    for ([_][]const u8{ "SECRET_REQ_ID", "987654321", "424242", "true", "secret!punct!key" }) |tok| {
+        try std.testing.expect(std.mem.indexOf(u8, red_scalar, tok) == null);
+    }
+    // error.code under JSON-RPC error object IS preserved in redacted dump.
+    const red_err = redactForDiagnostics(arena, err_g, 4096);
+    try std.testing.expect(std.mem.indexOf(u8, red_err, "\"code\":3") != null);
+
+    // 7. Batch comparison MUST reject duplicate response IDs (1 Geth vs 2 identical ZEVM, or 2 Geth vs 1 ZEVM).
+    diffs.clearRetainingCapacity();
+    const dup_req = "[{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"eth_chainId\",\"params\":[]}]";
+    const one_ok = "[{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":\"0x1\"}]";
+    const two_ok =
+        "[{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":\"0x1\"},{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":\"0x1\"}]";
+    _ = try compareResponsesWithRequest(arena, dup_req, one_ok, two_ok, &diffs);
+    try std.testing.expect(diffs.items.len >= 1);
+    diffs.clearRetainingCapacity();
+    _ = try compareResponsesWithRequest(arena, dup_req, two_ok, one_ok, &diffs);
+    try std.testing.expect(diffs.items.len >= 1);
 }

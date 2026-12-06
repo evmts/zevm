@@ -90,9 +90,18 @@ test "mcp security, MCP 2024-11-05 validation, strict origin allowlist, and live
     defer allocator.free(good_init);
     try std.testing.expect(std.mem.indexOf(u8, good_init, "\"protocolVersion\":\"2024-11-05\"") != null);
 
-    // --read-only MUST block zevm_rpc and zevm_engine_rpc with -32602 while permitting read-only tools.
+    // --read-only MUST hide mutating tools from tools/list AND block zevm_rpc/zevm_engine_rpc with -32602.
     var read_only_cfg = cfg;
     read_only_cfg.read_only = true;
+    const ro_list = (try mcp.handleMessage(
+        allocator,
+        read_only_cfg,
+        "{\"jsonrpc\":\"2.0\",\"id\":20,\"method\":\"tools/list\"}",
+    )).?;
+    defer allocator.free(ro_list);
+    try std.testing.expect(std.mem.indexOf(u8, ro_list, "\"zevm_rpc\"") == null);
+    try std.testing.expect(std.mem.indexOf(u8, ro_list, "\"zevm_engine_rpc\"") == null);
+    try std.testing.expect(std.mem.indexOf(u8, ro_list, "\"zevm_node_health\"") != null);
     const ro_rpc = (try mcp.handleMessage(
         allocator,
         read_only_cfg,

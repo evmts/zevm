@@ -80,6 +80,51 @@ pub const TOOLS_LIST_JSON =
     "[\"all\",\"fullnode\",\"light\",\"dev\",\"shadow\",\"observability\"]}}}}" ++
     "]}";
 
+pub const READ_ONLY_TOOLS_LIST_JSON =
+    "{\"tools\":[" ++
+    "{\"name\":\"zevm_node_health\",\"description\":\"Fetch node health, readiness, chain head, sync/snap state, " ++
+    "peer count, storage engine, uptime, RSS, and txpool counts.\"," ++
+    "\"annotations\":{\"readOnlyHint\":true,\"destructiveHint\":false,\"idempotentHint\":true,\"openWorldHint\":false}," ++
+    "\"inputSchema\":{\"type\":\"object\",\"properties\":{" ++
+    "\"rpcUrl\":{\"type\":\"string\"},\"metricsUrl\":{\"type\":\"string\"}}}}," ++
+    "{\"name\":\"zevm_light_sync_status\",\"description\":\"Fetch trustless Helios-style light client sync status " ++
+    "(zevm_lightSyncStatus) including checkpoint, verified beacon slot, and finality.\"," ++
+    "\"annotations\":{\"readOnlyHint\":true,\"destructiveHint\":false,\"idempotentHint\":true,\"openWorldHint\":false}," ++
+    "\"inputSchema\":{\"type\":\"object\",\"properties\":{\"rpcUrl\":{\"type\":\"string\"}}}}," ++
+    "{\"name\":\"zevm_storage_stats\",\"description\":\"Inspect ZEVM flat_lsm storage engine: " ++
+    "FlatDB hot layers, account/storage LRU hit/miss counts, code cache entries/bytes, LSM block cache, and RSS.\"," ++
+    "\"annotations\":{\"readOnlyHint\":true,\"destructiveHint\":false,\"idempotentHint\":true,\"openWorldHint\":false}," ++
+    "\"inputSchema\":{\"type\":\"object\",\"properties\":{" ++
+    "\"rpcUrl\":{\"type\":\"string\"},\"metricsUrl\":{\"type\":\"string\"}}}}," ++
+    "{\"name\":\"zevm_telemetry\",\"description\":\"Fetch per-stage block execution timings " ++
+    "(Mgas/s, sig recovery, EVM exec, PathTrie storage/state roots, persist) and RPC p50/p95/p99 histograms.\"," ++
+    "\"annotations\":{\"readOnlyHint\":true,\"destructiveHint\":false,\"idempotentHint\":true,\"openWorldHint\":false}," ++
+    "\"inputSchema\":{\"type\":\"object\",\"properties\":{" ++
+    "\"rpcUrl\":{\"type\":\"string\"},\"metricsUrl\":{\"type\":\"string\"}}}}," ++
+    "{\"name\":\"zevm_trace\",\"description\":\"Export parent/child block-stage and RPC trace spans in Chrome " ++
+    "Trace / Perfetto JSON or OpenTelemetry OTLP/JSON format.\"," ++
+    "\"annotations\":{\"readOnlyHint\":true,\"destructiveHint\":false,\"idempotentHint\":true,\"openWorldHint\":false}," ++
+    "\"inputSchema\":{\"type\":\"object\",\"properties\":{" ++
+    "\"format\":{\"type\":\"string\",\"enum\":[\"chrome\",\"otel\"]," ++
+    "\"description\":\"Trace format: chrome (Perfetto) or otel (OTLP/JSON)\"}," ++
+    "\"rpcUrl\":{\"type\":\"string\"},\"metricsUrl\":{\"type\":\"string\"}}}}," ++
+    "{\"name\":\"zevm_shadow_diff\",\"description\":\"Inspect live side-by-side Geth shadow-diff " ++
+    "counters (comparedTotal, matchedTotal, divergedTotal, transportErrors, lastMethod, lastDiff).\"," ++
+    "\"annotations\":{\"readOnlyHint\":true,\"destructiveHint\":false,\"idempotentHint\":true,\"openWorldHint\":false}," ++
+    "\"inputSchema\":{\"type\":\"object\",\"properties\":{" ++
+    "\"rpcUrl\":{\"type\":\"string\"},\"metricsUrl\":{\"type\":\"string\"}}}}," ++
+    "{\"name\":\"zevm_metrics\",\"description\":\"Fetch raw Prometheus 0.0.4 metrics exposition " ++
+    "from the ZEVM observability server (/metrics).\"," ++
+    "\"annotations\":{\"readOnlyHint\":true,\"destructiveHint\":false,\"idempotentHint\":true,\"openWorldHint\":false}," ++
+    "\"inputSchema\":{\"type\":\"object\",\"properties\":{\"metricsUrl\":{\"type\":\"string\"}}}}," ++
+    "{\"name\":\"zevm_cli_reference\",\"description\":\"Return ZEVM CLI usage, flags, and " ++
+    "operational recipes for full-node flat_lsm, light client, dev/fork, Engine API, shadow-diff, " ++
+    "and observability.\",\"annotations\":{\"readOnlyHint\":true,\"destructiveHint\":false,\"idempotentHint\":true,\"openWorldHint\":false}," ++
+    "\"inputSchema\":{\"type\":\"object\",\"properties\":{" ++
+    "\"topic\":{\"type\":\"string\",\"enum\":" ++
+    "[\"all\",\"fullnode\",\"light\",\"dev\",\"shadow\",\"observability\"]}}}}" ++
+    "]}";
+
 pub const RESOURCES_LIST_JSON =
     "{\"resources\":[" ++
     "{\"uri\":\"zevm://node/health\",\"name\":\"ZEVM Node Health\"," ++
@@ -156,6 +201,16 @@ test "mcp_catalog embeds valid JSON tool and resource schemas with annotations" 
             const props = tool.object.get("inputSchema").?.object.get("properties").?.object;
             try std.testing.expect(props.get("engineUrl") == null);
         }
+    }
+
+    var ro_tools = try std.json.parseFromSlice(std.json.Value, allocator, READ_ONLY_TOOLS_LIST_JSON, .{});
+    defer ro_tools.deinit();
+    const ro_list = ro_tools.value.object.get("tools").?.array.items;
+    try std.testing.expectEqual(@as(usize, 8), ro_list.len);
+    for (ro_list) |tool| {
+        const name = tool.object.get("name").?.string;
+        try std.testing.expect(!std.mem.eql(u8, name, "zevm_rpc"));
+        try std.testing.expect(!std.mem.eql(u8, name, "zevm_engine_rpc"));
     }
 
     var resources = try std.json.parseFromSlice(std.json.Value, allocator, RESOURCES_LIST_JSON, .{});

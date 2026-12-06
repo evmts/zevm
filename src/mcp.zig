@@ -139,7 +139,8 @@ pub const BufferedLineReader = struct {
 /// Runs the MCP JSON-RPC 2.0 server over stdin/stdout until EOF.
 pub fn runStdio(allocator: std.mem.Allocator, args: []const []const u8) !void {
     if (comptime !enabled) return error.UnsupportedMode;
-    const cfg = try parseArgs(allocator, args);
+    var cfg = try parseArgs(allocator, args);
+    defer if (cfg.jwt_secret) |*secret| std.crypto.secureZero(u8, secret);
     if (cfg.show_help) {
         try std.fs.File.stdout().writeAll(catalog.MCP_USAGE);
         return;
@@ -247,7 +248,10 @@ pub fn handleMessage(allocator: std.mem.Allocator, cfg: McpConfig, raw_line: []c
         return try formatResultRaw(allocator, id, body);
     }
     if (std.mem.eql(u8, method, "ping")) return try formatResultRaw(allocator, id, "{}");
-    if (std.mem.eql(u8, method, "tools/list")) return try formatResultRaw(allocator, id, catalog.TOOLS_LIST_JSON);
+    if (std.mem.eql(u8, method, "tools/list")) {
+        const list_json = if (cfg.read_only) catalog.READ_ONLY_TOOLS_LIST_JSON else catalog.TOOLS_LIST_JSON;
+        return try formatResultRaw(allocator, id, list_json);
+    }
     if (std.mem.eql(u8, method, "resources/list")) {
         return try formatResultRaw(allocator, id, catalog.RESOURCES_LIST_JSON);
     }
@@ -291,10 +295,18 @@ fn isValidInitializeParams(params: ?std.json.Value) bool {
 }
 
 fn boundToolOutput(arena: std.mem.Allocator, text: []const u8) []const u8 {
-    if (text.len <= MAX_TOOL_OUTPUT_BYTES) return text;
-    var cut = MAX_TOOL_OUTPUT_BYTES - 64;
+    return boundErrorMessage(arena, text, MAX_TOOL_OUTPUT_BYTES);
+}
+
+fn boundErrorMessage(arena: std.mem.Allocator, text: []const u8, max_bytes: usize) []const u8 {
+    if (text.len <= max_bytes) return text;
+    var cut = max_bytes -| 64;
     while (cut > 0 and (text[cut] & 0xc0) == 0x80) : (cut -= 1) {}
-    return std.fmt.allocPrint(arena, "{s}\n... [truncated at {d} bytes]", .{ text[0..cut], MAX_TOOL_OUTPUT_BYTES }) catch text[0..cut];
+    return std.fmt.allocPrint(
+        arena,
+        "{s}\n... [truncated at {d} bytes]",
+        .{ text[0..cut], max_bytes },
+    ) catch text[0..cut];
 }
 
 fn handleToolCall(arena: std.mem.Allocator, cfg: McpConfig, params: ?std.json.Value) !ToolOutcome {
@@ -469,7 +481,8 @@ fn handleResourceRead(arena: std.mem.Allocator, cfg: McpConfig, params: ?std.jso
         return .{ .protocol_err = .{ .code = -32002, .message = "Resource not found" } };
     };
     if (outcome.is_error) {
-        return .{ .protocol_err = .{ .code = -32000, .message = outcome.text } };
+        const bounded = boundErrorMessage(arena, outcome.text, 4096);
+        return .{ .protocol_err = .{ .code = -32000, .message = bounded } };
     }
 
     var out = std.Io.Writer.Allocating.init(arena);

@@ -296,6 +296,14 @@ fn readUnchunkedBody(
     return body.toOwnedSlice(allocator);
 }
 
+fn isStrictHexChunkSize(s: []const u8) bool {
+    if (s.len == 0 or s.len > 16) return false;
+    for (s) |c| {
+        if (!std.ascii.isHex(c)) return false;
+    }
+    return true;
+}
+
 fn readChunkedBody(
     allocator: std.mem.Allocator,
     stream: std.net.Stream,
@@ -309,6 +317,7 @@ fn readChunkedBody(
     defer buf.deinit(allocator);
     if (initial.len > wire_cap) return error.ResponseTooLarge;
     try buf.appendSlice(allocator, initial);
+    var total_wire_bytes: usize = initial.len;
 
     var decoded = std.ArrayList(u8){};
     errdefer decoded.deinit(allocator);
@@ -331,7 +340,8 @@ fn readChunkedBody(
                 return error.NetworkFailed;
             };
             if (n == 0) return error.InvalidResponse;
-            if (n > wire_cap -| buf.items.len) return error.ResponseTooLarge;
+            if (n > wire_cap -| total_wire_bytes) return error.ResponseTooLarge;
+            total_wire_bytes += n;
             try buf.appendSlice(allocator, tmp[0..n]);
         }
         const crlf = std.mem.indexOfPos(u8, buf.items, pos, "\r\n").?;
@@ -339,20 +349,26 @@ fn readChunkedBody(
         if (line.len > MAX_CHUNK_LINE_BYTES) return error.InvalidResponse;
         const semi = std.mem.indexOfScalar(u8, line, ';') orelse line.len;
         const size_str = std.mem.trim(u8, line[0..semi], " \t");
+        if (!isStrictHexChunkSize(size_str)) return error.InvalidResponse;
         const chunk_len = std.fmt.parseInt(usize, size_str, 16) catch return error.InvalidResponse;
         pos = crlf + 2;
-        if (chunk_len == 0) break;
+        if (chunk_len == 0) {
+            // Validate final chunk terminator (`\r\n` for empty trailers, or trailer lines + `\r\n\r\n`).
+            try consumeChunkTrailers(allocator, stream, &buf, pos, &total_wire_bytes, wire_cap, timer, budget_ns);
+            break;
+        }
         // Overflow-safe check: prevents `decoded.items.len + chunk_len` wrapping or panicking in ReleaseSafe!
         if (chunk_len > max_body_bytes - decoded.items.len) return error.ResponseTooLarge;
 
-        while (buf.items.len - pos < chunk_len + 2) {
+        while (buf.items.len - pos < chunk_len or buf.items.len - pos - chunk_len < 2) {
             try waitReadable(stream.handle, timer, budget_ns);
             const n = stream.read(&tmp) catch |err| {
                 if (timer.read() >= budget_ns or err == error.WouldBlock) return error.UpstreamTimeout;
                 return error.NetworkFailed;
             };
             if (n == 0) return error.InvalidResponse;
-            if (n > wire_cap -| buf.items.len) return error.ResponseTooLarge;
+            if (n > wire_cap -| total_wire_bytes) return error.ResponseTooLarge;
+            total_wire_bytes += n;
             try buf.appendSlice(allocator, tmp[0..n]);
         }
         if (buf.items[pos + chunk_len] != '\r' or buf.items[pos + chunk_len + 1] != '\n') {
@@ -362,6 +378,37 @@ fn readChunkedBody(
         pos += chunk_len + 2;
     }
     return decoded.toOwnedSlice(allocator);
+}
+
+fn consumeChunkTrailers(
+    allocator: std.mem.Allocator,
+    stream: std.net.Stream,
+    buf: *std.ArrayList(u8),
+    start_pos: usize,
+    total_wire_bytes: *usize,
+    wire_cap: usize,
+    timer: *std.time.Timer,
+    budget_ns: u64,
+) platform_http.Error!void {
+    var pos = start_pos;
+    var tmp: [1024]u8 = undefined;
+    while (true) {
+        while (std.mem.indexOfPos(u8, buf.items, pos, "\r\n") == null) {
+            if (buf.items.len - pos > MAX_HEADER_BYTES) return error.InvalidResponse;
+            try waitReadable(stream.handle, timer, budget_ns);
+            const n = stream.read(&tmp) catch |err| {
+                if (timer.read() >= budget_ns or err == error.WouldBlock) return error.UpstreamTimeout;
+                return error.NetworkFailed;
+            };
+            if (n == 0) return error.InvalidResponse;
+            if (n > wire_cap -| total_wire_bytes.*) return error.ResponseTooLarge;
+            total_wire_bytes.* += n;
+            try buf.appendSlice(allocator, tmp[0..n]);
+        }
+        const crlf = std.mem.indexOfPos(u8, buf.items, pos, "\r\n").?;
+        if (crlf == pos) return; // Empty trailer terminator `\r\n` consumed!
+        pos = crlf + 2;
+    }
 }
 
 fn waitReadable(fd: std.posix.socket_t, timer: *std.time.Timer, budget_ns: u64) platform_http.Error!void {
@@ -388,11 +435,16 @@ test "http_plain enforces connect timeout, rejects hostile chunk overflow/long l
             .total_timeout_ms = 200,
         }, t);
         const elapsed_ms = t.read() / std.time.ns_per_ms;
-        try std.testing.expectError(if (res) |_| error.UpstreamTimeout else |e| e, res);
+        if (res) |*ok| {
+            @constCast(ok).deinit(allocator);
+            return error.TestUnexpectedResult;
+        } else |err| {
+            try std.testing.expect(err == error.UpstreamTimeout or err == error.NetworkFailed);
+        }
         try std.testing.expect(elapsed_ms < 1500);
     }
 
-    // 2. Live loopback mock testing: valid chunked, hostile ffffffffffffffff overflow, oversized chunk line, premature EOF.
+    // 2. Live loopback mock: valid chunked, overflow, long line, premature EOF, bad CRLF, +5 size, truncated 0-chunk.
     const addr = try std.net.Address.parseIp("127.0.0.1", 0);
     var srv = try addr.listen(.{ .reuse_address = true });
     defer srv.deinit();
@@ -405,6 +457,9 @@ test "http_plain enforces connect timeout, rejects hostile chunk overflow/long l
                 "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n1\r\nA\r\nffffffffffffffff\r\n",
                 "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n" ++ ("0" ** 200) ++ "\r\n",
                 "HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\nshort",
+                "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n1\r\nAXX0\r\n\r\n",
+                "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n+5\r\nhello\r\n0\r\n\r\n",
+                "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n1\r\nA\r\n0\r\n",
             };
             for (payloads) |p| {
                 const conn = self.server.accept() catch return;
@@ -422,38 +477,31 @@ test "http_plain enforces connect timeout, rejects hostile chunk overflow/long l
     var ubuf: [64]u8 = undefined;
     const url = try std.fmt.bufPrint(&ubuf, "http://127.0.0.1:{d}/test", .{port});
     const uri = try std.Uri.parse(url);
+    const bounded_req = platform_http.Request{
+        .method = .GET,
+        .url = url,
+        .max_response_bytes = 1024,
+        .idle_timeout_ms = 2000,
+        .total_timeout_ms = 2000,
+    };
 
     // 2a. Valid chunked
-    var ok_resp = try send(allocator, uri, .{ .method = .GET, .url = url, .idle_timeout_ms = 2000, .total_timeout_ms = 2000 }, try std.time.Timer.start());
+    var ok_resp = try send(allocator, uri, bounded_req, try std.time.Timer.start());
     defer ok_resp.deinit(allocator);
     try std.testing.expectEqualStrings("hello world", ok_resp.body);
 
     // 2b. Hostile ffffffffffffffff chunk size MUST return ResponseTooLarge (never panic!)
-    try std.testing.expectError(error.ResponseTooLarge, send(allocator, uri, .{
-        .method = .GET,
-        .url = url,
-        .max_response_bytes = 1024,
-        .idle_timeout_ms = 2000,
-        .total_timeout_ms = 2000,
-    }, try std.time.Timer.start()));
-
+    try std.testing.expectError(error.ResponseTooLarge, send(allocator, uri, bounded_req, try std.time.Timer.start()));
     // 2c. Oversized chunk-size line MUST return InvalidResponse
-    try std.testing.expectError(error.InvalidResponse, send(allocator, uri, .{
-        .method = .GET,
-        .url = url,
-        .max_response_bytes = 1024,
-        .idle_timeout_ms = 2000,
-        .total_timeout_ms = 2000,
-    }, try std.time.Timer.start()));
-
+    try std.testing.expectError(error.InvalidResponse, send(allocator, uri, bounded_req, try std.time.Timer.start()));
     // 2d. Truncated Content-Length premature EOF MUST return InvalidResponse
-    try std.testing.expectError(error.InvalidResponse, send(allocator, uri, .{
-        .method = .GET,
-        .url = url,
-        .max_response_bytes = 1024,
-        .idle_timeout_ms = 2000,
-        .total_timeout_ms = 2000,
-    }, try std.time.Timer.start()));
+    try std.testing.expectError(error.InvalidResponse, send(allocator, uri, bounded_req, try std.time.Timer.start()));
+    // 2e. Bad chunk body CRLF MUST return InvalidResponse
+    try std.testing.expectError(error.InvalidResponse, send(allocator, uri, bounded_req, try std.time.Timer.start()));
+    // 2f. Signed `+5` chunk size MUST return InvalidResponse
+    try std.testing.expectError(error.InvalidResponse, send(allocator, uri, bounded_req, try std.time.Timer.start()));
+    // 2g. Truncated `0\r\n` final chunk missing trailer terminator MUST return InvalidResponse
+    try std.testing.expectError(error.InvalidResponse, send(allocator, uri, bounded_req, try std.time.Timer.start()));
 
     // 3. IPv6 bracket stripping helper sanity check.
     try std.testing.expectEqualStrings("::1", stripIpv6Brackets("[::1]"));

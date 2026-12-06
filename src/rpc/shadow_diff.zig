@@ -406,7 +406,12 @@ pub const ShadowDiff = struct {
         otel.flushOnAbort(allocator);
         const raw_mode = self.useRawDump();
         const kind = if (exit_code == TRANSPORT_EXIT_CODE) "TRANSPORT ERROR" else "DIVERGENCE";
-        const dump_path = self.config.dump_path orelse std.posix.getenv(DUMP_PATH_ENV_VAR) orelse "(none)";
+        const configured_dump = self.config.dump_path orelse std.posix.getenv(DUMP_PATH_ENV_VAR);
+        const dump_path = configured_dump orelse "(none)";
+        const dump_hint = if (configured_dump != null)
+            "(0600 redacted; pass --debug-shadow-raw-dump for raw bodies)"
+        else
+            "(pass --debug-shadow-dump <path> to write redacted dump)";
         const banner = if (raw_mode) blk: {
             const req_view = compare.truncateForLog(request_body, 1024);
             const geth_view = compare.truncateForLog(geth_response, 2048);
@@ -421,9 +426,9 @@ pub const ShadowDiff = struct {
         } else std.fmt.allocPrint(
             arena,
             "\n=== ZEVM FATAL SHADOW-DIFF {s} (FAIL-FAST ABORT exit={d}) ===\n" ++
-                "method: {s}\ndiffs:  {s}\ndump:   {s} (0600 redacted; pass --debug-shadow-raw-dump for raw bodies)\n" ++
+                "method: {s}\ndiffs:  {s}\ndump:   {s} {s}\n" ++
                 "===========================================================\n",
-            .{ kind, exit_code, method, summary, dump_path },
+            .{ kind, exit_code, method, summary, dump_path, dump_hint },
         ) catch "ZEVM FATAL SHADOW-DIFF DIVERGENCE\n";
         std.fs.File.stderr().writeAll(banner) catch |err| {
             log.err(.rpc, "shadow_diff_stderr_write_failed error={s}", .{@errorName(err)});

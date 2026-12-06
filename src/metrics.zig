@@ -299,8 +299,15 @@ fn validateLoopbackHostHeader(raw: []const u8, is_http11: bool) HostCheck {
         const line = std.mem.trimRight(u8, raw_line, "\r");
         if (line.len == 0) break;
         const colon = std.mem.indexOfScalar(u8, line, ':') orelse continue;
-        const name = std.mem.trim(u8, line[0..colon], " \t");
-        if (!std.ascii.eqlIgnoreCase(name, "host")) continue;
+        // RFC 9110 §5.1 forbids whitespace between header field-name and ':'.
+        const raw_name = line[0..colon];
+        if (std.mem.indexOfAny(u8, raw_name, " \t") != null) {
+            if (std.ascii.eqlIgnoreCase(std.mem.trim(u8, raw_name, " \t"), "host")) {
+                return .missing_or_malformed;
+            }
+            continue;
+        }
+        if (!std.ascii.eqlIgnoreCase(raw_name, "host")) continue;
         host_count += 1;
         host_val = std.mem.trim(u8, line[colon + 1 ..], " \t");
     }
@@ -316,12 +323,15 @@ fn parseAuthorityHost(authority: []const u8) ?[]const u8 {
     if (authority.len == 0) return null;
     if (authority[0] == '[') {
         const close = std.mem.indexOfScalar(u8, authority, ']') orelse return null;
+        const inner = authority[1..close];
+        // Bracketed authority MUST be a valid IPv6 literal (never `[localhost]` or `[127.0.0.1]`).
+        _ = std.net.Address.parseIp6(inner, 0) catch return null;
         const tail = authority[close + 1 ..];
         if (tail.len > 0) {
             if (tail[0] != ':') return null;
             _ = std.fmt.parseInt(u16, tail[1..], 10) catch return null;
         }
-        return authority[1..close];
+        return inner;
     }
     if (std.mem.indexOfScalar(u8, authority, ':')) |colon| {
         if (std.mem.indexOfScalar(u8, authority[colon + 1 ..], ':') != null) return null;
@@ -363,7 +373,20 @@ fn stripQuery(target: []const u8) []const u8 {
 fn writeBounded(stream: std.net.Stream, data: []const u8, timer: *std.time.Timer) bool {
     var written: usize = 0;
     while (written < data.len) {
-        if (timer.read() >= REQUEST_TOTAL_DEADLINE_NS) return false;
+        const rem_ns = REQUEST_TOTAL_DEADLINE_NS -| timer.read();
+        if (rem_ns == 0) return false;
+        const rem_ms: i32 = @intCast(@min(@max(rem_ns / std.time.ns_per_ms, 1), std.math.maxInt(i32)));
+        var fds = [1]std.posix.pollfd{.{ .fd = stream.handle, .events = std.posix.POLL.OUT, .revents = 0 }};
+        const ready = std.posix.poll(&fds, rem_ms) catch return false;
+        if (ready == 0) return false;
+        const rem_us = @max(rem_ns / std.time.ns_per_us, 1);
+        const tv = std.posix.timeval{
+            .sec = @intCast(rem_us / 1_000_000),
+            .usec = @intCast(rem_us % 1_000_000),
+        };
+        std.posix.setsockopt(stream.handle, std.posix.SOL.SOCKET, std.posix.SO.SNDTIMEO, std.mem.asBytes(&tv)) catch |err| {
+            log.debug(.rpc, "metrics_sndtimeo_tighten_failed error={s}", .{@errorName(err)});
+        };
         const n = stream.write(data[written..]) catch return false;
         if (n == 0) return false;
         written += n;
@@ -466,6 +489,14 @@ test "MetricsServer serves endpoints, localhost, 127.0.0.2 loopback classificati
     const dup_host = try sendRawHttp(allocator, srv.server.listen_address, "GET /metrics HTTP/1.1\r\nHost: 127.0.0.1\r\nHost: evil.example\r\n\r\n");
     defer allocator.free(dup_host);
     try std.testing.expect(std.mem.startsWith(u8, dup_host, "HTTP/1.1 400 Bad Request"));
+
+    const bracket_localhost = try sendRawHttp(allocator, srv.server.listen_address, "GET /metrics HTTP/1.1\r\nHost: [localhost]\r\n\r\n");
+    defer allocator.free(bracket_localhost);
+    try std.testing.expect(std.mem.startsWith(u8, bracket_localhost, "HTTP/1.1 400 Bad Request"));
+
+    const spaced_host = try sendRawHttp(allocator, srv.server.listen_address, "GET /metrics HTTP/1.1\r\nHost : 127.0.0.1\r\n\r\n");
+    defer allocator.free(spaced_host);
+    try std.testing.expect(std.mem.startsWith(u8, spaced_host, "HTTP/1.1 400 Bad Request"));
 
     // HEAD returns headers with zero body.
     const head_resp = try sendRawHttp(allocator, srv.server.listen_address, "HEAD /healthz HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
