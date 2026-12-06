@@ -1,8 +1,9 @@
 //! Parallel contract storage & bytecode downloader for `snap/1` streaming sync.
 const std = @import("std");
+const kv_mod = @import("../platform/kv.zig");
+const flat_keys = @import("../flat/keys.zig");
 const flat_codec = @import("../flat/codec.zig");
 const node_codec = @import("../pathtrie/node_codec.zig");
-const snapsync = @import("../snapsync/root.zig");
 const snap_trie = @import("snap_trie.zig");
 const snap_tasks = @import("snap_tasks.zig");
 const stream_client = @import("snap_stream_client.zig");
@@ -113,7 +114,7 @@ fn collectScanWindow(
     var last_seen: ?[32]u8 = null;
     var scanned: usize = 0;
     while (scanned < syncer.options.scan_window) : (scanned += 1) {
-        if (storage_tasks.items.len >= 64 or code_hashes.items.len >= 128) break;
+        if (storage_tasks.items.len >= 128 or code_hashes.items.len >= 128) break;
         const entry = (try it.next()) orelse {
             has_more.* = false;
             break;
@@ -224,6 +225,8 @@ fn applyStorageReply(
     const slot_lists = res.ranges.slots;
     const n = @min(tasks.len, slot_lists.len);
     var cont: ?StorageContinuation = null;
+    var all_ops = std.ArrayListUnmanaged(kv_mod.Op).empty;
+    var total_slots_written: usize = 0;
     for (0..n) |i| {
         var task = tasks[i];
         const entries = slot_lists[i];
@@ -231,15 +234,21 @@ fn applyStorageReply(
         const list_proof: []const []const u8 = if (i + 1 == n) res.ranges.proof else &.{};
 
         const leaves = try arena.alloc(snap_trie.Leaf, entries.len);
-        const sink_slots = try arena.alloc(snapsync.StorageLeaf, entries.len);
+        const key_bufs = try arena.alloc([64]u8, entries.len);
         const val_bufs = try arena.alloc([32]u8, entries.len);
-        for (entries, leaves, sink_slots, val_bufs) |e, *lf, *ss, *vb| {
+        const val_slices = try arena.alloc([]const u8, entries.len);
+        for (entries, leaves, key_bufs, val_bufs, val_slices) |e, *lf, *kb, *vb, *vs| {
             lf.* = .{ .key = e.hash, .value = e.data };
             const scalar = stream_client.decodeSlotRlpScalar(e.data) catch {
                 if (syncer.repivots.load(.monotonic) == 0) syncer.client.dropPeer(res.peer);
+                if (all_ops.items.len > 0) {
+                    try syncer.host.node.kv.write(all_ops.items, false);
+                    _ = syncer.storage_slots_synced.fetchAdd(total_slots_written, .monotonic);
+                }
                 return .{ .consumed = i + 1, .continuation = null };
             };
-            ss.* = .{ .slot_hash = e.hash, .value_bytes = flat_codec.encodeSlotValue(vb, scalar) };
+            kb.* = flat_keys.storageKey(task.account_hash, e.hash);
+            vs.* = flat_codec.encodeSlotValue(vb, scalar);
         }
         const verified = snap_trie.verifyRange(arena, task.storage_root, list_origin, leaves, list_proof) catch |err| blk: {
             if (err == error.OutOfMemory) return err;
@@ -255,15 +264,26 @@ fn applyStorageReply(
                 continue;
             };
         };
-        if (sink_slots.len > 0) {
-            try syncer.host.node.snap_sink.writeStorageRange(task.account_hash, sink_slots, false);
-            _ = syncer.storage_slots_synced.fetchAdd(sink_slots.len, .monotonic);
+        if (entries.len > 0) {
+            try all_ops.ensureUnusedCapacity(arena, entries.len);
+            for (key_bufs, val_slices) |*kb, vs| {
+                all_ops.appendAssumeCapacity(.{
+                    .column = .storage,
+                    .key = kb,
+                    .value = if (vs.len > 0) vs else null,
+                });
+            }
+            total_slots_written += entries.len;
         }
         if (verified.more and entries.len > 0) {
             if (snap_tasks.successor(entries[entries.len - 1].hash)) |next_slot| {
                 cont = .{ .task = task, .next_slot = next_slot };
             }
         }
+    }
+    if (all_ops.items.len > 0) {
+        try syncer.host.node.kv.write(all_ops.items, false);
+        _ = syncer.storage_slots_synced.fetchAdd(total_slots_written, .monotonic);
     }
     return .{ .consumed = n, .continuation = cont };
 }

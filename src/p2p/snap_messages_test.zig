@@ -188,6 +188,12 @@ test "p2p snap StorageRanges roundtrip and strict decode" {
     defer t.allocator.free(again);
     try t.expectEqualSlices(u8, encoded, again);
 
+    // Geth snap/1 wire interop: `StorageData.Body` is an RLP byte string wrapping
+    // the RLP-encoded trie slot value (so 33-byte `0xa0 || 32*0xee` travels as
+    // `0xa1 || 0xa0 || 32*0xee` on the wire).
+    const wire_wrapped = [_]u8{ 0xa1, 0xa0 } ++ [_]u8{0xee} ** 32;
+    try t.expect(std.mem.indexOf(u8, encoded, &wire_wrapped) != null);
+
     // Slot data that is not exactly one RLP item cannot be encoded.
     const bad = [_]snap.SlotEntry{.{ .hash = @splat(0x01), .data = &.{ 0x01, 0x02 } }};
     const bad_slots = [_][]const snap.SlotEntry{&bad};

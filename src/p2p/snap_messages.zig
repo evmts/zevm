@@ -243,9 +243,12 @@ pub const StorageRanges = struct {
         for (self.slots) |account_slots| {
             const account_start = rlp.beginList(&out);
             for (account_slots) |entry| {
+                _ = try rlp.single(entry.data);
                 const start = rlp.beginList(&out);
                 try rlp.appendString(&out, allocator, &entry.hash);
-                try rlp.appendRaw(&out, allocator, entry.data);
+                // Per devp2p snap/1 (`StorageRanges` 0x03) and go-ethereum `StorageData.Body []byte`,
+                // slot data travels as an RLP byte string wrapping the RLP-encoded trie slot value.
+                try rlp.appendString(&out, allocator, entry.data);
                 try rlp.endList(&out, allocator, start);
             }
             try rlp.endList(&out, allocator, account_start);
@@ -277,7 +280,11 @@ pub const StorageRanges = struct {
             while (try slot_iter.next()) |pair_item| : (cursor += 1) {
                 var pair = try rlp.ListIter.init(backing, pair_item);
                 flat[cursor].hash = try rlp.decodeFixed(32, backing, try pair.need());
-                flat[cursor].data = (try pair.need()).raw(backing);
+                const data_item = try pair.need();
+                if (data_item.is_list) return error.InvalidRlp;
+                const payload = data_item.payload(backing);
+                _ = try rlp.single(payload);
+                flat[cursor].data = payload;
                 try pair.finish();
             }
             group.* = flat[first..cursor];

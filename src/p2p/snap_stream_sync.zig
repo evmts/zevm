@@ -27,8 +27,8 @@ pub const Options = struct {
     /// Number of parallel hash-space shards (`1` for tests, `16` for Mainnet).
     parallel_workers: usize = 1,
     storage_batch: usize = 32,
-    code_batch: usize = 128,
-    scan_window: usize = 4096,
+    code_batch: usize = 64,
+    scan_window: usize = 16384,
     max_stale_repivots: u32 = 512,
 };
 
