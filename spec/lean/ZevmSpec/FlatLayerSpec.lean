@@ -282,6 +282,7 @@ private theorem pack3_lo (B n h s : Nat) (hs : s < B) :
     omega
   rw [hrw, Nat.add_mul_mod_self_right, Nat.mod_eq_of_lt hs]
 
+set_option exponentiation.threshold 512 in
 theorem persistedMarker_roundtrip (m : PersistedMarker)
     (hh : m.hash < 2 ^ 256) (hs : m.stateRoot < 2 ^ 256) :
     decodePersistedMarker (encodePersistedMarker m) = m := by
