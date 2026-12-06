@@ -2,14 +2,14 @@
 
 Follow the [Uphill rules](.agents/uphill/rules.md), which `uphill rules --write` rewrites from each metric's description: @.agents/uphill/rules.md
 
-## Smithers Cloud Factory & MCP
+## Contributor CI & Smithers Cloud Factory
 
-- **Factory & MCP:** `evmts/zevm` runs on Smithers Cloud (`https://smithers.sh/evmts/zevm`, MCP at `https://smithers.sh/evmts/zevm/mcp`). See `AGENTS.md` and `.smithers/wiki/Smithers-Factory-and-Trust.md` for one-time-use sandbox auth (`scripts/sandbox-auth`), untrusted execution isolation, and Lighthouse backpressure (`node tools/audit_report.mjs --run`).
+- **Factory & MCP (contributor tooling, not a runtime dependency):** `evmts/zevm` runs its CI and coding factory on Smithers Cloud (`https://smithers.sh/evmts/zevm`, MCP at `https://smithers.sh/evmts/zevm/mcp`). See `AGENTS.md` and `.smithers/wiki/Smithers-Factory-and-Trust.md` for one-time-use sandbox auth (`scripts/sandbox-auth`), untrusted execution isolation, and Lighthouse backpressure (`node tools/audit_report.mjs --run`).
 - **Wiki & Mythical History:** Keep `.smithers/wiki/` and `.smithers/history/epics.json` updated alongside architectural changes (`node tools/wiki_sync.mjs --check`).
 
 ## Project Context
 
-- **We maintain voltaire (`../voltaire`) and guillotine-mini (`../guillotine-mini`).** They are upstream dependencies and we own them. Fix any issues in those repos directly rather than working around them.
+- **We maintain `voltaire` (`../voltaire`), `guillotine` (`../guillotine`, default 64-bit native EVM backend), and `guillotine-mini` (`../guillotine-mini`, 32-bit/WASM default and opcode-level inspector tracing).** All three are pinned in `native-dependencies.json`; fix upstream issues directly in those repos rather than working around them.
 
 ## Zig Style
 

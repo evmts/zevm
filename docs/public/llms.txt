@@ -31,6 +31,7 @@
 - [Runtime Modes](https://zevm.sh/docs/raw/concepts/runtime-modes.md): ZEVM has two runtime modes with explicit startup selection and mode-gated JSON-RPC surfaces.
 - [State Fork And Snapshots](https://zevm.sh/docs/raw/concepts/state-fork-and-snapshots.md): Trusted-mode fork overlay, snapshot boundary, and reset semantics.
 - [Storage And Sync Architecture](https://zevm.sh/docs/raw/concepts/storage-and-sync.md): Nethermind-inspired FlatDB column families, HalfPath on-disk PathTrie, layered reorg buffers, parallel prewarming, and platform-injectable storage.
+- [The Tevm Stack](https://zevm.sh/docs/raw/concepts/tevm-stack.md): How ZEVM composes Voltaire, Guillotine, and guillotine-mini, and how ape-zevm, Tevm, tevm-effect, Stax, and benchmarks build on ZEVM.
 - [Trusted Mode](https://zevm.sh/docs/raw/concepts/trusted-mode.md): ZEVM's writable local dev-node mode and canonical control surface.
 
 ## Configuration Reference

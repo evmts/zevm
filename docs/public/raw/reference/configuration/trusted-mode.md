@@ -49,6 +49,8 @@ Trusted mode is the default runtime. It provides local execution and local mutat
 | `--p2p-port` | `mode.trusted.p2pPort` | `u16`, TCP and UDP | `30303` when P2P is enabled |
 | `--bootnodes` | `mode.trusted.bootnodes` | comma-separated `enode://` URLs | none |
 | `--max-peers` | `mode.trusted.maxPeers` | `u32`, non-zero | `25` when P2P is enabled |
+| `--snap` | `mode.trusted.p2p.snap` | presence flag / boolean | `false` (advertise and serve `snap/1` state ranges) |
+| `--fork-policy` | `mode.trusted.p2p.forkPolicy` | `extend-only`, `longest-chain` | `extend-only` |
 | `--execution-apis` | none (CLI only) | presence flag; needs a loopback `--host` | off |
 | `--execution-fixture-rpc-dir` | `mode.trusted.executionFixtureRpcDir` | directory of recorded `.io` fixtures | none |
 | none | `mode.trusted.engineSyncFallbackRpc` | execution RPC URL | none |
@@ -185,7 +187,7 @@ On that listener, every request needs an `Authorization: Bearer` HS256 JWT whose
 
 Enabling the Engine listener turns off the `anvil_*`, `hardhat_*`, `evm_*`, `zevm_*`, `testing_*`, and `tevm_*` dev methods on the public JSON-RPC listener.
 
-The implemented Engine surface covers capability exchange, transition configuration exchange, forkchoice updates that validate referenced hashes against ZEVM's local block history, payload attribute build jobs, strict local payload import for known canonical parents, getPayload lookup for known payload ids, payload body lookup against local blocks, and blob lookup nulls for unavailable sidecars. It does not make ZEVM a full consensus-client-facing execution engine yet; remote P2P sync and blob sidecar retention remain out of scope.
+The implemented Engine surface covers capability exchange, transition configuration exchange, forkchoice updates that validate referenced hashes against ZEVM's local block history, payload attribute build jobs, strict local payload import for known canonical parents, P2P ancestor backfill on unknown parents when P2P is enabled, getPayload lookup for known payload ids, payload body lookup against local blocks, and blob lookup nulls for unavailable sidecars. Public-network sync soak validation, Hive `engine`/`consensus` CI gating, and blob sidecar retention remain out of scope.
 
 Implemented Engine listener methods:
 

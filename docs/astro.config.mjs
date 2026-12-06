@@ -57,6 +57,7 @@ export default defineConfig({
             { label: "Method Support By Mode", slug: "concepts/method-support-by-mode" },
             { label: "P2P Sync", slug: "concepts/p2p-sync" },
             { label: "Post-Quantum & Hegotá", slug: "concepts/post-quantum" },
+            { label: "The Tevm Stack", slug: "concepts/tevm-stack" },
             { label: "Architecture And Upstream Ownership", slug: "concepts/architecture-and-upstream-ownership" },
           ],
         },

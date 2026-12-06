@@ -1,4 +1,4 @@
-ZEVM is an Ethereum execution and light client written in Zig (`0.15.2`). One native core runs as a CLI full node, a local dev/fork node, an 11-platform Node-API addon (`@evmts/zevm`), a browser WebAssembly reactor, a C library (`libzevm`), and a Zig library.
+ZEVM is an embeddable Ethereum execution and light client written in Zig (`0.15.2`), part of the **Tevm** Ethereum stack. One native core runs as a CLI full node, a local dev/fork node, an 11-platform Node-API addon (`@evmts/zevm`), a browser WebAssembly reactor, a C library (`libzevm`), and a Zig library.
 
 It has two runtime modes:
 
@@ -42,6 +42,8 @@ For release/build metadata routing, see [Release Metadata And Behavior Deltas](#
 | Start trusted mode against an upstream fork | [Forked Dev Node](./quickstart/forked-dev-node) |
 | Run the proof-backed, consensus-anchored light client | [Run Light Mode](./quickstart/run-light-mode) |
 | View live Uphill Lighthouse scores across all 7 categories | [Lighthouse Backpressure Audit](https://zevm.sh/docs/audit/) |
+| Inspect interactive Changeset Review artifacts (ZEVM + Guillotine showcase) | [Changeset Review Artifact](./reference/changeset-review) |
+| See how ZEVM fits with Voltaire, Guillotine, `ape-zevm`, Tevm, and Stax | [The Tevm Stack](./concepts/tevm-stack) |
 | Jump to authoritative contract source files | [Canonical Specs](./reference/canonical-specs) |
 | Follow docs-first update order and release/qualification policy | [Specs And Process](./reference/specs-and-process) |
 | Reproduce release metadata and operator provenance | [Release Metadata Runbook](./reference/release-metadata-runbook) |
@@ -57,6 +59,15 @@ For release/build metadata routing, see [Release Metadata And Behavior Deltas](#
 - docs-first process contract: [`docs/specs/docs-first-process.md`](https://github.com/evmts/zevm/blob/main/docs/specs/docs-first-process.md)
 - for release-specific behavior deltas, use [ZEVM Release Notes](https://github.com/evmts/zevm/releases)
 
+## The Tevm Stack
+
+ZEVM sits at the execution-node layer of the **Tevm (`evmts/*`)** stack:
+
+- **Builds on:** [Voltaire](https://voltaire.tevm.sh) (`evmts/voltaire`) primitives & native crypto, [Guillotine](https://guillotine.tevm.sh) (`evmts/guillotine`, default 64-bit native EVM), and [guillotine-mini](https://mini.tevm.sh) (`evmts/guillotine-mini`, 32-bit/WASM & opcode tracing).
+- **Powers:** [`ape-zevm`](https://github.com/evmts/ape-zevm) (ApeWorX Python provider), [Tevm](https://tevm.sh) (`evmts/tevm`), [`tevm-effect`](https://github.com/evmts/tevm-effect), [Stax](https://stack.tevm.sh) (`evmts/stax`), [Tevm Games](https://games.tevm.sh) (`evmts/tevm-games`), and [`evm-client-benchmarks`](https://github.com/evmts/evm-client-benchmarks).
+
+See [The Tevm Stack](./concepts/tevm-stack) for full architecture and ownership details.
+
 ## Learn The Runtime Model
 
 - [Runtime Modes](./concepts/runtime-modes)
@@ -64,6 +75,7 @@ For release/build metadata routing, see [Release Metadata And Behavior Deltas](#
 - [Light Mode](./concepts/light-mode)
 - [State Fork And Snapshots](./concepts/state-fork-and-snapshots)
 - [Method Support By Mode](./concepts/method-support-by-mode)
+- [The Tevm Stack](./concepts/tevm-stack)
 - [Architecture And Upstream Ownership](./concepts/architecture-and-upstream-ownership)
 
 ## Release Metadata And Behavior Deltas

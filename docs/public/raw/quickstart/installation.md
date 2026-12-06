@@ -1,6 +1,7 @@
 | I want | Install path | Status |
 | --- | --- | --- |
 | ZEVM inside Node.js or a browser | `npm install @evmts/zevm` | Published; prebuilt addons for 11 platforms plus WebAssembly |
+| ZEVM from Python / ApeWorX | `pip install ape-zevm` ([`evmts/ape-zevm`](https://github.com/evmts/ape-zevm)) | Python provider plugin; requires a `zevm` binary on `PATH` or `ZEVM_BIN` |
 | The `zevm` CLI node | Build from source (below) | One command; no prebuilt binaries, container images, or installers yet |
 | A C or Zig library | Build from source, then `zig build c-ffi` | Source only |
 
@@ -37,7 +38,7 @@ cd zevm
 bash tools/build.sh
 ```
 
-`tools/build.sh` clones the two native dependencies into `.deps/` and runs `zig build` with Zig `0.15.2` (through `mise` when the `zig` on `PATH` is another version). Arguments go to `zig build`, for example `bash tools/build.sh -Doptimize=ReleaseFast`.
+`tools/build.sh` clones the three pinned native dependencies (`voltaire`, `guillotine`, and `guillotine-mini`) into `.deps/` and runs `zig build` with Zig `0.15.2` (through `mise` when the `zig` on `PATH` is another version). Arguments go to `zig build`, for example `bash tools/build.sh -Doptimize=ReleaseFast`.
 
 The executable is installed to:
 
@@ -53,17 +54,17 @@ zig build --fetch
 zig build
 ```
 
-`build.zig.zon` resolves Voltaire and Guillotine Mini by path from `.deps/voltaire` and `.deps/guillotine-mini`. `.deps/` is untracked and belongs to this checkout, so the build needs no sibling repository. `tools/checkout-native.sh` clones both with `jj git clone` at the commits in `native-dependencies.json` from `github.com/evmts`. jj does not materialize git submodules, so the Voltaire build inputs that are submodules (`libwally-core`, its `secp256k1`, and `execution-apis`) become separate owned clones at the exact commit id the parent tree records. Set `ZEVM_NATIVE_URL_BASE` to clone from a mirror that serves `<base>/<owner>/<repo>.git`; the mirror must advertise a branch that contains each pin, because jj fetches branches and not bare commit ids. `zig build --fetch` downloads the remaining Zig packages; after it succeeds, `zig build` needs no network except for Cargo crates on the first Rust build.
+`build.zig.zon` resolves Voltaire and Guillotine Mini by path from `.deps/voltaire` and `.deps/guillotine-mini`, and `build.zig` resolves full Guillotine from `.deps/guillotine` by default on 64-bit native targets. `.deps/` is untracked and belongs to this checkout, so the build needs no sibling repository. `tools/checkout-native.sh` clones all three with `jj git clone` at the commits in `native-dependencies.json` from `github.com/evmts`. jj does not materialize git submodules, so the Voltaire build inputs that are submodules (`libwally-core`, its `secp256k1`, and `execution-apis`) become separate owned clones at the exact commit id the parent tree records. Set `ZEVM_NATIVE_URL_BASE` to clone from a mirror that serves `<base>/<owner>/<repo>.git`; the mirror must advertise a branch that contains each pin, because jj fetches branches and not bare commit ids. `zig build --fetch` downloads the remaining Zig packages; after it succeeds, `zig build` needs no network except for Cargo crates on the first Rust build.
 
 | Command | Effect |
 | --- | --- |
-| `bash tools/checkout-native.sh` | Clone both dependencies at their pins. Move an unedited clone to a new pin. Refuse a clone that has local edits. |
+| `bash tools/checkout-native.sh` | Clone all three dependencies (`voltaire`, `guillotine-mini`, `guillotine`) at their pins. Move an unedited clone to a new pin. Refuse a clone that has local edits. |
 | `bash tools/checkout-native.sh --status` | Print what `.deps/` holds. Change nothing. |
-| `bash tools/checkout-native.sh --link voltaire=<path>` | Build against a checkout you maintain. The script never fetches into, moves, or snapshots a linked checkout. |
+| `bash tools/checkout-native.sh --link voltaire=<path>` | Build against a checkout you maintain (`voltaire`, `guillotine`, or `guillotine-mini`). The script never fetches into, moves, or snapshots a linked checkout. |
 | `bash tools/checkout-native.sh --unlink voltaire` | Remove the link and clone the pin again. |
 | `zig build -Dguillotine-mini-path=<dir>` | Compile another Guillotine Mini checkout for one build. |
 
-For the optional full Guillotine backend, run `bash tools/checkout-native.sh --with-guillotine` and build with `zig build -Devm-backend=guillotine`. Use `--guillotine-only` to provision just the pinned `.deps/guillotine` checkout or `--link guillotine=<path>` to build against your own checkout.
+On 64-bit native targets, full **Guillotine** is the default EVM backend (`-Devm-backend=guillotine`). Pass `zig build -Devm-backend=guillotine-mini` to select the mini interpreter as default, `-Denable-guillotine=false` to omit Guillotine from the build, `-Dguillotine-path=<dir>` for a one-build override, or `bash tools/checkout-native.sh --guillotine-only` / `--link guillotine=<path>` to manage `.deps/guillotine` directly.
 
 For canonical release-metadata reproducibility, use [Release Metadata Runbook](../reference/release-metadata-runbook).
 That runbook is the authoritative phase-1 flow for selecting `releaseIdentifier`, validating `release-tuple.json` and `light-default-checkpoints.json`, handling metadata-invalid identifiers, and recording operator provenance.

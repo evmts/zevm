@@ -34,7 +34,10 @@ The current contract remains source-first; release artifact jobs may publish CLI
 | `-h`, `--help` | print usage and exit | |
 | `-V`, `--version` | print the version and exit | |
 
-`ZEVM_LOG_LEVEL=err|warn|info|debug` sets the log level.
+Environment variables:
+- `ZEVM_LOG_LEVEL=err|warn|info|debug` sets the log level.
+- `ZEVM_PROFILE=1` (or `ZEVM_PROFILE=log` to print per-block stage breakdowns to `stderr`) enables zero-overhead-when-off execution and RPC telemetry (`src/telemetry.zig`, queryable via `zevm_telemetry` and toggleable via `zevm_setTelemetry`).
+- `ZEVM_TRACE_FILE=<path>` enables telemetry and flushes Chrome Trace / Perfetto JSON spans to `<path>` on graceful shutdown.
 
 ## RPC Exposure And Hardening
 

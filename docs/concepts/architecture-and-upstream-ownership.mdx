@@ -29,11 +29,16 @@ Voltaire owns execution primitives and shared Ethereum foundations, including:
 - fork backend and blockchain data structures
 - cryptographic and execution-layer primitives
 
+`guillotine` owns:
+
+- default 64-bit native EVM execution engine (`-Devm-backend=guillotine`)
+- bytecode fusion, dispatch scheduling, and EIP-161 `consensus_touched` semantics
+
 `guillotine-mini` owns:
 
-- EVM interpreter
+- 32-bit/WASM default EVM interpreter (`-Devm-backend=guillotine-mini`)
 - execution host integration
-- tracing substrate
+- opcode-level inspector tracing substrate (`debug_trace*`, `eth_simulateV1`)
 
 ZEVM owns product-surface composition and runtime operations, including:
 
@@ -55,6 +60,7 @@ Behavior changes or defects in those internals are owned by upstream projects; Z
 
 ## Where To Go Next
 
+- Concept: [The Tevm Stack](./tevm-stack)
 - Concept: [Runtime Modes](./runtime-modes)
 - Concept: [Method Support By Mode](./method-support-by-mode)
 - Quickstart: [Run Trusted Mode](../quickstart/run-trusted-mode)

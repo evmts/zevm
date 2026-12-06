@@ -1,6 +1,6 @@
 # Contributing
 
-ZEVM uses docs-first changes and compiles two native dependencies that we also maintain: Voltaire and Guillotine Mini.
+ZEVM uses docs-first changes and compiles three pinned native dependencies that we also maintain: Voltaire, Guillotine (default 64-bit native EVM backend), and Guillotine Mini (default for 32-bit/WASM and opcode-level inspector tracing).
 
 ## Prerequisites
 
@@ -28,20 +28,20 @@ zig build
 
 ### Native dependencies
 
-`build.zig.zon` resolves `.deps/voltaire` and `.deps/guillotine-mini` by path. `.deps/` is untracked and owned by this checkout: a fresh clone needs no sibling repository, and a sibling checkout that moves does not change your build.
+`build.zig.zon` resolves `.deps/voltaire` and `.deps/guillotine-mini` by path, and `build.zig` resolves `.deps/guillotine` by default on 64-bit native targets. `.deps/` is untracked and owned by this checkout: a fresh clone needs no sibling repository, and a sibling checkout that moves does not change your build.
 
 | Command | Effect |
 | --- | --- |
-| `bash tools/checkout-native.sh` | Clones both dependencies with `jj git clone` into `.deps/` at the commits in `native-dependencies.json`. The Voltaire build inputs that are git submodules (`libwally-core`, its `secp256k1`, `execution-apis`) become separate owned clones at the exact commit the parent tree records. Moves an unedited clone to a new pin. Refuses a clone that has local edits. |
+| `bash tools/checkout-native.sh` | Clones all three pinned dependencies (`voltaire`, `guillotine-mini`, `guillotine`) with `jj git clone` into `.deps/` at the commits in `native-dependencies.json`. The Voltaire build inputs that are git submodules (`libwally-core`, its `secp256k1`, `execution-apis`) become separate owned clones at the exact commit the parent tree records. Moves an unedited clone to a new pin. Refuses a clone that has local edits. |
 | `bash tools/checkout-native.sh --status` | Prints what `.deps/` holds and changes nothing. |
-| `bash tools/checkout-native.sh --link voltaire=../voltaire` | Links a checkout you maintain into `.deps/`. The script reports its commit and the pin when the checkout is a jj repository, and never fetches into it, moves it, or snapshots it. |
+| `bash tools/checkout-native.sh --link voltaire=../voltaire` | Links a checkout you maintain into `.deps/` (`voltaire`, `guillotine`, or `guillotine-mini`). The script reports its commit and the pin when the checkout is a jj repository, and never fetches into it, moves it, or snapshots it. |
 | `bash tools/checkout-native.sh --unlink voltaire` | Removes the link and clones the pin again. |
 | `ZEVM_NATIVE_URL_BASE=<base>` | Clones from a mirror that serves `<base>/<owner>/<repo>.git` instead of `https://github.com`. The mirror must advertise a branch that contains each pin, because jj fetches branches and not bare commit ids. |
 | `zig build -Dguillotine-mini-path=<dir>` | Compiles another Guillotine Mini checkout for one build. Voltaire has no build option, because Zig resolves `build.zig.zon` paths before `build.zig` runs; use `--link`. |
 
 To change a native dependency, link your checkout, fix it there, push it upstream, and set `native-dependencies.json` to the pushed revision. `zig build dependency-preflight` reads each checkout's commit with `jj` and fails while a checkout is not at the pin or is not a jj repository.
 
-To build with full Guillotine, run `bash tools/checkout-native.sh --with-guillotine` and then `zig build -Devm-backend=guillotine`. Use `--guillotine-only` to provision just `.deps/guillotine`, or `--link guillotine=<path>` to use a checkout you maintain. For a one-build override, pass `-Dguillotine-path=<dir>`. `-Denable-guillotine=true` compiles both backends and keeps Guillotine Mini as the default.
+Full Guillotine is provisioned by `tools/checkout-native.sh` and selected by default on 64-bit native builds (`-Devm-backend=guillotine`). Pass `-Devm-backend=guillotine-mini` to default to the mini interpreter, `-Denable-guillotine=false` to omit Guillotine from the build, `-Dguillotine-path=<dir>` for a one-build Guillotine override, or `bash tools/checkout-native.sh --guillotine-only` / `--link guillotine=<path>` to manage `.deps/guillotine` directly.
 
 ## Local Gates
 

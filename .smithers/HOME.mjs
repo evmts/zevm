@@ -185,7 +185,7 @@ export const home = {
         },
         {
           type: "cards",
-          title: "Bindings & Ecosystem",
+          title: "The Tevm Stack & Bindings",
           cards: [
             {
               label: "npm",
@@ -195,15 +195,27 @@ export const home = {
             },
             {
               label: "Primitives",
-              title: "evmts/voltaire",
-              text: "Pinned Zig Ethereum primitives, RLP, ABI, Keccak, secp256k1, BLS12-381, BN254, and KZG cryptography.",
-              url: "https://smithers.sh/evmts/voltaire",
+              title: "Voltaire (evmts/voltaire)",
+              text: "Pinned Zig Ethereum primitives, StateBackend, RLP, ABI, Keccak, secp256k1, BLS12-381, BN254, and KZG cryptography.",
+              url: "https://voltaire.tevm.sh",
             },
             {
-              label: "Execution",
-              title: "evmts/guillotine-mini",
-              text: "Spec-compliant Zig EVM interpreter plugged behind ZEVM's evm_backend seam.",
-              url: "https://smithers.sh/evmts/guillotine-mini",
+              label: "EVM Engines",
+              title: "Guillotine & guillotine-mini",
+              text: "Full Guillotine (default 64-bit native EVM) and spec-first guillotine-mini (WASM and opcode tracing) behind src/evm_backend.zig.",
+              url: "https://guillotine.tevm.sh",
+            },
+            {
+              label: "Python / Ape",
+              title: "evmts/ape-zevm",
+              text: "ApeWorX Python provider plugin connecting Ape contracts and tests to ZEVM execution, flat_lsm storage, and fork workflows.",
+              url: "https://github.com/evmts/ape-zevm",
+            },
+            {
+              label: "TypeScript & Apps",
+              title: "Tevm, tevm-effect & Stax",
+              text: "TypeScript Ethereum nodes and local-first full-stack Ethereum app framework built on ZEVM and Voltaire.",
+              url: "https://tevm.sh",
             },
             {
               label: "C Header",
@@ -211,24 +223,18 @@ export const home = {
               text: "Stable C ABI for embedding trusted dev nodes and verified light clients in any host language.",
               url: "https://github.com/evmts/zevm/blob/main/include/zevm.h",
             },
-            {
-              label: "Audit UI",
-              title: "Lighthouse Backpressure",
-              text: "Live Uphill scorecards across safety, style, verification, Ethereum conformance, docs, and factory trust.",
-              url: "https://zevm.sh/docs/audit/",
-            },
-            {
-              label: "Agent API",
-              title: "Smithers Cloud MCP",
-              text: "Public Streamable HTTP MCP endpoint for agents to inspect code, docs, flows, issues, and PRs.",
-              url: "https://smithers.sh/evmts/zevm/mcp",
-            },
           ],
         },
         {
           type: "releases",
           title: "Releases",
           releases: [
+            {
+              name: "v0.2.0",
+              url: "https://github.com/evmts/zevm/blob/main/CHANGELOG.md",
+              date: "2026-12-05",
+              summary: "Full Guillotine default 64-bit EVM, flat_lsm full-node storage, PathTrie, eth/69 + snap/1, 4-layer formal proofs, 116 fuzz targets, and browser WASM forking.",
+            },
             {
               name: "v0.1.0",
               url: "https://github.com/evmts/zevm/blob/main/CHANGELOG.md",

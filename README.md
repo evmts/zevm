@@ -1,6 +1,6 @@
 # ZEVM
 
-ZEVM is an Ethereum execution client written in Zig. One native core runs as a CLI node, a Node.js addon, a browser WebAssembly module, a C library, and a Zig library.
+ZEVM is an embeddable Ethereum execution and proof-backed light client written in Zig (`0.15.2`), part of the **Tevm** Ethereum stack. One native core runs as a CLI node, a Node.js addon, a browser WebAssembly module, a C library, and a Zig library.
 
 ```text
                          zevm core (Zig)
@@ -21,7 +21,7 @@ Forking is trusted-mode configuration, not a third mode.
 
 ## Status
 
-ZEVM is version `0.1.0` and under active development. Read this table before you depend on it.
+ZEVM is package version `0.2.0` (`build.zig.zon`, `@evmts/zevm`, C ABI) and under active development. Read this table before you depend on it.
 
 | Area | What is validated today | What is not |
 | --- | --- | --- |
@@ -168,6 +168,7 @@ Light mode follows the beacon chain's sync committee from a checkpoint, then ans
 | WebSocket | Same port as HTTP. `eth_subscribe` supports `newHeads`, `logs`, and `newPendingTransactions` in trusted mode, and `newHeads` + `logs` in light mode |
 | `eth_*` | Reads, filters, `eth_getProof`, `eth_feeHistory`, `eth_simulateV1`, `eth_createAccessList`, raw and managed-wallet transaction submission |
 | Tracing | `debug_traceTransaction`, `debug_traceBlockByNumber`, and `debug_traceBlockByHash` with the struct logger or `callTracer`; `debug_traceCall` with the struct logger or `callTracer`; `prestateTracer` for `debug_traceCall` and `debug_traceTransaction`; `debug_getRaw*`. No JavaScript tracers or `trace_*` |
+| Telemetry & profiling | `ZEVM_PROFILE=1` / `ZEVM_PROFILE=log`, `ZEVM_TRACE_FILE=<path>`, `zevm_setTelemetry`, and `zevm_telemetry` for per-stage block timing, RPC latency histograms, and Chrome Trace / Perfetto span export (`src/telemetry.zig`; zero overhead when disabled) |
 | Dev controls | `anvil_*`, `hardhat_*`, `evm_*`, and `zevm_*`: impersonation, snapshots, state overrides, time travel, mining control, runtime fork reset |
 | `txpool_*`, `net_*`, `web3_*`, `admin_nodeInfo` | Pool inspection, peer count, client version, node identity |
 | Engine API | `engine_newPayloadV1`-`V5`, `engine_forkchoiceUpdatedV1`-`V4`, `engine_getPayloadV1`-`V6`, payload bodies, blobs, and capability exchange, on a separate JWT-authenticated port |
@@ -205,16 +206,33 @@ Earlier 3-round Apple Silicon arm64 Docker-to-Docker medians (`2026-12-03-ship`)
 | --- | --- |
 | Node.js | `NativeNode` and `LightClient` from `@evmts/zevm` |
 | Browser | `createWasmBackend` and `createWasmLightClient` from `@evmts/zevm/browser` |
+| TypeScript | [Tevm](https://tevm.sh) (`evmts/tevm`) and [`evmts/tevm-effect`](https://github.com/evmts/tevm-effect) |
+| Python (ApeWorX) | [`evmts/ape-zevm`](https://github.com/evmts/ape-zevm) (`pip install ape-zevm`) |
 | C | [`include/zevm.h`](./include/zevm.h); `zig build c-ffi` writes `libzevm.a`, a shared library, and the header under `zig-out/` |
 | Zig | `src/root.zig`: `Node`, `DefaultNode`, and in-process execution extensions (`src/exex.zig`) |
+
+## The Tevm Stack
+
+ZEVM sits at the execution-node layer of the **Tevm (`evmts/*`)** Ethereum stack:
+
+| Layer | Projects | Relationship to ZEVM |
+| --- | --- | --- |
+| **Primitives & Crypto** | [Voltaire](https://voltaire.tevm.sh) ([`evmts/voltaire`](https://github.com/evmts/voltaire)) | Pinned foundation providing Ethereum primitives, `StateBackend` / `JournaledState`, RLP/ABI, and native cryptography (`native-dependencies.json`) |
+| **EVM Engines** | [Guillotine](https://guillotine.tevm.sh) ([`evmts/guillotine`](https://github.com/evmts/guillotine)) & [guillotine-mini](https://mini.tevm.sh) ([`evmts/guillotine-mini`](https://github.com/evmts/guillotine-mini)) | Both embedded behind `src/evm_backend.zig`: full Guillotine is the default 64-bit native EVM backend, while `guillotine-mini` serves 32-bit/WASM targets and opcode-level inspector tracing |
+| **Execution Nodes & Plugins** | **ZEVM** ([`zevm.sh`](https://zevm.sh)), [`ape-zevm`](https://github.com/evmts/ape-zevm), [Tevm](https://tevm.sh) ([`evmts/tevm`](https://github.com/evmts/tevm)), [`tevm-effect`](https://github.com/evmts/tevm-effect) | ZEVM powers Python ApeWorX workflows via `ape-zevm`, serves as a native backend for Tevm across Browser/Bun/Deno/Node.js, and backs Effect-native `tevm-effect` with `flat_lsm` |
+| **App Frameworks & Apps** | [Stax](https://stack.tevm.sh) ([`evmts/stax`](https://github.com/evmts/stax)) & [Tevm Games](https://games.tevm.sh) ([`evmts/tevm-games`](https://github.com/evmts/tevm-games)) | Local-first agentic full-stack Ethereum framework, Simulator Studio, trustless wallet browser, and verifiable state-channel arcade built on the Tevm stack |
+| **Benchmarks** | [`evm-client-benchmarks`](https://github.com/evmts/evm-client-benchmarks) & [`benchmark-methodology`](https://github.com/evmts/benchmark-methodology) | Full-client Ethereum benchmarks comparing Geth, Reth, Nethermind, Besu, Erigon, Ethrex, and ZEVM |
+
+See [The Tevm Stack](./docs/concepts/tevm-stack.mdx) for architectural boundaries and downstream integrations.
 
 ## Documentation
 
 The docs are authored under [docs/](./docs/) and published at <https://zevm.sh/docs>. Start with:
 
 - [Installation](./docs/quickstart/installation.mdx), [Run Trusted Mode](./docs/quickstart/run-trusted-mode.mdx), [Run Full Node](./docs/quickstart/run-full-node.mdx), [Forked Dev Node](./docs/quickstart/forked-dev-node.mdx), [Run Light Mode](./docs/quickstart/run-light-mode.mdx)
-- [Storage & Sync Architecture](./docs/concepts/storage-and-sync.mdx) and [Post-Quantum & Hegotá Readiness](./docs/concepts/post-quantum.mdx)
+- [The Tevm Stack](./docs/concepts/tevm-stack.mdx), [Storage & Sync Architecture](./docs/concepts/storage-and-sync.mdx), and [Post-Quantum & Hegotá Readiness](./docs/concepts/post-quantum.mdx)
 - [Trusted-Mode Configuration](./docs/reference/configuration/trusted-mode.mdx) and [Light-Mode Configuration](./docs/reference/configuration/light-mode.mdx): every flag and config-file key
+- [Changeset Review Artifact](./docs/reference/changeset-review.mdx) (live showcase: <https://zevm.sh/docs/review/> and Guillotine preset: <https://zevm.sh/docs/review/guillotine.html>)
 - [docs/specs/prd.md](./docs/specs/prd.md): product, startup, runtime, release, and qualification contract
 - [docs/specs/json-rpc-contract.md](./docs/specs/json-rpc-contract.md): exact JSON-RPC methods, params, payloads, selectors, and errors
 
@@ -247,11 +265,11 @@ Coverage-guided `--fuzz` runs on Linux; `tools/fuzz_ubuntu.sh` syncs the checkou
 
 Behavior changes are docs-first: update `docs/specs/prd.md` and `docs/specs/json-rpc-contract.md` before landing code that changes startup, runtime modes, JSON-RPC behavior, release metadata, the C ABI, or npm distribution. The process is in [docs/specs/docs-first-process.md](./docs/specs/docs-first-process.md).
 
-See [CONTRIBUTING.md](./CONTRIBUTING.md) for the local workflow, native dependency handling, release gates, C ABI, and npm package notes, and the [submodule update policy](./docs/reference/submodule-update-policy.md) for the fixture inputs `zig build verify` needs.
+See [CONTRIBUTING.md](./CONTRIBUTING.md) for the local workflow, native dependency handling, release gates, C ABI, and npm package notes, and the [submodule update policy](./docs/reference/submodule-update-policy.md) for the fixture inputs `zig build verify` needs. For contributor CI, cached builds, Lighthouse backpressure audits, and PR review workflows (tooling for maintaining `evmts/zevm`, not a runtime dependency of ZEVM nodes), see [Smithers Cloud Coding Factory](./docs/reference/smithers-factory.mdx).
 
 ## npm release
 
-Run `gh workflow run release.yml --ref main` to build all 11 platform addons and the browser WASM, validate their tarballs, and test installation. The workflow retains the 12 tarballs as the `npm-tarballs` artifact. To publish, dispatch with `-f publish=true` or push the matching version tag (for this release, `v0.1.0`) at the tip of main. Publication requires successful CI on that commit and uploads the platform packages first.
+Run `gh workflow run release.yml --ref main` to build all 11 platform addons and the browser WASM, validate their tarballs, and test installation. The workflow retains the 12 tarballs as the `npm-tarballs` artifact. To publish, dispatch with `-f publish=true` or push the matching version tag (for this release, `v0.2.0`) at the tip of main. Publication requires successful CI on that commit and uploads the platform packages first.
 
 Configure the npm trusted publisher on each package for `evmts/zevm`, workflow `release.yml`, environment `npm`. For bootstrap, the environment can supply an npm granular publish token as `NPM_TOKEN`. The publisher checks registry integrity before resuming a partial publication.
 

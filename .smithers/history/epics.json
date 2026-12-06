@@ -64,7 +64,15 @@
       "title": "Native Distribution & Smithers Cloud Coding Factory",
       "status": "landed",
       "wikiPage": "Smithers-Factory-and-Trust.md",
-      "paths": ["include/zevm.h", "src/c_bindings.zig", "npm/zevm/package.json", ".smithers/FACTORY.ts", ".agents/uphill/uphill.yaml", "tools/audit_report.mjs", "tools/wiki_sync.mjs", "tools/sandbox_auth.mjs"]
+      "paths": ["include/zevm.h", "src/c_bindings.zig", "npm/zevm/package.json", ".smithers/FACTORY.ts", ".agents/uphill/uphill.yaml", "tools/audit_report.mjs", "tools/wiki_sync.mjs", "tools/sandbox_auth.mjs", "tools/changeset_review.mjs"]
+    },
+    {
+      "id": "E9",
+      "slug": "full-node-flat-lsm-guillotine-p2p",
+      "title": "Full-Node flat_lsm Storage, Guillotine Default EVM & P2P eth/69 + snap/1",
+      "status": "landed",
+      "wikiPage": "P2P-Sync.md",
+      "paths": ["src/guillotine_backend.zig", "src/lsm/native_flat_kv.zig", "src/flat/root.zig", "src/pathtrie/root.zig", "src/chainstore/root.zig", "src/snapsync/flat_sink.zig", "src/era/root.zig", "src/prewarm/prewarmer.zig"]
     }
   ]
 }

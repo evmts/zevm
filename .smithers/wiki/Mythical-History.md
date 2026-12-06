@@ -27,12 +27,16 @@ A mythical history tells the clean, linear story of how ZEVM would be built from
 ## Epic 5: Prague, Osaka & Fusaka Readiness
 - Implement EIP-7825, EIP-7892, EIP-7910 (`eth_config`), EIP-7918, EIP-7934, EIP-7951 (`P256VERIFY`), EIP-7594 PeerDAS v1, and canonical genesis system contracts (EIP-4788, 2935, 7002, 7251) with `requests_hash`.
 
-## Epic 6: Formal Lean 4 Spec, Fuzzing & Official Ethereum Conformance
-- Author zero-sorry Lean 4 reference spec (`spec/lean/`) and run 140,000-case differential fuzzing (`tools/lean_diff_fuzz.zig`) with 0 divergences.
-- Ship 14 property/fuzz suites (~30 `std.testing.fuzz` targets) plus `ABITests`, `RLPTests`, `TrieTests`, `TransactionTests`, early/mid/latest `GeneralStateTests`, and 5-round multi-model audit remediation.
+## Epic 6: Formal Verification, Fuzzing & Official Ethereum Conformance
+- Author zero-sorry 4-layer formal verification stack: Lean 4 reference spec (`spec/lean/`, 185 `ZevmSpec` theorems) + Zean Zig-AIR proofs (`verify/zean/`, 29 theorems) + 110,000-vector differential fuzzing (`tools/lean_diff_fuzz.zig`) + 77 Bitwuzla/Z3 SMT-LIB2 theorems with 46 SHA-256 source pins (`verify/smt/run_smt_suite.py`) + 28 `ReleaseFast` LLVM 20 IR proofs (`verify/llvm/llvm_ir_verify.py`).
+- Ship 116 native `std.testing.fuzz` targets and multi-threaded havoc fuzzing (`src/fuzz_campaign_main.zig`) plus `ABITests`, `RLPTests`, `TrieTests`, `TransactionTests`, `DifficultyTests`, `BlockchainTests`, `EOFTests`, and 100% Cancun + Prague `GeneralStateTests`.
 
 ## Epic 7: ExEx Event Streams & Rebase Fork
 - Implement comptime-parameterized Execution Extensions (`src/exex.zig`) and live upstream-following rebase forks (`src/rebase_fork.zig`) with end-to-end integration tests (`src/exex_rebase_integration_test.zig`).
 
 ## Epic 8: Native Distribution & Smithers Cloud Coding Factory
-- Package C ABI (`include/zevm.h`), 11-platform Node-API (`@evmts/zevm`), browser WASM (`src/browser.zig`), reproducible release metadata (`src/release_metadata.zig`), automated `zevm.sh` + `llms.txt` publishing, Uphill Lighthouse backpressure UI, Obsidian wiki, and personalized Smithers Cloud factory (`.smithers/FACTORY.ts`).
+- Package C ABI (`include/zevm.h`), 11-platform Node-API (`@evmts/zevm`), browser WASM (`src/browser.zig`, `src/browser_light_entry.zig`), reproducible release metadata (`src/release_metadata.zig`), automated `zevm.sh` + `llms.txt` publishing, Uphill Lighthouse backpressure UI, Obsidian wiki, personalized Smithers Cloud factory (`.smithers/FACTORY.ts`), and interactive Changeset Review engine (`tools/changeset_review.mjs`).
+
+## Epic 9: Full-Node `flat_lsm` Storage, Guillotine Default EVM & P2P `eth/69` / `snap/1`
+- Integrate full Guillotine as the default 64-bit native EVM backend (`src/guillotine_backend.zig`) alongside `guillotine-mini` for 32-bit/WASM and opcode tracing.
+- Ship Nethermind-inspired `flat_lsm` full-node storage: 12-column pure-Zig LSM (`src/lsm/native_flat_kv.zig`), hashed `FlatDB` + `LayerTree` (`src/flat/`), HalfPath on-disk `PathTrie` (`src/pathtrie/`), `DiskChainStore` (`src/chainstore/`), advisory `Prewarmer` (`src/prewarm/`), pre-Merge `Era1` import (`src/era/`), zero-preimage-gap `FlatSnapSink` (`src/snapsync/`), and `eth/69` / `snap/1` P2P sync (`src/p2p/`), comptime-isolated from `zevm-light.wasm`.

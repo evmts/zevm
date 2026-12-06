@@ -28,11 +28,16 @@ Voltaire owns execution primitives and shared Ethereum foundations, including:
 - fork backend and blockchain data structures
 - cryptographic and execution-layer primitives
 
+`guillotine` owns:
+
+- default 64-bit native EVM execution engine (`-Devm-backend=guillotine`)
+- bytecode fusion, dispatch scheduling, and EIP-161 `consensus_touched` semantics
+
 `guillotine-mini` owns:
 
-- EVM interpreter
+- 32-bit/WASM default EVM interpreter (`-Devm-backend=guillotine-mini`)
 - execution host integration
-- tracing substrate
+- opcode-level inspector tracing substrate (`debug_trace*`, `eth_simulateV1`)
 
 ZEVM owns product-surface composition and runtime operations, including:
 
@@ -54,6 +59,7 @@ Behavior changes or defects in those internals are owned by upstream projects; Z
 
 ## Where To Go Next
 
+- Concept: [The Tevm Stack](./tevm-stack)
 - Concept: [Runtime Modes](./runtime-modes)
 - Concept: [Method Support By Mode](./method-support-by-mode)
 - Quickstart: [Run Trusted Mode](../quickstart/run-trusted-mode)
@@ -666,6 +672,68 @@ Every full-node subsystem is comptime-excluded when `light_only_wasm` is set, an
 - [Trusted-Mode Configuration](../reference/configuration/trusted-mode)
 
 ---
+Source: https://zevm.sh/docs/raw/concepts/tevm-stack.md
+---
+
+ZEVM sits at the execution-node layer of the **Tevm (`evmts/*`)** Ethereum stack: it composes pinned native primitives and EVM engines underneath, and serves CLI operators, language plugins, TypeScript runtimes, and full-stack apps above.
+
+```text
+  App Frameworks & Apps
+    Stax (stack.tevm.sh)  ·  Tevm Games (games.tevm.sh)
+                          │
+  Execution Nodes & Language Plugins
+    ZEVM (zevm.sh)  ◄───  ape-zevm (Python/Ape)  ·  Tevm (tevm.sh)  ·  tevm-effect
+                          │
+  EVM Engines (src/evm_backend.zig)
+    Guillotine (64-bit native default)  ·  guillotine-mini (32-bit/WASM & opcode tracing)
+                          │
+  Primitives & Cryptography
+    Voltaire (voltaire.tevm.sh)
+```
+
+## What ZEVM Builds On
+
+All three upstream native repositories are pinned by immutable 40-hex commit SHAs in [`native-dependencies.json`](https://github.com/evmts/zevm/blob/main/native-dependencies.json) and provisioned into `.deps/` by `tools/checkout-native.sh`:
+
+| Project | Role inside ZEVM |
+| --- | --- |
+| **[Voltaire](https://voltaire.tevm.sh)** ([`evmts/voltaire`](https://github.com/evmts/voltaire)) | Ethereum primitives, `StateBackend` vtable, `JournaledState` / snapshot foundations, fork backend, RLP/ABI codecs, DAO constants, and native cryptography (Keccak, secp256k1, BLS12-381, BN254, KZG) |
+| **[Guillotine](https://guillotine.tevm.sh)** ([`evmts/guillotine`](https://github.com/evmts/guillotine)) | High-performance Zig EVM engine embedded as ZEVM's default 64-bit native execution backend (`-Devm-backend=guillotine`, bytecode fusion, dispatch, EIP-161 `consensus_touched`) |
+| **[guillotine-mini](https://mini.tevm.sh)** ([`evmts/guillotine-mini`](https://github.com/evmts/guillotine-mini)) | Spec-first minimal Zig reference EVM embedded as ZEVM's default backend for 32-bit/WASM builds (`zevm.wasm`, `zevm-light.wasm`), opcode-level inspector tracing (`debug_trace*`), and `eth_simulateV1` transfer tracing |
+
+See [Architecture And Upstream Ownership](./architecture-and-upstream-ownership) for the exact ownership boundary between ZEVM and these three upstream repositories.
+
+## What Builds On ZEVM
+
+| Project | Layer | Integration with ZEVM |
+| --- | --- | --- |
+| **[`ape-zevm`](https://github.com/evmts/ape-zevm)** | Python / ApeWorX provider | Manages local and forked `zevm` processes for Ape contracts and tests with pooled HTTP JSON-RPC, snapshots, state/time controls, `flat_lsm` persistence, and observability options |
+| **[Tevm](https://tevm.sh)** ([`evmts/tevm`](https://github.com/evmts/tevm)) | TypeScript Ethereum node | Runs in Browser, Bun, Deno, and Node.js; consumes `@evmts/zevm` (`NativeNode` and `@evmts/zevm/browser` WASM) as its native execution backend |
+| **[`tevm-effect`](https://github.com/evmts/tevm-effect)** | Effect-native TypeScript | Effect-TS Ethereum node and services powered by ZEVM (`flat_lsm`) and Voltaire |
+| **[Stax](https://stack.tevm.sh)** ([`evmts/stax`](https://github.com/evmts/stax)) | App framework & wallet browser | Local-first, agentic full-stack Ethereum framework, Simulator Studio, and trustless wallet browser built on the Tevm stack |
+| **[Tevm Games](https://games.tevm.sh)** ([`evmts/tevm-games`](https://github.com/evmts/tevm-games)) | Flagship app | Local-first browser arcade with Zig games and verifiable state channels on Base |
+
+## Cross-Client Benchmarks
+
+Full-client Ethereum benchmarking across Geth, Reth, Nethermind, Besu, Erigon, Ethrex, and ZEVM lives alongside the stack in:
+
+- [`evmts/evm-client-benchmarks`](https://github.com/evmts/evm-client-benchmarks) — full-client cross-client benchmark harness and published results
+- [`evmts/benchmark-methodology`](https://github.com/evmts/benchmark-methodology) — shared methodology and fairness disclosures
+
+ZEVM's in-repo Engine API, cold-restart, and subsystem benchmarks are summarized in [Benchmarks](../reference/benchmarks).
+
+## Contributor Tooling (Not A Runtime Dependency)
+
+Development, cached incremental CI, Uphill backpressure audits, and PR review artifacts for `evmts/zevm` run on [Smithers](https://smithers.sh/evmts/zevm) (`docs/reference/smithers-factory`). Smithers is contributor/CI tooling for maintaining the repository and is not a runtime dependency for operating or embedding ZEVM.
+
+## Related Pages
+
+- [Architecture And Upstream Ownership](./architecture-and-upstream-ownership)
+- [Storage And Sync Architecture](./storage-and-sync)
+- [Installation](../quickstart/installation)
+- [Benchmarks](../reference/benchmarks)
+
+---
 Source: https://zevm.sh/docs/raw/concepts/trusted-mode.md
 ---
 
@@ -766,7 +834,7 @@ Resolved unions:
 Source: https://zevm.sh/docs/raw/index.md
 ---
 
-ZEVM is an Ethereum execution and light client written in Zig (`0.15.2`). One native core runs as a CLI full node, a local dev/fork node, an 11-platform Node-API addon (`@evmts/zevm`), a browser WebAssembly reactor, a C library (`libzevm`), and a Zig library.
+ZEVM is an embeddable Ethereum execution and light client written in Zig (`0.15.2`), part of the **Tevm** Ethereum stack. One native core runs as a CLI full node, a local dev/fork node, an 11-platform Node-API addon (`@evmts/zevm`), a browser WebAssembly reactor, a C library (`libzevm`), and a Zig library.
 
 It has two runtime modes:
 
@@ -810,6 +878,8 @@ For release/build metadata routing, see [Release Metadata And Behavior Deltas](#
 | Start trusted mode against an upstream fork | [Forked Dev Node](./quickstart/forked-dev-node) |
 | Run the proof-backed, consensus-anchored light client | [Run Light Mode](./quickstart/run-light-mode) |
 | View live Uphill Lighthouse scores across all 7 categories | [Lighthouse Backpressure Audit](https://zevm.sh/docs/audit/) |
+| Inspect interactive Changeset Review artifacts (ZEVM + Guillotine showcase) | [Changeset Review Artifact](./reference/changeset-review) |
+| See how ZEVM fits with Voltaire, Guillotine, `ape-zevm`, Tevm, and Stax | [The Tevm Stack](./concepts/tevm-stack) |
 | Jump to authoritative contract source files | [Canonical Specs](./reference/canonical-specs) |
 | Follow docs-first update order and release/qualification policy | [Specs And Process](./reference/specs-and-process) |
 | Reproduce release metadata and operator provenance | [Release Metadata Runbook](./reference/release-metadata-runbook) |
@@ -825,6 +895,15 @@ For release/build metadata routing, see [Release Metadata And Behavior Deltas](#
 - docs-first process contract: [`docs/specs/docs-first-process.md`](https://github.com/evmts/zevm/blob/main/docs/specs/docs-first-process.md)
 - for release-specific behavior deltas, use [ZEVM Release Notes](https://github.com/evmts/zevm/releases)
 
+## The Tevm Stack
+
+ZEVM sits at the execution-node layer of the **Tevm (`evmts/*`)** stack:
+
+- **Builds on:** [Voltaire](https://voltaire.tevm.sh) (`evmts/voltaire`) primitives & native crypto, [Guillotine](https://guillotine.tevm.sh) (`evmts/guillotine`, default 64-bit native EVM), and [guillotine-mini](https://mini.tevm.sh) (`evmts/guillotine-mini`, 32-bit/WASM & opcode tracing).
+- **Powers:** [`ape-zevm`](https://github.com/evmts/ape-zevm) (ApeWorX Python provider), [Tevm](https://tevm.sh) (`evmts/tevm`), [`tevm-effect`](https://github.com/evmts/tevm-effect), [Stax](https://stack.tevm.sh) (`evmts/stax`), [Tevm Games](https://games.tevm.sh) (`evmts/tevm-games`), and [`evm-client-benchmarks`](https://github.com/evmts/evm-client-benchmarks).
+
+See [The Tevm Stack](./concepts/tevm-stack) for full architecture and ownership details.
+
 ## Learn The Runtime Model
 
 - [Runtime Modes](./concepts/runtime-modes)
@@ -832,6 +911,7 @@ For release/build metadata routing, see [Release Metadata And Behavior Deltas](#
 - [Light Mode](./concepts/light-mode)
 - [State Fork And Snapshots](./concepts/state-fork-and-snapshots)
 - [Method Support By Mode](./concepts/method-support-by-mode)
+- [The Tevm Stack](./concepts/tevm-stack)
 - [Architecture And Upstream Ownership](./concepts/architecture-and-upstream-ownership)
 
 ## Release Metadata And Behavior Deltas
@@ -985,6 +1065,7 @@ Source: https://zevm.sh/docs/raw/quickstart/installation.md
 | I want | Install path | Status |
 | --- | --- | --- |
 | ZEVM inside Node.js or a browser | `npm install @evmts/zevm` | Published; prebuilt addons for 11 platforms plus WebAssembly |
+| ZEVM from Python / ApeWorX | `pip install ape-zevm` ([`evmts/ape-zevm`](https://github.com/evmts/ape-zevm)) | Python provider plugin; requires a `zevm` binary on `PATH` or `ZEVM_BIN` |
 | The `zevm` CLI node | Build from source (below) | One command; no prebuilt binaries, container images, or installers yet |
 | A C or Zig library | Build from source, then `zig build c-ffi` | Source only |
 
@@ -1021,7 +1102,7 @@ cd zevm
 bash tools/build.sh
 ```
 
-`tools/build.sh` clones the two native dependencies into `.deps/` and runs `zig build` with Zig `0.15.2` (through `mise` when the `zig` on `PATH` is another version). Arguments go to `zig build`, for example `bash tools/build.sh -Doptimize=ReleaseFast`.
+`tools/build.sh` clones the three pinned native dependencies (`voltaire`, `guillotine`, and `guillotine-mini`) into `.deps/` and runs `zig build` with Zig `0.15.2` (through `mise` when the `zig` on `PATH` is another version). Arguments go to `zig build`, for example `bash tools/build.sh -Doptimize=ReleaseFast`.
 
 The executable is installed to:
 
@@ -1037,17 +1118,17 @@ zig build --fetch
 zig build
 ```
 
-`build.zig.zon` resolves Voltaire and Guillotine Mini by path from `.deps/voltaire` and `.deps/guillotine-mini`. `.deps/` is untracked and belongs to this checkout, so the build needs no sibling repository. `tools/checkout-native.sh` clones both with `jj git clone` at the commits in `native-dependencies.json` from `github.com/evmts`. jj does not materialize git submodules, so the Voltaire build inputs that are submodules (`libwally-core`, its `secp256k1`, and `execution-apis`) become separate owned clones at the exact commit id the parent tree records. Set `ZEVM_NATIVE_URL_BASE` to clone from a mirror that serves `<base>/<owner>/<repo>.git`; the mirror must advertise a branch that contains each pin, because jj fetches branches and not bare commit ids. `zig build --fetch` downloads the remaining Zig packages; after it succeeds, `zig build` needs no network except for Cargo crates on the first Rust build.
+`build.zig.zon` resolves Voltaire and Guillotine Mini by path from `.deps/voltaire` and `.deps/guillotine-mini`, and `build.zig` resolves full Guillotine from `.deps/guillotine` by default on 64-bit native targets. `.deps/` is untracked and belongs to this checkout, so the build needs no sibling repository. `tools/checkout-native.sh` clones all three with `jj git clone` at the commits in `native-dependencies.json` from `github.com/evmts`. jj does not materialize git submodules, so the Voltaire build inputs that are submodules (`libwally-core`, its `secp256k1`, and `execution-apis`) become separate owned clones at the exact commit id the parent tree records. Set `ZEVM_NATIVE_URL_BASE` to clone from a mirror that serves `<base>/<owner>/<repo>.git`; the mirror must advertise a branch that contains each pin, because jj fetches branches and not bare commit ids. `zig build --fetch` downloads the remaining Zig packages; after it succeeds, `zig build` needs no network except for Cargo crates on the first Rust build.
 
 | Command | Effect |
 | --- | --- |
-| `bash tools/checkout-native.sh` | Clone both dependencies at their pins. Move an unedited clone to a new pin. Refuse a clone that has local edits. |
+| `bash tools/checkout-native.sh` | Clone all three dependencies (`voltaire`, `guillotine-mini`, `guillotine`) at their pins. Move an unedited clone to a new pin. Refuse a clone that has local edits. |
 | `bash tools/checkout-native.sh --status` | Print what `.deps/` holds. Change nothing. |
-| `bash tools/checkout-native.sh --link voltaire=<path>` | Build against a checkout you maintain. The script never fetches into, moves, or snapshots a linked checkout. |
+| `bash tools/checkout-native.sh --link voltaire=<path>` | Build against a checkout you maintain (`voltaire`, `guillotine`, or `guillotine-mini`). The script never fetches into, moves, or snapshots a linked checkout. |
 | `bash tools/checkout-native.sh --unlink voltaire` | Remove the link and clone the pin again. |
 | `zig build -Dguillotine-mini-path=<dir>` | Compile another Guillotine Mini checkout for one build. |
 
-For the optional full Guillotine backend, run `bash tools/checkout-native.sh --with-guillotine` and build with `zig build -Devm-backend=guillotine`. Use `--guillotine-only` to provision just the pinned `.deps/guillotine` checkout or `--link guillotine=<path>` to build against your own checkout.
+On 64-bit native targets, full **Guillotine** is the default EVM backend (`-Devm-backend=guillotine`). Pass `zig build -Devm-backend=guillotine-mini` to select the mini interpreter as default, `-Denable-guillotine=false` to omit Guillotine from the build, `-Dguillotine-path=<dir>` for a one-build override, or `bash tools/checkout-native.sh --guillotine-only` / `--link guillotine=<path>` to manage `.deps/guillotine` directly.
 
 For canonical release-metadata reproducibility, use [Release Metadata Runbook](../reference/release-metadata-runbook).
 That runbook is the authoritative phase-1 flow for selecting `releaseIdentifier`, validating `release-tuple.json` and `light-default-checkpoints.json`, handling metadata-invalid identifiers, and recording operator provenance.
@@ -2599,7 +2680,10 @@ The current contract remains source-first; release artifact jobs may publish CLI
 | `-h`, `--help` | print usage and exit | |
 | `-V`, `--version` | print the version and exit | |
 
-`ZEVM_LOG_LEVEL=err|warn|info|debug` sets the log level.
+Environment variables:
+- `ZEVM_LOG_LEVEL=err|warn|info|debug` sets the log level.
+- `ZEVM_PROFILE=1` (or `ZEVM_PROFILE=log` to print per-block stage breakdowns to `stderr`) enables zero-overhead-when-off execution and RPC telemetry (`src/telemetry.zig`, queryable via `zevm_telemetry` and toggleable via `zevm_setTelemetry`).
+- `ZEVM_TRACE_FILE=<path>` enables telemetry and flushes Chrome Trace / Perfetto JSON spans to `<path>` on graceful shutdown.
 
 ## RPC Exposure And Hardening
 
@@ -2936,6 +3020,8 @@ Trusted mode is the default runtime. It provides local execution and local mutat
 | `--p2p-port` | `mode.trusted.p2pPort` | `u16`, TCP and UDP | `30303` when P2P is enabled |
 | `--bootnodes` | `mode.trusted.bootnodes` | comma-separated `enode://` URLs | none |
 | `--max-peers` | `mode.trusted.maxPeers` | `u32`, non-zero | `25` when P2P is enabled |
+| `--snap` | `mode.trusted.p2p.snap` | presence flag / boolean | `false` (advertise and serve `snap/1` state ranges) |
+| `--fork-policy` | `mode.trusted.p2p.forkPolicy` | `extend-only`, `longest-chain` | `extend-only` |
 | `--execution-apis` | none (CLI only) | presence flag; needs a loopback `--host` | off |
 | `--execution-fixture-rpc-dir` | `mode.trusted.executionFixtureRpcDir` | directory of recorded `.io` fixtures | none |
 | none | `mode.trusted.engineSyncFallbackRpc` | execution RPC URL | none |
@@ -3072,7 +3158,7 @@ On that listener, every request needs an `Authorization: Bearer` HS256 JWT whose
 
 Enabling the Engine listener turns off the `anvil_*`, `hardhat_*`, `evm_*`, `zevm_*`, `testing_*`, and `tevm_*` dev methods on the public JSON-RPC listener.
 
-The implemented Engine surface covers capability exchange, transition configuration exchange, forkchoice updates that validate referenced hashes against ZEVM's local block history, payload attribute build jobs, strict local payload import for known canonical parents, getPayload lookup for known payload ids, payload body lookup against local blocks, and blob lookup nulls for unavailable sidecars. It does not make ZEVM a full consensus-client-facing execution engine yet; remote P2P sync and blob sidecar retention remain out of scope.
+The implemented Engine surface covers capability exchange, transition configuration exchange, forkchoice updates that validate referenced hashes against ZEVM's local block history, payload attribute build jobs, strict local payload import for known canonical parents, P2P ancestor backfill on unknown parents when P2P is enabled, getPayload lookup for known payload ids, payload body lookup against local blocks, and blob lookup nulls for unavailable sidecars. Public-network sync soak validation, Hive `engine`/`consensus` CI gating, and blob sidecar retention remain out of scope.
 
 Implemented Engine listener methods:
 

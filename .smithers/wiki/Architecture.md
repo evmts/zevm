@@ -20,16 +20,17 @@ flowchart TD
   Runtime --> ExEx["ExEx + Rebase Fork (src/exex.zig, src/rebase_fork.zig)"]
   Runtime --> Light["Beacon Light Client (src/consensus_sync.zig, src/consensus_verifier.zig)"]
   Builder --> Seam["Pluggable EVM Seam (src/evm_backend.zig)"]
-  Seam --> GM["Guillotine Mini (.deps/guillotine-mini)"]
+  Seam --> G["Guillotine (.deps/guillotine, 64-bit native default)"]
+  Seam --> GM["Guillotine Mini (.deps/guillotine-mini, WASM & tracing)"]
   Builder --> Vol["Voltaire Primitives & Crypto (.deps/voltaire)"]
   Light --> Vol
 ```
 
 ## Pinned Native Dependencies
 
-- `build.zig.zon` resolves `.deps/voltaire` and `.deps/guillotine-mini` by local path; `.deps/` is ZEVM-owned and untracked.
-- `native-dependencies.json` pins both repositories to immutable 40-hex commit SHAs.
-- `tools/checkout-native.sh` fetches both into `.deps/` at their exact pins, refuses to move a fetched checkout that has local edits, and never modifies a maintainer checkout linked with `--link <name>=<path>`.
+- `build.zig.zon` resolves `.deps/voltaire` and `.deps/guillotine-mini` by local path, and `build.zig` resolves `.deps/guillotine` by default on 64-bit native targets; `.deps/` is ZEVM-owned and untracked.
+- `native-dependencies.json` pins all three repositories (`voltaire`, `guillotine`, `guillotine-mini`) to immutable 40-hex commit SHAs.
+- `tools/checkout-native.sh` fetches all three into `.deps/` at their exact pins, refuses to move a fetched checkout that has local edits, and never modifies a maintainer checkout linked with `--link <name>=<path>`.
 - `tools/native_deps_digest.mjs` hashes all native dependency sources into `.native-deps.digest` so every Zig target in `PACKAGE.ts` invalidates cleanly whenever a dependency changes.
 
 ## Pluggable EVM Backend Seam
