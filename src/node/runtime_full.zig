@@ -362,21 +362,20 @@ pub fn syncFinalityHeads(
 
     const safe_ptr = resolveBlockPointer(rt, host, safe_hash);
     const fin_ptr = resolveBlockPointer(rt, host, finalized_hash);
+    const will_flush = finalized_hash != null and host.node.flat.layers.layers.contains(finalized_hash.?);
     host.node.chain.setForkchoice(
         .{ .number = host.node.head_number, .hash = host.node.head_hash },
         safe_ptr,
         fin_ptr,
-        true,
+        !will_flush,
     ) catch |err| {
         log.warn(.startup, "fullnode_forkchoice_persist_failed error={s}", .{@errorName(err)});
     };
 
-    if (finalized_hash) |fh| {
-        if (host.node.flat.layers.layers.contains(fh)) {
-            host.node.flat.flushTo(fh, true) catch |err| {
-                log.warn(.startup, "fullnode_finalized_flush_failed error={s}", .{@errorName(err)});
-            };
-        }
+    if (will_flush) {
+        host.node.flat.flushTo(finalized_hash.?, true) catch |err| {
+            log.warn(.startup, "fullnode_finalized_flush_failed error={s}", .{@errorName(err)});
+        };
     }
 }
 

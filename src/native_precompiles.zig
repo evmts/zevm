@@ -14,11 +14,17 @@
 //! which transaction sender recovery uses through `secp256k1_c` below.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const primitives = @import("primitives");
 const crypto = @import("crypto");
 const voltaire_precompiles = @import("voltaire_precompiles");
 
 pub const secp256k1_c = @import("secp256k1_c.zig");
+pub const modexp256 = @import("modexp256.zig");
+
+const is_wasm = builtin.cpu.arch.isWasm();
+
+extern fn bn254_ecpairing(input: [*]const u8, input_len: c_uint, output: [*]u8, output_len: c_uint) c_int;
 
 pub const common = voltaire_precompiles.common;
 pub const PrecompileResult = voltaire_precompiles.PrecompileResult;
@@ -93,10 +99,10 @@ pub fn execute(
         0x02 => sha256.execute(allocator, input, gas_limit),
         0x03 => ripemd160.execute(allocator, input, gas_limit),
         0x04 => identity.execute(allocator, input, gas_limit),
-        0x05 => modexp.execute(allocator, input, gas_limit, hardfork),
+        0x05 => executeModexp(allocator, input, gas_limit, hardfork),
         0x06 => bn254_add.executeWithHardfork(allocator, input, gas_limit, hardfork),
         0x07 => bn254_mul.executeWithHardfork(allocator, input, gas_limit, hardfork),
-        0x08 => bn254_pairing.executeWithHardfork(allocator, input, gas_limit, hardfork),
+        0x08 => executeBn254Pairing(allocator, input, gas_limit, hardfork),
         0x09 => blake2f.execute(allocator, input, gas_limit),
         0x0A => point_evaluation.execute(allocator, input, gas_limit),
         0x0B => bls12_g1_add.execute(allocator, input, gas_limit),
@@ -159,8 +165,86 @@ fn emptyEcrecoverResult(
     return .{ .output = try allocator.alloc(u8, 0), .gas_used = ECRECOVER_GAS };
 }
 
+/// MODEXP (0x05) with a zero-allocation 256-bit Montgomery fast path for
+/// `base_len <= 32, exp_len <= 32, mod_len <= 32` and odd `modulus > 1`.
+pub fn executeModexp(
+    allocator: std.mem.Allocator,
+    input: []const u8,
+    gas_limit: u64,
+    hardfork: primitives.Hardfork,
+) voltaire_precompiles.PrecompileError!voltaire_precompiles.PrecompileResult {
+    const base_len_u256 = modexp256.readBeU256(input, 0, 32);
+    const exp_len_u256 = modexp256.readBeU256(input, 32, 32);
+    const mod_len_u256 = modexp256.readBeU256(input, 64, 32);
+    if (base_len_u256 > 32 or exp_len_u256 > 32 or mod_len_u256 > 32) {
+        return modexp.execute(allocator, input, gas_limit, hardfork);
+    }
+
+    const base_len: usize = @intCast(base_len_u256);
+    const exp_len: usize = @intCast(exp_len_u256);
+    const mod_len: usize = @intCast(mod_len_u256);
+    if (hardfork.isBefore(.OSAKA) and base_len == 0 and mod_len == 0) {
+        const gas_cost: u64 = if (hardfork.isAtLeast(.BERLIN)) modexp.MIN_GAS else 0;
+        if (gas_limit < gas_cost) return error.OutOfGas;
+        return .{ .output = try allocator.alloc(u8, 0), .gas_used = gas_cost };
+    }
+
+    const exp_start: usize = 96 + base_len;
+    const mod_start: usize = exp_start + exp_len;
+    var exp_head_buf = [_]u8{0} ** 32;
+    if (exp_start < input.len) {
+        const copy_len = @min(exp_len, input.len - exp_start);
+        @memcpy(exp_head_buf[0..copy_len], input[exp_start .. exp_start + copy_len]);
+    }
+    const gas_cost = crypto.ModExp.calculateGas(base_len, exp_len, mod_len, exp_head_buf[0..exp_len], hardfork);
+    if (gas_limit < gas_cost) return error.OutOfGas;
+
+    if (mod_len == 0) return .{ .output = try allocator.alloc(u8, 0), .gas_used = gas_cost };
+    const modulus = modexp256.readBeU256(input, mod_start, mod_len);
+    if (modulus <= 1) {
+        const output = try allocator.alloc(u8, mod_len);
+        @memset(output, 0);
+        return .{ .output = output, .gas_used = gas_cost };
+    }
+    if ((modulus & 1) == 0) return modexp.execute(allocator, input, gas_limit, hardfork);
+
+    const base = modexp256.readBeU256(input, 96, base_len);
+    const exp = modexp256.readBeU256(input, exp_start, exp_len);
+    const value = modexp256.powModOdd(base, exp, modulus);
+    var out_be: [32]u8 = undefined;
+    std.mem.writeInt(u256, &out_be, value, .big);
+    const output = try allocator.alloc(u8, mod_len);
+    @memcpy(output, out_be[32 - mod_len .. 32]);
+    return .{ .output = output, .gas_used = gas_cost };
+}
+
+/// BN254PAIRING (0x08) backed by arkworks Rust (`libcrypto_wrappers`) on
+/// native targets and Voltaire's pure-Zig fallback on WASM.
+pub fn executeBn254Pairing(
+    allocator: std.mem.Allocator,
+    input: []const u8,
+    gas_limit: u64,
+    hardfork: primitives.Hardfork,
+) voltaire_precompiles.PrecompileError!voltaire_precompiles.PrecompileResult {
+    if (comptime is_wasm) return bn254_pairing.executeWithHardfork(allocator, input, gas_limit, hardfork);
+    if (input.len % 192 != 0) return error.InvalidInput;
+    const num_pairs = input.len / 192;
+    const gas_cost = bn254_pairing.gasCost(num_pairs, hardfork);
+    if (gas_limit < gas_cost) return error.OutOfGas;
+    if (input.len > std.math.maxInt(c_uint)) return error.InvalidInput;
+
+    const output = try allocator.alloc(u8, 32);
+    errdefer allocator.free(output);
+    var empty_sentinel = [_]u8{0};
+    const in_ptr: [*]const u8 = if (input.len == 0) &empty_sentinel else input.ptr;
+    const rc = bn254_ecpairing(in_ptr, @intCast(input.len), output.ptr, 32);
+    if (rc != 0) return error.InvalidPairing;
+    return .{ .output = output, .gas_used = gas_cost };
+}
+
 test {
     _ = secp256k1_c;
+    _ = modexp256;
 }
 
 const EcrecoverCase = struct {
@@ -256,4 +340,61 @@ test "native precompiles delegate every other address to Voltaire" {
 
     // MODEXP does not exist before Byzantium; the fork check still applies.
     try std.testing.expectError(error.NotImplemented, execute(allocator, MODEXP_ADDRESS, &.{}, 10_000, .HOMESTEAD));
+}
+
+test "native modexp (0x05) fast path matches Voltaire across odd, even, zero, short and Osaka inputs" {
+    const allocator = std.testing.allocator;
+    var prng = std.Random.DefaultPrng.init(0x5a5a_0005);
+    const rand = prng.random();
+    const forks = [_]primitives.Hardfork{ .BYZANTIUM, .BERLIN, .CANCUN, .OSAKA };
+    for (0..64) |i| {
+        const b_len: usize = i % 33;
+        const e_len: usize = (i * 7) % 33;
+        const m_len: usize = (i * 13) % 33;
+        var input = try allocator.alloc(u8, 96 + b_len + e_len + m_len);
+        defer allocator.free(input);
+        @memset(input, 0);
+        std.mem.writeInt(u256, input[0..32], b_len, .big);
+        std.mem.writeInt(u256, input[32..64], e_len, .big);
+        std.mem.writeInt(u256, input[64..96], m_len, .big);
+        rand.bytes(input[96..]);
+        if (m_len > 0 and i % 3 != 0) input[input.len - 1] |= 1;
+        if (m_len > 0 and i == 5) @memset(input[96 + b_len + e_len ..], 0);
+        const fork = forks[i % forks.len];
+        const actual = try execute(allocator, MODEXP_ADDRESS, input, 1_000_000, fork);
+        defer actual.deinit(allocator);
+        const expected = try voltaire_precompiles.execute(allocator, MODEXP_ADDRESS, input, 1_000_000, fork);
+        defer expected.deinit(allocator);
+        try std.testing.expectEqual(expected.gas_used, actual.gas_used);
+        try std.testing.expectEqualSlices(u8, expected.output, actual.output);
+    }
+}
+
+test "native bn254_mul (0x07) and bn254_pairing (0x08) match Voltaire on valid, infinity and invalid inputs" {
+    const allocator = std.testing.allocator;
+    // Generator G1 = (1, 2) * scalar
+    var mul_in = [_]u8{0} ** 96;
+    mul_in[31] = 1;
+    mul_in[63] = 2;
+    mul_in[95] = 7;
+    const m_got = try execute(allocator, ECMUL_ADDRESS, &mul_in, 100_000, .OSAKA);
+    defer m_got.deinit(allocator);
+    const m_ref = try voltaire_precompiles.execute(allocator, ECMUL_ADDRESS, &mul_in, 100_000, .OSAKA);
+    defer m_ref.deinit(allocator);
+    try std.testing.expectEqual(m_ref.gas_used, m_got.gas_used);
+    try std.testing.expectEqualSlices(u8, m_ref.output, m_got.output);
+
+    // Invalid off-curve point (1, 3)
+    var bad_mul = mul_in;
+    bad_mul[63] = 3;
+    try std.testing.expectError(error.InvalidPoint, execute(allocator, ECMUL_ADDRESS, &bad_mul, 100_000, .OSAKA));
+
+    // Empty pairing input returns true (32-byte word == 1)
+    const p_got = try execute(allocator, ECPAIRING_ADDRESS, &.{}, 200_000, .OSAKA);
+    defer p_got.deinit(allocator);
+    const p_ref = try voltaire_precompiles.execute(allocator, ECPAIRING_ADDRESS, &.{}, 200_000, .OSAKA);
+    defer p_ref.deinit(allocator);
+    try std.testing.expectEqual(p_ref.gas_used, p_got.gas_used);
+    try std.testing.expectEqualSlices(u8, p_ref.output, p_got.output);
+    try std.testing.expectError(error.InvalidInput, execute(allocator, ECPAIRING_ADDRESS, &.{0}, 200_000, .OSAKA));
 }

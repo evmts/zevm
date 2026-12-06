@@ -5588,7 +5588,17 @@ fn materializeImportedBlock(
         receipts.deinit(allocator);
     }
 
-    var prepared = try PreparedTransactions.init(allocator, block, options.allow_impersonated_legacy, hardfork);
+    const recovery_exec = if (comptime !zevm_build_options.light_only_wasm and NodeRuntime.full_node_enabled)
+        if (options.prewarm_target) |pt| (if (pt.rt.full) |host| host.exec.executor() else null) else null
+    else
+        null;
+    var prepared = try PreparedTransactions.init(
+        allocator,
+        block,
+        options.allow_impersonated_legacy,
+        hardfork,
+        recovery_exec,
+    );
     defer prepared.deinit(allocator);
     if (comptime !zevm_build_options.light_only_wasm and NodeRuntime.full_node_enabled) {
         if (options.prewarm_target) |pt| {
@@ -5880,6 +5890,7 @@ const PreparedTransactions = struct {
         block: primitives.Block.Block,
         allow_impersonated_legacy: bool,
         hardfork: primitives.Hardfork,
+        recovery_exec: ?@import("../platform/executor.zig").Executor,
     ) !PreparedTransactions {
         const transactions = block.body.transactions;
         const inputs = try allocator.alloc(sender_recovery.Input, transactions.len);
@@ -5906,11 +5917,12 @@ const PreparedTransactions = struct {
         if (prof) |p| p.tx_decode_ns +|= telemetry.elapsedNs(t_dec);
 
         const t_sig = if (prof != null) telemetry.nowNs() else 0;
-        const failure = sender_recovery.recoverSenders(
+        const failure = sender_recovery.recoverSendersWithExecutor(
             allocator,
             inputs[0..decoded_count],
             hardfork,
             senders[0..decoded_count],
+            recovery_exec,
         );
         if (prof) |p| p.sig_recovery_ns +|= telemetry.elapsedNs(t_sig);
         if (failure) |f| if (f.err == error.OutOfMemory) return error.OutOfMemory;

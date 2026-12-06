@@ -14,6 +14,7 @@ const builtin = @import("builtin");
 const primitives = @import("primitives");
 const crypto = @import("crypto");
 const tx_encoding = @import("../transaction_encoding.zig");
+const executor_mod = @import("../platform/executor.zig");
 
 /// Batches shorter than this recover on the calling thread.
 pub const PARALLEL_THRESHOLD: usize = 16;
@@ -49,11 +50,26 @@ pub fn recoverSenders(
     fork: primitives.Hardfork,
     out: []primitives.Address,
 ) ?Failure {
+    return recoverSendersWithExecutor(allocator, inputs, fork, out, null);
+}
+
+/// Like `recoverSenders`, but dispatches chunks onto `exec` (a persistent
+/// worker pool) when provided, avoiding per-block thread spawn/join overhead.
+pub fn recoverSendersWithExecutor(
+    allocator: std.mem.Allocator,
+    inputs: []const Input,
+    fork: primitives.Hardfork,
+    out: []primitives.Address,
+    exec: ?executor_mod.Executor,
+) ?Failure {
     std.debug.assert(inputs.len == out.len);
     // Comptime gate: single-threaded and Wasm builds never analyze `std.Thread.spawn`.
     if (comptime !threads_available) return recoverRange(allocator, inputs, fork, out, 0);
     const workers = workerCount(inputs.len);
     if (workers <= 1) return recoverRange(allocator, inputs, fork, out, 0);
+    if (exec) |pool| {
+        if (pool.parallelism() > 1) return recoverOnExecutor(inputs, fork, out, workers, pool);
+    }
     return recoverParallel(inputs, fork, out, workers);
 }
 
@@ -89,19 +105,62 @@ const Chunk = struct {
     failure: ?Failure = null,
 
     fn run(self: *Chunk) void {
-        var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
-        defer arena.deinit();
+        var fallback_arena = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
+        defer fallback_arena.deinit();
+        var sfa = std.heap.stackFallback(4096, fallback_arena.allocator());
+        const scratch = sfa.get();
         for (self.inputs, self.out, 0..) |input, *sender, i| {
             if (!input.recover) continue;
-            defer _ = arena.reset(.retain_capacity);
-            const scratch = arena.allocator();
+            sfa.fixed_buffer_allocator.reset();
+            defer _ = fallback_arena.reset(.retain_capacity);
             sender.* = tx_encoding.recoverEnvelopeSenderForFork(scratch, input.decoded, self.fork) catch |err| {
                 self.failure = .{ .index = self.base_index + i, .err = err };
                 return;
             };
         }
     }
+
+    fn runTask(ctx: *anyopaque) void {
+        const self: *Chunk = @ptrCast(@alignCast(ctx));
+        self.run();
+    }
 };
+
+fn recoverOnExecutor(
+    inputs: []const Input,
+    fork: primitives.Hardfork,
+    out: []primitives.Address,
+    workers: usize,
+    exec: executor_mod.Executor,
+) ?Failure {
+    const capped = @min(workers, @as(usize, @intCast(@max(exec.parallelism(), 1))));
+    if (capped <= 1) {
+        var single = Chunk{ .inputs = inputs, .fork = fork, .out = out, .base_index = 0 };
+        single.run();
+        return single.failure;
+    }
+    var chunks: [MAX_WORKERS]Chunk = undefined;
+    var tasks: [MAX_WORKERS]executor_mod.Task = undefined;
+    const chunk_len = std.math.divCeil(usize, inputs.len, capped) catch inputs.len;
+    var start: usize = 0;
+    var used: usize = 0;
+    while (start < inputs.len) : (used += 1) {
+        const end = @min(inputs.len, start + chunk_len);
+        chunks[used] = .{
+            .inputs = inputs[start..end],
+            .fork = fork,
+            .out = out[start..end],
+            .base_index = start,
+        };
+        tasks[used] = .{ .ctx = @ptrCast(&chunks[used]), .run = Chunk.runTask };
+        start = end;
+    }
+    exec.runBatch(tasks[0..used]);
+    for (chunks[0..used]) |chunk| {
+        if (chunk.failure) |failure| return failure;
+    }
+    return null;
+}
 
 fn recoverParallel(
     inputs: []const Input,

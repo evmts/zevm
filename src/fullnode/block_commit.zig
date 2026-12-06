@@ -195,9 +195,20 @@ fn stageDirtyStorage(
     layer: *flat_layer.BlockLayer,
     slots_by_acct: *std.AutoHashMapUnmanaged([32]u8, std.ArrayListUnmanaged(SlotWrite)),
 ) !void {
+    var last_addr: ?[20]u8 = null;
+    var last_ah: [32]u8 = undefined;
     var slot_it = sm.dirtyStorage();
     while (slot_it.next()) |entry| {
-        const ah = flat_keys.accountHash(entry.address.bytes);
+        const ah = if (last_addr) |prev| blk: {
+            if (std.mem.eql(u8, &prev, &entry.address.bytes)) break :blk last_ah;
+            last_addr = entry.address.bytes;
+            last_ah = flat_keys.accountHash(entry.address.bytes);
+            break :blk last_ah;
+        } else blk: {
+            last_addr = entry.address.bytes;
+            last_ah = flat_keys.accountHash(entry.address.bytes);
+            break :blk last_ah;
+        };
         const sh = flat_keys.slotHash(entry.slot);
         try layer.putStorage(flat_keys.storageKey(ah, sh), entry.value);
         const gop = try slots_by_acct.getOrPut(allocator, ah);
