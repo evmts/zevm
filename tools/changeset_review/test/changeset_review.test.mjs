@@ -175,56 +175,129 @@ test("analyzeSourceMetrics and scanDiffHazards detect Zig TigerStyle bounds, pan
   assert.equal(hazards.allocatorSignals.flagged, true);
 });
 
-test("end-to-end collection, synthesis, HTML, Markdown, and Factory feed work on a real ZEVM commit", () => {
-  const { telemetry, config } = collectChangesetTelemetry(REPO_ROOT, {
-    rev: "2dec1baacea5",
-    trustMode: "local",
-  });
-  assert.equal(telemetry.schemaVersion, "changeset-telemetry.v1");
-  assert.ok(telemetry.diffStats.filesChanged >= 1);
-  assert.equal(telemetry.formal.lean.zeroSorry, true, "Lean block comments must never produce sorry false positives");
-  assert.equal(telemetry.risk.axes.length, 7);
-
-  const narrative = synthesizeDeterministicNarrative(telemetry, config);
-  assert.equal(validateNarrative(narrative).valid, true);
-  assert.ok(narrative.tourSteps.length >= 1);
-  assert.ok(narrative.contextualGlossary.length >= 6);
-
-  // Ensure mergeNarrativeWithBaseline preserves static hard-gate findings even if an LLM omits them
-  const merged = mergeNarrativeWithBaseline(
-    {
-      executive: {
-        headline: "Custom LLM Headline",
-        tldr: "Custom TLDR",
-        firstTimeReaderStory: "Plain-English newcomer story.",
-      },
-      tourSteps: [{ id: "s1", order: 1, title: "Step 1", files: [telemetry.files[0].path] }],
-      findings: [],
-    },
-    telemetry,
-    config,
-    { mode: "llm", model: "test-model" },
-  );
-  assert.equal(merged.executive.headline, "Custom LLM Headline");
-  assert.equal(merged.engine.mode, "llm");
-  const coveredFiles = new Set(merged.tourSteps.flatMap((s) => s.files));
-  for (const f of telemetry.files) {
-    assert.ok(coveredFiles.has(f.path), `missing file in merged tour: ${f.path}`);
+function resolveTestRepoAndRev() {
+  const targetRev = "2dec1baacea5";
+  const hasJj = fs.existsSync(path.join(REPO_ROOT, ".jj"));
+  if (hasJj) {
+    try {
+      execFileSync("jj", ["--no-pager", "--ignore-working-copy", "log", "-r", targetRev, "--no-graph", "--limit", "1", "-T", "commit_id"], {
+        cwd: REPO_ROOT,
+        stdio: "ignore",
+      });
+      return { repoRoot: REPO_ROOT, rev: targetRev, cleanup: () => {} };
+    } catch {}
   }
+  try {
+    execFileSync("git", ["rev-parse", "--verify", "--quiet", `${targetRev}~1^{commit}`], {
+      cwd: REPO_ROOT,
+      stdio: "ignore",
+    });
+    return { repoRoot: REPO_ROOT, rev: targetRev, cleanup: () => {} };
+  } catch {}
+  try {
+    execFileSync("git", ["rev-parse", "--verify", "--quiet", "HEAD~1^{commit}"], {
+      cwd: REPO_ROOT,
+      stdio: "ignore",
+    });
+    return { repoRoot: REPO_ROOT, rev: "HEAD", cleanup: () => {} };
+  } catch {}
 
-  const md = renderMarkdownSummary(telemetry, narrative, config, { artifactUrl: "https://zevm.sh/docs/review/" });
-  assert.ok(md.includes("## Smithers Changeset Review — ZEVM"));
-  assert.ok(md.includes("https://zevm.sh/docs/review/"));
+  // Shallow single-commit CI checkout (fetch-depth: 1): materialize a lightweight 2-commit
+  // git fixture sharing ZEVM's real config, Lean specs, and Zean specs so the test exercises
+  // real telemetry collection without diffing the entire repository against the empty tree.
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "zevm-changeset-shallow-"));
+  const git = (args) =>
+    execFileSync("git", args, {
+      cwd: tmp,
+      stdio: "ignore",
+      env: {
+        ...process.env,
+        GIT_AUTHOR_NAME: "ZEVM CI",
+        GIT_AUTHOR_EMAIL: "ci@zevm.sh",
+        GIT_COMMITTER_NAME: "ZEVM CI",
+        GIT_COMMITTER_EMAIL: "ci@zevm.sh",
+      },
+    });
+  git(["init", "-q"]);
+  fs.mkdirSync(path.join(tmp, ".smithers"), { recursive: true });
+  fs.copyFileSync(
+    path.join(REPO_ROOT, ".smithers/review.config.json"),
+    path.join(tmp, ".smithers/review.config.json"),
+  );
+  for (const dir of ["spec", "formal"]) {
+    const src = path.join(REPO_ROOT, dir);
+    if (fs.existsSync(src)) fs.symlinkSync(src, path.join(tmp, dir));
+  }
+  fs.mkdirSync(path.join(tmp, "src"), { recursive: true });
+  const blobFee = fs.readFileSync(path.join(REPO_ROOT, "src/blob_fee.zig"), "utf8");
+  fs.writeFileSync(path.join(tmp, "src/blob_fee.zig"), blobFee);
+  git(["add", ".smithers/review.config.json", "src/blob_fee.zig"]);
+  git(["commit", "-q", "-m", "chore: base snapshot"]);
+  fs.writeFileSync(path.join(tmp, "src/blob_fee.zig"), `${blobFee}\n// shallow-ci-delta\n`);
+  git(["add", "src/blob_fee.zig"]);
+  git(["commit", "-q", "-m", "chore(blob): verify changeset telemetry on shallow CI"]);
+  return {
+    repoRoot: tmp,
+    rev: "HEAD",
+    cleanup: () => fs.rmSync(tmp, { recursive: true, force: true }),
+  };
+}
 
-  const html = renderChangesetReviewHtml(telemetry, narrative, config, md);
-  assert.ok(html.startsWith("<!doctype html>"));
-  assert.ok(html.includes("window.__REVIEW_DATA__"));
-  assert.ok(html.includes("Interactive Layered System Architecture Map"));
-  assert.ok(html.includes("7-Axis Risk &amp; Impact Radar"));
+test("end-to-end collection, synthesis, HTML, Markdown, and Factory feed work on a real ZEVM commit", () => {
+  const fixture = resolveTestRepoAndRev();
+  try {
+    const { telemetry, config } = collectChangesetTelemetry(fixture.repoRoot, {
+      rev: fixture.rev,
+      trustMode: "local",
+    });
+    assert.equal(telemetry.schemaVersion, "changeset-telemetry.v1");
+    assert.ok(telemetry.diffStats.filesChanged >= 1);
+    assert.equal(telemetry.formal.lean.zeroSorry, true, "Lean block comments must never produce sorry false positives");
+    assert.equal(telemetry.risk.axes.length, 7);
 
-  const feed = buildFactoryFeedPayload(telemetry, narrative, config);
-  assert.equal(feed.schemaVersion, "smithers-changeset-review-feed.v1");
-  assert.equal(feed.repo, "evmts/zevm");
+    const narrative = synthesizeDeterministicNarrative(telemetry, config);
+    assert.equal(validateNarrative(narrative).valid, true);
+    assert.ok(narrative.tourSteps.length >= 1);
+    assert.ok(narrative.contextualGlossary.length >= 6);
+
+    // Ensure mergeNarrativeWithBaseline preserves static hard-gate findings even if an LLM omits them
+    const merged = mergeNarrativeWithBaseline(
+      {
+        executive: {
+          headline: "Custom LLM Headline",
+          tldr: "Custom TLDR",
+          firstTimeReaderStory: "Plain-English newcomer story.",
+        },
+        tourSteps: [{ id: "s1", order: 1, title: "Step 1", files: [telemetry.files[0].path] }],
+        findings: [],
+      },
+      telemetry,
+      config,
+      { mode: "llm", model: "test-model" },
+    );
+    assert.equal(merged.executive.headline, "Custom LLM Headline");
+    assert.equal(merged.engine.mode, "llm");
+    const coveredFiles = new Set(merged.tourSteps.flatMap((s) => s.files));
+    for (const f of telemetry.files) {
+      assert.ok(coveredFiles.has(f.path), `missing file in merged tour: ${f.path}`);
+    }
+
+    const md = renderMarkdownSummary(telemetry, narrative, config, { artifactUrl: "https://zevm.sh/docs/review/" });
+    assert.ok(md.includes("## Smithers Changeset Review — ZEVM"));
+    assert.ok(md.includes("https://zevm.sh/docs/review/"));
+
+    const html = renderChangesetReviewHtml(telemetry, narrative, config, md);
+    assert.ok(html.startsWith("<!doctype html>"));
+    assert.ok(html.includes("window.__REVIEW_DATA__"));
+    assert.ok(html.includes("Interactive Layered System Architecture Map"));
+    assert.ok(html.includes("7-Axis Risk &amp; Impact Radar"));
+
+    const feed = buildFactoryFeedPayload(telemetry, narrative, config);
+    assert.equal(feed.schemaVersion, "smithers-changeset-review-feed.v1");
+    assert.equal(feed.repo, "evmts/zevm");
+  } finally {
+    fixture.cleanup();
+  }
 });
 
 test("buildRepoImportGraph resolves real Zig @import edges inside ZEVM", () => {
@@ -334,22 +407,27 @@ test("CLI subcommands check-config and HTML v2 interactive anchors render cleanl
   const rc = runCli(["check-config", "--all-presets"], REPO_ROOT);
   assert.equal(rc, 0);
 
-  const { telemetry, config } = collectChangesetTelemetry(REPO_ROOT, {
-    rev: "2dec1baacea5",
-    trustMode: "local",
-  });
-  const narrative = synthesizeDeterministicNarrative(telemetry, config);
-  const md = renderMarkdownSummary(telemetry, narrative, config);
-  const html = renderChangesetReviewHtml(telemetry, narrative, config, md);
-  assert.ok(md.includes("█") || md.includes("░"), "PR Markdown should include visual risk bar");
-  assert.ok(html.includes('id="shortcuts-modal"'), "HTML should include keyboard shortcuts modal");
-  assert.ok(html.includes('id="tour-progress-wrap"'), "HTML should include walkthrough progress bar");
-  assert.ok(html.includes('id="bench-fairness-host"'), "HTML should include benchmark fairness disclosures host");
-  assert.ok(html.includes('id="risk-contrib-host"'), "HTML should include weighted risk contribution waterfall host");
-  assert.ok(html.includes('id="inspect-active-file-btn"'), "HTML should include Blast-Radius Inspector trigger");
-  assert.ok(html.includes("data-new-line="), "Client diff renderer should tag rows with data-new-line for exact jumps");
-  assert.ok(html.includes("Layer 4 — Zean Zig-AIR"), "HTML should include Layer 4 Zean verification row");
-  assert.ok(html.includes('property="og:title"'), "HTML should include OpenGraph metadata");
+  const fixture = resolveTestRepoAndRev();
+  try {
+    const { telemetry, config } = collectChangesetTelemetry(fixture.repoRoot, {
+      rev: fixture.rev,
+      trustMode: "local",
+    });
+    const narrative = synthesizeDeterministicNarrative(telemetry, config);
+    const md = renderMarkdownSummary(telemetry, narrative, config);
+    const html = renderChangesetReviewHtml(telemetry, narrative, config, md);
+    assert.ok(md.includes("█") || md.includes("░"), "PR Markdown should include visual risk bar");
+    assert.ok(html.includes('id="shortcuts-modal"'), "HTML should include keyboard shortcuts modal");
+    assert.ok(html.includes('id="tour-progress-wrap"'), "HTML should include walkthrough progress bar");
+    assert.ok(html.includes('id="bench-fairness-host"'), "HTML should include benchmark fairness disclosures host");
+    assert.ok(html.includes('id="risk-contrib-host"'), "HTML should include weighted risk contribution waterfall host");
+    assert.ok(html.includes('id="inspect-active-file-btn"'), "HTML should include Blast-Radius Inspector trigger");
+    assert.ok(html.includes("data-new-line="), "Client diff renderer should tag rows with data-new-line for exact jumps");
+    assert.ok(html.includes("Layer 4 — Zean Zig-AIR"), "HTML should include Layer 4 Zean verification row");
+    assert.ok(html.includes('property="og:title"'), "HTML should include OpenGraph metadata");
+  } finally {
+    fixture.cleanup();
+  }
 });
 
 test("computeFunctionDiff accurately tracks added, modified, and removed Zig functions", () => {

@@ -17,6 +17,7 @@ const MAX_HUNK_LINES_PER_FILE = 240;
 const MAX_HUNK_LINES_PROOF_FILE = 95;
 const MAX_HUNK_LINES_DATA_FILE = 45;
 const MAX_BUFFER = 64 * 1024 * 1024;
+const GIT_EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
 
 function isLargeDataOrSnapshotFile(filePath) {
   const lower = String(filePath || "").toLowerCase();
@@ -124,15 +125,40 @@ export function resolveRange(repoRoot, vcs, { base = null, head = null, rev = nu
   // Git fallback (used only when .jj is unavailable, e.g., bare GitHub Actions checkout).
   if (rev) {
     const headInfo = gitCommitMeta(repoRoot, rev);
-    const baseExpr = `${rev}~1`;
-    const baseInfo = gitCommitMeta(repoRoot, baseExpr);
-    return { base: baseInfo.commitId, head: headInfo.commitId, baseExpr, headExpr: rev, baseInfo, headInfo };
+    const parentExpr = `${rev}~1`;
+    if (gitCommitExists(repoRoot, parentExpr)) {
+      const baseInfo = gitCommitMeta(repoRoot, parentExpr);
+      return { base: baseInfo.commitId, head: headInfo.commitId, baseExpr: parentExpr, headExpr: rev, baseInfo, headInfo };
+    }
+    const baseInfo = emptyTreeMeta();
+    return { base: baseInfo.commitId, head: headInfo.commitId, baseExpr: GIT_EMPTY_TREE, headExpr: rev, baseInfo, headInfo };
   }
   const headExpr = head || "HEAD";
-  const baseExpr = base || `${headExpr}~1`;
-  const baseInfo = gitCommitMeta(repoRoot, baseExpr);
+  const candidateBase = base || `${headExpr}~1`;
   const headInfo = gitCommitMeta(repoRoot, headExpr);
-  return { base: baseInfo.commitId, head: headInfo.commitId, baseExpr, headExpr, baseInfo, headInfo };
+  if (gitCommitExists(repoRoot, candidateBase)) {
+    const baseInfo = gitCommitMeta(repoRoot, candidateBase);
+    return { base: baseInfo.commitId, head: headInfo.commitId, baseExpr: candidateBase, headExpr, baseInfo, headInfo };
+  }
+  const baseInfo = emptyTreeMeta();
+  return { base: baseInfo.commitId, head: headInfo.commitId, baseExpr: GIT_EMPTY_TREE, headExpr, baseInfo, headInfo };
+}
+
+function gitCommitExists(repoRoot, revExpr) {
+  return runCmd("git", ["rev-parse", "--verify", "--quiet", `${revExpr}^{commit}`], repoRoot, { allowFail: true }).ok;
+}
+
+function emptyTreeMeta() {
+  return {
+    commitId: GIT_EMPTY_TREE,
+    shortSha: GIT_EMPTY_TREE.slice(0, 8),
+    changeId: "",
+    bookmarks: "",
+    author: "root",
+    email: "",
+    timestamp: new Date(0).toISOString(),
+    summary: "(root / shallow base)",
+  };
 }
 
 function jjCommitMeta(repoRoot, revExpr, { ignoreWorkingCopy = true } = {}) {
@@ -283,6 +309,10 @@ export function getRawUnifiedDiff(repoRoot, vcs, baseExpr, headExpr) {
       jjArgs(["diff", "--git", "--from", baseExpr, "--to", headExpr]),
       repoRoot,
     );
+    return res.stdout;
+  }
+  if (baseExpr === GIT_EMPTY_TREE) {
+    const res = runCmd("git", ["diff", "--find-renames", GIT_EMPTY_TREE, headExpr], repoRoot);
     return res.stdout;
   }
   const res = runCmd("git", ["diff", "--find-renames", `${baseExpr}..${headExpr}`], repoRoot);

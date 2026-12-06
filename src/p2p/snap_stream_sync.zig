@@ -381,6 +381,7 @@ const StreamSyncer = struct {
                 .stats = &heal_stats,
                 .on_progress = onHealProgress,
                 .progress_ctx = self,
+                .parallel_fetches = if (self.options.parallel_workers > 1) 8 else 1,
             };
             defer healer.deinit();
             for (build_res.missing_storage) |ms| {

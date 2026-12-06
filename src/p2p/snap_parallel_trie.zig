@@ -14,7 +14,8 @@ const node_codec = @import("../pathtrie/node_codec.zig");
 const flat_sink = @import("../snapsync/flat_sink.zig");
 const log = @import("../log.zig");
 
-const flush_threshold: usize = 2048;
+const flush_threshold: usize = 8192;
+const code_cache_slots: usize = 4096;
 
 pub const MissingStorage = struct {
     account_hash: [32]u8,
@@ -47,6 +48,7 @@ const ShardResult = struct {
 
 const BuildProgress = struct {
     accounts_hashed: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+    contracts_hashed: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
     shards_done: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
     last_log_ms: std.atomic.Value(i64) = std.atomic.Value(i64).init(0),
 
@@ -55,10 +57,74 @@ const BuildProgress = struct {
         const prev = self.last_log_ms.load(.monotonic);
         if (now - prev < 5_000) return;
         if (self.last_log_ms.cmpxchgWeak(prev, now, .monotonic, .monotonic) != null) return;
-        log.info(.p2p, "snap_progress stage=trie_build hashed_accts={} shards_done={}/16", .{
+        log.info(.p2p, "snap_progress stage=trie_build hashed_accts={} contracts={} shards_done={}/16", .{
             self.accounts_hashed.load(.monotonic),
+            self.contracts_hashed.load(.monotonic),
             self.shards_done.load(.monotonic),
         });
+    }
+};
+
+/// Single-pass streaming cursor over `.storage` for one account-hash shard,
+/// merge-joined in ascending `account_hash` order with `.accounts` so building
+/// 30M+ Mainnet contract storage tries opens 16 iterators instead of 30M.
+const StorageCursor = struct {
+    it: kv_mod.Iterator,
+    has_cur: bool = false,
+    cur_key: [64]u8 = undefined,
+    cur_val: [32]u8 = undefined,
+    cur_val_len: u8 = 0,
+    exhausted: bool = false,
+
+    fn init(allocator: std.mem.Allocator, kv: kv_mod.KvBackend, shard_start: [32]u8) !StorageCursor {
+        var start_64 = [_]u8{0} ** 64;
+        @memcpy(start_64[0..32], &shard_start);
+        return .{ .it = try kv.iterate(allocator, .storage, &start_64) };
+    }
+
+    fn deinit(self: *StorageCursor) void {
+        self.it.deinit();
+    }
+
+    fn peek(self: *StorageCursor) !bool {
+        if (self.has_cur) return true;
+        if (self.exhausted) return false;
+        if (try self.it.next()) |entry| {
+            if (entry.key.len != 64 or entry.value.len > 32) return error.Corrupt;
+            @memcpy(&self.cur_key, entry.key);
+            @memcpy(self.cur_val[0..entry.value.len], entry.value);
+            self.cur_val_len = @intCast(entry.value.len);
+            self.has_cur = true;
+            return true;
+        }
+        self.exhausted = true;
+        return false;
+    }
+
+    fn consume(self: *StorageCursor) void {
+        self.has_cur = false;
+    }
+};
+
+const CodePresenceCache = struct {
+    hashes: [code_cache_slots][32]u8 = undefined,
+    valid: [code_cache_slots]bool = [_]bool{false} ** code_cache_slots,
+
+    fn hasCode(
+        self: *CodePresenceCache,
+        kv: kv_mod.KvBackend,
+        code_hash: [32]u8,
+        scratch: *std.ArrayList(u8),
+        allocator: std.mem.Allocator,
+    ) !bool {
+        const slot = std.mem.readInt(u16, code_hash[0..2], .little) & (code_cache_slots - 1);
+        if (self.valid[slot] and std.mem.eql(u8, &self.hashes[slot], &code_hash)) return true;
+        if (try kv.get(.code, &code_hash, scratch, allocator)) {
+            self.hashes[slot] = code_hash;
+            self.valid[slot] = true;
+            return true;
+        }
+        return false;
     }
 };
 
@@ -148,25 +214,34 @@ const ShardPathStore = struct {
     }
 };
 
-fn buildContractStorage(allocator: std.mem.Allocator, kv: kv_mod.KvBackend, ah: [32]u8) ![32]u8 {
-    var sstore = ShardPathStore{ .allocator = allocator, .kv = kv, .column = .trie_storage, .account_prefix = ah };
-    defer sstore.deinit();
+fn buildContractStorage(
+    allocator: std.mem.Allocator,
+    cursor: *StorageCursor,
+    sstore: *ShardPathStore,
+    ah: [32]u8,
+) ![32]u8 {
+    sstore.account_prefix = ah;
     var strie = stack_trie.StackTrie.init(allocator, sstore.store());
     defer strie.deinit();
 
-    const it = try kv.iterate(allocator, .storage, &ah);
-    defer it.deinit();
-    while (try it.next()) |entry| {
-        if (entry.key.len != 64 or !std.mem.eql(u8, entry.key[0..32], &ah)) break;
-        const val = try flat_codec.decodeSlotValue(entry.value);
+    while (try cursor.peek()) {
+        switch (std.mem.order(u8, cursor.cur_key[0..32], &ah)) {
+            .lt => {
+                cursor.consume();
+                continue;
+            },
+            .gt => break,
+            .eq => {},
+        }
+        const val = try flat_codec.decodeSlotValue(cursor.cur_val[0..cursor.cur_val_len]);
+        const slot_hash = cursor.cur_key[32..64].*;
+        cursor.consume();
         if (val == 0) continue;
         var rlp_buf: [33]u8 = undefined;
-        try strie.update(entry.key[32..64].*, flat_codec.encodeSlotRlp(&rlp_buf, val));
+        try strie.update(slot_hash, flat_codec.encodeSlotRlp(&rlp_buf, val));
     }
     if (strie.leaf_count == 0) return node_codec.empty_trie_root;
-    const root = try strie.finish();
-    try sstore.flush();
-    return root;
+    return try strie.finish();
 }
 
 fn buildShardWorker(
@@ -191,10 +266,15 @@ fn buildShardInner(
 ) !ShardResult {
     var astore = ShardPathStore{ .allocator = allocator, .kv = kv, .column = .trie_accounts, .account_prefix = null };
     defer astore.deinit();
+    var sstore = ShardPathStore{ .allocator = allocator, .kv = kv, .column = .trie_storage, .account_prefix = null };
+    defer sstore.deinit();
     var atrie = stack_trie.StackTrie.init(allocator, astore.store());
     defer atrie.deinit();
     var code_scratch = std.ArrayList(u8){};
     defer code_scratch.deinit(allocator);
+    const code_cache = try allocator.create(CodePresenceCache);
+    defer allocator.destroy(code_cache);
+    code_cache.* = .{};
     var res = ShardResult{};
     errdefer res.deinit(allocator);
 
@@ -202,23 +282,27 @@ fn buildShardInner(
     start_key[0] = nibble << 4;
     const it = try kv.iterate(allocator, .accounts, &start_key);
     defer it.deinit();
+    var storage_cursor = try StorageCursor.init(allocator, kv, start_key);
+    defer storage_cursor.deinit();
 
     var count: u64 = 0;
+    var contracts: u64 = 0;
     while (try it.next()) |entry| {
         if (entry.key.len != 32) return error.Corrupt;
         if ((entry.key[0] >> 4) != nibble) break;
         const ah = entry.key[0..32].*;
         const acct = try flat_codec.decodeAccount(entry.value);
         if (!std.mem.eql(u8, &acct.code_hash, &flat_codec.empty_code_hash)) {
-            if (!try kv.get(.code, &acct.code_hash, &code_scratch, allocator)) {
+            if (!try code_cache.hasCode(kv, acct.code_hash, &code_scratch, allocator)) {
                 try res.missing_codes.append(allocator, acct.code_hash);
             }
         }
         if (!std.mem.eql(u8, &acct.storage_root, &node_codec.empty_trie_root)) {
-            const sroot = try buildContractStorage(allocator, kv, ah);
+            const sroot = try buildContractStorage(allocator, &storage_cursor, &sstore, ah);
             if (!std.mem.eql(u8, &sroot, &acct.storage_root)) {
                 try res.missing_storage.append(allocator, .{ .account_hash = ah, .storage_root = acct.storage_root });
             }
+            contracts += 1;
         }
         var full_buf: [flat_codec.max_account_rlp_len]u8 = undefined;
         try atrie.updateSharded(ah, flat_codec.encodeFullAccount(&full_buf, acct), 1);
@@ -226,11 +310,19 @@ fn buildShardInner(
         if (progress) |p| {
             if ((count & 0x3fff) == 0) {
                 _ = p.accounts_hashed.fetchAdd(0x4000, .monotonic);
+                if (contracts > 0) {
+                    _ = p.contracts_hashed.fetchAdd(contracts, .monotonic);
+                    contracts = 0;
+                }
                 p.maybeLog();
             }
         }
     }
-    if (progress) |p| _ = p.accounts_hashed.fetchAdd(count & 0x3fff, .monotonic);
+    if (progress) |p| {
+        _ = p.accounts_hashed.fetchAdd(count & 0x3fff, .monotonic);
+        if (contracts > 0) _ = p.contracts_hashed.fetchAdd(contracts, .monotonic);
+    }
+    try sstore.flush();
     if (count == 0) return res;
     res.child_ref = try atrie.finishShard(nibble);
     res.account_count = count;
@@ -335,4 +427,106 @@ test "snap_parallel_trie matches sequential StackTrie across 50 randomized multi
         const root_par = node_codec.rootHashOfRlp(root_rlp);
         try std.testing.expectEqualSlices(u8, &root_seq, &root_par);
     }
+}
+
+test "snap_parallel_trie streaming StorageCursor merge-join handles contracts, orphan slots, and code cache" {
+    const allocator = std.testing.allocator;
+    const flat_keys = @import("../flat/keys.zig");
+    var kv = kv_mod.MemKv.init(allocator);
+    defer kv.deinit();
+
+    const code_bytes = "\x60\x01\x60\x00\x55\x00";
+    const present_code_hash = flat_keys.keccak256(code_bytes);
+    const missing_code_hash = [_]u8{0xde} ** 32;
+    try kv.backend().write(&.{.{ .column = .code, .key = &present_code_hash, .value = code_bytes }}, false);
+
+    // Insert an orphan storage slot strictly before contract A (simulating a deleted contract).
+    var orphan_ah = [_]u8{0} ** 32;
+    orphan_ah[0] = 0x30;
+    const orphan_sk = flat_keys.storageKey(orphan_ah, [_]u8{0x01} ** 32);
+    var sv_buf: [32]u8 = undefined;
+    try kv.backend().write(&.{.{ .column = .storage, .key = &orphan_sk, .value = flat_codec.encodeSlotValue(&sv_buf, 99) }}, false);
+
+    // Contract A (shard 3) with 2 slots and exact matching storage_root + present code.
+    var ah_a = [_]u8{0} ** 32;
+    ah_a[0] = 0x31;
+    const slot_a1 = [_]u8{0x11} ** 32;
+    const slot_a2 = [_]u8{0x22} ** 32;
+    const sk_a1 = flat_keys.storageKey(ah_a, slot_a1);
+    const sk_a2 = flat_keys.storageKey(ah_a, slot_a2);
+    var v1_buf: [32]u8 = undefined;
+    var v2_buf: [32]u8 = undefined;
+    try kv.backend().write(&.{
+        .{ .column = .storage, .key = &sk_a1, .value = flat_codec.encodeSlotValue(&v1_buf, 0xabc) },
+        .{ .column = .storage, .key = &sk_a2, .value = flat_codec.encodeSlotValue(&v2_buf, 0xdef) },
+    }, false);
+    // Compute exact storage root via sequential StackTrie.
+    var tmp_kv = kv_mod.MemKv.init(allocator);
+    defer tmp_kv.deinit();
+    var tmp_sstore = ShardPathStore{ .allocator = allocator, .kv = tmp_kv.backend(), .column = .trie_storage, .account_prefix = ah_a };
+    defer tmp_sstore.deinit();
+    var ref_strie = stack_trie.StackTrie.init(allocator, tmp_sstore.store());
+    defer ref_strie.deinit();
+    var rlp1: [33]u8 = undefined;
+    var rlp2: [33]u8 = undefined;
+    try ref_strie.update(slot_a1, flat_codec.encodeSlotRlp(&rlp1, 0xabc));
+    try ref_strie.update(slot_a2, flat_codec.encodeSlotRlp(&rlp2, 0xdef));
+    const exact_sroot_a = try ref_strie.finish();
+
+    // Contract B (shard 3) with stale/mismatched storage_root + shared present code (tests CodePresenceCache hit).
+    var ah_b = [_]u8{0} ** 32;
+    ah_b[0] = 0x35;
+    const sk_b1 = flat_keys.storageKey(ah_b, [_]u8{0x44} ** 32);
+    try kv.backend().write(&.{.{ .column = .storage, .key = &sk_b1, .value = flat_codec.encodeSlotValue(&v1_buf, 7) }}, false);
+
+    // Contract C (shard 3) with missing code and empty storage.
+    var ah_c = [_]u8{0} ** 32;
+    ah_c[0] = 0x39;
+
+    var abuf: [flat_codec.max_account_rlp_len]u8 = undefined;
+    try kv.backend().write(&.{.{
+        .column = .accounts,
+        .key = &ah_a,
+        .value = flat_codec.encodeSlimAccount(&abuf, .{
+            .nonce = 1,
+            .balance = 500,
+            .storage_root = exact_sroot_a,
+            .code_hash = present_code_hash,
+        }),
+    }}, false);
+    try kv.backend().write(&.{.{
+        .column = .accounts,
+        .key = &ah_b,
+        .value = flat_codec.encodeSlimAccount(&abuf, .{
+            .nonce = 2,
+            .balance = 600,
+            .storage_root = [_]u8{0xaa} ** 32,
+            .code_hash = present_code_hash,
+        }),
+    }}, false);
+    try kv.backend().write(&.{.{
+        .column = .accounts,
+        .key = &ah_c,
+        .value = flat_codec.encodeSlimAccount(&abuf, .{
+            .nonce = 3,
+            .balance = 700,
+            .storage_root = node_codec.empty_trie_root,
+            .code_hash = missing_code_hash,
+        }),
+    }}, false);
+
+    var shard_res = try buildShardInner(allocator, kv.backend(), 3, null);
+    defer shard_res.deinit(allocator);
+    try std.testing.expectEqual(@as(u64, 3), shard_res.account_count);
+    try std.testing.expectEqual(@as(usize, 1), shard_res.missing_storage.items.len);
+    try std.testing.expectEqualSlices(u8, &ah_b, &shard_res.missing_storage.items[0].account_hash);
+    try std.testing.expectEqual(@as(usize, 1), shard_res.missing_codes.items.len);
+    try std.testing.expectEqualSlices(u8, &missing_code_hash, &shard_res.missing_codes.items[0]);
+
+    // Verify Contract A's root node was persisted in `.trie_storage` and hashes to `exact_sroot_a`.
+    var out = std.ArrayList(u8){};
+    defer out.deinit(allocator);
+    const root_sk = path_key.encodeStoragePath(ah_a, &.{});
+    try std.testing.expect(try kv.backend().get(.trie_storage, root_sk.slice(), &out, allocator));
+    try std.testing.expectEqualSlices(u8, &exact_sroot_a, &node_codec.rootHashOfRlp(out.items));
 }
