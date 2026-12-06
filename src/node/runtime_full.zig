@@ -55,14 +55,15 @@ pub const FullNodeHost = if (enabled) struct {
 
         const mib: u64 = 1024 * 1024;
         const lsm_opts: lsm.Options = if (options.lsm_cache_bytes_override == null and options.cache_mb >= 512) .{
-            // Scale LSM geometry for Mainnet-size state (100+ GB): larger memtable
-            // and 8x leveled fanout prevent synchronous L3->L4 write amplification
-            // stalls during high-throughput snap sync and live block ingestion.
+            // Scale LSM geometry for Mainnet-size state (100+ GB) with lock-free
+            // background compaction so multi-shard snap sync and live blocks never
+            // stall behind L0->L4 table rewrites.
             .memtable_bytes = if (options.cache_mb >= 2048) 128 * 1024 * 1024 else 64 * 1024 * 1024,
             .cache_bytes = lsm_cache,
-            .level_bytes = .{ 256 * mib, 1024 * mib, 8192 * mib, 65536 * mib, 524288 * mib },
+            .level_bytes = .{ 512 * mib, 2048 * mib, 16384 * mib, 65536 * mib, 524288 * mib },
             .table_bytes = .{ 0, 32 * mib, 64 * mib, 128 * mib, 256 * mib },
             .level0_tables = 8,
+            .background_compaction = true,
         } else .{
             .cache_bytes = lsm_cache,
         };

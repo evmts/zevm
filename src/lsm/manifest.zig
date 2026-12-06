@@ -65,7 +65,7 @@ pub fn read(allocator: std.mem.Allocator, dir: std.fs.Dir) !Manifest {
 
 /// Records the tables `store` holds in memory.
 pub fn write(store: *const native_flat_kv.NativeFlatKv, flushed_seq: u64) !void {
-    const header = Header{ .next_table_id = store.next_table_id, .flushed_seq = flushed_seq };
+    const header = Header{ .next_table_id = store.next_table_id.load(.acquire), .flushed_seq = flushed_seq };
     var bytes = std.ArrayList(u8){};
     defer bytes.deinit(store.allocator);
     try bytes.appendSlice(store.allocator, std.mem.asBytes(&header));

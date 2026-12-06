@@ -73,9 +73,18 @@ pub const NativeFlatKv = struct {
     /// Compacted tables the manifest on disk may still list.
     retired: std.ArrayList(*sstable.Table) = .{},
     write_mutex: std.Thread.Mutex = .{},
+    /// Serializes `columns[*].version` updates, `retired`, and `MANIFEST` writes.
+    /// Lock order: `write_mutex` -> `version_mutex` -> `state_lock`.
+    version_mutex: std.Thread.Mutex = .{},
     state_lock: std.Thread.RwLock = .{},
+    compactor_mutex: std.Thread.Mutex = .{},
+    compactor_cond: std.Thread.Condition = .{},
+    compactor_stop: bool = false,
+    compactor_needed: bool = false,
+    compactor_thread: ?std.Thread = null,
     visible_seq: std.atomic.Value(u64) = .init(0),
-    next_table_id: u64,
+    flushed_seq: std.atomic.Value(u64) = .init(0),
+    next_table_id: std.atomic.Value(u64),
     closed: bool = false,
     stats: Stats = .{},
 
@@ -114,7 +123,8 @@ pub const NativeFlatKv = struct {
             .dir = dir,
             .log_file = log_file,
             .cache = .init(allocator, options.cache_bytes / kv.Column.count),
-            .next_table_id = listed.header.next_table_id,
+            .flushed_seq = .init(listed.header.flushed_seq),
+            .next_table_id = .init(listed.header.next_table_id),
         };
         errdefer self.cache.deinit();
         var opened: usize = 0;
@@ -123,6 +133,9 @@ pub const NativeFlatKv = struct {
         try self.replayLog(listed.header.flushed_seq);
         try durable.syncDir(dir);
         try durable.syncDir(root);
+        if (options.background_compaction) {
+            self.compactor_thread = try std.Thread.spawn(.{}, compactorLoop, .{self});
+        }
     }
 
     fn openColumn(self: *Self, column: usize, listed: manifest.Manifest) !ColumnState {
@@ -173,6 +186,14 @@ pub const NativeFlatKv = struct {
 
     /// Every iterator must be gone. Later backend calls return `error.Closed`.
     pub fn deinit(self: *Self) void {
+        if (self.compactor_thread) |thread| {
+            self.compactor_mutex.lock();
+            self.compactor_stop = true;
+            self.compactor_cond.broadcast();
+            self.compactor_mutex.unlock();
+            thread.join();
+            self.compactor_thread = null;
+        }
         self.write_mutex.lock();
         defer self.write_mutex.unlock();
         self.state_lock.lock();
@@ -343,44 +364,187 @@ pub const NativeFlatKv = struct {
 
     fn maintain(self: *Self) !void {
         for (0..kv.Column.count) |column| try self.flushColumn(column);
-        self.stats.flushes += 1;
-        // Publish the flushed tables even if this fails.
-        const compacted = self.compactAll();
-        try self.publish();
+        const seq = self.visible_seq.load(.monotonic);
+        var compacted: anyerror!void = {};
+        {
+            self.version_mutex.lock();
+            defer self.version_mutex.unlock();
+            self.stats.flushes += 1;
+            if (!self.options.background_compaction) {
+                compacted = self.compactAllLocked();
+            }
+            self.flushed_seq.store(seq, .release);
+            try self.publishManifestLocked();
+        }
+        try self.log_file.truncate(@sizeOf(wal.FileHeader), seq);
+        if (self.options.background_compaction) {
+            self.wakeCompactor();
+            self.waitL0Backpressure();
+        }
         return compacted;
     }
 
-    fn compactAll(self: *Self) !void {
-        for (&self.columns, 0..) |*state, column| {
-            while (compaction.pick(state.version, &self.options)) |plan| try self.compact(column, plan);
+    fn wakeCompactor(self: *Self) void {
+        self.compactor_mutex.lock();
+        self.compactor_needed = true;
+        self.compactor_cond.signal();
+        self.compactor_mutex.unlock();
+    }
+
+    fn waitL0Backpressure(self: *Self) void {
+        var waits: usize = 0;
+        while (waits < 50) : (waits += 1) {
+            var max_l0: usize = 0;
+            self.version_mutex.lock();
+            for (self.columns) |state| max_l0 = @max(max_l0, state.version.levels[0].len);
+            self.version_mutex.unlock();
+            if (max_l0 < 24) return;
+            self.compactor_mutex.lock();
+            const stopping = self.compactor_stop;
+            self.compactor_mutex.unlock();
+            if (stopping) return;
+            std.Thread.sleep(20 * std.time.ns_per_ms);
         }
     }
 
-    /// Records the tables in memory on disk, then drops what they replace.
-    fn publish(self: *Self) !void {
-        std.debug.assert(self.memtableBytes() == 0);
-        const flushed_seq = self.visible_seq.load(.monotonic);
-        try manifest.write(self, flushed_seq);
+    fn compactorLoop(self: *Self) void {
+        while (true) {
+            self.compactor_mutex.lock();
+            while (!self.compactor_needed and !self.compactor_stop) {
+                self.compactor_cond.wait(&self.compactor_mutex);
+            }
+            const stopping = self.compactor_stop;
+            self.compactor_needed = false;
+            self.compactor_mutex.unlock();
+            if (stopping) return;
+
+            while (true) {
+                self.compactor_mutex.lock();
+                const stop_now = self.compactor_stop;
+                self.compactor_mutex.unlock();
+                if (stop_now) return;
+
+                var did_work = false;
+                for (0..kv.Column.count) |column| {
+                    const worked = self.compactBackgroundStep(column) catch |err| blk: {
+                        log.warn(.lsm, "bg_compaction_failed column={} error={s}", .{ column, @errorName(err) });
+                        break :blk false;
+                    };
+                    if (worked) did_work = true;
+                }
+                if (!did_work) break;
+            }
+        }
+    }
+
+    fn compactBackgroundStep(self: *Self, column: usize) !bool {
+        var plan_level: usize = 0;
+        var base_version: *version_mod.Version = undefined;
+        var upper: []*sstable.Table = &.{};
+        var lower: []*sstable.Table = &.{};
+        {
+            self.version_mutex.lock();
+            defer self.version_mutex.unlock();
+            const state = self.columns[column];
+            const plan = compaction.pick(state.version, &self.options) orelse return false;
+            if (plan.isMove()) {
+                const inputs = try std.mem.concat(self.allocator, *sstable.Table, &.{ plan.upper, plan.lower });
+                defer self.allocator.free(inputs);
+                self.install(column, try state.version.derive(inputs, inputs, plan.level + 1), null);
+                self.stats.moves += 1;
+                try self.publishManifestLocked();
+                return true;
+            }
+            plan_level = plan.level;
+            upper = try self.allocator.dupe(*sstable.Table, plan.upper);
+            errdefer self.allocator.free(upper);
+            lower = try self.allocator.dupe(*sstable.Table, plan.lower);
+            for (upper) |t| t.refs.retain();
+            for (lower) |t| t.refs.retain();
+            base_version = state.version;
+            base_version.refs.retain();
+        }
+        defer {
+            base_version.release();
+            for (upper) |t| t.release();
+            for (lower) |t| t.release();
+            self.allocator.free(upper);
+            self.allocator.free(lower);
+        }
+
+        const inputs = try std.mem.concat(self.allocator, *sstable.Table, &.{ upper, lower });
+        defer self.allocator.free(inputs);
+
+        // Perform all SSTable merge I/O completely outside `write_mutex` and `version_mutex`.
+        var source = version_mod.MergeIterator{ .allocator = self.allocator, .cache = null };
+        defer source.deinit();
+        try source.addLevel(plan_level, upper, "");
+        try source.addLevel(plan_level + 1, lower, "");
+        const new_tables = try compaction.writeTables(self, column, plan_level + 1, base_version, &source);
+        defer {
+            for (new_tables) |t| t.release();
+            self.allocator.free(new_tables);
+        }
+        errdefer for (new_tables) |t| t.obsolete.store(true, .release);
+
+        self.version_mutex.lock();
+        defer self.version_mutex.unlock();
+        try self.retired.ensureUnusedCapacity(self.allocator, inputs.len);
+        const derived = try self.columns[column].version.derive(inputs, new_tables, plan_level + 1);
+        for (inputs) |table| table.refs.retain();
+        self.install(column, derived, null);
+        self.retired.appendSliceAssumeCapacity(inputs);
+        self.stats.compactions += 1;
+        try self.publishManifestLocked();
+        return true;
+    }
+
+    fn compactAllLocked(self: *Self) !void {
+        for (&self.columns, 0..) |*state, column| {
+            while (compaction.pick(state.version, &self.options)) |plan| try self.compactLocked(column, plan);
+        }
+    }
+
+    /// Records the live tables in `MANIFEST`, then retires what they replace.
+    /// Caller holds `version_mutex`.
+    fn publishManifestLocked(self: *Self) !void {
+        try manifest.write(self, self.flushed_seq.load(.acquire));
         for (self.retired.items) |table| {
             table.obsolete.store(true, .release);
             table.release();
         }
         self.retired.clearRetainingCapacity();
-        try self.log_file.truncate(@sizeOf(wal.FileHeader), flushed_seq);
     }
 
     fn flushColumn(self: *Self, column: usize) !void {
-        const state = self.columns[column];
-        if (state.memory.bytes == 0) return;
+        const mem = self.columns[column].memory;
+        if (mem.bytes == 0) return;
         var source = version_mod.MergeIterator{ .allocator = self.allocator, .cache = null };
         defer source.deinit();
-        try source.addMemory(state.memory.iterate("", self.visible_seq.load(.monotonic)));
-        const memory = try memtable.Memtable.create(self.allocator);
-        errdefer memory.release();
-        self.install(column, try compaction.rewrite(self, column, 0, &.{}, &source), memory);
+        try source.addMemory(mem.iterate("", self.visible_seq.load(.monotonic)));
+        const new_memory = try memtable.Memtable.create(self.allocator);
+        errdefer new_memory.release();
+
+        self.version_mutex.lock();
+        const base_version = self.columns[column].version;
+        base_version.refs.retain();
+        self.version_mutex.unlock();
+        defer base_version.release();
+
+        const tables = try compaction.writeTables(self, column, 0, base_version, &source);
+        defer {
+            for (tables) |t| t.release();
+            self.allocator.free(tables);
+        }
+        errdefer for (tables) |t| t.obsolete.store(true, .release);
+
+        self.version_mutex.lock();
+        defer self.version_mutex.unlock();
+        const derived = try self.columns[column].version.derive(&.{}, tables, 0);
+        self.install(column, derived, new_memory);
     }
 
-    fn compact(self: *Self, column: usize, plan: compaction.Plan) !void {
+    fn compactLocked(self: *Self, column: usize, plan: compaction.Plan) !void {
         const state = self.columns[column];
         const inputs = try std.mem.concat(self.allocator, *sstable.Table, &.{ plan.upper, plan.lower });
         defer self.allocator.free(inputs);
@@ -404,9 +568,9 @@ pub const NativeFlatKv = struct {
     /// Takes over both references. Without a new memtable the current one stays.
     fn install(self: *Self, column: usize, version: *version_mod.Version, memory: ?*memtable.Memtable) void {
         const state = &self.columns[column];
+        self.state_lock.lock();
         const replaced = state.*;
         if (memory == null) replaced.memory.refs.retain();
-        self.state_lock.lock();
         state.version = version;
         state.memory = memory orelse replaced.memory;
         self.state_lock.unlock();

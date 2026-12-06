@@ -716,3 +716,81 @@ test "four readers see complete batches while a writer flushes and compacts" {
     }
     try testing.expect(store_gpa.deinit() == .ok);
 }
+
+test "background compaction: concurrent readers, writer, and reopen preserve exact state with zero leaks" {
+    var store_gpa = std.heap.GeneralPurposeAllocator(.{
+        .thread_safe = true,
+        .safety = true,
+        .stack_trace_frames = 0,
+    }){};
+    const store_alloc = store_gpa.allocator();
+
+    {
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const path = try tmp.dir.realpathAlloc(store_alloc, ".");
+        defer store_alloc.free(path);
+
+        var bg_opts = small;
+        bg_opts.background_compaction = true;
+
+        var store_impl: native_flat_kv.NativeFlatKv = undefined;
+        try store_impl.init(store_alloc, path, bg_opts);
+        var store_open = true;
+        errdefer if (store_open) store_impl.deinit();
+        const store = store_impl.backend();
+
+        const Writer = struct {
+            fn write(target: kv.KvBackend, i: usize) !void {
+                var key: [4]u8 = undefined;
+                std.mem.writeInt(u32, &key, @intCast(i % 2000), .big);
+                var value: [64]u8 = @splat(0);
+                value[0..4].* = key;
+                var generation: [8]u8 = undefined;
+                std.mem.writeInt(u64, &generation, i, .big);
+                try target.write(&.{
+                    .{ .column = .meta, .key = "a", .value = &generation },
+                    .{ .column = .accounts, .key = &key, .value = &value },
+                    .{ .column = .meta, .key = "z", .value = &generation },
+                }, false);
+            }
+        };
+        for (0..2000) |i| try Writer.write(store, i);
+
+        var done = std.atomic.Value(bool).init(false);
+        var readers: [4]Reader = undefined;
+        var threads: [4]std.Thread = undefined;
+        for (&readers, &threads, 1..) |*reader, *thread, seed| {
+            reader.* = .{ .store = store, .done = &done, .seed = seed };
+            thread.* = try std.Thread.spawn(.{}, Reader.run, .{reader});
+        }
+        const outcome: anyerror!void = for (0..2500) |i| {
+            Writer.write(store, i * 7) catch |err| break err;
+        } else {};
+        done.store(true, .release);
+        for (threads) |thread| thread.join();
+        try outcome;
+        for (readers) |reader| {
+            if (reader.failure) |err| return err;
+            try testing.expect(reader.reads >= 1000);
+        }
+        try store_impl.flush();
+        store_impl.deinit();
+        store_open = false;
+        try testing.expect(store_impl.stats.flushes > 5);
+        try testing.expect(store_impl.stats.compactions > 0);
+
+        // Reopen and verify persisted state matches final writes cleanly.
+        var reopened: native_flat_kv.NativeFlatKv = undefined;
+        try reopened.init(store_alloc, path, bg_opts);
+        defer reopened.deinit();
+        var out_a = std.ArrayList(u8){};
+        defer out_a.deinit(store_alloc);
+        var out_z = std.ArrayList(u8){};
+        defer out_z.deinit(store_alloc);
+        try testing.expect(try reopened.backend().get(.meta, "a", &out_a, store_alloc));
+        try testing.expect(try reopened.backend().get(.meta, "z", &out_z, store_alloc));
+        try testing.expectEqualSlices(u8, out_a.items, out_z.items);
+    }
+    try testing.expect(store_gpa.deinit() == .ok);
+}

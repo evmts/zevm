@@ -23,6 +23,8 @@ pub const Options = struct {
     level0_tables: usize = 4,
     /// Sync with `F_FULLFSYNC` on macOS.
     full_sync: bool = true,
+    /// Run leveled compactions on a dedicated background thread off the write path.
+    background_compaction: bool = false,
 };
 
 /// Merge of `upper` (at `level`) and `lower` into `level + 1`.
@@ -78,6 +80,29 @@ fn planCheapest(version: *const version_mod.Version, level: usize) Plan {
     return best;
 }
 
+/// Writes new sorted tables for `level` from `source` without holding any
+/// store locks (caller retains `base_version` and owns the returned tables).
+pub fn writeTables(
+    store: *native_flat_kv.NativeFlatKv,
+    column: usize,
+    level: usize,
+    base_version: *const version_mod.Version,
+    source: *version_mod.MergeIterator,
+) ![]*sstable.Table {
+    var out = Output{ .store = store, .column = column, .level = level, .base_version = base_version };
+    errdefer {
+        for (out.tables.items) |table| {
+            table.obsolete.store(true, .release);
+            table.release();
+        }
+        out.tables.deinit(store.allocator);
+    }
+    var pending = try out.nextLive(source);
+    while (pending) |first| pending = try out.writeTable(source, first);
+    if (out.tables.items.len > 0) try durable.syncDir(store.columns[column].dir);
+    return out.tables.toOwnedSlice(store.allocator);
+}
+
 /// Derives the version in which `inputs` are replaced by the contents of
 /// `source`, written as new tables of `level`.
 pub fn rewrite(
@@ -87,30 +112,27 @@ pub fn rewrite(
     inputs: []const *sstable.Table,
     source: *version_mod.MergeIterator,
 ) !*version_mod.Version {
-    var out = Output{ .store = store, .column = column, .level = level };
+    const tables = try writeTables(store, column, level, store.columns[column].version, source);
     defer {
-        for (out.tables.items) |table| table.release();
-        out.tables.deinit(store.allocator);
+        for (tables) |table| table.release();
+        store.allocator.free(tables);
     }
-    errdefer for (out.tables.items) |table| table.obsolete.store(true, .release);
-    var pending = try out.nextLive(source);
-    while (pending) |first| pending = try out.writeTable(source, first);
-    if (out.tables.items.len > 0) try durable.syncDir(store.columns[column].dir);
-    return store.columns[column].version.derive(inputs, out.tables.items, level);
+    errdefer for (tables) |table| table.obsolete.store(true, .release);
+    return store.columns[column].version.derive(inputs, tables, level);
 }
 
 const Output = struct {
     store: *native_flat_kv.NativeFlatKv,
     column: usize,
     level: usize,
+    base_version: *const version_mod.Version,
     tables: std.ArrayList(*sstable.Table) = .{},
 
     fn nextLive(self: *Output, source: *version_mod.MergeIterator) !?block.Entry {
         // A flush adds to level 0; a compaction consumed its output level's overlap.
         const older = if (self.level == 0) 0 else self.level + 1;
-        const version = self.store.columns[self.column].version;
         while (try source.next()) |entry| {
-            if (entry.value != null or version.mayHold(older, entry.key)) return entry;
+            if (entry.value != null or self.base_version.mayHold(older, entry.key)) return entry;
         }
         return null;
     }
@@ -119,8 +141,7 @@ const Output = struct {
     fn writeTable(self: *Output, source: *version_mod.MergeIterator, first: block.Entry) !?block.Entry {
         const store = self.store;
         const dir = store.columns[self.column].dir;
-        const id = store.next_table_id;
-        store.next_table_id += 1;
+        const id = store.next_table_id.fetchAdd(1, .acq_rel);
         var name: sstable.NameBuffer = undefined;
         const file = try dir.createFile(sstable.fileName(&name, id), .{});
         errdefer sstable.deleteFile(dir, id);
