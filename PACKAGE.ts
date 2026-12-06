@@ -1,5 +1,6 @@
 import { Smithers as S } from "@smthrs/targets"
 import { Package as benchPkg } from "./bench/PACKAGE.ts"
+import { Package as evalsPkg } from "./evals/PACKAGE.ts"
 import { Package as smithersPkg } from "./.smithers/PACKAGE.ts"
 
 const zig = S.Host.bin("zig")
@@ -179,7 +180,7 @@ const llmsCheck = S.Shell.Test({
 })
 
 const factoryToolsTest = S.Shell.Test({
-  summary: "Run Node unit tests for audit report, home projection, wiki sync, sandbox auth, and llms.txt tooling",
+  summary: "Run Node unit tests for audit report, home projection, wiki sync, sandbox auth, llms.txt, and DevX tools",
   bin: node,
   args: [
     "--test",
@@ -188,6 +189,7 @@ const factoryToolsTest = S.Shell.Test({
     "tools/wiki_sync.test.mjs",
     "tools/sandbox_auth.test.mjs",
     "tools/generate_llms_txt.test.mjs",
+    "tools/devx_tools.test.mjs",
     ".smithers/playground/run.test.mjs",
   ],
   data: [
@@ -199,9 +201,60 @@ const factoryToolsTest = S.Shell.Test({
     S.glob("docs/**/*.md", { exclude: ["docs/node_modules/**", "docs/src/content/docs/**", "docs/public/**"] }),
     S.glob("docs/**/*.mdx", { exclude: ["docs/node_modules/**", "docs/src/content/docs/**", "docs/public/**"] }),
     S.glob("docs/public/llms*.txt"),
+    S.file("src/telemetry.zig"),
+    S.file("bench/microarch/main.zig"),
+    S.file("bench/pmu.zig"),
+    S.file("AGENTS.md"),
+    S.file("CLAUDE.md"),
   ],
   sandbox: "none",
   timeout: "2m",
+})
+
+const observabilityLint = S.Shell.Test({
+  summary: "Run deterministic Agent DevX and observability linter (telemetry guards, cache-line gates, workflow/docs hygiene)",
+  bin: node,
+  args: ["tools/observability_lint.mjs", "--stats"],
+  data: [
+    S.file("tools/observability_lint.mjs"),
+    S.file("src/telemetry.zig"),
+    S.file("bench/microarch/main.zig"),
+    S.file("bench/pmu.zig"),
+    S.file("PACKAGE.ts"),
+    S.file(".smithers/WORKSPACE.ts"),
+    S.file("AGENTS.md"),
+    S.file("CLAUDE.md"),
+    S.glob(".github/workflows/*.yml"),
+    S.glob("src/**/*.zig"),
+  ],
+  sandbox: "none",
+  timeout: "2m",
+})
+
+const archPurity = S.Shell.Test({
+  summary: "Verify platform-agnostic core modules remain OS-free (tools/arch_purity_check.zig)",
+  bin: zig,
+  args: ["run", "tools/arch_purity_check.zig"],
+  data: [S.file("tools/arch_purity_check.zig"), S.glob("src/**/*.zig")],
+  sandbox: "none",
+  timeout: "3m",
+})
+
+const testGraph = S.Shell.Test({
+  summary: "Verify every Zig test file is wired into the test graph (tools/test_graph_check.zig)",
+  bin: zig,
+  args: ["run", "tools/test_graph_check.zig"],
+  data: [S.file("tools/test_graph_check.zig"), S.file("build.zig"), S.glob("src/**/*.zig")],
+  sandbox: "none",
+  timeout: "3m",
+})
+
+const testMicroarch = S.Shell.Test({
+  summary: "Run comptime hot-struct cache-line layout, PMU, and microarchitecture determinism tests",
+  ...zigCommon,
+  args: ["build", "test-microarch"],
+  data: [zigSources],
+  timeout: "15m",
 })
 
 const changesetReviewTest = S.Shell.Test({
@@ -252,6 +305,12 @@ export const Package = S.Package({
     "playground-csp-check": S.Alias(smithersPkg["playground-csp-check"]),
     "review-config-check": S.Alias(smithersPkg["review-config-check"]),
     "factory-tools-test": factoryToolsTest,
+    "observability-lint": observabilityLint,
+    "arch-purity": archPurity,
+    "test-graph": testGraph,
+    "test-microarch": testMicroarch,
+    "evals-check": S.Alias(evalsPkg["check-suite"]),
+    "evals-self-check": S.Alias(evalsPkg["self-check"]),
     "changeset-review-test": changesetReviewTest,
     "changeset-review": changesetReviewRun,
     bench: S.Alias(benchPkg.report),

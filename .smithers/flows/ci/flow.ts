@@ -10,6 +10,7 @@ const hygiene = CiJob.make("hygiene", {
     { name: "llms-txt", run: "node tools/generate_llms_txt.mjs --check" },
     { name: "wiki-check", run: "node tools/wiki_sync.mjs --check" },
     { name: "release-parity", run: "node npm/zevm/scripts/verify-release.cjs" },
+    { name: "observability-and-evals", run: "node tools/observability_lint.mjs --stats && node tools/bench_deps_check.mjs && node --test tools/devx_tools.test.mjs && node evals/validate-suite.mjs && node evals/runner.mjs --self-check" },
     { name: "audit-report-test", run: "node --test tools/audit_report.test.mjs" },
     { name: "review-config-and-tests", run: "node tools/changeset_review.mjs check-config --all-presets && node --test tools/changeset_review/test/*.test.mjs" }
   ]

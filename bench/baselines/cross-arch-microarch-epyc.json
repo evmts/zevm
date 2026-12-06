@@ -1,0 +1,361 @@
+{
+  "schema_version": "cross-arch-fanout.v1",
+  "repo": "zevm",
+  "suite": "microarch",
+  "timestamp": "2026-12-06T08:01:18.838Z",
+  "hosts": [
+    {
+      "host": "nyc-02",
+      "ok": true,
+      "elapsedMs": 120122,
+      "report": {
+        "schemaVersion": "zevm-bench.v1",
+        "suite": "microarch",
+        "zigVersion": "0.15.2",
+        "optimize": "ReleaseFast",
+        "arch": "x86_64",
+        "os": "linux",
+        "pmuBackend": "rusage_plus_ticks",
+        "pmuNote": "perf_event_open denied (perf_event_paranoid > 2); using rusage+ticks",
+        "benchmarks": [
+          {
+            "name": "cache/flat_read_cache_l1_64",
+            "iters": 560,
+            "samples": 5,
+            "min_ns": 36964.64,
+            "p50_ns": 108795.45,
+            "mean_ns": 92644.59,
+            "stddev_ns": 34995.16,
+            "cv_pct": 37.77,
+            "p95_ns": 122984.89,
+            "p99_ns": 125711.2,
+            "max_ns": 126392.78,
+            "ops_per_sec": 9191.56,
+            "samples_ns": [
+              126392.78,
+              108795.45,
+              36964.64,
+              109353.32,
+              81716.79
+            ],
+            "pmu": {
+              "hw_ticks": 11799485,
+              "minor_faults": 0,
+              "major_faults": 0,
+              "voluntary_csw": 0,
+              "involuntary_csw": 1
+            }
+          },
+          {
+            "name": "cache/flat_read_cache_l2_4096",
+            "iters": 320,
+            "samples": 5,
+            "min_ns": 66514.13,
+            "p50_ns": 83094.72,
+            "mean_ns": 225958.03,
+            "stddev_ns": 321721.37,
+            "cv_pct": 142.38,
+            "p95_ns": 660426.25,
+            "p99_ns": 772992.39,
+            "max_ns": 801133.92,
+            "ops_per_sec": 12034.46,
+            "samples_ns": [
+              83094.72,
+              66514.13,
+              97595.56,
+              81451.84,
+              801133.92
+            ],
+            "pmu": {
+              "hw_ticks": 17801043,
+              "minor_faults": 0,
+              "major_faults": 0,
+              "voluntary_csw": 0,
+              "involuntary_csw": 2
+            }
+          },
+          {
+            "name": "cache/flat_read_cache_l3_32768",
+            "iters": 80,
+            "samples": 5,
+            "min_ns": 45275.38,
+            "p50_ns": 47588.56,
+            "mean_ns": 202353.68,
+            "stddev_ns": 218320.46,
+            "cv_pct": 107.89,
+            "p95_ns": 475928.71,
+            "p99_ns": 497307.29,
+            "max_ns": 502651.94,
+            "ops_per_sec": 21013.45,
+            "samples_ns": [
+              369035.81,
+              47588.56,
+              502651.94,
+              47216.69,
+              45275.38
+            ],
+            "pmu": {
+              "hw_ticks": 22920640,
+              "minor_faults": 0,
+              "major_faults": 0,
+              "voluntary_csw": 0,
+              "involuntary_csw": 1
+            }
+          },
+          {
+            "name": "cache/lsm_bloom_l1_64",
+            "iters": 80,
+            "samples": 5,
+            "min_ns": 208414.44,
+            "p50_ns": 208764.38,
+            "mean_ns": 259068.48,
+            "stddev_ns": 81714.14,
+            "cv_pct": 31.54,
+            "p95_ns": 371770.43,
+            "p99_ns": 391500.54,
+            "max_ns": 396433.06,
+            "ops_per_sec": 4790.09,
+            "samples_ns": [
+              273119.88,
+              208610.63,
+              396433.06,
+              208414.44,
+              208764.38
+            ],
+            "pmu": {
+              "hw_ticks": 18077236,
+              "minor_faults": 0,
+              "major_faults": 0,
+              "voluntary_csw": 0,
+              "involuntary_csw": 1
+            }
+          },
+          {
+            "name": "cache/lsm_bloom_l2_4096",
+            "iters": 80,
+            "samples": 5,
+            "min_ns": 145474,
+            "p50_ns": 897689.88,
+            "mean_ns": 5848635.36,
+            "stddev_ns": 7981451.1,
+            "cv_pct": 136.47,
+            "p95_ns": 16528641.24,
+            "p99_ns": 17929457.6,
+            "max_ns": 18279661.69,
+            "ops_per_sec": 1113.97,
+            "samples_ns": [
+              9524559.44,
+              145474,
+              395791.81,
+              897689.88,
+              18279661.69
+            ],
+            "pmu": {
+              "hw_ticks": 18048138,
+              "minor_faults": 0,
+              "major_faults": 0,
+              "voluntary_csw": 0,
+              "involuntary_csw": 1
+            }
+          },
+          {
+            "name": "cache/lsm_bloom_l3_65536",
+            "iters": 80,
+            "samples": 5,
+            "min_ns": 305855.44,
+            "p50_ns": 371040.25,
+            "mean_ns": 358369.18,
+            "stddev_ns": 53824.89,
+            "cv_pct": 15.02,
+            "p95_ns": 421809.21,
+            "p99_ns": 431035.84,
+            "max_ns": 433342.5,
+            "ops_per_sec": 2695.13,
+            "samples_ns": [
+              375676.06,
+              305931.63,
+              433342.5,
+              371040.25,
+              305855.44
+            ],
+            "pmu": {
+              "hw_ticks": 19760219,
+              "minor_faults": 0,
+              "major_faults": 0,
+              "voluntary_csw": 0,
+              "involuntary_csw": 2
+            }
+          },
+          {
+            "name": "branch/lsm_bloom_predictable",
+            "iters": 80,
+            "samples": 5,
+            "min_ns": 38195.13,
+            "p50_ns": 164932.19,
+            "mean_ns": 114677.89,
+            "stddev_ns": 69115.17,
+            "cv_pct": 60.27,
+            "p95_ns": 165338.24,
+            "p99_ns": 165379.95,
+            "max_ns": 165390.38,
+            "ops_per_sec": 6063.1,
+            "samples_ns": [
+              39742.06,
+              165390.38,
+              164932.19,
+              38195.13,
+              165129.69
+            ],
+            "pmu": {
+              "hw_ticks": 7520922,
+              "minor_faults": 0,
+              "major_faults": 0,
+              "voluntary_csw": 0,
+              "involuntary_csw": 1
+            }
+          },
+          {
+            "name": "branch/lsm_bloom_chaotic",
+            "iters": 80,
+            "samples": 5,
+            "min_ns": 38280.19,
+            "p50_ns": 41250.81,
+            "mean_ns": 114930.91,
+            "stddev_ns": 112675.04,
+            "cv_pct": 98.04,
+            "p95_ns": 266002.85,
+            "p99_ns": 286051.47,
+            "max_ns": 291063.63,
+            "ops_per_sec": 24241.95,
+            "samples_ns": [
+              41250.81,
+              38300.19,
+              165759.75,
+              38280.19,
+              291063.63
+            ],
+            "pmu": {
+              "hw_ticks": 7558628,
+              "minor_faults": 0,
+              "major_faults": 0,
+              "voluntary_csw": 0,
+              "involuntary_csw": 1
+            }
+          },
+          {
+            "name": "branch/flat_codec_predictable",
+            "iters": 480,
+            "samples": 5,
+            "min_ns": 63858.55,
+            "p50_ns": 95154.05,
+            "mean_ns": 90985.16,
+            "stddev_ns": 23969.19,
+            "cv_pct": 26.34,
+            "p95_ns": 120116.9,
+            "p99_ns": 125093.53,
+            "max_ns": 126337.69,
+            "ops_per_sec": 10509.27,
+            "samples_ns": [
+              95233.75,
+              63858.55,
+              74341.75,
+              126337.69,
+              95154.05
+            ],
+            "pmu": {
+              "hw_ticks": 20339766,
+              "minor_faults": 0,
+              "major_faults": 0,
+              "voluntary_csw": 0,
+              "involuntary_csw": 2
+            }
+          },
+          {
+            "name": "branch/flat_codec_chaotic",
+            "iters": 400,
+            "samples": 5,
+            "min_ns": 76376.26,
+            "p50_ns": 229151.01,
+            "mean_ns": 654407.4,
+            "stddev_ns": 1007808.8,
+            "cv_pct": 154,
+            "p95_ns": 2021321.65,
+            "p99_ns": 2365343.81,
+            "max_ns": 2451349.35,
+            "ops_per_sec": 4363.93,
+            "samples_ns": [
+              301210.88,
+              2451349.35,
+              76376.26,
+              213949.48,
+              229151.01
+            ],
+            "pmu": {
+              "hw_ticks": 17413415,
+              "minor_faults": 0,
+              "major_faults": 0,
+              "voluntary_csw": 0,
+              "involuntary_csw": 1
+            }
+          },
+          {
+            "name": "branch/pathtrie_hp_predictable",
+            "iters": 80,
+            "samples": 5,
+            "min_ns": 198862.81,
+            "p50_ns": 326336.19,
+            "mean_ns": 338170.46,
+            "stddev_ns": 121274.36,
+            "cv_pct": 35.86,
+            "p95_ns": 489369.4,
+            "p99_ns": 509685.23,
+            "max_ns": 514764.19,
+            "ops_per_sec": 3064.32,
+            "samples_ns": [
+              387790.25,
+              514764.19,
+              263098.88,
+              198862.81,
+              326336.19
+            ],
+            "pmu": {
+              "hw_ticks": 11997075,
+              "minor_faults": 0,
+              "major_faults": 0,
+              "voluntary_csw": 0,
+              "involuntary_csw": 1
+            }
+          },
+          {
+            "name": "branch/pathtrie_hp_chaotic",
+            "iters": 80,
+            "samples": 5,
+            "min_ns": 83065.5,
+            "p50_ns": 335071.44,
+            "mean_ns": 9988190.35,
+            "stddev_ns": 15159227.21,
+            "cv_pct": 151.77,
+            "p95_ns": 30688153.45,
+            "p99_ns": 33907406.44,
+            "max_ns": 34712219.69,
+            "ops_per_sec": 2984.44,
+            "samples_ns": [
+              14591888.5,
+              335071.44,
+              218706.63,
+              34712219.69,
+              83065.5
+            ],
+            "pmu": {
+              "hw_ticks": 9972891,
+              "minor_faults": 0,
+              "major_faults": 0,
+              "voluntary_csw": 0,
+              "involuntary_csw": 1
+            }
+          }
+        ]
+      }
+    }
+  ]
+}

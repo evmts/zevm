@@ -4,6 +4,7 @@
 
 import fs from "node:fs";
 import path from "node:path";
+import { bootstrapMedianCiPct, mannWhitneyUPValue } from "./arch_profile.mjs";
 
 const args = process.argv.slice(2);
 let baselinePath = "bench/baseline.json";
@@ -133,9 +134,17 @@ for (const file of files) {
     seenKeys.add(key);
     const prev = baselineMap.get(key);
     const deltaPct = prev && prev.p50_ns > 0 ? ((b.p50_ns - prev.p50_ns) / prev.p50_ns) * 100 : null;
-    const deltaStr = formatDelta(b.p50_ns, prev?.p50_ns ?? null);
-    if (failRegressionPct !== null && deltaPct !== null && deltaPct > failRegressionPct) {
-      regressions.push({ suite: data.suite, name: b.name, prevNs: prev.p50_ns, curNs: b.p50_ns, deltaPct });
+    const baseSamples = Array.isArray(prev?.samples_ns) ? prev.samples_ns.map(Number) : [];
+    const curSamples = Array.isArray(b.samples_ns) ? b.samples_ns.map(Number) : [];
+    const pValue = baseSamples.length > 0 && curSamples.length > 0 ? mannWhitneyUPValue(baseSamples, curSamples) : null;
+    const [ciLowPct, ciHighPct] = baseSamples.length > 0 && curSamples.length > 0 ? bootstrapMedianCiPct(baseSamples, curSamples) : [null, null];
+    let deltaStr = formatDelta(b.p50_ns, prev?.p50_ns ?? null);
+    if (pValue !== null && deltaPct !== null && Math.abs(deltaPct) >= 1.5) {
+      deltaStr = pValue < 0.05 ? `${deltaStr} [p=${pValue.toFixed(3)}]` : `${deltaStr} [noisy p=${pValue.toFixed(2)}]`;
+    }
+    const statConfirmed = pValue === null || (pValue < 0.05 && (ciLowPct === null || ciLowPct > 0));
+    if (failRegressionPct !== null && deltaPct !== null && deltaPct > failRegressionPct && statConfirmed) {
+      regressions.push({ suite: data.suite, name: b.name, prevNs: prev.p50_ns, curNs: b.p50_ns, deltaPct, pValue });
     }
     rows.push({
       suite: data.suite,
@@ -146,6 +155,9 @@ for (const file of files) {
       ops_per_sec: b.ops_per_sec,
       baseline_p50_ns: prev?.p50_ns ?? null,
       delta_pct: deltaPct,
+      p_value: pValue,
+      ci_low_pct: ciLowPct,
+      ci_high_pct: ciHighPct,
       delta: deltaStr,
     });
   }

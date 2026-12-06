@@ -4,6 +4,11 @@ const suite = benchSuite({
   name: "config-cli-log",
   summary: "CLI flag parsing, AppConfig loading, and level-filtered structured logging fast path",
   srcs: [
+    "src/metrics.zig",
+    "src/metrics_render.zig",
+    "src/otel.zig",
+    "src/rpc/shadow_diff.zig",
+    "src/rpc/shadow_diff_compare.zig",
     "src/account_trie_cache.zig",
     "src/beacon_api.zig",
     "src/blob_fee.zig",

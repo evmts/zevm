@@ -1,0 +1,4 @@
+0000000100002000 <flat.codec.decodeAccount>:
+100002000:	add	x0, x1, x2
+100002004:	ldr	x8, [x3, #8]
+100002008:	ret

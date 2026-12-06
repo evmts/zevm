@@ -1,0 +1,89 @@
+{
+  "schema_version": "arch-profile-static.v1",
+  "arch": "aarch64",
+  "target_cpu": "apple-m3",
+  "mca_enabled": true,
+  "symbol_count": 4,
+  "total_code_bytes": 4332,
+  "total_icache_lines_64b": 68,
+  "total_spills": 64,
+  "total_indirect_branches": 9,
+  "symbols": [
+    {
+      "symbol": "flat.read_cache.BoundedLru([32]u8,flat.codec.AccountRecord,176).put",
+      "short_name": "put",
+      "start_addr": 4294969192,
+      "end_addr": 4294971540,
+      "insns": 588,
+      "cond_branches": 56,
+      "indirect_branches": 6,
+      "calls": 13,
+      "spills": 36,
+      "code_bytes": 2352,
+      "icache_lines_64b": 37,
+      "branch_density_pct": 10.54421768707483,
+      "mca": {
+        "ipc": 2.48,
+        "uops_per_cycle": 3.43,
+        "block_rthroughput": 14.5
+      }
+    },
+    {
+      "symbol": "flat.codec.encodeSlimAccount",
+      "short_name": "encodeSlimAccount",
+      "start_addr": 4295041688,
+      "end_addr": 4295043044,
+      "insns": 340,
+      "cond_branches": 44,
+      "indirect_branches": 0,
+      "calls": 3,
+      "spills": 14,
+      "code_bytes": 1360,
+      "icache_lines_64b": 22,
+      "branch_density_pct": 12.941176470588237,
+      "mca": {
+        "ipc": 5.04,
+        "uops_per_cycle": 5.72,
+        "block_rthroughput": 7.3
+      }
+    },
+    {
+      "symbol": "lsm.bloom.build",
+      "short_name": "build",
+      "start_addr": 4294990572,
+      "end_addr": 4294990984,
+      "insns": 104,
+      "cond_branches": 4,
+      "indirect_branches": 0,
+      "calls": 2,
+      "spills": 8,
+      "code_bytes": 416,
+      "icache_lines_64b": 7,
+      "branch_density_pct": 3.8461538461538463,
+      "mca": {
+        "ipc": 2.6,
+        "uops_per_cycle": 3.03,
+        "block_rthroughput": 11.5
+      }
+    },
+    {
+      "symbol": "flat.read_cache.BoundedLru([32]u8,flat.codec.AccountRecord,176).deinit",
+      "short_name": "deinit",
+      "start_addr": 4295038472,
+      "end_addr": 4295038672,
+      "insns": 51,
+      "cond_branches": 3,
+      "indirect_branches": 3,
+      "calls": 2,
+      "spills": 6,
+      "code_bytes": 204,
+      "icache_lines_64b": 4,
+      "branch_density_pct": 11.76470588235294,
+      "mca": {
+        "ipc": 3.43,
+        "uops_per_cycle": 4.51,
+        "block_rthroughput": 10
+      }
+    }
+  ]
+}

@@ -15,6 +15,7 @@ const sharedBenchInputs: ReadonlyArray<Input.Declared> = [
   S.file("//native-dependencies.json"),
   S.file("//src/root.zig"),
   S.file("//bench/harness.zig"),
+  S.file("//bench/pmu.zig"),
   S.file("//tools/macos_launch_policy_preflight.js"),
 ]
 

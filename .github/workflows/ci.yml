@@ -29,6 +29,32 @@ env:
   ETHEREUM_TESTS_REVISION: c67e485ff8b5be9abc8ad15345ec21aa22e290d9
 
 jobs:
+  devx-observability:
+    name: Fast DevX, Observability & Agent Evals
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout ZEVM
+        uses: actions/checkout@v7
+        with:
+          path: zevm
+          persist-credentials: false
+
+      - name: Set up Node
+        uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+
+      - name: Run observability linter, DevX unit tests, bench dep soundness, and agent eval self-check
+        working-directory: zevm
+        run: |
+          sh .smithers/checks/fast-check.sh
+          node tools/observability_lint.mjs --stats
+          node tools/bench_deps_check.mjs
+          node --test tools/devx_tools.test.mjs
+          node evals/validate-suite.mjs
+          node evals/runner.mjs --self-check
+
   fast:
     name: Build, Test, And Qualification
     runs-on: ubuntu-latest
@@ -282,7 +308,7 @@ jobs:
 
       - name: smthrs ci //... (controlled trunk cache write)
         working-directory: zevm
-        run: npx --yes --package=@smthrs/cli@"$SMTHRS_VERSION" smthrs ci '//...' --workspace . --jobs 1 --verbose
+        run: npx --yes --package=@smthrs/cli@"$SMTHRS_VERSION" smthrs ci '//...' --workspace . --jobs 2 --verbose
         env:
           SMITHERS_TRUST: controlled-sandbox
           SMITHERS_CACHE_READ_TOKEN: ${{ secrets.SMITHERS_CACHE_READ_TOKEN }}
@@ -356,7 +382,7 @@ jobs:
       # credentials in an isolated namespace so untrusted code cannot poison trunk.
       - name: smthrs ci //... (isolated read-only cache)
         working-directory: zevm
-        run: npx --yes --package=@smthrs/cli@"$SMTHRS_VERSION" smthrs ci '//...' --workspace . --jobs 1 --verbose
+        run: npx --yes --package=@smthrs/cli@"$SMTHRS_VERSION" smthrs ci '//...' --workspace . --jobs 2 --verbose
         env:
           SMITHERS_TRUST: untrusted
           SMITHERS_CACHE_NAMESPACE: ${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || format('branch-{0}', github.run_id) }}

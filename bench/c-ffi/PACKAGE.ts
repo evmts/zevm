@@ -5,6 +5,11 @@ const suite = benchSuite({
   name: "c-ffi",
   summary: "C ABI FFI boundary overhead (zevm_abi_version and zevm_node_rpc)",
   srcs: [
+    "src/metrics.zig",
+    "src/metrics_render.zig",
+    "src/otel.zig",
+    "src/rpc/shadow_diff.zig",
+    "src/rpc/shadow_diff_compare.zig",
     "src/account_trie_cache.zig",
     "src/beacon_api.zig",
     "src/blob_fee.zig",

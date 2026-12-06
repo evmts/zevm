@@ -10,6 +10,7 @@ import { Package as flatDb } from "./flat-db/PACKAGE.ts"
 import { Package as pathtrie } from "./pathtrie/PACKAGE.ts"
 import { Package as lsm } from "./lsm/PACKAGE.ts"
 import { Package as fullnode } from "./fullnode/PACKAGE.ts"
+import { Package as microarch } from "./microarch/PACKAGE.ts"
 import { Package as evmExec } from "./evm-exec/PACKAGE.ts"
 import { Package as hostAdapter } from "./host-adapter/PACKAGE.ts"
 import { Package as indexes } from "./indexes/PACKAGE.ts"
@@ -28,6 +29,7 @@ const suites = [
   pathtrie,
   lsm,
   fullnode,
+  microarch,
   hostAdapter,
   txEncoding,
   blobKzg,

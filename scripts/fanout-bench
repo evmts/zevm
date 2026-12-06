@@ -1,0 +1,186 @@
+#!/usr/bin/env node
+/**
+ * Multi-architecture ZEVM microarch & subsystem benchmark fan-out runner.
+ *
+ * Fans out ReleaseFast ZEVM benchmark suites in parallel across:
+ *   - `local` (e.g. Apple M3 Max aarch64-macos)
+ *   - `nyc-01` / `nyc-02` / `best-remote` (AMD EPYC 7443P x86_64-linux)
+ *
+ * Usage:
+ *   node scripts/fanout-bench --suite microarch --hosts local,best-remote --out /tmp/zevm-cross-arch.json
+ *   node scripts/fanout-bench --suite microarch --hosts local,best-remote --dry-run
+ */
+
+import { spawn, spawnSync } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+
+const ROOT = path.resolve(path.dirname(new URL(import.meta.url).pathname), "..");
+
+function parseArgs(argv) {
+  const opts = { hosts: ["local"], suite: "microarch", quick: false, out: null, dryRun: false, zigVersion: "0.15.2" };
+  for (let i = 0; i < argv.length; i += 1) {
+    const a = argv[i];
+    if (a === "--hosts") opts.hosts = argv[++i].split(",").map((s) => s.trim()).filter(Boolean);
+    else if (a === "--suite") opts.suite = argv[++i];
+    else if (a === "--quick") opts.quick = true;
+    else if (a === "--out") opts.out = argv[++i];
+    else if (a === "--dry-run") opts.dryRun = true;
+    else if (a === "--help" || a === "-h") {
+      console.log("Usage: node scripts/fanout-bench [--suite microarch] [--hosts local,nyc-01,nyc-02,best-remote] [--quick] [--out PATH] [--dry-run]");
+      process.exit(0);
+    }
+  }
+  return opts;
+}
+
+function runAsync(cmd, args, options = {}) {
+  return new Promise((resolve) => {
+    const child = spawn(cmd, args, { stdio: ["ignore", "pipe", "pipe"], ...options });
+    let stdout = "";
+    let stderr = "";
+    child.stdout.on("data", (d) => (stdout += d.toString()));
+    child.stderr.on("data", (d) => (stderr += d.toString()));
+    child.on("close", (code) => resolve({ code, stdout, stderr }));
+    child.on("error", (err) => resolve({ code: 1, stdout, stderr: err.message }));
+  });
+}
+
+function pickBestRemoteHost() {
+  const best = path.join(os.homedir(), ".vibe-orch", "bin", "best-host");
+  if (fs.existsSync(best)) {
+    const res = spawnSync(best, [], { encoding: "utf8", timeout: 5000 });
+    const out = (res.stdout || "").trim();
+    if (out.includes("nyc2") || out.includes("nyc-02")) return "nyc-02";
+    if (out.includes("nyc1") || out.includes("nyc-01")) return "nyc-01";
+  }
+  return "nyc-02";
+}
+
+async function runHost(host, opts, tmpDir) {
+  const resolved = host === "best-remote" ? pickBestRemoteHost() : host;
+  const outFile = path.join(tmpDir, `${resolved}.json`);
+  const extra = opts.quick ? ["--quick"] : [];
+
+  if (opts.dryRun) {
+    return {
+      host: resolved,
+      ok: true,
+      dryRun: true,
+      plan: resolved === "local"
+        ? `bash scripts/agent-env -- zig build bench-${opts.suite} -Doptimize=ReleaseFast -- ${extra.join(" ")} --json-out ${outFile}`
+        : `rsync -> ${resolved}:/dev/shm/zevm-fanout && zig build bench-${opts.suite} -Doptimize=ReleaseFast`,
+    };
+  }
+
+  const t0 = Date.now();
+  if (resolved === "local") {
+    const res = await runAsync(
+      "bash",
+      ["scripts/agent-env", "--", "zig", "build", `bench-${opts.suite}`, "-Doptimize=ReleaseFast", "--", ...extra, "--json-out", outFile],
+      { cwd: ROOT }
+    );
+    if (res.code !== 0) return { host: resolved, ok: false, elapsedMs: Date.now() - t0, error: res.stderr.slice(-800) };
+    return { host: resolved, ok: true, elapsedMs: Date.now() - t0, report: JSON.parse(fs.readFileSync(outFile, "utf8")) };
+  }
+
+  const remoteDir = `/dev/shm/zevm-fanout-${process.pid}`;
+  const rsync = await runAsync("rsync", [
+    "-az",
+    "--delete",
+    "--exclude=.zig-cache/",
+    "--exclude=zig-out/",
+    "--exclude=.jj/",
+    "--exclude=.git/",
+    "--exclude=/.deps",
+    "--exclude=node_modules/",
+    "--exclude=docs/node_modules/",
+    "--exclude=.smithers/cache/",
+    "--exclude=lib/ethereum-tests/",
+    "--exclude=lib/execution-apis/",
+    "--exclude=lib/hive/",
+    "--exclude=smithers.db*",
+    `${ROOT}/`,
+    `${resolved}:${remoteDir}/`,
+  ]);
+  if (rsync.code !== 0) return { host: resolved, ok: false, elapsedMs: Date.now() - t0, error: (rsync.stderr || rsync.stdout || `rsync exit ${rsync.code}`).slice(-600) };
+
+  // Sync resolved .deps/ (following the top-level symlink if present) excluding heavy VCS/build caches.
+  const depsReal = fs.existsSync(path.join(ROOT, ".deps")) ? fs.realpathSync(path.join(ROOT, ".deps")) : null;
+  if (depsReal) {
+    const depSync = await runAsync("rsync", [
+      "-az",
+      "--exclude=.git/",
+      "--exclude=.jj/",
+      "--exclude=.zig-cache/",
+      "--exclude=zig-out/",
+      "--exclude=target/",
+      "--exclude=node_modules/",
+      "--exclude=fixtures/",
+      "--exclude=execution-specs/",
+      `${depsReal}/`,
+      `${resolved}:${remoteDir}/.deps/`,
+    ]);
+    if (depSync.code !== 0) return { host: resolved, ok: false, elapsedMs: Date.now() - t0, error: (depSync.stderr || depSync.stdout || `deps rsync exit ${depSync.code}`).slice(-600) };
+  }
+
+  const remoteJson = `${remoteDir}/bench.json`;
+  const cmd = [
+    "set -euo pipefail",
+    `trap 'rm -rf ${remoteDir}' EXIT`,
+    `cd ${remoteDir}`,
+    `export PATH="$HOME/zig-${opts.zigVersion}:$HOME/.zvm/${opts.zigVersion}:$HOME/.local/share/mise/installs/zig/${opts.zigVersion}/bin:$HOME/.cargo/bin:$HOME/.local/bin:$PATH"`,
+    `zig build bench-${opts.suite} -Doptimize=ReleaseFast -- ${extra.join(" ")} --json-out ${remoteJson} >/dev/null`,
+    `cat ${remoteJson}`,
+  ].join("; ");
+
+  const ssh = await runAsync("ssh", ["-o", "ConnectTimeout=10", resolved, cmd]);
+  if (ssh.code !== 0) return { host: resolved, ok: false, elapsedMs: Date.now() - t0, error: (ssh.stderr || ssh.stdout || `ssh exit ${ssh.code}`).slice(-1000) };
+  try {
+    return { host: resolved, ok: true, elapsedMs: Date.now() - t0, report: JSON.parse(ssh.stdout) };
+  } catch (err) {
+    return { host: resolved, ok: false, elapsedMs: Date.now() - t0, error: err.message };
+  }
+}
+
+async function main() {
+  const opts = parseArgs(process.argv.slice(2));
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "zevm-fanout-"));
+  try {
+    const runs = await Promise.all(opts.hosts.map((h) => runHost(h, opts, tmpDir)));
+    const summary = { schema_version: "cross-arch-fanout.v1", repo: "zevm", suite: opts.suite, timestamp: new Date().toISOString(), hosts: runs };
+    if (opts.dryRun) {
+      console.log(JSON.stringify(summary, null, 2));
+      return;
+    }
+    const okRuns = runs.filter((r) => r.ok && r.report);
+    if (okRuns.length > 0) {
+      const names = [...new Set(okRuns.flatMap((r) => (r.report.benchmarks || []).map((b) => b.name)))];
+      const header = ["Benchmark".padEnd(38), ...okRuns.map((r) => `${r.host} (${r.report.arch})`.padStart(20))].join(" | ");
+      console.log("\n" + header);
+      console.log("-".repeat(header.length));
+      for (const n of names) {
+        const cols = [n.padEnd(38)];
+        for (const r of okRuns) {
+          const item = (r.report.benchmarks || []).find((b) => b.name === n);
+          cols.push((item ? `${item.p50_ns.toFixed(1)} ns` : "n/a").padStart(20));
+        }
+        console.log(cols.join(" | "));
+      }
+    }
+    if (opts.out) {
+      fs.mkdirSync(path.dirname(opts.out), { recursive: true });
+      fs.writeFileSync(opts.out, JSON.stringify(summary, null, 2) + "\n");
+    }
+    const failed = runs.filter((r) => !r.ok);
+    if (failed.length > 0) {
+      for (const f of failed) console.error(`host ${f.host} FAILED: ${f.error}`);
+      process.exit(1);
+    }
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+}
+
+main();

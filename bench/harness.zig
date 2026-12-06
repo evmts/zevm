@@ -1,5 +1,6 @@
 const std = @import("std");
 const builtin = @import("builtin");
+pub const pmu = @import("pmu.zig");
 
 pub const Config = struct {
     suite: []const u8,
@@ -27,6 +28,8 @@ pub const Metric = struct {
     ops_per_sec: f64,
     bytes_per_op: ?u64 = null,
     gas_per_op: ?u64 = null,
+    samples_ns: []const f64 = &.{},
+    pmu_sample: pmu.Sample = .{},
 };
 
 pub const BenchOptions = struct {
@@ -72,16 +75,22 @@ pub const Runner = struct {
     allocator: std.mem.Allocator,
     config: Config,
     metrics: std.ArrayListUnmanaged(Metric) = .{},
+    pmu_collector: pmu.Collector,
 
     pub fn init(allocator: std.mem.Allocator, config: Config) Runner {
         return .{
             .allocator = allocator,
             .config = config,
+            .pmu_collector = pmu.Collector.init(),
         };
     }
 
     pub fn deinit(self: *Runner) void {
+        for (self.metrics.items) |m| {
+            if (m.samples_ns.len > 0) self.allocator.free(m.samples_ns);
+        }
         self.metrics.deinit(self.allocator);
+        self.pmu_collector.deinit();
     }
 
     pub fn shouldRun(self: *const Runner, name: []const u8) bool {
@@ -136,18 +145,22 @@ pub const Runner = struct {
         defer self.allocator.free(sample_ns);
 
         var total_iters: usize = 0;
+        var pmu_mid: pmu.Sample = .{};
         for (0..sample_count) |s| {
+            const capture_pmu = (s == sample_count / 2);
+            if (capture_pmu) self.pmu_collector.start();
             var timer = try std.time.Timer.start();
             var i: usize = 0;
             while (i < iters_per_sample) : (i += 1) {
                 try benchFn(ctx);
             }
             const elapsed = timer.read();
+            if (capture_pmu) pmu_mid = self.pmu_collector.stop();
             sample_ns[s] = @as(f64, @floatFromInt(elapsed)) / @as(f64, @floatFromInt(iters_per_sample));
             total_iters += iters_per_sample;
         }
 
-        try self.recordMetric(name, sample_ns, total_iters, opts);
+        try self.recordMetric(name, sample_ns, total_iters, opts, pmu_mid);
     }
 
     /// Run a benchmark with untimed setup and teardown hooks around each iteration.
@@ -203,21 +216,25 @@ pub const Runner = struct {
         defer self.allocator.free(sample_ns);
 
         var total_iters: usize = 0;
+        var pmu_mid: pmu.Sample = .{};
         for (0..sample_count) |s| {
             var elapsed: u64 = 0;
             var i: usize = 0;
+            const capture_pmu = (s == sample_count / 2);
             while (i < iters_per_sample) : (i += 1) {
                 try setupFn(ctx);
                 defer teardownFn(ctx);
+                if (capture_pmu and i == 0) self.pmu_collector.start();
                 var timer = try std.time.Timer.start();
                 try benchFn(ctx);
                 elapsed += timer.read();
+                if (capture_pmu and i == 0) pmu_mid = self.pmu_collector.stop();
             }
             sample_ns[s] = @as(f64, @floatFromInt(elapsed)) / @as(f64, @floatFromInt(iters_per_sample));
             total_iters += iters_per_sample;
         }
 
-        try self.recordMetric(name, sample_ns, total_iters, opts);
+        try self.recordMetric(name, sample_ns, total_iters, opts, pmu_mid);
     }
 
     fn recordMetric(
@@ -226,8 +243,11 @@ pub const Runner = struct {
         sample_ns: []f64,
         total_iters: usize,
         opts: BenchOptions,
+        pmu_sample: pmu.Sample,
     ) !void {
         const sample_count = sample_ns.len;
+        const raw_copy = try self.allocator.dupe(f64, sample_ns);
+        errdefer self.allocator.free(raw_copy);
         std.mem.sort(f64, sample_ns, {}, comptime std.sort.asc(f64));
 
         var sum: f64 = 0;
@@ -265,6 +285,8 @@ pub const Runner = struct {
             .ops_per_sec = ops,
             .bytes_per_op = opts.bytes_per_op,
             .gas_per_op = opts.gas_per_op,
+            .samples_ns = raw_copy,
+            .pmu_sample = pmu_sample,
         });
     }
 
@@ -350,6 +372,10 @@ pub const Runner = struct {
         try writeJsonString(w, @tagName(builtin.cpu.arch));
         try w.writeAll(",\n  \"os\": ");
         try writeJsonString(w, @tagName(builtin.os.tag));
+        try w.writeAll(",\n  \"pmuBackend\": ");
+        try writeJsonString(w, self.pmu_collector.backend.name());
+        try w.writeAll(",\n  \"pmuNote\": ");
+        try writeJsonString(w, self.pmu_collector.status_note);
         try w.writeAll(",\n  \"benchmarks\": [\n");
 
         for (self.metrics.items, 0..) |m, idx| {
@@ -387,6 +413,27 @@ pub const Runner = struct {
             if (m.gas_per_op) |g| {
                 try w.print(",\n      \"gas_per_op\": {d}", .{g});
             }
+            if (m.samples_ns.len > 0) {
+                try w.writeAll(",\n      \"samples_ns\": [");
+                for (m.samples_ns, 0..) |sv, si| {
+                    if (si > 0) try w.writeAll(", ");
+                    try w.print("{d:.2}", .{sv});
+                }
+                try w.writeAll("]");
+            }
+            try w.writeAll(",\n      \"pmu\": {");
+            try w.print("\"hw_ticks\": {d}, \"minor_faults\": {d}, \"major_faults\": {d}, \"voluntary_csw\": {d}, \"involuntary_csw\": {d}", .{
+                m.pmu_sample.hw_ticks,
+                m.pmu_sample.minor_faults,
+                m.pmu_sample.major_faults,
+                m.pmu_sample.voluntary_csw,
+                m.pmu_sample.involuntary_csw,
+            });
+            if (m.pmu_sample.ipc()) |v| try w.print(", \"ipc\": {d:.4}", .{v});
+            if (m.pmu_sample.branchMissRatePct()) |v| try w.print(", \"branch_miss_rate_pct\": {d:.4}", .{v});
+            if (m.pmu_sample.l1dMissRatePct()) |v| try w.print(", \"l1d_miss_rate_pct\": {d:.4}", .{v});
+            if (m.pmu_sample.llcMissRatePct()) |v| try w.print(", \"llc_miss_rate_pct\": {d:.4}", .{v});
+            try w.writeAll("}");
             if (idx + 1 < self.metrics.items.len) {
                 try w.writeAll("\n    },\n");
             } else {

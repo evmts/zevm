@@ -1,0 +1,42 @@
+import { benchSuite } from "../suite.ts"
+
+const suite = benchSuite({
+  name: "microarch",
+  summary: "CPU cache working-set ladders (L1d/L2/L3), branch-prediction sensitivity, comptime cache-line budgets, and HW PMU",
+  srcs: [
+    "src/database/kv/durable.zig",
+    "src/flat/codec.zig",
+    "src/flat/flat_db.zig",
+    "src/flat/history.zig",
+    "src/flat/keys.zig",
+    "src/flat/layer.zig",
+    "src/flat/layer_tree.zig",
+    "src/flat/read_cache.zig",
+    "src/flat/root.zig",
+    "src/log.zig",
+    "src/lsm/block.zig",
+    "src/lsm/block_cache.zig",
+    "src/lsm/bloom.zig",
+    "src/lsm/compaction.zig",
+    "src/lsm/manifest.zig",
+    "src/lsm/memtable.zig",
+    "src/lsm/native_flat_kv.zig",
+    "src/lsm/ref_count.zig",
+    "src/lsm/root.zig",
+    "src/lsm/sstable.zig",
+    "src/lsm/version.zig",
+    "src/lsm/wal.zig",
+    "src/pathtrie/node_codec.zig",
+    "src/pathtrie/parallel.zig",
+    "src/pathtrie/path_key.zig",
+    "src/pathtrie/proof.zig",
+    "src/pathtrie/root.zig",
+    "src/pathtrie/trie.zig",
+    "src/platform/clock.zig",
+    "src/platform/executor.zig",
+    "src/platform/kv.zig",
+    "src/telemetry.zig",
+  ],
+})
+
+export const Package = suite.Package

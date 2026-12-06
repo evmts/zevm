@@ -37,3 +37,41 @@ Follow the [Uphill rules](.agents/uphill/rules.md) (`uphill rules --write`): @.a
    - If editing `.smithers/HOME.mjs`: `node tools/home_projection.mjs --write`
    - If editing `.smithers/wiki/` or `.smithers/history/epics.json`: `node tools/wiki_sync.mjs --check`
    - If editing `docs/`: `node tools/docs_mirror.mjs --write && node tools/generate_llms_txt.mjs --write`
+
+## Agent DevX, Microarchitecture & PMU Playbook
+
+Built specifically for AI coding agents working on `evmts/zevm`:
+
+1. **Zero-friction toolchain bootstrap & doctor** (auto-resolves pinned Zig `0.15.2`, `smthrs`, `llvm-mca`, `objdump`, PMU capability):
+   ```bash
+   source scripts/agent-env
+   bash scripts/agent-env --doctor
+   ```
+2. **Concurrent agent isolation**: Create a dedicated `jj workspace` off `main` (`jj --no-pager workspace add /Users/williamcory/devx-lanes/<topic> -r main`) and symlink `.deps` so parallel agents never collide on default `@`.
+3. **Diff-aware fast verification gate** (`tools/opt_gate.mjs`):
+   ```bash
+   node tools/opt_gate.mjs --tier fast      # observability lint + fast-check + affected microarch tests
+   node tools/opt_gate.mjs --tier standard  # + zig fmt, arch-purity, test-graph, affected smthrs bench
+   ```
+4. **CPU Cache Pressure, Branch Prediction & PMU Regression Suite** (`bench/microarch/main.zig`, `bench/pmu.zig`):
+   - Enforces `comptime` hot-struct cache-line budgets (`flat.AccountRecord <= 128B`, `pathtrie.Nibbles <= 96B`, `telemetry.TraceEvent <= 64B`, `telemetry.BlockStageProfile <= 256B`), L1d->L2->L3 working-set lookup ladders, predictable-vs-chaotic 50/50 branch-mispredict probes, and Linux `perf_event_open(2)` / macOS `rusage`+`CNTVCT_EL0` counters:
+   ```bash
+   zig build test-microarch
+   zig build bench-microarch -Doptimize=ReleaseFast -- --json-out /tmp/zevm_microarch.json
+   scripts/smthrs test //bench/microarch:test
+   ```
+5. **Multi-Architecture Static Pipeline (`llvm-mca`) / Apple Silicon `xctrace` PMU & Statistical A/B Comparator** (`tools/arch_profile.mjs`):
+   ```bash
+   node tools/arch_profile.mjs static --binary zig-out/bin/zevm --cpu apple-m3
+   node tools/arch_profile.mjs xctrace -- zig build bench-microarch -Doptimize=ReleaseFast -- --quick
+   node tools/arch_profile.mjs compare bench/baselines/microarch-aarch64-macos.json /tmp/zevm_microarch.json
+   ```
+6. **Procedural / Random Workload Generator & Cross-Arch Fan-Out (`local` + `nyc-01`/`nyc-02`)**:
+   ```bash
+   node tools/bench_gen.mjs --seed 2026 --count 12 --steps 64 --out /tmp/zevm_procedural.json
+   node scripts/fanout-bench --suite microarch --hosts local,best-remote --out /tmp/zevm_cross_arch.json
+   ```
+7. **Observability Linter, Deterministic Agent Evals & Reusable Smithers Factory Flows**:
+   - `node tools/observability_lint.mjs --stats` (`scripts/smthrs test //:observability-lint`)
+   - `node evals/validate-suite.mjs && node evals/runner.mjs --self-check` (`scripts/smthrs test //evals:self-check`)
+   - Reusable Smithers factory flows: `microarch-audit` (daily + manual) and `opt-loop` (manual, `.smithers/prompts/opt-loop.md`).

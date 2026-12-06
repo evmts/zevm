@@ -4,6 +4,11 @@ const suite = benchSuite({
   name: "rpc",
   summary: "JSON-RPC parse helpers, direct dispatch, and HTTP end-to-end eth_* single and batch handlers",
   srcs: [
+    "src/metrics.zig",
+    "src/metrics_render.zig",
+    "src/otel.zig",
+    "src/rpc/shadow_diff.zig",
+    "src/rpc/shadow_diff_compare.zig",
     "src/account_trie_cache.zig",
     "src/beacon_api.zig",
     "src/blob_fee.zig",

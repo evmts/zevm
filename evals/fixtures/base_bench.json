@@ -1,0 +1,28 @@
+{
+  "schemaVersion": "zevm-bench.v1",
+  "suite": "microarch",
+  "arch": "aarch64",
+  "os": "macos",
+  "benchmarks": [
+    {
+      "name": "cache/flat_read_cache_l1_64",
+      "p50_ns": 10000.0,
+      "samples_ns": [9950, 10000, 10050, 9980, 10020, 10010, 9990, 10000]
+    },
+    {
+      "name": "cache/flat_read_cache_l3_32768",
+      "p50_ns": 30000.0,
+      "samples_ns": [29900, 30000, 30100, 29950, 30050, 30020, 29980, 30000]
+    },
+    {
+      "name": "branch/lsm_bloom_predictable",
+      "p50_ns": 12000.0,
+      "samples_ns": [11950, 12000, 12050, 11980, 12020, 12010, 11990, 12000]
+    },
+    {
+      "name": "branch/lsm_bloom_chaotic",
+      "p50_ns": 18000.0,
+      "samples_ns": [17950, 18000, 18050, 17980, 18020, 18010, 17990, 18000]
+    }
+  ]
+}

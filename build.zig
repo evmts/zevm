@@ -967,6 +967,7 @@ pub fn build(b: *std.Build) void {
         .{ .name = "mining-node", .root = "bench/mining-node/main.zig" },
         .{ .name = "rpc", .root = "bench/rpc/main.zig" },
         .{ .name = "config-cli-log", .root = "bench/config-cli-log/main.zig" },
+        .{ .name = "microarch", .root = "bench/microarch/main.zig" },
         .{ .name = "c-ffi", .root = "bench/c-ffi/main.zig", .link_c_abi = true },
         .{ .name = "evm-guillotine-vs-mini", .root = "bench/evm-exec/guillotine_vs_mini.zig" },
     };
@@ -1014,6 +1015,38 @@ pub fn build(b: *std.Build) void {
         suite_step.dependOn(&run_bench.step);
         bench_all_step.dependOn(&run_bench.step);
     }
+
+    // Microarchitecture regression tests (comptime cache-line budgets, PMU collector, deterministic probes)
+    const microarch_test = b.addTest(.{
+        .name = "microarch-tests",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("bench/microarch/main.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "harness", .module = bench_harness_mod },
+                .{ .name = "zevm", .module = mod },
+            },
+        }),
+    });
+    microarch_test.root_module.addIncludePath(modules.c_kzg_include_path);
+    microarch_test.root_module.addIncludePath(modules.blst_include_path);
+    linkRustSupport(microarch_test, target, rust_crypto);
+    const pmu_test = b.addTest(.{
+        .name = "pmu-tests",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("bench/pmu.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+    });
+    const run_microarch_test = b.addRunArtifact(microarch_test);
+    run_microarch_test.step.dependOn(launch_policy_preflight_step);
+    const run_pmu_test = b.addRunArtifact(pmu_test);
+    run_pmu_test.step.dependOn(launch_policy_preflight_step);
+    const microarch_test_step = b.step("test-microarch", "Run comptime cache-line layout, PMU, and microarch probe tests");
+    microarch_test_step.dependOn(&run_microarch_test.step);
+    microarch_test_step.dependOn(&run_pmu_test.step);
 
     if (guillotine_root != null) requireLlvmForGuillotine(b);
 }

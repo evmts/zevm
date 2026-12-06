@@ -13,6 +13,19 @@ set -eu
 root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 cd "$root"
 
+# Resolve pinned Zig 0.15.2 and macOS SDKROOT automatically so agents never hunt PATH.
+for zcand in "$HOME/.local/share/mise/installs/zig/0.15.2/bin" "$HOME/.zvm/0.15.2" "$HOME/zig-0.15.2"; do
+  if [ -x "$zcand/zig" ]; then
+    PATH="$zcand:$PATH"
+    break
+  fi
+done
+if [ -z "${SDKROOT:-}" ] && [ "$(uname -s)" = "Darwin" ] && command -v xcrun >/dev/null 2>&1; then
+  SDKROOT="$(xcrun --show-sdk-path 2>/dev/null || true)"
+  if [ -n "$SDKROOT" ]; then export SDKROOT; fi
+fi
+export PATH
+
 # Defense-in-depth trust boundary: untrusted runs may read the shared object
 # store (SMITHERS_CACHE_READ_TOKEN) but must never write to trunk cache.
 if [ "${SMITHERS_TRUST:-}" = "untrusted" ] || [ "${SMITHERS_UNTRUSTED:-0}" = "1" ] || { [ "${GITHUB_EVENT_NAME:-}" = "pull_request" ] && [ "${GITHUB_HEAD_REPO_FORK:-false}" = "true" ]; }; then

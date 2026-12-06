@@ -10,10 +10,15 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: zevm-uphill-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   uphill:
     name: Lighthouse Backpressure Audit
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7
         with:

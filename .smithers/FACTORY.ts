@@ -85,9 +85,21 @@ export const playground = S.Flow({
   summary: "Inspect ZEVM bytecode execution and local JSON-RPC opcode traces in a sandboxed devnet."
 })
 
+export const microarchAudit = S.Flow({
+  flow: "microarch-audit",
+  featured: true,
+  summary: "Measure CPU cache pressure (L1d/L2/L3), branch prediction penalties, comptime cache-line budgets, and observability gates."
+})
+
+export const optLoop = S.Flow({
+  flow: "opt-loop",
+  featured: true,
+  summary: "Bounded optimization hill-climb loop with diff-aware opt-gate, statistical A/B microarch comparison, and cross-arch fan-out."
+})
+
 export const factory = S.Factory({
   summary: "ZEVM: native Zig Ethereum execution and light-client node with Lean 4 spec, Lighthouse backpressure, and Smithers CI.",
-  flows: [review, changesetReview, issueRepro, issuePoc, prTriage, conformanceReview, auditReport, playground, changesetReviewInit],
+  flows: [review, changesetReview, issueRepro, issuePoc, prTriage, conformanceReview, auditReport, playground, microarchAudit, optLoop, changesetReviewInit],
   on: {
     "issue.labeled:todo": {
       flow: "issue/poc",
@@ -134,6 +146,21 @@ export const factory = S.Factory({
       "deps-rebuild",
       { _tag: "Manual" },
       "Run Daily native pin drift, Lean 0-sorry, and docs check"
+    ),
+    "microarch-audit-daily": bind(
+      "microarch-audit",
+      { _tag: "Cron", cron: "50 5 * * *", timezone: "America/Los_Angeles", overlap: "skip", catchUp: "none" },
+      "Daily CPU cache pressure, branch prediction, and observability audit"
+    ),
+    "microarch-audit-manual": bind(
+      "microarch-audit",
+      { _tag: "Manual" },
+      "Run CPU cache pressure, branch prediction, and observability audit"
+    ),
+    "opt-loop-manual": bind(
+      "opt-loop",
+      { _tag: "Manual" },
+      "Run bounded optimization hill-climb & microarch regression gate"
     )
   },
   // Permanent Smithers Cloud switchover:

@@ -313,6 +313,98 @@
       }
     },
     {
+      "id": "microarch-audit",
+      "description": "Architecture-aware CPU cache pressure (L1d/L2/L3), branch prediction sensitivity, comptime cache-line budgets, I-cache/LLVM-MCA analysis, and observability audit for evmts/zevm.",
+      "summary": "Measure CPU cache pressure (L1d/L2/L3), branch prediction penalties, comptime cache-line budgets, and observability gates.",
+      "featured": true,
+      "kind": "ts",
+      "path": ".smithers/flows/microarch-audit/flow.ts",
+      "capabilities": [
+        "sandbox:job"
+      ],
+      "model": null,
+      "modelInvocable": true,
+      "inputSchema": {
+        "dialect": "draft-2020-12",
+        "schema": {
+          "type": "object",
+          "properties": {
+            "run": {
+              "type": "string"
+            },
+            "repo": {
+              "type": "string"
+            },
+            "sha": {
+              "type": "string"
+            },
+            "ref": {
+              "type": "string"
+            },
+            "event": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "run",
+            "repo",
+            "sha",
+            "ref",
+            "event"
+          ],
+          "additionalProperties": true
+        },
+        "definitions": {}
+      },
+      "flows": []
+    },
+    {
+      "id": "opt-loop",
+      "description": "Bounded optimization hill-climb gate for evmts/zevm: checks prompt/observability, runs diff-aware opt-gate and microarch regression comparison against per-architecture baselines.",
+      "summary": "Bounded optimization hill-climb loop with diff-aware opt-gate, statistical A/B microarch comparison, and cross-arch fan-out.",
+      "featured": true,
+      "kind": "ts",
+      "path": ".smithers/flows/opt-loop/flow.ts",
+      "capabilities": [
+        "sandbox:job"
+      ],
+      "model": null,
+      "modelInvocable": true,
+      "inputSchema": {
+        "dialect": "draft-2020-12",
+        "schema": {
+          "type": "object",
+          "properties": {
+            "run": {
+              "type": "string"
+            },
+            "repo": {
+              "type": "string"
+            },
+            "sha": {
+              "type": "string"
+            },
+            "ref": {
+              "type": "string"
+            },
+            "event": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "run",
+            "repo",
+            "sha",
+            "ref",
+            "event"
+          ],
+          "additionalProperties": true
+        },
+        "definitions": {}
+      },
+      "flows": []
+    },
+    {
       "id": "changeset-review-init",
       "description": "Inspect the repository and synthesize or refresh the custom AI-generated .smithers/review.config.json configuration for Smithers Changeset Review.",
       "summary": "Inspect the repository and regenerate the custom AI-authored .smithers/review.config.json configuration.",
@@ -962,6 +1054,25 @@
         "on": "manual",
         "flow": "deps-rebuild",
         "title": "Run Daily native pin drift, Lean 0-sorry, and docs check"
+      },
+      {
+        "on": "cron",
+        "flow": "microarch-audit",
+        "title": "Daily CPU cache pressure, branch prediction, and observability audit",
+        "cron": "50 5 * * *",
+        "timezone": "America/Los_Angeles",
+        "overlap": "skip",
+        "catchUp": "none"
+      },
+      {
+        "on": "manual",
+        "flow": "microarch-audit",
+        "title": "Run CPU cache pressure, branch prediction, and observability audit"
+      },
+      {
+        "on": "manual",
+        "flow": "opt-loop",
+        "title": "Run bounded optimization hill-climb & microarch regression gate"
       }
     ]
   }
