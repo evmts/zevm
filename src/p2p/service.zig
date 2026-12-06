@@ -720,10 +720,11 @@ fn advertisedIp(listen_ip: [4]u8) [4]u8 {
 }
 
 /// Queues a gossiped transaction; the announce thread submits it (see tx_relay.zig).
-/// Drops incoming mempool gossip while initial block/snap sync is in progress.
+/// Drops incoming mempool gossip while initial `snap/1` state sync is in progress
+/// (when world state is not yet adopted and every Mainnet tx would fail validation).
 fn submitRawTransaction(ctx: *anyopaque, raw: []const u8) void {
     const self: *Service = @ptrCast(@alignCast(ctx));
-    if (self.rt.p2p_syncing.load(.monotonic)) return;
+    if (self.config.auto_snap and self.rt.p2p_syncing.load(.monotonic)) return;
     self.tx_relay.push(self.allocator, raw);
 }
 
