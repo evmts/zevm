@@ -558,13 +558,7 @@ fn redactJsonValue(
             var d: [8]u8 = undefined;
             break :blk .{ .string = try std.fmt.allocPrint(arena, "[redacted len={d} sha256={s}]", .{ s.len, shortDigestHex(&d, s) }) };
         },
-        .integer, .float, .number_string => blk: {
-            // Preserve strictly JSON-RPC envelope `error.code` (never `result.error.code` or `result.id`).
-            if (in_envelope_error and std.mem.eql(u8, parent_key orelse "", "code")) {
-                break :blk val;
-            }
-            break :blk .{ .string = "[redacted number]" };
-        },
+        .integer, .float, .number_string => .{ .string = "[redacted number]" },
         .bool => .{ .string = "[redacted bool]" },
         .array => |arr| blk: {
             var copy = std.json.Array.init(arena);
@@ -599,9 +593,14 @@ fn redactJsonValue(
                 const out_key = formatPathKey(arena, k, false);
                 if (isSensitiveKey(k)) {
                     try copy.put(out_key, .{ .string = "[REDACTED]" });
+                } else if (in_envelope_error and std.mem.eql(u8, k, "code") and
+                    (e.value_ptr.* == .integer or e.value_ptr.* == .float or e.value_ptr.* == .number_string))
+                {
+                    // Preserve strictly an immediate numeric `error.code` under top-level envelope `error`.
+                    try copy.put(out_key, e.value_ptr.*);
                 } else {
-                    const child_is_env_err = is_envelope_root and std.mem.eql(u8, k, "error");
-                    const child_is_env_err_code = in_envelope_error and std.mem.eql(u8, k, "code");
+                    const child_is_env_err = is_envelope_root and
+                        std.mem.eql(u8, k, "error") and e.value_ptr.* == .object;
                     const child_val = try redactJsonValue(
                         arena,
                         e.value_ptr.*,
@@ -609,7 +608,7 @@ fn redactJsonValue(
                         parent_key,
                         depth + 1,
                         false,
-                        child_is_env_err or child_is_env_err_code,
+                        child_is_env_err,
                     );
                     try copy.put(out_key, child_val);
                 }
@@ -721,6 +720,9 @@ test "shadow_diff_compare validates multi-FCU payloadId pairs, redacted summarie
     const nested_err = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"error\":{\"code\":77777}}}";
     const red_nested = redactForDiagnostics(arena, nested_err, 4096);
     try std.testing.expect(std.mem.indexOf(u8, red_nested, "77777") == null);
+    const malformed_code_obj = "{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":{\"code\":88888}}}";
+    const red_malformed = redactForDiagnostics(arena, malformed_code_obj, 4096);
+    try std.testing.expect(std.mem.indexOf(u8, red_malformed, "88888") == null);
     const batch_err = "[{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32000}}]";
     const red_batch_err = redactForDiagnostics(arena, batch_err, 4096);
     try std.testing.expect(std.mem.indexOf(u8, red_batch_err, "-32000") != null);

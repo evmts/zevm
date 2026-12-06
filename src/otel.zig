@@ -468,9 +468,9 @@ pub const OtlpPusher = struct {
 const AbortFlushJob = struct {
     endpoint: []u8,
     headers: ?[]u8,
-    service_version: []const u8,
+    service_version: []u8,
+    storage_engine: []u8,
     chain_id: u64,
-    storage_engine: []const u8,
     cursor: u64,
     page_limit: usize,
     timeout_ms: u32,
@@ -482,6 +482,8 @@ const AbortFlushJob = struct {
             const alloc = std.heap.page_allocator;
             alloc.free(self.endpoint);
             if (self.headers) |h| alloc.free(h);
+            alloc.free(self.service_version);
+            alloc.free(self.storage_engine);
             alloc.destroy(self);
         }
     }
@@ -504,9 +506,10 @@ const AbortFlushJob = struct {
     }
 };
 
-/// Wall-clock bounded best-effort OTLP flush prior to fail-fast abort: runs on a
-/// detached worker guarded by `ResetEvent.timedWait` so ANY scheme (`http://`,
-/// `https://`, blackholed IP, or hanging DNS) returns strictly within `timeout_ms`.
+/// Wall-clock bounded best-effort OTLP flush prior to fail-fast abort: copies all
+/// input slices onto worker-owned memory and guards execution with `ResetEvent.timedWait`
+/// against an end-to-end timer so ANY scheme (`http://`, `https://`, silent peer, or DNS)
+/// returns strictly within `timeout_ms`. Returns true if completed before timeout.
 pub fn flushOnAbortBounded(
     endpoint: []const u8,
     raw_headers: ?[]const u8,
@@ -516,26 +519,41 @@ pub fn flushOnAbortBounded(
     cursor: u64,
     page_limit: usize,
     timeout_ms: u32,
-) void {
-    if (builtin.os.tag == .wasi or builtin.target.cpu.arch.isWasm()) return;
-    if (endpoint.len == 0) return;
+) bool {
+    if (builtin.os.tag == .wasi or builtin.target.cpu.arch.isWasm()) return true;
+    if (endpoint.len == 0) return true;
+    var timer = std.time.Timer.start() catch return false;
+    const budget_ns = @as(u64, timeout_ms) * std.time.ns_per_ms;
     const alloc = std.heap.page_allocator;
-    const job = alloc.create(AbortFlushJob) catch return;
+    const job = alloc.create(AbortFlushJob) catch return false;
     const ep_copy = alloc.dupe(u8, endpoint) catch {
         alloc.destroy(job);
-        return;
+        return false;
     };
-    const hdr_copy: ?[]u8 = if (raw_headers) |h| alloc.dupe(u8, h) catch {
+    const ver_copy = alloc.dupe(u8, service_version) catch {
         alloc.free(ep_copy);
         alloc.destroy(job);
-        return;
+        return false;
+    };
+    const eng_copy = alloc.dupe(u8, storage_engine) catch {
+        alloc.free(ver_copy);
+        alloc.free(ep_copy);
+        alloc.destroy(job);
+        return false;
+    };
+    const hdr_copy: ?[]u8 = if (raw_headers) |h| alloc.dupe(u8, h) catch {
+        alloc.free(eng_copy);
+        alloc.free(ver_copy);
+        alloc.free(ep_copy);
+        alloc.destroy(job);
+        return false;
     } else null;
     job.* = .{
         .endpoint = ep_copy,
         .headers = hdr_copy,
-        .service_version = service_version,
+        .service_version = ver_copy,
+        .storage_engine = eng_copy,
         .chain_id = chain_id,
-        .storage_engine = storage_engine,
         .cursor = cursor,
         .page_limit = page_limit,
         .timeout_ms = timeout_ms,
@@ -543,13 +561,22 @@ pub fn flushOnAbortBounded(
     const th = std.Thread.spawn(.{}, AbortFlushJob.run, .{job}) catch {
         job.refs.store(1, .release);
         job.release();
-        return;
+        return false;
     };
     th.detach();
-    job.done.timedWait(@as(u64, timeout_ms) * std.time.ns_per_ms) catch {
+    const remaining_ns = budget_ns -| timer.read();
+    var completed = true;
+    if (remaining_ns == 0) {
+        completed = false;
         log.warn(.startup, "otlp_abort_flush_timed_out budget_ms={d}", .{timeout_ms});
-    };
+    } else {
+        job.done.timedWait(remaining_ns) catch {
+            completed = false;
+            log.warn(.startup, "otlp_abort_flush_timed_out budget_ms={d}", .{timeout_ms});
+        };
+    }
     job.release();
+    return completed;
 }
 
 /// Best-effort wall-clock-bounded (1 s / 1 page) OTLP flush prior to fail-fast abort.
@@ -571,12 +598,12 @@ pub fn flushOnAbort(_: std.mem.Allocator) void {
         const cid = pusher.chain_id;
         const eng = pusher.storage_engine;
         pusher.mutex.unlock();
-        flushOnAbortBounded(ep, hdrs, ver, cid, eng, cur, limit, 1_000);
+        _ = flushOnAbortBounded(ep, hdrs, ver, cid, eng, cur, limit, 1_000);
         return;
     }
     const base = std.posix.getenv(OTLP_ENDPOINT_ENV_VAR) orelse return;
     const raw_hdrs = std.posix.getenv(OTLP_HEADERS_ENV_VAR);
-    flushOnAbortBounded(base, raw_hdrs, "0.2.0", 0, "unknown", 0, MAX_EXPORT_SPANS, 1_000);
+    _ = flushOnAbortBounded(base, raw_hdrs, "0.2.0", 0, "unknown", 0, MAX_EXPORT_SPANS, 1_000);
 }
 
 fn collectOtlpSpanIds(allocator: std.mem.Allocator, body: []const u8, out: *std.ArrayList([16]u8)) !void {
@@ -689,9 +716,36 @@ test "exportOtlpJson preserves linkage/uniqueness, OtlpPusher delivers exact spa
     }
     try std.testing.expect(pusher.last_span_id >= baseline.max_span_id);
 
-    // 3. Blackholed HTTPS abort flush MUST return strictly within wall-clock budget (< 2s)!
+    // 3. Stalling HTTPS server (accepts TCP, never answers TLS ClientHello) MUST hit exact timeout path!
+    var stall_srv = try addr.listen(.{ .reuse_address = true });
+    defer stall_srv.deinit();
+    const stall_port = stall_srv.listen_address.getPort();
+    var release_stall = std.Thread.ResetEvent{};
+    const StallCtx = struct {
+        server: *std.net.Server,
+        release: *std.Thread.ResetEvent,
+        fn run(self: *@This()) void {
+            const conn = self.server.accept() catch return;
+            defer conn.stream.close();
+            self.release.wait();
+        }
+    };
+    var stall_ctx = StallCtx{ .server = &stall_srv, .release = &release_stall };
+    const stall_th = try std.Thread.spawn(.{}, StallCtx.run, .{&stall_ctx});
+    defer {
+        release_stall.set();
+        stall_th.join();
+    }
+    var stall_ep_buf: [64]u8 = undefined;
+    const stall_ep = try std.fmt.bufPrint(&stall_ep_buf, "https://127.0.0.1:{d}", .{stall_port});
+    var dyn_ver = [_]u8{ '0', '.', '2', '.', '0' };
+    var dyn_eng = [_]u8{ 'f', 'l', 'a', 't', '_', 'l', 's', 'm' };
     var abort_timer = try std.time.Timer.start();
-    flushOnAbortBounded("https://192.0.2.1:4318", null, "0.2.0", 1, "flat_lsm", 0, MAX_EXPORT_SPANS, 250);
+    const completed = flushOnAbortBounded(stall_ep, null, &dyn_ver, 1, &dyn_eng, 0, MAX_EXPORT_SPANS, 250);
     const abort_ms = abort_timer.read() / std.time.ns_per_ms;
-    try std.testing.expect(abort_ms < 2_000);
+    // Overwrite caller buffers immediately after timeout return to prove worker owns all copies!
+    @memset(&dyn_ver, 'X');
+    @memset(&dyn_eng, 'Y');
+    try std.testing.expect(!completed);
+    try std.testing.expect(abort_ms >= 200 and abort_ms < 1_000);
 }
