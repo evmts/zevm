@@ -22,10 +22,10 @@ Trusted mode is also the mode for running a node on a network. These parts are o
 
 | Capability | Enabled by |
 | --- | --- |
-| Persistent chain and state | `--datadir` |
+| Persistent chain and state (`flat_lsm` zero-RAM or `legacy_disk`) | `--datadir`, `--storage-engine`, `--cache-mb`, `--history-retention` |
 | Engine API listener for a consensus client | `--engine-port`, `--engine-host`, `--authrpc.jwtsecret` |
-| devp2p (discv4, RLPx, `eth/68`) | `--p2p-port`, `--bootnodes`, `--max-peers` |
-| Public network genesis, fork schedule, and bootnodes | `--network mainnet\|sepolia\|hoodi` |
+| devp2p (`discv4`, RLPx, `eth/69`, `eth/68`, `snap/1`) | `--p2p-port`, `--bootnodes`, `--max-peers`, `--snap`, `--sync-mode` |
+| Public network genesis, fork schedule, `era1` import, and bootnodes | `--network mainnet\|sepolia\|hoodi`, `--era1-dir` |
 
 The dev node is the validated use. P2P and the network presets are not validated against public networks.
 

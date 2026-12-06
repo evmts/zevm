@@ -113,17 +113,18 @@ export const home = {
         {
           type: "hero",
           title: "ZEVM",
-          tagline: "Embeddable Zig Ethereum execution and proof-backed light-client node with C ABI, Node-API, WASM, and a Lean 4 formal spec.",
-          text: "Powered by pinned Voltaire cryptography and Guillotine Mini execution with zero JavaScript EVM dependencies, built and verified continuously on Smithers Cloud.",
+          tagline: "Zig Ethereum full client and proof-backed light client with Guillotine EVM, FlatDB+PathTrie+LSM storage, 4-layer formal verification, and 116 fuzz targets.",
+          text: "Powered by pinned Voltaire cryptography, full Guillotine execution, and a Nethermind-inspired zero-RAM storage engine with C ABI, Node-API, and browser WASM, verified continuously on Smithers Cloud.",
           install: "npm install @evmts/zevm",
           actions: [
             { label: "Read Docs", url: "https://zevm.sh/docs" },
+            { label: "Benchmarks", url: "https://zevm.sh/docs/reference/benchmarks/" },
             { label: "Backpressure Audit", url: "https://zevm.sh/docs/audit/" },
             { label: "GitHub Mirror", url: "https://github.com/evmts/zevm" },
           ],
           announcement: {
-            label: "v0.1.0 native Zig: Osaka/Fusaka EIPs, 62 Lean 4 theorems, 50 fuzz targets",
-            url: "https://zevm.sh/docs/audit/",
+            label: "Full client flat_lsm: 100% Cancun+Prague, 214 Lean + 77 SMT + 28 IR proofs, 116 fuzz targets, 163ms cold restart",
+            url: "https://zevm.sh/docs/reference/benchmarks/",
           },
         },
         {
@@ -136,12 +137,12 @@ export const home = {
         {
           type: "stats",
           stats: [
-            { value: "Zig 0.15.2", label: "Native, C ABI, N-API, WASM" },
-            { value: "62 Theorems", label: "Zero-sorry Lean 4 + 140k diff-fuzz" },
-            { value: "99.0% / 98.7%", label: "Cancun & Prague GeneralStateTests" },
-            { value: "50 Targets", label: "Coverage-guided Zig fuzzing" },
-            { value: "100% Tested", label: "Production Zig module test coverage" },
-            { value: "11 Platforms", label: "macOS, Linux, FreeBSD, Windows" },
+            { value: "100% (37,724)", label: "Cancun + Prague GeneralStateTests" },
+            { value: "18,444 / 18,444", label: "External-verify + Hive rpc-compat" },
+            { value: "4-Layer Proofs", label: "214 Lean 4 + 77 SMT + 28 LLVM IR" },
+            { value: "116 Targets", label: "Fuzz targets + 348k havoc iters" },
+            { value: "163 ms Restart", label: "67x faster cold reopen than Nethermind" },
+            { value: "11 Platforms", label: "macOS, Linux, FreeBSD, Windows + WASM" },
           ],
         },
         {
@@ -165,8 +166,8 @@ export const home = {
             },
             {
               label: "Formal verification",
-              title: "62 Lean 4 theorems and 50 fuzz targets",
-              text: "Zero-sorry Lean 4 reference spec differentially fuzzed against Zig alongside 100% module test coverage and Hive rpc-compat transcripts.",
+              title: "4-layer proofs and 116 fuzz targets",
+              text: "214 zero-sorry Lean 4 theorems (110k diff-fuzz), 77 Bitwuzla+Z3 SMT proofs with 46 SHA-256 source pins, 28 ReleaseFast LLVM 20 IR proofs, and 348k havoc iterations.",
             },
             {
               label: "Embeddable",

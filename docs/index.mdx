@@ -1,18 +1,29 @@
 ---
 title: ZEVM
-description: Run a local trusted dev node or a proof-backed, consensus-anchored light client.
+description: High-performance Zig Ethereum full client (Guillotine EVM + Nethermind-inspired FlatDB/PathTrie/LSM), proof-backed light client, 4-layer formal verification, and 116 fuzz targets.
 ---
 
 # ZEVM
 
-ZEVM is a Zig Ethereum client with two runtime modes:
+ZEVM is an Ethereum execution and light client written in Zig (`0.15.2`). One native core runs as a CLI full node, a local dev/fork node, an 11-platform Node-API addon (`@evmts/zevm`), a browser WebAssembly reactor, a C library (`libzevm`), and a Zig library.
 
-- **Trusted mode**: a writable execution node — either a local dev chain, a forked dev node, or a disk-backed full node driven by the Engine API and devp2p (`eth/68`, `eth/69`, `snap/1`).
-- **Light mode**: a read-only, proof-backed, consensus-anchored client for execution reads.
+It has two runtime modes:
+
+- **Trusted mode**: a writable execution node powered by full **Guillotine** on 64-bit native hosts — running as a local dev chain, a forked dev node, or a disk-backed full node (`--storage-engine flat_lsm`) with Nethermind-inspired `FlatDB`, HalfPath on-disk `PathTrie`, 12-column pure-Zig `NativeFlatKv` LSM, Engine API, `Era1` import, and devp2p (`eth/69`, `eth/68`, `snap/1`).
+- **Light mode**: a read-only, proof-backed, consensus-anchored client for execution reads with **0 bytes** of full-node code compiled into `zevm-light.wasm`.
 
 Forking is trusted-mode configuration, not a separate runtime mode.
 
-> ZEVM is under active development. For version-specific behavior, check the [ZEVM release notes](https://github.com/evmts/zevm/releases) and the reference pages in this docs site.
+## Verified Confidence & Performance Highlights
+
+| Pillar | Verified Status | Details |
+| --- | --- | --- |
+| **Ethereum Conformance** | **37,724 / 37,724 (100%)** Cancun + Prague `GeneralStateTests` · **18,444 / 18,444 (100%)** `zig build verify` external fixtures | Plus `DifficultyTests` (18,598), `TransactionTests` (2,966), `BlockchainTests` (1,142), `EOFTests` (343), `RLPTests` (55), `TrieTests` (25), `ABITests` (2) |
+| **4-Layer Formal Verification** | **214 Lean 4 theorems** (0 `sorry`) · **77 SMT-LIB2 theorems** (232 Bitwuzla+Z3 queries, 46 SHA-256 pins) · **28 LLVM 20 IR kernels PROVED** | Run with `zig build verify-formal` — see [Formal Verification And Fuzzing](./concepts/formal-verification-and-fuzzing) |
+| **Fuzzing & Havoc** | **116 native `std.testing.fuzz` targets** + **348,464** multi-threaded havoc iterations (0 crashes/leaks) | Leak-checked under `std.testing.allocator` + Linux LLVM coverage-guided `--fuzz` |
+| **Full-Node Benchmarks vs Nethermind** | **163 ms cold restart** (67× faster than Nethermind's 10.97 s, **0 blocks lost**) · **588 MGas/s** `erc20_500tx` · **215 MGas/s** post-restart `cold_accounts_1000tx` (#1 fastest) | Full tables vs Nethermind v2.3.0, Reth v2.11.0, and Geth v1.17.12 in [Benchmarks](./reference/benchmarks) |
+
+> ZEVM is under active development. Public-network end-to-end sync soak tests and Osaka state fixtures are not yet in CI. Check [ZEVM release notes](https://github.com/evmts/zevm/releases) and [Lighthouse Backpressure Audit](https://zevm.sh/docs/audit/) for live status.
 
 ## Current Public Contract
 
@@ -30,11 +41,14 @@ For release/build metadata routing, see [Release Metadata And Behavior Deltas](#
 | I want to... | Start here |
 | --- | --- |
 | Install from npm or build the CLI from source | [Installation](./quickstart/installation) |
-| Run a disk-backed full node (Engine API + P2P + snap/full sync) | [Run A Full Node](./quickstart/run-full-node) |
-| Understand FlatDB storage, PathTrie, and bounded RAM | [Storage And Sync Architecture](./concepts/storage-and-sync) |
+| Run a disk-backed full node (`flat_lsm`, Engine API, P2P, snap/full sync) | [Run A Full Node](./quickstart/run-full-node) |
+| Understand FlatDB storage, HalfPath PathTrie, and pure-Zig LSM | [Storage And Sync Architecture](./concepts/storage-and-sync) |
+| Inspect 4-layer Lean/SMT/LLVM-IR/Zean proofs and 116 fuzz targets | [Formal Verification And Fuzzing](./concepts/formal-verification-and-fuzzing) |
+| Compare Engine API, cold-restart, RPC, and subsystem benchmarks vs Nethermind | [Benchmarks](./reference/benchmarks) |
 | Start a local trusted dev node | [Run Trusted Mode](./quickstart/run-trusted-mode) |
 | Start trusted mode against an upstream fork | [Forked Dev Node](./quickstart/forked-dev-node) |
 | Run the proof-backed, consensus-anchored light client | [Run Light Mode](./quickstart/run-light-mode) |
+| View live Uphill Lighthouse scores across all 7 categories | [Lighthouse Backpressure Audit](https://zevm.sh/docs/audit/) |
 | Jump to authoritative contract source files | [Canonical Specs](./reference/canonical-specs) |
 | Follow docs-first update order and release/qualification policy | [Specs And Process](./reference/specs-and-process) |
 | Reproduce release metadata and operator provenance | [Release Metadata Runbook](./reference/release-metadata-runbook) |

@@ -1,4 +1,4 @@
-ZEVM speaks `eth/68` over RLPx. Devp2p starts when you pass `--p2p-port`, `--bootnodes`, `--max-peers`, `--snap`, or `--fork-policy`. `snap/1` is off by default; `--snap` advertises and serves it.
+ZEVM speaks `eth/69` (EIP-7642 `Status69`, `BlockRangeUpdate`, bloom-less receipts) with automatic `eth/68` fallback over RLPx. Devp2p starts when you pass `--p2p-port`, `--bootnodes`, `--max-peers`, `--snap`, or `--fork-policy`. `snap/1` is advertised and served with `--snap` (and enabled automatically by `--network` snap sync).
 
 ```bash
 zevm --p2p-port 30303 --bootnodes enode://<node-id>@127.0.0.1:30304
@@ -77,7 +77,7 @@ The snap client downloads the state of a pivot block and proves every reply:
 
 When the serving peer moves to a new head, the client re-pivots and keeps what it has. `GetTrieNodes` healing then walks the new trie, skips every subtree whose hash already matches, and repairs the rest. Progress is saved to disk, so a restarted sync resumes.
 
-The result is hashed flat state whose root equals the pivot header state root. ZEVM's executing state is keyed by address, and `snap/1` carries only hashed keys, so ZEVM does not yet run on a snap-synced state. The client is a library surface; there is no CLI snap sync mode.
+The result is hashed flat state whose root equals the pivot header state root. On `--storage-engine flat_lsm`, `FlatSnapSink` (`src/snapsync/`, `src/p2p/snap_flat_sync.zig`) streams verified hashed account, storage, and bytecode ranges straight into `FlatDB` and `PathTrie` and atomically adopts the pivot (`adoptSnapPivot`) with **zero preimage gap**, allowing immediate EVM execution of `pivot + 1` via `--sync-mode snap`.
 
 ## Engine Ancestor Backfill
 

@@ -12,6 +12,8 @@
       "group": "Overview",
       "pages": [
         "index",
+        "reference/benchmarks",
+        "concepts/formal-verification-and-fuzzing",
         "reference/canonical-specs",
         "reference/specs-and-process",
         "reference/ci-and-release-gates",

@@ -1,6 +1,6 @@
 # ZEVM
 
-> Embeddable Zig Ethereum execution and proof-backed light-client node powered by pinned Voltaire and Guillotine Mini, with C ABI, Node-API, browser WASM, Lean 4 formal spec, and Smithers Cloud coding factory.
+> High-performance Zig Ethereum execution full client (Guillotine EVM + Nethermind-inspired FlatDB/PathTrie/LSM) and proof-backed light client, with C ABI, Node-API, browser WASM, 4-layer formal verification (Lean 4, SMT-LIB2, LLVM 20 IR, Zean), 116 fuzz targets, and Smithers Cloud coding factory.
 
 - Coding Factory: https://smithers.sh/evmts/zevm
 - Public MCP Server: https://smithers.sh/evmts/zevm/mcp
@@ -9,7 +9,7 @@
 
 ## Overview
 
-- [ZEVM](https://zevm.sh/docs/raw/index.md): Run a local trusted dev node or a proof-backed, consensus-anchored light client.
+- [ZEVM](https://zevm.sh/docs/raw/index.md): High-performance Zig Ethereum full client (Guillotine EVM + Nethermind-inspired FlatDB/PathTrie/LSM), proof-backed light client, 4-layer formal verification, and 116 fuzz targets.
 
 ## Quickstart
 
@@ -23,6 +23,7 @@
 ## Concepts
 
 - [Architecture And Upstream Ownership](https://zevm.sh/docs/raw/concepts/architecture-and-upstream-ownership.md): Concise ownership boundary between ZEVM and upstream execution components.
+- [Formal Verification And Fuzzing](https://zevm.sh/docs/raw/concepts/formal-verification-and-fuzzing.md): ZEVM's 4-layer Guillotine-style formal verification stack (Lean 4, Bitwuzla/Z3 SMT-LIB2, ReleaseFast LLVM 20 IR, Zean Zig-AIR), 116 native fuzz targets, and Ethereum conformance gates.
 - [Light Mode](https://zevm.sh/docs/raw/concepts/light-mode.md): ZEVM's proof-backed, consensus-anchored read mode with readiness-gated selectors.
 - [Method Support By Mode](https://zevm.sh/docs/raw/concepts/method-support-by-mode.md): Practical capability matrix for trusted and light mode without duplicating method reference pages.
 - [P2P Sync](https://zevm.sh/docs/raw/concepts/p2p-sync.md): How ZEVM downloads blocks from several peers, serves and syncs state over snap/1, and backfills Engine API ancestors.
@@ -59,6 +60,7 @@
 
 ## Reference & Release Gates
 
+- [Benchmarks](https://zevm.sh/docs/raw/reference/benchmarks.md): Consensus-verified cross-client Engine API, 20k-prestate cold-restart, concurrent JSON-RPC, and native Zig subsystem benchmarks vs Nethermind, Reth, and Geth.
 - [Canonical Specs](https://zevm.sh/docs/raw/reference/canonical-specs.md): Contract-source index for the authoritative ZEVM public spec files.
 - [CI And Release Gates](https://zevm.sh/docs/raw/reference/ci-and-release-gates.md): Maintainer map from local verification commands to GitHub Actions release gates.
 - [Latest-Fork State Tests](https://zevm.sh/docs/raw/reference/latest-fork-state-tests.md): `zig build verify-latest-state` runs every Cancun and Prague `GeneralStateTests` post case against ZEVM and reports pass, fail, and unsupported counts per fork and per category.

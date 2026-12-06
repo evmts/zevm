@@ -25,6 +25,8 @@ export default defineConfig({
           label: "Overview",
           items: [
             { label: "ZEVM", slug: "index" },
+            { label: "Benchmarks", slug: "reference/benchmarks" },
+            { label: "Formal Verification & Fuzzing", slug: "concepts/formal-verification-and-fuzzing" },
             { label: "Canonical Specs", slug: "reference/canonical-specs" },
             { label: "Specs And Process", slug: "reference/specs-and-process" },
             { label: "CI And Release Gates", slug: "reference/ci-and-release-gates" },

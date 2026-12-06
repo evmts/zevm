@@ -13,10 +13,12 @@ ZEVM composes upstream layers and keeps ownership boundaries explicit:
 
 | Layer | Primary owner | Role in ZEVM |
 | --- | --- | --- |
-| Execution foundations | `voltaire` | Ethereum primitives, state/journal/snapshot foundations, fork backend, and shared core data structures |
-| EVM execution engine | `guillotine-mini` | Interpreter, execution host integration, and tracing substrate |
-| Host adapter bridge | ZEVM composition over upstream APIs | Bridges ZEVM JSON-RPC/runtime context into upstream host/execution interfaces and maps results back into ZEVM method contracts |
-| Product/runtime shell | ZEVM | CLI/config, mode selection, lifecycle, HTTP JSON-RPC transport/dispatch, mode gating, checkpoint wiring, and ZEVM canonical control naming (`zevm_*`) |
+| Execution foundations | `voltaire` | Ethereum primitives, `StateBackend` vtable, `JournaledState`/snapshot foundations, fork backend, DAO constants, and cryptographic primitives |
+| Native 64-bit EVM engine | `guillotine` | Default high-performance 64-bit native EVM backend (EIP-161 `consensus_touched`, bytecode fusion, dispatch) |
+| Portable / tracing EVM engine | `guillotine-mini` | 32-bit/WASM default interpreter, opcode-level inspector tracing (`debug_trace*`), and `eth_simulateV1` transfer tracing |
+| Full-node storage & sync | ZEVM (`src/flat/`, `src/pathtrie/`, `src/lsm/`, `src/chainstore/`, `src/snapsync/`, `src/era/`, `src/prewarm/`) | Nethermind-inspired 12-column pure-Zig LSM (`NativeFlatKv`), hashed `FlatDB` + `LayerTree`, HalfPath on-disk `PathTrie`, `DiskChainStore`, `FlatSnapSink`, `Era1`, and advisory `Prewarmer` — enforced OS-free by `arch-purity-check` and 0-byte excluded from `zevm-light.wasm` |
+| Host adapter bridge | ZEVM composition over upstream APIs | Bridges ZEVM JSON-RPC/Engine/runtime context into upstream host/execution interfaces and maps results back into ZEVM method contracts |
+| Product/runtime shell | ZEVM | CLI/config, mode selection, lifecycle, HTTP/WS JSON-RPC & JWT Engine API transport/dispatch, devp2p (`eth/69`, `eth/68`, `snap/1`), mode gating, checkpoint wiring, and canonical `zevm_*` controls |
 
 ## Ownership Boundary
 
