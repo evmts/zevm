@@ -37,7 +37,18 @@ const renderArtifact = CiJob.make("render-review-artifact", {
     },
     {
       name: "verify-generated-outputs",
-      run: "test -s .smithers/reports/changeset-review/index.html && test -s .smithers/reports/changeset-review/review-comment.md && node -e 'JSON.parse(require(\"fs\").readFileSync(\".smithers/reports/changeset-review/review-feed.json\",\"utf8\"))'",
+      run: [
+        "node -e '",
+        "const fs=require(\"fs\");",
+        "const html=fs.statSync(\".smithers/reports/changeset-review/index.html\").size;",
+        "if(html<20000||html>1258291)throw new Error(\"Unexpected HTML size: \"+html);",
+        "const md=fs.readFileSync(\".smithers/reports/changeset-review/review-comment.md\",\"utf8\");",
+        "if(!md.includes(\"7-Axis Risk Scorecard\"))throw new Error(\"Missing risk scorecard in PR markdown\");",
+        "const feed=JSON.parse(fs.readFileSync(\".smithers/reports/changeset-review/review-feed.json\",\"utf8\"));",
+        "if(feed.schemaVersion!==\"smithers-changeset-review-feed.v1\")throw new Error(\"Bad feed schema: \"+feed.schemaVersion);",
+        "console.log(\"Verified review outputs: HTML=\"+Math.round(html/1024)+\"KiB risk=\"+feed.risk.composite+\"/100\");",
+        "'",
+      ].join(""),
     },
   ],
 })

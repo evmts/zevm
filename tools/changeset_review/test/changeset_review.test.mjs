@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -7,6 +8,7 @@ import { runCli } from "../cli.mjs";
 import { analyzeSourceMetrics, buildRepoImportGraph, computeBlastRadius, computeFunctionDiff, scanDiffHazards } from "../lib/code_analysis.mjs";
 import { collectChangesetTelemetry } from "../lib/collect.mjs";
 import { generateConfigForRepo, loadReviewConfig, validateConfig } from "../lib/config.mjs";
+import { buildClientScript } from "../lib/render_client_js.mjs";
 import { renderChangesetReviewHtml } from "../lib/render_html.mjs";
 import { buildFactoryFeedPayload, renderMarkdownSummary } from "../lib/render_outputs.mjs";
 import { createReviewHttpServer } from "../lib/server.mjs";
@@ -412,5 +414,99 @@ test("createReviewHttpServer serves interactive HTML, JSON APIs, Markdown, and h
     assert.equal(r404.status, 404);
   } finally {
     await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+test("embedded client script parses as valid JavaScript with zero syntax errors", () => {
+  const script = buildClientScript();
+  assert.ok(script.length > 10_000);
+  // new Function parses the full script without executing it — catches any template interpolation typos.
+  const fn = new Function(script);
+  assert.equal(typeof fn, "function");
+  assert.ok(script.includes("mdInlineWithGlossary"));
+  assert.ok(script.includes("renderReadingPath"));
+  assert.ok(script.includes("blast-detail-bar"));
+});
+
+test("v4 multi-language standalone jj repository portability (TS + Rust + Zig) works end-to-end", (t) => {
+  try {
+    execFileSync("jj", ["--version"], { stdio: "ignore" });
+  } catch {
+    t.skip("jj binary unavailable in this CI environment");
+    return;
+  }
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "changeset-review-portable-"));
+  try {
+    execFileSync("jj", ["--no-pager", "git", "init", "."], { cwd: tmp, stdio: "ignore" });
+    fs.mkdirSync(path.join(tmp, "src/core"), { recursive: true });
+    fs.mkdirSync(path.join(tmp, "crates/engine/src"), { recursive: true });
+    fs.writeFileSync(
+      path.join(tmp, "package.json"),
+      JSON.stringify({ name: "@acme/polyglot-engine", version: "1.0.0" }, null, 2),
+    );
+    fs.writeFileSync(
+      path.join(tmp, "src/core/math.ts"),
+      "export function add(a: number, b: number): number {\n  return a + b;\n}\n",
+    );
+    fs.writeFileSync(
+      path.join(tmp, "src/core/index.ts"),
+      'import { add } from "./math";\nexport function run(x: number): number {\n  return add(x, 1);\n}\n',
+    );
+    fs.writeFileSync(
+      path.join(tmp, "crates/engine/src/lib.rs"),
+      "pub fn compute(v: u64) -> u64 {\n    v + 1\n}\n",
+    );
+    execFileSync("jj", ["--no-pager", "commit", "-m", "chore: initial polyglot repo"], { cwd: tmp, stdio: "ignore" });
+
+    // Commit 2: modify TS + Rust + add Zig helper
+    fs.writeFileSync(
+      path.join(tmp, "src/core/math.ts"),
+      "export function add(a: number, b: number): number {\n  if (!Number.isFinite(a) || !Number.isFinite(b)) return 0;\n  return a + b;\n}\nexport function mul(a: number, b: number): number {\n  return a * b;\n}\n",
+    );
+    fs.writeFileSync(
+      path.join(tmp, "crates/engine/src/lib.rs"),
+      "pub fn compute(v: u64) -> u64 {\n    if v == 0 { return 0; }\n    v.saturating_mul(2)\n}\n",
+    );
+    fs.writeFileSync(
+      path.join(tmp, "src/core/hash.zig"),
+      "pub fn mix(x: u64) u64 {\n    return x ^ 0x9e3779b97f4a7c15;\n}\n",
+    );
+    execFileSync("jj", ["--no-pager", "commit", "-m", "feat: harden math, rust compute, and add zig hash"], { cwd: tmp, stdio: "ignore" });
+
+    assert.equal(runCli(["init", "--preset", "auto", "--write"], tmp), 0);
+    assert.equal(runCli(["check-config"], tmp), 0);
+    const outDir = path.join(tmp, ".smithers/reports/changeset-review");
+    assert.equal(
+      runCli(
+        [
+          "run",
+          "--rev",
+          "@-",
+          "--out-dir",
+          outDir,
+          "--related-link",
+          "Docs Hub|https://example.com/docs",
+        ],
+        tmp,
+      ),
+      0,
+    );
+    const html = fs.readFileSync(path.join(outDir, "index.html"), "utf8");
+    const md = fs.readFileSync(path.join(outDir, "review-comment.md"), "utf8");
+    const feed = JSON.parse(fs.readFileSync(path.join(outDir, "review-feed.json"), "utf8"));
+    const bundle = JSON.parse(fs.readFileSync(path.join(outDir, "review-bundle.json"), "utf8"));
+
+    assert.equal(feed.schemaVersion, "smithers-changeset-review-feed.v1");
+    assert.equal(feed.counts.filesChanged, 3);
+    assert.ok(feed.counts.functionsAdded >= 1, "should count newly added functions");
+    assert.ok(html.includes('id="reading-path-host"'));
+    assert.ok(html.includes('id="blast-detail-bar"'));
+    assert.ok(html.includes("Docs Hub"));
+    assert.ok(md.includes("### Key Production Function Deltas"));
+    assert.ok(bundle.telemetry.vcs.commits[0].additions > 0, "per-commit additions should be populated");
+    assert.equal(bundle.telemetry.benchmarks.totalSuites, 0, "disabled benchmarks should still populate totalSuites=0");
+    assert.ok(bundle.telemetry.blastRadius.summary.directCallersCount >= 1, "TS relative import caller should be traced");
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
   }
 });

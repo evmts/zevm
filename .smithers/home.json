@@ -49,6 +49,10 @@
               "url": "https://zevm.sh/docs/review/"
             },
             {
+              "label": "Guillotine Review Showcase",
+              "url": "https://zevm.sh/docs/review/guillotine/"
+            },
+            {
               "label": "Docs Index (llms.txt)",
               "url": "https://zevm.sh/docs/llms.txt"
             },

@@ -30,6 +30,7 @@ import { buildLlmPrompt, synthesizeNarrative } from "./lib/synthesize.mjs";
 function parseArgs(argv) {
   const positionals = [];
   const flags = {};
+  const multiFlags = {};
   for (let i = 0; i < argv.length; i += 1) {
     const token = argv[i];
     if (token.startsWith("--")) {
@@ -37,6 +38,8 @@ function parseArgs(argv) {
       const next = argv[i + 1];
       if (next && !next.startsWith("--")) {
         flags[key] = next;
+        if (!multiFlags[key]) multiFlags[key] = [];
+        multiFlags[key].push(next);
         i += 1;
       } else {
         flags[key] = true;
@@ -45,7 +48,22 @@ function parseArgs(argv) {
       positionals.push(token);
     }
   }
-  return { command: positionals[0] || "help", positionals, flags };
+  return { command: positionals[0] || "help", positionals, flags, multiFlags };
+}
+
+function parseRelatedLinks(rawList) {
+  if (!Array.isArray(rawList)) return [];
+  const out = [];
+  for (const item of rawList) {
+    const s = String(item || "").trim();
+    const idx = s.indexOf("|");
+    if (idx > 0) {
+      const label = s.slice(0, idx).trim();
+      const url = s.slice(idx + 1).trim();
+      if (label && url) out.push({ label, url });
+    }
+  }
+  return out;
 }
 
 function writeFileEnsuringDir(filePath, content) {
@@ -79,6 +97,7 @@ Commands:
     --out-bundle <path>       Full telemetry + narrative bundle JSON path
     --publish-docs <path>     Also publish interactive HTML (e.g. docs/public/review/index.html)
     --artifact-url <url>      Public URL linked from PR Markdown and Factory feed
+    --related-link <lbl|url>  Optional cross-showcase link pill (repeatable, e.g. "Guillotine|https://...")
 
   init            Generate starter .smithers/review.config.json + AI enrichment brief
     --preset <auto|zevm|guillotine|generic>
@@ -102,7 +121,7 @@ Commands:
 }
 
 export function runCli(argv = process.argv.slice(2), cwd = process.cwd()) {
-  const { command, flags } = parseArgs(argv);
+  const { command, flags, multiFlags } = parseArgs(argv);
   const repoRoot = flags.repo ? path.resolve(cwd, String(flags.repo)) : cwd;
 
   if (command === "help" || flags.help) {
@@ -272,13 +291,14 @@ export function runCli(argv = process.argv.slice(2), cwd = process.cwd()) {
     }
 
     const artifactUrl = typeof flags["artifact-url"] === "string" ? flags["artifact-url"] : null;
+    const relatedLinks = parseRelatedLinks(multiFlags["related-link"]);
     const outHtml = path.resolve(repoRoot, typeof flags["out-html"] === "string" ? flags["out-html"] : path.join(outDir, "index.html"));
     const outMd = path.resolve(repoRoot, typeof flags["out-md"] === "string" ? flags["out-md"] : path.join(outDir, "review-comment.md"));
     const outFeed = path.resolve(repoRoot, typeof flags["out-feed"] === "string" ? flags["out-feed"] : path.join(outDir, "review-feed.json"));
     const outBundle = path.resolve(repoRoot, typeof flags["out-bundle"] === "string" ? flags["out-bundle"] : path.join(outDir, "review-bundle.json"));
 
     const markdown = renderMarkdownSummary(telemetry, narrative, config, { artifactUrl });
-    const html = renderChangesetReviewHtml(telemetry, narrative, config, markdown);
+    const html = renderChangesetReviewHtml(telemetry, narrative, config, markdown, { relatedLinks });
     const feed = buildFactoryFeedPayload(telemetry, narrative, config, { artifactUrl });
 
     writeFileEnsuringDir(outHtml, html);
@@ -308,6 +328,11 @@ export function runCli(argv = process.argv.slice(2), cwd = process.cwd()) {
       const port = Number(flags.port || 4173);
       const host = typeof flags.host === "string" ? flags.host : "127.0.0.1";
       const server = createReviewHttpServer({ html, telemetry, narrative, markdown, feed });
+      const shutdown = () => {
+        server.close(() => process.exit(0));
+      };
+      process.once("SIGINT", shutdown);
+      process.once("SIGTERM", shutdown);
       server.listen(port, host, () => {
         const addr = server.address();
         const actualPort = typeof addr === "object" && addr ? addr.port : port;
@@ -327,7 +352,8 @@ export function runCli(argv = process.argv.slice(2), cwd = process.cwd()) {
 if (import.meta.url === `file://${process.argv[1]}`) {
   try {
     const code = runCli();
-    process.exit(code);
+    if (code !== 0) process.exit(code);
+    process.exitCode = 0;
   } catch (err) {
     console.error(`changeset-review error: ${err?.stack || err}`);
     process.exit(1);

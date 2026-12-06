@@ -187,6 +187,8 @@ export function listCommitsInRange(repoRoot, vcs, baseExpr, headExpr) {
       'author.name()',
       'committer.timestamp().format("%Y-%m-%dT%H:%M:%SZ")',
       'description.first_line()',
+      'diff.stat().total_added()',
+      'diff.stat().total_removed()',
       'diff.files().map(|f| f.path()).join("\\n")',
     ].join(' ++ "\\x1f" ++ ') + ' ++ "\\x1e"';
     const res = runCmd(
@@ -201,7 +203,7 @@ export function listCommitsInRange(repoRoot, vcs, baseExpr, headExpr) {
       .map((s) => s.trim())
       .filter(Boolean)
       .map((row) => {
-        const [commitId, changeId, bookmarks, author, timestamp, summary, filesRaw] = row.split("\x1f");
+        const [commitId, changeId, bookmarks, author, timestamp, summary, addedRaw, removedRaw, filesRaw] = row.split("\x1f");
         const files = (filesRaw || "")
           .split("\n")
           .map((p) => normalizeRelPath(p.trim()))
@@ -214,6 +216,8 @@ export function listCommitsInRange(repoRoot, vcs, baseExpr, headExpr) {
           author: author || "unknown",
           timestamp: timestamp || "",
           summary: summary || "(no description set)",
+          additions: Number(addedRaw || 0) || 0,
+          deletions: Number(removedRaw || 0) || 0,
           files: files.slice(0, 200),
           filesCount: files.length,
         };
@@ -222,7 +226,7 @@ export function listCommitsInRange(repoRoot, vcs, baseExpr, headExpr) {
 
   const res = runCmd(
     "git",
-    ["log", "--reverse", "--name-only", "--format=COMMIT:%H%x1f%h%x1f%an%x1f%aI%x1f%s", `${baseExpr}..${headExpr}`],
+    ["log", "--reverse", "--numstat", "--format=COMMIT:%H%x1f%h%x1f%an%x1f%aI%x1f%s", `${baseExpr}..${headExpr}`],
     repoRoot,
     { allowFail: true },
   );
@@ -246,11 +250,22 @@ export function listCommitsInRange(repoRoot, vcs, baseExpr, headExpr) {
         author: author || "unknown",
         timestamp: timestamp || "",
         summary: summary || "(no description set)",
+        additions: 0,
+        deletions: 0,
         files: [],
         filesCount: 0,
       };
     } else if (cur && line) {
-      cur.files.push(normalizeRelPath(line));
+      const parts = rawLine.split("\t");
+      if (parts.length >= 3) {
+        const a = Number(parts[0]);
+        const d = Number(parts[1]);
+        if (Number.isFinite(a)) cur.additions += a;
+        if (Number.isFinite(d)) cur.deletions += d;
+        cur.files.push(normalizeRelPath(parts.slice(2).join("\t").trim()));
+      } else {
+        cur.files.push(normalizeRelPath(line));
+      }
     }
   }
   if (cur) {

@@ -42,6 +42,88 @@ export function buildClientScript() {
       .replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
   }
 
+  const GLOSSARY_STOP = new Set([
+    "and", "the", "for", "with", "from", "into", "that", "this", "mode", "rule", "pins", "pin",
+    "model", "layer", "layers", "map", "cloud", "trust", "tiers", "tier", "light", "client",
+    "fork", "empty", "account", "clearing", "formal", "verification", "proofs", "proof",
+    "protocol", "parallel", "execution", "reference", "tracer", "arena", "allocator", "dispatch",
+    "register", "passing", "single", "pass", "zero", "crash", "fusions", "parity", "gate", "gas",
+    "receipt", "three", "regime", "ultra", "realistic", "benchmark", "benchmarks", "direct",
+    "asymmetry", "disclosure", "native", "stack", "backpressure", "lighthouse", "factory",
+    "release", "qualification", "round", "abi", "eips", "evm", "api", "mini", "engine", "system",
+  ]);
+
+  const GLOSSARY_MATCHERS = (() => {
+    const byAlias = new Map();
+    const addAlias = (alias, g) => {
+      const clean = String(alias || "").trim();
+      if (clean.length < 3 || clean.length > 42) return;
+      if (/^\d+$/.test(clean)) return;
+      const lower = clean.toLowerCase();
+      if (GLOSSARY_STOP.has(lower)) return;
+      if (!byAlias.has(lower)) {
+        const escaped = clean.replace(/[.*+?^\x24{}()|[\]\\]/g, "\\$&");
+        byAlias.set(lower, {
+          key: g.term,
+          alias: clean,
+          tip: g.term + " — " + g.short + (g.detail ? " " + g.detail : ""),
+          re: new RegExp("(?<![A-Za-z0-9_])(" + escaped + ")(?![A-Za-z0-9_])", "i"),
+        });
+      }
+    };
+    for (const g of N.contextualGlossary || []) {
+      if (!g || !g.term || !g.short) continue;
+      const stripped = g.term.replace(/\([^)]*\)/g, " ").replace(/\s+/g, " ").trim();
+      addAlias(g.term, g);
+      addAlias(stripped, g);
+      for (const part of stripped.split(/\s*(?:&|\/|\+|,|—|–)\s*/)) {
+        const p = part.replace(/^\d+\s+/, "").trim();
+        addAlias(p, g);
+        const words = p.split(/\s+/);
+        if (words.length >= 2) {
+          addAlias(words.slice(0, 2).join(" "), g);
+          for (const w of words) {
+            // Distinctive technical identifiers: CamelCase, hyphenated, ALLCAPS>=3, or digit-tagged
+            const isDistinct = /[A-Z][a-z]+[A-Z]/.test(w) || /^[A-Z0-9]{3,}$/.test(w) || /-/.test(w) || /\d/.test(w) || w.length >= 8;
+            if (isDistinct) addAlias(w, g);
+          }
+        }
+      }
+    }
+    return [...byAlias.values()].sort((a, b) => b.alias.length - a.alias.length).slice(0, 48);
+  })();
+
+  function mdInlineWithGlossary(s) {
+    const html = mdInline(s);
+    if (!GLOSSARY_MATCHERS.length) return html;
+    const seen = new Set();
+    const parts = html.split(/(<code[^>]*>.*?<\/code>|<[^>]+>)/g);
+    for (let i = 0; i < parts.length; i += 1) {
+      const seg = parts[i];
+      if (!seg || seg.startsWith("<")) continue;
+      let cur = seg;
+      for (const gm of GLOSSARY_MATCHERS) {
+        if (seen.has(gm.key)) continue;
+        if (gm.re.test(cur)) {
+          seen.add(gm.key);
+          // Only replace in text segments outside any already-injected span tags
+          const sub = cur.split(/(<span[^>]*>.*?<\/span>)/g);
+          let replaced = false;
+          for (let j = 0; j < sub.length; j += 1) {
+            if (!sub[j] || sub[j].startsWith("<span") || replaced) continue;
+            if (gm.re.test(sub[j])) {
+              sub[j] = sub[j].replace(gm.re, '<span class="glossary-inline" data-tip="' + esc(gm.tip) + '">$1</span>');
+              replaced = true;
+            }
+          }
+          cur = sub.join("");
+        }
+      }
+      parts[i] = cur;
+    }
+    return parts.join("");
+  }
+
   function fmtNum(n) {
     if (n == null || !Number.isFinite(Number(n))) return "—";
     return Number(n).toLocaleString("en-US");
@@ -251,11 +333,13 @@ export function buildClientScript() {
       mdInline(N.executive.tldr) +
       '<span class="hero-disclosure">' + esc(N.executive.disclosure) + "</span>";
 
+    const relLinks = Array.isArray(DATA.relatedLinks) ? DATA.relatedLinks : [];
     $("#hero-cta-row").innerHTML =
       '<a href="#tour" class="hero-btn hero-btn-primary">Start Guided Tour (' + (N.tourSteps || []).length + ' Steps &middot; ~' + T.risk.reviewMinutes + ' min) &darr;</a>' +
       '<a href="#onboarding" class="hero-btn hero-btn-ghost">First-Time Architecture Map</a>' +
       '<a href="#findings" class="hero-btn hero-btn-ghost">Jump to Findings (' + (N.findings || []).length + ")</a>" +
-      (C.repo.benchmarksUrl ? '<a href="' + esc(C.repo.benchmarksUrl) + '" target="_blank" rel="noopener" class="hero-btn hero-btn-ghost">benchmarks.smithers.sh &#8599;</a>' : "");
+      (C.repo.benchmarksUrl ? '<a href="' + esc(C.repo.benchmarksUrl) + '" target="_blank" rel="noopener" class="hero-btn hero-btn-ghost">benchmarks.smithers.sh &#8599;</a>' : "") +
+      relLinks.map((rl) => '<a href="' + esc(rl.url) + '" class="hero-btn hero-btn-ghost">' + esc(rl.label) + " &rarr;</a>").join("");
 
     // 6 Headline KPI Cards
     const riskColor = T.risk.composite >= 75 ? "#f43f5e" : T.risk.composite >= 50 ? "#f97316" : T.risk.composite >= 25 ? "#facc15" : "#10b981";
@@ -382,18 +466,29 @@ export function buildClientScript() {
         commits
           .slice(0, 10)
           .map((c) => {
-            const tip = c.shortSha + (c.changeId ? " (" + c.changeId + ")" : "") + " · " + c.author + " · " + c.timestamp + (c.filesCount ? " · " + c.filesCount + " file(s)" : "") + " — " + c.summary;
+            const cAdd = Number(c.additions || 0);
+            const cDel = Number(c.deletions || 0);
+            const cTot = cAdd + cDel;
+            const addPct = cTot > 0 ? Math.round((cAdd / cTot) * 100) : 50;
+            const spark =
+              cTot > 0
+                ? '<span class="commit-spark" aria-hidden="true"><span style="width:' + addPct + '%;background:var(--emerald)"></span><span style="width:' + (100 - addPct) + '%;background:var(--danger)"></span></span>'
+                : "";
+            const statTxt = cTot > 0 ? " · +" + fmtNum(cAdd) + "/-" + fmtNum(cDel) : "";
+            const tip = c.shortSha + (c.changeId ? " (" + c.changeId + ")" : "") + " · " + c.author + " · " + c.timestamp + (c.filesCount ? " · " + c.filesCount + " file(s)" : "") + statTxt + " — " + c.summary;
             if (multi) {
               return (
                 '<button type="button" class="commit-chip-btn ' + (state.activeCommitSha === c.shortSha ? "active" : "") + '" data-commit-filter="' + esc(c.shortSha) + '" data-tip="' + esc(tip) + '">' +
-                esc(c.shortSha) + " &middot; " + esc((c.summary || "").slice(0, 38)) + ((c.summary || "").length > 38 ? "…" : "") +
+                esc(c.shortSha) + " &middot; " + esc((c.summary || "").slice(0, 34)) + ((c.summary || "").length > 34 ? "…" : "") +
                 (c.filesCount ? ' <span style="color:var(--text-dim)">(' + c.filesCount + "f)</span>" : "") +
+                spark +
                 "</button>"
               );
             }
             return (
               '<span class="pill pill-muted" data-tip="' + esc(tip) + '">' +
-              esc(c.shortSha) + " &middot; " + esc((c.summary || "").slice(0, 56)) + ((c.summary || "").length > 56 ? "…" : "") +
+              esc(c.shortSha) + " &middot; " + esc((c.summary || "").slice(0, 52)) + ((c.summary || "").length > 52 ? "…" : "") +
+              spark +
               "</span>"
             );
           })
@@ -423,24 +518,26 @@ export function buildClientScript() {
     const paras = String(N.executive.firstTimeReaderStory || "").split(/\n\n+/).filter(Boolean);
     const ftHtml =
       '<div class="first-time-callout">' +
-      "<h4>First-Time Reader Briefing &mdash; Plain English</h4>" +
-      paras.map((p) => "<p>" + mdInline(p) + "</p>").join("") +
+      "<h4>First-Time Reader Briefing &mdash; Plain English <span style=\"font-weight:400;opacity:0.7;text-transform:none;letter-spacing:0;\">(hover dotted domain terms for instant definitions)</span></h4>" +
+      paras.map((p) => "<p>" + mdInlineWithGlossary(p) + "</p>").join("") +
       "</div>";
     const maintHtml =
       '<div class="panel maintainer-highlight" style="padding:15px 18px;border-left:3px solid ' + (state.audience === "maintainer" ? "var(--accent)" : "var(--sky)") + ';">' +
       '<div style="font-family:var(--font-mono);font-size:11px;text-transform:uppercase;letter-spacing:0.06em;color:' + (state.audience === "maintainer" ? "#fdba74" : "var(--sky)") + ';margin-bottom:5px;">Maintainer Rapid Brief</div>' +
-      '<div style="font-size:13.5px;color:#dbe4f0;">' + mdInline(N.executive.maintainerBrief) + "</div>" +
+      '<div style="font-size:13.5px;color:#dbe4f0;">' + mdInlineWithGlossary(N.executive.maintainerBrief) + "</div>" +
       "</div>";
 
     if (state.audience === "maintainer") {
       $("#story-container").innerHTML =
         maintHtml +
         '<details class="mode-fold"><summary><span>First-Time Reader Briefing &mdash; Plain English Primer</span><span class="pill pill-muted">Click to expand</span></summary><div class="mode-fold-body" style="padding-top:14px;">' +
-        paras.map((p) => '<p style="margin:0 0 10px;color:#cbd5e1;font-size:14px;line-height:1.65;">' + mdInline(p) + "</p>").join("") +
+        paras.map((p) => '<p style="margin:0 0 10px;color:#cbd5e1;font-size:14px;line-height:1.65;">' + mdInlineWithGlossary(p) + "</p>").join("") +
         "</div></details>";
     } else {
       $("#story-container").innerHTML = ftHtml + maintHtml;
     }
+
+    renderReadingPath();
 
     const cards = N.executive.beforeAfterCards || {};
     const three = [
@@ -453,7 +550,7 @@ export function buildClientScript() {
         (c) =>
           '<div class="story-card">' +
           '<div class="story-card-kicker" style="color:' + c.accent + '">' + esc(c.data?.title || c.key) + "</div>" +
-          "<ul>" + (c.data?.bullets || []).map((b) => "<li>" + mdInline(b) + "</li>").join("") + "</ul>" +
+          "<ul>" + (c.data?.bullets || []).map((b) => "<li>" + mdInlineWithGlossary(b) + "</li>").join("") + "</ul>" +
           "</div>",
       )
       .join("");
@@ -461,6 +558,49 @@ export function buildClientScript() {
     renderPipelineFlowSvg();
     renderArchitectureMap();
     renderGlossary();
+  }
+
+  function renderReadingPath() {
+    const host = $("#reading-path-host");
+    const steps = N.tourSteps || [];
+    if (!host || steps.length === 0) return;
+    const totalMin = steps.reduce((s, x) => s + (x.estimatedMinutes || 3), 0);
+    const doneCount = steps.filter((s) => state.reviewedSteps.has(s.id)).length;
+    const gridCls = steps.length <= 3 || steps.length === 5 || steps.length === 6 ? "reading-path-strip cols-3" : "reading-path-strip";
+    const cardsHtml =
+      '<div class="' + gridCls + '">' +
+      steps
+        .slice(0, 8)
+        .map((st, idx) => {
+          const done = state.reviewedSteps.has(st.id);
+          return (
+            '<button type="button" class="reading-hop ' + (done ? "done" : "") + '" data-hop-idx="' + idx + '">' +
+            '<div class="reading-hop-top"><span>' + (done ? "✓ DONE" : "HOP 0" + (idx + 1)) + "</span><span>~" + (st.estimatedMinutes || 3) + "m &middot; " + (st.files || []).length + "f</span></div>" +
+            '<div class="reading-hop-title">' + esc(st.title) + "</div>" +
+            '<div class="reading-hop-sub">' + esc(trunc(st.firstTimeExplanation || st.technicalWalkthrough || "", 92)) + "</div>" +
+            "</button>"
+          );
+        })
+        .join("") +
+      "</div>";
+
+    if (state.audience === "maintainer") {
+      host.innerHTML =
+        '<details class="mode-fold"><summary><span>Recommended Reading Path (' + steps.length + " hops &middot; ~" + totalMin + " min &middot; " + doneCount + "/" + steps.length + ' done)</span><span class="pill pill-muted">Expand path</span></summary><div class="mode-fold-body" style="padding-top:12px;">' +
+        cardsHtml + "</div></details>";
+    } else {
+      host.innerHTML =
+        '<div class="panel" style="padding:16px 18px;"><div class="panel-head" style="margin-bottom:10px;"><div><h3>Recommended Reading Path for First-Time Reviewers</h3><p class="panel-sub">Click any hop to jump directly into that step of the comprehension-ordered Guided Walkthrough Tour</p></div><div class="panel-badge-group"><span class="pill pill-orange">~' + totalMin + ' min total</span><span class="pill ' + (doneCount === steps.length ? "pill-emerald" : "pill-muted") + '">' + doneCount + "/" + steps.length + " complete</span></div></div>" +
+        cardsHtml + "</div>";
+    }
+
+    $$("[data-hop-idx]", host).forEach((btn) => {
+      btn.addEventListener("click", () => {
+        state.tourIdx = Number(btn.getAttribute("data-hop-idx")) || 0;
+        renderTourSection();
+        $("#tour")?.scrollIntoView({ behavior: "smooth" });
+      });
+    });
   }
 
   function renderPipelineFlowSvg() {
@@ -678,7 +818,7 @@ export function buildClientScript() {
         '<strong style="color:#fff;font-size:14px;">' + esc(selLayer.title) + "</strong>" +
         '<span class="pill ' + (filesInLayer.length ? "pill-orange" : "pill-muted") + '">' + filesInLayer.length + " changed file(s) in this layer</span>" +
         "</div>" +
-        '<div style="font-size:13px;color:#cbd5e1;">' + mdInline(selLayer.firstTimeExplainer || selLayer.summary) + "</div>" +
+        '<div style="font-size:13px;color:#cbd5e1;">' + mdInlineWithGlossary(selLayer.firstTimeExplainer || selLayer.summary) + "</div>" +
         (filesInLayer.length
           ? '<div style="display:flex;flex-wrap:wrap;gap:6px;margin-top:4px;">' +
             filesInLayer
@@ -771,11 +911,33 @@ export function buildClientScript() {
 
     const activeId = state.activeBlastNode;
     const connected = new Set();
+    const activeEdgeIdx = new Set();
     if (activeId) {
       connected.add(activeId);
-      for (const e of g.edges) {
-        if (e.from === activeId) connected.add(e.to);
-        if (e.to === activeId) connected.add(e.from);
+      // Trace transitive downstream (forward) AND upstream (backward) chains across all 4 columns
+      const fwd = new Set([activeId]);
+      const bwd = new Set([activeId]);
+      let changed = true;
+      while (changed) {
+        changed = false;
+        g.edges.forEach((e, idx) => {
+          if (fwd.has(e.from) && !fwd.has(e.to)) {
+            fwd.add(e.to);
+            connected.add(e.to);
+            activeEdgeIdx.add(idx);
+            changed = true;
+          } else if (fwd.has(e.from) && fwd.has(e.to)) {
+            activeEdgeIdx.add(idx);
+          }
+          if (bwd.has(e.to) && !bwd.has(e.from)) {
+            bwd.add(e.from);
+            connected.add(e.from);
+            activeEdgeIdx.add(idx);
+            changed = true;
+          } else if (bwd.has(e.to) && bwd.has(e.from)) {
+            activeEdgeIdx.add(idx);
+          }
+        });
       }
     }
 
@@ -788,7 +950,7 @@ export function buildClientScript() {
       .join("");
 
     const edgesSvg = g.edges
-      .map((e) => {
+      .map((e, idx) => {
         const a = pos.get(e.from);
         const b = pos.get(e.to);
         if (!a || !b) return "";
@@ -797,13 +959,13 @@ export function buildClientScript() {
         const x2 = b.x;
         const y2 = b.y + b.h / 2;
         const mx = (x1 + x2) / 2;
-        const hi = activeId && (e.from === activeId || e.to === activeId);
+        const hi = activeId && activeEdgeIdx.has(idx);
         const dim = activeId && !hi;
         const stroke = e.kind === "impacts" ? "#f97316" : e.kind === "exposes" ? "#a855f7" : "#64748b";
         return (
           '<path d="M' + x1 + "," + y1 + " C" + mx + "," + y1 + " " + mx + "," + y2 + " " + x2 + "," + y2 +
           '" fill="none" stroke="' + stroke + '" stroke-width="' + (hi ? "2.2" : "1.1") +
-          '" stroke-opacity="' + (dim ? "0.08" : hi ? "0.95" : "0.35") + '"/>'
+          '" stroke-opacity="' + (dim ? "0.07" : hi ? "0.95" : "0.35") + '"/>'
         );
       })
       .join("");
@@ -819,8 +981,8 @@ export function buildClientScript() {
         const maxChars = Math.floor((p.w - 16) / 6.8);
         const tip = n.id.replace(/^surface:/, "Surface: ") + " · " + n.subsystemTitle + (n.callers != null ? " · " + n.callers + " direct callers" : "");
         return (
-          '<g class="blast-node" data-node="' + esc(n.id) + '" data-tip="' + esc(tip) + '" opacity="' + (dim ? "0.28" : "1") + '" style="cursor:pointer;">' +
-          '<rect x="' + p.x + '" y="' + p.y + '" width="' + p.w + '" height="' + p.h + '" rx="6" fill="' + fill + '" stroke="' + stroke + '" stroke-opacity="0.65" stroke-width="' + (activeId === n.id ? "2" : "1") + '"/>' +
+          '<g class="blast-node" data-node="' + esc(n.id) + '" data-tip="' + esc(tip) + '" opacity="' + (dim ? "0.24" : "1") + '" style="cursor:pointer;">' +
+          '<rect x="' + p.x + '" y="' + p.y + '" width="' + p.w + '" height="' + p.h + '" rx="6" fill="' + fill + '" stroke="' + stroke + '" stroke-opacity="0.7" stroke-width="' + (activeId === n.id ? "2.1" : "1") + '"/>' +
           '<text x="' + (p.x + 8) + '" y="' + (p.y + 16) + '" fill="#f1f5f9" font-size="10.5" font-family="JetBrains Mono, monospace">' + esc(trunc(displayName, maxChars)) + "</text>" +
           "</g>"
         );
@@ -831,7 +993,7 @@ export function buildClientScript() {
       '<svg viewBox="0 0 ' + W + " " + H + '" width="100%" role="img" aria-label="Dependency and blast radius ripple graph">' +
       headersSvg + edgesSvg + nodesSvg + "</svg>" +
       '<div class="svg-legend">' +
-      '<span class="svg-legend-item">Click any node to isolate its exact dependency chain (click again to reset).</span>' +
+      '<span class="svg-legend-item">Click any node to trace its full multi-hop upstream &rarr; downstream &rarr; public surface chain (click again to reset).</span>' +
       "</div>";
 
     $$(".blast-node", wrap).forEach((el) => {
@@ -841,6 +1003,56 @@ export function buildClientScript() {
         renderBlastGraphSvg();
       });
     });
+
+    // Interactive Blast Node Detail Bar
+    const detailBar = $("#blast-detail-bar");
+    if (detailBar) {
+      const selNode = activeId ? g.nodes.find((n) => n.id === activeId) : null;
+      if (!selNode) {
+        const topMod = (grouped.get("modified") || []).slice(0, 4);
+        detailBar.innerHTML =
+          '<div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;">' +
+          '<span style="font-size:12.5px;color:var(--text-muted);">Select any node above to trace its full multi-hop dependency chain, or inspect a top modified hub:</span>' +
+          '<div style="display:flex;flex-wrap:wrap;gap:6px;">' +
+          topMod
+            .map((m) => '<button type="button" class="cmd-chip blast-pick-btn" data-node="' + esc(m.id) + '">' + esc(shortLabels.get(m.id) || m.label) + (m.callers ? " (" + m.callers + " callers)" : "") + "</button>")
+            .join("") +
+          "</div></div>";
+        $$(".blast-pick-btn", detailBar).forEach((b) => {
+          b.addEventListener("click", () => {
+            state.activeBlastNode = b.getAttribute("data-node");
+            renderBlastGraphSvg();
+          });
+        });
+      } else {
+        const f = fileMap.get(selNode.id);
+        const roleLabel = selNode.role === "modified" ? "MODIFIED FILE" : selNode.role === "caller" ? "DIRECT CALLER" : selNode.role === "surface" ? "PUBLIC SURFACE" : "UPSTREAM IMPORT";
+        const rolePill = selNode.role === "modified" ? "pill-orange" : selNode.role === "caller" ? "pill-sky" : selNode.role === "surface" ? "pill-purple" : "pill-muted";
+        const chainNodes = [...connected].filter((id) => id !== selNode.id);
+        const fnCount = f?.functionChanges?.items?.length || 0;
+        detailBar.innerHTML =
+          '<div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;">' +
+          '<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">' +
+          '<span class="pill ' + rolePill + '">' + roleLabel + "</span>" +
+          '<code style="font-size:12.5px;color:#fff;word-break:break-all;">' + esc(selNode.id.replace(/^surface:/, "")) + "</code>" +
+          '<span class="pill pill-muted">' + esc(selNode.subsystemTitle) + "</span>" +
+          (f ? '<span class="pill pill-emerald">+' + f.additions + '</span><span class="pill pill-danger">-' + f.deletions + "</span>" : "") +
+          (fnCount ? '<span class="pill pill-sky">' + fnCount + " fn Δ</span>" : "") +
+          "</div>" +
+          '<div style="display:flex;gap:6px;flex-wrap:wrap;">' +
+          (f ? '<button type="button" class="hdr-btn inspect-file-btn" data-file="' + esc(f.path) + '">Inspect Blast &amp; Symbols</button>' : "") +
+          (f ? '<button type="button" class="cta-primary jump-diff-btn" data-file="' + esc(f.path) + '">Open Diff &rarr;</button>' : "") +
+          '<button type="button" class="hdr-btn" id="reset-blast-node-btn">Reset Graph</button>' +
+          "</div></div>" +
+          '<div style="font-size:12px;color:var(--text-muted);">Multi-hop connected chain: <strong>' + chainNodes.length + "</strong> visible neighbor(s)" +
+          (f?.blast ? " &middot; <strong>" + (f.blast.directCallersCount || 0) + "</strong> direct caller(s) (" + (f.blast.prodCallersCount ?? "—") + " prod/ABI) &middot; <strong>" + (f.blast.transitiveDependentsCount || 0) + "</strong> total transitive dependent(s)" : "") +
+          "</div>";
+        $("#reset-blast-node-btn")?.addEventListener("click", () => {
+          state.activeBlastNode = null;
+          renderBlastGraphSvg();
+        });
+      }
+    }
   }
 
   function renderSubsystemDiffSvg() {
@@ -1800,9 +2012,9 @@ export function buildClientScript() {
       "</div></div>" +
       '<div class="first-time-callout" style="margin-bottom:12px;">' +
       "<h4>Why These Files Exist &amp; What Changed</h4>" +
-      "<p>" + mdInline(step.firstTimeExplanation) + "</p>" +
+      "<p>" + mdInlineWithGlossary(step.firstTimeExplanation) + "</p>" +
       "</div>" +
-      '<p style="font-size:13.5px;color:#cbd5e1;margin:0 0 12px;"><strong>Technical Walkthrough:</strong> ' + mdInline(step.technicalWalkthrough) + "</p>" +
+      '<p style="font-size:13.5px;color:#cbd5e1;margin:0 0 12px;"><strong>Technical Walkthrough:</strong> ' + mdInlineWithGlossary(step.technicalWalkthrough) + "</p>" +
       (step.watchOutFor?.length
         ? '<div style="padding:11px 14px;border-radius:8px;background:var(--bg-card);border:1px solid var(--border);margin-bottom:14px;"><div class="mono" style="font-size:11px;color:#fde047;text-transform:uppercase;margin-bottom:5px;">Watch Out For</div><ul style="margin:0;padding-left:18px;font-size:13px;color:var(--text-muted);">' +
           step.watchOutFor.map((w) => "<li>" + mdInline(w) + "</li>").join("") + "</ul></div>"
@@ -1827,6 +2039,7 @@ export function buildClientScript() {
       else state.reviewedSteps.add(step.id);
       saveLocalState({ reviewedSteps: [...state.reviewedSteps] });
       renderTourSection();
+      renderReadingPath();
     });
     $("#tour-prev-btn")?.addEventListener("click", () => {
       if (state.tourIdx > 0) {
@@ -1840,6 +2053,7 @@ export function buildClientScript() {
         saveLocalState({ reviewedSteps: [...state.reviewedSteps] });
         state.tourIdx += 1;
         renderTourSection();
+        renderReadingPath();
       } else {
         $("#verification")?.scrollIntoView({ behavior: "smooth" });
       }
@@ -2314,6 +2528,17 @@ export function buildClientScript() {
       if (!q || f.path.toLowerCase().includes(q) || f.subsystemTitle.toLowerCase().includes(q)) {
         items.push({ kind: "File", label: f.path, sub: f.subsystemTitle + " (+" + f.additions + "/-" + f.deletions + ")", action: () => jumpToDiff(f.path) });
       }
+      for (const fn of f.functionChanges?.items || []) {
+        if (q && (fn.name.toLowerCase().includes(q) || f.path.toLowerCase().includes(q))) {
+          const sym = fn.status === "added" ? "+" : fn.status === "removed" ? "-" : "~";
+          items.push({
+            kind: "Symbol",
+            label: sym + fn.name + " (" + f.path.split("/").pop() + ":L" + (fn.startLine || 1) + ")",
+            sub: fn.status + " · " + fn.linesBefore + "L→" + fn.linesAfter + "L · complexity Δ " + (fn.complexityDelta > 0 ? "+" : "") + fn.complexityDelta,
+            action: () => jumpToDiff(f.path, fn.startLine || 1),
+          });
+        }
+      }
     }
     for (const fn of N.findings || []) {
       if (!q || fn.title.toLowerCase().includes(q) || (fn.file || "").toLowerCase().includes(q)) {
@@ -2325,11 +2550,11 @@ export function buildClientScript() {
         items.push({ kind: "Glossary", label: g.term, sub: g.short, action: () => { $("#onboarding")?.scrollIntoView({ behavior: "smooth" }); } });
       }
     }
-    const sliced = items.slice(0, 18);
+    const sliced = items.slice(0, 20);
     const host = $("#global-search-results");
     host.innerHTML = sliced.length
-      ? sliced.map((it, idx) => '<div class="search-row" data-sidx="' + idx + '"><div><strong>' + esc(it.label) + '</strong><div style="font-size:11.5px;color:var(--text-muted)">' + esc(it.sub) + '</div></div><span class="pill pill-muted">' + esc(it.kind) + "</span></div>").join("")
-      : '<div style="padding:14px;color:var(--text-dim);font-size:13px;">No matching files, findings, or glossary entries.</div>';
+      ? sliced.map((it, idx) => '<div class="search-row" data-sidx="' + idx + '"><div><strong>' + esc(it.label) + '</strong><div style="font-size:11.5px;color:var(--text-muted)">' + esc(it.sub) + '</div></div><span class="pill ' + (it.kind === "Symbol" ? "pill-sky" : "pill-muted") + '">' + esc(it.kind) + "</span></div>").join("")
+      : '<div style="padding:14px;color:var(--text-dim);font-size:13px;">No matching files, functions/symbols, findings, or glossary entries.</div>';
     $$("[data-sidx]", host).forEach((row) => {
       row.addEventListener("click", () => {
         const it = sliced[Number(row.getAttribute("data-sidx"))];
@@ -2520,8 +2745,13 @@ export function buildClientScript() {
 
     // Global hover tooltip for [data-tip]
     const tipEl = $("#hover-tooltip");
-    const hideTip = () => tipEl && tipEl.classList.add("hidden");
+    let tipSuppressUntil = 0;
+    const hideTip = (suppressMs = 0) => {
+      if (suppressMs > 0) tipSuppressUntil = Date.now() + suppressMs;
+      if (tipEl) tipEl.classList.add("hidden");
+    };
     document.addEventListener("mouseover", (e) => {
+      if (Date.now() < tipSuppressUntil) return;
       const target = e.target.closest("[data-tip]");
       if (!target || !tipEl) return;
       tipEl.textContent = target.getAttribute("data-tip");
@@ -2536,8 +2766,8 @@ export function buildClientScript() {
     document.addEventListener("mouseout", (e) => {
       if (e.target.closest("[data-tip]")) hideTip();
     });
-    document.addEventListener("click", hideTip, true);
-    window.addEventListener("scroll", hideTip, { passive: true });
+    document.addEventListener("click", () => hideTip(280), true);
+    window.addEventListener("scroll", () => hideTip(), { passive: true });
 
     // Keyboard shortcuts (/, ?, j, k, u, s, m, e, Esc)
     document.addEventListener("keydown", (e) => {

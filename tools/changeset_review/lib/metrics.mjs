@@ -205,7 +205,21 @@ function discoverBenchSuites(repoRoot) {
 export function collectBenchmarkMetrics(repoRoot, changedPaths, config, { runBenchmarks = false } = {}) {
   const benchCfg = config.metrics?.benchmarks ?? {};
   if (benchCfg.enabled === false) {
-    return { enabled: false, suites: [], affectedSuites: [], cachedSuites: [], metrics: [], regressions: [], improvements: [] };
+    return {
+      enabled: false,
+      totalSuites: 0,
+      suites: [],
+      affectedSuites: [],
+      cachedSuites: [],
+      metrics: [],
+      regressions: [],
+      improvements: [],
+      crossClient: [],
+      fairnessNotes: [],
+      observationSource: "disabled",
+      noiseThresholdPct: benchCfg.noiseThresholdPct ?? 5,
+      regressionThresholdPct: benchCfg.regressionThresholdPct ?? 10,
+    };
   }
 
   const touchedSet = new Set(changedPaths.map(normalizeRelPath));

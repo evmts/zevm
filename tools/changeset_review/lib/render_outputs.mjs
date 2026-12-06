@@ -87,6 +87,42 @@ export function renderMarkdownSummary(telemetry, narrative, config, { artifactUr
     }
   }
 
+  const symbolRows = [];
+  for (const f of telemetry.files ?? []) {
+    if (!["prod", "abi"].includes(f.category) || !f.functionChanges?.items?.length) continue;
+    for (const fn of f.functionChanges.items) {
+      symbolRows.push({
+        file: f.path,
+        name: fn.name,
+        status: fn.status,
+        startLine: fn.startLine || 1,
+        linesBefore: fn.linesBefore || 0,
+        linesAfter: fn.linesAfter || 0,
+        linesDelta: fn.linesDelta || 0,
+        complexityDelta: fn.complexityDelta || 0,
+      });
+    }
+  }
+  symbolRows.sort(
+    (a, b) =>
+      Math.abs(b.linesDelta) + Math.abs(b.complexityDelta) * 3 - (Math.abs(a.linesDelta) + Math.abs(a.complexityDelta) * 3),
+  );
+
+  if (symbolRows.length > 0) {
+    lines.push(
+      "### Key Production Function Deltas",
+      "",
+      "| Function | File | Change | Lines | Complexity Δ |",
+      "| --- | --- | --- | ---: | ---: |",
+      ...symbolRows.slice(0, 10).map((s) => {
+        const sym = s.status === "added" ? "+added" : s.status === "removed" ? "-removed" : "~modified";
+        const cStr = s.complexityDelta > 0 ? `+${s.complexityDelta}` : String(s.complexityDelta);
+        return `| \`${s.name}\` | \`${s.file}:${s.startLine}\` | ${sym} | ${s.linesBefore}L → ${s.linesAfter}L | ${cStr} |`;
+      }),
+      "",
+    );
+  }
+
   if (findings.length > 0) {
     lines.push("### Top Specialist Findings & Wins", "");
     for (const f of findings.slice(0, 10)) {
@@ -119,6 +155,15 @@ export function renderMarkdownSummary(telemetry, narrative, config, { artifactUr
 }
 
 export function buildFactoryFeedPayload(telemetry, narrative, config, { artifactUrl = null } = {}) {
+  let functionsAdded = 0;
+  let functionsModified = 0;
+  let functionsRemoved = 0;
+  for (const f of telemetry.files ?? []) {
+    functionsAdded += f.functionChanges?.addedCount || 0;
+    functionsModified += f.functionChanges?.modifiedCount || 0;
+    functionsRemoved += f.functionChanges?.removedCount || 0;
+  }
+
   return {
     schemaVersion: "smithers-changeset-review-feed.v1",
     generatedAt: telemetry.generatedAt,
@@ -147,6 +192,9 @@ export function buildFactoryFeedPayload(telemetry, narrative, config, { artifact
       filesChanged: telemetry.diffStats.filesChanged,
       additions: telemetry.diffStats.additions,
       deletions: telemetry.diffStats.deletions,
+      functionsAdded,
+      functionsModified,
+      functionsRemoved,
       directCallers: telemetry.blastRadius.summary.directCallersCount,
       affectedBenchSuites: telemetry.benchmarks.affectedSuites.length,
       protectedPathsHit: telemetry.governance.protectedHits.length,

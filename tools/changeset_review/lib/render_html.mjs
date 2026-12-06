@@ -1239,6 +1239,99 @@ details.mode-fold > .mode-fold-body {
   box-shadow: 0 12px 32px rgba(0, 0, 0, 0.55);
 }
 
+.glossary-inline {
+  border-bottom: 1px dotted rgba(56, 189, 248, 0.72);
+  color: #e0f2fe;
+  cursor: help;
+  padding-bottom: 1px;
+  transition: color 0.14s, border-color 0.14s;
+}
+.glossary-inline:hover {
+  color: #ffffff;
+  border-bottom-color: var(--accent);
+}
+
+.reading-path-strip {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 10px;
+  margin-bottom: 4px;
+}
+.reading-path-strip.cols-3 {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+@media (max-width: 1040px) {
+  .reading-path-strip, .reading-path-strip.cols-3 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+@media (max-width: 600px) {
+  .reading-path-strip, .reading-path-strip.cols-3 { grid-template-columns: 1fr; }
+}
+.reading-hop {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 12px 14px;
+  border-radius: 10px;
+  background: var(--bg-card);
+  border: 1px solid var(--border);
+  text-align: left;
+  cursor: pointer;
+  color: var(--text);
+  font-family: var(--font-sans);
+  transition: border-color 0.15s, transform 0.15s, background 0.15s;
+}
+.reading-hop:hover {
+  border-color: rgba(249, 115, 22, 0.55);
+  background: var(--bg-hover);
+  transform: translateY(-1px);
+}
+.reading-hop.done {
+  border-color: rgba(16, 185, 129, 0.42);
+  background: rgba(16, 185, 129, 0.06);
+}
+.reading-hop-top {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 6px;
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  color: var(--text-dim);
+}
+.reading-hop-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: #ffffff;
+  line-height: 1.3;
+}
+.reading-hop-sub {
+  font-size: 11.5px;
+  color: var(--text-muted);
+  line-height: 1.35;
+}
+
+.blast-detail-bar {
+  margin-top: 12px;
+  padding: 13px 16px;
+  border-radius: 10px;
+  background: var(--bg-card);
+  border: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.commit-spark {
+  display: inline-flex;
+  width: 28px;
+  height: 5px;
+  border-radius: 99px;
+  overflow: hidden;
+  background: rgba(148, 163, 184, 0.16);
+  vertical-align: middle;
+  margin-left: 4px;
+}
+
 .site-footer {
   margin-top: 48px;
   padding: 26px 0 40px;
@@ -1312,7 +1405,7 @@ function compactTelemetryForHtml(telemetry) {
   };
 }
 
-export function renderChangesetReviewHtml(telemetry, narrative, config, markdownSummary) {
+export function renderChangesetReviewHtml(telemetry, narrative, config, markdownSummary, { relatedLinks = [] } = {}) {
   const payload = {
     telemetry: compactTelemetryForHtml(telemetry),
     narrative,
@@ -1329,6 +1422,7 @@ export function renderChangesetReviewHtml(telemetry, narrative, config, markdown
         },
       },
     },
+    relatedLinks: Array.isArray(relatedLinks) ? relatedLinks : [],
     markdownSummary,
   };
 
@@ -1422,6 +1516,7 @@ export function renderChangesetReviewHtml(telemetry, narrative, config, markdown
         <p class="chapter-lead">Written so an engineer visiting <strong>${escapeHtml(config.repo.slug)}</strong> for the first time can grasp the architecture, domain vocabulary, and behavioral shift in under 90 seconds.</p>
       </div>
       <div id="story-container"></div>
+      <div id="reading-path-host"></div>
       <div class="three-col-grid" id="before-after-grid"></div>
       <div class="panel" id="pipeline-flow-panel">
         <div class="panel-head">
@@ -1466,6 +1561,7 @@ export function renderChangesetReviewHtml(telemetry, narrative, config, markdown
           <div class="panel-badge-group" id="blast-graph-badges"></div>
         </div>
         <div class="svg-wrap" id="blast-graph-svg"></div>
+        <div class="blast-detail-bar" id="blast-detail-bar"></div>
       </div>
       <div class="two-col-grid">
         <div class="panel">
@@ -1773,7 +1869,7 @@ export function renderChangesetReviewHtml(telemetry, narrative, config, markdown
   <div id="search-backdrop" class="drawer-backdrop hidden"></div>
   <div id="search-modal" class="search-modal hidden" role="dialog" aria-label="Quick Search">
     <div style="padding:12px 14px; border-bottom:1px solid var(--border); display:flex; gap:10px; align-items:center;">
-      <input type="search" id="global-search-input" class="diff-search-input" style="margin:0;" placeholder="Search changed files, findings, benchmarks, glossary terms..." />
+      <input type="search" id="global-search-input" class="diff-search-input" style="margin:0;" placeholder="Search files, functions/symbols, findings, glossary..." />
       <button type="button" class="hdr-btn" id="close-search-btn">Esc</button>
     </div>
     <div class="search-results" id="global-search-results"></div>
