@@ -417,13 +417,34 @@ pub const SnapPeerClient = struct {
         response_bytes: u64,
     ) anyerror!?snap_messages.ByteCodes {
         const self: *SnapPeerClient = @ptrCast(@alignCast(ctx));
-        const res = (try self.roundTrip(allocator, .get_byte_codes, snap_messages.GetByteCodes{
+        var ids: [64]u64 = undefined;
+        const raw_peers = self.link.peers(true, &ids);
+        if (raw_peers.len == 0) return null;
+        var ordered_buf: [64]u64 = undefined;
+        const peers = self.orderPeersByLoad(raw_peers, &ordered_buf);
+        const req = snap_messages.GetByteCodes{
             .request_id = 0,
             .hashes = hashes,
             .response_bytes = response_bytes,
-        })) orelse return null;
-        defer allocator.free(res.wire);
-        return try snap_messages.ByteCodes.decode(allocator, res.wire);
+        };
+        var saw_empty = false;
+        for (peers) |peer| {
+            const wire = (try self.roundTripPeer(allocator, peer, .get_byte_codes, req)) orelse {
+                self.recordTimeout(peer, peers.len);
+                continue;
+            };
+            defer allocator.free(wire);
+            var decoded = try snap_messages.ByteCodes.decode(allocator, wire);
+            self.recordSuccess(peer);
+            if (decoded.items.len == 0) {
+                decoded.deinit(allocator);
+                saw_empty = true;
+                continue;
+            }
+            return decoded;
+        }
+        if (saw_empty) return snap_messages.ByteCodes{ .request_id = 0, .items = &.{} };
+        return null;
     }
 
     pub fn trieNodes(

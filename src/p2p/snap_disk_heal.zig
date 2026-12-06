@@ -1,13 +1,13 @@
 //! O(1)-RAM on-disk `snap/1` trie healer operating directly over `KvBackend`.
 //!
-//! After a pivot advance during streaming snap sync, `StackTrie` has already
-//! materialized local internal nodes in `.trie_accounts` and `.trie_storage`.
-//! `DiskHealer` walks down from `pivot_state_root` via `GetTrieNodes`, skips
-//! any subtree whose persisted local trie node already hashes to the remote
-//! child hash (O(1) KV lookup), deletes empty prefixes via bounded `deleteRange`,
-//! overwrites changed leaves in `.accounts` / `.storage`, updates trie nodes in
-//! place, and records modified contracts so their storage tries and bytecodes
-//! are healed to exact parity with `pivot_state_root`.
+//! After `trie_build` materializes local internal nodes in `.trie_accounts` and
+//! `.trie_storage`, `DiskHealer` walks down from `pivot_state_root` via parallel
+//! `GetTrieNodes` batches (mixing account and multi-contract storage pathsets
+//! just like go-ethereum's `sortByAccountPath` + `Merge()`), skips unchanged
+//! subtrees in O(1), matches replies by Keccak-256 hash so partial peer skips
+//! never discard valid nodes, cleans orphan trie descendants on subtree deletes,
+//! and persists pending storage/bytecode work atomically in `.meta` (`snap:hst:`
+//! / `snap:hcd:`) so repivots and process restarts converge to exact parity.
 const std = @import("std");
 const kv_mod = @import("../platform/kv.zig");
 const flat_keys = @import("../flat/keys.zig");
@@ -22,6 +22,12 @@ const snap_tasks = @import("snap_tasks.zig");
 
 pub const Outcome = enum { healed, stale };
 
+pub const trie_built_meta_key = "snap:trie_built";
+pub const heal_storage_prefix = "snap:hst:";
+pub const heal_storage_end = "snap:hsu:";
+pub const heal_code_prefix = "snap:hcd:";
+pub const heal_code_end = "snap:hce:";
+
 pub const Stats = struct {
     requests: u64 = 0,
     nodes_healed: u64 = 0,
@@ -29,12 +35,20 @@ pub const Stats = struct {
     codes_fetched: u64 = 0,
 };
 
+pub const Progress = struct {
+    nodes_healed: u64,
+    leaves_updated: u64,
+    frontier_len: usize,
+    pending_storage: usize,
+};
+
 const max_batch: usize = 256;
-const max_parallel_fetches: usize = 8;
+const max_parallel_fetches: usize = 16;
 const response_bytes: u64 = 512 * 1024;
 const code_batch_limit: usize = 128;
 
 const Pending = struct {
+    account: ?[32]u8,
     path: [64]u8,
     len: u8,
     hash: [32]u8,
@@ -42,16 +56,20 @@ const Pending = struct {
     fn nibbles(self: *const Pending) []const u8 {
         return self.path[0..self.len];
     }
-};
 
-const StorageHealJob = struct {
-    account_hash: [32]u8,
-    storage_root: [32]u8,
+    fn lessThan(_: void, a: Pending, b: Pending) bool {
+        if (a.account == null and b.account != null) return true;
+        if (a.account != null and b.account == null) return false;
+        if (a.account) |aa| {
+            const ord = std.mem.order(u8, &aa, &b.account.?);
+            if (ord != .eq) return ord == .lt;
+        }
+        return std.mem.order(u8, a.nibbles(), b.nibbles()) == .lt;
+    }
 };
 
 const FetchJob = struct {
     healer: *const DiskHealer,
-    account: ?[32]u8,
     batch: []const Pending,
     reply: ?snap_messages.TrieNodes = null,
     requests: u64 = 0,
@@ -60,8 +78,9 @@ const FetchJob = struct {
     fn run(self: *FetchJob) void {
         var tries: usize = 0;
         while (tries < 4 and !self.healer.isStopped()) : (tries += 1) {
+            if (self.healer.isPivotStale()) return;
             self.requests += 1;
-            const res = self.healer.requestNodesConst(self.account, self.batch) catch |err| {
+            const res = self.healer.requestNodesConst(self.batch) catch |err| {
                 self.err = err;
                 return;
             };
@@ -73,13 +92,97 @@ const FetchJob = struct {
                 var empty_r = r;
                 empty_r.deinit(self.healer.allocator);
             }
-            if (tries + 1 < 4 and !self.healer.isStopped()) {
+            if (tries + 1 < 4 and !self.healer.isStopped() and !self.healer.isPivotStale()) {
                 std.Thread.sleep(150 * std.time.ns_per_ms);
             }
         }
         if (self.healer.isStopped()) self.err = error.Interrupted;
     }
 };
+
+fn encodeMetaHashKey(prefix: *const [9]u8, hash: [32]u8, buf: *[41]u8) []const u8 {
+    @memcpy(buf[0..9], prefix);
+    @memcpy(buf[9..41], &hash);
+    return buf[0..41];
+}
+
+/// Clears persisted `trie_build` and heal checkpoint keys from `.meta`.
+pub fn clearPersistedHealState(kv: kv_mod.KvBackend) !void {
+    try kv.deleteRange(.meta, heal_storage_prefix, heal_storage_end);
+    try kv.deleteRange(.meta, heal_code_prefix, heal_code_end);
+    try kv.write(&.{.{ .column = .meta, .key = trie_built_meta_key, .value = null }}, false);
+}
+
+/// Persists `missing_storage` (`snap:hst:<ah>`) and `missing_codes` (`snap:hcd:<ch>`)
+/// followed by an fsynced `snap:trie_built` marker so restarts skip `trie_build`.
+pub fn persistTrieBuiltCheckpoint(
+    allocator: std.mem.Allocator,
+    kv: kv_mod.KvBackend,
+    root: [32]u8,
+    missing_storage_accounts: []const [32]u8,
+    missing_codes: []const [32]u8,
+) !void {
+    try clearPersistedHealState(kv);
+    const chunk_cap: usize = 4096;
+    const keys = try allocator.alloc([41]u8, chunk_cap);
+    defer allocator.free(keys);
+    const ops = try allocator.alloc(kv_mod.Op, chunk_cap);
+    defer allocator.free(ops);
+
+    var n: usize = 0;
+    for (missing_storage_accounts) |ah| {
+        const k = encodeMetaHashKey(heal_storage_prefix, ah, &keys[n]);
+        ops[n] = .{ .column = .meta, .key = k, .value = &.{} };
+        n += 1;
+        if (n == chunk_cap) {
+            try kv.write(ops[0..n], false);
+            n = 0;
+        }
+    }
+    for (missing_codes) |ch| {
+        const k = encodeMetaHashKey(heal_code_prefix, ch, &keys[n]);
+        ops[n] = .{ .column = .meta, .key = k, .value = &.{} };
+        n += 1;
+        if (n == chunk_cap) {
+            try kv.write(ops[0..n], false);
+            n = 0;
+        }
+    }
+    if (n > 0) try kv.write(ops[0..n], false);
+
+    var marker: [33]u8 = undefined;
+    marker[0] = 1;
+    marker[1..33].* = root;
+    try kv.write(&.{.{ .column = .meta, .key = trie_built_meta_key, .value = &marker }}, true);
+}
+
+/// Reads the persisted `snap:trie_built` account root if present.
+pub fn loadTrieBuiltRoot(allocator: std.mem.Allocator, kv: kv_mod.KvBackend) !?[32]u8 {
+    var scratch = std.ArrayList(u8){};
+    defer scratch.deinit(allocator);
+    if (!try kv.get(.meta, trie_built_meta_key, &scratch, allocator)) return null;
+    if (scratch.items.len != 33 or scratch.items[0] != 1) return null;
+    return scratch.items[1..33].*;
+}
+
+/// Returns true if any persisted `snap:hst:` or `snap:hcd:` heal items remain.
+pub fn hasPersistedHealWork(allocator: std.mem.Allocator, kv: kv_mod.KvBackend) !bool {
+    {
+        const it = try kv.iterate(allocator, .meta, heal_storage_prefix);
+        defer it.deinit();
+        if (try it.next()) |e| {
+            if (std.mem.startsWith(u8, e.key, heal_storage_prefix)) return true;
+        }
+    }
+    {
+        const it = try kv.iterate(allocator, .meta, heal_code_prefix);
+        defer it.deinit();
+        if (try it.next()) |e| {
+            if (std.mem.startsWith(u8, e.key, heal_code_prefix)) return true;
+        }
+    }
+    return false;
+}
 
 pub const DiskHealer = struct {
     allocator: std.mem.Allocator,
@@ -88,27 +191,31 @@ pub const DiskHealer = struct {
     state_root: [32]u8,
     stop_flag: ?*const std.atomic.Value(bool) = null,
     stats: *Stats,
-    on_progress: ?*const fn (ctx: *anyopaque, nodes: u64) void = null,
+    on_progress: ?*const fn (ctx: *anyopaque, progress: Progress) void = null,
     progress_ctx: ?*anyopaque = null,
-    /// Number of concurrent `GetTrieNodes` batches to fan out per round (1 for tests, 8 for Mainnet).
+    /// Optional proactive repivot predicate checked between rounds.
+    is_stale_fn: ?*const fn (ctx: *anyopaque) bool = null,
+    is_stale_ctx: ?*anyopaque = null,
+    /// Concurrent `GetTrieNodes` batches per round (`1` for tests, up to `16` for Mainnet).
     parallel_fetches: usize = 1,
 
     frontier: std.ArrayListUnmanaged(Pending) = .empty,
-    storage_jobs: std.ArrayListUnmanaged(StorageHealJob) = .empty,
-    missing_codes: std.ArrayListUnmanaged([32]u8) = .empty,
+    pending_storage: std.AutoHashMapUnmanaged([32]u8, void) = .empty,
+    pending_codes: std.AutoHashMapUnmanaged([32]u8, void) = .empty,
     scratch: std.ArrayList(u8) = .{},
     old_node_scratch: std.ArrayList(u8) = .{},
     round_ops: std.ArrayListUnmanaged(kv_mod.Op) = .empty,
     round_arena: ?std.heap.ArenaAllocator = null,
     zero_progress_rounds: u8 = 0,
+    persisted_loaded: bool = false,
 
     pub fn deinit(self: *DiskHealer) void {
         self.round_ops.deinit(self.allocator);
         if (self.round_arena) |*a| a.deinit();
         self.round_arena = null;
         self.frontier.deinit(self.allocator);
-        self.storage_jobs.deinit(self.allocator);
-        self.missing_codes.deinit(self.allocator);
+        self.pending_storage.deinit(self.allocator);
+        self.pending_codes.deinit(self.allocator);
         self.scratch.deinit(self.allocator);
         self.old_node_scratch.deinit(self.allocator);
     }
@@ -130,69 +237,135 @@ pub const DiskHealer = struct {
         try self.round_ops.append(self.allocator, .{ .column = col, .key = k, .value = v });
     }
 
-    pub fn seedStorageJob(self: *DiskHealer, account_hash: [32]u8, storage_root: [32]u8) !void {
-        try self.storage_jobs.append(self.allocator, .{
-            .account_hash = account_hash,
-            .storage_root = storage_root,
-        });
+    fn recordPendingStorage(self: *DiskHealer, account_hash: [32]u8) !void {
+        const gop = try self.pending_storage.getOrPut(self.allocator, account_hash);
+        if (!gop.found_existing) {
+            var kbuf: [41]u8 = undefined;
+            try self.queueOp(.meta, encodeMetaHashKey(heal_storage_prefix, account_hash, &kbuf), &.{});
+        }
+    }
+
+    fn clearPendingStorageKey(self: *DiskHealer, account_hash: [32]u8) !void {
+        if (self.pending_storage.remove(account_hash)) {
+            var kbuf: [41]u8 = undefined;
+            try self.queueOp(.meta, encodeMetaHashKey(heal_storage_prefix, account_hash, &kbuf), null);
+        }
+    }
+
+    fn recordPendingCode(self: *DiskHealer, code_hash: [32]u8) !void {
+        const gop = try self.pending_codes.getOrPut(self.allocator, code_hash);
+        if (!gop.found_existing) {
+            var kbuf: [41]u8 = undefined;
+            try self.queueOp(.meta, encodeMetaHashKey(heal_code_prefix, code_hash, &kbuf), &.{});
+        }
+    }
+
+    pub fn seedStorageJob(self: *DiskHealer, account_hash: [32]u8, _: [32]u8) !void {
+        try self.recordPendingStorage(account_hash);
     }
 
     pub fn seedMissingCode(self: *DiskHealer, code_hash: [32]u8) !void {
-        try self.missing_codes.append(self.allocator, code_hash);
+        try self.recordPendingCode(code_hash);
     }
 
-    /// Heals the on-disk account trie, every modified contract's storage trie,
-    /// and any missing contract bytecodes to match `self.state_root`.
-    pub fn run(self: *DiskHealer) !Outcome {
-        if (try self.healSingleTrie(null, self.state_root) == .stale) return .stale;
-
-        var idx: usize = 0;
-        while (idx < self.storage_jobs.items.len) : (idx += 1) {
-            if (self.isStopped()) return error.Interrupted;
-            const job = self.storage_jobs.items[idx];
-            // Resolve the live storage root from `.accounts` (which was just healed
-            // to `self.state_root`), so pre-repivot seeded jobs never chase stale roots.
-            const live_root: [32]u8 = if (try self.kv.get(.accounts, &job.account_hash, &self.scratch, self.allocator)) blk: {
-                const acct = flat_codec.decodeAccount(self.scratch.items) catch break :blk job.storage_root;
-                break :blk acct.storage_root;
-            } else snap_trie.empty_root;
-            if (try self.healSingleTrie(job.account_hash, live_root) == .stale) {
-                return .stale;
+    fn loadPersistedPending(self: *DiskHealer) !void {
+        if (self.persisted_loaded) return;
+        self.persisted_loaded = true;
+        {
+            const it = try self.kv.iterate(self.allocator, .meta, heal_storage_prefix);
+            defer it.deinit();
+            while (try it.next()) |entry| {
+                if (!std.mem.startsWith(u8, entry.key, heal_storage_prefix)) break;
+                if (entry.key.len != 41) continue;
+                try self.pending_storage.put(self.allocator, entry.key[9..41].*, {});
             }
         }
+        {
+            const it = try self.kv.iterate(self.allocator, .meta, heal_code_prefix);
+            defer it.deinit();
+            while (try it.next()) |entry| {
+                if (!std.mem.startsWith(u8, entry.key, heal_code_prefix)) break;
+                if (entry.key.len != 41) continue;
+                try self.pending_codes.put(self.allocator, entry.key[9..41].*, {});
+            }
+        }
+    }
+
+    /// Heals the on-disk account trie, every modified/pending contract's storage
+    /// trie, and every missing contract bytecode to match `self.state_root`.
+    pub fn run(self: *DiskHealer) !Outcome {
+        try self.flushRoundOps();
+        try self.loadPersistedPending();
+        self.frontier.clearRetainingCapacity();
+        self.zero_progress_rounds = 0;
+
+        if (std.mem.eql(u8, &self.state_root, &snap_trie.empty_root)) {
+            try self.deleteSubtree(null, &.{});
+        } else if (!try self.localNodeMatches(null, &.{}, self.state_root)) {
+            try self.push(null, &.{}, self.state_root);
+        }
+
+        while (true) {
+            while (self.frontier.items.len > 0) {
+                if (self.isStopped()) return error.Interrupted;
+                if (self.isPivotStale()) return .stale;
+                if (try self.round() == .stale) return .stale;
+            }
+            try self.flushRoundOps();
+            if (try self.sweepPendingStorage() == 0) break;
+        }
         return self.fetchMissingCodes();
+    }
+
+    fn sweepPendingStorage(self: *DiskHealer) !usize {
+        if (self.pending_storage.count() == 0) return 0;
+        var accounts = try self.allocator.alloc([32]u8, self.pending_storage.count());
+        defer self.allocator.free(accounts);
+        var idx: usize = 0;
+        var it = self.pending_storage.keyIterator();
+        while (it.next()) |k| : (idx += 1) accounts[idx] = k.*;
+
+        var pushed: usize = 0;
+        for (accounts) |ah| {
+            if (self.isStopped()) return error.Interrupted;
+            const live_root: [32]u8 = if (try self.kv.get(.accounts, &ah, &self.scratch, self.allocator)) blk: {
+                const acct = flat_codec.decodeAccount(self.scratch.items) catch break :blk snap_trie.empty_root;
+                break :blk acct.storage_root;
+            } else snap_trie.empty_root;
+
+            if (std.mem.eql(u8, &live_root, &snap_trie.empty_root)) {
+                const root_sk = path_key.encodeStoragePath(ah, &.{});
+                if (try self.kv.get(.trie_storage, root_sk.slice(), &self.scratch, self.allocator)) {
+                    try self.deleteSubtree(ah, &.{});
+                }
+                try self.clearPendingStorageKey(ah);
+            } else if (try self.localNodeMatches(ah, &.{}, live_root)) {
+                try self.clearPendingStorageKey(ah);
+            } else {
+                try self.push(ah, &.{}, live_root);
+                pushed += 1;
+            }
+        }
+        try self.flushRoundOps();
+        return pushed;
     }
 
     fn isStopped(self: *const DiskHealer) bool {
         return if (self.stop_flag) |flag| flag.load(.seq_cst) else false;
     }
 
-    fn healSingleTrie(self: *DiskHealer, account: ?[32]u8, expected_root: [32]u8) !Outcome {
-        self.frontier.clearRetainingCapacity();
-        self.zero_progress_rounds = 0;
-        if (std.mem.eql(u8, &expected_root, &snap_trie.empty_root)) {
-            try self.deleteSubtree(account, &.{});
-            return .healed;
-        }
-        if (try self.localNodeMatches(account, &.{}, expected_root)) return .healed;
-        try self.push(&.{}, expected_root);
-
-        while (self.frontier.items.len > 0) {
-            if (self.isStopped()) return error.Interrupted;
-            if (try self.round(account) == .stale) return .stale;
-        }
-        try self.flushRoundOps();
-        return .healed;
+    fn isPivotStale(self: *const DiskHealer) bool {
+        return if (self.is_stale_fn) |cb| cb(self.is_stale_ctx.?) else false;
     }
 
-    fn push(self: *DiskHealer, path: []const u8, hash: [32]u8) !void {
+    fn push(self: *DiskHealer, account: ?[32]u8, path: []const u8, hash: [32]u8) !void {
         std.debug.assert(path.len <= 64);
-        var pending = Pending{ .path = undefined, .len = @intCast(path.len), .hash = hash };
+        var pending = Pending{ .account = account, .path = undefined, .len = @intCast(path.len), .hash = hash };
         @memcpy(pending.path[0..path.len], path);
         try self.frontier.append(self.allocator, pending);
     }
 
-    fn round(self: *DiskHealer, account: ?[32]u8) !Outcome {
+    fn round(self: *DiskHealer) !Outcome {
         const max_workers = @min(@max(self.parallel_fetches, 1), max_parallel_fetches);
         const total = @min(self.frontier.items.len, max_workers * max_batch);
         const start = self.frontier.items.len - total;
@@ -200,8 +373,12 @@ pub const DiskHealer = struct {
         defer self.allocator.free(popped);
         self.frontier.shrinkRetainingCapacity(start);
 
-        const n_chunks: usize = if (max_workers > 1 and total >= 64)
-            @min(max_workers, total / 32)
+        // Group same-account storage requests into contiguous chunks before slicing
+        // across workers so each GetTrieNodes packet maximizes TrieNodePathSet merging.
+        std.mem.sort(Pending, popped, {}, Pending.lessThan);
+
+        const n_chunks: usize = if (max_workers > 1 and total >= 32)
+            @min(max_workers, (total + 15) / 16)
         else
             1;
         const base_chunk = total / n_chunks;
@@ -213,7 +390,6 @@ pub const DiskHealer = struct {
             const len = base_chunk + @intFromBool(c < extra);
             jobs[c] = .{
                 .healer = self,
-                .account = account,
                 .batch = popped[offset .. offset + len],
             };
             offset += len;
@@ -243,65 +419,84 @@ pub const DiskHealer = struct {
         }
         if (self.isStopped()) return error.Interrupted;
 
-        var verified_in_round: usize = 0;
+        // Index all non-empty returned node encodings by Keccak-256 hash so missing
+        // nodes omitted mid-batch by Geth (`if err != nil { break }`) never shift
+        // or invalidate subsequent valid nodes in the same packet.
+        var reply_map = std.AutoHashMapUnmanaged([32]u8, []const u8).empty;
+        defer reply_map.deinit(self.allocator);
         for (0..n_chunks) |c| {
-            const batch = jobs[c].batch;
-            const reply_opt = jobs[c].reply;
-            if (reply_opt == null or reply_opt.?.items.len == 0) {
-                try self.frontier.appendSlice(self.allocator, batch);
-                continue;
-            }
-            const reply = reply_opt.?;
-            for (batch, 0..) |*pending, i| {
-                if (i >= reply.items.len) {
-                    try self.frontier.append(self.allocator, pending.*);
-                    continue;
-                }
-                const bytes = reply.items[i];
-                if (bytes.len == 0 or !std.mem.eql(u8, &snap_trie.hashOf(bytes), &pending.hash)) {
-                    try self.frontier.append(self.allocator, pending.*);
-                    continue;
-                }
-                var old_nibble_buf: [64]u8 = undefined;
-                const old_node = try self.readLocalNode(account, pending.nibbles(), &old_nibble_buf);
-                try self.putTrieNode(account, pending.nibbles(), bytes);
-                self.stats.nodes_healed += 1;
-                verified_in_round += 1;
-                if (self.on_progress) |cb| cb(self.progress_ctx.?, self.stats.nodes_healed);
-                try self.applyNode(account, bytes, pending.nibbles(), old_node);
+            const reply = jobs[c].reply orelse continue;
+            for (reply.items) |bytes| {
+                if (bytes.len == 0) continue;
+                try reply_map.put(self.allocator, snap_trie.hashOf(bytes), bytes);
             }
         }
+
+        var verified_in_round: usize = 0;
+        for (popped) |*pending| {
+            const bytes = reply_map.get(pending.hash) orelse {
+                try self.frontier.append(self.allocator, pending.*);
+                continue;
+            };
+            var old_nibble_buf: [64]u8 = undefined;
+            const old_node = try self.readLocalNode(pending.account, pending.nibbles(), &old_nibble_buf);
+            try self.putTrieNode(pending.account, pending.nibbles(), bytes);
+            self.stats.nodes_healed += 1;
+            verified_in_round += 1;
+            try self.applyNode(pending.account, bytes, pending.nibbles(), old_node);
+        }
         try self.flushRoundOps();
+
+        if (self.on_progress) |cb| {
+            cb(self.progress_ctx.?, .{
+                .nodes_healed = self.stats.nodes_healed,
+                .leaves_updated = self.stats.leaves_updated,
+                .frontier_len = self.frontier.items.len,
+                .pending_storage = self.pending_storage.count(),
+            });
+        }
 
         if (verified_in_round > 0) {
             self.zero_progress_rounds = 0;
             return .healed;
         }
+        if (self.isPivotStale()) return .stale;
         self.zero_progress_rounds += 1;
         if (self.zero_progress_rounds >= 3) return .stale;
         std.Thread.sleep(250 * std.time.ns_per_ms);
         return .healed;
     }
 
-    fn requestNodesConst(self: *const DiskHealer, account: ?[32]u8, batch: []const Pending) !?snap_messages.TrieNodes {
+    fn requestNodesConst(self: *const DiskHealer, batch: []const Pending) !?snap_messages.TrieNodes {
         var arena_state = std.heap.ArenaAllocator.init(self.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
 
-        const compact = try arena.alloc([]const u8, batch.len);
-        for (batch, compact) |*pending, *slot| {
-            var buf: [33]u8 = undefined;
-            slot.* = try arena.dupe(u8, snap_trie.nibblesToCompact(pending.nibbles(), false, &buf));
-        }
-
+        // Build merged `TrieNodePathSet` list matching go-ethereum's `Merge()`:
+        // - Account node: `[compact_path]` (len 1)
+        // - Storage nodes sharing `account`: `[account_hash, compact_1, compact_2, ...]` (len >= 2)
         var path_sets = std.ArrayListUnmanaged([]const []const u8).empty;
-        if (account) |ah| {
-            const set = try arena.alloc([]const u8, batch.len + 1);
-            set[0] = try arena.dupe(u8, &ah);
-            @memcpy(set[1..], compact);
-            try path_sets.append(arena, set);
-        } else {
-            for (compact) |*p| try path_sets.append(arena, p[0..1]);
+        var i: usize = 0;
+        while (i < batch.len) {
+            if (batch[i].account) |ah| {
+                var j = i + 1;
+                while (j < batch.len and batch[j].account != null and std.mem.eql(u8, &batch[j].account.?, &ah)) : (j += 1) {}
+                const count = j - i;
+                const set = try arena.alloc([]const u8, count + 1);
+                set[0] = try arena.dupe(u8, &ah);
+                for (0..count) |k| {
+                    var buf: [33]u8 = undefined;
+                    set[k + 1] = try arena.dupe(u8, snap_trie.nibblesToCompact(batch[i + k].nibbles(), false, &buf));
+                }
+                try path_sets.append(arena, set);
+                i = j;
+            } else {
+                var buf: [33]u8 = undefined;
+                const set = try arena.alloc([]const u8, 1);
+                set[0] = try arena.dupe(u8, snap_trie.nibblesToCompact(batch[i].nibbles(), false, &buf));
+                try path_sets.append(arena, set);
+                i += 1;
+            }
         }
         return self.fetcher.trieNodes(
             self.fetcher.ctx,
@@ -347,9 +542,6 @@ pub const DiskHealer = struct {
                 for (children, 0..) |child, nibble| {
                     child_path[path.len] = @intCast(nibble);
                     if (child == .empty) {
-                        // Sound skip: if the persisted local node at `path` was already a
-                        // branch whose child at `nibble` was empty, zero flat keys or trie
-                        // nodes exist beneath `child_path`.
                         if (old_branch) |ob| {
                             if (ob[nibble] == .empty) continue;
                         }
@@ -365,7 +557,10 @@ pub const DiskHealer = struct {
                     .extension => |oe| std.mem.eql(u8, oe.path, ext.path),
                     else => false,
                 } else false;
-                if (!same_ext) try self.clearOutsideExtension(account, path, full);
+                if (!same_ext) {
+                    try self.clearOutsideExtension(account, path, full);
+                    if (old_node != null) try self.deleteTrieDescendants(account, path, false, full);
+                }
                 try self.reconcile(account, ext.child, full);
             },
             .leaf => |leaf| {
@@ -377,7 +572,12 @@ pub const DiskHealer = struct {
                     .leaf => |ol| std.mem.eql(u8, ol.path, leaf.path),
                     else => false,
                 } else false;
-                if (!same_leaf) try self.deleteKeyInclusive(account, prefixLow(path), prefixHigh(path));
+                if (!same_leaf) {
+                    try self.deleteKeyInclusive(account, prefixLow(path), prefixHigh(path));
+                    if (old_node) |old| {
+                        if (old != .leaf) try self.deleteTrieDescendants(account, path, false, null);
+                    }
+                }
                 try self.writeLeaf(account, key, leaf.value);
                 self.stats.leaves_updated += 1;
             },
@@ -389,7 +589,7 @@ pub const DiskHealer = struct {
             .empty => try self.deleteSubtree(account, path),
             .hash => |hash| {
                 if (try self.localNodeMatches(account, path, hash)) return;
-                try self.push(path, hash);
+                try self.push(account, path, hash);
             },
             .embedded => |raw| try self.applyNode(account, raw, path, null),
         }
@@ -417,41 +617,55 @@ pub const DiskHealer = struct {
 
         if (!std.mem.eql(u8, &acc.code_hash, &flat_codec.empty_code_hash)) {
             if (!try self.kv.get(.code, &acc.code_hash, &self.scratch, self.allocator)) {
-                try self.missing_codes.append(self.allocator, acc.code_hash);
+                try self.recordPendingCode(acc.code_hash);
             }
         }
         if (!std.mem.eql(u8, &acc.storage_root, &node_codec.empty_trie_root)) {
             if (!try self.localNodeMatches(key, &.{}, acc.storage_root)) {
-                try self.storage_jobs.append(self.allocator, .{
-                    .account_hash = key,
-                    .storage_root = acc.storage_root,
-                });
+                try self.recordPendingStorage(key);
+                try self.push(key, &.{}, acc.storage_root);
+            } else {
+                try self.clearPendingStorageKey(key);
             }
         } else {
-            // EOAs (~90% of healed accounts) never have a `.trie_storage` root; avoid
-            // opening a `.storage` range-delete Snapshot unless storage previously existed.
             const root_sk = path_key.encodeStoragePath(key, &.{});
             if (try self.kv.get(.trie_storage, root_sk.slice(), &self.scratch, self.allocator)) {
                 try self.deleteSubtree(key, &.{});
             }
+            try self.clearPendingStorageKey(key);
         }
     }
 
     fn fetchMissingCodes(self: *DiskHealer) !Outcome {
         try self.flushRoundOps();
+        if (self.pending_codes.count() == 0) return .healed;
+
+        var all_codes = try self.allocator.alloc([32]u8, self.pending_codes.count());
+        defer self.allocator.free(all_codes);
+        var idx: usize = 0;
+        var it = self.pending_codes.keyIterator();
+        while (it.next()) |k| : (idx += 1) all_codes[idx] = k.*;
+
         var pos: usize = 0;
-        while (pos < self.missing_codes.items.len) {
+        while (pos < all_codes.len) {
             if (self.isStopped()) return error.Interrupted;
             const batch_start = pos;
             var batch: [code_batch_limit][32]u8 = undefined;
             var batch_len: usize = 0;
-            while (pos < self.missing_codes.items.len and batch_len < code_batch_limit) : (pos += 1) {
-                const hash = self.missing_codes.items[pos];
-                if (try self.kv.get(.code, &hash, &self.scratch, self.allocator)) continue;
+            while (pos < all_codes.len and batch_len < code_batch_limit) : (pos += 1) {
+                const hash = all_codes[pos];
+                if (try self.kv.get(.code, &hash, &self.scratch, self.allocator)) {
+                    var kbuf: [41]u8 = undefined;
+                    try self.queueOp(.meta, encodeMetaHashKey(heal_code_prefix, hash, &kbuf), null);
+                    _ = self.pending_codes.remove(hash);
+                    continue;
+                }
                 batch[batch_len] = hash;
                 batch_len += 1;
             }
+            try self.flushRoundOps();
             if (batch_len == 0) break;
+
             var reply_opt: ?snap_messages.ByteCodes = null;
             var retries: usize = 0;
             while (retries < 8 and !self.isStopped()) : (retries += 1) {
@@ -473,17 +687,21 @@ pub const DiskHealer = struct {
             if (self.isStopped()) return error.Interrupted;
             var reply = reply_opt orelse return .stale;
             defer reply.deinit(self.allocator);
-            const hashes = try self.allocator.alloc([32]u8, reply.items.len);
-            defer self.allocator.free(hashes);
-            const ops = try self.allocator.alloc(kv_mod.Op, reply.items.len);
-            defer self.allocator.free(ops);
-            for (reply.items, hashes, ops) |code, *h, *op| {
-                h.* = flat_keys.keccak256(code);
-                op.* = .{ .column = .code, .key = h, .value = code };
+
+            var written: usize = 0;
+            for (reply.items) |code| {
+                const h = flat_keys.keccak256(code);
+                try self.queueOp(.code, &h, code);
+                if (self.pending_codes.remove(h)) {
+                    var kbuf: [41]u8 = undefined;
+                    try self.queueOp(.meta, encodeMetaHashKey(heal_code_prefix, h, &kbuf), null);
+                }
+                written += 1;
             }
-            if (ops.len > 0) try self.kv.write(ops, false);
-            self.stats.codes_fetched += ops.len;
-            if (ops.len < batch_len) pos = batch_start;
+            try self.flushRoundOps();
+            self.stats.codes_fetched += written;
+            if (written == 0) return .stale;
+            if (written < batch_len) pos = batch_start;
         }
         return .healed;
     }
@@ -519,10 +737,77 @@ pub const DiskHealer = struct {
     fn deleteSubtree(self: *DiskHealer, account: ?[32]u8, nibbles: []const u8) !void {
         try self.flushRoundOps();
         try self.deleteKeyInclusive(account, prefixLow(nibbles), prefixHigh(nibbles));
-        var kbuf: [65]u8 = undefined;
-        const key = encodeTrieKey(account, nibbles, &kbuf);
+        try self.deleteTrieDescendants(account, nibbles, true, null);
+    }
+
+    /// Removes persisted trie nodes at/beneath `nibbles` (excluding `keep_prefix`
+    /// if provided) without ever touching shorter ancestors or sibling subtrees.
+    fn deleteTrieDescendants(
+        self: *DiskHealer,
+        account: ?[32]u8,
+        nibbles: []const u8,
+        include_self: bool,
+        keep_prefix: ?[]const u8,
+    ) !void {
+        try self.flushRoundOps();
         const col: kv_mod.Column = if (account != null) .trie_storage else .trie_accounts;
-        try self.queueOp(col, key, null);
+        if (nibbles.len == 0 and include_self and keep_prefix == null) {
+            if (account) |ah| {
+                var lo = [_]u8{0} ** 33;
+                lo[0..32].* = ah;
+                if (snap_tasks.successor(ah)) |succ| {
+                    var hi = [_]u8{0} ** 33;
+                    hi[0..32].* = succ;
+                    try self.kv.deleteRange(.trie_storage, &lo, &hi);
+                    return;
+                }
+            } else {
+                const max_acct = [_]u8{0xff} ** 33;
+                try self.kv.deleteRange(.trie_accounts, &.{0x00}, &max_acct);
+                return;
+            }
+        }
+
+        var start_buf: [65]u8 = undefined;
+        var end_prefix_buf: [32]u8 = undefined;
+        const p_bytes: usize = (nibbles.len + 1) / 2;
+        const lo_32 = prefixLow(nibbles);
+        const hi_32 = prefixHigh(nibbles);
+        @memcpy(end_prefix_buf[0..p_bytes], hi_32[0..p_bytes]);
+
+        var start_len: usize = 0;
+        if (account) |ah| {
+            start_buf[0..32].* = ah;
+            start_len = 32;
+        }
+        if (p_bytes > 0) {
+            @memcpy(start_buf[start_len .. start_len + p_bytes], lo_32[0..p_bytes]);
+            start_len += p_bytes;
+        }
+
+        const it = try self.kv.iterate(self.allocator, col, start_buf[0..start_len]);
+        defer it.deinit();
+        var dec_buf: [64]u8 = undefined;
+        while (try it.next()) |entry| {
+            const path_raw: []const u8 = if (account) |ah| blk: {
+                if (entry.key.len < 33 or !std.mem.eql(u8, entry.key[0..32], &ah)) break;
+                break :blk entry.key[32..];
+            } else entry.key;
+
+            if (p_bytes > 0) {
+                const cmp_len = @min(path_raw.len, p_bytes);
+                const ord = std.mem.order(u8, path_raw[0..cmp_len], end_prefix_buf[0..cmp_len]);
+                if (ord == .gt) break;
+            }
+            const dec = decodePathKey(path_raw, &dec_buf) orelse continue;
+            if (dec.len < nibbles.len) continue;
+            if (!include_self and dec.len == nibbles.len) continue;
+            if (!std.mem.startsWith(u8, dec, nibbles)) continue;
+            if (keep_prefix) |kp| {
+                if (std.mem.startsWith(u8, dec, kp)) continue;
+            }
+            try self.queueOp(col, entry.key, null);
+        }
     }
 
     fn deleteKeyHalfOpen(self: *DiskHealer, account: ?[32]u8, lo: [32]u8, hi: [32]u8) !void {
@@ -553,6 +838,18 @@ pub const DiskHealer = struct {
         }
     }
 };
+
+fn decodePathKey(raw: []const u8, out: *[64]u8) ?[]const u8 {
+    if (raw.len == 0) return null;
+    const nlen = raw[raw.len - 1];
+    if (nlen > 64 or raw.len != (@as(usize, nlen) + 1) / 2 + 1) return null;
+    var i: usize = 0;
+    while (i < nlen) : (i += 1) {
+        const b = raw[i / 2];
+        out[i] = if (i % 2 == 0) b >> 4 else b & 0x0f;
+    }
+    return out[0..nlen];
+}
 
 fn encodeTrieKey(account: ?[32]u8, nibbles: []const u8, buf: *[65]u8) []const u8 {
     if (account) |ah| {
@@ -598,10 +895,129 @@ fn decodeSlotRlpScalar(rlp: []const u8) !u256 {
     return error.BadTrieNode;
 }
 
-test "DiskHealer parallel healing handles updates, deletes, wiped contract storage, and transient empty replies" {
+const TestMockServer = struct {
+    mutex: std.Thread.Mutex = .{},
+    kv: kv_mod.KvBackend,
+    calls: usize = 0,
+    inject_transient_empty_on_call: usize = 0,
+    inject_omit_first_on_call: usize = 0,
+    fail_storage_calls: bool = false,
+    saw_multi_contract_packet: bool = false,
+
+    fn pivot(_: *anyopaque, _: std.mem.Allocator, _: ?snap_fetch.Pivot) anyerror!?snap_fetch.Pivot {
+        return null;
+    }
+    fn accountRange(_: *anyopaque, _: std.mem.Allocator, _: [32]u8, _: [32]u8, _: u64) anyerror!?snap_messages.AccountRange {
+        return null;
+    }
+    fn storageRanges(_: *anyopaque, _: std.mem.Allocator, _: [32]u8, _: []const [32]u8, _: ?[32]u8, _: u64) anyerror!?snap_messages.StorageRanges {
+        return null;
+    }
+    fn byteCodes(ctx: *anyopaque, alloc: std.mem.Allocator, req_hashes: []const [32]u8, _: u64) anyerror!?snap_messages.ByteCodes {
+        const self: *@This() = @ptrCast(@alignCast(ctx));
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        var backing = std.ArrayList(u8){};
+        errdefer backing.deinit(alloc);
+        var offsets = std.ArrayListUnmanaged(struct { start: usize, len: usize }).empty;
+        defer offsets.deinit(alloc);
+        var tmp = std.ArrayList(u8){};
+        defer tmp.deinit(alloc);
+        for (req_hashes) |h| {
+            if (try self.kv.get(.code, &h, &tmp, alloc)) {
+                const start = backing.items.len;
+                try backing.appendSlice(alloc, tmp.items);
+                try offsets.append(alloc, .{ .start = start, .len = tmp.items.len });
+            }
+        }
+        const owned_backing = try backing.toOwnedSlice(alloc);
+        errdefer alloc.free(owned_backing);
+        const slice = try alloc.alloc([]const u8, offsets.items.len);
+        for (offsets.items, slice) |off, *slot| slot.* = owned_backing[off.start .. off.start + off.len];
+        return .{ .request_id = 1, .items = slice, .backing = owned_backing };
+    }
+    fn trieNodes(ctx: *anyopaque, alloc: std.mem.Allocator, _: [32]u8, path_sets: []const []const []const u8, _: u64) anyerror!?snap_messages.TrieNodes {
+        const self: *@This() = @ptrCast(@alignCast(ctx));
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        self.calls += 1;
+        if (self.inject_transient_empty_on_call != 0 and self.calls == self.inject_transient_empty_on_call) {
+            return .{ .request_id = 1, .items = &.{} };
+        }
+        var storage_set_count: usize = 0;
+        for (path_sets) |set| {
+            if (set.len > 1) storage_set_count += 1;
+        }
+        if (storage_set_count >= 2) self.saw_multi_contract_packet = true;
+
+        var backing = std.ArrayList(u8){};
+        errdefer backing.deinit(alloc);
+        var offsets = std.ArrayListUnmanaged(struct { start: usize, len: usize }).empty;
+        defer offsets.deinit(alloc);
+        var tmp = std.ArrayList(u8){};
+        defer tmp.deinit(alloc);
+
+        var omitted_one = false;
+        for (path_sets) |set| {
+            const account: ?[32]u8 = if (set.len > 1) set[0][0..32].* else null;
+            if (account != null and self.fail_storage_calls) continue;
+            const paths = if (set.len > 1) set[1..] else set;
+            for (paths) |compact| {
+                // Simulate Geth omitting a missing node mid-batch (shifting indices).
+                if (self.inject_omit_first_on_call != 0 and self.calls == self.inject_omit_first_on_call and !omitted_one) {
+                    omitted_one = true;
+                    continue;
+                }
+                var nb: [64]u8 = undefined;
+                const dec = try snap_trie.compactToNibbles(compact, &nb);
+                var kb: [65]u8 = undefined;
+                const k = encodeTrieKey(account, dec.nibbles, &kb);
+                const col: kv_mod.Column = if (account != null) .trie_storage else .trie_accounts;
+                const start = backing.items.len;
+                if (try self.kv.get(col, k, &tmp, alloc)) {
+                    try backing.appendSlice(alloc, tmp.items);
+                    try offsets.append(alloc, .{ .start = start, .len = tmp.items.len });
+                }
+            }
+        }
+        const owned_backing = try backing.toOwnedSlice(alloc);
+        errdefer alloc.free(owned_backing);
+        const slice = try alloc.alloc([]const u8, offsets.items.len);
+        for (offsets.items, slice) |off, *slot| slot.* = owned_backing[off.start .. off.start + off.len];
+        return .{ .request_id = 1, .items = slice, .backing = owned_backing };
+    }
+
+    fn fetcher(self: *TestMockServer) snap_fetch.Fetcher {
+        return .{
+            .ctx = self,
+            .pivot = pivot,
+            .accountRange = accountRange,
+            .storageRanges = storageRanges,
+            .byteCodes = byteCodes,
+            .trieNodes = trieNodes,
+        };
+    }
+};
+
+fn computeStorageRoot(allocator: std.mem.Allocator, slots: []const struct { k: [32]u8, v: u256 }) ![32]u8 {
+    const stack_trie = @import("../pathtrie/stack_trie.zig");
+    var st_store = struct {
+        fn getV(_: *anyopaque, _: []const u8, _: *std.ArrayList(u8), _: std.mem.Allocator) anyerror!bool {
+            return false;
+        }
+        fn putV(_: *anyopaque, _: []const u8, _: ?[]const u8) anyerror!void {}
+    }{};
+    const vt = @import("../pathtrie/trie.zig").Store.VTable{ .get = @TypeOf(st_store).getV, .put = @TypeOf(st_store).putV };
+    var st = stack_trie.StackTrie.init(allocator, .{ .ptr = @ptrCast(&st_store), .vtable = &vt });
+    defer st.deinit();
+    var rb: [33]u8 = undefined;
+    for (slots) |s| try st.update(s.k, flat_codec.encodeSlotRlp(&rb, s.v));
+    return st.finish();
+}
+
+test "DiskHealer unified parallel healing merges multi-contract packets and tolerates mid-batch omissions" {
     const allocator = std.testing.allocator;
     const flat_sink = @import("../snapsync/flat_sink.zig");
-    const stack_trie = @import("../pathtrie/stack_trie.zig");
 
     var local_kv = kv_mod.MemKv.init(allocator);
     defer local_kv.deinit();
@@ -618,7 +1034,6 @@ test "DiskHealer parallel healing handles updates, deletes, wiped contract stora
         .{ .column = .code, .key = &code_h2, .value = code_v2 },
     }, false);
 
-    // Deterministic 80-account initial state across all 16 nibbles.
     var prng = std.Random.DefaultPrng.init(0xd15c_4ea1);
     const rand = prng.random();
     var hashes: [80][32]u8 = undefined;
@@ -627,52 +1042,15 @@ test "DiskHealer parallel healing handles updates, deletes, wiped contract stora
         h[0] = @intCast(((i % 16) << 4) | (h[0] & 0x0f));
     }
 
-    // Helper to compute single-slot storage root.
     const slot_k1 = [_]u8{0x11} ** 32;
     const slot_k2 = [_]u8{0x22} ** 32;
-    const sroot_initial = blk: {
-        var tmp = kv_mod.MemKv.init(allocator);
-        defer tmp.deinit();
-        var s = flat_sink.FlatSnapSink.init(allocator, tmp.backend());
-        const sk = flat_keys.storageKey(hashes[0], slot_k1);
-        var vb: [32]u8 = undefined;
-        try tmp.backend().write(&.{.{ .column = .storage, .key = &sk, .value = flat_codec.encodeSlotValue(&vb, 111) }}, false);
-        _ = &s;
-        var st_store = struct {
-            kv: kv_mod.KvBackend,
-            fn getV(_: *anyopaque, _: []const u8, _: *std.ArrayList(u8), _: std.mem.Allocator) anyerror!bool {
-                return false;
-            }
-            fn putV(_: *anyopaque, _: []const u8, _: ?[]const u8) anyerror!void {}
-        }{ .kv = tmp.backend() };
-        const vt = @import("../pathtrie/trie.zig").Store.VTable{ .get = @TypeOf(st_store).getV, .put = @TypeOf(st_store).putV };
-        var st = stack_trie.StackTrie.init(allocator, .{ .ptr = @ptrCast(&st_store), .vtable = &vt });
-        defer st.deinit();
-        var rb: [33]u8 = undefined;
-        try st.update(slot_k1, flat_codec.encodeSlotRlp(&rb, 111));
-        break :blk try st.finish();
-    };
-    const sroot_updated = blk: {
-        var st_store = struct {
-            fn getV(_: *anyopaque, _: []const u8, _: *std.ArrayList(u8), _: std.mem.Allocator) anyerror!bool {
-                return false;
-            }
-            fn putV(_: *anyopaque, _: []const u8, _: ?[]const u8) anyerror!void {}
-        }{};
-        const vt = @import("../pathtrie/trie.zig").Store.VTable{ .get = @TypeOf(st_store).getV, .put = @TypeOf(st_store).putV };
-        var st = stack_trie.StackTrie.init(allocator, .{ .ptr = @ptrCast(&st_store), .vtable = &vt });
-        defer st.deinit();
-        var rb: [33]u8 = undefined;
-        try st.update(slot_k1, flat_codec.encodeSlotRlp(&rb, 222));
-        try st.update(slot_k2, flat_codec.encodeSlotRlp(&rb, 333));
-        break :blk try st.finish();
-    };
+    const sroot_initial = try computeStorageRoot(allocator, &.{.{ .k = slot_k1, .v = 111 }});
+    const sroot_updated = try computeStorageRoot(allocator, &.{ .{ .k = slot_k1, .v = 222 }, .{ .k = slot_k2, .v = 333 } });
 
     var abuf: [flat_codec.max_account_rlp_len]u8 = undefined;
     var svbuf: [32]u8 = undefined;
-    // Populate local & remote with initial 75 accounts (0..74).
     for (0..75) |i| {
-        const is_contract = (i == 0 or i == 1);
+        const is_contract = (i < 6);
         const rec = flat_codec.AccountRecord{
             .nonce = i,
             .balance = (@as(u256, i) + 1) * 1000,
@@ -690,161 +1068,77 @@ test "DiskHealer parallel healing handles updates, deletes, wiped contract stora
         }
     }
 
-    // Build local tries before pivot mutations.
     var local_sink = flat_sink.FlatSnapSink.init(allocator, local_kv.backend());
     _ = try local_sink.buildLocalTries();
 
-    // Mutate remote:
-    // - Update contract 0 storage (sroot_updated) + new code (code_h2)
-    // - Wipe contract 1 storage completely to empty_trie_root
-    // - Update EOAs 2..11 balances
-    // - Delete accounts 12..17
-    // - Insert new accounts 75..79
-    {
-        const rec0 = flat_codec.AccountRecord{ .nonce = 9, .balance = 9999, .storage_root = sroot_updated, .code_hash = code_h2 };
-        try remote_kv.backend().write(&.{.{ .column = .accounts, .key = &hashes[0], .value = flat_codec.encodeSlimAccount(&abuf, rec0) }}, false);
-        const sk0_1 = flat_keys.storageKey(hashes[0], slot_k1);
-        const sk0_2 = flat_keys.storageKey(hashes[0], slot_k2);
+    // Update contracts 0, 2, 3, 4, 5 storage (testing multi-contract batch merging!),
+    // wipe contract 1 storage, update EOAs 6..15, delete 16..21, insert 75..79.
+    for ([_]usize{ 0, 2, 3, 4, 5 }) |ci| {
+        const rec = flat_codec.AccountRecord{
+            .nonce = 9,
+            .balance = 9999,
+            .storage_root = sroot_updated,
+            .code_hash = if (ci == 0) code_h2 else code_h1,
+        };
+        try remote_kv.backend().write(&.{.{ .column = .accounts, .key = &hashes[ci], .value = flat_codec.encodeSlimAccount(&abuf, rec) }}, false);
+        const sk1 = flat_keys.storageKey(hashes[ci], slot_k1);
+        const sk2 = flat_keys.storageKey(hashes[ci], slot_k2);
         var vb1: [32]u8 = undefined;
         var vb2: [32]u8 = undefined;
         try remote_kv.backend().write(&.{
-            .{ .column = .storage, .key = &sk0_1, .value = flat_codec.encodeSlotValue(&vb1, 222) },
-            .{ .column = .storage, .key = &sk0_2, .value = flat_codec.encodeSlotValue(&vb2, 333) },
+            .{ .column = .storage, .key = &sk1, .value = flat_codec.encodeSlotValue(&vb1, 222) },
+            .{ .column = .storage, .key = &sk2, .value = flat_codec.encodeSlotValue(&vb2, 333) },
         }, false);
-
+    }
+    {
         const rec1 = flat_codec.AccountRecord{ .nonce = 2, .balance = 2000, .storage_root = node_codec.empty_trie_root, .code_hash = flat_codec.empty_code_hash };
         try remote_kv.backend().write(&.{.{ .column = .accounts, .key = &hashes[1], .value = flat_codec.encodeSlimAccount(&abuf, rec1) }}, false);
         const sk1_1 = flat_keys.storageKey(hashes[1], slot_k1);
         try remote_kv.backend().write(&.{.{ .column = .storage, .key = &sk1_1, .value = null }}, false);
-
-        for (2..12) |i| {
-            const rec = flat_codec.AccountRecord{ .nonce = i + 5, .balance = (@as(u256, i) + 1) * 7777, .storage_root = node_codec.empty_trie_root, .code_hash = flat_codec.empty_code_hash };
-            try remote_kv.backend().write(&.{.{ .column = .accounts, .key = &hashes[i], .value = flat_codec.encodeSlimAccount(&abuf, rec) }}, false);
-        }
-        for (12..18) |i| {
-            try remote_kv.backend().write(&.{.{ .column = .accounts, .key = &hashes[i], .value = null }}, false);
-        }
-        for (75..80) |i| {
-            const rec = flat_codec.AccountRecord{ .nonce = 1, .balance = 555_555, .storage_root = node_codec.empty_trie_root, .code_hash = flat_codec.empty_code_hash };
-            try remote_kv.backend().write(&.{.{ .column = .accounts, .key = &hashes[i], .value = flat_codec.encodeSlimAccount(&abuf, rec) }}, false);
-        }
     }
+    for (6..16) |i| {
+        const rec = flat_codec.AccountRecord{ .nonce = i + 5, .balance = (@as(u256, i) + 1) * 7777, .storage_root = node_codec.empty_trie_root, .code_hash = flat_codec.empty_code_hash };
+        try remote_kv.backend().write(&.{.{ .column = .accounts, .key = &hashes[i], .value = flat_codec.encodeSlimAccount(&abuf, rec) }}, false);
+    }
+    for (16..22) |i| {
+        try remote_kv.backend().write(&.{.{ .column = .accounts, .key = &hashes[i], .value = null }}, false);
+    }
+    for (75..80) |i| {
+        const rec = flat_codec.AccountRecord{ .nonce = 1, .balance = 555_555, .storage_root = node_codec.empty_trie_root, .code_hash = flat_codec.empty_code_hash };
+        try remote_kv.backend().write(&.{.{ .column = .accounts, .key = &hashes[i], .value = flat_codec.encodeSlimAccount(&abuf, rec) }}, false);
+    }
+
     var remote_sink = flat_sink.FlatSnapSink.init(allocator, remote_kv.backend());
     const target_root = try remote_sink.buildLocalTries();
 
-    const MockServer = struct {
-        mutex: std.Thread.Mutex = .{},
-        kv: kv_mod.KvBackend,
-        calls: usize = 0,
-
-        fn pivot(_: *anyopaque, _: std.mem.Allocator, _: ?snap_fetch.Pivot) anyerror!?snap_fetch.Pivot {
-            return null;
-        }
-        fn accountRange(_: *anyopaque, _: std.mem.Allocator, _: [32]u8, _: [32]u8, _: u64) anyerror!?snap_messages.AccountRange {
-            return null;
-        }
-        fn storageRanges(_: *anyopaque, _: std.mem.Allocator, _: [32]u8, _: []const [32]u8, _: ?[32]u8, _: u64) anyerror!?snap_messages.StorageRanges {
-            return null;
-        }
-        fn byteCodes(ctx: *anyopaque, alloc: std.mem.Allocator, req_hashes: []const [32]u8, _: u64) anyerror!?snap_messages.ByteCodes {
-            const self: *@This() = @ptrCast(@alignCast(ctx));
-            self.mutex.lock();
-            defer self.mutex.unlock();
-            var items = std.ArrayListUnmanaged([]const u8).empty;
-            var backing = std.ArrayList(u8){};
-            errdefer {
-                items.deinit(alloc);
-                backing.deinit(alloc);
-            }
-            var offsets = std.ArrayListUnmanaged(struct { start: usize, len: usize }).empty;
-            defer offsets.deinit(alloc);
-            var tmp = std.ArrayList(u8){};
-            defer tmp.deinit(alloc);
-            for (req_hashes) |h| {
-                if (try self.kv.get(.code, &h, &tmp, alloc)) {
-                    const start = backing.items.len;
-                    try backing.appendSlice(alloc, tmp.items);
-                    try offsets.append(alloc, .{ .start = start, .len = tmp.items.len });
-                }
-            }
-            const owned_backing = try backing.toOwnedSlice(alloc);
-            errdefer alloc.free(owned_backing);
-            const slice = try alloc.alloc([]const u8, offsets.items.len);
-            for (offsets.items, slice) |off, *slot| slot.* = owned_backing[off.start .. off.start + off.len];
-            items.deinit(alloc);
-            return .{ .request_id = 1, .items = slice, .backing = owned_backing };
-        }
-        fn trieNodes(ctx: *anyopaque, alloc: std.mem.Allocator, _: [32]u8, path_sets: []const []const []const u8, _: u64) anyerror!?snap_messages.TrieNodes {
-            const self: *@This() = @ptrCast(@alignCast(ctx));
-            self.mutex.lock();
-            defer self.mutex.unlock();
-            self.calls += 1;
-            // Inject a transient empty reply on call #2 to verify resilient re-queueing.
-            if (self.calls == 2) return .{ .request_id = 1, .items = &.{} };
-            var backing = std.ArrayList(u8){};
-            errdefer backing.deinit(alloc);
-            var offsets = std.ArrayListUnmanaged(struct { start: usize, len: usize }).empty;
-            defer offsets.deinit(alloc);
-            var tmp = std.ArrayList(u8){};
-            defer tmp.deinit(alloc);
-            for (path_sets) |set| {
-                const account: ?[32]u8 = if (set.len > 1) set[0][0..32].* else null;
-                const paths = if (set.len > 1) set[1..] else set;
-                for (paths) |compact| {
-                    var nb: [64]u8 = undefined;
-                    const dec = try snap_trie.compactToNibbles(compact, &nb);
-                    var kb: [65]u8 = undefined;
-                    const k = encodeTrieKey(account, dec.nibbles, &kb);
-                    const col: kv_mod.Column = if (account != null) .trie_storage else .trie_accounts;
-                    const start = backing.items.len;
-                    if (try self.kv.get(col, k, &tmp, alloc)) {
-                        try backing.appendSlice(alloc, tmp.items);
-                        try offsets.append(alloc, .{ .start = start, .len = tmp.items.len });
-                    } else {
-                        try offsets.append(alloc, .{ .start = start, .len = 0 });
-                    }
-                }
-            }
-            const owned_backing = try backing.toOwnedSlice(alloc);
-            errdefer alloc.free(owned_backing);
-            const slice = try alloc.alloc([]const u8, offsets.items.len);
-            for (offsets.items, slice) |off, *slot| slot.* = owned_backing[off.start .. off.start + off.len];
-            return .{ .request_id = 1, .items = slice, .backing = owned_backing };
-        }
+    var mock = TestMockServer{
+        .kv = remote_kv.backend(),
+        .inject_transient_empty_on_call = 2,
+        .inject_omit_first_on_call = 3,
     };
-
-    var mock = MockServer{ .kv = remote_kv.backend() };
     var stats = Stats{};
     var healer = DiskHealer{
         .allocator = allocator,
         .kv = local_kv.backend(),
-        .fetcher = .{
-            .ctx = &mock,
-            .pivot = MockServer.pivot,
-            .accountRange = MockServer.accountRange,
-            .storageRanges = MockServer.storageRanges,
-            .byteCodes = MockServer.byteCodes,
-            .trieNodes = MockServer.trieNodes,
-        },
+        .fetcher = mock.fetcher(),
         .state_root = target_root,
         .stats = &stats,
         .parallel_fetches = 4,
     };
     defer healer.deinit();
 
-    const outcome = try healer.run();
-    try std.testing.expectEqual(Outcome.healed, outcome);
+    try std.testing.expectEqual(Outcome.healed, try healer.run());
     try std.testing.expect(stats.nodes_healed > 0);
     try std.testing.expectEqual(@as(u64, 1), stats.codes_fetched);
+    try std.testing.expect(mock.saw_multi_contract_packet);
+    try std.testing.expect(!try hasPersistedHealWork(allocator, local_kv.backend()));
 
-    // Rebuild tries from local flat state and verify exact state_root parity with target!
     const rebuilt_root = try local_sink.buildLocalTries();
     try std.testing.expectEqualSlices(u8, &target_root, &rebuilt_root);
 
-    // Verify deleted accounts & wiped contract 1 storage are gone, and contract 0 storage + code_v2 exist.
     var check = std.ArrayList(u8){};
     defer check.deinit(allocator);
-    for (12..18) |i| {
+    for (16..22) |i| {
         try std.testing.expect(!try local_kv.backend().get(.accounts, &hashes[i], &check, allocator));
     }
     const wiped_sk = flat_keys.storageKey(hashes[1], slot_k1);
@@ -854,4 +1148,112 @@ test "DiskHealer parallel healing handles updates, deletes, wiped contract stora
     try std.testing.expectEqual(@as(u256, 333), try flat_codec.decodeSlotValue(check.items));
     try std.testing.expect(try local_kv.backend().get(.code, &code_h2, &check, allocator));
     try std.testing.expectEqualSlices(u8, code_v2, check.items);
+}
+
+test "DiskHealer persists pending storage across repivot and restart so unchanged accounts never skip storage healing" {
+    const allocator = std.testing.allocator;
+    const flat_sink = @import("../snapsync/flat_sink.zig");
+
+    var local_kv = kv_mod.MemKv.init(allocator);
+    defer local_kv.deinit();
+    var p1_kv = kv_mod.MemKv.init(allocator);
+    defer p1_kv.deinit();
+    var p2_kv = kv_mod.MemKv.init(allocator);
+    defer p2_kv.deinit();
+
+    const code_v1 = "\x60\x05\x00";
+    const code_h1 = flat_keys.keccak256(code_v1);
+    try local_kv.backend().write(&.{.{ .column = .code, .key = &code_h1, .value = code_v1 }}, false);
+    try p1_kv.backend().write(&.{.{ .column = .code, .key = &code_h1, .value = code_v1 }}, false);
+    try p2_kv.backend().write(&.{.{ .column = .code, .key = &code_h1, .value = code_v1 }}, false);
+
+    const ah_contract = [_]u8{0x10} ** 32;
+    const ah_eoa = [_]u8{0x20} ** 32;
+    const slot_k1 = [_]u8{0xaa} ** 32;
+    const slot_k2 = [_]u8{0xbb} ** 32;
+    const sroot_old = try computeStorageRoot(allocator, &.{.{ .k = slot_k1, .v = 1 }});
+    const sroot_new = try computeStorageRoot(allocator, &.{ .{ .k = slot_k1, .v = 2 }, .{ .k = slot_k2, .v = 3 } });
+
+    var abuf: [flat_codec.max_account_rlp_len]u8 = undefined;
+    var svbuf: [32]u8 = undefined;
+
+    // Initial local state: contract at sroot_old, EOA balance 10.
+    {
+        const rc = flat_codec.AccountRecord{ .nonce = 1, .balance = 0, .storage_root = sroot_old, .code_hash = code_h1 };
+        const re = flat_codec.AccountRecord{ .nonce = 0, .balance = 10, .storage_root = node_codec.empty_trie_root, .code_hash = flat_codec.empty_code_hash };
+        const sk1 = flat_keys.storageKey(ah_contract, slot_k1);
+        try local_kv.backend().write(&.{
+            .{ .column = .accounts, .key = &ah_contract, .value = flat_codec.encodeSlimAccount(&abuf, rc) },
+            .{ .column = .storage, .key = &sk1, .value = flat_codec.encodeSlotValue(&svbuf, 1) },
+        }, false);
+        try local_kv.backend().write(&.{.{ .column = .accounts, .key = &ah_eoa, .value = flat_codec.encodeSlimAccount(&abuf, re) }}, false);
+    }
+    var local_sink = flat_sink.FlatSnapSink.init(allocator, local_kv.backend());
+    _ = try local_sink.buildLocalTries();
+
+    // Pivot P1: contract updated to sroot_new; EOA unchanged.
+    for ([_]*kv_mod.MemKv{ &p1_kv, &p2_kv }, 0..) |kv, idx| {
+        const rc = flat_codec.AccountRecord{ .nonce = 2, .balance = 0, .storage_root = sroot_new, .code_hash = code_h1 };
+        const re = flat_codec.AccountRecord{ .nonce = 0, .balance = if (idx == 0) 10 else 999, .storage_root = node_codec.empty_trie_root, .code_hash = flat_codec.empty_code_hash };
+        const sk1 = flat_keys.storageKey(ah_contract, slot_k1);
+        const sk2 = flat_keys.storageKey(ah_contract, slot_k2);
+        var vb1: [32]u8 = undefined;
+        var vb2: [32]u8 = undefined;
+        try kv.backend().write(&.{
+            .{ .column = .accounts, .key = &ah_contract, .value = flat_codec.encodeSlimAccount(&abuf, rc) },
+            .{ .column = .storage, .key = &sk1, .value = flat_codec.encodeSlotValue(&vb1, 2) },
+            .{ .column = .storage, .key = &sk2, .value = flat_codec.encodeSlotValue(&vb2, 3) },
+        }, false);
+        try kv.backend().write(&.{.{ .column = .accounts, .key = &ah_eoa, .value = flat_codec.encodeSlimAccount(&abuf, re) }}, false);
+    }
+    var p1_sink = flat_sink.FlatSnapSink.init(allocator, p1_kv.backend());
+    const p1_root = try p1_sink.buildLocalTries();
+    var p2_sink = flat_sink.FlatSnapSink.init(allocator, p2_kv.backend());
+    const p2_root = try p2_sink.buildLocalTries();
+
+    // Pass 1: account trie heals completely to P1 (writing contract's new storage_root),
+    // but storage node fetches fail -> returns `.stale` BEFORE contract storage is healed!
+    var mock1 = TestMockServer{ .kv = p1_kv.backend(), .fail_storage_calls = true };
+    var stats = Stats{};
+    {
+        var healer1 = DiskHealer{
+            .allocator = allocator,
+            .kv = local_kv.backend(),
+            .fetcher = mock1.fetcher(),
+            .state_root = p1_root,
+            .stats = &stats,
+            .parallel_fetches = 1,
+        };
+        defer healer1.deinit();
+        try std.testing.expectEqual(Outcome.stale, try healer1.run());
+    }
+    // Persisted `snap:hst:` marker MUST exist for `ah_contract`.
+    try std.testing.expect(try hasPersistedHealWork(allocator, local_kv.backend()));
+
+    // Pass 2 (brand new DiskHealer simulating repivot + restart to P2 where ONLY EOA changed,
+    // contract account leaf is already identical to P2!): MUST still heal `ah_contract` storage!
+    var mock2 = TestMockServer{ .kv = p2_kv.backend() };
+    {
+        var healer2 = DiskHealer{
+            .allocator = allocator,
+            .kv = local_kv.backend(),
+            .fetcher = mock2.fetcher(),
+            .state_root = p2_root,
+            .stats = &stats,
+            .parallel_fetches = 2,
+        };
+        defer healer2.deinit();
+        try std.testing.expectEqual(Outcome.healed, try healer2.run());
+    }
+    try std.testing.expect(!try hasPersistedHealWork(allocator, local_kv.backend()));
+
+    // Rebuilding ALL local tries from flat state MUST match P2 state_root byte-for-byte!
+    const rebuilt = try local_sink.buildLocalTries();
+    try std.testing.expectEqualSlices(u8, &p2_root, &rebuilt);
+
+    var check = std.ArrayList(u8){};
+    defer check.deinit(allocator);
+    const sk2 = flat_keys.storageKey(ah_contract, slot_k2);
+    try std.testing.expect(try local_kv.backend().get(.storage, &sk2, &check, allocator));
+    try std.testing.expectEqual(@as(u256, 3), try flat_codec.decodeSlotValue(check.items));
 }

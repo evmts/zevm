@@ -668,10 +668,15 @@ pub fn buildParallelNative(
     var top_kv_ops = std.ArrayListUnmanaged(kv_mod.Op).empty;
     defer top_kv_ops.deinit(allocator);
 
+    var seen_codes = std.AutoHashMapUnmanaged([32]u8, void).empty;
+    defer seen_codes.deinit(allocator);
     for (results, 0..) |res, i| {
         if (res.err) |e| return e;
         try missing_storage.appendSlice(allocator, res.missing_storage.items);
-        try missing_codes.appendSlice(allocator, res.missing_codes.items);
+        for (res.missing_codes.items) |ch| {
+            const gop = try seen_codes.getOrPut(allocator, ch);
+            if (!gop.found_existing) try missing_codes.append(allocator, ch);
+        }
         try all_acct_tables.appendSlice(allocator, res.acct_tables);
         try all_stor_tables.appendSlice(allocator, res.stor_tables);
         for (res.top_ops.items) |op| {
@@ -703,6 +708,154 @@ pub fn buildParallelNative(
         try kv.write(&.{.{ .column = .trie_accounts, .key = root_key.slice(), .value = root_rlp }}, true);
         break :blk node_codec.rootHashOfRlp(root_rlp);
     };
+    return .{
+        .root = root,
+        .missing_storage = try missing_storage.toOwnedSlice(allocator),
+        .missing_codes = try missing_codes.toOwnedSlice(allocator),
+    };
+}
+
+const VerifyShardResult = struct {
+    missing_storage: std.ArrayListUnmanaged(MissingStorage) = .empty,
+    missing_codes: std.ArrayListUnmanaged([32]u8) = .empty,
+    err: ?anyerror = null,
+
+    fn deinit(self: *VerifyShardResult, allocator: std.mem.Allocator) void {
+        self.missing_storage.deinit(allocator);
+        self.missing_codes.deinit(allocator);
+    }
+};
+
+const VerifyProgress = struct {
+    checked_accts: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+    contracts: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+    shards_done: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+    last_log_ms: std.atomic.Value(i64) = std.atomic.Value(i64).init(0),
+
+    fn maybeLog(self: *VerifyProgress) void {
+        const now = std.time.milliTimestamp();
+        const prev = self.last_log_ms.load(.monotonic);
+        if (now - prev < 5_000) return;
+        if (self.last_log_ms.cmpxchgWeak(prev, now, .monotonic, .monotonic) != null) return;
+        log.info(.p2p, "snap_progress stage=trie_verify checked_accts={} contracts={} shards_done={}/16", .{
+            self.checked_accts.load(.monotonic),
+            self.contracts.load(.monotonic),
+            self.shards_done.load(.monotonic),
+        });
+    }
+};
+
+fn verifyShardWorker(
+    allocator: std.mem.Allocator,
+    kv: kv_mod.KvBackend,
+    nibble: u8,
+    progress: *VerifyProgress,
+    out: *VerifyShardResult,
+) void {
+    out.* = verifyShardInner(allocator, kv, nibble, progress) catch |err| .{ .err = err };
+    _ = progress.shards_done.fetchAdd(1, .monotonic);
+    progress.maybeLog();
+}
+
+fn verifyShardInner(
+    allocator: std.mem.Allocator,
+    kv: kv_mod.KvBackend,
+    nibble: u8,
+    progress: *VerifyProgress,
+) !VerifyShardResult {
+    var res = VerifyShardResult{};
+    errdefer res.deinit(allocator);
+    var scratch = std.ArrayList(u8){};
+    defer scratch.deinit(allocator);
+    const code_cache = try allocator.create(CodePresenceCache);
+    defer allocator.destroy(code_cache);
+    code_cache.* = .{};
+
+    var start_key = [_]u8{0} ** 32;
+    start_key[0] = nibble << 4;
+    const it = try kv.iterate(allocator, .accounts, &start_key);
+    defer it.deinit();
+
+    var count: u64 = 0;
+    var contracts: u64 = 0;
+    while (try it.next()) |entry| {
+        if (entry.key.len != 32) return error.Corrupt;
+        if ((entry.key[0] >> 4) != nibble) break;
+        const ah = entry.key[0..32].*;
+        const acct = try flat_codec.decodeAccount(entry.value);
+        if (!std.mem.eql(u8, &acct.code_hash, &flat_codec.empty_code_hash)) {
+            if (!try code_cache.hasCode(kv, acct.code_hash, &scratch, allocator)) {
+                try res.missing_codes.append(allocator, acct.code_hash);
+            }
+        }
+        if (!std.mem.eql(u8, &acct.storage_root, &node_codec.empty_trie_root)) {
+            const root_sk = path_key.encodeStoragePath(ah, &.{});
+            const matches = if (try kv.get(.trie_storage, root_sk.slice(), &scratch, allocator))
+                std.mem.eql(u8, &node_codec.rootHashOfRlp(scratch.items), &acct.storage_root)
+            else
+                false;
+            if (!matches) {
+                try res.missing_storage.append(allocator, .{ .account_hash = ah, .storage_root = acct.storage_root });
+            }
+            contracts += 1;
+        }
+        count += 1;
+        if ((count & 0x3fff) == 0) {
+            _ = progress.checked_accts.fetchAdd(0x4000, .monotonic);
+            if (contracts > 0) {
+                _ = progress.contracts.fetchAdd(contracts, .monotonic);
+                contracts = 0;
+            }
+            progress.maybeLog();
+        }
+    }
+    _ = progress.checked_accts.fetchAdd(count & 0x3fff, .monotonic);
+    if (contracts > 0) _ = progress.contracts.fetchAdd(contracts, .monotonic);
+    return res;
+}
+
+/// Fast 16-way verifier for an already-completed `.trie_accounts` + `.trie_storage`
+/// build: returns `null` if `.trie_accounts` has no committed root node; otherwise
+/// checks every contract's persisted `.trie_storage` root and `.code` presence in
+/// parallel without re-scanning `.storage` or re-hashing any tries.
+pub fn verifyBuiltTries(allocator: std.mem.Allocator, kv: kv_mod.KvBackend) !?BuildResult {
+    var root_rlp = std.ArrayList(u8){};
+    defer root_rlp.deinit(allocator);
+    const root_key = path_key.encodePath(&.{});
+    if (!try kv.get(.trie_accounts, root_key.slice(), &root_rlp, allocator)) return null;
+    if (root_rlp.items.len == 0) return null;
+    const root = node_codec.rootHashOfRlp(root_rlp.items);
+
+    var results = [_]VerifyShardResult{.{}} ** 16;
+    defer for (&results) |*r| r.deinit(allocator);
+    var progress = VerifyProgress{};
+    var threads: [16]?std.Thread = .{null} ** 16;
+    for (0..16) |i| {
+        threads[i] = std.Thread.spawn(
+            .{},
+            verifyShardWorker,
+            .{ allocator, kv, @as(u8, @intCast(i)), &progress, &results[i] },
+        ) catch null;
+        if (threads[i] == null) verifyShardWorker(allocator, kv, @as(u8, @intCast(i)), &progress, &results[i]);
+    }
+    for (threads) |maybe_t| {
+        if (maybe_t) |t| t.join();
+    }
+
+    var missing_storage = std.ArrayListUnmanaged(MissingStorage).empty;
+    errdefer missing_storage.deinit(allocator);
+    var missing_codes = std.ArrayListUnmanaged([32]u8).empty;
+    errdefer missing_codes.deinit(allocator);
+    var seen_codes = std.AutoHashMapUnmanaged([32]u8, void).empty;
+    defer seen_codes.deinit(allocator);
+    for (results) |res| {
+        if (res.err) |e| return e;
+        try missing_storage.appendSlice(allocator, res.missing_storage.items);
+        for (res.missing_codes.items) |ch| {
+            const gop = try seen_codes.getOrPut(allocator, ch);
+            if (!gop.found_existing) try missing_codes.append(allocator, ch);
+        }
+    }
     return .{
         .root = root,
         .missing_storage = try missing_storage.toOwnedSlice(allocator),
@@ -1007,5 +1160,28 @@ test "snap_parallel_trie NativeFlatKv parallel L4 bulk load + monster-contract s
     while (try it_sref.next()) |entry| {
         try std.testing.expect(try reopened.backend().get(.trie_storage, entry.key, &out, allocator));
         try std.testing.expectEqualSlices(u8, entry.value, out.items);
+    }
+
+    // verifyBuiltTries on the cold-reopened L4 tries must match expected_root with 0 missing items,
+    // and must catch a corrupted contract storage root or deleted bytecode immediately.
+    {
+        var verified = (try verifyBuiltTries(allocator, reopened.backend())).?;
+        defer verified.deinit(allocator);
+        try std.testing.expectEqualSlices(u8, &expected_root, &verified.root);
+        try std.testing.expectEqual(@as(usize, 0), verified.missing_storage.len);
+        try std.testing.expectEqual(@as(usize, 0), verified.missing_codes.len);
+
+        // Delete monster contract's `.trie_storage` root and shared bytecode -> verifyBuiltTries detects both.
+        try reopened.backend().write(&.{
+            .{ .column = .trie_storage, .key = monster_sk.slice(), .value = null },
+            .{ .column = .code, .key = &code_hash, .value = null },
+        }, false);
+        var verified2 = (try verifyBuiltTries(allocator, reopened.backend())).?;
+        defer verified2.deinit(allocator);
+        try std.testing.expectEqual(@as(usize, 1), verified2.missing_storage.len);
+        try std.testing.expectEqualSlices(u8, &monster_ah, &verified2.missing_storage[0].account_hash);
+        // Shared bytecode across 33 contracts deduplicates to 1 missing_code entry!
+        try std.testing.expectEqual(@as(usize, 1), verified2.missing_codes.len);
+        try std.testing.expectEqualSlices(u8, &code_hash, &verified2.missing_codes[0]);
     }
 }
