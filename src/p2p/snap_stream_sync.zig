@@ -353,7 +353,7 @@ const StreamSyncer = struct {
     fn buildAndHeal(self: *StreamSyncer) !void {
         self.setPhase(.trie_build);
         var build_res = if (self.options.parallel_workers > 1)
-            try snap_parallel_trie.buildParallel(self.allocator, self.host.node.kv)
+            try snap_parallel_trie.buildParallelNative(self.allocator, self.host.node.kv, self.host.kv)
         else
             snap_parallel_trie.BuildResult{ .root = try self.host.node.snap_sink.buildLocalTries() };
         defer build_res.deinit(self.allocator);

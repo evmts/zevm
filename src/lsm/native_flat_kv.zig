@@ -80,6 +80,7 @@ pub const NativeFlatKv = struct {
     compactor_mutex: std.Thread.Mutex = .{},
     compactor_cond: std.Thread.Condition = .{},
     compactor_stop: bool = false,
+    compactor_stop_atomic: std.atomic.Value(bool) = .init(false),
     compactor_needed: bool = false,
     compactor_thread: ?std.Thread = null,
     visible_seq: std.atomic.Value(u64) = .init(0),
@@ -184,9 +185,14 @@ pub const NativeFlatKv = struct {
         self.visible_seq.store(reader.applied, .release);
     }
 
+    pub fn isCompactorStopping(self: *const Self) bool {
+        return self.compactor_stop_atomic.load(.acquire);
+    }
+
     /// Every iterator must be gone. Later backend calls return `error.Closed`.
     pub fn deinit(self: *Self) void {
         if (self.compactor_thread) |thread| {
+            self.compactor_stop_atomic.store(true, .release);
             self.compactor_mutex.lock();
             self.compactor_stop = true;
             self.compactor_cond.broadcast();
@@ -427,7 +433,9 @@ pub const NativeFlatKv = struct {
                 var did_work = false;
                 for (0..kv.Column.count) |column| {
                     const worked = self.compactBackgroundStep(column) catch |err| blk: {
-                        log.warn(.lsm, "bg_compaction_failed column={} error={s}", .{ column, @errorName(err) });
+                        if (err != error.Interrupted) {
+                            log.warn(.lsm, "bg_compaction_failed column={} error={s}", .{ column, @errorName(err) });
+                        }
                         break :blk false;
                     };
                     if (worked) did_work = true;
@@ -576,6 +584,165 @@ pub const NativeFlatKv = struct {
         self.state_lock.unlock();
         replaced.release();
     }
+
+    /// Empties `column` cleanly (memtable + all SSTable levels) in preparation
+    /// for parallel zero-compaction L4 bulk ingestion (`BulkShardWriter`).
+    pub fn resetColumnForBulk(self: *Self, column: kv.Column) !void {
+        const col = @intFromEnum(column);
+        self.write_mutex.lock();
+        defer self.write_mutex.unlock();
+        if (self.closed) return error.Closed;
+
+        const fresh_version = try version_mod.Version.create(self.allocator);
+        errdefer fresh_version.release();
+        const fresh_memory = try memtable.Memtable.create(self.allocator);
+        errdefer fresh_memory.release();
+
+        self.version_mutex.lock();
+        defer self.version_mutex.unlock();
+        const old_version = self.columns[col].version;
+        for (old_version.levels) |level_tables| {
+            try self.retired.ensureUnusedCapacity(self.allocator, level_tables.len);
+            for (level_tables) |t| {
+                t.refs.retain();
+                self.retired.appendAssumeCapacity(t);
+            }
+        }
+        self.install(col, fresh_version, fresh_memory);
+        try self.publishManifestLocked();
+    }
+
+    /// Atomically installs non-overlapping sorted SSTables produced in parallel
+    /// by `BulkShardWriter` directly into the bottom level (L4) with zero WAL
+    /// write amplification and zero L0->L3 compaction.
+    pub fn installBulkLevel4(self: *Self, column: kv.Column, tables: []const *sstable.Table) !void {
+        if (tables.len == 0) return;
+        const col = @intFromEnum(column);
+        try durable.syncDir(self.columns[col].dir);
+        self.version_mutex.lock();
+        defer self.version_mutex.unlock();
+        const derived = try self.columns[col].version.derive(&.{}, tables, version_mod.level_count - 1);
+        self.install(col, derived, null);
+        try self.publishManifestLocked();
+    }
+
+    /// Lock-free per-shard streaming SSTable writer for parallel L4 bulk load.
+    /// Each shard writes strictly ascending, mutually disjoint key ranges directly
+    /// into `<datadir>/kv/<column>/<id>.sst` without touching `write_mutex` or WAL.
+    pub const BulkShardWriter = struct {
+        const ActiveFile = struct {
+            id: u64,
+            file: std.fs.File,
+            arena: std.heap.ArenaAllocator,
+            writer: sstable.TableWriter,
+        };
+
+        store: *NativeFlatKv,
+        column: usize,
+        target_table_bytes: u64,
+        tables: std.ArrayListUnmanaged(*sstable.Table) = .empty,
+        active: ?*ActiveFile = null,
+        has_prev: bool = false,
+        prev_key: [65]u8 = undefined,
+        prev_len: u8 = 0,
+
+        pub fn init(store: *NativeFlatKv, column: kv.Column, target_table_bytes: u64) BulkShardWriter {
+            return .{
+                .store = store,
+                .column = @intFromEnum(column),
+                .target_table_bytes = @max(target_table_bytes, 64 * 1024),
+            };
+        }
+
+        pub fn deinit(self: *BulkShardWriter) void {
+            if (self.active) |act| {
+                act.file.close();
+                sstable.deleteFile(self.store.columns[self.column].dir, act.id);
+                act.arena.deinit();
+                self.store.allocator.destroy(act);
+                self.active = null;
+            }
+            for (self.tables.items) |t| {
+                t.obsolete.store(true, .release);
+                t.release();
+            }
+            self.tables.deinit(self.store.allocator);
+        }
+
+        pub fn putSorted(self: *BulkShardWriter, key: []const u8, value: []const u8) !void {
+            if (key.len > self.prev_key.len) return error.KeyTooLong;
+            if (self.has_prev and block.order(self.prev_key[0..self.prev_len], key) != .lt) {
+                return error.Corrupt;
+            }
+            const act = self.active orelse try self.openNext();
+            try act.writer.add(key, value);
+            @memcpy(self.prev_key[0..key.len], key);
+            self.prev_len = @intCast(key.len);
+            self.has_prev = true;
+            if (act.writer.offset + act.writer.data.bytes.items.len >= self.target_table_bytes) {
+                try self.closeActive();
+            }
+        }
+
+        /// Finalizes any open SSTable and transfers ownership of all built tables
+        /// to the caller (caller releases each `*sstable.Table` and frees the slice).
+        pub fn finish(self: *BulkShardWriter) ![]*sstable.Table {
+            if (self.active != null) try self.closeActive();
+            return try self.tables.toOwnedSlice(self.store.allocator);
+        }
+
+        fn openNext(self: *BulkShardWriter) !*ActiveFile {
+            const alloc = self.store.allocator;
+            const id = self.store.next_table_id.fetchAdd(1, .acq_rel);
+            const dir = self.store.columns[self.column].dir;
+            var name: sstable.NameBuffer = undefined;
+            const file = try dir.createFile(sstable.fileName(&name, id), .{});
+            errdefer {
+                file.close();
+                sstable.deleteFile(dir, id);
+            }
+            const act = try alloc.create(ActiveFile);
+            errdefer alloc.destroy(act);
+            act.* = .{
+                .id = id,
+                .file = file,
+                .arena = std.heap.ArenaAllocator.init(alloc),
+                .writer = undefined,
+            };
+            errdefer act.arena.deinit();
+            const io_buf = try act.arena.allocator().alloc(u8, 256 * 1024);
+            act.writer = .{
+                .allocator = act.arena.allocator(),
+                .out = act.file.writer(io_buf),
+                .block_bytes = self.store.options.block_bytes,
+            };
+            self.active = act;
+            return act;
+        }
+
+        fn closeActive(self: *BulkShardWriter) !void {
+            const act = self.active orelse return;
+            self.active = null;
+            const alloc = self.store.allocator;
+            const dir = self.store.columns[self.column].dir;
+            var keep_file = false;
+            var file_closed = false;
+            defer {
+                if (!file_closed) act.file.close();
+                if (!keep_file) sstable.deleteFile(dir, act.id);
+                act.arena.deinit();
+                alloc.destroy(act);
+            }
+            try act.writer.finish();
+            try durable.syncFile(act.file, self.store.options.full_sync);
+            act.file.close();
+            file_closed = true;
+            keep_file = true;
+            try self.tables.ensureUnusedCapacity(alloc, 1);
+            const tbl = try sstable.Table.open(alloc, dir, @intCast(self.column), act.id);
+            self.tables.appendAssumeCapacity(tbl);
+        }
+    };
 };
 
 /// Stable view of one column. Takes no lock while iterating.

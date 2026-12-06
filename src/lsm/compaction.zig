@@ -104,7 +104,10 @@ pub fn writeTables(
         out.tables.deinit(store.allocator);
     }
     var pending = try out.nextLive(source);
-    while (pending) |first| pending = try out.writeTable(source, first);
+    while (pending) |first| {
+        if (store.isCompactorStopping()) return error.Interrupted;
+        pending = try out.writeTable(source, first);
+    }
     if (out.tables.items.len > 0) try durable.syncDir(store.columns[column].dir);
     return out.tables.toOwnedSlice(store.allocator);
 }
