@@ -9,7 +9,7 @@
 ;; Method  : assert hypotheses and NOT(claim). Expected `unsat`: no
 ;;           counterexample exists over the full bit-precise input space.
 ;; Modeled Zig source:
-;; --- src/rpc/handlers/full_chain_fallback.zig:266 (bloomContainsBytes)
+;; --- src/rpc/handlers/full_chain_fallback.zig:353 (bloomContainsBytes)
 ;;   | fn bloomContainsBytes(bloom: *const [256]u8, input: []const u8) bool {
 ;;   |     var digest: [32]u8 = undefined;
 ;;   |     std.crypto.hash.sha3.Keccak256.hash(input, &digest, .{});

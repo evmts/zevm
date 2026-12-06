@@ -262,6 +262,7 @@ npm/platforms/*/LICENSE
 /npm/zevm/src/zevm.wasm
 /npm/zevm/src/zevm-light.wasm
 /spec/lean/.lake/
+/verify/lean/.lake/
 
 # Uphill generated reports
 .uphill/
