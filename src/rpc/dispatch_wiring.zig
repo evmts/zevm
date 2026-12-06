@@ -25,7 +25,9 @@ const runtime_mod = @import("../node/runtime.zig");
 const runtime_full = if (runtime_mod.NodeRuntime.full_node_enabled)
     @import("../node/runtime_full.zig")
 else
-    struct {};
+    struct {
+        pub const enabled = false;
+    };
 const light_query = @import("../light_query.zig");
 const light_follow = @import("../light_follow.zig");
 const simulation = @import("handlers/simulation.zig");

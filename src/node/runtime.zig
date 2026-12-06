@@ -1050,8 +1050,8 @@ pub const NodeRuntime = struct {
     /// Current snap-sync phase (0=idle, 1=waiting_peers, 2=accounts, 3=storage_and_code,
     /// 4=trie_build, 5=healing, 6=adopting, 7=synced, 8=error).
     snap_phase: std.atomic.Value(u8) = std.atomic.Value(u8).init(0),
-    /// Live snap-sync counters (omitted from wasm32 light builds which lack 64-bit atomics).
-    snap_stats: if (light_only_build) void else SnapSyncStats = if (light_only_build) {} else .{},
+    /// Live snap-sync counters (omitted from wasm32 builds which lack 64-bit atomics).
+    snap_stats: if (full_node_enabled) SnapSyncStats else void = if (full_node_enabled) .{} else {},
     /// Bounded cache of serialized JSON for immutable blocks keyed by
     /// `(block_hash, requests_hash, full_txs, execution_api_timestamps)`.
     block_json_cache: BlockJsonCache = .{},
@@ -1060,7 +1060,7 @@ pub const NodeRuntime = struct {
     full: if (light_only_build) void else ?*runtime_full.FullNodeHost = if (light_only_build) {} else null,
     /// Stable storage for the `FlatStateBackend` attached to `replay_state_cache`
     /// during O(log N) historical reads (`eth_call`, `debug_traceCall`, etc.).
-    replay_flat_backend: if (light_only_build) void else ?runtime_full.state_backend.FlatStateBackend = if (light_only_build) {} else null,
+    replay_flat_backend: if (full_node_enabled) ?runtime_full.state_backend.FlatStateBackend else void = if (full_node_enabled) null else {},
 
     pub const SnapPhase = enum(u8) {
         idle = 0,

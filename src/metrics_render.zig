@@ -7,10 +7,14 @@ const otel = @import("otel.zig");
 const shadow_diff = @import("rpc/shadow_diff.zig");
 const runtime_mod = @import("node/runtime.zig");
 
-var process_start_ts = std.atomic.Value(i64).init(0);
+var process_start_ts = if (builtin.target.cpu.arch.isWasm()) @as(i64, 0) else std.atomic.Value(i64).init(0);
 
 /// Returns a process-wide Unix start timestamp shared across `/healthz`, `/metrics`, and RPC.
 pub fn processStartTs() i64 {
+    if (comptime builtin.target.cpu.arch.isWasm()) {
+        if (process_start_ts == 0) process_start_ts = std.time.timestamp();
+        return process_start_ts;
+    }
     const existing = process_start_ts.load(.acquire);
     if (existing != 0) return existing;
     const now_s = std.time.timestamp();
