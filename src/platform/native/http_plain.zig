@@ -1,15 +1,18 @@
 //! Connect-bounded plain HTTP/1.1 client for `NativeHttpTransport`.
 //!
 //! Enforces `total_timeout_ms` across TCP connection establishment (via
-//! non-blocking `connect` + `poll`), request transmission, header reception,
-//! and response body streaming (`Content-Length`, `Transfer-Encoding: chunked`,
-//! or `Connection: close`), with `redirect_behavior = .unhandled` and strict
-//! `max_response_bytes` bounding.
+//! non-blocking `connect` + `poll` for IPv4, IPv6, and `localhost`), request
+//! transmission, header reception, and response body streaming (`Content-Length`,
+//! `Transfer-Encoding: chunked`, or `Connection: close`), with
+//! `redirect_behavior = .unhandled`, strict wire-memory bounds, and premature-EOF
+//! detection. Note: non-literal DNS resolution uses the OS resolver synchronously.
 const std = @import("std");
 const builtin = @import("builtin");
 const platform_http = @import("../http.zig");
 
 const MAX_HEADER_BYTES: usize = 64 * 1024;
+const MAX_CHUNK_LINE_BYTES: usize = 128;
+const MAX_CHUNK_FRAMING_OVERHEAD: usize = 64 * 1024;
 
 pub fn send(
     allocator: std.mem.Allocator,
@@ -21,15 +24,23 @@ pub fn send(
     const budget_ns = @as(u64, req.total_timeout_ms) * std.time.ns_per_ms;
     const host_comp = uri.host orelse return error.InvalidUrl;
     var host_buf: [256]u8 = undefined;
-    const host = host_comp.toRaw(&host_buf) catch return error.InvalidUrl;
+    const raw_host = host_comp.toRaw(&host_buf) catch return error.InvalidUrl;
+    const dial_host = stripIpv6Brackets(raw_host);
     const port: u16 = uri.port orelse 80;
 
-    const stream = try connectHostBounded(allocator, host, port, &timer, budget_ns);
+    const stream = try connectHostBounded(allocator, dial_host, port, &timer, budget_ns);
     defer stream.close();
     try setSocketTimeouts(stream.handle, req.idle_timeout_ms, &timer, budget_ns);
 
-    try writeHttpRequest(allocator, stream, uri, host, port, req, &timer, budget_ns);
+    try writeHttpRequest(allocator, stream, uri, raw_host, port, req, &timer, budget_ns);
     return readHttpResponse(allocator, stream, req.max_response_bytes, &timer, budget_ns);
+}
+
+fn stripIpv6Brackets(host: []const u8) []const u8 {
+    if (host.len >= 2 and host[0] == '[' and host[host.len - 1] == ']') {
+        return host[1 .. host.len - 1];
+    }
+    return host;
 }
 
 fn connectHostBounded(
@@ -128,7 +139,7 @@ fn writeHttpRequest(
     allocator: std.mem.Allocator,
     stream: std.net.Stream,
     uri: std.Uri,
-    host: []const u8,
+    host_header: []const u8,
     port: u16,
     req: platform_http.Request,
     timer: *std.time.Timer,
@@ -151,7 +162,13 @@ fn writeHttpRequest(
         const raw_q = q.toRaw(&qbuf) catch return error.InvalidUrl;
         try w.print("?{s}", .{raw_q});
     }
-    try w.print(" HTTP/1.1\r\nHost: {s}:{d}\r\nConnection: close\r\nAccept-Encoding: identity\r\n", .{ host, port });
+    const needs_brackets = std.mem.indexOfScalar(u8, host_header, ':') != null and
+        !std.mem.startsWith(u8, host_header, "[");
+    if (needs_brackets) {
+        try w.print(" HTTP/1.1\r\nHost: [{s}]:{d}\r\nConnection: close\r\nAccept-Encoding: identity\r\n", .{ host_header, port });
+    } else {
+        try w.print(" HTTP/1.1\r\nHost: {s}:{d}\r\nConnection: close\r\nAccept-Encoding: identity\r\n", .{ host_header, port });
+    }
 
     var has_content_len = false;
     for (req.headers) |hdr| {
@@ -266,8 +283,14 @@ fn readUnchunkedBody(
             if (timer.read() >= budget_ns or err == error.WouldBlock) return error.UpstreamTimeout;
             return error.NetworkFailed;
         };
-        if (n == 0) break;
-        if (body.items.len + n > max_body_bytes) return error.ResponseTooLarge;
+        if (n == 0) {
+            // Premature EOF before declared Content-Length must be rejected as truncated!
+            if (content_length) |cl| {
+                if (body.items.len < cl) return error.InvalidResponse;
+            }
+            break;
+        }
+        if (n > max_body_bytes - body.items.len) return error.ResponseTooLarge;
         try body.appendSlice(allocator, tmp[0..n]);
     }
     return body.toOwnedSlice(allocator);
@@ -281,8 +304,10 @@ fn readChunkedBody(
     timer: *std.time.Timer,
     budget_ns: u64,
 ) platform_http.Error![]u8 {
+    const wire_cap = max_body_bytes +| MAX_CHUNK_FRAMING_OVERHEAD;
     var buf = std.ArrayList(u8){};
     defer buf.deinit(allocator);
+    if (initial.len > wire_cap) return error.ResponseTooLarge;
     try buf.appendSlice(allocator, initial);
 
     var decoded = std.ArrayList(u8){};
@@ -291,32 +316,47 @@ fn readChunkedBody(
     var tmp: [8192]u8 = undefined;
 
     while (true) {
+        // Discard already-consumed framing bytes so wire memory stays strictly bounded.
+        if (pos >= 4096) {
+            const rem = buf.items.len - pos;
+            if (rem > 0) std.mem.copyForwards(u8, buf.items[0..rem], buf.items[pos..]);
+            buf.shrinkRetainingCapacity(rem);
+            pos = 0;
+        }
         while (std.mem.indexOfPos(u8, buf.items, pos, "\r\n") == null) {
+            if (buf.items.len - pos > MAX_CHUNK_LINE_BYTES) return error.InvalidResponse;
             try waitReadable(stream.handle, timer, budget_ns);
             const n = stream.read(&tmp) catch |err| {
                 if (timer.read() >= budget_ns or err == error.WouldBlock) return error.UpstreamTimeout;
                 return error.NetworkFailed;
             };
             if (n == 0) return error.InvalidResponse;
+            if (n > wire_cap -| buf.items.len) return error.ResponseTooLarge;
             try buf.appendSlice(allocator, tmp[0..n]);
         }
         const crlf = std.mem.indexOfPos(u8, buf.items, pos, "\r\n").?;
         const line = buf.items[pos..crlf];
+        if (line.len > MAX_CHUNK_LINE_BYTES) return error.InvalidResponse;
         const semi = std.mem.indexOfScalar(u8, line, ';') orelse line.len;
         const size_str = std.mem.trim(u8, line[0..semi], " \t");
         const chunk_len = std.fmt.parseInt(usize, size_str, 16) catch return error.InvalidResponse;
         pos = crlf + 2;
         if (chunk_len == 0) break;
-        if (decoded.items.len + chunk_len > max_body_bytes) return error.ResponseTooLarge;
+        // Overflow-safe check: prevents `decoded.items.len + chunk_len` wrapping or panicking in ReleaseSafe!
+        if (chunk_len > max_body_bytes - decoded.items.len) return error.ResponseTooLarge;
 
-        while (buf.items.len < pos + chunk_len + 2) {
+        while (buf.items.len - pos < chunk_len + 2) {
             try waitReadable(stream.handle, timer, budget_ns);
             const n = stream.read(&tmp) catch |err| {
                 if (timer.read() >= budget_ns or err == error.WouldBlock) return error.UpstreamTimeout;
                 return error.NetworkFailed;
             };
             if (n == 0) return error.InvalidResponse;
+            if (n > wire_cap -| buf.items.len) return error.ResponseTooLarge;
             try buf.appendSlice(allocator, tmp[0..n]);
+        }
+        if (buf.items[pos + chunk_len] != '\r' or buf.items[pos + chunk_len + 1] != '\n') {
+            return error.InvalidResponse;
         }
         try decoded.appendSlice(allocator, buf.items[pos .. pos + chunk_len]);
         pos += chunk_len + 2;
@@ -333,11 +373,11 @@ fn waitReadable(fd: std.posix.socket_t, timer: *std.time.Timer, budget_ns: u64) 
     if (ready == 0) return error.UpstreamTimeout;
 }
 
-test "http_plain enforces total_timeout_ms during connect and body read, and decodes chunked responses" {
+test "http_plain enforces connect timeout, rejects hostile chunk overflow/long line/premature EOF, and handles chunked + IPv6" {
     if (comptime builtin.os.tag == .wasi or builtin.target.cpu.arch.isWasm()) return;
     const allocator = std.testing.allocator;
 
-    // 1. Unroutable TEST-NET-1 IP must fail within total_timeout_ms (not block 75s on OS SYN timeout).
+    // 1. Unroutable TEST-NET-1 IP must fail within total_timeout_ms.
     {
         var t = try std.time.Timer.start();
         const uri = try std.Uri.parse("http://192.0.2.1:8545/");
@@ -352,7 +392,7 @@ test "http_plain enforces total_timeout_ms during connect and body read, and dec
         try std.testing.expect(elapsed_ms < 1500);
     }
 
-    // 2. Chunked HTTP/1.1 response decodes cleanly.
+    // 2. Live loopback mock testing: valid chunked, hostile ffffffffffffffff overflow, oversized chunk line, premature EOF.
     const addr = try std.net.Address.parseIp("127.0.0.1", 0);
     var srv = try addr.listen(.{ .reuse_address = true });
     defer srv.deinit();
@@ -360,14 +400,19 @@ test "http_plain enforces total_timeout_ms during connect and body read, and dec
     const Worker = struct {
         server: *std.net.Server,
         fn run(self: *@This()) void {
-            const conn = self.server.accept() catch return;
-            defer conn.stream.close();
-            var rbuf: [1024]u8 = undefined;
-            _ = conn.stream.read(&rbuf) catch return;
-            conn.stream.writeAll(
-                "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n" ++
-                    "5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n",
-            ) catch return;
+            const payloads = [_][]const u8{
+                "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n",
+                "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n1\r\nA\r\nffffffffffffffff\r\n",
+                "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n" ++ ("0" ** 200) ++ "\r\n",
+                "HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\nshort",
+            };
+            for (payloads) |p| {
+                const conn = self.server.accept() catch return;
+                defer conn.stream.close();
+                var rbuf: [1024]u8 = undefined;
+                _ = conn.stream.read(&rbuf) catch return;
+                conn.stream.writeAll(p) catch return;
+            }
         }
     };
     var w = Worker{ .server = &srv };
@@ -375,15 +420,42 @@ test "http_plain enforces total_timeout_ms during connect and body read, and dec
     defer th.join();
 
     var ubuf: [64]u8 = undefined;
-    const url = try std.fmt.bufPrint(&ubuf, "http://127.0.0.1:{d}/chunked", .{port});
+    const url = try std.fmt.bufPrint(&ubuf, "http://127.0.0.1:{d}/test", .{port});
     const uri = try std.Uri.parse(url);
-    var resp = try send(allocator, uri, .{
+
+    // 2a. Valid chunked
+    var ok_resp = try send(allocator, uri, .{ .method = .GET, .url = url, .idle_timeout_ms = 2000, .total_timeout_ms = 2000 }, try std.time.Timer.start());
+    defer ok_resp.deinit(allocator);
+    try std.testing.expectEqualStrings("hello world", ok_resp.body);
+
+    // 2b. Hostile ffffffffffffffff chunk size MUST return ResponseTooLarge (never panic!)
+    try std.testing.expectError(error.ResponseTooLarge, send(allocator, uri, .{
         .method = .GET,
         .url = url,
+        .max_response_bytes = 1024,
         .idle_timeout_ms = 2000,
         .total_timeout_ms = 2000,
-    }, try std.time.Timer.start());
-    defer resp.deinit(allocator);
-    try std.testing.expectEqual(@as(u16, 200), resp.status);
-    try std.testing.expectEqualStrings("hello world", resp.body);
+    }, try std.time.Timer.start()));
+
+    // 2c. Oversized chunk-size line MUST return InvalidResponse
+    try std.testing.expectError(error.InvalidResponse, send(allocator, uri, .{
+        .method = .GET,
+        .url = url,
+        .max_response_bytes = 1024,
+        .idle_timeout_ms = 2000,
+        .total_timeout_ms = 2000,
+    }, try std.time.Timer.start()));
+
+    // 2d. Truncated Content-Length premature EOF MUST return InvalidResponse
+    try std.testing.expectError(error.InvalidResponse, send(allocator, uri, .{
+        .method = .GET,
+        .url = url,
+        .max_response_bytes = 1024,
+        .idle_timeout_ms = 2000,
+        .total_timeout_ms = 2000,
+    }, try std.time.Timer.start()));
+
+    // 3. IPv6 bracket stripping helper sanity check.
+    try std.testing.expectEqualStrings("::1", stripIpv6Brackets("[::1]"));
+    try std.testing.expectEqualStrings("127.0.0.1", stripIpv6Brackets("127.0.0.1"));
 }

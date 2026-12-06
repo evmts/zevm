@@ -146,21 +146,29 @@ fn compareBatchById(
         const method = req_methods.get(key) orelse "batch_item";
         if (isSkippedMethod(method)) continue;
         try z_seen.put(arena, key, {});
+        const item_label = if (opts.include_values)
+            try std.fmt.allocPrint(arena, "$[id={s}]", .{key})
+        else
+            try std.fmt.allocPrint(arena, "$[idx={d}]", .{idx});
         const gi = g_by_id.get(key) orelse {
-            try appendDiff(arena, diffs, "$[id={s}]: present in zevm but missing in geth", .{key});
+            try appendDiff(arena, diffs, "{s}: present in zevm but missing in geth", .{item_label});
             continue;
         };
-        const path = try std.fmt.allocPrint(arena, "$[id={s}]", .{key});
-        try compareEnvelopes(arena, method, gi, zi, path, diffs, out_pairs, opts);
+        try compareEnvelopes(arena, method, gi, zi, item_label, diffs, out_pairs, opts);
     }
 
     var git = g_by_id.iterator();
-    while (git.next()) |entry| {
+    var g_idx: usize = 0;
+    while (git.next()) |entry| : (g_idx += 1) {
         const key = entry.key_ptr.*;
         const method = req_methods.get(key) orelse "batch_item";
         if (isSkippedMethod(method)) continue;
         if (!z_seen.contains(key)) {
-            try appendDiff(arena, diffs, "$[id={s}]: present in geth but missing in zevm", .{key});
+            if (opts.include_values) {
+                try appendDiff(arena, diffs, "$[id={s}]: present in geth but missing in zevm", .{key});
+            } else {
+                try appendDiff(arena, diffs, "$[geth_idx={d}]: present in geth but missing in zevm", .{g_idx});
+            }
         }
     }
 }
@@ -347,7 +355,8 @@ fn diffObjects(
     while (git.next()) |e| {
         if (diffs.items.len >= MAX_DIFFS_COLLECTED) return;
         const k = e.key_ptr.*;
-        const next = try std.fmt.allocPrint(arena, "{s}.{s}", .{ path, k });
+        const safe_k = formatPathKey(arena, k, opts.include_values);
+        const next = try std.fmt.allocPrint(arena, "{s}.{s}", .{ path, safe_k });
         const zv = zo.get(k) orelse {
             if (isOptionalNullEngineField(method, k, e.value_ptr.*)) continue;
             try appendDiff(arena, diffs, "{s}: missing in zevm", .{next});
@@ -364,9 +373,26 @@ fn diffObjects(
         const k = e.key_ptr.*;
         if (!go.contains(k)) {
             if (isOptionalNullEngineField(method, k, e.value_ptr.*)) continue;
-            try appendDiff(arena, diffs, "{s}.{s}: unexpected extra field in zevm", .{ path, k });
+            const safe_k = formatPathKey(arena, k, opts.include_values);
+            try appendDiff(arena, diffs, "{s}.{s}: unexpected extra field in zevm", .{ path, safe_k });
         }
     }
+}
+
+fn formatPathKey(arena: std.mem.Allocator, k: []const u8, include_values: bool) []const u8 {
+    if (include_values) return k;
+    if (k.len > 0 and k.len <= 32) {
+        var safe = true;
+        for (k) |c| {
+            if (!std.ascii.isAlphanumeric(c) and c != '_') {
+                safe = false;
+                break;
+            }
+        }
+        if (safe) return k;
+    }
+    var d: [8]u8 = undefined;
+    return std.fmt.allocPrint(arena, "key_{s}", .{shortDigestHex(&d, k)}) catch "key_redacted";
 }
 
 fn isOptionalNullEngineField(method: []const u8, key: []const u8, val: std.json.Value) bool {
@@ -458,7 +484,7 @@ pub fn redactForDiagnostics(arena: std.mem.Allocator, raw: []const u8, max_len: 
             shortDigestHex(&d, raw),
         }) catch "{\"redacted\":\"non-json\"}";
     };
-    const sanitized = redactJsonValue(arena, parsed, null, 0) catch return "{\"redacted\":true}";
+    const sanitized = redactJsonValue(arena, parsed, null, null, 0) catch return "{\"redacted\":true}";
     var out = std.Io.Writer.Allocating.init(arena);
     std.json.Stringify.value(sanitized, .{}, &out.writer) catch return "{\"redacted\":true}";
     if (out.written().len <= max_len) return out.written();
@@ -469,20 +495,30 @@ pub fn redactForDiagnostics(arena: std.mem.Allocator, raw: []const u8, max_len: 
     }) catch "{\"redacted\":\"oversized\"}";
 }
 
-fn redactJsonValue(arena: std.mem.Allocator, val: std.json.Value, parent_key: ?[]const u8, depth: usize) !std.json.Value {
+fn redactJsonValue(
+    arena: std.mem.Allocator,
+    val: std.json.Value,
+    parent_key: ?[]const u8,
+    grandparent_key: ?[]const u8,
+    depth: usize,
+) !std.json.Value {
     if (depth > 8) return .{ .string = "[depth-redacted]" };
     return switch (val) {
         .string => |s| blk: {
-            if (parent_key) |k| {
-                if (isSafeMetadataKey(k) and s.len <= 64) break :blk val;
-            }
+            if (isAllowedEnvelopeMetadata(parent_key, grandparent_key, depth, s)) break :blk val;
             var d: [8]u8 = undefined;
             break :blk .{ .string = try std.fmt.allocPrint(arena, "[redacted len={d} sha256={s}]", .{ s.len, shortDigestHex(&d, s) }) };
+        },
+        .integer, .float, .number_string => blk: {
+            if (parent_key) |k| {
+                if (depth <= 2 and (std.mem.eql(u8, k, "code") or std.mem.eql(u8, k, "id"))) break :blk val;
+            }
+            break :blk .{ .string = "[redacted number]" };
         },
         .array => |arr| blk: {
             var copy = std.json.Array.init(arena);
             const cap = @min(arr.items.len, 32);
-            for (arr.items[0..cap]) |item| try copy.append(try redactJsonValue(arena, item, null, depth + 1));
+            for (arr.items[0..cap]) |item| try copy.append(try redactJsonValue(arena, item, null, parent_key, depth + 1));
             if (arr.items.len > cap) {
                 try copy.append(.{ .string = try std.fmt.allocPrint(arena, "[+{d} items redacted]", .{arr.items.len - cap}) });
             }
@@ -493,10 +529,14 @@ fn redactJsonValue(arena: std.mem.Allocator, val: std.json.Value, parent_key: ?[
             var it = obj.iterator();
             while (it.next()) |e| {
                 const k = e.key_ptr.*;
+                const out_key = if (depth == 0 or (depth == 1 and (std.mem.eql(u8, parent_key orelse "", "error") or std.mem.eql(u8, parent_key orelse "", "result"))))
+                    k
+                else
+                    formatPathKey(arena, k, false);
                 if (isSensitiveKey(k)) {
-                    try copy.put(k, .{ .string = "[REDACTED]" });
+                    try copy.put(out_key, .{ .string = "[REDACTED]" });
                 } else {
-                    try copy.put(k, try redactJsonValue(arena, e.value_ptr.*, k, depth + 1));
+                    try copy.put(out_key, try redactJsonValue(arena, e.value_ptr.*, k, parent_key, depth + 1));
                 }
             }
             break :blk .{ .object = copy };
@@ -505,10 +545,17 @@ fn redactJsonValue(arena: std.mem.Allocator, val: std.json.Value, parent_key: ?[
     };
 }
 
-fn isSafeMetadataKey(key: []const u8) bool {
-    const names = [_][]const u8{ "jsonrpc", "method", "status" };
-    for (names) |n| {
-        if (std.mem.eql(u8, key, n)) return true;
+fn isAllowedEnvelopeMetadata(parent_key: ?[]const u8, grandparent_key: ?[]const u8, depth: usize, s: []const u8) bool {
+    const k = parent_key orelse return false;
+    if (s.len > 64) return false;
+    // Top-level JSON-RPC envelope fields only (depth 1 for object, depth 2 for batch item).
+    if (depth <= 2 and (std.mem.eql(u8, k, "jsonrpc") or std.mem.eql(u8, k, "method"))) {
+        return grandparent_key == null;
+    }
+    // Engine payloadStatus.status enum value only.
+    if (std.mem.eql(u8, k, "status") and std.mem.eql(u8, grandparent_key orelse "", "payloadStatus")) {
+        return std.mem.eql(u8, s, "VALID") or std.mem.eql(u8, s, "INVALID") or
+            std.mem.eql(u8, s, "SYNCING") or std.mem.eql(u8, s, "ACCEPTED");
     }
     return false;
 }

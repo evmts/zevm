@@ -3,7 +3,8 @@
 //! Serves Prometheus `/metrics`, `/healthz`, `/readyz`, `/debug/telemetry`,
 //! `/debug/trace` (Chrome Trace / Perfetto), `/debug/otel` (OTLP/JSON),
 //! `/debug/storage`, and `/debug/shadow` with fragmented-read framing,
-//! bounded total deadlines, loopback `Host` validation, and HEAD support.
+//! bounded total read/write deadlines, parsed-address loopback `Host`
+//! validation, wildcard-safe shutdown wakeup, and HEAD support.
 const std = @import("std");
 const builtin = @import("builtin");
 const zevm_build_options = @import("zevm_build_options");
@@ -62,13 +63,17 @@ pub const MetricsServer = struct {
             .allocator = allocator,
             .runtime = runtime,
             .server = srv,
-            .loopback_bound = isLoopbackName(host),
+            .loopback_bound = isLoopbackAddress(srv.listen_address),
             .start_ts_s = render.processStartTs(),
         };
     }
 
     pub fn port(self: *const MetricsServer) u16 {
         return self.server.listen_address.getPort();
+    }
+
+    pub fn isLoopbackBound(self: *const MetricsServer) bool {
+        return self.loopback_bound;
     }
 
     pub fn start(self: *MetricsServer) !void {
@@ -88,7 +93,8 @@ pub const MetricsServer = struct {
     }
 
     fn wakeAcceptLoop(self: *MetricsServer) void {
-        const wake = std.net.tcpConnectToAddress(self.server.listen_address) catch return;
+        const target = connectableWakeAddress(self.server.listen_address);
+        const wake = std.net.tcpConnectToAddress(target) catch return;
         wake.close();
     }
 
@@ -115,9 +121,18 @@ pub const MetricsServer = struct {
             writeHttpResponse(stream, "400 Bad Request", "text/plain", "bad request\n", false);
             return;
         };
-        if (self.loopback_bound and !isAllowedLoopbackHostHeader(raw)) {
-            writeHttpResponse(stream, "403 Forbidden", "text/plain", "invalid host header\n", false);
-            return;
+        if (self.loopback_bound) {
+            switch (validateLoopbackHostHeader(raw, parsed.is_http11)) {
+                .ok => {},
+                .missing_or_malformed => {
+                    writeHttpResponse(stream, "400 Bad Request", "text/plain", "invalid host header\n", false);
+                    return;
+                },
+                .forbidden => {
+                    writeHttpResponse(stream, "403 Forbidden", "text/plain", "forbidden host header\n", false);
+                    return;
+                },
+            }
         }
         const is_head = std.mem.eql(u8, parsed.method, "HEAD");
         if (!is_head and !std.mem.eql(u8, parsed.method, "GET")) {
@@ -214,18 +229,46 @@ pub const MetricsServer = struct {
 
 fn resolveListenHost(host: []const u8) []const u8 {
     if (std.ascii.eqlIgnoreCase(host, "localhost")) return "127.0.0.1";
+    if (host.len >= 2 and host[0] == '[' and host[host.len - 1] == ']') return host[1 .. host.len - 1];
     return host;
 }
 
-fn isLoopbackName(host: []const u8) bool {
-    return std.ascii.eqlIgnoreCase(host, "localhost") or
-        std.mem.eql(u8, host, "127.0.0.1") or
-        std.mem.eql(u8, host, "::1") or
-        std.mem.eql(u8, host, "[::1]");
+/// Classifies the parsed socket address (covers all 127.0.0.0/8 and ::1).
+pub fn isLoopbackAddress(addr: std.net.Address) bool {
+    return switch (addr.any.family) {
+        std.posix.AF.INET => blk: {
+            const ip4: [4]u8 = @bitCast(addr.in.sa.addr);
+            break :blk ip4[0] == 127;
+        },
+        std.posix.AF.INET6 => blk: {
+            const ip6 = addr.in6.sa.addr;
+            for (ip6[0..15]) |b| if (b != 0) break :blk false;
+            break :blk ip6[15] == 1;
+        },
+        else => false,
+    };
 }
 
-/// Accumulates HTTP request headers across fragmented TCP reads under a strict
-/// byte cap and absolute 2-second deadline (prevents split-write 400s and slowloris).
+/// Maps wildcard bind addresses (`0.0.0.0` / `::`) to loopback for macOS-safe shutdown wakeup.
+fn connectableWakeAddress(addr: std.net.Address) std.net.Address {
+    const port_num = addr.getPort();
+    switch (addr.any.family) {
+        std.posix.AF.INET => {
+            if (addr.in.sa.addr == 0) return std.net.Address.initIp4(.{ 127, 0, 0, 1 }, port_num);
+        },
+        std.posix.AF.INET6 => {
+            var all_zero = true;
+            for (addr.in6.sa.addr) |b| if (b != 0) {
+                all_zero = false;
+                break;
+            };
+            if (all_zero) return std.net.Address.initIp6(.{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 }, port_num, 0, 0);
+        },
+        else => {},
+    }
+    return addr;
+}
+
 fn readBoundedRequest(stream: std.net.Stream, buf: *[MAX_REQUEST_BYTES]u8) ?[]const u8 {
     var timer = std.time.Timer.start() catch return null;
     var total: usize = 0;
@@ -240,34 +283,52 @@ fn readBoundedRequest(stream: std.net.Stream, buf: *[MAX_REQUEST_BYTES]u8) ?[]co
         {
             return slice;
         }
-        // Support minimal single-line HTTP/1.0 probes without headers if EOF follows.
     }
     return buf[0..total];
 }
 
-fn isAllowedLoopbackHostHeader(raw: []const u8) bool {
+const HostCheck = enum { ok, missing_or_malformed, forbidden };
+
+/// Enforces RFC 9110 single well-formed `Host` authority on HTTP/1.1 loopback requests.
+fn validateLoopbackHostHeader(raw: []const u8, is_http11: bool) HostCheck {
     var lines = std.mem.splitScalar(u8, raw, '\n');
-    _ = lines.next(); // skip request line
+    _ = lines.next();
+    var host_count: usize = 0;
+    var host_val: []const u8 = "";
     while (lines.next()) |raw_line| {
         const line = std.mem.trimRight(u8, raw_line, "\r");
         if (line.len == 0) break;
         const colon = std.mem.indexOfScalar(u8, line, ':') orelse continue;
         const name = std.mem.trim(u8, line[0..colon], " \t");
         if (!std.ascii.eqlIgnoreCase(name, "host")) continue;
-        const val = std.mem.trim(u8, line[colon + 1 ..], " \t");
-        const host_only = stripHostPort(val);
-        return isLoopbackName(host_only);
+        host_count += 1;
+        host_val = std.mem.trim(u8, line[colon + 1 ..], " \t");
     }
-    return true;
+    if (host_count > 1) return .missing_or_malformed;
+    if (host_count == 0) return if (is_http11) .missing_or_malformed else .ok;
+    const host_only = parseAuthorityHost(host_val) orelse return .missing_or_malformed;
+    if (std.ascii.eqlIgnoreCase(host_only, "localhost")) return .ok;
+    const parsed = std.net.Address.parseIp(host_only, 0) catch return .forbidden;
+    return if (isLoopbackAddress(parsed)) .ok else .forbidden;
 }
 
-fn stripHostPort(host_hdr: []const u8) []const u8 {
-    if (std.mem.startsWith(u8, host_hdr, "[")) {
-        const close = std.mem.indexOfScalar(u8, host_hdr, ']') orelse return host_hdr;
-        return host_hdr[0 .. close + 1];
+fn parseAuthorityHost(authority: []const u8) ?[]const u8 {
+    if (authority.len == 0) return null;
+    if (authority[0] == '[') {
+        const close = std.mem.indexOfScalar(u8, authority, ']') orelse return null;
+        const tail = authority[close + 1 ..];
+        if (tail.len > 0) {
+            if (tail[0] != ':') return null;
+            _ = std.fmt.parseInt(u16, tail[1..], 10) catch return null;
+        }
+        return authority[1..close];
     }
-    const colon = std.mem.lastIndexOfScalar(u8, host_hdr, ':') orelse return host_hdr;
-    return host_hdr[0..colon];
+    if (std.mem.indexOfScalar(u8, authority, ':')) |colon| {
+        if (std.mem.indexOfScalar(u8, authority[colon + 1 ..], ':') != null) return null;
+        _ = std.fmt.parseInt(u16, authority[colon + 1 ..], 10) catch return null;
+        return authority[0..colon];
+    }
+    return authority;
 }
 
 fn setSocketTimeouts(fd: std.posix.socket_t, seconds: i64) void {
@@ -283,6 +344,7 @@ fn setSocketTimeouts(fd: std.posix.socket_t, seconds: i64) void {
 const RequestLine = struct {
     method: []const u8,
     target: []const u8,
+    is_http11: bool,
 };
 
 fn parseRequestLine(raw: []const u8) ?RequestLine {
@@ -290,11 +352,23 @@ fn parseRequestLine(raw: []const u8) ?RequestLine {
     var it = std.mem.tokenizeScalar(u8, raw[0..line_end], ' ');
     const method = it.next() orelse return null;
     const target = it.next() orelse return null;
-    return .{ .method = method, .target = target };
+    const version = it.next() orelse "HTTP/1.0";
+    return .{ .method = method, .target = target, .is_http11 = std.mem.eql(u8, version, "HTTP/1.1") };
 }
 
 fn stripQuery(target: []const u8) []const u8 {
     return if (std.mem.indexOfScalar(u8, target, '?')) |idx| target[0..idx] else target;
+}
+
+fn writeBounded(stream: std.net.Stream, data: []const u8, timer: *std.time.Timer) bool {
+    var written: usize = 0;
+    while (written < data.len) {
+        if (timer.read() >= REQUEST_TOTAL_DEADLINE_NS) return false;
+        const n = stream.write(data[written..]) catch return false;
+        if (n == 0) return false;
+        written += n;
+    }
+    return true;
 }
 
 fn writeHttpResponse(
@@ -304,14 +378,15 @@ fn writeHttpResponse(
     body: []const u8,
     head_only: bool,
 ) void {
+    var timer = std.time.Timer.start() catch return;
     var hdr_buf: [256]u8 = undefined;
     const hdr = std.fmt.bufPrint(
         &hdr_buf,
         "HTTP/1.1 {s}\r\nContent-Type: {s}\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n",
         .{ status, content_type, body.len },
     ) catch return;
-    stream.writeAll(hdr) catch return;
-    if (!head_only) stream.writeAll(body) catch return;
+    if (!writeBounded(stream, hdr, &timer)) return;
+    if (!head_only) _ = writeBounded(stream, body, &timer);
 }
 
 fn sendRawHttp(allocator: std.mem.Allocator, addr: std.net.Address, raw_req: []const u8) ![]u8 {
@@ -329,7 +404,7 @@ fn sendRawHttp(allocator: std.mem.Allocator, addr: std.net.Address, raw_req: []c
     return resp.toOwnedSlice(allocator);
 }
 
-test "MetricsServer serves /metrics, /healthz, /readyz 503, HEAD, localhost, split reads, and Host guard" {
+test "MetricsServer serves endpoints, localhost, 127.0.0.2 loopback classification, split reads, strict Host guard, and wildcard deinit" {
     _ = render;
     if (comptime !enabled) return;
     const allocator = std.testing.allocator;
@@ -337,7 +412,17 @@ test "MetricsServer serves /metrics, /healthz, /readyz 503, HEAD, localhost, spl
     var rt = try runtime_mod.NodeRuntime.init(allocator, .{});
     defer rt.deinit();
 
-    // Binding via "localhost" must succeed (matching CLI --help).
+    // Parsed-address loopback classification covers 127.0.0.2 and ::1.
+    try std.testing.expect(isLoopbackAddress(try std.net.Address.parseIp("127.0.0.2", 6060)));
+    try std.testing.expect(isLoopbackAddress(try std.net.Address.parseIp("::1", 6060)));
+    try std.testing.expect(!isLoopbackAddress(try std.net.Address.parseIp("0.0.0.0", 6060)));
+    // Wildcard shutdown wakeup cleanly joins on macOS and Linux.
+    {
+        var wild = try MetricsServer.init(allocator, "0.0.0.0", 0, &rt);
+        try wild.start();
+        wild.deinit();
+    }
+
     var srv = try MetricsServer.init(allocator, "localhost", 0, &rt);
     try srv.start();
     defer srv.deinit();
@@ -351,7 +436,7 @@ test "MetricsServer serves /metrics, /healthz, /readyz 503, HEAD, localhost, spl
         try std.testing.expect(std.mem.startsWith(u8, resp, "HTTP/1.1 200 OK"));
     }
 
-    // Fragmented two-write request line must succeed with 200 OK (not 400).
+    // Fragmented two-write request line must succeed with 200 OK.
     {
         const stream = try std.net.tcpConnectToAddress(srv.server.listen_address);
         defer stream.close();
@@ -369,10 +454,18 @@ test "MetricsServer serves /metrics, /healthz, /readyz 503, HEAD, localhost, spl
         try std.testing.expect(std.mem.startsWith(u8, resp.items, "HTTP/1.1 200 OK"));
     }
 
-    // DNS-rebinding Host header on loopback must be rejected with 403 Forbidden.
+    // DNS-rebinding Host, missing HTTP/1.1 Host, and duplicate Host MUST be rejected!
     const bad_host = try sendRawHttp(allocator, srv.server.listen_address, "GET /metrics HTTP/1.1\r\nHost: evil.example\r\n\r\n");
     defer allocator.free(bad_host);
     try std.testing.expect(std.mem.startsWith(u8, bad_host, "HTTP/1.1 403 Forbidden"));
+
+    const no_host = try sendRawHttp(allocator, srv.server.listen_address, "GET /metrics HTTP/1.1\r\n\r\n");
+    defer allocator.free(no_host);
+    try std.testing.expect(std.mem.startsWith(u8, no_host, "HTTP/1.1 400 Bad Request"));
+
+    const dup_host = try sendRawHttp(allocator, srv.server.listen_address, "GET /metrics HTTP/1.1\r\nHost: 127.0.0.1\r\nHost: evil.example\r\n\r\n");
+    defer allocator.free(dup_host);
+    try std.testing.expect(std.mem.startsWith(u8, dup_host, "HTTP/1.1 400 Bad Request"));
 
     // HEAD returns headers with zero body.
     const head_resp = try sendRawHttp(allocator, srv.server.listen_address, "HEAD /healthz HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");

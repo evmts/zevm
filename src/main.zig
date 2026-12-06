@@ -118,7 +118,12 @@ pub fn main() !void {
 
             var shadow_diff_inst: ?zevm.rpc.shadow_diff.ShadowDiff = null;
             var shadow_diff_ptr: ?*zevm.rpc.shadow_diff.ShadowDiff = null;
-            defer zevm.rpc.shadow_diff.installGlobal(null);
+            defer {
+                zevm.rpc.shadow_diff.installGlobal(null);
+                if (shadow_diff_inst) |*sd| {
+                    if (sd.config.jwt_secret) |*secret| std.crypto.secureZero(u8, secret);
+                }
+            }
 
             if (app_config.engine_rpc) |engine_rpc| {
                 resolveEngineJwtSecret(allocator, engine_rpc, &engine_jwt_secret) catch |err| exitStartupError("startup failed phase=engine_jwt_secret mode=trusted error={s}", .{@errorName(err)});
@@ -188,6 +193,9 @@ pub fn main() !void {
                         @errorName(err),
                     });
                 zevm.log.info(.startup, "metrics server listening host={s} port={}", .{ m_cfg.host, metrics_server.?.port() });
+                if (!metrics_server.?.isLoopbackBound()) {
+                    zevm.log.warn(.startup, "metrics server bound to non-loopback address host={s} port={} note=debug_endpoints_unauthenticated", .{ m_cfg.host, metrics_server.?.port() });
+                }
             }
 
             var otlp_pusher = zevm.otel.OtlpPusher.init(
@@ -229,7 +237,12 @@ pub fn main() !void {
 
             var shadow_diff_inst: ?zevm.rpc.shadow_diff.ShadowDiff = null;
             var shadow_diff_ptr: ?*zevm.rpc.shadow_diff.ShadowDiff = null;
-            defer zevm.rpc.shadow_diff.installGlobal(null);
+            defer {
+                zevm.rpc.shadow_diff.installGlobal(null);
+                if (shadow_diff_inst) |*sd| {
+                    if (sd.config.jwt_secret) |*secret| std.crypto.secureZero(u8, secret);
+                }
+            }
             if (app_config.shadow_diff) |sd_cfg| {
                 shadow_diff_inst = zevm.rpc.shadow_diff.ShadowDiff.init(.{
                     .rpc_url = sd_cfg.rpc_url,
@@ -239,6 +252,9 @@ pub fn main() !void {
                 });
                 shadow_diff_ptr = &shadow_diff_inst.?;
                 zevm.rpc.shadow_diff.installGlobal(shadow_diff_ptr);
+                var rpc_url_buf: [256]u8 = undefined;
+                const safe_rpc = if (sd_cfg.rpc_url) |u| zevm.log.redactUrl(&rpc_url_buf, u) else "none";
+                zevm.log.info(.startup, "shadow_diff enabled mode=light fail_fast={} rpc={s}", .{ sd_cfg.fail_fast, safe_rpc });
             }
             var metrics_server: ?zevm.metrics.MetricsServer = null;
             defer if (metrics_server) |*ms| ms.deinit();
@@ -255,6 +271,10 @@ pub fn main() !void {
                         m_cfg.port,
                         @errorName(err),
                     });
+                zevm.log.info(.startup, "metrics server listening mode=light host={s} port={}", .{ m_cfg.host, metrics_server.?.port() });
+                if (!metrics_server.?.isLoopbackBound()) {
+                    zevm.log.warn(.startup, "metrics server bound to non-loopback address mode=light host={s} port={} note=debug_endpoints_unauthenticated", .{ m_cfg.host, metrics_server.?.port() });
+                }
             }
             var otlp_pusher = zevm.otel.OtlpPusher.init(allocator, zevm.cli.VERSION, runtime.chain_id, "light");
             otlp_pusher.startIfConfigured();

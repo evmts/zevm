@@ -623,7 +623,7 @@ pub fn recordRpc(
     const trace_on = isEnabled();
     var clean_buf: [64]u8 = undefined;
     const clean = sanitizeMethodLabel(method, &clean_buf);
-    const bucket: usize = if (total_ns == 0) 0 else @min(HIST_BUCKETS - 1, @as(usize, 63 - @clz(total_ns)));
+    const bucket: usize = if (total_ns <= 1) 0 else @min(HIST_BUCKETS - 1, @as(usize, 63 - @clz(total_ns - 1)));
     const rel_start: u64 = if (trace_on) relNsFromStart(nowNs()) -| total_ns else 0;
     const tid = if (trace_on) currentTid() else 1;
 
@@ -671,38 +671,63 @@ fn allocRpcSlotLocked(label: []const u8) *RpcMethodStats {
     return slot;
 }
 
+const TelemetryJsonSnapshot = struct {
+    enabled: bool = false,
+    total_blocks_recorded: u64 = 0,
+    lifetime_stages: BlockStageProfile = .{},
+    blocks: [MAX_RECENT_BLOCKS]BlockStageProfile = undefined,
+    block_count: usize = 0,
+    rpc_methods: [MAX_RPC_METHODS]RpcMethodStats = undefined,
+    rpc_method_count: usize = 0,
+};
+
 /// Export full telemetry snapshot as JSON (used by `zevm_telemetry` RPC and `/debug/telemetry`).
+/// Copies state under mutex and formats completely outside `global_registry.mutex`.
 pub fn exportSnapshotJson(allocator: std.mem.Allocator) ![]u8 {
-    global_registry.mutex.lock();
-    defer global_registry.mutex.unlock();
+    const snap = try allocator.create(TelemetryJsonSnapshot);
+    defer allocator.destroy(snap);
+    {
+        global_registry.mutex.lock();
+        defer global_registry.mutex.unlock();
+        snap.* = .{
+            .enabled = isEnabled(),
+            .total_blocks_recorded = global_registry.total_blocks_recorded,
+            .lifetime_stages = global_registry.lifetime_stages,
+            .block_count = global_registry.block_count,
+            .rpc_method_count = global_registry.rpc_method_count,
+        };
+        const oldest = if (snap.block_count == MAX_RECENT_BLOCKS) global_registry.block_head else 0;
+        for (0..snap.block_count) |i| {
+            snap.blocks[i] = global_registry.blocks[(oldest + i) % MAX_RECENT_BLOCKS];
+        }
+        for (0..snap.rpc_method_count) |i| {
+            snap.rpc_methods[i] = global_registry.rpc_methods[i];
+        }
+    }
 
     var out = std.ArrayList(u8){};
     errdefer out.deinit(allocator);
     const w = out.writer(allocator);
 
     try w.print("{{\"enabled\":{},\"totalBlocksRecorded\":{},", .{
-        isEnabled(),
-        global_registry.total_blocks_recorded,
+        snap.enabled,
+        snap.total_blocks_recorded,
     });
 
     var sum = BlockStageProfile{};
-    const count = global_registry.block_count;
-    const oldest = if (count == MAX_RECENT_BLOCKS) global_registry.block_head else 0;
-    for (0..count) |i| {
-        sum.addFrom(global_registry.blocks[(oldest + i) % MAX_RECENT_BLOCKS]);
-    }
+    for (0..snap.block_count) |i| sum.addFrom(snap.blocks[i]);
 
     try w.writeAll("\"summary\":");
     try writeBlockJson(w, sum);
     try w.writeAll(",\"lifetimeSummary\":");
-    try writeBlockJson(w, global_registry.lifetime_stages);
+    try writeBlockJson(w, snap.lifetime_stages);
     try w.writeAll(",\"recentBlocks\":[");
-    for (0..count) |i| {
+    for (0..snap.block_count) |i| {
         if (i > 0) try w.writeByte(',');
-        try writeBlockJson(w, global_registry.blocks[(oldest + i) % MAX_RECENT_BLOCKS]);
+        try writeBlockJson(w, snap.blocks[i]);
     }
     try w.writeAll("],\"rpcMethods\":{");
-    for (global_registry.rpc_methods[0..global_registry.rpc_method_count], 0..) |*m, i| {
+    for (snap.rpc_methods[0..snap.rpc_method_count], 0..) |*m, i| {
         if (i > 0) try w.writeByte(',');
         try writeRpcMethodJson(w, m);
     }
@@ -1002,4 +1027,17 @@ test "telemetry: child stage spans, RPC spans, lifetime monotonicity, and multi-
     }
     try std.testing.expect(has_stage);
     try std.testing.expect(has_rpc);
+
+    // Verify atomic 0600 trace file flush replaces a looser-mode file cleanly.
+    var tmp_dir = std.testing.tmpDir(.{});
+    defer tmp_dir.cleanup();
+    const pre = try tmp_dir.dir.createFile("trace.json", .{ .mode = 0o644 });
+    pre.close();
+    const trace_path = try tmp_dir.dir.realpathAlloc(allocator, "trace.json");
+    defer allocator.free(trace_path);
+    setTraceFilePath(trace_path);
+    defer setTraceFilePath("");
+    flushTraceFileIfConfigured(allocator);
+    const st = try std.fs.cwd().statFile(trace_path);
+    try std.testing.expectEqual(@as(std.fs.File.Mode, 0o600), st.mode & 0o777);
 }

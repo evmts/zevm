@@ -25,6 +25,7 @@ pub const McpConfig = struct {
     engine_url: []const u8 = "http://127.0.0.1:8551",
     metrics_url: []const u8 = "http://127.0.0.1:6060",
     jwt_secret: ?[32]u8 = null,
+    read_only: bool = false,
     allow_arbitrary_urls: bool = false,
     show_help: bool = false,
 };
@@ -54,7 +55,9 @@ pub fn parseArgs(allocator: std.mem.Allocator, args: []const []const u8) !McpCon
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
         const arg = args[i];
-        if (std.mem.eql(u8, arg, "--allow-arbitrary-urls")) {
+        if (std.mem.eql(u8, arg, "--read-only")) {
+            cfg.read_only = true;
+        } else if (std.mem.eql(u8, arg, "--allow-arbitrary-urls")) {
             cfg.allow_arbitrary_urls = true;
         } else if (std.mem.eql(u8, arg, "--rpc-url")) {
             cfg.rpc_url = try requireNextArg(args, &i);
@@ -282,6 +285,8 @@ fn isValidInitializeParams(params: ?std.json.Value) bool {
     if (info != .object) return false;
     const cname = info.object.get("name") orelse return false;
     if (cname != .string or cname.string.len == 0) return false;
+    const cver = info.object.get("version") orelse return false;
+    if (cver != .string or cver.string.len == 0) return false;
     return true;
 }
 
@@ -312,8 +317,18 @@ fn handleToolCall(arena: std.mem.Allocator, cfg: McpConfig, params: ?std.json.Va
             return .{ .protocol_err = .{ .code = -32602, .message = "Invalid params: unknown cli_reference topic" } };
         return .{ .ok = .{ .text = ref } };
     }
-    if (std.mem.eql(u8, name, "zevm_rpc")) return dispatchRpcTool(arena, cfg, args_obj);
-    if (std.mem.eql(u8, name, "zevm_engine_rpc")) return dispatchEngineRpcTool(arena, cfg, args_obj);
+    if (std.mem.eql(u8, name, "zevm_rpc")) {
+        if (cfg.read_only) {
+            return .{ .protocol_err = .{ .code = -32602, .message = "Tool disabled in --read-only MCP mode" } };
+        }
+        return dispatchRpcTool(arena, cfg, args_obj);
+    }
+    if (std.mem.eql(u8, name, "zevm_engine_rpc")) {
+        if (cfg.read_only) {
+            return .{ .protocol_err = .{ .code = -32602, .message = "Tool disabled in --read-only MCP mode" } };
+        }
+        return dispatchEngineRpcTool(arena, cfg, args_obj);
+    }
     if (std.mem.eql(u8, name, "zevm_light_sync_status")) {
         const rpc_url = try resolveAllowedUrl(cfg, args_obj, "rpcUrl", cfg.rpc_url) orelse
             return .{ .protocol_err = .{ .code = -32602, .message = "Invalid params: disallowed rpcUrl origin" } };
@@ -419,44 +434,47 @@ fn handleResourceRead(arena: std.mem.Allocator, cfg: McpConfig, params: ?std.jso
     const uri = uri_v.string;
 
     var mime: []const u8 = "application/json";
-    const text: []const u8 = if (std.mem.eql(u8, uri, "zevm://docs/cli-reference")) blk: {
+    const outcome: ToolOutput = if (std.mem.eql(u8, uri, "zevm://docs/cli-reference")) blk: {
         mime = "text/plain";
-        break :blk cli.usage;
+        break :blk .{ .text = cli.usage, .is_error = false };
     } else if (std.mem.eql(u8, uri, "zevm://node/health")) blk: {
         const res = try fetchMetricsOrRpc(arena, null, cfg, "/healthz", "zevm_syncStatus");
         break :blk switch (res) {
-            .ok => |o| o.text,
+            .ok => |o| o,
             .protocol_err => |pe| return .{ .protocol_err = pe },
         };
     } else if (std.mem.eql(u8, uri, "zevm://node/metrics")) blk: {
         mime = "text/plain";
         const target = try std.fmt.allocPrint(arena, "{s}/metrics", .{std.mem.trimRight(u8, cfg.metrics_url, "/")});
-        break :blk httpGetOutcome(arena, target).text;
+        break :blk httpGetOutcome(arena, target);
     } else if (std.mem.eql(u8, uri, "zevm://node/telemetry")) blk: {
         const res = try fetchMetricsOrRpc(arena, null, cfg, "/debug/telemetry", "zevm_telemetry");
         break :blk switch (res) {
-            .ok => |o| o.text,
+            .ok => |o| o,
             .protocol_err => |pe| return .{ .protocol_err = pe },
         };
     } else if (std.mem.eql(u8, uri, "zevm://node/storage")) blk: {
         const res = try fetchMetricsOrRpc(arena, null, cfg, "/debug/storage", "zevm_storageStats");
         break :blk switch (res) {
-            .ok => |o| o.text,
+            .ok => |o| o,
             .protocol_err => |pe| return .{ .protocol_err = pe },
         };
     } else if (std.mem.eql(u8, uri, "zevm://node/shadow-diff")) blk: {
         const res = try fetchMetricsOrRpc(arena, null, cfg, "/debug/shadow", "zevm_shadowDiffStatus");
         break :blk switch (res) {
-            .ok => |o| o.text,
+            .ok => |o| o,
             .protocol_err => |pe| return .{ .protocol_err = pe },
         };
     } else {
         return .{ .protocol_err = .{ .code = -32002, .message = "Resource not found" } };
     };
+    if (outcome.is_error) {
+        return .{ .protocol_err = .{ .code = -32000, .message = outcome.text } };
+    }
 
     var out = std.Io.Writer.Allocating.init(arena);
     try std.json.Stringify.value(.{
-        .contents = .{.{ .uri = uri, .mimeType = mime, .text = boundToolOutput(arena, text) }},
+        .contents = .{.{ .uri = uri, .mimeType = mime, .text = boundToolOutput(arena, outcome.text) }},
     }, .{}, &out.writer);
     return .{ .ok = .{ .text = try out.toOwnedSlice() } };
 }

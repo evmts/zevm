@@ -13,6 +13,7 @@ pub const MCP_USAGE =
     \\  --metrics-url <url>                Default observability HTTP URL (env: ZEVM_METRICS_URL, default: http://127.0.0.1:6060)
     \\  --jwt-secret <path>                Hex-encoded 32-byte Engine JWT secret (env: ZEVM_JWT_SECRET)
     \\  --authrpc.jwtsecret <path>         Alias for --jwt-secret
+    \\  --read-only                        Disable mutating tools (`zevm_rpc`, `zevm_engine_rpc`) for production safety
     \\  --allow-arbitrary-urls             Allow per-call rpcUrl/metricsUrl overrides outside configured origins (never applies to Engine JWT)
     \\  -h, --help                         Print this help and exit
     \\

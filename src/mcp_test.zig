@@ -9,6 +9,9 @@ test "mcp security, MCP 2024-11-05 validation, strict origin allowlist, and live
     // 1. parseArgs validates flags & handles --help before env loading.
     const help_cfg = try mcp.parseArgs(allocator, &.{"--help"});
     try std.testing.expect(help_cfg.show_help);
+    const ro_cfg = try mcp.parseArgs(allocator, &.{ "--read-only", "--allow-arbitrary-urls" });
+    try std.testing.expect(ro_cfg.read_only);
+    try std.testing.expect(ro_cfg.allow_arbitrary_urls);
     try std.testing.expectError(error.UnknownMcpFlag, mcp.parseArgs(allocator, &.{"--bogus"}));
     try std.testing.expectError(error.MissingMcpFlagValue, mcp.parseArgs(allocator, &.{"--rpc-url"}));
 
@@ -70,6 +73,15 @@ test "mcp security, MCP 2024-11-05 validation, strict origin allowlist, and live
     defer allocator.free(bad_init);
     try std.testing.expect(std.mem.indexOf(u8, bad_init, "\"code\":-32602") != null);
 
+    // Missing clientInfo.version MUST be rejected per MCP 2024-11-05.
+    const no_ver_init = (try mcp.handleMessage(
+        allocator,
+        cfg,
+        "{\"jsonrpc\":\"2.0\",\"id\":15,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{},\"clientInfo\":{\"name\":\"test\"}}}",
+    )).?;
+    defer allocator.free(no_ver_init);
+    try std.testing.expect(std.mem.indexOf(u8, no_ver_init, "\"code\":-32602") != null);
+
     const good_init = (try mcp.handleMessage(
         allocator,
         cfg,
@@ -77,6 +89,40 @@ test "mcp security, MCP 2024-11-05 validation, strict origin allowlist, and live
     )).?;
     defer allocator.free(good_init);
     try std.testing.expect(std.mem.indexOf(u8, good_init, "\"protocolVersion\":\"2024-11-05\"") != null);
+
+    // --read-only MUST block zevm_rpc and zevm_engine_rpc with -32602 while permitting read-only tools.
+    var read_only_cfg = cfg;
+    read_only_cfg.read_only = true;
+    const ro_rpc = (try mcp.handleMessage(
+        allocator,
+        read_only_cfg,
+        "{\"jsonrpc\":\"2.0\",\"id\":16,\"method\":\"tools/call\",\"params\":{\"name\":\"zevm_rpc\",\"arguments\":{\"method\":\"eth_chainId\"}}}",
+    )).?;
+    defer allocator.free(ro_rpc);
+    try std.testing.expect(std.mem.indexOf(u8, ro_rpc, "\"code\":-32602") != null);
+    const ro_eng = (try mcp.handleMessage(
+        allocator,
+        read_only_cfg,
+        "{\"jsonrpc\":\"2.0\",\"id\":17,\"method\":\"tools/call\",\"params\":{\"name\":\"zevm_engine_rpc\",\"arguments\":{\"method\":\"engine_exchangeCapabilities\"}}}",
+    )).?;
+    defer allocator.free(ro_eng);
+    try std.testing.expect(std.mem.indexOf(u8, ro_eng, "\"code\":-32602") != null);
+    const ro_cli = (try mcp.handleMessage(
+        allocator,
+        read_only_cfg,
+        "{\"jsonrpc\":\"2.0\",\"id\":18,\"method\":\"tools/call\",\"params\":{\"name\":\"zevm_cli_reference\",\"arguments\":{\"topic\":\"shadow\"}}}",
+    )).?;
+    defer allocator.free(ro_cli);
+    try std.testing.expect(std.mem.indexOf(u8, ro_cli, "\"isError\":false") != null);
+
+    // resources/read MUST return JSON-RPC error -32000 when backend metrics endpoint is unreachable.
+    const res_fail = (try mcp.handleMessage(
+        allocator,
+        cfg,
+        "{\"jsonrpc\":\"2.0\",\"id\":19,\"method\":\"resources/read\",\"params\":{\"uri\":\"zevm://node/metrics\"}}",
+    )).?;
+    defer allocator.free(res_fail);
+    try std.testing.expect(std.mem.indexOf(u8, res_fail, "\"code\":-32000") != null);
 
     // Wrong-typed tool argument MUST return -32602 (never -32603!).
     const bad_topic = (try mcp.handleMessage(
@@ -167,4 +213,96 @@ test "mcp security, MCP 2024-11-05 validation, strict origin allowlist, and live
     try std.testing.expect(std.mem.indexOf(u8, direct_resp, "flat_lsm") != null);
     try std.testing.expect(std.mem.indexOf(u8, direct_resp, "\\\"jsonrpc\\\"") == null);
     try std.testing.expect(mock.saw_bearer);
+}
+
+test "mcp BufferedLineReader handles chunked reads, >8 MiB overflow draining, and subsequent valid lines" {
+    if (comptime !mcp.enabled) return;
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    {
+        const f = try tmp.dir.createFile("lines.ndjson", .{});
+        defer f.close();
+        try f.writeAll("{\"first\":1}\n");
+        const chunk = [_]u8{'A'} ** 4096;
+        var written: usize = 0;
+        while (written <= mcp.MAX_LINE_BYTES + 128) : (written += chunk.len) {
+            try f.writeAll(&chunk);
+        }
+        try f.writeAll("\n{\"after_overflow\":true}\n");
+    }
+
+    const rf = try tmp.dir.openFile("lines.ndjson", .{});
+    defer rf.close();
+    var reader = mcp.BufferedLineReader{ .file = rf };
+    var line_buf = std.ArrayList(u8){};
+    defer line_buf.deinit(allocator);
+
+    const r1 = try reader.nextLine(&line_buf, allocator);
+    try std.testing.expectEqualStrings("{\"first\":1}", r1.line);
+
+    const r2 = try reader.nextLine(&line_buf, allocator);
+    try std.testing.expect(r2 == .too_long);
+
+    const r3 = try reader.nextLine(&line_buf, allocator);
+    try std.testing.expectEqualStrings("{\"after_overflow\":true}", r3.line);
+
+    const r4 = try reader.nextLine(&line_buf, allocator);
+    try std.testing.expect(r4 == .eof);
+}
+
+test "mcp --allow-arbitrary-urls permits alternate loopback rpcUrl while still blocking engineUrl override" {
+    if (comptime !mcp.enabled) return;
+    const allocator = std.testing.allocator;
+
+    const addr = try std.net.Address.parseIp("127.0.0.1", 0);
+    var srv = try addr.listen(.{ .reuse_address = true });
+    defer srv.deinit();
+    const port = srv.listen_address.getPort();
+
+    const AltMock = struct {
+        server: *std.net.Server,
+        fn run(self: *@This()) void {
+            const conn = self.server.accept() catch return;
+            defer conn.stream.close();
+            var buf: [2048]u8 = undefined;
+            _ = conn.stream.read(&buf) catch return;
+            const body = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":\"0x1\"}";
+            var hdr: [256]u8 = undefined;
+            const h = std.fmt.bufPrint(&hdr, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n", .{body.len}) catch return;
+            conn.stream.writeAll(h) catch return;
+            conn.stream.writeAll(body) catch return;
+        }
+    };
+    var mock = AltMock{ .server = &srv };
+    const t = try std.Thread.spawn(.{}, AltMock.run, .{&mock});
+    defer t.join();
+
+    const cfg = mcp.McpConfig{
+        .rpc_url = "http://127.0.0.1:1",
+        .engine_url = "http://127.0.0.1:2",
+        .metrics_url = "http://127.0.0.1:3",
+        .allow_arbitrary_urls = true,
+    };
+
+    const req = try std.fmt.allocPrint(
+        allocator,
+        "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{{\"name\":\"zevm_rpc\",\"arguments\":{{\"method\":\"eth_chainId\",\"rpcUrl\":\"http://127.0.0.1:{d}\"}}}}}}",
+        .{port},
+    );
+    defer allocator.free(req);
+    const resp = (try mcp.handleMessage(allocator, cfg, req)).?;
+    defer allocator.free(resp);
+    try std.testing.expect(std.mem.indexOf(u8, resp, "\"isError\":false") != null);
+    try std.testing.expect(std.mem.indexOf(u8, resp, "0x1") != null);
+
+    // Even with --allow-arbitrary-urls, engineUrl override MUST remain strictly forbidden!
+    const eng_hijack = (try mcp.handleMessage(
+        allocator,
+        cfg,
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"zevm_engine_rpc\",\"arguments\":{\"method\":\"engine_exchangeCapabilities\",\"engineUrl\":\"http://127.0.0.1:9999\"}}}",
+    )).?;
+    defer allocator.free(eng_hijack);
+    try std.testing.expect(std.mem.indexOf(u8, eng_hijack, "\"code\":-32602") != null);
 }

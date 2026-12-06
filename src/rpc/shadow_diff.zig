@@ -405,16 +405,25 @@ pub const ShadowDiff = struct {
         telemetry.flushTraceFileIfConfigured(allocator);
         otel.flushOnAbort(allocator);
         const raw_mode = self.useRawDump();
-        const req_view = if (raw_mode) compare.truncateForLog(request_body, 1024) else compare.redactForDiagnostics(arena, request_body, 1024);
-        const geth_view = if (raw_mode) compare.truncateForLog(geth_response, 2048) else compare.redactForDiagnostics(arena, geth_response, 2048);
-        const zevm_view = if (raw_mode) compare.truncateForLog(zevm_response, 2048) else compare.redactForDiagnostics(arena, zevm_response, 2048);
         const kind = if (exit_code == TRANSPORT_EXIT_CODE) "TRANSPORT ERROR" else "DIVERGENCE";
-        const banner = std.fmt.allocPrint(
+        const dump_path = self.config.dump_path orelse std.posix.getenv(DUMP_PATH_ENV_VAR) orelse "(none)";
+        const banner = if (raw_mode) blk: {
+            const req_view = compare.truncateForLog(request_body, 1024);
+            const geth_view = compare.truncateForLog(geth_response, 2048);
+            const zevm_view = compare.truncateForLog(zevm_response, 2048);
+            break :blk std.fmt.allocPrint(
+                arena,
+                "\n=== ZEVM FATAL SHADOW-DIFF {s} (FAIL-FAST ABORT exit={d}) ===\n" ++
+                    "method: {s}\ndiffs:  {s}\ndump:   {s}\nrequest: {s}\ngeth:   {s}\nzevm:   {s}\n" ++
+                    "===========================================================\n",
+                .{ kind, exit_code, method, summary, dump_path, req_view, geth_view, zevm_view },
+            ) catch "ZEVM FATAL SHADOW-DIFF DIVERGENCE\n";
+        } else std.fmt.allocPrint(
             arena,
             "\n=== ZEVM FATAL SHADOW-DIFF {s} (FAIL-FAST ABORT exit={d}) ===\n" ++
-                "method: {s}\ndiffs:  {s}\nrequest: {s}\ngeth:   {s}\nzevm:   {s}\n" ++
+                "method: {s}\ndiffs:  {s}\ndump:   {s} (0600 redacted; pass --debug-shadow-raw-dump for raw bodies)\n" ++
                 "===========================================================\n",
-            .{ kind, exit_code, method, summary, req_view, geth_view, zevm_view },
+            .{ kind, exit_code, method, summary, dump_path },
         ) catch "ZEVM FATAL SHADOW-DIFF DIVERGENCE\n";
         std.fs.File.stderr().writeAll(banner) catch |err| {
             log.err(.rpc, "shadow_diff_stderr_write_failed error={s}", .{@errorName(err)});

@@ -131,11 +131,11 @@ async function rpcBatch(url, batch) {
   return res.json();
 }
 
-async function waitForRpc(url, timeoutMs = 30_000) {
+async function waitForRpc(url, timeoutMs = 30_000, probeMethod = "eth_chainId") {
   const start = Date.now();
   while (Date.now() - start < timeoutMs) {
     try {
-      const r = await rpcCall(url, "eth_chainId");
+      const r = await rpcCall(url, probeMethod);
       if (r && r.result) return;
     } catch {}
     await new Promise((r) => setTimeout(r, 200));
@@ -311,7 +311,8 @@ async function testLiveGethShadowAndObservability() {
     const zevmEngUrl = `http://127.0.0.1:${zevmEngPort}`;
     const metricsUrl = `http://127.0.0.1:${metricsPort}`;
     try {
-      await waitForRpc(zevmRpcUrl);
+      // Probe ZEVM with skipped `web3_clientVersion` so shadow comparison counts are exact.
+      await waitForRpc(zevmRpcUrl, 30_000, "web3_clientVersion");
     } catch (e) {
       throw new Error(`${e.message}\nzevm stderr:\n${zevmErr}`);
     }
@@ -466,14 +467,18 @@ async function testLiveGethShadowAndObservability() {
     await rpcCall(zevmRpcUrl, "bogus_unknown_method_alpha", []);
     await rpcCall(zevmRpcUrl, "bogus_unknown_method_beta", []);
 
-    // 4. Verify shadow-diff live counters via observability HTTP endpoint
+    // 4. Verify shadow-diff live counters via observability HTTP endpoint (exact count!)
+    //    16 single RPCs + 1 filtered batch + 6 single Engine/block calls + 2 batched Engine calls
+    //    + 8 concurrent burst calls + 1 WS call + 2 unknown method calls = 36 exact comparisons.
+    const expectedComparisons = methods.length + 20;
     const sd = await (await fetch(`${metricsUrl}/debug/shadow`)).json();
     assert.equal(sd.active, true);
     assert.equal(sd.failFast, true);
     assert.equal(sd.divergedTotal, 0, `unexpected divergence: ${JSON.stringify(sd)}`);
     assert.equal(sd.transportErrors, 0);
-    assert.ok(sd.matchedTotal >= methods.length + 15, `expected >=${methods.length + 15} matches, got ${sd.matchedTotal}`);
-    console.log(`[PASS] Live Geth shadow-diff + Engine single/batch + WS + concurrent burst: ${sd.matchedTotal}/${sd.comparedTotal} matched, 0 diverged!`);
+    assert.equal(sd.comparedTotal, expectedComparisons, `expected exact comparedTotal=${expectedComparisons}, got ${sd.comparedTotal}`);
+    assert.equal(sd.matchedTotal, expectedComparisons, `expected exact matchedTotal=${expectedComparisons}, got ${sd.matchedTotal}`);
+    console.log(`[PASS] Live Geth shadow-diff + Engine single/batch + WS + concurrent burst: exact ${sd.matchedTotal}/${sd.comparedTotal} matched, 0 diverged!`);
 
     // 5. Verify ALL observability HTTP endpoints (/metrics, /healthz, /readyz, /debug/*)
     const promText = await (await fetch(`${metricsUrl}/metrics`)).text();
@@ -485,7 +490,18 @@ async function testLiveGethShadowAndObservability() {
     assert.ok(promText.includes("# TYPE zevm_rpc_latency_seconds histogram"));
     assert.ok(promText.includes("zevm_rpc_latency_seconds_bucket{"));
     assert.ok(promText.includes("zevm_rpc_latency_seconds_count{"));
-    assert.ok(promText.includes('zevm_telemetry_stage_seconds_total{stage="header_check"}'));
+    const all16Stages = [
+      "header_check", "state_replay", "tx_decode", "sig_recovery",
+      "system_calls_pre", "tx_validate", "evm_exec", "host_state",
+      "withdrawals", "system_calls_post", "prune_empty", "txs_root",
+      "receipts_root", "storage_roots", "state_root", "persist",
+    ];
+    for (const stage of all16Stages) {
+      assert.ok(
+        promText.includes(`zevm_telemetry_stage_seconds_total{stage="${stage}"}`),
+        `missing stage "${stage}" in /metrics`,
+      );
+    }
     assert.ok(promText.includes('method="_unknown"'), "missing _unknown collapsed metric");
     assert.ok(!promText.includes("bogus_unknown_method_alpha"), "raw unknown method leaked into Prometheus!");
 
@@ -584,7 +600,38 @@ async function testLiveGethShadowAndObservability() {
     assert.equal(lines[15].error.code, -32602, "expected -32602 blocking unconfigured loopback Docker port");
     assert.equal(lines[16].error.code, -32602, "expected -32602 rejecting empty initialize params");
     assert.equal(lines[17].error.code, -32602, "expected -32602 for wrong-typed topic arg");
-    console.log(`[PASS] Native \`zevm mcp\` stdio server: all 18 live MCP positive, negative & security checks passed!`);
+
+    // 6b. Verify `zevm mcp --read-only` disables mutating tools and `resources/read` returns -32000 on backend failure!
+    const roInput = [
+      JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "zevm_rpc", arguments: { method: "eth_chainId" } } }),
+      JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "zevm_engine_rpc", arguments: { method: "engine_exchangeCapabilities" } } }),
+      JSON.stringify({ jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "zevm_node_health", arguments: {} } }),
+    ].join("\n") + "\n";
+    const roRes = spawnSync(
+      zevmBin,
+      ["mcp", "--read-only", "--rpc-url", zevmRpcUrl, "--engine-url", zevmEngUrl, "--metrics-url", metricsUrl, "--jwt-secret", jwtPath],
+      { input: roInput, encoding: "utf8", timeout: 15_000 },
+    );
+    assert.equal(roRes.status, 0, `zevm mcp --read-only exited ${roRes.status}: ${roRes.stderr}`);
+    const roLines = roRes.stdout.trim().split("\n").map((l) => JSON.parse(l));
+    assert.equal(roLines.length, 3);
+    assert.equal(roLines[0].error.code, -32602, "expected -32602 blocking zevm_rpc under --read-only");
+    assert.equal(roLines[1].error.code, -32602, "expected -32602 blocking zevm_engine_rpc under --read-only");
+    assert.equal(roLines[2].result.isError, false, "expected zevm_node_health to succeed under --read-only");
+
+    const unreachRes = spawnSync(
+      zevmBin,
+      ["mcp", "--rpc-url", "http://127.0.0.1:1", "--metrics-url", "http://127.0.0.1:1"],
+      {
+        input: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "resources/read", params: { uri: "zevm://node/metrics" } }) + "\n",
+        encoding: "utf8",
+        timeout: 15_000,
+      },
+    );
+    assert.equal(unreachRes.status, 0, `zevm mcp unreachable test exited ${unreachRes.status}: ${unreachRes.stderr}`);
+    const unreachLine = JSON.parse(unreachRes.stdout.trim());
+    assert.equal(unreachLine.error.code, -32000, "expected -32000 when resources/read backend fails");
+    console.log(`[PASS] Native \`zevm mcp\` stdio server: all 22 live MCP positive, negative, --read-only & security checks passed!`);
 
     assert.equal(zevmProc.exitCode, null, `zevm unexpectedly exited: ${zevmErr}`);
   } finally {
@@ -613,7 +660,14 @@ async function testShadowFailFastAndNoAbort() {
     let body = "";
     req.on("data", (c) => { body += c; });
     req.on("end", () => {
-      const parsed = JSON.parse(body);
+      let parsed;
+      try {
+        parsed = JSON.parse(body);
+      } catch {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ jsonrpc: "2.0", id: null, error: { code: -32700, message: "Parse error" } }));
+        return;
+      }
       const reply = parsed.method === "eth_chainId"
         ? { jsonrpc: "2.0", id: parsed.id, result: "0x7a69" }
         : { jsonrpc: "2.0", id: parsed.id, result: SECRET_MARKER };
@@ -702,7 +756,15 @@ async function testShadowFailFastAndNoAbort() {
     assert.equal(sd.divergedTotal, 1);
     assert.ok(sd.comparedTotal >= sd.divergedTotal);
     assert.ok(!String(sd.lastDiff || "").includes(SECRET_MARKER), "sensitive marker leaked into /debug/shadow lastDiff!");
-    console.log(`[PASS] Shadow --debug-shadow-no-abort continuation verified: divergedTotal=${sd.divergedTotal}`);
+    // Also verify malformed JSON request is tracked under `_parse_error` in /metrics!
+    await fetch(`http://127.0.0.1:${zevmNoAbortPort}`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: "{bad_json",
+    });
+    const noAbortProm = await (await fetch(`http://127.0.0.1:${noAbortMetricsPort}/metrics`)).text();
+    assert.ok(noAbortProm.includes('zevm_rpc_requests_total{method="_parse_error"}'), "missing _parse_error metric in /metrics!");
+    console.log(`[PASS] Shadow --debug-shadow-no-abort continuation + _parse_error metric verified: divergedTotal=${sd.divergedTotal}`);
 
     // Wait using skipped `web3_clientVersion` so readiness probe does not trigger shadow transport abort early.
     for (let i = 0; i < 50; i++) {

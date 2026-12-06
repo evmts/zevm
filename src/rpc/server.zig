@@ -1637,6 +1637,7 @@ fn handlePostWithPolicyAllocators(
     const too_deep = shape.max_depth > policy.max_json_depth;
     const too_many = if (shape.top_level_array_len) |len| len > policy.max_batch_size else false;
     if (too_deep or too_many or too_many_values) {
+        if (record_metrics) recordRpcMetric("_invalid", jsonrpc.envelope.ErrorCode.INVALID_REQUEST, telemetry.elapsedNs(start_ns), 0, 0);
         logRequestTelemetry(req_alloc, .{
             .method = if (too_deep) "too_deep" else if (too_many_values) "too_many_values" else "batch_too_large",
             .id_present = false,
@@ -1652,6 +1653,7 @@ fn handlePostWithPolicyAllocators(
     const request_batch = jsonrpc.envelope.parseSingleOrBatch(req_alloc, body) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.InvalidRequest => {
+            if (record_metrics) recordRpcMetric("_invalid", jsonrpc.envelope.ErrorCode.INVALID_REQUEST, telemetry.elapsedNs(start_ns), 0, 0);
             logRequestTelemetry(req_alloc, .{
                 .method = "<invalid>",
                 .id_present = false,
@@ -1664,6 +1666,7 @@ fn handlePostWithPolicyAllocators(
             return @as(?[]u8, try writeErrorResponse(out_allocator, req_alloc, null, jsonrpc.envelope.ErrorCode.INVALID_REQUEST, "Invalid Request"));
         },
         else => {
+            if (record_metrics) recordRpcMetric("_parse_error", jsonrpc.envelope.ErrorCode.PARSE_ERROR, telemetry.elapsedNs(start_ns), 0, 0);
             logRequestTelemetry(req_alloc, .{
                 .method = "parse_error",
                 .id_present = false,
@@ -1684,6 +1687,7 @@ fn handlePostWithPolicyAllocators(
         .batch => |batch| blk: {
             // The pre-parse scan already bounds this; keep the parsed count authoritative.
             if (batch.len > policy.max_batch_size) {
+                if (record_metrics) recordRpcMetric("_invalid", jsonrpc.envelope.ErrorCode.INVALID_REQUEST, parse_ns, 0, 0);
                 break :blk @as(?[]u8, try writeErrorResponse(out_allocator, req_alloc, null, jsonrpc.envelope.ErrorCode.INVALID_REQUEST, "Invalid Request"));
             }
             break :blk handleBatch(out_allocator, scratch_allocator, batch, handlers, policy, parse_ns);
@@ -1717,6 +1721,7 @@ fn handleSingleRequest(
     const record_metrics = comptime !builtin.target.cpu.arch.isWasm();
     const start_ns = if (trace_telemetry or record_metrics) telemetry.nowNs() else 0;
     if (request.invalid) {
+        if (record_metrics) recordRpcMetric("_invalid", jsonrpc.envelope.ErrorCode.INVALID_REQUEST, parse_ns, 0, 0);
         if (trace_telemetry) logRequestTelemetry(req_allocator, .{
             .method = "<invalid>",
             .id_present = request.id != null,
@@ -1890,6 +1895,7 @@ fn handleBatch(
         if (request.invalid) {
             const err_resp = jsonrpc.envelope.ResponseEnvelope.makeError(null, jsonrpc.envelope.ErrorCode.INVALID_REQUEST, "Invalid Request");
             try writeResponseJson(&writer.writer, err_resp);
+            if (record_metrics) recordRpcMetric("_invalid", jsonrpc.envelope.ErrorCode.INVALID_REQUEST, per_item_parse_ns, 0, 0);
             if (trace_telemetry) logRequestTelemetry(item_allocator, .{
                 .method = "<invalid>",
                 .id_present = request.id != null,

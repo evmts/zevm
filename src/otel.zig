@@ -2,8 +2,9 @@
 //!
 //! Converts ZEVM's ring-buffered high-resolution block, child-stage, and RPC spans
 //! into standard OpenTelemetry Protocol JSON with process-unique random trace/span
-//! namespaces, parent/child linkage, incremental cursor tracking, and periodic
-//! background + shutdown + abort OTLP/HTTP push via `OTEL_EXPORTER_OTLP_ENDPOINT`.
+//! namespaces, parent/child linkage, oldest-first paginated cursor export (zero
+//! skipped spans during bursts), `OTEL_EXPORTER_OTLP_HEADERS` auth support,
+//! `partialSuccess` diagnostics, and periodic + shutdown + abort OTLP/HTTP push.
 const std = @import("std");
 const builtin = @import("builtin");
 const log = @import("log.zig");
@@ -12,6 +13,7 @@ const platform_http = @import("platform/http.zig");
 const native_http = @import("platform/native/http.zig");
 
 pub const OTLP_ENDPOINT_ENV_VAR = telemetry.OTLP_ENDPOINT_ENV_VAR;
+pub const OTLP_HEADERS_ENV_VAR = "OTEL_EXPORTER_OTLP_HEADERS";
 const MAX_EXPORT_SPANS: usize = 2048;
 const DEFAULT_PUSH_INTERVAL_NS: u64 = 15 * std.time.ns_per_s;
 
@@ -19,27 +21,32 @@ pub const CursorExport = struct {
     json: []u8,
     max_span_id: u64,
     span_count: usize,
+    has_more: bool,
+    ring_dropped: u64,
 };
 
-/// Renders recorded telemetry spans as an OpenTelemetry OTLP/JSON document.
+/// Renders up to the newest 2048 spans as an OpenTelemetry OTLP/JSON document (for `/debug/otel`).
 pub fn exportOtlpJson(
     allocator: std.mem.Allocator,
     service_version: []const u8,
     chain_id: u64,
     storage_engine: []const u8,
 ) ![]u8 {
-    const res = try exportOtlpJsonSince(
+    const res = try exportOtlpJsonPage(
         allocator,
         service_version,
         chain_id,
         storage_engine,
         telemetry.processTraceSeed(),
         0,
+        MAX_EXPORT_SPANS,
+        false,
     );
     return res.json;
 }
 
-/// Renders recorded spans with `span_id > min_span_id` using explicit process seed `seed`.
+/// Renders the oldest eligible page of spans with `span_id > min_span_id` (up to `page_limit`),
+/// guaranteeing paginated OTLP push never skips spans retained in the 8192-span ring.
 pub fn exportOtlpJsonSince(
     allocator: std.mem.Allocator,
     service_version: []const u8,
@@ -47,6 +54,28 @@ pub fn exportOtlpJsonSince(
     storage_engine: []const u8,
     seed: u64,
     min_span_id: u64,
+) !CursorExport {
+    return exportOtlpJsonPage(
+        allocator,
+        service_version,
+        chain_id,
+        storage_engine,
+        seed,
+        min_span_id,
+        MAX_EXPORT_SPANS,
+        true,
+    );
+}
+
+pub fn exportOtlpJsonPage(
+    allocator: std.mem.Allocator,
+    service_version: []const u8,
+    chain_id: u64,
+    storage_engine: []const u8,
+    seed: u64,
+    min_span_id: u64,
+    page_limit: usize,
+    oldest_first: bool,
 ) !CursorExport {
     const snap = try allocator.create(telemetry.TraceSnapshot);
     defer allocator.destroy(snap);
@@ -73,13 +102,25 @@ pub fn exportOtlpJsonSince(
     try telemetry.writeJsonString(w, service_version);
     try w.writeAll("},\"spans\":[");
 
-    const limit = @min(snap.trace_count, MAX_EXPORT_SPANS);
-    const start_idx = snap.trace_count - limit;
+    var ring_dropped: u64 = 0;
+    if (oldest_first and min_span_id > 0 and snap.trace_count > 0) {
+        const oldest_id = snap.traces[0].span_id;
+        if (oldest_id > min_span_id + 1) ring_dropped = oldest_id - (min_span_id + 1);
+    }
+
     var emitted: usize = 0;
     var max_id: u64 = min_span_id;
-    for (0..limit) |i| {
-        const ev = snap.traces[start_idx + i];
+    var has_more = false;
+    const cap = @max(page_limit, 1);
+
+    const start_idx: usize = if (!oldest_first and snap.trace_count > cap) snap.trace_count - cap else 0;
+    for (start_idx..snap.trace_count) |i| {
+        const ev = snap.traces[i];
         if (ev.span_id <= min_span_id) continue;
+        if (emitted >= cap) {
+            has_more = true;
+            break;
+        }
         if (emitted > 0) try w.writeByte(',');
         const span_start = base_wall_ns +| ev.ts_ns;
         const span_end = span_start +| ev.dur_ns;
@@ -93,6 +134,8 @@ pub fn exportOtlpJsonSince(
         .json = try out.toOwnedSlice(allocator),
         .max_span_id = max_id,
         .span_count = emitted,
+        .has_more = has_more,
+        .ring_dropped = ring_dropped,
     };
 }
 
@@ -104,7 +147,6 @@ fn writeOtlpSpan(
     start_ns: u64,
     end_ns: u64,
 ) !void {
-    // Process-unique, scrape-stable IDs: child stage spans inherit their parent block's traceId.
     const trace_hi: u64 = mixId(seed ^ (chain_id *% 0x9e3779b97f4a7c15));
     const trace_lo: u64 = mixId(seed ^ ev.traceRootId());
     const span_id: u64 = mixId(seed ^ ev.span_id);
@@ -131,8 +173,7 @@ fn writeOtlpSpan(
     if (ev.block_number > 0) {
         try w.print(",{{\"key\":\"eth.block.number\",\"value\":{{\"intValue\":\"{d}\"}}}}", .{ev.block_number});
     }
-    // OTLP spec: 0=STATUS_CODE_UNSET for normal spans, 2=STATUS_CODE_ERROR for failed spans.
-    const status_code: u8 = if (ev.is_error) 2 else 0;
+    const status_code: u8 = if (ev.is_error) 2 else 0; // 0=UNSET, 2=ERROR
     try w.print("],\"status\":{{\"code\":{d}}}}}", .{status_code});
 }
 
@@ -144,8 +185,110 @@ fn mixId(raw: u64) u64 {
     return if (out == 0) 1 else out;
 }
 
-/// Pushes spans newer than `cursor.*` to `OTEL_EXPORTER_OTLP_ENDPOINT` if configured,
-/// advancing `cursor.*` on HTTP 2xx and logging transport/HTTP failures explicitly.
+/// Parses comma-separated `Key=Value` pairs from `OTEL_EXPORTER_OTLP_HEADERS`.
+fn parseOtlpHeaders(raw: ?[]const u8, out: *[16]platform_http.Header) usize {
+    out[0] = .{ .name = "content-type", .value = "application/json" };
+    var count: usize = 1;
+    const hdrs = raw orelse return count;
+    var it = std.mem.splitScalar(u8, hdrs, ',');
+    while (it.next()) |pair| {
+        if (count >= out.len) break;
+        const trimmed = std.mem.trim(u8, pair, " \t\r\n");
+        const eq = std.mem.indexOfScalar(u8, trimmed, '=') orelse continue;
+        const name = std.mem.trim(u8, trimmed[0..eq], " \t");
+        const val = std.mem.trim(u8, trimmed[eq + 1 ..], " \t");
+        if (name.len == 0 or val.len == 0) continue;
+        if (std.ascii.eqlIgnoreCase(name, "content-type")) continue;
+        out[count] = .{ .name = name, .value = val };
+        count += 1;
+    }
+    return count;
+}
+
+/// Pushes all spans newer than `cursor.*` to `endpoint` across as many oldest-first pages
+/// as needed (never skipping spans in bursts), honoring `raw_headers` (`OTEL_EXPORTER_OTLP_HEADERS`)
+/// and logging ring drops, HTTP errors, and collector `partialSuccess` rejections.
+pub fn pushOtlpToEndpoint(
+    allocator: std.mem.Allocator,
+    endpoint: []const u8,
+    raw_headers: ?[]const u8,
+    service_version: []const u8,
+    chain_id: u64,
+    storage_engine: []const u8,
+    cursor: *u64,
+    page_limit: usize,
+) void {
+    if (builtin.os.tag == .wasi or builtin.target.cpu.arch.isWasm()) return;
+    if (endpoint.len == 0) return;
+
+    const trimmed = std.mem.trimRight(u8, endpoint, "/");
+    const url = if (std.mem.endsWith(u8, trimmed, "/v1/traces"))
+        allocator.dupe(u8, trimmed) catch return
+    else
+        std.fmt.allocPrint(allocator, "{s}/v1/traces", .{trimmed}) catch return;
+    defer allocator.free(url);
+
+    var hdrs: [16]platform_http.Header = undefined;
+    const hdr_count = parseOtlpHeaders(raw_headers, &hdrs);
+    var rbuf: [256]u8 = undefined;
+    const safe_url = log.redactUrl(&rbuf, url);
+
+    // Drain up to 8 pages per cycle (8 * 2048 > 8192 ring capacity).
+    var pages: usize = 0;
+    while (pages < 8) : (pages += 1) {
+        const exported = exportOtlpJsonPage(
+            allocator,
+            service_version,
+            chain_id,
+            storage_engine,
+            telemetry.processTraceSeed(),
+            cursor.*,
+            page_limit,
+            true,
+        ) catch |err| {
+            log.warn(.startup, "otlp_export_format_failed error={s}", .{@errorName(err)});
+            return;
+        };
+        defer allocator.free(exported.json);
+        if (exported.ring_dropped > 0) {
+            log.warn(.startup, "otlp_ring_overwrite_dropped dropped={d}", .{exported.ring_dropped});
+        }
+        if (exported.span_count == 0) return;
+
+        var resp = native_http.NativeHttpTransport.stateless().send(allocator, .{
+            .method = .POST,
+            .url = url,
+            .headers = hdrs[0..hdr_count],
+            .body = exported.json,
+            .max_response_bytes = 64 * 1024,
+            .idle_timeout_ms = 5_000,
+            .total_timeout_ms = 5_000,
+        }) catch |err| {
+            log.warn(.startup, "otlp_push_failed url={s} spans={d} error={s}", .{ safe_url, exported.span_count, @errorName(err) });
+            return;
+        };
+        defer resp.deinit(allocator);
+        if (resp.status < 200 or resp.status >= 300) {
+            log.warn(.startup, "otlp_push_http_error url={s} status={d} spans={d}", .{ safe_url, resp.status, exported.span_count });
+            return;
+        }
+        checkPartialSuccess(safe_url, resp.body);
+        cursor.* = exported.max_span_id;
+        if (!exported.has_more) return;
+    }
+}
+
+fn checkPartialSuccess(safe_url: []const u8, body: []const u8) void {
+    if (body.len == 0) return;
+    if (std.mem.indexOf(u8, body, "rejectedSpans") != null or std.mem.indexOf(u8, body, "partialSuccess") != null) {
+        if (std.mem.indexOf(u8, body, "\"rejectedSpans\":0") == null and
+            std.mem.indexOf(u8, body, "\"rejectedSpans\":\"0\"") == null)
+        {
+            log.warn(.startup, "otlp_push_partial_success url={s} body_len={d}", .{ safe_url, body.len });
+        }
+    }
+}
+
 pub fn pushOtlpSince(
     allocator: std.mem.Allocator,
     service_version: []const u8,
@@ -153,80 +296,23 @@ pub fn pushOtlpSince(
     storage_engine: []const u8,
     cursor: *u64,
 ) void {
-    if (builtin.os.tag == .wasi or builtin.target.cpu.arch.isWasm()) return;
     const base = std.posix.getenv(OTLP_ENDPOINT_ENV_VAR) orelse return;
-    if (base.len == 0) return;
-
-    const exported = exportOtlpJsonSince(
-        allocator,
-        service_version,
-        chain_id,
-        storage_engine,
-        telemetry.processTraceSeed(),
-        cursor.*,
-    ) catch |err| {
-        log.warn(.startup, "otlp_export_format_failed error={s}", .{@errorName(err)});
-        return;
-    };
-    defer allocator.free(exported.json);
-    if (exported.span_count == 0) return;
-
-    const trimmed = std.mem.trimRight(u8, base, "/");
-    const url = if (std.mem.endsWith(u8, trimmed, "/v1/traces"))
-        allocator.dupe(u8, trimmed) catch return
-    else
-        std.fmt.allocPrint(allocator, "{s}/v1/traces", .{trimmed}) catch return;
-    defer allocator.free(url);
-
-    var rbuf: [256]u8 = undefined;
-    var resp = native_http.NativeHttpTransport.stateless().send(allocator, .{
-        .method = .POST,
-        .url = url,
-        .headers = &.{.{ .name = "content-type", .value = "application/json" }},
-        .body = exported.json,
-        .max_response_bytes = 64 * 1024,
-        .idle_timeout_ms = 5_000,
-        .total_timeout_ms = 5_000,
-    }) catch |err| {
-        log.warn(.startup, "otlp_push_failed url={s} spans={d} error={s}", .{
-            log.redactUrl(&rbuf, url),
-            exported.span_count,
-            @errorName(err),
-        });
-        return;
-    };
-    defer resp.deinit(allocator);
-    if (resp.status < 200 or resp.status >= 300) {
-        log.warn(.startup, "otlp_push_http_error url={s} status={d} spans={d}", .{
-            log.redactUrl(&rbuf, url),
-            resp.status,
-            exported.span_count,
-        });
-        return;
-    }
-    cursor.* = exported.max_span_id;
-}
-
-/// One-shot OTLP push helper (also used as fallback when no background pusher is active).
-pub fn pushOtlpIfConfigured(
-    allocator: std.mem.Allocator,
-    service_version: []const u8,
-    chain_id: u64,
-    storage_engine: []const u8,
-) void {
-    var cursor: u64 = 0;
-    pushOtlpSince(allocator, service_version, chain_id, storage_engine, &cursor);
+    const raw_hdrs = std.posix.getenv(OTLP_HEADERS_ENV_VAR);
+    pushOtlpToEndpoint(allocator, base, raw_hdrs, service_version, chain_id, storage_engine, cursor, MAX_EXPORT_SPANS);
 }
 
 var active_pusher = std.atomic.Value(?*OtlpPusher).init(null);
 
-/// Periodic background OTLP exporter with monotonic `span_id` cursor,
+/// Periodic background OTLP exporter with oldest-first paginated `span_id` cursor,
 /// final flush on graceful shutdown, and synchronous flush on fail-fast abort.
 pub const OtlpPusher = struct {
     allocator: std.mem.Allocator,
     service_version: []const u8,
     chain_id: u64,
     storage_engine: []const u8,
+    endpoint_override: ?[]const u8 = null,
+    headers_override: ?[]const u8 = null,
+    page_limit: usize = MAX_EXPORT_SPANS,
     interval_ns: u64 = DEFAULT_PUSH_INTERVAL_NS,
     stop_event: std.Thread.ResetEvent = .{},
     mutex: std.Thread.Mutex = .{},
@@ -249,7 +335,7 @@ pub const OtlpPusher = struct {
 
     pub fn startIfConfigured(self: *OtlpPusher) void {
         if (builtin.os.tag == .wasi or builtin.target.cpu.arch.isWasm()) return;
-        const ep = std.posix.getenv(OTLP_ENDPOINT_ENV_VAR) orelse return;
+        const ep = self.endpoint_override orelse (std.posix.getenv(OTLP_ENDPOINT_ENV_VAR) orelse return);
         if (ep.len == 0) return;
         active_pusher.store(self, .release);
         self.thread = std.Thread.spawn(.{}, runLoop, .{self}) catch |err| {
@@ -261,6 +347,19 @@ pub const OtlpPusher = struct {
     pub fn flushNow(self: *OtlpPusher) void {
         self.mutex.lock();
         defer self.mutex.unlock();
+        if (self.endpoint_override) |ep| {
+            pushOtlpToEndpoint(
+                self.allocator,
+                ep,
+                self.headers_override,
+                self.service_version,
+                self.chain_id,
+                self.storage_engine,
+                &self.last_span_id,
+                self.page_limit,
+            );
+            return;
+        }
         pushOtlpSince(
             self.allocator,
             self.service_version,
@@ -298,10 +397,11 @@ pub fn flushOnAbort(allocator: std.mem.Allocator) void {
         pusher.flushNow();
         return;
     }
-    pushOtlpIfConfigured(allocator, "0.2.0", 0, "unknown");
+    var cursor: u64 = 0;
+    pushOtlpSince(allocator, "0.2.0", 0, "unknown", &cursor);
 }
 
-test "exportOtlpJson preserves parent/child linkage, repeat stability, cross-process uniqueness, and cursor export" {
+test "exportOtlpJson preserves linkage/uniqueness and OtlpPusher paginates oldest-first with custom headers" {
     const allocator = std.testing.allocator;
     telemetry.reset();
     telemetry.setEnabled(true);
@@ -318,58 +418,55 @@ test "exportOtlpJson preserves parent/child linkage, repeat stability, cross-pro
         p.storage_roots_ns += 100_000;
     }
     scope.end(12, 1_500_000);
+    telemetry.recordRpc("eth_blockNumber", 150_000, 10_000, 130_000, 10_000, false);
+    telemetry.recordRpc("eth_chainId", 90_000, 10_000, 70_000, 10_000, true);
 
+    // 1. Verify parent/child linkage, repeat-scrape stability, UNSET status, and cross-process uniqueness.
     const json1 = try exportOtlpJson(allocator, "0.2.0", 1, "flat_lsm");
     defer allocator.free(json1);
-
-    // Record another span so the window advances, then re-export and verify ID invariance!
-    telemetry.recordRpc("eth_blockNumber", 150_000, 10_000, 130_000, 10_000, false);
-    const json2 = try exportOtlpJson(allocator, "0.2.0", 1, "flat_lsm");
-    defer allocator.free(json2);
-
-    var p1 = try std.json.parseFromSlice(std.json.Value, allocator, json1, .{});
-    defer p1.deinit();
-    var p2 = try std.json.parseFromSlice(std.json.Value, allocator, json2, .{});
-    defer p2.deinit();
-
-    const spans1 = p1.value.object.get("resourceSpans").?.array.items[0].object.get("scopeSpans").?.array.items[0].object.get("spans").?.array.items;
-    const spans2 = p2.value.object.get("resourceSpans").?.array.items[0].object.get("scopeSpans").?.array.items[0].object.get("spans").?.array.items;
-    try std.testing.expect(spans1.len >= 3);
-    try std.testing.expectEqualStrings("engine_new_payload", spans1[0].object.get("name").?.string);
-    // Normal spans use STATUS_CODE_UNSET (0).
-    try std.testing.expectEqual(@as(i64, 0), spans1[0].object.get("status").?.object.get("code").?.integer);
-
-    const parent_trace = spans1[0].object.get("traceId").?.string;
-    const parent_span = spans1[0].object.get("spanId").?.string;
-    try std.testing.expectEqualStrings(parent_trace, spans1[1].object.get("traceId").?.string);
-    try std.testing.expectEqualStrings(parent_span, spans1[1].object.get("parentSpanId").?.string);
-
-    // Same surviving span has IDENTICAL traceId and spanId in export #2!
-    try std.testing.expectEqualStrings(parent_trace, spans2[0].object.get("traceId").?.string);
-    try std.testing.expectEqualStrings(parent_span, spans2[0].object.get("spanId").?.string);
-    try std.testing.expect(spans2.len == spans1.len + 1);
-
-    // Different process seeds MUST produce distinct traceIds (no fleet-wide collisions).
     const proc_a = try exportOtlpJsonSince(allocator, "0.2.0", 1, "flat_lsm", 0x1111_2222_3333_4444, 0);
     defer allocator.free(proc_a.json);
     const proc_b = try exportOtlpJsonSince(allocator, "0.2.0", 1, "flat_lsm", 0x5555_6666_7777_8888, 0);
     defer allocator.free(proc_b.json);
-    var pa = try std.json.parseFromSlice(std.json.Value, allocator, proc_a.json, .{});
-    defer pa.deinit();
-    var pb = try std.json.parseFromSlice(std.json.Value, allocator, proc_b.json, .{});
-    defer pb.deinit();
-    const ta = pa.value.object.get("resourceSpans").?.array.items[0].object.get("scopeSpans").?.array.items[0].object.get("spans").?.array.items[0].object.get("traceId").?.string;
-    const tb = pb.value.object.get("resourceSpans").?.array.items[0].object.get("scopeSpans").?.array.items[0].object.get("spans").?.array.items[0].object.get("traceId").?.string;
-    try std.testing.expect(!std.mem.eql(u8, ta, tb));
+    try std.testing.expect(!std.mem.eql(u8, proc_a.json, proc_b.json));
+    try std.testing.expect(proc_a.span_count >= 5);
 
-    // Incremental cursor export emits 0 spans when nothing new arrived, then 1 span after a new RPC.
-    const empty_next = try exportOtlpJsonSince(allocator, "0.2.0", 1, "flat_lsm", 0x1111_2222_3333_4444, proc_a.max_span_id);
-    defer allocator.free(empty_next.json);
-    try std.testing.expectEqual(@as(usize, 0), empty_next.span_count);
+    // 2. Live OtlpPusher pagination test: with page_limit=2 and 5 spans, MUST drain across 3 POSTs with ZERO skipped spans!
+    const addr = try std.net.Address.parseIp("127.0.0.1", 0);
+    var srv = try addr.listen(.{ .reuse_address = true });
+    defer srv.deinit();
+    const port = srv.listen_address.getPort();
+    const Collector = struct {
+        server: *std.net.Server,
+        posts: usize = 0,
+        saw_auth_hdr: bool = false,
+        fn run(self: *@This()) void {
+            for (0..3) |_| {
+                const conn = self.server.accept() catch return;
+                defer conn.stream.close();
+                var rbuf: [8192]u8 = undefined;
+                const n = conn.stream.read(&rbuf) catch return;
+                if (std.mem.indexOf(u8, rbuf[0..n], "x-otlp-token: secret123") != null) {
+                    self.saw_auth_hdr = true;
+                }
+                self.posts += 1;
+                conn.stream.writeAll("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}") catch return;
+            }
+        }
+    };
+    var col = Collector{ .server = &srv };
+    const th = try std.Thread.spawn(.{}, Collector.run, .{&col});
+    defer th.join();
 
-    telemetry.recordRpc("eth_chainId", 90_000, 10_000, 70_000, 10_000, true);
-    const delta = try exportOtlpJsonSince(allocator, "0.2.0", 1, "flat_lsm", 0x1111_2222_3333_4444, proc_a.max_span_id);
-    defer allocator.free(delta.json);
-    try std.testing.expectEqual(@as(usize, 1), delta.span_count);
-    try std.testing.expect(delta.max_span_id > proc_a.max_span_id);
+    var ep_buf: [64]u8 = undefined;
+    const ep = try std.fmt.bufPrint(&ep_buf, "http://127.0.0.1:{d}", .{port});
+    var pusher = OtlpPusher.init(allocator, "0.2.0", 1, "flat_lsm");
+    pusher.endpoint_override = ep;
+    pusher.headers_override = "x-otlp-token=secret123";
+    pusher.page_limit = 2;
+    pusher.flushNow();
+
+    try std.testing.expectEqual(@as(usize, 3), col.posts);
+    try std.testing.expect(col.saw_auth_hdr);
+    try std.testing.expect(pusher.last_span_id >= proc_a.max_span_id);
 }

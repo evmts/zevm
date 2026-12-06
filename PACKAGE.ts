@@ -287,9 +287,13 @@ const changesetReviewRun = S.Shell.Run({
 const testShadowObservability = S.Shell.Run({
   summary: "Run live Geth shadow-diff, observability HTTP, and native zevm mcp integration test suite (requires geth or podman/docker)",
   bin: node,
-  args: ["tools/test_shadow_and_observability.mjs"],
+  args: [
+    "tools/test_shadow_and_observability.mjs",
+    "--zevm-bin",
+    "zig-out/smithers/build/bin/zevm",
+  ],
   data: [
-    zigSources,
+    build,
     S.file("tools/test_shadow_and_observability.mjs"),
   ],
   sandbox: "none",
