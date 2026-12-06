@@ -126,7 +126,7 @@ zevm --datadir /tmp/zevm --storage-engine flat_lsm \
 - **Skipped client-local/nondeterministic methods**: `zevm_*`, `anvil_*`, `hardhat_*`, `evm_*`, `tevm_*`, `admin_*`, `txpool_*`, `miner_*`, `web3_clientVersion`, `engine_getClientVersionV1`, `engine_exchangeCapabilities`, `eth_syncing`, `net_peerCount`, `eth_gasPrice`, `eth_maxPriorityFeePerGas`, `eth_accounts`, `eth_estimateGas`, `eth_subscribe`/`eth_unsubscribe`, and filter RPCs.
 - **Live verification suites**:
   - `node tools/test_shadow_and_observability.mjs --zevm-bin ./zig-out/bin/zevm` (or `scripts/smthrs target //:test-shadow-observability`)
-  - `node tools/geth_diff_rpc.mjs --zevm-bin ./zig-out/bin/zevm --geth-image docker.io/ethereum/client-go:v1.17.12`
+  - `node tools/geth_diff_rpc.mjs --zevm-bin ./zig-out/bin/zevm --geth-image docker.io/ethereum/client-go:latest`
 
 ## 4. Observability, Profiling & Distributed Tracing
 

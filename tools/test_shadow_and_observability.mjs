@@ -29,7 +29,7 @@ function argValue(flag, fallback = null) {
 
 const zevmBin = path.resolve(argValue("--zevm-bin", "./zig-out/bin/zevm"));
 const gethBin = argValue("--geth-bin", null);
-const gethImage = argValue("--geth-image", "docker.io/ethereum/client-go:v1.17.12");
+const gethImage = argValue("--geth-image", "docker.io/ethereum/client-go:latest");
 const containerBin = argValue("--container-bin", "podman");
 
 function hasCommand(cmd) {
@@ -326,6 +326,7 @@ async function testLiveGethShadowAndObservability() {
       ["eth_getTransactionCount", ["0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266", "latest"]],
       ["eth_getCode", ["0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266", "latest"]],
       ["eth_getStorageAt", ["0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266", "0x0", "latest"]],
+      ["eth_call", [{ to: "0x0000000000000000000000000000000000000001", data: "0x" }, "latest"]],
       ["eth_getBlockByNumber", ["0x0", false]],
       ["eth_getBlockByNumber", ["latest", true]],
       ["eth_getProof", ["0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266", ["0x0"], "latest"]],
@@ -703,7 +704,14 @@ async function testShadowFailFastAndNoAbort() {
     assert.ok(!String(sd.lastDiff || "").includes(SECRET_MARKER), "sensitive marker leaked into /debug/shadow lastDiff!");
     console.log(`[PASS] Shadow --debug-shadow-no-abort continuation verified: divergedTotal=${sd.divergedTotal}`);
 
-    await waitForRpc(`http://127.0.0.1:${zevmTransportPort}`);
+    // Wait using skipped `web3_clientVersion` so readiness probe does not trigger shadow transport abort early.
+    for (let i = 0; i < 50; i++) {
+      try {
+        const r = await rpcCall(`http://127.0.0.1:${zevmTransportPort}`, "web3_clientVersion");
+        if (r && r.result) break;
+      } catch {}
+      await new Promise((r) => setTimeout(r, 100));
+    }
     try {
       await fetch(`http://127.0.0.1:${zevmTransportPort}`, {
         method: "POST",
