@@ -29,9 +29,9 @@ pub const Stats = struct {
     codes_fetched: u64 = 0,
 };
 
-const max_batch: usize = 64;
-const response_bytes: u64 = 256 * 1024;
-const code_batch_limit: usize = 64;
+const max_batch: usize = 256;
+const response_bytes: u64 = 512 * 1024;
+const code_batch_limit: usize = 128;
 
 const Pending = struct {
     path: [64]u8,
@@ -68,6 +68,17 @@ pub const DiskHealer = struct {
         self.storage_jobs.deinit(self.allocator);
         self.missing_codes.deinit(self.allocator);
         self.scratch.deinit(self.allocator);
+    }
+
+    pub fn seedStorageJob(self: *DiskHealer, account_hash: [32]u8, storage_root: [32]u8) !void {
+        try self.storage_jobs.append(self.allocator, .{
+            .account_hash = account_hash,
+            .storage_root = storage_root,
+        });
+    }
+
+    pub fn seedMissingCode(self: *DiskHealer, code_hash: [32]u8) !void {
+        try self.missing_codes.append(self.allocator, code_hash);
     }
 
     /// Heals the on-disk account trie, every modified contract's storage trie,
@@ -121,7 +132,14 @@ pub const DiskHealer = struct {
         defer self.allocator.free(batch);
         self.frontier.shrinkRetainingCapacity(start);
 
-        var reply = (try self.requestNodes(account, batch)) orelse return error.NoSnapPeer;
+        var reply_opt = try self.requestNodes(account, batch);
+        var retries: usize = 0;
+        while (reply_opt == null and retries < 6 and !self.isStopped()) : (retries += 1) {
+            std.Thread.sleep(250 * std.time.ns_per_ms);
+            reply_opt = try self.requestNodes(account, batch);
+        }
+        if (self.isStopped()) return error.Interrupted;
+        var reply = reply_opt orelse return .stale;
         defer reply.deinit(self.allocator);
         if (reply.items.len == 0) return .stale;
 
@@ -132,7 +150,7 @@ pub const DiskHealer = struct {
             }
             const bytes = reply.items[i];
             if (bytes.len == 0) return .stale;
-            if (!std.mem.eql(u8, &snap_trie.hashOf(bytes), &pending.hash)) return error.BadTrieNode;
+            if (!std.mem.eql(u8, &snap_trie.hashOf(bytes), &pending.hash)) return .stale;
             try self.putTrieNode(account, pending.nibbles(), bytes);
             self.stats.nodes_healed += 1;
             if (self.on_progress) |cb| cb(self.progress_ctx.?, self.stats.nodes_healed);

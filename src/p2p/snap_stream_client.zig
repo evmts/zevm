@@ -40,6 +40,7 @@ pub const StorageRangesReply = struct {
 };
 
 const UnableEntry = struct { peer: u64, root: [32]u8 };
+const StrikeEntry = struct { peer: u64, strikes: u8 };
 
 pub const SnapPeerClient = struct {
     svc: *service_mod.Service,
@@ -49,6 +50,8 @@ pub const SnapPeerClient = struct {
     unable_mutex: std.Thread.Mutex = .{},
     unable: [64]UnableEntry = undefined,
     unable_len: usize = 0,
+    strikes: [64]StrikeEntry = undefined,
+    strikes_len: usize = 0,
 
     fn isUnableForRoot(self: *SnapPeerClient, peer: u64, root: [32]u8) bool {
         self.unable_mutex.lock();
@@ -71,6 +74,48 @@ pub const SnapPeerClient = struct {
         } else {
             self.unable[0] = .{ .peer = peer, .root = root };
             self.unable_len = 1;
+        }
+    }
+
+    fn recordTimeout(self: *SnapPeerClient, peer: u64, maybe_root: ?[32]u8) void {
+        if (maybe_root) |root| self.markUnableForRoot(peer, root);
+        var should_drop = false;
+        {
+            self.unable_mutex.lock();
+            defer self.unable_mutex.unlock();
+            var found = false;
+            for (self.strikes[0..self.strikes_len]) |*e| {
+                if (e.peer == peer) {
+                    e.strikes +|= 1;
+                    if (e.strikes >= 2) {
+                        should_drop = true;
+                        e.strikes = 0;
+                    }
+                    found = true;
+                    break;
+                }
+            }
+            if (!found) {
+                if (self.strikes_len < self.strikes.len) {
+                    self.strikes[self.strikes_len] = .{ .peer = peer, .strikes = 1 };
+                    self.strikes_len += 1;
+                } else {
+                    self.strikes[0] = .{ .peer = peer, .strikes = 1 };
+                    self.strikes_len = 1;
+                }
+            }
+        }
+        if (should_drop) self.dropPeer(peer);
+    }
+
+    fn recordSuccess(self: *SnapPeerClient, peer: u64) void {
+        self.unable_mutex.lock();
+        defer self.unable_mutex.unlock();
+        for (self.strikes[0..self.strikes_len]) |*e| {
+            if (e.peer == peer) {
+                e.strikes = 0;
+                return;
+            }
         }
     }
 
@@ -120,7 +165,11 @@ pub const SnapPeerClient = struct {
                 return err;
             };
             defer allocator.free(wire);
-            const reply = self.link.exchange(peer, req_id, .{ .snap = code }, wire, self.timeout_ms) orelse continue;
+            const reply = self.link.exchange(peer, req_id, .{ .snap = code }, wire, self.timeout_ms) orelse {
+                self.recordTimeout(peer, null);
+                continue;
+            };
+            self.recordSuccess(peer);
             return .{ .wire = reply, .peer = peer };
         }
         return null;
@@ -167,9 +216,13 @@ pub const SnapPeerClient = struct {
         for (0..peers.len) |offset| {
             const peer = peers[(start + offset) % peers.len];
             if (self.isUnableForRoot(peer, root)) continue;
-            const wire = (try self.roundTripPeer(allocator, peer, .get_account_range, req)) orelse continue;
+            const wire = (try self.roundTripPeer(allocator, peer, .get_account_range, req)) orelse {
+                self.recordTimeout(peer, root);
+                continue;
+            };
             defer allocator.free(wire);
             var decoded = try snap_messages.AccountRange.decode(allocator, wire);
+            self.recordSuccess(peer);
             if (decoded.accounts.len == 0 and decoded.proof.len == 0) {
                 decoded.deinit(allocator);
                 self.markUnableForRoot(peer, root);
@@ -220,9 +273,13 @@ pub const SnapPeerClient = struct {
         for (0..peers.len) |offset| {
             const peer = peers[(start + offset) % peers.len];
             if (self.isUnableForRoot(peer, root)) continue;
-            const wire = (try self.roundTripPeer(allocator, peer, .get_storage_ranges, req)) orelse continue;
+            const wire = (try self.roundTripPeer(allocator, peer, .get_storage_ranges, req)) orelse {
+                self.recordTimeout(peer, root);
+                continue;
+            };
             defer allocator.free(wire);
             var decoded = try snap_messages.StorageRanges.decode(allocator, wire);
+            self.recordSuccess(peer);
             if (decoded.slots.len == 0) {
                 decoded.deinit(allocator);
                 self.markUnableForRoot(peer, root);
@@ -274,14 +331,37 @@ pub const SnapPeerClient = struct {
         response_bytes: u64,
     ) anyerror!?snap_messages.TrieNodes {
         const self: *SnapPeerClient = @ptrCast(@alignCast(ctx));
-        const res = (try self.roundTrip(allocator, .get_trie_nodes, snap_messages.GetTrieNodes{
+        var ids: [64]u64 = undefined;
+        const peers = self.link.peers(true, &ids);
+        if (peers.len == 0) return null;
+        const start = self.rr_cursor.fetchAdd(1, .monotonic) % peers.len;
+        const req = snap_messages.GetTrieNodes{
             .request_id = 0,
             .root = root,
             .paths = paths,
             .response_bytes = response_bytes,
-        })) orelse return null;
-        defer allocator.free(res.wire);
-        return try snap_messages.TrieNodes.decode(allocator, res.wire);
+        };
+        var saw_empty = false;
+        for (0..peers.len) |offset| {
+            const peer = peers[(start + offset) % peers.len];
+            if (self.isUnableForRoot(peer, root)) continue;
+            const wire = (try self.roundTripPeer(allocator, peer, .get_trie_nodes, req)) orelse {
+                self.recordTimeout(peer, root);
+                continue;
+            };
+            defer allocator.free(wire);
+            var decoded = try snap_messages.TrieNodes.decode(allocator, wire);
+            self.recordSuccess(peer);
+            if (decoded.items.len == 0) {
+                decoded.deinit(allocator);
+                self.markUnableForRoot(peer, root);
+                saw_empty = true;
+                continue;
+            }
+            return decoded;
+        }
+        if (saw_empty) return snap_messages.TrieNodes{ .request_id = 0, .items = &.{} };
+        return null;
     }
 
     pub fn probeAccountRoot(self: *SnapPeerClient, allocator: std.mem.Allocator, peer: u64, root: [32]u8) !bool {

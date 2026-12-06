@@ -87,6 +87,15 @@ fn shardMetaKey(shard_id: u8) [12]u8 {
     return k;
 }
 
+fn storageShardMetaKey(shard_id: u8) [11]u8 {
+    std.debug.assert(shard_id < 16);
+    var k: [11]u8 = "snap_stor_0".*;
+    k[10] = if (shard_id < 10) ('0' + shard_id) else ('a' + shard_id - 10);
+    return k;
+}
+
+const meta_snap_storage_done = "snap_storage_done";
+
 /// Streams verified `snap/1` ranges into `KvBackend` with bounded RAM.
 pub const FlatSnapSink = struct {
     allocator: std.mem.Allocator,
@@ -119,6 +128,41 @@ pub const FlatSnapSink = struct {
             ops[i] = .{ .column = .meta, .key = &keys[i], .value = null };
         }
         try self.kv.write(&ops, false);
+    }
+
+    pub fn loadStorageShardCursor(self: *FlatSnapSink, shard_id: u8) !?ShardCursor {
+        var buf = std.ArrayList(u8){};
+        defer buf.deinit(self.allocator);
+        const key = storageShardMetaKey(shard_id);
+        if (!try self.kv.get(.meta, &key, &buf, self.allocator)) return null;
+        return try ShardCursor.decode(buf.items);
+    }
+
+    pub fn writeStorageShardCursor(self: *FlatSnapSink, shard_id: u8, cursor: ShardCursor) !void {
+        const key = storageShardMetaKey(shard_id);
+        const enc = cursor.encode();
+        try self.kv.write(&.{.{ .column = .meta, .key = &key, .value = &enc }}, false);
+    }
+
+    pub fn clearStorageShardCursors(self: *FlatSnapSink) !void {
+        var keys: [16][11]u8 = undefined;
+        var ops: [17]kv_mod.Op = undefined;
+        for (0..16) |i| {
+            keys[i] = storageShardMetaKey(@intCast(i));
+            ops[i] = .{ .column = .meta, .key = &keys[i], .value = null };
+        }
+        ops[16] = .{ .column = .meta, .key = meta_snap_storage_done, .value = null };
+        try self.kv.write(&ops, false);
+    }
+
+    pub fn isStorageComplete(self: *FlatSnapSink) !bool {
+        var buf = std.ArrayList(u8){};
+        defer buf.deinit(self.allocator);
+        return self.kv.get(.meta, meta_snap_storage_done, &buf, self.allocator);
+    }
+
+    pub fn markStorageComplete(self: *FlatSnapSink, durable: bool) !void {
+        try self.kv.write(&.{.{ .column = .meta, .key = meta_snap_storage_done, .value = "1" }}, durable);
     }
 
     /// Thread-safe shard write: atomically writes verified accounts and advances
@@ -246,7 +290,9 @@ pub const FlatSnapSink = struct {
         try self.kv.write(&.{
             .{ .column = .meta, .key = flat_keys.meta_persisted, .value = &marker },
             .{ .column = .meta, .key = flat_keys.meta_snap_cursor, .value = null },
+            .{ .column = .meta, .key = meta_snap_storage_done, .value = null },
         }, durable);
+        try self.clearStorageShardCursors();
     }
 
     /// Builds `trie_storage` and `trie_accounts` from current flat columns in
@@ -310,7 +356,9 @@ pub const FlatSnapSink = struct {
         try self.kv.write(&.{
             .{ .column = .meta, .key = flat_keys.meta_persisted, .value = &marker },
             .{ .column = .meta, .key = flat_keys.meta_snap_cursor, .value = null },
+            .{ .column = .meta, .key = meta_snap_storage_done, .value = null },
         }, durable);
+        try self.clearStorageShardCursors();
     }
 
     fn buildContractStorageTrie(self: *FlatSnapSink, account_hash: [32]u8) ![32]u8 {

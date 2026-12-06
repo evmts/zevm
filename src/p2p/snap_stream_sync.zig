@@ -21,14 +21,14 @@ const stream_client = @import("snap_stream_client.zig");
 
 pub const Options = struct {
     response_bytes: u64 = 512 * 1024,
-    request_timeout_ms: u64 = 6_000,
+    request_timeout_ms: u64 = 2_500,
     pivot_distance: u64 = 0,
     ancestor_headers: u64 = 256,
     /// Number of parallel hash-space shards (`1` for tests, `16` for Mainnet).
     parallel_workers: usize = 1,
-    storage_batch: usize = 16,
-    code_batch: usize = 64,
-    scan_window: usize = 64,
+    storage_batch: usize = 32,
+    code_batch: usize = 128,
+    scan_window: usize = 4096,
     max_stale_repivots: u32 = 512,
 };
 
@@ -70,6 +70,7 @@ const StreamSyncer = struct {
     heal_nodes: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
     repivots: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
     last_log_ms: std.atomic.Value(i64) = std.atomic.Value(i64).init(0),
+    last_proactive_repivot_ms: std.atomic.Value(i64) = std.atomic.Value(i64).init(0),
 
     pub fn isStopped(self: *const StreamSyncer) bool {
         return self.svc.stop_requested.load(.seq_cst);
@@ -124,6 +125,21 @@ const StreamSyncer = struct {
         self.syncTelemetry();
     }
 
+    /// Proactively advances the pivot before peers prune it out of their 128-block
+    /// in-memory trie retention window (rate-limited to once every 30s).
+    pub fn maybeAdvanceStalePivot(self: *StreamSyncer) void {
+        const hi: u64 = self.svc.rt.p2p_highest_block.load(.monotonic);
+        const p = self.currentPivot();
+        if (hi <= p.number + 96) return;
+        const now = std.time.milliTimestamp();
+        const prev = self.last_proactive_repivot_ms.load(.monotonic);
+        if (now - prev < 30_000) return;
+        if (self.last_proactive_repivot_ms.cmpxchgWeak(prev, now, .monotonic, .monotonic) != null) return;
+        self.repivotIfUnchanged(p.state_root) catch |err| {
+            log.debug(.p2p, "proactive_repivot_skipped error={s}", .{@errorName(err)});
+        };
+    }
+
     pub fn repivotIfUnchanged(self: *StreamSyncer, seen_root: [32]u8) !void {
         var next_pivot: ?snap_fetch.Pivot = null;
         var prev_num: u64 = 0;
@@ -172,6 +188,7 @@ const StreamSyncer = struct {
             try self.host.node.kv.deleteRange(.trie_accounts, &.{}, &([_]u8{0xff} ** 33));
             try self.host.node.kv.deleteRange(.trie_storage, &.{}, &([_]u8{0xff} ** 65));
             try self.host.node.snap_sink.clearShardCursors();
+            try self.host.node.snap_sink.clearStorageShardCursors();
             const p = self.currentPivot();
             try self.host.node.snap_sink.writeAccountRange(&.{}, .{
                 .pivot_number = p.number,
@@ -230,6 +247,7 @@ const StreamSyncer = struct {
         }
         var empty_streak: u32 = 0;
         while (!self.isStopped()) {
+            self.maybeAdvanceStalePivot();
             const p = self.currentPivot();
             var res = (try self.client.accountRangeBounded(
                 self.allocator,
@@ -325,17 +343,34 @@ const StreamSyncer = struct {
         try snap_storage_sync.downloadStorageAndCode(self);
     }
 
+    fn onHealProgress(ctx: *anyopaque, nodes: u64) void {
+        const self: *StreamSyncer = @ptrCast(@alignCast(ctx));
+        self.heal_nodes.store(nodes, .monotonic);
+        self.syncTelemetry();
+        self.maybeLogProgress("healing");
+    }
+
     fn buildAndHeal(self: *StreamSyncer) !void {
         self.setPhase(.trie_build);
-        const local_root = if (self.options.parallel_workers > 1)
+        var build_res = if (self.options.parallel_workers > 1)
             try snap_parallel_trie.buildParallel(self.allocator, self.host.node.kv)
         else
-            try self.host.node.snap_sink.buildLocalTries();
-        if (std.mem.eql(u8, &local_root, &self.currentPivot().state_root)) return;
+            snap_parallel_trie.BuildResult{ .root = try self.host.node.snap_sink.buildLocalTries() };
+        defer build_res.deinit(self.allocator);
+        log.info(.p2p, "snap_trie_built missing_storage={} missing_codes={}", .{
+            build_res.missing_storage.len,
+            build_res.missing_codes.len,
+        });
+        if (std.mem.eql(u8, &build_res.root, &self.currentPivot().state_root) and
+            build_res.missing_storage.len == 0 and build_res.missing_codes.len == 0)
+        {
+            return;
+        }
 
         self.setPhase(.healing);
         var heal_stats = snap_disk_heal.Stats{};
         while (!self.isStopped()) {
+            self.maybeAdvanceStalePivot();
             const p = self.currentPivot();
             var healer = snap_disk_heal.DiskHealer{
                 .allocator = self.allocator,
@@ -344,8 +379,16 @@ const StreamSyncer = struct {
                 .state_root = p.state_root,
                 .stop_flag = &self.svc.stop_requested,
                 .stats = &heal_stats,
+                .on_progress = onHealProgress,
+                .progress_ctx = self,
             };
             defer healer.deinit();
+            for (build_res.missing_storage) |ms| {
+                try healer.seedStorageJob(ms.account_hash, ms.storage_root);
+            }
+            for (build_res.missing_codes) |mc| {
+                try healer.seedMissingCode(mc);
+            }
             const outcome = try healer.run();
             self.heal_nodes.store(heal_stats.nodes_healed, .monotonic);
             _ = self.bytecodes_synced.fetchAdd(heal_stats.codes_fetched, .monotonic);

@@ -377,14 +377,24 @@ pub const Service = struct {
         };
 
         const highest = self.rt.p2p_highest_block.load(.monotonic);
-        if (self.config.auto_snap and highest > 2048 and peer.remote_latest_block > 0 and
-            peer.remote_latest_block + 2048 < highest)
-        {
-            return error.StalePeer;
+        if (self.config.auto_snap and highest > 2048) {
+            if (peer.eth_version >= 69 and (peer.remote_latest_block == 0 or peer.remote_latest_block + 2048 < highest)) {
+                return error.StalePeer;
+            }
+            if (peer.remote_latest_block > 0 and peer.remote_latest_block + 2048 < highest) {
+                return error.StalePeer;
+            }
         }
         self.peers_mutex.lock();
         defer self.peers_mutex.unlock();
         if (self.peers.items.len >= self.config.max_peers) return error.TooManyPeers;
+        if (self.config.auto_snap and self.rt.p2p_syncing.load(.monotonic) and !peer.snap) {
+            var non_snap_count: usize = 0;
+            for (self.peers.items) |existing| {
+                if (!existing.snap) non_snap_count += 1;
+            }
+            if (non_snap_count >= 4) return error.TooManyPeers;
+        }
         if (self.hasLivePeerLocked(peer.conn.remote_public_key)) return error.AlreadyConnected;
         try self.peers.append(self.allocator, peer);
         registered = true;

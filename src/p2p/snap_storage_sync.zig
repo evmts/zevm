@@ -15,8 +15,10 @@ const StorageContinuation = struct { task: ContractTask, next_slot: [32]u8 };
 
 pub fn downloadStorageAndCode(syncer: anytype) !void {
     syncer.setPhase(.storage_and_code);
+    if (try syncer.host.node.snap_sink.isStorageComplete()) return;
     if (syncer.options.parallel_workers <= 1) {
-        try downloadStorageShard(syncer, zero_hash, max_hash);
+        try downloadStorageShard(syncer, null, zero_hash, max_hash);
+        try syncer.host.node.snap_sink.markStorageComplete(true);
         return;
     }
     const SyncerPtr = @TypeOf(syncer);
@@ -26,7 +28,7 @@ pub fn downloadStorageAndCode(syncer: anytype) !void {
             start_k[0] = shard_id << 4;
             var limit_k = max_hash;
             limit_k[0] = (shard_id << 4) | 0x0f;
-            downloadStorageShard(s, start_k, limit_k) catch |err| {
+            downloadStorageShard(s, shard_id, start_k, limit_k) catch |err| {
                 out_err.* = err;
             };
         }
@@ -44,10 +46,17 @@ pub fn downloadStorageAndCode(syncer: anytype) !void {
     for (errs) |maybe_err| {
         if (maybe_err) |e| return e;
     }
+    try syncer.host.node.snap_sink.markStorageComplete(true);
 }
 
-fn downloadStorageShard(syncer: anytype, start_key: [32]u8, limit_key: [32]u8) !void {
+fn downloadStorageShard(syncer: anytype, shard_id: ?u8, start_key: [32]u8, limit_key: [32]u8) !void {
     var scan_start = start_key;
+    if (shard_id) |sid| {
+        if (try syncer.host.node.snap_sink.loadStorageShardCursor(sid)) |cur| {
+            if (cur.done) return;
+            scan_start = cur.next_origin;
+        }
+    }
     var has_more = true;
     var code_scratch = std.ArrayList(u8){};
     defer code_scratch.deinit(syncer.allocator);
@@ -57,6 +66,7 @@ fn downloadStorageShard(syncer: anytype, start_key: [32]u8, limit_key: [32]u8) !
     defer code_hashes.deinit(syncer.allocator);
 
     while (has_more and !syncer.isStopped()) {
+        syncer.maybeAdvanceStalePivot();
         storage_tasks.clearRetainingCapacity();
         code_hashes.clearRetainingCapacity();
         const last_seen = try collectScanWindow(
@@ -72,11 +82,19 @@ fn downloadStorageShard(syncer: anytype, start_key: [32]u8, limit_key: [32]u8) !
         if (storage_tasks.items.len > 0) try fetchStorageTasks(syncer, storage_tasks.items);
         syncer.syncTelemetry();
         syncer.maybeLogProgress("storage_and_code");
-        if (!has_more) break;
-        const prev = last_seen orelse break;
-        const next = snap_tasks.successor(prev) orelse break;
-        if (std.mem.order(u8, &next, &limit_key) == .gt) break;
-        scan_start = next;
+        const next_opt: ?[32]u8 = if (!has_more)
+            null
+        else if (last_seen) |prev| blk: {
+            const nxt = snap_tasks.successor(prev) orelse break :blk null;
+            break :blk if (std.mem.order(u8, &nxt, &limit_key) == .gt) null else nxt;
+        } else null;
+        if (shard_id) |sid| {
+            try syncer.host.node.snap_sink.writeStorageShardCursor(sid, .{
+                .next_origin = next_opt orelse limit_key,
+                .done = next_opt == null,
+            });
+        }
+        if (next_opt) |nxt| scan_start = nxt else break;
     }
     if (syncer.isStopped()) return error.Interrupted;
 }
@@ -95,6 +113,7 @@ fn collectScanWindow(
     var last_seen: ?[32]u8 = null;
     var scanned: usize = 0;
     while (scanned < syncer.options.scan_window) : (scanned += 1) {
+        if (storage_tasks.items.len >= 64 or code_hashes.items.len >= 128) break;
         const entry = (try it.next()) orelse {
             has_more.* = false;
             break;
@@ -231,6 +250,7 @@ fn drainSingleContractStorage(syncer: anytype, task: ContractTask, start_slot: [
     var origin = start_slot;
     var empty_streak: u32 = 0;
     while (!syncer.isStopped()) {
+        syncer.maybeAdvanceStalePivot();
         const p = syncer.currentPivot();
         var res = (try syncer.client.storageRangesWithPeer(
             syncer.allocator,
@@ -247,12 +267,14 @@ fn drainSingleContractStorage(syncer: anytype, task: ContractTask, start_slot: [
             empty_streak += 1;
             if (empty_streak >= 2) {
                 try syncer.repivotIfUnchanged(p.state_root);
-                return;
+                empty_streak = 0;
             }
             continue;
         }
         empty_streak = 0;
         const applied = try applyStorageReply(syncer, &.{task}, origin, res);
+        syncer.syncTelemetry();
+        syncer.maybeLogProgress("storage_and_code");
         if (applied.continuation) |next| origin = next.next_slot else return;
     }
     return error.Interrupted;
