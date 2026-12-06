@@ -67,6 +67,7 @@ pub fn main() !void {
     defer app_config.deinit(allocator);
 
     installShutdownHandlers();
+    raiseNofileLimit();
 
     const allow_dev_methods = app_config.engine_rpc == null and zevm.rpc.server.isLoopbackHost(app_config.rpc.host);
     switch (app_config.mode) {
@@ -470,6 +471,47 @@ fn printEarlyAction(action: zevm.cli.EarlyAction) !void {
         .version => try stdout.interface.print("zevm {s}\n", .{zevm.cli.VERSION}),
     }
     try stdout.interface.flush();
+}
+
+fn raiseNofileLimit() void {
+    if (comptime builtin.os.tag == .windows or builtin.target.cpu.arch.isWasm()) return;
+    const desired: std.posix.rlim_t = 262_144;
+    const current = std.posix.getrlimit(.NOFILE) catch |err| {
+        zevm.log.debug(.startup, "nofile_getrlimit_failed error={s}", .{@errorName(err)});
+        return;
+    };
+    const target: std.posix.rlim_t = @min(current.max, desired);
+    if (current.cur >= target) return;
+    std.posix.setrlimit(.NOFILE, .{ .cur = target, .max = current.max }) catch |err| {
+        const fallback: std.posix.rlim_t = @min(current.max, 10_240);
+        if (fallback > current.cur) {
+            std.posix.setrlimit(.NOFILE, .{ .cur = fallback, .max = current.max }) catch |err2| {
+                zevm.log.warn(.startup, "nofile_setrlimit_failed cur={} max={} error={s}", .{
+                    current.cur,
+                    current.max,
+                    @errorName(err2),
+                });
+                return;
+            };
+            zevm.log.info(.startup, "nofile_limit_raised prev={} cur={} max={}", .{
+                current.cur,
+                fallback,
+                current.max,
+            });
+            return;
+        }
+        zevm.log.warn(.startup, "nofile_setrlimit_failed cur={} max={} error={s}", .{
+            current.cur,
+            current.max,
+            @errorName(err),
+        });
+        return;
+    };
+    zevm.log.info(.startup, "nofile_limit_raised prev={} cur={} max={}", .{
+        current.cur,
+        target,
+        current.max,
+    });
 }
 
 fn exitStartupError(comptime fmt: []const u8, args: anytype) noreturn {
