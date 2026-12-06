@@ -35,6 +35,13 @@ pub const SyncMode = enum {
     full,
 };
 
+/// Persistent storage engine used when `--datadir` is active.
+/// Mirrors `node_runtime.StorageEngine` without pulling runtime modules into `cli.zig`.
+pub const StorageEngine = enum {
+    legacy_disk,
+    flat_lsm,
+};
+
 /// Matches `web3_clientVersion` (`zevm/<VERSION>`).
 pub const VERSION = "0.1.0";
 
@@ -74,6 +81,9 @@ pub const usage =
     \\  --execution-fixture-rpc-dir <dir>  Serve recorded .io fixtures (opt-in)
     \\  --datadir <path>                   Persist state and chain (disk-backed FlatDB); defaults to
     \\                                     ~/.zevm/<network> when --network is set
+    \\  --storage-engine <flat_lsm|legacy_disk>
+    \\                                     Disk storage engine for --datadir (default: flat_lsm on
+    \\                                     --network/--era1-dir, legacy_disk otherwise)
     \\  --in-memory                        Disable the default file-based --datadir on --network
     \\  --sync-mode <snap|full>            Full-node sync strategy (default: snap with --network)
     \\  --cache-mb <MiB>                   Bounded RAM cache budget in MiB (default: 2048, min: 16)
@@ -142,6 +152,7 @@ pub const Options = struct {
     execution_apis: bool = false,
     execution_fixture_rpc_dir: ?[]const u8 = null,
     datadir: ?[]const u8 = null,
+    storage_engine: ?StorageEngine = null,
     /// `--in-memory` presence flag: opt out of default file datadir on `--network`.
     in_memory: bool = false,
     sync_mode: ?SyncMode = null,
@@ -182,7 +193,7 @@ pub const Options = struct {
             self.genesis_alloc_path != null or
             self.chain_rlp_path != null or
             self.execution_apis or self.execution_fixture_rpc_dir != null or
-            self.datadir != null or self.in_memory or self.sync_mode != null or
+            self.datadir != null or self.storage_engine != null or self.in_memory or self.sync_mode != null or
             self.cache_mb != null or self.era1_dir != null or
             self.history_retention != null or self.hasP2p();
     }
@@ -351,6 +362,12 @@ pub fn syncModeFromString(value: []const u8) ?SyncMode {
     return null;
 }
 
+pub fn storageEngineFromString(value: []const u8) ?StorageEngine {
+    if (std.mem.eql(u8, value, "flat_lsm") or std.mem.eql(u8, value, "flat-lsm")) return .flat_lsm;
+    if (std.mem.eql(u8, value, "legacy_disk") or std.mem.eql(u8, value, "legacy-disk")) return .legacy_disk;
+    return null;
+}
+
 pub fn miningTypeFromString(value: []const u8) ?MiningType {
     if (std.mem.eql(u8, value, "auto")) return .auto;
     if (std.mem.eql(u8, value, "manual")) return .manual;
@@ -382,6 +399,9 @@ fn parseFullNodeFlag(options: *Options, args: []const []const u8, index: *usize)
     const arg = args[index.*];
     if (std.mem.eql(u8, arg, "--datadir")) {
         options.datadir = try nonEmptyValue(try nextValue(args, index));
+    } else if (std.mem.eql(u8, arg, "--storage-engine")) {
+        const value = try nextValue(args, index);
+        options.storage_engine = storageEngineFromString(value) orelse return error.InvalidFlagValue;
     } else if (std.mem.eql(u8, arg, "--in-memory")) {
         options.in_memory = true;
     } else if (std.mem.startsWith(u8, arg, "--in-memory=")) {

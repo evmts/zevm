@@ -202,3 +202,23 @@ pub const Wal = struct {
         self.synced_seq = last_seq;
     }
 };
+
+test "Wal open, append, sync, and Reader replay preserve records" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var log_file = try Wal.open(tmp.dir, false);
+    defer log_file.file.close();
+    try log_file.append(allocator, &.{.{ .column = .accounts, .key = "k", .value = "v" }}, 1);
+    try log_file.sync(1);
+
+    const bytes = try tmp.dir.readFileAlloc(allocator, "wal.log", 1024 * 1024);
+    defer allocator.free(bytes);
+    var reader = Reader{ .bytes = bytes, .salt = log_file.salt, .applied = 0 };
+    const item = (try reader.next()).?;
+    try std.testing.expectEqual(@as(u64, 1), item.seq);
+    try std.testing.expectEqualStrings("k", item.op.key);
+    try std.testing.expectEqualStrings("v", item.op.value.?);
+    try std.testing.expect((try reader.next()) == null);
+}

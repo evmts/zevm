@@ -6,6 +6,10 @@ import { Package as chainGenesis } from "./chain-genesis/PACKAGE.ts"
 import { Package as configCliLog } from "./config-cli-log/PACKAGE.ts"
 import { Package as consensusLight } from "./consensus-light/PACKAGE.ts"
 import { Package as database } from "./database/PACKAGE.ts"
+import { Package as flatDb } from "./flat-db/PACKAGE.ts"
+import { Package as pathtrie } from "./pathtrie/PACKAGE.ts"
+import { Package as lsm } from "./lsm/PACKAGE.ts"
+import { Package as fullnode } from "./fullnode/PACKAGE.ts"
 import { Package as evmExec } from "./evm-exec/PACKAGE.ts"
 import { Package as hostAdapter } from "./host-adapter/PACKAGE.ts"
 import { Package as indexes } from "./indexes/PACKAGE.ts"
@@ -20,6 +24,10 @@ const node = S.Host.bin("node")
 
 const suites = [
   database,
+  flatDb,
+  pathtrie,
+  lsm,
+  fullnode,
   hostAdapter,
   txEncoding,
   blobKzg,

@@ -16,6 +16,7 @@ const state_manager = @import("state-manager");
 const kv_mod = @import("../platform/kv.zig");
 const executor_mod = @import("../platform/executor.zig");
 const flat_db = @import("../flat/flat_db.zig");
+const flat_layer = @import("../flat/layer.zig");
 const chain_store = @import("../chainstore/disk_chain_store.zig");
 const prewarmer_mod = @import("../prewarm/prewarmer.zig");
 const flat_sink = @import("../snapsync/flat_sink.zig");
@@ -100,6 +101,31 @@ pub const FullNode = struct {
         if (bundle.canonical) {
             self.head_hash = commit_input.block_hash;
             self.head_number = commit_input.block_number;
+            self.state_adapter.setTip(self.head_hash);
+        }
+        if (self.flat.layers.count() >= self.options.max_unpersisted_layers) {
+            try self.flat.flushTo(self.head_hash, durable);
+        }
+        return root;
+    }
+
+    /// Commits a pre-built `BlockLayer` (eliminating duplicate PathTrie work on
+    /// Engine API `newPayload`), updates `DiskChainStore`, and resets `sm`.
+    pub fn commitPreparedLayer(
+        self: *FullNode,
+        sm: *state_manager.StateManager,
+        layer: flat_layer.BlockLayer,
+        expected_state_root: ?[32]u8,
+        bundle: chain_store.BlockBundle,
+        durable: bool,
+    ) ![32]u8 {
+        const block_hash = layer.block_hash;
+        const block_number = layer.block_number;
+        const root = try block_commit.commitPreparedLayer(&self.flat, sm, layer, expected_state_root);
+        try self.chain.putBlock(bundle, durable);
+        if (bundle.canonical) {
+            self.head_hash = block_hash;
+            self.head_number = block_number;
             self.state_adapter.setTip(self.head_hash);
         }
         if (self.flat.layers.count() >= self.options.max_unpersisted_layers) {

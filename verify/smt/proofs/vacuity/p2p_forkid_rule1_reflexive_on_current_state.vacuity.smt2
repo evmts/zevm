@@ -9,7 +9,7 @@
 ;; This file asserts ONLY the hypotheses. Expected `sat`: the hypotheses
 ;; are consistent, so the companion `unsat` proof is not vacuous.
 ;; Modeled Zig source:
-;; --- src/p2p/forkid.zig:134 (validate)
+;; --- src/p2p/forkid.zig:144 (validate)
 ;;   | pub fn validate(local: Filter, remote: ForkId) ValidationError!void {
 ;;   |     const blocks = local.schedule.blocks();
 ;;   |     const times = local.schedule.times();

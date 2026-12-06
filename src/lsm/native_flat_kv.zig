@@ -458,3 +458,24 @@ const Snapshot = struct {
         self.destroy();
     }
 };
+
+test "NativeFlatKv put, get, deleteRange, and reopen preserve committed state" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmp.dir.realpathAlloc(allocator, ".");
+    defer allocator.free(path);
+
+    var store: NativeFlatKv = undefined;
+    try store.init(allocator, path, .{ .memtable_bytes = 4096, .cache_bytes = 64 * 1024, .full_sync = false });
+    try store.backend().write(&.{.{ .column = .accounts, .key = "k1", .value = "v1" }}, true);
+    store.deinit();
+
+    var reopened: NativeFlatKv = undefined;
+    try reopened.init(allocator, path, .{ .memtable_bytes = 4096, .cache_bytes = 64 * 1024, .full_sync = false });
+    defer reopened.deinit();
+    var out = std.ArrayList(u8){};
+    defer out.deinit(allocator);
+    try std.testing.expect(try reopened.backend().get(.accounts, "k1", &out, allocator));
+    try std.testing.expectEqualStrings("v1", out.items);
+}

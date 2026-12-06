@@ -54,24 +54,33 @@ pub const P256VERIFY_ADDRESS = real_precompiles.P256VERIFY_ADDRESS;
 /// current thread. Saved/restored by `OverrideGuard`.
 threadlocal var active_overrides: []const guillotine_mini.PrecompileOverride = &.{};
 threadlocal var active_oom: ?*bool = null;
+threadlocal var active_host: ?guillotine_mini.HostInterface = null;
 
 pub const OverrideGuard = struct {
     prev_overrides: []const guillotine_mini.PrecompileOverride,
     prev_oom: ?*bool,
+    prev_host: ?guillotine_mini.HostInterface,
 
-    pub fn enter(overrides: []const guillotine_mini.PrecompileOverride, oom_flag: *bool) OverrideGuard {
+    pub fn enter(
+        overrides: []const guillotine_mini.PrecompileOverride,
+        oom_flag: *bool,
+        host: ?guillotine_mini.HostInterface,
+    ) OverrideGuard {
         const guard = OverrideGuard{
             .prev_overrides = active_overrides,
             .prev_oom = active_oom,
+            .prev_host = active_host,
         };
         active_overrides = overrides;
         active_oom = oom_flag;
+        active_host = host;
         return guard;
     }
 
     pub fn leave(self: OverrideGuard) void {
         active_overrides = self.prev_overrides;
         active_oom = self.prev_oom;
+        active_host = self.prev_host;
     }
 };
 
@@ -101,8 +110,16 @@ pub fn isNativePrecompile(address: primitives.Address, hardfork: primitives.Hard
 }
 
 /// True if `address` is either a runtime override or a native precompile in `hardfork`.
+/// Matches `guillotine-mini` / `eth_simulateV1` `movePrecompileToAddress` precedence:
+/// when an overridden address also has deployed bytecode, account bytecode executes
+/// instead of the precompile override.
 pub fn isPrecompile(address: primitives.Address, hardfork: primitives.Hardfork) bool {
-    if (hasOverride(address)) return true;
+    if (hasOverride(address)) {
+        if (active_host) |host| {
+            if (host.getCode(address).len != 0) return false;
+        }
+        return true;
+    }
     return real_precompiles.isPrecompile(address, hardfork);
 }
 

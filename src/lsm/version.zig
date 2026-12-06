@@ -178,3 +178,26 @@ pub const MergeIterator = struct {
         try items[last].advance();
     }
 };
+
+test "MergeIterator deduplicates keys preferring newer memory over older memory" {
+    const allocator = std.testing.allocator;
+    var cache = block_cache.BlockCache.init(allocator, 4096);
+    defer cache.deinit();
+    const newer = try memtable.Memtable.create(allocator);
+    defer newer.release();
+    const older = try memtable.Memtable.create(allocator);
+    defer older.release();
+    newer.link(try newer.prepare("a", "new", 2));
+    older.link(try older.prepare("a", "old", 1));
+    older.link(try older.prepare("b", "2", 1));
+
+    var merge = MergeIterator{ .allocator = allocator, .cache = &cache };
+    defer merge.deinit();
+    try merge.addMemory(newer.iterate("", 2));
+    try merge.addMemory(older.iterate("", 2));
+    const e1 = (try merge.next()).?;
+    try std.testing.expectEqualStrings("new", e1.value.?);
+    const e2 = (try merge.next()).?;
+    try std.testing.expectEqualStrings("b", e2.key);
+    try std.testing.expect((try merge.next()) == null);
+}

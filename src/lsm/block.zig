@@ -171,3 +171,25 @@ pub const View = struct {
         }
     }
 };
+
+test "block Builder and View seek round-trip sorted entries and tombstones" {
+    const allocator = std.testing.allocator;
+    var builder = Builder{};
+    defer {
+        builder.bytes.deinit(allocator);
+        builder.restarts.deinit(allocator);
+    }
+    try builder.add(allocator, "a", "1");
+    try builder.add(allocator, "b", null);
+    try builder.add(allocator, "d", "4");
+    const payload = (try builder.finish(allocator)).items;
+    const view = try View.init(payload);
+    var cur = try view.seek("b");
+    const e1 = (try cur.next()).?;
+    try std.testing.expectEqualStrings("b", e1.key);
+    try std.testing.expect(e1.value == null);
+    const e2 = (try cur.next()).?;
+    try std.testing.expectEqualStrings("d", e2.key);
+    try std.testing.expectEqualStrings("4", e2.value.?);
+    try std.testing.expect((try cur.next()) == null);
+}

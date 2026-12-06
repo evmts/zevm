@@ -86,3 +86,15 @@ pub fn write(store: *const native_flat_kv.NativeFlatKv, flushed_seq: u64) !void 
     try store.dir.rename(tmp_name, file_name);
     try durable.syncDir(store.dir);
 }
+
+test "Manifest read returns empty manifest on fresh directory and lists checks membership" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const empty = try read(std.testing.allocator, tmp.dir);
+    defer std.testing.allocator.free(empty.rows);
+    try std.testing.expectEqual(@as(u64, 1), empty.header.next_table_id);
+    try std.testing.expect(!empty.lists(0, 1));
+    const sample = Manifest{ .rows = &.{.{ .id = 7, .column = 2, .level = 1 }} };
+    try std.testing.expect(sample.lists(2, 7));
+    try std.testing.expect(!sample.lists(2, 8));
+}

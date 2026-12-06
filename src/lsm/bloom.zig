@@ -54,3 +54,13 @@ pub fn mayContainHash(filter: []const u8, hash: u64) bool {
     }
     return true;
 }
+
+test "bloom filter has zero false negatives across inserted keys" {
+    const keys = [_][]const u8{ "alpha", "beta", "gamma", "delta", "epsilon" };
+    var hashes: [keys.len]u64 = undefined;
+    for (keys, 0..) |k, i| hashes[i] = hashKey(k);
+    const flt = try build(std.testing.allocator, &hashes);
+    defer std.testing.allocator.free(flt);
+    for (keys) |k| try std.testing.expect(mayContain(flt, k));
+    try std.testing.expect(mayContain(&.{}, "anything"));
+}

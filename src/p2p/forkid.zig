@@ -42,11 +42,20 @@ pub const ForkSchedule = struct {
     /// optional `merge_netsplit_block`, which mainnet does not set.
     pub fn fromChainConfig(config: *const hardfork_schedule.ChainConfig, genesis_time: u64) ForkSchedule {
         const block_forks = [_]u64{
-            config.homestead_block,       config.dao_block,                               config.tangerine_whistle_block,
-            config.spurious_dragon_block, config.byzantium_block,                         config.constantinople_block,
-            config.petersburg_block,      config.istanbul_block,                          config.muir_glacier_block,
-            config.berlin_block,          config.london_block,                            config.arrow_glacier_block,
-            config.gray_glacier_block,    config.merge_netsplit_block orelse unscheduled,
+            config.homestead_block,
+            config.dao_block,
+            config.tangerine_whistle_block,
+            config.spurious_dragon_block,
+            config.byzantium_block,
+            config.constantinople_block,
+            config.petersburg_block,
+            config.istanbul_block,
+            config.muir_glacier_block,
+            config.berlin_block,
+            config.london_block,
+            config.arrow_glacier_block,
+            config.gray_glacier_block,
+            config.merge_netsplit_block orelse unscheduled,
         };
         var schedule = ForkSchedule{};
         schedule.block_len = gather(&schedule.block_buffer, &block_forks, 0);

@@ -3128,6 +3128,19 @@ pub const NodeRuntime = struct {
         return try recentLocalBlockHashes(&self.blockchain, tip_hash, out);
     }
 
+    pub fn recentBlockHashesFromTip(
+        self: *NodeRuntime,
+        tip_hash: [32]u8,
+        out: *[256][32]u8,
+    ) ![]const [32]u8 {
+        if (comptime !light_only_build) {
+            if (try runtime_full.fillRecentBlockHashesFromTip(self, tip_hash, out)) |hashes| {
+                return hashes;
+            }
+        }
+        return try recentLocalBlockHashes(&self.blockchain, tip_hash, out);
+    }
+
     pub fn setBalance(self: *NodeRuntime, address: primitives.Address, balance: u256) !void {
         const old = if (self.event_hub != null) try self.getBalance(address) else null;
         while (true) {
@@ -4182,14 +4195,18 @@ pub const NodeRuntime = struct {
             };
         }
 
-        if (self.blockchain.getBlockLocal(block.hash)) |existing| {
+        const existing_block = self.blockchain.getBlockLocal(block.hash) orelse
+            (if (comptime !light_only_build) try runtime_full.ensureLocalBlock(self, block.hash) else null);
+        if (existing_block) |existing| {
             if (existing.header.number <= self.head_block_number) {
                 block_scope.cancel();
                 return .{ .status = .valid, .latest_valid_hash = block.hash };
             }
         }
 
-        const parent = self.blockchain.getBlockLocal(block.header.parent_hash) orelse parent: {
+        const local_parent = self.blockchain.getBlockLocal(block.header.parent_hash) orelse
+            (if (comptime !light_only_build) try runtime_full.ensureLocalBlock(self, block.header.parent_hash) else null);
+        const parent = local_parent orelse parent: {
             if (self.engine_invalid_payloads.get(block.header.parent_hash)) |record| {
                 try self.rememberInvalidEnginePayload(
                     block.hash,
@@ -4239,6 +4256,10 @@ pub const NodeRuntime = struct {
             if (full_sm) |*s| s.deinit();
         };
         var full_hook_ctx: if (full_node_enabled) runtime_full.PreviewRootHookCtx else void = undefined;
+        var full_hook_initialized = false;
+        defer if (comptime full_node_enabled) {
+            if (full_hook_initialized) full_hook_ctx.deinit();
+        };
         var prewarm_hints: if (light_only_build) void else prewarmer_mod.OwnedBlockHints =
             if (light_only_build) {} else .{};
         defer if (comptime !light_only_build) prewarm_hints.deinit(self.allocator);
@@ -4262,7 +4283,11 @@ pub const NodeRuntime = struct {
                         .host = host,
                         .parent_hash = parent.hash,
                         .prune_empty = fork_at_block.isAtLeast(.SPURIOUS_DRAGON),
+                        .capture_layer = true,
+                        .block_number = block.header.number,
+                        .block_hash = block.hash,
                     };
+                    full_hook_initialized = true;
                     break :blk &full_sm.?;
                 }
             }
@@ -4286,9 +4311,20 @@ pub const NodeRuntime = struct {
             break :blk &replayed_state.?;
         };
         defer if (comptime !light_only_build) {
-            if (using_full) runtime_full.stopPrewarm(self);
+            if (using_full) {
+                runtime_full.stopPrewarm(self);
+                if (comptime full_node_enabled) {
+                    if (self.full) |host| host.node.attachStateManager(&self.state, host.node.head_hash);
+                }
+            }
         };
         if (prof) |p| p.state_replay_ns +|= telemetry.elapsedNs(t_replay);
+
+        var engine_recent_hashes: [256][32]u8 = undefined;
+        const precomputed_recent_hashes: ?[]const [32]u8 = if (using_full and block.header.number > 0)
+            try self.recentBlockHashesFromTip(parent.hash, &engine_recent_hashes)
+        else
+            null;
 
         _ = materializeImportedBlock(
             self.allocator,
@@ -4310,6 +4346,7 @@ pub const NodeRuntime = struct {
                 .pq_precompiles = self.post_quantum.enable_pq_precompiles,
                 .state_root_caches = state_root_caches,
                 .capture = &captured,
+                .precomputed_recent_hashes = precomputed_recent_hashes,
                 .state_root_hook = if (comptime light_only_build) {} else if (comptime !full_node_enabled)
                     null
                 else if (using_full)
@@ -4349,7 +4386,12 @@ pub const NodeRuntime = struct {
                     parent.hash,
                     captured.receipts,
                     full_hook_ctx.prune_empty,
+                    if (comptime full_node_enabled) full_hook_ctx.takeLayer() else {},
                 );
+                // Re-anchor `host.node.state_adapter` to canonical head for RPC reads.
+                if (comptime full_node_enabled) {
+                    if (self.full) |host| host.node.attachStateManager(&self.state, host.node.head_hash);
+                }
                 try self.receipt_index.putBlockReceipts(self.allocator, block.hash, captured.receipts);
                 try self.log_index.appendBlockLogs(self.allocator, block.header.number, block.hash, captured.receipts);
                 if (prof) |p| p.persist_ns +|= telemetry.elapsedNs(t_persist);
@@ -4382,7 +4424,8 @@ pub const NodeRuntime = struct {
     }
 
     pub fn setEngineCanonicalHead(self: *NodeRuntime, head_hash: [32]u8) !EnginePayloadImportResult {
-        const head_block = self.blockchain.getBlockLocal(head_hash) orelse {
+        const head_block = self.blockchain.getBlockLocal(head_hash) orelse
+            (if (comptime !light_only_build) try runtime_full.ensureLocalBlock(self, head_hash) else null) orelse {
             return .{ .status = .syncing };
         };
         const current_head_hash = self.blockchain.getCanonicalHash(self.head_block_number);
@@ -4410,7 +4453,9 @@ pub const NodeRuntime = struct {
                     try pre_collected_mined_hashes.append(self.allocator, tx_encoding.transactionHash(tx.raw));
                 }
                 if (cursor.header.number == 0) break;
-                cursor = self.blockchain.getBlockLocal(cursor.header.parent_hash) orelse return error.ImportedBlockMissing;
+                cursor = self.blockchain.getBlockLocal(cursor.header.parent_hash) orelse
+                    (if (comptime !light_only_build) try runtime_full.ensureLocalBlock(self, cursor.header.parent_hash) else null) orelse
+                    return error.ImportedBlockMissing;
             }
         }
 
@@ -5332,6 +5377,8 @@ const MaterializeImportedBlockOptions = struct {
     /// When set, the block's receipts and post-state diff move here and the
     /// receipt and log indexes stay untouched.
     capture: ?*engine_pending.CapturedBlock = null,
+    /// Optional pre-resolved 256 ancestor hashes (oldest-to-newest) from `DiskChainStore`.
+    precomputed_recent_hashes: ?[]const [32]u8 = null,
     /// Optional O(diff) state-root hook used by disk-backed `FullNode`.
     state_root_hook: if (zevm_build_options.light_only_wasm) void else ?block_builder.StateRootHook = if (zevm_build_options.light_only_wasm) {} else null,
 };
@@ -5412,7 +5459,14 @@ fn materializeImportedBlock(
 
     var adapter = host_adapter.HostAdapter{ .state = sm };
     var recent_hashes: [256][32]u8 = undefined;
-    var block_ctx = try importedBlockContext(blockchain, chain_id, blob_base_fee, block, &recent_hashes);
+    var block_ctx = try importedBlockContext(
+        blockchain,
+        chain_id,
+        blob_base_fee,
+        block,
+        &recent_hashes,
+        options.precomputed_recent_hashes,
+    );
     const hardfork = if (options.infer_legacy_hardfork)
         inferImportedBlockHardfork(hardfork_config, block_ctx, block)
     else
@@ -5871,6 +5925,7 @@ fn importedBlockContext(
     blob_base_fee: u256,
     block: primitives.Block.Block,
     recent_hashes: *[256][32]u8,
+    precomputed_recent_hashes: ?[]const [32]u8,
 ) !guillotine_mini.BlockContext {
     return .{
         .chain_id = chain_id,
@@ -5887,7 +5942,9 @@ fn importedBlockContext(
             blob_fee.calcBlobBaseFee(excess, hardfork_schedule.MAINNET_CANCUN_BLOB_CONFIG.base_fee_update_fraction)
         else
             blob_base_fee,
-        .block_hashes = if (block.header.number == 0)
+        .block_hashes = if (precomputed_recent_hashes) |hashes|
+            hashes
+        else if (block.header.number == 0)
             recent_hashes[0..0]
         else
             try recentLocalBlockHashes(blockchain, block.header.parent_hash, recent_hashes),
@@ -6182,7 +6239,7 @@ test "Hive rpc-compat chain materializes canonical state roots" {
 
         if (block_stats.state_root_mismatch) {
             var recent_hashes: [256][32]u8 = undefined;
-            const block_ctx = try importedBlockContext(&blockchain, chain_id, 1, block, &recent_hashes);
+            const block_ctx = try importedBlockContext(&blockchain, chain_id, 1, block, &recent_hashes, null);
             const hardfork = inferImportedBlockHardfork(hive_hardfork_config, block_ctx, block);
             const state_root = try block_builder.computeStateRootForFork(allocator, &state, blockBuilderHardfork(hardfork));
             const got_hex = std.fmt.bytesToHex(state_root, .lower);

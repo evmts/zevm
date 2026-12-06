@@ -26,17 +26,10 @@ const log = @import("log.zig");
 const ZERO_CODE_HASH = [_]u8{0} ** 32;
 
 /// Distinct EVM hardforks recognized by Guillotine's comptime configuration.
-/// Hardforks with identical EVM rules share one specialization to keep compile
-/// time and binary size bounded.
+/// Pinned `guillotine` enforces EIP-2929 (Berlin+) and EIP-3529 (London+) gas
+/// and refund rules, so pre-London forks (`FRONTIER..BERLIN`) route to
+/// `guillotine-mini` via `handles(request)` and are excluded here.
 pub const CanonicalFork = enum(u8) {
-    FRONTIER,
-    HOMESTEAD,
-    TANGERINE_WHISTLE,
-    SPURIOUS_DRAGON,
-    BYZANTIUM,
-    CONSTANTINOPLE,
-    ISTANBUL,
-    BERLIN,
     LONDON,
     MERGE,
     SHANGHAI,
@@ -44,16 +37,20 @@ pub const CanonicalFork = enum(u8) {
     PRAGUE,
     OSAKA,
 
-    pub fn fromHardfork(fork: primitives.Hardfork) CanonicalFork {
+    pub fn fromHardfork(fork: primitives.Hardfork) ?CanonicalFork {
         return switch (fork) {
-            .FRONTIER => .FRONTIER,
-            .HOMESTEAD, .DAO => .HOMESTEAD,
-            .TANGERINE_WHISTLE => .TANGERINE_WHISTLE,
-            .SPURIOUS_DRAGON => .SPURIOUS_DRAGON,
-            .BYZANTIUM => .BYZANTIUM,
-            .CONSTANTINOPLE, .PETERSBURG => .CONSTANTINOPLE,
-            .ISTANBUL, .MUIR_GLACIER => .ISTANBUL,
-            .BERLIN => .BERLIN,
+            .FRONTIER,
+            .HOMESTEAD,
+            .DAO,
+            .TANGERINE_WHISTLE,
+            .SPURIOUS_DRAGON,
+            .BYZANTIUM,
+            .CONSTANTINOPLE,
+            .PETERSBURG,
+            .ISTANBUL,
+            .MUIR_GLACIER,
+            .BERLIN,
+            => null,
             .LONDON, .ARROW_GLACIER, .GRAY_GLACIER => .LONDON,
             .MERGE => .MERGE,
             .SHANGHAI => .SHANGHAI,
@@ -65,14 +62,6 @@ pub const CanonicalFork = enum(u8) {
 
     pub fn toHardfork(comptime self: CanonicalFork) primitives.Hardfork {
         return switch (self) {
-            .FRONTIER => .FRONTIER,
-            .HOMESTEAD => .HOMESTEAD,
-            .TANGERINE_WHISTLE => .TANGERINE_WHISTLE,
-            .SPURIOUS_DRAGON => .SPURIOUS_DRAGON,
-            .BYZANTIUM => .BYZANTIUM,
-            .CONSTANTINOPLE => .CONSTANTINOPLE,
-            .ISTANBUL => .ISTANBUL,
-            .BERLIN => .BERLIN,
             .LONDON => .LONDON,
             .MERGE => .MERGE,
             .SHANGHAI => .SHANGHAI,
@@ -669,11 +658,16 @@ pub fn EvmTypeFor(comptime fork: CanonicalFork) type {
     });
 }
 
-/// Reports whether Guillotine can run `request` itself. A request that carries
-/// an inspector needs per-opcode and per-frame events that only guillotine-mini
-/// produces; `ReusableEvm.execute` routes it there.
+/// Reports whether Guillotine can run `request` itself. Requests with an
+/// inspector, intermediate balance-change tracing (`eth_simulateV1`
+/// `traceTransfers`), or pre-London hardforks (before EIP-2929/EIP-3529
+/// gas/refund rules) route transparently to `guillotine-mini`.
 pub fn handles(request: evm_backend.ExecutionRequest) bool {
-    return request.inspector == null;
+    if (request.inspector != null) return false;
+    if (host_adapter.HostAdapter.fromHostInterface(request.host)) |adapter| {
+        if (adapter.balance_changes != null) return false;
+    }
+    return CanonicalFork.fromHardfork(request.hardfork) != null;
 }
 
 /// Persistent per-hardfork Guillotine EVM cache.
@@ -741,7 +735,8 @@ pub const ReusableEvm = struct {
         // execution only through the inspector, so those requests run on
         // guillotine-mini, which shares the host and returns the same result.
         if (!handles(request)) return evm_backend.Backend.execute(.guillotine_mini, result_allocator, request);
-        const canonical = CanonicalFork.fromHardfork(request.hardfork);
+        const canonical = CanonicalFork.fromHardfork(request.hardfork) orelse
+            return evm_backend.Backend.execute(.guillotine_mini, result_allocator, request);
         return switch (canonical) {
             inline else => |fork| self.executeFork(fork, result_allocator, request),
         };
@@ -846,9 +841,14 @@ pub const ReusableEvm = struct {
             evm.tx_sender_nonce_incremented = false;
         }
 
-        // Install runtime precompile overrides for nested calls (e.g. Hardhat console.log).
+        // Install runtime precompile overrides for nested calls (e.g. Hardhat console.log
+        // and `eth_simulateV1` `movePrecompileToAddress`).
         var override_oom = false;
-        const override_guard = guillotine_precompiles.OverrideGuard.enter(request.precompile_overrides, &override_oom);
+        const override_guard = guillotine_precompiles.OverrideGuard.enter(
+            request.precompile_overrides,
+            &override_oom,
+            request.host,
+        );
         defer override_guard.leave();
 
         const call_params: EvmT.CallParams = if (request.to) |to|
@@ -873,8 +873,10 @@ pub const ReusableEvm = struct {
             return error.OutOfMemory;
         }
 
-        // On top-level success, finalize end-of-tx SELFDESTRUCT deletions and flush
-        // net changes back to ZEVM's HostInterface.
+        // On top-level success, finalize end-of-tx SELFDESTRUCT deletions, flush
+        // net changes back to ZEVM's HostInterface, and delete EIP-161 touched
+        // empty accounts (including pre-existing empty trie accounts that
+        // `host.accountExists` reports absent).
         if (call_result.success) {
             var sd_it = evm.self_destruct.destructions.keyIterator();
             while (sd_it.next()) |contract_addr| {
@@ -882,6 +884,16 @@ pub const ReusableEvm = struct {
                 self.db.delete_account(contract_addr.bytes) catch |err| return mapDbError(err);
             }
             self.db.flushToHost();
+            if (comptime fork.toHardfork().isAtLeast(.SPURIOUS_DRAGON)) {
+                if (self.db.host) |host| {
+                    for (evm.consensus_touched.items) |addr| {
+                        const acc = self.db.get_account(addr.bytes) catch |err| return mapDbError(err);
+                        if (acc == null or acc.?.is_empty()) {
+                            host.deleteAccount(addr);
+                        }
+                    }
+                }
+            }
         }
 
         // Copy logs from `evm.logs` (which live in `evm.call_arena`) into `result_allocator`.
@@ -1018,6 +1030,7 @@ fn resetEvmTxState(comptime EvmT: type, evm: *EvmT, warm_prefix: usize) void {
     evm.logs.clearRetainingCapacity();
     evm.created_contracts.clear();
     evm.self_destruct.clear();
+    if (evm.consensus_touched.items.len != 0) evm.consensus_touched.clearRetainingCapacity();
     evm.database.clear_transient_storage();
     for (evm.call_stack[0..evm.tx_max_depth]) |*entry| {
         entry.* = .{

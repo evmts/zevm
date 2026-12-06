@@ -122,6 +122,8 @@ pub const TrustedConfig = struct {
     execution_fixture_rpc_dir: ?[]const u8 = null,
     /// `--datadir`: crash-safe persistent state + chain directory.
     datadir: ?[]const u8 = null,
+    /// `--storage-engine`: explicit override (`flat_lsm` or `legacy_disk`).
+    storage_engine: ?cli.StorageEngine = null,
     /// `--sync-mode`: full-node sync strategy (`snap` default for `--network`, `full` otherwise).
     sync_mode: cli.SyncMode = .full,
     /// `--cache-mb`: bounded RAM cache budget in MiB (default 2048).
@@ -159,10 +161,15 @@ pub const TrustedConfig = struct {
             .expected_genesis_hash = self.expected_genesis_hash,
             .chain_rlp_path = self.chain_rlp_path,
             .datadir = self.datadir,
-            .storage_engine = if (@import("zevm_build_options").light_only_wasm) {} else if (self.network != null or self.era1_dir != null)
-                .flat_lsm
-            else
-                .legacy_disk,
+            .storage_engine = if (@import("zevm_build_options").light_only_wasm) {} else blk: {
+                if (self.storage_engine) |engine| {
+                    break :blk switch (engine) {
+                        .flat_lsm => .flat_lsm,
+                        .legacy_disk => .legacy_disk,
+                    };
+                }
+                break :blk if (self.network != null or self.era1_dir != null) .flat_lsm else .legacy_disk;
+            },
             .cache_mb = if (@import("zevm_build_options").light_only_wasm) {} else self.cache_mb,
             .era1_dir = if (@import("zevm_build_options").light_only_wasm) {} else self.era1_dir,
             .history_retention = self.history_retention,
@@ -282,6 +289,7 @@ const FileTrusted = struct {
     chain_rlp_path: ?[]const u8 = null,
     execution_fixture_rpc_dir: ?[]const u8 = null,
     datadir: ?[]const u8 = null,
+    storage_engine: ?cli.StorageEngine = null,
     in_memory: ?bool = null,
     sync_mode: ?cli.SyncMode = null,
     cache_mb: ?u32 = null,
@@ -572,6 +580,7 @@ fn resolveTrusted(
         .execution_apis = options.execution_apis,
         .execution_fixture_rpc_dir = execution_fixture_rpc_dir,
         .datadir = datadir,
+        .storage_engine = options.storage_engine orelse file_value.storage_engine,
         .sync_mode = sync_mode,
         .cache_mb = cache_mb,
         .era1_dir = era1_dir,
@@ -1034,6 +1043,9 @@ fn parseTrusted(value: std.json.Value) LoadError!FileTrusted {
             trusted.execution_fixture_rpc_dir = try parseOptionalString(entry.value_ptr.*);
         } else if (std.mem.eql(u8, key, "datadir")) {
             trusted.datadir = try parseOptionalString(entry.value_ptr.*);
+        } else if (std.mem.eql(u8, key, "storageEngine")) {
+            const text = try parseString(entry.value_ptr.*);
+            trusted.storage_engine = cli.storageEngineFromString(text) orelse return error.InvalidConfig;
         } else if (std.mem.eql(u8, key, "inMemory")) {
             trusted.in_memory = try parseBool(entry.value_ptr.*);
         } else if (std.mem.eql(u8, key, "syncMode")) {

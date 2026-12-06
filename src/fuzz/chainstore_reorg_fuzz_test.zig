@@ -319,8 +319,8 @@ pub fn runBlockhashWindow(allocator: std.mem.Allocator, input: []const u8) !void
     const filled = try full_queries.fillRecentCanonicalHashes(&store, height, &buf);
     try std.testing.expectEqual(@as(usize, @intCast(height)), filled.len);
     for (0..height) |i| {
-        const exp_block = height - 1 - i;
-        const exp_hash = makeHash(exp_block + 1, if (input.len > 0) input[exp_block % input.len] else 1);
+        // Oldest-to-newest order (`filled[len - 1]` is `height - 1`), matching BLOCKHASH indexing.
+        const exp_hash = makeHash(i + 1, if (input.len > 0) input[i % input.len] else 1);
         try std.testing.expectEqualSlices(u8, &exp_hash, &filled[i]);
     }
 }

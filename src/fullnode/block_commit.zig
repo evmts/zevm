@@ -48,16 +48,17 @@ pub fn computePreviewStateRoot(
     return buildLayerAndRoot(allocator, db, exec, sm, parent_hash, prune_empty, &scratch);
 }
 
-/// Commits one executed block's `StateManager` overlay into `db.layers` as an
-/// immutable `BlockLayer`, returning the computed canonical state root and
-/// resetting `sm`'s overlay so `StateManager` RAM returns to zero.
-pub fn commitBlock(
+/// Builds an immutable `BlockLayer` and canonical `PathTrie` state root from
+/// `sm`'s current dirty overlay without mutating `db` or `sm`. Callers that
+/// validate a block header first (`engine_newPayload`) can pass the returned
+/// layer directly into `commitPreparedLayer` to avoid merkleizing twice.
+pub fn buildBlockLayer(
     allocator: std.mem.Allocator,
     db: *flat_db.FlatDb,
     exec: executor_mod.Executor,
     sm: *state_manager.StateManager,
     input: CommitInput,
-) ![32]u8 {
+) !flat_layer.BlockLayer {
     var layer = flat_layer.BlockLayer.init(
         allocator,
         input.block_number,
@@ -80,9 +81,40 @@ pub fn commitBlock(
         if (!std.mem.eql(u8, &state_root, &expected)) return error.InvalidStateRoot;
     }
     layer.state_root = state_root;
-    try db.pushLayer(layer);
+    return layer;
+}
+
+/// Pushes a pre-built `BlockLayer` into `db.layers` and resets `sm`'s overlay
+/// to zero RAM. Ownership of `layer` transfers to `db` on success.
+pub fn commitPreparedLayer(
+    db: *flat_db.FlatDb,
+    sm: *state_manager.StateManager,
+    layer: flat_layer.BlockLayer,
+    expected_state_root: ?[32]u8,
+) ![32]u8 {
+    var owned = layer;
+    errdefer owned.deinit();
+    if (expected_state_root) |expected| {
+        if (!std.mem.eql(u8, &owned.state_root, &expected)) return error.InvalidStateRoot;
+    }
+    const state_root = owned.state_root;
+    try db.pushLayer(owned);
     sm.resetOverlay();
     return state_root;
+}
+
+/// Commits one executed block's `StateManager` overlay into `db.layers` as an
+/// immutable `BlockLayer`, returning the computed canonical state root and
+/// resetting `sm`'s overlay so `StateManager` RAM returns to zero.
+pub fn commitBlock(
+    allocator: std.mem.Allocator,
+    db: *flat_db.FlatDb,
+    exec: executor_mod.Executor,
+    sm: *state_manager.StateManager,
+    input: CommitInput,
+) ![32]u8 {
+    const layer = try buildBlockLayer(allocator, db, exec, sm, input);
+    return commitPreparedLayer(db, sm, layer, null);
 }
 
 const SlotWrite = struct {
@@ -438,3 +470,29 @@ const ScratchStorageTrieStore = struct {
         try self.staged.put(self.allocator, dup_key, dup_val);
     }
 };
+
+test "computePreviewStateRoot matches commitBlock root without mutating FlatDb" {
+    const allocator = std.testing.allocator;
+    const kv_mod = @import("../platform/kv.zig");
+    var mem = kv_mod.MemKv.init(allocator);
+    defer mem.deinit();
+    var db = try flat_db.FlatDb.open(allocator, mem.backend(), .{});
+    defer db.deinit();
+
+    var sm = try state_manager.StateManager.init(allocator, null);
+    defer sm.deinit();
+    const alice = primitives.Address{ .bytes = [_]u8{0xab} ** 20 };
+    try sm.setBalance(alice, 42);
+    try sm.setStorage(alice, 1, 99);
+
+    const parent = db.persistedMarker().hash;
+    const preview = try computePreviewStateRoot(allocator, &db, executor_mod.InlineExecutor.executor(), &sm, parent, true);
+    try std.testing.expectEqual(@as(usize, 0), db.layers.count());
+    const committed = try commitBlock(allocator, &db, executor_mod.InlineExecutor.executor(), &sm, .{
+        .block_number = 1,
+        .block_hash = [_]u8{1} ** 32,
+        .parent_hash = parent,
+        .expected_state_root = preview,
+    });
+    try std.testing.expectEqualSlices(u8, &preview, &committed);
+}

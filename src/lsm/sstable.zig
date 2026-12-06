@@ -303,3 +303,31 @@ pub const TableWriter = struct {
         try self.out.interface.flush();
     }
 };
+
+test "sstable TableWriter and Table round-trip point gets and bloom rejection" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var cache = block_cache.BlockCache.init(allocator, 16 * 1024);
+    defer cache.deinit();
+
+    var name: NameBuffer = undefined;
+    {
+        const f = try tmp.dir.createFile(fileName(&name, 1), .{});
+        defer f.close();
+        var arena = std.heap.ArenaAllocator.init(allocator);
+        defer arena.deinit();
+        var w = TableWriter{ .allocator = arena.allocator(), .out = f.writer(try arena.allocator().alloc(u8, 4096)), .block_bytes = 64 };
+        try w.add("a", "1");
+        try w.add("c", "3");
+        try w.finish();
+    }
+    const tbl = try Table.open(allocator, tmp.dir, 0, 1);
+    defer tbl.release();
+    var out = std.ArrayList(u8){};
+    defer out.deinit(allocator);
+    const sink = Sink{ .list = &out, .allocator = allocator };
+    try std.testing.expectEqual(Lookup.found, try tbl.get(&cache, "a", bloom.hashKey("a"), sink));
+    try std.testing.expectEqualStrings("1", out.items);
+    try std.testing.expectEqual(Lookup.missing, try tbl.get(&cache, "b", bloom.hashKey("b"), sink));
+}

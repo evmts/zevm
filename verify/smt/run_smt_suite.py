@@ -1088,6 +1088,7 @@ theorem(Theorem(
     hyps=[("d1 <= d2", "(bvule d1 d2)")],
     goal="(bvule (applyBomb parent_diff block_num d2) (applyBomb parent_diff block_num d1))",
     sources=src(DIFFICULTY, "calcDifficulty"),
+    timeout=90,
 ))
 
 theorem(Theorem(

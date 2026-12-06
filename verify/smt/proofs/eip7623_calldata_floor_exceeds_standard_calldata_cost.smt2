@@ -8,13 +8,13 @@
 ;; Method  : assert hypotheses and NOT(claim). Expected `unsat`: no
 ;;           counterexample exists over the full bit-precise input space.
 ;; Modeled Zig source:
-;; --- src/tx_processor.zig:229 (transactionGasFloorFromZeroBytes)
+;; --- src/tx_processor.zig:232 (transactionGasFloorFromZeroBytes)
 ;;   | fn transactionGasFloorFromZeroBytes(
 ;;   |     data_len: usize,
 ;;   |     zero_bytes: u64,
 ;;   |     hardfork: guillotine_mini.Hardfork,
 ;;   | ) error{IntrinsicGasExceedsLimit}
-;; --- src/tx_processor.zig:201 (intrinsicGasFromZeroBytes)
+;; --- src/tx_processor.zig:204 (intrinsicGasFromZeroBytes)
 ;;   | fn intrinsicGasFromZeroBytes(
 ;;   |     data_len: usize,
 ;;   |     zero_bytes: u64,

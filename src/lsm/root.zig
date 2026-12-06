@@ -8,5 +8,16 @@ pub const Stats = native_flat_kv.Stats;
 pub const bloom = @import("bloom.zig");
 
 test {
+    _ = @import("ref_count.zig");
+    _ = @import("bloom.zig");
+    _ = @import("block.zig");
+    _ = @import("block_cache.zig");
+    _ = @import("memtable.zig");
+    _ = @import("manifest.zig");
+    _ = @import("wal.zig");
+    _ = @import("sstable.zig");
+    _ = @import("version.zig");
+    _ = @import("compaction.zig");
+    _ = @import("native_flat_kv.zig");
     _ = @import("lsm_test.zig");
 }

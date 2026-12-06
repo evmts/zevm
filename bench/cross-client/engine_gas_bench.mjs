@@ -73,11 +73,37 @@ if (COLD_WORKLOADS && EXTRA_ACCOUNTS < 4000) throw new Error('--cold-workloads n
 const MAX_LOAD = args['max-load'] ? Number(args['max-load']) : null;
 const LOAD_WAIT_SECS = Number(args['load-wait-secs'] || 600);
 const IMAGES = {
-  geth: args['geth-image'] || 'ethereum/client-go:latest',
+  geth: args['geth-image'] || 'docker.io/ethereum/client-go:latest',
   reth: args['reth-image'] || 'ghcr.io/paradigmxyz/reth:latest',
-  nethermind: args['nethermind-image'] || 'nethermind/nethermind:latest',
+  nethermind: args['nethermind-image'] || 'docker.io/nethermind/nethermind:latest',
   zevm: args['zevm-image'] || 'zevm-bench:local',
+  alpine: args['alpine-image'] || 'docker.io/library/alpine:3.20',
 };
+function detectContainerRuntime() {
+  const explicit = args['container-bin'] || process.env.CONTAINER_RUNTIME;
+  if (explicit) return explicit;
+  for (const bin of ['docker', 'podman']) {
+    try {
+      execFileSync(bin, ['--version'], { stdio: 'ignore' });
+      return bin;
+    } catch {}
+  }
+  return 'docker';
+}
+const CONTAINER_BIN = detectContainerRuntime();
+const CONTAINER_PREFIX_ARGS = [];
+if (CONTAINER_BIN.endsWith('podman')) {
+  const pRoot = args['podman-root'] || process.env.PODMAN_ROOT;
+  const pRunroot = args['podman-runroot'] || process.env.PODMAN_RUNROOT;
+  if (pRoot) CONTAINER_PREFIX_ARGS.push('--root', pRoot);
+  if (pRunroot) CONTAINER_PREFIX_ARGS.push('--runroot', pRunroot);
+}
+function containerExec(subArgs, opts) {
+  return execFileSync(CONTAINER_BIN, [...CONTAINER_PREFIX_ARGS, ...subArgs], opts);
+}
+function containerSpawn(subArgs, opts) {
+  return spawn(CONTAINER_BIN, [...CONTAINER_PREFIX_ARGS, ...subArgs], opts);
+}
 const CHAIN_ID = 31337;
 const GAS_LIMIT = 60_000_000;
 const JWT_SECRET = '7365637265747365637265747365637265747365637265747365637265747365';
@@ -407,9 +433,20 @@ function getFreePort() {
 //   host:   host temp directory used by the native ZEVM binary with --datadir
 //   none:   no data directory (ZEVM in --storage=ram keeps everything in memory)
 let dataSeq = 0;
+function isNativeZevmKey(clientKey) {
+  return clientKey === 'zevm' || clientKey === 'zevm-profile' ||
+    clientKey === 'zevm-flat' || clientKey === 'zevm-flat-profile';
+}
+function isFlatZevmKey(clientKey) {
+  return clientKey === 'zevm-flat' || clientKey === 'zevm-flat-profile';
+}
 function createDataLocation(clientKey) {
-  const docker = clientKey !== 'zevm' && clientKey !== 'zevm-profile';
+  const docker = !isNativeZevmKey(clientKey);
   const isZevm = clientKey.startsWith('zevm');
+  if (isFlatZevmKey(clientKey)) {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), `zevm-bench-${clientKey}-data-`));
+    return { kind: 'host', dir, destroy: () => fs.rmSync(dir, { recursive: true, force: true }) };
+  }
   if (STORAGE === 'ram') {
     if (isZevm) return { kind: 'none', destroy: () => {} };
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), `zevm-bench-${clientKey}-`));
@@ -420,11 +457,11 @@ function createDataLocation(clientKey) {
     return { kind: 'host', dir, destroy: () => fs.rmSync(dir, { recursive: true, force: true }) };
   }
   const volume = `bench-${clientKey}-${process.pid}-${dataSeq++}`;
-  execFileSync('docker', ['volume', 'create', volume], { stdio: 'ignore' });
+  containerExec(['volume', 'create', volume], { stdio: 'ignore' });
   return {
     kind: 'volume',
     mount: volume,
-    destroy: () => { try { execFileSync('docker', ['volume', 'rm', '-f', volume], { stdio: 'ignore' }); } catch {} },
+    destroy: () => { try { containerExec(['volume', 'rm', '-f', volume], { stdio: 'ignore' }); } catch {} },
   };
 }
 
@@ -432,8 +469,14 @@ function createDataLocation(clientKey) {
 function dataLocationBytes(data) {
   try {
     if (data.kind === 'volume') {
-      const out = execFileSync('docker', [
-        'run', '--rm', '-v', `${data.mount}:/data:ro`, 'alpine:3.20', 'du', '-sk', '/data',
+      try {
+        const mp = containerExec(['volume', 'inspect', '--format', '{{.Mountpoint}}', data.mount], { encoding: 'utf8' }).trim();
+        if (mp && fs.existsSync(mp)) {
+          return Number(execFileSync('du', ['-sk', mp], { encoding: 'utf8' }).split(/\s+/)[0]) * 1024;
+        }
+      } catch {}
+      const out = containerExec([
+        'run', '--rm', '-v', `${data.mount}:/data:ro`, IMAGES.alpine, 'du', '-sk', '/data',
       ], { encoding: 'utf8' });
       return Number(out.split(/\s+/)[0]) * 1024;
     }
@@ -449,8 +492,8 @@ function dataLocationBytes(data) {
 // The native macOS binary has no unprivileged equivalent, so its restart rows stay page-cache warm.
 function dropLinuxPageCache() {
   try {
-    execFileSync('docker', [
-      'run', '--rm', '--privileged', 'alpine:3.20', 'sh', '-c', 'sync; echo 3 > /proc/sys/vm/drop_caches',
+    containerExec([
+      'run', '--rm', '--privileged', IMAGES.alpine, 'sh', '-c', 'sync; echo 3 > /proc/sys/vm/drop_caches',
     ], { stdio: 'ignore' });
     return true;
   } catch {
@@ -460,15 +503,15 @@ function dropLinuxPageCache() {
 
 function imageDigest(image) {
   try {
-    return execFileSync('docker', ['image', 'inspect', '--format', '{{.Id}}', image], { encoding: 'utf8' }).trim();
+    return containerExec(['image', 'inspect', '--format', '{{.Id}}', image], { encoding: 'utf8' }).trim();
   } catch {
     return null;
   }
 }
 
-// Runs one Docker client container and waits for its JSON-RPC port.
+// Runs one Docker/Podman client container and waits for its JSON-RPC port.
 async function runDockerClient({ label, name, image, runArgs, clientArgs, rpcPort, enginePort, readyMs, data }) {
-  const proc = spawn('docker', [
+  const proc = containerSpawn([
     'run', '--rm', '--name', name,
     '-p', `127.0.0.1:${rpcPort}:8545`,
     '-p', `127.0.0.1:${enginePort}:8551`,
@@ -484,7 +527,7 @@ async function runDockerClient({ label, name, image, runArgs, clientArgs, rpcPor
   try {
     await waitForRpc(rpcPort, readyMs);
   } catch (e) {
-    try { execFileSync('docker', ['rm', '-f', name], { stdio: 'ignore' }); } catch {}
+    try { containerExec(['rm', '-f', name], { stdio: 'ignore' }); } catch {}
     throw new Error(`${label} failed to start: ${e.message}\nSTDERR:\n${stderr.slice(-1000)}\nSTDOUT:\n${stdout.slice(-1000)}`);
   }
   return {
@@ -497,10 +540,10 @@ async function runDockerClient({ label, name, image, runArgs, clientArgs, rpcPor
     // graceful: SIGTERM and wait (up to 60 s) so the client can flush; otherwise remove at once.
     stop: async ({ graceful = false } = {}) => {
       if (graceful) {
-        try { execFileSync('docker', ['stop', '-t', '60', name], { stdio: 'ignore' }); } catch {}
+        try { containerExec(['stop', '-t', '60', name], { stdio: 'ignore' }); } catch {}
         await Promise.race([exited, new Promise((r) => setTimeout(r, 5_000))]);
       }
-      try { execFileSync('docker', ['rm', '-f', name], { stdio: 'ignore' }); } catch {}
+      try { containerExec(['rm', '-f', name], { stdio: 'ignore' }); } catch {}
     },
   };
 }
@@ -508,7 +551,7 @@ async function runDockerClient({ label, name, image, runArgs, clientArgs, rpcPor
 async function startGeth({ genesisPath, jwtPath, rpcPort, enginePort, data, fresh = true, extraArgs = [] }) {
   const name = `bench-geth-${process.pid}-${rpcPort}`;
   if (fresh) {
-    execFileSync('docker', [
+    containerExec([
       'run', '--rm',
       '-v', `${data.mount}:/data`,
       '-v', `${genesisPath}:/genesis.json:ro`,
@@ -719,10 +762,10 @@ function blockTelemetry(snapshot, blockNumber) {
   };
 }
 
-async function startZevm({ genesisPath, jwtPath, rpcPort, enginePort, data, profile = false, binPath = null }) {
+async function startZevm({ genesisPath, jwtPath, rpcPort, enginePort, data, profile = false, flatLsm = false, binPath = null }) {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'zevm-bench-zevm-'));
   const cfgPath = path.join(tmpDir, 'zevm.json');
-  const tracePath = path.join(RESULTS_DIR, 'zevm-engine-trace.json');
+  const tracePath = path.join(RESULTS_DIR, flatLsm ? 'zevm-flat-engine-trace.json' : 'zevm-engine-trace.json');
   const cfg = zevmConfig({
     rpc: { host: '127.0.0.1', port: rpcPort },
     engineRpc: { host: '127.0.0.1', port: enginePort },
@@ -740,10 +783,14 @@ async function startZevm({ genesisPath, jwtPath, rpcPort, enginePort, data, prof
     '--config', cfgPath,
     '--authrpc.jwtsecret', jwtPath,
     ...(data.kind === 'host' ? ['--datadir', data.dir] : []),
+    ...(flatLsm ? ['--storage-engine', 'flat_lsm', '--cache-mb', String(args['cache-mb'] || 1024)] : []),
   ], { env, stdio: ['ignore', 'pipe', 'pipe'] });
 
   let stderr = '';
-  proc.stderr.on('data', (d) => { stderr += d.toString(); });
+  proc.stderr.on('data', (d) => {
+    stderr += d.toString();
+    if (stderr.length > 16384) stderr = stderr.slice(-8192);
+  });
   proc.stdout.on('data', () => {});
   const exited = new Promise((resolve) => proc.on('exit', resolve));
   try {
@@ -752,8 +799,11 @@ async function startZevm({ genesisPath, jwtPath, rpcPort, enginePort, data, prof
     proc.kill('SIGKILL');
     throw new Error(`ZEVM failed to start: ${e.message}\n${stderr.slice(-1000)}`);
   }
+  const label = flatLsm
+    ? (profile ? 'zevm-flat (profiled)' : 'zevm-flat (FlatDB+LSM)')
+    : (profile ? 'zevm (profiled)' : 'zevm (ReleaseFast)');
   return {
-    name: profile ? 'zevm (profiled)' : 'zevm (ReleaseFast)',
+    name: label,
     image: null,
     imageId: null,
     rpcPort,
@@ -762,6 +812,7 @@ async function startZevm({ genesisPath, jwtPath, rpcPort, enginePort, data, prof
     isZevm: true,
     profile,
     tracePath,
+    stderrTail: () => stderr.slice(-2000),
     stop: async ({ graceful = false } = {}) => {
       proc.kill('SIGINT');
       await Promise.race([exited, new Promise((r) => setTimeout(r, graceful ? 60_000 : 150))]);
@@ -875,12 +926,15 @@ const CLIENT_STARTERS = {
   'reth-serial': (o) => startReth({ ...o, serial: true }),
   nethermind: (o) => startNethermind(o),
   'zevm-docker': (o) => startZevmDocker(o),
-  zevm: (o) => startZevm({ ...o, profile: false }),
-  'zevm-profile': (o) => startZevm({ ...o, profile: true }),
+  zevm: (o) => startZevm({ ...o, profile: false, flatLsm: false }),
+  'zevm-profile': (o) => startZevm({ ...o, profile: true, flatLsm: false }),
+  'zevm-flat': (o) => startZevm({ ...o, profile: false, flatLsm: true }),
+  'zevm-flat-profile': (o) => startZevm({ ...o, profile: true, flatLsm: true }),
 };
 
 // Where a run's state lives, for the `storage` label on every result row.
 function storageLabel(clientKey) {
+  if (isFlatZevmKey(clientKey)) return 'on-disk';
   if (STORAGE === 'ram' && clientKey.startsWith('zevm')) return 'in-ram';
   return 'on-disk';
 }
@@ -1019,7 +1073,14 @@ async function benchmarkClient(clientKey, genesisPath, jwtPath, bundle) {
         }
       }
 
-      const { npMs, fcuMs } = await importBlock(client, item);
+      let imported;
+      try {
+        imported = await importBlock(client, item);
+      } catch (e) {
+        const tail = client.stderrTail ? client.stderrTail() : '';
+        throw new Error(`${client.name} failed on ${item.name}: ${e.message}${tail ? `\nSTDERR:\n${tail}` : ''}`);
+      }
+      const { npMs, fcuMs } = imported;
       const gasUsed = Number(BigInt(item.payload.gasUsed));
       const totalMs = npMs + fcuMs;
       let telemetry = null;
@@ -1259,7 +1320,7 @@ async function main() {
 
   // Print Engine API MGas/s Comparison Table
   const measuredNames = bundle.sealed.slice(1).map((b) => b.name);
-  const nonProfile = allRuns.filter((r) => r.key !== 'zevm-profile');
+  const nonProfile = allRuns.filter((r) => !r.key.endsWith('-profile'));
   console.log('\n### Engine API `engine_newPayloadV3` Throughput (MGas/s — higher is better)');
   console.log('| Workload | Gas | Txs | ' + nonProfile.map((r) => `${r.client} (newPayload)`).join(' | ') + ' | ' + nonProfile.map((r) => `${r.client} (NP+FCU)`).join(' | ') + ' |');
   console.log('|---|---:|---:|' + nonProfile.map(() => '---:').join('|') + '|' + nonProfile.map(() => '---:').join('|') + '|');

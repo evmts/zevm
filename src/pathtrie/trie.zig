@@ -338,3 +338,26 @@ fn updateBranch(
     const branch = node_codec.Node{ .branch = .{ .children = children.* } };
     return persistNode(allocator, store, path, &branch);
 }
+
+test "applyMutations empty and insert-then-delete return canonical empty trie root" {
+    const allocator = std.testing.allocator;
+    const MemPathStore = @import("parallel.zig").MemPathStore;
+    var store = MemPathStore.init(allocator);
+    defer store.deinit();
+
+    const empty_root = try applyMutations(allocator, store.store(), &.{});
+    try std.testing.expectEqualSlices(u8, &node_codec.empty_trie_root, &empty_root);
+
+    const k1 = [_]u8{0x11} ** 32;
+    const k2 = [_]u8{0x12} ** 32;
+    const r1 = try applyMutations(allocator, store.store(), &.{
+        .{ .key_hash = k1, .value = "alpha" },
+        .{ .key_hash = k2, .value = "beta" },
+    });
+    try std.testing.expect(!std.mem.eql(u8, &r1, &node_codec.empty_trie_root));
+    const r2 = try applyMutations(allocator, store.store(), &.{
+        .{ .key_hash = k1, .value = null },
+        .{ .key_hash = k2, .value = null },
+    });
+    try std.testing.expectEqualSlices(u8, &node_codec.empty_trie_root, &r2);
+}

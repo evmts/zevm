@@ -1,0 +1,216 @@
+const std = @import("std");
+const primitives = @import("primitives");
+const state_manager = @import("state-manager");
+const zevm = @import("zevm");
+const harness = @import("harness");
+
+const fullnode = zevm.fullnode;
+const lsm = zevm.lsm;
+const flat = zevm.flat;
+const snapsync = zevm.snapsync;
+const prewarm = zevm.prewarm;
+const native_exec = zevm.platform.native.executor;
+
+fn hashFromU64(seed: u64) [32]u8 {
+    var raw: [8]u8 = undefined;
+    std.mem.writeInt(u64, &raw, seed, .big);
+    var out: [32]u8 = undefined;
+    std.crypto.hash.sha3.Keccak256.hash(&raw, &out, .{});
+    return out;
+}
+
+fn addrFromU64(seed: u64) primitives.Address {
+    var addr = primitives.Address.ZERO;
+    std.mem.writeInt(u64, addr.bytes[12..20], seed, .big);
+    return addr;
+}
+
+fn makeBenchDir(allocator: std.mem.Allocator, tag: []const u8) ![]u8 {
+    const base = std.posix.getenv("TMPDIR") orelse "/tmp";
+    const ts: u64 = @intCast(@max(0, std.time.nanoTimestamp()));
+    const dir = try std.fmt.allocPrint(allocator, "{s}/zevm-bench-{s}-{x}", .{ base, tag, ts });
+    try std.fs.cwd().makePath(dir);
+    return dir;
+}
+
+pub fn main() !void {
+    const allocator = std.heap.smp_allocator;
+    const cfg = try harness.parseArgs(allocator, "fullnode");
+    var runner = harness.Runner.init(allocator, cfg);
+    defer runner.deinit();
+
+    // 1. FullNode end-to-end block commit (64 dirty accounts + 64 storage slots -> PathTrie + FlatDb + DiskChainStore)
+    {
+        const dir = try makeBenchDir(allocator, "fullnode-commit");
+        defer {
+            std.fs.cwd().deleteTree(dir) catch {};
+            allocator.free(dir);
+        }
+
+        var kv: lsm.NativeFlatKv = undefined;
+        try kv.init(allocator, dir, .{ .cache_bytes = 32 * 1024 * 1024, .full_sync = false });
+        defer kv.deinit();
+        var exec: native_exec.NativeExecutor = undefined;
+        try exec.init(allocator, null);
+        defer exec.deinit();
+
+        var node = try fullnode.FullNode.open(allocator, kv.backend(), exec.executor(), .{
+            .cache_bytes = 16 * 1024 * 1024,
+            .max_unpersisted_layers = 32,
+        });
+        defer node.deinit();
+
+        var sm = try state_manager.StateManager.init(allocator, null);
+        defer sm.deinit();
+
+        // Seed 512 base accounts so PathTrie has realistic branching depth.
+        node.attachStateManager(&sm, node.head_hash);
+        for (0..512) |i| {
+            const addr = addrFromU64(1000 + i);
+            try sm.setBalance(addr, 1_000_000 + i);
+            try sm.setNonce(addr, 1);
+            if (i < 64) try sm.setStorage(addr, i + 1, (i + 1) * 999);
+        }
+        const gen_hash = hashFromU64(1);
+        _ = try node.commitBlock(&sm, .{
+            .block_number = 0,
+            .block_hash = gen_hash,
+            .parent_hash = [_]u8{0} ** 32,
+        }, .{
+            .number = 0,
+            .hash = gen_hash,
+            .header_rlp = "gen-hdr",
+            .body_rlp = "gen-body",
+            .receipts_bytes = "gen-rcpt",
+            .canonical = true,
+        }, false);
+        try node.flushHead(false);
+
+        const CommitCtx = struct {
+            node: *fullnode.FullNode,
+            sm: *state_manager.StateManager,
+            block_num: u64 = 0,
+            acc: u8 = 0,
+        };
+        var cctx = CommitCtx{ .node = &node, .sm = &sm };
+        try runner.runWithSetup("fullnode/commit_block_64_dirty_accts", &cctx, struct {
+            fn setup(c: *CommitCtx) !void {
+                c.block_num += 1;
+                c.node.attachStateManager(c.sm, c.node.head_hash);
+                for (0..64) |i| {
+                    const addr = addrFromU64(1000 + ((c.block_num * 13 + i) % 512));
+                    try c.sm.setBalance(addr, 2_000_000 + c.block_num * 100 + i);
+                    try c.sm.setNonce(addr, c.block_num + 1);
+                    if (i < 16) try c.sm.setStorage(addr, (i % 8) + 1, c.block_num * 17 + i);
+                }
+            }
+        }.setup, struct {
+            fn bench(c: *CommitCtx) !void {
+                const bh = hashFromU64(10_000 + c.block_num);
+                const root = try c.node.commitBlock(c.sm, .{
+                    .block_number = c.block_num,
+                    .block_hash = bh,
+                    .parent_hash = c.node.head_hash,
+                }, .{
+                    .number = c.block_num,
+                    .hash = bh,
+                    .header_rlp = "hdr",
+                    .body_rlp = "body",
+                    .receipts_bytes = "rcpt",
+                    .canonical = true,
+                }, false);
+                c.acc ^= root[0];
+                std.mem.doNotOptimizeAway(&c.acc);
+            }
+        }.bench, struct {
+            fn teardown(_: *CommitCtx) void {}
+        }.teardown, .{ .warmup_iters = 2, .min_iters = 1, .max_iters = 32 });
+
+        // 2. Cold O(1) FullNode reopen over the populated LSM datadir
+        try node.flushHead(false);
+        const ReopenCtx = struct {
+            allocator: std.mem.Allocator,
+            kv: *lsm.NativeFlatKv,
+            exec: *native_exec.NativeExecutor,
+            acc: u64 = 0,
+        };
+        var rctx = ReopenCtx{ .allocator = allocator, .kv = &kv, .exec = &exec };
+        try runner.run("fullnode/cold_reopen_o1", &rctx, struct {
+            fn f(c: *ReopenCtx) !void {
+                var opened = try fullnode.FullNode.open(c.allocator, c.kv.backend(), c.exec.executor(), .{
+                    .cache_bytes = 8 * 1024 * 1024,
+                });
+                c.acc +%= opened.head_number;
+                opened.deinit();
+                std.mem.doNotOptimizeAway(&c.acc);
+            }
+        }.f, .{});
+
+        // 3. Background Prewarmer prefetching 64 accounts + 64 slots
+        var hint_addrs: [64][20]u8 = undefined;
+        var hint_slots: [64]prewarm.SlotHint = undefined;
+        for (0..64) |i| {
+            hint_addrs[i] = addrFromU64(1000 + i).bytes;
+            hint_slots[i] = .{ .address = hint_addrs[i], .slot = i + 1 };
+        }
+        const PrewarmCtx = struct {
+            node: *fullnode.FullNode,
+            hints: prewarm.BlockHints,
+            acc: usize = 0,
+        };
+        var pctx = PrewarmCtx{
+            .node = &node,
+            .hints = .{ .addresses = &hint_addrs, .slots = &hint_slots },
+        };
+        try runner.run("fullnode/prewarmer_64_accts_64_slots", &pctx, struct {
+            fn f(c: *PrewarmCtx) !void {
+                const spawned = try c.node.prewarmer.start(c.hints);
+                c.node.prewarmer.cancelAndDrain();
+                c.acc +%= spawned;
+                std.mem.doNotOptimizeAway(&c.acc);
+            }
+        }.f, .{ .warmup_iters = 2 });
+    }
+
+    // 4. FlatSnapSink 256-account snap/1 range ingest + pivot adoption
+    {
+        var leaf_hashes: [256][32]u8 = undefined;
+        var leaf_rlps: [256][flat.codec.max_account_rlp_len]u8 = undefined;
+        var leaves: [256]snapsync.AccountLeaf = undefined;
+        for (0..256) |i| {
+            leaf_hashes[i] = hashFromU64(800_000 + i);
+            const enc = flat.codec.encodeSlimAccount(&leaf_rlps[i], .{
+                .nonce = i + 1,
+                .balance = @as(u256, i + 1) * 10_000,
+                .storage_root = flat.codec.empty_trie_root,
+                .code_hash = flat.codec.empty_code_hash,
+            });
+            leaves[i] = .{ .account_hash = leaf_hashes[i], .slim_rlp = enc };
+        }
+
+        const SnapCtx = struct {
+            allocator: std.mem.Allocator,
+            leaves: []const snapsync.AccountLeaf,
+            acc: usize = 0,
+        };
+        var sctx = SnapCtx{ .allocator = allocator, .leaves = &leaves };
+        try runner.run("fullnode/snap_sink_write_256_accounts", &sctx, struct {
+            fn f(c: *SnapCtx) !void {
+                var mem = zevm.platform.kv.MemKv.init(c.allocator);
+                defer mem.deinit();
+                var sink = snapsync.FlatSnapSink.init(c.allocator, mem.backend());
+                try sink.writeAccountRange(c.leaves, .{
+                    .pivot_number = 100,
+                    .pivot_hash = hashFromU64(100),
+                    .pivot_state_root = hashFromU64(101),
+                    .account_cursor = c.leaves[c.leaves.len - 1].account_hash,
+                    .accounts_complete = true,
+                }, false);
+                c.acc +%= c.leaves.len;
+                std.mem.doNotOptimizeAway(&c.acc);
+            }
+        }.f, .{ .warmup_iters = 2 });
+    }
+
+    try runner.finish();
+}

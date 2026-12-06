@@ -138,3 +138,17 @@ pub const Iterator = struct {
 
     pub fn deinit(_: *Iterator) void {}
 };
+
+test "Memtable MVCC visibility isolates snapshots by sequence number" {
+    const allocator = std.testing.allocator;
+    const mt = try Memtable.create(allocator);
+    defer mt.release();
+
+    mt.link(try mt.prepare("k1", "v1", 1));
+    mt.link(try mt.prepare("k1", "v2", 2));
+    mt.link(try mt.prepare("k1", null, 3));
+
+    try std.testing.expectEqualStrings("v1", mt.get("k1", 1).?.value.?);
+    try std.testing.expectEqualStrings("v2", mt.get("k1", 2).?.value.?);
+    try std.testing.expect(mt.get("k1", 3).?.value == null);
+}

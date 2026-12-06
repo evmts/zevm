@@ -7,7 +7,7 @@
 ;; Method  : assert hypotheses and NOT(claim). Expected `unsat`: no
 ;;           counterexample exists over the full bit-precise input space.
 ;; Modeled Zig source:
-;; --- src/tx_processor.zig:269 (effectiveGasUsed)
+;; --- src/tx_processor.zig:272 (effectiveGasUsed)
 ;;   | pub fn effectiveGasUsed(
 ;;   |     gas_used_without_floor: u64,
 ;;   |     gas_floor: u64,

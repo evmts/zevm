@@ -8,13 +8,13 @@
 ;; This file asserts ONLY the hypotheses. Expected `sat`: the hypotheses
 ;; are consistent, so the companion `unsat` proof is not vacuous.
 ;; Modeled Zig source:
-;; --- src/tx_processor.zig:229 (transactionGasFloorFromZeroBytes)
+;; --- src/tx_processor.zig:232 (transactionGasFloorFromZeroBytes)
 ;;   | fn transactionGasFloorFromZeroBytes(
 ;;   |     data_len: usize,
 ;;   |     zero_bytes: u64,
 ;;   |     hardfork: guillotine_mini.Hardfork,
 ;;   | ) error{IntrinsicGasExceedsLimit}
-;; --- src/tx_processor.zig:201 (intrinsicGasFromZeroBytes)
+;; --- src/tx_processor.zig:204 (intrinsicGasFromZeroBytes)
 ;;   | fn intrinsicGasFromZeroBytes(
 ;;   |     data_len: usize,
 ;;   |     zero_bytes: u64,

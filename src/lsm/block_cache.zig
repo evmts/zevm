@@ -133,3 +133,22 @@ pub const BlockCache = struct {
         }
     }
 };
+
+test "BlockCache insert, get, and per-column budget eviction leak zero blocks" {
+    const allocator = std.testing.allocator;
+    var cache = BlockCache.init(allocator, 4096);
+    defer cache.deinit();
+
+    const k1 = Key{ .column = 0, .table = 1, .offset = 0 };
+    const blk = try Block.create(allocator, 16);
+    defer blk.release();
+    @memset(blk.bytes, 0xab);
+    cache.insert(k1, blk);
+
+    const hit = cache.get(k1).?;
+    defer hit.release();
+    try std.testing.expectEqual(@as(usize, 16), hit.payload().len);
+
+    cache.setBudget(0, 0);
+    try std.testing.expect(cache.get(k1) == null);
+}

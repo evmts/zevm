@@ -1,0 +1,66 @@
+{
+  "schemaVersion": "zevm-bench.v1",
+  "suite": "fullnode",
+  "zigVersion": "0.15.2",
+  "optimize": "ReleaseFast",
+  "arch": "x86_64",
+  "os": "linux",
+  "benchmarks": [
+    {
+      "name": "fullnode/commit_block_64_dirty_accts",
+      "iters": 50,
+      "samples": 25,
+      "min_ns": 1153732.50,
+      "p50_ns": 1310683.50,
+      "mean_ns": 1602687.78,
+      "stddev_ns": 959454.17,
+      "cv_pct": 59.87,
+      "p95_ns": 2782388.10,
+      "p99_ns": 5186305.38,
+      "max_ns": 5861185.50,
+      "ops_per_sec": 762.96
+    },
+    {
+      "name": "fullnode/cold_reopen_o1",
+      "iters": 57600,
+      "samples": 25,
+      "min_ns": 686.71,
+      "p50_ns": 694.94,
+      "mean_ns": 702.41,
+      "stddev_ns": 25.70,
+      "cv_pct": 3.66,
+      "p95_ns": 757.09,
+      "p99_ns": 792.26,
+      "max_ns": 799.46,
+      "ops_per_sec": 1438969.34
+    },
+    {
+      "name": "fullnode/prewarmer_64_accts_64_slots",
+      "iters": 400,
+      "samples": 25,
+      "min_ns": 188632.13,
+      "p50_ns": 251200.94,
+      "mean_ns": 256335.14,
+      "stddev_ns": 32166.11,
+      "cv_pct": 12.55,
+      "p95_ns": 280588.50,
+      "p99_ns": 335978.70,
+      "max_ns": 353463.88,
+      "ops_per_sec": 3980.88
+    },
+    {
+      "name": "fullnode/snap_sink_write_256_accounts",
+      "iters": 800,
+      "samples": 25,
+      "min_ns": 20004.56,
+      "p50_ns": 33607.31,
+      "mean_ns": 38397.60,
+      "stddev_ns": 12899.40,
+      "cv_pct": 33.59,
+      "p95_ns": 54269.81,
+      "p99_ns": 58443.73,
+      "max_ns": 59757.78,
+      "ops_per_sec": 29755.43
+    }
+  ]
+}

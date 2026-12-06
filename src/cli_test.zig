@@ -183,3 +183,19 @@ test "parse rejects invalid --snap and --fork-policy values" {
     try std.testing.expectError(error.InvalidFlagValue, cli.parse(&[_][]const u8{ "--fork-policy", "" }));
     try std.testing.expectError(error.MissingFlagValue, cli.parse(&[_][]const u8{"--fork-policy"}));
 }
+
+test "parse reads --storage-engine flat_lsm and legacy_disk" {
+    const flat = try cli.parse(&[_][]const u8{ "--datadir", "data", "--storage-engine", "flat_lsm" });
+    try std.testing.expectEqual(cli.StorageEngine.flat_lsm, flat.storage_engine.?);
+    try std.testing.expect(flat.hasTrustedOnly());
+
+    const flat_dash = try cli.parse(&[_][]const u8{ "--storage-engine", "flat-lsm" });
+    try std.testing.expectEqual(cli.StorageEngine.flat_lsm, flat_dash.storage_engine.?);
+
+    const legacy = try cli.parse(&[_][]const u8{ "--storage-engine", "legacy_disk" });
+    try std.testing.expectEqual(cli.StorageEngine.legacy_disk, legacy.storage_engine.?);
+
+    try std.testing.expectError(error.InvalidFlagValue, cli.parse(&[_][]const u8{ "--storage-engine", "rocksdb" }));
+    try std.testing.expectError(error.MissingFlagValue, cli.parse(&[_][]const u8{"--storage-engine"}));
+    try std.testing.expect(std.mem.indexOf(u8, cli.usage, "--storage-engine") != null);
+}

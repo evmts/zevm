@@ -196,3 +196,113 @@ test "ReusableEvm clears Guillotine's state-dump trackers after each transaction
     var slots_it = evm.touched_storage.valueIterator();
     while (slots_it.next()) |slots| try std.testing.expectEqual(@as(usize, 0), slots.items.len);
 }
+
+test "ReusableEvm routes pre-London Istanbul/Berlin to guillotine-mini and London+ to guillotine" {
+    const allocator = std.testing.allocator;
+    var sm = try state_manager.StateManager.init(allocator, null);
+    defer sm.deinit();
+    var adapter = host_adapter.HostAdapter{ .state = &sm };
+
+    const target = primitives.Address.fromU256(target_seed);
+    // PUSH2 0xbeef, BALANCE, POP, PUSH2 0xbeef, BALANCE, POP, STOP
+    const code = [_]u8{
+        0x61, 0xbe, 0xef, 0x31, 0x50,
+        0x61, 0xbe, 0xef, 0x31, 0x50,
+        0x00,
+    };
+    try sm.setCode(target, &code);
+
+    var reusable = guillotine_backend.ReusableEvm.init(allocator);
+    defer reusable.deinit();
+    const istanbul_req = testRequest(&adapter, .ISTANBUL, target, &code);
+    const berlin_req = testRequest(&adapter, .BERLIN, target, &code);
+    const london_req = testRequest(&adapter, .LONDON, target, &code);
+    try std.testing.expect(!guillotine_backend.handles(istanbul_req));
+    try std.testing.expect(!guillotine_backend.handles(berlin_req));
+    try std.testing.expect(guillotine_backend.handles(london_req));
+
+    // Istanbul:       2*(PUSH2=3 + BALANCE=700 + POP=2) = 1410.
+    // Berlin/London:  (3 + 2600 + 2) + (3 + 100 + 2)    = 2710.
+    try std.testing.expectEqual(@as(u64, 1410), try gasUsed(&reusable, istanbul_req));
+    try std.testing.expectEqual(@as(u64, 2710), try gasUsed(&reusable, berlin_req));
+    try std.testing.expectEqual(@as(u64, 2710), try gasUsed(&reusable, london_req));
+}
+
+test "ReusableEvm prunes EIP-161 touched empty accounts and stale storage on London+" {
+    const allocator = std.testing.allocator;
+    var sm = try state_manager.StateManager.init(allocator, null);
+    defer sm.deinit();
+    var adapter = host_adapter.HostAdapter{ .state = &sm };
+
+    const target = primitives.Address.fromU256(0xc0de);
+    const empty_plain = primitives.Address.fromU256(0x0e4971);
+    const empty_with_storage = primitives.Address.fromU256(0x0e4972);
+    const untouched_empty = primitives.Address.fromU256(0x0e4973);
+
+    // CALL(0, 0x0e4971, 0, 0, 0, 0, 0), POP, CALL(0, 0x0e4972, 0, 0, 0, 0, 0), STOP
+    const code = [_]u8{
+        0x60, 0x00, 0x80, 0x80, 0x80, 0x80, 0x62, 0x0e, 0x49, 0x71, 0x81, 0xf1, 0x50,
+        0x60, 0x00, 0x80, 0x80, 0x80, 0x80, 0x62, 0x0e, 0x49, 0x72, 0x81, 0xf1, 0x00,
+    };
+    try sm.setCode(target, &code);
+    try sm.setNonce(target, 1);
+    try sm.setBalance(empty_plain, 0);
+    try sm.setBalance(empty_with_storage, 0);
+    try sm.setStorage(empty_with_storage, 1, 2);
+    try sm.setBalance(untouched_empty, 0);
+
+    var reusable = guillotine_backend.ReusableEvm.init(allocator);
+    defer reusable.deinit();
+    _ = try gasUsed(&reusable, testRequest(&adapter, .LONDON, target, &code));
+
+    try std.testing.expect(sm.journaled_state.account_cache.get(empty_plain) == null);
+    try std.testing.expect(sm.journaled_state.account_cache.get(empty_with_storage) == null);
+    try std.testing.expectEqual(@as(u256, 0), try sm.getStorage(empty_with_storage, 1));
+    try std.testing.expect(sm.journaled_state.account_cache.get(untouched_empty) != null);
+}
+
+test "ReusableEvm routes balance_changes tracing (eth_simulateV1 traceTransfers) to guillotine-mini" {
+    const allocator = std.testing.allocator;
+    var sm = try state_manager.StateManager.init(allocator, null);
+    defer sm.deinit();
+    var changes: std.ArrayList(host_adapter.HostAdapter.BalanceChange) = .{};
+    defer changes.deinit(allocator);
+    var adapter = host_adapter.HostAdapter{ .state = &sm, .balance_changes = &changes };
+
+    const target = primitives.Address.fromU256(target_seed);
+    const req = testRequest(&adapter, .CANCUN, target, &.{0x00});
+    try std.testing.expect(!guillotine_backend.handles(req));
+}
+
+test "ReusableEvm executes bytecode over precompile override (eth_simulateV1 movePrecompileToAddress)" {
+    const allocator = std.testing.allocator;
+    var sm = try state_manager.StateManager.init(allocator, null);
+    defer sm.deinit();
+    var adapter = host_adapter.HostAdapter{ .state = &sm };
+
+    const ecrecover_addr = primitives.Address.fromU256(1);
+    // Bytecode returning 0x77 at 0x01 when 0x01 is overridden/moved.
+    const code = [_]u8{ 0x60, 0x77, 0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xf3 };
+    try sm.setCode(ecrecover_addr, &code);
+
+    const disabled = [_]@import("guillotine_mini").PrecompileOverride{.{
+        .address = ecrecover_addr,
+        .execute = struct {
+            fn exec(
+                _: ?*anyopaque,
+                _: std.mem.Allocator,
+                _: []const u8,
+                _: u64,
+            ) anyerror!@import("guillotine_mini").PrecompileOutput {
+                return .{ .output = &.{}, .gas_used = 0, .success = true };
+            }
+        }.exec,
+        .context = null,
+    }};
+
+    var reusable = guillotine_backend.ReusableEvm.init(allocator);
+    defer reusable.deinit();
+    var req = testRequest(&adapter, .CANCUN, ecrecover_addr, &code);
+    req.precompile_overrides = &disabled;
+    try std.testing.expectEqual(@as(u256, 0x77), try outputWord(&reusable, req));
+}

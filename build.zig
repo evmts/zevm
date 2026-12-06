@@ -915,6 +915,10 @@ pub fn build(b: *std.Build) void {
         link_c_abi: bool = false,
     }{
         .{ .name = "database", .root = "bench/database/main.zig" },
+        .{ .name = "flat-db", .root = "bench/flat-db/main.zig" },
+        .{ .name = "pathtrie", .root = "bench/pathtrie/main.zig" },
+        .{ .name = "lsm", .root = "bench/lsm/main.zig" },
+        .{ .name = "fullnode", .root = "bench/fullnode/main.zig" },
         .{ .name = "host-adapter", .root = "bench/host-adapter/main.zig" },
         .{ .name = "tx-encoding", .root = "bench/tx-encoding/main.zig" },
         .{ .name = "blob-kzg", .root = "bench/blob-kzg/main.zig" },

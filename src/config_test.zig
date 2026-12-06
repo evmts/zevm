@@ -824,3 +824,31 @@ test "load rejects invalid mode.trusted.p2p values" {
         try std.testing.expectError(error.InvalidConfig, config.load(std.testing.allocator, &[_][]const u8{ "--config", path }));
     }
 }
+
+test "load parses --storage-engine and mode.trusted.storageEngine with CLI precedence" {
+    var tmp_dir = std.testing.tmpDir(.{});
+    defer tmp_dir.cleanup();
+    const path = try writeTmpFile(std.testing.allocator, &tmp_dir, "storage.json",
+        \\{ "mode": { "trusted": { "datadir": "db", "storageEngine": "flat_lsm" } } }
+    );
+    defer std.testing.allocator.free(path);
+
+    var from_file = try config.load(std.testing.allocator, &[_][]const u8{ "--config", path });
+    defer from_file.deinit(std.testing.allocator);
+    const trusted_file = try expectTrusted(from_file);
+    try std.testing.expectEqual(cli.StorageEngine.flat_lsm, trusted_file.storage_engine.?);
+    if (!@import("zevm_build_options").light_only_wasm) {
+        try std.testing.expectEqual(node_runtime.StorageEngine.flat_lsm, trusted_file.toNodeConfig().storage_engine);
+    }
+
+    var overridden = try config.load(
+        std.testing.allocator,
+        &[_][]const u8{ "--config", path, "--storage-engine", "legacy_disk" },
+    );
+    defer overridden.deinit(std.testing.allocator);
+    const trusted_cli = try expectTrusted(overridden);
+    try std.testing.expectEqual(cli.StorageEngine.legacy_disk, trusted_cli.storage_engine.?);
+    if (!@import("zevm_build_options").light_only_wasm) {
+        try std.testing.expectEqual(node_runtime.StorageEngine.legacy_disk, trusted_cli.toNodeConfig().storage_engine);
+    }
+}

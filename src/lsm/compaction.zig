@@ -145,3 +145,11 @@ const Output = struct {
         return pending;
     }
 };
+
+test "compaction Options defaults satisfy level sizing hierarchy" {
+    const opts = Options{};
+    try std.testing.expect(opts.memtable_bytes > 0);
+    try std.testing.expect(opts.level0_tables > 0);
+    try std.testing.expect(opts.level_bytes[1] < opts.level_bytes[2]);
+    try std.testing.expect(opts.table_bytes[1] <= opts.table_bytes[2]);
+}

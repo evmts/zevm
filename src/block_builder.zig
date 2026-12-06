@@ -1446,7 +1446,7 @@ pub fn collectEmptyAccounts(
 
     var account_it = sm.accountIterator();
     while (account_it.next()) |entry| {
-        if (cachedAccountStateIsEmpty(sm, entry.key_ptr.*, entry.value_ptr)) {
+        if (try accountIsEmptyWithCached(sm, entry.key_ptr.*, entry.value_ptr)) {
             try preserved.put(entry.key_ptr.*, {});
         }
     }
@@ -1454,7 +1454,7 @@ pub fn collectEmptyAccounts(
     while (code_it.next()) |address_ptr| {
         const address = address_ptr.*;
         if (sm.journaled_state.account_cache.has(address)) continue;
-        if (cachedAccountIsEmpty(sm, address)) {
+        if (try accountIsEmpty(sm, address)) {
             try preserved.put(address, {});
         }
     }
@@ -1462,7 +1462,7 @@ pub fn collectEmptyAccounts(
     while (storage_it.next()) |address_ptr| {
         const address = address_ptr.*;
         if (sm.journaled_state.account_cache.has(address) or sm.journaled_state.contract_cache.has(address)) continue;
-        if (cachedAccountIsEmpty(sm, address)) {
+        if (try accountIsEmpty(sm, address)) {
             try preserved.put(address, {});
         }
     }
@@ -1516,7 +1516,7 @@ pub fn pruneEmptyAccounts(
     var account_it = sm.accountIterator();
     while (account_it.next()) |entry| {
         const address = entry.key_ptr.*;
-        if (!cachedAccountStateIsEmpty(sm, address, entry.value_ptr)) continue;
+        if (!try accountIsEmptyWithCached(sm, address, entry.value_ptr)) continue;
         const was_touched = if (touched) |set| set.contains(address) else false;
         if (preserved.contains(address) and !was_touched) continue;
         try recordDelete(allocator, &stack_buf, &stack_len, &heap_list, address);
@@ -1525,7 +1525,7 @@ pub fn pruneEmptyAccounts(
     while (code_it.next()) |address_ptr| {
         const address = address_ptr.*;
         if (sm.journaled_state.account_cache.has(address)) continue;
-        if (!cachedAccountIsEmpty(sm, address)) continue;
+        if (!try accountIsEmpty(sm, address)) continue;
         const was_touched = if (touched) |set| set.contains(address) else false;
         if (preserved.contains(address) and !was_touched) continue;
         try recordDelete(allocator, &stack_buf, &stack_len, &heap_list, address);
@@ -1534,7 +1534,7 @@ pub fn pruneEmptyAccounts(
     while (storage_it.next()) |address_ptr| {
         const address = address_ptr.*;
         if (sm.journaled_state.account_cache.has(address) or sm.journaled_state.contract_cache.has(address)) continue;
-        if (!cachedAccountIsEmpty(sm, address)) continue;
+        if (!try accountIsEmpty(sm, address)) continue;
         const was_touched = if (touched) |set| set.contains(address) else false;
         if (preserved.contains(address) and !was_touched) continue;
         try recordDelete(allocator, &stack_buf, &stack_len, &heap_list, address);
@@ -1568,6 +1568,27 @@ fn applyMainnetDaoTransition(sm: *state_manager.StateManager) !void {
         try sm.setBalance(addr, 0);
     }
     try sm.setBalance(refund, refund_balance);
+}
+
+/// EIP-161 emptiness check that respects an attached `StateBackend` (e.g.
+/// `FlatDb`): a contract whose code lives on disk and only wrote storage slots
+/// in the current block is NOT empty.
+fn accountIsEmpty(sm: *state_manager.StateManager, address: primitives.Address) !bool {
+    if (!zevm_build_options.light_only_wasm and sm.hasBackend()) {
+        return (try sm.accountPresence(address)) != .non_empty;
+    }
+    return cachedAccountIsEmpty(sm, address);
+}
+
+fn accountIsEmptyWithCached(
+    sm: *state_manager.StateManager,
+    address: primitives.Address,
+    account: *const state_manager.AccountState,
+) !bool {
+    if (!zevm_build_options.light_only_wasm and sm.hasBackend()) {
+        return (try sm.accountPresence(address)) != .non_empty;
+    }
+    return cachedAccountStateIsEmpty(sm, address, account);
 }
 
 /// EIP-161 emptiness: an account is empty iff `nonce == 0`, `balance == 0`,

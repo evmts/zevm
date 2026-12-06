@@ -9,7 +9,7 @@
 ;; Method  : assert hypotheses and NOT(claim). Expected `unsat`: no
 ;;           counterexample exists over the full bit-precise input space.
 ;; Modeled Zig source:
-;; --- src/p2p/forkid.zig:134 (validate)
+;; --- src/p2p/forkid.zig:144 (validate)
 ;;   | pub fn validate(local: Filter, remote: ForkId) ValidationError!void {
 ;;   |     const blocks = local.schedule.blocks();
 ;;   |     const times = local.schedule.times();

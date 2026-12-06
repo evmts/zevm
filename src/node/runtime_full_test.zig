@@ -13,6 +13,7 @@ const flat_keys = @import("../flat/keys.zig");
 const flat_codec = @import("../flat/codec.zig");
 const snapsync = @import("../snapsync/root.zig");
 const block_builder = @import("../block_builder.zig");
+const chain_import = @import("../chain_import.zig");
 const host_adapter = @import("../host_adapter.zig");
 const guillotine_mini = @import("guillotine_mini");
 
@@ -247,7 +248,7 @@ test "NodeRuntime flat_lsm adopts snap/1 pivot and executes block pivot+1 with z
     try std.testing.expectEqualSlices(u8, &expected101, &root101);
 }
 
-test "NodeRuntime flat_lsm cold reopen serves history, PathTrie EIP-1186 proofs, DiskChainStore RPC/P2P, and BLOCKHASH" {
+test "NodeRuntime flat_lsm cold reopen serves history, PathTrie EIP-1186 proofs, RPC/P2P, and BLOCKHASH" {
     if (comptime !runtime_full.enabled) return;
     const allocator = std.testing.allocator;
     const history_index = @import("history_index.zig");
@@ -374,11 +375,19 @@ test "NodeRuntime flat_lsm cold reopen serves history, PathTrie EIP-1186 proofs,
         try std.testing.expect(b1_val == .object);
         try std.testing.expectEqualStrings("0x1", b1_val.object.get("number").?.string);
 
-        // 4. BLOCKHASH recent 256 hashes resolve from DiskChainStore after cold reopen!
+        // 4. BLOCKHASH recent 256 hashes resolve from DiskChainStore in oldest-to-newest order after cold reopen!
         var recent_buf: [256][32]u8 = undefined;
         const recent = try rt.recentBlockHashesForExecution(4, &recent_buf);
         try std.testing.expectEqual(@as(usize, 4), recent.len);
-        try std.testing.expectEqualSlices(u8, &block1_hash, &recent[2]);
+        try std.testing.expectEqualSlices(u8, &block1_hash, &recent[1]);
+        try std.testing.expectEqualSlices(u8, &rt.full.?.node.head_hash, &recent[3]);
+
+        // Also verify `recentBlockHashesFromTip` matches oldest-to-newest across cold reopen!
+        var tip_buf: [256][32]u8 = undefined;
+        const tip_recent = try rt.recentBlockHashesFromTip(rt.full.?.node.head_hash, &tip_buf);
+        try std.testing.expectEqual(@as(usize, 4), tip_recent.len);
+        try std.testing.expectEqualSlices(u8, &block1_hash, &tip_recent[1]);
+        try std.testing.expectEqualSlices(u8, &rt.full.?.node.head_hash, &tip_recent[3]);
 
         // 5. P2P serveHeaders & serveBodies serve historical block 1 directly from DiskChainStore!
         const hdr_reply = try p2p_chain.serveHeaders(allocator, &rt, .{
@@ -401,5 +410,102 @@ test "NodeRuntime flat_lsm cold reopen serves history, PathTrie EIP-1186 proofs,
         var decoded_bodies = try eth68.BlockBodies.decode(allocator, body_reply);
         defer decoded_bodies.deinit(allocator);
         try std.testing.expectEqual(@as(usize, 1), decoded_bodies.items.items.len);
+    }
+}
+
+test "NodeRuntime flat_lsm preserves disk contract on storage-only write across EIP-161 pruning" {
+    if (comptime !runtime_full.enabled) return;
+    const allocator = std.testing.allocator;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const datadir = try tmp.dir.realpathAlloc(allocator, ".");
+    defer allocator.free(datadir);
+
+    var rt = try runtime_mod.NodeRuntime.init(allocator, .{
+        .datadir = datadir,
+        .storage_engine = .flat_lsm,
+        .cache_mb = 16,
+    });
+    defer rt.deinit();
+
+    // Deploy a zero-balance, zero-nonce contract with pre-existing storage on disk.
+    const contract = primitives.Address{ .bytes = [_]u8{0x55} ** 20 };
+    const code = "\x60\x2a\x60\x01\x55\x00";
+    try rt.setCode(contract, code);
+    try rt.setStorage(contract, 1, 100);
+    try rt.setStorage(contract, 2, 200);
+    try rt.mineBlocks(1, 12);
+
+    // Next block mutates ONLY storage slot 1 (account_cache & contract_cache stay untouched).
+    try rt.setStorage(contract, 1, 101);
+    try rt.mineBlocks(1, 12);
+
+    try std.testing.expectEqualSlices(u8, code, try rt.state.getCode(contract));
+    try std.testing.expectEqual(@as(u256, 101), try rt.state.getStorage(contract, 1));
+    try std.testing.expectEqual(@as(u256, 200), try rt.state.getStorage(contract, 2));
+}
+
+test "NodeRuntime flat_lsm engine_newPayloadV3 succeeds after cold reopen without MissingAncestorBlock" {
+    if (comptime !runtime_full.enabled) return;
+    const allocator = std.testing.allocator;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const datadir = try tmp.dir.realpathAlloc(allocator, ".");
+    defer allocator.free(datadir);
+
+    var block4: primitives.Block.Block = undefined;
+    var block4_body: chain_import.OwnedBlockBody = undefined;
+    var block4_owned = false;
+    defer if (block4_owned) block4_body.deinit(allocator);
+
+    // Phase 1: mine 4 blocks in an ephemeral node to obtain a valid sealed block 4,
+    // while persisting blocks 0..3 into `datadir` on `flat_lsm`.
+    {
+        var producer = try runtime_mod.NodeRuntime.init(allocator, .{});
+        defer producer.deinit();
+        var rt = try runtime_mod.NodeRuntime.init(allocator, .{
+            .datadir = datadir,
+            .storage_engine = .flat_lsm,
+            .cache_mb = 16,
+        });
+        defer rt.deinit();
+
+        for (0..3) |_| {
+            const parent_hdr = (try producer.blockchain.getBlockByNumber(producer.head_block_number)).?.header;
+            producer.base_fee = try block_builder.expectedBaseFeePerGas(&parent_hdr);
+            try producer.mineBlocks(1, 12);
+            const blk = (try producer.blockchain.getBlockByNumber(producer.head_block_number)).?;
+            const res = try rt.importEnginePayloadBlock(blk, null);
+            try std.testing.expectEqual(runtime_mod.EnginePayloadImportStatus.valid, res.status);
+            const fcu = try rt.setEngineCanonicalHead(blk.hash);
+            try std.testing.expectEqual(runtime_mod.EnginePayloadImportStatus.valid, fcu.status);
+        }
+        const parent3_hdr = (try producer.blockchain.getBlockByNumber(3)).?.header;
+        producer.base_fee = try block_builder.expectedBaseFeePerGas(&parent3_hdr);
+        try producer.mineBlocks(1, 12);
+        const raw4 = (try producer.blockchain.getBlockByNumber(4)).?;
+        block4 = raw4;
+        block4_body = try chain_import.cloneBlockBody(allocator, &block4);
+        block4_owned = true;
+    }
+
+    // Phase 2: cold reopen `datadir` (O(1) — blocks 1..2 are NOT in `rt.blockchain` RAM!)
+    // and import block 4 via Engine API `importEnginePayloadBlock` + `setEngineCanonicalHead`.
+    {
+        var rt = try runtime_mod.NodeRuntime.init(allocator, .{
+            .datadir = datadir,
+            .storage_engine = .flat_lsm,
+            .cache_mb = 16,
+        });
+        defer rt.deinit();
+
+        try std.testing.expectEqual(@as(u64, 3), rt.head_block_number);
+        const res = try rt.importEnginePayloadBlock(block4, null);
+        try std.testing.expectEqual(runtime_mod.EnginePayloadImportStatus.valid, res.status);
+        const fcu = try rt.setEngineCanonicalHead(block4.hash);
+        try std.testing.expectEqual(runtime_mod.EnginePayloadImportStatus.valid, fcu.status);
+        try std.testing.expectEqual(@as(u64, 4), rt.head_block_number);
     }
 }

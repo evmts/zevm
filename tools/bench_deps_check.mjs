@@ -11,7 +11,7 @@ const root = process.cwd();
 function parseRootExports() {
   const rootSrc = fs.readFileSync(path.join(root, "src/root.zig"), "utf8");
   const exports = new Map();
-  const re = /pub const (\w+)\s*=\s*@import\("([^"]+\.zig)"\)/g;
+  const re = /pub const (\w+)\s*=\s*(?:if\s*\([^)]*\)\s*struct\s*\{\s*\}\s*else\s*)?@import\("([^"]+\.zig)"\)/g;
   for (const m of rootSrc.matchAll(re)) {
     exports.set(m[1], path.posix.normalize(path.posix.join("src", m[2])));
   }

@@ -129,24 +129,88 @@ pub fn loadReceiptsByHash(
 }
 
 /// Fills up to 256 ancestor canonical hashes immediately preceding `execution_block_number`
-/// from `DiskChainStore`, matching `Blockchain.last256BlockHashesLocal` ordering.
+/// from `DiskChainStore` in oldest-to-newest order (`res[res.len - 1]` is
+/// `execution_block_number - 1`), matching `Blockchain.last256BlockHashesLocal`.
 pub fn fillRecentCanonicalHashes(
     chain: *chain_store.DiskChainStore,
     execution_block_number: u64,
     out: *[256][32]u8,
 ) ![]const [32]u8 {
     if (execution_block_number == 0) return out[0..0];
-    var count: usize = 0;
+    var write_start: usize = out.len;
     var num = execution_block_number - 1;
-    while (count < 256) : (count += 1) {
-        out[count] = (try chain.getCanonicalHash(num)) orelse break;
-        if (num == 0) {
-            count += 1;
-            break;
-        }
+    while (write_start > 0) {
+        const hash = (try chain.getCanonicalHash(num)) orelse break;
+        write_start -= 1;
+        out[write_start] = hash;
+        if (num == 0) break;
         num -= 1;
     }
-    return out[0..count];
+    return out[write_start..];
+}
+
+/// Walks up to 256 ancestor hashes ending at `tip_hash` across RAM (`blockchain`)
+/// and `DiskChainStore`, returning oldest-to-newest (`res[res.len - 1] == tip_hash`).
+/// Switches to O(1) canonical lookups as soon as the walk reaches a canonical block.
+pub fn fillRecentBlockHashesFromTip(
+    allocator: std.mem.Allocator,
+    chain: *chain_store.DiskChainStore,
+    blockchain: anytype,
+    tip_hash: [32]u8,
+    out: *[256][32]u8,
+) ![]const [32]u8 {
+    var write_start: usize = out.len;
+    var cursor_hash = tip_hash;
+    var hdr_buf = std.ArrayList(u8){};
+    defer hdr_buf.deinit(allocator);
+
+    while (write_start > 0) {
+        const local_blk = blockchain.getBlockLocal(cursor_hash);
+        const cursor_num: u64 = if (local_blk) |b|
+            b.header.number
+        else
+            (try chain.getBlockNumberByHash(cursor_hash)) orelse return error.MissingAncestorBlock;
+
+        if (try chain.getCanonicalHash(cursor_num)) |canon| {
+            if (std.mem.eql(u8, &canon, &cursor_hash)) {
+                var num = cursor_num;
+                while (write_start > 0) {
+                    const h = (try chain.getCanonicalHash(num)) orelse break;
+                    write_start -= 1;
+                    out[write_start] = h;
+                    if (num == 0) break;
+                    num -= 1;
+                }
+                return out[write_start..];
+            }
+        }
+
+        write_start -= 1;
+        out[write_start] = cursor_hash;
+        if (cursor_num == 0) break;
+
+        if (local_blk) |b| {
+            cursor_hash = b.header.parent_hash;
+            continue;
+        }
+        hdr_buf.clearRetainingCapacity();
+        if (!try chain.getHeader(cursor_num, cursor_hash, &hdr_buf, allocator)) {
+            return error.MissingAncestorBlock;
+        }
+        cursor_hash = try extractHeaderParentHash(hdr_buf.items);
+    }
+    return out[write_start..];
+}
+
+fn extractHeaderParentHash(header_rlp: []const u8) ![32]u8 {
+    const outer = try parseRlpPrefix(header_rlp);
+    if (!outer.is_list or outer.end != header_rlp.len) return error.InvalidRlp;
+    const first = try parseRlpPrefix(header_rlp[outer.payload_start..outer.end]);
+    const payload = header_rlp[outer.payload_start + first.payload_start .. outer.payload_start + first.end];
+    if (first.is_list or payload.len != 32) return error.InvalidRlp;
+    var hash: [32]u8 = undefined;
+    @memcpy(&hash, payload);
+    return hash;
 }
 
 pub const StorageSlotProof = struct {

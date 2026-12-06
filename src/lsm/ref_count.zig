@@ -16,3 +16,12 @@ pub const RefCount = struct {
         return before == 1;
     }
 };
+
+test "RefCount retain and release transitions to zero exactly once" {
+    var rc = RefCount{};
+    rc.retain();
+    rc.retain();
+    try std.testing.expect(!rc.release());
+    try std.testing.expect(!rc.release());
+    try std.testing.expect(rc.release());
+}

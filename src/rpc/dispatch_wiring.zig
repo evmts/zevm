@@ -21,6 +21,10 @@ const eth_config = @import("handlers/eth_config.zig");
 const host_adapter = @import("../host_adapter.zig");
 const mining_coordinator = @import("../mining_coordinator.zig");
 const runtime_mod = @import("../node/runtime.zig");
+const runtime_full = if (runtime_mod.NodeRuntime.full_node_enabled)
+    @import("../node/runtime_full.zig")
+else
+    struct {};
 const light_query = @import("../light_query.zig");
 const light_follow = @import("../light_follow.zig");
 const simulation = @import("handlers/simulation.zig");
@@ -2179,7 +2183,7 @@ fn engineGetPayloadValue(
     }
 
     var recent_block_hashes: [256][32]u8 = undefined;
-    const block_hashes = rt.blockchain.last256BlockHashesLocal(job.parent_hash, &recent_block_hashes) catch return error.UnknownPayload;
+    const block_hashes = rt.recentBlockHashesFromTip(job.parent_hash, &recent_block_hashes) catch return error.UnknownPayload;
     const block_base_fee = if (hardfork.isAtLeast(.LONDON))
         block_builder.expectedBaseFeePerGas(&parent_block.header) catch return error.BuildBlockFailed
     else
@@ -2203,9 +2207,23 @@ fn engineGetPayloadValue(
     // or a fork). Build on the parent's post-state, never on rt.state blindly.
     var replayed_parent_state: ?@TypeOf(rt.state) = null;
     defer if (replayed_parent_state) |*parent_state| parent_state.deinit();
+    var restore_full_head = false;
+    defer if (comptime runtime_mod.NodeRuntime.full_node_enabled) {
+        if (restore_full_head) {
+            if (rt.full) |host| host.node.attachStateManager(&rt.state, host.node.head_hash);
+        }
+    };
     const head_hash = rt.blockchain.getCanonicalHash(rt.head_block_number);
     const parent_is_head = if (head_hash) |hash| std.mem.eql(u8, &job.parent_hash, &hash) else false;
     const build_state = if (parent_is_head) &rt.state else parent_state: {
+        if (comptime runtime_mod.NodeRuntime.full_node_enabled) {
+            if (rt.full) |host| {
+                replayed_parent_state = try @TypeOf(rt.state).init(rt.allocator, null);
+                host.node.attachStateManager(&replayed_parent_state.?, job.parent_hash);
+                restore_full_head = true;
+                break :parent_state &replayed_parent_state.?;
+            }
+        }
         replayed_parent_state = rt.replayStateToBlockHash(job.parent_hash) catch |err| {
             if (err == error.OutOfMemory) return err;
             log.warn(.rpc, "engine_get_payload_parent_replay_failed error={s}", .{@errorName(err)});
@@ -2227,21 +2245,33 @@ fn engineGetPayloadValue(
         (job.attrs.parent_beacon_block_root orelse primitives.Hash.ZERO)
     else
         null;
+    var build_opts = block_builder.BuildBlockOptions{
+        .fork = block_builder.hardforkFromEvm(hardfork),
+        .hardfork_config = rt.hardfork_config,
+        .withdrawals = withdrawals,
+        .parent_beacon_block_root = parent_beacon_block_root,
+        .parent_hash = job.parent_hash,
+        .skip_invalid_transactions = true,
+        .require_system_contracts = rt.genesis_alloc_path != null,
+    };
+    var full_hook_ctx: if (runtime_mod.NodeRuntime.full_node_enabled) runtime_full.PreviewRootHookCtx else void = undefined;
+    if (comptime runtime_mod.NodeRuntime.full_node_enabled) {
+        if (rt.full) |host| {
+            full_hook_ctx = .{
+                .host = host,
+                .parent_hash = job.parent_hash,
+                .prune_empty = hardfork.isAtLeast(.SPURIOUS_DRAGON),
+            };
+            build_opts.state_root_hook = full_hook_ctx.hook();
+        }
+    }
     var result = block_builder.buildBlockWithOptions(
         temp,
         build_state,
         adapter.hostInterface(),
         exec_txs.items,
         block_ctx,
-        .{
-            .fork = block_builder.hardforkFromEvm(hardfork),
-            .hardfork_config = rt.hardfork_config,
-            .withdrawals = withdrawals,
-            .parent_beacon_block_root = parent_beacon_block_root,
-            .parent_hash = job.parent_hash,
-            .skip_invalid_transactions = true,
-            .require_system_contracts = rt.genesis_alloc_path != null,
-        },
+        build_opts,
     ) catch return error.BuildBlockFailed;
     defer result.deinit(temp);
 
@@ -3904,7 +3934,7 @@ fn handleTestingBuildBlockV1(
     }
 
     var recent_block_hashes: [256][32]u8 = undefined;
-    const block_hashes = rt.blockchain.last256BlockHashesLocal(parent_hash, &recent_block_hashes) catch return error.BuildBlockFailed;
+    const block_hashes = rt.recentBlockHashesFromTip(parent_hash, &recent_block_hashes) catch return error.BuildBlockFailed;
     const block_base_fee = if (hardfork.isAtLeast(.LONDON))
         block_builder.expectedBaseFeePerGas(&parent_block.header) catch return error.BuildBlockFailed
     else
@@ -3926,9 +3956,23 @@ fn handleTestingBuildBlockV1(
 
     var replayed_parent_state: ?@TypeOf(rt.state) = null;
     defer if (replayed_parent_state) |*parent_state| parent_state.deinit();
+    var restore_full_head = false;
+    defer if (comptime runtime_mod.NodeRuntime.full_node_enabled) {
+        if (restore_full_head) {
+            if (rt.full) |host| host.node.attachStateManager(&rt.state, host.node.head_hash);
+        }
+    };
     const head_hash = rt.blockchain.getCanonicalHash(rt.head_block_number);
     const parent_is_head = if (head_hash) |hash| std.mem.eql(u8, &parent_hash, &hash) else false;
     const build_state = if (parent_is_head) &rt.state else parent_state: {
+        if (comptime runtime_mod.NodeRuntime.full_node_enabled) {
+            if (rt.full) |host| {
+                replayed_parent_state = try @TypeOf(rt.state).init(rt.allocator, null);
+                host.node.attachStateManager(&replayed_parent_state.?, parent_hash);
+                restore_full_head = true;
+                break :parent_state &replayed_parent_state.?;
+            }
+        }
         replayed_parent_state = rt.replayStateToBlockHash(parent_hash) catch |err| {
             if (err == error.OutOfMemory) return err;
             return error.BuildBlockFailed;
@@ -3941,20 +3985,32 @@ fn handleTestingBuildBlockV1(
     defer if (!reverted) build_state.revert();
 
     var adapter = host_adapter.HostAdapter{ .state = build_state };
+    var full_hook_ctx: if (runtime_mod.NodeRuntime.full_node_enabled) runtime_full.PreviewRootHookCtx else void = undefined;
+    var build_opts = block_builder.BuildBlockOptions{
+        .fork = block_builder.hardforkFromEvm(hardfork),
+        .hardfork_config = rt.hardfork_config,
+        .withdrawals = attrs.withdrawals,
+        .parent_beacon_block_root = if (hardfork.isAtLeast(.CANCUN)) attrs.parent_beacon_block_root else null,
+        .parent_hash = parent_hash,
+        .skip_invalid_transactions = from_pool,
+    };
+    if (comptime runtime_mod.NodeRuntime.full_node_enabled) {
+        if (rt.full) |host| {
+            full_hook_ctx = .{
+                .host = host,
+                .parent_hash = parent_hash,
+                .prune_empty = hardfork.isAtLeast(.SPURIOUS_DRAGON),
+            };
+            build_opts.state_root_hook = full_hook_ctx.hook();
+        }
+    }
     var result = block_builder.buildBlockWithOptions(
         temp,
         build_state,
         adapter.hostInterface(),
         exec_txs.items,
         block_ctx,
-        .{
-            .fork = block_builder.hardforkFromEvm(hardfork),
-            .hardfork_config = rt.hardfork_config,
-            .withdrawals = attrs.withdrawals,
-            .parent_beacon_block_root = if (hardfork.isAtLeast(.CANCUN)) attrs.parent_beacon_block_root else null,
-            .parent_hash = parent_hash,
-            .skip_invalid_transactions = from_pool,
-        },
+        build_opts,
     ) catch blk: {
         if (!from_pool) return error.BuildBlockFailed;
 
@@ -3965,20 +4021,14 @@ fn handleTestingBuildBlockV1(
 
         try build_state.checkpoint();
         reverted = false;
+        build_opts.skip_invalid_transactions = true;
         break :blk block_builder.buildBlockWithOptions(
             temp,
             build_state,
             adapter.hostInterface(),
             exec_txs.items,
             block_ctx,
-            .{
-                .fork = block_builder.hardforkFromEvm(hardfork),
-                .hardfork_config = rt.hardfork_config,
-                .withdrawals = attrs.withdrawals,
-                .parent_beacon_block_root = if (hardfork.isAtLeast(.CANCUN)) attrs.parent_beacon_block_root else null,
-                .parent_hash = parent_hash,
-                .skip_invalid_transactions = true,
-            },
+            build_opts,
         ) catch return error.BuildBlockFailed;
     };
     defer result.deinit(temp);

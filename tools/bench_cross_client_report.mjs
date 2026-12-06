@@ -35,7 +35,7 @@ function clientHeader(run) {
 }
 
 function engineTable(result, key, title) {
-  const runs = result.runs.filter((r) => r.key !== "zevm-profile");
+  const runs = result.runs.filter((r) => !r.key.endsWith("-profile"));
   if (runs.length === 0) return [];
   const names = runs[0].blocks.slice(1).map((b) => b.name);
   const lines = [
@@ -134,23 +134,26 @@ function loadTable(result) {
 }
 
 function telemetryTable(result) {
-  const run = result.runs.find((r) => r.key === "zevm-profile");
-  if (!run) return [];
+  const runs = result.runs.filter((r) => r.key.endsWith("-profile"));
+  if (runs.length === 0) return [];
   const stages = ["stateReplay", "sigRecovery", "evmExec", "hostState", "txsRoot", "receiptsRoot", "storageRoots", "stateRoot", "persist"];
-  const lines = [
-    "#### ZEVM stage breakdown (`zevm_telemetry`, first profiled round)",
-    "",
-    "Milliseconds inside `engine_newPayloadV3` block import. Stages are not exclusive of worker threads.",
-    "",
-    `| Workload | Total | ${stages.join(" | ")} |`,
-    `|---|---:|${stages.map(() => "---:").join("|")}|`,
-  ];
-  for (const block of run.blocks.slice(1)) {
-    const s = block.telemetry?.summary?.stagesNs;
-    if (!s || !s.total) continue;
-    lines.push(`| \`${block.name}\` | ${(s.total / 1e6).toFixed(1)} | ${stages.map((k) => ((s[k] ?? 0) / 1e6).toFixed(1)).join(" | ")} |`);
+  const lines = [];
+  for (const run of runs) {
+    lines.push(
+      `#### ${run.client} stage breakdown (\`zevm_telemetry\`, first profiled round)`,
+      "",
+      "Milliseconds inside `engine_newPayloadV3` block import. Stages are not exclusive of worker threads.",
+      "",
+      `| Workload | Total | ${stages.join(" | ")} |`,
+      `|---|---:|${stages.map(() => "---:").join("|")}|`,
+    );
+    for (const block of run.blocks.slice(1)) {
+      const s = block.telemetry?.summary?.stagesNs;
+      if (!s || !s.total) continue;
+      lines.push(`| \`${block.name}\` | ${(s.total / 1e6).toFixed(1)} | ${stages.map((k) => ((s[k] ?? 0) / 1e6).toFixed(1)).join(" | ")} |`);
+    }
+    lines.push("");
   }
-  lines.push("");
   return lines;
 }
 

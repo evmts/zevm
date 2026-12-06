@@ -17,6 +17,7 @@ pub const enabled = !zevm_build_options.light_only_wasm and !builtin.target.cpu.
 const lsm = if (enabled) @import("../lsm/root.zig") else struct {};
 const native_exec = if (enabled) @import("../platform/native/executor.zig") else struct {};
 const fullnode = if (enabled) @import("../fullnode/root.zig") else struct {};
+const flat_layer = if (enabled) @import("../flat/layer.zig") else struct {};
 const chain_store = if (enabled) @import("../chainstore/disk_chain_store.zig") else struct {};
 const prewarmer_mod = if (enabled) @import("../prewarm/prewarmer.zig") else struct {};
 const evm_backend = if (enabled) @import("../evm_backend.zig") else struct {};
@@ -155,11 +156,30 @@ pub fn stopPrewarm(rt: *runtime_mod.NodeRuntime) void {
 }
 
 /// Callback context wiring `block_builder.StateRootHook` to `FullNode`'s
-/// O(diff) parallel `PathTrie` preview root computer.
+/// O(diff) parallel `PathTrie` preview root computer. When `capture_layer` is
+/// true, the built `BlockLayer` is retained in `staged_layer` (allocated with
+/// `host.allocator`) so `stageEngineBlock` commits it without merkleizing twice.
 pub const PreviewRootHookCtx = if (enabled) struct {
     host: *FullNodeHost,
     parent_hash: [32]u8,
     prune_empty: bool,
+    capture_layer: bool = false,
+    block_number: u64 = 0,
+    block_hash: [32]u8 = [_]u8{0} ** 32,
+    staged_layer: ?flat_layer.BlockLayer = null,
+
+    pub fn deinit(self: *PreviewRootHookCtx) void {
+        if (self.staged_layer) |*layer| {
+            layer.deinit();
+            self.staged_layer = null;
+        }
+    }
+
+    pub fn takeLayer(self: *PreviewRootHookCtx) ?flat_layer.BlockLayer {
+        const layer = self.staged_layer;
+        self.staged_layer = null;
+        return layer;
+    }
 
     pub fn hook(self: *PreviewRootHookCtx) block_builder.StateRootHook {
         return .{ .ctx = @ptrCast(self), .compute = compute };
@@ -167,6 +187,24 @@ pub const PreviewRootHookCtx = if (enabled) struct {
 
     fn compute(raw: *anyopaque, allocator: std.mem.Allocator, sm: *state_manager.StateManager) anyerror![32]u8 {
         const self: *PreviewRootHookCtx = @ptrCast(@alignCast(raw));
+        if (self.capture_layer) {
+            const layer = try fullnode.block_commit.buildBlockLayer(
+                self.host.allocator,
+                &self.host.node.flat,
+                self.host.node.exec,
+                sm,
+                .{
+                    .block_number = self.block_number,
+                    .block_hash = self.block_hash,
+                    .parent_hash = self.parent_hash,
+                    .prune_empty = self.prune_empty,
+                },
+            );
+            const root = layer.state_root;
+            if (self.staged_layer) |*old| old.deinit();
+            self.staged_layer = layer;
+            return root;
+        }
         return fullnode.block_commit.computePreviewStateRoot(
             allocator,
             &self.host.node.flat,
@@ -188,8 +226,11 @@ pub fn stageEngineBlock(
     parent_hash: [32]u8,
     receipts: []const primitives.Receipt.Receipt,
     prune_empty: bool,
+    prepared_layer: if (enabled) ?flat_layer.BlockLayer else void,
 ) !void {
     if (comptime !enabled) return;
+    var owned_layer = prepared_layer;
+    errdefer if (owned_layer) |*l| l.deinit();
     const host = rt.full orelse return;
     const header_rlp = try primitives.BlockHeader.rlpEncode(&block.header, rt.allocator);
     defer rt.allocator.free(header_rlp);
@@ -205,13 +246,7 @@ pub fn stageEngineBlock(
     else
         0;
 
-    _ = try host.node.commitBlock(sm, .{
-        .block_number = block.header.number,
-        .block_hash = block.hash,
-        .parent_hash = parent_hash,
-        .expected_state_root = block.header.state_root,
-        .prune_empty = prune_empty,
-    }, .{
+    const bundle = chain_store.BlockBundle{
         .number = block.header.number,
         .hash = block.hash,
         .header_rlp = header_rlp,
@@ -221,7 +256,19 @@ pub fn stageEngineBlock(
         .logs_bloom = block.header.logs_bloom,
         .total_difficulty = parent_td +| block.header.difficulty,
         .tx_hashes = tx_hashes,
-    }, false);
+    };
+    if (owned_layer) |layer| {
+        owned_layer = null;
+        _ = try host.node.commitPreparedLayer(sm, layer, block.header.state_root, bundle, false);
+        return;
+    }
+    _ = try host.node.commitBlock(sm, .{
+        .block_number = block.header.number,
+        .block_hash = block.hash,
+        .parent_hash = parent_hash,
+        .expected_state_root = block.header.state_root,
+        .prune_empty = prune_empty,
+    }, bundle, false);
 }
 
 /// Switches `FullNode` canonical head atomically (both extension and reorgs),
@@ -389,6 +436,45 @@ pub fn fillRecentBlockHashes(
     const hashes = try queries.fillRecentCanonicalHashes(&host.node.chain, execution_block_number, out);
     if (hashes.len == 0 and execution_block_number > 0) return null;
     return hashes;
+}
+
+/// Fills up to 256 ancestor hashes ending at `tip_hash` (canonical or side-branch)
+/// across RAM and `DiskChainStore` in oldest-to-newest order.
+pub fn fillRecentBlockHashesFromTip(
+    rt: *runtime_mod.NodeRuntime,
+    tip_hash: [32]u8,
+    out: *[256][32]u8,
+) !?[]const [32]u8 {
+    if (comptime !enabled) return null;
+    const host = rt.full orelse return null;
+    return try queries.fillRecentBlockHashesFromTip(rt.allocator, &host.node.chain, &rt.blockchain, tip_hash, out);
+}
+
+/// Ensures a persisted block in `DiskChainStore` is present in `rt.blockchain`
+/// when an Engine API payload or reorg references an ancestor below the
+/// cold-reopened head.
+pub fn ensureLocalBlock(rt: *runtime_mod.NodeRuntime, hash: [32]u8) !?primitives.Block.Block {
+    if (comptime !enabled) return null;
+    if (rt.blockchain.getBlockLocal(hash)) |blk| return blk;
+    const host = rt.full orelse return null;
+    var decoded = (queries.loadBlockByHash(rt.allocator, &host.node.chain, hash) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => null,
+    }) orelse return null;
+    var transferred = false;
+    defer if (!transferred) decoded.deinit(rt.allocator);
+
+    try rt.owned_block_bodies.ensureUnusedCapacity(rt.allocator, 1);
+    try rt.blockchain.block_store.blocks.put(decoded.block.hash, decoded.block);
+    _ = rt.blockchain.block_store.orphans.remove(decoded.block.hash);
+    if (try host.node.chain.getCanonicalHash(decoded.block.header.number)) |canon| {
+        if (std.mem.eql(u8, &canon, &decoded.block.hash)) {
+            try rt.blockchain.block_store.canonical_chain.put(decoded.block.header.number, decoded.block.hash);
+        }
+    }
+    rt.owned_block_bodies.appendAssumeCapacity(decoded.owned_body);
+    transferred = true;
+    return decoded.block;
 }
 
 /// Adopts a verified `FlatSnapSink` pivot directly into `FullNode` and binds

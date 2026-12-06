@@ -229,7 +229,11 @@ fn executeAndCommitEra1Block(
     total_difficulty: u256,
     options: ImportOptions,
 ) !void {
-    const evm_fork = hardfork_schedule.resolveHardforkWithConfig(options.hardfork_config, header.number, header.timestamp);
+    const evm_fork = hardfork_schedule.resolveHardforkWithConfig(
+        options.hardfork_config,
+        header.number,
+        header.timestamp,
+    );
     const bb_fork = block_builder.hardforkFromEvm(evm_fork);
     try block_builder.validateHeader(header, parent, bb_fork);
     try premerge.validatePreMergeHeader(header, parent, options.hardfork_config, options.chain_id);
