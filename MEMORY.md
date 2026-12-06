@@ -11,13 +11,13 @@ memory operation is added, removed, or changed without updating its row here.
 | Metric | Count |
 | --- | ---: |
 | Production Zig files with memory operations | 205 |
-| Audited `(file, scope)` entries | 1604 |
-| Tracked allocation, growth, mapping, spawn, and free operations | 4440 |
+| Audited `(file, scope)` entries | 1605 |
+| Tracked allocation, growth, mapping, spawn, and free operations | 4446 |
 | FFI boundary symbols (C ABI, WASM ABI, Node-API) | 43 |
-| Scopes with `[FV]` evidence | 25 / 1604 (1%) |
-| Scopes with `[FUZZ]` evidence | 995 / 1604 (62%) |
-| Scopes with `[TEST]` evidence | 1604 / 1604 (100%) |
-| Scopes with an `[ARG]` safety argument | 1604 / 1604 (100%) |
+| Scopes with `[FV]` evidence | 25 / 1605 (1%) |
+| Scopes with `[FUZZ]` evidence | 996 / 1605 (62%) |
+| Scopes with `[TEST]` evidence | 1605 / 1605 (100%) |
+| Scopes with an `[ARG]` safety argument | 1605 / 1605 (100%) |
 | Scopes whose argument a reviewer wrote by hand | 229 |
 <!-- MEMORY_AUDIT_SUMMARY_END -->
 
@@ -815,9 +815,10 @@ Everything that parses untrusted network bytes. Message decoders bound lengths b
 | `src/p2p/snap_client.zig` | `Client.roundTrip` | `free:1` | [TEST] `src/p2p/snap_loopback_test.zig`, `src/p2p/snap_flat_sync.zig`; [ARG] | Uses the `std.mem.Allocator` passed by the caller, who keeps it for the paired release. The scope obtains an owned value from a callee and releases it with `defer`, so every exit path, including each error return, frees it exactly once. |
 | `src/p2p/snap_client.zig` | `Client.storageRanges` | `free:1` | [TEST] `src/p2p/snap_loopback_test.zig`, `src/p2p/snap_flat_sync.zig`; [ARG] | Uses the `std.mem.Allocator` passed by the caller, who keeps it for the paired release. The scope obtains an owned value from a callee and releases it with `defer`, so every exit path, including each error return, frees it exactly once. |
 | `src/p2p/snap_client.zig` | `Client.trieNodes` | `free:1` | [TEST] `src/p2p/snap_loopback_test.zig`, `src/p2p/snap_flat_sync.zig`; [ARG] | Uses the `std.mem.Allocator` passed by the caller, who keeps it for the paired release. The scope obtains an owned value from a callee and releases it with `defer`, so every exit path, including each error return, frees it exactly once. |
+| `src/p2p/snap_disk_heal.zig` | `CodeFetchJob.run` | `deinit:1` | [FUZZ] `src/fuzz/memory_oom_audit_fuzz_test.zig`, `src/fuzz/p2p_protocol_fuzz_test.zig`; [TEST] `src/p2p/snap_disk_heal.zig`; [ARG] | Works through a container or handle that carries its allocator; no allocator is chosen here. Release-only scope (1 release call): it frees memory its owner acquired earlier and does not read that memory afterwards. |
 | `src/p2p/snap_disk_heal.zig` | `DiskHealer.deinit` | `deinit:7` | [FUZZ] `src/fuzz/memory_oom_audit_fuzz_test.zig`, `src/fuzz/p2p_protocol_fuzz_test.zig`; [TEST] `src/p2p/snap_disk_heal.zig`; [ARG] | Uses the allocator stored on the owning value at construction, so each release uses the allocator that made the allocation. Release-only scope (7 release calls): it frees memory its owner acquired earlier and does not read that memory afterwards. |
 | `src/p2p/snap_disk_heal.zig` | `DiskHealer.deleteTrieDescendants` | `deinit:1` | [FUZZ] `src/fuzz/memory_oom_audit_fuzz_test.zig`, `src/fuzz/p2p_protocol_fuzz_test.zig`; [TEST] `src/p2p/snap_disk_heal.zig`; [ARG] | Uses the allocator stored on the owning value at construction, so each release uses the allocator that made the allocation. The scope obtains an owned value from a callee and releases it with `defer`, so every exit path, including each error return, frees it exactly once. |
-| `src/p2p/snap_disk_heal.zig` | `DiskHealer.fetchMissingCodes` | `alloc:1, deinit:2, free:1` | [FUZZ] `src/fuzz/memory_oom_audit_fuzz_test.zig`, `src/fuzz/p2p_protocol_fuzz_test.zig`; [TEST] `src/p2p/snap_disk_heal.zig`; [ARG] | Uses the allocator stored on the owning value at construction, so each release uses the allocator that made the allocation. 2 `defer` statements release scope-local resources on every exit path. |
+| `src/p2p/snap_disk_heal.zig` | `DiskHealer.fetchMissingCodes` | `alloc:1, append:2, deinit:2, dupe:1, free:2, spawn:1` | [FUZZ] `src/fuzz/memory_oom_audit_fuzz_test.zig`, `src/fuzz/p2p_protocol_fuzz_test.zig`; [TEST] `src/p2p/snap_disk_heal.zig`; [ARG] | Uses the allocator stored on the owning value at construction, so each release uses the allocator that made the allocation. 4 `defer` statements release scope-local resources on every exit path. Each spawned thread is joined by this file's shutdown path before shared state is freed. |
 | `src/p2p/snap_disk_heal.zig` | `DiskHealer.loadPersistedPending` | `deinit:2, put:2` | [FUZZ] `src/fuzz/memory_oom_audit_fuzz_test.zig`, `src/fuzz/p2p_protocol_fuzz_test.zig`; [TEST] `src/p2p/snap_disk_heal.zig`; [ARG] | Uses the allocator stored on the owning value at construction, so each release uses the allocator that made the allocation. 2 `defer` statements release scope-local resources on every exit path. |
 | `src/p2p/snap_disk_heal.zig` | `DiskHealer.push` | `append:1` | [FUZZ] `src/fuzz/memory_oom_audit_fuzz_test.zig`, `src/fuzz/p2p_protocol_fuzz_test.zig`; [TEST] `src/p2p/snap_disk_heal.zig`; [ARG] | Uses the allocator stored on the owning value at construction, so each release uses the allocator that made the allocation. Growth lands in a container owned by the caller or by `self`; a failed growth returns the error and leaves the earlier contents valid. |
 | `src/p2p/snap_disk_heal.zig` | `DiskHealer.queueOp` | `ArenaAllocator:1, append:1, dupe:2` | [FUZZ] `src/fuzz/memory_oom_audit_fuzz_test.zig`, `src/fuzz/p2p_protocol_fuzz_test.zig`; [TEST] `src/p2p/snap_disk_heal.zig`; [ARG] | Allocations go to an arena that its owner releases as a whole, so no per-object free is needed and an early return cannot leak. The allocation is stored in, or handed to, an owner that frees it in its `deinit`. |

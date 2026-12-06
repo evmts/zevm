@@ -40,12 +40,14 @@ pub const Progress = struct {
     leaves_updated: u64,
     frontier_len: usize,
     pending_storage: usize,
+    codes_fetched: u64,
+    pending_codes: usize,
 };
 
 const max_batch: usize = 256;
 const max_parallel_fetches: usize = 16;
 const response_bytes: u64 = 512 * 1024;
-const code_batch_limit: usize = 128;
+const code_batch_limit: usize = 64;
 
 const Pending = struct {
     account: ?[32]u8,
@@ -93,6 +95,42 @@ const FetchJob = struct {
                 empty_r.deinit(self.healer.allocator);
             }
             if (tries + 1 < 4 and !self.healer.isStopped() and !self.healer.isPivotStale()) {
+                std.Thread.sleep(150 * std.time.ns_per_ms);
+            }
+        }
+        if (self.healer.isStopped()) self.err = error.Interrupted;
+    }
+};
+
+const CodeFetchJob = struct {
+    healer: *const DiskHealer,
+    hashes: []const [32]u8,
+    reply: ?snap_messages.ByteCodes = null,
+    requests: u64 = 0,
+    err: ?anyerror = null,
+
+    fn run(self: *CodeFetchJob) void {
+        var tries: usize = 0;
+        while (tries < 4 and !self.healer.isStopped()) : (tries += 1) {
+            self.requests += 1;
+            const res = self.healer.fetcher.byteCodes(
+                self.healer.fetcher.ctx,
+                self.healer.allocator,
+                self.hashes,
+                response_bytes,
+            ) catch |err| {
+                self.err = err;
+                return;
+            };
+            if (res) |r| {
+                if (r.items.len > 0) {
+                    self.reply = r;
+                    return;
+                }
+                var empty_r = r;
+                empty_r.deinit(self.healer.allocator);
+            }
+            if (tries + 1 < 4 and !self.healer.isStopped()) {
                 std.Thread.sleep(150 * std.time.ns_per_ms);
             }
         }
@@ -453,6 +491,8 @@ pub const DiskHealer = struct {
                 .leaves_updated = self.stats.leaves_updated,
                 .frontier_len = self.frontier.items.len,
                 .pending_storage = self.pending_storage.count(),
+                .codes_fetched = self.stats.codes_fetched,
+                .pending_codes = self.pending_codes.count(),
             });
         }
 
@@ -640,68 +680,120 @@ pub const DiskHealer = struct {
         try self.flushRoundOps();
         if (self.pending_codes.count() == 0) return .healed;
 
-        var all_codes = try self.allocator.alloc([32]u8, self.pending_codes.count());
-        defer self.allocator.free(all_codes);
-        var idx: usize = 0;
-        var it = self.pending_codes.keyIterator();
-        while (it.next()) |k| : (idx += 1) all_codes[idx] = k.*;
+        // Filter out hashes already present in `.code` before launching network fetches.
+        var queue = std.ArrayListUnmanaged([32]u8).empty;
+        defer queue.deinit(self.allocator);
+        {
+            var keys = try self.allocator.alloc([32]u8, self.pending_codes.count());
+            defer self.allocator.free(keys);
+            var idx: usize = 0;
+            var it = self.pending_codes.keyIterator();
+            while (it.next()) |k| : (idx += 1) keys[idx] = k.*;
 
-        var pos: usize = 0;
-        while (pos < all_codes.len) {
-            if (self.isStopped()) return error.Interrupted;
-            const batch_start = pos;
-            var batch: [code_batch_limit][32]u8 = undefined;
-            var batch_len: usize = 0;
-            while (pos < all_codes.len and batch_len < code_batch_limit) : (pos += 1) {
-                const hash = all_codes[pos];
+            for (keys) |hash| {
+                if (self.isStopped()) return error.Interrupted;
                 if (try self.kv.get(.code, &hash, &self.scratch, self.allocator)) {
                     var kbuf: [41]u8 = undefined;
                     try self.queueOp(.meta, encodeMetaHashKey(heal_code_prefix, hash, &kbuf), null);
                     _ = self.pending_codes.remove(hash);
-                    continue;
+                    if (self.round_ops.items.len >= 4096) try self.flushRoundOps();
+                } else {
+                    try queue.append(self.allocator, hash);
                 }
-                batch[batch_len] = hash;
-                batch_len += 1;
             }
             try self.flushRoundOps();
-            if (batch_len == 0) break;
+        }
+        if (queue.items.len == 0) return .healed;
 
-            var reply_opt: ?snap_messages.ByteCodes = null;
-            var retries: usize = 0;
-            while (retries < 8 and !self.isStopped()) : (retries += 1) {
-                if (try self.fetcher.byteCodes(
-                    self.fetcher.ctx,
-                    self.allocator,
-                    batch[0..batch_len],
-                    response_bytes,
-                )) |r| {
-                    if (r.items.len > 0) {
-                        reply_opt = r;
-                        break;
-                    }
-                    var empty_r = r;
-                    empty_r.deinit(self.allocator);
+        const max_workers = @min(@max(self.parallel_fetches, 1), max_parallel_fetches);
+        var zero_rounds: u8 = 0;
+        while (queue.items.len > 0) {
+            if (self.isStopped()) return error.Interrupted;
+            const total = @min(queue.items.len, max_workers * code_batch_limit);
+            const start = queue.items.len - total;
+            const popped = try self.allocator.dupe([32]u8, queue.items[start..]);
+            defer self.allocator.free(popped);
+            queue.shrinkRetainingCapacity(start);
+
+            const n_chunks: usize = if (max_workers > 1 and total >= 16)
+                @min(max_workers, (total + 7) / 8)
+            else
+                1;
+            const base_chunk = total / n_chunks;
+            const extra = total % n_chunks;
+
+            var jobs: [max_parallel_fetches]CodeFetchJob = undefined;
+            var offset: usize = 0;
+            for (0..n_chunks) |c| {
+                const len = base_chunk + @intFromBool(c < extra);
+                jobs[c] = .{ .healer = self, .hashes = popped[offset .. offset + len] };
+                offset += len;
+            }
+            defer {
+                for (0..n_chunks) |c| {
+                    if (jobs[c].reply) |*r| r.deinit(self.allocator);
                 }
-                std.Thread.sleep(250 * std.time.ns_per_ms);
+            }
+
+            if (n_chunks == 1) {
+                jobs[0].run();
+            } else {
+                var threads = [_]?std.Thread{null} ** max_parallel_fetches;
+                for (0..n_chunks) |c| {
+                    threads[c] = std.Thread.spawn(.{}, CodeFetchJob.run, .{&jobs[c]}) catch null;
+                    if (threads[c] == null) jobs[c].run();
+                }
+                for (threads[0..n_chunks]) |mt| {
+                    if (mt) |t| t.join();
+                }
+            }
+
+            for (0..n_chunks) |c| {
+                self.stats.requests += jobs[c].requests;
+                if (jobs[c].err) |e| return e;
             }
             if (self.isStopped()) return error.Interrupted;
-            var reply = reply_opt orelse return .stale;
-            defer reply.deinit(self.allocator);
 
             var written: usize = 0;
-            for (reply.items) |code| {
-                const h = flat_keys.keccak256(code);
-                try self.queueOp(.code, &h, code);
-                if (self.pending_codes.remove(h)) {
-                    var kbuf: [41]u8 = undefined;
-                    try self.queueOp(.meta, encodeMetaHashKey(heal_code_prefix, h, &kbuf), null);
+            for (0..n_chunks) |c| {
+                const reply = jobs[c].reply orelse continue;
+                for (reply.items) |code| {
+                    const h = flat_keys.keccak256(code);
+                    if (self.pending_codes.remove(h)) {
+                        try self.queueOp(.code, &h, code);
+                        var kbuf: [41]u8 = undefined;
+                        try self.queueOp(.meta, encodeMetaHashKey(heal_code_prefix, h, &kbuf), null);
+                        written += 1;
+                    }
                 }
-                written += 1;
             }
             try self.flushRoundOps();
             self.stats.codes_fetched += written;
-            if (written == 0) return .stale;
-            if (written < batch_len) pos = batch_start;
+
+            for (popped) |h| {
+                if (self.pending_codes.contains(h)) {
+                    try queue.append(self.allocator, h);
+                }
+            }
+
+            if (self.on_progress) |cb| {
+                cb(self.progress_ctx.?, .{
+                    .nodes_healed = self.stats.nodes_healed,
+                    .leaves_updated = self.stats.leaves_updated,
+                    .frontier_len = self.frontier.items.len,
+                    .pending_storage = self.pending_storage.count(),
+                    .codes_fetched = self.stats.codes_fetched,
+                    .pending_codes = self.pending_codes.count(),
+                });
+            }
+
+            if (written > 0) {
+                zero_rounds = 0;
+            } else {
+                zero_rounds += 1;
+                if (zero_rounds >= 4) return .stale;
+                std.Thread.sleep(250 * std.time.ns_per_ms);
+            }
         }
         return .healed;
     }

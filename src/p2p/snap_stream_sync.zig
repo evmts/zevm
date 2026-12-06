@@ -347,19 +347,21 @@ const StreamSyncer = struct {
     fn onHealProgress(ctx: *anyopaque, progress: snap_disk_heal.Progress) void {
         const self: *StreamSyncer = @ptrCast(@alignCast(ctx));
         self.heal_nodes.store(progress.nodes_healed, .monotonic);
+        self.bytecodes_synced.store(progress.codes_fetched, .monotonic);
         self.syncTelemetry();
         const now = std.time.milliTimestamp();
         const prev = self.last_log_ms.load(.monotonic);
         if (now - prev < 5_000) return;
         if (self.last_log_ms.cmpxchgWeak(prev, now, .monotonic, .monotonic) != null) return;
         const p = self.currentPivot();
-        log.info(.p2p, "snap_progress stage=healing pivot={} heal={} leaves={} frontier={} pending_storage={} codes={} repivots={}", .{
+        log.info(.p2p, "snap_progress stage=healing pivot={} heal={} leaves={} frontier={} pending_storage={} codes={} pending_codes={} repivots={}", .{
             p.number,
             progress.nodes_healed,
             progress.leaves_updated,
             progress.frontier_len,
             progress.pending_storage,
-            self.bytecodes_synced.load(.monotonic),
+            progress.codes_fetched,
+            progress.pending_codes,
             self.repivots.load(.monotonic),
         });
     }
@@ -454,8 +456,7 @@ const StreamSyncer = struct {
             defer healer.deinit();
             const outcome = try healer.run();
             self.heal_nodes.store(heal_stats.nodes_healed, .monotonic);
-            _ = self.bytecodes_synced.fetchAdd(heal_stats.codes_fetched, .monotonic);
-            heal_stats.codes_fetched = 0;
+            self.bytecodes_synced.store(heal_stats.codes_fetched, .monotonic);
             self.syncTelemetry();
             self.maybeLogProgress("healing");
             switch (outcome) {
