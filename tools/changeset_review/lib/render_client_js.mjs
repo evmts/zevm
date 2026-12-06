@@ -154,6 +154,8 @@ export function buildClientScript() {
     checkedItems: new Set(persisted.checkedItems || []),
     activeDiffFile: (T.files || [])[0]?.path || null,
     activeCommitSha: null,
+    activeBenchSuite: null,
+    activeRiskAxisId: [...(T.risk.axes || [])].sort((a, b) => b.score * b.weight - a.score * a.weight)[0]?.id || null,
     diffMode: "unified",
     diffFilter: "",
     activeBlastNode: null,
@@ -930,6 +932,41 @@ export function buildClientScript() {
       rings + spokes +
       '<polygon points="' + dataPts + '" fill="rgba(249,115,22,0.22)" stroke="#f97316" stroke-width="2.2"/>' +
       dots + "</svg>";
+
+    // Interactive Weighted Contribution Bar + Axis Driver Inspector
+    const contribHost = $("#risk-contrib-host");
+    if (contribHost && axes.length > 0) {
+      const totalPts = Math.max(1, axes.reduce((s, a) => s + a.score * a.weight, 0));
+      const activeAxis = axes.find((a) => a.id === state.activeRiskAxisId) || axes[0];
+      const segs = axes
+        .map((a) => {
+          const pts = a.score * a.weight;
+          const pct = Math.max(2, (pts / totalPts) * 100);
+          const tip = a.label + ": " + a.score + "/100 × " + Math.round(a.weight * 100) + "% = +" + pts.toFixed(1) + " pts";
+          return (
+            '<button type="button" class="risk-contrib-seg ' + (a.id === activeAxis.id ? "active" : "") + '" data-raxis="' + esc(a.id) + '" data-tip="' + esc(tip) + '" style="width:' + pct.toFixed(1) + "%;background:" + esc(a.color) + ";opacity:" + (a.id === activeAxis.id ? "1" : "0.62") + ';" aria-label="' + esc(tip) + '"></button>'
+          );
+        })
+        .join("");
+
+      const activePts = (activeAxis.score * activeAxis.weight).toFixed(1);
+      contribHost.innerHTML =
+        '<div class="mono" style="font-size:10.5px;color:var(--text-dim);margin-top:8px;display:flex;justify-content:space-between;"><span>WEIGHTED RISK CONTRIBUTION (CLICK SEGMENT)</span><span>' + T.risk.composite + " / 100 pts</span></div>" +
+        '<div class="risk-contrib-bar">' + segs + "</div>" +
+        '<div class="risk-driver-box">' +
+        '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:4px;">' +
+        '<strong style="color:#fff;"><span style="display:inline-block;width:8px;height:8px;border-radius:99px;background:' + esc(activeAxis.color) + ';margin-right:6px;"></span>' + esc(activeAxis.label) + "</strong>" +
+        '<span class="mono" style="color:' + esc(activeAxis.color) + ';font-weight:600;">' + activeAxis.score + "/100 &times; " + Math.round(activeAxis.weight * 100) + "% = +" + activePts + " pts</span></div>" +
+        "<div>" + (activeAxis.factors || []).map((f) => esc(f)).join(" &middot; ") + "</div>" +
+        "</div>";
+
+      $$("[data-raxis]", contribHost).forEach((btn) => {
+        btn.addEventListener("click", () => {
+          state.activeRiskAxisId = btn.getAttribute("data-raxis");
+          renderRiskRadarSvg();
+        });
+      });
+    }
   }
 
   function renderFileMatrix() {
@@ -1023,7 +1060,7 @@ export function buildClientScript() {
             esc(f.path) + "</button></td>" +
             '<td><span class="pill pill-muted cell-ellipsis" data-tip="' + esc(f.subsystemTitle) + '" style="border-left:3px solid ' + esc(f.color) + ';max-width:100%;">' + esc(trunc(f.subsystemTitle, 22)) + "</span></td>" +
             '<td class="num"><span class="add-num">+' + f.additions + '</span> <span class="del-num">-' + f.deletions + "</span></td>" +
-            '<td class="num">' + (f.blast?.directCallersCount || 0) + ' <span style="color:var(--text-dim)">(' + (f.blast?.transitiveDependentsCount || 0) + ")</span></td>" +
+            '<td class="num"><button type="button" class="cmd-chip inspect-file-btn" data-file="' + esc(f.path) + '" data-tip="Inspect upstream imports, direct callers & symbol deltas for ' + esc(f.path) + '" style="padding:2px 6px;font-size:11px;">' + (f.blast?.directCallersCount || 0) + ' <span style="color:var(--text-dim)">(' + (f.blast?.transitiveDependentsCount || 0) + ")</span></button></td>" +
             '<td class="num" style="color:' + cCol + '">' + esc(cStr) + "</td>" +
             '<td class="num">' + (f.history?.churnCommits || 0) + "</td>" +
             "<td>" + testBadge + "</td>" +
@@ -1057,9 +1094,16 @@ export function buildClientScript() {
     $("#bench-matrix-badges").innerHTML =
       '<span class="pill pill-orange">' + (b.affectedSuites || []).length + " invalidated</span>" +
       '<span class="pill pill-emerald">' + (b.cachedSuites || []).length + " cached</span>" +
-      '<span class="pill pill-muted">source: ' + esc(b.observationSource) + "</span>";
+      (state.activeBenchSuite
+        ? '<button type="button" class="commit-chip-btn active" id="clear-bench-suite-btn">suite: ' + esc(state.activeBenchSuite) + " &times;</button>"
+        : '<span class="pill pill-muted">source: ' + esc(b.observationSource) + "</span>");
 
-    // Tile matrix SVG (benchmarks.smithers.sh 66-tile inspiration!)
+    $("#clear-bench-suite-btn")?.addEventListener("click", () => {
+      state.activeBenchSuite = null;
+      renderPerformanceSection();
+    });
+
+    // Tile matrix SVG (interactive benchmarks.smithers.sh-style click-to-drill-down)
     if (allSuites.length === 0) {
       $("#bench-matrix-svg").innerHTML = '<p class="panel-sub">No incremental benchmark suites declared in this repository.</p>';
     } else {
@@ -1074,14 +1118,16 @@ export function buildClientScript() {
           const x = pad + c * (tileW + gap);
           const y = pad + r * (tileH + gap);
           const isInv = s.status === "invalidated";
-          const fill = isInv ? "rgba(249,115,22,0.16)" : "rgba(16,185,129,0.10)";
-          const stroke = isInv ? "#f97316" : "rgba(16,185,129,0.42)";
-          const tip = s.target + " (" + s.status + "): " + s.summary + (s.triggeredBy?.length ? " | Triggered by: " + s.triggeredBy.slice(0, 4).join(", ") : " | Zero modified transitive inputs — replayed from cache.");
+          const isSel = state.activeBenchSuite === s.suite;
+          const dim = state.activeBenchSuite && !isSel ? "0.42" : "1";
+          const fill = isSel ? "rgba(56,189,248,0.22)" : isInv ? "rgba(249,115,22,0.16)" : "rgba(16,185,129,0.10)";
+          const stroke = isSel ? "#38bdf8" : isInv ? "#f97316" : "rgba(16,185,129,0.42)";
+          const tip = s.target + " (" + s.status + "): " + s.summary + (s.triggeredBy?.length ? " | Triggered by: " + s.triggeredBy.slice(0, 4).join(", ") : " | Zero modified transitive inputs — replayed from cache.") + " | Click to filter table & chart.";
           return (
-            '<g data-tip="' + esc(tip) + '">' +
-            '<rect x="' + x + '" y="' + y + '" width="' + tileW + '" height="' + tileH + '" rx="8" fill="' + fill + '" stroke="' + stroke + '"/>' +
+            '<g class="bench-tile-g" data-bsuite="' + esc(s.suite) + '" data-tip="' + esc(tip) + '" opacity="' + dim + '">' +
+            '<rect x="' + x + '" y="' + y + '" width="' + tileW + '" height="' + tileH + '" rx="8" fill="' + fill + '" stroke="' + stroke + '" stroke-width="' + (isSel ? "2.1" : "1.1") + '"/>' +
             '<text x="' + (x + 11) + '" y="' + (y + 19) + '" fill="#f8fafc" font-size="11.5" font-weight="600" font-family="JetBrains Mono, monospace">' + esc(s.suite) + "</text>" +
-            '<text x="' + (x + 11) + '" y="' + (y + 34) + '" fill="' + (isInv ? "#fdba74" : "#6ee7b7") + '" font-size="10" font-family="JetBrains Mono, monospace">' +
+            '<text x="' + (x + 11) + '" y="' + (y + 34) + '" fill="' + (isSel ? "#7dd3fc" : isInv ? "#fdba74" : "#6ee7b7") + '" font-size="10" font-family="JetBrains Mono, monospace">' +
             (isInv ? "INVALIDATED (" + s.triggeredBy.length + " src)" : "CACHED · " + s.sourceCount + " srcs") + "</text>" +
             "</g>"
           );
@@ -1089,6 +1135,14 @@ export function buildClientScript() {
         .join("");
       $("#bench-matrix-svg").innerHTML =
         '<svg viewBox="0 0 ' + W + " " + H + '" width="100%" role="img" aria-label="Incremental benchmark suite invalidation matrix">' + tiles + "</svg>";
+      $$("[data-bsuite]", $("#bench-matrix-svg")).forEach((g) => {
+        g.addEventListener("click", () => {
+          const suite = g.getAttribute("data-bsuite");
+          state.activeBenchSuite = state.activeBenchSuite === suite ? null : suite;
+          renderPerformanceSection();
+          toast(state.activeBenchSuite ? "Filtered benchmarks to suite: " + state.activeBenchSuite : "Showing all benchmark suites");
+        });
+      });
     }
 
     // Honest Benchmark Methodology & Fairness Disclosures (benchmarks.smithers.sh protocol)
@@ -1109,8 +1163,11 @@ export function buildClientScript() {
       }
     }
 
-    // Benchmark Delta Butterfly Chart OR Log-Scale Measured Latency Lollipop Chart (never empty!)
-    const withDelta = (b.metrics || []).filter((m) => m.delta_pct !== null);
+    // Benchmark Delta Butterfly Chart OR Log-Scale Measured Latency Lollipop Chart (respects suite filter!)
+    const scopedMetrics = state.activeBenchSuite
+      ? (b.metrics || []).filter((m) => m.suite === state.activeBenchSuite)
+      : b.metrics || [];
+    const withDelta = scopedMetrics.filter((m) => m.delta_pct !== null);
     const chartRows = (withDelta.filter((m) => m.affected).length > 0 ? withDelta.filter((m) => m.affected) : withDelta).slice(0, 12);
 
     if (chartRows.length > 0) {
@@ -1150,8 +1207,10 @@ export function buildClientScript() {
         '<text x="' + (midX + 8) + '" y="14" text-anchor="start" fill="#fb7185" font-size="10" font-family="JetBrains Mono, monospace">Slower &rarr;</text>' +
         rowsSvg + "</svg>";
     } else {
-      const measured = (b.metrics || []).filter((m) => m.p50_ns > 0).slice(0, 10);
-      $("#bench-chart-title").textContent = "Measured Subsystem Latency (p50 → p95, Log Scale)";
+      const measured = scopedMetrics.filter((m) => m.p50_ns > 0).slice(0, 10);
+      $("#bench-chart-title").textContent = state.activeBenchSuite
+        ? "Measured Latency: " + state.activeBenchSuite + " (p50 → p95)"
+        : "Measured Subsystem Latency (p50 → p95, Log Scale)";
       $("#bench-chart-sub").textContent = "Lower is faster · Orange dot = median p50 · Sky bar = p50→p95 tail spread · Newly added or baseline reference suites";
       $("#bench-delta-badges").innerHTML = '<span class="pill pill-orange">' + measured.length + " plotted</span>";
 
@@ -1265,11 +1324,13 @@ export function buildClientScript() {
       ccPanel.classList.add("hidden");
     }
 
-    // Detailed Benchmark Table
-    const rows = (b.metrics || []).filter((m) => m.affected).slice(0, 28);
-    const displayRows = rows.length > 0 ? rows : (b.metrics || []).slice(0, 16);
+    // Detailed Benchmark Table (respects clicked suite tile!)
+    const rows = state.activeBenchSuite
+      ? scopedMetrics.slice(0, 40)
+      : scopedMetrics.filter((m) => m.affected).slice(0, 28);
+    const displayRows = rows.length > 0 ? rows : scopedMetrics.slice(0, 16);
     if (displayRows.length === 0) {
-      $("#bench-details-table").innerHTML = '<p class="panel-sub">No benchmark entries available.</p>';
+      $("#bench-details-table").innerHTML = '<p class="panel-sub">' + (state.activeBenchSuite ? 'No recorded measurements yet for suite <code>' + esc(state.activeBenchSuite) + "</code> (click tile again to clear filter)." : "No benchmark entries available.") + "</p>";
     } else {
       $("#bench-details-table").innerHTML =
         '<table class="data-table"><thead><tr><th>Suite</th><th>Benchmark</th><th class="num">p50</th><th class="num">p95</th><th class="num">Baseline p50</th><th class="num">Delta</th><th>Source</th></tr></thead><tbody>' +
@@ -1869,6 +1930,40 @@ export function buildClientScript() {
         ? '<div style="padding:8px 14px;background:var(--bg-card);border-top:1px solid var(--border);font-size:12px;color:var(--text-dim);">Showing excerpt (' + hunks.length + "/" + (file.hunks || []).length + ' hunks). <button type="button" class="cmd-chip jump-diff-btn" data-file="' + esc(file.path) + '">Open full diff</button></div>'
         : "";
 
+    let fnStripHtml = "";
+    const fc = file.functionChanges;
+    if (!compact && fc && (fc.items || []).length > 0) {
+      const nameCounts = new Map();
+      for (const fn of fc.items) nameCounts.set(fn.name, (nameCounts.get(fn.name) || 0) + 1);
+      const chips = fc.items
+        .slice(0, 10)
+        .map((fn) => {
+          const cls = fn.status === "added" ? "fn-chip-add" : fn.status === "removed" ? "fn-chip-rem" : "fn-chip-mod";
+          const sym = fn.status === "added" ? "+" : fn.status === "removed" ? "-" : "~";
+          const dispName = (nameCounts.get(fn.name) || 0) > 1 && fn.startLine ? fn.name + ":L" + fn.startLine : fn.name;
+          const lenStr =
+            fn.status === "added"
+              ? fn.linesAfter + "L"
+              : fn.status === "removed"
+                ? "-" + fn.linesBefore + "L"
+                : fn.linesDelta === 0
+                  ? fn.linesAfter + "L"
+                  : (fn.linesDelta > 0 ? "+" : "") + fn.linesDelta + "L";
+          const tip = fn.name + " (L" + (fn.startLine || 1) + ", " + fn.status + "): " + fn.linesBefore + "L -> " + fn.linesAfter + "L, complexity Δ " + (fn.complexityDelta > 0 ? "+" : "") + fn.complexityDelta + " (click to jump)";
+          return (
+            '<button type="button" class="fn-chip ' + cls + ' jump-diff-btn" data-file="' + esc(file.path) + '" data-line="' + (fn.startLine || 1) + '" data-tip="' + esc(tip) + '">' +
+            sym + esc(dispName) + ' <span style="opacity:0.75">(' + esc(lenStr) + ")</span></button>"
+          );
+        })
+        .join("");
+      fnStripHtml =
+        '<div class="fn-delta-strip">' +
+        '<span class="mono" style="font-size:10.5px;color:var(--text-dim);text-transform:uppercase;">Functions: +' + fc.addedCount + " / ~" + fc.modifiedCount + " / -" + fc.removedCount + "</span>" +
+        chips +
+        (fc.items.length > 10 ? '<span class="pill pill-muted">+' + (fc.items.length - 10) + " more</span>" : "") +
+        "</div>";
+    }
+
     return (
       '<div class="diff-viewer-card">' +
       '<div class="diff-viewer-head">' +
@@ -1881,6 +1976,7 @@ export function buildClientScript() {
       '<span class="add-num">+' + file.additions + '</span><span class="del-num">-' + file.deletions + "</span>" +
       '<button type="button" class="cmd-chip copy-cmd-btn" data-cmd="' + esc(file.path) + '">Copy path</button>' +
       "</div></div>" +
+      fnStripHtml +
       bodyHtml + truncNote + "</div>"
     );
   }
@@ -2118,6 +2214,80 @@ export function buildClientScript() {
     $("#info-drawer").classList.remove("hidden");
   }
 
+  function openFileInspector(filePath) {
+    const f = fileMap.get(filePath);
+    if (!f) return;
+    const body = $("#drawer-body");
+    const title = $("#drawer-title");
+    title.textContent = "Blast Radius & Symbol Inspector";
+
+    const b = f.blast || {};
+    const hd = f.healthDelta || null;
+    const fc = f.functionChanges || null;
+    const filePins = (T.formal?.smtPinsTouched || []).filter((p) => p.file === f.path);
+
+    const listPills = (arr, emptyMsg) =>
+      arr && arr.length > 0
+        ? '<div style="display:flex;flex-wrap:wrap;gap:5px;">' +
+          arr.map((p) => '<code style="font-size:11px;padding:3px 7px;border-radius:6px;background:var(--bg-code);border:1px solid var(--border);color:#cbd5e1;">' + esc(p) + "</code>").join("") +
+          "</div>"
+        : '<p style="margin:0;color:var(--text-dim);font-size:12px;">' + esc(emptyMsg) + "</p>";
+
+    const fnNameCounts = new Map();
+    for (const fn of fc?.items || []) fnNameCounts.set(fn.name, (fnNameCounts.get(fn.name) || 0) + 1);
+    const fnHtml =
+      fc && (fc.items || []).length > 0
+        ? '<h4>Changed Functions (+' + fc.addedCount + " added &middot; ~" + fc.modifiedCount + " modified &middot; -" + fc.removedCount + " removed)</h4>" +
+          '<div style="display:flex;flex-wrap:wrap;gap:6px;">' +
+          fc.items
+            .map((fn) => {
+              const cls = fn.status === "added" ? "fn-chip-add" : fn.status === "removed" ? "fn-chip-rem" : "fn-chip-mod";
+              const sym = fn.status === "added" ? "+" : fn.status === "removed" ? "-" : "~";
+              const dispName = (fnNameCounts.get(fn.name) || 0) > 1 && fn.startLine ? fn.name + ":L" + fn.startLine : fn.name;
+              return (
+                '<button type="button" class="fn-chip ' + cls + ' jump-diff-btn" data-file="' + esc(f.path) + '" data-line="' + (fn.startLine || 1) + '">' +
+                sym + esc(dispName) + " (" + fn.linesBefore + "L&rarr;" + fn.linesAfter + "L)</button>"
+              );
+            })
+            .join("") +
+          "</div>"
+        : "";
+
+    const pinHtml =
+      filePins.length > 0
+        ? '<h4>SMT Formal Pins in This File (' + filePins.length + ")</h4>" +
+          '<div style="display:flex;flex-wrap:wrap;gap:5px;">' +
+          filePins
+            .map((p) => '<button type="button" class="cmd-chip jump-diff-btn" data-file="' + esc(p.file) + '" data-line="' + (p.line || 1) + '">' + esc(p.functionName) + " [" + esc(p.status) + "]</button>")
+            .join("") +
+          "</div>"
+        : "";
+
+    body.innerHTML =
+      '<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:10px;">' +
+      '<code style="font-size:13px;color:#fff;word-break:break-all;">' + esc(f.path) + "</code>" +
+      '<button type="button" class="cta-primary jump-diff-btn" data-file="' + esc(f.path) + '">Open Diff &rarr;</button>' +
+      "</div>" +
+      '<div style="display:flex;flex-wrap:wrap;gap:6px;margin-bottom:12px;">' +
+      '<span class="pill pill-muted">' + esc(f.subsystemTitle) + "</span>" +
+      '<span class="pill pill-emerald">+' + f.additions + "</span>" +
+      '<span class="pill pill-danger">-' + f.deletions + "</span>" +
+      '<span class="pill pill-sky">' + (f.history?.churnCommits || 0) + " hist commits (" + esc(f.history?.topAuthor || "new") + ")</span>" +
+      (hd ? '<span class="pill ' + (hd.complexityDelta > 12 ? "pill-orange" : "pill-muted") + '">Complexity: ' + hd.complexityBefore + "&rarr;" + hd.complexityAfter + " · Max fn: " + hd.maxFnLinesAfter + "L</span>" : "") +
+      "</div>" +
+      fnHtml +
+      pinHtml +
+      "<h4>Direct Callers (" + (b.directCallersCount || 0) + (b.prodCallersCount != null ? " &mdash; " + b.prodCallersCount + " prod/ABI, " + (b.testCallersCount || 0) + " test/bench" : "") + ")</h4>" +
+      listPills(b.directCallers, "No direct callers detected in the static import graph.") +
+      "<h4>Upstream Imports (" + (b.directImportsCount || 0) + ")</h4>" +
+      listPills(b.directImports, "No internal repository imports.") +
+      "<h4>Transitive Dependents Sample (" + (b.transitiveDependentsCount || 0) + " total)</h4>" +
+      listPills(b.transitiveSample, "No transitive dependents beyond direct callers.");
+
+    $("#drawer-backdrop").classList.remove("hidden");
+    $("#info-drawer").classList.remove("hidden");
+  }
+
   function closeDrawer() {
     $("#drawer-backdrop").classList.add("hidden");
     $("#info-drawer").classList.add("hidden");
@@ -2295,6 +2465,9 @@ export function buildClientScript() {
       renderDiffExplorer();
     });
 
+    $("#inspect-active-file-btn")?.addEventListener("click", () => {
+      if (state.activeDiffFile) openFileInspector(state.activeDiffFile);
+    });
     $("#toggle-file-reviewed-btn")?.addEventListener("click", () => {
       if (!state.activeDiffFile) return;
       if (state.reviewedFiles.has(state.activeDiffFile)) state.reviewedFiles.delete(state.activeDiffFile);
@@ -2318,10 +2491,16 @@ export function buildClientScript() {
     $("#copy-pr-review-btn-2")?.addEventListener("click", copyPrReview);
     $("#download-receipt-btn")?.addEventListener("click", downloadReceipt);
 
-    // Event delegation for jump-to-diff, copy-cmd, info-btn
+    // Event delegation for jump-to-diff, inspect-file, copy-cmd, info-btn
     document.addEventListener("click", (e) => {
+      const inspect = e.target.closest(".inspect-file-btn");
+      if (inspect) {
+        openFileInspector(inspect.getAttribute("data-file"));
+        return;
+      }
       const jump = e.target.closest(".jump-diff-btn");
       if (jump) {
+        closeDrawer();
         jumpToDiff(jump.getAttribute("data-file"), jump.getAttribute("data-line"));
         return;
       }
@@ -2341,6 +2520,7 @@ export function buildClientScript() {
 
     // Global hover tooltip for [data-tip]
     const tipEl = $("#hover-tooltip");
+    const hideTip = () => tipEl && tipEl.classList.add("hidden");
     document.addEventListener("mouseover", (e) => {
       const target = e.target.closest("[data-tip]");
       if (!target || !tipEl) return;
@@ -2348,13 +2528,16 @@ export function buildClientScript() {
       tipEl.classList.remove("hidden");
       const rect = target.getBoundingClientRect();
       const left = Math.min(window.innerWidth - tipEl.offsetWidth - 14, Math.max(12, rect.left + rect.width / 2 - tipEl.offsetWidth / 2));
-      const top = rect.top > tipEl.offsetHeight + 18 ? rect.top - tipEl.offsetHeight - 10 : rect.bottom + 10;
+      const preferBelow = rect.top < 140 || rect.top <= tipEl.offsetHeight + 18;
+      const top = preferBelow ? rect.bottom + 10 : rect.top - tipEl.offsetHeight - 10;
       tipEl.style.left = left + "px";
-      tipEl.style.top = Math.max(10, top) + "px";
+      tipEl.style.top = Math.min(window.innerHeight - tipEl.offsetHeight - 10, Math.max(10, top)) + "px";
     });
     document.addEventListener("mouseout", (e) => {
-      if (e.target.closest("[data-tip]") && tipEl) tipEl.classList.add("hidden");
+      if (e.target.closest("[data-tip]")) hideTip();
     });
+    document.addEventListener("click", hideTip, true);
+    window.addEventListener("scroll", hideTip, { passive: true });
 
     // Keyboard shortcuts (/, ?, j, k, u, s, m, e, Esc)
     document.addEventListener("keydown", (e) => {

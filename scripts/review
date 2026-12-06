@@ -1,0 +1,16 @@
+#!/bin/sh
+set -eu
+ROOT="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
+
+if [ "$#" -eq 0 ]; then
+  exec node "$ROOT/tools/changeset_review.mjs" run
+fi
+
+case "$1" in
+  run|serve|init|check-config|collect|prompt|synthesize|render|help|--help|-h)
+    exec node "$ROOT/tools/changeset_review.mjs" "$@"
+    ;;
+  *)
+    exec node "$ROOT/tools/changeset_review.mjs" run "$@"
+    ;;
+esac

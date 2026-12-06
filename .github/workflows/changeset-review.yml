@@ -52,6 +52,14 @@ jobs:
             --trust "${SMITHERS_TRUST}" \
             --llm off \
             --artifact-url "https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+          node -e '
+            const fs = require("fs");
+            const htmlSize = fs.statSync(".smithers/reports/changeset-review/index.html").size;
+            const feed = JSON.parse(fs.readFileSync(".smithers/reports/changeset-review/review-feed.json", "utf8"));
+            if (htmlSize === 0 || htmlSize > 2 * 1024 * 1024) throw new Error("Unexpected HTML size: " + htmlSize);
+            if (feed.schemaVersion !== "smithers-changeset-review-feed.v1") throw new Error("Invalid feed schema");
+            console.log("Verified artifact:", htmlSize, "bytes, risk=" + feed.risk.composite + "/100");
+          '
           cat .smithers/reports/changeset-review/review-comment.md >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload Changeset Review Artifact Bundle

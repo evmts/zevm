@@ -1026,6 +1026,61 @@ table.data-table tbody tr:hover { background: rgba(148, 163, 184, 0.05); }
   border-radius: 5px;
   padding: 2px 7px;
 }
+.risk-contrib-bar {
+  display: flex;
+  height: 11px;
+  border-radius: 999px;
+  overflow: hidden;
+  background: rgba(148, 163, 184, 0.14);
+  margin-top: 10px;
+  gap: 2px;
+}
+.risk-contrib-seg {
+  height: 100%;
+  cursor: pointer;
+  transition: opacity 0.14s, transform 0.14s;
+  border: none;
+  padding: 0;
+}
+.risk-contrib-seg:hover, .risk-contrib-seg.active { opacity: 1; filter: brightness(1.22); }
+.risk-driver-box {
+  margin-top: 9px;
+  padding: 9px 12px;
+  border-radius: 8px;
+  background: var(--bg-card);
+  border: 1px solid var(--border);
+  font-size: 12px;
+  color: var(--text-muted);
+}
+.fn-delta-strip {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  padding: 9px 14px;
+  background: rgba(11, 16, 25, 0.85);
+  border-bottom: 1px solid var(--border);
+  font-size: 11.5px;
+}
+.fn-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--bg-card);
+  color: #e2e8f0;
+  cursor: pointer;
+}
+.fn-chip:hover { border-color: var(--accent); color: #fff; }
+.fn-chip-add { border-color: rgba(16, 185, 129, 0.45); color: #6ee7b7; }
+.fn-chip-mod { border-color: rgba(250, 204, 21, 0.42); color: #fde047; }
+.fn-chip-rem { border-color: rgba(244, 63, 94, 0.45); color: #fda4af; }
+.bench-tile-g { cursor: pointer; transition: opacity 0.15s; }
+.bench-tile-g:hover { opacity: 0.92; }
 .diff-inline-finding {
   background: rgba(249, 115, 22, 0.1);
   border-top: 1px solid rgba(249, 115, 22, 0.35);
@@ -1286,6 +1341,12 @@ export function renderChangesetReviewHtml(telemetry, narrative, config, markdown
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>${escapeHtml(pageTitle)}</title>
   <meta name="description" content="${escapeHtml(narrative.executive.tldr)}" />
+  <meta property="og:type" content="article" />
+  <meta property="og:title" content="${escapeHtml(pageTitle)}" />
+  <meta property="og:description" content="${escapeHtml(`${telemetry.risk.verdict.label} · Risk ${telemetry.risk.composite}/100 · ${narrative.executive.tldr}`)}" />
+  <meta name="twitter:card" content="summary" />
+  <meta name="twitter:title" content="${escapeHtml(pageTitle)}" />
+  <meta name="twitter:description" content="${escapeHtml(narrative.executive.tldr)}" />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Instrument+Serif:ital@0;1&family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600;700&display=swap" rel="stylesheet" />
@@ -1426,6 +1487,7 @@ export function renderChangesetReviewHtml(telemetry, narrative, config, markdown
             <div class="panel-badge-group" id="radar-badges"></div>
           </div>
           <div class="svg-wrap" id="risk-radar-svg"></div>
+          <div id="risk-contrib-host"></div>
         </div>
       </div>
       <div class="panel">
@@ -1455,7 +1517,7 @@ export function renderChangesetReviewHtml(telemetry, narrative, config, markdown
         <div class="panel-head">
           <div>
             <h3>Incremental Benchmark Suite Impact Matrix</h3>
-            <p class="panel-sub">Orange = invalidated by this changeset &middot; Emerald = untouched and replayed from Smithers cache &middot; Hover any tile for exact trigger files</p>
+            <p class="panel-sub">Orange = invalidated by this changeset &middot; Emerald = untouched and replayed from Smithers cache &middot; Click any tile to drill down into that suite</p>
           </div>
           <div class="panel-badge-group" id="bench-matrix-badges"></div>
         </div>
@@ -1624,6 +1686,7 @@ export function renderChangesetReviewHtml(telemetry, narrative, config, markdown
                 <button type="button" class="aud-btn active" data-diffmode="unified">Unified</button>
                 <button type="button" class="aud-btn" data-diffmode="split">Split</button>
               </div>
+              <button type="button" class="hdr-btn" id="inspect-active-file-btn" title="Inspect upstream imports, direct callers, transitive dependents, and function deltas">Inspect Blast</button>
               <button type="button" class="hdr-btn" id="toggle-file-reviewed-btn">Mark Reviewed</button>
             </div>
           </div>

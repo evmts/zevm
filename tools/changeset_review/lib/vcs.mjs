@@ -68,21 +68,31 @@ export function detectVcsKind(repoRoot, preferred = "auto") {
   throw new Error(`No .jj or .git repository found at ${repoRoot}`);
 }
 
+function jjArgs(args, { ignoreWorkingCopy = true } = {}) {
+  return ignoreWorkingCopy ? ["--no-pager", "--ignore-working-copy", ...args] : ["--no-pager", ...args];
+}
+
+function revReferencesWorkingCopy(expr) {
+  return typeof expr === "string" && expr.includes("@");
+}
+
 export function resolveRange(repoRoot, vcs, { base = null, head = null, rev = null, defaultBase = "main" } = {}) {
   if (vcs === "jj") {
     if (rev) {
-      const headInfo = jjCommitMeta(repoRoot, rev);
+      const iwc = !revReferencesWorkingCopy(rev);
+      const headInfo = jjCommitMeta(repoRoot, rev, { ignoreWorkingCopy: iwc });
       const baseRev = `${rev}-`;
-      const baseInfo = jjCommitMeta(repoRoot, baseRev);
+      const baseInfo = jjCommitMeta(repoRoot, baseRev, { ignoreWorkingCopy: true });
       return { base: baseInfo.commitId, head: headInfo.commitId, baseExpr: baseRev, headExpr: rev, baseInfo, headInfo };
     }
     if (base && head) {
-      const baseInfo = jjCommitMeta(repoRoot, base);
-      const headInfo = jjCommitMeta(repoRoot, head);
+      const iwc = !revReferencesWorkingCopy(base) && !revReferencesWorkingCopy(head);
+      const headInfo = jjCommitMeta(repoRoot, head, { ignoreWorkingCopy: iwc });
+      const baseInfo = jjCommitMeta(repoRoot, base, { ignoreWorkingCopy: true });
       return { base: baseInfo.commitId, head: headInfo.commitId, baseExpr: base, headExpr: head, baseInfo, headInfo };
     }
-    // Check whether working copy @ has changes; if empty, review @- against @--.
-    const wcEmpty = runCmd("jj", ["--no-pager", "log", "-r", "@", "--no-graph", "-T", "empty"], repoRoot, { allowFail: true });
+    // Snapshot working copy once when inspecting @, then use --ignore-working-copy for all read-only queries.
+    const wcEmpty = runCmd("jj", jjArgs(["log", "-r", "@", "--no-graph", "-T", "empty"], { ignoreWorkingCopy: false }), repoRoot, { allowFail: true });
     const isEmpty = wcEmpty.ok && wcEmpty.stdout.trim() === "true";
     const resolvedHeadExpr = head || (isEmpty ? "@-" : "@");
     let resolvedBaseExpr = base;
@@ -91,7 +101,7 @@ export function resolveRange(repoRoot, vcs, { base = null, head = null, rev = nu
         resolvedBaseExpr = "@--";
       } else {
         // Prefer defaultBase if it's an ancestor of head and distinct; otherwise @-
-        const probe = runCmd("jj", ["--no-pager", "log", "-r", `${defaultBase}..${resolvedHeadExpr}`, "--no-graph", "-T", 'commit_id ++ "\\n"'], repoRoot, { allowFail: true });
+        const probe = runCmd("jj", jjArgs(["log", "-r", `${defaultBase}..${resolvedHeadExpr}`, "--no-graph", "-T", 'commit_id ++ "\\n"'], { ignoreWorkingCopy: true }), repoRoot, { allowFail: true });
         if (probe.ok && probe.stdout.trim().length > 0) {
           resolvedBaseExpr = defaultBase;
         } else {
@@ -99,8 +109,8 @@ export function resolveRange(repoRoot, vcs, { base = null, head = null, rev = nu
         }
       }
     }
-    const baseInfo = jjCommitMeta(repoRoot, resolvedBaseExpr);
-    const headInfo = jjCommitMeta(repoRoot, resolvedHeadExpr);
+    const baseInfo = jjCommitMeta(repoRoot, resolvedBaseExpr, { ignoreWorkingCopy: true });
+    const headInfo = jjCommitMeta(repoRoot, resolvedHeadExpr, { ignoreWorkingCopy: true });
     return {
       base: baseInfo.commitId,
       head: headInfo.commitId,
@@ -125,7 +135,7 @@ export function resolveRange(repoRoot, vcs, { base = null, head = null, rev = nu
   return { base: baseInfo.commitId, head: headInfo.commitId, baseExpr, headExpr, baseInfo, headInfo };
 }
 
-function jjCommitMeta(repoRoot, revExpr) {
+function jjCommitMeta(repoRoot, revExpr, { ignoreWorkingCopy = true } = {}) {
   const tpl = [
     'commit_id',
     'change_id',
@@ -135,7 +145,7 @@ function jjCommitMeta(repoRoot, revExpr) {
     'committer.timestamp().format("%Y-%m-%dT%H:%M:%SZ")',
     'description.first_line()',
   ].join(' ++ "\\x1f" ++ ');
-  const res = runCmd("jj", ["--no-pager", "log", "-r", revExpr, "--no-graph", "--limit", "1", "-T", tpl], repoRoot);
+  const res = runCmd("jj", jjArgs(["log", "-r", revExpr, "--no-graph", "--limit", "1", "-T", tpl], { ignoreWorkingCopy }), repoRoot);
   const parts = res.stdout.trim().split("\x1f");
   return {
     commitId: parts[0] || "unknown",
@@ -181,7 +191,7 @@ export function listCommitsInRange(repoRoot, vcs, baseExpr, headExpr) {
     ].join(' ++ "\\x1f" ++ ') + ' ++ "\\x1e"';
     const res = runCmd(
       "jj",
-      ["--no-pager", "log", "-r", `(${baseExpr}..${headExpr})`, "--no-graph", "--reversed", "-T", tpl],
+      jjArgs(["log", "-r", `(${baseExpr}..${headExpr})`, "--no-graph", "--reversed", "-T", tpl]),
       repoRoot,
       { allowFail: true },
     );
@@ -255,7 +265,7 @@ export function getRawUnifiedDiff(repoRoot, vcs, baseExpr, headExpr) {
   if (vcs === "jj") {
     const res = runCmd(
       "jj",
-      ["--no-pager", "diff", "--git", "--from", baseExpr, "--to", headExpr],
+      jjArgs(["diff", "--git", "--from", baseExpr, "--to", headExpr]),
       repoRoot,
     );
     return res.stdout;
@@ -399,7 +409,7 @@ export function parseUnifiedDiff(diffText) {
 export function readFileAtRev(repoRoot, vcs, revExpr, relPath) {
   const norm = normalizeRelPath(relPath);
   if (vcs === "jj") {
-    const res = runCmd("jj", ["--no-pager", "file", "show", "-r", revExpr, norm], repoRoot, { allowFail: true });
+    const res = runCmd("jj", jjArgs(["file", "show", "-r", revExpr, norm]), repoRoot, { allowFail: true });
     return res.ok ? res.stdout : null;
   }
   const res = runCmd("git", ["show", `${revExpr}:${norm}`], repoRoot, { allowFail: true });
@@ -431,7 +441,7 @@ export function collectBehavioralHistory(
     ].join(' ++ "\\x1f" ++ ') + ' ++ "\\x1e"';
     const res = runCmd(
       "jj",
-      ["--no-pager", "log", "-r", `ancestors(${baseExpr}, ${lookbackCommits})`, "--no-graph", "-T", tpl],
+      jjArgs(["log", "-r", `ancestors(${baseExpr}, ${lookbackCommits})`, "--no-graph", "-T", tpl]),
       repoRoot,
       { allowFail: true },
     );

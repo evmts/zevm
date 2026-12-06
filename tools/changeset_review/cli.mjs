@@ -24,6 +24,7 @@ import {
 } from "./lib/config.mjs";
 import { renderChangesetReviewHtml } from "./lib/render_html.mjs";
 import { buildFactoryFeedPayload, renderMarkdownSummary } from "./lib/render_outputs.mjs";
+import { createReviewHttpServer } from "./lib/server.mjs";
 import { buildLlmPrompt, synthesizeNarrative } from "./lib/synthesize.mjs";
 
 function parseArgs(argv) {
@@ -94,6 +95,9 @@ Commands:
   prompt          Emit the LLM synthesis prompt pack from telemetry
   synthesize      Synthesize changeset-narrative.v1 JSON from telemetry
   render          Render HTML/Markdown/Feed outputs from telemetry + narrative JSON
+  serve           Build the interactive artifact and start a local HTTP preview server
+    --port <n>                Listen port (default: 4173)
+    --host <addr>             Bind host (default: 127.0.0.1)
 `);
 }
 
@@ -236,7 +240,7 @@ export function runCli(argv = process.argv.slice(2), cwd = process.cwd()) {
     return 0;
   }
 
-  if (command === "render" || command === "run") {
+  if (command === "render" || command === "run" || command === "serve") {
     let telemetry;
     let config;
     let narrative;
@@ -299,6 +303,19 @@ export function runCli(argv = process.argv.slice(2), cwd = process.cwd()) {
         `  Feed    : ${path.relative(repoRoot, outFeed)}`,
       ].join("\n"),
     );
+
+    if (command === "serve") {
+      const port = Number(flags.port || 4173);
+      const host = typeof flags.host === "string" ? flags.host : "127.0.0.1";
+      const server = createReviewHttpServer({ html, telemetry, narrative, markdown, feed });
+      server.listen(port, host, () => {
+        const addr = server.address();
+        const actualPort = typeof addr === "object" && addr ? addr.port : port;
+        console.log(`\nServing interactive Changeset Review at http://${host}:${actualPort}/`);
+        console.log(`  JSON APIs: /api/telemetry.json  /api/narrative.json  /api/review-feed.json  /api/review-comment.md  /health`);
+        console.log("  Press Ctrl+C to stop.");
+      });
+    }
     return 0;
   }
 

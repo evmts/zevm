@@ -15,6 +15,7 @@ import {
   classifyFileCategory,
   classifySubsystem,
   computeBlastRadius,
+  computeFunctionDiff,
   detectLanguage,
   findTestAndFuzzPairing,
   scanDiffHazards,
@@ -162,6 +163,7 @@ export function collectChangesetTelemetry(
         : null;
 
     const { perfHazards, allocatorSignals } = scanDiffHazards(df, config);
+    const functionChanges = shouldAnalyzeCode ? computeFunctionDiff(beforeMetrics, afterMetrics, df) : null;
     const testPairing = findTestAndFuzzPairing(repoRoot, rel, touchedSet, importGraph);
 
     // Match triggered specialist lenses
@@ -204,6 +206,7 @@ export function collectChangesetTelemetry(
         lastTouchedDate: null,
       },
       healthDelta,
+      functionChanges,
       perfHazards,
       allocatorSignals,
       testPairing,

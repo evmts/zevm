@@ -4,11 +4,12 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { runCli } from "../cli.mjs";
-import { analyzeSourceMetrics, buildRepoImportGraph, computeBlastRadius, scanDiffHazards } from "../lib/code_analysis.mjs";
+import { analyzeSourceMetrics, buildRepoImportGraph, computeBlastRadius, computeFunctionDiff, scanDiffHazards } from "../lib/code_analysis.mjs";
 import { collectChangesetTelemetry } from "../lib/collect.mjs";
 import { generateConfigForRepo, loadReviewConfig, validateConfig } from "../lib/config.mjs";
 import { renderChangesetReviewHtml } from "../lib/render_html.mjs";
 import { buildFactoryFeedPayload, renderMarkdownSummary } from "../lib/render_outputs.mjs";
+import { createReviewHttpServer } from "../lib/server.mjs";
 import {
   buildLensPrompt,
   extractJsonObject,
@@ -342,6 +343,74 @@ test("CLI subcommands check-config and HTML v2 interactive anchors render cleanl
   assert.ok(html.includes('id="shortcuts-modal"'), "HTML should include keyboard shortcuts modal");
   assert.ok(html.includes('id="tour-progress-wrap"'), "HTML should include walkthrough progress bar");
   assert.ok(html.includes('id="bench-fairness-host"'), "HTML should include benchmark fairness disclosures host");
+  assert.ok(html.includes('id="risk-contrib-host"'), "HTML should include weighted risk contribution waterfall host");
+  assert.ok(html.includes('id="inspect-active-file-btn"'), "HTML should include Blast-Radius Inspector trigger");
   assert.ok(html.includes("data-new-line="), "Client diff renderer should tag rows with data-new-line for exact jumps");
   assert.ok(html.includes("Layer 4 — Zean Zig-AIR"), "HTML should include Layer 4 Zean verification row");
+  assert.ok(html.includes('property="og:title"'), "HTML should include OpenGraph metadata");
+});
+
+test("computeFunctionDiff accurately tracks added, modified, and removed Zig functions", () => {
+  const { config } = loadReviewConfig(REPO_ROOT);
+  const beforeSrc = [
+    "pub fn keptAndGrown(x: u64) u64 {",
+    "    return x + 1;",
+    "}",
+    "fn removedHelper() void {",
+    "    return;",
+    "}",
+  ].join("\n");
+  const afterSrc = [
+    "pub fn keptAndGrown(x: u64) u64 {",
+    "    if (x == 0) return 0;",
+    "    return x + 2;",
+    "}",
+    "pub fn addedKernel(a: u64, b: u64) u64 {",
+    "    return a + b;",
+    "}",
+  ].join("\n");
+  const bm = analyzeSourceMetrics(beforeSrc, "src/sample.zig", config);
+  const am = analyzeSourceMetrics(afterSrc, "src/sample.zig", config);
+  const diff = computeFunctionDiff(bm, am, { hunks: [] });
+  assert.equal(diff.addedCount, 1);
+  assert.equal(diff.modifiedCount, 1);
+  assert.equal(diff.removedCount, 1);
+  assert.equal(diff.items.find((x) => x.name === "addedKernel")?.status, "added");
+  assert.equal(diff.items.find((x) => x.name === "keptAndGrown")?.linesDelta, 1);
+  assert.equal(diff.items.find((x) => x.name === "removedHelper")?.status, "removed");
+});
+
+test("createReviewHttpServer serves interactive HTML, JSON APIs, Markdown, and health endpoint", async () => {
+  const server = createReviewHttpServer({
+    html: "<!doctype html><title>Demo</title>",
+    telemetry: { repo: { slug: "evmts/zevm" }, vcs: { base: { shortSha: "aaaa1111" }, head: { shortSha: "bbbb2222" } }, risk: { composite: 42, verdict: { code: "needs-verification" } } },
+    narrative: { engine: { mode: "llm" } },
+    markdown: "# Review",
+    feed: { schemaVersion: "smithers-changeset-review-feed.v1" },
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address();
+  try {
+    const base = `http://127.0.0.1:${port}`;
+    const [rHtml, rHealth, rFeed, rMd, r404] = await Promise.all([
+      fetch(`${base}/`),
+      fetch(`${base}/health`),
+      fetch(`${base}/api/review-feed.json`),
+      fetch(`${base}/api/review-comment.md`),
+      fetch(`${base}/nonexistent`),
+    ]);
+    assert.equal(rHtml.status, 200);
+    assert.ok((await rHtml.text()).includes("<!doctype html>"));
+    assert.equal(rHealth.status, 200);
+    const health = await rHealth.json();
+    assert.equal(health.ok, true);
+    assert.equal(health.riskComposite, 42);
+    assert.equal(rFeed.status, 200);
+    assert.equal((await rFeed.json()).schemaVersion, "smithers-changeset-review-feed.v1");
+    assert.equal(rMd.status, 200);
+    assert.ok((await rMd.text()).includes("# Review"));
+    assert.equal(r404.status, 404);
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
 });

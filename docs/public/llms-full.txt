@@ -2122,9 +2122,9 @@ Every pull request or revision range produces four synchronized outputs:
 ## What Every Review Artifact Analyzes
 
 - **First-Time Reader Onboarding:** Plain-English briefing, Before / After / Honest Tradeoffs cards, an interactive layered System Architecture Map highlighting touched and 1-hop impacted layers, a contextual domain glossary decoding repo jargon inline, and an instant `First-Time` vs `Maintainer` perspective toggle (`M` shortcut).
-- **Stacked Commit Filtering & Static Blast Radius:** Multi-commit ranges render clickable stacked commit filter chips (Graphite-style) across the File Impact Matrix and Diff Explorer. A multi-language static import graph (`@import`, `import`/`require`, `#include`) traces upstream dependencies, 1-hop callers, transitive dependents, and reached public surfaces alongside a transparent 7-axis risk radar (`Scope`, `Blast Radius`, `Safety & Consensus`, `Performance`, `Code Health`, `Verification Gap`, `Governance & Trust`).
-- **Incremental Performance, Regimes & Footprint:** Maps modified files against exact `bench/*/PACKAGE.ts` closures or config-declared suite globs, compares p50/p95 latencies against baselines or published bare-metal receipts (`docs/public/benchmarks/evm2-linux.json`), surfaces `benchmarks.smithers.sh`-style Methodology & Fairness Disclosures (including honest peer-win context), checks WASM/binary artifact budgets, and scans hot paths for allocation hazards.
-- **Code Health, TigerStyle & Uphill Lighthouse:** 7-category Uphill Lighthouse gauges, log-scale before-vs-after function-length slopes against the 70-line TigerStyle bound, cognitive complexity deltas, safety pattern checks (`@panic`, `unreachable`, `std.debug.assert`, empty `catch {}`, `std.debug.print`), and Zig allocator cleanup signals.
+- **Stacked Commit Filtering, Blast-Radius Inspector & Risk Waterfall:** Multi-commit ranges render clickable stacked commit filter chips (Graphite-style) across the File Impact Matrix and Diff Explorer. A multi-language static import graph (`@import`, `import`/`require`, `#include`) traces upstream dependencies, 1-hop callers (prod/ABI vs test/bench), transitive dependents, and reached public surfaces alongside a transparent 7-axis risk radar, an interactive weighted risk contribution bar, and a slide-out **Blast-Radius & Symbol Inspector** for any file.
+- **Incremental Performance, Regimes & Suite Drill-Down:** Maps modified files against exact `bench/*/PACKAGE.ts` closures or config-declared suite globs (click any suite tile to drill down into its chart and table), compares p50/p95 latencies against baselines or published bare-metal receipts (`docs/public/benchmarks/evm2-linux.json`), surfaces `benchmarks.smithers.sh`-style Methodology & Fairness Disclosures (including honest peer-win context), checks WASM/binary artifact budgets, and scans hot paths for allocation hazards.
+- **Code Health, TigerStyle & Uphill Lighthouse:** 7-category Uphill Lighthouse gauges, log-scale before-vs-after function-length slopes against the 70-line TigerStyle bound, symbol-level added/modified/removed function deltas, cognitive complexity deltas, safety pattern checks (`@panic`, `unreachable`, `std.debug.assert`, empty `catch {}`, `std.debug.print`), and Zig allocator cleanup signals.
 - **CodeScene Behavioral Hotspots & Bus Factor:** Historical commit churn vs complexity scatter quadrant with single-author vs shared-ownership bus-factor summary, plus temporal co-change coupling to catch historically paired companion files that may have been forgotten.
 - **Multi-Lens LLM Synthesis + Evidence Grounding:** Supports single-pass or `--llm-strategy multi-lens` specialist fan-out + critique/pruning passes across `claude`, `claude-rr`, `codex`, and `codex-rr`. Every LLM finding is verified against real diff hunks (hallucinated non-diff paths are automatically pruned, lines are hunk-anchored, and deterministic SMT/safety/policy hard gates are guaranteed never to be dropped).
 - **4-Layer Formal Proofs & Governance:** SHA-256 SMT model pin overlap detection (`verify/smt/model_pins.json` + `.smt2` proof counts), Lean 4 zero-sorry verification, LLVM 20 IR kernel tracking, Zean Zig-AIR verification units, native fuzz targets, release qualification assertion map hits, `.smithers/FACTORY.ts` protected paths, native upstream pin diffs, and config-driven Smithers CI cache hit-rate waterfall.
@@ -2146,18 +2146,21 @@ node tools/changeset_review.mjs check-config --all-presets
 scripts/smthrs ci //:review-config-check //:changeset-review-test
 
 # Generate a full review artifact for a specific commit or multi-commit stack
-node tools/changeset_review.mjs run --rev 0acdb53e
-node tools/changeset_review.mjs run --base main --head @
+scripts/review --rev 0acdb53e
+scripts/review --base main --head @
+
+# Launch a zero-dependency local HTTP preview server + JSON APIs (/, /api/telemetry.json, /health)
+scripts/review serve --rev @ --port 4173
 
 # Run with live multi-lens LLM synthesis + evidence grounding (claude, claude-rr, codex, codex-rr, or auto)
-node tools/changeset_review.mjs run --rev @ --llm auto --llm-strategy multi-lens
-node tools/changeset_review.mjs run --rev @ --narrative .smithers/reports/changeset-review/narrative.json
+scripts/review --rev @ --llm auto --llm-strategy multi-lens
+scripts/review --rev @ --narrative .smithers/reports/changeset-review/narrative.json
 
 # Run directly against Guillotine using the bundled Guillotine preset
-node tools/changeset_review.mjs run --repo ../Guillotine --config tools/changeset_review/presets/guillotine.review.config.json
+scripts/review --repo ../Guillotine --config tools/changeset_review/presets/guillotine.review.config.json
 
-# Bootstrap config in another repository
-node tools/changeset_review.mjs init --preset auto --write
+# Bootstrap config in another repository (see tools/changeset_review/SPEC.md for full schema contracts)
+scripts/review init --preset auto --write
 ```
 
 ---

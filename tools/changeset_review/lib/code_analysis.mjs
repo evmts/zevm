@@ -362,11 +362,21 @@ export function computeBlastRadius(graph, changedFiles, config) {
     }
     for (const imp of directImports) upstreamSet.add(imp);
 
+    const callerWeight = (p) => {
+      const cat = classifyFileCategory(p);
+      return cat === "prod" || cat === "abi" ? 0 : cat === "tooling" ? 1 : cat === "bench" ? 2 : 3;
+    };
+    const sortedCallers = [...directCallers].sort((a, b) => callerWeight(a) - callerWeight(b) || a.localeCompare(b));
+    const prodCallersCount = directCallers.filter((c) => ["prod", "abi"].includes(classifyFileCategory(c))).length;
+    const testCallersCount = directCallers.filter((c) => ["test", "bench", "formal"].includes(classifyFileCategory(c))).length;
+
     perFile[rel] = {
       directImportsCount: directImports.length,
-      directImports: directImports.slice(0, 12),
+      directImports: directImports.slice(0, 14),
       directCallersCount: directCallers.length,
-      directCallers: directCallers.slice(0, 15),
+      prodCallersCount,
+      testCallersCount,
+      directCallers: sortedCallers.slice(0, 18),
       transitiveDependentsCount: transitive.size,
       transitiveSample: [...transitive].slice(0, 20),
     };
@@ -729,6 +739,83 @@ export function analyzeSourceMetrics(text, filePath, config) {
     inlineTestCount,
     forbiddenHits,
     functions,
+  };
+}
+
+/**
+ * Compute symbol-level Added / Modified / Removed functions between base and head.
+ */
+export function computeFunctionDiff(beforeMetrics, afterMetrics, diffFile) {
+  const beforeFns = beforeMetrics?.functions ?? [];
+  const afterFns = afterMetrics?.functions ?? [];
+  if (beforeFns.length === 0 && afterFns.length === 0) return null;
+
+  const beforeMap = new Map();
+  for (const fn of beforeFns) {
+    if (!beforeMap.has(fn.name)) beforeMap.set(fn.name, fn);
+  }
+  const afterMap = new Map();
+  for (const fn of afterFns) {
+    if (!afterMap.has(fn.name)) afterMap.set(fn.name, fn);
+  }
+
+  const changedNewLines = [];
+  for (const h of diffFile?.hunks ?? []) {
+    for (const ln of h.lines ?? []) {
+      if (ln.type === "add" && ln.newLine != null) changedNewLines.push(ln.newLine);
+      else if (ln.type === "del" && h.newStart != null) changedNewLines.push(h.newStart);
+    }
+  }
+  const overlapsDiff = (fn) => changedNewLines.some((n) => n >= fn.startLine && n <= fn.endLine);
+
+  const items = [];
+  for (const fn of afterFns) {
+    const prev = beforeMap.get(fn.name);
+    if (!prev) {
+      items.push({
+        name: fn.name,
+        status: "added",
+        linesBefore: 0,
+        linesAfter: fn.lines,
+        linesDelta: fn.lines,
+        complexityDelta: fn.complexity,
+        startLine: fn.startLine,
+      });
+    } else if (fn.lines !== prev.lines || fn.complexity !== prev.complexity || overlapsDiff(fn)) {
+      items.push({
+        name: fn.name,
+        status: "modified",
+        linesBefore: prev.lines,
+        linesAfter: fn.lines,
+        linesDelta: fn.lines - prev.lines,
+        complexityDelta: fn.complexity - prev.complexity,
+        startLine: fn.startLine,
+      });
+    }
+  }
+  for (const fn of beforeFns) {
+    if (!afterMap.has(fn.name)) {
+      items.push({
+        name: fn.name,
+        status: "removed",
+        linesBefore: fn.lines,
+        linesAfter: 0,
+        linesDelta: -fn.lines,
+        complexityDelta: -fn.complexity,
+        startLine: fn.startLine,
+      });
+    }
+  }
+
+  if (items.length === 0) return null;
+  const order = { added: 0, modified: 1, removed: 2 };
+  items.sort((a, b) => order[a.status] - order[b.status] || Math.abs(b.linesDelta) - Math.abs(a.linesDelta));
+
+  return {
+    addedCount: items.filter((x) => x.status === "added").length,
+    modifiedCount: items.filter((x) => x.status === "modified").length,
+    removedCount: items.filter((x) => x.status === "removed").length,
+    items: items.slice(0, 16),
   };
 }
 
