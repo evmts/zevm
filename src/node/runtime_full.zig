@@ -12,7 +12,7 @@ const zevm_build_options = @import("zevm_build_options");
 const log = @import("../log.zig");
 const runtime_mod = @import("runtime.zig");
 
-pub const enabled = !zevm_build_options.light_only_wasm and !builtin.target.cpu.arch.isWasm();
+pub const enabled = !zevm_build_options.light_only_wasm and !builtin.target.cpu.arch.isWasm() and @sizeOf(usize) >= 8;
 
 const lsm = if (enabled) @import("../lsm/root.zig") else struct {};
 const native_exec = if (enabled) @import("../platform/native/executor.zig") else struct {};

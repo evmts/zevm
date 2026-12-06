@@ -1460,6 +1460,7 @@ fn addSecp256k1Library(
             .target = target,
             .optimize = if (optimize == .Debug) .ReleaseSafe else optimize,
             .link_libc = true,
+            .pic = if (target.result.cpu.arch == .wasm32 or target.result.os.tag == .windows) null else true,
         }),
     });
     const is_wasm = target.result.cpu.arch == .wasm32;

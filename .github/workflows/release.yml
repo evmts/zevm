@@ -110,6 +110,19 @@ jobs:
           architecture: ${{ matrix.node_arch }}
       - name: Install Rust target
         run: rustup target add "${{ matrix.rust }}"
+      - name: Configure cross-compiling C/asm toolchain via zig cc
+        if: "endsWith(matrix.platform, '-musl') || startsWith(matrix.platform, 'freebsd-')"
+        run: |
+          cc_wrapper="$RUNNER_TEMP/zig-cc-${{ matrix.zig }}.sh"
+          printf '#!/usr/bin/env bash\nexec zig cc -target %s "$@"\n' "${{ matrix.zig }}" > "$cc_wrapper"
+          chmod +x "$cc_wrapper"
+          ar_wrapper="$RUNNER_TEMP/zig-ar.sh"
+          printf '#!/usr/bin/env bash\nexec zig ar "$@"\n' > "$ar_wrapper"
+          chmod +x "$ar_wrapper"
+          rust_key="${{ matrix.rust }}"
+          rust_key="${rust_key//-/_}"
+          echo "CC_${rust_key}=${cc_wrapper}" >> "$GITHUB_ENV"
+          echo "AR_${rust_key}=${ar_wrapper}" >> "$GITHUB_ENV"
       - name: Install Node import library
         if: runner.os == 'Windows'
         env:
