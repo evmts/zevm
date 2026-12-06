@@ -4,7 +4,39 @@ Full raw JSON samples, per-round host loads, min–max spreads, and `zevm_teleme
 
 ## Full-Node `flat_lsm` vs Nethermind, Reth & Geth
 
-Recorded `2026-12-06` on bare-metal `x86_64` Linux (48 CPUs) using sealed Geth v1.17.12 `ExecutionPayloadV3` blocks. Every client validates every block's state root, receipts root, and block hash on disk.
+Recorded `2026-12-06` on bare-metal `x86_64` Linux (48 CPUs, AMD EPYC 7443P) using sealed Geth v1.17.12 `ExecutionPayloadV3` blocks. Every client validates every block's state root, receipts root, and block hash on disk with **0-diff canonical consensus**.
+
+An interactive dark-editorial benchmark dashboard comparing all workloads, per-stage nanosecond flame bars, JSON-RPC throughput, and 0-diff `stateRoot` parity witnesses lives in [`evmts/evm-client-benchmarks`](https://github.com/evmts/evm-client-benchmarks) (`site/public/index.html`).
+
+### Wave-2b On-Disk 12-Workload Suite (`evm-client-benchmarks`, 3-round medians, 0-diff `headStateRoot`)
+
+All 4 clients verified **13/13 `VALID` payloads** to identical `headHash` (`0x20d943e2...af8c75`) and `headStateRoot` (`0xb2602a3a...061dae6`):
+
+| Workload (`newPayload` / `NP+FCU` MGas/s) | ZEVM `flat_lsm` | Nethermind v2.3.0 | Reth v2.11.0 | Geth v1.17.12 |
+| --- | ---: | ---: | ---: | ---: |
+| `compute_keccak_alu` | **367.8** / **361.6** | 333.5 / 314.0 | 54.5 / 53.7 | 92.2 / 90.6 |
+| `erc20_500tx` | **1,056.1** / **868.5** | 153.8 / 152.3 | 178.5 / 173.6 | 297.5 / 111.7 |
+| `storage_cold_1200slots` | **3,888.6** / **2,278.3** | 649.5 / 634.4 | 176.7 / 169.2 | 225.9 / 152.2 |
+| `eth_transfers_1000tx` | **960.1** / **830.1** | 427.9 / 372.9 | 74.0 / 59.9 | 85.1 / 72.0 |
+| `precompile_ecrecover_4k` | **89.4** / **89.0** | 64.7 / 33.5 | 32.8 / 32.7 | 56.3 / 55.5 |
+| `precompile_modexp256_5k` | **182.1** / **179.1** | 43.5 / 42.6 | 141.9 / 140.0 | 30.5 / 30.0 |
+| `precompile_bn254mul_2k` | 166.5 / 164.6 | **194.2** / **189.3** | 81.7 / 81.3 | 135.5 / 84.2 |
+| `erc20_500tx_warm` | **1,044.4** / **872.8** | 336.7 / 295.9 | 391.0 / 358.2 | 99.7 / 88.3 |
+| `prestate_accounts_1000tx` | **832.5** / **633.7** | 365.1 / 354.2 | 215.6 / 209.7 | 94.7 / 77.7 |
+| `prestate_erc20_500tx` | **969.8** / **728.1** | 307.8 / 286.3 | 214.3 / 207.0 | 364.6 / 321.6 |
+| `cold_accounts_1000tx` | **739.8** / **563.9** | 306.0 / 287.9 | 364.5 / 337.0 | 184.8 / 168.5 |
+| `cold_erc20_500tx` | **910.3** / **679.4** | 291.8 / 278.4 | 290.2 / 276.9 | 75.8 / 73.2 |
+| **12-Workload Geomean** | **601.3** / **496.5** | 222.8 / 199.7 | 145.6 / 138.0 | 115.6 / 92.7 |
+
+ZEVM `flat_lsm` wins **11 of 12** Engine API workloads (**2.70×** Nethermind, **4.13×** Reth, **5.20×** Geth geometric mean on `engine_newPayloadV3`) and **5 of 5** concurrent JSON-RPC workloads:
+
+| Concurrent JSON-RPC (Wave-2b on-disk, 8 workers) | ZEVM `flat_lsm` | Nethermind v2.3.0 | Reth v2.11.0 | Geth v1.17.12 |
+| --- | ---: | ---: | ---: | ---: |
+| `eth_chainId` | **94,063 RPS** (`71 µs` p50) | 2,225 RPS | 5,664 RPS | 3,889 RPS |
+| `eth_getBalance` | **77,183 RPS** (`81 µs` p50) | 1,955 RPS | 3,154 RPS | 2,444 RPS |
+| `eth_call_erc20_balanceOf` | **37,872 RPS** (`206 µs` p50) | 1,356 RPS | 2,514 RPS | 2,411 RPS |
+| `eth_getBlockByNumber` | **26,669 RPS** (`268 µs` p50) | 3,602 RPS | 1,895 RPS | 997 RPS |
+| `eth_getLogs_erc20` | **315 RPS** (`21.6 ms` p50) | 9 RPS | 33 RPS | 18 RPS |
 
 ### 20k-Account / 20k-ERC-20-Holder Prestate & Cold Restart (`disk-cold-r2.json`, 2-round medians)
 

@@ -36,15 +36,18 @@ chmod 600 ./jwt.hex
 ./zig-out/bin/zevm \
   --network mainnet \
   --sync-mode snap \
-  --cache-mb 4096 \
+  --cache-mb 8192 \
+  --max-peers 80 \
   --engine-host 127.0.0.1 \
   --engine-port 8551 \
   --authrpc.jwtsecret ./jwt.hex \
+  --metrics-host 127.0.0.1 \
+  --metrics-port 6060 \
   --p2p-port 30303 \
   --snap
 ```
 
-By default `--network mainnet` stores its chain and state on disk at `~/.zevm/mainnet` (or `$XDG_DATA_HOME/zevm/mainnet`). Pass `--datadir /path/to/data` to pick a custom location, or `--in-memory` for an ephemeral test run.
+By default `--network mainnet` stores its chain and state on disk at `~/.zevm/mainnet` (or `$XDG_DATA_HOME/zevm/mainnet`). On POSIX hosts ZEVM automatically raises its soft `RLIMIT_NOFILE` limit up to `262,144` (within the OS hard limit) and runs lock-free background LSM compaction. Pass `--datadir /path/to/data` to pick a custom location, or `--in-memory` for an ephemeral test run.
 
 ### Full sync from genesis (with `era1` pre-Merge history)
 
@@ -103,6 +106,15 @@ Enabling the Engine API listener automatically disables dev-only RPC methods (`a
 | `--history-retention <blocks\|all>` | — | `10064` | Reverse state pre-images retained for past-block reads (`0` disables, `all` archives) |
 | `--engine-port <u16>` | `engineRpc.port` | off (`8551`) | Authenticated Engine API listener |
 | `--p2p-port <u16>` | `mode.trusted.p2pPort` | off (`30303`) | devp2p RLPx (`eth/68`, `eth/69`, `snap/1`) + `discv4` UDP port |
+| `--max-peers <u32>` | `mode.trusted.maxPeers` | `25` | Maximum concurrent devp2p peers (`80` recommended for Mainnet snap sync) |
+| `--metrics-host` / `--metrics-port` | `observability.metrics*` | loopback / off (`6060`) | Dedicated observability server (`/metrics`, `/healthz`, `/readyz`, `/debug/telemetry`, `/debug/storage`, `/debug/otlp`) |
+| `--shadow-rpc-url <url>` | `observability.shadowRpcUrl` | off | Live side-by-side Geth shadow-diff mode; exits `134` on divergence (`135` on transport failure) with redacted crash artifact |
+
+## 5. Observability, Live Geth Shadow Mode & Native MCP
+
+- **Prometheus, Readiness & Stage Profiling:** Start with `ZEVM_PROFILE=1` and `--metrics-port 6060` to expose Prometheus `0.0.4` gauges/counters/histograms across all 16 block-execution and RPC stages (`/metrics`), Kubernetes liveness/readiness probes (`/healthz`, `/readyz`), per-block nanosecond stage profiles (`/debug/telemetry`), `FlatDb`/LSM cache stats (`/debug/storage`), and OTLP/HTTP trace export (`ZEVM_OTLP_ENDPOINT` / `/debug/otlp`).
+- **Live Geth Fail-Fast Shadow Mode:** Pass `--shadow-rpc-url http://127.0.0.1:18545 --shadow-fail-fast --shadow-dump-dir ./shadow-diffs` (plus `--shadow-engine-url` and `--shadow-engine-jwtsecret` for Engine API mirroring) to compare every JSON-RPC and Engine API response against a live Geth instance and abort violently (`exit(134)` on canonical diff, `exit(135)` on upstream failure) after writing a redacted `0600` JSON diff artifact.
+- **Native MCP Server & Agent Skill:** Run `zevm mcp --rpc-url http://127.0.0.1:8545 --metrics-url http://127.0.0.1:6060` (or `--read-only` to hide mutating tools) for JSON-RPC 2.0 stdio Model Context Protocol integration, paired with the agent skill at [`skills/zevm/SKILL.md`](https://github.com/evmts/zevm/blob/main/skills/zevm/SKILL.md).
 
 ## Hardware & Memory Expectations
 
