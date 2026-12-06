@@ -717,6 +717,7 @@ pub fn buildBlockWithOptions(
     errdefer freeExecutionRequests(allocator, execution_requests);
     if (prague_rules) execution_requests = try encodeExecutionRequests(allocator, effective_requests);
 
+    const stor_before = if (prof) |p| p.storage_roots_ns else 0;
     const t_state_root = if (prof != null) telemetry.nowNs() else 0;
     const state_root = if (!zevm_build_options.light_only_wasm and options.state_root_hook != null)
         try options.state_root_hook.?.compute(options.state_root_hook.?.ctx, allocator, sm)
@@ -727,7 +728,8 @@ pub fn buildBlockWithOptions(
         });
     if (prof) |p| {
         const sr_total = telemetry.elapsedNs(t_state_root);
-        p.state_root_ns +|= sr_total -| p.storage_roots_ns;
+        const stor_delta = p.storage_roots_ns -| stor_before;
+        p.state_root_ns +|= sr_total -| stor_delta;
     }
     if (options.state_root) |expected_state_root| {
         if (!std.mem.eql(u8, &state_root, &expected_state_root)) return error.InvalidStateRoot;

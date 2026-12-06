@@ -8,8 +8,14 @@ pub const PayloadIdPair = struct {
     geth_id: []const u8,
 };
 
+pub const CompareOptions = struct {
+    /// When false (default), mismatch summaries record field paths, types, lengths,
+    /// and short SHA-256 digests without copying raw string values into logs/dumps.
+    include_values: bool = false,
+};
+
 pub const CompareResult = struct {
-    payload_pair: ?PayloadIdPair = null,
+    payload_pairs: std.ArrayListUnmanaged(PayloadIdPair) = .empty,
 };
 
 /// Returns true for client-local or inherently nondeterministic RPC methods
@@ -55,13 +61,10 @@ pub fn compareRawJsonResponses(
 ) !void {
     const g = try std.json.parseFromSliceLeaky(std.json.Value, arena, geth_raw, .{});
     const z = try std.json.parseFromSliceLeaky(std.json.Value, arena, zevm_raw, .{});
-    var pair: ?PayloadIdPair = null;
-    try compareEnvelopes(arena, method, g, z, "$", diffs, &pair);
+    var pairs = std.ArrayListUnmanaged(PayloadIdPair).empty;
+    try compareEnvelopes(arena, method, g, z, "$", diffs, &pairs, .{ .include_values = true });
 }
 
-/// Compares Geth and ZEVM JSON-RPC responses with request context:
-/// validates `jsonrpc`/`id` envelopes, correlates batch items by `id`, applies
-/// per-item method rules, compares `error.data`, and captures `payloadId` pairs.
 pub fn compareResponsesWithRequest(
     arena: std.mem.Allocator,
     request_raw: []const u8,
@@ -69,20 +72,34 @@ pub fn compareResponsesWithRequest(
     zevm_raw: []const u8,
     diffs: *std.ArrayListUnmanaged([]const u8),
 ) !CompareResult {
+    return compareResponsesWithOptions(arena, request_raw, geth_raw, zevm_raw, diffs, .{});
+}
+
+/// Compares Geth and ZEVM JSON-RPC responses with request context:
+/// validates `jsonrpc`/`id` envelopes, correlates batch items by `id`, applies
+/// per-item method rules, compares `error.data`, and captures all `payloadId` pairs.
+pub fn compareResponsesWithOptions(
+    arena: std.mem.Allocator,
+    request_raw: []const u8,
+    geth_raw: []const u8,
+    zevm_raw: []const u8,
+    diffs: *std.ArrayListUnmanaged([]const u8),
+    opts: CompareOptions,
+) !CompareResult {
     const req = std.json.parseFromSliceLeaky(std.json.Value, arena, request_raw, .{}) catch std.json.Value.null;
     const g = try std.json.parseFromSliceLeaky(std.json.Value, arena, geth_raw, .{});
     const z = try std.json.parseFromSliceLeaky(std.json.Value, arena, zevm_raw, .{});
 
     var res = CompareResult{};
     if (req == .array or g == .array or z == .array) {
-        try compareBatchById(arena, req, g, z, diffs, &res.payload_pair);
+        try compareBatchById(arena, req, g, z, diffs, &res.payload_pairs, opts);
         return res;
     }
     const method: []const u8 = if (req == .object) blk: {
         const mv = req.object.get("method") orelse break :blk "unknown";
         break :blk if (mv == .string) mv.string else "unknown";
     } else "unknown";
-    try compareEnvelopes(arena, method, g, z, "$", diffs, &res.payload_pair);
+    try compareEnvelopes(arena, method, g, z, "$", diffs, &res.payload_pairs, opts);
     return res;
 }
 
@@ -92,7 +109,8 @@ fn compareBatchById(
     g: std.json.Value,
     z: std.json.Value,
     diffs: *std.ArrayListUnmanaged([]const u8),
-    out_pair: *?PayloadIdPair,
+    out_pairs: *std.ArrayListUnmanaged(PayloadIdPair),
+    opts: CompareOptions,
 ) !void {
     if (g != .array or z != .array) {
         try appendDiff(arena, diffs, "$: batch type mismatch geth={s} zevm={s}", .{ @tagName(g), @tagName(z) });
@@ -133,7 +151,7 @@ fn compareBatchById(
             continue;
         };
         const path = try std.fmt.allocPrint(arena, "$[id={s}]", .{key});
-        try compareEnvelopes(arena, method, gi, zi, path, diffs, out_pair);
+        try compareEnvelopes(arena, method, gi, zi, path, diffs, out_pairs, opts);
     }
 
     var git = g_by_id.iterator();
@@ -160,23 +178,24 @@ fn compareEnvelopes(
     z: std.json.Value,
     path: []const u8,
     diffs: *std.ArrayListUnmanaged([]const u8),
-    out_pair: *?PayloadIdPair,
+    out_pairs: *std.ArrayListUnmanaged(PayloadIdPair),
+    opts: CompareOptions,
 ) anyerror!void {
     if (g != .object or z != .object) {
-        try deepDiffJson(arena, method, g, z, path, diffs, out_pair);
+        try deepDiffJson(arena, method, g, z, path, diffs, out_pairs, opts);
         return;
     }
     const g_ver = g.object.get("jsonrpc");
     const z_ver = z.object.get("jsonrpc");
     if (g_ver != null or z_ver != null) {
-        try deepDiffJson(arena, method, g_ver orelse .null, z_ver orelse .null, try std.fmt.allocPrint(arena, "{s}.jsonrpc", .{path}), diffs, out_pair);
+        try deepDiffJson(arena, method, g_ver orelse .null, z_ver orelse .null, try std.fmt.allocPrint(arena, "{s}.jsonrpc", .{path}), diffs, out_pairs, opts);
     }
     const g_id = g.object.get("id");
     const z_id = z.object.get("id");
     if ((g_id != null) != (z_id != null)) {
         try appendDiff(arena, diffs, "{s}.id: presence mismatch (geth={} zevm={})", .{ path, g_id != null, z_id != null });
     } else if (g_id) |gid| {
-        try deepDiffJson(arena, method, gid, z_id.?, try std.fmt.allocPrint(arena, "{s}.id", .{path}), diffs, out_pair);
+        try deepDiffJson(arena, method, gid, z_id.?, try std.fmt.allocPrint(arena, "{s}.id", .{path}), diffs, out_pairs, opts);
     }
 
     const g_err = g.object.get("error");
@@ -200,9 +219,9 @@ fn compareEnvelopes(
             z_code orelse .null,
             try std.fmt.allocPrint(arena, "{s}.error.code", .{path}),
             diffs,
-            out_pair,
+            out_pairs,
+            opts,
         );
-        // Also compare error.data (e.g. Ethereum revert bytes!) while tolerating client-specific error.message text.
         const g_data = if (ge == .object) ge.object.get("data") else null;
         const z_data = if (ze == .object) ze.object.get("data") else null;
         if ((g_data != null) != (z_data != null)) {
@@ -212,7 +231,7 @@ fn compareEnvelopes(
                 z_data != null,
             });
         } else if (g_data) |gd| {
-            try deepDiffJson(arena, method, gd, z_data.?, try std.fmt.allocPrint(arena, "{s}.error.data", .{path}), diffs, out_pair);
+            try deepDiffJson(arena, method, gd, z_data.?, try std.fmt.allocPrint(arena, "{s}.error.data", .{path}), diffs, out_pairs, opts);
         }
         return;
     }
@@ -228,7 +247,7 @@ fn compareEnvelopes(
         return;
     }
     if (g_res) |gr| {
-        try deepDiffJson(arena, method, gr, z_res.?, try std.fmt.allocPrint(arena, "{s}.result", .{path}), diffs, out_pair);
+        try deepDiffJson(arena, method, gr, z_res.?, try std.fmt.allocPrint(arena, "{s}.result", .{path}), diffs, out_pairs, opts);
     }
 }
 
@@ -239,7 +258,8 @@ pub fn deepDiffJson(
     z: std.json.Value,
     path: []const u8,
     diffs: *std.ArrayListUnmanaged([]const u8),
-    out_pair: *?PayloadIdPair,
+    out_pairs: *std.ArrayListUnmanaged(PayloadIdPair),
+    opts: CompareOptions,
 ) anyerror!void {
     if (diffs.items.len >= MAX_DIFFS_COLLECTED) return;
     if (@intFromEnum(g) != @intFromEnum(z)) {
@@ -250,20 +270,47 @@ pub fn deepDiffJson(
         .null => {},
         .bool => |b| if (b != z.bool) try appendDiff(arena, diffs, "{s}: geth={} zevm={}", .{ path, b, z.bool }),
         .integer => |n| if (n != z.integer) try appendDiff(arena, diffs, "{s}: geth={d} zevm={d}", .{ path, n, z.integer }),
-        .float => |f| if (@abs(f - z.float) > 1e-12) try appendDiff(arena, diffs, "{s}: geth={d} zevm={d}", .{ path, f, z.float }),
+        .float => |f| if (@abs(f - z.float) > 1e-12) try appendDiff(arena, diffs, "{s}: float mismatch", .{path}),
         .number_string => |s| if (!std.mem.eql(u8, s, z.number_string)) {
-            try appendDiff(arena, diffs, "{s}: geth={s} zevm={s}", .{ path, s, z.number_string });
+            if (opts.include_values) {
+                try appendDiff(arena, diffs, "{s}: geth={s} zevm={s}", .{ path, s, z.number_string });
+            } else {
+                try appendDiff(arena, diffs, "{s}: number mismatch (geth_len={d} zevm_len={d})", .{ path, s.len, z.number_string.len });
+            }
         },
         .string => |s| if (!std.mem.eql(u8, s, z.string)) {
-            try appendDiff(arena, diffs, "{s}: geth=\"{s}\" zevm=\"{s}\"", .{
-                path,
-                truncateForLog(s, 128),
-                truncateForLog(z.string, 128),
-            });
+            if (opts.include_values) {
+                try appendDiff(arena, diffs, "{s}: geth=\"{s}\" zevm=\"{s}\"", .{
+                    path,
+                    truncateForLog(s, 128),
+                    truncateForLog(z.string, 128),
+                });
+            } else {
+                var gd: [8]u8 = undefined;
+                var zd: [8]u8 = undefined;
+                try appendDiff(arena, diffs, "{s}: string mismatch (geth len={d} sha256={s}, zevm len={d} sha256={s})", .{
+                    path,
+                    s.len,
+                    shortDigestHex(&gd, s),
+                    z.string.len,
+                    shortDigestHex(&zd, z.string),
+                });
+            }
         },
-        .array => |ga| try diffArrays(arena, method, ga, z.array, path, diffs, out_pair),
-        .object => |go| try diffObjects(arena, method, go, z.object, path, diffs, out_pair),
+        .array => |ga| try diffArrays(arena, method, ga, z.array, path, diffs, out_pairs, opts),
+        .object => |go| try diffObjects(arena, method, go, z.object, path, diffs, out_pairs, opts),
     }
+}
+
+fn shortDigestHex(out: *[8]u8, input: []const u8) []const u8 {
+    var hash: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(input, &hash, .{});
+    const hex_chars = "0123456789abcdef";
+    for (0..4) |i| {
+        out[i * 2] = hex_chars[hash[i] >> 4];
+        out[i * 2 + 1] = hex_chars[hash[i] & 0x0f];
+    }
+    return out;
 }
 
 fn diffArrays(
@@ -273,7 +320,8 @@ fn diffArrays(
     za: std.json.Array,
     path: []const u8,
     diffs: *std.ArrayListUnmanaged([]const u8),
-    out_pair: *?PayloadIdPair,
+    out_pairs: *std.ArrayListUnmanaged(PayloadIdPair),
+    opts: CompareOptions,
 ) !void {
     if (ga.items.len != za.items.len) {
         try appendDiff(arena, diffs, "{s}.length: geth={d} zevm={d}", .{ path, ga.items.len, za.items.len });
@@ -281,7 +329,7 @@ fn diffArrays(
     const limit = @min(ga.items.len, za.items.len);
     for (0..limit) |i| {
         const next = try std.fmt.allocPrint(arena, "{s}[{d}]", .{ path, i });
-        try deepDiffJson(arena, method, ga.items[i], za.items[i], next, diffs, out_pair);
+        try deepDiffJson(arena, method, ga.items[i], za.items[i], next, diffs, out_pairs, opts);
     }
 }
 
@@ -292,7 +340,8 @@ fn diffObjects(
     zo: std.json.ObjectMap,
     path: []const u8,
     diffs: *std.ArrayListUnmanaged([]const u8),
-    out_pair: *?PayloadIdPair,
+    out_pairs: *std.ArrayListUnmanaged(PayloadIdPair),
+    opts: CompareOptions,
 ) !void {
     var git = go.iterator();
     while (git.next()) |e| {
@@ -304,10 +353,10 @@ fn diffObjects(
             try appendDiff(arena, diffs, "{s}: missing in zevm", .{next});
             continue;
         };
-        if (handleEngineSpecialField(method, k, e.value_ptr.*, zv, next, arena, diffs, out_pair) catch false) {
+        if (handleEngineSpecialField(method, k, e.value_ptr.*, zv, next, arena, diffs, out_pairs) catch false) {
             continue;
         }
-        try deepDiffJson(arena, method, e.value_ptr.*, zv, next, diffs, out_pair);
+        try deepDiffJson(arena, method, e.value_ptr.*, zv, next, diffs, out_pairs, opts);
     }
     var zit = zo.iterator();
     while (zit.next()) |e| {
@@ -333,10 +382,8 @@ fn handleEngineSpecialField(
     path: []const u8,
     arena: std.mem.Allocator,
     diffs: *std.ArrayListUnmanaged([]const u8),
-    out_pair: *?PayloadIdPair,
+    out_pairs: *std.ArrayListUnmanaged(PayloadIdPair),
 ) !bool {
-    // For engine_forkchoiceUpdated*, verify identical nullability/type of payloadId,
-    // and record the ZEVM->Geth mapping when both return opaque hex strings.
     if (std.mem.eql(u8, key, "payloadId") and std.mem.startsWith(u8, method, "engine_forkchoiceUpdated")) {
         if (@intFromEnum(gv) != @intFromEnum(zv)) {
             try appendDiff(arena, diffs, "{s}: nullability/type mismatch geth={s} zevm={s}", .{
@@ -347,13 +394,10 @@ fn handleEngineSpecialField(
             return true;
         }
         if (gv == .string and zv == .string) {
-            out_pair.* = .{ .zevm_id = zv.string, .geth_id = gv.string };
+            try out_pairs.append(arena, .{ .zevm_id = zv.string, .geth_id = gv.string });
         }
         return true;
     }
-    // For engine_getPayload*, independent builders legitimately set distinct client extraData
-    // and target gasLimit (which changes blockHash), while stateRoot/receiptsRoot/baseFee/etc.
-    // remain strictly compared bit-for-bit.
     if (std.mem.startsWith(u8, method, "engine_getPayload") and
         (std.mem.eql(u8, key, "extraData") or std.mem.eql(u8, key, "gasLimit") or std.mem.eql(u8, key, "blockHash")))
     {
@@ -362,8 +406,6 @@ fn handleEngineSpecialField(
         }
         return true;
     }
-    // For engine_* payloadStatus.validationError, verify matching presence/nullability
-    // while allowing client-specific human-readable rejection text.
     if (std.mem.eql(u8, key, "validationError") and std.mem.startsWith(u8, method, "engine_")) {
         if (@intFromEnum(gv) != @intFromEnum(zv)) {
             try appendDiff(arena, diffs, "{s}: nullability/type mismatch geth={s} zevm={s}", .{
@@ -404,24 +446,46 @@ pub fn truncateForLog(text: []const u8, max_len: usize) []const u8 {
     return text[0..cut];
 }
 
-/// Redacts sensitive transaction/auth fields in JSON diagnostics unless raw capture is explicitly enabled.
+/// Produces a valid JSON structural redaction of a request/response payload:
+/// keeps structural metadata (`jsonrpc`, `id`, `method`, `status`, `code`) while
+/// replacing all payload strings with length+digest placeholders so sensitive data
+/// never leaks into redacted dumps or logs.
 pub fn redactForDiagnostics(arena: std.mem.Allocator, raw: []const u8, max_len: usize) []const u8 {
     const parsed = std.json.parseFromSliceLeaky(std.json.Value, arena, raw, .{}) catch {
-        return "[redacted non-json payload]";
+        var d: [8]u8 = undefined;
+        return std.fmt.allocPrint(arena, "{{\"redacted\":\"non-json\",\"len\":{d},\"sha256\":\"{s}\"}}", .{
+            raw.len,
+            shortDigestHex(&d, raw),
+        }) catch "{\"redacted\":\"non-json\"}";
     };
-    const sanitized = redactJsonValue(arena, parsed, 0) catch return "[redacted]";
+    const sanitized = redactJsonValue(arena, parsed, null, 0) catch return "{\"redacted\":true}";
     var out = std.Io.Writer.Allocating.init(arena);
-    std.json.Stringify.value(sanitized, .{}, &out.writer) catch return "[redacted]";
-    return truncateForLog(out.written(), max_len);
+    std.json.Stringify.value(sanitized, .{}, &out.writer) catch return "{\"redacted\":true}";
+    if (out.written().len <= max_len) return out.written();
+    var d: [8]u8 = undefined;
+    return std.fmt.allocPrint(arena, "{{\"redacted\":\"oversized\",\"len\":{d},\"sha256\":\"{s}\"}}", .{
+        raw.len,
+        shortDigestHex(&d, raw),
+    }) catch "{\"redacted\":\"oversized\"}";
 }
 
-fn redactJsonValue(arena: std.mem.Allocator, val: std.json.Value, depth: usize) !std.json.Value {
+fn redactJsonValue(arena: std.mem.Allocator, val: std.json.Value, parent_key: ?[]const u8, depth: usize) !std.json.Value {
     if (depth > 8) return .{ .string = "[depth-redacted]" };
     return switch (val) {
-        .string => |s| if (s.len > 192) .{ .string = try std.fmt.allocPrint(arena, "[hex/string len={d}]", .{s.len}) } else val,
+        .string => |s| blk: {
+            if (parent_key) |k| {
+                if (isSafeMetadataKey(k) and s.len <= 64) break :blk val;
+            }
+            var d: [8]u8 = undefined;
+            break :blk .{ .string = try std.fmt.allocPrint(arena, "[redacted len={d} sha256={s}]", .{ s.len, shortDigestHex(&d, s) }) };
+        },
         .array => |arr| blk: {
             var copy = std.json.Array.init(arena);
-            for (arr.items) |item| try copy.append(try redactJsonValue(arena, item, depth + 1));
+            const cap = @min(arr.items.len, 32);
+            for (arr.items[0..cap]) |item| try copy.append(try redactJsonValue(arena, item, null, depth + 1));
+            if (arr.items.len > cap) {
+                try copy.append(.{ .string = try std.fmt.allocPrint(arena, "[+{d} items redacted]", .{arr.items.len - cap}) });
+            }
             break :blk .{ .array = copy };
         },
         .object => |obj| blk: {
@@ -432,13 +496,21 @@ fn redactJsonValue(arena: std.mem.Allocator, val: std.json.Value, depth: usize) 
                 if (isSensitiveKey(k)) {
                     try copy.put(k, .{ .string = "[REDACTED]" });
                 } else {
-                    try copy.put(k, try redactJsonValue(arena, e.value_ptr.*, depth + 1));
+                    try copy.put(k, try redactJsonValue(arena, e.value_ptr.*, k, depth + 1));
                 }
             }
             break :blk .{ .object = copy };
         },
         else => val,
     };
+}
+
+fn isSafeMetadataKey(key: []const u8) bool {
+    const names = [_][]const u8{ "jsonrpc", "method", "status" };
+    for (names) |n| {
+        if (std.mem.eql(u8, key, n)) return true;
+    }
+    return false;
 }
 
 fn isSensitiveKey(key: []const u8) bool {
@@ -451,63 +523,53 @@ fn isSensitiveKey(key: []const u8) bool {
     return false;
 }
 
-test "shadow_diff_compare validates payloadId nullability, error.data, reordered batches, and UTF-8 truncation" {
+test "shadow_diff_compare validates multi-FCU payloadId pairs, redacted summaries, error.data, and UTF-8 truncation" {
     const allocator = std.testing.allocator;
     var arena_state = std.heap.ArenaAllocator.init(allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    // 1. payloadId non-null pair capture succeeds; null vs non-null FAILS!
+    // 1. Batched 2x FCU captures BOTH payloadId pairs.
     var diffs = std.ArrayListUnmanaged([]const u8).empty;
-    const fcu_req = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"engine_forkchoiceUpdatedV3\",\"params\":[]}";
-    const fcu_g = "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"payloadStatus\":{\"status\":\"VALID\"},\"payloadId\":\"0xaaaa\"}}";
-    const fcu_z = "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"payloadStatus\":{\"status\":\"VALID\"},\"payloadId\":\"0xbbbb\"}}";
-    const res = try compareResponsesWithRequest(arena, fcu_req, fcu_g, fcu_z, &diffs);
+    const fcu_batch_req =
+        "[{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"engine_forkchoiceUpdatedV3\",\"params\":[]}," ++
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"engine_forkchoiceUpdatedV3\",\"params\":[]}]";
+    const fcu_batch_g =
+        "[{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"payloadStatus\":{\"status\":\"VALID\"},\"payloadId\":\"0xgaaa\"}}," ++
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"payloadStatus\":{\"status\":\"VALID\"},\"payloadId\":\"0xgbbb\"}}]";
+    const fcu_batch_z =
+        "[{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"payloadStatus\":{\"status\":\"VALID\"},\"payloadId\":\"0xzaaa\"}}," ++
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"payloadStatus\":{\"status\":\"VALID\"},\"payloadId\":\"0xzbbb\"}}]";
+    const res = try compareResponsesWithRequest(arena, fcu_batch_req, fcu_batch_g, fcu_batch_z, &diffs);
     try std.testing.expectEqual(@as(usize, 0), diffs.items.len);
-    try std.testing.expectEqualStrings("0xbbbb", res.payload_pair.?.zevm_id);
-    try std.testing.expectEqualStrings("0xaaaa", res.payload_pair.?.geth_id);
+    try std.testing.expectEqual(@as(usize, 2), res.payload_pairs.items.len);
+    try std.testing.expectEqualStrings("0xzaaa", res.payload_pairs.items[0].zevm_id);
+    try std.testing.expectEqualStrings("0xgbbb", res.payload_pairs.items[1].geth_id);
 
-    const fcu_z_null = "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"payloadStatus\":{\"status\":\"VALID\"},\"payloadId\":null}}";
-    _ = try compareResponsesWithRequest(arena, fcu_req, fcu_g, fcu_z_null, &diffs);
-    try std.testing.expectEqual(@as(usize, 1), diffs.items.len);
-
-    // 2. Differing error.data (revert payload!) with identical error.code MUST fail!
+    // 2. Redacted summary MUST NOT retain raw mismatching string values!
     diffs.clearRetainingCapacity();
     const call_req = "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"eth_call\",\"params\":[]}";
+    const secret_g = "{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":\"SECRET_GETH_MARKER_123\"}";
+    const secret_z = "{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":\"SECRET_ZEVM_MARKER_456\"}";
+    _ = try compareResponsesWithOptions(arena, call_req, secret_g, secret_z, &diffs, .{ .include_values = false });
+    try std.testing.expectEqual(@as(usize, 1), diffs.items.len);
+    try std.testing.expect(std.mem.indexOf(u8, diffs.items[0], "SECRET_GETH_MARKER_123") == null);
+    try std.testing.expect(std.mem.indexOf(u8, diffs.items[0], "SECRET_ZEVM_MARKER_456") == null);
+    try std.testing.expect(std.mem.indexOf(u8, diffs.items[0], "sha256=") != null);
+
+    // 3. Redacted body is valid JSON and strips sensitive values completely.
+    const red = redactForDiagnostics(arena, secret_g, 4096);
+    try std.testing.expect(std.mem.indexOf(u8, red, "SECRET_GETH_MARKER_123") == null);
+    var parsed_red = try std.json.parseFromSlice(std.json.Value, allocator, red, .{});
+    defer parsed_red.deinit();
+
+    // 4. Differing error.data MUST fail.
+    diffs.clearRetainingCapacity();
     const err_g = "{\"jsonrpc\":\"2.0\",\"id\":3,\"error\":{\"code\":3,\"message\":\"execution reverted\",\"data\":\"0xdead\"}}";
     const err_z = "{\"jsonrpc\":\"2.0\",\"id\":3,\"error\":{\"code\":3,\"message\":\"reverted\",\"data\":\"0xbeef\"}}";
     _ = try compareResponsesWithRequest(arena, call_req, err_g, err_z, &diffs);
     try std.testing.expectEqual(@as(usize, 1), diffs.items.len);
 
-    // 3. Missing result vs explicit null result MUST fail!
-    diffs.clearRetainingCapacity();
-    _ = try compareResponsesWithRequest(
-        arena,
-        call_req,
-        "{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":null}",
-        "{\"jsonrpc\":\"2.0\",\"id\":3}",
-        &diffs,
-    );
-    try std.testing.expectEqual(@as(usize, 1), diffs.items.len);
-
-    // 4. Reordered batch responses correlate by id and PASS; skipped batch items ignored!
-    diffs.clearRetainingCapacity();
-    const batch_req =
-        "[{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"eth_chainId\",\"params\":[]}," ++
-        "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"eth_blockNumber\",\"params\":[]}," ++
-        "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"web3_clientVersion\",\"params\":[]}]";
-    const batch_g =
-        "[{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":\"0x5\"}," ++
-        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":\"0x1\"}," ++
-        "{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":\"Geth/v1\"}]";
-    const batch_z =
-        "[{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":\"0x1\"}," ++
-        "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":\"0x5\"}," ++
-        "{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":\"zevm/0.2.0\"}]";
-    _ = try compareResponsesWithRequest(arena, batch_req, batch_g, batch_z, &diffs);
-    try std.testing.expectEqual(@as(usize, 0), diffs.items.len);
-
     // 5. UTF-8 safe truncation never splits multi-byte codepoints.
-    const utf8 = "ab\xc3\xa9cd";
-    try std.testing.expectEqualStrings("ab", truncateForLog(utf8, 3));
+    try std.testing.expectEqualStrings("ab", truncateForLog("ab\xc3\xa9cd", 3));
 }

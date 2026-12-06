@@ -7,6 +7,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const platform_http = @import("../http.zig");
+const http_plain = @import("http_plain.zig");
 
 /// Interrupts the actual socket even when HTTP framing, TLS, or decompression
 /// performs several reads internally before returning to the caller.
@@ -159,6 +160,12 @@ pub const NativeHttpTransport = struct {
         const uri = std.Uri.parse(req.url) catch return error.InvalidUrl;
         const started = std.time.Timer.start() catch return error.NetworkFailed;
 
+        // Plain stateless HTTP uses our connect-bounded client so total_timeout_ms
+        // bounds DNS/TCP connect as well as request/response I/O (zero extra sockets).
+        if (!keep_alive and std.ascii.eqlIgnoreCase(uri.scheme, "http")) {
+            return http_plain.send(allocator, uri, req, started);
+        }
+
         var header_stack: [8]std.http.Header = undefined;
         var heap_headers: ?[]std.http.Header = null;
         defer if (heap_headers) |h| allocator.free(h);
@@ -283,3 +290,7 @@ pub const NativeHttpTransport = struct {
         };
     }
 };
+
+test {
+    _ = http_plain;
+}

@@ -117,16 +117,19 @@ pub const usage =
     \\  --debug-shadow-rpc <url>           Mirror every JSON-RPC call to reference Geth and diff
     \\  --debug-shadow-engine <url>        Mirror every Engine API call to reference Geth and diff
     \\  --debug-shadow-no-abort            Log divergences without violent fail-fast exit(134)
-    \\  --debug-shadow-dump <path>         Write JSON divergence artifact to <path>
+    \\  --debug-shadow-dump <path>         Write JSON divergence artifact (0600) to <path>
+    \\  --debug-shadow-raw-dump            Include unredacted bodies/values in divergence dumps
     \\
     \\Subcommands:
     \\  zevm mcp                           Run the built-in ZEVM Model Context Protocol server (stdio)
     \\
     \\Environment:
     \\  ZEVM_LOG_LEVEL=<err|warn|info|debug>
-    \\  ZEVM_PROFILE=<1|log>               Enable nanosecond per-stage telemetry
-    \\  ZEVM_TRACE_FILE=<path>             Flush Chrome Trace / Perfetto JSON on exit
-    \\  ZEVM_SHADOW_DUMP_PATH=<path>       Default shadow-diff divergence dump path
+    \\  ZEVM_PROFILE=<1|log>               Enable nanosecond per-stage telemetry & span recording
+    \\  ZEVM_TRACE_FILE=<path>             Atomically flush Chrome Trace / Perfetto JSON on exit
+    \\  OTEL_EXPORTER_OTLP_ENDPOINT=<url>  Enable periodic + shutdown/abort OTLP/JSON span push
+    \\  ZEVM_SHADOW_DUMP_PATH=<path>       Default shadow-diff divergence dump path (mode 0600)
+    \\  ZEVM_SHADOW_RAW_DUMP=<1>           Opt in to unredacted shadow divergence dumps & summaries
     \\
 ;
 
@@ -196,6 +199,7 @@ pub const Options = struct {
     debug_shadow_engine: ?[]const u8 = null,
     debug_shadow_no_abort: bool = false,
     debug_shadow_dump: ?[]const u8 = null,
+    debug_shadow_raw_dump: bool = false,
 
     pub fn hasTrustedOnly(self: Options) bool {
         return self.chain_id != null or
@@ -471,6 +475,8 @@ fn parseObservabilityFlag(options: *Options, args: []const []const u8, index: *u
         options.debug_shadow_no_abort = true;
     } else if (std.mem.eql(u8, arg, "--debug-shadow-dump")) {
         options.debug_shadow_dump = try nonEmptyValue(try nextValue(args, index));
+    } else if (std.mem.eql(u8, arg, "--debug-shadow-raw-dump")) {
+        options.debug_shadow_raw_dump = true;
     } else {
         return false;
     }

@@ -16,6 +16,7 @@ const suite = benchSuite({
     "src/platform/http.zig",
     "src/platform/native/crypto.zig",
     "src/platform/native/http.zig",
+    "src/platform/native/http_plain.zig",
     "src/secp256k1_c.zig",
     "src/transaction_encoding.zig",
   ],

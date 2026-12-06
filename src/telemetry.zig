@@ -14,6 +14,7 @@ const platform_clock = @import("platform/clock.zig");
 
 pub const PROFILE_ENV_VAR = "ZEVM_PROFILE";
 pub const TRACE_FILE_ENV_VAR = "ZEVM_TRACE_FILE";
+pub const OTLP_ENDPOINT_ENV_VAR = "OTEL_EXPORTER_OTLP_ENDPOINT";
 
 pub const MAX_RECENT_BLOCKS: usize = 256;
 pub const MAX_RPC_METHODS: usize = 64;
@@ -205,6 +206,7 @@ var enabled_flag = std.atomic.Value(bool).init(false);
 var log_blocks_flag = std.atomic.Value(bool).init(false);
 var start_ns_ref: if (has_u64_atomics) std.atomic.Value(i64) else i64 = if (has_u64_atomics) std.atomic.Value(i64).init(0) else 0;
 var wall_origin_ns: if (has_u64_atomics) std.atomic.Value(u64) else u64 = if (has_u64_atomics) std.atomic.Value(u64).init(0) else 0;
+var trace_seed: if (has_u64_atomics) std.atomic.Value(u64) else u64 = if (has_u64_atomics) std.atomic.Value(u64).init(0) else 0;
 var clock_mutex: std.Thread.Mutex = .{};
 var injected_clock: ?platform_clock.Clock = null;
 var has_injected_clock = std.atomic.Value(bool).init(false);
@@ -215,6 +217,24 @@ fn loadStartNsRef() i64 {
 
 fn loadWallOriginNs() u64 {
     return if (comptime has_u64_atomics) wall_origin_ns.load(.acquire) else wall_origin_ns;
+}
+
+/// Process-unique non-zero 64-bit random seed for OTLP trace/span IDs.
+/// Generated once per process so IDs are stable across repeated scrapes yet never
+/// collide across nodes or restarts in a shared collector.
+pub fn processTraceSeed() u64 {
+    if (comptime !has_u64_atomics) {
+        if (trace_seed == 0) trace_seed = 0x5a45564d9e3779b9;
+        return trace_seed;
+    }
+    const existing = trace_seed.load(.acquire);
+    if (existing != 0) return existing;
+    var fresh = std.crypto.random.int(u64);
+    if (fresh == 0) fresh = 1;
+    if (trace_seed.cmpxchgStrong(0, fresh, .acq_rel, .acquire)) |winner| {
+        return winner;
+    }
+    return fresh;
 }
 
 /// Zero-overhead comptime telemetry stub for `Node(comptime config)` profiles
@@ -338,6 +358,9 @@ pub fn initFromEnv() void {
     }
     if (std.posix.getenv(TRACE_FILE_ENV_VAR)) |path| {
         if (path.len > 0) setTraceFilePath(path);
+    }
+    if (std.posix.getenv(OTLP_ENDPOINT_ENV_VAR)) |ep| {
+        if (ep.len > 0) setEnabled(true);
     }
 }
 
@@ -596,14 +619,13 @@ pub fn recordRpc(
     serialize_ns: u64,
     is_error: bool,
 ) void {
-    if (!isEnabled()) return;
+    if (comptime builtin.target.cpu.arch.isWasm()) return;
+    const trace_on = isEnabled();
     var clean_buf: [64]u8 = undefined;
     const clean = sanitizeMethodLabel(method, &clean_buf);
     const bucket: usize = if (total_ns == 0) 0 else @min(HIST_BUCKETS - 1, @as(usize, 63 - @clz(total_ns)));
-    const end_mono = nowNs();
-    const rel_end = relNsFromStart(end_mono);
-    const rel_start = rel_end -| total_ns;
-    const tid = currentTid();
+    const rel_start: u64 = if (trace_on) relNsFromStart(nowNs()) -| total_ns else 0;
+    const tid = if (trace_on) currentTid() else 1;
 
     global_registry.mutex.lock();
     defer global_registry.mutex.unlock();
@@ -619,8 +641,10 @@ pub fn recordRpc(
     slot.serialize_ns +|= serialize_ns;
     slot.buckets[bucket] += 1;
 
-    // Emit a live RPC span pointing into the stable `slot.name_buf` storage.
-    _ = appendTraceLocked(slot.methodName(), .rpc, rel_start, total_ns, 0, dispatch_ns, 0, tid, is_error);
+    // Emit a live RPC span pointing into `slot.name_buf` (rebound to snapshot buffer on export).
+    if (trace_on) {
+        _ = appendTraceLocked(slot.methodName(), .rpc, rel_start, total_ns, 0, dispatch_ns, 0, tid, is_error);
+    }
 }
 
 fn findOrCreateRpcSlotLocked(clean: []const u8) *RpcMethodStats {
@@ -761,20 +785,20 @@ pub fn writeJsonString(w: anytype, raw: []const u8) !void {
 }
 
 /// Export recorded block, stage, and RPC spans in Chrome Trace Event Format (Perfetto UI).
+/// Formats completely outside `global_registry.mutex` using a self-contained `TraceSnapshot`.
 pub fn exportChromeTraceJson(allocator: std.mem.Allocator) ![]u8 {
-    global_registry.mutex.lock();
-    defer global_registry.mutex.unlock();
+    const snap = try allocator.create(TraceSnapshot);
+    defer allocator.destroy(snap);
+    copyTraceSnapshot(snap);
 
     var out = std.ArrayList(u8){};
     errdefer out.deinit(allocator);
     const w = out.writer(allocator);
 
     try w.writeAll("{\"traceEvents\":[");
-    const count = global_registry.trace_count;
-    const oldest = if (count == MAX_TRACE_EVENTS) global_registry.trace_head else 0;
-    for (0..count) |i| {
+    for (0..snap.trace_count) |i| {
         if (i > 0) try w.writeByte(',');
-        const ev = global_registry.traces[(oldest + i) % MAX_TRACE_EVENTS];
+        const ev = snap.traces[i];
         try w.writeAll("{\"name\":");
         try writeJsonString(w, ev.name());
         try w.writeAll(",\"cat\":");
@@ -828,11 +852,14 @@ pub fn copyPrometheusSnapshot(out: *PrometheusSnapshot) void {
     }
 }
 
-/// Mutex-synchronized snapshot of trace spans and wall-clock origin for OTLP export.
+/// Mutex-synchronized self-contained snapshot of trace spans, copied RPC method names,
+/// and wall-clock origin for lock-free Chrome Trace and OTLP export.
 pub const TraceSnapshot = struct {
     traces: [MAX_TRACE_EVENTS]TraceEvent = undefined,
     trace_count: usize = 0,
     wall_origin_ns: u64 = 0,
+    rpc_names: [MAX_RPC_METHODS][64]u8 = undefined,
+    rpc_name_count: usize = 0,
 };
 
 pub fn copyTraceSnapshot(out: *TraceSnapshot) void {
@@ -840,15 +867,38 @@ pub fn copyTraceSnapshot(out: *TraceSnapshot) void {
     defer global_registry.mutex.unlock();
 
     out.wall_origin_ns = loadWallOriginNs();
+    const rcount = global_registry.rpc_method_count;
+    out.rpc_name_count = rcount;
+    for (0..rcount) |k| {
+        out.rpc_names[k] = global_registry.rpc_methods[k].name_buf;
+    }
+
     const tcount = global_registry.trace_count;
     const toldest = if (tcount == MAX_TRACE_EVENTS) global_registry.trace_head else 0;
     out.trace_count = tcount;
     for (0..tcount) |i| {
-        out.traces[i] = global_registry.traces[(toldest + i) % MAX_TRACE_EVENTS];
+        var ev = global_registry.traces[(toldest + i) % MAX_TRACE_EVENTS];
+        // Rebind `.rpc` name pointers into `out.rpc_names` so concurrent `reset()` cannot race.
+        if (ev.cat == .rpc) {
+            var rebound = false;
+            for (0..rcount) |k| {
+                const reg_ptr: [*]const u8 = &global_registry.rpc_methods[k].name_buf;
+                if (ev.name_ptr == reg_ptr) {
+                    ev.name_ptr = &out.rpc_names[k];
+                    rebound = true;
+                    break;
+                }
+            }
+            if (!rebound) {
+                ev.name_ptr = "_rpc";
+                ev.name_len = 4;
+            }
+        }
+        out.traces[i] = ev;
     }
 }
 
-/// Flush Chrome Trace JSON to `ZEVM_TRACE_FILE` if configured, reporting I/O errors to stderr.
+/// Atomically flushes Chrome Trace JSON to `ZEVM_TRACE_FILE` (`0600` temp sibling + rename).
 pub fn flushTraceFileIfConfigured(allocator: std.mem.Allocator) void {
     if (builtin.os.tag == .wasi or builtin.target.cpu.arch.isWasm()) return;
     var path_copy: [512]u8 = undefined;
@@ -866,12 +916,23 @@ pub fn flushTraceFileIfConfigured(allocator: std.mem.Allocator) void {
         return;
     };
     defer allocator.free(json);
-    const file = std.fs.cwd().createFile(path, .{}) catch |err| {
-        reportTraceFlushError(path, err);
-        return;
-    };
-    defer file.close();
-    file.writeAll(json) catch |err| reportTraceFlushError(path, err);
+    writeFileAtomic0600(allocator, path, json) catch |err| reportTraceFlushError(path, err);
+}
+
+/// Writes `data` to an exclusively created `0600` sibling file and atomically renames it into `path`,
+/// guaranteeing strict `0600` permissions even when replacing a pre-existing looser-mode file.
+pub fn writeFileAtomic0600(allocator: std.mem.Allocator, path: []const u8, data: []const u8) !void {
+    const nonce = std.crypto.random.int(u64);
+    const tmp_path = try std.fmt.allocPrint(allocator, "{s}.tmp.{x:0>16}", .{ path, nonce });
+    defer allocator.free(tmp_path);
+
+    const file = try std.fs.cwd().createFile(tmp_path, .{ .exclusive = true, .mode = 0o600 });
+    errdefer std.fs.cwd().deleteFile(tmp_path) catch |err| reportTraceFlushError(tmp_path, err);
+    {
+        defer file.close();
+        try file.writeAll(data);
+    }
+    try std.fs.cwd().rename(tmp_path, path);
 }
 
 fn reportTraceFlushError(path: []const u8, err: anyerror) void {

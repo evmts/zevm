@@ -2,7 +2,8 @@
 //!
 //! Serves Prometheus `/metrics`, `/healthz`, `/readyz`, `/debug/telemetry`,
 //! `/debug/trace` (Chrome Trace / Perfetto), `/debug/otel` (OTLP/JSON),
-//! `/debug/storage`, and `/debug/shadow` with bounded socket timeouts and HEAD support.
+//! `/debug/storage`, and `/debug/shadow` with fragmented-read framing,
+//! bounded total deadlines, loopback `Host` validation, and HEAD support.
 const std = @import("std");
 const builtin = @import("builtin");
 const zevm_build_options = @import("zevm_build_options");
@@ -14,6 +15,8 @@ const render = @import("metrics_render.zig");
 
 pub const enabled = !zevm_build_options.light_only_wasm and !builtin.target.cpu.arch.isWasm();
 const SOCKET_IO_TIMEOUT_SEC: i64 = 2;
+const REQUEST_TOTAL_DEADLINE_NS: u64 = 2 * std.time.ns_per_s;
+const MAX_REQUEST_BYTES: usize = 4096;
 
 pub const exportStorageStatsJsonLocked = struct {
     pub fn call(allocator: std.mem.Allocator, rt: *runtime_mod.NodeRuntime) ![]u8 {
@@ -40,6 +43,7 @@ pub const MetricsServer = struct {
     allocator: std.mem.Allocator,
     runtime: *runtime_mod.NodeRuntime,
     server: std.net.Server,
+    loopback_bound: bool,
     start_ts_s: i64,
     stop_requested: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     thread: ?std.Thread = null,
@@ -51,12 +55,14 @@ pub const MetricsServer = struct {
         runtime: *runtime_mod.NodeRuntime,
     ) !MetricsServer {
         if (comptime !enabled) return error.UnsupportedMode;
-        const addr = try std.net.Address.parseIp(host, bind_port);
+        const resolved = resolveListenHost(host);
+        const addr = try std.net.Address.parseIp(resolved, bind_port);
         const srv = try addr.listen(.{ .reuse_address = true });
         return .{
             .allocator = allocator,
             .runtime = runtime,
             .server = srv,
+            .loopback_bound = isLoopbackName(host),
             .start_ts_s = render.processStartTs(),
         };
     }
@@ -101,14 +107,18 @@ pub const MetricsServer = struct {
 
     fn handleConnection(self: *MetricsServer, stream: std.net.Stream) void {
         setSocketTimeouts(stream.handle, SOCKET_IO_TIMEOUT_SEC);
-        var req_buf: [2048]u8 = undefined;
-        const n = stream.read(&req_buf) catch return;
-        if (n == 0) return;
+        var req_buf: [MAX_REQUEST_BYTES]u8 = undefined;
+        const raw = readBoundedRequest(stream, &req_buf) orelse return;
+        if (raw.len == 0) return;
 
-        const parsed = parseRequestLine(req_buf[0..n]) orelse {
+        const parsed = parseRequestLine(raw) orelse {
             writeHttpResponse(stream, "400 Bad Request", "text/plain", "bad request\n", false);
             return;
         };
+        if (self.loopback_bound and !isAllowedLoopbackHostHeader(raw)) {
+            writeHttpResponse(stream, "403 Forbidden", "text/plain", "invalid host header\n", false);
+            return;
+        }
         const is_head = std.mem.eql(u8, parsed.method, "HEAD");
         if (!is_head and !std.mem.eql(u8, parsed.method, "GET")) {
             writeHttpResponse(stream, "405 Method Not Allowed", "text/plain", "method not allowed\n", false);
@@ -202,6 +212,64 @@ pub const MetricsServer = struct {
     }
 };
 
+fn resolveListenHost(host: []const u8) []const u8 {
+    if (std.ascii.eqlIgnoreCase(host, "localhost")) return "127.0.0.1";
+    return host;
+}
+
+fn isLoopbackName(host: []const u8) bool {
+    return std.ascii.eqlIgnoreCase(host, "localhost") or
+        std.mem.eql(u8, host, "127.0.0.1") or
+        std.mem.eql(u8, host, "::1") or
+        std.mem.eql(u8, host, "[::1]");
+}
+
+/// Accumulates HTTP request headers across fragmented TCP reads under a strict
+/// byte cap and absolute 2-second deadline (prevents split-write 400s and slowloris).
+fn readBoundedRequest(stream: std.net.Stream, buf: *[MAX_REQUEST_BYTES]u8) ?[]const u8 {
+    var timer = std.time.Timer.start() catch return null;
+    var total: usize = 0;
+    while (total < buf.len) {
+        if (timer.read() >= REQUEST_TOTAL_DEADLINE_NS) return null;
+        const n = stream.read(buf[total..]) catch return null;
+        if (n == 0) break;
+        total += n;
+        const slice = buf[0..total];
+        if (std.mem.indexOf(u8, slice, "\r\n\r\n") != null or
+            std.mem.indexOf(u8, slice, "\n\n") != null)
+        {
+            return slice;
+        }
+        // Support minimal single-line HTTP/1.0 probes without headers if EOF follows.
+    }
+    return buf[0..total];
+}
+
+fn isAllowedLoopbackHostHeader(raw: []const u8) bool {
+    var lines = std.mem.splitScalar(u8, raw, '\n');
+    _ = lines.next(); // skip request line
+    while (lines.next()) |raw_line| {
+        const line = std.mem.trimRight(u8, raw_line, "\r");
+        if (line.len == 0) break;
+        const colon = std.mem.indexOfScalar(u8, line, ':') orelse continue;
+        const name = std.mem.trim(u8, line[0..colon], " \t");
+        if (!std.ascii.eqlIgnoreCase(name, "host")) continue;
+        const val = std.mem.trim(u8, line[colon + 1 ..], " \t");
+        const host_only = stripHostPort(val);
+        return isLoopbackName(host_only);
+    }
+    return true;
+}
+
+fn stripHostPort(host_hdr: []const u8) []const u8 {
+    if (std.mem.startsWith(u8, host_hdr, "[")) {
+        const close = std.mem.indexOfScalar(u8, host_hdr, ']') orelse return host_hdr;
+        return host_hdr[0 .. close + 1];
+    }
+    const colon = std.mem.lastIndexOfScalar(u8, host_hdr, ':') orelse return host_hdr;
+    return host_hdr[0..colon];
+}
+
 fn setSocketTimeouts(fd: std.posix.socket_t, seconds: i64) void {
     const tv = std.posix.timeval{ .sec = @intCast(seconds), .usec = 0 };
     std.posix.setsockopt(fd, std.posix.SOL.SOCKET, std.posix.SO.RCVTIMEO, std.mem.asBytes(&tv)) catch |err| {
@@ -261,7 +329,7 @@ fn sendRawHttp(allocator: std.mem.Allocator, addr: std.net.Address, raw_req: []c
     return resp.toOwnedSlice(allocator);
 }
 
-test "MetricsServer serves /metrics, /healthz, /readyz 503 while syncing, HEAD, and /debug/*" {
+test "MetricsServer serves /metrics, /healthz, /readyz 503, HEAD, localhost, split reads, and Host guard" {
     _ = render;
     if (comptime !enabled) return;
     const allocator = std.testing.allocator;
@@ -269,26 +337,50 @@ test "MetricsServer serves /metrics, /healthz, /readyz 503 while syncing, HEAD, 
     var rt = try runtime_mod.NodeRuntime.init(allocator, .{});
     defer rt.deinit();
 
-    var srv = try MetricsServer.init(allocator, "127.0.0.1", 0, &rt);
+    // Binding via "localhost" must succeed (matching CLI --help).
+    var srv = try MetricsServer.init(allocator, "localhost", 0, &rt);
     try srv.start();
     defer srv.deinit();
 
     const paths = [_][]const u8{ "/metrics", "/healthz", "/readyz", "/debug/otel", "/debug/storage", "/debug/shadow" };
     for (paths) |p| {
         var req_buf: [128]u8 = undefined;
-        const req = try std.fmt.bufPrint(&req_buf, "GET {s} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n", .{p});
+        const req = try std.fmt.bufPrint(&req_buf, "GET {s} HTTP/1.1\r\nHost: localhost\r\n\r\n", .{p});
         const resp = try sendRawHttp(allocator, srv.server.listen_address, req);
         defer allocator.free(resp);
         try std.testing.expect(std.mem.startsWith(u8, resp, "HTTP/1.1 200 OK"));
     }
 
-    // Verify HEAD returns headers with zero body.
+    // Fragmented two-write request line must succeed with 200 OK (not 400).
+    {
+        const stream = try std.net.tcpConnectToAddress(srv.server.listen_address);
+        defer stream.close();
+        try stream.writeAll("GET /heal");
+        std.Thread.sleep(20 * std.time.ns_per_ms);
+        try stream.writeAll("thz HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+        var resp = std.ArrayList(u8){};
+        defer resp.deinit(allocator);
+        var tmp: [2048]u8 = undefined;
+        while (true) {
+            const got = try stream.read(&tmp);
+            if (got == 0) break;
+            try resp.appendSlice(allocator, tmp[0..got]);
+        }
+        try std.testing.expect(std.mem.startsWith(u8, resp.items, "HTTP/1.1 200 OK"));
+    }
+
+    // DNS-rebinding Host header on loopback must be rejected with 403 Forbidden.
+    const bad_host = try sendRawHttp(allocator, srv.server.listen_address, "GET /metrics HTTP/1.1\r\nHost: evil.example\r\n\r\n");
+    defer allocator.free(bad_host);
+    try std.testing.expect(std.mem.startsWith(u8, bad_host, "HTTP/1.1 403 Forbidden"));
+
+    // HEAD returns headers with zero body.
     const head_resp = try sendRawHttp(allocator, srv.server.listen_address, "HEAD /healthz HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
     defer allocator.free(head_resp);
     try std.testing.expect(std.mem.startsWith(u8, head_resp, "HTTP/1.1 200 OK"));
     try std.testing.expect(std.mem.endsWith(u8, head_resp, "\r\n\r\n"));
 
-    // Verify /readyz returns 503 + status=not_ready when syncing even at non-zero head.
+    // /readyz returns 503 + status=not_ready when syncing even at non-zero head.
     rt.head_block_number = 100;
     rt.p2p_syncing.store(true, .seq_cst);
     const not_ready = try sendRawHttp(allocator, srv.server.listen_address, "GET /readyz HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");

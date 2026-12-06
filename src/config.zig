@@ -241,6 +241,7 @@ pub const ShadowDiffConfig = struct {
     engine_url: ?[]u8 = null,
     fail_fast: bool = true,
     dump_path: ?[]u8 = null,
+    raw_dump: bool = false,
 };
 
 pub const AppConfig = struct {
@@ -484,7 +485,9 @@ fn resolveMetrics(allocator: std.mem.Allocator, options: cli.Options, _: []const
 
 fn resolveShadowDiff(allocator: std.mem.Allocator, options: cli.Options) LoadError!?ShadowDiffConfig {
     if (options.debug_shadow_rpc == null and options.debug_shadow_engine == null) {
-        if (options.debug_shadow_no_abort or options.debug_shadow_dump != null) return error.InvalidConfig;
+        if (options.debug_shadow_no_abort or options.debug_shadow_dump != null or options.debug_shadow_raw_dump) {
+            return error.InvalidConfig;
+        }
         return null;
     }
     const rpc_url = if (options.debug_shadow_rpc) |u| try allocator.dupe(u8, u) else null;
@@ -497,6 +500,7 @@ fn resolveShadowDiff(allocator: std.mem.Allocator, options: cli.Options) LoadErr
         .engine_url = engine_url,
         .fail_fast = !options.debug_shadow_no_abort,
         .dump_path = dump_path,
+        .raw_dump = options.debug_shadow_raw_dump,
     };
 }
 

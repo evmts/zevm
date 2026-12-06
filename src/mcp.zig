@@ -1,8 +1,8 @@
 //! Native Model Context Protocol (MCP) JSON-RPC 2.0 server (`zevm mcp`).
 //!
-//! Runs over stdio (stream-bounded newline-delimited JSON) and exposes ZEVM's CLI,
-//! JSON-RPC, JWT-bound Engine API, storage engine, telemetry, Chrome/OTel tracing,
-//! Prometheus metrics, and live Geth shadow-diff state with zero external runtime deps.
+//! Runs over stdio (buffered, stream-bounded newline-delimited JSON) and exposes
+//! ZEVM's CLI, JSON-RPC, JWT-bound Engine API, storage engine, telemetry,
+//! Chrome/OTel tracing, Prometheus metrics, and live Geth shadow-diff state.
 const std = @import("std");
 const builtin = @import("builtin");
 const zevm_build_options = @import("zevm_build_options");
@@ -15,7 +15,8 @@ const catalog = @import("mcp_catalog.zig");
 
 pub const enabled = !zevm_build_options.light_only_wasm and !builtin.target.cpu.arch.isWasm();
 pub const MAX_LINE_BYTES: usize = 8 * 1024 * 1024;
-const MAX_HTTP_BYTES: usize = 16 * 1024 * 1024;
+pub const MAX_TOOL_OUTPUT_BYTES: usize = 1024 * 1024;
+const MAX_HTTP_BYTES: usize = 4 * 1024 * 1024;
 const HTTP_IDLE_TIMEOUT_MS: u32 = 10_000;
 const HTTP_TOTAL_TIMEOUT_MS: u32 = 20_000;
 
@@ -30,6 +31,13 @@ pub const McpConfig = struct {
 
 pub fn parseArgs(allocator: std.mem.Allocator, args: []const []const u8) !McpConfig {
     var cfg = McpConfig{};
+    // Check help flags first before loading any env secrets.
+    for (args) |arg| {
+        if (std.mem.eql(u8, arg, "-h") or std.mem.eql(u8, arg, "--help")) {
+            cfg.show_help = true;
+            return cfg;
+        }
+    }
     if (std.posix.getenv("ZEVM_RPC_URL")) |v| if (v.len > 0) {
         cfg.rpc_url = v;
     };
@@ -46,10 +54,7 @@ pub fn parseArgs(allocator: std.mem.Allocator, args: []const []const u8) !McpCon
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
         const arg = args[i];
-        if (std.mem.eql(u8, arg, "-h") or std.mem.eql(u8, arg, "--help")) {
-            cfg.show_help = true;
-            return cfg;
-        } else if (std.mem.eql(u8, arg, "--allow-arbitrary-urls")) {
+        if (std.mem.eql(u8, arg, "--allow-arbitrary-urls")) {
             cfg.allow_arbitrary_urls = true;
         } else if (std.mem.eql(u8, arg, "--rpc-url")) {
             cfg.rpc_url = try requireNextArg(args, &i);
@@ -72,37 +77,61 @@ fn requireNextArg(args: []const []const u8, index: *usize) ![]const u8 {
     return args[index.*];
 }
 
-const LineReadResult = union(enum) {
+pub const LineReadResult = union(enum) {
     line: []const u8,
     too_long,
     eof,
 };
 
-fn readBoundedLine(file: std.fs.File, buf: *std.ArrayList(u8), allocator: std.mem.Allocator) !LineReadResult {
-    buf.clearRetainingCapacity();
-    var byte_buf: [1]u8 = undefined;
-    var overflowed = false;
-    var saw_any = false;
-    while (true) {
-        const n = try file.read(&byte_buf);
-        if (n == 0) {
-            if (!saw_any) return .eof;
-            return if (overflowed) .too_long else .{ .line = buf.items };
-        }
-        saw_any = true;
-        if (byte_buf[0] == '\n') {
-            return if (overflowed) .too_long else .{ .line = buf.items };
-        }
-        if (!overflowed) {
-            if (buf.items.len >= MAX_LINE_BYTES) {
-                overflowed = true;
-                buf.clearRetainingCapacity();
-            } else {
-                try buf.append(allocator, byte_buf[0]);
+/// Chunk-buffered bounded newline reader (4 KiB syscalls, strict 8 MiB line cap,
+/// overflow draining so subsequent lines remain cleanly parseable).
+pub const BufferedLineReader = struct {
+    file: std.fs.File,
+    chunk: [4096]u8 = undefined,
+    pos: usize = 0,
+    len: usize = 0,
+
+    pub fn nextLine(self: *BufferedLineReader, buf: *std.ArrayList(u8), allocator: std.mem.Allocator) !LineReadResult {
+        buf.clearRetainingCapacity();
+        var overflowed = false;
+        var saw_any = false;
+        while (true) {
+            if (self.pos == self.len) {
+                const n = try self.file.read(&self.chunk);
+                if (n == 0) {
+                    if (!saw_any) return .eof;
+                    return if (overflowed) .too_long else .{ .line = buf.items };
+                }
+                self.pos = 0;
+                self.len = n;
+            }
+            saw_any = true;
+            const avail = self.chunk[self.pos..self.len];
+            if (std.mem.indexOfScalar(u8, avail, '\n')) |nl| {
+                const seg = avail[0..nl];
+                self.pos += nl + 1;
+                if (!overflowed) {
+                    if (buf.items.len + seg.len > MAX_LINE_BYTES) {
+                        overflowed = true;
+                        buf.clearRetainingCapacity();
+                    } else {
+                        try buf.appendSlice(allocator, seg);
+                    }
+                }
+                return if (overflowed) .too_long else .{ .line = buf.items };
+            }
+            self.pos = self.len;
+            if (!overflowed) {
+                if (buf.items.len + avail.len > MAX_LINE_BYTES) {
+                    overflowed = true;
+                    buf.clearRetainingCapacity();
+                } else {
+                    try buf.appendSlice(allocator, avail);
+                }
             }
         }
     }
-}
+};
 
 /// Runs the MCP JSON-RPC 2.0 server over stdin/stdout until EOF.
 pub fn runStdio(allocator: std.mem.Allocator, args: []const []const u8) !void {
@@ -113,13 +142,13 @@ pub fn runStdio(allocator: std.mem.Allocator, args: []const []const u8) !void {
         return;
     }
 
-    const stdin = std.fs.File.stdin();
+    var reader = BufferedLineReader{ .file = std.fs.File.stdin() };
     const stdout = std.fs.File.stdout();
     var line_buf = std.ArrayList(u8){};
     defer line_buf.deinit(allocator);
 
     while (true) {
-        const res = try readBoundedLine(stdin, &line_buf, allocator);
+        const res = try reader.nextLine(&line_buf, allocator);
         switch (res) {
             .eof => break,
             .too_long => {
@@ -171,30 +200,41 @@ pub fn handleMessage(allocator: std.mem.Allocator, cfg: McpConfig, raw_line: []c
     };
     if (parsed != .object) return try formatError(allocator, .null, -32600, "Invalid Request");
 
-    const id_val = parsed.object.get("id");
+    // Validate `id` BEFORE emitting any error envelope so non-scalar / null IDs are never echoed.
+    const raw_id = parsed.object.get("id");
+    const safe_err_id: std.json.Value = if (raw_id) |iv| switch (iv) {
+        .integer, .string => iv,
+        else => .null,
+    } else .null;
+    if (raw_id) |iv| {
+        if (iv != .integer and iv != .string) {
+            return try formatError(allocator, .null, -32600, "Invalid Request: id must be a non-null string or integer");
+        }
+    }
+
     const ver_val = parsed.object.get("jsonrpc") orelse {
-        return try formatError(allocator, id_val orelse .null, -32600, "Invalid Request: missing jsonrpc");
+        return try formatError(allocator, safe_err_id, -32600, "Invalid Request: missing jsonrpc");
     };
     if (ver_val != .string or !std.mem.eql(u8, ver_val.string, "2.0")) {
-        return try formatError(allocator, id_val orelse .null, -32600, "Invalid Request: jsonrpc must be 2.0");
+        return try formatError(allocator, safe_err_id, -32600, "Invalid Request: jsonrpc must be 2.0");
     }
 
     const method_val = parsed.object.get("method") orelse {
-        return try formatError(allocator, id_val orelse .null, -32600, "Invalid Request: missing method");
+        return try formatError(allocator, safe_err_id, -32600, "Invalid Request: missing method");
     };
-    if (method_val != .string) return try formatError(allocator, id_val orelse .null, -32600, "Invalid method");
+    if (method_val != .string) return try formatError(allocator, safe_err_id, -32600, "Invalid method");
     const method = method_val.string;
     const params = parsed.object.get("params");
 
     // True JSON-RPC 2.0 notification (no `id`): never emit a response.
     // Requests WITH an `id` targeting `notifications/*` are NOT silently dropped.
-    if (id_val == null) return null;
-    const id = id_val.?;
-    if (id != .integer and id != .string and id != .null) {
-        return try formatError(allocator, .null, -32600, "Invalid Request: id must be string, integer, or null");
-    }
+    if (raw_id == null) return null;
+    const id = raw_id.?;
 
     if (std.mem.eql(u8, method, "initialize")) {
+        if (!isValidInitializeParams(params)) {
+            return try formatError(allocator, id, -32602, "Invalid params: initialize requires protocolVersion, capabilities, and clientInfo");
+        }
         const body = try std.fmt.allocPrint(
             arena,
             "{{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{{\"tools\":{{}},\"resources\":{{}}}}," ++
@@ -209,17 +249,19 @@ pub fn handleMessage(allocator: std.mem.Allocator, cfg: McpConfig, raw_line: []c
         return try formatResultRaw(allocator, id, catalog.RESOURCES_LIST_JSON);
     }
     if (std.mem.eql(u8, method, "tools/call")) {
-        const outcome = handleToolCall(arena, cfg, params) catch |err| {
-            return try formatError(allocator, id, -32603, @errorName(err));
+        const outcome = handleToolCall(arena, cfg, params) catch |err| switch (err) {
+            error.InvalidParams => return try formatError(allocator, id, -32602, "Invalid params"),
+            else => return try formatError(allocator, id, -32603, @errorName(err)),
         };
         return switch (outcome) {
-            .ok => |out| try formatToolText(allocator, id, out.text, out.is_error),
+            .ok => |out| try formatToolText(allocator, id, boundToolOutput(arena, out.text), out.is_error),
             .protocol_err => |pe| try formatError(allocator, id, pe.code, pe.message),
         };
     }
     if (std.mem.eql(u8, method, "resources/read")) {
-        const outcome = handleResourceRead(arena, cfg, params) catch |err| {
-            return try formatError(allocator, id, -32603, @errorName(err));
+        const outcome = handleResourceRead(arena, cfg, params) catch |err| switch (err) {
+            error.InvalidParams => return try formatError(allocator, id, -32602, "Invalid params"),
+            else => return try formatError(allocator, id, -32603, @errorName(err)),
         };
         return switch (outcome) {
             .ok => |out| try formatResultRaw(allocator, id, out.text),
@@ -227,6 +269,27 @@ pub fn handleMessage(allocator: std.mem.Allocator, cfg: McpConfig, raw_line: []c
         };
     }
     return try formatError(allocator, id, -32601, "Method not found");
+}
+
+fn isValidInitializeParams(params: ?std.json.Value) bool {
+    const p = params orelse return false;
+    if (p != .object) return false;
+    const pv = p.object.get("protocolVersion") orelse return false;
+    if (pv != .string or pv.string.len == 0) return false;
+    const caps = p.object.get("capabilities") orelse return false;
+    if (caps != .object) return false;
+    const info = p.object.get("clientInfo") orelse return false;
+    if (info != .object) return false;
+    const cname = info.object.get("name") orelse return false;
+    if (cname != .string or cname.string.len == 0) return false;
+    return true;
+}
+
+fn boundToolOutput(arena: std.mem.Allocator, text: []const u8) []const u8 {
+    if (text.len <= MAX_TOOL_OUTPUT_BYTES) return text;
+    var cut = MAX_TOOL_OUTPUT_BYTES - 64;
+    while (cut > 0 and (text[cut] & 0xc0) == 0x80) : (cut -= 1) {}
+    return std.fmt.allocPrint(arena, "{s}\n... [truncated at {d} bytes]", .{ text[0..cut], MAX_TOOL_OUTPUT_BYTES }) catch text[0..cut];
 }
 
 fn handleToolCall(arena: std.mem.Allocator, cfg: McpConfig, params: ?std.json.Value) !ToolOutcome {
@@ -270,12 +333,8 @@ fn handleToolCall(arena: std.mem.Allocator, cfg: McpConfig, params: ?std.json.Va
     }
     if (std.mem.eql(u8, name, "zevm_trace")) {
         const format = try getCheckedOptString(args_obj, "format") orelse "chrome";
-        if (std.mem.eql(u8, format, "otel")) {
-            return fetchMetricsOrRpc(arena, args_obj, cfg, "/debug/otel", "zevm_otelTrace");
-        }
-        if (std.mem.eql(u8, format, "chrome")) {
-            return fetchMetricsOrRpc(arena, args_obj, cfg, "/debug/trace", "zevm_chromeTrace");
-        }
+        if (std.mem.eql(u8, format, "otel")) return fetchMetricsOrRpc(arena, args_obj, cfg, "/debug/otel", "zevm_otelTrace");
+        if (std.mem.eql(u8, format, "chrome")) return fetchMetricsOrRpc(arena, args_obj, cfg, "/debug/trace", "zevm_chromeTrace");
         return .{ .protocol_err = .{ .code = -32602, .message = "Invalid params: format must be 'chrome' or 'otel'" } };
     }
     if (std.mem.eql(u8, name, "zevm_metrics")) {
@@ -318,10 +377,6 @@ fn dispatchEngineRpcTool(arena: std.mem.Allocator, cfg: McpConfig, args_obj: ?st
     return .{ .ok = callJsonRpcUnwrapped(arena, cfg.engine_url, method, rpc_params, cfg.jwt_secret, true) };
 }
 
-/// Unambiguous destination selection:
-/// - Explicit `rpcUrl` (without `metricsUrl`) calls that RPC node directly (never hits default metrics server).
-/// - Explicit `metricsUrl` (without `rpcUrl`) calls that metrics endpoint only (never silently swallows error).
-/// - Neither supplied tries configured `cfg.metrics_url`, falling back to `cfg.rpc_url` with `.result` unwrapped.
 fn fetchMetricsOrRpc(
     arena: std.mem.Allocator,
     args_obj: ?std.json.ObjectMap,
@@ -370,38 +425,38 @@ fn handleResourceRead(arena: std.mem.Allocator, cfg: McpConfig, params: ?std.jso
     } else if (std.mem.eql(u8, uri, "zevm://node/health")) blk: {
         const res = try fetchMetricsOrRpc(arena, null, cfg, "/healthz", "zevm_syncStatus");
         break :blk switch (res) {
-            .ok => |o| if (o.is_error) return .{ .protocol_err = .{ .code = -32603, .message = o.text } } else o.text,
-            .protocol_err => |pe| return .{ .protocol_err = pe },
-        };
-    } else if (std.mem.eql(u8, uri, "zevm://node/storage")) blk: {
-        const res = try fetchMetricsOrRpc(arena, null, cfg, "/debug/storage", "zevm_storageStats");
-        break :blk switch (res) {
-            .ok => |o| if (o.is_error) return .{ .protocol_err = .{ .code = -32603, .message = o.text } } else o.text,
-            .protocol_err => |pe| return .{ .protocol_err = pe },
-        };
-    } else if (std.mem.eql(u8, uri, "zevm://node/telemetry")) blk: {
-        const res = try fetchMetricsOrRpc(arena, null, cfg, "/debug/telemetry", "zevm_telemetry");
-        break :blk switch (res) {
-            .ok => |o| if (o.is_error) return .{ .protocol_err = .{ .code = -32603, .message = o.text } } else o.text,
-            .protocol_err => |pe| return .{ .protocol_err = pe },
-        };
-    } else if (std.mem.eql(u8, uri, "zevm://node/shadow-diff")) blk: {
-        const res = try fetchMetricsOrRpc(arena, null, cfg, "/debug/shadow", "zevm_shadowDiffStatus");
-        break :blk switch (res) {
-            .ok => |o| if (o.is_error) return .{ .protocol_err = .{ .code = -32603, .message = o.text } } else o.text,
+            .ok => |o| o.text,
             .protocol_err => |pe| return .{ .protocol_err = pe },
         };
     } else if (std.mem.eql(u8, uri, "zevm://node/metrics")) blk: {
         mime = "text/plain";
         const target = try std.fmt.allocPrint(arena, "{s}/metrics", .{std.mem.trimRight(u8, cfg.metrics_url, "/")});
-        const o = httpGetOutcome(arena, target);
-        if (o.is_error) return .{ .protocol_err = .{ .code = -32603, .message = o.text } };
-        break :blk o.text;
-    } else return .{ .protocol_err = .{ .code = -32002, .message = "Resource not found" } };
+        break :blk httpGetOutcome(arena, target).text;
+    } else if (std.mem.eql(u8, uri, "zevm://node/telemetry")) blk: {
+        const res = try fetchMetricsOrRpc(arena, null, cfg, "/debug/telemetry", "zevm_telemetry");
+        break :blk switch (res) {
+            .ok => |o| o.text,
+            .protocol_err => |pe| return .{ .protocol_err = pe },
+        };
+    } else if (std.mem.eql(u8, uri, "zevm://node/storage")) blk: {
+        const res = try fetchMetricsOrRpc(arena, null, cfg, "/debug/storage", "zevm_storageStats");
+        break :blk switch (res) {
+            .ok => |o| o.text,
+            .protocol_err => |pe| return .{ .protocol_err = pe },
+        };
+    } else if (std.mem.eql(u8, uri, "zevm://node/shadow-diff")) blk: {
+        const res = try fetchMetricsOrRpc(arena, null, cfg, "/debug/shadow", "zevm_shadowDiffStatus");
+        break :blk switch (res) {
+            .ok => |o| o.text,
+            .protocol_err => |pe| return .{ .protocol_err = pe },
+        };
+    } else {
+        return .{ .protocol_err = .{ .code = -32002, .message = "Resource not found" } };
+    };
 
     var out = std.Io.Writer.Allocating.init(arena);
     try std.json.Stringify.value(.{
-        .contents = .{.{ .uri = uri, .mimeType = mime, .text = text }},
+        .contents = .{.{ .uri = uri, .mimeType = mime, .text = boundToolOutput(arena, text) }},
     }, .{}, &out.writer);
     return .{ .ok = .{ .text = try out.toOwnedSlice() } };
 }
@@ -428,19 +483,15 @@ fn resolveAllowedUrl(
     return null;
 }
 
+/// Strict default policy: overrides MUST match the exact operator-configured
+/// `rpc_url` or `metrics_url` origin AND carry no userinfo, non-root path, query, or fragment.
 fn isAllowedOverrideUrl(cfg: McpConfig, candidate: []const u8) bool {
     const uri = std.Uri.parse(candidate) catch return false;
     if (!std.ascii.eqlIgnoreCase(uri.scheme, "http") and !std.ascii.eqlIgnoreCase(uri.scheme, "https")) return false;
-    const host_comp = uri.host orelse return false;
-    var host_buf: [256]u8 = undefined;
-    const host = host_comp.toRaw(&host_buf) catch return false;
-    if (std.ascii.eqlIgnoreCase(host, "localhost") or
-        std.mem.eql(u8, host, "127.0.0.1") or
-        std.mem.eql(u8, host, "::1") or
-        std.mem.eql(u8, host, "[::1]"))
-    {
-        return true;
-    }
+    if (uri.user != null or uri.password != null or uri.query != null or uri.fragment != null) return false;
+    var path_buf: [256]u8 = undefined;
+    const raw_path = uri.path.toRaw(&path_buf) catch return false;
+    if (raw_path.len > 0 and !std.mem.eql(u8, raw_path, "/")) return false;
     return sameOrigin(candidate, cfg.rpc_url) or sameOrigin(candidate, cfg.metrics_url);
 }
 
@@ -448,7 +499,7 @@ fn sameOrigin(a_url: []const u8, b_url: []const u8) bool {
     const a = std.Uri.parse(a_url) catch return false;
     const b = std.Uri.parse(b_url) catch return false;
     if (!std.ascii.eqlIgnoreCase(a.scheme, b.scheme)) return false;
-    if (a.port != b.port) return false;
+    if (effectivePort(a) != effectivePort(b)) return false;
     const ah = a.host orelse return false;
     const bh = b.host orelse return false;
     var ab: [256]u8 = undefined;
@@ -456,6 +507,11 @@ fn sameOrigin(a_url: []const u8, b_url: []const u8) bool {
     const as = ah.toRaw(&ab) catch return false;
     const bs = bh.toRaw(&bb) catch return false;
     return std.ascii.eqlIgnoreCase(as, bs);
+}
+
+fn effectivePort(uri: std.Uri) u16 {
+    if (uri.port) |p| return p;
+    return if (std.ascii.eqlIgnoreCase(uri.scheme, "https")) 443 else 80;
 }
 
 fn callJsonRpcUnwrapped(
@@ -484,14 +540,11 @@ fn callJsonRpcUnwrapped(
     const post = httpPostOutcome(arena, url, payload.written(), jwt_secret);
     if (post.is_error) return post;
 
-    // Detect JSON-RPC `"error"` inside HTTP 200 responses and unwrap `.result` when requested.
     const parsed = std.json.parseFromSliceLeaky(std.json.Value, arena, post.text, .{}) catch {
         return .{ .text = post.text, .is_error = true };
     };
     if (parsed == .object) {
-        if (parsed.object.get("error") != null) {
-            return .{ .text = post.text, .is_error = true };
-        }
+        if (parsed.object.get("error") != null) return .{ .text = post.text, .is_error = true };
         if (!keep_envelope) {
             if (parsed.object.get("result")) |res_val| {
                 var unwrapped = std.Io.Writer.Allocating.init(arena);
@@ -520,9 +573,7 @@ fn httpPostOutcome(arena: std.mem.Allocator, url: []const u8, body: []const u8, 
         .max_response_bytes = MAX_HTTP_BYTES,
         .idle_timeout_ms = HTTP_IDLE_TIMEOUT_MS,
         .total_timeout_ms = HTTP_TOTAL_TIMEOUT_MS,
-    }) catch |err| {
-        return formatTransportError(arena, url, err);
-    };
+    }) catch |err| return formatTransportError(arena, url, err);
     if (resp.status < 200 or resp.status >= 300) {
         var rbuf: [256]u8 = undefined;
         const msg = std.fmt.allocPrint(arena, "HTTP {d} from {s}", .{ resp.status, log.redactUrl(&rbuf, url) }) catch "UpstreamHttpError";
@@ -538,9 +589,7 @@ fn httpGetOutcome(arena: std.mem.Allocator, url: []const u8) ToolOutput {
         .max_response_bytes = MAX_HTTP_BYTES,
         .idle_timeout_ms = HTTP_IDLE_TIMEOUT_MS,
         .total_timeout_ms = HTTP_TOTAL_TIMEOUT_MS,
-    }) catch |err| {
-        return formatTransportError(arena, url, err);
-    };
+    }) catch |err| return formatTransportError(arena, url, err);
     if (resp.status < 200 or resp.status >= 300) {
         var rbuf: [256]u8 = undefined;
         const msg = std.fmt.allocPrint(arena, "HTTP {d} from {s}", .{ resp.status, log.redactUrl(&rbuf, url) }) catch "UpstreamHttpError";
@@ -606,125 +655,7 @@ fn formatError(allocator: std.mem.Allocator, id: std.json.Value, code: i64, msg:
     return out.toOwnedSlice();
 }
 
-test "mcp security, error channels, node routing, and live loopback HTTP proxy" {
+test {
     _ = catalog;
-    if (comptime !enabled) return;
-    const allocator = std.testing.allocator;
-
-    // 1. parseArgs validates flags & --help.
-    const help_cfg = try parseArgs(allocator, &.{"--help"});
-    try std.testing.expect(help_cfg.show_help);
-    try std.testing.expectError(error.UnknownMcpFlag, parseArgs(allocator, &.{"--bogus"}));
-    try std.testing.expectError(error.MissingMcpFlagValue, parseArgs(allocator, &.{"--rpc-url"}));
-
-    // 2. Spawn live loopback mock server verifying JWT auth, RPC error -> isError:true, and explicit rpcUrl routing.
-    const addr = try std.net.Address.parseIp("127.0.0.1", 0);
-    var srv = try addr.listen(.{ .reuse_address = true });
-    defer srv.deinit();
-    const port = srv.listen_address.getPort();
-
-    const MockNode = struct {
-        server: *std.net.Server,
-        saw_bearer: bool = false,
-        fn run(self: *@This()) void {
-            for (0..3) |i| {
-                const conn = self.server.accept() catch return;
-                defer conn.stream.close();
-                var buf: [4096]u8 = undefined;
-                const n = conn.stream.read(&buf) catch return;
-                const req = buf[0..n];
-                const body: []const u8 = switch (i) {
-                    0 => blk: {
-                        if (std.mem.indexOf(u8, req, "Bearer eyJ") != null) self.saw_bearer = true;
-                        break :blk "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"status\":\"VALID\"}}";
-                    },
-                    1 => "{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32000,\"message\":\"reverted\"}}",
-                    else => "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"storageEngine\":\"flat_lsm\",\"chainId\":999}}",
-                };
-                var hdr: [256]u8 = undefined;
-                const h = std.fmt.bufPrint(&hdr, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n", .{body.len}) catch return;
-                conn.stream.writeAll(h) catch return;
-                conn.stream.writeAll(body) catch return;
-            }
-        }
-    };
-    var mock = MockNode{ .server = &srv };
-    const t = try std.Thread.spawn(.{}, MockNode.run, .{&mock});
-    defer t.join();
-
-    var url_buf: [64]u8 = undefined;
-    const url = try std.fmt.bufPrint(&url_buf, "http://127.0.0.1:{d}", .{port});
-    const cfg = McpConfig{
-        .rpc_url = url,
-        .engine_url = url,
-        .metrics_url = "http://127.0.0.1:1", // unreachable default metrics
-        .jwt_secret = [_]u8{0x42} ** 32,
-    };
-
-    // Envelope validation & MCP error channels.
-    const bad_ver = (try handleMessage(allocator, cfg, "{\"jsonrpc\":\"1.0\",\"id\":1,\"method\":\"ping\"}")).?;
-    defer allocator.free(bad_ver);
-    try std.testing.expect(std.mem.indexOf(u8, bad_ver, "\"code\":-32600") != null);
-
-    const bad_notif = (try handleMessage(allocator, cfg, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"notifications/foo\"}")).?;
-    defer allocator.free(bad_notif);
-    try std.testing.expect(std.mem.indexOf(u8, bad_notif, "\"code\":-32601") != null);
-
-    const unknown_tool = (try handleMessage(allocator, cfg, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"missing\"}}")).?;
-    defer allocator.free(unknown_tool);
-    try std.testing.expect(std.mem.indexOf(u8, unknown_tool, "\"code\":-32602") != null);
-
-    const unknown_res = (try handleMessage(allocator, cfg, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"resources/read\",\"params\":{\"uri\":\"zevm://nope\"}}")).?;
-    defer allocator.free(unknown_res);
-    try std.testing.expect(std.mem.indexOf(u8, unknown_res, "\"code\":-32002") != null);
-
-    // Security: engineUrl override MUST be rejected with -32602!
-    const hijack = (try handleMessage(
-        allocator,
-        cfg,
-        "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"zevm_engine_rpc\",\"arguments\":{\"method\":\"engine_exchangeCapabilities\",\"engineUrl\":\"http://evil.invalid\"}}}",
-    )).?;
-    defer allocator.free(hijack);
-    try std.testing.expect(std.mem.indexOf(u8, hijack, "\"code\":-32602") != null);
-
-    // Security: non-loopback SSRF rpcUrl MUST be rejected with -32602!
-    const ssrf = (try handleMessage(
-        allocator,
-        cfg,
-        "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{\"name\":\"zevm_rpc\",\"arguments\":{\"method\":\"eth_chainId\",\"rpcUrl\":\"http://169.254.169.254/latest\"}}}",
-    )).?;
-    defer allocator.free(ssrf);
-    try std.testing.expect(std.mem.indexOf(u8, ssrf, "\"code\":-32602") != null);
-
-    // Live proxy 1: Engine RPC sends signed JWT bearer to operator-configured engine_url.
-    const eng_ok = (try handleMessage(
-        allocator,
-        cfg,
-        "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"zevm_engine_rpc\",\"arguments\":{\"method\":\"engine_forkchoiceUpdatedV3\",\"params\":[]}}}",
-    )).?;
-    defer allocator.free(eng_ok);
-    try std.testing.expect(std.mem.indexOf(u8, eng_ok, "\"isError\":false") != null);
-
-    // Live proxy 2: Upstream JSON-RPC error MUST return isError:true!
-    const rpc_err = (try handleMessage(
-        allocator,
-        cfg,
-        "{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"tools/call\",\"params\":{\"name\":\"zevm_rpc\",\"arguments\":{\"method\":\"eth_call\",\"params\":[]}}}",
-    )).?;
-    defer allocator.free(rpc_err);
-    try std.testing.expect(std.mem.indexOf(u8, rpc_err, "\"isError\":true") != null);
-
-    // Live proxy 3: Explicit rpcUrl queries RPC directly and unwraps `.result` to bare JSON object!
-    const direct_req = try std.fmt.allocPrint(
-        allocator,
-        "{{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"tools/call\",\"params\":{{\"name\":\"zevm_storage_stats\",\"arguments\":{{\"rpcUrl\":\"{s}\"}}}}}}",
-        .{url},
-    );
-    defer allocator.free(direct_req);
-    const direct_resp = (try handleMessage(allocator, cfg, direct_req)).?;
-    defer allocator.free(direct_resp);
-    try std.testing.expect(std.mem.indexOf(u8, direct_resp, "\"isError\":false") != null);
-    try std.testing.expect(std.mem.indexOf(u8, direct_resp, "flat_lsm") != null);
-    try std.testing.expect(std.mem.indexOf(u8, direct_resp, "\\\"jsonrpc\\\"") == null);
-    try std.testing.expect(mock.saw_bearer);
+    _ = @import("mcp_test.zig");
 }

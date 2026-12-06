@@ -28,8 +28,68 @@ function argValue(flag, fallback = null) {
 }
 
 const zevmBin = path.resolve(argValue("--zevm-bin", "./zig-out/bin/zevm"));
+const gethBin = argValue("--geth-bin", null);
 const gethImage = argValue("--geth-image", "docker.io/ethereum/client-go:v1.17.12");
 const containerBin = argValue("--container-bin", "podman");
+
+function hasCommand(cmd) {
+  return spawnSync("sh", ["-c", `command -v "${cmd}" >/dev/null 2>&1`]).status === 0;
+}
+
+function sendWsRpc(port, payload) {
+  return new Promise((resolve, reject) => {
+    const key = crypto.randomBytes(16).toString("base64");
+    const sock = net.connect(port, "127.0.0.1", () => {
+      sock.write(
+        `GET / HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n` +
+          `Sec-WebSocket-Key: ${key}\r\nSec-WebSocket-Version: 13\r\n\r\n`,
+      );
+    });
+    let upgraded = false;
+    let buf = Buffer.alloc(0);
+    const timer = setTimeout(() => { sock.destroy(); reject(new Error("ws timeout")); }, 5000);
+    sock.on("error", (e) => { clearTimeout(timer); reject(e); });
+    sock.on("data", (chunk) => {
+      buf = Buffer.concat([buf, chunk]);
+      if (!upgraded) {
+        const hdrEnd = buf.indexOf("\r\n\r\n");
+        if (hdrEnd < 0) return;
+        const head = buf.subarray(0, hdrEnd).toString("utf8");
+        if (!head.includes("101")) {
+          clearTimeout(timer);
+          sock.destroy();
+          reject(new Error(`ws upgrade failed: ${head}`));
+          return;
+        }
+        upgraded = true;
+        buf = buf.subarray(hdrEnd + 4);
+        const data = Buffer.from(payload, "utf8");
+        const mask = crypto.randomBytes(4);
+        const header = data.length < 126
+          ? Buffer.from([0x81, 0x80 | data.length])
+          : Buffer.from([0x81, 0x80 | 126, (data.length >> 8) & 0xff, data.length & 0xff]);
+        const masked = Buffer.alloc(data.length);
+        for (let i = 0; i < data.length; i++) masked[i] = data[i] ^ mask[i & 3];
+        sock.write(Buffer.concat([header, mask, masked]));
+      }
+      if (upgraded && buf.length >= 2) {
+        let len = buf[1] & 0x7f;
+        let off = 2;
+        if (len === 126) {
+          if (buf.length < 4) return;
+          len = (buf[2] << 8) | buf[3];
+          off = 4;
+        }
+        if (buf.length >= off + len) {
+          clearTimeout(timer);
+          const msg = buf.subarray(off, off + len).toString("utf8");
+          sock.end();
+          resolve(JSON.parse(msg));
+        }
+      }
+    });
+  });
+}
 
 async function freePort() {
   return new Promise((resolve, reject) => {
@@ -169,31 +229,54 @@ async function testLiveGethShadowAndObservability() {
   const containerName = `zevm-shadow-geth-${process.pid}`;
   fs.writeFileSync(zevmCfgPath, JSON.stringify(makeZevmConfig({ rpcPort: zevmRpcPort, enginePort: zevmEngPort, genesisPath }), null, 2));
 
-  const initRes = spawnSync(
-    containerBin,
-    ["run", "--rm", "-v", `${tmpDir}:/work:Z`, gethImage, "--datadir", "/work/geth", "init", "/work/genesis.json"],
-    { encoding: "utf8" },
-  );
-  assert.equal(initRes.status, 0, `geth init failed: ${initRes.stderr}`);
+  const resolvedGethBin = gethBin || (hasCommand("geth") ? "geth" : null);
+  const useNativeGeth = resolvedGethBin !== null && argValue("--container-bin", null) === null && argValue("--geth-image", null) === null;
 
-  const gethProc = spawn(
-    containerBin,
-    [
-      "run", "--rm", "--name", containerName, "--network", "host",
-      "-v", `${tmpDir}:/work:Z`,
-      gethImage,
-      "--datadir", "/work/geth",
-      "--networkid", "1337",
-      "--syncmode", "full",
-      "--history.state", "0",
-      "--nodiscover", "--maxpeers", "0", "--port", "0",
-      "--http", "--http.addr", "127.0.0.1", "--http.port", String(gethRpcPort),
-      "--http.api", "eth,net,web3,debug,txpool",
-      "--authrpc.addr", "127.0.0.1", "--authrpc.port", String(gethEngPort),
-      "--authrpc.jwtsecret", "/work/jwt.hex",
-    ],
-    { stdio: ["ignore", "pipe", "pipe"] },
-  );
+  let gethProc;
+  if (useNativeGeth) {
+    const initRes = spawnSync(resolvedGethBin, ["--datadir", gethDir, "init", genesisPath], { encoding: "utf8" });
+    assert.equal(initRes.status, 0, `native geth init failed: ${initRes.stderr}`);
+    gethProc = spawn(
+      resolvedGethBin,
+      [
+        "--datadir", gethDir,
+        "--networkid", "1337",
+        "--syncmode", "full",
+        "--history.state", "0",
+        "--nodiscover", "--maxpeers", "0", "--port", "0",
+        "--http", "--http.addr", "127.0.0.1", "--http.port", String(gethRpcPort),
+        "--http.api", "eth,net,web3,debug,txpool",
+        "--authrpc.addr", "127.0.0.1", "--authrpc.port", String(gethEngPort),
+        "--authrpc.jwtsecret", jwtPath,
+      ],
+      { stdio: ["ignore", "pipe", "pipe"] },
+    );
+  } else {
+    const initRes = spawnSync(
+      containerBin,
+      ["run", "--rm", "-v", `${tmpDir}:/work:Z`, gethImage, "--datadir", "/work/geth", "init", "/work/genesis.json"],
+      { encoding: "utf8" },
+    );
+    assert.equal(initRes.status, 0, `geth init failed: ${initRes.stderr}`);
+    gethProc = spawn(
+      containerBin,
+      [
+        "run", "--rm", "--name", containerName, "--network", "host",
+        "-v", `${tmpDir}:/work:Z`,
+        gethImage,
+        "--datadir", "/work/geth",
+        "--networkid", "1337",
+        "--syncmode", "full",
+        "--history.state", "0",
+        "--nodiscover", "--maxpeers", "0", "--port", "0",
+        "--http", "--http.addr", "127.0.0.1", "--http.port", String(gethRpcPort),
+        "--http.api", "eth,net,web3,debug,txpool",
+        "--authrpc.addr", "127.0.0.1", "--authrpc.port", String(gethEngPort),
+        "--authrpc.jwtsecret", "/work/jwt.hex",
+      ],
+      { stdio: ["ignore", "pipe", "pipe"] },
+    );
+  }
 
   let zevmProc = null;
   try {
@@ -207,7 +290,7 @@ async function testLiveGethShadowAndObservability() {
         "--storage-engine", "flat_lsm",
         "--cache-mb", "128",
         "--authrpc.jwtsecret", jwtPath,
-        "--metrics-host", "127.0.0.1", "--metrics-port", String(metricsPort),
+        "--metrics-host", "localhost", "--metrics-port", String(metricsPort),
         "--debug-shadow-rpc", `http://127.0.0.1:${gethRpcPort}`,
         "--debug-shadow-engine", `http://127.0.0.1:${gethEngPort}`,
         "--debug-shadow-dump", dumpPath,
@@ -316,14 +399,80 @@ async function testLiveGethShadowAndObservability() {
     const blk1 = await rpcCall(zevmRpcUrl, "eth_getBlockByNumber", ["0x1", true]);
     assert.equal(blk1.result.hash, payload.blockHash);
 
+    // 3b. Batched Engine API FCU(2 payloads) -> batched getPayloadV3(2 translated IDs)!
+    const fcuBatchRes = await fetch(zevmEngUrl, {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: `Bearer ${makeJwt(jwtHex)}` },
+      body: JSON.stringify([
+        {
+          jsonrpc: "2.0", id: 201, method: "engine_forkchoiceUpdatedV3",
+          params: [
+            { headBlockHash: payload.blockHash, safeBlockHash: payload.blockHash, finalizedBlockHash: payload.blockHash },
+            {
+              timestamp: "0x66000018",
+              prevRandao: "0x" + "33".repeat(32),
+              suggestedFeeRecipient: "0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266",
+              withdrawals: [],
+              parentBeaconBlockRoot: "0x" + "44".repeat(32),
+            },
+          ],
+        },
+        {
+          jsonrpc: "2.0", id: 202, method: "engine_forkchoiceUpdatedV3",
+          params: [
+            { headBlockHash: payload.blockHash, safeBlockHash: payload.blockHash, finalizedBlockHash: payload.blockHash },
+            {
+              timestamp: "0x66000024",
+              prevRandao: "0x" + "55".repeat(32),
+              suggestedFeeRecipient: "0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266",
+              withdrawals: [],
+              parentBeaconBlockRoot: "0x" + "66".repeat(32),
+            },
+          ],
+        },
+      ]),
+    });
+    assert.equal(fcuBatchRes.status, 200);
+    const fcuBatch = await fcuBatchRes.json();
+    assert.equal(fcuBatch.length, 2);
+    assert.ok(fcuBatch[0].result.payloadId && fcuBatch[1].result.payloadId);
+
+    const gpBatchRes = await fetch(zevmEngUrl, {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: `Bearer ${makeJwt(jwtHex)}` },
+      body: JSON.stringify([
+        { jsonrpc: "2.0", id: 203, method: "engine_getPayloadV3", params: [fcuBatch[0].result.payloadId] },
+        { jsonrpc: "2.0", id: 204, method: "engine_getPayloadV3", params: [fcuBatch[1].result.payloadId] },
+      ]),
+    });
+    assert.equal(gpBatchRes.status, 200);
+    const gpBatch = await gpBatchRes.json();
+    assert.equal(gpBatch.length, 2);
+    assert.equal(gpBatch[0].result.executionPayload.blockNumber, "0x2");
+    assert.equal(gpBatch[1].result.executionPayload.blockNumber, "0x2");
+
+    // 3c. Concurrent multi-connection burst + WebSocket JSON-RPC shadow mirroring!
+    const burst = await Promise.all(
+      Array.from({ length: 8 }, (_, idx) =>
+        rpcCall(zevmRpcUrl, idx % 2 === 0 ? "eth_blockNumber" : "eth_chainId"),
+      ),
+    );
+    assert.equal(burst.length, 8);
+    const wsResp = await sendWsRpc(zevmRpcPort, JSON.stringify({ jsonrpc: "2.0", id: 301, method: "eth_chainId", params: [] }));
+    assert.equal(wsResp.result, "0x539");
+
+    // 3d. Trigger two distinct bogus unknown methods to verify `_unknown` metric collapsing (cardinality guard)!
+    await rpcCall(zevmRpcUrl, "bogus_unknown_method_alpha", []);
+    await rpcCall(zevmRpcUrl, "bogus_unknown_method_beta", []);
+
     // 4. Verify shadow-diff live counters via observability HTTP endpoint
     const sd = await (await fetch(`${metricsUrl}/debug/shadow`)).json();
     assert.equal(sd.active, true);
     assert.equal(sd.failFast, true);
     assert.equal(sd.divergedTotal, 0, `unexpected divergence: ${JSON.stringify(sd)}`);
     assert.equal(sd.transportErrors, 0);
-    assert.ok(sd.matchedTotal >= methods.length + 5, `expected >=${methods.length + 5} matches, got ${sd.matchedTotal}`);
-    console.log(`[PASS] Live Geth shadow-diff + Engine build round-trip: ${sd.matchedTotal}/${sd.comparedTotal} matched, 0 diverged!`);
+    assert.ok(sd.matchedTotal >= methods.length + 15, `expected >=${methods.length + 15} matches, got ${sd.matchedTotal}`);
+    console.log(`[PASS] Live Geth shadow-diff + Engine single/batch + WS + concurrent burst: ${sd.matchedTotal}/${sd.comparedTotal} matched, 0 diverged!`);
 
     // 5. Verify ALL observability HTTP endpoints (/metrics, /healthz, /readyz, /debug/*)
     const promText = await (await fetch(`${metricsUrl}/metrics`)).text();
@@ -332,8 +481,12 @@ async function testLiveGethShadowAndObservability() {
     assert.ok(promText.includes("zevm_chain_head_block 1"));
     assert.ok(promText.includes("zevm_shadow_diff_matched_total "));
     assert.ok(promText.includes("# TYPE zevm_rpc_errors_total counter"));
-    assert.ok(promText.includes("# TYPE zevm_rpc_latency_seconds summary"));
+    assert.ok(promText.includes("# TYPE zevm_rpc_latency_seconds histogram"));
+    assert.ok(promText.includes("zevm_rpc_latency_seconds_bucket{"));
     assert.ok(promText.includes("zevm_rpc_latency_seconds_count{"));
+    assert.ok(promText.includes('zevm_telemetry_stage_seconds_total{stage="header_check"}'));
+    assert.ok(promText.includes('method="_unknown"'), "missing _unknown collapsed metric");
+    assert.ok(!promText.includes("bogus_unknown_method_alpha"), "raw unknown method leaked into Prometheus!");
 
     const health = await (await fetch(`${metricsUrl}/healthz`)).json();
     assert.equal(health.status, "ok");
@@ -351,6 +504,10 @@ async function testLiveGethShadowAndObservability() {
     assert.equal(tel.enabled, true);
     assert.ok(tel.totalBlocksRecorded >= 1, "expected profiled blocks");
     assert.ok(Object.keys(tel.rpcMethods).length >= 5, "expected recorded RPC methods");
+    assert.ok(tel.rpcMethods.eth_call && tel.rpcMethods.eth_call.dispatchNs > 0, `expected eth_call.dispatchNs > 0, got ${JSON.stringify(tel.rpcMethods.eth_call)}`);
+    assert.ok(tel.rpcMethods._unknown && tel.rpcMethods._unknown.count >= 2, `expected _unknown count >= 2, got ${JSON.stringify(tel.rpcMethods._unknown)}`);
+    assert.equal(tel.rpcMethods.bogus_unknown_method_alpha, undefined, "unknown method was not collapsed into _unknown!");
+    assert.equal(tel.rpcMethods.bogus_unknown_method_beta, undefined, "unknown method was not collapsed into _unknown!");
 
     const chrome = await (await fetch(`${metricsUrl}/debug/trace`)).json();
     assert.ok(chrome.traceEvents.some((e) => e.cat === "block"), "missing block span in /debug/trace");
@@ -371,11 +528,11 @@ async function testLiveGethShadowAndObservability() {
     const storage = await (await fetch(`${metricsUrl}/debug/storage`)).json();
     assert.equal(storage.storageEngine, "flat_lsm");
     assert.ok(storage.flatDb && storage.lsmBlockCache);
-    console.log(`[PASS] Observability HTTP: /metrics, /healthz, /readyz, /debug/telemetry, /debug/trace, /debug/otel (stable IDs), /debug/storage verified!`);
+    console.log(`[PASS] Observability HTTP: /metrics (histogram + 16 stages + _unknown), /healthz, /readyz, /debug/telemetry (dispatchNs=${tel.rpcMethods.eth_call.dispatchNs}), /debug/trace, /debug/otel (stable IDs), /debug/storage verified!`);
 
     // 6. Verify native `zevm mcp` stdio server live against the running node (positive + negative + security)!
     const mcpInput = [
-      JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: {} }),
+      JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2024-11-05", capabilities: {}, clientInfo: { name: "zevm-live-test", version: "0.2.0" } } }),
       JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }),
       JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list" }),
       JSON.stringify({ jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "zevm_node_health", arguments: {} } }),
@@ -386,12 +543,15 @@ async function testLiveGethShadowAndObservability() {
       JSON.stringify({ jsonrpc: "2.0", id: 8, method: "tools/call", params: { name: "zevm_engine_rpc", arguments: { method: "engine_exchangeCapabilities", params: [[]] } } }),
       JSON.stringify({ jsonrpc: "2.0", id: 9, method: "resources/read", params: { uri: "zevm://node/metrics" } }),
       // Security & protocol negative tests:
-      JSON.stringify({ jsonrpc: "1.0", id: 10, method: "ping" }),
+      JSON.stringify({ jsonrpc: "1.0", id: {}, method: "ping" }),
       JSON.stringify({ jsonrpc: "2.0", id: 11, method: "tools/call", params: { name: "zevm_engine_rpc", arguments: { method: "engine_exchangeCapabilities", engineUrl: "http://evil.invalid" } } }),
       JSON.stringify({ jsonrpc: "2.0", id: 12, method: "tools/call", params: { name: "zevm_rpc", arguments: { method: "eth_chainId", rpcUrl: "http://169.254.169.254/latest" } } }),
       JSON.stringify({ jsonrpc: "2.0", id: 13, method: "tools/call", params: { name: "nonexistent_tool", arguments: {} } }),
       JSON.stringify({ jsonrpc: "2.0", id: 14, method: "resources/read", params: { uri: "zevm://does/not/exist" } }),
       JSON.stringify({ jsonrpc: "2.0", id: 15, method: "tools/call", params: { name: "zevm_rpc", arguments: { method: "eth_definitelyDoesNotExist", params: [] } } }),
+      JSON.stringify({ jsonrpc: "2.0", id: 16, method: "tools/call", params: { name: "zevm_metrics", arguments: { metricsUrl: "http://127.0.0.1:2375/containers/json?x=" } } }),
+      JSON.stringify({ jsonrpc: "2.0", id: 17, method: "initialize", params: {} }),
+      JSON.stringify({ jsonrpc: "2.0", id: 18, method: "tools/call", params: { name: "zevm_cli_reference", arguments: { topic: 123 } } }),
     ].join("\n") + "\n";
 
     const mcpRes = spawnSync(
@@ -401,7 +561,7 @@ async function testLiveGethShadowAndObservability() {
     );
     assert.equal(mcpRes.status, 0, `zevm mcp exited ${mcpRes.status}: ${mcpRes.stderr}`);
     const lines = mcpRes.stdout.trim().split("\n").map((l) => JSON.parse(l));
-    assert.equal(lines.length, 15);
+    assert.equal(lines.length, 18);
     assert.equal(lines[0].result.protocolVersion, "2024-11-05");
     assert.equal(lines[0].result.serverInfo.version, "0.2.0");
     assert.equal(lines[1].result.tools.length, 10);
@@ -412,19 +572,23 @@ async function testLiveGethShadowAndObservability() {
     assert.ok(lines[6].result.content[0].text.includes('"0x539"'));
     assert.equal(lines[7].result.isError, false, `zevm_engine_rpc failed: ${JSON.stringify(lines[7])}`);
     assert.ok(lines[8].result.contents[0].text.includes("zevm_chain_id 1337"));
-    // Negative assertions:
-    assert.equal(lines[9].error.code, -32600, "expected -32600 for jsonrpc 1.0");
+    // Negative & security assertions:
+    assert.equal(lines[9].id, null, "non-scalar id must not be echoed");
+    assert.equal(lines[9].error.code, -32600, "expected -32600 for invalid envelope/id");
     assert.equal(lines[10].error.code, -32602, "expected -32602 blocking engineUrl override");
     assert.equal(lines[11].error.code, -32602, "expected -32602 blocking SSRF rpcUrl");
     assert.equal(lines[12].error.code, -32602, "expected -32602 for unknown tool");
     assert.equal(lines[13].error.code, -32002, "expected -32002 for unknown resource");
     assert.equal(lines[14].result.isError, true, "expected isError:true for upstream JSON-RPC error");
-    console.log(`[PASS] Native \`zevm mcp\` stdio server: all 15 live MCP positive, negative & security checks passed!`);
+    assert.equal(lines[15].error.code, -32602, "expected -32602 blocking unconfigured loopback Docker port");
+    assert.equal(lines[16].error.code, -32602, "expected -32602 rejecting empty initialize params");
+    assert.equal(lines[17].error.code, -32602, "expected -32602 for wrong-typed topic arg");
+    console.log(`[PASS] Native \`zevm mcp\` stdio server: all 18 live MCP positive, negative & security checks passed!`);
 
     assert.equal(zevmProc.exitCode, null, `zevm unexpectedly exited: ${zevmErr}`);
   } finally {
     if (zevmProc && zevmProc.exitCode === null) zevmProc.kill("SIGTERM");
-    spawnSync(containerBin, ["rm", "-f", containerName], { stdio: "ignore" });
+    if (!useNativeGeth) spawnSync(containerBin, ["rm", "-f", containerName], { stdio: "ignore" });
     if (gethProc.exitCode === null) gethProc.kill("SIGTERM");
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
@@ -433,11 +597,17 @@ async function testLiveGethShadowAndObservability() {
 async function testShadowFailFastAndNoAbort() {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "zevm-shadow-abort-"));
   const dumpPath = path.join(tmpDir, "divergence.json");
+  // Pre-create dump file with loose 0644 permissions to prove atomic replacement tightens to 0600!
+  fs.writeFileSync(dumpPath, "preexisting", { mode: 0o644 });
+  fs.chmodSync(dumpPath, 0o644);
   const zevmRpcPort = await freePort();
   const zevmNoAbortPort = await freePort();
+  const zevmTransportPort = await freePort();
+  const deadGethPort = await freePort();
   const noAbortMetricsPort = await freePort();
 
-  // Mock Geth intentionally returns 1-wei balance mismatch (0x1 vs 0x0).
+  // Mock Geth intentionally returns a sensitive string mismatch so we can verify redaction!
+  const SECRET_MARKER = "SENSITIVE_GETH_SECRET_999";
   const mockServer = http.createServer((req, res) => {
     let body = "";
     req.on("data", (c) => { body += c; });
@@ -445,7 +615,7 @@ async function testShadowFailFastAndNoAbort() {
       const parsed = JSON.parse(body);
       const reply = parsed.method === "eth_chainId"
         ? { jsonrpc: "2.0", id: parsed.id, result: "0x7a69" }
-        : { jsonrpc: "2.0", id: parsed.id, result: "0x1" };
+        : { jsonrpc: "2.0", id: parsed.id, result: SECRET_MARKER };
       res.writeHead(200, { "content-type": "application/json" });
       res.end(JSON.stringify(reply));
     });
@@ -453,7 +623,7 @@ async function testShadowFailFastAndNoAbort() {
   await new Promise((r) => mockServer.listen(0, "127.0.0.1", r));
   const mockPort = mockServer.address().port;
 
-  // A. Fail-fast violent abort (exit 134 + redacted 0600 dump)
+  // A. Fail-fast violent abort (exit 134 + atomic 0600 dump replacing 0644 + redacted summary/bodies)
   const zevmProc = spawn(
     zevmBin,
     [
@@ -472,12 +642,23 @@ async function testShadowFailFastAndNoAbort() {
     zevmBin,
     [
       "--host", "127.0.0.1", "--port", String(zevmNoAbortPort),
-      "--metrics-host", "127.0.0.1", "--metrics-port", String(noAbortMetricsPort),
+      "--metrics-host", "localhost", "--metrics-port", String(noAbortMetricsPort),
       "--debug-shadow-rpc", `http://127.0.0.1:${mockPort}`,
       "--debug-shadow-no-abort",
     ],
     { stdio: ["ignore", "pipe", "pipe"] },
   );
+
+  // C. Reference Geth transport failure (exit 135)
+  const transportProc = spawn(
+    zevmBin,
+    [
+      "--host", "127.0.0.1", "--port", String(zevmTransportPort),
+      "--debug-shadow-rpc", `http://127.0.0.1:${deadGethPort}`,
+    ],
+    { stdio: ["ignore", "pipe", "pipe"] },
+  );
+  const transportExitPromise = new Promise((resolve) => transportProc.on("exit", (code) => resolve(code)));
 
   try {
     await waitForRpc(`http://127.0.0.1:${zevmRpcPort}`);
@@ -497,14 +678,17 @@ async function testShadowFailFastAndNoAbort() {
     ]);
     assert.equal(code, 134, `expected violent exit code 134, got ${code}\nstderr:\n${stderr}`);
     assert.ok(stderr.includes("ZEVM FATAL SHADOW-DIFF DIVERGENCE"), "missing fatal banner on stderr");
+    assert.ok(!stderr.includes(SECRET_MARKER), "sensitive marker leaked into stderr banner!");
     assert.ok(fs.existsSync(dumpPath), "missing divergence JSON artifact");
     const mode = fs.statSync(dumpPath).mode & 0o777;
-    assert.equal(mode, 0o600, `expected 0600 permissions on dump file, got 0${mode.toString(8)}`);
-    const dump = JSON.parse(fs.readFileSync(dumpPath, "utf8"));
+    assert.equal(mode, 0o600, `expected 0600 permissions after replacing 0644 dump file, got 0${mode.toString(8)}`);
+    const dumpRaw = fs.readFileSync(dumpPath, "utf8");
+    assert.ok(!dumpRaw.includes(SECRET_MARKER), "sensitive marker leaked into redacted dump!");
+    const dump = JSON.parse(dumpRaw);
     assert.equal(dump.method, "eth_getBalance");
     assert.equal(dump.redacted, true);
-    assert.ok(dump.summary.includes('geth="0x1" zevm="0x0"'), `unexpected summary: ${dump.summary}`);
-    console.log(`[PASS] Shadow fail-fast violent abort verified: exit=${code}, mode=0600, redacted=true`);
+    assert.ok(dump.summary.includes("sha256="), `expected redacted sha256 summary, got: ${dump.summary}`);
+    console.log(`[PASS] Shadow fail-fast violent abort verified: exit=${code}, 0644->0600 atomic, redacted=true (zero secret leak)`);
 
     await waitForRpc(`http://127.0.0.1:${zevmNoAbortPort}`);
     const r1 = await rpcCall(`http://127.0.0.1:${zevmNoAbortPort}`, "eth_getBalance", [
@@ -516,10 +700,27 @@ async function testShadowFailFastAndNoAbort() {
     assert.equal(sd.failFast, false);
     assert.equal(sd.divergedTotal, 1);
     assert.ok(sd.comparedTotal >= sd.divergedTotal);
+    assert.ok(!String(sd.lastDiff || "").includes(SECRET_MARKER), "sensitive marker leaked into /debug/shadow lastDiff!");
     console.log(`[PASS] Shadow --debug-shadow-no-abort continuation verified: divergedTotal=${sd.divergedTotal}`);
+
+    await waitForRpc(`http://127.0.0.1:${zevmTransportPort}`);
+    try {
+      await fetch(`http://127.0.0.1:${zevmTransportPort}`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 9, method: "eth_blockNumber", params: [] }),
+      });
+    } catch {}
+    const tCode = await Promise.race([
+      transportExitPromise,
+      new Promise((_, rej) => setTimeout(() => rej(new Error("zevm did not exit 135 on transport error")), 10_000)),
+    ]);
+    assert.equal(tCode, 135, `expected transport exit code 135, got ${tCode}`);
+    console.log(`[PASS] Shadow fail-fast transport error verified: exit=${tCode}`);
   } finally {
     if (zevmProc.exitCode === null) zevmProc.kill("SIGKILL");
     if (noAbortProc.exitCode === null) noAbortProc.kill("SIGTERM");
+    if (transportProc.exitCode === null) transportProc.kill("SIGKILL");
     mockServer.close();
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }

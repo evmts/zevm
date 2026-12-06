@@ -35,6 +35,7 @@ const suite = benchSuite({
     "src/platform/native/entropy.zig",
     "src/platform/native/executor.zig",
     "src/platform/native/http.zig",
+    "src/platform/native/http_plain.zig",
     "src/platform/native/observability.zig",
     "src/platform/native/root.zig",
     "src/platform/native/scheduler.zig",

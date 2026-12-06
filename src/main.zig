@@ -22,7 +22,12 @@ pub fn main() !void {
 
     if (args.len >= 2 and std.mem.eql(u8, args[1], "mcp")) {
         if (comptime zevm.mcp.enabled) {
-            try zevm.mcp.runStdio(allocator, args[2..]);
+            zevm.mcp.runStdio(allocator, args[2..]) catch |err| {
+                var buf: [256]u8 = undefined;
+                const msg = std.fmt.bufPrint(&buf, "zevm mcp: error={s}\nRun `zevm mcp --help` for usage.\n", .{@errorName(err)}) catch "zevm mcp: error\n";
+                std.fs.File.stderr().writeAll(msg) catch return;
+                std.process.exit(2);
+            };
             return;
         }
         exitStartupError("mcp subcommand unsupported on this target", .{});
@@ -125,6 +130,7 @@ pub fn main() !void {
                     .jwt_secret = if (app_config.engine_rpc != null) engine_jwt_secret else null,
                     .fail_fast = sd_cfg.fail_fast,
                     .dump_path = sd_cfg.dump_path,
+                    .raw_dump = sd_cfg.raw_dump,
                 });
                 shadow_diff_ptr = &shadow_diff_inst.?;
                 zevm.rpc.shadow_diff.installGlobal(shadow_diff_ptr);
@@ -184,6 +190,15 @@ pub fn main() !void {
                 zevm.log.info(.startup, "metrics server listening host={s} port={}", .{ m_cfg.host, metrics_server.?.port() });
             }
 
+            var otlp_pusher = zevm.otel.OtlpPusher.init(
+                allocator,
+                zevm.cli.VERSION,
+                runtime.chain_id,
+                if (runtime.full != null) "flat_lsm" else if (runtime.disk != null) "legacy_disk" else "memory",
+            );
+            otlp_pusher.startIfConfigured();
+            defer otlp_pusher.stopAndFlush();
+
             servePublicRpc(
                 allocator,
                 app_config.rpc,
@@ -193,12 +208,6 @@ pub fn main() !void {
                 allow_dev_methods,
                 trusted_config.execution_apis,
                 shadow_diff_ptr,
-            );
-            zevm.otel.pushOtlpIfConfigured(
-                allocator,
-                zevm.cli.VERSION,
-                runtime.chain_id,
-                if (runtime.full != null) "flat_lsm" else if (runtime.disk != null) "legacy_disk" else "memory",
             );
         },
         .light => |light_config| {
@@ -226,6 +235,7 @@ pub fn main() !void {
                     .rpc_url = sd_cfg.rpc_url,
                     .fail_fast = sd_cfg.fail_fast,
                     .dump_path = sd_cfg.dump_path,
+                    .raw_dump = sd_cfg.raw_dump,
                 });
                 shadow_diff_ptr = &shadow_diff_inst.?;
                 zevm.rpc.shadow_diff.installGlobal(shadow_diff_ptr);
@@ -246,6 +256,9 @@ pub fn main() !void {
                         @errorName(err),
                     });
             }
+            var otlp_pusher = zevm.otel.OtlpPusher.init(allocator, zevm.cli.VERSION, runtime.chain_id, "light");
+            otlp_pusher.startIfConfigured();
+            defer otlp_pusher.stopAndFlush();
             servePublicRpc(allocator, app_config.rpc, runtime, &handlers, "light", allow_dev_methods, false, shadow_diff_ptr);
         },
     }

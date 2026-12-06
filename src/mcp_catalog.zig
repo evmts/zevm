@@ -13,7 +13,7 @@ pub const MCP_USAGE =
     \\  --metrics-url <url>                Default observability HTTP URL (env: ZEVM_METRICS_URL, default: http://127.0.0.1:6060)
     \\  --jwt-secret <path>                Hex-encoded 32-byte Engine JWT secret (env: ZEVM_JWT_SECRET)
     \\  --authrpc.jwtsecret <path>         Alias for --jwt-secret
-    \\  --allow-arbitrary-urls             Allow non-loopback per-call rpcUrl/metricsUrl overrides (never applies to Engine JWT)
+    \\  --allow-arbitrary-urls             Allow per-call rpcUrl/metricsUrl overrides outside configured origins (never applies to Engine JWT)
     \\  -h, --help                         Print this help and exit
     \\
 ;
@@ -26,7 +26,7 @@ pub const TOOLS_LIST_JSON =
     "\"inputSchema\":{\"type\":\"object\",\"properties\":{" ++
     "\"method\":{\"type\":\"string\",\"description\":\"JSON-RPC method name\"}," ++
     "\"params\":{\"type\":\"array\",\"description\":\"Positional JSON-RPC params array\"}," ++
-    "\"rpcUrl\":{\"type\":\"string\",\"description\":\"Optional loopback/allowlisted RPC URL override\"}}," ++
+    "\"rpcUrl\":{\"type\":\"string\",\"description\":\"Optional configured-origin RPC URL override\"}}," ++
     "\"required\":[\"method\"]}}," ++
     "{\"name\":\"zevm_engine_rpc\",\"description\":\"Invoke a JWT-authenticated Engine API " ++
     "method (engine_*) on the operator-configured --engine-url using automatic HS256 Bearer auth. " ++

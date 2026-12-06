@@ -76,6 +76,7 @@ pub fn notReadyReason(s: NodeSnapshot) ?[]const u8 {
     if (!std.mem.eql(u8, s.snap_phase, "idle") and !std.mem.eql(u8, s.snap_phase, "synced")) {
         return s.snap_phase;
     }
+    if (s.cl_target_active and s.head_block == 0) return "cl_sync_pending";
     return null;
 }
 
@@ -382,10 +383,19 @@ fn writeTelemetryMetrics(w: anytype, t: *const telemetry.PrometheusSnapshot) !vo
         .{ t.total_blocks_recorded, last_mgas },
     );
     const stages = [_]struct { name: []const u8, ns: u64 }{
+        .{ .name = "header_check", .ns = t.lifetime_stages.header_check_ns },
+        .{ .name = "state_replay", .ns = t.lifetime_stages.state_replay_ns },
         .{ .name = "tx_decode", .ns = t.lifetime_stages.tx_decode_ns },
         .{ .name = "sig_recovery", .ns = t.lifetime_stages.sig_recovery_ns },
+        .{ .name = "system_calls_pre", .ns = t.lifetime_stages.system_calls_pre_ns },
+        .{ .name = "tx_validate", .ns = t.lifetime_stages.tx_validate_ns },
         .{ .name = "evm_exec", .ns = t.lifetime_stages.evm_exec_ns },
         .{ .name = "host_state", .ns = t.lifetime_stages.host_state_ns },
+        .{ .name = "withdrawals", .ns = t.lifetime_stages.withdrawals_ns },
+        .{ .name = "system_calls_post", .ns = t.lifetime_stages.system_calls_post_ns },
+        .{ .name = "prune_empty", .ns = t.lifetime_stages.prune_empty_ns },
+        .{ .name = "txs_root", .ns = t.lifetime_stages.txs_root_ns },
+        .{ .name = "receipts_root", .ns = t.lifetime_stages.receipts_root_ns },
         .{ .name = "storage_roots", .ns = t.lifetime_stages.storage_roots_ns },
         .{ .name = "state_root", .ns = t.lifetime_stages.state_root_ns },
         .{ .name = "persist", .ns = t.lifetime_stages.persist_ns },
@@ -414,22 +424,33 @@ fn writeRpcPrometheusFamilies(w: anytype, methods: []const telemetry.RpcMethodSt
         try writePromLabelValue(w, m.methodName());
         try w.print("\"}} {d}\n", .{m.errors});
     }
-    try w.writeAll("# HELP zevm_rpc_latency_seconds JSON-RPC request latency summary in seconds.\n" ++
-        "# TYPE zevm_rpc_latency_seconds summary\n");
+    try w.writeAll("# HELP zevm_rpc_latency_seconds JSON-RPC request latency histogram in seconds.\n" ++
+        "# TYPE zevm_rpc_latency_seconds histogram\n");
+    // Exact power-of-two bucket edges matching RpcMethodStats log2 nanosecond buckets.
+    const hist_edges = [_]struct { max_bucket: usize, le: []const u8 }{
+        .{ .max_bucket = 9, .le = "0.000001024" },
+        .{ .max_bucket = 13, .le = "0.000016384" },
+        .{ .max_bucket = 16, .le = "0.000131072" },
+        .{ .max_bucket = 19, .le = "0.001048576" },
+        .{ .max_bucket = 23, .le = "0.016777216" },
+        .{ .max_bucket = 26, .le = "0.134217728" },
+        .{ .max_bucket = 29, .le = "1.073741824" },
+        .{ .max_bucket = 33, .le = "17.179869184" },
+    };
     for (methods) |*m| {
-        const quantiles = [_]struct { label: []const u8, q: f64 }{
-            .{ .label = "0.5", .q = 0.50 },
-            .{ .label = "0.95", .q = 0.95 },
-            .{ .label = "0.99", .q = 0.99 },
-        };
-        for (quantiles) |item| {
-            try w.writeAll("zevm_rpc_latency_seconds{method=\"");
+        var cum: u64 = 0;
+        var b_idx: usize = 0;
+        for (hist_edges) |edge| {
+            while (b_idx <= edge.max_bucket and b_idx < m.buckets.len) : (b_idx += 1) {
+                cum += m.buckets[b_idx];
+            }
+            try w.writeAll("zevm_rpc_latency_seconds_bucket{method=\"");
             try writePromLabelValue(w, m.methodName());
-            try w.print("\",quantile=\"{s}\"}} {d:.6}\n", .{
-                item.label,
-                @as(f64, @floatFromInt(m.percentileNs(item.q))) / 1e9,
-            });
+            try w.print("\",le=\"{s}\"}} {d}\n", .{ edge.le, cum });
         }
+        try w.writeAll("zevm_rpc_latency_seconds_bucket{method=\"");
+        try writePromLabelValue(w, m.methodName());
+        try w.print("\",le=\"+Inf\"}} {d}\n", .{m.count});
         try w.writeAll("zevm_rpc_latency_seconds_sum{method=\"");
         try writePromLabelValue(w, m.methodName());
         try w.print("\"}} {d:.6}\n", .{@as(f64, @floatFromInt(m.total_ns)) / 1e9});
@@ -547,7 +568,9 @@ test "metrics_render outputs valid grouped Prometheus 0.0.4 exposition and readi
     defer allocator.free(prom);
     try std.testing.expect(std.mem.indexOf(u8, prom, "# TYPE zevm_rpc_requests_total counter\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, prom, "# TYPE zevm_rpc_errors_total counter\n") != null);
-    try std.testing.expect(std.mem.indexOf(u8, prom, "# TYPE zevm_rpc_latency_seconds summary\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, prom, "# TYPE zevm_rpc_latency_seconds histogram\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, prom, "zevm_rpc_latency_seconds_bucket{method=\"eth_blockNumber\",le=\"+Inf\"} 1\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, prom, "zevm_rpc_latency_seconds_sum{method=\"eth_blockNumber\"}") != null);
     try std.testing.expect(std.mem.indexOf(u8, prom, "zevm_rpc_latency_seconds_count{method=\"eth_blockNumber\"}") != null);
+    try std.testing.expect(std.mem.indexOf(u8, prom, "zevm_telemetry_stage_seconds_total{stage=\"header_check\"}") != null);
 }
