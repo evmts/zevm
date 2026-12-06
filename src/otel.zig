@@ -205,7 +205,10 @@ fn parseOtlpHeaders(
         const raw_val = std.mem.trim(u8, trimmed[eq + 1 ..], " \t");
         if (name.len == 0 or raw_val.len == 0) continue;
         if (std.ascii.eqlIgnoreCase(name, "content-type")) continue;
-        const decoded = percentDecodeInto(raw_val, val_buf[val_pos..]) orelse continue;
+        const decoded = percentDecodeInto(raw_val, val_buf[val_pos..]) orelse {
+            log.warn(.startup, "otlp_header_dropped name={s} reason=invalid_or_overflow", .{name});
+            continue;
+        };
         val_pos += decoded.len;
         out[count] = .{ .name = name, .value = decoded };
         count += 1;
@@ -220,14 +223,14 @@ fn percentDecodeInto(src: []const u8, dst: []u8) ?[]const u8 {
         if (out_len >= dst.len) return null;
         if (src[i] == '%' and i + 2 < src.len) {
             if (std.fmt.parseInt(u8, src[i + 1 .. i + 3], 16)) |byte| {
-                if (byte == '\r' or byte == '\n') return null;
+                if (byte == 0 or byte == '\r' or byte == '\n') return null;
                 dst[out_len] = byte;
                 out_len += 1;
                 i += 3;
                 continue;
             } else |_| {}
         }
-        if (src[i] == '\r' or src[i] == '\n') return null;
+        if (src[i] == 0 or src[i] == '\r' or src[i] == '\n') return null;
         dst[out_len] = src[i];
         out_len += 1;
         i += 1;
@@ -462,36 +465,137 @@ pub const OtlpPusher = struct {
     }
 };
 
-/// Best-effort bounded OTLP flush prior to fail-fast abort: non-blocking lock
-/// acquisition + 1 page / 1s cap so a slow collector never delays exit(134/135).
-pub fn flushOnAbort(allocator: std.mem.Allocator) void {
-    if (builtin.os.tag == .wasi or builtin.target.cpu.arch.isWasm()) return;
-    const abort_opts = PushOptions{ .max_pages = 1, .timeout_ms = 1_000 };
-    if (active_pusher.load(.acquire)) |pusher| {
-        if (!pusher.mutex.tryLock()) return;
-        defer pusher.mutex.unlock();
-        const ep = pusher.endpoint_override orelse (std.posix.getenv(OTLP_ENDPOINT_ENV_VAR) orelse return);
-        const hdrs = pusher.headers_override orelse std.posix.getenv(OTLP_HEADERS_ENV_VAR);
+const AbortFlushJob = struct {
+    endpoint: []u8,
+    headers: ?[]u8,
+    service_version: []const u8,
+    chain_id: u64,
+    storage_engine: []const u8,
+    cursor: u64,
+    page_limit: usize,
+    timeout_ms: u32,
+    done: std.Thread.ResetEvent = .{},
+    refs: std.atomic.Value(u8) = std.atomic.Value(u8).init(2),
+
+    fn release(self: *AbortFlushJob) void {
+        if (self.refs.fetchSub(1, .acq_rel) == 1) {
+            const alloc = std.heap.page_allocator;
+            alloc.free(self.endpoint);
+            if (self.headers) |h| alloc.free(h);
+            alloc.destroy(self);
+        }
+    }
+
+    fn run(self: *AbortFlushJob) void {
+        defer self.release();
+        defer self.done.set();
+        var cursor = self.cursor;
         pushOtlpToEndpointOpts(
-            pusher.allocator,
-            ep,
-            hdrs,
-            pusher.service_version,
-            pusher.chain_id,
-            pusher.storage_engine,
-            &pusher.last_span_id,
-            pusher.page_limit,
-            abort_opts,
+            std.heap.page_allocator,
+            self.endpoint,
+            self.headers,
+            self.service_version,
+            self.chain_id,
+            self.storage_engine,
+            &cursor,
+            self.page_limit,
+            .{ .max_pages = 1, .timeout_ms = self.timeout_ms },
         );
+    }
+};
+
+/// Wall-clock bounded best-effort OTLP flush prior to fail-fast abort: runs on a
+/// detached worker guarded by `ResetEvent.timedWait` so ANY scheme (`http://`,
+/// `https://`, blackholed IP, or hanging DNS) returns strictly within `timeout_ms`.
+pub fn flushOnAbortBounded(
+    endpoint: []const u8,
+    raw_headers: ?[]const u8,
+    service_version: []const u8,
+    chain_id: u64,
+    storage_engine: []const u8,
+    cursor: u64,
+    page_limit: usize,
+    timeout_ms: u32,
+) void {
+    if (builtin.os.tag == .wasi or builtin.target.cpu.arch.isWasm()) return;
+    if (endpoint.len == 0) return;
+    const alloc = std.heap.page_allocator;
+    const job = alloc.create(AbortFlushJob) catch return;
+    const ep_copy = alloc.dupe(u8, endpoint) catch {
+        alloc.destroy(job);
+        return;
+    };
+    const hdr_copy: ?[]u8 = if (raw_headers) |h| alloc.dupe(u8, h) catch {
+        alloc.free(ep_copy);
+        alloc.destroy(job);
+        return;
+    } else null;
+    job.* = .{
+        .endpoint = ep_copy,
+        .headers = hdr_copy,
+        .service_version = service_version,
+        .chain_id = chain_id,
+        .storage_engine = storage_engine,
+        .cursor = cursor,
+        .page_limit = page_limit,
+        .timeout_ms = timeout_ms,
+    };
+    const th = std.Thread.spawn(.{}, AbortFlushJob.run, .{job}) catch {
+        job.refs.store(1, .release);
+        job.release();
+        return;
+    };
+    th.detach();
+    job.done.timedWait(@as(u64, timeout_ms) * std.time.ns_per_ms) catch {
+        log.warn(.startup, "otlp_abort_flush_timed_out budget_ms={d}", .{timeout_ms});
+    };
+    job.release();
+}
+
+/// Best-effort wall-clock-bounded (1 s / 1 page) OTLP flush prior to fail-fast abort.
+pub fn flushOnAbort(_: std.mem.Allocator) void {
+    if (builtin.os.tag == .wasi or builtin.target.cpu.arch.isWasm()) return;
+    if (active_pusher.load(.acquire)) |pusher| {
+        if (!pusher.mutex.tryLock()) {
+            log.warn(.startup, "otlp_abort_flush_skipped reason=pusher_busy", .{});
+            return;
+        }
+        const ep = pusher.endpoint_override orelse (std.posix.getenv(OTLP_ENDPOINT_ENV_VAR) orelse {
+            pusher.mutex.unlock();
+            return;
+        });
+        const hdrs = pusher.headers_override orelse std.posix.getenv(OTLP_HEADERS_ENV_VAR);
+        const cur = pusher.last_span_id;
+        const limit = pusher.page_limit;
+        const ver = pusher.service_version;
+        const cid = pusher.chain_id;
+        const eng = pusher.storage_engine;
+        pusher.mutex.unlock();
+        flushOnAbortBounded(ep, hdrs, ver, cid, eng, cur, limit, 1_000);
         return;
     }
     const base = std.posix.getenv(OTLP_ENDPOINT_ENV_VAR) orelse return;
     const raw_hdrs = std.posix.getenv(OTLP_HEADERS_ENV_VAR);
-    var cursor: u64 = 0;
-    pushOtlpToEndpointOpts(allocator, base, raw_hdrs, "0.2.0", 0, "unknown", &cursor, MAX_EXPORT_SPANS, abort_opts);
+    flushOnAbortBounded(base, raw_hdrs, "0.2.0", 0, "unknown", 0, MAX_EXPORT_SPANS, 1_000);
 }
 
-test "exportOtlpJson preserves linkage/uniqueness and OtlpPusher delivers every span once with decoded headers" {
+fn collectOtlpSpanIds(allocator: std.mem.Allocator, body: []const u8, out: *std.ArrayList([16]u8)) !void {
+    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, body, .{});
+    defer parsed.deinit();
+    const rs = parsed.value.object.get("resourceSpans").?.array.items;
+    for (rs) |r| {
+        const ss = r.object.get("scopeSpans").?.array.items;
+        for (ss) |s| {
+            const spans = s.object.get("spans").?.array.items;
+            for (spans) |sp| {
+                const sid = sp.object.get("spanId").?.string;
+                if (sid.len == 16) try out.append(allocator, sid[0..16].*);
+            }
+        }
+    }
+}
+
+test "exportOtlpJson preserves linkage/uniqueness, OtlpPusher delivers exact spans, and flushOnAbort bounds HTTPS" {
     const allocator = std.testing.allocator;
     telemetry.reset();
     telemetry.setEnabled(true);
@@ -511,28 +615,31 @@ test "exportOtlpJson preserves linkage/uniqueness and OtlpPusher delivers every 
     telemetry.recordRpc("eth_blockNumber", 150_000, 10_000, 130_000, 10_000, false);
     telemetry.recordRpc("eth_chainId", 90_000, 10_000, 70_000, 10_000, true);
 
-    // 1. Verify parent/child linkage, cross-process uniqueness, and baseline span count.
+    // 1. Parse baseline expected spanIds from exportOtlpJsonSince.
     const baseline = try exportOtlpJsonSince(allocator, "0.2.0", 1, "flat_lsm", telemetry.processTraceSeed(), 0);
     defer allocator.free(baseline.json);
+    var expected_ids = std.ArrayList([16]u8){};
+    defer expected_ids.deinit(allocator);
+    try collectOtlpSpanIds(allocator, baseline.json, &expected_ids);
+    try std.testing.expectEqual(@as(usize, 5), expected_ids.items.len);
+
     const proc_a = try exportOtlpJsonSince(allocator, "0.2.0", 1, "flat_lsm", 0x1111_2222_3333_4444, 0);
     defer allocator.free(proc_a.json);
     const proc_b = try exportOtlpJsonSince(allocator, "0.2.0", 1, "flat_lsm", 0x5555_6666_7777_8888, 0);
     defer allocator.free(proc_b.json);
     try std.testing.expect(!std.mem.eql(u8, proc_a.json, proc_b.json));
-    try std.testing.expectEqual(@as(usize, 5), baseline.span_count);
 
-    // 2. Live OtlpPusher pagination test: page_limit=2 across 5 spans MUST deliver every spanId
-    //    exactly once over 3 POSTs and percent-decode OTEL_EXPORTER_OTLP_HEADERS values!
+    // 2. Live OtlpPusher pagination test: parses posted OTLP JSON and verifies the EXACT 5 expected spanIds!
     const addr = try std.net.Address.parseIp("127.0.0.1", 0);
     var srv = try addr.listen(.{ .reuse_address = true });
     defer srv.deinit();
     const port = srv.listen_address.getPort();
     const Collector = struct {
         server: *std.net.Server,
+        allocator: std.mem.Allocator,
         posts: usize = 0,
         saw_auth_hdr: bool = false,
-        span_ids: [16][16]u8 = undefined,
-        span_count: usize = 0,
+        got_ids: std.ArrayList([16]u8) = .{},
         fn run(self: *@This()) void {
             for (0..3) |_| {
                 const conn = self.server.accept() catch return;
@@ -550,16 +657,7 @@ test "exportOtlpJson preserves linkage/uniqueness and OtlpPusher delivers every 
                     self.saw_auth_hdr = true;
                 }
                 if (std.mem.indexOf(u8, raw, "\r\n\r\n")) |hdr_end| {
-                    const body = raw[hdr_end + 4 ..];
-                    var pos: usize = 0;
-                    while (std.mem.indexOfPos(u8, body, pos, "\"spanId\":\"")) |idx| {
-                        const start = idx + 10;
-                        if (start + 16 <= body.len and self.span_count < self.span_ids.len) {
-                            @memcpy(&self.span_ids[self.span_count], body[start .. start + 16]);
-                            self.span_count += 1;
-                        }
-                        pos = start + 16;
-                    }
+                    collectOtlpSpanIds(self.allocator, raw[hdr_end + 4 ..], &self.got_ids) catch return;
                 }
                 self.posts += 1;
                 conn.stream.writeAll(
@@ -570,7 +668,8 @@ test "exportOtlpJson preserves linkage/uniqueness and OtlpPusher delivers every 
             }
         }
     };
-    var col = Collector{ .server = &srv };
+    var col = Collector{ .server = &srv, .allocator = allocator };
+    defer col.got_ids.deinit(allocator);
     const th = try std.Thread.spawn(.{}, Collector.run, .{&col});
     defer th.join();
 
@@ -584,11 +683,15 @@ test "exportOtlpJson preserves linkage/uniqueness and OtlpPusher delivers every 
 
     try std.testing.expectEqual(@as(usize, 3), col.posts);
     try std.testing.expect(col.saw_auth_hdr);
-    try std.testing.expectEqual(@as(usize, 5), col.span_count);
-    for (0..col.span_count) |i| {
-        for (i + 1..col.span_count) |j| {
-            try std.testing.expect(!std.mem.eql(u8, &col.span_ids[i], &col.span_ids[j]));
-        }
+    try std.testing.expectEqual(expected_ids.items.len, col.got_ids.items.len);
+    for (expected_ids.items, col.got_ids.items) |exp, got| {
+        try std.testing.expectEqualSlices(u8, &exp, &got);
     }
     try std.testing.expect(pusher.last_span_id >= baseline.max_span_id);
+
+    // 3. Blackholed HTTPS abort flush MUST return strictly within wall-clock budget (< 2s)!
+    var abort_timer = try std.time.Timer.start();
+    flushOnAbortBounded("https://192.0.2.1:4318", null, "0.2.0", 1, "flat_lsm", 0, MAX_EXPORT_SPANS, 250);
+    const abort_ms = abort_timer.read() / std.time.ns_per_ms;
+    try std.testing.expect(abort_ms < 2_000);
 }

@@ -32,6 +32,7 @@ pub const McpConfig = struct {
 
 pub fn parseArgs(allocator: std.mem.Allocator, args: []const []const u8) !McpConfig {
     var cfg = McpConfig{};
+    errdefer if (cfg.jwt_secret) |*secret| std.crypto.secureZero(u8, secret);
     // Check help flags first before loading any env secrets.
     for (args) |arg| {
         if (std.mem.eql(u8, arg, "-h") or std.mem.eql(u8, arg, "--help")) {

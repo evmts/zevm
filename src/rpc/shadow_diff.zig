@@ -406,7 +406,13 @@ pub const ShadowDiff = struct {
         otel.flushOnAbort(allocator);
         const raw_mode = self.useRawDump();
         const kind = if (exit_code == TRANSPORT_EXIT_CODE) "TRANSPORT ERROR" else "DIVERGENCE";
-        const configured_dump = self.config.dump_path orelse std.posix.getenv(DUMP_PATH_ENV_VAR);
+        const env_dump = std.posix.getenv(DUMP_PATH_ENV_VAR);
+        const configured_dump: ?[]const u8 = if (self.config.dump_path) |p|
+            (if (p.len > 0) p else null)
+        else if (env_dump) |p|
+            (if (p.len > 0) p else null)
+        else
+            null;
         const dump_path = configured_dump orelse "(none)";
         const dump_hint = if (configured_dump != null)
             "(0600 redacted; pass --debug-shadow-raw-dump for raw bodies)"

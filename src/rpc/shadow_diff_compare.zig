@@ -511,9 +511,9 @@ pub fn truncateForLog(text: []const u8, max_len: usize) []const u8 {
 }
 
 /// Produces a valid JSON structural redaction of a request/response payload:
-/// keeps structural metadata (`jsonrpc`, `id`, `method`, `status`, `code`) while
-/// replacing all payload strings with length+digest placeholders so sensitive data
-/// never leaks into redacted dumps or logs.
+/// keeps only top-level `jsonrpc`, `method`, `payloadStatus.status`, and top-level
+/// `error.code`, replacing all other strings/numbers/booleans and hashing non-identifier
+/// keys so sensitive payload data never leaks into redacted dumps or logs.
 pub fn redactForDiagnostics(arena: std.mem.Allocator, raw: []const u8, max_len: usize) []const u8 {
     const parsed = std.json.parseFromSliceLeaky(std.json.Value, arena, raw, .{}) catch {
         var d: [8]u8 = undefined;
@@ -522,7 +522,16 @@ pub fn redactForDiagnostics(arena: std.mem.Allocator, raw: []const u8, max_len: 
             shortDigestHex(&d, raw),
         }) catch "{\"redacted\":\"non-json\"}";
     };
-    const sanitized = redactJsonValue(arena, parsed, null, null, 0) catch return "{\"redacted\":true}";
+    const is_root_obj = parsed == .object;
+    const sanitized = redactJsonValue(
+        arena,
+        parsed,
+        null,
+        null,
+        0,
+        is_root_obj,
+        false,
+    ) catch return "{\"redacted\":true}";
     var out = std.Io.Writer.Allocating.init(arena);
     std.json.Stringify.value(sanitized, .{}, &out.writer) catch return "{\"redacted\":true}";
     if (out.written().len <= max_len) return out.written();
@@ -539,6 +548,8 @@ fn redactJsonValue(
     parent_key: ?[]const u8,
     grandparent_key: ?[]const u8,
     depth: usize,
+    is_envelope_root: bool,
+    in_envelope_error: bool,
 ) !std.json.Value {
     if (depth > 8) return .{ .string = "[depth-redacted]" };
     return switch (val) {
@@ -548,13 +559,9 @@ fn redactJsonValue(
             break :blk .{ .string = try std.fmt.allocPrint(arena, "[redacted len={d} sha256={s}]", .{ s.len, shortDigestHex(&d, s) }) };
         },
         .integer, .float, .number_string => blk: {
-            // Only preserve JSON-RPC error.code under top-level error object (never result.id / result.code).
-            if (parent_key) |k| {
-                if (depth <= 3 and std.mem.eql(u8, k, "code") and
-                    std.mem.eql(u8, grandparent_key orelse "", "error"))
-                {
-                    break :blk val;
-                }
+            // Preserve strictly JSON-RPC envelope `error.code` (never `result.error.code` or `result.id`).
+            if (in_envelope_error and std.mem.eql(u8, parent_key orelse "", "code")) {
+                break :blk val;
             }
             break :blk .{ .string = "[redacted number]" };
         },
@@ -562,8 +569,17 @@ fn redactJsonValue(
         .array => |arr| blk: {
             var copy = std.json.Array.init(arena);
             const cap = @min(arr.items.len, 32);
+            const items_are_envelopes = depth == 0;
             for (arr.items[0..cap]) |item| {
-                try copy.append(try redactJsonValue(arena, item, null, parent_key, depth + 1));
+                try copy.append(try redactJsonValue(
+                    arena,
+                    item,
+                    null,
+                    parent_key,
+                    depth + 1,
+                    items_are_envelopes and item == .object,
+                    false,
+                ));
             }
             if (arr.items.len > cap) {
                 try copy.append(.{ .string = try std.fmt.allocPrint(
@@ -584,7 +600,18 @@ fn redactJsonValue(
                 if (isSensitiveKey(k)) {
                     try copy.put(out_key, .{ .string = "[REDACTED]" });
                 } else {
-                    try copy.put(out_key, try redactJsonValue(arena, e.value_ptr.*, k, parent_key, depth + 1));
+                    const child_is_env_err = is_envelope_root and std.mem.eql(u8, k, "error");
+                    const child_is_env_err_code = in_envelope_error and std.mem.eql(u8, k, "code");
+                    const child_val = try redactJsonValue(
+                        arena,
+                        e.value_ptr.*,
+                        k,
+                        parent_key,
+                        depth + 1,
+                        false,
+                        child_is_env_err or child_is_env_err_code,
+                    );
+                    try copy.put(out_key, child_val);
                 }
             }
             break :blk .{ .object = copy };
@@ -688,9 +715,15 @@ test "shadow_diff_compare validates multi-FCU payloadId pairs, redacted summarie
     for ([_][]const u8{ "SECRET_REQ_ID", "987654321", "424242", "true", "secret!punct!key" }) |tok| {
         try std.testing.expect(std.mem.indexOf(u8, red_scalar, tok) == null);
     }
-    // error.code under JSON-RPC error object IS preserved in redacted dump.
+    // Top-level error.code IS preserved, while nested result.error.code MUST be redacted!
     const red_err = redactForDiagnostics(arena, err_g, 4096);
     try std.testing.expect(std.mem.indexOf(u8, red_err, "\"code\":3") != null);
+    const nested_err = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"error\":{\"code\":77777}}}";
+    const red_nested = redactForDiagnostics(arena, nested_err, 4096);
+    try std.testing.expect(std.mem.indexOf(u8, red_nested, "77777") == null);
+    const batch_err = "[{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32000}}]";
+    const red_batch_err = redactForDiagnostics(arena, batch_err, 4096);
+    try std.testing.expect(std.mem.indexOf(u8, red_batch_err, "-32000") != null);
 
     // 7. Batch comparison MUST reject duplicate response IDs (1 Geth vs 2 identical ZEVM, or 2 Geth vs 1 ZEVM).
     diffs.clearRetainingCapacity();

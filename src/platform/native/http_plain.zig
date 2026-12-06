@@ -304,6 +304,27 @@ fn isStrictHexChunkSize(s: []const u8) bool {
     return true;
 }
 
+fn fillChunkBuf(
+    allocator: std.mem.Allocator,
+    stream: std.net.Stream,
+    buf: *std.ArrayList(u8),
+    total_wire_bytes: *usize,
+    wire_cap: usize,
+    timer: *std.time.Timer,
+    budget_ns: u64,
+) platform_http.Error!void {
+    var tmp: [8192]u8 = undefined;
+    try waitReadable(stream.handle, timer, budget_ns);
+    const n = stream.read(&tmp) catch |err| {
+        if (timer.read() >= budget_ns or err == error.WouldBlock) return error.UpstreamTimeout;
+        return error.NetworkFailed;
+    };
+    if (n == 0) return error.InvalidResponse;
+    if (n > wire_cap -| total_wire_bytes.*) return error.ResponseTooLarge;
+    total_wire_bytes.* += n;
+    try buf.appendSlice(allocator, tmp[0..n]);
+}
+
 fn readChunkedBody(
     allocator: std.mem.Allocator,
     stream: std.net.Stream,
@@ -318,14 +339,11 @@ fn readChunkedBody(
     if (initial.len > wire_cap) return error.ResponseTooLarge;
     try buf.appendSlice(allocator, initial);
     var total_wire_bytes: usize = initial.len;
-
     var decoded = std.ArrayList(u8){};
     errdefer decoded.deinit(allocator);
     var pos: usize = 0;
-    var tmp: [8192]u8 = undefined;
 
     while (true) {
-        // Discard already-consumed framing bytes so wire memory stays strictly bounded.
         if (pos >= 4096) {
             const rem = buf.items.len - pos;
             if (rem > 0) std.mem.copyForwards(u8, buf.items[0..rem], buf.items[pos..]);
@@ -334,15 +352,7 @@ fn readChunkedBody(
         }
         while (std.mem.indexOfPos(u8, buf.items, pos, "\r\n") == null) {
             if (buf.items.len - pos > MAX_CHUNK_LINE_BYTES) return error.InvalidResponse;
-            try waitReadable(stream.handle, timer, budget_ns);
-            const n = stream.read(&tmp) catch |err| {
-                if (timer.read() >= budget_ns or err == error.WouldBlock) return error.UpstreamTimeout;
-                return error.NetworkFailed;
-            };
-            if (n == 0) return error.InvalidResponse;
-            if (n > wire_cap -| total_wire_bytes) return error.ResponseTooLarge;
-            total_wire_bytes += n;
-            try buf.appendSlice(allocator, tmp[0..n]);
+            try fillChunkBuf(allocator, stream, &buf, &total_wire_bytes, wire_cap, timer, budget_ns);
         }
         const crlf = std.mem.indexOfPos(u8, buf.items, pos, "\r\n").?;
         const line = buf.items[pos..crlf];
@@ -353,27 +363,14 @@ fn readChunkedBody(
         const chunk_len = std.fmt.parseInt(usize, size_str, 16) catch return error.InvalidResponse;
         pos = crlf + 2;
         if (chunk_len == 0) {
-            // Validate final chunk terminator (`\r\n` for empty trailers, or trailer lines + `\r\n\r\n`).
             try consumeChunkTrailers(allocator, stream, &buf, pos, &total_wire_bytes, wire_cap, timer, budget_ns);
             break;
         }
-        // Overflow-safe check: prevents `decoded.items.len + chunk_len` wrapping or panicking in ReleaseSafe!
         if (chunk_len > max_body_bytes - decoded.items.len) return error.ResponseTooLarge;
-
         while (buf.items.len - pos < chunk_len or buf.items.len - pos - chunk_len < 2) {
-            try waitReadable(stream.handle, timer, budget_ns);
-            const n = stream.read(&tmp) catch |err| {
-                if (timer.read() >= budget_ns or err == error.WouldBlock) return error.UpstreamTimeout;
-                return error.NetworkFailed;
-            };
-            if (n == 0) return error.InvalidResponse;
-            if (n > wire_cap -| total_wire_bytes) return error.ResponseTooLarge;
-            total_wire_bytes += n;
-            try buf.appendSlice(allocator, tmp[0..n]);
+            try fillChunkBuf(allocator, stream, &buf, &total_wire_bytes, wire_cap, timer, budget_ns);
         }
-        if (buf.items[pos + chunk_len] != '\r' or buf.items[pos + chunk_len + 1] != '\n') {
-            return error.InvalidResponse;
-        }
+        if (buf.items[pos + chunk_len] != '\r' or buf.items[pos + chunk_len + 1] != '\n') return error.InvalidResponse;
         try decoded.appendSlice(allocator, buf.items[pos .. pos + chunk_len]);
         pos += chunk_len + 2;
     }
@@ -391,22 +388,13 @@ fn consumeChunkTrailers(
     budget_ns: u64,
 ) platform_http.Error!void {
     var pos = start_pos;
-    var tmp: [1024]u8 = undefined;
     while (true) {
         while (std.mem.indexOfPos(u8, buf.items, pos, "\r\n") == null) {
             if (buf.items.len - pos > MAX_HEADER_BYTES) return error.InvalidResponse;
-            try waitReadable(stream.handle, timer, budget_ns);
-            const n = stream.read(&tmp) catch |err| {
-                if (timer.read() >= budget_ns or err == error.WouldBlock) return error.UpstreamTimeout;
-                return error.NetworkFailed;
-            };
-            if (n == 0) return error.InvalidResponse;
-            if (n > wire_cap -| total_wire_bytes.*) return error.ResponseTooLarge;
-            total_wire_bytes.* += n;
-            try buf.appendSlice(allocator, tmp[0..n]);
+            try fillChunkBuf(allocator, stream, buf, total_wire_bytes, wire_cap, timer, budget_ns);
         }
         const crlf = std.mem.indexOfPos(u8, buf.items, pos, "\r\n").?;
-        if (crlf == pos) return; // Empty trailer terminator `\r\n` consumed!
+        if (crlf == pos) return;
         pos = crlf + 2;
     }
 }
