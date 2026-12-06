@@ -95,6 +95,7 @@ Enabling the Engine API listener automatically disables dev-only RPC methods (`a
 | --- | --- | --- | --- |
 | `--network <mainnet\|sepolia\|hoodi>` | `mode.trusted.network` | none (dev chain) | Embedded genesis, fork schedule, bootnodes, manual mining, default file datadir |
 | `--datadir <path>` | `mode.trusted.datadir` | `~/.zevm/<network>` (with `--network`) | On-disk database directory |
+| `--storage-engine <flat_lsm\|legacy_disk>` | `mode.trusted.storageEngine` | `flat_lsm` with `--network`, `legacy_disk` for local `--datadir` | Selects Nethermind-style zero-RAM `FlatDB+PathTrie+NativeFlatKv` or legacy hydrated disk store |
 | `--in-memory` | `mode.trusted.inMemory` | `false` | Opt out of default file-based `--datadir` on `--network` |
 | `--sync-mode <snap\|full>` | `mode.trusted.syncMode` | `snap` (with `--network`) | `snap` adopts hashed flat state from pivot; `full` executes from genesis |
 | `--cache-mb <MiB>` | `mode.trusted.cacheMb` | `2048` (min `16`) | Total bounded RAM budget for flat read cache, trie cache, and LSM block caches |

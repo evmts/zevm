@@ -25,7 +25,7 @@ ZEVM is version `0.1.0` and under active development. Read this table before you
 
 | Area | What is validated today | What is not |
 | --- | --- | --- |
-| EVM and state transition | Full **Guillotine** is the default 64-bit native EVM backend (`guillotine-mini` stays default for 32-bit/WASM and opcode-level inspector tracing). **37,724 / 37,724 (100.00%)** Ethereum `GeneralStateTests` pass across Cancun (19,732/19,732) and Prague (17,992/17,992); see [`tools/latest_fork_state_baseline.json`](./tools/latest_fork_state_baseline.json) and [Latest Fork State Tests](./docs/reference/latest-fork-state-tests.md). Blockchain, transaction, difficulty, EOF, trie, RLP, and ABI fixture suites run under `zig build verify`. Opt-in post-quantum precompiles (`0x0203` negacyclic NTT, `0x0204` LeanSphincs V2 128-bit) and `AMSTERDAM`/`BOGOTA` (`EIP-8141`) mapping are available; see [Post-Quantum & Hegotá Readiness](./docs/concepts/post-quantum.mdx) | Osaka state fixtures are not in the gate yet |
+| EVM and state transition | Full **Guillotine** is the default 64-bit native EVM backend (`guillotine-mini` stays default for 32-bit/WASM and opcode-level inspector tracing). **37,724 / 37,724 (100.00%)** Ethereum `GeneralStateTests` pass across Cancun (19,732/19,732) and Prague (17,992/17,992), and **18,444 / 18,444 (100.00%)** `zig build verify` external fixtures pass (Frontier–Cancun legacy state, execution-spec-tests, RLP, and Hive `rpc-compat`); see [`tools/latest_fork_state_baseline.json`](./tools/latest_fork_state_baseline.json) and [Latest Fork State Tests](./docs/reference/latest-fork-state-tests.md). `BlockchainTests` (1,142/1,142), `DifficultyTests` (18,598/18,598), `TransactionTests` (2,966/2,966), `EOFTests` (343/343), `RLPTests` (55/55), `TrieTests` (25/25), and `ABITests` (2/2) all pass. Opt-in post-quantum precompiles (`0x0203` negacyclic NTT, `0x0204` LeanSphincs V2 128-bit) and `AMSTERDAM`/`BOGOTA` (`EIP-8141`) mapping are available; see [Post-Quantum & Hegotá Readiness](./docs/concepts/post-quantum.mdx) | Osaka state fixtures are not in the gate yet |
 | Dev node and JSON-RPC | Unit, integration, and fuzz suites; Hive `ethereum/rpc-compat` smoke; WebSocket `eth_subscribe` in both trusted and light modes; past-block `eth_call`/`eth_estimateGas`/`eth_createAccessList` | |
 | Engine API | Unit, fuzz, and cross-client sealed-payload consensus tests against Reth, Geth, and Nethermind; P2P ancestor backfill on unknown parents | The Hive `engine` and `consensus` simulators are not wired into CI |
 | devp2p (`discv4`, RLPx, `eth/69`, `eth/68`, `snap/1`) | Protocol test vectors, `eth/69` (EIP-7642) `Status69` / `BlockRangeUpdate` / bloom-less receipts with `eth/68` fallback, multi-peer coordinated header/body/receipt downloader, zero-RAM `FlatDb` `snap/1` serving + client + trie healing + zero-preimage-gap pivot adoption (`FlatSnapSink`), `--snap`, `--sync-mode`, `--era1-dir`, `--fork-policy`, and multi-peer loopback sync + transaction-gossip tests | **Not validated against public-network peers** |
@@ -146,7 +146,7 @@ At runtime, `anvil_reset` re-forks and can cache pinned upstream reads on disk, 
 | `--network mainnet\|sepolia\|hoodi` | Sets the chain id, the hash-verified genesis block, the hardfork and blob schedule, the fork ID, and the default bootnodes |
 | `--engine-port`, `--engine-host`, `--authrpc.jwtsecret` | Opens the Engine API listener for a consensus client. JWT (HS256) is required; without a secret file ZEVM creates one at `.zevm/jwtsecret` |
 | `--p2p-port`, `--bootnodes`, `--max-peers`, `--snap`, `--sync-mode`, `--fork-policy` | Turns on devp2p: `discv4` discovery, RLPx, `eth/69` / `eth/68` multi-peer block sync + tx gossip, `snap/1` state sync/serving with zero-preimage-gap `FlatDB` adoption, and Engine ancestor backfill. P2P is off unless one of these is set |
-| `--datadir`, `--cache-mb`, `--era1-dir`, `--in-memory`, `--history-retention` | Persists flat state, HalfPath on-disk `PathTrie`, canonical blocks, receipts, and reverse changesets in a 12-column pure-Zig LSM (`NativeFlatKv`), optionally imports pre-Merge `.era1` archives, and serves past-block reads without genesis replay |
+| `--datadir`, `--storage-engine`, `--cache-mb`, `--era1-dir`, `--in-memory`, `--history-retention` | Selects `flat_lsm` (default with `--network`) or `legacy_disk` persistence: `flat_lsm` stores flat state, HalfPath on-disk `PathTrie`, canonical blocks, receipts, and reverse changesets in a 12-column pure-Zig LSM (`NativeFlatKv`) with zero RAM world-state hydration, optional pre-Merge `.era1` import, and `O(log N)` past-block reads |
 
 Public-network sync is not validated yet; see [Status](#status), [Run Full Node](./docs/quickstart/run-full-node.mdx), and [Storage & Sync Architecture](./docs/concepts/storage-and-sync.mdx). Custom networks use `--chain-id` with `--genesis` and explicit `--bootnodes`.
 
@@ -177,31 +177,27 @@ The exact method list, parameters, and error codes are in [docs/specs/json-rpc-c
 
 ## Performance
 
-3-round consensus-verified cross-client Engine API + JSON-RPC benchmarks (2026-12-03/04, Apple Silicon arm64, 16 CPUs, load average 7.0–11.5, Linux Docker vs Docker) are published with full raw samples, min-max spreads, and methodology in [`bench/cross-client/results/2026-12-03-ship/report.md`](./bench/cross-client/results/2026-12-03-ship/report.md) and [`bench/cross-client/README.md`](./bench/cross-client/README.md).
+### Full-Node `flat_lsm` vs Nethermind, Reth, and Geth (2026-12-06, x86_64 Linux, 48 CPUs)
 
-### On-Disk Engine API & Cold Restart (20k accounts / 20k ERC-20 holders, Docker-to-Docker medians)
+Consensus-verified on-disk Engine API, 20k-account / 20k-ERC-20-holder cold-restart, and concurrent JSON-RPC benchmarks comparing ZEVM's Nethermind-inspired `--storage-engine flat_lsm` against **Nethermind v2.3.0** (primary reference), **Reth v2.11.0**, **Geth v1.17.12**, and ZEVM `legacy_disk` are published in [`bench/cross-client/results/2026-12-06-fullnode/report.md`](./bench/cross-client/results/2026-12-06-fullnode/report.md) (with 4 native Zig `ReleaseFast` subsystem microbenchmark JSONs in `subsystems/`):
 
-| Workload / Metric | ZEVM (`docker`, on-disk) | ZEVM (native `ReleaseFast`) | Reth (`docker`) | Reth-durable (`docker`) | Geth (`docker`) | Nethermind (`docker`) |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `erc20_500tx_warm` (`newPayload` / `NP+FCU`) | **1,944** / **1,122** MGas/s | **2,418** / **1,091** MGas/s | 1,118 / 1,005 MGas/s | 860 / 768 MGas/s | 921 / 681 MGas/s | 340 / 333 MGas/s |
-| `prestate_accounts_1000tx` (`newPayload` / `NP+FCU`) | **1,796** / **859** MGas/s | **2,096** / **874** MGas/s | 763 / 705 MGas/s | 622 / 598 MGas/s | 516 / 474 MGas/s | 333 / 327 MGas/s |
-| `prestate_erc20_500tx` (`newPayload` / `NP+FCU`) | **1,715** / 857 MGas/s | **2,196** / 876 MGas/s | 1,173 / **1,041** MGas/s | 630 / 551 MGas/s | 524 / 471 MGas/s | 347 / 339 MGas/s |
-| `cold_erc20_500tx` post-restart (`newPayload` / `NP+FCU`) | **1,602** / 784 MGas/s | **2,049** / 847 MGas/s | 1,143 / **1,022** MGas/s | 690 / 628 MGas/s | 587 / 518 MGas/s | 302 / 289 MGas/s |
-| `storage_cold_1200slots` (`newPayload`) | **6,896** MGas/s | **8,195** MGas/s | 4,209 MGas/s | 3,735 MGas/s | 1,781 MGas/s | 1,384 MGas/s |
-| Cold restart ready / graceful stop / blocks lost | **334 ms** / **258 ms** / 0 | **128 ms** / **98 ms** / 0 | 455 ms / 2,442 ms / 0 | 646 ms / 3,585 ms / 0 | 468 ms / 1,533 ms / 0 | 4,857 ms / 473 ms / 0 |
-| On-disk data size at stop | **8.4 MiB** | **8.4 MiB** | 8.9 MiB | 9.0 MiB | 290.1 MiB | 11.4 MiB |
-
-### On-Disk Concurrent JSON-RPC (8 keep-alive connections, Docker-to-Docker medians)
-
-| Method | ZEVM (`docker`, on-disk) | ZEVM (native `ReleaseFast`) | Reth (`docker`) | Nethermind (`docker`) | Geth (`docker`) |
+| Workload / Metric (20k prestate + cold restart, 2-round medians) | ZEVM `flat_lsm` | Nethermind v2.3.0 | Reth v2.11.0 | Geth v1.17.12 | ZEVM `legacy_disk` |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| `eth_chainId` | **36,652 RPS** (204 µs) | **113,207 RPS** (65 µs) | 22,380 RPS | 18,755 RPS | 22,921 RPS |
-| `eth_getBalance` | **36,335 RPS** (208 µs) | **110,653 RPS** (67 µs) | 17,818 RPS | 19,454 RPS | 22,018 RPS |
-| `eth_call_erc20_balanceOf` | **31,606 RPS** (238 µs) | **55,239 RPS** (82 µs) | 17,416 RPS | 12,371 RPS | 18,528 RPS |
-| `eth_getBlockByNumber` (500-tx block) | **28,172 RPS** (270 µs) | **55,589 RPS** (111 µs) | 12,613 RPS | 17,924 RPS | 8,520 RPS |
-| `eth_getLogs_erc20` (1,500 logs) | **598 RPS** (11.7 ms) | **595 RPS** (11.8 ms) | 273 RPS | 424 RPS | 122 RPS |
+| `erc20_500tx` (`newPayload` / `NP+FCU`) | **588** / **508** MGas/s | 227 / 198 MGas/s | 441 / 425 MGas/s | 185 / 138 MGas/s | 565 / 455 MGas/s |
+| `erc20_500tx_warm` (`newPayload` / `NP+FCU`) | **522** / **470** MGas/s | 397 / 379 MGas/s | 491 / 462 MGas/s | 162 / 146 MGas/s | 396 / 340 MGas/s |
+| `eth_transfers_1000tx` (`newPayload`) | **447** MGas/s | 369 MGas/s | 222 MGas/s | 106 MGas/s | 365 MGas/s |
+| `storage_cold_1200slots` (`newPayload`) | **1,891** MGas/s | 547 MGas/s | **2,260** MGas/s | 625 MGas/s | 4,146 MGas/s |
+| `cold_accounts_1000tx` post-restart (`newPayload` / `NP+FCU`) | **215** / **190** MGas/s | 98 / 97 MGas/s | 167 / 139 MGas/s | 94 / 87 MGas/s | 145 / 131 MGas/s |
+| `cold_erc20_500tx` post-restart (`newPayload` / `NP+FCU`) | **164** / **147** MGas/s | 123 / 100 MGas/s | 69 / 67 MGas/s | 149 / 130 MGas/s | 586 / 427 MGas/s |
+| Cold restart ready / graceful stop / blocks lost | **163 ms** / **57.8 ms** / 0 | 10,967 ms / 855 ms / 0 | 940 ms / 2,180 ms / 0 | 1,168 ms / 624 ms / 0 | 437 ms / 88.7 ms / 0 |
+| On-disk data size at stop | **14.1 MiB** | 11.5 MiB | 9.0 MiB | 290.2 MiB | 8.4 MiB |
+| Concurrent RPC: `eth_call_erc20_balanceOf` / `eth_getBlockByNumber` | **9,655** / **8,260** RPS | 2,822 / 3,408 RPS | 5,593 / 5,013 RPS | 4,251 / 2,353 RPS | 7,814 / 6,664 RPS |
 
-**Caveats:** ZEVM's `--datadir` LSM KV store fsyncs every commit and loses 0 blocks on cold restart, but hydrates live state into Voltaire's in-memory `StateManager` rather than paging an on-disk trie (so larger-than-RAM prestates are not yet tested). On heavy precompile stress blocks (`ecrecover`, `modexp`, `bn254mul`), multi-core Reth prewarming (`reth`) runs faster than single-threaded ZEVM, while ZEVM matches or beats single-threaded `reth-serial` (141 vs 141 MGas/s on `ecrecover_4k`; 231 vs 152 on `modexp256_5k`; 229 vs 149 on `bn254mul_2k`). On pure EVM execution (`zig build bench-evm-guillotine-vs-mini -Doptimize=ReleaseFast`), default full Guillotine runs `snailtracer` in **22.83 ms (10.34 GGas/s)** vs `guillotine-mini`'s 31.40 ms, `sload_sstore_64` in **8.76 µs (6.29 GGas/s)** (6.1× faster than mini), and CLI cold start takes **2.45 ms** (1.87 MB RSS; 6.40 ms boot-to-RPC, 4.26 MB idle RSS).
+Subsystem microbenchmarks (`bench/{flat-db,pathtrie,lsm,fullnode}`, `ReleaseFast`, x86_64 Linux): `FlatDB` read-cache hit **33.3 ns**, 8-layer lookup **458.6 ns**, 64-block reverse history **884.6 ns**; `PathTrie` EIP-1186 prove+verify **5.50 µs**, 16 parallel storage tries **275 µs**; `NativeFlatKv` Bloom probe **22.8 ns**, SSTable hit **336.2 ns**, 64-op WAL batch **43.7 µs** (111.7 MiB/s); `FullNode` O(1) cold reopen **694.9 ns**, 64-dirty-account block commit **1.31 ms**.
+
+Earlier 3-round Apple Silicon arm64 Docker-to-Docker medians (`2026-12-03-ship`) are archived in [`bench/cross-client/results/2026-12-03-ship/report.md`](./bench/cross-client/results/2026-12-03-ship/report.md) and [`bench/cross-client/README.md`](./bench/cross-client/README.md).
+
+**Caveats:** `--storage-engine flat_lsm` pages world state and HalfPath `PathTrie` nodes directly from disk with zero RAM world-state hydration (`163 ms` cold restart, **67× faster than Nethermind**'s 10.97 s, and **2.19× faster than Nethermind** on `cold_accounts_1000tx`), whereas dev-mode `--storage-engine legacy_disk` hydrates live state into Voltaire's in-memory `StateManager`. Multi-hundred-GB mainnet state stress benchmarks are not published yet. On pure EVM execution (`zig build bench-evm-guillotine-vs-mini -Doptimize=ReleaseFast`), default full Guillotine runs `snailtracer` in **22.83 ms (10.34 GGas/s)** vs `guillotine-mini`'s 31.40 ms, `sload_sstore_64` in **8.76 µs (6.29 GGas/s)** (6.1× faster than mini), and CLI cold start takes **2.45 ms** (1.87 MB RSS; 6.40 ms boot-to-RPC, 4.26 MB idle RSS).
 
 ## Embed It
 
@@ -237,10 +233,12 @@ zig build c-smoke
 zig build npm-smoke
 ```
 
-ZEVM has 50 native `std.testing.fuzz` targets across consensus, EVM execution, state and MPT proofs, KZG blobs, JSON-RPC, the Engine API, the light client, and config, CLI, and genesis parsing, plus C ABI fuzz targets under `zig build fuzz-c-abi`:
+ZEVM has **116 native `std.testing.fuzz` targets** (plus the multi-threaded `zig build fuzz-campaign` havoc harness and C ABI fuzz targets under `zig build fuzz-c-abi`) across FlatDB, PathTrie, NativeFlatKv LSM, DiskChainStore, Era1, SnapSync, P2P `eth/69`, pre-Merge/DAO consensus, EVM execution, KZG blobs, JSON-RPC, Engine API, light client, and config/CLI/genesis parsing, paired with a **4-layer Guillotine-style formal verification stack** (`zig build verify-formal`: 185 `ZevmSpec` + 29 Zean Zig-AIR Lean 4 theorems with 0 `sorry`, 110k Zig↔Lean differential vectors, 77 bit-precise SMT-LIB2 theorems / 232 Bitwuzla+Z3 queries / 46 SHA-256 source pins, and 28 compiled `ReleaseFast` LLVM 20 IR kernels proved on both Bitwuzla and Z3):
 
 ```bash
-zig build fuzz -Dfuzz-filter="rpc"
+zig build verify-formal
+zig build fuzz -Dfuzz-filter="flat"
+zig build fuzz-campaign -Doptimize=ReleaseSafe -- --iters 5000 --threads 4
 ./tools/fuzz_ubuntu.sh --list
 ./tools/fuzz_ubuntu.sh --optimize ReleaseSafe --seconds 30 --jobs 8
 ```

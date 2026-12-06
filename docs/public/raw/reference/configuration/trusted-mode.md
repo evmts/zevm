@@ -40,6 +40,7 @@ Trusted mode is the default runtime. It provides local execution and local mutat
 | `--chain-rlp` | `mode.trusted.chainRlp` | concatenated RLP block stream path | none |
 | `--network` | `mode.trusted.network` | `mainnet`, `sepolia`, `hoodi` | none (dev chain) |
 | `--datadir` | `mode.trusted.datadir` | directory path | `~/.zevm/<network>` with `--network`, else none (in-memory dev chain) |
+| `--storage-engine` | `mode.trusted.storageEngine` | `flat_lsm`, `legacy_disk` | `flat_lsm` with `--network`, `legacy_disk` for local `--datadir` |
 | `--in-memory` | `mode.trusted.inMemory` | presence flag / boolean | `false` (opts out of default file datadir on `--network`) |
 | `--sync-mode` | `mode.trusted.syncMode` | `snap`, `full` | `snap` with `--network`, else `full` |
 | `--cache-mb` | `mode.trusted.cacheMb` | `u32` (MiB, min `16`) | `2048` |
@@ -140,9 +141,9 @@ Tests assert each genesis hash, every go-ethereum fork ID vector the schedule ca
 | History & past-block reads | `--history-retention <blocks>` (default `10064`; `0` disables) retains reverse changesets so historical state reads, `eth_call`, `eth_estimateGas`, and `eth_createAccessList` at past blocks reconstruct pre-images directly from disk without replaying from genesis |
 | Recovery & migration | a torn WAL tail is truncated cleanly; a damaged batch before a later commit is refused (`CorruptKvWal`); version-1 datadirs (`state.wal`, `chain.wal`, `snapshot.bin`) are automatically imported, verified, and archived to `<datadir>/legacy-v1/` without deleting user data |
 | Restart checks | startup fails when the directory holds another chain id or genesis, or is corrupt |
-| Memory | live world state is hydrated into Voltaire's in-memory `StateManager` on startup (the disk store itself holds no full RAM mirror and bounds resident memory by `memtable_bytes + cache_bytes`); larger-than-RAM trie paging is not yet implemented |
+| Memory | `flat_lsm` reads flat accounts/storage and HalfPath `PathTrie` nodes directly from disk with **zero startup RAM world-state hydration**, bounding memory to `--cache-mb` plus unfinalized `LayerTree` diffs; `legacy_disk` hydrates live world state into Voltaire's in-memory `StateManager` |
 
-`--datadir` cannot be combined with forking, and light mode rejects it. On the 20,000-account / 20,000-ERC-20-holder cross-client cold-restart suite, ZEVM stops gracefully in 258 ms (Docker) / 98 ms (native), reopens to RPC readiness in 334 ms (Docker) / 128 ms (native) with 0 blocks lost, and occupies 8.4 MiB on disk.
+`--datadir` cannot be combined with forking, and light mode rejects it. On the 20,000-account / 20,000-ERC-20-holder cross-client cold-restart suite (`bench/cross-client/results/2026-12-06-fullnode/report.md`), `--storage-engine flat_lsm` stops gracefully in **57.8 ms**, reopens to RPC readiness in **163 ms** with **0 blocks lost**, and occupies **14.1 MiB** on disk (while `legacy_disk` stops in 88.7 ms, reopens in 437 ms, and occupies 8.4 MiB).
 
 ## P2P Networking
 
@@ -152,9 +153,9 @@ P2P is off by default. Setting any of `--p2p-port`, `--bootnodes`, or `--max-pee
 | --- | --- |
 | Discovery | `discv4` over UDP |
 | Transport | RLPx v4 with EIP-8, Snappy |
-| Capabilities | `eth/68` (Status, headers, bodies, receipts, block-hash and pooled-tx announcements/exchange) and `snap/1` (account/storage range serving, bytecodes, trie nodes, client fetcher, and trie healing) |
-| Sync & backfill | multi-peer coordinated header/body/receipt downloader, Engine API ancestor backfill on unknown parents, `--snap`, and `--fork-policy` |
-| Not implemented | `discv5`, `eth/69`, live address-keyed `snap/1` state adoption into `StateManager` |
+| Capabilities | `eth/69` (EIP-7642 `Status69`, `BlockRangeUpdate`, bloom-less receipts) with `eth/68` fallback, and `snap/1` (account/storage range serving, bytecodes, trie nodes, client fetcher, trie healing, and zero-preimage-gap `FlatSnapSink` adoption into `FlatDB`) |
+| Sync & backfill | multi-peer coordinated header/body/receipt downloader, Engine API ancestor backfill on unknown parents, `--snap`, `--sync-mode`, `--era1-dir`, and `--fork-policy` |
+| Not implemented | `discv5`, public-network mainnet soak validation |
 
 The node key is stored at `<datadir>/nodekey` when `--datadir` is set. `net_peerCount`, `eth_syncing`, and `admin_nodeInfo` report P2P state.
 

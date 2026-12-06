@@ -51,9 +51,24 @@ Inspired by Nethermind FlatDB's isolated RocksDB column families, `platform.KvBa
 
 ## Layered Snapshots, Prewarming & Pure-Zig LSM
 
-- **LayerTree (`src/flat/layer_tree.zig`):** Unfinalized blocks sit in a parent-linked in-memory tree of per-block diffs (`BlockLayer`) above `meta.persisted`. Side branches and unfinalized reorgs cost `O(diff)` with zero disk rewrites, and `flushTo()` merges canonical ancestors into one atomic cross-column batch.
+- **LayerTree (`src/flat/layer_tree.zig`):** Unfinalized blocks sit in a parent-linked in-memory tree of per-block diffs (`BlockLayer`) above `meta.persisted`. Side branches and unfinalized reorgs cost `O(diff)` with zero disk rewrites, `engine_newPayloadV*` builds the `BlockLayer` once during state-root verification and hands it straight to `commitPreparedLayer` without double merkleization, and `flushTo()` merges canonical ancestors into one atomic cross-column batch.
 - **Parallel Merkleization & Prewarming (`src/pathtrie/parallel.zig`, `src/prewarm/`):** Dirty contract storage tries hash concurrently through `platform.Executor.runBatch`, while `Prewarmer` prefetches transaction accounts and slots into the thread-safe sharded block cache via `platform.Executor.spawnAdvisory` (a deterministic no-op on `InlineExecutor` / WASM).
-- **Pure-Zig Multi-Column LSM (`src/lsm/`):** Native file-backed `NativeFlatKv` implements `platform.KvBackend` with 10-bit/key Bloom filters (`< 1%` false-positive rate), restart-point binary-search SSTable v2 blocks (eliminating linear index scans), a 16-shard thread-safe LRU block cache, a shared atomic cross-column WAL, and leveled compaction.
+- **Pure-Zig Multi-Column LSM (`src/lsm/`):** Native file-backed `NativeFlatKv` implements `platform.KvBackend` with 10-bit/key Bloom filters (`< 1%` false-positive rate), restart-point binary-search SSTable v2 blocks (eliminating linear index scans), a 16-shard thread-safe LRU block cache, lock-free `pin()` reader snapshots, chunked `deleteRange`, a shared atomic cross-column WAL, and leveled compaction.
+
+## Measured Subsystem & Full-Node Performance
+
+Zig `ReleaseFast` microbenchmarks (`bench/{flat-db,pathtrie,lsm,fullnode}`, x86_64 Linux, 25 samples each):
+
+| Subsystem | Benchmark | p50 | Throughput |
+| --- | --- | ---: | ---: |
+| `FlatDB` | `read_cache_account_hit` / `codec_account_roundtrip` | **33.3 ns** / **37.7 ns** | 30.0M / 26.6M ops/s |
+| `FlatDB` | `layer_read_depth_8` / `history_account_at_64blk` | **458.6 ns** / **884.6 ns** | 2.18M / 1.13M ops/s |
+| `PathTrie` | `eip1186_prove_and_verify_1k` / `parallel_16_storage_tries_x16` | **5.50 µs** / **275.1 µs** | 181.9k / 3.63k ops/s |
+| `NativeFlatKv` | `bloom_probe_hit_and_miss` / `kv_get_sstable_hit` | **22.8 ns** / **336.2 ns** | 43.9M / 2.97M ops/s |
+| `NativeFlatKv` | `kv_write_batch_64_ops` | **43.7 µs** | 22.9k batches/s (111.7 MiB/s) |
+| `FullNode` | `cold_reopen_o1` / `commit_block_64_dirty_accts` | **694.9 ns** / **1.31 ms** | 1.44M opens/s / 763 blk/s |
+
+On the 20,000-account / 20,000-holder cross-client cold-restart benchmark (`bench/cross-client/results/2026-12-06-fullnode/report.md`), `--storage-engine flat_lsm` stops gracefully in **57.8 ms**, reopens to RPC readiness in **163 ms** with **0 blocks lost** (67× faster than Nethermind's 10.97 s), and executes `cold_accounts_1000tx` at **215 MGas/s** (2.19× Nethermind) and `cold_erc20_500tx` at **164 MGas/s** (1.34× Nethermind, 2.39× Reth).
 
 ## Light-Mode Isolation Guarantee
 
