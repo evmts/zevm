@@ -32,7 +32,7 @@ jobs:
   fast:
     name: Build, Test, And Qualification
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 75
     steps:
       - name: Checkout ZEVM
         uses: actions/checkout@v7
@@ -93,7 +93,7 @@ jobs:
 
       - name: Fast verification
         working-directory: zevm
-        run: zig build verify-fast
+        run: zig build verify-fast -j2
 
       - name: Ethereum TransactionTests
         working-directory: zevm
@@ -160,7 +160,7 @@ jobs:
 
       - name: Release binary artifact smoke
         working-directory: zevm
-        run: zig build release-binaries -Doptimize=ReleaseSafe
+        run: zig build release-binaries -Doptimize=ReleaseSafe -j2
 
       - name: NPM native artifact smoke
         working-directory: zevm
@@ -282,7 +282,7 @@ jobs:
 
       - name: smthrs ci //... (controlled trunk cache write)
         working-directory: zevm
-        run: npx --yes --package=@smthrs/cli@"$SMTHRS_VERSION" smthrs ci '//...' --workspace . --verbose
+        run: npx --yes --package=@smthrs/cli@"$SMTHRS_VERSION" smthrs ci '//...' --workspace . --jobs 1 --verbose
         env:
           SMITHERS_TRUST: controlled-sandbox
           SMITHERS_CACHE_READ_TOKEN: ${{ secrets.SMITHERS_CACHE_READ_TOKEN }}
@@ -356,7 +356,7 @@ jobs:
       # credentials in an isolated namespace so untrusted code cannot poison trunk.
       - name: smthrs ci //... (isolated read-only cache)
         working-directory: zevm
-        run: npx --yes --package=@smthrs/cli@"$SMTHRS_VERSION" smthrs ci '//...' --workspace . --verbose
+        run: npx --yes --package=@smthrs/cli@"$SMTHRS_VERSION" smthrs ci '//...' --workspace . --jobs 1 --verbose
         env:
           SMITHERS_TRUST: untrusted
           SMITHERS_CACHE_NAMESPACE: ${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || format('branch-{0}', github.run_id) }}
@@ -369,7 +369,7 @@ jobs:
   fuzz:
     name: Coverage-Guided Fuzzing
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 90
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/main')
     steps:
       - name: Checkout ZEVM

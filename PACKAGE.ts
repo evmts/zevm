@@ -67,7 +67,7 @@ const build = S.Shell.Build({
 const test = S.Shell.Test({
   summary: "Run fast Zig unit, startup-smoke, and test-graph checks (zig build verify-fast)",
   ...zigCommon,
-  args: ["build", "verify-fast"],
+  args: ["build", "verify-fast", "-j2"],
   data: [zigSources, executionApis],
   timeout: "45m",
 })
@@ -92,7 +92,7 @@ const npmSmoke = S.Shell.Test({
 const releaseBinaries = S.Shell.Build({
   summary: "Build the host target's ReleaseSafe ZEVM CLI release artifact",
   ...zigCommon,
-  args: ["build", "release-binaries", "-Doptimize=ReleaseSafe", "-p", "zig-out/smithers/release"],
+  args: ["build", "release-binaries", "-Doptimize=ReleaseSafe", "-j2", "-p", "zig-out/smithers/release"],
   data: [zigSources],
   outDirs: ["zig-out/smithers/release"],
   timeout: "45m",
