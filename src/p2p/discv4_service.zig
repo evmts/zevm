@@ -10,7 +10,8 @@ pub const max_neighbors_per_packet: usize = 12;
 pub const expiration_seconds: u64 = 20;
 /// Lookup concurrency (alpha).
 pub const lookup_alpha: usize = 3;
-const pending_capacity: usize = 64;
+const pending_capacity: usize = 256;
+const max_neighbor_pings_per_packet: usize = 8;
 
 pub const EventKind = enum { timeout, rejected, ping, pong, find_node, neighbors };
 
@@ -206,9 +207,18 @@ pub const Service = struct {
                     return .{ .kind = .rejected, .sender = sender };
                 }
                 var added: usize = 0;
+                var pinged: usize = 0;
                 for (packet.nodes) |node| {
                     const entry = table_mod.Table.newEntry(node.id, node.endpoint, false);
-                    if (try self.table.add(self.allocator, entry) == .added) added += 1;
+                    if (try self.table.add(self.allocator, entry) == .added) {
+                        added += 1;
+                        if (pinged < max_neighbor_pings_per_packet and
+                            node.endpoint.ip == .v4 and node.endpoint.udp_port != 0)
+                        {
+                            _ = self.ping(node.endpoint) catch continue;
+                            pinged += 1;
+                        }
+                    }
                 }
                 return .{ .kind = .neighbors, .sender = sender, .added = added };
             },

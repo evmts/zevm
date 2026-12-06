@@ -455,25 +455,39 @@ fn exchangeStatus(allocator: std.mem.Allocator, rt: *runtime_mod.NodeRuntime, co
 }
 
 /// An eth/69 Status maps onto `eth68.Status` with version 68 so `chain.validateStatus` checks the rest.
+/// Tolerates interleaved Ping/Pong control frames during handshake.
 fn readStatus(allocator: std.mem.Allocator, conn: *rlpx.Conn, eth_version: u32) !RemoteHead {
-    var msg = try conn.readMsg(allocator);
-    defer msg.deinit(allocator);
-    if (msg.code == rlpx.p2p.disconnect_code) return error.RemoteDisconnected;
-    if (msg.code != ethCode(.status)) return error.ExpectedStatus;
-    if (eth_version < eth69.protocol_version) return .{ .status = try eth68.Status.decode(msg.data) };
-    const s69 = try eth69.Status69.decode(msg.data);
-    if (s69.version != eth69.protocol_version) return error.ProtocolVersionMismatch;
-    return .{
-        .status = .{
-            .network_id = s69.network_id,
-            .total_difficulty = 0,
-            .best_hash = s69.latest_block_hash,
-            .genesis_hash = s69.genesis_hash,
-            .fork_id = s69.fork_id,
-        },
-        .earliest = s69.earliest_block,
-        .latest = s69.latest_block,
-    };
+    var attempts: usize = 0;
+    while (attempts < 4) : (attempts += 1) {
+        var msg = try conn.readMsg(allocator);
+        defer msg.deinit(allocator);
+        if (msg.code == rlpx.p2p.ping_code) {
+            try conn.writeMsg(allocator, rlpx.p2p.pong_code, &rlpx.p2p.empty_list);
+            continue;
+        }
+        if (msg.code == rlpx.p2p.pong_code) continue;
+        if (msg.code == rlpx.p2p.disconnect_code) {
+            const reason: u8 = if (msg.data.len >= 2) msg.data[1] else if (msg.data.len == 1) msg.data[0] else 0xff;
+            log.debug(.p2p, "peer_disconnect_during_status reason={}", .{reason});
+            return error.RemoteDisconnected;
+        }
+        if (msg.code != ethCode(.status)) return error.ExpectedStatus;
+        if (eth_version < eth69.protocol_version) return .{ .status = try eth68.Status.decode(msg.data) };
+        const s69 = try eth69.Status69.decode(msg.data);
+        if (s69.version != eth69.protocol_version) return error.ProtocolVersionMismatch;
+        return .{
+            .status = .{
+                .network_id = s69.network_id,
+                .total_difficulty = 0,
+                .best_hash = s69.latest_block_hash,
+                .genesis_hash = s69.genesis_hash,
+                .fork_id = s69.fork_id,
+            },
+            .earliest = s69.earliest_block,
+            .latest = s69.latest_block,
+        };
+    }
+    return error.ExpectedStatus;
 }
 
 fn serveHeaders(allocator: std.mem.Allocator, rt: *runtime_mod.NodeRuntime, data: []const u8) anyerror![]u8 {

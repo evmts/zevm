@@ -1,4 +1,6 @@
 import { Smithers as S } from "@smthrs/targets"
+        S.file("//src/modexp256.zig"),
+        S.file("//src/pathtrie/stack_trie.zig"),
 import { benchSuite } from "../suite.ts"
 
 const suite = benchSuite({

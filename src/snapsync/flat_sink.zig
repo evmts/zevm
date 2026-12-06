@@ -14,6 +14,7 @@ const flat_keys = @import("../flat/keys.zig");
 const flat_codec = @import("../flat/codec.zig");
 const path_key = @import("../pathtrie/path_key.zig");
 const path_trie = @import("../pathtrie/trie.zig");
+const stack_trie = @import("../pathtrie/stack_trie.zig");
 const node_codec = @import("../pathtrie/node_codec.zig");
 
 pub const AccountLeaf = struct {
@@ -129,10 +130,10 @@ pub const FlatSnapSink = struct {
         try self.kv.write(ops, durable);
     }
 
-    /// Builds `trie_storage` and `trie_accounts` from flat state, verifies every
-    /// contract's storage root, bytecode presence, and the final state root
-    /// against `expected_state_root`, then atomically adopts the pivot into
-    /// `meta.persisted` and clears `meta.snap_cursor`.
+    /// Builds `trie_storage` and `trie_accounts` from flat state using O(1)-RAM
+    /// streaming `StackTrie`s, verifies every contract's storage root, bytecode
+    /// presence, and the final state root against `expected_state_root`, then
+    /// atomically adopts the pivot into `meta.persisted` and clears `meta.snap_cursor`.
     pub fn verifyAndAdoptPivot(
         self: *FlatSnapSink,
         pivot_number: u64,
@@ -142,13 +143,8 @@ pub const FlatSnapSink = struct {
     ) !void {
         var acct_store = BatchedKvPathStore.init(self.allocator, self.kv, .trie_accounts, null);
         defer acct_store.deinit();
-        var acct_muts = std.ArrayListUnmanaged(path_trie.Mutation).empty;
-        var acct_vals = std.ArrayListUnmanaged([]u8).empty;
-        defer {
-            for (acct_vals.items) |v| self.allocator.free(v);
-            acct_vals.deinit(self.allocator);
-            acct_muts.deinit(self.allocator);
-        }
+        var acct_trie = stack_trie.StackTrie.init(self.allocator, acct_store.store());
+        defer acct_trie.deinit();
 
         const it = try self.kv.iterate(self.allocator, .accounts, &.{});
         defer it.deinit();
@@ -168,12 +164,11 @@ pub const FlatSnapSink = struct {
             if (!std.mem.eql(u8, &sroot, &acct.storage_root)) return error.StorageRootMismatch;
 
             var full_buf: [flat_codec.max_account_rlp_len]u8 = undefined;
-            const full_rlp = try self.allocator.dupe(u8, flat_codec.encodeFullAccount(&full_buf, acct));
-            try acct_vals.append(self.allocator, full_rlp);
-            try acct_muts.append(self.allocator, .{ .key_hash = ah, .value = full_rlp });
+            const full_rlp = flat_codec.encodeFullAccount(&full_buf, acct);
+            try acct_trie.update(ah, full_rlp);
         }
 
-        const computed_root = try path_trie.applyMutations(self.allocator, acct_store.store(), acct_muts.items);
+        const computed_root = try acct_trie.finish();
         try acct_store.flush();
         if (!std.mem.eql(u8, &computed_root, &expected_state_root)) return error.StateRootMismatch;
 
@@ -188,14 +183,75 @@ pub const FlatSnapSink = struct {
         }, durable);
     }
 
-    fn buildContractStorageTrie(self: *FlatSnapSink, account_hash: [32]u8) ![32]u8 {
-        var slot_muts = std.ArrayListUnmanaged(path_trie.Mutation).empty;
-        var slot_vals = std.ArrayListUnmanaged([]u8).empty;
-        defer {
-            for (slot_vals.items) |v| self.allocator.free(v);
-            slot_vals.deinit(self.allocator);
-            slot_muts.deinit(self.allocator);
+    /// Builds `trie_storage` and `trie_accounts` from current flat columns in
+    /// O(1) RAM using `StackTrie` without aborting on stale repivot mismatches.
+    /// Returns the computed local account trie root (ready for `DiskHealer` or
+    /// direct `commitAdoptedPivot` when it already matches `expected_state_root`).
+    pub fn buildLocalTries(self: *FlatSnapSink) ![32]u8 {
+        var acct_store = BatchedKvPathStore.init(self.allocator, self.kv, .trie_accounts, null);
+        defer acct_store.deinit();
+        var acct_trie = stack_trie.StackTrie.init(self.allocator, acct_store.store());
+        defer acct_trie.deinit();
+
+        const it = try self.kv.iterate(self.allocator, .accounts, &.{});
+        defer it.deinit();
+
+        while (try it.next()) |entry| {
+            if (entry.key.len != 32) return error.Corrupt;
+            const ah = entry.key[0..32].*;
+            const acct = try flat_codec.decodeAccount(entry.value);
+            if (!std.mem.eql(u8, &acct.storage_root, &node_codec.empty_trie_root)) {
+                _ = try self.buildContractStorageTrie(ah);
+            }
+            var full_buf: [flat_codec.max_account_rlp_len]u8 = undefined;
+            const full_rlp = flat_codec.encodeFullAccount(&full_buf, acct);
+            try acct_trie.update(ah, full_rlp);
         }
+
+        const computed_root = try acct_trie.finish();
+        try acct_store.flush();
+        return computed_root;
+    }
+
+    /// Commits `meta.persisted` and clears `meta.snap_cursor` once the caller
+    /// has cryptographically verified `trie_accounts[""]` matches `expected_state_root`.
+    pub fn commitAdoptedPivot(
+        self: *FlatSnapSink,
+        pivot_number: u64,
+        pivot_hash: [32]u8,
+        expected_state_root: [32]u8,
+        durable: bool,
+    ) !void {
+        var root_rlp = std.ArrayList(u8){};
+        defer root_rlp.deinit(self.allocator);
+        const root_key = path_key.encodePath(&.{});
+        const has_root = try self.kv.get(.trie_accounts, root_key.slice(), &root_rlp, self.allocator);
+        if (!has_root) {
+            if (!std.mem.eql(u8, &expected_state_root, &node_codec.empty_trie_root)) {
+                return error.StateRootMismatch;
+            }
+        } else {
+            const actual_root = flat_keys.keccak256(root_rlp.items);
+            if (!std.mem.eql(u8, &actual_root, &expected_state_root)) {
+                return error.StateRootMismatch;
+            }
+        }
+        const marker = flat_codec.encodePersistedMarker(.{
+            .number = pivot_number,
+            .hash = pivot_hash,
+            .state_root = expected_state_root,
+        });
+        try self.kv.write(&.{
+            .{ .column = .meta, .key = flat_keys.meta_persisted, .value = &marker },
+            .{ .column = .meta, .key = flat_keys.meta_snap_cursor, .value = null },
+        }, durable);
+    }
+
+    fn buildContractStorageTrie(self: *FlatSnapSink, account_hash: [32]u8) ![32]u8 {
+        var sstore = BatchedKvPathStore.init(self.allocator, self.kv, .trie_storage, account_hash);
+        defer sstore.deinit();
+        var strie = stack_trie.StackTrie.init(self.allocator, sstore.store());
+        defer strie.deinit();
 
         const it = try self.kv.iterate(self.allocator, .storage, &account_hash);
         defer it.deinit();
@@ -204,14 +260,11 @@ pub const FlatSnapSink = struct {
             const val = try flat_codec.decodeSlotValue(entry.value);
             if (val == 0) continue;
             var rlp_buf: [33]u8 = undefined;
-            const rlp = try self.allocator.dupe(u8, flat_codec.encodeSlotRlp(&rlp_buf, val));
-            try slot_vals.append(self.allocator, rlp);
-            try slot_muts.append(self.allocator, .{ .key_hash = entry.key[32..64].*, .value = rlp });
+            const rlp = flat_codec.encodeSlotRlp(&rlp_buf, val);
+            try strie.update(entry.key[32..64].*, rlp);
         }
-        if (slot_muts.items.len == 0) return node_codec.empty_trie_root;
-        var sstore = BatchedKvPathStore.init(self.allocator, self.kv, .trie_storage, account_hash);
-        defer sstore.deinit();
-        const root = try path_trie.applyMutations(self.allocator, sstore.store(), slot_muts.items);
+        if (strie.leaf_count == 0) return node_codec.empty_trie_root;
+        const root = try strie.finish();
         try sstore.flush();
         return root;
     }

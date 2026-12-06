@@ -15,6 +15,15 @@ pub const NodeSnapshot = struct {
     peers: u32 = 0,
     syncing: bool = false,
     highest_block: u32 = 0,
+    cl_target_active: bool = false,
+    snap_phase_id: u8 = 0,
+    snap_phase: []const u8 = "idle",
+    snap_pivot_block: u64 = 0,
+    snap_accounts_synced: u64 = 0,
+    snap_storage_slots_synced: u64 = 0,
+    snap_bytecodes_synced: u64 = 0,
+    snap_heal_nodes: u64 = 0,
+    snap_repivots: u64 = 0,
     txpool_pending: usize = 0,
     txpool_queued: usize = 0,
     txpool_bytes: usize = 0,
@@ -59,6 +68,17 @@ pub fn captureNodeSnapshotLocked(rt: *runtime_mod.NodeRuntime, start_ts_s: i64) 
     snap.peers = rt.p2p_peer_count.load(.monotonic);
     snap.syncing = rt.p2p_syncing.load(.monotonic);
     snap.highest_block = rt.p2p_highest_block.load(.monotonic);
+    snap.cl_target_active = rt.cl_sync_target_active.load(.monotonic);
+    snap.snap_phase_id = rt.snap_phase.load(.monotonic);
+    snap.snap_phase = runtime_mod.NodeRuntime.SnapPhase.name(snap.snap_phase_id);
+    if (comptime runtime_mod.NodeRuntime.full_node_enabled) {
+        snap.snap_pivot_block = rt.snap_stats.pivot_number.load(.monotonic);
+        snap.snap_accounts_synced = rt.snap_stats.accounts_synced.load(.monotonic);
+        snap.snap_storage_slots_synced = rt.snap_stats.storage_slots_synced.load(.monotonic);
+        snap.snap_bytecodes_synced = rt.snap_stats.bytecodes_synced.load(.monotonic);
+        snap.snap_heal_nodes = rt.snap_stats.heal_nodes.load(.monotonic);
+        snap.snap_repivots = rt.snap_stats.repivots.load(.monotonic);
+    }
     snap.txpool_pending = rt.pool.pendingCount();
     snap.txpool_queued = rt.pool.queuedCount();
     snap.txpool_bytes = rt.pool.totalBytes();
@@ -139,6 +159,14 @@ fn writeCoreMetrics(w: anytype, s: NodeSnapshot) !void {
             "# TYPE zevm_p2p_peers gauge\nzevm_p2p_peers {d}\n" ++
             "# TYPE zevm_p2p_syncing gauge\nzevm_p2p_syncing {d}\n" ++
             "# TYPE zevm_p2p_highest_block gauge\nzevm_p2p_highest_block {d}\n" ++
+            "# TYPE zevm_cl_target_active gauge\nzevm_cl_target_active {d}\n" ++
+            "# TYPE zevm_snap_phase gauge\nzevm_snap_phase{{phase=\"{s}\"}} {d}\n" ++
+            "# TYPE zevm_snap_pivot_block gauge\nzevm_snap_pivot_block {d}\n" ++
+            "# TYPE zevm_snap_accounts_synced_total counter\nzevm_snap_accounts_synced_total {d}\n" ++
+            "# TYPE zevm_snap_storage_slots_synced_total counter\nzevm_snap_storage_slots_synced_total {d}\n" ++
+            "# TYPE zevm_snap_bytecodes_synced_total counter\nzevm_snap_bytecodes_synced_total {d}\n" ++
+            "# TYPE zevm_snap_heal_nodes_total counter\nzevm_snap_heal_nodes_total {d}\n" ++
+            "# TYPE zevm_snap_repivots_total counter\nzevm_snap_repivots_total {d}\n" ++
             "# TYPE zevm_txpool_pending gauge\nzevm_txpool_pending {d}\n" ++
             "# TYPE zevm_txpool_queued gauge\nzevm_txpool_queued {d}\n" ++
             "# TYPE zevm_txpool_bytes gauge\nzevm_txpool_bytes {d}\n" ++
@@ -153,6 +181,15 @@ fn writeCoreMetrics(w: anytype, s: NodeSnapshot) !void {
             s.peers,
             @intFromBool(s.syncing),
             s.highest_block,
+            @intFromBool(s.cl_target_active),
+            s.snap_phase,
+            s.snap_phase_id,
+            s.snap_pivot_block,
+            s.snap_accounts_synced,
+            s.snap_storage_slots_synced,
+            s.snap_bytecodes_synced,
+            s.snap_heal_nodes,
+            s.snap_repivots,
             s.txpool_pending,
             s.txpool_queued,
             s.txpool_bytes,
@@ -302,6 +339,14 @@ pub fn renderHealthJson(allocator: std.mem.Allocator, s: NodeSnapshot) ![]u8 {
         .peers = s.peers,
         .syncing = s.syncing,
         .highestBlock = s.highest_block,
+        .clTargetActive = s.cl_target_active,
+        .snapPhase = s.snap_phase,
+        .snapPivotBlock = s.snap_pivot_block,
+        .snapAccountsSynced = s.snap_accounts_synced,
+        .snapStorageSlotsSynced = s.snap_storage_slots_synced,
+        .snapBytecodesSynced = s.snap_bytecodes_synced,
+        .snapHealNodes = s.snap_heal_nodes,
+        .snapRepivots = s.snap_repivots,
         .txpoolPending = s.txpool_pending,
         .txpoolQueued = s.txpool_queued,
         .uptimeSeconds = s.uptime_seconds,

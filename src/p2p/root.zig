@@ -16,6 +16,7 @@ pub const backfill = @import("backfill.zig");
 pub const snap = @import("snap_messages.zig");
 pub const snap_trie = @import("snap_trie.zig");
 pub const snap_flat_sync = @import("snap_flat_sync.zig");
+pub const snap_stream_sync = @import("snap_stream_sync.zig");
 pub const service = @import("service.zig");
 pub const Service = service.Service;
 
@@ -50,5 +51,7 @@ test {
     _ = @import("snap_store.zig");
     _ = @import("snap_flat_serve_test.zig");
     _ = @import("snap_flat_sync.zig");
+    _ = @import("snap_stream_sync.zig");
+    _ = @import("snap_stream_sync_test.zig");
     _ = @import("node_identity.zig");
 }

@@ -1040,6 +1040,16 @@ pub const NodeRuntime = struct {
     /// True once `engine_forkchoiceUpdated` has run: a consensus client owns
     /// the canonical head, so peer sync must not move it.
     engine_forkchoice_seen: bool = false,
+    /// Latest consensus-layer forkchoice target when the local chain is behind.
+    cl_sync_head_hash: [32]u8 = [_]u8{0} ** 32,
+    cl_sync_safe_hash: ?[32]u8 = null,
+    cl_sync_finalized_hash: ?[32]u8 = null,
+    cl_sync_target_active: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    /// Current snap-sync phase (0=idle, 1=waiting_peers, 2=accounts, 3=storage_and_code,
+    /// 4=trie_build, 5=healing, 6=adopting, 7=synced, 8=error).
+    snap_phase: std.atomic.Value(u8) = std.atomic.Value(u8).init(0),
+    /// Live snap-sync counters (omitted from wasm32 light builds which lack 64-bit atomics).
+    snap_stats: if (light_only_build) void else SnapSyncStats = if (light_only_build) {} else .{},
     /// Bounded cache of serialized JSON for immutable blocks keyed by
     /// `(block_hash, requests_hash, full_txs, execution_api_timestamps)`.
     block_json_cache: BlockJsonCache = .{},
@@ -1049,6 +1059,69 @@ pub const NodeRuntime = struct {
     /// Stable storage for the `FlatStateBackend` attached to `replay_state_cache`
     /// during O(log N) historical reads (`eth_call`, `debug_traceCall`, etc.).
     replay_flat_backend: if (light_only_build) void else ?runtime_full.state_backend.FlatStateBackend = if (light_only_build) {} else null,
+
+    pub const SnapPhase = enum(u8) {
+        idle = 0,
+        waiting_peers = 1,
+        accounts = 2,
+        storage_and_code = 3,
+        trie_build = 4,
+        healing = 5,
+        adopting = 6,
+        synced = 7,
+        err = 8,
+
+        pub fn name(raw: u8) []const u8 {
+            return switch (raw) {
+                0 => "idle",
+                1 => "waiting_peers",
+                2 => "accounts",
+                3 => "storage_and_code",
+                4 => "trie_build",
+                5 => "healing",
+                6 => "adopting",
+                7 => "synced",
+                8 => "error",
+                else => "unknown",
+            };
+        }
+    };
+
+    pub const ClSyncTarget = struct {
+        head_hash: [32]u8,
+        safe_hash: ?[32]u8,
+        finalized_hash: ?[32]u8,
+    };
+
+    pub const SnapSyncStats = struct {
+        pivot_number: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+        accounts_synced: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+        storage_slots_synced: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+        bytecodes_synced: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+        heal_nodes: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+        repivots: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+    };
+
+    pub fn recordClSyncTarget(
+        self: *NodeRuntime,
+        head_hash: [32]u8,
+        safe_hash: ?[32]u8,
+        finalized_hash: ?[32]u8,
+    ) void {
+        self.cl_sync_head_hash = head_hash;
+        self.cl_sync_safe_hash = safe_hash;
+        self.cl_sync_finalized_hash = finalized_hash;
+        self.cl_sync_target_active.store(true, .seq_cst);
+    }
+
+    pub fn clSyncTarget(self: *NodeRuntime) ?ClSyncTarget {
+        if (!self.cl_sync_target_active.load(.seq_cst)) return null;
+        return .{
+            .head_hash = self.cl_sync_head_hash,
+            .safe_hash = self.cl_sync_safe_hash,
+            .finalized_hash = self.cl_sync_finalized_hash,
+        };
+    }
 
     pub const BlockJsonCache = struct {
         pub const capacity: usize = 8;
@@ -4273,6 +4346,12 @@ pub const NodeRuntime = struct {
                     .validation_error = record.validation_error orelse "invalid ancestor",
                 };
             }
+            // Avoid blocking the runtime mutex trying to backfill hundreds of blocks
+            // when the node is far behind (e.g. during initial mainnet snap sync).
+            if (block.header.number > self.head_block_number +| ENGINE_SYNC_FALLBACK_MAX_ANCESTORS) {
+                self.recordClSyncTarget(block.hash, self.cl_sync_safe_hash, self.cl_sync_finalized_hash);
+                return .{ .status = .syncing };
+            }
             if (try self.importEngineMissingAncestors(block.header.parent_hash)) {
                 if (self.engine_invalid_payloads.get(block.header.parent_hash)) |record| {
                     try self.rememberInvalidEnginePayload(
@@ -4775,13 +4854,29 @@ pub const NodeRuntime = struct {
         ancestor_hash: [32]u8,
         descendant_hash: [32]u8,
     ) bool {
-        var chain = @constCast(&self.blockchain);
-        const ancestor = chain.getBlockLocal(ancestor_hash) orelse return false;
-        var cursor = chain.getBlockLocal(descendant_hash) orelse return false;
+        const mut_self = @constCast(self);
+        var chain = &mut_self.blockchain;
+        const ancestor = chain.getBlockLocal(ancestor_hash) orelse blk: {
+            if (comptime !light_only_build) {
+                break :blk runtime_full.ensureLocalBlock(mut_self, ancestor_hash) catch null;
+            }
+            break :blk null;
+        } orelse return false;
+        var cursor = chain.getBlockLocal(descendant_hash) orelse blk: {
+            if (comptime !light_only_build) {
+                break :blk runtime_full.ensureLocalBlock(mut_self, descendant_hash) catch null;
+            }
+            break :blk null;
+        } orelse return false;
         if (ancestor.header.number > cursor.header.number) return false;
 
         while (cursor.header.number > ancestor.header.number) {
-            cursor = chain.getBlockLocal(cursor.header.parent_hash) orelse return false;
+            cursor = chain.getBlockLocal(cursor.header.parent_hash) orelse blk: {
+                if (comptime !light_only_build) {
+                    break :blk runtime_full.ensureLocalBlock(mut_self, cursor.header.parent_hash) catch null;
+                }
+                break :blk null;
+            } orelse return false;
         }
         return std.mem.eql(u8, &cursor.hash, &ancestor_hash);
     }

@@ -477,6 +477,39 @@ pub fn ensureLocalBlock(rt: *runtime_mod.NodeRuntime, hash: [32]u8) !?primitives
     return decoded.block;
 }
 
+/// Adopts a pivot whose on-disk flat + trie columns are already verified and
+/// committed via `FlatSnapSink.commitAdoptedPivot` (used by streaming Mainnet
+/// snap sync after `StackTrie` + `DiskHealer`).
+pub fn adoptVerifiedSnapPivot(
+    rt: *runtime_mod.NodeRuntime,
+    pivot_number: u64,
+    pivot_hash: [32]u8,
+    pivot_state_root: [32]u8,
+    header_rlp: []const u8,
+    body_rlp: []const u8,
+    receipts_bytes: []const u8,
+    total_difficulty: u256,
+) !void {
+    if (comptime !enabled) return error.DataDirUnsupportedMode;
+    const host = rt.full orelse return error.DataDirUnsupportedMode;
+    try host.node.snap_sink.commitAdoptedPivot(pivot_number, pivot_hash, pivot_state_root, true);
+    try host.node.flat.reloadPersisted();
+    try host.node.chain.putBlock(.{
+        .number = pivot_number,
+        .hash = pivot_hash,
+        .header_rlp = header_rlp,
+        .body_rlp = body_rlp,
+        .receipts_bytes = receipts_bytes,
+        .total_difficulty = total_difficulty,
+    }, true);
+    host.node.head_number = pivot_number;
+    host.node.head_hash = pivot_hash;
+    rt.head_block_number = pivot_number;
+    rt.state.resetOverlay();
+    host.node.attachStateManager(&rt.state, pivot_hash);
+    try restoreHeadOnReopen(rt, host);
+}
+
 /// Adopts a verified `FlatSnapSink` pivot directly into `FullNode` and binds
 /// `rt.state` to execute `pivot + 1` with zero preimage gap.
 pub fn adoptSnapPivot(

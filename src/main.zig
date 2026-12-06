@@ -399,12 +399,15 @@ fn startP2p(
     defer if (bootnodes.len > 0) allocator.free(bootnodes);
     const node_key = zevm.p2p.service.loadOrCreateNodeKey(allocator, trusted_config.datadir) catch |err|
         exitStartupError("startup failed phase=p2p_nodekey error={s}", .{@errorName(err)});
+    const use_snap = p2p_config.snap or trusted_config.sync_mode == .snap;
     return zevm.p2p.Service.start(allocator, runtime, .{
         .port = p2p_config.port,
         .bootnodes = bootnodes,
         .max_peers = p2p_config.max_peers,
         .node_key = node_key,
-        .snap = p2p_config.snap,
+        .auto_sync = trusted_config.sync_mode != .snap,
+        .snap = use_snap,
+        .auto_snap = trusted_config.sync_mode == .snap,
         .sync = .{ .fork_policy = switch (p2p_config.fork_policy) {
             .extend_only => .extend_only,
             .longest_chain => .longest_chain,

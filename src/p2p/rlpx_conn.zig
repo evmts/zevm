@@ -82,7 +82,8 @@ pub const Conn = struct {
     /// True once both Hellos advertise protocol version >= 5.
     snappy: bool = false,
 
-    /// Opens a TCP connection and runs the initiator handshake.
+    /// Opens a TCP connection (with bounded connect & handshake timeouts) and
+    /// runs the initiator handshake.
     pub fn dial(
         allocator: std.mem.Allocator,
         random: std.Random,
@@ -90,8 +91,17 @@ pub const Conn = struct {
         local: LocalKey,
         remote_public_key: [64]u8,
     ) !Conn {
-        const stream = try std.net.tcpConnectToAddress(address);
+        const sock = try std.posix.socket(
+            address.any.family,
+            std.posix.SOCK.STREAM | std.posix.SOCK.CLOEXEC,
+            std.posix.IPPROTO.TCP,
+        );
+        const stream = std.net.Stream{ .handle = sock };
         errdefer stream.close();
+        try setSendTimeout(stream, 3000);
+        try setRecvTimeout(stream, 5000);
+        try std.posix.connect(sock, &address.any, address.getOsSockLen());
+        try setTimeouts(stream, 5000);
         return initiate(allocator, random, stream, local, remote_public_key);
     }
 

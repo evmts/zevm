@@ -1634,11 +1634,16 @@ fn applyEngineForkchoice(
     if (rt.engineInvalidPayloadResult(state.head_hash)) |invalid| {
         return engineForkchoiceResult(allocator, "INVALID", invalid.latest_valid_hash, invalid.validation_error, null);
     }
-    const head_block = rt.blockchain.getBlockLocal(state.head_hash) orelse {
-        return engineForkchoiceResult(allocator, "SYNCING", null, null, null);
-    };
     const safe_hash = if (hashIsZero(state.safe_hash)) null else state.safe_hash;
     const finalized_hash = if (hashIsZero(state.finalized_hash)) null else state.finalized_hash;
+    const head_block = rt.blockchain.getBlockLocal(state.head_hash) orelse blk: {
+        if (comptime runtime_full.enabled) {
+            if (try runtime_full.ensureLocalBlock(rt, state.head_hash)) |disk_blk| break :blk disk_blk;
+        }
+        rt.engine_forkchoice_seen = true;
+        rt.recordClSyncTarget(state.head_hash, safe_hash, finalized_hash);
+        return engineForkchoiceResult(allocator, "SYNCING", null, null, null);
+    };
     try validateForkchoiceAncestry(rt, state.head_hash, safe_hash, finalized_hash);
 
     const applied = rt.setEngineCanonicalHead(state.head_hash) catch |err| switch (err) {
@@ -1680,11 +1685,15 @@ fn validateForkchoiceAncestry(
     finalized_hash: ?[32]u8,
 ) !void {
     if (safe_hash) |hash| {
-        if (rt.blockchain.getBlockLocal(hash) == null) return error.InvalidForkchoiceState;
+        const has_safe = rt.blockchain.getBlockLocal(hash) != null or
+            (comptime runtime_full.enabled) and (try runtime_full.ensureLocalBlock(rt, hash)) != null;
+        if (!has_safe) return error.InvalidForkchoiceState;
         if (!rt.localBlockIsAncestorOf(hash, head_hash)) return error.InvalidForkchoiceState;
     }
     if (finalized_hash) |hash| {
-        if (rt.blockchain.getBlockLocal(hash) == null) return error.InvalidForkchoiceState;
+        const has_fin = rt.blockchain.getBlockLocal(hash) != null or
+            (comptime runtime_full.enabled) and (try runtime_full.ensureLocalBlock(rt, hash)) != null;
+        if (!has_fin) return error.InvalidForkchoiceState;
         if (!rt.localBlockIsAncestorOf(hash, head_hash)) return error.InvalidForkchoiceState;
         if (safe_hash) |safe| {
             if (!rt.localBlockIsAncestorOf(hash, safe)) return error.InvalidForkchoiceState;

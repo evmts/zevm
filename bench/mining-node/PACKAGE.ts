@@ -1,4 +1,6 @@
 import { benchSuite } from "../suite.ts"
+        S.file("//src/modexp256.zig"),
+        S.file("//src/pathtrie/stack_trie.zig"),
 
 const suite = benchSuite({
   name: "mining-node",
