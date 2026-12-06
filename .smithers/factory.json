@@ -35,6 +35,52 @@
       ]
     },
     {
+      "id": "changeset-review",
+      "description": "Generate an editorial interactive Changeset Review artifact (HTML, PR Markdown, Factory Feed JSON, and Evidence Bundle) with blast-radius graphs, benchmark invalidation, Uphill Lighthouse, CodeScene hotspots, formal pin checks, and first-time-reader explanations.",
+      "summary": "Generate an interactive benchmarks.smithers.sh-grade Changeset Review artifact with blast radius, benchmark deltas, Uphill, hotspots, and first-time-reader explanations.",
+      "featured": true,
+      "kind": "ts",
+      "path": ".smithers/flows/changeset-review/flow.ts",
+      "capabilities": [
+        "sandbox:job"
+      ],
+      "model": null,
+      "modelInvocable": true,
+      "inputSchema": {
+        "dialect": "draft-2020-12",
+        "schema": {
+          "type": "object",
+          "properties": {
+            "run": {
+              "type": "string"
+            },
+            "repo": {
+              "type": "string"
+            },
+            "sha": {
+              "type": "string"
+            },
+            "ref": {
+              "type": "string"
+            },
+            "event": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "run",
+            "repo",
+            "sha",
+            "ref",
+            "event"
+          ],
+          "additionalProperties": true
+        },
+        "definitions": {}
+      },
+      "flows": []
+    },
+    {
       "id": "issue/repro",
       "description": "Reproduce a ZEVM execution, JSON-RPC, light-client, or binding defect with real fixtures and minimal evidence before planning a fix.",
       "summary": "Reproduce a ZEVM execution, RPC, or light-client defect with real fixtures before planning a fix.",
@@ -267,6 +313,44 @@
       }
     },
     {
+      "id": "changeset-review-init",
+      "description": "Inspect the repository and synthesize or refresh the custom AI-generated .smithers/review.config.json configuration for Smithers Changeset Review.",
+      "summary": "Inspect the repository and regenerate the custom AI-authored .smithers/review.config.json configuration.",
+      "featured": false,
+      "kind": "mdx",
+      "path": ".smithers/flows/changeset-review-init/flow.mdx",
+      "capabilities": [
+        "fs:read:**",
+        "fs:write:.smithers/review.config.json",
+        "fs:write:.smithers/reports/changeset-review/**",
+        "proc:spawn:node *",
+        "proc:spawn:jj --no-pager *"
+      ],
+      "model": "sol",
+      "modelInvocable": true,
+      "inputSchema": {
+        "dialect": "draft-2020-12",
+        "schema": {
+          "type": "object",
+          "properties": {
+            "args": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "args"
+          ],
+          "additionalProperties": true
+        },
+        "definitions": {}
+      },
+      "flows": [],
+      "budget": {
+        "tokens": 48000,
+        "milliseconds": 600000
+      }
+    },
+    {
       "id": "ci",
       "description": "Run ZEVM hygiene, Zig fast verification, C/N-API smokes, and release qualification gates.",
       "summary": null,
@@ -316,7 +400,7 @@
       "summary": null,
       "featured": false,
       "kind": "ts",
-      "path": ".smithers/flows/deps-rebuild/flow.ts",
+      "path": ".smithers/workflows/deps-rebuild.ts",
       "capabilities": [
         "sandbox:job"
       ],
@@ -406,7 +490,7 @@
       "summary": null,
       "featured": false,
       "kind": "ts",
-      "path": ".smithers/flows/gardening/flow.ts",
+      "path": ".smithers/workflows/gardening.ts",
       "capabilities": [
         "sandbox:job"
       ],
@@ -800,6 +884,24 @@
         "on": "github.pull_request",
         "flow": "uphill",
         "title": "Lighthouse backpressure audit on pull request"
+      },
+      {
+        "on": "github.pull_request",
+        "flow": "changeset-review",
+        "title": "Interactive Changeset Review artifact on pull request"
+      },
+      {
+        "on": "github.push",
+        "flow": "changeset-review",
+        "title": "Interactive Changeset Review artifact on main",
+        "branches": [
+          "main"
+        ]
+      },
+      {
+        "on": "manual",
+        "flow": "changeset-review",
+        "title": "Run interactive Changeset Review artifact"
       },
       {
         "on": "github.push",

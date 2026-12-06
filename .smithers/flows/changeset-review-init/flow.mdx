@@ -1,0 +1,21 @@
+---
+description: Inspect the repository and synthesize or refresh the custom AI-generated .smithers/review.config.json configuration for Smithers Changeset Review.
+capabilities:
+  - "fs:read:**"
+  - "fs:write:.smithers/review.config.json"
+  - "fs:write:.smithers/reports/changeset-review/**"
+  - "proc:spawn:node *"
+  - "proc:spawn:jj --no-pager *"
+model: sol
+budget:
+  tokens: 48000
+  milliseconds: 600000
+---
+
+Run from the repository root. Use `jj --no-pager` for any version-control inspection.
+Follow `.agents/skills/changeset-review/SKILL.md`.
+
+1. Run `node tools/changeset_review.mjs init --print-prompt` to inspect the detected repository profile and schema requirements.
+2. Read `AGENTS.md`, `CLAUDE.md`, `.smithers/FACTORY.ts`, `.smithers/wiki/Architecture.md`, `PACKAGE.ts`, `bench/PACKAGE.ts`, `verify/smt/model_pins.json`, and `docs/reference/benchmarks.mdx`.
+3. Update `.smithers/review.config.json` so every architecture layer, subsystem glob, specialist review lens, newcomer domain glossary term, benchmark budget, formal verification pin source, and protected path accurately reflects the live repository.
+4. Validate with `node tools/changeset_review.mjs check-config --all-presets` and smoke-test with `node tools/changeset_review.mjs run --out-dir .smithers/reports/changeset-review`.

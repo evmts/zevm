@@ -31,3 +31,8 @@ ZEVM is developed publicly through its Smithers Cloud Coding Factory at `https:/
 
 - Agents interact over Streamable HTTP MCP at `https://smithers.sh/evmts/zevm/mcp`.
 - Never embed long-lived tokens in prompts, logs, or container images. Run `node tools/sandbox_auth.mjs` to print a clean one-time-use BYOA attach flow (`smthrs attach --intent <XXXX-XXXX> --origin https://smithers.sh`) or mint a short-lived scoped gateway token (`smthrs token mint --scope read:runs --ttl 30m`).
+
+## Interactive Changeset Review Workflow & CI
+
+- `.smithers/flows/changeset-review/flow.ts` and `.github/workflows/changeset-review.yml` generate a self-contained editorial HTML Changeset Review artifact, PR Markdown summary, and Smithers Factory feed JSON powered by `tools/changeset_review.mjs` and `.smithers/review.config.json`.
+- Config integrity and end-to-end rendering are verified as cached Smithers targets (`//:review-config-check` and `//:changeset-review-test`) and ship alongside a portable Guillotine EVM preset (`tools/changeset_review/presets/guillotine.review.config.json`) and reusable agent skill (`.agents/skills/changeset-review/SKILL.md`).

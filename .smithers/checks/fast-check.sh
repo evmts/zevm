@@ -6,9 +6,10 @@ node tools/docs_mirror.mjs
 node tools/generate_llms_txt.mjs --check
 node tools/home_projection.mjs --check
 node tools/wiki_sync.mjs --check
+node tools/changeset_review.mjs check-config --all-presets
 node npm/zevm/scripts/verify-release.cjs
-node --test tools/audit_report.test.mjs tools/home_projection.test.mjs tools/wiki_sync.test.mjs tools/sandbox_auth.test.mjs tools/generate_llms_txt.test.mjs .smithers/playground/run.test.mjs
-for f in npm/zevm/src/*.js npm/zevm/scripts/*.cjs tools/*.mjs tools/*.js; do
+node --test tools/audit_report.test.mjs tools/home_projection.test.mjs tools/wiki_sync.test.mjs tools/sandbox_auth.test.mjs tools/generate_llms_txt.test.mjs tools/changeset_review/test/changeset_review.test.mjs .smithers/playground/run.test.mjs
+for f in npm/zevm/src/*.js npm/zevm/scripts/*.cjs tools/*.mjs tools/*.js tools/changeset_review/*.mjs tools/changeset_review/lib/*.mjs tools/changeset_review/test/*.mjs; do
   [ -e "$f" ] || continue
   node --check "$f"
 done

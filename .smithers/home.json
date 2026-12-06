@@ -45,6 +45,10 @@
               "url": "https://zevm.sh/docs/audit/"
             },
             {
+              "label": "Changeset Review Showcase",
+              "url": "https://zevm.sh/docs/review/"
+            },
+            {
               "label": "Docs Index (llms.txt)",
               "url": "https://zevm.sh/docs/llms.txt"
             },
@@ -145,6 +149,10 @@
             {
               "label": "Benchmarks",
               "url": "https://zevm.sh/docs/reference/benchmarks/"
+            },
+            {
+              "label": "Changeset Review",
+              "url": "https://zevm.sh/docs/review/"
             },
             {
               "label": "Backpressure Audit",

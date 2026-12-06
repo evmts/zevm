@@ -50,6 +50,7 @@ export const home = {
             { label: "Factory Dashboard", url: "https://smithers.sh/evmts/zevm/-/factory" },
             { label: "Engineering Wiki", url: "https://smithers.sh/evmts/zevm/-/wiki" },
             { label: "Lighthouse Audit Report", url: "https://zevm.sh/docs/audit/" },
+            { label: "Changeset Review Showcase", url: "https://zevm.sh/docs/review/" },
             { label: "Docs Index (llms.txt)", url: "https://zevm.sh/docs/llms.txt" },
             { label: "Cloud MCP Endpoint", url: "https://smithers.sh/evmts/zevm/mcp" },
             { label: "GitHub Actions", url: "https://github.com/evmts/zevm/actions" },
@@ -119,6 +120,7 @@ export const home = {
           actions: [
             { label: "Read Docs", url: "https://zevm.sh/docs" },
             { label: "Benchmarks", url: "https://zevm.sh/docs/reference/benchmarks/" },
+            { label: "Changeset Review", url: "https://zevm.sh/docs/review/" },
             { label: "Backpressure Audit", url: "https://zevm.sh/docs/audit/" },
             { label: "GitHub Mirror", url: "https://github.com/evmts/zevm" },
           ],

@@ -62,6 +62,7 @@
 
 - [Benchmarks](https://zevm.sh/docs/raw/reference/benchmarks.md): Consensus-verified cross-client Engine API, 20k-prestate cold-restart, concurrent JSON-RPC, and native Zig subsystem benchmarks vs Nethermind, Reth, and Geth.
 - [Canonical Specs](https://zevm.sh/docs/raw/reference/canonical-specs.md): Contract-source index for the authoritative ZEVM public spec files.
+- [Changeset Review Artifact](https://zevm.sh/docs/raw/reference/changeset-review.md): Generalized, AI-configured Smithers workflow and CI gate generating benchmarks.smithers.sh-grade interactive changeset review artifacts for ZEVM and Guillotine.
 - [CI And Release Gates](https://zevm.sh/docs/raw/reference/ci-and-release-gates.md): Maintainer map from local verification commands to GitHub Actions release gates.
 - [Latest-Fork State Tests](https://zevm.sh/docs/raw/reference/latest-fork-state-tests.md): `zig build verify-latest-state` runs every Cancun and Prague `GeneralStateTests` post case against ZEVM and reports pass, fail, and unsupported counts per fork and per category.
 - [Release Metadata Runbook](https://zevm.sh/docs/raw/reference/release-metadata-runbook.md): Reproducible operator workflow for release metadata selection, validation, provenance, and baked-default audits.

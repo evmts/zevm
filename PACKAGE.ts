@@ -137,13 +137,14 @@ const jsCheck = S.Shell.Test({
   args: [
     "-eu",
     "-c",
-    "for f in npm/zevm/src/*.js npm/zevm/scripts/*.cjs npm/zevm/scripts/*.mjs tools/*.mjs tools/*.js; do [ -e \"$f\" ] || continue; node --check \"$f\"; done",
+    "for f in npm/zevm/src/*.js npm/zevm/scripts/*.cjs npm/zevm/scripts/*.mjs tools/*.mjs tools/*.js tools/changeset_review/*.mjs tools/changeset_review/lib/*.mjs tools/changeset_review/test/*.mjs; do [ -e \"$f\" ] || continue; node --check \"$f\"; done",
   ],
   data: [
     S.glob("npm/zevm/src/**"),
     S.glob("npm/zevm/scripts/**"),
     S.glob("tools/*.mjs"),
     S.glob("tools/*.js"),
+    S.glob("tools/changeset_review/**/*.mjs"),
   ],
   sandbox: "none",
   timeout: "2m",
@@ -203,6 +204,33 @@ const factoryToolsTest = S.Shell.Test({
   timeout: "2m",
 })
 
+const changesetReviewTest = S.Shell.Test({
+  summary: "Run Node unit and end-to-end tests for the Changeset Review engine, configs, and HTML renderer",
+  bin: node,
+  args: ["--test", "tools/changeset_review/test/changeset_review.test.mjs"],
+  data: [
+    S.file("tools/changeset_review.mjs"),
+    S.glob("tools/changeset_review/**"),
+    smithersPkg["review-config-sources"],
+  ],
+  sandbox: "none",
+  timeout: "2m",
+})
+
+const changesetReviewRun = S.Shell.Run({
+  summary: "Generate interactive Changeset Review HTML, PR Markdown, and Factory feed for current changeset",
+  bin: node,
+  args: ["tools/changeset_review.mjs", "run", "--out-dir", ".smithers/reports/changeset-review"],
+  data: [
+    S.file("tools/changeset_review.mjs"),
+    S.glob("tools/changeset_review/**"),
+    smithersPkg["review-config-sources"],
+  ],
+  sandbox: "none",
+  manual: true,
+  timeout: "5m",
+})
+
 export const Package = S.Package({
   targets: {
     "zig-sources": zigSources,
@@ -222,7 +250,10 @@ export const Package = S.Package({
     "home-check": S.Alias(smithersPkg["home-check"]),
     "wiki-check": S.Alias(smithersPkg["wiki-check"]),
     "playground-csp-check": S.Alias(smithersPkg["playground-csp-check"]),
+    "review-config-check": S.Alias(smithersPkg["review-config-check"]),
     "factory-tools-test": factoryToolsTest,
+    "changeset-review-test": changesetReviewTest,
+    "changeset-review": changesetReviewRun,
     bench: S.Alias(benchPkg.report),
     "bench-update-baseline": S.Alias(benchPkg["update-baseline"]),
   },

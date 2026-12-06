@@ -1,0 +1,66 @@
+name: Changeset Review Artifact
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: changeset-review-${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  changeset-review:
+    name: Interactive Changeset Review Artifact
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 120
+          persist-credentials: false
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+
+      - name: Validate Review Config & Run Tooling Tests
+        run: |
+          node tools/changeset_review.mjs check-config --all-presets
+          node --test tools/changeset_review/test/*.test.mjs
+
+      - name: Generate Interactive Changeset Review Artifact
+        env:
+          SMITHERS_TRUST: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && 'controlled-sandbox' || 'untrusted' }}
+          BASE_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.before }}
+          HEAD_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
+        run: |
+          RANGE_ARGS=""
+          if [ -n "${BASE_SHA}" ] && [ "${BASE_SHA}" != "0000000000000000000000000000000000000000" ]; then
+            RANGE_ARGS="--base ${BASE_SHA} --head ${HEAD_SHA}"
+          else
+            RANGE_ARGS="--rev ${HEAD_SHA}"
+          fi
+          # shellcheck disable=SC2086
+          node tools/changeset_review.mjs run \
+            ${RANGE_ARGS} \
+            --out-dir .smithers/reports/changeset-review \
+            --trust "${SMITHERS_TRUST}" \
+            --llm off \
+            --artifact-url "https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+          cat .smithers/reports/changeset-review/review-comment.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload Changeset Review Artifact Bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: zevm-changeset-review
+          path: |
+            .smithers/reports/changeset-review/index.html
+            .smithers/reports/changeset-review/review-comment.md
+            .smithers/reports/changeset-review/review-feed.json
+            .smithers/reports/changeset-review/review-bundle.json
+          retention-days: 14

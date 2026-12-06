@@ -1,0 +1,743 @@
+{
+  "schemaVersion": "smithers-changeset-review-config.v1",
+  "generatedBy": "changeset-review init + AI architecture synthesis for evmts/zevm (Guillotine-powered)",
+  "repo": {
+    "slug": "evmts/zevm",
+    "name": "ZEVM",
+    "tagline": "Native Zig Ethereum full client and proof-backed light client powered by Guillotine EVM, FlatDB+PathTrie+LSM storage, Voltaire crypto, and 4-layer formal verification.",
+    "primaryLanguage": "zig",
+    "vcs": "jj",
+    "homepageUrl": "https://zevm.sh",
+    "docsUrl": "https://zevm.sh/docs",
+    "factoryUrl": "https://smithers.sh/evmts/zevm",
+    "benchmarksUrl": "https://benchmarks.smithers.sh",
+    "githubUrl": "https://github.com/evmts/zevm",
+    "defaultBase": "main",
+    "maintainers": ["roninjin10"]
+  },
+  "onboarding": {
+    "elevatorPitch": "ZEVM is an embeddable Ethereum execution client and proof-backed beacon light client written in Zig 0.15.2. It executes EVM bytecode through Guillotine (native 64-bit) and Guillotine Mini (32-bit/WASM), uses Voltaire for cryptography/primitives, persists state in a pure-Zig Nethermind-inspired FlatDB + PathTrie + LSM stack, and ships as a single CLI binary, C ABI library, 11-platform Node-API addon, and 1.08 MB browser WASM bundle.",
+    "howItWorksSummary": "Follow data from top to bottom: external callers enter via CLI, C ABI, Node-API, WASM, JSON-RPC (8545), Engine API (8551), or P2P devp2p/eth69 -> NodeRuntime coordinates trusted/fullnode or light mode -> BlockBuilder & TxProcessor validate fees/blobs/hardforks and invoke Guillotine via the pluggable evm_backend seam -> state commits atomically to FlatDB + HalfPath PathTrie + pure-Zig NativeFlatKv LSM (or in-memory journaled DB in dev mode) -> everything is continuously guarded by 4-layer formal proofs, 116 fuzz targets, 20 incremental benchmark suites, and 7-category Uphill backpressure.",
+    "quickStartCommands": [
+      { "label": "Fast repo hygiene & tooling checks", "command": "sh .smithers/checks/fast-check.sh" },
+      { "label": "Incremental Smithers CI", "command": "scripts/smthrs ci '//...'" },
+      { "label": "Run Zig fast verification", "command": "zig build verify-fast -j2" },
+      { "label": "Run affected subsystem benchmarks", "command": "scripts/smthrs ci '//bench/...'" },
+      { "label": "Generate Changeset Review Artifact", "command": "node tools/changeset_review.mjs run" }
+    ],
+    "readingTips": [
+      "Toggle First-Time vs Maintainer mode in the sticky header depending on whether you want architectural primers or dense triage.",
+      "Always check SMT Model Pins and Protected Paths first: 46 Zig kernels are cryptographically SHA-256 pinned to Bitwuzla+Z3 proofs.",
+      "Check the Incremental Benchmark Suite Matrix to see which of the 20 ReleaseFast suites are invalidated vs cached.",
+      "Use the Guided Tour (j / k shortcuts) to review contracts and core invariants before tests and docs."
+    ],
+    "architectureLayers": [
+      {
+        "id": "interfaces",
+        "rank": 0,
+        "title": "Public Interfaces (CLI · C ABI · Node-API · Browser WASM)",
+        "color": "#38bdf8",
+        "summary": "Entrypoints exposing one shared Zig core to terminal users, C/Rust hosts, Node.js, and browsers.",
+        "firstTimeExplainer": "ZEVM compiles the exact same Zig core into four targets: the `zevm` CLI (`src/main.zig`), a C static/shared ABI (`include/zevm.h` + `src/c_bindings.zig`), native Node-API addons (`npm/zevm/native/zevm_napi.c`) across 11 platforms, and a 1.08 MiB browser WASM light client (`src/browser*.zig`). ABI changes here are protected because external callers depend on binary compatibility.",
+        "patterns": ["src/main.zig", "src/cli*.zig", "src/config*.zig", "src/c_bindings.zig", "src/browser*.zig", "src/embedded_node*.zig", "src/release_metadata.zig", "include/**", "npm/**"],
+        "keyFiles": ["src/main.zig", "include/zevm.h", "src/c_bindings.zig", "src/browser_light.zig", "npm/zevm/native/zevm_napi.c"],
+        "connectsTo": ["rpc-p2p", "runtime-builder"]
+      },
+      {
+        "id": "rpc-p2p",
+        "rank": 1,
+        "title": "JSON-RPC, Engine API & P2P Network (eth/69 · SnapSync)",
+        "color": "#60a5fa",
+        "summary": "HTTP/WS JSON-RPC (8545), JWT-authenticated Engine API (8551), and devp2p block/state sync.",
+        "firstTimeExplainer": "Wallets and dApps talk JSON-RPC (`eth_*`, `debug_*`, `txpool_*`, `anvil_*`/`tevm_*`); consensus clients (Lighthouse, Prysm, Lodestar) drive block production via the JWT-secured Engine API (`engine_newPayload`, `engine_forkchoiceUpdated`); and P2P (`src/p2p/`, `src/snapsync/`) fetches headers, bodies, and flat state snapshots from Ethereum peers.",
+        "patterns": ["src/rpc/**", "src/p2p/**", "src/snapsync/**", "src/execution_fixture_rpc.zig", "src/console_log.zig"],
+        "keyFiles": ["src/rpc/server.zig", "src/rpc/dispatch_wiring.zig", "src/p2p/eth69.zig", "src/p2p/forkid.zig", "src/snapsync/flat_snap_sink.zig"],
+        "connectsTo": ["runtime-builder", "light-client"]
+      },
+      {
+        "id": "runtime-builder",
+        "rank": 2,
+        "title": "NodeRuntime, BlockBuilder, TxPool & ExEx",
+        "color": "#f97316",
+        "summary": "Orchestrates node lifecycle, Engine payload caching, block sealing, mempool, mining, and rebase forks.",
+        "firstTimeExplainer": "NodeRuntime (`src/node/runtime.zig`) owns live chain state, pending Engine payloads (`src/node/engine_pending.zig`), and fast-path FCU promotion. BlockBuilder (`src/block_builder.zig`) seals blocks with withdrawals (EIP-4895), beacon roots (EIP-4788), execution requests (EIP-7002/7251), receipt tries, and blooms. ExEx (`src/exex.zig`) streams block events and rebase forks (`src/rebase_fork.zig`) follow upstream heads.",
+        "patterns": ["src/node/**", "src/block_builder*.zig", "src/mining*.zig", "src/txpool*.zig", "src/chain_import*.zig", "src/exex*.zig", "src/rebase_fork.zig", "src/state_diff.zig", "src/receipt_index*.zig", "src/log_index*.zig", "src/genesis*.zig", "src/network_presets*"],
+        "keyFiles": ["src/node/runtime.zig", "src/block_builder.zig", "src/txpool.zig", "src/exex.zig", "src/mining_coordinator.zig"],
+        "connectsTo": ["evm-consensus", "storage-flat-lsm"]
+      },
+      {
+        "id": "evm-consensus",
+        "rank": 3,
+        "title": "TxProcessor, Hardforks & Guillotine EVM Seam",
+        "color": "#f43f5e",
+        "summary": "Transaction validation, Osaka/Fusaka fee & blob rules, and pluggable Guillotine / Guillotine-Mini EVM execution.",
+        "firstTimeExplainer": "Every transaction passes through `src/tx_processor.zig` (sender recovery via libsecp256k1, nonce/balance checks, EIP-1559/4844/7702/7825/7918 fee & gas caps) before crossing the pluggable `src/evm_backend.zig` seam into **Guillotine** (full 64-bit native EVM) or **Guillotine Mini** (WASM/32-bit and opcode tracer). `src/host_adapter.zig` bridges EVM storage/account callbacks and `src/native_precompiles.zig` executes Voltaire/secp256k1 precompiles.",
+        "patterns": ["src/tx_processor*.zig", "src/transaction_encoding*.zig", "src/evm_backend*.zig", "src/guillotine_*.zig", "src/host_adapter*.zig", "src/hardfork_schedule*.zig", "src/blob_fee.zig", "src/blob_kzg.zig", "src/difficulty.zig", "src/eof.zig", "src/native_precompiles.zig", "src/precompile_compat.zig", "src/secp256k1_c.zig", "src/system_contracts*.zig", "src/post_quantum.zig", "src/lean_sphincs.zig"],
+        "keyFiles": ["src/tx_processor.zig", "src/evm_backend.zig", "src/guillotine_backend.zig", "src/hardfork_schedule.zig", "src/blob_fee.zig"],
+        "connectsTo": ["storage-flat-lsm", "formal-bench"]
+      },
+      {
+        "id": "storage-flat-lsm",
+        "rank": 4,
+        "title": "Full-Node Storage (FlatDB · PathTrie · Pure-Zig LSM · Era1)",
+        "color": "#14b8a6",
+        "summary": "Nethermind-inspired OS-free Zig storage stack achieving 163 ms O(1) cold restarts and zero-RAM state reopen.",
+        "firstTimeExplainer": "ZEVM's full-node storage stack avoids heavy external C++ databases. `src/flat/` stores hashed state with an in-memory `LayerTree` for O(1) reorgs; `src/pathtrie/` computes incremental HalfPath Merkle roots in parallel; `src/lsm/native_flat_kv.zig` is a 12-column pure-Zig LSM with Bloom filters, SSTable v2 blocks, 16-shard LRU cache, and atomic cross-column WAL; `src/fullnode/`, `src/chainstore/`, `src/prewarm/`, and `src/era/` wire zero-RAM reopen and pre-Merge Era1 imports.",
+        "patterns": ["src/flat/**", "src/pathtrie/**", "src/lsm/**", "src/fullnode/**", "src/chainstore/**", "src/prewarm/**", "src/era/**", "src/database/**", "src/platform/**", "src/account_trie_cache.zig", "src/incremental_trie.zig", "src/mpt_proof.zig"],
+        "keyFiles": ["src/lsm/native_flat_kv.zig", "src/flat/layer_tree.zig", "src/pathtrie/path_trie.zig", "src/fullnode/block_commit.zig", "src/platform/kv.zig"],
+        "connectsTo": ["formal-bench"]
+      },
+      {
+        "id": "light-client",
+        "rank": 4,
+        "title": "Beacon Light Client & Cryptographic Proofs",
+        "color": "#a855f7",
+        "summary": "Sync-committee BLS verification, SSZ Merkle branch checks, baked checkpoints, and EIP-1186 MPT state proofs.",
+        "firstTimeExplainer": "Light mode never trusts an RPC provider blindly. `src/consensus_verifier.zig` verifies Beacon chain sync-committee BLS signatures against baked checkpoints (`src/light_default_checkpoints.zig`), then `src/light_proof.zig` verifies Merkle Patricia Trie proofs for every `eth_getBalance`, `eth_getStorageAt`, or `eth_call` response.",
+        "patterns": ["src/consensus_*.zig", "src/beacon_api*.zig", "src/checkpoint*.zig", "src/light_*.zig", "src/light_exec/**"],
+        "keyFiles": ["src/consensus_verifier.zig", "src/consensus_sync.zig", "src/light_proof.zig", "src/light_default_checkpoints.zig"],
+        "connectsTo": ["formal-bench"]
+      },
+      {
+        "id": "formal-bench",
+        "rank": 5,
+        "title": "4-Layer Formal Proofs, 116 Fuzz Targets, Benchmarks & Smithers CI",
+        "color": "#10b981",
+        "summary": "Lean 4 0-sorry spec, Bitwuzla/Z3 SMT pins, LLVM 20 IR proofs, Zean Zig-AIR, 20 incremental bench suites, and Smithers Cloud.",
+        "firstTimeExplainer": "Every invariant in ZEVM is backed by four formal verification layers (`spec/lean/`, `verify/smt/`, `verify/llvm/`, `verify/zean/`), 116 native coverage-guided fuzz targets (`src/fuzz/`), 20 Smithers-cached ReleaseFast benchmark suites (`bench/`), Uphill 7-category Lighthouse scoring (`.agents/uphill/`), and Smithers Cloud CI/factory definitions (`.smithers/`, `PACKAGE.ts`).",
+        "patterns": ["spec/**", "verify/**", "src/fuzz/**", "bench/**", ".smithers/**", ".agents/**", ".github/**", "tools/**", "docs/**", "PACKAGE.ts", "build.zig*", "native-dependencies.json", "scripts/**", "src/log.zig", "src/telemetry.zig", "src/root.zig"],
+        "keyFiles": ["spec/lean/ZevmSpec.lean", "verify/smt/model_pins.json", "bench/PACKAGE.ts", ".smithers/FACTORY.ts", "PACKAGE.ts"],
+        "connectsTo": []
+      }
+    ],
+    "glossary": [
+      {
+        "term": "Guillotine EVM",
+        "aliases": ["guillotine", "guillotine_backend", "evm_backend"],
+        "category": "Execution",
+        "short": "ZEVM's high-performance register-passing Zig EVM backend used by default on 64-bit native targets.",
+        "detail": "Pinned in `native-dependencies.json` (`evmts/guillotine`). Plugged in through `src/evm_backend.zig` so ZEVM gets native JIT/threaded execution while keeping opcode-level parity with Ethereum GeneralStateTests.",
+        "docsUrl": "https://benchmarks.smithers.sh"
+      },
+      {
+        "term": "Guillotine Mini",
+        "aliases": ["guillotine-mini", "guillotine_mini"],
+        "category": "Execution",
+        "short": "Compact, portable Zig EVM interpreter used on 32-bit/WASM targets and for opcode-level inspector tracing.",
+        "detail": "Pinned in `native-dependencies.json` (`evmts/guillotine-mini`). Bugs in either Guillotine or Voltaire are always fixed upstream in sibling repos rather than worked around locally."
+      },
+      {
+        "term": "Voltaire",
+        "aliases": ["voltaire", "primitives"],
+        "category": "Cryptography",
+        "short": "Pinned upstream Zig Ethereum primitives, RLP, ABI, Keccak, KZG, BLS, and precompile library.",
+        "detail": "Provides core Ethereum types (`Address`, `Hash`, `AccountState`, `StateManager`) and cryptographic primitives across ZEVM. Pinned by 40-hex SHA in `native-dependencies.json`."
+      },
+      {
+        "term": "FlatDB & LayerTree",
+        "aliases": ["flat_lsm", "flatdb", "flat/", "layer_tree", "read_cache"],
+        "category": "Storage",
+        "short": "Hashed flat key-value state representation with an in-memory block-diff tree for O(1) chain reorgs.",
+        "detail": "Inspired by Nethermind's Paprika/FlatDB: keys are hashed (`keccak256(address)`, `keccak256(address)||keccak256(slot)`), recent unpersisted block diffs live in `LayerTree`, and cold restarts open in ~163 ms with zero RAM state hydration."
+      },
+      {
+        "term": "PathTrie (HalfPath)",
+        "aliases": ["pathtrie", "halfpath", "path_key", "eip1186"],
+        "category": "Storage",
+        "short": "On-disk incremental Merkle Patricia Trie keyed by nibble path rather than node hash.",
+        "detail": "Lives in `src/pathtrie/`. Computes incremental state roots after block mutations and runs per-contract storage trie updates in parallel via `platform.Executor`."
+      },
+      {
+        "term": "NativeFlatKv LSM",
+        "aliases": ["lsm/", "native_flat_kv", "sstable", "compaction", "wal", "bloom"],
+        "category": "Storage",
+        "short": "12-column pure-Zig Log-Structured Merge-tree database with Bloom filters, SSTable v2 blocks, LRU cache, and atomic WAL.",
+        "detail": "Zero C++/RocksDB dependency. Enforced pure OS-free core via `zig build arch-purity-check` and comptime-excluded from `zevm-light.wasm`."
+      },
+      {
+        "term": "SMT Model Pin",
+        "aliases": ["model_pins", "bitwuzla", "z3", "smt"],
+        "category": "Formal Proofs",
+        "short": "SHA-256 hash pinning 46 critical Zig function bodies to dual-solver Bitwuzla + Z3 mathematical proofs.",
+        "detail": "Defined in `verify/smt/model_pins.json`. If a changeset modifies any pinned function (e.g. `calcBlobBaseFee`, `intrinsicGasFromZeroBytes`, `compaction.pick`), the pin check flags drift until proofs are re-verified."
+      },
+      {
+        "term": "4-Layer Formal Verification",
+        "aliases": ["lean", "zean", "llvm_ir_verify", "verify-formal", "0-sorry"],
+        "category": "Formal Proofs",
+        "short": "Lean 4 spec (0 sorry) + Bitwuzla/Z3 SMT + ReleaseFast LLVM 20 IR equivalence + Zean Zig-AIR operational proofs.",
+        "detail": "Proves consensus math, gas/blob formulas, FlatDB, PathTrie, LSM, and P2P invariants from high-level math all the way down to compiled ReleaseFast LLVM 20 IR."
+      },
+      {
+        "term": "TigerStyle",
+        "aliases": ["tigerstyle", "function-length", "assertion-density"],
+        "category": "Code Health",
+        "short": "Safety-first systems discipline: zero panics in prod, explicit errors, <=70-line functions, <=120-char lines, high assertion density.",
+        "detail": "Measured continuously by `.agents/uphill/uphill.yaml`. Production `src/**/*.zig` forbids `@panic`, `unreachable`, empty `catch {}`, and `std.debug.print`."
+      },
+      {
+        "term": "Uphill Backpressure",
+        "aliases": ["uphill", "audit_report", "lighthouse"],
+        "category": "Code Health",
+        "short": "Continuous 7-category 0-100 quality scorecard (Safety, Style, Footprint, Verification, Docs, Conformance, Factory).",
+        "detail": "Runs in CI and publishes a Lighthouse-style report at `https://zevm.sh/docs/audit/`. Any regression against `.agents/uphill/uphill.baseline.yaml` is flagged immediately."
+      },
+      {
+        "term": "Engine API (NP + FCU)",
+        "aliases": ["engine_newPayload", "engine_forkchoiceUpdated", "engine_pending", "jwt"],
+        "category": "Consensus",
+        "short": "Authenticated JSON-RPC interface on port 8551 connecting Ethereum consensus clients to execution clients.",
+        "detail": "ZEVM executes each payload once in `engine_newPayload`, caches its write-set in `engine_pending`, and promotes canonical heads in `engine_forkchoiceUpdated` without re-running transactions."
+      },
+      {
+        "term": "EIP-161 Empty Account Clearing",
+        "aliases": ["eip-161", "eip161", "empty account"],
+        "category": "Consensus",
+        "short": "Spurious Dragon consensus rule deleting touched accounts with zero nonce, zero balance, and empty code.",
+        "detail": "Critical for exact state-root parity across GeneralStateTests and mainnet full-node sync; stale empty accounts cause state-root mismatches."
+      },
+      {
+        "term": "Osaka & Fusaka EIPs",
+        "aliases": ["osaka", "fusaka", "eip-7892", "eip-7918", "eip-7825", "eip-7934", "eip-7623", "eip-7702"],
+        "category": "Consensus",
+        "short": "Next-generation Ethereum hardfork rules including BPO blob schedules, blob reserve fees, per-tx gas caps, and calldata floors.",
+        "detail": "Configured per network in `src/hardfork_schedule.zig` and validated in `src/tx_processor.zig` and `src/blob_fee.zig`."
+      },
+      {
+        "term": "Beacon Light Client",
+        "aliases": ["sync committee", "consensus_verifier", "light_proof", "checkpoint"],
+        "category": "Light Mode",
+        "short": "Proof-backed read-only Ethereum mode verifying BLS sync-committee signatures and MPT state proofs.",
+        "detail": "Anchored to baked checkpoints (`src/light_default_checkpoints.zig`) for Mainnet, Sepolia, Holesky, and Hoodi; runs natively and inside the 1.08 MiB browser WASM build."
+      },
+      {
+        "term": "ExEx & Rebase Fork",
+        "aliases": ["exex", "rebase_fork"],
+        "category": "Runtime",
+        "short": "Execution Extensions event streams and upstream-following local fork replay.",
+        "detail": "`src/exex.zig` streams committed/reorged block notifications; `src/rebase_fork.zig` keeps local dev transactions replayed on top of a moving upstream chain head."
+      },
+      {
+        "term": "Smithers Cloud & Trust Tiers",
+        "aliases": ["smithers", "protectedPaths", "controlled-sandbox", "untrusted", "factory.ts"],
+        "category": "Governance",
+        "short": "Incremental cached CI (`PACKAGE.ts`), durable flows (`.smithers/flows/`), split read/write cache tokens, and person-only merge gates.",
+        "detail": "Untrusted PR runs read warm caches from `build.smithers.sh` with zero write credentials. Only attested trunk runs write cache, and humans exclusively approve/merge protected paths."
+      },
+      {
+        "term": "Release Qualification Map",
+        "aliases": ["qualification", "assertion-map"],
+        "category": "Verification",
+        "short": "Traceability matrix linking every PRD release requirement to an executable test or check.",
+        "detail": "Lives at `docs/specs/qualification/assertion-map.json` and is verified by `zig build qualification-check`."
+      },
+      {
+        "term": "Era1 e2store & SnapSync",
+        "aliases": ["era1", "e2store", "snapsync", "flat_snap_sink", "eth69"],
+        "category": "Sync",
+        "short": "Pre-Merge historical block archive import (`era1`) and zero-preimage-gap flat state pivot adoption (`FlatSnapSink`).",
+        "detail": "Lets a full node import pre-Merge history with EIP-779 DAO validation or snap-sync directly into FlatDB + PathTrie without intermediate hash-trie gaps."
+      }
+    ]
+  },
+  "subsystems": [
+    {
+      "id": "guillotine-evm",
+      "title": "Guillotine EVM & Execution Seam",
+      "layer": "evm-consensus",
+      "color": "#f97316",
+      "riskWeight": 1.4,
+      "summary": "Pluggable EVM backend adapter bridging ZEVM to Guillotine (64-bit native) and Guillotine Mini (WASM/tracing), plus precompiles and host callbacks.",
+      "firstTimeWhy": "This is where Ethereum smart contract bytecode actually executes. ZEVM keeps a clean seam (`src/evm_backend.zig`) so Guillotine's fast engine runs without leaking interpreter internals into the rest of the node.",
+      "patterns": ["src/evm_backend*.zig", "src/guillotine_*.zig", "src/host_adapter*.zig", "src/native_precompiles.zig", "src/precompile_compat.zig", "src/secp256k1_c.zig", "src/eof.zig", "src/post_quantum.zig", "src/lean_sphincs.zig"],
+      "publicSurfaces": ["EVM Execution", "Precompiles", "Opcode Tracing"],
+      "benchmarks": ["evm-exec", "host-adapter", "tx-processor"],
+      "formalLayers": ["Lean 4 Evm.lean", "LLVM 20 IR"],
+      "invariants": [
+        "100% Cancun (19,732) and Prague (17,992) GeneralStateTests parity.",
+        "Zero gas or return-data divergence between Guillotine and Guillotine Mini backends.",
+        "Upstream Guillotine or Voltaire defects must be fixed upstream, not worked around locally."
+      ]
+    },
+    {
+      "id": "consensus-tx",
+      "title": "TxProcessor, Fees & Hardforks",
+      "layer": "evm-consensus",
+      "color": "#f43f5e",
+      "riskWeight": 1.45,
+      "summary": "Transaction decoding/validation, EIP-1559/4844/7702/7825/7918 fee accounting, blob schedules, difficulty, and system contracts.",
+      "firstTimeWhy": "Decides whether a transaction is valid before the EVM runs and computes exact gas, blob fees, and hardfork activations — a 1-wei bug here splits consensus.",
+      "patterns": ["src/tx_processor*.zig", "src/transaction_encoding*.zig", "src/hardfork_schedule*.zig", "src/blob_fee.zig", "src/blob_kzg.zig", "src/difficulty.zig", "src/system_contracts*.zig"],
+      "publicSurfaces": ["Consensus Rules", "Transaction Validation", "Blob Fee Market"],
+      "benchmarks": ["tx-processor", "tx-encoding", "blob-kzg"],
+      "formalLayers": ["Lean 4 ConsensusMath.lean", "Bitwuzla+Z3 SMT Pins", "LLVM 20 IR", "Zean Zig-AIR"],
+      "invariants": [
+        "Preserve SHA-256 SMT model pins in verify/smt/model_pins.json (blob_fee, tx_processor, difficulty).",
+        "Enforce Osaka per-tx gas cap (EIP-7825), calldata floor (EIP-7623), and blob reserve price (EIP-7918)."
+      ]
+    },
+    {
+      "id": "block-runtime",
+      "title": "NodeRuntime, BlockBuilder & TxPool",
+      "layer": "runtime-builder",
+      "color": "#fb923c",
+      "riskWeight": 1.3,
+      "summary": "Canonical node lifecycle, block sealing, Engine API pending-payload fast path, mempool ordering, mining, ExEx, and rebase forks.",
+      "firstTimeWhy": "Coordinates how transactions enter the mempool, get packed into blocks, emit receipts/logs, and advance the canonical chain head.",
+      "patterns": ["src/node/**", "src/block_builder*.zig", "src/mining*.zig", "src/txpool*.zig", "src/chain_import*.zig", "src/exex*.zig", "src/rebase_fork.zig", "src/state_diff.zig", "src/receipt_index*.zig", "src/log_index*.zig", "src/genesis*.zig", "src/network_presets*"],
+      "publicSurfaces": ["Block Production", "Engine API Fast-Path", "Mempool & ExEx"],
+      "benchmarks": ["block-builder", "txpool", "mining-node", "indexes", "chain-genesis"],
+      "formalLayers": ["SMT Pin: expectedBaseFeePerGas", "Lean 4"],
+      "invariants": [
+        "Block sealing must match exact state root, receipts root, requests_hash, and LogsBloom.",
+        "Engine FCU fast-path promotion must produce identical post-state to full block replay."
+      ]
+    },
+    {
+      "id": "fullnode-flatdb",
+      "title": "Full-Node FlatDB, PathTrie & LSM",
+      "layer": "storage-flat-lsm",
+      "color": "#14b8a6",
+      "riskWeight": 1.35,
+      "summary": "Pure-Zig multi-column LSM (`NativeFlatKv`), hashed FlatDB + LayerTree, HalfPath PathTrie, DiskChainStore, Prewarmer, and Era1.",
+      "firstTimeWhy": "ZEVM's Nethermind-inspired persistent storage engine — responsible for 163 ms O(1) cold restarts, atomic crash recovery, and parallel Merkle root computation without RocksDB.",
+      "patterns": ["src/flat/**", "src/pathtrie/**", "src/lsm/**", "src/fullnode/**", "src/chainstore/**", "src/prewarm/**", "src/era/**", "src/platform/**"],
+      "publicSurfaces": ["Persistent Full-Node Storage", "State Root Merkleization", "Cold Reopen"],
+      "benchmarks": ["flat-db", "pathtrie", "lsm", "fullnode"],
+      "formalLayers": ["Lean 4 FlatDb/PathTrie/Lsm", "Bitwuzla+Z3 SMT Pins", "LLVM 20 IR", "Havoc Fuzz"],
+      "invariants": [
+        "Core storage modules must remain pure OS-free Zig (zig build arch-purity-check) and stay out of zevm-light.wasm.",
+        "WAL writes and LayerTree flushes must stay crash-atomic with zero lost blocks on restart."
+      ]
+    },
+    {
+      "id": "state-database",
+      "title": "In-Memory State DB & MPT Proofs",
+      "layer": "storage-flat-lsm",
+      "color": "#2dd4bf",
+      "riskWeight": 1.2,
+      "summary": "Journaled in-memory state store for dev/fork mode, incremental account/storage trie caches, and legacy disk store.",
+      "firstTimeWhy": "Backs fast local devnet/fork snapshots, revert checkpoints, and trie root caching.",
+      "patterns": ["src/database/**", "src/account_trie_cache.zig", "src/incremental_trie.zig", "src/mpt_proof.zig"],
+      "publicSurfaces": ["Snapshots & Fork Overlays", "MPT Proofs"],
+      "benchmarks": ["database", "mpt-proof"],
+      "formalLayers": ["Fuzz Targets"],
+      "invariants": ["Checkpoints and reverts must leave zero stale entries in AccountTrieCache or StorageTrieCache."]
+    },
+    {
+      "id": "rpc-engine",
+      "title": "JSON-RPC & Engine API",
+      "layer": "rpc-p2p",
+      "color": "#38bdf8",
+      "riskWeight": 1.25,
+      "summary": "HTTP/WS server, method dispatch wiring, eth_*/debug_*/txpool_*/anvil_* handlers, Hardhat console.log capture, and Engine JWT auth.",
+      "firstTimeWhy": "The external protocol contract wallets, Foundry/Hardhat/Viem apps, and consensus clients talk to — validated against official `ethereum/execution-apis` and Hive `rpc-compat`.",
+      "patterns": ["src/rpc/**", "src/execution_fixture_rpc.zig", "src/console_log*.zig"],
+      "publicSurfaces": ["JSON-RPC (8545)", "Engine API (8551)", "WebSocket Subscriptions"],
+      "benchmarks": ["rpc"],
+      "formalLayers": ["SMT Pin: bloomContainsBytes", "Hive rpc-compat (18,444/18,444)"],
+      "invariants": [
+        "Maintain strict parity with lib/execution-apis and docs/specs/json-rpc-contract.md.",
+        "Engine API must keep HS256 JWT validation and continue accepting the Hive test secret in fixture mode."
+      ]
+    },
+    {
+      "id": "p2p-snapsync",
+      "title": "P2P eth/69 & SnapSync",
+      "layer": "rpc-p2p",
+      "color": "#60a5fa",
+      "riskWeight": 1.2,
+      "summary": "devp2p RLPx transport, eth/69 wire protocol, EIP-2124 ForkId validation, multi-peer block downloader, and FlatSnapSink pivot sync.",
+      "firstTimeWhy": "Connects ZEVM to live Ethereum peer-to-peer networks to discover peers, verify ForkIds, download blocks, and sync state.",
+      "patterns": ["src/p2p/**", "src/snapsync/**"],
+      "publicSurfaces": ["devp2p / eth/69", "snap/1 Sync"],
+      "benchmarks": ["fullnode"],
+      "formalLayers": ["Lean 4 P2pSnap.lean", "Bitwuzla+Z3 SMT Pins (eth69, forkid)"],
+      "invariants": ["Never panic or OOM on malformed peer frames; preserve eth69 & forkid SMT pins."]
+    },
+    {
+      "id": "light-client",
+      "title": "Beacon Light Client",
+      "layer": "light-client",
+      "color": "#a855f7",
+      "riskWeight": 1.35,
+      "summary": "Beacon REST API client, sync-committee BLS verification, finality transitions, checkpoint pins, and verified light RPC queries.",
+      "firstTimeWhy": "Allows trust-minimized Ethereum reads without syncing full state — every remote response is cryptographically verified before returning.",
+      "patterns": ["src/consensus_*.zig", "src/beacon_api*.zig", "src/checkpoint*.zig", "src/light_*.zig", "src/light_exec/**"],
+      "publicSurfaces": ["Beacon Light Mode", "Verified State Proofs"],
+      "benchmarks": ["consensus-light"],
+      "formalLayers": ["Fuzz Targets", "Qualification Map"],
+      "invariants": ["Untrusted beacon or RPC responses must never be trusted before BLS + SSZ + MPT verification."]
+    },
+    {
+      "id": "abi-cli-wasm",
+      "title": "CLI, Config, C ABI, N-API & WASM",
+      "layer": "interfaces",
+      "color": "#0ea5e9",
+      "riskWeight": 1.25,
+      "summary": "CLI flags, config validation, C header/bindings, Node-API native addon across 11 platforms, browser WASM light client, and release metadata.",
+      "firstTimeWhy": "Every public packaging boundary (`@evmts/zevm`, `include/zevm.h`, `zevm` CLI, browser WASM) passes through here.",
+      "patterns": ["src/main*.zig", "src/cli*.zig", "src/config*.zig", "src/c_bindings.zig", "src/browser*.zig", "src/embedded_node*.zig", "src/release_metadata.zig", "include/**", "npm/**"],
+      "publicSurfaces": ["CLI", "C ABI (include/zevm.h)", "Node-API (@evmts/zevm)", "Browser WASM"],
+      "benchmarks": ["c-ffi", "config-cli-log"],
+      "formalLayers": ["C ABI Fuzz", "WASM 1.08 MB Guard", "Release Parity"],
+      "invariants": [
+        "C/N-API memory ownership must stay leak-free and binary compatible with include/zevm.h.",
+        "Browser light WASM must stay within tools/wasm_light_baseline.json budget."
+      ]
+    },
+    {
+      "id": "formal-verification",
+      "title": "4-Layer Formal Proofs & Fuzzing",
+      "layer": "formal-bench",
+      "color": "#10b981",
+      "riskWeight": 1.15,
+      "summary": "Lean 4 reference spec, Bitwuzla+Z3 SMT-LIB2 suite, LLVM 20 IR verifier, Zean Zig-AIR proofs, and 116 native Zig fuzz targets.",
+      "firstTimeWhy": "Mathematical and coverage-guided proof harness verifying ZEVM's production algorithms.",
+      "patterns": ["spec/**", "verify/**", "src/fuzz/**", "src/fuzz_*.zig", "src/safety_rpc_fuzz_test.zig", "tools/lean_diff_fuzz.zig", "tools/c_abi_fuzz_test.zig"],
+      "publicSurfaces": ["Formal Verification", "Fuzz Campaigns"],
+      "benchmarks": [],
+      "formalLayers": ["Lean 4 (0 sorry)", "Bitwuzla+Z3 SMT", "LLVM 20 IR", "Zean Zig-AIR"],
+      "invariants": ["Zero `sorry` and zero unproved `axiom` declarations in spec/lean/."]
+    },
+    {
+      "id": "benchmarks",
+      "title": "Benchmarks & Cross-Client Harnesses",
+      "layer": "formal-bench",
+      "color": "#facc15",
+      "riskWeight": 0.9,
+      "summary": "20 Smithers-cached ReleaseFast Zig microbenchmark suites plus Nethermind/Reth/Geth cross-client Engine API harnesses.",
+      "firstTimeWhy": "Measures real execution, storage, trie, LSM, and RPC latency so performance budgets stay enforceable on every PR.",
+      "patterns": ["bench/**", "tools/bench_*.mjs", "tools/measure_artifacts.mjs", "tools/wasm_light_*"],
+      "publicSurfaces": ["Performance Benchmarks"],
+      "benchmarks": ["evm-exec", "flat-db", "pathtrie", "lsm", "fullnode", "rpc"],
+      "formalLayers": ["//bench:deps-check soundness"],
+      "invariants": ["Every bench/<suite>/PACKAGE.ts must declare exact transitive Zig sources (no blanket src/** glob)."]
+    },
+    {
+      "id": "smithers-ci-factory",
+      "title": "Smithers Factory, Build Graph & Tooling",
+      "layer": "formal-bench",
+      "color": "#c084fc",
+      "riskWeight": 1.1,
+      "summary": "Smithers workflows, PACKAGE.ts incremental targets, Uphill metrics, GitHub Actions, build.zig, native pins, and verification scripts.",
+      "firstTimeWhy": "Controls build determinism, remote cache trust isolation, Uphill backpressure, and automated review workflows.",
+      "patterns": [".smithers/**", ".agents/**", ".github/**", "PACKAGE.ts", "build.zig*", "native-dependencies.json", "scripts/**", "tools/**", "src/root.zig", "src/log.zig", "src/telemetry.zig"],
+      "publicSurfaces": ["Smithers Cloud Factory", "CI Trust Boundaries"],
+      "benchmarks": [],
+      "formalLayers": ["Uphill Factory & Trust"],
+      "invariants": [
+        "Enforce person-only approve/merge and split read/write cache tokens.",
+        "Regenerate .smithers/factory.json after FACTORY.ts or flow changes."
+      ]
+    },
+    {
+      "id": "docs-wiki",
+      "title": "Documentation, llms.txt & Obsidian Wiki",
+      "layer": "formal-bench",
+      "color": "#94a3b8",
+      "riskWeight": 0.65,
+      "summary": "Astro/Starlight documentation (zevm.sh/docs), raw markdown mirrors, llms.txt index, and .smithers/wiki.",
+      "firstTimeWhy": "Public docs and AI-readable `llms.txt` mirrors kept mechanically synchronized by CI.",
+      "patterns": ["docs/**", "README.md", "CHANGELOG.md", "CONTRIBUTING.md", "AGENTS.md", "CLAUDE.md"],
+      "publicSurfaces": ["zevm.sh/docs", "llms.txt"],
+      "benchmarks": [],
+      "formalLayers": ["docs-mirror", "llms-check", "wiki-check"],
+      "invariants": ["Run tools/docs_mirror.mjs --write and tools/generate_llms_txt.mjs --write after editing docs."]
+    }
+  ],
+  "lenses": [
+    {
+      "id": "consensus",
+      "title": "Consensus & Hardfork Safety",
+      "color": "#f43f5e",
+      "priority": 1,
+      "focus": "Hardfork activation in hardfork_schedule.zig, intrinsic gas and EIP-7825 Osaka gas cap, EIP-1559/4844/7702/7918 fees, EIP-161 empty account clearing, state journal checkpoint/revert, receipt/log roots, and block builder sealing.",
+      "triggerPatterns": ["src/tx_processor*.zig", "src/block_builder*.zig", "src/hardfork_schedule*.zig", "src/blob_*.zig", "src/difficulty.zig", "src/system_contracts*.zig", "src/fullnode/block_commit.zig", "src/fullnode/premerge.zig", "src/fullnode/dao_fork.zig"],
+      "mustCheck": [
+        "Verify exact post-state, receipt root, and gas used against Cancun/Prague GeneralStateTests.",
+        "Check whether any of the 46 SHA-256 SMT pins in verify/smt/model_pins.json were modified."
+      ],
+      "verificationCommand": "zig build verify-fast -j2"
+    },
+    {
+      "id": "guillotine-evm",
+      "title": "Guillotine EVM & Precompile Parity",
+      "color": "#f97316",
+      "priority": 2,
+      "focus": "Pluggable evm_backend.zig seam, Guillotine vs Guillotine Mini parity, HostAdapter callbacks (SLOAD/SSTORE/TLOAD/TSTORE/console.log), Voltaire/secp256k1 precompiles, and upstream dependency pin discipline.",
+      "triggerPatterns": ["src/evm_backend*.zig", "src/guillotine_*.zig", "src/host_adapter*.zig", "src/native_precompiles.zig", "src/precompile_compat.zig", "src/secp256k1_c.zig", "native-dependencies.json"],
+      "mustCheck": [
+        "Confirm zero divergence between full Guillotine (64-bit) and Guillotine Mini (WASM/tracing).",
+        "Confirm upstream Guillotine/Voltaire pin SHAs are pushed to main."
+      ],
+      "verificationCommand": "scripts/smthrs ci //bench/evm-exec:test //:dependency-preflight"
+    },
+    {
+      "id": "storage-flat-lsm",
+      "title": "FlatDB, PathTrie & LSM Integrity",
+      "color": "#14b8a6",
+      "priority": 3,
+      "focus": "Crash-safe WAL recovery, SSTable v2/Bloom correctness, LayerTree O(1) reorg semantics, HalfPath PathTrie dirty merkleization, parallel storage trie races, OS-free arch purity, and cold-reopen latency.",
+      "triggerPatterns": ["src/flat/**", "src/pathtrie/**", "src/lsm/**", "src/fullnode/**", "src/chainstore/**", "src/prewarm/**", "src/era/**", "src/platform/**", "src/database/**"],
+      "mustCheck": [
+        "Run zig run tools/arch_purity_check.zig to verify OS-free core storage purity.",
+        "Verify zero block loss on crash/cold-reopen and no WASM bundle bleed."
+      ],
+      "verificationCommand": "zig run tools/arch_purity_check.zig && scripts/smthrs ci //bench/flat-db:test //bench/lsm:test //bench/pathtrie:test"
+    },
+    {
+      "id": "rpc-contract",
+      "title": "JSON-RPC & Engine API Parity",
+      "color": "#38bdf8",
+      "priority": 4,
+      "focus": "Parity with lib/execution-apis and docs/specs/json-rpc-contract.md, method wiring in dispatch_wiring.zig, hex quantity/data encoding, eth_call/eth_simulateV1 semantics, Engine API HS256 JWT handling (Hive secret preserved), and console.log deduplication.",
+      "triggerPatterns": ["src/rpc/**", "src/node/engine_pending.zig", "src/node/runtime.zig", "src/console_log*.zig", "tools/geth_diff_rpc.mjs", "tools/hive*"],
+      "mustCheck": [
+        "Confirm JSON-RPC error codes and block response fields match execution-apis schema.",
+        "Confirm Engine API fast-path FCU promotion matches full replay post-state."
+      ],
+      "verificationCommand": "zig build verify-fast -j2"
+    },
+    {
+      "id": "light-client",
+      "title": "Beacon Light Client & P2P Safety",
+      "color": "#a855f7",
+      "priority": 5,
+      "focus": "Sync-committee BLS verification, SSZ Merkle branch depths per fork, checkpoint pins, MPT proof verification, and untrusted devp2p/eth69/snap1 frame bounds.",
+      "triggerPatterns": ["src/consensus_*.zig", "src/beacon_api*.zig", "src/light_*.zig", "src/light_exec/**", "src/p2p/**", "src/snapsync/**", "src/mpt_proof.zig"],
+      "mustCheck": [
+        "Ensure untrusted beacon, RPC, or P2P data is verified before trusting or allocating unbounded buffers."
+      ],
+      "verificationCommand": "zig build verify-fast -j2"
+    },
+    {
+      "id": "memory-abi",
+      "title": "Zig Memory, TigerStyle & Native ABI",
+      "color": "#eab308",
+      "priority": 6,
+      "focus": "Explicit std.mem.Allocator ownership, errdefer on partial failure, zero leaks under std.testing.allocator, zero @panic/unreachable/catch {} in prod, <=70-line functions, C/N-API ABI stability across include/zevm.h and npm/zevm.",
+      "triggerPatterns": ["src/**/*.zig", "include/zevm.h", "npm/zevm/native/**"],
+      "mustCheck": [
+        "Verify zero leaks under std.testing.allocator and ABI compatibility across c-smoke & npm-smoke."
+      ],
+      "verificationCommand": "scripts/smthrs ci //:c-smoke //:npm-smoke //:fmt"
+    },
+    {
+      "id": "performance",
+      "title": "Performance, Benchmarks & Footprint",
+      "color": "#fb923c",
+      "priority": 7,
+      "focus": "Affected bench/*/PACKAGE.ts suites, p50/p95 regression vs bench/baseline.json, Nethermind/Reth/Geth fullnode budgets (163 ms cold restart, 588 MGas/s erc20_500tx), WASM 1.08 MiB cap, and loop allocations.",
+      "triggerPatterns": ["src/**/*.zig", "bench/**", "tools/wasm_light_*"],
+      "mustCheck": [
+        "Run invalidated //bench/<suite>:test targets and confirm //bench:deps-check passes."
+      ],
+      "verificationCommand": "scripts/smthrs ci //bench:deps-check //bench:report"
+    },
+    {
+      "id": "formal-fuzz",
+      "title": "4-Layer Formal Proofs & Fuzz Coverage",
+      "color": "#10b981",
+      "priority": 8,
+      "focus": "Zero sorry/axiom in spec/lean/, SHA-256 SMT model pins in verify/smt/model_pins.json, 28 LLVM 20 IR kernels, Zean Zig-AIR proofs, 116 fuzz targets, and release qualification assertion coverage.",
+      "triggerPatterns": ["spec/**", "verify/**", "src/fuzz/**", "docs/specs/qualification/**", "src/blob_fee.zig", "src/tx_processor.zig", "src/lsm/**", "src/flat/**", "src/pathtrie/**", "src/p2p/**"],
+      "mustCheck": [
+        "Verify zero sorry in spec/lean/ and re-run Bitwuzla+Z3 SMT suite if any pinned function changed."
+      ],
+      "verificationCommand": "python3 verify/smt/run_smt_suite.py && zig build qualification-check"
+    },
+    {
+      "id": "build-trust",
+      "title": "Smithers Factory, Build Graph & Trust",
+      "color": "#c084fc",
+      "priority": 9,
+      "focus": "PACKAGE.ts zigSources soundness, .smithers/FACTORY.ts projection, person-only approve/merge, split read/write cache credentials, docs mirror, llms.txt, and Obsidian wiki links.",
+      "triggerPatterns": [".smithers/**", ".agents/**", ".github/**", "PACKAGE.ts", "build.zig*", "docs/**", "tools/**", "scripts/**"],
+      "mustCheck": [
+        "Run sh .smithers/checks/fast-check.sh and scripts/smthrs ci //.smithers:factory-check."
+      ],
+      "verificationCommand": "sh .smithers/checks/fast-check.sh && scripts/smthrs ci //.smithers:factory-check"
+    }
+  ],
+  "metrics": {
+    "codeHealth": {
+      "maxFunctionLines": 70,
+      "maxFileLines": 500,
+      "maxLineLength": 120,
+      "targetAssertionDensityPerKloc": 20,
+      "forbiddenPatterns": [
+        {
+          "id": "zig-no-panic",
+          "label": "Production @panic or unreachable",
+          "regex": "(?:@panic\\s*\\(|\\bunreachable\\b)",
+          "fileGlobs": ["src/**/*.zig"],
+          "excludeGlobs": ["**/*_test.zig", "src/fuzz/**"],
+          "severity": "high"
+        },
+        {
+          "id": "zig-empty-catch",
+          "label": "Swallowed error (empty catch {})",
+          "regex": "\\bcatch\\s*\\{\\s*\\}",
+          "fileGlobs": ["src/**/*.zig"],
+          "excludeGlobs": ["**/*_test.zig", "src/fuzz/**"],
+          "severity": "high"
+        },
+        {
+          "id": "zig-not-implemented",
+          "label": "Stub error.NotImplemented in production",
+          "regex": "error\\.NotImplemented",
+          "fileGlobs": ["src/**/*.zig"],
+          "excludeGlobs": ["**/*_test.zig", "src/fuzz/**"],
+          "severity": "high"
+        },
+        {
+          "id": "zig-debug-print",
+          "label": "Raw std.debug.print instead of src/log.zig",
+          "regex": "std\\.debug\\.print\\s*\\(",
+          "fileGlobs": ["src/**/*.zig"],
+          "excludeGlobs": ["**/*_test.zig", "src/fuzz/**", "src/cli*.zig", "src/main.zig"],
+          "severity": "medium"
+        },
+        {
+          "id": "zig-todo-marker",
+          "label": "Unresolved TODO / FIXME / HACK marker",
+          "regex": "\\b(TODO|FIXME|XXX|HACK)\\b",
+          "fileGlobs": ["src/**/*.zig"],
+          "excludeGlobs": ["**/*_test.zig", "src/fuzz/**"],
+          "severity": "low"
+        }
+      ],
+      "perfHazardPatterns": [
+        {
+          "id": "hotpath-alloc-print",
+          "label": "Dynamic string formatting (std.fmt.allocPrint) on prod path",
+          "regex": "std\\.fmt\\.allocPrint\\s*\\(",
+          "fileGlobs": ["src/tx_processor.zig", "src/block_builder.zig", "src/guillotine_*.zig", "src/host_adapter.zig", "src/flat/**", "src/pathtrie/**", "src/lsm/**"],
+          "severity": "medium",
+          "explanation": "Dynamic formatted heap allocations on execution or storage hot paths add allocator latency; prefer stack buffers (`std.fmt.bufPrint`) or structured telemetry."
+        },
+        {
+          "id": "hotpath-fs-sync",
+          "label": "Synchronous fsync/open inside execution or trie module",
+          "regex": "\\.(?:sync|openFileAbsolute|createFileAbsolute)\\s*\\(",
+          "fileGlobs": ["src/tx_processor.zig", "src/guillotine_*.zig", "src/pathtrie/**", "src/flat/**"],
+          "severity": "medium",
+          "explanation": "Direct filesystem calls in execution/FlatDB/PathTrie modules can break OS-free arch purity or introduce unexpected I/O stalls."
+        }
+      ]
+    },
+    "uphill": {
+      "enabled": true,
+      "configPath": ".agents/uphill/uphill.yaml",
+      "baselinePath": ".agents/uphill/uphill.baseline.yaml",
+      "reportPath": ".uphill/report.json"
+    },
+    "benchmarks": {
+      "enabled": true,
+      "baselinePath": "bench/baseline.json",
+      "reportPath": "bench/.results/report.json",
+      "suitesGlob": "bench/*/PACKAGE.ts",
+      "noiseThresholdPct": 5,
+      "regressionWarnPct": 8,
+      "regressionFailPct": 15,
+      "crossClientReportDir": "bench/cross-client/results",
+      "crossClientReference": {
+        "title": "Full-Node flat_lsm Performance Budgets vs. Nethermind v2.3.0, Reth & Geth",
+        "subtitle": "Consensus-verified 20k-prestate bare-metal x86-64 medians (bench/cross-client/results/2026-12-06-fullnode)",
+        "metrics": [
+          { "workload": "Cold restart ready (zero-RAM reopen)", "ours": "163 ms", "peer": "10,967 ms (Nethermind)", "advantage": "67.3× faster", "note": "O(1) FlatDB + NativeFlatKv reopen without RAM state hydration" },
+          { "workload": "Graceful stop (0 blocks lost)", "ours": "57.8 ms", "peer": "855 ms (Nethermind)", "advantage": "14.8× faster", "note": "Atomic WAL + LayerTree flush durability budget" },
+          { "workload": "erc20_500tx (Engine newPayload)", "ours": "588 MGas/s", "peer": "227 MGas/s (Nethermind)", "advantage": "2.59× faster", "note": "Guillotine native execution + PathTrie incremental state root" },
+          { "workload": "storage_cold_1200slots (newPayload)", "ours": "1,891 MGas/s", "peer": "547 MGas/s (Nethermind)", "advantage": "3.45× faster", "note": "Bloom-accelerated SSTable lookups + hashed FlatDB" },
+          { "workload": "cold_accounts_1000tx post-restart", "ours": "215 MGas/s", "peer": "98 MGas/s (Nethermind)", "advantage": "2.19× faster (#1)", "note": "Beats Nethermind (98), Reth (167), and Geth (94) on cold disk state" },
+          { "workload": "eth_getBalance (8-worker RPC)", "ours": "24,662 RPS", "peer": "3,520 RPS (Nethermind)", "advantage": "7.01× faster", "note": "159 µs median read latency through FlatDB ReadCache" }
+        ]
+      }
+    },
+    "artifacts": {
+      "enabled": true,
+      "wasmBaselinePath": "tools/wasm_light_baseline.json",
+      "artifactsReportPath": "bench/.results/artifacts-final.json",
+      "maxGrowthPct": 5
+    },
+    "formalVerification": {
+      "enabled": true,
+      "smtPinsPath": "verify/smt/model_pins.json",
+      "leanDir": "spec/lean",
+      "llvmExportsPath": "verify/zig/verify_exports.zig",
+      "zeanDir": "verify/zean",
+      "fuzzGlobs": ["src/fuzz/**/*.zig", "**/*_fuzz_test.zig"],
+      "qualificationMapPath": "docs/specs/qualification/assertion-map.json"
+    },
+    "governance": {
+      "factoryPath": ".smithers/FACTORY.ts",
+      "factoryJsonPath": ".smithers/factory.json",
+      "nativePinsPath": "native-dependencies.json",
+      "wikiDir": ".smithers/wiki",
+      "protectedPaths": [
+        ".smithers",
+        ".agents/uphill",
+        ".github/workflows",
+        "PACKAGE.ts",
+        "build.zig",
+        "build.zig.zon",
+        "native-dependencies.json",
+        "include/zevm.h",
+        "src/c_bindings.zig",
+        "src/tx_processor.zig",
+        "src/consensus_verifier.zig",
+        "src/hardfork_schedule.zig",
+        "src/light_default_checkpoints.zig",
+        "docs/specs/qualification",
+        "spec/lean"
+      ]
+    },
+    "history": {
+      "lookbackCommits": 120,
+      "coChangeMinCommits": 3,
+      "coChangeMinConfidence": 0.45,
+      "hotspotHighChurnCommits": 6
+    }
+  },
+  "riskModel": {
+    "weights": {
+      "scope": 0.11,
+      "blastRadius": 0.17,
+      "safetyConsensus": 0.24,
+      "performance": 0.14,
+      "codeHealth": 0.11,
+      "verification": 0.13,
+      "governance": 0.10
+    },
+    "thresholds": { "low": 24, "moderate": 48, "elevated": 74 }
+  },
+  "walkthrough": {
+    "stageOrder": [
+      {
+        "id": "contracts",
+        "title": "Contracts, Native Pins, Config & Build Graph",
+        "description": "Public ABI headers, CLI/network configuration, upstream pins (Voltaire/Guillotine), and build definitions.",
+        "patterns": ["include/**", "native-dependencies.json", "build.zig*", "PACKAGE.ts", "src/config*.zig", "src/cli*.zig", "src/hardfork_schedule.zig", "src/platform/**", ".smithers/review.config.json"]
+      },
+      {
+        "id": "core",
+        "title": "Core Execution, Consensus, Storage & Networking",
+        "description": "Primary production modules implementing EVM execution, block building, FlatDB/PathTrie/LSM, RPC, P2P, and Light Client logic.",
+        "patterns": ["src/**"]
+      },
+      {
+        "id": "verification",
+        "title": "Tests, Fuzzers, Formal Proofs & ReleaseFast Benchmarks",
+        "description": "Unit/integration regressions, native fuzz targets, Lean/SMT/LLVM/Zean proofs, and incremental benchmark suites.",
+        "patterns": ["**/*_test.zig", "**/*.test.*", "src/fuzz/**", "bench/**", "spec/**", "verify/**", "tools/*_tests.zig", "tools/*_fuzz*.zig", "tools/geth_diff_rpc.mjs"]
+      },
+      {
+        "id": "docs-ci",
+        "title": "Documentation, Obsidian Wiki, Smithers Flows & CI",
+        "description": "Starlight docs, llms.txt mirrors, wiki pages, Smithers flows, and GitHub Actions workflows.",
+        "patterns": ["docs/**", ".smithers/**", ".agents/**", ".github/**", "tools/**", "scripts/**", "*.md"]
+      }
+    ]
+  }
+}

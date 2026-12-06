@@ -5,12 +5,13 @@ import { Schema } from "effect"
 
 const hygiene = CiJob.make("hygiene", {
   steps: [
-    { name: "js-syntax", run: "for f in npm/zevm/src/*.js npm/zevm/scripts/*.cjs tools/*.mjs tools/*.js; do [ -e \"$f\" ] || continue; node --check \"$f\"; done" },
+    { name: "js-syntax", run: "for f in npm/zevm/src/*.js npm/zevm/scripts/*.cjs tools/*.mjs tools/*.js tools/changeset_review/*.mjs tools/changeset_review/lib/*.mjs tools/changeset_review/test/*.mjs; do [ -e \"$f\" ] || continue; node --check \"$f\"; done" },
     { name: "docs-mirror", run: "node tools/docs_mirror.mjs" },
     { name: "llms-txt", run: "node tools/generate_llms_txt.mjs --check" },
     { name: "wiki-check", run: "node tools/wiki_sync.mjs --check" },
     { name: "release-parity", run: "node npm/zevm/scripts/verify-release.cjs" },
-    { name: "audit-report-test", run: "node --test tools/audit_report.test.mjs" }
+    { name: "audit-report-test", run: "node --test tools/audit_report.test.mjs" },
+    { name: "review-config-and-tests", run: "node tools/changeset_review.mjs check-config --all-presets && node --test tools/changeset_review/test/*.test.mjs" }
   ]
 })
 

@@ -1,0 +1,283 @@
+{
+  "schemaVersion": "smithers-changeset-review-config.v1",
+  "generatedBy": "changeset-review init + AI architecture synthesis for evmts/guillotine",
+  "repo": {
+    "slug": "evmts/guillotine",
+    "name": "Guillotine EVM",
+    "tagline": "Register-passing Zig EVM with bytecode fusion super-ops, zero-LLVM single-pass x86-64/ARM64 JIT, formal proofs, EVMC/C/TypeScript/WASM SDKs, and 0-diff gas parity.",
+    "primaryLanguage": "zig",
+    "vcs": "jj",
+    "homepageUrl": "https://guillotine.sh",
+    "docsUrl": "https://guillotine.sh/docs",
+    "factoryUrl": "https://smithers.sh/evmts/guillotine",
+    "benchmarksUrl": "https://benchmarks.smithers.sh",
+    "githubUrl": "https://github.com/evmts/guillotine",
+    "defaultBase": "main",
+    "maintainers": ["roninjin10"]
+  },
+  "onboarding": {
+    "elevatorPitch": "Guillotine is an ultra-fast Ethereum Virtual Machine written in Zig with 0-diff gas and output parity against Ethereum Mainnet Osaka and revm/evm2/geth. It combines a register-passing threaded interpreter (Tier 1), fused bytecode super-ops, a zero-LLVM single-pass native JIT compiler (Tier 2) immune to 24 KB JUMPDEST compile bombs, and a 77 KB WebAssembly build.",
+    "howItWorksSummary": "Bytecode enters through EVMC, C ABI, TypeScript/Bun SDK, or WASM -> bytecode analysis validates JUMPDEST bitmaps and builds fused dispatch streams -> Tier 1 register-passing interpreter executes hot loops immediately with zero LLVM compile stalls -> hot contracts promote to Tier 2 zero-LLVM x86-64/ARM64 machine code -> Arena allocation and 131k Keccak caching keep RSS minimal across 1,000-block Mainnet Osaka replays.",
+    "quickStartCommands": [
+      { "label": "Run core Zig unit & EVM suites", "command": "zig build test-unit -j1 -Dstrip=true" },
+      { "label": "Run JIT, fusions & precompile suites", "command": "zig build test-jit test-fusions test-precompiles test-evmc -j1" },
+      { "label": "Run Uphill Lighthouse audit", "command": "uphill --compact" },
+      { "label": "Generate Changeset Review Artifact", "command": "node tools/changeset_review.mjs run" }
+    ],
+    "readingTips": [
+      "Verify 0-diff gas and output parity on every opcode, fusion, or JIT register-allocation edit.",
+      "Inspect both Cold (compile + run) and Realistic Warm (blocks 500-999) benchmark impact — never optimize warm at the expense of DoS compile bombs.",
+      "Watch Peak RSS (303 MiB 100-block budget) and ReleaseSafe vs ReleaseFast overhead."
+    ],
+    "architectureLayers": [
+      {
+        "id": "sdks-ffi",
+        "rank": 0,
+        "title": "EVMC, C ABI, TypeScript/Bun & WASM SDKs",
+        "color": "#38bdf8",
+        "summary": "Public host/embedder boundaries connecting Guillotine to Reth, Foundry, ZEVM, Bun, and Chrome V8 WASM.",
+        "firstTimeExplainer": "Exposes Guillotine through standard EVMC (`src/evmc_c_api.zig`), native C FFI (`src/evm_c_api.zig`), TypeScript/Bun N-API (`sdks/typescript/`), and the 77 KB `wasm32 +tail-call` build.",
+        "patterns": ["src/evm_c_api*.zig", "src/evmc_*.zig", "src/callback_host_db.zig", "sdks/**"],
+        "keyFiles": ["src/evmc_c_api.zig", "src/evm_c_api.zig", "src/evmc_host_db.zig"],
+        "connectsTo": ["evm-orchestration"]
+      },
+      {
+        "id": "evm-orchestration",
+        "rank": 1,
+        "title": "EVM Core, Block Execution & Hardfork Schedule",
+        "color": "#f97316",
+        "summary": "Top-level EVM call lifecycle, block/tx context, EIP/hardfork rules, L2/OP Stack support, and arena allocator.",
+        "firstTimeExplainer": "`src/evm.zig` manages call frames, journals, gas stipends, selfdestruct/EIP-6780, and hardfork gating (`src/eips_and_hardforks/`), backed by `src/evm_arena_allocator.zig` to eliminate per-call heap fragmentation.",
+        "patterns": ["src/evm.zig", "src/evm_config.zig", "src/evm_arena_allocator.zig", "src/block/**", "src/eips_and_hardforks/**", "src/core/**"],
+        "keyFiles": ["src/evm.zig", "src/evm_config.zig", "src/evm_arena_allocator.zig"],
+        "connectsTo": ["interpreter-jit", "bytecode-fusions"]
+      },
+      {
+        "id": "bytecode-fusions",
+        "rank": 2,
+        "title": "Bytecode Analysis, JumpTable & Super-Op Fusions",
+        "color": "#facc15",
+        "summary": "Single-pass bytecode scanner, JUMPDEST bitsets, and fused PUSH/ALU/JUMP super-instruction lowering.",
+        "firstTimeExplainer": "Turns raw EVM bytecode into a validated, pre-decoded dispatch stream. Fusing common opcode idioms (e.g. `PUSH+ADD`, `DUP+MSTORE`, `PUSH+JUMPI`) cuts dispatch overhead by +1.17× geomean while preserving exact gas and stack underflow traps.",
+        "patterns": ["src/bytecode/**", "src/frame/**"],
+        "keyFiles": ["src/bytecode/", "src/frame/"],
+        "connectsTo": ["interpreter-jit"]
+      },
+      {
+        "id": "interpreter-jit",
+        "rank": 3,
+        "title": "Tier-1 Threaded Interpreter, Zero-LLVM JIT & Precompiles",
+        "color": "#f43f5e",
+        "summary": "Register-passing tail-call interpreter, single-pass x86-64/ARM64 native codegen, precompiles, and Keccak cache.",
+        "firstTimeExplainer": "Tier 1 passes top-of-stack state in CPU registers via tail calls (3.18× faster than Tier 0). Tier 2 compiles hot contracts directly to x86-64/ARM64 machine code in a single linear pass — compiling a 24 KB JUMPDEST bomb in 1.44 ms vs 22.7 seconds in LLVM.",
+        "patterns": ["src/jit/**", "src/precompiles/**", "src/crypto/**", "src/tracer/**"],
+        "keyFiles": ["src/evm.zig"],
+        "connectsTo": ["bench-formal"]
+      },
+      {
+        "id": "bench-formal",
+        "rank": 4,
+        "title": "benchmarks.smithers.sh Harnesses, Formal Proofs & Smithers CI",
+        "color": "#10b981",
+        "summary": "1,000-block Osaka, Reth, Foundry, Criterion, 45-suite, DoS compile-bomb harnesses, formal verification, and Smithers workflows.",
+        "firstTimeExplainer": "Continuously verifies 0-diff gas parity and publishes transparent cross-engine benchmarks at `benchmarks.smithers.sh`.",
+        "patterns": ["bench/**", ".smithers/**", ".github/**", "scripts/**", "test/**", "spec/**"],
+        "keyFiles": ["bench/site/", ".smithers/FACTORY.ts", ".smithers/workflows/ci.ts"],
+        "connectsTo": []
+      }
+    ],
+    "glossary": [
+      {
+        "term": "Tier-1 Register-Passing Dispatch",
+        "aliases": ["t1", "threaded dispatch", "tail-call", "tco"],
+        "category": "Interpreter",
+        "short": "Tail-call threaded opcode interpreter keeping top stack values, gas, and PC in hardware registers.",
+        "detail": "Delivers +3.18× geomean speedup over switch-loop Tier-0 interpretation and works identically on x86-64, ARM64, and `wasm32 +tail-call`."
+      },
+      {
+        "term": "Zero-LLVM Single-Pass JIT",
+        "aliases": ["t2", "jit", "compile bomb", "jumpdest"],
+        "category": "Compiler",
+        "short": "Direct linear-time x86-64/ARM64 machine-code emitter with zero LLVM dependency.",
+        "detail": "Compiles a pathological 24 KB JUMPDEST DoS contract in 1.44 ms (15,787× faster than LLVM 23) with only +5.4% ReleaseSafe overhead."
+      },
+      {
+        "term": "Super-Op Fusions",
+        "aliases": ["fusion", "fusions", "super-op"],
+        "category": "Bytecode",
+        "short": "Peephole-fused multi-opcode instructions that collapse frequent EVM sequences into a single dispatch handler.",
+        "detail": "Must preserve exact per-opcode gas charging, stack depth bounds, and out-of-gas revert semantics so 0-diff parity is never broken."
+      },
+      {
+        "term": "0-Diff Gas & Output Parity",
+        "aliases": ["parity", "eest", "osaka"],
+        "category": "Correctness",
+        "short": "Bit-for-bit identical gas used, return data, logs, and state transitions across every benchmarked EVM engine.",
+        "detail": "Enforced across 1,000 Mainnet Osaka blocks, EEST v21.0.3, Foundry repos, and 45 microbenchmark workloads."
+      },
+      {
+        "term": "EVM Arena Allocator",
+        "aliases": ["evm_arena_allocator", "stackpool", "rss"],
+        "category": "Memory",
+        "short": "Slab/arena memory management eliminating per-opcode and StructLogger page-fault storms.",
+        "detail": "Keeps 100-block Mainnet Osaka Peak RSS at 303 MiB (vs 892 MiB for evm2 LLVM 23) and prevents minor page-fault cliffs during tracing."
+      }
+    ]
+  },
+  "subsystems": [
+    {
+      "id": "evm-core",
+      "title": "EVM Core & Arena Allocator",
+      "layer": "evm-orchestration",
+      "color": "#f97316",
+      "riskWeight": 1.45,
+      "summary": "Call-frame execution, gas/refund accounting, arena allocation, and block context.",
+      "firstTimeWhy": "The heart of Guillotine: orchestrates call frames, gas accounting, and memory lifetimes.",
+      "patterns": ["src/evm.zig", "src/evm_config.zig", "src/evm_arena_allocator.zig", "src/block/**", "src/core/**"],
+      "publicSurfaces": ["EVM Execution", "Gas Metering"],
+      "benchmarks": ["1000-block", "45-suite", "criterion"],
+      "formalLayers": ["Formal Proofs", "EEST v21.0.3"],
+      "invariants": ["0-diff gas & output parity across all 1,000 Mainnet Osaka blocks and EEST."]
+    },
+    {
+      "id": "bytecode-fusions",
+      "title": "Bytecode Analysis, Frame & Fusions",
+      "layer": "bytecode-fusions",
+      "color": "#facc15",
+      "riskWeight": 1.4,
+      "summary": "JUMPDEST analysis, dispatch stream building, stack/memory frame ops, and fused super-instructions.",
+      "firstTimeWhy": "Decodes EVM bytecode into fast fused dispatch streams while defending against 24 KB JUMPDEST compile bombs.",
+      "patterns": ["src/bytecode/**", "src/frame/**"],
+      "publicSurfaces": ["Bytecode Dispatch", "Super-Op Fusions"],
+      "benchmarks": ["45-suite", "dos-jumpdest-24kb"],
+      "formalLayers": ["Fusion Equivalence Tests"],
+      "invariants": ["Every fusion must match unfused opcode gas, stack underflow/overflow, and PC transitions exactly."]
+    },
+    {
+      "id": "eips-hardforks",
+      "title": "EIPs & Hardfork Rules",
+      "layer": "evm-orchestration",
+      "color": "#f43f5e",
+      "riskWeight": 1.4,
+      "summary": "Hardfork gating from Frontier through Prague, Osaka, and L2/OP Stack semantics.",
+      "firstTimeWhy": "Controls which opcodes, precompiles, and gas costs activate at each Ethereum hardfork.",
+      "patterns": ["src/eips_and_hardforks/**"],
+      "publicSurfaces": ["Hardfork Consensus", "L2 OP/Base"],
+      "benchmarks": ["l2-suite", "1000-block"],
+      "formalLayers": ["EEST", "Formal Proofs"],
+      "invariants": ["Strict fork-boundary activation with zero accidental leakage into earlier forks."]
+    },
+    {
+      "id": "sdks-evmc",
+      "title": "EVMC, C, TypeScript & WASM SDKs",
+      "layer": "sdks-ffi",
+      "color": "#38bdf8",
+      "riskWeight": 1.25,
+      "summary": "EVMC interface, C ABI, host DB callbacks, TypeScript/Bun N-API, and 77 KB WASM build.",
+      "firstTimeWhy": "How Reth, Foundry, ZEVM, Bun, and browsers embed Guillotine.",
+      "patterns": ["src/evm_c_api*.zig", "src/evmc_*.zig", "src/callback_host_db.zig", "sdks/**"],
+      "publicSurfaces": ["EVMC", "C ABI", "TypeScript/Bun SDK", "77 KB WASM"],
+      "benchmarks": ["wasm", "tevm-bun", "foundry"],
+      "formalLayers": ["SDK Parity Suites"],
+      "invariants": ["Keep lazy KZG init intact (~1.66 ms cold CLI) and zero memory leaks across FFI."]
+    },
+    {
+      "id": "bench-ci",
+      "title": "Benchmarks, Site & Smithers Factory",
+      "layer": "bench-formal",
+      "color": "#10b981",
+      "riskWeight": 0.9,
+      "summary": "Cross-engine benchmark harnesses, benchmarks.smithers.sh site, Uphill, and Smithers workflows.",
+      "firstTimeWhy": "Measures Guillotine honestly against evm2, Kingfisher, revm, evmone, ethrex, and geth.",
+      "patterns": ["bench/**", ".smithers/**", ".github/**", "scripts/**", "test/**"],
+      "publicSurfaces": ["benchmarks.smithers.sh", "Smithers CI"],
+      "benchmarks": ["1000-block", "45-suite"],
+      "formalLayers": ["Uphill Lighthouse"],
+      "invariants": ["Never report unverified numbers; publish peer wins honestly alongside Guillotine wins."]
+    }
+  ],
+  "lenses": [
+    {
+      "id": "parity-consensus",
+      "title": "0-Diff Gas & Consensus Parity",
+      "color": "#f43f5e",
+      "priority": 1,
+      "focus": "Exact gas metering, stack underflow/overflow, memory expansion, EIP-6780/7702/Osaka rules, and fusion equivalence.",
+      "triggerPatterns": ["src/evm.zig", "src/bytecode/**", "src/frame/**", "src/eips_and_hardforks/**"],
+      "mustCheck": ["Confirm 0 gas/output parity diffs across EEST and 1000-block Osaka replay."],
+      "verificationCommand": "zig build test-unit test-fusions test-precompiles test-jit -j1"
+    },
+    {
+      "id": "jit-perf-dos",
+      "title": "JIT Codegen, Cold Latency & DoS Resistance",
+      "color": "#f97316",
+      "priority": 2,
+      "focus": "Single-pass linear compile time (24 KB JUMPDEST bomb <=2 ms), register-passing hot loops, lazy KZG cold start, and Peak RSS <=303 MiB.",
+      "triggerPatterns": ["src/**"],
+      "mustCheck": ["Verify no quadratic compile blowup, no eager KZG init on cold CLI, and no RSS spike."],
+      "verificationCommand": "zig build test-bench test-jit -j1"
+    },
+    {
+      "id": "memory-ffi",
+      "title": "Arena Allocator & EVMC/C/TS FFI Safety",
+      "color": "#38bdf8",
+      "priority": 3,
+      "focus": "Arena resets between calls, StructLogger slab pooling, zero leaks under std.testing.allocator, and EVMC/C ABI binary compatibility.",
+      "triggerPatterns": ["src/evm_arena_allocator.zig", "src/evm_c_api*.zig", "src/evmc_*.zig", "sdks/**"],
+      "mustCheck": ["Verify C SDK, EVMC, and TypeScript/Bun N-API tests pass cleanly."],
+      "verificationCommand": "zig build shared napi evmc -j1 -Doptimize=ReleaseFast"
+    }
+  ],
+  "metrics": {
+    "codeHealth": {
+      "maxFunctionLines": 70,
+      "maxFileLines": 500,
+      "maxLineLength": 120,
+      "targetAssertionDensityPerKloc": 20,
+      "forbiddenPatterns": [
+        { "id": "zig-no-panic", "label": "Production @panic or unreachable", "regex": "(?:@panic\\s*\\(|\\bunreachable\\b)", "fileGlobs": ["src/**/*.zig"], "excludeGlobs": ["**/*_test.zig", "src/_test_utils/**"], "severity": "high" },
+        { "id": "zig-empty-catch", "label": "Swallowed error (empty catch {})", "regex": "\\bcatch\\s*\\{\\s*\\}", "fileGlobs": ["src/**/*.zig"], "excludeGlobs": ["**/*_test.zig"], "severity": "high" }
+      ],
+      "perfHazardPatterns": [
+        { "id": "eager-kzg", "label": "Potential eager KZG trusted setup load on cold startup", "regex": "loadTrustedSetup|trusted_setup\\.txt", "fileGlobs": ["src/evm.zig", "src/evm_c_api*.zig"], "severity": "high", "explanation": "Lazy KZG init cut cold CLI startup 1,105× (1,831 ms -> 1.66 ms); never regress to eager KZG init." }
+      ]
+    },
+    "uphill": { "enabled": true, "configPath": ".agents/uphill/uphill.yaml", "baselinePath": ".agents/uphill/uphill.baseline.yaml", "reportPath": ".uphill/report.json" },
+    "benchmarks": {
+      "enabled": true,
+      "baselinePath": "bench/baseline.json",
+      "reportPath": "bench/.results/report.json",
+      "suitesGlob": "bench/*/PACKAGE.ts",
+      "noiseThresholdPct": 4,
+      "regressionWarnPct": 7,
+      "regressionFailPct": 12,
+      "crossClientReference": {
+        "title": "Guillotine Reference Budgets (benchmarks.smithers.sh)",
+        "subtitle": "Measured on AMD EPYC x86-64 (1 pinned core) & Apple M3 Max with 0-diff gas parity",
+        "metrics": [
+          { "workload": "100-Block Reth Osaka (1-core JIT)", "ours": "1,461 ms · 303 MiB", "peer": "1,607 ms · 892 MiB (9-core evm2 LLVM)", "advantage": "1.10× wall · 2.94× RSS", "note": "Single-core Zero-LLVM JIT beats 9-core LLVM with ~3× lower RSS" },
+          { "workload": "evm2 Criterion 31-contract geomean", "ours": "1.60× vs evm2 TCO", "peer": "2.82× vs revm v43 (31/31)", "advantage": "31/31 wins vs revm", "note": "2.91× cold improvement from dispatch & fusion optimizations" },
+          { "workload": "24 KB JUMPDEST Compile Bomb (cold)", "ours": "1.44 ms (JIT)", "peer": "22.7 s (evm2 LLVM 23)", "advantage": "15,787× DoS immunity", "note": "Single-pass compiler avoids LLVM O(N²) CFG explosion" },
+          { "workload": "Cold CLI Counter (lazy KZG)", "ours": "1.66 ms native", "peer": "1.93 ms (evm2 TCO)", "advantage": "1,105× vs pre-fix", "note": "Lazy KZG init eliminates 1.8 s startup cliff" },
+          { "workload": "Chrome V8 WASM (wasm32 +tail-call)", "ours": "77 KB · 1.42–4.94×", "peer": "vs evm2 TCO WASM", "advantage": "33–124× vs JS", "note": "Tiny browser footprint with 0 parity diffs" }
+        ]
+      }
+    },
+    "artifacts": { "enabled": true, "wasmBaselinePath": "tools/wasm_light_baseline.json", "artifactsReportPath": "bench/.results/artifacts-final.json", "maxGrowthPct": 5 },
+    "formalVerification": { "enabled": true, "smtPinsPath": "verify/smt/model_pins.json", "leanDir": "spec/lean", "llvmExportsPath": "verify/zig/verify_exports.zig", "zeanDir": "verify/zean", "fuzzGlobs": ["**/*_fuzz_test.zig"], "qualificationMapPath": "docs/specs/qualification/assertion-map.json" },
+    "governance": { "factoryPath": ".smithers/FACTORY.ts", "factoryJsonPath": ".smithers/factory.json", "nativePinsPath": "native-dependencies.json", "wikiDir": ".smithers/wiki", "protectedPaths": [".smithers", ".github/workflows", "src/evm.zig", "src/evmc_c_api.zig", "src/evm_c_api.zig"] },
+    "history": { "lookbackCommits": 120, "coChangeMinCommits": 3, "coChangeMinConfidence": 0.45, "hotspotHighChurnCommits": 6 }
+  },
+  "riskModel": {
+    "weights": { "scope": 0.10, "blastRadius": 0.18, "safetyConsensus": 0.25, "performance": 0.18, "codeHealth": 0.10, "verification": 0.11, "governance": 0.08 },
+    "thresholds": { "low": 24, "moderate": 48, "elevated": 74 }
+  },
+  "walkthrough": {
+    "stageOrder": [
+      { "id": "contracts", "title": "EVMC/C ABI, Config & Hardfork Specs", "description": "Public FFI headers, EVM config, and EIP/hardfork gates.", "patterns": ["src/evm_config.zig", "src/evmc_*.zig", "src/evm_c_api*.zig", "src/eips_and_hardforks/**", "build.zig*"] },
+      { "id": "core", "title": "Interpreter, Bytecode Fusions & JIT Codegen", "description": "Core EVM execution engine, arena allocator, bytecode lowering, and native JIT.", "patterns": ["src/**"] },
+      { "id": "verification", "title": "Parity Tests, SDKs & Cross-Engine Benchmarks", "description": "Unit/fusion/JIT tests, SDK tests, and benchmark harnesses.", "patterns": ["**/*_test.zig", "test/**", "bench/**", "sdks/**"] },
+      { "id": "docs-ci", "title": "Smithers Workflows, Wiki & Docs", "description": "Factory definitions, Uphill configs, and docs.", "patterns": [".smithers/**", ".github/**", "docs/**", "scripts/**", "*.md"] }
+    ]
+  }
+}

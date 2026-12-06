@@ -67,6 +67,18 @@ export const auditReport = S.Flow({
   summary: "Run Uphill scoring and build the Lighthouse-style backpressure audit report and Factory feed."
 })
 
+export const changesetReview = S.Flow({
+  flow: "changeset-review",
+  featured: true,
+  summary: "Generate an interactive benchmarks.smithers.sh-grade Changeset Review artifact with blast radius, benchmark deltas, Uphill, hotspots, and first-time-reader explanations."
+})
+
+export const changesetReviewInit = S.Flow({
+  flow: "changeset-review-init",
+  featured: false,
+  summary: "Inspect the repository and regenerate the custom AI-authored .smithers/review.config.json configuration."
+})
+
 export const playground = S.Flow({
   flow: "playground/exec",
   featured: true,
@@ -75,7 +87,7 @@ export const playground = S.Flow({
 
 export const factory = S.Factory({
   summary: "ZEVM: native Zig Ethereum execution and light-client node with Lean 4 spec, Lighthouse backpressure, and Smithers CI.",
-  flows: [review, issueRepro, issuePoc, prTriage, conformanceReview, auditReport, playground],
+  flows: [review, changesetReview, issueRepro, issuePoc, prTriage, conformanceReview, auditReport, playground, changesetReviewInit],
   on: {
     "issue.labeled:todo": {
       flow: "issue/poc",
@@ -100,6 +112,9 @@ export const factory = S.Factory({
     "ci-pr": bind("ci", { _tag: "PullRequest" }, "ZEVM CI on pull request"),
     "uphill-main": bind("uphill", { _tag: "Push", branches: ["main"] }, "Lighthouse backpressure audit on main"),
     "uphill-pr": bind("uphill", { _tag: "PullRequest" }, "Lighthouse backpressure audit on pull request"),
+    "changeset-review-pr": bind("changeset-review", { _tag: "PullRequest" }, "Interactive Changeset Review artifact on pull request"),
+    "changeset-review-main": bind("changeset-review", { _tag: "Push", branches: ["main"] }, "Interactive Changeset Review artifact on main"),
+    "changeset-review-manual": bind("changeset-review", { _tag: "Manual" }, "Run interactive Changeset Review artifact"),
     "docs-main": bind("docs-publish", { _tag: "Push", branches: ["main"] }, "Verify and build ZEVM docs + llms.txt"),
     "wiki-main": bind("wiki-refresh", { _tag: "Push", branches: ["main"] }, "Verify ZEVM wiki and mythical history"),
     "release-tag": bind("release-check", { _tag: "Push", tags: ["v*"] }, "Validate release parity and qualification metadata"),

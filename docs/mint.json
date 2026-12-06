@@ -17,6 +17,7 @@
         "reference/canonical-specs",
         "reference/specs-and-process",
         "reference/ci-and-release-gates",
+        "reference/changeset-review",
         "reference/release-metadata-runbook"
       ]
     },

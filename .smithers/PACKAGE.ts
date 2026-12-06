@@ -85,6 +85,27 @@ const factoryWrite = S.Shell.Run({
   timeout: "5m",
 })
 
+const reviewConfigSources = S.Filegroup({
+  srcs: [
+    S.file("review.config.json"),
+    S.glob("//tools/changeset_review/presets/*.json"),
+  ],
+})
+
+const reviewConfigCheck = S.Shell.Test({
+  summary: "Validate .smithers/review.config.json and bundled presets against changeset-review schema v1",
+  bin: node,
+  args: ["tools/changeset_review.mjs", "check-config", "--all-presets"],
+  data: [
+    S.file("//tools/changeset_review.mjs"),
+    S.glob("//tools/changeset_review/lib/*.mjs"),
+    S.file("//tools/changeset_review/cli.mjs"),
+    reviewConfigSources,
+  ],
+  sandbox: "none",
+  timeout: "1m",
+})
+
 // Factory projection: .smithers/FACTORY.ts and .smithers/flows/** render to
 // the checked-in .smithers/factory.json, while .smithers/HOME.mjs renders to
 // .smithers/home.json.
@@ -104,5 +125,7 @@ export const Package = S.Package({
     "wiki-check": wikiCheck,
     "playground-csp-check": playgroundCspCheck,
     "playground-js-check": playgroundJsCheck,
+    "review-config-sources": reviewConfigSources,
+    "review-config-check": reviewConfigCheck,
   },
 })
