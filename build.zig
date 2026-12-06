@@ -1496,6 +1496,8 @@ fn usesRustReleaseFast(optimize: std.builtin.OptimizeMode) bool {
 }
 
 fn supportsKeccakAsm(target: std.Build.ResolvedTarget) bool {
+    // sha3-asm 0.1.9 selects flavor "void" (CHERI registers) on aarch64-unknown-freebsd.
+    if (target.result.os.tag == .freebsd and target.result.cpu.arch == .aarch64) return false;
     return switch (target.result.cpu.arch) {
         .x86_64, .aarch64 => true,
         else => false,
