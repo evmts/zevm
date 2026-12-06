@@ -1332,6 +1332,30 @@ details.mode-fold > .mode-fold-body {
   margin-left: 4px;
 }
 
+.diff-group-hdr {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  padding: 6px 8px 4px;
+  margin-top: 6px;
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--text-dim);
+  border-bottom: 1px solid rgba(148, 163, 184, 0.1);
+}
+.diff-group-hdr:first-child { margin-top: 0; }
+.diff-ln[data-perm-line] {
+  cursor: pointer;
+  transition: color 0.12s, background 0.12s;
+}
+.diff-ln[data-perm-line]:hover {
+  color: #fdba74;
+  background: rgba(249, 115, 22, 0.14);
+}
+
 .site-footer {
   margin-top: 48px;
   padding: 26px 0 40px;
@@ -1772,17 +1796,25 @@ export function renderChangesetReviewHtml(telemetry, narrative, config, markdown
       <div class="diff-layout">
         <aside class="diff-sidebar">
           <input type="search" id="diff-file-search" class="diff-search-input" placeholder="Filter files..." aria-label="Filter changed files" />
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;margin:-4px 0 8px;">
+            <div class="audience-switch" role="group" aria-label="File list grouping">
+              <button type="button" class="aud-btn active" data-diffgroup="subsystem">By Subsystem</button>
+              <button type="button" class="aud-btn" data-diffgroup="flat">Flat</button>
+            </div>
+            <span id="diff-sidebar-progress" class="mono" style="font-size:10.5px;color:var(--text-dim);"></span>
+          </div>
           <div id="diff-file-list"></div>
         </aside>
         <div>
           <div class="panel" style="padding:12px 16px; display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px;">
             <div id="diff-active-summary" class="mono" style="font-size:12.5px; color:var(--text-muted);"></div>
-            <div style="display:flex; gap:8px; align-items:center;">
+            <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap;">
               <div class="audience-switch" role="group" aria-label="Diff view mode">
                 <button type="button" class="aud-btn active" data-diffmode="unified">Unified</button>
                 <button type="button" class="aud-btn" data-diffmode="split">Split</button>
               </div>
               <button type="button" class="hdr-btn" id="inspect-active-file-btn" title="Inspect upstream imports, direct callers, transitive dependents, and function deltas">Inspect Blast</button>
+              <button type="button" class="hdr-btn" id="next-unreviewed-file-btn" title="Jump to next unreviewed file in scope (N)">Next Unreviewed</button>
               <button type="button" class="hdr-btn" id="toggle-file-reviewed-btn">Mark Reviewed</button>
             </div>
           </div>
@@ -1888,6 +1920,7 @@ export function renderChangesetReviewHtml(telemetry, narrative, config, markdown
       <div class="shortcut-row"><span>Previous Tour Step</span><kbd>K</kbd></div>
       <div class="shortcut-row"><span>Unified Diff View</span><kbd>U</kbd></div>
       <div class="shortcut-row"><span>Side-by-Side Split Diff</span><kbd>S</kbd></div>
+      <div class="shortcut-row"><span>Next Unreviewed File</span><kbd>N</kbd></div>
       <div class="shortcut-row"><span>Switch First-Time / Maintainer</span><kbd>M</kbd></div>
       <div class="shortcut-row"><span>Methodology &amp; Evidence Drawer</span><kbd>E</kbd></div>
       <div class="shortcut-row"><span>Close Modals / Drawer</span><kbd>Esc</kbd></div>

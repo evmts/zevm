@@ -426,6 +426,9 @@ test("embedded client script parses as valid JavaScript with zero syntax errors"
   assert.ok(script.includes("mdInlineWithGlossary"));
   assert.ok(script.includes("renderReadingPath"));
   assert.ok(script.includes("blast-detail-bar"));
+  assert.ok(script.includes("handleDeepLinkHash"));
+  assert.ok(script.includes("jumpToNextUnreviewedFile"));
+  assert.ok(script.includes("data-perm-line"));
 });
 
 test("v4 multi-language standalone jj repository portability (TS + Rust + Zig) works end-to-end", (t) => {

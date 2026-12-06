@@ -239,6 +239,7 @@ export function buildClientScript() {
     activeBenchSuite: null,
     activeRiskAxisId: [...(T.risk.axes || [])].sort((a, b) => b.score * b.weight - a.score * a.weight)[0]?.id || null,
     diffMode: "unified",
+    diffGroupMode: "subsystem",
     diffFilter: "",
     activeBlastNode: null,
   };
@@ -2006,8 +2007,9 @@ export function buildClientScript() {
       '<div class="mono" style="font-size:11px;color:var(--accent);text-transform:uppercase;letter-spacing:0.06em;">Step ' + step.order + " of " + steps.length + " &middot; " + esc(step.stageTitle) + " &middot; ~" + step.estimatedMinutes + " min</div>" +
       '<h3 style="margin:4px 0 0;font-size:19px;color:#fff;">' + esc(step.title) + "</h3>" +
       "</div>" +
-      '<div style="display:flex;gap:8px;align-items:center;">' +
+      '<div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">' +
       '<span class="pill ' + (step.importance === "critical" ? "pill-orange" : step.importance === "verification" ? "pill-emerald" : "pill-sky") + '">' + esc(step.importance.toUpperCase()) + "</span>" +
+      '<button type="button" class="hdr-btn copy-link-btn" data-perm-step="' + step.order + '" title="Copy shareable link to this walkthrough step">Copy Link</button>' +
       '<button type="button" class="hdr-btn" id="tour-mark-reviewed">' + (isRev ? "✓ Step Reviewed" : "Mark Step Reviewed") + "</button>" +
       "</div></div>" +
       '<div class="first-time-callout" style="margin-bottom:12px;">' +
@@ -2089,7 +2091,8 @@ export function buildClientScript() {
           const cur = lines[i];
           if (cur.type === "ctx") {
             const hl = highlightLine(cur.text, file.language);
-            rows.push('<tr data-old-line="' + (cur.oldLine ?? "") + '" data-new-line="' + (cur.newLine ?? "") + '"><td class="diff-ln">' + (cur.oldLine ?? "") + '</td><td class="diff-code" style="width:50%">' + hl + '</td><td class="diff-ln">' + (cur.newLine ?? "") + '</td><td class="diff-code" style="width:50%">' + hl + "</td></tr>");
+            const permAttr = cur.newLine ? ' data-perm-file="' + esc(file.path) + '" data-perm-line="' + cur.newLine + '" title="Click to copy permalink to L' + cur.newLine + '"' : "";
+            rows.push('<tr data-old-line="' + (cur.oldLine ?? "") + '" data-new-line="' + (cur.newLine ?? "") + '"><td class="diff-ln">' + (cur.oldLine ?? "") + '</td><td class="diff-code" style="width:50%">' + hl + '</td><td class="diff-ln"' + permAttr + ">" + (cur.newLine ?? "") + '</td><td class="diff-code" style="width:50%">' + hl + "</td></tr>");
             i += 1;
           } else {
             const dels = [];
@@ -2100,11 +2103,12 @@ export function buildClientScript() {
             for (let k = 0; k < maxLen; k += 1) {
               const d = dels[k];
               const a = adds[k];
+              const permAttr = a && a.newLine ? ' data-perm-file="' + esc(file.path) + '" data-perm-line="' + a.newLine + '" title="Click to copy permalink to L' + a.newLine + '"' : "";
               rows.push(
                 '<tr data-old-line="' + (d ? d.oldLine : "") + '" data-new-line="' + (a ? a.newLine : "") + '">' +
                 '<td class="diff-ln ' + (d ? "diff-row-del" : "") + '">' + (d ? d.oldLine : "") + "</td>" +
                 '<td class="diff-code ' + (d ? "diff-row-del" : "") + '" style="width:50%">' + (d ? highlightLine(d.text, file.language) : "") + "</td>" +
-                '<td class="diff-ln ' + (a ? "diff-row-add" : "") + '">' + (a ? a.newLine : "") + "</td>" +
+                '<td class="diff-ln ' + (a ? "diff-row-add" : "") + '"' + permAttr + ">" + (a ? a.newLine : "") + "</td>" +
                 '<td class="diff-code ' + (a ? "diff-row-add" : "") + '" style="width:50%">' + (a ? highlightLine(a.text, file.language) : "") + "</td>" +
                 "</tr>",
               );
@@ -2120,10 +2124,11 @@ export function buildClientScript() {
         for (const ln of h.lines || []) {
           const cls = ln.type === "add" ? "diff-row-add" : ln.type === "del" ? "diff-row-del" : "";
           const prefix = ln.type === "add" ? "+" : ln.type === "del" ? "-" : " ";
+          const permAttr = ln.newLine ? ' data-perm-file="' + esc(file.path) + '" data-perm-line="' + ln.newLine + '" title="Click to copy permalink to L' + ln.newLine + '"' : "";
           rows.push(
             '<tr class="' + cls + '" data-old-line="' + (ln.oldLine ?? "") + '" data-new-line="' + (ln.newLine ?? "") + '">' +
             '<td class="diff-ln">' + (ln.oldLine ?? "") + "</td>" +
-            '<td class="diff-ln">' + (ln.newLine ?? "") + "</td>" +
+            '<td class="diff-ln"' + permAttr + ">" + (ln.newLine ?? "") + "</td>" +
             '<td class="diff-code">' + prefix + highlightLine(ln.text, file.language) + "</td>" +
             "</tr>",
           );
@@ -2186,8 +2191,9 @@ export function buildClientScript() {
       '<code style="font-size:12.5px;color:#fff;">' + esc(file.path) + "</code>" +
       '<span class="pill pill-muted">' + esc(file.subsystemTitle) + "</span>" +
       "</div>" +
-      '<div style="display:flex;align-items:center;gap:8px;font-family:var(--font-mono);font-size:12px;">' +
+      '<div style="display:flex;align-items:center;gap:8px;font-family:var(--font-mono);font-size:12px;flex-wrap:wrap;">' +
       '<span class="add-num">+' + file.additions + '</span><span class="del-num">-' + file.deletions + "</span>" +
+      '<button type="button" class="cmd-chip copy-link-btn" data-perm-file="' + esc(file.path) + '" title="Copy shareable deep-link URL to this file">Copy link</button>' +
       '<button type="button" class="cmd-chip copy-cmd-btn" data-cmd="' + esc(file.path) + '">Copy path</button>' +
       "</div></div>" +
       fnStripHtml +
@@ -2195,24 +2201,51 @@ export function buildClientScript() {
     );
   }
 
-  function renderDiffExplorer() {
+  function getScopedDiffFiles() {
     const q = state.diffFilter.trim().toLowerCase();
     const commitSet = getActiveCommitFileSet();
     const baseFiles = commitSet ? (T.files || []).filter((f) => commitSet.has(f.path)) : T.files || [];
-    const files = baseFiles.filter(
+    return baseFiles.filter(
       (f) => !q || f.path.toLowerCase().includes(q) || f.subsystemTitle.toLowerCase().includes(q),
     );
-    $("#diff-file-list").innerHTML = files
-      .map((f) => {
-        const rev = state.reviewedFiles.has(f.path);
-        return (
-          '<div class="diff-file-item ' + (state.activeDiffFile === f.path ? "active" : "") + '" data-dfile="' + esc(f.path) + '">' +
-          '<span class="diff-file-name">' + (rev ? '<span style="color:#34d399">✓ </span>' : "") + esc(f.path) + "</span>" +
-          '<span><span class="add-num">+' + f.additions + '</span>/<span class="del-num">-' + f.deletions + "</span></span>" +
-          "</div>"
-        );
-      })
-      .join("");
+  }
+
+  function renderDiffFileRow(f) {
+    const rev = state.reviewedFiles.has(f.path);
+    return (
+      '<div class="diff-file-item ' + (state.activeDiffFile === f.path ? "active" : "") + '" data-dfile="' + esc(f.path) + '">' +
+      '<span class="diff-file-name">' + (rev ? '<span style="color:#34d399">✓ </span>' : "") + esc(f.path) + "</span>" +
+      '<span><span class="add-num">+' + f.additions + '</span>/<span class="del-num">-' + f.deletions + "</span></span>" +
+      "</div>"
+    );
+  }
+
+  function renderDiffExplorer() {
+    const files = getScopedDiffFiles();
+    const revInScope = files.filter((f) => state.reviewedFiles.has(f.path)).length;
+    const progEl = $("#diff-sidebar-progress");
+    if (progEl) progEl.textContent = revInScope + "/" + files.length + " ✓";
+
+    if (state.diffGroupMode === "subsystem" && files.length > 0) {
+      const bySub = new Map();
+      for (const f of files) {
+        const key = f.subsystemTitle || "Other";
+        const arr = bySub.get(key) || [];
+        arr.push(f);
+        bySub.set(key, arr);
+      }
+      $("#diff-file-list").innerHTML = [...bySub.entries()]
+        .map(([title, list]) => {
+          const done = list.filter((x) => state.reviewedFiles.has(x.path)).length;
+          return (
+            '<div class="diff-group-hdr"><span>' + esc(trunc(title, 24)) + "</span><span>" + done + "/" + list.length + "</span></div>" +
+            list.map(renderDiffFileRow).join("")
+          );
+        })
+        .join("");
+    } else {
+      $("#diff-file-list").innerHTML = files.map(renderDiffFileRow).join("");
+    }
 
     $$("[data-dfile]", $("#diff-file-list")).forEach((el) => {
       el.addEventListener("click", () => {
@@ -2229,12 +2262,34 @@ export function buildClientScript() {
     }
     state.activeDiffFile = active.path;
     const rev = state.reviewedFiles.has(active.path);
-    const revInScope = files.filter((f) => state.reviewedFiles.has(f.path)).length;
+    const remaining = files.length - revInScope;
     $("#diff-active-summary").textContent =
       active.path + " · " + active.language + " · " + (active.blast?.directCallersCount || 0) + " direct caller(s) · " +
       revInScope + "/" + files.length + (state.activeCommitSha ? " files in " + state.activeCommitSha + " reviewed" : " files reviewed");
     $("#toggle-file-reviewed-btn").textContent = rev ? "✓ File Reviewed" : "Mark File Reviewed";
+    const nextBtn = $("#next-unreviewed-file-btn");
+    if (nextBtn) {
+      nextBtn.textContent = remaining > 0 ? "Next Unreviewed (" + remaining + ")" : "✓ All Reviewed";
+      nextBtn.disabled = remaining === 0;
+    }
     $("#diff-viewer-host").innerHTML = renderFileDiffCard(active);
+  }
+
+  function jumpToNextUnreviewedFile() {
+    const files = getScopedDiffFiles();
+    if (!files.length) return;
+    const curIdx = files.findIndex((f) => f.path === state.activeDiffFile);
+    for (let offset = 1; offset <= files.length; offset += 1) {
+      const cand = files[(curIdx + offset) % files.length];
+      if (!state.reviewedFiles.has(cand.path)) {
+        state.activeDiffFile = cand.path;
+        renderDiffExplorer();
+        $("#diffs")?.scrollIntoView({ behavior: "smooth" });
+        toast("Jumped to unreviewed file: " + cand.path.split("/").pop());
+        return;
+      }
+    }
+    toast("All " + files.length + " files in scope are marked reviewed!");
   }
 
   /* -----------------------------------------------------------------------
@@ -2685,6 +2740,15 @@ export function buildClientScript() {
       });
     });
 
+    // Diff grouping switcher (By Subsystem vs Flat)
+    $$("[data-diffgroup]").forEach((b) => {
+      b.addEventListener("click", () => {
+        state.diffGroupMode = b.getAttribute("data-diffgroup");
+        $$("[data-diffgroup]").forEach((x) => x.classList.toggle("active", x.getAttribute("data-diffgroup") === state.diffGroupMode));
+        renderDiffExplorer();
+      });
+    });
+
     $("#diff-file-search")?.addEventListener("input", (e) => {
       state.diffFilter = e.target.value;
       renderDiffExplorer();
@@ -2693,6 +2757,7 @@ export function buildClientScript() {
     $("#inspect-active-file-btn")?.addEventListener("click", () => {
       if (state.activeDiffFile) openFileInspector(state.activeDiffFile);
     });
+    $("#next-unreviewed-file-btn")?.addEventListener("click", jumpToNextUnreviewedFile);
     $("#toggle-file-reviewed-btn")?.addEventListener("click", () => {
       if (!state.activeDiffFile) return;
       if (state.reviewedFiles.has(state.activeDiffFile)) state.reviewedFiles.delete(state.activeDiffFile);
@@ -2727,6 +2792,44 @@ export function buildClientScript() {
       if (jump) {
         closeDrawer();
         jumpToDiff(jump.getAttribute("data-file"), jump.getAttribute("data-line"));
+        return;
+      }
+      const copyLink = e.target.closest(".copy-link-btn");
+      if (copyLink) {
+        const pf = copyLink.getAttribute("data-perm-file");
+        const ps = copyLink.getAttribute("data-perm-step");
+        const hash = pf ? "#file=" + encodeURIComponent(pf) : ps ? "#step=" + encodeURIComponent(ps) : "";
+        if (hash) {
+          try { history.replaceState(null, "", hash); } catch {}
+          const fullUrl = location.href.split("#")[0] + hash;
+          if (navigator.clipboard && navigator.clipboard.writeText) {
+            navigator.clipboard.writeText(fullUrl).then(() => toast("Copied deep link: " + hash));
+          } else {
+            toast("Updated URL hash: " + hash);
+          }
+        }
+        return;
+      }
+      const permLn = e.target.closest(".diff-ln[data-perm-line]");
+      if (permLn) {
+        const pf = permLn.getAttribute("data-perm-file");
+        const pl = permLn.getAttribute("data-perm-line");
+        if (pf && pl) {
+          const hash = "#file=" + encodeURIComponent(pf) + "&line=" + encodeURIComponent(pl);
+          try { history.replaceState(null, "", hash); } catch {}
+          const tr = permLn.closest("tr");
+          if (tr) {
+            tr.classList.remove("diff-row-flash");
+            void tr.offsetWidth;
+            tr.classList.add("diff-row-flash");
+          }
+          const fullUrl = location.href.split("#")[0] + hash;
+          if (navigator.clipboard && navigator.clipboard.writeText) {
+            navigator.clipboard.writeText(fullUrl).then(() => toast("Copied line permalink: " + pf.split("/").pop() + ":L" + pl));
+          } else {
+            toast("Anchored " + pf.split("/").pop() + ":L" + pl);
+          }
+        }
         return;
       }
       const copyBtn = e.target.closest(".copy-cmd-btn");
@@ -2801,12 +2904,42 @@ export function buildClientScript() {
         $$("[data-diffmode]").forEach((x) => x.classList.toggle("active", x.getAttribute("data-diffmode") === "split"));
         renderDiffExplorer();
         toast("Switched to Split Diff");
+      } else if (e.key === "n") {
+        jumpToNextUnreviewedFile();
       } else if (e.key === "m") {
         setAudience(state.audience === "first-time" ? "maintainer" : "first-time");
       } else if (e.key === "e") {
         openDrawer("methodology");
       }
     });
+    window.addEventListener("hashchange", handleDeepLinkHash);
+  }
+
+  function handleDeepLinkHash() {
+    const raw = String(location.hash || "").replace(/^#/, "");
+    if (!raw || !raw.includes("=")) return;
+    const params = new URLSearchParams(raw);
+    const aud = params.get("audience");
+    if (aud === "first-time" || aud === "maintainer") setAudience(aud);
+    const commit = params.get("commit");
+    if (commit && (T.vcs.commits || []).some((c) => c.shortSha === commit)) {
+      state.activeCommitSha = commit;
+      renderHero();
+      renderFileMatrix();
+      renderDiffExplorer();
+    }
+    const stepParam = Number(params.get("step"));
+    if (stepParam > 0 && stepParam <= (N.tourSteps || []).length) {
+      state.tourIdx = stepParam - 1;
+      renderTourSection();
+      $("#tour")?.scrollIntoView({ behavior: "smooth" });
+      return;
+    }
+    const fileParam = params.get("file");
+    if (fileParam && fileMap.has(fileParam)) {
+      const lineParam = Number(params.get("line")) || null;
+      jumpToDiff(fileParam, lineParam);
+    }
   }
 
   function init() {
@@ -2821,6 +2954,7 @@ export function buildClientScript() {
     renderDiffExplorer();
     renderVerificationSection();
     bindGlobalEvents();
+    handleDeepLinkHash();
   }
 
   init();

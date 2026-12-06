@@ -39,7 +39,7 @@
         "color": "#38bdf8",
         "summary": "Entrypoints exposing one shared Zig core to terminal users, C/Rust hosts, Node.js, and browsers.",
         "firstTimeExplainer": "ZEVM compiles the exact same Zig core into four targets: the `zevm` CLI (`src/main.zig`), a C static/shared ABI (`include/zevm.h` + `src/c_bindings.zig`), native Node-API addons (`npm/zevm/native/zevm_napi.c`) across 11 platforms, and a 1.08 MiB browser WASM light client (`src/browser*.zig`). ABI changes here are protected because external callers depend on binary compatibility.",
-        "patterns": ["src/main.zig", "src/cli*.zig", "src/config*.zig", "src/c_bindings.zig", "src/browser*.zig", "src/embedded_node*.zig", "src/release_metadata.zig", "include/**", "npm/**"],
+        "patterns": ["src/main.zig", "src/cli*.zig", "src/config*.zig", "src/c_bindings.zig", "src/browser*.zig", "src/embedded_node*.zig", "src/release_metadata.zig", "src/mcp*.zig", "src/metrics*.zig", "src/otel.zig", "include/**", "npm/**", "skills/**"],
         "keyFiles": ["src/main.zig", "include/zevm.h", "src/c_bindings.zig", "src/browser_light.zig", "npm/zevm/native/zevm_napi.c"],
         "connectsTo": ["rpc-p2p", "runtime-builder"]
       },
@@ -237,6 +237,27 @@
         "category": "Sync",
         "short": "Pre-Merge historical block archive import (`era1`) and zero-preimage-gap flat state pivot adoption (`FlatSnapSink`).",
         "detail": "Lets a full node import pre-Merge history with EIP-779 DAO validation or snap-sync directly into FlatDB + PathTrie without intermediate hash-trie gaps."
+      },
+      {
+        "term": "Geth Shadow-Diff Mode",
+        "aliases": ["shadow_diff", "shadow-diff", "geth_diff_rpc"],
+        "category": "Verification",
+        "short": "Live fail-fast differential RPC proxy that compares every ZEVM response against a reference Geth node in real time.",
+        "detail": "Implemented in `src/rpc/shadow_diff.zig` and `src/rpc/shadow_diff_compare.zig` to surface any subtle RPC, trace, or state divergence immediately before shipping."
+      },
+      {
+        "term": "Native MCP Server",
+        "aliases": ["zevm mcp", "mcp_catalog", "src/mcp.zig"],
+        "category": "Tooling",
+        "short": "Built-in Model Context Protocol server (`zevm mcp`) exposing node inspection, RPC tracing, and state queries directly to AI agents.",
+        "detail": "Lives in `src/mcp.zig` and `src/mcp_catalog.zig`, paired with the operational agent skill in `skills/zevm/SKILL.md`."
+      },
+      {
+        "term": "Prometheus & OTel Telemetry",
+        "aliases": ["metrics_render", "src/metrics.zig", "src/otel.zig", "prometheus", "opentelemetry"],
+        "category": "Observability",
+        "short": "Built-in Prometheus scrape metrics and OpenTelemetry trace/span export for block execution, FlatDB/LSM storage, and RPC latency.",
+        "detail": "Implemented across `src/metrics.zig`, `src/metrics_render.zig`, `src/otel.zig`, and `src/telemetry.zig` with zero external runtime collectors required."
       }
     ]
   },
@@ -384,6 +405,23 @@
       "invariants": [
         "C/N-API memory ownership must stay leak-free and binary compatible with include/zevm.h.",
         "Browser light WASM must stay within tools/wasm_light_baseline.json budget."
+      ]
+    },
+    {
+      "id": "observability-mcp-shadow",
+      "title": "Observability, MCP & Geth Shadow-Diff",
+      "layer": "interfaces",
+      "color": "#34d399",
+      "riskWeight": 1.05,
+      "summary": "Native `zevm mcp` Model Context Protocol server, Prometheus/OpenTelemetry metrics & tracing, and live fail-fast Geth RPC shadow-diff verification.",
+      "firstTimeWhy": "Gives operators and AI agents real-time visibility into node latency, storage health, and byte-exact differential RPC parity against Geth.",
+      "patterns": ["src/mcp*.zig", "src/metrics*.zig", "src/otel.zig", "src/telemetry.zig", "src/rpc/shadow_diff*.zig", "skills/**", "tools/geth_diff_rpc.mjs", "tools/test_shadow_and_observability.mjs"],
+      "publicSurfaces": ["zevm mcp", "Prometheus /metrics", "OTel Traces", "Geth Shadow-Diff"],
+      "benchmarks": ["rpc", "config-cli-log"],
+      "formalLayers": ["Shadow-Diff Integration Tests"],
+      "invariants": [
+        "Shadow-diff mode must fail fast on divergent Geth RPC payloads without leaking credentials or stalling live requests.",
+        "Metrics rendering and OTel export must remain bounded-memory under high RPC concurrency."
       ]
     },
     {

@@ -13,7 +13,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { normalizeRelPath } from "./glob.mjs";
 
-const MAX_HUNK_LINES_PER_FILE = 260;
+const MAX_HUNK_LINES_PER_FILE = 240;
 const MAX_HUNK_LINES_PROOF_FILE = 95;
 const MAX_HUNK_LINES_DATA_FILE = 45;
 const MAX_BUFFER = 64 * 1024 * 1024;
