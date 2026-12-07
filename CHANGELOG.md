@@ -11,6 +11,9 @@ Fixes found by the Rubric B Round 3 review of `77f3998c`. npm `0.2.0` was publis
 - Make persisted rewind failure-safe: `beginPersistedRewind` rolls back when it fails after a durable step, rollback loads parent headers from disk (multi-block rollback after a cold reopen used to fail with `MissingParentBlock`), and a failed rollback points head at the persisted marker so the node reports only state it holds and heals forward.
 - Fix a decoded-block leak and a double free on allocation failure in the rewind snapshot and ancestor walk.
 
+### JSON-RPC
+- `eth_sendRawTransaction` and `eth_sendTransaction` answer `-32000` with a reason (`nonce too low`, `insufficient funds for gas * price + value`, `intrinsic gas too low`, and eight more) for a transaction the sender got wrong, instead of `-32603 Internal error`. Gossiped transactions use the same path: a Mainnet node logged 4,384 error-level `NonceMismatch` lines in 65 minutes before this change.
+
 ### Evidence & Provenance
 - Log `engine_payload_executed` for every executed block. `capture_mainnet_proof.mjs` (schema v4) derives the final-binary range only from those records, and `verify_mainnet_proof.mjs` checks one record per height against the bundle; for the committed schema-v3 bundle it reports the 18-block final-binary range as not verified.
 - `scripts/source-tree-hash.py` hashes every file under `src/`, including the `@embedFile` genesis `.alloc.rlp` inputs, and `--check-embeds` fails when an embedded input is outside the fingerprint.

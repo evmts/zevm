@@ -183,6 +183,11 @@ pub fn dispatch(allocator: std.mem.Allocator, request: jsonrpc.envelope.RequestE
 }
 
 fn mapDispatchError(request: jsonrpc.envelope.RequestEnvelope, err: anyerror) jsonrpc.envelope.ResponseEnvelope {
+    if (isTransactionSubmission(request.method)) {
+        if (transactionRejectionReason(err)) |reason| {
+            return jsonrpc.envelope.ResponseEnvelope.makeError(request.id, RuntimeErrorCode.BUILD_BLOCK_FAILED, reason);
+        }
+    }
     return switch (err) {
         error.MethodNotFound => jsonrpc.envelope.ResponseEnvelope.makeError(request.id, jsonrpc.envelope.ErrorCode.METHOD_NOT_FOUND, "Method not found"),
         error.InvalidParams => jsonrpc.envelope.ResponseEnvelope.makeError(request.id, jsonrpc.envelope.ErrorCode.INVALID_PARAMS, "Invalid params"),
@@ -227,6 +232,31 @@ fn mapDispatchError(request: jsonrpc.envelope.RequestEnvelope, err: anyerror) js
             }
             break :blk jsonrpc.envelope.ResponseEnvelope.makeError(request.id, jsonrpc.envelope.ErrorCode.INTERNAL_ERROR, "Internal error");
         },
+    };
+}
+
+fn isTransactionSubmission(method: []const u8) bool {
+    return std.mem.eql(u8, method, "eth_sendRawTransaction") or std.mem.eql(u8, method, "eth_sendTransaction");
+}
+
+/// Reason for a transaction the sender got wrong. Such a rejection is the
+/// caller's error (`-32000`), never an internal one. Gossiped transactions
+/// reach `eth_sendRawTransaction` too, so stale nonces are routine and must
+/// not log at error level. Returns null for every other error.
+fn transactionRejectionReason(err: anyerror) ?[]const u8 {
+    return switch (err) {
+        error.NonceMismatch => "nonce too low",
+        error.InsufficientBalance => "insufficient funds for gas * price + value",
+        error.IntrinsicGasExceedsLimit => "intrinsic gas too low",
+        error.ChainIdMismatch => "invalid chain id for signer",
+        error.GasPriceBelowMinimum => "transaction underpriced",
+        error.SenderRecoveryFailed => "invalid sender",
+        error.InitcodeTooLarge => "max initcode size exceeded",
+        error.DecodeFailed => "invalid transaction encoding",
+        error.UnsupportedTxType => "transaction type not supported",
+        error.TooManyBlobs => "too many blobs in transaction",
+        error.BlobWrapperVersionMismatch => "blob sidecar version not supported at this fork",
+        else => null,
     };
 }
 
