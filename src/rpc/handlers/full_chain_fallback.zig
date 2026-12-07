@@ -238,6 +238,9 @@ pub fn getLogs(
 ) ![]block_queries.LogResponse {
     if (comptime !runtime_full.enabled) return &.{};
     const host = rt.full orelse return &.{};
+    if (filter.block_hash != null and (filter.from_block != null or filter.to_block != null)) {
+        return error.InvalidFilter;
+    }
     var out = std.ArrayListUnmanaged(block_queries.LogResponse).empty;
 
     if (filter.block_hash) |bh| {

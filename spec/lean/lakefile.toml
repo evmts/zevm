@@ -1,6 +1,6 @@
 name = "zevm-spec"
 version = "0.1.0"
-defaultTargets = ["zevm-spec"]
+defaultTargets = ["ZevmSpec", "zevm-spec"]
 
 [[lean_lib]]
 name = "ZevmSpec"

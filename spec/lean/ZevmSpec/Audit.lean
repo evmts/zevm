@@ -5,6 +5,7 @@ import ZevmSpec.FlatLayerSpec
 import ZevmSpec.PathTrieSpec
 import ZevmSpec.LsmSpec
 import ZevmSpec.P2pSnapSpec
+import ZevmSpec.ForkchoiceSpec
 
 /-!
 # ZevmSpec.Audit
@@ -33,3 +34,9 @@ and NEVER on `sorryAx` or custom axioms.
 #print axioms ZevmSpec.P2pSnap.e2storeStep_strict_progress_and_bounds
 #print axioms ZevmSpec.P2pSnap.bloom_index_injective
 #print axioms ZevmSpec.P2pSnap.logsBloom_or_preserves_bit
+#print axioms ZevmSpec.Forkchoice.run_inv
+#print axioms ZevmSpec.Forkchoice.run_head_not_invalid
+#print axioms ZevmSpec.Forkchoice.run_finality_order
+#print axioms ZevmSpec.Forkchoice.newPayload_inv
+#print axioms ZevmSpec.Forkchoice.fcu_inv
+#print axioms ZevmSpec.Forkchoice.createPayloadJob_fresh

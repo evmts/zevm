@@ -1,8 +1,13 @@
 {
-  "schemaVersion": 1,
+  "schemaVersion": 2,
   "release": "0.2.0",
-  "generatedAt": "2026-12-07T19:17:00Z",
-  "parentCommit": "0cd114f191107b3ad0b9e769c1c1cf727bbe5e4d",
+  "generatedAt": "2026-12-07T22:08:00Z",
+  "sourceTreeBinding": {
+    "srcTreeSha256": "7e3a41a24776309466f2f42db6cb3e952b254bae18d8f8d1daccf0734f612274",
+    "fileCount": 679,
+    "verifyCommand": "python3 scripts/source-tree-hash.py --json",
+    "note": "Deterministic read-only SHA-256 over build.zig, build.zig.zon, native-dependencies.json, MEMORY.md, all src/**, spec/lean/**, verify/{lean,smt,llvm,zig,zean}/**, and tools/**. Matches byte-for-byte between the nyc-01 build/verification host and the pushed origin/main release commit."
+  },
   "host": {
     "name": "nyc-01",
     "os": "linux",
@@ -11,7 +16,7 @@
   },
   "toolchain": {
     "zig": "0.15.2",
-    "lean": "4.32.0 (8c9756b28d64dab099da31a4c09229a9e6a2ef35)",
+    "lean": "4.35.0 (eb6cafb7290e8bd5f2937522d8d804f58f02bafc)",
     "bitwuzla": "0.11.1",
     "z3": "5.4.1"
   },
@@ -23,18 +28,23 @@
   "artifacts": {
     "zevmReleaseFast": {
       "path": "zig-out/bin/zevm",
-      "bytes": 14764504,
-      "sha256": "7f8b4639e015a03e231e063e26f7fa4f75fed3dd8f1e1f889174ce052fdaf3ad"
+      "bytes": 14780008,
+      "sha256": "22c2c6e2d78f5fcaa939706ec863b4ee89adbf0c2905bc0a0de32d3b85c2816a"
     },
     "zevmLightWasmReleaseSmall": {
       "path": "zig-out/npm/browser/zevm-light.wasm",
+      "wasmOpt": false,
       "rawBytes": 1728391,
       "gzip9Bytes": 461718,
-      "sha256": "d8de84fea988e6ebad31f94bec50cee936958488ab6fe12a34fa20adba75c84d"
+      "sha256": "d8de84fea988e6ebad31f94bec50cee936958488ab6fe12a34fa20adba75c84d",
+      "note": "Unoptimized Zig ReleaseSmall output (-Dwasm-opt=false); CI and release.yml apply Binaryen version_123 wasm-opt -Oz to reach 1,085,203 B raw / 451,905 B gzip-9."
     }
   },
-  "verificationCommand": "zig build dependency-preflight -- --zig-version 0.15.2 && zig build arch-purity-check && zig build test -Doptimize=ReleaseSafe && zig build verify-formal",
+  "verificationCommand": "zig fmt --check src/ build.zig && zig build dependency-preflight -- --zig-version 0.15.2 && zig build arch-purity-check && zig build test -Doptimize=ReleaseSafe && (cd spec/lean && lake clean) && zig build verify-formal && (cd spec/lean && lake env lean ZevmSpec/Audit.lean)",
   "gates": {
+    "zigFmtCheck": {
+      "status": "PASS"
+    },
     "dependencyPreflight": {
       "status": "PASS",
       "verifiedRepos": ["voltaire", "guillotine-mini", "guillotine"]
@@ -45,10 +55,11 @@
     "unitAndIntegrationTests": {
       "status": "PASS",
       "optimize": "ReleaseSafe",
-      "summary": "All 2,428 ReleaseSafe tests passed with 0 failures and 0 allocator leaks (std.testing.allocator)",
+      "summary": "All 2,430 ReleaseSafe tests passed with 0 failures and 0 allocator leaks (std.testing.allocator)",
       "highlights": [
         "All 8 deduplicated multi-chain execution classes (35 networks) tested with positive and negative execution probes plus MultiChainReusableEvm differential parity",
-        "NodeRuntime flat_lsm live sibling-reorg (2A -> 2B -> 2A) and post-eviction restart test verifying child 3B and FCU(2B) return SYNCING rather than false INVALID",
+        "NodeRuntime flat_lsm 4-phase persisted rewind integration test: non-canonical sibling newPayload eth_getLogs isolation, newPayload SYNCING without mutating persisted state, FCU finality-floor enforcement, FCU invalid-branch FlatDb rollback surviving cold reopen, and FCU valid persisted reorg surviving cold reopen",
+        "Fail-closed Era1 ommer validation test verifying missing ancestor headers, corrupt ancestor RLP bodies, and invalid ommer parent_hash rejection",
         "Non-tautological Pectra/Osaka requests_hash persistence test decoding raw DiskChainStore RLP via chain_import.decodeNextBlock",
         "FlatDb.ensureKnownTip unknown/evicted tip isolation test"
       ]
@@ -58,7 +69,10 @@
       "layers": {
         "layer1_lean4Specs": {
           "status": "PASS",
+          "leanVersion": "4.35.0",
           "directory": "spec/lean/ZevmSpec/",
+          "defaultTargets": ["ZevmSpec", "zevm-spec"],
+          "cleanBuildVerified": true,
           "theorems": 240,
           "sorryCount": 0,
           "customAxiomCount": 0,
@@ -75,8 +89,11 @@
         },
         "layer2_zeanZigAirToLean": {
           "status": "PASS",
+          "leanVersion": "4.35.0",
           "directory": "verify/lean/ZevmZean/",
-          "theorems": 29,
+          "declarations": 29,
+          "publicTheorems": 8,
+          "privateHelpers": 21,
           "sorryCount": 0,
           "customAxiomCount": 0,
           "breakdown": {
@@ -111,25 +128,28 @@
       "status": "PASS",
       "command": "python3 scripts/check-memory-audit.py --stats",
       "zigFilesScanned": 269,
-      "auditedScopes": 1622,
-      "allocFreeOps": 4547,
+      "auditedScopes": 1628,
+      "allocFreeOps": 4564,
       "ffiBoundarySymbols": 43,
       "proofTiers": {
-        "FV": 25,
-        "FUZZ": 1006,
-        "TEST": 1622,
-        "ARG": "1622/1622"
+        "FV": 24,
+        "FUZZ": 1011,
+        "TEST": 1628,
+        "ARG": "1628/1628"
       },
       "issues": 0
     },
     "fuzzCorpusTargets": {
-      "nativeStdTestingFuzzTargets": 117,
+      "nativeZigFuzzCallSites": 117,
+      "stdTestingFuzzCalls": 110,
+      "helperTFuzzCalls": 7,
       "srcTargets": 114,
-      "toolsTargets": 3
+      "toolsTargets": 3,
+      "fuzzUbuntuListEntries": 118
     }
   },
   "scopeBoundary": {
-    "formallyProved": "Pure mathematical, consensus-rule, fee/difficulty, RLP/E2Store framing, FlatDb layer/history indexing, PathTrie nibble/HP encoding, LSM block/bloom/compaction, txpool ordering, and Engine API framing kernels in spec/lean/ZevmSpec/, verify/lean/ZevmZean/, verify/smt/ (with 90 SHA-256 Zig source-body pins), and 35 compiled ReleaseFast LLVM 20 IR equivalence + UB/poison-free pairs in verify/zig/verify_exports.zig.",
+    "formallyProved": "Pure mathematical, consensus-rule, fee/difficulty, RLP/E2Store framing, FlatDb layer/history indexing, PathTrie nibble/HP encoding, LSM block/bloom/compaction, txpool ordering, and Engine API framing kernels in spec/lean/ZevmSpec/ (all 8 modules wired into default lake build + Audit.lean), verify/lean/ZevmZean/, verify/smt/ (with 90 SHA-256 Zig source-body pins), and 35 compiled ReleaseFast LLVM 20 IR equivalence + UB/poison-free pairs in verify/zig/verify_exports.zig.",
     "verifiedByDifferentialAndRuntimeTests": "Stateful EVM opcode/precompile execution via upstream evmts/guillotine (64-bit default) and evmts/guillotine-mini (32-bit/WASM + tracing), live Ethereum Mainnet block execution against Lighthouse CL, Geth differential state-root/receipt-root equivalence, P2P snap-sync and devp2p networking, and full allocator leak-freedom under std.testing.allocator."
   }
 }

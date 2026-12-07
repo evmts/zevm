@@ -17,6 +17,10 @@ const chain_import = @import("../chain_import.zig");
 const hardfork_schedule = @import("../hardfork_schedule.zig");
 const host_adapter = @import("../host_adapter.zig");
 const guillotine_mini = @import("guillotine_mini");
+const tx_encoding = @import("../transaction_encoding.zig");
+const genesis_mod = @import("../genesis.zig");
+const full_fallback = @import("../rpc/handlers/full_chain_fallback.zig");
+const block_query_handlers = @import("../rpc/handlers/block_query_handlers.zig");
 
 test "NodeRuntime flat_lsm commits blocks with bounded RAM, reopens in O(1), and executes with Guillotine" {
     if (comptime !runtime_full.enabled) return;
@@ -255,7 +259,6 @@ test "NodeRuntime flat_lsm cold reopen serves history, PathTrie EIP-1186 proofs,
     const history_index = @import("history_index.zig");
     const pathtrie = @import("../pathtrie/root.zig");
     const eth_read = @import("../rpc/handlers/eth_read.zig");
-    const block_query_handlers = @import("../rpc/handlers/block_query_handlers.zig");
     const p2p_chain = @import("../p2p/chain.zig");
     const eth68 = @import("../p2p/eth68.zig");
 
@@ -722,5 +725,344 @@ test "NodeRuntime flat_lsm handles live sibling reorg and returns SYNCING (never
         const fcu_2b = try rt.setEngineCanonicalHead(block2b.hash);
         try std.testing.expectEqual(runtime_mod.EnginePayloadImportStatus.syncing, fcu_2b.status);
         try std.testing.expectEqualSlices(u8, &block2a.hash, &rt.full.?.node.head_hash);
+    }
+}
+
+fn submitSignedLegacyCall(
+    allocator: std.mem.Allocator,
+    rt: *runtime_mod.NodeRuntime,
+    nonce: u64,
+    to: ?primitives.Address,
+    data: []const u8,
+) !void {
+    const dev_acct = genesis_mod.DEV_ACCOUNTS[0];
+    const unsigned = primitives.Transaction.LegacyTransaction{
+        .nonce = nonce,
+        .gas_price = 10_000_000_000,
+        .gas_limit = 500_000,
+        .to = to,
+        .value = 0,
+        .data = data,
+        .v = 0,
+        .r = [_]u8{0} ** 32,
+        .s = [_]u8{0} ** 32,
+    };
+    const signed = try tx_encoding.signLegacyTransaction(allocator, unsigned, dev_acct.private_key, rt.chain_id);
+    const raw = try tx_encoding.encodeLegacyTransactionEnvelope(allocator, signed);
+    defer allocator.free(raw);
+    const tx_hash = tx_encoding.transactionHash(raw);
+    try rt.pool.setNonce(dev_acct.address, nonce);
+    try rt.pool.add(allocator, .{
+        .sender = dev_acct.address,
+        .nonce = signed.nonce,
+        .gas_limit = signed.gas_limit,
+        .max_fee_per_gas = signed.gas_price,
+        .max_priority_fee_per_gas = signed.gas_price,
+        .hash = tx_hash,
+        .to = signed.to,
+        .value = signed.value,
+        .input = signed.data,
+        .raw = &.{},
+        .v = signed.v,
+        .r = signed.r,
+        .s = signed.s,
+    });
+}
+
+fn encodeTestBlockRlp(allocator: std.mem.Allocator, block: *const primitives.Block.Block) ![]u8 {
+    const hdr = try primitives.BlockHeader.rlpEncode(&block.header, allocator);
+    defer allocator.free(hdr);
+    const body = try runtime_full.queries.encodeBlockBodyRlp(allocator, block);
+    defer allocator.free(body);
+    return runtime_full.queries.assembleFullBlockRlp(allocator, hdr, body);
+}
+
+test "NodeRuntime flat_lsm persisted rewind: newPayload isolation, finality floor, invalid rollback, valid FCU reorg, and eth_getLogs isolation" {
+    if (comptime !runtime_full.enabled) return;
+    const allocator = std.testing.allocator;
+    const platform = @import("../platform/root.zig");
+
+    // Deploy an emitter contract in block 1 (CALLDATALOAD(0) PUSH1 0 PUSH1 0 LOG1 STOP),
+    // then fork at block 1:
+    //   Branch A: 1 -> 2A (emits topic 0xaa)
+    //   Branch B: 1 -> 2B (emits topic 0xbb) -> 3B (emits topic 0xcc)
+    //   Branch B_bad: 1 -> 2B -> 3B_bad (valid blockHash, corrupted state_root)
+    const emitter_init = "\x68\x60\x00\x35\x60\x00\x60\x00\xa1\x00\x60\x00\x52\x60\x09\x60\x17\xf3";
+    var topic_aa = [_]u8{0} ** 32;
+    topic_aa[31] = 0xaa;
+    var topic_bb = [_]u8{0} ** 32;
+    topic_bb[31] = 0xbb;
+    var topic_cc = [_]u8{0} ** 32;
+    topic_cc[31] = 0xcc;
+
+    var block1: primitives.Block.Block = undefined;
+    var block1_body: chain_import.OwnedBlockBody = undefined;
+    var block1_owned = false;
+    defer if (block1_owned) block1_body.deinit(allocator);
+
+    var block2a: primitives.Block.Block = undefined;
+    var block2a_body: chain_import.OwnedBlockBody = undefined;
+    var block2a_owned = false;
+    defer if (block2a_owned) block2a_body.deinit(allocator);
+
+    var block2b: primitives.Block.Block = undefined;
+    var block2b_body: chain_import.OwnedBlockBody = undefined;
+    var block2b_owned = false;
+    defer if (block2b_owned) block2b_body.deinit(allocator);
+
+    var block3b: primitives.Block.Block = undefined;
+    var block3b_body: chain_import.OwnedBlockBody = undefined;
+    var block3b_owned = false;
+    defer if (block3b_owned) block3b_body.deinit(allocator);
+
+    var block3b_bad: primitives.Block.Block = undefined;
+    var block3b_bad_body: chain_import.OwnedBlockBody = undefined;
+    var block3b_bad_owned = false;
+    defer if (block3b_bad_owned) block3b_bad_body.deinit(allocator);
+
+    const coinbase_a = primitives.Address{ .bytes = [_]u8{0x11} ** 20 };
+    const coinbase_b = primitives.Address{ .bytes = [_]u8{0x22} ** 20 };
+
+    {
+        var clock_a = platform.ManualClock{ .unix_seconds = 1_760_000_000 };
+        var svc_a = platform.PlatformServices.freestanding();
+        svc_a.clock = clock_a.clock();
+        var prod_a = try runtime_mod.NodeRuntime.init(allocator, .{ .platform = svc_a });
+        defer prod_a.deinit();
+
+        const gen_a = (try prod_a.blockchain.getBlockByNumber(0)).?;
+        prod_a.base_fee = try block_builder.expectedBaseFeePerGas(&gen_a.header);
+        try submitSignedLegacyCall(allocator, &prod_a, 0, null, emitter_init);
+        try prod_a.mineBlocks(1, 12);
+        block1 = (try prod_a.blockchain.getBlockByNumber(1)).?;
+        block1_body = try chain_import.cloneBlockBody(allocator, &block1);
+        block1_owned = true;
+
+        const emitter_addr = prod_a.receipt_index.getByBlockHash(block1.hash).?[0].contract_address.?;
+
+        prod_a.coinbase = coinbase_a;
+        const p1_hdr = block1.header;
+        prod_a.base_fee = try block_builder.expectedBaseFeePerGas(&p1_hdr);
+        try submitSignedLegacyCall(allocator, &prod_a, 1, emitter_addr, &topic_aa);
+        try prod_a.mineBlocks(1, 12);
+        block2a = (try prod_a.blockchain.getBlockByNumber(2)).?;
+        block2a_body = try chain_import.cloneBlockBody(allocator, &block2a);
+        block2a_owned = true;
+
+        var clock_b = platform.ManualClock{ .unix_seconds = 1_760_000_000 };
+        var svc_b = platform.PlatformServices.freestanding();
+        svc_b.clock = clock_b.clock();
+        var prod_b = try runtime_mod.NodeRuntime.init(allocator, .{ .platform = svc_b });
+        defer prod_b.deinit();
+
+        const gen_b = (try prod_b.blockchain.getBlockByNumber(0)).?;
+        prod_b.base_fee = try block_builder.expectedBaseFeePerGas(&gen_b.header);
+        try submitSignedLegacyCall(allocator, &prod_b, 0, null, emitter_init);
+        try prod_b.mineBlocks(1, 12);
+        prod_b.coinbase = coinbase_b;
+        prod_b.base_fee = try block_builder.expectedBaseFeePerGas(&p1_hdr);
+        try submitSignedLegacyCall(allocator, &prod_b, 1, emitter_addr, &topic_bb);
+        try prod_b.mineBlocks(1, 12);
+        block2b = (try prod_b.blockchain.getBlockByNumber(2)).?;
+        block2b_body = try chain_import.cloneBlockBody(allocator, &block2b);
+        block2b_owned = true;
+
+        prod_b.base_fee = try block_builder.expectedBaseFeePerGas(&block2b.header);
+        try submitSignedLegacyCall(allocator, &prod_b, 2, emitter_addr, &topic_cc);
+        try prod_b.mineBlocks(1, 12);
+        block3b = (try prod_b.blockchain.getBlockByNumber(3)).?;
+        block3b_body = try chain_import.cloneBlockBody(allocator, &block3b);
+        block3b_owned = true;
+
+        // Build 3B_bad: identical to 3B except corrupted state_root and recomputed header hash.
+        block3b_bad = block3b;
+        block3b_bad_body = try chain_import.cloneBlockBody(allocator, &block3b_bad);
+        block3b_bad_owned = true;
+        block3b_bad.header.state_root[0] ^= 0xff;
+        const bad_hdr_rlp = try primitives.BlockHeader.rlpEncode(&block3b_bad.header, allocator);
+        defer allocator.free(bad_hdr_rlp);
+        block3b_bad.hash = primitives.Hash.keccak256(bad_hdr_rlp);
+    }
+
+    const rlp_2b = try encodeTestBlockRlp(allocator, &block2b);
+    defer allocator.free(rlp_2b);
+    const rlp_3b = try encodeTestBlockRlp(allocator, &block3b);
+    defer allocator.free(rlp_3b);
+    const rlp_3b_bad = try encodeTestBlockRlp(allocator, &block3b_bad);
+    defer allocator.free(rlp_3b_bad);
+
+    const MapSource = struct {
+        b2b_hash: [32]u8,
+        b2b_rlp: []const u8,
+        b3b_hash: [32]u8,
+        b3b_rlp: []const u8,
+        b3b_bad_hash: [32]u8,
+        b3b_bad_rlp: []const u8,
+
+        fn fetch(ctx_raw: *anyopaque, alloc: std.mem.Allocator, hash: [32]u8) anyerror!?[]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx_raw));
+            if (std.mem.eql(u8, &hash, &self.b2b_hash)) return try alloc.dupe(u8, self.b2b_rlp);
+            if (std.mem.eql(u8, &hash, &self.b3b_hash)) return try alloc.dupe(u8, self.b3b_rlp);
+            if (std.mem.eql(u8, &hash, &self.b3b_bad_hash)) return try alloc.dupe(u8, self.b3b_bad_rlp);
+            return null;
+        }
+    };
+    var source_ctx = MapSource{
+        .b2b_hash = block2b.hash,
+        .b2b_rlp = rlp_2b,
+        .b3b_hash = block3b.hash,
+        .b3b_rlp = rlp_3b,
+        .b3b_bad_hash = block3b_bad.hash,
+        .b3b_bad_rlp = rlp_3b_bad,
+    };
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const datadir = try tmp.dir.realpathAlloc(allocator, ".");
+    defer allocator.free(datadir);
+
+    // Phase 1: Stage 1, 2A (canonical), then non-canonical sibling 2B.
+    // Verify `eth_getLogs` returns ONLY 2A's topic 0xaa (never corrupted by 2B!)
+    // and in-RAM `log_index`/`receipt_index` stay empty in flat_lsm mode.
+    {
+        var rt = try runtime_mod.NodeRuntime.init(allocator, .{
+            .datadir = datadir,
+            .storage_engine = .flat_lsm,
+            .cache_mb = 16,
+        });
+        defer rt.deinit();
+
+        try std.testing.expectEqual(runtime_mod.EnginePayloadImportStatus.valid, (try rt.importEnginePayloadBlock(block1, null)).status);
+        try std.testing.expectEqual(runtime_mod.EnginePayloadImportStatus.valid, (try rt.setEngineCanonicalHead(block1.hash)).status);
+        rt.setEngineFinalityHeads(block1.hash, block1.hash);
+
+        try std.testing.expectEqual(runtime_mod.EnginePayloadImportStatus.valid, (try rt.importEnginePayloadBlock(block2a, null)).status);
+        try std.testing.expectEqual(runtime_mod.EnginePayloadImportStatus.valid, (try rt.setEngineCanonicalHead(block2a.hash)).status);
+
+        // Stage non-canonical sibling 2B without promoting it.
+        try std.testing.expectEqual(runtime_mod.EnginePayloadImportStatus.valid, (try rt.importEnginePayloadBlock(block2b, null)).status);
+        try std.testing.expectEqual(@as(usize, 0), rt.log_index.logs.items.len);
+
+        var arena = std.heap.ArenaAllocator.init(allocator);
+        defer arena.deinit();
+        const ctx = block_query_handlers.BlockQueryContext{
+            .rt = &rt,
+            .blockchain = &rt.blockchain,
+            .receipt_index = &rt.receipt_index,
+            .log_index = &rt.log_index,
+        };
+        const rpc_val = try block_query_handlers.handleGetLogsFilterValue(
+            arena.allocator(),
+            arena.allocator(),
+            &ctx,
+            .{ .from_block = 2, .to_block = 2 },
+        );
+        try std.testing.expectEqual(@as(usize, 1), rpc_val.array.items.len);
+        const logs = try full_fallback.getLogs(arena.allocator(), &rt, .{ .from_block = 2, .to_block = 2 });
+        try std.testing.expectEqual(@as(usize, 1), logs.len);
+        try std.testing.expectEqualSlices(u8, &topic_aa, &logs[0].topics[0]);
+
+        // Also flush 2A to disk while keeping finalized = 1 (simulating persisted unfinalized head).
+        try rt.full.?.node.flushHead(true);
+    }
+
+    // Phase 2: Cold reopen at persisted head 2A (finalized = 1).
+    // Attach ancestor source serving 2B, 3B, 3B_bad.
+    //   (a) newPayload(3B) MUST return SYNCING and NEVER rewind persisted 2A or mutate canonical head.
+    //   (b) FCU(3B_bad) MUST fail validation and roll FlatDb back to 2A (verified before & after reopen!).
+    {
+        var rt = try runtime_mod.NodeRuntime.init(allocator, .{
+            .datadir = datadir,
+            .storage_engine = .flat_lsm,
+            .cache_mb = 16,
+        });
+        defer rt.deinit();
+        rt.engine_ancestor_source = .{ .ctx = @ptrCast(&source_ctx), .fetch = MapSource.fetch };
+
+        try std.testing.expectEqual(@as(u64, 2), rt.head_block_number);
+        try std.testing.expectEqual(@as(u64, 2), rt.full.?.node.flat.persistedMarker().number);
+        try std.testing.expectEqual(@as(u64, 1), rt.full.?.node.chain.finalized.?.number);
+
+        // (a) newPayload(3B) must NOT trigger persisted rewind.
+        const np_3b = try rt.importEnginePayloadBlock(block3b, null);
+        try std.testing.expectEqual(runtime_mod.EnginePayloadImportStatus.syncing, np_3b.status);
+        try std.testing.expectEqual(@as(u64, 2), rt.head_block_number);
+        try std.testing.expectEqualSlices(u8, &block2a.hash, &rt.full.?.node.head_hash);
+        try std.testing.expectEqual(@as(u64, 2), rt.full.?.node.flat.persistedMarker().number);
+
+        // (b) FCU(3B_bad) attempts rewind, catches state_root mismatch, and rolls FlatDb completely back to 2A!
+        const fcu_bad = try rt.setEngineCanonicalHead(block3b_bad.hash);
+        try std.testing.expectEqual(runtime_mod.EnginePayloadImportStatus.invalid, fcu_bad.status);
+        try std.testing.expectEqual(@as(u64, 2), rt.head_block_number);
+        try std.testing.expectEqualSlices(u8, &block2a.hash, &rt.full.?.node.head_hash);
+        try std.testing.expectEqual(@as(u64, 2), rt.full.?.node.flat.persistedMarker().number);
+        try std.testing.expectEqualSlices(u8, &block2a.hash, &rt.full.?.node.flat.persistedMarker().hash);
+        try std.testing.expectEqual(@as(u64, 1), rt.full.?.node.chain.finalized.?.number);
+    }
+
+    // Phase 3: Reopen after failed FCU rollback -> confirm 2A head, finality, persisted state, and 0xaa logs survive!
+    // Then test:
+    //   (c) FCU(3B) when finalized = 2A MUST be rejected (cannot rewind below finality).
+    //   (d) Reset finalized = 1 on a fresh check, then FCU(3B) MUST rewind 2A->1, validate 2B+3B,
+    //       promote 3B, serve 0xbb & 0xcc logs (never 0xaa), and survive cold reopen!
+    {
+        var rt = try runtime_mod.NodeRuntime.init(allocator, .{
+            .datadir = datadir,
+            .storage_engine = .flat_lsm,
+            .cache_mb = 16,
+        });
+        defer rt.deinit();
+        rt.engine_ancestor_source = .{ .ctx = @ptrCast(&source_ctx), .fetch = MapSource.fetch };
+
+        try std.testing.expectEqual(@as(u64, 2), rt.head_block_number);
+        try std.testing.expectEqualSlices(u8, &block2a.hash, &rt.full.?.node.head_hash);
+        try std.testing.expectEqual(@as(u64, 1), rt.full.?.node.chain.finalized.?.number);
+
+        var arena = std.heap.ArenaAllocator.init(allocator);
+        defer arena.deinit();
+        const logs_2a = try full_fallback.getLogs(arena.allocator(), &rt, .{ .from_block = 2, .to_block = 2 });
+        try std.testing.expectEqual(@as(usize, 1), logs_2a.len);
+        try std.testing.expectEqualSlices(u8, &topic_aa, &logs_2a[0].topics[0]);
+
+        // (c) Rewind below incoming FCU finalized=2A must be refused!
+        var fin_session = runtime_mod.NodeRuntime.ForkchoiceRewindSession{};
+        defer fin_session.deinitAndRollbackIfUncommitted(&rt);
+        const blocked = try rt.prepareEngineForkchoiceHead(block3b.hash, block2a.hash, &fin_session);
+        try std.testing.expect(blocked == null);
+        try std.testing.expectEqualSlices(u8, &block2a.hash, &rt.full.?.node.head_hash);
+        try std.testing.expectEqual(@as(u64, 2), rt.full.?.node.flat.persistedMarker().number);
+
+        // (d) Valid FCU(3B) above finalized=1 rewinds 2A->1, validates 2B+3B, and promotes 3B!
+        const fcu_good = try rt.setEngineCanonicalHead(block3b.hash);
+        try std.testing.expectEqual(runtime_mod.EnginePayloadImportStatus.valid, fcu_good.status);
+        try std.testing.expectEqual(@as(u64, 3), rt.head_block_number);
+        try std.testing.expectEqualSlices(u8, &block3b.hash, &rt.full.?.node.head_hash);
+        try std.testing.expectEqual(@as(u64, 1), rt.full.?.node.chain.finalized.?.number);
+
+        const logs_b = try full_fallback.getLogs(arena.allocator(), &rt, .{ .from_block = 2, .to_block = 3 });
+        try std.testing.expectEqual(@as(usize, 2), logs_b.len);
+        try std.testing.expectEqualSlices(u8, &topic_bb, &logs_b[0].topics[0]);
+        try std.testing.expectEqualSlices(u8, &topic_cc, &logs_b[1].topics[0]);
+    }
+
+    // Phase 4: Cold reopen after successful persisted FCU rewind -> head=3B, finalized=1, logs 0xbb & 0xcc!
+    {
+        var rt = try runtime_mod.NodeRuntime.init(allocator, .{
+            .datadir = datadir,
+            .storage_engine = .flat_lsm,
+            .cache_mb = 16,
+        });
+        defer rt.deinit();
+
+        try std.testing.expectEqual(@as(u64, 3), rt.head_block_number);
+        try std.testing.expectEqualSlices(u8, &block3b.hash, &rt.full.?.node.head_hash);
+        try std.testing.expectEqual(@as(u64, 1), rt.full.?.node.chain.finalized.?.number);
+
+        var arena = std.heap.ArenaAllocator.init(allocator);
+        defer arena.deinit();
+        const logs_b = try full_fallback.getLogs(arena.allocator(), &rt, .{ .from_block = 2, .to_block = 3 });
+        try std.testing.expectEqual(@as(usize, 2), logs_b.len);
+        try std.testing.expectEqualSlices(u8, &topic_bb, &logs_b[0].topics[0]);
+        try std.testing.expectEqualSlices(u8, &topic_cc, &logs_b[1].topics[0]);
     }
 }

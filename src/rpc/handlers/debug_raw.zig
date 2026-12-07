@@ -106,10 +106,13 @@ pub fn handleGetRawTransaction(
         }
     }
     if (comptime runtime_full.enabled) {
-        var scratch = std.heap.ArenaAllocator.init(allocator);
-        defer scratch.deinit();
-        if (try full_fallback.getRawTxByHash(scratch.allocator(), rt, tx_hash)) |raw| {
-            return hexBytes(allocator, raw);
+        if (rt.full != null) {
+            var scratch = std.heap.ArenaAllocator.init(allocator);
+            defer scratch.deinit();
+            if (try full_fallback.getRawTxByHash(scratch.allocator(), rt, tx_hash)) |raw| {
+                return hexBytes(allocator, raw);
+            }
+            return .null;
         }
     }
 

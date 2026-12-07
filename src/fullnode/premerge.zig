@@ -18,6 +18,7 @@ pub const Error = error{
     DuplicateOmmer,
     InvalidOmmerNumber,
     InvalidOmmerHash,
+    InvalidOmmerParent,
     InvalidOmmerDifficulty,
     InvalidOmmerGasLimit,
     InvalidOmmerTimestamp,
@@ -69,7 +70,10 @@ pub fn validatePreMergeHeader(
 /// Validates Yellow Paper ommer rules for a pre-Merge block body:
 /// - at most 2 ommers per block
 /// - no duplicate ommer hashes in the same block
-/// - each ommer's block number lies within `[block_number - 6, block_number - 1]`
+/// - each ommer's block number lies within `[max(1, block_number - 6), block_number - 1]`
+/// - `ancestor_hashes[k]` is the canonical block hash at height `block_number - (k + 1)`
+///   for `k in 0..min(7, block_number)`; each ommer's `parent_hash` MUST equal
+///   `ancestor_hashes[block_number - ommer.number]` (the canonical ancestor at `ommer.number - 1`)
 /// - each ommer is not an ancestor block hash or already-included ommer hash
 pub fn validateOmmers(
     block_number: u64,
@@ -82,8 +86,15 @@ pub fn validateOmmers(
     if (ommers.len != ommer_hashes.len) return error.InvalidOmmerHash;
 
     for (ommers, ommer_hashes, 0..) |ommer, ommer_hash, idx| {
-        if (ommer.number >= block_number) return error.InvalidOmmerNumber;
-        if (block_number - ommer.number > max_ommer_depth) return error.InvalidOmmerNumber;
+        if (ommer.number == 0 or ommer.number >= block_number) return error.InvalidOmmerNumber;
+        const depth = block_number - ommer.number;
+        if (depth > max_ommer_depth) return error.InvalidOmmerNumber;
+        // Parent height is `ommer.number - 1 == block_number - (depth + 1)`, which sits
+        // at index `depth` in `ancestor_hashes` (`ancestor_hashes[0]` is `block_number - 1`).
+        if (depth >= ancestor_hashes.len) return error.InvalidOmmerParent;
+        if (!std.mem.eql(u8, &ommer.parent_hash, &ancestor_hashes[depth])) {
+            return error.InvalidOmmerParent;
+        }
         for (ommer_hashes[0..idx]) |prev_hash| {
             if (std.mem.eql(u8, &prev_hash, &ommer_hash)) return error.DuplicateOmmer;
         }
@@ -127,12 +138,23 @@ test "validatePreMergeHeader enforces Frontier/Homestead difficulty and DAO extr
     try validatePreMergeHeader(&child, &parent, hardfork_schedule.MAINNET_CHAIN_CONFIG, 11_155_111);
 }
 
-test "validateOmmers enforces count, depth, uniqueness, and ancestor exclusion" {
-    const uncle1 = primitives.BlockBody.UncleHeader{ .beneficiary = primitives.Address.ZERO_ADDRESS, .number = 95 };
-    const uncle2 = primitives.BlockBody.UncleHeader{ .beneficiary = primitives.Address.ZERO_ADDRESS, .number = 99 };
+test "validateOmmers enforces count, depth, parent hash, uniqueness, and ancestor exclusion" {
+    // anc[k] = canonical block hash at height 100 - (k + 1): anc[0]=#99, ..., anc[6]=#93.
+    const anc = [_][32]u8{
+        [_]u8{0x99} ** 32, // #99
+        [_]u8{0x98} ** 32, // #98
+        [_]u8{0x97} ** 32, // #97
+        [_]u8{0x96} ** 32, // #96
+        [_]u8{0x95} ** 32, // #95
+        [_]u8{0x94} ** 32, // #94
+        [_]u8{0x93} ** 32, // #93
+    };
+    // uncle1 at #94 (depth 6) must have parent #93 = anc[6].
+    const uncle1 = primitives.BlockBody.UncleHeader{ .parent_hash = anc[6], .beneficiary = primitives.Address.ZERO_ADDRESS, .number = 94 };
+    // uncle2 at #99 (depth 1) must have parent #98 = anc[1].
+    const uncle2 = primitives.BlockBody.UncleHeader{ .parent_hash = anc[1], .beneficiary = primitives.Address.ZERO_ADDRESS, .number = 99 };
     const h1 = [_]u8{1} ** 32;
     const h2 = [_]u8{2} ** 32;
-    const anc = [_][32]u8{[_]u8{9} ** 32};
 
     try validateOmmers(100, &.{ uncle1, uncle2 }, &.{ h1, h2 }, &anc, &.{});
     try std.testing.expectError(error.TooManyOmmers, validateOmmers(100, &.{ uncle1, uncle2, uncle1 }, &.{ h1, h2, h1 }, &anc, &.{}));
@@ -140,6 +162,15 @@ test "validateOmmers enforces count, depth, uniqueness, and ancestor exclusion" 
     try std.testing.expectError(error.OmmerIsAncestor, validateOmmers(100, &.{uncle1}, &.{anc[0]}, &anc, &.{}));
     try std.testing.expectError(error.OmmerAlreadyIncluded, validateOmmers(100, &.{uncle1}, &.{h1}, &anc, &.{h1}));
 
-    const too_old = primitives.BlockBody.UncleHeader{ .beneficiary = primitives.Address.ZERO_ADDRESS, .number = 93 };
+    // Wrong parent hash (pointing at #98 instead of #93 for a #94 uncle) rejected.
+    var bad_parent = uncle1;
+    bad_parent.parent_hash = anc[1];
+    try std.testing.expectError(error.InvalidOmmerParent, validateOmmers(100, &.{bad_parent}, &.{h1}, &anc, &.{}));
+    // Incomplete ancestor slice fails closed.
+    try std.testing.expectError(error.InvalidOmmerParent, validateOmmers(100, &.{uncle1}, &.{h1}, anc[0..6], &.{}));
+
+    const too_old = primitives.BlockBody.UncleHeader{ .parent_hash = anc[6], .beneficiary = primitives.Address.ZERO_ADDRESS, .number = 93 };
     try std.testing.expectError(error.InvalidOmmerNumber, validateOmmers(100, &.{too_old}, &.{h1}, &anc, &.{}));
+    const genesis_ommer = primitives.BlockBody.UncleHeader{ .parent_hash = anc[0], .beneficiary = primitives.Address.ZERO_ADDRESS, .number = 0 };
+    try std.testing.expectError(error.InvalidOmmerNumber, validateOmmers(2, &.{genesis_ommer}, &.{h1}, anc[0..2], &.{}));
 }

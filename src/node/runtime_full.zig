@@ -23,6 +23,7 @@ const prewarmer_mod = if (enabled) @import("../prewarm/prewarmer.zig") else stru
 const evm_backend = if (enabled) @import("../evm_backend.zig") else struct {};
 const block_builder = if (enabled) @import("../block_builder.zig") else struct {};
 const blob_fee = if (enabled) @import("../blob_fee.zig") else struct {};
+const chain_import = if (enabled) @import("../chain_import.zig") else struct {};
 const state_manager = if (enabled) @import("state-manager") else struct {};
 pub const queries = if (enabled) @import("runtime_full_queries.zig") else struct {};
 pub const state_backend = if (enabled) @import("../fullnode/state_backend.zig") else struct {};
@@ -345,12 +346,28 @@ pub fn promoteEngineHead(
         }
     }
 
+    // Reject any reorg that would disconnect the finalized canonical block.
+    if (host.node.chain.finalized) |fin| {
+        if (head_number < fin.number) return error.FinalizedRewindForbidden;
+        if (common_ancestor_num) |ca| {
+            if (ca < fin.number) return error.FinalizedRewindForbidden;
+        }
+    }
+
+    const next_safe: ?chain_store.BlockPointer = if (host.node.chain.safe) |s| blk: {
+        const safe_disconnected = if (common_ancestor_num) |ca|
+            s.number > ca and (s.number > head_number or !std.mem.eql(u8, &s.hash, &head_hash))
+        else
+            s.number > head_number;
+        break :blk if (safe_disconnected) host.node.chain.finalized else s;
+    } else null;
+
     try host.node.chain.promoteCanonicalChain(
         rev_new.items,
         disconnected.items,
         if (previous_head_hash != null) previous_head_number else null,
         .{ .number = head_number, .hash = head_hash },
-        host.node.chain.safe,
+        next_safe,
         host.node.chain.finalized,
         false,
     );
@@ -362,39 +379,84 @@ pub fn promoteEngineHead(
     if (host.node.flat.layers.count() >= host.node.options.max_unpersisted_layers) {
         try host.node.flushRetainingWindow(false);
     }
+    pruneRamBlocks(rt, host);
 }
 
-/// Rewinds `FullNode`'s persisted state (and canonical chain pointers) back to
-/// an existing canonical ancestor `target_number`/`target_hash` using `FlatDb`'s
-/// reverse pre-image history. Every unwound block's `PathTrie` root is verified
-/// against the stored canonical header `state_root` before writing to disk.
-pub fn rewindPersistedTo(
+/// Snapshot captured before temporarily rewinding `FlatDb` state during an
+/// Engine API `forkchoiceUpdated` branch validation. `DiskChainStore` canonical
+/// pointers, `head`, `safe`, `finalized`, `tx_index`, and `log_blooms` are NOT
+/// mutated until the candidate branch validates and passes ancestry checks.
+/// If candidate validation or ancestry fails, `rollbackPersistedRewind` replays
+/// `old_blocks` back into `FlatDb` and restores `old_persisted` + `old_head`.
+pub const PersistedRewindSnapshot = if (enabled) struct {
+    allocator: std.mem.Allocator,
+    old_persisted_number: u64,
+    old_persisted_hash: [32]u8,
+    old_head_number: u64,
+    old_head_hash: [32]u8,
+    target_number: u64,
+    target_hash: [32]u8,
+    old_blocks: std.ArrayListUnmanaged(chain_import.DecodedBlock) = .empty,
+    active: bool = true,
+
+    pub fn deinit(self: *PersistedRewindSnapshot) void {
+        for (self.old_blocks.items) |*blk| blk.deinit(self.allocator);
+        self.old_blocks.deinit(self.allocator);
+        self.active = false;
+    }
+} else struct {
+    pub fn deinit(_: *@This()) void {}
+};
+
+/// Temporarily rewinds ONLY `FlatDb` persisted state back to canonical ancestor
+/// `target_number`/`target_hash` (`target_number >= max(finalized, min_allowed_number)`),
+/// preserving `DiskChainStore` canonical head/finality/indices untouched and
+/// capturing `old_blocks` so any subsequent validation failure can roll back
+/// `FlatDb` completely.
+pub fn beginPersistedRewind(
     rt: *runtime_mod.NodeRuntime,
     target_number: u64,
     target_hash: [32]u8,
-) !void {
+    min_allowed_number: u64,
+) !PersistedRewindSnapshot {
     if (comptime !enabled) return error.DataDirUnsupportedMode;
     const host = rt.full orelse return error.DataDirUnsupportedMode;
     const old_persisted = host.node.flat.persistedMarker();
     if (target_number >= old_persisted.number) return error.BlockOutOfRange;
+    if (target_number < min_allowed_number) return error.FinalizedRewindForbidden;
+    if (host.node.chain.finalized) |fin| {
+        if (target_number < fin.number) return error.FinalizedRewindForbidden;
+    }
     if (!host.node.flat.historyCovers(target_number)) return error.HistoryPruned;
     const expected_canon = (try host.node.chain.getCanonicalHash(target_number)) orelse return error.MissingBlock;
     if (!std.mem.eql(u8, &expected_canon, &target_hash)) return error.UnknownLayerTarget;
 
+    const old_head_number = @max(host.node.head_number, old_persisted.number);
+    const old_head_hash = if (host.node.head_number >= old_persisted.number) host.node.head_hash else old_persisted.hash;
+
+    var snapshot = PersistedRewindSnapshot{
+        .allocator = rt.allocator,
+        .old_persisted_number = old_persisted.number,
+        .old_persisted_hash = old_persisted.hash,
+        .old_head_number = old_head_number,
+        .old_head_hash = old_head_hash,
+        .target_number = target_number,
+        .target_hash = target_hash,
+    };
+    errdefer snapshot.deinit();
+
+    // Load every old canonical block `(target_number + 1 ..= old_head_number)`
+    // BEFORE mutating `FlatDb` so rollback is guaranteed to have full block data.
+    var n: u64 = target_number + 1;
+    while (n <= old_head_number) : (n += 1) {
+        const canon_hash = (try host.node.chain.getCanonicalHash(n)) orelse return error.MissingBlock;
+        const decoded = (try queries.loadBlockByNumberAndHash(rt.allocator, &host.node.chain, n, canon_hash)) orelse return error.MissingBlock;
+        try snapshot.old_blocks.append(rt.allocator, decoded);
+    }
+
     var arena_state = std.heap.ArenaAllocator.init(rt.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-
-    const old_head_number = @max(host.node.head_number, old_persisted.number);
-    var disconnected = std.ArrayListUnmanaged([32]u8).empty;
-    var n: u64 = target_number + 1;
-    while (n <= old_head_number) : (n += 1) {
-        const old_hash = (try host.node.chain.getCanonicalHash(n)) orelse continue;
-        if (try loadLocalOrDiskBlock(arena, rt, host, n, old_hash)) |old_blk| {
-            const old_txs = try queries.collectTxHashes(arena, &old_blk);
-            try disconnected.appendSlice(arena, old_txs);
-        }
-    }
 
     while (host.node.flat.persistedMarker().number > target_number) {
         const prev_num = host.node.flat.persistedMarker().number - 1;
@@ -406,38 +468,96 @@ pub fn rewindPersistedTo(
         return error.InvalidStateRoot;
     }
 
-    try host.node.chain.promoteCanonicalChain(
-        &.{},
-        disconnected.items,
-        old_head_number,
-        .{ .number = target_number, .hash = target_hash },
-        if (host.node.chain.safe) |s| (if (s.number <= target_number) s else null) else null,
-        if (host.node.chain.finalized) |f| (if (f.number <= target_number) f else null) else null,
-        true,
-    );
-
-    host.node.head_hash = target_hash;
-    host.node.head_number = target_number;
-    rt.head_block_number = target_number;
-    rt.state.resetOverlay();
-    host.node.attachStateManager(&rt.state, target_hash);
-
     _ = try ensureLocalBlock(rt, target_hash);
-    if (rt.blockchain.getBlockLocal(target_hash)) |target_blk| {
-        try rt.blockchain.block_store.canonical_chain.put(target_number, target_hash);
-        rt.blockchain.block_store.cached_head = target_number;
-        rt.blockchain.block_store.cached_head_count = rt.blockchain.block_store.canonical_chain.count();
-        rt.head_block_timestamp = target_blk.header.timestamp;
-    }
-    var prune_n: u64 = target_number + 1;
-    while (prune_n <= old_head_number) : (prune_n += 1) {
-        _ = rt.blockchain.block_store.canonical_chain.remove(prune_n);
-    }
     log.warn(.rpc, "flatdb_persisted_rewound from={} to={} hash=0x{x}", .{
         old_persisted.number,
         target_number,
         target_hash,
     });
+    return snapshot;
+}
+
+/// Restores `FlatDb` back to `snapshot.old_persisted` + `snapshot.old_head`
+/// after a candidate forkchoice branch failed validation or ancestry checks.
+pub fn rollbackPersistedRewind(
+    rt: *runtime_mod.NodeRuntime,
+    snapshot: *PersistedRewindSnapshot,
+) !void {
+    if (comptime !enabled) return;
+    if (!snapshot.active) return;
+    const host = rt.full orelse return;
+
+    // Discard any unpromoted candidate layers above `target`.
+    try host.node.flat.reloadPersisted();
+
+    for (snapshot.old_blocks.items) |*decoded| {
+        try rt.replayBlockIntoFlatLayer(decoded.block, decoded.owned_body.requests_hash);
+        if (decoded.block.header.number == snapshot.old_persisted_number) {
+            try host.node.flat.flushTo(snapshot.old_persisted_hash, true);
+        }
+    }
+
+    host.node.head_hash = snapshot.old_head_hash;
+    host.node.head_number = snapshot.old_head_number;
+    rt.head_block_number = snapshot.old_head_number;
+    rt.state.resetOverlay();
+    host.node.attachStateManager(&rt.state, snapshot.old_head_hash);
+    snapshot.active = false;
+
+    log.warn(.rpc, "flatdb_persisted_rewind_rolled_back persisted={} head={}", .{
+        snapshot.old_persisted_number,
+        snapshot.old_head_number,
+    });
+}
+
+/// Keeps `rt.blockchain` and `rt.owned_block_bodies` bounded in `flat_lsm` mode
+/// by pruning blocks strictly older than `min(persisted, head) - 128` that are
+/// no longer active in `FlatDb.layers` or pinned by `safe`/`finalized`. All
+/// older blocks remain queryable on demand from `DiskChainStore`.
+pub fn pruneRamBlocks(rt: *runtime_mod.NodeRuntime, host: *FullNodeHost) void {
+    if (comptime !enabled) return;
+    const max_retained_bodies: usize = 256;
+    const recent_window: u64 = 128;
+    if (rt.owned_block_bodies.items.len <= max_retained_bodies) return;
+
+    const anchor = @min(host.node.flat.persistedMarker().number, rt.head_block_number);
+    const keep_floor = anchor -| recent_window;
+    if (keep_floor == 0) return;
+
+    var i: usize = 0;
+    while (i < rt.owned_block_bodies.items.len) {
+        const entry = &rt.owned_block_bodies.items[i];
+        if (std.mem.allEqual(u8, &entry.block_hash, 0)) {
+            i += 1;
+            continue;
+        }
+        const blk = rt.blockchain.block_store.blocks.get(entry.block_hash) orelse {
+            var removed = rt.owned_block_bodies.swapRemove(i);
+            removed.deinit(rt.allocator);
+            continue;
+        };
+        const pinned_safe = if (rt.engine_safe_hash) |sh| std.mem.eql(u8, &sh, &blk.hash) else false;
+        const pinned_fin = if (rt.engine_finalized_hash) |fh| std.mem.eql(u8, &fh, &blk.hash) else false;
+        const keep = blk.header.number == 0 or
+            blk.header.number >= keep_floor or
+            host.node.flat.layers.contains(blk.hash) or
+            pinned_safe or
+            pinned_fin;
+        if (keep) {
+            i += 1;
+            continue;
+        }
+        _ = rt.blockchain.block_store.blocks.remove(blk.hash);
+        _ = rt.blockchain.block_store.orphans.remove(blk.hash);
+        if (rt.blockchain.block_store.canonical_chain.get(blk.header.number)) |ch| {
+            if (std.mem.eql(u8, &ch, &blk.hash)) {
+                _ = rt.blockchain.block_store.canonical_chain.remove(blk.header.number);
+                rt.blockchain.block_store.cached_head_count = rt.blockchain.block_store.canonical_chain.count();
+            }
+        }
+        var removed = rt.owned_block_bodies.swapRemove(i);
+        removed.deinit(rt.allocator);
+    }
 }
 
 /// Persists `safe` and `finalized` forkchoice pointers in `DiskChainStore` and

@@ -2992,6 +2992,36 @@ pub const NodeRuntime = struct {
         };
     }
 
+    pub const ForkchoiceRewindSession = struct {
+        snapshot: if (full_node_enabled) ?runtime_full.PersistedRewindSnapshot else void = if (full_node_enabled) null else {},
+        committed: bool = false,
+
+        pub fn commit(self: *ForkchoiceRewindSession) void {
+            self.committed = true;
+            if (comptime full_node_enabled) {
+                if (self.snapshot) |*snap| {
+                    snap.active = false;
+                    snap.deinit();
+                    self.snapshot = null;
+                }
+            }
+        }
+
+        pub fn deinitAndRollbackIfUncommitted(self: *ForkchoiceRewindSession, rt: *NodeRuntime) void {
+            if (comptime full_node_enabled) {
+                if (self.snapshot) |*snap| {
+                    if (!self.committed and snap.active) {
+                        runtime_full.rollbackPersistedRewind(rt, snap) catch |err| {
+                            log.err(.rpc, "flatdb_persisted_rewind_rollback_failed error={s}", .{@errorName(err)});
+                        };
+                    }
+                    snap.deinit();
+                    self.snapshot = null;
+                }
+            }
+        }
+    };
+
     fn hasExecutableState(self: *const NodeRuntime, block: primitives.Block.Block) bool {
         if (comptime full_node_enabled) {
             if (self.full) |host| {
@@ -3001,11 +3031,39 @@ pub const NodeRuntime = struct {
         return true;
     }
 
-    fn canRewindPersistedTo(self: *NodeRuntime, block: primitives.Block.Block) !bool {
+    fn persistedFinalityFloor(self: *NodeRuntime, fcu_finalized_hash: ?[32]u8) !u64 {
+        var floor: u64 = 0;
+        if (comptime full_node_enabled) {
+            if (self.full) |host| {
+                if (host.node.chain.finalized) |fin| {
+                    floor = @max(floor, fin.number);
+                }
+            }
+        }
+        if (self.engineFinalizedBlockNumber()) |fin_num| {
+            floor = @max(floor, fin_num);
+        }
+        if (fcu_finalized_hash) |fh| {
+            if (self.blockchain.getBlockLocal(fh)) |blk| {
+                floor = @max(floor, blk.header.number);
+            } else if (comptime !light_only_build) {
+                if (try runtime_full.ensureLocalBlock(self, fh)) |blk| {
+                    floor = @max(floor, blk.header.number);
+                }
+            }
+        }
+        return floor;
+    }
+
+    fn canRewindPersistedTo(self: *NodeRuntime, block: primitives.Block.Block, min_allowed_number: u64) !bool {
         if (comptime full_node_enabled) {
             if (self.full) |host| {
                 const persisted = host.node.flat.persistedMarker();
                 if (block.header.number >= persisted.number) return false;
+                if (block.header.number < min_allowed_number) return false;
+                if (host.node.chain.finalized) |fin| {
+                    if (block.header.number < fin.number) return false;
+                }
                 if (!host.node.flat.historyCovers(block.header.number)) return false;
                 const canon = (try host.node.chain.getCanonicalHash(block.header.number)) orelse return false;
                 return std.mem.eql(u8, &canon, &block.hash);
@@ -3014,8 +3072,134 @@ pub const NodeRuntime = struct {
         return false;
     }
 
-    fn importEngineMissingAncestors(self: *NodeRuntime, missing_hash: [32]u8) anyerror!bool {
-        if (self.engine_sync_fallback_url == null and self.engine_ancestor_source == null) return false;
+    fn isCanonicalBlockOnDisk(self: *NodeRuntime, block: primitives.Block.Block) !bool {
+        if (comptime full_node_enabled) {
+            if (self.full) |host| {
+                const canon = (try host.node.chain.getCanonicalHash(block.header.number)) orelse return false;
+                return std.mem.eql(u8, &canon, &block.hash);
+            }
+        }
+        return false;
+    }
+
+    /// Re-executes a known historical canonical block directly onto `FlatDb`'s
+    /// active layer tree without mutating `DiskChainStore`, used when rolling
+    /// back a failed FCU persisted rewind.
+    pub fn replayBlockIntoFlatLayer(
+        self: *NodeRuntime,
+        block: primitives.Block.Block,
+        requests_hash: ?[32]u8,
+    ) !void {
+        if (comptime !full_node_enabled) return;
+        const host = self.full orelse return;
+        var replay_sm = try state_manager.StateManager.init(self.allocator, null);
+        defer replay_sm.deinit();
+        host.node.attachStateManager(&replay_sm, block.header.parent_hash);
+        defer host.node.attachStateManager(&self.state, host.node.head_hash);
+
+        const fork_at_block = hardfork_schedule.resolveHardforkWithConfig(
+            self.hardfork_config,
+            block.header.number,
+            block.header.timestamp,
+        );
+        var hook_ctx = runtime_full.PreviewRootHookCtx{
+            .host = host,
+            .parent_hash = block.header.parent_hash,
+            .prune_empty = fork_at_block.isAtLeast(.SPURIOUS_DRAGON),
+            .capture_layer = true,
+            .block_number = block.header.number,
+            .block_hash = block.hash,
+        };
+        defer hook_ctx.deinit();
+
+        var recent_hashes: [256][32]u8 = undefined;
+        const precomputed_recent_hashes: ?[]const [32]u8 = if (block.header.number > 0)
+            try self.recentBlockHashesFromTip(block.header.parent_hash, &recent_hashes)
+        else
+            null;
+
+        var temp_receipt_index = receipt_index_mod.ReceiptIndex.init(self.allocator);
+        defer temp_receipt_index.deinit(self.allocator);
+        var temp_log_index = log_index_mod.LogIndex.init();
+        defer temp_log_index.deinit(self.allocator);
+
+        _ = try materializeImportedBlock(
+            self.allocator,
+            &replay_sm,
+            &self.blockchain,
+            &temp_receipt_index,
+            &temp_log_index,
+            self.chain_id,
+            self.hardfork_config,
+            self.blob_base_fee,
+            block,
+            .{
+                .backend = self.evm_backend,
+                .strict = true,
+                .validate_tx_chain_id = true,
+                .requests_hash = requests_hash,
+                .require_system_contracts = self.genesis_alloc_path != null,
+                .reusable_evm = &self.reusable_evm,
+                .pq_precompiles = self.post_quantum.enable_pq_precompiles,
+                .precomputed_recent_hashes = precomputed_recent_hashes,
+                .state_root_hook = hook_ctx.hook(),
+            },
+        );
+        var layer = hook_ctx.takeLayer() orelse return error.InvalidStateRoot;
+        errdefer layer.deinit();
+        if (!std.mem.eql(u8, &layer.state_root, &block.header.state_root)) {
+            return error.InvalidStateRoot;
+        }
+        try host.node.flat.pushLayer(layer);
+    }
+
+    /// Resolves `head_hash` for an Engine API `forkchoiceUpdated` call, performing
+    /// an FCU-authorized atomic persisted rewind (bounded by finality) when
+    /// switching onto a branch rooted below `FlatDb.persistedMarker()`. Canonical
+    /// pointers in `DiskChainStore` remain untouched until candidate validation
+    /// and forkchoice ancestry succeed; any failure rolls `FlatDb` back cleanly.
+    pub fn prepareEngineForkchoiceHead(
+        self: *NodeRuntime,
+        head_hash: [32]u8,
+        fcu_finalized_hash: ?[32]u8,
+        session: *ForkchoiceRewindSession,
+    ) !?primitives.Block.Block {
+        const local = self.blockchain.getBlockLocal(head_hash) orelse
+            (if (comptime !light_only_build) try runtime_full.ensureLocalBlock(self, head_hash) else null);
+        if (local) |blk| {
+            const current_head_hash = self.blockchain.getCanonicalHash(self.head_block_number);
+            const already_current = if (current_head_hash) |h| std.mem.eql(u8, &h, &head_hash) else false;
+            if (already_current or self.hasExecutableState(blk)) return blk;
+        }
+
+        const finality_floor = try self.persistedFinalityFloor(fcu_finalized_hash);
+        if (local) |blk| {
+            if (try self.canRewindPersistedTo(blk, finality_floor)) {
+                if (comptime full_node_enabled) {
+                    session.snapshot = try runtime_full.beginPersistedRewind(self, blk.header.number, blk.hash, finality_floor);
+                    return blk;
+                }
+            }
+        }
+
+        const imported = try self.importEngineMissingAncestors(head_hash, true, finality_floor, session);
+        if (!imported) return null;
+        const resolved = self.blockchain.getBlockLocal(head_hash) orelse
+            (if (comptime !light_only_build) try runtime_full.ensureLocalBlock(self, head_hash) else null) orelse
+            return null;
+        if (!self.hasExecutableState(resolved)) return null;
+        return resolved;
+    }
+
+    fn importEngineMissingAncestors(
+        self: *NodeRuntime,
+        missing_hash: [32]u8,
+        allow_persisted_rewind: bool,
+        finality_floor: u64,
+        maybe_session: ?*ForkchoiceRewindSession,
+    ) anyerror!bool {
+        const has_remote_source = self.engine_sync_fallback_url != null or self.engine_ancestor_source != null;
+        if (!has_remote_source and !allow_persisted_rewind) return false;
         var fetched = std.ArrayList(FetchedEngineFallbackBlock){};
         defer {
             for (fetched.items) |*item| item.deinit(self.allocator);
@@ -3026,23 +3210,44 @@ pub const NodeRuntime = struct {
         var cursor = missing_hash;
         var depth: usize = 0;
         while (true) {
-            if (self.blockchain.getBlockLocal(cursor)) |blk| {
+            const existing_local = self.blockchain.getBlockLocal(cursor) orelse
+                (if (comptime !light_only_build) try runtime_full.ensureLocalBlock(self, cursor) else null);
+            if (existing_local) |blk| {
                 if (self.hasExecutableState(blk)) break;
-                if (try self.canRewindPersistedTo(blk)) {
+                if (allow_persisted_rewind and try self.canRewindPersistedTo(blk, finality_floor)) {
                     rewind_target = blk;
                     break;
                 }
-            }
-            if (comptime !light_only_build) {
-                if (try runtime_full.ensureLocalBlock(self, cursor)) |blk| {
-                    if (self.hasExecutableState(blk)) break;
-                    if (try self.canRewindPersistedTo(blk)) {
-                        rewind_target = blk;
-                        break;
-                    }
+                // A canonical block without executable state that is NOT eligible
+                // for rewind (e.g. during newPayload or at/below finalized) stops
+                // immediately with SYNCING — never rewinding below finality or
+                // mutating canonical state during payload validation.
+                if (!allow_persisted_rewind or try self.isCanonicalBlockOnDisk(blk)) {
+                    return false;
                 }
+                // Evicted non-canonical side-branch block in DiskChainStore during
+                // FCU: queue it for re-execution and continue walking toward its
+                // canonical ancestor.
+                if (depth >= ENGINE_SYNC_FALLBACK_MAX_ANCESTORS) return false;
+                var cloned_blk = blk;
+                var owned_body = try chain_import.cloneBlockBody(self.allocator, &cloned_blk);
+                errdefer owned_body.deinit(self.allocator);
+                const req_hash = blk.header.requests_hash;
+                owned_body.requests_hash = req_hash;
+                cursor = cloned_blk.header.parent_hash;
+                fetched.append(self.allocator, .{
+                    .block = cloned_blk,
+                    .owned_body = owned_body,
+                    .requests_hash = req_hash,
+                }) catch |err| {
+                    owned_body.deinit(self.allocator);
+                    return err;
+                };
+                depth += 1;
+                continue;
             }
             if (self.engine_invalid_payloads.contains(cursor)) return true;
+            if (!has_remote_source) return false;
             if (depth >= ENGINE_SYNC_FALLBACK_MAX_ANCESTORS) {
                 const cursor_hex = std.fmt.bytesToHex(cursor, .lower);
                 log.warn(.rpc, "engine_sync_fallback_depth_exceeded missing_hash=0x{s} depth={}", .{ cursor_hex[0..], depth });
@@ -3080,9 +3285,10 @@ pub const NodeRuntime = struct {
         }
 
         if (rewind_target) |target| {
-            if (comptime !light_only_build) {
-                try runtime_full.rewindPersistedTo(self, target.header.number, target.hash);
-                self.clearEngineInvalidPayloads();
+            if (!allow_persisted_rewind) return false;
+            if (comptime full_node_enabled) {
+                const session = maybe_session orelse return false;
+                session.snapshot = try runtime_full.beginPersistedRewind(self, target.header.number, target.hash, finality_floor);
             }
         }
 
@@ -3100,16 +3306,27 @@ pub const NodeRuntime = struct {
             index -= 1;
             const item = &fetched.items[index];
             const imported = try self.importEnginePayloadBlock(item.block, item.requests_hash);
-            switch (imported.status) {
-                .valid, .invalid, .invalid_block_hash => {},
-                .syncing => return false,
+            if (imported.status != .valid) {
+                // Candidate branch failed validation: roll FlatDb back to its
+                // pre-rewind state so head, finality, and canonical indices
+                // remain 100% preserved (including across cold reopen).
+                if (maybe_session) |session| {
+                    session.deinitAndRollbackIfUncommitted(self);
+                }
+                return switch (imported.status) {
+                    .invalid, .invalid_block_hash => true,
+                    .syncing, .valid => false,
+                };
             }
             imported_count += 1;
             // Checkpoint deep backfills every 64 blocks (only while >= 64 blocks
-            // below the CL target) so RAM stays bounded and progress survives restarts.
+            // below the CL target, and after >= 64 blocks validated on a rewound
+            // branch) so RAM stays bounded while short reorgs validate atomically
+            // before touching canonical head.
             if (comptime full_node_enabled) {
-                if (imported.status == .valid and index >= 64 and imported_count % 64 == 0 and self.full != null) {
-                    _ = try self.setEngineCanonicalHead(item.block.hash);
+                if (index >= 64 and imported_count % 64 == 0 and self.full != null) {
+                    if (maybe_session) |session| session.commit();
+                    _ = try self.setEngineCanonicalHeadDirect(item.block.hash);
                 }
             }
             if (imported_count % 25 == 0 or imported_count == total_to_import) {
@@ -4405,7 +4622,9 @@ pub const NodeRuntime = struct {
         if (existing_block) |existing| {
             const already_staged = if (comptime full_node_enabled) blk: {
                 if (self.full) |host| {
-                    const is_canonical_persisted = if (self.blockchain.getCanonicalHash(existing.header.number)) |ch|
+                    const canon_hash = self.blockchain.getCanonicalHash(existing.header.number) orelse
+                        (try host.node.chain.getCanonicalHash(existing.header.number));
+                    const is_canonical_persisted = if (canon_hash) |ch|
                         std.mem.eql(u8, &ch, &block.hash) and existing.header.number <= self.head_block_number
                     else
                         false;
@@ -4444,7 +4663,9 @@ pub const NodeRuntime = struct {
                 self.recordClSyncTarget(block.hash, self.cl_sync_safe_hash, self.cl_sync_finalized_hash);
                 return .{ .status = .syncing };
             }
-            if (try self.importEngineMissingAncestors(block.header.parent_hash)) {
+            // Payload validation NEVER triggers persisted state rewinds; only
+            // forward ancestor catch-up from an executable FlatDb layer is allowed.
+            if (try self.importEngineMissingAncestors(block.header.parent_hash, false, 0, null)) {
                 if (self.engine_invalid_payloads.get(block.header.parent_hash)) |record| {
                     try self.rememberInvalidEnginePayload(
                         block.hash,
@@ -4617,11 +4838,14 @@ pub const NodeRuntime = struct {
                     if (comptime full_node_enabled) full_hook_ctx.takeLayer() else {},
                 );
                 // Re-anchor `host.node.state_adapter` to canonical head for RPC reads.
+                // Receipts and logs are stored durably in `DiskChainStore` keyed by
+                // block hash (with canonical `tx_index` and `log_blooms` updated
+                // atomically on forkchoice promotion), so we never duplicate them into
+                // unbounded in-RAM `receipt_index`/`log_index` (preventing both sibling
+                // log corruption and unbounded RSS growth).
                 if (comptime full_node_enabled) {
                     if (self.full) |host| host.node.attachStateManager(&self.state, host.node.head_hash);
                 }
-                try self.receipt_index.putBlockReceipts(self.allocator, block.hash, captured.receipts);
-                try self.log_index.appendBlockLogs(self.allocator, block.header.number, block.hash, captured.receipts);
                 if (prof) |p| p.persist_ns +|= telemetry.elapsedNs(t_persist);
                 block_scope.end(block.body.transactions.len, block.header.gas_used);
                 return .{ .status = .valid, .latest_valid_hash = block.hash };
@@ -4652,11 +4876,37 @@ pub const NodeRuntime = struct {
     }
 
     pub fn setEngineCanonicalHead(self: *NodeRuntime, head_hash: [32]u8) !EnginePayloadImportResult {
+        var session = ForkchoiceRewindSession{};
+        defer session.deinitAndRollbackIfUncommitted(self);
+        _ = (try self.prepareEngineForkchoiceHead(head_hash, null, &session)) orelse {
+            if (self.engineInvalidPayloadResult(head_hash)) |invalid| {
+                return .{
+                    .status = .invalid,
+                    .latest_valid_hash = invalid.latest_valid_hash,
+                    .validation_error = invalid.validation_error,
+                };
+            }
+            return .{ .status = .syncing };
+        };
+        const result = try self.setEngineCanonicalHeadDirect(head_hash);
+        if (result.status == .valid) session.commit();
+        return result;
+    }
+
+    /// Promotes an already-prepared `head_hash` (whose state layer is present in
+    /// `FlatDb.layers` or already canonical) to canonical head without triggering
+    /// nested ancestor resolution. Callers using `ForkchoiceRewindSession` must
+    /// call `session.commit()` only after this returns `.valid`.
+    pub fn setEngineCanonicalHeadDirect(self: *NodeRuntime, head_hash: [32]u8) !EnginePayloadImportResult {
         const head_block = self.blockchain.getBlockLocal(head_hash) orelse
             (if (comptime !light_only_build) try runtime_full.ensureLocalBlock(self, head_hash) else null) orelse {
             return .{ .status = .syncing };
         };
-        const current_head_hash = self.blockchain.getCanonicalHash(self.head_block_number);
+        const current_head_hash = self.blockchain.getCanonicalHash(self.head_block_number) orelse
+            (if (comptime full_node_enabled)
+                (if (self.full) |host| try host.node.chain.getCanonicalHash(self.head_block_number) else null)
+            else
+                null);
         const already_current = if (current_head_hash) |hash| std.mem.eql(u8, &hash, &head_hash) else false;
         if (!already_current and !self.hasExecutableState(head_block)) {
             return .{ .status = .syncing };
@@ -4706,13 +4956,21 @@ pub const NodeRuntime = struct {
             try self.blockchain.setCanonicalHead(head_hash);
             const full_promoted = if (comptime !light_only_build) blk: {
                 if (self.full != null) {
-                    try runtime_full.promoteEngineHead(
+                    runtime_full.promoteEngineHead(
                         self,
                         head_hash,
                         head_block.header.number,
                         previous_head_hash,
                         previous_head_number,
-                    );
+                    ) catch |err| {
+                        if (previous_head_hash) |hash| {
+                            self.blockchain.setCanonicalHead(hash) catch |rollback_err| {
+                                log.warn(.startup, "canonical_head_rollback_failed error={s}", .{@errorName(rollback_err)});
+                            };
+                            self.pruneCanonicalChainAbove(previous_head_number, @max(previous_canonical_max, head_block.header.number));
+                        }
+                        return err;
+                    };
                     break :blk true;
                 }
                 break :blk false;

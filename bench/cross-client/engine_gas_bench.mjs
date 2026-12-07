@@ -1421,12 +1421,21 @@ async function main() {
     ? path.resolve(args.out)
     : path.join(RESULTS_DIR, `cross-client${outSuffix}-latest.json`);
   const workloadBytecodeDebug = analyzeGenesisContracts(genesis);
+  const zevmBinarySha256 = (() => {
+    try {
+      return crypto.createHash('sha256').update(fs.readFileSync(ZEVM_BIN)).digest('hex');
+    } catch {
+      return null;
+    }
+  })();
   const fullOutput = {
     timestamp: new Date().toISOString(),
     arch: os.arch(),
     platform: os.platform(),
     cpus: os.cpus().length,
     cpuModel: os.cpus()[0]?.model ?? null,
+    networkMode: USE_HOST_NETWORK ? 'host-loopback' : 'published-port-proxy',
+    zevmBinarySha256,
     storageMode: STORAGE,
     restartAfter: RESTART_AFTER,
     rounds: ROUNDS,

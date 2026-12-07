@@ -502,13 +502,9 @@ pub const MAX_GET_LOGS_RESULTS: usize = 10_000;
 /// A log carries at most four topics (LOG0 through LOG4).
 const MAX_LOG_FILTER_TOPICS: usize = 4;
 
-fn shouldUseDiskLogs(ctx: *const BlockQueryContext, filter: log_index_mod.LogFilter) bool {
+fn shouldUseDiskLogs(ctx: *const BlockQueryContext, _: log_index_mod.LogFilter) bool {
     if (comptime !runtime_full.enabled) return false;
-    if (ctx.rt.full == null) return false;
-    if (filter.block_hash) |bh| return !ctx.log_index.block_hash_range.contains(bh);
-    if (ctx.log_index.block_entries.items.len == 0) return ctx.rt.head_block_number > 0;
-    const from = filter.from_block orelse 0;
-    return from < ctx.log_index.block_entries.items[0].block_number;
+    return ctx.rt.full != null;
 }
 
 pub fn handleGetLogs(
@@ -527,7 +523,10 @@ pub fn handleGetLogs(
     defer disk_arena.deinit();
     const use_disk = shouldUseDiskLogs(ctx, filter);
     const internal = if (use_disk)
-        try full_fallback.getLogs(disk_arena.allocator(), ctx.rt, filter)
+        full_fallback.getLogs(disk_arena.allocator(), ctx.rt, filter) catch |err| switch (err) {
+            error.InvalidFilter => return error.InvalidParams,
+            else => return err,
+        }
     else
         block_queries.getLogs(allocator, ctx.blockchain, ctx.log_index, filter) catch |err| switch (err) {
             error.InvalidFilter => return error.InvalidParams,
@@ -566,7 +565,10 @@ pub fn handleGetLogsFilterValue(
     filter: log_index_mod.LogFilter,
 ) !std.json.Value {
     const internal = if (shouldUseDiskLogs(ctx, filter))
-        try full_fallback.getLogs(scratch_allocator, ctx.rt, filter)
+        full_fallback.getLogs(scratch_allocator, ctx.rt, filter) catch |err| switch (err) {
+            error.InvalidFilter => return error.InvalidParams,
+            else => return err,
+        }
     else
         block_queries.getLogs(scratch_allocator, ctx.blockchain, ctx.log_index, filter) catch |err| switch (err) {
             error.InvalidFilter => return error.InvalidParams,
@@ -597,7 +599,10 @@ pub fn handleGetLogsRawJson(
         else => return error.InvalidParams,
     };
     const internal = if (shouldUseDiskLogs(ctx, filter))
-        try full_fallback.getLogs(scratch_allocator, ctx.rt, filter)
+        full_fallback.getLogs(scratch_allocator, ctx.rt, filter) catch |err| switch (err) {
+            error.InvalidFilter => return error.InvalidParams,
+            else => return err,
+        }
     else
         block_queries.getLogs(scratch_allocator, ctx.blockchain, ctx.log_index, filter) catch |err| switch (err) {
             error.InvalidFilter => return error.InvalidParams,
@@ -687,7 +692,14 @@ pub fn handleGetTransactionByHashValue(
     var scratch = std.heap.ArenaAllocator.init(allocator);
     defer scratch.deinit();
 
-    // Fast path 1: O(1) mined receipt lookup.
+    // Fast path 1: O(1) canonical DiskChainStore index (flat_lsm) or mined receipt index.
+    if (comptime runtime_full.enabled) {
+        if (ctx.rt.full != null) {
+            if (try full_fallback.getTxByHash(scratch.allocator(), ctx.rt, params.transaction_hash.bytes)) |tx| {
+                return try transactionResponseValue(allocator, tx);
+            }
+        }
+    }
     if (ctx.receipt_index.getByTxHash(params.transaction_hash.bytes) != null) {
         const internal = try block_queries.getTransactionByHashFromRoot(
             scratch.allocator(),

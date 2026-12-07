@@ -90,7 +90,8 @@ backend.close()
 
 | Browser WASM artifact | Raw | Gzip `-9` | Brotli `-11` | `WebAssembly.compile` |
 | --- | ---: | ---: | ---: | ---: |
-| `zevm-light.wasm` (light-only reactor) | 1,085,203 B (1.03 MiB) | **451,905 B (441.3 KiB)** | 361,646 B (353.2 KiB) | 1.35 ms |
+| `zevm-light.wasm` (light-only reactor, Binaryen `wasm-opt -Oz`) | 1,085,203 B (1.03 MiB) | **451,905 B (441.3 KiB)** | 361,646 B (353.2 KiB) | 1.35 ms |
+| `zevm-light.wasm` (Zig `ReleaseSmall`, `-Dwasm-opt=false`) | 1,728,391 B (1.65 MiB) | **461,718 B (450.9 KiB)** | — | — |
 | `zevm.wasm` (trusted + light reactor) | 1,874,353 B (1.79 MiB) | **762,872 B (745.0 KiB)** | 596,047 B (582.1 KiB) | 2.08 ms |
 
 Measured with `tools/measure_artifacts.mjs` and `npm/zevm/scripts/browser-bench.mjs` (Binaryen v123 `-Oz`, verify-only KZG setup, 32 KiB secp256k1 table).
@@ -202,16 +203,18 @@ Consensus-verified on-disk Engine API, 1,000-block sustained mixed-workload, 20k
 
 - **1,000-Block Consecutive Mixed-Workload Execution (`14.89 GGas`, `384,400 txs`, 10k-acct prestate, on-disk, 0-diff `5/5` checkpoints — [`chain-1000-results.json`](./bench/cross-client/results/chain-1000-results.json)):**
 
-| Client | Engine API Wall (Continuous) | Avg ms/blk | p50 / p99 ms | Sustained MGas/s | Peak `VmHWM` | Final Disk | Ready | 0-Diff |
+| Client | Engine API Wall (Continuous) | Avg ms/blk | p50 / p99 ms | Engine API MGas/s | Peak `VmHWM` | Final Disk | Ready | 0-Diff |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :---: |
 | **Reth v2.11.0** | **13.84 s** (14.39 s) | 13.84 ms | 12.04 / 41.18 ms | **1,076.0 MGas/s** | 1,275.7 MiB | **134.9 MiB** | 362 ms | 5/5 |
 | **Nethermind v2.3.0 (HalfPath)** | **14.27 s** (14.85 s) | 14.27 ms | 12.54 / **38.53 ms** | 1,043.3 MGas/s | 2,949.0 MiB | 261.8 MiB | 6,152 ms | 5/5 |
 | **Geth v1.17.12** | **21.53 s** (22.07 s) | 21.53 ms | 19.93 / 70.14 ms | 691.6 MGas/s | **755.7 MiB** | 899.9 MiB | 649 ms | 5/5 |
 | **ZEVM `flat_lsm` v0.2.0** | **29.25 s** (29.26 s) | 29.25 ms | 23.50 / 59.72 ms | 509.2 MGas/s | 810.1 MiB | 447.6 MiB | **181 ms** | 5/5 |
 
-- **12-Workload 20k-Prestate + Warm-OS Restart (`2026-12-07-v0.2.0/disk-cold-r3.json`, 3-round medians, 0-diff `headStateRoot`):** ZEVM `flat_lsm` achieves **566.6 MGas/s** geometric mean on `engine_newPayloadV3` (**1.27×** Nethermind's `446.4`, **1.10×** Geth's `513.8`; Reth leads at `903.7` with parallel prewarming + precompile cache), outperforming both Nethermind and Geth on **9 of 12** Engine API workloads and **5 of 5** JSON-RPC methods (`72,995 RPS` `eth_chainId` #1, `70,840 RPS` `eth_getBalance` #1), and winning **#1 fastest Warm-OS restart (`212.2 ms`, 29.6× faster than Nethermind)** and **#1 fastest graceful shutdown (`103.9 ms`)**.
+*(Engine API MGas/s divides total gas `14.891 GGas` by accumulated Engine API wall time; over continuous wall-clock time the corresponding rates are Reth `1,035`, Nethermind `1,003`, Geth `675`, ZEVM `509 MGas/s`.)*
 
-- **Live Ethereum Mainnet Verification (`436.5M` accounts, `501 GiB` disk — [`mainnet-live-proof.json`](./bench/cross-client/results/mainnet-live-proof.json) + `mainnet-live-blocks.jsonl.gz`):** Paired live with `Lighthouse/v8.3.3` (`is_syncing: false`, `is_optimistic: false`, `el_offline: false`, `sync_distance: 0`), ZEVM `v0.2.0` (`sha256: 7f8b4639…`) executed & verified **5,235 consecutive Mainnet blocks** (`#26575620..#26580854`, 0 diffs, incl. live persisted reorg recovery at `#26577241`) with live tip blocks at **`67–491 ms`** typical (`2.84 s` max on 47.4M-gas cold-trie spike; up to **`155.6 MGas/s`** on `#26580852` `34.41M gas`) and `20.11 GiB` RSS / `20.34 GiB` `VmHWM` (`node bench/cross-client/verify_mainnet_proof.mjs --online`).
+- **12-Workload 20k-Prestate + Warm-OS Restart (`2026-12-07-v0.2.0/disk-cold-r3.json`, 3-round medians, 0-diff `headStateRoot`):** ZEVM `flat_lsm` achieves **566.6 MGas/s** geometric mean on `engine_newPayloadV3` (`456.8` on `NP+FCU`, **1.27×** Nethermind's `446.4`/`431.5`, **1.10×** Geth's `513.8`/`450.3`; Reth leads at `903.7`/`847.0` with parallel prewarming + precompile cache), outperforming both Nethermind and Geth on **8 of 12** Engine API `newPayloadV3` workloads (**6 of 12** `NP+FCU`; Geth leads `eth_transfers_1000tx` at `1,143.8` vs `1,010.1`) and **4 of 5** JSON-RPC methods (`72,995 RPS` `eth_chainId` #1, `70,840 RPS` `eth_getBalance` #1; Nethermind leads `eth_getLogs_erc20` at `181` vs `176`), and winning **#1 fastest Warm-OS restart (`212.2 ms`, 29.6× faster than Nethermind)** and **#1 fastest graceful shutdown (`103.9 ms`)**.
+
+- **Live Ethereum Mainnet Verification (`436.5M` accounts, `501 GiB` disk — [`mainnet-live-proof.json`](./bench/cross-client/results/mainnet-live-proof.json) + `mainnet-live-blocks.jsonl.gz`):** Paired live with `Lighthouse/v8.3.3` (`is_syncing: false`, `is_optimistic: false`, `el_offline: false`, `sync_distance: 0`), the `flat_lsm` datadir holds **5,632 consecutive canonical Mainnet blocks** (`#26575620..#26581251`, **12/12** raw-RLP `keccak256` + external Mainnet RPC checkpoints, incl. preserved `#26577241` `flatdb_persisted_rewound` log evidence), with **18 consecutive live tip blocks** (`#26581234..#26581251`) executed directly by the final `v0.2.0` binary (`/proc/<pid>/exe` `sha256: 22c2c6e2…`, `srcTreeSha256: 7e3a41a2…`) at **`138–466 ms`** warm typical (up to **`177.4 MGas/s`** on `#26581249` `31.88M gas`; one `9.12 s` post-restart cold outlier) and **`7.18 GiB` `VmRSS` / `VmHWM`** (`node bench/cross-client/verify_mainnet_proof.mjs --online`).
 
 | Workload / Metric (`disk-cold-r3.json`, 20k prestate + Warm-OS restart, 3-round medians) | ZEVM `flat_lsm` | Nethermind v2.3.0 | Reth v2.11.0 | Geth v1.17.12 | ZEVM `legacy_disk` |
 | --- | ---: | ---: | ---: | ---: | ---: |
@@ -276,7 +279,7 @@ zig build c-smoke
 zig build npm-smoke
 ```
 
-ZEVM has **117 native `std.testing.fuzz` targets** (`114` in `src/` + `3` in `tools/`, plus the multi-threaded `zig build fuzz-campaign` havoc harness and C ABI fuzz targets under `zig build fuzz-c-abi`) across FlatDB, PathTrie, NativeFlatKv LSM, DiskChainStore, Era1, SnapSync, P2P `eth/69`, pre-Merge/DAO consensus, EVM execution, KZG blobs, JSON-RPC, Engine API, light client, and config/CLI/genesis parsing, paired with a **4-layer Guillotine-style formal verification stack** (`zig build verify-formal`, machine-verifiable report in [`verify/v0.2.0-verification-report.json`](./verify/v0.2.0-verification-report.json): **240** `ZevmSpec` + **29** Zean Zig-AIR Lean 4 theorems with 0 `sorry`, 110k Zig↔Lean differential vectors, **121** bit-precise SMT-LIB2 theorems / **201** Bitwuzla+Z3 queries / **90** SHA-256 source pins, **35/35** compiled `ReleaseFast` LLVM 20 IR kernel pairs proved equivalent + UB/poison-free on Bitwuzla, and **1,622** audited memory scopes / **43** FFI boundary symbols):
+ZEVM has **117 native Zig fuzz targets** (`110` `std.testing.fuzz` + `7` `t.fuzz` call sites: `114` in `src/` + `3` in `tools/`, `118` entries in `tools/fuzz_ubuntu.sh --list`, plus the multi-threaded `zig build fuzz-campaign` havoc harness and C ABI fuzz targets under `zig build fuzz-c-abi`) across FlatDB, PathTrie, NativeFlatKv LSM, DiskChainStore, Era1, SnapSync, P2P `eth/69`, pre-Merge/DAO consensus, EVM execution, KZG blobs, JSON-RPC, Engine API, light client, and config/CLI/genesis parsing, paired with a **4-layer Guillotine-style formal verification stack** (`zig build verify-formal`, machine-verifiable report in [`verify/v0.2.0-verification-report.json`](./verify/v0.2.0-verification-report.json): **240** `ZevmSpec` + **29** Zean Zig-AIR Lean 4.35.0 theorems with 0 `sorry`, 110k Zig↔Lean differential vectors, **121** bit-precise SMT-LIB2 theorems / **201** Bitwuzla+Z3 queries / **90** SHA-256 source pins, **35/35** compiled `ReleaseFast` LLVM 20 IR kernel pairs proved equivalent + UB/poison-free on Bitwuzla, and **1,628** audited memory scopes / **43** FFI boundary symbols):
 
 ```bash
 zig build verify-formal

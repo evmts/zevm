@@ -157,6 +157,9 @@ pub const DiskChainStore = struct {
         finalized: ?BlockPointer,
         durable: bool,
     ) !void {
+        if (self.finalized) |existing_fin| {
+            if (new_head.number < existing_fin.number) return error.FinalizedRewindForbidden;
+        }
         var arena_state = std.heap.ArenaAllocator.init(self.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
@@ -199,9 +202,12 @@ pub const DiskChainStore = struct {
 
         const head_v = try arena.dupe(u8, &encodePointer(new_head));
         try ops.append(arena, .{ .column = .meta, .key = meta_head, .value = head_v });
+        const clear_stale_safe = safe == null and self.safe != null and self.safe.?.number > new_head.number;
         if (safe) |s| {
             const safe_v = try arena.dupe(u8, &encodePointer(s));
             try ops.append(arena, .{ .column = .meta, .key = meta_safe, .value = safe_v });
+        } else if (clear_stale_safe) {
+            try ops.append(arena, .{ .column = .meta, .key = meta_safe, .value = null });
         }
         if (finalized) |f| {
             const fin_v = try arena.dupe(u8, &encodePointer(f));
@@ -210,7 +216,11 @@ pub const DiskChainStore = struct {
 
         try self.kv.write(ops.items, durable);
         self.head = new_head;
-        if (safe) |s| self.safe = s;
+        if (safe) |s| {
+            self.safe = s;
+        } else if (clear_stale_safe) {
+            self.safe = null;
+        }
         if (finalized) |f| self.finalized = f;
     }
 

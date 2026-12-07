@@ -9,7 +9,7 @@
 ;; Method  : assert hypotheses and NOT(claim). Expected `unsat`: no
 ;;           counterexample exists over the full bit-precise input space.
 ;; Modeled Zig source:
-;; --- src/rpc/dispatch_wiring.zig:1903 (parseEnginePayloadBodiesRangeParams)
+;; --- src/rpc/dispatch_wiring.zig:1907 (parseEnginePayloadBodiesRangeParams)
 ;;   | fn parseEnginePayloadBodiesRangeParams(params: ?std.json.Value) !EnginePayloadBodiesRange {
 ;;   |     const items = try paramsArrayItems(params);
 ;;   |     if (items.len != 2) return error.InvalidParams;
@@ -19,7 +19,7 @@
 ;;   |     if (count > MAX_ENGINE_PAYLOAD_BODIES) return error.TooLargeRequest;
 ;;   |     return .{ .start = start, .count = count };
 ;;   | }
-;; --- src/rpc/dispatch_wiring.zig:2672 (enginePayloadBodiesByRangeValue)
+;; --- src/rpc/dispatch_wiring.zig:2676 (enginePayloadBodiesByRangeValue)
 ;;   | fn enginePayloadBodiesByRangeValue(
 ;;   |     allocator: std.mem.Allocator,
 ;;   |     rt: *runtime_mod.NodeRuntime,

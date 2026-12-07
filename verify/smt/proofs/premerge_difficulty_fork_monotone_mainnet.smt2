@@ -7,7 +7,7 @@
 ;; Method  : assert hypotheses and NOT(claim). Expected `unsat`: no
 ;;           counterexample exists over the full bit-precise input space.
 ;; Modeled Zig source:
-;; --- src/fullnode/premerge.zig:32 (difficultyForkForBlock)
+;; --- src/fullnode/premerge.zig:33 (difficultyForkForBlock)
 ;;   | pub fn difficultyForkForBlock(config: hardfork_schedule.ChainConfig, block_number: u64) difficulty.DifficultyFork {
 ;;   |     if (block_number >= config.merge_block) return .merge;
 ;;   |     if (block_number >= config.gray_glacier_block) return .gray_glacier;

@@ -1664,9 +1664,11 @@ fn applyEngineForkchoice(
     }
     const safe_hash = if (hashIsZero(state.safe_hash)) null else state.safe_hash;
     const finalized_hash = if (hashIsZero(state.finalized_hash)) null else state.finalized_hash;
-    const head_block = rt.blockchain.getBlockLocal(state.head_hash) orelse blk: {
-        if (comptime runtime_full.enabled) {
-            if (try runtime_full.ensureLocalBlock(rt, state.head_hash)) |disk_blk| break :blk disk_blk;
+    var rewind_session = runtime_mod.NodeRuntime.ForkchoiceRewindSession{};
+    defer rewind_session.deinitAndRollbackIfUncommitted(rt);
+    const head_block = (try rt.prepareEngineForkchoiceHead(state.head_hash, finalized_hash, &rewind_session)) orelse {
+        if (rt.engineInvalidPayloadResult(state.head_hash)) |invalid| {
+            return engineForkchoiceResult(allocator, "INVALID", invalid.latest_valid_hash, invalid.validation_error, null);
         }
         rt.engine_forkchoice_seen = true;
         rt.recordClSyncTarget(state.head_hash, safe_hash, finalized_hash);
@@ -1674,14 +1676,16 @@ fn applyEngineForkchoice(
     };
     try validateForkchoiceAncestry(rt, state.head_hash, safe_hash, finalized_hash);
 
-    const applied = rt.setEngineCanonicalHead(state.head_hash) catch |err| switch (err) {
+    const applied = rt.setEngineCanonicalHeadDirect(state.head_hash) catch |err| switch (err) {
         error.OutOfMemory => return err,
+        error.FinalizedRewindForbidden => return error.InvalidForkchoiceState,
         else => if (runtime_mod.isDeterministicPayloadError(err))
             return engineForkchoiceResult(allocator, "INVALID", null, @errorName(err), null)
         else
             return error.InternalError,
     };
     if (applied.status == .syncing) return engineForkchoiceResult(allocator, "SYNCING", null, null, null);
+    rewind_session.commit();
     rt.setEngineFinalityHeads(safe_hash, finalized_hash);
 
     if (parsed.payload_attrs) |attrs| {

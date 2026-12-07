@@ -194,8 +194,24 @@ pub fn runPreMergeOmmers(_: std.mem.Allocator, input: []const u8) !void {
         hashes[i] = [_]u8{input[(3 + i) % input.len] % 4} ** 32;
     }
 
-    const anc = [_][32]u8{[_]u8{0x00} ** 32};
+    const anc = [_][32]u8{
+        [_]u8{0x00} ** 32,
+        [_]u8{0x11} ** 32,
+        [_]u8{0x22} ** 32,
+        [_]u8{0x33} ** 32,
+        [_]u8{0x44} ** 32,
+        [_]u8{0x55} ** 32,
+        [_]u8{0x66} ** 32,
+    };
     const inc = [_][32]u8{[_]u8{0x01} ** 32};
+    for (0..count) |i| {
+        const offset: u64 = input[(2 + i) % input.len] % 10;
+        if (offset >= 1 and offset <= 6 and (input[(4 + i) % input.len] & 1) == 0) {
+            ommers[i].parent_hash = anc[offset];
+        } else {
+            ommers[i].parent_hash = [_]u8{0xfe} ** 32;
+        }
+    }
 
     const res = fullnode.premerge.validateOmmers(block_num, ommers[0..count], hashes[0..count], &anc, &inc);
     if (count > fullnode.premerge.max_ommers) {

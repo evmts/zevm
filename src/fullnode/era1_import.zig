@@ -176,28 +176,34 @@ fn validateEra1Ommers(
     if (!std.mem.eql(u8, &computed_ommers_hash, &header.ommers_hash)) return error.InvalidOmmersHash;
     if (ommers.len == 0) return;
 
-    var ancestor_hashes: [6][32]u8 = undefined;
+    // Collect canonical ancestors from depth 1 (`H - 1`) through depth 7 (`H - 7`)
+    // so both ancestor exclusion and parent-hash linkage (`ommer.number - 1`) are
+    // checked fail-closed. Missing canonical hashes, missing bodies, or corrupt
+    // RLP inside the 6-block ommer window abort validation immediately.
+    var ancestor_hashes: [7][32]u8 = undefined;
     var anc_count: usize = 0;
     var included_ommers = std.ArrayListUnmanaged([32]u8).empty;
     defer included_ommers.deinit(allocator);
     var body_buf = std.ArrayList(u8){};
     defer body_buf.deinit(allocator);
     var depth: u64 = 1;
-    while (depth <= 6 and header.number >= depth) : (depth += 1) {
+    while (depth <= 7 and header.number >= depth) : (depth += 1) {
         const anc_num = header.number - depth;
-        if (try node.chain.getCanonicalHash(anc_num)) |ah| {
-            ancestor_hashes[anc_count] = ah;
-            anc_count += 1;
+        const ah = (try node.chain.getCanonicalHash(anc_num)) orelse return error.MissingAncestorHeader;
+        ancestor_hashes[anc_count] = ah;
+        anc_count += 1;
+        if (depth <= 6) {
             body_buf.clearRetainingCapacity();
-            if (try node.chain.getBody(anc_num, ah, &body_buf, allocator)) {
-                var body_it = eth68_rlp.openMessage(body_buf.items) catch continue;
-                _ = body_it.need() catch continue;
-                const ommer_list_item = body_it.need() catch continue;
-                if (!ommer_list_item.is_list) continue;
-                var ommer_it = eth68_rlp.ListIter.init(body_buf.items, ommer_list_item) catch continue;
-                while (ommer_it.next() catch null) |ommer_item| {
-                    try included_ommers.append(allocator, computeKeccak(ommer_item.raw(body_buf.items)));
-                }
+            if (!try node.chain.getBody(anc_num, ah, &body_buf, allocator)) {
+                return error.MissingAncestorBody;
+            }
+            var body_it = try eth68_rlp.openMessage(body_buf.items);
+            _ = try body_it.need();
+            const ommer_list_item = try body_it.need();
+            if (!ommer_list_item.is_list) return error.InvalidBlockBody;
+            var ommer_it = try eth68_rlp.ListIter.init(body_buf.items, ommer_list_item);
+            while (try ommer_it.next()) |ommer_item| {
+                try included_ommers.append(allocator, computeKeccak(ommer_item.raw(body_buf.items)));
             }
         }
     }
@@ -583,4 +589,66 @@ fn buildTestEra1StartingAt(allocator: std.mem.Allocator, start_block: u64, block
     std.mem.writeInt(u64, idx_payload[8 + blocks.len * 8 ..][0..8], blocks.len, .little);
     try era_mod.e2store.appendEntry(allocator, &buf, era_mod.EntryType.block_index, idx_payload);
     return buf.toOwnedSlice(allocator);
+}
+
+test "validateEra1Ommers fails closed on missing/corrupt ancestors and enforces ommer parent hash" {
+    const allocator = std.testing.allocator;
+    var mem_kv = kv_mod.MemKv.init(allocator);
+    defer mem_kv.deinit();
+    var node = try full_node.FullNode.open(allocator, mem_kv.backend(), executor_mod.InlineExecutor.executor(), .{});
+    defer node.deinit();
+
+    const empty_body = "\xc2\xc0\xc0";
+    var hashes: [3][32]u8 = undefined;
+    for (0..3) |i| {
+        hashes[i] = [_]u8{@intCast(0x10 + i)} ** 32;
+        try node.chain.putBlock(.{
+            .number = i,
+            .hash = hashes[i],
+            .header_rlp = "\xc0",
+            .body_rlp = empty_body,
+            .receipts_bytes = "\xc0",
+            .canonical = true,
+        }, false);
+    }
+
+    // Valid ommer at block 2 (depth 1 for block 3): parent must be canonical block 1 = hashes[1].
+    const ommer_list_raw = "\xc1\x80";
+    var hdr = primitives.BlockHeader.BlockHeader{};
+    hdr.number = 3;
+    hdr.ommers_hash = computeKeccak(ommer_list_raw);
+    const ommer_hash = [_]u8{0xaa} ** 32;
+
+    const valid_ommer = primitives.BlockBody.UncleHeader{ .parent_hash = hashes[1], .number = 2 };
+    try validateEra1Ommers(allocator, &node, &hdr, &.{valid_ommer}, &.{ommer_hash}, ommer_list_raw);
+
+    // Wrong parent hash (pointing at hashes[0] instead of hashes[1]) MUST fail.
+    const wrong_parent = primitives.BlockBody.UncleHeader{ .parent_hash = hashes[0], .number = 2 };
+    try std.testing.expectError(
+        error.InvalidOmmerParent,
+        validateEra1Ommers(allocator, &node, &hdr, &.{wrong_parent}, &.{ommer_hash}, ommer_list_raw),
+    );
+
+    // Missing canonical ancestor at #3 (when checking block #4) MUST fail closed.
+    hdr.number = 4;
+    const ommer_for_4 = primitives.BlockBody.UncleHeader{ .parent_hash = hashes[2], .number = 3 };
+    try std.testing.expectError(
+        error.MissingAncestorHeader,
+        validateEra1Ommers(allocator, &node, &hdr, &.{ommer_for_4}, &.{ommer_hash}, ommer_list_raw),
+    );
+
+    // Corrupt body RLP on canonical ancestor #2 MUST fail closed (never silently skipped).
+    try node.chain.putBlock(.{
+        .number = 2,
+        .hash = hashes[2],
+        .header_rlp = "\xc0",
+        .body_rlp = "\xff\xff",
+        .receipts_bytes = "\xc0",
+        .canonical = true,
+    }, false);
+    hdr.number = 3;
+    try std.testing.expectError(
+        error.InvalidRlp,
+        validateEra1Ommers(allocator, &node, &hdr, &.{valid_ommer}, &.{ommer_hash}, ommer_list_raw),
+    );
 }

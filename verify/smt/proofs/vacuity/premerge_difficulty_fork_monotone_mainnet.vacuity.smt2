@@ -7,7 +7,7 @@
 ;; This file asserts ONLY the hypotheses. Expected `sat`: the hypotheses
 ;; are consistent, so the companion `unsat` proof is not vacuous.
 ;; Modeled Zig source:
-;; --- src/fullnode/premerge.zig:32 (difficultyForkForBlock)
+;; --- src/fullnode/premerge.zig:33 (difficultyForkForBlock)
 ;;   | pub fn difficultyForkForBlock(config: hardfork_schedule.ChainConfig, block_number: u64) difficulty.DifficultyFork {
 ;;   |     if (block_number >= config.merge_block) return .merge;
 ;;   |     if (block_number >= config.gray_glacier_block) return .gray_glacier;

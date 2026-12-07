@@ -50,8 +50,8 @@ Phase 1 installation scope is source-first with pinned native dependency checkou
 - `tools/checkout-native.sh` writes only inside `.deps/`: it moves an unedited owned clone to a new pin, refuses an owned clone with local edits, and never fetches into, moves, or snapshots a linked checkout
 - optional EVM backend: `tools/checkout-native.sh --with-guillotine` provisions the pinned full Guillotine sources at `.deps/guillotine`. `zig build -Devm-backend=guillotine` selects that backend. `-Denable-guillotine=true` builds both backends and keeps Guillotine Mini as the default. The browser reactor and requests that carry an execution inspector use Guillotine Mini.
 - phase-1 architecture/dependency boundary: ZEVM is built as one `zevm` binary from this repository plus those pinned `.deps/` checkouts
-- source-build reproducibility for this contract requires one explicit pin tuple: `(zevmGitRevision, voltaireGitRevision, guillotineMiniGitRevision, zigVersion)`
-- required pin format is full immutable git commit IDs for the three repositories plus one exact Zig toolchain version string
+- source-build reproducibility for this contract requires one explicit pin tuple: `(zevmGitRevision, voltaireGitRevision, guillotineGitRevision, guillotineMiniGitRevision, zigVersion)`
+- required pin format is full immutable git commit IDs for the four repositories plus one exact Zig toolchain version string
 - release metadata artifacts and operator provenance requirements for this pin tuple are defined in section 3.4
 - operators obtain/install the pinned Zig version from official Zig distributions and build from the ZEVM repository root after `bash tools/checkout-native.sh` and `zig build --fetch`
 - phase 1 defines reproducibility as reproducing ZEVM behavior from the same pin tuple; byte-identical binary hashes across hosts are out of scope
@@ -95,8 +95,8 @@ Release tuple artifact (`release-tuple.json`):
 - release tuple values for a published release identifier are immutable; correction is append-only and must publish a new release identifier with its own `release-tuple.json`
 - operators source dependency commit pins only from the selected release `release-tuple.json`, then materialize `voltaire`, `guillotine`, and `guillotine-mini` via `tools/checkout-native.sh` and `native-dependencies.json`
 - operators verify the tuple locally before build by confirming the ZEVM HEAD commit equals `zevmGitRevision`, `zig version` equals `zigVersion`, and `zig build dependency-preflight` reports the pinned `voltaireGitRevision`, `guillotineGitRevision`, and `guillotineMiniGitRevision`
-- operators must preserve the exact release tuple (all four values plus the ZEVM release identifier used) in any downstream deployment manifest or runbook so the same boundary can be reconstructed later
-- for unreleased commit builds, operators must self-record `(zevmGitRevision, voltaireGitRevision, guillotineMiniGitRevision, zigVersion)` from local checkout/toolchain state in downstream provenance records; release-metadata discovery is unavailable and no metadata-backed `releaseIdentifier` value exists for that record
+- operators must preserve the exact release tuple (all five values plus the ZEVM release identifier used) in any downstream deployment manifest or runbook so the same boundary can be reconstructed later
+- for unreleased commit builds, operators must self-record `(zevmGitRevision, voltaireGitRevision, guillotineGitRevision, guillotineMiniGitRevision, zigVersion)` from local checkout/toolchain state in downstream provenance records; release-metadata discovery is unavailable and no metadata-backed `releaseIdentifier` value exists for that record
 - phase 1 deliberately does not define a runtime JSON-RPC or CLI surface to directly report `releaseIdentifier`; this is an explicit product boundary, not an unresolved gap
 - release/build identity for phase 1 is established from preserved operator provenance records, and phase 1 does not require ZEVM runtime/CLI to expose or synthesize missing release metadata for unreleased commit builds
 
@@ -106,8 +106,8 @@ Baked default checkpoint artifact (`light-default-checkpoints.json`):
 - `light-default-checkpoints.json` must be valid UTF-8 JSON with exactly these top-level fields (no additional top-level fields): `schemaVersion`, `releaseIdentifier`, `defaults`
 - `schemaVersion` must be the literal string `zevm-light-default-checkpoints.v1`
 - `releaseIdentifier` must exactly equal the publishing `releaseIdentifier`
-- `defaults` must be an object with exactly these keys (no additional keys): `mainnet`, `sepolia`, `holesky`
-- `defaults.mainnet`, `defaults.sepolia`, and `defaults.holesky` must each be a `0x`-prefixed 32-byte hash (`Hash32`) and must exactly equal the baked default checkpoint bundled for that network in that release/build artifact
+- `defaults` must be an object with exactly these keys (no additional keys): `mainnet`, `sepolia`, `holesky`, `hoodi`
+- `defaults.mainnet`, `defaults.sepolia`, `defaults.holesky`, and `defaults.hoodi` must each be a `0x`-prefixed 32-byte hash (`Hash32`) and must exactly equal the baked default checkpoint bundled for that network in that release/build artifact
 - `light-default-checkpoints.json` values for a published release identifier are immutable; correction is append-only and must publish a new release identifier with its own `light-default-checkpoints.json`
 - operators deterministically discover per-network baked defaults for a release/build from that release's `light-default-checkpoints.json`; runtime probing via `zevm_lightSyncStatus` is optional verification, not required discovery
 - deterministic baked-default discovery from release metadata is defined only for published release identifiers
@@ -130,7 +130,7 @@ Operator release/provenance flow contract:
 
 - metadata-backed published-release flow is strict and ordered: select one published `releaseIdentifier` -> fetch both required assets from that identifier -> validate section 3.4 invariants -> materialize pinned repository commits/toolchain -> run source build
 - the `releaseIdentifier` used for asset fetch, tuple validation, and provenance recording must be the same identifier; mixing assets or tuples across identifiers is invalid
-- operators must persist one downstream provenance record per build containing: provenance state (`metadata-backed` or `unreleased-commit`), ZEVM `releaseIdentifier` when metadata-backed, and the full pin tuple `(zevmGitRevision, voltaireGitRevision, guillotineMiniGitRevision, zigVersion)`
+- operators must persist one downstream provenance record per build containing: provenance state (`metadata-backed` or `unreleased-commit`), ZEVM `releaseIdentifier` when metadata-backed, and the full pin tuple `(zevmGitRevision, voltaireGitRevision, guillotineGitRevision, guillotineMiniGitRevision, zigVersion)`
 - unreleased-commit flow has no release-asset discovery step: operators derive tuple values from local checkouts/toolchain state, record provenance as `unreleased-commit`, and must not populate that record with a synthesized or guessed metadata-backed `releaseIdentifier`
 
 Correction-release supersession note contract:
@@ -339,10 +339,10 @@ Snap serving contract:
 - only state roots the node has snapshotted (the head and the most recent few heads it was asked for) are served; any other root gets the empty reply that `snap/1` defines for unavailable state
 - a snapshot whose root does not equal the head header state root is never served
 
-Snap client contract (library surface, not wired to a CLI sync mode):
+Snap client contract (`--sync-mode snap` with `--storage-engine flat_lsm`):
 
-- the client state machine downloads account ranges, storage ranges, and bytecode for a pivot block, verifies every range proof against the pivot state root or the account storage root, re-pivots when the serving peer no longer has the root, repairs ranges from older pivots with `GetTrieNodes` healing, and persists progress so a restarted sync resumes
-- the result is hashed flat state whose root equals the pivot header state root; the executing state manager is keyed by address and slot preimages, which `snap/1` does not carry, so a snap-synced state is not adopted as the node head in this phase
+- the client state machine (`src/p2p/snap_stream_client.zig` + `src/snapsync/flat_sink.zig`) downloads account ranges, storage ranges, and bytecode for a pivot block, verifies every range proof against the pivot state root or the account storage root, verifies reverse pivot-header linkage and pivot body roots (`transactions_root`, `ommers_hash`, `withdrawals_root`), re-pivots when the serving peer no longer has the root, repairs ranges from older pivots with `GetTrieNodes` disk healing (`DiskHealer`), and persists progress so a restarted sync resumes
+- `FlatSnapSink` writes verified hashed flat state directly into `FlatDb` and `PathTrie` (which are natively keyed by keccak256 account/slot hashes, eliminating any preimage gap), verifies the full reconstructed pivot `stateRoot`, and adopts the verified pivot as the full-node head so live Engine API execution resumes immediately at `pivot + 1`
 
 Engine ancestor backfill contract:
 
@@ -363,6 +363,8 @@ Implementation support context (non-normative): `docs/specs/internal/startup-and
 | `--mode` | `trusted` or `light` | `trusted` (effective only when neither user-supplied `--mode` nor `--config` selects mode; if `--config` is provided it must include exactly one `mode` branch, and user-supplied `--mode` must match that branch) |
 | `--host` | bind host | `127.0.0.1` |
 | `--port` | TCP port | `8545` |
+| `-h`, `--help` | informational action | prints CLI usage help and exits |
+| `-V`, `--version` | informational action | prints `zevm <version>` and exits |
 | `--datadir` | directory path | none (state and chain stay in memory) |
 | `--history-retention` | block count, or `all` | `10064` |
 | `--engine-host` | Engine API bind host | disabled unless Engine API is enabled |
@@ -389,9 +391,11 @@ Subcommands:
 | `--chain-id` | `u64` | `31337` |
 | `--storage-engine` | `flat_lsm` or `legacy_disk` | `flat_lsm` for network presets, `legacy_disk` otherwise |
 | `--sync-mode` | `snap` or `full` | `snap` for full-node P2P sync |
-| `--cache-mb` | `u32` (MiB read cache budget for `flat_lsm`) | `512` |
+| `--cache-mb` | `u32` (MiB read cache budget for `flat_lsm`, min `16`) | `2048` |
 | `--era1-dir` | Era1 pre-Merge archive directory | none |
 | `--in-memory` | presence flag | `false` (opt out of default datadir on `--network`) |
+| `--execution-apis` | presence flag | `false` (loopback execution-apis compatibility profile) |
+| `--execution-fixture-rpc-dir` | directory path | none (opt-in directory of recorded `.io` RPC fixtures) |
 | `--coinbase-index` | integer `0..9` | `0` |
 | `--initial-balance` | decimal wei string | `10000000000000000000000` |
 | `--gas-price` | decimal wei string | `2000000000` |

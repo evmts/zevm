@@ -5,6 +5,7 @@ import ZevmSpec.FlatLayerSpec
 import ZevmSpec.PathTrieSpec
 import ZevmSpec.LsmSpec
 import ZevmSpec.P2pSnapSpec
+import ZevmSpec.ForkchoiceSpec
 
 /-!
 # `zevm-spec` batch CLI

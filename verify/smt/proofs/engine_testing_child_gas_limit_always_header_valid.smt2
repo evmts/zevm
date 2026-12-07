@@ -9,7 +9,7 @@
 ;; Method  : assert hypotheses and NOT(claim). Expected `unsat`: no
 ;;           counterexample exists over the full bit-precise input space.
 ;; Modeled Zig source:
-;; --- src/rpc/dispatch_wiring.zig:4224 (childTestingBlockGasLimit)
+;; --- src/rpc/dispatch_wiring.zig:4228 (childTestingBlockGasLimit)
 ;;   | pub fn childTestingBlockGasLimit(parent_limit: u64, desired_limit: u64) u64 {
 ;;   |     if (parent_limit == desired_limit) return parent_limit;
 ;;   |     const delta = (parent_limit / 1024) -| 1;

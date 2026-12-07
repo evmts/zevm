@@ -9,13 +9,13 @@
 ;; Method  : assert hypotheses and NOT(claim). Expected `unsat`: no
 ;;           counterexample exists over the full bit-precise input space.
 ;; Modeled Zig source:
-;; --- src/rpc/dispatch_wiring.zig:1892 (enginePayloadIdValue)
+;; --- src/rpc/dispatch_wiring.zig:1896 (enginePayloadIdValue)
 ;;   | fn enginePayloadIdValue(allocator: std.mem.Allocator, id: u64) !std.json.Value {
 ;;   |     var bytes: [8]u8 = undefined;
 ;;   |     std.mem.writeInt(u64, &bytes, id, .big);
 ;;   |     return hexBytes(allocator, &bytes);
 ;;   | }
-;; --- src/rpc/dispatch_wiring.zig:4799 (hexBytes)
+;; --- src/rpc/dispatch_wiring.zig:4803 (hexBytes)
 ;;   | fn hexBytes(allocator: std.mem.Allocator, bytes: []const u8) !std.json.Value {
 ;;   |     if (bytes.len == 0) {
 ;;   |         return .{ .string = try allocator.dupe(u8, "0x") };
@@ -26,7 +26,7 @@
 ;;   |     writeHexLower(buf[2..], bytes);
 ;;   |     return .{ .string = buf };
 ;;   | }
-;; --- src/rpc/dispatch_wiring.zig:4826 (writeHexLower)
+;; --- src/rpc/dispatch_wiring.zig:4830 (writeHexLower)
 ;;   | fn writeHexLower(out: []u8, src: []const u8) void {
 ;;   |     const charset = "0123456789abcdef";
 ;;   |     for (src, 0..) |b, i| {
@@ -34,7 +34,7 @@
 ;;   |         out[i * 2 + 1] = charset[b & 0x0f];
 ;;   |     }
 ;;   | }
-;; --- src/rpc/dispatch_wiring.zig:1876 (parseEnginePayloadIdParams)
+;; --- src/rpc/dispatch_wiring.zig:1880 (parseEnginePayloadIdParams)
 ;;   | fn parseEnginePayloadIdParams(params: ?std.json.Value) !u64 {
 ;;   |     const items = try paramsArrayItems(params);
 ;;   |     if (items.len != 1) return error.InvalidParams;

@@ -21,12 +21,14 @@ An interactive dark-editorial benchmark dashboard comparing all workloads, 1,000
 
 Replaying **1,000 consecutive Geth-sealed mixed blocks** (`14.89 GGas`, `384,400` EIP-1559 transactions across 40% DeFi ERC-20, 25% ETH transfers, 15% mixed Mainnet, 10% state-trie expansion, 5% EVM compute, and 5% uncached precompiles on a 10,000-account / 2,000-holder prestate) with full on-disk persistence and mandatory canonical `stateRoot` verification at blocks 100, 250, 500, 750, and 1,000 (`bench/cross-client/chain_1000_bench.mjs`):
 
-| Client | Engine API Wall (Continuous) | Avg ms/blk | p50 / p99 ms | Sustained MGas/s | Peak `VmHWM` (Sampled RSS) | Final Disk | Ready | 0-Diff |
+| Client | Engine API Wall (Continuous) | Avg ms/blk | p50 / p99 ms | Engine API MGas/s | Peak `VmHWM` (Sampled RSS) | Final Disk | Ready | 0-Diff |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :---: |
 | **Reth v2.11.0** | **13.84 s** (14.39 s) | 13.84 ms | 12.04 / 41.18 ms | **1,076.0 MGas/s** | 1,275.7 MiB (1,244.9) | **134.9 MiB** | 362 ms | 5/5 |
 | **Nethermind v2.3.0 (HalfPath)** | **14.27 s** (14.85 s) | 14.27 ms | 12.54 / **38.53 ms** | 1,043.3 MGas/s | 2,949.0 MiB (2,949.0) | 261.8 MiB | 6,152 ms | 5/5 |
 | **Geth v1.17.12** | **21.53 s** (22.07 s) | 21.53 ms | 19.93 / 70.14 ms | 691.6 MGas/s | **755.7 MiB** (753.7) | 899.9 MiB | 649 ms | 5/5 |
 | **ZEVM `flat_lsm` v0.2.0** | **29.25 s** (29.26 s) | 29.25 ms | 23.50 / 59.72 ms | 509.2 MGas/s | 810.1 MiB (701.2) | 447.6 MiB | **181 ms** | 5/5 |
+
+*(Engine API MGas/s divides total gas `14.891 GGas` by accumulated Engine API wall time; over continuous wall-clock time the rates are Reth `1,035`, Nethermind `1,003`, Geth `675`, ZEVM `509 MGas/s`.)*
 
 Key sustained-chain takeaways:
 - **Fastest startup, tighter tail latency than Geth, compact RAM & disk:** ZEVM `flat_lsm` starts in **181 ms** (34× faster than Nethermind, 3.6× faster than Geth), achieves **1.17× lower `p99` tail latency** than Geth (`59.72 ms` vs `70.14 ms`) and **2.0× smaller on-disk size** (`447.6 MiB` vs `899.9 MiB`), while keeping kernel peak `VmHWM` at **`810.1 MiB`** (**3.64× less RAM** than Nethermind's `2,949.0 MiB` and **1.57× less** than Reth's `1,275.7 MiB`).
@@ -34,23 +36,23 @@ Key sustained-chain takeaways:
 
 ### Live Ethereum Mainnet Execution Telemetry (`436.5M` Accounts, `501 GiB` Disk, `Lighthouse/v8.3.3`)
 
-Recorded live on bare-metal `nyc-02` ([`bench/cross-client/results/mainnet-live-proof.json`](https://github.com/evmts/zevm/blob/main/bench/cross-client/results/mainnet-live-proof.json) + `mainnet-live-blocks.jsonl.gz`) on the exact `v0.2.0` `ReleaseFast` binary (`sha256: 7f8b4639e015a03e…`) after full `snap/1` sync of Ethereum Mainnet (`436,510,449` accounts, `~1.55B` storage slots, `~2.7M` bytecodes) paired with `Lighthouse/v8.3.3` reporting `is_syncing: false`, `is_optimistic: false`, `el_offline: false`, `sync_distance: "0"` (`head_slot: 15821060`):
+Recorded live on bare-metal `nyc-02` ([`bench/cross-client/results/mainnet-live-proof.json`](https://github.com/evmts/zevm/blob/main/bench/cross-client/results/mainnet-live-proof.json) + `mainnet-live-blocks.jsonl.gz`) on the exact final `v0.2.0` `ReleaseFast` binary (`/proc/<pid>/exe` `sha256: 22c2c6e2d78f…`, `srcTreeSha256: 7e3a41a24776…`) after full `snap/1` sync of Ethereum Mainnet (`436,510,449` accounts, `~1.55B` storage slots, `~2.7M` bytecodes) paired with `Lighthouse/v8.3.3` reporting `is_syncing: false`, `is_optimistic: false`, `el_offline: false`, `sync_distance: "0"` (`head_slot: 15821457`):
 
-- **5,235 consecutive real Mainnet blocks verified** (`#26575620..#26580854`, including automatic live reorg recovery via `flatdb_persisted_rewound` at `#26577241`) with **0 parent-chain breaks and 0 state-root/receipt mismatches**.
-- **Independently verifiable:** Run `node bench/cross-client/verify_mainnet_proof.mjs --online` to verify the gzipped 5,235-block SHA-256 digest, contiguous parent-hash chain, raw Lighthouse response, binary SHA-256, and live cross-check against public Ethereum Mainnet RPC (`https://ethereum-rpc.publicnode.com`).
-- **`20.11 GiB` `VmRSS` / `20.34 GiB` kernel `VmHWM`** on `501 GiB` on-disk `flat_lsm` state (`--cache-mb 8192`).
-- Live sample tip blocks from `v0.2.0` `/debug/telemetry` (`ZEVM_PROFILE=1`):
+- **5,632 consecutive canonical Mainnet blocks stored** (`#26575620..#26581251`, including verbatim `#26577241 -> #26577240` `flatdb_persisted_rewound` log evidence) with **0 parent-chain breaks**, **12/12** raw-RLP `keccak256` + RLP-field + public Mainnet RPC checkpoints verified, and **18 consecutive live tip blocks** (`#26581234..#26581251`) executed directly by the final `22c2c6e2…` process.
+- **Independently verifiable:** Run `node bench/cross-client/verify_mainnet_proof.mjs --online` to verify the gzipped 5,632-block SHA-256 digest, contiguous parent-hash chain, independent `keccak256(rawHeaderRlp)` + RLP field decoding for all 12 checkpoints against JSONL, raw Lighthouse response, `/proc/<pid>/exe` binary SHA-256 + `srcTreeSha256`, and live cross-check against public Ethereum Mainnet RPC (`https://ethereum-rpc.publicnode.com`).
+- **`7.18 GiB` `VmRSS` / `7.18 GiB` kernel `VmHWM`** on `501 GiB` on-disk `flat_lsm` state (`--cache-mb 8192`).
+- Live sample tip blocks from final `v0.2.0` (`22c2c6e2…`) `/debug/telemetry` (`ZEVM_PROFILE=1`):
 
 | Mainnet Block | Txs | Gas Used | Total Time | EVM Exec | PathTrie Root | Persist | Effective Rate |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `#26580847` | 106 | 5.67 M | **67.2 ms** | 29.0 ms | 27.9 ms | 1.3 ms | 84.3 MGas/s |
-| `#26580850` | 270 | 41.21 M | 325.1 ms | 156.7 ms | 112.1 ms | 14.0 ms | **126.8 MGas/s** |
-| `#26580852` | 248 | 34.41 M | 221.2 ms | 88.0 ms | 94.3 ms | 8.7 ms | **155.6 MGas/s** |
-| `#26580853` | 300 | 37.83 M | 490.5 ms | 370.4 ms | 67.6 ms | 10.4 ms | 77.1 MGas/s |
-| `#26580854` | 280 | 22.36 M | 483.8 ms | 315.9 ms | 118.4 ms | 12.3 ms | 46.2 MGas/s |
-| `#26580855` | 98 | 6.36 M | **73.6 ms** | 32.8 ms | 25.3 ms | 3.4 ms | 86.4 MGas/s |
+| `#26581245` | 186 | 14.39 M | **137.8 ms** | 56.5 ms | 62.4 ms | 2.3 ms | 104.4 MGas/s |
+| `#26581246` | 210 | 24.73 M | 162.9 ms | 79.3 ms | 53.4 ms | 5.2 ms | **151.8 MGas/s** |
+| `#26581247` | 223 | 33.26 M | 243.2 ms | 164.6 ms | 56.3 ms | 3.4 ms | **136.8 MGas/s** |
+| `#26581249` | 216 | 31.88 M | 179.7 ms | 108.0 ms | 48.5 ms | 2.7 ms | **177.4 MGas/s** |
+| `#26581250` | 292 | 40.70 M | 394.2 ms | 308.6 ms | 61.1 ms | 3.5 ms | 103.2 MGas/s |
+| `#26581251` | 230 | 29.17 M | 246.1 ms | 129.5 ms | 80.4 ms | 9.5 ms | 118.5 MGas/s |
 
-*(Heavy cold-trie / 40M–47M-gas tip spikes in the same 10-block sample window ranged from `1.51 s` to `2.84 s`, well within Ethereum's 12 s slot budget.)*
+*(In the full 10-block post-restart sample window, `#26581243` took `2.10 s` and `#26581244` took `9.12 s` on cold disk reads immediately after hot-swap, before settling into `138–466 ms` warm tip latency.)*
 
 ### 12-Workload 20k-Prestate + Warm-OS Restart Suite (`2026-12-07-v0.2.0/disk-cold-r3.json`, 3-Round Medians, `--network host`, 0-Diff)
 
@@ -83,7 +85,7 @@ All clients verified **13/13 `VALID` payloads** to identical canonical `headHash
 
 Key takeaways vs **Nethermind v2.3.0** (reference architecture), **Geth v1.17.12**, and **Reth v2.11.0**:
 
-- **Beats both Nethermind and Geth on 12-workload geometric mean** (`566.6` vs `446.4` Nethermind **1.27×**, vs `513.8` Geth **1.10×** on `engine_newPayloadV3`), outperforming both on **9 of 12** workloads (`erc20_500tx` `3.13×` Nethermind / `1.30×` Geth; `storage_cold_1200slots` `1.96×` Nethermind / `1.55×` Geth; `cold_accounts_1000tx` `1.78×` Nethermind / `1.31×` Geth).
+- **Beats both Nethermind and Geth on 12-workload geometric mean** (`566.6` vs `446.4` Nethermind **1.27×**, vs `513.8` Geth **1.10×** on `engine_newPayloadV3`; `456.8` vs `431.5` / `450.3` on `NP+FCU`), outperforming both on **8 of 12** `engine_newPayloadV3` workloads (**6 of 12** on `NP+FCU`; `erc20_500tx` `3.13×` Nethermind / `1.30×` Geth; `storage_cold_1200slots` `1.96×` Nethermind / `1.55×` Geth; `cold_accounts_1000tx` `1.78×` Nethermind / `1.31×` Geth; Geth leads `eth_transfers_1000tx` at `1,143.8` vs `1,010.1`) and **4 of 5** concurrent JSON-RPC methods (Nethermind leads `eth_getLogs_erc20` at `181` vs `176`).
 - **#1 fastest Warm-OS restart (`212.2 ms`)** across all 4 clients (**29.6× faster** than Nethermind `6,270.8 ms`, **1.94× faster** than Geth `411.2 ms`, **1.56× faster** than Reth `331.4 ms`) and **#1 fastest graceful shutdown (`103.9 ms`)** with **0 blocks lost**.
 - **Where competitors lead:** Reth v2.11.0 leads 12-workload single-block throughput (`903.7 MGas/s` geomean) via parallel multi-core tx prewarming + precompile result caching + async MDBX writes; Geth leads `precompile_bn254mul_2k` (`618.1 MGas/s`) and Nethermind/Reth lead `precompile_ecrecover_4k` (`296.7`/`402.9 MGas/s`) over ZEVM's serial uncached precompile execution (`84.4`/`163.1 MGas/s`).
 
@@ -97,7 +99,7 @@ Key takeaways vs **Nethermind v2.3.0** (reference architecture), **Geth v1.17.12
 | `eth_getBlockByNumber` | 28,893 / **23,394 RPS** (`269 µs` p50) | 18,045 / 19,503 RPS | **33,959** / 22,122 RPS | 12,628 / 8,508 RPS | 29,994 / 22,370 RPS |
 | `eth_getLogs_erc20` | 176 / 692 RPS | **181** / **783 RPS** | 170 / 688 RPS | 140 / 347 RPS | 179 / 750 RPS |
 
-On the 8-workload `disk-r3.json` suite (0 extra prestate, 3 rounds, `--network host`), ZEVM `flat_lsm` also leads all 4 full-node clients on `erc20_500tx` (`1,074.9` vs Reth `1,065.1`, Geth `760.2`, Nethermind `343.3`), `storage_cold_1200slots` (`3,664.1` vs Reth `3,578.7`, Geth `1,791.4`, Nethermind `1,681.9`), `eth_chainId` (`66,546 RPS`), `eth_getBalance` (`67,872 RPS`), and `eth_getBlockByNumber` (`23,394 RPS`), with `498.6 MGas/s` 8-workload geomean (`1.07×` Nethermind `466.8`, `1.22×` Geth `408.1`; Reth `770.6`).
+On the 8-workload `disk-r3.json` suite (0 extra prestate, 3 rounds, `--network host`), ZEVM `flat_lsm` posts `498.6 MGas/s` 8-workload `newPayloadV3` geomean (`1.07×` Nethermind `466.8`, `1.22×` Geth `408.1`; Reth `770.6`), leading all 4 clients on `storage_cold_1200slots` (`3,664.1` vs Reth `3,578.7`, Geth `1,791.4`, Nethermind `1,681.9`), `eth_chainId` (`66,546 RPS`), `eth_getBalance` (`67,872 RPS`), and `eth_getBlockByNumber` (`23,394 RPS`), and edging Reth by `0.9%` within sample spread on `erc20_500tx` `newPayloadV3` (`1,074.9` vs Reth `1,065.1`, while Reth leads `NP+FCU` `980.5` vs `908.0`).
 
 ## Native Zig `ReleaseFast` Subsystem Microbenchmarks
 

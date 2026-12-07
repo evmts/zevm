@@ -2,15 +2,20 @@
 /**
  * Captures a machine-verifiable Ethereum Mainnet live validation bundle from a
  * synced ZEVM flat_lsm node paired with Lighthouse:
- *   1. Dumps every consecutive verified block (`--from-block`..head) from live
+ *   1. Dumps every consecutive canonical block (`--from-block`..head) from live
  *      ZEVM RPC into gzip-compressed JSONL (`mainnet-live-blocks.jsonl.gz`).
  *   2. Captures raw Lighthouse `/eth/v1/node/syncing`, `/eth/v1/node/version`,
  *      and `/eth/v1/beacon/headers/head` JSON responses.
- *   3. Records exact ZEVM binary SHA-256, git/jj commit revision, native dep
- *      pins, Linux kernel `VmRSS`/`VmHWM`, live `WETH`/`USDC` `totalSupply()`,
- *      and live `zevm.log` timing lines emitted by the exact running binary.
- *   4. Cross-checks checkpoint blocks against independent public Ethereum
- *      Mainnet RPC endpoints for external cryptographic attestation.
+ *   3. Records exact ZEVM binary SHA-256, `/proc/<pid>/exe` SHA-256, process
+ *      start UTC timestamp, git/jj commit revision + deterministic source tree
+ *      SHA-256, native dep pins, explicit split between datadir canonical range
+ *      and blocks executed directly by the running binary, Linux kernel
+ *      `VmRSS`/`VmHWM`, live `WETH`/`USDC` `totalSupply()`, and live `zevm.log`
+ *      timing lines clamped to `<= toBlock`.
+ *   4. Fetches raw RLP headers (`debug_getRawHeader`) for >= 10 checkpoints
+ *      spanning the entire range (including `#26577241` post-rewind and the
+ *      running process's first tip block) and cross-checks all of them against
+ *      independent public Ethereum Mainnet RPC endpoints.
  */
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -36,8 +41,11 @@ const FROM_BLOCK = Number(args['from-block'] || 26575620);
 const OUT_DIR = path.resolve(args['out-dir'] || 'bench/cross-client/results');
 const ZEVM_BIN = args['zevm-bin'] || '/var/tmp/zevm-mainnet/zevm';
 const ZEVM_LOG = args['zevm-log'] || '/var/tmp/zevm-mainnet/zevm.log';
+const PREV_LOG = args['prev-log'] || null;
 const ZEVM_PID = args['zevm-pid'] ? Number(args['zevm-pid']) : null;
 const ZEVM_REV = args['zevm-revision'] || null;
+const SRC_TREE_SHA256 = args['src-tree-sha256'] || null;
+const PROC_FIRST_BLOCK = args['proc-first-block'] ? Number(args['proc-first-block']) : null;
 const NATIVE_DEPS_PATH = args['native-deps'] || 'native-dependencies.json';
 const EXTERNAL_RPCS = (args['external-rpcs'] || 'https://ethereum-rpc.publicnode.com,https://eth.merkle.io')
   .split(',')
@@ -89,30 +97,58 @@ function sha256File(filePath) {
   return hash.digest('hex');
 }
 
-function readProcMemory(pid) {
+function readProcProvenance(pid) {
   if (!pid) return null;
+  const out = { pid, vmRssGiB: null, vmHwmGiB: null, procExeSha256: null, procStartTimeUtc: null };
   try {
     const status = fs.readFileSync(`/proc/${pid}/status`, 'utf8');
     const rss = /VmRSS:\s+(\d+)\s+kB/.exec(status);
     const hwm = /VmHWM:\s+(\d+)\s+kB/.exec(status);
-    return {
-      pid,
-      vmRssGiB: rss ? Number((Number(rss[1]) / (1024 * 1024)).toFixed(2)) : null,
-      vmHwmGiB: hwm ? Number((Number(hwm[1]) / (1024 * 1024)).toFixed(2)) : null,
-    };
-  } catch {
-    return null;
-  }
+    out.vmRssGiB = rss ? Number((Number(rss[1]) / (1024 * 1024)).toFixed(2)) : null;
+    out.vmHwmGiB = hwm ? Number((Number(hwm[1]) / (1024 * 1024)).toFixed(2)) : null;
+  } catch {}
+  try {
+    out.procExeSha256 = sha256File(`/proc/${pid}/exe`);
+  } catch {}
+  try {
+    const stat = fs.readFileSync(`/proc/${pid}/stat`, 'utf8');
+    const closeParen = stat.lastIndexOf(')');
+    const fields = stat.slice(closeParen + 2).trim().split(/\s+/);
+    // Field 22 in /proc/pid/stat is index 19 after comm (field 2).
+    const startTicks = Number(fields[19]);
+    const clkTck = Number(execFileSync('getconf', ['CLK_TCK'], { encoding: 'utf8' }).trim()) || 100;
+    const procStat = fs.readFileSync('/proc/stat', 'utf8');
+    const btimeMatch = /^btime\s+(\d+)/m.exec(procStat);
+    if (btimeMatch && Number.isFinite(startTicks)) {
+      const startSec = Number(btimeMatch[1]) + startTicks / clkTck;
+      out.procStartTimeUtc = new Date(Math.round(startSec * 1000)).toISOString();
+    }
+  } catch {}
+  return out;
 }
 
-function parseLiveTipLogs(logPath, maxSamples = 20) {
-  if (!logPath || !fs.existsSync(logPath)) return { sampleLiveBlocks: [], rawTailLines: [] };
+function extractLineBlockNumber(line) {
+  const m = /(?:head_block_number|block_number|block|from)=(\d+)/.exec(line);
+  return m ? Number(m[1]) : null;
+}
+
+function parseLiveTipLogs(logPath, maxBlock, maxSamples = 20) {
+  if (!logPath || !fs.existsSync(logPath)) {
+    return { sampleLiveBlocks: [], rawTailLines: [], firstExecutedBlock: null, rewindLogLines: [] };
+  }
   const raw = fs.readFileSync(logPath, 'utf8');
   const lines = raw.split(/\r?\n/);
   const matched = [];
   const rawTail = [];
+  const rewindLogLines = [];
+  let firstExecutedBlock = null;
   const re = /block=(\d+).*?txs=(\d+).*?gas=(\d+).*?total_ms=([\d.]+).*?evm_ms=([\d.]+).*?(?:state_root_ms|trie_ms)=([\d.]+).*?persist_ms=([\d.]+)/;
   for (const line of lines) {
+    if (line.includes('flatdb_persisted_rewound')) {
+      rewindLogLines.push(line);
+    }
+    const blkNum = extractLineBlockNumber(line);
+    if (blkNum !== null && blkNum > maxBlock) continue;
     if (
       line.includes('fullnode_block_profile') ||
       line.includes('engine_new_payload_valid') ||
@@ -121,12 +157,18 @@ function parseLiveTipLogs(logPath, maxSamples = 20) {
       line.includes('engine_forkchoice_updated')
     ) {
       rawTail.push(line);
+      if (blkNum !== null && blkNum >= FROM_BLOCK && (line.includes('engine_forkchoice_updated') || line.includes('fullnode_block_profile'))) {
+        if (firstExecutedBlock === null || blkNum < firstExecutedBlock) firstExecutedBlock = blkNum;
+      }
     }
     const m = re.exec(line);
     if (m) {
+      const blockNumber = Number(m[1]);
+      if (blockNumber > maxBlock) continue;
+      if (firstExecutedBlock === null || blockNumber < firstExecutedBlock) firstExecutedBlock = blockNumber;
       const gasUsed = Number(m[3]);
       matched.push({
-        blockNumber: Number(m[1]),
+        blockNumber,
         txCount: Number(m[2]),
         gasUsed,
         gasUsedM: Number((gasUsed / 1e6).toFixed(2)),
@@ -140,10 +182,42 @@ function parseLiveTipLogs(logPath, maxSamples = 20) {
   return {
     sampleLiveBlocks: matched.slice(-maxSamples),
     rawTailLines: rawTail.slice(-30),
+    firstExecutedBlock,
+    rewindLogLines,
   };
 }
 
-async function externalCrossCheck(blocksToCheck) {
+function selectCheckpointBlocks(rows, extraBlockNumbers = []) {
+  const byNumber = new Map(rows.map((r) => [r.number, r]));
+  const chosen = new Set();
+  const targetCount = 10;
+  for (let i = 0; i < targetCount; i++) {
+    const idx = Math.floor((i * (rows.length - 1)) / (targetCount - 1));
+    chosen.add(rows[idx].number);
+  }
+  for (const n of extraBlockNumbers) {
+    if (Number.isInteger(n) && byNumber.has(n)) chosen.add(n);
+  }
+  return [...chosen].sort((a, b) => a - b).map((n) => byNumber.get(n));
+}
+
+async function fetchRawHeaders(blocks) {
+  const calls = blocks.map((b) => ({
+    method: 'debug_getRawHeader',
+    params: ['0x' + b.number.toString(16)],
+  }));
+  const results = await rpcBatch(EL_RPC, calls);
+  const map = new Map();
+  for (let i = 0; i < blocks.length; i++) {
+    if (typeof results[i] !== 'string' || !results[i].startsWith('0x')) {
+      throw new Error(`debug_getRawHeader failed for block ${blocks[i].number}`);
+    }
+    map.set(blocks[i].number, results[i]);
+  }
+  return map;
+}
+
+async function externalCrossCheck(blocksToCheck, rawHeaderMap) {
   for (const url of EXTERNAL_RPCS) {
     try {
       const checks = [];
@@ -161,8 +235,11 @@ async function externalCrossCheck(blocksToCheck) {
         checks.push({
           blockNumber: blk.number,
           hash: blk.hash,
+          parentHash: blk.parentHash,
           stateRoot: blk.stateRoot,
           receiptsRoot: blk.receiptsRoot,
+          transactionsRoot: blk.transactionsRoot,
+          rawHeaderRlp: rawHeaderMap.get(blk.number) || null,
           hashMatch,
           stateRootMatch,
           receiptsRootMatch,
@@ -224,7 +301,6 @@ async function main() {
     }
   }
 
-  // Verify continuity and exact parent-hash chaining before writing.
   for (let i = 0; i < rows.length; i++) {
     if (rows[i].number !== FROM_BLOCK + i) {
       throw new Error(`non-consecutive block at index ${i}: expected ${FROM_BLOCK + i}, got ${rows[i].number}`);
@@ -245,18 +321,22 @@ async function main() {
   fs.writeFileSync(bundlePath, gzipBuf);
 
   const firstBlk = rows[0];
-  const midBlk = rows[Math.floor(rows.length / 2)];
   const headBlk = rows[rows.length - 1];
-  const externalAttestation = await externalCrossCheck([firstBlk, midBlk, headBlk]);
 
-  const logSummary = parseLiveTipLogs(ZEVM_LOG, 12);
+  const logSummary = parseLiveTipLogs(ZEVM_LOG, headBlk.number, 12);
+  let rewindLogLines = [...logSummary.rewindLogLines];
+  if (PREV_LOG && fs.existsSync(PREV_LOG)) {
+    const prevParsed = parseLiveTipLogs(PREV_LOG, headBlk.number, 0);
+    rewindLogLines = [...prevParsed.rewindLogLines, ...rewindLogLines];
+  }
+
   let sampleLiveBlocks = logSummary.sampleLiveBlocks;
   if (sampleLiveBlocks.length === 0) {
     try {
       const tele = await fetchJson(`${METRICS_API}/debug/telemetry`);
       const recent = Array.isArray(tele?.recentBlocks) ? tele.recentBlocks : [];
       sampleLiveBlocks = recent
-        .filter((b) => b.kind === 'engine_new_payload' && b.blockNumber > 0 && b.stagesNs?.total > 0)
+        .filter((b) => b.kind === 'engine_new_payload' && b.blockNumber > 0 && b.blockNumber <= headBlk.number && b.stagesNs?.total > 0)
         .slice(-10)
         .map((b) => {
           const s = b.stagesNs;
@@ -282,14 +362,23 @@ async function main() {
       console.warn(`[warn] /debug/telemetry fetch failed: ${err.message}`);
     }
   }
-  const procMem = readProcMemory(ZEVM_PID);
+  sampleLiveBlocks = sampleLiveBlocks.filter((b) => b.blockNumber <= headBlk.number);
+
+  const finalBinaryFirstBlock = PROC_FIRST_BLOCK || logSummary.firstExecutedBlock || (sampleLiveBlocks[0]?.blockNumber ?? headBlk.number);
+  const finalBinaryBlocksCount = Math.max(0, headBlk.number - finalBinaryFirstBlock + 1);
+
+  const checkpointBlocks = selectCheckpointBlocks(rows, [26577241, finalBinaryFirstBlock]);
+  const rawHeaderMap = await fetchRawHeaders(checkpointBlocks);
+  const externalAttestation = await externalCrossCheck(checkpointBlocks, rawHeaderMap);
+
+  const procInfo = readProcProvenance(ZEVM_PID);
   const binSha256 = sha256File(ZEVM_BIN);
   let nativeDeps = null;
   if (fs.existsSync(NATIVE_DEPS_PATH)) {
     try { nativeDeps = JSON.parse(fs.readFileSync(NATIVE_DEPS_PATH, 'utf8')); } catch {}
   }
 
-  let diskUsageGiB = 496;
+  let diskUsageGiB = 501;
   try {
     const duOut = execFileSync('du', ['-BG', '-s', '/var/tmp/zevm-mainnet/el'], { encoding: 'utf8' }).trim();
     const m = /^(\d+)G/.exec(duOut);
@@ -300,11 +389,11 @@ async function main() {
   const minLatency = warmLatencies.length ? Math.min(...warmLatencies) : null;
   const maxLatency = warmLatencies.length ? Math.max(...warmLatencies) : null;
   const peakMgas = sampleLiveBlocks.length
-    ? Math.max(...sampleLiveBlocks.map((b) => b.totalMs > 0 ? (b.gasUsed / (b.totalMs * 1000)) : 0))
+    ? Math.max(...sampleLiveBlocks.map((b) => (b.totalMs > 0 ? b.gasUsed / (b.totalMs * 1000) : 0)))
     : null;
 
   const proof = {
-    schemaVersion: 2,
+    schemaVersion: 3,
     headline: 'Full Ethereum Mainnet Synced & Validating Live Tip Blocks with Lighthouse v8.3.3',
     badge: 'SYNC_DISTANCE=0 · IS_OPTIMISTIC=FALSE · VALID',
     recordedAt,
@@ -313,8 +402,20 @@ async function main() {
     executionClient: `${clientVersion} (flat_lsm + Guillotine default 64-bit EVM)`,
     provenance: {
       zevmRevision: ZEVM_REV,
+      srcTreeSha256: SRC_TREE_SHA256,
       binaryPath: ZEVM_BIN,
       binarySha256: binSha256,
+      procPid: procInfo?.pid ?? null,
+      procExeSha256: procInfo?.procExeSha256 ?? null,
+      procStartTimeUtc: procInfo?.procStartTimeUtc ?? null,
+      executionScope: {
+        datadirCanonicalRange: `${firstBlk.number}..${headBlk.number}`,
+        datadirCanonicalBlockCount: rows.length,
+        finalBinaryRange: `${finalBinaryFirstBlock}..${headBlk.number}`,
+        finalBinaryBlockCount: finalBinaryBlocksCount,
+        note: 'datadirCanonicalRange spans all consecutive canonical blocks stored in flat_lsm since snap-sync pivot adoption (including prior v0.2.0 builds and the live #26577241 persisted rewind); finalBinaryRange records blocks executed directly by the running procExeSha256 binary after hot-swap.',
+      },
+      historicalRewindEvidence: rewindLogLines.slice(-4),
       buildConfig: 'ReleaseFast (x86_64-linux-gnu, Guillotine default 64-bit EVM)',
       nativeDependencies: nativeDeps,
       capturedBy: 'bench/cross-client/capture_mainnet_proof.mjs',
@@ -347,12 +448,14 @@ async function main() {
     liveTip: {
       consecutiveBlocksVerified: rows.length,
       blockRange: `${firstBlk.number}..${headBlk.number}`,
+      finalBinaryBlockRange: `${finalBinaryFirstBlock}..${headBlk.number}`,
+      finalBinaryBlocksExecuted: finalBinaryBlocksCount,
       headBlockNumber: headBlk.number,
       headHash: headBlk.hash,
       stateRoot: headBlk.stateRoot,
       receiptsRoot: headBlk.receiptsRoot,
-      residentMemoryGiB: procMem?.vmRssGiB ?? null,
-      kernelPeakVmHwmGiB: procMem?.vmHwmGiB ?? null,
+      residentMemoryGiB: procInfo?.vmRssGiB ?? null,
+      kernelPeakVmHwmGiB: procInfo?.vmHwmGiB ?? null,
       wethTotalSupplyHex: wethSupply,
       usdcTotalSupplyHex: usdcSupply,
       sampleLiveBlocks,
@@ -360,22 +463,22 @@ async function main() {
     },
     stats: [
       { label: 'Mainnet State Synced', value: '436.5M accts', sub: `~1.55B slots · ~2.7M codes · ${diskUsageGiB} GB disk` },
-      { label: 'Consecutive Verified Blocks', value: `${rows.length} blocks`, sub: `#${firstBlk.number}..#${headBlk.number} · 0 stateRoot/receipt diffs` },
+      { label: 'Canonical Mainnet Chain', value: `${rows.length} blocks`, sub: `#${firstBlk.number}..#${headBlk.number} · ${externalAttestation.checkpoints.length} raw-RLP + external RPC checkpoints (${finalBinaryBlocksCount} live tip blocks on final binary)` },
       {
         label: 'Warm Live Tip Latency',
         value: minLatency !== null ? `${Math.round(minLatency)}–${Math.round(maxLatency)} ms` : 'n/a',
         sub: peakMgas !== null ? `Up to ${peakMgas.toFixed(1)} MGas/s on live Mainnet blocks` : 'Live Mainnet blocks',
       },
       { label: 'Lighthouse CL Parity', value: `sync_distance ${clSyncing?.data?.sync_distance}`, sub: `is_syncing=${clSyncing?.data?.is_syncing} · is_optimistic=${clSyncing?.data?.is_optimistic} · el_offline=${clSyncing?.data?.el_offline}` },
-      { label: 'Resident Memory (436.5M accts)', value: procMem?.vmRssGiB ? `${procMem.vmRssGiB} GiB` : 'n/a', sub: procMem?.vmHwmGiB ? `Kernel VmHWM ${procMem.vmHwmGiB} GiB · 8 GiB flat_lsm cache` : '8 GiB flat_lsm cache' },
+      { label: 'Resident Memory (436.5M accts)', value: procInfo?.vmRssGiB ? `${procInfo.vmRssGiB} GiB` : 'n/a', sub: procInfo?.vmHwmGiB ? `Kernel VmHWM ${procInfo.vmHwmGiB} GiB · 8 GiB flat_lsm cache` : '8 GiB flat_lsm cache' },
     ],
   };
 
   const proofPath = path.join(OUT_DIR, 'mainnet-live-proof.json');
   fs.writeFileSync(proofPath, JSON.stringify(proof, null, 2) + '\n');
-  console.log(`[ok] Captured ${rows.length} consecutive Mainnet blocks (#${firstBlk.number}..#${headBlk.number})`);
+  console.log(`[ok] Captured ${rows.length} consecutive Mainnet blocks (#${firstBlk.number}..#${headBlk.number}); final binary executed #${finalBinaryFirstBlock}..#${headBlk.number} (${finalBinaryBlocksCount} blocks)`);
   console.log(`[ok] Bundle: ${bundlePath} (${gzipBuf.length} bytes, sha256=${gzipSha256})`);
-  console.log(`[ok] External RPC attestation: verified=${externalAttestation.verified} (${externalAttestation.rpcUrl || 'none'})`);
+  console.log(`[ok] External RPC attestation: verified=${externalAttestation.verified} (${externalAttestation.checkpoints.length} raw-RLP checkpoints via ${externalAttestation.rpcUrl || 'none'})`);
   console.log(`[ok] Wrote ${proofPath}`);
 }
 

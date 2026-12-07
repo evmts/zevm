@@ -19,12 +19,14 @@ Recorded `2026-12-07` on bare-metal `nyc-01` (`x86_64` Linux, 48 threads, AMD EP
 - **Chain:** 1,000 Geth-sealed blocks, `384,400` EIP-1559 transactions, `14.89 GGas`, 10,000-account / 2,000-holder prestate (`genesisHash: 0xbd6f67808d7e...`, `headHash: 0x0604b3d34ac0...`, `headStateRoot: 0x62c5dbad4e50...`).
 - **0-Diff Consensus:** All 4 clients verified `5/5` canonical `stateRoot` checkpoints (`#100`, `#250`, `#500`, `#750`, `#1000`) with zero mismatches.
 
-| Client | Engine API Wall (Continuous) | Avg ms/blk | p50 / p99 ms | Sustained MGas/s | Peak `VmHWM` (Sampled RSS) | Final Disk | Ready | 0-Diff |
+| Client | Engine API Wall (Continuous) | Avg ms/blk | p50 / p99 ms | Engine API MGas/s | Peak `VmHWM` (Sampled RSS) | Final Disk | Ready | 0-Diff |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :---: |
 | **Reth v2.11.0** | **13.84 s** (14.39 s) | 13.84 ms | 12.04 / 41.18 ms | **1,076.0** | 1,275.7 MiB (1,244.9) | **134.9 MiB** | 362 ms | 5/5 |
 | **Nethermind v2.3.0 (HalfPath)** | **14.27 s** (14.85 s) | 14.27 ms | 12.54 / **38.53 ms** | 1,043.3 | 2,949.0 MiB (2,949.0) | 261.8 MiB | 6,152 ms | 5/5 |
 | **Geth v1.17.12** | **21.53 s** (22.07 s) | 21.53 ms | 19.93 / 70.14 ms | 691.6 | **755.7 MiB** (753.7) | 899.9 MiB | 649 ms | 5/5 |
 | **ZEVM `flat_lsm` v0.2.0** | **29.25 s** (29.26 s) | 29.25 ms | 23.50 / 59.72 ms | 509.2 | 810.1 MiB (701.2) | 447.6 MiB | **181 ms** | 5/5 |
+
+*(Engine API MGas/s uses accumulated Engine API wall time as denominator; over continuous wall-clock time the rates are Reth `1,035`, Nethermind `1,003`, Geth `675`, ZEVM `509 MGas/s`.)*
 
 ## 2. 12-Workload 20k-Prestate + Warm-OS Restart Suite (`disk-cold-r3.json`, 3-Round Medians)
 
@@ -70,5 +72,5 @@ Host loadavg: `[23.47, 16.20, 14.71]` start -> `[13.96, 15.52, 14.92]` end on 48
 Host loadavg: `[19.23, 16.44, 15.26]` start -> `[15.66, 16.00, 15.39]` end on 48 threads.
 
 - **8-Workload `newPayloadV3` Geomean:** Reth `770.6` > ZEVM `flat_lsm` **`498.6`** (**1.07×** Nethermind `466.8`, **1.22×** Geth `408.1`).
-- ZEVM `flat_lsm` ranks **#1 across all 4 full-node clients** on `erc20_500tx` (`1,074.9` vs Reth `1,065.1`, Geth `760.2`, Nethermind `343.3`), `storage_cold_1200slots` (`3,664.1` vs Reth `3,578.7`, Geth `1,791.4`, Nethermind `1,681.9`), `eth_chainId` (`66,546 RPS`), `eth_getBalance` (`67,872 RPS`), and `eth_getBlockByNumber` (`23,394 RPS`).
+- ZEVM `flat_lsm` leads all 4 full-node clients on `storage_cold_1200slots` (`3,664.1` vs Reth `3,578.7`, Geth `1,791.4`, Nethermind `1,681.9`), `eth_chainId` (`66,546 RPS`), `eth_getBalance` (`67,872 RPS`), and `eth_getBlockByNumber` (`23,394 RPS`), and edges Reth by `0.9%` within sample spread on `erc20_500tx` `newPayloadV3` (`1,074.9` vs Reth `1,065.1`, while Reth leads `NP+FCU` `980.5` vs `908.0`).
 - **`zevm_telemetry` stage attribution verified (`zevm-flat-profile`):** `compute_keccak_alu` `evmExec = 63.55 ms (98.4%)`, `precompile_ecrecover_4k` `evmExec = 160.66 ms (99.4%)`, `storage_cold_1200slots` `evmExec = 2.59 ms (39.8%)`, `erc20_500tx` `evmExec = 1.43 ms (9.7%)`.

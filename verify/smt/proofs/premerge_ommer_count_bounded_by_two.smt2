@@ -6,7 +6,7 @@
 ;; Method  : assert hypotheses and NOT(claim). Expected `unsat`: no
 ;;           counterexample exists over the full bit-precise input space.
 ;; Modeled Zig source:
-;; --- src/fullnode/premerge.zig:74 (validateOmmers)
+;; --- src/fullnode/premerge.zig:78 (validateOmmers)
 ;;   | pub fn validateOmmers(
 ;;   |     block_number: u64,
 ;;   |     ommers: []const primitives.BlockBody.UncleHeader,
@@ -18,8 +18,15 @@
 ;;   |     if (ommers.len != ommer_hashes.len) return error.InvalidOmmerHash;
 ;;   | 
 ;;   |     for (ommers, ommer_hashes, 0..) |ommer, ommer_hash, idx| {
-;;   |         if (ommer.number >= block_number) return error.InvalidOmmerNumber;
-;;   |         if (block_number - ommer.number > max_ommer_depth) return error.InvalidOmmerNumber;
+;;   |         if (ommer.number == 0 or ommer.number >= block_number) return error.InvalidOmmerNumber;
+;;   |         const depth = block_number - ommer.number;
+;;   |         if (depth > max_ommer_depth) return error.InvalidOmmerNumber;
+;;   |         // Parent height is `ommer.number - 1 == block_number - (depth + 1)`, which sits
+;;   |         // at index `depth` in `ancestor_hashes` (`ancestor_hashes[0]` is `block_number - 1`).
+;;   |         if (depth >= ancestor_hashes.len) return error.InvalidOmmerParent;
+;;   |         if (!std.mem.eql(u8, &ommer.parent_hash, &ancestor_hashes[depth])) {
+;;   |             return error.InvalidOmmerParent;
+;;   |         }
 ;;   |         for (ommer_hashes[0..idx]) |prev_hash| {
 ;;   |             if (std.mem.eql(u8, &prev_hash, &ommer_hash)) return error.DuplicateOmmer;
 ;;   |         }

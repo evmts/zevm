@@ -506,6 +506,7 @@ theorem markInvalid_inv {C : Chain} {s : State} {h : Hash} (hI : Inv C s) (hnone
     Inv C (markInvalid s h) := by
   refine ⟨hI.bound, hI.rooted, ?_, hI.headKnown, hI.safeAnc, hI.finAnc, hI.finSafe⟩
   intro x hdr hx
+  simp only [markInvalid] at hx
   have hne : x ≠ h := by
     intro heq
     subst heq
@@ -581,17 +582,17 @@ theorem stored_payload_has_parent {C : Chain} {s : State} {p : Payload} (hI : In
 /-- **newPayload preserves the engine invariant.** -/
 theorem newPayload_inv {C : Chain} {s : State} (hI : Inv C s) (p : Payload) : Inv C (newPayload C s p).2 := by
   unfold newPayload
-  by_cases h1 : p.header ≠ C.hdr p.hash
-  · rw [if_pos h1]; exact hI
-  rw [if_neg h1]
+  split
+  · exact hI
+  rename_i h1
   have hhdr : p.header = C.hdr p.hash := Decidable.of_not_not h1
-  by_cases h2 : s.invalid p.hash = true
-  · rw [if_pos h2]; exact hI
-  rw [if_neg h2]
+  split
+  · exact hI
+  rename_i h2
   have h2' : s.invalid p.hash = false := by simpa using h2
-  by_cases h3 : (!needsExecution s p.hash) = true
-  · rw [if_pos h3]; exact hI
-  rw [if_neg h3]
+  split
+  · exact hI
+  rename_i h3
   have hne : needsExecution s p.hash = true := by simpa using h3
   cases hp : s.store p.header.parent with
   | none =>
@@ -655,14 +656,16 @@ theorem fcu_inv {C : Chain} {s : State} (forkOk : Header → Attrs → Bool) (hI
     Inv C (forkchoiceUpdated forkOk s r).state := by
   unfold forkchoiceUpdated
   by_cases h1 : s.invalid r.head = true
-  · rw [if_pos h1]; exact hI
-  rw [if_neg h1]
+  · simp only [h1, ↓reduceIte]; exact hI
+  have h1' : s.invalid r.head = false := by simpa using h1
+  simp only [h1', Bool.false_eq_true, ↓reduceIte]
   cases hh : s.store r.head with
   | none => exact hI
   | some _ =>
+    dsimp only
     have hk : (s.store r.head).isSome = true := by rw [hh]; rfl
     by_cases h2 : ancestryOk s.store r.head (optHash r.safe) (optHash r.finalized) = true
-    · rw [if_pos h2]
+    · simp only [h2, ↓reduceIte]
       have hA := applied_inv hI hk h2
       cases r.attrs with
       | none => exact hA
@@ -671,7 +674,8 @@ theorem fcu_inv {C : Chain} {s : State} (forkOk : Header → Attrs → Bool) (hI
         split
         · exact hA
         · exact inv_of_same_fields hA rfl rfl rfl rfl rfl
-    · rw [if_neg h2]; exact hI
+    · have h2' : ancestryOk s.store r.head (optHash r.safe) (optHash r.finalized) = false := by simpa using h2
+      simp only [h2', Bool.false_eq_true, ↓reduceIte]; exact hI
 
 /-! ## Forkchoice status theorems -/
 
@@ -737,7 +741,7 @@ theorem fcu_applied_spec (forkOk : Header → Attrs → Bool) (s : State) (r : F
     | some hd =>
       by_cases h2 : ancestryOk s.store r.head (optHash r.safe) (optHash r.finalized) = true
       · cases r.attrs with
-        | none => simp [h1, h2, createPayloadJob]
+        | none => simp [h1, h2]
         | some a =>
           by_cases h3 : (decide (a.timestamp ≤ hd.timestamp) || !forkOk hd a) = true
           · simp [h1, h2, h3]
@@ -807,21 +811,18 @@ theorem newPayload_valid_stored (C : Chain) (s : State) (p : Payload)
     (h : (newPayload C s p).1 = .valid) : ((newPayload C s p).2.store p.hash).isSome = true := by
   revert h
   unfold newPayload
-  by_cases h1 : p.header ≠ C.hdr p.hash
-  · simp [h1]
-  rw [if_neg h1]
-  by_cases h2 : s.invalid p.hash = true
-  · simp [h2]
-  rw [if_neg h2]
-  by_cases h3 : (!needsExecution s p.hash) = true
-  · rw [if_pos h3]
+  split
+  · intro h; cases h
+  split
+  · intro h; cases h
+  split
+  · rename_i _ _ h3
     intro _
     have hne : needsExecution s p.hash = false := by simpa using h3
     show (s.store p.hash).isSome = true
     cases he : s.store p.hash with
     | none => simp [needsExecution, he] at hne
     | some _ => rfl
-  rw [if_neg h3]
   cases s.store p.header.parent with
   | none =>
     by_cases h4 : s.invalid p.header.parent = true
@@ -1002,7 +1003,7 @@ theorem evictOldest_sublist (l : List (Nat × Hash)) : (evictOldest l).Sublist l
 theorem evictOldest_length (l : List (Nat × Hash)) (h : MAX_ENGINE_PAYLOAD_JOBS ≤ l.length) :
     (evictOldest l).length < l.length := by
   unfold evictOldest
-  rw [if_pos h]
+  simp only [h, ↓reduceIte]
   cases hm : minJobId l with
   | none =>
     have := minJobId_none hm
@@ -1065,9 +1066,8 @@ def demoChain : Chain where
   exec := fun h => decide (2 ≤ h)
   exec_number := by
     intro h hh
-    simp at hh
-    simp
-    omega
+    have hge : 2 ≤ h := of_decide_eq_true hh
+    exact Nat.sub_add_cancel (Nat.le_sub_of_add_le hge)
 
 def genesisState : State where
   store := fun h => if h = 1 then some (demoChain.hdr 1) else none
@@ -1085,8 +1085,7 @@ theorem genesisState_inv : Inv demoChain genesisState where
     · subst h1
       have : some (demoChain.hdr 1) = some v := hx
       exact (Option.some.inj this).symm
-    · have : (none : Option Header) = some v := by simpa [genesisState, h1] using hx
-      cases this
+    · simp [genesisState, h1] at hx
   rooted := by
     intro x v hx hnz
     by_cases h1 : x = 1
@@ -1094,16 +1093,17 @@ theorem genesisState_inv : Inv demoChain genesisState where
       have : some (demoChain.hdr 1) = some v := hx
       rw [← Option.some.inj this] at hnz
       exact (hnz rfl).elim
-    · have : (none : Option Header) = some v := by simpa [genesisState, h1] using hx
-      cases this
+    · simp [genesisState, h1] at hx
   disjoint := fun _ _ _ => rfl
   headKnown := rfl
   safeAnc := fun _ hx => by cases hx
   finAnc := fun _ hx => by cases hx
   finSafe := fun _ _ hx _ => by cases hx
 
-theorem genesisState_jobs : JobsInv genesisState :=
-  ⟨fun _ hj => by cases hj, List.nodup_nil, by decide⟩
+theorem genesisState_jobs : JobsInv genesisState where
+  lt := fun _ hj => by cases hj
+  nodup := List.nodup_nil
+  bounded := by decide
 
 def okFork : Header → Attrs → Bool := fun _ _ => true
 
@@ -1135,9 +1135,8 @@ def badChain : Chain where
   exec := fun h => decide (2 ≤ h ∧ h ≠ 3)
   exec_number := by
     intro h hh
-    simp at hh
-    simp [demoChain]
-    omega
+    have hge : 2 ≤ h := (of_decide_eq_true hh).1
+    exact Nat.sub_add_cancel (Nat.le_sub_of_add_le hge)
 
 example :
     let s := run badChain okFork genesisState [.payload ⟨2, demoChain.hdr 2⟩, .payload ⟨3, demoChain.hdr 3⟩]

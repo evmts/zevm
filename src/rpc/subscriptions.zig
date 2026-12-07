@@ -10,6 +10,7 @@ const block_query_handlers = @import("handlers/block_query_handlers.zig");
 const txpool_handlers = @import("handlers/txpool.zig");
 const rpc_parse = @import("parse.zig");
 const light_query_logs = @import("../light_query_logs.zig");
+const runtime_full = @import("../node/runtime_full.zig");
 
 const max_subscriptions = 64;
 const max_queue_messages = 4096;
@@ -186,11 +187,30 @@ pub const SubscriptionManager = struct {
         };
 
         // Let writers drain while a log-heavy block is being delivered.
-        for (rt.log_index.logsForBlock(block.hash)) |entry| {
-            self.mutex.lock();
-            defer self.mutex.unlock();
-            if (!self.hasFilterLocked(.logs, subscribed_before)) break;
-            self.publishLocked(rt, .{ .log = entry }, subscribed_before);
+        const mem_logs = rt.log_index.logsForBlock(block.hash);
+        if (mem_logs.len > 0) {
+            for (mem_logs) |entry| {
+                self.mutex.lock();
+                defer self.mutex.unlock();
+                if (!self.hasFilterLocked(.logs, subscribed_before)) break;
+                self.publishLocked(rt, .{ .log = entry }, subscribed_before);
+            }
+            return;
+        }
+        if (comptime runtime_full.enabled) {
+            if (rt.full) |host| {
+                var disk_arena = std.heap.ArenaAllocator.init(rt.allocator);
+                defer disk_arena.deinit();
+                const receipts = (runtime_full.queries.loadReceiptsByHash(disk_arena.allocator(), &host.node.chain, block.hash) catch return) orelse return;
+                for (receipts) |receipt| {
+                    for (receipt.logs) |ev| {
+                        self.mutex.lock();
+                        defer self.mutex.unlock();
+                        if (!self.hasFilterLocked(.logs, subscribed_before)) return;
+                        self.publishLocked(rt, .{ .log = .{ .block_hash = block.hash, .log = ev } }, subscribed_before);
+                    }
+                }
+            }
         }
     }
 
