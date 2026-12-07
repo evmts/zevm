@@ -1,0 +1,136 @@
+{
+  "schemaVersion": 2,
+  "commit": "77116d32f5c51184ced227516c0a25e4eb13e5fd",
+  "npmVersionStatus": "No release version is assigned. npm @evmts/zevm@0.2.0 was published 2026-12-06T05:21:59Z from an earlier tree and does not contain this commit.",
+  "generatedAt": "2026-12-07T23:52:49Z",
+  "supersedes": "verify/v0.2.0-verification-report.json (commit 77f3998c, old 679-file fingerprint)",
+  "sourceTreeBinding": {
+    "srcTreeSha256": "dd6968abb32a1ead50757d00bb73b5ebc8682581246395759de0bfc4d8dc2360",
+    "fileCount": 690,
+    "verifyCommand": "python3 scripts/source-tree-hash.py --json",
+    "embedCheckCommand": "python3 scripts/source-tree-hash.py --check-embeds",
+    "note": "The fingerprint now covers every file under src/, including the three @embedFile genesis .alloc.rlp inputs, plus include/*.h and npm/zevm/native. The tree on nyc-01 was unpacked from `git archive 77116d32` and produced the same digest as the local checkout."
+  },
+  "host": {
+    "name": "nyc-01",
+    "os": "linux",
+    "arch": "x86_64",
+    "cpu": "AMD EPYC 7443P 24-Core Processor (48 threads)"
+  },
+  "toolchain": {
+    "zig": "0.15.2",
+    "lean": "4.35.0 (eb6cafb7290e8bd5f2937522d8d804f58f02bafc)",
+    "bitwuzla": "0.11.1",
+    "z3": "5.4.1"
+  },
+  "nativeDependencies": {
+    "voltaire": "a5cd094a194c1633eeac255db771835344857c34",
+    "guillotine": "840f87e62085cdc1489a619b142b399d15ebc988",
+    "guillotine-mini": "695bd57af9fae624dbdb50965490364071cc9010"
+  },
+  "artifacts": {
+    "zevmReleaseFast": {
+      "path": "zig-out/bin/zevm",
+      "bytes": 14792408,
+      "sha256": "a95ed4f84f3224ae5d4554efb6990de24d524dd922d0535cd8aabf87fca075e3"
+    }
+  },
+  "verificationCommand": "zig fmt --check src/ build.zig && zig build dependency-preflight -- --zig-version 0.15.2 && zig build arch-purity-check && zig build -Doptimize=ReleaseFast && zig build test -Doptimize=ReleaseSafe && (cd spec/lean && lake clean) && zig build verify-formal && (cd spec/lean && lake env lean ZevmSpec/Audit.lean) && python3 scripts/check-memory-audit.py --stats && python3 verify/smt/run_smt_suite.py --check && node --test bench/cross-client/mainnet_proof_execution.test.mjs",
+  "gates": {
+    "zigFmtCheck": {
+      "status": "PASS"
+    },
+    "dependencyPreflight": {
+      "status": "PASS",
+      "seconds": 14
+    },
+    "archPurityCheck": {
+      "status": "PASS",
+      "seconds": 12
+    },
+    "releaseFastBuild": {
+      "status": "PASS",
+      "seconds": 271
+    },
+    "unitAndIntegrationTests": {
+      "status": "PASS",
+      "optimize": "ReleaseSafe",
+      "seconds": 1067,
+      "summary": "`zig build test -Doptimize=ReleaseSafe` exited 0. The run did not use `--summary all`, so no test count is recorded here.",
+      "newAtThisCommit": [
+        "src/node/runtime_forkchoice_safety_test.zig: finality ratchet, newPayload backfill isolation, deep reorg with invalid tip, checkpoint preconditions, stale-finality FCU through the JSON-RPC dispatcher, reorg below stored finality, RAM block retention over 600 blocks",
+        "src/node/runtime_full_rewind_test.zig: unclean shutdown recovery without a peer (3 cases), persisted rewind fault after the first durable step, failed rollback resync, multi-block rollback after cold reopen"
+      ]
+    },
+    "formalVerification": {
+      "status": "PASS",
+      "seconds": 68,
+      "layers": {
+        "layer1_lean4Specs": {
+          "status": "PASS",
+          "leanVersion": "4.35.0",
+          "directory": "spec/lean/ZevmSpec/",
+          "cleanBuildVerified": true,
+          "theorems": 254,
+          "sorryCount": 0,
+          "customAxiomCount": 0,
+          "axiomAuditEntries": 26,
+          "breakdown": {
+            "ConsensusMath.lean": 53,
+            "Evm.lean": 41,
+            "FlatLayerSpec.lean": 24,
+            "ForkchoiceSpec.lean": 69,
+            "LsmSpec.lean": 16,
+            "P2pSnapSpec.lean": 22,
+            "PathTrieSpec.lean": 18,
+            "RlpTx.lean": 11
+          },
+          "newAtThisCommit": "run_finalized_number_mono (axioms: propext only): the finalized block number never decreases over any Engine API call sequence. Replaces the recorded findings finalized_can_move_backwards and zero_finalized_erases."
+        },
+        "layer2_zeanZigAirToLean": {
+          "status": "PASS",
+          "leanVersion": "4.35.0",
+          "directory": "verify/lean/ZevmZean/"
+        },
+        "layer3_dualSolverSmt": {
+          "status": "PASS",
+          "theorems": 121,
+          "queriesPassed": 201,
+          "queriesTotal": 201,
+          "sourceBodySha256Pins": 90,
+          "pinChange": "src/chainstore/disk_chain_store.zig::promoteCanonicalChain re-pinned; the modeled orphan-sweep loop is unchanged."
+        },
+        "layer4_compiledLlvmIrEquivalence": {
+          "status": "PASS",
+          "kernelPairsProved": 35,
+          "kernelPairsTotal": 35
+        }
+      }
+    },
+    "memoryAndFfiAudit": {
+      "status": "PASS",
+      "command": "python3 scripts/check-memory-audit.py --stats",
+      "zigFilesScanned": 270,
+      "auditedScopes": 1629,
+      "allocFreeOps": 4564,
+      "ffiBoundarySymbols": 43,
+      "proofTiers": {
+        "FV": 24,
+        "FUZZ": 1008,
+        "TEST": 1629,
+        "ARG": "1629/1629"
+      }
+    },
+    "mainnetProofExecutionEvidenceTests": {
+      "status": "PASS",
+      "command": "node --test bench/cross-client/mainnet_proof_execution.test.mjs",
+      "tests": 6
+    }
+  },
+  "notVerifiedHere": [
+    "Ethereum Mainnet execution with this binary. The committed mainnet-live-proof.json describes binary 22c2c6e2 (commit 77f3998c).",
+    "WASM artifacts and their sizes.",
+    "Hive and execution-spec-tests suites beyond what `zig build test` runs.",
+    "Any independent reviewer verdict. This report lists command results only."
+  ]
+}

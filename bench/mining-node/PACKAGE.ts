@@ -108,6 +108,7 @@ const suite = benchSuite({
     "src/node/runtime_disk.zig",
     "src/node/runtime_full.zig",
     "src/node/runtime_full_queries.zig",
+    "src/node/runtime_full_rewind.zig",
     "src/node/sender_recovery.zig",
     "src/p2p/eth68_rlp.zig",
     "src/p2p/snappy.zig",
