@@ -42,6 +42,9 @@ pub const FullNodeHost = if (enabled) struct {
     kv: *lsm.NativeFlatKv,
     exec: *native_exec.NativeExecutor,
     node: fullnode.FullNode,
+    /// False only when a test simulates an unclean shutdown (`kill -9`, OOM,
+    /// power loss): `deinit` then skips the final head flush.
+    flush_on_close: bool = true,
 
     pub fn open(allocator: std.mem.Allocator, datadir: []const u8, options: AttachOptions) !*FullNodeHost {
         const host = try allocator.create(FullNodeHost);
@@ -90,9 +93,11 @@ pub const FullNodeHost = if (enabled) struct {
     }
 
     pub fn deinit(self: *FullNodeHost) void {
-        self.node.flushHead(true) catch |err| {
-            log.err(.startup, "fullnode_final_flush_failed error={s}", .{@errorName(err)});
-        };
+        if (self.flush_on_close) {
+            self.node.flushHead(true) catch |err| {
+                log.err(.startup, "fullnode_final_flush_failed error={s}", .{@errorName(err)});
+            };
+        }
         self.node.deinit();
         self.exec.deinit();
         self.allocator.destroy(self.exec);
@@ -299,6 +304,14 @@ pub fn promoteEngineHead(
 ) !void {
     if (comptime !enabled) return;
     const host = rt.full orelse return;
+    // After an unclean shutdown the runtime head restarts at the persisted
+    // marker while `DiskChainStore` still holds canonical pointers above it.
+    // Those heights are part of the old canonical chain too: a reorg must
+    // disconnect them, or stale canonical hashes survive above the new head.
+    const old_canonical_max = if (host.node.chain.head) |disk_head|
+        @max(previous_head_number, disk_head.number)
+    else
+        previous_head_number;
 
     var arena_state = std.heap.ArenaAllocator.init(rt.allocator);
     defer arena_state.deinit();
@@ -337,7 +350,7 @@ pub fn promoteEngineHead(
     if (previous_head_hash != null) {
         const start_num = if (common_ancestor_num) |ca| ca + 1 else 0;
         var n = start_num;
-        while (n <= previous_head_number) : (n += 1) {
+        while (n <= old_canonical_max) : (n += 1) {
             const old_hash = (try host.node.chain.getCanonicalHash(n)) orelse continue;
             if (try loadLocalOrDiskBlock(arena, rt, host, n, old_hash)) |old_blk| {
                 const old_txs = try queries.collectTxHashes(arena, &old_blk);
@@ -365,7 +378,7 @@ pub fn promoteEngineHead(
     try host.node.chain.promoteCanonicalChain(
         rev_new.items,
         disconnected.items,
-        if (previous_head_hash != null) previous_head_number else null,
+        if (previous_head_hash != null) old_canonical_max else null,
         .{ .number = head_number, .hash = head_hash },
         next_safe,
         host.node.chain.finalized,
@@ -382,183 +395,14 @@ pub fn promoteEngineHead(
     pruneRamBlocks(rt, host);
 }
 
-/// Snapshot captured before temporarily rewinding `FlatDb` state during an
-/// Engine API `forkchoiceUpdated` branch validation. `DiskChainStore` canonical
-/// pointers, `head`, `safe`, `finalized`, `tx_index`, and `log_blooms` are NOT
-/// mutated until the candidate branch validates and passes ancestry checks.
-/// If candidate validation or ancestry fails, `rollbackPersistedRewind` replays
-/// `old_blocks` back into `FlatDb` and restores `old_persisted` + `old_head`.
-pub const PersistedRewindSnapshot = if (enabled) struct {
-    allocator: std.mem.Allocator,
-    old_persisted_number: u64,
-    old_persisted_hash: [32]u8,
-    old_head_number: u64,
-    old_head_hash: [32]u8,
-    target_number: u64,
-    target_hash: [32]u8,
-    old_blocks: std.ArrayListUnmanaged(chain_import.DecodedBlock) = .empty,
-    active: bool = true,
-
-    pub fn deinit(self: *PersistedRewindSnapshot) void {
-        for (self.old_blocks.items) |*blk| blk.deinit(self.allocator);
-        self.old_blocks.deinit(self.allocator);
-        self.active = false;
-    }
-} else struct {
-    pub fn deinit(_: *@This()) void {}
-};
-
-/// Temporarily rewinds ONLY `FlatDb` persisted state back to canonical ancestor
-/// `target_number`/`target_hash` (`target_number >= max(finalized, min_allowed_number)`),
-/// preserving `DiskChainStore` canonical head/finality/indices untouched and
-/// capturing `old_blocks` so any subsequent validation failure can roll back
-/// `FlatDb` completely.
-pub fn beginPersistedRewind(
-    rt: *runtime_mod.NodeRuntime,
-    target_number: u64,
-    target_hash: [32]u8,
-    min_allowed_number: u64,
-) !PersistedRewindSnapshot {
-    if (comptime !enabled) return error.DataDirUnsupportedMode;
-    const host = rt.full orelse return error.DataDirUnsupportedMode;
-    const old_persisted = host.node.flat.persistedMarker();
-    if (target_number >= old_persisted.number) return error.BlockOutOfRange;
-    if (target_number < min_allowed_number) return error.FinalizedRewindForbidden;
-    if (host.node.chain.finalized) |fin| {
-        if (target_number < fin.number) return error.FinalizedRewindForbidden;
-    }
-    if (!host.node.flat.historyCovers(target_number)) return error.HistoryPruned;
-    const expected_canon = (try host.node.chain.getCanonicalHash(target_number)) orelse return error.MissingBlock;
-    if (!std.mem.eql(u8, &expected_canon, &target_hash)) return error.UnknownLayerTarget;
-
-    const old_head_number = @max(host.node.head_number, old_persisted.number);
-    const old_head_hash = if (host.node.head_number >= old_persisted.number) host.node.head_hash else old_persisted.hash;
-
-    var snapshot = PersistedRewindSnapshot{
-        .allocator = rt.allocator,
-        .old_persisted_number = old_persisted.number,
-        .old_persisted_hash = old_persisted.hash,
-        .old_head_number = old_head_number,
-        .old_head_hash = old_head_hash,
-        .target_number = target_number,
-        .target_hash = target_hash,
-    };
-    errdefer snapshot.deinit();
-
-    // Load every old canonical block `(target_number + 1 ..= old_head_number)`
-    // BEFORE mutating `FlatDb` so rollback is guaranteed to have full block data.
-    var n: u64 = target_number + 1;
-    while (n <= old_head_number) : (n += 1) {
-        const canon_hash = (try host.node.chain.getCanonicalHash(n)) orelse return error.MissingBlock;
-        const decoded = (try queries.loadBlockByNumberAndHash(rt.allocator, &host.node.chain, n, canon_hash)) orelse return error.MissingBlock;
-        try snapshot.old_blocks.append(rt.allocator, decoded);
-    }
-
-    var arena_state = std.heap.ArenaAllocator.init(rt.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-
-    while (host.node.flat.persistedMarker().number > target_number) {
-        const prev_num = host.node.flat.persistedMarker().number - 1;
-        const prev_hash = (try host.node.chain.getCanonicalHash(prev_num)) orelse return error.MissingBlock;
-        const prev_blk = (try loadLocalOrDiskBlock(arena, rt, host, prev_num, prev_hash)) orelse return error.MissingBlock;
-        try host.node.rewindPersistedOne(prev_hash, prev_blk.header.state_root, true);
-    }
-    if (!std.mem.eql(u8, &host.node.flat.persistedMarker().hash, &target_hash)) {
-        return error.InvalidStateRoot;
-    }
-
-    _ = try ensureLocalBlock(rt, target_hash);
-    log.warn(.rpc, "flatdb_persisted_rewound from={} to={} hash=0x{x}", .{
-        old_persisted.number,
-        target_number,
-        target_hash,
-    });
-    return snapshot;
-}
-
-/// Restores `FlatDb` back to `snapshot.old_persisted` + `snapshot.old_head`
-/// after a candidate forkchoice branch failed validation or ancestry checks.
-pub fn rollbackPersistedRewind(
-    rt: *runtime_mod.NodeRuntime,
-    snapshot: *PersistedRewindSnapshot,
-) !void {
-    if (comptime !enabled) return;
-    if (!snapshot.active) return;
-    const host = rt.full orelse return;
-
-    // Discard any unpromoted candidate layers above `target`.
-    try host.node.flat.reloadPersisted();
-
-    for (snapshot.old_blocks.items) |*decoded| {
-        try rt.replayBlockIntoFlatLayer(decoded.block, decoded.owned_body.requests_hash);
-        if (decoded.block.header.number == snapshot.old_persisted_number) {
-            try host.node.flat.flushTo(snapshot.old_persisted_hash, true);
-        }
-    }
-
-    host.node.head_hash = snapshot.old_head_hash;
-    host.node.head_number = snapshot.old_head_number;
-    rt.head_block_number = snapshot.old_head_number;
-    rt.state.resetOverlay();
-    host.node.attachStateManager(&rt.state, snapshot.old_head_hash);
-    snapshot.active = false;
-
-    log.warn(.rpc, "flatdb_persisted_rewind_rolled_back persisted={} head={}", .{
-        snapshot.old_persisted_number,
-        snapshot.old_head_number,
-    });
-}
-
-/// Keeps `rt.blockchain` and `rt.owned_block_bodies` bounded in `flat_lsm` mode
-/// by pruning blocks strictly older than `min(persisted, head) - 128` that are
-/// no longer active in `FlatDb.layers` or pinned by `safe`/`finalized`. All
-/// older blocks remain queryable on demand from `DiskChainStore`.
-pub fn pruneRamBlocks(rt: *runtime_mod.NodeRuntime, host: *FullNodeHost) void {
-    if (comptime !enabled) return;
-    const max_retained_bodies: usize = 256;
-    const recent_window: u64 = 128;
-    if (rt.owned_block_bodies.items.len <= max_retained_bodies) return;
-
-    const anchor = @min(host.node.flat.persistedMarker().number, rt.head_block_number);
-    const keep_floor = anchor -| recent_window;
-    if (keep_floor == 0) return;
-
-    var i: usize = 0;
-    while (i < rt.owned_block_bodies.items.len) {
-        const entry = &rt.owned_block_bodies.items[i];
-        if (std.mem.allEqual(u8, &entry.block_hash, 0)) {
-            i += 1;
-            continue;
-        }
-        const blk = rt.blockchain.block_store.blocks.get(entry.block_hash) orelse {
-            var removed = rt.owned_block_bodies.swapRemove(i);
-            removed.deinit(rt.allocator);
-            continue;
-        };
-        const pinned_safe = if (rt.engine_safe_hash) |sh| std.mem.eql(u8, &sh, &blk.hash) else false;
-        const pinned_fin = if (rt.engine_finalized_hash) |fh| std.mem.eql(u8, &fh, &blk.hash) else false;
-        const keep = blk.header.number == 0 or
-            blk.header.number >= keep_floor or
-            host.node.flat.layers.contains(blk.hash) or
-            pinned_safe or
-            pinned_fin;
-        if (keep) {
-            i += 1;
-            continue;
-        }
-        _ = rt.blockchain.block_store.blocks.remove(blk.hash);
-        _ = rt.blockchain.block_store.orphans.remove(blk.hash);
-        if (rt.blockchain.block_store.canonical_chain.get(blk.header.number)) |ch| {
-            if (std.mem.eql(u8, &ch, &blk.hash)) {
-                _ = rt.blockchain.block_store.canonical_chain.remove(blk.header.number);
-                rt.blockchain.block_store.cached_head_count = rt.blockchain.block_store.canonical_chain.count();
-            }
-        }
-        var removed = rt.owned_block_bodies.swapRemove(i);
-        removed.deinit(rt.allocator);
-    }
-}
+pub const rewind = @import("runtime_full_rewind.zig");
+pub const PersistedRewindSnapshot = rewind.PersistedRewindSnapshot;
+pub const beginPersistedRewind = rewind.beginPersistedRewind;
+pub const rollbackPersistedRewind = rewind.rollbackPersistedRewind;
+pub const resyncHeadToPersisted = rewind.resyncHeadToPersisted;
+pub const pruneRamBlocks = rewind.pruneRamBlocks;
+pub const ram_recent_window = rewind.ram_recent_window;
+pub const ram_block_retention_bound = rewind.ram_block_retention_bound;
 
 /// Persists `safe` and `finalized` forkchoice pointers in `DiskChainStore` and
 /// flushes `FlatDb` up to `finalized` so `LayerTree` stays shallow (O(1) reads
@@ -807,7 +651,7 @@ fn restoreHeadOnReopen(rt: *runtime_mod.NodeRuntime, host: *FullNodeHost) !void 
     }
 }
 
-fn loadLocalOrDiskBlock(
+pub fn loadLocalOrDiskBlock(
     arena: std.mem.Allocator,
     rt: *runtime_mod.NodeRuntime,
     host: *FullNodeHost,

@@ -37,6 +37,8 @@ and NEVER on `sorryAx` or custom axioms.
 #print axioms ZevmSpec.Forkchoice.run_inv
 #print axioms ZevmSpec.Forkchoice.run_head_not_invalid
 #print axioms ZevmSpec.Forkchoice.run_finality_order
+#print axioms ZevmSpec.Forkchoice.run_finalized_number_mono
+#print axioms ZevmSpec.Forkchoice.fcu_idempotent
 #print axioms ZevmSpec.Forkchoice.newPayload_inv
 #print axioms ZevmSpec.Forkchoice.fcu_inv
 #print axioms ZevmSpec.Forkchoice.createPayloadJob_fresh

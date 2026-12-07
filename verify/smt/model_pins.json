@@ -13,7 +13,7 @@
   "src/chainstore/disk_chain_store.zig::canonicalHashKey": "9098ed95bde512cb",
   "src/chainstore/disk_chain_store.zig::encodeU64": "30b17eb9041c65f4",
   "src/chainstore/disk_chain_store.zig::headerKey": "8e9cf2b2d09ce159",
-  "src/chainstore/disk_chain_store.zig::promoteCanonicalChain": "66d721bf25b7ddfa",
+  "src/chainstore/disk_chain_store.zig::promoteCanonicalChain": "52b89bdbafe260c0",
   "src/chainstore/disk_chain_store.zig::tdKey": "288a76d1771dadc4",
   "src/database/wal.zig::lastCommitAfter": "1f3325facbd9c0c3",
   "src/database/wal.zig::next": "7522b9013874c1bd",

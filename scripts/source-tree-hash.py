@@ -25,8 +25,14 @@ SINGLE_FILES = (
     "verify/lean/lean-toolchain",
 )
 
+# `None` hashes every file under the directory. `src` needs that: Zig compiles
+# `@embedFile` inputs (the Mainnet, Sepolia, and Hoodi genesis `.alloc.rlp`
+# files) into the binary, so an extension allow-list would let consensus
+# inputs change without changing the fingerprint.
 SCAN_DIRS = (
-    ("src", (".zig", ".c", ".h", ".S")),
+    ("src", None),
+    ("include", (".h",)),
+    ("npm/zevm/native", (".c", ".h")),
     ("spec/lean", (".lean",)),
     ("verify/lean", (".lean",)),
     ("verify/smt", (".py", ".json", ".smt2")),
@@ -54,7 +60,7 @@ def collect_files() -> list[Path]:
         for dirpath, dirnames, filenames in os.walk(base_path):
             dirnames[:] = sorted(d for d in dirnames if d not in SKIP_PARTS)
             for fname in sorted(filenames):
-                if not fname.endswith(exts):
+                if exts is not None and not fname.endswith(exts):
                     continue
                 p = Path(dirpath) / fname
                 rel = p.relative_to(ROOT).as_posix()
@@ -75,7 +81,26 @@ def compute_tree_sha256() -> tuple[str, int]:
     return h.hexdigest(), len(files)
 
 
+def embedded_inputs_outside_fingerprint() -> list[str]:
+    """Returns `@embedFile` targets in `src` that the fingerprint does not cover."""
+    import re
+
+    covered = {p.resolve() for p in collect_files()}
+    missing: list[str] = []
+    for p in sorted((ROOT / "src").rglob("*.zig")):
+        for target in re.findall(r'@embedFile\("([^"]+)"\)', p.read_text(encoding="utf-8")):
+            resolved = (p.parent / target).resolve()
+            if resolved not in covered:
+                missing.append(f"{p.relative_to(ROOT).as_posix()} -> {target}")
+    return missing
+
+
 def main() -> int:
+    if "--check-embeds" in sys.argv:
+        missing = embedded_inputs_outside_fingerprint()
+        for entry in missing:
+            print(f"embedded input not fingerprinted: {entry}", file=sys.stderr)
+        return 1 if missing else 0
     digest, count = compute_tree_sha256()
     if "--json" in sys.argv:
         print(f'{{"srcTreeSha256":"{digest}","fileCount":{count}}}')

@@ -26,6 +26,18 @@ See [[Overview]], [[Execution-Engine]], and `docs/specs/json-rpc-contract.md`.
 
 `tools/hive_rpc_compat_smoke.js` builds `tools/hive/zevm-client/` and runs the official `lib/execution-apis` `rpc-compat` transcripts against a real ZEVM container. Block responses strictly match the `execution-apis` `Block` schema (omitting extra `totalDifficulty` fields).
 
+## Forkchoice Safety Rules
+
+These rules hold in every storage mode. `spec/lean/ZevmSpec/ForkchoiceSpec.lean` models them and proves `run_finalized_number_mono`: the finalized block number never decreases over any Engine API call sequence.
+
+1. **Finality is a ratchet.** `NodeRuntime.setEngineFinalityHeads` (`src/node/runtime.zig`) and `DiskChainStore` (`src/chainstore/disk_chain_store.zig`) keep the stored finalized block when a later `forkchoiceUpdated` names an older or zero finalized hash. Safe is clamped to the kept finalized block.
+2. **No head below finality.** `validateForkchoiceAncestry` (`src/rpc/dispatch_wiring.zig`) answers `-38002` when the requested head does not descend from the stored finalized block.
+3. **`newPayload` never moves canonical head.** Ancestor backfill from `newPayload` stages blocks only.
+4. **Reorgs validate first.** `importEngineMissingAncestors` checkpoints canonical head during a deep backfill only when the branch extends the current head and the safe and finalized blocks lie on it in order. A reorg branch is executed in full before any canonical pointer moves.
+5. **Head names only state that exists.** After an unclean shutdown, canonical blocks above the `FlatDb` persisted marker are re-executed from `DiskChainStore` on the next Engine API call. A persisted rewind that fails rolls back; if the rollback fails, head is reset to the persisted marker (`src/node/runtime_full_rewind.zig`).
+
+Regression tests: `src/node/runtime_forkchoice_safety_test.zig` and `src/node/runtime_full_rewind_test.zig`.
+
 ## Engine Payload Import Pipeline
 
 `engine_newPayload` executes a block once, and `engine_forkchoiceUpdated` makes it canonical without running it again.

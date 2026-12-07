@@ -1664,7 +1664,7 @@ fn applyEngineForkchoice(
     }
     const safe_hash = if (hashIsZero(state.safe_hash)) null else state.safe_hash;
     const finalized_hash = if (hashIsZero(state.finalized_hash)) null else state.finalized_hash;
-    var rewind_session = runtime_mod.NodeRuntime.ForkchoiceRewindSession{};
+    var rewind_session = runtime_mod.NodeRuntime.ForkchoiceRewindSession{ .fcu_safe_hash = safe_hash };
     defer rewind_session.deinitAndRollbackIfUncommitted(rt);
     const head_block = (try rt.prepareEngineForkchoiceHead(state.head_hash, finalized_hash, &rewind_session)) orelse {
         if (rt.engineInvalidPayloadResult(state.head_hash)) |invalid| {
@@ -1710,12 +1710,17 @@ fn applyEngineForkchoice(
 /// Engine API forkchoice ordering: finalized is an ancestor of (or equal to)
 /// safe, and safe is an ancestor of (or equal to) head. A known-but-unordered
 /// or unknown safe/finalized block is `-38002 Invalid forkchoice state`.
+/// The block this node already finalized must also be an ancestor of (or equal
+/// to) the requested head: no forkchoice state reorgs below stored finality.
 fn validateForkchoiceAncestry(
     rt: *runtime_mod.NodeRuntime,
     head_hash: [32]u8,
     safe_hash: ?[32]u8,
     finalized_hash: ?[32]u8,
 ) !void {
+    if (rt.engine_finalized_hash) |stored| {
+        if (!rt.localBlockIsAncestorOf(stored, head_hash)) return error.InvalidForkchoiceState;
+    }
     if (safe_hash) |hash| {
         const has_safe = rt.blockchain.getBlockLocal(hash) != null or
             (comptime runtime_full.enabled) and (try runtime_full.ensureLocalBlock(rt, hash)) != null;

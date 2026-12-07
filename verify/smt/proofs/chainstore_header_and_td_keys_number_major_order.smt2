@@ -8,7 +8,7 @@
 ;; Method  : assert hypotheses and NOT(claim). Expected `unsat`: no
 ;;           counterexample exists over the full bit-precise input space.
 ;; Modeled Zig source:
-;; --- src/chainstore/disk_chain_store.zig:329 (headerKey)
+;; --- src/chainstore/disk_chain_store.zig:340 (headerKey)
 ;;   | fn headerKey(number: u64, hash: [32]u8) [41]u8 {
 ;;   |     var out: [41]u8 = undefined;
 ;;   |     out[0] = 'h';
@@ -16,7 +16,7 @@
 ;;   |     out[9..41].* = hash;
 ;;   |     return out;
 ;;   | }
-;; --- src/chainstore/disk_chain_store.zig:337 (tdKey)
+;; --- src/chainstore/disk_chain_store.zig:348 (tdKey)
 ;;   | fn tdKey(number: u64, hash: [32]u8) [41]u8 {
 ;;   |     var out: [41]u8 = undefined;
 ;;   |     out[0] = 't';

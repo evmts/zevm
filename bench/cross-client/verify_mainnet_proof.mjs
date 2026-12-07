@@ -23,7 +23,11 @@
  *   6. Running-process provenance (`zevmRevision`, `srcTreeSha256`,
  *      `procExeSha256 === binarySha256`, `procStartTimeUtc <= recordedAt`),
  *      plus strict clamping of `sampleLiveBlocks` to `<= bundle.toBlock`.
- *   7. Optional `--online` flag to re-verify EVERY checkpoint against an
+ *   7. Schema >= 4: one `engine_payload_executed` record per height in
+ *      `finalBinaryRange`, matching the bundle's hash and gasUsed and logged
+ *      inside the process lifetime. Schema 3 carries no such records, so its
+ *      `finalBinaryRange` is reported as an unverified capture-time claim.
+ *   8. Optional `--online` flag to re-verify EVERY checkpoint against an
  *      independent public Ethereum Mainnet RPC.
  */
 import assert from 'node:assert/strict';
@@ -31,6 +35,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import zlib from 'node:zlib';
+import { verifyFinalBinaryExecution } from './mainnet_proof_execution.mjs';
 
 const args = process.argv.slice(2);
 const online = args.includes('--online');
@@ -323,6 +328,18 @@ async function main() {
     assert.equal(Number(rlpBytesToBigInt(fields[11])), row.timestamp, `RLP timestamp mismatch at ${cp.blockNumber}`);
   }
 
+  let finalBinaryStatus;
+  if ((proof.schemaVersion ?? 0) >= 4) {
+    const executed = verifyFinalBinaryExecution(proof, rowsByNumber);
+    finalBinaryStatus = `${executed} blocks with per-block execution records from the final binary`;
+  } else {
+    const scope = proof.provenance?.executionScope;
+    finalBinaryStatus =
+      `finalBinaryRange ${scope?.finalBinaryRange} (${scope?.finalBinaryBlockCount} blocks) NOT VERIFIED: ` +
+      `schema v${proof.schemaVersion} has no per-block execution records`;
+    console.warn(`[warn] ${finalBinaryStatus}`);
+  }
+
   if (online) {
     await verifyOnline(cps);
     console.log(`[ok] Online re-verification passed for all ${cps.length} checkpoints against public Ethereum Mainnet RPC`);
@@ -332,7 +349,7 @@ async function main() {
     `[PASS] Verified ${lines.length} consecutive Ethereum Mainnet blocks (#${first.number}..#${last.number}), ` +
     `${cps.length}/${cps.length} keccak256(rawHeaderRlp)+RLP-field checkpoints matched JSONL, ` +
     `procExeSha256==binarySha256=${proof.provenance.binarySha256.slice(0, 12)}..., ` +
-    `Lighthouse sync_distance=0, head=${last.hash.slice(0, 14)}...`,
+    `Lighthouse sync_distance=0, head=${last.hash.slice(0, 14)}...; ${finalBinaryStatus}`,
   );
 }
 

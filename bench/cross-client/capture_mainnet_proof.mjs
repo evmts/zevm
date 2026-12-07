@@ -22,6 +22,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import zlib from 'node:zlib';
 import { execFileSync } from 'node:child_process';
+import { contiguousExecutedSuffix, parseExecutionRecords } from './mainnet_proof_execution.mjs';
 
 const args = {};
 for (let i = 2; i < process.argv.length; i++) {
@@ -45,7 +46,6 @@ const PREV_LOG = args['prev-log'] || null;
 const ZEVM_PID = args['zevm-pid'] ? Number(args['zevm-pid']) : null;
 const ZEVM_REV = args['zevm-revision'] || null;
 const SRC_TREE_SHA256 = args['src-tree-sha256'] || null;
-const PROC_FIRST_BLOCK = args['proc-first-block'] ? Number(args['proc-first-block']) : null;
 const NATIVE_DEPS_PATH = args['native-deps'] || 'native-dependencies.json';
 const EXTERNAL_RPCS = (args['external-rpcs'] || 'https://ethereum-rpc.publicnode.com,https://eth.merkle.io')
   .split(',')
@@ -134,14 +134,13 @@ function extractLineBlockNumber(line) {
 
 function parseLiveTipLogs(logPath, maxBlock, maxSamples = 20) {
   if (!logPath || !fs.existsSync(logPath)) {
-    return { sampleLiveBlocks: [], rawTailLines: [], firstExecutedBlock: null, rewindLogLines: [] };
+    return { sampleLiveBlocks: [], rawTailLines: [], rewindLogLines: [] };
   }
   const raw = fs.readFileSync(logPath, 'utf8');
   const lines = raw.split(/\r?\n/);
   const matched = [];
   const rawTail = [];
   const rewindLogLines = [];
-  let firstExecutedBlock = null;
   const re = /block=(\d+).*?txs=(\d+).*?gas=(\d+).*?total_ms=([\d.]+).*?evm_ms=([\d.]+).*?(?:state_root_ms|trie_ms)=([\d.]+).*?persist_ms=([\d.]+)/;
   for (const line of lines) {
     if (line.includes('flatdb_persisted_rewound')) {
@@ -151,21 +150,17 @@ function parseLiveTipLogs(logPath, maxBlock, maxSamples = 20) {
     if (blkNum !== null && blkNum > maxBlock) continue;
     if (
       line.includes('fullnode_block_profile') ||
-      line.includes('engine_new_payload_valid') ||
+      line.includes('engine_payload_executed') ||
       line.includes('flatdb_persisted_rewound') ||
       line.includes('engine_ancestor_backfill_start') ||
       line.includes('engine_forkchoice_updated')
     ) {
       rawTail.push(line);
-      if (blkNum !== null && blkNum >= FROM_BLOCK && (line.includes('engine_forkchoice_updated') || line.includes('fullnode_block_profile'))) {
-        if (firstExecutedBlock === null || blkNum < firstExecutedBlock) firstExecutedBlock = blkNum;
-      }
     }
     const m = re.exec(line);
     if (m) {
       const blockNumber = Number(m[1]);
       if (blockNumber > maxBlock) continue;
-      if (firstExecutedBlock === null || blockNumber < firstExecutedBlock) firstExecutedBlock = blockNumber;
       const gasUsed = Number(m[3]);
       matched.push({
         blockNumber,
@@ -182,7 +177,6 @@ function parseLiveTipLogs(logPath, maxBlock, maxSamples = 20) {
   return {
     sampleLiveBlocks: matched.slice(-maxSamples),
     rawTailLines: rawTail.slice(-30),
-    firstExecutedBlock,
     rewindLogLines,
   };
 }
@@ -364,14 +358,27 @@ async function main() {
   }
   sampleLiveBlocks = sampleLiveBlocks.filter((b) => b.blockNumber <= headBlk.number);
 
-  const finalBinaryFirstBlock = PROC_FIRST_BLOCK || logSummary.firstExecutedBlock || (sampleLiveBlocks[0]?.blockNumber ?? headBlk.number);
-  const finalBinaryBlocksCount = Math.max(0, headBlk.number - finalBinaryFirstBlock + 1);
+  // The final-binary claim rests only on `engine_payload_executed` records the
+  // running process logged for canonical hashes. A forkchoiceUpdated to a head
+  // already in the datadir is not execution and never extends this range.
+  const procInfo = readProcProvenance(ZEVM_PID);
+  if (!procInfo?.procStartTimeUtc) throw new Error('--zevm-pid is required: execution records are scoped to the running process');
+  const procStartUnix = Math.floor(Date.parse(procInfo.procStartTimeUtc) / 1000);
+  const logText = fs.existsSync(ZEVM_LOG) ? fs.readFileSync(ZEVM_LOG, 'utf8') : '';
+  const rowsByNumber = new Map(rows.map((r) => [r.number, r]));
+  const finalBinaryExecution = contiguousExecutedSuffix(
+    parseExecutionRecords(logText, procStartUnix),
+    rowsByNumber,
+    headBlk.number,
+  );
+  const finalBinaryFirstBlock = finalBinaryExecution[0]?.blockNumber ?? null;
+  const finalBinaryBlocksCount = finalBinaryExecution.length;
+  const finalBinaryRange = finalBinaryFirstBlock === null ? null : `${finalBinaryFirstBlock}..${headBlk.number}`;
 
   const checkpointBlocks = selectCheckpointBlocks(rows, [26577241, finalBinaryFirstBlock]);
   const rawHeaderMap = await fetchRawHeaders(checkpointBlocks);
   const externalAttestation = await externalCrossCheck(checkpointBlocks, rawHeaderMap);
 
-  const procInfo = readProcProvenance(ZEVM_PID);
   const binSha256 = sha256File(ZEVM_BIN);
   let nativeDeps = null;
   if (fs.existsSync(NATIVE_DEPS_PATH)) {
@@ -393,7 +400,7 @@ async function main() {
     : null;
 
   const proof = {
-    schemaVersion: 3,
+    schemaVersion: 4,
     headline: 'Full Ethereum Mainnet Synced & Validating Live Tip Blocks with Lighthouse v8.3.3',
     badge: 'SYNC_DISTANCE=0 · IS_OPTIMISTIC=FALSE · VALID',
     recordedAt,
@@ -411,9 +418,10 @@ async function main() {
       executionScope: {
         datadirCanonicalRange: `${firstBlk.number}..${headBlk.number}`,
         datadirCanonicalBlockCount: rows.length,
-        finalBinaryRange: `${finalBinaryFirstBlock}..${headBlk.number}`,
+        finalBinaryRange,
         finalBinaryBlockCount: finalBinaryBlocksCount,
-        note: 'datadirCanonicalRange spans all consecutive canonical blocks stored in flat_lsm since snap-sync pivot adoption (including prior v0.2.0 builds and the live #26577241 persisted rewind); finalBinaryRange records blocks executed directly by the running procExeSha256 binary after hot-swap.',
+        finalBinaryExecution,
+        note: 'datadirCanonicalRange spans all consecutive canonical blocks stored in flat_lsm since snap-sync pivot adoption, including blocks executed by earlier builds. finalBinaryRange is the run of consecutive heights ending at head for which the running procExeSha256 process logged an engine_payload_executed record with the canonical hash; finalBinaryExecution lists those records.',
       },
       historicalRewindEvidence: rewindLogLines.slice(-4),
       buildConfig: 'ReleaseFast (x86_64-linux-gnu, Guillotine default 64-bit EVM)',
@@ -448,7 +456,7 @@ async function main() {
     liveTip: {
       consecutiveBlocksVerified: rows.length,
       blockRange: `${firstBlk.number}..${headBlk.number}`,
-      finalBinaryBlockRange: `${finalBinaryFirstBlock}..${headBlk.number}`,
+      finalBinaryBlockRange: finalBinaryRange,
       finalBinaryBlocksExecuted: finalBinaryBlocksCount,
       headBlockNumber: headBlk.number,
       headHash: headBlk.hash,

@@ -27,7 +27,7 @@ Method-level support and exact alias handling are defined in:
 
 ## Browser WASM
 
-Import `createWasmLightClient` from `@evmts/zevm/browser` and supply Beacon and execution endpoints that permit browser requests from your origin. The reactor verifies BLS signatures and execution proofs in WASM. JavaScript uses standard `fetch()` to fulfill the reactor's HTTP requests. If the Beacon endpoint sends its consensus version only as a header, its CORS policy must expose `Eth-Consensus-Version`. By default the client fetches `zevm-light.wasm` (about 463 KB gzip), which contains light mode only; pass `{ wasm }` to use `zevm.wasm` instead.
+Import `createWasmLightClient` from `@evmts/zevm/browser` and supply Beacon and execution endpoints that permit browser requests from your origin. The reactor verifies BLS signatures and execution proofs in WASM. JavaScript uses standard `fetch()` to fulfill the reactor's HTTP requests. If the Beacon endpoint sends its consensus version only as a header, its CORS policy must expose `Eth-Consensus-Version`. By default the client fetches `zevm-light.wasm` (about 452 KB gzip), which contains light mode only; pass `{ wasm }` to use `zevm.wasm` instead.
 
 `consensusRpcUrl` and `executionRpcUrl` each accept a single URL, a comma-separated list, or an ordered array of up to eight HTTP(S) URLs. Each URL's query parameters stay with that provider. Beacon sync and verified execution reads can fall back to another endpoint. A transaction submission uses the active execution endpoint once per request.
 

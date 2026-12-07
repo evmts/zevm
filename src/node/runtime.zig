@@ -2995,6 +2995,10 @@ pub const NodeRuntime = struct {
     pub const ForkchoiceRewindSession = struct {
         snapshot: if (full_node_enabled) ?runtime_full.PersistedRewindSnapshot else void = if (full_node_enabled) null else {},
         committed: bool = false,
+        /// `safeBlockHash` of the forkchoice state being prepared. A deep
+        /// backfill checkpoints canonical head only when this and the finalized
+        /// hash are already known to be consistent with the requested head.
+        fcu_safe_hash: ?[32]u8 = null,
 
         pub fn commit(self: *ForkchoiceRewindSession) void {
             self.committed = true;
@@ -3011,9 +3015,7 @@ pub const NodeRuntime = struct {
             if (comptime full_node_enabled) {
                 if (self.snapshot) |*snap| {
                     if (!self.committed and snap.active) {
-                        runtime_full.rollbackPersistedRewind(rt, snap) catch |err| {
-                            log.err(.rpc, "flatdb_persisted_rewind_rollback_failed error={s}", .{@errorName(err)});
-                        };
+                        runtime_full.rewind.restoreOrResync(rt, snap);
                     }
                     snap.deinit();
                     self.snapshot = null;
@@ -3182,7 +3184,12 @@ pub const NodeRuntime = struct {
             }
         }
 
-        const imported = try self.importEngineMissingAncestors(head_hash, true, finality_floor, session);
+        const imported = try self.importEngineMissingAncestors(head_hash, .{
+            .is_forkchoice = true,
+            .finality_floor = finality_floor,
+            .safe_hash = session.fcu_safe_hash,
+            .finalized_hash = fcu_finalized_hash,
+        }, session);
         if (!imported) return null;
         const resolved = self.blockchain.getBlockLocal(head_hash) orelse
             (if (comptime !light_only_build) try runtime_full.ensureLocalBlock(self, head_hash) else null) orelse
@@ -3191,15 +3198,92 @@ pub const NodeRuntime = struct {
         return resolved;
     }
 
+    const AncestorImport = struct {
+        /// True only for `forkchoiceUpdated`. `newPayload` validation never
+        /// rewinds persisted state and never moves canonical head.
+        is_forkchoice: bool = false,
+        finality_floor: u64 = 0,
+        safe_hash: ?[32]u8 = null,
+        finalized_hash: ?[32]u8 = null,
+    };
+
+    /// True when `block` sits above the `FlatDb` persisted marker. Its state is
+    /// then rebuilt by executing forward from a block that has state; no
+    /// persisted rewind is involved. This is how canonical blocks whose layers
+    /// were lost to an unclean shutdown or a failed rollback are recovered.
+    fn isAbovePersistedMarker(self: *const NodeRuntime, block: primitives.Block.Block) bool {
+        if (comptime full_node_enabled) {
+            if (self.full) |host| return block.header.number > host.node.flat.persistedMarker().number;
+        }
+        return false;
+    }
+
+    fn canonicalHeadHash(self: *const NodeRuntime) ?[32]u8 {
+        if (comptime full_node_enabled) {
+            if (self.full) |host| return host.node.head_hash;
+        }
+        return @constCast(&self.blockchain).getCanonicalHash(self.head_block_number);
+    }
+
+    fn fetchedContains(fetched: []const FetchedEngineFallbackBlock, hash: [32]u8) ?u64 {
+        for (fetched) |item| {
+            if (std.mem.eql(u8, &item.block.hash, &hash)) return item.block.header.number;
+        }
+        return null;
+    }
+
+    /// Height of a forkchoice target on the chain `anchor ++ fetched`, or null
+    /// when the target is not on that chain.
+    fn backfillTargetNumber(
+        self: *NodeRuntime,
+        anchor_hash: [32]u8,
+        fetched: []const FetchedEngineFallbackBlock,
+        target: [32]u8,
+    ) ?u64 {
+        if (fetchedContains(fetched, target)) |number| return number;
+        if (!self.localBlockIsAncestorOf(target, anchor_hash)) return null;
+        const blk = self.blockchain.getBlockLocal(target) orelse return null;
+        return blk.header.number;
+    }
+
+    /// A deep backfill may checkpoint canonical head only when all of these
+    /// hold, so a checkpoint can never promote a block that the finished
+    /// `forkchoiceUpdated` would not also have made canonical:
+    ///   - the call is `forkchoiceUpdated`, not `newPayload`;
+    ///   - no persisted rewind is in flight;
+    ///   - the branch extends the current canonical head (not a reorg);
+    ///   - safe and finalized, when given, lie on that chain with
+    ///     `finalized <= safe`.
+    fn backfillMayCheckpoint(
+        self: *NodeRuntime,
+        opts: AncestorImport,
+        anchor_hash: [32]u8,
+        rewound: bool,
+        fetched: []const FetchedEngineFallbackBlock,
+    ) bool {
+        if (!opts.is_forkchoice or rewound) return false;
+        const head_hash = self.canonicalHeadHash() orelse return false;
+        if (!std.mem.eql(u8, &head_hash, &anchor_hash)) return false;
+        var safe_number: ?u64 = null;
+        if (opts.safe_hash) |hash| {
+            safe_number = self.backfillTargetNumber(anchor_hash, fetched, hash) orelse return false;
+        }
+        if (opts.finalized_hash) |hash| {
+            const fin_number = self.backfillTargetNumber(anchor_hash, fetched, hash) orelse return false;
+            if (safe_number) |sn| {
+                if (fin_number > sn) return false;
+            }
+        }
+        return true;
+    }
+
     fn importEngineMissingAncestors(
         self: *NodeRuntime,
         missing_hash: [32]u8,
-        allow_persisted_rewind: bool,
-        finality_floor: u64,
+        opts: AncestorImport,
         maybe_session: ?*ForkchoiceRewindSession,
     ) anyerror!bool {
         const has_remote_source = self.engine_sync_fallback_url != null or self.engine_ancestor_source != null;
-        if (!has_remote_source and !allow_persisted_rewind) return false;
         var fetched = std.ArrayList(FetchedEngineFallbackBlock){};
         defer {
             for (fetched.items) |*item| item.deinit(self.allocator);
@@ -3214,20 +3298,20 @@ pub const NodeRuntime = struct {
                 (if (comptime !light_only_build) try runtime_full.ensureLocalBlock(self, cursor) else null);
             if (existing_local) |blk| {
                 if (self.hasExecutableState(blk)) break;
-                if (allow_persisted_rewind and try self.canRewindPersistedTo(blk, finality_floor)) {
+                if (opts.is_forkchoice and try self.canRewindPersistedTo(blk, opts.finality_floor)) {
                     rewind_target = blk;
                     break;
                 }
-                // A canonical block without executable state that is NOT eligible
-                // for rewind (e.g. during newPayload or at/below finalized) stops
-                // immediately with SYNCING — never rewinding below finality or
-                // mutating canonical state during payload validation.
-                if (!allow_persisted_rewind or try self.isCanonicalBlockOnDisk(blk)) {
-                    return false;
+                if (!self.isAbovePersistedMarker(blk)) {
+                    // At or below the persisted marker a block's state exists
+                    // only through a persisted rewind, which this block is not
+                    // eligible for (newPayload, or at/below finality). Stop
+                    // with SYNCING. A non-canonical side-branch block during
+                    // FCU falls through: keep walking to its canonical ancestor.
+                    if (!opts.is_forkchoice or try self.isCanonicalBlockOnDisk(blk)) return false;
                 }
-                // Evicted non-canonical side-branch block in DiskChainStore during
-                // FCU: queue it for re-execution and continue walking toward its
-                // canonical ancestor.
+                // The block is on disk without a state layer: queue it for
+                // re-execution and continue walking toward a block with state.
                 if (depth >= ENGINE_SYNC_FALLBACK_MAX_ANCESTORS) return false;
                 var cloned_blk = blk;
                 var owned_body = try chain_import.cloneBlockBody(self.allocator, &cloned_blk);
@@ -3235,14 +3319,11 @@ pub const NodeRuntime = struct {
                 const req_hash = blk.header.requests_hash;
                 owned_body.requests_hash = req_hash;
                 cursor = cloned_blk.header.parent_hash;
-                fetched.append(self.allocator, .{
+                try fetched.append(self.allocator, .{
                     .block = cloned_blk,
                     .owned_body = owned_body,
                     .requests_hash = req_hash,
-                }) catch |err| {
-                    owned_body.deinit(self.allocator);
-                    return err;
-                };
+                });
                 depth += 1;
                 continue;
             }
@@ -3285,26 +3366,45 @@ pub const NodeRuntime = struct {
         }
 
         if (rewind_target) |target| {
-            if (!allow_persisted_rewind) return false;
+            std.debug.assert(opts.is_forkchoice);
             if (comptime full_node_enabled) {
                 const session = maybe_session orelse return false;
-                session.snapshot = try runtime_full.beginPersistedRewind(self, target.header.number, target.hash, finality_floor);
+                session.snapshot = try runtime_full.beginPersistedRewind(
+                    self,
+                    target.header.number,
+                    target.hash,
+                    opts.finality_floor,
+                );
             }
         }
+        const may_checkpoint = self.backfillMayCheckpoint(opts, cursor, rewind_target != null, fetched.items);
+        return self.importFetchedAncestors(missing_hash, fetched.items, may_checkpoint, maybe_session);
+    }
 
-        const total_to_import = fetched.items.len;
+    /// Executes `fetched` oldest-first. Blocks are staged as non-canonical
+    /// layers; canonical head moves only at a checkpoint, and only when
+    /// `may_checkpoint` (see `backfillMayCheckpoint`).
+    fn importFetchedAncestors(
+        self: *NodeRuntime,
+        missing_hash: [32]u8,
+        fetched: []FetchedEngineFallbackBlock,
+        may_checkpoint: bool,
+        maybe_session: ?*ForkchoiceRewindSession,
+    ) anyerror!bool {
+        const total_to_import = fetched.len;
         if (total_to_import > 0) {
-            log.info(.rpc, "engine_ancestor_backfill_start blocks={} from={} to={}", .{
+            log.info(.rpc, "engine_ancestor_backfill_start blocks={} from={} to={} checkpoint={}", .{
                 total_to_import,
-                fetched.items[total_to_import - 1].block.header.number,
-                fetched.items[0].block.header.number,
+                fetched[total_to_import - 1].block.header.number,
+                fetched[0].block.header.number,
+                may_checkpoint,
             });
         }
         var imported_count: usize = 0;
-        var index = fetched.items.len;
+        var index = fetched.len;
         while (index > 0) {
             index -= 1;
-            const item = &fetched.items[index];
+            const item = &fetched[index];
             const imported = try self.importEnginePayloadBlock(item.block, item.requests_hash);
             if (imported.status != .valid) {
                 // Candidate branch failed validation: roll FlatDb back to its
@@ -3319,13 +3419,12 @@ pub const NodeRuntime = struct {
                 };
             }
             imported_count += 1;
-            // Checkpoint deep backfills every 64 blocks (only while >= 64 blocks
-            // below the CL target, and after >= 64 blocks validated on a rewound
-            // branch) so RAM stays bounded while short reorgs validate atomically
-            // before touching canonical head.
+            // Checkpoint a deep catch-up every 64 blocks (while >= 64 blocks
+            // remain) so `FlatDb` can flush and RAM stays bounded. Reorgs and
+            // newPayload backfills never checkpoint: they validate the whole
+            // branch before any canonical pointer moves.
             if (comptime full_node_enabled) {
-                if (index >= 64 and imported_count % 64 == 0 and self.full != null) {
-                    if (maybe_session) |session| session.commit();
+                if (may_checkpoint and index >= 64 and imported_count % 64 == 0 and self.full != null) {
                     _ = try self.setEngineCanonicalHeadDirect(item.block.hash);
                 }
             }
@@ -4586,6 +4685,19 @@ pub const NodeRuntime = struct {
         log_backup_live = false;
     }
 
+    /// One record per block this process executed and validated. It is never
+    /// written for a block already held or for a forkchoice head selection,
+    /// so the Mainnet proof can attribute executed heights to a process
+    /// (`bench/cross-client/mainnet_proof_execution.mjs`).
+    fn logEnginePayloadExecuted(block: primitives.Block.Block) void {
+        log.info(.rpc, "engine_payload_executed block_number={} block_hash=0x{x} gas_used={} txs={}", .{
+            block.header.number,
+            block.hash,
+            block.header.gas_used,
+            block.body.transactions.len,
+        });
+    }
+
     pub fn importEnginePayloadBlock(
         self: *NodeRuntime,
         payload_block: primitives.Block.Block,
@@ -4665,7 +4777,7 @@ pub const NodeRuntime = struct {
             }
             // Payload validation NEVER triggers persisted state rewinds; only
             // forward ancestor catch-up from an executable FlatDb layer is allowed.
-            if (try self.importEngineMissingAncestors(block.header.parent_hash, false, 0, null)) {
+            if (try self.importEngineMissingAncestors(block.header.parent_hash, .{}, null)) {
                 if (self.engine_invalid_payloads.get(block.header.parent_hash)) |record| {
                     try self.rememberInvalidEnginePayload(
                         block.hash,
@@ -4847,6 +4959,7 @@ pub const NodeRuntime = struct {
                     if (self.full) |host| host.node.attachStateManager(&self.state, host.node.head_hash);
                 }
                 if (prof) |p| p.persist_ns +|= telemetry.elapsedNs(t_persist);
+                logEnginePayloadExecuted(block);
                 block_scope.end(block.body.transactions.len, block.header.gas_used);
                 return .{ .status = .valid, .latest_valid_hash = block.hash };
             }
@@ -4870,6 +4983,7 @@ pub const NodeRuntime = struct {
             .captured = captured,
         });
         if (prof) |p| p.persist_ns +|= telemetry.elapsedNs(t_persist);
+        logEnginePayloadExecuted(block);
         block_scope.end(block.body.transactions.len, block.header.gas_used);
 
         return .{ .status = .valid, .latest_valid_hash = block.hash };
@@ -5174,12 +5288,49 @@ pub const NodeRuntime = struct {
         safe_hash: ?[32]u8,
         finalized_hash: ?[32]u8,
     ) void {
-        self.engine_safe_hash = safe_hash;
-        self.engine_finalized_hash = finalized_hash;
+        const finalized = self.ratchetFinalized(finalized_hash);
+        const safe = self.clampSafeToFinalized(safe_hash, finalized);
+        self.engine_safe_hash = safe;
+        self.engine_finalized_hash = finalized;
         self.engine_forkchoice_seen = true;
         if (comptime !light_only_build) {
-            runtime_full.syncFinalityHeads(self, safe_hash, finalized_hash);
+            runtime_full.syncFinalityHeads(self, safe, finalized);
         }
+    }
+
+    /// A finalized block is safe by definition. When the ratchet keeps a
+    /// finalized block that the incoming safe block does not descend from
+    /// (a stale forkchoice state), safe becomes the finalized block, so
+    /// `finalized` is always an ancestor of `safe`.
+    fn clampSafeToFinalized(self: *NodeRuntime, safe_hash: ?[32]u8, finalized: ?[32]u8) ?[32]u8 {
+        const safe = safe_hash orelse return null;
+        const fin = finalized orelse return safe;
+        return if (self.localBlockIsAncestorOf(fin, safe)) safe else fin;
+    }
+
+    /// Finality is monotonic: once a block is finalized, no later forkchoice
+    /// state lowers or clears it. The finalized block is the floor for
+    /// persisted rewinds and reorgs, so accepting an older one would let a
+    /// later `forkchoiceUpdated` reorg below real finality. An incoming
+    /// finalized block that is older than the stored one, absent (zero hash),
+    /// or of unknown height keeps the stored one.
+    fn ratchetFinalized(self: *NodeRuntime, incoming: ?[32]u8) ?[32]u8 {
+        const current = self.engine_finalized_hash orelse return incoming;
+        const next = incoming orelse return current;
+        if (std.mem.eql(u8, &current, &next)) return current;
+        const current_number = self.engineFinalizedBlockNumber() orelse return next;
+        const next_number = self.localBlockNumber(next) orelse return current;
+        if (next_number > current_number) return next;
+        log.warn(.rpc, "engine_finalized_regression_ignored current={} incoming={}", .{ current_number, next_number });
+        return current;
+    }
+
+    fn localBlockNumber(self: *NodeRuntime, hash: [32]u8) ?u64 {
+        if (self.blockchain.getBlockLocal(hash)) |block| return block.header.number;
+        if (comptime full_node_enabled) {
+            if (self.full) |host| return host.node.chain.getBlockNumberByHash(hash) catch null;
+        }
+        return null;
     }
 
     pub fn engineSafeBlockNumber(self: *const NodeRuntime) ?u64 {

@@ -9,14 +9,14 @@
 ;; Method  : assert hypotheses and NOT(claim). Expected `unsat`: no
 ;;           counterexample exists over the full bit-precise input space.
 ;; Modeled Zig source:
-;; --- src/chainstore/disk_chain_store.zig:352 (canonicalHashKey)
+;; --- src/chainstore/disk_chain_store.zig:363 (canonicalHashKey)
 ;;   | fn canonicalHashKey(number: u64) [9]u8 {
 ;;   |     var out: [9]u8 = undefined;
 ;;   |     out[0] = 'c';
 ;;   |     std.mem.writeInt(u64, out[1..9], number, .big);
 ;;   |     return out;
 ;;   | }
-;; --- src/chainstore/disk_chain_store.zig:380 (encodeU64)
+;; --- src/chainstore/disk_chain_store.zig:391 (encodeU64)
 ;;   | fn encodeU64(v: u64) [8]u8 {
 ;;   |     var out: [8]u8 = undefined;
 ;;   |     std.mem.writeInt(u64, &out, v, .big);

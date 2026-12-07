@@ -23,7 +23,7 @@ Forking is a trusted-mode configuration, not a separate runtime mode.
 - [[Beacon-Light-Client]]: sync-committee BLS verification, checkpoints, and MPT state proofs
 - [[P2P-Sync]]: multi-peer block download, snap/1 serving and state sync, Engine ancestor backfill
 - [[ExEx-and-Rebase-Fork]]: Execution Extensions event streams and upstream-following rebase forks
-- [[Formal-Verification-and-Fuzzing]]: 4-layer formal verification (185 `ZevmSpec` + 29 Zean Lean 4 theorems with 0 `sorry`, 77 SMT-LIB2 theorems / 46 SHA-256 pins, 28 LLVM 20 IR kernels), 110k differential fuzz vectors, and 116 native Zig fuzz targets
+- [[Formal-Verification-and-Fuzzing]]: 4-layer formal verification (254 `ZevmSpec` + 29 Zean Lean 4 theorems with 0 `sorry`, 121 SMT-LIB2 theorems / 90 SHA-256 pins, 28 LLVM 20 IR kernels), 110k differential fuzz vectors, and 116 native Zig fuzz targets
 - [[Native-Bindings-and-Releases]]: C ABI, N-API 11-platform matrix, WASM, and reproducible release tuples
 - [[Smithers-Factory-and-Trust]]: Smithers Cloud factory, shared cache trust boundary, Lighthouse backpressure, and MCP auth
 - [[Mythical-History]]: clean architectural evolution of ZEVM from initial prototype to native Zig `0.2.0` (`flat_lsm` full client)

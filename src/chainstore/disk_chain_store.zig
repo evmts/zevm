@@ -117,9 +117,10 @@ pub const DiskChainStore = struct {
         self: *DiskChainStore,
         head: BlockPointer,
         safe: ?BlockPointer,
-        finalized: ?BlockPointer,
+        requested_finalized: ?BlockPointer,
         durable: bool,
     ) !void {
+        const finalized = self.ratchetFinalized(requested_finalized);
         var ops: [3]kv_mod.Op = undefined;
         var count: usize = 0;
         const head_bytes = encodePointer(head);
@@ -144,6 +145,15 @@ pub const DiskChainStore = struct {
         if (finalized) |f| self.finalized = f;
     }
 
+    /// The stored finalized pointer never moves to a lower height: it is the
+    /// floor for reorgs and persisted rewinds. Returns the pointer to write,
+    /// or null to leave the stored one untouched.
+    fn ratchetFinalized(self: *const DiskChainStore, requested: ?BlockPointer) ?BlockPointer {
+        const next = requested orelse return null;
+        const current = self.finalized orelse return next;
+        return if (next.number < current.number) null else next;
+    }
+
     /// Atomically promotes a sequence of canonical blocks (extensions or reorgs),
     /// removing disconnected `tx_index` entries and orphaned heights above
     /// `new_head.number` in one `KvBackend.write` batch along with `head`/`safe`/`finalized`.
@@ -154,12 +164,13 @@ pub const DiskChainStore = struct {
         old_head_number: ?u64,
         new_head: BlockPointer,
         safe: ?BlockPointer,
-        finalized: ?BlockPointer,
+        requested_finalized: ?BlockPointer,
         durable: bool,
     ) !void {
         if (self.finalized) |existing_fin| {
             if (new_head.number < existing_fin.number) return error.FinalizedRewindForbidden;
         }
+        const finalized = self.ratchetFinalized(requested_finalized);
         var arena_state = std.heap.ArenaAllocator.init(self.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();

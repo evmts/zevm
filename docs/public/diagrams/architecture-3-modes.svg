@@ -176,7 +176,7 @@
       <rect width="244" height="82" rx="10" fill="#0b1220" stroke="#34d399" stroke-opacity="0.5"/>
       <text x="14" y="24" class="cardTitle" style="font-size:14px">4-Layer Verification</text>
       <text x="14" y="44" class="body" style="font-size:11.5px">214 Lean 4 · 77 SMT · 28 LLVM IR</text>
-      <text x="14" y="62" class="badge" fill="#6ee7b7">116 native fuzz targets · 0 leaks</text>
+      <text x="14" y="62" class="badge" fill="#6ee7b7">117 native fuzz targets · 0 leaks</text>
     </g>
   </g>
 </svg>

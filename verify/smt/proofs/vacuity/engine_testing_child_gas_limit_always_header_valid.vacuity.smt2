@@ -9,7 +9,7 @@
 ;; This file asserts ONLY the hypotheses. Expected `sat`: the hypotheses
 ;; are consistent, so the companion `unsat` proof is not vacuous.
 ;; Modeled Zig source:
-;; --- src/rpc/dispatch_wiring.zig:4228 (childTestingBlockGasLimit)
+;; --- src/rpc/dispatch_wiring.zig:4233 (childTestingBlockGasLimit)
 ;;   | pub fn childTestingBlockGasLimit(parent_limit: u64, desired_limit: u64) u64 {
 ;;   |     if (parent_limit == desired_limit) return parent_limit;
 ;;   |     const delta = (parent_limit / 1024) -| 1;

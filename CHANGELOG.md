@@ -1,5 +1,22 @@
 # Changelog
 
+## Unreleased
+
+Fixes found by the Rubric B Round 3 review of `77f3998c`. npm `0.2.0` was published on 2026-12-06 and does not contain them.
+
+### Forkchoice Safety & Crash Recovery
+- Never lower or clear the finalized block: `NodeRuntime.setEngineFinalityHeads` and `DiskChainStore` keep the stored finalized pointer when a later `forkchoiceUpdated` names an older or zero finalized hash, so the reorg and persisted-rewind floor cannot regress.
+- Move canonical head during a deep ancestor backfill only for a `forkchoiceUpdated` that extends the current head with consistent safe/finalized blocks. `newPayload` backfills and reorg backfills validate the whole branch before any canonical pointer moves.
+- Recover from an unclean shutdown without a peer: canonical blocks above the `FlatDb` persisted marker whose state layers were lost are re-executed from `DiskChainStore` on the next `newPayload` or `forkchoiceUpdated`, instead of answering `SYNCING` forever. A reorg after such a restart also clears the stale canonical heights above the new head.
+- Make persisted rewind failure-safe: `beginPersistedRewind` rolls back when it fails after a durable step, rollback loads parent headers from disk (multi-block rollback after a cold reopen used to fail with `MissingParentBlock`), and a failed rollback points head at the persisted marker so the node reports only state it holds and heals forward.
+- Fix a decoded-block leak and a double free on allocation failure in the rewind snapshot and ancestor walk.
+
+### Evidence & Provenance
+- Log `engine_payload_executed` for every executed block. `capture_mainnet_proof.mjs` (schema v4) derives the final-binary range only from those records, and `verify_mainnet_proof.mjs` checks one record per height against the bundle; for the committed schema-v3 bundle it reports the 18-block final-binary range as not verified.
+- `scripts/source-tree-hash.py` hashes every file under `src/`, including the `@embedFile` genesis `.alloc.rlp` inputs, and `--check-embeds` fails when an embedded input is outside the fingerprint.
+- `engine_gas_bench.mjs` records `zevmBinarySha256` (it was always `null`: missing `crypto` import and an undefined variable).
+- Correct stale Mainnet proof, win-count, fuzz, theorem, SMT, and WASM-size figures in the README, docs, and wiki, and state which binary each benchmark and proof was measured on.
+
 ## 0.2.0
 
 ### Full Ethereum Execution Client (`flat_lsm`) & Guillotine Default 64-Bit EVM

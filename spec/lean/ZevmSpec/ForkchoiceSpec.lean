@@ -23,12 +23,15 @@ parent's number plus one (`error.InvalidBlockNumber`, a deterministic payload
 error), which `Chain.exec_number` records. State materialization in
 `setEngineCanonicalHead` is assumed to succeed for a known head.
 
+Finality is monotonic. `NodeRuntime.setEngineFinalityHeads` ratchets the
+finalized block (`ratchetFin`: an older or zero `finalizedBlockHash` keeps the
+stored one), clamps safe to it (`clampSafe`), and `validateForkchoiceAncestry`
+rejects a head that does not descend from the stored finalized block
+(`finGuard`). `run_finalized_number_mono` proves the finalized block number
+never decreases over any Engine API call sequence.
+
 Findings recorded as theorems:
 
-* `finalized_can_move_backwards`: production does not require the new
-  finalized block to descend from the previous one, so the finalized block
-  number can decrease across accepted updates. `optHash` also makes a zero
-  `finalizedBlockHash` erase the previous finalized block.
 * `fcu_payloadId_eq_counter`: payload ids are a per-runtime counter, not a hash
   of the payload attributes.
 * `nextPayloadIdAfter_ne_zero` / `createPayloadJob_saturated_repeats`: the
@@ -354,6 +357,37 @@ def ancestryOk (s : Store) (head : Hash) (safe fin : Option Hash) : Bool :=
         | none => true
         | some sh => isAncestor s h sh))
 
+/-- `NodeRuntime.ratchetFinalized`: the stored finalized block is replaced only
+by a block with a strictly larger number. A zero (`none`) or older incoming
+finalized hash keeps the stored one. A stored hash of unknown height yields to
+the incoming one; an incoming hash of unknown height is ignored. -/
+def ratchetFin (st : Store) (cur new : Option Hash) : Option Hash :=
+  match cur, new with
+  | none, n => n
+  | some c, none => some c
+  | some c, some n =>
+    match st c with
+    | none => some n
+    | some ch =>
+      match st n with
+      | none => some c
+      | some nh => if ch.number < nh.number then some n else some c
+
+/-- `NodeRuntime.clampSafeToFinalized`: when the kept finalized block is not an
+ancestor of the incoming safe block, safe becomes the finalized block. -/
+def clampSafe (st : Store) (safe fin : Option Hash) : Option Hash :=
+  match safe, fin with
+  | none, _ => none
+  | some y, none => some y
+  | some y, some f => if isAncestor st f y then some y else some f
+
+/-- Stored-finality guard of `validateForkchoiceAncestry`: the block this node
+already finalized must be an ancestor of the requested head. -/
+def finGuard (st : Store) (cur : Option Hash) (head : Hash) : Bool :=
+  match cur with
+  | none => true
+  | some c => isAncestor st c head
+
 /-- `u64` maximum. -/
 def U64_MAX : Nat := 18446744073709551615
 
@@ -388,6 +422,24 @@ def createPayloadJob (s : State) (parent : Hash) : Nat × State :=
      nextPayloadId := nextPayloadIdAfter s.nextPayloadId,
      jobs := (s.nextPayloadId, parent) :: (evictOldest s.jobs).filter (fun j => j.1 != s.nextPayloadId) })
 
+/-- Finalized block stored by an applied update. -/
+def nextFin (s : State) (r : FcuRequest) : Option Hash :=
+  ratchetFin s.store s.finalized (optHash r.finalized)
+
+/-- Safe block stored by an applied update. -/
+def nextSafe (s : State) (r : FcuRequest) : Option Hash :=
+  clampSafe s.store (optHash r.safe) (nextFin s r)
+
+/-- The state after an applied forkchoice update. -/
+def applied (s : State) (r : FcuRequest) : State :=
+  { s with head := r.head, safe := nextSafe s r, finalized := nextFin s r }
+
+/-- All of `validateForkchoiceAncestry`: the stored-finality guard and the
+ordering of the requested safe and finalized blocks. -/
+def fcuOk (s : State) (r : FcuRequest) : Bool :=
+  finGuard s.store s.finalized r.head &&
+    ancestryOk s.store r.head (optHash r.safe) (optHash r.finalized)
+
 /-- `applyEngineForkchoice` (dispatch_wiring.zig) with `setEngineCanonicalHead`
 and `setEngineFinalityHeads` (runtime.zig). `forkOk` abstracts
 `validateEnginePayloadAttributesForFork`. A rejected payload-attributes check
@@ -398,20 +450,14 @@ def forkchoiceUpdated (forkOk : Header → Attrs → Bool) (s : State) (r : FcuR
     match s.store r.head with
     | none => ⟨.syncing, none, s⟩
     | some headHdr =>
-      if ancestryOk s.store r.head (optHash r.safe) (optHash r.finalized) then
+      if fcuOk s r then
         match r.attrs with
-        | none =>
-          ⟨.valid, none, { s with head := r.head, safe := optHash r.safe, finalized := optHash r.finalized }⟩
+        | none => ⟨.valid, none, applied s r⟩
         | some a =>
           if decide (a.timestamp ≤ headHdr.timestamp) || !forkOk headHdr a then
-            ⟨.invalidPayloadAttributes, none,
-             { s with head := r.head, safe := optHash r.safe, finalized := optHash r.finalized }⟩
+            ⟨.invalidPayloadAttributes, none, applied s r⟩
           else
-            ⟨.valid,
-             some (createPayloadJob { s with head := r.head, safe := optHash r.safe,
-                                             finalized := optHash r.finalized } r.head).1,
-             (createPayloadJob { s with head := r.head, safe := optHash r.safe,
-                                        finalized := optHash r.finalized } r.head).2⟩
+            ⟨.valid, some (createPayloadJob (applied s r) r.head).1, (createPayloadJob (applied s r) r.head).2⟩
       else ⟨.invalidForkchoiceState, none, s⟩
 
 /-- An `engine_newPayloadVN` execution payload: the claimed `blockHash` and the header. -/
@@ -628,16 +674,153 @@ theorem ancestryOk_spec {st : Store} {head : Hash} {safe fin : Option Hash}
     (∀ x y, fin = some x → safe = some y → isAncestor st x y = true) := by
   cases safe <;> cases fin <;> simp_all [ancestryOk, knownAncestor]
 
-/-- The state after an applied forkchoice update. -/
-def applied (s : State) (r : FcuRequest) : State :=
-  { s with head := r.head, safe := optHash r.safe, finalized := optHash r.finalized }
+theorem ratchetFin_cases (st : Store) (cur new : Option Hash) :
+    ratchetFin st cur new = cur ∨ ratchetFin st cur new = new := by
+  cases cur with
+  | none => exact Or.inr (by simp [ratchetFin])
+  | some c =>
+    cases new with
+    | none => exact Or.inl (by simp [ratchetFin])
+    | some n =>
+      cases hc : st c with
+      | none => exact Or.inr (by simp [ratchetFin, hc])
+      | some ch =>
+        cases hn : st n with
+        | none => exact Or.inl (by simp [ratchetFin, hc, hn])
+        | some nh =>
+          by_cases hlt : ch.number < nh.number
+          · exact Or.inr (by simp [ratchetFin, hc, hn, hlt])
+          · exact Or.inl (by simp [ratchetFin, hc, hn, hlt])
+
+/-- **The ratchet never lowers finality.** A stored finalized block of known
+height stays finalized or is replaced by a block of larger height. -/
+theorem ratchetFin_number_mono {st : Store} {c : Hash} {ch : Header} (hc : st c = some ch)
+    (new : Option Hash) :
+    ∃ f fh, ratchetFin st (some c) new = some f ∧ st f = some fh ∧ ch.number ≤ fh.number := by
+  cases new with
+  | none => exact ⟨c, ch, by simp [ratchetFin], hc, Nat.le_refl _⟩
+  | some n =>
+    cases hn : st n with
+    | none => exact ⟨c, ch, by simp [ratchetFin, hc, hn], hc, Nat.le_refl _⟩
+    | some nh =>
+      by_cases hlt : ch.number < nh.number
+      · exact ⟨n, nh, by simp [ratchetFin, hc, hn, hlt], hn, Nat.le_of_lt hlt⟩
+      · exact ⟨c, ch, by simp [ratchetFin, hc, hn, hlt], hc, Nat.le_refl _⟩
+
+theorem ratchetFin_idem (st : Store) (cur new : Option Hash) :
+    ratchetFin st (ratchetFin st cur new) new = ratchetFin st cur new := by
+  cases cur with
+  | none =>
+    cases new with
+    | none => simp [ratchetFin]
+    | some n =>
+      cases hn : st n with
+      | none => simp [ratchetFin, hn]
+      | some nh => simp [ratchetFin, hn]
+  | some c =>
+    cases new with
+    | none => simp [ratchetFin]
+    | some n =>
+      cases hc : st c with
+      | none =>
+        cases hn : st n with
+        | none => simp [ratchetFin, hc, hn]
+        | some nh => simp [ratchetFin, hc, hn]
+      | some ch =>
+        cases hn : st n with
+        | none => simp [ratchetFin, hc, hn]
+        | some nh =>
+          by_cases hlt : ch.number < nh.number
+          · simp [ratchetFin, hc, hn, hlt]
+          · simp [ratchetFin, hc, hn, hlt]
+
+theorem fcuOk_spec {s : State} {r : FcuRequest} (h : fcuOk s r = true) :
+    finGuard s.store s.finalized r.head = true ∧
+      ancestryOk s.store r.head (optHash r.safe) (optHash r.finalized) = true := by
+  simpa [fcuOk] using h
+
+/-- The finalized block an applied update stores is an ancestor of the new head. -/
+theorem nextFin_anc {s : State} {r : FcuRequest} (h : fcuOk s r = true) :
+    ∀ x, nextFin s r = some x → isAncestor s.store x r.head = true := by
+  obtain ⟨hg, ha⟩ := fcuOk_spec h
+  obtain ⟨_, hf, _⟩ := ancestryOk_spec ha
+  intro x hx
+  rcases ratchetFin_cases s.store s.finalized (optHash r.finalized) with hcur | hnew
+  · have hx' : s.finalized = some x := by rw [← hcur]; exact hx
+    simpa [finGuard, hx'] using hg
+  · exact hf x (by rw [← hnew]; exact hx)
 
 theorem applied_inv {C : Chain} {s : State} {r : FcuRequest} (hI : Inv C s)
-    (hk : (s.store r.head).isSome = true)
-    (ha : ancestryOk s.store r.head (optHash r.safe) (optHash r.finalized) = true) :
+    (hk : (s.store r.head).isSome = true) (ha : fcuOk s r = true) :
     Inv C (applied s r) := by
-  obtain ⟨hs, hf, hfs⟩ := ancestryOk_spec ha
-  exact ⟨hI.bound, hI.rooted, hI.disjoint, hk, hs, hf, hfs⟩
+  obtain ⟨_, hanc⟩ := fcuOk_spec ha
+  obtain ⟨hs, _, _⟩ := ancestryOk_spec hanc
+  have hfin := nextFin_anc ha
+  refine ⟨hI.bound, hI.rooted, hI.disjoint, hk, ?_, hfin, ?_⟩
+  · intro x hx
+    change clampSafe s.store (optHash r.safe) (nextFin s r) = some x at hx
+    unfold clampSafe at hx
+    cases hsafe : optHash r.safe with
+    | none => simp [hsafe] at hx
+    | some y =>
+      cases hf : nextFin s r with
+      | none =>
+        simp only [hsafe, hf] at hx
+        obtain rfl : y = x := by simpa using hx
+        exact hs _ hsafe
+      | some f =>
+        simp only [hsafe, hf] at hx
+        by_cases hfy : isAncestor s.store f y = true
+        · simp only [hfy, ↓reduceIte] at hx
+          obtain rfl : y = x := by simpa using hx
+          exact hs _ hsafe
+        · have hfy' : isAncestor s.store f y = false := by simpa using hfy
+          simp only [hfy', Bool.false_eq_true, ↓reduceIte] at hx
+          obtain rfl : f = x := by simpa using hx
+          exact hfin _ hf
+  · intro x y hx hy
+    change nextFin s r = some x at hx
+    change clampSafe s.store (optHash r.safe) (nextFin s r) = some y at hy
+    unfold clampSafe at hy
+    cases hsafe : optHash r.safe with
+    | none => simp [hsafe] at hy
+    | some z =>
+      simp only [hsafe, hx] at hy
+      by_cases hxz : isAncestor s.store x z = true
+      · simp only [hxz, ↓reduceIte] at hy
+        obtain rfl : z = y := by simpa using hy
+        exact hxz
+      · have hxz' : isAncestor s.store x z = false := by simpa using hxz
+        simp only [hxz', Bool.false_eq_true, ↓reduceIte] at hy
+        obtain rfl : x = y := by simpa using hy
+        have hxa := hfin x hx
+        obtain ⟨xh, hxh⟩ : ∃ xh, s.store x = some xh := by
+          cases hsx : s.store x with
+          | none => simp [isAncestor, hsx] at hxa
+          | some xh => exact ⟨xh, rfl⟩
+        exact isAncestor_refl hxh
+
+theorem applied_idem (s : State) (r : FcuRequest) : applied (applied s r) r = applied s r := by
+  have hf : nextFin (applied s r) r = nextFin s r := ratchetFin_idem s.store s.finalized (optHash r.finalized)
+  have hs : nextSafe (applied s r) r = nextSafe s r := by
+    unfold nextSafe
+    rw [hf]
+    rfl
+  show ({ applied s r with head := r.head, safe := nextSafe (applied s r) r,
+                           finalized := nextFin (applied s r) r } : State) = applied s r
+  rw [hs, hf]
+  rfl
+
+theorem applied_fcuOk {s : State} {r : FcuRequest} (h : fcuOk s r = true) : fcuOk (applied s r) r = true := by
+  obtain ⟨_, ha⟩ := fcuOk_spec h
+  have hg : finGuard s.store (nextFin s r) r.head = true := by
+    cases hf : nextFin s r with
+    | none => rfl
+    | some f => simpa [finGuard] using nextFin_anc h f hf
+  show (finGuard s.store (nextFin s r) r.head &&
+    ancestryOk s.store r.head (optHash r.safe) (optHash r.finalized)) = true
+  rw [hg, ha]
+  rfl
 
 theorem inv_of_same_fields {C : Chain} {s s' : State} (hI : Inv C s) (h1 : s'.store = s.store)
     (h2 : s'.invalid = s.invalid) (h3 : s'.head = s.head) (h4 : s'.safe = s.safe)
@@ -664,7 +847,7 @@ theorem fcu_inv {C : Chain} {s : State} (forkOk : Header → Attrs → Bool) (hI
   | some _ =>
     dsimp only
     have hk : (s.store r.head).isSome = true := by rw [hh]; rfl
-    by_cases h2 : ancestryOk s.store r.head (optHash r.safe) (optHash r.finalized) = true
+    by_cases h2 : fcuOk s r = true
     · simp only [h2, ↓reduceIte]
       have hA := applied_inv hI hk h2
       cases r.attrs with
@@ -674,7 +857,7 @@ theorem fcu_inv {C : Chain} {s : State} (forkOk : Header → Attrs → Bool) (hI
         split
         · exact hA
         · exact inv_of_same_fields hA rfl rfl rfl rfl rfl
-    · have h2' : ancestryOk s.store r.head (optHash r.safe) (optHash r.finalized) = false := by simpa using h2
+    · have h2' : fcuOk s r = false := by simpa using h2
       simp only [h2', Bool.false_eq_true, ↓reduceIte]; exact hI
 
 /-! ## Forkchoice status theorems -/
@@ -691,11 +874,12 @@ theorem fcu_unknown_head_syncing (forkOk : Header → Attrs → Bool) (s : State
     (forkchoiceUpdated forkOk s r).status = .syncing ∧ (forkchoiceUpdated forkOk s r).state = s := by
   simp [forkchoiceUpdated, h1, h2]
 
-/-- Unordered or unknown safe/finalized blocks answer `-38002 Invalid
-forkchoice state` and change nothing. -/
+/-- Unordered or unknown safe/finalized blocks, and a head that does not
+descend from the stored finalized block, answer `-38002 Invalid forkchoice
+state` and change nothing. -/
 theorem fcu_bad_ancestry_unchanged (forkOk : Header → Attrs → Bool) (s : State) (r : FcuRequest)
     (h1 : s.invalid r.head = false) (hd : Header) (h2 : s.store r.head = some hd)
-    (h3 : ancestryOk s.store r.head (optHash r.safe) (optHash r.finalized) = false) :
+    (h3 : fcuOk s r = false) :
     (forkchoiceUpdated forkOk s r).status = .invalidForkchoiceState ∧
       (forkchoiceUpdated forkOk s r).state = s := by
   simp [forkchoiceUpdated, h1, h2, h3]
@@ -712,7 +896,7 @@ theorem fcu_rejected_unchanged (forkOk : Header → Attrs → Bool) (s : State) 
   · cases hh : s.store r.head with
     | none => simp [h1]
     | some hd =>
-      by_cases h2 : ancestryOk s.store r.head (optHash r.safe) (optHash r.finalized) = true
+      by_cases h2 : fcuOk s r = true
       · cases r.attrs with
         | none => simp [h1, h2]
         | some a =>
@@ -723,15 +907,15 @@ theorem fcu_rejected_unchanged (forkOk : Header → Attrs → Bool) (s : State) 
 
 /-- An applied update (status `VALID`, or `-38003` after the forkchoice part
 took effect) installs the requested head, which was known and not INVALID,
-and safe/finalized that passed the ancestry check. -/
+and the ratcheted finalized block with safe clamped to it. -/
 theorem fcu_applied_spec (forkOk : Header → Attrs → Bool) (s : State) (r : FcuRequest)
     (hst : (forkchoiceUpdated forkOk s r).status = .valid ∨
       (forkchoiceUpdated forkOk s r).status = .invalidPayloadAttributes) :
     s.invalid r.head = false ∧ (s.store r.head).isSome = true ∧
-      ancestryOk s.store r.head (optHash r.safe) (optHash r.finalized) = true ∧
+      fcuOk s r = true ∧
       (forkchoiceUpdated forkOk s r).state.head = r.head ∧
-      (forkchoiceUpdated forkOk s r).state.safe = optHash r.safe ∧
-      (forkchoiceUpdated forkOk s r).state.finalized = optHash r.finalized := by
+      (forkchoiceUpdated forkOk s r).state.safe = nextSafe s r ∧
+      (forkchoiceUpdated forkOk s r).state.finalized = nextFin s r := by
   revert hst
   unfold forkchoiceUpdated
   by_cases h1 : s.invalid r.head = true
@@ -739,13 +923,13 @@ theorem fcu_applied_spec (forkOk : Header → Attrs → Bool) (s : State) (r : F
   · cases hh : s.store r.head with
     | none => simp [h1]
     | some hd =>
-      by_cases h2 : ancestryOk s.store r.head (optHash r.safe) (optHash r.finalized) = true
+      by_cases h2 : fcuOk s r = true
       · cases r.attrs with
-        | none => simp [h1, h2]
+        | none => simp [h1, h2, applied]
         | some a =>
           by_cases h3 : (decide (a.timestamp ≤ hd.timestamp) || !forkOk hd a) = true
-          · simp [h1, h2, h3]
-          · simp [h1, h2, h3, createPayloadJob]
+          · simp [h1, h2, h3, applied]
+          · simp [h1, h2, h3, createPayloadJob, applied]
       · simp [h1, h2]
 
 /-- **INVALID never becomes head.** An applied update never selects a head that
@@ -768,9 +952,11 @@ theorem fcu_idempotent (forkOk : Header → Attrs → Bool) (s : State) (r : Fcu
   · simp [h1]
   · cases hh : s.store r.head with
     | none => simp [h1, hh]
-    | some _ =>
-      by_cases h2 : ancestryOk s.store r.head (optHash r.safe) (optHash r.finalized) = true
-      · simp [h1, hh, h2, hr]
+    | some hd =>
+      by_cases h2 : fcuOk s r = true
+      · have h1' : (applied s r).invalid r.head = false := by simpa [applied] using h1
+        have hh' : (applied s r).store r.head = some hd := hh
+        simp [h1, h2, hr, h1', hh', applied_fcuOk h2, applied_idem]
       · simp [h1, hh, h2]
 
 /-- Payload ids come from the runtime counter: the id returned is the counter
@@ -784,13 +970,13 @@ theorem fcu_payloadId_eq_counter (forkOk : Header → Attrs → Bool) (s : State
   · cases hh : s.store r.head with
     | none => simp [h1]
     | some hd =>
-      by_cases h2 : ancestryOk s.store r.head (optHash r.safe) (optHash r.finalized) = true
+      by_cases h2 : fcuOk s r = true
       · cases r.attrs with
         | none => simp [h1, h2]
         | some a =>
           by_cases h3 : (decide (a.timestamp ≤ hd.timestamp) || !forkOk hd a) = true
           · simp [h1, h2, h3]
-          · simp [h1, h2, h3, createPayloadJob] <;> omega
+          · simp [h1, h2, h3, createPayloadJob, applied] <;> omega
       · simp [h1, h2]
 
 /-! ## newPayload status theorems -/
@@ -921,10 +1107,106 @@ theorem run_finality_order {C : Chain} (forkOk : Header → Attrs → Bool) {s :
   · intro x hx; exact (isAncestor_iff_reach hl _ _).mp (h.finAnc x hx)
   · intro x y hx hy; exact (isAncestor_iff_reach hl _ _).mp (h.finSafe x y hx hy)
 
+/-- `forkchoiceUpdated` never changes the block store. -/
+theorem fcu_store (forkOk : Header → Attrs → Bool) (s : State) (r : FcuRequest) :
+    (forkchoiceUpdated forkOk s r).state.store = s.store := by
+  unfold forkchoiceUpdated
+  by_cases h1 : s.invalid r.head = true
+  · simp [h1]
+  · cases hh : s.store r.head with
+    | none => simp [h1]
+    | some hd =>
+      by_cases h2 : fcuOk s r = true
+      · cases r.attrs with
+        | none => simp [h1, h2, applied]
+        | some a =>
+          by_cases h3 : (decide (a.timestamp ≤ hd.timestamp) || !forkOk hd a) = true
+          · simp [h1, h2, h3, applied]
+          · simp [h1, h2, h3, createPayloadJob, applied]
+      · simp [h1, h2]
+
+/-- After `forkchoiceUpdated` the finalized block is the previous one or the
+ratcheted one. -/
+theorem fcu_finalized_cases (forkOk : Header → Attrs → Bool) (s : State) (r : FcuRequest) :
+    (forkchoiceUpdated forkOk s r).state.finalized = s.finalized ∨
+      (forkchoiceUpdated forkOk s r).state.finalized = nextFin s r := by
+  unfold forkchoiceUpdated
+  by_cases h1 : s.invalid r.head = true
+  · simp [h1]
+  · cases hh : s.store r.head with
+    | none => simp [h1]
+    | some hd =>
+      by_cases h2 : fcuOk s r = true
+      · cases r.attrs with
+        | none => simp [h1, h2, applied]
+        | some a =>
+          by_cases h3 : (decide (a.timestamp ≤ hd.timestamp) || !forkOk hd a) = true
+          · simp [h1, h2, h3, applied]
+          · simp [h1, h2, h3, createPayloadJob, applied]
+      · simp [h1, h2]
+
+/-- **`forkchoiceUpdated` never lowers finality**, whatever the request and
+whatever its status. -/
+theorem fcu_finalized_number_mono (forkOk : Header → Attrs → Bool) (s : State) (r : FcuRequest)
+    {c : Hash} {ch : Header} (hf : s.finalized = some c) (hc : s.store c = some ch) :
+    ∃ f fh, (forkchoiceUpdated forkOk s r).state.finalized = some f ∧
+      (forkchoiceUpdated forkOk s r).state.store f = some fh ∧ ch.number ≤ fh.number := by
+  rw [fcu_store]
+  rcases fcu_finalized_cases forkOk s r with h | h
+  · exact ⟨c, ch, by rw [h, hf], hc, Nat.le_refl _⟩
+  · obtain ⟨f, fh, hr, hfs, hle⟩ := ratchetFin_number_mono hc (optHash r.finalized)
+    exact ⟨f, fh, by rw [h, nextFin, hf, hr], hfs, hle⟩
+
+/-- `newPayload` never changes the finalized block, and only adds blocks. -/
+theorem newPayload_finalized (C : Chain) (s : State) (p : Payload) :
+    (newPayload C s p).2.finalized = s.finalized ∧ Extends s.store (newPayload C s p).2.store := by
+  have hrefl : Extends s.store s.store := fun _ _ h => h
+  unfold newPayload
+  split
+  · exact ⟨rfl, hrefl⟩
+  · split
+    · exact ⟨rfl, hrefl⟩
+    · split
+      · exact ⟨rfl, hrefl⟩
+      · split
+        · split
+          · exact ⟨rfl, hrefl⟩
+          · exact ⟨rfl, hrefl⟩
+        · split
+          · exact ⟨rfl, insertBlock_extends _ _ _⟩
+          · exact ⟨rfl, hrefl⟩
+
+/-- One Engine API call never lowers finality. -/
+theorem step_finalized_number_mono (C : Chain) (forkOk : Header → Attrs → Bool) (s : State) (e : Event)
+    {c : Hash} {ch : Header} (hf : s.finalized = some c) (hc : s.store c = some ch) :
+    ∃ f fh, (step C forkOk s e).finalized = some f ∧ (step C forkOk s e).store f = some fh ∧
+      ch.number ≤ fh.number := by
+  cases e with
+  | fcu r => exact fcu_finalized_number_mono forkOk s r hf hc
+  | payload p =>
+    obtain ⟨hfin, hext⟩ := newPayload_finalized C s p
+    exact ⟨c, ch, by show (newPayload C s p).2.finalized = some c; rw [hfin, hf], hext c ch hc, Nat.le_refl _⟩
+
+/-- **Finality is monotonic over any Engine API call sequence.** Once a block
+of height `n` is finalized, every later state has a finalized block of height
+at least `n`: no `forkchoiceUpdated` (stale, zero-hash, or adversarially
+ordered) and no `newPayload` lowers or clears it. -/
+theorem run_finalized_number_mono (C : Chain) (forkOk : Header → Attrs → Bool) (evs : List Event) :
+    ∀ (s : State) {c : Hash} {ch : Header}, s.finalized = some c → s.store c = some ch →
+      ∃ f fh, (run C forkOk s evs).finalized = some f ∧ (run C forkOk s evs).store f = some fh ∧
+        ch.number ≤ fh.number := by
+  induction evs with
+  | nil => intro s c ch hf hc; exact ⟨c, ch, hf, hc, Nat.le_refl _⟩
+  | cons e es ih =>
+    intro s c ch hf hc
+    obtain ⟨f, fh, hf', hc', hle⟩ := step_finalized_number_mono C forkOk s e hf hc
+    obtain ⟨g, gh, hg, hgs, hle'⟩ := ih (step C forkOk s e) hf' hc'
+    exact ⟨g, gh, hg, hgs, Nat.le_trans hle hle'⟩
+
 /-- Block numbers never decrease along the stored parent chain, so a
 finalized block that descends from the previous finalized block has a number at
-least as large. Production does not check that descent (see
-`finalized_can_move_backwards`). -/
+least as large. `run_finalized_number_mono` shows the stored finalized block
+number never decreases. -/
 theorem descendant_number_mono {C : Chain} {s : State} (hI : Inv C s) {x y : Hash} {xh yh : Header}
     (hxh : s.store x = some xh) (hyh : s.store y = some yh) (hdesc : Reach s.store x y) :
     xh.number ≤ yh.number :=
@@ -1142,17 +1424,22 @@ example :
     let s := run badChain okFork genesisState [.payload ⟨2, demoChain.hdr 2⟩, .payload ⟨3, demoChain.hdr 3⟩]
     s.invalid 3 = true ∧ (forkchoiceUpdated okFork s ⟨3, 0, 0, none⟩).status = .invalid := by decide
 
-/-- **Spec deviation**: production accepts a finalized block that is an
-ancestor of the previous finalized block, so the finalized block number
-decreases (from 2 to 1 here). -/
-theorem finalized_can_move_backwards :
+/-- **Finality does not move backwards.** A forkchoice state naming an older
+canonical ancestor as finalized is accepted, and the stored finalized block
+stays at block 3. -/
+theorem finalized_never_moves_backwards :
     let s := run demoChain okFork genesisState demoEvents
     let o := forkchoiceUpdated okFork s ⟨4, 3, 2, none⟩
-    s.finalized = some 3 ∧ o.status = .valid ∧ o.state.finalized = some 2 := by decide
+    s.finalized = some 3 ∧ o.status = .valid ∧ o.state.finalized = some 3 := by decide
 
-/-- A zero `finalizedBlockHash` erases the previous finalized block. -/
-theorem zero_finalized_erases :
+/-- A zero `finalizedBlockHash` keeps the previous finalized block. -/
+theorem zero_finalized_keeps :
     let s := run demoChain okFork genesisState demoEvents
-    (forkchoiceUpdated okFork s ⟨4, 0, 0, none⟩).state.finalized = none := by decide
+    (forkchoiceUpdated okFork s ⟨4, 0, 0, none⟩).state.finalized = some 3 := by decide
+
+/-- A stale safe block below the kept finalized block is clamped to it. -/
+theorem stale_safe_clamped :
+    let s := run demoChain okFork genesisState demoEvents
+    (forkchoiceUpdated okFork s ⟨4, 2, 2, none⟩).state.safe = some 3 := by decide
 
 end ZevmSpec.Forkchoice

@@ -16,6 +16,7 @@
 //   node bench/cross-client/engine_gas_bench.mjs [--clients=reth,geth,zevm,zevm-profile] [--reseal] [--rpc-secs=2]
 
 import { spawn, execFileSync } from 'node:child_process';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
 import net from 'node:net';
@@ -782,6 +783,19 @@ function blockTelemetry(snapshot, blockNumber) {
   };
 }
 
+function resolveZevmBin(binPath = null) {
+  return binPath || args['zevm-bin'] || path.join(ROOT, 'zig-out/bin/zevm');
+}
+
+/**
+ * SHA-256 of the ZEVM binary under test. Results are only comparable to a
+ * release when this matches the release binary, so a missing binary fails the
+ * run instead of recording `null`.
+ */
+function sha256OfFile(filePath) {
+  return crypto.createHash('sha256').update(fs.readFileSync(filePath)).digest('hex');
+}
+
 async function startZevm({ genesisPath, jwtPath, rpcPort, enginePort, data, profile = false, flatLsm = false, binPath = null }) {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'zevm-bench-zevm-'));
   const cfgPath = path.join(tmpDir, 'zevm.json');
@@ -793,7 +807,7 @@ async function startZevm({ genesisPath, jwtPath, rpcPort, enginePort, data, prof
   });
   fs.writeFileSync(cfgPath, JSON.stringify(cfg, null, 2));
 
-  const zevmBin = binPath || args['zevm-bin'] || path.join(ROOT, 'zig-out/bin/zevm');
+  const zevmBin = resolveZevmBin(binPath);
   const env = {
     ...process.env,
     ZEVM_LOG_LEVEL: 'err',
@@ -1421,13 +1435,9 @@ async function main() {
     ? path.resolve(args.out)
     : path.join(RESULTS_DIR, `cross-client${outSuffix}-latest.json`);
   const workloadBytecodeDebug = analyzeGenesisContracts(genesis);
-  const zevmBinarySha256 = (() => {
-    try {
-      return crypto.createHash('sha256').update(fs.readFileSync(ZEVM_BIN)).digest('hex');
-    } catch {
-      return null;
-    }
-  })();
+  // `zevm-docker` runs the image's binary, not the host binary hashed here.
+  const ranHostZevm = CLIENTS.some((name) => name.startsWith('zevm') && name !== 'zevm-docker');
+  const zevmBinarySha256 = ranHostZevm ? sha256OfFile(resolveZevmBin()) : null;
   const fullOutput = {
     timestamp: new Date().toISOString(),
     arch: os.arch(),

@@ -9,7 +9,7 @@
 ;; Method  : assert hypotheses and NOT(claim). Expected `unsat`: no
 ;;           counterexample exists over the full bit-precise input space.
 ;; Modeled Zig source:
-;; --- src/chainstore/disk_chain_store.zig:150 (promoteCanonicalChain)
+;; --- src/chainstore/disk_chain_store.zig:160 (promoteCanonicalChain)
 ;;   |     pub fn promoteCanonicalChain(
 ;;   |         self: *DiskChainStore,
 ;;   |         new_canonical: []const CanonicalBlockMeta,
@@ -17,12 +17,13 @@
 ;;   |         old_head_number: ?u64,
 ;;   |         new_head: BlockPointer,
 ;;   |         safe: ?BlockPointer,
-;;   |         finalized: ?BlockPointer,
+;;   |         requested_finalized: ?BlockPointer,
 ;;   |         durable: bool,
 ;;   |     ) !void {
 ;;   |         if (self.finalized) |existing_fin| {
 ;;   |             if (new_head.number < existing_fin.number) return error.FinalizedRewindForbidden;
 ;;   |         }
+;;   |         const finalized = self.ratchetFinalized(requested_finalized);
 ;;   |         var arena_state = std.heap.ArenaAllocator.init(self.allocator);
 ;;   |         defer arena_state.deinit();
 ;;   |         const arena = arena_state.allocator();
