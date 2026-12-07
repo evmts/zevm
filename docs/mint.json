@@ -27,22 +27,26 @@
       "pages": [
         "quickstart/installation",
         "quickstart/run-full-node",
+        "quickstart/observability-and-shadow-diff",
+        "quickstart/mcp-and-agent-skill",
+        "quickstart/run-light-mode",
         "quickstart/run-trusted-mode",
         "quickstart/forked-dev-node",
-        "quickstart/run-light-mode",
         "quickstart/troubleshooting"
       ]
     },
     {
       "group": "Concepts",
       "pages": [
+        "concepts/full-node",
+        "concepts/multi-chain",
         "concepts/runtime-modes",
         "concepts/storage-and-sync",
+        "concepts/p2p-sync",
         "concepts/trusted-mode",
         "concepts/light-mode",
         "concepts/state-fork-and-snapshots",
         "concepts/method-support-by-mode",
-        "concepts/p2p-sync",
         "concepts/post-quantum",
         "concepts/tevm-stack",
         "concepts/architecture-and-upstream-ownership"
@@ -52,6 +56,7 @@
       "group": "Configuration Reference",
       "pages": [
         "reference/configuration/overview",
+        "reference/configuration/full-node",
         "reference/configuration/trusted-mode",
         "reference/configuration/light-mode"
       ]

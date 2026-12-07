@@ -494,7 +494,7 @@ const EngineInvalidPayloadRecord = struct {
     validation_error: ?[]const u8 = null,
 };
 
-const ENGINE_SYNC_FALLBACK_MAX_ANCESTORS: usize = 512;
+const ENGINE_SYNC_FALLBACK_MAX_ANCESTORS: usize = 8192;
 
 /// Runtime table caps. RPC callers can create these entries at will, so each
 /// table is bounded to keep a public node's memory flat.
@@ -2992,6 +2992,28 @@ pub const NodeRuntime = struct {
         };
     }
 
+    fn hasExecutableState(self: *const NodeRuntime, block: primitives.Block.Block) bool {
+        if (comptime full_node_enabled) {
+            if (self.full) |host| {
+                return host.node.flat.layers.contains(block.hash);
+            }
+        }
+        return true;
+    }
+
+    fn canRewindPersistedTo(self: *NodeRuntime, block: primitives.Block.Block) !bool {
+        if (comptime full_node_enabled) {
+            if (self.full) |host| {
+                const persisted = host.node.flat.persistedMarker();
+                if (block.header.number >= persisted.number) return false;
+                if (!host.node.flat.historyCovers(block.header.number)) return false;
+                const canon = (try host.node.chain.getCanonicalHash(block.header.number)) orelse return false;
+                return std.mem.eql(u8, &canon, &block.hash);
+            }
+        }
+        return false;
+    }
+
     fn importEngineMissingAncestors(self: *NodeRuntime, missing_hash: [32]u8) anyerror!bool {
         if (self.engine_sync_fallback_url == null and self.engine_ancestor_source == null) return false;
         var fetched = std.ArrayList(FetchedEngineFallbackBlock){};
@@ -3000,9 +3022,26 @@ pub const NodeRuntime = struct {
             fetched.deinit(self.allocator);
         }
 
+        var rewind_target: ?primitives.Block.Block = null;
         var cursor = missing_hash;
         var depth: usize = 0;
-        while (self.blockchain.getBlockLocal(cursor) == null) {
+        while (true) {
+            if (self.blockchain.getBlockLocal(cursor)) |blk| {
+                if (self.hasExecutableState(blk)) break;
+                if (try self.canRewindPersistedTo(blk)) {
+                    rewind_target = blk;
+                    break;
+                }
+            }
+            if (comptime !light_only_build) {
+                if (try runtime_full.ensureLocalBlock(self, cursor)) |blk| {
+                    if (self.hasExecutableState(blk)) break;
+                    if (try self.canRewindPersistedTo(blk)) {
+                        rewind_target = blk;
+                        break;
+                    }
+                }
+            }
             if (self.engine_invalid_payloads.contains(cursor)) return true;
             if (depth >= ENGINE_SYNC_FALLBACK_MAX_ANCESTORS) {
                 const cursor_hex = std.fmt.bytesToHex(cursor, .lower);
@@ -3032,8 +3071,30 @@ pub const NodeRuntime = struct {
                 return err;
             };
             depth += 1;
+            if (depth % 25 == 0) {
+                log.info(.rpc, "engine_ancestor_fetch_progress fetched={} block_number={}", .{
+                    depth,
+                    fetched.items[fetched.items.len - 1].block.header.number,
+                });
+            }
         }
 
+        if (rewind_target) |target| {
+            if (comptime !light_only_build) {
+                try runtime_full.rewindPersistedTo(self, target.header.number, target.hash);
+                self.clearEngineInvalidPayloads();
+            }
+        }
+
+        const total_to_import = fetched.items.len;
+        if (total_to_import > 0) {
+            log.info(.rpc, "engine_ancestor_backfill_start blocks={} from={} to={}", .{
+                total_to_import,
+                fetched.items[total_to_import - 1].block.header.number,
+                fetched.items[0].block.header.number,
+            });
+        }
+        var imported_count: usize = 0;
         var index = fetched.items.len;
         while (index > 0) {
             index -= 1;
@@ -3042,6 +3103,21 @@ pub const NodeRuntime = struct {
             switch (imported.status) {
                 .valid, .invalid, .invalid_block_hash => {},
                 .syncing => return false,
+            }
+            imported_count += 1;
+            // Checkpoint deep backfills every 64 blocks (only while >= 64 blocks
+            // below the CL target) so RAM stays bounded and progress survives restarts.
+            if (comptime full_node_enabled) {
+                if (imported.status == .valid and index >= 64 and imported_count % 64 == 0 and self.full != null) {
+                    _ = try self.setEngineCanonicalHead(item.block.hash);
+                }
+            }
+            if (imported_count % 25 == 0 or imported_count == total_to_import) {
+                log.info(.rpc, "engine_ancestor_backfill_progress imported={}/{} block_number={}", .{
+                    imported_count,
+                    total_to_import,
+                    item.block.header.number,
+                });
             }
         }
 
@@ -3619,7 +3695,7 @@ pub const NodeRuntime = struct {
             var receipt = stage.executeRecordedTx(temporary, &stage.state, pooled, ctx, &access) catch |err| {
                 stage.state.revert();
                 switch (err) {
-                    error.OutOfMemory, error.StateError, error.EvmInitError => return err,
+                    error.OutOfMemory, error.StateError, error.EvmInitError, error.UnsupportedChainInspector => return err,
                     else => {},
                 }
                 try pending.addWithBaseNonce(pooled, pooled.nonce);
@@ -4327,14 +4403,28 @@ pub const NodeRuntime = struct {
         const existing_block = self.blockchain.getBlockLocal(block.hash) orelse
             (if (comptime !light_only_build) try runtime_full.ensureLocalBlock(self, block.hash) else null);
         if (existing_block) |existing| {
-            if (existing.header.number <= self.head_block_number) {
+            const already_staged = if (comptime full_node_enabled) blk: {
+                if (self.full) |host| {
+                    const is_canonical_persisted = if (self.blockchain.getCanonicalHash(existing.header.number)) |ch|
+                        std.mem.eql(u8, &ch, &block.hash) and existing.header.number <= self.head_block_number
+                    else
+                        false;
+                    break :blk is_canonical_persisted or host.node.flat.layers.contains(block.hash);
+                }
+                break :blk existing.header.number <= self.head_block_number;
+            } else existing.header.number <= self.head_block_number;
+            if (already_staged) {
                 block_scope.cancel();
                 return .{ .status = .valid, .latest_valid_hash = block.hash };
             }
         }
 
-        const local_parent = self.blockchain.getBlockLocal(block.header.parent_hash) orelse
+        const candidate_parent = self.blockchain.getBlockLocal(block.header.parent_hash) orelse
             (if (comptime !light_only_build) try runtime_full.ensureLocalBlock(self, block.header.parent_hash) else null);
+        const local_parent: ?primitives.Block.Block = if (candidate_parent) |p|
+            (if (self.hasExecutableState(p)) p else null)
+        else
+            null;
         const parent = local_parent orelse parent: {
             if (self.engine_invalid_payloads.get(block.header.parent_hash)) |record| {
                 try self.rememberInvalidEnginePayload(
@@ -4368,7 +4458,7 @@ pub const NodeRuntime = struct {
                     };
                 }
                 if (self.blockchain.getBlockLocal(block.header.parent_hash)) |resolved_parent| {
-                    break :parent resolved_parent;
+                    if (self.hasExecutableState(resolved_parent)) break :parent resolved_parent;
                 }
             }
             return .{ .status = .syncing };
@@ -4568,6 +4658,9 @@ pub const NodeRuntime = struct {
         };
         const current_head_hash = self.blockchain.getCanonicalHash(self.head_block_number);
         const already_current = if (current_head_hash) |hash| std.mem.eql(u8, &hash, &head_hash) else false;
+        if (!already_current and !self.hasExecutableState(head_block)) {
+            return .{ .status = .syncing };
+        }
         // Capture the canonical tip before setCanonicalHead moves it; afterwards
         // the store reports the new head and stale heights would survive.
         const previous_canonical_max = self.blockchain.getHeadBlockNumber() orelse self.head_block_number;
@@ -4583,10 +4676,15 @@ pub const NodeRuntime = struct {
                 if (current_head_hash) |hash| {
                     if (std.mem.eql(u8, &cursor.hash, &hash)) break;
                 }
-                const old_canonical = self.blockchain.getCanonicalHash(cursor.header.number);
-                if (old_canonical == null or !std.mem.eql(u8, &old_canonical.?, &cursor.hash)) {
-                    first_new_canonical = cursor.header.number;
+                const old_canonical = self.blockchain.getCanonicalHash(cursor.header.number) orelse
+                    (if (comptime full_node_enabled)
+                        (if (self.full) |host| try host.node.chain.getCanonicalHash(cursor.header.number) else null)
+                    else
+                        null);
+                if (old_canonical) |canon| {
+                    if (std.mem.eql(u8, &canon, &cursor.hash)) break;
                 }
+                first_new_canonical = cursor.header.number;
                 for (cursor.body.transactions) |tx| {
                     try pre_collected_mined_hashes.append(self.allocator, tx_encoding.transactionHash(tx.raw));
                 }
@@ -4662,6 +4760,9 @@ pub const NodeRuntime = struct {
 
         self.head_block_number = head_block.header.number;
         self.head_block_timestamp = head_block.header.timestamp;
+        if (!self.dev_runtime.config.block_gas_limit_overridden and head_block.header.gas_limit > 0) {
+            self.dev_runtime.config.block_gas_limit = head_block.header.gas_limit;
+        }
         if (head_block.header.base_fee_per_gas != null) {
             const child_fork = self.hardforkAt(head_block.header.number + 1, head_block.header.timestamp + 1);
             if (child_fork.isAtLeast(.LONDON)) {
@@ -5932,18 +6033,43 @@ fn materializeImportedBlock(
     const t_val = if (active_prof != null) telemetry.nowNs() else 0;
     if (options.strict) {
         const parent = blockchain.getBlockLocal(block.header.parent_hash) orelse return error.MissingParentBlock;
-        _ = try block_builder.validateBlock(allocator, .{
+        _ = block_builder.validateBlock(allocator, .{
             .header = &block.header,
             .parent_header = &parent.header,
             .fork = blockBuilderHardfork(hardfork),
             .hardfork_config = hardfork_config,
             .transaction_envelopes = block.body.transactions,
             .receipts = receipts.items,
+            .precomputed_receipts_root = receipts_root,
+            .precomputed_logs_bloom = logs_bloom,
             .withdrawals = block.body.withdrawals,
             .state_root = state_root,
             .requests_hash = options.requests_hash,
             .computed_requests_hash = computed_requests_hash,
-        });
+        }) catch |err| {
+            const hash_hex = std.fmt.bytesToHex(block.hash, .lower);
+            const exp_rcpt = std.fmt.bytesToHex(block.header.receipts_root, .lower);
+            const got_rcpt = std.fmt.bytesToHex(receipts_root, .lower);
+            const exp_state = std.fmt.bytesToHex(block.header.state_root, .lower);
+            const got_state = std.fmt.bytesToHex(state_root, .lower);
+            log.warn(
+                .rpc,
+                "block_validation_mismatch block_number={} block_hash=0x{s} tx_count={} error={s} expected_gas={} computed_gas={} expected_receipts=0x{s} computed_receipts=0x{s} expected_state=0x{s} computed_state=0x{s}",
+                .{
+                    block.header.number,
+                    hash_hex[0..16],
+                    block.body.transactions.len,
+                    @errorName(err),
+                    block.header.gas_used,
+                    cumulative_gas_used,
+                    exp_rcpt[0..16],
+                    got_rcpt[0..16],
+                    exp_state[0..16],
+                    got_state[0..16],
+                },
+            );
+            return err;
+        };
     }
     if (active_prof) |p| p.txs_root_ns +|= telemetry.elapsedNs(t_val);
 
@@ -6436,8 +6562,9 @@ test "Hive rpc-compat chain materializes canonical state roots" {
             const state_root = try block_builder.computeStateRootForFork(allocator, &state, blockBuilderHardfork(hardfork));
             const got_hex = std.fmt.bytesToHex(state_root, .lower);
             const want_hex = std.fmt.bytesToHex(block.header.state_root, .lower);
-            std.debug.print(
-                "state root mismatch block={} hardfork={s} txs={} ommers={} receipt_mismatch={} logs_mismatch={} got=0x{s} want=0x{s}\n",
+            log.err(
+                .runtime,
+                "state root mismatch block={} hardfork={s} txs={} ommers={} receipt_mismatch={} logs_mismatch={} got=0x{s} want=0x{s}",
                 .{
                     block_number,
                     @tagName(hardfork),

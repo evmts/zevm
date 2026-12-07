@@ -35,7 +35,8 @@ extern "C" {
 
 typedef struct ZevmHandle ZevmHandle;
 
-/* In-memory execution node backed by Voltaire and Guillotine Mini. Each handle
+/* Embedded execution node backed by Voltaire and Guillotine (64-bit native
+ * default; Guillotine Mini on 32-bit/WASM or opcode-level tracing). Each handle
  * owns independent state. Serialize calls on a handle, including destruction.
  * config_json is a JSON object with optional chain_id (u64); NULL uses defaults.
  * rpc executes a request or batch exactly once. The returned UTF-8 buffer is

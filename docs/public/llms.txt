@@ -9,13 +9,15 @@
 
 ## Overview
 
-- [ZEVM](https://zevm.sh/docs/raw/index.md): High-performance Zig Ethereum full client (Guillotine EVM + Nethermind-inspired FlatDB/PathTrie/LSM), proof-backed light client, 4-layer formal verification, and 116 fuzz targets.
+- [ZEVM](https://zevm.sh/docs/raw/index.md): High-performance Zig Ethereum execution client — Mainnet-capable full node (Guillotine EVM + Nethermind-inspired flat_lsm), trustless light client, and local dev/fork/embedded runtime.
 
 ## Quickstart
 
 - [Forked Dev Node](https://zevm.sh/docs/raw/quickstart/forked-dev-node.md): Run trusted mode with an upstream fork and validate local overlay behavior.
 - [Installation](https://zevm.sh/docs/raw/quickstart/installation.md): Build ZEVM from source and run it locally.
-- [Run A Full Node](https://zevm.sh/docs/raw/quickstart/run-full-node.md): Start ZEVM as a disk-backed Ethereum full node with Guillotine, Engine API, devp2p, and snap or genesis full sync.
+- [Native MCP Server & Agent Skill](https://zevm.sh/docs/raw/quickstart/mcp-and-agent-skill.md): Connect AI coding agents directly to live ZEVM full nodes, light clients, and dev servers over stdio via zevm mcp and the ZEVM agent skill.
+- [Observability, Tracing & Shadow Diff](https://zevm.sh/docs/raw/quickstart/observability-and-shadow-diff.md): Prometheus metrics, Kubernetes health/readiness probes, Perfetto & OpenTelemetry tracing, FlatDB storage diagnostics, and live Geth fail-fast shadow-diff mode.
+- [Run A Full Node](https://zevm.sh/docs/raw/quickstart/run-full-node.md): Start ZEVM as a disk-backed Ethereum Mainnet or testnet execution full node with Guillotine, flat_lsm storage, Engine API v4, Consensus Layer pairing, devp2p snap/1 sync, and observability.
 - [Run Light Mode](https://zevm.sh/docs/raw/quickstart/run-light-mode.md): Start ZEVM light mode, check readiness, and run proof-backed reads.
 - [Run Trusted Mode](https://zevm.sh/docs/raw/quickstart/run-trusted-mode.md): Start ZEVM as a local trusted dev node and validate core RPC flows.
 - [Troubleshooting](https://zevm.sh/docs/raw/quickstart/troubleshooting.md): Diagnose common ZEVM build, startup, configuration, and RPC errors.
@@ -23,19 +25,22 @@
 ## Concepts
 
 - [Architecture And Upstream Ownership](https://zevm.sh/docs/raw/concepts/architecture-and-upstream-ownership.md): Concise ownership boundary between ZEVM and upstream execution components.
-- [Formal Verification And Fuzzing](https://zevm.sh/docs/raw/concepts/formal-verification-and-fuzzing.md): ZEVM's 4-layer Guillotine-style formal verification stack (Lean 4, Bitwuzla/Z3 SMT-LIB2, ReleaseFast LLVM 20 IR, Zean Zig-AIR), 116 native fuzz targets, and Ethereum conformance gates.
+- [Formal Verification And Fuzzing](https://zevm.sh/docs/raw/concepts/formal-verification-and-fuzzing.md): ZEVM's 4-layer Guillotine-style formal verification stack (Lean 4, Bitwuzla/Z3 SMT-LIB2, ReleaseFast LLVM 20 IR, Zean Zig-AIR), 117 native fuzz targets, and Ethereum conformance gates.
+- [Full Node Architecture](https://zevm.sh/docs/raw/concepts/full-node.md): How ZEVM operates as a complete Ethereum execution full node with Guillotine EVM, Nethermind-inspired flat_lsm storage, Engine API v1–v5, devp2p snap/1 sync, and observability.
 - [Light Mode](https://zevm.sh/docs/raw/concepts/light-mode.md): ZEVM's proof-backed, consensus-anchored read mode with readiness-gated selectors.
-- [Method Support By Mode](https://zevm.sh/docs/raw/concepts/method-support-by-mode.md): Practical capability matrix for trusted and light mode without duplicating method reference pages.
-- [P2P Sync](https://zevm.sh/docs/raw/concepts/p2p-sync.md): How ZEVM downloads blocks from several peers, serves and syncs state over snap/1, and backfills Engine API ancestors.
+- [Method Support By Mode](https://zevm.sh/docs/raw/concepts/method-support-by-mode.md): Practical capability matrix across Full Node, Local Dev / Fork, and Trustless Light Client profiles without duplicating method reference pages.
+- [Multi-Chain Zero-Cost Comptime Execution Profiles (20 Chains)](https://zevm.sh/docs/raw/concepts/multi-chain.md): Run or embed ZEVM with EVM execution profiles for 20 Guillotine-backed chains (35 mainnet and testnet networks) mapped onto 8 deduplicated comptime execution classes.
+- [P2P Sync](https://zevm.sh/docs/raw/concepts/p2p-sync.md): How ZEVM streams Mainnet state over snap/1 across 16 shards, builds L4 PathTrie SSTables, heals tries with a 32-worker bottom-up DiskHealer, downloads eth/69-eth/68 blocks, and backfills Engine API ancestors.
 - [Post-Quantum & Hegotá Readiness](https://zevm.sh/docs/raw/concepts/post-quantum.md): How ZEVM supports Amsterdam (Glamsterdam), Bogotá (Hegotá / EIP-8141), and opt-in post-quantum precompile compatibility across its native and Guillotine backends.
-- [Runtime Modes](https://zevm.sh/docs/raw/concepts/runtime-modes.md): ZEVM has two runtime modes with explicit startup selection and mode-gated JSON-RPC surfaces.
+- [Runtime Modes](https://zevm.sh/docs/raw/concepts/runtime-modes.md): How ZEVM's three deployment profiles (Full Node, Trustless Light Client, and Local Dev / Fork / Embedded) map to CLI runtime modes and JSON-RPC surfaces.
 - [State Fork And Snapshots](https://zevm.sh/docs/raw/concepts/state-fork-and-snapshots.md): Trusted-mode fork overlay, snapshot boundary, and reset semantics.
-- [Storage And Sync Architecture](https://zevm.sh/docs/raw/concepts/storage-and-sync.md): Nethermind-inspired FlatDB column families, HalfPath on-disk PathTrie, layered reorg buffers, parallel prewarming, and platform-injectable storage.
+- [Storage And Sync Architecture](https://zevm.sh/docs/raw/concepts/storage-and-sync.md): Nethermind-inspired FlatDB column families, HalfPath on-disk PathTrie, layered reorg buffers, 12-column NativeFlatKv LSM with lock-free background compaction, 16-way L4 BulkShardWriter, and reverse-diff history.
 - [The Tevm Stack](https://zevm.sh/docs/raw/concepts/tevm-stack.md): How ZEVM composes Voltaire, Guillotine, and guillotine-mini, and how ape-zevm, Tevm, tevm-effect, Stax, and benchmarks build on ZEVM.
-- [Trusted Mode](https://zevm.sh/docs/raw/concepts/trusted-mode.md): ZEVM's writable local dev-node mode and canonical control surface.
+- [Trusted Mode](https://zevm.sh/docs/raw/concepts/trusted-mode.md): ZEVM's writable execution runtime powering both disk-backed Ethereum Full Nodes and local/forked development nodes.
 
 ## Configuration Reference
 
+- [Full-Node Configuration](https://zevm.sh/docs/raw/reference/configuration/full-node.md): Complete verified CLI flags, JSON config keys, environment variables, Engine API settings, P2P snap/1 options, flat_lsm storage tuning, and observability flags for ZEVM full nodes.
 - [Light-Mode Configuration](https://zevm.sh/docs/raw/reference/configuration/light-mode.md): Light-mode fields, chain/network mapping, checkpoint selection, and validation.
 - [Configuration Overview](https://zevm.sh/docs/raw/reference/configuration/overview.md): Runtime mode selection, shared startup flags, config schema, and precedence.
 - [Trusted-Mode Configuration](https://zevm.sh/docs/raw/reference/configuration/trusted-mode.md): Trusted-mode defaults, CLI/config fields, mining and fork options, and validation.

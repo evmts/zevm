@@ -20,6 +20,7 @@ pub const ReleaseTuple = struct {
     releaseIdentifier: []const u8,
     zevmGitRevision: []const u8,
     voltaireGitRevision: []const u8,
+    guillotineGitRevision: []const u8,
     guillotineMiniGitRevision: []const u8,
     zigVersion: []const u8,
 };
@@ -118,6 +119,8 @@ pub fn generateReleaseMetadataFiles(
 
     const voltaire_revision = try captureDependencyRevision(allocator, "voltaire");
     defer allocator.free(voltaire_revision);
+    const guillotine_revision = try captureDependencyRevision(allocator, "guillotine");
+    defer allocator.free(guillotine_revision);
     const guillotine_mini_revision = try captureDependencyRevision(allocator, "guillotine-mini");
     defer allocator.free(guillotine_mini_revision);
 
@@ -133,6 +136,7 @@ pub fn generateReleaseMetadataFiles(
         .releaseIdentifier = release_identifier,
         .zevmGitRevision = zevm_revision,
         .voltaireGitRevision = voltaire_revision,
+        .guillotineGitRevision = guillotine_revision,
         .guillotineMiniGitRevision = guillotine_mini_revision,
         .zigVersion = builtin.zig_version_string,
     };
@@ -164,6 +168,34 @@ pub fn generateReleaseMetadataFiles(
 }
 
 fn captureGitRevision(allocator: std.mem.Allocator, cwd: []const u8) ![]u8 {
+    // Prefer read-only Jujutsu (`jj`) when the checkout has a `.jj` repo; fall back
+    // to `git rev-parse HEAD` in CI runners without `jj`.
+    const jj_dir = try std.fs.path.join(allocator, &.{ cwd, ".jj" });
+    defer allocator.free(jj_dir);
+    const has_jj = blk: {
+        std.fs.cwd().access(jj_dir, .{}) catch break :blk false;
+        break :blk true;
+    };
+    if (has_jj) {
+        if (std.process.Child.run(.{
+            .allocator = allocator,
+            .argv = &.{
+                "jj",                   "--no-pager",       "--ignore-working-copy", "log",
+                "-r",                   "if(empty, @-, @)", "--no-graph",            "-T",
+                "commit_id ++ \"\\n\"",
+            },
+            .cwd = cwd,
+            .max_output_bytes = 4096,
+        })) |jj_res| {
+            defer allocator.free(jj_res.stdout);
+            defer allocator.free(jj_res.stderr);
+            if (jj_res.term == .Exited and jj_res.term.Exited == 0) {
+                const rev = std.mem.trim(u8, jj_res.stdout, " \t\r\n");
+                if (isGitRevision(rev)) return try allocator.dupe(u8, rev);
+            }
+        } else |_| {}
+    }
+
     const result = try std.process.Child.run(.{
         .allocator = allocator,
         .argv = &.{ "git", "rev-parse", "HEAD" },
@@ -295,6 +327,8 @@ pub fn writeReleaseTupleJson(writer: *std.Io.Writer, tuple: ReleaseTuple) !void 
     try writeJsonString(writer, tuple.zevmGitRevision);
     try writer.writeAll(",\n  \"voltaireGitRevision\": ");
     try writeJsonString(writer, tuple.voltaireGitRevision);
+    try writer.writeAll(",\n  \"guillotineGitRevision\": ");
+    try writeJsonString(writer, tuple.guillotineGitRevision);
     try writer.writeAll(",\n  \"guillotineMiniGitRevision\": ");
     try writeJsonString(writer, tuple.guillotineMiniGitRevision);
     try writer.writeAll(",\n  \"zigVersion\": ");
@@ -359,6 +393,7 @@ pub fn validateReleaseTupleJson(
         "releaseIdentifier",
         "zevmGitRevision",
         "voltaireGitRevision",
+        "guillotineGitRevision",
         "guillotineMiniGitRevision",
         "zigVersion",
     };
@@ -376,6 +411,7 @@ pub fn validateReleaseTupleJson(
 
     const zevm_revision = try getStringField(object, "zevmGitRevision");
     const voltaire_revision = try getStringField(object, "voltaireGitRevision");
+    const guillotine_revision = try getStringField(object, "guillotineGitRevision");
     const guillotine_mini_revision = try getStringField(object, "guillotineMiniGitRevision");
     const zig_version = try getStringField(object, "zigVersion");
 
@@ -383,6 +419,7 @@ pub fn validateReleaseTupleJson(
         .releaseIdentifier = release_identifier,
         .zevmGitRevision = zevm_revision,
         .voltaireGitRevision = voltaire_revision,
+        .guillotineGitRevision = guillotine_revision,
         .guillotineMiniGitRevision = guillotine_mini_revision,
         .zigVersion = zig_version,
     };
@@ -390,6 +427,7 @@ pub fn validateReleaseTupleJson(
 
     if (!std.mem.eql(u8, zevm_revision, expected.zevmGitRevision) or
         !std.mem.eql(u8, voltaire_revision, expected.voltaireGitRevision) or
+        !std.mem.eql(u8, guillotine_revision, expected.guillotineGitRevision) or
         !std.mem.eql(u8, guillotine_mini_revision, expected.guillotineMiniGitRevision) or
         !std.mem.eql(u8, zig_version, expected.zigVersion))
     {
@@ -479,6 +517,7 @@ pub fn validateReleaseTupleValue(tuple: ReleaseTuple) ReleaseMetadataError!void 
     if (!isValidReleaseIdentifier(tuple.releaseIdentifier)) return error.MalformedReleaseIdentifier;
     if (!isGitRevision(tuple.zevmGitRevision)) return error.MalformedGitRevision;
     if (!isGitRevision(tuple.voltaireGitRevision)) return error.MalformedGitRevision;
+    if (!isGitRevision(tuple.guillotineGitRevision)) return error.MalformedGitRevision;
     if (!isGitRevision(tuple.guillotineMiniGitRevision)) return error.MalformedGitRevision;
     if (tuple.zigVersion.len == 0) return error.MalformedZigVersion;
     if (isCommitReleaseIdentifier(tuple.releaseIdentifier) and
@@ -596,6 +635,7 @@ const test_tuple = ReleaseTuple{
     .releaseIdentifier = "commit-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
     .zevmGitRevision = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
     .voltaireGitRevision = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    .guillotineGitRevision = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
     .guillotineMiniGitRevision = "cccccccccccccccccccccccccccccccccccccccc",
     .zigVersion = "0.15.2",
 };
@@ -621,10 +661,10 @@ test "dependency revisions come from native-dependencies.json" {
     try std.testing.expectError(error.MalformedJson, captureDependencyRevisionFromManifest(std.testing.allocator, "[", "voltaire"));
 }
 
-test "checked-in native-dependencies.json pins both native dependencies" {
+test "checked-in native-dependencies.json pins all three native dependencies" {
     const manifest = try std.fs.cwd().readFileAlloc(std.testing.allocator, native_dependencies_filename, 1024 * 1024);
     defer std.testing.allocator.free(manifest);
-    for ([_][]const u8{ "voltaire", "guillotine-mini" }) |repo| {
+    for ([_][]const u8{ "voltaire", "guillotine", "guillotine-mini" }) |repo| {
         const revision = try captureDependencyRevisionFromManifest(std.testing.allocator, manifest, repo);
         std.testing.allocator.free(revision);
     }
@@ -699,7 +739,7 @@ test "release tuple validator catches malformed json utf8 duplicate missing and 
         error.UnexpectedField,
         validateReleaseTupleJson(
             std.testing.allocator,
-            "{" ++ "\"schemaVersion\":\"zevm-release-tuple.v1\"," ++ "\"releaseIdentifier\":\"commit-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"," ++ "\"zevmGitRevision\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"," ++ "\"voltaireGitRevision\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"," ++ "\"guillotineMiniGitRevision\":\"cccccccccccccccccccccccccccccccccccccccc\"," ++ "\"zigVersion\":\"0.15.2\"," ++ "\"extra\":\"nope\"" ++ "}",
+            "{" ++ "\"schemaVersion\":\"zevm-release-tuple.v1\"," ++ "\"releaseIdentifier\":\"commit-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"," ++ "\"zevmGitRevision\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"," ++ "\"voltaireGitRevision\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"," ++ "\"guillotineGitRevision\":\"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\"," ++ "\"guillotineMiniGitRevision\":\"cccccccccccccccccccccccccccccccccccccccc\"," ++ "\"zigVersion\":\"0.15.2\"," ++ "\"extra\":\"nope\"" ++ "}",
             test_tuple,
         ),
     );
@@ -710,7 +750,7 @@ test "release tuple validator catches schema identifier and value mismatches" {
         error.SchemaVersionMismatch,
         validateReleaseTupleJson(
             std.testing.allocator,
-            "{" ++ "\"schemaVersion\":\"wrong\"," ++ "\"releaseIdentifier\":\"commit-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"," ++ "\"zevmGitRevision\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"," ++ "\"voltaireGitRevision\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"," ++ "\"guillotineMiniGitRevision\":\"cccccccccccccccccccccccccccccccccccccccc\"," ++ "\"zigVersion\":\"0.15.2\"" ++ "}",
+            "{" ++ "\"schemaVersion\":\"wrong\"," ++ "\"releaseIdentifier\":\"commit-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"," ++ "\"zevmGitRevision\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"," ++ "\"voltaireGitRevision\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"," ++ "\"guillotineGitRevision\":\"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\"," ++ "\"guillotineMiniGitRevision\":\"cccccccccccccccccccccccccccccccccccccccc\"," ++ "\"zigVersion\":\"0.15.2\"" ++ "}",
             test_tuple,
         ),
     );
@@ -718,7 +758,7 @@ test "release tuple validator catches schema identifier and value mismatches" {
         error.ReleaseIdentifierMismatch,
         validateReleaseTupleJson(
             std.testing.allocator,
-            "{" ++ "\"schemaVersion\":\"zevm-release-tuple.v1\"," ++ "\"releaseIdentifier\":\"v1.0.0\"," ++ "\"zevmGitRevision\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"," ++ "\"voltaireGitRevision\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"," ++ "\"guillotineMiniGitRevision\":\"cccccccccccccccccccccccccccccccccccccccc\"," ++ "\"zigVersion\":\"0.15.2\"" ++ "}",
+            "{" ++ "\"schemaVersion\":\"zevm-release-tuple.v1\"," ++ "\"releaseIdentifier\":\"v1.0.0\"," ++ "\"zevmGitRevision\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"," ++ "\"voltaireGitRevision\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"," ++ "\"guillotineGitRevision\":\"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\"," ++ "\"guillotineMiniGitRevision\":\"cccccccccccccccccccccccccccccccccccccccc\"," ++ "\"zigVersion\":\"0.15.2\"" ++ "}",
             test_tuple,
         ),
     );
@@ -726,7 +766,7 @@ test "release tuple validator catches schema identifier and value mismatches" {
         error.ValueMismatch,
         validateReleaseTupleJson(
             std.testing.allocator,
-            "{" ++ "\"schemaVersion\":\"zevm-release-tuple.v1\"," ++ "\"releaseIdentifier\":\"commit-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"," ++ "\"zevmGitRevision\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"," ++ "\"voltaireGitRevision\":\"dddddddddddddddddddddddddddddddddddddddd\"," ++ "\"guillotineMiniGitRevision\":\"cccccccccccccccccccccccccccccccccccccccc\"," ++ "\"zigVersion\":\"0.15.2\"" ++ "}",
+            "{" ++ "\"schemaVersion\":\"zevm-release-tuple.v1\"," ++ "\"releaseIdentifier\":\"commit-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"," ++ "\"zevmGitRevision\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"," ++ "\"voltaireGitRevision\":\"dddddddddddddddddddddddddddddddddddddddd\"," ++ "\"guillotineGitRevision\":\"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\"," ++ "\"guillotineMiniGitRevision\":\"cccccccccccccccccccccccccccccccccccccccc\"," ++ "\"zigVersion\":\"0.15.2\"" ++ "}",
             test_tuple,
         ),
     );

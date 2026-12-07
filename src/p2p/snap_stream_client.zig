@@ -1,11 +1,16 @@
 //! Multi-peer round-robin `snap/1` & header client for disk-streaming sync.
 const std = @import("std");
+const primitives = @import("primitives");
+const block_builder = @import("../block_builder.zig");
+const chain_import = @import("../chain_import.zig");
 const flat_codec = @import("../flat/codec.zig");
+const node_codec = @import("../pathtrie/node_codec.zig");
 const runtime_full = @import("../node/runtime_full.zig");
 const service_mod = @import("service.zig");
 const sync_link = @import("sync_link.zig");
 const sync_header = @import("sync_header.zig");
 const eth68 = @import("eth68.zig");
+const eth68_rlp = @import("eth68_rlp.zig");
 const snap_messages = @import("snap_messages.zig");
 const snap_fetch = @import("snap_fetch.zig");
 const snap_trie = @import("snap_trie.zig");
@@ -13,6 +18,13 @@ const snap_account = @import("snap_account.zig");
 
 const max_hash = [_]u8{0xff} ** 32;
 pub const empty_body_rlp = "\xc2\xc0\xc0";
+const empty_body_shanghai_rlp = "\xc3\xc0\xc0\xc0";
+const empty_ommers_hash: [32]u8 = .{
+    0x1d, 0xcc, 0x4d, 0xe8, 0xde, 0xc7, 0x5d, 0x7a,
+    0xab, 0x85, 0xb5, 0x67, 0xb6, 0xcc, 0xd4, 0x1a,
+    0xd3, 0x12, 0x45, 0x1b, 0x94, 0x8a, 0x74, 0x13,
+    0xf0, 0xa1, 0x42, 0xfd, 0x40, 0xd4, 0x93, 0x47,
+};
 
 pub const PivotBlock = struct {
     header_rlp: []u8,
@@ -616,20 +628,73 @@ pub const SnapPeerClient = struct {
             const root = sync_header.stateRootOf(hdrs.items.items[0]) catch return null;
             return .{ .number = head_info.number, .hash = head_info.hash, .state_root = root };
         }
-        var phdrs = (try self.link.fetchHeaders(
-            allocator,
-            peer,
-            .{ .number = target_num },
-            1,
-            false,
-            self.timeout_ms,
-        )) orelse return null;
-        defer phdrs.deinit(allocator);
-        if (phdrs.items.items.len != 1) return null;
-        const pinfo = sync_header.parse(phdrs.items.items[0]) catch return null;
-        if (pinfo.number != target_num) return null;
-        const proot = sync_header.stateRootOf(phdrs.items.items[0]) catch return null;
-        return .{ .number = pinfo.number, .hash = pinfo.hash, .state_root = proot };
+        // Cryptographically chain reverse headers from authenticated `head_info`
+        // down to `target_num` so a malicious peer cannot spoof an unlinked pivot.
+        var expected_hash = head_info.parent_hash;
+        var expected_num = head_info.number - 1;
+        while (true) {
+            const remaining = expected_num - target_num + 1;
+            const batch: u64 = @min(remaining, 128);
+            var phdrs = (try self.link.fetchHeaders(
+                allocator,
+                peer,
+                .{ .hash = expected_hash },
+                batch,
+                true,
+                self.timeout_ms,
+            )) orelse return null;
+            defer phdrs.deinit(allocator);
+            if (phdrs.items.items.len == 0) return null;
+            var progressed = false;
+            for (phdrs.items.items) |raw| {
+                const info = sync_header.parse(raw) catch return null;
+                if (info.number != expected_num or !std.mem.eql(u8, &info.hash, &expected_hash)) {
+                    return null;
+                }
+                if (info.number == target_num) {
+                    const proot = sync_header.stateRootOf(raw) catch return null;
+                    return .{ .number = info.number, .hash = info.hash, .state_root = proot };
+                }
+                if (info.number == 0) return null;
+                expected_hash = info.parent_hash;
+                expected_num -= 1;
+                progressed = true;
+            }
+            if (!progressed) return null;
+        }
+    }
+
+    fn verifyPivotBodyMatchesHeader(
+        allocator: std.mem.Allocator,
+        header_rlp: []const u8,
+        body_rlp: []const u8,
+    ) !bool {
+        const full_rlp = runtime_full.queries.assembleFullBlockRlp(allocator, header_rlp, body_rlp) catch return false;
+        defer allocator.free(full_rlp);
+        var decoded = chain_import.decodeNextBlock(allocator, full_rlp) catch return false;
+        defer decoded.deinit(allocator);
+        const hdr = decoded.block.header;
+        const body = decoded.block.body;
+
+        const computed_txs_root = try block_builder.computeRawTransactionsRoot(allocator, body.transactions);
+        if (!std.mem.eql(u8, &computed_txs_root, &hdr.transactions_root)) return false;
+
+        if (hdr.withdrawals_root) |want_wroot| {
+            const withdrawals = body.withdrawals orelse &.{};
+            const computed_wroot = try block_builder.computeWithdrawalsRoot(allocator, withdrawals);
+            if (!std.mem.eql(u8, &computed_wroot, &want_wroot)) return false;
+        } else if (body.withdrawals != null) {
+            return false;
+        }
+
+        var body_it = eth68_rlp.openMessage(body_rlp) catch return false;
+        _ = body_it.need() catch return false;
+        const ommer_list_item = body_it.need() catch return false;
+        if (!ommer_list_item.is_list) return false;
+        var got_ommers: [32]u8 = undefined;
+        std.crypto.hash.sha3.Keccak256.hash(ommer_list_item.raw(body_rlp), &got_ommers, .{});
+        if (!std.mem.eql(u8, &got_ommers, &hdr.ommers_hash)) return false;
+        return true;
     }
 
     pub fn fetchPivotBlock(self: *SnapPeerClient, allocator: std.mem.Allocator, pivot_hash: [32]u8) !PivotBlock {
@@ -655,9 +720,22 @@ pub const SnapPeerClient = struct {
                 if (try self.link.fetchBodies(allocator, peer, &.{pivot_hash}, self.timeout_ms)) |*bv| {
                     var bodies = bv.*;
                     defer bodies.deinit(allocator);
-                    if (bodies.items.items.len == 1) break :blk try allocator.dupe(u8, bodies.items.items[0]);
+                    if (bodies.items.items.len == 1) {
+                        if (try verifyPivotBodyMatchesHeader(allocator, header_rlp, bodies.items.items[0])) {
+                            break :blk try allocator.dupe(u8, bodies.items.items[0]);
+                        }
+                    }
                 }
-                break :blk try allocator.dupe(u8, empty_body_rlp);
+                // Only synthesize an empty body when the authenticated header
+                // itself commits to empty transactions, empty ommers, and empty/absent withdrawals.
+                if (try verifyPivotBodyMatchesHeader(allocator, header_rlp, empty_body_shanghai_rlp)) {
+                    break :blk try allocator.dupe(u8, empty_body_shanghai_rlp);
+                }
+                if (try verifyPivotBodyMatchesHeader(allocator, header_rlp, empty_body_rlp)) {
+                    break :blk try allocator.dupe(u8, empty_body_rlp);
+                }
+                allocator.free(header_rlp);
+                continue;
             };
             return .{ .header_rlp = header_rlp, .body_rlp = body_rlp, .parent_hash = info.parent_hash };
         }

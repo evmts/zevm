@@ -234,6 +234,7 @@ jobs:
           test -s zig-out/release/ci/light-default-checkpoints.json
           test "$(jq -r '.zevmGitRevision' zig-out/release/ci/release-tuple.json)" = "$(git rev-parse HEAD)"
           test "$(jq -r '.voltaireGitRevision' zig-out/release/ci/release-tuple.json)" = "$(jq -r '.voltaire.revision' native-dependencies.json)"
+          test "$(jq -r '.guillotineGitRevision' zig-out/release/ci/release-tuple.json)" = "$(jq -r '.guillotine.revision' native-dependencies.json)"
           test "$(jq -r '.guillotineMiniGitRevision' zig-out/release/ci/release-tuple.json)" = "$(jq -r '."guillotine-mini".revision' native-dependencies.json)"
           test "$(jq -r '.zigVersion' zig-out/release/ci/release-tuple.json)" = "$ZIG_VERSION"
           EXPECTED_HOODI="0x$(sed -n 's/^pub const hoodi_hex = "\(.*\)";$/\1/p' src/light_default_checkpoints.zig)"
@@ -544,6 +545,7 @@ jobs:
           jq -e --arg rid "$RELEASE_IDENTIFIER" --arg zevm_head "$(git rev-parse HEAD)" '
             (type == "object")
             and ((keys | sort) == [
+              "guillotineGitRevision",
               "guillotineMiniGitRevision",
               "releaseIdentifier",
               "schemaVersion",
@@ -556,6 +558,7 @@ jobs:
             and (.zevmGitRevision == $zevm_head)
             and (.zevmGitRevision | test("^[0-9a-fA-F]{40}$"))
             and (.voltaireGitRevision | test("^[0-9a-fA-F]{40}$"))
+            and (.guillotineGitRevision | test("^[0-9a-fA-F]{40}$"))
             and (.guillotineMiniGitRevision | test("^[0-9a-fA-F]{40}$"))
             and (.zigVersion | type == "string" and test("^[0-9]+\\.[0-9]+\\.[0-9]+(-[0-9A-Za-z.+-]+)?$"))
           ' "$ARTIFACT_DIR/release-tuple.json" > /dev/null
@@ -593,6 +596,7 @@ jobs:
           {
             echo "zevm_revision=$(jq -r '.zevmGitRevision' "$ARTIFACT_DIR/release-tuple.json")"
             echo "voltaire_revision=$(jq -r '.voltaireGitRevision' "$ARTIFACT_DIR/release-tuple.json")"
+            echo "guillotine_revision=$(jq -r '.guillotineGitRevision' "$ARTIFACT_DIR/release-tuple.json")"
             echo "guillotine_mini_revision=$(jq -r '.guillotineMiniGitRevision' "$ARTIFACT_DIR/release-tuple.json")"
             echo "zig_version=$(jq -r '.zigVersion' "$ARTIFACT_DIR/release-tuple.json")"
           } >> "$GITHUB_OUTPUT"
@@ -623,6 +627,7 @@ jobs:
           zig build dependency-preflight -- \
             --zig-version "${{ steps.release_tuple.outputs.zig_version }}" \
             --voltaire-revision "${{ steps.release_tuple.outputs.voltaire_revision }}" \
+            --guillotine-revision "${{ steps.release_tuple.outputs.guillotine_revision }}" \
             --guillotine-mini-revision "${{ steps.release_tuple.outputs.guillotine_mini_revision }}"
           zig build verify
           zig build qualification-check -- --require-covered

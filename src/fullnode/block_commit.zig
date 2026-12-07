@@ -7,6 +7,7 @@
 const std = @import("std");
 const primitives = @import("primitives");
 const state_manager = @import("state-manager");
+const kv_mod = @import("../platform/kv.zig");
 const executor_mod = @import("../platform/executor.zig");
 const flat_keys = @import("../flat/keys.zig");
 const flat_codec = @import("../flat/codec.zig");
@@ -60,6 +61,7 @@ pub fn buildBlockLayer(
     sm: *state_manager.StateManager,
     input: CommitInput,
 ) !flat_layer.BlockLayer {
+    try db.ensureKnownTip(input.parent_hash);
     var layer = flat_layer.BlockLayer.init(
         allocator,
         input.block_number,
@@ -99,6 +101,13 @@ pub fn commitPreparedLayer(
         if (!std.mem.eql(u8, &owned.state_root, &expected)) return error.InvalidStateRoot;
     }
     const state_root = owned.state_root;
+    if (db.layers.contains(owned.block_hash)) {
+        // Idempotent re-stage of an already validated block hash (e.g. CL retrying
+        // `engine_newPayload` for a block staged above canonical head before FCU).
+        owned.deinit();
+        sm.resetOverlay();
+        return state_root;
+    }
     try db.pushLayer(owned);
     sm.resetOverlay();
     return state_root;
@@ -116,6 +125,189 @@ pub fn commitBlock(
 ) ![32]u8 {
     const layer = try buildBlockLayer(allocator, db, exec, sm, input);
     return commitPreparedLayer(db, sm, layer, null);
+}
+
+/// Atomically rewinds `db`'s persisted state by exactly one block (`persisted.number`
+/// -> `persisted.number - 1`) using the reverse pre-images recorded in `.history`.
+///
+/// Recomputes every affected storage and account `PathTrie` node in parallel and
+/// cryptographically verifies `computed_state_root == parent_state_root` BEFORE
+/// writing a single byte to `db.kv`, so a rewind can never corrupt disk state.
+pub fn rewindPersistedBlock(
+    allocator: std.mem.Allocator,
+    db: *flat_db.FlatDb,
+    exec: executor_mod.Executor,
+    parent_hash: [32]u8,
+    parent_state_root: [32]u8,
+    durable: bool,
+) !void {
+    const persisted = db.persistedMarker();
+    if (persisted.number == 0) return error.BlockOutOfRange;
+    const target_number = persisted.number - 1;
+    if (!db.historyCovers(target_number)) return error.HistoryPruned;
+
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var restored_accounts = std.AutoHashMapUnmanaged([32]u8, ?flat_codec.AccountRecord).empty;
+    var restored_storage = std.AutoHashMapUnmanaged([64]u8, u256).empty;
+    var slots_by_acct = std.AutoHashMapUnmanaged([32]u8, std.ArrayListUnmanaged(SlotWrite)).empty;
+    defer {
+        var sit = slots_by_acct.valueIterator();
+        while (sit.next()) |list| list.deinit(allocator);
+        slots_by_acct.deinit(allocator);
+    }
+    var history_deletes = std.ArrayListUnmanaged(kv_mod.Op).empty;
+
+    const prefix = flat_keys.historyBlockPrefix(persisted.number);
+    const it = try db.kv.iterate(allocator, .history, &prefix);
+    defer it.deinit();
+    while (try it.next()) |entry| {
+        if (entry.key.len < prefix.len or !std.mem.eql(u8, entry.key[0..prefix.len], &prefix)) break;
+        const del_change_key = try arena.dupe(u8, entry.key);
+        try history_deletes.append(arena, .{ .column = .history, .key = del_change_key, .value = null });
+
+        if (entry.key.len == 42 and entry.key[9] == flat_keys.kind_account) {
+            const ah = entry.key[10..42].*;
+            const prev_acct: ?flat_codec.AccountRecord = if (entry.value.len == 0)
+                null
+            else
+                try flat_codec.decodeAccount(entry.value);
+            try restored_accounts.put(arena, ah, prev_acct);
+            const ik = flat_keys.historyAccountIndex(ah, persisted.number);
+            try history_deletes.append(arena, .{
+                .column = .history,
+                .key = try arena.dupe(u8, ik.slice()),
+                .value = null,
+            });
+        } else if (entry.key.len == 74 and entry.key[9] == flat_keys.kind_storage) {
+            const sk = entry.key[10..74].*;
+            const ah = sk[0..32].*;
+            const sh = sk[32..64].*;
+            const prev_val: u256 = if (entry.value.len == 0)
+                0
+            else
+                try flat_codec.decodeSlotValue(entry.value);
+            try restored_storage.put(arena, sk, prev_val);
+            const gop = try slots_by_acct.getOrPut(allocator, ah);
+            if (!gop.found_existing) gop.value_ptr.* = .empty;
+            try gop.value_ptr.append(allocator, .{ .slot_hash = sh, .value = prev_val });
+            const ik = flat_keys.historyStorageIndex(sk, persisted.number);
+            try history_deletes.append(arena, .{
+                .column = .history,
+                .key = try arena.dupe(u8, ik.slice()),
+                .value = null,
+            });
+        }
+    }
+
+    var scratch_layer = flat_layer.BlockLayer.init(
+        allocator,
+        target_number,
+        parent_hash,
+        persisted.hash,
+        parent_state_root,
+    );
+    defer scratch_layer.deinit();
+
+    var storage_roots = std.AutoHashMapUnmanaged([32]u8, [32]u8).empty;
+    defer storage_roots.deinit(allocator);
+    try runParallelStorageTries(allocator, db, exec, persisted.hash, &scratch_layer, &slots_by_acct, &storage_roots);
+
+    // Every contract whose storage was rewound must match its pre-image storage_root.
+    var sr_it = storage_roots.iterator();
+    while (sr_it.next()) |entry| {
+        const ah = entry.key_ptr.*;
+        const computed_sroot = entry.value_ptr.*;
+        if (restored_accounts.get(ah)) |maybe_prev| {
+            const expected_sroot = if (maybe_prev) |prev| prev.storage_root else node_codec.empty_trie_root;
+            if (!std.mem.eql(u8, &computed_sroot, &expected_sroot)) return error.InvalidStateRoot;
+        }
+    }
+
+    var acct_muts = std.ArrayListUnmanaged(path_trie.Mutation).empty;
+    defer acct_muts.deinit(allocator);
+    var acct_rlps = std.ArrayListUnmanaged([]u8).empty;
+    defer {
+        for (acct_rlps.items) |r| allocator.free(r);
+        acct_rlps.deinit(allocator);
+    }
+
+    var ra_it = restored_accounts.iterator();
+    while (ra_it.next()) |entry| {
+        const ah = entry.key_ptr.*;
+        if (entry.value_ptr.*) |prev_acct| {
+            var full_buf: [flat_codec.max_account_rlp_len]u8 = undefined;
+            const full_rlp = try allocator.dupe(u8, flat_codec.encodeFullAccount(&full_buf, prev_acct));
+            try acct_rlps.append(allocator, full_rlp);
+            try acct_muts.append(allocator, .{ .key_hash = ah, .value = full_rlp });
+        } else {
+            try acct_muts.append(allocator, .{ .key_hash = ah, .value = null });
+        }
+    }
+
+    var acct_trie_store = LayerAccountTrieStore{
+        .db = db,
+        .parent_hash = persisted.hash,
+        .layer = &scratch_layer,
+    };
+    const computed_root = try path_parallel.applyMutationsParallel(allocator, exec, acct_trie_store.store(), acct_muts.items);
+    if (!std.mem.eql(u8, &computed_root, &parent_state_root)) return error.InvalidStateRoot;
+
+    // Build one atomic KV batch restoring accounts, storage, PathTrie nodes,
+    // pruning the unwound block's history, and moving `meta.persisted` back.
+    var ops = std.ArrayListUnmanaged(kv_mod.Op).empty;
+
+    var acc_it = restored_accounts.iterator();
+    while (acc_it.next()) |entry| {
+        const k = try arena.dupe(u8, &entry.key_ptr.*);
+        if (entry.value_ptr.*) |rec| {
+            var buf: [flat_codec.max_account_rlp_len]u8 = undefined;
+            const v = try arena.dupe(u8, flat_codec.encodeSlimAccount(&buf, rec));
+            try ops.append(arena, .{ .column = .accounts, .key = k, .value = v });
+        } else {
+            try ops.append(arena, .{ .column = .accounts, .key = k, .value = null });
+        }
+    }
+
+    var stor_it = restored_storage.iterator();
+    while (stor_it.next()) |entry| {
+        const k = try arena.dupe(u8, &entry.key_ptr.*);
+        if (entry.value_ptr.* == 0) {
+            try ops.append(arena, .{ .column = .storage, .key = k, .value = null });
+        } else {
+            var buf: [32]u8 = undefined;
+            const v = try arena.dupe(u8, flat_codec.encodeSlotValue(&buf, entry.value_ptr.*));
+            try ops.append(arena, .{ .column = .storage, .key = k, .value = v });
+        }
+    }
+
+    var ta_it = scratch_layer.trie_accounts.iterator();
+    while (ta_it.next()) |entry| {
+        const k = try arena.dupe(u8, entry.key_ptr.*);
+        const v: ?[]const u8 = if (entry.value_ptr.*) |bytes| try arena.dupe(u8, bytes) else null;
+        try ops.append(arena, .{ .column = .trie_accounts, .key = k, .value = v });
+    }
+
+    var ts_it = scratch_layer.trie_storage.iterator();
+    while (ts_it.next()) |entry| {
+        const k = try arena.dupe(u8, entry.key_ptr.*);
+        const v: ?[]const u8 = if (entry.value_ptr.*) |bytes| try arena.dupe(u8, bytes) else null;
+        try ops.append(arena, .{ .column = .trie_storage, .key = k, .value = v });
+    }
+
+    try ops.appendSlice(arena, history_deletes.items);
+
+    const marker_bytes = try arena.dupe(u8, &flat_codec.encodePersistedMarker(.{
+        .number = target_number,
+        .hash = parent_hash,
+        .state_root = parent_state_root,
+    }));
+    try ops.append(arena, .{ .column = .meta, .key = flat_keys.meta_persisted, .value = marker_bytes });
+
+    try db.kv.write(ops.items, durable);
+    try db.reloadPersisted();
 }
 
 const SlotWrite = struct {
@@ -509,7 +701,6 @@ const ScratchStorageTrieStore = struct {
 
 test "computePreviewStateRoot matches commitBlock root without mutating FlatDb" {
     const allocator = std.testing.allocator;
-    const kv_mod = @import("../platform/kv.zig");
     var mem = kv_mod.MemKv.init(allocator);
     defer mem.deinit();
     var db = try flat_db.FlatDb.open(allocator, mem.backend(), .{});
@@ -531,4 +722,90 @@ test "computePreviewStateRoot matches commitBlock root without mutating FlatDb" 
         .expected_state_root = preview,
     });
     try std.testing.expectEqualSlices(u8, &preview, &committed);
+}
+
+test "rewindPersistedBlock atomically restores accounts, storage, wipes, and PathTrie roots" {
+    const allocator = std.testing.allocator;
+    var mem = kv_mod.MemKv.init(allocator);
+    defer mem.deinit();
+    var db = try flat_db.FlatDb.open(allocator, mem.backend(), .{ .history_retention = 128 });
+    defer db.deinit();
+    var sm = try state_manager.StateManager.init(allocator, null);
+    defer sm.deinit();
+    const state_backend = @import("state_backend.zig");
+
+    const h0 = db.persistedMarker().hash;
+    const h1 = [_]u8{0x11} ** 32;
+    const h2a = [_]u8{0x2a} ** 32;
+    const h2b = [_]u8{0x2b} ** 32;
+    const alice = primitives.Address{ .bytes = [_]u8{0xa1} ** 20 };
+    const bob = primitives.Address{ .bytes = [_]u8{0xb2} ** 20 };
+    const contract = primitives.Address{ .bytes = [_]u8{0xc3} ** 20 };
+
+    // Block 1: fund alice + contract with 2 storage slots, flush to disk.
+    var adapter = state_backend.FlatStateBackend.init(&db, h0);
+    sm.attachBackend(adapter.backend());
+    try sm.setBalance(alice, 1_000);
+    try sm.setNonce(alice, 1);
+    try sm.setBalance(contract, 500);
+    try sm.setStorage(contract, 1, 111);
+    try sm.setStorage(contract, 2, 222);
+    const root1 = try commitBlock(allocator, &db, executor_mod.InlineExecutor.executor(), &sm, .{
+        .block_number = 1,
+        .block_hash = h1,
+        .parent_hash = h0,
+    });
+    try db.flushTo(h1, true);
+
+    // Block 2A: mutate alice, create bob, wipe + overwrite contract storage, flush to disk.
+    adapter = state_backend.FlatStateBackend.init(&db, h1);
+    sm.attachBackend(adapter.backend());
+    try sm.setBalance(alice, 400);
+    try sm.setNonce(alice, 2);
+    try sm.setBalance(bob, 600);
+    try sm.markStorageCleared(contract);
+    try sm.setStorage(contract, 3, 333);
+    const root2a = try commitBlock(allocator, &db, executor_mod.InlineExecutor.executor(), &sm, .{
+        .block_number = 2,
+        .block_hash = h2a,
+        .parent_hash = h1,
+    });
+    try db.flushTo(h2a, true);
+    try std.testing.expectEqual(@as(u64, 2), db.persistedMarker().number);
+
+    // Wrong parent state root must be rejected with zero mutation.
+    var bad_root = root1;
+    bad_root[0] ^= 0xff;
+    try std.testing.expectError(
+        error.InvalidStateRoot,
+        rewindPersistedBlock(allocator, &db, executor_mod.InlineExecutor.executor(), h1, bad_root, true),
+    );
+    try std.testing.expectEqual(@as(u64, 2), db.persistedMarker().number);
+    try std.testing.expectEqualSlices(u8, &root2a, &db.persistedMarker().state_root);
+
+    // Real rewind back to block 1 must restore exact state + PathTrie roots.
+    try rewindPersistedBlock(allocator, &db, executor_mod.InlineExecutor.executor(), h1, root1, true);
+    try std.testing.expectEqual(@as(u64, 1), db.persistedMarker().number);
+    try std.testing.expectEqualSlices(u8, &h1, &db.persistedMarker().hash);
+    try std.testing.expectEqualSlices(u8, &root1, &db.persistedMarker().state_root);
+
+    adapter = state_backend.FlatStateBackend.init(&db, h1);
+    sm.attachBackend(adapter.backend());
+    try std.testing.expectEqual(@as(u256, 1_000), try sm.getBalance(alice));
+    try std.testing.expectEqual(@as(u64, 1), try sm.getNonce(alice));
+    try std.testing.expectEqual(@as(u256, 0), try sm.getBalance(bob));
+    try std.testing.expectEqual(@as(u256, 111), try sm.getStorage(contract, 1));
+    try std.testing.expectEqual(@as(u256, 222), try sm.getStorage(contract, 2));
+    try std.testing.expectEqual(@as(u256, 0), try sm.getStorage(contract, 3));
+
+    // Re-executing competing sibling block 2B on rewound block 1 produces valid new root.
+    try sm.setBalance(alice, 900);
+    try sm.setBalance(bob, 100);
+    const root2b = try commitBlock(allocator, &db, executor_mod.InlineExecutor.executor(), &sm, .{
+        .block_number = 2,
+        .block_hash = h2b,
+        .parent_hash = h1,
+    });
+    try std.testing.expect(!std.mem.eql(u8, &root2a, &root2b));
+    try std.testing.expect(!std.mem.eql(u8, &root1, &root2b));
 }

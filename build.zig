@@ -12,6 +12,8 @@ const ModuleSet = struct {
     guillotine_mini_mod: *std.Build.Module,
     guillotine_mod: ?*std.Build.Module,
     guillotine_precompiles_mod: ?*std.Build.Module,
+    guillotine_chains_mod: ?*std.Build.Module,
+    guillotine_layer2_mod: ?*std.Build.Module,
     zevm_build_options_mod: *std.Build.Module,
     zevm_mod: *std.Build.Module,
     c_kzg_include_path: std.Build.LazyPath,
@@ -360,6 +362,8 @@ pub fn build(b: *std.Build) void {
     });
     if (modules.guillotine_mod) |g_mod| fuzz_mod.addImport("guillotine", g_mod);
     if (modules.guillotine_precompiles_mod) |gp_mod| fuzz_mod.addImport("guillotine_precompiles", gp_mod);
+    if (modules.guillotine_chains_mod) |gc_mod| fuzz_mod.addImport("guillotine_chains", gc_mod);
+    if (modules.guillotine_layer2_mod) |gl_mod| fuzz_mod.addImport("guillotine_layer2", gl_mod);
     fuzz_mod.addIncludePath(modules.c_kzg_include_path);
     fuzz_mod.addIncludePath(modules.blst_include_path);
 
@@ -420,6 +424,8 @@ pub fn build(b: *std.Build) void {
     });
     if (modules.guillotine_mod) |g_mod| fuzz_campaign_mod.addImport("guillotine", g_mod);
     if (modules.guillotine_precompiles_mod) |gp_mod| fuzz_campaign_mod.addImport("guillotine_precompiles", gp_mod);
+    if (modules.guillotine_chains_mod) |gc_mod| fuzz_campaign_mod.addImport("guillotine_chains", gc_mod);
+    if (modules.guillotine_layer2_mod) |gl_mod| fuzz_campaign_mod.addImport("guillotine_layer2", gl_mod);
     fuzz_campaign_mod.addIncludePath(modules.c_kzg_include_path);
     fuzz_campaign_mod.addIncludePath(modules.blst_include_path);
 
@@ -1089,6 +1095,8 @@ fn requireLlvmForGuillotine(b: *std.Build) void {
 const GuillotineModules = struct {
     guillotine_mod: *std.Build.Module,
     guillotine_precompiles_mod: *std.Build.Module,
+    guillotine_chains_mod: *std.Build.Module,
+    guillotine_layer2_mod: *std.Build.Module,
 };
 
 /// The checkout tool provisions the pin under .deps/guillotine. An explicit
@@ -1137,6 +1145,7 @@ fn createGuillotineModule(
     g_build_options.addOption(u64, "memory_limit", 0xFFFFFF);
     g_build_options.addOption(usize, "arena_capacity_limit", 64 * 1024 * 1024);
     g_build_options.addOption(bool, "disable_balance_checks", false);
+    g_build_options.addOption(bool, "llvm_jit", false);
     const g_build_options_mod = g_build_options.createModule();
 
     const g_voltaire_mod = b.createModule(.{
@@ -1148,152 +1157,236 @@ fn createGuillotineModule(
         },
     });
 
+    const g_crypto_mod = b.createModule(.{
+        .root_source_file = b.path("src/guillotine_crypto_shim.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "real_crypto", .module = crypto_mod },
+        },
+    });
+
     const g_precompiles_mod = b.createModule(.{
         .root_source_file = b.path("src/guillotine_precompiles_shim.zig"),
         .target = target,
         .optimize = optimize,
         .imports = &.{
             .{ .name = "primitives", .module = primitives_mod },
+            .{ .name = "crypto", .module = crypto_mod },
             .{ .name = "precompiles", .module = precompiles_mod },
             .{ .name = "guillotine_mini", .module = guillotine_mini_mod },
         },
     });
 
-    const g_limits_mod = b.createModule(.{
-        .root_source_file = guillotine_src.path(b, "limits.zig"),
+    // Build Guillotine's vendored Nitro Brotli-0 C encoder for Arbitrum/Robinhood
+    // chain fee accounting (`src/chains/robinhood/fees.zig`).
+    const brotli_native = b.createModule(.{ .target = target, .optimize = .ReleaseFast, .link_libc = true });
+    brotli_native.addIncludePath(guillotine_root.path(b, "lib/nitro-brotli/vendor/c/include"));
+    brotli_native.addCSourceFiles(.{
+        .root = guillotine_root.path(b, "lib/nitro-brotli/vendor/c"),
+        .flags = &.{ "-DBROTLI_ENCODER_CLEANUP_ON_OOM", "-DBROTLI_BUILD_PORTABLE" },
+        .files = &.{
+            "common/constants.c",         "common/context.c",          "common/dictionary.c",       "common/platform.c",
+            "common/shared_dictionary.c", "common/transform.c",        "enc/backward_references.c", "enc/backward_references_hq.c",
+            "enc/bit_cost.c",             "enc/block_splitter.c",      "enc/brotli_bit_stream.c",   "enc/cluster.c",
+            "enc/command.c",              "enc/compound_dictionary.c", "enc/compress_fragment.c",   "enc/compress_fragment_two_pass.c",
+            "enc/dictionary_hash.c",      "enc/encode.c",              "enc/encoder_dict.c",        "enc/entropy_encode.c",
+            "enc/fast_log.c",             "enc/histogram.c",           "enc/literal_cost.c",        "enc/memory.c",
+            "enc/metablock.c",            "enc/static_dict.c",         "enc/utf8_util.c",
+        },
+    });
+    const brotli_lib = b.addLibrary(.{
+        .name = b.fmt("nitro_brotli_for_{s}", .{zevm_module_name}),
+        .linkage = .static,
+        .root_module = brotli_native,
+    });
+    const nitro_brotli_mod = b.createModule(.{
+        .root_source_file = guillotine_root.path(b, "lib/nitro-brotli/encoder.zig"),
         .target = target,
         .optimize = optimize,
     });
+    nitro_brotli_mod.linkLibrary(brotli_lib);
 
-    // Stage the pinned Guillotine `src/` into a build-cache WriteFiles overlay so we can
-    // enable `config.DatabaseType` in `evm.zig`, gate the hardcoded EIP-4788 /
-    // EIP-2935 intercepts on `config.enable_beacon_roots` /
-    // `config.enable_historical_block_hashes`, allow zero-gas `inner_call` in
-    // Debug/ReleaseSafe, and honor ZEVM's precompile override & EIP-7702 rules
-    // without modifying the pinned Guillotine sources on disk.
-    const evm_src_path = guillotine_src.path(b, "evm.zig");
-    const evm_source_raw = std.fs.cwd().readFileAlloc(b.allocator, evm_src_path.getPath(b), 2 * 1024 * 1024) catch |err|
-        std.debug.panic("cannot read guillotine src/evm.zig: {s}", .{@errorName(err)});
-    const evm_source = std.mem.replaceOwned(u8, b.allocator, evm_source_raw, "\r\n", "\n") catch @panic("OOM");
+    const guillotine_compat_dir = stageGuillotineZig015(b, guillotine_src);
+    const guillotine_effective_src = guillotine_compat_dir orelse guillotine_src;
 
-    var patched_evm = evm_source;
-    const replacements = [_]struct { old: []const u8, new: []const u8 }{
-        .{
-            .old = "const Self = @This();",
-            .new = "const Self = @This();\n        pub const Db = config.DatabaseType;",
-        },
-        .{
-            .old = "database: *Database, // 8 bytes",
-            .new = "database: *Db, // 8 bytes",
-        },
-        .{
-            .old = "pub fn init(allocator: std.mem.Allocator, database: ?*Database, block_info: BlockInfo, context: TransactionContext, gas_price: ?u256, origin: primitives.Address) !Self {",
-            .new = "pub fn init(allocator: std.mem.Allocator, database: ?*Db, block_info: BlockInfo, context: TransactionContext, gas_price: ?u256, origin: primitives.Address) !Self {",
-        },
-        .{
-            .old = "pub fn get_balance(self: *Self, address: primitives.Address) Database.Error!u256 {",
-            .new = "pub fn get_balance(self: *Self, address: primitives.Address) Db.Error!u256 {",
-        },
-        .{
-            .old = "pub fn get_storage(self: *Self, address: primitives.Address, slot: u256) Database.Error!u256 {",
-            .new = "pub fn get_storage(self: *Self, address: primitives.Address, slot: u256) Db.Error!u256 {",
-        },
-        .{
-            .old = "pub fn get_block_hash(self: *Self, block_number: u64) Database.Error!?[32]u8 {",
-            .new = "pub fn get_block_hash(self: *Self, block_number: u64) Db.Error!?[32]u8 {",
-        },
-        .{
-            .old = "if (config.eips.eip_4788_is_beacon_roots_address(to)) {",
-            .new = "if (config.enable_beacon_roots and config.eips.eip_4788_is_beacon_roots_address(to)) {",
-        },
-        .{
-            .old = "if (config.eips.eip_2935_is_historical_block_hashes_address(to)) {",
-            .new = "if (config.enable_historical_block_hashes and config.eips.eip_2935_is_historical_block_hashes_address(to)) {",
-        },
-        .{
-            .old = "params.validate() catch {\n                    self.clear_return_data();",
-            .new = "params.validate() catch |err| if (err != error.GasZeroError and err != error.InvalidInitCodeSize) {\n                    self.clear_return_data();",
-        },
-    };
-    for (replacements) |rep| {
-        if (std.mem.indexOf(u8, patched_evm, rep.old) == null) {
-            std.debug.panic("guillotine evm.zig adapter: expected pattern not found: {s}", .{rep.old});
-        }
-        patched_evm = std.mem.replaceOwned(u8, b.allocator, patched_evm, rep.old, rep.new) catch @panic("OOM");
-    }
-
-    // Patch frame/frame.zig so `getDatabase()` returns `*config.DatabaseType`
-    // instead of casting `self.database` to the concrete `*Database`.
-    const frame_src_path = guillotine_src.path(b, "frame/frame.zig");
-    const frame_source_raw = std.fs.cwd().readFileAlloc(b.allocator, frame_src_path.getPath(b), 2 * 1024 * 1024) catch |err|
-        std.debug.panic("cannot read guillotine src/frame/frame.zig: {s}", .{@errorName(err)});
-    const frame_source = std.mem.replaceOwned(u8, b.allocator, frame_source_raw, "\r\n", "\n") catch @panic("OOM");
-    const frame_old =
-        \\        pub inline fn getDatabase(self: *const Self) *Database {
-        \\            return @as(*Database, @ptrCast(@alignCast(self.database)));
-        \\        }
-    ;
-    const frame_new =
-        \\        pub inline fn getDatabase(self: *const Self) *config.DatabaseType {
-        \\            return @as(*config.DatabaseType, @ptrCast(@alignCast(self.database)));
-        \\        }
-    ;
-    if (std.mem.indexOf(u8, frame_source, frame_old) == null) {
-        std.debug.panic("guillotine frame.zig adapter: getDatabase pattern not found", .{});
-    }
-    const patched_frame = std.mem.replaceOwned(u8, b.allocator, frame_source, frame_old, frame_new) catch @panic("OOM");
-
-    // Patch eips_and_hardforks/eips.zig: pre-Shanghai had no initcode size limit
-    // (EIP-170 capped runtime bytecode, not initcode; EIP-3860 added the 48 KiB
-    // initcode limit in Shanghai).
-    const eips_src_path = guillotine_src.path(b, "eips_and_hardforks/eips.zig");
-    const eips_source_raw = std.fs.cwd().readFileAlloc(b.allocator, eips_src_path.getPath(b), 2 * 1024 * 1024) catch |err|
-        std.debug.panic("cannot read guillotine src/eips_and_hardforks/eips.zig: {s}", .{@errorName(err)});
-    const eips_source = std.mem.replaceOwned(u8, b.allocator, eips_source_raw, "\r\n", "\n") catch @panic("OOM");
-    const eips_old =
-        \\    pub fn size_limit(self: Self) u64 {
-        \\        if (self.is_eip_active(3860)) return limits.max_initcode_size;
-        \\        return limits.max_code_size;
-        \\    }
-    ;
-    const eips_new =
-        \\    pub fn size_limit(self: Self) u64 {
-        \\        if (self.is_eip_active(3860)) return limits.max_initcode_size;
-        \\        return @import("std").math.maxInt(u64);
-        \\    }
-    ;
-    if (std.mem.indexOf(u8, eips_source, eips_old) == null) {
-        std.debug.panic("guillotine eips.zig adapter: size_limit pattern not found", .{});
-    }
-    const patched_eips = std.mem.replaceOwned(u8, b.allocator, eips_source, eips_old, eips_new) catch @panic("OOM");
-
-    const g_files = b.addWriteFiles();
-    const g_dir = g_files.addCopyDirectory(guillotine_src, "guillotine_src", .{
-        .exclude_extensions = &.{ ".md", ".txt", ".sol", ".hex", ".log", "evm.zig", "frame.zig", "eips.zig" },
-    });
-    _ = g_files.addCopyFile(guillotine_src.path(b, "tracer/minimal_evm.zig"), "guillotine_src/tracer/minimal_evm.zig");
-    _ = g_files.addCopyFile(guillotine_src.path(b, "tracer/minimal_frame.zig"), "guillotine_src/tracer/minimal_frame.zig");
-    _ = g_files.add("guillotine_src/evm.zig", patched_evm);
-    _ = g_files.add("guillotine_src/frame/frame.zig", patched_frame);
-    _ = g_files.add("guillotine_src/eips_and_hardforks/eips.zig", patched_eips);
-
+    const omit_frame_pointer: ?bool = if (optimize == .ReleaseFast or optimize == .ReleaseSmall) true else null;
     const guillotine_mod = b.addModule(b.fmt("guillotine_for_{s}", .{zevm_module_name}), .{
-        .root_source_file = g_dir.path(b, "root.zig"),
+        .root_source_file = guillotine_effective_src.path(b, "root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .omit_frame_pointer = omit_frame_pointer,
+        .imports = &.{
+            .{ .name = "voltaire", .module = g_voltaire_mod },
+            .{ .name = "crypto", .module = g_crypto_mod },
+            .{ .name = "precompiles", .module = g_precompiles_mod },
+            .{ .name = "build_options", .module = g_build_options_mod },
+            .{ .name = "nitro_brotli", .module = nitro_brotli_mod },
+        },
+    });
+
+    const guillotine_layer2_mod = b.addModule(b.fmt("guillotine_layer2_for_{s}", .{zevm_module_name}), .{
+        .root_source_file = guillotine_effective_src.path(b, "layer2_package.zig"),
         .target = target,
         .optimize = optimize,
         .imports = &.{
-            .{ .name = "evm_limits", .module = g_limits_mod },
+            .{ .name = "evm", .module = guillotine_mod },
             .{ .name = "voltaire", .module = g_voltaire_mod },
-            .{ .name = "crypto", .module = crypto_mod },
+        },
+    });
+
+    const guillotine_chains_mod = b.addModule(b.fmt("guillotine_chains_for_{s}", .{zevm_module_name}), .{
+        .root_source_file = guillotine_effective_src.path(b, "chains_package.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "evm", .module = guillotine_mod },
+            .{ .name = "voltaire", .module = g_voltaire_mod },
             .{ .name = "precompiles", .module = g_precompiles_mod },
-            .{ .name = "build_options", .module = g_build_options_mod },
+            .{ .name = "nitro_brotli", .module = nitro_brotli_mod },
         },
     });
 
     return .{
         .guillotine_mod = guillotine_mod,
         .guillotine_precompiles_mod = g_precompiles_mod,
+        .guillotine_chains_mod = guillotine_chains_mod,
+        .guillotine_layer2_mod = guillotine_layer2_mod,
     };
+}
+
+/// Adapts Zig 0.17 syntax (`@backingInt`, `@fromBackingInt`, `@Int`, lowercase
+/// `OptimizeMode` tags) in pinned Guillotine sources when ZEVM builds on Zig 0.15.
+/// Becomes a zero-cost pass-through on Zig 0.16+.
+fn stageGuillotineZig015(b: *std.Build, guillotine_src: std.Build.LazyPath) ?std.Build.LazyPath {
+    if (comptime @import("builtin").zig_version.minor >= 16) return null;
+
+    const src_root = guillotine_src.getPath(b);
+    var dir = std.fs.cwd().openDir(src_root, .{ .iterate = true }) catch |err|
+        std.debug.panic("cannot open guillotine src dir {s}: {s}", .{ src_root, @errorName(err) });
+    defer dir.close();
+
+    const wf = b.addWriteFiles();
+    const reps = [_]struct { old: []const u8, new: []const u8 }{
+        .{ .old = "@fromBackingInt(@intCast(", .new = "@enumFromInt((" },
+        .{ .old = "@backingInt(", .new = "@intFromEnum(" },
+        .{ .old = "@fromBackingInt(", .new = "@enumFromInt(" },
+        .{ .old = "@Int(", .new = "@import(\"std\").meta.Int(" },
+        .{ .old = "std.array_hash_map.Auto(", .new = "std.AutoArrayHashMapUnmanaged(" },
+        .{ .old = "std.array_hash_map.Custom(", .new = "std.ArrayHashMapUnmanaged(" },
+        .{ .old = "builtin.mode == .debug", .new = "builtin.mode == .Debug" },
+        .{ .old = "builtin.mode != .debug", .new = "builtin.mode != .Debug" },
+        .{ .old = "builtin.mode == .safe", .new = "builtin.mode == .ReleaseSafe" },
+        .{ .old = "builtin.mode != .safe", .new = "builtin.mode != .ReleaseSafe" },
+        .{ .old = "builtin.mode == .fast", .new = "builtin.mode == .ReleaseFast" },
+        .{ .old = "builtin.mode != .fast", .new = "builtin.mode != .ReleaseFast" },
+        .{ .old = "builtin.mode == .small", .new = "builtin.mode == .ReleaseSmall" },
+        .{ .old = "builtin.mode != .small", .new = "builtin.mode != .ReleaseSmall" },
+        .{
+            .old = "crypto.kzg_setup.initPointEval()",
+            .new = "crypto.kzg_setup.init()",
+        },
+        .{
+            .old = "s.push_unsafe(@as(Word, @truncate(value)));",
+            .new = "s.push_unsafe(if (@bitSizeOf(Word) < 64) @as(Word, @truncate(value)) else @as(Word, value));",
+        },
+        .{
+            .old = "    fn io() std.Io {\n        return std.Io.Threaded.global_single_threaded.io();\n    }",
+            .new = "    const FutexCompat = struct {\n        pub fn futexWaitUncancelable(_: @This(), comptime T: type, ptr: *T, expect: T) void {\n            const val: u32 = if (@typeInfo(T) == .@\"enum\") @intFromEnum(expect) else @intCast(expect);\n            std.Thread.Futex.wait(@ptrCast(ptr), val);\n        }\n        pub fn futexWake(_: @This(), comptime _: type, ptr: anytype, max_waiters: u32) void {\n            std.Thread.Futex.wake(@ptrCast(ptr), max_waiters);\n        }\n    };\n    fn io() FutexCompat {\n        return .{};\n    }",
+        },
+        .{
+            .old = "std.Io.Timestamp.now(std.Io.Threaded.global_single_threaded.io(), .awake)",
+            .new = ".{ .nanoseconds = std.time.nanoTimestamp() }",
+        },
+        .{
+            .old = "if (demand_commit) .{} else .{ .READ = true, .WRITE = true },",
+            .new = "if (demand_commit) std.posix.PROT.NONE else std.posix.PROT.READ | std.posix.PROT.WRITE,",
+        },
+        .{
+            .old = "            self.list.capacity - keep,\n            .{},\n            .{ .TYPE = .PRIVATE, .ANONYMOUS = true, .FIXED = true },",
+            .new = "            self.list.capacity - keep,\n            std.posix.PROT.NONE,\n            .{ .TYPE = .PRIVATE, .ANONYMOUS = true, .FIXED = true },",
+        },
+        .{
+            .old = "const protection: std.posix.PROT = .{ .READ = true, .WRITE = true };",
+            .new = "const protection = std.posix.PROT.READ | std.posix.PROT.WRITE;",
+        },
+        .{
+            .old = "const dec: WordType = @truncate(cursor[1].push_inline.value);",
+            .new = "const dec: WordType = if (@bitSizeOf(WordType) >= 64) cursor[1].push_inline.value else @truncate(cursor[1].push_inline.value);",
+        },
+        .{
+            .old = "const v1: WordType = @truncate(cursor[1].push_inline.value);",
+            .new = "const v1: WordType = if (@bitSizeOf(WordType) >= 64) cursor[1].push_inline.value else @truncate(cursor[1].push_inline.value);",
+        },
+        .{
+            .old = "const v2: WordType = @truncate(cursor[2].push_inline.value);",
+            .new = "const v2: WordType = if (@bitSizeOf(WordType) >= 64) cursor[2].push_inline.value else @truncate(cursor[2].push_inline.value);",
+        },
+        .{
+            .old = "s.push_unsafe(@truncate(cursor[1].push_inline.value));",
+            .new = "s.push_unsafe(if (@bitSizeOf(WordType) >= 64) @as(WordType, cursor[1].push_inline.value) else @as(WordType, @truncate(cursor[1].push_inline.value)));",
+        },
+        .{
+            .old = "@as(WordType, @truncate(factor))",
+            .new = "(if (@bitSizeOf(WordType) >= 64) @as(WordType, factor) else @as(WordType, @truncate(factor)))",
+        },
+        .{
+            .old = "const subtrahend: WordType = @truncate(cursor[1].push_inline.value);",
+            .new = "const subtrahend: WordType = if (@bitSizeOf(WordType) >= 64) cursor[1].push_inline.value else @truncate(cursor[1].push_inline.value);",
+        },
+        .{
+            .old = "pub const handler_cc: CallingConvention = if (!has_preserve_none) .c else switch (builtin.cpu.arch) {",
+            .new = "pub const handler_cc: CallingConvention = if (!has_preserve_none) .auto else switch (builtin.cpu.arch) {",
+        },
+        .{
+            .old = "} else extern union {",
+            .new = "} else union {",
+        },
+        .{
+            .old = "0xaa, 0xb0, 0xb1, 0xb2, 0xb3, 0xb4, 0xb5 => .BOGOTA,",
+            .new = "0xaa, 0xb0, 0xb1, 0xb2, 0xb3, 0xb4, 0xb5 => if (@hasField(Hardfork, \"BOGOTA\")) @field(Hardfork, \"BOGOTA\") else return false,",
+        },
+        .{
+            .old = "        const bogota = amsterdam ++ [_]u16{ 8141, 8250, 8288 };\n",
+            .new = "",
+        },
+        .{
+            .old = "            .AMSTERDAM => &amsterdam,\n            .BOGOTA => &bogota,\n        };",
+            .new = "            .AMSTERDAM => &amsterdam,\n        };",
+        },
+    };
+
+    var walker = dir.walk(b.allocator) catch @panic("OOM");
+    defer walker.deinit();
+    while (walker.next() catch |err| std.debug.panic("walk guillotine src failed: {s}", .{@errorName(err)})) |entry| {
+        if (entry.kind != .file) continue;
+        // Skip test/doc/bench/provider artifacts that are not imported by evm/chains/layer2.
+        if (std.mem.endsWith(u8, entry.path, ".md") or
+            std.mem.endsWith(u8, entry.path, ".txt") or
+            std.mem.endsWith(u8, entry.path, ".sol") or
+            std.mem.endsWith(u8, entry.path, ".log")) continue;
+        const dst_rel = b.pathJoin(&.{ "guillotine_src", entry.path });
+        if (!std.mem.endsWith(u8, entry.path, ".zig")) {
+            _ = wf.addCopyFile(guillotine_src.path(b, entry.path), dst_rel);
+            continue;
+        }
+        const raw = dir.readFileAlloc(b.allocator, entry.path, 4 * 1024 * 1024) catch |err|
+            std.debug.panic("cannot read guillotine {s}: {s}", .{ entry.path, @errorName(err) });
+        var cur = raw;
+        var changed = false;
+        for (reps) |rep| {
+            if (std.mem.indexOf(u8, cur, rep.old) != null) {
+                cur = std.mem.replaceOwned(u8, b.allocator, cur, rep.old, rep.new) catch @panic("OOM");
+                changed = true;
+            }
+        }
+        if (changed) {
+            _ = wf.add(dst_rel, cur);
+        } else {
+            _ = wf.addCopyFile(guillotine_src.path(b, entry.path), dst_rel);
+        }
+    }
+    return wf.getDirectory().path(b, "guillotine_src");
 }
 
 fn createModuleSet(
@@ -1391,6 +1484,8 @@ fn createModuleSet(
     if (g_mods) |gm| {
         zevm_mod.addImport("guillotine", gm.guillotine_mod);
         zevm_mod.addImport("guillotine_precompiles", gm.guillotine_precompiles_mod);
+        zevm_mod.addImport("guillotine_chains", gm.guillotine_chains_mod);
+        zevm_mod.addImport("guillotine_layer2", gm.guillotine_layer2_mod);
     }
 
     const c_kzg_include_path = voltaire.path("packages/voltaire-zig/lib/c-kzg-4844/src");
@@ -1409,6 +1504,8 @@ fn createModuleSet(
         .guillotine_mini_mod = guillotine_mini_mod,
         .guillotine_mod = if (g_mods) |gm| gm.guillotine_mod else null,
         .guillotine_precompiles_mod = if (g_mods) |gm| gm.guillotine_precompiles_mod else null,
+        .guillotine_chains_mod = if (g_mods) |gm| gm.guillotine_chains_mod else null,
+        .guillotine_layer2_mod = if (g_mods) |gm| gm.guillotine_layer2_mod else null,
         .zevm_build_options_mod = zevm_build_options_mod,
         .zevm_mod = zevm_mod,
         .c_kzg_include_path = c_kzg_include_path,
@@ -1860,6 +1957,8 @@ fn createCBindingsModule(
     });
     if (modules.guillotine_mod) |g_mod| c_bindings_mod.addImport("guillotine", g_mod);
     if (modules.guillotine_precompiles_mod) |gp_mod| c_bindings_mod.addImport("guillotine_precompiles", gp_mod);
+    if (modules.guillotine_chains_mod) |gc_mod| c_bindings_mod.addImport("guillotine_chains", gc_mod);
+    if (modules.guillotine_layer2_mod) |gl_mod| c_bindings_mod.addImport("guillotine_layer2", gl_mod);
     c_bindings_mod.addIncludePath(modules.c_kzg_include_path);
     c_bindings_mod.addIncludePath(modules.blst_include_path);
     return c_bindings_mod;

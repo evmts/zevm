@@ -27,8 +27,11 @@ const dao_fork = @import("dao_fork.zig");
 pub const Options = struct {
     cache_bytes: usize = 64 * 1024 * 1024,
     history_retention: ?u64 = 10_064,
-    /// Maximum unfinalized L1 block layers retained before flushing to disk.
+    /// Maximum unfinalized L1 block layers retained before flushing bottom layers to disk.
     max_unpersisted_layers: usize = 128,
+    /// Unfinalized canonical tail kept in RAM across periodic flushes so
+    /// shallow L1 reorgs never require rewinding persisted state.
+    reorg_window: usize = 64,
 };
 
 pub const FullNode = struct {
@@ -104,7 +107,7 @@ pub const FullNode = struct {
             self.state_adapter.setTip(self.head_hash);
         }
         if (self.flat.layers.count() >= self.options.max_unpersisted_layers) {
-            try self.flat.flushTo(self.head_hash, durable);
+            try self.flushRetainingWindow(durable);
         }
         return root;
     }
@@ -129,13 +132,54 @@ pub const FullNode = struct {
             self.state_adapter.setTip(self.head_hash);
         }
         if (self.flat.layers.count() >= self.options.max_unpersisted_layers) {
-            try self.flat.flushTo(self.head_hash, durable);
+            try self.flushRetainingWindow(durable);
         }
         return root;
     }
 
+    /// Flushes only the oldest canonical layers to disk while keeping the most
+    /// recent `min(reorg_window, max_unpersisted_layers / 2)` blocks in RAM so
+    /// unfinalized L1 reorgs execute in O(diff) without touching disk.
+    pub fn flushRetainingWindow(self: *FullNode, durable: bool) !void {
+        const keep = @min(self.options.reorg_window, self.options.max_unpersisted_layers / 2);
+        if (keep == 0) {
+            try self.flat.flushTo(self.head_hash, durable);
+            return;
+        }
+        var cursor = self.head_hash;
+        var steps: usize = 0;
+        while (steps < keep) : (steps += 1) {
+            if (std.mem.eql(u8, &cursor, &self.flat.layers.persisted.hash)) return;
+            const node = self.flat.layers.layers.get(cursor) orelse return;
+            cursor = node.parent_hash;
+        }
+        if (std.mem.eql(u8, &cursor, &self.flat.layers.persisted.hash)) return;
+        try self.flat.flushTo(cursor, durable);
+    }
+
     pub fn flushHead(self: *FullNode, durable: bool) !void {
         try self.flat.flushTo(self.head_hash, durable);
+    }
+
+    /// Atomically rewinds one persisted block using `.history` reverse pre-images
+    /// and verifies the restored `PathTrie` root equals `parent_state_root`.
+    pub fn rewindPersistedOne(
+        self: *FullNode,
+        parent_hash: [32]u8,
+        parent_state_root: [32]u8,
+        durable: bool,
+    ) !void {
+        try block_commit.rewindPersistedBlock(
+            self.allocator,
+            &self.flat,
+            self.exec,
+            parent_hash,
+            parent_state_root,
+            durable,
+        );
+        self.head_hash = parent_hash;
+        self.head_number = self.flat.persistedMarker().number;
+        self.state_adapter.setTip(parent_hash);
     }
 };
 
@@ -217,6 +261,68 @@ test "FullNode executes bounded-RAM blocks with exact TrieHash roots, reopens in
     try std.testing.expectEqual(@as(u256, 250_000), try sm.getBalance(bob));
     try std.testing.expectEqual(@as(u256, 9999), try sm.getStorage(alice, 42));
     try dao_fork.validateDaoExtraData(1, 1_920_000, "dao-hard-fork");
+}
+
+test "FullNode flushRetainingWindow preserves recent unfinalized layers for sibling reorgs" {
+    const allocator = std.testing.allocator;
+    var mem = kv_mod.MemKv.init(allocator);
+    defer mem.deinit();
+
+    var node = try FullNode.open(allocator, mem.backend(), executor_mod.InlineExecutor.executor(), .{
+        .cache_bytes = 2048,
+        .max_unpersisted_layers = 4,
+        .reorg_window = 2,
+    });
+    defer node.deinit();
+
+    var sm = try state_manager.StateManager.init(allocator, null);
+    defer sm.deinit();
+
+    const alice = primitives.Address{ .bytes = [_]u8{0xa1} ** 20 };
+    var parent = node.head_hash;
+    var hashes: [4][32]u8 = undefined;
+    for (0..4) |i| {
+        hashes[i] = [_]u8{@intCast(i + 1)} ** 32;
+        node.attachStateManager(&sm, parent);
+        try sm.setBalance(alice, (@as(u256, i) + 1) * 100);
+        _ = try node.commitBlock(&sm, .{
+            .block_number = i + 1,
+            .block_hash = hashes[i],
+            .parent_hash = parent,
+        }, .{
+            .number = i + 1,
+            .hash = hashes[i],
+            .header_rlp = "h",
+            .body_rlp = "b",
+            .receipts_bytes = "r",
+            .canonical = true,
+        }, false);
+        parent = hashes[i];
+    }
+
+    // Flushing at 4 layers with reorg_window=2 must persist only up to block 2,
+    // retaining blocks 3 and 4 in RAM so a 1-block reorg on block 4 succeeds cleanly.
+    try std.testing.expectEqual(@as(u64, 2), node.flat.persistedMarker().number);
+    try std.testing.expectEqual(@as(usize, 2), node.flat.layers.count());
+    try std.testing.expect(node.flat.layers.contains(hashes[2]));
+    try std.testing.expect(node.flat.layers.contains(hashes[3]));
+
+    const sibling4b = [_]u8{0x4b} ** 32;
+    node.attachStateManager(&sm, hashes[2]);
+    try sm.setBalance(alice, 999);
+    _ = try node.commitBlock(&sm, .{
+        .block_number = 4,
+        .block_hash = sibling4b,
+        .parent_hash = hashes[2],
+    }, .{
+        .number = 4,
+        .hash = sibling4b,
+        .header_rlp = "h4b",
+        .body_rlp = "b4b",
+        .receipts_bytes = "r4b",
+        .canonical = false,
+    }, false);
+    try std.testing.expect(node.flat.layers.contains(sibling4b));
 }
 
 fn computeReferenceRoot(

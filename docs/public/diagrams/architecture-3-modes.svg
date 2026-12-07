@@ -1,0 +1,182 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 640" width="1120" height="640" role="img" aria-labelledby="t1 d1">
+  <title id="t1">ZEVM Architecture: One Native Zig Core Powering Three Operating Profiles</title>
+  <desc id="d1">Full Node, Trustless Light Client, and Local Dev/Fork/Embedded Node powered by Voltaire, Guillotine, and guillotine-mini.</desc>
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#070d19"/>
+      <stop offset="100%" stop-color="#0f172a"/>
+    </linearGradient>
+    <linearGradient id="tealGrad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#0f766e"/>
+      <stop offset="100%" stop-color="#14b8a6"/>
+    </linearGradient>
+    <linearGradient id="cyanGrad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#0369a1"/>
+      <stop offset="100%" stop-color="#38bdf8"/>
+    </linearGradient>
+    <linearGradient id="amberGrad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#b45309"/>
+      <stop offset="100%" stop-color="#f59e0b"/>
+    </linearGradient>
+    <linearGradient id="coreGrad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#134e4a"/>
+      <stop offset="50%" stop-color="#1e293b"/>
+      <stop offset="100%" stop-color="#1e1b4b"/>
+    </linearGradient>
+    <filter id="glow" x="-15%" y="-15%" width="130%" height="130%">
+      <feGaussianBlur stdDeviation="3" result="b"/>
+      <feMerge><feMergeNode in="b"/><feMergeNode in="SourceGraphic"/></feMerge>
+    </filter>
+    <style>
+      .title { font: 700 22px -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, sans-serif; fill: #f8fafc; }
+      .sub { font: 400 13px -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, sans-serif; fill: #94a3b8; }
+      .cardTitle { font: 700 16px -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, sans-serif; fill: #f8fafc; }
+      .badge { font: 700 11px ui-monospace, SFMono-Regular, Menlo, monospace; }
+      .body { font: 400 12.5px -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, sans-serif; fill: #cbd5e1; }
+      .mono { font: 500 11.5px ui-monospace, SFMono-Regular, Menlo, monospace; fill: #99f6e4; }
+      .monoCyan { font: 500 11.5px ui-monospace, SFMono-Regular, Menlo, monospace; fill: #7dd3fc; }
+      .monoAmber { font: 500 11.5px ui-monospace, SFMono-Regular, Menlo, monospace; fill: #fcd34d; }
+      .secLabel { font: 700 11px ui-monospace, SFMono-Regular, Menlo, monospace; fill: #94a3b8; letter-spacing: 0.08em; }
+      @keyframes dash { to { stroke-dashoffset: -24; } }
+      .flow { stroke-dasharray: 6 6; animation: dash 1.8s linear infinite; }
+    </style>
+  </defs>
+
+  <!-- Canvas -->
+  <rect x="2" y="2" width="1116" height="636" rx="18" fill="url(#bg)" stroke="#1e293b" stroke-width="2"/>
+
+  <!-- Header -->
+  <text x="36" y="46" class="title">ZEVM Execution &amp; Light Client Architecture</text>
+  <text x="36" y="68" class="sub">One pure-Zig native core powering three deployment profiles (selected via CLI --mode trusted | light + full-node flags)</text>
+
+  <!-- Top badges -->
+  <rect x="816" y="26" width="268" height="32" rx="16" fill="#0f292a" stroke="#14b8a6" stroke-opacity="0.5"/>
+  <text x="950" y="46" text-anchor="middle" class="badge" fill="#5eead4">ZIG 0.15.2 · 0-BYTE LIGHT ISOLATION</text>
+
+  <!-- COLUMN 1: FULL NODE -->
+  <g transform="translate(36, 94)">
+    <rect width="336" height="330" rx="14" fill="#0f1b2d" stroke="#14b8a6" stroke-width="1.8"/>
+    <rect width="336" height="6" rx="3" fill="url(#tealGrad)"/>
+    <rect x="18" y="20" width="106" height="22" rx="11" fill="#134e4a"/>
+    <text x="71" y="35" text-anchor="middle" class="badge" fill="#5eead4">FULL NODE</text>
+    <text x="134" y="35" class="badge" fill="#64748b">--mode trusted (default)</text>
+
+    <text x="18" y="66" class="cardTitle">Ethereum Execution Client</text>
+    <text x="18" y="86" class="body">Mainnet · Sepolia · Hoodi · Custom Genesis</text>
+
+    <line x1="18" y1="100" x2="318" y2="100" stroke="#1e293b"/>
+
+    <text x="18" y="122" class="mono">Storage:  --storage-engine flat_lsm</text>
+    <text x="18" y="142" class="body">• FlatDB + LayerTree O(diff) reorgs</text>
+    <text x="18" y="160" class="body">• HalfPath on-disk PathTrie (0 orphans)</text>
+    <text x="18" y="178" class="body">• 12-col NativeFlatKv LSM + bg compaction</text>
+
+    <text x="18" y="206" class="mono">Sync &amp; CL: --sync-mode snap | full</text>
+    <text x="18" y="226" class="body">• Engine API v1–v5 + HS256 JWT (:8551)</text>
+    <text x="18" y="244" class="body">• Lighthouse / Prysm / Lodestar / Teku</text>
+    <text x="18" y="262" class="body">• devp2p eth/69 · eth/68 · snap/1 (:30303)</text>
+    <text x="18" y="280" class="body">• 16-way BulkShardWriter + 32w DiskHealer</text>
+
+    <rect x="18" y="294" width="300" height="24" rx="6" fill="#0b1526" stroke="#1e293b"/>
+    <text x="168" y="310" text-anchor="middle" class="mono">601 MGas/s geomean · 163 ms cold restart</text>
+  </g>
+
+  <!-- COLUMN 2: TRUSTLESS LIGHT CLIENT -->
+  <g transform="translate(392, 94)">
+    <rect width="336" height="330" rx="14" fill="#0f1b2d" stroke="#38bdf8" stroke-width="1.8"/>
+    <rect width="336" height="6" rx="3" fill="url(#cyanGrad)"/>
+    <rect x="18" y="20" width="124" height="22" rx="11" fill="#0c4a6e"/>
+    <text x="80" y="35" text-anchor="middle" class="badge" fill="#7dd3fc">LIGHT CLIENT</text>
+    <text x="152" y="35" class="badge" fill="#64748b">--mode light</text>
+
+    <text x="18" y="66" class="cardTitle">Trustless Helios-Class Verifier</text>
+    <text x="18" y="86" class="body">Mainnet · Sepolia · Holesky · Hoodi</text>
+
+    <line x1="18" y1="100" x2="318" y2="100" stroke="#1e293b"/>
+
+    <text x="18" y="122" class="monoCyan">Consensus: Beacon Sync Committee</text>
+    <text x="18" y="142" class="body">• BLS12-381 sync committee verification</text>
+    <text x="18" y="160" class="body">• Atomic checkpoint persistence + backoff</text>
+    <text x="18" y="178" class="body">• Up to 8 fallback Beacon &amp; EL URLs</text>
+
+    <text x="18" y="206" class="monoCyan">Execution: Verified MPT Proofs</text>
+    <text x="18" y="226" class="body">• Proof-backed balances, code, storage</text>
+    <text x="18" y="244" class="body">• Local eth_call / estimateGas over proofs</text>
+    <text x="18" y="262" class="body">• WS newHeads + logs · signed tx relay</text>
+    <text x="18" y="280" class="body">• 0 bytes of full-node code in WASM</text>
+
+    <rect x="18" y="294" width="300" height="24" rx="6" fill="#0b1526" stroke="#1e293b"/>
+    <text x="168" y="310" text-anchor="middle" class="monoCyan">zevm-light.wasm: 441 KiB gzip · 1.35 ms</text>
+  </g>
+
+  <!-- COLUMN 3: LOCAL DEV / FORK / EMBEDDED -->
+  <g transform="translate(748, 94)">
+    <rect width="336" height="330" rx="14" fill="#0f1b2d" stroke="#f59e0b" stroke-width="1.8"/>
+    <rect width="336" height="6" rx="3" fill="url(#amberGrad)"/>
+    <rect x="18" y="20" width="166" height="22" rx="11" fill="#451a03"/>
+    <text x="101" y="35" text-anchor="middle" class="badge" fill="#fcd34d">DEV / FORK / EMBEDDED</text>
+    <text x="192" y="35" class="badge" fill="#64748b">--mode trusted</text>
+
+    <text x="18" y="66" class="cardTitle">Local Devnet &amp; Multi-Target SDK</text>
+    <text x="18" y="86" class="body">Anvil / Hardhat / Tevm Compatible</text>
+
+    <line x1="18" y1="100" x2="318" y2="100" stroke="#1e293b"/>
+
+    <text x="18" y="122" class="monoAmber">Dev &amp; Fork: --fork-url --fork-follow</text>
+    <text x="18" y="142" class="body">• 10 funded dev accounts · auto/interval</text>
+    <text x="18" y="160" class="body">• Snapshots, impersonation, time travel</text>
+    <text x="18" y="178" class="body">• Live upstream fork + rebase replay</text>
+
+    <text x="18" y="206" class="monoAmber">Embed Targets: 1 Native Codebase</text>
+    <text x="18" y="226" class="body">• @evmts/zevm (11-platform Node-API)</text>
+    <text x="18" y="244" class="body">• @evmts/zevm/browser (WASM reactor)</text>
+    <text x="18" y="262" class="body">• libzevm C ABI · Zig ExEx · ape-zevm</text>
+    <text x="18" y="280" class="body">• debug_trace* (struct/call/prestate)</text>
+
+    <rect x="18" y="294" width="300" height="24" rx="6" fill="#0b1526" stroke="#1e293b"/>
+    <text x="168" y="310" text-anchor="middle" class="monoAmber">2.45 ms CLI start · 1.87 MB idle RSS</text>
+  </g>
+
+  <!-- Vertical Connectors to Shared Core -->
+  <path d="M 204 424 L 204 466" stroke="#14b8a6" stroke-width="2.2" class="flow"/>
+  <polygon points="204,474 198,464 210,464" fill="#14b8a6"/>
+  <path d="M 560 424 L 560 466" stroke="#38bdf8" stroke-width="2.2" class="flow"/>
+  <polygon points="560,474 554,464 566,464" fill="#38bdf8"/>
+  <path d="M 916 424 L 916 466" stroke="#f59e0b" stroke-width="2.2" class="flow"/>
+  <polygon points="916,474 910,464 922,464" fill="#f59e0b"/>
+
+  <!-- SHARED CORE BAND -->
+  <g transform="translate(36, 476)">
+    <rect width="1048" height="134" rx="14" fill="url(#coreGrad)" stroke="#334155" stroke-width="1.5"/>
+    <text x="20" y="24" class="secLabel">SHARED PURE-ZIG EXECUTION, CRYPTO &amp; OBSERVABILITY CORE (OS-FREE SEAMS · 100% CANCUN + PRAGUE STATE TESTS)</text>
+
+    <!-- 4 inner boxes -->
+    <g transform="translate(18, 36)">
+      <rect width="242" height="82" rx="10" fill="#0b1220" stroke="#14b8a6" stroke-opacity="0.5"/>
+      <text x="14" y="24" class="cardTitle" style="font-size:14px">Guillotine EVM</text>
+      <text x="14" y="44" class="body" style="font-size:11.5px">Default 64-bit native engine</text>
+      <text x="14" y="62" class="mono" style="font-size:11px">guillotine-mini: WASM &amp; tracing</text>
+    </g>
+
+    <g transform="translate(274, 36)">
+      <rect width="242" height="82" rx="10" fill="#0b1220" stroke="#38bdf8" stroke-opacity="0.5"/>
+      <text x="14" y="24" class="cardTitle" style="font-size:14px">Voltaire Primitives</text>
+      <text x="14" y="44" class="body" style="font-size:11.5px">StateBackend · JournaledState</text>
+      <text x="14" y="62" class="monoCyan" style="font-size:11px">Keccak · secp256k1 · BLS · KZG</text>
+    </g>
+
+    <g transform="translate(530, 36)">
+      <rect width="242" height="82" rx="10" fill="#0b1220" stroke="#a78bfa" stroke-opacity="0.5"/>
+      <text x="14" y="24" class="cardTitle" style="font-size:14px">Observability &amp; Shadow</text>
+      <text x="14" y="44" class="body" style="font-size:11.5px">/metrics · /readyz · Perfetto · OTel</text>
+      <text x="14" y="62" class="badge" fill="#c4b5fd">Live Geth fail-fast · zevm mcp</text>
+    </g>
+
+    <g transform="translate(786, 36)">
+      <rect width="244" height="82" rx="10" fill="#0b1220" stroke="#34d399" stroke-opacity="0.5"/>
+      <text x="14" y="24" class="cardTitle" style="font-size:14px">4-Layer Verification</text>
+      <text x="14" y="44" class="body" style="font-size:11.5px">214 Lean 4 · 77 SMT · 28 LLVM IR</text>
+      <text x="14" y="62" class="badge" fill="#6ee7b7">116 native fuzz targets · 0 leaks</text>
+    </g>
+  </g>
+</svg>

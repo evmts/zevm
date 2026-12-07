@@ -515,12 +515,16 @@ function imageDigest(image) {
   }
 }
 
+const USE_HOST_NETWORK = process.platform === 'linux';
+
 // Runs one Docker/Podman client container and waits for its JSON-RPC port.
 async function runDockerClient({ label, name, image, runArgs, clientArgs, rpcPort, enginePort, readyMs, data }) {
+  const netArgs = USE_HOST_NETWORK
+    ? ['--network', 'host']
+    : ['-p', `127.0.0.1:${rpcPort}:8545`, '-p', `127.0.0.1:${enginePort}:8551`];
   const proc = containerSpawn([
     'run', '--rm', '--name', name,
-    '-p', `127.0.0.1:${rpcPort}:8545`,
-    '-p', `127.0.0.1:${enginePort}:8551`,
+    ...netArgs,
     ...runArgs,
     image,
     ...clientArgs,
@@ -543,6 +547,7 @@ async function runDockerClient({ label, name, image, runArgs, clientArgs, rpcPor
     rpcPort,
     enginePort,
     data,
+    networkMode: USE_HOST_NETWORK ? 'host-loopback' : 'published-port-proxy',
     // graceful: SIGTERM and wait (up to 60 s) so the client can flush; otherwise remove at once.
     stop: async ({ graceful = false } = {}) => {
       if (graceful) {
@@ -565,6 +570,9 @@ async function startGeth({ genesisPath, jwtPath, rpcPort, enginePort, data, fres
       '--datadir', '/data', '--state.scheme=path', 'init', '/genesis.json',
     ], { stdio: 'pipe' });
   }
+  const bindAddr = USE_HOST_NETWORK ? '127.0.0.1' : '0.0.0.0';
+  const httpPort = USE_HOST_NETWORK ? String(rpcPort) : '8545';
+  const authPort = USE_HOST_NETWORK ? String(enginePort) : '8551';
   return runDockerClient({
     label: 'geth (docker)',
     name,
@@ -576,8 +584,8 @@ async function startGeth({ genesisPath, jwtPath, rpcPort, enginePort, data, fres
       '--syncmode', 'full',
       '--networkid', String(CHAIN_ID),
       '--nodiscover', '--maxpeers', '0',
-      '--http', '--http.addr', '0.0.0.0', '--http.port', '8545', '--http.api', 'eth,net,web3,txpool,debug', '--http.vhosts', '*',
-      '--authrpc.addr', '0.0.0.0', '--authrpc.port', '8551', '--authrpc.jwtsecret', '/jwt.hex', '--authrpc.vhosts', '*',
+      '--http', '--http.addr', bindAddr, '--http.port', httpPort, '--http.api', 'eth,net,web3,txpool,debug', '--http.vhosts', '*',
+      '--authrpc.addr', bindAddr, '--authrpc.port', authPort, '--authrpc.jwtsecret', '/jwt.hex', '--authrpc.vhosts', '*',
       '--txpool.globalslots', '8192', '--txpool.accountslots', '2048', '--txpool.globalqueue', '8192', '--txpool.accountqueue', '2048',
       '--miner.gaslimit', String(GAS_LIMIT),
       '--verbosity', '2',
@@ -598,6 +606,9 @@ async function startGeth({ genesisPath, jwtPath, rpcPort, enginePort, data, fres
 // lets that pass reuse their results, so per-iteration input mutation does not defeat it. The serial
 // row shows how much of Reth's lead on a workload comes from those extra cores.
 async function startReth({ genesisPath, jwtPath, rpcPort, enginePort, data, durable = false, serial = false }) {
+  const bindAddr = USE_HOST_NETWORK ? '127.0.0.1' : '0.0.0.0';
+  const httpPort = USE_HOST_NETWORK ? String(rpcPort) : '8545';
+  const authPort = USE_HOST_NETWORK ? String(enginePort) : '8551';
   return runDockerClient({
     label: durable ? 'reth-durable (docker)' : serial ? 'reth-serial (docker)' : 'reth (docker)',
     name: `bench-reth-${process.pid}-${rpcPort}`,
@@ -608,8 +619,8 @@ async function startReth({ genesisPath, jwtPath, rpcPort, enginePort, data, dura
       '--chain', '/genesis.json',
       '--datadir', '/data',
       '--disable-discovery', '--no-persist-peers',
-      '--http', '--http.addr', '0.0.0.0', '--http.port', '8545', '--http.api', 'eth,net,web3,txpool,debug',
-      '--authrpc.addr', '0.0.0.0', '--authrpc.port', '8551', '--authrpc.jwtsecret', '/jwt.hex',
+      '--http', '--http.addr', bindAddr, '--http.port', httpPort, '--http.api', 'eth,net,web3,txpool,debug',
+      '--authrpc.addr', bindAddr, '--authrpc.port', authPort, '--authrpc.jwtsecret', '/jwt.hex',
       ...(durable ? ['--engine.persistence-threshold', '0', '--engine.memory-block-buffer-target', '0'] : []),
       ...(serial ? ['--engine.disable-prewarming', '--engine.disable-precompile-cache'] : []),
       '-q',
@@ -630,6 +641,9 @@ async function startNethermind({ genesisPath, jwtPath, rpcPort, enginePort, data
     prefixedAlloc[k.startsWith('0x') ? k : '0x' + k] = v;
   }
   fs.writeFileSync(nmGenesisPath, JSON.stringify({ ...rawGen, alloc: prefixedAlloc }, null, 2));
+  const bindAddr = USE_HOST_NETWORK ? '127.0.0.1' : '0.0.0.0';
+  const httpPort = USE_HOST_NETWORK ? String(rpcPort) : '8545';
+  const authPort = USE_HOST_NETWORK ? String(enginePort) : '8551';
   try {
     const client = await runDockerClient({
       label: 'nethermind (docker)',
@@ -644,10 +658,10 @@ async function startNethermind({ genesisPath, jwtPath, rpcPort, enginePort, data
         '--Init.PeerManagerEnabled', 'false',
         '--Network.MaxActivePeers', '0',
         '--JsonRpc.Enabled', 'true',
-        '--JsonRpc.Host', '0.0.0.0',
-        '--JsonRpc.Port', '8545',
-        '--JsonRpc.EngineHost', '0.0.0.0',
-        '--JsonRpc.EnginePort', '8551',
+        '--JsonRpc.Host', bindAddr,
+        '--JsonRpc.Port', httpPort,
+        '--JsonRpc.EngineHost', bindAddr,
+        '--JsonRpc.EnginePort', authPort,
         '--JsonRpc.JwtSecretFile', '/jwt.hex',
         '--JsonRpc.EnabledModules', '[Eth,Net,Web3,TxPool,Debug]',
         '--Merge.Enabled', 'true',

@@ -8,7 +8,7 @@
 ;; This file asserts ONLY the hypotheses. Expected `sat`: the hypotheses
 ;; are consistent, so the companion `unsat` proof is not vacuous.
 ;; Modeled Zig source:
-;; --- src/chain_import.zig:619 (sizedSpan)
+;; --- src/chain_import.zig:620 (sizedSpan)
 ;;   | fn sizedSpan(
 ;;   |     bytes: []const u8,
 ;;   |     start: usize,

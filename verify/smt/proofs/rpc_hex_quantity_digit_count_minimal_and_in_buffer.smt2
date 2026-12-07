@@ -8,7 +8,7 @@
 ;; Method  : assert hypotheses and NOT(claim). Expected `unsat`: no
 ;;           counterexample exists over the full bit-precise input space.
 ;; Modeled Zig source:
-;; --- src/rpc/dispatch_wiring.zig:4747 (hexQuantity)
+;; --- src/rpc/dispatch_wiring.zig:4749 (hexQuantity)
 ;;   | fn hexQuantity(allocator: std.mem.Allocator, n: u64) !std.json.Value {
 ;;   |     var buf: [18]u8 = undefined;
 ;;   |     buf[0] = '0';

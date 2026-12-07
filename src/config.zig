@@ -1,10 +1,14 @@
 const std = @import("std");
+const zevm_build_options = @import("zevm_build_options");
 const cli = @import("cli.zig");
 const consensus_sync = @import("consensus_sync.zig");
 const hardfork_schedule = @import("hardfork_schedule.zig");
 const mining = @import("mining.zig");
 const network_presets = @import("network_presets.zig");
 const node_runtime = @import("node/runtime.zig");
+const chains = if (zevm_build_options.light_only_wasm) struct {
+    pub const ChainId = enum { ethereum };
+} else @import("chains.zig");
 
 pub const Mode = cli.Mode;
 pub const Network = cli.Network;
@@ -138,6 +142,8 @@ pub const TrustedConfig = struct {
     /// `--network` preset (mainnet, sepolia, hoodi). Startup materializes its
     /// genesis file and passes the path as `NodeConfig.genesis_alloc_path`.
     network: ?Network = null,
+    /// `--chain` preset from Guillotine's 20-chain / 35-network registry.
+    chain: ?chains.ChainId = null,
     /// The preset's well-known genesis hash, checked by runtime init.
     expected_genesis_hash: ?[32]u8 = null,
 
@@ -290,6 +296,7 @@ const FileFork = struct {
 };
 
 const FileTrusted = struct {
+    chain: ?[]const u8 = null,
     chain_id: ?u64 = null,
     coinbase_index: ?u8 = null,
     initial_balance: ?u256 = null,
@@ -610,12 +617,36 @@ fn resolveTrusted(
     const p2p = try resolveP2p(allocator, options, file_value, preset);
     errdefer freeP2p(allocator, p2p);
 
+    const selected_chain: ?chains.ChainId = if (comptime zevm_build_options.light_only_wasm)
+        null
+    else blk: {
+        const raw_chain = options.chain orelse file_value.chain orelse break :blk null;
+        const parsed_chain = chains.fromString(raw_chain) orelse return error.InvalidConfig;
+        if (preset != null and parsed_chain != .ethereum) return error.InvalidConfig;
+        break :blk parsed_chain;
+    };
+    const chain_meta: ?(if (zevm_build_options.light_only_wasm) void else chains.ChainMetadata) = if (comptime zevm_build_options.light_only_wasm)
+        null
+    else if (selected_chain) |cid|
+        chains.metadata(cid)
+    else
+        null;
+
     // Zero values are syntactically valid but semantically broken: chain id 0
     // disables EIP-155 replay protection and a zero gas limit mines nothing.
-    const default_chain_id = if (preset) |value| value.chain_id else node_runtime.DEFAULT_CHAIN_ID;
+    const default_chain_id = if (preset) |value|
+        value.chain_id
+    else if (comptime !zevm_build_options.light_only_wasm)
+        (if (chain_meta) |m| m.chain_id else node_runtime.DEFAULT_CHAIN_ID)
+    else
+        node_runtime.DEFAULT_CHAIN_ID;
     const chain_id = options.chain_id orelse file_value.chain_id orelse default_chain_id;
     if (chain_id == 0) return error.InvalidConfig;
-    const block_gas_limit = options.block_gas_limit orelse file_value.block_gas_limit orelse DEFAULT_BLOCK_GAS_LIMIT;
+    const default_block_gas_limit = if (comptime !zevm_build_options.light_only_wasm)
+        (if (chain_meta) |m| m.block_gas_limit else DEFAULT_BLOCK_GAS_LIMIT)
+    else
+        DEFAULT_BLOCK_GAS_LIMIT;
+    const block_gas_limit = options.block_gas_limit orelse file_value.block_gas_limit orelse default_block_gas_limit;
     if (block_gas_limit == 0) return error.InvalidConfig;
     if (preset) |value| std.debug.assert(chain_id == value.chain_id and genesis_alloc_path == null and fork == null);
 
@@ -631,6 +662,8 @@ fn resolveTrusted(
         .mining_config = try resolveMining(options, file_value.mining_config, preset != null),
         .hardfork_config = if (preset) |value|
             value.chain_config
+        else if (file_value.hardfork_config == null and !zevm_build_options.light_only_wasm and chain_meta != null and selected_chain.? != .ethereum)
+            hardfork_schedule.chainConfigForHardfork(chain_meta.?.hardfork)
         else
             try resolveHardforkConfig(chain_id, file_value.hardfork_config),
         .fork = fork,
@@ -647,6 +680,7 @@ fn resolveTrusted(
         .history_retention = resolveHistoryRetention(options),
         .p2p = p2p,
         .network = if (preset) |value| value.network else null,
+        .chain = selected_chain,
         .expected_genesis_hash = if (preset) |value| value.genesis_hash else null,
     };
 }
@@ -1071,7 +1105,9 @@ fn parseTrusted(value: std.json.Value) LoadError!FileTrusted {
     var iterator = object.iterator();
     while (iterator.next()) |entry| {
         const key = entry.key_ptr.*;
-        if (std.mem.eql(u8, key, "chainId")) {
+        if (std.mem.eql(u8, key, "chain")) {
+            trusted.chain = try parseOptionalString(entry.value_ptr.*);
+        } else if (std.mem.eql(u8, key, "chainId")) {
             trusted.chain_id = try parseU64(entry.value_ptr.*);
         } else if (std.mem.eql(u8, key, "coinbaseIndex")) {
             trusted.coinbase_index = try parseU8(entry.value_ptr.*);

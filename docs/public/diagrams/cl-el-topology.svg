@@ -1,0 +1,134 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 520" width="1120" height="520" role="img" aria-labelledby="t3 d3">
+  <title id="t3">ZEVM Full-Node Production Deployment Topology</title>
+  <desc id="d3">Consensus Layer client paired with ZEVM Execution Client via Engine API v4 and JWT, devp2p eth/69+snap/1, NVMe flat_lsm datadir, Reverse Proxy JSON-RPC, Prometheus/OTel observability, and zevm mcp.</desc>
+  <defs>
+    <linearGradient id="bg3" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#070d19"/>
+      <stop offset="100%" stop-color="#0f172a"/>
+    </linearGradient>
+    <style>
+      .title { font: 700 22px -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, sans-serif; fill: #f8fafc; }
+      .sub { font: 400 13px -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, sans-serif; fill: #94a3b8; }
+      .h2 { font: 700 15px -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, sans-serif; fill: #f8fafc; }
+      .h3 { font: 700 13px -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, sans-serif; fill: #e2e8f0; }
+      .body { font: 400 12px -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, sans-serif; fill: #cbd5e1; }
+      .mono { font: 500 11px ui-monospace, SFMono-Regular, Menlo, monospace; fill: #99f6e4; }
+      .monoC { font: 500 11px ui-monospace, SFMono-Regular, Menlo, monospace; fill: #7dd3fc; }
+      .monoA { font: 500 11px ui-monospace, SFMono-Regular, Menlo, monospace; fill: #fcd34d; }
+      .monoV { font: 500 11px ui-monospace, SFMono-Regular, Menlo, monospace; fill: #c4b5fd; }
+      .sec { font: 700 10.5px ui-monospace, SFMono-Regular, Menlo, monospace; fill: #94a3b8; letter-spacing: 0.08em; }
+      @keyframes flow3 { to { stroke-dashoffset: -20; } }
+      .anim { stroke-dasharray: 5 5; animation: flow3 1.7s linear infinite; }
+    </style>
+  </defs>
+
+  <rect x="2" y="2" width="1116" height="516" rx="18" fill="url(#bg3)" stroke="#1e293b" stroke-width="2"/>
+
+  <text x="36" y="44" class="title">Full-Node Operator Topology (Consensus + ZEVM Execution)</text>
+  <text x="36" y="66" class="sub">Recommended loopback isolation for Engine API, Observability, and JSON-RPC behind TLS reverse proxy</text>
+
+  <!-- LEFT: Consensus Client -->
+  <g transform="translate(36, 102)">
+    <rect width="264" height="178" rx="12" fill="#0f1b2d" stroke="#38bdf8" stroke-width="1.6"/>
+    <text x="16" y="24" class="sec">CONSENSUS LAYER (CL)</text>
+    <text x="16" y="46" class="h2">Lighthouse / Prysm / Lodestar</text>
+    <text x="16" y="68" class="body">• Beacon chain P2P (:9000)</text>
+    <text x="16" y="88" class="body">• Checkpoint sync bootstrap</text>
+    <text x="16" y="108" class="body">• Drives head via Engine API v4</text>
+    <rect x="16" y="124" width="232" height="40" rx="8" fill="#0b1526" stroke="#f59e0b" stroke-opacity="0.6"/>
+    <text x="132" y="141" text-anchor="middle" class="monoA">Shared 32-byte jwt.hex</text>
+    <text x="132" y="157" text-anchor="middle" class="body" style="font-size:10.5px">HS256 Bearer · ±60s iat drift · 0600</text>
+  </g>
+
+  <!-- LEFT BOTTOM: Ethereum P2P Network -->
+  <g transform="translate(36, 306)">
+    <rect width="264" height="174" rx="12" fill="#0f1b2d" stroke="#a78bfa" stroke-width="1.6"/>
+    <text x="16" y="24" class="sec">PUBLIC / PRIVATE DEVP2P</text>
+    <text x="16" y="46" class="h2">Ethereum Execution Peers</text>
+    <text x="16" y="70" class="body">• UDP :30303 — discv4 discovery</text>
+    <text x="16" y="90" class="body">• TCP :30303 — RLPx v4 (Snappy)</text>
+    <text x="16" y="110" class="monoV">• eth/69 (EIP-7642) + eth/68</text>
+    <text x="16" y="130" class="monoV">• snap/1 state sync + serving</text>
+    <text x="16" y="154" class="body" style="fill:#94a3b8">Recommended: --max-peers 80</text>
+  </g>
+
+  <!-- Arrows from CL and P2P into ZEVM -->
+  <path d="M 302 188 L 368 188" stroke="#38bdf8" stroke-width="2.2" class="anim"/>
+  <polygon points="374,188 365,182 365,194" fill="#38bdf8"/>
+  <text x="338" y="176" text-anchor="middle" class="monoC">:8551</text>
+  <text x="338" y="206" text-anchor="middle" class="body" style="font-size:10px">JWT</text>
+
+  <path d="M 302 388 L 368 388" stroke="#a78bfa" stroke-width="2.2" class="anim"/>
+  <polygon points="374,388 365,382 365,394" fill="#a78bfa"/>
+  <text x="338" y="376" text-anchor="middle" class="monoV">:30303</text>
+  <text x="338" y="406" text-anchor="middle" class="body" style="font-size:10px">TCP+UDP</text>
+
+  <!-- CENTER: ZEVM FULL NODE -->
+  <g transform="translate(376, 102)">
+    <rect width="366" height="378" rx="14" fill="#0d1b2a" stroke="#14b8a6" stroke-width="2.2"/>
+    <rect width="366" height="6" rx="3" fill="#14b8a6"/>
+    <text x="18" y="28" class="sec">EXECUTION LAYER (EL) — LOOPBACK HARDENED</text>
+    <text x="18" y="52" class="h2" style="font-size:17px">ZEVM Full Node (flat_lsm)</text>
+
+    <!-- Port boxes inside ZEVM -->
+    <rect x="18" y="68" width="330" height="50" rx="8" fill="#091524" stroke="#38bdf8" stroke-opacity="0.5"/>
+    <text x="30" y="88" class="monoC">Engine API  127.0.0.1:8551</text>
+    <text x="30" y="106" class="body">newPayloadV1–V5 · FCU V1–V4 · getPayloadV1–V6</text>
+
+    <rect x="18" y="128" width="330" height="50" rx="8" fill="#091524" stroke="#14b8a6" stroke-opacity="0.5"/>
+    <text x="30" y="148" class="mono">JSON-RPC + WS  127.0.0.1:8545</text>
+    <text x="30" y="166" class="body">eth_* · debug_trace* · txpool_* (dev mutators OFF)</text>
+
+    <rect x="18" y="188" width="330" height="50" rx="8" fill="#091524" stroke="#34d399" stroke-opacity="0.5"/>
+    <text x="30" y="208" class="mono" style="fill:#6ee7b7">Observability  127.0.0.1:6060</text>
+    <text x="30" y="226" class="body">/metrics · /healthz · /readyz · /debug/*</text>
+
+    <rect x="18" y="248" width="330" height="50" rx="8" fill="#091524" stroke="#a78bfa" stroke-opacity="0.5"/>
+    <text x="30" y="268" class="monoV">devp2p  0.0.0.0:30303 (--snap)</text>
+    <text x="30" y="286" class="body">16-shard snap sync · 32w DiskHealer · ancestor backfill</text>
+
+    <!-- NVMe disk box -->
+    <rect x="18" y="308" width="330" height="54" rx="8" fill="#134e4a" fill-opacity="0.45" stroke="#2dd4bf"/>
+    <text x="30" y="328" class="mono">NVMe Datadir  ~/.zevm/mainnet/kv/</text>
+    <text x="30" y="348" class="body">wal.log · MANIFEST · 12 columns · nodekey</text>
+  </g>
+
+  <!-- Arrows out to right consumers -->
+  <path d="M 744 256 L 810 170" stroke="#14b8a6" stroke-width="2" class="anim"/>
+  <polygon points="815,164 805,168 813,175" fill="#14b8a6"/>
+
+  <path d="M 744 316 L 810 316" stroke="#34d399" stroke-width="2" class="anim"/>
+  <polygon points="816,316 807,310 807,322" fill="#34d399"/>
+
+  <path d="M 744 352 L 810 426" stroke="#f59e0b" stroke-width="2" class="anim"/>
+  <polygon points="815,432 813,421 805,428" fill="#f59e0b"/>
+
+  <!-- RIGHT TOP: Reverse Proxy / Apps -->
+  <g transform="translate(818, 102)">
+    <rect width="266" height="122" rx="12" fill="#0f1b2d" stroke="#14b8a6" stroke-width="1.5"/>
+    <text x="16" y="24" class="sec">EXTERNAL RPC INGRESS</text>
+    <text x="16" y="46" class="h2">TLS Reverse Proxy / Apps</text>
+    <text x="16" y="68" class="body">• NGINX / Caddy TLS + Auth + Allowlist</text>
+    <text x="16" y="88" class="body">• HTTP POST / + WebSocket upgrade</text>
+    <text x="16" y="108" class="mono">• 8 MiB max body · 64 conns</text>
+  </g>
+
+  <!-- RIGHT MIDDLE: Monitoring & Tracing -->
+  <g transform="translate(818, 240)">
+    <rect width="266" height="122" rx="12" fill="#0f1b2d" stroke="#34d399" stroke-width="1.5"/>
+    <text x="16" y="24" class="sec">METRICS, TRACING &amp; PROBES</text>
+    <text x="16" y="46" class="h2">Prometheus · Grafana · OTel</text>
+    <text x="16" y="68" class="body">• K8s /healthz &amp; /readyz (503 → 200)</text>
+    <text x="16" y="88" class="body">• Perfetto /debug/trace + OTLP push</text>
+    <text x="16" y="108" class="mono" style="fill:#6ee7b7">• Host header RFC 9110 validated</text>
+  </g>
+
+  <!-- RIGHT BOTTOM: AI Agents / Shadow Geth -->
+  <g transform="translate(818, 378)">
+    <rect width="266" height="102" rx="12" fill="#0f1b2d" stroke="#f59e0b" stroke-width="1.5"/>
+    <text x="16" y="24" class="sec">AI AGENTS &amp; DIFFERENTIAL QA</text>
+    <text x="16" y="46" class="h2">zevm mcp · Shadow Geth</text>
+    <text x="16" y="68" class="body">• zevm mcp stdio (10 tools / 6 res)</text>
+    <text x="16" y="88" class="monoA">• --debug-shadow-rpc / -engine</text>
+  </g>
+</svg>

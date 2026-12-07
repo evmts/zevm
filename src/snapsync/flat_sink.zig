@@ -287,8 +287,11 @@ pub const FlatSnapSink = struct {
             .hash = pivot_hash,
             .state_root = expected_state_root,
         });
+        var floor_buf: [8]u8 = undefined;
+        std.mem.writeInt(u64, &floor_buf, pivot_number, .big);
         try self.kv.write(&.{
             .{ .column = .meta, .key = flat_keys.meta_persisted, .value = &marker },
+            .{ .column = .meta, .key = flat_keys.meta_history_floor, .value = &floor_buf },
             .{ .column = .meta, .key = flat_keys.meta_snap_cursor, .value = null },
             .{ .column = .meta, .key = meta_snap_storage_done, .value = null },
         }, durable);
@@ -326,7 +329,8 @@ pub const FlatSnapSink = struct {
     }
 
     /// Commits `meta.persisted` and clears `meta.snap_cursor` once the caller
-    /// has cryptographically verified `trie_accounts[""]` matches `expected_state_root`.
+    /// has cryptographically verified `trie_accounts[""]` matches `expected_state_root`
+    /// with zero pending heal work and intact root-child references.
     pub fn commitAdoptedPivot(
         self: *FlatSnapSink,
         pivot_number: u64,
@@ -334,6 +338,10 @@ pub const FlatSnapSink = struct {
         expected_state_root: [32]u8,
         durable: bool,
     ) !void {
+        // Refuse to adopt if DiskHealer still has persisted pending storage or code jobs.
+        if (try self.hasMetaPrefix("snap:hst:") or try self.hasMetaPrefix("snap:hcd:")) {
+            return error.UnhealedState;
+        }
         var root_rlp = std.ArrayList(u8){};
         defer root_rlp.deinit(self.allocator);
         const root_key = path_key.encodePath(&.{});
@@ -347,18 +355,65 @@ pub const FlatSnapSink = struct {
             if (!std.mem.eql(u8, &actual_root, &expected_state_root)) {
                 return error.StateRootMismatch;
             }
+            // Verify root node structure and that every direct hash-referenced child
+            // exists in `.trie_accounts` with matching keccak256 digest.
+            var root_node = try node_codec.decodeNode(self.allocator, root_rlp.items);
+            defer root_node.deinit(self.allocator);
+            var child_rlp = std.ArrayList(u8){};
+            defer child_rlp.deinit(self.allocator);
+            switch (root_node) {
+                .leaf => {},
+                .extension => |ext| switch (ext.child) {
+                    .hash => |want_hash| {
+                        const pk = path_key.encodePath(ext.prefix.slice());
+                        if (!try self.kv.get(.trie_accounts, pk.slice(), &child_rlp, self.allocator)) {
+                            return error.UnhealedState;
+                        }
+                        const got_hash = flat_keys.keccak256(child_rlp.items);
+                        if (!std.mem.eql(u8, &got_hash, &want_hash)) return error.StateRootMismatch;
+                    },
+                    .empty, .inline_rlp => {},
+                },
+                .branch => |b| {
+                    for (b.children, 0..) |child, idx| switch (child) {
+                        .hash => |want_hash| {
+                            const nib = [_]u8{@intCast(idx)};
+                            const pk = path_key.encodePath(&nib);
+                            child_rlp.clearRetainingCapacity();
+                            if (!try self.kv.get(.trie_accounts, pk.slice(), &child_rlp, self.allocator)) {
+                                return error.UnhealedState;
+                            }
+                            const got_hash = flat_keys.keccak256(child_rlp.items);
+                            if (!std.mem.eql(u8, &got_hash, &want_hash)) return error.StateRootMismatch;
+                        },
+                        .empty, .inline_rlp => {},
+                    };
+                },
+            }
         }
         const marker = flat_codec.encodePersistedMarker(.{
             .number = pivot_number,
             .hash = pivot_hash,
             .state_root = expected_state_root,
         });
+        var floor_buf: [8]u8 = undefined;
+        std.mem.writeInt(u64, &floor_buf, pivot_number, .big);
         try self.kv.write(&.{
             .{ .column = .meta, .key = flat_keys.meta_persisted, .value = &marker },
+            .{ .column = .meta, .key = flat_keys.meta_history_floor, .value = &floor_buf },
             .{ .column = .meta, .key = flat_keys.meta_snap_cursor, .value = null },
             .{ .column = .meta, .key = meta_snap_storage_done, .value = null },
         }, durable);
         try self.clearStorageShardCursors();
+    }
+
+    fn hasMetaPrefix(self: *FlatSnapSink, prefix: []const u8) !bool {
+        const it = try self.kv.iterate(self.allocator, .meta, prefix);
+        defer it.deinit();
+        if (try it.next()) |entry| {
+            return std.mem.startsWith(u8, entry.key, prefix);
+        }
+        return false;
     }
 
     fn buildContractStorageTrie(self: *FlatSnapSink, account_hash: [32]u8) ![32]u8 {

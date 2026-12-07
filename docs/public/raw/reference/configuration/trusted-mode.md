@@ -1,8 +1,8 @@
-Trusted mode is the default runtime. It provides local execution and local mutation with optional fork backing.
+Trusted mode (`--mode trusted`, the default) powers both **Ethereum Full Nodes** (`--network`, `--storage-engine flat_lsm`, Engine API, devp2p `snap/1`) and **Local Dev / Fork Nodes**. For a focused full-node production flag guide, see [Full-Node Configuration](./full-node).
 
 > Normative sources: [`docs/specs/prd.md`](https://github.com/evmts/zevm/blob/main/docs/specs/prd.md) and [`docs/specs/json-rpc-contract.md`](https://github.com/evmts/zevm/blob/main/docs/specs/json-rpc-contract.md).
 >
-> This page is an operational summary. For product-contract disputes, follow those normative sources.
+> This page covers all `mode.trusted` fields across both local dev/fork and full-node setups.
 
 ## Runtime Defaults
 
@@ -128,7 +128,7 @@ ZEVM reads the file at startup and imports the top-level `alloc` object. Account
 
 A restart with the same `--datadir` and another network fails the genesis check.
 
-Tests assert each genesis hash, every go-ethereum fork ID vector the schedule can express, the blob schedules, and that the bootnodes parse. Syncing a public network end to end is not validated.
+Tests assert each genesis hash, every go-ethereum fork ID vector the schedule can express, the EIP-7892 BPO blob schedules, and bootnode parsing. See [Run A Full Node](../../quickstart/run-full-node) and [Full-Node Configuration](./full-node) for full-node sync, Consensus Layer pairing, and observability.
 
 ## Persistence
 
@@ -136,32 +136,31 @@ Tests assert each genesis hash, every go-ethereum fork ID vector the schedule ca
 
 | Item | Behavior |
 | --- | --- |
-| Files | `<datadir>/kv/` (`kv.wal`, `MANIFEST`, `NNNNNNNNNNNN.sst` immutable sorted tables), `meta.json` (version 2 marker), plus `nodekey` when P2P is enabled |
-| Persisted | accounts, storage, contract code, canonical blocks with receipts and logs, per-block reverse changesets + history index, and head metadata |
+| Files (`flat_lsm`) | `<datadir>/kv/wal.log` (shared atomic cross-column WAL), `<datadir>/kv/MANIFEST`, `<datadir>/kv/<column>/NNNNNNNNNNNN.sst` (12 isolated columns), plus `nodekey` when P2P is enabled and `genesis-<network>.json` with `--network` |
+| Files (`legacy_disk`) | `<datadir>/kv/` (`kv.wal`, `MANIFEST`, `NNNNNNNNNNNN.sst`), `meta.json` (version 2 marker), plus `nodekey` when P2P is enabled |
+| Persisted | accounts, storage, contract code, HalfPath `PathTrie` nodes (`flat_lsm`), canonical blocks with receipts and logs, per-block reverse changesets + history index, snap/heal checkpoints, and head metadata |
 | Not persisted | the transaction pool, snapshots (`evm_snapshot`), filters, and impersonation |
-| Commit | after each canonical-state-changing RPC, interval-mined block, Engine forkchoice advance, and P2P import: stage diffs (`O(diff)` on the Engine FCU fast path), append one atomic batch to `kv.wal`, `fsync` (`F_FULLFSYNC` on macOS), and flush/compact SSTables when the memtable threshold is reached. Read-only RPCs, `engine_newPayload*`, and `engine_getPayload*` never scan or write disk |
-| History & past-block reads | `--history-retention <blocks>` (default `10064`; `0` disables) retains reverse changesets so historical state reads, `eth_call`, `eth_estimateGas`, and `eth_createAccessList` at past blocks reconstruct pre-images directly from disk without replaying from genesis |
+| Commit & compaction | after each canonical-state-changing RPC, interval-mined block, Engine forkchoice advance, and P2P import: stage diffs (`O(diff)` on the Engine FCU fast path), append one atomic batch to the WAL, `fsync` (`F_FULLFSYNC` on macOS), and flush/compact SSTables via lock-free background compaction (`flat_lsm`). Read-only RPCs, `engine_newPayload*`, and `engine_getPayload*` never scan or write disk |
+| History & past-block reads | `--history-retention <blocks\|all>` (default `10064`; `0` disables; `all` archives) retains reverse changesets so historical state reads, `eth_call`, `eth_estimateGas`, and `eth_createAccessList` at past blocks reconstruct pre-images directly from disk in `O(log N)` without replaying from genesis |
 | Recovery & migration | a torn WAL tail is truncated cleanly; a damaged batch before a later commit is refused (`CorruptKvWal`); version-1 datadirs (`state.wal`, `chain.wal`, `snapshot.bin`) are automatically imported, verified, and archived to `<datadir>/legacy-v1/` without deleting user data |
 | Restart checks | startup fails when the directory holds another chain id or genesis, or is corrupt |
-| Memory | `flat_lsm` reads flat accounts/storage and HalfPath `PathTrie` nodes directly from disk with **zero startup RAM world-state hydration**, bounding memory to `--cache-mb` plus unfinalized `LayerTree` diffs; `legacy_disk` hydrates live world state into Voltaire's in-memory `StateManager` |
+| Memory & OS limits | `flat_lsm` reads flat accounts/storage and HalfPath `PathTrie` nodes directly from disk with **zero startup RAM world-state hydration**, bounding memory to `--cache-mb` plus unfinalized `LayerTree` diffs, and auto-raises POSIX soft `RLIMIT_NOFILE` up to `262,144`; `legacy_disk` hydrates live world state into Voltaire's in-memory `StateManager` |
 
-`--datadir` cannot be combined with forking, and light mode rejects it. On the 20,000-account / 20,000-ERC-20-holder cross-client cold-restart suite (`bench/cross-client/results/2026-12-06-fullnode/report.md`), `--storage-engine flat_lsm` stops gracefully in **57.8 ms**, reopens to RPC readiness in **163 ms** with **0 blocks lost**, and occupies **14.1 MiB** on disk (while `legacy_disk` stops in 88.7 ms, reopens in 437 ms, and occupies 8.4 MiB).
+`--datadir` cannot be combined with forking or `--in-memory`, and light mode rejects it. On the 20,000-account / 20,000-ERC-20-holder cross-client Warm-OS Restart suite (`bench/cross-client/results/2026-12-07-v0.2.0/report.md`, `pageCacheDropped: false`), `--storage-engine flat_lsm` stops gracefully in **103.9 ms**, reopens to RPC readiness in **212.2 ms** with **0 blocks lost**, and occupies **14.1 MiB** on disk (while `legacy_disk` stops in 30.8 ms, reopens in 233.9 ms, and occupies 8.4 MiB).
 
 ## P2P Networking
 
-P2P is off by default. Setting any of `--p2p-port`, `--bootnodes`, or `--max-peers` (or the config keys) turns it on; TCP and UDP share the port.
+P2P is off by default. Setting any of `--p2p-port`, `--bootnodes`, `--max-peers`, `--snap`, or `--fork-policy` (or the config keys) turns it on; TCP and UDP share the port.
 
 | Layer | Implemented |
 | --- | --- |
 | Discovery | `discv4` over UDP |
 | Transport | RLPx v4 with EIP-8, Snappy |
-| Capabilities | `eth/69` (EIP-7642 `Status69`, `BlockRangeUpdate`, bloom-less receipts) with `eth/68` fallback, and `snap/1` (account/storage range serving, bytecodes, trie nodes, client fetcher, trie healing, and zero-preimage-gap `FlatSnapSink` adoption into `FlatDB`) |
+| Capabilities | `eth/69` (EIP-7642 `Status69`, `BlockRangeUpdate`, bloom-less receipts) with `eth/68` fallback, and `snap/1` (account/storage range serving, 16-shard disk-streaming sync, 16-way L4 `BulkShardWriter` `StackTrie`, barrier-free 32-worker strict bottom-up `DiskHealer`, 16-way parallel missing-bytecode healing, and zero-preimage-gap `adoptSnapPivot`) |
 | Sync & backfill | multi-peer coordinated header/body/receipt downloader, Engine API ancestor backfill on unknown parents, `--snap`, `--sync-mode`, `--era1-dir`, and `--fork-policy` |
-| Not implemented | `discv5`, public-network mainnet soak validation |
+| Not implemented | `discv5` |
 
-The node key is stored at `<datadir>/nodekey` when `--datadir` is set. `net_peerCount`, `eth_syncing`, and `admin_nodeInfo` report P2P state.
-
-P2P is validated by protocol test vectors, multi-peer loopback sync + transaction-gossip tests, `snap/1` loopback serving/healing tests, and Engine ancestor backfill tests. It is not yet validated against public-network peers.
+The node key is stored at `<datadir>/nodekey` when `--datadir` is set. `net_peerCount`, `eth_syncing`, `admin_nodeInfo`, `/healthz`, `/readyz`, and `/metrics` report live P2P and snap-sync state. See [P2P Sync](../../concepts/p2p-sync) for the full sync phase lifecycle.
 
 ## Chain RLP Import
 
@@ -260,5 +259,8 @@ zevm \
 
 ## Related Pages
 
+- [Full-Node Configuration](./full-node)
 - [Configuration Overview](./overview)
 - [Light-Mode Configuration](./light-mode)
+- [Run A Full Node](../../quickstart/run-full-node)
+- [Observability, Tracing & Shadow Diff](../../quickstart/observability-and-shadow-diff)

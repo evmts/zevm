@@ -7,7 +7,7 @@
 ;; This file asserts ONLY the hypotheses. Expected `sat`: the hypotheses
 ;; are consistent, so the companion `unsat` proof is not vacuous.
 ;; Modeled Zig source:
-;; --- src/tx_processor.zig:272 (effectiveGasUsed)
+;; --- src/tx_processor.zig:273 (effectiveGasUsed)
 ;;   | pub fn effectiveGasUsed(
 ;;   |     gas_used_without_floor: u64,
 ;;   |     gas_floor: u64,

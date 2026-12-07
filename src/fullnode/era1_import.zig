@@ -178,15 +178,30 @@ fn validateEra1Ommers(
 
     var ancestor_hashes: [6][32]u8 = undefined;
     var anc_count: usize = 0;
+    var included_ommers = std.ArrayListUnmanaged([32]u8).empty;
+    defer included_ommers.deinit(allocator);
+    var body_buf = std.ArrayList(u8){};
+    defer body_buf.deinit(allocator);
     var depth: u64 = 1;
     while (depth <= 6 and header.number >= depth) : (depth += 1) {
-        if (try node.chain.getCanonicalHash(header.number - depth)) |ah| {
+        const anc_num = header.number - depth;
+        if (try node.chain.getCanonicalHash(anc_num)) |ah| {
             ancestor_hashes[anc_count] = ah;
             anc_count += 1;
+            body_buf.clearRetainingCapacity();
+            if (try node.chain.getBody(anc_num, ah, &body_buf, allocator)) {
+                var body_it = eth68_rlp.openMessage(body_buf.items) catch continue;
+                _ = body_it.need() catch continue;
+                const ommer_list_item = body_it.need() catch continue;
+                if (!ommer_list_item.is_list) continue;
+                var ommer_it = eth68_rlp.ListIter.init(body_buf.items, ommer_list_item) catch continue;
+                while (ommer_it.next() catch null) |ommer_item| {
+                    try included_ommers.append(allocator, computeKeccak(ommer_item.raw(body_buf.items)));
+                }
+            }
         }
     }
-    _ = allocator;
-    try premerge.validateOmmers(header.number, ommers, ommer_hashes, ancestor_hashes[0..anc_count], &.{});
+    try premerge.validateOmmers(header.number, ommers, ommer_hashes, ancestor_hashes[0..anc_count], included_ommers.items);
 }
 
 fn storeGenesisBlock(

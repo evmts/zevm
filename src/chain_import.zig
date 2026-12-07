@@ -328,6 +328,7 @@ fn decodeHeaderForImport(header_bytes: []const u8) !DecodedHeaderParts {
     if (fields.len > 18) header.excess_blob_gas = try parseRlpU64Field(header_bytes, fields[18]);
     if (fields.len > 19) header.parent_beacon_block_root = try parseRlpHash(header_bytes, fields[19]);
     const requests_hash: ?[32]u8 = if (fields.len > 20) try parseRlpHash(header_bytes, fields[20]) else null;
+    header.requests_hash = requests_hash;
 
     return .{
         .header = header,

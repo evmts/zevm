@@ -55,6 +55,7 @@ pub const usage =
     \\  --port <u16>                       JSON-RPC port (default: 8545)
     \\  -h, --help                         Print this help and exit
     \\  -V, --version                      Print the version and exit
+    \\  --list-chains                      List all 35 supported EVM chain/network presets and exit
     \\
     \\Engine API (trusted mode):
     \\  --engine-host <ip|localhost>       Engine API bind host
@@ -62,6 +63,10 @@ pub const usage =
     \\  --authrpc.jwtsecret <path>         Hex-encoded 32-byte JWT secret file; generated when omitted
     \\
     \\Trusted mode:
+    \\  --chain <name>                     EVM chain preset (20 chains / 35 networks: ethereum, base,
+    \\                                     op-mainnet, arbitrum-one, polygon, monad, bsc, hyperevm,
+    \\                                     avalanche, gnosis, mantle, tempo, arc, ink, worldchain,
+    \\                                     xlayer, flare, cronos, plasma, and testnets)
     \\  --chain-id <u64>                   Chain id (non-zero)
     \\  --coinbase-index <u8>              Dev account used as coinbase
     \\  --initial-balance <wei>            Dev account balance
@@ -149,7 +154,9 @@ pub const Options = struct {
     engine_jwt_secret_file: ?[]const u8 = null,
     help: bool = false,
     version: bool = false,
+    list_chains: bool = false,
 
+    chain: ?[]const u8 = null,
     chain_id: ?u64 = null,
     coinbase_index: ?u8 = null,
     initial_balance: ?u256 = null,
@@ -202,7 +209,8 @@ pub const Options = struct {
     debug_shadow_raw_dump: bool = false,
 
     pub fn hasTrustedOnly(self: Options) bool {
-        return self.chain_id != null or
+        return self.chain != null or
+            self.chain_id != null or
             self.coinbase_index != null or
             self.initial_balance != null or
             self.gas_price != null or
@@ -261,6 +269,8 @@ pub fn parse(args: []const []const u8) ParseError!Options {
             options.help = true;
         } else if (std.mem.eql(u8, arg, "--version") or std.mem.eql(u8, arg, "-V")) {
             options.version = true;
+        } else if (std.mem.eql(u8, arg, "--list-chains")) {
+            options.list_chains = true;
         } else if (std.mem.eql(u8, arg, "--config")) {
             options.config_path = try nextValue(args, &index);
         } else if (std.mem.eql(u8, arg, "--mode")) {
@@ -275,6 +285,8 @@ pub fn parse(args: []const []const u8) ParseError!Options {
             options.engine_port = try parseIntValue(u16, try nextValue(args, &index));
         } else if (std.mem.eql(u8, arg, "--authrpc.jwtsecret")) {
             options.engine_jwt_secret_file = try nonEmptyValue(try nextValue(args, &index));
+        } else if (std.mem.eql(u8, arg, "--chain")) {
+            options.chain = try nonEmptyValue(try nextValue(args, &index));
         } else if (std.mem.eql(u8, arg, "--chain-id")) {
             options.chain_id = try parseIntValue(u64, try nextValue(args, &index));
         } else if (std.mem.eql(u8, arg, "--coinbase-index")) {
@@ -340,16 +352,19 @@ pub fn parse(args: []const []const u8) ParseError!Options {
     return options;
 }
 
-pub const EarlyAction = enum { help, version };
+pub const EarlyAction = enum { help, version, list_chains };
 
 /// Returns the informational action requested anywhere in `args`, so
-/// `--help` and `--version` work even when other flags are invalid.
+/// `--help`, `--version`, and `--list-chains` work even when other flags are invalid.
 pub fn earlyAction(args: []const []const u8) ?EarlyAction {
     for (args) |arg| {
         if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) return .help;
     }
     for (args) |arg| {
         if (std.mem.eql(u8, arg, "--version") or std.mem.eql(u8, arg, "-V")) return .version;
+    }
+    for (args) |arg| {
+        if (std.mem.eql(u8, arg, "--list-chains")) return .list_chains;
     }
     return null;
 }
@@ -498,4 +513,27 @@ fn nonEmptyValue(value: []const u8) ParseError![]const u8 {
 
 fn parseIntValue(comptime T: type, value: []const u8) ParseError!T {
     return std.fmt.parseInt(T, value, 10) catch error.InvalidFlagValue;
+}
+
+test "CLI parses --chain presets, aliases, invalid names, and --list-chains action" {
+    const list_args = [_][]const u8{"--list-chains"};
+    try std.testing.expectEqual(EarlyAction.list_chains, earlyAction(&list_args).?);
+
+    const parsed_list = try parse(&list_args);
+    try std.testing.expect(parsed_list.list_chains);
+
+    const monad_args = [_][]const u8{ "--chain", "monad" };
+    const parsed_monad = try parse(&monad_args);
+    try std.testing.expectEqualStrings("monad", parsed_monad.chain.?);
+    try std.testing.expect(parsed_monad.hasTrustedOnly());
+
+    const alias_args = [_][]const u8{ "--chain", "optimism" };
+    const parsed_alias = try parse(&alias_args);
+    try std.testing.expectEqualStrings("optimism", parsed_alias.chain.?);
+
+    const empty_args = [_][]const u8{ "--chain", "" };
+    try std.testing.expectError(error.InvalidFlagValue, parse(&empty_args));
+
+    const missing_args = [_][]const u8{"--chain"};
+    try std.testing.expectError(error.MissingFlagValue, parse(&missing_args));
 }

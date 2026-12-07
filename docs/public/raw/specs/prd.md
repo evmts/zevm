@@ -88,13 +88,13 @@ Release identifier and publication location contract:
 Release tuple artifact (`release-tuple.json`):
 
 - each ZEVM `releaseIdentifier` must publish exactly one machine-readable release tuple asset named `release-tuple.json` at `https://github.com/evmts/zevm/releases/download/<releaseIdentifier>/release-tuple.json`
-- `release-tuple.json` must be valid UTF-8 JSON and must contain exactly these required fields (no additional fields): `schemaVersion`, `releaseIdentifier`, `zevmGitRevision`, `voltaireGitRevision`, `guillotineMiniGitRevision`, `zigVersion`
+- `release-tuple.json` must be valid UTF-8 JSON and must contain exactly these required fields (no additional fields): `schemaVersion`, `releaseIdentifier`, `zevmGitRevision`, `voltaireGitRevision`, `guillotineGitRevision`, `guillotineMiniGitRevision`, `zigVersion`
 - `schemaVersion` must be the literal string `zevm-release-tuple.v1`
 - `releaseIdentifier` must exactly equal the publishing `releaseIdentifier`
-- `zevmGitRevision`, `voltaireGitRevision`, and `guillotineMiniGitRevision` must each be full immutable git commit IDs; `zigVersion` must be one exact Zig version string
+- `zevmGitRevision`, `voltaireGitRevision`, `guillotineGitRevision`, and `guillotineMiniGitRevision` must each be full immutable git commit IDs; `zigVersion` must be one exact Zig version string
 - release tuple values for a published release identifier are immutable; correction is append-only and must publish a new release identifier with its own `release-tuple.json`
-- operators source dependency commit pins only from the selected release `release-tuple.json`, then materialize `voltaire` and `guillotine-mini` through `build.zig.zon` package URLs
-- operators verify the tuple locally before build by confirming `git rev-parse HEAD` in `.` equals `zevmGitRevision`, `zig version` equals `zigVersion`, and `zig build dependency-preflight` reports the pinned `voltaireGitRevision` and `guillotineMiniGitRevision`
+- operators source dependency commit pins only from the selected release `release-tuple.json`, then materialize `voltaire`, `guillotine`, and `guillotine-mini` via `tools/checkout-native.sh` and `native-dependencies.json`
+- operators verify the tuple locally before build by confirming the ZEVM HEAD commit equals `zevmGitRevision`, `zig version` equals `zigVersion`, and `zig build dependency-preflight` reports the pinned `voltaireGitRevision`, `guillotineGitRevision`, and `guillotineMiniGitRevision`
 - operators must preserve the exact release tuple (all four values plus the ZEVM release identifier used) in any downstream deployment manifest or runbook so the same boundary can be reconstructed later
 - for unreleased commit builds, operators must self-record `(zevmGitRevision, voltaireGitRevision, guillotineMiniGitRevision, zigVersion)` from local checkout/toolchain state in downstream provenance records; release-metadata discovery is unavailable and no metadata-backed `releaseIdentifier` value exists for that record
 - phase 1 deliberately does not define a runtime JSON-RPC or CLI surface to directly report `releaseIdentifier`; this is an explicit product boundary, not an unresolved gap
@@ -367,12 +367,31 @@ Implementation support context (non-normative): `docs/specs/internal/startup-and
 | `--history-retention` | block count, or `all` | `10064` |
 | `--engine-host` | Engine API bind host | disabled unless Engine API is enabled |
 | `--engine-port` | Engine API TCP port | `8551` when Engine API is enabled |
+| `--authrpc.jwtsecret` | hex JWT secret file path | auto-generated when omitted |
+| `--list-chains` | informational action | prints all 35 supported EVM chain/network presets and exits |
+| `--metrics-host` | Prometheus metrics bind host | `127.0.0.1` when metrics are enabled |
+| `--metrics-port` | Prometheus metrics TCP port | disabled unless set |
+| `--debug-shadow-rpc` | upstream Geth JSON-RPC URL | disabled (enables fail-fast shadow-diff parity checking) |
+| `--debug-shadow-engine` | upstream Geth Engine API URL | disabled (enables fail-fast Engine API shadow-diff) |
+| `--debug-shadow-no-abort` | presence flag | `false` (log + record mismatch without exiting immediately) |
+| `--debug-shadow-dump` | mismatch dump directory | none (writes `0600` redacted JSON dumps on mismatch) |
+| `--debug-shadow-raw-dump` | presence flag | `false` (opt-in unredacted dump payloads) |
+
+Subcommands:
+
+- `zevm mcp [--rpc <url>] [--metrics <url>] [--engine <url>] [--jwt <path>] [--allow-mutations]`: runs the built-in JSON-RPC 2.0 Model Context Protocol (MCP) server over stdio for AI agent inspection, tracing, Prometheus scraping, and diagnostics (mutations disabled by default).
 
 ### 5.2 Trusted-mode CLI
 
 | Flag | Type | Default |
 | --- | --- | --- |
+| `--chain` | EVM chain preset name or alias (20 chains / 35 networks) | `ethereum` |
 | `--chain-id` | `u64` | `31337` |
+| `--storage-engine` | `flat_lsm` or `legacy_disk` | `flat_lsm` for network presets, `legacy_disk` otherwise |
+| `--sync-mode` | `snap` or `full` | `snap` for full-node P2P sync |
+| `--cache-mb` | `u32` (MiB read cache budget for `flat_lsm`) | `512` |
+| `--era1-dir` | Era1 pre-Merge archive directory | none |
+| `--in-memory` | presence flag | `false` (opt out of default datadir on `--network`) |
 | `--coinbase-index` | integer `0..9` | `0` |
 | `--initial-balance` | decimal wei string | `10000000000000000000000` |
 | `--gas-price` | decimal wei string | `2000000000` |
@@ -682,6 +701,8 @@ ZEVM must fail before opening the HTTP listener for invalid startup input, inclu
 - light sync logs use `scope = "consensus_sync"` for checkpoint selection, stale checkpoint warnings, sync status transitions, upstream request failures, proof verification failures, checkpoint advancement, and sync failures
 - trusted fork upstream failures use `scope = "fork"` and include method/error context without logging upstream URLs or request params
 - runtime logs must not include raw JSON-RPC bodies, request params, private keys, raw transaction bytes, auth-bearing upstream URLs, or proof payload bodies by default
+- when `--metrics-port` is configured, ZEVM serves Prometheus exposition format at `GET /metrics` (loopback-only by default, with strict `Host` header validation) and JSON health at `GET /healthz`, plus `zevm_telemetry` per-stage block execution histograms and OpenTelemetry W3C `traceparent` correlation
+- when `--debug-shadow-rpc` or `--debug-shadow-engine` is configured, ZEVM executes requests side-by-side against a reference client (e.g. Geth), fails fast on any state/receipt/RPC divergence (unless `--debug-shadow-no-abort`), and optionally persists redacted `0600` diagnostic dumps to `--debug-shadow-dump`
 
 ## 6. JSON-RPC Transport
 

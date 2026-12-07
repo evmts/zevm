@@ -30,6 +30,7 @@ pub const console_log = @import("console_log.zig");
 pub const tx_processor = @import("tx_processor.zig");
 pub const evm_backend = @import("evm_backend.zig");
 pub const guillotine_backend = evm_backend.guillotine_backend;
+pub const chains = if (zevm_build_options.light_only_wasm) struct {} else @import("chains.zig");
 pub const transaction_encoding = @import("transaction_encoding.zig");
 pub const secp256k1_c = @import("precompiles").secp256k1_c;
 pub const block_builder = @import("block_builder.zig");
@@ -63,6 +64,7 @@ pub const node_config = @import("node/config.zig");
 pub const node = @import("node/node.zig");
 pub const NodeBuildConfig = node_config.NodeBuildConfig;
 pub const ConfiguredNode = node.ConfiguredNode;
+pub const ChainNode = node.ChainNode;
 pub const DefaultNode = node.DefaultNode;
 pub const BrowserNode = node.BrowserNode;
 pub const BrowserLightNode = node.BrowserLightNode;
@@ -113,6 +115,9 @@ test {
     if (evm_backend.guillotine_supported) {
         _ = @import("guillotine_backend.zig");
         _ = @import("guillotine_backend_test.zig");
+    }
+    if (!zevm_build_options.light_only_wasm) {
+        _ = @import("chains.zig");
     }
     _ = @import("transaction_encoding.zig");
     _ = @import("precompile_compat.zig");

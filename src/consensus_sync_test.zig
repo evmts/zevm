@@ -4,9 +4,11 @@ const consensus_sync = @import("consensus_sync.zig");
 const consensus_verifier = @import("consensus_verifier.zig");
 
 fn parseHex32(comptime value: []const u8) [32]u8 {
-    var bytes: [32]u8 = undefined;
-    _ = std.fmt.hexToBytes(&bytes, value) catch unreachable;
-    return bytes;
+    return comptime blk: {
+        var bytes: [32]u8 = undefined;
+        _ = std.fmt.hexToBytes(&bytes, value) catch @compileError("invalid 32-byte hex literal in test");
+        break :blk bytes;
+    };
 }
 
 fn testConfig(genesis_time: u64, max_checkpoint_age: u64) consensus_sync.NetworkConfig {

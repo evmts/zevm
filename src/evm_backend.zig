@@ -2,9 +2,10 @@
 //!
 //! `tx_processor` owns transaction validity, fee settlement, and receipts. A
 //! backend owns only the execution of one top-level message against a host.
-//! The default backend is guillotine-mini with its stock configuration (no
-//! opcode overrides). A second EVM (for example `evmts/guillotine`) plugs in by
-//! supplying an `ExternalRunner`; `tx_processor` callers do not change.
+//! Native 64-bit builds default to `evmts/guillotine` (when enabled at build
+//! time) and automatically route 32-bit/WASM targets or opcode-level inspector
+//! tracing through `guillotine-mini`. A custom EVM plugs in by supplying an
+//! `ExternalRunner`; `tx_processor` callers do not change.
 const std = @import("std");
 const builtin = @import("builtin");
 const primitives = @import("primitives");
@@ -51,6 +52,7 @@ pub const ReusableEvm = struct {
 pub const ExecuteError = error{
     OutOfMemory,
     EvmInitError,
+    UnsupportedChainInspector,
 };
 
 /// One top-level message. All slices are borrowed for the duration of
@@ -172,13 +174,8 @@ pub const Backend = union(BackendKind) {
             .guillotine => if (comptime guillotine_supported)
                 if (request.inspector != null)
                     executeGuillotineMini(allocator, request)
-                else blk: {
-                    const prof = telemetry.currentBlockProfile();
-                    const t0 = if (prof != null) telemetry.nowNs() else 0;
-                    const res = guillotine_backend.execute(allocator, request);
-                    if (prof) |p| p.evm_exec_ns +|= telemetry.elapsedNs(t0);
-                    break :blk res;
-                }
+                else
+                    guillotine_backend.execute(allocator, request)
             else
                 executeGuillotineMini(allocator, request),
             .external => |runner| runner.execute(runner.context, allocator, request),

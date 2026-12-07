@@ -1,0 +1,285 @@
+{
+  "schemaVersion": 2,
+  "headline": "Full Ethereum Mainnet Synced & Validating Live Tip Blocks with Lighthouse v8.3.3",
+  "badge": "SYNC_DISTANCE=0 · IS_OPTIMISTIC=FALSE · VALID",
+  "recordedAt": "2026-12-07T20:52:30.808Z",
+  "host": "nyc-02 (x86_64 Linux, NVMe, --storage-engine flat_lsm --cache-mb 8192)",
+  "consensusClient": "Lighthouse/v8.3.3-57c2abc/x86_64-linux (slot 15821060, sync_distance=0, is_syncing=false, is_optimistic=false, el_offline=false)",
+  "executionClient": "zevm/0.2.0 (flat_lsm + Guillotine default 64-bit EVM)",
+  "provenance": {
+    "zevmRevision": null,
+    "binaryPath": "/var/tmp/zevm-mainnet/zevm",
+    "binarySha256": "7f8b4639e015a03e231e063e26f7fa4f75fed3dd8f1e1f889174ce052fdaf3ad",
+    "buildConfig": "ReleaseFast (x86_64-linux-gnu, Guillotine default 64-bit EVM)",
+    "nativeDependencies": {
+      "voltaire": {
+        "repository": "evmts/voltaire",
+        "revision": "a5cd094a194c1633eeac255db771835344857c34"
+      },
+      "guillotine-mini": {
+        "repository": "evmts/guillotine-mini",
+        "revision": "695bd57af9fae624dbdb50965490364071cc9010"
+      },
+      "guillotine": {
+        "repository": "evmts/guillotine",
+        "revision": "840f87e62085cdc1489a619b142b399d15ebc988"
+      }
+    },
+    "capturedBy": "bench/cross-client/capture_mainnet_proof.mjs",
+    "verifiedBy": "bench/cross-client/verify_mainnet_proof.mjs"
+  },
+  "lighthouseRaw": {
+    "version": {
+      "data": {
+        "version": "Lighthouse/v8.3.3-57c2abc/x86_64-linux"
+      }
+    },
+    "syncing": {
+      "data": {
+        "is_syncing": false,
+        "is_optimistic": false,
+        "el_offline": false,
+        "head_slot": "15821060",
+        "sync_distance": "0"
+      }
+    },
+    "beaconHeadSlot": "15821060",
+    "beaconHeadRoot": "0xce3d014a1ab2d826d9f301c84e0a0e24555d46787fc9154a5f21456e9862c3f2"
+  },
+  "bundle": {
+    "file": "mainnet-live-blocks.jsonl.gz",
+    "format": "gzip-jsonl",
+    "blockCount": 5235,
+    "fromBlock": 26575620,
+    "toBlock": 26580854,
+    "gzipBytes": 938081,
+    "jsonlBytes": 2789974,
+    "gzipSha256": "44fa2ae6af9a1db3b5429260cf90a1169c28df84496c53077befc88e33ca5d3d",
+    "jsonlSha256": "caaa95c422dfba512736dfe7879bc3ab1daab8ab86bab0ed07a0721efc20dfa7"
+  },
+  "externalAttestation": {
+    "rpcUrl": "https://ethereum-rpc.publicnode.com",
+    "verified": true,
+    "checkpoints": [
+      {
+        "blockNumber": 26575620,
+        "hash": "0xece6bfabbc31fc9f3e032487ba1af5979140090a2e3d45728c49aa0eba1497e5",
+        "stateRoot": "0xa30438323ef140f392bc645b5d8a81cc9d1f22eb7785932793de5df54551ca45",
+        "receiptsRoot": "0x9a0f2ccaf356a34ea18152edd85581d207280161d0d4a6a080c4143626ae078c",
+        "hashMatch": true,
+        "stateRootMatch": true,
+        "receiptsRootMatch": true,
+        "txsRootMatch": true
+      },
+      {
+        "blockNumber": 26578237,
+        "hash": "0x70003ce94117504a04c4a8a4aa97cf6c1f59d864a865a0dbaea26d2e8c22ccc8",
+        "stateRoot": "0x5b87b1810d788118db8e1c535d95fffefe30e37a7b2df22a5ed6a3bdb46c061c",
+        "receiptsRoot": "0xab4e8319fdc779129329fcf09e21cb715f2e9ddbd746045a9e0a983342d475b2",
+        "hashMatch": true,
+        "stateRootMatch": true,
+        "receiptsRootMatch": true,
+        "txsRootMatch": true
+      },
+      {
+        "blockNumber": 26580854,
+        "hash": "0xf1b9bd7e4a1aa7657318c9355fbe604a07575ee65cff33ab03dea147e9cfeb71",
+        "stateRoot": "0xcfc51bb00c46ad1196ac7a00f817ca422c652a39186747d58b649542e5545a7d",
+        "receiptsRoot": "0xe6b2fb71767f83a99135f65ee53500abfa7d777651c90638b6fc1bd00601375d",
+        "hashMatch": true,
+        "stateRootMatch": true,
+        "receiptsRootMatch": true,
+        "txsRootMatch": true
+      }
+    ]
+  },
+  "snapSync": {
+    "accounts": 436510449,
+    "storageSlotsApprox": 1550000000,
+    "bytecodesApprox": 2700000,
+    "diskUsageGiB": 501
+  },
+  "liveTip": {
+    "consecutiveBlocksVerified": 5235,
+    "blockRange": "26575620..26580854",
+    "headBlockNumber": 26580854,
+    "headHash": "0xf1b9bd7e4a1aa7657318c9355fbe604a07575ee65cff33ab03dea147e9cfeb71",
+    "stateRoot": "0xcfc51bb00c46ad1196ac7a00f817ca422c652a39186747d58b649542e5545a7d",
+    "receiptsRoot": "0xe6b2fb71767f83a99135f65ee53500abfa7d777651c90638b6fc1bd00601375d",
+    "residentMemoryGiB": 20.11,
+    "kernelPeakVmHwmGiB": 20.34,
+    "wethTotalSupplyHex": "0x00000000000000000000000000000000000000000001b2dbe6cbaab43d55e8ef",
+    "usdcTotalSupplyHex": "0x00000000000000000000000000000000000000000000000000a242ecd57b52b6",
+    "sampleLiveBlocks": [
+      {
+        "blockNumber": 26580846,
+        "txCount": 386,
+        "gasUsed": 32875228,
+        "gasUsedM": 32.88,
+        "totalMs": 1820.5,
+        "evmMs": 342.3,
+        "trieMs": 1049.6,
+        "persistMs": 16.5,
+        "mgasPerSec": 18.1
+      },
+      {
+        "blockNumber": 26580847,
+        "txCount": 106,
+        "gasUsed": 5667263,
+        "gasUsedM": 5.67,
+        "totalMs": 67.2,
+        "evmMs": 29,
+        "trieMs": 27.9,
+        "persistMs": 1.3,
+        "mgasPerSec": 84.3
+      },
+      {
+        "blockNumber": 26580848,
+        "txCount": 404,
+        "gasUsed": 40223932,
+        "gasUsedM": 40.22,
+        "totalMs": 1507.1,
+        "evmMs": 327.2,
+        "trieMs": 1059.9,
+        "persistMs": 18.2,
+        "mgasPerSec": 26.7
+      },
+      {
+        "blockNumber": 26580849,
+        "txCount": 263,
+        "gasUsed": 47387602,
+        "gasUsedM": 47.39,
+        "totalMs": 2836,
+        "evmMs": 427.3,
+        "trieMs": 2336.6,
+        "persistMs": 9.3,
+        "mgasPerSec": 16.7
+      },
+      {
+        "blockNumber": 26580850,
+        "txCount": 270,
+        "gasUsed": 41210802,
+        "gasUsedM": 41.21,
+        "totalMs": 325.1,
+        "evmMs": 156.7,
+        "trieMs": 112.1,
+        "persistMs": 14,
+        "mgasPerSec": 126.8
+      },
+      {
+        "blockNumber": 26580851,
+        "txCount": 199,
+        "gasUsed": 32301094,
+        "gasUsedM": 32.3,
+        "totalMs": 601.1,
+        "evmMs": 136.7,
+        "trieMs": 428.1,
+        "persistMs": 8.4,
+        "mgasPerSec": 53.7
+      },
+      {
+        "blockNumber": 26580852,
+        "txCount": 248,
+        "gasUsed": 34410175,
+        "gasUsedM": 34.41,
+        "totalMs": 221.2,
+        "evmMs": 88,
+        "trieMs": 94.3,
+        "persistMs": 8.7,
+        "mgasPerSec": 155.6
+      },
+      {
+        "blockNumber": 26580853,
+        "txCount": 300,
+        "gasUsed": 37830595,
+        "gasUsedM": 37.83,
+        "totalMs": 490.5,
+        "evmMs": 370.4,
+        "trieMs": 67.6,
+        "persistMs": 10.4,
+        "mgasPerSec": 77.1
+      },
+      {
+        "blockNumber": 26580854,
+        "txCount": 280,
+        "gasUsed": 22363824,
+        "gasUsedM": 22.36,
+        "totalMs": 483.8,
+        "evmMs": 315.9,
+        "trieMs": 118.4,
+        "persistMs": 12.3,
+        "mgasPerSec": 46.2
+      },
+      {
+        "blockNumber": 26580855,
+        "txCount": 98,
+        "gasUsed": 6359601,
+        "gasUsedM": 6.36,
+        "totalMs": 73.6,
+        "evmMs": 32.8,
+        "trieMs": 25.3,
+        "persistMs": 3.4,
+        "mgasPerSec": 86.4
+      }
+    ],
+    "rawLogExcerpt": [
+      "{\"timestamp\":1796676563,\"level\":\"info\",\"scope\":\"rpc\",\"message\":\"engine_forkchoice_updated method=engine_forkchoiceUpdatedV4 head_block_number=26580834 head_hash=0x8b0a5e8dcac916f5c70cb3c831b53587a37e0ca21fe37fcfb18cab9631ff4712\",\"event\":\"engine_forkchoice_updated\",\"method\":\"engine_forkchoiceUpdatedV4\",\"head_block_number\":26580834,\"head_hash\":\"0x8b0a5e8dcac916f5c70cb3c831b53587a37e0ca21fe37fcfb18cab9631ff4712\"}",
+      "{\"timestamp\":1796676564,\"level\":\"info\",\"scope\":\"rpc\",\"message\":\"engine_forkchoice_updated method=engine_forkchoiceUpdatedV4 head_block_number=26580835 head_hash=0x4beaa0db5927e3ebeadf0b8c982bdd7ec2e455da28880aef07710cc30f6304a4\",\"event\":\"engine_forkchoice_updated\",\"method\":\"engine_forkchoiceUpdatedV4\",\"head_block_number\":26580835,\"head_hash\":\"0x4beaa0db5927e3ebeadf0b8c982bdd7ec2e455da28880aef07710cc30f6304a4\"}",
+      "{\"timestamp\":1796676565,\"level\":\"info\",\"scope\":\"rpc\",\"message\":\"engine_forkchoice_updated method=engine_forkchoiceUpdatedV4 head_block_number=26580836 head_hash=0x2dd47a2e08ed6bfedb42f712661875ceaf4d82bc6c0887023a8857e4f144d03a\",\"event\":\"engine_forkchoice_updated\",\"method\":\"engine_forkchoiceUpdatedV4\",\"head_block_number\":26580836,\"head_hash\":\"0x2dd47a2e08ed6bfedb42f712661875ceaf4d82bc6c0887023a8857e4f144d03a\"}",
+      "{\"timestamp\":1796676566,\"level\":\"info\",\"scope\":\"rpc\",\"message\":\"engine_forkchoice_updated method=engine_forkchoiceUpdatedV4 head_block_number=26580837 head_hash=0xb313f7ac7f645e651f7377164563fc6dfe11527509eab03ab0abb0f61b03d556\",\"event\":\"engine_forkchoice_updated\",\"method\":\"engine_forkchoiceUpdatedV4\",\"head_block_number\":26580837,\"head_hash\":\"0xb313f7ac7f645e651f7377164563fc6dfe11527509eab03ab0abb0f61b03d556\"}",
+      "{\"timestamp\":1796676569,\"level\":\"info\",\"scope\":\"rpc\",\"message\":\"engine_forkchoice_updated method=engine_forkchoiceUpdatedV4 head_block_number=26580838 head_hash=0xddc99ed5caa3bfd16c1b20f972975f14f4ff6a6b52dd3f9820ea1cff0438952d\",\"event\":\"engine_forkchoice_updated\",\"method\":\"engine_forkchoiceUpdatedV4\",\"head_block_number\":26580838,\"head_hash\":\"0xddc99ed5caa3bfd16c1b20f972975f14f4ff6a6b52dd3f9820ea1cff0438952d\"}",
+      "{\"timestamp\":1796676576,\"level\":\"info\",\"scope\":\"rpc\",\"message\":\"engine_forkchoice_updated method=engine_forkchoiceUpdatedV4 head_block_number=26580839 head_hash=0x08fa3c950cfa39a22000e54ed612ffc37c06f346fedf2d7f14cda5eefc0d2cc8\",\"event\":\"engine_forkchoice_updated\",\"method\":\"engine_forkchoiceUpdatedV4\",\"head_block_number\":26580839,\"head_hash\":\"0x08fa3c950cfa39a22000e54ed612ffc37c06f346fedf2d7f14cda5eefc0d2cc8\"}",
+      "{\"timestamp\":1796676599,\"level\":\"info\",\"scope\":\"rpc\",\"message\":\"engine_forkchoice_updated method=engine_forkchoiceUpdatedV4 head_block_number=26580840 head_hash=0xeee5279f0380b044c5b497e88b064556edb572a193912c46f5a9f37514865b79\",\"event\":\"engine_forkchoice_updated\",\"method\":\"engine_forkchoiceUpdatedV4\",\"head_block_number\":26580840,\"head_hash\":\"0xeee5279f0380b044c5b497e88b064556edb572a193912c46f5a9f37514865b79\"}",
+      "{\"timestamp\":1796676599,\"level\":\"info\",\"scope\":\"rpc\",\"message\":\"engine_forkchoice_updated method=engine_forkchoiceUpdatedV4 head_block_number=26580840 head_hash=0xeee5279f0380b044c5b497e88b064556edb572a193912c46f5a9f37514865b79\",\"event\":\"engine_forkchoice_updated\",\"method\":\"engine_forkchoiceUpdatedV4\",\"head_block_number\":26580840,\"head_hash\":\"0xeee5279f0380b044c5b497e88b064556edb572a193912c46f5a9f37514865b79\"}",
+      "{\"timestamp\":1796676601,\"level\":\"info\",\"scope\":\"rpc\",\"message\":\"engine_forkchoice_updated method=engine_forkchoiceUpdatedV4 head_block_number=26580840 head_hash=0xeee5279f0380b044c5b497e88b064556edb572a193912c46f5a9f37514865b79\",\"event\":\"engine_forkchoice_updated\",\"method\":\"engine_forkchoiceUpdatedV4\",\"head_block_number\":26580840,\"head_hash\":\"0xeee5279f0380b044c5b497e88b064556edb572a193912c46f5a9f37514865b79\"}",
+      "{\"timestamp\":1796676601,\"level\":\"info\",\"scope\":\"rpc\",\"message\":\"engine_forkchoice_updated method=engine_forkchoiceUpdatedV4 head_block_number=26580841 head_hash=0x27e1908f6a55d7b71cc88979850aa28c606c3f21d40dd63d45e281c2f7c43dcb\",\"event\":\"engine_forkchoice_updated\",\"method\":\"engine_forkchoiceUpdatedV4\",\"head_block_number\":26580841,\"head_hash\":\"0x27e1908f6a55d7b71cc88979850aa28c606c3f21d40dd63d45e281c2f7c43dcb\"}",
+      "{\"timestamp\":1796676603,\"level\":\"info\",\"scope\":\"rpc\",\"message\":\"engine_forkchoice_updated method=engine_forkchoiceUpdatedV4 head_block_number=26580842 head_hash=0xcaae7461cf31e23c5637ed55d028eb633f5fad25f5f45b6f200c16549cc12981\",\"event\":\"engine_forkchoice_updated\",\"method\":\"engine_forkchoiceUpdatedV4\",\"head_block_number\":26580842,\"head_hash\":\"0xcaae7461cf31e23c5637ed55d028eb633f5fad25f5f45b6f200c16549cc12981\"}",
+      "{\"timestamp\":1796676613,\"level\":\"info\",\"scope\":\"rpc\",\"message\":\"engine_forkchoice_updated method=engine_forkchoiceUpdatedV4 head_block_number=26580843 head_hash=0x1ab50e6905acbf0da0a8e1f81e18b87a8bfb2090dd471b051526eceb99406982\",\"event\":\"engine_forkchoice_updated\",\"method\":\"engine_forkchoiceUpdatedV4\",\"head_block_number\":26580843,\"head_hash\":\"0x1ab50e6905acbf0da0a8e1f81e18b87a8bfb2090dd471b051526eceb99406982\"}",
+      "{\"timestamp\":1796676625,\"level\":\"info\",\"scope\":\"rpc\",\"message\":\"engine_forkchoice_updated method=engine_forkchoiceUpdatedV4 head_block_number=26580844 head_hash=0xc22a2cb584b994f30165e2ff4a693f328941721b30bea9fd763bb569f3411fd8\",\"event\":\"engine_forkchoice_updated\",\"method\":\"engine_forkchoiceUpdatedV4\",\"head_block_number\":26580844,\"head_hash\":\"0xc22a2cb584b994f30165e2ff4a693f328941721b30bea9fd763bb569f3411fd8\"}",
+      "{\"timestamp\":1796676637,\"level\":\"info\",\"scope\":\"rpc\",\"message\":\"engine_forkchoice_updated method=engine_forkchoiceUpdatedV4 head_block_number=26580845 head_hash=0xea8ccc558b7d15183e7d9e31818119eccbc6964ec818e38ffe6f1cb56011fa98\",\"event\":\"engine_forkchoice_updated\",\"method\":\"engine_forkchoiceUpdatedV4\",\"head_block_number\":26580845,\"head_hash\":\"0xea8ccc558b7d15183e7d9e31818119eccbc6964ec818e38ffe6f1cb56011fa98\"}",
+      "{\"timestamp\":1796676651,\"level\":\"info\",\"scope\":\"rpc\",\"message\":\"engine_forkchoice_updated method=engine_forkchoiceUpdatedV4 head_block_number=26580845 head_hash=0xea8ccc558b7d15183e7d9e31818119eccbc6964ec818e38ffe6f1cb56011fa98\",\"event\":\"engine_forkchoice_updated\",\"method\":\"engine_forkchoiceUpdatedV4\",\"head_block_number\":26580845,\"head_hash\":\"0xea8ccc558b7d15183e7d9e31818119eccbc6964ec818e38ffe6f1cb56011fa98\"}",
+      "{\"timestamp\":1796676651,\"level\":\"info\",\"scope\":\"rpc\",\"message\":\"engine_forkchoice_updated method=engine_forkchoiceUpdatedV4 head_block_number=26580846 head_hash=0x8b234e31ff7bac65cb558ffec23037b90c2b13c3295984f2ed7d1092911bcaa1\",\"event\":\"engine_forkchoice_updated\",\"method\":\"engine_forkchoiceUpdatedV4\",\"head_block_number\":26580846,\"head_hash\":\"0x8b234e31ff7bac65cb558ffec23037b90c2b13c3295984f2ed7d1092911bcaa1\"}",
+      "{\"timestamp\":1796676662,\"level\":\"info\",\"scope\":\"rpc\",\"message\":\"engine_forkchoice_updated method=engine_forkchoiceUpdatedV4 head_block_number=26580847 head_hash=0xfc92a7961b8f5506e90fc69c9c080b02e62ab4b96ea2fe641ffa93db6d68dc19\",\"event\":\"engine_forkchoice_updated\",\"method\":\"engine_forkchoiceUpdatedV4\",\"head_block_number\":26580847,\"head_hash\":\"0xfc92a7961b8f5506e90fc69c9c080b02e62ab4b96ea2fe641ffa93db6d68dc19\"}",
+      "{\"timestamp\":1796676676,\"level\":\"info\",\"scope\":\"rpc\",\"message\":\"engine_forkchoice_updated method=engine_forkchoiceUpdatedV4 head_block_number=26580847 head_hash=0xfc92a7961b8f5506e90fc69c9c080b02e62ab4b96ea2fe641ffa93db6d68dc19\",\"event\":\"engine_forkchoice_updated\",\"method\":\"engine_forkchoiceUpdatedV4\",\"head_block_number\":26580847,\"head_hash\":\"0xfc92a7961b8f5506e90fc69c9c080b02e62ab4b96ea2fe641ffa93db6d68dc19\"}",
+      "{\"timestamp\":1796676676,\"level\":\"info\",\"scope\":\"rpc\",\"message\":\"engine_forkchoice_updated method=engine_forkchoiceUpdatedV4 head_block_number=26580848 head_hash=0x7c3c76b3d508a502d254110a282f037308e4162fcf032aac124ecadcde9f2646\",\"event\":\"engine_forkchoice_updated\",\"method\":\"engine_forkchoiceUpdatedV4\",\"head_block_number\":26580848,\"head_hash\":\"0x7c3c76b3d508a502d254110a282f037308e4162fcf032aac124ecadcde9f2646\"}",
+      "{\"timestamp\":1796676694,\"level\":\"info\",\"scope\":\"rpc\",\"message\":\"engine_forkchoice_updated method=engine_forkchoiceUpdatedV4 head_block_number=26580849 head_hash=0x0e5b4bd39ff863eea8671291cd21458d5a5374327ae01287e829f83770a3db22\",\"event\":\"engine_forkchoice_updated\",\"method\":\"engine_forkchoiceUpdatedV4\",\"head_block_number\":26580849,\"head_hash\":\"0x0e5b4bd39ff863eea8671291cd21458d5a5374327ae01287e829f83770a3db22\"}",
+      "{\"timestamp\":1796676704,\"level\":\"info\",\"scope\":\"rpc\",\"message\":\"engine_forkchoice_updated method=engine_forkchoiceUpdatedV4 head_block_number=26580849 head_hash=0x0e5b4bd39ff863eea8671291cd21458d5a5374327ae01287e829f83770a3db22\",\"event\":\"engine_forkchoice_updated\",\"method\":\"engine_forkchoiceUpdatedV4\",\"head_block_number\":26580849,\"head_hash\":\"0x0e5b4bd39ff863eea8671291cd21458d5a5374327ae01287e829f83770a3db22\"}",
+      "{\"timestamp\":1796676714,\"level\":\"info\",\"scope\":\"rpc\",\"message\":\"engine_forkchoice_updated method=engine_forkchoiceUpdatedV4 head_block_number=26580849 head_hash=0x0e5b4bd39ff863eea8671291cd21458d5a5374327ae01287e829f83770a3db22\",\"event\":\"engine_forkchoice_updated\",\"method\":\"engine_forkchoiceUpdatedV4\",\"head_block_number\":26580849,\"head_hash\":\"0x0e5b4bd39ff863eea8671291cd21458d5a5374327ae01287e829f83770a3db22\"}",
+      "{\"timestamp\":1796676731,\"level\":\"info\",\"scope\":\"rpc\",\"message\":\"engine_forkchoice_updated method=engine_forkchoiceUpdatedV4 head_block_number=26580850 head_hash=0x1b332cdbc076f85364568599b72b9b9177eccb3c9bb751bb4253ed8162b149d4\",\"event\":\"engine_forkchoice_updated\",\"method\":\"engine_forkchoiceUpdatedV4\",\"head_block_number\":26580850,\"head_hash\":\"0x1b332cdbc076f85364568599b72b9b9177eccb3c9bb751bb4253ed8162b149d4\"}",
+      "{\"timestamp\":1796676743,\"level\":\"info\",\"scope\":\"rpc\",\"message\":\"engine_forkchoice_updated method=engine_forkchoiceUpdatedV4 head_block_number=26580850 head_hash=0x1b332cdbc076f85364568599b72b9b9177eccb3c9bb751bb4253ed8162b149d4\",\"event\":\"engine_forkchoice_updated\",\"method\":\"engine_forkchoiceUpdatedV4\",\"head_block_number\":26580850,\"head_hash\":\"0x1b332cdbc076f85364568599b72b9b9177eccb3c9bb751bb4253ed8162b149d4\"}",
+      "{\"timestamp\":1796676745,\"level\":\"info\",\"scope\":\"rpc\",\"message\":\"engine_forkchoice_updated method=engine_forkchoiceUpdatedV4 head_block_number=26580851 head_hash=0x4341326a370d32c8e2ed0cc31c151f147013bf437a683a213fd728488fedd09a\",\"event\":\"engine_forkchoice_updated\",\"method\":\"engine_forkchoiceUpdatedV4\",\"head_block_number\":26580851,\"head_hash\":\"0x4341326a370d32c8e2ed0cc31c151f147013bf437a683a213fd728488fedd09a\"}",
+      "{\"timestamp\":1796676746,\"level\":\"info\",\"scope\":\"rpc\",\"message\":\"engine_forkchoice_updated method=engine_forkchoiceUpdatedV4 head_block_number=26580852 head_hash=0x5c78e2fd024fb8e3405959fec1c93f8622825f12923fef058302ac83a2f7b7f2\",\"event\":\"engine_forkchoice_updated\",\"method\":\"engine_forkchoiceUpdatedV4\",\"head_block_number\":26580852,\"head_hash\":\"0x5c78e2fd024fb8e3405959fec1c93f8622825f12923fef058302ac83a2f7b7f2\"}",
+      "{\"timestamp\":1796676747,\"level\":\"info\",\"scope\":\"rpc\",\"message\":\"engine_forkchoice_updated method=engine_forkchoiceUpdatedV4 head_block_number=26580853 head_hash=0x30361766cb4aa31ea6bae7dc49a9fe2d35bde2c55899f6f6db2e0d56b8cd1efb\",\"event\":\"engine_forkchoice_updated\",\"method\":\"engine_forkchoiceUpdatedV4\",\"head_block_number\":26580853,\"head_hash\":\"0x30361766cb4aa31ea6bae7dc49a9fe2d35bde2c55899f6f6db2e0d56b8cd1efb\"}",
+      "{\"timestamp\":1796676751,\"level\":\"info\",\"scope\":\"rpc\",\"message\":\"engine_forkchoice_updated method=engine_forkchoiceUpdatedV4 head_block_number=26580854 head_hash=0xf1b9bd7e4a1aa7657318c9355fbe604a07575ee65cff33ab03dea147e9cfeb71\",\"event\":\"engine_forkchoice_updated\",\"method\":\"engine_forkchoiceUpdatedV4\",\"head_block_number\":26580854,\"head_hash\":\"0xf1b9bd7e4a1aa7657318c9355fbe604a07575ee65cff33ab03dea147e9cfeb71\"}",
+      "{\"timestamp\":1796676757,\"level\":\"info\",\"scope\":\"rpc\",\"message\":\"engine_forkchoice_updated method=engine_forkchoiceUpdatedV4 head_block_number=26580854 head_hash=0xf1b9bd7e4a1aa7657318c9355fbe604a07575ee65cff33ab03dea147e9cfeb71\",\"event\":\"engine_forkchoice_updated\",\"method\":\"engine_forkchoiceUpdatedV4\",\"head_block_number\":26580854,\"head_hash\":\"0xf1b9bd7e4a1aa7657318c9355fbe604a07575ee65cff33ab03dea147e9cfeb71\"}",
+      "{\"timestamp\":1796676757,\"level\":\"info\",\"scope\":\"rpc\",\"message\":\"engine_forkchoice_updated method=engine_forkchoiceUpdatedV4 head_block_number=26580855 head_hash=0x62251b5cdec7d95e00c7a8078213e326351c78a3a716d1f3d8c407c5e2a994fd\",\"event\":\"engine_forkchoice_updated\",\"method\":\"engine_forkchoiceUpdatedV4\",\"head_block_number\":26580855,\"head_hash\":\"0x62251b5cdec7d95e00c7a8078213e326351c78a3a716d1f3d8c407c5e2a994fd\"}"
+    ]
+  },
+  "stats": [
+    {
+      "label": "Mainnet State Synced",
+      "value": "436.5M accts",
+      "sub": "~1.55B slots · ~2.7M codes · 501 GB disk"
+    },
+    {
+      "label": "Consecutive Verified Blocks",
+      "value": "5235 blocks",
+      "sub": "#26575620..#26580854 · 0 stateRoot/receipt diffs"
+    },
+    {
+      "label": "Warm Live Tip Latency",
+      "value": "67–2836 ms",
+      "sub": "Up to 155.6 MGas/s on live Mainnet blocks"
+    },
+    {
+      "label": "Lighthouse CL Parity",
+      "value": "sync_distance 0",
+      "sub": "is_syncing=false · is_optimistic=false · el_offline=false"
+    },
+    {
+      "label": "Resident Memory (436.5M accts)",
+      "value": "20.11 GiB",
+      "sub": "Kernel VmHWM 20.34 GiB · 8 GiB flat_lsm cache"
+    }
+  ]
+}

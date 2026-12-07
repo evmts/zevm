@@ -69,7 +69,7 @@ Behavior changes or defects in those internals are owned by upstream projects; Z
 Source: https://zevm.sh/docs/raw/concepts/formal-verification-and-fuzzing.md
 ---
 
-ZEVM applies the same 4-layer formal verification, coverage-guided fuzzing, and multi-threaded havoc testing discipline used in **Guillotine** across its full-node storage engine (`FlatDB`, `PathTrie`, `NativeFlatKv`, `DiskChainStore`), consensus rules, pre-Merge/DAO transitions, P2P `eth/69` + `snap/1` wire layers, and EVM execution host.
+ZEVM applies the same 4-layer formal verification, coverage-guided fuzzing, and multi-threaded havoc testing discipline used in **Guillotine** across its full-node storage engine (`FlatDB`, `PathTrie`, `NativeFlatKv`, `DiskChainStore`), consensus rules, pre-Merge/DAO transitions, P2P `eth/69` + `snap/1` wire layers, and EVM execution host. Machine-verifiable release evidence and tool versions are committed in [`verify/v0.2.0-verification-report.json`](https://github.com/evmts/zevm/blob/main/verify/v0.2.0-verification-report.json).
 
 Run the entire 4-layer formal verification stack with one command:
 
@@ -79,12 +79,17 @@ zig build verify-formal
 
 ## 4-Layer Formal Verification Stack
 
-| Layer | Engine & Location | Scope Verified | Result |
+| Layer | Engine & Location | Scope Verified | Verified v0.2.0 Result |
 | --- | --- | --- | --- |
-| **1. Lean 4 Specification** | `spec/lean/` (`ZevmSpec`, `--wfail`) | Consensus math, single-frame EVM/MODEXP/CLZ, RLP/tx/HP encoding, FlatDB/LayerTree/History, PathTrie/HalfPath/EIP-1186, LSM Bloom/WAL, Pre-Merge/DAO/Era1, P2P `eth/69`/ForkId/SnapSync | **185 theorems**, 0 `sorry`, 0 custom axioms (`#print axioms` audited) + **110,000 Zig↔Lean differential vectors** (0 divergences) |
-| **2. Bit-Precise Dual-Solver SMT-LIB2** | `verify/smt/run_smt_suite.py` + `verify/smt/model_pins.json` | EIP-1559, EIP-4844/7918 blob fees, EIP-7623 calldata floor, FlatDB/History, PathTrie/HalfPath, LSM Bloom/WAL/Compaction, Pre-Merge/DAO, P2P `eth/69`/ForkId, Era1 e2store, 2048-bit LogsBloom | **77 theorems** (**232 / 232** queries incl. vacuity checks) PASS on **both Bitwuzla and Z3**; **46 SHA-256 Zig source-body pins** guard against spec drift |
-| **3. Compiled `ReleaseFast` LLVM 20 IR** | `verify/llvm/llvm_ir_verify.py` + `verify/zig/verify_exports.zig` | Real ZEVM production kernels compiled at `-OReleaseFast` to LLVM 20 SSA IR — Alive2 poison/UB-freedom + bit-exact equivalence against formal specs | **28 / 28 kernels PROVED** on **both Bitwuzla and Z3** |
-| **4. Zean Zig-AIR → Lean 4.35.0** | `verify/zean/` + `verify/lean/ZevmZean/` (`okcontract/zean` v0.2.1) | Direct operational-semantics proofs over lowered Zig-AIR instructions (`Compiler.ZigAir.Scalar`) for 6 ZEVM client programs | **29 theorems** (8 main operational-semantics proofs), 0 `sorry`, `#print axioms` audited |
+| **1. Lean 4 Specification** | `spec/lean/ZevmSpec/` (`--wfail`, Lean `4.32.0`) | Consensus math (53), Forkchoice (55), single-frame EVM/MODEXP/CLZ (41), FlatDB/LayerTree/History (24), P2P `eth/69`/ForkId/SnapSync (22), PathTrie/HalfPath/EIP-1186 (18), LSM Bloom/WAL (16), RLP/tx encoding (11) | **240 theorems**, 0 `sorry`, 0 custom axioms (`#print axioms` audited) + **110,000 Zig↔Lean differential vectors** (0 divergences) |
+| **2. Bit-Precise Dual-Solver SMT-LIB2** | `verify/smt/run_smt_suite.py` + `verify/smt/model_pins.json` | EIP-1559, EIP-4844/7918 blob fees, EIP-7623 calldata floor, FlatDB/History, PathTrie/HalfPath, LSM Bloom/WAL/Compaction, DiskChainStore reorg sweep, Pre-Merge/DAO, P2P `eth/69`/ForkId, Era1 e2store, TxPool ordering, Engine API framing | **121 theorems** (**201 / 201** queries = 121 theorem proofs + 80 vacuity checks) PASS on **Bitwuzla `0.11.1` / Z3 `5.4.1`**; **90 SHA-256 Zig source-body pins** guard against spec drift |
+| **3. Compiled `ReleaseFast` LLVM 20 IR** | `verify/llvm/llvm_ir_verify.py` + `verify/zig/verify_exports.zig` | Real ZEVM production kernels (`70` `export fn`s) compiled at `-OReleaseFast` to LLVM 20 SSA IR — poison/UB-freedom + bit-exact equivalence against formal specs | **35 / 35 kernel pairs PROVED** (equivalence + UB/poison-free) on **Bitwuzla** |
+| **4. Zean Zig-AIR → Lean 4** | `verify/zean/` + `verify/lean/ZevmZean/` (`okcontract/zean`) | Direct operational-semantics proofs over lowered Zig-AIR instructions (`Compiler.ZigAir.Scalar`) for ZEVM client programs (`ClientOps/Proofs.lean`) | **29 theorems**, 0 `sorry`, 0 custom axioms (`#print axioms` audited) |
+
+### Formal Scope Boundary
+
+- **Formally proved**: Pure mathematical, consensus-rule, fee/difficulty, RLP/E2Store framing, `FlatDb` layer/history indexing, `PathTrie` nibble/HP encoding, `NativeFlatKv` LSM block/bloom/compaction, txpool ordering, and Engine API framing kernels across the four layers above (bound by 90 SHA-256 source pins and 35 compiled LLVM 20 IR pairs).
+- **Verified by differential, live-network, and allocator-leak suites**: Stateful EVM opcode/precompile execution via upstream `evmts/guillotine` (64-bit default) and `evmts/guillotine-mini` (32-bit/WASM + tracing), live Ethereum Mainnet block execution against Lighthouse CL, Geth differential state-root/receipt-root equivalence, P2P snap-sync and devp2p networking, and full memory-leak freedom across **2,428+ `ReleaseSafe` tests** under `std.testing.allocator` plus **1,622 audited memory scopes / 43 FFI boundary symbols** in `MEMORY.md` (`0` issues).
 
 Individual layers can also be run directly:
 
@@ -94,11 +99,12 @@ zig build diff-fuzz-lean -Doptimize=ReleaseSafe
 zig build verify-smt
 zig build verify-ir
 zig build verify-zean
+python3 scripts/check-memory-audit.py --stats
 ```
 
-## 116 Native Fuzz Targets & Multi-Threaded Havoc Campaign
+## 117 Native Fuzz Targets & Multi-Threaded Havoc Campaign
 
-ZEVM ships **116 native `std.testing.fuzz` targets** across `src/fuzz/`, `src/safety_rpc_fuzz_test.zig`, and `tools/c_abi_fuzz_test.zig` covering:
+ZEVM ships **117 native `std.testing.fuzz` targets** (`114` in `src/` + `3` in `tools/`) across `src/fuzz/`, `src/safety_rpc_fuzz_test.zig`, and `tools/c_abi_fuzz_test.zig` covering:
 
 - **Full-node storage & trie**: `FlatDB` + `LayerTree` + reverse history differential parity against Voltaire `StateManager`, `PathTrie` HalfPath + EIP-1186 proofs, `NativeFlatKv` 12-column LSM (WAL crash/truncation, SSTable v2 binary search, Bloom zero-false-negatives, leveled compaction, chunked `deleteRange`, `pin()` snapshots), `DiskChainStore` reorgs & `BLOCKHASH` window.
 - **Sync, P2P & archives**: `Era1` e2store TLV & Snappy decoding, `FlatSnapSink` range verification & pivot adoption, `eth/69` `Status69` / `BlockRangeUpdate`, EIP-2124 `ForkId`, RLPx framing, pre-Merge difficulty & EIP-779 DAO transition.
@@ -135,6 +141,66 @@ zig build fuzz-campaign -Doptimize=ReleaseSafe -- --iters 5000 --threads 4
 - [Storage And Sync Architecture](./storage-and-sync)
 - [CI And Release Gates](../reference/ci-and-release-gates)
 - [Lighthouse Backpressure Audit](https://zevm.sh/docs/audit/)
+
+---
+Source: https://zevm.sh/docs/raw/concepts/full-node.md
+---
+
+ZEVM is a complete, embeddable Ethereum execution client written in Zig (`0.15.2`). Alongside its **Trustless Light Client** (`--mode light`) and **Local Dev / Fork / Embedded** profiles, ZEVM runs as a full disk-backed Ethereum execution node for **Mainnet**, **Sepolia**, **Hoodi**, and custom genesis networks.
+
+![ZEVM Architecture: Full Node, Trustless Light Client, and Local Dev / Fork / Embedded](/docs/diagrams/architecture-3-modes.svg)
+
+Under the hood, CLI `--mode` selects between `trusted` (Full Node and Local Dev/Fork execution) and `light` (read-only consensus-anchored proof verification). Passing `--network mainnet|sepolia|hoodi`, `--storage-engine flat_lsm`, `--engine-port`, and `--p2p-port` activates the full-node stack and automatically disables dev-only RPC mutators.
+
+## Core Subsystems
+
+| Subsystem | Source | Role in Full Node |
+| --- | --- | --- |
+| **Execution Engine** | `src/evm_backend.zig` + `.deps/guillotine` | Default 64-bit native **Guillotine** EVM backend (100% Cancun + Prague `GeneralStateTests`); `guillotine-mini` handles opcode-level tracing (`debug_trace*`) and 32-bit/WASM targets |
+| **Flat State & Reorg Tree** | `src/flat/` | Nethermind-inspired `FlatDB` with hashed `keccak256` keys, in-memory `LayerTree` (`O(diff)` unfinalized reorgs), bounded `ReadCache` (33 ns hits), and reverse-diff history (`--history-retention`) |
+| **On-Disk State Trie** | `src/pathtrie/` | HalfPath `PathTrie` addressing nodes in place (`packed_nibbles \|\| len`) with zero orphan trie garbage and parallel per-contract storage merkleization |
+| **Pure-Zig 12-Column LSM** | `src/lsm/` | `NativeFlatKv` with shared atomic cross-column `wal.log`, 10-bit/key Bloom filters, restart-point SSTable v2 blocks, 16-shard LRU block cache, lock-free `pin()` readers, lock-free background compaction, and 16-way zero-compaction L4 `BulkShardWriter` |
+| **Snap & P2P Sync** | `src/p2p/`, `src/snapsync/`, `src/era/` | `discv4` + RLPx v4 (Snappy) speaking `eth/69` (EIP-7642) with `eth/68` fallback and `snap/1`: 16-shard streaming state download, single-pass merge-join `StackTrie`, barrier-free 32-worker bottom-up `DiskHealer`, Engine ancestor backfill, and pre-Merge `.era1` import |
+| **Engine API & CL Pairing** | `src/rpc/` | HS256 JWT-authenticated Engine API (`engine_newPayloadV1`–`V5`, `engine_forkchoiceUpdatedV1`–`V4`, `engine_getPayloadV1`–`V6`, payload bodies V1–V2, blobs V1–V3) compatible with Lighthouse, Prysm, Lodestar, Nimbus, and Teku |
+| **Observability & Shadow QA** | `src/metrics.zig`, `src/otel.zig`, `src/rpc/shadow_diff.zig`, `src/mcp.zig` | Dedicated loopback observability server (`/metrics`, `/healthz`, `/readyz`, `/debug/telemetry`, `/debug/trace`, `/debug/otel`, `/debug/storage`, `/debug/shadow`), periodic OTLP/HTTP push, live Geth fail-fast shadow-diff mode, and built-in `zevm mcp` stdio server |
+
+## Storage Engine (`flat_lsm`)
+
+When `--network` or `--era1-dir` is set (or `--storage-engine flat_lsm` is passed explicitly), ZEVM uses `flat_lsm` instead of hydrating world state into RAM:
+
+![ZEVM Nethermind-Inspired flat_lsm Storage Engine](/docs/diagrams/flat-lsm-storage.svg)
+
+Key full-node guarantees:
+
+- **Zero startup RAM world-state hydration:** Warm-OS restarts reopen in `O(1)` (`212.2 ms` ready on the 20,000-account / 20,000-ERC-20-holder benchmark — **29.6× faster than Nethermind v2.3.0** with **0 blocks lost**, `pageCacheDropped: false`). Total memory stays bounded by `--cache-mb` plus unfinalized `LayerTree` diffs (keeping a 64-block unfinalized RAM tail plus cryptographically-verified persisted rewind) regardless of total on-disk database size.
+- **Lock-free background compaction:** `NativeFlatKv` runs leveled `L0 → L4` compaction on a dedicated background thread off the write path, swaps versions atomically via `MANIFEST`, and cancels cleanly on `SIGTERM`.
+- **16-way zero-compaction L4 `BulkShardWriter`:** During `snap/1` `trie_build`, 16 nibble shards (`0x0..0xf`) stream sorted 64 MiB SSTables straight into level 4 (`L4`), bypassing the WAL and `L0`–`L3` write amplification entirely.
+- **Automatic `RLIMIT_NOFILE` headroom:** On POSIX hosts, ZEVM raises its soft file-descriptor limit up to `262,144` (clamped to the OS hard limit, with a `10,240` fallback) on startup so Mainnet LSM SSTables and P2P sockets do not hit `EMFILE`.
+- **Reverse-diff historical reads:** `--history-retention <blocks|all>` (default `10064`, ~33 hours; `all` for archive; `0` to disable) stores compact pre-images in the `history` column for `O(log N)` past-block `eth_call`, `eth_getBalance`, `eth_getStorageAt`, and `debug_trace*`.
+
+## Sync Lifecycle & Live Block Execution
+
+A full node syncs to the chain tip via `--sync-mode snap` (default with `--network`) or `--sync-mode full` (executing from genesis with `--era1-dir` for pre-Merge blocks `0..15,537,393`):
+
+![ZEVM snap/1 Streaming Sync and 32-Worker DiskHealer Pipeline](/docs/diagrams/snap-sync-pipeline.gif)
+
+Once synced (`snapPhase = "synced"` and `/readyz` flips from `503` to `200 OK`), the Consensus Layer client drives canonical head progression over the JWT-authenticated Engine API (`:8551`):
+
+![ZEVM Block Execution, Telemetry, and Live Geth Shadow-Diff Pipeline](/docs/diagrams/block-execution-observability.gif)
+
+## Zero-Byte Light-Client Isolation
+
+Every full-node subsystem (`src/flat/`, `src/pathtrie/`, `src/lsm/`, `src/chainstore/`, `src/snapsync/`, `src/era/`, `src/prewarm/`, `src/p2p/`, `src/metrics.zig`, `src/rpc/shadow_diff.zig`, `src/mcp.zig`) is strictly gated at compile time out of `zevm-light.wasm` (`-Dlight-only-wasm`), enforced by `tools/wasm_light_guard.mjs` and `zig build arch-purity-check`.
+
+## Where To Go Next
+
+- Quickstart: [Run A Full Node](../quickstart/run-full-node)
+- Quickstart: [Observability, Tracing & Shadow Diff](../quickstart/observability-and-shadow-diff)
+- Quickstart: [Native MCP Server & Agent Skill](../quickstart/mcp-and-agent-skill)
+- Deep Dive: [Storage And Sync Architecture](./storage-and-sync)
+- Deep Dive: [P2P Sync](./p2p-sync)
+- Reference: [Full-Node Configuration](../reference/configuration/full-node)
+- Benchmarks: [Cross-Client Benchmarks vs Nethermind, Reth & Geth](../reference/benchmarks)
 
 ---
 Source: https://zevm.sh/docs/raw/concepts/light-mode.md
@@ -268,28 +334,27 @@ For detailed internal semantics (checkpoint-age policy, persisted-checkpoint han
 Source: https://zevm.sh/docs/raw/concepts/method-support-by-mode.md
 ---
 
-Use this matrix to choose the right mode. This page is a summary of the normative contract sources in `docs/specs/prd.md` and `docs/specs/json-rpc-contract.md`.
+Use this matrix to choose the right ZEVM profile (**Full Node**, **Local Dev / Fork Node**, or **Trustless Light Client**). This page summarizes the normative contract sources in `docs/specs/prd.md` and `docs/specs/json-rpc-contract.md`.
 Use JSON-RPC reference pages for exact method signatures, params, payloads, and errors.
 
 ## Capability Matrix
 
-| Capability family | Trusted mode | Light mode | Method details |
-| --- | --- | --- | --- |
-| Core reads (`eth_chainId`, `eth_blockNumber`, account/code/storage/nonce reads, trusted batch storage reads) | yes | yes for the light subset (`eth_chainId` always; proof-backed account/code/storage/nonce reads and `eth_blockNumber` require `ready = true`; proof-backed numeric selectors are limited to block `0` plus the retained verified-history window); trusted batch storage reads are not in the light subset | [Core Reads](../reference/json-rpc/core-reads), [Verified Light-Mode Reads](../reference/json-rpc/verified-light-mode-reads) |
-| Simulation and execution testing | yes | proof-backed `eth_call`, `eth_estimateGas`, and `eth_createAccessList` | [Simulation](../reference/json-rpc/simulation), [Unsupported And Deferred](../reference/json-rpc/unsupported-and-deferred) |
-| Transaction submission and mining | yes | signed envelope relay with `eth_sendRawTransaction` | [Transactions And Mining](../reference/json-rpc/transactions-and-mining) |
-| Fee quotes | yes | `eth_gasPrice`, `eth_maxPriorityFeePerGas`, and `eth_blobBaseFee` | [Core Reads](../reference/json-rpc/core-reads) |
-| Compatibility utilities (`web3_*`, `net_*`, `eth_mining`, `eth_syncing`, `eth_protocolVersion`) | yes | no (`-32010`) | [JSON-RPC Overview](../reference/json-rpc/overview) |
-| Txpool introspection (`txpool_content`, `txpool_contentFrom`, `txpool_status`, `txpool_inspect`) | yes | no (`-32010`) | [Transactions And Mining](../reference/json-rpc/transactions-and-mining) |
-| Block, transaction, receipt, and log queries | yes | authenticated `eth_getBlockByNumber`, `eth_getBlockByHash`, `eth_getTransactionByHash`, `eth_getBlockReceipts`, `eth_getTransactionReceipt`, and `eth_getLogs` | [Blocks, Receipts, And Logs](../reference/json-rpc/blocks-receipts-and-logs) |
-| ZEVM trusted namespace (`zevm_*` except `zevm_lightSyncStatus`) | yes | no | [ZEVM Controls](../reference/json-rpc/dev-controls) |
-| ZEVM light namespace (`zevm_lightSyncStatus`) | no | yes | [Verified Light-Mode Reads](../reference/json-rpc/verified-light-mode-reads) |
-| Trusted compatibility aliases (`anvil_*`, selected `hardhat_*`, selected `evm_*`) | yes | no | [ZEVM Controls](../reference/json-rpc/dev-controls), [Transactions And Mining](../reference/json-rpc/transactions-and-mining) |
-| Optional Engine API listener (`engine_*`) | yes, only when enabled at trusted startup | no (`-32010`) | [Trusted-Mode Configuration](../reference/configuration/trusted-mode#engine-api-listener) |
-| Filter lifecycle (`eth_newFilter`, `eth_newBlockFilter`, `eth_newPendingTransactionFilter`, `eth_getFilterChanges`, `eth_getFilterLogs`, `eth_uninstallFilter`) | yes | no (`-32010`) | [Blocks, Receipts, And Logs](../reference/json-rpc/blocks-receipts-and-logs) |
-| Subscriptions (`eth_subscribe`, `eth_unsubscribe`) | WebSocket only | WebSocket only: `newHeads` and `logs`; `newPendingTransactions` returns `-32010` | [JSON-RPC Overview](../reference/json-rpc/overview) |
-| WebSocket transport | Supported | Supported | [JSON-RPC Overview](../reference/json-rpc/overview) |
-| Historical tracing | Supported | `-32010` | [Simulation](../reference/json-rpc/simulation) |
+| Capability family | Full Node (`trusted` + `--engine-port` / P2P) | Local Dev / Fork (`trusted`, loopback, no Engine API) | Trustless Light Client (`--mode light`) | Method details |
+| --- | --- | --- | --- | --- |
+| Core reads (`eth_chainId`, `eth_blockNumber`, account/code/storage/nonce, `eth_getProof`, `eth_getStorageValues`) | yes (disk-backed `flat_lsm` + reverse-diff history) | yes | proof-backed subset (`eth_chainId` always; `eth_blockNumber` + account/code/storage/nonce require `ready = true`; `eth_getProof` and `eth_getStorageValues` return `-32010`) | [Core Reads](../reference/json-rpc/core-reads), [Verified Light-Mode Reads](../reference/json-rpc/verified-light-mode-reads) |
+| Simulation & execution testing (`eth_call`, `eth_estimateGas`, `eth_createAccessList`, `eth_simulateV1`, `testing_buildBlockV1`) | yes (except `testing_buildBlockV1` disabled when Engine API active) | yes | proof-backed `eth_call`, `eth_estimateGas`, `eth_createAccessList` (`eth_simulateV1`, `testing_buildBlockV1` return `-32010`) | [Simulation](../reference/json-rpc/simulation), [Unsupported And Deferred](../reference/json-rpc/unsupported-and-deferred) |
+| Transaction submission & mining | `eth_sendRawTransaction` + P2P gossip (CL drives blocks) | yes (managed dev wallet + auto/manual/interval mining) | signed envelope relay via `eth_sendRawTransaction` | [Transactions And Mining](../reference/json-rpc/transactions-and-mining) |
+| Fee quotes (`eth_gasPrice`, `eth_maxPriorityFeePerGas`, `eth_blobBaseFee`, `eth_feeHistory`) | yes | yes | yes (up to 64 verified headers) | [Core Reads](../reference/json-rpc/core-reads) |
+| Compatibility utilities (`web3_*`, `net_*`, `eth_mining`, `eth_syncing`, `eth_protocolVersion`, `admin_nodeInfo`) | yes | yes | no (`-32010`) | [JSON-RPC Overview](../reference/json-rpc/overview) |
+| Txpool introspection (`txpool_content`, `txpool_contentFrom`, `txpool_status`, `txpool_inspect`) | yes | yes | no (`-32010`) | [Transactions And Mining](../reference/json-rpc/transactions-and-mining) |
+| Block, transaction, receipt, and log queries | yes | yes | authenticated `eth_getBlockByNumber`, `eth_getBlockByHash`, `eth_getTransactionByHash`, `eth_getBlockReceipts`, `eth_getTransactionReceipt`, `eth_getLogs` | [Blocks, Receipts, And Logs](../reference/json-rpc/blocks-receipts-and-logs) |
+| Engine API (`engine_newPayloadV1`–`V5`, `engine_forkchoiceUpdatedV1`–`V4`, `engine_getPayloadV1`–`V6`, bodies, blobs) | **yes** (JWT-authenticated `:8551`) | opt-in | no (`-32010`) | [Full-Node Configuration](../reference/configuration/full-node#engine-api-flags-consensus-layer-pairing), [Trusted-Mode Configuration](../reference/configuration/trusted-mode#engine-api-listener) |
+| Read-only observability RPCs (`zevm_telemetry`, `zevm_chromeTrace`, `zevm_otelTrace`, `zevm_storageStats`, `zevm_syncStatus`, `zevm_shadowDiffStatus`) | yes on loopback `--host` (or via `--metrics-port`) | yes on loopback `--host` | yes on loopback `--host` | [Observability, Tracing & Shadow Diff](../quickstart/observability-and-shadow-diff) |
+| Dev controls & compatibility aliases (`anvil_*`, `hardhat_*`, `evm_*`, `tevm_*`, mutating `zevm_*`) | **disabled** (`-32601` when Engine API or non-loopback `--host` is active) | **yes** (loopback only) | no (`-32010`) | [ZEVM Controls](../reference/json-rpc/dev-controls), [Transactions And Mining](../reference/json-rpc/transactions-and-mining) |
+| Light readiness/status (`zevm_lightSyncStatus`) | no (`-32010`) | no (`-32010`) | **yes** | [Verified Light-Mode Reads](../reference/json-rpc/verified-light-mode-reads) |
+| Filter lifecycle (`eth_newFilter`, `eth_newBlockFilter`, `eth_newPendingTransactionFilter`, `eth_getFilterChanges`, `eth_getFilterLogs`, `eth_uninstallFilter`) | yes | yes | no (`-32010`) | [Blocks, Receipts, And Logs](../reference/json-rpc/blocks-receipts-and-logs) |
+| Subscriptions (`eth_subscribe`, `eth_unsubscribe`) | WebSocket: `newHeads`, `logs`, `newPendingTransactions` | WebSocket: `newHeads`, `logs`, `newPendingTransactions` | WebSocket: `newHeads`, `logs` (`newPendingTransactions` returns `-32010`) | [JSON-RPC Overview](../reference/json-rpc/overview) |
+| Historical tracing (`debug_traceTransaction`, `debug_traceBlockBy*`, `debug_traceCall`) | yes (struct, `callTracer`, `prestateTracer`) | yes | no (`-32010`) | [Simulation](../reference/json-rpc/simulation) |
 
 ## Selector And Readiness Rules
 
@@ -315,97 +380,239 @@ Use JSON-RPC reference pages for exact method signatures, params, payloads, and 
 - Reference: [Configuration Overview](../reference/configuration/overview)
 
 ---
+Source: https://zevm.sh/docs/raw/concepts/multi-chain.md
+---
+
+ZEVM provides **EVM execution profiles for 20 chains (35 mainnet and testnet networks)** backed directly by [Guillotine's](https://github.com/evmts/guillotine) comptime `ChainSpec` registry (`src/chains.zig`), mapped onto **8 deduplicated comptime `ExecutionClass` instantiations**. Both CLI operators and Zig library embedders get chain-specific gas schedules, code-size limits, disabled precompiles, and native chain precompile overrides with **zero runtime chain checks on the hot path**.
+
+> **Scope note (v0.2.0):** Multi-chain support covers **EVM execution semantics** (chain IDs, hardfork defaults, bytecode/initcode size limits, cold-access gas schedules, disabled precompiles, and chain precompile overrides). Chain-specific L2 rollup derivation pipelines, non-Ethereum deposit transaction envelopes (e.g. OP Stack `0x7E` deposits), and custom chain consensus/sequencer rules are outside the v0.2.0 execution-profile scope.
+
+## How Zero-Cost Comptime Specialization Works
+
+```
+                 ┌───────────────────────────────────────────┐
+                 │  Guillotine ChainSpec Registry (20 Chains │
+                 │  / 35 Networks, resolved at comptime)     │
+                 └─────────────────────┬─────────────────────┘
+                                       │
+            ┌──────────────────────────┴──────────────────────────┐
+            ▼                                                     ▼
+   Zig Library Embedder                                    CLI Runtime (`zevm --chain`)
+   ChainNode(.monad)                                       MultiChainReusableEvm
+   ConfiguredNode(.{ .chain = .polygon }, .{})             8 deduplicated ExecutionClass
+   ───────────────────────────────────────────             specializations (lazy-init)
+   • Compiles ONLY that chain's Evm(EvmConfig)             • ethereum / op_stack / polygon
+   • 0 runtime branches on opcode dispatch                 • monad / bsc / hyperevm
+   • Chain limits/costs folded into constants              • tempo / avalanche (~15 MB total)
+   • 0 bytes added to zevm-light.wasm                      • 0 overhead on Ethereum Mainnet
+```
+
+1. **Zig embedders (`ChainNode(comptime chain)` / `ChainReusableEvm(comptime chain)`)**:
+   Every chain execution parameter — `max_bytecode_size`, `max_initcode_size`, `cold_account_access_cost`, `cold_sload_cost`, `forbid_create_in_delegated`, disabled precompiles (e.g., Polygon disabling KZG `0x0A`), and custom chain precompile tables (e.g., HyperEVM's 28 precompiles, Monad's 7, BSC's 6, OP Stack Isthmus/Jovian's 5, Avalanche/Flare's Granite `0x100` P256VERIFY at 6,900 gas on Cancun) — is folded into a single `guillotine.Evm(evmConfigFor(chain, null))` type at compile time.
+2. **CLI runtime (`zevm --chain <name>`) — 8 Deduplicated Execution Classes**:
+   All 35 networks map onto **8 deduplicated comptime `ExecutionClass` EVM instantiations**, lazy-initialized only when selected, keeping the `ReleaseFast` binary at **~15 MB** with zero overhead for Ethereum Mainnet:
+   - `ethereum` (standard L1 EVM rules, distinct `chainId`/block limits/fork defaults): `ethereum`, `base`, `arbitrum-one`, `arbitrum-nova`, `gnosis`, `gnosis-chiado`, `mantle`, `mantle-sepolia`, `cronos`, `cronos-testnet`, `plasma`, `plasma-testnet`, `arc`, `arc-testnet`
+   - `op_stack` (5 OP Stack Isthmus/Jovian precompile overrides including `0x100` P256VERIFY at 3,450 gas): `op-mainnet`, `op-sepolia`, `ink`, `ink-sepolia`, `worldchain`, `worldchain-sepolia`, `xlayer`, `xlayer-testnet`
+   - `polygon` (32 KiB max bytecode, KZG `0x0A` disabled): `polygon`, `polygon-amoy`
+   - `monad` (128 KiB bytecode / 256 KiB initcode, 10,100 cold `BALANCE` / 8,100 cold `SLOAD`, 7 precompile overrides, forbids `CREATE` in EIP-7702): `monad`, `monad-testnet`
+   - `bsc` (6 BEP precompile overrides including `0x69` Tendermint secp256k1 recover & BEP-126 BLST): `bsc`, `bsc-chapel`
+   - `hyperevm` (28 HyperCore precompile overrides, 5× `ECRECOVER` gas): `hyperevm`, `hyperevm-testnet`
+   - `tempo` (Prague/Osaka `MODEXP` pricing + chain precompile override): `tempo`, `tempo-moderato`
+   - `avalanche` (Granite `0x100` P256VERIFY at 6,900 gas on Cancun): `avalanche`, `avalanche-fuji`, `flare`
+3. **Strict tracing parity**:
+   Ethereum-class networks route through `guillotine_backend.ReusableEvm` with dynamic hardfork dispatch and opcode-level inspector tracing (`debug_trace*`). Non-Ethereum specialized execution classes return `error.UnsupportedChainInspector` if an opcode inspector is attached, rather than silently falling back to Ethereum gas or precompile rules.
+4. **WASM / 32-bit light-client isolation**:
+   On `!evm_backend.guillotine_supported` targets (`wasm32`), `src/chains.zig` compiles only the lightweight `ChainId` enum and verified metadata lookup table (tested for 35/35 parity against comptime `effectiveSpecFor`) — adding **zero bytes** of Guillotine code to `zevm-light.wasm`.
+
+## CLI Usage
+
+List all 35 supported networks with their chain IDs, native symbols, default hardforks, max bytecode sizes, block gas limits, cold access gas costs, and precompile override counts:
+
+```bash
+zevm --list-chains
+```
+
+Launch ZEVM specialized for any supported chain (case-insensitive, accepts canonical kebab-case, `snake_case`, and common ecosystem aliases like `optimism`, `arbitrum`, `matic`, `bnb`, `avax`, `xdai`, `hyperliquid`):
+
+```bash
+# Monad Mainnet (128 KiB bytecode, 256 KiB initcode, 10,100 cold BALANCE / 8,100 cold SLOAD)
+zevm --chain monad --port 8545
+
+# Polygon PoS (32 KiB bytecode, EIP-4844 / KZG 0x0A disabled)
+zevm --chain polygon --port 8545
+
+# Base / OP Stack / HyperEVM / BSC / Avalanche / Tempo
+zevm --chain base --port 8545
+zevm --chain hyperevm --port 8545
+zevm --chain bsc --port 8545
+```
+
+You can also specify `"chain": "monad"` (or any chain name/alias) inside a JSON configuration file passed to `--config`.
+
+## Zig Library Embedding
+
+Parameterize a node at compile time with `zevm.ChainNode(comptime chain)` or `zevm.NodeBuildConfig.forChain(comptime chain)`:
+
+```zig
+const std = @import("std");
+const zevm = @import("zevm");
+
+pub fn main() !void {
+    var gpa = std.heap.GeneralPurposeAllocator(.{}){};
+    defer _ = gpa.deinit();
+
+    // Compiles ONLY Monad's comptime-specialized Guillotine EVM:
+    // 128 KiB max code, 10,100 cold BALANCE, 8,100 cold SLOAD, forbid CREATE in EIP-7702.
+    var node = try zevm.ChainNode(.monad).init(gpa.allocator(), .{});
+    defer node.deinit();
+
+    const chain_id = node.runtime().chain_id; // 143
+    _ = chain_id;
+}
+```
+
+Or use `zevm.chains.ChainReusableEvm(.polygon)` directly for standalone comptime-specialized EVM execution without starting a full node.
+
+## Supported 20 Chains (35 Networks)
+
+| Chain | Network Names (`--chain`) | Chain ID(s) | Symbol | Default Fork | Notable Comptime Differences |
+| --- | --- | --- | --- | --- | --- |
+| **Ethereum** | `ethereum` (`eth`, `mainnet`) | `1` | `ETH` | `OSAKA` | Canonical L1 reference (`24 KiB` code, `2600/2100` cold) |
+| **Base** | `base` | `8453` | `ETH` | `OSAKA` | OP Stack (`150M` gas limit, `200 ms` blocks) |
+| **OP Mainnet** | `op-mainnet`, `op-sepolia` (`op`, `optimism`) | `10`, `11155420` | `ETH` | `PRAGUE` | OP Stack Isthmus precompiles (`P256VERIFY` + BN254/BLS) |
+| **Arbitrum One** | `arbitrum-one` (`arb`, `arbitrum`) | `42161` | `ETH` | `PRAGUE` | Arbitrum Orbit Nitro (`250 ms` blocks) |
+| **Arbitrum Nova** | `arbitrum-nova` | `42170` | `ETH` | `PRAGUE` | AnyTrust Orbit (`250 ms` blocks) |
+| **Polygon PoS** | `polygon`, `polygon-amoy` (`matic`) | `137`, `80002` | `POL` | `OSAKA` | `32 KiB` max bytecode, KZG `0x0A` disabled |
+| **Monad** | `monad`, `monad-testnet` | `143`, `10143` | `MON` | `PRAGUE` | `128 KiB` code / `256 KiB` initcode, `10100/8100` cold gas, 7 precompile overrides, forbids `CREATE` in EIP-7702 |
+| **BNB Smart Chain** | `bsc`, `bsc-chapel` (`bnb`) | `56`, `97` | `BNB` | `OSAKA` | `140M` gas limit, 6 BEP precompile overrides (incl. BEP-126 BLST `0x66`) |
+| **HyperEVM** | `hyperevm`, `hyperevm-testnet` (`hyper`, `hyperliquid`) | `999`, `998` | `HYPE` | `CANCUN` | 28 HyperCore read/write precompile overrides |
+| **Avalanche C-Chain** | `avalanche`, `avalanche-fuji` (`avax`, `fuji`) | `43114`, `43113` | `AVAX` | `CANCUN` | Granite `0x100` `P256VERIFY` precompile override |
+| **Flare** | `flare` | `14` | `FLR` | `CANCUN` | `0x100` precompile override |
+| **Gnosis** | `gnosis`, `gnosis-chiado` (`xdai`) | `100`, `10200` | `xDAI` | `OSAKA` | `17M` gas limit, `5s` blocks |
+| **Mantle** | `mantle`, `mantle-sepolia` | `5000`, `5003` | `MNT` | `OSAKA` | High gas-limit OP Stack (`200B` gas limit) |
+| **Cronos** | `cronos`, `cronos-testnet` | `25`, `338` | `CRO` | `PRAGUE` | `60M` gas limit |
+| **Plasma** | `plasma`, `plasma-testnet` | `9745`, `9746` | `XPL` | `PRAGUE` | `36M` gas limit, `1s` blocks |
+| **Arc** | `arc`, `arc-testnet` | `5042`, `5042002` | `USDC` | `OSAKA` | Native `USDC` gas, `500 ms` blocks |
+| **Tempo** | `tempo`, `tempo-moderato` | `4217`, `42431` | `USD` | `OSAKA` | `500M` gas limit, 1 chain precompile override |
+| **Ink** | `ink`, `ink-sepolia` | `57073`, `763373` | `ETH` | `PRAGUE` | OP Stack Isthmus (5 precompile overrides) |
+| **World Chain** | `worldchain`, `worldchain-sepolia` (`world`) | `480`, `4801` | `ETH` | `PRAGUE` | OP Stack Isthmus (`100M` gas limit, 5 precompile overrides) |
+| **X Layer** | `xlayer`, `xlayer-testnet` (`x-layer`) | `196`, `1952` | `OKB` | `PRAGUE` | OP Stack Isthmus (`210M` gas limit, 5 precompile overrides) |
+
+## Verification
+
+Unit and live-execution tests in `src/chains.zig`, `src/node/node.zig`, and `src/cli.zig` verify:
+- All **35 networks** roundtrip through `fromString`, `fromNumericId`, `canonicalName`, and `metadata`, with `wasmFallbackMetadata` tested for 35/35 exact field parity against comptime `effectiveSpecFor`.
+- **All 8 execution classes** run live positive and negative execution probes (plus `MultiChainReusableEvm` differential parity):
+  - `ethereum` / `base`: dynamic hardfork dispatch & EIP-170 `24 KiB` limit.
+  - `op_stack` (`op-mainnet` / `ink`): `0x100` `P256VERIFY` succeeds at `3,450` gas and OOGs at `3,449` gas (also verified end-to-end through `ChainNode(.op_mainnet)`).
+  - `polygon`: deploys `30 KiB` runtime bytecode and disables KZG point evaluation (`0x0A`) at runtime.
+  - `monad`: charges exact cold `BALANCE` (`10,100`) and cold `SLOAD` (`8,100`) gas (`+13,500` gas delta vs Ethereum), deploys `30 KiB` runtime bytecode, and rejects opcode inspectors with `error.UnsupportedChainInspector`.
+  - `hyperevm`: charges 5× `ECRECOVER` gas (OOGs at `10,000` gas) and rejects invalid HyperCore `0x800` input.
+  - `tempo`: enforces Prague `200`-gas vs Osaka `500`-gas `MODEXP` minimum and disabled `0x100`.
+  - `avalanche`: executes Granite `0x100` `P256VERIFY` on Cancun at `6,900` gas and OOGs at `6,899` gas.
+  - `bsc`: executes `0x69` Tendermint secp256k1 recovery and rejects deprecated `0x64`.
+- CLI `--list-chains`, `--chain` presets/aliases, and invalid/missing value handling are covered by unit tests in `src/cli.zig`.
+
+---
 Source: https://zevm.sh/docs/raw/concepts/p2p-sync.md
 ---
 
-ZEVM speaks `eth/69` (EIP-7642 `Status69`, `BlockRangeUpdate`, bloom-less receipts) with automatic `eth/68` fallback over RLPx. Devp2p starts when you pass `--p2p-port`, `--bootnodes`, `--max-peers`, `--snap`, or `--fork-policy`. `snap/1` is advertised and served with `--snap` (and enabled automatically by `--network` snap sync).
+ZEVM speaks **`eth/69`** (EIP-7642 `Status69`, `BlockRangeUpdate`, bloom-less receipts) with automatic **`eth/68`** fallback and **`snap/1`** over RLPx v4 (EIP-8, Snappy) and `discv4` UDP discovery. Devp2p starts whenever you pass `--p2p-port`, `--bootnodes`, `--max-peers`, `--snap`, or `--fork-policy`.
+
+![ZEVM snap/1 Streaming Sync and 32-Worker DiskHealer Pipeline](/docs/diagrams/snap-sync-pipeline.gif)
 
 ```bash
-zevm --p2p-port 30303 --bootnodes enode://<node-id>@127.0.0.1:30304
+./zig-out/bin/zevm \
+  --network mainnet \
+  --datadir /data/zevm/mainnet \
+  --storage-engine flat_lsm \
+  --sync-mode snap \
+  --p2p-port 30303 \
+  --max-peers 80 \
+  --snap \
+  --engine-host 127.0.0.1 --engine-port 8551 --authrpc.jwtsecret /data/zevm/jwt.hex \
+  --metrics-host 127.0.0.1 --metrics-port 6060
 ```
 
 | Flag | Config key | Default | Effect |
 | --- | --- | --- | --- |
-| `--snap` | `mode.trusted.p2p.snap` (boolean) | `false` | Advertise `snap/1` and serve state ranges. |
-| `--fork-policy <extend-only\|longest-chain>` | `mode.trusted.p2p.forkPolicy` (string) | `extend-only` | Whether peers may reorg the local tip. |
+| `--p2p-port <u16>` | `mode.trusted.p2pPort` | off (`30303` when P2P active) | TCP RLPx + UDP `discv4` listening port |
+| `--max-peers <u32>` | `mode.trusted.maxPeers` | `25` | Maximum concurrent devp2p peers (`80` recommended for Mainnet snap sync) |
+| `--sync-mode <snap\|full>` | `mode.trusted.syncMode` | `snap` with `--network`, else `full` | Selects `snap/1` flat state sync or genesis-to-head full execution (`--era1-dir`) |
+| `--snap` | `mode.trusted.p2p.snap` | `false` | Advertise `snap/1` and serve state ranges to peers (auto-active during `--sync-mode snap`) |
+| `--bootnodes <enode,...>` | `mode.trusted.bootnodes` | preset bootnodes | Comma-separated `enode://` URLs; replaces `--network` defaults |
+| `--fork-policy <extend-only\|longest-chain>` | `mode.trusted.p2p.forkPolicy` | `extend-only` | Whether peers may reorg the local tip when no Consensus Client is attached |
 
-Both are trusted-mode flags; light mode rejects them. A CLI flag overrides the config file.
+All P2P flags are trusted-mode only; light mode rejects them at startup.
 
-```json
-{ "mode": { "trusted": { "p2pPort": 30303, "p2p": { "snap": true, "forkPolicy": "extend-only" } } } }
-```
+## `snap/1` Streaming Sync Lifecycle & Phases
 
-## Block Download
+When `--sync-mode snap` is active on `--storage-engine flat_lsm`, ZEVM's disk-streaming syncer (`src/p2p/snap_stream_sync.zig`) progresses through explicit observable phases exposed on `/healthz`, `/readyz`, and Prometheus (`zevm_snap_phase`):
 
-One downloader coordinates every connected peer.
+| Phase (`snapPhase`) | `/readyz` | What Happens |
+| --- | --- | --- |
+| `idle` | `200` (if not syncing) | Initial state before snap sync starts (or when `--sync-mode full` is used) |
+| `waiting_peers` | `503` | Connects over `discv4`/RLPx until `snap/1`-capable peers provide a verifiable pivot header |
+| `accounts` | `503` | 16 parallel nibble shards (`0x0..0xf`) stream `GetAccountRange` replies, verify boundary Merkle proofs against the pivot state root, persist slim RLP accounts directly into `.accounts`, and checkpoint shard cursors |
+| `storage_and_code` | `503` | Streams contract storage slots (`GetStorageRanges`, repivot-tolerant) into `.storage` and missing contract bytecodes (`GetByteCodes`) into `.code` with bounded RAM |
+| `trie_build` | `503` | Single-pass merge-join over `.accounts` and `.storage` (16 cursors instead of 30M+ per-contract iterators) runs 16-way parallel `StackTrie` (`src/p2p/snap_parallel_trie.zig`) and streams sorted 64 MiB SSTables straight into `L4` via `BulkShardWriter` — zero WAL writes, zero `L0`–`L3` compaction amplification, plus `snap:trie_built` resume marker |
+| `healing` | `503` | Runs the barrier-free **32-worker streaming `DiskHealer`** (`src/p2p/snap_disk_heal.zig`) + 16-way parallel missing-bytecode healing until local `PathTrie` root matches the active pivot state root |
+| `adopting` | `503` | Atomically adopts the verified pivot header + ancestor headers via `adoptSnapPivot`, advancing `meta.persisted` with zero preimage gap |
+| `synced` | `200 OK` | State is complete and verifiable at the pivot; Consensus Layer Engine API or `eth/69` block downloader executes forward from `pivot + 1` |
+| `error` | `503` | Unrecoverable sync failure surfaced in stderr logs and `/readyz` |
 
-| Step | What happens |
+### Barrier-Free 32-Worker Streaming `DiskHealer`
+
+When the network advances faster than initial account/storage download, `StreamSyncer` proactively re-pivots to a newer block and `DiskHealer` reconciles only the changed subtrees:
+
+- **32 concurrent `GetTrieNodes` workers (2.5 s trie timeout):** Mixes account trie and multi-contract storage trie pathsets in batches up to 256 nodes (512 KiB max response), skipping every unchanged subtree in `O(1)` by hash comparison.
+- **Strict bottom-up `InflightParent` commits:** Parent trie nodes remain held in memory (`InflightParent`) until **every** non-matching child subtree has completely healed and committed to `.trie_accounts` / `.trie_storage`. A repivot or process crash can never persist a parent hash that falsely masks unhealed descendants on a later healing pass.
+- **Hash-matched partial replies & orphan cleanup:** Replies are verified by `keccak256` so partial peer skips never discard valid nodes; deleted subtrees have orphan descendants purged cleanly.
+- **Crash-safe resumable healing:** Pending storage tries (`snap:hst:`) and missing bytecodes (`snap:hcd:`) persist atomically in `.meta` alongside `snap:trie_built`, so restarts resume cleanly without redoing completed phases.
+- **16-way parallel missing bytecode healing:** Contract code hashes discovered during `trie_build` or `healing` are fetched concurrently across 16 workers with live progress telemetry.
+
+## Snap Serving (`--snap`)
+
+ZEVM answers `GetAccountRange`, `GetStorageRanges`, `GetByteCodes`, and `GetTrieNodes` directly from `FlatDB` (`src/p2p/snap_flat_serve.zig`). Replies include canonical boundary Merkle proofs and stay bounded under `512 KiB`. Requests for unretained state roots receive the standard empty `snap/1` reply so requesting peers advance to a newer pivot.
+
+## Multi-Peer Block Download (`eth/69` & `eth/68`)
+
+One downloader coordinates every connected peer for full sync and catch-up:
+
+| Step | What Happens |
 | --- | --- |
-| Target | The downloader follows the peer with the highest head. |
-| Common ancestor | It bisects that peer for the highest block both chains share. |
-| Headers | Disjoint header ranges go to idle peers. Ranges arrive in any order and are verified top-down against the target hash. |
-| Bodies | Disjoint body batches go to idle peers. A body must match its header's transactions root, ommers hash, and withdrawals root. |
-| Import | Blocks are executed and imported in ascending order. |
+| Target | Follows the peer with the highest head (or the Consensus Layer once Engine API forkchoice arrives) |
+| Common ancestor | Bisects the peer for the highest block both chains share |
+| Headers | Dispatches disjoint header ranges to idle peers and verifies top-down hash linkage |
+| Bodies | Dispatches disjoint body batches and verifies transactions root, ommers hash, and withdrawals root |
+| Import | Executes and commits blocks in ascending order via Guillotine + `FlatDB` |
 
 ### Who Chooses The Head
 
-The local canonical tip is the authority. Peers extend it; they do not replace it.
-
-| Situation | What ZEVM does |
+| Situation | What ZEVM Does |
 | --- | --- |
-| A peer's chain contains the local head and is longer | Downloads and imports the missing blocks. |
-| A peer is on another branch, even a longer one | Keeps its head. The peer stays connected and is not penalized. |
-| The Engine API has issued a forkchoice | Stops following peers. The consensus client owns the head; peers serve data and ancestor backfill. |
+| A peer extends the local head | Downloads, executes, and imports the missing blocks |
+| A peer advertises a competing branch (`extend-only` default) | Keeps local canonical head; peer stays connected without penalty |
+| Engine API has issued a `forkchoiceUpdated` | Stops following peer heads; the Consensus Layer owns the head while peers serve ancestor backfill and tx gossip |
+| `--fork-policy longest-chain` (no CL attached) | Adopts a longer valid peer chain, never reorging below the finalized block |
 
-`--fork-policy longest-chain` lets a network without a consensus client adopt a longer fork. It never reorgs below the finalized block.
+### Peer Scoring
 
-### How A Session Ends
+- Invalid/unverifiable data lowers peer score and bans for 60 s at threshold.
+- Three consecutive timeouts disconnect the peer (no ban; immediate reconnect allowed).
+- Local storage/memory failures are never charged against peers.
 
-| Outcome | Meaning |
-| --- | --- |
-| `completed` | Every block up to the target was imported. |
-| `unavailable` | Data was still needed and no connected peer could serve it. |
-| `diverged` | The target is on another branch. |
-| `invalid_chain` | A block of the advertised chain failed validation. |
-| `local_failure` | The node itself failed to import (memory, storage). |
+## Engine API Ancestor Backfill
 
-The download loop runs until shutdown. After any outcome it waits for the next usable peer head.
+When `engine_newPayloadV*` or `engine_forkchoiceUpdatedV*` references a block whose ancestors ZEVM does not yet hold, ZEVM backfills the missing ancestor chain from connected devp2p peers, verifies linkage and body roots, executes and commits them, and then validates the target payload. While backfill is in progress (or if no peer serves the ancestors), Engine API returns `SYNCING`.
 
-### How Peers Are Treated
+## Related Pages
 
-| Peer behavior | Result |
-| --- | --- |
-| Sends data that fails verification | Loses score; banned for 60 seconds at the threshold. |
-| Does not answer three requests in a row | Disconnected, not banned. It can reconnect at once. |
-| Lacks the requested blocks or answers from another branch | Left out of the current session only. |
-
-A local import failure is never charged to a peer.
-
-## Snap Serving
-
-ZEVM answers `GetAccountRange`, `GetStorageRanges`, `GetByteCodes`, and `GetTrieNodes` from a hashed snapshot of its head state. Replies carry boundary Merkle proofs and stay under 512 KiB.
-
-ZEVM serves the head state root and the last few head roots it was asked for. A request for any other root gets the empty reply that `snap/1` defines for unavailable state, and the client picks a newer pivot.
-
-## Snap State Sync
-
-The snap client downloads the state of a pivot block and proves every reply:
-
-- account ranges against the pivot state root
-- storage ranges against each account's storage root
-- bytecode against its code hash
-
-When the serving peer moves to a new head, the client re-pivots and keeps what it has. `GetTrieNodes` healing then walks the new trie, skips every subtree whose hash already matches, and repairs the rest. Progress is saved to disk, so a restarted sync resumes.
-
-The result is hashed flat state whose root equals the pivot header state root. On `--storage-engine flat_lsm`, `FlatSnapSink` (`src/snapsync/`, `src/p2p/snap_flat_sync.zig`) streams verified hashed account, storage, and bytecode ranges straight into `FlatDB` and `PathTrie` and atomically adopts the pivot (`adoptSnapPivot`) with **zero preimage gap**, allowing immediate EVM execution of `pivot + 1` via `--sync-mode snap`.
-
-## Engine Ancestor Backfill
-
-When `engine_newPayload` or `engine_forkchoiceUpdated` references a block whose ancestors ZEVM lacks, ZEVM fetches them from connected peers, verifies hash linkage and body roots, imports them, and then validates the payload. Without a peer that has the blocks, the payload status stays `SYNCING`.
-
-## What Is Validated
-
-These flows are tested between ZEVM nodes over loopback TCP. Interoperability with other execution clients over devp2p has not been validated.
+- [Full Node Architecture](./full-node)
+- [Run A Full Node](../quickstart/run-full-node)
+- [Storage And Sync Architecture](./storage-and-sync)
+- [Full-Node Configuration](../reference/configuration/full-node)
+- [Observability, Tracing & Shadow Diff](../quickstart/observability-and-shadow-diff)
 
 ---
 Source: https://zevm.sh/docs/raw/concepts/post-quantum.md
@@ -421,93 +628,77 @@ ZEVM aligns with Voltaire and Guillotine across Ethereum's post-quantum executio
 Source: https://zevm.sh/docs/raw/concepts/runtime-modes.md
 ---
 
-ZEVM has exactly two runtime modes:
+ZEVM powers **three distinct deployment profiles** from one pure-Zig codebase, controlled at startup by two explicit CLI `--mode` values (`trusted` and `light`):
+
+![ZEVM Architecture: Full Node, Trustless Light Client, and Local Dev / Fork / Embedded](/docs/diagrams/architecture-3-modes.svg)
 
 > Normative sources: [`docs/specs/prd.md`](https://github.com/evmts/zevm/blob/main/docs/specs/prd.md) and [`docs/specs/json-rpc-contract.md`](https://github.com/evmts/zevm/blob/main/docs/specs/json-rpc-contract.md).
 
-- `trusted`: writable local development node
-- `light`: consensus-anchored runtime with verified execution and signed transaction relay
+| Profile | CLI `--mode` | Typical Startup Flags | What It Runs |
+| --- | --- | --- | --- |
+| **Ethereum Full Node** | `trusted` (default) | `--network mainnet\|sepolia\|hoodi`, `--storage-engine flat_lsm`, `--sync-mode snap\|full`, `--engine-port 8551`, `--p2p-port 30303`, `--metrics-port 6060` | Disk-backed execution client with Guillotine EVM, `FlatDB`+`PathTrie`+`NativeFlatKv` LSM, Engine API v1–v5 + Consensus Client pairing, devp2p `eth/69`/`eth/68`/`snap/1`, and dev mutators automatically disabled |
+| **Trustless Light Client** | `light` | `--mode light`, `--network mainnet\|sepolia\|holesky\|hoodi`, `--consensus-rpc-url`, `--execution-rpc-url` | Read-only Helios-class consensus-anchored client verifying BLS sync committees and EIP-1186 MPT proofs; runs natively or as `zevm-light.wasm` (`0 bytes` of full-node code) |
+| **Local Dev / Fork / Embedded** | `trusted` (default) | `zevm` (or `--fork-url`, `--fork-follow`, `--mining`, `--datadir`, `@evmts/zevm`, `libzevm`) | Writable Anvil/Hardhat/Tevm-compatible local devnet, upstream fork overlay with rebase replay, or embedded N-API / WASM / C ABI / Zig node |
 
-Forking is configuration inside trusted mode, not a third mode.
+Forking and full-node operation are configurations inside `--mode trusted`, not separate `--mode` enum values.
 
 ## Startup Selection
 
-Mode is selected from startup inputs in this order:
+The CLI `--mode` selector is resolved from startup inputs in this order:
 
-- explicit CLI selector: `--mode trusted` or `--mode light`
-- otherwise, the config mode branch (`mode.trusted` or `mode.light`)
-- otherwise, the trusted-mode default
+1. Explicit CLI selector: `--mode trusted` or `--mode light`
+2. Otherwise, the config file branch (`mode.trusted` or `mode.light`)
+3. Otherwise, the `trusted` default
 
-Light-mode operator-facing startup inputs are `network`, `consensusRpcUrl`, and `executionRpcUrl`, with optional checkpoint controls (`checkpoint`, `checkpointDir`, `maxCheckpointAgeSeconds`, `strictCheckpointAge`).
-If operators want persisted checkpoint-source behavior, they must manage `checkpointDir/checkpoint` themselves; ZEVM does not auto-populate it.
-Proof-source internals are not user-configurable in the public contract.
+Within `trusted`, adding `--network`, `--storage-engine flat_lsm`, `--engine-port`, or `--p2p-port` activates full-node capabilities. Enabling `--engine-port` (or binding `--host` to a non-loopback address) automatically disables dev-only RPC mutators (`anvil_*`, `hardhat_*`, `evm_*`, `tevm_*`, `testing_*`, and mutating `zevm_*`).
 
-## Runtime Availability
+Light-mode operator-facing startup inputs are `network`, `consensusRpcUrl`, and `executionRpcUrl`, with optional checkpoint controls (`checkpoint`, `checkpointDir`, `maxCheckpointAgeSeconds`, `strictCheckpointAge`). Proof-source internals are not user-configurable in the public contract.
 
-- trusted mode carries the primary local dev-node surface (writes, simulation, mining, snapshots, and fork overlay controls)
-- light mode runs as a native node or a browser WASM client with an injected HTTP transport and clock
-- deferred or unsupported light-mode methods are tracked in [Unsupported And Deferred](../reference/json-rpc/unsupported-and-deferred)
-- deferred-surface promotion and phase-1 boundary/graduation criteria are canonicalized in [Specs And Process](../reference/specs-and-process#deferred-surface-promotion-and-phase-1-boundary-and-graduation-criteria)
+## Profile & Mode Boundary
 
-## Mode Boundary
-
-| Surface | Trusted mode | Light mode |
-| --- | --- | --- |
-| Core reads (`eth_chainId`, `eth_blockNumber`, account/code/storage/nonce reads) | yes | yes (limited to `eth_chainId`, `eth_blockNumber`, and proof-backed account/code/storage/nonce reads) |
-| Simulation | yes | `eth_call`, `eth_estimateGas`, and `eth_createAccessList` execute over verified state |
-| Transaction submission and mining | yes | signed transaction relay via `eth_sendRawTransaction` |
-| Block, transaction, receipt, and log queries | yes | verified block and transaction lookups, receipts, and `eth_getLogs` within verified history |
-| Fee quotes | yes | `eth_gasPrice`, `eth_maxPriorityFeePerGas`, and `eth_blobBaseFee` |
-| ZEVM trusted controls (`zevm_*` except `zevm_lightSyncStatus`) | yes | no |
-| Trusted compatibility aliases (`anvil_*`, selected `hardhat_*`, selected `evm_*`) | yes | no |
-| Light readiness/status (`zevm_lightSyncStatus`) | no | yes |
+| Surface | Full Node (`trusted` + Engine API / P2P) | Local Dev / Fork Node (`trusted`, loopback, no Engine API) | Trustless Light Client (`light`) |
+| --- | --- | --- | --- |
+| Core reads (`eth_chainId`, `eth_blockNumber`, account/code/storage/nonce, `eth_getProof`, `eth_feeHistory`) | yes (disk-backed `flat_lsm` + reverse-diff history) | yes (in-memory, fork overlay, or `--datadir`) | proof-backed subset (`eth_chainId`, `eth_blockNumber`, account/code/storage/nonce, `eth_feeHistory` over verified headers; `eth_getProof` returns `-32010`) |
+| Simulation & tracing (`eth_call`, `eth_estimateGas`, `eth_createAccessList`, `eth_simulateV1`, `debug_trace*`) | yes (local + historical pre-images) | yes | `eth_call`, `eth_estimateGas`, `eth_createAccessList` over verified state (`eth_simulateV1`, `debug_trace*` return `-32010`) |
+| Transactions & txpool | yes (P2P gossip + `eth_sendRawTransaction` + `txpool_*`) | yes (managed dev wallet + auto/manual/interval mining) | signed transaction relay via `eth_sendRawTransaction` (`txpool_*` returns `-32010`) |
+| Blocks, receipts, logs, filters & WS `eth_subscribe` | yes (`newHeads`, `logs`, `newPendingTransactions`) | yes (`newHeads`, `logs`, `newPendingTransactions`) | verified blocks, tx lookups, receipts, `eth_getLogs`, WS `newHeads` + `logs` (`newPendingTransactions` returns `-32010`) |
+| Engine API (`engine_*` on JWT `:8551`) | **yes** (`V1`–`V6`, CL-driven head + ancestor backfill) | off unless enabled | no (`-32010`; `--engine-*` rejected at startup) |
+| devp2p & `snap/1` (`:30303`) | **yes** (`eth/69`, `eth/68`, `snap/1` sync & serving) | opt-in | no (P2P flags rejected at startup) |
+| Observability server (`--metrics-port :6060`) | **yes** (`/metrics`, `/healthz`, `/readyz`, `/debug/*`) | yes | yes (reports `light_client_not_synced` until ready) |
+| Read-only observability RPCs (`zevm_telemetry`, `zevm_storageStats`, `zevm_syncStatus`, `zevm_chromeTrace`, `zevm_otelTrace`, `zevm_shadowDiffStatus`) | yes on loopback `--host` | yes on loopback `--host` | yes on loopback `--host` |
+| Dev mutators & aliases (`anvil_*`, `hardhat_*`, `evm_*`, `tevm_*`, mutating `zevm_*`) | **disabled** (`-32601` when Engine API or non-loopback `--host` is active) | **yes** (loopback only) | no (`-32010`) |
+| Light readiness/status (`zevm_lightSyncStatus`) | no (`-32010`) | no (`-32010`) | **yes** |
 
 Methods unavailable in the active mode fail with `-32010`.
 
-Compatibility alias acceptance is closed-world: accepted aliases are exactly those listed in the `Accepted aliases` columns on [ZEVM Controls](../reference/json-rpc/dev-controls#methods), [Submission Methods](../reference/json-rpc/transactions-and-mining#submission-methods), [Mining And Txpool Methods](../reference/json-rpc/transactions-and-mining#mining-and-txpool-methods), [Time And Block-Environment Methods](../reference/json-rpc/transactions-and-mining#time-and-block-environment-methods), and [Fork-Source Methods](../reference/json-rpc/transactions-and-mining#fork-source-methods).
+Compatibility alias acceptance in local dev mode is closed-world: accepted aliases are exactly those listed in the `Accepted aliases` columns on [ZEVM Controls](../reference/json-rpc/dev-controls#methods), [Submission Methods](../reference/json-rpc/transactions-and-mining#submission-methods), [Mining And Txpool Methods](../reference/json-rpc/transactions-and-mining#mining-and-txpool-methods), [Time And Block-Environment Methods](../reference/json-rpc/transactions-and-mining#time-and-block-environment-methods), and [Fork-Source Methods](../reference/json-rpc/transactions-and-mining#fork-source-methods).
 
 ## Selector Semantics
 
-| Tag or selector | Trusted mode | Light mode |
+| Tag or selector | Trusted mode (Full Node & Dev/Fork) | Light mode |
 | --- | --- | --- |
-| `latest` | current local head | latest verified optimistic execution head |
-| `pending` | alias of `latest` | unsupported |
-| `safe` | alias of `latest` | consensus-anchored safe head |
-| `finalized` | alias of `latest` | consensus-finalized head |
+| `latest` | current canonical local head | latest verified optimistic execution head |
+| `pending` | alias of `latest` | unsupported (`-32010`) |
+| `safe` | alias of `latest` on public RPC (Engine API tracks CL `safeBlockHash` in forkchoice) | consensus-anchored safe head |
+| `finalized` | alias of `latest` on public RPC (Engine API tracks CL `finalizedBlockHash` in forkchoice) | consensus-finalized head |
 | `earliest` | block `0` | block `0` |
-| numeric quantity | exact local block number | block `0`, or an exact block inside the retained verified-history window |
-
-Trusted-mode `pending`, `safe`, and `finalized` are compatibility aliases only.
+| numeric quantity | exact local block number (past blocks served via `flat_lsm` reverse-diff history) | block `0`, or an exact block inside the retained verified-history window |
 
 In light mode:
 
 - `eth_chainId` is always callable
-- `ready = true` can be reached only after `status` transitions to `synced` and ZEVM has accepted verified optimistic (`latest`), safe (`safe`), and finalized (`finalized`) heads
-- while `ready = true`, verified-head ordering must hold: `finalized <= safe <= latest`
-- if `status` leaves `synced` or slot coherence no longer holds (`finalizedSlot <= safeSlot <= optimisticSlot`), ZEVM sets `ready = false` in the same transition before serving the next readiness-gated RPC call
+- `ready = true` can be reached only after `status` transitions to `synced` and ZEVM has accepted verified optimistic (`latest`), safe (`safe`), and finalized (`finalized`) heads with `finalized <= safe <= latest`
 - while `ready = false`, head-dependent requests fail with `-32011`
-- once ready, `eth_blockNumber` returns the `latest` light-mode head number
-- numeric selectors are bounded to block `0` and retained verified-history blocks
-- numeric selectors outside that retained window fail with `-32602`
+- numeric selectors outside block `0` and the retained verified-history window fail with `-32602`
 
 ## Where To Go Next
 
-- Quickstart: [Run Trusted Mode](../quickstart/run-trusted-mode)
-- Quickstart: [Forked Dev Node](../quickstart/forked-dev-node)
-- Reference: [Canonical Specs And Docs-First Process](../reference/specs-and-process)
-- Reference: [JSON-RPC Overview](../reference/json-rpc/overview)
-- Reference: [Core Reads](../reference/json-rpc/core-reads)
-- Reference: [Verified Light-Mode Reads](../reference/json-rpc/verified-light-mode-reads)
-- Reference: [Unsupported And Deferred](../reference/json-rpc/unsupported-and-deferred)
-- Reference: [Configuration Overview](../reference/configuration/overview)
-
-## Related Pages
-
-- [Trusted Mode](./trusted-mode)
-- [Light Mode](./light-mode)
-- [State Fork And Snapshots](./state-fork-and-snapshots)
-- [Method Support By Mode](./method-support-by-mode)
-- [Architecture And Upstream Ownership](./architecture-and-upstream-ownership)
+- Quickstart: [Run A Full Node](../quickstart/run-full-node)
+- Quickstart: [Run Light Mode](../quickstart/run-light-mode)
+- Quickstart: [Run Trusted Mode](../quickstart/run-trusted-mode) · [Forked Dev Node](../quickstart/forked-dev-node)
+- Architecture: [Full Node Architecture](./full-node) · [Storage And Sync Architecture](./storage-and-sync)
+- Reference: [Full-Node Configuration](../reference/configuration/full-node) · [Configuration Overview](../reference/configuration/overview)
+- Reference: [JSON-RPC Overview](../reference/json-rpc/overview) · [Method Support By Mode](./method-support-by-mode)
 
 ---
 Source: https://zevm.sh/docs/raw/concepts/state-fork-and-snapshots.md
@@ -588,35 +779,19 @@ These families are separate and should not be conflated:
 Source: https://zevm.sh/docs/raw/concepts/storage-and-sync.md
 ---
 
-ZEVM's full-node storage engine is modeled on **Nethermind FlatDB** and **HalfPath**, built in pure Zig over injectable platform seams so core state, trie, and chain logic stay OS-free and can compile for both native servers and browser/WASM hosts while adding **0 bytes** to the light-client binary (`zevm-light.wasm`).
+ZEVM's full-node storage engine (`--storage-engine flat_lsm`) is modeled on **Nethermind FlatDB** and **HalfPath**, built in pure Zig over injectable platform seams so core state, trie, and chain logic stay OS-free, compile for both native servers and browser/WASM hosts, and add **0 bytes** to `zevm-light.wasm`.
+
+![ZEVM Nethermind-Inspired flat_lsm Storage Architecture](/docs/diagrams/flat-lsm-storage.svg)
 
 ## Clean Layering
 
-```text
-Guillotine (64-bit native default EVM)
-   -> HostAdapter -> Voltaire StateManager (per-block journal + read cache + tombstones)
-                         | miss: Voltaire StateBackend vtable
-                  FlatDb (LayerTree -> Bounded ReadCache -> KvBackend)
-                         |
-     +-------------------+-------------------+
-     |                   |                   |
-Flat State           PathTrie          DiskChainStore
-(accounts, storage,  (trie_accounts,   (headers, bodies, receipts,
- code, history)       trie_storage)     tx_index, log_blooms)
-     |                   |                   |
-     +-------------------+-------------------+
-                         |
-                 platform.KvBackend
-         MemKv (pure/WASM) | NativeFlatKv (src/lsm/ on-disk)
-```
-
 - **Voltaire** owns reusable Ethereum primitives (`StateBackend` vtable, `JournaledState` overlay/tombstones/read-cache, `Dao` fork constants). Its `-Dstate-backend=false` build option removes all backend fields from `zevm-light.wasm` at compile time.
-- **Guillotine** is the default high-performance 64-bit native EVM backend; `guillotine-mini` stays default for 32-bit/WASM and opcode-level inspector tracing.
+- **Guillotine** is the default high-performance 64-bit native EVM backend; `guillotine-mini` stays default for 32-bit/WASM and opcode-level inspector tracing (`debug_trace*`).
 - **ZEVM** composes Voltaire + Guillotine with pure OS-free `src/flat/`, `src/pathtrie/`, `src/chainstore/`, `src/prewarm/`, `src/era/`, and `src/snapsync/` subsystems enforced by `zig build arch-purity-check`.
 
-## Column-Family Key Layout
+## 12-Column Key Layout (`NativeFlatKv`)
 
-Inspired by Nethermind FlatDB's isolated RocksDB column families, `platform.KvBackend` separates 12 logical columns (`src/platform/kv.zig`) so cold storage lookups, trie updates, and history prunes never thrash each other's caches:
+Inspired by Nethermind FlatDB's isolated RocksDB column families, `platform.KvBackend` separates 12 logical columns (`src/platform/kv.zig`) under `<datadir>/kv/<column>/NNNNNNNNNNNN.sst` behind a single atomic cross-column `<datadir>/kv/wal.log` and `<datadir>/kv/MANIFEST` so cold storage lookups, trie updates, and history prunes never thrash each other's caches:
 
 | Column | Key | Value |
 | --- | --- | --- |
@@ -631,19 +806,30 @@ Inspired by Nethermind FlatDB's isolated RocksDB column families, `platform.KvBa
 | `tx_index` | `tx_hash` (32 B) | `num_be8 \|\| tx_index_be4` |
 | `log_blooms` | `num_be8` | 256-byte logs bloom |
 | `history` | `'d'\|num\|kind\|subject_hash`, `'i'\|kind\|subject_hash\|num` | Hashed reverse state pre-images |
-| `meta` | ASCII keys | Schema version, persisted marker, head/safe/finalized, snap cursor |
+| `meta` | ASCII keys | Schema version, persisted marker, head/safe/finalized, snap/heal checkpoints (`snap:trie_built`, `snap:hst:`, `snap:hcd:`) |
 
 ### Why Hashed Flat Keys
 
-1. **Direct flat reads:** EVM `SLOAD` and account lookups go straight to `accounts`/`storage` without walking the Merkle Patricia Trie.
-2. **Zero-preimage-gap `snap/1` adoption:** `snap/1` delivers hashed account and storage ranges. `FlatSnapSink` (`src/snapsync/`) streams verified ranges directly into `accounts`, `storage`, and `code`, builds `PathTrie` nodes, verifies the pivot root, and atomically advances `meta.persisted` without needing raw address preimages.
-3. **In-place trie updates:** `PathTrie` (`src/pathtrie/`) addresses every node by its nibble path (`packed_nibbles || len`), overwriting nodes in place on disk so there is no orphan trie garbage and no pruning pass.
+1. **Direct flat reads:** EVM `SLOAD` and account lookups go straight to `accounts`/`storage` without walking the Merkle Patricia Trie (`33.3 ns` read-cache hit, `336 ns` SSTable hit).
+2. **Zero-preimage-gap `snap/1` adoption:** `snap/1` delivers hashed account and storage ranges. `FlatSnapSink` (`src/snapsync/`) streams verified ranges directly into `accounts`, `storage`, and `code`, builds `PathTrie` nodes, heals the pivot root, and atomically adopts the pivot (`adoptSnapPivot`) without needing raw address preimages.
+3. **In-place trie updates:** `PathTrie` (`src/pathtrie/`) addresses every node by its nibble path (`packed_nibbles || len`), overwriting nodes in place on disk so there is no orphan trie garbage and no separate trie-pruning pass.
 
-## Layered Snapshots, Prewarming & Pure-Zig LSM
+## Layered Snapshots, Prewarming & Reverse-Diff History
 
-- **LayerTree (`src/flat/layer_tree.zig`):** Unfinalized blocks sit in a parent-linked in-memory tree of per-block diffs (`BlockLayer`) above `meta.persisted`. Side branches and unfinalized reorgs cost `O(diff)` with zero disk rewrites, `engine_newPayloadV*` builds the `BlockLayer` once during state-root verification and hands it straight to `commitPreparedLayer` without double merkleization, and `flushTo()` merges canonical ancestors into one atomic cross-column batch.
+- **`LayerTree` (`src/flat/layer_tree.zig`):** Unfinalized blocks sit in a parent-linked in-memory tree of per-block diffs (`BlockLayer`) above `meta.persisted`. Side branches and unfinalized reorgs cost `O(diff)` with zero disk rewrites; `engine_newPayloadV*` builds the `BlockLayer` once during state-root verification and hands it straight to `commitPreparedLayer` without double merkleization; `flushTo()` merges canonical ancestors into one atomic cross-column batch.
+- **Reverse-Diff Historical State (`src/flat/history.zig`):** Controlled by `--history-retention <blocks|all>` (default `10064` blocks, ~33 hours; `0` disables; `all` retains full archive pre-images). Every canonical block records compact hashed pre-images in the `history` column so historical `eth_call`, `eth_getBalance`, `eth_getStorageAt`, `eth_estimateGas`, `eth_createAccessList`, and `debug_trace*` reconstruct past state in `O(log N)` directly from disk without replaying from genesis (`884.6 ns` at 64 blocks back).
 - **Parallel Merkleization & Prewarming (`src/pathtrie/parallel.zig`, `src/prewarm/`):** Dirty contract storage tries hash concurrently through `platform.Executor.runBatch`, while `Prewarmer` prefetches transaction accounts and slots into the thread-safe sharded block cache via `platform.Executor.spawnAdvisory` (a deterministic no-op on `InlineExecutor` / WASM).
-- **Pure-Zig Multi-Column LSM (`src/lsm/`):** Native file-backed `NativeFlatKv` implements `platform.KvBackend` with 10-bit/key Bloom filters (`< 1%` false-positive rate), restart-point binary-search SSTable v2 blocks (eliminating linear index scans), a 16-shard thread-safe LRU block cache, lock-free `pin()` reader snapshots, chunked `deleteRange`, a shared atomic cross-column WAL, and leveled compaction.
+
+## Pure-Zig Multi-Column LSM (`src/lsm/`)
+
+`NativeFlatKv` implements `platform.KvBackend` directly in Zig with zero C++/RocksDB dependencies:
+
+- **SSTable v2 format:** 10-bit/key Bloom filters (`< 1%` false-positive rate, `22.8 ns` probe), restart-point binary-search data/index blocks (`336.2 ns` hit), and chunked `deleteRange`.
+- **16-shard thread-safe LRU block cache:** Memory-capped via `--cache-mb` (default `2048 MiB`, recommended `8192 MiB` for Mainnet) and observable live via `/debug/storage` and Prometheus `zevm_lsm_block_cache_*`.
+- **Lock-free reader snapshots (`pin()`):** Readers pin immutable memtable + `Version` pointers under a brief shared lock and never block on compaction or disk flushes; `state_lock` is taken exclusively only for pointer swaps.
+- **Lock-free background compaction (`src/lsm/compaction.zig`):** A dedicated compactor thread picks the most overfull level (`L0` 4 MiB / 4 tables → `L1` 16 MiB → `L2` 64 MiB → `L3` 256 MiB → `L4` 1 GiB+ with 64 MiB tables), writes merged sorted SSTables without holding store locks, atomically installs the new `Version` + `MANIFEST`, and cancels immediately on `SIGTERM` (`compactor_stop_atomic`).
+- **16-way zero-compaction L4 `BulkShardWriter`:** During `snap/1` `trie_build`, `resetColumnForBulk` + 16 parallel `BulkShardWriter` workers stream non-overlapping sorted 64 MiB SSTables directly into `L4` for `.trie_accounts` and `.trie_storage`, completely eliminating WAL writes and `L0`→`L3` write amplification.
+- **Automatic POSIX `RLIMIT_NOFILE`:** On startup (`src/main.zig`), ZEVM automatically raises its soft file-descriptor limit up to `262,144` (clamped to the OS hard limit, with a `10,240` fallback) so hundreds of Mainnet SSTables and 80+ P2P sockets never hit `EMFILE`.
 
 ## Measured Subsystem & Full-Node Performance
 
@@ -658,7 +844,7 @@ Zig `ReleaseFast` microbenchmarks (`bench/{flat-db,pathtrie,lsm,fullnode}`, x86_
 | `NativeFlatKv` | `kv_write_batch_64_ops` | **43.7 µs** | 22.9k batches/s (111.7 MiB/s) |
 | `FullNode` | `cold_reopen_o1` / `commit_block_64_dirty_accts` | **694.9 ns** / **1.31 ms** | 1.44M opens/s / 763 blk/s |
 
-On the 20,000-account / 20,000-holder cross-client cold-restart benchmark (`bench/cross-client/results/2026-12-06-fullnode/report.md`), `--storage-engine flat_lsm` stops gracefully in **57.8 ms**, reopens to RPC readiness in **163 ms** with **0 blocks lost** (67× faster than Nethermind's 10.97 s), and executes `cold_accounts_1000tx` at **215 MGas/s** (2.19× Nethermind) and `cold_erc20_500tx` at **164 MGas/s** (1.34× Nethermind, 2.39× Reth).
+On the 12-workload 20k-prestate + Warm-OS Restart on-disk Engine API suite (`bench/cross-client/results/2026-12-07-v0.2.0/disk-cold-r3.json`, `--network host`, 3-round medians), `--storage-engine flat_lsm` reaches **566.6 MGas/s geomean** (**1.27×** Nethermind v2.3.0, **1.10×** Geth v1.17.12; Reth leads at 903.7 with parallel prewarming + precompile cache), stops gracefully in **103.9 ms**, reopens to RPC readiness in **212.2 ms** with **0 blocks lost** (**29.6× faster** than Nethermind's 6.27 s, `pageCacheDropped: false`), and executes post-restart `cold_accounts_1000tx` at **639.1 MGas/s** (`1.78×` Nethermind, `1.31×` Geth).
 
 ## Light-Mode Isolation Guarantee
 
@@ -666,10 +852,12 @@ Every full-node subsystem is comptime-excluded when `light_only_wasm` is set, an
 
 ## Related Pages
 
+- [Full Node Architecture](./full-node)
 - [Run A Full Node](../quickstart/run-full-node)
 - [P2P Sync](./p2p-sync)
+- [Full-Node Configuration](../reference/configuration/full-node)
+- [Benchmarks](../reference/benchmarks)
 - [Database Library Reference](../reference/library/database)
-- [Trusted-Mode Configuration](../reference/configuration/trusted-mode)
 
 ---
 Source: https://zevm.sh/docs/raw/concepts/tevm-stack.md
@@ -737,36 +925,42 @@ Development, cached incremental CI, Uphill backpressure audits, and PR review ar
 Source: https://zevm.sh/docs/raw/concepts/trusted-mode.md
 ---
 
-Trusted mode is ZEVM's writable execution node: a local development chain by default, and optionally a fork of an upstream RPC or a node driven by the Engine API and devp2p.
+Trusted mode (`--mode trusted`, the default) is ZEVM's writable execution runtime. It powers both **Ethereum Full Nodes** (`--network mainnet|sepolia|hoodi`, `--storage-engine flat_lsm`, Engine API v1–v5, devp2p `eth/69`/`eth/68`/`snap/1`) and **Local Dev / Fork Nodes** (writable Anvil/Hardhat/Tevm devnets and upstream `--fork-url` overlays).
 
 > Normative sources: [`docs/specs/prd.md`](https://github.com/evmts/zevm/blob/main/docs/specs/prd.md) and [`docs/specs/json-rpc-contract.md`](https://github.com/evmts/zevm/blob/main/docs/specs/json-rpc-contract.md).
 >
-> This page is an operational summary. For product-contract disputes, follow those normative sources.
+> For dedicated full-node architecture and deployment guides, see [Full Node Architecture](./full-node) and [Run A Full Node](../quickstart/run-full-node).
 
-## What Trusted Mode Owns
+## Full-Node And Local Dev Capabilities
 
-Trusted mode is the mode for local execution and local writes:
+Trusted mode owns local execution and state transitions across two operating profiles:
 
-- core reads against local state
-- simulation and execution testing (`eth_call`, `eth_estimateGas`, `eth_createAccessList`, `eth_simulateV1`, `testing_buildBlockV1`)
-- transaction submission and mining
-- canonical block, receipt, and log queries (including `eth_getLogs`)
-- snapshots, revert, impersonation, state mutation, and time controls
-- optional fork-backed reads with a local writable overlay
+### 1. Ethereum Full Node Profile
 
-- filter lifecycle methods (`eth_newFilter`, `eth_newBlockFilter`, `eth_newPendingTransactionFilter`, `eth_getFilterChanges`, `eth_getFilterLogs`, `eth_uninstallFilter`) and WebSocket `eth_subscribe`
-- historical tracing with `debug_traceTransaction`, `debug_traceBlockByNumber`, and `debug_traceBlockByHash`
-
-Trusted mode is also the mode for running a node on a network. These parts are opt-in and documented in [Trusted-Mode Configuration](../reference/configuration/trusted-mode):
+Activated via `--network`, `--storage-engine flat_lsm`, `--engine-port`, and `--p2p-port` (documented in [Full-Node Configuration](../reference/configuration/full-node)):
 
 | Capability | Enabled by |
 | --- | --- |
-| Persistent chain and state (`flat_lsm` zero-RAM or `legacy_disk`) | `--datadir`, `--storage-engine`, `--cache-mb`, `--history-retention` |
-| Engine API listener for a consensus client | `--engine-port`, `--engine-host`, `--authrpc.jwtsecret` |
-| devp2p (`discv4`, RLPx, `eth/69`, `eth/68`, `snap/1`) | `--p2p-port`, `--bootnodes`, `--max-peers`, `--snap`, `--sync-mode` |
-| Public network genesis, fork schedule, `era1` import, and bootnodes | `--network mainnet\|sepolia\|hoodi`, `--era1-dir` |
+| Persistent Nethermind-inspired `flat_lsm` storage (`FlatDB`, `LayerTree`, `PathTrie`, 12-col `NativeFlatKv` LSM) | `--datadir`, `--storage-engine flat_lsm`, `--cache-mb`, `--history-retention` |
+| Engine API listener (`V1`–`V6`) for Consensus Layer clients (Lighthouse, Prysm, Lodestar, Nimbus, Teku) | `--engine-port`, `--engine-host`, `--authrpc.jwtsecret` |
+| devp2p (`discv4`, RLPx v4, `eth/69`, `eth/68`, `snap/1` streaming sync + 32-worker bottom-up `DiskHealer`) | `--p2p-port`, `--bootnodes`, `--max-peers`, `--snap`, `--sync-mode`, `--fork-policy` |
+| Public network genesis, fork & EIP-7892 BPO blob schedule, `era1` import, and bootnodes | `--network mainnet\|sepolia\|hoodi`, `--era1-dir` |
+| Prometheus/OTel observability, live Geth fail-fast shadow-diff, and `zevm mcp` | `--metrics-host`, `--metrics-port`, `--debug-shadow-rpc`, `--debug-shadow-engine` |
 
-The dev node is the validated use. P2P and the network presets are not validated against public networks.
+Enabling `--engine-port` (or binding `--host` non-loopback) automatically disables dev-only RPC mutators (`anvil_*`, `hardhat_*`, `evm_*`, `tevm_*`, `testing_*`, and mutating `zevm_*`).
+
+### 2. Local Dev / Fork Profile
+
+Default when launched without `--network` or `--engine-port`:
+
+- core reads against local state
+- simulation and execution testing (`eth_call`, `eth_estimateGas`, `eth_createAccessList`, `eth_simulateV1`, `testing_buildBlockV1`)
+- transaction submission and mining (`auto`, `manual`, `interval`)
+- canonical block, receipt, and log queries (including `eth_getLogs`)
+- snapshots, revert, impersonation, state mutation, and time controls
+- optional fork-backed reads (`--fork-url`, `--fork-block-number`, `--fork-follow`) with a local writable overlay
+- filter lifecycle methods (`eth_newFilter`, `eth_newBlockFilter`, `eth_newPendingTransactionFilter`, `eth_getFilterChanges`, `eth_getFilterLogs`, `eth_uninstallFilter`) and WebSocket `eth_subscribe`
+- historical tracing with `debug_traceTransaction`, `debug_traceBlockByNumber`, `debug_traceBlockByHash`, and `debug_traceCall`
 
 Trusted mode also ships one exact deterministic managed dev-wallet contract. For mnemonic, derivation root, full address/key set, and signing behavior, see [Managed Dev Wallet (Trusted Mode)](../reference/json-rpc/managed-dev-wallet).
 
@@ -834,57 +1028,63 @@ Resolved unions:
 Source: https://zevm.sh/docs/raw/index.md
 ---
 
-ZEVM is an embeddable Ethereum execution and light client written in Zig (`0.15.2`), part of the **Tevm** Ethereum stack. One native core runs as a CLI full node, a local dev/fork node, an 11-platform Node-API addon (`@evmts/zevm`), a browser WebAssembly reactor, a C library (`libzevm`), and a Zig library.
+ZEVM is a high-performance, embeddable Ethereum execution and light client written in Zig (`0.15.2`), part of the **Tevm** Ethereum stack. One native Zig core runs as an **Ethereum Full Node**, a **Trustless Light Client**, a **Local Dev / Fork Node**, an 11-platform Node-API addon (`@evmts/zevm`), a browser WebAssembly reactor, a C library (`libzevm`), and a Zig library.
 
-It has two runtime modes:
+![ZEVM Architecture: Full Node, Trustless Light Client, and Local Dev / Fork / Embedded](/docs/diagrams/architecture-3-modes.svg)
 
-- **Trusted mode**: a writable execution node powered by full **Guillotine** on 64-bit native hosts — running as a local dev chain, a forked dev node, or a disk-backed full node (`--storage-engine flat_lsm`) with Nethermind-inspired `FlatDB`, HalfPath on-disk `PathTrie`, 12-column pure-Zig `NativeFlatKv` LSM, Engine API, `Era1` import, and devp2p (`eth/69`, `eth/68`, `snap/1`).
-- **Light mode**: a read-only, proof-backed, consensus-anchored client for execution reads with **0 bytes** of full-node code compiled into `zevm-light.wasm`.
+ZEVM serves **three primary operating profiles** (selected via CLI `--mode trusted | light` plus full-node network/Engine/P2P flags):
 
-Forking is trusted-mode configuration, not a separate runtime mode.
+- **Ethereum Full Node** (`--mode trusted` default + `--network mainnet|sepolia|hoodi`, `--storage-engine flat_lsm`, Engine API v1–v5, devp2p `eth/69` / `eth/68` / `snap/1`): powered by full **Guillotine** on 64-bit native hosts, Nethermind-inspired `FlatDB` + `LayerTree`, HalfPath on-disk `PathTrie`, 12-column pure-Zig `NativeFlatKv` LSM with lock-free background compaction, 16-way zero-compaction L4 `BulkShardWriter`, 32-worker strict bottom-up `DiskHealer`, `Era1` pre-Merge import, Prometheus/OTel observability, live Geth fail-fast shadow-diff mode, and `zevm mcp`.
+- **Trustless Light Client** (`--mode light`): Helios-class read-only, proof-backed, consensus-anchored client verifying BLS sync committees and EIP-1186 MPT proofs, with **0 bytes** of full-node code compiled into `zevm-light.wasm` (`441 KiB` gzip).
+- **Local Dev / Fork / Embedded Node** (`--mode trusted`): Anvil/Hardhat/Tevm-compatible local devnet and upstream `--fork-url` / `--fork-follow` node (`2.45 ms` CLI cold start), plus `@evmts/zevm`, `libzevm`, `ape-zevm`, and Zig `ExEx`.
 
 ## Verified Confidence & Performance Highlights
 
 | Pillar | Verified Status | Details |
 | --- | --- | --- |
 | **Ethereum Conformance** | **37,724 / 37,724 (100%)** Cancun + Prague `GeneralStateTests` · **18,444 / 18,444 (100%)** `zig build verify` external fixtures | Plus `DifficultyTests` (18,598), `TransactionTests` (2,966), `BlockchainTests` (1,142), `EOFTests` (343), `RLPTests` (55), `TrieTests` (25), `ABITests` (2) |
-| **4-Layer Formal Verification** | **214 Lean 4 theorems** (0 `sorry`) · **77 SMT-LIB2 theorems** (232 Bitwuzla+Z3 queries, 46 SHA-256 pins) · **28 LLVM 20 IR kernels PROVED** | Run with `zig build verify-formal` — see [Formal Verification And Fuzzing](./concepts/formal-verification-and-fuzzing) |
-| **Fuzzing & Havoc** | **116 native `std.testing.fuzz` targets** + **348,464** multi-threaded havoc iterations (0 crashes/leaks) | Leak-checked under `std.testing.allocator` + Linux LLVM coverage-guided `--fuzz` |
-| **Full-Node Benchmarks vs Nethermind** | **163 ms cold restart** (67× faster than Nethermind's 10.97 s, **0 blocks lost**) · **588 MGas/s** `erc20_500tx` · **215 MGas/s** post-restart `cold_accounts_1000tx` (#1 fastest) | Full tables vs Nethermind v2.3.0, Reth v2.11.0, and Geth v1.17.12 in [Benchmarks](./reference/benchmarks) |
+| **Live Ethereum Mainnet Sync** | **436.5M accounts synced** (`501 GiB` disk) · **5,235 consecutive live blocks** (`#26575620..#26580854`, 0 diffs) · up to `155.6 MGas/s` live tip | Paired live with `Lighthouse/v8.3.3` (`is_syncing: false`, `is_optimistic: false`, `el_offline: false`, `sync_distance: 0`), `20.11 GiB` RSS / `20.34 GiB` `VmHWM` — verify via `verify_mainnet_proof.mjs --online` |
+| **Multi-Chain Profiles (20 Chains / 35 Networks)** | Zero-cost comptime EVM execution profiles (`--chain`, `--list-chains`, `ChainNode(.monad)`) across 20 Guillotine chains | 8 deduplicated `ExecutionClass` instantiations (`14.8 MB` CLI, **0 bytes** in `zevm-light.wasm`) — see [Multi-Chain Execution Profiles](./concepts/multi-chain) |
+| **Full-Node Benchmarks vs Nethermind, Reth & Geth** | **566.6 MGas/s** 12-workload geomean (**1.27×** Nethermind, **1.10×** Geth on `--network host`; Reth `903.7`) · **29.25 s** 1,000-block mixed workload (`810.1 MiB` kernel `VmHWM`) | Beats Nethermind & Geth on **9/12** Engine API workloads and **5/5** RPC methods (`72,995 RPS` `eth_chainId` #1), plus **#1 Warm-OS restart (`212.2 ms`)** — see [Benchmarks](./reference/benchmarks) |
+| **4-Layer Formal Verification** | **269 Lean 4 theorems** (240 `ZevmSpec` + 29 Zean, 0 `sorry`) · **121 SMT-LIB2 theorems** (201 Bitwuzla+Z3 queries, 90 SHA-256 pins) · **35/35 LLVM 20 IR kernel pairs PROVED** | Run with `zig build verify-formal` (report in `verify/v0.2.0-verification-report.json`) — see [Formal Verification And Fuzzing](./concepts/formal-verification-and-fuzzing) |
+| **Fuzzing & Havoc** | **117 native `std.testing.fuzz` targets** + **348,464** multi-threaded havoc iterations (0 crashes/leaks) | Leak-checked under `std.testing.allocator` + Linux LLVM coverage-guided `--fuzz` |
 
-> ZEVM is under active development. Public-network end-to-end sync soak tests and Osaka state fixtures are not yet in CI. Check [ZEVM release notes](https://github.com/evmts/zevm/releases) and [Lighthouse Backpressure Audit](https://zevm.sh/docs/audit/) for live status.
-
-## Current Public Contract
-
-For current scope, route to canonical sources instead of restated checklists:
-
-- product/runtime and JSON-RPC contract boundaries: [Canonical Specs](./reference/canonical-specs)
-- startup/config precedence and operator contract: [Configuration Overview](./reference/configuration/overview)
-- deferred-surface promotion and boundary/graduation criteria: [Specs And Process](./reference/specs-and-process#deferred-surface-promotion-and-phase-1-boundary-and-graduation-criteria)
-
-The CLI is source-built: [Installation](./quickstart/installation) builds it with one command. The release workflow publishes the `@evmts/zevm` npm package (Node-API addons for 11 platforms and the browser WebAssembly module) and release metadata; it publishes no CLI binaries, C ABI libraries, or container images. Byte-identical reproducible-build guarantees, signing/notarization, and installer UX are out of scope.
-For release/build metadata routing, see [Release Metadata And Behavior Deltas](#release-metadata-and-behavior-deltas).
+> ZEVM is under active development. Osaka state fixtures and Hive `engine`/`consensus` simulators are not yet wired into CI. Check [ZEVM release notes](https://github.com/evmts/zevm/releases) and [Lighthouse Backpressure Audit](https://zevm.sh/docs/audit/) for live status.
 
 ## Choose Your Path
 
 | I want to... | Start here |
 | --- | --- |
-| Install from npm or build the CLI from source | [Installation](./quickstart/installation) |
-| Run a disk-backed full node (`flat_lsm`, Engine API, P2P, snap/full sync) | [Run A Full Node](./quickstart/run-full-node) |
-| Understand FlatDB storage, HalfPath PathTrie, and pure-Zig LSM | [Storage And Sync Architecture](./concepts/storage-and-sync) |
-| Inspect 4-layer Lean/SMT/LLVM-IR/Zean proofs and 116 fuzz targets | [Formal Verification And Fuzzing](./concepts/formal-verification-and-fuzzing) |
-| Compare Engine API, cold-restart, RPC, and subsystem benchmarks vs Nethermind | [Benchmarks](./reference/benchmarks) |
-| Start a local trusted dev node | [Run Trusted Mode](./quickstart/run-trusted-mode) |
-| Start trusted mode against an upstream fork | [Forked Dev Node](./quickstart/forked-dev-node) |
-| Run the proof-backed, consensus-anchored light client | [Run Light Mode](./quickstart/run-light-mode) |
+| **Run an Ethereum Full Node** (Mainnet/Sepolia/Hoodi, `flat_lsm`, Lighthouse/Prysm/Lodestar, `snap/1`) | [Run A Full Node](./quickstart/run-full-node) |
+| Understand the Full Node architecture (`FlatDB`, `PathTrie`, `NativeFlatKv`, `DiskHealer`) | [Full Node Architecture](./concepts/full-node) · [Storage And Sync Architecture](./concepts/storage-and-sync) |
+| Monitor with Prometheus/Grafana/Perfetto/OTel or run **Live Geth Shadow-Diff** | [Observability, Tracing & Shadow Diff](./quickstart/observability-and-shadow-diff) |
+| Connect AI agents via **`zevm mcp`** (10 tools, 6 resources) & `skills/zevm/SKILL.md` | [Native MCP Server & Agent Skill](./quickstart/mcp-and-agent-skill) |
+| Configure every full-node CLI flag, JSON key, and environment variable | [Full-Node Configuration](./reference/configuration/full-node) |
+| Install from npm (`@evmts/zevm`) or build the `zevm` CLI from source | [Installation](./quickstart/installation) |
+| Run the proof-backed, consensus-anchored Trustless Light Client | [Run Light Mode](./quickstart/run-light-mode) |
+| Start a local Anvil/Hardhat-compatible dev node or upstream fork | [Run Trusted Mode](./quickstart/run-trusted-mode) · [Forked Dev Node](./quickstart/forked-dev-node) |
+| Compare Engine API, cold-restart, RPC, and subsystem benchmarks vs Nethermind/Reth/Geth | [Benchmarks](./reference/benchmarks) |
+| Inspect 4-layer Lean/SMT/LLVM-IR/Zean proofs and 117 fuzz targets | [Formal Verification And Fuzzing](./concepts/formal-verification-and-fuzzing) |
 | View live Uphill Lighthouse scores across all 7 categories | [Lighthouse Backpressure Audit](https://zevm.sh/docs/audit/) |
 | Inspect interactive Changeset Review artifacts (ZEVM + Guillotine showcase) | [Changeset Review Artifact](./reference/changeset-review) |
 | See how ZEVM fits with Voltaire, Guillotine, `ape-zevm`, Tevm, and Stax | [The Tevm Stack](./concepts/tevm-stack) |
-| Jump to authoritative contract source files | [Canonical Specs](./reference/canonical-specs) |
-| Follow docs-first update order and release/qualification policy | [Specs And Process](./reference/specs-and-process) |
-| Reproduce release metadata and operator provenance | [Release Metadata Runbook](./reference/release-metadata-runbook) |
-| Check behavior changes by release | [ZEVM Release Notes (GitHub)](https://github.com/evmts/zevm/releases) |
-| Fix startup, configuration, or RPC issues | [Troubleshooting](./quickstart/troubleshooting) |
+| Fix full-node sync, JWT, startup, configuration, or RPC issues | [Troubleshooting](./quickstart/troubleshooting) |
+
+## Full-Node Sync & Execution At A Glance
+
+ZEVM's `snap/1` streaming sync downloads state across 16 parallel nibble shards (`0x0..0xf`), builds on-disk `PathTrie` nodes straight into level-4 SSTables via `BulkShardWriter`, and converges to exact pivot state-root parity with a barrier-free 32-worker strict bottom-up `DiskHealer`:
+
+![ZEVM snap/1 Streaming Sync and 32-Worker DiskHealer Pipeline](/docs/diagrams/snap-sync-pipeline.gif)
+
+## Current Public Contract & Installation
+
+For normative scope and operator contracts, route to canonical sources instead of restated checklists:
+
+- product/runtime and JSON-RPC contract boundaries: [Canonical Specs](./reference/canonical-specs)
+- startup/config precedence and operator contract: [Configuration Overview](./reference/configuration/overview) · [Full-Node Configuration](./reference/configuration/full-node)
+- deferred-surface promotion and boundary/graduation criteria: [Specs And Process](./reference/specs-and-process#deferred-surface-promotion-and-phase-1-boundary-and-graduation-criteria)
+
+The CLI is source-built: [Installation](./quickstart/installation) builds it with one command (`bash tools/build.sh -Doptimize=ReleaseFast`). The release workflow publishes the `@evmts/zevm` npm package (Node-API addons for 11 platforms and browser WebAssembly modules) and release metadata; it publishes no CLI binaries, C ABI libraries, or container images. For release/build metadata routing, see [Release Metadata And Behavior Deltas](#release-metadata-and-behavior-deltas).
 
 ## Canonical Specs And Process
 
@@ -906,7 +1106,10 @@ See [The Tevm Stack](./concepts/tevm-stack) for full architecture and ownership 
 
 ## Learn The Runtime Model
 
+- [Full Node Architecture](./concepts/full-node)
 - [Runtime Modes](./concepts/runtime-modes)
+- [Storage And Sync Architecture](./concepts/storage-and-sync)
+- [P2P Sync](./concepts/p2p-sync)
 - [Trusted Mode](./concepts/trusted-mode)
 - [Light Mode](./concepts/light-mode)
 - [State Fork And Snapshots](./concepts/state-fork-and-snapshots)
@@ -921,11 +1124,16 @@ For exact release/build pins and baked defaults, use [Release Metadata Runbook](
 ## JSON-RPC And Configuration Reference
 
 Normative source ownership:
+
 - [`docs/specs/prd.md`](https://github.com/evmts/zevm/blob/main/docs/specs/prd.md)
 - [`docs/specs/json-rpc-contract.md`](https://github.com/evmts/zevm/blob/main/docs/specs/json-rpc-contract.md)
 - [Canonical Specs](./reference/canonical-specs)
 - [Specs And Process](./reference/specs-and-process)
 
+- [Configuration Overview](./reference/configuration/overview)
+- [Full-Node Configuration](./reference/configuration/full-node)
+- [Trusted-Mode Configuration](./reference/configuration/trusted-mode)
+- [Light-Mode Configuration](./reference/configuration/light-mode)
 - [JSON-RPC Overview](./reference/json-rpc/overview)
 - [Core Reads](./reference/json-rpc/core-reads)
 - [Managed Dev Wallet (Trusted Mode)](./reference/json-rpc/managed-dev-wallet)
@@ -935,9 +1143,6 @@ Normative source ownership:
 - [ZEVM Controls](./reference/json-rpc/dev-controls)
 - [Verified Light-Mode Reads](./reference/json-rpc/verified-light-mode-reads)
 - [Unsupported And Deferred](./reference/json-rpc/unsupported-and-deferred)
-- [Configuration Overview](./reference/configuration/overview)
-- [Trusted-Mode Configuration](./reference/configuration/trusted-mode)
-- [Light-Mode Configuration](./reference/configuration/light-mode)
 
 ---
 Source: https://zevm.sh/docs/raw/quickstart/forked-dev-node.md
@@ -1194,7 +1399,7 @@ Multi-platform releases should run those commands in an OS/architecture matrix. 
 
 ## Setup Notes
 
-- In this docs site, **phase 1** means the current public ZEVM contract: two runtime modes (`trusted`, `light`) and JSON-RPC over HTTP and WebSocket on one port (no built-in TLS/auth).
+- In this docs site, **phase 1** refers to the current public CLI/RPC contract: two CLI `--mode` selectors (`trusted` for Ethereum Full Nodes and Local Dev/Fork Nodes, and `light` for the Trustless Light Client), JSON-RPC over HTTP and WebSocket on one port (no built-in TLS/auth), an optional HS256 JWT-authenticated Engine API listener (`--engine-port`), and an optional loopback observability server (`--metrics-port`).
 - `build.zig.zon` resolves `voltaire` and `guillotine-mini` from `.deps/`; `native-dependencies.json` holds the pinned commits that CI and `release-tuple.json` use.
 - Align `zevm`, `voltaire`, and `guillotine-mini` revisions through release tuple metadata before making reproducibility claims.
 - For canonical release-metadata reproducibility, follow [Release Metadata Runbook](../reference/release-metadata-runbook) end-to-end.
@@ -1206,141 +1411,489 @@ Multi-platform releases should run those commands in an OS/architecture matrix. 
 
 ## Next Steps
 
+- [Run A Full Node](./run-full-node)
+- [Observability, Tracing & Shadow Diff](./observability-and-shadow-diff)
+- [Native MCP Server & Agent Skill](./mcp-and-agent-skill)
+- [Run Light Mode](./run-light-mode)
 - [Run Trusted Mode](./run-trusted-mode)
 - [Forked Dev Node](./forked-dev-node)
-- [Run Light Mode](./run-light-mode)
+
+---
+Source: https://zevm.sh/docs/raw/quickstart/mcp-and-agent-skill.md
+---
+
+ZEVM ships a built-in, zero-dependency **Model Context Protocol (`2024-11-05`)** JSON-RPC 2.0 server over `stdio` (`zevm mcp`), paired with an agent skill at [`skills/zevm/SKILL.md`](https://github.com/evmts/zevm/blob/main/skills/zevm/SKILL.md).
+
+AI agents can inspect live full-node health, `snap/1` sync progress, `flat_lsm` cache efficiency, 16-stage block timings, Perfetto/OTLP traces, Prometheus metrics, and Geth shadow-diff counters — or issue bounded JSON-RPC and JWT-authenticated Engine API calls — without shell glue.
+
+## 1. Start `zevm mcp`
+
+```bash
+./zig-out/bin/zevm mcp \
+  --rpc-url http://127.0.0.1:8545 \
+  --engine-url http://127.0.0.1:8551 \
+  --metrics-url http://127.0.0.1:6060 \
+  --jwt-secret /data/jwt.hex \
+  --read-only
+```
+
+### CLI Flags & Environment Defaults
+
+| CLI Flag | Environment Variable | Default | Purpose |
+| --- | --- | --- | --- |
+| `--rpc-url <url>` | `ZEVM_RPC_URL` | `http://127.0.0.1:8545` | Default JSON-RPC endpoint |
+| `--engine-url <url>` | `ZEVM_ENGINE_URL` | `http://127.0.0.1:8551` | Operator-bound Engine API endpoint |
+| `--metrics-url <url>` | `ZEVM_METRICS_URL` | `http://127.0.0.1:6060` | Default observability HTTP endpoint |
+| `--jwt-secret <path>` / `--authrpc.jwtsecret <path>` | `ZEVM_JWT_SECRET` | none | Hex-encoded 32-byte Engine API JWT secret file (exits with code `2` if missing/invalid) |
+| `--read-only` | — | `false` | Omits `zevm_rpc` and `zevm_engine_rpc` from `tools/list` and rejects calls to them with `-32602` |
+| `--allow-arbitrary-urls` | — | `false` | Allows per-call `rpcUrl`/`metricsUrl` overrides outside operator-configured origins (never applies to Engine JWT) |
+| `-h`, `--help` | — | — | Prints `zevm mcp` usage and exits |
+
+### Client Registration (`.mcp.json` / Claude / Antigravity / Cursor)
+
+```json
+{
+  "mcpServers": {
+    "zevm": {
+      "command": "/path/to/zevm",
+      "args": [
+        "mcp",
+        "--rpc-url", "http://127.0.0.1:8545",
+        "--engine-url", "http://127.0.0.1:8551",
+        "--metrics-url", "http://127.0.0.1:6060",
+        "--jwt-secret", "/data/jwt.hex",
+        "--read-only"
+      ]
+    }
+  }
+}
+```
+
+Remove `"--read-only"` when you explicitly want the agent to invoke `zevm_rpc` or `zevm_engine_rpc`.
+
+## 2. Security & Transport Boundaries
+
+- **JWT non-exfiltration:** `zevm_engine_rpc` is strictly bound to the operator-configured `--engine-url`. Per-call `engineUrl` overrides are rejected with `-32602` and HTTP redirects are disallowed so JWT bearer tokens can never leak to another host.
+- **Origin-locked overrides:** Per-call `rpcUrl` and `metricsUrl` overrides are restricted strictly to the exact operator-configured origins (no path, query, fragment, or userinfo — unrelated loopback ports such as Docker or admin daemons are rejected with `-32602`) unless `--allow-arbitrary-urls` is explicitly passed.
+- **Production `--read-only` mode:** Hides mutating tools (`zevm_rpc` and `zevm_engine_rpc`) while keeping all 8 inspection tools and 6 resources available.
+- **Bounded framing & timeouts:** Chunk-buffered 8 MiB request line cap, 1 MiB bounded tool responses, strict `initialize` envelope validation, and 10 s idle / 20 s total HTTP timeouts.
+- **Node-selection precedence:** Passing `rpcUrl` alone queries JSON-RPC directly and unwraps `.result`; passing `metricsUrl` alone queries the observability HTTP server directly; omitting both queries `--metrics-url` first with automatic fallback to `--rpc-url`.
+
+## 3. MCP Tools (10)
+
+Every tool carries explicit MCP `readOnlyHint` / `destructiveHint` annotations:
+
+| Tool | Read-Only | Purpose |
+| --- | --- | --- |
+| `zevm_rpc` | No | Invoke any JSON-RPC method (`eth_*`, `debug_*`, `txpool_*`, `net_*`, `web3_*`, `zevm_*`, `anvil_*`) |
+| `zevm_engine_rpc` | No | Invoke JWT-authenticated Engine API methods (`engine_*`) on operator-bound `--engine-url` |
+| `zevm_node_health` | Yes | Node health, readiness (`ready`, `notReadyReason`), chain head, `snapPhase`, peers, uptime, RSS, txpool |
+| `zevm_light_sync_status` | Yes | Trustless light client sync status (`zevm_lightSyncStatus`: checkpoint, verified beacon slot, finality) |
+| `zevm_storage_stats` | Yes | Inspect `flat_lsm` FlatDB layers, account/storage LRU hits & misses, code cache entries/bytes, LSM block cache, RSS |
+| `zevm_telemetry` | Yes | Per-stage 16-stage block timings (`mgas/s`, `sigRecovery`, `evmExec`, `hostState`, `storageRoots`, `stateRoot`, `persist`) and RPC `p50`/`p95`/`p99` histograms |
+| `zevm_trace` | Yes | Export parent/child block-stage and RPC trace spans in `chrome` (Perfetto) or `otel` (OTLP/JSON) |
+| `zevm_shadow_diff` | Yes | Inspect live Geth shadow-diff counters (`comparedTotal`, `matchedTotal`, `divergedTotal`, `transportErrors`, `lastMethod`, `lastDiff`) |
+| `zevm_metrics` | Yes | Fetch raw Prometheus `0.0.4` `/metrics` exposition |
+| `zevm_cli_reference` | Yes | Return verified CLI flags and operational recipes for `all`, `fullnode`, `light`, `dev`, `shadow`, or `observability` |
+
+## 4. MCP Resources (6)
+
+| Resource URI | MIME Type | Contents |
+| --- | --- | --- |
+| `zevm://node/health` | `application/json` | Live node health, readiness, chain head, sync/snap status, peers, txpool |
+| `zevm://node/storage` | `application/json` | `flat_lsm` FlatDB layers, read caches, LSM block cache, RSS |
+| `zevm://node/telemetry` | `application/json` | 16-stage block timings and RPC latency histograms |
+| `zevm://node/shadow-diff` | `application/json` | Live Geth differential verification status |
+| `zevm://node/metrics` | `text/plain` | Raw Prometheus `0.0.4` metrics exposition |
+| `zevm://docs/cli-reference` | `text/plain` | Complete ZEVM CLI flags and mode recipes |
+
+## 5. Agent Skill (`skills/zevm/SKILL.md`)
+
+ZEVM includes a complete operational agent skill at [`skills/zevm/SKILL.md`](https://github.com/evmts/zevm/blob/main/skills/zevm/SKILL.md) (mirrored in `~/.agents/skills/zevm/SKILL.md`) covering:
+
+- Full-node `flat_lsm` launch & post-launch verification (`/healthz`, `/readyz`)
+- Dev/fork server and trustless light client workflows
+- Live Geth fail-fast shadow-diff preflight and triage
+- Diagnostic playbooks for high block latency, high RSS / cold reads, consensus parity diffs, and stalled syncs
+- `zevm mcp` registration and tool usage
+
+For contributor CI and repository factory automation (separate from running ZEVM nodes), see [Smithers Cloud Factory](../reference/smithers-factory).
+
+## Related Pages
+
+- [Run A Full Node](./run-full-node)
+- [Observability, Tracing & Shadow Diff](./observability-and-shadow-diff)
+- [Full-Node Configuration](../reference/configuration/full-node)
+
+---
+Source: https://zevm.sh/docs/raw/quickstart/observability-and-shadow-diff.md
+---
+
+ZEVM ships first-class operational telemetry and differential verification directly inside the binary — zero external sidecars required.
+
+![ZEVM Block Execution, Telemetry, and Live Geth Shadow-Diff Pipeline](/docs/diagrams/block-execution-observability.gif)
+
+## 1. Dedicated Observability HTTP Server (`--metrics-port`)
+
+Enable the observability listener alongside any full node, dev/fork node, or light client:
+
+```bash
+ZEVM_PROFILE=1 ./zig-out/bin/zevm \
+  --network mainnet \
+  --datadir /data/zevm \
+  --storage-engine flat_lsm \
+  --metrics-host 127.0.0.1 \
+  --metrics-port 6060 \
+  --engine-host 127.0.0.1 --engine-port 8551 --authrpc.jwtsecret /data/jwt.hex \
+  --p2p-port 30303 --max-peers 80 --snap
+```
+
+### Security Defaults
+
+- `--metrics-host` defaults strictly to `127.0.0.1` even when `--host 0.0.0.0` is configured, and accepts IPv4, bracketed IPv6 (e.g. `[::1]`), or `localhost`.
+- On loopback binds, ZEVM enforces RFC 9110 single-header loopback `Host` validation (`127.0.0.0/8`, `::1`, `localhost`) to prevent DNS rebinding attacks.
+- Binding `--metrics-host` to a non-loopback address logs an explicit startup warning because `/debug/*` endpoints are unauthenticated.
+- Passing `--metrics-host` without `--metrics-port` is rejected at startup.
+
+### HTTP Endpoints
+
+All endpoints support `GET` (and `/metrics`, `/healthz`, `/readyz` support `HEAD`):
+
+| Endpoint | Format | Contents |
+| --- | --- | --- |
+| `/metrics` | Prometheus `0.0.4` | Full `# HELP`/`# TYPE` exposition: `zevm_info`, `zevm_ready`, `zevm_chain_head_block`, P2P & snap peers, `zevm_snap_phase` state-set & counters, FlatDB layers & account/storage/code caches, LSM block cache, all 16 monotonic `zevm_telemetry_stage_seconds_total` stages, always-on `zevm_rpc_requests_total`, `zevm_rpc_errors_total`, `zevm_rpc_latency_seconds` histogram, shadow-diff counters, RSS, uptime |
+| `/healthz` | JSON (`200 OK`) | Process liveness plus chain ID, head block, `mode`, `storageEngine`, `peers`, `snapPeers`, `syncing`, `highestBlock`, `clTargetActive`, `snapPhase`, snap counters, txpool counts, `uptimeSeconds`, `residentMemoryBytes` |
+| `/readyz` | JSON (`200` / `503`) | Mode-aware Kubernetes readiness probe. Returns HTTP `503` with `"status":"not_ready","ready":false` and `notReadyReason` whenever syncing (`node_syncing`), mid-snap-sync (`waiting_peers`, `accounts`, `storage_and_code`, `trie_build`, `healing`, `adopting`, `error`), CL-pending at head 0 (`cl_sync_pending`), or light client unready (`light_client_not_synced`) |
+| `/debug/telemetry` | JSON | Recent 256-block & monotonic lifetime stage breakdowns across all 16 stages (`header_check`, `state_replay`, `tx_decode`, `sig_recovery`, `system_calls_pre`, `tx_validate`, `evm_exec`, nested `host_state`, `withdrawals`, `system_calls_post`, `prune_empty`, `txs_root`, `receipts_root`, `storage_roots`, `state_root`, `persist`) + per-method RPC counts & `p50Ns`/`p95Ns`/`p99Ns`, `parseNs`, `dispatchNs`, `serializeNs` |
+| `/debug/trace` | Chrome Trace JSON | Lock-free Perfetto / `chrome://tracing` timeline with parent block spans, sequential child stage spans, and RPC spans |
+| `/debug/otel` | OTLP/JSON (`resourceSpans` v1) | Up to the newest 2,048 spans with process-unique random trace namespace, scrape-stable `traceId`/`spanId`/`parentSpanId`, `eth.chain_id`, `zevm.storage_engine`, and OTLP status (`0=UNSET`, `2=ERROR`) |
+| `/debug/storage` | JSON | `flat_lsm` FlatDB `layers`, `persistedBlock`, `historyFloor`, `accountCache` & `storageCache` hits/misses/entries, `codeCache` entries/usedBytes, `lsmBlockCache` hits/misses/evictions/usedBytes/budgetBytes/entries, and `residentMemoryBytes` (`null` for `flatDb`/`lsmBlockCache` when not `flat_lsm`) |
+| `/debug/shadow` | JSON | Live Geth shadow-diff counters (`active`, `failFast`, `comparedTotal`, `matchedTotal`, `divergedTotal`, `transportErrors`, `lastMethod`, `lastDiff`) |
+
+### Quick Probe Commands
+
+```bash
+# Liveness & snap-sync progress
+curl -s http://127.0.0.1:6060/healthz | jq .
+
+# Readiness gate (HTTP 200 when caught up, 503 while syncing)
+curl -i http://127.0.0.1:6060/readyz
+
+# FlatDB & LSM BlockCache efficiency + RSS
+curl -s http://127.0.0.1:6060/debug/storage | jq .
+
+# Per-stage block execution timings & RPC latency percentiles
+curl -s http://127.0.0.1:6060/debug/telemetry | jq .
+
+# Save Chrome Trace for https://ui.perfetto.dev
+curl -s http://127.0.0.1:6060/debug/trace -o /tmp/zevm-trace.json
+```
+
+### Loopback Observability JSON-RPC Methods
+
+Even without `--metrics-port`, loopback JSON-RPC listeners (`--host 127.0.0.1`) always expose 6 read-only observability RPCs:
+
+- `zevm_telemetry`
+- `zevm_chromeTrace`
+- `zevm_otelTrace`
+- `zevm_storageStats`
+- `zevm_syncStatus`
+- `zevm_shadowDiffStatus`
+
+Loopback dev nodes **without** `--engine-port` additionally expose `zevm_setTelemetry([bool])` and `zevm_resetTelemetry()`. Non-loopback RPC listeners (`--host 0.0.0.0`) disable all `zevm_*` observability and dev RPCs; use `--metrics-port` on loopback instead.
+
+## 2. Stage Profiling, Chrome Traces & OpenTelemetry Push
+
+RPC request counters and `zevm_rpc_latency_seconds` histograms are always recorded on native builds (collapsing unknown methods to `_unknown`, malformed JSON to `_parse_error`, and invalid envelopes to `_invalid`).
+
+Enable detailed 16-stage block profiling and distributed span recording with environment variables:
+
+| Environment Variable | Effect |
+| --- | --- |
+| `ZEVM_LOG_LEVEL=err\|warn\|info\|debug` | Sets structured stderr JSON log verbosity (default `info`) |
+| `ZEVM_PROFILE=1` | Enables nanosecond 16-stage block profiling and ring-buffered span capture (8,192-span ring; zero overhead when off) |
+| `ZEVM_PROFILE=log` | Same as `ZEVM_PROFILE=1`, plus emits per-block stage summary lines to `stderr` |
+| `ZEVM_TRACE_FILE=<path>` | Enables span capture and atomically flushes Chrome Trace / Perfetto JSON to `<path>` on graceful exit and before shadow-diff abort |
+| `OTEL_EXPORTER_OTLP_ENDPOINT=<url>` | Automatically enables span capture and starts a 15-second background OTLP/HTTP JSON pusher with oldest-first paginated `span_id` cursor draining (max 2,048 spans/page), graceful shutdown flush, and 1 s / 1-page wall-clock-bounded abort flush |
+| `OTEL_EXPORTER_OTLP_HEADERS=<k=v,...>` | Optional comma-separated, percent-decoded auth/tenant headers for OTLP pushes (e.g. `Authorization=Bearer%20token,X-Tenant=prod`) |
+
+## 3. Live Side-by-Side Geth Fail-Fast Shadow-Diff Mode
+
+Run ZEVM alongside a reference go-ethereum (Geth) node on identical genesis/head to mirror every deterministic HTTP and WebSocket JSON-RPC and Engine API request under a shared cross-listener serialization lock, deep-compare responses field-by-field, and terminate immediately on the very first semantic divergence.
+
+### Preflight Checklist
+
+1. Confirm identical genesis block hash (`eth_getBlockByNumber("0x0", false)`) and identical head block on both ZEVM and Geth.
+2. Share the same `--authrpc.jwtsecret` file between ZEVM and Geth when mirroring Engine API traffic (`--debug-shadow-engine`).
+3. **Do NOT pass `--execution-apis`** — that compatibility flag adds non-standard `blockTimestamp` fields to transaction/receipt/log payloads that will intentionally diverge from Geth.
+4. `--debug-shadow-engine` is trusted-mode only and rejected in `--mode light`.
+
+### Launch Example
+
+```bash
+./zig-out/bin/zevm \
+  --datadir /tmp/zevm-shadow \
+  --storage-engine flat_lsm \
+  --genesis /tmp/genesis.json \
+  --engine-host 127.0.0.1 --engine-port 8551 --authrpc.jwtsecret /tmp/jwt.hex \
+  --host 127.0.0.1 --port 8545 \
+  --metrics-host 127.0.0.1 --metrics-port 6060 \
+  --debug-shadow-rpc http://127.0.0.1:18545 \
+  --debug-shadow-engine http://127.0.0.1:18551 \
+  --debug-shadow-dump /tmp/zevm-divergence.json
+```
+
+### Verified Shadow-Diff Flags & Environment Variables
+
+| Flag / Env | Purpose |
+| --- | --- |
+| `--debug-shadow-rpc <url>` | Mirror deterministic HTTP & WebSocket JSON-RPC requests (including notifications and filtered batches) to reference Geth |
+| `--debug-shadow-engine <url>` | Mirror Engine API requests (with single and batched `engine_forkchoiceUpdated*` → `engine_getPayload*` `payloadId` translation) using ZEVM's Engine JWT secret |
+| `--debug-shadow-dump <path>` / `ZEVM_SHADOW_DUMP_PATH=<path>` | Atomically write a mode `0600` JSON divergence artifact on mismatch |
+| `--debug-shadow-raw-dump` / `ZEVM_SHADOW_RAW_DUMP=1` | Opt in to unredacted request/response bodies and diff values in divergence dumps (default: structurally redacted — paths, hashed non-identifier keys, types, lengths, and short SHA-256 digests only) |
+| `--debug-shadow-no-abort` | Log divergences and increment `/debug/shadow` & Prometheus counters without exiting |
+
+### Fail-Fast Exit Codes & Shutdown Guarantees
+
+- **Exit code `134`:** Semantic divergence detected (envelope `jsonrpc`/`id`, `result` mismatch, or `error.code` / `error.data` mismatch).
+- **Exit code `135`:** Reference Geth transport error or timeout (15 s idle / 30 s total).
+- Before exiting, ZEVM flushes `ZEVM_TRACE_FILE`, performs a best-effort 1 s / 1-page OTLP flush, and atomically replaces the `--debug-shadow-dump` file via a `0600` temp sibling + rename.
+- Client-local and nondeterministic methods (`zevm_*`, `anvil_*`, `hardhat_*`, `evm_*`, `tevm_*`, `admin_*`, `txpool_*`, `miner_*`, `web3_clientVersion`, `engine_getClientVersionV1`, `engine_exchangeCapabilities`, `eth_syncing`, `net_peerCount`, `eth_gasPrice`, `eth_maxPriorityFeePerGas`, `eth_accounts`, `eth_estimateGas`, `eth_subscribe`/`eth_unsubscribe`, and filter RPCs) are automatically skipped.
+
+### Live Verification Suites
+
+```bash
+# Built-in shadow-diff + observability integration suite
+node tools/test_shadow_and_observability.mjs --zevm-bin ./zig-out/bin/zevm
+
+# Live Docker Geth differential RPC suite
+node tools/geth_diff_rpc.mjs --zevm-bin ./zig-out/bin/zevm --geth-image docker.io/ethereum/client-go:latest
+```
+
+## Related Pages
+
+- [Run A Full Node](./run-full-node)
+- [Native MCP Server & Agent Skill](./mcp-and-agent-skill)
+- [Full-Node Configuration](../reference/configuration/full-node)
+- [Troubleshooting](./troubleshooting)
 
 ---
 Source: https://zevm.sh/docs/raw/quickstart/run-full-node.md
 ---
 
-ZEVM runs as an Ethereum execution client in `trusted` mode when configured with `--network mainnet|sepolia|hoodi`, the Engine API listener, and devp2p.
+ZEVM operates as a complete disk-backed Ethereum execution client for **Mainnet**, **Sepolia**, **Hoodi**, and custom genesis networks. On 64-bit native hosts, ZEVM defaults to the full **Guillotine** EVM backend and the Nethermind-inspired **`flat_lsm`** storage engine (`FlatDB` + `LayerTree` + HalfPath `PathTrie` + 12-column pure-Zig `NativeFlatKv` LSM) with **zero startup RAM world-state hydration**.
 
-On 64-bit native targets, ZEVM defaults to the full **Guillotine** EVM backend and a **file-based on-disk datadir** (`$XDG_DATA_HOME/zevm/<network>` or `~/.zevm/<network>`).
+![Full-Node Operator Topology: Consensus Client paired with ZEVM Execution Layer](/docs/diagrams/cl-el-topology.svg)
 
-> Normative sources: [`docs/specs/prd.md`](https://github.com/evmts/zevm/blob/main/docs/specs/prd.md) and [`docs/specs/json-rpc-contract.md`](https://github.com/evmts/zevm/blob/main/docs/specs/json-rpc-contract.md).
+> Normative sources: [`docs/specs/prd.md`](https://github.com/evmts/zevm/blob/main/docs/specs/prd.md) and [`docs/specs/json-rpc-contract.md`](https://github.com/evmts/zevm/blob/main/docs/specs/json-rpc-contract.md). See [Full-Node Configuration](../reference/configuration/full-node) for the complete flag reference.
 
-## 1. Build ReleaseFast With Guillotine
+## 1. Build `ReleaseFast` With Full Guillotine
 
 Complete [Installation](./installation), then build the native `ReleaseFast` binary (64-bit native builds enable full **Guillotine** by default):
 
 ```bash
 bash tools/build.sh -Doptimize=ReleaseFast
+./zig-out/bin/zevm --version
 ```
 
 ## 2. Generate A Shared JWT Secret
 
-Consensus clients authenticate Engine API requests with a shared 32-byte hex secret:
+Consensus clients authenticate Engine API (`:8551`) requests with a shared 32-byte hex secret (`HS256`, `±60 s` clock-drift tolerance):
 
 ```bash
-openssl rand -hex 32 > ./jwt.hex
-chmod 600 ./jwt.hex
+mkdir -p /data/zevm
+openssl rand -hex 32 > /data/zevm/jwt.hex
+chmod 600 /data/zevm/jwt.hex
 ```
+
+If `--authrpc.jwtsecret` is omitted, ZEVM creates or loads `.zevm/jwtsecret` (mode `0600`) in the working directory.
 
 ## 3. Start ZEVM (Snap Sync Or Genesis Full Sync)
 
-### Snap sync (default with `--network`)
+### Ethereum Mainnet — Snap Sync (Recommended)
 
 ```bash
-./zig-out/bin/zevm \
+ZEVM_PROFILE=1 ./zig-out/bin/zevm \
   --network mainnet \
-  --sync-mode snap \
+  --datadir /data/zevm/mainnet \
+  --storage-engine flat_lsm \
   --cache-mb 8192 \
+  --sync-mode snap \
+  --history-retention 10064 \
+  --p2p-port 30303 \
   --max-peers 80 \
+  --snap \
   --engine-host 127.0.0.1 \
   --engine-port 8551 \
-  --authrpc.jwtsecret ./jwt.hex \
+  --authrpc.jwtsecret /data/zevm/jwt.hex \
+  --host 127.0.0.1 \
+  --port 8545 \
   --metrics-host 127.0.0.1 \
-  --metrics-port 6060 \
-  --p2p-port 30303 \
-  --snap
+  --metrics-port 6060
 ```
 
-By default `--network mainnet` stores its chain and state on disk at `~/.zevm/mainnet` (or `$XDG_DATA_HOME/zevm/mainnet`). On POSIX hosts ZEVM automatically raises its soft `RLIMIT_NOFILE` limit up to `262,144` (within the OS hard limit) and runs lock-free background LSM compaction. Pass `--datadir /path/to/data` to pick a custom location, or `--in-memory` for an ephemeral test run.
+What happens automatically on startup:
 
-### Full sync from genesis (with `era1` pre-Merge history)
+- **Datadir & Storage:** If `--datadir` is omitted with `--network`, ZEVM defaults to `$XDG_DATA_HOME/zevm/<network>` or `~/.zevm/<network>` using `--storage-engine flat_lsm`. Pass `--in-memory` only for ephemeral test runs.
+- **OS File Descriptor Headroom:** On POSIX hosts, ZEVM automatically raises its soft `RLIMIT_NOFILE` limit up to `262,144` (within the OS hard limit) so Mainnet LSM SSTables and P2P sockets do not exhaust descriptors. Under `systemd`, set `LimitNOFILE=262144`.
+- **Lock-Free Compaction & Streaming Snap Sync:** `NativeFlatKv` runs background leveled compaction off the write path, `trie_build` writes sorted 64 MiB SSTables straight to `L4` via the 16-way `BulkShardWriter`, and a barrier-free 32-worker strict bottom-up `DiskHealer` converges the state trie to exact pivot parity.
+- **RPC Safety:** Enabling the Engine API listener automatically disables dev-only RPC mutators (`anvil_*`, `hardhat_*`, `evm_*`, `tevm_*`, `testing_*`, and mutating `zevm_*`). Loopback listeners keep the 6 read-only `zevm_*` observability RPCs; `--metrics-port` exposes full Prometheus/health/trace endpoints on loopback (`127.0.0.1`).
 
-Because public P2P peers expire pre-Merge history (EIP-4444), genesis full sync reads pre-Merge blocks `0..15,537,393` from local `era1` archives via `--era1-dir` and executes every block from genesis to head:
+### Full Sync From Genesis (With `era1` Pre-Merge History)
+
+Because public P2P peers expire pre-Merge history (EIP-4444), genesis full sync reads pre-Merge blocks `0..15,537,393` from local `.era1` archives via `--era1-dir` and executes every block from genesis to head:
 
 ```bash
 ./zig-out/bin/zevm \
   --network mainnet \
   --datadir /mnt/nvme/zevm-mainnet \
+  --storage-engine flat_lsm \
   --sync-mode full \
   --era1-dir /mnt/nvme/mainnet-era1 \
   --cache-mb 4096 \
   --engine-host 127.0.0.1 \
   --engine-port 8551 \
-  --authrpc.jwtsecret ./jwt.hex \
-  --p2p-port 30303
+  --authrpc.jwtsecret /data/zevm/jwt.hex \
+  --p2p-port 30303 \
+  --max-peers 80 \
+  --metrics-host 127.0.0.1 \
+  --metrics-port 6060
 ```
 
-### Testnets (Hoodi & Sepolia)
+### Public Testnets (Hoodi & Sepolia)
 
 Replace `--network mainnet` with `--network hoodi` or `--network sepolia`:
 
 ```bash
 ./zig-out/bin/zevm \
   --network hoodi \
+  --datadir /data/zevm/hoodi \
+  --storage-engine flat_lsm \
+  --cache-mb 2048 \
+  --sync-mode snap \
+  --p2p-port 30303 \
+  --max-peers 50 \
+  --snap \
+  --engine-host 127.0.0.1 \
   --engine-port 8551 \
-  --authrpc.jwtsecret ./jwt.hex \
-  --p2p-port 30303
+  --authrpc.jwtsecret /data/zevm/jwt.hex \
+  --metrics-host 127.0.0.1 \
+  --metrics-port 6060
 ```
 
-## 4. Pair With A Consensus Client
+## 4. Pair With A Consensus Layer Client (Engine API v4)
 
-Point any Ethereum consensus client (Lighthouse, Lodestar, Prysm, Nimbus, Teku) at ZEVM's Engine API endpoint and the same JWT secret. Example with Lighthouse:
+Point any Ethereum Consensus Layer client (**Lighthouse v8.3.3+**, **Prysm**, **Lodestar**, **Nimbus**, or **Teku**) at ZEVM's Engine API endpoint (`http://127.0.0.1:8551`) using the exact same `jwt.hex`:
+
+### Lighthouse (v8.3.3+)
 
 ```bash
 lighthouse bn \
   --network mainnet \
   --execution-endpoint http://127.0.0.1:8551 \
-  --execution-jwt ./jwt.hex \
+  --execution-jwt /data/zevm/jwt.hex \
   --checkpoint-sync-url https://mainnet.checkpoint.sigp.io
 ```
 
-Enabling the Engine API listener automatically disables dev-only RPC methods (`anvil_*`, `hardhat_*`, `evm_*`, `zevm_*`, `tevm_*`, `testing_*`).
+### Prysm
 
-## Full-Node CLI Flags
+```bash
+prysm.sh beacon-chain \
+  --mainnet \
+  --execution-endpoint=http://127.0.0.1:8551 \
+  --jwt-secret=/data/zevm/jwt.hex \
+  --checkpoint-sync-url=https://mainnet.checkpoint.sigp.io \
+  --genesis-beacon-api-url=https://mainnet.checkpoint.sigp.io
+```
+
+### Lodestar
+
+```bash
+lodestar beacon \
+  --network mainnet \
+  --execution.urls http://127.0.0.1:8551 \
+  --jwtSecret /data/zevm/jwt.hex \
+  --checkpointSyncUrl https://mainnet.checkpoint.sigp.io
+```
+
+ZEVM serves `engine_exchangeCapabilities`, `engine_exchangeTransitionConfigurationV1`, `engine_getClientVersionV1`, `engine_forkchoiceUpdatedV1`–`V4`, `engine_newPayloadV1`–`V5`, `engine_getPayloadV1`–`V6`, `engine_getPayloadBodiesByHashV1`–`V2`, `engine_getPayloadBodiesByRangeV1`–`V2`, and `engine_getBlobsV1`–`V3` (including PeerDAS 128-cell proofs).
+
+## 5. Monitor Sync Phases & Verify Readiness
+
+During initial `--sync-mode snap`, ZEVM progresses through explicit phases visible in `/healthz`, `/readyz`, and Prometheus (`zevm_snap_phase`):
+
+`waiting_peers` → `accounts` → `storage_and_code` → `trie_build` → `healing` → `adopting` → `synced`
+
+![ZEVM snap/1 Streaming Sync and 32-Worker DiskHealer Pipeline](/docs/diagrams/snap-sync-pipeline.gif)
+
+Check live sync health, readiness, and storage cache stats:
+
+```bash
+# Live snap phase, peer counts, head block, and RSS
+curl -s http://127.0.0.1:6060/healthz | jq '{
+  ready, notReadyReason, chainId, storageEngine, headBlock,
+  peers, snapPeers, clTargetActive, snapPhase, snapPivotBlock,
+  snapAccountsSynced, snapStorageSlotsSynced, snapHealNodes
+}'
+
+# Readiness gate: returns HTTP 503 while syncing/healing, HTTP 200 when synced
+curl -i http://127.0.0.1:6060/readyz
+
+# FlatDB LayerTree, ReadCache hits/misses, and LSM BlockCache utilization
+curl -s http://127.0.0.1:6060/debug/storage | jq .
+
+# Standard Ethereum JSON-RPC sync check
+curl -s -X POST http://127.0.0.1:8545 \
+  -H 'content-type: application/json' \
+  --data '{"jsonrpc":"2.0","id":1,"method":"eth_syncing","params":[]}'
+```
+
+## 6. Observability, Live Geth Shadow Mode & Native MCP
+
+- **Prometheus, Readiness & Distributed Tracing:** Start with `ZEVM_PROFILE=1` and `--metrics-port 6060` to expose Prometheus `0.0.4` metrics (`/metrics`), liveness & readiness probes (`/healthz`, `/readyz`), 16-stage per-block nanosecond profiles & RPC latency percentiles (`/debug/telemetry`), Chrome Trace / Perfetto timelines (`/debug/trace` or `ZEVM_TRACE_FILE`), OpenTelemetry OTLP/JSON export (`/debug/otel` + periodic 15 s background push via `OTEL_EXPORTER_OTLP_ENDPOINT`), `FlatDB`/LSM stats (`/debug/storage`), and shadow-diff status (`/debug/shadow`). See [Observability, Tracing & Shadow Diff](./observability-and-shadow-diff).
+- **Live Geth Fail-Fast Shadow Mode:** Pass `--debug-shadow-rpc http://127.0.0.1:18545 --debug-shadow-engine http://127.0.0.1:18551 --debug-shadow-dump ./zevm-divergence.json` (do **not** pass `--execution-apis`) to mirror every deterministic RPC and Engine API call against a reference Geth node and terminate immediately (`exit(134)` on semantic diff, `exit(135)` on transport failure) after atomically writing a redacted `0600` JSON divergence artifact. Add `--debug-shadow-no-abort` to count without aborting or `--debug-shadow-raw-dump` for unredacted payloads.
+- **Native MCP Server & Agent Skill:** Run `zevm mcp --rpc-url http://127.0.0.1:8545 --engine-url http://127.0.0.1:8551 --metrics-url http://127.0.0.1:6060 --jwt-secret /data/zevm/jwt.hex --read-only` to give AI agents 10 structured tools and 6 live resources over stdio. See [Native MCP Server & Agent Skill](./mcp-and-agent-skill).
+
+## Key Full-Node CLI Flags
 
 | Flag | Config key | Default | Purpose |
 | --- | --- | --- | --- |
-| `--network <mainnet\|sepolia\|hoodi>` | `mode.trusted.network` | none (dev chain) | Embedded genesis, fork schedule, bootnodes, manual mining, default file datadir |
-| `--datadir <path>` | `mode.trusted.datadir` | `~/.zevm/<network>` (with `--network`) | On-disk database directory |
-| `--storage-engine <flat_lsm\|legacy_disk>` | `mode.trusted.storageEngine` | `flat_lsm` with `--network`, `legacy_disk` for local `--datadir` | Selects Nethermind-style zero-RAM `FlatDB+PathTrie+NativeFlatKv` or legacy hydrated disk store |
+| `--network <mainnet\|sepolia\|hoodi>` | `mode.trusted.network` | none (dev chain) | Embedded genesis, fork & BPO blob schedule, bootnodes, `manual` mining, default `flat_lsm` & `snap` |
+| `--datadir <path>` | `mode.trusted.datadir` | `~/.zevm/<network>` (with `--network`) | On-disk database directory (`<datadir>/kv/`, `nodekey`) |
+| `--storage-engine <flat_lsm\|legacy_disk>` | `mode.trusted.storageEngine` | `flat_lsm` on `--network`/`--era1-dir`, else `legacy_disk` | Nethermind-inspired zero-RAM `FlatDB`+`PathTrie`+`NativeFlatKv` LSM or legacy hydrated disk store |
 | `--in-memory` | `mode.trusted.inMemory` | `false` | Opt out of default file-based `--datadir` on `--network` |
-| `--sync-mode <snap\|full>` | `mode.trusted.syncMode` | `snap` (with `--network`) | `snap` adopts hashed flat state from pivot; `full` executes from genesis |
-| `--cache-mb <MiB>` | `mode.trusted.cacheMb` | `2048` (min `16`) | Total bounded RAM budget for flat read cache, trie cache, and LSM block caches |
-| `--era1-dir <path>` | `mode.trusted.era1Dir` | none | Pre-Merge `era1` archive directory for genesis full sync |
-| `--history-retention <blocks\|all>` | — | `10064` | Reverse state pre-images retained for past-block reads (`0` disables, `all` archives) |
-| `--engine-port <u16>` | `engineRpc.port` | off (`8551`) | Authenticated Engine API listener |
-| `--p2p-port <u16>` | `mode.trusted.p2pPort` | off (`30303`) | devp2p RLPx (`eth/68`, `eth/69`, `snap/1`) + `discv4` UDP port |
+| `--sync-mode <snap\|full>` | `mode.trusted.syncMode` | `snap` (with `--network`), else `full` | `snap` streams hashed state from pivot; `full` executes from genesis |
+| `--cache-mb <MiB>` | `mode.trusted.cacheMb` | `2048` (min `16`) | Bounded RAM budget for FlatDB read caches, trie cache, and LSM block cache |
+| `--era1-dir <path>` | `mode.trusted.era1Dir` | none | Pre-Merge `.era1` archive directory for `--sync-mode full` |
+| `--history-retention <blocks\|all>` | *(CLI only)* | `10064` | Reverse state pre-images retained for past-block reads (`0` disables, `all` archives) |
+| `--engine-host` / `--engine-port` / `--authrpc.jwtsecret` | `engineRpc.*` | off (`8551`, `.zevm/jwtsecret`) | HS256 JWT-authenticated Engine API listener for Consensus Layer clients |
+| `--p2p-port <u16>` | `mode.trusted.p2pPort` | off (`30303`) | devp2p RLPx (`eth/69`, `eth/68`, `snap/1`) TCP + `discv4` UDP port |
 | `--max-peers <u32>` | `mode.trusted.maxPeers` | `25` | Maximum concurrent devp2p peers (`80` recommended for Mainnet snap sync) |
-| `--metrics-host` / `--metrics-port` | `observability.metrics*` | loopback / off (`6060`) | Dedicated observability server (`/metrics`, `/healthz`, `/readyz`, `/debug/telemetry`, `/debug/storage`, `/debug/otlp`) |
-| `--shadow-rpc-url <url>` | `observability.shadowRpcUrl` | off | Live side-by-side Geth shadow-diff mode; exits `134` on divergence (`135` on transport failure) with redacted crash artifact |
+| `--snap` | `mode.trusted.p2p.snap` | `false` | Advertise and serve `snap/1` state ranges (auto-active during `--sync-mode snap`) |
+| `--metrics-host` / `--metrics-port` | *(CLI only)* | `127.0.0.1` / off | Observability server (`/metrics`, `/healthz`, `/readyz`, `/debug/telemetry`, `/debug/trace`, `/debug/otel`, `/debug/storage`, `/debug/shadow`) |
+| `--debug-shadow-rpc` / `--debug-shadow-engine` | *(CLI only)* | off | Live side-by-side Geth shadow-diff mode (`exit(134)` on semantic diff, `exit(135)` on transport failure; `--debug-shadow-dump`, `--debug-shadow-raw-dump`, `--debug-shadow-no-abort`) |
 
-## 5. Observability, Live Geth Shadow Mode & Native MCP
-
-- **Prometheus, Readiness & Stage Profiling:** Start with `ZEVM_PROFILE=1` and `--metrics-port 6060` to expose Prometheus `0.0.4` gauges/counters/histograms across all 16 block-execution and RPC stages (`/metrics`), Kubernetes liveness/readiness probes (`/healthz`, `/readyz`), per-block nanosecond stage profiles (`/debug/telemetry`), `FlatDb`/LSM cache stats (`/debug/storage`), and OTLP/HTTP trace export (`ZEVM_OTLP_ENDPOINT` / `/debug/otlp`).
-- **Live Geth Fail-Fast Shadow Mode:** Pass `--shadow-rpc-url http://127.0.0.1:18545 --shadow-fail-fast --shadow-dump-dir ./shadow-diffs` (plus `--shadow-engine-url` and `--shadow-engine-jwtsecret` for Engine API mirroring) to compare every JSON-RPC and Engine API response against a live Geth instance and abort violently (`exit(134)` on canonical diff, `exit(135)` on upstream failure) after writing a redacted `0600` JSON diff artifact.
-- **Native MCP Server & Agent Skill:** Run `zevm mcp --rpc-url http://127.0.0.1:8545 --metrics-url http://127.0.0.1:6060` (or `--read-only` to hide mutating tools) for JSON-RPC 2.0 stdio Model Context Protocol integration, paired with the agent skill at [`skills/zevm/SKILL.md`](https://github.com/evmts/zevm/blob/main/skills/zevm/SKILL.md).
+See [Full-Node Configuration](../reference/configuration/full-node) for every flag, JSON config example, and OS tuning guide.
 
 ## Hardware & Memory Expectations
 
-| Workload | Recommended RAM (`--cache-mb`) | Disk |
-| --- | --- | --- |
-| Local devnet with `--datadir` | 512 MiB – 2 GiB | < 1 GiB |
-| Hoodi / Sepolia full node | 8 – 16 GiB (`--cache-mb 2048`) | 200 – 400 GiB NVMe |
-| Mainnet full node (snap / pruned) | 16 – 32 GiB (`--cache-mb 4096`) | 1.5 – 2 TB NVMe |
+| Workload | Recommended RAM (`--cache-mb`) | Disk (NVMe SSD) | Open Ports |
+| --- | --- | --- | --- |
+| Local devnet with `--datadir` | 512 MiB – 2 GiB | < 1 GiB | Loopback only |
+| Hoodi / Sepolia full node | 8 – 16 GiB (`--cache-mb 2048`) | 200 – 400 GiB NVMe | `30303` TCP+UDP |
+| Ethereum Mainnet full node (`snap` / pruned) | 16 – 32 GiB (`--cache-mb 8192`) | 1.5 – 2 TB NVMe | `30303` TCP+UDP |
 
-RAM usage stays bounded by `--cache-mb` plus the unfinalized block diff buffer (`LayerTree`), independent of total database size on disk.
+RAM usage stays strictly bounded by `--cache-mb` plus the unfinalized block diff buffer (`LayerTree`), independent of total database size on disk.
 
 ## Related Pages
 
+- [Full Node Architecture](../concepts/full-node)
 - [Storage And Sync Architecture](../concepts/storage-and-sync)
-- [Trusted-Mode Configuration](../reference/configuration/trusted-mode)
 - [P2P Sync](../concepts/p2p-sync)
-- [Run Light Mode](./run-light-mode)
+- [Observability, Tracing & Shadow Diff](./observability-and-shadow-diff)
+- [Native MCP Server & Agent Skill](./mcp-and-agent-skill)
+- [Full-Node Configuration](../reference/configuration/full-node)
+- [Troubleshooting](./troubleshooting)
 
 ---
 Source: https://zevm.sh/docs/raw/quickstart/run-light-mode.md
@@ -1591,7 +2144,7 @@ Canonical error map in light mode:
 Source: https://zevm.sh/docs/raw/quickstart/run-trusted-mode.md
 ---
 
-Trusted mode is ZEVM's writable local dev-node runtime.
+Trusted mode (`--mode trusted`, the default) runs either a **Local Dev / Fork Node** (covered on this page) or a disk-backed **Ethereum Full Node** with `flat_lsm`, Engine API v4, and devp2p `snap/1` (see [Run A Full Node](./run-full-node)).
 
 > Normative sources: [`docs/specs/prd.md`](https://github.com/evmts/zevm/blob/main/docs/specs/prd.md) and [`docs/specs/json-rpc-contract.md`](https://github.com/evmts/zevm/blob/main/docs/specs/json-rpc-contract.md).
 >
@@ -1747,7 +2300,7 @@ curl -s -X POST -H 'content-type: application/json' \
   http://127.0.0.1:8545
 ```
 
-For Sepolia the `hash` is `0x25a5cc106eea7138acab33231d7160d69cb777ee0c2c553fcddf5138993e6dd9`. The presets are checked against well-known genesis hashes and fork IDs in tests; syncing a public network end to end is not validated. Details: [Network Presets](../reference/configuration/trusted-mode#network-presets).
+For Sepolia the `hash` is `0x25a5cc106eea7138acab33231d7160d69cb777ee0c2c553fcddf5138993e6dd9`. For complete Mainnet/Sepolia/Hoodi full-node setup, Consensus Layer pairing (Lighthouse / Prysm / Lodestar), `snap/1` sync phases, and Prometheus observability, see [Run A Full Node](./run-full-node) and [Full-Node Configuration](../reference/configuration/full-node).
 
 ## Validation Rules You Will Hit Most Often
 
@@ -1769,15 +2322,16 @@ Source: https://zevm.sh/docs/raw/quickstart/troubleshooting.md
 
 Before troubleshooting startup/runtime behavior, confirm [Installation](./installation) prerequisites are satisfied (Zig version, Rust/Cargo, pinned `voltaire` and `guillotine-mini` checkouts in `.deps/`, and successful source build output at `./zig-out/bin/zevm`).
 
-## Capture Startup Logs (Phase 1)
+## Capture Startup Logs
 
-Phase 1 has no dedicated ZEVM startup log-level or log-path knobs in the public CLI/config contract.
-Capture process `stderr` from your shell or service manager and inspect it for startup warnings/errors.
+Control structured stderr JSON log verbosity with `ZEVM_LOG_LEVEL=err|warn|info|debug` (default `info`). There is no CLI log-file path flag — capture process `stderr` from your shell or service manager and inspect it for startup warnings/errors.
 
 Shell redirection example:
 
 ```bash
-./zig-out/bin/zevm --mode light --network sepolia --consensus-rpc-url https://beacon.example --execution-rpc-url https://execution.example \
+ZEVM_LOG_LEVEL=info ./zig-out/bin/zevm --network mainnet --datadir /data/zevm/mainnet \
+  --storage-engine flat_lsm --engine-port 8551 --authrpc.jwtsecret /data/zevm/jwt.hex \
+  --p2p-port 30303 --max-peers 80 --snap --metrics-port 6060 \
   1>./zevm.stdout.log \
   2>./zevm.stderr.log
 ```
@@ -1790,6 +2344,23 @@ journalctl -u zevm.service -b --no-pager
 
 When startup fails before listener bind (or warns about non-strict stale checkpoint policy), check captured `stderr` first.
 For `--config` failures, the startup error record includes the config `path`, a `failureClass` such as `missing-file`, `malformed-json`, `schema`, or `validation`, and the underlying error name.
+
+## Full-Node Sync, Engine API, Storage & Shadow-Diff Issues
+
+Start full nodes with `--metrics-port 6060` (and optionally `ZEVM_PROFILE=1`) so `/healthz`, `/readyz`, `/debug/storage`, `/debug/telemetry`, and `/debug/shadow` give immediate root-cause visibility.
+
+| Symptom | Likely cause | Fix |
+| --- | --- | --- |
+| `GET /readyz` returns HTTP `503` | Node is syncing (`notReadyReason`: `waiting_peers`, `accounts`, `storage_and_code`, `trie_build`, `healing`, `adopting`, `node_syncing`, or `cl_sync_pending`) | Inspect `curl -s http://127.0.0.1:6060/healthz \| jq .` to track `snapPhase`, `snapPivotBlock`, `snapAccountsSynced`, `snapStorageSlotsSynced`, `snapHealNodes`, and `peers` |
+| Stuck in `waiting_peers` or low `snapPeers` | Port `30303` TCP/UDP blocked by firewall/NAT, or `--max-peers` too low | Open both TCP and UDP on `--p2p-port` (default `30303`), pass `--max-peers 80 --snap`, and verify bootnodes aren't overridden to unreachable peers |
+| Consensus client (Lighthouse / Prysm / Lodestar) gets HTTP `401` on `:8551` | Mismatched `jwt.hex` or host clock skew `> 60 s` | Verify identical 64-hex-char secret on both CL and ZEVM (`--authrpc.jwtsecret`), mode `0600`, and sync host NTP clock (`timedatectl` / `chronyc`) |
+| `EMFILE` / too many open files during Mainnet sync | OS hard `NOFILE` limit (`ulimit -Hn`) is below Mainnet SSTable + peer headroom | ZEVM automatically raises its soft `RLIMIT_NOFILE` up to `262,144` within the hard limit. Raise the OS hard limit (`LimitNOFILE=262144` in systemd or `/etc/security/limits.conf`) |
+| High RSS or slow cold reads on `flat_lsm` | `--cache-mb` oversized for host RAM, or too small for hot working set | Inspect `curl -s http://127.0.0.1:6060/debug/storage \| jq .` (`lsmBlockCache.usedBytes / budgetBytes`, `accountCache` / `storageCache` hit ratios, `residentMemoryBytes`); tune `--cache-mb` (e.g. `4096`–`8192` on 16–32 GiB hosts) and `--history-retention` |
+| High block execution latency | Specific pipeline bottleneck (`sig_recovery`, `evm_exec`, `storage_roots`, `state_root`, `persist`) | Launch with `ZEVM_PROFILE=1 --metrics-port 6060`, inspect `/debug/telemetry`, and open `/debug/trace` in `https://ui.perfetto.dev` |
+| Dev RPCs (`anvil_*`, `zevm_mine`, etc.) return `-32601` | Engine API (`--engine-port`) is enabled, or `--host` is non-loopback (`0.0.0.0`) | Expected production hardening: dev mutators are strictly disabled on full nodes and non-loopback listeners. Use `--metrics-port` on loopback for observability |
+| Live Geth shadow-diff exits immediately with code `134` | Semantic divergence against reference Geth (most commonly caused by passing `--execution-apis` or mismatched genesis/head) | Inspect `--debug-shadow-dump` JSON artifact (add `--debug-shadow-raw-dump` if full payloads are needed). Remove `--execution-apis`, confirm matching genesis hash (`0x0`), or pass `--debug-shadow-no-abort` to record without exiting |
+| Live Geth shadow-diff exits with code `135` | Reference Geth RPC or Engine endpoint unreachable or timed out (`15 s` idle / `30 s` total) | Verify `--debug-shadow-rpc` / `--debug-shadow-engine` URLs and matching Engine JWT secret on reference Geth |
+| `zevm mcp` returns `-32602` for `zevm_rpc` / `zevm_engine_rpc` or URL override | `--read-only` is active, or per-call `rpcUrl`/`metricsUrl` points outside operator-configured origin (or `engineUrl` override attempted) | Remove `--read-only` only when mutation is intended; `zevm_engine_rpc` never permits per-call URL overrides |
 
 ## RPC Request Logs
 
@@ -1994,7 +2565,11 @@ jq . /path/to/zevm.config.json
 
 ## Related Pages
 
+- [Run A Full Node](./run-full-node)
+- [Observability, Tracing & Shadow Diff](./observability-and-shadow-diff)
+- [Native MCP Server & Agent Skill](./mcp-and-agent-skill)
 - [Run Light Mode](./run-light-mode)
+- [Full-Node Configuration](../reference/configuration/full-node)
 - [Configuration Overview](../reference/configuration/overview)
 - [Trusted-Mode Configuration](../reference/configuration/trusted-mode)
 - [Light-Mode Configuration](../reference/configuration/light-mode)
@@ -2007,75 +2582,97 @@ Source: https://zevm.sh/docs/raw/reference/benchmarks.md
 
 ZEVM benchmarks both **end-to-end consensus-verified Engine API + JSON-RPC workloads** against **Nethermind** (primary architectural reference), **Reth**, and **Geth**, and **steady-state native Zig microbenchmarks** for every full-node storage subsystem.
 
-Full raw JSON samples, per-round host loads, min–max spreads, and `zevm_telemetry` stage breakdowns are committed under [`bench/cross-client/results/2026-12-06-fullnode/report.md`](https://github.com/evmts/zevm/blob/main/bench/cross-client/results/2026-12-06-fullnode/report.md).
+Full raw JSON samples, per-round host loads, min–max spreads, and `zevm_telemetry` stage breakdowns are committed under [`bench/cross-client/results/2026-12-07-v0.2.0/report.md`](https://github.com/evmts/zevm/blob/main/bench/cross-client/results/2026-12-07-v0.2.0/report.md) (`disk-cold-r3.json`, `disk-r3.json`, and `chain-1000-results.json`).
 
 ## Full-Node `flat_lsm` vs Nethermind, Reth & Geth
 
-Recorded `2026-12-06` on bare-metal `x86_64` Linux (48 CPUs, AMD EPYC 7443P) using sealed Geth v1.17.12 `ExecutionPayloadV3` blocks. Every client validates every block's state root, receipts root, and block hash on disk with **0-diff canonical consensus**.
+Recorded `2026-12-07` on bare-metal `x86_64` Linux (`nyc-01`, 48 threads, AMD EPYC 7443P) using sealed Geth `v1.17.12` `ExecutionPayloadV3` blocks against **ZEVM `v0.2.0`**, **Reth `v2.11.0`**, **Nethermind `v2.3.0`**, and **Geth `v1.17.12`**. Every client validates every block's state root, receipts root, and block hash on disk with **0-diff canonical consensus**.
 
-An interactive dark-editorial benchmark dashboard comparing all workloads, per-stage nanosecond flame bars, JSON-RPC throughput, and 0-diff `stateRoot` parity witnesses lives in [`evmts/evm-client-benchmarks`](https://github.com/evmts/evm-client-benchmarks) (`site/public/index.html`).
+> **Fairness & transport disclosures:** All containerized clients (Nethermind, Reth, Geth) run with Linux `--network host` (`host-loopback`) alongside native ZEVM to eliminate rootless published-port proxy latency skew. Peak memory uses Linux kernel `VmHWM` (`/proc/<pid>/status`) alongside periodic `VmRSS` samples. Restart tests run with `pageCacheDropped: false` (rootless containers cannot drop kernel page cache) and are labeled **Warm-OS Restart (Page Cache Retained)**. Per-client defaults: ZEVM `flat_lsm` (`--cache-mb 2048` 1k-block / `1024` Wave-2b, synchronous finalized `fdatasync`), Nethermind (HalfPath RocksDB + .NET GC + parallel prewarming), Reth (MDBX + in-memory engine buffer + parallel prewarming + precompile cache), Geth (`--state.scheme=path --cache 4096`).
 
-### Wave-2b On-Disk 12-Workload Suite (`evm-client-benchmarks`, 3-round medians, 0-diff `headStateRoot`)
+An interactive dark-editorial benchmark dashboard comparing all workloads, 1,000-block sustained execution curves, per-stage nanosecond flame bars, JSON-RPC throughput, and 0-diff `stateRoot` parity witnesses lives in [`evmts/evm-client-benchmarks`](https://github.com/evmts/evm-client-benchmarks) (`site/public/index.html`).
 
-All 4 clients verified **13/13 `VALID` payloads** to identical `headHash` (`0x20d943e2...af8c75`) and `headStateRoot` (`0xb2602a3a...061dae6`):
+### 1,000-Block Consecutive Mixed-Workload Execution (`chain-1000-results.json`, On-Disk, `--network host`, 0-Diff `5/5` Checkpoints)
 
-| Workload (`newPayload` / `NP+FCU` MGas/s) | ZEVM `flat_lsm` | Nethermind v2.3.0 | Reth v2.11.0 | Geth v1.17.12 |
-| --- | ---: | ---: | ---: | ---: |
-| `compute_keccak_alu` | **367.8** / **361.6** | 333.5 / 314.0 | 54.5 / 53.7 | 92.2 / 90.6 |
-| `erc20_500tx` | **1,056.1** / **868.5** | 153.8 / 152.3 | 178.5 / 173.6 | 297.5 / 111.7 |
-| `storage_cold_1200slots` | **3,888.6** / **2,278.3** | 649.5 / 634.4 | 176.7 / 169.2 | 225.9 / 152.2 |
-| `eth_transfers_1000tx` | **960.1** / **830.1** | 427.9 / 372.9 | 74.0 / 59.9 | 85.1 / 72.0 |
-| `precompile_ecrecover_4k` | **89.4** / **89.0** | 64.7 / 33.5 | 32.8 / 32.7 | 56.3 / 55.5 |
-| `precompile_modexp256_5k` | **182.1** / **179.1** | 43.5 / 42.6 | 141.9 / 140.0 | 30.5 / 30.0 |
-| `precompile_bn254mul_2k` | 166.5 / 164.6 | **194.2** / **189.3** | 81.7 / 81.3 | 135.5 / 84.2 |
-| `erc20_500tx_warm` | **1,044.4** / **872.8** | 336.7 / 295.9 | 391.0 / 358.2 | 99.7 / 88.3 |
-| `prestate_accounts_1000tx` | **832.5** / **633.7** | 365.1 / 354.2 | 215.6 / 209.7 | 94.7 / 77.7 |
-| `prestate_erc20_500tx` | **969.8** / **728.1** | 307.8 / 286.3 | 214.3 / 207.0 | 364.6 / 321.6 |
-| `cold_accounts_1000tx` | **739.8** / **563.9** | 306.0 / 287.9 | 364.5 / 337.0 | 184.8 / 168.5 |
-| `cold_erc20_500tx` | **910.3** / **679.4** | 291.8 / 278.4 | 290.2 / 276.9 | 75.8 / 73.2 |
-| **12-Workload Geomean** | **601.3** / **496.5** | 222.8 / 199.7 | 145.6 / 138.0 | 115.6 / 92.7 |
+Replaying **1,000 consecutive Geth-sealed mixed blocks** (`14.89 GGas`, `384,400` EIP-1559 transactions across 40% DeFi ERC-20, 25% ETH transfers, 15% mixed Mainnet, 10% state-trie expansion, 5% EVM compute, and 5% uncached precompiles on a 10,000-account / 2,000-holder prestate) with full on-disk persistence and mandatory canonical `stateRoot` verification at blocks 100, 250, 500, 750, and 1,000 (`bench/cross-client/chain_1000_bench.mjs`):
 
-ZEVM `flat_lsm` wins **11 of 12** Engine API workloads (**2.70×** Nethermind, **4.13×** Reth, **5.20×** Geth geometric mean on `engine_newPayloadV3`) and **5 of 5** concurrent JSON-RPC workloads:
+| Client | Engine API Wall (Continuous) | Avg ms/blk | p50 / p99 ms | Sustained MGas/s | Peak `VmHWM` (Sampled RSS) | Final Disk | Ready | 0-Diff |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :---: |
+| **Reth v2.11.0** | **13.84 s** (14.39 s) | 13.84 ms | 12.04 / 41.18 ms | **1,076.0 MGas/s** | 1,275.7 MiB (1,244.9) | **134.9 MiB** | 362 ms | 5/5 |
+| **Nethermind v2.3.0 (HalfPath)** | **14.27 s** (14.85 s) | 14.27 ms | 12.54 / **38.53 ms** | 1,043.3 MGas/s | 2,949.0 MiB (2,949.0) | 261.8 MiB | 6,152 ms | 5/5 |
+| **Geth v1.17.12** | **21.53 s** (22.07 s) | 21.53 ms | 19.93 / 70.14 ms | 691.6 MGas/s | **755.7 MiB** (753.7) | 899.9 MiB | 649 ms | 5/5 |
+| **ZEVM `flat_lsm` v0.2.0** | **29.25 s** (29.26 s) | 29.25 ms | 23.50 / 59.72 ms | 509.2 MGas/s | 810.1 MiB (701.2) | 447.6 MiB | **181 ms** | 5/5 |
 
-| Concurrent JSON-RPC (Wave-2b on-disk, 8 workers) | ZEVM `flat_lsm` | Nethermind v2.3.0 | Reth v2.11.0 | Geth v1.17.12 |
-| --- | ---: | ---: | ---: | ---: |
-| `eth_chainId` | **94,063 RPS** (`71 µs` p50) | 2,225 RPS | 5,664 RPS | 3,889 RPS |
-| `eth_getBalance` | **77,183 RPS** (`81 µs` p50) | 1,955 RPS | 3,154 RPS | 2,444 RPS |
-| `eth_call_erc20_balanceOf` | **37,872 RPS** (`206 µs` p50) | 1,356 RPS | 2,514 RPS | 2,411 RPS |
-| `eth_getBlockByNumber` | **26,669 RPS** (`268 µs` p50) | 3,602 RPS | 1,895 RPS | 997 RPS |
-| `eth_getLogs_erc20` | **315 RPS** (`21.6 ms` p50) | 9 RPS | 33 RPS | 18 RPS |
+Key sustained-chain takeaways:
+- **Fastest startup, tighter tail latency than Geth, compact RAM & disk:** ZEVM `flat_lsm` starts in **181 ms** (34× faster than Nethermind, 3.6× faster than Geth), achieves **1.17× lower `p99` tail latency** than Geth (`59.72 ms` vs `70.14 ms`) and **2.0× smaller on-disk size** (`447.6 MiB` vs `899.9 MiB`), while keeping kernel peak `VmHWM` at **`810.1 MiB`** (**3.64× less RAM** than Nethermind's `2,949.0 MiB` and **1.57× less** than Reth's `1,275.7 MiB`).
+- **Honest architectural gap on long warm chains:** Reth (`13.84 s`, async background MDBX persistence + parallel tx prewarming + precompile cache), Nethermind (`14.27 s`, accelerating from `24.2 ms/blk` to `7.5 ms/blk` after RyuJIT warmup at block 400+ using `2.95 GiB` RAM + parallel prewarming), and Geth (`21.53 s`, `--cache 4096`) finish 1,000 consecutive blocks faster than ZEVM (`29.25 s`), which executes transactions serially with synchronous durable `fdatasync` persistence.
 
-### 20k-Account / 20k-ERC-20-Holder Prestate & Cold Restart (`disk-cold-r2.json`, 2-round medians)
+### Live Ethereum Mainnet Execution Telemetry (`436.5M` Accounts, `501 GiB` Disk, `Lighthouse/v8.3.3`)
 
-| Workload / Metric | ZEVM `flat_lsm` | Nethermind v2.3.0 | Reth v2.11.0 | Geth v1.17.12 | ZEVM `legacy_disk` |
+Recorded live on bare-metal `nyc-02` ([`bench/cross-client/results/mainnet-live-proof.json`](https://github.com/evmts/zevm/blob/main/bench/cross-client/results/mainnet-live-proof.json) + `mainnet-live-blocks.jsonl.gz`) on the exact `v0.2.0` `ReleaseFast` binary (`sha256: 7f8b4639e015a03e…`) after full `snap/1` sync of Ethereum Mainnet (`436,510,449` accounts, `~1.55B` storage slots, `~2.7M` bytecodes) paired with `Lighthouse/v8.3.3` reporting `is_syncing: false`, `is_optimistic: false`, `el_offline: false`, `sync_distance: "0"` (`head_slot: 15821060`):
+
+- **5,235 consecutive real Mainnet blocks verified** (`#26575620..#26580854`, including automatic live reorg recovery via `flatdb_persisted_rewound` at `#26577241`) with **0 parent-chain breaks and 0 state-root/receipt mismatches**.
+- **Independently verifiable:** Run `node bench/cross-client/verify_mainnet_proof.mjs --online` to verify the gzipped 5,235-block SHA-256 digest, contiguous parent-hash chain, raw Lighthouse response, binary SHA-256, and live cross-check against public Ethereum Mainnet RPC (`https://ethereum-rpc.publicnode.com`).
+- **`20.11 GiB` `VmRSS` / `20.34 GiB` kernel `VmHWM`** on `501 GiB` on-disk `flat_lsm` state (`--cache-mb 8192`).
+- Live sample tip blocks from `v0.2.0` `/debug/telemetry` (`ZEVM_PROFILE=1`):
+
+| Mainnet Block | Txs | Gas Used | Total Time | EVM Exec | PathTrie Root | Persist | Effective Rate |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `#26580847` | 106 | 5.67 M | **67.2 ms** | 29.0 ms | 27.9 ms | 1.3 ms | 84.3 MGas/s |
+| `#26580850` | 270 | 41.21 M | 325.1 ms | 156.7 ms | 112.1 ms | 14.0 ms | **126.8 MGas/s** |
+| `#26580852` | 248 | 34.41 M | 221.2 ms | 88.0 ms | 94.3 ms | 8.7 ms | **155.6 MGas/s** |
+| `#26580853` | 300 | 37.83 M | 490.5 ms | 370.4 ms | 67.6 ms | 10.4 ms | 77.1 MGas/s |
+| `#26580854` | 280 | 22.36 M | 483.8 ms | 315.9 ms | 118.4 ms | 12.3 ms | 46.2 MGas/s |
+| `#26580855` | 98 | 6.36 M | **73.6 ms** | 32.8 ms | 25.3 ms | 3.4 ms | 86.4 MGas/s |
+
+*(Heavy cold-trie / 40M–47M-gas tip spikes in the same 10-block sample window ranged from `1.51 s` to `2.84 s`, well within Ethereum's 12 s slot budget.)*
+
+### 12-Workload 20k-Prestate + Warm-OS Restart Suite (`2026-12-07-v0.2.0/disk-cold-r3.json`, 3-Round Medians, `--network host`, 0-Diff)
+
+All clients verified **13/13 `VALID` payloads** to identical canonical `headHash` and `headStateRoot` (`20,000` prestate accounts, `20,000` ERC-20 holders, graceful stop + Warm-OS Restart after `prestate_erc20_500tx`, host loadavg `13.96–23.47` on 48 threads):
+
+| Workload (`newPayload` / `NP+FCU` MGas/s) | ZEVM `flat_lsm` | Nethermind v2.3.0 | Reth v2.11.0 | Geth v1.17.12 | ZEVM `legacy_disk` |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| `erc20_500tx` (`newPayload` / `NP+FCU`) | **588** / **508** MGas/s | 227 / 198 MGas/s | 441 / 425 MGas/s | 185 / 138 MGas/s | 565 / 455 MGas/s |
-| `erc20_500tx_warm` (`newPayload` / `NP+FCU`) | **522** / **470** MGas/s | 397 / 379 MGas/s | 491 / 462 MGas/s | 162 / 146 MGas/s | 396 / 340 MGas/s |
-| `eth_transfers_1000tx` (`newPayload`) | **447** MGas/s | 369 MGas/s | 222 MGas/s | 106 MGas/s | 365 MGas/s |
-| `storage_cold_1200slots` (`newPayload`) | **1,891** MGas/s | 547 MGas/s | **2,260** MGas/s | 625 MGas/s | 4,146 MGas/s |
-| `prestate_erc20_500tx` (`newPayload`) | **256** MGas/s | 250 MGas/s | 144 MGas/s | 150 MGas/s | 520 MGas/s |
-| `cold_accounts_1000tx` post-restart (`newPayload` / `NP+FCU`) | **215** / **190** MGas/s | 98 / 97 MGas/s | 167 / 139 MGas/s | 94 / 87 MGas/s | 145 / 131 MGas/s |
-| `cold_erc20_500tx` post-restart (`newPayload` / `NP+FCU`) | **164** / **147** MGas/s | 123 / 100 MGas/s | 69 / 67 MGas/s | 149 / 130 MGas/s | 586 / 427 MGas/s |
-| Graceful stop | **57.8 ms** | 855 ms | 2,180 ms | 624 ms | 88.7 ms |
-| Cold restart ready (zero-RAM reopen) | **163 ms** | 10,967 ms | 940 ms | 1,168 ms | 437 ms |
+| `compute_keccak_alu` | 391.3 / 385.7 | 274.1 / 271.2 | **493.9** / **487.5** | 252.4 / 249.6 | 396.8 / 391.6 |
+| `erc20_500tx` | 1,028.4 / 835.9 | 328.9 / 319.7 | **1,457.0** / **1,375.1** | 793.1 / 629.7 | 1,225.2 / 831.8 |
+| `storage_cold_1200slots` | 3,504.8 / 2,069.9 | 1,785.9 / 1,693.4 | **3,513.5** / **3,210.4** | 2,258.7 / 2,152.6 | 4,192.1 / 1,998.6 |
+| `eth_transfers_1000tx` | 1,010.1 / 876.1 | 720.7 / 660.0 | **1,559.5** / **1,389.4** | 1,143.8 / 832.9 | 1,326.5 / 888.0 |
+| `precompile_ecrecover_4k` | 84.4 / 83.9 | 296.7 / 289.7 | **402.9** / **396.5** | 132.9 / 132.0 | 83.4 / 83.0 |
+| `precompile_modexp256_5k` | 177.5 / 173.8 | 315.1 / 302.0 | **321.6** / **314.9** | 58.5 / 58.2 | 168.2 / 165.2 |
+| `precompile_bn254mul_2k` | 163.1 / 161.1 | 482.0 / 468.1 | 478.4 / 470.3 | **618.1** / **599.1** | 158.2 / 156.5 |
+| `erc20_500tx_warm` | 1,046.1 / 845.7 | 431.4 / 422.8 | **1,600.8** / **1,513.5** | 1,019.5 / 787.4 | 1,280.7 / 862.0 |
+| `prestate_accounts_1000tx` | 788.8 / 541.1 | 521.2 / 506.0 | **968.8** / **904.2** | 546.3 / 470.2 | 1,130.6 / 638.2 |
+| `prestate_erc20_500tx` | 835.8 / 563.2 | 393.2 / 381.3 | **1,310.1** / **1,198.5** | 738.4 / 573.9 | 1,120.0 / 652.9 |
+| `cold_accounts_1000tx` (post-restart) | 639.1 / 458.7 | 358.3 / 348.3 | **685.3** / **651.4** | 488.8 / 442.0 | 203.4 / 176.9 |
+| `cold_erc20_500tx` (post-restart) | 713.4 / 508.9 | 378.4 / 369.4 | **871.8** / **726.8** | 677.2 / 570.8 | 1,096.3 / 649.3 |
+| **12-Workload Geomean** | **566.6** / **456.8** | 446.4 / 431.5 | **903.7** / **847.0** | 513.8 / 450.3 | 599.8 / 439.0 |
+
+### Warm-OS Restart (Page Cache Retained, `pageCacheDropped: false`) & Graceful Shutdown
+
+| Metric (`disk-cold-r3.json`, 3-round medians) | ZEVM `flat_lsm` | Nethermind v2.3.0 | Reth v2.11.0 | Geth v1.17.12 | ZEVM `legacy_disk` |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Graceful stop | **103.9 ms** | 477.8 ms | 2,392.3 ms | 1,507.5 ms | 30.8 ms |
+| Warm-OS restart ready (`pageCacheDropped: false`) | **212.2 ms** | 6,270.8 ms | 331.4 ms | 411.2 ms | 233.9 ms |
 | Blocks lost on graceful stop | **0** | 0 | 0 | 0 | 0 |
-| On-disk data size at stop | **14.1 MiB** | 11.5 MiB | 9.0 MiB | 290.2 MiB | 8.4 MiB |
+| On-disk data size at stop | 14.1 MiB | 11.5 MiB | **9.0 MiB** | 290.2 MiB | 8.4 MiB |
 
-Key takeaways vs **Nethermind v2.3.0** (our primary reference architecture):
+Key takeaways vs **Nethermind v2.3.0** (reference architecture), **Geth v1.17.12**, and **Reth v2.11.0**:
 
-- **67.3× faster cold restart** (`163 ms` vs `10,967 ms`) and **14.8× faster graceful stop** (`57.8 ms` vs `855 ms`), with **0 blocks lost**.
-- **2.59× faster `erc20_500tx`** (`588` vs `227` MGas/s) and **3.45× faster `storage_cold_1200slots`** (`1,891` vs `547` MGas/s).
-- **2.19× faster post-restart `cold_accounts_1000tx`** (`215` vs `98` MGas/s — #1 across all 5 clients) and **1.34× faster post-restart `cold_erc20_500tx`** (`164` vs `123` MGas/s, also beating Reth's `69` and Geth's `149`).
+- **Beats both Nethermind and Geth on 12-workload geometric mean** (`566.6` vs `446.4` Nethermind **1.27×**, vs `513.8` Geth **1.10×** on `engine_newPayloadV3`), outperforming both on **9 of 12** workloads (`erc20_500tx` `3.13×` Nethermind / `1.30×` Geth; `storage_cold_1200slots` `1.96×` Nethermind / `1.55×` Geth; `cold_accounts_1000tx` `1.78×` Nethermind / `1.31×` Geth).
+- **#1 fastest Warm-OS restart (`212.2 ms`)** across all 4 clients (**29.6× faster** than Nethermind `6,270.8 ms`, **1.94× faster** than Geth `411.2 ms`, **1.56× faster** than Reth `331.4 ms`) and **#1 fastest graceful shutdown (`103.9 ms`)** with **0 blocks lost**.
+- **Where competitors lead:** Reth v2.11.0 leads 12-workload single-block throughput (`903.7 MGas/s` geomean) via parallel multi-core tx prewarming + precompile result caching + async MDBX writes; Geth leads `precompile_bn254mul_2k` (`618.1 MGas/s`) and Nethermind/Reth lead `precompile_ecrecover_4k` (`296.7`/`402.9 MGas/s`) over ZEVM's serial uncached precompile execution (`84.4`/`163.1 MGas/s`).
 
-### Concurrent JSON-RPC Load (8 keep-alive workers, 2s each)
+### Concurrent JSON-RPC Load (8 Keep-Alive Workers, 2s Each, `--network host`)
 
-| Method (`disk-r3.json` 3-round medians / `disk-cold-r2.json` 20k cold-restart) | ZEVM `flat_lsm` | Nethermind v2.3.0 | Reth v2.11.0 | Geth v1.17.12 | ZEVM `legacy_disk` |
+| Method (`disk-cold-r3.json` / `disk-r3.json`, 3-round medians) | ZEVM `flat_lsm` | Nethermind v2.3.0 | Reth v2.11.0 | Geth v1.17.12 | ZEVM `legacy_disk` |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| `eth_chainId` (3-round disk) | **24,110 RPS** (236 µs) | 3,703 RPS | 4,749 RPS | 4,257 RPS | 21,385 RPS |
-| `eth_getBalance` (3-round disk) | **24,662 RPS** (159 µs) | 3,520 RPS | 5,125 RPS | 4,675 RPS | 18,925 RPS |
-| `eth_call_erc20_balanceOf` (3-round / 20k cold) | **13,130** / **9,655 RPS** | 2,298 / 2,822 RPS | 4,377 / 5,593 RPS | 3,762 / 4,251 RPS | 9,463 / 7,814 RPS |
-| `eth_getBlockByNumber` (3-round / 20k cold) | **7,828** / **8,260 RPS** | 2,774 / 3,408 RPS | 3,864 / 5,013 RPS | 1,862 / 2,353 RPS | 6,562 / 6,664 RPS |
-| `eth_getLogs_erc20` (3-round disk) | **283 RPS** (21.7 ms) | 277 RPS | 248 RPS | 110 RPS | 247 RPS |
+| `eth_chainId` | **72,995** / **66,546 RPS** (`96 µs` p50) | 41,664 / 41,991 RPS | 55,023 / 49,595 RPS | 43,933 / 40,922 RPS | 78,524 / 64,881 RPS |
+| `eth_getBalance` | **70,840** / **67,872 RPS** (`96 µs` p50) | 41,134 / 42,514 RPS | 50,862 / 52,381 RPS | 40,822 / 29,283 RPS | 74,235 / 67,269 RPS |
+| `eth_call_erc20_balanceOf` | 34,088 / 31,316 RPS (`234 µs` p50) | 23,370 / 27,708 RPS | **48,414** / **48,201 RPS** | 31,776 / 23,797 RPS | 33,857 / 32,792 RPS |
+| `eth_getBlockByNumber` | 28,893 / **23,394 RPS** (`269 µs` p50) | 18,045 / 19,503 RPS | **33,959** / 22,122 RPS | 12,628 / 8,508 RPS | 29,994 / 22,370 RPS |
+| `eth_getLogs_erc20` | 176 / 692 RPS | **181** / **783 RPS** | 170 / 688 RPS | 140 / 347 RPS | 179 / 750 RPS |
+
+On the 8-workload `disk-r3.json` suite (0 extra prestate, 3 rounds, `--network host`), ZEVM `flat_lsm` also leads all 4 full-node clients on `erc20_500tx` (`1,074.9` vs Reth `1,065.1`, Geth `760.2`, Nethermind `343.3`), `storage_cold_1200slots` (`3,664.1` vs Reth `3,578.7`, Geth `1,791.4`, Nethermind `1,681.9`), `eth_chainId` (`66,546 RPS`), `eth_getBalance` (`67,872 RPS`), and `eth_getBlockByNumber` (`23,394 RPS`), with `498.6 MGas/s` 8-workload geomean (`1.07×` Nethermind `466.8`, `1.22×` Geth `408.1`; Reth `770.6`).
 
 ## Native Zig `ReleaseFast` Subsystem Microbenchmarks
 
@@ -2271,7 +2868,7 @@ zig build abi-tests
 zig build verify
 ```
 
-`zig build dependency-preflight` checks the Zig version against `--zig-version`, confirms that the `.deps/voltaire` and `.deps/guillotine-mini` checkouts that `build.zig.zon` resolves by path exist, and fails unless each checkout's `HEAD` is the commit pinned in `native-dependencies.json` (or the commit passed with `--voltaire-revision` and `--guillotine-mini-revision`). `zig build test` also runs the test-graph checker, which fails if any `src/**/*_test.zig` file is not reachable from `src/root.zig`. `zig build verify-fast` runs that default unit/integration test graph. `zig build verify-formal` runs the 4-layer Guillotine-style formal verification stack (185 Lean 4 `ZevmSpec` theorems + 110k Zig↔Lean differential vectors, 77 bit-precise SMT-LIB2 theorems / 232 Bitwuzla+Z3 queries / 46 SHA-256 source pins, 28 compiled `ReleaseFast` LLVM 20 IR kernels proved on Bitwuzla & Z3, and 29 Zean Zig-AIR → Lean 4.35.0 operational-semantics theorems). `zig build fuzz`, `zig build fuzz-campaign`, and `zig build fuzz-c-abi` execute all **116 native `std.testing.fuzz` targets** and the multi-threaded leak-checked havoc harness (supporting `-Dfuzz-filter=<substr>` and `--fuzz` on Linux; use `./tools/fuzz_ubuntu.sh --optimize ReleaseSafe --seconds 30 --jobs 8` to run all coverage-guided targets locally on Ubuntu or remotely on a bare-metal Linux host). `zig build c-smoke` validates the public C ABI header/library contract. `zig build npm-smoke` validates the local N-API addon through Node. `zig build release-binaries` and `zig build npm-platform-artifacts` build artifacts for the selected target; multi-platform release jobs run them in an OS/architecture matrix. `zig build qualification-check` validates the release qualification map schema and covered-row evidence references, but it does not execute the referenced behavioral tests by itself. `zig build abi-tests` runs every `lib/ethereum-tests/ABITests` vector against Voltaire's `primitives.Abi`: each case must encode its `args` to `result` and round-trip through decode, and the explicit `exclusions` list in `tools/abi_tests.zig` names each unsupported case with its reason (a stale exclusion fails). Initialize the fixtures with `git submodule update --init --depth 1 -- lib/ethereum-tests`. `zig build verify` runs `verify-fast`, `abi-tests`, `trie-tests`, and the active official external suite slices encoded in `tools/external_verify.zig`, including `RLPTests`.
+`zig build dependency-preflight` checks the Zig version against `--zig-version`, confirms that the `.deps/voltaire`, `.deps/guillotine`, and `.deps/guillotine-mini` checkouts that `build.zig.zon` resolves by path exist, and fails unless each checkout's `HEAD` is the commit pinned in `native-dependencies.json` (or the commit passed with `--voltaire-revision`, `--guillotine-revision`, and `--guillotine-mini-revision`). `zig build test` also runs the test-graph checker, which fails if any `src/**/*_test.zig` file is not reachable from `src/root.zig`. `zig build verify-fast` runs that default unit/integration test graph. `zig build verify-formal` runs the 4-layer Guillotine-style formal verification stack (240 Lean 4 `ZevmSpec` theorems + 110k Zig↔Lean differential vectors, 121 bit-precise SMT-LIB2 theorems / 201 Bitwuzla+Z3 queries / 90 SHA-256 source pins, 35/35 compiled `ReleaseFast` LLVM 20 IR kernel pairs proved on Bitwuzla, and 29 Zean Zig-AIR → Lean 4 operational-semantics theorems; see `verify/v0.2.0-verification-report.json`). `zig build fuzz`, `zig build fuzz-campaign`, and `zig build fuzz-c-abi` execute all **117 native `std.testing.fuzz` targets** and the multi-threaded leak-checked havoc harness (supporting `-Dfuzz-filter=<substr>` and `--fuzz` on Linux; use `./tools/fuzz_ubuntu.sh --optimize ReleaseSafe --seconds 30 --jobs 8` to run all coverage-guided targets locally on Ubuntu or remotely on a bare-metal Linux host). `zig build c-smoke` validates the public C ABI header/library contract. `zig build npm-smoke` validates the local N-API addon through Node. `zig build release-binaries` and `zig build npm-platform-artifacts` build artifacts for the selected target; multi-platform release jobs run them in an OS/architecture matrix. `zig build qualification-check` validates the release qualification map schema and covered-row evidence references, but it does not execute the referenced behavioral tests by itself. `zig build abi-tests` runs every `lib/ethereum-tests/ABITests` vector against Voltaire's `primitives.Abi`: each case must encode its `args` to `result` and round-trip through decode, and the explicit `exclusions` list in `tools/abi_tests.zig` names each unsupported case with its reason (a stale exclusion fails). Initialize the fixtures with `git submodule update --init --depth 1 -- lib/ethereum-tests`. `zig build verify` runs `verify-fast`, `abi-tests`, `trie-tests`, and the active official external suite slices encoded in `tools/external_verify.zig`, including `RLPTests`.
 
 ## Smithers Incremental CI
 
@@ -2401,6 +2998,147 @@ When a GitHub release is published, CI validates the release metadata publicatio
 - default light-mode checkpoints are 32-byte `0x` hashes for `mainnet`, `sepolia`, and `holesky`
 
 If any item fails, the release metadata is invalid for canonical reproducibility claims.
+
+---
+Source: https://zevm.sh/docs/raw/reference/configuration/full-node.md
+---
+
+This reference lists every verified startup flag, JSON config key, and environment variable for operating ZEVM as a disk-backed Ethereum execution full node.
+
+Full nodes run under `--mode trusted` (the default) when configured with `--network mainnet|sepolia|hoodi` (or a custom `--genesis` + `--chain-id`), `--storage-engine flat_lsm`, the Engine API listener, and devp2p.
+
+## Recommended Mainnet Full-Node Command
+
+```bash
+ZEVM_PROFILE=1 ./zig-out/bin/zevm \
+  --network mainnet \
+  --datadir /data/zevm-mainnet \
+  --storage-engine flat_lsm \
+  --cache-mb 8192 \
+  --sync-mode snap \
+  --history-retention 10064 \
+  --p2p-port 30303 \
+  --max-peers 80 \
+  --snap \
+  --engine-host 127.0.0.1 \
+  --engine-port 8551 \
+  --authrpc.jwtsecret /data/jwt.hex \
+  --host 127.0.0.1 \
+  --port 8545 \
+  --metrics-host 127.0.0.1 \
+  --metrics-port 6060
+```
+
+## Storage & Network Flags
+
+| CLI Flag | JSON Config Key | Type | Default | Purpose |
+| --- | --- | --- | --- | --- |
+| `--network <mainnet\|sepolia\|hoodi>` | `mode.trusted.network` | string | none | Selects embedded hash-verified genesis, chain ID, hardfork & EIP-7892 BPO blob schedule, default bootnodes, `manual` mining, `flat_lsm` engine, `snap` sync, and default file datadir |
+| `--datadir <path>` | `mode.trusted.datadir` | path | `$XDG_DATA_HOME/zevm/<network>` or `~/.zevm/<network>` (with `--network`) | On-disk database directory (`<datadir>/kv/`, `nodekey`, `genesis-<network>.json`) |
+| `--storage-engine <flat_lsm\|legacy_disk>` | `mode.trusted.storageEngine` | string | `flat_lsm` on `--network` or `--era1-dir`; `legacy_disk` otherwise | Selects Nethermind-inspired zero-RAM `FlatDB`+`PathTrie`+`NativeFlatKv` LSM (`flat-lsm` alias accepted) or legacy hydrated disk store |
+| `--in-memory` | `mode.trusted.inMemory` | presence flag / bool | `false` | Opts out of the default file-based `--datadir` on `--network` (cannot combine with `--datadir`) |
+| `--sync-mode <snap\|full>` | `mode.trusted.syncMode` | string | `snap` with `--network`, else `full` | `snap` streams hashed flat state + parallel `StackTrie` + 32-worker `DiskHealer` from pivot; `full` executes from genesis |
+| `--cache-mb <MiB>` | `mode.trusted.cacheMb` | `u32` (min `16`) | `2048` | Total bounded RAM budget for FlatDB read caches, trie cache, and 16-shard LSM block cache |
+| `--era1-dir <path>` | `mode.trusted.era1Dir` | path | none | Directory of pre-Merge `.era1` archives (blocks `0..15,537,393`) for `--sync-mode full` |
+| `--history-retention <blocks\|all>` | *(CLI only)* | `u64` or `all` | `10064` | Reverse-diff historical pre-images retained on disk (~33 h default; `0` disables; `all` keeps full archive history) |
+| `--genesis <path>` | `mode.trusted.genesis` | path | none | Custom network genesis JSON (cannot combine with `--network`) |
+| `--chain-id <u64>` | `mode.trusted.chainId` | `u64` (non-zero) | preset or `31337` | Custom network chain ID (must match preset if `--network` is set) |
+
+## Engine API Flags (Consensus Layer Pairing)
+
+| CLI Flag | JSON Config Key | Type | Default | Purpose |
+| --- | --- | --- | --- | --- |
+| `--engine-host <ip\|localhost>` | `engineRpc.host` | string | main RPC host when enabled | Engine API listener bind host (keep `127.0.0.1` in production) |
+| `--engine-port <u16>` | `engineRpc.port` | `u16` | off (`8551` when enabled) | Authenticated Engine API HTTP port (`engine_newPayloadV1`–`V5`, `engine_forkchoiceUpdatedV1`–`V4`, `engine_getPayloadV1`–`V6`, payload bodies V1–V2, blobs V1–V3) |
+| `--authrpc.jwtsecret <path>` | `engineRpc.jwtSecretFile` | path | `.zevm/jwtsecret` (auto-created `0600`) | Hex-encoded 32-byte HS256 JWT secret shared with Lighthouse / Prysm / Lodestar / Nimbus / Teku (`±60 s` `iat` window) |
+| *(config only)* | `mode.trusted.engineSyncFallbackRpc` | URL | none | Optional fallback execution RPC URL for Engine sync |
+
+Enabling the Engine API listener automatically turns off dev-only JSON-RPC mutators (`anvil_*`, `hardhat_*`, `evm_*`, `tevm_*`, `testing_*`, and mutating `zevm_*`).
+
+## P2P & `snap/1` Flags
+
+P2P networking is disabled unless at least one of these flags/keys is configured. TCP and UDP share `--p2p-port`.
+
+| CLI Flag | JSON Config Key | Type | Default | Purpose |
+| --- | --- | --- | --- | --- |
+| `--p2p-port <u16>` | `mode.trusted.p2pPort` | `u16` | off (`30303` when P2P enabled) | devp2p RLPx (`eth/69`, `eth/68`, `snap/1`) TCP port + `discv4` UDP port |
+| `--bootnodes <enode,...>` | `mode.trusted.bootnodes` | string | preset bootnodes (with `--network`) | Comma-separated `enode://` URLs; overrides `--network` default bootnodes |
+| `--max-peers <u32>` | `mode.trusted.maxPeers` | `u32` (non-zero) | `25` | Maximum concurrent devp2p peers (`80` recommended for Mainnet snap sync) |
+| `--snap` | `mode.trusted.p2p.snap` | presence flag / bool | `false` | Advertise `snap/1` capability and serve state ranges to peers (snap sync also enables `snap/1` automatically when `--sync-mode snap`) |
+| `--fork-policy <extend-only\|longest-chain>` | `mode.trusted.p2p.forkPolicy` | string | `extend-only` | Controls whether peers may reorg local tip when no Consensus Layer is attached (never reorgs below finalized) |
+
+## Observability & Live Geth Shadow-Diff Flags (CLI Only)
+
+Top-level JSON config keys are strictly `rpc`, `engineRpc`, and `mode`. Observability and shadow-diff flags are supplied via CLI flags and environment variables:
+
+| CLI Flag | Environment Variable | Default | Purpose |
+| --- | --- | --- | --- |
+| `--metrics-host <ip\|localhost>` | — | `127.0.0.1` | Observability bind host (loopback enforces RFC 9110 `Host` header check; requires `--metrics-port`) |
+| `--metrics-port <u16>` | — | off | Serves `/metrics`, `/healthz`, `/readyz`, `/debug/telemetry`, `/debug/trace`, `/debug/otel`, `/debug/storage`, `/debug/shadow` |
+| `--debug-shadow-rpc <url>` | — | off | Mirror deterministic HTTP/WS JSON-RPC requests to reference Geth and deep-compare |
+| `--debug-shadow-engine <url>` | — | off | Mirror Engine API requests to reference Geth (with `payloadId` translation) and deep-compare |
+| `--debug-shadow-dump <path>` | `ZEVM_SHADOW_DUMP_PATH` | off | Atomically write `0600` redacted JSON divergence dump on mismatch |
+| `--debug-shadow-raw-dump` | `ZEVM_SHADOW_RAW_DUMP=1` | `false` | Opt in to unredacted request/response bodies in shadow divergence dumps |
+| `--debug-shadow-no-abort` | — | `false` | Log and count divergences without fail-fast `exit(134)` / `exit(135)` |
+| — | `ZEVM_LOG_LEVEL` | `info` | Structured stderr log level (`err`, `warn`, `info`, `debug`) |
+| — | `ZEVM_PROFILE` | off | `1` enables 16-stage block timings + trace ring; `log` also prints per-block breakdown to `stderr` |
+| — | `ZEVM_TRACE_FILE` | off | Atomically flushes Chrome Trace / Perfetto JSON on exit and before shadow-diff abort |
+| — | `OTEL_EXPORTER_OTLP_ENDPOINT` | off | Enables 15 s periodic + shutdown/abort OTLP/HTTP JSON span export |
+| — | `OTEL_EXPORTER_OTLP_HEADERS` | off | Comma-separated percent-decoded headers for OTLP pushes |
+
+## Full-Node JSON Config Example
+
+```json
+{
+  "rpc": { "host": "127.0.0.1", "port": 8545 },
+  "engineRpc": {
+    "host": "127.0.0.1",
+    "port": 8551,
+    "jwtSecretFile": "/data/jwt.hex"
+  },
+  "mode": {
+    "trusted": {
+      "network": "mainnet",
+      "datadir": "/data/zevm-mainnet",
+      "storageEngine": "flat_lsm",
+      "syncMode": "snap",
+      "cacheMb": 8192,
+      "p2pPort": 30303,
+      "maxPeers": 80,
+      "p2p": {
+        "snap": true,
+        "forkPolicy": "extend-only"
+      }
+    }
+  }
+}
+```
+
+Launch with CLI observability flags layered on top:
+
+```bash
+ZEVM_PROFILE=1 ./zig-out/bin/zevm \
+  --config /etc/zevm/mainnet.json \
+  --history-retention 10064 \
+  --metrics-host 127.0.0.1 \
+  --metrics-port 6060
+```
+
+## OS Tuning & Automatic Limits
+
+- **File descriptors (`RLIMIT_NOFILE`):** On POSIX hosts (Linux and macOS), ZEVM automatically raises its soft `NOFILE` limit to `min(hard_limit, 262144)` on startup (falling back to `10240` if the OS caps soft raises). Under `systemd`, set `LimitNOFILE=262144` so the hard limit gives Mainnet SSTables and P2P sockets full headroom.
+- **Disk layout (`flat_lsm`):** `<datadir>/kv/wal.log` (shared atomic cross-column WAL), `<datadir>/kv/MANIFEST` (live SSTable version table), `<datadir>/kv/<column>/NNNNNNNNNNNN.sst` (12 isolated column directories), `<datadir>/nodekey` (persistent P2P identity), and `<datadir>/genesis-<network>.json`.
+- **Clean shutdown:** Send `SIGINT` or `SIGTERM`. ZEVM cancels background LSM compaction cleanly, flushes traces/OTLP, syncs canonical state, and exits with zero block loss.
+
+## Related Pages
+
+- [Run A Full Node](../../quickstart/run-full-node)
+- [Full Node Architecture](../../concepts/full-node)
+- [Storage And Sync Architecture](../../concepts/storage-and-sync)
+- [Observability, Tracing & Shadow Diff](../../quickstart/observability-and-shadow-diff)
+- [Native MCP Server & Agent Skill](../../quickstart/mcp-and-agent-skill)
+- [Configuration Overview](./overview)
+- [Trusted-Mode Configuration](./trusted-mode)
 
 ---
 Source: https://zevm.sh/docs/raw/reference/configuration/light-mode.md
@@ -2568,7 +3306,7 @@ Checkpoint age policy for the selected startup checkpoint:
 - only `age > maxCheckpointAgeSeconds` is stale
 - stale + `strictCheckpointAge = false`: emit one startup/operator warning and continue startup (listener still opens)
 - non-strict stale warning channel is operator startup logging surfaces (captured process `stderr` via shell redirection or service manager); it is not a JSON-RPC response
-- phase 1 provides no dedicated ZEVM startup log-level or log-path knobs in CLI/config
+- log verbosity is controlled via `ZEVM_LOG_LEVEL=err|warn|info|debug` (no CLI log-path flag; capture `stderr`)
 - non-strict stale warning payload must include: selected checkpoint hash, `checkpointSource`, `checkpointTimeSeconds`, `startupTimeSeconds`, computed `age`, `maxCheckpointAgeSeconds`, and `strictCheckpointAge = false`
 - stale + `strictCheckpointAge = true`: startup failure before opening the HTTP listener
 - stale + `strictCheckpointAge = true` maps to startup-reserved code `-32012` (startup/pre-listener surface, not a runtime method error)
@@ -2722,16 +3460,17 @@ zevm \
 Source: https://zevm.sh/docs/raw/reference/configuration/overview.md
 ---
 
-ZEVM supports two runtime modes:
+ZEVM supports **three deployment profiles** controlled via CLI `--mode trusted | light` and full-node flags:
 
 > Normative sources: [`docs/specs/prd.md`](https://github.com/evmts/zevm/blob/main/docs/specs/prd.md) and [`docs/specs/json-rpc-contract.md`](https://github.com/evmts/zevm/blob/main/docs/specs/json-rpc-contract.md).
 >
-> This page is an operational summary. For product-contract disputes, follow those normative sources.
+> This page is an operational summary. For full-node flags and production tuning, see [Full-Node Configuration](./full-node).
 
-- trusted mode: writable local Ethereum dev node
-- light mode: read-only proof-backed, consensus-anchored client
+- **Ethereum Full Node** (`--mode trusted` default + `--network`, `--storage-engine flat_lsm`, `--engine-port`, `--p2p-port`): disk-backed execution client with Guillotine EVM, `FlatDB`+`PathTrie`+`NativeFlatKv` LSM, Engine API v1–v5, and devp2p `eth/69`/`eth/68`/`snap/1`
+- **Trustless Light Client** (`--mode light`): read-only proof-backed, consensus-anchored client (`--consensus-rpc-url`, `--execution-rpc-url`)
+- **Local Dev / Fork Node** (`--mode trusted` default): writable local Ethereum devnet with optional `--fork-url` / `--fork-follow` upstream overlay
 
-Forking is a trusted-mode configuration, not a third mode.
+Full-node operation and forking are configurations inside `--mode trusted`, not separate `--mode` enum values.
 
 ## Current Public Contract
 
@@ -2752,16 +3491,28 @@ The current contract remains source-first; release artifact jobs may publish CLI
 | `--mode` | `trusted` or `light` | `trusted` (effective only when neither `--config` nor explicit `--mode` is supplied) |
 | `--host` | bind host | `127.0.0.1` |
 | `--port` | TCP port | `8545` |
-| `--engine-host` | Engine API bind host | disabled unless `--engine-host`, `--engine-port`, or top-level `engineRpc` is supplied |
+| `--engine-host` | Engine API bind host | disabled unless `--engine-host`, `--engine-port`, `--authrpc.jwtsecret`, or top-level `engineRpc` is supplied |
 | `--engine-port` | Engine API TCP port | `8551` when Engine API is enabled |
-| `--authrpc.jwtsecret` | file with a hex-encoded 32-byte Engine JWT secret | `.zevm/jwtsecret`, created on first start |
+| `--authrpc.jwtsecret` | file with a hex-encoded 32-byte Engine JWT secret | `.zevm/jwtsecret`, created (`0600`) on first start |
+| `--metrics-host` | observability HTTP bind host (requires `--metrics-port`) | `127.0.0.1` |
+| `--metrics-port` | observability HTTP port (`/metrics`, `/healthz`, `/readyz`, `/debug/*`) | disabled |
+| `--debug-shadow-rpc` | reference Geth JSON-RPC URL for live fail-fast shadow diff | disabled |
+| `--debug-shadow-engine` | reference Geth Engine API URL for live shadow diff (trusted mode only) | disabled |
+| `--debug-shadow-dump` | path for mode `0600` redacted JSON divergence artifact | disabled |
+| `--debug-shadow-raw-dump` | opt in to unredacted bodies in divergence dumps | `false` |
+| `--debug-shadow-no-abort` | log divergences without fail-fast `exit(134)` / `exit(135)` | `false` |
 | `-h`, `--help` | print usage and exit | |
 | `-V`, `--version` | print the version and exit | |
 
+Subcommands:
+- `zevm mcp` starts the built-in Model Context Protocol (MCP `2024-11-05`) JSON-RPC 2.0 server over stdio; see [Native MCP Server & Agent Skill](../../quickstart/mcp-and-agent-skill).
+
 Environment variables:
-- `ZEVM_LOG_LEVEL=err|warn|info|debug` sets the log level.
-- `ZEVM_PROFILE=1` (or `ZEVM_PROFILE=log` to print per-block stage breakdowns to `stderr`) enables zero-overhead-when-off execution and RPC telemetry (`src/telemetry.zig`, queryable via `zevm_telemetry` and toggleable via `zevm_setTelemetry`).
-- `ZEVM_TRACE_FILE=<path>` enables telemetry and flushes Chrome Trace / Perfetto JSON spans to `<path>` on graceful shutdown.
+- `ZEVM_LOG_LEVEL=err|warn|info|debug` sets structured stderr JSON log verbosity (default `info`).
+- `ZEVM_PROFILE=1` (or `ZEVM_PROFILE=log` to print per-block 16-stage breakdowns to `stderr`) enables nanosecond execution telemetry and ring-buffered span capture (zero overhead when off).
+- `ZEVM_TRACE_FILE=<path>` enables telemetry and atomically flushes Chrome Trace / Perfetto JSON spans to `<path>` on graceful exit and before shadow-diff abort.
+- `OTEL_EXPORTER_OTLP_ENDPOINT=<url>` (with optional `OTEL_EXPORTER_OTLP_HEADERS`) enables span capture and periodic 15 s + shutdown/abort OTLP/HTTP JSON span push.
+- `ZEVM_SHADOW_DUMP_PATH=<path>` and `ZEVM_SHADOW_RAW_DUMP=1` configure default shadow-diff dump path and unredacted capture.
 
 ## RPC Exposure And Hardening
 
@@ -2816,12 +3567,11 @@ For a light-mode operator checklist, see [Light-Mode Configuration -> RPC Exposu
 
 Phase-1 transport limits are fixed, not configurable: `64` active TCP connections, `15,000` ms read/write socket timeouts, `8,192` byte HTTP header buffer, and `8,388,608` byte request body limit. Larger request bodies return HTTP `413` without a JSON-RPC body.
 
-## Startup Logging Surfaces (Phase 1)
+## Startup Logging Surfaces
 
-Phase 1 has no dedicated ZEVM startup log-level or log-path knobs in the CLI/config contract.
-Operator startup diagnostics come from process `stderr` capture in shell redirection or service-manager logging.
+Control structured stderr JSON log verbosity with `ZEVM_LOG_LEVEL=err|warn|info|debug` (default `info`); there is no CLI log-file path flag, so capture process `stderr` in shell redirection or a service manager (`journalctl`).
 Explicit `--config` load failures emit one startup error record before exit. The record names the config path and includes a `failureClass` such as `missing-file`, `unreadable-file`, `malformed-json`, `schema`, or `validation`.
-For concrete capture examples and failure triage flow, see [Troubleshooting -> Capture Startup Logs (Phase 1)](../../quickstart/troubleshooting#capture-startup-logs-phase-1).
+For concrete capture examples and failure triage flow, see [Troubleshooting -> Capture Startup Logs](../../quickstart/troubleshooting#capture-startup-logs).
 
 ## Config File Schema
 
@@ -2982,7 +3732,7 @@ Checkpoint age policy for the selected startup checkpoint:
 - only `age > maxCheckpointAgeSeconds` is stale
 - stale + `strictCheckpointAge = false`: emit one startup/operator warning and continue startup (listener still opens)
 - non-strict stale warning channel is operator startup logging surfaces (captured process `stderr` via shell redirection or service manager); it is not a JSON-RPC response
-- phase 1 provides no dedicated ZEVM startup log-level or log-path knobs in CLI/config
+- log verbosity is controlled via `ZEVM_LOG_LEVEL=err|warn|info|debug` (no CLI log-path flag; capture `stderr`)
 - non-strict stale warning payload must include: selected checkpoint hash, `checkpointSource`, `checkpointTimeSeconds`, `startupTimeSeconds`, computed `age`, `maxCheckpointAgeSeconds`, and `strictCheckpointAge = false`
 - stale + `strictCheckpointAge = true`: startup failure before opening the HTTP listener
 - inability to resolve `checkpointTimeSeconds` for the selected startup checkpoint: startup failure before opening the HTTP listener
@@ -3038,8 +3788,10 @@ Light-mode startup includes a network-validation handshake before listener bind:
 
 ## Related Pages
 
+- [Full-Node Configuration](./full-node)
 - [Trusted-Mode Configuration](./trusted-mode)
 - [Light-Mode Configuration](./light-mode)
+- [Observability, Tracing & Shadow Diff](../../quickstart/observability-and-shadow-diff)
 - [Core Reads](../json-rpc/core-reads)
 - [Verified Light-Mode Reads](../json-rpc/verified-light-mode-reads)
 
@@ -3047,11 +3799,11 @@ Light-mode startup includes a network-validation handshake before listener bind:
 Source: https://zevm.sh/docs/raw/reference/configuration/trusted-mode.md
 ---
 
-Trusted mode is the default runtime. It provides local execution and local mutation with optional fork backing.
+Trusted mode (`--mode trusted`, the default) powers both **Ethereum Full Nodes** (`--network`, `--storage-engine flat_lsm`, Engine API, devp2p `snap/1`) and **Local Dev / Fork Nodes**. For a focused full-node production flag guide, see [Full-Node Configuration](./full-node).
 
 > Normative sources: [`docs/specs/prd.md`](https://github.com/evmts/zevm/blob/main/docs/specs/prd.md) and [`docs/specs/json-rpc-contract.md`](https://github.com/evmts/zevm/blob/main/docs/specs/json-rpc-contract.md).
 >
-> This page is an operational summary. For product-contract disputes, follow those normative sources.
+> This page covers all `mode.trusted` fields across both local dev/fork and full-node setups.
 
 ## Runtime Defaults
 
@@ -3177,7 +3929,7 @@ ZEVM reads the file at startup and imports the top-level `alloc` object. Account
 
 A restart with the same `--datadir` and another network fails the genesis check.
 
-Tests assert each genesis hash, every go-ethereum fork ID vector the schedule can express, the blob schedules, and that the bootnodes parse. Syncing a public network end to end is not validated.
+Tests assert each genesis hash, every go-ethereum fork ID vector the schedule can express, the EIP-7892 BPO blob schedules, and bootnode parsing. See [Run A Full Node](../../quickstart/run-full-node) and [Full-Node Configuration](./full-node) for full-node sync, Consensus Layer pairing, and observability.
 
 ## Persistence
 
@@ -3185,32 +3937,31 @@ Tests assert each genesis hash, every go-ethereum fork ID vector the schedule ca
 
 | Item | Behavior |
 | --- | --- |
-| Files | `<datadir>/kv/` (`kv.wal`, `MANIFEST`, `NNNNNNNNNNNN.sst` immutable sorted tables), `meta.json` (version 2 marker), plus `nodekey` when P2P is enabled |
-| Persisted | accounts, storage, contract code, canonical blocks with receipts and logs, per-block reverse changesets + history index, and head metadata |
+| Files (`flat_lsm`) | `<datadir>/kv/wal.log` (shared atomic cross-column WAL), `<datadir>/kv/MANIFEST`, `<datadir>/kv/<column>/NNNNNNNNNNNN.sst` (12 isolated columns), plus `nodekey` when P2P is enabled and `genesis-<network>.json` with `--network` |
+| Files (`legacy_disk`) | `<datadir>/kv/` (`kv.wal`, `MANIFEST`, `NNNNNNNNNNNN.sst`), `meta.json` (version 2 marker), plus `nodekey` when P2P is enabled |
+| Persisted | accounts, storage, contract code, HalfPath `PathTrie` nodes (`flat_lsm`), canonical blocks with receipts and logs, per-block reverse changesets + history index, snap/heal checkpoints, and head metadata |
 | Not persisted | the transaction pool, snapshots (`evm_snapshot`), filters, and impersonation |
-| Commit | after each canonical-state-changing RPC, interval-mined block, Engine forkchoice advance, and P2P import: stage diffs (`O(diff)` on the Engine FCU fast path), append one atomic batch to `kv.wal`, `fsync` (`F_FULLFSYNC` on macOS), and flush/compact SSTables when the memtable threshold is reached. Read-only RPCs, `engine_newPayload*`, and `engine_getPayload*` never scan or write disk |
-| History & past-block reads | `--history-retention <blocks>` (default `10064`; `0` disables) retains reverse changesets so historical state reads, `eth_call`, `eth_estimateGas`, and `eth_createAccessList` at past blocks reconstruct pre-images directly from disk without replaying from genesis |
+| Commit & compaction | after each canonical-state-changing RPC, interval-mined block, Engine forkchoice advance, and P2P import: stage diffs (`O(diff)` on the Engine FCU fast path), append one atomic batch to the WAL, `fsync` (`F_FULLFSYNC` on macOS), and flush/compact SSTables via lock-free background compaction (`flat_lsm`). Read-only RPCs, `engine_newPayload*`, and `engine_getPayload*` never scan or write disk |
+| History & past-block reads | `--history-retention <blocks\|all>` (default `10064`; `0` disables; `all` archives) retains reverse changesets so historical state reads, `eth_call`, `eth_estimateGas`, and `eth_createAccessList` at past blocks reconstruct pre-images directly from disk in `O(log N)` without replaying from genesis |
 | Recovery & migration | a torn WAL tail is truncated cleanly; a damaged batch before a later commit is refused (`CorruptKvWal`); version-1 datadirs (`state.wal`, `chain.wal`, `snapshot.bin`) are automatically imported, verified, and archived to `<datadir>/legacy-v1/` without deleting user data |
 | Restart checks | startup fails when the directory holds another chain id or genesis, or is corrupt |
-| Memory | `flat_lsm` reads flat accounts/storage and HalfPath `PathTrie` nodes directly from disk with **zero startup RAM world-state hydration**, bounding memory to `--cache-mb` plus unfinalized `LayerTree` diffs; `legacy_disk` hydrates live world state into Voltaire's in-memory `StateManager` |
+| Memory & OS limits | `flat_lsm` reads flat accounts/storage and HalfPath `PathTrie` nodes directly from disk with **zero startup RAM world-state hydration**, bounding memory to `--cache-mb` plus unfinalized `LayerTree` diffs, and auto-raises POSIX soft `RLIMIT_NOFILE` up to `262,144`; `legacy_disk` hydrates live world state into Voltaire's in-memory `StateManager` |
 
-`--datadir` cannot be combined with forking, and light mode rejects it. On the 20,000-account / 20,000-ERC-20-holder cross-client cold-restart suite (`bench/cross-client/results/2026-12-06-fullnode/report.md`), `--storage-engine flat_lsm` stops gracefully in **57.8 ms**, reopens to RPC readiness in **163 ms** with **0 blocks lost**, and occupies **14.1 MiB** on disk (while `legacy_disk` stops in 88.7 ms, reopens in 437 ms, and occupies 8.4 MiB).
+`--datadir` cannot be combined with forking or `--in-memory`, and light mode rejects it. On the 20,000-account / 20,000-ERC-20-holder cross-client Warm-OS Restart suite (`bench/cross-client/results/2026-12-07-v0.2.0/report.md`, `pageCacheDropped: false`), `--storage-engine flat_lsm` stops gracefully in **103.9 ms**, reopens to RPC readiness in **212.2 ms** with **0 blocks lost**, and occupies **14.1 MiB** on disk (while `legacy_disk` stops in 30.8 ms, reopens in 233.9 ms, and occupies 8.4 MiB).
 
 ## P2P Networking
 
-P2P is off by default. Setting any of `--p2p-port`, `--bootnodes`, or `--max-peers` (or the config keys) turns it on; TCP and UDP share the port.
+P2P is off by default. Setting any of `--p2p-port`, `--bootnodes`, `--max-peers`, `--snap`, or `--fork-policy` (or the config keys) turns it on; TCP and UDP share the port.
 
 | Layer | Implemented |
 | --- | --- |
 | Discovery | `discv4` over UDP |
 | Transport | RLPx v4 with EIP-8, Snappy |
-| Capabilities | `eth/69` (EIP-7642 `Status69`, `BlockRangeUpdate`, bloom-less receipts) with `eth/68` fallback, and `snap/1` (account/storage range serving, bytecodes, trie nodes, client fetcher, trie healing, and zero-preimage-gap `FlatSnapSink` adoption into `FlatDB`) |
+| Capabilities | `eth/69` (EIP-7642 `Status69`, `BlockRangeUpdate`, bloom-less receipts) with `eth/68` fallback, and `snap/1` (account/storage range serving, 16-shard disk-streaming sync, 16-way L4 `BulkShardWriter` `StackTrie`, barrier-free 32-worker strict bottom-up `DiskHealer`, 16-way parallel missing-bytecode healing, and zero-preimage-gap `adoptSnapPivot`) |
 | Sync & backfill | multi-peer coordinated header/body/receipt downloader, Engine API ancestor backfill on unknown parents, `--snap`, `--sync-mode`, `--era1-dir`, and `--fork-policy` |
-| Not implemented | `discv5`, public-network mainnet soak validation |
+| Not implemented | `discv5` |
 
-The node key is stored at `<datadir>/nodekey` when `--datadir` is set. `net_peerCount`, `eth_syncing`, and `admin_nodeInfo` report P2P state.
-
-P2P is validated by protocol test vectors, multi-peer loopback sync + transaction-gossip tests, `snap/1` loopback serving/healing tests, and Engine ancestor backfill tests. It is not yet validated against public-network peers.
+The node key is stored at `<datadir>/nodekey` when `--datadir` is set. `net_peerCount`, `eth_syncing`, `admin_nodeInfo`, `/healthz`, `/readyz`, and `/metrics` report live P2P and snap-sync state. See [P2P Sync](../../concepts/p2p-sync) for the full sync phase lifecycle.
 
 ## Chain RLP Import
 
@@ -3309,8 +4060,11 @@ zevm \
 
 ## Related Pages
 
+- [Full-Node Configuration](./full-node)
 - [Configuration Overview](./overview)
 - [Light-Mode Configuration](./light-mode)
+- [Run A Full Node](../../quickstart/run-full-node)
+- [Observability, Tracing & Shadow Diff](../../quickstart/observability-and-shadow-diff)
 
 ---
 Source: https://zevm.sh/docs/raw/reference/json-rpc/blocks-receipts-and-logs.md
@@ -7834,13 +8588,13 @@ Release identifier and publication location contract:
 Release tuple artifact (`release-tuple.json`):
 
 - each ZEVM `releaseIdentifier` must publish exactly one machine-readable release tuple asset named `release-tuple.json` at `https://github.com/evmts/zevm/releases/download/<releaseIdentifier>/release-tuple.json`
-- `release-tuple.json` must be valid UTF-8 JSON and must contain exactly these required fields (no additional fields): `schemaVersion`, `releaseIdentifier`, `zevmGitRevision`, `voltaireGitRevision`, `guillotineMiniGitRevision`, `zigVersion`
+- `release-tuple.json` must be valid UTF-8 JSON and must contain exactly these required fields (no additional fields): `schemaVersion`, `releaseIdentifier`, `zevmGitRevision`, `voltaireGitRevision`, `guillotineGitRevision`, `guillotineMiniGitRevision`, `zigVersion`
 - `schemaVersion` must be the literal string `zevm-release-tuple.v1`
 - `releaseIdentifier` must exactly equal the publishing `releaseIdentifier`
-- `zevmGitRevision`, `voltaireGitRevision`, and `guillotineMiniGitRevision` must each be full immutable git commit IDs; `zigVersion` must be one exact Zig version string
+- `zevmGitRevision`, `voltaireGitRevision`, `guillotineGitRevision`, and `guillotineMiniGitRevision` must each be full immutable git commit IDs; `zigVersion` must be one exact Zig version string
 - release tuple values for a published release identifier are immutable; correction is append-only and must publish a new release identifier with its own `release-tuple.json`
-- operators source dependency commit pins only from the selected release `release-tuple.json`, then materialize `voltaire` and `guillotine-mini` through `build.zig.zon` package URLs
-- operators verify the tuple locally before build by confirming `git rev-parse HEAD` in `.` equals `zevmGitRevision`, `zig version` equals `zigVersion`, and `zig build dependency-preflight` reports the pinned `voltaireGitRevision` and `guillotineMiniGitRevision`
+- operators source dependency commit pins only from the selected release `release-tuple.json`, then materialize `voltaire`, `guillotine`, and `guillotine-mini` via `tools/checkout-native.sh` and `native-dependencies.json`
+- operators verify the tuple locally before build by confirming the ZEVM HEAD commit equals `zevmGitRevision`, `zig version` equals `zigVersion`, and `zig build dependency-preflight` reports the pinned `voltaireGitRevision`, `guillotineGitRevision`, and `guillotineMiniGitRevision`
 - operators must preserve the exact release tuple (all four values plus the ZEVM release identifier used) in any downstream deployment manifest or runbook so the same boundary can be reconstructed later
 - for unreleased commit builds, operators must self-record `(zevmGitRevision, voltaireGitRevision, guillotineMiniGitRevision, zigVersion)` from local checkout/toolchain state in downstream provenance records; release-metadata discovery is unavailable and no metadata-backed `releaseIdentifier` value exists for that record
 - phase 1 deliberately does not define a runtime JSON-RPC or CLI surface to directly report `releaseIdentifier`; this is an explicit product boundary, not an unresolved gap
@@ -8113,12 +8867,31 @@ Implementation support context (non-normative): `docs/specs/internal/startup-and
 | `--history-retention` | block count, or `all` | `10064` |
 | `--engine-host` | Engine API bind host | disabled unless Engine API is enabled |
 | `--engine-port` | Engine API TCP port | `8551` when Engine API is enabled |
+| `--authrpc.jwtsecret` | hex JWT secret file path | auto-generated when omitted |
+| `--list-chains` | informational action | prints all 35 supported EVM chain/network presets and exits |
+| `--metrics-host` | Prometheus metrics bind host | `127.0.0.1` when metrics are enabled |
+| `--metrics-port` | Prometheus metrics TCP port | disabled unless set |
+| `--debug-shadow-rpc` | upstream Geth JSON-RPC URL | disabled (enables fail-fast shadow-diff parity checking) |
+| `--debug-shadow-engine` | upstream Geth Engine API URL | disabled (enables fail-fast Engine API shadow-diff) |
+| `--debug-shadow-no-abort` | presence flag | `false` (log + record mismatch without exiting immediately) |
+| `--debug-shadow-dump` | mismatch dump directory | none (writes `0600` redacted JSON dumps on mismatch) |
+| `--debug-shadow-raw-dump` | presence flag | `false` (opt-in unredacted dump payloads) |
+
+Subcommands:
+
+- `zevm mcp [--rpc <url>] [--metrics <url>] [--engine <url>] [--jwt <path>] [--allow-mutations]`: runs the built-in JSON-RPC 2.0 Model Context Protocol (MCP) server over stdio for AI agent inspection, tracing, Prometheus scraping, and diagnostics (mutations disabled by default).
 
 ### 5.2 Trusted-mode CLI
 
 | Flag | Type | Default |
 | --- | --- | --- |
+| `--chain` | EVM chain preset name or alias (20 chains / 35 networks) | `ethereum` |
 | `--chain-id` | `u64` | `31337` |
+| `--storage-engine` | `flat_lsm` or `legacy_disk` | `flat_lsm` for network presets, `legacy_disk` otherwise |
+| `--sync-mode` | `snap` or `full` | `snap` for full-node P2P sync |
+| `--cache-mb` | `u32` (MiB read cache budget for `flat_lsm`) | `512` |
+| `--era1-dir` | Era1 pre-Merge archive directory | none |
+| `--in-memory` | presence flag | `false` (opt out of default datadir on `--network`) |
 | `--coinbase-index` | integer `0..9` | `0` |
 | `--initial-balance` | decimal wei string | `10000000000000000000000` |
 | `--gas-price` | decimal wei string | `2000000000` |
@@ -8428,6 +9201,8 @@ ZEVM must fail before opening the HTTP listener for invalid startup input, inclu
 - light sync logs use `scope = "consensus_sync"` for checkpoint selection, stale checkpoint warnings, sync status transitions, upstream request failures, proof verification failures, checkpoint advancement, and sync failures
 - trusted fork upstream failures use `scope = "fork"` and include method/error context without logging upstream URLs or request params
 - runtime logs must not include raw JSON-RPC bodies, request params, private keys, raw transaction bytes, auth-bearing upstream URLs, or proof payload bodies by default
+- when `--metrics-port` is configured, ZEVM serves Prometheus exposition format at `GET /metrics` (loopback-only by default, with strict `Host` header validation) and JSON health at `GET /healthz`, plus `zevm_telemetry` per-stage block execution histograms and OpenTelemetry W3C `traceparent` correlation
+- when `--debug-shadow-rpc` or `--debug-shadow-engine` is configured, ZEVM executes requests side-by-side against a reference client (e.g. Geth), fails fast on any state/receipt/RPC divergence (unless `--debug-shadow-no-abort`), and optionally persists redacted `0600` diagnostic dumps to `--debug-shadow-dump`
 
 ## 6. JSON-RPC Transport
 

@@ -5,7 +5,7 @@ description: Start ZEVM as a local trusted dev node and validate core RPC flows.
 
 # Run Trusted Mode
 
-Trusted mode is ZEVM's writable local dev-node runtime.
+Trusted mode (`--mode trusted`, the default) runs either a **Local Dev / Fork Node** (covered on this page) or a disk-backed **Ethereum Full Node** with `flat_lsm`, Engine API v4, and devp2p `snap/1` (see [Run A Full Node](./run-full-node)).
 
 > Normative sources: [`docs/specs/prd.md`](https://github.com/evmts/zevm/blob/main/docs/specs/prd.md) and [`docs/specs/json-rpc-contract.md`](https://github.com/evmts/zevm/blob/main/docs/specs/json-rpc-contract.md).
 >
@@ -161,7 +161,7 @@ curl -s -X POST -H 'content-type: application/json' \
   http://127.0.0.1:8545
 ```
 
-For Sepolia the `hash` is `0x25a5cc106eea7138acab33231d7160d69cb777ee0c2c553fcddf5138993e6dd9`. The presets are checked against well-known genesis hashes and fork IDs in tests; syncing a public network end to end is not validated. Details: [Network Presets](../reference/configuration/trusted-mode#network-presets).
+For Sepolia the `hash` is `0x25a5cc106eea7138acab33231d7160d69cb777ee0c2c553fcddf5138993e6dd9`. For complete Mainnet/Sepolia/Hoodi full-node setup, Consensus Layer pairing (Lighthouse / Prysm / Lodestar), `snap/1` sync phases, and Prometheus observability, see [Run A Full Node](./run-full-node) and [Full-Node Configuration](../reference/configuration/full-node).
 
 ## Validation Rules You Will Hit Most Often
 

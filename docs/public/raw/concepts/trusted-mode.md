@@ -1,33 +1,39 @@
-Trusted mode is ZEVM's writable execution node: a local development chain by default, and optionally a fork of an upstream RPC or a node driven by the Engine API and devp2p.
+Trusted mode (`--mode trusted`, the default) is ZEVM's writable execution runtime. It powers both **Ethereum Full Nodes** (`--network mainnet|sepolia|hoodi`, `--storage-engine flat_lsm`, Engine API v1–v5, devp2p `eth/69`/`eth/68`/`snap/1`) and **Local Dev / Fork Nodes** (writable Anvil/Hardhat/Tevm devnets and upstream `--fork-url` overlays).
 
 > Normative sources: [`docs/specs/prd.md`](https://github.com/evmts/zevm/blob/main/docs/specs/prd.md) and [`docs/specs/json-rpc-contract.md`](https://github.com/evmts/zevm/blob/main/docs/specs/json-rpc-contract.md).
 >
-> This page is an operational summary. For product-contract disputes, follow those normative sources.
+> For dedicated full-node architecture and deployment guides, see [Full Node Architecture](./full-node) and [Run A Full Node](../quickstart/run-full-node).
 
-## What Trusted Mode Owns
+## Full-Node And Local Dev Capabilities
 
-Trusted mode is the mode for local execution and local writes:
+Trusted mode owns local execution and state transitions across two operating profiles:
 
-- core reads against local state
-- simulation and execution testing (`eth_call`, `eth_estimateGas`, `eth_createAccessList`, `eth_simulateV1`, `testing_buildBlockV1`)
-- transaction submission and mining
-- canonical block, receipt, and log queries (including `eth_getLogs`)
-- snapshots, revert, impersonation, state mutation, and time controls
-- optional fork-backed reads with a local writable overlay
+### 1. Ethereum Full Node Profile
 
-- filter lifecycle methods (`eth_newFilter`, `eth_newBlockFilter`, `eth_newPendingTransactionFilter`, `eth_getFilterChanges`, `eth_getFilterLogs`, `eth_uninstallFilter`) and WebSocket `eth_subscribe`
-- historical tracing with `debug_traceTransaction`, `debug_traceBlockByNumber`, and `debug_traceBlockByHash`
-
-Trusted mode is also the mode for running a node on a network. These parts are opt-in and documented in [Trusted-Mode Configuration](../reference/configuration/trusted-mode):
+Activated via `--network`, `--storage-engine flat_lsm`, `--engine-port`, and `--p2p-port` (documented in [Full-Node Configuration](../reference/configuration/full-node)):
 
 | Capability | Enabled by |
 | --- | --- |
-| Persistent chain and state (`flat_lsm` zero-RAM or `legacy_disk`) | `--datadir`, `--storage-engine`, `--cache-mb`, `--history-retention` |
-| Engine API listener for a consensus client | `--engine-port`, `--engine-host`, `--authrpc.jwtsecret` |
-| devp2p (`discv4`, RLPx, `eth/69`, `eth/68`, `snap/1`) | `--p2p-port`, `--bootnodes`, `--max-peers`, `--snap`, `--sync-mode` |
-| Public network genesis, fork schedule, `era1` import, and bootnodes | `--network mainnet\|sepolia\|hoodi`, `--era1-dir` |
+| Persistent Nethermind-inspired `flat_lsm` storage (`FlatDB`, `LayerTree`, `PathTrie`, 12-col `NativeFlatKv` LSM) | `--datadir`, `--storage-engine flat_lsm`, `--cache-mb`, `--history-retention` |
+| Engine API listener (`V1`–`V6`) for Consensus Layer clients (Lighthouse, Prysm, Lodestar, Nimbus, Teku) | `--engine-port`, `--engine-host`, `--authrpc.jwtsecret` |
+| devp2p (`discv4`, RLPx v4, `eth/69`, `eth/68`, `snap/1` streaming sync + 32-worker bottom-up `DiskHealer`) | `--p2p-port`, `--bootnodes`, `--max-peers`, `--snap`, `--sync-mode`, `--fork-policy` |
+| Public network genesis, fork & EIP-7892 BPO blob schedule, `era1` import, and bootnodes | `--network mainnet\|sepolia\|hoodi`, `--era1-dir` |
+| Prometheus/OTel observability, live Geth fail-fast shadow-diff, and `zevm mcp` | `--metrics-host`, `--metrics-port`, `--debug-shadow-rpc`, `--debug-shadow-engine` |
 
-The dev node is the validated use. P2P and the network presets are not validated against public networks.
+Enabling `--engine-port` (or binding `--host` non-loopback) automatically disables dev-only RPC mutators (`anvil_*`, `hardhat_*`, `evm_*`, `tevm_*`, `testing_*`, and mutating `zevm_*`).
+
+### 2. Local Dev / Fork Profile
+
+Default when launched without `--network` or `--engine-port`:
+
+- core reads against local state
+- simulation and execution testing (`eth_call`, `eth_estimateGas`, `eth_createAccessList`, `eth_simulateV1`, `testing_buildBlockV1`)
+- transaction submission and mining (`auto`, `manual`, `interval`)
+- canonical block, receipt, and log queries (including `eth_getLogs`)
+- snapshots, revert, impersonation, state mutation, and time controls
+- optional fork-backed reads (`--fork-url`, `--fork-block-number`, `--fork-follow`) with a local writable overlay
+- filter lifecycle methods (`eth_newFilter`, `eth_newBlockFilter`, `eth_newPendingTransactionFilter`, `eth_getFilterChanges`, `eth_getFilterLogs`, `eth_uninstallFilter`) and WebSocket `eth_subscribe`
+- historical tracing with `debug_traceTransaction`, `debug_traceBlockByNumber`, `debug_traceBlockByHash`, and `debug_traceCall`
 
 Trusted mode also ships one exact deterministic managed dev-wallet contract. For mnemonic, derivation root, full address/key set, and signing behavior, see [Managed Dev Wallet (Trusted Mode)](../reference/json-rpc/managed-dev-wallet).
 

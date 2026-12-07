@@ -129,6 +129,7 @@ pub const TxError = error{
     TipExceedsFeeCap,
     StateError,
     EvmInitError,
+    UnsupportedChainInspector,
     OutOfMemory,
     /// EIP-3860: creation init code exceeds 49,152 bytes on Shanghai or later.
     InitcodeTooLarge,
@@ -804,6 +805,7 @@ pub fn processTransactionWithOptions(
         }) catch |err| return switch (err) {
             error.OutOfMemory => TxError.OutOfMemory,
             error.EvmInitError => TxError.EvmInitError,
+            error.UnsupportedChainInspector => TxError.UnsupportedChainInspector,
         };
     };
     defer result.deinit(allocator);

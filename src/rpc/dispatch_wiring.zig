@@ -2045,6 +2045,7 @@ fn parseEngineNewPayload(
         .blob_gas_used = if (version >= 3) try parseU64Json(payload_obj.get("blobGasUsed") orelse return error.InvalidParams) else null,
         .excess_blob_gas = if (version >= 3) try parseU64Json(payload_obj.get("excessBlobGas") orelse return error.InvalidParams) else null,
         .parent_beacon_block_root = parent_beacon_block_root,
+        .requests_hash = requests_hash,
     };
     _ = &header;
     var block = try primitives.Block.from(&header, &body, allocator);
@@ -2879,23 +2880,24 @@ fn dispatchLightProofRead(
     if (std.mem.eql(u8, method_name, "eth_getStorageAt")) {
         const args = try parseLightStorageArgs(params);
         try applyLightReadGates(rt, args.selector);
-        const value = try rt.lightGetStorage(runtimeLightSelector(args.selector), args.address, args.slot);
+        const value = try rt.lightGetStorage(try runtimeLightSelector(args.selector), args.address, args.slot);
         return dataHexU256(allocator, value);
     }
 
     const args = try parseLightAddrBlockArgs(params);
     try applyLightReadGates(rt, args.selector);
+    const light_selector = try runtimeLightSelector(args.selector);
 
     if (std.mem.eql(u8, method_name, "eth_getBalance")) {
-        return hexU256(allocator, try rt.lightGetBalance(runtimeLightSelector(args.selector), args.address));
+        return hexU256(allocator, try rt.lightGetBalance(light_selector, args.address));
     }
     if (std.mem.eql(u8, method_name, "eth_getCode")) {
-        const code = try rt.lightGetCode(runtimeLightSelector(args.selector), args.address);
+        const code = try rt.lightGetCode(light_selector, args.address);
         defer rt.allocator.free(code);
         return hexBytes(allocator, code);
     }
     if (std.mem.eql(u8, method_name, "eth_getTransactionCount")) {
-        return hexQuantity(allocator, try rt.lightGetNonce(runtimeLightSelector(args.selector), args.address));
+        return hexQuantity(allocator, try rt.lightGetNonce(light_selector, args.address));
     }
 
     return error.MethodNotFound;
@@ -3109,14 +3111,14 @@ fn hashArrayFromBytesValue(
     return .{ .array = array };
 }
 
-fn runtimeLightSelector(selector: LightBlockSelector) runtime_mod.LightReadSelector {
+fn runtimeLightSelector(selector: LightBlockSelector) error{ModeUnsupported}!runtime_mod.LightReadSelector {
     return switch (selector) {
         .latest => .latest,
         .safe => .safe,
         .finalized => .finalized,
         .earliest => .earliest,
         .number => |block_number| .{ .number = block_number },
-        .pending => unreachable,
+        .pending => error.ModeUnsupported,
     };
 }
 

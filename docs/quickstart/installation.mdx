@@ -137,7 +137,7 @@ Multi-platform releases should run those commands in an OS/architecture matrix. 
 
 ## Setup Notes
 
-- In this docs site, **phase 1** means the current public ZEVM contract: two runtime modes (`trusted`, `light`) and JSON-RPC over HTTP and WebSocket on one port (no built-in TLS/auth).
+- In this docs site, **phase 1** refers to the current public CLI/RPC contract: two CLI `--mode` selectors (`trusted` for Ethereum Full Nodes and Local Dev/Fork Nodes, and `light` for the Trustless Light Client), JSON-RPC over HTTP and WebSocket on one port (no built-in TLS/auth), an optional HS256 JWT-authenticated Engine API listener (`--engine-port`), and an optional loopback observability server (`--metrics-port`).
 - `build.zig.zon` resolves `voltaire` and `guillotine-mini` from `.deps/`; `native-dependencies.json` holds the pinned commits that CI and `release-tuple.json` use.
 - Align `zevm`, `voltaire`, and `guillotine-mini` revisions through release tuple metadata before making reproducibility claims.
 - For canonical release-metadata reproducibility, follow [Release Metadata Runbook](../reference/release-metadata-runbook) end-to-end.
@@ -149,6 +149,9 @@ Multi-platform releases should run those commands in an OS/architecture matrix. 
 
 ## Next Steps
 
+- [Run A Full Node](./run-full-node)
+- [Observability, Tracing & Shadow Diff](./observability-and-shadow-diff)
+- [Native MCP Server & Agent Skill](./mcp-and-agent-skill)
+- [Run Light Mode](./run-light-mode)
 - [Run Trusted Mode](./run-trusted-mode)
 - [Forked Dev Node](./forked-dev-node)
-- [Run Light Mode](./run-light-mode)

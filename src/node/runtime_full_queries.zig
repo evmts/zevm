@@ -108,7 +108,21 @@ pub fn loadBlockByNumberAndHash(
 
     const full_rlp = try assembleFullBlockRlp(allocator, hdr.items, body.items);
     defer allocator.free(full_rlp);
-    return try chain_import.decodeNextBlock(allocator, full_rlp);
+    var decoded = try chain_import.decodeNextBlock(allocator, full_rlp);
+    errdefer decoded.deinit(allocator);
+    if (!std.mem.eql(u8, &decoded.block.hash, &hash)) {
+        // Only preserve the authenticated DiskChainStore key hash for legacy
+        // pre-fix 20-field post-Cancun headers persisted before `requests_hash`
+        // was populated on `BlockHeader.rlpEncode`. Any other hash mismatch is
+        // disk corruption and must fail loudly.
+        const is_legacy_pectra_header =
+            decoded.block.header.requests_hash == null and
+            decoded.block.header.parent_beacon_block_root != null;
+        if (!is_legacy_pectra_header) return error.Corrupt;
+        decoded.block.hash = hash;
+        decoded.owned_body.block_hash = hash;
+    }
+    return decoded;
 }
 
 /// Loads receipts for `hash` from `DiskChainStore` if stored in `disk_codec` format.

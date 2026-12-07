@@ -11,6 +11,7 @@ const suite = benchSuite({
     "src/block_builder.zig",
     "src/browser_kzg_setup.zig",
     "src/chain_import.zig",
+    "src/chains.zig",
     "src/chainstore/disk_chain_store.zig",
     "src/checkpoint.zig",
     "src/cli.zig",

@@ -9,7 +9,7 @@
 ;; Method  : assert hypotheses and NOT(claim). Expected `unsat`: no
 ;;           counterexample exists over the full bit-precise input space.
 ;; Modeled Zig source:
-;; --- src/tx_processor.zig:204 (intrinsicGasFromZeroBytes)
+;; --- src/tx_processor.zig:205 (intrinsicGasFromZeroBytes)
 ;;   | pub fn intrinsicGasFromZeroBytes(
 ;;   |     data_len: usize,
 ;;   |     zero_bytes: u64,

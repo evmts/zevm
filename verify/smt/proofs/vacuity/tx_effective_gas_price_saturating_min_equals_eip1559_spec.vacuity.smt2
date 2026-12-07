@@ -9,7 +9,7 @@
 ;; This file asserts ONLY the hypotheses. Expected `sat`: the hypotheses
 ;; are consistent, so the companion `unsat` proof is not vacuous.
 ;; Modeled Zig source:
-;; --- src/tx_processor.zig:510 (processTransactionWithOptions)
+;; --- src/tx_processor.zig:511 (processTransactionWithOptions)
 ;;   | pub fn processTransactionWithOptions(
 ;;   |     allocator: std.mem.Allocator,
 ;;   |     sm: *state_manager.StateManager,
@@ -307,6 +307,7 @@
 ;;   |         }) catch |err| return switch (err) {
 ;;   |             error.OutOfMemory => TxError.OutOfMemory,
 ;;   |             error.EvmInitError => TxError.EvmInitError,
+;;   |             error.UnsupportedChainInspector => TxError.UnsupportedChainInspector,
 ;;   |         };
 ;;   |     };
 ;;   |     defer result.deinit(allocator);

@@ -1,95 +1,103 @@
 ---
 title: P2P Sync
-description: How ZEVM downloads blocks from several peers, serves and syncs state over snap/1, and backfills Engine API ancestors.
+description: How ZEVM streams Mainnet state over snap/1 across 16 shards, builds L4 PathTrie SSTables, heals tries with a 32-worker bottom-up DiskHealer, downloads eth/69-eth/68 blocks, and backfills Engine API ancestors.
 ---
 
 # P2P Sync
 
-ZEVM speaks `eth/69` (EIP-7642 `Status69`, `BlockRangeUpdate`, bloom-less receipts) with automatic `eth/68` fallback over RLPx. Devp2p starts when you pass `--p2p-port`, `--bootnodes`, `--max-peers`, `--snap`, or `--fork-policy`. `snap/1` is advertised and served with `--snap` (and enabled automatically by `--network` snap sync).
+ZEVM speaks **`eth/69`** (EIP-7642 `Status69`, `BlockRangeUpdate`, bloom-less receipts) with automatic **`eth/68`** fallback and **`snap/1`** over RLPx v4 (EIP-8, Snappy) and `discv4` UDP discovery. Devp2p starts whenever you pass `--p2p-port`, `--bootnodes`, `--max-peers`, `--snap`, or `--fork-policy`.
+
+![ZEVM snap/1 Streaming Sync and 32-Worker DiskHealer Pipeline](/docs/diagrams/snap-sync-pipeline.gif)
 
 ```bash
-zevm --p2p-port 30303 --bootnodes enode://<node-id>@127.0.0.1:30304
+./zig-out/bin/zevm \
+  --network mainnet \
+  --datadir /data/zevm/mainnet \
+  --storage-engine flat_lsm \
+  --sync-mode snap \
+  --p2p-port 30303 \
+  --max-peers 80 \
+  --snap \
+  --engine-host 127.0.0.1 --engine-port 8551 --authrpc.jwtsecret /data/zevm/jwt.hex \
+  --metrics-host 127.0.0.1 --metrics-port 6060
 ```
 
 | Flag | Config key | Default | Effect |
 | --- | --- | --- | --- |
-| `--snap` | `mode.trusted.p2p.snap` (boolean) | `false` | Advertise `snap/1` and serve state ranges. |
-| `--fork-policy <extend-only\|longest-chain>` | `mode.trusted.p2p.forkPolicy` (string) | `extend-only` | Whether peers may reorg the local tip. |
+| `--p2p-port <u16>` | `mode.trusted.p2pPort` | off (`30303` when P2P active) | TCP RLPx + UDP `discv4` listening port |
+| `--max-peers <u32>` | `mode.trusted.maxPeers` | `25` | Maximum concurrent devp2p peers (`80` recommended for Mainnet snap sync) |
+| `--sync-mode <snap\|full>` | `mode.trusted.syncMode` | `snap` with `--network`, else `full` | Selects `snap/1` flat state sync or genesis-to-head full execution (`--era1-dir`) |
+| `--snap` | `mode.trusted.p2p.snap` | `false` | Advertise `snap/1` and serve state ranges to peers (auto-active during `--sync-mode snap`) |
+| `--bootnodes <enode,...>` | `mode.trusted.bootnodes` | preset bootnodes | Comma-separated `enode://` URLs; replaces `--network` defaults |
+| `--fork-policy <extend-only\|longest-chain>` | `mode.trusted.p2p.forkPolicy` | `extend-only` | Whether peers may reorg the local tip when no Consensus Client is attached |
 
-Both are trusted-mode flags; light mode rejects them. A CLI flag overrides the config file.
+All P2P flags are trusted-mode only; light mode rejects them at startup.
 
-```json
-{ "mode": { "trusted": { "p2pPort": 30303, "p2p": { "snap": true, "forkPolicy": "extend-only" } } } }
-```
+## `snap/1` Streaming Sync Lifecycle & Phases
 
-## Block Download
+When `--sync-mode snap` is active on `--storage-engine flat_lsm`, ZEVM's disk-streaming syncer (`src/p2p/snap_stream_sync.zig`) progresses through explicit observable phases exposed on `/healthz`, `/readyz`, and Prometheus (`zevm_snap_phase`):
 
-One downloader coordinates every connected peer.
+| Phase (`snapPhase`) | `/readyz` | What Happens |
+| --- | --- | --- |
+| `idle` | `200` (if not syncing) | Initial state before snap sync starts (or when `--sync-mode full` is used) |
+| `waiting_peers` | `503` | Connects over `discv4`/RLPx until `snap/1`-capable peers provide a verifiable pivot header |
+| `accounts` | `503` | 16 parallel nibble shards (`0x0..0xf`) stream `GetAccountRange` replies, verify boundary Merkle proofs against the pivot state root, persist slim RLP accounts directly into `.accounts`, and checkpoint shard cursors |
+| `storage_and_code` | `503` | Streams contract storage slots (`GetStorageRanges`, repivot-tolerant) into `.storage` and missing contract bytecodes (`GetByteCodes`) into `.code` with bounded RAM |
+| `trie_build` | `503` | Single-pass merge-join over `.accounts` and `.storage` (16 cursors instead of 30M+ per-contract iterators) runs 16-way parallel `StackTrie` (`src/p2p/snap_parallel_trie.zig`) and streams sorted 64 MiB SSTables straight into `L4` via `BulkShardWriter` — zero WAL writes, zero `L0`–`L3` compaction amplification, plus `snap:trie_built` resume marker |
+| `healing` | `503` | Runs the barrier-free **32-worker streaming `DiskHealer`** (`src/p2p/snap_disk_heal.zig`) + 16-way parallel missing-bytecode healing until local `PathTrie` root matches the active pivot state root |
+| `adopting` | `503` | Atomically adopts the verified pivot header + ancestor headers via `adoptSnapPivot`, advancing `meta.persisted` with zero preimage gap |
+| `synced` | `200 OK` | State is complete and verifiable at the pivot; Consensus Layer Engine API or `eth/69` block downloader executes forward from `pivot + 1` |
+| `error` | `503` | Unrecoverable sync failure surfaced in stderr logs and `/readyz` |
 
-| Step | What happens |
+### Barrier-Free 32-Worker Streaming `DiskHealer`
+
+When the network advances faster than initial account/storage download, `StreamSyncer` proactively re-pivots to a newer block and `DiskHealer` reconciles only the changed subtrees:
+
+- **32 concurrent `GetTrieNodes` workers (2.5 s trie timeout):** Mixes account trie and multi-contract storage trie pathsets in batches up to 256 nodes (512 KiB max response), skipping every unchanged subtree in `O(1)` by hash comparison.
+- **Strict bottom-up `InflightParent` commits:** Parent trie nodes remain held in memory (`InflightParent`) until **every** non-matching child subtree has completely healed and committed to `.trie_accounts` / `.trie_storage`. A repivot or process crash can never persist a parent hash that falsely masks unhealed descendants on a later healing pass.
+- **Hash-matched partial replies & orphan cleanup:** Replies are verified by `keccak256` so partial peer skips never discard valid nodes; deleted subtrees have orphan descendants purged cleanly.
+- **Crash-safe resumable healing:** Pending storage tries (`snap:hst:`) and missing bytecodes (`snap:hcd:`) persist atomically in `.meta` alongside `snap:trie_built`, so restarts resume cleanly without redoing completed phases.
+- **16-way parallel missing bytecode healing:** Contract code hashes discovered during `trie_build` or `healing` are fetched concurrently across 16 workers with live progress telemetry.
+
+## Snap Serving (`--snap`)
+
+ZEVM answers `GetAccountRange`, `GetStorageRanges`, `GetByteCodes`, and `GetTrieNodes` directly from `FlatDB` (`src/p2p/snap_flat_serve.zig`). Replies include canonical boundary Merkle proofs and stay bounded under `512 KiB`. Requests for unretained state roots receive the standard empty `snap/1` reply so requesting peers advance to a newer pivot.
+
+## Multi-Peer Block Download (`eth/69` & `eth/68`)
+
+One downloader coordinates every connected peer for full sync and catch-up:
+
+| Step | What Happens |
 | --- | --- |
-| Target | The downloader follows the peer with the highest head. |
-| Common ancestor | It bisects that peer for the highest block both chains share. |
-| Headers | Disjoint header ranges go to idle peers. Ranges arrive in any order and are verified top-down against the target hash. |
-| Bodies | Disjoint body batches go to idle peers. A body must match its header's transactions root, ommers hash, and withdrawals root. |
-| Import | Blocks are executed and imported in ascending order. |
+| Target | Follows the peer with the highest head (or the Consensus Layer once Engine API forkchoice arrives) |
+| Common ancestor | Bisects the peer for the highest block both chains share |
+| Headers | Dispatches disjoint header ranges to idle peers and verifies top-down hash linkage |
+| Bodies | Dispatches disjoint body batches and verifies transactions root, ommers hash, and withdrawals root |
+| Import | Executes and commits blocks in ascending order via Guillotine + `FlatDB` |
 
 ### Who Chooses The Head
 
-The local canonical tip is the authority. Peers extend it; they do not replace it.
-
-| Situation | What ZEVM does |
+| Situation | What ZEVM Does |
 | --- | --- |
-| A peer's chain contains the local head and is longer | Downloads and imports the missing blocks. |
-| A peer is on another branch, even a longer one | Keeps its head. The peer stays connected and is not penalized. |
-| The Engine API has issued a forkchoice | Stops following peers. The consensus client owns the head; peers serve data and ancestor backfill. |
+| A peer extends the local head | Downloads, executes, and imports the missing blocks |
+| A peer advertises a competing branch (`extend-only` default) | Keeps local canonical head; peer stays connected without penalty |
+| Engine API has issued a `forkchoiceUpdated` | Stops following peer heads; the Consensus Layer owns the head while peers serve ancestor backfill and tx gossip |
+| `--fork-policy longest-chain` (no CL attached) | Adopts a longer valid peer chain, never reorging below the finalized block |
 
-`--fork-policy longest-chain` lets a network without a consensus client adopt a longer fork. It never reorgs below the finalized block.
+### Peer Scoring
 
-### How A Session Ends
+- Invalid/unverifiable data lowers peer score and bans for 60 s at threshold.
+- Three consecutive timeouts disconnect the peer (no ban; immediate reconnect allowed).
+- Local storage/memory failures are never charged against peers.
 
-| Outcome | Meaning |
-| --- | --- |
-| `completed` | Every block up to the target was imported. |
-| `unavailable` | Data was still needed and no connected peer could serve it. |
-| `diverged` | The target is on another branch. |
-| `invalid_chain` | A block of the advertised chain failed validation. |
-| `local_failure` | The node itself failed to import (memory, storage). |
+## Engine API Ancestor Backfill
 
-The download loop runs until shutdown. After any outcome it waits for the next usable peer head.
+When `engine_newPayloadV*` or `engine_forkchoiceUpdatedV*` references a block whose ancestors ZEVM does not yet hold, ZEVM backfills the missing ancestor chain from connected devp2p peers, verifies linkage and body roots, executes and commits them, and then validates the target payload. While backfill is in progress (or if no peer serves the ancestors), Engine API returns `SYNCING`.
 
-### How Peers Are Treated
+## Related Pages
 
-| Peer behavior | Result |
-| --- | --- |
-| Sends data that fails verification | Loses score; banned for 60 seconds at the threshold. |
-| Does not answer three requests in a row | Disconnected, not banned. It can reconnect at once. |
-| Lacks the requested blocks or answers from another branch | Left out of the current session only. |
-
-A local import failure is never charged to a peer.
-
-## Snap Serving
-
-ZEVM answers `GetAccountRange`, `GetStorageRanges`, `GetByteCodes`, and `GetTrieNodes` from a hashed snapshot of its head state. Replies carry boundary Merkle proofs and stay under 512 KiB.
-
-ZEVM serves the head state root and the last few head roots it was asked for. A request for any other root gets the empty reply that `snap/1` defines for unavailable state, and the client picks a newer pivot.
-
-## Snap State Sync
-
-The snap client downloads the state of a pivot block and proves every reply:
-
-- account ranges against the pivot state root
-- storage ranges against each account's storage root
-- bytecode against its code hash
-
-When the serving peer moves to a new head, the client re-pivots and keeps what it has. `GetTrieNodes` healing then walks the new trie, skips every subtree whose hash already matches, and repairs the rest. Progress is saved to disk, so a restarted sync resumes.
-
-The result is hashed flat state whose root equals the pivot header state root. On `--storage-engine flat_lsm`, `FlatSnapSink` (`src/snapsync/`, `src/p2p/snap_flat_sync.zig`) streams verified hashed account, storage, and bytecode ranges straight into `FlatDB` and `PathTrie` and atomically adopts the pivot (`adoptSnapPivot`) with **zero preimage gap**, allowing immediate EVM execution of `pivot + 1` via `--sync-mode snap`.
-
-## Engine Ancestor Backfill
-
-When `engine_newPayload` or `engine_forkchoiceUpdated` references a block whose ancestors ZEVM lacks, ZEVM fetches them from connected peers, verifies hash linkage and body roots, imports them, and then validates the payload. Without a peer that has the blocks, the payload status stays `SYNCING`.
-
-## What Is Validated
-
-These flows are tested between ZEVM nodes over loopback TCP. Interoperability with other execution clients over devp2p has not been validated.
+- [Full Node Architecture](./full-node)
+- [Run A Full Node](../quickstart/run-full-node)
+- [Storage And Sync Architecture](./storage-and-sync)
+- [Full-Node Configuration](../reference/configuration/full-node)
+- [Observability, Tracing & Shadow Diff](../quickstart/observability-and-shadow-diff)

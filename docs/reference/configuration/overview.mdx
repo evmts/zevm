@@ -5,16 +5,17 @@ description: Runtime mode selection, shared startup flags, config schema, and pr
 
 # Configuration Overview
 
-ZEVM supports two runtime modes:
+ZEVM supports **three deployment profiles** controlled via CLI `--mode trusted | light` and full-node flags:
 
 > Normative sources: [`docs/specs/prd.md`](https://github.com/evmts/zevm/blob/main/docs/specs/prd.md) and [`docs/specs/json-rpc-contract.md`](https://github.com/evmts/zevm/blob/main/docs/specs/json-rpc-contract.md).
 >
-> This page is an operational summary. For product-contract disputes, follow those normative sources.
+> This page is an operational summary. For full-node flags and production tuning, see [Full-Node Configuration](./full-node).
 
-- trusted mode: writable local Ethereum dev node
-- light mode: read-only proof-backed, consensus-anchored client
+- **Ethereum Full Node** (`--mode trusted` default + `--network`, `--storage-engine flat_lsm`, `--engine-port`, `--p2p-port`): disk-backed execution client with Guillotine EVM, `FlatDB`+`PathTrie`+`NativeFlatKv` LSM, Engine API v1–v5, and devp2p `eth/69`/`eth/68`/`snap/1`
+- **Trustless Light Client** (`--mode light`): read-only proof-backed, consensus-anchored client (`--consensus-rpc-url`, `--execution-rpc-url`)
+- **Local Dev / Fork Node** (`--mode trusted` default): writable local Ethereum devnet with optional `--fork-url` / `--fork-follow` upstream overlay
 
-Forking is a trusted-mode configuration, not a third mode.
+Full-node operation and forking are configurations inside `--mode trusted`, not separate `--mode` enum values.
 
 ## Current Public Contract
 
@@ -35,16 +36,28 @@ The current contract remains source-first; release artifact jobs may publish CLI
 | `--mode` | `trusted` or `light` | `trusted` (effective only when neither `--config` nor explicit `--mode` is supplied) |
 | `--host` | bind host | `127.0.0.1` |
 | `--port` | TCP port | `8545` |
-| `--engine-host` | Engine API bind host | disabled unless `--engine-host`, `--engine-port`, or top-level `engineRpc` is supplied |
+| `--engine-host` | Engine API bind host | disabled unless `--engine-host`, `--engine-port`, `--authrpc.jwtsecret`, or top-level `engineRpc` is supplied |
 | `--engine-port` | Engine API TCP port | `8551` when Engine API is enabled |
-| `--authrpc.jwtsecret` | file with a hex-encoded 32-byte Engine JWT secret | `.zevm/jwtsecret`, created on first start |
+| `--authrpc.jwtsecret` | file with a hex-encoded 32-byte Engine JWT secret | `.zevm/jwtsecret`, created (`0600`) on first start |
+| `--metrics-host` | observability HTTP bind host (requires `--metrics-port`) | `127.0.0.1` |
+| `--metrics-port` | observability HTTP port (`/metrics`, `/healthz`, `/readyz`, `/debug/*`) | disabled |
+| `--debug-shadow-rpc` | reference Geth JSON-RPC URL for live fail-fast shadow diff | disabled |
+| `--debug-shadow-engine` | reference Geth Engine API URL for live shadow diff (trusted mode only) | disabled |
+| `--debug-shadow-dump` | path for mode `0600` redacted JSON divergence artifact | disabled |
+| `--debug-shadow-raw-dump` | opt in to unredacted bodies in divergence dumps | `false` |
+| `--debug-shadow-no-abort` | log divergences without fail-fast `exit(134)` / `exit(135)` | `false` |
 | `-h`, `--help` | print usage and exit | |
 | `-V`, `--version` | print the version and exit | |
 
+Subcommands:
+- `zevm mcp` starts the built-in Model Context Protocol (MCP `2024-11-05`) JSON-RPC 2.0 server over stdio; see [Native MCP Server & Agent Skill](../../quickstart/mcp-and-agent-skill).
+
 Environment variables:
-- `ZEVM_LOG_LEVEL=err|warn|info|debug` sets the log level.
-- `ZEVM_PROFILE=1` (or `ZEVM_PROFILE=log` to print per-block stage breakdowns to `stderr`) enables zero-overhead-when-off execution and RPC telemetry (`src/telemetry.zig`, queryable via `zevm_telemetry` and toggleable via `zevm_setTelemetry`).
-- `ZEVM_TRACE_FILE=<path>` enables telemetry and flushes Chrome Trace / Perfetto JSON spans to `<path>` on graceful shutdown.
+- `ZEVM_LOG_LEVEL=err|warn|info|debug` sets structured stderr JSON log verbosity (default `info`).
+- `ZEVM_PROFILE=1` (or `ZEVM_PROFILE=log` to print per-block 16-stage breakdowns to `stderr`) enables nanosecond execution telemetry and ring-buffered span capture (zero overhead when off).
+- `ZEVM_TRACE_FILE=<path>` enables telemetry and atomically flushes Chrome Trace / Perfetto JSON spans to `<path>` on graceful exit and before shadow-diff abort.
+- `OTEL_EXPORTER_OTLP_ENDPOINT=<url>` (with optional `OTEL_EXPORTER_OTLP_HEADERS`) enables span capture and periodic 15 s + shutdown/abort OTLP/HTTP JSON span push.
+- `ZEVM_SHADOW_DUMP_PATH=<path>` and `ZEVM_SHADOW_RAW_DUMP=1` configure default shadow-diff dump path and unredacted capture.
 
 ## RPC Exposure And Hardening
 
@@ -99,12 +112,11 @@ For a light-mode operator checklist, see [Light-Mode Configuration -> RPC Exposu
 
 Phase-1 transport limits are fixed, not configurable: `64` active TCP connections, `15,000` ms read/write socket timeouts, `8,192` byte HTTP header buffer, and `8,388,608` byte request body limit. Larger request bodies return HTTP `413` without a JSON-RPC body.
 
-## Startup Logging Surfaces (Phase 1)
+## Startup Logging Surfaces
 
-Phase 1 has no dedicated ZEVM startup log-level or log-path knobs in the CLI/config contract.
-Operator startup diagnostics come from process `stderr` capture in shell redirection or service-manager logging.
+Control structured stderr JSON log verbosity with `ZEVM_LOG_LEVEL=err|warn|info|debug` (default `info`); there is no CLI log-file path flag, so capture process `stderr` in shell redirection or a service manager (`journalctl`).
 Explicit `--config` load failures emit one startup error record before exit. The record names the config path and includes a `failureClass` such as `missing-file`, `unreadable-file`, `malformed-json`, `schema`, or `validation`.
-For concrete capture examples and failure triage flow, see [Troubleshooting -> Capture Startup Logs (Phase 1)](../../quickstart/troubleshooting#capture-startup-logs-phase-1).
+For concrete capture examples and failure triage flow, see [Troubleshooting -> Capture Startup Logs](../../quickstart/troubleshooting#capture-startup-logs).
 
 ## Config File Schema
 
@@ -265,7 +277,7 @@ Checkpoint age policy for the selected startup checkpoint:
 - only `age > maxCheckpointAgeSeconds` is stale
 - stale + `strictCheckpointAge = false`: emit one startup/operator warning and continue startup (listener still opens)
 - non-strict stale warning channel is operator startup logging surfaces (captured process `stderr` via shell redirection or service manager); it is not a JSON-RPC response
-- phase 1 provides no dedicated ZEVM startup log-level or log-path knobs in CLI/config
+- log verbosity is controlled via `ZEVM_LOG_LEVEL=err|warn|info|debug` (no CLI log-path flag; capture `stderr`)
 - non-strict stale warning payload must include: selected checkpoint hash, `checkpointSource`, `checkpointTimeSeconds`, `startupTimeSeconds`, computed `age`, `maxCheckpointAgeSeconds`, and `strictCheckpointAge = false`
 - stale + `strictCheckpointAge = true`: startup failure before opening the HTTP listener
 - inability to resolve `checkpointTimeSeconds` for the selected startup checkpoint: startup failure before opening the HTTP listener
@@ -321,7 +333,9 @@ Light-mode startup includes a network-validation handshake before listener bind:
 
 ## Related Pages
 
+- [Full-Node Configuration](./full-node)
 - [Trusted-Mode Configuration](./trusted-mode)
 - [Light-Mode Configuration](./light-mode)
+- [Observability, Tracing & Shadow Diff](../../quickstart/observability-and-shadow-diff)
 - [Core Reads](../json-rpc/core-reads)
 - [Verified Light-Mode Reads](../json-rpc/verified-light-mode-reads)

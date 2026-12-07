@@ -8,7 +8,7 @@
 ;; Method  : assert hypotheses and NOT(claim). Expected `unsat`: no
 ;;           counterexample exists over the full bit-precise input space.
 ;; Modeled Zig source:
-;; --- src/tx_processor.zig:232 (transactionGasFloorFromZeroBytes)
+;; --- src/tx_processor.zig:233 (transactionGasFloorFromZeroBytes)
 ;;   | pub fn transactionGasFloorFromZeroBytes(
 ;;   |     data_len: usize,
 ;;   |     zero_bytes: u64,

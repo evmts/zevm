@@ -1,0 +1,135 @@
+{
+  "schemaVersion": 1,
+  "release": "0.2.0",
+  "generatedAt": "2026-12-07T19:17:00Z",
+  "parentCommit": "0cd114f191107b3ad0b9e769c1c1cf727bbe5e4d",
+  "host": {
+    "name": "nyc-01",
+    "os": "linux",
+    "arch": "x86_64",
+    "cpu": "AMD EPYC 7443P 24-Core Processor (48 threads)"
+  },
+  "toolchain": {
+    "zig": "0.15.2",
+    "lean": "4.32.0 (8c9756b28d64dab099da31a4c09229a9e6a2ef35)",
+    "bitwuzla": "0.11.1",
+    "z3": "5.4.1"
+  },
+  "nativeDependencies": {
+    "voltaire": "a5cd094a194c1633eeac255db771835344857c34",
+    "guillotine": "840f87e62085cdc1489a619b142b399d15ebc988",
+    "guillotine-mini": "695bd57af9fae624dbdb50965490364071cc9010"
+  },
+  "artifacts": {
+    "zevmReleaseFast": {
+      "path": "zig-out/bin/zevm",
+      "bytes": 14764504,
+      "sha256": "7f8b4639e015a03e231e063e26f7fa4f75fed3dd8f1e1f889174ce052fdaf3ad"
+    },
+    "zevmLightWasmReleaseSmall": {
+      "path": "zig-out/npm/browser/zevm-light.wasm",
+      "rawBytes": 1728391,
+      "gzip9Bytes": 461718,
+      "sha256": "d8de84fea988e6ebad31f94bec50cee936958488ab6fe12a34fa20adba75c84d"
+    }
+  },
+  "verificationCommand": "zig build dependency-preflight -- --zig-version 0.15.2 && zig build arch-purity-check && zig build test -Doptimize=ReleaseSafe && zig build verify-formal",
+  "gates": {
+    "dependencyPreflight": {
+      "status": "PASS",
+      "verifiedRepos": ["voltaire", "guillotine-mini", "guillotine"]
+    },
+    "archPurityCheck": {
+      "status": "PASS"
+    },
+    "unitAndIntegrationTests": {
+      "status": "PASS",
+      "optimize": "ReleaseSafe",
+      "summary": "All 2,428 ReleaseSafe tests passed with 0 failures and 0 allocator leaks (std.testing.allocator)",
+      "highlights": [
+        "All 8 deduplicated multi-chain execution classes (35 networks) tested with positive and negative execution probes plus MultiChainReusableEvm differential parity",
+        "NodeRuntime flat_lsm live sibling-reorg (2A -> 2B -> 2A) and post-eviction restart test verifying child 3B and FCU(2B) return SYNCING rather than false INVALID",
+        "Non-tautological Pectra/Osaka requests_hash persistence test decoding raw DiskChainStore RLP via chain_import.decodeNextBlock",
+        "FlatDb.ensureKnownTip unknown/evicted tip isolation test"
+      ]
+    },
+    "formalVerification": {
+      "status": "PASS",
+      "layers": {
+        "layer1_lean4Specs": {
+          "status": "PASS",
+          "directory": "spec/lean/ZevmSpec/",
+          "theorems": 240,
+          "sorryCount": 0,
+          "customAxiomCount": 0,
+          "breakdown": {
+            "ConsensusMath.lean": 53,
+            "Evm.lean": 41,
+            "FlatLayerSpec.lean": 24,
+            "ForkchoiceSpec.lean": 55,
+            "LsmSpec.lean": 16,
+            "P2pSnapSpec.lean": 22,
+            "PathTrieSpec.lean": 18,
+            "RlpTx.lean": 11
+          }
+        },
+        "layer2_zeanZigAirToLean": {
+          "status": "PASS",
+          "directory": "verify/lean/ZevmZean/",
+          "theorems": 29,
+          "sorryCount": 0,
+          "customAxiomCount": 0,
+          "breakdown": {
+            "ClientOps/Proofs.lean": 29
+          }
+        },
+        "layer3_dualSolverSmt": {
+          "status": "PASS",
+          "directory": "verify/smt/",
+          "theorems": 121,
+          "queriesPassed": 201,
+          "queriesTotal": 201,
+          "vacuityChecks": 80,
+          "sourceBodySha256Pins": 90,
+          "pinFile": "verify/smt/model_pins.json",
+          "solvers": ["bitwuzla", "z3"]
+        },
+        "layer4_compiledLlvmIrEquivalence": {
+          "status": "PASS",
+          "directory": "verify/llvm/",
+          "exportsFile": "verify/zig/verify_exports.zig",
+          "exportedFunctions": 70,
+          "kernelPairsProved": 35,
+          "kernelPairsTotal": 35,
+          "optimize": "ReleaseFast",
+          "ubPoisonFree": true,
+          "solver": "bitwuzla"
+        }
+      }
+    },
+    "memoryAndFfiAudit": {
+      "status": "PASS",
+      "command": "python3 scripts/check-memory-audit.py --stats",
+      "zigFilesScanned": 269,
+      "auditedScopes": 1622,
+      "allocFreeOps": 4547,
+      "ffiBoundarySymbols": 43,
+      "proofTiers": {
+        "FV": 25,
+        "FUZZ": 1006,
+        "TEST": 1622,
+        "ARG": "1622/1622"
+      },
+      "issues": 0
+    },
+    "fuzzCorpusTargets": {
+      "nativeStdTestingFuzzTargets": 117,
+      "srcTargets": 114,
+      "toolsTargets": 3
+    }
+  },
+  "scopeBoundary": {
+    "formallyProved": "Pure mathematical, consensus-rule, fee/difficulty, RLP/E2Store framing, FlatDb layer/history indexing, PathTrie nibble/HP encoding, LSM block/bloom/compaction, txpool ordering, and Engine API framing kernels in spec/lean/ZevmSpec/, verify/lean/ZevmZean/, verify/smt/ (with 90 SHA-256 Zig source-body pins), and 35 compiled ReleaseFast LLVM 20 IR equivalence + UB/poison-free pairs in verify/zig/verify_exports.zig.",
+    "verifiedByDifferentialAndRuntimeTests": "Stateful EVM opcode/precompile execution via upstream evmts/guillotine (64-bit default) and evmts/guillotine-mini (32-bit/WASM + tracing), live Ethereum Mainnet block execution against Lighthouse CL, Geth differential state-root/receipt-root equivalence, P2P snap-sync and devp2p networking, and full allocator leak-freedom under std.testing.allocator."
+  }
+}

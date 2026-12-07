@@ -8,7 +8,7 @@
 ;; This file asserts ONLY the hypotheses. Expected `sat`: the hypotheses
 ;; are consistent, so the companion `unsat` proof is not vacuous.
 ;; Modeled Zig source:
-;; --- src/chain_import.zig:691 (parseRlpU64)
+;; --- src/chain_import.zig:692 (parseRlpU64)
 ;;   | fn parseRlpU64(bytes: []const u8) !u64 {
 ;;   |     if (bytes.len > @sizeOf(u64)) return error.InvalidChainRlp;
 ;;   |     if (bytes.len > 0 and bytes[0] == 0) return error.InvalidChainRlp;

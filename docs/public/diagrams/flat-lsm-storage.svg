@@ -1,0 +1,180 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 690" width="1120" height="690" role="img" aria-labelledby="t2 d2">
+  <title id="t2">ZEVM Nethermind-Inspired flat_lsm Storage Engine Architecture</title>
+  <desc id="d2">Guillotine EVM to FlatDB LayerTree, ReadCache, PathTrie, Reverse-Diff History, and 12-column NativeFlatKv LSM with lock-free background compaction and 16-way BulkShardWriter.</desc>
+  <defs>
+    <linearGradient id="bg2" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#070d19"/>
+      <stop offset="100%" stop-color="#0f172a"/>
+    </linearGradient>
+    <style>
+      .title { font: 700 22px -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, sans-serif; fill: #f8fafc; }
+      .sub { font: 400 13px -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, sans-serif; fill: #94a3b8; }
+      .h2 { font: 700 15px -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, sans-serif; fill: #f8fafc; }
+      .h3 { font: 700 13px -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, sans-serif; fill: #e2e8f0; }
+      .body { font: 400 12px -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, sans-serif; fill: #cbd5e1; }
+      .mono { font: 500 11px ui-monospace, SFMono-Regular, Menlo, monospace; fill: #99f6e4; }
+      .monoC { font: 500 11px ui-monospace, SFMono-Regular, Menlo, monospace; fill: #7dd3fc; }
+      .monoA { font: 500 11px ui-monospace, SFMono-Regular, Menlo, monospace; fill: #fcd34d; }
+      .monoV { font: 500 11px ui-monospace, SFMono-Regular, Menlo, monospace; fill: #c4b5fd; }
+      .sec { font: 700 10.5px ui-monospace, SFMono-Regular, Menlo, monospace; fill: #94a3b8; letter-spacing: 0.08em; }
+      @keyframes flow2 { to { stroke-dashoffset: -20; } }
+      .anim { stroke-dasharray: 5 5; animation: flow2 1.6s linear infinite; }
+    </style>
+  </defs>
+
+  <rect x="2" y="2" width="1116" height="686" rx="18" fill="url(#bg2)" stroke="#1e293b" stroke-width="2"/>
+
+  <!-- Header -->
+  <text x="36" y="44" class="title">Nethermind-Inspired flat_lsm Storage Architecture</text>
+  <text x="36" y="66" class="sub">Zero startup RAM world-state hydration · Memory strictly bounded by --cache-mb + unfinalized LayerTree diffs</text>
+  <rect x="850" y="24" width="234" height="30" rx="15" fill="#134e4a" stroke="#2dd4bf" stroke-opacity="0.5"/>
+  <text x="967" y="43" text-anchor="middle" class="mono">RLIMIT_NOFILE AUTO: 262,144</text>
+
+  <!-- TIER 1: EVM EXECUTION LAYER -->
+  <g transform="translate(36, 86)">
+    <rect width="1048" height="68" rx="12" fill="#111c30" stroke="#38bdf8" stroke-opacity="0.6" stroke-width="1.5"/>
+    <text x="18" y="24" class="sec">EXECUTION LAYER (64-BIT NATIVE DEFAULT)</text>
+    <rect x="18" y="32" width="236" height="26" rx="6" fill="#0c4a6e"/>
+    <text x="136" y="49" text-anchor="middle" class="h3">Guillotine EVM + Prewarmer</text>
+    <path d="M 258 45 L 288 45" stroke="#38bdf8" stroke-width="2" class="anim"/>
+    <polygon points="294,45 286,40 286,50" fill="#38bdf8"/>
+
+    <rect x="298" y="32" width="322" height="26" rx="6" fill="#1e293b" stroke="#475569"/>
+    <text x="459" y="49" text-anchor="middle" class="body">HostAdapter → Voltaire StateManager (journal + cache)</text>
+    <path d="M 624 45 L 654 45" stroke="#2dd4bf" stroke-width="2" class="anim"/>
+    <polygon points="660,45 652,40 652,50" fill="#2dd4bf"/>
+
+    <rect x="664" y="32" width="366" height="26" rx="6" fill="#134e4a"/>
+    <text x="847" y="49" text-anchor="middle" class="mono">Voltaire StateBackend vtable (0 B in zevm-light.wasm)</text>
+  </g>
+
+  <!-- Connector down -->
+  <path d="M 560 154 L 560 182" stroke="#2dd4bf" stroke-width="2" class="anim"/>
+  <polygon points="560,188 554,179 566,179" fill="#2dd4bf"/>
+
+  <!-- TIER 2: 3 SUBSYSTEMS (FLATDB / PATHTRIE / CHAINSTORE) -->
+  <!-- FlatDB -->
+  <g transform="translate(36, 190)">
+    <rect width="414" height="202" rx="12" fill="#0f1b2d" stroke="#14b8a6" stroke-width="1.6"/>
+    <text x="18" y="24" class="sec">SRC/FLAT/ — HASHED FLAT STATE</text>
+    <text x="18" y="45" class="h2">FlatDB (O(1) SLOAD / Account Lookup)</text>
+
+    <rect x="18" y="56" width="378" height="40" rx="8" fill="#0b1526" stroke="#14b8a6" stroke-opacity="0.5"/>
+    <text x="30" y="73" class="h3">LayerTree (Unfinalized BlockLayer Diffs)</text>
+    <text x="30" y="89" class="body">O(diff) reorgs · zero disk rewrites · single atomic flushTo()</text>
+
+    <rect x="18" y="104" width="378" height="40" rx="8" fill="#0b1526" stroke="#38bdf8" stroke-opacity="0.45"/>
+    <text x="30" y="121" class="h3">Bounded ReadCache (Account / Storage / Code LRU)</text>
+    <text x="30" y="137" class="mono">33.3 ns account hit · 458 ns depth-8 layer read</text>
+
+    <rect x="18" y="152" width="378" height="38" rx="8" fill="#0b1526" stroke="#a78bfa" stroke-opacity="0.45"/>
+    <text x="30" y="169" class="h3">Reverse-Diff History (--history-retention 10064 | all)</text>
+    <text x="30" y="183" class="monoV">O(log N) past-block reads · 885 ns @ 64 blocks back</text>
+  </g>
+
+  <!-- PathTrie -->
+  <g transform="translate(466, 190)">
+    <rect width="318" height="202" rx="12" fill="#0f1b2d" stroke="#a78bfa" stroke-width="1.6"/>
+    <text x="18" y="24" class="sec">SRC/PATHTRIE/ — MERKLEIZATION</text>
+    <text x="18" y="45" class="h2">HalfPath On-Disk PathTrie</text>
+
+    <rect x="18" y="56" width="282" height="46" rx="8" fill="#0b1526" stroke="#a78bfa" stroke-opacity="0.45"/>
+    <text x="30" y="74" class="h3">In-Place Path Keys (0 Orphan Garbage)</text>
+    <text x="30" y="91" class="monoV">packed_nibbles || len:u8 (1..33 B)</text>
+
+    <rect x="18" y="110" width="282" height="38" rx="8" fill="#0b1526" stroke="#334155"/>
+    <text x="30" y="127" class="h3">Parallel Storage Merkleization</text>
+    <text x="30" y="142" class="body">Concurrent dirty contract tries (275 µs / 16×16)</text>
+
+    <rect x="18" y="156" width="282" height="34" rx="8" fill="#0b1526" stroke="#334155"/>
+    <text x="30" y="177" class="mono">EIP-1186 prove + verify: 5.50 µs</text>
+  </g>
+
+  <!-- DiskChainStore -->
+  <g transform="translate(800, 190)">
+    <rect width="284" height="202" rx="12" fill="#0f1b2d" stroke="#f59e0b" stroke-width="1.6"/>
+    <text x="18" y="24" class="sec">SRC/CHAINSTORE/ — CANONICAL CHAIN</text>
+    <text x="18" y="45" class="h2">DiskChainStore</text>
+
+    <rect x="18" y="56" width="248" height="134" rx="8" fill="#0b1526" stroke="#334155"/>
+    <text x="30" y="76" class="monoA">headers   </text><text x="112" y="76" class="body">RLP, hash idx, canon, TD</text>
+    <text x="30" y="98" class="monoA">bodies    </text><text x="112" y="98" class="body">num_be8 || hash → RLP</text>
+    <text x="30" y="120" class="monoA">receipts  </text><text x="112" y="120" class="body">compact block receipts</text>
+    <text x="30" y="142" class="monoA">tx_index  </text><text x="112" y="142" class="body">tx_hash → num || idx</text>
+    <text x="30" y="164" class="monoA">log_blooms</text><text x="112" y="164" class="body">256-byte block blooms</text>
+    <text x="30" y="182" class="body" style="fill:#94a3b8">O(1) cold reopen: 695 ns</text>
+  </g>
+
+  <!-- Connectors to NativeFlatKv -->
+  <path d="M 243 392 L 243 422" stroke="#14b8a6" stroke-width="2" class="anim"/>
+  <polygon points="243,428 237,419 249,419" fill="#14b8a6"/>
+  <path d="M 625 392 L 625 422" stroke="#a78bfa" stroke-width="2" class="anim"/>
+  <polygon points="625,428 619,419 631,419" fill="#a78bfa"/>
+  <path d="M 942 392 L 942 422" stroke="#f59e0b" stroke-width="2" class="anim"/>
+  <polygon points="942,428 936,419 948,419" fill="#f59e0b"/>
+
+  <!-- TIER 3: NATIVEFLATKV 12-COLUMN LSM -->
+  <g transform="translate(36, 430)">
+    <rect width="1048" height="232" rx="14" fill="#0c1524" stroke="#2dd4bf" stroke-width="1.8"/>
+    <text x="20" y="24" class="sec">SRC/LSM/NATIVE_FLAT_KV.ZIG — PURE-ZIG 12-COLUMN LSM (PLATFORM.KVBACKEND · &lt;datadir&gt;/kv/)</text>
+
+    <!-- 12 column pills -->
+    <g transform="translate(20, 36)">
+      <rect x="0" y="0" width="80" height="22" rx="5" fill="#134e4a"/><text x="40" y="15" text-anchor="middle" class="mono">accounts</text>
+      <rect x="86" y="0" width="76" height="22" rx="5" fill="#134e4a"/><text x="124" y="15" text-anchor="middle" class="mono">storage</text>
+      <rect x="168" y="0" width="56" height="22" rx="5" fill="#134e4a"/><text x="196" y="15" text-anchor="middle" class="mono">code</text>
+      <rect x="230" y="0" width="104" height="22" rx="5" fill="#3b0764"/><text x="282" y="15" text-anchor="middle" class="monoV">trie_accounts</text>
+      <rect x="340" y="0" width="98" height="22" rx="5" fill="#3b0764"/><text x="389" y="15" text-anchor="middle" class="monoV">trie_storage</text>
+      <rect x="444" y="0" width="72" height="22" rx="5" fill="#451a03"/><text x="480" y="15" text-anchor="middle" class="monoA">headers</text>
+      <rect x="522" y="0" width="66" height="22" rx="5" fill="#451a03"/><text x="555" y="15" text-anchor="middle" class="monoA">bodies</text>
+      <rect x="594" y="0" width="76" height="22" rx="5" fill="#451a03"/><text x="632" y="15" text-anchor="middle" class="monoA">receipts</text>
+      <rect x="676" y="0" width="76" height="22" rx="5" fill="#451a03"/><text x="714" y="15" text-anchor="middle" class="monoA">tx_index</text>
+      <rect x="758" y="0" width="88" height="22" rx="5" fill="#451a03"/><text x="802" y="15" text-anchor="middle" class="monoA">log_blooms</text>
+      <rect x="852" y="0" width="70" height="22" rx="5" fill="#1e1b4b"/><text x="887" y="15" text-anchor="middle" class="monoC">history</text>
+      <rect x="928" y="0" width="80" height="22" rx="5" fill="#1e293b"/><text x="968" y="15" text-anchor="middle" class="body" style="font-size:11px">meta</text>
+    </g>
+
+    <!-- Left: Normal Write & Lock-Free Compaction Pipeline -->
+    <g transform="translate(20, 72)">
+      <rect width="586" height="142" rx="10" fill="#0f1b2d" stroke="#334155"/>
+      <text x="14" y="22" class="h3">Atomic Write Path &amp; Lock-Free Background Compaction</text>
+
+      <!-- WAL -->
+      <rect x="14" y="34" width="110" height="50" rx="8" fill="#134e4a" stroke="#2dd4bf"/>
+      <text x="69" y="54" text-anchor="middle" class="mono">wal.log</text>
+      <text x="69" y="72" text-anchor="middle" class="body" style="font-size:10.5px">Cross-col atomic</text>
+
+      <path d="M 126 59 L 150 59" stroke="#2dd4bf" stroke-width="2" class="anim"/>
+      <polygon points="156,59 148,54 148,64" fill="#2dd4bf"/>
+
+      <!-- Memtable -->
+      <rect x="158" y="34" width="114" height="50" rx="8" fill="#1e293b" stroke="#38bdf8"/>
+      <text x="215" y="54" text-anchor="middle" class="monoC">Memtable</text>
+      <text x="215" y="72" text-anchor="middle" class="body" style="font-size:10.5px">16 MiB · pin()</text>
+
+      <path d="M 274 59 L 298 59" stroke="#38bdf8" stroke-width="2" class="anim"/>
+      <polygon points="304,59 296,54 296,64" fill="#38bdf8"/>
+
+      <!-- L0..L4 Levels -->
+      <rect x="306" y="34" width="268" height="50" rx="8" fill="#0b1220" stroke="#475569"/>
+      <text x="318" y="53" class="monoA">L0 (4 MiB)</text><text x="390" y="53" class="body" style="font-size:10.5px">→ L1 (16M) → L2 (64M)</text>
+      <text x="318" y="72" class="mono">→ L3 (256M) → L4 (1G+ · 64M SST)</text>
+
+      <text x="14" y="106" class="body">• SSTable v2: 10-bit/key Bloom (&lt;1% FP, 22.8 ns), restart-point binary search (336 ns hit)</text>
+      <text x="14" y="126" class="body">• Dedicated compactor thread merges off the write path · atomic MANIFEST swap · fast SIGTERM cancel</text>
+    </g>
+
+    <!-- Right: 16-Way L4 BulkShardWriter + 16-Shard Block Cache -->
+    <g transform="translate(622, 72)">
+      <rect width="406" height="66" rx="10" fill="#1a1230" stroke="#a78bfa" stroke-opacity="0.7"/>
+      <text x="14" y="22" class="h3">16-Way Zero-Compaction L4 BulkShardWriter</text>
+      <text x="14" y="40" class="body">During snap trie_build, 16 nibble shards stream sorted</text>
+      <text x="14" y="56" class="monoV">64 MiB SSTables straight into L4 — bypassing WAL &amp; L0–L3</text>
+
+      <rect y="76" width="406" height="66" rx="10" fill="#0f1b2d" stroke="#38bdf8" stroke-opacity="0.6"/>
+      <text x="14" y="98" class="h3">16-Shard Thread-Safe LRU BlockCache</text>
+      <text x="14" y="116" class="body">Lock-free reader snapshots (pin()) · bounded by --cache-mb</text>
+      <text x="14" y="132" class="monoC">Live stats via /debug/storage &amp; zevm_lsm_block_cache_*</text>
+    </g>
+  </g>
+</svg>

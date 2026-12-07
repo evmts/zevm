@@ -7,8 +7,17 @@
 const database = @import("../database/root.zig");
 const evm_backend = @import("../evm_backend.zig");
 const telemetry = @import("../telemetry.zig");
+const zevm_build_options = @import("zevm_build_options");
+const chains = if (zevm_build_options.light_only_wasm) struct {
+    pub const ChainId = enum { ethereum };
+} else @import("../chains.zig");
 
 pub const NodeBuildConfig = struct {
+    /// Target EVM chain compiled into this node at comptime. Defaults to `.ethereum`;
+    /// selecting any other chain (e.g. `.base`, `.op_mainnet`, `.arbitrum_one`,
+    /// `.polygon`, `.monad`, `.bsc`, `.hyperevm`, `.tempo`, ...) specializes the
+    /// Guillotine EVM at comptime with zero runtime chain checks.
+    chain: chains.ChainId = .ethereum,
     /// Include trusted writable local dev-node mode.
     enable_trusted: bool = true,
     /// Include proof-backed consensus light-client mode.
@@ -23,13 +32,20 @@ pub const NodeBuildConfig = struct {
     enable_telemetry: bool = true,
     /// Include Hardhat `console.log` capture.
     enable_console_log: bool = true,
-    /// Pluggable EVM type (defaults to stock `guillotine-mini`).
+    /// Pluggable lightweight/WASM EVM type (`guillotine-mini`); native 64-bit
+    /// full nodes default at runtime to `evmts/guillotine` via `evm_backend.default_backend`.
     EvmType: type = evm_backend.GuillotineMiniEvm,
     /// Pluggable world-state store verified at comptime via `database.checkStateStore`.
     StateStoreType: type = database.VoltaireStateStore,
 
     /// Full native node profile (all modes and capabilities enabled).
     pub const full: NodeBuildConfig = .{};
+
+    /// Zero-cost comptime-specialized full-node profile for any of Guillotine's
+    /// 20 chains / 35 networks.
+    pub fn forChain(comptime target_chain: chains.ChainId) NodeBuildConfig {
+        return .{ .chain = target_chain };
+    }
 
     /// Trusted local-chain profile for browser and Cloudflare Worker hosts.
     pub const browser: NodeBuildConfig = .{

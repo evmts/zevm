@@ -14,6 +14,7 @@ const flat_codec = @import("../flat/codec.zig");
 const snapsync = @import("../snapsync/root.zig");
 const block_builder = @import("../block_builder.zig");
 const chain_import = @import("../chain_import.zig");
+const hardfork_schedule = @import("../hardfork_schedule.zig");
 const host_adapter = @import("../host_adapter.zig");
 const guillotine_mini = @import("guillotine_mini");
 
@@ -502,10 +503,224 @@ test "NodeRuntime flat_lsm engine_newPayloadV3 succeeds after cold reopen withou
         defer rt.deinit();
 
         try std.testing.expectEqual(@as(u64, 3), rt.head_block_number);
+        try std.testing.expectEqual(block4.header.gas_limit, rt.dev_runtime.config.block_gas_limit);
         const res = try rt.importEnginePayloadBlock(block4, null);
         try std.testing.expectEqual(runtime_mod.EnginePayloadImportStatus.valid, res.status);
+        // Re-sending the same staged payload before FCU must be idempotent (no DuplicateLayer).
+        const res_dup = try rt.importEnginePayloadBlock(block4, null);
+        try std.testing.expectEqual(runtime_mod.EnginePayloadImportStatus.valid, res_dup.status);
         const fcu = try rt.setEngineCanonicalHead(block4.hash);
         try std.testing.expectEqual(runtime_mod.EnginePayloadImportStatus.valid, fcu.status);
         try std.testing.expectEqual(@as(u64, 4), rt.head_block_number);
+    }
+}
+
+test "NodeRuntime flat_lsm preserves Pectra/Osaka requests_hash and exact block hash across cold reopen" {
+    if (comptime !runtime_full.enabled) return;
+    const allocator = std.testing.allocator;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const datadir = try tmp.dir.realpathAlloc(allocator, ".");
+    defer allocator.free(datadir);
+
+    const empty_requests_hash = block_builder.computeRequestsHash(.{});
+    const osaka_cfg = hardfork_schedule.chainConfigForHardfork(.OSAKA);
+    var osaka_hash: [32]u8 = undefined;
+
+    {
+        var rt = try runtime_mod.NodeRuntime.init(allocator, .{
+            .datadir = datadir,
+            .storage_engine = .flat_lsm,
+            .cache_mb = 16,
+            .hardfork_config = osaka_cfg,
+        });
+        defer rt.deinit();
+
+        try rt.mineBlocks(1, 12);
+        const blk = (try rt.blockchain.getBlockByNumber(1)).?;
+        try std.testing.expect(blk.header.requests_hash != null);
+        try std.testing.expectEqualSlices(u8, &empty_requests_hash, &blk.header.requests_hash.?);
+        osaka_hash = blk.hash;
+    }
+
+    // Cold reopen: must decode all 21 header fields directly from DiskChainStore RLP
+    // and recompute the exact Osaka block hash WITHOUT any legacy override.
+    {
+        var rt = try runtime_mod.NodeRuntime.init(allocator, .{
+            .datadir = datadir,
+            .storage_engine = .flat_lsm,
+            .cache_mb = 16,
+            .hardfork_config = osaka_cfg,
+        });
+        defer rt.deinit();
+
+        try std.testing.expectEqual(@as(u64, 1), rt.head_block_number);
+        const host = rt.full.?;
+        var raw_hdr = std.ArrayList(u8){};
+        defer raw_hdr.deinit(allocator);
+        try std.testing.expect(try host.node.chain.getHeader(1, osaka_hash, &raw_hdr, allocator));
+        var raw_body = std.ArrayList(u8){};
+        defer raw_body.deinit(allocator);
+        try std.testing.expect(try host.node.chain.getBody(1, osaka_hash, &raw_body, allocator));
+        const raw_full = try runtime_full.queries.assembleFullBlockRlp(allocator, raw_hdr.items, raw_body.items);
+        defer allocator.free(raw_full);
+        var raw_decoded = try chain_import.decodeNextBlock(allocator, raw_full);
+        defer raw_decoded.deinit(allocator);
+        // Non-tautological check: recomputed keccak256(header_rlp) equals osaka_hash.
+        try std.testing.expectEqualSlices(u8, &osaka_hash, &raw_decoded.block.hash);
+        try std.testing.expect(raw_decoded.block.header.requests_hash != null);
+        try std.testing.expectEqualSlices(u8, &empty_requests_hash, &raw_decoded.block.header.requests_hash.?);
+
+        const reopened = rt.blockchain.getBlockLocal(osaka_hash) orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqualSlices(u8, &osaka_hash, &reopened.hash);
+    }
+}
+
+test "NodeRuntime flat_lsm handles live sibling reorg and returns SYNCING (never INVALID) after competing branch eviction" {
+    if (comptime !runtime_full.enabled) return;
+    const allocator = std.testing.allocator;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const datadir = try tmp.dir.realpathAlloc(allocator, ".");
+    defer allocator.free(datadir);
+
+    // Produce a canonical branch 0 -> 1 -> 2A -> 3A and a competing sibling 1 -> 2B -> 3B
+    // with distinct coinbase addresses so state roots diverge cleanly at height 2.
+    var block1: primitives.Block.Block = undefined;
+    var block1_body: chain_import.OwnedBlockBody = undefined;
+    var block1_owned = false;
+    defer if (block1_owned) block1_body.deinit(allocator);
+
+    var block2a: primitives.Block.Block = undefined;
+    var block2a_body: chain_import.OwnedBlockBody = undefined;
+    var block2a_owned = false;
+    defer if (block2a_owned) block2a_body.deinit(allocator);
+
+    var block2b: primitives.Block.Block = undefined;
+    var block2b_body: chain_import.OwnedBlockBody = undefined;
+    var block2b_owned = false;
+    defer if (block2b_owned) block2b_body.deinit(allocator);
+
+    var block3b: primitives.Block.Block = undefined;
+    var block3b_body: chain_import.OwnedBlockBody = undefined;
+    var block3b_owned = false;
+    defer if (block3b_owned) block3b_body.deinit(allocator);
+
+    const coinbase_a = primitives.Address{ .bytes = [_]u8{0x11} ** 20 };
+    const coinbase_b = primitives.Address{ .bytes = [_]u8{0x22} ** 20 };
+
+    {
+        const platform = @import("../platform/root.zig");
+        var clock = platform.ManualClock{ .unix_seconds = 1_760_000_000 };
+        var services = platform.PlatformServices.freestanding();
+        services.clock = clock.clock();
+
+        var prod_a = try runtime_mod.NodeRuntime.init(allocator, .{ .platform = services });
+        defer prod_a.deinit();
+        var prod_b = try runtime_mod.NodeRuntime.init(allocator, .{ .platform = services });
+        defer prod_b.deinit();
+
+        const p0 = (try prod_a.blockchain.getBlockByNumber(0)).?.header;
+        const bf1 = try block_builder.expectedBaseFeePerGas(&p0);
+        prod_a.base_fee = bf1;
+        prod_b.base_fee = bf1;
+        prod_a.setCoinbase(coinbase_a);
+        prod_b.setCoinbase(coinbase_a);
+        prod_a.setNextBlockTimestamp(p0.timestamp + 12);
+        prod_b.setNextBlockTimestamp(p0.timestamp + 12);
+        try prod_a.mineBlocks(1, 12);
+        try prod_b.mineBlocks(1, 12);
+        block1 = (try prod_a.blockchain.getBlockByNumber(1)).?;
+        block1_body = try chain_import.cloneBlockBody(allocator, &block1);
+        block1_owned = true;
+
+        // Branch A: height 2A with coinbase_a + timestamp +12
+        const bf2 = try block_builder.expectedBaseFeePerGas(&block1.header);
+        prod_a.base_fee = bf2;
+        prod_a.setCoinbase(coinbase_a);
+        prod_a.setNextBlockTimestamp(block1.header.timestamp + 12);
+        try prod_a.mineBlocks(1, 12);
+        block2a = (try prod_a.blockchain.getBlockByNumber(2)).?;
+        block2a_body = try chain_import.cloneBlockBody(allocator, &block2a);
+        block2a_owned = true;
+
+        // Branch B: height 2B -> 3B with coinbase_b + timestamp +13
+        prod_b.base_fee = bf2;
+        prod_b.setCoinbase(coinbase_b);
+        prod_b.setNextBlockTimestamp(block1.header.timestamp + 13);
+        try prod_b.mineBlocks(1, 12);
+        block2b = (try prod_b.blockchain.getBlockByNumber(2)).?;
+        block2b_body = try chain_import.cloneBlockBody(allocator, &block2b);
+        block2b_owned = true;
+
+        prod_b.base_fee = try block_builder.expectedBaseFeePerGas(&block2b.header);
+        prod_b.setNextBlockTimestamp(block2b.header.timestamp + 12);
+        try prod_b.mineBlocks(1, 12);
+        block3b = (try prod_b.blockchain.getBlockByNumber(3)).?;
+        block3b_body = try chain_import.cloneBlockBody(allocator, &block3b);
+        block3b_owned = true;
+    }
+
+    try std.testing.expectEqualSlices(u8, &block1.hash, &block2a.header.parent_hash);
+    try std.testing.expectEqualSlices(u8, &block1.hash, &block2b.header.parent_hash);
+    try std.testing.expect(!std.mem.eql(u8, &block2a.hash, &block2b.hash));
+
+    // Phase 1: import 1, 2A (canonical), stage competing sibling 2B, reorg FCU 2A -> 2B -> 2A,
+    // then flush 2A to disk so 2B's unfinalized FlatDb layer is evicted across restart.
+    {
+        const platform = @import("../platform/root.zig");
+        var clock = platform.ManualClock{ .unix_seconds = 1_760_000_000 };
+        var services = platform.PlatformServices.freestanding();
+        services.clock = clock.clock();
+        var rt = try runtime_mod.NodeRuntime.init(allocator, .{
+            .datadir = datadir,
+            .storage_engine = .flat_lsm,
+            .cache_mb = 16,
+            .platform = services,
+        });
+        defer rt.deinit();
+
+        try std.testing.expectEqual(runtime_mod.EnginePayloadImportStatus.valid, (try rt.importEnginePayloadBlock(block1, null)).status);
+        try std.testing.expectEqual(runtime_mod.EnginePayloadImportStatus.valid, (try rt.setEngineCanonicalHead(block1.hash)).status);
+
+        try std.testing.expectEqual(runtime_mod.EnginePayloadImportStatus.valid, (try rt.importEnginePayloadBlock(block2a, null)).status);
+        try std.testing.expectEqual(runtime_mod.EnginePayloadImportStatus.valid, (try rt.setEngineCanonicalHead(block2a.hash)).status);
+
+        // Stage competing equal-height sibling 2B (parent = block1, still in layers/persisted).
+        try std.testing.expectEqual(runtime_mod.EnginePayloadImportStatus.valid, (try rt.importEnginePayloadBlock(block2b, null)).status);
+        // Live reorg from 2A -> 2B must succeed cleanly stopping at common ancestor block1.
+        try std.testing.expectEqual(runtime_mod.EnginePayloadImportStatus.valid, (try rt.setEngineCanonicalHead(block2b.hash)).status);
+        try std.testing.expectEqualSlices(u8, &block2b.hash, &rt.full.?.node.head_hash);
+
+        // Reorg back to 2A and flush 2A as finalized so 2B's FlatDb layer is dropped while
+        // 2B's header/body remain persisted as non-canonical in DiskChainStore.
+        try std.testing.expectEqual(runtime_mod.EnginePayloadImportStatus.valid, (try rt.setEngineCanonicalHead(block2a.hash)).status);
+        runtime_full.syncFinalityHeads(&rt, block2a.hash, block2a.hash);
+    }
+
+    // Phase 2: cold reopen with persisted head = 2A. Non-canonical sibling 2B is in DiskChainStore
+    // at height 2 <= head_block_number, but has NO FlatDb state layer.
+    // Submitting child 3B (parent = 2B) MUST return SYNCING (never execute on 2A state, never INVALID!)
+    // and FCU(2B) MUST return SYNCING rather than pointing head at an unknown FlatDb tip.
+    {
+        var rt = try runtime_mod.NodeRuntime.init(allocator, .{
+            .datadir = datadir,
+            .storage_engine = .flat_lsm,
+            .cache_mb = 16,
+        });
+        defer rt.deinit();
+
+        try std.testing.expectEqual(@as(u64, 2), rt.head_block_number);
+        try std.testing.expectEqualSlices(u8, &block2a.hash, &rt.full.?.node.head_hash);
+
+        const res_3b = try rt.importEnginePayloadBlock(block3b, null);
+        try std.testing.expectEqual(runtime_mod.EnginePayloadImportStatus.syncing, res_3b.status);
+        try std.testing.expect(!rt.engine_invalid_payloads.contains(block3b.hash));
+
+        const fcu_2b = try rt.setEngineCanonicalHead(block2b.hash);
+        try std.testing.expectEqual(runtime_mod.EnginePayloadImportStatus.syncing, fcu_2b.status);
+        try std.testing.expectEqualSlices(u8, &block2a.hash, &rt.full.?.node.head_hash);
     }
 }

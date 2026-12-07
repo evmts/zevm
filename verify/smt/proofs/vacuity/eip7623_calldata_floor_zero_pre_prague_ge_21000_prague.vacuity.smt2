@@ -7,7 +7,7 @@
 ;; This file asserts ONLY the hypotheses. Expected `sat`: the hypotheses
 ;; are consistent, so the companion `unsat` proof is not vacuous.
 ;; Modeled Zig source:
-;; --- src/tx_processor.zig:232 (transactionGasFloorFromZeroBytes)
+;; --- src/tx_processor.zig:233 (transactionGasFloorFromZeroBytes)
 ;;   | pub fn transactionGasFloorFromZeroBytes(
 ;;   |     data_len: usize,
 ;;   |     zero_bytes: u64,

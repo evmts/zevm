@@ -8,7 +8,7 @@
 ;; Method  : assert hypotheses and NOT(claim). Expected `unsat`: no
 ;;           counterexample exists over the full bit-precise input space.
 ;; Modeled Zig source:
-;; --- src/tx_processor.zig:272 (effectiveGasUsed)
+;; --- src/tx_processor.zig:273 (effectiveGasUsed)
 ;;   | pub fn effectiveGasUsed(
 ;;   |     gas_used_without_floor: u64,
 ;;   |     gas_floor: u64,
@@ -22,7 +22,7 @@
 ;;   |     const refund = @min(refund_counter, max_refund);
 ;;   |     return @max(gas_used_without_floor - refund, gas_floor);
 ;;   | }
-;; --- src/tx_processor.zig:510 (processTransactionWithOptions)
+;; --- src/tx_processor.zig:511 (processTransactionWithOptions)
 ;;   | pub fn processTransactionWithOptions(
 ;;   |     allocator: std.mem.Allocator,
 ;;   |     sm: *state_manager.StateManager,
@@ -320,6 +320,7 @@
 ;;   |         }) catch |err| return switch (err) {
 ;;   |             error.OutOfMemory => TxError.OutOfMemory,
 ;;   |             error.EvmInitError => TxError.EvmInitError,
+;;   |             error.UnsupportedChainInspector => TxError.UnsupportedChainInspector,
 ;;   |         };
 ;;   |     };
 ;;   |     defer result.deinit(allocator);

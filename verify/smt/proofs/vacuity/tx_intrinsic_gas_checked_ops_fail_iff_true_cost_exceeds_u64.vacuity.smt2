@@ -9,7 +9,7 @@
 ;; This file asserts ONLY the hypotheses. Expected `sat`: the hypotheses
 ;; are consistent, so the companion `unsat` proof is not vacuous.
 ;; Modeled Zig source:
-;; --- src/tx_processor.zig:204 (intrinsicGasFromZeroBytes)
+;; --- src/tx_processor.zig:205 (intrinsicGasFromZeroBytes)
 ;;   | pub fn intrinsicGasFromZeroBytes(
 ;;   |     data_len: usize,
 ;;   |     zero_bytes: u64,

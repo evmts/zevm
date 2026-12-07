@@ -13,8 +13,10 @@ const Options = struct {
     native_deps_path: []const u8 = "native-dependencies.json",
     voltaire_path: []const u8 = ".deps/voltaire",
     guillotine_mini_path: []const u8 = ".deps/guillotine-mini",
+    guillotine_path: []const u8 = ".deps/guillotine",
     voltaire_revision: ?[]const u8 = null,
     guillotine_mini_revision: ?[]const u8 = null,
+    guillotine_revision: ?[]const u8 = null,
     zig_version: ?[]const u8 = null,
     allow_dirty: bool = false,
 };
@@ -34,10 +36,12 @@ pub fn main() !void {
 const NativeDepsDefaults = struct {
     voltaire_revision: ?[]u8 = null,
     guillotine_mini_revision: ?[]u8 = null,
+    guillotine_revision: ?[]u8 = null,
 
     fn deinit(self: NativeDepsDefaults, allocator: std.mem.Allocator) void {
         if (self.voltaire_revision) |rev| allocator.free(rev);
         if (self.guillotine_mini_revision) |rev| allocator.free(rev);
+        if (self.guillotine_revision) |rev| allocator.free(rev);
     }
 };
 
@@ -69,6 +73,13 @@ fn loadNativeDepsDefaults(allocator: std.mem.Allocator, path: []const u8) !Nativ
             out.guillotine_mini_revision = try allocator.dupe(u8, rev.string);
         }
     }
+    if (parsed.value.object.get("guillotine")) |entry| {
+        if (entry != .object) return error.MalformedNativeDependencies;
+        if (entry.object.get("revision")) |rev| {
+            if (rev != .string or !isGitRevision(rev.string)) return error.MalformedGitRevision;
+            out.guillotine_revision = try allocator.dupe(u8, rev.string);
+        }
+    }
     return out;
 }
 
@@ -83,7 +94,9 @@ fn run(allocator: std.mem.Allocator, options: Options) !void {
         }
     }
 
-    const defaults = if (options.voltaire_revision == null or options.guillotine_mini_revision == null)
+    const defaults = if (options.voltaire_revision == null or
+        options.guillotine_mini_revision == null or
+        options.guillotine_revision == null)
         try loadNativeDepsDefaults(allocator, options.native_deps_path)
     else
         NativeDepsDefaults{};
@@ -109,6 +122,30 @@ fn run(allocator: std.mem.Allocator, options: Options) !void {
 
     for (dependencies) |dependency| {
         try checkDependency(allocator, manifest, dependency);
+    }
+
+    // Guillotine is wired via `.deps/guillotine` in `build.zig` rather than `build.zig.zon`;
+    // validate its local checkout revision whenever pinned in `native-dependencies.json` or present.
+    const guillotine_expected = options.guillotine_revision orelse defaults.guillotine_revision;
+    if (guillotine_expected) |expected| {
+        const build_path = try std.fs.path.join(allocator, &.{ options.guillotine_path, "build.zig" });
+        defer allocator.free(build_path);
+        const present = blk: {
+            std.fs.cwd().access(build_path, .{}) catch break :blk false;
+            break :blk true;
+        };
+        if (present) {
+            const actual = try readLocalRevision(allocator, options.guillotine_path);
+            defer allocator.free(actual);
+            if (!std.mem.eql(u8, actual, expected)) {
+                std.debug.print(
+                    "dependency-preflight: guillotine revision mismatch expected={s} actual={s} path={s}\n",
+                    .{ expected, actual, options.guillotine_path },
+                );
+                return error.DependencyRevisionMismatch;
+            }
+            std.debug.print("dependency-preflight: guillotine local={s}\n", .{options.guillotine_path});
+        }
     }
 
     std.debug.print("dependency-preflight: ok zig={s} manifest={s}\n", .{
@@ -138,6 +175,10 @@ fn parseArgs(args: []const []const u8) !Options {
             index += 1;
             if (index >= args.len) return error.MissingArgumentValue;
             options.guillotine_mini_revision = args[index];
+        } else if (std.mem.eql(u8, arg, "--guillotine-revision")) {
+            index += 1;
+            if (index >= args.len) return error.MissingArgumentValue;
+            options.guillotine_revision = args[index];
         } else if (std.mem.eql(u8, arg, "--zig-version")) {
             index += 1;
             if (index >= args.len) return error.MissingArgumentValue;
@@ -150,6 +191,10 @@ fn parseArgs(args: []const []const u8) !Options {
             index += 1;
             if (index >= args.len) return error.MissingArgumentValue;
             options.guillotine_mini_path = args[index];
+        } else if (std.mem.eql(u8, arg, "--guillotine-path")) {
+            index += 1;
+            if (index >= args.len) return error.MissingArgumentValue;
+            options.guillotine_path = args[index];
         } else if (std.mem.eql(u8, arg, "--allow-dirty")) {
             options.allow_dirty = true;
         } else {

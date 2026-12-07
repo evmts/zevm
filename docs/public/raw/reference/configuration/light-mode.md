@@ -160,7 +160,7 @@ Checkpoint age policy for the selected startup checkpoint:
 - only `age > maxCheckpointAgeSeconds` is stale
 - stale + `strictCheckpointAge = false`: emit one startup/operator warning and continue startup (listener still opens)
 - non-strict stale warning channel is operator startup logging surfaces (captured process `stderr` via shell redirection or service manager); it is not a JSON-RPC response
-- phase 1 provides no dedicated ZEVM startup log-level or log-path knobs in CLI/config
+- log verbosity is controlled via `ZEVM_LOG_LEVEL=err|warn|info|debug` (no CLI log-path flag; capture `stderr`)
 - non-strict stale warning payload must include: selected checkpoint hash, `checkpointSource`, `checkpointTimeSeconds`, `startupTimeSeconds`, computed `age`, `maxCheckpointAgeSeconds`, and `strictCheckpointAge = false`
 - stale + `strictCheckpointAge = true`: startup failure before opening the HTTP listener
 - stale + `strictCheckpointAge = true` maps to startup-reserved code `-32012` (startup/pre-listener surface, not a runtime method error)

@@ -203,13 +203,22 @@ const WorkerConfig = struct {
     shared: *SharedState,
 };
 
+fn writeStderr(comptime fmt: []const u8, args: anytype) void {
+    var buf: [1024]u8 = undefined;
+    var stderr = std.fs.File.stderr().writer(&buf);
+    stderr.interface.print(fmt, args) catch return;
+    stderr.interface.flush() catch return;
+}
+
 fn saveCrash(name: []const u8, seed: u64, data: []const u8) void {
     std.fs.cwd().makePath(".fuzz-crashes") catch return;
     var path_buf: [256]u8 = undefined;
     const path = std.fmt.bufPrint(&path_buf, ".fuzz-crashes/{s}_seed{d}.bin", .{ name, seed }) catch return;
     const file = std.fs.cwd().createFile(path, .{}) catch return;
     defer file.close();
-    file.writeAll(data) catch {};
+    file.writeAll(data) catch |err| {
+        writeStderr("WARN failed to write crash artifact {s}: {s}\n", .{ path, @errorName(err) });
+    };
 }
 
 fn pickTarget(rng: std.Random, only: ?usize, total_weight: u32) usize {
@@ -267,7 +276,7 @@ fn workerMain(cfg: WorkerConfig) void {
                 _ = cfg.shared.leaks.fetchAdd(1, .monotonic);
                 cfg.shared.crash_mutex.lock();
                 saveCrash(target.name, iter_seed, input);
-                std.debug.print("LEAK in target={s} seed={d} len={d}\n", .{ target.name, iter_seed, input.len });
+                writeStderr("LEAK in target={s} seed={d} len={d}\n", .{ target.name, iter_seed, input.len });
                 cfg.shared.crash_mutex.unlock();
                 cfg.shared.stop_flag.store(true, .release);
                 break;
@@ -276,7 +285,7 @@ fn workerMain(cfg: WorkerConfig) void {
             _ = cfg.shared.crashes.fetchAdd(1, .monotonic);
             cfg.shared.crash_mutex.lock();
             saveCrash(target.name, iter_seed, input);
-            std.debug.print("FAIL in target={s} err={s} seed={d} len={d}\n", .{
+            writeStderr("FAIL in target={s} err={s} seed={d} len={d}\n", .{
                 target.name,
                 @errorName(err),
                 iter_seed,
@@ -326,7 +335,7 @@ const ArgError = error{ UnknownArgument, MissingValue, InvalidValue };
 
 fn parseNumber(comptime T: type, flag: []const u8, text: []const u8) ArgError!T {
     return std.fmt.parseInt(T, text, 0) catch {
-        std.debug.print("invalid value for {s}: '{s}'\n", .{ flag, text });
+        writeStderr("invalid value for {s}: '{s}'\n", .{ flag, text });
         return error.InvalidValue;
     };
 }
@@ -351,19 +360,19 @@ fn parseArgs(args: []const []const u8) ArgError!Options {
         for (known) |name| {
             if (std.mem.eql(u8, flag, name)) break;
         } else {
-            std.debug.print("unknown argument: '{s}'\n", .{arg});
+            writeStderr("unknown argument: '{s}'\n", .{arg});
             return error.UnknownArgument;
         }
         const value = if (eq) |at| arg[at + 1 ..] else blk: {
             i += 1;
             if (i >= args.len) {
-                std.debug.print("missing value for {s}\n", .{flag});
+                writeStderr("missing value for {s}\n", .{flag});
                 return error.MissingValue;
             }
             break :blk args[i];
         };
         if (value.len == 0) {
-            std.debug.print("empty value for {s}\n", .{flag});
+            writeStderr("empty value for {s}\n", .{flag});
             return error.InvalidValue;
         }
         if (std.mem.eql(u8, flag, "--seconds")) {
@@ -392,11 +401,11 @@ fn findTarget(name: []const u8) ?usize {
 
 fn printSummary(shared: *const SharedState, opts: Options, secs: f64) void {
     const total = shared.total_iters.load(.acquire);
-    std.debug.print(
+    writeStderr(
         "zevm fuzz-campaign complete: targets={d} threads={d} iters={d} ({d:.1} exec/s) elapsed={d:.2}s crashes={d} leaks={d}\n",
         .{ TARGETS.len, opts.threads, total, @as(f64, @floatFromInt(total)) / secs, secs, shared.crashes.load(.acquire), shared.leaks.load(.acquire) },
     );
-    std.debug.print("zevm-fuzz-campaign-summary iters={d} failures={d} threads={d} seed={d} elapsed_s={d:.2} per_target=", .{
+    writeStderr("zevm-fuzz-campaign-summary iters={d} failures={d} threads={d} seed={d} elapsed_s={d:.2} per_target=", .{
         total,
         shared.crashes.load(.acquire) + shared.leaks.load(.acquire),
         opts.threads,
@@ -404,9 +413,9 @@ fn printSummary(shared: *const SharedState, opts: Options, secs: f64) void {
         secs,
     });
     for (TARGETS, 0..) |t, i| {
-        std.debug.print("{s}{s}:{d}", .{ if (i == 0) "" else ",", t.name, shared.target_iters[i].load(.acquire) });
+        writeStderr("{s}{s}:{d}", .{ if (i == 0) "" else ",", t.name, shared.target_iters[i].load(.acquire) });
     }
-    std.debug.print("\n", .{});
+    writeStderr("\n", .{});
 }
 
 pub fn main() !void {
@@ -418,19 +427,19 @@ pub fn main() !void {
     defer std.process.argsFree(allocator, args);
 
     const opts = parseArgs(args[1..]) catch {
-        std.debug.print("{s}", .{usage});
+        writeStderr("{s}", .{usage});
         std.process.exit(2);
     };
     if (opts.help) {
-        std.debug.print("{s}", .{usage});
+        writeStderr("{s}", .{usage});
         return;
     }
     if (opts.list) {
-        for (TARGETS) |t| std.debug.print("{s} (weight={d})\n", .{ t.name, t.weight });
+        for (TARGETS) |t| writeStderr("{s} (weight={d})\n", .{ t.name, t.weight });
         return;
     }
     const only_target: ?usize = if (opts.target) |name| findTarget(name) orelse {
-        std.debug.print("Unknown target: {s} (see --list)\n", .{name});
+        writeStderr("Unknown target: {s} (see --list)\n", .{name});
         std.process.exit(2);
     } else null;
 

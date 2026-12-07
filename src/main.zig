@@ -79,6 +79,24 @@ pub fn main() !void {
             defer if (preset_genesis_path) |path| allocator.free(path);
             if (preset_genesis_path) |path| node_config.genesis_alloc_path = path;
 
+            var chain_evm: ?zevm.chains.MultiChainReusableEvm = null;
+            defer if (chain_evm) |*ce| ce.deinit();
+            if (trusted_config.chain) |cid| {
+                const meta = zevm.chains.metadata(cid);
+                zevm.log.info(.startup, "chain preset chain={s} chain_id={} symbol={s} max_code={} block_gas_limit={} precompile_overrides={}", .{
+                    meta.name,
+                    meta.chain_id,
+                    meta.native_symbol,
+                    meta.max_bytecode_size,
+                    meta.block_gas_limit,
+                    meta.precompile_override_count,
+                });
+                if (cid != .ethereum) {
+                    chain_evm = zevm.chains.MultiChainReusableEvm.init(allocator, cid);
+                    node_config.evm_backend = chain_evm.?.backend();
+                }
+            }
+
             // Runtime initialization validates startup config before the listener opens.
             var node: zevm.exex.NodeWith(zevm.node_runtime.NodeRuntime, .{}) = undefined;
             node.init(
@@ -469,6 +487,23 @@ fn printEarlyAction(action: zevm.cli.EarlyAction) !void {
     switch (action) {
         .help => try stdout.interface.writeAll(zevm.cli.usage),
         .version => try stdout.interface.print("zevm {s}\n", .{zevm.cli.VERSION}),
+        .list_chains => {
+            try stdout.interface.writeAll("NAME                 CHAIN_ID    SYMBOL  HARDFORK  MAX_CODE   GAS_LIMIT        COLD_ACC/SLOAD  PRECOMPILES\n");
+            for (zevm.chains.ALL) |cid| {
+                const m = zevm.chains.metadata(cid);
+                try stdout.interface.print("{s: <20} {d: <11} {s: <7} {s: <9} {d: <10} {d: <16} {d}/{d:<10} {d}\n", .{
+                    m.name,
+                    m.chain_id,
+                    m.native_symbol,
+                    @tagName(m.hardfork),
+                    m.max_bytecode_size,
+                    m.block_gas_limit,
+                    m.cold_account_access_cost,
+                    m.cold_sload_cost,
+                    m.precompile_override_count,
+                });
+            }
+        },
     }
     try stdout.interface.flush();
 }

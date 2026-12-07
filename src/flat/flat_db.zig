@@ -73,8 +73,14 @@ pub const FlatDb = struct {
         if (try self.kv.get(.meta, keys.meta_persisted, &self.scratch, self.allocator)) {
             persisted = try codec.decodePersistedMarker(self.scratch.items);
         }
+        var floor: u64 = self.history_floor;
+        if (try self.kv.get(.meta, keys.meta_history_floor, &self.scratch, self.allocator)) {
+            if (self.scratch.items.len != 8) return error.Corrupt;
+            floor = std.mem.readInt(u64, self.scratch.items[0..8], .big);
+        }
         self.layers.deinit();
         self.layers = layer_tree.LayerTree.init(self.allocator, persisted);
+        self.history_floor = floor;
         self.cache.clear();
     }
 
@@ -82,7 +88,15 @@ pub const FlatDb = struct {
         try self.layers.push(layer);
     }
 
+    /// Verifies `tip_hash` is either the persisted base state or an active
+    /// `BlockLayer` above it so reads can never silently fall through to an
+    /// unrelated persisted head after a flush or restart.
+    pub fn ensureKnownTip(self: *const FlatDb, tip_hash: [32]u8) error{UnknownParentLayer}!void {
+        if (!self.layers.contains(tip_hash)) return error.UnknownParentLayer;
+    }
+
     pub fn getAccountByHash(self: *FlatDb, tip_hash: [32]u8, account_hash: [32]u8) !?codec.AccountRecord {
+        try self.ensureKnownTip(tip_hash);
         switch (self.layers.getAccount(tip_hash, account_hash)) {
             .present => |rec| return rec,
             .miss => {},
@@ -99,6 +113,7 @@ pub const FlatDb = struct {
     }
 
     pub fn getStorageByHash(self: *FlatDb, tip_hash: [32]u8, account_hash: [32]u8, slot_hash: [32]u8) !u256 {
+        try self.ensureKnownTip(tip_hash);
         const sk = keys.storageKey(account_hash, slot_hash);
         switch (self.layers.getStorage(tip_hash, account_hash, sk)) {
             .present => |val| return val,
@@ -132,6 +147,7 @@ pub const FlatDb = struct {
         out: *std.ArrayList(u8),
         allocator: std.mem.Allocator,
     ) !bool {
+        try self.ensureKnownTip(tip_hash);
         if (std.mem.eql(u8, &code_hash, &codec.empty_code_hash)) {
             out.clearRetainingCapacity();
             return true;
@@ -158,6 +174,7 @@ pub const FlatDb = struct {
         out: *std.ArrayList(u8),
         allocator: std.mem.Allocator,
     ) !bool {
+        try self.ensureKnownTip(tip_hash);
         switch (self.layers.getTrieAccount(tip_hash, path_key)) {
             .present => |maybe| {
                 out.clearRetainingCapacity();
@@ -179,6 +196,7 @@ pub const FlatDb = struct {
         out: *std.ArrayList(u8),
         allocator: std.mem.Allocator,
     ) !bool {
+        try self.ensureKnownTip(tip_hash);
         switch (self.layers.getTrieStorage(tip_hash, account_hash, full_key)) {
             .present => |maybe| {
                 out.clearRetainingCapacity();
@@ -295,4 +313,12 @@ test "FlatDb cascades layers, flushes atomically, reopens in O(1), and bounds ca
     defer code_buf.deinit(allocator);
     try std.testing.expect(try reopened.getCode(h1, [_]u8{0xcc} ** 32, &code_buf, allocator));
     try std.testing.expectEqualStrings("\x60\x2a", code_buf.items);
+
+    // An unknown or evicted sibling tip MUST fail with UnknownParentLayer
+    // rather than silently falling through to persisted head state.
+    const unknown_tip = [_]u8{0xde} ** 32;
+    try std.testing.expectError(error.UnknownParentLayer, reopened.getAccount(unknown_tip, alice));
+    try std.testing.expectError(error.UnknownParentLayer, reopened.getStorage(unknown_tip, alice, 7));
+    try std.testing.expectError(error.UnknownParentLayer, reopened.getCode(unknown_tip, [_]u8{0xcc} ** 32, &code_buf, allocator));
+    try std.testing.expectError(error.UnknownParentLayer, reopened.getTrieAccount(unknown_tip, &.{}, &code_buf, allocator));
 }

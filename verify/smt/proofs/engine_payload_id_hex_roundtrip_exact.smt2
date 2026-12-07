@@ -15,7 +15,7 @@
 ;;   |     std.mem.writeInt(u64, &bytes, id, .big);
 ;;   |     return hexBytes(allocator, &bytes);
 ;;   | }
-;; --- src/rpc/dispatch_wiring.zig:4797 (hexBytes)
+;; --- src/rpc/dispatch_wiring.zig:4799 (hexBytes)
 ;;   | fn hexBytes(allocator: std.mem.Allocator, bytes: []const u8) !std.json.Value {
 ;;   |     if (bytes.len == 0) {
 ;;   |         return .{ .string = try allocator.dupe(u8, "0x") };
@@ -26,7 +26,7 @@
 ;;   |     writeHexLower(buf[2..], bytes);
 ;;   |     return .{ .string = buf };
 ;;   | }
-;; --- src/rpc/dispatch_wiring.zig:4824 (writeHexLower)
+;; --- src/rpc/dispatch_wiring.zig:4826 (writeHexLower)
 ;;   | fn writeHexLower(out: []u8, src: []const u8) void {
 ;;   |     const charset = "0123456789abcdef";
 ;;   |     for (src, 0..) |b, i| {

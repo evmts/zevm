@@ -194,7 +194,7 @@ test "ReusableEvm clears Guillotine's state-dump trackers after each transaction
     const evm = try osakaInstance(&reusable);
     try std.testing.expectEqual(@as(u32, 0), evm.touched_addresses.count());
     var slots_it = evm.touched_storage.valueIterator();
-    while (slots_it.next()) |slots| try std.testing.expectEqual(@as(usize, 0), slots.items.len);
+    while (slots_it.next()) |slots| try std.testing.expectEqual(@as(usize, 0), slots.count());
 }
 
 test "ReusableEvm routes pre-London Istanbul/Berlin to guillotine-mini and London+ to guillotine" {
@@ -305,4 +305,79 @@ test "ReusableEvm executes bytecode over precompile override (eth_simulateV1 mov
     var req = testRequest(&adapter, .CANCUN, ecrecover_addr, &code);
     req.precompile_overrides = &disabled;
     try std.testing.expectEqual(@as(u256, 0x77), try outputWord(&reusable, req));
+}
+
+test "ReusableEvm reads cold account BALANCE from host without prior overlay load" {
+    const allocator = std.testing.allocator;
+    var sm = try state_manager.StateManager.init(allocator, null);
+    defer sm.deinit();
+    var adapter = host_adapter.HostAdapter{ .state = &sm };
+
+    const target = primitives.Address.fromU256(target_seed);
+    const coinbase = primitives.Address.fromU256(0x300);
+    const expected_balance: u256 = 7_121_583_499_829_165_123;
+    try sm.setBalance(coinbase, expected_balance);
+
+    // COINBASE, BALANCE, PUSH0, MSTORE, PUSH1 32, PUSH0, RETURN
+    const code = [_]u8{ 0x41, 0x31, 0x5f, 0x52, 0x60, 0x20, 0x5f, 0xf3 };
+    try sm.setCode(target, &code);
+
+    var reusable = guillotine_backend.ReusableEvm.init(allocator);
+    defer reusable.deinit();
+    const req = testRequest(&adapter, .OSAKA, target, &code);
+    try std.testing.expectEqual(expected_balance, try outputWord(&reusable, req));
+}
+
+test "ReusableEvm matches guillotine-mini on EIP-7702 nested CALL gas and EXTCODESIZE" {
+    const allocator = std.testing.allocator;
+
+    const impl = primitives.Address.fromU256(0x7702a);
+    const delegated = primitives.Address.fromU256(0x7702b);
+    const entry = primitives.Address.fromU256(0x7702c);
+
+    // Delegate implementation returns 0x42.
+    const impl_code = [_]u8{ 0x60, 0x42, 0x5f, 0x52, 0x60, 0x20, 0x5f, 0xf3 };
+    // EIP-7702 delegation designator: 0xef0100 || impl(20)
+    var designator: [23]u8 = undefined;
+    designator[0] = 0xef;
+    designator[1] = 0x01;
+    designator[2] = 0x00;
+    @memcpy(designator[3..23], &impl.bytes);
+
+    // Entry calls `delegated` (cold delegated + cold impl), checks EXTCODESIZE(delegated) == 23,
+    // returns (returndata_word << 8) | extcodesize.
+    const entry_code = [_]u8{
+        // CALL(gas=50000, to=0x7702b, value=0, in=0, inLen=0, out=0, outLen=32)
+        0x60, 0x20, 0x5f, 0x5f, 0x5f, 0x5f, 0x62, 0x07, 0x70, 0x2b, 0x61, 0xc3, 0x50, 0xf1, 0x50,
+        // MLOAD(0) << 8 | EXTCODESIZE(0x7702b)
+        0x62, 0x07, 0x70, 0x2b, 0x3b, 0x5f, 0x51, 0x60, 0x08, 0x1b, 0x17, 0x5f, 0x52, 0x60, 0x20,
+        0x5f, 0xf3,
+    };
+
+    var sm_guil = try state_manager.StateManager.init(allocator, null);
+    defer sm_guil.deinit();
+    try sm_guil.setCode(impl, &impl_code);
+    try sm_guil.setCode(delegated, &designator);
+    try sm_guil.setCode(entry, &entry_code);
+    var adapter_guil = host_adapter.HostAdapter{ .state = &sm_guil };
+
+    var sm_mini = try state_manager.StateManager.init(allocator, null);
+    defer sm_mini.deinit();
+    try sm_mini.setCode(impl, &impl_code);
+    try sm_mini.setCode(delegated, &designator);
+    try sm_mini.setCode(entry, &entry_code);
+    var adapter_mini = host_adapter.HostAdapter{ .state = &sm_mini };
+
+    var reusable = guillotine_backend.ReusableEvm.init(allocator);
+    defer reusable.deinit();
+    const res_guil = try reusable.execute(allocator, testRequest(&adapter_guil, .OSAKA, entry, &entry_code));
+    defer allocator.free(res_guil.output);
+
+    const res_mini = try evm_backend.Backend.execute(.guillotine_mini, allocator, testRequest(&adapter_mini, .OSAKA, entry, &entry_code));
+    defer allocator.free(res_mini.output);
+
+    try std.testing.expectEqual(res_mini.success, res_guil.success);
+    try std.testing.expectEqual(res_mini.gas_left, res_guil.gas_left);
+    try std.testing.expectEqualSlices(u8, res_mini.output, res_guil.output);
+    try std.testing.expectEqual(@as(u256, (0x42 << 8) | 23), std.mem.readInt(u256, res_guil.output[0..32], .big));
 }

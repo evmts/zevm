@@ -4,6 +4,7 @@
 
 const std = @import("std");
 const primitives = @import("primitives");
+const crypto = @import("crypto");
 const real_precompiles = @import("precompiles");
 const guillotine_mini = @import("guillotine_mini");
 
@@ -11,15 +12,142 @@ pub const common = real_precompiles.common;
 pub const PrecompileResult = real_precompiles.PrecompileResult;
 pub const PrecompileError = real_precompiles.PrecompileError;
 
-pub const ecrecover = real_precompiles.ecrecover;
-pub const sha256 = real_precompiles.sha256;
+pub const ecrecover = struct {
+    pub const GAS = real_precompiles.ecrecover.GAS;
+    pub const execute = real_precompiles.executeEcrecover;
+
+    /// Zero-allocation ECRECOVER writing a 32-byte left-padded address into `out`,
+    /// returning `out[0..32]` on recovery or `&.{}` on invalid signature.
+    pub fn executeInto(input: []const u8, out: *[32]u8) []const u8 {
+        var input_buf = [_]u8{0} ** 128;
+        const copy_len = @min(input.len, input_buf.len);
+        @memcpy(input_buf[0..copy_len], input[0..copy_len]);
+
+        const v_word = std.mem.readInt(u256, input_buf[32..64], .big);
+        if (v_word != 27 and v_word != 28) return &.{};
+        const recovery_id: u8 = @intCast(v_word - 27);
+
+        const pubkey = real_precompiles.secp256k1_c.recoverPubkey64(
+            input_buf[0..32],
+            input_buf[64..96],
+            input_buf[96..128],
+            recovery_id,
+            true,
+        ) catch return &.{};
+
+        var digest: [32]u8 = undefined;
+        crypto.keccak_asm.keccak256(&pubkey, &digest) catch {
+            std.crypto.hash.sha3.Keccak256.hash(&pubkey, &digest, .{});
+        };
+        @memset(out[0..12], 0);
+        @memcpy(out[12..32], digest[12..32]);
+        return out[0..32];
+    }
+};
+
+pub const sha256 = struct {
+    pub const BASE_GAS = real_precompiles.sha256.BASE_GAS;
+    pub const PER_WORD_GAS = real_precompiles.sha256.PER_WORD_GAS;
+    pub const execute = real_precompiles.sha256.execute;
+
+    pub fn hash(input: []const u8, out: *[32]u8) void {
+        std.crypto.hash.sha2.Sha256.hash(input, out, .{});
+    }
+};
 pub const ripemd160 = real_precompiles.ripemd160;
 pub const identity = real_precompiles.identity;
-pub const modexp = real_precompiles.modexp;
-pub const p256verify = real_precompiles.p256verify;
-pub const bn254_add = real_precompiles.bn254_add;
-pub const bn254_mul = real_precompiles.bn254_mul;
-pub const bn254_pairing = real_precompiles.bn254_pairing;
+pub const modexp = struct {
+    pub const execute = real_precompiles.executeModexp;
+    pub const calculateGas = real_precompiles.modexp.calculateGas;
+};
+pub const p256verify = struct {
+    pub const GAS = real_precompiles.p256verify.GAS;
+    pub const GAS_COST_EIP7951 = real_precompiles.p256verify.GAS;
+    pub const GAS_COST_RIP7212: u64 = 3450;
+    pub const P256VERIFY_GAS = real_precompiles.p256verify.P256VERIFY_GAS;
+    pub const P256VERIFY_ADDRESS = real_precompiles.P256VERIFY_ADDRESS;
+    pub const INPUT_LENGTH = real_precompiles.p256verify.INPUT_LENGTH;
+    pub const OUTPUT_LENGTH = real_precompiles.p256verify.OUTPUT_LENGTH;
+
+    pub fn execute(
+        allocator: std.mem.Allocator,
+        input: []const u8,
+        gas_limit: u64,
+        gas_cost: u64,
+    ) PrecompileError!PrecompileResult {
+        if (gas_limit < gas_cost) return error.OutOfGas;
+        if (!real_precompiles.p256verify.verify(input)) {
+            return .{ .output = try allocator.alloc(u8, 0), .gas_used = gas_cost };
+        }
+        const out = try allocator.alloc(u8, OUTPUT_LENGTH);
+        @memset(out[0 .. OUTPUT_LENGTH - 1], 0);
+        out[OUTPUT_LENGTH - 1] = 1;
+        return .{ .output = out, .gas_used = gas_cost };
+    }
+
+    pub fn verify(
+        h: *const [32]u8,
+        r: *const [32]u8,
+        s: *const [32]u8,
+        qx: *const [32]u8,
+        qy: *const [32]u8,
+    ) bool {
+        var buf: [160]u8 = undefined;
+        @memcpy(buf[0..32], h);
+        @memcpy(buf[32..64], r);
+        @memcpy(buf[64..96], s);
+        @memcpy(buf[96..128], qx);
+        @memcpy(buf[128..160], qy);
+        return real_precompiles.p256verify.verify(&buf);
+    }
+};
+pub const bn254_add = struct {
+    pub const GAS = real_precompiles.bn254_add.GAS;
+    pub const BYZANTIUM_GAS = real_precompiles.bn254_add.BYZANTIUM_GAS;
+    pub const execute = real_precompiles.bn254_add.execute;
+    pub fn executeAtFork(
+        allocator: std.mem.Allocator,
+        input: []const u8,
+        gas_limit: u64,
+        hardfork: primitives.Hardfork,
+    ) PrecompileError!PrecompileResult {
+        return real_precompiles.execute(allocator, real_precompiles.ECADD_ADDRESS, input, gas_limit, hardfork);
+    }
+};
+pub const bn254_mul = struct {
+    pub const GAS = real_precompiles.bn254_mul.GAS;
+    pub const BYZANTIUM_GAS = real_precompiles.bn254_mul.BYZANTIUM_GAS;
+    pub const execute = real_precompiles.bn254_mul.execute;
+    pub fn executeAtFork(
+        allocator: std.mem.Allocator,
+        input: []const u8,
+        gas_limit: u64,
+        hardfork: primitives.Hardfork,
+    ) PrecompileError!PrecompileResult {
+        return real_precompiles.execute(allocator, real_precompiles.ECMUL_ADDRESS, input, gas_limit, hardfork);
+    }
+};
+pub const bn254_pairing = struct {
+    pub const BASE_GAS = real_precompiles.bn254_pairing.BASE_GAS;
+    pub const PER_POINT_GAS = real_precompiles.bn254_pairing.PER_POINT_GAS;
+    pub const BYZANTIUM_BASE_GAS = real_precompiles.bn254_pairing.BYZANTIUM_BASE_GAS;
+    pub const BYZANTIUM_PER_POINT_GAS = real_precompiles.bn254_pairing.BYZANTIUM_PER_POINT_GAS;
+    pub fn execute(
+        allocator: std.mem.Allocator,
+        input: []const u8,
+        gas_limit: u64,
+    ) PrecompileError!PrecompileResult {
+        return real_precompiles.executeBn254Pairing(allocator, input, gas_limit, .OSAKA);
+    }
+    pub fn executeAtFork(
+        allocator: std.mem.Allocator,
+        input: []const u8,
+        gas_limit: u64,
+        hardfork: primitives.Hardfork,
+    ) PrecompileError!PrecompileResult {
+        return real_precompiles.execute(allocator, real_precompiles.ECPAIRING_ADDRESS, input, gas_limit, hardfork);
+    }
+};
 pub const blake2f = real_precompiles.blake2f;
 pub const point_evaluation = real_precompiles.point_evaluation;
 pub const bls12_g1_add = real_precompiles.bls12_g1_add;

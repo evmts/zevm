@@ -360,12 +360,89 @@ pub fn promoteEngineHead(
     rt.state.resetOverlay();
     host.node.attachStateManager(&rt.state, head_hash);
     if (host.node.flat.layers.count() >= host.node.options.max_unpersisted_layers) {
-        try host.node.flushHead(false);
+        try host.node.flushRetainingWindow(false);
     }
 }
 
+/// Rewinds `FullNode`'s persisted state (and canonical chain pointers) back to
+/// an existing canonical ancestor `target_number`/`target_hash` using `FlatDb`'s
+/// reverse pre-image history. Every unwound block's `PathTrie` root is verified
+/// against the stored canonical header `state_root` before writing to disk.
+pub fn rewindPersistedTo(
+    rt: *runtime_mod.NodeRuntime,
+    target_number: u64,
+    target_hash: [32]u8,
+) !void {
+    if (comptime !enabled) return error.DataDirUnsupportedMode;
+    const host = rt.full orelse return error.DataDirUnsupportedMode;
+    const old_persisted = host.node.flat.persistedMarker();
+    if (target_number >= old_persisted.number) return error.BlockOutOfRange;
+    if (!host.node.flat.historyCovers(target_number)) return error.HistoryPruned;
+    const expected_canon = (try host.node.chain.getCanonicalHash(target_number)) orelse return error.MissingBlock;
+    if (!std.mem.eql(u8, &expected_canon, &target_hash)) return error.UnknownLayerTarget;
+
+    var arena_state = std.heap.ArenaAllocator.init(rt.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const old_head_number = @max(host.node.head_number, old_persisted.number);
+    var disconnected = std.ArrayListUnmanaged([32]u8).empty;
+    var n: u64 = target_number + 1;
+    while (n <= old_head_number) : (n += 1) {
+        const old_hash = (try host.node.chain.getCanonicalHash(n)) orelse continue;
+        if (try loadLocalOrDiskBlock(arena, rt, host, n, old_hash)) |old_blk| {
+            const old_txs = try queries.collectTxHashes(arena, &old_blk);
+            try disconnected.appendSlice(arena, old_txs);
+        }
+    }
+
+    while (host.node.flat.persistedMarker().number > target_number) {
+        const prev_num = host.node.flat.persistedMarker().number - 1;
+        const prev_hash = (try host.node.chain.getCanonicalHash(prev_num)) orelse return error.MissingBlock;
+        const prev_blk = (try loadLocalOrDiskBlock(arena, rt, host, prev_num, prev_hash)) orelse return error.MissingBlock;
+        try host.node.rewindPersistedOne(prev_hash, prev_blk.header.state_root, true);
+    }
+    if (!std.mem.eql(u8, &host.node.flat.persistedMarker().hash, &target_hash)) {
+        return error.InvalidStateRoot;
+    }
+
+    try host.node.chain.promoteCanonicalChain(
+        &.{},
+        disconnected.items,
+        old_head_number,
+        .{ .number = target_number, .hash = target_hash },
+        if (host.node.chain.safe) |s| (if (s.number <= target_number) s else null) else null,
+        if (host.node.chain.finalized) |f| (if (f.number <= target_number) f else null) else null,
+        true,
+    );
+
+    host.node.head_hash = target_hash;
+    host.node.head_number = target_number;
+    rt.head_block_number = target_number;
+    rt.state.resetOverlay();
+    host.node.attachStateManager(&rt.state, target_hash);
+
+    _ = try ensureLocalBlock(rt, target_hash);
+    if (rt.blockchain.getBlockLocal(target_hash)) |target_blk| {
+        try rt.blockchain.block_store.canonical_chain.put(target_number, target_hash);
+        rt.blockchain.block_store.cached_head = target_number;
+        rt.blockchain.block_store.cached_head_count = rt.blockchain.block_store.canonical_chain.count();
+        rt.head_block_timestamp = target_blk.header.timestamp;
+    }
+    var prune_n: u64 = target_number + 1;
+    while (prune_n <= old_head_number) : (prune_n += 1) {
+        _ = rt.blockchain.block_store.canonical_chain.remove(prune_n);
+    }
+    log.warn(.rpc, "flatdb_persisted_rewound from={} to={} hash=0x{x}", .{
+        old_persisted.number,
+        target_number,
+        target_hash,
+    });
+}
+
 /// Persists `safe` and `finalized` forkchoice pointers in `DiskChainStore` and
-/// flushes `FlatDb` up to `finalized` (Nethermind PersistenceManager pattern).
+/// flushes `FlatDb` up to `finalized` so `LayerTree` stays shallow (O(1) reads
+/// and bounded RAM). `FullNodeHost.deinit` always runs a durable `fsync` flush.
 pub fn syncFinalityHeads(
     rt: *runtime_mod.NodeRuntime,
     safe_hash: ?[32]u8,
@@ -381,7 +458,7 @@ pub fn syncFinalityHeads(
         .{ .number = host.node.head_number, .hash = host.node.head_hash },
         safe_ptr,
         fin_ptr,
-        !will_flush,
+        false,
     ) catch |err| {
         log.warn(.startup, "fullnode_forkchoice_persist_failed error={s}", .{@errorName(err)});
     };
@@ -569,7 +646,13 @@ fn restoreHeadOnReopen(rt: *runtime_mod.NodeRuntime, host: *FullNodeHost) !void 
         host.node.head_hash,
     ) catch |err| switch (err) {
         error.OutOfMemory => return err,
-        else => null,
+        else => blk: {
+            log.warn(.startup, "fullnode_restore_head_decode_failed number={} error={s}", .{
+                host.node.head_number,
+                @errorName(err),
+            });
+            break :blk null;
+        },
     };
     if (decoded) |*d| {
         var owned_transferred = false;
@@ -577,6 +660,9 @@ fn restoreHeadOnReopen(rt: *runtime_mod.NodeRuntime, host: *FullNodeHost) !void 
 
         const hdr = d.block.header;
         rt.head_block_timestamp = hdr.timestamp;
+        if (!rt.dev_runtime.config.block_gas_limit_overridden and hdr.gas_limit > 0) {
+            rt.dev_runtime.config.block_gas_limit = hdr.gas_limit;
+        }
         if (hdr.base_fee_per_gas) |bf| {
             const child_fork = rt.hardforkAt(hdr.number + 1, hdr.timestamp + 1);
             rt.base_fee = if (child_fork.isAtLeast(.LONDON))

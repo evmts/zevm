@@ -1,14 +1,15 @@
 Before troubleshooting startup/runtime behavior, confirm [Installation](./installation) prerequisites are satisfied (Zig version, Rust/Cargo, pinned `voltaire` and `guillotine-mini` checkouts in `.deps/`, and successful source build output at `./zig-out/bin/zevm`).
 
-## Capture Startup Logs (Phase 1)
+## Capture Startup Logs
 
-Phase 1 has no dedicated ZEVM startup log-level or log-path knobs in the public CLI/config contract.
-Capture process `stderr` from your shell or service manager and inspect it for startup warnings/errors.
+Control structured stderr JSON log verbosity with `ZEVM_LOG_LEVEL=err|warn|info|debug` (default `info`). There is no CLI log-file path flag — capture process `stderr` from your shell or service manager and inspect it for startup warnings/errors.
 
 Shell redirection example:
 
 ```bash
-./zig-out/bin/zevm --mode light --network sepolia --consensus-rpc-url https://beacon.example --execution-rpc-url https://execution.example \
+ZEVM_LOG_LEVEL=info ./zig-out/bin/zevm --network mainnet --datadir /data/zevm/mainnet \
+  --storage-engine flat_lsm --engine-port 8551 --authrpc.jwtsecret /data/zevm/jwt.hex \
+  --p2p-port 30303 --max-peers 80 --snap --metrics-port 6060 \
   1>./zevm.stdout.log \
   2>./zevm.stderr.log
 ```
@@ -21,6 +22,23 @@ journalctl -u zevm.service -b --no-pager
 
 When startup fails before listener bind (or warns about non-strict stale checkpoint policy), check captured `stderr` first.
 For `--config` failures, the startup error record includes the config `path`, a `failureClass` such as `missing-file`, `malformed-json`, `schema`, or `validation`, and the underlying error name.
+
+## Full-Node Sync, Engine API, Storage & Shadow-Diff Issues
+
+Start full nodes with `--metrics-port 6060` (and optionally `ZEVM_PROFILE=1`) so `/healthz`, `/readyz`, `/debug/storage`, `/debug/telemetry`, and `/debug/shadow` give immediate root-cause visibility.
+
+| Symptom | Likely cause | Fix |
+| --- | --- | --- |
+| `GET /readyz` returns HTTP `503` | Node is syncing (`notReadyReason`: `waiting_peers`, `accounts`, `storage_and_code`, `trie_build`, `healing`, `adopting`, `node_syncing`, or `cl_sync_pending`) | Inspect `curl -s http://127.0.0.1:6060/healthz \| jq .` to track `snapPhase`, `snapPivotBlock`, `snapAccountsSynced`, `snapStorageSlotsSynced`, `snapHealNodes`, and `peers` |
+| Stuck in `waiting_peers` or low `snapPeers` | Port `30303` TCP/UDP blocked by firewall/NAT, or `--max-peers` too low | Open both TCP and UDP on `--p2p-port` (default `30303`), pass `--max-peers 80 --snap`, and verify bootnodes aren't overridden to unreachable peers |
+| Consensus client (Lighthouse / Prysm / Lodestar) gets HTTP `401` on `:8551` | Mismatched `jwt.hex` or host clock skew `> 60 s` | Verify identical 64-hex-char secret on both CL and ZEVM (`--authrpc.jwtsecret`), mode `0600`, and sync host NTP clock (`timedatectl` / `chronyc`) |
+| `EMFILE` / too many open files during Mainnet sync | OS hard `NOFILE` limit (`ulimit -Hn`) is below Mainnet SSTable + peer headroom | ZEVM automatically raises its soft `RLIMIT_NOFILE` up to `262,144` within the hard limit. Raise the OS hard limit (`LimitNOFILE=262144` in systemd or `/etc/security/limits.conf`) |
+| High RSS or slow cold reads on `flat_lsm` | `--cache-mb` oversized for host RAM, or too small for hot working set | Inspect `curl -s http://127.0.0.1:6060/debug/storage \| jq .` (`lsmBlockCache.usedBytes / budgetBytes`, `accountCache` / `storageCache` hit ratios, `residentMemoryBytes`); tune `--cache-mb` (e.g. `4096`–`8192` on 16–32 GiB hosts) and `--history-retention` |
+| High block execution latency | Specific pipeline bottleneck (`sig_recovery`, `evm_exec`, `storage_roots`, `state_root`, `persist`) | Launch with `ZEVM_PROFILE=1 --metrics-port 6060`, inspect `/debug/telemetry`, and open `/debug/trace` in `https://ui.perfetto.dev` |
+| Dev RPCs (`anvil_*`, `zevm_mine`, etc.) return `-32601` | Engine API (`--engine-port`) is enabled, or `--host` is non-loopback (`0.0.0.0`) | Expected production hardening: dev mutators are strictly disabled on full nodes and non-loopback listeners. Use `--metrics-port` on loopback for observability |
+| Live Geth shadow-diff exits immediately with code `134` | Semantic divergence against reference Geth (most commonly caused by passing `--execution-apis` or mismatched genesis/head) | Inspect `--debug-shadow-dump` JSON artifact (add `--debug-shadow-raw-dump` if full payloads are needed). Remove `--execution-apis`, confirm matching genesis hash (`0x0`), or pass `--debug-shadow-no-abort` to record without exiting |
+| Live Geth shadow-diff exits with code `135` | Reference Geth RPC or Engine endpoint unreachable or timed out (`15 s` idle / `30 s` total) | Verify `--debug-shadow-rpc` / `--debug-shadow-engine` URLs and matching Engine JWT secret on reference Geth |
+| `zevm mcp` returns `-32602` for `zevm_rpc` / `zevm_engine_rpc` or URL override | `--read-only` is active, or per-call `rpcUrl`/`metricsUrl` points outside operator-configured origin (or `engineUrl` override attempted) | Remove `--read-only` only when mutation is intended; `zevm_engine_rpc` never permits per-call URL overrides |
 
 ## RPC Request Logs
 
@@ -225,7 +243,11 @@ jq . /path/to/zevm.config.json
 
 ## Related Pages
 
+- [Run A Full Node](./run-full-node)
+- [Observability, Tracing & Shadow Diff](./observability-and-shadow-diff)
+- [Native MCP Server & Agent Skill](./mcp-and-agent-skill)
 - [Run Light Mode](./run-light-mode)
+- [Full-Node Configuration](../reference/configuration/full-node)
 - [Configuration Overview](../reference/configuration/overview)
 - [Trusted-Mode Configuration](../reference/configuration/trusted-mode)
 - [Light-Mode Configuration](../reference/configuration/light-mode)
