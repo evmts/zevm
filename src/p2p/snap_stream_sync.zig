@@ -449,7 +449,7 @@ const StreamSyncer = struct {
                 .progress_ctx = self,
                 .is_stale_fn = isHealPivotStale,
                 .is_stale_ctx = self,
-                .parallel_fetches = if (self.options.parallel_workers > 1) 16 else 1,
+                .parallel_fetches = if (self.options.parallel_workers > 1) 32 else 1,
             };
             defer healer.deinit();
             const outcome = try healer.run();

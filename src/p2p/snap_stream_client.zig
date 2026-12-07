@@ -252,6 +252,17 @@ pub const SnapPeerClient = struct {
         code: snap_messages.MessageCode,
         request: anytype,
     ) !?[]u8 {
+        return self.roundTripPeerTimeout(allocator, peer, code, request, self.timeout_ms);
+    }
+
+    pub fn roundTripPeerTimeout(
+        self: *SnapPeerClient,
+        allocator: std.mem.Allocator,
+        peer: u64,
+        code: snap_messages.MessageCode,
+        request: anytype,
+        timeout_ms: u64,
+    ) !?[]u8 {
         self.acquireInflight(peer);
         defer self.releaseInflight(peer);
         const req_id = try self.link.reserve(peer);
@@ -262,7 +273,7 @@ pub const SnapPeerClient = struct {
             return err;
         };
         defer allocator.free(wire);
-        return self.link.exchange(peer, req_id, .{ .snap = code }, wire, self.timeout_ms);
+        return self.link.exchange(peer, req_id, .{ .snap = code }, wire, timeout_ms);
     }
 
     pub fn accountRangeBounded(
@@ -467,10 +478,14 @@ pub const SnapPeerClient = struct {
             .response_bytes = response_bytes,
         };
         var saw_empty = false;
+        const trie_timeout = @min(self.timeout_ms, 2_500);
+        var tried: usize = 0;
         for (peers) |peer| {
             if (self.isUnableForRoot(peer, root)) continue;
-            const wire = (try self.roundTripPeer(allocator, peer, .get_trie_nodes, req)) orelse {
+            tried += 1;
+            const wire = (try self.roundTripPeerTimeout(allocator, peer, .get_trie_nodes, req, trie_timeout)) orelse {
                 self.recordTimeout(peer, peers.len);
+                if (tried >= 3) break;
                 continue;
             };
             defer allocator.free(wire);
@@ -480,6 +495,7 @@ pub const SnapPeerClient = struct {
                 decoded.deinit(allocator);
                 self.markUnableForRoot(peer, root);
                 saw_empty = true;
+                if (tried >= 4) break;
                 continue;
             }
             return decoded;

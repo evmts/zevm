@@ -19,6 +19,7 @@ const snap_fetch = @import("snap_fetch.zig");
 const snap_account = @import("snap_account.zig");
 const snap_messages = @import("snap_messages.zig");
 const snap_tasks = @import("snap_tasks.zig");
+const log = @import("../log.zig");
 
 pub const Outcome = enum { healed, stale };
 
@@ -45,7 +46,7 @@ pub const Progress = struct {
 };
 
 const max_batch: usize = 256;
-const max_parallel_fetches: usize = 16;
+const max_parallel_fetches: usize = 32;
 const response_bytes: u64 = 512 * 1024;
 const code_batch_limit: usize = 64;
 
@@ -441,15 +442,251 @@ pub const DiskHealer = struct {
         }
 
         while (true) {
-            while (self.frontier.items.len > 0) {
-                if (self.isStopped()) return error.Interrupted;
-                if (self.isPivotStale()) return .stale;
-                if (try self.round() == .stale) return .stale;
+            if (self.frontier.items.len > 0) {
+                if (self.parallel_fetches <= 1) {
+                    while (self.frontier.items.len > 0) {
+                        if (self.isStopped()) return error.Interrupted;
+                        if (self.isPivotStale()) return .stale;
+                        if (try self.round() == .stale) return .stale;
+                    }
+                } else {
+                    if (try self.runPipeline() == .stale) return .stale;
+                }
             }
             try self.flushRoundOps();
             if (try self.sweepPendingStorage() == 0) break;
         }
         return self.fetchMissingCodes();
+    }
+
+    const CompletedBatch = struct {
+        items: []Pending,
+        reply: ?snap_messages.TrieNodes,
+        requests: u64,
+        err: ?anyerror,
+
+        fn deinit(self: *CompletedBatch, allocator: std.mem.Allocator) void {
+            allocator.free(self.items);
+            if (self.reply) |*r| r.deinit(allocator);
+        }
+    };
+
+    const PipelineState = struct {
+        healer: *const DiskHealer,
+        mutex: std.Thread.Mutex = .{},
+        work_cond: std.Thread.Condition = .{},
+        done_cond: std.Thread.Condition = .{},
+        work_queue: std.ArrayListUnmanaged(Pending) = .empty,
+        completed_queue: std.ArrayListUnmanaged(CompletedBatch) = .empty,
+        in_flight: usize = 0,
+        shutdown: bool = false,
+        fatal_err: ?anyerror = null,
+
+        fn workerLoop(self: *PipelineState) void {
+            const allocator = self.healer.allocator;
+            while (true) {
+                var batch: []Pending = &.{};
+                {
+                    self.mutex.lock();
+                    defer self.mutex.unlock();
+                    while (!self.shutdown and self.work_queue.items.len == 0 and
+                        !self.healer.isStopped() and !self.healer.isPivotStale())
+                    {
+                        self.work_cond.wait(&self.mutex);
+                    }
+                    if (self.shutdown or self.healer.isStopped() or self.healer.isPivotStale()) return;
+                    const take = @min(self.work_queue.items.len, max_batch);
+                    const start = self.work_queue.items.len - take;
+                    batch = allocator.dupe(Pending, self.work_queue.items[start..]) catch |err| {
+                        self.fatal_err = err;
+                        self.done_cond.signal();
+                        return;
+                    };
+                    self.work_queue.shrinkRetainingCapacity(start);
+                    self.in_flight += 1;
+                }
+
+                std.mem.sort(Pending, batch, {}, Pending.lessThan);
+                var reply: ?snap_messages.TrieNodes = null;
+                var req_err: ?anyerror = null;
+                if (self.healer.requestNodesConst(batch)) |maybe_r| {
+                    if (maybe_r) |r| {
+                        if (r.items.len > 0) {
+                            reply = r;
+                        } else {
+                            var empty_r = r;
+                            empty_r.deinit(allocator);
+                        }
+                    }
+                } else |e| {
+                    req_err = e;
+                }
+
+                {
+                    self.mutex.lock();
+                    defer self.mutex.unlock();
+                    self.in_flight -= 1;
+                    self.completed_queue.append(allocator, .{
+                        .items = batch,
+                        .reply = reply,
+                        .requests = 1,
+                        .err = req_err,
+                    }) catch |ae| {
+                        allocator.free(batch);
+                        if (reply) |*r| r.deinit(allocator);
+                        self.fatal_err = ae;
+                    };
+                    self.done_cond.signal();
+                }
+            }
+        }
+    };
+
+    /// Barrier-free streaming multi-worker healing pipeline: persistent fetch workers
+    /// pull up to `max_batch` nodes continuously without stalling on slow stragglers,
+    /// while the calling thread applies verified replies strictly bottom-up to KV.
+    fn runPipeline(self: *DiskHealer) !Outcome {
+        const n_workers = @min(@max(self.parallel_fetches, 2), max_parallel_fetches);
+        var pipe = PipelineState{ .healer = self };
+        pipe.work_queue = self.frontier;
+        self.frontier = .empty;
+
+        var threads = [_]?std.Thread{null} ** max_parallel_fetches;
+        var spawned: usize = 0;
+        for (0..n_workers) |i| {
+            threads[i] = std.Thread.spawn(.{}, PipelineState.workerLoop, .{&pipe}) catch null;
+            if (threads[i] != null) spawned += 1;
+        }
+        defer {
+            {
+                pipe.mutex.lock();
+                pipe.shutdown = true;
+                pipe.work_cond.broadcast();
+                pipe.mutex.unlock();
+            }
+            for (threads[0..n_workers]) |mt| {
+                if (mt) |t| t.join();
+            }
+            for (pipe.completed_queue.items) |*cb| cb.deinit(self.allocator);
+            pipe.completed_queue.deinit(self.allocator);
+            pipe.work_queue.deinit(self.allocator);
+        }
+
+        if (spawned == 0) {
+            self.frontier = pipe.work_queue;
+            pipe.work_queue = .empty;
+            while (self.frontier.items.len > 0) {
+                if (self.isStopped()) return error.Interrupted;
+                if (self.isPivotStale()) return .stale;
+                if (try self.round() == .stale) return .stale;
+            }
+            return .healed;
+        }
+
+        var drained = std.ArrayListUnmanaged(CompletedBatch).empty;
+        defer drained.deinit(self.allocator);
+        var reply_map = std.AutoHashMapUnmanaged([32]u8, []const u8).empty;
+        defer reply_map.deinit(self.allocator);
+
+        var empty_streak: u32 = 0;
+        const stale_threshold: u32 = @intCast(@max(spawned * 2, 6));
+
+        while (true) {
+            {
+                pipe.mutex.lock();
+                defer pipe.mutex.unlock();
+                while (pipe.completed_queue.items.len == 0 and pipe.in_flight > 0 and
+                    pipe.fatal_err == null and !self.isStopped() and !self.isPivotStale())
+                {
+                    pipe.done_cond.timedWait(&pipe.mutex, 250 * std.time.ns_per_ms) catch |err| switch (err) {
+                        error.Timeout => {},
+                    };
+                }
+                if (pipe.fatal_err) |e| return e;
+                if (self.isStopped()) return error.Interrupted;
+                if (self.isPivotStale()) return .stale;
+                if (pipe.completed_queue.items.len == 0) {
+                    if (pipe.work_queue.items.len == 0 and pipe.in_flight == 0) return .healed;
+                    pipe.work_cond.broadcast();
+                    continue;
+                }
+                std.mem.swap(std.ArrayListUnmanaged(CompletedBatch), &drained, &pipe.completed_queue);
+            }
+
+            var consumed: usize = 0;
+            defer {
+                for (drained.items[consumed..]) |*cb| cb.deinit(self.allocator);
+                drained.clearRetainingCapacity();
+            }
+
+            var verified_in_drain: usize = 0;
+            for (drained.items) |*cb| {
+                defer {
+                    cb.deinit(self.allocator);
+                    consumed += 1;
+                }
+                self.stats.requests += cb.requests;
+                if (cb.err) |e| return e;
+
+                reply_map.clearRetainingCapacity();
+                if (cb.reply) |reply| {
+                    for (reply.items) |bytes| {
+                        if (bytes.len == 0) continue;
+                        try reply_map.put(self.allocator, snap_trie.hashOf(bytes), bytes);
+                    }
+                }
+
+                for (cb.items) |*pending| {
+                    const bytes = reply_map.get(pending.hash) orelse {
+                        try self.frontier.append(self.allocator, pending.*);
+                        continue;
+                    };
+                    var old_nibble_buf: [64]u8 = undefined;
+                    const old_node = try self.readLocalNode(pending.account, pending.nibbles(), &old_nibble_buf);
+                    self.stats.nodes_healed += 1;
+                    verified_in_drain += 1;
+                    try self.applyNode(pending.account, bytes, pending.nibbles(), old_node, pending.parent_id, false);
+                }
+                if (self.round_ops.items.len >= 4096) try self.flushRoundOps();
+            }
+            try self.flushRoundOps();
+
+            var rem_wq: usize = 0;
+            var rem_inflight: usize = 0;
+            {
+                pipe.mutex.lock();
+                defer pipe.mutex.unlock();
+                if (self.frontier.items.len > 0) {
+                    try pipe.work_queue.appendSlice(self.allocator, self.frontier.items);
+                    self.frontier.clearRetainingCapacity();
+                    pipe.work_cond.broadcast();
+                }
+                rem_wq = pipe.work_queue.items.len;
+                rem_inflight = pipe.in_flight;
+            }
+
+            if (self.on_progress) |cb| {
+                cb(self.progress_ctx.?, .{
+                    .nodes_healed = self.stats.nodes_healed,
+                    .leaves_updated = self.stats.leaves_updated,
+                    .frontier_len = rem_wq,
+                    .pending_storage = self.pending_storage.count(),
+                    .codes_fetched = self.stats.codes_fetched,
+                    .pending_codes = self.pending_codes.count(),
+                });
+            }
+
+            if (verified_in_drain > 0) {
+                empty_streak = 0;
+            } else {
+                empty_streak += 1;
+                if (self.isPivotStale()) return .stale;
+                if (empty_streak >= stale_threshold or (rem_inflight == 0 and empty_streak >= 3)) {
+                    return .stale;
+                }
+                if (rem_inflight == 0) std.Thread.sleep(150 * std.time.ns_per_ms);
+            }
+        }
     }
 
     fn sweepPendingStorage(self: *DiskHealer) !usize {
@@ -461,6 +698,7 @@ pub const DiskHealer = struct {
         while (it.next()) |k| : (idx += 1) accounts[idx] = k.*;
 
         var pushed: usize = 0;
+        var cleared: usize = 0;
         for (accounts) |ah| {
             if (self.isStopped()) return error.Interrupted;
             const live_root: [32]u8 = if (try self.kv.get(.accounts, &ah, &self.scratch, self.allocator)) blk: {
@@ -474,14 +712,17 @@ pub const DiskHealer = struct {
                     try self.deleteSubtree(ah, &.{});
                 }
                 try self.clearPendingStorageKey(ah);
+                cleared += 1;
             } else if (try self.localNodeMatches(ah, &.{}, live_root)) {
                 try self.clearPendingStorageKey(ah);
+                cleared += 1;
             } else {
                 try self.push(ah, &.{}, live_root, null);
                 pushed += 1;
             }
         }
         try self.flushRoundOps();
+        log.info(.p2p, "snap_heal_sweep checked={} cleared={} queued={}", .{ accounts.len, cleared, pushed });
         return pushed;
     }
 
