@@ -54,6 +54,9 @@ const Pending = struct {
     path: [64]u8,
     len: u8,
     hash: [32]u8,
+    /// Optional index into `DiskHealer.inflight_parents`; decremented bottom-up
+    /// only after this entire subtree commits to disk.
+    parent_id: ?u32 = null,
 
     fn nibbles(self: *const Pending) []const u8 {
         return self.path[0..self.len];
@@ -67,6 +70,23 @@ const Pending = struct {
             if (ord != .eq) return ord == .lt;
         }
         return std.mem.order(u8, a.nibbles(), b.nibbles()) == .lt;
+    }
+};
+
+/// In-memory parent trie node held back from `.trie_accounts`/`.trie_storage`
+/// until every non-matching child subtree has completely healed and committed.
+/// Guarantees that repivots or crashes can never persist a parent hash that
+/// falsely masks unhealed descendants on a subsequent healing pass.
+const InflightParent = struct {
+    account: ?[32]u8,
+    path: [64]u8,
+    len: u8,
+    rlp: ?[]u8,
+    parent_id: ?u32,
+    pending_children: u32,
+
+    fn nibbles(self: *const InflightParent) []const u8 {
+        return self.path[0..self.len];
     }
 };
 
@@ -189,17 +209,17 @@ pub fn persistTrieBuiltCheckpoint(
     if (n > 0) try kv.write(ops[0..n], false);
 
     var marker: [33]u8 = undefined;
-    marker[0] = 1;
+    marker[0] = 2; // v2: strict bottom-up parent commitment invariant
     marker[1..33].* = root;
     try kv.write(&.{.{ .column = .meta, .key = trie_built_meta_key, .value = &marker }}, true);
 }
 
-/// Reads the persisted `snap:trie_built` account root if present.
+/// Reads the persisted v2 `snap:trie_built` account root if present.
 pub fn loadTrieBuiltRoot(allocator: std.mem.Allocator, kv: kv_mod.KvBackend) !?[32]u8 {
     var scratch = std.ArrayList(u8){};
     defer scratch.deinit(allocator);
     if (!try kv.get(.meta, trie_built_meta_key, &scratch, allocator)) return null;
-    if (scratch.items.len != 33 or scratch.items[0] != 1) return null;
+    if (scratch.items.len != 33 or scratch.items[0] != 2) return null;
     return scratch.items[1..33].*;
 }
 
@@ -238,6 +258,8 @@ pub const DiskHealer = struct {
     parallel_fetches: usize = 1,
 
     frontier: std.ArrayListUnmanaged(Pending) = .empty,
+    inflight_parents: std.ArrayListUnmanaged(InflightParent) = .empty,
+    free_parent_ids: std.ArrayListUnmanaged(u32) = .empty,
     pending_storage: std.AutoHashMapUnmanaged([32]u8, void) = .empty,
     pending_codes: std.AutoHashMapUnmanaged([32]u8, void) = .empty,
     scratch: std.ArrayList(u8) = .{},
@@ -248,6 +270,9 @@ pub const DiskHealer = struct {
     persisted_loaded: bool = false,
 
     pub fn deinit(self: *DiskHealer) void {
+        self.clearInflightParents();
+        self.inflight_parents.deinit(self.allocator);
+        self.free_parent_ids.deinit(self.allocator);
         self.round_ops.deinit(self.allocator);
         if (self.round_arena) |*a| a.deinit();
         self.round_arena = null;
@@ -256,6 +281,77 @@ pub const DiskHealer = struct {
         self.pending_codes.deinit(self.allocator);
         self.scratch.deinit(self.allocator);
         self.old_node_scratch.deinit(self.allocator);
+    }
+
+    fn clearInflightParents(self: *DiskHealer) void {
+        for (self.inflight_parents.items) |*p| {
+            if (p.rlp) |buf| {
+                self.allocator.free(buf);
+                p.rlp = null;
+            }
+        }
+        self.inflight_parents.clearRetainingCapacity();
+        self.free_parent_ids.clearRetainingCapacity();
+    }
+
+    fn allocInflightParent(
+        self: *DiskHealer,
+        account: ?[32]u8,
+        path: []const u8,
+        rlp: []const u8,
+        parent_id: ?u32,
+    ) !u32 {
+        std.debug.assert(path.len <= 64);
+        const owned_rlp = try self.allocator.dupe(u8, rlp);
+        errdefer self.allocator.free(owned_rlp);
+
+        var entry = InflightParent{
+            .account = account,
+            .path = undefined,
+            .len = @intCast(path.len),
+            .rlp = owned_rlp,
+            .parent_id = parent_id,
+            .pending_children = 1, // self-guard while scanning children
+        };
+        @memcpy(entry.path[0..path.len], path);
+
+        if (self.free_parent_ids.items.len > 0) {
+            const id = self.free_parent_ids.pop().?;
+            self.inflight_parents.items[id] = entry;
+            return id;
+        }
+        const id: u32 = @intCast(self.inflight_parents.items.len);
+        try self.inflight_parents.append(self.allocator, entry);
+        return id;
+    }
+
+    fn completeChild(self: *DiskHealer, maybe_id: ?u32) !void {
+        var cur = maybe_id;
+        while (cur) |id| {
+            const slot = &self.inflight_parents.items[id];
+            std.debug.assert(slot.pending_children > 0);
+            slot.pending_children -= 1;
+            if (slot.pending_children > 0) return;
+
+            const account = slot.account;
+            const len = slot.len;
+            var pbuf: [64]u8 = undefined;
+            @memcpy(pbuf[0..len], slot.path[0..len]);
+            const next_parent = slot.parent_id;
+            const rlp = slot.rlp;
+            slot.rlp = null;
+            if (rlp) |buf| {
+                defer self.allocator.free(buf);
+                try self.putTrieNode(account, pbuf[0..len], buf);
+            }
+            // When a contract's storage root finishes bottom-up, its entire
+            // storage trie is durably committed — clear `snap:hst:` immediately.
+            if (account) |ah| {
+                if (len == 0) try self.clearPendingStorageKey(ah);
+            }
+            try self.free_parent_ids.append(self.allocator, id);
+            cur = next_parent;
+        }
     }
 
     fn flushRoundOps(self: *DiskHealer) !void {
@@ -334,13 +430,14 @@ pub const DiskHealer = struct {
     pub fn run(self: *DiskHealer) !Outcome {
         try self.flushRoundOps();
         try self.loadPersistedPending();
+        self.clearInflightParents();
         self.frontier.clearRetainingCapacity();
         self.zero_progress_rounds = 0;
 
         if (std.mem.eql(u8, &self.state_root, &snap_trie.empty_root)) {
             try self.deleteSubtree(null, &.{});
         } else if (!try self.localNodeMatches(null, &.{}, self.state_root)) {
-            try self.push(null, &.{}, self.state_root);
+            try self.push(null, &.{}, self.state_root, null);
         }
 
         while (true) {
@@ -380,7 +477,7 @@ pub const DiskHealer = struct {
             } else if (try self.localNodeMatches(ah, &.{}, live_root)) {
                 try self.clearPendingStorageKey(ah);
             } else {
-                try self.push(ah, &.{}, live_root);
+                try self.push(ah, &.{}, live_root, null);
                 pushed += 1;
             }
         }
@@ -396,9 +493,15 @@ pub const DiskHealer = struct {
         return if (self.is_stale_fn) |cb| cb(self.is_stale_ctx.?) else false;
     }
 
-    fn push(self: *DiskHealer, account: ?[32]u8, path: []const u8, hash: [32]u8) !void {
+    fn push(self: *DiskHealer, account: ?[32]u8, path: []const u8, hash: [32]u8, parent_id: ?u32) !void {
         std.debug.assert(path.len <= 64);
-        var pending = Pending{ .account = account, .path = undefined, .len = @intCast(path.len), .hash = hash };
+        var pending = Pending{
+            .account = account,
+            .path = undefined,
+            .len = @intCast(path.len),
+            .hash = hash,
+            .parent_id = parent_id,
+        };
         @memcpy(pending.path[0..path.len], path);
         try self.frontier.append(self.allocator, pending);
     }
@@ -478,10 +581,9 @@ pub const DiskHealer = struct {
             };
             var old_nibble_buf: [64]u8 = undefined;
             const old_node = try self.readLocalNode(pending.account, pending.nibbles(), &old_nibble_buf);
-            try self.putTrieNode(pending.account, pending.nibbles(), bytes);
             self.stats.nodes_healed += 1;
             verified_in_round += 1;
-            try self.applyNode(pending.account, bytes, pending.nibbles(), old_node);
+            try self.applyNode(pending.account, bytes, pending.nibbles(), old_node, pending.parent_id, false);
         }
         try self.flushRoundOps();
 
@@ -566,6 +668,8 @@ pub const DiskHealer = struct {
         bytes: []const u8,
         path: []const u8,
         old_node: ?snap_trie.Node,
+        parent_id: ?u32,
+        is_embedded: bool,
     ) anyerror!void {
         var nibble_buf: [64]u8 = undefined;
         const node = snap_trie.decodeNode(bytes, &nibble_buf) catch return error.BadTrieNode;
@@ -575,6 +679,10 @@ pub const DiskHealer = struct {
         switch (node) {
             .branch => |children| {
                 if (path.len >= 64) return error.BadTrieNode;
+                const my_id: ?u32 = if (!is_embedded)
+                    try self.allocInflightParent(account, path, bytes, parent_id)
+                else
+                    parent_id;
                 const old_branch: ?[16]snap_trie.Ref = if (old_node) |old| switch (old) {
                     .branch => |b| b,
                     else => null,
@@ -586,11 +694,16 @@ pub const DiskHealer = struct {
                             if (ob[nibble] == .empty) continue;
                         }
                     }
-                    try self.reconcile(account, child, child_path[0 .. path.len + 1]);
+                    try self.reconcile(account, child, child_path[0 .. path.len + 1], my_id);
                 }
+                if (!is_embedded) try self.completeChild(my_id);
             },
             .extension => |ext| {
                 if (path.len + ext.path.len > 64) return error.BadTrieNode;
+                const my_id: ?u32 = if (!is_embedded)
+                    try self.allocInflightParent(account, path, bytes, parent_id)
+                else
+                    parent_id;
                 @memcpy(child_path[path.len .. path.len + ext.path.len], ext.path);
                 const full = child_path[0 .. path.len + ext.path.len];
                 const same_ext = if (old_node) |old| switch (old) {
@@ -601,7 +714,8 @@ pub const DiskHealer = struct {
                     try self.clearOutsideExtension(account, path, full);
                     if (old_node != null) try self.deleteTrieDescendants(account, path, false, full);
                 }
-                try self.reconcile(account, ext.child, full);
+                try self.reconcile(account, ext.child, full, my_id);
+                if (!is_embedded) try self.completeChild(my_id);
             },
             .leaf => |leaf| {
                 if (path.len + leaf.path.len != 64) return error.BadTrieNode;
@@ -620,18 +734,34 @@ pub const DiskHealer = struct {
                 }
                 try self.writeLeaf(account, key, leaf.value);
                 self.stats.leaves_updated += 1;
+                if (!is_embedded) {
+                    try self.putTrieNode(account, path, bytes);
+                    if (account) |ah| {
+                        if (path.len == 0) try self.clearPendingStorageKey(ah);
+                    }
+                    try self.completeChild(parent_id);
+                }
             },
         }
     }
 
-    fn reconcile(self: *DiskHealer, account: ?[32]u8, ref: snap_trie.Ref, path: []const u8) anyerror!void {
+    fn reconcile(
+        self: *DiskHealer,
+        account: ?[32]u8,
+        ref: snap_trie.Ref,
+        path: []const u8,
+        parent_id: ?u32,
+    ) anyerror!void {
         switch (ref) {
             .empty => try self.deleteSubtree(account, path),
             .hash => |hash| {
                 if (try self.localNodeMatches(account, path, hash)) return;
-                try self.push(account, path, hash);
+                if (parent_id) |pid| {
+                    self.inflight_parents.items[pid].pending_children += 1;
+                }
+                try self.push(account, path, hash, parent_id);
             },
-            .embedded => |raw| try self.applyNode(account, raw, path, null),
+            .embedded => |raw| try self.applyNode(account, raw, path, null, parent_id, true),
         }
     }
 
@@ -663,7 +793,7 @@ pub const DiskHealer = struct {
         if (!std.mem.eql(u8, &acc.storage_root, &node_codec.empty_trie_root)) {
             if (!try self.localNodeMatches(key, &.{}, acc.storage_root)) {
                 try self.recordPendingStorage(key);
-                try self.push(key, &.{}, acc.storage_root);
+                try self.push(key, &.{}, acc.storage_root, null);
             } else {
                 try self.clearPendingStorageKey(key);
             }
@@ -993,6 +1123,7 @@ const TestMockServer = struct {
     calls: usize = 0,
     inject_transient_empty_on_call: usize = 0,
     inject_omit_first_on_call: usize = 0,
+    fail_after_calls: usize = 0,
     fail_storage_calls: bool = false,
     saw_multi_contract_packet: bool = false,
 
@@ -1033,6 +1164,9 @@ const TestMockServer = struct {
         self.mutex.lock();
         defer self.mutex.unlock();
         self.calls += 1;
+        if (self.fail_after_calls != 0 and self.calls > self.fail_after_calls) {
+            return .{ .request_id = 1, .items = &.{} };
+        }
         if (self.inject_transient_empty_on_call != 0 and self.calls == self.inject_transient_empty_on_call) {
             return .{ .request_id = 1, .items = &.{} };
         }
@@ -1348,4 +1482,116 @@ test "DiskHealer persists pending storage across repivot and restart so unchange
     const sk2 = flat_keys.storageKey(ah_contract, slot_k2);
     try std.testing.expect(try local_kv.backend().get(.storage, &sk2, &check, allocator));
     try std.testing.expectEqual(@as(u256, 3), try flat_codec.decodeSlotValue(check.items));
+}
+
+test "DiskHealer bottom-up commit never masks unhealed subtrees across repivot" {
+    const allocator = std.testing.allocator;
+    const flat_sink = @import("../snapsync/flat_sink.zig");
+
+    var local_kv = kv_mod.MemKv.init(allocator);
+    defer local_kv.deinit();
+    var p1_kv = kv_mod.MemKv.init(allocator);
+    defer p1_kv.deinit();
+    var p2_kv = kv_mod.MemKv.init(allocator);
+    defer p2_kv.deinit();
+
+    // Create a 3-level account trie:
+    // - Subtree `0x0`: two depth-2 branches `0x00` and `0x01` (4 accounts total under `0x0`)
+    // - Subtree `0x1`: two accounts `0x10` and `0x11`
+    var keys: [6][32]u8 = undefined;
+    keys[0] = [_]u8{0x00} ** 32;
+    keys[0][1] = 0x01;
+    keys[1] = [_]u8{0x00} ** 32;
+    keys[1][1] = 0x10;
+    keys[2] = [_]u8{0x01} ** 32;
+    keys[2][1] = 0x01;
+    keys[3] = [_]u8{0x01} ** 32;
+    keys[3][1] = 0x10;
+    keys[4] = [_]u8{0x10} ** 32;
+    keys[5] = [_]u8{0x11} ** 32;
+
+    var abuf: [flat_codec.max_account_rlp_len]u8 = undefined;
+    for (keys, 0..) |k, i| {
+        const init_rec = flat_codec.AccountRecord{
+            .nonce = 1,
+            .balance = (@as(u256, i) + 1) * 100,
+            .storage_root = node_codec.empty_trie_root,
+            .code_hash = flat_codec.empty_code_hash,
+        };
+        try local_kv.backend().write(&.{.{ .column = .accounts, .key = &k, .value = flat_codec.encodeSlimAccount(&abuf, init_rec) }}, false);
+
+        // P1 updates ALL 4 accounts under `0x0` AND leaves `0x1` unchanged.
+        const p1_rec = flat_codec.AccountRecord{
+            .nonce = if (i < 4) 2 else 1,
+            .balance = if (i < 4) (@as(u256, i) + 1) * 999 else (@as(u256, i) + 1) * 100,
+            .storage_root = node_codec.empty_trie_root,
+            .code_hash = flat_codec.empty_code_hash,
+        };
+        try p1_kv.backend().write(&.{.{ .column = .accounts, .key = &k, .value = flat_codec.encodeSlimAccount(&abuf, p1_rec) }}, false);
+
+        // P2 keeps `0x0` IDENTICAL to P1, and modifies ONLY `keys[4]` under `0x1`.
+        const p2_rec = flat_codec.AccountRecord{
+            .nonce = if (i < 4) 2 else if (i == 4) 7 else 1,
+            .balance = if (i < 4) (@as(u256, i) + 1) * 999 else if (i == 4) 777_777 else (@as(u256, i) + 1) * 100,
+            .storage_root = node_codec.empty_trie_root,
+            .code_hash = flat_codec.empty_code_hash,
+        };
+        try p2_kv.backend().write(&.{.{ .column = .accounts, .key = &k, .value = flat_codec.encodeSlimAccount(&abuf, p2_rec) }}, false);
+    }
+
+    var local_sink = flat_sink.FlatSnapSink.init(allocator, local_kv.backend());
+    _ = try local_sink.buildLocalTries();
+    var p1_sink = flat_sink.FlatSnapSink.init(allocator, p1_kv.backend());
+    const p1_root = try p1_sink.buildLocalTries();
+    var p2_sink = flat_sink.FlatSnapSink.init(allocator, p2_kv.backend());
+    const p2_root = try p2_sink.buildLocalTries();
+
+    // Pass 1: Serve ONLY the root (call 1) and depth-1 branch `0x0` (call 2), then fail -> `.stale`
+    // BEFORE depth-2 branches `0x00`/`0x01` or any leaves under `0x0` are fetched.
+    var mock1 = TestMockServer{ .kv = p1_kv.backend(), .fail_after_calls = 2 };
+    var stats = Stats{};
+    {
+        var healer1 = DiskHealer{
+            .allocator = allocator,
+            .kv = local_kv.backend(),
+            .fetcher = mock1.fetcher(),
+            .state_root = p1_root,
+            .stats = &stats,
+            .parallel_fetches = 1,
+        };
+        defer healer1.deinit();
+        try std.testing.expectEqual(Outcome.stale, try healer1.run());
+    }
+
+    // Bottom-up invariant: neither root nor branch `0x0` may have P1's hash persisted yet!
+    {
+        var p1_b0 = std.ArrayList(u8){};
+        defer p1_b0.deinit(allocator);
+        var local_b0 = std.ArrayList(u8){};
+        defer local_b0.deinit(allocator);
+        const pk0 = path_key.encodePath(&.{0x0});
+        try std.testing.expect(try p1_kv.backend().get(.trie_accounts, pk0.slice(), &p1_b0, allocator));
+        try std.testing.expect(try local_kv.backend().get(.trie_accounts, pk0.slice(), &local_b0, allocator));
+        try std.testing.expect(!std.mem.eql(u8, p1_b0.items, local_b0.items));
+    }
+
+    // Pass 2 at P2 (where `0x0` hash == P1's `0x0` hash!): MUST still descend into `0x0`
+    // and heal all 4 leaves under `0x0` as well as `keys[4]` under `0x1`.
+    var mock2 = TestMockServer{ .kv = p2_kv.backend() };
+    {
+        var healer2 = DiskHealer{
+            .allocator = allocator,
+            .kv = local_kv.backend(),
+            .fetcher = mock2.fetcher(),
+            .state_root = p2_root,
+            .stats = &stats,
+            .parallel_fetches = 2,
+        };
+        defer healer2.deinit();
+        try std.testing.expectEqual(Outcome.healed, try healer2.run());
+    }
+
+    // Rebuilding ALL local tries from flat `.accounts` MUST match P2 state_root byte-for-byte!
+    const rebuilt = try local_sink.buildLocalTries();
+    try std.testing.expectEqualSlices(u8, &p2_root, &rebuilt);
 }

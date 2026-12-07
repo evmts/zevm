@@ -391,20 +391,8 @@ const StreamSyncer = struct {
         self.setPhase(.trie_build);
         const local_root: [32]u8 = blk: {
             if (try snap_disk_heal.loadTrieBuiltRoot(self.allocator, self.host.node.kv)) |saved_root| {
-                log.info(.p2p, "snap_trie_resumed source=meta_checkpoint", .{});
+                log.info(.p2p, "snap_trie_resumed source=meta_checkpoint_v2", .{});
                 break :blk saved_root;
-            }
-            if (self.options.parallel_workers > 1) {
-                if (try snap_parallel_trie.verifyBuiltTries(self.allocator, self.host.node.kv)) |v| {
-                    var verified = v;
-                    defer verified.deinit(self.allocator);
-                    log.info(.p2p, "snap_trie_resumed source=existing_l4_tries missing_storage={} missing_codes={}", .{
-                        verified.missing_storage.len,
-                        verified.missing_codes.len,
-                    });
-                    try self.persistBuildCheckpoint(&verified);
-                    break :blk verified.root;
-                }
             }
             var build_res = if (self.options.parallel_workers > 1)
                 try snap_parallel_trie.buildParallelNative(self.allocator, self.host.node.kv, self.host.kv)
@@ -426,6 +414,16 @@ const StreamSyncer = struct {
         }
 
         self.setPhase(.healing);
+        // On Mainnet, wait briefly for at least 4 snap peers before starting parallel
+        // healing so a single slow startup peer cannot trigger repeated early repivots.
+        if (self.options.parallel_workers > 1) {
+            var wait_steps: usize = 0;
+            var peer_ids: [64]u64 = undefined;
+            while (wait_steps < 60 and !self.isStopped()) : (wait_steps += 1) {
+                if (self.client.link.peers(true, &peer_ids).len >= 4) break;
+                std.Thread.sleep(500 * std.time.ns_per_ms);
+            }
+        }
         // Immediately advance any stale pre-trie_build pivot before launching DiskHealer.
         {
             const hi: u64 = self.svc.rt.p2p_highest_block.load(.monotonic);
