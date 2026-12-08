@@ -1,0 +1,60 @@
+{
+  "zevm-jit-profile": {
+    "measuredBlocks": 112,
+    "canonical": {
+      "parent": "0xd8a3eead3e57449522dff4a2cbb4a9c3a05fff803003bdf16e9dd8e4e591c710",
+      "parentStateRoot": "0xf4f911f5b6c8c55ee1d49b81bdda3faac48c02381a779325018d9ee47e59dbe3",
+      "tip": "0xf24c5069bf6f8abf9f2004488784e001a10d397d8154d74f290325d1a5b40fd3",
+      "tipStateRoot": "0x9188df1c308641a67a9446d4180a97f87c0190426250fa50aecd8da7ef5f4389",
+      "tipReceiptsRoot": "0x6071bb59ab8c07cab98ff6dc8149ca026cb03013580e282bcebde9ec859cd96b",
+      "verifiedHeaders": 128
+    },
+    "verifiedSha256": "c03ed8f7eb315d59636606ebff8f0b7d3c6c5925753be1d685965b153484f94f",
+    "binarySha256": "c306707e93b9af6a0abb12094fc1260f8f87ce05afb72f2d8e2c2c422460dc9e",
+    "clockResidualNs": 4250,
+    "observedCompilerTids": 445,
+    "alsoSeenBeforeMeasurement": 1,
+    "unassignedEventsInWindow": 0,
+    "byNumberOfMeasuredBlocks": {
+      "1": {
+        "threads": 444,
+        "codegenCalls": 1507,
+        "codegenCpuNs": 1575316154
+      },
+      "71": {
+        "threads": 1,
+        "codegenCalls": 219,
+        "codegenCpuNs": 161578366
+      }
+    }
+  },
+  "zevm-jit-aggressive-profile": {
+    "measuredBlocks": 112,
+    "canonical": {
+      "parent": "0xd8a3eead3e57449522dff4a2cbb4a9c3a05fff803003bdf16e9dd8e4e591c710",
+      "parentStateRoot": "0xf4f911f5b6c8c55ee1d49b81bdda3faac48c02381a779325018d9ee47e59dbe3",
+      "tip": "0xf24c5069bf6f8abf9f2004488784e001a10d397d8154d74f290325d1a5b40fd3",
+      "tipStateRoot": "0x9188df1c308641a67a9446d4180a97f87c0190426250fa50aecd8da7ef5f4389",
+      "tipReceiptsRoot": "0x6071bb59ab8c07cab98ff6dc8149ca026cb03013580e282bcebde9ec859cd96b",
+      "verifiedHeaders": 128
+    },
+    "verifiedSha256": "2b2b5e9cfb67d993fa3fcc0a229651f66c26830df1390082666f16a49e582e43",
+    "binarySha256": "4855c7bc25b45e203c0e9c1a3de6141a741eebc6880a058b6c210e1f5f468d51",
+    "clockResidualNs": 11189,
+    "observedCompilerTids": 443,
+    "alsoSeenBeforeMeasurement": 1,
+    "unassignedEventsInWindow": 0,
+    "byNumberOfMeasuredBlocks": {
+      "1": {
+        "threads": 442,
+        "codegenCalls": 7041,
+        "codegenCpuNs": 5666188232
+      },
+      "110": {
+        "threads": 1,
+        "codegenCalls": 1387,
+        "codegenCpuNs": 1233250476
+      }
+    }
+  }
+}
