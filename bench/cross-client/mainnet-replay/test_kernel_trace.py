@@ -4,6 +4,7 @@ import tempfile
 import unittest
 
 import scheduler_trace
+import stage_waits
 import sync_trace
 
 
@@ -25,6 +26,30 @@ class KernelTraceTest(unittest.TestCase):
         self.assertEqual(result["unmatchedExits"], 1)
         with self.assertRaises(ValueError):
             sync_trace.reduce_events([*rows, "PERF_RECORD_LOST"])
+
+    def test_sleep_site_handles_kernel_visibility(self):
+        with tempfile.TemporaryDirectory() as directory:
+            task = Path(directory)
+            self.assertEqual(scheduler_trace.sleep_site(task), "<unavailable>")
+            for value, expected in (("0", "<unresolved>"), ("", "<unresolved>"), ("io_schedule", "io_schedule")):
+                (task / "wchan").write_text(value)
+                self.assertEqual(scheduler_trace.sleep_site(task), expected)
+
+    def test_scheduler_join_excludes_boundary_reads_and_clr_managed_thread_ids(self):
+        span = dict(method="newPayload", stage="validating", start_monotonic_ns=100, wall_ns=100)
+        threads = [dict(tid=7, state="S", wchan="futex_wait"), dict(tid=9, state="D")]
+        samples = [dict(monotonicNs=start, readDurationNs=3, threads=threads) for start in (98, 100, 196, 199, 200)]
+        block = dict(height=1, zevm={"nativeStages": [dict(span, tid=7)]},
+                     nethermind={"nativeSpans": [dict(span, start_managed_thread=7)]})
+        for client in ("zevm", "nethermind"):
+            row = stage_waits.measure([block], client, samples)["newPayload/validating"]
+            self.assertEqual(row["spanSamples"], 2)
+            self.assertEqual(row["sampledHeights"], 1)
+            self.assertEqual(row["processSleepSites"], {"S/futex_wait": 2, "D/<unrecorded>": 2})
+            if client == "zevm":
+                self.assertEqual(row["callerSleepSites"], {"S/futex_wait": 2})
+            else:
+                self.assertNotIn("callerSleepSites", row)
 
     def test_thread_id_reuse_and_disabled_runqueue_accounting(self):
         rows = [{"schedStatsEnabled": 0}]

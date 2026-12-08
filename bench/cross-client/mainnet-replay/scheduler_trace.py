@@ -10,12 +10,24 @@ import threading
 import time
 
 
+def sleep_site(task):
+    # CONFIG_KALLSYMS and ptrace permissions vary by host. Preserve the CPU
+    # sample when the optional site is hidden, or the thread just woke up.
+    try:
+        symbol = (task / "wchan").read_text().strip()
+    except PermissionError:
+        return "<denied>"
+    except FileNotFoundError:
+        return "<unavailable>"
+    return symbol if symbol and symbol != "0" else "<unresolved>"
+
+
 def task_counters(task):
     stat = (task / "stat").read_text()
     name, fields = stat.rsplit(")", 1)
     fields = fields.split()
     cpu, queue, slices = map(int, (task / "schedstat").read_text().split())
-    return {
+    row = {
         "tid": int(task.name),
         "startTicks": int(fields[19]),
         "name": name.split("(", 1)[1],
@@ -24,6 +36,9 @@ def task_counters(task):
         "runnableWaitNs": queue,
         "timeSlices": slices,
     }
+    if fields[0] in ("S", "D"):
+        row["wchan"] = sleep_site(task)
+    return row
 
 
 def sample(proc, cgroup):
@@ -74,6 +89,7 @@ def record(pid, output, interval=0.2):
         stream.write(json.dumps({
             "pid": pid,
             "intervalSeconds": interval,
+            "sleepSiteSource": "/proc/PID/task/TID/wchan for S and D observations",
             "clockTicksPerSecond": os.sysconf("SC_CLK_TCK"),
             "schedStatsEnabled": int(enabled.read_text()) if enabled.exists() else None,
             "cgroup": unified,

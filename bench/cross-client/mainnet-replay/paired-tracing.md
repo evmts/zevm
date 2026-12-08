@@ -100,3 +100,11 @@ python3 render_paired_trace.py --maintenance maintenance.json --output mixed-mai
 ```
 
 The report counts CPU samples containing the named maintenance function on the same thread as the storage interval. With the default perf clock, it also checks the number and ordering of stack clusters and bounds the admissible per-thread offset against every native event. With explicit `CLOCK_MONOTONIC` recording, that interval must contain zero. Edge samples with ambiguous membership stay out of the time-window rankings.
+
+### Sampled scheduler states inside Engine stages
+
+On Linux, a diagnostic round started with `--perf-profile` samples `/proc/PID/task/TID/stat` and `schedstat`. For a sleeping task (state `S` or `D`), the sampler also reads `wchan`, the name of its current kernel wait site when visible. A task can change state between those reads. The capture records unresolved, denied or unavailable sites explicitly. The ordinary scoring launch skips this collector.
+
+Use `python3 stage_waits.py mainnet-block-index.json rounds/zevm-trace` or `rounds/nethermind-engine-stages` to count observations fully inside a measured, hash-verified native span. A ZEVM stage names its Linux caller TID. The Nethermind patch records CLR-managed IDs, so that report contains only process-wide thread states. A runnable observation can represent a task that is executing or waiting for a core. A blocked observation alone does not identify the operation causing the delay. Counts measure snapshots, which can miss short stages or fall in multiple overlapping spans. Reports expose the number of sampled heights and observations.
+
+In the archived December trace, 76 observations fell inside ZEVM state-root stages on 69 of 112 measured heights. The caller was in uninterruptible sleep 32 times, interruptible sleep 26 times and runnable 18 times. Across 96 ordered transaction observations from 78 heights, the counts were 13, 33 and 50 respectively. These historical recordings predate the wait-site field.
