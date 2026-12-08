@@ -31,6 +31,14 @@ A preliminary three-run Nethermind reference, before ZEVM’s state sync, measur
 
 The six changes together raised throughput **49.5%**. Most of the elapsed time saved came from two places. Median payload acceptance fell from 53.53 to 40.32 seconds, and forkchoice fell from 7.71 to 0.52 seconds. The three source-matched JIT configurations were each scored in three uninstrumented runs. [Per-run scores, CPU, startup and I/O measurements](https://github.com/evmts/zevm/blob/codex/zevm-mainnet-replay-review/bench/cross-client/mainnet-replay/results/mainnet-26032571/zevm-policy-scores.json)
 
+![Throughput of four ZEVM configurations and the share of process CPU measured inside native code generation.](/docs/diagrams/replay/zevm-mainnet-jit-cpu.png)
+
+Across the 112 measured blocks, conservative admission completed **1,726 x86-64 code-generator calls** and spent **1.74 CPU-seconds** in them, **1.50–1.51%** of process CPU. Aggressive admission completed **8,428 calls** and spent **6.90 CPU-seconds**, **5.49–5.53%**. The remaining process CPU includes execution, storage, and compiler work outside that routine. The scored builds with native contract JIT enabled both took longer than the reviewed JIT-off build on this workload.
+
+![Cumulative whole-client and x86-64 code-generation CPU through the same 112 measured Ethereum mainnet blocks.](/docs/diagrams/replay/jit-progress.gif)
+
+Each checkpoint advances eight blocks. CPU is summed across threads, and each policy ran from a separate fresh clone. [Static end-of-run chart](/docs/diagrams/replay/jit-progress.png) · [Compiler calls and measurement boundaries](https://github.com/evmts/zevm/tree/codex/zevm-mainnet-replay-review/bench/cross-client/jit-study#comparing-admission-policies-in-the-full-client)
+
 ### CPU spent during the mainnet replay
 
 On ZEVM, **41.4%** of measured user-mode CPU sample periods were in LSM compaction, **36.1%** in storage reads and **8.4%** in EVM/host execution after accounting for storage and precompiles separately. Workers kept running while the Engine thread was waiting. Of 375 on-CPU samples from that thread during its three long maintenance pauses, 258 landed in CRC32C. Time asleep under storage backpressure is visible in the wall-clock trace above. [Per-block data and classifier](https://github.com/evmts/zevm/tree/codex/zevm-mainnet-replay-review/bench/cross-client/mainnet-replay/results/mainnet-26032571)

@@ -1,0 +1,355 @@
+{
+  "canonicalBlockIndexSha256": "188a470235ffe088f3976c2e58ddf492618c9fd3666f4d38cd6baf167b8317ca",
+  "policies": {
+    "conservative": {
+      "executableSha256": "c306707e93b9af6a0abb12094fc1260f8f87ce05afb72f2d8e2c2c422460dc9e",
+      "verifiedSha256": "c03ed8f7eb315d59636606ebff8f0b7d3c6c5925753be1d685965b153484f94f",
+      "schedulerSha256": "8eb6c4c03a85e8f79f5d99443351112d431e67000f020f89ff593251d013efe7",
+      "points": [
+        {
+          "blocks": 8,
+          "lastHeight": 26032594,
+          "processSeconds": {
+            "minimumSeconds": 10.65,
+            "maximumSeconds": 11.53
+          },
+          "compilerSeconds": {
+            "minimumSeconds": 0.12981184,
+            "maximumSeconds": 0.12981184
+          }
+        },
+        {
+          "blocks": 16,
+          "lastHeight": 26032602,
+          "processSeconds": {
+            "minimumSeconds": 21.69,
+            "maximumSeconds": 22.58
+          },
+          "compilerSeconds": {
+            "minimumSeconds": 0.277427909,
+            "maximumSeconds": 0.277427909
+          }
+        },
+        {
+          "blocks": 24,
+          "lastHeight": 26032610,
+          "processSeconds": {
+            "minimumSeconds": 29.34,
+            "maximumSeconds": 30.87
+          },
+          "compilerSeconds": {
+            "minimumSeconds": 0.384756846,
+            "maximumSeconds": 0.384756846
+          }
+        },
+        {
+          "blocks": 32,
+          "lastHeight": 26032618,
+          "processSeconds": {
+            "minimumSeconds": 39.76,
+            "maximumSeconds": 40.95
+          },
+          "compilerSeconds": {
+            "minimumSeconds": 0.513010428,
+            "maximumSeconds": 0.513010428
+          }
+        },
+        {
+          "blocks": 40,
+          "lastHeight": 26032626,
+          "processSeconds": {
+            "minimumSeconds": 47.99,
+            "maximumSeconds": 48.93
+          },
+          "compilerSeconds": {
+            "minimumSeconds": 0.671341853,
+            "maximumSeconds": 0.671341853
+          }
+        },
+        {
+          "blocks": 48,
+          "lastHeight": 26032634,
+          "processSeconds": {
+            "minimumSeconds": 54.78,
+            "maximumSeconds": 55.76
+          },
+          "compilerSeconds": {
+            "minimumSeconds": 0.770638393,
+            "maximumSeconds": 0.770638393
+          }
+        },
+        {
+          "blocks": 56,
+          "lastHeight": 26032642,
+          "processSeconds": {
+            "minimumSeconds": 62.95,
+            "maximumSeconds": 63.96
+          },
+          "compilerSeconds": {
+            "minimumSeconds": 0.881466326,
+            "maximumSeconds": 0.881466326
+          }
+        },
+        {
+          "blocks": 64,
+          "lastHeight": 26032650,
+          "processSeconds": {
+            "minimumSeconds": 71.27,
+            "maximumSeconds": 72.41
+          },
+          "compilerSeconds": {
+            "minimumSeconds": 0.995702694,
+            "maximumSeconds": 0.995702694
+          }
+        },
+        {
+          "blocks": 72,
+          "lastHeight": 26032658,
+          "processSeconds": {
+            "minimumSeconds": 78.74,
+            "maximumSeconds": 79.83
+          },
+          "compilerSeconds": {
+            "minimumSeconds": 1.130633336,
+            "maximumSeconds": 1.130633336
+          }
+        },
+        {
+          "blocks": 80,
+          "lastHeight": 26032666,
+          "processSeconds": {
+            "minimumSeconds": 86.33,
+            "maximumSeconds": 87.51
+          },
+          "compilerSeconds": {
+            "minimumSeconds": 1.296528327,
+            "maximumSeconds": 1.296528327
+          }
+        },
+        {
+          "blocks": 88,
+          "lastHeight": 26032674,
+          "processSeconds": {
+            "minimumSeconds": 93.79,
+            "maximumSeconds": 94.88
+          },
+          "compilerSeconds": {
+            "minimumSeconds": 1.399404673,
+            "maximumSeconds": 1.399404673
+          }
+        },
+        {
+          "blocks": 96,
+          "lastHeight": 26032682,
+          "processSeconds": {
+            "minimumSeconds": 101.19,
+            "maximumSeconds": 102.27
+          },
+          "compilerSeconds": {
+            "minimumSeconds": 1.515843103,
+            "maximumSeconds": 1.515843103
+          }
+        },
+        {
+          "blocks": 104,
+          "lastHeight": 26032690,
+          "processSeconds": {
+            "minimumSeconds": 108.3,
+            "maximumSeconds": 109.36
+          },
+          "compilerSeconds": {
+            "minimumSeconds": 1.621181899,
+            "maximumSeconds": 1.621181899
+          }
+        },
+        {
+          "blocks": 112,
+          "lastHeight": 26032698,
+          "processSeconds": {
+            "minimumSeconds": 115.07,
+            "maximumSeconds": 115.54
+          },
+          "compilerSeconds": {
+            "minimumSeconds": 1.73689452,
+            "maximumSeconds": 1.73689452
+          }
+        }
+      ]
+    },
+    "aggressive": {
+      "executableSha256": "4855c7bc25b45e203c0e9c1a3de6141a741eebc6880a058b6c210e1f5f468d51",
+      "verifiedSha256": "2b2b5e9cfb67d993fa3fcc0a229651f66c26830df1390082666f16a49e582e43",
+      "schedulerSha256": "26c3266690999c515d75eec743640e6f7adb895ebd139937773bd315594bd200",
+      "points": [
+        {
+          "blocks": 8,
+          "lastHeight": 26032594,
+          "processSeconds": {
+            "minimumSeconds": 11.36,
+            "maximumSeconds": 12.87
+          },
+          "compilerSeconds": {
+            "minimumSeconds": 0.639008032,
+            "maximumSeconds": 0.639008032
+          }
+        },
+        {
+          "blocks": 16,
+          "lastHeight": 26032602,
+          "processSeconds": {
+            "minimumSeconds": 23.37,
+            "maximumSeconds": 24.79
+          },
+          "compilerSeconds": {
+            "minimumSeconds": 1.145379548,
+            "maximumSeconds": 1.145379548
+          }
+        },
+        {
+          "blocks": 24,
+          "lastHeight": 26032610,
+          "processSeconds": {
+            "minimumSeconds": 31.95,
+            "maximumSeconds": 33.43
+          },
+          "compilerSeconds": {
+            "minimumSeconds": 1.646830107,
+            "maximumSeconds": 1.646830107
+          }
+        },
+        {
+          "blocks": 32,
+          "lastHeight": 26032618,
+          "processSeconds": {
+            "minimumSeconds": 42.95,
+            "maximumSeconds": 44.46
+          },
+          "compilerSeconds": {
+            "minimumSeconds": 2.263559977,
+            "maximumSeconds": 2.263559977
+          }
+        },
+        {
+          "blocks": 40,
+          "lastHeight": 26032626,
+          "processSeconds": {
+            "minimumSeconds": 52.19,
+            "maximumSeconds": 53.4
+          },
+          "compilerSeconds": {
+            "minimumSeconds": 2.888743164,
+            "maximumSeconds": 2.888743164
+          }
+        },
+        {
+          "blocks": 48,
+          "lastHeight": 26032634,
+          "processSeconds": {
+            "minimumSeconds": 59.87,
+            "maximumSeconds": 61.31
+          },
+          "compilerSeconds": {
+            "minimumSeconds": 3.33221601,
+            "maximumSeconds": 3.33221601
+          }
+        },
+        {
+          "blocks": 56,
+          "lastHeight": 26032642,
+          "processSeconds": {
+            "minimumSeconds": 68.65,
+            "maximumSeconds": 69.81
+          },
+          "compilerSeconds": {
+            "minimumSeconds": 3.909495919,
+            "maximumSeconds": 3.909495919
+          }
+        },
+        {
+          "blocks": 64,
+          "lastHeight": 26032650,
+          "processSeconds": {
+            "minimumSeconds": 77.86,
+            "maximumSeconds": 79.31
+          },
+          "compilerSeconds": {
+            "minimumSeconds": 4.33440342,
+            "maximumSeconds": 4.33440342
+          }
+        },
+        {
+          "blocks": 72,
+          "lastHeight": 26032658,
+          "processSeconds": {
+            "minimumSeconds": 85.71,
+            "maximumSeconds": 87.03
+          },
+          "compilerSeconds": {
+            "minimumSeconds": 4.816587558,
+            "maximumSeconds": 4.816587558
+          }
+        },
+        {
+          "blocks": 80,
+          "lastHeight": 26032666,
+          "processSeconds": {
+            "minimumSeconds": 94.19,
+            "maximumSeconds": 95.67
+          },
+          "compilerSeconds": {
+            "minimumSeconds": 5.257504161,
+            "maximumSeconds": 5.257504161
+          }
+        },
+        {
+          "blocks": 88,
+          "lastHeight": 26032674,
+          "processSeconds": {
+            "minimumSeconds": 101.91,
+            "maximumSeconds": 103.38
+          },
+          "compilerSeconds": {
+            "minimumSeconds": 5.658820081,
+            "maximumSeconds": 5.658820081
+          }
+        },
+        {
+          "blocks": 96,
+          "lastHeight": 26032682,
+          "processSeconds": {
+            "minimumSeconds": 110.39,
+            "maximumSeconds": 111.78
+          },
+          "compilerSeconds": {
+            "minimumSeconds": 6.117956908,
+            "maximumSeconds": 6.117956908
+          }
+        },
+        {
+          "blocks": 104,
+          "lastHeight": 26032690,
+          "processSeconds": {
+            "minimumSeconds": 117.74,
+            "maximumSeconds": 119.12
+          },
+          "compilerSeconds": {
+            "minimumSeconds": 6.571166598,
+            "maximumSeconds": 6.571166598
+          }
+        },
+        {
+          "blocks": 112,
+          "lastHeight": 26032698,
+          "processSeconds": {
+            "minimumSeconds": 124.75,
+            "maximumSeconds": 125.72
+          },
+          "compilerSeconds": {
+            "minimumSeconds": 6.899438708,
+            "maximumSeconds": 6.899438708
+          }
+        }
+      ]
+    }
+  }
+}

@@ -1,0 +1,130 @@
+{
+  "builder": "dub-builder",
+  "variants": {
+    "zen3": {
+      "executableSha256": "85e6e400aa6de6d8afbf9d31a0e5f35143760030485fb1237bfdce865b94e0af",
+      "predecessorExecutableSha256": "bcf11d21889fdb3d5e6c63963886d2d70584657d1ecc0426b7750ca0fde6797e",
+      "buildFiles": {
+        "build.zig": "26bc92acb9f2ee1000249505b22a36ceb7a91d6535a977e2c51cc357c709108d",
+        "build.zig.zon": "22626a967f1f7e726666bc5975bf769751a5342ba1996d7471b824e8da2fd87d",
+        "native-dependencies.json": "15b4dfdfba15d842e3526b8927f5dd87c4ca81fd3250bff75306a76237b9c3ad",
+        "revisions.json": "8e12c1a64de390711f4010aecef9e0f53208633e99faca76afc8308017c8f429"
+      },
+      "sourceFiles": 447,
+      "sameAsC6PredecessorRuntimeSourceExcept": [
+        "src/platform/native/executor.zig",
+        "src/platform/native/executor_test.zig"
+      ],
+      "workerSourceSha256": {
+        "src/platform/native/executor.zig": "3077bd62fad987a658d1364d29f0de7129790db9bb8844d6d0ebd0b211b8452f",
+        "src/platform/native/executor_test.zig": "68d446c95fd4174a4157746b2e75d33943c219ea472fbd6e45ddea890a0bc1ee"
+      },
+      "sourceIndexSha256": "208aa2ad7fecb974582cbd24d1c16d6ba81631523bc58903c10efaf11d4ce6a3",
+      "dependencyTargets": {
+        "guillotine": "/home/willcory10_gmail_com/zevm-mainnet-review/guillotine-replay-pin",
+        "guillotine-mini": "/home/willcory10_gmail_com/zevm-mainnet-review/baseline/.deps/guillotine-mini",
+        "voltaire": "/home/willcory10_gmail_com/zevm-mainnet-review/baseline/.deps/voltaire"
+      }
+    },
+    "symbols": {
+      "executableSha256": "1485450d7a9404f9bd997aad7f5e0ee916f65ed5c44ddbbca4129eed28cfa8d3",
+      "predecessorExecutableSha256": "a9ac0b469cedc8601f997037a59973da3f48c1163ee933d3715408645edc77c3",
+      "buildFiles": {
+        "build.zig": "9fe366ff0ceb37953a6985f45cbb18c1842e9e53e94665d4eb48abc735fe7ffb",
+        "build.zig.zon": "22626a967f1f7e726666bc5975bf769751a5342ba1996d7471b824e8da2fd87d",
+        "native-dependencies.json": "15b4dfdfba15d842e3526b8927f5dd87c4ca81fd3250bff75306a76237b9c3ad",
+        "revisions.json": "8e12c1a64de390711f4010aecef9e0f53208633e99faca76afc8308017c8f429"
+      },
+      "sourceFiles": 447,
+      "sameAsC6PredecessorRuntimeSourceExcept": [
+        "src/platform/native/executor.zig",
+        "src/platform/native/executor_test.zig"
+      ],
+      "workerSourceSha256": {
+        "src/platform/native/executor.zig": "3077bd62fad987a658d1364d29f0de7129790db9bb8844d6d0ebd0b211b8452f",
+        "src/platform/native/executor_test.zig": "68d446c95fd4174a4157746b2e75d33943c219ea472fbd6e45ddea890a0bc1ee"
+      },
+      "sourceIndexSha256": "eebc692fbd0e3059bda5fbd4a1e82b7c505dee605d6504c1f9bb4606bdac2f60",
+      "dependencyTargets": {
+        "guillotine": "/home/willcory10_gmail_com/zevm-mainnet-review/guillotine-replay-pin",
+        "guillotine-mini": "/home/willcory10_gmail_com/zevm-mainnet-review/baseline/.deps/guillotine-mini",
+        "voltaire": "/home/willcory10_gmail_com/zevm-mainnet-review/baseline/.deps/voltaire"
+      }
+    },
+    "jit": {
+      "executableSha256": "ba9e36527ce4f819920f963edbbf025237e6d275670ba4dac46368067389f25c",
+      "predecessorExecutableSha256": "072e6bc24c8a9706a202fdbc4dd3f2190e93f98701b742a290de348f99d3fd29",
+      "buildFiles": {
+        "build.zig": "039e2c8dfb994c0d784b86e4d54af234112fa0dbd11f6fdf6be9ec087fe96f11",
+        "build.zig.zon": "22626a967f1f7e726666bc5975bf769751a5342ba1996d7471b824e8da2fd87d",
+        "native-dependencies.json": "15b4dfdfba15d842e3526b8927f5dd87c4ca81fd3250bff75306a76237b9c3ad",
+        "revisions.json": "8e12c1a64de390711f4010aecef9e0f53208633e99faca76afc8308017c8f429"
+      },
+      "sourceFiles": 447,
+      "sameAsC6PredecessorRuntimeSourceExcept": [
+        "src/platform/native/executor.zig",
+        "src/platform/native/executor_test.zig"
+      ],
+      "workerSourceSha256": {
+        "src/platform/native/executor.zig": "3077bd62fad987a658d1364d29f0de7129790db9bb8844d6d0ebd0b211b8452f",
+        "src/platform/native/executor_test.zig": "68d446c95fd4174a4157746b2e75d33943c219ea472fbd6e45ddea890a0bc1ee"
+      },
+      "sourceIndexSha256": "90a63c7dd4748e32341913f15a89e7395dab8e74a20fa960b2b09d5a69f34a29",
+      "dependencyTargets": {
+        "guillotine": "/home/willcory10_gmail_com/zevm-mainnet-review/guillotine-replay-pin",
+        "guillotine-mini": "/home/willcory10_gmail_com/zevm-mainnet-review/baseline/.deps/guillotine-mini",
+        "voltaire": "/home/willcory10_gmail_com/zevm-mainnet-review/baseline/.deps/voltaire"
+      }
+    },
+    "aggressive": {
+      "executableSha256": "2a7fb5281c703dd3234afad400e826ef19aba89653b1db16deecef11f1e55a52",
+      "predecessorExecutableSha256": "a0aa426e3350fb35e5dd53eeb5bc61c13ea75334c79183db3283c37a05b33588",
+      "buildFiles": {
+        "build.zig": "039e2c8dfb994c0d784b86e4d54af234112fa0dbd11f6fdf6be9ec087fe96f11",
+        "build.zig.zon": "22626a967f1f7e726666bc5975bf769751a5342ba1996d7471b824e8da2fd87d",
+        "native-dependencies.json": "15b4dfdfba15d842e3526b8927f5dd87c4ca81fd3250bff75306a76237b9c3ad",
+        "revisions.json": "8e12c1a64de390711f4010aecef9e0f53208633e99faca76afc8308017c8f429"
+      },
+      "sourceFiles": 447,
+      "sameAsC6PredecessorRuntimeSourceExcept": [
+        "src/platform/native/executor.zig",
+        "src/platform/native/executor_test.zig"
+      ],
+      "workerSourceSha256": {
+        "src/platform/native/executor.zig": "3077bd62fad987a658d1364d29f0de7129790db9bb8844d6d0ebd0b211b8452f",
+        "src/platform/native/executor_test.zig": "68d446c95fd4174a4157746b2e75d33943c219ea472fbd6e45ddea890a0bc1ee"
+      },
+      "sourceIndexSha256": "97cb736a630230123fc34ca2e537eae135ec7c36a46efe22792e95faccfb7e02",
+      "dependencyTargets": {
+        "guillotine": "/home/willcory10_gmail_com/zevm-mainnet-review/guillotine-replay-pin",
+        "guillotine-mini": "/home/willcory10_gmail_com/zevm-mainnet-review/baseline/.deps/guillotine-mini",
+        "voltaire": "/home/willcory10_gmail_com/zevm-mainnet-review/baseline/.deps/voltaire"
+      }
+    },
+    "profile": {
+      "executableSha256": "c306707e93b9af6a0abb12094fc1260f8f87ce05afb72f2d8e2c2c422460dc9e",
+      "predecessorExecutableSha256": "3fa2085cb6cdb78b9466e91b19f93efc5a6fe427db80df73ba6a2bd630eaf9d6",
+      "buildFiles": {
+        "build.zig": "fcd89df503e4e4cb62e026e6a648043b76ba2faad3f90761045bd9393547daf2",
+        "build.zig.zon": "22626a967f1f7e726666bc5975bf769751a5342ba1996d7471b824e8da2fd87d",
+        "native-dependencies.json": "15b4dfdfba15d842e3526b8927f5dd87c4ca81fd3250bff75306a76237b9c3ad",
+        "revisions.json": "8e12c1a64de390711f4010aecef9e0f53208633e99faca76afc8308017c8f429"
+      },
+      "sourceFiles": 447,
+      "sameAsC6PredecessorRuntimeSourceExcept": [
+        "src/platform/native/executor.zig",
+        "src/platform/native/executor_test.zig"
+      ],
+      "workerSourceSha256": {
+        "src/platform/native/executor.zig": "3077bd62fad987a658d1364d29f0de7129790db9bb8844d6d0ebd0b211b8452f",
+        "src/platform/native/executor_test.zig": "68d446c95fd4174a4157746b2e75d33943c219ea472fbd6e45ddea890a0bc1ee"
+      },
+      "sourceIndexSha256": "784479d504289e8f47079932b55d409f640b07c162acbdfa44e9639702bd421a",
+      "dependencyTargets": {
+        "guillotine": "/home/willcory10_gmail_com/zevm-mainnet-review/guillotine-replay-pin",
+        "guillotine-mini": "/home/willcory10_gmail_com/zevm-mainnet-review/baseline/.deps/guillotine-mini",
+        "voltaire": "/home/willcory10_gmail_com/zevm-mainnet-review/baseline/.deps/voltaire"
+      }
+    }
+  }
+}

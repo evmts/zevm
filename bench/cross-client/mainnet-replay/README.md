@@ -114,6 +114,14 @@ All twelve uninstrumented ZEVM rounds used the same blocks, independently cloned
 
 The reviewed production configuration increased throughput by **49.5%** over the original. Its median payload time fell from **53.53 s to 40.32 s** and median forkchoice time from **7.71 s to 0.52 s**. With the same reviewed runtime, conservative compilation reduced measured throughput by **3.0%** and aggressive compilation by **4.6%**, relative to leaving contract compilation off. These figures apply to this range, hardware and fresh-client/warmup policy. [Twelve uninstrumented runs and executable hashes](results/mainnet-26032571/zevm-policy-scores.json)
 
+The instrumented conservative run spent 1.737 of 115.07–115.54 process CPU-seconds inside 1,726 completed x86-64 code-generation calls. The aggressive run spent 6.899 of 124.75–125.72 CPU-seconds inside 8,428 calls. Aggressive admission used **3.97×** the code-generation CPU of conservative admission. The comparison uses the 112 measured blocks. Completed calls include unsuccessful attempts and can include repeated work on the same contract. [Scope and source fingerprints](../jit-study/README.md#comparing-admission-policies-in-the-full-client)
+
+![Cumulative code-generation and total CPU for two JIT admission settings on the measured mainnet blocks](../../../docs/public/diagrams/replay/jit-progress.gif)
+
+[JIT CPU report](results/mainnet-26032571/zevm-mainnet-jit-attribution.md) · [Policy timing and CPU figure](../../../docs/public/diagrams/replay/zevm-mainnet-jit-cpu.png) · [Per-policy CPU and throughput attribution](results/mainnet-26032571/zevm-mainnet-jit-attribution.json) · [Hash-checked policy analysis](results/mainnet-26032571/zevm_jit_policies.py)
+
+To render the animation and final still, run `python3 render_jit_progress.py render results/mainnet-26032571/jit-progress.json /tmp/jit-progress` with Matplotlib and Pillow installed. To extract the table from the archived original runs, use `python3 render_jit_progress.py extract mainnet-block-index.json rounds/zevm-jit-profile rounds/zevm-jit-aggressive-profile /tmp/jit-progress.json`.
+
 ## Verified head-to-head on Ethereum mainnet
 
 The same 112 measured blocks took **41.18 seconds on ZEVM and 19.05 seconds on Nethermind** at the median of three uninstrumented runs per client. Median throughput was **85.79 and 185.44 Mgas/s**, a **2.162×** ratio. Each run used six physical cores, a 48 GiB limit, a fresh clone of the client's own verified parent database, a cleared OS page cache, and 16 preceding warmup blocks. All six runs accepted the same payloads and forkchoices and verified every canonical header, state root and receipts root after a clean restart. The upstream driver advanced finality to the parent of each block.

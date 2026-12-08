@@ -1,0 +1,26 @@
+{
+  "client": "zevm",
+  "measuredBlocks": 112,
+  "measuredWallSeconds": 44.654046706,
+  "insideSamples": 221,
+  "clockResidualNs": 11189,
+  "processCpu": {
+    "minimumSeconds": 124.75,
+    "maximumSeconds": 125.72
+  },
+  "processClockTicksPerSecond": 100,
+  "observedCompletedEvmCodegenCpu": {
+    "minimumSeconds": 6.899438708,
+    "maximumSeconds": 6.899438708
+  },
+  "source": {
+    "verifiedSha256": "2b2b5e9cfb67d993fa3fcc0a229651f66c26830df1390082666f16a49e582e43",
+    "blocksSha256": "188a470235ffe088f3976c2e58ddf492618c9fd3666f4d38cd6baf167b8317ca",
+    "rawSamplesSha256": "5bb2bd7f51ad30b6c2b92a02c9a0c98dfac83eb5e3d775f83f46a7a983394515",
+    "schedulerSha256": "26c3266690999c515d75eec743640e6f7adb895ebd139937773bd315594bd200"
+  },
+  "firstMeasured": 26032587,
+  "lastMeasured": 26032698,
+  "measuredFullyContainedEvents": 8428,
+  "measuredPossiblyOverlappingEvents": 8428
+}

@@ -1,0 +1,143 @@
+{
+  "firstMeasured": 26032587,
+  "lastMeasured": 26032698,
+  "blocks": 112,
+  "warmup": 16,
+  "cpuIds": [
+    0,
+    1,
+    2,
+    3,
+    4,
+    5
+  ],
+  "canonicalBlocksSha256": "188a470235ffe088f3976c2e58ddf492618c9fd3666f4d38cd6baf167b8317ca",
+  "attributionSha256": "7a009bb40cde52fbd439dfae2eb3ffffaf1af102c7db0b59dd1d3c2333be5445",
+  "series": {
+    "zevm": {
+      "label": "Reviewed production",
+      "medianMGasPerSecond": 85.78518596828312,
+      "executableSha256": "85e6e400aa6de6d8afbf9d31a0e5f35143760030485fb1237bfdce865b94e0af",
+      "throughputVsReviewedPct": 0.0,
+      "trials": [
+        {
+          "iterationMGasPerSecond": 85.5509617752655
+        },
+        {
+          "iterationMGasPerSecond": 86.5469810944743
+        },
+        {
+          "iterationMGasPerSecond": 85.78518596828312
+        }
+      ]
+    },
+    "zevm-jit-conservative": {
+      "label": "Reviewed conservative JIT",
+      "medianMGasPerSecond": 83.17660719365385,
+      "executableSha256": "ba9e36527ce4f819920f963edbbf025237e6d275670ba4dac46368067389f25c",
+      "throughputVsReviewedPct": -3.040826624300519,
+      "trials": [
+        {
+          "iterationMGasPerSecond": 84.56416772124159
+        },
+        {
+          "iterationMGasPerSecond": 82.30491042859552
+        },
+        {
+          "iterationMGasPerSecond": 83.17660719365385
+        }
+      ]
+    },
+    "zevm-jit-aggressive": {
+      "label": "Reviewed aggressive JIT",
+      "medianMGasPerSecond": 81.82003687441023,
+      "executableSha256": "2a7fb5281c703dd3234afad400e826ef19aba89653b1db16deecef11f1e55a52",
+      "throughputVsReviewedPct": -4.622183946000757,
+      "trials": [
+        {
+          "iterationMGasPerSecond": 79.4299052271849
+        },
+        {
+          "iterationMGasPerSecond": 81.82003687441023
+        },
+        {
+          "iterationMGasPerSecond": 82.46782182490837
+        }
+      ]
+    },
+    "zevm-baseline": {
+      "label": "Original ZEVM",
+      "medianMGasPerSecond": 57.365738460487535,
+      "executableSha256": "b992f47f66a518870f9cd322e81f9862183f1e423290bfe0b2e95d6552be07f3",
+      "trials": [
+        {
+          "iterationMGasPerSecond": 57.50914861743142
+        },
+        {
+          "iterationMGasPerSecond": 57.365738460487535
+        },
+        {
+          "iterationMGasPerSecond": 56.392163579479245
+        }
+      ]
+    }
+  },
+  "diagnostics": {
+    "zevm-trace": {
+      "processCpuSeconds": [
+        110.91,
+        111.69
+      ],
+      "measuredWallSeconds": 41.911417394,
+      "verifiedSha256": "254ccaaae1c8835d1db01f4bc6f0cecce93ace6d6adf3f236b0114d5b0340ee7"
+    },
+    "zevm-jit-profile": {
+      "processCpuSeconds": [
+        115.07,
+        115.54
+      ],
+      "measuredWallSeconds": 42.834216182,
+      "observedCodegenCpuSeconds": [
+        1.73689452,
+        1.73689452
+      ],
+      "remainingProcessCpuSeconds": [
+        113.33310547999999,
+        113.80310548
+      ],
+      "observedCodegenCpuSharePct": [
+        1.50328416132941,
+        1.5094242808725127
+      ],
+      "observedCallCounts": [
+        1726,
+        1726
+      ],
+      "verifiedSha256": "c03ed8f7eb315d59636606ebff8f0b7d3c6c5925753be1d685965b153484f94f"
+    },
+    "zevm-jit-aggressive-profile": {
+      "processCpuSeconds": [
+        124.75,
+        125.72
+      ],
+      "measuredWallSeconds": 44.654046706,
+      "observedCodegenCpuSeconds": [
+        6.899438708,
+        6.899438708
+      ],
+      "remainingProcessCpuSeconds": [
+        117.850561292,
+        118.820561292
+      ],
+      "observedCodegenCpuSharePct": [
+        5.48794042952593,
+        5.5306121907815635
+      ],
+      "observedCallCounts": [
+        8428,
+        8428
+      ],
+      "verifiedSha256": "2b2b5e9cfb67d993fa3fcc0a229651f66c26830df1390082666f16a49e582e43"
+    }
+  }
+}

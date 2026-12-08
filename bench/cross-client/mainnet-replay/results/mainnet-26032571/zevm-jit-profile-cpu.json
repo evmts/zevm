@@ -1,0 +1,16 @@
+{
+  "client": "zevm",
+  "measuredBlocks": 112,
+  "measuredWallSeconds": 42.834216182,
+  "insideSamples": 213,
+  "clockResidualNs": 4250,
+  "processCpu": {
+    "minimumSeconds": 115.07,
+    "maximumSeconds": 115.54
+  },
+  "processClockTicksPerSecond": 100,
+  "observedCompletedEvmCodegenCpu": {
+    "minimumSeconds": 1.73689452,
+    "maximumSeconds": 1.73689452
+  }
+}

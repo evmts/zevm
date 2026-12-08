@@ -1,0 +1,25 @@
+{
+  "archiveSha256": "d0adcfa10835dd62a70905dc9a9f22c7ca8a80bcad52db8bd2afbc0d2f29edbf",
+  "streams": {
+    "recovery-inputs": {
+      "first": 26032430,
+      "last": 26032570,
+      "count": 141,
+      "tip": "0xd8a3eead3e57449522dff4a2cbb4a9c3a05fff803003bdf16e9dd8e4e591c710",
+      "sha256": {
+        "payloads.jsonl": "25448d944f4c5c4bcde12cd141e08555c39d6c6356bed3217337e468b4f6d691",
+        "fcus.jsonl": "e0e4f1b6fb0cc6695f73733121eaac4f4406233b036e18e77ceea1085e4e67be"
+      }
+    },
+    "inputs": {
+      "first": 26032571,
+      "last": 26032698,
+      "count": 128,
+      "tip": "0xf24c5069bf6f8abf9f2004488784e001a10d397d8154d74f290325d1a5b40fd3",
+      "sha256": {
+        "payloads.jsonl": "bc41448334ee084e6f5b86134c2f2627dac29f28b6631253e5d3a938590cf9e8",
+        "fcus.jsonl": "7fd6dda22a8e258fc7eba399356711870fd486a35f42babf5569cc60785f208a"
+      }
+    }
+  }
+}

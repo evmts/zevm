@@ -1,0 +1,42 @@
+{
+  "stock": {
+    "launcher": "/mnt/zevm-expb/tools/start-zevm.sh",
+    "resolvedFamilyEntry": "/mnt/zevm-expb/tools/candidate-build-7/zig-out/bin/zevm",
+    "processImage": "/mnt/zevm-expb/tools/candidate-build-7/zig-out/bin/zevm",
+    "processSha256": "85e6e400aa6de6d8afbf9d31a0e5f35143760030485fb1237bfdce865b94e0af",
+    "qualifiedRound": "zevm-reviewed7",
+    "verifiedGenesisHash": "0xbd6f67808d7e3a5cd0c780c127c2f4bfcae616d1354174725ed71e21c0969cae"
+  },
+  "symbols": {
+    "launcher": "/mnt/zevm-expb/tools/zevm-trace.sh",
+    "resolvedFamilyEntry": "/mnt/zevm-expb/tools/candidate7-symbols/zig-out/bin/zevm",
+    "processImage": "/mnt/zevm-expb/tools/candidate7-symbols/zig-out/bin/zevm",
+    "processSha256": "1485450d7a9404f9bd997aad7f5e0ee916f65ed5c44ddbbca4129eed28cfa8d3",
+    "qualifiedRound": "zevm-c7-symbols",
+    "verifiedGenesisHash": "0xbd6f67808d7e3a5cd0c780c127c2f4bfcae616d1354174725ed71e21c0969cae"
+  },
+  "conservative": {
+    "launcher": "/mnt/zevm-expb/tools/zevm-jit-conservative.sh",
+    "resolvedFamilyEntry": "/mnt/zevm-expb/tools/candidate7-jit/zig-out/bin/zevm",
+    "processImage": "/mnt/zevm-expb/tools/candidate7-jit/zig-out/bin/zevm",
+    "processSha256": "ba9e36527ce4f819920f963edbbf025237e6d275670ba4dac46368067389f25c",
+    "qualifiedRound": "jit-conservative7",
+    "verifiedGenesisHash": "0xbd6f67808d7e3a5cd0c780c127c2f4bfcae616d1354174725ed71e21c0969cae"
+  },
+  "aggressive": {
+    "launcher": "/mnt/zevm-expb/tools/zevm-jit-aggressive.sh",
+    "resolvedFamilyEntry": "/mnt/zevm-expb/tools/candidate7-aggressive/zig-out/bin/zevm",
+    "processImage": "/mnt/zevm-expb/tools/candidate7-aggressive/zig-out/bin/zevm",
+    "processSha256": "2a7fb5281c703dd3234afad400e826ef19aba89653b1db16deecef11f1e55a52",
+    "qualifiedRound": "jit-aggressive7",
+    "verifiedGenesisHash": "0xbd6f67808d7e3a5cd0c780c127c2f4bfcae616d1354174725ed71e21c0969cae"
+  },
+  "profile": {
+    "launcher": "/mnt/zevm-expb/tools/zevm-jit-profile.sh",
+    "resolvedFamilyEntry": "/mnt/zevm-expb/tools/candidate7-profile/zig-out/bin/zevm",
+    "processImage": "/mnt/zevm-expb/tools/candidate7-profile/zig-out/bin/zevm",
+    "processSha256": "c306707e93b9af6a0abb12094fc1260f8f87ce05afb72f2d8e2c2c422460dc9e",
+    "qualifiedRound": "jit-profile7",
+    "verifiedGenesisHash": "0xbd6f67808d7e3a5cd0c780c127c2f4bfcae616d1354174725ed71e21c0969cae"
+  }
+}

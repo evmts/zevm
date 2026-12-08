@@ -1,0 +1,28 @@
+{
+  "sourceFiles": 2714,
+  "sourceTreeSha256": "28cc7c36e31d79833f111cc75d21e78d0a26b9d1677df3b2535de163a1a1bc5e",
+  "conservativeProfileTreeSha256": "2f6a4a3ab290faeb78c3234f2bd568563a7bc1885749f6da506e76b23beeadba",
+  "conservativeProfileRuntimeSha256": "784479d504289e8f47079932b55d409f640b07c162acbdfa44e9639702bd421a",
+  "aggressiveProfileRuntimeSha256": "97cb736a630230123fc34ca2e537eae135ec7c36a46efe22792e95faccfb7e02",
+  "changedRelativeToConservativeProfile": [
+    "src/guillotine_backend.zig"
+  ],
+  "policyIdentity": {
+    "field": "async_ski_mult_x10",
+    "conservative": 30,
+    "aggressive": 2
+  },
+  "conservativeProfileSha256": "c306707e93b9af6a0abb12094fc1260f8f87ce05afb72f2d8e2c2c422460dc9e",
+  "aggressiveStockSha256": "2a7fb5281c703dd3234afad400e826ef19aba89653b1db16deecef11f1e55a52",
+  "backendSourceSha256": "fc76795bf20d65724ccb64004897d10c8208a02a2a531e8db29db1dd03f8fd9f",
+  "comparedToAggressiveStock": "--- aggressive-stock\n+++ aggressive-profile\n@@ -1424,6 +1424,10 @@\n                 changed = true;\n             }\n         }\n+        if (std.mem.eql(u8, entry.path, \"jit/compiler.zig\")) {\n+            cur = std.mem.replaceOwned(u8, b.allocator, cur, \"fn buildX86_64(code: []const u8, an: *analysis.Analysis, cg: *x86_64_codegen.Codegen) AssembleError!?Built {\", \"fn benchmarkClockNs(comptime cpu: bool) u64 {\\n    var ts: std.os.linux.timespec = undefined;\\n    if (std.os.linux.clock_gettime(if (cpu) .THREAD_CPUTIME_ID else .MONOTONIC, &ts) != 0)\\n        @panic(\\\"benchmark clock unavailable\\\");\\n    return @as(u64, @intCast(ts.sec)) * 1_000_000_000 + @as(u64, @intCast(ts.nsec));\\n}\\n\\nfn buildX86_64(code: []const u8, an: *analysis.Analysis, cg: *x86_64_codegen.Codegen) AssembleError!?Built {\\n    const wall_start = benchmarkClockNs(false);\\n    const cpu_start = benchmarkClockNs(true);\\n    defer {\\n        const elapsed = benchmarkClockNs(true) - cpu_start;\\n        const wall_end = benchmarkClockNs(false);\\n        std.debug.print(\\\"ZEVM_BENCH_CODEGEN user_and_kernel_cpu_ns={d} code_bytes={d} tid={d} start_ns={d} end_ns={d}\\\\n\\\",\\n            .{ elapsed, code.len, std.os.linux.gettid(), wall_start, wall_end });\\n    }\\n\") catch @panic(\"OOM\");\n+            changed = true;\n+        }\n         if (std.mem.startsWith(u8, entry.path, \"jit/\")) {\n             for (jit_reps) |rep| {\n                 if (std.mem.indexOf(u8, cur, rep.old) == null) continue;\n@@ -1897,7 +1901,8 @@\n             .root_source_file = b.path(\"src/main.zig\"),\n             .target = target,\n             .optimize = optimize,\n-            .strip = if (optimize == .ReleaseFast or optimize == .ReleaseSmall) true else null,\n+            .strip = false,\n+            .omit_frame_pointer = false,\n             .imports = &.{\n                 .{ .name = \"zevm\", .module = modules.zevm_mod },\n             },\n",
+  "zigVersion": "0.15.2",
+  "build": [
+    "build",
+    "-Doptimize=ReleaseFast",
+    "-Dcpu=znver3",
+    "--summary",
+    "all"
+  ],
+  "executableSha256": "4855c7bc25b45e203c0e9c1a3de6141a741eebc6880a058b6c210e1f5f468d51"
+}
