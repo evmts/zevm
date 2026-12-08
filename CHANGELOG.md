@@ -11,6 +11,9 @@ Fixes found by the Rubric B Round 3 review of `77f3998c`. npm `0.2.0` was publis
 - Make persisted rewind failure-safe: `beginPersistedRewind` rolls back when it fails after a durable step, rollback loads parent headers from disk (multi-block rollback after a cold reopen used to fail with `MissingParentBlock`), and a failed rollback points head at the persisted marker so the node reports only state it holds and heals forward.
 - Fix a decoded-block leak and a double free on allocation failure in the rewind snapshot and ancestor walk.
 
+### P2P
+- Bound each peer's known-transaction set on every insert path (`src/p2p/known_txs.zig`). The announce path added hashes without the 10,000-entry cap the receive path enforced, and with a different allocator.
+
 ### JSON-RPC
 - `eth_sendRawTransaction` and `eth_sendTransaction` answer `-32000` with a reason (`nonce too low`, `insufficient funds for gas * price + value`, `intrinsic gas too low`, and eight more) for a transaction the sender got wrong, instead of `-32603 Internal error`. Gossiped transactions use the same path: a Mainnet node logged 4,384 error-level `NonceMismatch` lines in 65 minutes before this change.
 

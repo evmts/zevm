@@ -22,6 +22,7 @@ const eth69 = @import("eth69.zig");
 const chain = @import("chain.zig");
 const eth68_rlp = @import("eth68_rlp.zig");
 const snap_messages = @import("snap_messages.zig");
+const known_txs_mod = @import("known_txs.zig");
 const runtime_mod = @import("../node/runtime.zig");
 const log = @import("../log.zig");
 
@@ -86,7 +87,7 @@ pub const Peer = struct {
     /// Senders that hold this peer outside the service's peer lock; `destroy` waits for them.
     pins: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
     /// Hashes this peer already knows (sent by or announced to it). Guarded by `write_mutex`.
-    known_txs: std.AutoHashMapUnmanaged([32]u8, void) = .empty,
+    known_txs: known_txs_mod.KnownTxs = .{},
     /// Hash of the last head announced to this peer.
     announced_head: [32]u8 = [_]u8{0} ** 32,
     next_request_id: u64 = 1,
@@ -357,7 +358,6 @@ pub const Peer = struct {
 
     // ---- transactions ----
 
-    const max_known_txs: usize = 10_000;
     const max_pooled_hashes_per_message: usize = 4096;
     const max_get_pooled_txs: usize = 256;
 
@@ -366,10 +366,7 @@ pub const Peer = struct {
         std.crypto.hash.sha3.Keccak256.hash(raw, &hash, .{});
         self.write_mutex.lock();
         defer self.write_mutex.unlock();
-        if (self.known_txs.count() >= max_known_txs) {
-            self.known_txs.clearRetainingCapacity();
-        }
-        self.known_txs.put(self.allocator, hash, {}) catch |err| {
+        _ = self.known_txs.insertIfNew(self.allocator, hash) catch |err| {
             log.debug(.p2p, "peer_known_tx_insert_failed error={s}", .{@errorName(err)});
         };
     }

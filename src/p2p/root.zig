@@ -31,6 +31,7 @@ test {
     _ = @import("discv4.zig");
     _ = @import("chain.zig");
     _ = @import("peer.zig");
+    _ = @import("known_txs.zig");
     _ = @import("peer_eth69_test.zig");
     _ = @import("service.zig");
     _ = @import("service_test.zig");

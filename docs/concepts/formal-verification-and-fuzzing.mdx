@@ -25,7 +25,7 @@ zig build verify-formal
 ### Formal Scope Boundary
 
 - **Formally proved**: Pure mathematical, consensus-rule, fee/difficulty, RLP/E2Store framing, `FlatDb` layer/history indexing, `PathTrie` nibble/HP encoding, `NativeFlatKv` LSM block/bloom/compaction, txpool ordering, and Engine API framing kernels across the four layers above (bound by 90 SHA-256 source pins and 35 compiled LLVM 20 IR pairs).
-- **Verified by differential, live-network, and allocator-leak suites**: Stateful EVM opcode/precompile execution via upstream `evmts/guillotine` (64-bit default) and `evmts/guillotine-mini` (32-bit/WASM + tracing), live Ethereum Mainnet block execution against Lighthouse CL, Geth differential state-root/receipt-root equivalence, P2P snap-sync and devp2p networking, and full memory-leak freedom across **2,428+ `ReleaseSafe` tests** under `std.testing.allocator` plus **1,629 audited memory scopes / 43 FFI boundary symbols** in `MEMORY.md` (`0` issues).
+- **Verified by differential, live-network, and allocator-leak suites**: Stateful EVM opcode/precompile execution via upstream `evmts/guillotine` (64-bit default) and `evmts/guillotine-mini` (32-bit/WASM + tracing), live Ethereum Mainnet block execution against Lighthouse CL, Geth differential state-root/receipt-root equivalence, P2P snap-sync and devp2p networking, and full memory-leak freedom across **2,428+ `ReleaseSafe` tests** under `std.testing.allocator` plus **1,630 audited memory scopes / 43 FFI boundary symbols** in `MEMORY.md` (`0` issues).
 
 Individual layers can also be run directly:
 

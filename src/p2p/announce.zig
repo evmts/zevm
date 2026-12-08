@@ -60,8 +60,7 @@ pub const Snapshot = struct {
             peer.write_mutex.lock();
             defer peer.write_mutex.unlock();
             for (self.txs) |tx| {
-                const entry = try peer.known_txs.getOrPut(allocator, tx.hash);
-                if (entry.found_existing) continue;
+                if (!try peer.known_txs.insertIfNew(peer.allocator, tx.hash)) continue;
                 try types.append(allocator, tx.tx_type);
                 try sizes.append(allocator, tx.size);
                 try hashes.append(allocator, tx.hash);
