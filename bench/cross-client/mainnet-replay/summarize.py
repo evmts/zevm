@@ -7,14 +7,21 @@ from pathlib import Path
 from statistics import median
 
 
-def summarize(directory):
+CLIENTS = {"nethermind": "nethermind", "zevm": "zevm"}
+ZEVM_SERIES = {name: "zevm" for name in (
+    "zevm-baseline", "zevm", "zevm-jit-conservative", "zevm-jit-aggressive",
+)}
+
+
+def summarize(directory, *, zevm_policies=False):
     result = {}
     workload = limits = None
-    for client in ("nethermind", "zevm"):
+    parents = {}
+    for series, client in (ZEVM_SERIES if zevm_policies else CLIENTS).items():
         rows = []
         executable = parent = None
         for index in range(1, 4):
-            folder = directory / f"{client}-{index}"
+            folder = directory / f"{series}-{index}"
             settings = json.loads((folder / "settings.json").read_text())
             verified = (folder / "expb/verified.json").read_bytes()
             complete = json.loads((folder / "round-complete.json").read_text())
@@ -37,6 +44,11 @@ def summarize(directory):
                 raise ValueError(f"mismatched timed range at {folder}")
             if settings["client"] != client or data["client"] != client:
                 raise ValueError(f"client label mismatch at {folder}")
+            if zevm_policies:
+                if "diagnostics" not in settings or any(settings["diagnostics"].values()):
+                    raise ValueError(f"policy scoring requires a verified uninstrumented run at {folder}")
+                if parents.setdefault(client, settings["parentSubvolume"]) != settings["parentSubvolume"]:
+                    raise ValueError(f"policy series used different parent databases at {folder}")
             if workload is not None and (workload != identity or limits != config):
                 raise ValueError(f"workload or machine settings changed at {folder}")
             if executable is not None and (
@@ -62,7 +74,7 @@ def summarize(directory):
             )
             if "roundWallSeconds" in complete:
                 rows[-1]["roundWallSeconds"] = complete["roundWallSeconds"]
-        result[client] = {
+        result[series] = {
             "executableSha256": executable,
             "parentSubvolume": parent,
             "rounds": rows,
@@ -72,6 +84,8 @@ def summarize(directory):
                 if k != "round" and all(k in row for row in rows)
             },
         }
+    if zevm_policies and len({entry["executableSha256"] for entry in result.values()}) != len(result):
+        raise ValueError("policy series reused an executable from another configuration")
     return {
         "first": workload[0],
         "last": workload[1],
@@ -84,11 +98,13 @@ def summarize(directory):
         "memoryMax": limits[2],
         "resetPageCacheBeforeStart": limits[3],
         "canonical": workload[6],
-        "clients": result,
+        ("series" if zevm_policies else "clients"): result,
     }
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("rounds", type=Path)
-    print(json.dumps(summarize(parser.parse_args().rounds), indent=2))
+    parser.add_argument("--zevm-policies", action="store_true", help="compare the original ZEVM baseline, reviewed build, and both contract JIT policies")
+    args = parser.parse_args()
+    print(json.dumps(summarize(args.rounds, zevm_policies=args.zevm_policies), indent=2))
