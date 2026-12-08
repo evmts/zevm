@@ -47,6 +47,9 @@ const ZEVM_PID = args['zevm-pid'] ? Number(args['zevm-pid']) : null;
 const ZEVM_REV = args['zevm-revision'] || null;
 const SRC_TREE_SHA256 = args['src-tree-sha256'] || null;
 const NATIVE_DEPS_PATH = args['native-deps'] || 'native-dependencies.json';
+// JSONL written by sample_process_memory.mjs for the same process, and the node's --max-peers.
+const MEMORY_SAMPLES = args['memory-samples'] || null;
+const MAX_PEERS = args['max-peers'] ? Number(args['max-peers']) : null;
 const EXTERNAL_RPCS = (args['external-rpcs'] || 'https://ethereum-rpc.publicnode.com,https://eth.merkle.io')
   .split(',')
   .map((s) => s.trim())
@@ -200,7 +203,8 @@ async function fetchRawHeaders(blocks) {
     method: 'debug_getRawHeader',
     params: ['0x' + b.number.toString(16)],
   }));
-  const results = await rpcBatch(EL_RPC, calls);
+  const results = [];
+  for (let i = 0; i < calls.length; i += 50) results.push(...(await rpcBatch(EL_RPC, calls.slice(i, i + 50))));
   const map = new Map();
   for (let i = 0; i < blocks.length; i++) {
     if (typeof results[i] !== 'string' || !results[i].startsWith('0x')) {
@@ -209,6 +213,28 @@ async function fetchRawHeaders(blocks) {
     map.set(blocks[i].number, results[i]);
   }
   return map;
+}
+
+/**
+ * Reads sampler lines for the running process. A line from another executable
+ * (an earlier binary on the same datadir) is an error, not something to skip.
+ */
+function readMemorySamples(file, procExeSha256) {
+  if (!file) return null;
+  if (!Number.isInteger(MAX_PEERS) || MAX_PEERS <= 0) throw new Error('--memory-samples needs --max-peers=<the node\'s --max-peers>');
+  const samples = fs.readFileSync(file, 'utf8').split('\n').filter(Boolean).map((line, i) => {
+    const row = JSON.parse(line);
+    if (row.procExeSha256 !== procExeSha256) throw new Error(`memory sample ${i} is from executable ${row.procExeSha256}`);
+    return {
+      unixSeconds: row.unixSeconds,
+      peers: row.peers,
+      rssAnonMiB: row.rssAnonMiB,
+      rssFileMiB: row.rssFileMiB ?? null,
+      vmRssMiB: row.vmRssMiB,
+      threads: row.threads,
+    };
+  });
+  return { maxPeers: MAX_PEERS, procExeSha256, sampledBy: 'bench/cross-client/sample_process_memory.mjs', samples };
 }
 
 async function externalCrossCheck(blocksToCheck, rawHeaderMap) {
@@ -304,6 +330,11 @@ async function main() {
     }
   }
 
+  // Every row carries its raw header so the verifier can recompute every block
+  // hash, not only the checkpoints'.
+  const rowHeaders = await fetchRawHeaders(rows);
+  for (const row of rows) row.rawHeaderRlp = rowHeaders.get(row.number);
+
   const jsonlText = rows.map((r) => JSON.stringify(r)).join('\n') + '\n';
   const jsonlBuf = Buffer.from(jsonlText, 'utf8');
   const gzipBuf = zlib.gzipSync(jsonlBuf, { level: 9 });
@@ -376,7 +407,8 @@ async function main() {
   const finalBinaryRange = finalBinaryFirstBlock === null ? null : `${finalBinaryFirstBlock}..${headBlk.number}`;
 
   const checkpointBlocks = selectCheckpointBlocks(rows, [26577241, finalBinaryFirstBlock]);
-  const rawHeaderMap = await fetchRawHeaders(checkpointBlocks);
+  const rawHeaderMap = rowHeaders;
+  const memory = readMemorySamples(MEMORY_SAMPLES, procInfo.procExeSha256);
   const externalAttestation = await externalCrossCheck(checkpointBlocks, rawHeaderMap);
 
   const binSha256 = sha256File(ZEVM_BIN);
@@ -400,7 +432,7 @@ async function main() {
     : null;
 
   const proof = {
-    schemaVersion: 4,
+    schemaVersion: 5,
     headline: 'Full Ethereum Mainnet Synced & Validating Live Tip Blocks with Lighthouse v8.3.3',
     badge: 'SYNC_DISTANCE=0 · IS_OPTIMISTIC=FALSE · VALID',
     recordedAt,
@@ -447,6 +479,7 @@ async function main() {
       jsonlSha256,
     },
     externalAttestation,
+    ...(memory ? { memory } : {}),
     snapSync: {
       accounts: 436510449,
       storageSlotsApprox: 1550000000,
@@ -478,7 +511,13 @@ async function main() {
         sub: peakMgas !== null ? `Up to ${peakMgas.toFixed(1)} MGas/s on live Mainnet blocks` : 'Live Mainnet blocks',
       },
       { label: 'Lighthouse CL Parity', value: `sync_distance ${clSyncing?.data?.sync_distance}`, sub: `is_syncing=${clSyncing?.data?.is_syncing} · is_optimistic=${clSyncing?.data?.is_optimistic} · el_offline=${clSyncing?.data?.el_offline}` },
-      { label: 'Resident Memory (436.5M accts)', value: procInfo?.vmRssGiB ? `${procInfo.vmRssGiB} GiB` : 'n/a', sub: procInfo?.vmHwmGiB ? `Kernel VmHWM ${procInfo.vmHwmGiB} GiB · 8 GiB flat_lsm cache` : '8 GiB flat_lsm cache' },
+      {
+        label: 'Resident Memory at Capture (not a bound)',
+        value: procInfo?.vmRssGiB ? `${procInfo.vmRssGiB} GiB` : 'n/a',
+        sub: `One sample ${Math.round((Date.parse(recordedAt) - Date.parse(procInfo.procStartTimeUtc)) / 1000)} s after process start` +
+          (procInfo?.vmHwmGiB ? ` · kernel VmHWM ${procInfo.vmHwmGiB} GiB` : '') +
+          (memory ? ` · ${memory.samples.length} plateau samples in memory.samples` : ''),
+      },
     ],
   };
 

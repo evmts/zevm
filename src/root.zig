@@ -90,6 +90,7 @@ else
     @import("mcp.zig");
 pub const post_quantum = @import("post_quantum.zig");
 pub const log = log_mod;
+pub const heap_accounting = @import("heap_accounting.zig");
 
 pub fn Node(comptime Extensions: anytype) type {
     return exex.NodeWith(node_runtime.NodeRuntime, Extensions);
@@ -161,6 +162,7 @@ test {
     if (!zevm_build_options.light_only_wasm and builtin.target.cpu.arch != .wasm32) {
         _ = @import("node/runtime_full_test.zig");
         _ = @import("node/runtime_forkchoice_safety_test.zig");
+        _ = @import("node/runtime_preview_root_test.zig");
         _ = @import("node/runtime_full_rewind_test.zig");
         _ = @import("node/runtime_full_soak_test.zig");
     }
@@ -184,6 +186,8 @@ test {
         _ = @import("otel.zig");
         _ = @import("metrics.zig");
         _ = @import("metrics_render.zig");
+        _ = @import("metrics_memory.zig");
+        _ = @import("heap_accounting.zig");
         _ = @import("mcp.zig");
         _ = @import("mcp_catalog.zig");
     }

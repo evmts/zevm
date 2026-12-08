@@ -16,7 +16,7 @@ const SHUTDOWN_POLL_NS = 100 * std.time.ns_per_ms;
 var shutdown_requested = std.atomic.Value(bool).init(false);
 
 pub fn main() !void {
-    const allocator = std.heap.smp_allocator;
+    const allocator = rootAllocator();
     const args = try std.process.argsAlloc(allocator);
     defer std.process.argsFree(allocator, args);
 
@@ -450,6 +450,16 @@ fn materializePresetGenesis(allocator: std.mem.Allocator, trusted_config: zevm.c
 /// Starts devp2p when `--p2p-port`, `--bootnodes`, `--max-peers`, `--snap`
 /// or `--fork-policy` is set.
 /// The node identity persists in `<datadir>/nodekey` when `--datadir` is set.
+/// `ZEVM_ALLOCATOR=c` selects libc malloc instead of the SMP allocator and
+/// `ZEVM_HEAP_ACCOUNTING=1` adds live-byte counters to `/metrics`. Both exist
+/// to attribute memory growth; the defaults are unchanged.
+fn rootAllocator() std.mem.Allocator {
+    const use_libc = if (std.posix.getenv("ZEVM_ALLOCATOR")) |name| std.mem.eql(u8, name, "c") else false;
+    const base = if (builtin.link_libc and use_libc) std.heap.c_allocator else std.heap.smp_allocator;
+    const accounting = if (std.posix.getenv("ZEVM_HEAP_ACCOUNTING")) |value| std.mem.eql(u8, value, "1") else false;
+    return if (accounting) zevm.heap_accounting.install(base) else base;
+}
+
 fn startP2p(
     allocator: std.mem.Allocator,
     runtime: *zevm.node_runtime.NodeRuntime,

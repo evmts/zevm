@@ -47,8 +47,10 @@ const HookCtx = struct {
 
     fn compute(raw: *anyopaque, allocator: std.mem.Allocator, sm: *state_manager.StateManager) anyerror![32]u8 {
         const self: *HookCtx = @ptrCast(@alignCast(raw));
+        // Workers allocate on pool threads; the caller's allocator may be an arena.
+        _ = allocator;
         return block_commit.computePreviewStateRoot(
-            allocator,
+            self.node.allocator,
             &self.node.flat,
             self.node.exec,
             sm,

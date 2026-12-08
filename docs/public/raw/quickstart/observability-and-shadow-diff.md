@@ -82,6 +82,8 @@ Enable detailed 16-stage block profiling and distributed span recording with env
 | `ZEVM_LOG_LEVEL=err\|warn\|info\|debug` | Sets structured stderr JSON log verbosity (default `info`) |
 | `ZEVM_PROFILE=1` | Enables nanosecond 16-stage block profiling and ring-buffered span capture (8,192-span ring; zero overhead when off) |
 | `ZEVM_PROFILE=log` | Same as `ZEVM_PROFILE=1`, plus emits per-block stage summary lines to `stderr` |
+| `ZEVM_HEAP_ACCOUNTING=1` | Counts live bytes of the root allocator and exports `zevm_heap_live_bytes`, `zevm_heap_small_live_bytes`, `zevm_heap_small_class_live_bytes`, and allocation totals on `/metrics`. Compare with `zevm_process_rss_anon_bytes` to tell data the node holds from memory the allocator retains (off by default) |
+| `ZEVM_ALLOCATOR=c` | Uses libc `malloc` instead of Zig's SMP allocator as the root allocator. A diagnostic for memory attribution, not a tuned default |
 | `ZEVM_TRACE_FILE=<path>` | Enables span capture and atomically flushes Chrome Trace / Perfetto JSON to `<path>` on graceful exit and before shadow-diff abort |
 | `OTEL_EXPORTER_OTLP_ENDPOINT=<url>` | Automatically enables span capture and starts a 15-second background OTLP/HTTP JSON pusher with oldest-first paginated `span_id` cursor draining (max 2,048 spans/page), graceful shutdown flush, and 1 s / 1-page wall-clock-bounded abort flush |
 | `OTEL_EXPORTER_OTLP_HEADERS=<k=v,...>` | Optional comma-separated, percent-decoded auth/tenant headers for OTLP pushes (e.g. `Authorization=Bearer%20token,X-Tenant=prod`) |

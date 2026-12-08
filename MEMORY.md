@@ -10,14 +10,14 @@ memory operation is added, removed, or changed without updating its row here.
 <!-- MEMORY_AUDIT_SUMMARY_START -->
 | Metric | Count |
 | --- | ---: |
-| Production Zig files with memory operations | 208 |
-| Audited `(file, scope)` entries | 1630 |
-| Tracked allocation, growth, mapping, spawn, and free operations | 4564 |
+| Production Zig files with memory operations | 209 |
+| Audited `(file, scope)` entries | 1633 |
+| Tracked allocation, growth, mapping, spawn, and free operations | 4567 |
 | FFI boundary symbols (C ABI, WASM ABI, Node-API) | 43 |
-| Scopes with `[FV]` evidence | 24 / 1630 (1%) |
-| Scopes with `[FUZZ]` evidence | 1009 / 1630 (61%) |
-| Scopes with `[TEST]` evidence | 1630 / 1630 (100%) |
-| Scopes with an `[ARG]` safety argument | 1630 / 1630 (100%) |
+| Scopes with `[FV]` evidence | 24 / 1633 (1%) |
+| Scopes with `[FUZZ]` evidence | 1009 / 1633 (61%) |
+| Scopes with `[TEST]` evidence | 1633 / 1633 (100%) |
+| Scopes with an `[ARG]` safety argument | 1633 / 1633 (100%) |
 | Scopes whose argument a reviewer wrote by hand | 229 |
 <!-- MEMORY_AUDIT_SUMMARY_END -->
 
@@ -1815,11 +1815,14 @@ Process entry point, configuration parsing, logging, metrics, and release metada
 | `src/config.zig` | `resolveRpc` | `dupe:1` | [FUZZ] `src/fuzz/config_cli_genesis_fuzz_test.zig`; [TEST] `src/config_test.zig`; [ARG] | Uses the `std.mem.Allocator` passed by the caller, who keeps it for the paired release. The allocation is stored in, or handed to, an owner that frees it in its `deinit`. |
 | `src/config.zig` | `resolveShadowDiff` | `dupe:3, free:2` | [FUZZ] `src/fuzz/config_cli_genesis_fuzz_test.zig`; [TEST] `src/config_test.zig`; [ARG] | Uses the `std.mem.Allocator` passed by the caller, who keeps it for the paired release. 2 `errdefer` statements undo partial work when a later step fails. |
 | `src/config.zig` | `resolveTrusted` | `free:6` | [FUZZ] `src/fuzz/config_cli_genesis_fuzz_test.zig`; [TEST] `src/config_test.zig`; [ARG] | Uses the `std.mem.Allocator` passed by the caller, who keeps it for the paired release. Release-only scope (6 release calls): it frees memory its owner acquired earlier and does not read that memory afterwards. 8 `errdefer` statements undo partial work when a later step fails. |
+| `src/heap_accounting.zig` | `alloc` | `rawAlloc:1` | [TEST] `src/heap_accounting.zig`; [ARG] | Uses the `std.mem.Allocator` passed by the caller, who keeps it for the paired release. The result (`?[*]u8`) is returned to the caller, which owns and frees it. |
+| `src/heap_accounting.zig` | `free` | `rawFree:1` | [TEST] `src/heap_accounting.zig`; [ARG] | Works through a container or handle that carries its allocator; no allocator is chosen here. Release-only scope (1 release call): it frees memory its owner acquired earlier and does not read that memory afterwards. |
 | `src/log.zig` | `buildEventName` | `alloc:1, dupe:1, free:3` | [FUZZ] `src/fuzz/eof_difficulty_schedule_fuzz_test.zig`; [TEST] `src/log.zig`; [ARG] | Uses the `std.mem.Allocator` passed by the caller, who keeps it for the paired release. 1 `errdefer` statement undoes partial work when a later step fails. |
 | `src/log.zig` | `formatForTest` | `Allocating:2, deinit:2, toOwnedSlice:1` | [FUZZ] `src/fuzz/eof_difficulty_schedule_fuzz_test.zig`; [TEST] `src/log.zig`; [ARG] | Uses the `std.mem.Allocator` passed by the caller, who keeps it for the paired release. 1 `errdefer` statement undoes partial work when a later step fails. 1 `defer` statement releases scope-local resources on every exit path. |
 | `src/log.zig` | `logFn` | `Allocating:1, deinit:1, page_allocator:2` | [FUZZ] `src/fuzz/eof_difficulty_schedule_fuzz_test.zig`; [TEST] `src/log.zig`; [ARG] | Memory comes from `std.heap.page_allocator`; whole pages are mapped and returned, no sub-allocation state. 2 `defer` statements release scope-local resources on every exit path. |
 | `src/log.zig` | `writeJsonRecord` | `free:1` | [FUZZ] `src/fuzz/eof_difficulty_schedule_fuzz_test.zig`; [TEST] `src/log.zig`; [ARG] | Uses the `std.mem.Allocator` passed by the caller, who keeps it for the paired release. The scope obtains an owned value from a callee and releases it with `defer`, so every exit path, including each error return, frees it exactly once. |
-| `src/main.zig` | `main` | `deinit:8, destroy:1, free:1, smp_allocator:1` | [TEST] `src/main_test.zig`; [ARG] | Uses the `std.mem.Allocator` passed by the caller, who keeps it for the paired release. 19 `defer` statements release scope-local resources on every exit path. |
+| `src/main.zig` | `main` | `deinit:8, destroy:1, free:1` | [TEST] `src/main_test.zig`; [ARG] | Uses the `std.mem.Allocator` passed by the caller, who keeps it for the paired release. The scope obtains an owned value from a callee and releases it with `defer`, so every exit path, including each error return, frees it exactly once. |
+| `src/main.zig` | `rootAllocator` | `c_allocator:1, smp_allocator:1` | [TEST] `src/main_test.zig`; [ARG] | Memory comes from `std.heap.c_allocator`, the one allocator on the C ABI side, so the exported release path frees with the same allocator. |
 | `src/main.zig` | `servePublicRpc` | `deinit:1, spawn:1` | [TEST] `src/main_test.zig`; [ARG] | `listener` is a stack `RpcServer`; the shutdown watcher thread borrows `&listener`, and `defer watcher.join()` is registered after `defer listener.deinit()`, so the watcher is joined before the listener is stopped and its socket closed. The watcher exits when either `shutdown_requested` or `listener.stop_requested` is set, and the function sets `stop_requested` after `run` returns so the join cannot hang. |
 | `src/main.zig` | `startP2p` | `free:1` | [TEST] `src/main_test.zig`; [ARG] | Uses the `std.mem.Allocator` passed by the caller, who keeps it for the paired release. The scope obtains an owned value from a callee and releases it with `defer`, so every exit path, including each error return, frees it exactly once. |
 | `src/metrics.zig` | `MetricsServer.deinit` | `deinit:1` | [TEST] `src/metrics.zig`; [ARG] | Works through a container or handle that carries its allocator; no allocator is chosen here. Release-only scope (1 release call): it frees memory its owner acquired earlier and does not read that memory afterwards. |

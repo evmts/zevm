@@ -100,6 +100,41 @@ const depsCheck = S.Shell.Test({
   timeout: "1m",
 })
 
+const evidenceSources = [
+  S.glob("cross-client/*.mjs"),
+  S.file("cross-client/results/mainnet-live-proof.json"),
+  S.file("cross-client/results/mainnet-live-blocks.jsonl.gz"),
+]
+
+/** Unit tests for the release-evidence tooling (proof verifier, execution records, soak plateau rule). */
+const evidenceToolsTest = S.Shell.Test({
+  summary: "Test the Mainnet proof verifier, execution-record checks, and memory plateau criteria",
+  bin: node,
+  args: [
+    "--test",
+    "bench/cross-client/mainnet_proof_verify.test.mjs",
+    "bench/cross-client/mainnet_proof_execution.test.mjs",
+    "bench/cross-client/soak_stats.test.mjs",
+  ],
+  data: evidenceSources,
+  sandbox: "none",
+  timeout: "2m",
+})
+
+/**
+ * Integrity of the committed Mainnet proof bundle: digests, chain, checkpoint
+ * headers, provenance. It does not run the release gate, which also needs a
+ * proof captured from the binary under release.
+ */
+const mainnetProofCheck = S.Shell.Test({
+  summary: "Verify the committed Mainnet live proof bundle offline",
+  bin: node,
+  args: ["bench/cross-client/verify_mainnet_proof.mjs"],
+  data: evidenceSources,
+  sandbox: "none",
+  timeout: "2m",
+})
+
 /** Manual target to refresh bench/baseline.json from all current suite results. */
 const updateBaseline = S.Shell.Run({
   summary: "Update committed bench/baseline.json from current benchmark suite results",
@@ -124,6 +159,8 @@ export const Package = S.Package({
     "zig-sources": zigSources,
     report,
     "deps-check": depsCheck,
+    "evidence-tools-test": evidenceToolsTest,
+    "mainnet-proof-check": mainnetProofCheck,
     "update-baseline": updateBaseline,
   },
 })

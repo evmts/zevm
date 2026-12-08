@@ -12,6 +12,14 @@ Fixes found by the Rubric B Round 3 review of `77f3998c`. npm `0.2.0` was publis
 - Make persisted rewind failure-safe: `beginPersistedRewind` rolls back when it fails after a durable step, rollback loads parent headers from disk (multi-block rollback after a cold reopen used to fail with `MissingParentBlock`), and a failed rollback points head at the persisted marker so the node reports only state it holds and heals forward.
 - Fix a decoded-block leak and a double free on allocation failure in the rewind snapshot and ancestor walk.
 
+### Block Building
+- Fix a crash when building a block on `flat_lsm`: `engine_getPayload` computed the preview state root with the request's single-threaded arena, and a block touching 32 or more accounts fans that work out to the thread pool, so workers corrupted the arena (`SIGSEGV` in ReleaseFast, general protection fault in ReleaseSafe). The preview hook now allocates from the node's thread-safe allocator, as the commit path already did; the era1 import hook gets the same change. Binaries `22c2c6e2…` and `a95ed4f8…` both crash within seconds when they build from a gossiped pool; a validating node that never builds is not affected.
+
+### Memory Attribution
+- `/metrics` exports `zevm_process_rss_anon_bytes`, `zevm_process_rss_file_bytes`, and `zevm_process_threads` on Linux.
+- `ZEVM_HEAP_ACCOUNTING=1` counts the root allocator's live bytes (`zevm_heap_live_bytes`, `zevm_heap_small_live_bytes`, `zevm_heap_small_class_live_bytes`, totals). `ZEVM_ALLOCATOR=c` swaps the root allocator for libc `malloc`. Both are diagnostics and off by default.
+- `bench/cross-client/peer_soak.mjs` runs one binary against a steady set of gossiping peers on loopback and judges anonymous resident memory with the pre-declared plateau rule in `soak_stats.mjs`.
+
 ### P2P
 - Bound each peer's known-transaction set on every insert path (`src/p2p/known_txs.zig`). The announce path added hashes without the 10,000-entry cap the receive path enforced, and with a different allocator.
 
@@ -20,6 +28,9 @@ Fixes found by the Rubric B Round 3 review of `77f3998c`. npm `0.2.0` was publis
 
 ### Evidence & Provenance
 - Log `engine_payload_executed` for every executed block. `capture_mainnet_proof.mjs` (schema v4) derives the final-binary range only from those records, and `verify_mainnet_proof.mjs` checks one record per height against the bundle; for the committed schema-v3 bundle it reports the 18-block final-binary range as not verified.
+- `verify_mainnet_proof.mjs` reports one status per claim instead of a single `[PASS]`, and `--release-gate` exits 1 unless final-binary execution, the release binding, and the memory bound are all verified. New checks: the proof's `srcTreeSha256` and `binarySha256` against the tree or binary under release (`--expect-current-tree`, `--expect-binary-sha256`); checkpoints distinct, ascending, and no further apart than an even spread of ten; sampled blocks equal to their bundle rows; strictly increasing timestamps; headline execution counts equal to the checked records. The committed bundle now reads `PASS-WITH-GAPS`: 12 of 5,632 headers are hash-checked, and its `7.18 GiB` memory figure is one sample taken 174 s after process start.
+- `capture_mainnet_proof.mjs` writes schema v5: a raw header for every block, and `memory.samples` from the read-only `sample_process_memory.mjs`, which the verifier judges with a four-hour plateau rule.
+- `smthrs ci '//...'` runs the evidence tooling tests (`//bench:evidence-tools-test`) and the offline bundle check (`//bench:mainnet-proof-check`).
 - `scripts/source-tree-hash.py` hashes every file under `src/`, including the `@embedFile` genesis `.alloc.rlp` inputs, and `--check-embeds` fails when an embedded input is outside the fingerprint.
 - `engine_gas_bench.mjs` records `zevmBinarySha256` (it was always `null`: missing `crypto` import and an undefined variable).
 - Correct stale Mainnet proof, win-count, fuzz, theorem, SMT, and WASM-size figures in the README, docs, and wiki, and state which binary each benchmark and proof was measured on.

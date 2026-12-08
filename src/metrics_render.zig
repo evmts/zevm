@@ -6,6 +6,8 @@ const telemetry = @import("telemetry.zig");
 const otel = @import("otel.zig");
 const shadow_diff = @import("rpc/shadow_diff.zig");
 const runtime_mod = @import("node/runtime.zig");
+const heap_accounting = @import("heap_accounting.zig");
+const metrics_memory = @import("metrics_memory.zig");
 
 var process_start_ts = if (builtin.target.cpu.arch.isWasm()) @as(i64, 0) else std.atomic.Value(i64).init(0);
 
@@ -217,6 +219,7 @@ pub fn renderPrometheus(allocator: std.mem.Allocator, s: NodeSnapshot) ![]u8 {
     const w = out.writer(allocator);
 
     try writeCoreMetrics(w, s);
+    try metrics_memory.write(w, metrics_memory.readProcessMemory(), heap_accounting.snapshot());
     try writeSnapMetrics(w, s);
     try writeStorageMetrics(w, s);
     try writeShadowMetrics(w, sd_snap);

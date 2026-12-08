@@ -226,8 +226,12 @@ pub const PreviewRootHookCtx = if (enabled) struct {
             self.staged_layer = layer;
             return root;
         }
+        // Trie workers allocate from this allocator on pool threads. Callers
+        // pass a per-request arena, which is not thread-safe, so the preview
+        // uses the host's allocator like the commit path above.
+        _ = allocator;
         return fullnode.block_commit.computePreviewStateRoot(
-            allocator,
+            self.host.allocator,
             &self.host.node.flat,
             self.host.node.exec,
             sm,
