@@ -27,8 +27,8 @@ fn makeLegacyTx(params: struct {
         .value = params.value,
         .data = params.data,
         .v = 0,
-        .r = [_]u8{0} ** 32,
-        .s = [_]u8{0} ** 32,
+        .r = @as([32]u8, @splat(0)),
+        .s = @as([32]u8, @splat(0)),
     };
 }
 
@@ -39,7 +39,7 @@ fn blockContextWithGasLimit(limit: u64) guillotine_mini.BlockContext {
         .block_timestamp = 1000,
         .block_difficulty = 0,
         .block_prevrandao = 0,
-        .block_coinbase = primitives.Address{ .bytes = [_]u8{0xCB} ++ [_]u8{0} ** 19 },
+        .block_coinbase = primitives.Address{ .bytes = [_]u8{0xCB} ++ @as([19]u8, @splat(0)) },
         .block_gas_limit = limit,
         .block_base_fee = 0,
         .blob_base_fee = 0,
@@ -62,8 +62,8 @@ test "buildBlock enforces block gas limit" {
     var adapter = host_adapter.HostAdapter{ .state = &sm };
     const host = adapter.hostInterface();
 
-    const sender = primitives.Address{ .bytes = [_]u8{0x01} ++ [_]u8{0} ** 19 };
-    const recipient = primitives.Address{ .bytes = [_]u8{0x02} ++ [_]u8{0} ** 19 };
+    const sender = primitives.Address{ .bytes = [_]u8{0x01} ++ @as([19]u8, @splat(0)) };
+    const recipient = primitives.Address{ .bytes = [_]u8{0x02} ++ @as([19]u8, @splat(0)) };
 
     try sm.setBalance(sender, 1_000_000);
     try sm.setNonce(sender, 0);
@@ -134,8 +134,8 @@ test "buildBlock enforces Cancun blob gas limit" {
     var adapter = host_adapter.HostAdapter{ .state = &sm };
     const host = adapter.hostInterface();
 
-    const sender = primitives.Address{ .bytes = [_]u8{0x01} ++ [_]u8{0} ** 19 };
-    const recipient = primitives.Address{ .bytes = [_]u8{0x02} ++ [_]u8{0} ** 19 };
+    const sender = primitives.Address{ .bytes = [_]u8{0x01} ++ @as([19]u8, @splat(0)) };
+    const recipient = primitives.Address{ .bytes = [_]u8{0x02} ++ @as([19]u8, @splat(0)) };
 
     try sm.setBalance(sender, 1_000_000_000);
     try sm.setNonce(sender, 0);
@@ -143,7 +143,7 @@ test "buildBlock enforces Cancun blob gas limit" {
     var versioned_hashes: [7][32]u8 = undefined;
     var txs: [7]tx_processor.ExecutionTx = undefined;
     for (&txs, 0..) |*tx, i| {
-        versioned_hashes[i] = [_]u8{@as(u8, @intCast(i + 1))} ** 32;
+        versioned_hashes[i] = @as([32]u8, @splat(@as(u8, @intCast(i + 1))));
         versioned_hashes[i][0] = 0x01;
         tx.* = .{
             .caller = sender,
@@ -198,11 +198,11 @@ test "computeStateRoot matches premine trie root" {
 
     const allocation = [_]genesis.PremineAccount{
         .{
-            .address = primitives.Address{ .bytes = [_]u8{0x01} ++ [_]u8{0} ** 19 },
+            .address = primitives.Address{ .bytes = [_]u8{0x01} ++ @as([19]u8, @splat(0)) },
             .balance = 1_000,
         },
         .{
-            .address = primitives.Address{ .bytes = [_]u8{0x02} ++ [_]u8{0} ** 19 },
+            .address = primitives.Address{ .bytes = [_]u8{0x02} ++ @as([19]u8, @splat(0)) },
             .balance = 2_000,
             .nonce = 3,
         },
@@ -226,7 +226,7 @@ test "computeStateRoot preserves explicit empty accounts" {
 
     const allocation = [_]genesis.PremineAccount{
         .{
-            .address = primitives.Address{ .bytes = [_]u8{0x03} ++ [_]u8{0} ** 19 },
+            .address = primitives.Address{ .bytes = [_]u8{0x03} ++ @as([19]u8, @splat(0)) },
             .balance = 0,
             .nonce = 0,
         },
@@ -246,8 +246,8 @@ test "buildBlock rejects invalid included tx and reverts block state" {
     var adapter = host_adapter.HostAdapter{ .state = &sm };
     const host = adapter.hostInterface();
 
-    const sender = primitives.Address{ .bytes = [_]u8{0x01} ++ [_]u8{0} ** 19 };
-    const recipient = primitives.Address{ .bytes = [_]u8{0x02} ++ [_]u8{0} ** 19 };
+    const sender = primitives.Address{ .bytes = [_]u8{0x01} ++ @as([19]u8, @splat(0)) };
+    const recipient = primitives.Address{ .bytes = [_]u8{0x02} ++ @as([19]u8, @splat(0)) };
 
     try sm.setBalance(sender, 1_000_000);
     try sm.setNonce(sender, 0);
@@ -296,8 +296,8 @@ test "buildBlockWithOptions skips invalid txpool candidates when requested" {
     var adapter = host_adapter.HostAdapter{ .state = &sm };
     const host = adapter.hostInterface();
 
-    const sender = primitives.Address{ .bytes = [_]u8{0x01} ++ [_]u8{0} ** 19 };
-    const recipient = primitives.Address{ .bytes = [_]u8{0x02} ++ [_]u8{0} ** 19 };
+    const sender = primitives.Address{ .bytes = [_]u8{0x01} ++ @as([19]u8, @splat(0)) };
+    const recipient = primitives.Address{ .bytes = [_]u8{0x02} ++ @as([19]u8, @splat(0)) };
 
     try sm.setBalance(sender, 1_000_000);
     try sm.setNonce(sender, 0);
@@ -360,9 +360,9 @@ test "buildBlock aborts and reverts when EVM host read records an error" {
     var adapter = host_adapter.HostAdapter{ .state = &sm };
     const host = adapter.hostInterface();
 
-    const sender = primitives.Address{ .bytes = [_]u8{0x01} ++ [_]u8{0} ** 19 };
-    const contract = primitives.Address{ .bytes = [_]u8{0x02} ++ [_]u8{0} ** 19 };
-    const remote = primitives.Address{ .bytes = [_]u8{0x99} ++ [_]u8{0} ** 19 };
+    const sender = primitives.Address{ .bytes = [_]u8{0x01} ++ @as([19]u8, @splat(0)) };
+    const contract = primitives.Address{ .bytes = [_]u8{0x02} ++ @as([19]u8, @splat(0)) };
+    const remote = primitives.Address{ .bytes = [_]u8{0x99} ++ @as([19]u8, @splat(0)) };
     const code = balanceProbeBytecode(remote);
 
     try sm.initAccount(sender, 0);
@@ -406,8 +406,8 @@ test "buildBlockWithOptions consumes dev block environment overrides once" {
     var adapter = host_adapter.HostAdapter{ .state = &sm };
     const host = adapter.hostInterface();
 
-    const sender = primitives.Address{ .bytes = [_]u8{0x01} ++ [_]u8{0} ** 19 };
-    const recipient = primitives.Address{ .bytes = [_]u8{0x02} ++ [_]u8{0} ** 19 };
+    const sender = primitives.Address{ .bytes = [_]u8{0x01} ++ @as([19]u8, @splat(0)) };
+    const recipient = primitives.Address{ .bytes = [_]u8{0x02} ++ @as([19]u8, @splat(0)) };
 
     try sm.setBalance(sender, 1_000_000);
     try sm.setNonce(sender, 0);
@@ -463,7 +463,7 @@ test "buildBlockWithOptions consumes dev block environment overrides once" {
     try sm.setCode(block_builder.BEACON_ROOTS_ADDRESS, &beacon_system_code);
 
     const withdrawals = [_]primitives.BlockBody.Withdrawal{};
-    const parent_beacon_root = [_]u8{0x42} ** 32;
+    const parent_beacon_root = @as([32]u8, @splat(0x42));
     var result = try block_builder.buildBlockWithOptions(
         std.testing.allocator,
         &sm,
@@ -533,17 +533,17 @@ fn childHeader(parent: primitives.BlockHeader.BlockHeader) primitives.BlockHeade
 fn makeReceipt(params: struct {
     gas_used: u256 = 21_000,
     cumulative_gas_used: u256 = 21_000,
-    logs_bloom: [256]u8 = [_]u8{0} ** 256,
+    logs_bloom: [256]u8 = @as([256]u8, @splat(0)),
     tx_type: primitives.Receipt.TransactionType = .legacy,
     blob_gas_used: ?u256 = null,
 }) primitives.Receipt.Receipt {
     return .{
-        .transaction_hash = [_]u8{0x11} ** 32,
+        .transaction_hash = @as([32]u8, @splat(0x11)),
         .transaction_index = 0,
         .block_hash = primitives.Hash.ZERO,
         .block_number = 1,
-        .sender = primitives.Address{ .bytes = [_]u8{0x01} ++ [_]u8{0} ** 19 },
-        .to = primitives.Address{ .bytes = [_]u8{0x02} ++ [_]u8{0} ** 19 },
+        .sender = primitives.Address{ .bytes = [_]u8{0x01} ++ @as([19]u8, @splat(0)) },
+        .to = primitives.Address{ .bytes = [_]u8{0x02} ++ @as([19]u8, @splat(0)) },
         .cumulative_gas_used = params.cumulative_gas_used,
         .gas_used = params.gas_used,
         .contract_address = null,
@@ -584,7 +584,7 @@ test "withdrawals credit gwei amounts and produce empty root" {
     var sm = try state_manager.StateManager.init(std.testing.allocator, null);
     defer sm.deinit();
 
-    const recipient = primitives.Address{ .bytes = [_]u8{0x77} ++ [_]u8{0} ** 19 };
+    const recipient = primitives.Address{ .bytes = [_]u8{0x77} ++ @as([19]u8, @splat(0)) };
     const withdrawals = [_]primitives.BlockBody.Withdrawal{
         .{
             .index = 1,
@@ -606,7 +606,7 @@ test "beacon roots system storage writes timestamp and root" {
     defer sm.deinit();
 
     const timestamp: u64 = 8193;
-    const root = [_]u8{0x42} ** 32;
+    const root = @as([32]u8, @splat(0x42));
     const slot = timestamp % 8191;
 
     // EIP-4788: empty system contract address is a no-op.
@@ -642,7 +642,7 @@ test "historical block hash system storage writes parent hash" {
     defer sm.deinit();
 
     const block_number: u64 = 8193;
-    const parent_hash = [_]u8{0x34} ** 32;
+    const parent_hash = @as([32]u8, @splat(0x34));
     const slot = (block_number - 1) % 8191;
 
     // EIP-2935: empty system contract address is a no-op.
@@ -674,7 +674,7 @@ test "historical block hash system storage writes parent hash" {
 test "validateBlock checks roots blooms withdrawals and blob gas" {
     const tx_raw = [_]u8{ 0x01, 0xc0 };
     const txs = [_]primitives.BlockBody.TransactionData{.{ .raw = &tx_raw }};
-    var bloom: [256]u8 = [_]u8{0} ** 256;
+    var bloom: [256]u8 = @as([256]u8, @splat(0));
     bloom[10] = 0xaa;
     const receipts = [_]primitives.Receipt.Receipt{makeReceipt(.{
         .logs_bloom = bloom,
@@ -759,7 +759,7 @@ test "Osaka maps to its own block-builder fork with Prague blob limits" {
     try std.testing.expectEqual(block_builder.Hardfork.osaka, block_builder.hardforkFromEvm(.OSAKA));
     try std.testing.expectEqual(block_builder.Hardfork.prague, block_builder.hardforkFromEvm(.PRAGUE));
     try std.testing.expectEqual(block_builder.Hardfork.cancun, block_builder.hardforkFromEvm(.CANCUN));
-    try std.testing.expect(@intFromEnum(block_builder.Hardfork.osaka) > @intFromEnum(block_builder.Hardfork.prague));
+    try std.testing.expect(@backingInt(block_builder.Hardfork.osaka) > @backingInt(block_builder.Hardfork.prague));
     try std.testing.expectEqual(block_builder.maxBlobGasPerBlock(.prague), block_builder.maxBlobGasPerBlock(.osaka));
     try std.testing.expectEqual(
         block_builder.calculateExcessBlobGasForFork(.prague, 900_000, 800_000),
@@ -784,7 +784,7 @@ test "EIP-7934 size constants and fork gate" {
 fn testRlpList(allocator: std.mem.Allocator, items: []const []const u8) ![]u8 {
     var payload_len: usize = 0;
     for (items) |item| payload_len += item.len;
-    var out = std.ArrayList(u8){};
+    var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
     if (payload_len < 56) {
         try out.append(allocator, 0xc0 + @as(u8, @intCast(payload_len)));
@@ -806,15 +806,15 @@ test "executionTxRlpSize equals the encoded transaction for every type" {
     const to = primitives.Address.fromU256(0x200);
     const chain_id: u64 = 31337;
     // r keeps a leading zero byte so integer trimming is exercised.
-    var r = [_]u8{0xaa} ** 32;
+    var r = @as([32]u8, @splat(0xaa));
     r[0] = 0;
-    const s = [_]u8{0x55} ** 32;
-    const storage_keys = [_][32]u8{ [_]u8{1} ** 32, [_]u8{2} ** 32 };
+    const s = @as([32]u8, @splat(0x55));
+    const storage_keys = [_][32]u8{ @as([32]u8, @splat(1)), @as([32]u8, @splat(2)) };
     const access_list = [_]primitives.AccessList.AccessListEntry{
         .{ .address = to, .storage_keys = &storage_keys },
         .{ .address = primitives.Address.fromU256(0x300), .storage_keys = &.{} },
     };
-    const blob_hashes = [_][32]u8{ [_]u8{0x01} ** 32, [_]u8{0x01} ** 32, [_]u8{0x01} ** 32 };
+    const blob_hashes = [_][32]u8{ @as([32]u8, @splat(0x01)), @as([32]u8, @splat(0x01)), @as([32]u8, @splat(0x01)) };
     const authorizations = [_]primitives.Authorization.Authorization{
         .{ .chain_id = chain_id, .address = to, .nonce = 300, .v = 1, .r = r, .s = s },
         .{ .chain_id = 0, .address = to, .nonce = 0, .v = 0, .r = s, .s = r },
@@ -858,9 +858,9 @@ test "executionTxRlpSize equals the encoded transaction for every type" {
         &.{},
         &.{0x7f},
         &.{0x80},
-        &([_]u8{0xab} ** 55),
-        &([_]u8{0xab} ** 56),
-        &([_]u8{0xab} ** 300),
+        &(@as([55]u8, @splat(0xab))),
+        &(@as([56]u8, @splat(0xab))),
+        &(@as([300]u8, @splat(0xab))),
     };
     for (data_cases) |data| {
         for ([_]?primitives.Address{ to, null }) |recipient| {
@@ -1014,8 +1014,8 @@ const Eip7934Fixture = struct {
         return .{
             .hardfork_config = fork_config,
             .withdrawals = &.{},
-            .parent_beacon_block_root = [_]u8{0} ** 32,
-            .parent_hash = [_]u8{0x11} ** 32,
+            .parent_beacon_block_root = @as([32]u8, @splat(0)),
+            .parent_hash = @as([32]u8, @splat(0x11)),
             .skip_invalid_transactions = skip_invalid,
         };
     }
@@ -1199,7 +1199,7 @@ test "EIP-7825 validateBlock rejects an Osaka block holding a transaction above 
     const tx_raw = [_]u8{ 0x01, 0xc0 };
     const txs = [_]primitives.BlockBody.TransactionData{.{ .raw = &tx_raw }};
     const receipts = [_]primitives.Receipt.Receipt{makeReceipt(.{
-        .logs_bloom = [_]u8{0} ** 256,
+        .logs_bloom = @as([256]u8, @splat(0)),
         .tx_type = .eip2930,
         .blob_gas_used = 0,
     })};
@@ -1240,7 +1240,7 @@ test "EIP-7825 validateBlock rejects an Osaka block holding a transaction above 
             .transaction_envelopes = &txs,
             .receipts = &receipts,
             .withdrawals = &withdrawals,
-            .requests_hash = if (case.fork == .cancun) null else [_]u8{0x5a} ** 32,
+            .requests_hash = if (case.fork == .cancun) null else @as([32]u8, @splat(0x5a)),
         });
         if (case.valid) {
             _ = try validated;
@@ -1280,7 +1280,7 @@ test "validateBlock enforces EIP-7918 reserve price on Osaka and EIP-7892 BPO2 m
         .parent_header = &parent,
         .fork = .prague,
         .withdrawals = &withdrawals,
-        .requests_hash = [_]u8{0x5a} ** 32,
+        .requests_hash = @as([32]u8, @splat(0x5a)),
     });
     // Osaka: reserve active -> excess = 6 * 3 / 9 = 2 blobs; 0 is rejected.
     try std.testing.expectError(error.InvalidExcessBlobGas, block_builder.validateBlock(std.testing.allocator, .{
@@ -1288,7 +1288,7 @@ test "validateBlock enforces EIP-7918 reserve price on Osaka and EIP-7892 BPO2 m
         .parent_header = &parent,
         .fork = .osaka,
         .withdrawals = &withdrawals,
-        .requests_hash = [_]u8{0x5a} ** 32,
+        .requests_hash = @as([32]u8, @splat(0x5a)),
     }));
     child.excess_blob_gas = 2 * gas_per_blob;
     _ = try block_builder.validateBlock(std.testing.allocator, .{
@@ -1296,7 +1296,7 @@ test "validateBlock enforces EIP-7918 reserve price on Osaka and EIP-7892 BPO2 m
         .parent_header = &parent,
         .fork = .osaka,
         .withdrawals = &withdrawals,
-        .requests_hash = [_]u8{0x5a} ** 32,
+        .requests_hash = @as([32]u8, @splat(0x5a)),
     });
 
     // BPO2 (max 21 blobs): 21 blobs accepted, 22 blobs rejected.
@@ -1305,7 +1305,7 @@ test "validateBlock enforces EIP-7918 reserve price on Osaka and EIP-7892 BPO2 m
     bpo2_parent.blob_gas_used = 0;
     bpo2_parent.excess_blob_gas = 0;
     const blob_21_receipts = [_]primitives.Receipt.Receipt{makeReceipt(.{
-        .logs_bloom = [_]u8{0} ** 256,
+        .logs_bloom = @as([256]u8, @splat(0)),
         .tx_type = .eip4844,
         .blob_gas_used = 21 * gas_per_blob,
     })};
@@ -1338,13 +1338,13 @@ test "validateBlock enforces EIP-7918 reserve price on Osaka and EIP-7892 BPO2 m
         .fork = .osaka,
         .hardfork_config = hardfork_schedule.MAINNET_CHAIN_CONFIG,
         .transaction_envelopes = &txs,
-        .requests_hash = [_]u8{0x5a} ** 32,
+        .requests_hash = @as([32]u8, @splat(0x5a)),
         .receipts = &blob_21_receipts,
         .withdrawals = &withdrawals,
     });
 
     const blob_22_receipts = [_]primitives.Receipt.Receipt{makeReceipt(.{
-        .logs_bloom = [_]u8{0} ** 256,
+        .logs_bloom = @as([256]u8, @splat(0)),
         .tx_type = .eip4844,
         .blob_gas_used = 22 * gas_per_blob,
     })};
@@ -1356,7 +1356,7 @@ test "validateBlock enforces EIP-7918 reserve price on Osaka and EIP-7892 BPO2 m
         .fork = .osaka,
         .hardfork_config = hardfork_schedule.MAINNET_CHAIN_CONFIG,
         .transaction_envelopes = &txs,
-        .requests_hash = [_]u8{0x5a} ** 32,
+        .requests_hash = @as([32]u8, @splat(0x5a)),
         .receipts = &blob_22_receipts,
         .withdrawals = &withdrawals,
     }));
@@ -1367,8 +1367,8 @@ test "pre-Byzantium receipts carry the intermediate state root instead of a stat
     defer sm.deinit();
     var adapter = host_adapter.HostAdapter{ .state = &sm };
 
-    const sender = primitives.Address{ .bytes = [_]u8{0x01} ++ [_]u8{0} ** 19 };
-    const recipient = primitives.Address{ .bytes = [_]u8{0x02} ++ [_]u8{0} ** 19 };
+    const sender = primitives.Address{ .bytes = [_]u8{0x01} ++ @as([19]u8, @splat(0)) };
+    const recipient = primitives.Address{ .bytes = [_]u8{0x02} ++ @as([19]u8, @splat(0)) };
     try sm.setBalance(sender, 1_000_000);
 
     const txs = [_]tx_processor.ExecutionTx{
@@ -1414,11 +1414,11 @@ test "Byzantium and later receipts keep the status code" {
     defer sm.deinit();
     var adapter = host_adapter.HostAdapter{ .state = &sm };
 
-    const sender = primitives.Address{ .bytes = [_]u8{0x01} ++ [_]u8{0} ** 19 };
+    const sender = primitives.Address{ .bytes = [_]u8{0x01} ++ @as([19]u8, @splat(0)) };
     try sm.setBalance(sender, 1_000_000);
     const txs = [_]tx_processor.ExecutionTx{.{
         .caller = sender,
-        .tx = makeLegacyTx(.{ .to = primitives.Address{ .bytes = [_]u8{0x02} ++ [_]u8{0} ** 19 }, .value = 1, .data = &.{}, .gas_limit = 21_000, .gas_price = 1, .nonce = 0 }),
+        .tx = makeLegacyTx(.{ .to = primitives.Address{ .bytes = [_]u8{0x02} ++ @as([19]u8, @splat(0)) }, .value = 1, .data = &.{}, .gas_limit = 21_000, .gas_price = 1, .nonce = 0 }),
     }};
 
     var result = try block_builder.buildBlockWithOptions(
@@ -1458,7 +1458,7 @@ test "validateBlock requires a requests hash from Prague and validateHeader reje
     child.excess_blob_gas = 0;
     child.parent_beacon_block_root = primitives.Hash.ZERO;
 
-    const hash = [_]u8{0x5a} ** 32;
+    const hash = @as([32]u8, @splat(0x5a));
 
     // Prague: a block that commits to no requests hash is invalid.
     try std.testing.expectError(error.InvalidRequestsHash, block_builder.validateBlock(std.testing.allocator, .{
@@ -1500,7 +1500,7 @@ test "validateBlock requires a requests hash from Prague and validateHeader reje
 
 test "EIP-6110 deposit requests come from the configured deposit contract" {
     const allocator = std.testing.allocator;
-    const custom = primitives.Address{ .bytes = [_]u8{0xde} ** 20 };
+    const custom = primitives.Address{ .bytes = @as([20]u8, @splat(0xde)) };
     const topics = [_]primitives.Hash.Hash{block_builder.DEPOSIT_EVENT_TOPIC};
 
     // A log with the deposit topic and malformed data is a deposit only when
@@ -1515,7 +1515,7 @@ test "EIP-6110 deposit requests come from the configured deposit contract" {
         .log_index = null,
         .removed = false,
     }};
-    var receipt = makeReceipt(.{ .logs_bloom = [_]u8{0} ** 256 });
+    var receipt = makeReceipt(.{ .logs_bloom = @as([256]u8, @splat(0)) });
     receipt.logs = &logs;
     const receipts = [_]primitives.Receipt.Receipt{receipt};
 
@@ -1535,10 +1535,10 @@ test "EIP-161 deletes a touched pre-existing empty beneficiary and keeps an unto
     defer sm.deinit();
     var adapter = host_adapter.HostAdapter{ .state = &sm };
 
-    const sender = primitives.Address{ .bytes = [_]u8{0x01} ++ [_]u8{0} ** 19 };
-    const recipient = primitives.Address{ .bytes = [_]u8{0x02} ++ [_]u8{0} ** 19 };
-    const untouched_empty = primitives.Address{ .bytes = [_]u8{0xE1} ++ [_]u8{0} ** 19 };
-    const beneficiary = primitives.Address{ .bytes = [_]u8{0xE2} ++ [_]u8{0} ** 19 };
+    const sender = primitives.Address{ .bytes = [_]u8{0x01} ++ @as([19]u8, @splat(0)) };
+    const recipient = primitives.Address{ .bytes = [_]u8{0x02} ++ @as([19]u8, @splat(0)) };
+    const untouched_empty = primitives.Address{ .bytes = [_]u8{0xE1} ++ @as([19]u8, @splat(0)) };
+    const beneficiary = primitives.Address{ .bytes = [_]u8{0xE2} ++ @as([19]u8, @splat(0)) };
 
     const sender_balance: u256 = 1_000_000_000;
     try sm.setBalance(sender, sender_balance);
@@ -1612,10 +1612,10 @@ test "pruneEmptyAccounts deletes touched or new empty accounts and keeps untouch
     var sm = try state_manager.StateManager.init(allocator, null);
     defer sm.deinit();
 
-    const untouched_empty = primitives.Address{ .bytes = [_]u8{0xE1} ++ [_]u8{0} ** 19 };
-    const touched_empty = primitives.Address{ .bytes = [_]u8{0xE2} ++ [_]u8{0} ** 19 };
-    const new_empty = primitives.Address{ .bytes = [_]u8{0xE3} ++ [_]u8{0} ** 19 };
-    const touched_funded = primitives.Address{ .bytes = [_]u8{0xE4} ++ [_]u8{0} ** 19 };
+    const untouched_empty = primitives.Address{ .bytes = [_]u8{0xE1} ++ @as([19]u8, @splat(0)) };
+    const touched_empty = primitives.Address{ .bytes = [_]u8{0xE2} ++ @as([19]u8, @splat(0)) };
+    const new_empty = primitives.Address{ .bytes = [_]u8{0xE3} ++ @as([19]u8, @splat(0)) };
+    const touched_funded = primitives.Address{ .bytes = [_]u8{0xE4} ++ @as([19]u8, @splat(0)) };
 
     try sm.initAccount(untouched_empty, 0);
     try sm.initAccount(touched_empty, 0);
@@ -1665,8 +1665,8 @@ test "buildBlockWithOptions rejects a Prague block without the request predeploy
             .fork = .prague,
             .hardfork_config = hardfork_schedule.MAINNET_CHAIN_CONFIG,
             .withdrawals = &.{},
-            .parent_beacon_block_root = [_]u8{0xbe} ** 32,
-            .parent_hash = [_]u8{0x11} ** 32,
+            .parent_beacon_block_root = @as([32]u8, @splat(0xbe)),
+            .parent_hash = @as([32]u8, @splat(0x11)),
             .require_system_contracts = true,
         };
         try std.testing.expectError(
@@ -1685,8 +1685,8 @@ test "buildBlockWithOptions rejects a Prague block without the request predeploy
 
 test "applyBlockRewards does not overflow near the top of the block number range (R4-07)" {
     const allocator = std.testing.allocator;
-    const miner = primitives.Address{ .bytes = [_]u8{0xa1} ++ [_]u8{0} ** 19 };
-    const ommer_miner = primitives.Address{ .bytes = [_]u8{0xb2} ++ [_]u8{0} ** 19 };
+    const miner = primitives.Address{ .bytes = [_]u8{0xa1} ++ @as([19]u8, @splat(0)) };
+    const ommer_miner = primitives.Address{ .bytes = [_]u8{0xb2} ++ @as([19]u8, @splat(0)) };
     const reward = block_builder.blockRewardWei(.london).?;
     const max = std.math.maxInt(u64);
 
@@ -1768,7 +1768,7 @@ test "StorageTrieCache incremental roots match secure_trie_root across observer 
     sm.journaled_state.storage_cache.observer = cache.observer();
 
     var adapter = host_adapter.HostAdapter{ .state = &sm };
-    const addr = primitives.Address{ .bytes = [_]u8{0x5a} ++ [_]u8{0} ** 19 };
+    const addr = primitives.Address{ .bytes = [_]u8{0x5a} ++ @as([19]u8, @splat(0)) };
 
     // Populate 24 slots (>= 16 incremental threshold) and verify initial root matches full rebuild.
     var slot: u256 = 1;
@@ -1822,8 +1822,8 @@ test "buildBlockWithOptions uses options.fork for EVM execution when hardfork_co
     defer sm.deinit();
     var adapter = host_adapter.HostAdapter{ .state = &sm };
 
-    const sender = primitives.Address{ .bytes = [_]u8{0x01} ++ [_]u8{0} ** 19 };
-    const contract = primitives.Address{ .bytes = [_]u8{0x02} ++ [_]u8{0} ** 19 };
+    const sender = primitives.Address{ .bytes = [_]u8{0x01} ++ @as([19]u8, @splat(0)) };
+    const contract = primitives.Address{ .bytes = [_]u8{0x02} ++ @as([19]u8, @splat(0)) };
     try sm.setBalance(sender, 1_000_000_000);
 
     // Cancun-only transient storage (TSTORE/TLOAD) written to persistent slot 0:
@@ -1913,7 +1913,7 @@ test "validateBlock enforces EIP-7825 on envelope-only Osaka blocks and honors p
     defer allocator.free(ok_raw);
 
     const receipts = [_]primitives.Receipt.Receipt{makeReceipt(.{
-        .logs_bloom = [_]u8{0} ** 256,
+        .logs_bloom = @as([256]u8, @splat(0)),
         .tx_type = .legacy,
         .blob_gas_used = 0,
     })};
@@ -1945,7 +1945,7 @@ test "validateBlock enforces EIP-7825 on envelope-only Osaka blocks and honors p
         .transaction_envelopes = &oversized_envs,
         .receipts = &receipts,
         .withdrawals = &withdrawals,
-        .requests_hash = [_]u8{0x5a} ** 32,
+        .requests_hash = @as([32]u8, @splat(0x5a)),
     }));
 
     const ok_envs = [_]primitives.BlockBody.TransactionData{.{ .raw = ok_raw }};
@@ -1957,7 +1957,7 @@ test "validateBlock enforces EIP-7825 on envelope-only Osaka blocks and honors p
         .transaction_envelopes = &ok_envs,
         .receipts = &receipts,
         .withdrawals = &withdrawals,
-        .requests_hash = [_]u8{0x5a} ** 32,
+        .requests_hash = @as([32]u8, @splat(0x5a)),
         .precomputed_receipts_root = receipts_root,
         .precomputed_logs_bloom = logs_bloom,
     });
@@ -1970,8 +1970,8 @@ test "EIP-161 collectEmptyAccounts and pruneEmptyAccounts treat storage-only acc
     var sm = try state_manager.StateManager.init(allocator, null);
     defer sm.deinit();
 
-    const untouched_storage_only = primitives.Address{ .bytes = [_]u8{0xF1} ++ [_]u8{0} ** 19 };
-    const touched_storage_only = primitives.Address{ .bytes = [_]u8{0xF2} ++ [_]u8{0} ** 19 };
+    const untouched_storage_only = primitives.Address{ .bytes = [_]u8{0xF1} ++ @as([19]u8, @splat(0)) };
+    const touched_storage_only = primitives.Address{ .bytes = [_]u8{0xF2} ++ @as([19]u8, @splat(0)) };
     try sm.setStorage(untouched_storage_only, 1, 42);
     try sm.setStorage(touched_storage_only, 1, 99);
 

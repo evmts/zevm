@@ -6,11 +6,11 @@ const beacon_api = @import("beacon_api.zig");
 /// finality-update regression tests below so they only have to vary the
 /// surrounding finality_branch length.
 fn writeLightClientHeaderJson(json_writer: anytype) !void {
-    const beacon_root = beacon_api.bytesToHex(32, [_]u8{0x01} ** 32);
-    const execution_hash = beacon_api.bytesToHex(32, [_]u8{0x04} ** 32);
-    const execution_fee_recipient = beacon_api.bytesToHex(20, [_]u8{0x05} ** 20);
-    const execution_logs_bloom = beacon_api.bytesToHex(256, [_]u8{0x08} ** 256);
-    const execution_branch = beacon_api.bytesToHex(32, [_]u8{0x0d} ** 32);
+    const beacon_root = beacon_api.bytesToHex(32, @as([32]u8, @splat(0x01)));
+    const execution_hash = beacon_api.bytesToHex(32, @as([32]u8, @splat(0x04)));
+    const execution_fee_recipient = beacon_api.bytesToHex(20, @as([20]u8, @splat(0x05)));
+    const execution_logs_bloom = beacon_api.bytesToHex(256, @as([256]u8, @splat(0x08)));
+    const execution_branch = beacon_api.bytesToHex(32, @as([32]u8, @splat(0x0d)));
 
     try json_writer.writeAll("{\"beacon\":{\"slot\":\"8000000\",\"proposer_index\":\"123\",\"parent_root\":\"");
     try json_writer.writeAll(beacon_root[0..]);
@@ -54,9 +54,9 @@ fn writeFinalityUpdateJson(
     version: ?[]const u8,
     finality_branch_len: usize,
 ) !void {
-    const finality_element = beacon_api.bytesToHex(32, [_]u8{0x77} ** 32);
-    const sync_committee_bits_hex = beacon_api.bytesToHex(64, [_]u8{0xaa} ** 64);
-    const sync_committee_signature_hex = beacon_api.bytesToHex(96, [_]u8{0xbb} ** 96);
+    const finality_element = beacon_api.bytesToHex(32, @as([32]u8, @splat(0x77)));
+    const sync_committee_bits_hex = beacon_api.bytesToHex(64, @as([64]u8, @splat(0xaa)));
+    const sync_committee_signature_hex = beacon_api.bytesToHex(96, @as([96]u8, @splat(0xbb)));
 
     try json_writer.writeAll("{");
     if (version) |v| {
@@ -84,22 +84,22 @@ fn writeFinalityUpdateJson(
 }
 
 test "hexToBytes parses 20/32/48/96 byte values" {
-    const value_20 = [_]u8{0x11} ** 20;
+    const value_20 = @as([20]u8, @splat(0x11));
     const value_20_hex = beacon_api.bytesToHex(20, value_20);
     const parsed_20 = try beacon_api.hexToBytes(20, value_20_hex[0..]);
     try std.testing.expectEqualSlices(u8, &value_20, &parsed_20);
 
-    const value_32 = [_]u8{0x22} ** 32;
+    const value_32 = @as([32]u8, @splat(0x22));
     const value_32_hex = beacon_api.bytesToHex(32, value_32);
     const parsed_32 = try beacon_api.hexToBytes(32, value_32_hex[0..]);
     try std.testing.expectEqualSlices(u8, &value_32, &parsed_32);
 
-    const value_48 = [_]u8{0x33} ** 48;
+    const value_48 = @as([48]u8, @splat(0x33));
     const value_48_hex = beacon_api.bytesToHex(48, value_48);
     const parsed_48 = try beacon_api.hexToBytes(48, value_48_hex[0..]);
     try std.testing.expectEqualSlices(u8, &value_48, &parsed_48);
 
-    const value_96 = [_]u8{0x44} ** 96;
+    const value_96 = @as([96]u8, @splat(0x44));
     const value_96_hex = beacon_api.bytesToHex(96, value_96);
     const parsed_96 = try beacon_api.hexToBytes(96, value_96_hex[0..]);
     try std.testing.expectEqualSlices(u8, &value_96, &parsed_96);
@@ -123,7 +123,7 @@ test "url building for genesis header bootstrap updates finality and optimistic 
         .endpoint_url = "https://ethereum.operationsolarstorm.org/",
     };
 
-    const checkpoint = [_]u8{0xaa} ** 32;
+    const checkpoint = @as([32]u8, @splat(0xaa));
     const checkpoint_hex = beacon_api.bytesToHex(32, checkpoint);
 
     const genesis_url = try client.buildGenesisUrl(std.testing.allocator);
@@ -176,8 +176,8 @@ test "url building for genesis header bootstrap updates finality and optimistic 
 }
 
 test "parse genesis and header responses" {
-    const root = beacon_api.bytesToHex(32, [_]u8{0x4b} ** 32);
-    const header_root = beacon_api.bytesToHex(32, [_]u8{0xaa} ** 32);
+    const root = beacon_api.bytesToHex(32, @as([32]u8, @splat(0x4b)));
+    const header_root = beacon_api.bytesToHex(32, @as([32]u8, @splat(0xaa)));
 
     var genesis_json = std.Io.Writer.Allocating.init(std.testing.allocator);
     defer genesis_json.deinit();
@@ -189,7 +189,7 @@ test "parse genesis and header responses" {
 
     const genesis = try beacon_api.parseGenesisResponse(std.testing.allocator, genesis_body);
     try std.testing.expectEqual(@as(u64, 1_606_824_023), genesis.genesis_time);
-    try std.testing.expectEqualSlices(u8, &([_]u8{0x4b} ** 32), &genesis.genesis_validators_root);
+    try std.testing.expectEqualSlices(u8, &(@as([32]u8, @splat(0x4b))), &genesis.genesis_validators_root);
 
     var header_json = std.Io.Writer.Allocating.init(std.testing.allocator);
     defer header_json.deinit();
@@ -201,7 +201,7 @@ test "parse genesis and header responses" {
 
     const header = try beacon_api.parseHeaderResponse(std.testing.allocator, header_body);
     try std.testing.expectEqual(@as(u64, 12_345), header.slot);
-    try std.testing.expectEqualSlices(u8, &([_]u8{0xaa} ** 32), &header.root);
+    try std.testing.expectEqualSlices(u8, &(@as([32]u8, @splat(0xaa))), &header.root);
 }
 
 test "parse genesis and header responses reject malformed startup payloads" {
@@ -239,28 +239,28 @@ test "parse genesis and header responses reject malformed startup payloads" {
 }
 
 test "parse optimistic update json response" {
-    const beacon_parent_root = beacon_api.bytesToHex(32, [_]u8{0x01} ** 32);
-    const beacon_state_root = beacon_api.bytesToHex(32, [_]u8{0x02} ** 32);
-    const beacon_body_root = beacon_api.bytesToHex(32, [_]u8{0x03} ** 32);
+    const beacon_parent_root = beacon_api.bytesToHex(32, @as([32]u8, @splat(0x01)));
+    const beacon_state_root = beacon_api.bytesToHex(32, @as([32]u8, @splat(0x02)));
+    const beacon_body_root = beacon_api.bytesToHex(32, @as([32]u8, @splat(0x03)));
 
-    const execution_parent_hash = beacon_api.bytesToHex(32, [_]u8{0x04} ** 32);
-    const execution_fee_recipient = beacon_api.bytesToHex(20, [_]u8{0x05} ** 20);
-    const execution_state_root = beacon_api.bytesToHex(32, [_]u8{0x06} ** 32);
-    const execution_receipts_root = beacon_api.bytesToHex(32, [_]u8{0x07} ** 32);
-    const execution_logs_bloom = beacon_api.bytesToHex(256, [_]u8{0x08} ** 256);
-    const execution_prev_randao = beacon_api.bytesToHex(32, [_]u8{0x09} ** 32);
-    const execution_block_hash = beacon_api.bytesToHex(32, [_]u8{0x0a} ** 32);
-    const execution_transactions_root = beacon_api.bytesToHex(32, [_]u8{0x0b} ** 32);
-    const execution_withdrawals_root = beacon_api.bytesToHex(32, [_]u8{0x0c} ** 32);
+    const execution_parent_hash = beacon_api.bytesToHex(32, @as([32]u8, @splat(0x04)));
+    const execution_fee_recipient = beacon_api.bytesToHex(20, @as([20]u8, @splat(0x05)));
+    const execution_state_root = beacon_api.bytesToHex(32, @as([32]u8, @splat(0x06)));
+    const execution_receipts_root = beacon_api.bytesToHex(32, @as([32]u8, @splat(0x07)));
+    const execution_logs_bloom = beacon_api.bytesToHex(256, @as([256]u8, @splat(0x08)));
+    const execution_prev_randao = beacon_api.bytesToHex(32, @as([32]u8, @splat(0x09)));
+    const execution_block_hash = beacon_api.bytesToHex(32, @as([32]u8, @splat(0x0a)));
+    const execution_transactions_root = beacon_api.bytesToHex(32, @as([32]u8, @splat(0x0b)));
+    const execution_withdrawals_root = beacon_api.bytesToHex(32, @as([32]u8, @splat(0x0c)));
 
-    const execution_branch_0 = beacon_api.bytesToHex(32, [_]u8{0x0d} ** 32);
-    const execution_branch_1 = beacon_api.bytesToHex(32, [_]u8{0x0e} ** 32);
-    const execution_branch_2 = beacon_api.bytesToHex(32, [_]u8{0x0f} ** 32);
-    const execution_branch_3 = beacon_api.bytesToHex(32, [_]u8{0x10} ** 32);
+    const execution_branch_0 = beacon_api.bytesToHex(32, @as([32]u8, @splat(0x0d)));
+    const execution_branch_1 = beacon_api.bytesToHex(32, @as([32]u8, @splat(0x0e)));
+    const execution_branch_2 = beacon_api.bytesToHex(32, @as([32]u8, @splat(0x0f)));
+    const execution_branch_3 = beacon_api.bytesToHex(32, @as([32]u8, @splat(0x10)));
 
-    const sync_committee_bits = [_]u8{0xaa} ** 64;
+    const sync_committee_bits = @as([64]u8, @splat(0xaa));
     const sync_committee_bits_hex = beacon_api.bytesToHex(64, sync_committee_bits);
-    const sync_committee_signature = [_]u8{0xbb} ** 96;
+    const sync_committee_signature = @as([96]u8, @splat(0xbb));
     const sync_committee_signature_hex = beacon_api.bytesToHex(96, sync_committee_signature);
 
     var json_builder = std.Io.Writer.Allocating.init(std.testing.allocator);

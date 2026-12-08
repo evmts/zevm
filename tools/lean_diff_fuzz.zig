@@ -42,8 +42,8 @@ const cells_per_ext_blob: usize = 128;
 
 const EvmType = guillotine_mini.Evm(.{});
 
-const contract_address: primitives.Address = .{ .bytes = [_]u8{0xc0} ** 20 };
-const caller_address: primitives.Address = .{ .bytes = [_]u8{0xca} ** 20 };
+const contract_address: primitives.Address = .{ .bytes = @as([20]u8, @splat(0xc0)) };
+const caller_address: primitives.Address = .{ .bytes = @as([20]u8, @splat(0xca)) };
 
 const NamedFork = struct {
     name: []const u8,
@@ -109,6 +109,7 @@ const DomainStats = struct {
 
 const LeanProcess = struct {
     child: std.process.Child,
+    io: std.Io,
     buffer: std.ArrayList(u8) = .empty,
     consumed: usize = 0,
 
@@ -117,7 +118,7 @@ const LeanProcess = struct {
     fn ask(self: *LeanProcess, allocator: std.mem.Allocator, request_line: []const u8) ![]const u8 {
         const stdin = self.child.stdin orelse return error.LeanStdinClosed;
         const stdout = self.child.stdout orelse return error.LeanStdoutClosed;
-        try stdin.writeAll(request_line);
+        try stdin.writeStreamingAll(self.io, request_line);
 
         if (self.consumed > 0) {
             const rest = self.buffer.items.len - self.consumed;
@@ -128,14 +129,16 @@ const LeanProcess = struct {
 
         var scan_from: usize = 0;
         while (true) {
-            if (std.mem.indexOfScalarPos(u8, self.buffer.items, scan_from, '\n')) |newline| {
+            if (std.mem.findScalarPos(u8, self.buffer.items, scan_from, '\n')) |newline| {
                 self.consumed = newline + 1;
-                return std.mem.trimRight(u8, self.buffer.items[0..newline], "\r ");
+                return std.mem.trimEnd(u8, self.buffer.items[0..newline], "\r ");
             }
             scan_from = self.buffer.items.len;
             var chunk: [4096]u8 = undefined;
-            const read_len = try stdout.read(&chunk);
-            if (read_len == 0) return error.LeanSpecExited;
+            const read_len = stdout.readStreaming(self.io, &.{&chunk}) catch |err| switch (err) {
+                error.EndOfStream => return error.LeanSpecExited,
+                else => return err,
+            };
             try self.buffer.appendSlice(allocator, chunk[0..read_len]);
         }
     }
@@ -1492,7 +1495,7 @@ const usage =
     \\
 ;
 
-fn parseOptions(args: []const [:0]u8) !Options {
+fn parseOptions(args: []const [:0]const u8) !Options {
     var lean_bin: ?[]const u8 = null;
     var options = Options{ .lean_bin = "" };
     var index: usize = 1;
@@ -1522,20 +1525,20 @@ fn parseOptions(args: []const [:0]u8) !Options {
     return options;
 }
 
-fn printOut(allocator: std.mem.Allocator, comptime format: []const u8, args: anytype) !void {
+fn printOut(io: std.Io, allocator: std.mem.Allocator, comptime format: []const u8, args: anytype) !void {
     const text = try std.fmt.allocPrint(allocator, format, args);
     defer allocator.free(text);
-    try std.fs.File.stdout().writeAll(text);
+    try std.Io.File.stdout().writeStreamingAll(io, text);
 }
 
 fn clip(text: []const u8) []const u8 {
     return text[0..@min(text.len, report_request_limit)];
 }
 
-pub fn main() !void {
+pub fn main(init: std.process.Init) !void {
+    const io = init.io;
     const gpa = std.heap.page_allocator;
-    const args = try std.process.argsAlloc(gpa);
-    defer std.process.argsFree(gpa, args);
+    const args = try init.minimal.args.toSlice(init.arena.allocator());
 
     const options = parseOptions(args) catch |err| {
         if (err != error.HelpRequested) std.debug.print("lean-diff-fuzz: {s}\n\n", .{@errorName(err)});
@@ -1544,14 +1547,18 @@ pub fn main() !void {
     };
 
     const lean_argv = [_][]const u8{options.lean_bin};
-    var lean = LeanProcess{ .child = std.process.Child.init(&lean_argv, gpa) };
-    lean.child.stdin_behavior = .Pipe;
-    lean.child.stdout_behavior = .Pipe;
-    lean.child.stderr_behavior = .Inherit;
-    lean.child.spawn() catch |err| {
-        std.debug.print("lean-diff-fuzz: cannot spawn {s}: {s}\n", .{ options.lean_bin, @errorName(err) });
-        std.process.exit(2);
+    var lean: LeanProcess = .{
+        .io = io,
+        .child = std.process.spawn(io, .{
+            .argv = &lean_argv,
+            .stdin = .pipe,
+            .stdout = .pipe,
+        }) catch |err| {
+            std.debug.print("lean-diff-fuzz: cannot spawn {s}: {s}\n", .{ options.lean_bin, @errorName(err) });
+            std.process.exit(2);
+        },
     };
+    defer lean.child.kill(io);
 
     var prng = std.Random.DefaultPrng.init(options.seed);
     var fuzzer = Fuzzer{ .random = prng.random(), .skip_blob_wrappers = options.skip_blob_wrappers };
@@ -1559,14 +1566,14 @@ pub fn main() !void {
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
 
-    try printOut(gpa, "lean-diff-fuzz: seed=0x{x} cases/domain={d} lean={s}\n", .{ options.seed, options.cases, options.lean_bin });
+    try printOut(io, gpa, "lean-diff-fuzz: seed=0x{x} cases/domain={d} lean={s}\n", .{ options.seed, options.cases, options.lean_bin });
 
-    var stats = [_]DomainStats{.{}} ** domains.len;
-    var timer = try std.time.Timer.start();
+    var stats = @as([domains.len]DomainStats, @splat(.{}));
+    const started_ns = std.Io.Clock.awake.now(io).nanoseconds;
 
     for (domains, 0..) |domain, domain_index| {
-        const domain_start_ns = timer.read();
-        defer stats[domain_index].elapsed_ms = (timer.read() - domain_start_ns) / std.time.ns_per_ms;
+        const domain_start_ns = std.Io.Clock.awake.now(io).nanoseconds;
+        defer stats[domain_index].elapsed_ms = @intCast(@divTrunc(std.Io.Clock.awake.now(io).nanoseconds - domain_start_ns, std.time.ns_per_ms));
         for (0..options.cases) |case_index| {
             _ = arena_state.reset(.retain_capacity);
             const arena = arena_state.allocator();
@@ -1601,29 +1608,29 @@ pub fn main() !void {
 
     // Closing stdin is the EOF that makes the spec exit 0.
     if (lean.child.stdin) |stdin| {
-        stdin.close();
+        stdin.close(io);
         lean.child.stdin = null;
     }
-    const term = try lean.child.wait();
-    const lean_exited_cleanly = term == .Exited and term.Exited == 0;
+    const term = try lean.child.wait(io);
+    const lean_exited_cleanly = term == .exited and term.exited == 0;
 
     var total = DomainStats{};
-    try printOut(gpa, "\n{s:<14} {s:>8} {s:>8} {s:>10} {s:>9}\n", .{ "domain", "cases", "pass", "divergent", "ms" });
+    try printOut(io, gpa, "\n{s:<14} {s:>8} {s:>8} {s:>10} {s:>9}\n", .{ "domain", "cases", "pass", "divergent", "ms" });
     for (domains, stats) |domain, domain_stats| {
-        try printOut(gpa, "{s:<14} {d:>8} {d:>8} {d:>10} {d:>9}\n", .{ domain.name, domain_stats.cases, domain_stats.passed, domain_stats.diverged, domain_stats.elapsed_ms });
+        try printOut(io, gpa, "{s:<14} {d:>8} {d:>8} {d:>10} {d:>9}\n", .{ domain.name, domain_stats.cases, domain_stats.passed, domain_stats.diverged, domain_stats.elapsed_ms });
         total.cases += domain_stats.cases;
         total.passed += domain_stats.passed;
         total.diverged += domain_stats.diverged;
     }
-    try printOut(gpa, "{s:<14} {d:>8} {d:>8} {d:>10} {d:>9}\n", .{ "TOTAL", total.cases, total.passed, total.diverged, timer.read() / std.time.ns_per_ms });
+    try printOut(io, gpa, "{s:<14} {d:>8} {d:>8} {d:>10} {d:>9}\n", .{ "TOTAL", total.cases, total.passed, total.diverged, @divTrunc(std.Io.Clock.awake.now(io).nanoseconds - started_ns, std.time.ns_per_ms) });
 
     if (!lean_exited_cleanly) {
-        try printOut(gpa, "FAIL: the Lean spec process did not exit 0 on EOF\n", .{});
+        try printOut(io, gpa, "FAIL: the Lean spec process did not exit 0 on EOF\n", .{});
         std.process.exit(2);
     }
     if (total.diverged != 0) {
-        try printOut(gpa, "FAIL: {d} divergence(s) between zevm and the Lean spec\n", .{total.diverged});
+        try printOut(io, gpa, "FAIL: {d} divergence(s) between zevm and the Lean spec\n", .{total.diverged});
         std.process.exit(1);
     }
-    try printOut(gpa, "PASS: zevm agrees with the Lean spec on all {d} cases\n", .{total.cases});
+    try printOut(io, gpa, "PASS: zevm agrees with the Lean spec on all {d} cases\n", .{total.cases});
 }

@@ -1,4 +1,5 @@
 const std = @import("std");
+const byte_input = @import("byte_input.zig");
 const primitives = @import("primitives");
 const jsonrpc = @import("jsonrpc");
 const mpt_proof = @import("../mpt_proof.zig");
@@ -51,7 +52,7 @@ fn fuzzMptSecureProof(_: void, input: []const u8) anyerror!void {
             break :blk v;
         } else 1;
 
-        var raw_val = [_]u8{0} ** 33;
+        var raw_val = @as([33]u8, @splat(0));
         const avail_v = @min(raw_len, input.len -| cursor);
         if (avail_v > 0) {
             @memcpy(raw_val[0..avail_v], input[cursor .. cursor + avail_v]);
@@ -110,7 +111,7 @@ fn fuzzMptSecureProof(_: void, input: []const u8) anyerror!void {
     ) catch false));
 
     // Non-inclusion proof for an absent key MUST produce the same root and reject any non-empty value!
-    const absent_key = [_]u8{0xff} ** 32;
+    const absent_key = @as([32]u8, @splat(0xff));
     var absent_proof = try mpt_proof.secureProof(allocator, keys[0..actual_count], vals[0..actual_count], &absent_key);
     defer absent_proof.deinit(allocator);
     try std.testing.expectEqual(expected_root, absent_proof.root);
@@ -125,11 +126,11 @@ fn fuzzMptSecureProof(_: void, input: []const u8) anyerror!void {
 
 test "fuzz: mpt_proof.secureProof root and EIP-1186 verification agree with TrieHash across arbitrary tries" {
     try fuzzMptSecureProof({}, "");
-    try std.testing.fuzz({}, fuzzMptSecureProof, .{ .corpus = &.{
+    try byte_input.fuzz({}, fuzzMptSecureProof, .{ .corpus = &.{
         "\x00\x14\x01\x42",
         "\x01\x14\x01\xaa\x14\x01\xbb",
         "\x05\x01\x01\x02\x01\x01\x03\x01\x01\x04\x01\x01\x05\x01\x01\x06\x01\x01\x07",
-        "\x0f" ++ "\x1f\x20" ** 16,
+        "\x0f" ++ (std.mem.asBytes(&@as([16][2]u8, @splat("\x1f\x20".*)))),
     } });
 }
 
@@ -202,7 +203,7 @@ fn fuzzBlobKzgVerifier(_: void, input: []const u8) anyerror!void {
     defer allocator.destroy(sidecar);
 
     @memset(&sidecar.blob, 0);
-    const infinity = [_]u8{0xc0} ++ [_]u8{0} ** 47;
+    const infinity = [_]u8{0xc0} ++ @as([47]u8, @splat(0));
     sidecar.commitment = infinity;
 
     const mode: u8 = if (input.len > 0) input[0] & 3 else 0;
@@ -231,7 +232,7 @@ fn fuzzBlobKzgVerifier(_: void, input: []const u8) anyerror!void {
         },
         1 => {
             // Arbitrary commitment & v0 proof bytes with sparse blob mutations.
-            sidecar.proofs = .{ .blob = [_]u8{0} ** 48 };
+            sidecar.proofs = .{ .blob = @as([48]u8, @splat(0)) };
             const c_len: usize = @min(@as(usize, 48), payload.len);
             @memcpy(sidecar.commitment[0..c_len], payload[0..c_len]);
             if (payload.len > 48) {
@@ -248,7 +249,7 @@ fn fuzzBlobKzgVerifier(_: void, input: []const u8) anyerror!void {
         },
         else => {
             // PeerDAS v1 cell proofs: valid zero-poly or mutated cell proof / blob byte.
-            sidecar.proofs = .{ .cells = [_][48]u8{infinity} ** transaction_encoding.CELLS_PER_EXT_BLOB };
+            sidecar.proofs = .{ .cells = @as([transaction_encoding.CELLS_PER_EXT_BLOB][48]u8, @splat(infinity)) };
             if (payload.len >= 3) {
                 const target = payload[0] % 3;
                 const delta = if (payload[1] == 0) @as(u8, 1) else payload[1];
@@ -272,13 +273,13 @@ fn fuzzBlobKzgVerifier(_: void, input: []const u8) anyerror!void {
 
 test "fuzz: blob_kzg.Verifier v0 blob and v1 PeerDAS cell proof verification on arbitrary mutations" {
     defer shared_kzg_verifier.deinit();
-    try std.testing.fuzz({}, fuzzBlobKzgVerifier, .{ .corpus = &.{
+    try byte_input.fuzz({}, fuzzBlobKzgVerifier, .{ .corpus = &.{
         "\x00",
         "\x00\x00\x01\x1f",
         "\x00\x00\x01\x00\x01\xff\xff",
         "\x00\x01\x01\x00",
         "\x00\x02\x01\x00",
-        "\x01" ++ "\xff" ** 100,
+        "\x01" ++ (&@as([100]u8, @splat("\xff"[0]))),
         "\x02",
         "\x02\x00\x01\x1f",
         "\x02\x00\x01\x00\x01\x00\x42",
@@ -293,10 +294,10 @@ fn fuzzExecutionFixtureRpc(_: void, input: []const u8) anyerror!void {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    try tmp.dir.makePath("eth_call");
-    try tmp.dir.writeFile(.{ .sub_path = "eth_call/case.io", .data = input });
+    try tmp.dir.createDirPath(std.testing.io, "eth_call");
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "eth_call/case.io", .data = input });
 
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     const maybe_cache = execution_fixture_rpc.Cache.loadFromTestsDir(allocator, dir_path) catch |err| {
@@ -325,7 +326,7 @@ fn fuzzExecutionFixtureRpc(_: void, input: []const u8) anyerror!void {
 
 test "fuzz: execution_fixture_rpc.Cache .io fixture parsing and matching on arbitrary bytes" {
     try fuzzExecutionFixtureRpc({}, "");
-    try std.testing.fuzz({}, fuzzExecutionFixtureRpc, .{ .corpus = &.{
+    try byte_input.fuzz({}, fuzzExecutionFixtureRpc, .{ .corpus = &.{
         ">> {\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"eth_call\"}\n<< {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":\"0x\"}\n",
         ">> {\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"eth_call\",\"params\":[]}\n<< {\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32000,\"message\":\"reverted\"}}\n",
         ">> {\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"eth_call\"}\n",

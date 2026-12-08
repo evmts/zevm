@@ -1,5 +1,7 @@
 //! Discovery v4 tests: EIP-8 forward-compatibility vectors, codec roundtrips, and UDP loopback.
 const std = @import("std");
+const native_net = @import("../platform/native/net.zig");
+const native_io = @import("../platform/native/io.zig");
 const discv4 = @import("discv4.zig");
 const ecies = @import("ecies.zig");
 const table_mod = @import("discv4_table.zig");
@@ -55,7 +57,7 @@ const neighbors =
 
 fn hexKey(comptime hex: []const u8) [hex.len / 2]u8 {
     var out: [hex.len / 2]u8 = undefined;
-    _ = std.fmt.hexToBytes(&out, hex) catch return [_]u8{0} ** (hex.len / 2);
+    _ = std.fmt.hexToBytes(&out, hex) catch return @as([(hex.len / 2)]u8, @splat(0));
     return out;
 }
 
@@ -136,13 +138,13 @@ test "p2p discv4 packet codec roundtrip for each type" {
     const here: discv4.Endpoint = .{ .ip = .{ .v4 = .{ 10, 0, 0, 1 } }, .udp_port = 30303, .tcp_port = 30304 };
     const there: discv4.Endpoint = .{ .ip = .{ .v6 = ipv6_a }, .udp_port = 1, .tcp_port = 0 };
     const nodes = [_]discv4.Node{
-        .{ .endpoint = here, .id = [_]u8{1} ** 64 },
-        .{ .endpoint = there, .id = [_]u8{2} ** 64 },
+        .{ .endpoint = here, .id = @as([64]u8, @splat(1)) },
+        .{ .endpoint = there, .id = @as([64]u8, @splat(2)) },
     };
     const packets = [_]discv4.Packet{
         .{ .ping = .{ .from = here, .to = there, .expiration = 99, .enr_seq = 7 } },
-        .{ .pong = .{ .to = there, .ping_hash = [_]u8{0xaa} ** 32, .expiration = 100 } },
-        .{ .find_node = .{ .target = [_]u8{0x55} ** 64, .expiration = 101 } },
+        .{ .pong = .{ .to = there, .ping_hash = @as([32]u8, @splat(0xaa)), .expiration = 100 } },
+        .{ .find_node = .{ .target = @as([64]u8, @splat(0x55)), .expiration = 101 } },
         .{ .neighbors = .{ .nodes = &nodes, .expiration = 102 } },
     };
     for (packets) |packet| {
@@ -166,7 +168,7 @@ test "p2p discv4 decode rejects bad hash, signature, type, and size" {
     try std.testing.expectError(error.InvalidHash, discv4.decodePacket(allocator, &bytes));
     bytes[0] ^= 1;
     const key = hexKey(vector_key);
-    const find: discv4.Packet = .{ .find_node = .{ .target = [_]u8{0} ** 64, .expiration = 1 } };
+    const find: discv4.Packet = .{ .find_node = .{ .target = @as([64]u8, @splat(0)), .expiration = 1 } };
     const ping = try discv4.encodePacket(allocator, key, find);
     defer allocator.free(ping);
     ping[97] = 0x09;
@@ -195,7 +197,7 @@ fn pollUntil(service: *discv4.Service, kind: discv4.EventKind) !discv4.Event {
 test "p2p discv4 udp loopback ping, pong, findnode, neighbors" {
     const allocator = std.testing.allocator;
     var prng = std.Random.DefaultPrng.init(4);
-    const loopback = try std.net.Address.parseIp4("127.0.0.1", 0);
+    const loopback = try native_net.Address.parseIp4("127.0.0.1", 0);
     var a = try discv4.Service.bind(allocator, try ecies.randomPrivateKey(prng.random()), loopback);
     defer a.deinit();
     var b = try discv4.Service.bind(allocator, try ecies.randomPrivateKey(prng.random()), loopback);
@@ -229,7 +231,7 @@ test "p2p discv4 udp loopback ping, pong, findnode, neighbors" {
 test "p2p discv4 findnode from unproven sender is ignored" {
     const allocator = std.testing.allocator;
     var prng = std.Random.DefaultPrng.init(5);
-    const loopback = try std.net.Address.parseIp4("127.0.0.1", 0);
+    const loopback = try native_net.Address.parseIp4("127.0.0.1", 0);
     var a = try discv4.Service.bind(allocator, try ecies.randomPrivateKey(prng.random()), loopback);
     defer a.deinit();
     var b = try discv4.Service.bind(allocator, try ecies.randomPrivateKey(prng.random()), loopback);
@@ -242,7 +244,7 @@ test "p2p discv4 findnode from unproven sender is ignored" {
 test "p2p discv4 rejects zero ping_hash pong replay after consuming a legitimate pong" {
     const allocator = std.testing.allocator;
     var prng = std.Random.DefaultPrng.init(6);
-    const loopback = try std.net.Address.parseIp4("127.0.0.1", 0);
+    const loopback = try native_net.Address.parseIp4("127.0.0.1", 0);
     var a = try discv4.Service.bind(allocator, try ecies.randomPrivateKey(prng.random()), loopback);
     defer a.deinit();
     var b = try discv4.Service.bind(allocator, try ecies.randomPrivateKey(prng.random()), loopback);
@@ -258,12 +260,12 @@ test "p2p discv4 rejects zero ping_hash pong replay after consuming a legitimate
     // Attacker sends a Pong with ping_hash = 0x00..00 attempting to match a cleared slot.
     const spoofed = try discv4.encodePacket(allocator, attacker.private_key, .{ .pong = .{
         .to = a.endpoint,
-        .ping_hash = [_]u8{0} ** 32,
-        .expiration = @as(u64, @intCast(@max(std.time.timestamp(), 0))) + 20,
+        .ping_hash = @as([32]u8, @splat(0)),
+        .expiration = @as(u64, @intCast(@max(native_io.timestamp(), 0))) + 20,
     } });
     defer allocator.free(spoofed);
-    const target_addr = std.net.Address.initIp4(.{ 127, 0, 0, 1 }, a.endpoint.udp_port);
-    _ = try std.posix.sendto(attacker.socket, spoofed, 0, &target_addr.any, target_addr.getOsSockLen());
+    const target_addr = native_net.Address.initIp4(.{ 127, 0, 0, 1 }, a.endpoint.udp_port);
+    try native_net.sendTo(attacker.socket, target_addr, spoofed);
 
     const event = try pollUntil(&a, .rejected);
     try std.testing.expectEqualSlices(u8, &attacker.public_key, &event.sender);

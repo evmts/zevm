@@ -6,6 +6,7 @@
 //! forks, storage wipes, reorgs, `flushTo`, retention pruning, and cold reopens,
 //! verifying exact parity for head state AND O(log N) historical queries.
 const std = @import("std");
+const byte_input = @import("byte_input.zig");
 const kv_mod = @import("../platform/kv.zig");
 const flat = @import("../flat/root.zig");
 const codec = flat.codec;
@@ -44,7 +45,7 @@ const ByteCursor = struct {
     }
 
     fn nextBytes(self: *ByteCursor, comptime N: usize) [N]u8 {
-        var out = [_]u8{0} ** N;
+        var out = @as([N]u8, @splat(0));
         for (&out) |*dst| dst.* = self.nextByte() orelse break;
         return out;
     }
@@ -164,7 +165,7 @@ pub fn runReadCache(allocator: std.mem.Allocator, input: []const u8) !void {
     while (step < 48) : (step += 1) {
         const op = cur.nextByte() orelse break;
         const id: u8 = (cur.nextByte() orelse 0) % 8;
-        var h = [_]u8{0} ** 32;
+        var h = @as([32]u8, @splat(0));
         h[0] = id;
         switch (op % 6) {
             0 => try cache.accounts.put(h, .{ .nonce = op, .balance = id }),
@@ -197,8 +198,8 @@ const max_slots = 4;
 const max_nodes = 18;
 
 const WorldSnapshot = struct {
-    accounts: [max_accts]?codec.AccountRecord = [_]?codec.AccountRecord{null} ** max_accts,
-    slots: [max_accts][max_slots]u256 = [_][max_slots]u256{[_]u256{0} ** max_slots} ** max_accts,
+    accounts: [max_accts]?codec.AccountRecord = @as([max_accts]?codec.AccountRecord, @splat(null)),
+    slots: [max_accts][max_slots]u256 = @as([max_accts][max_slots]u256, @splat(@as([max_slots]u256, @splat(0)))),
 };
 
 const ForkNode = struct {
@@ -210,7 +211,7 @@ const ForkNode = struct {
 };
 
 fn testAddr(idx: usize) [20]u8 {
-    var out = [_]u8{0} ** 20;
+    var out = @as([20]u8, @splat(0));
     out[0] = @intCast(0x10 + idx);
     out[19] = @intCast(idx + 1);
     return out;
@@ -261,7 +262,7 @@ pub fn runLayerTreeAndHistoryModel(allocator: std.mem.Allocator, input: []const 
     try nodes.append(allocator, .{
         .parent_idx = null,
         .number = 0,
-        .hash = [_]u8{0} ** 32,
+        .hash = @as([32]u8, @splat(0)),
         .world = .{},
     });
 
@@ -286,7 +287,7 @@ pub fn runLayerTreeAndHistoryModel(allocator: std.mem.Allocator, input: []const 
             try db.flushTo(nodes.items[target_idx].hash, false);
 
             // Mark every non-descendant of target_idx as pruned (matching LayerTree.pruneTo).
-            var is_kept = [_]bool{false} ** max_nodes;
+            var is_kept = @as([max_nodes]bool, @splat(false));
             is_kept[target_idx] = true;
             for (nodes.items, 0..) |_, idx| {
                 if (nodes.items[idx].pruned) continue;
@@ -348,7 +349,7 @@ pub fn runLayerTreeAndHistoryModel(allocator: std.mem.Allocator, input: []const 
         const parent_idx = live[(cur.nextByte() orelse 0) % live_count];
         const parent = nodes.items[parent_idx];
 
-        var bhash = [_]u8{0} ** 32;
+        var bhash = @as([32]u8, @splat(0));
         std.mem.writeInt(u64, bhash[0..8], next_hash_id, .big);
         next_hash_id += 1;
         var sroot = bhash;
@@ -473,15 +474,15 @@ pub fn runColdReopenParity(allocator: std.mem.Allocator, input: []const u8) !voi
     defer mem.deinit();
 
     var cur = ByteCursor{ .data = input };
-    var expected: [6]WorldSnapshot = [_]WorldSnapshot{.{}} ** 6;
-    var last_hash = [_]u8{0} ** 32;
+    var expected: [6]WorldSnapshot = @as([6]WorldSnapshot, @splat(.{}));
+    var last_hash = @as([32]u8, @splat(0));
     const block_count: usize = 1 + ((cur.nextByte() orelse 0) % 5);
 
     {
         var db = try flat.FlatDb.open(allocator, mem.backend(), .{ .cache_bytes = 1024 });
         defer db.deinit();
         for (1..block_count + 1) |bn| {
-            var bhash = [_]u8{0} ** 32;
+            var bhash = @as([32]u8, @splat(0));
             bhash[0] = @intCast(bn);
             var layer = flat.BlockLayer.init(allocator, bn, bhash, last_hash, bhash);
             var pushed = false;
@@ -530,7 +531,7 @@ pub fn runColdReopenParity(allocator: std.mem.Allocator, input: []const u8) !voi
 // ---------------------------------------------------------------------------
 
 test "fuzz: FlatDb account and slot codecs round-trip and reject corrupt RLP" {
-    try std.testing.fuzz({}, struct {
+    try byte_input.fuzz({}, struct {
         fn f(_: void, input: []const u8) !void {
             try runCodecs(std.testing.allocator, input);
         }
@@ -538,15 +539,15 @@ test "fuzz: FlatDb account and slot codecs round-trip and reject corrupt RLP" {
 }
 
 test "fuzz: FlatDb key encoding injectivity, prefixEnd32, and history key ordering" {
-    try std.testing.fuzz({}, struct {
+    try byte_input.fuzz({}, struct {
         fn f(_: void, input: []const u8) !void {
             try runKeysAndOrdering(std.testing.allocator, input);
         }
-    }.f, .{ .corpus = &.{ "", "\xff" ** 64, "\x00" ** 64 } });
+    }.f, .{ .corpus = &.{ "", (&@as([64]u8, @splat("\xff"[0]))), (&@as([64]u8, @splat("\x00"[0]))) } });
 }
 
 test "fuzz: FlatDb BoundedLru and CodeCache byte-budget invariants" {
-    try std.testing.fuzz({}, struct {
+    try byte_input.fuzz({}, struct {
         fn f(_: void, input: []const u8) !void {
             try runReadCache(std.testing.allocator, input);
         }
@@ -554,7 +555,7 @@ test "fuzz: FlatDb BoundedLru and CodeCache byte-budget invariants" {
 }
 
 test "fuzz: FlatDb LayerTree branching forks, reorgs, wipes, and flushTo match ReferenceOracle" {
-    try std.testing.fuzz({}, struct {
+    try byte_input.fuzz({}, struct {
         fn f(_: void, input: []const u8) !void {
             try runLayerTreeAndHistoryModel(std.testing.allocator, input);
         }
@@ -562,23 +563,23 @@ test "fuzz: FlatDb LayerTree branching forks, reorgs, wipes, and flushTo match R
 }
 
 test "fuzz: FlatDb history retention pruning computeHistoryFloor and historyCovers invariants" {
-    try std.testing.fuzz({}, struct {
+    try byte_input.fuzz({}, struct {
         fn f(_: void, input: []const u8) !void {
             try runHistoryFloorMath(std.testing.allocator, input);
         }
-    }.f, .{ .corpus = &.{ "", "\x00" ** 25, "\xff" ** 25 } });
+    }.f, .{ .corpus = &.{ "", (&@as([25]u8, @splat("\x00"[0]))), (&@as([25]u8, @splat("\xff"[0]))) } });
 }
 
 test "fuzz: FlatDb PersistedMarker encode/decode round-trip and length rejection" {
-    try std.testing.fuzz({}, struct {
+    try byte_input.fuzz({}, struct {
         fn f(_: void, input: []const u8) !void {
             try runPersistedMarker(std.testing.allocator, input);
         }
-    }.f, .{ .corpus = &.{ "", "\x00" ** 72, "\x01" ** 71, "\x02" ** 73 } });
+    }.f, .{ .corpus = &.{ "", (&@as([72]u8, @splat("\x00"[0]))), (&@as([71]u8, @splat("\x01"[0]))), (&@as([73]u8, @splat("\x02"[0]))) } });
 }
 
 test "fuzz: FlatDb cold reopen preserves exact head and historical state after arbitrary flushes" {
-    try std.testing.fuzz({}, struct {
+    try byte_input.fuzz({}, struct {
         fn f(_: void, input: []const u8) !void {
             try runColdReopenParity(std.testing.allocator, input);
         }

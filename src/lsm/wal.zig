@@ -12,6 +12,7 @@
 //! and is truncated. Checksums are seeded with the random salt of the file, so
 //! stored values cannot imitate a record.
 const std = @import("std");
+const native_io = @import("../platform/native/io.zig");
 const block = @import("block.zig");
 const durable = @import("../database/kv/durable.zig");
 const kv = @import("../platform/kv.zig");
@@ -49,7 +50,7 @@ pub const RecordHeader = extern struct {
 };
 
 fn saltedCrc(salt: u64, bytes: []const u8) u32 {
-    var hasher = std.hash.crc.Crc32Iscsi.init();
+    var hasher = std.hash.crc.@"CRC-32/ISCSI".init();
     hasher.update(std.mem.asBytes(&salt));
     hasher.update(bytes);
     return hasher.final();
@@ -79,7 +80,7 @@ pub const Reader = struct {
         if (column >= kv.Column.count) return error.Corrupt;
         self.payload = self.payload[1 + cursor.pos ..];
         defer self.seq += 1;
-        const op = kv.Op{ .column = @enumFromInt(column), .key = entry.key, .value = entry.value };
+        const op = kv.Op{ .column = @fromBackingInt(column), .key = entry.key, .value = entry.value };
         return .{ .seq = self.seq, .op = op };
     }
 
@@ -102,7 +103,7 @@ pub const Reader = struct {
             return true;
         }
         var at = self.offset;
-        while (std.mem.indexOfPos(u8, self.bytes, at, &record_magic)) |found| : (at = found + 1) {
+        while (std.mem.findPos(u8, self.bytes, at, &record_magic)) |found| : (at = found + 1) {
             const header = RecordHeader.decode(self.salt, self.bytes[found..]) orelse continue;
             if (header.synced_seq > self.applied) return error.Corrupt;
         }
@@ -123,7 +124,7 @@ pub fn payloadLen(ops: []const kv.Op) !usize {
 }
 
 pub const Wal = struct {
-    file: std.fs.File,
+    file: std.Io.File,
     salt: u64,
     len: u64,
     /// Newest sequence on stable storage, in the log or in tables.
@@ -133,24 +134,25 @@ pub const Wal = struct {
     full_sync: bool,
 
     /// Opens and locks the log. A missing one is created unless there is a manifest.
-    pub fn open(dir: std.fs.Dir, full_sync: bool) !Wal {
-        const file = try dir.createFile("wal.log", .{
+    pub fn open(dir: std.Io.Dir, full_sync: bool) !Wal {
+        const file = try dir.createFile(native_io.handle(), "wal.log", .{
             .read = true,
             .truncate = false,
             .lock = .exclusive,
             .lock_nonblocking = true,
         });
-        errdefer file.close();
-        const len = try file.getEndPos();
+        errdefer file.close(native_io.handle());
+        const len = try file.length(native_io.handle());
         var header = FileHeader{ .salt = 0 };
-        const got = try file.preadAll(std.mem.asBytes(&header), 0);
+        const got = try file.readPositionalAll(native_io.handle(), std.mem.asBytes(&header), 0);
         const intact = got == @sizeOf(FileHeader) and header.crc == saltedCrc(header.salt, &header.magic);
         if (!intact or !std.mem.eql(u8, &header.magic, &file_magic)) {
             // Only a crash while creating the log leaves a short header.
             if (len > @sizeOf(FileHeader) or try manifest.exists(dir)) return error.Corrupt;
-            header = .{ .salt = std.crypto.random.int(u64) };
+            header = .{ .salt = 0 };
+            native_io.handle().random(std.mem.asBytes(&header.salt));
             header.crc = saltedCrc(header.salt, &header.magic);
-            try file.pwriteAll(std.mem.asBytes(&header), 0);
+            try file.writePositionalAll(native_io.handle(), std.mem.asBytes(&header), 0);
             try durable.syncFile(file, full_sync);
         }
         return .{ .file = file, .salt = header.salt, .len = @max(len, @sizeOf(FileHeader)), .full_sync = full_sync };
@@ -159,7 +161,7 @@ pub const Wal = struct {
     /// Syncs even when nothing is dropped, so that replayed records are durable.
     pub fn truncate(self: *Wal, len: u64, synced_seq: u64) !void {
         std.debug.assert(len >= @sizeOf(FileHeader) and len <= self.len);
-        if (len != self.len) try self.file.setEndPos(len);
+        if (len != self.len) try self.file.setLength(native_io.handle(), len);
         self.len = len;
         try self.sync(synced_seq);
     }
@@ -173,7 +175,7 @@ pub const Wal = struct {
         defer record.deinit(allocator);
         record.items.len = @sizeOf(RecordHeader);
         for (ops) |op| {
-            record.appendAssumeCapacity(@intFromEnum(op.column));
+            record.appendAssumeCapacity(@backingInt(op.column));
             try block.appendEntry(allocator, &record, op.key, op.value);
         }
         var header = RecordHeader{
@@ -185,8 +187,8 @@ pub const Wal = struct {
         };
         header.crc = header.checksum(self.salt);
         record.items[0..@sizeOf(RecordHeader)].* = std.mem.toBytes(header);
-        self.file.pwriteAll(record.items, self.len) catch |err| {
-            self.file.setEndPos(self.len) catch {
+        self.file.writePositionalAll(native_io.handle(), record.items, self.len) catch |err| {
+            self.file.setLength(native_io.handle(), self.len) catch {
                 self.broken = true;
             };
             return err;
@@ -209,11 +211,11 @@ test "Wal open, append, sync, and Reader replay preserve records" {
     defer tmp.cleanup();
 
     var log_file = try Wal.open(tmp.dir, false);
-    defer log_file.file.close();
+    defer log_file.file.close(native_io.handle());
     try log_file.append(allocator, &.{.{ .column = .accounts, .key = "k", .value = "v" }}, 1);
     try log_file.sync(1);
 
-    const bytes = try tmp.dir.readFileAlloc(allocator, "wal.log", 1024 * 1024);
+    const bytes = try tmp.dir.readFileAlloc(native_io.handle(), "wal.log", allocator, .limited((1024 * 1024) + 1));
     defer allocator.free(bytes);
     var reader = Reader{ .bytes = bytes, .salt = log_file.salt, .applied = 0 };
     const item = (try reader.next()).?;

@@ -1,5 +1,6 @@
 //! Native OS thread scheduler adapter backed by `std.Thread`.
 const std = @import("std");
+const native_io = @import("io.zig");
 const builtin = @import("builtin");
 const platform_scheduler = @import("../scheduler.zig");
 
@@ -13,7 +14,7 @@ pub const NativeScheduler = struct {
     };
 
     allocator: std.mem.Allocator,
-    mutex: std.Thread.Mutex = .{},
+    mutex: native_io.Mutex = .{},
     tasks: std.ArrayListUnmanaged(*TaskSlot) = .empty,
     next_handle: platform_scheduler.TaskHandle = 1,
 
@@ -144,7 +145,7 @@ pub const NativeScheduler = struct {
             _ = .{ms};
             return;
         }
-        std.Thread.sleep(ms *| std.time.ns_per_ms);
+        native_io.sleep(ms *| std.time.ns_per_ms);
     }
 
     fn detachSlot(self: *NativeScheduler, handle: platform_scheduler.TaskHandle) ?*TaskSlot {
@@ -183,7 +184,7 @@ pub const NativeScheduler = struct {
             while (remaining > 0) {
                 if (slot.stop_flag.load(.seq_cst)) return;
                 const slice = @min(remaining, chunk_ns);
-                std.Thread.sleep(slice);
+                native_io.sleep(slice);
                 remaining -= slice;
             }
             if (slot.stop_flag.load(.seq_cst)) return;

@@ -6,6 +6,7 @@
 //! Mailbox ids carry `id_flag` so the service can route a reply either here
 //! or to the block downloader, whose request ids never set that bit.
 const std = @import("std");
+const native_io = @import("../platform/native/io.zig");
 
 pub const id_flag: u64 = 1 << 62;
 
@@ -22,8 +23,8 @@ const Slot = struct {
 
 pub const Mailbox = struct {
     allocator: std.mem.Allocator,
-    mutex: std.Thread.Mutex = .{},
-    cond: std.Thread.Condition = .{},
+    mutex: native_io.Mutex = .{},
+    cond: native_io.Condition = .{},
     slots: std.AutoHashMapUnmanaged(u64, Slot) = .empty,
     next: u64 = 1,
     /// Callers currently blocked in `wait`.
@@ -74,7 +75,7 @@ pub const Mailbox = struct {
         defer _ = self.waiters.fetchSub(1, .seq_cst);
         self.mutex.lock();
         defer self.mutex.unlock();
-        var timer = std.time.Timer.start() catch return self.take(request_id);
+        var timer = native_io.Timer.start() catch return self.take(request_id);
         const budget_ns = timeout_ms * std.time.ns_per_ms;
         while (true) {
             const slot = self.slots.getPtr(request_id) orelse return null;
@@ -113,7 +114,7 @@ test "p2p sync mailbox: reply reaches the waiter, wrong peer and timeouts do not
     try std.testing.expect(!mailbox.deliver(id + 1, 7, "x"));
     const Sender = struct {
         fn run(box: *Mailbox, request_id: u64) void {
-            std.Thread.sleep(20 * std.time.ns_per_ms);
+            native_io.sleep(20 * std.time.ns_per_ms);
             _ = box.deliver(request_id, 7, "reply");
         }
     };

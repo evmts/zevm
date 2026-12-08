@@ -5,6 +5,7 @@
 //! second node sharing `fork_cache_dir` must serve pinned reads from disk.
 
 const std = @import("std");
+const native_io = @import("../platform/native/io.zig");
 const primitives = @import("primitives");
 const dispatcher = @import("../rpc/dispatcher.zig");
 const wiring = @import("../rpc/dispatch_wiring.zig");
@@ -12,18 +13,18 @@ const server = @import("../rpc/server.zig");
 const runtime = @import("runtime.zig");
 
 const fork_url = "https://rpc-a.example";
-const upstream_hash = "0x" ++ "ab" ** 32;
-const upstream_parent_hash = "0x" ++ "cd" ** 32;
-const upstream_miner = "0x" ++ "13" ** 20;
-const upstream_state_root = "0x" ++ "23" ** 32;
-const upstream_tx_root = "0x" ++ "34" ** 32;
-const upstream_receipt_root = "0x" ++ "45" ** 32;
-const upstream_requests_hash = "0x" ++ "56" ** 32;
+const upstream_hash = "0x" ++ (std.mem.asBytes(&@as([32][2]u8, @splat("ab".*))));
+const upstream_parent_hash = "0x" ++ (std.mem.asBytes(&@as([32][2]u8, @splat("cd".*))));
+const upstream_miner = "0x" ++ (std.mem.asBytes(&@as([20][2]u8, @splat("13".*))));
+const upstream_state_root = "0x" ++ (std.mem.asBytes(&@as([32][2]u8, @splat("23".*))));
+const upstream_tx_root = "0x" ++ (std.mem.asBytes(&@as([32][2]u8, @splat("34".*))));
+const upstream_receipt_root = "0x" ++ (std.mem.asBytes(&@as([32][2]u8, @splat("45".*))));
+const upstream_requests_hash = "0x" ++ (std.mem.asBytes(&@as([32][2]u8, @splat("56".*))));
 const gas_limit: u64 = 36_000_000;
 const fork_timestamp: u64 = 0x6553f100;
 const latest_number: u64 = 0x1234;
 const fork_header_failed = @import("fork_header.zig").Status.failed;
-const remote_account = "0x" ++ "00" ** 19 ++ "42";
+const remote_account = "0x" ++ (std.mem.asBytes(&@as([19][2]u8, @splat("00".*)))) ++ "42";
 /// Upstream contract code that returns `NUMBER` followed by `TIMESTAMP`.
 const number_and_timestamp_code = "0x4360005242602052604060" ++ "00f3";
 const number_and_timestamp_bytes = [_]u8{ 0x43, 0x60, 0x00, 0x52, 0x42, 0x60, 0x20, 0x52, 0x60, 0x40, 0x60, 0x00, 0xf3 };
@@ -66,7 +67,7 @@ const Upstream = struct {
                 "\",\"parentHash\":\"" ++ upstream_parent_hash ++ "\",\"gasUsed\":\"0x5208\",\"extraData\":\"0xf00d\"," ++
                 "\"miner\":\"" ++ upstream_miner ++ "\",\"stateRoot\":\"" ++ upstream_state_root ++
                 "\",\"transactionsRoot\":\"" ++ upstream_tx_root ++ "\",\"receiptsRoot\":\"" ++ upstream_receipt_root ++
-                "\",\"withdrawalsRoot\":\"0x" ++ "67" ** 32 ++ "\",\"parentBeaconBlockRoot\":\"0x" ++ "78" ** 32 ++
+                "\",\"withdrawalsRoot\":\"0x" ++ (std.mem.asBytes(&@as([32][2]u8, @splat("67".*)))) ++ "\",\"parentBeaconBlockRoot\":\"0x" ++ (std.mem.asBytes(&@as([32][2]u8, @splat("78".*)))) ++
                 "\",\"blobGasUsed\":\"0x20000\",\"excessBlobGas\":\"0x0\",\"requestsHash\":\"" ++
                 upstream_requests_hash ++ "\"}}",
             .{ number, fork_timestamp, gas_limit },
@@ -74,7 +75,7 @@ const Upstream = struct {
     }
 
     fn proofJson(self: *Upstream, allocator: std.mem.Allocator, params_json: []const u8) ![]u8 {
-        const zero = "0x" ++ "00" ** 32;
+        const zero = "0x" ++ (std.mem.asBytes(&@as([32][2]u8, @splat("00".*))));
         const parsed = try std.json.parseFromSlice(std.json.Value, allocator, params_json, .{});
         defer parsed.deinit();
         const slots = parsed.value.array.items[1].array.items;
@@ -217,7 +218,7 @@ test "second node sharing fork_cache_dir serves pinned reads with zero upstream 
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const cache_dir = try tmp.dir.realpathAlloc(allocator, ".");
+    const cache_dir = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(cache_dir);
     const address = try primitives.Address.fromHex(remote_account);
 
@@ -340,10 +341,10 @@ test "fork_root block_queries find a missing transaction without walking prefork
     defer rt.deinit();
     var handlers: dispatcher.HandlerRegistry = .{};
     wiring.install(&handlers, &rt);
-    const absent = "[\"0x" ++ "ff" ** 32 ++ "\"]";
+    const absent = "[\"0x" ++ (std.mem.asBytes(&@as([32][2]u8, @splat("ff".*)))) ++ "\"]";
     _ = try rpcQuantity(&handlers, "eth_blockNumber", "[]");
     try rt.mineBlocks(1, 0);
-    var timer = try std.time.Timer.start();
+    var timer = try native_io.Timer.start();
     for (0..8) |_| {
         const response = try rpc(&handlers, "eth_getTransactionByHash", absent);
         defer response.deinit();

@@ -314,7 +314,7 @@ test "p2p eth68 rlp writer roundtrip" {
     try appendUint(&out, allocator, @as(u64, 0));
     try appendUint(&out, allocator, @as(u64, 0x7f));
     try appendUint(&out, allocator, @as(u64, 0x400));
-    try appendString(&out, allocator, &([_]u8{0xaa} ** 60));
+    try appendString(&out, allocator, &(@as([60]u8, @splat(0xaa))));
     try endList(&out, allocator, start);
     const list = try single(out.items);
     var iter = try ListIter.init(out.items, list);

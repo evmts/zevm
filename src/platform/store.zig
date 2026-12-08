@@ -167,8 +167,8 @@ test "MemoryCheckpointStore persists and overwrites checkpoints without filesyst
     try std.testing.expect(!s.exists("mainnet"));
     try std.testing.expectEqual(@as(?[32]u8, null), try s.load(std.testing.allocator, "mainnet"));
 
-    const cp1 = [_]u8{0xaa} ** 32;
-    const cp2 = [_]u8{0xbb} ** 32;
+    const cp1 = @as([32]u8, @splat(0xaa));
+    const cp2 = @as([32]u8, @splat(0xbb));
     try s.save(std.testing.allocator, "mainnet", cp1);
     try std.testing.expect(s.exists("mainnet"));
     try std.testing.expectEqualSlices(u8, &cp1, &(try s.load(std.testing.allocator, "mainnet")).?);

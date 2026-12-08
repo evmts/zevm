@@ -33,7 +33,7 @@ pub const SnapCursor = struct {
     pivot_number: u64,
     pivot_hash: [32]u8,
     pivot_state_root: [32]u8,
-    account_cursor: [32]u8 = [_]u8{0} ** 32,
+    account_cursor: [32]u8 = @as([32]u8, @splat(0)),
     accounts_complete: bool = false,
 
     pub const encoded_len: usize = 8 + 32 + 32 + 32 + 1;
@@ -106,14 +106,14 @@ pub const FlatSnapSink = struct {
     }
 
     pub fn loadCursor(self: *FlatSnapSink) !?SnapCursor {
-        var buf = std.ArrayList(u8){};
+        var buf: std.ArrayList(u8) = .empty;
         defer buf.deinit(self.allocator);
         if (!try self.kv.get(.meta, flat_keys.meta_snap_cursor, &buf, self.allocator)) return null;
         return try SnapCursor.decode(buf.items);
     }
 
     pub fn loadShardCursor(self: *FlatSnapSink, shard_id: u8) !?ShardCursor {
-        var buf = std.ArrayList(u8){};
+        var buf: std.ArrayList(u8) = .empty;
         defer buf.deinit(self.allocator);
         const key = shardMetaKey(shard_id);
         if (!try self.kv.get(.meta, &key, &buf, self.allocator)) return null;
@@ -131,7 +131,7 @@ pub const FlatSnapSink = struct {
     }
 
     pub fn loadStorageShardCursor(self: *FlatSnapSink, shard_id: u8) !?ShardCursor {
-        var buf = std.ArrayList(u8){};
+        var buf: std.ArrayList(u8) = .empty;
         defer buf.deinit(self.allocator);
         const key = storageShardMetaKey(shard_id);
         if (!try self.kv.get(.meta, &key, &buf, self.allocator)) return null;
@@ -156,7 +156,7 @@ pub const FlatSnapSink = struct {
     }
 
     pub fn isStorageComplete(self: *FlatSnapSink) !bool {
-        var buf = std.ArrayList(u8){};
+        var buf: std.ArrayList(u8) = .empty;
         defer buf.deinit(self.allocator);
         return self.kv.get(.meta, meta_snap_storage_done, &buf, self.allocator);
     }
@@ -258,7 +258,7 @@ pub const FlatSnapSink = struct {
 
         const it = try self.kv.iterate(self.allocator, .accounts, &.{});
         defer it.deinit();
-        var code_scratch = std.ArrayList(u8){};
+        var code_scratch: std.ArrayList(u8) = .empty;
         defer code_scratch.deinit(self.allocator);
 
         while (try it.next()) |entry| {
@@ -342,7 +342,7 @@ pub const FlatSnapSink = struct {
         if (try self.hasMetaPrefix("snap:hst:") or try self.hasMetaPrefix("snap:hcd:")) {
             return error.UnhealedState;
         }
-        var root_rlp = std.ArrayList(u8){};
+        var root_rlp: std.ArrayList(u8) = .empty;
         defer root_rlp.deinit(self.allocator);
         const root_key = path_key.encodePath(&.{});
         const has_root = try self.kv.get(.trie_accounts, root_key.slice(), &root_rlp, self.allocator);
@@ -359,7 +359,7 @@ pub const FlatSnapSink = struct {
             // exists in `.trie_accounts` with matching keccak256 digest.
             var root_node = try node_codec.decodeNode(self.allocator, root_rlp.items);
             defer root_node.deinit(self.allocator);
-            var child_rlp = std.ArrayList(u8){};
+            var child_rlp: std.ArrayList(u8) = .empty;
             defer child_rlp.deinit(self.allocator);
             switch (root_node) {
                 .leaf => {},
@@ -550,7 +550,7 @@ test "FlatSnapSink streams hashed accounts, storage, code, verifies roots, and a
     defer mem.deinit();
     var sink = FlatSnapSink.init(allocator, mem.backend());
 
-    const alice = [_]u8{0xa1} ** 20;
+    const alice = @as([20]u8, @splat(0xa1));
     const ah = flat_keys.accountHash(alice);
     const sh = flat_keys.slotHash(1);
     const code = "\x60\x2a\x60\x00\x52";
@@ -578,7 +578,7 @@ test "FlatSnapSink streams hashed accounts, storage, code, verifies roots, and a
         .{ .key_hash = ah, .value = flat_codec.encodeFullAccount(&full_buf, acct) },
     });
 
-    const pivot_hash = [_]u8{0x77} ** 32;
+    const pivot_hash = @as([32]u8, @splat(0x77));
     try sink.writeAccountRange(
         &.{.{ .account_hash = ah, .slim_rlp = flat_codec.encodeSlimAccount(&slim_buf, acct) }},
         .{ .pivot_number = 100, .pivot_hash = pivot_hash, .pivot_state_root = expected_root, .accounts_complete = true },

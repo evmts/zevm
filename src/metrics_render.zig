@@ -1,5 +1,6 @@
 //! Prometheus 0.0.4 and JSON observability renderers for ZEVM.
 const std = @import("std");
+const native_io = @import("platform/native/io.zig");
 const builtin = @import("builtin");
 const cli = @import("cli.zig");
 const telemetry = @import("telemetry.zig");
@@ -14,12 +15,12 @@ var process_start_ts = if (builtin.target.cpu.arch.isWasm()) @as(i64, 0) else st
 /// Returns a process-wide Unix start timestamp shared across `/healthz`, `/metrics`, and RPC.
 pub fn processStartTs() i64 {
     if (comptime builtin.target.cpu.arch.isWasm()) {
-        if (process_start_ts == 0) process_start_ts = std.time.timestamp();
+        if (process_start_ts == 0) process_start_ts = native_io.timestamp();
         return process_start_ts;
     }
     const existing = process_start_ts.load(.acquire);
     if (existing != 0) return existing;
-    const now_s = std.time.timestamp();
+    const now_s = native_io.timestamp();
     if (process_start_ts.cmpxchgStrong(0, now_s, .acq_rel, .acquire)) |prev| {
         return prev;
     }
@@ -96,7 +97,7 @@ pub fn captureNodeSnapshot(rt: *runtime_mod.NodeRuntime, start_ts_s: i64) NodeSn
     // Read OS memory outside `runtime_mutex` to avoid blocking block import/RPC on `/proc`.
     snap.rss_bytes = readResidentMemoryBytes();
     const base_ts = if (start_ts_s > 0) start_ts_s else processStartTs();
-    const now_s = std.time.timestamp();
+    const now_s = native_io.timestamp();
     snap.uptime_seconds = if (now_s > base_ts) @intCast(now_s - base_ts) else 0;
     return snap;
 }
@@ -106,7 +107,7 @@ pub fn captureNodeSnapshotLocked(rt: *runtime_mod.NodeRuntime, start_ts_s: i64) 
     var snap = captureNodeStateOnlyLocked(rt);
     snap.rss_bytes = readResidentMemoryBytes();
     const base_ts = if (start_ts_s > 0) start_ts_s else processStartTs();
-    const now_s = std.time.timestamp();
+    const now_s = native_io.timestamp();
     snap.uptime_seconds = if (now_s > base_ts) @intCast(now_s - base_ts) else 0;
     return snap;
 }
@@ -189,9 +190,10 @@ extern "c" fn task_info(target_task: u32, flavor: u32, task_info_out: [*]u32, ta
 pub fn readResidentMemoryBytes() ?u64 {
     if (builtin.os.tag == .linux) {
         var buf: [128]u8 = undefined;
-        const file = std.fs.openFileAbsolute("/proc/self/statm", .{}) catch return null;
-        defer file.close();
-        const n = file.read(&buf) catch return null;
+        const io = native_io.handle();
+        const file = std.Io.Dir.openFileAbsolute(io, "/proc/self/statm", .{}) catch return null;
+        defer file.close(io);
+        const n = file.readStreaming(io, &.{&buf}) catch return null;
         var it = std.mem.tokenizeScalar(u8, buf[0..n], ' ');
         _ = it.next() orelse return null;
         const rss_pages_str = it.next() orelse return null;
@@ -214,9 +216,9 @@ pub fn renderPrometheus(allocator: std.mem.Allocator, s: NodeSnapshot) ![]u8 {
     telemetry.copyPrometheusSnapshot(t_snap);
     const sd_snap: shadow_diff.StatsSnapshot = if (shadow_diff.activeGlobal()) |sd| sd.snapshot() else .{};
 
-    var out = std.ArrayList(u8){};
-    errdefer out.deinit(allocator);
-    const w = out.writer(allocator);
+    var out = std.Io.Writer.Allocating.init(allocator);
+    defer out.deinit();
+    const w = &out.writer;
 
     try writeCoreMetrics(w, s);
     try metrics_memory.write(w, metrics_memory.readProcessMemory(), heap_accounting.snapshot());
@@ -224,7 +226,7 @@ pub fn renderPrometheus(allocator: std.mem.Allocator, s: NodeSnapshot) ![]u8 {
     try writeStorageMetrics(w, s);
     try writeShadowMetrics(w, sd_snap);
     try writeTelemetryMetrics(w, t_snap);
-    return out.toOwnedSlice(allocator);
+    return out.toOwnedSlice();
 }
 
 fn writePromLabelValue(w: anytype, val: []const u8) !void {
@@ -573,15 +575,15 @@ test "metrics_render outputs valid grouped Prometheus 0.0.4 exposition and readi
     try std.testing.expect(!isReady(snap));
     const ready_body = try renderHealthJson(allocator, snap, true);
     defer allocator.free(ready_body);
-    try std.testing.expect(std.mem.indexOf(u8, ready_body, "\"status\":\"not_ready\"") != null);
+    try std.testing.expect(std.mem.find(u8, ready_body, "\"status\":\"not_ready\"") != null);
 
     const prom = try renderPrometheus(allocator, snap);
     defer allocator.free(prom);
-    try std.testing.expect(std.mem.indexOf(u8, prom, "# TYPE zevm_rpc_requests_total counter\n") != null);
-    try std.testing.expect(std.mem.indexOf(u8, prom, "# TYPE zevm_rpc_errors_total counter\n") != null);
-    try std.testing.expect(std.mem.indexOf(u8, prom, "# TYPE zevm_rpc_latency_seconds histogram\n") != null);
-    try std.testing.expect(std.mem.indexOf(u8, prom, "zevm_rpc_latency_seconds_bucket{method=\"eth_blockNumber\",le=\"+Inf\"} 1\n") != null);
-    try std.testing.expect(std.mem.indexOf(u8, prom, "zevm_rpc_latency_seconds_sum{method=\"eth_blockNumber\"}") != null);
-    try std.testing.expect(std.mem.indexOf(u8, prom, "zevm_rpc_latency_seconds_count{method=\"eth_blockNumber\"}") != null);
-    try std.testing.expect(std.mem.indexOf(u8, prom, "zevm_telemetry_stage_seconds_total{stage=\"header_check\"}") != null);
+    try std.testing.expect(std.mem.find(u8, prom, "# TYPE zevm_rpc_requests_total counter\n") != null);
+    try std.testing.expect(std.mem.find(u8, prom, "# TYPE zevm_rpc_errors_total counter\n") != null);
+    try std.testing.expect(std.mem.find(u8, prom, "# TYPE zevm_rpc_latency_seconds histogram\n") != null);
+    try std.testing.expect(std.mem.find(u8, prom, "zevm_rpc_latency_seconds_bucket{method=\"eth_blockNumber\",le=\"+Inf\"} 1\n") != null);
+    try std.testing.expect(std.mem.find(u8, prom, "zevm_rpc_latency_seconds_sum{method=\"eth_blockNumber\"}") != null);
+    try std.testing.expect(std.mem.find(u8, prom, "zevm_rpc_latency_seconds_count{method=\"eth_blockNumber\"}") != null);
+    try std.testing.expect(std.mem.find(u8, prom, "zevm_telemetry_stage_seconds_total{stage=\"header_check\"}") != null);
 }

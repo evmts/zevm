@@ -6,6 +6,7 @@
 //! `FlatStateBackend` -> `FlatDb` -> `NativeFlatKv` (bounded LRU + Bloom
 //! SSTables), and every committed block resets `StateManager`'s overlay to 0.
 const std = @import("std");
+const native_io = @import("../platform/native/io.zig");
 const builtin = @import("builtin");
 const primitives = @import("primitives");
 const zevm_build_options = @import("zevm_build_options");
@@ -186,7 +187,7 @@ pub const PreviewRootHookCtx = if (enabled) struct {
     prune_empty: bool,
     capture_layer: bool = false,
     block_number: u64 = 0,
-    block_hash: [32]u8 = [_]u8{0} ** 32,
+    block_hash: [32]u8 = @as([32]u8, @splat(0)),
     staged_layer: ?flat_layer.BlockLayer = null,
 
     pub fn deinit(self: *PreviewRootHookCtx) void {
@@ -692,7 +693,7 @@ fn seedGenesisFromRuntime(rt: *runtime_mod.NodeRuntime, host: *FullNodeHost) !vo
     const receipts_bytes = try queries.encodeBlockReceipts(rt.allocator, &.{});
     defer rt.allocator.free(receipts_bytes);
 
-    const parent_zero = [_]u8{0} ** 32;
+    const parent_zero = @as([32]u8, @splat(0));
     _ = try host.node.commitBlock(&rt.state, .{
         .block_number = 0,
         .block_hash = genesis_block.hash,
@@ -716,16 +717,17 @@ test {
 }
 
 fn importEra1Directory(rt: *runtime_mod.NodeRuntime, host: *FullNodeHost, dir_path: []const u8) !void {
-    var dir = try std.fs.cwd().openDir(dir_path, .{ .iterate = true });
-    defer dir.close();
+    const io = native_io.handle();
+    const dir = try std.Io.Dir.cwd().openDir(io, dir_path, .{ .iterate = true });
+    defer dir.close(io);
 
-    var names = std.ArrayList([]u8){};
+    var names: std.ArrayList([]u8) = .empty;
     defer {
         for (names.items) |n| rt.allocator.free(n);
         names.deinit(rt.allocator);
     }
     var it = dir.iterate();
-    while (try it.next()) |entry| {
+    while (try it.next(io)) |entry| {
         if (entry.kind != .file) continue;
         if (!std.mem.endsWith(u8, entry.name, ".era1")) continue;
         try names.append(rt.allocator, try rt.allocator.dupe(u8, entry.name));
@@ -737,7 +739,7 @@ fn importEra1Directory(rt: *runtime_mod.NodeRuntime, host: *FullNodeHost, dir_pa
     }.less);
 
     for (names.items) |name| {
-        const bytes = try dir.readFileAlloc(rt.allocator, name, 256 * 1024 * 1024);
+        const bytes = try dir.readFileAlloc(io, name, rt.allocator, .limited(256 * 1024 * 1024));
         defer rt.allocator.free(bytes);
         const rep = try fullnode.era1_import.importEra1Bytes(rt.allocator, &host.node, bytes, .{
             .chain_id = rt.chain_id,

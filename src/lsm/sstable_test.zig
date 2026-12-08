@@ -3,13 +3,13 @@ const sstable = @import("sstable.zig");
 const block_cache = @import("block_cache.zig");
 const bloom = @import("bloom.zig");
 
-fn writeTestTable(dir: std.fs.Dir, id: u64, first: u32, count: u32) !void {
+fn writeTestTable(dir: std.Io.Dir, id: u64, first: u32, count: u32) !void {
     var name: sstable.NameBuffer = undefined;
-    const file = try dir.createFile(sstable.fileName(&name, id), .{});
-    defer file.close();
+    const file = try dir.createFile(std.testing.io, sstable.fileName(&name, id), .{});
+    defer file.close(std.testing.io);
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
-    var writer = sstable.TableWriter{ .allocator = arena.allocator(), .out = file.writer(&.{}), .block_bytes = 128 };
+    var writer = sstable.TableWriter{ .allocator = arena.allocator(), .out = file.writer(std.testing.io, &.{}), .block_bytes = 128 };
     var key: [4]u8 = undefined;
     for (0..count) |i| {
         std.mem.writeInt(u32, &key, first + @as(u32, @intCast(i)) * 2, .big);
@@ -30,7 +30,7 @@ test "table lookup and run iteration agree across files" {
     defer b.release();
     var cache = block_cache.BlockCache.init(allocator, 1 << 20);
     defer cache.deinit();
-    var out = std.ArrayList(u8){};
+    var out: std.ArrayList(u8) = .empty;
     defer out.deinit(allocator);
     const sink = sstable.Sink{ .list = &out, .allocator = allocator };
     var key: [4]u8 = undefined;
@@ -60,20 +60,20 @@ test "table open rejects damage and missing files" {
     try std.testing.expectError(error.Corrupt, sstable.Table.open(allocator, tmp.dir, 0, 9));
     try writeTestTable(tmp.dir, 9, 0, 50);
     var name: sstable.NameBuffer = undefined;
-    const file = try tmp.dir.openFile(sstable.fileName(&name, 9), .{ .mode = .read_write });
-    defer file.close();
-    try file.pwriteAll("\xff\xff", try file.getEndPos() - sstable.Footer.disk_len - 3);
+    const file = try tmp.dir.openFile(std.testing.io, sstable.fileName(&name, 9), .{ .mode = .read_write });
+    defer file.close(std.testing.io);
+    try file.writePositionalAll(std.testing.io, "\xff\xff", try file.length(std.testing.io) - sstable.Footer.disk_len - 3);
     try std.testing.expectError(error.Corrupt, sstable.Table.open(allocator, tmp.dir, 0, 9));
 }
 
 test "writer rejects keys that do not ascend" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const file = try tmp.dir.createFile("t", .{});
-    defer file.close();
+    const file = try tmp.dir.createFile(std.testing.io, "t", .{});
+    defer file.close(std.testing.io);
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
-    var writer = sstable.TableWriter{ .allocator = arena.allocator(), .out = file.writer(&.{}), .block_bytes = 64 };
+    var writer = sstable.TableWriter{ .allocator = arena.allocator(), .out = file.writer(std.testing.io, &.{}), .block_bytes = 64 };
     try writer.add("b", "1");
     try std.testing.expectError(error.Corrupt, writer.add("b", "2"));
 }

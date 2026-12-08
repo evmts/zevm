@@ -1,5 +1,6 @@
 //! Native filesystem persistence adapters for checkpoints and startup artifacts.
 const std = @import("std");
+const native_io = @import("io.zig");
 const checkpoint = @import("../../checkpoint.zig");
 const platform_store = @import("../store.zig");
 
@@ -50,6 +51,6 @@ pub const FsArtifactStore = struct {
     }
 
     fn readBytes(_: *anyopaque, allocator: std.mem.Allocator, path: []const u8, max_bytes: usize) anyerror![]u8 {
-        return std.fs.cwd().readFileAlloc(allocator, path, max_bytes);
+        return std.Io.Dir.cwd().readFileAlloc(native_io.handle(), path, allocator, .limited(max_bytes));
     }
 };

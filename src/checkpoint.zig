@@ -1,5 +1,6 @@
 const std = @import("std");
 const builtin = @import("builtin");
+const native_io = @import("platform/native/io.zig");
 const log = @import("log.zig");
 
 const CHECKPOINT_FILE_NAME = "checkpoint";
@@ -15,10 +16,9 @@ const CHECKPOINT_TMP_CREATE_ATTEMPTS = 8;
 /// the new one, never a truncated file.
 pub fn saveCheckpoint(allocator: std.mem.Allocator, dir_path: []const u8, checkpoint_hash: [32]u8) !void {
     _ = allocator;
-    try std.fs.cwd().makePath(dir_path);
-
-    var dir = try std.fs.cwd().openDir(dir_path, .{});
-    defer dir.close();
+    const io = native_io.handle();
+    const dir = try std.Io.Dir.cwd().createDirPathOpen(io, dir_path, .{ .open_options = .{ .iterate = true } });
+    defer dir.close(io);
 
     var tmp_name_buf: [CHECKPOINT_TMP_NAME_LEN]u8 = undefined;
     const file = try createUniqueTempFile(dir, &tmp_name_buf);
@@ -26,8 +26,8 @@ pub fn saveCheckpoint(allocator: std.mem.Allocator, dir_path: []const u8, checkp
 
     {
         errdefer {
-            file.close();
-            dir.deleteFile(tmp_name) catch |cleanup_err| {
+            file.close(io);
+            dir.deleteFile(io, tmp_name) catch |cleanup_err| {
                 log.warn(.startup, "checkpoint_tmp_cleanup_failed path={s} error={s}", .{
                     tmp_name,
                     @errorName(cleanup_err),
@@ -36,13 +36,13 @@ pub fn saveCheckpoint(allocator: std.mem.Allocator, dir_path: []const u8, checkp
         }
 
         const checkpoint_hex = std.fmt.bytesToHex(checkpoint_hash, .lower);
-        try file.writeAll(checkpoint_hex[0..]);
-        try file.sync();
+        try file.writeStreamingAll(io, checkpoint_hex[0..]);
+        try file.sync(io);
     }
-    file.close();
+    file.close(io);
 
-    dir.rename(tmp_name, CHECKPOINT_FILE_NAME) catch |err| {
-        dir.deleteFile(tmp_name) catch |cleanup_err| {
+    dir.rename(tmp_name, dir, CHECKPOINT_FILE_NAME, io) catch |err| {
+        dir.deleteFile(io, tmp_name) catch |cleanup_err| {
             log.warn(.startup, "checkpoint_tmp_cleanup_failed path={s} error={s}", .{
                 tmp_name,
                 @errorName(cleanup_err),
@@ -51,15 +51,10 @@ pub fn saveCheckpoint(allocator: std.mem.Allocator, dir_path: []const u8, checkp
         return err;
     };
 
-    // Persist the directory entry so the rename survives power loss. On Linux
-    // `std.fs.Dir.openDir` uses O_PATH (which cannot be fsync'd), so open a
-    // dedicated RDONLY directory fd on POSIX. Call the raw `fsync` syscall
-    // directly because `std.posix.fsync` maps EINVAL/EROFS to `unreachable` in
-    // Zig 0.15.2, whereas some filesystems legitimately reject directory sync.
-    if (builtin.os.tag != .windows) {
-        const dir_fd = try std.posix.open(dir_path, .{ .ACCMODE = .RDONLY, .DIRECTORY = true }, 0);
-        defer std.posix.close(dir_fd);
-        while (try directorySyncNeedsRetry(std.posix.errno(std.posix.system.fsync(dir_fd)))) {}
+    // Opening the directory for iteration gives Linux a readable descriptor for fsync.
+    // Some filesystems reject directory sync even when the file sync succeeded.
+    if (comptime builtin.os.tag != .windows) {
+        while (try directorySyncNeedsRetry(std.c.errno(std.c.fsync(dir.handle)))) {}
     }
 }
 
@@ -85,16 +80,17 @@ test "directory sync retries interruption and propagates write failures" {
 /// Creates `checkpoint.tmp.<16 random hex>` with `.exclusive = true`, writing
 /// the chosen name into `name_buf`. Retries on the (astronomically unlikely)
 /// name collision so a concurrent or stale temp file is never reused.
-fn createUniqueTempFile(dir: std.fs.Dir, name_buf: *[CHECKPOINT_TMP_NAME_LEN]u8) !std.fs.File {
+fn createUniqueTempFile(dir: std.Io.Dir, name_buf: *[CHECKPOINT_TMP_NAME_LEN]u8) !std.Io.File {
+    const io = native_io.handle();
     @memcpy(name_buf[0..CHECKPOINT_TMP_PREFIX.len], CHECKPOINT_TMP_PREFIX);
     var attempt: usize = 0;
     while (true) : (attempt += 1) {
         var suffix: [CHECKPOINT_TMP_SUFFIX_BYTES]u8 = undefined;
-        std.crypto.random.bytes(&suffix);
+        try io.randomSecure(&suffix);
         const suffix_hex = std.fmt.bytesToHex(suffix, .lower);
         @memcpy(name_buf[CHECKPOINT_TMP_PREFIX.len..], suffix_hex[0..]);
 
-        return dir.createFile(name_buf[0..], .{ .exclusive = true }) catch |err| switch (err) {
+        return dir.createFile(io, name_buf[0..], .{ .exclusive = true }) catch |err| switch (err) {
             error.PathAlreadyExists => {
                 if (attempt + 1 >= CHECKPOINT_TMP_CREATE_ATTEMPTS) return err;
                 continue;
@@ -108,10 +104,7 @@ pub fn loadCheckpoint(allocator: std.mem.Allocator, dir_path: []const u8) ![32]u
     const checkpoint_path = try std.fs.path.join(allocator, &.{ dir_path, CHECKPOINT_FILE_NAME });
     defer allocator.free(checkpoint_path);
 
-    var file = try std.fs.cwd().openFile(checkpoint_path, .{});
-    defer file.close();
-
-    const encoded_checkpoint = try file.readToEndAlloc(allocator, 1024);
+    const encoded_checkpoint = try std.Io.Dir.cwd().readFileAlloc(native_io.handle(), checkpoint_path, allocator, .limited(1024));
     defer allocator.free(encoded_checkpoint);
 
     const trimmed = std.mem.trim(u8, encoded_checkpoint, " \t\r\n");
@@ -125,18 +118,20 @@ pub fn loadCheckpoint(allocator: std.mem.Allocator, dir_path: []const u8) ![32]u
 }
 
 pub fn checkpointExists(dir_path: []const u8) bool {
-    var dir = std.fs.cwd().openDir(dir_path, .{}) catch return false;
-    defer dir.close();
+    const io = native_io.handle();
+    const dir = std.Io.Dir.cwd().openDir(io, dir_path, .{}) catch return false;
+    defer dir.close(io);
 
-    _ = dir.statFile(CHECKPOINT_FILE_NAME) catch return false;
+    _ = dir.statFile(io, CHECKPOINT_FILE_NAME, .{}) catch return false;
     return true;
 }
 
-fn expectNoUniqueTempFiles(dir: std.fs.Dir) !void {
-    var iterable = try dir.openDir(".", .{ .iterate = true });
-    defer iterable.close();
+fn expectNoUniqueTempFiles(dir: std.Io.Dir) !void {
+    const io = native_io.handle();
+    const iterable = try dir.openDir(io, ".", .{ .iterate = true });
+    defer iterable.close(io);
     var it = iterable.iterate();
-    while (try it.next()) |entry| {
+    while (try it.next(io)) |entry| {
         try std.testing.expect(!std.mem.startsWith(u8, entry.name, CHECKPOINT_TMP_PREFIX));
     }
 }
@@ -149,9 +144,9 @@ test "saveCheckpoint ignores a stale legacy temp file and leaves no per-call tem
     defer std.testing.allocator.free(dir_path);
 
     // A crash mid-write in an older build left a partial fixed-name temp file.
-    try tmp_dir.dir.writeFile(.{ .sub_path = "checkpoint.tmp", .data = "partial" });
+    try tmp_dir.dir.writeFile(std.testing.io, .{ .sub_path = "checkpoint.tmp", .data = "partial" });
 
-    const expected = [_]u8{0x5a} ** 32;
+    const expected = @as([32]u8, @splat(0x5a));
     try saveCheckpoint(std.testing.allocator, dir_path, expected);
 
     try expectNoUniqueTempFiles(tmp_dir.dir);
@@ -170,7 +165,7 @@ test "concurrent saveCheckpoint calls never share a temp file" {
         fn run(path: []const u8, byte: u8, result: *?anyerror) void {
             var i: usize = 0;
             while (i < 32) : (i += 1) {
-                saveCheckpoint(std.testing.allocator, path, [_]u8{byte} ** 32) catch |err| {
+                saveCheckpoint(std.testing.allocator, path, @as([32]u8, @splat(byte))) catch |err| {
                     result.* = err;
                     return;
                 };

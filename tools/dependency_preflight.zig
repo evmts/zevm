@@ -21,16 +21,10 @@ const Options = struct {
     allow_dirty: bool = false,
 };
 
-pub fn main() !void {
-    var gpa = std.heap.GeneralPurposeAllocator(.{}){};
-    defer _ = gpa.deinit();
-    const allocator = gpa.allocator();
-
-    const args = try std.process.argsAlloc(allocator);
-    defer std.process.argsFree(allocator, args);
-
+pub fn main(init: std.process.Init) !void {
+    const args = try init.minimal.args.toSlice(init.arena.allocator());
     const options = try parseArgs(args[1..]);
-    try run(allocator, options);
+    try run(init.gpa, init.io, options);
 }
 
 const NativeDepsDefaults = struct {
@@ -45,8 +39,8 @@ const NativeDepsDefaults = struct {
     }
 };
 
-fn loadNativeDepsDefaults(allocator: std.mem.Allocator, path: []const u8) !NativeDepsDefaults {
-    const bytes = std.fs.cwd().readFileAlloc(allocator, path, 256 * 1024) catch |err| switch (err) {
+fn loadNativeDepsDefaults(allocator: std.mem.Allocator, io: std.Io, path: []const u8) !NativeDepsDefaults {
+    const bytes = std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(256 * 1024)) catch |err| switch (err) {
         error.FileNotFound => return .{},
         else => return err,
     };
@@ -83,7 +77,7 @@ fn loadNativeDepsDefaults(allocator: std.mem.Allocator, path: []const u8) !Nativ
     return out;
 }
 
-fn run(allocator: std.mem.Allocator, options: Options) !void {
+fn run(allocator: std.mem.Allocator, io: std.Io, options: Options) !void {
     if (options.zig_version) |expected| {
         if (!std.mem.eql(u8, expected, builtin.zig_version_string)) {
             std.debug.print(
@@ -97,12 +91,12 @@ fn run(allocator: std.mem.Allocator, options: Options) !void {
     const defaults = if (options.voltaire_revision == null or
         options.guillotine_mini_revision == null or
         options.guillotine_revision == null)
-        try loadNativeDepsDefaults(allocator, options.native_deps_path)
+        try loadNativeDepsDefaults(allocator, io, options.native_deps_path)
     else
         NativeDepsDefaults{};
     defer defaults.deinit(allocator);
 
-    const manifest = try std.fs.cwd().readFileAlloc(allocator, options.manifest_path, 1024 * 1024);
+    const manifest = try std.Io.Dir.cwd().readFileAlloc(io, options.manifest_path, allocator, .limited(1024 * 1024));
     defer allocator.free(manifest);
 
     const dependencies = [_]Dependency{
@@ -121,7 +115,7 @@ fn run(allocator: std.mem.Allocator, options: Options) !void {
     };
 
     for (dependencies) |dependency| {
-        try checkDependency(allocator, manifest, dependency);
+        try checkDependency(allocator, io, manifest, dependency);
     }
 
     // Guillotine is wired via `.deps/guillotine` in `build.zig` rather than `build.zig.zon`;
@@ -131,11 +125,11 @@ fn run(allocator: std.mem.Allocator, options: Options) !void {
         const build_path = try std.fs.path.join(allocator, &.{ options.guillotine_path, "build.zig" });
         defer allocator.free(build_path);
         const present = blk: {
-            std.fs.cwd().access(build_path, .{}) catch break :blk false;
+            std.Io.Dir.cwd().access(io, build_path, .{}) catch break :blk false;
             break :blk true;
         };
         if (present) {
-            const actual = try readLocalRevision(allocator, options.guillotine_path);
+            const actual = try readLocalRevision(allocator, io, options.guillotine_path);
             defer allocator.free(actual);
             if (!std.mem.eql(u8, actual, expected)) {
                 std.debug.print(
@@ -209,16 +203,15 @@ fn parseArgs(args: []const []const u8) !Options {
 /// inside a jj-managed ZEVM checkout would report ZEVM's commit: such a path
 /// is `error.DependencyNotJjCheckout`. `--ignore-working-copy` keeps the
 /// query read-only, so a linked maintainer checkout is never snapshotted.
-fn readLocalRevision(allocator: std.mem.Allocator, local_path: []const u8) ![]u8 {
-    if (!hasOwnJjRepo(allocator, local_path)) {
+fn readLocalRevision(allocator: std.mem.Allocator, io: std.Io, local_path: []const u8) ![]u8 {
+    if (!hasOwnJjRepo(allocator, io, local_path)) {
         std.debug.print(
             "dependency-preflight: {s} is not a jj checkout; fetch it with tools/checkout-native.sh\n",
             .{local_path},
         );
         return error.DependencyNotJjCheckout;
     }
-    const result = std.process.Child.run(.{
-        .allocator = allocator,
+    const result = std.process.run(allocator, io, .{
         .argv = &.{
             "jj",                   "--no-pager", "--ignore-working-copy", "-R",         local_path,
             "log",                  "-r",         "@-",                    "--no-graph", "-T",
@@ -227,31 +220,32 @@ fn readLocalRevision(allocator: std.mem.Allocator, local_path: []const u8) ![]u8
     }) catch return error.DependencyRevisionUnavailable;
     defer allocator.free(result.stdout);
     defer allocator.free(result.stderr);
-    if (result.term != .Exited or result.term.Exited != 0) return error.DependencyRevisionUnavailable;
+    if (result.term != .exited or result.term.exited != 0) return error.DependencyRevisionUnavailable;
     // A merge working copy prints two parents and is never a single pin.
     const trimmed = std.mem.trim(u8, result.stdout, " \t\r\n");
     if (!isGitRevision(trimmed)) return error.MalformedGitRevision;
     return try allocator.dupe(u8, trimmed);
 }
 
-fn hasOwnJjRepo(allocator: std.mem.Allocator, local_path: []const u8) bool {
+fn hasOwnJjRepo(allocator: std.mem.Allocator, io: std.Io, local_path: []const u8) bool {
     const jj_path = std.fs.path.join(allocator, &.{ local_path, ".jj" }) catch return false;
     defer allocator.free(jj_path);
-    std.fs.cwd().access(jj_path, .{}) catch return false;
+    std.Io.Dir.cwd().access(io, jj_path, .{}) catch return false;
     return true;
 }
 
 fn checkDependency(
     allocator: std.mem.Allocator,
+    io: std.Io,
     manifest: []const u8,
     dependency: Dependency,
 ) !void {
     if (try containsLocalPathDependency(allocator, manifest, dependency.local_path)) {
         const build_path = try std.fs.path.join(allocator, &.{ dependency.local_path, "build.zig" });
         defer allocator.free(build_path);
-        try std.fs.cwd().access(build_path, .{});
+        try std.Io.Dir.cwd().access(io, build_path, .{});
         if (dependency.expected_revision) |expected| {
-            const actual = try readLocalRevision(allocator, dependency.local_path);
+            const actual = try readLocalRevision(allocator, io, dependency.local_path);
             defer allocator.free(actual);
             if (!std.mem.eql(u8, actual, expected)) {
                 std.debug.print(
@@ -292,7 +286,7 @@ fn unquoteZonString(slice: []const u8) ?[]const u8 {
 }
 
 fn containsLocalPathDependency(allocator: std.mem.Allocator, manifest: []const u8, local_path: []const u8) !bool {
-    const source = try allocator.dupeZ(u8, manifest);
+    const source = try allocator.dupeSentinel(u8, manifest, 0);
     defer allocator.free(source);
 
     var tokenizer = std.zig.Tokenizer.init(source);
@@ -337,7 +331,7 @@ fn archiveRevision(
     manifest: []const u8,
     repo: []const u8,
 ) ![]u8 {
-    const source = try allocator.dupeZ(u8, manifest);
+    const source = try allocator.dupeSentinel(u8, manifest, 0);
     defer allocator.free(source);
 
     const prefix = try std.fmt.allocPrint(
@@ -355,7 +349,7 @@ fn archiveRevision(
         const unquoted = unquoteZonString(source[tok.loc.start..tok.loc.end]) orelse continue;
         if (!std.mem.startsWith(u8, unquoted, prefix)) continue;
         const rest = unquoted[prefix.len..];
-        const end = std.mem.indexOf(u8, rest, ".tar.gz") orelse return error.MalformedDependencyUrl;
+        const end = std.mem.find(u8, rest, ".tar.gz") orelse return error.MalformedDependencyUrl;
         const revision = rest[0..end];
         if (!isGitRevision(revision)) return error.MalformedGitRevision;
         return try allocator.dupe(u8, revision);
@@ -368,7 +362,7 @@ fn dependencyHash(
     manifest: []const u8,
     repo: []const u8,
 ) ![]u8 {
-    const source = try allocator.dupeZ(u8, manifest);
+    const source = try allocator.dupeSentinel(u8, manifest, 0);
     defer allocator.free(source);
 
     const prefix = try std.fmt.allocPrint(
@@ -416,7 +410,7 @@ fn dependencyHash(
             .saw_eq => {
                 if (tok.tag == .string_literal) {
                     const hash = unquoteZonString(slice) orelse return error.MalformedDependencyHash;
-                    if (hash.len == 0 or std.mem.indexOfAny(u8, hash, " \t\r\n") != null) {
+                    if (hash.len == 0 or std.mem.findAny(u8, hash, " \t\r\n") != null) {
                         return error.MalformedDependencyHash;
                     }
                     return try allocator.dupe(u8, hash);
@@ -500,7 +494,7 @@ test "local dependencies resolve inside the zevm-owned .deps directory" {
     const manifest = ".path = \".deps/voltaire\"";
     try std.testing.expect(try containsLocalPathDependency(std.testing.allocator, manifest, ".deps/voltaire"));
     try std.testing.expect(!try containsLocalPathDependency(std.testing.allocator, manifest, "../voltaire"));
-    try checkDependency(std.testing.allocator, manifest, .{
+    try checkDependency(std.testing.allocator, std.testing.io, manifest, .{
         .name = "voltaire",
         .repo = "voltaire",
         .local_path = ".deps/voltaire",
@@ -508,7 +502,7 @@ test "local dependencies resolve inside the zevm-owned .deps directory" {
 }
 
 test "the checked-in manifest never resolves a sibling checkout" {
-    const manifest = try std.fs.cwd().readFileAlloc(std.testing.allocator, "build.zig.zon", 1024 * 1024);
+    const manifest = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, "build.zig.zon", std.testing.allocator, .limited(1024 * 1024));
     defer std.testing.allocator.free(manifest);
     try std.testing.expect(try containsLocalPathDependency(std.testing.allocator, manifest, ".deps/voltaire"));
     try std.testing.expect(try containsLocalPathDependency(std.testing.allocator, manifest, ".deps/guillotine-mini"));
@@ -519,10 +513,10 @@ test "the checked-in manifest never resolves a sibling checkout" {
 test "a checkout without its own jj repository is refused, never read through a parent" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const path = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    const path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
     defer std.testing.allocator.free(path);
-    try std.testing.expect(!hasOwnJjRepo(std.testing.allocator, path));
-    try std.testing.expectError(error.DependencyNotJjCheckout, readLocalRevision(std.testing.allocator, path));
-    try tmp.dir.makeDir(".jj");
-    try std.testing.expect(hasOwnJjRepo(std.testing.allocator, path));
+    try std.testing.expect(!hasOwnJjRepo(std.testing.allocator, std.testing.io, path));
+    try std.testing.expectError(error.DependencyNotJjCheckout, readLocalRevision(std.testing.allocator, std.testing.io, path));
+    try tmp.dir.createDir(std.testing.io, ".jj", .default_dir);
+    try std.testing.expect(hasOwnJjRepo(std.testing.allocator, std.testing.io, path));
 }

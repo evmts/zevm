@@ -1,6 +1,8 @@
 //! Node identity helpers for the P2P service: `--bootnodes` parsing and the
 //! persistent `<datadir>/nodekey`.
 const std = @import("std");
+const native_io = @import("../platform/native/io.zig");
+const entropy = @import("entropy.zig");
 const enode = @import("enode.zig");
 
 pub const nodekey_file_name = "nodekey";
@@ -19,22 +21,23 @@ pub fn parseBootnodes(allocator: std.mem.Allocator, text: []const u8) ![]enode.E
 /// Loads `<datadir>/nodekey` (64 hex chars), creating it on first start.
 /// Without a datadir the identity is ephemeral.
 pub fn loadOrCreateNodeKey(allocator: std.mem.Allocator, datadir: ?[]const u8) !enode.NodeKey {
-    const dir_path = datadir orelse return enode.NodeKey.generate(std.crypto.random);
-    var dir = try std.fs.cwd().makeOpenPath(dir_path, .{});
-    defer dir.close();
-    if (dir.readFileAlloc(allocator, nodekey_file_name, 256)) |text| {
+    const dir_path = datadir orelse return entropy.generateNodeKey();
+    const io = native_io.handle();
+    const dir = try std.Io.Dir.cwd().createDirPathOpen(io, dir_path, .{});
+    defer dir.close(io);
+    if (dir.readFileAlloc(io, nodekey_file_name, allocator, .limited(256))) |text| {
         defer allocator.free(text);
         return enode.NodeKey.fromPrivateKey(try enode.parseNodeKeyHex(text));
     } else |err| switch (err) {
         error.FileNotFound => {},
         else => return err,
     }
-    const key = try enode.NodeKey.generate(std.crypto.random);
+    const key = try entropy.generateNodeKey();
     const hex = enode.formatNodeKeyHex(key.private_key);
-    const file = try dir.createFile(nodekey_file_name, .{ .truncate = true, .mode = 0o600 });
-    defer file.close();
-    try file.writeAll(&hex);
-    try file.sync();
+    const file = try dir.createFile(io, nodekey_file_name, .{ .truncate = true, .permissions = .fromMode(0o600) });
+    defer file.close(io);
+    try file.writeStreamingAll(io, &hex);
+    try file.sync(io);
     return key;
 }
 
@@ -43,8 +46,8 @@ test "parseBootnodes handles empty, whitespace-trimmed lists, and rejects malfor
     defer std.testing.allocator.free(empty);
     try std.testing.expectEqual(@as(usize, 0), empty.len);
 
-    const k1 = try enode.NodeKey.fromPrivateKey([_]u8{0x11} ** 32);
-    const k2 = try enode.NodeKey.fromPrivateKey([_]u8{0x22} ** 32);
+    const k1 = try enode.NodeKey.fromPrivateKey(@as([32]u8, @splat(0x11)));
+    const k2 = try enode.NodeKey.fromPrivateKey(@as([32]u8, @splat(0x22)));
     const e1 = enode.Enode{
         .pubkey = k1.public_key,
         .ip = .{ 127, 0, 0, 1 },
@@ -82,7 +85,7 @@ test "loadOrCreateNodeKey persists key across restarts in datadir and generates 
 
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const dir_path = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
     defer std.testing.allocator.free(dir_path);
 
     const created = try loadOrCreateNodeKey(std.testing.allocator, dir_path);

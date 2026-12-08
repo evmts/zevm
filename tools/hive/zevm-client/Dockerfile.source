@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1.7
 
-ARG ZIG_VERSION=0.15.2
+ARG ZIG_VERSION=0.17.1
 ARG GETH_VERSION=v1.16.7
 ARG ZEVM_DOCKER_OPTIMIZE=ReleaseSafe
 

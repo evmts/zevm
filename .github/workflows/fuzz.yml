@@ -42,7 +42,7 @@ concurrency:
 
 env:
   # Keep in sync with build.zig.zon, mise.toml, and ci.yml.
-  ZIG_VERSION: "0.15.2"
+  ZIG_VERSION: "0.17.1"
   EXECUTION_APIS_REVISION: e263bc914fcd417d53ba71566ad03a8c49edd043
 
 jobs:

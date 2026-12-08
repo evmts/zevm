@@ -11,6 +11,7 @@
 //! Every block carries a CRC32C trailer. A lookup checks bounds and filter, then
 //! descends top -> index -> data, the last two through `BlockCache`.
 const std = @import("std");
+const native_io = @import("../platform/native/io.zig");
 const block = @import("block.zig");
 const block_cache = @import("block_cache.zig");
 const bloom = @import("bloom.zig");
@@ -38,9 +39,9 @@ pub fn fileName(buffer: *NameBuffer, id: u64) []const u8 {
     return std.fmt.bufPrint(buffer, "{d:0>12}.sst", .{id}) catch buffer[0..0];
 }
 
-pub fn deleteFile(dir: std.fs.Dir, id: u64) void {
+pub fn deleteFile(dir: std.Io.Dir, id: u64) void {
     var buffer: NameBuffer = undefined;
-    dir.deleteFile(fileName(&buffer, id)) catch |err| {
+    dir.deleteFile(native_io.handle(), fileName(&buffer, id)) catch |err| {
         // Harmless: the next open removes it.
         log.warn(.lsm, "table_delete_failed id={} error={s}", .{ id, @errorName(err) });
     };
@@ -59,8 +60,8 @@ pub const Footer = extern struct {
 
 pub const Table = struct {
     allocator: std.mem.Allocator,
-    dir: std.fs.Dir,
-    file: std.fs.File,
+    dir: std.Io.Dir,
+    file: std.Io.File,
     column: u8,
     id: u64,
     size: u64,
@@ -74,15 +75,15 @@ pub const Table = struct {
     refs: ref_count.RefCount = .{},
     obsolete: std.atomic.Value(bool) = .init(false),
 
-    pub fn open(allocator: std.mem.Allocator, dir: std.fs.Dir, column: u8, id: u64) !*Table {
+    pub fn open(allocator: std.mem.Allocator, dir: std.Io.Dir, column: u8, id: u64) !*Table {
         var name: NameBuffer = undefined;
-        const file = dir.openFile(fileName(&name, id), .{}) catch |err|
+        const file = dir.openFile(native_io.handle(), fileName(&name, id), .{}) catch |err|
             return if (err == error.FileNotFound) error.Corrupt else err;
-        errdefer file.close();
-        const size = try file.getEndPos();
+        errdefer file.close(native_io.handle());
+        const size = try file.length(native_io.handle());
         const footer_at = std.math.sub(u64, size, Footer.disk_len) catch return error.Corrupt;
         var footer: Footer = undefined;
-        if (try file.preadAll(std.mem.asBytes(&footer), footer_at) != @sizeOf(Footer)) return error.Corrupt;
+        if (try file.readPositionalAll(native_io.handle(), std.mem.asBytes(&footer), footer_at) != @sizeOf(Footer)) return error.Corrupt;
         if (!std.mem.eql(u8, &footer.magic, &magic)) return error.Corrupt;
         const tail_at = std.math.sub(u64, footer_at, footer.bounds_len) catch return error.Corrupt;
         const tail_len = std.math.cast(u32, size - tail_at - block.crc_len) orelse return error.Corrupt;
@@ -118,7 +119,7 @@ pub const Table = struct {
     /// The last release closes the file, and deletes it once obsolete.
     pub fn release(self: *Table) void {
         if (!self.refs.release()) return;
-        self.file.close();
+        self.file.close(native_io.handle());
         if (self.obsolete.load(.acquire)) deleteFile(self.dir, self.id);
         for ([_]*block_cache.Block{ self.tail, self.filter, self.top_block }) |held| held.release();
         self.allocator.destroy(self);
@@ -169,11 +170,11 @@ pub fn blockInFile(size: u64, offset: u64, len: u32) bool {
     return total <= size and offset <= size - total;
 }
 
-fn readBlock(allocator: std.mem.Allocator, file: std.fs.File, size: u64, handle: block.Handle) !*block_cache.Block {
+fn readBlock(allocator: std.mem.Allocator, file: std.Io.File, size: u64, handle: block.Handle) !*block_cache.Block {
     if (!blockInFile(size, handle.offset, handle.len)) return error.Corrupt;
     const fresh = try block_cache.Block.create(allocator, handle.len);
     errdefer fresh.release();
-    if (try file.preadAll(fresh.bytes, handle.offset) != fresh.bytes.len) return error.Corrupt;
+    if (try file.readPositionalAll(native_io.handle(), fresh.bytes, handle.offset) != fresh.bytes.len) return error.Corrupt;
     _ = try block.checked(fresh.bytes);
     return fresh;
 }
@@ -251,16 +252,16 @@ fn compareMax(key: []const u8, table: *const Table) std.math.Order {
 pub const TableWriter = struct {
     /// An arena: the writer frees nothing.
     allocator: std.mem.Allocator,
-    out: std.fs.File.Writer,
+    out: std.Io.File.Writer,
     block_bytes: usize,
     offset: u64 = 0,
     data: block.Builder = .{},
     index: block.Builder = .{},
     top: block.Builder = .{},
-    hashes: std.ArrayList(u64) = .{},
+    hashes: std.ArrayList(u64) = .empty,
     deletions: u64 = 0,
-    first_key: std.ArrayList(u8) = .{},
-    last_key: std.ArrayList(u8) = .{},
+    first_key: std.ArrayList(u8) = .empty,
+    last_key: std.ArrayList(u8) = .empty,
 
     pub fn add(self: *TableWriter, key: []const u8, value: ?[]const u8) !void {
         if (self.hashes.items.len == 0) {
@@ -308,7 +309,7 @@ pub const TableWriter = struct {
             .deletions = self.deletions,
             .bounds_len = 0,
         };
-        var tail = std.ArrayList(u8){};
+        var tail: std.ArrayList(u8) = .empty;
         try block.appendEntry(self.allocator, &tail, self.first_key.items, self.last_key.items);
         footer.bounds_len = @intCast(tail.items.len);
         try tail.appendSlice(self.allocator, std.mem.asBytes(&footer));
@@ -345,18 +346,18 @@ test "sstable TableWriter and Table round-trip point gets and bloom rejection" {
 
     var name: NameBuffer = undefined;
     {
-        const f = try tmp.dir.createFile(fileName(&name, 1), .{});
-        defer f.close();
+        const f = try tmp.dir.createFile(native_io.handle(), fileName(&name, 1), .{});
+        defer f.close(native_io.handle());
         var arena = std.heap.ArenaAllocator.init(allocator);
         defer arena.deinit();
-        var w = TableWriter{ .allocator = arena.allocator(), .out = f.writer(try arena.allocator().alloc(u8, 4096)), .block_bytes = 64 };
+        var w = TableWriter{ .allocator = arena.allocator(), .out = f.writer(native_io.handle(), try arena.allocator().alloc(u8, 4096)), .block_bytes = 64 };
         try w.add("a", "1");
         try w.add("c", "3");
         try w.finish();
     }
     const tbl = try Table.open(allocator, tmp.dir, 0, 1);
     defer tbl.release();
-    var out = std.ArrayList(u8){};
+    var out: std.ArrayList(u8) = .empty;
     defer out.deinit(allocator);
     const sink = Sink{ .list = &out, .allocator = allocator };
     try std.testing.expectEqual(Lookup.found, try tbl.get(&cache, "a", bloom.hashKey("a"), sink));

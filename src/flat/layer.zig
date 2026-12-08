@@ -135,17 +135,17 @@ pub const BlockLayer = struct {
 
 test "BlockLayer stores flat diffs, wipes, code, and trie nodes without leaks" {
     const allocator = std.testing.allocator;
-    var layer = BlockLayer.init(allocator, 1, [_]u8{1} ** 32, [_]u8{0} ** 32, [_]u8{2} ** 32);
+    var layer = BlockLayer.init(allocator, 1, @as([32]u8, @splat(1)), @as([32]u8, @splat(0)), @as([32]u8, @splat(2)));
     defer layer.deinit();
 
-    const ah = [_]u8{0xaa} ** 32;
-    const sk = [_]u8{0xaa} ** 32 ++ [_]u8{0xbb} ** 32;
+    const ah = @as([32]u8, @splat(0xaa));
+    const sk = @as([32]u8, @splat(0xaa)) ++ @as([32]u8, @splat(0xbb));
     try layer.putAccount(ah, .{ .nonce = 1, .balance = 50 });
     try layer.putStorage(sk, 111);
     try layer.markStorageWiped(ah);
     try std.testing.expect(layer.storage.get(sk) == null);
     try layer.putStorage(sk, 999);
-    try layer.putCode([_]u8{0xcc} ** 32, "\x60\x00");
+    try layer.putCode(@as([32]u8, @splat(0xcc)), "\x60\x00");
     try layer.putTrieAccount("p1", "node-v1");
     try layer.putTrieAccount("p1", "node-v2");
     try layer.putTrieStorage("sp1", null);

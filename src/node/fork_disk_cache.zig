@@ -14,6 +14,7 @@
 
 const builtin = @import("builtin");
 const std = @import("std");
+const native_io = @import("../platform/native/io.zig");
 const platform_mod = @import("../platform/root.zig");
 const log = @import("../log.zig");
 
@@ -68,7 +69,7 @@ pub const CachingResolver = struct {
             log.debug(.fork, "fork_cache_chain_id_unavailable error={s}", .{@errorName(err)});
             return self.forward(allocator, request);
         };
-        var path_buffer: [std.fs.max_path_bytes]u8 = undefined;
+        var path_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
         const path = entryPath(&path_buffer, self.dir, self.url, chain_id, self.block_number, request) catch |err| {
             log.debug(.fork, "fork_cache_path_unavailable error={s}", .{@errorName(err)});
             return self.forward(allocator, request);
@@ -87,7 +88,7 @@ pub const CachingResolver = struct {
 
     fn resolveChainId(self: *CachingResolver, allocator: std.mem.Allocator) !u64 {
         if (self.chain_id) |chain_id| return chain_id;
-        var path_buffer: [std.fs.max_path_bytes]u8 = undefined;
+        var path_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
         const path = try endpointPath(&path_buffer, self.dir, self.url);
         if (try readEntry(allocator, path)) |stored| {
             defer allocator.free(stored);
@@ -113,7 +114,7 @@ pub const CachingResolver = struct {
 pub fn isCacheable(request: platform_mod.RpcRequest) bool {
     if (cacheable_methods.get(request.method) == null) return false;
     for (mutable_tags) |tag| {
-        if (std.mem.indexOf(u8, request.params_json, tag) != null) return false;
+        if (std.mem.find(u8, request.params_json, tag) != null) return false;
     }
     return true;
 }
@@ -159,7 +160,7 @@ fn endpointDigest(url: []const u8) [64]u8 {
 }
 
 fn readEntry(allocator: std.mem.Allocator, path: []const u8) !?[]u8 {
-    return std.fs.cwd().readFileAlloc(allocator, path, max_entry_bytes) catch |err| switch (err) {
+    return std.Io.Dir.cwd().readFileAlloc(native_io.handle(), path, allocator, .limited(max_entry_bytes + 1)) catch |err| switch (err) {
         error.OutOfMemory => error.OutOfMemory,
         error.FileNotFound, error.NotDir => null,
         else => {
@@ -171,37 +172,39 @@ fn readEntry(allocator: std.mem.Allocator, path: []const u8) !?[]u8 {
 
 /// Writes `payload` to a unique sibling temp file, then renames it over `path`.
 fn writeEntry(path: []const u8, payload: []const u8) !void {
-    const parent = std.fs.path.dirname(path) orelse return error.InvalidForkCachePath;
-    const cwd = std.fs.cwd();
-    try cwd.makePath(parent);
-    var temp_buffer: [std.fs.max_path_bytes]u8 = undefined;
-    const temp_path = try std.fmt.bufPrint(&temp_buffer, "{s}.tmp-{x}", .{ path, std.crypto.random.int(u64) });
+    const parent = std.Io.Dir.path.dirname(path) orelse return error.InvalidForkCachePath;
+    const cwd = std.Io.Dir.cwd();
+    try cwd.createDirPath(native_io.handle(), parent);
+    var temp_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    var suffix: u64 = undefined;
+    native_io.handle().random(std.mem.asBytes(&suffix));
+    const temp_path = try std.fmt.bufPrint(&temp_buffer, "{s}.tmp-{x}", .{ path, suffix });
     try writeEntryWithTemp(cwd, path, temp_path, payload);
 }
 
-fn writeEntryWithTemp(dir: std.fs.Dir, path: []const u8, temp_path: []const u8, payload: []const u8) !void {
-    var file = try dir.createFile(temp_path, .{ .exclusive = true });
-    errdefer dir.deleteFile(temp_path) catch |err| {
+fn writeEntryWithTemp(dir: std.Io.Dir, path: []const u8, temp_path: []const u8, payload: []const u8) !void {
+    const file = try dir.createFile(native_io.handle(), temp_path, .{ .exclusive = true });
+    errdefer dir.deleteFile(native_io.handle(), temp_path) catch |err| {
         log.debug(.fork, "fork_cache_temp_cleanup_failed error={s}", .{@errorName(err)});
     };
     {
-        defer file.close();
-        try file.writeAll(payload);
+        defer file.close(native_io.handle());
+        try file.writeStreamingAll(native_io.handle(), payload);
     }
-    try dir.rename(temp_path, path);
+    try dir.rename(temp_path, dir, path, native_io.handle());
 }
 
 test "fork_disk_cache exclusive temp collision leaves the other writer's file intact" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    try tmp.dir.writeFile(.{ .sub_path = "entry.tmp", .data = "other writer" });
+    try tmp.dir.writeFile(native_io.handle(), .{ .sub_path = "entry.tmp", .data = "other writer" });
     try std.testing.expectError(error.PathAlreadyExists, writeEntryWithTemp(tmp.dir, "entry", "entry.tmp", "ours"));
     var buffer: [32]u8 = undefined;
-    try std.testing.expectEqualStrings("other writer", try tmp.dir.readFile("entry.tmp", &buffer));
+    try std.testing.expectEqualStrings("other writer", try tmp.dir.readFile(std.testing.io, "entry.tmp", &buffer));
 
-    try tmp.dir.makeDir("entry");
+    try tmp.dir.createDir(native_io.handle(), "entry", .default_dir);
     try std.testing.expectError(error.IsDir, writeEntryWithTemp(tmp.dir, "entry", "ours.tmp", "ours"));
-    try std.testing.expectError(error.FileNotFound, tmp.dir.access("ours.tmp", .{}));
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(native_io.handle(), "ours.tmp", .{}));
 }
 
 fn parseQuantityPayload(payload: []const u8) !u64 {

@@ -12,6 +12,7 @@
 //!   address[20], balance (big-endian, minimal), nonce (big-endian, minimal),
 //!   code, slots (slot_count * 64 bytes: key[32] then value[32], sorted by key).
 const std = @import("std");
+const native_io = @import("platform/native/io.zig");
 const builtin = @import("builtin");
 const cli = @import("cli.zig");
 const log = @import("log.zig");
@@ -222,8 +223,8 @@ pub fn materialize(
     const dir_path = if (datadir) |path| try allocator.dupe(u8, path) else try userTempDirPath(allocator);
     defer allocator.free(dir_path);
     // Open with `.iterate = true` so Linux does not use `O_PATH`, which rejects `fchmod`.
-    var dir = try std.fs.cwd().makeOpenPath(dir_path, .{ .iterate = true });
-    defer dir.close();
+    var dir = try std.Io.Dir.cwd().createDirPathOpen(native_io.handle(), dir_path, .{ .open_options = .{ .iterate = true } });
+    defer dir.close(native_io.handle());
     // A shared temp root is world-writable: refuse a directory another user
     // owns or can write, since the runtime re-reads the file after startup.
     if (datadir == null) try requirePrivateDir(dir);
@@ -238,40 +239,47 @@ pub fn materialize(
 /// `$TMPDIR/zevm-<uid>` (`%TEMP%\zevm` on Windows). Caller owns the result.
 pub fn userTempDirPath(allocator: std.mem.Allocator) ![]u8 {
     const is_windows = comptime builtin.os.tag == .windows;
-    const root = std.process.getEnvVarOwned(allocator, if (is_windows) "TEMP" else "TMPDIR") catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => try allocator.dupe(u8, if (is_windows) "." else "/tmp"),
-    };
-    defer allocator.free(root);
+    const root = native_io.getenv(if (is_windows) "TEMP" else "TMPDIR") orelse if (is_windows) "." else "/tmp";
     var leaf_buffer: [32]u8 = undefined;
     const leaf = if (is_windows)
         "zevm"
     else
-        std.fmt.bufPrint(&leaf_buffer, "zevm-{d}", .{std.posix.getuid()}) catch return error.UnsafeGenesisDir;
+        std.fmt.bufPrint(&leaf_buffer, "zevm-{d}", .{std.c.getuid()}) catch return error.UnsafeGenesisDir;
     return std.fs.path.join(allocator, &.{ root, leaf });
 }
 
-fn requirePrivateDir(dir: std.fs.Dir) !void {
+fn requirePrivateDir(dir: std.Io.Dir) !void {
     if (comptime builtin.os.tag == .windows) return;
-    const stat = try std.posix.fstat(dir.fd);
-    if (stat.uid != std.posix.getuid()) return error.UnsafeGenesisDir;
-    // Drop group and other access on a directory this user owns.
-    if (stat.mode & 0o077 != 0) try dir.chmod(0o700);
+    const mode = if (comptime builtin.os.tag == .linux) blk: {
+        var stat: std.os.linux.Statx = undefined;
+        const requested: std.os.linux.STATX = .{ .UID = true, .MODE = true };
+        const result = std.os.linux.statx(dir.handle, "", std.os.linux.AT.EMPTY_PATH, requested, &stat);
+        if (std.os.linux.errno(result) != .SUCCESS or !stat.mask.UID or !stat.mask.MODE) return error.UnsafeGenesisDir;
+        if (stat.uid != std.c.getuid()) return error.UnsafeGenesisDir;
+        break :blk stat.mode;
+    } else blk: {
+        var stat: std.c.Stat = undefined;
+        if (std.c.fstat(dir.handle, &stat) != 0 or stat.uid != std.c.getuid()) return error.UnsafeGenesisDir;
+        break :blk stat.mode;
+    };
+    if (mode & 0o077 != 0) try dir.setPermissions(native_io.handle(), .fromMode(0o700));
 }
 
-fn writeAtomic(dir: std.fs.Dir, file_name: []const u8, bytes: []const u8) !void {
+fn writeAtomic(dir: std.Io.Dir, file_name: []const u8, bytes: []const u8) !void {
     var tmp_buffer: [64]u8 = undefined;
-    const tmp_name = try std.fmt.bufPrint(&tmp_buffer, "{s}.tmp-{x}", .{ file_name, std.crypto.random.int(u64) });
-    const file = try dir.createFile(tmp_name, .{ .exclusive = true });
-    errdefer dir.deleteFile(tmp_name) catch |cleanup_err| {
+    var nonce: u64 = undefined;
+    try native_io.handle().randomSecure(std.mem.asBytes(&nonce));
+    const tmp_name = try std.fmt.bufPrint(&tmp_buffer, "{s}.tmp-{x}", .{ file_name, nonce });
+    const file = try dir.createFile(native_io.handle(), tmp_name, .{ .exclusive = true });
+    errdefer dir.deleteFile(native_io.handle(), tmp_name) catch |cleanup_err| {
         log.warn(.startup, "preset_genesis_cleanup_failed file={s} error={s}", .{ tmp_name, @errorName(cleanup_err) });
     };
     {
-        defer file.close();
-        try file.writeAll(bytes);
-        try file.sync();
+        defer file.close(native_io.handle());
+        try file.writeStreamingAll(native_io.handle(), bytes);
+        try file.sync(native_io.handle());
     }
-    try dir.rename(tmp_name, file_name);
+    try dir.rename(tmp_name, dir, file_name, native_io.handle());
 }
 
 test {

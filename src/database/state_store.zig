@@ -336,7 +336,7 @@ test "VoltaireStateStore satisfies comptime contract and VTable operations" {
 
     var store = VoltaireStateStore.init(&sm);
     const iface = store.interface();
-    const addr = primitives.Address{ .bytes = [_]u8{0x11} ** 20 };
+    const addr = primitives.Address{ .bytes = @as([20]u8, @splat(0x11)) };
 
     try iface.setBalance(addr, 500);
     try iface.setNonce(addr, 3);

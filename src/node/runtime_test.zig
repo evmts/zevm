@@ -23,9 +23,9 @@ fn writeTmpFile(
     name: []const u8,
     body: []const u8,
 ) ![]u8 {
-    var file = try tmp_dir.dir.createFile(name, .{ .truncate = true });
-    defer file.close();
-    try file.writeAll(body);
+    var file = try tmp_dir.dir.createFile(std.testing.io, name, .{ .truncate = true });
+    defer file.close(std.testing.io);
+    try file.writeStreamingAll(std.testing.io, body);
     return tmpPath(allocator, tmp_dir, name);
 }
 
@@ -300,8 +300,8 @@ test "NodeRuntime mining fallback stores canonical signed legacy raw transaction
         .value = 1000,
         .data = &input,
         .v = 0,
-        .r = [_]u8{0} ** 32,
-        .s = [_]u8{0} ** 32,
+        .r = @as([32]u8, @splat(0)),
+        .s = @as([32]u8, @splat(0)),
     };
     const signed = try tx_encoding.signLegacyTransaction(
         std.testing.allocator,
@@ -348,7 +348,7 @@ test "NodeRuntime mining populates BLOCKHASH parent history" {
 
     const genesis_block = (try rt.blockchain.getBlockByNumber(0)).?;
     const sender = runtime.DEFAULT_DEV_ACCOUNTS[0];
-    const contract = primitives.Address{ .bytes = [_]u8{0x10} ++ [_]u8{0} ** 19 };
+    const contract = primitives.Address{ .bytes = [_]u8{0x10} ++ @as([19]u8, @splat(0)) };
     try rt.setCode(contract, &STORE_BLOCKHASH_ZERO);
 
     const unsigned = primitives.Transaction.LegacyTransaction{
@@ -359,8 +359,8 @@ test "NodeRuntime mining populates BLOCKHASH parent history" {
         .value = 0,
         .data = &.{},
         .v = 0,
-        .r = [_]u8{0} ** 32,
-        .s = [_]u8{0} ** 32,
+        .r = @as([32]u8, @splat(0)),
+        .s = @as([32]u8, @splat(0)),
     };
     const signed = try tx_encoding.signLegacyTransaction(
         std.testing.allocator,
@@ -1150,12 +1150,12 @@ test "pending transaction events are kept only for pending filters" {
     var rt = try runtime.NodeRuntime.init(std.testing.allocator, null);
     defer rt.deinit();
 
-    try rt.recordPendingTransactionFilterEvent([_]u8{1} ** 32);
+    try rt.recordPendingTransactionFilterEvent(@as([32]u8, @splat(1)));
     try std.testing.expectEqual(@as(usize, 0), rt.pending_transaction_filter_events.items.len);
 
     const id = try rt.createPendingTransactionFilter();
     for (0..runtime.MAX_PENDING_TRANSACTION_FILTER_EVENTS + 10) |index| {
-        var hash = [_]u8{0} ** 32;
+        var hash = @as([32]u8, @splat(0));
         std.mem.writeInt(u64, hash[0..8], index, .big);
         try rt.recordPendingTransactionFilterEvent(hash);
     }
@@ -1182,7 +1182,7 @@ test "engine payload jobs are bounded and evict the oldest job" {
     const parent = (try rt.blockchain.getBlockByNumber(0)).?.hash;
     const attrs = runtime.EnginePayloadAttributes{
         .timestamp = 12,
-        .prev_randao = [_]u8{0} ** 32,
+        .prev_randao = @as([32]u8, @splat(0)),
         .fee_recipient = primitives.Address.ZERO_ADDRESS,
     };
     const first = try rt.createEnginePayloadJob(parent, attrs);
@@ -1299,7 +1299,7 @@ fn initLightRuntimeForTest(consensus_rpc_url: []const u8, checkpoint_dir: ?[]con
             .network = .mainnet,
             .consensus_rpc_url = consensus_rpc_url,
             .advance_on_request = true,
-            .checkpoint = [_]u8{0xaa} ** 32,
+            .checkpoint = @as([32]u8, @splat(0xaa)),
             .checkpoint_source = .explicit,
             .checkpoint_dir = checkpoint_dir,
         },
@@ -1370,7 +1370,7 @@ test "txpool pruneBelowNonce removes consumed-nonce txs" {
     var pool = @import("../txpool.zig").TransactionPool.init(allocator);
     defer pool.deinit();
 
-    const sender = primitives.Address{ .bytes = [_]u8{0x20} ++ [_]u8{0} ** 19 };
+    const sender = primitives.Address{ .bytes = [_]u8{0x20} ++ @as([19]u8, @splat(0)) };
     try pool.setNonce(sender, 0);
     try pool.add(allocator, .{
         .sender = sender,
@@ -1378,7 +1378,7 @@ test "txpool pruneBelowNonce removes consumed-nonce txs" {
         .gas_limit = 21000,
         .max_fee_per_gas = 100,
         .max_priority_fee_per_gas = 1,
-        .hash = [_]u8{0xa0} ** 32,
+        .hash = @as([32]u8, @splat(0xa0)),
     });
     try pool.add(allocator, .{
         .sender = sender,
@@ -1386,7 +1386,7 @@ test "txpool pruneBelowNonce removes consumed-nonce txs" {
         .gas_limit = 21000,
         .max_fee_per_gas = 100,
         .max_priority_fee_per_gas = 1,
-        .hash = [_]u8{0xa1} ** 32,
+        .hash = @as([32]u8, @splat(0xa1)),
     });
     try pool.add(allocator, .{
         .sender = sender,
@@ -1394,7 +1394,7 @@ test "txpool pruneBelowNonce removes consumed-nonce txs" {
         .gas_limit = 21000,
         .max_fee_per_gas = 100,
         .max_priority_fee_per_gas = 1,
-        .hash = [_]u8{0xa2} ** 32,
+        .hash = @as([32]u8, @splat(0xa2)),
     });
     try std.testing.expectEqual(@as(usize, 3), pool.items().len);
 
@@ -1424,7 +1424,7 @@ test "light mode persists a new finalized checkpoint to checkpoint_dir" {
     defer rt.deinit();
 
     const light = &rt.light.?;
-    const finalized = [_]u8{0xbb} ** 32;
+    const finalized = @as([32]u8, @splat(0xbb));
     light.engine.last_checkpoint = finalized;
     light.persistLatestCheckpoint(std.testing.allocator);
 
@@ -1457,21 +1457,21 @@ test "revalidateAgainstState updates nonces in both directions" {
     var pool = txpool_mod.TransactionPool.init(allocator);
     defer pool.deinit();
 
-    const sender = primitives.Address{ .bytes = [_]u8{0x30} ++ [_]u8{0} ** 19 };
+    const sender = primitives.Address{ .bytes = [_]u8{0x30} ++ @as([19]u8, @splat(0)) };
     try pool.setNonce(sender, 5);
     try pool.add(allocator, .{
         .sender = sender,
         .nonce = 5,
         .gas_limit = 21000,
         .max_fee_per_gas = 100,
-        .hash = [_]u8{0xb0} ** 32,
+        .hash = @as([32]u8, @splat(0xb0)),
     });
     try pool.add(allocator, .{
         .sender = sender,
         .nonce = 6,
         .gas_limit = 21000,
         .max_fee_per_gas = 100,
-        .hash = [_]u8{0xb1} ** 32,
+        .hash = @as([32]u8, @splat(0xb1)),
     });
     try std.testing.expectEqual(@as(usize, 2), pool.items().len);
     try std.testing.expectEqual(@as(usize, 2), pool.pendingCount());
@@ -1597,8 +1597,8 @@ fn queueEngineTestTx(
         .value = value,
         .data = data,
         .v = 0,
-        .r = [_]u8{0} ** 32,
-        .s = [_]u8{0} ** 32,
+        .r = @as([32]u8, @splat(0)),
+        .s = @as([32]u8, @splat(0)),
     };
     const signed = try tx_encoding.signLegacyTransaction(std.testing.allocator, unsigned, account.private_key, rt.chain_id);
     const raw = try tx_encoding.encodeLegacyTransactionEnvelope(std.testing.allocator, signed);
@@ -1639,7 +1639,7 @@ fn mineEngineTestChain(rt: *runtime.NodeRuntime, tx_hashes: *[6][32]u8) !void {
     tx_hashes[3] = try queueEngineTestTx(rt, 2, 0, genesis.DEV_ACCOUNTS[6].address, 2000, &.{});
     try rt.mineBlocks(1, 0);
 
-    const fresh = primitives.Address{ .bytes = [_]u8{0xfe} ** 20 };
+    const fresh = primitives.Address{ .bytes = @as([20]u8, @splat(0xfe)) };
     tx_hashes[4] = try queueEngineTestTx(rt, 1, 1, contract, 9, &.{});
     tx_hashes[5] = try queueEngineTestTx(rt, 3, 0, fresh, 3000, &.{});
     try rt.mineBlocks(1, 0);
@@ -1713,8 +1713,8 @@ test "engine newPayload then forkchoice executes each block once" {
     // Three newPayload executions and no forkchoice replays.
     const snapshot = try telemetry.exportSnapshotJson(std.testing.allocator);
     defer std.testing.allocator.free(snapshot);
-    try std.testing.expect(std.mem.indexOf(u8, snapshot, "\"totalBlocksRecorded\":3,") != null);
-    try std.testing.expect(std.mem.indexOf(u8, snapshot, "engine_fcu_replay") == null);
+    try std.testing.expect(std.mem.find(u8, snapshot, "\"totalBlocksRecorded\":3,") != null);
+    try std.testing.expect(std.mem.find(u8, snapshot, "engine_fcu_replay") == null);
 }
 
 test "engine newPayload on the canonical head after a datadir restart does not replay from genesis" {
@@ -1726,7 +1726,7 @@ test "engine newPayload on the canonical head after a datadir restart does not r
 
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const path = try tmp.dir.realpathAlloc(allocator, ".");
+    const path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(path);
 
     {
@@ -1812,7 +1812,7 @@ fn seedLargeStorageAccount(rt: *runtime.NodeRuntime, address: primitives.Address
 
 test "engine trie caches built on a fresh import state survive adoption and drop on a failed import" {
     const allocator = std.testing.allocator;
-    const large = primitives.Address{ .bytes = [_]u8{0x5a} ** 20 };
+    const large = primitives.Address{ .bytes = @as([20]u8, @splat(0x5a)) };
     var src = try runtime.NodeRuntime.init(allocator, null);
     defer src.deinit();
     try seedLargeStorageAccount(&src, large);

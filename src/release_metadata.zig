@@ -63,11 +63,11 @@ pub const ReleaseMetadataError = error{
     ValueMismatch,
 };
 
-pub fn main() !void {
-    runMain() catch |err| {
+pub fn main(init: std.process.Init) !void {
+    runMain(init) catch |err| {
         if (err == error.InvalidArgs) {
             var buffer: [256]u8 = undefined;
-            var stderr = std.fs.File.stderr().writer(&buffer);
+            var stderr = std.Io.File.stderr().writer(init.io, &buffer);
             stderr.interface.writeAll(
                 "usage: release-metadata [--out-dir PATH] [--release-identifier IDENTIFIER]\n",
             ) catch return err;
@@ -77,19 +77,13 @@ pub fn main() !void {
     };
 }
 
-fn runMain() !void {
-    var gpa = std.heap.GeneralPurposeAllocator(.{}){};
-    defer _ = gpa.deinit();
-    const allocator = gpa.allocator();
-
-    const args = try std.process.argsAlloc(allocator);
-    defer std.process.argsFree(allocator, args);
-
+fn runMain(init: std.process.Init) !void {
+    const args = try init.minimal.args.toSlice(init.arena.allocator());
     const options = try parseArgs(args);
-    try generateReleaseMetadataFiles(allocator, options);
+    try generateReleaseMetadataFiles(init.gpa, init.io, options);
 }
 
-pub fn parseArgs(args: []const [:0]u8) ReleaseMetadataError!CliOptions {
+pub fn parseArgs(args: []const [:0]const u8) ReleaseMetadataError!CliOptions {
     var options = CliOptions{};
     var index: usize = 1;
     while (index < args.len) {
@@ -112,16 +106,17 @@ pub fn parseArgs(args: []const [:0]u8) ReleaseMetadataError!CliOptions {
 
 pub fn generateReleaseMetadataFiles(
     allocator: std.mem.Allocator,
+    io: std.Io,
     options: CliOptions,
 ) !void {
-    const zevm_revision = try captureGitRevision(allocator, ".");
+    const zevm_revision = try captureGitRevision(allocator, io, ".");
     defer allocator.free(zevm_revision);
 
-    const voltaire_revision = try captureDependencyRevision(allocator, "voltaire");
+    const voltaire_revision = try captureDependencyRevision(allocator, io, "voltaire");
     defer allocator.free(voltaire_revision);
-    const guillotine_revision = try captureDependencyRevision(allocator, "guillotine");
+    const guillotine_revision = try captureDependencyRevision(allocator, io, "guillotine");
     defer allocator.free(guillotine_revision);
-    const guillotine_mini_revision = try captureDependencyRevision(allocator, "guillotine-mini");
+    const guillotine_mini_revision = try captureDependencyRevision(allocator, io, "guillotine-mini");
     defer allocator.free(guillotine_mini_revision);
 
     var generated_release_identifier: ?[]u8 = null;
@@ -156,57 +151,57 @@ pub fn generateReleaseMetadataFiles(
     try validateReleaseTupleJson(allocator, tuple_json, tuple);
     try validateLightDefaultCheckpointsJson(allocator, checkpoints_json, checkpoints);
 
-    try std.fs.cwd().makePath(options.out_dir);
+    try std.Io.Dir.cwd().createDirPath(io, options.out_dir);
 
     const tuple_path = try std.fs.path.join(allocator, &.{ options.out_dir, release_tuple_filename });
     defer allocator.free(tuple_path);
     const checkpoints_path = try std.fs.path.join(allocator, &.{ options.out_dir, light_default_checkpoints_filename });
     defer allocator.free(checkpoints_path);
 
-    try writeFile(tuple_path, tuple_json);
-    try writeFile(checkpoints_path, checkpoints_json);
+    try writeFile(io, tuple_path, tuple_json);
+    try writeFile(io, checkpoints_path, checkpoints_json);
 }
 
-fn captureGitRevision(allocator: std.mem.Allocator, cwd: []const u8) ![]u8 {
+fn captureGitRevision(allocator: std.mem.Allocator, io: std.Io, cwd: []const u8) ![]u8 {
     // Prefer read-only Jujutsu (`jj`) when the checkout has a `.jj` repo; fall back
     // to `git rev-parse HEAD` in CI runners without `jj`.
     const jj_dir = try std.fs.path.join(allocator, &.{ cwd, ".jj" });
     defer allocator.free(jj_dir);
     const has_jj = blk: {
-        std.fs.cwd().access(jj_dir, .{}) catch break :blk false;
+        std.Io.Dir.cwd().access(io, jj_dir, .{}) catch break :blk false;
         break :blk true;
     };
     if (has_jj) {
-        if (std.process.Child.run(.{
-            .allocator = allocator,
+        if (std.process.run(allocator, io, .{
             .argv = &.{
                 "jj",                   "--no-pager",       "--ignore-working-copy", "log",
                 "-r",                   "if(empty, @-, @)", "--no-graph",            "-T",
                 "commit_id ++ \"\\n\"",
             },
-            .cwd = cwd,
-            .max_output_bytes = 4096,
+            .cwd = .{ .path = cwd },
+            .stdout_limit = .limited(4096),
+            .stderr_limit = .limited(4096),
         })) |jj_res| {
             defer allocator.free(jj_res.stdout);
             defer allocator.free(jj_res.stderr);
-            if (jj_res.term == .Exited and jj_res.term.Exited == 0) {
+            if (jj_res.term == .exited and jj_res.term.exited == 0) {
                 const rev = std.mem.trim(u8, jj_res.stdout, " \t\r\n");
                 if (isGitRevision(rev)) return try allocator.dupe(u8, rev);
             }
         } else |_| {}
     }
 
-    const result = try std.process.Child.run(.{
-        .allocator = allocator,
+    const result = try std.process.run(allocator, io, .{
         .argv = &.{ "git", "rev-parse", "HEAD" },
-        .cwd = cwd,
-        .max_output_bytes = 4096,
+        .cwd = .{ .path = cwd },
+        .stdout_limit = .limited(4096),
+        .stderr_limit = .limited(4096),
     });
     defer allocator.free(result.stdout);
     defer allocator.free(result.stderr);
 
     switch (result.term) {
-        .Exited => |code| if (code != 0) return error.CommandFailed,
+        .exited => |code| if (code != 0) return error.CommandFailed,
         else => return error.CommandFailed,
     }
 
@@ -215,9 +210,9 @@ fn captureGitRevision(allocator: std.mem.Allocator, cwd: []const u8) ![]u8 {
     return try allocator.dupe(u8, revision);
 }
 
-fn captureDependencyRevision(allocator: std.mem.Allocator, repo: []const u8) ![]u8 {
-    const cwd = std.fs.cwd();
-    const pins = cwd.readFileAlloc(allocator, "native-dependencies.json", 1024 * 1024) catch |err| switch (err) {
+fn captureDependencyRevision(allocator: std.mem.Allocator, io: std.Io, repo: []const u8) ![]u8 {
+    const cwd = std.Io.Dir.cwd();
+    const pins = cwd.readFileAlloc(io, "native-dependencies.json", allocator, .limited(1024 * 1024)) catch |err| switch (err) {
         error.FileNotFound => null,
         else => return err,
     };
@@ -226,7 +221,7 @@ fn captureDependencyRevision(allocator: std.mem.Allocator, repo: []const u8) ![]
         if (try dependencyRevisionFromPins(allocator, json, repo)) |revision| return revision;
     }
 
-    const manifest = try cwd.readFileAlloc(allocator, "build.zig.zon", 1024 * 1024);
+    const manifest = try cwd.readFileAlloc(io, "build.zig.zon", allocator, .limited(1024 * 1024));
     defer allocator.free(manifest);
     return captureDependencyRevisionFromManifest(allocator, manifest, repo);
 }
@@ -256,7 +251,7 @@ fn captureDependencyRevisionFromManifest(
     manifest: []const u8,
     repo: []const u8,
 ) ![]u8 {
-    if (std.mem.indexOf(u8, manifest, "https://github.com/evmts/") != null) {
+    if (std.mem.find(u8, manifest, "https://github.com/evmts/") != null) {
         const prefix = try std.fmt.allocPrint(
             allocator,
             "https://github.com/evmts/{s}/archive/",
@@ -264,9 +259,9 @@ fn captureDependencyRevisionFromManifest(
         );
         defer allocator.free(prefix);
 
-        const start = std.mem.indexOf(u8, manifest, prefix) orelse return error.MissingDependency;
+        const start = std.mem.find(u8, manifest, prefix) orelse return error.MissingDependency;
         const rest = manifest[start + prefix.len ..];
-        const end = std.mem.indexOf(u8, rest, ".tar.gz") orelse return error.MalformedDependencyUrl;
+        const end = std.mem.find(u8, rest, ".tar.gz") orelse return error.MalformedDependencyUrl;
         const revision = rest[0..end];
         if (!isGitRevision(revision)) return error.MalformedGitRevision;
         return try allocator.dupe(u8, revision);
@@ -299,10 +294,10 @@ pub fn releaseIdentifierFromRevision(
     return std.fmt.allocPrint(allocator, "commit-{s}", .{zevm_revision});
 }
 
-fn writeFile(path: []const u8, contents: []const u8) !void {
-    var file = try std.fs.cwd().createFile(path, .{ .truncate = true });
-    defer file.close();
-    try file.writeAll(contents);
+fn writeFile(io: std.Io, path: []const u8, contents: []const u8) !void {
+    var file = try std.Io.Dir.cwd().createFile(io, path, .{ .truncate = true });
+    defer file.close(io);
+    try file.writeStreamingAll(io, contents);
 }
 
 pub fn generateReleaseTupleJson(
@@ -662,7 +657,7 @@ test "dependency revisions come from native-dependencies.json" {
 }
 
 test "checked-in native-dependencies.json pins all three native dependencies" {
-    const manifest = try std.fs.cwd().readFileAlloc(std.testing.allocator, native_dependencies_filename, 1024 * 1024);
+    const manifest = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, native_dependencies_filename, std.testing.allocator, .limited(1024 * 1024));
     defer std.testing.allocator.free(manifest);
     for ([_][]const u8{ "voltaire", "guillotine", "guillotine-mini" }) |repo| {
         const revision = try captureDependencyRevisionFromManifest(std.testing.allocator, manifest, repo);
@@ -805,7 +800,7 @@ test "light default checkpoints validator catches schema identifier and value mi
     }{
         .{ .find = light_default_checkpoints_schema_version, .replacement = "wrong", .expected_error = error.SchemaVersionMismatch },
         .{ .find = test_checkpoints.releaseIdentifier, .replacement = "v1.0.0", .expected_error = error.ReleaseIdentifierMismatch },
-        .{ .find = default_checkpoints.hoodi, .replacement = "0x" ++ "4" ** 64, .expected_error = error.ValueMismatch },
+        .{ .find = default_checkpoints.hoodi, .replacement = "0x" ++ (&@as([64]u8, @splat("4"[0]))), .expected_error = error.ValueMismatch },
     };
     for (cases) |case| {
         const invalid_json = try std.mem.replaceOwned(u8, allocator, json, case.find, case.replacement);

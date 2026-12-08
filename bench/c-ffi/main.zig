@@ -14,10 +14,10 @@ extern fn zevm_node_rpc(
 ) callconv(.c) c_int;
 extern fn zevm_node_free_response(response: ?[*]u8, response_len: usize) callconv(.c) void;
 
-pub fn main() !void {
+pub fn main(init: std.process.Init.Minimal) !void {
     const allocator = std.heap.smp_allocator;
 
-    const cfg = try harness.parseArgs(allocator, "c-ffi");
+    const cfg = try harness.parseArgs(allocator, init.args, "c-ffi");
     var runner = harness.Runner.init(allocator, cfg);
     defer runner.deinit();
 

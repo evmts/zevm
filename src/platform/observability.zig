@@ -2,8 +2,9 @@
 //!
 //! Allows each node instance to inject its own `LogSink` (stderr JSON on native
 //! CLI, JS console callback on browser/Workers, or `BufferLogSink` in tests)
-//! with zero process-global state or `std.posix.getenv` calls.
+//! with zero process-global state or `native_io.getenv` calls.
 const std = @import("std");
+const native_io = @import("native/io.zig");
 const clock_mod = @import("clock.zig");
 
 pub const Level = std.log.Level;
@@ -25,7 +26,7 @@ pub const LogSink = struct {
     };
 
     pub fn shouldLog(self: LogSink, level: Level) bool {
-        return @intFromEnum(level) <= @intFromEnum(self.vtable.minLevel(self.ptr));
+        return @backingInt(level) <= @backingInt(self.vtable.minLevel(self.ptr));
     }
 
     pub fn emit(self: LogSink, record: LogRecord) void {

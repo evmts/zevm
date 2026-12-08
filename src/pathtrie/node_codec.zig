@@ -51,7 +51,7 @@ pub const Node = union(enum) {
         child: ChildRef,
     },
     branch: struct {
-        children: [16]ChildRef = [_]ChildRef{.empty} ** 16,
+        children: [16]ChildRef = @as([16]ChildRef, @splat(.empty)),
     },
 
     pub fn deinit(self: *Node, allocator: std.mem.Allocator) void {
@@ -64,7 +64,7 @@ pub const Node = union(enum) {
 
 /// Encodes `node` as canonical Ethereum MPT RLP. Caller owns returned slice.
 pub fn encodeNode(allocator: std.mem.Allocator, node: *const Node) ![]u8 {
-    var payload = std.ArrayList(u8){};
+    var payload: std.ArrayList(u8) = .empty;
     defer payload.deinit(allocator);
     switch (node.*) {
         .leaf => |l| {
@@ -112,7 +112,7 @@ pub fn decodeNode(allocator: std.mem.Allocator, rlp: []const u8) !Node {
         } };
     }
     if (count == 17) {
-        var children = [_]ChildRef{.empty} ** 16;
+        var children = @as([16]ChildRef, @splat(.empty));
         for (0..16) |i| children[i] = try parseChildRef(items[i]);
         return .{ .branch = .{ .children = children } };
     }
@@ -259,13 +259,13 @@ test "node codec roundtrips leaf, extension, and branch with inline children" {
 
     var branch = Node{ .branch = .{} };
     branch.branch.children[0] = ChildRef.fromNodeRlp(leaf_rlp);
-    branch.branch.children[15] = .{ .hash = [_]u8{0xab} ** 32 };
+    branch.branch.children[15] = .{ .hash = @as([32]u8, @splat(0xab)) };
     const branch_rlp = try encodeNode(allocator, &branch);
     defer allocator.free(branch_rlp);
 
     var dec = try decodeNode(allocator, branch_rlp);
     defer dec.deinit(allocator);
     try std.testing.expectEqualSlices(u8, leaf_rlp, dec.branch.children[0].inlineSlice());
-    try std.testing.expectEqualSlices(u8, &([_]u8{0xab} ** 32), &dec.branch.children[15].hash);
+    try std.testing.expectEqualSlices(u8, &(@as([32]u8, @splat(0xab))), &dec.branch.children[15].hash);
     try std.testing.expect(dec.branch.children[7].isEmpty());
 }

@@ -14,6 +14,8 @@
 //! `runOomHavoc` drives the same targets with fuzzer-chosen fail indices for
 //! `std.testing.fuzz` and `fuzz_campaign.zig`.
 const std = @import("std");
+const byte_input = @import("byte_input.zig");
+const native_io = @import("../platform/native/io.zig");
 const primitives = @import("primitives");
 const kv_mod = @import("../platform/kv.zig");
 const lsm = @import("../lsm/root.zig");
@@ -211,14 +213,14 @@ const TempDir = struct {
 
     fn create() !TempDir {
         var self = TempDir{};
-        const root = std.posix.getenv("TMPDIR") orelse "/tmp";
+        const root = native_io.getenv("TMPDIR") orelse "/tmp";
         const made = try std.fmt.bufPrint(&self.buf, "{s}/zevm-oom-{d}-{d}", .{
             root,
-            std.time.nanoTimestamp(),
+            native_io.nanoTimestamp(),
             temp_seq.fetchAdd(1, .monotonic),
         });
         self.len = made.len;
-        try std.fs.cwd().makePath(made);
+        try std.Io.Dir.cwd().createDirPath(native_io.handle(), made);
         return self;
     }
 
@@ -226,12 +228,12 @@ const TempDir = struct {
         return self.buf[0..self.len];
     }
 
-    fn open(self: *const TempDir) !std.fs.Dir {
-        return std.fs.cwd().openDir(self.path(), .{ .iterate = true });
+    fn open(self: *const TempDir) !std.Io.Dir {
+        return std.Io.Dir.cwd().openDir(native_io.handle(), self.path(), .{ .iterate = true });
     }
 
     fn deinit(self: *TempDir) void {
-        std.fs.cwd().deleteTree(self.path()) catch {};
+        std.Io.Dir.cwd().deleteTree(native_io.handle(), self.path()) catch {};
     }
 };
 
@@ -282,7 +284,7 @@ fn runLsmMemtable(ctx: *Oom, input: []const u8) anyerror!u64 {
     const a = ctx.allocator();
     const table = try lsm_memtable.Memtable.create(a);
     defer table.release();
-    var model: [8]?u8 = .{null} ** 8;
+    var model: [8]?u8 = @splat(null);
     const steps: usize = 4 + byteAt(input, 0) % 28;
     for (0..steps) |i| {
         const op = byteAt(input, i + 1);
@@ -330,10 +332,10 @@ fn runLsmWal(ctx: *Oom, input: []const u8) anyerror!u64 {
     const a = ctx.allocator();
     var tmp = try TempDir.create();
     defer tmp.deinit();
-    var dir = try tmp.open();
-    defer dir.close();
+    const dir = try tmp.open();
+    defer dir.close(native_io.handle());
     var log_file = try lsm_wal.Wal.open(dir, false);
-    defer log_file.file.close();
+    defer log_file.file.close(native_io.handle());
 
     const batch_count: usize = 1 + byteAt(input, 0) % 6;
     var committed: usize = 0;
@@ -352,7 +354,7 @@ fn runLsmWal(ctx: *Oom, input: []const u8) anyerror!u64 {
     }
     if (next_seq > 1) try log_file.sync(next_seq - 1);
 
-    const bytes = try dir.readFileAlloc(a, "wal.log", 1 << 20);
+    const bytes = try dir.readFileAlloc(native_io.handle(), "wal.log", a, .limited(1 << 20));
     defer a.free(bytes);
     var reader = lsm_wal.Reader{ .bytes = bytes, .salt = log_file.salt, .applied = 0 };
     var h = std.hash.Wyhash.init(3);
@@ -376,19 +378,19 @@ fn runLsmSstable(ctx: *Oom, input: []const u8) anyerror!u64 {
     const a = ctx.allocator();
     var tmp = try TempDir.create();
     defer tmp.deinit();
-    var dir = try tmp.open();
-    defer dir.close();
+    const dir = try tmp.open();
+    defer dir.close(native_io.handle());
     const n: usize = 1 + byteAt(input, 0) % 48;
     {
         var name: lsm_sstable.NameBuffer = undefined;
-        const file = try dir.createFile(lsm_sstable.fileName(&name, 1), .{});
-        defer file.close();
+        const file = try dir.createFile(native_io.handle(), lsm_sstable.fileName(&name, 1), .{});
+        defer file.close(native_io.handle());
         var arena = std.heap.ArenaAllocator.init(a);
         defer arena.deinit();
         const buffer = try arena.allocator().alloc(u8, 4096);
         var writer = lsm_sstable.TableWriter{
             .allocator = arena.allocator(),
-            .out = file.writer(buffer),
+            .out = file.writer(native_io.handle(), buffer),
             .block_bytes = 48,
         };
         for (0..n) |i| {
@@ -402,7 +404,7 @@ fn runLsmSstable(ctx: *Oom, input: []const u8) anyerror!u64 {
     defer table.release();
     var cache = lsm_block_cache.BlockCache.init(a, 2048);
     defer cache.deinit();
-    var out = std.ArrayList(u8){};
+    var out: std.ArrayList(u8) = .empty;
     defer out.deinit(a);
     var h = std.hash.Wyhash.init(4);
     for (0..n) |i| {
@@ -430,8 +432,8 @@ fn runLsmManifest(ctx: *Oom, input: []const u8) anyerror!u64 {
     const a = ctx.allocator();
     var tmp = try TempDir.create();
     defer tmp.deinit();
-    var dir = try tmp.open();
-    defer dir.close();
+    const dir = try tmp.open();
+    defer dir.close(native_io.handle());
     const rows: usize = byteAt(input, 0) % 16;
     var bytes: [@sizeOf(lsm_manifest.Header) + 16 * @sizeOf(lsm_manifest.Row) + 4]u8 = undefined;
     const header = lsm_manifest.Header{ .next_table_id = rows + 1, .flushed_seq = byteAt(input, 1) };
@@ -445,7 +447,7 @@ fn runLsmManifest(ctx: *Oom, input: []const u8) anyerror!u64 {
     const crc = lsm_block.crc(bytes[0..len]);
     @memcpy(bytes[len..][0..4], std.mem.asBytes(&crc));
     len += 4;
-    try dir.writeFile(.{ .sub_path = lsm_manifest.file_name, .data = bytes[0..len] });
+    try dir.writeFile(native_io.handle(), .{ .sub_path = lsm_manifest.file_name, .data = bytes[0..len] });
 
     const listed = try lsm_manifest.read(a, dir);
     defer a.free(listed.rows);
@@ -474,7 +476,7 @@ fn modelValue(buf: *[16]u8, v: u16) []const u8 {
 }
 
 fn verifyKv(a: std.mem.Allocator, backend: kv_mod.KvBackend, model: *const KvModel) !void {
-    var out = std.ArrayList(u8){};
+    var out: std.ArrayList(u8) = .empty;
     defer out.deinit(a);
     var buf: [16]u8 = undefined;
     for (model, 0..) |v, i| {
@@ -558,7 +560,7 @@ fn kvStep(ctx: *Oom, store: *lsm.NativeFlatKv, model: *KvModel, op: u8, arg: u8)
 fn runLsmNativeKv(ctx: *Oom, input: []const u8) anyerror!u64 {
     var tmp = try TempDir.create();
     defer tmp.deinit();
-    var model: KvModel = .{0} ** 16;
+    var model: KvModel = @splat(0);
     var store: lsm.NativeFlatKv = undefined;
     try openKv(ctx, &store, tmp.path());
     {
@@ -615,7 +617,7 @@ fn runMemKvAtomicBatch(ctx: *Oom, input: []const u8) anyerror!u64 {
     backend.write(&batch, false) catch |err| {
         try ctx.absorb(err);
         try expectMemKvState(ctx.base, backend, &.{ .{ "a1", "old1" }, .{ "a3", "old3" }, .{ "a5", "old5" } });
-        var out = std.ArrayList(u8){};
+        var out: std.ArrayList(u8) = .empty;
         defer out.deinit(ctx.base);
         try std.testing.expect(!try backend.get(.storage, "s1", &out, ctx.base));
         return ctx.finish(0);
@@ -628,7 +630,7 @@ fn runMemKvAtomicBatch(ctx: *Oom, input: []const u8) anyerror!u64 {
 
 const FlatChain = struct {
     hashes: [4][32]u8,
-    fork: [32]u8 = [_]u8{0x2b} ** 32,
+    fork: [32]u8 = @as([32]u8, @splat(0x2b)),
     ah: [32]u8,
     sh: [32]u8,
     code: [3]u8,
@@ -638,8 +640,8 @@ const FlatChain = struct {
     fn init(h0: [32]u8, input: []const u8) FlatChain {
         const code = [_]u8{ 0x60, byteAt(input, 0), 0x00 };
         return .{
-            .hashes = .{ h0, [_]u8{1} ** 32, [_]u8{2} ** 32, [_]u8{3} ** 32 },
-            .ah = flat.keys.accountHash([_]u8{0xaa} ** 20),
+            .hashes = .{ h0, @as([32]u8, @splat(1)), @as([32]u8, @splat(2)), @as([32]u8, @splat(3)) },
+            .ah = flat.keys.accountHash(@as([20]u8, @splat(0xaa))),
             .sh = flat.keys.slotHash(7),
             .code = code,
             .code_hash = flat.keys.keccak256(&code),
@@ -652,7 +654,7 @@ const FlatChain = struct {
     }
 
     fn push(self: *const FlatChain, db: *flat.FlatDb, a: std.mem.Allocator, n: u64, hash: [32]u8, nonce: u64) !void {
-        var layer = flat.BlockLayer.init(a, n, hash, self.hashes[n - 1], [_]u8{@intCast(n)} ** 32);
+        var layer = flat.BlockLayer.init(a, n, hash, self.hashes[n - 1], @as([32]u8, @splat(@intCast(n))));
         errdefer layer.deinit();
         try layer.putAccount(self.ah, .{ .nonce = nonce, .balance = self.balance(nonce) });
         try layer.putStorage(flat.keys.storageKey(self.ah, self.sh), 11 * @as(u256, nonce));
@@ -680,7 +682,7 @@ const FlatChain = struct {
                 try std.testing.expectEqual(11 * @as(u256, n), slot);
             }
         }
-        var out = std.ArrayList(u8){};
+        var out: std.ArrayList(u8) = .empty;
         defer out.deinit(a);
         try std.testing.expect(try db.getCode(tip, self.code_hash, &out, a));
         try std.testing.expectEqualSlices(u8, &self.code, out.items);
@@ -731,23 +733,23 @@ fn runFlatDbFlush(ctx: *Oom, input: []const u8) anyerror!u64 {
 /// `BlockLayer.put*`, `LayerTree.push/collectChain/advancePersisted`.
 fn runFlatLayerTree(ctx: *Oom, input: []const u8) anyerror!u64 {
     const a = ctx.allocator();
-    const h0 = [_]u8{0} ** 32;
+    const h0 = @as([32]u8, @splat(0));
     var tree = flat.LayerTree.init(a, .{ .number = 0, .hash = h0, .state_root = flat.codec.empty_trie_root });
     defer tree.deinit();
     const count: usize = 2 + byteAt(input, 0) % 4;
     var parent = h0;
     for (1..count + 1) |n| {
-        const hash = [_]u8{@intCast(n)} ** 32;
+        const hash = @as([32]u8, @splat(@intCast(n)));
         var layer = flat.BlockLayer.init(a, n, hash, parent, hash);
         errdefer layer.deinit();
-        const ah = [_]u8{byteAt(input, n)} ** 32;
+        const ah = @as([32]u8, @splat(byteAt(input, n)));
         try layer.putAccount(ah, .{ .nonce = n });
         var sk: [64]u8 = undefined;
         @memcpy(sk[0..32], &ah);
         @memset(sk[32..], 1);
         try layer.putStorage(sk, n);
         if (n % 2 == 0) try layer.markStorageWiped(ah);
-        try layer.putCode([_]u8{@intCast(n)} ** 32, "\x60\x00");
+        try layer.putCode(@as([32]u8, @splat(@intCast(n))), "\x60\x00");
         try layer.putTrieAccount(&[_]u8{@intCast(n)}, "a");
         try layer.putTrieAccount(&[_]u8{@intCast(n)}, "b");
         try layer.putTrieStorage(&ah, null);
@@ -757,7 +759,7 @@ fn runFlatLayerTree(ctx: *Oom, input: []const u8) anyerror!u64 {
     const chain = try tree.collectChain(a, parent);
     defer a.free(chain);
     try std.testing.expectEqual(count, chain.len);
-    const middle = [_]u8{@intCast(count / 2)} ** 32;
+    const middle = @as([32]u8, @splat(@intCast(count / 2)));
     tree.advancePersisted(middle) catch |err| {
         try ctx.absorb(err);
         // A failed advance leaves every layer in place.
@@ -794,7 +796,7 @@ fn runFlatReadCache(ctx: *Oom, input: []const u8) anyerror!u64 {
     var code: [40]u8 = undefined;
     for (0..12) |i| {
         @memset(&code, byteAt(input, i));
-        const hash = [_]u8{@intCast(i)} ** 32;
+        const hash = @as([32]u8, @splat(@intCast(i)));
         codes.put(hash, code[0 .. 8 + i * 2]) catch |err| try ctx.absorb(err);
         if (codes.get(hash)) |got| try std.testing.expectEqualSlices(u8, code[0 .. 8 + i * 2], got);
         try std.testing.expect(codes.used_bytes <= codes.max_bytes);
@@ -914,9 +916,9 @@ fn blobWrapperRoundTrip(ctx: *Oom, input: []const u8, h: *std.hash.Wyhash) !void
     const sidecar = try a.create(encoding.BlobSidecar);
     defer a.destroy(sidecar);
     @memset(&sidecar.blob, byteAt(input, 5));
-    sidecar.commitment = [_]u8{0xc0} ** encoding.BYTES_PER_COMMITMENT;
+    sidecar.commitment = @as([encoding.BYTES_PER_COMMITMENT]u8, @splat(0xc0));
     sidecar.commitment[47] = byteAt(input, 6);
-    sidecar.proofs = .{ .blob = [_]u8{0x11} ** encoding.BYTES_PER_PROOF };
+    sidecar.proofs = .{ .blob = @as([encoding.BYTES_PER_PROOF]u8, @splat(0x11)) };
     const hashes = [_]primitives.Blob.VersionedHash{primitives.Blob.commitmentToVersionedHash(sidecar.commitment)};
     var fixture: TxFixture = undefined;
     var tx = fixture.samples(input)[3].eip4844;
@@ -1053,7 +1055,7 @@ fn runSnapSink(ctx: *Oom, input: []const u8) anyerror!u64 {
     var full: [4][flat.codec.max_account_rlp_len]u8 = undefined;
     var muts: [4]pathtrie.Mutation = undefined;
     for (0..n) |i| {
-        var addr = [_]u8{0} ** 20;
+        var addr = @as([20]u8, @splat(0));
         addr[0] = @intCast(i + 1);
         addr[1] = byteAt(input, i + 2);
         const ah = flat.keys.accountHash(addr);
@@ -1073,7 +1075,7 @@ fn runSnapSink(ctx: *Oom, input: []const u8) anyerror!u64 {
         try ctx.absorb(err);
         try sink.writeBytecodes(&.{&code}, false);
     };
-    const pivot_hash = [_]u8{0x77} ** 32;
+    const pivot_hash = @as([32]u8, @splat(0x77));
     const cursor = snapsync.SnapCursor{ .pivot_number = 9, .pivot_hash = pivot_hash, .pivot_state_root = root, .accounts_complete = true };
     sink.writeAccountRange(leaves[0..n], cursor, false) catch |err| {
         try ctx.absorb(err);
@@ -1112,8 +1114,8 @@ fn rpcExchange(ctx: *Oom, handlers: *const dispatcher.HandlerRegistry, body: []c
             continue;
         };
         const raw = maybe orelse return error.MissingResponse;
-        if (std.mem.indexOf(u8, raw, "\"error\"") == null or !ctx.failedArmed()) return raw;
-        const internal = std.mem.indexOf(u8, raw, "-32603") != null;
+        if (std.mem.find(u8, raw, "\"error\"") == null or !ctx.failedArmed()) return raw;
+        const internal = std.mem.find(u8, raw, "-32603") != null;
         if (!internal) {
             std.debug.print("OOM audit: induced OOM answered as {s}\n", .{raw});
             ctx.allocator().free(raw);
@@ -1291,7 +1293,7 @@ fn hashRpc(ctx: *Oom, handlers: *const dispatcher.HandlerRegistry, body: []const
     for ([_]bool{ false, true }) |via_pipeline| {
         const raw = try rpcExchange(ctx, handlers, body, via_pipeline);
         defer ctx.allocator().free(raw);
-        if (std.mem.indexOf(u8, raw, "\"error\"") != null) {
+        if (std.mem.find(u8, raw, "\"error\"") != null) {
             std.debug.print("OOM audit: unexpected RPC error {s}\n", .{raw});
             return error.UnexpectedRpcError;
         }
@@ -1582,7 +1584,7 @@ fn runCodeCachePuts(ctx: *Oom, _: []const u8) anyerror!u64 {
     var codes = flat.read_cache.CodeCache.init(ctx.allocator(), 1 << 16);
     defer codes.deinit();
     for (0..40) |i| {
-        const hash = [_]u8{@intCast(i)} ** 32;
+        const hash = @as([32]u8, @splat(@intCast(i)));
         const code = [_]u8{ 0x60, @intCast(i) };
         codes.put(hash, &code) catch |err| {
             try ctx.absorb(err);
@@ -1617,7 +1619,7 @@ test "oom regression: handleJsonRpcBytes reports OOM, never a parse error, for v
 }
 
 test "fuzz: OOM havoc picks a target, fail index, and input" {
-    try std.testing.fuzz({}, struct {
+    try byte_input.fuzz({}, struct {
         fn f(_: void, input: []const u8) anyerror!void {
             try runOomHavoc(std.testing.allocator, input);
         }

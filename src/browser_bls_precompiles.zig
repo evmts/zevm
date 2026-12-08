@@ -1,7 +1,7 @@
 //! WASM implementations of the four EIP-2537 operations that Voltaire
 //! normally links from its Rust archive.
 const std = @import("std");
-const blst = @cImport(@cInclude("blst.h"));
+const blst = @import("blst");
 
 const fp_modulus = [48]u8{
     0x1a, 0x01, 0x11, 0xea, 0x39, 0x7f, 0xe6, 0x9a, 0x4b, 0x1b, 0xa7, 0xb6,

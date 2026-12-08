@@ -239,7 +239,7 @@ test "ReadCache respects byte budget for accounts, slots, and code" {
     var cache = ReadCache.init(allocator, 4096);
     defer cache.deinit();
 
-    const k1 = [_]u8{1} ** 32;
+    const k1 = @as([32]u8, @splat(1));
     try cache.accounts.put(k1, .{ .nonce = 3, .balance = 99 });
     try std.testing.expectEqual(@as(u64, 3), cache.accounts.get(k1).?.?.nonce);
     try cache.codes.put(k1, "bytecode");
@@ -249,8 +249,8 @@ test "ReadCache respects byte budget for accounts, slots, and code" {
 fn putOneCodeForTest(allocator: std.mem.Allocator) !void {
     var cache = CodeCache.init(allocator, 4096);
     defer cache.deinit();
-    try cache.put([_]u8{7} ** 32, "bytecode");
-    try std.testing.expectEqualStrings("bytecode", cache.get([_]u8{7} ** 32).?);
+    try cache.put(@as([32]u8, @splat(7)), "bytecode");
+    try std.testing.expectEqualStrings("bytecode", cache.get(@as([32]u8, @splat(7))).?);
 }
 
 test "memaudit: CodeCache.put frees nothing the map still references on OOM" {
@@ -261,7 +261,7 @@ test "memaudit: CodeCache eviction order stays proportional to live entries unde
     var cache = CodeCache.init(std.testing.allocator, 200);
     defer cache.deinit();
     for (0..1000) |i| {
-        var hash = [_]u8{0} ** 32;
+        var hash = @as([32]u8, @splat(0));
         std.mem.writeInt(u64, hash[0..8], i, .little);
         try cache.put(hash, "code");
     }

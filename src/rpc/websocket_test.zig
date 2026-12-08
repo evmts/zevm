@@ -1,4 +1,7 @@
 const std = @import("std");
+const builtin = @import("builtin");
+const native_net = @import("../platform/native/net.zig");
+const native_io = @import("../platform/native/io.zig");
 const primitives = @import("primitives");
 const dispatcher = @import("dispatcher.zig");
 const dispatch_wiring = @import("dispatch_wiring.zig");
@@ -9,19 +12,19 @@ const server = @import("server.zig");
 const handshake = "GET / HTTP/1.1\r\nHost: localhost\r\nUpgrade: WebSocket\r\n" ++
     "Connection: keep-alive, Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n" ++
     "Sec-WebSocket-Version: 13\r\n";
-const logger_address = "0x" ++ "00" ** 19 ++ "10";
+const logger_address = "0x" ++ (std.mem.asBytes(&@as([19][2]u8, @splat("00".*)))) ++ "10";
 const sender = "0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266";
 
 const Client = struct {
-    stream: std.net.Stream,
-    reader: std.net.Stream.Reader,
+    stream: native_net.Stream,
+    reader: std.Io.net.Stream.Reader,
     buffer: [4096]u8 = undefined,
 
-    fn connect(self: *Client, address: std.net.Address) !void {
-        self.stream = try std.net.tcpConnectToAddress(address);
+    fn connect(self: *Client, address: native_net.Address) !void {
+        self.stream = try native_net.tcpConnectToAddress(address);
         errdefer self.stream.close();
-        const timeout = std.posix.timeval{ .sec = 3, .usec = 0 };
-        try std.posix.setsockopt(
+        const timeout = if (builtin.os.tag == .windows) @as(u32, 3000) else std.posix.timeval{ .sec = 3, .usec = 0 };
+        try native_net.setsockopt(
             self.stream.handle,
             std.posix.SOL.SOCKET,
             std.posix.SO.RCVTIMEO,
@@ -30,17 +33,17 @@ const Client = struct {
         self.reader = self.stream.reader(&self.buffer);
     }
 
-    fn upgrade(self: *Client, address: std.net.Address) !void {
+    fn upgrade(self: *Client, address: native_net.Address) !void {
         try self.connect(address);
         errdefer self.stream.close();
         try self.stream.writeAll(handshake ++ "\r\n");
         const head = try self.readHead();
         try std.testing.expect(std.mem.startsWith(u8, head, "HTTP/1.1 101 Switching Protocols"));
-        try std.testing.expect(std.mem.indexOf(u8, head, "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=") != null);
+        try std.testing.expect(std.mem.find(u8, head, "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=") != null);
     }
 
     fn readHead(self: *Client) ![]const u8 {
-        const reader = self.reader.interface();
+        const reader = &self.reader.interface;
         var end: usize = 0;
         while (end < self.buffer.len - 4) : (end += 1) {
             const prefix = try reader.peek(end + 4);
@@ -77,7 +80,7 @@ const Client = struct {
     }
 
     fn receive(self: *Client, flags: u8) ![]u8 {
-        const reader = self.reader.interface();
+        const reader = &self.reader.interface;
         try std.testing.expectEqual(flags, try reader.takeByte());
         const marker = try reader.takeByte();
         try std.testing.expect(marker < 128);
@@ -113,9 +116,9 @@ const Client = struct {
     }
 
     fn expectNoFrame(self: *Client) !void {
-        try std.testing.expectEqual(@as(usize, 0), self.reader.interface().bufferedLen());
-        var fds = [_]std.posix.pollfd{.{ .fd = self.stream.handle, .events = std.posix.POLL.IN, .revents = 0 }};
-        try std.testing.expectEqual(@as(usize, 0), try std.posix.poll(&fds, 80));
+        try std.testing.expectEqual(@as(usize, 0), self.reader.interface.bufferedLen());
+        var fds = [_]native_net.PollFd{.{ .fd = self.stream.handle, .events = native_net.POLL.IN, .revents = 0 }};
+        try std.testing.expectEqual(@as(usize, 0), try native_net.poll(&fds, 80));
     }
 };
 
@@ -182,14 +185,14 @@ test "WebSocket subscribers receive mined heads, matched logs and pending transa
     const heads = try watcher.rpc("eth_subscribe", "[\"newHeads\"]");
     defer heads.deinit();
     const logs = try watcher.rpc("eth_subscribe", "[\"logs\",{\"address\":\"" ++ logger_address ++
-        "\",\"topics\":[\"0x" ++ "00" ** 31 ++ "01\"]}]");
+        "\",\"topics\":[\"0x" ++ (std.mem.asBytes(&@as([31][2]u8, @splat("00".*)))) ++ "01\"]}]");
     defer logs.deinit();
     const pending = try watcher.rpc("eth_subscribe", "[\"newPendingTransactions\"]");
     defer pending.deinit();
     const full = try producer.rpc("eth_subscribe", "[\"newPendingTransactions\",true]");
     defer full.deinit();
 
-    const nonmatch = try submit(&producer, "0x" ++ "00" ** 31 ++ "02");
+    const nonmatch = try submit(&producer, "0x" ++ (std.mem.asBytes(&@as([31][2]u8, @splat("00".*)))) ++ "02");
     defer nonmatch.deinit();
     const first_hash = nonmatch.value.object.get("result").?.string;
     const pending_hash = try watcher.readJson();
@@ -209,7 +212,7 @@ test "WebSocket subscribers receive mined heads, matched logs and pending transa
     );
     defer unsub.deinit();
     try std.testing.expect(unsub.value.object.get("result").?.bool);
-    const matching = try submit(&producer, "0x" ++ "00" ** 31 ++ "01");
+    const matching = try submit(&producer, "0x" ++ (std.mem.asBytes(&@as([31][2]u8, @splat("00".*)))) ++ "01");
     defer matching.deinit();
     const pending_full = try producer.readJson();
     defer pending_full.deinit();
@@ -236,7 +239,7 @@ test "WebSocket subscribers receive mined heads, matched logs and pending transa
     producer_open = false;
     var remaining: usize = 100;
     while (listener.activeConnectionCountForTest() != 1 and remaining != 0) : (remaining -= 1) {
-        std.Thread.sleep(5 * std.time.ns_per_ms);
+        native_io.sleep(5 * std.time.ns_per_ms);
     }
     try std.testing.expectEqual(@as(usize, 1), listener.activeConnectionCountForTest());
     listener.stop();

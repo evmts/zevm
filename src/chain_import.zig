@@ -1,4 +1,5 @@
 const std = @import("std");
+const native_io = @import("platform/native/io.zig");
 const blockchain_mod = @import("blockchain");
 const primitives = @import("primitives");
 const block_builder = @import("block_builder.zig");
@@ -94,7 +95,7 @@ pub fn importChainFileWithOptions(
     path: []const u8,
     options: ImportOptions,
 ) !ImportStats {
-    const bytes = try std.fs.cwd().readFileAlloc(allocator, path, 512 * 1024 * 1024);
+    const bytes = try std.Io.Dir.cwd().readFileAlloc(native_io.handle(), path, allocator, .limited(512 * 1024 * 1024));
     defer allocator.free(bytes);
     return try importChainBytesWithOptions(allocator, blockchain, owned_block_bodies, bytes, options);
 }
@@ -569,7 +570,7 @@ fn childSpans(
     start: usize,
     end: usize,
 ) ![]RlpSpan {
-    var spans = std.ArrayList(RlpSpan){};
+    var spans: std.ArrayList(RlpSpan) = .empty;
     errdefer spans.deinit(allocator);
 
     var offset = start;
@@ -710,7 +711,7 @@ fn parseRlpU256(bytes: []const u8) !u256 {
 }
 
 test "decodeNextBlock accepts full Hive rpc-compat chain stream" {
-    const bytes = try std.fs.cwd().readFileAlloc(std.testing.allocator, "lib/execution-apis/tests/chain.rlp", 1024 * 1024);
+    const bytes = try std.Io.Dir.cwd().readFileAlloc(native_io.handle(), "lib/execution-apis/tests/chain.rlp", std.testing.allocator, .limited(1024 * 1024));
     defer std.testing.allocator.free(bytes);
 
     var offset: usize = 0;

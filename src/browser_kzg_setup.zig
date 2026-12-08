@@ -116,7 +116,7 @@ fn fillPoints(comptime c: type, out: *c.KZGSettings) error{InvalidTrustedSetup}!
     }
 }
 
-const test_c = @cImport(@cInclude("ckzg.h"));
+const test_c = @import("ckzg");
 
 fn loadFull(out: *test_c.KZGSettings) !void {
     const bin = crypto.kzg_trusted_setup.binary_data;

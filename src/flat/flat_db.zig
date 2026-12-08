@@ -28,11 +28,11 @@ pub const FlatDb = struct {
     layers: layer_tree.LayerTree,
     cache: read_cache.ReadCache,
     history_floor: u64 = 0,
-    scratch: std.ArrayList(u8) = .{},
+    scratch: std.ArrayList(u8) = .empty,
 
     /// Opens an existing or fresh FlatDB in O(1) time without hydrating state.
     pub fn open(allocator: std.mem.Allocator, kv: kv_mod.KvBackend, options: Options) !FlatDb {
-        var scratch = std.ArrayList(u8){};
+        var scratch: std.ArrayList(u8) = .empty;
         errdefer scratch.deinit(allocator);
 
         var persisted = codec.PersistedMarker{};
@@ -283,15 +283,15 @@ test "FlatDb cascades layers, flushes atomically, reopens in O(1), and bounds ca
     defer db.deinit();
 
     const h0 = db.persistedMarker().hash;
-    const h1 = [_]u8{1} ** 32;
-    const alice = [_]u8{0xa1} ** 20;
+    const h1 = @as([32]u8, @splat(1));
+    const alice = @as([20]u8, @splat(0xa1));
     const ah = keys.accountHash(alice);
     const sk = keys.storageKeyFromRaw(alice, 7);
 
-    var l1 = layer_mod.BlockLayer.init(allocator, 1, h1, h0, [_]u8{0x55} ** 32);
-    try l1.putAccount(ah, .{ .nonce = 2, .balance = 500, .storage_root = [_]u8{0x99} ** 32 });
+    var l1 = layer_mod.BlockLayer.init(allocator, 1, h1, h0, @as([32]u8, @splat(0x55)));
+    try l1.putAccount(ah, .{ .nonce = 2, .balance = 500, .storage_root = @as([32]u8, @splat(0x99)) });
     try l1.putStorage(sk, 12345);
-    try l1.putCode([_]u8{0xcc} ** 32, "\x60\x2a");
+    try l1.putCode(@as([32]u8, @splat(0xcc)), "\x60\x2a");
     try db.pushLayer(l1);
 
     try std.testing.expectEqual(@as(u256, 500), (try db.getAccount(h1, alice)).?.balance);
@@ -309,16 +309,16 @@ test "FlatDb cascades layers, flushes atomically, reopens in O(1), and bounds ca
     try std.testing.expectEqual(@as(u256, 500), (try reopened.getAccount(h1, alice)).?.balance);
     try std.testing.expectEqual(@as(u256, 12345), try reopened.getStorage(h1, alice, 7));
 
-    var code_buf = std.ArrayList(u8){};
+    var code_buf: std.ArrayList(u8) = .empty;
     defer code_buf.deinit(allocator);
-    try std.testing.expect(try reopened.getCode(h1, [_]u8{0xcc} ** 32, &code_buf, allocator));
+    try std.testing.expect(try reopened.getCode(h1, @as([32]u8, @splat(0xcc)), &code_buf, allocator));
     try std.testing.expectEqualStrings("\x60\x2a", code_buf.items);
 
     // An unknown or evicted sibling tip MUST fail with UnknownParentLayer
     // rather than silently falling through to persisted head state.
-    const unknown_tip = [_]u8{0xde} ** 32;
+    const unknown_tip = @as([32]u8, @splat(0xde));
     try std.testing.expectError(error.UnknownParentLayer, reopened.getAccount(unknown_tip, alice));
     try std.testing.expectError(error.UnknownParentLayer, reopened.getStorage(unknown_tip, alice, 7));
-    try std.testing.expectError(error.UnknownParentLayer, reopened.getCode(unknown_tip, [_]u8{0xcc} ** 32, &code_buf, allocator));
+    try std.testing.expectError(error.UnknownParentLayer, reopened.getCode(unknown_tip, @as([32]u8, @splat(0xcc)), &code_buf, allocator));
     try std.testing.expectError(error.UnknownParentLayer, reopened.getTrieAccount(unknown_tip, &.{}, &code_buf, allocator));
 }

@@ -7,7 +7,7 @@ const dispatch_wiring = @import("../rpc/dispatch_wiring.zig");
 const target = "0x1111111111111111111111111111111111111111";
 const tx = "{\"from\":\"" ++ target ++ "\",\"to\":\"" ++ target ++ "\"}";
 const params = "[" ++ tx ++ ",\"latest\"]";
-const key_zero = "0x" ++ "00" ** 32;
+const key_zero = "0x" ++ (std.mem.asBytes(&@as([32][2]u8, @splat("00".*))));
 // SLOAD(0), increment, SSTORE(0), SLOAD(0), return the resulting word.
 const increment = [_]u8{ 0x60, 0, 0x54, 0x60, 1, 0x01, 0x60, 0, 0x55, 0x60, 0, 0x54, 0x60, 0, 0x52, 0x60, 32, 0x60, 0, 0xf3 };
 
@@ -123,7 +123,7 @@ test "light simulation executes authenticated SLOAD and isolates SSTORE across r
     defer fixture.deinit();
     var call = try fixture.run(.call, params);
     defer dispatch_wiring.deinitJsonValue(std.testing.allocator, &call);
-    try std.testing.expectEqualStrings("0x" ++ "00" ** 31 ++ "2b", call.string);
+    try std.testing.expectEqualStrings("0x" ++ (std.mem.asBytes(&@as([31][2]u8, @splat("00".*)))) ++ "2b", call.string);
     var gas = try fixture.run(.estimate_gas, params);
     defer dispatch_wiring.deinitJsonValue(std.testing.allocator, &gas);
     try std.testing.expect(try std.fmt.parseInt(u64, gas.string[2..], 16) > 21_000);
@@ -161,11 +161,11 @@ test "light simulation full storage replacement shadows unseen slots and sparse 
     const prefix = "[" ++ tx ++ ",\"latest\",{\"" ++ target ++ "\":{";
     var replaced = try fixture.run(.call, prefix ++ "\"state\":{}}}]");
     defer dispatch_wiring.deinitJsonValue(std.testing.allocator, &replaced);
-    try std.testing.expectEqualStrings("0x" ++ "00" ** 31 ++ "01", replaced.string);
+    try std.testing.expectEqualStrings("0x" ++ (std.mem.asBytes(&@as([31][2]u8, @splat("00".*)))) ++ "01", replaced.string);
     try std.testing.expectEqual(@as(usize, 0), fixture.slots);
     var patched = try fixture.run(.call, prefix ++ "\"stateDiff\":{}}}]");
     defer dispatch_wiring.deinitJsonValue(std.testing.allocator, &patched);
-    try std.testing.expectEqualStrings("0x" ++ "00" ** 31 ++ "2b", patched.string);
+    try std.testing.expectEqualStrings("0x" ++ (std.mem.asBytes(&@as([31][2]u8, @splat("00".*)))) ++ "2b", patched.string);
     try std.testing.expectEqual(@as(usize, 1), fixture.slots);
     try std.testing.expectError(error.InvalidParams, fixture.run(.call, prefix ++ "\"state\":{},\"stateDiff\":{}}}]"));
 }
@@ -177,10 +177,10 @@ test "light simulation BASEFEE and BLOCKHASH use the selected verified payload e
     const suffix = "60005260206000f3\"}}]";
     var base = try fixture.run(.call, prefix ++ "48" ++ suffix);
     defer dispatch_wiring.deinitJsonValue(std.testing.allocator, &base);
-    try std.testing.expectEqualStrings("0x" ++ "00" ** 31 ++ "c7", base.string);
+    try std.testing.expectEqualStrings("0x" ++ (std.mem.asBytes(&@as([31][2]u8, @splat("00".*)))) ++ "c7", base.string);
     var parent = try fixture.run(.call, prefix ++ "6301312cff40" ++ suffix);
     defer dispatch_wiring.deinitJsonValue(std.testing.allocator, &parent);
-    try std.testing.expectEqualStrings("0x" ++ "77" ** 32, parent.string);
+    try std.testing.expectEqualStrings("0x" ++ (std.mem.asBytes(&@as([32][2]u8, @splat("77".*)))), parent.string);
     try std.testing.expectError(error.ProofVerifyFailed, fixture.run(.call, prefix ++ "6301312cfe40" ++ suffix));
     try std.testing.expectEqual(@as(usize, 0), fixture.codes);
 }
@@ -196,7 +196,7 @@ test "light simulation block overrides use the verified root for reads and apply
         var v = try fixture.run(method, overridden);
         defer dispatch_wiring.deinitJsonValue(std.testing.allocator, &v);
         switch (method) {
-            .call => try std.testing.expectEqualStrings("0x" ++ "00" ** 31 ++ "2d", v.string),
+            .call => try std.testing.expectEqualStrings("0x" ++ (std.mem.asBytes(&@as([31][2]u8, @splat("00".*)))) ++ "2d", v.string),
             .estimate_gas => try std.testing.expect(try std.fmt.parseInt(u64, v.string[2..], 16) > 21000),
             .create_access_list => {
                 const entry = v.object.get("accessList").?.array.items[0].object;
@@ -236,7 +236,7 @@ test "light simulation runtime selects the safe header and RPC propagates failed
     defer allocator.free(success);
     const result = try std.json.parseFromSlice(std.json.Value, allocator, success, .{});
     defer result.deinit();
-    try std.testing.expectEqualStrings("0x" ++ "00" ** 31 ++ "2b", result.value.object.get("result").?.string);
+    try std.testing.expectEqualStrings("0x" ++ (std.mem.asBytes(&@as([31][2]u8, @splat("00".*)))) ++ "2b", result.value.object.get("result").?.string);
     fixture.fault = .bad_slot;
     const failure = (try pipeline.handleJsonRpcBytes(allocator, rpc, &handlers, .{})).?;
     defer allocator.free(failure);
@@ -277,7 +277,7 @@ test "light simulation rejects a bad storage proof inside a nested call whose ca
     fixture.fault = .bad_slot;
     const outer = "0x2222222222222222222222222222222222222222";
     const json = "[{\"to\":\"" ++ outer ++ "\"},\"latest\",{\"" ++ outer ++
-        "\":{\"code\":\"0x6000600060006000600073" ++ "11" ** 20 ++ "5af15000\"}}]";
+        "\":{\"code\":\"0x6000600060006000600073" ++ (std.mem.asBytes(&@as([20][2]u8, @splat("11".*)))) ++ "5af15000\"}}]";
     try std.testing.expectError(error.ProofVerifyFailed, fixture.run(.call, json));
     try std.testing.expectEqual(@as(usize, 1), fixture.slots);
 }
@@ -288,7 +288,7 @@ test "light simulation checks the nonce override and returns the authenticated r
     const json = "[{\"from\":\"" ++ target ++ "\",\"to\":\"" ++ target ++ "\",\"nonce\":\"0x7\"},\"latest\"," ++
         "{\"" ++ target ++ "\":{\"nonce\":\"0x7\",\"code\":\"0x60005460005260206000fd\"}}]";
     try std.testing.expectError(error.ExecutionFailed, fixture.run(.call, json));
-    try std.testing.expectEqualStrings("0x" ++ "00" ** 31 ++ "2a", sim.takeLastExecutionErrorData().?);
+    try std.testing.expectEqualStrings("0x" ++ (std.mem.asBytes(&@as([31][2]u8, @splat("00".*)))) ++ "2a", sim.takeLastExecutionErrorData().?);
 }
 
 test "light simulation BLOCKHASH verifies ancestor header RLP and reuses it across gas probes" {
@@ -303,10 +303,10 @@ test "light simulation BLOCKHASH verifies ancestor header RLP and reuses it acro
     const rlp = try primitives.BlockHeader.rlpEncode(&parent, allocator);
     defer allocator.free(rlp);
     fixture.header.parent_hash = primitives.Hash.keccak256(rlp);
-    const zero = "0x" ++ "00" ** 32;
+    const zero = comptime "0x" ++ (std.mem.asBytes(&@as([32][2]u8, @splat("00".*))));
     const response = try std.fmt.allocPrint(allocator, "{{\"hash\":\"0x{x}\",\"parentHash\":\"0x{x}\",\"sha3Uncles\":\"" ++ zero ++ "\"," ++
-        "\"miner\":\"0x" ++ "00" ** 20 ++ "\",\"stateRoot\":\"" ++ zero ++ "\",\"transactionsRoot\":\"" ++ zero ++ "\"," ++
-        "\"receiptsRoot\":\"" ++ zero ++ "\",\"logsBloom\":\"0x" ++ "00" ** 256 ++ "\",\"difficulty\":\"0x0\"," ++
+        "\"miner\":\"0x" ++ (std.mem.asBytes(&@as([20][2]u8, @splat("00".*)))) ++ "\",\"stateRoot\":\"" ++ zero ++ "\",\"transactionsRoot\":\"" ++ zero ++ "\"," ++
+        "\"receiptsRoot\":\"" ++ zero ++ "\",\"logsBloom\":\"0x" ++ (std.mem.asBytes(&@as([256][2]u8, @splat("00".*)))) ++ "\",\"difficulty\":\"0x0\"," ++
         "\"number\":\"0x{x}\",\"gasLimit\":\"0x0\",\"gasUsed\":\"0x0\",\"timestamp\":\"0x0\",\"extraData\":\"0x\"," ++
         "\"mixHash\":\"" ++ zero ++ "\",\"nonce\":\"0x0000000000000000\",\"baseFeePerGas\":\"0x1\"}}", .{ fixture.header.parent_hash, parent.parent_hash, parent.number });
     defer allocator.free(response);
@@ -315,11 +315,11 @@ test "light simulation BLOCKHASH verifies ancestor header RLP and reuses it acro
         "\":{\"code\":\"0x6301312cfe4060005260206000f3\"}}]";
     var v = try fixture.run(.call, json);
     defer dispatch_wiring.deinitJsonValue(allocator, &v);
-    try std.testing.expectEqualStrings("0x" ++ "33" ** 32, v.string);
+    try std.testing.expectEqualStrings("0x" ++ (std.mem.asBytes(&@as([32][2]u8, @splat("33".*)))), v.string);
     var gas = try fixture.run(.estimate_gas, json);
     defer dispatch_wiring.deinitJsonValue(allocator, &gas);
     try std.testing.expectEqual(@as(usize, 2), fixture.parent_reads);
-    const fee = std.mem.indexOf(u8, response, "baseFeePerGas\":\"0x1").? + "baseFeePerGas\":\"0x".len;
+    const fee = std.mem.find(u8, response, "baseFeePerGas\":\"0x1").? + "baseFeePerGas\":\"0x".len;
     response[fee] = '2';
     try std.testing.expectError(error.ProofVerifyFailed, fixture.run(.call, json));
 }

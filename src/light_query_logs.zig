@@ -17,7 +17,7 @@ pub fn query(a: std.mem.Allocator, rt: *runtime.NodeRuntime, v: std.json.Value) 
         const key = entry.key_ptr.*;
         if (std.mem.eql(u8, key, "blockHash") or std.mem.eql(u8, key, "fromBlock") or std.mem.eql(u8, key, "toBlock"))
             continue;
-        try predicates.object.put(key, entry.value_ptr.*);
+        try predicates.object.put(a, key, entry.value_ptr.*);
     }
     // The shared parser supplies the exact address/topic semantics. Resolve range tags against the light store.
     const ctx = handlers.BlockQueryContext{
@@ -119,8 +119,8 @@ pub fn mayMatch(bloom: *const [256]u8, filter: log_index.LogFilter) bool {
 }
 
 test "light query bloom prefilter uses Ethereum bit order and topic alternatives" {
-    const address = primitives.Address{ .bytes = .{0x11} ** 20 };
-    const topic = [_]u8{0x22} ** 32;
+    const address = primitives.Address{ .bytes = @splat(0x11) };
+    const topic = @as([32]u8, @splat(0x22));
     const record = primitives.EventLog.EventLog{
         .address = address,
         .topics = &.{topic},
@@ -132,7 +132,7 @@ test "light query bloom prefilter uses Ethereum bit order and topic alternatives
         .removed = false,
     };
     const bloom = @import("tx_processor.zig").computeLogsBloom(&.{record});
-    const absent = [_]u8{0x33} ** 32;
+    const absent = @as([32]u8, @splat(0x33));
     try std.testing.expect(mayMatch(&bloom, .{ .addresses = &.{address}, .topics = &.{&.{ absent, topic }} }));
     try std.testing.expect(!mayMatch(&bloom, .{ .topics = &.{&.{absent}} }));
 }

@@ -40,12 +40,12 @@ pub const Writer = struct {
 
     pub fn optHash(self: Writer, value: ?[32]u8) !void {
         try self.flag(value != null);
-        try self.bytes(&(value orelse [_]u8{0} ** 32));
+        try self.bytes(&(value orelse @as([32]u8, @splat(0))));
     }
 
     pub fn optAddress(self: Writer, value: ?primitives.Address) !void {
         try self.flag(value != null);
-        try self.bytes(&(if (value) |a| a.bytes else [_]u8{0} ** 20));
+        try self.bytes(&(if (value) |a| a.bytes else @as([20]u8, @splat(0))));
     }
 };
 
@@ -138,7 +138,7 @@ fn encodeReceipt(w: Writer, r: primitives.Receipt.Receipt) !void {
     try w.int(u256, if (r.status) |s| s.gas_used else 0);
     try w.optHash(r.root);
     try w.int(u256, r.effective_gas_price);
-    try w.int(u8, @intFromEnum(r.type));
+    try w.int(u8, @backingInt(r.type));
     try w.optInt(u256, r.blob_gas_used);
     try w.optInt(u256, r.blob_gas_price);
 }
@@ -200,7 +200,7 @@ fn decodeReceipt(allocator: std.mem.Allocator, r: *Reader) !primitives.Receipt.R
     const root = try r.optHash();
     const effective_gas_price = try r.int(u256);
     const type_byte = try r.int(u8);
-    if (type_byte > @intFromEnum(primitives.Receipt.TransactionType.eip7702)) return error.CorruptRecord;
+    if (type_byte > @backingInt(primitives.Receipt.TransactionType.eip7702)) return error.CorruptRecord;
     return .{
         .transaction_hash = tx_hash,
         .transaction_index = tx_index,
@@ -216,7 +216,7 @@ fn decodeReceipt(allocator: std.mem.Allocator, r: *Reader) !primitives.Receipt.R
         .status = if (has_status) .{ .success = success, .gas_used = status_gas } else null,
         .root = root,
         .effective_gas_price = effective_gas_price,
-        .type = @enumFromInt(type_byte),
+        .type = @fromBackingInt(@intCast(type_byte)),
         .blob_gas_used = try r.optInt(u256),
         .blob_gas_price = try r.optInt(u256),
     };
@@ -267,29 +267,29 @@ fn decodeLog(allocator: std.mem.Allocator, r: *Reader) !primitives.EventLog.Even
 
 test "disk codec receipts roundtrip with logs" {
     const allocator = std.testing.allocator;
-    const topics = [_][32]u8{ [_]u8{0xaa} ** 32, [_]u8{0xbb} ** 32 };
+    const topics = [_][32]u8{ @as([32]u8, @splat(0xaa)), @as([32]u8, @splat(0xbb)) };
     const logs = [_]primitives.EventLog.EventLog{.{
-        .address = .{ .bytes = [_]u8{0x11} ** 20 },
+        .address = .{ .bytes = @as([20]u8, @splat(0x11)) },
         .topics = &topics,
         .data = "payload",
         .block_number = 7,
-        .transaction_hash = [_]u8{0x22} ** 32,
+        .transaction_hash = @as([32]u8, @splat(0x22)),
         .transaction_index = 0,
         .log_index = 3,
         .removed = false,
     }};
     const receipts = [_]primitives.Receipt.Receipt{.{
-        .transaction_hash = [_]u8{0x22} ** 32,
+        .transaction_hash = @as([32]u8, @splat(0x22)),
         .transaction_index = 0,
-        .block_hash = [_]u8{0x33} ** 32,
+        .block_hash = @as([32]u8, @splat(0x33)),
         .block_number = 7,
-        .sender = .{ .bytes = [_]u8{0x44} ** 20 },
+        .sender = .{ .bytes = @as([20]u8, @splat(0x44)) },
         .to = null,
         .cumulative_gas_used = 21_000,
         .gas_used = 21_000,
-        .contract_address = .{ .bytes = [_]u8{0x55} ** 20 },
+        .contract_address = .{ .bytes = @as([20]u8, @splat(0x55)) },
         .logs = &logs,
-        .logs_bloom = [_]u8{0x01} ** 256,
+        .logs_bloom = @as([256]u8, @splat(0x01)),
         .status = .{ .success = true, .gas_used = 21_000 },
         .root = null,
         .effective_gas_price = 7,
@@ -297,7 +297,7 @@ test "disk codec receipts roundtrip with logs" {
         .blob_gas_used = null,
         .blob_gas_price = 9,
     }};
-    var buf = std.ArrayList(u8){};
+    var buf: std.ArrayList(u8) = .empty;
     defer buf.deinit(allocator);
     try encodeReceipts(.{ .allocator = allocator, .out = &buf }, &receipts);
 

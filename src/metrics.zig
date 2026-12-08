@@ -6,6 +6,8 @@
 //! bounded total read/write deadlines, parsed-address loopback `Host`
 //! validation, wildcard-safe shutdown wakeup, and HEAD support.
 const std = @import("std");
+const native_net = @import("platform/native/net.zig");
+const native_io = @import("platform/native/io.zig");
 const builtin = @import("builtin");
 const zevm_build_options = @import("zevm_build_options");
 const log = @import("log.zig");
@@ -43,7 +45,7 @@ pub const exportOtlpJsonLocked = struct {
 pub const MetricsServer = struct {
     allocator: std.mem.Allocator,
     runtime: *runtime_mod.NodeRuntime,
-    server: std.net.Server,
+    server: native_net.Server,
     loopback_bound: bool,
     start_ts_s: i64,
     stop_requested: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
@@ -57,7 +59,7 @@ pub const MetricsServer = struct {
     ) !MetricsServer {
         if (comptime !enabled) return error.UnsupportedMode;
         const resolved = resolveListenHost(host);
-        const addr = try std.net.Address.parseIp(resolved, bind_port);
+        const addr = try native_net.Address.parseIp(resolved, bind_port);
         const srv = try addr.listen(.{ .reuse_address = true });
         return .{
             .allocator = allocator,
@@ -94,7 +96,7 @@ pub const MetricsServer = struct {
 
     fn wakeAcceptLoop(self: *MetricsServer) void {
         const target = connectableWakeAddress(self.server.listen_address);
-        const wake = std.net.tcpConnectToAddress(target) catch return;
+        const wake = native_net.tcpConnectToAddress(target) catch return;
         wake.close();
     }
 
@@ -111,7 +113,7 @@ pub const MetricsServer = struct {
         }
     }
 
-    fn handleConnection(self: *MetricsServer, stream: std.net.Stream) void {
+    fn handleConnection(self: *MetricsServer, stream: native_net.Stream) void {
         setSocketTimeouts(stream.handle, SOCKET_IO_TIMEOUT_SEC);
         var req_buf: [MAX_REQUEST_BYTES]u8 = undefined;
         const raw = readBoundedRequest(stream, &req_buf) orelse return;
@@ -234,7 +236,7 @@ fn resolveListenHost(host: []const u8) []const u8 {
 }
 
 /// Classifies the parsed socket address (covers all 127.0.0.0/8 and ::1).
-pub fn isLoopbackAddress(addr: std.net.Address) bool {
+pub fn isLoopbackAddress(addr: native_net.Address) bool {
     return switch (addr.any.family) {
         std.posix.AF.INET => blk: {
             const ip4: [4]u8 = @bitCast(addr.in.sa.addr);
@@ -250,11 +252,11 @@ pub fn isLoopbackAddress(addr: std.net.Address) bool {
 }
 
 /// Maps wildcard bind addresses (`0.0.0.0` / `::`) to loopback for macOS-safe shutdown wakeup.
-fn connectableWakeAddress(addr: std.net.Address) std.net.Address {
+fn connectableWakeAddress(addr: native_net.Address) native_net.Address {
     const port_num = addr.getPort();
     switch (addr.any.family) {
         std.posix.AF.INET => {
-            if (addr.in.sa.addr == 0) return std.net.Address.initIp4(.{ 127, 0, 0, 1 }, port_num);
+            if (addr.in.sa.addr == 0) return native_net.Address.initIp4(.{ 127, 0, 0, 1 }, port_num);
         },
         std.posix.AF.INET6 => {
             var all_zero = true;
@@ -262,15 +264,15 @@ fn connectableWakeAddress(addr: std.net.Address) std.net.Address {
                 all_zero = false;
                 break;
             };
-            if (all_zero) return std.net.Address.initIp6(.{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 }, port_num, 0, 0);
+            if (all_zero) return native_net.Address.initIp6(.{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 }, port_num, 0, 0);
         },
         else => {},
     }
     return addr;
 }
 
-fn readBoundedRequest(stream: std.net.Stream, buf: *[MAX_REQUEST_BYTES]u8) ?[]const u8 {
-    var timer = std.time.Timer.start() catch return null;
+fn readBoundedRequest(stream: native_net.Stream, buf: *[MAX_REQUEST_BYTES]u8) ?[]const u8 {
+    var timer = native_io.Timer.start() catch return null;
     var total: usize = 0;
     while (total < buf.len) {
         if (timer.read() >= REQUEST_TOTAL_DEADLINE_NS) return null;
@@ -278,8 +280,8 @@ fn readBoundedRequest(stream: std.net.Stream, buf: *[MAX_REQUEST_BYTES]u8) ?[]co
         if (n == 0) break;
         total += n;
         const slice = buf[0..total];
-        if (std.mem.indexOf(u8, slice, "\r\n\r\n") != null or
-            std.mem.indexOf(u8, slice, "\n\n") != null)
+        if (std.mem.find(u8, slice, "\r\n\r\n") != null or
+            std.mem.find(u8, slice, "\n\n") != null)
         {
             return slice;
         }
@@ -296,12 +298,12 @@ fn validateLoopbackHostHeader(raw: []const u8, is_http11: bool) HostCheck {
     var host_count: usize = 0;
     var host_val: []const u8 = "";
     while (lines.next()) |raw_line| {
-        const line = std.mem.trimRight(u8, raw_line, "\r");
+        const line = std.mem.trimEnd(u8, raw_line, "\r");
         if (line.len == 0) break;
-        const colon = std.mem.indexOfScalar(u8, line, ':') orelse continue;
+        const colon = std.mem.findScalar(u8, line, ':') orelse continue;
         // RFC 9110 §5.1 forbids whitespace between header field-name and ':'.
         const raw_name = line[0..colon];
-        if (std.mem.indexOfAny(u8, raw_name, " \t") != null) {
+        if (std.mem.findAny(u8, raw_name, " \t") != null) {
             if (std.ascii.eqlIgnoreCase(std.mem.trim(u8, raw_name, " \t"), "host")) {
                 return .missing_or_malformed;
             }
@@ -315,17 +317,17 @@ fn validateLoopbackHostHeader(raw: []const u8, is_http11: bool) HostCheck {
     if (host_count == 0) return if (is_http11) .missing_or_malformed else .ok;
     const host_only = parseAuthorityHost(host_val) orelse return .missing_or_malformed;
     if (std.ascii.eqlIgnoreCase(host_only, "localhost")) return .ok;
-    const parsed = std.net.Address.parseIp(host_only, 0) catch return .forbidden;
+    const parsed = native_net.Address.parseIp(host_only, 0) catch return .forbidden;
     return if (isLoopbackAddress(parsed)) .ok else .forbidden;
 }
 
 fn parseAuthorityHost(authority: []const u8) ?[]const u8 {
     if (authority.len == 0) return null;
     if (authority[0] == '[') {
-        const close = std.mem.indexOfScalar(u8, authority, ']') orelse return null;
+        const close = std.mem.findScalar(u8, authority, ']') orelse return null;
         const inner = authority[1..close];
         // Bracketed authority MUST be a valid IPv6 literal (never `[localhost]` or `[127.0.0.1]`).
-        _ = std.net.Address.parseIp6(inner, 0) catch return null;
+        _ = native_net.Address.parseIp6(inner, 0) catch return null;
         const tail = authority[close + 1 ..];
         if (tail.len > 0) {
             if (tail[0] != ':') return null;
@@ -333,8 +335,8 @@ fn parseAuthorityHost(authority: []const u8) ?[]const u8 {
         }
         return inner;
     }
-    if (std.mem.indexOfScalar(u8, authority, ':')) |colon| {
-        if (std.mem.indexOfScalar(u8, authority[colon + 1 ..], ':') != null) return null;
+    if (std.mem.findScalar(u8, authority, ':')) |colon| {
+        if (std.mem.findScalar(u8, authority[colon + 1 ..], ':') != null) return null;
         _ = std.fmt.parseInt(u16, authority[colon + 1 ..], 10) catch return null;
         return authority[0..colon];
     }
@@ -343,10 +345,10 @@ fn parseAuthorityHost(authority: []const u8) ?[]const u8 {
 
 fn setSocketTimeouts(fd: std.posix.socket_t, seconds: i64) void {
     const tv = std.posix.timeval{ .sec = @intCast(seconds), .usec = 0 };
-    std.posix.setsockopt(fd, std.posix.SOL.SOCKET, std.posix.SO.RCVTIMEO, std.mem.asBytes(&tv)) catch |err| {
+    native_net.setsockopt(fd, std.posix.SOL.SOCKET, std.posix.SO.RCVTIMEO, std.mem.asBytes(&tv)) catch |err| {
         log.debug(.rpc, "metrics_rcvtimeo_failed error={s}", .{@errorName(err)});
     };
-    std.posix.setsockopt(fd, std.posix.SOL.SOCKET, std.posix.SO.SNDTIMEO, std.mem.asBytes(&tv)) catch |err| {
+    native_net.setsockopt(fd, std.posix.SOL.SOCKET, std.posix.SO.SNDTIMEO, std.mem.asBytes(&tv)) catch |err| {
         log.debug(.rpc, "metrics_sndtimeo_failed error={s}", .{@errorName(err)});
     };
 }
@@ -358,7 +360,7 @@ const RequestLine = struct {
 };
 
 fn parseRequestLine(raw: []const u8) ?RequestLine {
-    const line_end = std.mem.indexOf(u8, raw, "\r\n") orelse std.mem.indexOfScalar(u8, raw, '\n') orelse raw.len;
+    const line_end = std.mem.find(u8, raw, "\r\n") orelse std.mem.findScalar(u8, raw, '\n') orelse raw.len;
     var it = std.mem.tokenizeScalar(u8, raw[0..line_end], ' ');
     const method = it.next() orelse return null;
     const target = it.next() orelse return null;
@@ -367,17 +369,17 @@ fn parseRequestLine(raw: []const u8) ?RequestLine {
 }
 
 fn stripQuery(target: []const u8) []const u8 {
-    return if (std.mem.indexOfScalar(u8, target, '?')) |idx| target[0..idx] else target;
+    return if (std.mem.findScalar(u8, target, '?')) |idx| target[0..idx] else target;
 }
 
-fn writeBounded(stream: std.net.Stream, data: []const u8, timer: *std.time.Timer) bool {
+fn writeBounded(stream: native_net.Stream, data: []const u8, timer: *native_io.Timer) bool {
     var written: usize = 0;
     while (written < data.len) {
         const rem_ns = REQUEST_TOTAL_DEADLINE_NS -| timer.read();
         if (rem_ns == 0) return false;
         const rem_ms: i32 = @intCast(@min(@max(rem_ns / std.time.ns_per_ms, 1), std.math.maxInt(i32)));
         var fds = [1]std.posix.pollfd{.{ .fd = stream.handle, .events = std.posix.POLL.OUT, .revents = 0 }};
-        const ready = std.posix.poll(&fds, rem_ms) catch return false;
+        const ready = native_net.poll(&fds, rem_ms) catch return false;
         if (ready == 0) return false;
         const post_rem_ns = REQUEST_TOTAL_DEADLINE_NS -| timer.read();
         if (post_rem_ns == 0) return false;
@@ -386,7 +388,7 @@ fn writeBounded(stream: std.net.Stream, data: []const u8, timer: *std.time.Timer
             .sec = @intCast(rem_us / 1_000_000),
             .usec = @intCast(rem_us % 1_000_000),
         };
-        std.posix.setsockopt(stream.handle, std.posix.SOL.SOCKET, std.posix.SO.SNDTIMEO, std.mem.asBytes(&tv)) catch |err| {
+        native_net.setsockopt(stream.handle, std.posix.SOL.SOCKET, std.posix.SO.SNDTIMEO, std.mem.asBytes(&tv)) catch |err| {
             log.debug(.rpc, "metrics_sndtimeo_tighten_failed error={s}", .{@errorName(err)});
         };
         const n = stream.write(data[written..]) catch return false;
@@ -397,13 +399,13 @@ fn writeBounded(stream: std.net.Stream, data: []const u8, timer: *std.time.Timer
 }
 
 fn writeHttpResponse(
-    stream: std.net.Stream,
+    stream: native_net.Stream,
     status: []const u8,
     content_type: []const u8,
     body: []const u8,
     head_only: bool,
 ) void {
-    var timer = std.time.Timer.start() catch return;
+    var timer = native_io.Timer.start() catch return;
     var hdr_buf: [256]u8 = undefined;
     const hdr = std.fmt.bufPrint(
         &hdr_buf,
@@ -414,8 +416,8 @@ fn writeHttpResponse(
     if (!head_only) _ = writeBounded(stream, body, &timer);
 }
 
-fn readAllStream(allocator: std.mem.Allocator, stream: std.net.Stream) ![]u8 {
-    var resp = std.ArrayList(u8){};
+fn readAllStream(allocator: std.mem.Allocator, stream: native_net.Stream) ![]u8 {
+    var resp: std.ArrayList(u8) = .empty;
     errdefer resp.deinit(allocator);
     var tmp: [4096]u8 = undefined;
     while (true) {
@@ -426,8 +428,8 @@ fn readAllStream(allocator: std.mem.Allocator, stream: std.net.Stream) ![]u8 {
     return resp.toOwnedSlice(allocator);
 }
 
-fn sendRawHttp(allocator: std.mem.Allocator, addr: std.net.Address, raw_req: []const u8) ![]u8 {
-    const stream = try std.net.tcpConnectToAddress(addr);
+fn sendRawHttp(allocator: std.mem.Allocator, addr: native_net.Address, raw_req: []const u8) ![]u8 {
+    const stream = try native_net.tcpConnectToAddress(addr);
     defer stream.close();
     try stream.writeAll(raw_req);
     return readAllStream(allocator, stream);
@@ -439,9 +441,9 @@ test "MetricsServer endpoints, loopback/Host checks, split reads, and wildcard d
     const allocator = std.testing.allocator;
     var rt = try runtime_mod.NodeRuntime.init(allocator, .{});
     defer rt.deinit();
-    try std.testing.expect(isLoopbackAddress(try std.net.Address.parseIp("127.0.0.2", 6060)));
-    try std.testing.expect(isLoopbackAddress(try std.net.Address.parseIp("::1", 6060)));
-    try std.testing.expect(!isLoopbackAddress(try std.net.Address.parseIp("0.0.0.0", 6060)));
+    try std.testing.expect(isLoopbackAddress(try native_net.Address.parseIp("127.0.0.2", 6060)));
+    try std.testing.expect(isLoopbackAddress(try native_net.Address.parseIp("::1", 6060)));
+    try std.testing.expect(!isLoopbackAddress(try native_net.Address.parseIp("0.0.0.0", 6060)));
     {
         var wild = try MetricsServer.init(allocator, "0.0.0.0", 0, &rt);
         try wild.start();
@@ -458,10 +460,10 @@ test "MetricsServer endpoints, loopback/Host checks, split reads, and wildcard d
         try std.testing.expect(std.mem.startsWith(u8, resp, "HTTP/1.1 200 OK"));
     }
     {
-        const stream = try std.net.tcpConnectToAddress(srv.server.listen_address);
+        const stream = try native_net.tcpConnectToAddress(srv.server.listen_address);
         defer stream.close();
         try stream.writeAll("GET /heal");
-        std.Thread.sleep(20 * std.time.ns_per_ms);
+        native_io.sleep(20 * std.time.ns_per_ms);
         try stream.writeAll("thz HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
         const resp = try readAllStream(allocator, stream);
         defer allocator.free(resp);
@@ -494,6 +496,6 @@ test "MetricsServer endpoints, loopback/Host checks, split reads, and wildcard d
     const not_ready = try sendRawHttp(allocator, srv.server.listen_address, "GET /readyz HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
     defer allocator.free(not_ready);
     try std.testing.expect(std.mem.startsWith(u8, not_ready, "HTTP/1.1 503 Service Unavailable"));
-    try std.testing.expect(std.mem.indexOf(u8, not_ready, "\"status\":\"not_ready\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, not_ready, "\"ready\":false") != null);
+    try std.testing.expect(std.mem.find(u8, not_ready, "\"status\":\"not_ready\"") != null);
+    try std.testing.expect(std.mem.find(u8, not_ready, "\"ready\":false") != null);
 }

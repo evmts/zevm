@@ -1,5 +1,9 @@
 const std = @import("std");
 
+fn io() std.Io {
+    return std.Io.Threaded.global_single_threaded.io();
+}
+
 const root_test_entries = [_][]const u8{
     "src/root.zig",
     "src/c_bindings.zig",
@@ -8,7 +12,7 @@ const root_test_entries = [_][]const u8{
 };
 
 pub fn main() !void {
-    var gpa = std.heap.GeneralPurposeAllocator(.{}){};
+    var gpa = std.heap.DebugAllocator(.{}).init;
     defer _ = gpa.deinit();
 
     var arena = std.heap.ArenaAllocator.init(gpa.allocator());
@@ -33,21 +37,21 @@ pub fn check(allocator: std.mem.Allocator) !void {
     var index: usize = 0;
     while (index < queue.items.len) : (index += 1) {
         const file_path = queue.items[index];
-        const bytes = try std.fs.cwd().readFileAlloc(allocator, file_path, 4 * 1024 * 1024);
-        const source = try allocator.dupeZ(u8, bytes);
+        const bytes = try std.Io.Dir.cwd().readFileAlloc(io(), file_path, allocator, .limited(4 * 1024 * 1024));
+        const source = try allocator.dupeSentinel(u8, bytes, 0);
         try collectImports(allocator, file_path, source, &reachable, &queue);
     }
 
     var missing = std.ArrayList([]const u8).empty;
     defer missing.deinit(allocator);
 
-    var src_dir = try std.fs.cwd().openDir("src", .{ .iterate = true });
-    defer src_dir.close();
+    var src_dir = try std.Io.Dir.cwd().openDir(io(), "src", .{ .iterate = true });
+    defer src_dir.close(io());
 
     var walker = try src_dir.walk(allocator);
     defer walker.deinit();
 
-    while (try walker.next()) |entry| {
+    while (try walker.next(io())) |entry| {
         if (entry.kind != .file) continue;
         if (!std.mem.endsWith(u8, entry.path, ".zig")) continue;
 
@@ -56,8 +60,8 @@ pub fn check(allocator: std.mem.Allocator) !void {
 
         const is_test_named = std.mem.endsWith(u8, entry.path, "_test.zig");
         if (!is_test_named) {
-            const bytes = try std.fs.cwd().readFileAlloc(allocator, full_path, 4 * 1024 * 1024);
-            const source = try allocator.dupeZ(u8, bytes);
+            const bytes = try std.Io.Dir.cwd().readFileAlloc(io(), full_path, allocator, .limited(4 * 1024 * 1024));
+            const source = try allocator.dupeSentinel(u8, bytes, 0);
             if (!hasTestToken(source)) continue;
         }
         try missing.append(allocator, full_path);
@@ -116,7 +120,7 @@ fn collectImports(
                 if (!std.mem.endsWith(u8, import_path, ".zig")) continue;
 
                 const resolved = try normalizeImportPath(allocator, file_dir, import_path);
-                try std.fs.cwd().access(resolved, .{});
+                try std.Io.Dir.cwd().access(io(), resolved, .{});
 
                 if (!reachable.contains(resolved)) {
                     try reachable.put(resolved, {});

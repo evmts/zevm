@@ -12,7 +12,7 @@ test "an empty version holds nothing and derives an empty version" {
     defer next.release();
     var cache = block_cache.BlockCache.init(allocator, 0);
     defer cache.deinit();
-    var out = std.ArrayList(u8){};
+    var out: std.ArrayList(u8) = .empty;
     defer out.deinit(allocator);
     const sink = sstable.Sink{ .list = &out, .allocator = allocator };
     try std.testing.expect(!try next.get(&cache, "k", sink));

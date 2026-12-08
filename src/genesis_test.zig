@@ -1,4 +1,5 @@
 const std = @import("std");
+const native_io = @import("platform/native/io.zig");
 const genesis = @import("genesis.zig");
 const primitives = @import("primitives");
 const blockchain_mod = @import("blockchain");
@@ -13,7 +14,7 @@ test "DEV_ACCOUNTS has exactly 10 entries" {
 }
 
 test "DEV_ACCOUNTS matches PRD managed dev-wallet table" {
-    const prd_spec = try std.fs.cwd().readFileAlloc(std.testing.allocator, "docs/specs/prd.md", 1024 * 1024);
+    const prd_spec = try std.Io.Dir.cwd().readFileAlloc(native_io.handle(), "docs/specs/prd.md", std.testing.allocator, .limited(1024 * 1024));
     defer std.testing.allocator.free(prd_spec);
 
     for (&genesis.DEV_ACCOUNTS, 0..) |*account, index| {
@@ -268,7 +269,7 @@ test "initGenesis stores genesis block in blockchain" {
 
 test "devnet genesis hash is deterministic across runs (fixed timestamp)" {
     // Regression test: the devnet genesis header used to set
-    // .timestamp = std.time.timestamp() (wall-clock), making the genesis block
+    // .timestamp = native_io.timestamp() (wall-clock), making the genesis block
     // hash depend on when the node started. It now uses the fixed constant
     // DEFAULT_DEVNET_GENESIS_TIMESTAMP, so the genesis hash is reproducible.
     const allocator = std.testing.allocator;
@@ -412,16 +413,16 @@ test "initGenesis genesis block retrievable by number from blockchain" {
 
 test "printBanner writes account addresses and private keys" {
     const allocator = std.testing.allocator;
-    var buf = std.ArrayList(u8){};
-    defer buf.deinit(allocator);
+    var buf = std.Io.Writer.Allocating.init(allocator);
+    defer buf.deinit();
 
-    try genesis.printBanner(buf.writer(allocator));
-    const output = buf.items;
+    try genesis.printBanner(&buf.writer);
+    const output = buf.written();
 
-    try std.testing.expect(std.mem.indexOf(u8, output, "f39fd6e51aad88f6f4ce6ab8827279cfffb92266") != null);
-    try std.testing.expect(std.mem.indexOf(u8, output, "10000 ETH") != null);
-    try std.testing.expect(std.mem.indexOf(u8, output, "31337") != null);
-    try std.testing.expect(std.mem.indexOf(u8, output, "ac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80") != null);
-    try std.testing.expect(std.mem.indexOf(u8, output, "Available Accounts") != null);
-    try std.testing.expect(std.mem.indexOf(u8, output, "Private Keys") != null);
+    try std.testing.expect(std.mem.find(u8, output, "f39fd6e51aad88f6f4ce6ab8827279cfffb92266") != null);
+    try std.testing.expect(std.mem.find(u8, output, "10000 ETH") != null);
+    try std.testing.expect(std.mem.find(u8, output, "31337") != null);
+    try std.testing.expect(std.mem.find(u8, output, "ac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80") != null);
+    try std.testing.expect(std.mem.find(u8, output, "Available Accounts") != null);
+    try std.testing.expect(std.mem.find(u8, output, "Private Keys") != null);
 }

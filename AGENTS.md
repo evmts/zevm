@@ -42,7 +42,7 @@ Follow the [Uphill rules](.agents/uphill/rules.md) (`uphill rules --write`): @.a
 
 Built specifically for AI coding agents working on `evmts/zevm`:
 
-1. **Zero-friction toolchain bootstrap & doctor** (auto-resolves pinned Zig `0.15.2`, `smthrs`, `llvm-mca`, `objdump`, PMU capability):
+1. **Zero-friction toolchain bootstrap & doctor** (auto-resolves pinned Zig `0.17.1`, `smthrs`, `llvm-mca`, `objdump`, PMU capability):
    ```bash
    source scripts/agent-env
    bash scripts/agent-env --doctor

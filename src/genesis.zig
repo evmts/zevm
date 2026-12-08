@@ -1,4 +1,5 @@
 const std = @import("std");
+const native_io = @import("platform/native/io.zig");
 const primitives = @import("primitives");
 const state_manager = @import("state-manager");
 const blockchain_mod = @import("blockchain");
@@ -15,7 +16,7 @@ pub const DEFAULT_GAS_LIMIT: u64 = 30_000_000;
 pub const DEFAULT_OSAKA_GAS_LIMIT: u64 = block_builder.OSAKA_DEFAULT_BLOCK_GAS_LIMIT;
 pub const DEFAULT_BASE_FEE: u256 = 1_000_000_000;
 /// Fixed devnet genesis timestamp. Using a constant (rather than wall-clock
-/// std.time.timestamp()) keeps the genesis block hash deterministic across
+/// native_io.timestamp()) keeps the genesis block hash deterministic across
 /// restarts, so anything that pins to the genesis hash (peer comparison,
 /// persisted-DB validation, snapshots) stays stable. Mirrors the mainnet
 /// genesis header which also uses a fixed timestamp of 0.
@@ -171,7 +172,7 @@ pub fn createGenesisBlockWithProfile(
             .state_root = state_root,
             .transactions_root = primitives.BlockHeader.EMPTY_TRANSACTIONS_ROOT,
             .receipts_root = primitives.BlockHeader.EMPTY_RECEIPTS_ROOT,
-            .logs_bloom = [_]u8{0} ** primitives.BlockHeader.BLOOM_SIZE,
+            .logs_bloom = @as([primitives.BlockHeader.BLOOM_SIZE]u8, @splat(0)),
             .difficulty = 0x400000000,
             .number = 0,
             .gas_limit = 0x1388,
@@ -311,7 +312,7 @@ pub fn computeStateRootFromPremine(
 }
 
 pub fn loadMainnetAllocation(allocator: std.mem.Allocator, path: []const u8) ![]PremineAccount {
-    const json_bytes = try std.fs.cwd().readFileAlloc(allocator, path, 8 * 1024 * 1024);
+    const json_bytes = try std.Io.Dir.cwd().readFileAlloc(native_io.handle(), path, allocator, .limited(8 * 1024 * 1024));
     defer allocator.free(json_bytes);
 
     const parsed = try std.json.parseFromSlice(std.json.Value, allocator, json_bytes, .{
@@ -329,7 +330,7 @@ pub fn loadMainnetAllocation(allocator: std.mem.Allocator, path: []const u8) ![]
         else => return error.InvalidGenesisAlloc,
     };
 
-    var allocation = std.ArrayList(PremineAccount){};
+    var allocation: std.ArrayList(PremineAccount) = .empty;
     errdefer allocation.deinit(allocator);
     try allocation.ensureTotalCapacity(allocator, alloc_object.count());
 

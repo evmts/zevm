@@ -3,6 +3,7 @@
 //! The file is `Header | Row* | crc32c`, written to a temporary file, synced and
 //! renamed, so a crash leaves the previous or the next table set.
 const std = @import("std");
+const native_io = @import("../platform/native/io.zig");
 const block = @import("block.zig");
 const durable = @import("../database/kv/durable.zig");
 const kv = @import("../platform/kv.zig");
@@ -40,15 +41,15 @@ pub const Manifest = struct {
     }
 };
 
-pub fn exists(dir: std.fs.Dir) !bool {
-    dir.access(file_name, .{}) catch |err| return if (err == error.FileNotFound) false else err;
+pub fn exists(dir: std.Io.Dir) !bool {
+    dir.access(native_io.handle(), file_name, .{}) catch |err| return if (err == error.FileNotFound) false else err;
     return true;
 }
 
 /// Returns an empty manifest for a fresh store.
-pub fn read(allocator: std.mem.Allocator, dir: std.fs.Dir) !Manifest {
+pub fn read(allocator: std.mem.Allocator, dir: std.Io.Dir) !Manifest {
     if (!try exists(dir)) return .{};
-    const bytes = try dir.readFileAlloc(allocator, file_name, max_bytes);
+    const bytes = try dir.readFileAlloc(native_io.handle(), file_name, allocator, .limited(max_bytes + 1));
     defer allocator.free(bytes);
     const body = try block.checked(bytes);
     const header = try block.load(Header, body);
@@ -66,7 +67,7 @@ pub fn read(allocator: std.mem.Allocator, dir: std.fs.Dir) !Manifest {
 /// Records the tables `store` holds in memory.
 pub fn write(store: *const native_flat_kv.NativeFlatKv, flushed_seq: u64) !void {
     const header = Header{ .next_table_id = store.next_table_id.load(.acquire), .flushed_seq = flushed_seq };
-    var bytes = std.ArrayList(u8){};
+    var bytes: std.ArrayList(u8) = .empty;
     defer bytes.deinit(store.allocator);
     try bytes.appendSlice(store.allocator, std.mem.asBytes(&header));
     for (store.columns, 0..) |state, column| {
@@ -78,12 +79,12 @@ pub fn write(store: *const native_flat_kv.NativeFlatKv, flushed_seq: u64) !void 
     }
     try bytes.appendSlice(store.allocator, std.mem.asBytes(&block.crc(bytes.items)));
     {
-        const tmp = try store.dir.createFile(tmp_name, .{});
-        defer tmp.close();
-        try tmp.writeAll(bytes.items);
+        const tmp = try store.dir.createFile(native_io.handle(), tmp_name, .{});
+        defer tmp.close(native_io.handle());
+        try tmp.writeStreamingAll(native_io.handle(), bytes.items);
         try durable.syncFile(tmp, store.options.full_sync);
     }
-    try store.dir.rename(tmp_name, file_name);
+    try store.dir.rename(tmp_name, store.dir, file_name, native_io.handle());
     try durable.syncDir(store.dir);
 }
 

@@ -13,9 +13,9 @@ fn hashFromU64(seed: u64) [32]u8 {
     return out;
 }
 
-pub fn main() !void {
+pub fn main(init: std.process.Init.Minimal) !void {
     const allocator = std.heap.smp_allocator;
-    const cfg = try harness.parseArgs(allocator, "pathtrie");
+    const cfg = try harness.parseArgs(allocator, init.args, "pathtrie");
     var runner = harness.Runner.init(allocator, cfg);
     defer runner.deinit();
 

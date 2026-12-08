@@ -6,6 +6,7 @@
 //! answer is skipped for the next one. A peer whose reply fails verification
 //! is the caller's to drop (`Client.dropLastPeer`).
 const std = @import("std");
+const native_io = @import("../platform/native/io.zig");
 const eth68 = @import("eth68.zig");
 const snap_messages = @import("snap_messages.zig");
 const snap_fetch = @import("snap_fetch.zig");
@@ -108,7 +109,7 @@ pub const Client = struct {
                     false;
                 if (fresh or waited_ms >= self.config.repivot_wait_ms) return candidate;
             } else if (waited_ms >= self.config.repivot_wait_ms) return null;
-            std.Thread.sleep(20 * std.time.ns_per_ms);
+            native_io.sleep(20 * std.time.ns_per_ms);
         }
     }
 
@@ -124,7 +125,7 @@ pub const Client = struct {
             .request_id = 0,
             .root = root,
             .origin = origin,
-            .limit = [_]u8{0xff} ** 32,
+            .limit = @as([32]u8, @splat(0xff)),
             .response_bytes = response_bytes,
         })) orelse return null;
         defer allocator.free(reply);

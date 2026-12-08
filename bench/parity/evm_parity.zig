@@ -250,7 +250,7 @@ fn compareReceipt(
     try gate.expectInt(id, label, i, "receipt.gas_used", a.gas_used, b.gas_used);
     try gate.expectInt(id, label, i, "receipt.cumulative_gas_used", a.cumulative_gas_used, b.cumulative_gas_used);
     try gate.expectInt(id, label, i, "receipt.effective_gas_price", a.effective_gas_price, b.effective_gas_price);
-    try gate.expectInt(id, label, i, "receipt.type", @intFromEnum(a.type), @intFromEnum(b.type));
+    try gate.expectInt(id, label, i, "receipt.type", @backingInt(a.type), @backingInt(b.type));
     try gate.expectInt(id, label, i, "receipt.blob_gas_used", a.blob_gas_used orelse 0, b.blob_gas_used orelse 0);
     const ca = optAddr(&a.contract_address);
     const cb = optAddr(&b.contract_address);

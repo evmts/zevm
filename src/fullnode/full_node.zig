@@ -198,10 +198,10 @@ test "FullNode executes bounded-RAM blocks with exact TrieHash roots, reopens in
     defer sm.deinit();
 
     const h0 = node.head_hash;
-    const h1 = [_]u8{1} ** 32;
-    const h2 = [_]u8{2} ** 32;
-    const alice = primitives.Address{ .bytes = [_]u8{0xa1} ** 20 };
-    const bob = primitives.Address{ .bytes = [_]u8{0xb2} ** 20 };
+    const h1 = @as([32]u8, @splat(1));
+    const h2 = @as([32]u8, @splat(2));
+    const alice = primitives.Address{ .bytes = @as([20]u8, @splat(0xa1)) };
+    const bob = primitives.Address{ .bytes = @as([20]u8, @splat(0xb2)) };
 
     // Block 1: fund alice + write storage + deploy code.
     node.attachStateManager(&sm, h0);
@@ -278,11 +278,11 @@ test "FullNode flushRetainingWindow preserves recent unfinalized layers for sibl
     var sm = try state_manager.StateManager.init(allocator, null);
     defer sm.deinit();
 
-    const alice = primitives.Address{ .bytes = [_]u8{0xa1} ** 20 };
+    const alice = primitives.Address{ .bytes = @as([20]u8, @splat(0xa1)) };
     var parent = node.head_hash;
     var hashes: [4][32]u8 = undefined;
     for (0..4) |i| {
-        hashes[i] = [_]u8{@intCast(i + 1)} ** 32;
+        hashes[i] = @as([32]u8, @splat(@intCast(i + 1)));
         node.attachStateManager(&sm, parent);
         try sm.setBalance(alice, (@as(u256, i) + 1) * 100);
         _ = try node.commitBlock(&sm, .{
@@ -307,7 +307,7 @@ test "FullNode flushRetainingWindow preserves recent unfinalized layers for sibl
     try std.testing.expect(node.flat.layers.contains(hashes[2]));
     try std.testing.expect(node.flat.layers.contains(hashes[3]));
 
-    const sibling4b = [_]u8{0x4b} ** 32;
+    const sibling4b = @as([32]u8, @splat(0x4b));
     node.attachStateManager(&sm, hashes[2]);
     try sm.setBalance(alice, 999);
     _ = try node.commitBlock(&sm, .{

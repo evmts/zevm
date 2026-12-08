@@ -448,23 +448,23 @@ test "multi-block flush preserves exact history across repeated writes, wipes, a
     defer db.deinit();
 
     const h0 = db.persistedMarker().hash;
-    const h1 = [_]u8{1} ** 32;
-    const h2 = [_]u8{2} ** 32;
-    const h3 = [_]u8{3} ** 32;
-    const ah = keys.accountHash([_]u8{0xaa} ** 20);
+    const h1 = @as([32]u8, @splat(1));
+    const h2 = @as([32]u8, @splat(2));
+    const h3 = @as([32]u8, @splat(3));
+    const ah = keys.accountHash(@as([20]u8, @splat(0xaa)));
     const sh1 = keys.slotHash(1);
     const sh2 = keys.slotHash(2);
     const sk1 = keys.storageKey(ah, sh1);
     const sk2 = keys.storageKey(ah, sh2);
 
     // Block 1: create account (bal=100) and slot 1 = 55.
-    var l1 = layer_mod.BlockLayer.init(allocator, 1, h1, h0, [_]u8{0x11} ** 32);
+    var l1 = layer_mod.BlockLayer.init(allocator, 1, h1, h0, @as([32]u8, @splat(0x11)));
     try l1.putAccount(ah, .{ .nonce = 1, .balance = 100 });
     try l1.putStorage(sk1, 55);
     try db.pushLayer(l1);
 
     // Block 2: update bal=200, wipe storage (SELFDESTRUCT/recreate), write slot 2 = 77.
-    var l2 = layer_mod.BlockLayer.init(allocator, 2, h2, h1, [_]u8{0x22} ** 32);
+    var l2 = layer_mod.BlockLayer.init(allocator, 2, h2, h1, @as([32]u8, @splat(0x22)));
     try l2.putAccount(ah, .{ .nonce = 2, .balance = 200 });
     try l2.markStorageWiped(ah);
     try l2.putStorage(sk2, 77);
@@ -474,7 +474,7 @@ test "multi-block flush preserves exact history across repeated writes, wipes, a
     try db.flushTo(h2, true);
 
     // Block 3 stays unpersisted in LayerTree: update bal=300, slot 2 = 88.
-    var l3 = layer_mod.BlockLayer.init(allocator, 3, h3, h2, [_]u8{0x33} ** 32);
+    var l3 = layer_mod.BlockLayer.init(allocator, 3, h3, h2, @as([32]u8, @splat(0x33)));
     try l3.putAccount(ah, .{ .nonce = 3, .balance = 300 });
     try l3.putStorage(sk2, 88);
     try db.pushLayer(l3);

@@ -275,7 +275,7 @@ test "handleGetBlockByHash: returns null for zero hash" {
         arena.allocator(),
         &ctx,
         .{
-            .block_hash = .{ .bytes = [_]u8{0} ** 32 },
+            .block_hash = .{ .bytes = @as([32]u8, @splat(0)) },
             .hydrated_transactions = false,
         },
     );
@@ -319,7 +319,7 @@ test "handleGetTransactionReceipt: returns null for missing tx" {
     const result = try block_query_handlers.handleGetTransactionReceipt(
         arena.allocator(),
         &ctx,
-        .{ .transaction_hash = .{ .bytes = [_]u8{0xff} ** 32 } },
+        .{ .transaction_hash = .{ .bytes = @as([32]u8, @splat(0xff)) } },
     );
     try std.testing.expect(result.value == null);
 }
@@ -357,7 +357,7 @@ test "handleGetBlockReceipts: hash selector resolves exact historical block" {
     const block_one = try addBlock(allocator, &state.bc, genesis.hash, 1);
     const block_two = try addBlock(allocator, &state.bc, block_one.hash, 2);
 
-    var receipt = try makeTestReceipt(allocator, [_]u8{0x11} ** 32, block_one.hash, 1);
+    var receipt = try makeTestReceipt(allocator, @as([32]u8, @splat(0x11)), block_one.hash, 1);
     defer receipt.deinit(allocator);
     try state.ri.putBlockReceipts(allocator, block_one.hash, &[_]primitives.Receipt.Receipt{receipt});
     try state.ri.putBlockReceipts(allocator, block_two.hash, &.{});
@@ -395,7 +395,7 @@ test "handleGetTransactionByHash: returns null (no tx index yet)" {
     const result = try block_query_handlers.handleGetTransactionByHash(
         arena.allocator(),
         &ctx,
-        .{ .transaction_hash = .{ .bytes = [_]u8{0xaa} ** 32 } },
+        .{ .transaction_hash = .{ .bytes = @as([32]u8, @splat(0xaa)) } },
     );
     try std.testing.expect(result.value == null);
 }
@@ -519,7 +519,7 @@ test "eth_getLogs filter: rejects malformed selectors and mixed blockHash ranges
     defer state.deinit(allocator);
     var ctx = state.getCtx();
 
-    const hash = "0x" ++ "11" ** 32;
+    const hash = "0x" ++ (std.mem.asBytes(&@as([32][2]u8, @splat("11".*))));
     const rejected = [_][]const u8{
         "{\"fromBlock\":\"0x01\"}",
         "{\"fromBlock\":\"0X1\"}",
@@ -628,7 +628,7 @@ test "raw JSON streaming and cache match AST handlers for getBlockByNumber, getB
     ;
     const deploy_resp = (try pipeline.handleJsonRpcBytes(allocator, deploy_req, &raw_handlers, .{})).?;
     defer allocator.free(deploy_resp);
-    try std.testing.expect(std.mem.indexOf(u8, deploy_resp, "\"error\"") == null);
+    try std.testing.expect(std.mem.find(u8, deploy_resp, "\"error\"") == null);
 
     var ctx = block_query_handlers.BlockQueryContext{
         .rt = &rt,

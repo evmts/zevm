@@ -11,6 +11,7 @@
 //! Loaded data is not trusted blindly: the state machine re-verifies every
 //! account's storage root and code hash and the final state root.
 const std = @import("std");
+const native_io = @import("../platform/native/io.zig");
 const rlp = @import("eth68_rlp.zig");
 const snap_store = @import("snap_store.zig");
 const snap_fetch = @import("snap_fetch.zig");
@@ -21,7 +22,7 @@ pub const max_file_bytes: usize = 1 << 30;
 pub const Progress = struct {
     pivot: ?snap_fetch.Pivot = null,
     /// Next account hash to request; accounts below it are downloaded.
-    cursor: [32]u8 = [_]u8{0} ** 32,
+    cursor: [32]u8 = @as([32]u8, @splat(0)),
     accounts_done: bool = false,
 };
 
@@ -126,18 +127,20 @@ pub fn save(allocator: std.mem.Allocator, path: []const u8, progress: Progress, 
     defer allocator.free(bytes);
     const tmp_path = try std.fmt.allocPrint(allocator, "{s}.tmp", .{path});
     defer allocator.free(tmp_path);
+    const io = native_io.handle();
+    const cwd = std.Io.Dir.cwd();
     {
-        const file = try std.fs.cwd().createFile(tmp_path, .{ .truncate = true, .mode = 0o600 });
-        defer file.close();
-        try file.writeAll(bytes);
-        try file.sync();
+        const file = try cwd.createFile(io, tmp_path, .{ .truncate = true, .permissions = .fromMode(0o600) });
+        defer file.close(io);
+        try file.writeStreamingAll(io, bytes);
+        try file.sync(io);
     }
-    try std.fs.cwd().rename(tmp_path, path);
+    try cwd.rename(tmp_path, cwd, path, io);
 }
 
 /// Loads a progress file; null when there is none.
 pub fn load(allocator: std.mem.Allocator, path: []const u8, store: *snap_store.Store) !?Progress {
-    const bytes = std.fs.cwd().readFileAlloc(allocator, path, max_file_bytes) catch |err| switch (err) {
+    const bytes = std.Io.Dir.cwd().readFileAlloc(native_io.handle(), path, allocator, .limited(max_file_bytes)) catch |err| switch (err) {
         error.FileNotFound => return null,
         else => return err,
     };
@@ -147,7 +150,7 @@ pub fn load(allocator: std.mem.Allocator, path: []const u8, store: *snap_store.S
 
 /// Deletes the progress file; a missing file is fine.
 pub fn remove(path: []const u8) !void {
-    std.fs.cwd().deleteFile(path) catch |err| switch (err) {
+    std.Io.Dir.cwd().deleteFile(native_io.handle(), path) catch |err| switch (err) {
         error.FileNotFound => return,
         else => return err,
     };
@@ -157,21 +160,21 @@ test "p2p snap progress: roundtrip through a file and rejection of bad input" {
     const allocator = std.testing.allocator;
     var store = snap_store.Store{};
     defer store.deinit(allocator);
-    try store.accounts.put(allocator, [_]u8{0x22} ** 32, "account-b");
-    try store.accounts.put(allocator, [_]u8{0x11} ** 32, "account-a");
-    try (try store.storageOf(allocator, [_]u8{0x11} ** 32)).put(allocator, [_]u8{0x05} ** 32, "\x07");
+    try store.accounts.put(allocator, @as([32]u8, @splat(0x22)), "account-b");
+    try store.accounts.put(allocator, @as([32]u8, @splat(0x11)), "account-a");
+    try (try store.storageOf(allocator, @as([32]u8, @splat(0x11)))).put(allocator, @as([32]u8, @splat(0x05)), "\x07");
     const code_hash = try store.putCode(allocator, "\x60\x01\x60\x02");
     const progress = Progress{
-        .pivot = .{ .number = 42, .hash = [_]u8{0xaa} ** 32, .state_root = [_]u8{0xbb} ** 32 },
-        .cursor = [_]u8{0x23} ** 32,
+        .pivot = .{ .number = 42, .hash = @as([32]u8, @splat(0xaa)), .state_root = @as([32]u8, @splat(0xbb)) },
+        .cursor = @as([32]u8, @splat(0x23)),
         .accounts_done = false,
     };
 
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const dir = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir);
-    const path = try std.fs.path.join(allocator, &.{ dir, "snap-progress.rlp" });
+    const path = try std.Io.Dir.path.join(allocator, &.{ dir, "snap-progress.rlp" });
     defer allocator.free(path);
     var empty = snap_store.Store{};
     try std.testing.expect(try load(allocator, path, &empty) == null);
@@ -182,8 +185,8 @@ test "p2p snap progress: roundtrip through a file and rejection of bad input" {
     const got = (try load(allocator, path, &loaded)).?;
     try std.testing.expectEqual(progress, got);
     try std.testing.expectEqual(@as(usize, 2), loaded.accounts.slice().len);
-    try std.testing.expectEqualStrings("account-a", loaded.accounts.get([_]u8{0x11} ** 32).?);
-    try std.testing.expectEqualStrings("\x07", loaded.storage.getPtr([_]u8{0x11} ** 32).?.get([_]u8{0x05} ** 32).?);
+    try std.testing.expectEqualStrings("account-a", loaded.accounts.get(@as([32]u8, @splat(0x11))).?);
+    try std.testing.expectEqualStrings("\x07", loaded.storage.getPtr(@as([32]u8, @splat(0x11))).?.get(@as([32]u8, @splat(0x05))).?);
     try std.testing.expectEqualStrings("\x60\x01\x60\x02", loaded.codes.get(code_hash).?);
 
     const bytes = try encode(allocator, progress, &store);

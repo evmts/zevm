@@ -10,16 +10,16 @@ fn makeAddress(seed: u64) primitives.Address {
 }
 
 fn makeHash(a: u64, b: u64) [32]u8 {
-    var h = [_]u8{0} ** 32;
+    var h = @as([32]u8, @splat(0));
     std.mem.writeInt(u64, h[0..8], a, .big);
     std.mem.writeInt(u64, h[8..16], b, .big);
     return h;
 }
 
-pub fn main() !void {
+pub fn main(init: std.process.Init.Minimal) !void {
     const allocator = std.heap.smp_allocator;
 
-    const cfg = try harness.parseArgs(allocator, "indexes");
+    const cfg = try harness.parseArgs(allocator, init.args, "indexes");
     var runner = harness.Runner.init(allocator, cfg);
     defer runner.deinit();
 
@@ -30,7 +30,7 @@ pub fn main() !void {
     var log_index = zevm.log_index.LogIndex.init();
     defer log_index.deinit(allocator);
 
-    const payload_data = [_]u8{0xab} ** 32;
+    const payload_data = @as([32]u8, @splat(0xab));
     for (1..201) |blk| {
         const block_hash = makeHash(0xBEEF, blk);
         var receipts: [10]primitives.Receipt.Receipt = undefined;
@@ -62,7 +62,7 @@ pub fn main() !void {
                 .gas_used = 21_000,
                 .contract_address = null,
                 .logs = &logs_per_tx[ti],
-                .logs_bloom = [_]u8{0} ** 256,
+                .logs_bloom = @as([256]u8, @splat(0)),
                 .status = .{ .success = true, .gas_used = 21_000 },
                 .root = null,
                 .effective_gas_price = 1_000_000_000,
@@ -101,7 +101,7 @@ pub fn main() !void {
             .gas_used = 21_000,
             .contract_address = null,
             .logs = &logs,
-            .logs_bloom = [_]u8{0} ** 256,
+            .logs_bloom = @as([256]u8, @splat(0)),
             .status = .{ .success = true, .gas_used = 21_000 },
             .root = null,
             .effective_gas_price = 1_000_000_000,

@@ -12,8 +12,8 @@ pub const StorageCursor = struct {
     next: [32]u8,
 };
 
-const zero_hash = [_]u8{0x00} ** 32;
-const max_hash = [_]u8{0xff} ** 32;
+const zero_hash = @as([32]u8, @splat(0x00));
+const max_hash = @as([32]u8, @splat(0xff));
 
 /// `key + 1`, or null when `key` is the largest hash.
 pub fn successor(key: [32]u8) ?[32]u8 {
@@ -150,27 +150,27 @@ pub fn dropOrphanStorage(allocator: std.mem.Allocator, store: *snap_store.Store)
 test "p2p snap tasks: successor and range replacement" {
     const allocator = std.testing.allocator;
     try std.testing.expect(successor(max_hash) == null);
-    var carry = [_]u8{0} ** 32;
+    var carry = @as([32]u8, @splat(0));
     carry[31] = 0xff;
-    var want = [_]u8{0} ** 32;
+    var want = @as([32]u8, @splat(0));
     want[30] = 1;
     try std.testing.expectEqual(want, successor(carry).?);
 
     var local = snap_store.Leaves{};
     defer local.deinit(allocator);
-    for ([_]u8{ 0x10, 0x20, 0x30, 0x40, 0x50 }) |byte| try local.put(allocator, [_]u8{byte} ** 32, "old");
+    for ([_]u8{ 0x10, 0x20, 0x30, 0x40, 0x50 }) |byte| try local.put(allocator, @as([32]u8, @splat(byte)), "old");
     // A proven range [0x15.., 0x40] holding only 0x25 and 0x40 removes stale 0x20 and 0x30.
     const fresh = [_]snap_trie.Leaf{
-        .{ .key = [_]u8{0x25} ** 32, .value = "new" },
-        .{ .key = [_]u8{0x40} ** 32, .value = "new" },
+        .{ .key = @as([32]u8, @splat(0x25)), .value = "new" },
+        .{ .key = @as([32]u8, @splat(0x40)), .value = "new" },
     };
-    try std.testing.expect(!try storeRange(allocator, &local, [_]u8{0x15} ** 32, &fresh, true));
+    try std.testing.expect(!try storeRange(allocator, &local, @as([32]u8, @splat(0x15)), &fresh, true));
     try std.testing.expectEqual(@as(usize, 4), local.slice().len);
-    try std.testing.expectEqualStrings("old", local.get([_]u8{0x10} ** 32).?);
-    try std.testing.expectEqualStrings("new", local.get([_]u8{0x40} ** 32).?);
-    try std.testing.expect(local.get([_]u8{0x30} ** 32) == null);
+    try std.testing.expectEqualStrings("old", local.get(@as([32]u8, @splat(0x10))).?);
+    try std.testing.expectEqualStrings("new", local.get(@as([32]u8, @splat(0x40))).?);
+    try std.testing.expect(local.get(@as([32]u8, @splat(0x30))) == null);
     // The final range (nothing beyond) also clears stale keys above it.
-    try std.testing.expect(try storeRange(allocator, &local, [_]u8{0x41} ** 32, &.{}, false));
-    try std.testing.expect(local.get([_]u8{0x50} ** 32) == null);
+    try std.testing.expect(try storeRange(allocator, &local, @as([32]u8, @splat(0x41)), &.{}, false));
+    try std.testing.expect(local.get(@as([32]u8, @splat(0x50))) == null);
     try std.testing.expectEqual(@as(usize, 3), local.slice().len);
 }

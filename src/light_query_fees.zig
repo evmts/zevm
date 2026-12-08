@@ -74,12 +74,12 @@ fn encode(
     try blob_fees.array.append(try j.quantity(a, nextBlobFee(network, newest)));
 
     var out = j.object(a);
-    try out.object.put("oldestBlock", try j.quantity(a, chain[0].block_number));
-    try out.object.put("baseFeePerGas", base_fees);
-    try out.object.put("gasUsedRatio", gas_ratios);
-    try out.object.put("baseFeePerBlobGas", blob_fees);
-    try out.object.put("blobGasUsedRatio", blob_ratios);
-    if (percentiles != null) try out.object.put("reward", rewards);
+    try out.object.put(a, "oldestBlock", try j.quantity(a, chain[0].block_number));
+    try out.object.put(a, "baseFeePerGas", base_fees);
+    try out.object.put(a, "gasUsedRatio", gas_ratios);
+    try out.object.put(a, "baseFeePerBlobGas", blob_fees);
+    try out.object.put(a, "blobGasUsedRatio", blob_ratios);
+    if (percentiles != null) try out.object.put(a, "reward", rewards);
     return out;
 }
 

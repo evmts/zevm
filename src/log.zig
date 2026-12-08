@@ -1,19 +1,20 @@
 const std = @import("std");
+const native_io = @import("platform/native/io.zig");
 
 pub const Level = std.log.Level;
 
 const default_level: Level = .info;
-var active_level = std.atomic.Value(u8).init(@intFromEnum(default_level));
+var active_level = std.atomic.Value(u8).init(@backingInt(default_level));
 
 pub const LEVEL_ENV_VAR = "ZEVM_LOG_LEVEL";
 const STACK_MESSAGE_BYTES = 4096;
 
 pub fn init(level: Level) void {
-    active_level.store(@intFromEnum(level), .release);
+    active_level.store(@backingInt(level), .release);
 }
 
 pub fn currentLevel() Level {
-    return @enumFromInt(active_level.load(.monotonic));
+    return @fromBackingInt(@as(@typeInfo(Level).@"enum".tag_type, @intCast(active_level.load(.monotonic))));
 }
 
 /// Parses `err|error|warn|warning|info|debug` (case-insensitive).
@@ -30,7 +31,7 @@ pub fn parseLevel(text: []const u8) ?Level {
 /// Returns false when the variable is set to an unknown value.
 pub fn initFromEnv(fallback: Level) bool {
     init(fallback);
-    if (std.posix.getenv(LEVEL_ENV_VAR)) |value| {
+    if (native_io.getenv(LEVEL_ENV_VAR)) |value| {
         const level = parseLevel(value) orelse return false;
         init(level);
     }
@@ -42,7 +43,7 @@ pub fn initFromEnv(fallback: Level) bool {
 /// Returns "<redacted>" when `url` has no scheme.
 pub fn redactUrl(out: []u8, url: []const u8) []const u8 {
     const redacted = "<redacted>";
-    const scheme_end = std.mem.indexOf(u8, url, "://") orelse return redacted;
+    const scheme_end = std.mem.find(u8, url, "://") orelse return redacted;
     const scheme = url[0..scheme_end];
     if (scheme.len == 0) return redacted;
     for (scheme) |char| {
@@ -50,9 +51,9 @@ pub fn redactUrl(out: []u8, url: []const u8) []const u8 {
     }
 
     const rest = url[scheme_end + 3 ..];
-    const authority_end = std.mem.indexOfAny(u8, rest, "/?#") orelse rest.len;
+    const authority_end = std.mem.findAny(u8, rest, "/?#") orelse rest.len;
     const authority = rest[0..authority_end];
-    const host_port = if (std.mem.lastIndexOfScalar(u8, authority, '@')) |at| authority[at + 1 ..] else authority;
+    const host_port = if (std.mem.findScalarLast(u8, authority, '@')) |at| authority[at + 1 ..] else authority;
     if (host_port.len == 0) return redacted;
 
     return std.fmt.bufPrint(out, "{s}://{s}", .{ scheme, host_port }) catch redacted;
@@ -68,7 +69,7 @@ pub fn sanitizeRpcMethod(method: []const u8) []const u8 {
 }
 
 pub fn debug(
-    comptime scope: @Type(.enum_literal),
+    comptime scope: @EnumLiteral(),
     comptime fmt: []const u8,
     args: anytype,
 ) void {
@@ -77,7 +78,7 @@ pub fn debug(
 }
 
 pub fn info(
-    comptime scope: @Type(.enum_literal),
+    comptime scope: @EnumLiteral(),
     comptime fmt: []const u8,
     args: anytype,
 ) void {
@@ -86,7 +87,7 @@ pub fn info(
 }
 
 pub fn warn(
-    comptime scope: @Type(.enum_literal),
+    comptime scope: @EnumLiteral(),
     comptime fmt: []const u8,
     args: anytype,
 ) void {
@@ -95,7 +96,7 @@ pub fn warn(
 }
 
 pub fn err(
-    comptime scope: @Type(.enum_literal),
+    comptime scope: @EnumLiteral(),
     comptime fmt: []const u8,
     args: anytype,
 ) void {
@@ -105,7 +106,7 @@ pub fn err(
 
 pub fn logFn(
     comptime message_level: Level,
-    comptime scope: @Type(.enum_literal),
+    comptime scope: @EnumLiteral(),
     comptime fmt: []const u8,
     args: anytype,
 ) void {
@@ -125,25 +126,28 @@ pub fn logFn(
         break :blk heap_message.?.written();
     };
 
-    var scratch = std.heap.stackFallback(1024, std.heap.page_allocator);
+    var scratch_buffer: [1024]u8 = undefined;
+    var scratch = std.heap.FixedBufferAllocator.init(&scratch_buffer);
+    const scratch_allocator = if (message.len <= scratch_buffer.len / 2) scratch.allocator() else std.heap.page_allocator;
 
     var buffer: [1024]u8 = undefined;
-    const stderr = std.debug.lockStderrWriter(&buffer);
-    defer std.debug.unlockStderrWriter();
+    const stderr = std.debug.lockStderr(&buffer).terminal().writer;
+    defer std.debug.unlockStderr();
 
     nosuspend writeJsonRecord(
-        scratch.get(),
+        scratch_allocator,
         stderr,
-        std.time.timestamp(),
+        native_io.timestamp(),
         message_level,
         @tagName(scope),
         message,
     ) catch return;
+    stderr.flush() catch return;
 }
 
 /// Cheap level check so callers can skip building expensive log payloads.
 pub fn shouldLog(level: Level) bool {
-    return @intFromEnum(level) <= active_level.load(.monotonic);
+    return @backingInt(level) <= active_level.load(.monotonic);
 }
 
 fn levelText(level: Level) []const u8 {
@@ -278,7 +282,7 @@ const FieldTokenParts = struct {
 };
 
 fn fieldTokenParts(token: []const u8) ?FieldTokenParts {
-    const equals_index = std.mem.indexOfScalar(u8, token, '=') orelse return null;
+    const equals_index = std.mem.findScalar(u8, token, '=') orelse return null;
     if (equals_index == 0) return null;
 
     const key = token[0..equals_index];
@@ -438,7 +442,7 @@ test "operator log level filtering suppresses lower-priority records" {
     )).?;
     defer std.testing.allocator.free(line);
 
-    try std.testing.expect(std.mem.indexOf(u8, line, "\"level\":\"error\"") != null);
+    try std.testing.expect(std.mem.find(u8, line, "\"level\":\"error\"") != null);
 }
 
 test "structured fields keep control bytes inside escaped values" {

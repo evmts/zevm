@@ -1,4 +1,5 @@
 const std = @import("std");
+const native_net = @import("../platform/native/net.zig");
 const jsonrpc = @import("jsonrpc");
 const primitives = @import("primitives");
 const dispatcher = @import("dispatcher.zig");
@@ -250,8 +251,8 @@ test "HTTP path reaches simulation handlers without persisting state overrides" 
     var rt = try runtime_mod.NodeRuntime.init(std.testing.allocator, null);
     defer rt.deinit();
 
-    const target = primitives.Address{ .bytes = [_]u8{0x10} ++ [_]u8{0} ** 18 ++ [_]u8{0x01} };
-    const override_target = primitives.Address{ .bytes = [_]u8{0x20} ++ [_]u8{0} ** 18 ++ [_]u8{0x02} };
+    const target = primitives.Address{ .bytes = [_]u8{0x10} ++ @as([18]u8, @splat(0)) ++ [_]u8{0x01} };
+    const override_target = primitives.Address{ .bytes = [_]u8{0x20} ++ @as([18]u8, @splat(0)) ++ [_]u8{0x02} };
     try rt.setCode(target, &SSTORE_THEN_RETURN_42);
 
     var handlers = dispatcher.HandlerRegistry{};
@@ -761,12 +762,12 @@ test "request telemetry formatting records outcome without params" {
         "rpc_request method=eth_sendTransaction id_present=true batch_size=3 status=error error_code=-32602 duration_us=12345 mode=trusted",
         message,
     );
-    try std.testing.expect(std.mem.indexOf(u8, message, "params") == null);
+    try std.testing.expect(std.mem.find(u8, message, "params") == null);
 }
 
 test "request telemetry rejects invalid and oversized method names" {
     const allocator = std.testing.allocator;
-    for ([_][]const u8{ "eth_bad\nstatus=success", "eth_bad-method", "a" ** 65 }) |method| {
+    for ([_][]const u8{ "eth_bad\nstatus=success", "eth_bad-method", (&@as([65]u8, @splat("a"[0]))) }) |method| {
         const message = try server.formatRequestTelemetryForTest(allocator, .{
             .method = method,
             .id_present = false,
@@ -915,8 +916,8 @@ fn batchRequest(allocator: std.mem.Allocator, count: usize) ![]u8 {
 }
 
 /// Writes `bytes`, then reads until the server closes the connection.
-fn rawExchange(allocator: std.mem.Allocator, address: std.net.Address, bytes: []const u8) ![]u8 {
-    const stream = try std.net.tcpConnectToAddress(address);
+fn rawExchange(allocator: std.mem.Allocator, address: native_net.Address, bytes: []const u8) ![]u8 {
+    const stream = try native_net.tcpConnectToAddress(address);
     defer stream.close();
     try stream.writeAll(bytes);
 
@@ -1132,7 +1133,7 @@ test "public TCP listener rejects engine_* with -32601" {
 
     const raw = try rawExchange(std.testing.allocator, listener.address(), request);
     defer std.testing.allocator.free(raw);
-    const header_end = std.mem.indexOf(u8, raw, "\r\n\r\n") orelse return error.MissingResponseHead;
+    const header_end = std.mem.find(u8, raw, "\r\n\r\n") orelse return error.MissingResponseHead;
     try std.testing.expect(std.mem.startsWith(u8, raw, "HTTP/1.1 200"));
     try expectErrorCode(raw[header_end + 4 ..], jsonrpc.envelope.ErrorCode.METHOD_NOT_FOUND);
     try std.testing.expectEqual(calls_before, engine_handler_calls.load(.seq_cst));
@@ -1149,7 +1150,7 @@ test "engine listener requires a 32-byte JWT secret" {
     );
 
     var secret: [server.ENGINE_JWT_SECRET_BYTES]u8 = undefined;
-    std.crypto.random.bytes(&secret);
+    try std.testing.io.randomSecure(&secret);
     try server.validateEngineAuthForTest(.{ .allow_engine_methods = true, .jwt_secret = &secret });
     try server.validateEngineAuthForTest(.{});
 
@@ -1211,7 +1212,7 @@ test "early HTTP error closes keep-alive connection instead of parsing the unrea
     defer std.testing.allocator.free(raw);
 
     try std.testing.expect(std.mem.startsWith(u8, raw, "HTTP/1.1 404"));
-    try std.testing.expect(std.ascii.indexOfIgnoreCase(raw, "connection: close") != null);
+    try std.testing.expect(std.ascii.findIgnoreCase(raw, "connection: close") != null);
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, raw, "HTTP/1.1 "));
 }
 
@@ -1228,22 +1229,22 @@ test "CORS preflight returns 204 with allow headers" {
     );
     defer std.testing.allocator.free(raw);
     try std.testing.expect(std.mem.startsWith(u8, raw, "HTTP/1.1 204"));
-    try std.testing.expect(std.ascii.indexOfIgnoreCase(raw, "access-control-allow-origin: *") != null);
-    try std.testing.expect(std.ascii.indexOfIgnoreCase(raw, "access-control-allow-methods: POST, OPTIONS") != null);
+    try std.testing.expect(std.ascii.findIgnoreCase(raw, "access-control-allow-origin: *") != null);
+    try std.testing.expect(std.ascii.findIgnoreCase(raw, "access-control-allow-methods: POST, OPTIONS") != null);
 }
 
 test "listen address accepts localhost and wildcard binds unblock via loopback" {
     const localhost = try server.parseListenAddress("localhost", 8545);
-    try std.testing.expect(localhost.eql(std.net.Address.initIp4(.{ 127, 0, 0, 1 }, 8545)));
+    try std.testing.expect(localhost.eql(native_net.Address.initIp4(.{ 127, 0, 0, 1 }, 8545)));
 
-    const wildcard4 = try std.net.Address.parseIp("0.0.0.0", 9000);
-    try std.testing.expect(server.connectableAddress(wildcard4).eql(std.net.Address.initIp4(.{ 127, 0, 0, 1 }, 9000)));
+    const wildcard4 = try native_net.Address.parseIp("0.0.0.0", 9000);
+    try std.testing.expect(server.connectableAddress(wildcard4).eql(native_net.Address.initIp4(.{ 127, 0, 0, 1 }, 9000)));
 
-    const wildcard6 = try std.net.Address.parseIp("::", 9001);
-    const loopback6 = try std.net.Address.parseIp("::1", 9001);
+    const wildcard6 = try native_net.Address.parseIp("::", 9001);
+    const loopback6 = try native_net.Address.parseIp("::1", 9001);
     try std.testing.expect(server.connectableAddress(wildcard6).eql(loopback6));
 
-    const specific = try std.net.Address.parseIp("127.0.0.2", 9002);
+    const specific = try native_net.Address.parseIp("127.0.0.2", 9002);
     try std.testing.expect(server.connectableAddress(specific).eql(specific));
 }
 
@@ -1278,9 +1279,9 @@ test "Host header validation accepts loopback and rejects foreign hosts" {
 }
 
 test "sameIp matches addresses regardless of port" {
-    const a = std.net.Address.initIp4(.{ 127, 0, 0, 1 }, 8545);
-    const b = std.net.Address.initIp4(.{ 127, 0, 0, 1 }, 9999);
-    const c = std.net.Address.initIp4(.{ 192, 168, 1, 1 }, 8545);
+    const a = native_net.Address.initIp4(.{ 127, 0, 0, 1 }, 8545);
+    const b = native_net.Address.initIp4(.{ 127, 0, 0, 1 }, 9999);
+    const c = native_net.Address.initIp4(.{ 192, 168, 1, 1 }, 8545);
     try std.testing.expect(server.sameIpForTest(a, b));
     try std.testing.expect(!server.sameIpForTest(a, c));
 }
@@ -1410,7 +1411,7 @@ test "CL+TE smuggling request is rejected with 400 and Connection: close" {
     );
     defer std.testing.allocator.free(raw);
     try std.testing.expect(std.mem.startsWith(u8, raw, "HTTP/1.1 400"));
-    try std.testing.expect(std.ascii.indexOfIgnoreCase(raw, "connection: close") != null);
+    try std.testing.expect(std.ascii.findIgnoreCase(raw, "connection: close") != null);
 }
 
 test "Content-Encoding: gzip request is rejected with 415 and Connection: close" {
@@ -1430,7 +1431,7 @@ test "Content-Encoding: gzip request is rejected with 415 and Connection: close"
     const raw = try rawExchange(std.testing.allocator, listener.address(), request);
     defer std.testing.allocator.free(raw);
     try std.testing.expect(std.mem.startsWith(u8, raw, "HTTP/1.1 415"));
-    try std.testing.expect(std.ascii.indexOfIgnoreCase(raw, "connection: close") != null);
+    try std.testing.expect(std.ascii.findIgnoreCase(raw, "connection: close") != null);
 }
 
 test "duplicate Host header is rejected with 400 and Connection: close" {
@@ -1450,7 +1451,7 @@ test "duplicate Host header is rejected with 400 and Connection: close" {
     const raw = try rawExchange(std.testing.allocator, listener.address(), request);
     defer std.testing.allocator.free(raw);
     try std.testing.expect(std.mem.startsWith(u8, raw, "HTTP/1.1 400"));
-    try std.testing.expect(std.ascii.indexOfIgnoreCase(raw, "connection: close") != null);
+    try std.testing.expect(std.ascii.findIgnoreCase(raw, "connection: close") != null);
 }
 
 test "Host header rejects non-numeric and out-of-range ports and runs before CORS preflight" {
@@ -1532,5 +1533,5 @@ test "Engine listener returns 401 before 411 when Authorization is missing" {
     );
     defer std.testing.allocator.free(raw);
     try std.testing.expect(std.mem.startsWith(u8, raw, "HTTP/1.1 401"));
-    try std.testing.expect(std.ascii.indexOfIgnoreCase(raw, "connection: close") != null);
+    try std.testing.expect(std.ascii.findIgnoreCase(raw, "connection: close") != null);
 }
