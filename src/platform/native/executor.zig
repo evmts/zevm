@@ -16,8 +16,7 @@ const executor_mod = @import("../executor.zig");
 const ReadyList = @import("ready_list.zig").ReadyList;
 
 pub const max_budget: u32 = executor_mod.max_tracked_active;
-/// Budget override read when `init` gets no explicit value.
-pub const budget_env = "ZEVM_WORKER_BUDGET";
+pub const budget_env = "ZEVM_WORKER_BUDGET"; // read when `init` gets no explicit budget
 const advisory_slots = 128; // advisory tasks accepted at once; more are declined
 
 const threads_available = !builtin.single_threaded and !builtin.target.cpu.arch.isWasm();
@@ -344,6 +343,12 @@ pub const NativeExecutor = struct {
     ) void {
         const self: *NativeExecutor = @ptrCast(@alignCast(ptr));
         if (self.threads.len == 0 or tasks.len <= 1) {
+            const outer = tls; // nested calls made by inline tasks still join `group`
+            defer tls = outer;
+            if (group) |explicit| {
+                if (outer.owner != self) tls = .{ .owner = self };
+                tls.group = explicit;
+            }
             for (tasks) |task| task.run(task.ctx);
             return;
         }

@@ -391,3 +391,46 @@ test "tryRun runs a queued job on the caller and never waits for a running one" 
     const stats = native_exec.executor().stats().?;
     try std.testing.expectEqual(@as(u64, 0), stats.stage(.sender_recovery).helper_tasks);
 }
+
+const AdvisorySpawner = struct {
+    exec: executor_mod.Executor,
+    step: *Step,
+    accepted: bool = false,
+
+    fn run(ctx: *anyopaque) void {
+        const self: *AdvisorySpawner = @ptrCast(@alignCast(ctx));
+        self.accepted = self.exec.spawnAdvisoryStage(.prewarm, 0, self.step.task());
+    }
+
+    fn batchOnOtherThread(self: *AdvisorySpawner, group: *executor_mod.WorkGroup) void {
+        const tasks = [_]executor_mod.Task{.{ .ctx = @ptrCast(self), .run = run }};
+        group.runBatch(.unspecified, &tasks);
+    }
+};
+
+test "a single-task batch run inline on another thread still attributes nested work to its group" {
+    var native_exec: native.NativeExecutor = undefined;
+    try native_exec.init(std.testing.allocator, 2);
+    defer native_exec.deinit();
+    const exec = native_exec.executor();
+
+    var group = exec.group();
+    group.enter();
+    var gate = Gate{};
+    var gate_job = executor_mod.Job{};
+    group.submit(&gate_job, .{ .class = .required }, gate.task());
+    gate.waitEntered();
+
+    // The only helper is busy, so the advisory task stays queued in its group.
+    var trace = Trace{};
+    var step = Step{ .trace = &trace, .id = 9 };
+    var spawner = AdvisorySpawner{ .exec = exec, .step = &step };
+    const thread = try std.Thread.spawn(.{}, AdvisorySpawner.batchOnOtherThread, .{ &spawner, &group });
+    thread.join();
+    try std.testing.expect(spawner.accepted);
+    try std.testing.expectEqual(@as(usize, 1), group.advisory_open);
+
+    gate.open.store(true, .release);
+    group.close();
+    try std.testing.expectEqualSlices(u8, &.{9}, trace.order[0..trace.len]);
+}
