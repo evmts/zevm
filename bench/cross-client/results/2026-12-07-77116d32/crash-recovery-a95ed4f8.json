@@ -1,0 +1,16 @@
+{
+  "schemaVersion": 1,
+  "check": "crash-recovery",
+  "timestamp": "2026-12-08T01:07:00.064Z",
+  "zevmBinarySha256": "a95ed4f84f3224ae5d4554efb6990de24d524dd922d0535cd8aabf87fca075e3",
+  "crashAtBlock": 300,
+  "genesisHash": "0xbd6f67808d7e3a5cd0c780c127c2f4bfcae616d1354174725ed71e21c0969cae",
+  "restartReadyMs": 319.274963,
+  "headAfterRestart": 204,
+  "blocksWithoutStateAfterRestart": 96,
+  "recoveryFcuMs": 1864.992935,
+  "recoveryFcuStatus": "VALID",
+  "headStateRootMatches": true,
+  "blocksImportedAfterRecovery": 50,
+  "recovered": true
+}

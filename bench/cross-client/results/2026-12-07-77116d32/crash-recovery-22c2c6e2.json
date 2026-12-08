@@ -1,0 +1,15 @@
+{
+  "schemaVersion": 1,
+  "check": "crash-recovery",
+  "timestamp": "2026-12-08T01:07:27.555Z",
+  "zevmBinarySha256": "22c2c6e2d78f5fcaa939706ec863b4ee89adbf0c2905bc0a0de32d3b85c2816a",
+  "crashAtBlock": 300,
+  "genesisHash": "0xbd6f67808d7e3a5cd0c780c127c2f4bfcae616d1354174725ed71e21c0969cae",
+  "restartReadyMs": 318.058124,
+  "headAfterRestart": 204,
+  "blocksWithoutStateAfterRestart": 96,
+  "recoveryFcuMs": 1.136213,
+  "recoveryFcuStatus": "SYNCING",
+  "recovered": false,
+  "error": "node did not recover: {\"payloadStatus\":{\"status\":\"SYNCING\",\"latestValidHash\":null,\"validationError\":null},\"payloadId\":null}"
+}

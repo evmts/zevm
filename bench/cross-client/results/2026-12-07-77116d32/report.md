@@ -74,6 +74,21 @@ ZEVM spends 5.75 s of its 25.13 s in `forkchoiceUpdated` (Geth 3.43 s, Reth 0.61
 | `eth_getBlockByNumber` | 28,149 | 39,195 | 43,099 | 14,380 | 3 |
 | `eth_getLogs_erc20` | 179 | 173 | 160 | 140 | 1 |
 
+## Unclean shutdown recovery (`kill -9`)
+
+Real node process on a scratch datadir, the same sealed 1,000-block chain, finality lagging head by 96 blocks as on Mainnet. The node is sent `SIGKILL` after block 300, restarted on the same datadir with no peer, and sent `forkchoiceUpdated` to the pre-crash head.
+
+| Binary | Commit | Head after restart | Blocks without state | `forkchoiceUpdated` to pre-crash head | Head state root | 50 more blocks |
+|---|---|---:|---:|---|---|---|
+| `22c2c6e2…` | `77f3998c` | 204 | 96 | **`SYNCING`** (1 ms); the check sends one call and stops | not reached | not reached |
+| `a95ed4f8…` | `77116d32` | 204 | 96 | **`VALID`** in 1,865 ms | matches | imported |
+
+```bash
+node bench/cross-client/chain_1000_bench.mjs --crash-recovery=true --crash-at=300 [--zevm-bin=<path>]
+```
+
+Raw data: [`crash-recovery-a95ed4f8.json`](./crash-recovery-a95ed4f8.json), [`crash-recovery-22c2c6e2.json`](./crash-recovery-22c2c6e2.json).
+
 ## Reproduce
 
 ```bash

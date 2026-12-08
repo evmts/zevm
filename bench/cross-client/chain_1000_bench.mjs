@@ -9,8 +9,16 @@
 //     --blocks=1000 --accounts=10000 --holders=2000 \
 //     --clients=zevm-flat,nethermind,reth,geth \
 //     [--reseal] [--out=bench/.results/chain-1000-results.json]
+//
+// Crash-recovery check (ZEVM only, scratch datadir, no containers needed once
+// the sealed chain is cached). Imports blocks with finality lagging head as on
+// Mainnet, SIGKILLs the node, restarts it on the same datadir, and requires
+// forkchoiceUpdated to the pre-crash head to answer VALID with no peer:
+//   node bench/cross-client/chain_1000_bench.mjs --crash-recovery=true \
+//     [--crash-at=300] [--zevm-bin=<path>] [--out=<path>]
 
 import { spawn, execFileSync } from 'node:child_process';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
 import net from 'node:net';
@@ -664,6 +672,12 @@ async function startZevmFlat({ genesisPath, jwtPath, rpcPort, enginePort, dataDi
       try { proc.kill('SIGKILL'); } catch {}
       fs.rmSync(cfgDir, { recursive: true, force: true });
     },
+    /** Unclean shutdown: no flush, no handler runs. */
+    kill9: async () => {
+      proc.kill('SIGKILL');
+      await exited;
+      fs.rmSync(cfgDir, { recursive: true, force: true });
+    },
   };
 }
 
@@ -823,6 +837,93 @@ const STARTERS = {
   reth: (o) => startReth(o),
   geth: (o) => startGeth(o),
 };
+
+const ZERO_HASH = '0x' + '00'.repeat(32);
+
+/**
+ * Forkchoice state for block index `i` with finality lagging head the way it
+ * does on Mainnet (safe 32 blocks back, finalized 96 back), so the node's
+ * persisted state trails its head and a crash loses unflushed state.
+ */
+function laggingForkchoice(chain, i) {
+  const hashAt = (idx) => (idx >= 0 ? chain.blocks[idx].payload.blockHash : ZERO_HASH);
+  return {
+    headBlockHash: chain.blocks[i].payload.blockHash,
+    safeBlockHash: hashAt(i - 32),
+    finalizedBlockHash: hashAt(i - 96),
+  };
+}
+
+async function importRange(client, chain, from, to) {
+  for (let i = from; i < to; i++) {
+    const blk = chain.blocks[i];
+    const np = await rpcCall(client.enginePort, 'engine_newPayloadV3', [blk.payload, [], blk.parentBeaconBlockRoot], JWT_SECRET);
+    if (np.result.status !== 'VALID') throw new Error(`newPayload #${blk.number}: ${JSON.stringify(np.result)}`);
+    const fcu = await rpcCall(client.enginePort, 'engine_forkchoiceUpdatedV3', [laggingForkchoice(chain, i), null], JWT_SECRET);
+    if (fcu.result.payloadStatus?.status !== 'VALID') throw new Error(`FCU #${blk.number}: ${JSON.stringify(fcu.result)}`);
+  }
+}
+
+/**
+ * Falsifiable crash-recovery check. Before the fix in commit 77116d32 the
+ * restarted node answered SYNCING to every forkchoiceUpdated, forever.
+ */
+async function crashRecoveryCheck(genesisPath, jwtPath, chain) {
+  const crashAt = Math.min(Math.max(130, Number(args['crash-at'] || 300)), chain.blocks.length - 50);
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'chain1k-crash-zevm-'));
+  const zevmBin = args['zevm-bin'] || path.join(ROOT, 'zig-out/bin/zevm');
+  const result = {
+    schemaVersion: 1,
+    check: 'crash-recovery',
+    timestamp: new Date().toISOString(),
+    zevmBinarySha256: crypto.createHash('sha256').update(fs.readFileSync(zevmBin)).digest('hex'),
+    crashAtBlock: crashAt,
+    genesisHash: chain.meta.genesisHash,
+  };
+  let client = null;
+  try {
+    const ports = async () => ({ rpcPort: await getFreePort(), enginePort: await getFreePort() });
+    client = await startZevmFlat({ genesisPath, jwtPath, dataDir, ...(await ports()) });
+    await importRange(client, chain, 0, crashAt);
+    const preCrashHead = chain.blocks[crashAt - 1].payload;
+    await assertHead(client, preCrashHead, 'before crash');
+    await client.kill9();
+    client = null;
+    console.log(`[crash] SIGKILL after block #${crashAt}; restarting on ${dataDir}`);
+
+    const tReady = process.hrtime.bigint();
+    client = await startZevmFlat({ genesisPath, jwtPath, dataDir, ...(await ports()) });
+    result.restartReadyMs = Number(process.hrtime.bigint() - tReady) / 1e6;
+    result.headAfterRestart = Number(BigInt((await rpcCall(client.rpcPort, 'eth_blockNumber', [])).result));
+    result.blocksWithoutStateAfterRestart = crashAt - result.headAfterRestart;
+    console.log(`[crash] restarted at head #${result.headAfterRestart} (${result.blocksWithoutStateAfterRestart} blocks lost their state)`);
+
+    const tFcu = process.hrtime.bigint();
+    const fcu = await rpcCall(client.enginePort, 'engine_forkchoiceUpdatedV3', [laggingForkchoice(chain, crashAt - 1), null], JWT_SECRET);
+    result.recoveryFcuMs = Number(process.hrtime.bigint() - tFcu) / 1e6;
+    result.recoveryFcuStatus = fcu.result.payloadStatus?.status ?? null;
+    console.log(`[crash] forkchoiceUpdated to pre-crash head: ${result.recoveryFcuStatus} in ${result.recoveryFcuMs.toFixed(0)} ms`);
+    if (result.recoveryFcuStatus !== 'VALID') throw new Error(`node did not recover: ${JSON.stringify(fcu.result)}`);
+    await assertHead(client, preCrashHead, 'after recovery');
+    result.headStateRootMatches = true;
+
+    await importRange(client, chain, crashAt, crashAt + 50);
+    await assertHead(client, chain.blocks[crashAt + 49].payload, 'after 50 more blocks');
+    result.blocksImportedAfterRecovery = 50;
+    result.recovered = true;
+  } catch (err) {
+    result.recovered = false;
+    result.error = String(err.message || err).slice(0, 500);
+  } finally {
+    if (client) await client.stop().catch(() => {});
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+  const outPath = args.out ? path.resolve(args.out) : path.join(RESULTS_DIR, 'crash-recovery-check.json');
+  fs.mkdirSync(path.dirname(outPath), { recursive: true });
+  fs.writeFileSync(outPath, JSON.stringify(result, null, 2) + '\n');
+  console.log(`[crash] ${result.recovered ? 'PASS' : 'FAIL'}: wrote ${outPath}`);
+  if (!result.recovered) process.exitCode = 1;
+}
 
 async function benchmarkClient(clientKey, genesisPath, jwtPath, chain) {
   const starter = STARTERS[clientKey];
@@ -1087,6 +1188,11 @@ async function main() {
       `[chain] Loaded ${chain.blocks.length} canonical blocks | genesis=${chain.meta.genesisHash.slice(0, 14)}... | ` +
       `finalStateRoot=${chain.blocks[chain.blocks.length - 1].payload.stateRoot.slice(0, 14)}...`,
     );
+
+    if (args['crash-recovery'] === 'true') {
+      await crashRecoveryCheck(genesisPath, jwtPath, chain);
+      return;
+    }
 
     const results = [];
     for (const clientKey of CLIENTS) {
