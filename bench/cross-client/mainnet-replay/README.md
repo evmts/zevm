@@ -111,11 +111,17 @@ The same 112 measured blocks took **41.18 seconds on ZEVM and 19.05 seconds on N
 | 2 | 86.55 Mgas/s | 186.25 Mgas/s | 2.152× |
 | 3 | 85.79 Mgas/s | 185.44 Mgas/s | 2.162× |
 
+Nethermind trial 1 was collected immediately after its parent database was sealed, before ZEVM’s state sync. The next five stock rounds ran in the order ZEVM 1, ZEVM 2, Nethermind 2, Nethermind 3, ZEVM 3. Each pair matches the workload and resource limits. The six rounds ran serially.
+
 The median paired difference in whole-iteration time was **21.85 s**. Payload acceptance accounted for a median **21.70 s** of additional time and forkchoice **0.13 s**. Stage medians are computed independently across pairs. Over the full driver interval including warmup, Nethermind used an average 5.91–5.92 cores and ZEVM 2.35–2.36. The median entire round, through clean shutdown, offline reopen, canonical checks and database cleanup, took about 86 seconds for Nethermind and 163 seconds for ZEVM. [Six verified round summaries](results/mainnet-26032571/clean-series.json) · [Per-block timings, input digests and executable identities](results/mainnet-26032571/paired-mainnet-stock.json)
 
 ![Per-block mainnet replay latency across three paired runs and elapsed time by Engine method](../../../docs/public/diagrams/replay/paired-mainnet-stock.png)
 
 To render the graph from the compact data, run `python3 render_mainnet_pair.py results/mainnet-26032571/paired-mainnet-stock.json /tmp/paired-mainnet-stock` from this directory.
+
+### Why three mainnet blocks were slow
+
+The three largest repeatable gaps all coincide with synchronous storage maintenance on ZEVM’s Engine thread. On blocks **26,032,612, 26,032,643 and 26,032,675** it repeatedly slept while the database had too many level-0 tables, spending **1.00 s per block** there and **0.42–0.44 s** flushing columns. The three maintenance windows total **4.43 s**. The remaining difference is distributed across other work. Across the entire diagnostic window ZEVM spent **19.68 s** in ordered transactions and **14.91 s** computing state roots. The calling thread used **10.66 s** and **3.33 s** of CPU in those stages respectively. [Measured intervals, source fingerprints and figure](results/mainnet-26032571/paired-mainnet-stages.md)
 
 ## Verified Ethereum mainnet reference
 

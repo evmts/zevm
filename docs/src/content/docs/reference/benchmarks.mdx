@@ -17,6 +17,12 @@ On **112 measured Ethereum mainnet blocks**, Nethermind 2.3.0 sustained **185.44
 
 ZEVM took a median **21.70 s longer accepting payloads** and **0.13 s longer applying forkchoice** in the paired trials. Its mean occupied CPU cores over the driver interval including warmup ranged from 2.35 to 2.36, while Nethermind used 5.91 to 5.92. [Verification and per-block measurements](https://github.com/evmts/zevm/tree/codex/zevm-mainnet-replay-review/bench/cross-client/mainnet-replay#verified-head-to-head-on-ethereum-mainnet)
 
+Three blocks repeatedly stalled on ZEVM. At heights **26,032,612, 26,032,643 and 26,032,675**, the thread returning the Engine response spent **1.00 s per block** waiting for the number of level-0 storage tables to fall, plus **0.42–0.44 s** flushing columns. Together these maintenance intervals account for **4.43 s** in the diagnostic replay. Over all 112 blocks, the two longest ZEVM stages were ordered transaction processing (**19.68 s** elapsed) and computing the state root (**14.91 s** elapsed).
+
+![ZEVM time in each Engine stage and the breakdown of three mainnet storage stalls.](/docs/diagrams/replay/paired-mainnet-stages.png)
+
+The diagnostic measured **110.91–111.69 CPU-seconds** for ZEVM in **41.91 s**. Nethermind used **110.52–112.46 CPU-seconds** in **18.74 s**. Both did a similar amount of CPU work on this range, but Nethermind kept almost all six cores occupied while returning payload verdicts sooner. Native timers locate ZEVM’s three stalls. The rest of the gap has multiple contributors. [Per-stage timing evidence](https://github.com/evmts/zevm/blob/codex/zevm-mainnet-replay-review/bench/cross-client/mainnet-replay/results/mainnet-26032571/paired-mainnet-stages.md)
+
 A preliminary three-run Nethermind reference, before ZEVM’s state sync, measured 167.63 Mgas/s at the median. The table and figure for that series remain available separately. [Earlier reference measurements](https://github.com/evmts/zevm/tree/codex/zevm-mainnet-replay-review/bench/cross-client/mainnet-replay#verified-ethereum-mainnet-reference)
 
 ### CPU spent during the mainnet replay

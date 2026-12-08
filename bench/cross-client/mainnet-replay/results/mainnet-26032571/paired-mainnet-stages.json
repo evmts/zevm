@@ -1,0 +1,390 @@
+{
+  "zevmDisjointStages": {
+    "ordered_transactions": {
+      "wallNs": 19677541616,
+      "callingThreadCpuNs": 10655992368,
+      "blocks": 112
+    },
+    "compute_state_root": {
+      "wallNs": 14908043393,
+      "callingThreadCpuNs": 3326685292,
+      "blocks": 112
+    },
+    "np_stage_block": {
+      "wallNs": 4915688894,
+      "callingThreadCpuNs": 1759632799,
+      "blocks": 112
+    },
+    "join_planner_senders": {
+      "wallNs": 463310181,
+      "callingThreadCpuNs": 86571070,
+      "blocks": 112
+    },
+    "fc_write_durable_pointers": {
+      "wallNs": 199844558,
+      "callingThreadCpuNs": 84821868,
+      "blocks": 112
+    },
+    "fc_apply_head": {
+      "wallNs": 150495856,
+      "callingThreadCpuNs": 150516586,
+      "blocks": 112
+    },
+    "fc_persist_policy": {
+      "wallNs": 136180017,
+      "callingThreadCpuNs": 136096035,
+      "blocks": 112
+    },
+    "drain_helpers": {
+      "wallNs": 131707528,
+      "callingThreadCpuNs": 131573122,
+      "blocks": 112
+    },
+    "np_materialize_unattributed": {
+      "wallNs": 109223660,
+      "callingThreadCpuNs": 82035043,
+      "blocks": 112
+    },
+    "capture_indexes": {
+      "wallNs": 91738019,
+      "callingThreadCpuNs": 91759554,
+      "blocks": 112
+    },
+    "start_speculation": {
+      "wallNs": 82029884,
+      "callingThreadCpuNs": 81794620,
+      "blocks": 112
+    },
+    "post_execution": {
+      "wallNs": 53997019,
+      "callingThreadCpuNs": 54034759,
+      "blocks": 112
+    },
+    "schedule_prewarm": {
+      "wallNs": 39848681,
+      "callingThreadCpuNs": 39352400,
+      "blocks": 112
+    },
+    "prepare_transactions": {
+      "wallNs": 19246747,
+      "callingThreadCpuNs": 19080108,
+      "blocks": 112
+    },
+    "validate_commitments": {
+      "wallNs": 5768522,
+      "callingThreadCpuNs": 5622654,
+      "blocks": 112
+    },
+    "np_preflight": {
+      "wallNs": 1331237,
+      "callingThreadCpuNs": 1274876,
+      "blocks": 112
+    },
+    "finish_receipts": {
+      "wallNs": 980501,
+      "callingThreadCpuNs": 915414,
+      "blocks": 112
+    },
+    "fc_finalize_unattributed": {
+      "wallNs": 532418,
+      "callingThreadCpuNs": 489416,
+      "blocks": 112
+    },
+    "fc_prepare_head": {
+      "wallNs": 425483,
+      "callingThreadCpuNs": 368060,
+      "blocks": 112
+    },
+    "fc_validate_ancestry": {
+      "wallNs": 297333,
+      "callingThreadCpuNs": 293003,
+      "blocks": 112
+    },
+    "np_parent_state": {
+      "wallNs": 226379,
+      "callingThreadCpuNs": 221302,
+      "blocks": 112
+    }
+  },
+  "fullyEnclosedMaintenance": [
+    {
+      "height": 26032612,
+      "hash": "0x345515eacd60613d9fe57b60de7c4a2d96a9fe0389b42da88b35d6b5b41290cb",
+      "leaf": "np_stage_block",
+      "wallNs": 1478913297,
+      "callingThreadCpuNs": 432119223,
+      "foregroundCompactions": 0,
+      "componentsNs": {
+        "flush_columns_ns": 433355791,
+        "version_lock_ns": 3310,
+        "compact_ns": 1170,
+        "publish_manifest_ns": 2539560,
+        "truncate_wal_ns": 38347117,
+        "l0_backpressure_ns": 1004666349
+      }
+    },
+    {
+      "height": 26032643,
+      "hash": "0xba45c4bcd0420005eb5a895304e472498357fcd74e514d75aa7cb01fcebd8763",
+      "leaf": "np_stage_block",
+      "wallNs": 1463857178,
+      "callingThreadCpuNs": 415382618,
+      "foregroundCompactions": 0,
+      "componentsNs": {
+        "flush_columns_ns": 416618592,
+        "version_lock_ns": 2600,
+        "compact_ns": 1271,
+        "publish_manifest_ns": 4226739,
+        "truncate_wal_ns": 38485257,
+        "l0_backpressure_ns": 1004522719
+      }
+    },
+    {
+      "height": 26032675,
+      "hash": "0xc6c5c7f146556a100838c929fb4b535a0af0d2842ed28f3e9c59a9ee7d02d8d3",
+      "leaf": "np_stage_block",
+      "wallNs": 1484492186,
+      "callingThreadCpuNs": 434638292,
+      "foregroundCompactions": 0,
+      "componentsNs": {
+        "flush_columns_ns": 437914320,
+        "version_lock_ns": 2680,
+        "compact_ns": 1220,
+        "publish_manifest_ns": 3770060,
+        "truncate_wal_ns": 38521966,
+        "l0_backpressure_ns": 1004281940
+      }
+    }
+  ],
+  "nethermindInclusiveSpans": {
+    "newPayload/new_payload_handler": {
+      "records": 112,
+      "blocks": 112,
+      "wallSumMs": 17621.316134,
+      "wallMedianMs": 143.40040199999999,
+      "wallMaxMs": 405.288083,
+      "maxHeight": 26032598
+    },
+    "newPayload/decode_and_start_sender_recovery": {
+      "records": 112,
+      "blocks": 112,
+      "wallSumMs": 4.441651,
+      "wallMedianMs": 0.0056749999999999995,
+      "wallMaxMs": 2.70587,
+      "maxHeight": 26032625
+    },
+    "newPayload/sender_recovery_queue": {
+      "records": 112,
+      "blocks": 112,
+      "wallSumMs": 194.528194,
+      "wallMedianMs": 1.39036,
+      "wallMaxMs": 6.777499,
+      "maxHeight": 26032607
+    },
+    "newPayload/prepare_block_and_tx_root": {
+      "records": 112,
+      "blocks": 112,
+      "wallSumMs": 327.772165,
+      "wallMedianMs": 1.24089,
+      "wallMaxMs": 28.640658,
+      "maxHeight": 26032656
+    },
+    "newPayload/validate_suggested_block": {
+      "records": 112,
+      "blocks": 112,
+      "wallSumMs": 132.234601,
+      "wallMedianMs": 0.5541849999999999,
+      "wallMaxMs": 9.950689,
+      "maxHeight": 26032597
+    },
+    "newPayload/suggest_and_await_verdict": {
+      "records": 112,
+      "blocks": 112,
+      "wallSumMs": 17029.242409,
+      "wallMedianMs": 140.621966,
+      "wallMaxMs": 388.773735,
+      "maxHeight": 26032598
+    },
+    "newPayload/wait_for_validation_verdict": {
+      "records": 112,
+      "blocks": 112,
+      "wallSumMs": 16930.117031,
+      "wallMedianMs": 140.3589625,
+      "wallMaxMs": 388.542005,
+      "maxHeight": 26032598
+    },
+    "newPayload/sender_recovery_parallel": {
+      "records": 112,
+      "blocks": 112,
+      "wallSumMs": 1779.760015,
+      "wallMedianMs": 14.854319,
+      "wallMaxMs": 55.743095,
+      "maxHeight": 26032590
+    },
+    "forkchoiceUpdated/forkchoice_handler": {
+      "records": 112,
+      "blocks": 112,
+      "wallSumMs": 121.251893,
+      "wallMedianMs": 0.5275155,
+      "wallMaxMs": 7.67203,
+      "maxHeight": 26032689
+    },
+    "forkchoiceUpdated/find_head_header": {
+      "records": 112,
+      "blocks": 112,
+      "wallSumMs": 1.702364,
+      "wallMedianMs": 0.00266,
+      "wallMaxMs": 0.4335,
+      "maxHeight": 26032599
+    },
+    "forkchoiceUpdated/wait_for_head_commit": {
+      "records": 112,
+      "blocks": 112,
+      "wallSumMs": 38.840694,
+      "wallMedianMs": 0.007834500000000001,
+      "wallMaxMs": 5.03871,
+      "maxHeight": 26032688
+    },
+    "forkchoiceUpdated/apply_forkchoice": {
+      "records": 112,
+      "blocks": 112,
+      "wallSumMs": 68.005828,
+      "wallMedianMs": 0.439085,
+      "wallMaxMs": 5.143489,
+      "maxHeight": 26032640
+    },
+    "forkchoiceUpdated/update_main_chain": {
+      "records": 112,
+      "blocks": 112,
+      "wallSumMs": 49.841324,
+      "wallMedianMs": 0.33711,
+      "wallMaxMs": 3.42694,
+      "maxHeight": 26032672
+    },
+    "forkchoiceUpdated/notify_pos_switcher": {
+      "records": 112,
+      "blocks": 112,
+      "wallSumMs": 0.101886,
+      "wallMedianMs": 0.00077,
+      "wallMaxMs": 0.00581,
+      "maxHeight": 26032675
+    },
+    "forkchoiceUpdated/apply_finalized_safe_heads": {
+      "records": 112,
+      "blocks": 112,
+      "wallSumMs": 9.021446000000001,
+      "wallMedianMs": 0.03839,
+      "wallMaxMs": 4.413439,
+      "maxHeight": 26032640
+    }
+  },
+  "nethermindBlockTiming": {
+    "execution_ms": {
+      "records": 112,
+      "blocks": 112,
+      "wallSumMs": 13516.127,
+      "wallMedianMs": 111.122,
+      "wallMaxMs": 334.259,
+      "maxHeight": 26032598
+    },
+    "evm_ms": {
+      "records": 112,
+      "blocks": 112,
+      "wallSumMs": 13516.127,
+      "wallMedianMs": 111.122,
+      "wallMaxMs": 334.259,
+      "maxHeight": 26032598
+    },
+    "blooms_ms": {
+      "records": 112,
+      "blocks": 112,
+      "wallSumMs": 0.0,
+      "wallMedianMs": 0.0,
+      "wallMaxMs": 0,
+      "maxHeight": 26032587
+    },
+    "receipts_root_ms": {
+      "records": 112,
+      "blocks": 112,
+      "wallSumMs": 0.0,
+      "wallMedianMs": 0.0,
+      "wallMaxMs": 0,
+      "maxHeight": 26032587
+    },
+    "commit_ms": {
+      "records": 112,
+      "blocks": 112,
+      "wallSumMs": 1.205,
+      "wallMedianMs": 0.008,
+      "wallMaxMs": 0.058,
+      "maxHeight": 26032667
+    },
+    "storage_merkle_ms": {
+      "records": 112,
+      "blocks": 112,
+      "wallSumMs": 3305.927,
+      "wallMedianMs": 29.2745,
+      "wallMaxMs": 56.361,
+      "maxHeight": 26032644
+    },
+    "state_root_ms": {
+      "records": 112,
+      "blocks": 112,
+      "wallSumMs": 0.368,
+      "wallMedianMs": 0.003,
+      "wallMaxMs": 0.011,
+      "maxHeight": 26032669
+    },
+    "state_hash_ms": {
+      "records": 112,
+      "blocks": 112,
+      "wallSumMs": 3306.294,
+      "wallMedianMs": 29.2775,
+      "wallMaxMs": 56.363,
+      "maxHeight": 26032644
+    },
+    "total_ms": {
+      "records": 112,
+      "blocks": 112,
+      "wallSumMs": 16823.631,
+      "wallMedianMs": 139.4785,
+      "wallMaxMs": 387.788,
+      "maxHeight": 26032598
+    }
+  },
+  "schema": 1,
+  "firstMeasured": 26032587,
+  "lastMeasured": 26032698,
+  "warmupBlocks": 16,
+  "measuredBlocks": 112,
+  "largestStockGapHeights": [
+    26032612,
+    26032675,
+    26032643
+  ],
+  "canonicalBlockIndexSha256": "188a470235ffe088f3976c2e58ddf492618c9fd3666f4d38cd6baf167b8317ca",
+  "inputsSha256": {
+    "payloads.jsonl": "bc41448334ee084e6f5b86134c2f2627dac29f28b6631253e5d3a938590cf9e8",
+    "fcus.jsonl": "7fd6dda22a8e258fc7eba399356711870fd486a35f42babf5569cc60785f208a"
+  },
+  "durationUnits": "ZEVM nanoseconds, Nethermind counters and spans milliseconds",
+  "sourceReceipts": {
+    "zevm-trace": {
+      "expb/verified.json": "254ccaaae1c8835d1db01f4bc6f0cecce93ace6d6adf3f236b0114d5b0340ee7",
+      "expb/samples.jsonl": "2f0ec2cc52519f1a7387edacdffa57bac1f8b4cc04fbd0b5af90358024812743",
+      "zevm-stages.jsonl": "2911db329d84b888646cd796995a62356545aabfbde2f55fc996e947effacd15",
+      "zevm-storage-stages.jsonl": "888814360c7f5a22c225458ad3c9dc467551490c7e409834e8805b9bb1befc65",
+      "executableSha256": "1485450d7a9404f9bd997aad7f5e0ee916f65ed5c44ddbbca4129eed28cfa8d3",
+      "diagnosticArchiveSha256": "56a8d43c21f0abf760906a551b3a763f1594d46c385d74ab958fc086e27323a8"
+    },
+    "nethermind-engine-stages": {
+      "expb/verified.json": "f82add7cbf41f1f875c231574ceaf2c375a59634adda24882ea32c7c155f988e",
+      "expb/samples.jsonl": "3a10549eb7a2b7a03cdfb6941704019a14a8b6492fc7bf2cf33850d37c2ca644",
+      "nethermind-spans.jsonl": "2b4b1a93389d867cb3ef7adb2c17717364fc19bdf9af3186ee9813e707b7bfae",
+      "nethermind-blocks.jsonl": "41712c21eb334d888d3b6e7a81ab521a622daad98b62fcc40166e8eebd6dc4cb",
+      "executableSha256": "295e422ea9df2aedafd24ede37bc1c1b531a2dd03ff1b0d7da6aa7ab5dc37304",
+      "diagnosticArchiveSha256": "f0e5288cba84ea6e9edbdedc71483eb330dd0c296f4d6f271d8104f816430a78"
+    }
+  },
+  "senderVerdictOverlapMs": 1394.252263
+}
