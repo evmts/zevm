@@ -20,6 +20,17 @@ Across the full 128-block diagnostic, ZEVM reused **14,484 of 22,179** speculati
 
 A preliminary three-run Nethermind reference, before ZEVM’s state sync, measured 167.63 Mgas/s at the median. The table and figure for that series remain available separately. [Earlier reference measurements](https://github.com/evmts/zevm/tree/codex/zevm-mainnet-replay-review/bench/cross-client/mainnet-replay#verified-ethereum-mainnet-reference)
 
+### Which ZEVM configuration was fastest?
+
+| Configuration | Median throughput | Median time over 112 blocks |
+| --- | ---: | ---: |
+| Original ZEVM | 57.37 Mgas/s | 61.58 s |
+| Reviewed, contract JIT off | **85.79 Mgas/s** | **41.18 s** |
+| Reviewed, conservative JIT | 83.18 Mgas/s | 42.47 s |
+| Reviewed, aggressive JIT | 81.82 Mgas/s | 43.18 s |
+
+The six changes together raised throughput **49.5%**. Most of the elapsed time saved came from two places. Median payload acceptance fell from 53.53 to 40.32 seconds, and forkchoice fell from 7.71 to 0.52 seconds. The three source-matched JIT configurations were each scored in three uninstrumented runs. [Per-run scores, CPU, startup and I/O measurements](https://github.com/evmts/zevm/blob/codex/zevm-mainnet-replay-review/bench/cross-client/mainnet-replay/results/mainnet-26032571/zevm-policy-scores.json)
+
 ### CPU spent during the mainnet replay
 
 Six RocksDB background threads used **56–58 CPU-seconds** and the dedicated .NET tiered-JIT thread used **4.9–5.1 CPU-seconds** during the 112 measured blocks in each of two instrumented runs. The whole process used **109–112 CPU-seconds** in roughly **18.74 seconds**. This JIT compiles the managed node software. Contract bytecode compilation in ZEVM is measured separately below.

@@ -101,6 +101,19 @@ For ZEVM select `zevm-parent`, a fresh output directory, `start-zevm.sh`, `--cli
 
 Run `python3 summarize.py /path/to/rounds --zevm-policies` after all twelve uninstrumented ZEVM rounds finish. `zevm-baseline` is the original client before the six review changes. `zevm` is the reviewed production build. Compare the latter with `zevm-jit-conservative` and `zevm-jit-aggressive` to study compiler policy on the same runtime sources. All four series must share a parent, workload and machine limits. The output includes three observations per configuration, binary identities, cold-restart checks and per-series medians. The separate `zevm-jit-profile` round records contract compiler CPU and stays outside the throughput series.
 
+### Effect of the six changes and contract compilation on mainnet
+
+All twelve uninstrumented ZEVM rounds used the same blocks, independently cloned parent, CPU and memory limits, and canonical checks. The original binary predates the six changes. The other three builds share the reviewed runtime and differ in contract JIT policy.
+
+| ZEVM configuration | Median Mgas/s | Median seconds for 112 blocks |
+| --- | ---: | ---: |
+| Original build | 57.37 | 61.58 |
+| Six changes, contract JIT off | **85.79** | **41.18** |
+| Six changes, conservative contract JIT | 83.18 | 42.47 |
+| Six changes, aggressive contract JIT | 81.82 | 43.18 |
+
+The reviewed production configuration increased throughput by **49.5%** over the original. Its median payload time fell from **53.53 s to 40.32 s** and median forkchoice time from **7.71 s to 0.52 s**. With the same reviewed runtime, conservative compilation reduced measured throughput by **3.0%** and aggressive compilation by **4.6%**, relative to leaving contract compilation off. These figures apply to this range, hardware and fresh-client/warmup policy. [Twelve uninstrumented runs and executable hashes](results/mainnet-26032571/zevm-policy-scores.json)
+
 ## Verified head-to-head on Ethereum mainnet
 
 The same 112 measured blocks took **41.18 seconds on ZEVM and 19.05 seconds on Nethermind** at the median of three uninstrumented runs per client. Median throughput was **85.79 and 185.44 Mgas/s**, a **2.162×** ratio. Each run used six physical cores, a 48 GiB limit, a fresh clone of the client's own verified parent database, a cleared OS page cache, and 16 preceding warmup blocks. All six runs accepted the same payloads and forkchoices and verified every canonical header, state root and receipts root after a clean restart. The upstream driver advanced finality to the parent of each block.
