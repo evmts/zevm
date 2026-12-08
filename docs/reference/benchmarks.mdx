@@ -23,6 +23,8 @@ Three blocks repeatedly stalled on ZEVM. At heights **26,032,612, 26,032,643 and
 
 The diagnostic measured **110.91–111.69 CPU-seconds** for ZEVM in **41.91 s**. Nethermind used **110.52–112.46 CPU-seconds** in **18.74 s**. Both did a similar amount of CPU work on this range, but Nethermind kept almost all six cores occupied while returning payload verdicts sooner. Native timers locate ZEVM’s three stalls. The rest of the gap has multiple contributors. [Per-stage timing evidence](https://github.com/evmts/zevm/blob/codex/zevm-mainnet-replay-review/bench/cross-client/mainnet-replay/results/mainnet-26032571/paired-mainnet-stages.md)
 
+Across the full 128-block diagnostic, ZEVM reused **14,484 of 22,179** speculative transaction results (65.3%). Earlier transactions changed an account read by 3,732 candidates and a storage slot read by another 2,725. Storage lookahead finished before **14,524 of 161,228** distinct per-block slot reads (9.0%). In 2,681 cases it had already loaded an uncached table block. This gives separate measurements of how often ZEVM can reuse a transaction and how often it can fetch a needed slot early. [Speculation and storage-lookahead counters](https://github.com/evmts/zevm/blob/codex/zevm-mainnet-replay-review/bench/cross-client/mainnet-replay/results/mainnet-26032571/zevm-optimization-counters.json)
+
 A preliminary three-run Nethermind reference, before ZEVM’s state sync, measured 167.63 Mgas/s at the median. The table and figure for that series remain available separately. [Earlier reference measurements](https://github.com/evmts/zevm/tree/codex/zevm-mainnet-replay-review/bench/cross-client/mainnet-replay#verified-ethereum-mainnet-reference)
 
 ### CPU spent during the mainnet replay

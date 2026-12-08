@@ -123,6 +123,23 @@ To render the graph from the compact data, run `python3 render_mainnet_pair.py r
 
 The three largest repeatable gaps all coincide with synchronous storage maintenance on ZEVM’s Engine thread. On blocks **26,032,612, 26,032,643 and 26,032,675** it repeatedly slept while the database had too many level-0 tables, spending **1.00 s per block** there and **0.42–0.44 s** flushing columns. The three maintenance windows total **4.43 s**. The remaining difference is distributed across other work. Across the entire diagnostic window ZEVM spent **19.68 s** in ordered transactions and **14.91 s** computing state roots. The calling thread used **10.66 s** and **3.33 s** of CPU in those stages respectively. [Measured intervals, source fingerprints and figure](results/mainnet-26032571/paired-mainnet-stages.md)
 
+### How often speculation and storage lookahead helped
+
+The reviewed launch enabled selective execution, storage lookahead and adaptive persistence, with a six-worker budget. The production executable kept native contract compilation off. The diagnostic counters below cover **all 128 imported blocks**, including the 16 warmup blocks.
+
+| Observation | Count |
+| --- | ---: |
+| Transactions selected for speculative execution | 22,179 |
+| Speculative results installed into ordered execution | 14,484 (65.3% of candidates) |
+| Results discarded after an earlier transaction changed an account or storage slot they read | 3,732 account conflicts and 2,725 slot conflicts |
+| Other speculative outcomes | 1,132 never started and 106 failed or were cancelled |
+| Distinct storage slots read by execution, summed per block | 161,228 |
+| Slots whose prefetch had completed when execution demanded them | 14,524 (9.0% of demand) |
+| Ready slots whose prefetch loaded a previously uncached table block | 2,681 |
+| Demand reads with a prefetch still running / with no hint at demand time | 271 / 146,433 |
+
+Lookahead workers issued 46,183 prefetches, of which 6,721 encountered an uncached table block. The planner also issued 902 write-only hints and 25,412 read/write hints. These counts establish which mechanisms actually ran. Quantifying each mechanism’s independent contribution to throughput requires feature-by-feature runs. [Exact counters and source digests](results/mainnet-26032571/zevm-optimization-counters.json)
+
 ## Verified Ethereum mainnet reference
 
 Stock Nethermind 2.3.0 ran three times from fresh clones of the sealed mainnet parent. The harness cleared the OS page cache before each process started and sent 16 warmup blocks followed by the same 112 measured blocks. All three runs verified every one of the 128 headers and the corresponding state and receipts roots after a clean restart.
