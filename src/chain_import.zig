@@ -95,7 +95,7 @@ pub fn importChainFileWithOptions(
     path: []const u8,
     options: ImportOptions,
 ) !ImportStats {
-    const bytes = try std.Io.Dir.cwd().readFileAlloc(native_io.handle(), path, allocator, .limited(512 * 1024 * 1024));
+    const bytes = try std.Io.Dir.cwd().readFileAlloc(native_io.handle(), path, allocator, .limited(512 * 1024 * 1024 + 1));
     defer allocator.free(bytes);
     return try importChainBytesWithOptions(allocator, blockchain, owned_block_bodies, bytes, options);
 }

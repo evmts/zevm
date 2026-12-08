@@ -312,7 +312,7 @@ pub fn computeStateRootFromPremine(
 }
 
 pub fn loadMainnetAllocation(allocator: std.mem.Allocator, path: []const u8) ![]PremineAccount {
-    const json_bytes = try std.Io.Dir.cwd().readFileAlloc(native_io.handle(), path, allocator, .limited(8 * 1024 * 1024));
+    const json_bytes = try std.Io.Dir.cwd().readFileAlloc(native_io.handle(), path, allocator, .limited(8 * 1024 * 1024 + 1));
     defer allocator.free(json_bytes);
 
     const parsed = try std.json.parseFromSlice(std.json.Value, allocator, json_bytes, .{

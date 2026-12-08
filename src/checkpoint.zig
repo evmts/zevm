@@ -104,7 +104,7 @@ pub fn loadCheckpoint(allocator: std.mem.Allocator, dir_path: []const u8) ![32]u
     const checkpoint_path = try std.fs.path.join(allocator, &.{ dir_path, CHECKPOINT_FILE_NAME });
     defer allocator.free(checkpoint_path);
 
-    const encoded_checkpoint = try std.Io.Dir.cwd().readFileAlloc(native_io.handle(), checkpoint_path, allocator, .limited(1024));
+    const encoded_checkpoint = try std.Io.Dir.cwd().readFileAlloc(native_io.handle(), checkpoint_path, allocator, .limited(1024 + 1));
     defer allocator.free(encoded_checkpoint);
 
     const trimmed = std.mem.trim(u8, encoded_checkpoint, " \t\r\n");

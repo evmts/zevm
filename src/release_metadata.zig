@@ -212,7 +212,7 @@ fn captureGitRevision(allocator: std.mem.Allocator, io: std.Io, cwd: []const u8)
 
 fn captureDependencyRevision(allocator: std.mem.Allocator, io: std.Io, repo: []const u8) ![]u8 {
     const cwd = std.Io.Dir.cwd();
-    const pins = cwd.readFileAlloc(io, "native-dependencies.json", allocator, .limited(1024 * 1024)) catch |err| switch (err) {
+    const pins = cwd.readFileAlloc(io, "native-dependencies.json", allocator, .limited(1024 * 1024 + 1)) catch |err| switch (err) {
         error.FileNotFound => null,
         else => return err,
     };
@@ -221,7 +221,7 @@ fn captureDependencyRevision(allocator: std.mem.Allocator, io: std.Io, repo: []c
         if (try dependencyRevisionFromPins(allocator, json, repo)) |revision| return revision;
     }
 
-    const manifest = try cwd.readFileAlloc(io, "build.zig.zon", allocator, .limited(1024 * 1024));
+    const manifest = try cwd.readFileAlloc(io, "build.zig.zon", allocator, .limited(1024 * 1024 + 1));
     defer allocator.free(manifest);
     return captureDependencyRevisionFromManifest(allocator, manifest, repo);
 }

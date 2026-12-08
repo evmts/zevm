@@ -56,7 +56,7 @@ pub fn loadGenesisFile(
     sm: *state_manager.StateManager,
     path: []const u8,
 ) !LoadedGenesis {
-    const bytes = try std.Io.Dir.cwd().readFileAlloc(native_io.handle(), path, allocator, .limited(64 * 1024 * 1024));
+    const bytes = try std.Io.Dir.cwd().readFileAlloc(native_io.handle(), path, allocator, .limited(64 * 1024 * 1024 + 1));
     defer allocator.free(bytes);
 
     return try loadGenesisJson(allocator, sm, bytes);

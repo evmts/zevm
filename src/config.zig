@@ -91,7 +91,7 @@ pub fn parseJwtSecretHex(text: []const u8) JwtSecretError![ENGINE_JWT_SECRET_BYT
 
 /// Reads and parses a JWT secret file.
 pub fn loadJwtSecretFile(allocator: std.mem.Allocator, path: []const u8) ![ENGINE_JWT_SECRET_BYTES]u8 {
-    const bytes = try std.Io.Dir.cwd().readFileAlloc(native_io.handle(), path, allocator, .limited(MAX_JWT_SECRET_FILE_BYTES));
+    const bytes = try std.Io.Dir.cwd().readFileAlloc(native_io.handle(), path, allocator, .limited(MAX_JWT_SECRET_FILE_BYTES + 1));
     defer {
         std.crypto.secureZero(u8, bytes);
         allocator.free(bytes);
@@ -397,7 +397,7 @@ pub fn loadWithDiagnostics(
 
     if (options.config_path) |path| {
         diagnostics.config_path = path;
-        const bytes = std.Io.Dir.cwd().readFileAlloc(native_io.handle(), path, allocator, .limited(1024 * 1024)) catch |err| {
+        const bytes = std.Io.Dir.cwd().readFileAlloc(native_io.handle(), path, allocator, .limited(1024 * 1024 + 1)) catch |err| {
             diagnostics.failure_class = classifyConfigReadError(err);
             return mapIoOrAllocError(err);
         };
@@ -946,7 +946,7 @@ fn readPersistedCheckpoint(
     };
     defer dir.close(native_io.handle());
 
-    const bytes = dir.readFileAlloc(native_io.handle(), "checkpoint", allocator, .limited(1024)) catch |err| switch (err) {
+    const bytes = dir.readFileAlloc(native_io.handle(), "checkpoint", allocator, .limited(1024 + 1)) catch |err| switch (err) {
         error.FileNotFound => return null,
         error.OutOfMemory => return error.OutOfMemory,
         else => return error.InvalidConfig,

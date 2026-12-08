@@ -25,7 +25,7 @@ pub fn loadOrCreateNodeKey(allocator: std.mem.Allocator, datadir: ?[]const u8) !
     const io = native_io.handle();
     const dir = try std.Io.Dir.cwd().createDirPathOpen(io, dir_path, .{});
     defer dir.close(io);
-    if (dir.readFileAlloc(io, nodekey_file_name, allocator, .limited(256))) |text| {
+    if (dir.readFileAlloc(io, nodekey_file_name, allocator, .limited(256 + 1))) |text| {
         defer allocator.free(text);
         return enode.NodeKey.fromPrivateKey(try enode.parseNodeKeyHex(text));
     } else |err| switch (err) {

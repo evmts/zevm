@@ -739,7 +739,7 @@ fn importEra1Directory(rt: *runtime_mod.NodeRuntime, host: *FullNodeHost, dir_pa
     }.less);
 
     for (names.items) |name| {
-        const bytes = try dir.readFileAlloc(io, name, rt.allocator, .limited(256 * 1024 * 1024));
+        const bytes = try dir.readFileAlloc(io, name, rt.allocator, .limited(256 * 1024 * 1024 + 1));
         defer rt.allocator.free(bytes);
         const rep = try fullnode.era1_import.importEra1Bytes(rt.allocator, &host.node, bytes, .{
             .chain_id = rt.chain_id,

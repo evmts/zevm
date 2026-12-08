@@ -140,7 +140,7 @@ pub fn save(allocator: std.mem.Allocator, path: []const u8, progress: Progress, 
 
 /// Loads a progress file; null when there is none.
 pub fn load(allocator: std.mem.Allocator, path: []const u8, store: *snap_store.Store) !?Progress {
-    const bytes = std.Io.Dir.cwd().readFileAlloc(native_io.handle(), path, allocator, .limited(max_file_bytes)) catch |err| switch (err) {
+    const bytes = std.Io.Dir.cwd().readFileAlloc(native_io.handle(), path, allocator, .limited(max_file_bytes + 1)) catch |err| switch (err) {
         error.FileNotFound => return null,
         else => return err,
     };

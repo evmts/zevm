@@ -102,7 +102,7 @@ pub const Cache = struct {
         allocator: std.mem.Allocator,
         path: []const u8,
     ) !void {
-        const bytes = try std.Io.Dir.cwd().readFileAlloc(native_io.handle(), path, allocator, .limited(16 * 1024 * 1024));
+        const bytes = try std.Io.Dir.cwd().readFileAlloc(native_io.handle(), path, allocator, .limited(16 * 1024 * 1024 + 1));
         defer allocator.free(bytes);
 
         var pending_request: ?[]u8 = null;
