@@ -13,7 +13,7 @@ from datetime import datetime, timezone
 
 MAX_BYTES = 2 * 1024 * 1024
 MANIFEST_MAX = 512 * 1024
-TABLES_MAX = 64
+TABLES_MAX = 256
 FOOTER = struct.Struct("<QIQIQQI8s")
 ENTRY = struct.Struct("<HI")
 HANDLE = struct.Struct("<QI")
@@ -226,10 +226,13 @@ def snapshot(kv):
         levels = {}
         for level, i in sorted(tables, key=lambda t: (t[0], -t[1])):
             try:
-                f = fd(f"{i:012d}.sst", flags, meta)
+                f = os.open(f"{i:012d}.sst", flags, dir_fd=meta)
             except FileNotFoundError:
                 raise Changed("metadata table retired") from None
-            data, _ = readfile(f, MAX_BYTES)
+            try:
+                data, _ = readfile(f, MAX_BYTES)
+            finally:
+                os.close(f)
             low, high, cursors = decode_table(data)
             levels.setdefault(level, []).append((low, high))
             for k, v in cursors.items():
@@ -272,6 +275,7 @@ def snapshot(kv):
         "storageAccountScanKeyspace": aggregate(values, b"snap_stor_", storage_done == b"1"),
         "bytesRead": bytes_read,
         "metaTables": len(tables),
+        "metaTableLimit": TABLES_MAX,
         "elapsedMs": (time.monotonic_ns() - before) / 1e6,
     }
 

@@ -151,6 +151,49 @@ class CheckpointTests(unittest.TestCase):
             (kv / "meta/999999999999.sst").write_bytes(b"unpublished partial SST")
             self.assertEqual(observer.snapshot(kv)["accountKeyspace"]["keyspacePct"], 31.25)
 
+    def test_many_l0_tables_and_bounded_descriptors(self):
+        with tempfile.TemporaryDirectory() as directory:
+            kv = Path(directory) / "kv"
+            shutil.copytree(FIXTURES / "accounts", kv)
+            # Reuse native overwrite bytes as L0 tables; file IDs establish recency.
+            source = kv / "meta/000000000002.sst"
+            for i in range(3, 257):
+                os.link(source, kv / "meta" / f"{i:012d}.sst")
+            body = observer.MANIFEST.pack(b"ZEVMMAN2", 257, 527)
+            body += b"".join(observer.ROW.pack(i, 11, 0) for i in range(1, 257))
+            (kv / "MANIFEST").write_bytes(body + observer.U32.pack(observer.crc(body)))
+            opened = set()
+            original_open, original_close = os.open, os.close
+
+            def capture(path, flags, **kwargs):
+                self.assertLess(len(opened), 4)
+                fd = original_open(path, flags, **kwargs)
+                opened.add(fd)
+                return fd
+
+            def release(fd):
+                opened.remove(fd)
+                original_close(fd)
+
+            with patch.object(observer.os, "open", capture), patch.object(observer.os, "close", release):
+                result = observer.snapshot(kv)
+            self.assertFalse(opened)
+            self.assertEqual(result["metaTables"], 256)
+            self.assertEqual(result["accountKeyspace"]["keyspacePct"], 31.25)
+            self.assertLess(result["bytesRead"], 2 * 1024 * 1024)
+
+    def test_above_table_limit_reads_only_manifest(self):
+        with tempfile.TemporaryDirectory() as directory:
+            kv = Path(directory)
+            (kv / "meta").mkdir()
+            body = observer.MANIFEST.pack(b"ZEVMMAN2", 258, 257)
+            body += b"".join(observer.ROW.pack(i, 11, 0) for i in range(1, 258))
+            (kv / "MANIFEST").write_bytes(body + observer.U32.pack(observer.crc(body)))
+            with patch.object(observer.os, "pread", wraps=os.pread) as reads:
+                with self.assertRaisesRegex(ValueError, "metadata SST count exceeds budget"):
+                    observer.snapshot(kv)
+            self.assertEqual(reads.call_count, 1)
+
     def test_applies_read_ceiling(self):
         with patch.object(observer, "MAX_BYTES", 50), self.assertRaisesRegex(ValueError, "budget"):
             observer.snapshot(FIXTURES / "accounts")
