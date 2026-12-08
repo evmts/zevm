@@ -1,0 +1,73 @@
+{
+  "attributionSha256": "768b8780e6e8dbd5fcac068a4acfdc3d12b671442d4440c3091f5833b89a4181",
+  "firstMeasured": 26032587,
+  "lastMeasured": 26032698,
+  "warmupBlocks": 16,
+  "vcpus": 6,
+  "runs": [
+    {
+      "label": "Stock diagnostic",
+      "run": "nethermind-trace",
+      "measuredBlocks": 112,
+      "wallSeconds": 18.735636875,
+      "verifiedSha256": "2c2de93f038576138c25d08e16e9924590776eed417f99902baad5d19bfa7ce7",
+      "userProfileSha256": "c6eb4aca168c08d732baf698a0cf378e5b4f23aee0070bfe892e21d9e7da1038",
+      "callerProfileSha256": "2bf773b4b5c3af5cda4c0907e9fa3fe9362e70d52ee8fcea93b0600136ebcc86",
+      "linuxCpuSeconds": {
+        "process": [
+          110.52,
+          112.46
+        ],
+        "rocksdbLowWorkers": [
+          56.913881312,
+          57.959818791
+        ],
+        "rocksdbLowWorkersCount": 6,
+        "clrTieredJitWorker": [
+          4.859616836,
+          4.895041204
+        ]
+      },
+      "measuredUserPeriodNs": 88382764824,
+      "measuredUserSamples": 44103,
+      "userPeriodNs": {
+        "rocksDbLibraryOnPool": 40621242160,
+        "rocksDbLibraryElsewhere": 6222444840,
+        "managedNethermindEvm": 4953907776,
+        "otherUserCode": 36585170048
+      }
+    },
+    {
+      "label": "Patched diagnostic",
+      "run": "nethermind-engine-stages",
+      "measuredBlocks": 112,
+      "wallSeconds": 18.735435944,
+      "verifiedSha256": "f82add7cbf41f1f875c231574ceaf2c375a59634adda24882ea32c7c155f988e",
+      "userProfileSha256": "f4f5fa04f252ec42698727c12e855e3b261257311f01d86c6a95cfbe29fa7502",
+      "callerProfileSha256": "78088d5bf546d28a123cd14fe07350032fc56cac94b2d89bf271d7b263751ce0",
+      "linuxCpuSeconds": {
+        "process": [
+          109.34,
+          111.82
+        ],
+        "rocksdbLowWorkers": [
+          56.39489436,
+          57.843985165
+        ],
+        "rocksdbLowWorkersCount": 6,
+        "clrTieredJitWorker": [
+          5.047368101,
+          5.069913478
+        ]
+      },
+      "measuredUserPeriodNs": 88847694680,
+      "measuredUserSamples": 44335,
+      "userPeriodNs": {
+        "rocksDbLibraryOnPool": 41018035744,
+        "rocksDbLibraryElsewhere": 6282565080,
+        "managedNethermindEvm": 4745490944,
+        "otherUserCode": 36801602912
+      }
+    }
+  ]
+}

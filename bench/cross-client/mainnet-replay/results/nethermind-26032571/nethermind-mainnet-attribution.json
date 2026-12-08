@@ -1,0 +1,896 @@
+{
+  "blocksSha256": "188a470235ffe088f3976c2e58ddf492618c9fd3666f4d38cd6baf167b8317ca",
+  "scope": "All reported stats exclude first 16 warmup blocks. Block timings and syscall overlap are wall times. Process CPU, I/O and pressure bounds bracket scheduler samples.",
+  "stock": [
+    {
+      "round": "nethermind-1",
+      "verifiedSha256": "8ab92dde856609d00d341e2bf3c4f80c1e9b0c933b2b523a4ffdc0c011846693",
+      "executableSha256": "b19e97ec470930c9328774cb96f0fada477955ac645b9d5ec7026e8a65081478",
+      "verifiedHeaders": 128,
+      "warmup": 16,
+      "measuredGas": 3532682422,
+      "measurement": {
+        "newPayload": {
+          "samples": 112,
+          "sumMs": 19360.482194,
+          "p50Ms": 165.5691095,
+          "p99Ms": 317.9768288
+        },
+        "forkchoiceUpdated": {
+          "samples": 112,
+          "sumMs": 396.188458,
+          "p50Ms": 2.79552,
+          "p99Ms": 9.45668701
+        },
+        "iteration": {
+          "samples": 112,
+          "sumMs": 20143.426413,
+          "p50Ms": 174.30262399999998,
+          "p99Ms": 325.22431509999996
+        },
+        "measuredGas": 3532682422,
+        "iterationMGasPerSecond": 175.37644041135454
+      }
+    },
+    {
+      "round": "nethermind-reference-2",
+      "verifiedSha256": "3baa42fd4a260807e1d68b2b74bf883f58e29ac87047e3104c5bb9db148126d4",
+      "executableSha256": "b19e97ec470930c9328774cb96f0fada477955ac645b9d5ec7026e8a65081478",
+      "verifiedHeaders": 128,
+      "warmup": 16,
+      "measuredGas": 3532682422,
+      "measurement": {
+        "newPayload": {
+          "samples": 112,
+          "sumMs": 20321.521839,
+          "p50Ms": 172.405334,
+          "p99Ms": 364.43331582
+        },
+        "forkchoiceUpdated": {
+          "samples": 112,
+          "sumMs": 405.016454,
+          "p50Ms": 3.1434245,
+          "p99Ms": 10.1227246
+        },
+        "iteration": {
+          "samples": 112,
+          "sumMs": 21123.866274,
+          "p50Ms": 179.955688,
+          "p99Ms": 373.10067141
+        },
+        "measuredGas": 3532682422,
+        "iterationMGasPerSecond": 167.23654543998654
+      }
+    },
+    {
+      "round": "nethermind-reference-3",
+      "verifiedSha256": "e78352b6517d39c21914568a3ef01bb1d5414900eadb390d059ec6cab1ebdb81",
+      "executableSha256": "b19e97ec470930c9328774cb96f0fada477955ac645b9d5ec7026e8a65081478",
+      "verifiedHeaders": 128,
+      "warmup": 16,
+      "measuredGas": 3532682422,
+      "measurement": {
+        "newPayload": {
+          "samples": 112,
+          "sumMs": 20284.119749,
+          "p50Ms": 180.121563,
+          "p99Ms": 344.21680452
+        },
+        "forkchoiceUpdated": {
+          "samples": 112,
+          "sumMs": 395.360425,
+          "p50Ms": 2.9802400000000002,
+          "p99Ms": 8.214103999999999
+        },
+        "iteration": {
+          "samples": 112,
+          "sumMs": 21074.777249,
+          "p50Ms": 185.6848625,
+          "p99Ms": 350.13215591
+        },
+        "measuredGas": 3532682422,
+        "iterationMGasPerSecond": 167.62608592542188
+      }
+    }
+  ],
+  "largestRepeatedStockOutliers": {
+    "newPayload": [
+      {
+        "height": 26032598,
+        "hash": "0xed830909d29a3aff1b26e12e976181267ef38e4437dcbe593a16477ce42f8413",
+        "gas": 59894862,
+        "transactions": 1125,
+        "msByRun": [
+          394.732904,
+          429.27971,
+          420.923172
+        ],
+        "medianMs": 420.923172
+      },
+      {
+        "height": 26032659,
+        "hash": "0xd6549f5fe49644710632cc79ec62b714f253a32cf81bc9a3904f6e0dd495a851",
+        "gas": 59649849,
+        "transactions": 216,
+        "msByRun": [
+          318.356441,
+          366.607206,
+          346.343618
+        ],
+        "medianMs": 346.343618
+      },
+      {
+        "height": 26032592,
+        "hash": "0x8b49c92b4316fd10eacc8d9fe97073bc881cfafa3f64c8dae235339c058a682b",
+        "gas": 48854802,
+        "transactions": 505,
+        "msByRun": [
+          301.360063,
+          346.037048,
+          327.00895
+        ],
+        "medianMs": 327.00895
+      }
+    ],
+    "forkchoiceUpdated": [
+      {
+        "height": 26032689,
+        "hash": "0x485b1664b6b568d06bc36676169aff8998dcaca4d4da712d0ef078368d802aea",
+        "gas": 59900726,
+        "transactions": 203,
+        "msByRun": [
+          1.179219,
+          7.637329,
+          7.2808
+        ],
+        "medianMs": 7.2808
+      },
+      {
+        "height": 26032608,
+        "hash": "0x346bf8d2eb8d7b8dfc9c0467366b8e76a764827a8eaeeb00016207006a8b20fa",
+        "gas": 36976151,
+        "transactions": 261,
+        "msByRun": [
+          9.006279,
+          2.972029,
+          7.04589
+        ],
+        "medianMs": 7.04589
+      },
+      {
+        "height": 26032693,
+        "hash": "0xcedbf5fed7004615bbea522b20efa84aff20393fd78f613214d379d37ffea724",
+        "gas": 22108240,
+        "transactions": 266,
+        "msByRun": [
+          1.70301,
+          6.505309,
+          6.530029
+        ],
+        "medianMs": 6.505309
+      }
+    ],
+    "iteration": [
+      {
+        "height": 26032598,
+        "hash": "0xed830909d29a3aff1b26e12e976181267ef38e4437dcbe593a16477ce42f8413",
+        "gas": 59894862,
+        "transactions": 1125,
+        "msByRun": [
+          406.654112,
+          442.625599,
+          431.02115
+        ],
+        "medianMs": 431.02115
+      },
+      {
+        "height": 26032659,
+        "hash": "0xd6549f5fe49644710632cc79ec62b714f253a32cf81bc9a3904f6e0dd495a851",
+        "gas": 59649849,
+        "transactions": 216,
+        "msByRun": [
+          325.49751,
+          375.204066,
+          351.911628
+        ],
+        "medianMs": 351.911628
+      },
+      {
+        "height": 26032640,
+        "hash": "0x5a635fbc432bffe853c4bed532d0ff6581016d01a87a09035d6b3c4c0862148a",
+        "gas": 56867109,
+        "transactions": 439,
+        "msByRun": [
+          322.02909,
+          350.246568,
+          335.734609
+        ],
+        "medianMs": 335.734609
+      }
+    ]
+  },
+  "diagnostics": {
+    "nethermind-trace": {
+      "verifiedSha256": "2c2de93f038576138c25d08e16e9924590776eed417f99902baad5d19bfa7ce7",
+      "executableSha256": "b19e97ec470930c9328774cb96f0fada477955ac645b9d5ec7026e8a65081478",
+      "measuredMetrics": {
+        "newPayload": {
+          "samples": 112,
+          "sumMs": 17856.650104,
+          "p50Ms": 151.139961,
+          "p99Ms": 346.39122061
+        },
+        "forkchoiceUpdated": {
+          "samples": 112,
+          "sumMs": 478.064982,
+          "p50Ms": 3.431715,
+          "p99Ms": 10.70501879
+        },
+        "iteration": {
+          "samples": 112,
+          "sumMs": 18733.68002,
+          "p50Ms": 156.09475550000002,
+          "p99Ms": 354.19566850999996
+        },
+        "measuredGas": 3532682422,
+        "iterationMGasPerSecond": 188.57386366312025
+      },
+      "cpuBounds": {
+        "client": "nethermind",
+        "measuredBlocks": 112,
+        "measuredWallSeconds": 18.735636875,
+        "insideSamples": 91,
+        "clockResidualNs": 11080,
+        "processCpu": {
+          "minimumSeconds": 110.52,
+          "maximumSeconds": 112.46
+        },
+        "processClockTicksPerSecond": 100,
+        "dedicatedClrTieredJitThreadCpu": {
+          "minimumSeconds": 4.859616836,
+          "maximumSeconds": 4.895041204
+        }
+      },
+      "syncOverlap": {
+        "phases": {
+          "newPayload": {
+            "coveredBlocks": 112,
+            "anyThreadInSyncMs": 4803.132709
+          },
+          "forkchoiceUpdated": {
+            "coveredBlocks": 112,
+            "anyThreadInSyncMs": 174.549508
+          }
+        },
+        "clockSamples": 113,
+        "medianRealtimeMinusMonotonicNs": 1796712267453255387,
+        "maxObservedClockResidualNs": 11080,
+        "unmatchedEntries": 0,
+        "unmatchedExits": 1,
+        "meaning": "Observed overlap with a completed fsync/fdatasync on any client thread. Overlap does not establish that the RPC thread was blocked."
+      },
+      "syncOverlapMsByThreadName": {
+        "rocksdb:low": {
+          "newPayload": 4621.027106,
+          "forkchoiceUpdated": 128.388592
+        },
+        "rocksdb:high": {
+          "newPayload": 32.411837,
+          "forkchoiceUpdated": 4.3267
+        },
+        ".NET TP Worker": {
+          "newPayload": 204.369321,
+          "forkchoiceUpdated": 44.180196
+        }
+      },
+      "blockProcessorMs": {
+        "execution_ms": 13549.76,
+        "evm_ms": 13549.76,
+        "blooms_ms": 0.0,
+        "receipts_root_ms": 0.0,
+        "commit_ms": 1.307,
+        "storage_merkle_ms": 3279.838,
+        "state_root_ms": 0.41100000000000003,
+        "state_hash_ms": 3280.25,
+        "total_ms": 16831.322
+      },
+      "counts": {
+        "evm": {
+          "opcodes": 160591109,
+          "sload": 674961,
+          "sstore": 186468,
+          "calls": 233732,
+          "empty_calls": 11275,
+          "creates": 1873,
+          "self_destructs": 261,
+          "contracts_analyzed": 1924,
+          "cached_contracts_used": 130553
+        },
+        "state_reads": {
+          "accounts": 82323,
+          "storage_slots": 782433,
+          "code": 831,
+          "code_bytes": 7816135
+        },
+        "state_writes": {
+          "accounts": 107703,
+          "accounts_deleted": 7,
+          "storage_slots": 153587,
+          "storage_slots_deleted": 19817,
+          "code": 112,
+          "code_bytes": 186109,
+          "eip7702_delegations_set": 5,
+          "eip7702_delegations_cleared": 0
+        },
+        "accountCache": {
+          "hits": 82114,
+          "misses": 1650,
+          "repeat_hits": 108126
+        },
+        "storageCache": {
+          "hits": 210835,
+          "misses": 18597,
+          "repeat_hits": 342166
+        },
+        "codeCache": {
+          "hits": 130553,
+          "misses": 831
+        }
+      },
+      "rocksWorkerCpu": {
+        "rocksdb:low": {
+          "workers": 6,
+          "cpuSecondsBounds": [
+            56.913881312,
+            57.959818791
+          ]
+        },
+        "rocksdb:high": {
+          "workers": 6,
+          "cpuSecondsBounds": [
+            0.114015896,
+            0.126328496
+          ]
+        }
+      },
+      "clockResidualNs": 11080,
+      "measuredMonotonicNs": [
+        14663249562222,
+        14681985199097
+      ],
+      "processDiskIoBounds": {
+        "storageReadBytes": [
+          6824501248,
+          6959398912
+        ],
+        "storageWriteBytes": [
+          4936286208,
+          5019975680
+        ],
+        "somePressureUs": [
+          6428641,
+          6552500
+        ],
+        "fullPressureUs": [
+          92568,
+          94323
+        ]
+      },
+      "methodOutliers": {
+        "newPayload": [
+          {
+            "height": 26032598,
+            "hash": "0xed830909d29a3aff1b26e12e976181267ef38e4437dcbe593a16477ce42f8413",
+            "gas": 59894862,
+            "transactions": 1125,
+            "rpcMs": 412.894232,
+            "overlappingSyncMs": 241.402948,
+            "processor": {
+              "execution_ms": 338.666,
+              "evm_ms": 338.666,
+              "blooms_ms": 0,
+              "receipts_root_ms": 0,
+              "commit_ms": 0.022,
+              "storage_merkle_ms": 54.275,
+              "state_root_ms": 0.01,
+              "state_hash_ms": 54.284,
+              "total_ms": 392.973
+            },
+            "processorSpanScope": "Block processor time for this block can precede its forkchoice request."
+          },
+          {
+            "height": 26032589,
+            "hash": "0x4355149e6ffbb949871db4b8b9b1c8680815aa4e56d23e5906e4b6f2b3b0c0af",
+            "gas": 43028780,
+            "transactions": 535,
+            "rpcMs": 347.586178,
+            "overlappingSyncMs": 89.770132,
+            "processor": {
+              "execution_ms": 297.201,
+              "evm_ms": 297.201,
+              "blooms_ms": 0,
+              "receipts_root_ms": 0,
+              "commit_ms": 0.011,
+              "storage_merkle_ms": 37.905,
+              "state_root_ms": 0.003,
+              "state_hash_ms": 37.908,
+              "total_ms": 335.121
+            },
+            "processorSpanScope": "Block processor time for this block can precede its forkchoice request."
+          },
+          {
+            "height": 26032592,
+            "hash": "0x8b49c92b4316fd10eacc8d9fe97073bc881cfafa3f64c8dae235339c058a682b",
+            "gas": 48854802,
+            "transactions": 505,
+            "rpcMs": 336.722929,
+            "overlappingSyncMs": 63.178944,
+            "processor": {
+              "execution_ms": 281.992,
+              "evm_ms": 281.992,
+              "blooms_ms": 0,
+              "receipts_root_ms": 0,
+              "commit_ms": 0.01,
+              "storage_merkle_ms": 45.14,
+              "state_root_ms": 0.004,
+              "state_hash_ms": 45.143,
+              "total_ms": 327.145
+            },
+            "processorSpanScope": "Block processor time for this block can precede its forkchoice request."
+          }
+        ],
+        "forkchoiceUpdated": [
+          {
+            "height": 26032661,
+            "hash": "0x1de8500951fba9a256fd1fb661c8564297db082ef1f8bba14f616810358fb3d2",
+            "gas": 59989216,
+            "transactions": 362,
+            "rpcMs": 39.755536,
+            "overlappingSyncMs": 35.795926,
+            "processor": {
+              "execution_ms": 177.13,
+              "evm_ms": 177.13,
+              "blooms_ms": 0,
+              "receipts_root_ms": 0,
+              "commit_ms": 0.009,
+              "storage_merkle_ms": 39.776,
+              "state_root_ms": 0.003,
+              "state_hash_ms": 39.779,
+              "total_ms": 216.918
+            },
+            "processorSpanScope": "Block processor time for this block can precede its forkchoice request."
+          },
+          {
+            "height": 26032673,
+            "hash": "0xf7876417d7d2cf1cae7c308dbc0791ccc7540448829ce026c14f0131f294a0e3",
+            "gas": 40019684,
+            "transactions": 293,
+            "rpcMs": 10.734599,
+            "overlappingSyncMs": 10.734599,
+            "processor": {
+              "execution_ms": 153.57,
+              "evm_ms": 153.57,
+              "blooms_ms": 0,
+              "receipts_root_ms": 0,
+              "commit_ms": 0.015,
+              "storage_merkle_ms": 25.083,
+              "state_root_ms": 0.002,
+              "state_hash_ms": 25.085,
+              "total_ms": 178.669
+            },
+            "processorSpanScope": "Block processor time for this block can precede its forkchoice request."
+          },
+          {
+            "height": 26032629,
+            "hash": "0xd24315a1113cc30f351f4131567eefc843ca640dbe0e4f92a3a1f609fc238ceb",
+            "gas": 33585753,
+            "transactions": 374,
+            "rpcMs": 10.465688,
+            "overlappingSyncMs": 0.0,
+            "processor": {
+              "execution_ms": 123.357,
+              "evm_ms": 123.357,
+              "blooms_ms": 0,
+              "receipts_root_ms": 0,
+              "commit_ms": 0.007,
+              "storage_merkle_ms": 39.297,
+              "state_root_ms": 0.003,
+              "state_hash_ms": 39.3,
+              "total_ms": 162.664
+            },
+            "processorSpanScope": "Block processor time for this block can precede its forkchoice request."
+          }
+        ]
+      },
+      "userCpuProfileFile": "nethermind-trace-measured-perf.json",
+      "userCpuProfileSha256": "c6eb4aca168c08d732baf698a0cf378e5b4f23aee0070bfe892e21d9e7da1038",
+      "rocksCallerFile": "nethermind-trace-rocksdb-stacks.json",
+      "rocksCallerSha256": "2bf773b4b5c3af5cda4c0907e9fa3fe9362e70d52ee8fcea93b0600136ebcc86"
+    },
+    "nethermind-engine-stages": {
+      "verifiedSha256": "f82add7cbf41f1f875c231574ceaf2c375a59634adda24882ea32c7c155f988e",
+      "executableSha256": "295e422ea9df2aedafd24ede37bc1c1b531a2dd03ff1b0d7da6aa7ab5dc37304",
+      "measuredMetrics": {
+        "newPayload": {
+          "samples": 112,
+          "sumMs": 17942.745379,
+          "p50Ms": 145.252926,
+          "p99Ms": 339.88972661
+        },
+        "forkchoiceUpdated": {
+          "samples": 112,
+          "sumMs": 384.778566,
+          "p50Ms": 3.1600745,
+          "p99Ms": 7.625176590000001
+        },
+        "iteration": {
+          "samples": 112,
+          "sumMs": 18733.519752,
+          "p50Ms": 153.679551,
+          "p99Ms": 347.9088403
+        },
+        "measuredGas": 3532682422,
+        "iterationMGasPerSecond": 188.57547694009017
+      },
+      "cpuBounds": {
+        "client": "nethermind",
+        "measuredBlocks": 112,
+        "measuredWallSeconds": 18.735435944,
+        "insideSamples": 90,
+        "clockResidualNs": 850,
+        "processCpu": {
+          "minimumSeconds": 109.34,
+          "maximumSeconds": 111.82
+        },
+        "processClockTicksPerSecond": 100,
+        "dedicatedClrTieredJitThreadCpu": {
+          "minimumSeconds": 5.047368101,
+          "maximumSeconds": 5.069913478
+        }
+      },
+      "syncOverlap": {
+        "phases": {
+          "newPayload": {
+            "coveredBlocks": 112,
+            "anyThreadInSyncMs": 4709.113507
+          },
+          "forkchoiceUpdated": {
+            "coveredBlocks": 112,
+            "anyThreadInSyncMs": 109.395848
+          }
+        },
+        "clockSamples": 114,
+        "medianRealtimeMinusMonotonicNs": 1796712267453255381,
+        "maxObservedClockResidualNs": 846,
+        "unmatchedEntries": 0,
+        "unmatchedExits": 0,
+        "meaning": "Observed overlap with a completed fsync/fdatasync on any client thread. Overlap does not establish that the RPC thread was blocked."
+      },
+      "syncOverlapMsByThreadName": {
+        "rocksdb:low": {
+          "newPayload": 4451.610553,
+          "forkchoiceUpdated": 103.633825
+        },
+        "rocksdb:high": {
+          "newPayload": 37.104842,
+          "forkchoiceUpdated": 3.835574
+        },
+        ".NET TP Worker": {
+          "newPayload": 285.309702,
+          "forkchoiceUpdated": 1.926449
+        }
+      },
+      "blockProcessorMs": {
+        "execution_ms": 13516.127,
+        "evm_ms": 13516.127,
+        "blooms_ms": 0.0,
+        "receipts_root_ms": 0.0,
+        "commit_ms": 1.205,
+        "storage_merkle_ms": 3305.927,
+        "state_root_ms": 0.368,
+        "state_hash_ms": 3306.294,
+        "total_ms": 16823.631
+      },
+      "counts": {
+        "evm": {
+          "opcodes": 160591109,
+          "sload": 674961,
+          "sstore": 186468,
+          "calls": 233732,
+          "empty_calls": 11275,
+          "creates": 1873,
+          "self_destructs": 261,
+          "contracts_analyzed": 1965,
+          "cached_contracts_used": 129322
+        },
+        "state_reads": {
+          "accounts": 82327,
+          "storage_slots": 779070,
+          "code": 846,
+          "code_bytes": 8016830
+        },
+        "state_writes": {
+          "accounts": 107442,
+          "accounts_deleted": 7,
+          "storage_slots": 151325,
+          "storage_slots_deleted": 19817,
+          "code": 112,
+          "code_bytes": 186109,
+          "eip7702_delegations_set": 6,
+          "eip7702_delegations_cleared": 0
+        },
+        "accountCache": {
+          "hits": 82351,
+          "misses": 1495,
+          "repeat_hits": 106950
+        },
+        "storageCache": {
+          "hits": 210775,
+          "misses": 18657,
+          "repeat_hits": 338863
+        },
+        "codeCache": {
+          "hits": 129322,
+          "misses": 846
+        }
+      },
+      "rocksWorkerCpu": {
+        "rocksdb:low": {
+          "workers": 6,
+          "cpuSecondsBounds": [
+            56.39489436,
+            57.843985165
+          ]
+        },
+        "rocksdb:high": {
+          "workers": 6,
+          "cpuSecondsBounds": [
+            0.118692103,
+            0.118692103
+          ]
+        }
+      },
+      "clockResidualNs": 846,
+      "measuredMonotonicNs": [
+        14768575479419,
+        14787310915363
+      ],
+      "processDiskIoBounds": {
+        "storageReadBytes": [
+          6729637888,
+          6899466240
+        ],
+        "storageWriteBytes": [
+          4889829376,
+          5016567808
+        ],
+        "somePressureUs": [
+          6352767,
+          6494691
+        ],
+        "fullPressureUs": [
+          86282,
+          89566
+        ]
+      },
+      "inclusiveEngineSpans": {
+        "newPayload/new_payload_handler": {
+          "blocks": 112,
+          "wallMs": 17621.316134
+        },
+        "newPayload/decode_and_start_sender_recovery": {
+          "blocks": 112,
+          "wallMs": 4.441651
+        },
+        "newPayload/sender_recovery_queue": {
+          "blocks": 112,
+          "wallMs": 194.528194
+        },
+        "newPayload/prepare_block_and_tx_root": {
+          "blocks": 112,
+          "wallMs": 327.772165
+        },
+        "newPayload/validate_suggested_block": {
+          "blocks": 112,
+          "wallMs": 132.234601
+        },
+        "newPayload/suggest_and_await_verdict": {
+          "blocks": 112,
+          "wallMs": 17029.242409
+        },
+        "newPayload/wait_for_validation_verdict": {
+          "blocks": 112,
+          "wallMs": 16930.117031
+        },
+        "newPayload/sender_recovery_parallel": {
+          "blocks": 112,
+          "wallMs": 1779.760015
+        },
+        "forkchoiceUpdated/forkchoice_handler": {
+          "blocks": 112,
+          "wallMs": 121.251893
+        },
+        "forkchoiceUpdated/find_head_header": {
+          "blocks": 112,
+          "wallMs": 1.702364
+        },
+        "forkchoiceUpdated/wait_for_head_commit": {
+          "blocks": 112,
+          "wallMs": 38.840694
+        },
+        "forkchoiceUpdated/apply_forkchoice": {
+          "blocks": 112,
+          "wallMs": 68.005828
+        },
+        "forkchoiceUpdated/update_main_chain": {
+          "blocks": 112,
+          "wallMs": 49.841324
+        },
+        "forkchoiceUpdated/notify_pos_switcher": {
+          "blocks": 112,
+          "wallMs": 0.101886
+        },
+        "forkchoiceUpdated/apply_finalized_safe_heads": {
+          "blocks": 112,
+          "wallMs": 9.021446000000001
+        }
+      },
+      "senderOverlapMs": {
+        "prepare_block_and_tx_root": 214.921424,
+        "validate_suggested_block": 98.222735,
+        "wait_for_validation_verdict": 1394.252263,
+        "new_payload_handler": 1779.760015
+      },
+      "senderAtBoundaryBlocks": {
+        "prepare_block_and_tx_root.start.queued": 105,
+        "prepare_block_and_tx_root.end.queued": 55,
+        "validate_suggested_block.start.queued": 50,
+        "validate_suggested_block.end.queued": 39,
+        "wait_for_validation_verdict.start.queued": 37,
+        "wait_for_validation_verdict.end.completed": 112,
+        "new_payload_handler.start.queued": 112,
+        "new_payload_handler.end.completed": 112,
+        "validate_suggested_block.end.active": 67,
+        "wait_for_validation_verdict.start.active": 69,
+        "prepare_block_and_tx_root.end.active": 54,
+        "validate_suggested_block.start.active": 58,
+        "prepare_block_and_tx_root.start.active": 6,
+        "validate_suggested_block.start.completed": 4,
+        "validate_suggested_block.end.completed": 6,
+        "wait_for_validation_verdict.start.completed": 6,
+        "prepare_block_and_tx_root.start.completed": 1,
+        "prepare_block_and_tx_root.end.completed": 3
+      },
+      "methodOutliers": {
+        "newPayload": [
+          {
+            "height": 26032598,
+            "hash": "0xed830909d29a3aff1b26e12e976181267ef38e4437dcbe593a16477ce42f8413",
+            "gas": 59894862,
+            "transactions": 1125,
+            "rpcMs": 408.226322,
+            "overlappingSyncMs": 42.80544,
+            "processor": {
+              "execution_ms": 334.259,
+              "evm_ms": 334.259,
+              "blooms_ms": 0,
+              "receipts_root_ms": 0,
+              "commit_ms": 0.01,
+              "storage_merkle_ms": 53.515,
+              "state_root_ms": 0.003,
+              "state_hash_ms": 53.518,
+              "total_ms": 387.788
+            },
+            "processorSpanScope": "Block processor time for this block can precede its forkchoice request."
+          },
+          {
+            "height": 26032592,
+            "hash": "0x8b49c92b4316fd10eacc8d9fe97073bc881cfafa3f64c8dae235339c058a682b",
+            "gas": 48854802,
+            "transactions": 505,
+            "rpcMs": 340.103198,
+            "overlappingSyncMs": 0.0,
+            "processor": {
+              "execution_ms": 282.639,
+              "evm_ms": 282.639,
+              "blooms_ms": 0,
+              "receipts_root_ms": 0,
+              "commit_ms": 0.014,
+              "storage_merkle_ms": 48.361,
+              "state_root_ms": 0.004,
+              "state_hash_ms": 48.365,
+              "total_ms": 331.018
+            },
+            "processorSpanScope": "Block processor time for this block can precede its forkchoice request."
+          },
+          {
+            "height": 26032596,
+            "hash": "0x087d4baee89119fc9f89002b8a22d08b49fd4e6d23bd443f65512deaa4cb3cc5",
+            "gas": 37450519,
+            "transactions": 715,
+            "rpcMs": 338.162549,
+            "overlappingSyncMs": 183.434666,
+            "processor": {
+              "execution_ms": 272.891,
+              "evm_ms": 272.891,
+              "blooms_ms": 0,
+              "receipts_root_ms": 0,
+              "commit_ms": 0.014,
+              "storage_merkle_ms": 46.174,
+              "state_root_ms": 0.004,
+              "state_hash_ms": 46.178,
+              "total_ms": 319.083
+            },
+            "processorSpanScope": "Block processor time for this block can precede its forkchoice request."
+          }
+        ],
+        "forkchoiceUpdated": [
+          {
+            "height": 26032689,
+            "hash": "0x485b1664b6b568d06bc36676169aff8998dcaca4d4da712d0ef078368d802aea",
+            "gas": 59900726,
+            "transactions": 203,
+            "rpcMs": 9.202729,
+            "overlappingSyncMs": 9.202729,
+            "processor": {
+              "execution_ms": 138.452,
+              "evm_ms": 138.452,
+              "blooms_ms": 0,
+              "receipts_root_ms": 0,
+              "commit_ms": 0.005,
+              "storage_merkle_ms": 34.914,
+              "state_root_ms": 0.003,
+              "state_hash_ms": 34.917,
+              "total_ms": 173.374
+            },
+            "processorSpanScope": "Block processor time for this block can precede its forkchoice request."
+          },
+          {
+            "height": 26032670,
+            "hash": "0x1c48167e0f0a3b725ad84818bab58218affb988ee4d53721573f02a69453b46b",
+            "gas": 26962724,
+            "transactions": 312,
+            "rpcMs": 7.67149,
+            "overlappingSyncMs": 5.972324,
+            "processor": {
+              "execution_ms": 76.266,
+              "evm_ms": 76.266,
+              "blooms_ms": 0,
+              "receipts_root_ms": 0,
+              "commit_ms": 0.006,
+              "storage_merkle_ms": 23.776,
+              "state_root_ms": 0.004,
+              "state_hash_ms": 23.78,
+              "total_ms": 100.052
+            },
+            "processorSpanScope": "Block processor time for this block can precede its forkchoice request."
+          },
+          {
+            "height": 26032618,
+            "hash": "0xdcf08ccb3e47ef220c19f2712ee1dd5c29b601adc4542be99851eabd7c3f3080",
+            "gas": 29507025,
+            "transactions": 262,
+            "rpcMs": 7.250459,
+            "overlappingSyncMs": 0.0,
+            "processor": {
+              "execution_ms": 145.079,
+              "evm_ms": 145.079,
+              "blooms_ms": 0,
+              "receipts_root_ms": 0,
+              "commit_ms": 0.009,
+              "storage_merkle_ms": 32.161,
+              "state_root_ms": 0.002,
+              "state_hash_ms": 32.163,
+              "total_ms": 177.251
+            },
+            "processorSpanScope": "Block processor time for this block can precede its forkchoice request."
+          }
+        ]
+      },
+      "userCpuProfileFile": "nethermind-engine-stages-measured-perf.json",
+      "userCpuProfileSha256": "f4f5fa04f252ec42698727c12e855e3b261257311f01d86c6a95cfbe29fa7502",
+      "rocksCallerFile": "nethermind-engine-stages-rocksdb-stacks.json",
+      "rocksCallerSha256": "78088d5bf546d28a123cd14fe07350032fc56cac94b2d89bf271d7b263751ce0"
+    }
+  }
+}

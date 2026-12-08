@@ -1,0 +1,97 @@
+{
+  "scope": "Measured user CPU samples whose innermost IP lies in the recorded librocksdb.so. Thread comm and kernel TID are cross-checked with scheduler thread identity. Operation labels require a matching function in the same stack.",
+  "timeNs": [
+    14663249562222,
+    14681985199097
+  ],
+  "attrs": "cpu-clock:u: type: 1 (PERF_TYPE_SOFTWARE), size: 144, config: 0 (PERF_COUNT_SW_CPU_CLOCK), { sample_period, sample_freq }: 499, sample_type: IP|TID|TIME|CALLCHAIN|PERIOD|IDENTIFIER, read_format: ID|LOST, disabled: 1, inherit: 1, exclude_kernel: 1, exclude_hv: 1, freq: 1, sample_id_all: 1, use_clockid: 1, clockid: 1\ndummy:u: type: 1 (PERF_TYPE_SOFTWARE), size: 144, config: 0x9 (PERF_COUNT_SW_DUMMY), { sample_period, sample_freq }: 499, sample_type: IP|TID|TIME|PERIOD|IDENTIFIER, read_format: ID|LOST, disabled: 1, inherit: 1, exclude_kernel: 1, exclude_hv: 1, mmap: 1, comm: 1, freq: 1, enable_on_exec: 1, task: 1, sample_id_all: 1, exclude_guest: 1, mmap2: 1, comm_exec: 1, use_clockid: 1, ksymbol: 1, bpf_event: 1, build_id: 1, clockid: 1",
+  "buildId": "131efb8f78ddff940dd19cd1acfd9b7d923ba2c0",
+  "librarySha256": "3c39ae7f1dec1693b34c25aefa5ff286c3bdb392c04d235804de638ab2c3993b",
+  "perfMapSha256": "7bcb58ee2316915b0a52e99b55bf01548c7b5d10ac6c13137d52aa5c140daa5e",
+  "totalSamples": 44103,
+  "rocksDbLeafSamples": 23375,
+  "rocksDbUnwind": {
+    "matching sampled leaf": 23374,
+    "no frames": 1
+  },
+  "rocksDbLeafByThread": {
+    "rocksdb:low": {
+      "samples": 20243,
+      "observedPeriodNs": 40567133944
+    },
+    "RocksDBAsyncRea": {
+      "samples": 89,
+      "observedPeriodNs": 178356712
+    },
+    ".NET TP Worker": {
+      "samples": 3016,
+      "observedPeriodNs": 6044088128
+    },
+    "rocksdb:high": {
+      "samples": 27,
+      "observedPeriodNs": 54108216
+    }
+  },
+  "rocksDbLeafByOperation": {
+    "background RocksDB pool/unknown operation": {
+      "samples": 20270,
+      "observedPeriodNs": 40621242160
+    },
+    "other thread/unknown operation": {
+      "samples": 650,
+      "observedPeriodNs": 1302605200
+    },
+    "other thread/read": {
+      "samples": 2155,
+      "observedPeriodNs": 4318637240
+    },
+    "other thread/write": {
+      "samples": 300,
+      "observedPeriodNs": 601202400
+    }
+  },
+  "threadCounts": {
+    "rocksdb:low": 6,
+    "RocksDBAsyncRea": 1,
+    ".NET TP Worker": 19,
+    "rocksdb:high": 2
+  },
+  "operationEvidence": {
+    "rocksdb_get_into_buffer_cf": 737,
+    "rocksdb_get_pinned_cf": 1340,
+    "rocksdb_get_pinned": 58,
+    "Nethermind.RocksDbBindings.RocksDb::Get": 1,
+    "Nethermind.RocksDbBindings.RocksDb::TryGet": 3,
+    "rocksdb_put_cf": 6,
+    "Nethermind.RocksDbBindings.Native.RocksDbNative::rocksdb_get_pinned": 1,
+    "Nethermind.RocksDbBindings.WriteBatch::Put": 17,
+    "rocksdb_write": 271,
+    "Nethermind.Db.Rocks.DbOnTheRocks+RocksDbWriteBatch::Set": 1,
+    "Nethermind.Db.Rocks.RocksDbReader::TryGet": 9,
+    "Nethermind.RocksDbBindings.Native.RocksDbNative::rocksdb_get_into_buffer_cf": 6,
+    "rocksdb_put": 4,
+    "Nethermind.RocksDbBindings.Native.RocksDbNative::rocksdb_put": 1
+  },
+  "topNamedDatabaseFramesBySamples": {
+    "Nethermind.Db.Rocks.DbOnTheRocks::TryGetPinnedWithColumnFamily": 1349,
+    "Nethermind.Db.Rocks.RocksDbReader::TryGet": 1349,
+    "Nethermind.RocksDbBindings.RocksDb::TryGetPinned": 1346,
+    "rocksdb_get_pinned_cf": 1340,
+    "Nethermind.Db.Rocks.DbOnTheRocks::GetCStyleWithColumnFamily": 744,
+    "rocksdb_get_into_buffer_cf": 737,
+    "Nethermind.Db.Rocks.RocksDbReader::Get": 664,
+    "Nethermind.RocksDbBindings.Native.RocksDbNative::rocksdb_get_into_buffer_cf": 649,
+    "Nethermind.Db.Rocks.DbOnTheRocks+RocksDbWriteBatch::Dispose": 272,
+    "rocksdb_write": 271,
+    "Nethermind.RocksDbBindings.RocksDb::Write": 271,
+    "Nethermind.Db.Rocks.ColumnsDb`1+RocksColumnsWriteBatch[Nethermind.State.Flat.FlatDbColumns]::Dispose": 155,
+    "Nethermind.RocksDbBindings.RocksDb::Get": 94,
+    "Nethermind.Db.Rocks.ColumnsDb`1+RocksColumnsWriteBatch[Nethermind.State.Flat.FlatHistoryColumns]::Dispose": 86,
+    "rocksdb_get_pinned": 58,
+    "Nethermind.RocksDbBindings.Native.RocksDbNative::rocksdb_get_pinned": 57,
+    "Nethermind.Db.Rocks.DbOnTheRocks::GetNativeSlice": 57,
+    "Nethermind.Db.Rocks.ColumnsDb`1+RocksColumnsWriteBatch[Nethermind.Db.ReceiptsColumns]::Dispose": 26,
+    "rocksdb_writebatch_put_cf": 18,
+    "Nethermind.Db.Rocks.DbOnTheRocks+RocksDbWriteBatch::Set": 18
+  }
+}

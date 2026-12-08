@@ -17,6 +17,14 @@ Stock Nethermind 2.3.0 imported the same 112 measured Ethereum mainnet blocks in
 
 Block **26,032,598** was slowest in all three runs. It took **407–443 ms** to replay 1,125 transactions consuming 59.89 million gas. The measured range, 26,032,587–26,032,698, contained 31,812 transactions. [Per-block measurements](https://github.com/evmts/zevm/blob/codex/zevm-mainnet-replay-review/bench/cross-client/mainnet-replay/nethermind-mainnet-reference.json)
 
+### CPU spent during the mainnet replay
+
+Six RocksDB background threads used **56–58 CPU-seconds** and the dedicated .NET tiered-JIT thread used **4.9–5.1 CPU-seconds** during the 112 measured blocks in each of two instrumented runs. The whole process used **109–112 CPU-seconds** in roughly **18.74 seconds**. This JIT compiles the managed node software. Contract bytecode compilation in ZEVM is measured separately below.
+
+![CPU on six RocksDB workers and the CLR tiered compiler, plus user-mode code samples for two Nethermind mainnet replays.](/docs/diagrams/replay/nethermind-mainnet-cpu.png)
+
+RocksDB accounted for about 53% of the sampled user-mode CPU, with 87% of those samples on its low-priority worker pool. Its stripped private symbols leave the exact mix of background operations unresolved. The three uninstrumented runs above supply the throughput scores. [CPU attribution and recording checksums](https://github.com/evmts/zevm/blob/codex/zevm-mainnet-replay-review/bench/cross-client/mainnet-replay/results/nethermind-26032571/nethermind-mainnet-attribution.json)
+
 ## Where the two clients spend block time
 
 Nethermind took **19.07 seconds** and ZEVM took **34.63 seconds** to replay 968 measured synthetic Cancun blocks, the medians of three trials. Both used the same six physical cores and a 48 GiB memory limit. Each replay started from a fresh database clone, ran 32 warmup blocks and verified all 1,000 canonical headers after restarting. The OS page cache stayed populated and a mainnet snapshot downloaded in the background.

@@ -1,0 +1,282 @@
+{
+  "scope": "Sample periods for measured iterations quantify user-mode CPU at each leaf. Wall time and kernel CPU have separate accounting.",
+  "clock": "CLOCK_MONOTONIC",
+  "attrs": "cpu-clock:u: type: 1 (PERF_TYPE_SOFTWARE), size: 144, config: 0 (PERF_COUNT_SW_CPU_CLOCK), { sample_period, sample_freq }: 499, sample_type: IP|TID|TIME|CALLCHAIN|PERIOD|IDENTIFIER, read_format: ID|LOST, disabled: 1, inherit: 1, exclude_kernel: 1, exclude_hv: 1, freq: 1, sample_id_all: 1, use_clockid: 1, clockid: 1\ndummy:u: type: 1 (PERF_TYPE_SOFTWARE), size: 144, config: 0x9 (PERF_COUNT_SW_DUMMY), { sample_period, sample_freq }: 499, sample_type: IP|TID|TIME|PERIOD|IDENTIFIER, read_format: ID|LOST, disabled: 1, inherit: 1, exclude_kernel: 1, exclude_hv: 1, mmap: 1, comm: 1, freq: 1, enable_on_exec: 1, task: 1, sample_id_all: 1, exclude_guest: 1, mmap2: 1, comm_exec: 1, use_clockid: 1, ksymbol: 1, bpf_event: 1, build_id: 1, clockid: 1",
+  "timeNs": [
+    14663249562222,
+    14681985199097
+  ],
+  "sampleEdgesNs": [
+    14663249651562,
+    14681984937007
+  ],
+  "pid": 206357,
+  "perfMapSha256": "7bcb58ee2316915b0a52e99b55bf01548c7b5d10ac6c13137d52aa5c140daa5e",
+  "recordingSha256": "767578a91b0f814318ca988ecd19db7b528bf35f9b573f844575700e81b21640",
+  "lostSamples": 0,
+  "executableSha256": "b19e97ec470930c9328774cb96f0fada477955ac645b9d5ec7026e8a65081478",
+  "tieredJitWorkerSubset": {
+    "samples": 2300,
+    "observedPeriodNs": 4609218400
+  },
+  "samples": 44103,
+  "observedPeriodNs": 88382764824,
+  "groups": {
+    "native RocksDB library": {
+      "samples": 23375,
+      "observedPeriodNs": 46843687000
+    },
+    "unmapped runtime or client image": {
+      "samples": 4385,
+      "observedPeriodNs": 8787575080
+    },
+    "native/libc.so.6": {
+      "samples": 3057,
+      "observedPeriodNs": 6126252456
+    },
+    "managed/Nethermind.Evm": {
+      "samples": 2472,
+      "observedPeriodNs": 4953907776
+    },
+    "managed/Nethermind.Core": {
+      "samples": 2399,
+      "observedPeriodNs": 4807615192
+    },
+    "managed/System.Private.CoreLib": {
+      "samples": 1723,
+      "observedPeriodNs": 3452905784
+    },
+    "managed/Nethermind.State.Flat": {
+      "samples": 1553,
+      "observedPeriodNs": 3112224424
+    },
+    "managed/Nethermind.Trie": {
+      "samples": 1479,
+      "observedPeriodNs": 2963927832
+    },
+    "native secp256k1 library": {
+      "samples": 949,
+      "observedPeriodNs": 1901803592
+    },
+    "managed/Nethermind.State": {
+      "samples": 548,
+      "observedPeriodNs": 1098196384
+    },
+    "native/ld-linux-x86-64.so.2": {
+      "samples": 383,
+      "observedPeriodNs": 767535064
+    },
+    "managed/Nethermind.Int256": {
+      "samples": 309,
+      "observedPeriodNs": 619238472
+    },
+    "managed/other managed or runtime stub": {
+      "samples": 302,
+      "observedPeriodNs": 605210416
+    },
+    "managed/Nethermind.Consensus": {
+      "samples": 260,
+      "observedPeriodNs": 521042080
+    },
+    "managed/Nethermind.Monitoring": {
+      "samples": 156,
+      "observedPeriodNs": 312625248
+    },
+    "native/perf-206357.map": {
+      "samples": 119,
+      "observedPeriodNs": 238476952
+    },
+    "native/[vdso]": {
+      "samples": 105,
+      "observedPeriodNs": 210420840
+    },
+    "managed/Nethermind.Serialization.Rlp": {
+      "samples": 91,
+      "observedPeriodNs": 182364728
+    },
+    "managed/Nethermind.Db.Rocks": {
+      "samples": 87,
+      "observedPeriodNs": 174348696
+    },
+    "managed/Nethermind.RocksDbBindings": {
+      "samples": 69,
+      "observedPeriodNs": 138276552
+    },
+    "native/System.Private.CoreLib.dll": {
+      "samples": 31,
+      "observedPeriodNs": 62124248
+    },
+    "managed/Nethermind.Serialization.FluentRlp": {
+      "samples": 31,
+      "observedPeriodNs": 62124248
+    },
+    "managed/System.Text.RegularExpressions": {
+      "samples": 27,
+      "observedPeriodNs": 54108216
+    },
+    "managed/Nethermind.Blockchain": {
+      "samples": 25,
+      "observedPeriodNs": 50100200
+    },
+    "native/libmcl.so": {
+      "samples": 21,
+      "observedPeriodNs": 42084168
+    },
+    "managed/Prometheus.NetStandard": {
+      "samples": 15,
+      "observedPeriodNs": 30060120
+    },
+    "native/ckzg.so": {
+      "samples": 12,
+      "observedPeriodNs": 24048096
+    },
+    "managed/NLog": {
+      "samples": 9,
+      "observedPeriodNs": 18036072
+    },
+    "managed/NonBlocking": {
+      "samples": 8,
+      "observedPeriodNs": 16032064
+    },
+    "managed/ambiguous managed mapping": {
+      "samples": 8,
+      "observedPeriodNs": 16032064
+    },
+    "managed/Collections.Pooled": {
+      "samples": 8,
+      "observedPeriodNs": 16032064
+    },
+    "managed/Nethermind.TxPool": {
+      "samples": 8,
+      "observedPeriodNs": 16032064
+    },
+    "managed/Nethermind.Specs": {
+      "samples": 7,
+      "observedPeriodNs": 14028056
+    },
+    "managed/System.Collections": {
+      "samples": 6,
+      "observedPeriodNs": 12024048
+    },
+    "managed/Nethermind.Evm.Precompiles": {
+      "samples": 6,
+      "observedPeriodNs": 12024048
+    },
+    "native/libstdc++.so.6.0.33": {
+      "samples": 6,
+      "observedPeriodNs": 12024048
+    },
+    "native/libm.so.6": {
+      "samples": 5,
+      "observedPeriodNs": 10020040
+    },
+    "managed/Nethermind.Db": {
+      "samples": 5,
+      "observedPeriodNs": 10020040
+    },
+    "managed/Nethermind.JsonRpc": {
+      "samples": 5,
+      "observedPeriodNs": 10020040
+    },
+    "managed/Nethermind.Crypto": {
+      "samples": 4,
+      "observedPeriodNs": 8016032
+    },
+    "managed/System.Text.Json": {
+      "samples": 4,
+      "observedPeriodNs": 8016032
+    },
+    "managed/Nethermind.State.Flat.History": {
+      "samples": 3,
+      "observedPeriodNs": 6012024
+    },
+    "native/System.Collections.Concurrent.dll": {
+      "samples": 2,
+      "observedPeriodNs": 4008016
+    },
+    "managed/Nethermind.Logging": {
+      "samples": 2,
+      "observedPeriodNs": 4008016
+    },
+    "managed/Nethermind.Logging.NLog": {
+      "samples": 2,
+      "observedPeriodNs": 4008016
+    },
+    "managed/System.Diagnostics.DiagnosticSource": {
+      "samples": 2,
+      "observedPeriodNs": 4008016
+    },
+    "managed/DotNetty.Buffers": {
+      "samples": 2,
+      "observedPeriodNs": 4008016
+    },
+    "managed/System.Net.Sockets": {
+      "samples": 2,
+      "observedPeriodNs": 4008016
+    },
+    "managed/Nethermind.Merge.Plugin": {
+      "samples": 1,
+      "observedPeriodNs": 2004008
+    },
+    "managed/Microsoft.Extensions.Features": {
+      "samples": 1,
+      "observedPeriodNs": 2004008
+    },
+    "native/System.Threading.Tasks.Parallel.dll": {
+      "samples": 1,
+      "observedPeriodNs": 2004008
+    },
+    "native/System.Net.Sockets.dll": {
+      "samples": 1,
+      "observedPeriodNs": 2004008
+    },
+    "managed/System.Threading.Tasks.Parallel": {
+      "samples": 1,
+      "observedPeriodNs": 2004008
+    },
+    "native/libgmp.so": {
+      "samples": 1,
+      "observedPeriodNs": 2004008
+    },
+    "managed/Nethermind.Crypto.SecP256k1": {
+      "samples": 1,
+      "observedPeriodNs": 2004008
+    },
+    "native/System.Threading.Channels.dll": {
+      "samples": 1,
+      "observedPeriodNs": 2004008
+    },
+    "managed/Microsoft.AspNetCore.Server.Kestrel.Core": {
+      "samples": 1,
+      "observedPeriodNs": 2004008
+    },
+    "native/System.Text.Json.dll": {
+      "samples": 1,
+      "observedPeriodNs": 2004008
+    },
+    "managed/System.IO.Pipelines": {
+      "samples": 1,
+      "observedPeriodNs": 2004008
+    },
+    "native/libcrypto.so.3": {
+      "samples": 1,
+      "observedPeriodNs": 2004008
+    },
+    "native/libgcc_s.so.1": {
+      "samples": 1,
+      "observedPeriodNs": 2004008
+    },
+    "managed/Nethermind.MclBindings": {
+      "samples": 1,
+      "observedPeriodNs": 2004008
+    },
+    "managed/System.Memory": {
+      "samples": 1,
+      "observedPeriodNs": 2004008
+    },
+    "managed/System.Collections.Immutable": {
+      "samples": 1,
+      "observedPeriodNs": 2004008
+    }
+  }
+}

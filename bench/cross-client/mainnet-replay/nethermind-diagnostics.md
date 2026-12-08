@@ -2,6 +2,18 @@
 
 Use the same payloads, parent database, warmup, processor affinity and memory limit as the timed reference. Run diagnostics on a separate clone. Record the clean and instrumented throughput for the same binary so readers can see the cost of detailed metrics, logging and profiling.
 
+## CPU on 112 Ethereum mainnet blocks
+
+Across the two instrumented runs, six RocksDB low-priority threads consumed 56–58 CPU-seconds and the dedicated CLR tiered-JIT thread used 4.86–5.07 CPU-seconds. The entire process used 109–112 CPU-seconds during 18.74 seconds of measured work per run. These bounds use thread counters bracketing the 112 measured blocks after the 16-block warmup.
+
+![Whole-process CPU and sampled user-mode CPU during two verified Nethermind mainnet replays](../../../docs/public/diagrams/replay/nethermind-mainnet-cpu.png)
+
+RocksDB accounted for 53.00% and 53.24% of sampled user-mode CPU, including 86.60% and 86.54% of its own samples on those six low-priority workers. Stacks on other threads identified reads and writes. The shipped native library strips private symbols, so the operation underlying many background samples is unknown. Stateless instruction dispatch, host state reads, state hashing and background work can overlap. The 13.5 s execution residual reported by the block processor measures elapsed time across that stage. Linux attributed 5.34–5.61% of sampled user-mode CPU directly to managed methods from the Nethermind.Evm assembly.
+
+On stock Nethermind, a completed file-sync call overlapped 4.803 s of payload processing on some thread across these blocks. RocksDB low-priority workers accounted for 4.621 s of that overlap. In the source-instrumented run the corresponding totals were 4.709 s and 4.452 s. An overlap with another thread does not establish a stall on the request thread. [Measured stage, CPU and storage results](results/nethermind-26032571/nethermind-mainnet-attribution.json)
+
+To reproduce the CPU figure, from the saved results directory run `python3 nethermind_cpu_figure.py --evidence . --input /tmp/nethermind-cpu.json --output /tmp/nethermind-cpu` with Matplotlib installed. The script checks the recording summaries and sample windows, writes the compact inputs, and emits PNG and PDF figures. [Figure source and audited inputs](results/nethermind-26032571/)
+
 ## Block stages
 
 Pass `--nethermind-diagnostics` to the round driver. With the pinned Nethermind 2.3.0 release, it sets `Blocks.SlowBlockThresholdMs=0` and enables detailed Prometheus metrics on loopback port 16061. Before and after replay it verifies that the listener belongs to the measured PID. It captures the client's per-block log from the interval between those snapshots. Every output row must match the fixture's block number, full hash, transaction count and gas used. Warmup blocks are marked. The launch also asks the CLR to emit Linux perf symbol maps for managed methods. [Nethermind metrics](https://docs.nethermind.io/monitoring/metrics/) · [CLR perf maps](https://learn.microsoft.com/en-us/dotnet/core/runtime-config/debugging-profiling)
