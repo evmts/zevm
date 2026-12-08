@@ -2,6 +2,14 @@
 
 Use Google Cloud or Cloudflare for this project. The shared Google Cloud builder is `dub-builder` in `plue-prod-1771780303/us-central1-a`. Each run uses a dedicated directory. The benchmark fixture lives under `~/zevm-mainnet-review/inputs` there. Regenerate payloads from public Ethereum APIs when the fixture is unavailable.
 
+## Reusing the December mainnet run
+
+The two scoring series, paired traces, raw k6 samples, CPU recordings, and exact public payload streams are archived on the existing Google Cloud builder under `~/zevm-mainnet-review/dedicated-gce-evidence/real-mainnet-archives/`. The pinned Nethermind snapshot remains the source for rebuilding the large client databases. The temporary replay VM and its boot disk were removed after all round and archive digests verified on the builder. [Archive checksums and teardown receipt](results/mainnet-26032571/archive-receipt.json)
+
+To repeat the timing analysis without restoring any database, select archives from the receipt and check SHA-256 before extraction. The `clean-series.tgz` archive contains the canonical block index. Each stock round archive contains its verified result, settings and raw samples. Extract these archives into the same empty directory, preserving their `rounds/<client>-<trial>/` paths. Run `python3 summarize.py /path/to/evidence/rounds` in the harness directory for the paired stock medians. For all four ZEVM policy series add the baseline, conservative and aggressive round archives and pass `--zevm-policies`.
+
+To reuse the prepared Ethereum inputs for a new replay, extract `expb-inputs.tgz`. It contains both `inputs/` (128 blocks to replay) and `recovery-inputs/` (the preceding 141 blocks used to reach the parent). Each directory contains `payloads.jsonl` and `fcus.jsonl`. Check the four stream digests and place this harness’s pinned `manifest.json` in `inputs/` before starting the driver. [Verified stream counts and digests](results/mainnet-26032571/expb-inputs.json)
+
 ## Inputs
 
 The first payload is mainnet block 26,032,571. The last is 26,032,698. The published Nethermind parent at 26,032,570 has hash `0xd8a3eead3e57449522dff4a2cbb4a9c3a05fff803003bdf16e9dd8e4e591c710`. The checksummed 1,996,070,612,924-byte compressed archive needs 2.99 TB of free space for Nethermind’s streaming restore. Verify checksum `a0b07bcf2b52d08572cb68e9e5809f75cd9ab2f1d34b9a5a685edc0209a3611b`. When the latest pointer advances, keep the pinned archive and height together. [Archive](https://mainnet-archive-snapshot.nethermind.dev/mainnet/archive/mainnet-archive-flat-history-26032570.tar.zst) · [Nethermind restore instructions](https://docs.nethermind.io/fundamentals/archive-snapshots/)
