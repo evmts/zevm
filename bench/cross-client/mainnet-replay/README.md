@@ -60,7 +60,7 @@ We also exercised the chain-ID-1 SNAP path on a 48-block synthetic chain. ZEVM d
 
 Account and slot counts start a new series on a SNAP restart or repivot. Track each attempt separately. In the trie-build phase, compare `hashed_accts` with the number of accounts the same attempt fetched and watch the last active shard. A single large contract can dominate the tail. The serving Nethermind peer dispatches SNAP requests through its background scheduler, which defaults to two workers. The sampler reports both clients’ CPU and disk rates so a plateau can be checked on either side. [ZEVM sync phases](../../../src/p2p/snap_stream_sync.zig) · [Nethermind SNAP dispatcher](https://github.com/NethermindEth/nethermind/blob/8b187c8ce01590ea60cfae0aa6cc0665bb70c74e/src/Nethermind/Nethermind.Network/P2P/Subprotocols/Snap/V1/Snap1ProtocolHandler.cs#L90) · [Nethermind scheduler default](https://github.com/NethermindEth/nethermind/blob/8b187c8ce01590ea60cfae0aa6cc0665bb70c74e/src/Nethermind/Nethermind.Api/InitConfig.cs#L43)
 
-The first full-mainnet ZEVM seed selected block 26,032,554. It completed all 420,062,787 accounts in about 25 minutes from the initial sync request. A read-only observer sampled the persisted cursors across all 16 account shards at five-minute intervals. At 11:07 UTC the last two observed rates projected the end of the account phase at about 11:16 UTC. By 11:17 UTC the node had entered storage and bytecode download. During that phase, the cursor measures the fraction of account-hash space scanned. Slot counts and trie-building work have separate denominators. [Read the flushed shard checkpoints](snap-checkpoints/README.md)
+The full-mainnet ZEVM seed selected block 26,032,554. It fetched 420,062,787 accounts in about 25 minutes, then 1,656,306,983 storage slots and 2,752,840 bytecodes in about 2 h 24 min. Trie construction and pivot verification took about 38 minutes. It imported the final 16 blocks and reopened at the pinned parent hash and state root. The native read-only parent was sealed at 14:20:34 UTC, **3 h 28 min 18 s** after the initial sync request. The run used a single loopback peer and recorded zero repivots and zero healed nodes. Five-minute samples of flushed shard cursors tracked the fraction of account-hash space scanned, while node counters tracked verified records. [Read the flushed shard checkpoints](snap-checkpoints/README.md)
 
 ## Timing
 
@@ -101,6 +101,22 @@ For ZEVM select `zevm-parent`, a fresh output directory, `start-zevm.sh`, `--cli
 
 Run `python3 summarize.py /path/to/rounds --zevm-policies` after all twelve uninstrumented ZEVM rounds finish. `zevm-baseline` is the original client before the six review changes. `zevm` is the reviewed production build. Compare the latter with `zevm-jit-conservative` and `zevm-jit-aggressive` to study compiler policy on the same runtime sources. All four series must share a parent, workload and machine limits. The output includes three observations per configuration, binary identities, cold-restart checks and per-series medians. The separate `zevm-jit-profile` round records contract compiler CPU and stays outside the throughput series.
 
+## Verified head-to-head on Ethereum mainnet
+
+The same 112 measured blocks took **41.18 seconds on ZEVM and 19.05 seconds on Nethermind** at the median of three uninstrumented runs per client. Median throughput was **85.79 and 185.44 Mgas/s**, a **2.162×** ratio. Each run used six physical cores, a 48 GiB limit, a fresh clone of the client's own verified parent database, a cleared OS page cache, and 16 preceding warmup blocks. All six runs accepted the same payloads and forkchoices and verified every canonical header, state root and receipts root after a clean restart. The upstream driver advanced finality to the parent of each block.
+
+| Pair | ZEVM | Nethermind | Nethermind / ZEVM throughput |
+| --- | ---: | ---: | ---: |
+| 1 | 85.55 Mgas/s | 175.38 Mgas/s | 2.050× |
+| 2 | 86.55 Mgas/s | 186.25 Mgas/s | 2.152× |
+| 3 | 85.79 Mgas/s | 185.44 Mgas/s | 2.162× |
+
+The median paired difference in whole-iteration time was **21.85 s**. Payload acceptance accounted for a median **21.70 s** of additional time and forkchoice **0.13 s**. Stage medians are computed independently across pairs. Over the full driver interval including warmup, Nethermind used an average 5.91–5.92 cores and ZEVM 2.35–2.36. The median entire round, through clean shutdown, offline reopen, canonical checks and database cleanup, took about 86 seconds for Nethermind and 163 seconds for ZEVM. [Six verified round summaries](results/mainnet-26032571/clean-series.json) · [Per-block timings, input digests and executable identities](results/mainnet-26032571/paired-mainnet-stock.json)
+
+![Per-block mainnet replay latency across three paired runs and elapsed time by Engine method](../../../docs/public/diagrams/replay/paired-mainnet-stock.png)
+
+To render the graph from the compact data, run `python3 render_mainnet_pair.py results/mainnet-26032571/paired-mainnet-stock.json /tmp/paired-mainnet-stock` from this directory.
+
 ## Verified Ethereum mainnet reference
 
 Stock Nethermind 2.3.0 ran three times from fresh clones of the sealed mainnet parent. The harness cleared the OS page cache before each process started and sent 16 warmup blocks followed by the same 112 measured blocks. All three runs verified every one of the 128 headers and the corresponding state and receipts roots after a clean restart.
@@ -121,7 +137,7 @@ To redraw the figure from this directory with Matplotlib and NumPy installed, us
 
 The paired tracing guide shows how to compare the same block hash across clients, inspect native timing windows and correlate file-sync syscalls with each Engine request. A diagnostic round adds `--perf-profile --trace-sync` on Linux. For Nethermind add `--nethermind-diagnostics` to export detailed block timings and loopback Prometheus counters. The optional CLR hook records process-wide JIT, GC and thread-pool counters. The pinned source patch adds `--nethermind-engine-stages` for parallel sender recovery, the validation verdict and head commit. [Nethermind build and collection](nethermind-diagnostics.md) For ZEVM add `--zevm-diagnostics --zevm-stages` with the build containing `engine_stage_timing`. Each flag and the measured binary hash are recorded in the round settings. The separate scorer uses the ordinary client launches. [Tracing guide](paired-tracing.md) · [Three synthetic round pairs and diagnostics](mixed-trace-results.json)
 
-The runner passed on GCE against ZEVM `cde4f9e5` and Nethermind `v2.3.0+8b187c8c` using a synthetic Cancun chain of 16 blocks and 128 signed transactions. The fixture, both verification receipts, and raw samples are under `~/zevm-mainnet-review/smoke-1m8idgoo` on the builder. Mainnet payload capture is complete. Mainnet head-to-head timings require both native parent databases. The builder had 454 GiB free at setup.
+The runner passed on GCE against ZEVM `cde4f9e5` and Nethermind `v2.3.0+8b187c8c` using a synthetic Cancun chain of 16 blocks and 128 signed transactions. The fixture, both verification receipts, and raw samples are under `~/zevm-mainnet-review/smoke-1m8idgoo` on the builder. Mainnet payload capture is complete. The later paired mainnet runs above used independently verified native databases on the dedicated Google Cloud host.
 
 A second synthetic Cancun fixture exercised the five-lane integration build against Nethermind on GCE. It contains 768 signed transactions from 48 accounts in 16 blocks, consuming 20,511,468 gas. Half the senders wrote to the same storage slot. With speculative execution, storage lookahead and adaptive persistence enabled, ZEVM validated every block hash, state root and receipts root with worker budgets of one and four. The ZEVM binary SHA-256 is `0b326dee76167247b63f8b68e611aa5036c3521a3335f96a6be90e091e9ba3d7`. The EXPB samples and verification records are under `~/zevm-mainnet-review/smoke-2vzmw41q`. This fixture tests correctness of the combined changes.
 

@@ -1,0 +1,146 @@
+{
+  "first": 26032571,
+  "last": 26032698,
+  "warmupBlocks": 16,
+  "inputsSha256": {
+    "payloads.jsonl": "bc41448334ee084e6f5b86134c2f2627dac29f28b6631253e5d3a938590cf9e8",
+    "fcus.jsonl": "7fd6dda22a8e258fc7eba399356711870fd486a35f42babf5569cc60785f208a"
+  },
+  "measuredGas": 3532682422,
+  "measuredBlocks": 112,
+  "kernel": "Linux 7.0.0-1021-gcp x86_64 GNU/Linux",
+  "allowedCpus": [
+    0,
+    1,
+    2,
+    3,
+    4,
+    5
+  ],
+  "memoryMax": "48G",
+  "resetPageCacheBeforeStart": true,
+  "canonical": {
+    "parent": "0xd8a3eead3e57449522dff4a2cbb4a9c3a05fff803003bdf16e9dd8e4e591c710",
+    "parentStateRoot": "0xf4f911f5b6c8c55ee1d49b81bdda3faac48c02381a779325018d9ee47e59dbe3",
+    "tip": "0xf24c5069bf6f8abf9f2004488784e001a10d397d8154d74f290325d1a5b40fd3",
+    "tipStateRoot": "0x9188df1c308641a67a9446d4180a97f87c0190426250fa50aecd8da7ef5f4389",
+    "tipReceiptsRoot": "0x6071bb59ab8c07cab98ff6dc8149ca026cb03013580e282bcebde9ec859cd96b",
+    "verifiedHeaders": 128
+  },
+  "clients": {
+    "nethermind": {
+      "executableSha256": "b19e97ec470930c9328774cb96f0fada477955ac645b9d5ec7026e8a65081478",
+      "parentSubvolume": "/mnt/zevm-expb/nethermind-parent",
+      "rounds": [
+        {
+          "round": 1,
+          "MGasPerSecond": 175.37644041135454,
+          "measuredReplaySeconds": 20.143426413,
+          "newPayloadP99Ms": 317.9768288,
+          "forkchoiceUpdatedP99Ms": 9.45668701,
+          "throughCleanExitSeconds": 34.528542430000016,
+          "processCpuSecondsIncludingWarmup": 141.9,
+          "kernelReadBytesIncludingWarmup": 8693407744,
+          "kernelWriteBytesIncludingWarmup": 6218166272,
+          "peakRssSinceStartKiB": 9092264,
+          "roundWallSeconds": 141.0259898129989
+        },
+        {
+          "round": 2,
+          "MGasPerSecond": 186.25295409637204,
+          "measuredReplaySeconds": 18.967121564,
+          "newPayloadP99Ms": 315.46424241,
+          "forkchoiceUpdatedP99Ms": 8.813815199999999,
+          "throughCleanExitSeconds": 32.43560537600206,
+          "processCpuSecondsIncludingWarmup": 133.48000000000002,
+          "kernelReadBytesIncludingWarmup": 8583917568,
+          "kernelWriteBytesIncludingWarmup": 6113189888,
+          "peakRssSinceStartKiB": 8849984,
+          "roundWallSeconds": 85.89789183399989
+        },
+        {
+          "round": 3,
+          "MGasPerSecond": 185.43910945388853,
+          "measuredReplaySeconds": 19.050363390999998,
+          "newPayloadP99Ms": 322.4070119,
+          "forkchoiceUpdatedP99Ms": 7.5623486,
+          "throughCleanExitSeconds": 32.50174591000177,
+          "processCpuSecondsIncludingWarmup": 133.68,
+          "kernelReadBytesIncludingWarmup": 8530370560,
+          "kernelWriteBytesIncludingWarmup": 6047014912,
+          "peakRssSinceStartKiB": 9045064,
+          "roundWallSeconds": 85.64410778599995
+        }
+      ],
+      "median": {
+        "MGasPerSecond": 185.43910945388853,
+        "measuredReplaySeconds": 19.050363390999998,
+        "newPayloadP99Ms": 317.9768288,
+        "forkchoiceUpdatedP99Ms": 8.813815199999999,
+        "throughCleanExitSeconds": 32.50174591000177,
+        "processCpuSecondsIncludingWarmup": 133.68,
+        "kernelReadBytesIncludingWarmup": 8583917568,
+        "kernelWriteBytesIncludingWarmup": 6113189888,
+        "peakRssSinceStartKiB": 9045064,
+        "roundWallSeconds": 85.89789183399989
+      }
+    },
+    "zevm": {
+      "executableSha256": "85e6e400aa6de6d8afbf9d31a0e5f35143760030485fb1237bfdce865b94e0af",
+      "parentSubvolume": "/mnt/zevm-expb/zevm-parent",
+      "rounds": [
+        {
+          "round": 1,
+          "MGasPerSecond": 85.5509617752655,
+          "measuredReplaySeconds": 41.293310428,
+          "newPayloadP99Ms": 1691.4507028,
+          "forkchoiceUpdatedP99Ms": 6.90478841,
+          "throughCleanExitSeconds": 59.726808186998824,
+          "processCpuSecondsIncludingWarmup": 124.12,
+          "kernelReadBytesIncludingWarmup": 6020149248,
+          "kernelWriteBytesIncludingWarmup": 2080473088,
+          "peakRssSinceStartKiB": 8343384,
+          "roundWallSeconds": 193.6562870710004
+        },
+        {
+          "round": 2,
+          "MGasPerSecond": 86.5469810944743,
+          "measuredReplaySeconds": 40.81808952,
+          "newPayloadP99Ms": 1682.74948619,
+          "forkchoiceUpdatedP99Ms": 6.38762189,
+          "throughCleanExitSeconds": 59.27106601699779,
+          "processCpuSecondsIncludingWarmup": 122.65,
+          "kernelReadBytesIncludingWarmup": 5986508800,
+          "kernelWriteBytesIncludingWarmup": 2042847232,
+          "peakRssSinceStartKiB": 8317976,
+          "roundWallSeconds": 162.55734227399807
+        },
+        {
+          "round": 3,
+          "MGasPerSecond": 85.78518596828312,
+          "measuredReplaySeconds": 41.180564944,
+          "newPayloadP99Ms": 1690.3457428000002,
+          "forkchoiceUpdatedP99Ms": 7.3709832,
+          "throughCleanExitSeconds": 59.03736200599815,
+          "processCpuSecondsIncludingWarmup": 123.91,
+          "kernelReadBytesIncludingWarmup": 6065250304,
+          "kernelWriteBytesIncludingWarmup": 2127740928,
+          "peakRssSinceStartKiB": 8311192,
+          "roundWallSeconds": 162.3082873409985
+        }
+      ],
+      "median": {
+        "MGasPerSecond": 85.78518596828312,
+        "measuredReplaySeconds": 41.180564944,
+        "newPayloadP99Ms": 1690.3457428000002,
+        "forkchoiceUpdatedP99Ms": 6.90478841,
+        "throughCleanExitSeconds": 59.27106601699779,
+        "processCpuSecondsIncludingWarmup": 123.91,
+        "kernelReadBytesIncludingWarmup": 6020149248,
+        "kernelWriteBytesIncludingWarmup": 2080473088,
+        "peakRssSinceStartKiB": 8317976,
+        "roundWallSeconds": 162.55734227399807
+      }
+    }
+  }
+}

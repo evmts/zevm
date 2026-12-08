@@ -11,11 +11,13 @@ Full raw JSON samples, per-round host loads, min–max spreads, and `zevm_teleme
 
 ## Ethereum mainnet block replay
 
-Stock Nethermind 2.3.0 imported the same 112 measured Ethereum mainnet blocks in **20.14–21.12 seconds** across three runs on six physical cores with a 48 GiB memory limit. Median throughput was **167.63 Mgas/s**. Each run started from a fresh database clone and a cleared OS page cache, processed 16 warmup blocks, and verified all 128 canonical headers, state roots and receipts roots after reopening the database. These three runs establish the Nethermind reference for this block range.
+On **112 measured Ethereum mainnet blocks**, Nethermind 2.3.0 sustained **185.44 Mgas/s** and the reviewed production ZEVM build sustained **85.79 Mgas/s**. The ratio of the three-run medians is **2.162×**. Both clients received six physical cores and 48 GiB, used fresh writable clones of their own parent databases, started with the OS page cache cleared, and processed 16 warmup blocks. After each cold restart the harness verified all 128 canonical headers and their state and receipts roots. The measured blocks, 26,032,587–26,032,698, contained 31,812 transactions and consumed 3,532,682,422 gas.
 
-![Measured import and forkchoice latency, gas by block and variation between three Nethermind mainnet replay runs.](/docs/diagrams/replay/nethermind-mainnet-reference.png)
+![Elapsed time by block and Engine method in three verified paired mainnet replays.](/docs/diagrams/replay/paired-mainnet-stock.png)
 
-Block **26,032,598** was slowest in all three runs. It took **407–443 ms** to replay 1,125 transactions consuming 59.89 million gas. The measured range, 26,032,587–26,032,698, contained 31,812 transactions. [Per-block measurements](https://github.com/evmts/zevm/blob/codex/zevm-mainnet-replay-review/bench/cross-client/mainnet-replay/nethermind-mainnet-reference.json)
+ZEVM took a median **21.70 s longer accepting payloads** and **0.13 s longer applying forkchoice** in the paired trials. Its mean occupied CPU cores over the driver interval including warmup ranged from 2.35 to 2.36, while Nethermind used 5.91 to 5.92. [Verification and per-block measurements](https://github.com/evmts/zevm/tree/codex/zevm-mainnet-replay-review/bench/cross-client/mainnet-replay#verified-head-to-head-on-ethereum-mainnet)
+
+A preliminary three-run Nethermind reference, before ZEVM’s state sync, measured 167.63 Mgas/s at the median. The table and figure for that series remain available separately. [Earlier reference measurements](https://github.com/evmts/zevm/tree/codex/zevm-mainnet-replay-review/bench/cross-client/mainnet-replay#verified-ethereum-mainnet-reference)
 
 ### CPU spent during the mainnet replay
 
