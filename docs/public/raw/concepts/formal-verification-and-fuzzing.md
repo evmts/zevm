@@ -1,4 +1,4 @@
-ZEVM applies the same 4-layer formal verification, coverage-guided fuzzing, and multi-threaded havoc testing discipline used in **Guillotine** across its full-node storage engine (`FlatDB`, `PathTrie`, `NativeFlatKv`, `DiskChainStore`), consensus rules, pre-Merge/DAO transitions, P2P `eth/69` + `snap/1` wire layers, and EVM execution host. Machine-verifiable release evidence and tool versions are committed in [`verify/v0.2.0-verification-report.json`](https://github.com/evmts/zevm/blob/main/verify/v0.2.0-verification-report.json).
+ZEVM applies the same 4-layer formal verification, coverage-guided fuzzing, and multi-threaded havoc testing discipline used in **Guillotine** across its full-node storage engine (`FlatDB`, `PathTrie`, `NativeFlatKv`, `DiskChainStore`), consensus rules, pre-Merge/DAO transitions, P2P `eth/69` + `snap/1` wire layers, and EVM execution host. Machine-verifiable release evidence and tool versions are committed in [`verify/verification-report-77116d32.json`](https://github.com/evmts/zevm/blob/main/verify/verification-report-77116d32.json).
 
 Run the entire 4-layer formal verification stack with one command:
 
