@@ -12,7 +12,7 @@ Install EXPB at commit `880f4dc7523224b011a8d5526b0cc77d259bde94` with its froze
 
 The six-core Google Cloud build uses Zig 0.15.2 and `zig build -Doptimize=ReleaseFast -Dcpu=znver3`. From a clean checkout of the ZEVM review branch, run `bash tools/checkout-native.sh` to materialize all three revisions in `native-dependencies.json`. The manifest pins Guillotine to `fd952c42de6830ce6c5f678114e5460606ed2ebe`, the storage-address plan backport used by the benchmark binaries. Its static checks, build and 884 opcode tests passed on Google Cloud. The original ZEVM baseline at `cde4f9e5d80a789cf6a46a50cdf1bce39efef600` pins Guillotine to `840f87e6`. [Tested Guillotine revision](https://github.com/evmts/guillotine/commit/fd952c42de6830ce6c5f678114e5460606ed2ebe)
 
-The C7 executables include the fix that keeps work spawned by an inline batch in its caller’s group. The corresponding native tests passed (2,681 passed, two skipped), along with both WebAssembly builds and the static checks. [Worker fix and regression test](https://github.com/evmts/zevm/commit/582ad82020d639832819cf8303e9ce72cfa6fe4c) · [Dependency manifest](../../../native-dependencies.json)
+The C7 executables include the fix that keeps work spawned by an inline batch in its caller’s group. The corresponding native tests passed (2,681 passed, two skipped), along with both WebAssembly builds and the static checks. A fresh Google Cloud build with the declared dependency pins produced the stock executable below byte for byte. All 137 standard CI targets ran and passed with those same checkouts. [Worker fix and regression test](https://github.com/evmts/zevm/commit/582ad82020d639832819cf8303e9ce72cfa6fe4c) · [Dependency manifest](../../../native-dependencies.json)
 
 | Executable | Worker-group fix (C7) | Earlier benchmark build (C6) |
 | --- | --- | --- |
@@ -44,7 +44,7 @@ gcloud compute instances create "$instance" --zone=us-central1-a \
   --no-service-account --no-scopes "${ssds[@]}"
 ```
 
-On the new VM run `bash init-gce-disks.sh "$instance"`. It requires the expected GCE instance name and sixteen blank, unmounted 375 GiB devices with Google local-SSD names. It creates a striped Btrfs filesystem mounted at `/mnt/zevm-expb`. Install `aria2` and `zstd`, then run `bash restore-nethermind.sh` as the benchmark user. The origin returned HTTP 206 with the correct content range. Keep `archive_sha256.py` beside the restore script. The download uses eight parallel requests. The verifier reads ahead from NVMe into a bounded queue, hashes every byte in file order and checks the published SHA-256 before extraction. It logs progress every minute. The restore script records UTC milestones. Check the host's `restore.log` when redirecting output there, and `/mnt/zevm-expb/milestones`. A complete compressed copy and the extracted database coexist during restore. In the December run, the final compressed write arrived at 08:48:24 UTC after a 06:46:35 UTC start. A separate verifier checked all 1,996,070,612,924 bytes in 1,300 seconds at 1.43 GiB/s. The live extractor started at 09:15:09 UTC from the file whose SHA-256 matched the published value.
+On the new VM run `bash init-gce-disks.sh "$instance"`. It requires the expected GCE instance name and sixteen blank, unmounted 375 GiB devices with Google local-SSD names. It creates a striped Btrfs filesystem mounted at `/mnt/zevm-expb`. Install `aria2` and `zstd`, then run `bash restore-nethermind.sh` as the benchmark user. The origin returned HTTP 206 with the correct content range. Keep `archive_sha256.py` beside the restore script. The download uses eight parallel requests. The verifier reads ahead from NVMe into a bounded queue, hashes every byte in file order and checks the published SHA-256 before extraction. It logs progress every minute. The restore script records UTC milestones. Check the host's `restore.log` when redirecting output there, and `/mnt/zevm-expb/milestones`. A complete compressed copy and the extracted database coexist during restore. In the December run, the final compressed write arrived at 08:48:24 UTC after a 06:46:35 UTC start. A separate verifier checked all 1,996,070,612,924 bytes in 1,300 seconds at 1.43 GiB/s. Extraction ran from 09:15:09 to 10:40:22 UTC, taking 1 h 25 min 13 s. Stock Nethermind recovered from block 26,032,429 to 26,032,570 and shut down cleanly. The runner sealed the parent at 10:42:12 UTC. It released the compressed download after the first round verified all 128 headers on reopening.
 
 Nethermind 2.3.0 accepts `--Init.BaseDbPath /absolute/database/path` alongside `--config mainnet_archive --FlatDb.Enabled true --FlatDb.HistoryEnabled true`. We verified on a fresh database that it creates the `flat`, `flatHistory`, `headers` and `blocks` directories directly inside that path. The pinned archive has a single top-level `mainnet_archive/` prefix, which the extraction step removes. Keep RPC and peer listeners on loopback. After the last run, retain verification records and samples on the builder and delete the temporary instance. Local SSD contents disappear upon deletion.
 
@@ -94,6 +94,22 @@ taskset -c 6,7 "$t/env/bin/python" "$t/gce-round.py" \
 ```
 
 For ZEVM select `zevm-parent`, a fresh output directory, `start-zevm.sh`, `--client zevm` and ports 18546 and 18552. Each run requires a read-only Btrfs parent. The driver records the kernel, CPU affinity and SHA-256 of the executable actually serving RPC, and waits for the expected head after reopening. The driver makes a writable clone, applies the same CPU and memory limits, and restricts client networking to loopback. On the dedicated EPYC 7B13, CPUs 0–5 are six different physical cores and CPUs 6–7 run k6. When requested, the driver resets the host page cache before starting the node. The first 16 payloads warm the client for the 112 measured payloads. Immediately after k6 exits the driver requests a graceful shutdown, records elapsed time through process exit, reopens the same database, and verifies all canonical headers. The restart latency is reported separately. A successful run writes `expb/verified.json`. We exercised this lifecycle on fresh clones with Nethermind and with both ordinary and JIT-enabled ZEVM.
+
+## Verified Ethereum mainnet reference
+
+Stock Nethermind 2.3.0 ran three times from fresh clones of the sealed mainnet parent. The harness cleared the OS page cache before each process started and sent 16 warmup blocks followed by the same 112 measured blocks. All three runs verified every one of the 128 headers and the corresponding state and receipts roots after a clean restart.
+
+| Run | Payload import | Forkchoice | Measured replay | Throughput |
+| --- | ---: | ---: | ---: | ---: |
+| 1 | 19.360 s | 0.396 s | 20.143 s | 175.38 Mgas/s |
+| 2 | 20.322 s | 0.405 s | 21.124 s | 167.24 Mgas/s |
+| 3 | 20.284 s | 0.395 s | 21.075 s | 167.63 Mgas/s |
+
+Block 26,032,598 took the longest in every run, at 407–443 ms. It used 59.89 million gas across 1,125 transactions. The measured window totals 3,532,682,422 gas and 31,812 transactions. Replay elapsed time includes both Engine calls and driver overhead. The per-block file records the verified-result digest and binary identity for each run. [Per-block timings and receipts](nethermind-mainnet-reference.json)
+
+![Latency across three cold-start mainnet replays and the gas used by each measured block](../../../docs/public/diagrams/replay/nethermind-mainnet-reference.png)
+
+To redraw the figure from this directory with Matplotlib and NumPy installed, use `python3 render_mainnet_reference.py nethermind-mainnet-reference.json /tmp/nethermind-mainnet-reference`. It writes a PNG and a vector PDF.
 
 ## Verification status
 
