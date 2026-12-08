@@ -14,6 +14,7 @@ import uuid
 import run
 import client_exit
 import perf_profile
+import parity
 
 
 def call(*args):
@@ -145,6 +146,7 @@ def main(args):
         args.client_pid = start(fixture["first"] - 1)
         exe = Path("/proc") / str(args.client_pid) / "exe"
         settings = {
+            "benchmarkHost": parity.host_settings(args.client_pid, parent),
             "clientExecutable": os.readlink(exe),
             "kernel": os_type,
             "client": args.client,
