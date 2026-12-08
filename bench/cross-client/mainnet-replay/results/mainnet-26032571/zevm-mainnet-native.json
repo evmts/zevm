@@ -1,0 +1,4971 @@
+{
+  "scope": "112 measured mainnet blocks of the instrumented ZEVM replay. Kernel-mode CPU and blocked time do not generate cpu-clock:u samples.",
+  "canonical": {
+    "parent": "0xd8a3eead3e57449522dff4a2cbb4a9c3a05fff803003bdf16e9dd8e4e591c710",
+    "parentStateRoot": "0xf4f911f5b6c8c55ee1d49b81bdda3faac48c02381a779325018d9ee47e59dbe3",
+    "tip": "0xf24c5069bf6f8abf9f2004488784e001a10d397d8154d74f290325d1a5b40fd3",
+    "tipStateRoot": "0x9188df1c308641a67a9446d4180a97f87c0190426250fa50aecd8da7ef5f4389",
+    "tipReceiptsRoot": "0x6071bb59ab8c07cab98ff6dc8149ca026cb03013580e282bcebde9ec859cd96b",
+    "verifiedHeaders": 128
+  },
+  "sourceExecutable": "1485450d7a9404f9bd997aad7f5e0ee916f65ed5c44ddbbca4129eed28cfa8d3",
+  "sourceDigest": {
+    "sourcePerfSha256": "d587c6c4d379280824b4b1b69db0b21ffd4383ef3cd4a921cf4798f734287f12",
+    "mappedBinary": "/mnt/zevm-expb/tools/candidate7-symbols/zig-out/bin/zevm",
+    "executableSha256": "1485450d7a9404f9bd997aad7f5e0ee916f65ed5c44ddbbca4129eed28cfa8d3",
+    "clockAttributesSha256": "b50cf46f3e07644e399c2d2ca62084afeeb321dbd29d94b4b04798ea858f06ff",
+    "symbolizedGzipSha256": "7d81e3ac32ffb8d3347efdb9913208fea6e111982170c8999451ba738684a08a",
+    "weightedSymbolizedGzipSha256": "9f1c56a2dad7790e17fe7a4725e48b522f60843b080b0677787d4dd22b1388a1",
+    "sampleHeaders": 51748
+  },
+  "measurement": {
+    "client": "zevm",
+    "measuredBlocks": 112,
+    "measuredWallSeconds": 41.911417394,
+    "insideSamples": 208,
+    "clockResidualNs": 12600,
+    "processCpu": {
+      "minimumSeconds": 110.91,
+      "maximumSeconds": 111.69
+    },
+    "processClockTicksPerSecond": 100
+  },
+  "measuredProcessIoBounds": {
+    "storageReadBytes": {
+      "minimum": 5084393472,
+      "maximum": 5136760832
+    },
+    "storageWriteBytes": {
+      "minimum": 2074185728,
+      "maximum": 2087923712
+    },
+    "cpuPressureSomeUs": {
+      "minimum": 1024671,
+      "maximum": 1029062
+    },
+    "cpuPressureFullUs": {
+      "minimum": 138577,
+      "maximum": 140069
+    },
+    "ioPressureSomeUs": {
+      "minimum": 8856199,
+      "maximum": 8954083
+    },
+    "ioPressureFullUs": {
+      "minimum": 7776204,
+      "maximum": 7863947
+    },
+    "memoryPressureSomeUs": {
+      "minimum": 21457,
+      "maximum": 21898
+    },
+    "memoryPressureFullUs": {
+      "minimum": 18913,
+      "maximum": 19353
+    }
+  },
+  "timeMonotonicNs": [
+    28118615750700,
+    28160527168094
+  ],
+  "warmupOrSetupSamplesExcluded": 6184,
+  "postMeasurementSamplesExcluded": 204,
+  "edgeUncertaintyNs": 12600,
+  "edgeUncertainSamples": 0,
+  "betweenIterationSamples": 1,
+  "measuredSamples": 45360,
+  "sourceClassifications": "Family is the first known subsystem in the ordered full-stack classifier (see family); caller identity is the OS TID in the active native interval; other actors require matching native stack frames. Unrelated background CPU can overlap a request.",
+  "sampleUnit": "Recorded cpu-clock:u sample counts and kernel-reported user CPU sample periods in ns. A sample is assigned to the interval containing its timestamp.",
+  "categories": {
+    "LSM compaction": {
+      "samples": 18775,
+      "periodNs": 37625250200
+    },
+    "LSM read path": {
+      "samples": 16367,
+      "periodNs": 32799598936
+    },
+    "EVM execution and host": {
+      "samples": 3788,
+      "periodNs": 7591182304
+    },
+    "Other or unresolved": {
+      "samples": 1549,
+      "periodNs": 3104208392
+    },
+    "Other LSM path": {
+      "samples": 1296,
+      "periodNs": 2597194368
+    },
+    "Trie and state commitments": {
+      "samples": 1288,
+      "periodNs": 2581162304
+    },
+    "Transaction sender recovery": {
+      "samples": 773,
+      "periodNs": 1549098184
+    },
+    "Prefetch and speculation": {
+      "samples": 423,
+      "periodNs": 847695384
+    },
+    "Other cryptography": {
+      "samples": 398,
+      "periodNs": 797595184
+    },
+    "Foreground LSM maintenance": {
+      "samples": 375,
+      "periodNs": 751503000
+    },
+    "EVM precompiles": {
+      "samples": 328,
+      "periodNs": 657314624
+    }
+  },
+  "inclusiveStackSignatures": {
+    "LSM merge key comparison": {
+      "LSM compaction": {
+        "samples": 16373,
+        "periodNs": 32811622984
+      },
+      "LSM read path": {
+        "samples": 919,
+        "periodNs": 1841683352
+      },
+      "Other LSM path": {
+        "samples": 304,
+        "periodNs": 609218432
+      },
+      "Foreground LSM maintenance": {
+        "samples": 86,
+        "periodNs": 172344688
+      }
+    },
+    "LSM CRC32C": {
+      "LSM compaction": {
+        "samples": 3505,
+        "periodNs": 7024048040
+      },
+      "LSM read path": {
+        "samples": 2882,
+        "periodNs": 5775551056
+      },
+      "Other LSM path": {
+        "samples": 510,
+        "periodNs": 1022044080
+      },
+      "Foreground LSM maintenance": {
+        "samples": 258,
+        "periodNs": 517034064
+      }
+    },
+    "LSM Bloom lookup": {
+      "LSM read path": {
+        "samples": 7957,
+        "periodNs": 15945891656
+      },
+      "LSM compaction": {
+        "samples": 124,
+        "periodNs": 248496992
+      },
+      "Foreground LSM maintenance": {
+        "samples": 4,
+        "periodNs": 8016032
+      }
+    },
+    "Sender signatures": {
+      "Transaction sender recovery": {
+        "samples": 773,
+        "periodNs": 1549098184
+      }
+    },
+    "SLOAD or SSTORE handler": {
+      "LSM read path": {
+        "samples": 8383,
+        "periodNs": 16799599064
+      },
+      "EVM execution and host": {
+        "samples": 561,
+        "periodNs": 1124248488
+      },
+      "Other LSM path": {
+        "samples": 4,
+        "periodNs": 8016032
+      }
+    },
+    "Keccak permutation": {
+      "EVM execution and host": {
+        "samples": 1764,
+        "periodNs": 3535070112
+      },
+      "Trie and state commitments": {
+        "samples": 542,
+        "periodNs": 1086172336
+      },
+      "Other cryptography": {
+        "samples": 353,
+        "periodNs": 707414824
+      },
+      "Prefetch and speculation": {
+        "samples": 119,
+        "periodNs": 238476952
+      },
+      "Transaction sender recovery": {
+        "samples": 41,
+        "periodNs": 82164328
+      }
+    },
+    "Speculative transaction worker": {
+      "LSM read path": {
+        "samples": 206,
+        "periodNs": 412825648
+      },
+      "Prefetch and speculation": {
+        "samples": 149,
+        "periodNs": 298597192
+      },
+      "EVM execution and host": {
+        "samples": 128,
+        "periodNs": 256513024
+      }
+    },
+    "ECRECOVER precompile": {
+      "EVM precompiles": {
+        "samples": 213,
+        "periodNs": 426853704
+      }
+    },
+    "ModExp precompile": {
+      "EVM precompiles": {
+        "samples": 4,
+        "periodNs": 8016032
+      }
+    },
+    "BN254 precompile": {
+      "EVM precompiles": {
+        "samples": 103,
+        "periodNs": 206412824
+      }
+    }
+  },
+  "roles": {
+    "Compaction path": {
+      "samples": 18352,
+      "periodNs": 36777554816
+    },
+    "Speculative transaction path": {
+      "samples": 7178,
+      "periodNs": 14384769424
+    },
+    "Calling thread": {
+      "samples": 6481,
+      "periodNs": 12987975848
+    },
+    "Other thread": {
+      "samples": 3017,
+      "periodNs": 6046092136
+    },
+    "Background persistence": {
+      "samples": 2831,
+      "periodNs": 5673346648
+    },
+    "Prefetch path": {
+      "samples": 2326,
+      "periodNs": 4661322608
+    },
+    "Other executor helper": {
+      "samples": 2082,
+      "periodNs": 4172344656
+    },
+    "Trie calculation": {
+      "samples": 1412,
+      "periodNs": 2829659296
+    },
+    "Outside instrumented Engine stages": {
+      "samples": 939,
+      "periodNs": 1881763512
+    },
+    "Sender recovery": {
+      "samples": 741,
+      "periodNs": 1484969928
+    },
+    "Between measured iterations": {
+      "samples": 1,
+      "periodNs": 2004008
+    }
+  },
+  "roleCategories": {
+    "Outside instrumented Engine stages": {
+      "LSM compaction": {
+        "samples": 423,
+        "periodNs": 847695384
+      },
+      "LSM read path": {
+        "samples": 339,
+        "periodNs": 679358712
+      },
+      "Other or unresolved": {
+        "samples": 125,
+        "periodNs": 250501000
+      },
+      "Trie and state commitments": {
+        "samples": 41,
+        "periodNs": 82164328
+      },
+      "Other LSM path": {
+        "samples": 10,
+        "periodNs": 20040080
+      },
+      "Other cryptography": {
+        "samples": 1,
+        "periodNs": 2004008
+      }
+    },
+    "Background persistence": {
+      "LSM read path": {
+        "samples": 1535,
+        "periodNs": 3076152280
+      },
+      "Other LSM path": {
+        "samples": 1177,
+        "periodNs": 2358717416
+      },
+      "Other or unresolved": {
+        "samples": 119,
+        "periodNs": 238476952
+      }
+    },
+    "Calling thread": {
+      "LSM read path": {
+        "samples": 3192,
+        "periodNs": 6396793536
+      },
+      "EVM execution and host": {
+        "samples": 1555,
+        "periodNs": 3116232440
+      },
+      "Other or unresolved": {
+        "samples": 442,
+        "periodNs": 885771536
+      },
+      "Foreground LSM maintenance": {
+        "samples": 375,
+        "periodNs": 751503000
+      },
+      "Other cryptography": {
+        "samples": 314,
+        "periodNs": 629258512
+      },
+      "Trie and state commitments": {
+        "samples": 264,
+        "periodNs": 529058112
+      },
+      "Prefetch and speculation": {
+        "samples": 109,
+        "periodNs": 218436872
+      },
+      "EVM precompiles": {
+        "samples": 103,
+        "periodNs": 206412824
+      },
+      "Other LSM path": {
+        "samples": 95,
+        "periodNs": 190380760
+      },
+      "Transaction sender recovery": {
+        "samples": 32,
+        "periodNs": 64128256
+      }
+    },
+    "Sender recovery": {
+      "Transaction sender recovery": {
+        "samples": 741,
+        "periodNs": 1484969928
+      }
+    },
+    "Compaction path": {
+      "LSM compaction": {
+        "samples": 18352,
+        "periodNs": 36777554816
+      }
+    },
+    "Prefetch path": {
+      "LSM read path": {
+        "samples": 2179,
+        "periodNs": 4366733432
+      },
+      "Prefetch and speculation": {
+        "samples": 146,
+        "periodNs": 292585168
+      },
+      "Other LSM path": {
+        "samples": 1,
+        "periodNs": 2004008
+      }
+    },
+    "Other thread": {
+      "EVM execution and host": {
+        "samples": 1869,
+        "periodNs": 3745490952
+      },
+      "Other or unresolved": {
+        "samples": 834,
+        "periodNs": 1671342672
+      },
+      "EVM precompiles": {
+        "samples": 225,
+        "periodNs": 450901800
+      },
+      "Other cryptography": {
+        "samples": 83,
+        "periodNs": 166332664
+      },
+      "Other LSM path": {
+        "samples": 6,
+        "periodNs": 12024048
+      }
+    },
+    "Speculative transaction path": {
+      "LSM read path": {
+        "samples": 6661,
+        "periodNs": 13348697288
+      },
+      "EVM execution and host": {
+        "samples": 364,
+        "periodNs": 729458912
+      },
+      "Prefetch and speculation": {
+        "samples": 149,
+        "periodNs": 298597192
+      },
+      "Other LSM path": {
+        "samples": 4,
+        "periodNs": 8016032
+      }
+    },
+    "Other executor helper": {
+      "LSM read path": {
+        "samples": 1409,
+        "periodNs": 2823647272
+      },
+      "Trie and state commitments": {
+        "samples": 623,
+        "periodNs": 1248496984
+      },
+      "Other or unresolved": {
+        "samples": 29,
+        "periodNs": 58116232
+      },
+      "Prefetch and speculation": {
+        "samples": 19,
+        "periodNs": 38076152
+      },
+      "Other LSM path": {
+        "samples": 2,
+        "periodNs": 4008016
+      }
+    },
+    "Trie calculation": {
+      "LSM read path": {
+        "samples": 1051,
+        "periodNs": 2106212408
+      },
+      "Trie and state commitments": {
+        "samples": 360,
+        "periodNs": 721442880
+      },
+      "Other LSM path": {
+        "samples": 1,
+        "periodNs": 2004008
+      }
+    },
+    "Between measured iterations": {
+      "LSM read path": {
+        "samples": 1,
+        "periodNs": 2004008
+      }
+    }
+  },
+  "nativeStageRoles": {
+    "ordered_transactions / Compaction path": {
+      "samples": 8734,
+      "periodNs": 17503005872
+    },
+    "ordered_transactions / Speculative transaction path": {
+      "samples": 7178,
+      "periodNs": 14384769424
+    },
+    "compute_state_root / Compaction path": {
+      "samples": 6713,
+      "periodNs": 13452905704
+    },
+    "ordered_transactions / Calling thread": {
+      "samples": 4705,
+      "periodNs": 9428857640
+    },
+    "ordered_transactions / Other thread": {
+      "samples": 3017,
+      "periodNs": 6046092136
+    },
+    "ordered_transactions / Background persistence": {
+      "samples": 2465,
+      "periodNs": 4939879720
+    },
+    "ordered_transactions / Prefetch path": {
+      "samples": 2273,
+      "periodNs": 4555110184
+    },
+    "np_stage_block / Compaction path": {
+      "samples": 2204,
+      "periodNs": 4416833632
+    },
+    "compute_state_root / Other executor helper": {
+      "samples": 1967,
+      "periodNs": 3941883736
+    },
+    "compute_state_root / Trie calculation": {
+      "samples": 1412,
+      "periodNs": 2829659296
+    },
+    "compute_state_root / Calling thread": {
+      "samples": 960,
+      "periodNs": 1923847680
+    },
+    "join_planner_senders / Sender recovery": {
+      "samples": 740,
+      "periodNs": 1482965920
+    },
+    "np_stage_block / Calling thread": {
+      "samples": 518,
+      "periodNs": 1038076144
+    },
+    "join_planner_senders / Compaction path": {
+      "samples": 220,
+      "periodNs": 440881760
+    },
+    "join_planner_senders / Background persistence": {
+      "samples": 195,
+      "periodNs": 390781560
+    },
+    "fc_write_durable_pointers / Compaction path": {
+      "samples": 92,
+      "periodNs": 184368736
+    },
+    "ordered_transactions / Other executor helper": {
+      "samples": 78,
+      "periodNs": 156312624
+    },
+    "fc_apply_head / Compaction path": {
+      "samples": 72,
+      "periodNs": 144288576
+    },
+    "fc_apply_head / Calling thread": {
+      "samples": 71,
+      "periodNs": 142284568
+    },
+    "fc_persist_policy / Compaction path": {
+      "samples": 69,
+      "periodNs": 138276552
+    },
+    "drain_helpers / Compaction path": {
+      "samples": 63,
+      "periodNs": 126252504
+    },
+    "capture_indexes / Compaction path": {
+      "samples": 48,
+      "periodNs": 96192384
+    },
+    "np_materialize / Background persistence": {
+      "samples": 47,
+      "periodNs": 94188376
+    },
+    "fc_persist_policy / Calling thread": {
+      "samples": 44,
+      "periodNs": 88176352
+    },
+    "compute_state_root / Background persistence": {
+      "samples": 44,
+      "periodNs": 88176352
+    },
+    "start_speculation / Background persistence": {
+      "samples": 43,
+      "periodNs": 86172344
+    },
+    "start_speculation / Compaction path": {
+      "samples": 42,
+      "periodNs": 84168336
+    },
+    "np_materialize / Compaction path": {
+      "samples": 41,
+      "periodNs": 82164328
+    },
+    "capture_indexes / Calling thread": {
+      "samples": 33,
+      "periodNs": 66132264
+    },
+    "np_materialize / Calling thread": {
+      "samples": 31,
+      "periodNs": 62124248
+    },
+    "start_speculation / Calling thread": {
+      "samples": 31,
+      "periodNs": 62124248
+    },
+    "join_planner_senders / Calling thread": {
+      "samples": 30,
+      "periodNs": 60120240
+    },
+    "post_execution / Compaction path": {
+      "samples": 29,
+      "periodNs": 58116232
+    },
+    "join_planner_senders / Other executor helper": {
+      "samples": 27,
+      "periodNs": 54108216
+    },
+    "start_speculation / Prefetch path": {
+      "samples": 26,
+      "periodNs": 52104208
+    },
+    "post_execution / Calling thread": {
+      "samples": 22,
+      "periodNs": 44088176
+    },
+    "schedule_prewarm / Background persistence": {
+      "samples": 20,
+      "periodNs": 40080160
+    },
+    "schedule_prewarm / Compaction path": {
+      "samples": 16,
+      "periodNs": 32064128
+    },
+    "join_planner_senders / Prefetch path": {
+      "samples": 15,
+      "periodNs": 30060120
+    },
+    "schedule_prewarm / Calling thread": {
+      "samples": 13,
+      "periodNs": 26052104
+    },
+    "drain_helpers / Calling thread": {
+      "samples": 13,
+      "periodNs": 26052104
+    },
+    "prepare_transactions / Background persistence": {
+      "samples": 12,
+      "periodNs": 24048096
+    },
+    "schedule_prewarm / Prefetch path": {
+      "samples": 12,
+      "periodNs": 24048096
+    },
+    "prepare_transactions / Calling thread": {
+      "samples": 8,
+      "periodNs": 16032064
+    },
+    "prepare_transactions / Compaction path": {
+      "samples": 7,
+      "periodNs": 14028056
+    },
+    "schedule_prewarm / Other executor helper": {
+      "samples": 6,
+      "periodNs": 12024048
+    },
+    "np_stage_block / Background persistence": {
+      "samples": 4,
+      "periodNs": 8016032
+    },
+    "validate_commitments / Calling thread": {
+      "samples": 2,
+      "periodNs": 4008016
+    },
+    "np_preflight / Compaction path": {
+      "samples": 1,
+      "periodNs": 2004008
+    },
+    "validate_commitments / Compaction path": {
+      "samples": 1,
+      "periodNs": 2004008
+    },
+    "prepare_transactions / Other executor helper": {
+      "samples": 1,
+      "periodNs": 2004008
+    },
+    "drain_helpers / Other executor helper": {
+      "samples": 1,
+      "periodNs": 2004008
+    },
+    "post_execution / Other executor helper": {
+      "samples": 1,
+      "periodNs": 2004008
+    },
+    "start_speculation / Other executor helper": {
+      "samples": 1,
+      "periodNs": 2004008
+    },
+    "prepare_transactions / Sender recovery": {
+      "samples": 1,
+      "periodNs": 2004008
+    },
+    "drain_helpers / Background persistence": {
+      "samples": 1,
+      "periodNs": 2004008
+    }
+  },
+  "osThreads": {
+    "294543": {
+      "samples": 18775,
+      "periodNs": 37625250200
+    },
+    "294759": {
+      "samples": 6634,
+      "periodNs": 13294589072
+    },
+    "294545": {
+      "samples": 3405,
+      "periodNs": 6823647240
+    },
+    "294546": {
+      "samples": 3403,
+      "periodNs": 6819639224
+    },
+    "294547": {
+      "samples": 3399,
+      "periodNs": 6811623192
+    },
+    "294548": {
+      "samples": 3347,
+      "periodNs": 6707414776
+    },
+    "294544": {
+      "samples": 3200,
+      "periodNs": 6412825600
+    },
+    "294549": {
+      "samples": 3195,
+      "periodNs": 6402805560
+    },
+    "294375": {
+      "samples": 1,
+      "periodNs": 2004008
+    },
+    "294550": {
+      "samples": 1,
+      "periodNs": 2004008
+    }
+  },
+  "topLeaves": [
+    [
+      "mem.readInt",
+      9661
+    ],
+    [
+      "lsm.bloom.mayContainHash",
+      7425
+    ],
+    [
+      "hash.crc.impl.Crc\u27e8\u2026\u27e9.tableEntry",
+      5349
+    ],
+    [
+      "lsm.block.order",
+      2922
+    ],
+    [
+      "crypto.keccak_p.KeccakF\u27e8\u2026\u27e9.round",
+      2169
+    ],
+    [
+      "hash.crc.impl.Crc\u27e8\u2026\u27e9.update",
+      1806
+    ],
+    [
+      "lsm.version.MergeIterator.next",
+      1508
+    ],
+    [
+      "lsm.version.Source.current",
+      1484
+    ],
+    [
+      "lsm.block.load",
+      990
+    ],
+    [
+      "lsm.memtable.Node.precedes",
+      710
+    ],
+    [
+      "lsm.bloom.Probes.next",
+      660
+    ],
+    [
+      "math.rotl",
+      429
+    ],
+    [
+      "secp256k1_u128_accum_mul",
+      422
+    ],
+    [
+      "compiler_rt.memcpy.copyBlocks",
+      417
+    ],
+    [
+      "array_hash_map.Index\u27e8\u2026\u27e9.isEmpty",
+      290
+    ],
+    [
+      "lsm.block_cache.BlockCache.get",
+      275
+    ],
+    [
+      "array_hash_map.ArrayHashMapUnmanaged\u27e8\u2026\u27e9.getSlotByKey",
+      258
+    ],
+    [
+      "lsm.version.Version.get",
+      240
+    ],
+    [
+      "sort.partitionPoint",
+      240
+    ],
+    [
+      "heap.SmpAllocator.alloc",
+      216
+    ],
+    [
+      "__libc_pread",
+      201
+    ],
+    [
+      "math.order",
+      196
+    ],
+    [
+      "hash_map.HashMapUnmanaged\u27e8\u2026\u27e9.getIndex",
+      186
+    ],
+    [
+      "secp256k1_u128_rshift",
+      184
+    ],
+    [
+      "Thread.Mutex.FutexImpl.unlock",
+      182
+    ]
+  ],
+  "topInnermostFramesExact": [
+    [
+      "mem.readInt",
+      9661
+    ],
+    [
+      "lsm.bloom.mayContainHash",
+      7425
+    ],
+    [
+      "hash.crc.impl.Crc(u32,.{ .polynomial = 517762881, .initial = 4294967295, .reflect_input = true, .reflect_output = true, .xor_output = 4294967295 }).tableEntry",
+      5349
+    ],
+    [
+      "lsm.block.order",
+      2922
+    ],
+    [
+      "crypto.keccak_p.KeccakF(1600).round",
+      2169
+    ],
+    [
+      "hash.crc.impl.Crc(u32,.{ .polynomial = 517762881, .initial = 4294967295, .reflect_input = true, .reflect_output = true, .xor_output = 4294967295 }).update",
+      1806
+    ],
+    [
+      "lsm.version.MergeIterator.next",
+      1508
+    ],
+    [
+      "lsm.version.Source.current",
+      1484
+    ],
+    [
+      "lsm.block.load__anon_114334",
+      978
+    ],
+    [
+      "lsm.memtable.Node.precedes",
+      710
+    ],
+    [
+      "lsm.bloom.Probes.next",
+      660
+    ],
+    [
+      "secp256k1_u128_accum_mul",
+      422
+    ],
+    [
+      "compiler_rt.memcpy.copyBlocks",
+      417
+    ],
+    [
+      "array_hash_map.Index(u16).isEmpty",
+      287
+    ],
+    [
+      "lsm.block_cache.BlockCache.get",
+      275
+    ],
+    [
+      "array_hash_map.ArrayHashMapUnmanaged(lsm.block_cache.Key,*lsm.block_cache.Block,array_hash_map.AutoContext(lsm.block_cache.Key),true).getSlotByKey__anon_443610",
+      257
+    ],
+    [
+      "lsm.version.Version.get",
+      240
+    ],
+    [
+      "sort.partitionPoint__anon_333931",
+      240
+    ],
+    [
+      "heap.SmpAllocator.alloc",
+      216
+    ],
+    [
+      "__libc_pread",
+      201
+    ],
+    [
+      "secp256k1_u128_rshift",
+      184
+    ],
+    [
+      "Thread.Mutex.FutexImpl.unlock",
+      182
+    ],
+    [
+      "math.order__anon_116929",
+      177
+    ],
+    [
+      "lsm.sstable.Table.covers",
+      175
+    ],
+    [
+      "__KeccakF1600",
+      149
+    ],
+    [
+      "lsm.block_cache.BlockCache.lockShard",
+      128
+    ],
+    [
+      "compiler_rt.memcpy.copyForwards",
+      125
+    ],
+    [
+      "array_hash_map.ArrayHashMapUnmanaged(lsm.block_cache.Key,*lsm.block_cache.Block,array_hash_map.AutoContext(lsm.block_cache.Key),true).getIndexAdapted__anon_380319",
+      120
+    ],
+    [
+      "meta.eql__anon_443581",
+      115
+    ],
+    [
+      "bytecode.storage_plan_workspace.Workspace.constant",
+      100
+    ]
+  ],
+  "categoryChains": {
+    "LSM read path": [
+      [
+        "lsm.bloom.mayContainHash \u2192 lsm.sstable.Table.get \u2192 lsm.version.Version.get \u2192 lsm.native_flat_kv.NativeFlatKv.get \u2192 lsm.native_flat_kv.NativeFlatKv.getVTable \u2192 platform.kv.KvBackend.get",
+        6389
+      ],
+      [
+        "hash.crc.impl.Crc\u27e8\u2026\u27e9.tableEntry \u2192 hash.crc.impl.Crc\u27e8\u2026\u27e9.update \u2192 hash.crc.impl.Crc\u27e8\u2026\u27e9.hash \u2192 lsm.block.crc \u2192 lsm.block.checked \u2192 lsm.sstable.readBlock",
+        2197
+      ],
+      [
+        "lsm.bloom.mayContainHash \u2192 lsm.sstable.Table.get \u2192 lsm.version.Version.get \u2192 lsm.native_flat_kv.NativeFlatKv.get \u2192 lsm.native_flat_kv.NativeFlatKv.getVTable \u2192 prewarm.storage_lookahead.Lookahead.prefetch",
+        691
+      ],
+      [
+        "hash.crc.impl.Crc\u27e8\u2026\u27e9.update \u2192 hash.crc.impl.Crc\u27e8\u2026\u27e9.hash \u2192 lsm.block.crc \u2192 lsm.block.checked \u2192 lsm.sstable.readBlock \u2192 lsm.sstable.Table.read",
+        685
+      ]
+    ],
+    "LSM compaction": [
+      [
+        "mem.readInt \u2192 lsm.block.order \u2192 lsm.version.MergeIterator.next \u2192 lsm.compaction.Output.nextLive \u2192 lsm.compaction.Output.writeTable \u2192 lsm.compaction.writeTables",
+        9125
+      ],
+      [
+        "lsm.block.order \u2192 lsm.version.MergeIterator.next \u2192 lsm.compaction.Output.nextLive \u2192 lsm.compaction.Output.writeTable \u2192 lsm.compaction.writeTables \u2192 lsm.native_flat_kv.NativeFlatKv.compactBackgroundStep",
+        2380
+      ],
+      [
+        "lsm.version.MergeIterator.next \u2192 lsm.compaction.Output.nextLive \u2192 lsm.compaction.Output.writeTable \u2192 lsm.compaction.writeTables \u2192 lsm.native_flat_kv.NativeFlatKv.compactBackgroundStep \u2192 lsm.native_flat_kv.NativeFlatKv.compactorLoop",
+        1504
+      ],
+      [
+        "lsm.version.Source.current \u2192 lsm.version.MergeIterator.next \u2192 lsm.compaction.Output.nextLive \u2192 lsm.compaction.Output.writeTable \u2192 lsm.compaction.writeTables \u2192 lsm.native_flat_kv.NativeFlatKv.compactBackgroundStep",
+        1474
+      ]
+    ],
+    "Other or unresolved": [
+      [
+        "bytecode.storage_plan_workspace.Workspace.constant \u2192 bytecode.storage_plan_extract.Extractor.stepPush \u2192 bytecode.storage_plan_extract.Extractor.step \u2192 bytecode.storage_plan_extract.Extractor.runPath \u2192 bytecode.storage_plan_extract.extractWithLimits \u2192 bytecode.storage_plan_extract.extract",
+        67
+      ],
+      [
+        "heap.SmpAllocator.alloc \u2192 mem.Allocator.rawAlloc \u2192 mem.Allocator.allocBytesWithAlignment \u2192 mem.Allocator.allocWithSizeAndAlignment \u2192 mem.Allocator.allocAdvancedWithRetAddr \u2192 mem.Allocator.alloc",
+        59
+      ],
+      [
+        "bytecode.storage_plan_extract.Extractor.stepPush \u2192 bytecode.storage_plan_extract.Extractor.step \u2192 bytecode.storage_plan_extract.Extractor.runPath \u2192 bytecode.storage_plan_extract.extractWithLimits \u2192 bytecode.storage_plan_extract.extract",
+        51
+      ],
+      [
+        "bytecode.storage_plan_extract.Extractor.step \u2192 bytecode.storage_plan_extract.Extractor.runPath \u2192 bytecode.storage_plan_extract.extractWithLimits \u2192 bytecode.storage_plan_extract.extract",
+        50
+      ]
+    ],
+    "Transaction sender recovery": [
+      [
+        "secp256k1_u128_accum_mul \u2192 secp256k1_fe_mul_inner \u2192 secp256k1_fe_impl_mul \u2192 secp256k1_gej_add_ge_var \u2192 secp256k1_ecmult_strauss_wnaf \u2192 secp256k1_ecmult",
+        65
+      ],
+      [
+        "secp256k1_u128_accum_mul \u2192 secp256k1_fe_mul_inner \u2192 secp256k1_fe_impl_mul \u2192 secp256k1_gej_double \u2192 secp256k1_gej_double_var \u2192 secp256k1_ecmult_strauss_wnaf",
+        60
+      ],
+      [
+        "secp256k1_u128_accum_mul \u2192 secp256k1_fe_sqr_inner \u2192 secp256k1_fe_impl_sqr \u2192 secp256k1_gej_double \u2192 secp256k1_gej_double_var \u2192 secp256k1_ecmult_strauss_wnaf",
+        56
+      ],
+      [
+        "secp256k1_u128_accum_mul \u2192 secp256k1_fe_sqr_inner \u2192 secp256k1_fe_impl_sqr \u2192 secp256k1_fe_sqrt \u2192 secp256k1_ge_set_xquad \u2192 secp256k1_ge_set_xo_var",
+        44
+      ]
+    ],
+    "Other LSM path": [
+      [
+        "hash.crc.impl.Crc\u27e8\u2026\u27e9.tableEntry \u2192 hash.crc.impl.Crc\u27e8\u2026\u27e9.update \u2192 lsm.wal.saltedCrc \u2192 lsm.wal.Wal.append \u2192 lsm.native_flat_kv.NativeFlatKv.commit \u2192 lsm.native_flat_kv.NativeFlatKv.exclusively",
+        362
+      ],
+      [
+        "lsm.memtable.Node.precedes \u2192 lsm.memtable.Memtable.search \u2192 lsm.memtable.Memtable.link \u2192 lsm.native_flat_kv.NativeFlatKv.commit \u2192 lsm.native_flat_kv.NativeFlatKv.exclusively \u2192 lsm.native_flat_kv.NativeFlatKv.writeVTable",
+        227
+      ],
+      [
+        "hash.crc.impl.Crc\u27e8\u2026\u27e9.update \u2192 lsm.wal.saltedCrc \u2192 lsm.wal.Wal.append \u2192 lsm.native_flat_kv.NativeFlatKv.commit \u2192 lsm.native_flat_kv.NativeFlatKv.exclusively \u2192 lsm.native_flat_kv.NativeFlatKv.writeVTable",
+        148
+      ],
+      [
+        "mem.readInt \u2192 lsm.block.order \u2192 lsm.memtable.Node.precedes \u2192 lsm.memtable.Memtable.search \u2192 lsm.memtable.Memtable.link \u2192 lsm.native_flat_kv.NativeFlatKv.commit",
+        143
+      ]
+    ],
+    "Prefetch and speculation": [
+      [
+        "crypto.keccak_p.KeccakF\u27e8\u2026\u27e9.round \u2192 crypto.keccak_p.KeccakF\u27e8\u2026\u27e9.permuteR \u2192 crypto.keccak_p.KeccakF\u27e8\u2026\u27e9.extractBytes \u2192 crypto.keccak_p.State\u27e8\u2026\u27e9.squeeze \u2192 crypto.sha3.Keccak\u27e8\u2026\u27e9.final \u2192 crypto.sha3.Keccak\u27e8\u2026\u27e9.hash",
+        77
+      ],
+      [
+        "bytecode.storage_plan_workspace.Workspace.reset \u2192 bytecode.storage_plan_extract.extractWithLimits \u2192 bytecode.storage_plan_extract.extract \u2192 prewarm.storage_lookahead.Lookahead.planTx \u2192 prewarm.storage_lookahead.Lookahead.runPlanner \u2192 platform.native.executor.NativeExecutor.runClaimed",
+        30
+      ],
+      [
+        "math.rotl \u2192 crypto.keccak_p.KeccakF\u27e8\u2026\u27e9.round \u2192 crypto.keccak_p.KeccakF\u27e8\u2026\u27e9.permuteR \u2192 crypto.keccak_p.KeccakF\u27e8\u2026\u27e9.extractBytes \u2192 crypto.keccak_p.State\u27e8\u2026\u27e9.squeeze \u2192 crypto.sha3.Keccak\u27e8\u2026\u27e9.final",
+        20
+      ],
+      [
+        "crypto.keccak_p.KeccakF\u27e8\u2026\u27e9.round \u2192 crypto.keccak_p.KeccakF\u27e8\u2026\u27e9.permuteR \u2192 crypto.keccak_p.State\u27e8\u2026\u27e9.absorb \u2192 crypto.keccak_p.State\u27e8\u2026\u27e9.pad \u2192 crypto.sha3.Keccak\u27e8\u2026\u27e9.final \u2192 crypto.sha3.Keccak\u27e8\u2026\u27e9.hash",
+        13
+      ]
+    ],
+    "EVM execution and host": [
+      [
+        "crypto.keccak_p.KeccakF\u27e8\u2026\u27e9.round \u2192 crypto.keccak_p.KeccakF\u27e8\u2026\u27e9.permuteR \u2192 crypto.keccak_p.State\u27e8\u2026\u27e9.absorb \u2192 crypto.keccak_p.State\u27e8\u2026\u27e9.pad \u2192 crypto.sha3.Keccak\u27e8\u2026\u27e9.final \u2192 crypto.sha3.Keccak\u27e8\u2026\u27e9.hash",
+        1294
+      ],
+      [
+        "math.rotl \u2192 crypto.keccak_p.KeccakF\u27e8\u2026\u27e9.round \u2192 crypto.keccak_p.KeccakF\u27e8\u2026\u27e9.permuteR \u2192 crypto.keccak_p.State\u27e8\u2026\u27e9.absorb \u2192 crypto.keccak_p.State\u27e8\u2026\u27e9.pad \u2192 crypto.sha3.Keccak\u27e8\u2026\u27e9.final",
+        239
+      ],
+      [
+        "crypto.keccak_p.KeccakF\u27e8\u2026\u27e9.round \u2192 crypto.keccak_p.KeccakF\u27e8\u2026\u27e9.permuteR \u2192 crypto.keccak_p.KeccakF\u27e8\u2026\u27e9.extractBytes \u2192 crypto.keccak_p.State\u27e8\u2026\u27e9.squeeze \u2192 crypto.sha3.Keccak\u27e8\u2026\u27e9.final \u2192 crypto.sha3.Keccak\u27e8\u2026\u27e9.hash",
+        154
+      ],
+      [
+        "compiler_rt.memcpy.copyBlocks \u2192 compiler_rt.memcpy.copyBlocksAlignedSource \u2192 compiler_rt.memcpy.copyForwards \u2192 memcpy \u2192 storage.code_pad.dupe \u2192 frame.baseline_interpreter.BaselineInterpreter\u27e8\u2026\u27e9.ensureSentinel",
+        123
+      ]
+    ],
+    "Other cryptography": [
+      [
+        "__KeccakF1600",
+        149
+      ],
+      [
+        "crypto.keccak_p.KeccakF\u27e8\u2026\u27e9.round \u2192 crypto.keccak_p.KeccakF\u27e8\u2026\u27e9.permuteR \u2192 crypto.keccak_p.State\u27e8\u2026\u27e9.absorb \u2192 crypto.keccak_p.State\u27e8\u2026\u27e9.pad \u2192 crypto.sha3.Keccak\u27e8\u2026\u27e9.final \u2192 crypto.sha3.Keccak\u27e8\u2026\u27e9.hash",
+        88
+      ],
+      [
+        "crypto.keccak_p.KeccakF\u27e8\u2026\u27e9.round \u2192 crypto.keccak_p.KeccakF\u27e8\u2026\u27e9.permuteR \u2192 crypto.keccak_p.KeccakF\u27e8\u2026\u27e9.extractBytes \u2192 crypto.keccak_p.State\u27e8\u2026\u27e9.squeeze \u2192 crypto.sha3.Keccak\u27e8\u2026\u27e9.final \u2192 crypto.sha3.Keccak\u27e8\u2026\u27e9.hash",
+        70
+      ],
+      [
+        "math.rotl \u2192 crypto.keccak_p.KeccakF\u27e8\u2026\u27e9.round \u2192 crypto.keccak_p.KeccakF\u27e8\u2026\u27e9.permuteR \u2192 crypto.keccak_p.KeccakF\u27e8\u2026\u27e9.extractBytes \u2192 crypto.keccak_p.State\u27e8\u2026\u27e9.squeeze \u2192 crypto.sha3.Keccak\u27e8\u2026\u27e9.final",
+        22
+      ]
+    ],
+    "Trie and state commitments": [
+      [
+        "crypto.keccak_p.KeccakF\u27e8\u2026\u27e9.round \u2192 crypto.keccak_p.KeccakF\u27e8\u2026\u27e9.permuteR \u2192 crypto.keccak_p.State\u27e8\u2026\u27e9.absorb \u2192 crypto.keccak_p.State\u27e8\u2026\u27e9.pad \u2192 crypto.sha3.Keccak\u27e8\u2026\u27e9.final \u2192 crypto.sha3.Keccak\u27e8\u2026\u27e9.hash",
+        299
+      ],
+      [
+        "crypto.keccak_p.KeccakF\u27e8\u2026\u27e9.round \u2192 crypto.keccak_p.KeccakF\u27e8\u2026\u27e9.permuteR \u2192 crypto.keccak_p.KeccakF\u27e8\u2026\u27e9.extractBytes \u2192 crypto.keccak_p.State\u27e8\u2026\u27e9.squeeze \u2192 crypto.sha3.Keccak\u27e8\u2026\u27e9.final \u2192 crypto.sha3.Keccak\u27e8\u2026\u27e9.hash",
+        144
+      ],
+      [
+        "heap.SmpAllocator.alloc \u2192 mem.Allocator.rawAlloc \u2192 mem.Allocator.allocBytesWithAlignment \u2192 mem.Allocator.allocWithSizeAndAlignment \u2192 mem.Allocator.allocAdvancedWithRetAddr \u2192 mem.Allocator.alloc",
+        71
+      ],
+      [
+        "math.rotl \u2192 crypto.keccak_p.KeccakF\u27e8\u2026\u27e9.round \u2192 crypto.keccak_p.KeccakF\u27e8\u2026\u27e9.permuteR \u2192 crypto.keccak_p.State\u27e8\u2026\u27e9.absorb \u2192 crypto.keccak_p.State\u27e8\u2026\u27e9.pad \u2192 crypto.sha3.Keccak\u27e8\u2026\u27e9.final",
+        63
+      ]
+    ],
+    "EVM precompiles": [
+      [
+        "bn254.FpMont.mulCore \u2192 bn254.FpMont.mul \u2192 bn254.G1.double \u2192 bn254.G1.mulByInt \u2192 bn254.bn254Mul \u2192 bn254_mul.executeAtGas",
+        27
+      ],
+      [
+        "secp256k1_u128_accum_mul \u2192 secp256k1_fe_sqr_inner \u2192 secp256k1_fe_impl_sqr \u2192 secp256k1_gej_double \u2192 secp256k1_gej_double_var \u2192 secp256k1_ecmult_strauss_wnaf",
+        18
+      ],
+      [
+        "secp256k1_u128_accum_mul \u2192 secp256k1_fe_mul_inner \u2192 secp256k1_fe_impl_mul \u2192 secp256k1_gej_double \u2192 secp256k1_gej_double_var \u2192 secp256k1_ecmult_strauss_wnaf",
+        17
+      ],
+      [
+        "bn254.FpMont.squareCore \u2192 bn254.FpMont.square \u2192 bn254.G1.double \u2192 bn254.G1.mulByInt \u2192 bn254.bn254Mul \u2192 bn254_mul.executeAtGas",
+        15
+      ]
+    ],
+    "Foreground LSM maintenance": [
+      [
+        "hash.crc.impl.Crc\u27e8\u2026\u27e9.tableEntry \u2192 hash.crc.impl.Crc\u27e8\u2026\u27e9.update \u2192 hash.crc.impl.Crc\u27e8\u2026\u27e9.hash \u2192 lsm.block.crc \u2192 lsm.sstable.TableWriter.emit \u2192 lsm.sstable.TableWriter.finishBlock",
+        198
+      ],
+      [
+        "hash.crc.impl.Crc\u27e8\u2026\u27e9.update \u2192 hash.crc.impl.Crc\u27e8\u2026\u27e9.hash \u2192 lsm.block.crc \u2192 lsm.sstable.TableWriter.emit \u2192 lsm.sstable.TableWriter.finishBlock \u2192 lsm.sstable.TableWriter.add",
+        57
+      ],
+      [
+        "mem.eqlBytes \u2192 mem.eql \u2192 lsm.memtable.Iterator.advance \u2192 lsm.version.Source.advance \u2192 lsm.version.MergeIterator.advancePast \u2192 lsm.version.MergeIterator.next",
+        20
+      ],
+      [
+        "lsm.memtable.Iterator.advance \u2192 lsm.version.Source.advance \u2192 lsm.version.MergeIterator.advancePast \u2192 lsm.version.MergeIterator.next \u2192 lsm.compaction.Output.nextLive \u2192 lsm.compaction.Output.writeTable",
+        20
+      ]
+    ]
+  },
+  "orderedCallerChains": {
+    "LSM read path": [
+      [
+        "lsm.bloom.mayContainHash \u2192 lsm.sstable.Table.get \u2192 lsm.version.Version.get \u2192 lsm.native_flat_kv.NativeFlatKv.get \u2192 lsm.native_flat_kv.NativeFlatKv.getVTable \u2192 platform.kv.KvBackend.get",
+        1554
+      ],
+      [
+        "lsm.block.load \u2192 lsm.block.Cursor.next \u2192 lsm.block.View.seek \u2192 lsm.sstable.RunIterator.Level.enter \u2192 lsm.sstable.RunIterator.settle \u2192 lsm.sstable.RunIterator.init",
+        141
+      ],
+      [
+        "lsm.bloom.Probes.next \u2192 lsm.bloom.mayContainHash \u2192 lsm.sstable.Table.get \u2192 lsm.version.Version.get \u2192 lsm.native_flat_kv.NativeFlatKv.get \u2192 lsm.native_flat_kv.NativeFlatKv.getVTable",
+        96
+      ]
+    ],
+    "Other or unresolved": [
+      [
+        "__mulq_384",
+        9
+      ],
+      [
+        "storage.access_list.createAccessList\u27e8\u2026\u27e9.accessStorageSlotEntry",
+        7
+      ],
+      [
+        "node.runtime.materializeImportedBlock \u2192 node.runtime.NodeRuntime.importEnginePayloadBlock \u2192 rpc.dispatch_wiring.dispatchEngineMethod \u2192 rpc.dispatch_wiring.dispatchLocked \u2192 rpc.dispatch_wiring.dispatchMethod \u2192 rpc.dispatcher.dispatch",
+        5
+      ]
+    ],
+    "EVM execution and host": [
+      [
+        "crypto.keccak_p.KeccakF\u27e8\u2026\u27e9.round \u2192 crypto.keccak_p.KeccakF\u27e8\u2026\u27e9.permuteR \u2192 crypto.keccak_p.State\u27e8\u2026\u27e9.absorb \u2192 crypto.keccak_p.State\u27e8\u2026\u27e9.pad \u2192 crypto.sha3.Keccak\u27e8\u2026\u27e9.final \u2192 crypto.sha3.Keccak\u27e8\u2026\u27e9.hash",
+        564
+      ],
+      [
+        "math.rotl \u2192 crypto.keccak_p.KeccakF\u27e8\u2026\u27e9.round \u2192 crypto.keccak_p.KeccakF\u27e8\u2026\u27e9.permuteR \u2192 crypto.keccak_p.State\u27e8\u2026\u27e9.absorb \u2192 crypto.keccak_p.State\u27e8\u2026\u27e9.pad \u2192 crypto.sha3.Keccak\u27e8\u2026\u27e9.final",
+        100
+      ],
+      [
+        "crypto.keccak_p.KeccakF\u27e8\u2026\u27e9.round \u2192 crypto.keccak_p.KeccakF\u27e8\u2026\u27e9.permuteR \u2192 crypto.keccak_p.KeccakF\u27e8\u2026\u27e9.extractBytes \u2192 crypto.keccak_p.State\u27e8\u2026\u27e9.squeeze \u2192 crypto.sha3.Keccak\u27e8\u2026\u27e9.final \u2192 crypto.sha3.Keccak\u27e8\u2026\u27e9.hash",
+        47
+      ]
+    ],
+    "Prefetch and speculation": [
+      [
+        "os.linux.x86_64.syscall4 \u2192 os.linux.futex_4arg \u2192 Thread.Futex.LinuxImpl.wait \u2192 Thread.Futex.wait \u2192 Thread.Futex.Deadline.wait \u2192 Thread.Condition.FutexImpl.wait",
+        5
+      ],
+      [
+        "hash_map.HashMapUnmanaged\u27e8\u2026\u27e9.Iterator.next \u2192 speculation.install.installStorage \u2192 speculation.install.installWrites \u2192 speculation.commit.installAtomically \u2192 speculation.commit.tryAccept \u2192 node.import_speculation.BlockSpeculation.accept",
+        4
+      ],
+      [
+        "speculation.install.installStorage \u2192 speculation.install.installWrites \u2192 speculation.commit.installAtomically \u2192 speculation.commit.tryAccept \u2192 node.import_speculation.BlockSpeculation.accept \u2192 node.runtime.materializeImportedBlock",
+        3
+      ]
+    ],
+    "Other cryptography": [
+      [
+        "__KeccakF1600",
+        69
+      ],
+      [
+        "crypto.keccak_p.KeccakF\u27e8\u2026\u27e9.round \u2192 crypto.keccak_p.KeccakF\u27e8\u2026\u27e9.permuteR \u2192 crypto.keccak_p.KeccakF\u27e8\u2026\u27e9.extractBytes \u2192 crypto.keccak_p.State\u27e8\u2026\u27e9.squeeze \u2192 crypto.sha3.Keccak\u27e8\u2026\u27e9.final \u2192 crypto.sha3.Keccak\u27e8\u2026\u27e9.hash",
+        32
+      ],
+      [
+        "crypto.keccak_p.KeccakF\u27e8\u2026\u27e9.round \u2192 crypto.keccak_p.KeccakF\u27e8\u2026\u27e9.permuteR \u2192 crypto.keccak_p.State\u27e8\u2026\u27e9.absorb \u2192 crypto.keccak_p.State\u27e8\u2026\u27e9.pad \u2192 crypto.sha3.Keccak\u27e8\u2026\u27e9.final \u2192 crypto.sha3.Keccak\u27e8\u2026\u27e9.hash",
+        27
+      ]
+    ],
+    "Trie and state commitments": [
+      [
+        "crypto.keccak_p.KeccakF\u27e8\u2026\u27e9.round \u2192 crypto.keccak_p.KeccakF\u27e8\u2026\u27e9.permuteR \u2192 crypto.keccak_p.State\u27e8\u2026\u27e9.absorb \u2192 crypto.keccak_p.State\u27e8\u2026\u27e9.pad \u2192 crypto.sha3.Keccak\u27e8\u2026\u27e9.final \u2192 crypto.sha3.Keccak\u27e8\u2026\u27e9.hash",
+        2
+      ],
+      [
+        "compiler_rt.memcpy.copyForwards \u2192 memcpy \u2192 ordered_trie.writeRlpString \u2192 ordered_trie.appendRlpString \u2192 ordered_trie.OrderedTrieBuilder.add \u2192 ordered_trie.IndexTrieBuilder.append",
+        1
+      ],
+      [
+        "crypto.keccak_p.KeccakF\u27e8\u2026\u27e9.round \u2192 crypto.keccak_p.KeccakF\u27e8\u2026\u27e9.permuteR \u2192 crypto.keccak_p.KeccakF\u27e8\u2026\u27e9.extractBytes \u2192 crypto.keccak_p.State\u27e8\u2026\u27e9.squeeze \u2192 crypto.sha3.Keccak\u27e8\u2026\u27e9.final \u2192 crypto.sha3.Keccak\u27e8\u2026\u27e9.hash",
+        1
+      ]
+    ],
+    "EVM precompiles": [
+      [
+        "secp256k1_u128_accum_mul \u2192 secp256k1_fe_mul_inner \u2192 secp256k1_fe_impl_mul \u2192 secp256k1_gej_add_ge_var \u2192 secp256k1_ecmult_strauss_wnaf \u2192 secp256k1_ecmult",
+        7
+      ],
+      [
+        "secp256k1_u128_accum_mul \u2192 secp256k1_fe_sqr_inner \u2192 secp256k1_fe_impl_sqr \u2192 secp256k1_gej_double \u2192 secp256k1_gej_double_var \u2192 secp256k1_ecmult_strauss_wnaf",
+        7
+      ],
+      [
+        "bn254.FpMont.mulCore \u2192 bn254.FpMont.mul \u2192 bn254.G1.double \u2192 bn254.G1.mulByInt \u2192 bn254.bn254Mul \u2192 bn254_mul.executeAtGas",
+        7
+      ]
+    ],
+    "Other LSM path": [
+      [
+        "array_list.Aligned\u27e8\u2026\u27e9.ensureTotalCapacity \u2192 array_list.Aligned\u27e8\u2026\u27e9.addOne \u2192 array_list.Aligned\u27e8\u2026\u27e9.append \u2192 preprocessor.dispatch.Preprocessor\u27e8\u2026\u27e9.emitBlock \u2192 frame.block_schedule.BlockSchedule\u27e8\u2026\u27e9.publish.2 \u2192 frame.block_schedule.BlockSchedule\u27e8\u2026\u27e9.revisit.2",
+        1
+      ],
+      [
+        "lsm.sstable.RunIterator.init \u2192 platform.kv.KvBackend.get \u2192 flat.flat_db.FlatDb.getStorageByHash \u2192 flat.flat_db.FlatDb.getStorage \u2192 fullnode.state_backend.FlatStateBackend.getStorageVTable \u2192 StateBackend.StateBackend.getStorage",
+        1
+      ]
+    ],
+    "Transaction sender recovery": [
+      [
+        "node.sender_recovery.Overlapped.errorAt \u2192 node.runtime.PreparedTransactions.recoveryErrorAt \u2192 node.runtime.materializeImportedBlock \u2192 node.runtime.NodeRuntime.importEnginePayloadBlock \u2192 rpc.dispatch_wiring.dispatchEngineMethod \u2192 rpc.dispatch_wiring.dispatchLocked",
+        2
+      ]
+    ]
+  },
+  "stageCallerChains": {
+    "prepare_transactions": [
+      [
+        "transaction_encoding.decodeRlpPayloadFields \u2192 transaction_encoding.decodeTypedPayloadFields \u2192 transaction_encoding.decodeEip1559Envelope \u2192 transaction_encoding.decodeEnvelope \u2192 node.runtime.decodeImportedTransaction \u2192 node.runtime.PreparedTransactions.init",
+        3
+      ],
+      [
+        "transaction_encoding.decodeEnvelope \u2192 node.runtime.decodeImportedTransaction \u2192 node.runtime.PreparedTransactions.init \u2192 node.runtime.materializeImportedBlock \u2192 node.runtime.NodeRuntime.importEnginePayloadBlock \u2192 rpc.dispatch_wiring.dispatchEngineMethod",
+        1
+      ],
+      [
+        "math.cast \u2192 transaction_encoding.rlpStringToU64 \u2192 transaction_encoding.decodeEip1559Envelope \u2192 transaction_encoding.decodeEnvelope \u2192 node.runtime.decodeImportedTransaction \u2192 node.runtime.PreparedTransactions.init",
+        1
+      ],
+      [
+        "transaction_encoding.decodeEip1559Envelope \u2192 transaction_encoding.decodeEnvelope \u2192 node.runtime.decodeImportedTransaction \u2192 node.runtime.PreparedTransactions.init \u2192 node.runtime.materializeImportedBlock \u2192 node.runtime.NodeRuntime.importEnginePayloadBlock",
+        1
+      ]
+    ],
+    "ordered_transactions": [
+      [
+        "lsm.bloom.mayContainHash \u2192 lsm.sstable.Table.get \u2192 lsm.version.Version.get \u2192 lsm.native_flat_kv.NativeFlatKv.get \u2192 lsm.native_flat_kv.NativeFlatKv.getVTable \u2192 platform.kv.KvBackend.get",
+        1554
+      ],
+      [
+        "crypto.keccak_p.KeccakF\u27e8\u2026\u27e9.round \u2192 crypto.keccak_p.KeccakF\u27e8\u2026\u27e9.permuteR \u2192 crypto.keccak_p.State\u27e8\u2026\u27e9.absorb \u2192 crypto.keccak_p.State\u27e8\u2026\u27e9.pad \u2192 crypto.sha3.Keccak\u27e8\u2026\u27e9.final \u2192 crypto.sha3.Keccak\u27e8\u2026\u27e9.hash",
+        593
+      ],
+      [
+        "lsm.block.load \u2192 lsm.block.Cursor.next \u2192 lsm.block.View.seek \u2192 lsm.sstable.RunIterator.Level.enter \u2192 lsm.sstable.RunIterator.settle \u2192 lsm.sstable.RunIterator.init",
+        141
+      ],
+      [
+        "math.rotl \u2192 crypto.keccak_p.KeccakF\u27e8\u2026\u27e9.round \u2192 crypto.keccak_p.KeccakF\u27e8\u2026\u27e9.permuteR \u2192 crypto.keccak_p.State\u27e8\u2026\u27e9.absorb \u2192 crypto.keccak_p.State\u27e8\u2026\u27e9.pad \u2192 crypto.sha3.Keccak\u27e8\u2026\u27e9.final",
+        110
+      ]
+    ],
+    "compute_state_root": [
+      [
+        "hash.crc.impl.Crc\u27e8\u2026\u27e9.tableEntry \u2192 hash.crc.impl.Crc\u27e8\u2026\u27e9.update \u2192 hash.crc.impl.Crc\u27e8\u2026\u27e9.hash \u2192 lsm.block.crc \u2192 lsm.block.checked \u2192 lsm.sstable.readBlock",
+        247
+      ],
+      [
+        "heap.SmpAllocator.alloc \u2192 mem.Allocator.rawAlloc \u2192 mem.Allocator.allocBytesWithAlignment \u2192 mem.Allocator.allocWithSizeAndAlignment \u2192 mem.Allocator.allocAdvancedWithRetAddr \u2192 mem.Allocator.alloc",
+        84
+      ],
+      [
+        "hash.crc.impl.Crc\u27e8\u2026\u27e9.update \u2192 hash.crc.impl.Crc\u27e8\u2026\u27e9.hash \u2192 lsm.block.crc \u2192 lsm.block.checked \u2192 lsm.sstable.readBlock \u2192 lsm.sstable.Table.read",
+        77
+      ],
+      [
+        "crypto.keccak_p.KeccakF\u27e8\u2026\u27e9.round \u2192 crypto.keccak_p.KeccakF\u27e8\u2026\u27e9.permuteR \u2192 crypto.keccak_p.KeccakF\u27e8\u2026\u27e9.extractBytes \u2192 crypto.keccak_p.State\u27e8\u2026\u27e9.squeeze \u2192 crypto.sha3.Keccak\u27e8\u2026\u27e9.final \u2192 crypto.sha3.Keccak\u27e8\u2026\u27e9.hash",
+        55
+      ]
+    ],
+    "np_stage_block": [
+      [
+        "hash.crc.impl.Crc\u27e8\u2026\u27e9.tableEntry \u2192 hash.crc.impl.Crc\u27e8\u2026\u27e9.update \u2192 hash.crc.impl.Crc\u27e8\u2026\u27e9.hash \u2192 lsm.block.crc \u2192 lsm.sstable.TableWriter.emit \u2192 lsm.sstable.TableWriter.finishBlock",
+        198
+      ],
+      [
+        "hash.crc.impl.Crc\u27e8\u2026\u27e9.update \u2192 hash.crc.impl.Crc\u27e8\u2026\u27e9.hash \u2192 lsm.block.crc \u2192 lsm.sstable.TableWriter.emit \u2192 lsm.sstable.TableWriter.finishBlock \u2192 lsm.sstable.TableWriter.add",
+        57
+      ],
+      [
+        "hash.crc.impl.Crc\u27e8\u2026\u27e9.tableEntry \u2192 hash.crc.impl.Crc\u27e8\u2026\u27e9.update \u2192 lsm.wal.saltedCrc \u2192 lsm.wal.Wal.append \u2192 lsm.native_flat_kv.NativeFlatKv.commit \u2192 lsm.native_flat_kv.NativeFlatKv.exclusively",
+        53
+      ],
+      [
+        "crypto.keccak_p.KeccakF\u27e8\u2026\u27e9.round \u2192 crypto.keccak_p.KeccakF\u27e8\u2026\u27e9.permuteR \u2192 crypto.keccak_p.State\u27e8\u2026\u27e9.absorb \u2192 crypto.keccak_p.State\u27e8\u2026\u27e9.pad \u2192 crypto.sha3.Keccak\u27e8\u2026\u27e9.final \u2192 crypto.sha3.Keccak\u27e8\u2026\u27e9.hash",
+        22
+      ]
+    ],
+    "fc_apply_head": [
+      [
+        "crypto.keccak_p.KeccakF\u27e8\u2026\u27e9.round \u2192 crypto.keccak_p.KeccakF\u27e8\u2026\u27e9.permuteR \u2192 crypto.keccak_p.State\u27e8\u2026\u27e9.absorb \u2192 crypto.keccak_p.State\u27e8\u2026\u27e9.pad \u2192 crypto.sha3.Keccak\u27e8\u2026\u27e9.final \u2192 crypto.sha3.Keccak\u27e8\u2026\u27e9.hash",
+        36
+      ],
+      [
+        "crypto.keccak_p.KeccakF\u27e8\u2026\u27e9.round \u2192 crypto.keccak_p.KeccakF\u27e8\u2026\u27e9.permuteR \u2192 crypto.keccak_p.KeccakF\u27e8\u2026\u27e9.extractBytes \u2192 crypto.keccak_p.State\u27e8\u2026\u27e9.squeeze \u2192 crypto.sha3.Keccak\u27e8\u2026\u27e9.final \u2192 crypto.sha3.Keccak\u27e8\u2026\u27e9.hash",
+        7
+      ],
+      [
+        "lsm.memtable.Node.precedes \u2192 lsm.memtable.Memtable.search \u2192 lsm.memtable.Memtable.link \u2192 lsm.native_flat_kv.NativeFlatKv.commit \u2192 lsm.native_flat_kv.NativeFlatKv.exclusively \u2192 lsm.native_flat_kv.NativeFlatKv.writeVTable",
+        6
+      ],
+      [
+        "math.rotl \u2192 crypto.keccak_p.KeccakF\u27e8\u2026\u27e9.round \u2192 crypto.keccak_p.KeccakF\u27e8\u2026\u27e9.permuteR \u2192 crypto.keccak_p.State\u27e8\u2026\u27e9.absorb \u2192 crypto.keccak_p.State\u27e8\u2026\u27e9.pad \u2192 crypto.sha3.Keccak\u27e8\u2026\u27e9.final",
+        5
+      ]
+    ],
+    "np_materialize": [
+      [
+        "lsm.bloom.mayContainHash \u2192 lsm.sstable.Table.get \u2192 lsm.version.Version.get \u2192 lsm.native_flat_kv.NativeFlatKv.get \u2192 lsm.native_flat_kv.NativeFlatKv.getVTable \u2192 platform.kv.KvBackend.get",
+        14
+      ],
+      [
+        "array_hash_map.Index\u27e8\u2026\u27e9.isEmpty \u2192 array_hash_map.ArrayHashMapUnmanaged\u27e8\u2026\u27e9.getSlotByKey \u2192 array_hash_map.ArrayHashMapUnmanaged\u27e8\u2026\u27e9.getIndexWithHeaderGeneric \u2192 array_hash_map.ArrayHashMapUnmanaged\u27e8\u2026\u27e9.getIndexAdapted \u2192 array_hash_map.ArrayHashMapUnmanaged\u27e8\u2026\u27e9.getAdapted \u2192 array_hash_map.ArrayHashMapUnmanaged\u27e8\u2026\u27e9.getContext",
+        2
+      ],
+      [
+        "__mmap \u2192 posix.mmap \u2192 heap.PageAllocator.map \u2192 oom_latch.OomLatch.alloc \u2192 heap.arena_allocator.ArenaAllocator.createNode \u2192 heap.arena_allocator.ArenaAllocator.alloc",
+        1
+      ],
+      [
+        "oom_latch.OomLatch.alloc \u2192 compiled_code.CodeCache.compileAndInsert \u2192 frame.Frame\u27e8\u2026\u27e9.execute \u2192 evm.Evm\u27e8\u2026\u27e9.executeTopMessage \u2192 evm.Evm\u27e8\u2026\u27e9.executeTransaction \u2192 evm.Evm\u27e8\u2026\u27e9.callWithBytecodeOverride",
+        1
+      ]
+    ],
+    "post_execution": [
+      [
+        "lsm.bloom.mayContainHash \u2192 lsm.sstable.Table.get \u2192 lsm.version.Version.get \u2192 lsm.native_flat_kv.NativeFlatKv.get \u2192 lsm.native_flat_kv.NativeFlatKv.getVTable \u2192 platform.kv.KvBackend.get",
+        2
+      ],
+      [
+        "block_builder.appendDepositRequests \u2192 block_builder.extractDepositRequestsFrom \u2192 block_builder.collectBlockExecutionRequestsWithOptions \u2192 node.runtime.materializeImportedBlock \u2192 node.runtime.NodeRuntime.importEnginePayloadBlock \u2192 rpc.dispatch_wiring.dispatchEngineMethod",
+        2
+      ],
+      [
+        "lsm.block.order \u2192 lsm.sstable.compareMax \u2192 sort.lowerBound.S.predicate \u2192 sort.partitionPoint \u2192 sort.lowerBound \u2192 lsm.sstable.lowerBound",
+        2
+      ],
+      [
+        "hash.wyhash.Wyhash.final2 \u2192 hash.wyhash.Wyhash.hash \u2192 hash_map.getAutoHashFn__struct_328305.hash \u2192 hash_map.HashMapUnmanaged\u27e8\u2026\u27e9.getIndex \u2192 hash_map.HashMapUnmanaged\u27e8\u2026\u27e9.getAdapted \u2192 hash_map.HashMapUnmanaged\u27e8\u2026\u27e9.getContext",
+        1
+      ]
+    ],
+    "join_planner_senders": [
+      [
+        "secp256k1_u128_accum_mul \u2192 secp256k1_fe_sqr_inner \u2192 secp256k1_fe_impl_sqr \u2192 secp256k1_gej_double \u2192 secp256k1_gej_double_var \u2192 secp256k1_ecmult_strauss_wnaf",
+        5
+      ],
+      [
+        "secp256k1_u128_accum_mul \u2192 secp256k1_fe_mul_inner \u2192 secp256k1_fe_impl_mul \u2192 secp256k1_gej_add_ge_var \u2192 secp256k1_ecmult_strauss_wnaf \u2192 secp256k1_ecmult",
+        4
+      ],
+      [
+        "secp256k1_u128_accum_mul \u2192 secp256k1_fe_sqr_inner \u2192 secp256k1_fe_impl_sqr \u2192 secp256k1_fe_sqrt \u2192 secp256k1_ge_set_xquad \u2192 secp256k1_ge_set_xo_var",
+        3
+      ],
+      [
+        "crypto.keccak_p.KeccakF\u27e8\u2026\u27e9.round \u2192 crypto.keccak_p.KeccakF\u27e8\u2026\u27e9.permuteR \u2192 crypto.keccak_p.State\u27e8\u2026\u27e9.absorb \u2192 crypto.sha3.Keccak\u27e8\u2026\u27e9.update \u2192 transaction_encoding.hashRlpBytes \u2192 transaction_encoding.typedSigningHash",
+        3
+      ]
+    ],
+    "schedule_prewarm": [
+      [
+        "atomic.Value\u27e8\u2026\u27e9.store \u2192 prewarm.hint_table.HintTable.reset \u2192 prewarm.storage_lookahead.Lookahead.beginBlock \u2192 node.runtime_full.lookaheadBegin \u2192 node.runtime.startBlockPrewarm \u2192 node.runtime.materializeImportedBlock",
+        6
+      ],
+      [
+        "mem.readInt \u2192 hash.wyhash.Wyhash.read \u2192 hash.wyhash.Wyhash.round \u2192 hash.wyhash.Wyhash.update \u2192 hash.auto_hash.hash",
+        2
+      ],
+      [
+        "node.runtime_full.lookaheadBegin \u2192 node.runtime.startBlockPrewarm \u2192 node.runtime.materializeImportedBlock \u2192 node.runtime.NodeRuntime.importEnginePayloadBlock \u2192 rpc.dispatch_wiring.dispatchEngineMethod \u2192 rpc.dispatch_wiring.dispatchLocked",
+        1
+      ],
+      [
+        "meta.eql \u2192 hash_map.getAutoEqlFn__struct_351800.eql \u2192 hash_map.HashMapUnmanaged\u27e8\u2026\u27e9.getOrPutAssumeCapacityAdapted \u2192 hash_map.HashMapUnmanaged\u27e8\u2026\u27e9.getOrPutContextAdapted \u2192 hash_map.HashMapUnmanaged\u27e8\u2026\u27e9.getOrPutContext \u2192 prewarm.prewarmer.addUniqueAddr",
+        1
+      ]
+    ],
+    "capture_indexes": [
+      [
+        "hash_map.HashMapUnmanaged\u27e8\u2026\u27e9.getOrPutAssumeCapacityAdapted \u2192 hash_map.HashMapUnmanaged\u27e8\u2026\u27e9.getOrPutContextAdapted \u2192 hash_map.HashMapUnmanaged\u27e8\u2026\u27e9.getOrPutContext \u2192 hash_map.HashMapUnmanaged\u27e8\u2026\u27e9.getOrPut \u2192 state_diff.captureStorage \u2192 state_diff.capture",
+        4
+      ],
+      [
+        "hash_map.HashMapUnmanaged\u27e8\u2026\u27e9.getIndex \u2192 hash_map.HashMapUnmanaged\u27e8\u2026\u27e9.getAdapted \u2192 hash_map.HashMapUnmanaged\u27e8\u2026\u27e9.getContext \u2192 hash_map.HashMap\u27e8\u2026\u27e9.get \u2192 StateCache.StorageCache.get \u2192 state_diff.captureStorage",
+        4
+      ],
+      [
+        "hash_map.HashMapUnmanaged\u27e8\u2026\u27e9.getIndex \u2192 hash_map.HashMapUnmanaged\u27e8\u2026\u27e9.containsAdapted \u2192 hash_map.HashMapUnmanaged\u27e8\u2026\u27e9.containsContext \u2192 hash_map.HashMapUnmanaged\u27e8\u2026\u27e9.putAssumeCapacityNoClobberContext \u2192 hash_map.HashMapUnmanaged\u27e8\u2026\u27e9.grow \u2192 hash_map.HashMapUnmanaged\u27e8\u2026\u27e9.getOrPutContextAdapted",
+        3
+      ],
+      [
+        "array_list.Aligned\u27e8\u2026\u27e9.append \u2192 state_diff.captureStorage \u2192 state_diff.capture \u2192 node.runtime.captureImportedBlock \u2192 node.runtime.materializeImportedBlock \u2192 node.runtime.NodeRuntime.importEnginePayloadBlock",
+        2
+      ]
+    ],
+    "fc_persist_policy": [
+      [
+        "heap.SmpAllocator.Thread.lock \u2192 heap.SmpAllocator.free \u2192 mem.Allocator.free \u2192 flat.layer.BlockLayer.freeTrieMap \u2192 flat.layer_tree.LayerTree.applyAdvance \u2192 flat.layer_tree.LayerTree.advanceInfallible",
+        8
+      ],
+      [
+        "heap.SmpAllocator.Thread.lock \u2192 heap.SmpAllocator.free \u2192 flat.layer.BlockLayer.freeTrieMap \u2192 flat.layer.BlockLayer.deinit \u2192 flat.layer_tree.LayerTree.applyAdvance \u2192 flat.layer_tree.LayerTree.advanceInfallible",
+        7
+      ],
+      [
+        "heap.SmpAllocator.Thread.lock \u2192 heap.SmpAllocator.free \u2192 flat.layer.BlockLayer.freeTrieMap \u2192 flat.layer_tree.LayerTree.applyAdvance \u2192 flat.layer_tree.LayerTree.advanceInfallible \u2192 flat.flat_db.FlatDb.publishInflight",
+        4
+      ],
+      [
+        "meta.eql \u2192 hash_map.getAutoEqlFn__struct_334112.eql \u2192 hash_map.HashMapUnmanaged\u27e8\u2026\u27e9.getIndex \u2192 hash_map.HashMapUnmanaged\u27e8\u2026\u27e9.fetchRemoveAdapted \u2192 hash_map.HashMapUnmanaged\u27e8\u2026\u27e9.fetchRemoveContext",
+        3
+      ]
+    ],
+    "start_speculation": [
+      [
+        "crypto.keccak_p.KeccakF\u27e8\u2026\u27e9.round \u2192 crypto.keccak_p.KeccakF\u27e8\u2026\u27e9.permuteR \u2192 crypto.keccak_p.State\u27e8\u2026\u27e9.absorb \u2192 crypto.keccak_p.State\u27e8\u2026\u27e9.pad \u2192 crypto.sha3.Keccak\u27e8\u2026\u27e9.final \u2192 crypto.sha3.Keccak\u27e8\u2026\u27e9.hash",
+        13
+      ],
+      [
+        "crypto.keccak_p.KeccakF\u27e8\u2026\u27e9.round \u2192 crypto.keccak_p.KeccakF\u27e8\u2026\u27e9.permuteR \u2192 crypto.keccak_p.KeccakF\u27e8\u2026\u27e9.extractBytes \u2192 crypto.keccak_p.State\u27e8\u2026\u27e9.squeeze \u2192 crypto.sha3.Keccak\u27e8\u2026\u27e9.final \u2192 crypto.sha3.Keccak\u27e8\u2026\u27e9.hash",
+        4
+      ],
+      [
+        "math.rotl \u2192 crypto.keccak_p.KeccakF\u27e8\u2026\u27e9.round \u2192 crypto.keccak_p.KeccakF\u27e8\u2026\u27e9.permuteR \u2192 crypto.keccak_p.State\u27e8\u2026\u27e9.absorb \u2192 crypto.keccak_p.State\u27e8\u2026\u27e9.pad \u2192 crypto.sha3.Keccak\u27e8\u2026\u27e9.final",
+        4
+      ],
+      [
+        "compiler_rt.memcpy.copyBlocks \u2192 compiler_rt.memcpy.copyBlocksAlignedSource \u2192 compiler_rt.memcpy.copyForwards \u2192 memcpy \u2192 node.import_speculation.BlockSpeculation.start \u2192 node.import_speculation.BlockSpeculation.begin",
+        3
+      ]
+    ],
+    "drain_helpers": [
+      [
+        "hash_map.HashMapUnmanaged\u27e8\u2026\u27e9.deallocate \u2192 hash_map.HashMapUnmanaged\u27e8\u2026\u27e9.deinit \u2192 hash_map.HashMap\u27e8\u2026\u27e9.deinit \u2192 JournaledState.JournaledState.deinit \u2192 StateManager.StateManager.deinit \u2192 speculation.session.Run.deinit",
+        2
+      ],
+      [
+        "hash_map.HashMapUnmanaged\u27e8\u2026\u27e9.deallocate \u2192 hash_map.HashMapUnmanaged\u27e8\u2026\u27e9.deinit \u2192 hash_map.HashMap\u27e8\u2026\u27e9.deinit \u2192 StateCache.StorageCache.deinit \u2192 JournaledState.JournaledState.deinit \u2192 StateManager.StateManager.deinit",
+        2
+      ],
+      [
+        "frame.block_schedule.BlockSchedule\u27e8\u2026\u27e9.deinit \u2192 evm_backend.ReusableEvm.deinit \u2192 node.import_speculation.BlockSpeculation.releaseWorkers \u2192 node.import_speculation.BlockSpeculation.end \u2192 node.runtime.materializeImportedBlock \u2192 node.runtime.NodeRuntime.importEnginePayloadBlock",
+        1
+      ],
+      [
+        "evm.Evm\u27e8\u2026\u27e9.DispatchCache.destroyEntry.4 \u2192 evm.Evm\u27e8\u2026\u27e9.DispatchCache.deinit.4 \u2192 evm.Evm\u27e8\u2026\u27e9.deinit.4 \u2192 guillotine_backend.ReusableEvm.deinit \u2192 evm_backend.ReusableEvm.deinit \u2192 node.import_speculation.BlockSpeculation.releaseWorkers",
+        1
+      ]
+    ],
+    "validate_commitments": [
+      [
+        "transaction_encoding.parseRlpItem \u2192 transaction_encoding.envelopeGasLimit \u2192 block_builder.validateBlock \u2192 node.runtime.materializeImportedBlock \u2192 node.runtime.NodeRuntime.importEnginePayloadBlock \u2192 rpc.dispatch_wiring.dispatchEngineMethod",
+        1
+      ],
+      [
+        "transaction_encoding.rlpStringToU256 \u2192 transaction_encoding.rlpStringToU64 \u2192 transaction_encoding.envelopeGasLimit \u2192 block_builder.validateBlock \u2192 node.runtime.materializeImportedBlock \u2192 node.runtime.NodeRuntime.importEnginePayloadBlock",
+        1
+      ]
+    ]
+  },
+  "stages": {
+    "np_preflight": {
+      "wallNs": 1331237,
+      "callerCpuNs": 1274876,
+      "callerSyncNs": 0,
+      "callerCounts": {},
+      "otherCounts": {
+        "LSM compaction": {
+          "samples": 1,
+          "periodNs": 2004008
+        }
+      }
+    },
+    "np_parent_state": {
+      "wallNs": 226379,
+      "callerCpuNs": 221302,
+      "callerSyncNs": 0,
+      "callerCounts": {},
+      "otherCounts": {}
+    },
+    "np_materialize": {
+      "wallNs": 35583435751,
+      "callerCpuNs": 14575416404,
+      "callerSyncNs": 0,
+      "callerCounts": {
+        "Other or unresolved": {
+          "samples": 368,
+          "periodNs": 737474944
+        },
+        "LSM read path": {
+          "samples": 3192,
+          "periodNs": 6396793536
+        },
+        "EVM execution and host": {
+          "samples": 1555,
+          "periodNs": 3116232440
+        },
+        "Prefetch and speculation": {
+          "samples": 109,
+          "periodNs": 218436872
+        },
+        "Trie and state commitments": {
+          "samples": 264,
+          "periodNs": 529058112
+        },
+        "Other cryptography": {
+          "samples": 222,
+          "periodNs": 444889776
+        },
+        "Transaction sender recovery": {
+          "samples": 32,
+          "periodNs": 64128256
+        },
+        "EVM precompiles": {
+          "samples": 103,
+          "periodNs": 206412824
+        },
+        "Other LSM path": {
+          "samples": 3,
+          "periodNs": 6012024
+        }
+      },
+      "otherCounts": {
+        "LSM read path": {
+          "samples": 12835,
+          "periodNs": 25721442680
+        },
+        "Transaction sender recovery": {
+          "samples": 741,
+          "periodNs": 1484969928
+        },
+        "LSM compaction": {
+          "samples": 15914,
+          "periodNs": 31891783312
+        },
+        "Other or unresolved": {
+          "samples": 982,
+          "periodNs": 1967935856
+        },
+        "Other LSM path": {
+          "samples": 1187,
+          "periodNs": 2378757496
+        },
+        "Prefetch and speculation": {
+          "samples": 314,
+          "periodNs": 629258512
+        },
+        "EVM execution and host": {
+          "samples": 2233,
+          "periodNs": 4474949864
+        },
+        "Other cryptography": {
+          "samples": 83,
+          "periodNs": 166332664
+        },
+        "Trie and state commitments": {
+          "samples": 983,
+          "periodNs": 1969939864
+        },
+        "EVM precompiles": {
+          "samples": 225,
+          "periodNs": 450901800
+        }
+      }
+    },
+    "np_stage_block": {
+      "wallNs": 4915688894,
+      "callerCpuNs": 1759632799,
+      "callerSyncNs": 265811534,
+      "callerCounts": {
+        "Other cryptography": {
+          "samples": 34,
+          "periodNs": 68136272
+        },
+        "Other LSM path": {
+          "samples": 81,
+          "periodNs": 162324648
+        },
+        "Other or unresolved": {
+          "samples": 28,
+          "periodNs": 56112224
+        },
+        "Foreground LSM maintenance": {
+          "samples": 375,
+          "periodNs": 751503000
+        }
+      },
+      "otherCounts": {
+        "LSM compaction": {
+          "samples": 2204,
+          "periodNs": 4416833632
+        },
+        "Other LSM path": {
+          "samples": 4,
+          "periodNs": 8016032
+        }
+      }
+    },
+    "prepare_transactions": {
+      "wallNs": 19246747,
+      "callerCpuNs": 19080108,
+      "callerSyncNs": 0,
+      "callerCounts": {
+        "Other or unresolved": {
+          "samples": 8,
+          "periodNs": 16032064
+        }
+      },
+      "otherCounts": {
+        "LSM read path": {
+          "samples": 12,
+          "periodNs": 24048096
+        },
+        "Other or unresolved": {
+          "samples": 1,
+          "periodNs": 2004008
+        },
+        "LSM compaction": {
+          "samples": 7,
+          "periodNs": 14028056
+        },
+        "Transaction sender recovery": {
+          "samples": 1,
+          "periodNs": 2004008
+        }
+      }
+    },
+    "join_planner_senders": {
+      "wallNs": 463310181,
+      "callerCpuNs": 86571070,
+      "callerSyncNs": 0,
+      "callerCounts": {
+        "Transaction sender recovery": {
+          "samples": 30,
+          "periodNs": 60120240
+        }
+      },
+      "otherCounts": {
+        "Transaction sender recovery": {
+          "samples": 740,
+          "periodNs": 1482965920
+        },
+        "LSM compaction": {
+          "samples": 220,
+          "periodNs": 440881760
+        },
+        "LSM read path": {
+          "samples": 200,
+          "periodNs": 400801600
+        },
+        "Trie and state commitments": {
+          "samples": 24,
+          "periodNs": 48096192
+        },
+        "Other or unresolved": {
+          "samples": 8,
+          "periodNs": 16032064
+        },
+        "Other LSM path": {
+          "samples": 5,
+          "periodNs": 10020040
+        }
+      }
+    },
+    "schedule_prewarm": {
+      "wallNs": 39848681,
+      "callerCpuNs": 39352400,
+      "callerSyncNs": 0,
+      "callerCounts": {
+        "Prefetch and speculation": {
+          "samples": 11,
+          "periodNs": 22044088
+        },
+        "Other or unresolved": {
+          "samples": 2,
+          "periodNs": 4008016
+        }
+      },
+      "otherCounts": {
+        "LSM compaction": {
+          "samples": 16,
+          "periodNs": 32064128
+        },
+        "LSM read path": {
+          "samples": 29,
+          "periodNs": 58116232
+        },
+        "Trie and state commitments": {
+          "samples": 6,
+          "periodNs": 12024048
+        },
+        "Prefetch and speculation": {
+          "samples": 3,
+          "periodNs": 6012024
+        }
+      }
+    },
+    "start_speculation": {
+      "wallNs": 82029884,
+      "callerCpuNs": 81794620,
+      "callerSyncNs": 0,
+      "callerCounts": {
+        "Prefetch and speculation": {
+          "samples": 30,
+          "periodNs": 60120240
+        },
+        "Other or unresolved": {
+          "samples": 1,
+          "periodNs": 2004008
+        }
+      },
+      "otherCounts": {
+        "Other or unresolved": {
+          "samples": 3,
+          "periodNs": 6012024
+        },
+        "LSM read path": {
+          "samples": 63,
+          "periodNs": 126252504
+        },
+        "LSM compaction": {
+          "samples": 42,
+          "periodNs": 84168336
+        },
+        "Other LSM path": {
+          "samples": 2,
+          "periodNs": 4008016
+        },
+        "Trie and state commitments": {
+          "samples": 1,
+          "periodNs": 2004008
+        },
+        "Prefetch and speculation": {
+          "samples": 1,
+          "periodNs": 2004008
+        }
+      }
+    },
+    "ordered_transactions": {
+      "wallNs": 19677541616,
+      "callerCpuNs": 10655992368,
+      "callerSyncNs": 0,
+      "callerCounts": {
+        "LSM read path": {
+          "samples": 2644,
+          "periodNs": 5298597152
+        },
+        "Other or unresolved": {
+          "samples": 155,
+          "periodNs": 310621240
+        },
+        "EVM execution and host": {
+          "samples": 1543,
+          "periodNs": 3092184344
+        },
+        "Prefetch and speculation": {
+          "samples": 57,
+          "periodNs": 114228456
+        },
+        "Other cryptography": {
+          "samples": 185,
+          "periodNs": 370741480
+        },
+        "Trie and state commitments": {
+          "samples": 14,
+          "periodNs": 28056112
+        },
+        "EVM precompiles": {
+          "samples": 103,
+          "periodNs": 206412824
+        },
+        "Other LSM path": {
+          "samples": 2,
+          "periodNs": 4008016
+        },
+        "Transaction sender recovery": {
+          "samples": 2,
+          "periodNs": 4008016
+        }
+      },
+      "otherCounts": {
+        "LSM compaction": {
+          "samples": 8734,
+          "periodNs": 17503005872
+        },
+        "Other LSM path": {
+          "samples": 1136,
+          "periodNs": 2276553088
+        },
+        "Prefetch and speculation": {
+          "samples": 310,
+          "periodNs": 621242480
+        },
+        "LSM read path": {
+          "samples": 10024,
+          "periodNs": 20088176192
+        },
+        "EVM execution and host": {
+          "samples": 2233,
+          "periodNs": 4474949864
+        },
+        "Other or unresolved": {
+          "samples": 956,
+          "periodNs": 1915831648
+        },
+        "Other cryptography": {
+          "samples": 83,
+          "periodNs": 166332664
+        },
+        "EVM precompiles": {
+          "samples": 225,
+          "periodNs": 450901800
+        },
+        "Trie and state commitments": {
+          "samples": 44,
+          "periodNs": 88176352
+        }
+      }
+    },
+    "drain_helpers": {
+      "wallNs": 131707528,
+      "callerCpuNs": 131573122,
+      "callerSyncNs": 0,
+      "callerCounts": {
+        "EVM execution and host": {
+          "samples": 2,
+          "periodNs": 4008016
+        },
+        "Prefetch and speculation": {
+          "samples": 11,
+          "periodNs": 22044088
+        }
+      },
+      "otherCounts": {
+        "LSM compaction": {
+          "samples": 63,
+          "periodNs": 126252504
+        },
+        "Trie and state commitments": {
+          "samples": 1,
+          "periodNs": 2004008
+        },
+        "Other LSM path": {
+          "samples": 1,
+          "periodNs": 2004008
+        }
+      }
+    },
+    "post_execution": {
+      "wallNs": 53997019,
+      "callerCpuNs": 54034759,
+      "callerSyncNs": 0,
+      "callerCounts": {
+        "LSM read path": {
+          "samples": 8,
+          "periodNs": 16032064
+        },
+        "Other or unresolved": {
+          "samples": 10,
+          "periodNs": 20040080
+        },
+        "EVM execution and host": {
+          "samples": 4,
+          "periodNs": 8016032
+        }
+      },
+      "otherCounts": {
+        "LSM compaction": {
+          "samples": 29,
+          "periodNs": 58116232
+        },
+        "Trie and state commitments": {
+          "samples": 1,
+          "periodNs": 2004008
+        }
+      }
+    },
+    "finish_receipts": {
+      "wallNs": 980501,
+      "callerCpuNs": 915414,
+      "callerSyncNs": 0,
+      "callerCounts": {},
+      "otherCounts": {}
+    },
+    "compute_state_root": {
+      "wallNs": 14908043393,
+      "callerCpuNs": 3326685292,
+      "callerSyncNs": 0,
+      "callerCounts": {
+        "LSM read path": {
+          "samples": 516,
+          "periodNs": 1034068128
+        },
+        "Trie and state commitments": {
+          "samples": 250,
+          "periodNs": 501002000
+        },
+        "Other or unresolved": {
+          "samples": 157,
+          "periodNs": 314629256
+        },
+        "Other cryptography": {
+          "samples": 37,
+          "periodNs": 74148296
+        }
+      },
+      "otherCounts": {
+        "LSM compaction": {
+          "samples": 6713,
+          "periodNs": 13452905704
+        },
+        "LSM read path": {
+          "samples": 2462,
+          "periodNs": 4933867696
+        },
+        "Trie and state commitments": {
+          "samples": 906,
+          "periodNs": 1815631248
+        },
+        "Other LSM path": {
+          "samples": 42,
+          "periodNs": 84168336
+        },
+        "Other or unresolved": {
+          "samples": 13,
+          "periodNs": 26052104
+        }
+      }
+    },
+    "validate_commitments": {
+      "wallNs": 5768522,
+      "callerCpuNs": 5622654,
+      "callerSyncNs": 0,
+      "callerCounts": {
+        "Other or unresolved": {
+          "samples": 2,
+          "periodNs": 4008016
+        }
+      },
+      "otherCounts": {
+        "LSM compaction": {
+          "samples": 1,
+          "periodNs": 2004008
+        }
+      }
+    },
+    "capture_indexes": {
+      "wallNs": 91738019,
+      "callerCpuNs": 91759554,
+      "callerSyncNs": 0,
+      "callerCounts": {
+        "Other or unresolved": {
+          "samples": 33,
+          "periodNs": 66132264
+        }
+      },
+      "otherCounts": {
+        "LSM compaction": {
+          "samples": 48,
+          "periodNs": 96192384
+        }
+      }
+    },
+    "fc_prepare_head": {
+      "wallNs": 425483,
+      "callerCpuNs": 368060,
+      "callerSyncNs": 0,
+      "callerCounts": {},
+      "otherCounts": {}
+    },
+    "fc_validate_ancestry": {
+      "wallNs": 297333,
+      "callerCpuNs": 293003,
+      "callerSyncNs": 0,
+      "callerCounts": {},
+      "otherCounts": {}
+    },
+    "fc_apply_head": {
+      "wallNs": 150495856,
+      "callerCpuNs": 150516586,
+      "callerSyncNs": 0,
+      "callerCounts": {
+        "Other LSM path": {
+          "samples": 11,
+          "periodNs": 22044088
+        },
+        "Other cryptography": {
+          "samples": 58,
+          "periodNs": 116232464
+        },
+        "Other or unresolved": {
+          "samples": 2,
+          "periodNs": 4008016
+        }
+      },
+      "otherCounts": {
+        "LSM compaction": {
+          "samples": 72,
+          "periodNs": 144288576
+        }
+      }
+    },
+    "fc_finalize": {
+      "wallNs": 336556993,
+      "callerCpuNs": 221407319,
+      "callerSyncNs": 197266169,
+      "callerCounts": {
+        "Other or unresolved": {
+          "samples": 44,
+          "periodNs": 88176352
+        }
+      },
+      "otherCounts": {
+        "LSM compaction": {
+          "samples": 161,
+          "periodNs": 322645288
+        }
+      }
+    },
+    "fc_write_durable_pointers": {
+      "wallNs": 199844558,
+      "callerCpuNs": 84821868,
+      "callerSyncNs": 197266169,
+      "callerCounts": {},
+      "otherCounts": {
+        "LSM compaction": {
+          "samples": 92,
+          "periodNs": 184368736
+        }
+      }
+    },
+    "fc_persist_policy": {
+      "wallNs": 136180017,
+      "callerCpuNs": 136096035,
+      "callerSyncNs": 0,
+      "callerCounts": {
+        "Other or unresolved": {
+          "samples": 44,
+          "periodNs": 88176352
+        }
+      },
+      "otherCounts": {
+        "LSM compaction": {
+          "samples": 69,
+          "periodNs": 138276552
+        }
+      }
+    }
+  },
+  "worst": [
+    {
+      "height": 26032612,
+      "hash": "0x345515eacd60613d9fe57b60de7c4a2d96a9fe0389b42da88b35d6b5b41290cb",
+      "newPayloadMs": 1845.846334,
+      "iterationMs": 1854.192603,
+      "samples": {
+        "LSM read path": {
+          "samples": 191,
+          "periodNs": 382765528
+        },
+        "LSM compaction": {
+          "samples": 833,
+          "periodNs": 1669338664
+        },
+        "Other or unresolved": {
+          "samples": 18,
+          "periodNs": 36072144
+        },
+        "Transaction sender recovery": {
+          "samples": 7,
+          "periodNs": 14028056
+        },
+        "Trie and state commitments": {
+          "samples": 21,
+          "periodNs": 42084168
+        },
+        "EVM execution and host": {
+          "samples": 53,
+          "periodNs": 106212424
+        },
+        "Other cryptography": {
+          "samples": 4,
+          "periodNs": 8016032
+        },
+        "Other LSM path": {
+          "samples": 13,
+          "periodNs": 26052104
+        },
+        "Prefetch and speculation": {
+          "samples": 8,
+          "periodNs": 16032064
+        },
+        "EVM precompiles": {
+          "samples": 2,
+          "periodNs": 4008016
+        },
+        "Foreground LSM maintenance": {
+          "samples": 126,
+          "periodNs": 252505008
+        }
+      },
+      "callerCategories": {
+        "Transaction sender recovery": {
+          "samples": 1,
+          "periodNs": 2004008
+        },
+        "EVM execution and host": {
+          "samples": 22,
+          "periodNs": 44088176
+        },
+        "LSM read path": {
+          "samples": 27,
+          "periodNs": 54108216
+        },
+        "Prefetch and speculation": {
+          "samples": 1,
+          "periodNs": 2004008
+        },
+        "Other cryptography": {
+          "samples": 3,
+          "periodNs": 6012024
+        },
+        "Other or unresolved": {
+          "samples": 3,
+          "periodNs": 6012024
+        },
+        "Trie and state commitments": {
+          "samples": 3,
+          "periodNs": 6012024
+        },
+        "Foreground LSM maintenance": {
+          "samples": 126,
+          "periodNs": 252505008
+        }
+      },
+      "otherCategories": {
+        "LSM compaction": {
+          "samples": 830,
+          "periodNs": 1663326640
+        },
+        "LSM read path": {
+          "samples": 161,
+          "periodNs": 322645288
+        },
+        "Transaction sender recovery": {
+          "samples": 6,
+          "periodNs": 12024048
+        },
+        "Trie and state commitments": {
+          "samples": 18,
+          "periodNs": 36072144
+        },
+        "Other or unresolved": {
+          "samples": 13,
+          "periodNs": 26052104
+        },
+        "Other cryptography": {
+          "samples": 1,
+          "periodNs": 2004008
+        },
+        "EVM execution and host": {
+          "samples": 31,
+          "periodNs": 62124248
+        },
+        "Other LSM path": {
+          "samples": 13,
+          "periodNs": 26052104
+        },
+        "Prefetch and speculation": {
+          "samples": 7,
+          "periodNs": 14028056
+        },
+        "EVM precompiles": {
+          "samples": 2,
+          "periodNs": 4008016
+        }
+      },
+      "stages": {
+        "np_preflight": {
+          "wallNs": 12320,
+          "callerCpuNs": 11741,
+          "callerCounts": {},
+          "otherCounts": {
+            "LSM compaction": {
+              "samples": 1,
+              "periodNs": 2004008
+            }
+          },
+          "callerSyncNs": 0
+        },
+        "np_parent_state": {
+          "wallNs": 2010,
+          "callerCpuNs": 1989,
+          "callerCounts": {},
+          "otherCounts": {},
+          "callerSyncNs": 0
+        },
+        "np_materialize": {
+          "wallNs": 355925848,
+          "callerCpuNs": 137430489,
+          "callerCounts": {
+            "Transaction sender recovery": {
+              "samples": 1,
+              "periodNs": 2004008
+            },
+            "EVM execution and host": {
+              "samples": 22,
+              "periodNs": 44088176
+            },
+            "LSM read path": {
+              "samples": 27,
+              "periodNs": 54108216
+            },
+            "Prefetch and speculation": {
+              "samples": 1,
+              "periodNs": 2004008
+            },
+            "Other cryptography": {
+              "samples": 1,
+              "periodNs": 2004008
+            },
+            "Other or unresolved": {
+              "samples": 2,
+              "periodNs": 4008016
+            },
+            "Trie and state commitments": {
+              "samples": 3,
+              "periodNs": 6012024
+            }
+          },
+          "otherCounts": {
+            "LSM read path": {
+              "samples": 161,
+              "periodNs": 322645288
+            },
+            "Transaction sender recovery": {
+              "samples": 6,
+              "periodNs": 12024048
+            },
+            "LSM compaction": {
+              "samples": 165,
+              "periodNs": 330661320
+            },
+            "Trie and state commitments": {
+              "samples": 18,
+              "periodNs": 36072144
+            },
+            "Other or unresolved": {
+              "samples": 13,
+              "periodNs": 26052104
+            },
+            "Other cryptography": {
+              "samples": 1,
+              "periodNs": 2004008
+            },
+            "EVM execution and host": {
+              "samples": 31,
+              "periodNs": 62124248
+            },
+            "Other LSM path": {
+              "samples": 13,
+              "periodNs": 26052104
+            },
+            "Prefetch and speculation": {
+              "samples": 7,
+              "periodNs": 14028056
+            },
+            "EVM precompiles": {
+              "samples": 2,
+              "periodNs": 4008016
+            }
+          },
+          "callerSyncNs": 0
+        },
+        "np_stage_block": {
+          "wallNs": 1484250917,
+          "callerCpuNs": 437456057,
+          "callerCounts": {
+            "Other cryptography": {
+              "samples": 1,
+              "periodNs": 2004008
+            },
+            "Foreground LSM maintenance": {
+              "samples": 126,
+              "periodNs": 252505008
+            }
+          },
+          "otherCounts": {
+            "LSM compaction": {
+              "samples": 662,
+              "periodNs": 1326653296
+            }
+          },
+          "callerSyncNs": 87316331
+        },
+        "prepare_transactions": {
+          "wallNs": 176810,
+          "callerCpuNs": 176450,
+          "callerCounts": {},
+          "otherCounts": {},
+          "callerSyncNs": 0
+        },
+        "join_planner_senders": {
+          "wallNs": 4209070,
+          "callerCpuNs": 865771,
+          "callerCounts": {
+            "Transaction sender recovery": {
+              "samples": 1,
+              "periodNs": 2004008
+            }
+          },
+          "otherCounts": {
+            "LSM read path": {
+              "samples": 3,
+              "periodNs": 6012024
+            },
+            "Transaction sender recovery": {
+              "samples": 6,
+              "periodNs": 12024048
+            },
+            "LSM compaction": {
+              "samples": 2,
+              "periodNs": 4008016
+            },
+            "Trie and state commitments": {
+              "samples": 1,
+              "periodNs": 2004008
+            }
+          },
+          "callerSyncNs": 0
+        },
+        "schedule_prewarm": {
+          "wallNs": 402980,
+          "callerCpuNs": 402880,
+          "callerCounts": {},
+          "otherCounts": {},
+          "callerSyncNs": 0
+        },
+        "start_speculation": {
+          "wallNs": 791370,
+          "callerCpuNs": 791361,
+          "callerCounts": {},
+          "otherCounts": {
+            "LSM compaction": {
+              "samples": 1,
+              "periodNs": 2004008
+            }
+          },
+          "callerSyncNs": 0
+        },
+        "ordered_transactions": {
+          "wallNs": 199515652,
+          "callerCpuNs": 98521310,
+          "callerCounts": {
+            "EVM execution and host": {
+              "samples": 22,
+              "periodNs": 44088176
+            },
+            "LSM read path": {
+              "samples": 22,
+              "periodNs": 44088176
+            },
+            "Prefetch and speculation": {
+              "samples": 1,
+              "periodNs": 2004008
+            },
+            "Other cryptography": {
+              "samples": 1,
+              "periodNs": 2004008
+            }
+          },
+          "otherCounts": {
+            "LSM read path": {
+              "samples": 136,
+              "periodNs": 272545088
+            },
+            "LSM compaction": {
+              "samples": 92,
+              "periodNs": 184368736
+            },
+            "Other or unresolved": {
+              "samples": 13,
+              "periodNs": 26052104
+            },
+            "Other cryptography": {
+              "samples": 1,
+              "periodNs": 2004008
+            },
+            "EVM execution and host": {
+              "samples": 31,
+              "periodNs": 62124248
+            },
+            "Other LSM path": {
+              "samples": 13,
+              "periodNs": 26052104
+            },
+            "Prefetch and speculation": {
+              "samples": 7,
+              "periodNs": 14028056
+            },
+            "EVM precompiles": {
+              "samples": 2,
+              "periodNs": 4008016
+            }
+          },
+          "callerSyncNs": 0
+        },
+        "drain_helpers": {
+          "wallNs": 1630870,
+          "callerCpuNs": 1629501,
+          "callerCounts": {},
+          "otherCounts": {
+            "LSM compaction": {
+              "samples": 1,
+              "periodNs": 2004008
+            }
+          },
+          "callerSyncNs": 0
+        },
+        "post_execution": {
+          "wallNs": 530569,
+          "callerCpuNs": 531141,
+          "callerCounts": {},
+          "otherCounts": {},
+          "callerSyncNs": 0
+        },
+        "finish_receipts": {
+          "wallNs": 8580,
+          "callerCpuNs": 7829,
+          "callerCounts": {},
+          "otherCounts": {},
+          "callerSyncNs": 0
+        },
+        "compute_state_root": {
+          "wallNs": 146808307,
+          "callerCpuNs": 32869454,
+          "callerCounts": {
+            "LSM read path": {
+              "samples": 5,
+              "periodNs": 10020040
+            },
+            "Other or unresolved": {
+              "samples": 1,
+              "periodNs": 2004008
+            },
+            "Trie and state commitments": {
+              "samples": 3,
+              "periodNs": 6012024
+            }
+          },
+          "otherCounts": {
+            "LSM compaction": {
+              "samples": 68,
+              "periodNs": 136272544
+            },
+            "LSM read path": {
+              "samples": 22,
+              "periodNs": 44088176
+            },
+            "Trie and state commitments": {
+              "samples": 17,
+              "periodNs": 34068136
+            }
+          },
+          "callerSyncNs": 0
+        },
+        "validate_commitments": {
+          "wallNs": 52760,
+          "callerCpuNs": 51450,
+          "callerCounts": {},
+          "otherCounts": {},
+          "callerSyncNs": 0
+        },
+        "capture_indexes": {
+          "wallNs": 888460,
+          "callerCpuNs": 888621,
+          "callerCounts": {
+            "Other or unresolved": {
+              "samples": 1,
+              "periodNs": 2004008
+            }
+          },
+          "otherCounts": {
+            "LSM compaction": {
+              "samples": 1,
+              "periodNs": 2004008
+            }
+          },
+          "callerSyncNs": 0
+        },
+        "fc_prepare_head": {
+          "wallNs": 4810,
+          "callerCpuNs": 4420,
+          "callerCounts": {},
+          "otherCounts": {},
+          "callerSyncNs": 0
+        },
+        "fc_validate_ancestry": {
+          "wallNs": 3450,
+          "callerCpuNs": 3420,
+          "callerCounts": {},
+          "otherCounts": {},
+          "callerSyncNs": 0
+        },
+        "fc_apply_head": {
+          "wallNs": 1521620,
+          "callerCpuNs": 1521732,
+          "callerCounts": {
+            "Other cryptography": {
+              "samples": 1,
+              "periodNs": 2004008
+            }
+          },
+          "otherCounts": {},
+          "callerSyncNs": 0
+        },
+        "fc_finalize": {
+          "wallNs": 3313080,
+          "callerCpuNs": 2142432,
+          "callerCounts": {
+            "Other or unresolved": {
+              "samples": 1,
+              "periodNs": 2004008
+            }
+          },
+          "otherCounts": {
+            "LSM compaction": {
+              "samples": 2,
+              "periodNs": 4008016
+            }
+          },
+          "callerSyncNs": 2071409
+        },
+        "fc_write_durable_pointers": {
+          "wallNs": 2091340,
+          "callerCpuNs": 933322,
+          "callerCounts": {},
+          "otherCounts": {
+            "LSM compaction": {
+              "samples": 1,
+              "periodNs": 2004008
+            }
+          },
+          "callerSyncNs": 2071409
+        },
+        "fc_persist_policy": {
+          "wallNs": 1217000,
+          "callerCpuNs": 1204691,
+          "callerCounts": {
+            "Other or unresolved": {
+              "samples": 1,
+              "periodNs": 2004008
+            }
+          },
+          "otherCounts": {
+            "LSM compaction": {
+              "samples": 1,
+              "periodNs": 2004008
+            }
+          },
+          "callerSyncNs": 0
+        }
+      },
+      "syncMs": 89.38774,
+      "coincidentProcessIoBounds": {
+        "storageReadBytes": {
+          "minimum": 109658112,
+          "maximum": 177627136
+        },
+        "storageWriteBytes": {
+          "minimum": 146481152,
+          "maximum": 166367232
+        },
+        "cpuPressureSomeUs": {
+          "minimum": 11083,
+          "maximum": 24015
+        },
+        "cpuPressureFullUs": {
+          "minimum": 2444,
+          "maximum": 3864
+        },
+        "ioPressureSomeUs": {
+          "minimum": 115354,
+          "maximum": 208459
+        },
+        "ioPressureFullUs": {
+          "minimum": 102706,
+          "maximum": 181970
+        },
+        "memoryPressureSomeUs": {
+          "minimum": 3361,
+          "maximum": 3469
+        },
+        "memoryPressureFullUs": {
+          "minimum": 2978,
+          "maximum": 3082
+        }
+      }
+    },
+    {
+      "height": 26032675,
+      "hash": "0xc6c5c7f146556a100838c929fb4b535a0af0d2842ed28f3e9c59a9ee7d02d8d3",
+      "newPayloadMs": 1709.355047,
+      "iterationMs": 1715.530826,
+      "samples": {
+        "Other LSM path": {
+          "samples": 19,
+          "periodNs": 38076152
+        },
+        "LSM compaction": {
+          "samples": 779,
+          "periodNs": 1561122232
+        },
+        "Other or unresolved": {
+          "samples": 12,
+          "periodNs": 24048096
+        },
+        "LSM read path": {
+          "samples": 120,
+          "periodNs": 240480960
+        },
+        "Transaction sender recovery": {
+          "samples": 5,
+          "periodNs": 10020040
+        },
+        "EVM execution and host": {
+          "samples": 23,
+          "periodNs": 46092184
+        },
+        "Other cryptography": {
+          "samples": 4,
+          "periodNs": 8016032
+        },
+        "Prefetch and speculation": {
+          "samples": 2,
+          "periodNs": 4008016
+        },
+        "EVM precompiles": {
+          "samples": 1,
+          "periodNs": 2004008
+        },
+        "Trie and state commitments": {
+          "samples": 11,
+          "periodNs": 22044088
+        },
+        "Foreground LSM maintenance": {
+          "samples": 125,
+          "periodNs": 250501000
+        }
+      },
+      "callerCategories": {
+        "LSM read path": {
+          "samples": 17,
+          "periodNs": 34068136
+        },
+        "EVM execution and host": {
+          "samples": 13,
+          "periodNs": 26052104
+        },
+        "Other cryptography": {
+          "samples": 2,
+          "periodNs": 4008016
+        },
+        "Trie and state commitments": {
+          "samples": 4,
+          "periodNs": 8016032
+        },
+        "Other or unresolved": {
+          "samples": 2,
+          "periodNs": 4008016
+        },
+        "Foreground LSM maintenance": {
+          "samples": 125,
+          "periodNs": 250501000
+        }
+      },
+      "otherCategories": {
+        "Transaction sender recovery": {
+          "samples": 5,
+          "periodNs": 10020040
+        },
+        "LSM read path": {
+          "samples": 103,
+          "periodNs": 206412824
+        },
+        "LSM compaction": {
+          "samples": 776,
+          "periodNs": 1555110208
+        },
+        "Other or unresolved": {
+          "samples": 9,
+          "periodNs": 18036072
+        },
+        "Other cryptography": {
+          "samples": 2,
+          "periodNs": 4008016
+        },
+        "EVM execution and host": {
+          "samples": 10,
+          "periodNs": 20040080
+        },
+        "Other LSM path": {
+          "samples": 17,
+          "periodNs": 34068136
+        },
+        "Prefetch and speculation": {
+          "samples": 2,
+          "periodNs": 4008016
+        },
+        "EVM precompiles": {
+          "samples": 1,
+          "periodNs": 2004008
+        },
+        "Trie and state commitments": {
+          "samples": 7,
+          "periodNs": 14028056
+        }
+      },
+      "stages": {
+        "np_preflight": {
+          "wallNs": 11960,
+          "callerCpuNs": 11571,
+          "callerCounts": {},
+          "otherCounts": {},
+          "callerSyncNs": 0
+        },
+        "np_parent_state": {
+          "wallNs": 1780,
+          "callerCpuNs": 1699,
+          "callerCounts": {},
+          "otherCounts": {},
+          "callerSyncNs": 0
+        },
+        "np_materialize": {
+          "wallNs": 218687501,
+          "callerCpuNs": 88918172,
+          "callerCounts": {
+            "LSM read path": {
+              "samples": 17,
+              "periodNs": 34068136
+            },
+            "EVM execution and host": {
+              "samples": 13,
+              "periodNs": 26052104
+            },
+            "Other cryptography": {
+              "samples": 2,
+              "periodNs": 4008016
+            },
+            "Trie and state commitments": {
+              "samples": 4,
+              "periodNs": 8016032
+            },
+            "Other or unresolved": {
+              "samples": 2,
+              "periodNs": 4008016
+            }
+          },
+          "otherCounts": {
+            "Transaction sender recovery": {
+              "samples": 5,
+              "periodNs": 10020040
+            },
+            "LSM read path": {
+              "samples": 103,
+              "periodNs": 206412824
+            },
+            "LSM compaction": {
+              "samples": 98,
+              "periodNs": 196392784
+            },
+            "Other or unresolved": {
+              "samples": 9,
+              "periodNs": 18036072
+            },
+            "Other cryptography": {
+              "samples": 2,
+              "periodNs": 4008016
+            },
+            "EVM execution and host": {
+              "samples": 10,
+              "periodNs": 20040080
+            },
+            "Other LSM path": {
+              "samples": 17,
+              "periodNs": 34068136
+            },
+            "Prefetch and speculation": {
+              "samples": 2,
+              "periodNs": 4008016
+            },
+            "EVM precompiles": {
+              "samples": 1,
+              "periodNs": 2004008
+            },
+            "Trie and state commitments": {
+              "samples": 7,
+              "periodNs": 14028056
+            }
+          },
+          "callerSyncNs": 0
+        },
+        "np_stage_block": {
+          "wallNs": 1487560026,
+          "callerCpuNs": 437704795,
+          "callerCounts": {
+            "Foreground LSM maintenance": {
+              "samples": 125,
+              "periodNs": 250501000
+            }
+          },
+          "otherCounts": {
+            "LSM compaction": {
+              "samples": 676,
+              "periodNs": 1354709408
+            }
+          },
+          "callerSyncNs": 91769682
+        },
+        "prepare_transactions": {
+          "wallNs": 132730,
+          "callerCpuNs": 132460,
+          "callerCounts": {},
+          "otherCounts": {},
+          "callerSyncNs": 0
+        },
+        "join_planner_senders": {
+          "wallNs": 3011730,
+          "callerCpuNs": 852510,
+          "callerCounts": {},
+          "otherCounts": {
+            "Transaction sender recovery": {
+              "samples": 5,
+              "periodNs": 10020040
+            },
+            "LSM read path": {
+              "samples": 2,
+              "periodNs": 4008016
+            }
+          },
+          "callerSyncNs": 0
+        },
+        "schedule_prewarm": {
+          "wallNs": 229970,
+          "callerCpuNs": 229711,
+          "callerCounts": {},
+          "otherCounts": {},
+          "callerSyncNs": 0
+        },
+        "start_speculation": {
+          "wallNs": 477140,
+          "callerCpuNs": 476980,
+          "callerCounts": {},
+          "otherCounts": {
+            "LSM compaction": {
+              "samples": 1,
+              "periodNs": 2004008
+            }
+          },
+          "callerSyncNs": 0
+        },
+        "ordered_transactions": {
+          "wallNs": 125172729,
+          "callerCpuNs": 54253273,
+          "callerCounts": {
+            "EVM execution and host": {
+              "samples": 13,
+              "periodNs": 26052104
+            },
+            "LSM read path": {
+              "samples": 11,
+              "periodNs": 22044088
+            },
+            "Other cryptography": {
+              "samples": 1,
+              "periodNs": 2004008
+            }
+          },
+          "otherCounts": {
+            "LSM read path": {
+              "samples": 83,
+              "periodNs": 166332664
+            },
+            "LSM compaction": {
+              "samples": 55,
+              "periodNs": 110220440
+            },
+            "Other or unresolved": {
+              "samples": 9,
+              "periodNs": 18036072
+            },
+            "Other cryptography": {
+              "samples": 2,
+              "periodNs": 4008016
+            },
+            "EVM execution and host": {
+              "samples": 10,
+              "periodNs": 20040080
+            },
+            "Other LSM path": {
+              "samples": 17,
+              "periodNs": 34068136
+            },
+            "Prefetch and speculation": {
+              "samples": 2,
+              "periodNs": 4008016
+            },
+            "EVM precompiles": {
+              "samples": 1,
+              "periodNs": 2004008
+            }
+          },
+          "callerSyncNs": 0
+        },
+        "drain_helpers": {
+          "wallNs": 952340,
+          "callerCpuNs": 951381,
+          "callerCounts": {},
+          "otherCounts": {},
+          "callerSyncNs": 0
+        },
+        "post_execution": {
+          "wallNs": 475410,
+          "callerCpuNs": 475721,
+          "callerCounts": {},
+          "otherCounts": {
+            "LSM compaction": {
+              "samples": 1,
+              "periodNs": 2004008
+            }
+          },
+          "callerSyncNs": 0
+        },
+        "finish_receipts": {
+          "wallNs": 8180,
+          "callerCpuNs": 7430,
+          "callerCounts": {},
+          "otherCounts": {},
+          "callerSyncNs": 0
+        },
+        "compute_state_root": {
+          "wallNs": 86856802,
+          "callerCpuNs": 30180114,
+          "callerCounts": {
+            "Other cryptography": {
+              "samples": 1,
+              "periodNs": 2004008
+            },
+            "LSM read path": {
+              "samples": 5,
+              "periodNs": 10020040
+            },
+            "Trie and state commitments": {
+              "samples": 4,
+              "periodNs": 8016032
+            },
+            "Other or unresolved": {
+              "samples": 1,
+              "periodNs": 2004008
+            }
+          },
+          "otherCounts": {
+            "LSM compaction": {
+              "samples": 41,
+              "periodNs": 82164328
+            },
+            "LSM read path": {
+              "samples": 18,
+              "periodNs": 36072144
+            },
+            "Trie and state commitments": {
+              "samples": 7,
+              "periodNs": 14028056
+            }
+          },
+          "callerSyncNs": 0
+        },
+        "validate_commitments": {
+          "wallNs": 47490,
+          "callerCpuNs": 46150,
+          "callerCounts": {},
+          "otherCounts": {},
+          "callerSyncNs": 0
+        },
+        "capture_indexes": {
+          "wallNs": 640770,
+          "callerCpuNs": 640931,
+          "callerCounts": {
+            "Other or unresolved": {
+              "samples": 1,
+              "periodNs": 2004008
+            }
+          },
+          "otherCounts": {},
+          "callerSyncNs": 0
+        },
+        "fc_prepare_head": {
+          "wallNs": 4710,
+          "callerCpuNs": 4230,
+          "callerCounts": {},
+          "otherCounts": {},
+          "callerSyncNs": 0
+        },
+        "fc_validate_ancestry": {
+          "wallNs": 3360,
+          "callerCpuNs": 3310,
+          "callerCounts": {},
+          "otherCounts": {},
+          "callerSyncNs": 0
+        },
+        "fc_apply_head": {
+          "wallNs": 727910,
+          "callerCpuNs": 728060,
+          "callerCounts": {},
+          "otherCounts": {},
+          "callerSyncNs": 0
+        },
+        "fc_finalize": {
+          "wallNs": 3250370,
+          "callerCpuNs": 1995253,
+          "callerCounts": {},
+          "otherCounts": {
+            "LSM compaction": {
+              "samples": 2,
+              "periodNs": 4008016
+            }
+          },
+          "callerSyncNs": 1921020
+        },
+        "fc_write_durable_pointers": {
+          "wallNs": 1943950,
+          "callerCpuNs": 689341,
+          "callerCounts": {},
+          "otherCounts": {
+            "LSM compaction": {
+              "samples": 1,
+              "periodNs": 2004008
+            }
+          },
+          "callerSyncNs": 1921020
+        },
+        "fc_persist_policy": {
+          "wallNs": 1301990,
+          "callerCpuNs": 1301751,
+          "callerCounts": {},
+          "otherCounts": {
+            "LSM compaction": {
+              "samples": 1,
+              "periodNs": 2004008
+            }
+          },
+          "callerSyncNs": 0
+        }
+      },
+      "syncMs": 93.690702,
+      "coincidentProcessIoBounds": {
+        "storageReadBytes": {
+          "minimum": 72065024,
+          "maximum": 118480896
+        },
+        "storageWriteBytes": {
+          "minimum": 126595072,
+          "maximum": 145518592
+        },
+        "cpuPressureSomeUs": {
+          "minimum": 1977,
+          "maximum": 16057
+        },
+        "cpuPressureFullUs": {
+          "minimum": 1466,
+          "maximum": 2860
+        },
+        "ioPressureSomeUs": {
+          "minimum": 50633,
+          "maximum": 129668
+        },
+        "ioPressureFullUs": {
+          "minimum": 46939,
+          "maximum": 114340
+        },
+        "memoryPressureSomeUs": {
+          "minimum": 3162,
+          "maximum": 3563
+        },
+        "memoryPressureFullUs": {
+          "minimum": 3162,
+          "maximum": 3341
+        }
+      }
+    },
+    {
+      "height": 26032643,
+      "hash": "0xba45c4bcd0420005eb5a895304e472498357fcd74e514d75aa7cb01fcebd8763",
+      "newPayloadMs": 1601.109136,
+      "iterationMs": 1607.196606,
+      "samples": {
+        "LSM compaction": {
+          "samples": 712,
+          "periodNs": 1426853696
+        },
+        "Other or unresolved": {
+          "samples": 5,
+          "periodNs": 10020040
+        },
+        "LSM read path": {
+          "samples": 78,
+          "periodNs": 156312624
+        },
+        "Transaction sender recovery": {
+          "samples": 5,
+          "periodNs": 10020040
+        },
+        "EVM execution and host": {
+          "samples": 17,
+          "periodNs": 34068136
+        },
+        "Prefetch and speculation": {
+          "samples": 3,
+          "periodNs": 6012024
+        },
+        "Other cryptography": {
+          "samples": 2,
+          "periodNs": 4008016
+        },
+        "Other LSM path": {
+          "samples": 14,
+          "periodNs": 28056112
+        },
+        "EVM precompiles": {
+          "samples": 1,
+          "periodNs": 2004008
+        },
+        "Trie and state commitments": {
+          "samples": 5,
+          "periodNs": 10020040
+        },
+        "Foreground LSM maintenance": {
+          "samples": 124,
+          "periodNs": 248496992
+        }
+      },
+      "callerCategories": {
+        "LSM read path": {
+          "samples": 16,
+          "periodNs": 32064128
+        },
+        "EVM execution and host": {
+          "samples": 8,
+          "periodNs": 16032064
+        },
+        "Other cryptography": {
+          "samples": 1,
+          "periodNs": 2004008
+        },
+        "Other or unresolved": {
+          "samples": 1,
+          "periodNs": 2004008
+        },
+        "Prefetch and speculation": {
+          "samples": 1,
+          "periodNs": 2004008
+        },
+        "Trie and state commitments": {
+          "samples": 1,
+          "periodNs": 2004008
+        },
+        "Foreground LSM maintenance": {
+          "samples": 124,
+          "periodNs": 248496992
+        }
+      },
+      "otherCategories": {
+        "LSM compaction": {
+          "samples": 708,
+          "periodNs": 1418837664
+        },
+        "LSM read path": {
+          "samples": 61,
+          "periodNs": 122244488
+        },
+        "Transaction sender recovery": {
+          "samples": 5,
+          "periodNs": 10020040
+        },
+        "Prefetch and speculation": {
+          "samples": 2,
+          "periodNs": 4008016
+        },
+        "Other cryptography": {
+          "samples": 1,
+          "periodNs": 2004008
+        },
+        "EVM execution and host": {
+          "samples": 9,
+          "periodNs": 18036072
+        },
+        "Other or unresolved": {
+          "samples": 2,
+          "periodNs": 4008016
+        },
+        "Other LSM path": {
+          "samples": 14,
+          "periodNs": 28056112
+        },
+        "EVM precompiles": {
+          "samples": 1,
+          "periodNs": 2004008
+        },
+        "Trie and state commitments": {
+          "samples": 4,
+          "periodNs": 8016032
+        }
+      },
+      "stages": {
+        "np_preflight": {
+          "wallNs": 14990,
+          "callerCpuNs": 14419,
+          "callerCounts": {},
+          "otherCounts": {},
+          "callerSyncNs": 0
+        },
+        "np_parent_state": {
+          "wallNs": 2430,
+          "callerCpuNs": 2370,
+          "callerCounts": {},
+          "otherCounts": {},
+          "callerSyncNs": 0
+        },
+        "np_materialize": {
+          "wallNs": 131922288,
+          "callerCpuNs": 71342938,
+          "callerCounts": {
+            "LSM read path": {
+              "samples": 16,
+              "periodNs": 32064128
+            },
+            "EVM execution and host": {
+              "samples": 8,
+              "periodNs": 16032064
+            },
+            "Other cryptography": {
+              "samples": 1,
+              "periodNs": 2004008
+            },
+            "Other or unresolved": {
+              "samples": 1,
+              "periodNs": 2004008
+            },
+            "Prefetch and speculation": {
+              "samples": 1,
+              "periodNs": 2004008
+            },
+            "Trie and state commitments": {
+              "samples": 1,
+              "periodNs": 2004008
+            }
+          },
+          "otherCounts": {
+            "LSM compaction": {
+              "samples": 61,
+              "periodNs": 122244488
+            },
+            "LSM read path": {
+              "samples": 61,
+              "periodNs": 122244488
+            },
+            "Transaction sender recovery": {
+              "samples": 5,
+              "periodNs": 10020040
+            },
+            "Prefetch and speculation": {
+              "samples": 2,
+              "periodNs": 4008016
+            },
+            "Other cryptography": {
+              "samples": 1,
+              "periodNs": 2004008
+            },
+            "EVM execution and host": {
+              "samples": 9,
+              "periodNs": 18036072
+            },
+            "Other or unresolved": {
+              "samples": 2,
+              "periodNs": 4008016
+            },
+            "Other LSM path": {
+              "samples": 14,
+              "periodNs": 28056112
+            },
+            "EVM precompiles": {
+              "samples": 1,
+              "periodNs": 2004008
+            },
+            "Trie and state commitments": {
+              "samples": 4,
+              "periodNs": 8016032
+            }
+          },
+          "callerSyncNs": 0
+        },
+        "np_stage_block": {
+          "wallNs": 1466478409,
+          "callerCpuNs": 418002981,
+          "callerCounts": {
+            "Foreground LSM maintenance": {
+              "samples": 124,
+              "periodNs": 248496992
+            }
+          },
+          "otherCounts": {
+            "LSM compaction": {
+              "samples": 646,
+              "periodNs": 1294589168
+            }
+          },
+          "callerSyncNs": 86725521
+        },
+        "prepare_transactions": {
+          "wallNs": 166500,
+          "callerCpuNs": 152719,
+          "callerCounts": {},
+          "otherCounts": {},
+          "callerSyncNs": 0
+        },
+        "join_planner_senders": {
+          "wallNs": 2471820,
+          "callerCpuNs": 100822,
+          "callerCounts": {},
+          "otherCounts": {
+            "Transaction sender recovery": {
+              "samples": 5,
+              "periodNs": 10020040
+            },
+            "LSM compaction": {
+              "samples": 1,
+              "periodNs": 2004008
+            }
+          },
+          "callerSyncNs": 0
+        },
+        "schedule_prewarm": {
+          "wallNs": 363530,
+          "callerCpuNs": 363740,
+          "callerCounts": {},
+          "otherCounts": {},
+          "callerSyncNs": 0
+        },
+        "start_speculation": {
+          "wallNs": 457209,
+          "callerCpuNs": 457130,
+          "callerCounts": {},
+          "otherCounts": {},
+          "callerSyncNs": 0
+        },
+        "ordered_transactions": {
+          "wallNs": 72170394,
+          "callerCpuNs": 49645567,
+          "callerCounts": {
+            "EVM execution and host": {
+              "samples": 8,
+              "periodNs": 16032064
+            },
+            "LSM read path": {
+              "samples": 12,
+              "periodNs": 24048096
+            },
+            "Other cryptography": {
+              "samples": 1,
+              "periodNs": 2004008
+            },
+            "Other or unresolved": {
+              "samples": 1,
+              "periodNs": 2004008
+            }
+          },
+          "otherCounts": {
+            "LSM compaction": {
+              "samples": 33,
+              "periodNs": 66132264
+            },
+            "LSM read path": {
+              "samples": 54,
+              "periodNs": 108216432
+            },
+            "Prefetch and speculation": {
+              "samples": 2,
+              "periodNs": 4008016
+            },
+            "Other cryptography": {
+              "samples": 1,
+              "periodNs": 2004008
+            },
+            "EVM execution and host": {
+              "samples": 9,
+              "periodNs": 18036072
+            },
+            "Other or unresolved": {
+              "samples": 2,
+              "periodNs": 4008016
+            },
+            "Other LSM path": {
+              "samples": 13,
+              "periodNs": 26052104
+            },
+            "EVM precompiles": {
+              "samples": 1,
+              "periodNs": 2004008
+            }
+          },
+          "callerSyncNs": 0
+        },
+        "drain_helpers": {
+          "wallNs": 1004890,
+          "callerCpuNs": 1003561,
+          "callerCounts": {
+            "Prefetch and speculation": {
+              "samples": 1,
+              "periodNs": 2004008
+            }
+          },
+          "otherCounts": {
+            "LSM compaction": {
+              "samples": 1,
+              "periodNs": 2004008
+            }
+          },
+          "callerSyncNs": 0
+        },
+        "post_execution": {
+          "wallNs": 255890,
+          "callerCpuNs": 256320,
+          "callerCounts": {},
+          "otherCounts": {},
+          "callerSyncNs": 0
+        },
+        "finish_receipts": {
+          "wallNs": 8870,
+          "callerCpuNs": 8310,
+          "callerCounts": {},
+          "otherCounts": {},
+          "callerSyncNs": 0
+        },
+        "compute_state_root": {
+          "wallNs": 53463055,
+          "callerCpuNs": 18200018,
+          "callerCounts": {
+            "Trie and state commitments": {
+              "samples": 1,
+              "periodNs": 2004008
+            },
+            "LSM read path": {
+              "samples": 3,
+              "periodNs": 6012024
+            }
+          },
+          "otherCounts": {
+            "LSM compaction": {
+              "samples": 25,
+              "periodNs": 50100200
+            },
+            "Trie and state commitments": {
+              "samples": 4,
+              "periodNs": 8016032
+            },
+            "LSM read path": {
+              "samples": 6,
+              "periodNs": 12024048
+            },
+            "Other LSM path": {
+              "samples": 1,
+              "periodNs": 2004008
+            }
+          },
+          "callerSyncNs": 0
+        },
+        "validate_commitments": {
+          "wallNs": 37290,
+          "callerCpuNs": 36339,
+          "callerCounts": {},
+          "otherCounts": {},
+          "callerSyncNs": 0
+        },
+        "capture_indexes": {
+          "wallNs": 432340,
+          "callerCpuNs": 432431,
+          "callerCounts": {},
+          "otherCounts": {},
+          "callerSyncNs": 0
+        },
+        "fc_prepare_head": {
+          "wallNs": 5480,
+          "callerCpuNs": 4931,
+          "callerCounts": {},
+          "otherCounts": {},
+          "callerSyncNs": 0
+        },
+        "fc_validate_ancestry": {
+          "wallNs": 3040,
+          "callerCpuNs": 3010,
+          "callerCounts": {},
+          "otherCounts": {},
+          "callerSyncNs": 0
+        },
+        "fc_apply_head": {
+          "wallNs": 744580,
+          "callerCpuNs": 744680,
+          "callerCounts": {},
+          "otherCounts": {},
+          "callerSyncNs": 0
+        },
+        "fc_finalize": {
+          "wallNs": 2976260,
+          "callerCpuNs": 2052082,
+          "callerCounts": {},
+          "otherCounts": {
+            "LSM compaction": {
+              "samples": 1,
+              "periodNs": 2004008
+            }
+          },
+          "callerSyncNs": 1465930
+        },
+        "fc_write_durable_pointers": {
+          "wallNs": 1493910,
+          "callerCpuNs": 571590,
+          "callerCounts": {},
+          "otherCounts": {
+            "LSM compaction": {
+              "samples": 1,
+              "periodNs": 2004008
+            }
+          },
+          "callerSyncNs": 1465930
+        },
+        "fc_persist_policy": {
+          "wallNs": 1477340,
+          "callerCpuNs": 1476122,
+          "callerCounts": {},
+          "otherCounts": {},
+          "callerSyncNs": 0
+        }
+      },
+      "syncMs": 88.191451,
+      "coincidentProcessIoBounds": {
+        "storageReadBytes": {
+          "minimum": 51597312,
+          "maximum": 104718336
+        },
+        "storageWriteBytes": {
+          "minimum": 127062016,
+          "maximum": 150257664
+        },
+        "cpuPressureSomeUs": {
+          "minimum": 832,
+          "maximum": 20247
+        },
+        "cpuPressureFullUs": {
+          "minimum": 830,
+          "maximum": 2068
+        },
+        "ioPressureSomeUs": {
+          "minimum": 18151,
+          "maximum": 94411
+        },
+        "ioPressureFullUs": {
+          "minimum": 17992,
+          "maximum": 79393
+        },
+        "memoryPressureSomeUs": {
+          "minimum": 1417,
+          "maximum": 1651
+        },
+        "memoryPressureFullUs": {
+          "minimum": 1417,
+          "maximum": 1638
+        }
+      }
+    },
+    {
+      "height": 26032598,
+      "hash": "0xed830909d29a3aff1b26e12e976181267ef38e4437dcbe593a16477ce42f8413",
+      "newPayloadMs": 1352.252278,
+      "iterationMs": 1364.929767,
+      "samples": {
+        "LSM compaction": {
+          "samples": 614,
+          "periodNs": 1230460912
+        },
+        "LSM read path": {
+          "samples": 368,
+          "periodNs": 737474944
+        },
+        "Other or unresolved": {
+          "samples": 22,
+          "periodNs": 44088176
+        },
+        "Trie and state commitments": {
+          "samples": 13,
+          "periodNs": 26052104
+        },
+        "Transaction sender recovery": {
+          "samples": 26,
+          "periodNs": 52104208
+        },
+        "EVM execution and host": {
+          "samples": 60,
+          "periodNs": 120240480
+        },
+        "Other LSM path": {
+          "samples": 19,
+          "periodNs": 38076152
+        },
+        "Prefetch and speculation": {
+          "samples": 5,
+          "periodNs": 10020040
+        },
+        "EVM precompiles": {
+          "samples": 6,
+          "periodNs": 12024048
+        },
+        "Other cryptography": {
+          "samples": 4,
+          "periodNs": 8016032
+        }
+      },
+      "callerCategories": {
+        "Transaction sender recovery": {
+          "samples": 1,
+          "periodNs": 2004008
+        },
+        "EVM execution and host": {
+          "samples": 35,
+          "periodNs": 70140280
+        },
+        "LSM read path": {
+          "samples": 98,
+          "periodNs": 196392784
+        },
+        "Other or unresolved": {
+          "samples": 10,
+          "periodNs": 20040080
+        },
+        "EVM precompiles": {
+          "samples": 2,
+          "periodNs": 4008016
+        },
+        "Other cryptography": {
+          "samples": 3,
+          "periodNs": 6012024
+        },
+        "Trie and state commitments": {
+          "samples": 4,
+          "periodNs": 8016032
+        },
+        "Other LSM path": {
+          "samples": 4,
+          "periodNs": 8016032
+        }
+      },
+      "otherCategories": {
+        "LSM read path": {
+          "samples": 264,
+          "periodNs": 529058112
+        },
+        "LSM compaction": {
+          "samples": 608,
+          "periodNs": 1218436864
+        },
+        "Transaction sender recovery": {
+          "samples": 25,
+          "periodNs": 50100200
+        },
+        "Trie and state commitments": {
+          "samples": 8,
+          "periodNs": 16032064
+        },
+        "Other or unresolved": {
+          "samples": 11,
+          "periodNs": 22044088
+        },
+        "Other LSM path": {
+          "samples": 15,
+          "periodNs": 30060120
+        },
+        "Prefetch and speculation": {
+          "samples": 5,
+          "periodNs": 10020040
+        },
+        "EVM execution and host": {
+          "samples": 25,
+          "periodNs": 50100200
+        },
+        "EVM precompiles": {
+          "samples": 4,
+          "periodNs": 8016032
+        },
+        "Other cryptography": {
+          "samples": 1,
+          "periodNs": 2004008
+        }
+      },
+      "stages": {
+        "np_preflight": {
+          "wallNs": 10940,
+          "callerCpuNs": 10440,
+          "callerCounts": {},
+          "otherCounts": {},
+          "callerSyncNs": 0
+        },
+        "np_parent_state": {
+          "wallNs": 1790,
+          "callerCpuNs": 1740,
+          "callerCounts": {},
+          "otherCounts": {},
+          "callerSyncNs": 0
+        },
+        "np_materialize": {
+          "wallNs": 1334242090,
+          "callerCpuNs": 358009031,
+          "callerCounts": {
+            "Transaction sender recovery": {
+              "samples": 1,
+              "periodNs": 2004008
+            },
+            "EVM execution and host": {
+              "samples": 35,
+              "periodNs": 70140280
+            },
+            "LSM read path": {
+              "samples": 98,
+              "periodNs": 196392784
+            },
+            "Other or unresolved": {
+              "samples": 9,
+              "periodNs": 18036072
+            },
+            "EVM precompiles": {
+              "samples": 2,
+              "periodNs": 4008016
+            },
+            "Other cryptography": {
+              "samples": 2,
+              "periodNs": 4008016
+            },
+            "Trie and state commitments": {
+              "samples": 4,
+              "periodNs": 8016032
+            }
+          },
+          "otherCounts": {
+            "LSM read path": {
+              "samples": 264,
+              "periodNs": 529058112
+            },
+            "LSM compaction": {
+              "samples": 599,
+              "periodNs": 1200400792
+            },
+            "Transaction sender recovery": {
+              "samples": 25,
+              "periodNs": 50100200
+            },
+            "Trie and state commitments": {
+              "samples": 8,
+              "periodNs": 16032064
+            },
+            "Other or unresolved": {
+              "samples": 11,
+              "periodNs": 22044088
+            },
+            "Other LSM path": {
+              "samples": 15,
+              "periodNs": 30060120
+            },
+            "Prefetch and speculation": {
+              "samples": 5,
+              "periodNs": 10020040
+            },
+            "EVM execution and host": {
+              "samples": 25,
+              "periodNs": 50100200
+            },
+            "EVM precompiles": {
+              "samples": 4,
+              "periodNs": 8016032
+            },
+            "Other cryptography": {
+              "samples": 1,
+              "periodNs": 2004008
+            }
+          },
+          "callerSyncNs": 0
+        },
+        "np_stage_block": {
+          "wallNs": 9518839,
+          "callerCpuNs": 9518968,
+          "callerCounts": {
+            "Other LSM path": {
+              "samples": 3,
+              "periodNs": 6012024
+            },
+            "Other or unresolved": {
+              "samples": 1,
+              "periodNs": 2004008
+            }
+          },
+          "otherCounts": {
+            "LSM compaction": {
+              "samples": 5,
+              "periodNs": 10020040
+            }
+          },
+          "callerSyncNs": 0
+        },
+        "prepare_transactions": {
+          "wallNs": 488320,
+          "callerCpuNs": 488131,
+          "callerCounts": {},
+          "otherCounts": {
+            "LSM read path": {
+              "samples": 1,
+              "periodNs": 2004008
+            }
+          },
+          "callerSyncNs": 0
+        },
+        "join_planner_senders": {
+          "wallNs": 13674958,
+          "callerCpuNs": 1931232,
+          "callerCounts": {
+            "Transaction sender recovery": {
+              "samples": 1,
+              "periodNs": 2004008
+            }
+          },
+          "otherCounts": {
+            "LSM compaction": {
+              "samples": 7,
+              "periodNs": 14028056
+            },
+            "Transaction sender recovery": {
+              "samples": 25,
+              "periodNs": 50100200
+            },
+            "LSM read path": {
+              "samples": 7,
+              "periodNs": 14028056
+            },
+            "Trie and state commitments": {
+              "samples": 1,
+              "periodNs": 2004008
+            }
+          },
+          "callerSyncNs": 0
+        },
+        "schedule_prewarm": {
+          "wallNs": 821431,
+          "callerCpuNs": 821631,
+          "callerCounts": {},
+          "otherCounts": {
+            "LSM compaction": {
+              "samples": 1,
+              "periodNs": 2004008
+            }
+          },
+          "callerSyncNs": 0
+        },
+        "start_speculation": {
+          "wallNs": 1293819,
+          "callerCpuNs": 1293781,
+          "callerCounts": {},
+          "otherCounts": {
+            "LSM read path": {
+              "samples": 1,
+              "periodNs": 2004008
+            }
+          },
+          "callerSyncNs": 0
+        },
+        "ordered_transactions": {
+          "wallNs": 362224588,
+          "callerCpuNs": 282591672,
+          "callerCounts": {
+            "EVM execution and host": {
+              "samples": 35,
+              "periodNs": 70140280
+            },
+            "LSM read path": {
+              "samples": 89,
+              "periodNs": 178356712
+            },
+            "Other or unresolved": {
+              "samples": 4,
+              "periodNs": 8016032
+            },
+            "EVM precompiles": {
+              "samples": 2,
+              "periodNs": 4008016
+            },
+            "Other cryptography": {
+              "samples": 2,
+              "periodNs": 4008016
+            },
+            "Trie and state commitments": {
+              "samples": 1,
+              "periodNs": 2004008
+            }
+          },
+          "otherCounts": {
+            "LSM compaction": {
+              "samples": 163,
+              "periodNs": 326653304
+            },
+            "LSM read path": {
+              "samples": 175,
+              "periodNs": 350701400
+            },
+            "Other or unresolved": {
+              "samples": 11,
+              "periodNs": 22044088
+            },
+            "Other LSM path": {
+              "samples": 15,
+              "periodNs": 30060120
+            },
+            "Prefetch and speculation": {
+              "samples": 5,
+              "periodNs": 10020040
+            },
+            "EVM execution and host": {
+              "samples": 25,
+              "periodNs": 50100200
+            },
+            "EVM precompiles": {
+              "samples": 4,
+              "periodNs": 8016032
+            },
+            "Other cryptography": {
+              "samples": 1,
+              "periodNs": 2004008
+            }
+          },
+          "callerSyncNs": 0
+        },
+        "drain_helpers": {
+          "wallNs": 1212250,
+          "callerCpuNs": 1211170,
+          "callerCounts": {},
+          "otherCounts": {},
+          "callerSyncNs": 0
+        },
+        "post_execution": {
+          "wallNs": 474780,
+          "callerCpuNs": 475121,
+          "callerCounts": {
+            "Other or unresolved": {
+              "samples": 1,
+              "periodNs": 2004008
+            }
+          },
+          "otherCounts": {
+            "LSM compaction": {
+              "samples": 1,
+              "periodNs": 2004008
+            }
+          },
+          "callerSyncNs": 0
+        },
+        "finish_receipts": {
+          "wallNs": 11260,
+          "callerCpuNs": 10670,
+          "callerCounts": {},
+          "otherCounts": {},
+          "callerSyncNs": 0
+        },
+        "compute_state_root": {
+          "wallNs": 951123374,
+          "callerCpuNs": 66790681,
+          "callerCounts": {
+            "Trie and state commitments": {
+              "samples": 3,
+              "periodNs": 6012024
+            },
+            "LSM read path": {
+              "samples": 9,
+              "periodNs": 18036072
+            },
+            "Other or unresolved": {
+              "samples": 3,
+              "periodNs": 6012024
+            }
+          },
+          "otherCounts": {
+            "LSM compaction": {
+              "samples": 426,
+              "periodNs": 853707408
+            },
+            "LSM read path": {
+              "samples": 80,
+              "periodNs": 160320640
+            },
+            "Trie and state commitments": {
+              "samples": 7,
+              "periodNs": 14028056
+            }
+          },
+          "callerSyncNs": 0
+        },
+        "validate_commitments": {
+          "wallNs": 80080,
+          "callerCpuNs": 79010,
+          "callerCounts": {},
+          "otherCounts": {},
+          "callerSyncNs": 0
+        },
+        "capture_indexes": {
+          "wallNs": 1598650,
+          "callerCpuNs": 1598781,
+          "callerCounts": {
+            "Other or unresolved": {
+              "samples": 1,
+              "periodNs": 2004008
+            }
+          },
+          "otherCounts": {
+            "LSM compaction": {
+              "samples": 1,
+              "periodNs": 2004008
+            }
+          },
+          "callerSyncNs": 0
+        },
+        "fc_prepare_head": {
+          "wallNs": 3400,
+          "callerCpuNs": 2960,
+          "callerCounts": {},
+          "otherCounts": {},
+          "callerSyncNs": 0
+        },
+        "fc_validate_ancestry": {
+          "wallNs": 2580,
+          "callerCpuNs": 2539,
+          "callerCounts": {},
+          "otherCounts": {},
+          "callerSyncNs": 0
+        },
+        "fc_apply_head": {
+          "wallNs": 3241260,
+          "callerCpuNs": 3241663,
+          "callerCounts": {
+            "Other cryptography": {
+              "samples": 1,
+              "periodNs": 2004008
+            },
+            "Other LSM path": {
+              "samples": 1,
+              "periodNs": 2004008
+            }
+          },
+          "otherCounts": {
+            "LSM compaction": {
+              "samples": 2,
+              "periodNs": 4008016
+            }
+          },
+          "callerSyncNs": 0
+        },
+        "fc_finalize": {
+          "wallNs": 3845909,
+          "callerCpuNs": 2544437,
+          "callerCounts": {},
+          "otherCounts": {
+            "LSM compaction": {
+              "samples": 2,
+              "periodNs": 4008016
+            }
+          },
+          "callerSyncNs": 2460710
+        },
+        "fc_write_durable_pointers": {
+          "wallNs": 2483670,
+          "callerCpuNs": 1183036,
+          "callerCounts": {},
+          "otherCounts": {
+            "LSM compaction": {
+              "samples": 1,
+              "periodNs": 2004008
+            }
+          },
+          "callerSyncNs": 2460710
+        },
+        "fc_persist_policy": {
+          "wallNs": 1357280,
+          "callerCpuNs": 1357052,
+          "callerCounts": {},
+          "otherCounts": {
+            "LSM compaction": {
+              "samples": 1,
+              "periodNs": 2004008
+            }
+          },
+          "callerSyncNs": 0
+        }
+      },
+      "syncMs": 2.46071,
+      "coincidentProcessIoBounds": {
+        "storageReadBytes": {
+          "minimum": 144818176,
+          "maximum": 190410752
+        },
+        "storageWriteBytes": {
+          "minimum": 44138496,
+          "maximum": 69189632
+        },
+        "cpuPressureSomeUs": {
+          "minimum": 7747,
+          "maximum": 30670
+        },
+        "cpuPressureFullUs": {
+          "minimum": 5668,
+          "maximum": 7358
+        },
+        "ioPressureSomeUs": {
+          "minimum": 422640,
+          "maximum": 518009
+        },
+        "ioPressureFullUs": {
+          "minimum": 410353,
+          "maximum": 482223
+        },
+        "memoryPressureSomeUs": {
+          "minimum": 540,
+          "maximum": 704
+        },
+        "memoryPressureFullUs": {
+          "minimum": 541,
+          "maximum": 683
+        }
+      }
+    },
+    {
+      "height": 26032589,
+      "hash": "0x4355149e6ffbb949871db4b8b9b1c8680815aa4e56d23e5906e4b6f2b3b0c0af",
+      "newPayloadMs": 1003.28789,
+      "iterationMs": 1011.879369,
+      "samples": {
+        "LSM compaction": {
+          "samples": 446,
+          "periodNs": 893787568
+        },
+        "LSM read path": {
+          "samples": 282,
+          "periodNs": 565130256
+        },
+        "Other or unresolved": {
+          "samples": 23,
+          "periodNs": 46092184
+        },
+        "Transaction sender recovery": {
+          "samples": 15,
+          "periodNs": 30060120
+        },
+        "Prefetch and speculation": {
+          "samples": 10,
+          "periodNs": 20040080
+        },
+        "EVM execution and host": {
+          "samples": 48,
+          "periodNs": 96192384
+        },
+        "Other LSM path": {
+          "samples": 9,
+          "periodNs": 18036072
+        },
+        "EVM precompiles": {
+          "samples": 2,
+          "periodNs": 4008016
+        },
+        "Trie and state commitments": {
+          "samples": 21,
+          "periodNs": 42084168
+        },
+        "Other cryptography": {
+          "samples": 5,
+          "periodNs": 10020040
+        }
+      },
+      "callerCategories": {
+        "Transaction sender recovery": {
+          "samples": 1,
+          "periodNs": 2004008
+        },
+        "Prefetch and speculation": {
+          "samples": 4,
+          "periodNs": 8016032
+        },
+        "EVM execution and host": {
+          "samples": 24,
+          "periodNs": 48096192
+        },
+        "LSM read path": {
+          "samples": 89,
+          "periodNs": 178356712
+        },
+        "Other or unresolved": {
+          "samples": 6,
+          "periodNs": 12024048
+        },
+        "EVM precompiles": {
+          "samples": 1,
+          "periodNs": 2004008
+        },
+        "Other cryptography": {
+          "samples": 4,
+          "periodNs": 8016032
+        },
+        "Trie and state commitments": {
+          "samples": 4,
+          "periodNs": 8016032
+        },
+        "Other LSM path": {
+          "samples": 1,
+          "periodNs": 2004008
+        }
+      },
+      "otherCategories": {
+        "LSM compaction": {
+          "samples": 442,
+          "periodNs": 885771536
+        },
+        "LSM read path": {
+          "samples": 190,
+          "periodNs": 380761520
+        },
+        "Transaction sender recovery": {
+          "samples": 14,
+          "periodNs": 28056112
+        },
+        "Other or unresolved": {
+          "samples": 16,
+          "periodNs": 32064128
+        },
+        "Other LSM path": {
+          "samples": 8,
+          "periodNs": 16032064
+        },
+        "Prefetch and speculation": {
+          "samples": 6,
+          "periodNs": 12024048
+        },
+        "EVM execution and host": {
+          "samples": 24,
+          "periodNs": 48096192
+        },
+        "EVM precompiles": {
+          "samples": 1,
+          "periodNs": 2004008
+        },
+        "Trie and state commitments": {
+          "samples": 17,
+          "periodNs": 34068136
+        },
+        "Other cryptography": {
+          "samples": 1,
+          "periodNs": 2004008
+        }
+      },
+      "stages": {
+        "np_preflight": {
+          "wallNs": 9760,
+          "callerCpuNs": 9480,
+          "callerCounts": {},
+          "otherCounts": {},
+          "callerSyncNs": 0
+        },
+        "np_parent_state": {
+          "wallNs": 1930,
+          "callerCpuNs": 1850,
+          "callerCounts": {},
+          "otherCounts": {},
+          "callerSyncNs": 0
+        },
+        "np_materialize": {
+          "wallNs": 991294231,
+          "callerCpuNs": 340607654,
+          "callerCounts": {
+            "Transaction sender recovery": {
+              "samples": 1,
+              "periodNs": 2004008
+            },
+            "Prefetch and speculation": {
+              "samples": 4,
+              "periodNs": 8016032
+            },
+            "EVM execution and host": {
+              "samples": 24,
+              "periodNs": 48096192
+            },
+            "LSM read path": {
+              "samples": 89,
+              "periodNs": 178356712
+            },
+            "Other or unresolved": {
+              "samples": 6,
+              "periodNs": 12024048
+            },
+            "EVM precompiles": {
+              "samples": 1,
+              "periodNs": 2004008
+            },
+            "Other cryptography": {
+              "samples": 2,
+              "periodNs": 4008016
+            },
+            "Trie and state commitments": {
+              "samples": 4,
+              "periodNs": 8016032
+            }
+          },
+          "otherCounts": {
+            "LSM compaction": {
+              "samples": 436,
+              "periodNs": 873747488
+            },
+            "LSM read path": {
+              "samples": 190,
+              "periodNs": 380761520
+            },
+            "Transaction sender recovery": {
+              "samples": 14,
+              "periodNs": 28056112
+            },
+            "Other or unresolved": {
+              "samples": 16,
+              "periodNs": 32064128
+            },
+            "Other LSM path": {
+              "samples": 8,
+              "periodNs": 16032064
+            },
+            "Prefetch and speculation": {
+              "samples": 6,
+              "periodNs": 12024048
+            },
+            "EVM execution and host": {
+              "samples": 24,
+              "periodNs": 48096192
+            },
+            "EVM precompiles": {
+              "samples": 1,
+              "periodNs": 2004008
+            },
+            "Trie and state commitments": {
+              "samples": 17,
+              "periodNs": 34068136
+            },
+            "Other cryptography": {
+              "samples": 1,
+              "periodNs": 2004008
+            }
+          },
+          "callerSyncNs": 0
+        },
+        "np_stage_block": {
+          "wallNs": 6055290,
+          "callerCpuNs": 6055425,
+          "callerCounts": {
+            "Other cryptography": {
+              "samples": 1,
+              "periodNs": 2004008
+            },
+            "Other LSM path": {
+              "samples": 1,
+              "periodNs": 2004008
+            }
+          },
+          "otherCounts": {
+            "LSM compaction": {
+              "samples": 3,
+              "periodNs": 6012024
+            }
+          },
+          "callerSyncNs": 0
+        },
+        "prepare_transactions": {
+          "wallNs": 262920,
+          "callerCpuNs": 262680,
+          "callerCounts": {},
+          "otherCounts": {},
+          "callerSyncNs": 0
+        },
+        "join_planner_senders": {
+          "wallNs": 7064519,
+          "callerCpuNs": 969100,
+          "callerCounts": {
+            "Transaction sender recovery": {
+              "samples": 1,
+              "periodNs": 2004008
+            }
+          },
+          "otherCounts": {
+            "LSM read path": {
+              "samples": 4,
+              "periodNs": 8016032
+            },
+            "Transaction sender recovery": {
+              "samples": 14,
+              "periodNs": 28056112
+            },
+            "LSM compaction": {
+              "samples": 4,
+              "periodNs": 8016032
+            }
+          },
+          "callerSyncNs": 0
+        },
+        "schedule_prewarm": {
+          "wallNs": 774410,
+          "callerCpuNs": 773580,
+          "callerCounts": {
+            "Prefetch and speculation": {
+              "samples": 1,
+              "periodNs": 2004008
+            }
+          },
+          "otherCounts": {},
+          "callerSyncNs": 0
+        },
+        "start_speculation": {
+          "wallNs": 821140,
+          "callerCpuNs": 820801,
+          "callerCounts": {},
+          "otherCounts": {
+            "LSM read path": {
+              "samples": 1,
+              "periodNs": 2004008
+            }
+          },
+          "callerSyncNs": 0
+        },
+        "ordered_transactions": {
+          "wallNs": 529133423,
+          "callerCpuNs": 280814122,
+          "callerCounts": {
+            "EVM execution and host": {
+              "samples": 24,
+              "periodNs": 48096192
+            },
+            "LSM read path": {
+              "samples": 84,
+              "periodNs": 168336672
+            },
+            "Other or unresolved": {
+              "samples": 2,
+              "periodNs": 4008016
+            },
+            "Prefetch and speculation": {
+              "samples": 3,
+              "periodNs": 6012024
+            },
+            "EVM precompiles": {
+              "samples": 1,
+              "periodNs": 2004008
+            },
+            "Other cryptography": {
+              "samples": 2,
+              "periodNs": 4008016
+            }
+          },
+          "otherCounts": {
+            "LSM compaction": {
+              "samples": 230,
+              "periodNs": 460921840
+            },
+            "LSM read path": {
+              "samples": 130,
+              "periodNs": 260521040
+            },
+            "Other or unresolved": {
+              "samples": 16,
+              "periodNs": 32064128
+            },
+            "Other LSM path": {
+              "samples": 8,
+              "periodNs": 16032064
+            },
+            "Prefetch and speculation": {
+              "samples": 6,
+              "periodNs": 12024048
+            },
+            "EVM execution and host": {
+              "samples": 24,
+              "periodNs": 48096192
+            },
+            "EVM precompiles": {
+              "samples": 1,
+              "periodNs": 2004008
+            },
+            "Trie and state commitments": {
+              "samples": 1,
+              "periodNs": 2004008
+            },
+            "Other cryptography": {
+              "samples": 1,
+              "periodNs": 2004008
+            }
+          },
+          "callerSyncNs": 0
+        },
+        "drain_helpers": {
+          "wallNs": 1451469,
+          "callerCpuNs": 1449921,
+          "callerCounts": {},
+          "otherCounts": {
+            "LSM compaction": {
+              "samples": 1,
+              "periodNs": 2004008
+            }
+          },
+          "callerSyncNs": 0
+        },
+        "post_execution": {
+          "wallNs": 481151,
+          "callerCpuNs": 481470,
+          "callerCounts": {},
+          "otherCounts": {},
+          "callerSyncNs": 0
+        },
+        "finish_receipts": {
+          "wallNs": 10040,
+          "callerCpuNs": 9550,
+          "callerCounts": {},
+          "otherCounts": {},
+          "callerSyncNs": 0
+        },
+        "compute_state_root": {
+          "wallNs": 448583379,
+          "callerCpuNs": 52942265,
+          "callerCounts": {
+            "Trie and state commitments": {
+              "samples": 4,
+              "periodNs": 8016032
+            },
+            "LSM read path": {
+              "samples": 5,
+              "periodNs": 10020040
+            },
+            "Other or unresolved": {
+              "samples": 3,
+              "periodNs": 6012024
+            }
+          },
+          "otherCounts": {
+            "LSM compaction": {
+              "samples": 199,
+              "periodNs": 398797592
+            },
+            "LSM read path": {
+              "samples": 55,
+              "periodNs": 110220440
+            },
+            "Trie and state commitments": {
+              "samples": 16,
+              "periodNs": 32064128
+            }
+          },
+          "callerSyncNs": 0
+        },
+        "validate_commitments": {
+          "wallNs": 75570,
+          "callerCpuNs": 74271,
+          "callerCounts": {},
+          "otherCounts": {},
+          "callerSyncNs": 0
+        },
+        "capture_indexes": {
+          "wallNs": 1172160,
+          "callerCpuNs": 1172380,
+          "callerCounts": {
+            "Other or unresolved": {
+              "samples": 1,
+              "periodNs": 2004008
+            }
+          },
+          "otherCounts": {
+            "LSM compaction": {
+              "samples": 1,
+              "periodNs": 2004008
+            }
+          },
+          "callerSyncNs": 0
+        },
+        "fc_prepare_head": {
+          "wallNs": 3640,
+          "callerCpuNs": 3160,
+          "callerCounts": {},
+          "otherCounts": {},
+          "callerSyncNs": 0
+        },
+        "fc_validate_ancestry": {
+          "wallNs": 2670,
+          "callerCpuNs": 2590,
+          "callerCounts": {},
+          "otherCounts": {},
+          "callerSyncNs": 0
+        },
+        "fc_apply_head": {
+          "wallNs": 1770400,
+          "callerCpuNs": 1770571,
+          "callerCounts": {
+            "Other cryptography": {
+              "samples": 1,
+              "periodNs": 2004008
+            }
+          },
+          "otherCounts": {
+            "LSM compaction": {
+              "samples": 1,
+              "periodNs": 2004008
+            }
+          },
+          "callerSyncNs": 0
+        },
+        "fc_finalize": {
+          "wallNs": 3304130,
+          "callerCpuNs": 1710309,
+          "callerCounts": {},
+          "otherCounts": {
+            "LSM compaction": {
+              "samples": 2,
+              "periodNs": 4008016
+            }
+          },
+          "callerSyncNs": 2437730
+        },
+        "fc_write_durable_pointers": {
+          "wallNs": 2456920,
+          "callerCpuNs": 863578,
+          "callerCounts": {},
+          "otherCounts": {
+            "LSM compaction": {
+              "samples": 2,
+              "periodNs": 4008016
+            }
+          },
+          "callerSyncNs": 2437730
+        },
+        "fc_persist_policy": {
+          "wallNs": 842750,
+          "callerCpuNs": 842601,
+          "callerCounts": {},
+          "otherCounts": {},
+          "callerSyncNs": 0
+        }
+      },
+      "syncMs": 2.43773,
+      "coincidentProcessIoBounds": {
+        "storageReadBytes": {
+          "minimum": 95846400,
+          "maximum": 178712576
+        },
+        "storageWriteBytes": {
+          "minimum": 29626368,
+          "maximum": 50798592
+        },
+        "cpuPressureSomeUs": {
+          "minimum": 5729,
+          "maximum": 13859
+        },
+        "cpuPressureFullUs": {
+          "minimum": 2853,
+          "maximum": 5326
+        },
+        "ioPressureSomeUs": {
+          "minimum": 204603,
+          "maximum": 363752
+        },
+        "ioPressureFullUs": {
+          "minimum": 195198,
+          "maximum": 330807
+        },
+        "memoryPressureSomeUs": {
+          "minimum": 85,
+          "maximum": 288
+        },
+        "memoryPressureFullUs": {
+          "minimum": 85,
+          "maximum": 276
+        }
+      }
+    }
+  ],
+  "storageMaintenance": [
+    {
+      "startNs": 28130720351082,
+      "endNs": 28132199264379,
+      "tid": 294759,
+      "sameThreadCalls": [
+        {
+          "block_number": 26032612,
+          "block_hash": "0x345515eacd60613d9fe57b60de7c4a2d96a9fe0389b42da88b35d6b5b41290cb",
+          "method": "newPayload",
+          "same_thread": true,
+          "overlap_ns": 1478913297
+        }
+      ],
+      "row": {
+        "start_monotonic_ns": 28130720351082,
+        "wall_ns": 1478913297,
+        "thread_cpu_ns": 432119223,
+        "tid": 294759,
+        "memtable_bytes": 135917160,
+        "threshold_bytes": 134217728,
+        "sequence": 2080091433,
+        "background_compaction": true,
+        "foreground_compactions": 0,
+        "flush_columns_ns": 433355791,
+        "version_lock_ns": 3310,
+        "compact_ns": 1170,
+        "publish_manifest_ns": 2539560,
+        "truncate_wal_ns": 38347117,
+        "l0_backpressure_ns": 1004666349
+      },
+      "leaf": [
+        [
+          "hash.crc.impl.Crc\u27e8\u2026\u27e9.tableEntry",
+          68
+        ],
+        [
+          "hash.crc.impl.Crc\u27e8\u2026\u27e9.update",
+          19
+        ],
+        [
+          "mem.eqlBytes",
+          8
+        ],
+        [
+          "mem.eqlBytes__struct_121838.isNotEqual",
+          7
+        ],
+        [
+          "lsm.memtable.Iterator.advance",
+          4
+        ],
+        [
+          "lsm.memtable.Iterator.settle",
+          3
+        ]
+      ],
+      "samples": 126,
+      "crcLeafSamples": 87
+    },
+    {
+      "startNs": 28142075507632,
+      "endNs": 28143539364810,
+      "tid": 294759,
+      "sameThreadCalls": [
+        {
+          "block_number": 26032643,
+          "block_hash": "0xba45c4bcd0420005eb5a895304e472498357fcd74e514d75aa7cb01fcebd8763",
+          "method": "newPayload",
+          "same_thread": true,
+          "overlap_ns": 1463857178
+        }
+      ],
+      "row": {
+        "start_monotonic_ns": 28142075507632,
+        "wall_ns": 1463857178,
+        "thread_cpu_ns": 415382618,
+        "tid": 294759,
+        "memtable_bytes": 135913746,
+        "threshold_bytes": 134217728,
+        "sequence": 2080458725,
+        "background_compaction": true,
+        "foreground_compactions": 0,
+        "flush_columns_ns": 416618592,
+        "version_lock_ns": 2600,
+        "compact_ns": 1271,
+        "publish_manifest_ns": 4226739,
+        "truncate_wal_ns": 38485257,
+        "l0_backpressure_ns": 1004522719
+      },
+      "leaf": [
+        [
+          "hash.crc.impl.Crc\u27e8\u2026\u27e9.tableEntry",
+          62
+        ],
+        [
+          "hash.crc.impl.Crc\u27e8\u2026\u27e9.update",
+          19
+        ],
+        [
+          "lsm.memtable.Iterator.advance",
+          12
+        ],
+        [
+          "mem.eqlBytes",
+          7
+        ],
+        [
+          "mem.eqlBytes__struct_121838.isNotEqual",
+          7
+        ],
+        [
+          "compiler_rt.memcpy.copyBlocks",
+          5
+        ]
+      ],
+      "samples": 124,
+      "crcLeafSamples": 81
+    },
+    {
+      "startNs": 28153078291424,
+      "endNs": 28154562783610,
+      "tid": 294759,
+      "sameThreadCalls": [
+        {
+          "block_number": 26032675,
+          "block_hash": "0xc6c5c7f146556a100838c929fb4b535a0af0d2842ed28f3e9c59a9ee7d02d8d3",
+          "method": "newPayload",
+          "same_thread": true,
+          "overlap_ns": 1484492186
+        }
+      ],
+      "row": {
+        "start_monotonic_ns": 28153078291424,
+        "wall_ns": 1484492186,
+        "thread_cpu_ns": 434638292,
+        "tid": 294759,
+        "memtable_bytes": 137356456,
+        "threshold_bytes": 134217728,
+        "sequence": 2080840216,
+        "background_compaction": true,
+        "foreground_compactions": 0,
+        "flush_columns_ns": 437914320,
+        "version_lock_ns": 2680,
+        "compact_ns": 1220,
+        "publish_manifest_ns": 3770060,
+        "truncate_wal_ns": 38521966,
+        "l0_backpressure_ns": 1004281940
+      },
+      "leaf": [
+        [
+          "hash.crc.impl.Crc\u27e8\u2026\u27e9.tableEntry",
+          70
+        ],
+        [
+          "hash.crc.impl.Crc\u27e8\u2026\u27e9.update",
+          20
+        ],
+        [
+          "mem.eqlBytes",
+          5
+        ],
+        [
+          "mem.eqlBytes__struct_121838.isNotEqual",
+          5
+        ],
+        [
+          "lsm.memtable.Iterator.advance",
+          4
+        ],
+        [
+          "lsm.block.order",
+          4
+        ]
+      ],
+      "samples": 125,
+      "crcLeafSamples": 90
+    }
+  ],
+  "storageRecords": {
+    "lsm_maintenance": 3,
+    "lsm_writer_wait": 1
+  },
+  "sourceFilesSha256": {
+    "perf-symbols-weighted.txt.gz": "9f1c56a2dad7790e17fe7a4725e48b522f60843b080b0677787d4dd22b1388a1",
+    "perf-attributes.txt": "b50cf46f3e07644e399c2d2ca62084afeeb321dbd29d94b4b04798ea858f06ff",
+    "perf-self.txt": "457e041633c5c3998a83788964a11f4ffa0fbedc6c20d6063f09469bbf35c3fa",
+    "zevm-stages.jsonl": "2911db329d84b888646cd796995a62356545aabfbde2f55fc996e947effacd15",
+    "zevm-storage-stages.jsonl": "888814360c7f5a22c225458ad3c9dc467551490c7e409834e8805b9bb1befc65",
+    "sync-intervals.jsonl": "88a60c00ca3a2eca312327df475019aa2fd9d0567325ef1784c9dcf5048ff4ab",
+    "scheduler.jsonl": "cece417a3e16b5368ca34e9bb1ab3dddffa1902db629fb29e71f540b9526a04a",
+    "expb/samples.jsonl": "2f0ec2cc52519f1a7387edacdffa57bac1f8b4cc04fbd0b5af90358024812743",
+    "expb/verified.json": "254ccaaae1c8835d1db01f4bc6f0cecce93ace6d6adf3f236b0114d5b0340ee7",
+    "round-complete.json": "4340807bda27de5bc0cfbf7c24b34cac8e2990c78a0cb5e42f05d0080657eb30"
+  }
+}

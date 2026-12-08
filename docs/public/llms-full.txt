@@ -2681,6 +2681,10 @@ The six changes together raised throughput **49.5%**. Most of the elapsed time s
 
 ### CPU spent during the mainnet replay
 
+On ZEVM, **41.4%** of measured user-mode CPU sample periods were in LSM compaction, **36.1%** in storage reads and **8.4%** in EVM/host execution after accounting for storage and precompiles separately. Workers kept running while the Engine thread was waiting. Of 375 on-CPU samples from that thread during its three long maintenance pauses, 258 landed in CRC32C. Time asleep under storage backpressure is visible in the wall-clock trace above. [Per-block data and classifier](https://github.com/evmts/zevm/tree/codex/zevm-mainnet-replay-review/bench/cross-client/mainnet-replay/results/mainnet-26032571)
+
+![ZEVM user-mode CPU sampled in storage, EVM and other work, with time spent on the Engine thread.](/docs/diagrams/replay/zevm-mainnet-native.png)
+
 Six RocksDB background threads used **56–58 CPU-seconds** and the dedicated .NET tiered-JIT thread used **4.9–5.1 CPU-seconds** during the 112 measured blocks in each of two instrumented runs. The whole process used **109–112 CPU-seconds** in roughly **18.74 seconds**. This JIT compiles the managed node software. Contract bytecode compilation in ZEVM is measured separately below.
 
 ![CPU on six RocksDB workers and the CLR tiered compiler, plus user-mode code samples for two Nethermind mainnet replays.](/docs/diagrams/replay/nethermind-mainnet-cpu.png)

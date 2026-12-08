@@ -136,6 +136,16 @@ To render the graph from the compact data, run `python3 render_mainnet_pair.py r
 
 The three largest repeatable gaps all coincide with synchronous storage maintenance on ZEVM’s Engine thread. On blocks **26,032,612, 26,032,643 and 26,032,675** it repeatedly slept while the database had too many level-0 tables, spending **1.00 s per block** there and **0.42–0.44 s** flushing columns. The three maintenance windows total **4.43 s**. The remaining difference is distributed across other work. Across the entire diagnostic window ZEVM spent **19.68 s** in ordered transactions and **14.91 s** computing state roots. The calling thread used **10.66 s** and **3.33 s** of CPU in those stages respectively. [Measured intervals, source fingerprints and figure](results/mainnet-26032571/paired-mainnet-stages.md)
 
+### What the CPUs were doing
+
+A diagnostic run of the reviewed ZEVM build recorded 45,360 user-mode CPU samples during the 112 measured blocks. Weighting each sample by its recorded period, **41.4%** of sampled CPU was in LSM compaction and **36.1%** was in the LSM read path. **8.4%** was in EVM execution and host operations after separating storage and precompiles. During ordered transactions alone, the calling thread recorded **5.30 CPU-s** in storage reads and **3.09 CPU-s** in EVM/host work. Other threads concurrently recorded **20.09 CPU-s** in storage reads and **17.50 CPU-s** in compaction. Those worker CPU-seconds can overlap the requesting thread.
+
+Inside the three slow maintenance intervals, 258 of 375 user-mode samples on the calling thread landed directly in CRC32C. The thread spent about a second per interval in level-0 backpressure, which produces no user-mode samples while it sleeps. [Native profiling report](results/mainnet-26032571/zevm-mainnet-native.md) · [Aggregate attribution](results/mainnet-26032571/zevm-mainnet-native.json) · [Per-block period counts and stage ownership](results/mainnet-26032571/zevm-mainnet-native.blocks.jsonl.gz)
+
+![User-mode CPU samples by ZEVM subsystem, thread ownership and Engine wall time](../../../docs/public/diagrams/replay/zevm-mainnet-native.png)
+
+To replot from compact data and check the full attribution, copy the two `zevm-mainnet-native*.json` files and `zevm_native_figure.py` from `results/mainnet-26032571` into an output folder and run `python3 zevm_native_figure.py --folder . --build-data` there. The underlying classifier is [zevm_native_profile.py](results/mainnet-26032571/zevm_native_profile.py).
+
 ### How often speculation and storage lookahead helped
 
 The reviewed launch enabled selective execution, storage lookahead and adaptive persistence, with a six-worker budget. The production executable kept native contract compilation off. The diagnostic counters below cover **all 128 imported blocks**, including the 16 warmup blocks.

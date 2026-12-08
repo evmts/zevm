@@ -1,0 +1,10 @@
+{
+  "round": "zevm-trace",
+  "files": {
+    "mnt/zevm-expb/rounds/zevm-trace/perf.data": "d587c6c4d379280824b4b1b69db0b21ffd4383ef3cd4a921cf4798f734287f12",
+    "mnt/zevm-expb/rounds/zevm-trace/sync.data": "cf1d8f8f4c8cc75ed67ed6074ad0c0aa1a4fce89b1d599262ca9e695c96e2e37"
+  },
+  "archiveSha256": "f053f080dcf1d9ac0b58670d473767a95da62290bc3cadd09365b45446f998d2",
+  "archiveBytes": 810435,
+  "googleCloudBuilderPath": "zevm-mainnet-review/dedicated-gce-evidence/real-mainnet-archives/zevm-trace-recordings.tgz"
+}

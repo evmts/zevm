@@ -1,0 +1,52 @@
+{
+  "client": "zevm",
+  "executable": "1485450d7a9404f9bd997aad7f5e0ee916f65ed5c44ddbbca4129eed28cfa8d3",
+  "canonical": {
+    "parent": "0xd8a3eead3e57449522dff4a2cbb4a9c3a05fff803003bdf16e9dd8e4e591c710",
+    "parentStateRoot": "0xf4f911f5b6c8c55ee1d49b81bdda3faac48c02381a779325018d9ee47e59dbe3",
+    "tip": "0xf24c5069bf6f8abf9f2004488784e001a10d397d8154d74f290325d1a5b40fd3",
+    "tipStateRoot": "0x9188df1c308641a67a9446d4180a97f87c0190426250fa50aecd8da7ef5f4389",
+    "tipReceiptsRoot": "0x6071bb59ab8c07cab98ff6dc8149ca026cb03013580e282bcebde9ec859cd96b",
+    "verifiedHeaders": 128
+  },
+  "metrics": {
+    "newPayload": {
+      "samples": 112,
+      "sumMs": 41049.020752,
+      "p50Ms": 298.1748535,
+      "p99Ms": 1697.4479967900002
+    },
+    "forkchoiceUpdated": {
+      "samples": 112,
+      "sumMs": 527.831383,
+      "p50Ms": 4.62791,
+      "p99Ms": 6.9031951099999995
+    },
+    "iteration": {
+      "samples": 112,
+      "sumMs": 41909.754408,
+      "p50Ms": 306.3602425,
+      "p99Ms": 1703.6140618
+    },
+    "measuredGas": 3532682422,
+    "iterationMGasPerSecond": 84.29260614625933
+  },
+  "process": {
+    "interval": "k6 invocation including warmup and RPC delivery",
+    "userCpuSeconds": 103.16,
+    "systemCpuSeconds": 25.4,
+    "storageReadBytes": 6216830976,
+    "storageWriteBytes": 2281586688,
+    "elapsedSeconds": 53.55497608,
+    "clockTicksPerSecond": 100,
+    "peakRssSinceClientStartKiB": 8288948
+  },
+  "restart": {
+    "preStopHeadCheckSeconds": 0.0017299200007983018,
+    "postReplayDiagnosticsSeconds": 0.0010349699987273198,
+    "processExit": "EXPB_UNIT_EXIT success exited 0",
+    "stopSeconds": 6.373421745000087,
+    "k6ThroughCleanExitSeconds": 60.51126053199914,
+    "restartToRpcSeconds": 24.86758189700049
+  }
+}

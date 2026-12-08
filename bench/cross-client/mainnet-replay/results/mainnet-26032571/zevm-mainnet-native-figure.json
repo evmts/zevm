@@ -1,0 +1,167 @@
+{
+  "artifactSha256": "b3f58a0ecd614a547c7b8f38f7043002fcead2e7bb5fc49f073b7eb3a546fb8d",
+  "blocks": 112,
+  "vCPUs": 6,
+  "first": 26032587,
+  "last": 26032698,
+  "sourcePerfSha256": "d587c6c4d379280824b4b1b69db0b21ffd4383ef3cd4a921cf4798f734287f12",
+  "executableSha256": "1485450d7a9404f9bd997aad7f5e0ee916f65ed5c44ddbbca4129eed28cfa8d3",
+  "periodNs": 90901802880,
+  "categories": {
+    "LSM compaction": {
+      "totalNs": 37625250200,
+      "callerNs": 0,
+      "otherThreadNs": 36777554816,
+      "outsideStageNs": 847695384,
+      "samples": 18775
+    },
+    "LSM read path": {
+      "totalNs": 32799598936,
+      "callerNs": 6396793536,
+      "otherThreadNs": 25721442680,
+      "outsideStageNs": 681362720,
+      "samples": 16367
+    },
+    "EVM execution and host": {
+      "totalNs": 7591182304,
+      "callerNs": 3116232440,
+      "otherThreadNs": 4474949864,
+      "outsideStageNs": 0,
+      "samples": 3788
+    },
+    "Other or unresolved": {
+      "totalNs": 3104208392,
+      "callerNs": 885771536,
+      "otherThreadNs": 1967935856,
+      "outsideStageNs": 250501000,
+      "samples": 1549
+    },
+    "Other LSM path": {
+      "totalNs": 2597194368,
+      "callerNs": 190380760,
+      "otherThreadNs": 2386773528,
+      "outsideStageNs": 20040080,
+      "samples": 1296
+    },
+    "Trie and state commitments": {
+      "totalNs": 2581162304,
+      "callerNs": 529058112,
+      "otherThreadNs": 1969939864,
+      "outsideStageNs": 82164328,
+      "samples": 1288
+    },
+    "Transaction sender recovery": {
+      "totalNs": 1549098184,
+      "callerNs": 64128256,
+      "otherThreadNs": 1484969928,
+      "outsideStageNs": 0,
+      "samples": 773
+    },
+    "Prefetch and speculation": {
+      "totalNs": 847695384,
+      "callerNs": 218436872,
+      "otherThreadNs": 629258512,
+      "outsideStageNs": 0,
+      "samples": 423
+    },
+    "Other cryptography": {
+      "totalNs": 797595184,
+      "callerNs": 629258512,
+      "otherThreadNs": 166332664,
+      "outsideStageNs": 2004008,
+      "samples": 398
+    },
+    "Foreground LSM maintenance": {
+      "totalNs": 751503000,
+      "callerNs": 751503000,
+      "otherThreadNs": 0,
+      "outsideStageNs": 0,
+      "samples": 375
+    },
+    "EVM precompiles": {
+      "totalNs": 657314624,
+      "callerNs": 206412824,
+      "otherThreadNs": 450901800,
+      "outsideStageNs": 0,
+      "samples": 328
+    }
+  },
+  "stages": {
+    "np_preflight": {
+      "wallNs": 1331237,
+      "callerCpuNs": 1274876
+    },
+    "np_parent_state": {
+      "wallNs": 226379,
+      "callerCpuNs": 221302
+    },
+    "np_stage_block": {
+      "wallNs": 4915688894,
+      "callerCpuNs": 1759632799
+    },
+    "prepare_transactions": {
+      "wallNs": 19246747,
+      "callerCpuNs": 19080108
+    },
+    "join_planner_senders": {
+      "wallNs": 463310181,
+      "callerCpuNs": 86571070
+    },
+    "schedule_prewarm": {
+      "wallNs": 39848681,
+      "callerCpuNs": 39352400
+    },
+    "start_speculation": {
+      "wallNs": 82029884,
+      "callerCpuNs": 81794620
+    },
+    "ordered_transactions": {
+      "wallNs": 19677541616,
+      "callerCpuNs": 10655992368
+    },
+    "drain_helpers": {
+      "wallNs": 131707528,
+      "callerCpuNs": 131573122
+    },
+    "post_execution": {
+      "wallNs": 53997019,
+      "callerCpuNs": 54034759
+    },
+    "finish_receipts": {
+      "wallNs": 980501,
+      "callerCpuNs": 915414
+    },
+    "compute_state_root": {
+      "wallNs": 14908043393,
+      "callerCpuNs": 3326685292
+    },
+    "validate_commitments": {
+      "wallNs": 5768522,
+      "callerCpuNs": 5622654
+    },
+    "capture_indexes": {
+      "wallNs": 91738019,
+      "callerCpuNs": 91759554
+    },
+    "fc_prepare_head": {
+      "wallNs": 425483,
+      "callerCpuNs": 368060
+    },
+    "fc_validate_ancestry": {
+      "wallNs": 297333,
+      "callerCpuNs": 293003
+    },
+    "fc_apply_head": {
+      "wallNs": 150495856,
+      "callerCpuNs": 150516586
+    },
+    "fc_write_durable_pointers": {
+      "wallNs": 199844558,
+      "callerCpuNs": 84821868
+    },
+    "fc_persist_policy": {
+      "wallNs": 136180017,
+      "callerCpuNs": 136096035
+    }
+  }
+}
