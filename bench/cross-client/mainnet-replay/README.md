@@ -12,13 +12,15 @@ Install EXPB at commit `880f4dc7523224b011a8d5526b0cc77d259bde94` with its froze
 
 The six-core Google Cloud build uses Zig 0.15.2 and `zig build -Doptimize=ReleaseFast -Dcpu=znver3`. From a clean checkout of the ZEVM review branch, run `bash tools/checkout-native.sh` to materialize all three revisions in `native-dependencies.json`. The manifest pins Guillotine to `fd952c42de6830ce6c5f678114e5460606ed2ebe`, the storage-address plan backport used by the benchmark binaries. Its static checks, build and 884 opcode tests passed on Google Cloud. The original ZEVM baseline at `cde4f9e5d80a789cf6a46a50cdf1bce39efef600` pins Guillotine to `840f87e6`. [Tested Guillotine revision](https://github.com/evmts/guillotine/commit/fd952c42de6830ce6c5f678114e5460606ed2ebe)
 
-| Executable | SHA-256 on the Google Cloud builder |
-| --- | --- |
-| Reviewed ZEVM, production configuration | `bcf11d21889fdb3d5e6c63963886d2d70584657d1ecc0426b7750ca0fde6797e` |
-| Same runtime sources, diagnostic build with symbols and frame pointers | `a9ac0b469cedc8601f997037a59973da3f48c1163ee933d3715408645edc77c3` |
-| Conservative contract JIT | `072e6bc24c8a9706a202fdbc4dd3f2190e93f98701b742a290de348f99d3fd29` |
-| Aggressive contract JIT | `a0aa426e3350fb35e5dd53eeb5bc61c13ea75334c79183db3283c37a05b33588` |
-| Conservative contract JIT with compiler CPU recording | `3fa2085cb6cdb78b9466e91b19f93efc5a6fe427db80df73ba6a2bd630eaf9d6` |
+The C7 executables include the fix that keeps work spawned by an inline batch in its caller’s group. The corresponding native tests passed (2,681 passed, two skipped), along with both WebAssembly builds and the static checks. [Worker fix and regression test](https://github.com/evmts/zevm/commit/582ad82020d639832819cf8303e9ce72cfa6fe4c) · [Dependency manifest](../../../native-dependencies.json)
+
+| Executable | Worker-group fix (C7) | Earlier benchmark build (C6) |
+| --- | --- | --- |
+| Reviewed ZEVM, production configuration | `85e6e400aa6de6d8afbf9d31a0e5f35143760030485fb1237bfdce865b94e0af` | `bcf11d21889fdb3d5e6c63963886d2d70584657d1ecc0426b7750ca0fde6797e` |
+| Same runtime sources, diagnostic build with symbols and frame pointers | `1485450d7a9404f9bd997aad7f5e0ee916f65ed5c44ddbbca4129eed28cfa8d3` | `a9ac0b469cedc8601f997037a59973da3f48c1163ee933d3715408645edc77c3` |
+| Conservative contract JIT | `ba9e36527ce4f819920f963edbbf025237e6d275670ba4dac46368067389f25c` | `072e6bc24c8a9706a202fdbc4dd3f2190e93f98701b742a290de348f99d3fd29` |
+| Aggressive contract JIT | `2a7fb5281c703dd3234afad400e826ef19aba89653b1db16deecef11f1e55a52` | `a0aa426e3350fb35e5dd53eeb5bc61c13ea75334c79183db3283c37a05b33588` |
+| Conservative contract JIT with compiler CPU recording | `c306707e93b9af6a0abb12094fc1260f8f87ce05afb72f2d8e2c2c422460dc9e` | `3fa2085cb6cdb78b9466e91b19f93efc5a6fe427db80df73ba6a2bd630eaf9d6` |
 
 The workload driver records the SHA-256 of the process that actually owns the listening socket for every round. Older synthetic measurements include binaries from earlier review iterations. Use the per-round record to select the source and instrumentation for comparison. [JIT build procedure](../jit-study/README.md) · [ZEVM engine timings](ZEVM-STAGE-TIMINGS.md)
 
@@ -55,6 +57,8 @@ ZEVM uses its own flat_lsm format. It needs its own parent database. One candida
 With discovery disabled, set ZEVM’s bootnode to Nethermind’s loopback enode and call `admin_addPeer(zevmLoopbackEnode, true)` on Nethermind. Send the pinned forkchoice target over ZEVM’s authenticated Engine API. In the GCE preflight the static peer negotiated `snap/1`, ZEVM adopted block 16 with 51 accounts and 25 slots, and both clients returned the same block hash, state root and receipts root. After shutting down the peer, a fresh ZEVM process reopened the same roots from disk. Records are in `p2p-trial/matched.json` and `p2p-trial/cold-reopen.json` on the benchmark volume. Durable copies are on the Google Cloud builder under `~/zevm-mainnet-review/dedicated-gce-evidence/p2p-trial/`. A mainnet run also needs to catch up from its selected pivot and verify the pinned mainnet header on restart.
 
 We also exercised the chain-ID-1 SNAP path on a 48-block synthetic chain. ZEVM downloaded 10,070 accounts and 2,064 storage slots from a single loopback peer, adopted the pivot at block 32, replayed the final 16 blocks and reopened at block 48 with the expected roots. A separate wire probe verified one account and 1,490 storage entries at each of three distinct roots (heights 64, 80, and 16) served by a cold-restarted Nethermind flat archive. These checks exercise retention, peer direction and pivot catch-up. The mainnet archive has its own parent hash and independent qualification. During the live seed, run `python3 snap-bootstrap-observe.py --interval 30` to observe per-client CPU and disk rates, SNAP queues, trie-build progress and retry classes. The sampler exports counts and timing fields. [SNAP progress sampler](snap-bootstrap-observe.py)
+
+Account and slot counts start a new series on a SNAP restart or repivot. Track each attempt separately. In the trie-build phase, compare `hashed_accts` with the number of accounts the same attempt fetched and watch the last active shard. A single large contract can dominate the tail. The serving Nethermind peer dispatches SNAP requests through its background scheduler, which defaults to two workers. The sampler reports both clients’ CPU and disk rates so a plateau can be checked on either side. [ZEVM sync phases](../../../src/p2p/snap_stream_sync.zig) · [Nethermind SNAP dispatcher](https://github.com/NethermindEth/nethermind/blob/8b187c8ce01590ea60cfae0aa6cc0665bb70c74e/src/Nethermind/Nethermind.Network/P2P/Subprotocols/Snap/V1/Snap1ProtocolHandler.cs#L90) · [Nethermind scheduler default](https://github.com/NethermindEth/nethermind/blob/8b187c8ce01590ea60cfae0aa6cc0665bb70c74e/src/Nethermind/Nethermind.Api/InitConfig.cs#L43)
 
 ## Timing
 

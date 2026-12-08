@@ -2107,5 +2107,58 @@
         ]
       }
     }
+  },
+  "workerGroupQualification": {
+    "purpose": "Single-client C7 diagnostic qualification during archive extraction",
+    "timingSeriesEligible": false,
+    "sourceRevision": "582ad82020d639832819cf8303e9ce72cfa6fe4c",
+    "guillotineRevision": "fd952c42de6830ce6c5f678114e5460606ed2ebe",
+    "variants": {
+      "zen3": {
+        "executableSha256": "85e6e400aa6de6d8afbf9d31a0e5f35143760030485fb1237bfdce865b94e0af",
+        "verificationSha256": "0b643359d508a8bf2a2082279e99e30e3dbf65f18e6fe25f394f1977171a5f50"
+      },
+      "symbols": {
+        "executableSha256": "1485450d7a9404f9bd997aad7f5e0ee916f65ed5c44ddbbca4129eed28cfa8d3",
+        "verificationSha256": "abd9763813c55e3394b09ef460843cb44c6a33c8dcee065b8a4cd001b2592d35"
+      },
+      "jit": {
+        "executableSha256": "ba9e36527ce4f819920f963edbbf025237e6d275670ba4dac46368067389f25c",
+        "verificationSha256": "72ec72ee18badde0bf4b195c817558c34fc0f3b052fbf698f5c8d09ad0f623da"
+      },
+      "aggressive": {
+        "executableSha256": "2a7fb5281c703dd3234afad400e826ef19aba89653b1db16deecef11f1e55a52",
+        "verificationSha256": "e1ad3674b5ee57b0d9c983438dbf3056afe823a192ba42662a50abbefeb44f11"
+      },
+      "profile": {
+        "executableSha256": "c306707e93b9af6a0abb12094fc1260f8f87ce05afb72f2d8e2c2c422460dc9e",
+        "verificationSha256": "8338ebaaea96b4e34d8c997985f9ecc90f6e948c551f4f635b3e588eab338940"
+      }
+    },
+    "checks": {
+      "native": "49/49 steps; 2681/2683 tests passed; 2 skipped",
+      "wasm": "24/24 steps",
+      "fastCheck": "passed"
+    },
+    "maintenance": {
+      "clock": "CLOCK_MONOTONIC",
+      "sameThreadUserSamples": 775,
+      "crc32cSamples": 543,
+      "flushWallNs": [
+        604024095,
+        573770118,
+        623435744,
+        635283123,
+        632057913
+      ]
+    },
+    "canonical": {
+      "parent": "0xbd6f67808d7e3a5cd0c780c127c2f4bfcae616d1354174725ed71e21c0969cae",
+      "parentStateRoot": "0xcfa27c2eefb8e340fb9818f517970112b68096dacedfe973fd79b073c3e92752",
+      "tip": "0xcd5c73ec7fb38d536120cc9ae0fc6d342551bb2011ccb8e48232c0011f869068",
+      "tipStateRoot": "0x62c5dbad4e5094bcca354c33add2a1fe6c438c74fa60043547b87b3974e94de8",
+      "tipReceiptsRoot": "0x434b9d14c9c2cb8f2239b197f10523500a1f02d3b489c5b63ac57910715f520b",
+      "verifiedHeaders": 1000
+    }
   }
 }

@@ -4,7 +4,9 @@ The paired report identifies blocks that one client took longer to import and sp
 
 ![Three paired synthetic rounds show the newPayload and forkchoice time differences and five recurring ZEVM requests over 200 ms.](mixed-phase-timing.png)
 
-ZEVM recorded five 0.53–0.61 second requests in every round. Their block heights recurred near 191, 381, 568, 750 and 933. At the first cluster, round one spent 543 ms applying forkchoice for block 191, while round two spent 558 ms accepting block 192. All 15 delays also appeared inside ZEVM's RPC handler. The five blocks accounted for 2.75–2.88 seconds of the difference per round. A separate profiled round observed 26–28 completed sync calls per slow request, occupying 89–106 ms of each 541–578 ms request window. These measurements leave most of each slow request available for investigation.
+Across those three pairs, the 242 plain ETH transfer blocks contributed 5.35–5.85 s of the total time gap. The 387 ERC-20 blocks contributed 3.76–5.11 s, and the 48 EVM-compute blocks contributed 0.12–0.16 s. These are end-to-end differences summed by workload, including any flush on the same block. [Per-workload results for all three pairs](mixed-trace-results.json)
+
+ZEVM recorded five 0.53–0.61 second requests in every round. Their block heights recurred near 191, 381, 568, 750 and 933. At the first cluster, round one spent 543 ms applying forkchoice for block 191, while round two spent 558 ms accepting block 192. All 15 delays also appeared inside ZEVM's RPC handler. The five blocks accounted for 2.75–2.88 seconds of the difference per round. A separate profiled round observed 26–28 completed sync calls per slow request, occupying 89–106 ms of each 541–578 ms request window. The sync calls overlapped only part of each pause.
 
 Two dedicated diagnostic replays identified five synchronous LSM maintenance calls on the Engine request thread in each run. A write crossing the 128 MiB memtable threshold triggered the call. In the repeat with explicit monotonic clocks, maintenance took 533–581 ms wall time, including 491–537 ms flushing the in-memory columns to sorted tables. The calling thread used 496–509 ms of CPU per call. All five reported zero foreground compactions.
 
@@ -20,7 +22,7 @@ The final C6 symbolized build reproduced five synchronous flushes at blocks 188,
 
 Synthetic block 473 contains 384 transactions and consumes 12,830,112 gas. Of the 387 DeFi/ERC-20 blocks, it was closest to both clients’ median payload timings using the sum of the relative deviations. In these separate instrumented runs, Nethermind returned in 10.40 ms and ZEVM in 22.10 ms. The axes start at each client’s own first traced stage. Nethermind spent 6.71 ms recovering senders while the request handler prepared and submitted the block. ZEVM spent 3.96 ms in its sender join before 9.93 ms in ordered execution. The waits include time during which other threads can run. Each row shows elapsed time. [Source intervals and build receipt](mixed-trace-results.json)
 
-The symbolized reviewed build reproduced all 1,000 block headers and the same final roots as its ordinary executable. Five same-thread flushes persisted, lasting 536–547 ms. CRC32C appeared in 568 of 748 CPU samples in those intervals (75.9%). The deployed diagnostic wrapper selects this reviewed build for mainnet tracing.
+A subsequent run with the inline worker-group fix reproduced all 1,000 headers and final roots. CRC32C appeared in 543 of 775 same-thread samples (70.1%) across five flushes lasting 574–635 ms. Archive extraction was active on the same machine during this qualification. The three uninstrumented timing pairs above used the earlier builds. [Build fingerprints](README.md#rebuild-the-reviewed-zevm-client)
 
 ### Where sender recovery overlaps other work
 
