@@ -25,8 +25,34 @@ pub const Error = error{
     Corrupt,
 };
 
+/// Everything staging reads besides the pinned layers. Staging touches no
+/// `FlatDb` field, so a background writer may stage while the foreground
+/// keeps reading and pushing layers.
+pub const Source = struct {
+    kv: kv_mod.KvBackend,
+    /// Allocator for KV iterators and `scratch`. Thread-safe when staging runs
+    /// off the foreground thread.
+    gpa: std.mem.Allocator,
+    /// Owned by the caller and used by no one else while staging runs.
+    scratch: *std.ArrayList(u8),
+    history_floor: u64,
+    retention: ?u64,
+};
+
+pub const StageStats = @import("stage_stats.zig").StageStats;
+
+/// One atomic batch moving the store from `chain[0]`'s parent to `marker`.
+/// `ops` live in the arena given to `stageChain`; code and trie values alias
+/// the layers, which must stay alive until the batch is written.
+pub const StagedBatch = struct {
+    ops: []const kv_mod.Op,
+    new_floor: u64,
+    marker: codec.PersistedMarker,
+    stats: StageStats,
+};
+
 const RunningState = struct {
-    db: *flat_db.FlatDb,
+    src: Source,
     arena: std.mem.Allocator,
     accounts: std.AutoHashMapUnmanaged([32]u8, ?codec.AccountRecord) = .empty,
     storage: std.AutoHashMapUnmanaged([64]u8, u256) = .empty,
@@ -38,8 +64,8 @@ const RunningState = struct {
 
     fn currentAccount(self: *RunningState, ah: [32]u8) !?codec.AccountRecord {
         if (self.accounts.get(ah)) |rec| return rec;
-        if (try self.db.kv.get(.accounts, &ah, &self.db.scratch, self.db.allocator)) {
-            return try codec.decodeAccount(self.db.scratch.items);
+        if (try self.src.kv.get(.accounts, &ah, self.src.scratch, self.src.gpa)) {
+            return try codec.decodeAccount(self.src.scratch.items);
         }
         return null;
     }
@@ -47,8 +73,8 @@ const RunningState = struct {
     fn currentStorage(self: *RunningState, sk: [64]u8) !u256 {
         if (self.storage.get(sk)) |val| return val;
         if (self.wiped.contains(sk[0..32].*)) return 0;
-        if (try self.db.kv.get(.storage, &sk, &self.db.scratch, self.db.allocator)) {
-            return try codec.decodeSlotValue(self.db.scratch.items);
+        if (try self.src.kv.get(.storage, &sk, self.src.scratch, self.src.gpa)) {
+            return try codec.decodeSlotValue(self.src.scratch.items);
         }
         return 0;
     }
@@ -92,8 +118,8 @@ const RunningState = struct {
     }
 };
 
-/// Stages `chain` into one atomic KV write batch, including wipe tombstones,
-/// exact per-block reverse pre-images, history pruning, and `meta.persisted`.
+/// Stages and writes `chain` as one atomic KV batch, then adopts the new
+/// history floor. This is the synchronous flush path.
 pub fn flushChainAtomic(
     db: *flat_db.FlatDb,
     chain: []const *const layer_mod.BlockLayer,
@@ -102,32 +128,52 @@ pub fn flushChainAtomic(
     std.debug.assert(chain.len > 0);
     var arena_state = std.heap.ArenaAllocator.init(db.allocator);
     defer arena_state.deinit();
-    const arena = arena_state.allocator();
+    const batch = try stageChain(db.stageSource(), arena_state.allocator(), chain);
+    try db.kv.write(batch.ops, durable);
+    db.history_floor = batch.new_floor;
+    db.sync_flushed.add(batch.stats);
+}
 
-    var state = RunningState{ .db = db, .arena = arena };
+/// Stages `chain` into one atomic KV write batch, including wipe tombstones,
+/// exact per-block reverse pre-images, history pruning, and `meta.persisted`.
+/// Reads only `src.kv` and the layers; writes nothing.
+pub fn stageChain(
+    src: Source,
+    arena: std.mem.Allocator,
+    chain: []const *const layer_mod.BlockLayer,
+) !StagedBatch {
+    std.debug.assert(chain.len > 0);
+    var state = RunningState{ .src = src, .arena = arena };
+    var stats = StageStats{ .blocks = chain.len };
     const last = chain[chain.len - 1];
-    const target_floor = computeHistoryFloor(db.history_floor, db.options.history_retention, last.block_number);
-    const record_history = db.options.history_retention == null or db.options.history_retention.? > 0;
+    const target_floor = computeHistoryFloor(src.history_floor, src.retention, last.block_number);
+    const record_history = src.retention == null or src.retention.? > 0;
     for (chain) |blk| {
         const rec_blk = record_history and blk.block_number > target_floor;
         try applyLayer(&state, blk, rec_blk);
+        stats.input_writes += blk.accounts.count() + blk.storage.count() +
+            blk.trie_accounts.count() + blk.trie_storage.count();
     }
 
     var ops = std.ArrayListUnmanaged(kv_mod.Op).empty;
     try emitWipedDiskTombstones(&state, &ops);
     try emitFinalStateOps(&state, &ops);
+    stats.final_ops = ops.items.len;
+    stats.history_ops = state.history_ops.items.len;
     try ops.appendSlice(arena, state.history_ops.items);
 
-    const new_floor = try appendHistoryPruning(db, arena, target_floor, &ops);
-    const marker_bytes = try arena.dupe(u8, &codec.encodePersistedMarker(.{
+    const before_prune = ops.items.len;
+    const new_floor = try appendHistoryPruning(src, arena, target_floor, &ops);
+    stats.prune_ops = ops.items.len - before_prune;
+    const marker = codec.PersistedMarker{
         .number = last.block_number,
         .hash = last.block_hash,
         .state_root = last.state_root,
-    }));
+    };
+    const marker_bytes = try arena.dupe(u8, &codec.encodePersistedMarker(marker));
     try ops.append(arena, .{ .column = .meta, .key = keys.meta_persisted, .value = marker_bytes });
-
-    try db.kv.write(ops.items, durable);
-    db.history_floor = new_floor;
+    for (ops.items) |op| stats.payload_bytes += op.key.len + if (op.value) |v| v.len else 0;
+    return .{ .ops = ops.items, .new_floor = new_floor, .marker = marker, .stats = stats };
 }
 
 pub fn computeHistoryFloor(current_floor: u64, retention: ?u64, persisted_block: u64) u64 {
@@ -200,7 +246,7 @@ fn applyContractWipe(
         }
     }
     if (rec_hist and !state.wiped.contains(ah)) {
-        const it = try state.db.kv.iterate(state.db.allocator, .storage, &ah);
+        const it = try state.src.kv.iterate(state.src.gpa, .storage, &ah);
         defer it.deinit();
         while (try it.next()) |entry| {
             if (entry.key.len != 64 or !std.mem.eql(u8, entry.key[0..32], &ah)) break;
@@ -249,7 +295,7 @@ fn emitWipedDiskTombstones(state: *RunningState, ops: *std.ArrayListUnmanaged(kv
     var wipe_it = state.wiped.keyIterator();
     while (wipe_it.next()) |ah_ptr| {
         const ah = ah_ptr.*;
-        const s_it = try state.db.kv.iterate(state.db.allocator, .storage, &ah);
+        const s_it = try state.src.kv.iterate(state.src.gpa, .storage, &ah);
         defer s_it.deinit();
         while (try s_it.next()) |entry| {
             if (entry.key.len != 64 or !std.mem.eql(u8, entry.key[0..32], &ah)) break;
@@ -260,7 +306,7 @@ fn emitWipedDiskTombstones(state: *RunningState, ops: *std.ArrayListUnmanaged(kv
                 .value = null,
             });
         }
-        const t_it = try state.db.kv.iterate(state.db.allocator, .trie_storage, &ah);
+        const t_it = try state.src.kv.iterate(state.src.gpa, .trie_storage, &ah);
         defer t_it.deinit();
         while (try t_it.next()) |entry| {
             if (entry.key.len < 32 or !std.mem.eql(u8, entry.key[0..32], &ah)) break;
@@ -319,15 +365,15 @@ fn emitTrieMap(
 }
 
 fn appendHistoryPruning(
-    db: *flat_db.FlatDb,
+    src: Source,
     arena: std.mem.Allocator,
     new_floor: u64,
     ops: *std.ArrayListUnmanaged(kv_mod.Op),
 ) !u64 {
-    if (new_floor <= db.history_floor) return db.history_floor;
+    if (new_floor <= src.history_floor) return src.history_floor;
 
-    const start_key = keys.historyBlockPrefix(db.history_floor);
-    const it = try db.kv.iterate(db.allocator, .history, &start_key);
+    const start_key = keys.historyBlockPrefix(src.history_floor);
+    const it = try src.kv.iterate(src.gpa, .history, &start_key);
     defer it.deinit();
     while (try it.next()) |entry| {
         if (entry.key.len < 10 or entry.key[0] != 'd') break;
@@ -390,6 +436,7 @@ pub fn accountAt(
     target_block: u64,
     account_hash: [32]u8,
 ) !?codec.AccountRecord {
+    db.settleBelow(target_block);
     if (target_block < db.history_floor) return error.HistoryPruned;
     if (try resolveLayerHashAt(db, tip_hash, target_block)) |hash| {
         return db.getAccountByHash(hash, account_hash);
@@ -419,6 +466,7 @@ pub fn storageAt(
     account_hash: [32]u8,
     slot_hash: [32]u8,
 ) !u256 {
+    db.settleBelow(target_block);
     if (target_block < db.history_floor) return error.HistoryPruned;
     if (try resolveLayerHashAt(db, tip_hash, target_block)) |hash| {
         return db.getStorageByHash(hash, account_hash, slot_hash);
@@ -438,71 +486,4 @@ pub fn storageAt(
     }
     if (!try db.kv.get(.storage, &sk, &db.scratch, db.allocator)) return 0;
     return try codec.decodeSlotValue(db.scratch.items);
-}
-
-test "multi-block flush preserves exact history across repeated writes, wipes, and retention pruning" {
-    const allocator = std.testing.allocator;
-    var mem = kv_mod.MemKv.init(allocator);
-    defer mem.deinit();
-    var db = try flat_db.FlatDb.open(allocator, mem.backend(), .{ .cache_bytes = 2048, .history_retention = null });
-    defer db.deinit();
-
-    const h0 = db.persistedMarker().hash;
-    const h1 = [_]u8{1} ** 32;
-    const h2 = [_]u8{2} ** 32;
-    const h3 = [_]u8{3} ** 32;
-    const ah = keys.accountHash([_]u8{0xaa} ** 20);
-    const sh1 = keys.slotHash(1);
-    const sh2 = keys.slotHash(2);
-    const sk1 = keys.storageKey(ah, sh1);
-    const sk2 = keys.storageKey(ah, sh2);
-
-    // Block 1: create account (bal=100) and slot 1 = 55.
-    var l1 = layer_mod.BlockLayer.init(allocator, 1, h1, h0, [_]u8{0x11} ** 32);
-    try l1.putAccount(ah, .{ .nonce = 1, .balance = 100 });
-    try l1.putStorage(sk1, 55);
-    try db.pushLayer(l1);
-
-    // Block 2: update bal=200, wipe storage (SELFDESTRUCT/recreate), write slot 2 = 77.
-    var l2 = layer_mod.BlockLayer.init(allocator, 2, h2, h1, [_]u8{0x22} ** 32);
-    try l2.putAccount(ah, .{ .nonce = 2, .balance = 200 });
-    try l2.markStorageWiped(ah);
-    try l2.putStorage(sk2, 77);
-    try db.pushLayer(l2);
-
-    // Flush blocks 1 and 2 together in one atomic batch.
-    try db.flushTo(h2, true);
-
-    // Block 3 stays unpersisted in LayerTree: update bal=300, slot 2 = 88.
-    var l3 = layer_mod.BlockLayer.init(allocator, 3, h3, h2, [_]u8{0x33} ** 32);
-    try l3.putAccount(ah, .{ .nonce = 3, .balance = 300 });
-    try l3.putStorage(sk2, 88);
-    try db.pushLayer(l3);
-
-    // Pre-wipe slot 1 MUST NOT be resurrected on disk at block 2 or 3!
-    try std.testing.expectEqual(@as(u256, 0), try db.getStorageByHash(h2, ah, sh1));
-    try std.testing.expectEqual(@as(u256, 0), try db.getStorageByHash(h3, ah, sh1));
-
-    // Historical point reads across block 0, 1, 2 (persisted) and 3 (layer).
-    try std.testing.expect((try accountAt(&db, h3, 0, ah)) == null);
-    try std.testing.expectEqual(@as(u256, 100), (try accountAt(&db, h3, 1, ah)).?.balance);
-    try std.testing.expectEqual(@as(u256, 200), (try accountAt(&db, h3, 2, ah)).?.balance);
-    try std.testing.expectEqual(@as(u256, 300), (try accountAt(&db, h3, 3, ah)).?.balance);
-
-    try std.testing.expectEqual(@as(u256, 0), try storageAt(&db, h3, 0, ah, sh1));
-    try std.testing.expectEqual(@as(u256, 55), try storageAt(&db, h3, 1, ah, sh1));
-    try std.testing.expectEqual(@as(u256, 0), try storageAt(&db, h3, 2, ah, sh1));
-    try std.testing.expectEqual(@as(u256, 0), try storageAt(&db, h3, 0, ah, sh2));
-    try std.testing.expectEqual(@as(u256, 0), try storageAt(&db, h3, 1, ah, sh2));
-    try std.testing.expectEqual(@as(u256, 77), try storageAt(&db, h3, 2, ah, sh2));
-    try std.testing.expectEqual(@as(u256, 88), try storageAt(&db, h3, 3, ah, sh2));
-
-    // Enable retention=1 and flush block 3 -> floor advances to 2; blocks 0 and 1 pruned.
-    db.options.history_retention = 1;
-    try db.flushTo(h3, true);
-    try std.testing.expectEqual(@as(u64, 2), db.history_floor);
-    try std.testing.expectError(error.HistoryPruned, accountAt(&db, h3, 1, ah));
-    try std.testing.expectEqual(@as(u256, 200), (try accountAt(&db, h3, 2, ah)).?.balance);
-    try std.testing.expectEqual(@as(u256, 77), try storageAt(&db, h3, 2, ah, sh2));
-    try std.testing.expectEqual(@as(u256, 300), (try accountAt(&db, h3, 3, ah)).?.balance);
 }

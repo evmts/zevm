@@ -1,0 +1,26 @@
+# Reproducing the JIT CPU study
+
+Use Linux x86-64 on Google Cloud with Python 3.11+, a release build of Guillotine pinned at `840f87e62085cdc1489a619b142b399d15ebc988`, its Zig 0.17.1 and Rust prerequisites, and the pinned 100-block mainnet prestate bundle. On the benchmark builder the bundle is `~/zevm-mainnet-review/26498000-26498099.json`. Its SHA-256 is `0d5f37acd48cef2568ffa25cfcfeeb16d0c842ecd02c1531fe32e6c6876ef184`. The Guillotine fixture fetcher can regenerate the bundle using an archive execution RPC that supports the prestate tracer. [Pinned fixture instructions](https://github.com/evmts/guillotine/blob/840f87e62085cdc1489a619b142b399d15ebc988/bench/blocks/README.md)
+
+In a clean Guillotine checkout at the pin, run `zig build bench-blocks-build -Doptimize=ReleaseFast`. Set `study` to the absolute path of this directory and `bundle` to the fixture. Each output directory below must be new.
+
+```sh
+python3 "$study/replay.py" zig-out/bin/guillotine-bench-blocks "$bundle" timing-two --cores 2
+python3 "$study/replay.py" zig-out/bin/guillotine-bench-blocks "$bundle" timing-one --cores 1
+```
+
+In a separate disposable Guillotine checkout at the identical pin, apply the benchmark instrumentation and run the same four policies. This step edits the checkout’s x86-64 compiler and benchmark. Keep its executable separate from the timing build.
+
+```sh
+python3 "$study/instrument.py"
+zig build bench-blocks-build -Doptimize=ReleaseFast
+python3 "$study/replay.py" zig-out/bin/guillotine-bench-blocks "$bundle" profile-two --instrumented
+```
+
+Each run performs four rotated rounds of all policies. A fresh process runs a cold pass and a repeated pass. Each process verifies transaction gas and status and all JIT runs also check the final state against a serial interpreter run. The instrumented pass waits for outstanding compiler jobs at the boundary. It reports per-pass elapsed and process CPU nanoseconds, x86-64 analysis/code-generation CPU nanoseconds and invocation count. The reference replay is excluded from those samples. [Charts and interpretation](../docs/CPU-SCHEDULING.md)
+
+## Measuring the whole ZEVM process
+
+On Linux x86-64, build the integrated client twice from the same ZEVM and Guillotine revisions. Keep the default executable for the JIT-off run. In a disposable second checkout apply `zevm-linux-x86_64.patch` with `patch -p1` and run `zig build -Doptimize=ReleaseFast -Dcpu=znver3`. The patch enables one compiler worker per EVM, sets the admission threshold to three times the estimated compile cost, and adapts the pinned Guillotine JIT to ZEVM’s Zig 0.15.2 build. Use the verified output for the JIT-on timing run.
+
+For compiler attribution, apply the same patch in a third checkout, run `python3 "$study/profile-zevm.py"`, and repeat the build. This executable retains symbols and frame pointers. Its x86-64 compiler records per-thread CPU nanoseconds, the thread ID, and monotonic start and finish times on completion. The report counts compiler threads and overlapping calls. Overlap includes time a compiler thread was descheduled. Pass its launcher and `--jit-profile` to the GCE round driver. The driver records the exact running executable’s SHA-256, completed compilation count and CPU time, total client CPU, and the ratio for the k6 interval including warmup. Startup and restart are outside that interval. Asynchronous calls that straddle the sample boundary are charged when their completion is logged. The process CPU denominator has kernel clock-tick resolution. The residual includes interpretation, native execution, hashing, state I/O handling, compiler work outside the measured routine and all other threads. Use the uninstrumented builds for latency and throughput comparisons. [Full-client replay procedure](../mainnet-replay/README.md)

@@ -1,5 +1,7 @@
 # ZEVM Cross-Client Benchmark & Telemetry Suite
 
+[Replaying canonical mainnet payloads](mainnet-replay/README.md) · [CPU scheduling and native JIT](docs/CPU-SCHEDULING.md)
+
 Reproducible, consensus-verified cross-client execution benchmark suite comparing **ZEVM** directly against **Reth**, **Nethermind**, and **Geth** over the canonical Ethereum **Engine API** (`engine_newPayloadV3` + `engine_forkchoiceUpdatedV3`) and **JSON-RPC** (`flood`-style concurrent keep-alive load).
 
 Modeled directly on the Ethereum ecosystem's canonical client benchmarking standards:

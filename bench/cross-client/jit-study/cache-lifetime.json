@@ -1,0 +1,121 @@
+{
+  "fixture": {
+    "first": 1,
+    "last": 8,
+    "parent": "0x14eedd0fecf1d4160139fe4f45a57534ab0bf010a291986bf94c73493ca9b35e",
+    "parentStateRoot": "0x0e0864c03d52377990155330e66f6f0675ae693f26a13bf607038f5273875f56",
+    "lastHash": "0xd32b8055ce2e15058dea357ee0d3aa7658bf3758fdd2b2e22ee5bd02e259480f",
+    "lastStateRoot": "0xcd14cf04bc4efc7be77c7ca4a0d0e80531596c1ce77115d3e6f4e3f36508b003",
+    "lastReceiptsRoot": "0xe0c7d70b51253a004e31dd481405656480240c4f72d35465729a4ec07d8429f2",
+    "gas": 24506560,
+    "transactions": 128,
+    "sha256": {
+      "payloads.jsonl": "bd7e6529699fd9b9bea1d104589cf45d1919a4f979a707f5826749afedbd8aeb",
+      "fcus.jsonl": "662bbe611628e7f9d78641b250dc715b133338d0b6bcdff0d404fc2ede677c50"
+    }
+  },
+  "runs": [
+    {
+      "owner": "thread",
+      "admission": "eager",
+      "connections": "fresh",
+      "source": "smoke-9b5fdvr2",
+      "binarySha256": "1e723a926fc63a53d31b6d0647d1445d29ee1ff5ee5fd8b095388fae8bdab0d5",
+      "compilesPerBlock": [
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1
+      ]
+    },
+    {
+      "owner": "thread",
+      "admission": "ordinary",
+      "connections": "fresh",
+      "source": "smoke-7xsq67tc",
+      "binarySha256": "1e723a926fc63a53d31b6d0647d1445d29ee1ff5ee5fd8b095388fae8bdab0d5",
+      "compilesPerBlock": [
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+      ]
+    },
+    {
+      "owner": "thread",
+      "admission": "eager",
+      "connections": "reused",
+      "source": "smoke-_xt7p8xl",
+      "binarySha256": "1e723a926fc63a53d31b6d0647d1445d29ee1ff5ee5fd8b095388fae8bdab0d5",
+      "compilesPerBlock": [
+        1,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+      ]
+    },
+    {
+      "owner": "thread",
+      "admission": "ordinary",
+      "connections": "reused",
+      "source": "smoke-lvwacsn7",
+      "binarySha256": "1e723a926fc63a53d31b6d0647d1445d29ee1ff5ee5fd8b095388fae8bdab0d5",
+      "compilesPerBlock": [
+        0,
+        0,
+        0,
+        0,
+        1,
+        0,
+        0,
+        0
+      ]
+    },
+    {
+      "owner": "execution context",
+      "admission": "eager",
+      "connections": "fresh",
+      "source": "smoke-tkfkn574",
+      "binarySha256": "d71bb7ba639390af9ca49eb425ed3ba3730f15ffe03e120b75c1456d14e7584f",
+      "compilesPerBlock": [
+        1,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+      ]
+    },
+    {
+      "owner": "execution context",
+      "admission": "ordinary",
+      "connections": "fresh",
+      "source": "smoke-vg9etif3",
+      "binarySha256": "d71bb7ba639390af9ca49eb425ed3ba3730f15ffe03e120b75c1456d14e7584f",
+      "compilesPerBlock": [
+        0,
+        0,
+        0,
+        0,
+        1,
+        0,
+        0,
+        0
+      ]
+    }
+  ]
+}

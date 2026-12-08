@@ -1075,9 +1075,14 @@ async function benchmarkClient(clientKey, genesisPath, jwtPath, chain) {
     if (endMem.hwmMiB !== null && endMem.hwmMiB > kernelPeakVmHwmMiB) kernelPeakVmHwmMiB = endMem.hwmMiB;
 
     let zevmTelemetrySummary = null;
-    if (client.isZevm && client.profile) {
+    // Queue wait per stage and active-thread time from the shared worker
+    // budget. Binaries without the scheduler report no such section.
+    let zevmWorkerBudget = null;
+    if (client.isZevm) {
       try {
-        zevmTelemetrySummary = (await rpcCall(rpcPort, 'zevm_telemetry', [])).result?.summary || null;
+        const telemetry = (await rpcCall(rpcPort, 'zevm_telemetry', [])).result;
+        if (client.profile) zevmTelemetrySummary = telemetry?.lifetimeSummary || telemetry?.summary || null;
+        zevmWorkerBudget = telemetry?.workerBudget || null;
       } catch {}
     }
 
@@ -1131,6 +1136,8 @@ async function benchmarkClient(clientKey, genesisPath, jwtPath, chain) {
       maxMsPerBlock: Number(sortedTotal[sortedTotal.length - 1].toFixed(2)),
       p50NewPayloadMs: Number(percentile(sortedNp, 0.50).toFixed(2)),
       p95NewPayloadMs: Number(percentile(sortedNp, 0.95).toFixed(2)),
+      p99NewPayloadMs: Number(percentile(sortedNp, 0.99).toFixed(2)),
+      maxNewPayloadMs: Number(sortedNp[sortedNp.length - 1].toFixed(2)),
       sustainedMgasPerSec: Number((totalGas / (totalWallMs * 1000)).toFixed(2)),
       newPayloadMgasPerSec: Number((totalGas / (totalNpMs * 1000)).toFixed(2)),
       blocksPerSec: Number((chain.blocks.length / totalWallSec).toFixed(2)),
@@ -1150,6 +1157,7 @@ async function benchmarkClient(clientKey, genesisPath, jwtPath, chain) {
       windows,
       byCategory: categorySummary,
       zevmTelemetrySummary,
+      zevmWorkerBudget,
     };
 
     console.log(

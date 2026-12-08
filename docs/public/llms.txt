@@ -74,6 +74,7 @@
 - [Release Metadata Runbook](https://zevm.sh/docs/raw/reference/release-metadata-runbook.md): Reproducible operator workflow for release metadata selection, validation, provenance, and baked-default audits.
 - [Smithers Cloud Coding Factory](https://zevm.sh/docs/raw/reference/smithers-factory.md): How evmts/zevm runs on Smithers Cloud with shared object-store caching, Lighthouse backpressure audits, Obsidian wiki, authenticated MCP, and untrusted contributor isolation.
 - [Canonical Specs And Docs-First Process](https://zevm.sh/docs/raw/reference/specs-and-process.md): Docs-first update order, release metadata policy, and qualification intent.
+- [Storage Lookahead](https://zevm.sh/docs/raw/reference/storage-lookahead.md): Optional prefetch of the storage slots that bytecode analysis predicts for upcoming transactions during flat_lsm block import, with its bounds, guarantees and diagnostics.
 - [Submodule Update Policy](https://zevm.sh/docs/raw/reference/submodule-update-policy.md): Last updated 2026-11-22
 
 ## Canonical Specs

@@ -1,0 +1,54 @@
+--- a/build.zig
++++ b/build.zig
+@@ -1291,6 +1291,9 @@
+ 
+     const wf = b.addWriteFiles();
+     const reps = [_]struct { old: []const u8, new: []const u8 }{
++        .{ .old = "std.atomic.Mutex align(std.atomic.cache_line) = .unlocked", .new = "std.Thread.Mutex align(std.atomic.cache_line) = .{}" },
++        .{ .old = "std.atomic.Mutex = .unlocked", .new = "std.Thread.Mutex = .{}" },
++        .{ .old = "*std.atomic.Mutex", .new = "*std.Thread.Mutex" },
+         .{ .old = "@fromBackingInt(@intCast(", .new = "@enumFromInt((" },
+         .{ .old = "@backingInt(", .new = "@intFromEnum(" },
+         .{ .old = "@fromBackingInt(", .new = "@enumFromInt(" },
+@@ -1387,6 +1390,16 @@
+         },
+     };
+ 
++    const jit_reps = [_]struct { old: []const u8, new: []const u8 }{
++        .{ .old = "std.os.linux.errno(", .new = "std.os.linux.E.init(" },
++        .{ .old = "linux.errno(", .new = "linux.E.init(" },
++        .{ .old = "prot: std.posix.PROT)", .new = "prot: u32)" },
++        .{ .old = ".{ .READ = true, .WRITE = true, .EXEC = true }", .new = "std.posix.PROT.READ | std.posix.PROT.WRITE | std.posix.PROT.EXEC" },
++        .{ .old = ".{ .READ = true, .WRITE = true }", .new = "std.posix.PROT.READ | std.posix.PROT.WRITE" },
++        .{ .old = ".{ .READ = true, .EXEC = true }", .new = "std.posix.PROT.READ | std.posix.PROT.EXEC" },
++        .{ .old = "@typeInfo(Routine).@\"enum\".field_names.len", .new = "@typeInfo(Routine).@\"enum\".fields.len" },
++        .{ .old = "inline for (info.field_names, info.field_types) |name, Field| {", .new = "inline for (info.fields) |field| {\n            const name = field.name;\n            const Field = field.type;" },
++    };
+     var walker = dir.walk(b.allocator) catch @panic("OOM");
+     defer walker.deinit();
+     while (walker.next() catch |err| std.debug.panic("walk guillotine src failed: {s}", .{@errorName(err)})) |entry| {
+@@ -1410,6 +1423,13 @@
+                 cur = std.mem.replaceOwned(u8, b.allocator, cur, rep.old, rep.new) catch @panic("OOM");
+                 changed = true;
+             }
++        }
++        if (std.mem.startsWith(u8, entry.path, "jit/")) {
++            for (jit_reps) |rep| {
++                if (std.mem.indexOf(u8, cur, rep.old) == null) continue;
++                cur = std.mem.replaceOwned(u8, b.allocator, cur, rep.old, rep.new) catch @panic("OOM");
++                changed = true;
++            }
+         }
+         if (changed) {
+             _ = wf.add(dst_rel, cur);
+--- a/src/guillotine_backend.zig
++++ b/src/guillotine_backend.zig
+@@ -724,6 +724,8 @@
+     return guillotine.Evm(.{
+         .eips = .{ .hardfork = hf },
+         .enable_fusion = true,
++        .enable_jit = true,
++        .tier_policy = .{ .compile = .{ .background = 1 }, .async_ski_mult_x10 = 30 },
+         .enable_precompiles = true,
+         .track_state_dump = false,
+         .enable_cold_tier0 = true,

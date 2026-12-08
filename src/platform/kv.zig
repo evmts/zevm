@@ -6,6 +6,13 @@
 //! and unit tests plug in `MemKv` or an OPFS/IndexedDB adapter.
 const std = @import("std");
 
+/// Table blocks that `get` calls on this thread loaded because no block cache
+/// held them. A backend with a block cache increments it on every cache miss.
+/// A caller that samples it before and after one `get` learns whether that call
+/// read from the file system, which is how advisory prefetchers tell a useful
+/// read from one the cache would have served anyway.
+pub threadlocal var read_miss_probe: u64 = 0;
+
 /// Isolated key-value column families matching Nethermind FlatDB separation.
 pub const Column = enum(u8) {
     accounts = 0,

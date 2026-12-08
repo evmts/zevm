@@ -27,10 +27,12 @@ pub const BackendKind = enum { guillotine_mini, guillotine, external };
 /// opcode override is installed.
 pub const GuillotineMiniEvm = guillotine_mini.Evm(.{});
 
-/// Lazily-initialized reusable `GuillotineMiniEvm` that keeps the frame stack,
-/// arenas, and compiled bytecode cache hot across transactions in a block or RPC calls.
+/// Single-owner EVM instances for a serialized execution context. A node or
+/// worker that binds a lifetime allocator can reuse native code across calls
+/// arriving on different threads. Concurrent contexts require separate slots.
 pub const ReusableEvm = struct {
     evm: GuillotineMiniEvm = undefined,
+    native: if (guillotine_supported) ?guillotine_backend.ReusableEvm else void = if (guillotine_supported) null else {},
     initialized: bool = false,
     /// Optional long-lived allocator bound to this reusable EVM. When set,
     /// lazy initialization uses it instead of the per-call allocator so a
@@ -42,6 +44,10 @@ pub const ReusableEvm = struct {
     }
 
     pub fn deinit(self: *ReusableEvm) void {
+        if (comptime guillotine_supported) {
+            if (self.native) |*native| native.deinit();
+            self.native = null;
+        }
         if (self.initialized) {
             self.evm.deinit();
             self.initialized = false;

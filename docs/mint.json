@@ -58,7 +58,8 @@
         "reference/configuration/overview",
         "reference/configuration/full-node",
         "reference/configuration/trusted-mode",
-        "reference/configuration/light-mode"
+        "reference/configuration/light-mode",
+        "reference/storage-lookahead"
       ]
     },
     {

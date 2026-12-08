@@ -6,8 +6,10 @@ const telemetry = @import("telemetry.zig");
 const otel = @import("otel.zig");
 const shadow_diff = @import("rpc/shadow_diff.zig");
 const runtime_mod = @import("node/runtime.zig");
+const runtime_full = @import("node/runtime_full.zig");
 const heap_accounting = @import("heap_accounting.zig");
 const metrics_memory = @import("metrics_memory.zig");
+const metrics_persist = @import("metrics_persist.zig");
 
 var process_start_ts = if (builtin.target.cpu.arch.isWasm()) @as(i64, 0) else std.atomic.Value(i64).init(0);
 
@@ -25,6 +27,9 @@ pub fn processStartTs() i64 {
     }
     return now_s;
 }
+
+/// Storage lookahead counters; a placeholder type in builds without the lookahead.
+pub const LookaheadSnapshot = if (runtime_full.lookahead_supported) runtime_full.LookaheadSnapshot else u8;
 
 pub const NodeSnapshot = struct {
     chain_id: u64 = 0,
@@ -53,6 +58,7 @@ pub const NodeSnapshot = struct {
     flat_layers: usize = 0,
     flat_persisted_block: u64 = 0,
     flat_history_floor: u64 = 0,
+    persist: metrics_persist.Snapshot = .{},
     flat_acct_hits: u64 = 0,
     flat_acct_misses: u64 = 0,
     flat_acct_entries: usize = 0,
@@ -67,9 +73,21 @@ pub const NodeSnapshot = struct {
     lsm_used_bytes: u64 = 0,
     lsm_budget_bytes: u64 = 0,
     lsm_entries: usize = 0,
+    /// Storage lookahead counters; null when `--storage-lookahead` is off or unsupported.
+    lookahead: ?LookaheadSnapshot = null,
     rss_bytes: ?u64 = null,
     uptime_seconds: u64 = 0,
+    /// Blocks imported with speculative execution, and their summed counters.
+    /// Null until the feature is on or has run.
+    speculation_blocks: u64 = 0,
+    speculation_serial_retries: u64 = 0,
+    speculation_divergences: u64 = 0,
+    speculation: if (speculation_enabled) ?speculation_stats.BlockStats else void =
+        if (speculation_enabled) null else {},
 };
+
+const speculation_enabled = runtime_mod.NodeRuntime.full_node_enabled;
+const speculation_stats = if (speculation_enabled) @import("speculation/stats.zig") else struct {};
 
 pub fn isReady(s: NodeSnapshot) bool {
     return notReadyReason(s) == null;
@@ -149,6 +167,7 @@ fn captureStorageFieldsLocked(rt: *runtime_mod.NodeRuntime, snap: *NodeSnapshot)
         snap.flat_layers = flat.layers.count();
         snap.flat_persisted_block = flat.persistedMarker().number;
         snap.flat_history_floor = flat.history_floor;
+        snap.persist = metrics_persist.capture(&host.node);
         snap.flat_acct_hits = flat.cache.accounts.hits;
         snap.flat_acct_misses = flat.cache.accounts.misses;
         snap.flat_acct_entries = flat.cache.accounts.count();
@@ -164,6 +183,13 @@ fn captureStorageFieldsLocked(rt: *runtime_mod.NodeRuntime, snap: *NodeSnapshot)
         snap.lsm_used_bytes = lsm.used_bytes;
         snap.lsm_budget_bytes = lsm.budget_bytes;
         snap.lsm_entries = lsm.entries;
+        if (comptime runtime_full.lookahead_supported) snap.lookahead = runtime_full.lookaheadSnapshot(rt);
+        snap.speculation_blocks = rt.speculation_totals.blockCount();
+        snap.speculation_serial_retries = rt.speculation_serial_retries;
+        snap.speculation_divergences = rt.speculation_divergences;
+        if (rt.speculation_options.enabled or snap.speculation_blocks > 0) {
+            snap.speculation = rt.speculation_totals.snapshot();
+        }
     } else if (rt.disk != null) {
         snap.storage_engine = "legacy_disk";
     }
@@ -222,6 +248,12 @@ pub fn renderPrometheus(allocator: std.mem.Allocator, s: NodeSnapshot) ![]u8 {
     try metrics_memory.write(w, metrics_memory.readProcessMemory(), heap_accounting.snapshot());
     try writeSnapMetrics(w, s);
     try writeStorageMetrics(w, s);
+    if (comptime speculation_enabled) {
+        if (s.speculation) |totals| {
+            try speculation_stats.writePrometheus(w, s.speculation_blocks, totals);
+            try speculation_stats.writeRetryCounters(w, s.speculation_serial_retries, s.speculation_divergences);
+        }
+    }
     try writeShadowMetrics(w, sd_snap);
     try writeTelemetryMetrics(w, t_snap);
     return out.toOwnedSlice(allocator);
@@ -357,6 +389,7 @@ fn writeStorageMetrics(w: anytype, s: NodeSnapshot) !void {
             s.lsm_budget_bytes,  s.lsm_entries,
         },
     );
+    try metrics_persist.write(w, s.persist);
 }
 
 fn writeShadowMetrics(w: anytype, sd: shadow_diff.StatsSnapshot) !void {
@@ -503,6 +536,7 @@ pub fn renderStorageStatsJson(allocator: std.mem.Allocator, s: NodeSnapshot) ![]
             .budgetBytes = s.lsm_budget_bytes,
             .entries = s.lsm_entries,
         },
+        .storageLookahead = s.lookahead,
     }, .{}, &out.writer);
     return out.toOwnedSlice();
 }

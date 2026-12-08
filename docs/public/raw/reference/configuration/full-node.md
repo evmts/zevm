@@ -34,8 +34,10 @@ ZEVM_PROFILE=1 ./zig-out/bin/zevm \
 | `--in-memory` | `mode.trusted.inMemory` | presence flag / bool | `false` | Opts out of the default file-based `--datadir` on `--network` (cannot combine with `--datadir`) |
 | `--sync-mode <snap\|full>` | `mode.trusted.syncMode` | string | `snap` with `--network`, else `full` | `snap` streams hashed flat state + parallel `StackTrie` + 32-worker `DiskHealer` from pivot; `full` executes from genesis |
 | `--cache-mb <MiB>` | `mode.trusted.cacheMb` | `u32` (min `16`) | `2048` | Total bounded RAM budget for FlatDB read caches, trie cache, and 16-shard LSM block cache |
+| `--storage-lookahead` | `mode.trusted.storageLookahead` | presence flag / `bool` | off | Prefetch storage slots that bytecode analysis predicts for upcoming transactions during `flat_lsm` block import. See [Storage Lookahead](/reference/storage-lookahead) |
 | `--era1-dir <path>` | `mode.trusted.era1Dir` | path | none | Directory of pre-Merge `.era1` archives (blocks `0..15,537,393`) for `--sync-mode full` |
 | `--history-retention <blocks\|all>` | *(CLI only)* | `u64` or `all` | `10064` | Reverse-diff historical pre-images retained on disk (~33 h default; `0` disables; `all` keeps full archive history) |
+| `--persistence <sync\|fixed\|adaptive>` | `mode.trusted.persistence` | string | `sync` | When finalized `flat_lsm` state reaches disk: inside `engine_forkchoiceUpdated` (`sync`), or on one background writer in fixed 32-block batches (`fixed`) or stall-bounded batches (`adaptive`). See [Finalized-layer persistence](../../concepts/storage-and-sync#finalized-layer-persistence) |
 | `--genesis <path>` | `mode.trusted.genesis` | path | none | Custom network genesis JSON (cannot combine with `--network`) |
 | `--chain-id <u64>` | `mode.trusted.chainId` | `u64` (non-zero) | preset or `31337` | Custom network chain ID (must match preset if `--network` is set) |
 

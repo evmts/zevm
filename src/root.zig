@@ -15,6 +15,7 @@ pub const flat = if (zevm_build_options.light_only_wasm) struct {} else @import(
 pub const pathtrie = if (zevm_build_options.light_only_wasm) struct {} else @import("pathtrie/root.zig");
 pub const chainstore = if (zevm_build_options.light_only_wasm) struct {} else @import("chainstore/root.zig");
 pub const prewarm = if (zevm_build_options.light_only_wasm) struct {} else @import("prewarm/root.zig");
+pub const speculation = if (zevm_build_options.light_only_wasm) struct {} else @import("speculation/root.zig");
 pub const era = if (zevm_build_options.light_only_wasm) struct {} else @import("era/root.zig");
 pub const snapsync = if (zevm_build_options.light_only_wasm) struct {} else @import("snapsync/root.zig");
 pub const lsm = if (zevm_build_options.light_only_wasm or builtin.target.cpu.arch == .wasm32)
@@ -45,6 +46,8 @@ pub const checkpoint = @import("checkpoint.zig");
 pub const chain_import = @import("chain_import.zig");
 pub const mpt_proof = @import("mpt_proof.zig");
 pub const incremental_trie = @import("incremental_trie.zig");
+pub const ordered_trie = @import("ordered_trie.zig");
+pub const receipt_root_stream = @import("receipt_root_stream.zig");
 pub const account_trie_cache = @import("account_trie_cache.zig");
 pub const state_diff = @import("state_diff.zig");
 pub const mining = @import("mining.zig");
@@ -104,6 +107,7 @@ test {
         _ = @import("pathtrie/root.zig");
         _ = @import("chainstore/root.zig");
         _ = @import("prewarm/root.zig");
+        _ = @import("speculation/root.zig");
         _ = @import("era/root.zig");
         _ = @import("snapsync/root.zig");
         if (builtin.target.cpu.arch != .wasm32) _ = @import("lsm/root.zig");
@@ -142,6 +146,8 @@ test {
     _ = @import("console_log_fuzz_test.zig");
     _ = @import("mpt_proof.zig");
     _ = @import("incremental_trie.zig");
+    _ = @import("ordered_trie_test.zig");
+    _ = @import("receipt_root_stream_test.zig");
     _ = @import("account_trie_cache.zig");
     _ = @import("state_diff.zig");
     _ = @import("node/engine_pending.zig");
@@ -159,12 +165,21 @@ test {
     _ = @import("node_test.zig");
     _ = @import("node/runtime_test.zig");
     _ = @import("node/runtime_disk_test.zig");
+    _ = @import("node/imported_tx_options.zig");
+    _ = @import("node/receipt_root_import_test.zig");
     if (!zevm_build_options.light_only_wasm and builtin.target.cpu.arch != .wasm32) {
         _ = @import("node/runtime_full_test.zig");
+        _ = @import("node/runtime_lookahead_test.zig");
+        _ = @import("node/import_speculation_test.zig");
+        _ = @import("node/import_speculation.zig");
         _ = @import("node/runtime_forkchoice_safety_test.zig");
         _ = @import("node/runtime_preview_root_test.zig");
         _ = @import("node/runtime_full_rewind_test.zig");
         _ = @import("node/runtime_full_soak_test.zig");
+        _ = @import("node/runtime_worker_budget_test.zig");
+        _ = @import("node/payload_stages.zig");
+        _ = @import("node/runtime_full_persist_test.zig");
+        _ = @import("node/persist_worker.zig");
     }
     _ = @import("node/fork_header.zig");
     _ = @import("node/fork_disk_cache_test.zig");
@@ -187,6 +202,7 @@ test {
         _ = @import("metrics.zig");
         _ = @import("metrics_render.zig");
         _ = @import("metrics_memory.zig");
+        _ = @import("metrics_persist.zig");
         _ = @import("heap_accounting.zig");
         _ = @import("mcp.zig");
         _ = @import("mcp_catalog.zig");

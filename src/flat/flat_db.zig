@@ -5,6 +5,14 @@
 //! into RAM. Reads cascade `LayerTree -> ReadCache -> KvBackend` without ever
 //! walking the trie. `flushTo` commits flat accounts, storage, wipes, bytecode,
 //! PathTrie nodes, reverse history diffs, and `meta.persisted` in one atomic batch.
+//!
+//! `beginFlush` starts the same flush as a `flush_job.FlushJob` that another
+//! thread may run. Until the foreground publishes it, `FlatDb` keeps the old
+//! marker and every layer. A read at the flush target or above it is correct
+//! whether or not the batch has landed, because the layers shadow every key the
+//! batch writes. Any other read, historical read below the target, or state
+//! writer first settles the job (`settleInflight`), so no caller observes the
+//! store between two markers.
 const std = @import("std");
 const kv_mod = @import("../platform/kv.zig");
 const keys = @import("keys.zig");
@@ -13,6 +21,7 @@ const read_cache = @import("read_cache.zig");
 const layer_mod = @import("layer.zig");
 const layer_tree = @import("layer_tree.zig");
 const history = @import("history.zig");
+const flush_job = @import("flush_job.zig");
 
 pub const Options = struct {
     cache_bytes: usize = 64 * 1024 * 1024,
@@ -29,6 +38,29 @@ pub const FlatDb = struct {
     cache: read_cache.ReadCache,
     history_floor: u64 = 0,
     scratch: std.ArrayList(u8) = .{},
+    /// The one flush job running off the foreground thread, if any.
+    inflight: ?Inflight = null,
+    /// Result of the last published or abandoned job, until taken.
+    last_outcome: ?flush_job.Outcome = null,
+    /// Reads that missed layers and cache and reached `KvBackend`.
+    kv_reads: u64 = 0,
+    /// Totals of every synchronous flush (`flushTo`).
+    sync_flushed: history.StageStats = .{},
+    /// Times a caller blocked on the in-flight job.
+    settle_waits: u64 = 0,
+
+    /// Blocks until `job.isDone()`. Supplied by whoever runs the job.
+    pub const Waiter = struct {
+        ctx: *anyopaque,
+        wait: *const fn (ctx: *anyopaque, job: *flush_job.FlushJob) void,
+    };
+
+    pub const Inflight = struct {
+        job: *flush_job.FlushJob,
+        waiter: Waiter,
+        /// Last tip proven to sit at or above the job target.
+        safe_tip: [32]u8,
+    };
 
     /// Opens an existing or fresh FlatDB in O(1) time without hydrating state.
     pub fn open(allocator: std.mem.Allocator, kv: kv_mod.KvBackend, options: Options) !FlatDb {
@@ -57,6 +89,7 @@ pub const FlatDb = struct {
     }
 
     pub fn deinit(self: *FlatDb) void {
+        self.settleInflight();
         self.layers.deinit();
         self.cache.deinit();
         self.scratch.deinit(self.allocator);
@@ -69,6 +102,7 @@ pub const FlatDb = struct {
     /// Reloads `meta.persisted` from `kv` (e.g. after `FlatSnapSink.verifyAndAdoptPivot`),
     /// discarding stale unpersisted layers and clearing the read cache.
     pub fn reloadPersisted(self: *FlatDb) !void {
+        self.settleInflight();
         var persisted = codec.PersistedMarker{};
         if (try self.kv.get(.meta, keys.meta_persisted, &self.scratch, self.allocator)) {
             persisted = try codec.decodePersistedMarker(self.scratch.items);
@@ -91,8 +125,127 @@ pub const FlatDb = struct {
     /// Verifies `tip_hash` is either the persisted base state or an active
     /// `BlockLayer` above it so reads can never silently fall through to an
     /// unrelated persisted head after a flush or restart.
-    pub fn ensureKnownTip(self: *const FlatDb, tip_hash: [32]u8) error{UnknownParentLayer}!void {
+    pub fn ensureKnownTip(self: *FlatDb, tip_hash: [32]u8) error{UnknownParentLayer}!void {
+        if (self.inflight) |*inflight| {
+            // Worker threads of one block commit share a tip the foreground
+            // already proved safe, so they only ever take this read-only path.
+            if (!std.mem.eql(u8, &tip_hash, &inflight.safe_tip)) self.guardInflightTip(tip_hash);
+        }
         if (!self.layers.contains(tip_hash)) return error.UnknownParentLayer;
+    }
+
+    /// True when `block_hash` is the persisted block or a live layer. Use it
+    /// before choosing the layer path for a block: it first settles a flush
+    /// that is about to consume that layer.
+    pub fn hasTip(self: *FlatDb, block_hash: [32]u8) bool {
+        self.ensureKnownTip(block_hash) catch return false;
+        return true;
+    }
+
+    fn guardInflightTip(self: *FlatDb, tip_hash: [32]u8) void {
+        const inflight = &self.inflight.?;
+        if (self.layers.descendsFromOrEq(tip_hash, inflight.job.target.hash)) {
+            inflight.safe_tip = tip_hash;
+            return;
+        }
+        self.settleInflight();
+    }
+
+    /// Settles the in-flight job when it covers `block_number + 1` or more:
+    /// history below the job target changes when the batch lands.
+    pub fn settleBelow(self: *FlatDb, block_number: u64) void {
+        const inflight = self.inflight orelse return;
+        if (block_number < inflight.job.target.number) self.settleInflight();
+    }
+
+    pub fn stageSource(self: *FlatDb) history.Source {
+        return .{
+            .kv = self.kv,
+            .gpa = self.allocator,
+            .scratch = &self.scratch,
+            .history_floor = self.history_floor,
+            .retention = self.options.history_retention,
+        };
+    }
+
+    /// Plans a flush of `persisted -> target_hash` and pins its layers. Returns
+    /// null when there is nothing to flush. The caller runs the job on exactly
+    /// one thread and hands it back through `trackInflight`.
+    pub fn beginFlush(self: *FlatDb, target_hash: [32]u8, durable: bool) !?*flush_job.FlushJob {
+        std.debug.assert(self.inflight == null);
+        if (std.mem.eql(u8, &target_hash, &self.layers.persisted.hash)) return null;
+        const chain = try self.layers.collectChain(self.allocator, target_hash);
+        errdefer self.allocator.free(chain);
+        std.debug.assert(chain.len > 0);
+        var pinned_bytes: usize = 0;
+        for (chain) |blk| pinned_bytes += blk.approx_bytes;
+        const last = chain[chain.len - 1];
+        const job = try self.allocator.create(flush_job.FlushJob);
+        job.* = .{
+            .gpa = self.allocator,
+            .arena = std.heap.ArenaAllocator.init(self.allocator),
+            .kv = self.kv,
+            .chain = chain,
+            .base = self.layers.persisted,
+            .target = .{ .number = last.block_number, .hash = last.block_hash, .state_root = last.state_root },
+            .history_floor = self.history_floor,
+            .retention = self.options.history_retention,
+            .durable = durable,
+            .pinned_bytes = pinned_bytes,
+        };
+        return job;
+    }
+
+    /// Registers `job` as the in-flight flush. From here until it is published
+    /// no other caller writes state columns and no pinned layer is freed.
+    pub fn trackInflight(self: *FlatDb, job: *flush_job.FlushJob, waiter: Waiter) void {
+        std.debug.assert(self.inflight == null);
+        std.debug.assert(std.mem.eql(u8, &job.base.hash, &self.layers.persisted.hash));
+        self.inflight = .{ .job = job, .waiter = waiter, .safe_tip = job.target.hash };
+    }
+
+    /// Publishes the in-flight job if it has finished. Never blocks.
+    pub fn pollInflight(self: *FlatDb) void {
+        const inflight = self.inflight orelse return;
+        if (inflight.job.isDone()) self.publishInflight();
+    }
+
+    /// Waits for the in-flight job and publishes it. Bounded by one batch.
+    pub fn settleInflight(self: *FlatDb) void {
+        const inflight = self.inflight orelse return;
+        if (!inflight.job.isDone()) {
+            self.settle_waits += 1;
+            inflight.waiter.wait(inflight.waiter.ctx, inflight.job);
+        }
+        self.publishInflight();
+    }
+
+    /// Adopts a finished job in one foreground step: history floor, read cache
+    /// and layer tree move together. A failed job changes nothing; its layers
+    /// stay in the tree for the next attempt.
+    fn publishInflight(self: *FlatDb) void {
+        const job = self.inflight.?.job;
+        std.debug.assert(job.isDone());
+        std.debug.assert(std.mem.eql(u8, &job.base.hash, &self.layers.persisted.hash));
+        self.inflight = null;
+        defer job.destroy();
+        self.last_outcome = .{
+            .target = job.target,
+            .err = job.err,
+            .stats = if (job.batch) |batch| batch.stats else .{},
+            .staged_bytes = job.staged_bytes,
+            .stage_ns = job.stage_ns,
+            .commit_ns = job.commit_ns,
+        };
+        if (job.phase != .committed) return;
+        self.history_floor = job.batch.?.new_floor;
+        for (job.chain) |blk| self.invalidateCacheForLayer(blk);
+        self.layers.advanceInfallible(job.target);
+    }
+
+    pub fn takeOutcome(self: *FlatDb) ?flush_job.Outcome {
+        defer self.last_outcome = null;
+        return self.last_outcome;
     }
 
     pub fn getAccountByHash(self: *FlatDb, tip_hash: [32]u8, account_hash: [32]u8) !?codec.AccountRecord {
@@ -102,6 +255,7 @@ pub const FlatDb = struct {
             .miss => {},
         }
         if (self.cache.accounts.get(account_hash)) |cached| return cached;
+        self.kv_reads += 1;
         const found = try self.kv.get(.accounts, &account_hash, &self.scratch, self.allocator);
         const rec: ?codec.AccountRecord = if (found) try codec.decodeAccount(self.scratch.items) else null;
         try self.cache.accounts.put(account_hash, rec);
@@ -121,6 +275,7 @@ pub const FlatDb = struct {
             .miss => {},
         }
         if (self.cache.storage.get(sk)) |cached| return cached;
+        self.kv_reads += 1;
         const found = try self.kv.get(.storage, &sk, &self.scratch, self.allocator);
         const val: u256 = if (found) try codec.decodeSlotValue(self.scratch.items) else 0;
         try self.cache.storage.put(sk, val);
@@ -215,6 +370,7 @@ pub const FlatDb = struct {
     /// contract prefixes, pruning expired history, and advancing `meta.persisted`
     /// in a single atomic batch.
     pub fn flushTo(self: *FlatDb, target_hash: [32]u8, durable: bool) !void {
+        self.settleInflight();
         if (std.mem.eql(u8, &target_hash, &self.layers.persisted.hash)) return;
         const chain = try self.layers.collectChain(self.allocator, target_hash);
         defer self.allocator.free(chain);

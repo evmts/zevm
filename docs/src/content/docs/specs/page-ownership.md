@@ -72,6 +72,7 @@ These internal docs are non-normative support dependencies for active public doc
 | `rpc-support-matrix.md` | `JSON-RPC Spec Owner` | Refresh in the same PR when method inventories/mode support in `docs/specs/json-rpc-contract.md` change or mapped JSON-RPC pages are updated. |
 | `transport-and-error-semantics.md` | `JSON-RPC Spec Owner` | Refresh in the same PR when transport/error semantics in `docs/specs/json-rpc-contract.md` change or mapped troubleshooting/JSON-RPC pages are updated. |
 | `upstream-ownership-and-boundaries.md` | `Docs IA Owner` | Refresh in the same PR when architecture/upstream ownership boundaries in `docs/specs/prd.md` change or `concepts/architecture-and-upstream-ownership` is updated. |
+| `speculative-execution-performance.md` | `Runtime/Mode Spec Owner` | Refresh in the same PR when `src/speculation/`, `src/node/import_speculation.zig`, the storage-lookahead plan interface, or the import benchmark method changes. No public page depends on it. |
 
 ## Page Map
 

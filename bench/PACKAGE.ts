@@ -17,6 +17,7 @@ import { Package as indexes } from "./indexes/PACKAGE.ts"
 import { Package as miningNode } from "./mining-node/PACKAGE.ts"
 import { Package as mptProof } from "./mpt-proof/PACKAGE.ts"
 import { Package as parity } from "./parity/PACKAGE.ts"
+import { Package as receiptRoot } from "./receipt-root/PACKAGE.ts"
 import { Package as rpc } from "./rpc/PACKAGE.ts"
 import { Package as txEncoding } from "./tx-encoding/PACKAGE.ts"
 import { Package as txProcessor } from "./tx-processor/PACKAGE.ts"
@@ -38,6 +39,7 @@ const suites = [
   evmExec,
   txpool,
   blockBuilder,
+  receiptRoot,
   indexes,
   mptProof,
   consensusLight,

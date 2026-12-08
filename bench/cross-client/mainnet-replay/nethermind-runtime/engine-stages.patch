@@ -1,0 +1,175 @@
+diff --git a/src/Nethermind/Nethermind.Consensus/Processing/RecoverSignatures.cs b/src/Nethermind/Nethermind.Consensus/Processing/RecoverSignatures.cs
+index dd323354f8..4d520980b9 100644
+--- a/src/Nethermind/Nethermind.Consensus/Processing/RecoverSignatures.cs
++++ b/src/Nethermind/Nethermind.Consensus/Processing/RecoverSignatures.cs
+@@ -71,6 +71,7 @@
+                 && !(mayDeferToRecoveryInFlight && IsRecoveryInFlight(txs))
+                 && !AllSendersRecovered(txs, checkAuthorities: releaseSpec.IsAuthorizationListEnabled))
+             {
++                using ReplayStage fallback = new(_logger, block.Hash, "sender_recovery_fallback");
+                 RecoverData(txs, AlignedEncodings(txs, block.EncodedTransactions), releaseSpec, skipErrors: false, 0, txs.Length);
+             }
+ 
+@@ -298,6 +299,7 @@
+         private sealed class Recovery(RecoverSignatures owner, Hash256 blockHash, Transaction[] txs, byte[][]? encodedTransactions, IReleaseSpec releaseSpec, int concurrency, CancellationToken cancellationToken) : IThreadPoolWorkItem, ISenderRecoveryProgress
+         {
+             private readonly object _gate = new();
++            private readonly ReplayStage _queue = new(owner._logger, blockHash, "sender_recovery_queue");
+             private readonly int _progressBatch = Math.Max(1, txs.Length / (concurrency * ProgressPublicationsPerWorker));
+             private int _recovered;
+             private volatile bool _completed;
+@@ -317,6 +319,8 @@
+ 
+             void IThreadPoolWorkItem.Execute()
+             {
++                _queue.Dispose();
++                using ReplayStage execution = new(owner._logger, blockHash, "sender_recovery_parallel");
+                 try
+                 {
+                     using ParallelUnbalancedWork.WorkerScope workers = ParallelUnbalancedWork.BeginWorkerScope(concurrency);
+diff --git a/src/Nethermind/Nethermind.Core/ReplayStage.cs b/src/Nethermind/Nethermind.Core/ReplayStage.cs
+new file mode 100644
+index 0000000000..98f3fbe415
+--- /dev/null
++++ b/src/Nethermind/Nethermind.Core/ReplayStage.cs
+@@ -0,0 +1,25 @@
++// SPDX-License-Identifier: LGPL-3.0-only
++using System;
++using System.Diagnostics;
++using Nethermind.Core.Crypto;
++using Nethermind.Logging;
++
++namespace Nethermind.Core;
++
++/// <summary>Diagnostic wall intervals. An asynchronous span can finish on another thread.</summary>
++public readonly struct ReplayStage(ILogger logger, Hash256? hash, string stage) : IDisposable
++{
++    private static readonly bool Enabled = Environment.GetEnvironmentVariable("EXPB_NETHERMIND_STAGE_TRACE") == "1";
++    private readonly long _start = Enabled ? Stopwatch.GetTimestamp() : 0;
++    private readonly int _thread = Enabled ? Environment.CurrentManagedThreadId : 0;
++
++    public void Dispose()
++    {
++        if (_start == 0 || hash is null) return;
++        long end = Stopwatch.GetTimestamp();
++        // Scale integer ticks without losing precision on long-lived hosts.
++        long startNs = (long)((Int128)_start * 1_000_000_000 / Stopwatch.Frequency);
++        long wallNs = (long)((Int128)(end - _start) * 1_000_000_000 / Stopwatch.Frequency);
++        logger.Info($"EXPB_NM_STAGE {hash} {stage} {startNs} {wallNs} {_thread} {Environment.CurrentManagedThreadId}");
++    }
++}
+diff --git a/src/Nethermind/Nethermind.Merge.Plugin/Handlers/ForkchoiceUpdatedHandler.cs b/src/Nethermind/Nethermind.Merge.Plugin/Handlers/ForkchoiceUpdatedHandler.cs
+index 783925030c..ef23466832 100644
+--- a/src/Nethermind/Nethermind.Merge.Plugin/Handlers/ForkchoiceUpdatedHandler.cs
++++ b/src/Nethermind/Nethermind.Merge.Plugin/Handlers/ForkchoiceUpdatedHandler.cs
+@@ -76,10 +76,17 @@
+ 
+     public async Task<ResultWrapper<ForkchoiceUpdatedV1Result>> Handle(ForkchoiceStateV1 forkchoiceState, PayloadAttributes? payloadAttributes, int version)
+     {
+-        BlockHeader? newHeadHeader = GetBlockHeader(forkchoiceState.HeadBlockHash);
++        using ReplayStage handler = new(_logger, forkchoiceState.HeadBlockHash, "forkchoice_handler");
++        BlockHeader? newHeadHeader;
++        using (new ReplayStage(_logger, forkchoiceState.HeadBlockHash, "find_head_header"))
++            newHeadHeader = GetBlockHeader(forkchoiceState.HeadBlockHash);
+         // Before ApplyForkchoiceUpdate boosts this thread: an await inside that scope would resume elsewhere and the
+         // boost would never be restored.
+-        if (newHeadHeader is not null) await WaitForHeadCommitAsync(newHeadHeader);
++        if (newHeadHeader is not null)
++        {
++            using ReplayStage wait = new(_logger, forkchoiceState.HeadBlockHash, "wait_for_head_commit");
++            await WaitForHeadCommitAsync(newHeadHeader);
++        }
+         return await ApplyForkchoiceUpdate(newHeadHeader, forkchoiceState, payloadAttributes)
+             ?? ValidateAttributes(payloadAttributes, version)
+             ?? StartBuildingPayload(newHeadHeader!, forkchoiceState, payloadAttributes);
+@@ -127,6 +134,7 @@
+ 
+     private async Task<ResultWrapper<ForkchoiceUpdatedV1Result>?> ApplyForkchoiceUpdate(BlockHeader? newHeadHeader, ForkchoiceStateV1 forkchoiceState, PayloadAttributes? payloadAttributes)
+     {
++        using ReplayStage apply = new(_logger, forkchoiceState.HeadBlockHash, "apply_forkchoice");
+         // if a head is unknown we are syncing
+         bool isDefinitelySyncing = newHeadHeader is null;
+         using ThreadExtensions.Disposable handle = isDefinitelySyncing ?
+@@ -308,7 +316,13 @@
+ 
+         // TryUpdateMainChain walks back to the current main chain itself, loading blocks one at a time, and
+         // returns false (without mutating) if a predecessor is missing - the same gate the old TryGetBranch gave.
+-        if (shouldUpdateHead && !_blockTree.TryUpdateMainChain(newHeadHeader, wereProcessed: true, forceUpdateHeadBlock: true))
++        bool updated = true;
++        if (shouldUpdateHead)
++        {
++            using ReplayStage update = new(_logger, forkchoiceState.HeadBlockHash, "update_main_chain");
++            updated = _blockTree.TryUpdateMainChain(newHeadHeader, wereProcessed: true, forceUpdateHeadBlock: true);
++        }
++        if (!updated)
+         {
+             string setHeadErrorMsg = $"Block's {newHeadHeader} main chain predecessor cannot be found and it will not be set as head.";
+             if (_logger.IsWarn) _logger.Warn($"Invalid new head block {setHeadErrorMsg}. Request: {requestStr}.");
+@@ -320,8 +334,10 @@
+             if (_logger.IsInfo) _logger.Info($"Synced Chain Head to {newHeadHeader.ToString(BlockHeader.Format.Short)}");
+         }
+ 
+-        _poSSwitcher.ForkchoiceUpdated(newHeadHeader, finalizedBlockHash);
+-        _blockTree.ForkChoiceUpdated(forkchoiceState.FinalizedBlockHash, forkchoiceState.SafeBlockHash);
++        using (new ReplayStage(_logger, forkchoiceState.HeadBlockHash, "notify_pos_switcher"))
++            _poSSwitcher.ForkchoiceUpdated(newHeadHeader, finalizedBlockHash);
++        using (new ReplayStage(_logger, forkchoiceState.HeadBlockHash, "apply_finalized_safe_heads"))
++            _blockTree.ForkChoiceUpdated(forkchoiceState.FinalizedBlockHash, forkchoiceState.SafeBlockHash);
+         return null;
+     }
+ 
+diff --git a/src/Nethermind/Nethermind.Merge.Plugin/Handlers/NewPayloadHandler.cs b/src/Nethermind/Nethermind.Merge.Plugin/Handlers/NewPayloadHandler.cs
+index 3f9473aa0d..9840038036 100644
+--- a/src/Nethermind/Nethermind.Merge.Plugin/Handlers/NewPayloadHandler.cs
++++ b/src/Nethermind/Nethermind.Merge.Plugin/Handlers/NewPayloadHandler.cs
+@@ -184,6 +184,7 @@
+     /// <returns></returns>
+     public async Task<ResultWrapper<PayloadStatusV1>> HandleAsync(ExecutionPayload request)
+     {
++        using ReplayStage handler = new(_logger, request.BlockHash, "new_payload_handler");
+         // Every wait this request takes comes out of one budget, taken here.
+         long deadline = _timeProvider.GetTimestamp() + (long)(_timeout.TotalSeconds * _timeProvider.TimestampFrequency);
+ 
+@@ -193,8 +194,10 @@
+         using (preparation.Workers.Enter())
+         {
+             // Started before TryGetBlock so recovery overlaps the background transactions-root job it waits for.
+-            StartSenderRecovery(request, senderRecoveryCancellation.Token);
+-            decodingResult = preparation.TryGetBlock(_poSSwitcher.FinalTotalDifficulty);
++            using (new ReplayStage(_logger, request.BlockHash, "decode_and_start_sender_recovery"))
++                StartSenderRecovery(request, senderRecoveryCancellation.Token);
++            using (new ReplayStage(_logger, request.BlockHash, "prepare_block_and_tx_root"))
++                decodingResult = preparation.TryGetBlock(_poSSwitcher.FinalTotalDifficulty);
+         }
+         if (decodingResult.IsError)
+         {
+@@ -800,7 +803,10 @@
+         }
+ 
+         // Validate
+-        if (!ValidateWithBlockValidator(block, parent, out validationMessage))
++        bool valid;
++        using (new ReplayStage(_logger, block.Hash, "validate_suggested_block"))
++            valid = ValidateWithBlockValidator(block, parent, out validationMessage);
++        if (!valid)
+         {
+             return (TryCacheResult(ValidationResult.Invalid, validationMessage), validationMessage);
+         }
+@@ -813,6 +819,7 @@
+             using CancellationTokenSource cts = new();
+             Task timeoutTask = Task.Delay(RemainingBudget(deadline), _timeProvider, cts.Token);
+ 
++            using ReplayStage suggestStage = new(_logger, block.Hash, "suggest_and_await_verdict");
+             Task<AddBlockResult> suggest = _blockTree.SuggestBlockAsync(block, BlockTreeSuggestOptions.ForceDontSetAsMain).AsTask();
+             AddBlockResult addResult;
+             try
+@@ -886,7 +893,8 @@
+                 TrackQueuedCopy(block.Hash!, ilDigest, Task.Run(() => EnqueueAsync(block, processingOptions, blockProcessed, workers)));
+                 // The block is on its way to the queue, so the line costs the verdict nothing from here.
+                 receivedLine?.Write();
+-                (result, validationMessage) = await blockProcessed.Task.TimeoutOn(timeoutTask, cts);
++                using (new ReplayStage(_logger, block.Hash, "wait_for_validation_verdict"))
++                    (result, validationMessage) = await blockProcessed.Task.TimeoutOn(timeoutTask, cts);
+             }
+             else
+             {

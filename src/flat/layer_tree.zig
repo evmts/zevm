@@ -194,6 +194,34 @@ pub const LayerTree = struct {
         self.persisted = plan.marker;
     }
 
+    /// Advances `persisted` to `marker` and frees every layer that does not
+    /// descend from it, recomputing the doomed set now. Cannot fail, so it is
+    /// safe after a batch that was planned while layers kept arriving.
+    pub fn advanceInfallible(self: *LayerTree, marker: codec.PersistedMarker) void {
+        std.debug.assert(self.layers.contains(marker.hash));
+        var doomed: [64][32]u8 = undefined;
+        while (true) {
+            var found: usize = 0;
+            var it = self.layers.keyIterator();
+            while (it.next()) |hash_ptr| {
+                if (self.descendsFrom(hash_ptr.*, marker.hash)) continue;
+                doomed[found] = hash_ptr.*;
+                found += 1;
+                if (found == doomed.len) break;
+            }
+            // Removing the target last keeps `descendsFrom` exact for its
+            // children; a child whose parent is the target never looks it up.
+            self.applyAdvance(.{ .marker = self.persisted, .doomed = doomed[0..found] });
+            if (found < doomed.len) break;
+        }
+        self.persisted = marker;
+    }
+
+    /// True when `candidate` is `ancestor` or a layer above it.
+    pub fn descendsFromOrEq(self: *const LayerTree, candidate: [32]u8, ancestor: [32]u8) bool {
+        return std.mem.eql(u8, &candidate, &ancestor) or self.descendsFrom(candidate, ancestor);
+    }
+
     fn descendsFrom(self: *const LayerTree, candidate: [32]u8, ancestor: [32]u8) bool {
         if (std.mem.eql(u8, &candidate, &ancestor)) return false;
         var cursor = candidate;
@@ -242,4 +270,37 @@ test "LayerTree supports forked branches, storage wipe barriers, and persisted a
     try std.testing.expect(!tree.contains(h1b));
     try std.testing.expect(tree.contains(h2a));
     try std.testing.expectEqual(@as(usize, 1), tree.count());
+}
+
+test "LayerTree advanceInfallible drops ancestors and late side branches, keeping descendants" {
+    const allocator = std.testing.allocator;
+    const h0 = [_]u8{0} ** 32;
+    var tree = LayerTree.init(allocator, .{ .number = 0, .hash = h0, .state_root = codec.empty_trie_root });
+    defer tree.deinit();
+
+    // Canonical 1..5 plus a side branch 2' -> 3' forking below the target (3).
+    var parent = h0;
+    for (1..6) |n| {
+        const hash = [_]u8{@intCast(n)} ** 32;
+        try tree.push(layer_mod.BlockLayer.init(allocator, n, hash, parent, [_]u8{0x10} ** 32));
+        parent = hash;
+    }
+    const side2 = [_]u8{0xa2} ** 32;
+    const side3 = [_]u8{0xa3} ** 32;
+    try tree.push(layer_mod.BlockLayer.init(allocator, 2, side2, [_]u8{1} ** 32, [_]u8{0x20} ** 32));
+    try tree.push(layer_mod.BlockLayer.init(allocator, 3, side3, side2, [_]u8{0x20} ** 32));
+
+    const target = [_]u8{3} ** 32;
+    try std.testing.expect(tree.descendsFromOrEq([_]u8{5} ** 32, target));
+    try std.testing.expect(tree.descendsFromOrEq(target, target));
+    try std.testing.expect(!tree.descendsFromOrEq(side3, target));
+    try std.testing.expect(!tree.descendsFromOrEq([_]u8{2} ** 32, target));
+
+    tree.advanceInfallible(.{ .number = 3, .hash = target, .state_root = [_]u8{0x10} ** 32 });
+    try std.testing.expectEqual(@as(usize, 2), tree.count());
+    try std.testing.expect(tree.contains([_]u8{4} ** 32));
+    try std.testing.expect(tree.contains([_]u8{5} ** 32));
+    try std.testing.expect(!tree.contains(side2));
+    try std.testing.expect(!tree.contains(side3));
+    try std.testing.expectEqual(@as(u64, 3), tree.persisted.number);
 }

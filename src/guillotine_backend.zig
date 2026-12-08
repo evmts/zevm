@@ -1193,14 +1193,19 @@ fn tlsAllocator() std.mem.Allocator {
 
 /// Execute one top-level message using Guillotine.
 ///
-/// In test builds, uses a fresh `ReusableEvm` backed by `allocator` so leak
-/// detection and allocation-failure injection remain deterministic. In
-/// non-test builds, reuses a thread-local `ReusableEvm` to cache dispatch
-/// schedules and pools across transactions.
+/// A caller-owned slot retains its per-fork instances across serialized calls
+/// on different threads. Stateless calls use a thread-local instance in native
+/// builds and a fresh instance under the leak-checking test allocator.
 pub fn execute(
     allocator: std.mem.Allocator,
     request: evm_backend.ExecutionRequest,
 ) evm_backend.ExecuteError!evm_backend.ExecutionResult {
+    if (request.reusable_evm) |slot| {
+        if (slot.allocator) |owner| {
+            if (slot.native == null) slot.native = ReusableEvm.init(owner);
+            return slot.native.?.execute(allocator, request);
+        }
+    }
     if (comptime builtin.is_test) {
         var evm = ReusableEvm.init(allocator);
         defer evm.deinit();
@@ -1228,7 +1233,7 @@ test "guillotine backend executes bytecode and ReusableEvm caches analysis acros
     try sm.setCode(target, &code);
 
     var adapter = host_adapter.HostAdapter{ .state = &sm };
-    var reusable = ReusableEvm.init(allocator);
+    var reusable = evm_backend.ReusableEvm.init(allocator);
     defer reusable.deinit();
 
     const request = evm_backend.ExecutionRequest{
@@ -1253,22 +1258,24 @@ test "guillotine backend executes bytecode and ReusableEvm caches analysis acros
         .gas = 100_000,
         .gas_price = 1,
         .code = &code,
+        .reusable_evm = &reusable,
     };
 
-    var r1 = try reusable.execute(allocator, request);
+    var r1 = try evm_backend.Backend.execute(.guillotine, allocator, request);
     defer r1.deinit(allocator);
     try std.testing.expect(r1.success);
     try std.testing.expectEqual(@as(usize, 32), r1.output.len);
     try std.testing.expectEqual(@as(u256, 0x2a), std.mem.readInt(u256, r1.output[0..32], .big));
 
     // Second call should hit the cached dispatch schedule with identical gas/output.
-    var r2 = try reusable.execute(allocator, request);
+    var r2 = try evm_backend.Backend.execute(.guillotine, allocator, request);
     defer r2.deinit(allocator);
     try std.testing.expect(r2.success);
     try std.testing.expectEqual(r1.gas_left, r2.gas_left);
     try std.testing.expectEqualSlices(u8, r1.output, r2.output);
 
-    const osaka_raw = reusable.instances[@intFromEnum(CanonicalFork.OSAKA)].?;
+    try std.testing.expect(reusable.native != null);
+    const osaka_raw = reusable.native.?.instances[@intFromEnum(CanonicalFork.OSAKA)].?;
     const osaka_evm: *EvmTypeFor(.OSAKA) = @ptrCast(@alignCast(osaka_raw));
     try std.testing.expectEqual(@as(u32, 1), osaka_evm.dispatch_cache.entries.count());
 }

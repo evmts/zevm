@@ -825,6 +825,36 @@ test "load rejects invalid mode.trusted.p2p values" {
     }
 }
 
+test "load parses --persistence and mode.trusted.persistence with CLI precedence" {
+    var tmp_dir = std.testing.tmpDir(.{});
+    defer tmp_dir.cleanup();
+    const path = try writeTmpFile(std.testing.allocator, &tmp_dir, "persistence.json",
+        \\{ "mode": { "trusted": { "datadir": "db", "storageEngine": "flat_lsm", "persistence": "fixed" } } }
+    );
+    defer std.testing.allocator.free(path);
+
+    var from_file = try config.load(std.testing.allocator, &[_][]const u8{ "--config", path });
+    defer from_file.deinit(std.testing.allocator);
+    const trusted_file = try expectTrusted(from_file);
+    try std.testing.expectEqual(cli.PersistenceMode.fixed, trusted_file.persistence);
+    if (!@import("zevm_build_options").light_only_wasm) {
+        try std.testing.expectEqual(node_runtime.PersistenceMode.fixed, trusted_file.toNodeConfig().persistence);
+    }
+
+    var overridden = try config.load(
+        std.testing.allocator,
+        &[_][]const u8{ "--config", path, "--persistence", "adaptive" },
+    );
+    defer overridden.deinit(std.testing.allocator);
+    try std.testing.expectEqual(cli.PersistenceMode.adaptive, (try expectTrusted(overridden)).persistence);
+
+    const bad = try writeTmpFile(std.testing.allocator, &tmp_dir, "bad.json",
+        \\{ "mode": { "trusted": { "datadir": "db", "persistence": "lazy" } } }
+    );
+    defer std.testing.allocator.free(bad);
+    try std.testing.expectError(error.InvalidConfig, config.load(std.testing.allocator, &[_][]const u8{ "--config", bad }));
+}
+
 test "load parses --storage-engine and mode.trusted.storageEngine with CLI precedence" {
     var tmp_dir = std.testing.tmpDir(.{});
     defer tmp_dir.cleanup();
@@ -851,4 +881,16 @@ test "load parses --storage-engine and mode.trusted.storageEngine with CLI prece
     if (!@import("zevm_build_options").light_only_wasm) {
         try std.testing.expectEqual(node_runtime.StorageEngine.legacy_disk, trusted_cli.toNodeConfig().storage_engine);
     }
+}
+
+test "load carries --storage-lookahead and mode.trusted.storageLookahead into the node config" {
+    var defaults = try config.load(std.testing.allocator, &[_][]const u8{});
+    defer defaults.deinit(std.testing.allocator);
+    try std.testing.expect(!(try expectTrusted(defaults)).storage_lookahead);
+
+    var flagged = try config.load(std.testing.allocator, &[_][]const u8{"--storage-lookahead"});
+    defer flagged.deinit(std.testing.allocator);
+    const trusted = try expectTrusted(flagged);
+    try std.testing.expect(trusted.storage_lookahead);
+    try std.testing.expect(trusted.toNodeConfig().storage_lookahead);
 }

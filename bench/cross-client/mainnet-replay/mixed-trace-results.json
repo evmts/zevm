@@ -1,0 +1,2111 @@
+{
+  "workload": "Geth-sealed synthetic Cancun workload, 1,000 blocks, 384,400 transactions, 32 warmup",
+  "fixtureGzipSha256": "cdb9ae3be23b4a3714213164acaca09dbe724966f569da36ef0d857066cc2068",
+  "inputsSha256": {
+    "payloads.jsonl": "fce48594400e1b44c048e911a21830a10689c7417d2d3b4174e924c09fea23f8",
+    "fcus.jsonl": "79819b2921ef5d4c20c2b5ca4ba2c4c3c4522e6c711853aa0864f1c95d94f68f"
+  },
+  "settings": {
+    "allowedCpus": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5
+    ],
+    "memoryMax": "48G",
+    "kernel": "Linux 7.0.0-1021-gcp x86_64 GNU/Linux",
+    "resetPageCacheBeforeStart": false,
+    "warmupBlocks": 32
+  },
+  "clientExecutableSha256": {
+    "zevm": "9b4ce229e81cf258da080f9c3084c1e9cd3b6ebb60fe73bb86ec285e797f6009",
+    "nethermind": "b19e97ec470930c9328774cb96f0fada477955ac645b9d5ec7026e8a65081478"
+  },
+  "background": "Nethermind mainnet snapshot downloaded during these trials. OS page cache retained.",
+  "rounds": [
+    {
+      "round": 1,
+      "elapsedSeconds": {
+        "blocks": 968,
+        "zevm": {
+          "newPayload": 27.809600622,
+          "forkchoiceUpdated": 5.834444952,
+          "iteration": 35.557078913
+        },
+        "nethermind": {
+          "newPayload": 16.27358729,
+          "forkchoiceUpdated": 0.736951523,
+          "iteration": 18.721235842
+        },
+        "zevmMinusNethermindSeconds": {
+          "newPayload": 11.536013332000003,
+          "forkchoiceUpdated": 5.097493429,
+          "iteration": 16.835843071
+        }
+      },
+      "categoryElapsedSeconds": {
+        "defi_erc20": {
+          "blocks": 387,
+          "zevm": {
+            "newPayload": 8.382147179,
+            "forkchoiceUpdated": 3.168285046,
+            "iteration": 12.373573461
+          },
+          "nethermind": {
+            "newPayload": 6.227540493,
+            "forkchoiceUpdated": 0.30036254500000004,
+            "iteration": 7.264655573
+          },
+          "zevmMinusNethermindSeconds": {
+            "newPayload": 2.154606686,
+            "forkchoiceUpdated": 2.867922501,
+            "iteration": 5.108917888
+          }
+        },
+        "state_expansion": {
+          "blocks": 97,
+          "zevm": {
+            "newPayload": 0.981397752,
+            "forkchoiceUpdated": 0.20569336300000002,
+            "iteration": 1.322741627
+          },
+          "nethermind": {
+            "newPayload": 0.788080783,
+            "forkchoiceUpdated": 0.06111501,
+            "iteration": 0.968120588
+          },
+          "zevmMinusNethermindSeconds": {
+            "newPayload": 0.19331696900000006,
+            "forkchoiceUpdated": 0.14457835300000002,
+            "iteration": 0.3546210390000001
+          }
+        },
+        "eth_transfers": {
+          "blocks": 242,
+          "zevm": {
+            "newPayload": 7.888198502,
+            "forkchoiceUpdated": 1.750999877,
+            "iteration": 10.192050863
+          },
+          "nethermind": {
+            "newPayload": 4.140694746,
+            "forkchoiceUpdated": 0.196656397,
+            "iteration": 4.840160159
+          },
+          "zevmMinusNethermindSeconds": {
+            "newPayload": 3.7475037559999995,
+            "forkchoiceUpdated": 1.55434348,
+            "iteration": 5.3518907040000006
+          }
+        },
+        "mixed_mainnet": {
+          "blocks": 145,
+          "zevm": {
+            "newPayload": 6.853087362,
+            "forkchoiceUpdated": 0.49421322900000003,
+            "iteration": 7.600774173
+          },
+          "nethermind": {
+            "newPayload": 3.141252813,
+            "forkchoiceUpdated": 0.117974316,
+            "iteration": 3.485722287
+          },
+          "zevmMinusNethermindSeconds": {
+            "newPayload": 3.711834549,
+            "forkchoiceUpdated": 0.376238913,
+            "iteration": 4.115051886
+          }
+        },
+        "precompile_mix": {
+          "blocks": 49,
+          "zevm": {
+            "newPayload": 2.896833963,
+            "forkchoiceUpdated": 0.113642709,
+            "iteration": 3.081911602
+          },
+          "nethermind": {
+            "newPayload": 1.234310349,
+            "forkchoiceUpdated": 0.032703207,
+            "iteration": 1.331102468
+          },
+          "zevmMinusNethermindSeconds": {
+            "newPayload": 1.6625236140000001,
+            "forkchoiceUpdated": 0.080939502,
+            "iteration": 1.7508091339999998
+          }
+        },
+        "evm_compute": {
+          "blocks": 48,
+          "zevm": {
+            "newPayload": 0.8079358640000001,
+            "forkchoiceUpdated": 0.101610728,
+            "iteration": 0.986027187
+          },
+          "nethermind": {
+            "newPayload": 0.741708106,
+            "forkchoiceUpdated": 0.028140048,
+            "iteration": 0.831474767
+          },
+          "zevmMinusNethermindSeconds": {
+            "newPayload": 0.06622775800000003,
+            "forkchoiceUpdated": 0.07347068,
+            "iteration": 0.15455242000000002
+          }
+        }
+      },
+      "slowestBlocks": {
+        "zevm": [
+          {
+            "height": 381,
+            "hash": "0x215e1a50391d64c8f6a1a609f1c5dd1843e9fde1f90a87ae8221b6859703f723",
+            "category": "defi_erc20",
+            "zevm": {
+              "newPayloadMs": 24.750658,
+              "forkchoiceUpdatedMs": 612.550601,
+              "iterationMs": 639.234689
+            },
+            "nethermind": {
+              "newPayloadMs": 15.009008,
+              "forkchoiceUpdatedMs": 0.87325,
+              "iterationMs": 17.590058
+            }
+          },
+          {
+            "height": 935,
+            "hash": "0xfa451f45c75a9d4fa1eab9d03bc909559e076a6a8e79c6726b9a26179fd9f4b3",
+            "category": "eth_transfers",
+            "zevm": {
+              "newPayloadMs": 35.150567,
+              "forkchoiceUpdatedMs": 576.303465,
+              "iterationMs": 613.658822
+            },
+            "nethermind": {
+              "newPayloadMs": 11.039839,
+              "forkchoiceUpdatedMs": 0.6526,
+              "iterationMs": 13.667699
+            }
+          },
+          {
+            "height": 569,
+            "hash": "0xc4d6387d9545a2293bfa54d9ff43af187bbd0d83dcb467c8d7629ac94a960752",
+            "category": "mixed_mainnet",
+            "zevm": {
+              "newPayloadMs": 582.555174,
+              "forkchoiceUpdatedMs": 4.022759,
+              "iterationMs": 588.066913
+            },
+            "nethermind": {
+              "newPayloadMs": 19.948399,
+              "forkchoiceUpdatedMs": 0.54115,
+              "iterationMs": 21.917528
+            }
+          },
+          {
+            "height": 191,
+            "hash": "0xa5f28c3181a0cbabe1e00718c5c4a5edf0e83c0371e9033f62d2dcd9bbeff6ff",
+            "category": "defi_erc20",
+            "zevm": {
+              "newPayloadMs": 27.899567,
+              "forkchoiceUpdatedMs": 542.558968,
+              "iterationMs": 572.235685
+            },
+            "nethermind": {
+              "newPayloadMs": 27.018737,
+              "forkchoiceUpdatedMs": 0.66275,
+              "iterationMs": 29.059207
+            }
+          },
+          {
+            "height": 753,
+            "hash": "0x686e0342fb4a5c61999966d128517721e6b1e83b0e3846aa7e050f30915ffaed",
+            "category": "defi_erc20",
+            "zevm": {
+              "newPayloadMs": 22.304428,
+              "forkchoiceUpdatedMs": 531.49693,
+              "iterationMs": 555.912127
+            },
+            "nethermind": {
+              "newPayloadMs": 6.636779,
+              "forkchoiceUpdatedMs": 1.59602,
+              "iterationMs": 9.586169
+            }
+          }
+        ],
+        "nethermind": [
+          {
+            "height": 39,
+            "hash": "0x9cd97cd7f8e8bb1df89c72162280c55975ecbabd5266a9c9fe19a72b47214308",
+            "category": "defi_erc20",
+            "zevm": {
+              "newPayloadMs": 19.313518,
+              "forkchoiceUpdatedMs": 2.68369,
+              "iterationMs": 24.052338
+            },
+            "nethermind": {
+              "newPayloadMs": 71.811464,
+              "forkchoiceUpdatedMs": 1.14937,
+              "iterationMs": 75.019153
+            }
+          },
+          {
+            "height": 33,
+            "hash": "0xd4f0a537a039cf1cb113e366fcbd72db5e696898fd3a5eb052d6e6b8d968f019",
+            "category": "defi_erc20",
+            "zevm": {
+              "newPayloadMs": 20.465808,
+              "forkchoiceUpdatedMs": 3.03941,
+              "iterationMs": 25.447488
+            },
+            "nethermind": {
+              "newPayloadMs": 47.351946,
+              "forkchoiceUpdatedMs": 1.12994,
+              "iterationMs": 51.963225
+            }
+          },
+          {
+            "height": 237,
+            "hash": "0xcfd567be87dae429bffcdd9aa585349a1cc2dc45485c9223847890794f81ac6d",
+            "category": "defi_erc20",
+            "zevm": {
+              "newPayloadMs": 25.265948,
+              "forkchoiceUpdatedMs": 3.95717,
+              "iterationMs": 31.352168
+            },
+            "nethermind": {
+              "newPayloadMs": 47.301585,
+              "forkchoiceUpdatedMs": 0.85421,
+              "iterationMs": 50.390115
+            }
+          },
+          {
+            "height": 286,
+            "hash": "0x7112cad5d96f0a52e86bc0c257cd4433199db1277c0a816578b1b3b1b3e462ba",
+            "category": "defi_erc20",
+            "zevm": {
+              "newPayloadMs": 20.669678,
+              "forkchoiceUpdatedMs": 3.208539,
+              "iterationMs": 25.770997
+            },
+            "nethermind": {
+              "newPayloadMs": 45.936765,
+              "forkchoiceUpdatedMs": 2.053929,
+              "iterationMs": 50.155785
+            }
+          },
+          {
+            "height": 321,
+            "hash": "0xa9758002d65f0eed08eac12701f88c1232497ea6495ac533dbd6964d1599e2d5",
+            "category": "defi_erc20",
+            "zevm": {
+              "newPayloadMs": 21.695518,
+              "forkchoiceUpdatedMs": 3.502389,
+              "iterationMs": 27.225147
+            },
+            "nethermind": {
+              "newPayloadMs": 46.436946,
+              "forkchoiceUpdatedMs": 0.77621,
+              "iterationMs": 49.266536
+            }
+          }
+        ]
+      },
+      "resourcesIncludingWarmup": {
+        "zevm": {
+          "interval": "k6 invocation including warmup and RPC delivery",
+          "userCpuSeconds": 55.23,
+          "systemCpuSeconds": 16.06,
+          "storageReadBytes": 1724416,
+          "storageWriteBytes": 1120669696,
+          "elapsedSeconds": 36.597330132,
+          "clockTicksPerSecond": 100,
+          "peakRssSinceClientStartKiB": 603644
+        },
+        "nethermind": {
+          "interval": "k6 invocation including warmup and RPC delivery",
+          "userCpuSeconds": 80.36,
+          "systemCpuSeconds": 4.2,
+          "storageReadBytes": 1069056,
+          "storageWriteBytes": 315527168,
+          "elapsedSeconds": 20.012253112,
+          "clockTicksPerSecond": 100,
+          "peakRssSinceClientStartKiB": 2515640
+        }
+      }
+    },
+    {
+      "round": 2,
+      "elapsedSeconds": {
+        "blocks": 968,
+        "zevm": {
+          "newPayload": 28.328705863,
+          "forkchoiceUpdated": 4.335683836,
+          "iteration": 34.500309921
+        },
+        "nethermind": {
+          "newPayload": 16.64277693,
+          "forkchoiceUpdated": 0.7561845909999999,
+          "iteration": 19.220069951000003
+        },
+        "zevmMinusNethermindSeconds": {
+          "newPayload": 11.685928933,
+          "forkchoiceUpdated": 3.5794992450000005,
+          "iteration": 15.28023997
+        }
+      },
+      "categoryElapsedSeconds": {
+        "defi_erc20": {
+          "blocks": 387,
+          "zevm": {
+            "newPayload": 9.301482883,
+            "forkchoiceUpdated": 1.927635046,
+            "iteration": 12.014549161000001
+          },
+          "nethermind": {
+            "newPayload": 6.467159156,
+            "forkchoiceUpdated": 0.294515108,
+            "iteration": 7.551823779999999
+          },
+          "zevmMinusNethermindSeconds": {
+            "newPayload": 2.834323727,
+            "forkchoiceUpdated": 1.633119938,
+            "iteration": 4.462725381000002
+          }
+        },
+        "state_expansion": {
+          "blocks": 97,
+          "zevm": {
+            "newPayload": 0.932672603,
+            "forkchoiceUpdated": 0.17169868800000002,
+            "iteration": 1.231898043
+          },
+          "nethermind": {
+            "newPayload": 0.8482996859999999,
+            "forkchoiceUpdated": 0.067189324,
+            "iteration": 1.044160335
+          },
+          "zevmMinusNethermindSeconds": {
+            "newPayload": 0.08437291700000005,
+            "forkchoiceUpdated": 0.10450936400000002,
+            "iteration": 0.187737708
+          }
+        },
+        "eth_transfers": {
+          "blocks": 242,
+          "zevm": {
+            "newPayload": 8.39208689,
+            "forkchoiceUpdated": 1.601280452,
+            "iteration": 10.53888218
+          },
+          "nethermind": {
+            "newPayload": 4.196925258,
+            "forkchoiceUpdated": 0.190027378,
+            "iteration": 4.909252189
+          },
+          "zevmMinusNethermindSeconds": {
+            "newPayload": 4.195161632,
+            "forkchoiceUpdated": 1.411253074,
+            "iteration": 5.629629991
+          }
+        },
+        "mixed_mainnet": {
+          "blocks": 145,
+          "zevm": {
+            "newPayload": 6.057722851,
+            "forkchoiceUpdated": 0.435561023,
+            "iteration": 6.734620301
+          },
+          "nethermind": {
+            "newPayload": 3.1911300049999998,
+            "forkchoiceUpdated": 0.14348630499999998,
+            "iteration": 3.581696865
+          },
+          "zevmMinusNethermindSeconds": {
+            "newPayload": 2.8665928460000005,
+            "forkchoiceUpdated": 0.292074718,
+            "iteration": 3.1529234359999996
+          }
+        },
+        "precompile_mix": {
+          "blocks": 49,
+          "zevm": {
+            "newPayload": 2.82066077,
+            "forkchoiceUpdated": 0.104969344,
+            "iteration": 2.9942420419999998
+          },
+          "nethermind": {
+            "newPayload": 1.209491091,
+            "forkchoiceUpdated": 0.033272198,
+            "iteration": 1.3075270049999999
+          },
+          "zevmMinusNethermindSeconds": {
+            "newPayload": 1.6111696789999999,
+            "forkchoiceUpdated": 0.071697146,
+            "iteration": 1.686715037
+          }
+        },
+        "evm_compute": {
+          "blocks": 48,
+          "zevm": {
+            "newPayload": 0.824079866,
+            "forkchoiceUpdated": 0.094539283,
+            "iteration": 0.986118194
+          },
+          "nethermind": {
+            "newPayload": 0.7297717340000001,
+            "forkchoiceUpdated": 0.027694278,
+            "iteration": 0.825609777
+          },
+          "zevmMinusNethermindSeconds": {
+            "newPayload": 0.09430813199999999,
+            "forkchoiceUpdated": 0.066845005,
+            "iteration": 0.16050841699999996
+          }
+        }
+      },
+      "slowestBlocks": {
+        "zevm": [
+          {
+            "height": 932,
+            "hash": "0x9eac25cfe298488ae89194baecb93b5bd002900472b1a7ea083143b1bd6b9ccd",
+            "category": "eth_transfers",
+            "zevm": {
+              "newPayloadMs": 30.423668,
+              "forkchoiceUpdatedMs": 540.242417,
+              "iterationMs": 574.362374
+            },
+            "nethermind": {
+              "newPayloadMs": 11.761849,
+              "forkchoiceUpdatedMs": 0.49637,
+              "iterationMs": 14.029939
+            }
+          },
+          {
+            "height": 568,
+            "hash": "0x9ebd7e6d53c0de47155c740ce5ffaf8f9649788e84505afe9d33bb3f73fcc75b",
+            "category": "defi_erc20",
+            "zevm": {
+              "newPayloadMs": 565.041995,
+              "forkchoiceUpdatedMs": 3.262699,
+              "iterationMs": 570.245824
+            },
+            "nethermind": {
+              "newPayloadMs": 10.35528,
+              "forkchoiceUpdatedMs": 1.09824,
+              "iterationMs": 13.015489
+            }
+          },
+          {
+            "height": 192,
+            "hash": "0xb1bdad0ea4d23d5d1bec41d3141594dc05127a3de084bbe4cef1f05270a72ba8",
+            "category": "eth_transfers",
+            "zevm": {
+              "newPayloadMs": 557.837676,
+              "forkchoiceUpdatedMs": 6.798769,
+              "iterationMs": 567.556165
+            },
+            "nethermind": {
+              "newPayloadMs": 19.388759,
+              "forkchoiceUpdatedMs": 0.86902,
+              "iterationMs": 22.652599
+            }
+          },
+          {
+            "height": 381,
+            "hash": "0x215e1a50391d64c8f6a1a609f1c5dd1843e9fde1f90a87ae8221b6859703f723",
+            "category": "defi_erc20",
+            "zevm": {
+              "newPayloadMs": 20.293178,
+              "forkchoiceUpdatedMs": 544.860626,
+              "iterationMs": 567.422495
+            },
+            "nethermind": {
+              "newPayloadMs": 34.222037,
+              "forkchoiceUpdatedMs": 0.94171,
+              "iterationMs": 37.427967
+            }
+          },
+          {
+            "height": 751,
+            "hash": "0x27a3366559d189ea036414cb487216c9fca23497f6bdcfd76aac47d6353fe22e",
+            "category": "defi_erc20",
+            "zevm": {
+              "newPayloadMs": 559.729045,
+              "forkchoiceUpdatedMs": 3.35931,
+              "iterationMs": 564.777045
+            },
+            "nethermind": {
+              "newPayloadMs": 7.134489,
+              "forkchoiceUpdatedMs": 0.36186,
+              "iterationMs": 9.006039
+            }
+          }
+        ],
+        "nethermind": [
+          {
+            "height": 339,
+            "hash": "0xba0db2e52258e69d6ce174cedd3e86d2d27a7bfc04cb94c4597d84d9353c2c3f",
+            "category": "defi_erc20",
+            "zevm": {
+              "newPayloadMs": 21.936198,
+              "forkchoiceUpdatedMs": 3.36638,
+              "iterationMs": 27.251598
+            },
+            "nethermind": {
+              "newPayloadMs": 44.416937,
+              "forkchoiceUpdatedMs": 0.72145,
+              "iterationMs": 47.020056
+            }
+          },
+          {
+            "height": 286,
+            "hash": "0x7112cad5d96f0a52e86bc0c257cd4433199db1277c0a816578b1b3b1b3e462ba",
+            "category": "defi_erc20",
+            "zevm": {
+              "newPayloadMs": 18.491138,
+              "forkchoiceUpdatedMs": 3.3475,
+              "iterationMs": 23.842178
+            },
+            "nethermind": {
+              "newPayloadMs": 43.487207,
+              "forkchoiceUpdatedMs": 1.16128,
+              "iterationMs": 46.679226
+            }
+          },
+          {
+            "height": 261,
+            "hash": "0xcac90bab4203930ab3ced3df87df4332be307cbc7133131425602ed3c6f8f176",
+            "category": "defi_erc20",
+            "zevm": {
+              "newPayloadMs": 20.698528,
+              "forkchoiceUpdatedMs": 3.24161,
+              "iterationMs": 25.694708
+            },
+            "nethermind": {
+              "newPayloadMs": 41.857287,
+              "forkchoiceUpdatedMs": 0.919411,
+              "iterationMs": 44.768466
+            }
+          },
+          {
+            "height": 44,
+            "hash": "0xdb35852a8bb03536ceaa3037f6350841993686f4dec421b2f2e63cd2aa665fd6",
+            "category": "defi_erc20",
+            "zevm": {
+              "newPayloadMs": 19.551019,
+              "forkchoiceUpdatedMs": 2.921009,
+              "iterationMs": 24.685338
+            },
+            "nethermind": {
+              "newPayloadMs": 40.692477,
+              "forkchoiceUpdatedMs": 1.0597,
+              "iterationMs": 43.356717
+            }
+          },
+          {
+            "height": 316,
+            "hash": "0xb5561bd81d5041c78589ac4da4a981b15be19b46b7e577de00f5b1c693117e6a",
+            "category": "mixed_mainnet",
+            "zevm": {
+              "newPayloadMs": 41.616177,
+              "forkchoiceUpdatedMs": 2.63621,
+              "iterationMs": 46.146806
+            },
+            "nethermind": {
+              "newPayloadMs": 40.008866,
+              "forkchoiceUpdatedMs": 1.34344,
+              "iterationMs": 43.275786
+            }
+          }
+        ]
+      },
+      "resourcesIncludingWarmup": {
+        "zevm": {
+          "interval": "k6 invocation including warmup and RPC delivery",
+          "userCpuSeconds": 52.88,
+          "systemCpuSeconds": 15.77,
+          "storageReadBytes": 0,
+          "storageWriteBytes": 1117282304,
+          "elapsedSeconds": 35.554063976,
+          "clockTicksPerSecond": 100,
+          "peakRssSinceClientStartKiB": 539248
+        },
+        "nethermind": {
+          "interval": "k6 invocation including warmup and RPC delivery",
+          "userCpuSeconds": 80.3,
+          "systemCpuSeconds": 4.25,
+          "storageReadBytes": 884736,
+          "storageWriteBytes": 316923904,
+          "elapsedSeconds": 20.553718788,
+          "clockTicksPerSecond": 100,
+          "peakRssSinceClientStartKiB": 2561832
+        }
+      }
+    },
+    {
+      "round": 3,
+      "elapsedSeconds": {
+        "blocks": 968,
+        "zevm": {
+          "newPayload": 27.788822847,
+          "forkchoiceUpdated": 4.975812708,
+          "iteration": 34.629674554
+        },
+        "nethermind": {
+          "newPayload": 16.520715921,
+          "forkchoiceUpdated": 0.763032744,
+          "iteration": 19.068040281000002
+        },
+        "zevmMinusNethermindSeconds": {
+          "newPayload": 11.268106925999998,
+          "forkchoiceUpdated": 4.212779964,
+          "iteration": 15.561634272999996
+        }
+      },
+      "categoryElapsedSeconds": {
+        "defi_erc20": {
+          "blocks": 387,
+          "zevm": {
+            "newPayload": 9.193401056,
+            "forkchoiceUpdated": 1.372615602,
+            "iteration": 11.351148983
+          },
+          "nethermind": {
+            "newPayload": 6.510124046,
+            "forkchoiceUpdated": 0.310496349,
+            "iteration": 7.5893572
+          },
+          "zevmMinusNethermindSeconds": {
+            "newPayload": 2.683277010000001,
+            "forkchoiceUpdated": 1.062119253,
+            "iteration": 3.7617917829999996
+          }
+        },
+        "state_expansion": {
+          "blocks": 97,
+          "zevm": {
+            "newPayload": 1.009128359,
+            "forkchoiceUpdated": 0.199634818,
+            "iteration": 1.340526911
+          },
+          "nethermind": {
+            "newPayload": 0.8297275989999999,
+            "forkchoiceUpdated": 0.069621619,
+            "iteration": 1.021273342
+          },
+          "zevmMinusNethermindSeconds": {
+            "newPayload": 0.17940076000000005,
+            "forkchoiceUpdated": 0.130013199,
+            "iteration": 0.319253569
+          }
+        },
+        "eth_transfers": {
+          "blocks": 242,
+          "zevm": {
+            "newPayload": 7.878286467,
+            "forkchoiceUpdated": 2.229907497,
+            "iteration": 10.662894633
+          },
+          "nethermind": {
+            "newPayload": 4.090262344,
+            "forkchoiceUpdated": 0.19827431,
+            "iteration": 4.81584319
+          },
+          "zevmMinusNethermindSeconds": {
+            "newPayload": 3.7880241229999996,
+            "forkchoiceUpdated": 2.031633187,
+            "iteration": 5.847051443000001
+          }
+        },
+        "mixed_mainnet": {
+          "blocks": 145,
+          "zevm": {
+            "newPayload": 6.034147303,
+            "forkchoiceUpdated": 0.990476901,
+            "iteration": 7.277437847
+          },
+          "nethermind": {
+            "newPayload": 3.13709841,
+            "forkchoiceUpdated": 0.121099263,
+            "iteration": 3.494165955
+          },
+          "zevmMinusNethermindSeconds": {
+            "newPayload": 2.897048893,
+            "forkchoiceUpdated": 0.869377638,
+            "iteration": 3.7832718919999997
+          }
+        },
+        "precompile_mix": {
+          "blocks": 49,
+          "zevm": {
+            "newPayload": 2.851735396,
+            "forkchoiceUpdated": 0.102130491,
+            "iteration": 3.023769179
+          },
+          "nethermind": {
+            "newPayload": 1.202080499,
+            "forkchoiceUpdated": 0.032360355,
+            "iteration": 1.298382439
+          },
+          "zevmMinusNethermindSeconds": {
+            "newPayload": 1.649654897,
+            "forkchoiceUpdated": 0.06977013600000001,
+            "iteration": 1.7253867399999998
+          }
+        },
+        "evm_compute": {
+          "blocks": 48,
+          "zevm": {
+            "newPayload": 0.822124266,
+            "forkchoiceUpdated": 0.08104739899999999,
+            "iteration": 0.9738970010000001
+          },
+          "nethermind": {
+            "newPayload": 0.751423023,
+            "forkchoiceUpdated": 0.031180848,
+            "iteration": 0.849018155
+          },
+          "zevmMinusNethermindSeconds": {
+            "newPayload": 0.07070124300000002,
+            "forkchoiceUpdated": 0.049866550999999995,
+            "iteration": 0.1248788460000001
+          }
+        }
+      },
+      "slowestBlocks": {
+        "zevm": [
+          {
+            "height": 749,
+            "hash": "0x643e72b9dc1ee767674a57a651febd89add8682d6286ff7413aa88713d5b64a8",
+            "category": "mixed_mainnet",
+            "zevm": {
+              "newPayloadMs": 40.434307,
+              "forkchoiceUpdatedMs": 549.622667,
+              "iterationMs": 591.813003
+            },
+            "nethermind": {
+              "newPayloadMs": 15.926299,
+              "forkchoiceUpdatedMs": 0.37804,
+              "iterationMs": 17.777588
+            }
+          },
+          {
+            "height": 192,
+            "hash": "0xb1bdad0ea4d23d5d1bec41d3141594dc05127a3de084bbe4cef1f05270a72ba8",
+            "category": "eth_transfers",
+            "zevm": {
+              "newPayloadMs": 32.207727,
+              "forkchoiceUpdatedMs": 547.976487,
+              "iterationMs": 582.679674
+            },
+            "nethermind": {
+              "newPayloadMs": 16.651488,
+              "forkchoiceUpdatedMs": 2.74926,
+              "iterationMs": 21.855468
+            }
+          },
+          {
+            "height": 931,
+            "hash": "0x26853e7bd0416360f69de083741e95396b350aa5b16e0aec3826daa5b0e38bb9",
+            "category": "defi_erc20",
+            "zevm": {
+              "newPayloadMs": 567.570695,
+              "forkchoiceUpdatedMs": 3.82582,
+              "iterationMs": 573.236994
+            },
+            "nethermind": {
+              "newPayloadMs": 6.60659,
+              "forkchoiceUpdatedMs": 0.33552,
+              "iterationMs": 8.605649
+            }
+          },
+          {
+            "height": 568,
+            "hash": "0x9ebd7e6d53c0de47155c740ce5ffaf8f9649788e84505afe9d33bb3f73fcc75b",
+            "category": "defi_erc20",
+            "zevm": {
+              "newPayloadMs": 560.976575,
+              "forkchoiceUpdatedMs": 3.23126,
+              "iterationMs": 566.482445
+            },
+            "nethermind": {
+              "newPayloadMs": 8.225939,
+              "forkchoiceUpdatedMs": 0.47953,
+              "iterationMs": 10.174829
+            }
+          },
+          {
+            "height": 382,
+            "hash": "0x73ef265b42bf3b50299e72bcde285869ce6d0fc218c0f778325dfea523a4d8c6",
+            "category": "eth_transfers",
+            "zevm": {
+              "newPayloadMs": 28.608348,
+              "forkchoiceUpdatedMs": 532.228198,
+              "iterationMs": 563.005446
+            },
+            "nethermind": {
+              "newPayloadMs": 23.307718,
+              "forkchoiceUpdatedMs": 0.69519,
+              "iterationMs": 27.782988
+            }
+          }
+        ],
+        "nethermind": [
+          {
+            "height": 241,
+            "hash": "0x31c5ff853e0e5beb046dc61c028d00ed09f85fd1c957c5a658feec26f7e09307",
+            "category": "defi_erc20",
+            "zevm": {
+              "newPayloadMs": 22.026748,
+              "forkchoiceUpdatedMs": 3.05205,
+              "iterationMs": 27.142358
+            },
+            "nethermind": {
+              "newPayloadMs": 40.039617,
+              "forkchoiceUpdatedMs": 1.48654,
+              "iterationMs": 43.567897
+            }
+          },
+          {
+            "height": 373,
+            "hash": "0xc33afe05cd5832d3f45d7b6f5b698a01d8e15e2bcab30b8e86cf4273ad8eeed3",
+            "category": "defi_erc20",
+            "zevm": {
+              "newPayloadMs": 19.270138,
+              "forkchoiceUpdatedMs": 3.635609,
+              "iterationMs": 25.191068
+            },
+            "nethermind": {
+              "newPayloadMs": 40.469177,
+              "forkchoiceUpdatedMs": 0.8427,
+              "iterationMs": 42.870967
+            }
+          },
+          {
+            "height": 33,
+            "hash": "0xd4f0a537a039cf1cb113e366fcbd72db5e696898fd3a5eb052d6e6b8d968f019",
+            "category": "defi_erc20",
+            "zevm": {
+              "newPayloadMs": 23.292128,
+              "forkchoiceUpdatedMs": 3.91243,
+              "iterationMs": 29.538348
+            },
+            "nethermind": {
+              "newPayloadMs": 37.577028,
+              "forkchoiceUpdatedMs": 2.746569,
+              "iterationMs": 42.699076
+            }
+          },
+          {
+            "height": 39,
+            "hash": "0x9cd97cd7f8e8bb1df89c72162280c55975ecbabd5266a9c9fe19a72b47214308",
+            "category": "defi_erc20",
+            "zevm": {
+              "newPayloadMs": 19.430188,
+              "forkchoiceUpdatedMs": 3.02439,
+              "iterationMs": 25.127068
+            },
+            "nethermind": {
+              "newPayloadMs": 38.064428,
+              "forkchoiceUpdatedMs": 1.173809,
+              "iterationMs": 41.352486
+            }
+          },
+          {
+            "height": 286,
+            "hash": "0x7112cad5d96f0a52e86bc0c257cd4433199db1277c0a816578b1b3b1b3e462ba",
+            "category": "defi_erc20",
+            "zevm": {
+              "newPayloadMs": 21.679138,
+              "forkchoiceUpdatedMs": 3.79604,
+              "iterationMs": 27.545717
+            },
+            "nethermind": {
+              "newPayloadMs": 38.145197,
+              "forkchoiceUpdatedMs": 0.88426,
+              "iterationMs": 41.195267
+            }
+          }
+        ]
+      },
+      "resourcesIncludingWarmup": {
+        "zevm": {
+          "interval": "k6 invocation including warmup and RPC delivery",
+          "userCpuSeconds": 52.77,
+          "systemCpuSeconds": 15.79,
+          "storageReadBytes": 0,
+          "storageWriteBytes": 1122942976,
+          "elapsedSeconds": 35.639350409,
+          "clockTicksPerSecond": 100,
+          "peakRssSinceClientStartKiB": 589832
+        },
+        "nethermind": {
+          "interval": "k6 invocation including warmup and RPC delivery",
+          "userCpuSeconds": 78.72,
+          "systemCpuSeconds": 4.2,
+          "storageReadBytes": 786432,
+          "storageWriteBytes": 316493824,
+          "elapsedSeconds": 20.422465998,
+          "clockTicksPerSecond": 100,
+          "peakRssSinceClientStartKiB": 2565828
+        }
+      }
+    }
+  ],
+  "diagnostic": {
+    "nethermind": {
+      "sync": {
+        "clock": "CLOCK_MONOTONIC",
+        "pairs": 427,
+        "bySyscall": {
+          "fdatasync": 417,
+          "fsync": 10
+        },
+        "sumThreadWallNs": 1055757188,
+        "anyThreadInSyncNs": 1019835366,
+        "unmatchedEntries": 0,
+        "unmatchedExits": 0
+      },
+      "metrics": {
+        "newPayload": {
+          "samples": 968,
+          "sumMs": 16404.386863,
+          "p50Ms": 14.5412535,
+          "p99Ms": 39.483399500000004
+        },
+        "forkchoiceUpdated": {
+          "samples": 968,
+          "sumMs": 767.831004,
+          "p50Ms": 0.667665,
+          "p99Ms": 2.8637479700000004
+        },
+        "iteration": {
+          "samples": 968,
+          "sumMs": 19043.053497,
+          "p50Ms": 17.151454,
+          "p99Ms": 43.19293717000001
+        },
+        "measuredGas": 14408092731,
+        "iterationMGasPerSecond": 756.6062203873879
+      }
+    },
+    "zevm": {
+      "sync": {
+        "clock": "CLOCK_MONOTONIC",
+        "pairs": 1328,
+        "bySyscall": {
+          "fsync": 1328
+        },
+        "sumThreadWallNs": 2904506715,
+        "anyThreadInSyncNs": 2904506715,
+        "unmatchedEntries": 0,
+        "unmatchedExits": 0
+      },
+      "metrics": {
+        "newPayload": {
+          "samples": 968,
+          "sumMs": 28297.657571,
+          "p50Ms": 24.716673,
+          "p99Ms": 59.903393600000015
+        },
+        "forkchoiceUpdated": {
+          "samples": 968,
+          "sumMs": 5585.310228,
+          "p50Ms": 3.3367845000000003,
+          "p99Ms": 10.244674100000015
+        },
+        "iteration": {
+          "samples": 968,
+          "sumMs": 35705.393452,
+          "p50Ms": 31.089467,
+          "p99Ms": 67.15274150000002
+        },
+        "measuredGas": 14408092731,
+        "iterationMGasPerSecond": 403.52706798678184
+      }
+    },
+    "zevmNative": {
+      "binarySha256": "d4c9de3d7fea1a825bd7c27261f178a2ed77ec911b468024147a5644f222158a",
+      "measuredBlocks": 968,
+      "phaseEvents": 20328,
+      "stages": {
+        "capture_indexes": {
+          "wallSeconds": 0.222562926,
+          "threadCpuSeconds": 0.222633877
+        },
+        "compute_state_root": {
+          "wallSeconds": 2.42869452,
+          "threadCpuSeconds": 2.228493479
+        },
+        "drain_helpers": {
+          "wallSeconds": 0.112540817,
+          "threadCpuSeconds": 0.110048297
+        },
+        "fc_apply_head": {
+          "wallSeconds": 1.669107799,
+          "threadCpuSeconds": 1.623889695
+        },
+        "fc_finalize": {
+          "wallSeconds": 2.783642171,
+          "threadCpuSeconds": 1.388573754
+        },
+        "fc_persist_policy": {
+          "wallSeconds": 0.179479228,
+          "threadCpuSeconds": 0.178953258
+        },
+        "fc_prepare_head": {
+          "wallSeconds": 0.003314636,
+          "threadCpuSeconds": 0.002864053
+        },
+        "fc_validate_ancestry": {
+          "wallSeconds": 0.002705655,
+          "threadCpuSeconds": 0.002685311
+        },
+        "fc_write_durable_pointers": {
+          "wallSeconds": 2.599695645,
+          "threadCpuSeconds": 1.205478158
+        },
+        "finish_receipts": {
+          "wallSeconds": 0.017317082,
+          "threadCpuSeconds": 0.016591927
+        },
+        "join_planner_senders": {
+          "wallSeconds": 4.486838549,
+          "threadCpuSeconds": 0.71563127
+        },
+        "np_materialize": {
+          "wallSeconds": 23.377679594,
+          "threadCpuSeconds": 17.03742798
+        },
+        "np_parent_state": {
+          "wallSeconds": 0.001877354,
+          "threadCpuSeconds": 0.001810301
+        },
+        "np_preflight": {
+          "wallSeconds": 0.010207166,
+          "threadCpuSeconds": 0.009781712
+        },
+        "np_stage_block": {
+          "wallSeconds": 4.210976471,
+          "threadCpuSeconds": 3.831490994
+        },
+        "ordered_transactions": {
+          "wallSeconds": 15.228929982,
+          "threadCpuSeconds": 12.904474505
+        },
+        "post_execution": {
+          "wallSeconds": 0.016788113,
+          "threadCpuSeconds": 0.016692475
+        },
+        "prepare_transactions": {
+          "wallSeconds": 0.288345403,
+          "threadCpuSeconds": 0.254093539
+        },
+        "schedule_prewarm": {
+          "wallSeconds": 0.284220375,
+          "threadCpuSeconds": 0.27891194
+        },
+        "start_speculation": {
+          "wallSeconds": 0.158379534,
+          "threadCpuSeconds": 0.157307208
+        },
+        "validate_commitments": {
+          "wallSeconds": 0.007206187,
+          "threadCpuSeconds": 0.006692587
+        }
+      }
+    }
+  },
+  "controls": {
+    "onecore-n": {
+      "client": "nethermind",
+      "allowedCpus": [
+        0
+      ],
+      "binarySha256": "b19e97ec470930c9328774cb96f0fada477955ac645b9d5ec7026e8a65081478",
+      "inputSha256": {
+        "payloads.jsonl": "fce48594400e1b44c048e911a21830a10689c7417d2d3b4174e924c09fea23f8",
+        "fcus.jsonl": "79819b2921ef5d4c20c2b5ca4ba2c4c3c4522e6c711853aa0864f1c95d94f68f"
+      },
+      "phaseSeconds": {
+        "iteration": 75.47389340400001,
+        "newPayload": 70.523764763,
+        "forkchoiceUpdated": 3.221284525
+      }
+    },
+    "onecore-n-repeat": {
+      "client": "nethermind",
+      "allowedCpus": [
+        0
+      ],
+      "binarySha256": "b19e97ec470930c9328774cb96f0fada477955ac645b9d5ec7026e8a65081478",
+      "inputSha256": {
+        "payloads.jsonl": "fce48594400e1b44c048e911a21830a10689c7417d2d3b4174e924c09fea23f8",
+        "fcus.jsonl": "79819b2921ef5d4c20c2b5ca4ba2c4c3c4522e6c711853aa0864f1c95d94f68f"
+      },
+      "phaseSeconds": {
+        "iteration": 72.272478848,
+        "newPayload": 67.400574291,
+        "forkchoiceUpdated": 3.040821852
+      }
+    },
+    "onecore-z": {
+      "client": "zevm",
+      "allowedCpus": [
+        0
+      ],
+      "binarySha256": "9b4ce229e81cf258da080f9c3084c1e9cd3b6ebb60fe73bb86ec285e797f6009",
+      "inputSha256": {
+        "payloads.jsonl": "fce48594400e1b44c048e911a21830a10689c7417d2d3b4174e924c09fea23f8",
+        "fcus.jsonl": "79819b2921ef5d4c20c2b5ca4ba2c4c3c4522e6c711853aa0864f1c95d94f68f"
+      },
+      "phaseSeconds": {
+        "iteration": 52.137966227999996,
+        "newPayload": 45.617370626,
+        "forkchoiceUpdated": 4.408877469
+      }
+    },
+    "onecore-z-repeat": {
+      "client": "zevm",
+      "allowedCpus": [
+        0
+      ],
+      "binarySha256": "9b4ce229e81cf258da080f9c3084c1e9cd3b6ebb60fe73bb86ec285e797f6009",
+      "inputSha256": {
+        "payloads.jsonl": "fce48594400e1b44c048e911a21830a10689c7417d2d3b4174e924c09fea23f8",
+        "fcus.jsonl": "79819b2921ef5d4c20c2b5ca4ba2c4c3c4522e6c711853aa0864f1c95d94f68f"
+      },
+      "phaseSeconds": {
+        "iteration": 51.656327692,
+        "newPayload": 44.845781493000004,
+        "forkchoiceUpdated": 4.934428243999999
+      }
+    },
+    "finalize32-n": {
+      "client": "nethermind",
+      "allowedCpus": [
+        0,
+        1,
+        2,
+        3,
+        4,
+        5
+      ],
+      "binarySha256": "b19e97ec470930c9328774cb96f0fada477955ac645b9d5ec7026e8a65081478",
+      "inputSha256": {
+        "payloads.jsonl": "fce48594400e1b44c048e911a21830a10689c7417d2d3b4174e924c09fea23f8",
+        "fcus.jsonl": "e10d71860d6c6b6212adfe62f497c53aea4ff8e962dfe783c483259668717ea3"
+      },
+      "phaseSeconds": {
+        "iteration": 18.943579443999997,
+        "newPayload": 16.267066878,
+        "forkchoiceUpdated": 0.78435493
+      }
+    },
+    "finalize32-z": {
+      "client": "zevm",
+      "allowedCpus": [
+        0,
+        1,
+        2,
+        3,
+        4,
+        5
+      ],
+      "binarySha256": "9b4ce229e81cf258da080f9c3084c1e9cd3b6ebb60fe73bb86ec285e797f6009",
+      "inputSha256": {
+        "payloads.jsonl": "fce48594400e1b44c048e911a21830a10689c7417d2d3b4174e924c09fea23f8",
+        "fcus.jsonl": "e10d71860d6c6b6212adfe62f497c53aea4ff8e962dfe783c483259668717ea3"
+      },
+      "phaseSeconds": {
+        "iteration": 33.330186367,
+        "newPayload": 28.79785052,
+        "forkchoiceUpdated": 2.441181305
+      }
+    },
+    "nethermind-no-prewarm-1": {
+      "client": "nethermind",
+      "allowedCpus": [
+        0,
+        1,
+        2,
+        3,
+        4,
+        5
+      ],
+      "binarySha256": "b19e97ec470930c9328774cb96f0fada477955ac645b9d5ec7026e8a65081478",
+      "inputSha256": {
+        "payloads.jsonl": "fce48594400e1b44c048e911a21830a10689c7417d2d3b4174e924c09fea23f8",
+        "fcus.jsonl": "79819b2921ef5d4c20c2b5ca4ba2c4c3c4522e6c711853aa0864f1c95d94f68f"
+      },
+      "phaseSeconds": {
+        "iteration": 21.980024034,
+        "newPayload": 19.284904891,
+        "forkchoiceUpdated": 0.631183685
+      }
+    },
+    "nethermind-no-prewarm-2": {
+      "client": "nethermind",
+      "allowedCpus": [
+        0,
+        1,
+        2,
+        3,
+        4,
+        5
+      ],
+      "binarySha256": "b19e97ec470930c9328774cb96f0fada477955ac645b9d5ec7026e8a65081478",
+      "inputSha256": {
+        "payloads.jsonl": "fce48594400e1b44c048e911a21830a10689c7417d2d3b4174e924c09fea23f8",
+        "fcus.jsonl": "79819b2921ef5d4c20c2b5ca4ba2c4c3c4522e6c711853aa0864f1c95d94f68f"
+      },
+      "phaseSeconds": {
+        "iteration": 22.258700191,
+        "newPayload": 19.557371288,
+        "forkchoiceUpdated": 0.617773586
+      }
+    },
+    "nethermind-no-prewarm-3": {
+      "client": "nethermind",
+      "allowedCpus": [
+        0,
+        1,
+        2,
+        3,
+        4,
+        5
+      ],
+      "binarySha256": "b19e97ec470930c9328774cb96f0fada477955ac645b9d5ec7026e8a65081478",
+      "inputSha256": {
+        "payloads.jsonl": "fce48594400e1b44c048e911a21830a10689c7417d2d3b4174e924c09fea23f8",
+        "fcus.jsonl": "79819b2921ef5d4c20c2b5ca4ba2c4c3c4522e6c711853aa0864f1c95d94f68f"
+      },
+      "phaseSeconds": {
+        "iteration": 21.930740684,
+        "newPayload": 19.282665015,
+        "forkchoiceUpdated": 0.61231119
+      }
+    },
+    "jit-conservative-mixed": {
+      "client": "zevm",
+      "allowedCpus": [
+        0,
+        1,
+        2,
+        3,
+        4,
+        5
+      ],
+      "binarySha256": "723fea30268ba4ee14a0a0fe7d80b6c9a6ed0c4392f5a3589cf3a6e7227c479c",
+      "inputSha256": {
+        "payloads.jsonl": "fce48594400e1b44c048e911a21830a10689c7417d2d3b4174e924c09fea23f8",
+        "fcus.jsonl": "79819b2921ef5d4c20c2b5ca4ba2c4c3c4522e6c711853aa0864f1c95d94f68f"
+      },
+      "phaseSeconds": {
+        "iteration": 35.385183631,
+        "newPayload": 28.102463155000002,
+        "forkchoiceUpdated": 5.200978463
+      }
+    },
+    "jit-aggressive-mixed": {
+      "client": "zevm",
+      "allowedCpus": [
+        0,
+        1,
+        2,
+        3,
+        4,
+        5
+      ],
+      "binarySha256": "3a9b879db8782c06ae9e9c7078f464c42dc1324a454cc49e1b0ceac70385ef80",
+      "inputSha256": {
+        "payloads.jsonl": "fce48594400e1b44c048e911a21830a10689c7417d2d3b4174e924c09fea23f8",
+        "fcus.jsonl": "79819b2921ef5d4c20c2b5ca4ba2c4c3c4522e6c711853aa0864f1c95d94f68f"
+      },
+      "phaseSeconds": {
+        "iteration": 35.912507511,
+        "newPayload": 29.984513328000002,
+        "forkchoiceUpdated": 4.034865968
+      }
+    },
+    "jit-profile-mixed": {
+      "client": "zevm",
+      "allowedCpus": [
+        0,
+        1,
+        2,
+        3,
+        4,
+        5
+      ],
+      "binarySha256": "0a2bdf5955b326ab6a65bcedf423ca94be6dfa3c7a44006199c1a30cc125da7c",
+      "inputSha256": {
+        "payloads.jsonl": "fce48594400e1b44c048e911a21830a10689c7417d2d3b4174e924c09fea23f8",
+        "fcus.jsonl": "79819b2921ef5d4c20c2b5ca4ba2c4c3c4522e6c711853aa0864f1c95d94f68f"
+      },
+      "phaseSeconds": {
+        "iteration": 35.531623210999996,
+        "newPayload": 28.991390487,
+        "forkchoiceUpdated": 4.569781186
+      },
+      "completedNativeCodegen": {
+        "count": 0,
+        "cpuNs": 0,
+        "fractionOfClientCpu": 0.0
+      }
+    }
+  },
+  "sameThreadMaintenance": {
+    "dataset": "Geth-sealed mixed synthetic Cancun replay. 32 warmup, 968 measured blocks",
+    "pair": "zevm-stages / nethermind-runtime",
+    "clock": "default perf clock; constant per-TID offset empirically constrained by stacks containing NativeFlatKv.maintain",
+    "nativeMinusPerf": {
+      "83691": {
+        "lowerNs": -98604091,
+        "upperNs": -50558005,
+        "matchingClusters": 5
+      }
+    },
+    "events": [
+      {
+        "height": 191,
+        "hash": "0xa5f28c3181a0cbabe1e00718c5c4a5edf0e83c0371e9033f62d2dcd9bbeff6ff",
+        "method": "newPayload",
+        "tid": 83691,
+        "zevmRpcMs": 558.873517,
+        "nethermindRpcMs": 28.352208,
+        "maintenanceMs": 528.997279,
+        "maintenanceThreadCpuMs": 489.495831,
+        "flushColumnsMs": 487.806273,
+        "memtableBytes": 134368259,
+        "thresholdBytes": 134217728,
+        "foregroundCompactions": 0,
+        "samplesContainingMaintain": 156,
+        "crc32cLeafSamples": 121
+      },
+      {
+        "height": 381,
+        "hash": "0x215e1a50391d64c8f6a1a609f1c5dd1843e9fde1f90a87ae8221b6859703f723",
+        "method": "forkchoiceUpdated",
+        "tid": 83691,
+        "zevmRpcMs": 548.526028,
+        "nethermindRpcMs": 1.92818,
+        "maintenanceMs": 545.712698,
+        "maintenanceThreadCpuMs": 513.156553,
+        "flushColumnsMs": 502.882132,
+        "memtableBytes": 134255974,
+        "thresholdBytes": 134217728,
+        "foregroundCompactions": 0,
+        "samplesContainingMaintain": 142,
+        "crc32cLeafSamples": 111
+      },
+      {
+        "height": 569,
+        "hash": "0xc4d6387d9545a2293bfa54d9ff43af187bbd0d83dcb467c8d7629ac94a960752",
+        "method": "newPayload",
+        "tid": 83691,
+        "zevmRpcMs": 583.674895,
+        "nethermindRpcMs": 15.987838,
+        "maintenanceMs": 537.045199,
+        "maintenanceThreadCpuMs": 498.333229,
+        "flushColumnsMs": 494.694363,
+        "memtableBytes": 135872272,
+        "thresholdBytes": 134217728,
+        "foregroundCompactions": 0,
+        "samplesContainingMaintain": 148,
+        "crc32cLeafSamples": 108
+      },
+      {
+        "height": 751,
+        "hash": "0x27a3366559d189ea036414cb487216c9fca23497f6bdcfd76aac47d6353fe22e",
+        "method": "forkchoiceUpdated",
+        "tid": 83691,
+        "zevmRpcMs": 541.870009,
+        "nethermindRpcMs": 0.47746,
+        "maintenanceMs": 539.482219,
+        "maintenanceThreadCpuMs": 494.042184,
+        "flushColumnsMs": 496.644233,
+        "memtableBytes": 134430812,
+        "thresholdBytes": 134217728,
+        "foregroundCompactions": 0,
+        "samplesContainingMaintain": 130,
+        "crc32cLeafSamples": 94
+      },
+      {
+        "height": 931,
+        "hash": "0x26853e7bd0416360f69de083741e95396b350aa5b16e0aec3826daa5b0e38bb9",
+        "method": "newPayload",
+        "tid": 83691,
+        "zevmRpcMs": 561.798856,
+        "nethermindRpcMs": 6.61284,
+        "maintenanceMs": 538.205258,
+        "maintenanceThreadCpuMs": 488.315229,
+        "flushColumnsMs": 495.599853,
+        "memtableBytes": 135106669,
+        "thresholdBytes": 134217728,
+        "foregroundCompactions": 0,
+        "samplesContainingMaintain": 162,
+        "crc32cLeafSamples": 127
+      }
+    ],
+    "sumSamplesContainingMaintain": 738,
+    "sumCrc32cLeafSamples": 561,
+    "dominantStack": [
+      "std.hash.crc.Crc32Iscsi.tableEntry/update",
+      "lsm.block.crc",
+      "TableWriter.emit",
+      "TableWriter.finishBlock",
+      "TableWriter.add",
+      "compaction.Output.writeTable",
+      "compaction.writeTables",
+      "NativeFlatKv.flushColumn",
+      "NativeFlatKv.maintain"
+    ]
+  },
+  "senderAndForkchoice": {
+    "blocks": 968,
+    "sourceRounds": {
+      "zevm": {
+        "directory": "/Users/williamcory/devx-lanes/zevm-mainnet-review-run/dedicated-gce-evidence/mixed-expb/clock-qualified/zevm-monotonic",
+        "version": "zevm/0.2.0",
+        "parent": "/mnt/zevm-expb/mixed-expb/zevm-parent",
+        "launcherSha256": "c2f5e6160c0e81dca84b9eafeeb48547795f28f306ffb9a315f59e0dde5169c7",
+        "observedDiagnosticFiles": [
+          "scheduler.jsonl",
+          "sync-summary.json",
+          "zevm-stages.jsonl",
+          "zevm-storage-stages.jsonl"
+        ]
+      },
+      "nethermind": {
+        "directory": "/Users/williamcory/devx-lanes/zevm-mainnet-review-run/dedicated-gce-evidence/mixed-expb/clock-qualified/nethermind-engine-stages",
+        "version": "Nethermind/v2.3.0+8b187c8c-f/linux-x64/dotnet11.0.0",
+        "parent": "/mnt/zevm-expb/mixed-expb/nethermind-parent",
+        "launcherSha256": "820bad4c7e15ca30080c078bb81e23816c56ed737bc673b32781c7e7e62914a6",
+        "observedDiagnosticFiles": [
+          "scheduler.jsonl",
+          "sync-summary.json",
+          "nethermind-blocks.jsonl",
+          "nethermind-spans.jsonl"
+        ]
+      }
+    },
+    "stages": {
+      "new_payload_handler": 968,
+      "decode_and_start_sender_recovery": 968,
+      "sender_recovery_queue": 968,
+      "sender_recovery_parallel": 968,
+      "prepare_block_and_tx_root": 968,
+      "validate_suggested_block": 968,
+      "suggest_and_await_verdict": 968,
+      "wait_for_validation_verdict": 968,
+      "forkchoice_handler": 968,
+      "find_head_header": 968,
+      "wait_for_head_commit": 968,
+      "apply_forkchoice": 968,
+      "update_main_chain": 968,
+      "notify_pos_switcher": 968,
+      "apply_finalized_safe_heads": 968
+    },
+    "senderRecoveryFallbackBlocks": 0,
+    "blocksWithoutParallelRecovery": 0,
+    "senderRecoveryWallOverlapMs": {
+      "new_payload_handler": 6264.430687,
+      "decode_and_start_sender_recovery": 1.68195,
+      "sender_recovery_queue": 0.0,
+      "sender_recovery_parallel": 6268.961675,
+      "prepare_block_and_tx_root": 1374.889692,
+      "validate_suggested_block": 556.705341,
+      "suggest_and_await_verdict": 3995.896999,
+      "wait_for_validation_verdict": 3852.868701
+    },
+    "senderRecoveryAtBoundary": {
+      "new_payload_handler/start/ended": 0,
+      "new_payload_handler/start/active": 0,
+      "new_payload_handler/start/pending": 968,
+      "new_payload_handler/end/ended": 951,
+      "new_payload_handler/end/active": 17,
+      "new_payload_handler/end/pending": 0,
+      "prepare_block_and_tx_root/start/ended": 8,
+      "prepare_block_and_tx_root/start/active": 418,
+      "prepare_block_and_tx_root/start/pending": 542,
+      "prepare_block_and_tx_root/end/ended": 40,
+      "prepare_block_and_tx_root/end/active": 802,
+      "prepare_block_and_tx_root/end/pending": 126,
+      "validate_suggested_block/start/ended": 58,
+      "validate_suggested_block/start/active": 848,
+      "validate_suggested_block/start/pending": 62,
+      "validate_suggested_block/end/ended": 89,
+      "validate_suggested_block/end/active": 844,
+      "validate_suggested_block/end/pending": 35,
+      "wait_for_validation_verdict/start/ended": 167,
+      "wait_for_validation_verdict/start/active": 779,
+      "wait_for_validation_verdict/start/pending": 22,
+      "wait_for_validation_verdict/end/ended": 949,
+      "wait_for_validation_verdict/end/active": 19,
+      "wait_for_validation_verdict/end/pending": 0
+    },
+    "nativeEnvelopesRelativeToHttp": {
+      "nethermind/newPayload/afterHttpStart": {
+        "clockBracketedBlocks": 968,
+        "minMarginUs": 139.44,
+        "maxMarginUs": 7280.359,
+        "outsideHttpCount": 0,
+        "maxObservedClockResidualNs": 14510
+      },
+      "nethermind/newPayload/beforeHttpEnd": {
+        "clockBracketedBlocks": 968,
+        "minMarginUs": 111.26,
+        "maxMarginUs": 8389.63,
+        "outsideHttpCount": 0,
+        "maxObservedClockResidualNs": 14510
+      },
+      "nethermind/forkchoiceUpdated/afterHttpStart": {
+        "clockBracketedBlocks": 968,
+        "minMarginUs": 91.85,
+        "maxMarginUs": 3629.65,
+        "outsideHttpCount": 0,
+        "maxObservedClockResidualNs": 14510
+      },
+      "nethermind/forkchoiceUpdated/beforeHttpEnd": {
+        "clockBracketedBlocks": 968,
+        "minMarginUs": 79.89,
+        "maxMarginUs": 5392.699,
+        "outsideHttpCount": 0,
+        "maxObservedClockResidualNs": 14510
+      },
+      "zevm/newPayload/afterHttpStart": {
+        "clockBracketedBlocks": 968,
+        "minMarginUs": 131.105,
+        "maxMarginUs": 4519.234,
+        "outsideHttpCount": 0,
+        "maxObservedClockResidualNs": 1035
+      },
+      "zevm/newPayload/beforeHttpEnd": {
+        "clockBracketedBlocks": 968,
+        "minMarginUs": 257.615,
+        "maxMarginUs": 3537.784,
+        "outsideHttpCount": 0,
+        "maxObservedClockResidualNs": 1035
+      },
+      "zevm/forkchoiceUpdated/afterHttpStart": {
+        "clockBracketedBlocks": 968,
+        "minMarginUs": 59.745,
+        "maxMarginUs": 352.905,
+        "outsideHttpCount": 0,
+        "maxObservedClockResidualNs": 1035
+      },
+      "zevm/forkchoiceUpdated/beforeHttpEnd": {
+        "clockBracketedBlocks": 968,
+        "minMarginUs": 150.295,
+        "maxMarginUs": 3334.785,
+        "outsideHttpCount": 0,
+        "maxObservedClockResidualNs": 1035
+      }
+    },
+    "meaning": "Sender recovery is a worker wall interval. It can overlap several nested handler stages. The verdict wait includes all processing needed to return a verdict. Each native HTTP envelope uses its own round's scheduler calibration."
+  },
+  "clockQualifiedCrc32c": {
+    "clock": "CLOCK_MONOTONIC",
+    "attribution": "leaf in CRC32C during same-thread NativeFlatKv.maintain in verified Engine request windows",
+    "crc32cSamples": 556,
+    "allUserSamplesInWindows": 728,
+    "sampleRateHz": 499
+  },
+  "runtimeCompilation": {
+    "scope": "Two separate instrumented 1,000-block synthetic client runs, process counters include 32 warmup blocks",
+    "nethermind": {
+      "run": "nethermind-runtime",
+      "clientExecutableSha256": "b19e97ec470930c9328774cb96f0fada477955ac645b9d5ec7026e8a65081478",
+      "process": {
+        "interval": "k6 invocation including warmup and RPC delivery",
+        "userCpuSeconds": 76.83,
+        "systemCpuSeconds": 5.4,
+        "storageReadBytes": 16384,
+        "storageWriteBytes": 323072000,
+        "elapsedSeconds": 20.577321023,
+        "clockTicksPerSecond": 100,
+        "peakRssSinceClientStartKiB": 2604552
+      },
+      "dedicatedTieredJitThread": {
+        "tid": 76962,
+        "startTicks": 486926,
+        "name": ".NET Tiered JIT",
+        "cpuNs": 11331374329,
+        "runnableWaitNs": null
+      },
+      "clrAggregateCompilationTicks100ns": 118056762,
+      "clrMethodsCompiled": 22369,
+      "clrCounterElapsedSeconds": 20.577780702,
+      "measuredIterations": {
+        "client": "nethermind",
+        "measuredBlocks": 968,
+        "measuredWallSeconds": 19.365814307,
+        "insideSamples": 94,
+        "clockResidualNs": 760,
+        "dedicatedClrTieredJitThreadCpu": {
+          "minimumSeconds": 11.282943724,
+          "maximumSeconds": 11.297832251
+        }
+      }
+    },
+    "zevm": {
+      "run": "jit-profile-mixed",
+      "clientExecutableSha256": "0a2bdf5955b326ab6a65bcedf423ca94be6dfa3c7a44006199c1a30cc125da7c",
+      "process": {
+        "interval": "k6 invocation including warmup and RPC delivery",
+        "userCpuSeconds": 53.65,
+        "systemCpuSeconds": 17.32,
+        "storageReadBytes": 0,
+        "storageWriteBytes": 1120325632,
+        "elapsedSeconds": 36.624737207,
+        "clockTicksPerSecond": 100,
+        "peakRssSinceClientStartKiB": 627644
+      },
+      "completedNativeCodegen": {
+        "count": 0,
+        "cpuNs": 0,
+        "fractionOfClientCpu": 0.0
+      }
+    }
+  },
+  "reviewedDiagnostic": {
+    "qualification": {
+      "binarySha256": "a9ac0b469cedc8601f997037a59973da3f48c1163ee933d3715408645edc77c3",
+      "scoreBinarySha256": "bcf11d21889fdb3d5e6c63963886d2d70584657d1ecc0426b7750ca0fde6797e",
+      "verifiedSha256": "838aa2d9ff9feebd8cf59554a6cd96ccf2bdbeaeb6db21957853c58e876366a3",
+      "sameCanonicalAsC6Score": true,
+      "canonical": {
+        "parent": "0xbd6f67808d7e3a5cd0c780c127c2f4bfcae616d1354174725ed71e21c0969cae",
+        "parentStateRoot": "0xcfa27c2eefb8e340fb9818f517970112b68096dacedfe973fd79b073c3e92752",
+        "tip": "0xcd5c73ec7fb38d536120cc9ae0fc6d342551bb2011ccb8e48232c0011f869068",
+        "tipStateRoot": "0x62c5dbad4e5094bcca354c33add2a1fe6c438c74fa60043547b87b3974e94de8",
+        "tipReceiptsRoot": "0x434b9d14c9c2cb8f2239b197f10523500a1f02d3b489c5b63ac57910715f520b",
+        "verifiedHeaders": 1000
+      },
+      "inputsSha256": {
+        "payloads.jsonl": "fce48594400e1b44c048e911a21830a10689c7417d2d3b4174e924c09fea23f8",
+        "fcus.jsonl": "79819b2921ef5d4c20c2b5ca4ba2c4c3c4522e6c711853aa0864f1c95d94f68f"
+      },
+      "rawStages": 20328,
+      "stageKeysPerBlock": 21,
+      "measuredBlocks": 968,
+      "storageRecords": 55,
+      "clock": "CLOCK_MONOTONIC",
+      "symbolTable": true,
+      "debugInfo": true,
+      "traceLauncher": "/mnt/zevm-expb/tools/zevm-trace.sh",
+      "traceLauncherSha256": "d8b9f910c8c83246ab7154fde37fc06aaf6a5ef0bb779e028e60be2ac419abbd",
+      "diagnostics": {
+        "perfCpuSamplesPerSecond": 499,
+        "schedulerSampleIntervalSeconds": 0.2,
+        "fileSyncTracepoints": true,
+        "zevmNativeStages": true,
+        "zevmMetrics": true,
+        "nativeCodegen": false,
+        "nethermindNativeStagesAndMetrics": false,
+        "nethermindEngineStages": false
+      },
+      "roundWallSeconds": 67.82386406000023
+    },
+    "representativeBlock": {
+      "height": 473,
+      "hash": "0x971edb61ee0f595d32d8f0c57a47048ad7bf772cd36202b5fd0254b884205f9a",
+      "gas": 12830112,
+      "transactions": 384,
+      "methods": [
+        "engine_newPayloadV3",
+        "engine_forkchoiceUpdatedV3"
+      ],
+      "category": "defi_erc20",
+      "zevm": {
+        "newPayloadMs": 22.102978,
+        "newPayloadTtfbMs": 21.860018,
+        "forkchoiceUpdatedMs": 3.55906,
+        "iterationMs": 28.329747,
+        "newPayloadEndUnixNs": 1796718986791338603,
+        "forkchoiceUpdatedEndUnixNs": 1796718986795401033,
+        "iterationEndUnixNs": 1796718986795494342,
+        "newPayloadSyncOverlap": {
+          "overlapMs": 0.0,
+          "overlappingCalls": 0
+        },
+        "forkchoiceUpdatedSyncOverlap": {
+          "overlapMs": 1.81871,
+          "overlappingCalls": 1
+        },
+        "nativeStages": [
+          {
+            "method": "newPayload",
+            "stage": "np_preflight",
+            "start_monotonic_ns": 6719318082968,
+            "wall_ns": 10260,
+            "thread_cpu_ns": 9770,
+            "tid": 144415
+          },
+          {
+            "method": "newPayload",
+            "stage": "np_parent_state",
+            "start_monotonic_ns": 6719318093228,
+            "wall_ns": 1970,
+            "thread_cpu_ns": 1939,
+            "tid": 144415
+          },
+          {
+            "method": "newPayload",
+            "stage": "np_materialize",
+            "start_monotonic_ns": 6719318095198,
+            "wall_ns": 16300968,
+            "thread_cpu_ns": 11321321,
+            "tid": 144415
+          },
+          {
+            "method": "newPayload",
+            "stage": "np_stage_block",
+            "start_monotonic_ns": 6719334396166,
+            "wall_ns": 3085530,
+            "thread_cpu_ns": 3085703,
+            "tid": 144415
+          },
+          {
+            "method": "newPayload",
+            "stage": "prepare_transactions",
+            "start_monotonic_ns": 6719318178118,
+            "wall_ns": 205950,
+            "thread_cpu_ns": 206070,
+            "tid": 144415
+          },
+          {
+            "method": "newPayload",
+            "stage": "join_planner_senders",
+            "start_monotonic_ns": 6719318384068,
+            "wall_ns": 3964379,
+            "thread_cpu_ns": 834881,
+            "tid": 144415
+          },
+          {
+            "method": "newPayload",
+            "stage": "schedule_prewarm",
+            "start_monotonic_ns": 6719322348447,
+            "wall_ns": 199180,
+            "thread_cpu_ns": 199130,
+            "tid": 144415
+          },
+          {
+            "method": "newPayload",
+            "stage": "start_speculation",
+            "start_monotonic_ns": 6719322547627,
+            "wall_ns": 207511,
+            "thread_cpu_ns": 207381,
+            "tid": 144415
+          },
+          {
+            "method": "newPayload",
+            "stage": "ordered_transactions",
+            "start_monotonic_ns": 6719322755138,
+            "wall_ns": 9928059,
+            "thread_cpu_ns": 8133667,
+            "tid": 144415
+          },
+          {
+            "method": "newPayload",
+            "stage": "drain_helpers",
+            "start_monotonic_ns": 6719332683197,
+            "wall_ns": 154709,
+            "thread_cpu_ns": 154581,
+            "tid": 144415
+          },
+          {
+            "method": "newPayload",
+            "stage": "post_execution",
+            "start_monotonic_ns": 6719332837906,
+            "wall_ns": 10111,
+            "thread_cpu_ns": 9859,
+            "tid": 144415
+          },
+          {
+            "method": "newPayload",
+            "stage": "finish_receipts",
+            "start_monotonic_ns": 6719332848017,
+            "wall_ns": 32180,
+            "thread_cpu_ns": 32181,
+            "tid": 144415
+          },
+          {
+            "method": "newPayload",
+            "stage": "compute_state_root",
+            "start_monotonic_ns": 6719332880197,
+            "wall_ns": 1296249,
+            "thread_cpu_ns": 1241130,
+            "tid": 144415
+          },
+          {
+            "method": "newPayload",
+            "stage": "validate_commitments",
+            "start_monotonic_ns": 6719334176446,
+            "wall_ns": 6870,
+            "thread_cpu_ns": 6539,
+            "tid": 144415
+          },
+          {
+            "method": "newPayload",
+            "stage": "capture_indexes",
+            "start_monotonic_ns": 6719334183316,
+            "wall_ns": 176500,
+            "thread_cpu_ns": 176551,
+            "tid": 144415
+          },
+          {
+            "method": "forkchoiceUpdated",
+            "stage": "fc_prepare_head",
+            "start_monotonic_ns": 6719338708066,
+            "wall_ns": 3050,
+            "thread_cpu_ns": 2579,
+            "tid": 144415
+          },
+          {
+            "method": "forkchoiceUpdated",
+            "stage": "fc_validate_ancestry",
+            "start_monotonic_ns": 6719338711116,
+            "wall_ns": 2470,
+            "thread_cpu_ns": 2440,
+            "tid": 144415
+          },
+          {
+            "method": "forkchoiceUpdated",
+            "stage": "fc_apply_head",
+            "start_monotonic_ns": 6719338713586,
+            "wall_ns": 1332730,
+            "thread_cpu_ns": 1333032,
+            "tid": 144415
+          },
+          {
+            "method": "forkchoiceUpdated",
+            "stage": "fc_finalize",
+            "start_monotonic_ns": 6719340046316,
+            "wall_ns": 1870209,
+            "thread_cpu_ns": 747468,
+            "tid": 144415
+          },
+          {
+            "method": "forkchoiceUpdated",
+            "stage": "fc_write_durable_pointers",
+            "start_monotonic_ns": 6719340048906,
+            "wall_ns": 1843099,
+            "thread_cpu_ns": 721058,
+            "tid": 144415
+          },
+          {
+            "method": "forkchoiceUpdated",
+            "stage": "fc_persist_policy",
+            "start_monotonic_ns": 6719341892005,
+            "wall_ns": 22060,
+            "thread_cpu_ns": 21860,
+            "tid": 144415
+          }
+        ]
+      },
+      "nethermind": {
+        "newPayloadMs": 10.396219,
+        "newPayloadTtfbMs": 10.181419,
+        "forkchoiceUpdatedMs": 2.73391,
+        "iterationMs": 15.640099,
+        "newPayloadEndUnixNs": 1796717817957403789,
+        "forkchoiceUpdatedEndUnixNs": 1796717817960332579,
+        "iterationEndUnixNs": 1796717817960419769,
+        "newPayloadSyncOverlap": {
+          "overlapMs": 0.0,
+          "overlappingCalls": 0
+        },
+        "forkchoiceUpdatedSyncOverlap": {
+          "overlapMs": 0.0,
+          "overlappingCalls": 0
+        },
+        "nativeSpans": [
+          {
+            "method": "newPayload",
+            "stage": "new_payload_handler",
+            "start_monotonic_ns": 5550494335073,
+            "wall_ns": 9542329,
+            "start_managed_thread": 8,
+            "end_managed_thread": 43
+          },
+          {
+            "method": "newPayload",
+            "stage": "decode_and_start_sender_recovery",
+            "start_monotonic_ns": 5550494339753,
+            "wall_ns": 4270,
+            "start_managed_thread": 8,
+            "end_managed_thread": 8
+          },
+          {
+            "method": "newPayload",
+            "stage": "sender_recovery_queue",
+            "start_monotonic_ns": 5550494342113,
+            "wall_ns": 5620,
+            "start_managed_thread": 8,
+            "end_managed_thread": 41
+          },
+          {
+            "method": "newPayload",
+            "stage": "sender_recovery_parallel",
+            "start_monotonic_ns": 5550494361033,
+            "wall_ns": 6707769,
+            "start_managed_thread": 41,
+            "end_managed_thread": 41
+          },
+          {
+            "method": "newPayload",
+            "stage": "prepare_block_and_tx_root",
+            "start_monotonic_ns": 5550494363323,
+            "wall_ns": 673060,
+            "start_managed_thread": 8,
+            "end_managed_thread": 8
+          },
+          {
+            "method": "newPayload",
+            "stage": "validate_suggested_block",
+            "start_monotonic_ns": 5550495079953,
+            "wall_ns": 97310,
+            "start_managed_thread": 8,
+            "end_managed_thread": 8
+          },
+          {
+            "method": "newPayload",
+            "stage": "suggest_and_await_verdict",
+            "start_monotonic_ns": 5550495184713,
+            "wall_ns": 8671119,
+            "start_managed_thread": 8,
+            "end_managed_thread": 43
+          },
+          {
+            "method": "newPayload",
+            "stage": "wait_for_validation_verdict",
+            "start_monotonic_ns": 5550500788793,
+            "wall_ns": 3045099,
+            "start_managed_thread": 8,
+            "end_managed_thread": 43
+          },
+          {
+            "method": "forkchoiceUpdated",
+            "stage": "forkchoice_handler",
+            "start_monotonic_ns": 5550504578182,
+            "wall_ns": 304030,
+            "start_managed_thread": 43,
+            "end_managed_thread": 43
+          },
+          {
+            "method": "forkchoiceUpdated",
+            "stage": "find_head_header",
+            "start_monotonic_ns": 5550504578332,
+            "wall_ns": 2220,
+            "start_managed_thread": 43,
+            "end_managed_thread": 43
+          },
+          {
+            "method": "forkchoiceUpdated",
+            "stage": "wait_for_head_commit",
+            "start_monotonic_ns": 5550504607562,
+            "wall_ns": 7070,
+            "start_managed_thread": 43,
+            "end_managed_thread": 43
+          },
+          {
+            "method": "forkchoiceUpdated",
+            "stage": "apply_forkchoice",
+            "start_monotonic_ns": 5550504617692,
+            "wall_ns": 260700,
+            "start_managed_thread": 43,
+            "end_managed_thread": 43
+          },
+          {
+            "method": "forkchoiceUpdated",
+            "stage": "update_main_chain",
+            "start_monotonic_ns": 5550504641992,
+            "wall_ns": 175040,
+            "start_managed_thread": 43,
+            "end_managed_thread": 43
+          },
+          {
+            "method": "forkchoiceUpdated",
+            "stage": "notify_pos_switcher",
+            "start_monotonic_ns": 5550504836552,
+            "wall_ns": 620,
+            "start_managed_thread": 43,
+            "end_managed_thread": 43
+          },
+          {
+            "method": "forkchoiceUpdated",
+            "stage": "apply_finalized_safe_heads",
+            "start_monotonic_ns": 5550504839242,
+            "wall_ns": 36150,
+            "start_managed_thread": 43,
+            "end_managed_thread": 43
+          }
+        ],
+        "nativeStages": [
+          {
+            "timing": {
+              "execution_ms": 6.358,
+              "evm_ms": 6.358,
+              "blooms_ms": 0,
+              "receipts_root_ms": 0,
+              "commit_ms": 0.002,
+              "storage_merkle_ms": 1.868,
+              "state_root_ms": 0.001,
+              "state_hash_ms": 1.869,
+              "total_ms": 8.229
+            },
+            "cache": {
+              "account": {
+                "hits": 67,
+                "misses": 0,
+                "hit_rate": 100,
+                "repeat_hits": 1854
+              },
+              "storage": {
+                "hits": 192,
+                "misses": 0,
+                "hit_rate": 100,
+                "repeat_hits": 1429
+              },
+              "code": {
+                "hits": 384,
+                "misses": 0,
+                "hit_rate": 100
+              }
+            },
+            "state_reads": {
+              "accounts": 67,
+              "storage_slots": 1813,
+              "code": 0,
+              "code_bytes": 0
+            },
+            "state_writes": {
+              "accounts": 1153,
+              "accounts_deleted": 0,
+              "storage_slots": 768,
+              "storage_slots_deleted": 0,
+              "code": 0,
+              "code_bytes": 0,
+              "eip7702_delegations_set": 0,
+              "eip7702_delegations_cleared": 0
+            },
+            "evm": {
+              "opcodes": 18816,
+              "sload": 768,
+              "sstore": 768,
+              "calls": 0,
+              "empty_calls": 0,
+              "creates": 0,
+              "self_destructs": 0,
+              "contracts_analyzed": 0,
+              "cached_contracts_used": 384
+            }
+          }
+        ]
+      }
+    }
+  }
+}

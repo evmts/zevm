@@ -11,6 +11,7 @@ const host_adapter = @import("host_adapter.zig");
 const system_contracts = @import("system_contracts.zig");
 const evm_backend = @import("evm_backend.zig");
 const incremental_trie = @import("incremental_trie.zig");
+const receipt_root_stream = @import("receipt_root_stream.zig");
 const account_trie_cache = @import("account_trie_cache.zig");
 const telemetry = @import("telemetry.zig");
 const zevm_build_options = @import("zevm_build_options");
@@ -385,6 +386,10 @@ pub const BlockValidationInput = struct {
     /// Optional precomputed receipts root. When set, `validateBlock` compares
     /// it against `header.receipts_root` instead of re-encoding `receipts`.
     precomputed_receipts_root: ?[32]u8 = null,
+    /// Optional transactions root already computed from the same
+    /// `transaction_envelopes`. When set, `validateBlock` compares it against
+    /// `header.transactions_root` instead of rebuilding the trie.
+    precomputed_transactions_root: ?[32]u8 = null,
     /// Optional precomputed logs bloom. When set, `validateBlock` compares it
     /// against `header.logs_bloom` instead of re-aggregating `receipts`.
     precomputed_logs_bloom: ?[256]u8 = null,
@@ -512,6 +517,10 @@ pub fn buildBlockWithOptions(
     }
     var included_tx_indexes = std.array_list.Managed(usize).init(allocator);
     errdefer included_tx_indexes.deinit();
+    // Receipts enter the root as their transactions are included; a skipped
+    // or failed transaction never reaches the stream.
+    var receipt_stream = receipt_root_stream.ReceiptRootStream.init(allocator);
+    defer receipt_stream.deinit();
 
     var total_gas_used: u64 = 0;
     var total_blob_gas_used: u64 = 0;
@@ -643,6 +652,7 @@ pub fn buildBlockWithOptions(
         receipt.transaction_index = @as(u32, @intCast(receipts.items.len));
         receipts.appendAssumeCapacity(receipt);
         included_tx_indexes.appendAssumeCapacity(tx_index);
+        try receipt_stream.accept(receipt.transaction_index, &receipts.items[receipts.items.len - 1]);
         transactions_rlp_payload_size +|= item_rlp_size;
     }
 
@@ -704,8 +714,9 @@ pub fn buildBlockWithOptions(
     if (prof) |p| p.txs_root_ns +|= telemetry.elapsedNs(t_txs_root);
 
     const t_rcpt_root = if (prof != null) telemetry.nowNs() else 0;
-    const receipts_root = try computeReceiptsRoot(allocator, receipts.items);
-    const logs_bloom = aggregateLogsBloom(receipts.items);
+    const streamed_receipts = try receipt_stream.finishChecked(receipts.items);
+    const receipts_root = streamed_receipts.receipts_root;
+    const logs_bloom = streamed_receipts.logs_bloom;
     if (prof) |p| p.receipts_root_ns +|= telemetry.elapsedNs(t_rcpt_root);
 
     const effective_requests = requestsWithPragueSystemOutputs(options.requests, system_requests);
@@ -1001,7 +1012,7 @@ pub fn validateBlock(allocator: std.mem.Allocator, input: BlockValidationInput) 
     const tx_count = if (input.transaction_envelopes) |envelopes| envelopes.len else input.execution_transactions.len;
     if (tx_count != input.receipts.len) return error.TransactionReceiptCountMismatch;
 
-    const transactions_root = if (input.transaction_envelopes) |envelopes|
+    const transactions_root = input.precomputed_transactions_root orelse if (input.transaction_envelopes) |envelopes|
         try computeRawTransactionsRoot(allocator, envelopes)
     else
         try computeTransactionsRoot(allocator, input.execution_transactions);
@@ -2696,6 +2707,24 @@ fn encodeReceiptEnvelopePtr(
     allocator: std.mem.Allocator,
     receipt: *const primitives.Receipt.Receipt,
 ) ![]u8 {
+    const layout = try receiptEnvelopeLayout(receipt);
+    const out = try allocator.alloc(u8, layout.total_len);
+    writeReceiptEnvelope(out, receipt, layout);
+    return out;
+}
+
+/// Lengths that fix where each part of a receipt envelope goes.
+pub const ReceiptEnvelopeLayout = struct {
+    type_byte: ?u8,
+    payload_len: usize,
+    logs_payload_len: usize,
+    /// Bytes `writeReceiptEnvelope` writes.
+    total_len: usize,
+};
+
+/// Sizes the consensus encoding of `receipt`: `type || rlp([status or root,
+/// cumulative gas, bloom, logs])`, with no type byte for legacy receipts.
+pub fn receiptEnvelopeLayout(receipt: *const primitives.Receipt.Receipt) error{InvalidReceipt}!ReceiptEnvelopeLayout {
     const type_byte: ?u8 = switch (receipt.type) {
         .legacy => null,
         .eip2930 => 0x01,
@@ -2721,32 +2750,41 @@ fn encodeReceiptEnvelopePtr(
         const log_payload_len = 21 + topics_item_len + rlpBytesEncodedLen(event_log.data);
         logs_payload_len += rlpListEncodedLen(log_payload_len);
     }
-    const logs_item_len = rlpListEncodedLen(logs_payload_len);
+    const payload_len = status_or_root_len + cum_gas_len + bloom_len + rlpListEncodedLen(logs_payload_len);
+    return .{
+        .type_byte = type_byte,
+        .payload_len = payload_len,
+        .logs_payload_len = logs_payload_len,
+        .total_len = @intFromBool(type_byte != null) + rlpListEncodedLen(payload_len),
+    };
+}
 
-    const receipt_payload_len = status_or_root_len + cum_gas_len + bloom_len + logs_item_len;
-    const receipt_rlp_len = rlpListEncodedLen(receipt_payload_len);
-    const prefix_len: usize = if (type_byte != null) 1 else 0;
-
-    const out = try allocator.alloc(u8, prefix_len + receipt_rlp_len);
-    errdefer allocator.free(out);
+/// Writes the envelope sized by `receiptEnvelopeLayout(receipt)` into `out`,
+/// which must be exactly `layout.total_len` bytes.
+pub fn writeReceiptEnvelope(
+    out: []u8,
+    receipt: *const primitives.Receipt.Receipt,
+    layout: ReceiptEnvelopeLayout,
+) void {
+    std.debug.assert(out.len == layout.total_len);
     var pos: usize = 0;
-    if (type_byte) |byte| {
+    if (layout.type_byte) |byte| {
         out[pos] = byte;
         pos += 1;
     }
 
-    pos = writeRlpListHeader(out, pos, receipt_payload_len);
+    pos = writeRlpListHeader(out, pos, layout.payload_len);
     if (receipt.root) |root| {
         pos = writeRlpBytes(out, pos, &root);
-    } else if (receipt.status) |status| {
-        out[pos] = if (status.success) 0x01 else 0x80;
+    } else {
+        out[pos] = if (receipt.status != null and receipt.status.?.success) 0x01 else 0x80;
         pos += 1;
-    } else return error.InvalidReceipt;
+    }
 
     pos = writeRlpUint(out, pos, receipt.cumulative_gas_used);
     pos = writeRlpBytes(out, pos, &receipt.logs_bloom);
 
-    pos = writeRlpListHeader(out, pos, logs_payload_len);
+    pos = writeRlpListHeader(out, pos, layout.logs_payload_len);
     for (receipt.logs) |event_log| {
         const topics_payload_len = event_log.topics.len * 33;
         const topics_item_len = rlpListEncodedLen(topics_payload_len);
@@ -2761,7 +2799,6 @@ fn encodeReceiptEnvelopePtr(
     }
 
     std.debug.assert(pos == out.len);
-    return out;
 }
 
 fn rlpLengthPrefixBytes(len: usize) usize {

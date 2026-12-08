@@ -394,6 +394,7 @@ Subcommands:
 | `--storage-engine` | `flat_lsm` or `legacy_disk` | `flat_lsm` for network presets, `legacy_disk` otherwise |
 | `--sync-mode` | `snap` or `full` | `snap` for full-node P2P sync |
 | `--cache-mb` | `u32` (MiB read cache budget for `flat_lsm`, min `16`) | `2048` |
+| `--storage-lookahead` | presence flag (prefetch bytecode-predicted storage slots during `flat_lsm` block import) | off |
 | `--era1-dir` | Era1 pre-Merge archive directory | none |
 | `--in-memory` | presence flag | `false` (opt out of default datadir on `--network`) |
 | `--execution-apis` | presence flag | `false` (loopback execution-apis compatibility profile) |

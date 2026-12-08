@@ -15,6 +15,7 @@
 //! so after a failure the next write retries. A failed fsync is different: writes
 //! are then refused until the store is reopened.
 const std = @import("std");
+const engine_timing = @import("../engine_timing.zig");
 const block = @import("block.zig");
 const block_cache = @import("block_cache.zig");
 const compaction = @import("compaction.zig");
@@ -281,7 +282,18 @@ pub const NativeFlatKv = struct {
     }
 
     fn exclusively(self: *Self, name: []const u8, comptime operation: anytype, args: anytype) kv.Error!void {
+        const before = engine_timing.Stamp.sample();
         self.write_mutex.lock();
+        const acquired = if (before != null) engine_timing.Stamp.read() else null;
+        // Report only substantial waits, after releasing the writer mutex.
+        defer if (before) |started| {
+            const waited = acquired.?.wall_ns - started.wall_ns;
+            if (waited >= std.time.ns_per_ms) {
+                log.info(.lsm, "lsm_writer_wait operation={s} start_monotonic_ns={} wall_ns={} thread_cpu_ns={?} tid={}", .{
+                    name, started.wall_ns, waited, acquired.?.cpuSince(started), std.Thread.getCurrentId(),
+                });
+            }
+        };
         defer self.write_mutex.unlock();
         if (self.closed) return error.Closed;
         @call(.auto, operation, .{self} ++ args) catch |err| return mapError(name, err);
@@ -369,23 +381,46 @@ pub const NativeFlatKv = struct {
     }
 
     fn maintain(self: *Self) !void {
+        const entry = engine_timing.Stamp.sample();
+        const bytes = if (entry != null) self.memtableBytes() else 0;
+        var foreground_compactions: u64 = 0;
+        var compact_end: i128 = 0;
+        var version_acquired: i128 = 0;
         for (0..kv.Column.count) |column| try self.flushColumn(column);
+        const flushed = if (entry != null) engine_timing.Stamp.read().wall_ns else 0;
         const seq = self.visible_seq.load(.monotonic);
         var compacted: anyerror!void = {};
         {
             self.version_mutex.lock();
             defer self.version_mutex.unlock();
+            if (entry != null) version_acquired = engine_timing.Stamp.read().wall_ns;
             self.stats.flushes += 1;
+            const before_compactions = self.stats.compactions;
             if (!self.options.background_compaction) {
                 compacted = self.compactAllLocked();
+            }
+            foreground_compactions = self.stats.compactions - before_compactions;
+            if (entry != null) {
+                compact_end = engine_timing.Stamp.read().wall_ns;
             }
             self.flushed_seq.store(seq, .release);
             try self.publishManifestLocked();
         }
+        const published = if (entry != null) engine_timing.Stamp.read().wall_ns else 0;
         try self.log_file.truncate(@sizeOf(wal.FileHeader), seq);
+        const reset = if (entry != null) engine_timing.Stamp.read().wall_ns else 0;
         if (self.options.background_compaction) {
             self.wakeCompactor();
             self.waitL0Backpressure();
+        }
+        if (entry) |start| {
+            const end = engine_timing.Stamp.read();
+            log.info(.lsm, "lsm_maintenance start_monotonic_ns={} wall_ns={} thread_cpu_ns={?} tid={} memtable_bytes={} threshold_bytes={} sequence={} background_compaction={} foreground_compactions={} flush_columns_ns={} version_lock_ns={} compact_ns={} publish_manifest_ns={} truncate_wal_ns={} l0_backpressure_ns={}", .{
+                start.wall_ns,           end.wall_ns - start.wall_ns, end.cpuSince(start),        std.Thread.getCurrentId(),
+                bytes,                   self.options.memtable_bytes, seq,                        self.options.background_compaction,
+                foreground_compactions,  flushed - start.wall_ns,     version_acquired - flushed, compact_end - version_acquired,
+                published - compact_end, reset - published,           end.wall_ns - reset,
+            });
         }
         return compacted;
     }

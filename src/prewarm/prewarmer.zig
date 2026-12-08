@@ -183,7 +183,7 @@ fn addAccessListHints(
     }
 }
 
-const PrefetchJob = struct {
+pub const PrefetchJob = struct {
     allocator: std.mem.Allocator,
     kv: kv_mod.KvBackend,
     addresses: []const [20]u8,
@@ -260,11 +260,31 @@ pub const Prewarmer = struct {
                 .cancelled = &self.cancelled,
             });
             const job_ptr = &self.jobs.items[self.jobs.items.len - 1];
-            if (self.exec.spawnAdvisory(.{ .ctx = @ptrCast(job_ptr), .run = PrefetchJob.run })) {
+            if (self.exec.spawnAdvisoryStage(.prewarm, 0, .{ .ctx = @ptrCast(job_ptr), .run = PrefetchJob.run })) {
                 spawned += 1;
             }
         }
         return spawned;
+    }
+
+    /// Allows prefetch jobs to run again after `cancelAndDrain`. `start` does
+    /// the same; callers that only use `spawnAddresses` call this first.
+    pub fn arm(self: *Prewarmer) void {
+        self.cancelled.store(false, .release);
+    }
+
+    /// Schedules an advisory account prefetch of `addresses` in the
+    /// caller-owned `job`. `job` and `addresses` must stay valid until
+    /// `cancelAndDrain` returns. Safe to call from executor tasks.
+    pub fn spawnAddresses(self: *Prewarmer, job: *PrefetchJob, addresses: []const [20]u8, distance: u32) bool {
+        job.* = .{
+            .allocator = self.allocator,
+            .kv = self.kv,
+            .addresses = addresses,
+            .slots = &.{},
+            .cancelled = &self.cancelled,
+        };
+        return self.exec.spawnAdvisoryStage(.prewarm, distance, .{ .ctx = @ptrCast(job), .run = PrefetchJob.run });
     }
 
     /// Signals in-flight prefetch jobs to stop and waits for them to exit.

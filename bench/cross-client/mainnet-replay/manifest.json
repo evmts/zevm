@@ -1,0 +1,16 @@
+{
+  "expbCommit": "880f4dc7523224b011a8d5526b0cc77d259bde94",
+  "first": 26032571,
+  "last": 26032698,
+  "parent": "0xd8a3eead3e57449522dff4a2cbb4a9c3a05fff803003bdf16e9dd8e4e591c710",
+  "parentStateRoot": "0xf4f911f5b6c8c55ee1d49b81bdda3faac48c02381a779325018d9ee47e59dbe3",
+  "lastHash": "0xf24c5069bf6f8abf9f2004488784e001a10d397d8154d74f290325d1a5b40fd3",
+  "lastStateRoot": "0x9188df1c308641a67a9446d4180a97f87c0190426250fa50aecd8da7ef5f4389",
+  "lastReceiptsRoot": "0x6071bb59ab8c07cab98ff6dc8149ca026cb03013580e282bcebde9ec859cd96b",
+  "transactions": 36287,
+  "gas": 3975393316,
+  "sha256": {
+    "payloads.jsonl": "bc41448334ee084e6f5b86134c2f2627dac29f28b6631253e5d3a938590cf9e8",
+    "fcus.jsonl": "7fd6dda22a8e258fc7eba399356711870fd486a35f42babf5569cc60785f208a"
+  }
+}

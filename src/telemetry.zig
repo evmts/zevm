@@ -333,6 +333,12 @@ pub fn setEnabled(on: bool) void {
     enabled_flag.store(on, .release);
 }
 
+/// Per-block emission is reserved for explicitly logged diagnostic runs.
+pub inline fn logsBlockProfiles() bool {
+    if (comptime builtin.target.cpu.arch.isWasm()) return false;
+    return isEnabled() and log_blocks_flag.load(.monotonic);
+}
+
 pub fn setLogBlocks(on: bool) void {
     log_blocks_flag.store(on, .release);
 }

@@ -1,5 +1,6 @@
 //! Wires the JSON-RPC dispatcher to the live NodeRuntime.
 
+const engine_timing = @import("../engine_timing.zig");
 const std = @import("std");
 const crypto = @import("crypto");
 const jsonrpc = @import("jsonrpc");
@@ -462,7 +463,7 @@ fn dispatchLocked(allocator: std.mem.Allocator, rt: *runtime_mod.NodeRuntime, me
     if (std.mem.eql(u8, method_name, "zevm_telemetry")) {
         try validateNoParams(params);
         if (comptime runtime_mod.NodeRuntime.light_only_build) return error.ModeUnsupported;
-        const raw = try telemetry.exportSnapshotJson(allocator);
+        const raw = try @import("../telemetry_workers.zig").exportSnapshotJson(allocator);
         defer allocator.free(raw);
         return try parseOwnedJsonValue(allocator, raw);
     }
@@ -1659,6 +1660,9 @@ fn applyEngineForkchoice(
     parsed: EngineForkchoiceParams,
 ) !std.json.Value {
     const state = parsed.state;
+    const timing_batch = engine_timing.beginBatch();
+    defer engine_timing.endBatch(timing_batch);
+    var timing = engine_timing.Series(enum { fc_prepare_head, fc_validate_ancestry, fc_apply_head, fc_finalize }).begin();
     if (rt.engineInvalidPayloadResult(state.head_hash)) |invalid| {
         return engineForkchoiceResult(allocator, "INVALID", invalid.latest_valid_hash, invalid.validation_error, null);
     }
@@ -1674,7 +1678,9 @@ fn applyEngineForkchoice(
         rt.recordClSyncTarget(state.head_hash, safe_hash, finalized_hash);
         return engineForkchoiceResult(allocator, "SYNCING", null, null, null);
     };
+    timing.mark(.fc_prepare_head);
     try validateForkchoiceAncestry(rt, state.head_hash, safe_hash, finalized_hash);
+    timing.mark(.fc_validate_ancestry);
 
     const applied = rt.setEngineCanonicalHeadDirect(state.head_hash) catch |err| switch (err) {
         error.OutOfMemory => return err,
@@ -1686,7 +1692,10 @@ fn applyEngineForkchoice(
     };
     if (applied.status == .syncing) return engineForkchoiceResult(allocator, "SYNCING", null, null, null);
     rewind_session.commit();
+    timing.mark(.fc_apply_head);
     rt.setEngineFinalityHeads(safe_hash, finalized_hash);
+    timing.mark(.fc_finalize);
+    timing.emit("forkchoiceUpdated", head_block.header.number, state.head_hash);
 
     if (parsed.payload_attrs) |attrs| {
         if (attrs.timestamp <= head_block.header.timestamp) return error.InvalidPayloadAttributes;
@@ -3390,7 +3399,7 @@ fn dispatchReadOnlyObservability(
 ) !?std.json.Value {
     if (std.mem.eql(u8, method_name, "zevm_telemetry")) {
         try validateNoParams(params);
-        const raw = try telemetry.exportSnapshotJson(allocator);
+        const raw = try @import("../telemetry_workers.zig").exportSnapshotJson(allocator);
         defer allocator.free(raw);
         return try parseOwnedJsonValue(allocator, raw);
     }

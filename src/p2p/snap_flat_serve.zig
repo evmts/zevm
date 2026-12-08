@@ -52,6 +52,8 @@ pub const Source = struct {
 pub fn sourceOf(rt: *runtime_mod.NodeRuntime) ?Source {
     if (comptime !enabled) return null;
     const host = rt.full orelse return null;
+    // Range serving reads state columns directly at the persisted root.
+    host.node.flat.settleInflight();
     return .{ .kv = host.node.kv, .flat = &host.node.flat };
 }
 

@@ -9,6 +9,48 @@ ZEVM benchmarks both **end-to-end consensus-verified Engine API + JSON-RPC workl
 
 Full raw JSON samples, per-round host loads, min–max spreads, and `zevm_telemetry` stage breakdowns are committed under [`bench/cross-client/results/2026-12-07-v0.2.0/report.md`](https://github.com/evmts/zevm/blob/main/bench/cross-client/results/2026-12-07-v0.2.0/report.md) (`disk-cold-r3.json`, `disk-r3.json`, and `chain-1000-results.json`).
 
+## Where the two clients spend block time
+
+Nethermind took **19.07 seconds** and ZEVM took **34.63 seconds** to replay 968 measured synthetic Cancun blocks, the medians of three trials. Both used the same six physical cores and a 48 GiB memory limit. Each replay started from a fresh database clone, ran 32 warmup blocks and verified all 1,000 canonical headers after restarting. The OS page cache stayed populated and a mainnet snapshot downloaded in the background.
+
+![Engine API time by client and a scatter plot showing ZEVM's five periodic pauses](/docs/diagrams/replay/mixed-client-times.png)
+
+The figure shows the third trial. Nethermind saved **11.27 seconds** in `engine_newPayload` and **4.22 seconds** in `engine_forkchoiceUpdated`. Three independent replays each showed five ZEVM pauses above half a second, near heights 191, 381, 568, 751 and 933. Their position shifted by a few blocks and sometimes crossed from payload import to forkchoice. Together those five blocks explain **2.75–2.88 seconds** of the gap per trial. Most of the difference accumulated on ordinary blocks.
+
+With both clients limited to one physical core, the ranking reversed. ZEVM took **51.66–52.14 seconds** and Nethermind took **72.27–75.47 seconds** across two runs each. Going from one to six cores improved Nethermind’s median by **3.9×** and ZEVM’s by **1.5×**. Both configurations reproduced the same headers and roots after restart.
+
+In the native ZEVM trace, all five long requests crossed the **128 MiB** threshold for the database’s in-memory write table. Each time the thread serving the Engine request flushed the table’s columns. On that thread maintenance took **529–546 ms** including **488–503 ms** flushing columns, and ran zero foreground compactions. Across all 968 measured blocks, the importer also spent **4.49 seconds** waiting at the point that collects recovered transaction senders (**0.72 seconds** of caller CPU) and **15.23 seconds** in the ordered transaction loop (**12.90 seconds** of caller CPU). Other threads can use CPU during either interval.
+
+A repeat captured the CPU profiler and ZEVM timing events on the same monotonic clock. During the five flushes, **556 of 728 user-mode CPU samples (76.4%)** on the request thread landed in the CRC32C routine that checksums sorted-table blocks. This percentage describes on-CPU work inside those five maintenance intervals.
+
+In a separate diagnostic replay, Linux recorded **1,328** ZEVM file-sync calls and **427** Nethermind file-sync calls across all 1,000 blocks. At least one client thread was inside a file-sync syscall for **2.90 seconds** on ZEVM and **1.02 seconds** on Nethermind. These intervals can overlap useful work on another thread. The measured diagnostic replay took 35.71 seconds on ZEVM and 19.04 seconds on Nethermind. The 128-block mainnet replay uses a different parent database and workload.
+
+Disabling Nethermind’s prewarmer increased median replay time from **19.07 s** to **21.98 s** across three runs per configuration. On ZEVM, the experimental native-code compiler completed **zero** compilations on this fixture. Its four seeded contracts contained 37, 58, 70 and 118 bytes of bytecode, all below the policy’s 256-byte admission floor. The real-block JIT study below exercises larger contracts.
+
+The instrumented Nethermind build also shows where it overlaps work. Sender recovery ran for **6.27 s** in total, including **1.38 s** alongside block and transaction-root preparation. Its forkchoice handler spent **11.8 ms** waiting for head commit across all 968 measured blocks. Adding worker times to request latency would double-count overlapping work. The tracing runbook explains the clocks and how to follow one block through both clients.
+
+![Nethermind sender recovery overlaps block submission, while ZEVM joins sender recovery before ordered execution in synthetic block 473.](/docs/diagrams/replay/block-473-timing.png)
+
+Block 473 was the closest to both clients’ median payload times among 387 synthetic DeFi/ERC-20 blocks. Nethermind returned in 10.40 ms and ZEVM in 22.10 ms. The bars are measured wall-clock intervals on the same block hash, with time zero set independently for each client. Across the full 968-block measured interval, Linux CPU samples place 11.283–11.298 CPU-seconds on Nethermind’s dedicated .NET JIT thread. That thread compiles managed client code. The four small synthetic contracts all fell below Guillotine’s native JIT admission threshold.
+
+## CPU spent compiling contracts
+
+ZEVM’s native Ethereum configuration at `cde4f9e5` leaves the contract JIT disabled. To test what enabling it could buy, we ran the Guillotine revision pinned by ZEVM on Ethereum mainnet blocks **26,498,000–26,498,099**. Each policy executed the same 29,560 transactions from captured prestate and matched their receipt status and gas. One execution thread and up to one compiler worker shared an affinity mask covering two physical cores on Google Cloud.
+
+![CPU spent in JIT code generation and the rest of replay, across four policies](/docs/diagrams/jit/mainnet-jit-cpu.png)
+
+On the first pass, waiting until a contract had spent three times its estimated compile cost in the interpreter used **22 ms of compiler CPU**. Lowering that threshold to 0.2 times the estimate used **532 ms**, about **28% of total process CPU**. The more aggressive setting took **55 ms longer** on the first pass and saved **16 ms** on a repeat pass with the code cache retained. These are medians of four rounds. The timing includes in-memory EVM replay. A full-client result also needs block validation and disk-backed state on a matched database.
+
+Cache lifetime also changes whether compilation pays off. In an eight-block Engine API test, a fresh HTTP connection per block made eager admission compile one hot contract eight times. Giving the execution context ownership of the native cache reduced that to one compilation for all 128 calls. Under ordinary admission the same change let the contract accumulate enough interpreted work to compile in block five.
+
+![Elapsed time for cold and repeated mainnet replay under the four JIT policies](/docs/diagrams/jit/mainnet-jit-replay.png)
+
+A node also needs cores for receipt hashing, state roots and fetching state. The animation shows a proposed schedule in which a compiler borrows spare capacity and releases it when its job finishes. Its durations are illustrative.
+
+![Four-core animation of compilation running alongside execution, prefetch and hashing](/docs/diagrams/jit/worker-schedule.gif)
+
+[Static schedule diagram](/docs/diagrams/jit/worker-schedule.png) · [Methodology and raw run records](https://github.com/evmts/zevm/blob/main/bench/cross-client/docs/CPU-SCHEDULING.md)
+
 ## Full-Node `flat_lsm` vs Nethermind, Reth & Geth
 
 Recorded `2026-12-07` on bare-metal `x86_64` Linux (`nyc-01`, 48 threads, AMD EPYC 7443P) using sealed Geth `v1.17.12` `ExecutionPayloadV3` blocks against **ZEVM `v0.2.0`**, **Reth `v2.11.0`**, **Nethermind `v2.3.0`**, and **Geth `v1.17.12`**. Every client validates every block's state root, receipts root, and block hash on disk with **0-diff canonical consensus**.

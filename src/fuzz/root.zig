@@ -28,6 +28,7 @@ test {
     _ = @import("rpc_parse_transport_fuzz_test.zig");
     _ = @import("simulation_metamorphic_fuzz_test.zig");
     _ = @import("snapsync_flat_fuzz_test.zig");
+    _ = @import("storage_lookahead_fuzz_test.zig");
     _ = @import("state_db_snapshot_prop_test.zig");
     _ = @import("tx_encoding_fuzz_test.zig");
     _ = @import("tx_processor_prop_test.zig");

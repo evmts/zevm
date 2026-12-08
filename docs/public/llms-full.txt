@@ -820,6 +820,70 @@ Inspired by Nethermind FlatDB's isolated RocksDB column families, `platform.KvBa
 - **Reverse-Diff Historical State (`src/flat/history.zig`):** Controlled by `--history-retention <blocks|all>` (default `10064` blocks, ~33 hours; `0` disables; `all` retains full archive pre-images). Every canonical block records compact hashed pre-images in the `history` column so historical `eth_call`, `eth_getBalance`, `eth_getStorageAt`, `eth_estimateGas`, `eth_createAccessList`, and `debug_trace*` reconstruct past state in `O(log N)` directly from disk without replaying from genesis (`884.6 ns` at 64 blocks back).
 - **Parallel Merkleization & Prewarming (`src/pathtrie/parallel.zig`, `src/prewarm/`):** Dirty contract storage tries hash concurrently through `platform.Executor.runBatch`, while `Prewarmer` prefetches transaction accounts and slots into the thread-safe sharded block cache via `platform.Executor.spawnAdvisory` (a deterministic no-op on `InlineExecutor` / WASM).
 
+## Finalized-Layer Persistence
+
+`engine_forkchoiceUpdated` makes the finalized block's state durable. `--persistence` selects when that work runs. All three modes write the same bytes for the same batch boundaries and end at the same `meta.persisted` marker and history floor.
+
+```text
+mode      forkchoiceUpdated does                      state at finalized F after power loss
+sync      stage + write + fsync the batch (default)   read from disk
+fixed     fsync the log, hand 32 blocks to the writer replayed from logged blocks on reopen
+adaptive  fsync the log, hand a stall-bounded batch   replayed from logged blocks on reopen
+```
+
+How the background modes stay safe (`src/flat/flush_job.zig`, `src/fullnode/persister.zig`, `src/node/persist_worker.zig`, `src/node/runtime_full_persist.zig`):
+
+- **One writer, one atomic batch.** A flush is planned on the engine thread, which pins the layers. One background thread stages the reverse pre-images and writes a single `KvBackend` batch that carries state, history, `meta.history_floor` and `meta.persisted`. A crash leaves the store at the old marker or the new one.
+- **Atomic publication.** Only the engine thread adopts a finished batch: history floor, read-cache invalidation and layer release happen in one step. Until then `FlatDb` keeps the old marker and every layer. A read at the batch target or above is correct before and after the batch lands, because the layers shadow every key the batch writes. A read below the target, a historical read under it, a rewind, a snap adoption or a shutdown first waits for the batch (bounded by one batch).
+- **Acknowledgement.** Before `forkchoiceUpdated` returns, the background modes fsync the log, so every block and the head, safe and finalized pointers are durable. On reopen `recoverFinalizedState` replays the canonical blocks between the persisted marker and the finalized pointer before the node serves. The replay is bounded by `max_lag_blocks` (96).
+- **Backpressure.** Lag is finalized blocks that are not durable yet. At 96 blocks or 512 MiB of unpersisted layers the forkchoice call blocks on the writer, then flushes synchronously if the bound still holds. The 128-layer window flush of `FullNode` stays as the last backstop.
+- **Failure handling.** A failed batch changes nothing and is retried on the next call. After three failures in a row the flush runs synchronously and reports its error.
+
+`adaptive` (`src/flat/persist_policy.zig`) decides with integer arithmetic on values it already has:
+
+| Input | Effect |
+| --- | --- |
+| Repeated vs unique committed keys (two-generation bitmap sketch) | High overlap raises the wanted batch size toward 64 blocks; disjoint writes flush at once when the disk is idle |
+| Writer time per block and publish time per block (moving averages) | Caps each batch so the writer lock is held for about 25 ms |
+| Forkchoice interval | The cap grows to one eighth of the interval, up to 1 s: an idle node writes larger, better coalesced batches |
+| Foreground KV reads per millisecond | Under read pressure the wanted batch grows by half |
+| Batch age (4 s) and unpersisted RAM (128 MiB soft cap) | Force a flush, so a batch cannot starve |
+
+Metrics: `zevm_persist_mode`, `zevm_persist_batches_total`, `zevm_persist_blocks_flushed_total`, `zevm_persist_sync_flushes_total`, `zevm_persist_failures_total`, `zevm_persist_backpressure_waits_total`, `zevm_persist_settle_waits_total`, `zevm_persist_pending_bytes`, `zevm_persist_in_flight`, `zevm_persist_overlap_permille`, `zevm_persist_controller_ns_total`, `zevm_persist_writer_bytes_per_ms`.
+
+### Measured: sync vs fixed vs adaptive
+
+`tools/persistence_bench.zig` (`zig build bench-persistence -Doptimize=ReleaseFast`) drives the real `FullNodeHost` (LSM with fsync, `FlatDb`, `PathTrie`, chain store, writer thread) with seeded blocks on private copies of one prestate (400,000 accounts, 600,000 slots), and stops the clock only after every mode has drained to the same durable block. Every run ended at the same durable block and state root. Numbers are medians of three rounds on a shared GCE `c3-highcpu-88` (persistent disk, 4 KiB fsync about 1 ms), 512 blocks of 300 synthetic transactions with a mainnet-like mix of hot and new keys. They are not mainnet payload replays.
+
+Replay cadence (`finalized = head` on every call):
+
+| Mode | Forkchoice p50 / p99 | Block import p99 | Wall time incl. drain | Bytes written | Peak RSS |
+| --- | --- | --- | --- | --- | --- |
+| `sync` | 22.6 / 41.2 ms | 256 ms | 27.4 s | 2,094 MiB | 882 MiB |
+| `fixed`, 1-block batches | 3.6 / 7.3 ms | 245 ms | 19.7 s | 2,095 MiB | 909 MiB |
+| `fixed`, 32-block batches | 2.4 / 57.0 ms | 629 ms | 18.9 s | 1,182 MiB | 1,007 MiB |
+| `adaptive` | 3.7 / 8.3 ms | 267 ms | 20.6 s | 2,095 MiB | 790 MiB |
+
+Epoch cadence (32 blocks finalize at once, two epochs behind the head):
+
+| Mode | Forkchoice p99 | Block import p99 | Bytes written |
+| --- | --- | --- | --- |
+| `sync` | 430 ms | 326 ms | 1,018 MiB |
+| `fixed`, 32-block batches | 32 ms | 600 ms | 1,020 MiB |
+| `adaptive`, back-to-back blocks | 4.9 ms | 229 ms | 1,813 MiB |
+| `adaptive`, 2 s between blocks (one round) | 12.7 ms | 57 ms | 467 MiB (`sync`: 461 MiB) |
+
+What the numbers say:
+
+- The LSM serializes writers, so a block or pointer write waits for the batch in flight, and publishing a batch costs about 4 us per touched key on the engine thread. A large fixed batch therefore writes 44% fewer bytes but makes forkchoice p99 worse than `sync` (57 ms vs 41 ms) and stalls block import (629 ms).
+- `adaptive` sizes each batch so the writer lock is held for about 25 ms. Under back-to-back blocks it settles on one or two blocks per batch: forkchoice p99 drops 5x (replay) to 88x (epoch), wall time drops 25%, and bytes written match `sync` in replay but are 78% above the coalesced 32-block batch in the epoch case. With idle time between blocks it grows to 32-block batches and writes the coalesced volume.
+- On a workload that rewrites the same keys every block, `adaptive` grows to 26-block batches and writes 57% fewer bytes than `sync` (244 vs 574 MiB) in 38% less time.
+- Controller cost: 43 us per forkchoice call in replay (about 1% of the call), 0.8 us for `fixed`.
+- One memtable flush per 64 MiB of writes runs under the LSM writer lock in every mode; a forkchoice call that arrives then waits about 250 ms. It does not move p99.
+- Without the ack barrier (`ack_barrier = false`, not exposed on the CLI) `adaptive` forkchoice p99 is 2.2 ms, but blocks acknowledged since the last fsync would be lost on power failure.
+
+`sync` stays the default. `adaptive` is the mode to use when background persistence is wanted; `fixed` exists as the comparison baseline.
+
 ## Pure-Zig Multi-Column LSM (`src/lsm/`)
 
 `NativeFlatKv` implements `platform.KvBackend` directly in Zig with zero C++/RocksDB dependencies:
@@ -2586,6 +2650,48 @@ ZEVM benchmarks both **end-to-end consensus-verified Engine API + JSON-RPC workl
 
 Full raw JSON samples, per-round host loads, min–max spreads, and `zevm_telemetry` stage breakdowns are committed under [`bench/cross-client/results/2026-12-07-v0.2.0/report.md`](https://github.com/evmts/zevm/blob/main/bench/cross-client/results/2026-12-07-v0.2.0/report.md) (`disk-cold-r3.json`, `disk-r3.json`, and `chain-1000-results.json`).
 
+## Where the two clients spend block time
+
+Nethermind took **19.07 seconds** and ZEVM took **34.63 seconds** to replay 968 measured synthetic Cancun blocks, the medians of three trials. Both used the same six physical cores and a 48 GiB memory limit. Each replay started from a fresh database clone, ran 32 warmup blocks and verified all 1,000 canonical headers after restarting. The OS page cache stayed populated and a mainnet snapshot downloaded in the background.
+
+![Engine API time by client and a scatter plot showing ZEVM's five periodic pauses](/docs/diagrams/replay/mixed-client-times.png)
+
+The figure shows the third trial. Nethermind saved **11.27 seconds** in `engine_newPayload` and **4.22 seconds** in `engine_forkchoiceUpdated`. Three independent replays each showed five ZEVM pauses above half a second, near heights 191, 381, 568, 751 and 933. Their position shifted by a few blocks and sometimes crossed from payload import to forkchoice. Together those five blocks explain **2.75–2.88 seconds** of the gap per trial. Most of the difference accumulated on ordinary blocks.
+
+With both clients limited to one physical core, the ranking reversed. ZEVM took **51.66–52.14 seconds** and Nethermind took **72.27–75.47 seconds** across two runs each. Going from one to six cores improved Nethermind’s median by **3.9×** and ZEVM’s by **1.5×**. Both configurations reproduced the same headers and roots after restart.
+
+In the native ZEVM trace, all five long requests crossed the **128 MiB** threshold for the database’s in-memory write table. Each time the thread serving the Engine request flushed the table’s columns. On that thread maintenance took **529–546 ms** including **488–503 ms** flushing columns, and ran zero foreground compactions. Across all 968 measured blocks, the importer also spent **4.49 seconds** waiting at the point that collects recovered transaction senders (**0.72 seconds** of caller CPU) and **15.23 seconds** in the ordered transaction loop (**12.90 seconds** of caller CPU). Other threads can use CPU during either interval.
+
+A repeat captured the CPU profiler and ZEVM timing events on the same monotonic clock. During the five flushes, **556 of 728 user-mode CPU samples (76.4%)** on the request thread landed in the CRC32C routine that checksums sorted-table blocks. This percentage describes on-CPU work inside those five maintenance intervals.
+
+In a separate diagnostic replay, Linux recorded **1,328** ZEVM file-sync calls and **427** Nethermind file-sync calls across all 1,000 blocks. At least one client thread was inside a file-sync syscall for **2.90 seconds** on ZEVM and **1.02 seconds** on Nethermind. These intervals can overlap useful work on another thread. The measured diagnostic replay took 35.71 seconds on ZEVM and 19.04 seconds on Nethermind. The 128-block mainnet replay uses a different parent database and workload.
+
+Disabling Nethermind’s prewarmer increased median replay time from **19.07 s** to **21.98 s** across three runs per configuration. On ZEVM, the experimental native-code compiler completed **zero** compilations on this fixture. Its four seeded contracts contained 37, 58, 70 and 118 bytes of bytecode, all below the policy’s 256-byte admission floor. The real-block JIT study below exercises larger contracts.
+
+The instrumented Nethermind build also shows where it overlaps work. Sender recovery ran for **6.27 s** in total, including **1.38 s** alongside block and transaction-root preparation. Its forkchoice handler spent **11.8 ms** waiting for head commit across all 968 measured blocks. Adding worker times to request latency would double-count overlapping work. The tracing runbook explains the clocks and how to follow one block through both clients.
+
+![Nethermind sender recovery overlaps block submission, while ZEVM joins sender recovery before ordered execution in synthetic block 473.](/docs/diagrams/replay/block-473-timing.png)
+
+Block 473 was the closest to both clients’ median payload times among 387 synthetic DeFi/ERC-20 blocks. Nethermind returned in 10.40 ms and ZEVM in 22.10 ms. The bars are measured wall-clock intervals on the same block hash, with time zero set independently for each client. Across the full 968-block measured interval, Linux CPU samples place 11.283–11.298 CPU-seconds on Nethermind’s dedicated .NET JIT thread. That thread compiles managed client code. The four small synthetic contracts all fell below Guillotine’s native JIT admission threshold.
+
+## CPU spent compiling contracts
+
+ZEVM’s native Ethereum configuration at `cde4f9e5` leaves the contract JIT disabled. To test what enabling it could buy, we ran the Guillotine revision pinned by ZEVM on Ethereum mainnet blocks **26,498,000–26,498,099**. Each policy executed the same 29,560 transactions from captured prestate and matched their receipt status and gas. One execution thread and up to one compiler worker shared an affinity mask covering two physical cores on Google Cloud.
+
+![CPU spent in JIT code generation and the rest of replay, across four policies](/docs/diagrams/jit/mainnet-jit-cpu.png)
+
+On the first pass, waiting until a contract had spent three times its estimated compile cost in the interpreter used **22 ms of compiler CPU**. Lowering that threshold to 0.2 times the estimate used **532 ms**, about **28% of total process CPU**. The more aggressive setting took **55 ms longer** on the first pass and saved **16 ms** on a repeat pass with the code cache retained. These are medians of four rounds. The timing includes in-memory EVM replay. A full-client result also needs block validation and disk-backed state on a matched database.
+
+Cache lifetime also changes whether compilation pays off. In an eight-block Engine API test, a fresh HTTP connection per block made eager admission compile one hot contract eight times. Giving the execution context ownership of the native cache reduced that to one compilation for all 128 calls. Under ordinary admission the same change let the contract accumulate enough interpreted work to compile in block five.
+
+![Elapsed time for cold and repeated mainnet replay under the four JIT policies](/docs/diagrams/jit/mainnet-jit-replay.png)
+
+A node also needs cores for receipt hashing, state roots and fetching state. The animation shows a proposed schedule in which a compiler borrows spare capacity and releases it when its job finishes. Its durations are illustrative.
+
+![Four-core animation of compilation running alongside execution, prefetch and hashing](/docs/diagrams/jit/worker-schedule.gif)
+
+[Static schedule diagram](/docs/diagrams/jit/worker-schedule.png) · [Methodology and raw run records](https://github.com/evmts/zevm/blob/main/bench/cross-client/docs/CPU-SCHEDULING.md)
+
 ## Full-Node `flat_lsm` vs Nethermind, Reth & Geth
 
 Recorded `2026-12-07` on bare-metal `x86_64` Linux (`nyc-01`, 48 threads, AMD EPYC 7443P) using sealed Geth `v1.17.12` `ExecutionPayloadV3` blocks against **ZEVM `v0.2.0`**, **Reth `v2.11.0`**, **Nethermind `v2.3.0`**, and **Geth `v1.17.12`**. Every client validates every block's state root, receipts root, and block hash on disk with **0-diff canonical consensus**.
@@ -3047,8 +3153,10 @@ ZEVM_PROFILE=1 ./zig-out/bin/zevm \
 | `--in-memory` | `mode.trusted.inMemory` | presence flag / bool | `false` | Opts out of the default file-based `--datadir` on `--network` (cannot combine with `--datadir`) |
 | `--sync-mode <snap\|full>` | `mode.trusted.syncMode` | string | `snap` with `--network`, else `full` | `snap` streams hashed flat state + parallel `StackTrie` + 32-worker `DiskHealer` from pivot; `full` executes from genesis |
 | `--cache-mb <MiB>` | `mode.trusted.cacheMb` | `u32` (min `16`) | `2048` | Total bounded RAM budget for FlatDB read caches, trie cache, and 16-shard LSM block cache |
+| `--storage-lookahead` | `mode.trusted.storageLookahead` | presence flag / `bool` | off | Prefetch storage slots that bytecode analysis predicts for upcoming transactions during `flat_lsm` block import. See [Storage Lookahead](/reference/storage-lookahead) |
 | `--era1-dir <path>` | `mode.trusted.era1Dir` | path | none | Directory of pre-Merge `.era1` archives (blocks `0..15,537,393`) for `--sync-mode full` |
 | `--history-retention <blocks\|all>` | *(CLI only)* | `u64` or `all` | `10064` | Reverse-diff historical pre-images retained on disk (~33 h default; `0` disables; `all` keeps full archive history) |
+| `--persistence <sync\|fixed\|adaptive>` | `mode.trusted.persistence` | string | `sync` | When finalized `flat_lsm` state reaches disk: inside `engine_forkchoiceUpdated` (`sync`), or on one background writer in fixed 32-block batches (`fixed`) or stall-bounded batches (`adaptive`). See [Finalized-layer persistence](../../concepts/storage-and-sync#finalized-layer-persistence) |
 | `--genesis <path>` | `mode.trusted.genesis` | path | none | Custom network genesis JSON (cannot combine with `--network`) |
 | `--chain-id <u64>` | `mode.trusted.chainId` | `u64` (non-zero) | preset or `31337` | Custom network chain ID (must match preset if `--network` is set) |
 
@@ -6892,6 +7000,102 @@ Before shipping, confirm all PRD criteria:
 - [ZEVM](../index)
 
 ---
+Source: https://zevm.sh/docs/raw/reference/storage-lookahead.md
+---
+
+`--storage-lookahead` makes a `flat_lsm` full node read, ahead of execution, the storage slots that upcoming transactions in the block being imported are predicted to touch. It is off by default. It changes when slots are read from disk and nothing else: gas, warm and cold access, receipts, state roots and errors are the same with the flag on or off.
+
+```bash
+zevm --network mainnet --storage-engine flat_lsm --storage-lookahead
+```
+
+JSON config key: `mode.trusted.storageLookahead` (boolean).
+
+The feature is compiled in only when the pinned Guillotine exports `storage_plan`. A binary built against an older Guillotine accepts the flag, logs `storage_lookahead_unavailable` and runs without it.
+
+## How it works
+
+```
+engine_newPayload
+  decode transactions, recover senders
+  existing prewarmer: senders, recipients, access lists      (unchanged)
+  lookahead.beginBlock(to, caller, value, calldata prefix)   (new)
+        |
+        |  workers, at most 2, at most 48 transactions ahead of execution
+        v
+  account -> code hash -> plan cache --miss--> Guillotine extracts a plan from the bytecode
+  plan + calldata + caller -> slot numbers -> KvBackend.get (warms the LSM block cache)
+        ^
+        |  storage-read hook: "slot S of account A returned V"
+  execute transactions in order                               (unchanged)
+  lookahead.finishBlock(): cancel workers, wait for them
+```
+
+1. **Plans come from Guillotine.** `guillotine.storage_plan_extract` walks a contract's runtime bytecode once and records, per function selector, the slots it may read or write as expressions over calldata words, the caller, constants, `keccak256` (Solidity mappings and array bases) and the value of an earlier read. Each predicted slot keeps whether `SLOAD`, `SSTORE` or both reach it. A predicted write is prefetched because `SSTORE` metering reads the slot's current value; it is never evidence that a write happened or committed.
+2. **ZEVM owns scheduling and I/O.** Plans are cached by code hash. For each upcoming transaction a worker resolves the plan against that transaction's calldata and sender and reads each new slot with `KvBackend.get`. The only effect of that read is to load the table block into the LSM block cache.
+3. **Dependent reads.** When a slot's value selects further slots (`i = cursor; a[i]; b[i]`), the worker uses the value it read from the database. When execution later reads the index slot and gets a different value, for example because an earlier transaction in the block wrote it, the storage-read hook passes the authoritative value to a worker, which fetches the slots that value selects.
+4. **Storage context.** A transaction to a forwarding proxy (`calldatacopy` of the whole calldata, then `delegatecall`) or to an EIP-7702 delegated account is resolved with the implementation's plan and the proxy's or account's own storage. Other calls between contracts are not followed.
+
+## Guarantees
+
+| Property | How it holds |
+| --- | --- |
+| No speculative writes | Workers call only `KvBackend.get`. They never touch `StateManager`, `FlatDb` layers or its read cache. |
+| Same gas, warmth, receipts, roots, errors | Execution reads state through the same path as before. The hook runs after a read has returned its value and cannot change it. |
+| Cold or unsupported code runs immediately | Execution never waits for a plan or a prefetch. Code without a plan runs with no advice. |
+| Reverted transactions | The lookahead keeps no state derived from a transaction's outcome. |
+| Code changes | Plans are keyed by code hash, so an account with new code gets a different plan. |
+| Constrained hosts | With one executor thread, without the Guillotine backend, on `legacy_disk`, in memory or on WASM the lookahead does nothing. |
+
+## Bounds
+
+| Resource | Bound |
+| --- | --- |
+| Workers | 2 planning workers, 4 runtime re-resolutions, all on the existing executor pool |
+| Lookahead | 48 transactions ahead of the executing one; 2,048 transactions per block |
+| I/O | 24 slots per transaction; 8,192 table entries per block; one read per account and slot per block |
+| CPU | 64 plan extractions per block; each extraction capped at 400,000 instructions |
+| Memory | Allocated once at start, about 6 MiB: 256 cached plans, the per-block table, 196 calldata bytes per transaction, two extraction workspaces |
+| Backpressure | A full table, a spent budget or busy runtime workers drop the hint and count it |
+
+## Limits of the prediction
+
+- Workers read the persisted state. Blocks not yet flushed to the LSM are not consulted, so a contract deployed in them has no plan until they are, and a slot they changed may resolve dependent reads to a stale index until execution reads it.
+- Calldata words past the first 196 bytes, dynamic arrays in calldata, storage reached through `CALL` or `STATICCALL` to another contract, and contracts with more than 96 selectors per plan are not predicted.
+- A prediction can name a slot the transaction never touches. That costs one read.
+
+## Finality and what the workers can see
+
+Workers read the LSM, which holds state up to the last flushed block. `forkchoiceUpdated` flushes block layers up to the finalized block.
+
+| Finalized block the consensus client reports | Persisted state lags the head by | Effect on the lookahead |
+| --- | --- | --- |
+| The parent of each new block (what the stock `expb generate-payloads` requests do) | about one block | Nearly every predicted slot is read from the LSM by execution too, so a prefetch can save that read. Best case. |
+| Two epochs back (live mainnet) | 64 or more blocks | Slots written in the unflushed window are answered from in-memory layers during execution. Prefetching them from the LSM is wasted I/O, and an index read there may be stale until execution reads it. |
+
+A benchmark replayed with the stock generator therefore measures the favorable case. Report the finalized-hash policy with any number.
+
+## Diagnostics
+
+`zevm_storageStats` and `GET /debug/storage` include a `storageLookahead` object when the flag is on, and `null` otherwise. Counters are cumulative since start.
+
+| Field | Meaning |
+| --- | --- |
+| `issued.<source>` | Slots workers read, by source: `fixed`, `input`, `hashed`, `dependent`, `runtime` |
+| `io_miss.<source>` | Of those, reads that loaded a table block no cache held |
+| `ready.<source>` | Hinted slots whose prefetch had finished when execution read them |
+| `ready_miss.<source>` | Of those, slots whose prefetch was a real miss. This is the work the lookahead moved off the execution path |
+| `late.<source>` | Hinted slots execution read while the prefetch was still running |
+| `demand_reads`, `demand_unhinted` | Distinct slots execution read per block, and how many no hint had named |
+| `write_only_hints`, `read_write_hints` | Hints for slots the plan writes |
+| `runtime_requests`, `runtime_dropped` | Dependent reads re-resolved from an executing read, and requests dropped under load |
+| `analysis_ns`, `io_ns`, `worker_ns` | Worker time in plan extraction, in database reads, and in total |
+| `hook_ns`, `begin_ns`, `drain_wait_ns` | Importer-thread time: in the read hook, in starting a block, and waiting for workers at the end of a block |
+| `deduped`, `table_full`, `tx_budget_hits`, `plan_skips` | Hints dropped by deduplication or by a bound |
+
+Wasted reads are `issued` minus `ready` minus `late`. Execution wait is `hook_ns + begin_ns + drain_wait_ns`.
+
+---
 Source: https://zevm.sh/docs/raw/reference/submodule-update-policy.md
 ---
 
@@ -8005,7 +8209,7 @@ Field contract:
 | `zevm_setTelemetry` | `[enabled]` | `true` (toggles runtime telemetry/tracing collection; zero overhead when disabled) | none |
 | `zevm_chromeTrace` | `[]` or omitted | Chrome Trace / Perfetto JSON trace object (`{ "traceEvents": [...] }`) of recent block stage and RPC spans | none |
 | `zevm_otelTrace` | `[]` or omitted | OpenTelemetry OTLP/JSON (`resourceSpans` v1) trace document exported from recent block and RPC spans | none |
-| `zevm_storageStats` | `[]` or omitted | `StorageStats` JSON reporting active storage engine (`flat_lsm` / `legacy_disk` / `memory`), FlatDB hot layers, account/storage/code read cache hits/misses, LSM block cache stats, and RSS | none |
+| `zevm_storageStats` | `[]` or omitted | `StorageStats` JSON reporting active storage engine (`flat_lsm` / `legacy_disk` / `memory`), FlatDB hot layers, account/storage/code read cache hits/misses, LSM block cache stats, RSS, and `storageLookahead` (cumulative storage-lookahead counters when `--storage-lookahead` is on, otherwise `null`) | none |
 | `zevm_syncStatus` | `[]` or omitted | `SyncStatus` JSON reporting node version, mode, storage engine, chain ID, head block, peer count, syncing state, txpool counts, uptime, and RSS | none |
 | `zevm_shadowDiffStatus` | `[]` or omitted | `ShadowDiffStatus` JSON reporting live side-by-side Geth shadow-diff state (`active`, `failFast`, `comparedTotal`, `matchedTotal`, `divergedTotal`, `transportErrors`, `lastMethod`, `lastDiff`) | none |
 | `tevm_drainConsoleLogs` | `[]` or omitted | `DataHex[]`: raw calldata of each call to the Hardhat console address `0x000000000000000000636f6e736f6c652e6c6f67` since the last drain, in FIFO order. Each executed console call is recorded once; gas estimate search probes and the gas estimates that `eth_sendTransaction`, `eth_signTransaction` and `eth_createAccessList` run internally record nothing. The call clears the buffer; always `[]` in light mode | none |
@@ -8464,6 +8668,7 @@ These internal docs are non-normative support dependencies for active public doc
 | `rpc-support-matrix.md` | `JSON-RPC Spec Owner` | Refresh in the same PR when method inventories/mode support in `docs/specs/json-rpc-contract.md` change or mapped JSON-RPC pages are updated. |
 | `transport-and-error-semantics.md` | `JSON-RPC Spec Owner` | Refresh in the same PR when transport/error semantics in `docs/specs/json-rpc-contract.md` change or mapped troubleshooting/JSON-RPC pages are updated. |
 | `upstream-ownership-and-boundaries.md` | `Docs IA Owner` | Refresh in the same PR when architecture/upstream ownership boundaries in `docs/specs/prd.md` change or `concepts/architecture-and-upstream-ownership` is updated. |
+| `speculative-execution-performance.md` | `Runtime/Mode Spec Owner` | Refresh in the same PR when `src/speculation/`, `src/node/import_speculation.zig`, the storage-lookahead plan interface, or the import benchmark method changes. No public page depends on it. |
 
 ## Page Map
 
@@ -8900,6 +9105,7 @@ Subcommands:
 | `--storage-engine` | `flat_lsm` or `legacy_disk` | `flat_lsm` for network presets, `legacy_disk` otherwise |
 | `--sync-mode` | `snap` or `full` | `snap` for full-node P2P sync |
 | `--cache-mb` | `u32` (MiB read cache budget for `flat_lsm`, min `16`) | `2048` |
+| `--storage-lookahead` | presence flag (prefetch bytecode-predicted storage slots during `flat_lsm` block import) | off |
 | `--era1-dir` | Era1 pre-Merge archive directory | none |
 | `--in-memory` | presence flag | `false` (opt out of default datadir on `--network`) |
 | `--execution-apis` | presence flag | `false` (loopback execution-apis compatibility profile) |

@@ -16,10 +16,20 @@ pub const enabled = !zevm_build_options.light_only_wasm and !builtin.target.cpu.
 
 const lsm = if (enabled) @import("../lsm/root.zig") else struct {};
 const native_exec = if (enabled) @import("../platform/native/executor.zig") else struct {};
+const executor_mod = @import("../platform/executor.zig");
+const telemetry_workers = @import("../telemetry_workers.zig");
 const fullnode = if (enabled) @import("../fullnode/root.zig") else struct {};
 const flat_layer = if (enabled) @import("../flat/layer.zig") else struct {};
 const chain_store = if (enabled) @import("../chainstore/disk_chain_store.zig") else struct {};
 const prewarmer_mod = if (enabled) @import("../prewarm/prewarmer.zig") else struct {};
+const prewarm_root = if (enabled) @import("../prewarm/root.zig") else struct {};
+const host_adapter = if (enabled) @import("../host_adapter.zig") else struct {};
+const tx_encoding = if (enabled) @import("../transaction_encoding.zig") else struct {};
+const telemetry = if (enabled) @import("../telemetry.zig") else struct {};
+
+/// True when this build can run the storage lookahead: a flat_lsm full node with the Guillotine backend.
+pub const lookahead_supported = enabled and prewarm_root.lookahead_supported;
+const import_speculation = if (enabled) @import("import_speculation.zig") else struct {};
 const evm_backend = if (enabled) @import("../evm_backend.zig") else struct {};
 const block_builder = if (enabled) @import("../block_builder.zig") else struct {};
 const blob_fee = if (enabled) @import("../blob_fee.zig") else struct {};
@@ -27,21 +37,39 @@ const chain_import = if (enabled) @import("../chain_import.zig") else struct {};
 const state_manager = if (enabled) @import("state-manager") else struct {};
 pub const queries = if (enabled) @import("runtime_full_queries.zig") else struct {};
 pub const state_backend = if (enabled) @import("../fullnode/state_backend.zig") else struct {};
+pub const persist = if (enabled) @import("runtime_full_persist.zig") else struct {};
+pub const persist_policy = if (enabled) @import("../flat/persist_policy.zig") else struct {};
+const persist_worker = if (enabled) @import("persist_worker.zig") else struct {};
 
 pub const AttachOptions = struct {
     cache_mb: u32 = 2048,
     history_retention: ?u64 = 10_064,
     era1_dir: ?[]const u8 = null,
+    /// `--storage-lookahead`: prefetch bytecode-predicted storage slots during block import.
+    storage_lookahead: bool = false,
     /// Optional override for LSM memtable/block cache sizing in tests.
     lsm_cache_bytes_override: ?u64 = null,
     flat_cache_bytes_override: ?usize = null,
+    /// Null shares the process-wide worker budget (`ZEVM_WORKER_BUDGET`, else
+    /// the CPU count). A value gives this host its own executor with that
+    /// budget, for tests and benchmarks that pin the core count.
+    worker_budget: ?u32 = null,
+    /// When finalized layers reach disk; `sync` is the baseline.
+    persistence_mode: runtime_mod.PersistenceMode = .sync,
+    /// Full policy override for tests and benchmarks; wins over the mode.
+    persistence_config: if (enabled) ?persist_policy.Config else void = if (enabled) null else {},
 };
 
 pub const FullNodeHost = if (enabled) struct {
     allocator: std.mem.Allocator,
     kv: *lsm.NativeFlatKv,
-    exec: *native_exec.NativeExecutor,
+    /// Shared CPU budget for every block-processing stage of this host.
+    exec: executor_mod.Executor,
+    /// Set when `AttachOptions.worker_budget` gave the host its own executor.
+    owned_exec: ?*native_exec.NativeExecutor = null,
     node: fullnode.FullNode,
+    /// The single background writer; null in `sync` mode.
+    worker: ?*persist_worker.PersistWorker = null,
     /// False only when a test simulates an unclean shutdown (`kill -9`, OOM,
     /// power loss): `deinit` then skips the final head flush.
     flush_on_close: bool = true,
@@ -74,22 +102,53 @@ pub const FullNodeHost = if (enabled) struct {
         try kv_ptr.init(allocator, datadir, lsm_opts);
         errdefer kv_ptr.deinit();
 
-        const exec_ptr = try allocator.create(native_exec.NativeExecutor);
-        errdefer allocator.destroy(exec_ptr);
-        try exec_ptr.init(allocator, null);
-        errdefer exec_ptr.deinit();
+        var owned_exec: ?*native_exec.NativeExecutor = null;
+        errdefer if (owned_exec) |ptr| {
+            ptr.deinit();
+            allocator.destroy(ptr);
+        };
+        const exec = if (options.worker_budget) |budget| blk: {
+            const ptr = try allocator.create(native_exec.NativeExecutor);
+            ptr.init(allocator, budget) catch |err| {
+                allocator.destroy(ptr);
+                return err;
+            };
+            owned_exec = ptr;
+            break :blk ptr.executor();
+        } else native_exec.shared() orelse executor_mod.InlineExecutor.executor();
 
-        const node = try fullnode.FullNode.open(allocator, kv_ptr.backend(), exec_ptr.executor(), .{
+        const persistence = options.persistence_config orelse persist_policy.Config{
+            .mode = switch (options.persistence_mode) {
+                .sync => .sync,
+                .fixed => .fixed,
+                .adaptive => .adaptive,
+            },
+        };
+        const node = try fullnode.FullNode.open(allocator, kv_ptr.backend(), exec, .{
             .cache_bytes = flat_cache,
             .history_retention = options.history_retention,
+            .lookahead = lookaheadOptions(options.storage_lookahead),
+            .persistence = persistence,
         });
         host.* = .{
             .allocator = allocator,
             .kv = kv_ptr,
-            .exec = exec_ptr,
+            .exec = exec,
+            .owned_exec = owned_exec,
             .node = node,
         };
+        telemetry_workers.setSource(exec);
+        errdefer host.node.deinit();
+        if (persistence.mode != .sync) try host.startWorker();
         return host;
+    }
+
+    fn startWorker(self: *FullNodeHost) !void {
+        const worker = try self.allocator.create(persist_worker.PersistWorker);
+        errdefer self.allocator.destroy(worker);
+        try worker.start();
+        self.worker = worker;
+        self.node.setPersistRunner(worker.runner());
     }
 
     pub fn deinit(self: *FullNodeHost) void {
@@ -98,9 +157,17 @@ pub const FullNodeHost = if (enabled) struct {
                 log.err(.startup, "fullnode_final_flush_failed error={s}", .{@errorName(err)});
             };
         }
+        // `node.deinit` waits for the in-flight batch, so the worker stops after it.
         self.node.deinit();
-        self.exec.deinit();
-        self.allocator.destroy(self.exec);
+        if (self.worker) |worker| {
+            worker.stop();
+            self.allocator.destroy(worker);
+        }
+        telemetry_workers.clearSource(self.exec);
+        if (self.owned_exec) |ptr| {
+            ptr.deinit();
+            self.allocator.destroy(ptr);
+        }
         self.kv.deinit();
         self.allocator.destroy(self.kv);
         self.allocator.destroy(self);
@@ -128,6 +195,12 @@ pub fn attach(rt: *runtime_mod.NodeRuntime, datadir: []const u8, options: Attach
 
     host.node.attachStateManager(&rt.state, host.node.head_hash);
     rt.full = host;
+    if (std.posix.getenv(import_speculation.env_var)) |value| {
+        rt.speculation_options.enabled = std.mem.eql(u8, value, "1");
+        log.info(.startup, "speculative_execution enabled={}", .{rt.speculation_options.enabled});
+    }
+    errdefer rt.full = null;
+    if (!is_fresh) persist.recoverFinalizedState(rt, host);
 
     if (options.era1_dir) |dir_path| {
         try importEra1Directory(rt, host, dir_path);
@@ -169,11 +242,91 @@ pub fn prewarmBlock(rt: *runtime_mod.NodeRuntime, hints: if (enabled) prewarmer_
     };
 }
 
-/// Cancels and drains any in-flight advisory prewarming jobs.
+/// Cancels and drains any in-flight advisory prewarming and lookahead jobs.
 pub fn stopPrewarm(rt: *runtime_mod.NodeRuntime) void {
     if (comptime !enabled) return;
     const host = rt.full orelse return;
+    host.node.prewarmer.cancelled.store(true, .release);
+    if (comptime lookahead_supported) host.node.lookahead.finishBlock();
     host.node.prewarmer.cancelAndDrain();
+}
+
+fn lookaheadClock() u64 {
+    return @intCast(@max(telemetry.nowNs(), 0));
+}
+
+fn lookaheadOptions(on: bool) fullnode.LookaheadOptions {
+    if (comptime !lookahead_supported) {
+        if (on) log.warn(.startup, "storage_lookahead_unavailable reason=guillotine_without_storage_plan", .{});
+        return .{};
+    }
+    return .{ .enabled = on, .clock = lookaheadClock };
+}
+
+/// Starts the storage lookahead for a block whose transactions are decoded and
+/// whose senders are recovered. Does nothing unless `--storage-lookahead` is on.
+/// An allocation failure skips the block's advice; execution is unaffected.
+pub fn lookaheadBegin(
+    rt: *runtime_mod.NodeRuntime,
+    allocator: std.mem.Allocator,
+    envelopes: if (enabled) []const tx_encoding.DecodedEnvelope else void,
+    senders: []const primitives.Address,
+) void {
+    if (comptime !lookahead_supported) return;
+    const host = rt.full orelse return;
+    if (!host.node.lookahead.options.enabled) return;
+    const count = @min(envelopes.len, senders.len);
+    const inputs = allocator.alloc(prewarm_root.storage_lookahead.TxInput, count) catch |err| {
+        log.debug(.startup, "storage_lookahead_skipped error={s}", .{@errorName(err)});
+        return;
+    };
+    defer allocator.free(inputs);
+    for (inputs, envelopes[0..count], senders[0..count]) |*input, envelope, sender| {
+        const tx = tx_encoding.envelopeToLegacyLikeTx(envelope);
+        input.* = .{
+            .to = if (tx.to) |to| to.bytes else null,
+            .caller = sender.bytes,
+            .value = tx.value,
+            .calldata = tx.data,
+        };
+    }
+    host.node.lookahead.beginBlock(inputs);
+}
+
+/// Tells the lookahead which transaction of the block executes next.
+pub fn lookaheadAdvance(rt: *runtime_mod.NodeRuntime, tx_index: usize) void {
+    if (comptime !lookahead_supported) return;
+    const host = rt.full orelse return;
+    host.node.lookahead.advance(@intCast(@min(tx_index, std.math.maxInt(u32))));
+}
+
+fn lookaheadOnRead(ctx: *anyopaque, address: [20]u8, slot: u256, value: u256) void {
+    if (comptime !lookahead_supported) return;
+    const lookahead: *fullnode.Lookahead = @ptrCast(@alignCast(ctx));
+    lookahead.onStorageRead(address, slot, value);
+}
+
+/// Observer that reports executing storage reads to the lookahead, or null
+/// when the lookahead is off. It is how a read that returns an array index
+/// triggers the prefetch of the elements that index selects.
+pub fn lookaheadObserver(
+    rt: *runtime_mod.NodeRuntime,
+) if (enabled) ?host_adapter.HostAdapter.StorageObserver else void {
+    if (comptime !enabled) return;
+    if (comptime !lookahead_supported) return null;
+    const host = rt.full orelse return null;
+    if (!host.node.lookahead.options.enabled) return null;
+    return .{ .ctx = @ptrCast(&host.node.lookahead), .onRead = lookaheadOnRead };
+}
+
+pub const LookaheadSnapshot = if (lookahead_supported) prewarm_root.lookahead_stats.Snapshot else void;
+
+/// Cumulative lookahead counters, or null when the lookahead is off.
+pub fn lookaheadSnapshot(rt: *runtime_mod.NodeRuntime) ?LookaheadSnapshot {
+    if (comptime !lookahead_supported) return null;
+    const host = rt.full orelse return null;
+    if (!host.node.lookahead.options.enabled) return null;
+    return host.node.lookahead.snapshot();
 }
 
 /// Callback context wiring `block_builder.StateRootHook` to `FullNode`'s
@@ -408,34 +561,15 @@ pub const pruneRamBlocks = rewind.pruneRamBlocks;
 pub const ram_recent_window = rewind.ram_recent_window;
 pub const ram_block_retention_bound = rewind.ram_block_retention_bound;
 
-/// Persists `safe` and `finalized` forkchoice pointers in `DiskChainStore` and
-/// flushes `FlatDb` up to `finalized` so `LayerTree` stays shallow (O(1) reads
-/// and bounded RAM). `FullNodeHost.deinit` always runs a durable `fsync` flush.
+/// Persists the `safe` and `finalized` forkchoice pointers and makes the
+/// finalized state durable; see `runtime_full_persist.zig`.
 pub fn syncFinalityHeads(
     rt: *runtime_mod.NodeRuntime,
     safe_hash: ?[32]u8,
     finalized_hash: ?[32]u8,
 ) void {
     if (comptime !enabled) return;
-    const host = rt.full orelse return;
-
-    const safe_ptr = resolveBlockPointer(rt, host, safe_hash);
-    const fin_ptr = resolveBlockPointer(rt, host, finalized_hash);
-    const will_flush = finalized_hash != null and host.node.flat.layers.layers.contains(finalized_hash.?);
-    host.node.chain.setForkchoice(
-        .{ .number = host.node.head_number, .hash = host.node.head_hash },
-        safe_ptr,
-        fin_ptr,
-        false,
-    ) catch |err| {
-        log.warn(.startup, "fullnode_forkchoice_persist_failed error={s}", .{@errorName(err)});
-    };
-
-    if (will_flush) {
-        host.node.flat.flushTo(finalized_hash.?, true) catch |err| {
-            log.warn(.startup, "fullnode_finalized_flush_failed error={s}", .{@errorName(err)});
-        };
-    }
+    persist.syncFinalityHeads(rt, safe_hash, finalized_hash);
 }
 
 /// Commits a locally mined block from `rt.state` into `FullNode` with real
@@ -551,6 +685,8 @@ pub fn adoptVerifiedSnapPivot(
 ) !void {
     if (comptime !enabled) return error.DataDirUnsupportedMode;
     const host = rt.full orelse return error.DataDirUnsupportedMode;
+    // The pivot rewrites state columns: no flush may be in flight.
+    host.node.flat.settleInflight();
     try host.node.snap_sink.commitAdoptedPivot(pivot_number, pivot_hash, pivot_state_root, true);
     try host.node.flat.reloadPersisted();
     try host.node.chain.putBlock(.{
@@ -583,6 +719,8 @@ pub fn adoptSnapPivot(
 ) !void {
     if (comptime !enabled) return error.DataDirUnsupportedMode;
     const host = rt.full orelse return error.DataDirUnsupportedMode;
+    // The pivot rewrites state columns: no flush may be in flight.
+    host.node.flat.settleInflight();
     try host.node.snap_sink.verifyAndAdoptPivot(pivot_number, pivot_hash, pivot_state_root, true);
     try host.node.flat.reloadPersisted();
     try host.node.chain.putBlock(.{
@@ -601,7 +739,7 @@ pub fn adoptSnapPivot(
     try restoreHeadOnReopen(rt, host);
 }
 
-fn restoreHeadOnReopen(rt: *runtime_mod.NodeRuntime, host: *FullNodeHost) !void {
+pub fn restoreHeadOnReopen(rt: *runtime_mod.NodeRuntime, host: *FullNodeHost) !void {
     rt.head_block_number = host.node.head_number;
     if (host.node.chain.safe) |s| rt.engine_safe_hash = s.hash;
     if (host.node.chain.finalized) |f| rt.engine_finalized_hash = f.hash;
@@ -668,19 +806,6 @@ pub fn loadLocalOrDiskBlock(
         else => return null,
     };
     return if (decoded) |d| d.block else null;
-}
-
-fn resolveBlockPointer(
-    rt: *runtime_mod.NodeRuntime,
-    host: *FullNodeHost,
-    maybe_hash: ?[32]u8,
-) ?chain_store.BlockPointer {
-    const hash = maybe_hash orelse return null;
-    if (rt.blockchain.getBlockLocal(hash)) |blk| {
-        return .{ .number = blk.header.number, .hash = hash };
-    }
-    const num = (host.node.chain.getBlockNumberByHash(hash) catch return null) orelse return null;
-    return .{ .number = num, .hash = hash };
 }
 
 fn seedGenesisFromRuntime(rt: *runtime_mod.NodeRuntime, host: *FullNodeHost) !void {

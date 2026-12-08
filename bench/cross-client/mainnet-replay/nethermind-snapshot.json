@@ -1,0 +1,50 @@
+{
+  "artifact": "mainnet-archive-flat-history-26032570.tar.zst",
+  "url": "https://mainnet-archive-snapshot.nethermind.dev/mainnet/archive/mainnet-archive-flat-history-26032570.tar.zst",
+  "sha256Url": "https://mainnet-archive-snapshot.nethermind.dev/mainnet/archive/mainnet-archive-flat-history-26032570.tar.zst.sha256",
+  "sha256": "0xa0b07bcf2b52d08572cb68e9e5809f75cd9ab2f1d34b9a5a685edc0209a3611b",
+  "sizeBytes": 1996070612924,
+  "uncompressedApprox": "~2.2 TB",
+  "network": "mainnet",
+  "type": "archive",
+  "genesisHash": "0xd4e56740f876aef8c010b86a40d5f56745a118d0906a34e69aec8c0db1cb8fa3",
+  "headBlock": 26032570,
+  "headBlockHash": "0xd8a3eead3e57449522dff4a2cbb4a9c3a05fff803003bdf16e9dd8e4e591c710",
+  "consistency": "crash-consistent: last processed block in the DB is 26032429; the node replays the remaining blocks to 26032570 on first start",
+  "minNethermindVersion": "2.1.0",
+  "producedBy": {
+    "image": "nethermindeth/nethermind:master",
+    "digestPrefix": "sha256:938cb15e",
+    "version": "2.1.0-unstable+6a890586",
+    "date": "2026-09-22"
+  },
+  "snapshotConfig": {
+    "Snapshot.Enabled": true,
+    "Snapshot.Streaming": true,
+    "Snapshot.StreamingConnections": 8,
+    "Snapshot.StripComponents": 1,
+    "Snapshot.DownloadUrl": "https://mainnet-archive-snapshot.nethermind.dev/mainnet/archive/mainnet-archive-flat-history-26032570.tar.zst",
+    "Snapshot.Checksum": "0xa0b07bcf2b52d08572cb68e9e5809f75cd9ab2f1d34b9a5a685edc0209a3611b",
+    "Snapshot.SnapshotFileName": "mainnet-archive-flat-history-26032570.tar.zst"
+  },
+  "requiredNodeFlags": [
+    "--config=mainnet_archive",
+    "--FlatDb.Enabled=true",
+    "--FlatDb.HistoryEnabled=true"
+  ],
+  "impliedConfig": {
+    "Pruning.Mode": "None",
+    "Receipt.TxLookupLimit": 0
+  },
+  "excludedFromArchive": [
+    "peers",
+    "discoveryNodes",
+    "blobTransactions",
+    "badBlocks"
+  ],
+  "restoreFootprint": "streaming restore needs >= 1.5x sizeBytes free at the data dir; download + extract (non-streaming) needs ~2.5x",
+  "verification": [
+    "2026-10-10: history walk on official 2.1.0 replayed every block in [0, 26032429] against its header: PASSED, 0 mismatches (16h10m)",
+    "2026-09-24: 26/26 historical RPC checks (balances 1M-26M, eth_call, storage, code, headers, logs, trace_block) byte-identical to an independently synced archive node"
+  ]
+}

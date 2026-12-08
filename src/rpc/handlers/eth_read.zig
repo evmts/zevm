@@ -1120,7 +1120,7 @@ fn tryFlatNodeProofValue(
         host.node.head_hash
     else blk: {
         const hash = (try host.node.chain.getCanonicalHash(selected)) orelse return null;
-        if (!host.node.flat.layers.contains(hash)) return null;
+        if (!host.node.flat.hasTip(hash)) return null;
         break :blk hash;
     };
 

@@ -3,6 +3,7 @@ const evm_backend = @import("../evm_backend.zig");
 const execution_fixture_rpc = @import("../execution_fixture_rpc.zig");
 const platform_mod = @import("../platform/root.zig");
 const rebase_fork = @import("../rebase_fork.zig");
+const engine_timing = @import("../engine_timing.zig");
 const std = @import("std");
 const subscriptions = @import("../rpc/subscriptions.zig");
 const state_manager = @import("state-manager");
@@ -15,6 +16,8 @@ const account_trie_cache = @import("../account_trie_cache.zig");
 const state_diff = @import("../state_diff.zig");
 const engine_pending = @import("engine_pending.zig");
 const sender_recovery = @import("sender_recovery.zig");
+const payload_stages = @import("payload_stages.zig");
+const receipt_root_stream = @import("../receipt_root_stream.zig");
 const tx_processor = @import("../tx_processor.zig");
 const txpool = @import("../txpool.zig");
 const genesis = @import("../genesis.zig");
@@ -44,8 +47,13 @@ const rpc_parse = @import("../rpc/parse.zig");
 const guillotine_mini = @import("guillotine_mini");
 const database = @import("../database/root.zig");
 const runtime_disk = @import("runtime_disk.zig");
-const runtime_full = if (zevm_build_options.light_only_wasm) struct {} else @import("runtime_full.zig");
+pub const runtime_full = if (zevm_build_options.light_only_wasm) struct {} else @import("runtime_full.zig");
 const prewarmer_mod = if (zevm_build_options.light_only_wasm) struct {} else @import("../prewarm/prewarmer.zig");
+const imported_tx_options = @import("imported_tx_options.zig");
+const import_speculation = if (runtime_full_enabled) @import("import_speculation.zig") else struct {};
+const speculation = if (runtime_full_enabled) @import("../speculation/root.zig") else struct {};
+/// True where the disk-backed full node, and with it speculative execution, is compiled in.
+const runtime_full_enabled = !zevm_build_options.light_only_wasm and runtime_full.enabled;
 const fork_header = @import("fork_header.zig");
 const fork_disk_cache = @import("fork_disk_cache.zig");
 const history_index = @import("history_index.zig");
@@ -118,6 +126,8 @@ pub fn defaultHardforkConfigForChainId(chain_id: u64) hardfork_schedule.ChainCon
 pub const Mode = enum { trusted, light };
 
 pub const StorageEngine = enum { legacy_disk, flat_lsm };
+/// When finalized `flat_lsm` layers reach disk; see `flat/persist_policy.zig`.
+pub const PersistenceMode = enum { sync, fixed, adaptive };
 
 pub const LightNetwork = enum {
     mainnet,
@@ -280,12 +290,22 @@ pub const NodeConfig = struct {
     /// Persistent storage engine used when `datadir != null` (omitted from `light_only_wasm`).
     storage_engine: if (zevm_build_options.light_only_wasm) void else StorageEngine =
         if (zevm_build_options.light_only_wasm) {} else .legacy_disk,
+    /// `--persistence`: finalized-layer persistence policy for `.flat_lsm`.
+    persistence: if (zevm_build_options.light_only_wasm) void else PersistenceMode =
+        if (zevm_build_options.light_only_wasm) {} else .sync,
     /// `--cache-mb`: bounded RAM cache budget (MiB) for `.flat_lsm` full-node storage.
     cache_mb: if (zevm_build_options.light_only_wasm) void else u32 =
         if (zevm_build_options.light_only_wasm) {} else 2048,
+    /// `--storage-lookahead`: prefetch bytecode-predicted storage slots during `.flat_lsm` block import.
+    storage_lookahead: if (zevm_build_options.light_only_wasm) void else bool =
+        if (zevm_build_options.light_only_wasm) {} else false,
     /// `--era1-dir`: optional directory of pre-Merge `.era1` archives to import on startup.
     era1_dir: if (zevm_build_options.light_only_wasm) void else ?[]const u8 =
         if (zevm_build_options.light_only_wasm) {} else null,
+    /// Threads `.flat_lsm` block processing may run at once, the importing
+    /// thread included. Null shares the process-wide budget
+    /// (`ZEVM_WORKER_BUDGET`, else the CPU count).
+    worker_budget: ?u32 = null,
 };
 
 pub const LIGHT_RETAINED_HISTORY_BACKTRACK: u64 = 8190;
@@ -953,6 +973,12 @@ pub const NodeRuntime = struct {
     console_logs: console_log.ConsoleLogBuffer,
     state: state_manager.StateManager,
     reusable_evm: evm_backend.ReusableEvm = .{},
+    /// Receipt hashing thread for Engine API imports. Started by the first
+    /// payload large enough to use it; joined in `deinit`.
+    receipt_root_worker: ?*receipt_root_stream.Worker = null,
+    /// How Engine API imports compute the receipts root. Every strategy
+    /// yields the same root; they differ in where the hashing runs.
+    receipt_root_strategy: receipt_root_stream.Strategy = .overlapped,
     storage_trie_cache: *block_builder.StorageTrieCache,
     /// Incremental account trie for `state`'s root computations.
     account_trie_cache: account_trie_cache.AccountTrieCache,
@@ -1008,6 +1034,21 @@ pub const NodeRuntime = struct {
     /// from genesis because neither the engine import state nor the canonical
     /// head state was at the parent.
     engine_import_genesis_replays: u64 = 0,
+    /// Selective speculative execution of `flat_lsm` payload imports. Off by
+    /// default; `ZEVM_SPECULATIVE_EXECUTION=1` turns it on at attach.
+    speculation_options: if (runtime_full_enabled) speculation.Options else void =
+        if (runtime_full_enabled) .{} else {},
+    /// Lifetime counters of accepted and discarded speculative runs.
+    speculation_totals: if (runtime_full_enabled) speculation.Totals else void =
+        if (runtime_full_enabled) .{} else {},
+    /// Executor for speculative runs; null uses the full node's pool.
+    speculation_executor: ?platform_mod.Executor = null,
+    /// Payloads that failed validation after accepting a speculative run and
+    /// were executed again serially before any verdict.
+    speculation_serial_retries: u64 = 0,
+    /// Serial retries that then validated: an accepted run was wrong. Must
+    /// stay zero; any other value is a bug in speculative execution.
+    speculation_divergences: u64 = 0,
     // Dev state overrides are outside the transaction stream. Retain the
     // pre-block state at each override boundary so tracing can replay it.
     historical_prestate_dirty: bool = false,
@@ -1213,6 +1254,9 @@ pub const NodeRuntime = struct {
                         .cache_mb = config.cache_mb,
                         .history_retention = config.history_retention,
                         .era1_dir = config.era1_dir,
+                        .worker_budget = config.worker_budget,
+                        .storage_lookahead = config.storage_lookahead,
+                        .persistence_mode = config.persistence,
                     });
                 } else {
                     try runtime_disk.attach(&rt, path, .{ .history_retention = config.history_retention });
@@ -1571,7 +1615,7 @@ pub const NodeRuntime = struct {
             ),
             .console_logs = console_log.ConsoleLogBuffer.init(allocator),
             .state = state,
-            .reusable_evm = .{},
+            .reusable_evm = evm_backend.ReusableEvm.init(allocator),
             .storage_trie_cache = storage_trie_cache,
             .account_trie_cache = account_trie_cache.AccountTrieCache.init(allocator),
             .blockchain = blockchain,
@@ -3027,7 +3071,7 @@ pub const NodeRuntime = struct {
     fn hasExecutableState(self: *const NodeRuntime, block: primitives.Block.Block) bool {
         if (comptime full_node_enabled) {
             if (self.full) |host| {
-                return host.node.flat.layers.contains(block.hash);
+                return host.node.flat.hasTip(block.hash);
             }
         }
         return true;
@@ -4266,6 +4310,7 @@ pub const NodeRuntime = struct {
         self.clearOwnedBlockBodies();
         self.owned_block_bodies.deinit(self.allocator);
         self.reusable_evm.deinit();
+        receipt_root_stream.releaseWorker(self.allocator, &self.receipt_root_worker);
         self.state.journaled_state.storage_cache.observer = null;
         self.clearHistoricalPrestates();
         self.block_json_cache.clear(self.allocator);
@@ -4698,12 +4743,33 @@ pub const NodeRuntime = struct {
         });
     }
 
+    /// Where a payload's transactions may run speculatively: only the
+    /// disk-backed full node, whose parent state workers can read.
+    fn engineSpeculationTarget(
+        self: *NodeRuntime,
+        parent_hash: [32]u8,
+    ) if (runtime_full_enabled) ?import_speculation.Target else void {
+        if (comptime !runtime_full_enabled) return;
+        const host = self.full orelse return null;
+        if (!self.speculation_options.enabled) return null;
+        return .{
+            .options = self.speculation_options,
+            .exec = self.speculation_executor orelse host.exec,
+            .flat = &host.node.flat,
+            .parent_hash = parent_hash,
+            .totals = &self.speculation_totals,
+        };
+    }
+
     pub fn importEnginePayloadBlock(
         self: *NodeRuntime,
         payload_block: primitives.Block.Block,
         requests_hash: ?[32]u8,
     ) anyerror!EnginePayloadImportResult {
         var block = payload_block;
+        const timing_batch = engine_timing.beginBatch();
+        defer engine_timing.endBatch(timing_batch);
+        var timing = engine_timing.Series(enum { np_preflight, np_parent_state, np_materialize, np_stage_block }).begin();
         var block_scope = telemetry.BlockScope.begin(.engine_new_payload, block.header.number);
         block_scope.attach();
         defer block_scope.cancel();
@@ -4740,7 +4806,7 @@ pub const NodeRuntime = struct {
                         std.mem.eql(u8, &ch, &block.hash) and existing.header.number <= self.head_block_number
                     else
                         false;
-                    break :blk is_canonical_persisted or host.node.flat.layers.contains(block.hash);
+                    break :blk is_canonical_persisted or host.node.flat.hasTip(block.hash);
                 }
                 break :blk existing.header.number <= self.head_block_number;
             } else existing.header.number <= self.head_block_number;
@@ -4823,6 +4889,21 @@ pub const NodeRuntime = struct {
         defer if (comptime !light_only_build) prewarm_hints.deinit(self.allocator);
         const using_full = if (comptime full_node_enabled) self.full != null else false;
 
+        // Every helper task of this payload joins one work group on the shared
+        // worker budget. `close` runs after prewarming stops (deferred below),
+        // so no job outlives the payload.
+        var work_group: platform_mod.executor.WorkGroup = undefined;
+        var work_group_open = false;
+        if (comptime full_node_enabled) {
+            if (self.full) |host| {
+                work_group = host.exec.group();
+                work_group.enter();
+                work_group_open = true;
+            }
+        }
+        defer if (work_group_open) work_group.close();
+
+        timing.mark(.np_preflight);
         const t_replay = if (prof != null) telemetry.nowNs() else 0;
         var state_root_caches = block_builder.StateRootCaches{ .account_trie_cache = &self.engine_account_trie_cache };
         const sm = blk: {
@@ -4874,6 +4955,7 @@ pub const NodeRuntime = struct {
                 }
             }
         };
+        timing.mark(.np_parent_state);
         if (prof) |p| p.state_replay_ns +|= telemetry.elapsedNs(t_replay);
 
         var engine_recent_hashes: [256][32]u8 = undefined;
@@ -4886,46 +4968,79 @@ pub const NodeRuntime = struct {
             PrewarmTarget{ .rt = self, .hints = &prewarm_hints }
         else {};
 
-        _ = materializeImportedBlock(
-            self.allocator,
-            sm,
-            &self.blockchain,
-            &temp_receipt_index,
-            &temp_log_index,
-            self.chain_id,
-            self.hardfork_config,
-            self.blob_base_fee,
-            block,
-            .{
-                .backend = self.evm_backend,
-                .strict = true,
-                .validate_tx_chain_id = true,
-                .requests_hash = requests_hash,
-                .require_system_contracts = self.genesis_alloc_path != null,
-                .reusable_evm = &self.reusable_evm,
-                .pq_precompiles = self.post_quantum.enable_pq_precompiles,
-                .state_root_caches = state_root_caches,
-                .capture = &captured,
-                .precomputed_recent_hashes = precomputed_recent_hashes,
-                .prewarm_target = if (comptime light_only_build) {} else if (using_full) &prewarm_target else null,
-                .state_root_hook = if (comptime light_only_build) {} else if (comptime !full_node_enabled)
-                    null
-                else if (using_full)
-                    full_hook_ctx.hook()
-                else
-                    null,
-            },
-        ) catch |err| {
-            block_scope.cancel();
-            // Local faults (allocation, EVM setup, state backend) say nothing
-            // about the payload; caching them would make a valid block
-            // permanently INVALID. Surface them as internal errors instead.
-            if (!isDeterministicPayloadError(err)) return err;
-            log.warn(.rpc, "engine_new_payload_invalid block_number={} error={s}", .{ block.header.number, @errorName(err) });
-            try self.rememberInvalidEnginePayload(block.hash, parent.hash, @errorName(err));
-            return .{ .status = .invalid, .latest_valid_hash = parent.hash, .validation_error = @errorName(err) };
-        };
+        var speculation_target = self.engineSpeculationTarget(parent.hash);
+        var speculation_retried = false;
+        const speculation_accepted_before: u64 = if (comptime runtime_full_enabled)
+            self.speculation_totals.snapshot().accepted
+        else
+            0;
+        while (true) {
+            _ = materializeImportedBlock(
+                self.allocator,
+                sm,
+                &self.blockchain,
+                &temp_receipt_index,
+                &temp_log_index,
+                self.chain_id,
+                self.hardfork_config,
+                self.blob_base_fee,
+                block,
+                .{
+                    .backend = self.evm_backend,
+                    .strict = true,
+                    .validate_tx_chain_id = true,
+                    .requests_hash = requests_hash,
+                    .require_system_contracts = self.genesis_alloc_path != null,
+                    .reusable_evm = &self.reusable_evm,
+                    .pq_precompiles = self.post_quantum.enable_pq_precompiles,
+                    .state_root_caches = state_root_caches,
+                    .capture = &captured,
+                    .precomputed_recent_hashes = precomputed_recent_hashes,
+                    .prewarm_target = if (comptime light_only_build) {} else if (using_full) &prewarm_target else null,
+                    .speculation = speculation_target,
+                    .receipt_root_worker = &self.receipt_root_worker,
+                    .receipt_root_strategy = self.receipt_root_strategy,
+                    .work_group = if (work_group_open) &work_group else null,
+                    .state_root_hook = if (comptime light_only_build) {} else if (comptime !full_node_enabled)
+                        null
+                    else if (using_full)
+                        full_hook_ctx.hook()
+                    else
+                        null,
+                },
+            ) catch |err| {
+                // A verdict of INVALID must not rest on a speculative result. If
+                // any run was accepted for this payload, execute it again serially.
+                if (comptime runtime_full_enabled) {
+                    if (speculation_target != null and isDeterministicPayloadError(err) and
+                        self.speculation_totals.snapshot().accepted != speculation_accepted_before)
+                    {
+                        self.speculation_serial_retries += 1;
+                        runtime_full.stopPrewarm(self);
+                        prewarm_hints.deinit(self.allocator);
+                        speculation_target = null;
+                        speculation_retried = true;
+                        continue;
+                    }
+                }
+                block_scope.cancel();
+                // Local faults (allocation, EVM setup, state backend) say nothing
+                // about the payload; caching them would make a valid block
+                // permanently INVALID. Surface them as internal errors instead.
+                if (!isDeterministicPayloadError(err)) return err;
+                log.warn(.rpc, "engine_new_payload_invalid block_number={} error={s}", .{ block.header.number, @errorName(err) });
+                try self.rememberInvalidEnginePayload(block.hash, parent.hash, @errorName(err));
+                return .{ .status = .invalid, .latest_valid_hash = parent.hash, .validation_error = @errorName(err) };
+            };
+            break;
+        }
+        if (speculation_retried) {
+            self.speculation_divergences += 1;
+            // The serial retry validated a payload the speculative attempt failed.
+            log.err(.rpc, "speculation_divergence block_number={}", .{block.header.number});
+        }
 
+        timing.mark(.np_materialize);
         const t_persist = if (prof != null) telemetry.nowNs() else 0;
         var owned_body = try chain_import.cloneBlockBody(self.allocator, &block);
         owned_body.requests_hash = requests_hash;
@@ -4959,6 +5074,8 @@ pub const NodeRuntime = struct {
                     if (self.full) |host| host.node.attachStateManager(&self.state, host.node.head_hash);
                 }
                 if (prof) |p| p.persist_ns +|= telemetry.elapsedNs(t_persist);
+                timing.mark(.np_stage_block);
+                timing.emit("newPayload", block.header.number, block.hash);
                 logEnginePayloadExecuted(block);
                 block_scope.end(block.body.transactions.len, block.header.gas_used);
                 return .{ .status = .valid, .latest_valid_hash = block.hash };
@@ -4983,6 +5100,8 @@ pub const NodeRuntime = struct {
             .captured = captured,
         });
         if (prof) |p| p.persist_ns +|= telemetry.elapsedNs(t_persist);
+        timing.mark(.np_stage_block);
+        timing.emit("newPayload", block.header.number, block.hash);
         logEnginePayloadExecuted(block);
         block_scope.end(block.body.transactions.len, block.header.gas_used);
 
@@ -6052,6 +6171,19 @@ const MaterializeImportedBlockOptions = struct {
     prewarm_target: if (zevm_build_options.light_only_wasm) void else ?*PrewarmTarget = if (zevm_build_options.light_only_wasm) {} else null,
     /// Optional O(diff) state-root hook used by disk-backed `FullNode`.
     state_root_hook: if (zevm_build_options.light_only_wasm) void else ?block_builder.StateRootHook = if (zevm_build_options.light_only_wasm) {} else null,
+    /// The payload's work group on the shared worker budget. When set, the
+    /// transactions root runs as required work beside execution and advisory
+    /// prewarming stops before root hashing starts.
+    work_group: ?*platform_mod.executor.WorkGroup = null,
+    /// Optional selective speculative execution of the block's transactions.
+    speculation: if (runtime_full_enabled) ?import_speculation.Target else void =
+        if (runtime_full_enabled) null else {},
+    /// Where the caller keeps its receipt hashing worker. When set, a block
+    /// with at least `OVERLAP_MIN_TRANSACTIONS` transactions hashes its
+    /// receipts on that worker while later transactions execute. Null
+    /// hashes inline.
+    receipt_root_worker: ?*?*receipt_root_stream.Worker = null,
+    receipt_root_strategy: receipt_root_stream.Strategy = .overlapped,
 };
 
 fn materializeImportedChain(
@@ -6194,38 +6326,107 @@ fn materializeImportedBlock(
         for (receipts.items) |receipt| receipt.deinit(allocator);
         receipts.deinit(allocator);
     }
-
-    const recovery_exec = if (comptime !zevm_build_options.light_only_wasm and NodeRuntime.full_node_enabled)
-        if (options.prewarm_target) |pt| (if (pt.rt.full) |host| host.exec.executor() else null) else null
-    else
-        null;
-    var prepared = try PreparedTransactions.init(
-        allocator,
-        block,
-        options.allow_impersonated_legacy,
-        hardfork,
-        recovery_exec,
-    );
-    defer prepared.deinit(allocator);
-    if (comptime !zevm_build_options.light_only_wasm and NodeRuntime.full_node_enabled) {
-        if (options.prewarm_target) |pt| {
-            if (prepared.inputs.len > 0) {
-                const envs = allocator.alloc(tx_encoding.DecodedEnvelope, prepared.inputs.len) catch null;
-                if (envs) |slice| {
-                    defer allocator.free(slice);
-                    for (prepared.inputs, 0..) |inp, i| slice[i] = inp.decoded;
-                    const sender_count = if (prepared.recovery_failure) |f| f.index else prepared.inputs.len;
-                    pt.hints.* = prewarmer_mod.extractPreparedHints(
-                        pt.rt.allocator,
-                        &block,
-                        slice,
-                        prepared.senders[0..sender_count],
-                    ) catch .{};
-                    runtime_full.prewarmBlock(pt.rt, pt.hints.asHints());
-                }
+    // Declared after `receipts` so every exit, invalid blocks included,
+    // releases the worker before the receipts are freed.
+    var pooled_receipts = receipt_root_stream.Worker{};
+    defer pooled_receipts.deinit();
+    var receipt_stream = receipt_root_stream.ReceiptRootStream.init(allocator);
+    defer receipt_stream.deinit();
+    const stream_receipts = !options.replay_only and options.trace == null and
+        options.receipt_root_strategy != .whole_block;
+    const overlap_receipts = stream_receipts and options.receipt_root_strategy == .overlapped and
+        block.body.transactions.len >= receipt_root_stream.OVERLAP_MIN_TRANSACTIONS;
+    if (overlap_receipts) {
+        if (options.work_group) |group| {
+            if (group.exec.parallelism() > 1) _ = receipt_stream.attachGroup(&pooled_receipts, group, .{});
+        } else if (options.receipt_root_worker) |slot| {
+            if (receipt_root_stream.acquireWorker(allocator, slot)) |worker| {
+                _ = receipt_stream.attachWorker(worker, .{});
             }
         }
     }
+
+    const recovery_exec = if (comptime !zevm_build_options.light_only_wasm and NodeRuntime.full_node_enabled)
+        if (options.prewarm_target) |pt| (if (pt.rt.full) |host| host.exec else null) else null
+    else
+        null;
+    const prewarm_rt = prewarmRuntime(options);
+    const stage_group = if (options.strict) options.work_group else null;
+    var timing = engine_timing.Series(enum {
+        prepare_transactions,
+        join_planner_senders,
+        schedule_prewarm,
+        start_speculation,
+        ordered_transactions,
+        drain_helpers,
+        post_execution,
+        finish_receipts,
+        compute_state_root,
+        validate_commitments,
+        capture_indexes,
+    }).begin();
+    var stages = payload_stages.PayloadStages.init(block.body.transactions, stage_group);
+    defer stages.waitTransactionsRoot();
+    stages.begin(prewarm_rt);
+    const overlap = stages.overlapRequest();
+    var prepared = try PreparedTransactions.init(allocator, block, options, hardfork, recovery_exec, overlap);
+    // Deferred in reverse: stop recovery, drain the sender prefetch that
+    // reads `prepared.senders`, then free.
+    defer prepared.deinit(allocator);
+    defer if (prepared.overlapped != null) if (prewarm_rt) |rt| runtime_full.stopPrewarm(rt);
+    defer prepared.finishRecovery();
+    stages.recoveryStarted();
+    timing.mark(.prepare_transactions);
+    // The whole-block planners consume sender addresses. With chunked recovery
+    // those addresses become readable only after their jobs publish a result.
+    var ready_senders = prepared.readySenderCount();
+    if (comptime runtime_full_enabled) {
+        var planning = if (options.speculation) |target|
+            options.trace == null and target.options.workerCount(target.exec.parallelism()) > 0
+        else
+            false;
+        if (comptime runtime_full.lookahead_supported) {
+            if (options.prewarm_target) |pt| if (pt.rt.full) |host| {
+                planning = planning or (host.node.lookahead.options.enabled and host.exec.parallelism() > 1);
+            };
+        }
+        if (planning) if (prepared.overlapped) |recovery| {
+            const joined = if (active_prof != null) telemetry.nowNs() else 0;
+            prepared.recovery_failure = recovery.waitForSenders();
+            if (active_prof) |p| p.sig_recovery_ns +|= telemetry.elapsedNs(joined);
+            if (prepared.recovery_failure) |failure| {
+                if (failure.err == error.OutOfMemory) return error.OutOfMemory;
+            }
+            ready_senders = if (prepared.recovery_failure) |failure| failure.index else prepared.inputs.len;
+        };
+    }
+    timing.mark(.join_planner_senders);
+    if (comptime !zevm_build_options.light_only_wasm) startBlockPrewarm(allocator, options, &block, &prepared, ready_senders, &adapter);
+    timing.mark(.schedule_prewarm);
+    // Speculative runs read parent state on worker threads until `end`, which
+    // must come before the block's layer is built or committed.
+    var speculative: if (runtime_full_enabled) ?*import_speculation.BlockSpeculation else void =
+        if (runtime_full_enabled) null else {};
+    if (comptime runtime_full_enabled) {
+        if (options.speculation) |target| if (options.trace == null) {
+            speculative = import_speculation.BlockSpeculation.begin(allocator, target, .{
+                .block_ctx = block_ctx,
+                .hardfork = hardfork,
+                .backend = options.backend,
+                .pq_precompiles = options.pq_precompiles,
+                .decoded = prepared.inputs,
+                .senders = prepared.senders,
+                .senders_recovered = ready_senders == prepared.senders.len,
+                .transactions = block.body.transactions,
+                .track_touched = preserved_empty_accounts != null,
+                .ordered = sm,
+            });
+        };
+    }
+    defer if (comptime runtime_full_enabled) {
+        if (speculative) |running| running.end();
+    };
+    timing.mark(.start_speculation);
     const original_receipts = if (options.source_receipts) |source| source.getByBlockHash(block.hash) else null;
     const max_block_blob_gas: ?u64 = if (hardfork.isAtLeast(.CANCUN))
         blob_fee.blobParamsForFork(hardfork_config, hardfork, block.header.timestamp).max_blob_gas
@@ -6236,6 +6437,9 @@ fn materializeImportedBlock(
     var next_log_index: u32 = 0;
     for (block.body.transactions, 0..) |transaction_data, tx_index| {
         const t_dec = if (active_prof != null) telemetry.nowNs() else 0;
+        if (comptime !zevm_build_options.light_only_wasm and NodeRuntime.full_node_enabled) {
+            if (options.prewarm_target) |pt| runtime_full.lookaheadAdvance(pt.rt, tx_index);
+        }
         if (prepared.decodeErrorAt(tx_index)) |err| return err;
         const decoded = prepared.inputs[tx_index].decoded;
         const impersonated_legacy = !prepared.inputs[tx_index].recover;
@@ -6247,7 +6451,7 @@ fn materializeImportedBlock(
         const tx = tx_encoding.envelopeToLegacyLikeTx(decoded);
         if (active_prof) |p| p.tx_decode_ns +|= telemetry.elapsedNs(t_dec);
 
-        if (prepared.recoveryErrorAt(tx_index)) |err| return err;
+        if (prepared.recoveryErrorAt(tx_index, active_prof)) |err| return err;
         const sender = if (impersonated_legacy) sender: {
             if (original_receipts) |original| {
                 if (tx_index < original.len) break :sender original[tx_index].sender;
@@ -6276,34 +6480,40 @@ fn materializeImportedBlock(
         defer allocator.free(output);
         if (trace_this) if (options.trace.?.prepare) |prepare| try prepare(options.trace.?.context, sm);
         const inspector = if (trace_this) options.trace.?.begin(options.trace.?.context) else null;
-        var receipt = try tx_processor.processTransactionWithOptions(
+        var tx_options = imported_tx_options.build(decoded, .{
+            .block_ctx = block_ctx,
+            .hardfork = hardfork,
+            .backend = options.backend,
+            .pq_precompiles = options.pq_precompiles,
+            .access_list = access_list,
+            .blob_versioned_hashes = blob_versioned_hashes,
+            .tx_hash = canonical_tx_hash,
+        });
+        tx_options.inspector = inspector;
+        tx_options.capture_output = if (trace_this) &output else null;
+        tx_options.remaining_block_gas = remaining_block_gas;
+        tx_options.remaining_block_blob_gas = remaining_block_blob_gas;
+        tx_options.touched_accounts = if (preserved_empty_accounts != null) &touched_accounts else null;
+        tx_options.reusable_evm = options.reusable_evm;
+        const accepted_receipt: ?primitives.Receipt.Receipt = if (comptime !runtime_full_enabled)
+            null
+        else if (speculative) |running|
+            running.accept(tx_index, sm, &adapter, .{
+                .tx_gas_limit = tx.gas_limit,
+                .remaining_gas = remaining_block_gas,
+                .remaining_blob_gas = remaining_block_blob_gas,
+                .touched = tx_options.touched_accounts,
+            })
+        else
+            null;
+        var receipt = accepted_receipt orelse try tx_processor.processTransactionWithOptions(
             allocator,
             sm,
             adapter.hostInterface(),
             sender,
             tx,
             block_ctx,
-            .{
-                .backend = options.backend,
-                .inspector = inspector,
-                .capture_output = if (trace_this) &output else null,
-                .access_list = access_list,
-                .receipt_type = tx_encoding.envelopeReceiptType(decoded),
-                .max_fee_per_gas = tx_encoding.envelopeMaxFeePerGas(decoded),
-                .max_priority_fee_per_gas = tx_encoding.envelopeMaxPriorityFeePerGas(decoded),
-                .authorization_list = tx_encoding.envelopeAuthorizationList(decoded),
-                .blob_gas_used = tx_encoding.envelopeBlobGasUsed(decoded),
-                .blob_gas_price = if (tx_encoding.envelopeBlobGasUsed(decoded) != null) block_ctx.blob_base_fee else null,
-                .max_fee_per_blob_gas = tx_encoding.envelopeMaxFeePerBlobGas(decoded),
-                .blob_versioned_hashes = blob_versioned_hashes,
-                .hardfork_override = hardfork,
-                .remaining_block_gas = remaining_block_gas,
-                .remaining_block_blob_gas = remaining_block_blob_gas,
-                .canonical_tx_hash = canonical_tx_hash,
-                .touched_accounts = if (preserved_empty_accounts != null) &touched_accounts else null,
-                .reusable_evm = options.reusable_evm,
-                .pq_precompiles = options.pq_precompiles,
-            },
+            tx_options,
         );
         var receipt_owned = true;
         errdefer if (receipt_owned) receipt.deinit(allocator);
@@ -6356,7 +6566,25 @@ fn materializeImportedBlock(
 
         try receipts.append(allocator, receipt);
         receipt_owned = false;
+        // The transaction is accepted: its receipt is final and in order.
+        if (stream_receipts) {
+            const t_accept = if (active_prof != null) telemetry.nowNs() else 0;
+            try receipt_stream.accept(tx_index, &receipts.items[receipts.items.len - 1]);
+            if (active_prof) |p| p.receipts_root_ns +|= telemetry.elapsedNs(t_accept);
+        }
     }
+
+    timing.mark(.ordered_transactions);
+    if (comptime runtime_full_enabled) {
+        if (speculative) |running| running.end();
+        speculative = null;
+    }
+    // Execution has read every key prewarming could help with. Stop it so
+    // root hashing gets the whole worker budget.
+    if (prewarm_rt) |rt| runtime_full.stopPrewarm(rt);
+    // No more receipts: the worker hashes the tail during the steps below.
+    receipt_stream.seal();
+    timing.mark(.drain_helpers);
 
     // EIP-4895 withdrawals and pre-Merge rewards settle before the Prague
     // EIP-7002/7251 dequeue system calls, matching execution-specs ordering.
@@ -6419,13 +6647,22 @@ fn materializeImportedBlock(
         return .{ .transaction_count = block.body.transactions.len };
     }
 
+    timing.mark(.post_execution);
     const t_rcpt = if (active_prof != null) telemetry.nowNs() else 0;
-    const receipts_root = try block_builder.computeReceiptsRoot(allocator, receipts.items);
+    // A traced replay that ran past its last traced transaction, or a
+    // `whole_block` import, did not stream.
+    const receipts_root, const logs_bloom = if (stream_receipts) streamed: {
+        const streamed = try receipt_stream.finishChecked(receipts.items);
+        break :streamed .{ streamed.receipts_root, streamed.logs_bloom };
+    } else .{
+        try block_builder.computeReceiptsRoot(allocator, receipts.items),
+        block_builder.aggregateLogsBloom(receipts.items),
+    };
     stats.receipt_root_mismatch = !std.mem.eql(u8, &receipts_root, &block.header.receipts_root);
-    const logs_bloom = block_builder.aggregateLogsBloom(receipts.items);
     stats.logs_bloom_mismatch = !std.mem.eql(u8, &logs_bloom, &block.header.logs_bloom);
     if (active_prof) |p| p.receipts_root_ns +|= telemetry.elapsedNs(t_rcpt);
 
+    timing.mark(.finish_receipts);
     const stor_before = if (active_prof) |p| p.storage_roots_ns else 0;
     const t_sr = if (active_prof != null) telemetry.nowNs() else 0;
     const state_root = if (!zevm_build_options.light_only_wasm and options.state_root_hook != null)
@@ -6439,6 +6676,7 @@ fn materializeImportedBlock(
     }
     stats.state_root_mismatch = !std.mem.eql(u8, &state_root, &block.header.state_root);
 
+    timing.mark(.compute_state_root);
     const t_val = if (active_prof != null) telemetry.nowNs() else 0;
     if (options.strict) {
         const parent = blockchain.getBlockLocal(block.header.parent_hash) orelse return error.MissingParentBlock;
@@ -6450,6 +6688,7 @@ fn materializeImportedBlock(
             .transaction_envelopes = block.body.transactions,
             .receipts = receipts.items,
             .precomputed_receipts_root = receipts_root,
+            .precomputed_transactions_root = try stages.takeTransactionsRoot(),
             .precomputed_logs_bloom = logs_bloom,
             .withdrawals = block.body.withdrawals,
             .state_root = state_root,
@@ -6487,6 +6726,7 @@ fn materializeImportedBlock(
         if (stats.receipt_root_mismatch or stats.logs_bloom_mismatch) return error.ChainRlpCommitmentMismatch;
     }
 
+    timing.mark(.validate_commitments);
     const t_idx = if (active_prof != null) telemetry.nowNs() else 0;
     if (options.capture) |out| {
         try captureImportedBlock(allocator, sm, journal_marks, &receipts, out);
@@ -6499,9 +6739,41 @@ fn materializeImportedBlock(
     sm.commit();
     committed = true;
     if (active_prof) |p| p.persist_ns +|= telemetry.elapsedNs(t_idx);
+    timing.mark(.capture_indexes);
+    timing.emit(if (prof) |p| if (p.kind == .engine_new_payload) "newPayload" else p.kind.name() else "materializeBlock", block.header.number, block.hash);
     local_scope.end(block.body.transactions.len, cumulative_gas_used);
 
     return stats;
+}
+
+/// The runtime whose full-node host prewarms this import, if any.
+fn prewarmRuntime(options: MaterializeImportedBlockOptions) ?*NodeRuntime {
+    if (comptime zevm_build_options.light_only_wasm) return null;
+    const target = options.prewarm_target orelse return null;
+    return target.rt;
+}
+
+/// Starts advisory prefetch of the accounts and slots the block names:
+/// recipients, access lists, withdrawals, and the senders already recovered.
+fn startBlockPrewarm(
+    allocator: std.mem.Allocator,
+    options: MaterializeImportedBlockOptions,
+    block: *const primitives.Block.Block,
+    prepared: *const PreparedTransactions,
+    ready_senders: usize,
+    adapter: *host_adapter.HostAdapter,
+) void {
+    if (comptime zevm_build_options.light_only_wasm or !NodeRuntime.full_node_enabled) return;
+    const target = options.prewarm_target orelse return;
+    if (prepared.inputs.len == 0) return;
+    const envelopes = allocator.alloc(tx_encoding.DecodedEnvelope, prepared.inputs.len) catch return;
+    defer allocator.free(envelopes);
+    for (prepared.inputs, envelopes) |input, *envelope| envelope.* = input.decoded;
+    const senders = prepared.senders[0..ready_senders];
+    target.hints.* = prewarmer_mod.extractPreparedHints(target.rt.allocator, block, envelopes, senders) catch .{};
+    runtime_full.prewarmBlock(target.rt, target.hints.asHints());
+    runtime_full.lookaheadBegin(target.rt, allocator, envelopes, senders);
+    adapter.storage_observer = runtime_full.lookaheadObserver(target.rt);
 }
 
 /// A block's transactions, decoded and sender-recovered before execution.
@@ -6516,14 +6788,19 @@ const PreparedTransactions = struct {
     /// Error decoding transaction `inputs.len`, when decoding stopped early.
     decode_error: ?anyerror,
     recovery_failure: ?sender_recovery.Failure,
+    /// Set when recovery overlaps execution: `senders[i]` is valid only
+    /// after `recoveryErrorAt(i)` returned.
+    overlapped: ?*sender_recovery.Overlapped = null,
 
     fn init(
         allocator: std.mem.Allocator,
         block: primitives.Block.Block,
-        allow_impersonated_legacy: bool,
+        options: MaterializeImportedBlockOptions,
         hardfork: primitives.Hardfork,
         recovery_exec: ?@import("../platform/executor.zig").Executor,
+        overlap: ?sender_recovery.Overlapped.Request,
     ) !PreparedTransactions {
+        const allow_impersonated_legacy = options.allow_impersonated_legacy;
         const transactions = block.body.transactions;
         const inputs = try allocator.alloc(sender_recovery.Input, transactions.len);
         var decoded_count: usize = 0;
@@ -6533,6 +6810,7 @@ const PreparedTransactions = struct {
         }
         const senders = try allocator.alloc(primitives.Address, transactions.len);
         errdefer allocator.free(senders);
+        @memset(senders, primitives.Address{ .bytes = [_]u8{0} ** 20 });
 
         const prof = telemetry.currentBlockProfile();
         const t_dec = if (prof != null) telemetry.nowNs() else 0;
@@ -6549,6 +6827,24 @@ const PreparedTransactions = struct {
         if (prof) |p| p.tx_decode_ns +|= telemetry.elapsedNs(t_dec);
 
         const t_sig = if (prof != null) telemetry.nowNs() else 0;
+        const may_overlap = comptime sender_recovery.threads_available;
+        if (overlap) |request| if (may_overlap and decoded_count >= sender_recovery.PARALLEL_THRESHOLD) {
+            request.state.start(
+                request.group,
+                inputs[0..decoded_count],
+                hardfork,
+                senders[0..decoded_count],
+                request.hook,
+            );
+            if (prof) |p| p.sig_recovery_ns +|= telemetry.elapsedNs(t_sig);
+            return .{
+                .inputs = inputs[0..decoded_count],
+                .senders = senders,
+                .decode_error = decode_error,
+                .recovery_failure = null,
+                .overlapped = request.state,
+            };
+        };
         const failure = sender_recovery.recoverSendersWithExecutor(
             allocator,
             inputs[0..decoded_count],
@@ -6567,7 +6863,21 @@ const PreparedTransactions = struct {
         };
     }
 
+    /// Stops overlapped recovery and waits for its chunks. Runs before
+    /// `deinit` and before anything that reads `senders` is released.
+    fn finishRecovery(self: *PreparedTransactions) void {
+        if (self.overlapped) |recovery| recovery.finish();
+    }
+
+    /// Leading senders that are valid now. Overlapped recovery reports none:
+    /// its senders are prefetched chunk by chunk (`payload_stages.SenderPrewarm`).
+    fn readySenderCount(self: *const PreparedTransactions) usize {
+        if (self.overlapped != null) return 0;
+        return if (self.recovery_failure) |f| f.index else self.inputs.len;
+    }
+
     fn deinit(self: *PreparedTransactions, allocator: std.mem.Allocator) void {
+        std.debug.assert(self.overlapped == null or self.overlapped.?.stop.load(.acquire));
         const capacity = self.senders.len;
         for (self.inputs) |*input| input.decoded.deinit(allocator);
         allocator.free(self.inputs.ptr[0..capacity]);
@@ -6580,7 +6890,16 @@ const PreparedTransactions = struct {
         return self.decode_error;
     }
 
-    fn recoveryErrorAt(self: *const PreparedTransactions, index: usize) ?anyerror {
+    /// The recovery error of transaction `index`, if any. With overlapped
+    /// recovery this waits for the sender and charges the wait to `prof`.
+    fn recoveryErrorAt(self: *const PreparedTransactions, index: usize, prof: ?*telemetry.BlockStageProfile) ?anyerror {
+        if (self.overlapped) |recovery| {
+            const started = if (prof != null) telemetry.nowNs() else 0;
+            defer if (prof) |p| {
+                p.sig_recovery_ns +|= telemetry.elapsedNs(started);
+            };
+            return recovery.errorAt(index);
+        }
         const failure = self.recovery_failure orelse return null;
         std.debug.assert(index <= failure.index);
         return if (failure.index == index) failure.err else null;

@@ -1,0 +1,697 @@
+{
+  "binarySha256": "d5f12f990b28ef31f3ba7dd3dac657772432e1aed82de038a6ca37508a2e14ba",
+  "cpus": [
+    42,
+    43
+  ],
+  "runs": [
+    {
+      "round": 0,
+      "policy": "off",
+      "result": {
+        "engine": "guillotine",
+        "threads": 1,
+        "jit": false,
+        "reexecutions": 0,
+        "start_block": 26498000,
+        "end_block": 26498099,
+        "blocks": 100,
+        "transactions": 29560,
+        "exact_matches": 29560,
+        "status_matches": 29560,
+        "gas_matches": 29560,
+        "actual_gas_total": 2973053521,
+        "expected_gas_total": 2973053521,
+        "cold_ms": 1357.76,
+        "realistic_warm_ms": 653.61,
+        "realistic_warm_gas": 1468977152,
+        "realistic_warm_mgas": 2247.5,
+        "warm_median_ms": 1282.63,
+        "warm_mean_ms": 1282.63,
+        "warm_min_ms": 1282.63,
+        "ms_per_block": 12.83,
+        "mgas_per_sec": 2317.93,
+        "txs_per_sec": 23046.3
+      },
+      "passes": [
+        {
+          "elapsedNs": 1357757550,
+          "processCpuNs": 1357751055,
+          "codegenCpuNs": 0,
+          "compileCalls": 0
+        },
+        {
+          "elapsedNs": 1282634748,
+          "processCpuNs": 1282584263,
+          "codegenCpuNs": 0,
+          "compileCalls": 0
+        }
+      ]
+    },
+    {
+      "round": 0,
+      "policy": "sync",
+      "result": {
+        "engine": "guillotine",
+        "threads": 1,
+        "jit": true,
+        "reexecutions": 0,
+        "start_block": 26498000,
+        "end_block": 26498099,
+        "blocks": 100,
+        "transactions": 29560,
+        "exact_matches": 29560,
+        "status_matches": 29560,
+        "gas_matches": 29560,
+        "actual_gas_total": 2973053521,
+        "expected_gas_total": 2973053521,
+        "cold_ms": 1313.15,
+        "realistic_warm_ms": 622.99,
+        "realistic_warm_gas": 1468977152,
+        "realistic_warm_mgas": 2358.0,
+        "warm_median_ms": 1181.05,
+        "warm_mean_ms": 1181.05,
+        "warm_min_ms": 1181.05,
+        "ms_per_block": 11.81,
+        "mgas_per_sec": 2517.29,
+        "txs_per_sec": 25028.5
+      },
+      "passes": [
+        {
+          "elapsedNs": 1313150022,
+          "processCpuNs": 1313081594,
+          "codegenCpuNs": 21125191,
+          "compileCalls": 39
+        },
+        {
+          "elapsedNs": 1181052771,
+          "processCpuNs": 1181039752,
+          "codegenCpuNs": 1814231,
+          "compileCalls": 4
+        }
+      ]
+    },
+    {
+      "round": 0,
+      "policy": "bg1",
+      "result": {
+        "engine": "guillotine",
+        "threads": 1,
+        "jit": true,
+        "reexecutions": 0,
+        "start_block": 26498000,
+        "end_block": 26498099,
+        "blocks": 100,
+        "transactions": 29560,
+        "exact_matches": 29560,
+        "status_matches": 29560,
+        "gas_matches": 29560,
+        "actual_gas_total": 2973053521,
+        "expected_gas_total": 2973053521,
+        "cold_ms": 1301.59,
+        "realistic_warm_ms": 605.93,
+        "realistic_warm_gas": 1468977152,
+        "realistic_warm_mgas": 2424.3,
+        "warm_median_ms": 1136.33,
+        "warm_mean_ms": 1136.33,
+        "warm_min_ms": 1136.33,
+        "ms_per_block": 11.36,
+        "mgas_per_sec": 2616.36,
+        "txs_per_sec": 26013.5
+      },
+      "passes": [
+        {
+          "elapsedNs": 1301592008,
+          "processCpuNs": 1894296645,
+          "codegenCpuNs": 518534888,
+          "compileCalls": 969
+        },
+        {
+          "elapsedNs": 1136333099,
+          "processCpuNs": 1317525852,
+          "codegenCpuNs": 158588957,
+          "compileCalls": 249
+        }
+      ]
+    },
+    {
+      "round": 0,
+      "policy": "bg1-same-threshold",
+      "result": {
+        "engine": "guillotine",
+        "threads": 1,
+        "jit": true,
+        "reexecutions": 0,
+        "start_block": 26498000,
+        "end_block": 26498099,
+        "blocks": 100,
+        "transactions": 29560,
+        "exact_matches": 29560,
+        "status_matches": 29560,
+        "gas_matches": 29560,
+        "actual_gas_total": 2973053521,
+        "expected_gas_total": 2973053521,
+        "cold_ms": 1302.18,
+        "realistic_warm_ms": 624.72,
+        "realistic_warm_gas": 1468977152,
+        "realistic_warm_mgas": 2351.4,
+        "warm_median_ms": 1204.9,
+        "warm_mean_ms": 1204.9,
+        "warm_min_ms": 1204.9,
+        "ms_per_block": 12.05,
+        "mgas_per_sec": 2467.48,
+        "txs_per_sec": 24533.2
+      },
+      "passes": [
+        {
+          "elapsedNs": 1302178875,
+          "processCpuNs": 1326575791,
+          "codegenCpuNs": 21157509,
+          "compileCalls": 41
+        },
+        {
+          "elapsedNs": 1204896542,
+          "processCpuNs": 1218358087,
+          "codegenCpuNs": 11754542,
+          "compileCalls": 30
+        }
+      ]
+    },
+    {
+      "round": 1,
+      "policy": "sync",
+      "result": {
+        "engine": "guillotine",
+        "threads": 1,
+        "jit": true,
+        "reexecutions": 0,
+        "start_block": 26498000,
+        "end_block": 26498099,
+        "blocks": 100,
+        "transactions": 29560,
+        "exact_matches": 29560,
+        "status_matches": 29560,
+        "gas_matches": 29560,
+        "actual_gas_total": 2973053521,
+        "expected_gas_total": 2973053521,
+        "cold_ms": 1310.25,
+        "realistic_warm_ms": 620.33,
+        "realistic_warm_gas": 1468977152,
+        "realistic_warm_mgas": 2368.1,
+        "warm_median_ms": 1181.46,
+        "warm_mean_ms": 1181.46,
+        "warm_min_ms": 1181.46,
+        "ms_per_block": 11.81,
+        "mgas_per_sec": 2516.42,
+        "txs_per_sec": 25019.9
+      },
+      "passes": [
+        {
+          "elapsedNs": 1310254127,
+          "processCpuNs": 1310238755,
+          "codegenCpuNs": 20981299,
+          "compileCalls": 39
+        },
+        {
+          "elapsedNs": 1181460993,
+          "processCpuNs": 1181447590,
+          "codegenCpuNs": 2774157,
+          "compileCalls": 7
+        }
+      ]
+    },
+    {
+      "round": 1,
+      "policy": "bg1",
+      "result": {
+        "engine": "guillotine",
+        "threads": 1,
+        "jit": true,
+        "reexecutions": 0,
+        "start_block": 26498000,
+        "end_block": 26498099,
+        "blocks": 100,
+        "transactions": 29560,
+        "exact_matches": 29560,
+        "status_matches": 29560,
+        "gas_matches": 29560,
+        "actual_gas_total": 2973053521,
+        "expected_gas_total": 2973053521,
+        "cold_ms": 1279.12,
+        "realistic_warm_ms": 595.24,
+        "realistic_warm_gas": 1468977152,
+        "realistic_warm_mgas": 2467.9,
+        "warm_median_ms": 1108.86,
+        "warm_mean_ms": 1108.86,
+        "warm_min_ms": 1108.86,
+        "ms_per_block": 11.09,
+        "mgas_per_sec": 2681.17,
+        "txs_per_sec": 26657.9
+      },
+      "passes": [
+        {
+          "elapsedNs": 1279117051,
+          "processCpuNs": 1879623906,
+          "codegenCpuNs": 525508756,
+          "compileCalls": 965
+        },
+        {
+          "elapsedNs": 1108862659,
+          "processCpuNs": 1277530312,
+          "codegenCpuNs": 147453926,
+          "compileCalls": 232
+        }
+      ]
+    },
+    {
+      "round": 1,
+      "policy": "bg1-same-threshold",
+      "result": {
+        "engine": "guillotine",
+        "threads": 1,
+        "jit": true,
+        "reexecutions": 0,
+        "start_block": 26498000,
+        "end_block": 26498099,
+        "blocks": 100,
+        "transactions": 29560,
+        "exact_matches": 29560,
+        "status_matches": 29560,
+        "gas_matches": 29560,
+        "actual_gas_total": 2973053521,
+        "expected_gas_total": 2973053521,
+        "cold_ms": 1272.73,
+        "realistic_warm_ms": 609.12,
+        "realistic_warm_gas": 1468977152,
+        "realistic_warm_mgas": 2411.6,
+        "warm_median_ms": 1161.57,
+        "warm_mean_ms": 1161.57,
+        "warm_min_ms": 1161.57,
+        "ms_per_block": 11.62,
+        "mgas_per_sec": 2559.52,
+        "txs_per_sec": 25448.4
+      },
+      "passes": [
+        {
+          "elapsedNs": 1272729627,
+          "processCpuNs": 1298308950,
+          "codegenCpuNs": 22273040,
+          "compileCalls": 46
+        },
+        {
+          "elapsedNs": 1161568161,
+          "processCpuNs": 1169238243,
+          "codegenCpuNs": 6639300,
+          "compileCalls": 23
+        }
+      ]
+    },
+    {
+      "round": 1,
+      "policy": "off",
+      "result": {
+        "engine": "guillotine",
+        "threads": 1,
+        "jit": false,
+        "reexecutions": 0,
+        "start_block": 26498000,
+        "end_block": 26498099,
+        "blocks": 100,
+        "transactions": 29560,
+        "exact_matches": 29560,
+        "status_matches": 29560,
+        "gas_matches": 29560,
+        "actual_gas_total": 2973053521,
+        "expected_gas_total": 2973053521,
+        "cold_ms": 1346.22,
+        "realistic_warm_ms": 646.52,
+        "realistic_warm_gas": 1468977152,
+        "realistic_warm_mgas": 2272.1,
+        "warm_median_ms": 1269.86,
+        "warm_mean_ms": 1269.86,
+        "warm_min_ms": 1269.86,
+        "ms_per_block": 12.7,
+        "mgas_per_sec": 2341.25,
+        "txs_per_sec": 23278.2
+      },
+      "passes": [
+        {
+          "elapsedNs": 1346223805,
+          "processCpuNs": 1346218305,
+          "codegenCpuNs": 0,
+          "compileCalls": 0
+        },
+        {
+          "elapsedNs": 1269859946,
+          "processCpuNs": 1269843826,
+          "codegenCpuNs": 0,
+          "compileCalls": 0
+        }
+      ]
+    },
+    {
+      "round": 2,
+      "policy": "bg1",
+      "result": {
+        "engine": "guillotine",
+        "threads": 1,
+        "jit": true,
+        "reexecutions": 0,
+        "start_block": 26498000,
+        "end_block": 26498099,
+        "blocks": 100,
+        "transactions": 29560,
+        "exact_matches": 29560,
+        "status_matches": 29560,
+        "gas_matches": 29560,
+        "actual_gas_total": 2973053521,
+        "expected_gas_total": 2973053521,
+        "cold_ms": 1327.68,
+        "realistic_warm_ms": 617.45,
+        "realistic_warm_gas": 1468977152,
+        "realistic_warm_mgas": 2379.1,
+        "warm_median_ms": 1173.84,
+        "warm_mean_ms": 1173.84,
+        "warm_min_ms": 1173.84,
+        "ms_per_block": 11.74,
+        "mgas_per_sec": 2532.76,
+        "txs_per_sec": 25182.3
+      },
+      "passes": [
+        {
+          "elapsedNs": 1327677959,
+          "processCpuNs": 1941526967,
+          "codegenCpuNs": 538861244,
+          "compileCalls": 995
+        },
+        {
+          "elapsedNs": 1173840413,
+          "processCpuNs": 1350241455,
+          "codegenCpuNs": 154493281,
+          "compileCalls": 248
+        }
+      ]
+    },
+    {
+      "round": 2,
+      "policy": "bg1-same-threshold",
+      "result": {
+        "engine": "guillotine",
+        "threads": 1,
+        "jit": true,
+        "reexecutions": 0,
+        "start_block": 26498000,
+        "end_block": 26498099,
+        "blocks": 100,
+        "transactions": 29560,
+        "exact_matches": 29560,
+        "status_matches": 29560,
+        "gas_matches": 29560,
+        "actual_gas_total": 2973053521,
+        "expected_gas_total": 2973053521,
+        "cold_ms": 1266.83,
+        "realistic_warm_ms": 607.24,
+        "realistic_warm_gas": 1468977152,
+        "realistic_warm_mgas": 2419.1,
+        "warm_median_ms": 1165.49,
+        "warm_mean_ms": 1165.49,
+        "warm_min_ms": 1165.49,
+        "ms_per_block": 11.65,
+        "mgas_per_sec": 2550.9,
+        "txs_per_sec": 25362.7
+      },
+      "passes": [
+        {
+          "elapsedNs": 1266831676,
+          "processCpuNs": 1292698798,
+          "codegenCpuNs": 22651425,
+          "compileCalls": 43
+        },
+        {
+          "elapsedNs": 1165492801,
+          "processCpuNs": 1169894710,
+          "codegenCpuNs": 4020631,
+          "compileCalls": 10
+        }
+      ]
+    },
+    {
+      "round": 2,
+      "policy": "off",
+      "result": {
+        "engine": "guillotine",
+        "threads": 1,
+        "jit": false,
+        "reexecutions": 0,
+        "start_block": 26498000,
+        "end_block": 26498099,
+        "blocks": 100,
+        "transactions": 29560,
+        "exact_matches": 29560,
+        "status_matches": 29560,
+        "gas_matches": 29560,
+        "actual_gas_total": 2973053521,
+        "expected_gas_total": 2973053521,
+        "cold_ms": 1416.03,
+        "realistic_warm_ms": 698.48,
+        "realistic_warm_gas": 1468977152,
+        "realistic_warm_mgas": 2103.1,
+        "warm_median_ms": 1370.94,
+        "warm_mean_ms": 1370.94,
+        "warm_min_ms": 1370.94,
+        "ms_per_block": 13.71,
+        "mgas_per_sec": 2168.63,
+        "txs_per_sec": 21561.9
+      },
+      "passes": [
+        {
+          "elapsedNs": 1416028442,
+          "processCpuNs": 1415751853,
+          "codegenCpuNs": 0,
+          "compileCalls": 0
+        },
+        {
+          "elapsedNs": 1370936336,
+          "processCpuNs": 1370850131,
+          "codegenCpuNs": 0,
+          "compileCalls": 0
+        }
+      ]
+    },
+    {
+      "round": 2,
+      "policy": "sync",
+      "result": {
+        "engine": "guillotine",
+        "threads": 1,
+        "jit": true,
+        "reexecutions": 0,
+        "start_block": 26498000,
+        "end_block": 26498099,
+        "blocks": 100,
+        "transactions": 29560,
+        "exact_matches": 29560,
+        "status_matches": 29560,
+        "gas_matches": 29560,
+        "actual_gas_total": 2973053521,
+        "expected_gas_total": 2973053521,
+        "cold_ms": 1312.78,
+        "realistic_warm_ms": 622.32,
+        "realistic_warm_gas": 1468977152,
+        "realistic_warm_mgas": 2360.5,
+        "warm_median_ms": 1180.99,
+        "warm_mean_ms": 1180.99,
+        "warm_min_ms": 1180.99,
+        "ms_per_block": 11.81,
+        "mgas_per_sec": 2517.42,
+        "txs_per_sec": 25029.8
+      },
+      "passes": [
+        {
+          "elapsedNs": 1312775987,
+          "processCpuNs": 1312487269,
+          "codegenCpuNs": 21138157,
+          "compileCalls": 40
+        },
+        {
+          "elapsedNs": 1180994290,
+          "processCpuNs": 1180921069,
+          "codegenCpuNs": 1852313,
+          "compileCalls": 4
+        }
+      ]
+    },
+    {
+      "round": 3,
+      "policy": "bg1-same-threshold",
+      "result": {
+        "engine": "guillotine",
+        "threads": 1,
+        "jit": true,
+        "reexecutions": 0,
+        "start_block": 26498000,
+        "end_block": 26498099,
+        "blocks": 100,
+        "transactions": 29560,
+        "exact_matches": 29560,
+        "status_matches": 29560,
+        "gas_matches": 29560,
+        "actual_gas_total": 2973053521,
+        "expected_gas_total": 2973053521,
+        "cold_ms": 1270.16,
+        "realistic_warm_ms": 609.05,
+        "realistic_warm_gas": 1468977152,
+        "realistic_warm_mgas": 2411.9,
+        "warm_median_ms": 1171.11,
+        "warm_mean_ms": 1171.11,
+        "warm_min_ms": 1171.11,
+        "ms_per_block": 11.71,
+        "mgas_per_sec": 2538.66,
+        "txs_per_sec": 25241.0
+      },
+      "passes": [
+        {
+          "elapsedNs": 1270162061,
+          "processCpuNs": 1294346039,
+          "codegenCpuNs": 21234621,
+          "compileCalls": 39
+        },
+        {
+          "elapsedNs": 1171112764,
+          "processCpuNs": 1181253643,
+          "codegenCpuNs": 8924192,
+          "compileCalls": 22
+        }
+      ]
+    },
+    {
+      "round": 3,
+      "policy": "off",
+      "result": {
+        "engine": "guillotine",
+        "threads": 1,
+        "jit": false,
+        "reexecutions": 0,
+        "start_block": 26498000,
+        "end_block": 26498099,
+        "blocks": 100,
+        "transactions": 29560,
+        "exact_matches": 29560,
+        "status_matches": 29560,
+        "gas_matches": 29560,
+        "actual_gas_total": 2973053521,
+        "expected_gas_total": 2973053521,
+        "cold_ms": 1396.98,
+        "realistic_warm_ms": 660.81,
+        "realistic_warm_gas": 1468977152,
+        "realistic_warm_mgas": 2223.0,
+        "warm_median_ms": 1295.2,
+        "warm_mean_ms": 1295.2,
+        "warm_min_ms": 1295.2,
+        "ms_per_block": 12.95,
+        "mgas_per_sec": 2295.43,
+        "txs_per_sec": 22822.7
+      },
+      "passes": [
+        {
+          "elapsedNs": 1396976972,
+          "processCpuNs": 1396785289,
+          "codegenCpuNs": 0,
+          "compileCalls": 0
+        },
+        {
+          "elapsedNs": 1295203133,
+          "processCpuNs": 1294998607,
+          "codegenCpuNs": 0,
+          "compileCalls": 0
+        }
+      ]
+    },
+    {
+      "round": 3,
+      "policy": "sync",
+      "result": {
+        "engine": "guillotine",
+        "threads": 1,
+        "jit": true,
+        "reexecutions": 0,
+        "start_block": 26498000,
+        "end_block": 26498099,
+        "blocks": 100,
+        "transactions": 29560,
+        "exact_matches": 29560,
+        "status_matches": 29560,
+        "gas_matches": 29560,
+        "actual_gas_total": 2973053521,
+        "expected_gas_total": 2973053521,
+        "cold_ms": 1363.7,
+        "realistic_warm_ms": 654.31,
+        "realistic_warm_gas": 1468977152,
+        "realistic_warm_mgas": 2245.1,
+        "warm_median_ms": 1265.56,
+        "warm_mean_ms": 1265.56,
+        "warm_min_ms": 1265.56,
+        "ms_per_block": 12.66,
+        "mgas_per_sec": 2349.21,
+        "txs_per_sec": 23357.3
+      },
+      "passes": [
+        {
+          "elapsedNs": 1363704638,
+          "processCpuNs": 1363530660,
+          "codegenCpuNs": 23725422,
+          "compileCalls": 42
+        },
+        {
+          "elapsedNs": 1265555121,
+          "processCpuNs": 1265282977,
+          "codegenCpuNs": 2008104,
+          "compileCalls": 5
+        }
+      ]
+    },
+    {
+      "round": 3,
+      "policy": "bg1",
+      "result": {
+        "engine": "guillotine",
+        "threads": 1,
+        "jit": true,
+        "reexecutions": 0,
+        "start_block": 26498000,
+        "end_block": 26498099,
+        "blocks": 100,
+        "transactions": 29560,
+        "exact_matches": 29560,
+        "status_matches": 29560,
+        "gas_matches": 29560,
+        "actual_gas_total": 2973053521,
+        "expected_gas_total": 2973053521,
+        "cold_ms": 1506.13,
+        "realistic_warm_ms": 676.27,
+        "realistic_warm_gas": 1468977152,
+        "realistic_warm_mgas": 2172.2,
+        "warm_median_ms": 1228.47,
+        "warm_mean_ms": 1228.47,
+        "warm_min_ms": 1228.47,
+        "ms_per_block": 12.28,
+        "mgas_per_sec": 2420.14,
+        "txs_per_sec": 24062.5
+      },
+      "passes": [
+        {
+          "elapsedNs": 1506132497,
+          "processCpuNs": 2148688093,
+          "codegenCpuNs": 562519958,
+          "compileCalls": 1047
+        },
+        {
+          "elapsedNs": 1228465455,
+          "processCpuNs": 1406643288,
+          "codegenCpuNs": 156116110,
+          "compileCalls": 239
+        }
+      ]
+    }
+  ]
+}

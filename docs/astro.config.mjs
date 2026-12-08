@@ -72,6 +72,7 @@ export default defineConfig({
             { label: "Full Node", slug: "reference/configuration/full-node" },
             { label: "Trusted Mode", slug: "reference/configuration/trusted-mode" },
             { label: "Light Mode", slug: "reference/configuration/light-mode" },
+            { label: "Storage Lookahead", slug: "reference/storage-lookahead" },
           ],
         },
         {

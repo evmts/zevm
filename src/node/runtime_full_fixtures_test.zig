@@ -92,7 +92,19 @@ fn submitTransfer(
     to: primitives.Address,
     first_in_block: bool,
 ) !void {
-    const dev_acct = genesis_mod.DEV_ACCOUNTS[0];
+    return submitTransferFrom(allocator, rt, 0, nonce, to, first_in_block);
+}
+
+/// Queues one signed legacy value transfer from dev account `account` to `to`.
+fn submitTransferFrom(
+    allocator: std.mem.Allocator,
+    rt: *runtime_mod.NodeRuntime,
+    account: usize,
+    nonce: u64,
+    to: primitives.Address,
+    first_in_block: bool,
+) !void {
+    const dev_acct = genesis_mod.DEV_ACCOUNTS[account];
     const unsigned = primitives.Transaction.LegacyTransaction{
         .nonce = nonce,
         .gas_price = 10_000_000_000,
@@ -160,6 +172,51 @@ pub fn produceChainWithTransfers(
         try producer.mineBlocks(1, 12);
 
         var block = (try producer.blockchain.getBlockByNumber(number)).?;
+        var body = try chain_import.cloneBlockBody(allocator, &block);
+        errdefer body.deinit(allocator);
+        const rlp = try encodeBlockRlp(allocator, &block);
+        errdefer allocator.free(rlp);
+        try chain.blocks.ensureUnusedCapacity(allocator, 1);
+        try chain.bodies.ensureUnusedCapacity(allocator, 1);
+        try chain.rlps.ensureUnusedCapacity(allocator, 1);
+        chain.blocks.appendAssumeCapacity(block);
+        chain.bodies.appendAssumeCapacity(body);
+        chain.rlps.appendAssumeCapacity(rlp);
+        parent = block.header;
+    }
+    return chain;
+}
+
+/// Produces blocks `1..=height` in which each of the first `senders` dev
+/// accounts sends one value transfer. Odd senders pay a fresh address; even
+/// senders all pay one shared address, so the block mixes transactions that
+/// are independent with transactions that write the same account.
+pub fn produceMultiSenderChain(allocator: std.mem.Allocator, height: u64, senders: usize) !TestChain {
+    std.debug.assert(senders <= genesis_mod.DEV_ACCOUNTS.len);
+    var chain = TestChain{ .allocator = allocator };
+    errdefer chain.deinit();
+
+    var clock = platform.ManualClock{ .unix_seconds = 1_760_000_000 };
+    var services = platform.PlatformServices.freestanding();
+    services.clock = clock.clock();
+    var producer = try runtime_mod.NodeRuntime.init(allocator, .{ .platform = services });
+    defer producer.deinit();
+
+    var parent = (try producer.blockchain.getBlockByNumber(0)).?.header;
+    var number: u64 = 1;
+    while (number <= height) : (number += 1) {
+        producer.setCoinbase(.{ .bytes = [_]u8{base_coinbase} ** 20 });
+        producer.base_fee = try block_builder.expectedBaseFeePerGas(&parent);
+        producer.setNextBlockTimestamp(parent.timestamp + 12);
+        for (0..senders) |account| {
+            var to = primitives.Address{ .bytes = [_]u8{0xb0} ** 20 };
+            if (account % 2 == 1) std.mem.writeInt(u64, to.bytes[12..20], number * 64 + account, .big);
+            try submitTransferFrom(allocator, &producer, account, number - 1, to, true);
+        }
+        try producer.mineBlocks(1, 12);
+
+        var block = (try producer.blockchain.getBlockByNumber(number)).?;
+        std.debug.assert(block.body.transactions.len == senders);
         var body = try chain_import.cloneBlockBody(allocator, &block);
         errdefer body.deinit(allocator);
         const rlp = try encodeBlockRlp(allocator, &block);

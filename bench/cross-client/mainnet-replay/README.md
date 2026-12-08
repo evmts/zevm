@@ -1,0 +1,142 @@
+# Mainnet replay on Google Cloud
+
+Use Google Cloud or Cloudflare for this project. The shared Google Cloud builder is `dub-builder` in `plue-prod-1771780303/us-central1-a`. Each run uses a dedicated directory. The benchmark fixture lives under `~/zevm-mainnet-review/inputs` there. Regenerate payloads from public Ethereum APIs when the fixture is unavailable.
+
+## Inputs
+
+The first payload is mainnet block 26,032,571. The last is 26,032,698. The published Nethermind parent at 26,032,570 has hash `0xd8a3eead3e57449522dff4a2cbb4a9c3a05fff803003bdf16e9dd8e4e591c710`. The checksummed 1,996,070,612,924-byte compressed archive needs 2.99 TB of free space for Nethermind’s streaming restore. Verify checksum `a0b07bcf2b52d08572cb68e9e5809f75cd9ab2f1d34b9a5a685edc0209a3611b`. When the latest pointer advances, keep the pinned archive and height together. [Archive](https://mainnet-archive-snapshot.nethermind.dev/mainnet/archive/mainnet-archive-flat-history-26032570.tar.zst) · [Nethermind restore instructions](https://docs.nethermind.io/fundamentals/archive-snapshots/)
+
+Install EXPB at commit `880f4dc7523224b011a8d5526b0cc77d259bde94` with its frozen uv lockfile and Python 3.13. Use its original generator with the execution and beacon APIs. On Linux with uv, curl, tar and Python available, run `bash bench/cross-client/mainnet-replay/prepare.sh /path/to/new-run` from the repository root. Optional environment variables `EXECUTION_RPC`, `BEACON_API` and `VERIFY_RPC` select the source and verification endpoints. The script uses snapshot metadata archived alongside this guide and compares the complete generated manifest to the pinned copy. Verify the paired payload and forkchoice streams with `verify-input.py`. Record both SHA-256 digests. The generator sets the previous block as finalized on each forkchoice update. Retain this policy for the standard EXPB comparison and label it in reports. A separate persistence experiment should model mainnet finality and identify the source of its checkpoints. [Pinned EXPB generator](https://github.com/NethermindEth/execution-payloads-benchmarks/blob/880f4dc7523224b011a8d5526b0cc77d259bde94/src/expb/payloads/generator.py)
+
+## Rebuild the reviewed ZEVM client
+
+The six-core Google Cloud build uses ZEVM review change `qoyuloup` based on `cde4f9e5d80a789cf6a46a50cdf1bce39efef600`, Zig 0.15.2, and `zig build -Doptimize=ReleaseFast -Dcpu=znver3`. The integration needs Guillotine’s storage-address plan API. Its tested Guillotine source is `fd952c42de6830ce6c5f678114e5460606ed2ebe`, a backport onto ZEVM’s pinned `840f87e6`. Voltaire and Guillotine Mini use the revisions in ZEVM’s dependency manifest. For a review checkout, select the backported Guillotine tree with `bash tools/checkout-native.sh --link guillotine=/absolute/path/to/checkout` before building. The original unmodified ZEVM baseline uses the ordinary dependency manifest. The backport is available on `codex/zevm-replay-storage-plan`; its static checks, build and 884 opcode tests passed on Google Cloud. [Tested Guillotine revision](https://github.com/evmts/guillotine/commit/fd952c42de6830ce6c5f678114e5460606ed2ebe)
+
+| Executable | SHA-256 on the Google Cloud builder |
+| --- | --- |
+| Reviewed ZEVM, production configuration | `bcf11d21889fdb3d5e6c63963886d2d70584657d1ecc0426b7750ca0fde6797e` |
+| Same runtime sources, diagnostic build with symbols and frame pointers | `a9ac0b469cedc8601f997037a59973da3f48c1163ee933d3715408645edc77c3` |
+| Conservative contract JIT | `072e6bc24c8a9706a202fdbc4dd3f2190e93f98701b742a290de348f99d3fd29` |
+| Aggressive contract JIT | `a0aa426e3350fb35e5dd53eeb5bc61c13ea75334c79183db3283c37a05b33588` |
+| Conservative contract JIT with compiler CPU recording | `3fa2085cb6cdb78b9466e91b19f93efc5a6fe427db80df73ba6a2bd630eaf9d6` |
+
+The workload driver records the SHA-256 of the process that actually owns the listening socket for every round. Older synthetic measurements include binaries from earlier review iterations. Use the per-round record to select the source and instrumentation for comparison. [JIT build procedure](../jit-study/README.md) · [ZEVM engine timings](ZEVM-STAGE-TIMINGS.md)
+
+## Temporary Google Cloud host
+
+The December replay uses an on-demand `n2d-standard-16` (16 vCPUs, 64 GiB) in `us-central1-a`, a 32 GiB Ubuntu boot disk and sixteen 375 GiB local NVMe disks. The VM lifetime is capped at 20 hours and every disk is set to delete with the instance. At the listed Iowa rates, 20 hours of VM and local SSD time comes to about $26.67 before boot storage, IP and networking. The host limits external IPv4 output to 64 GiB. The two clients communicate over loopback. [Compute pricing](https://cloud.google.com/products/compute/pricing/general-purpose) · [Local SSD pricing](https://cloud.google.com/compute/disks-image-pricing)
+
+The dedicated host used Nethermind 2.3.0+8b187c8c (Linux x64 release zip SHA-256 `be8eb5b61df7f2fa9d8768ce8f412de9c12afb24f3484a44ff824ed9d3c4bfe1`, executable `b19e97ec470930c9328774cb96f0fada477955ac645b9d5ec7026e8a65081478`) and k6 v2.1.0 (`bd3c9bf5022f80ec98c4dd31175d64c6764e34a17af58944a99b055b64f33616`).
+
+The following command uses Bash and gcloud. Supply an unused name and check the current project, regional quota and total spend allowance before creating another host. A future run needs its own budget. The December run used an existing project's default network.
+
+```bash
+ssds=()
+for i in {1..16}; do ssds+=(--local-ssd=interface=NVME); done
+gcloud compute instances create "$instance" --zone=us-central1-a \
+  --machine-type=n2d-standard-16 --network=default --subnet=default \
+  --image-family=ubuntu-2404-lts-amd64 --image-project=ubuntu-os-cloud \
+  --boot-disk-type=pd-balanced --boot-disk-size=32GB --boot-disk-auto-delete \
+  --max-run-duration=20h --instance-termination-action=DELETE \
+  --no-restart-on-failure --maintenance-policy=TERMINATE \
+  --no-service-account --no-scopes "${ssds[@]}"
+```
+
+On the new VM run `bash init-gce-disks.sh "$instance"`. It requires the expected GCE instance name and sixteen blank, unmounted 375 GiB devices with Google local-SSD names. It creates a striped Btrfs filesystem mounted at `/mnt/zevm-expb`. Install `aria2` and `zstd`, then run `bash restore-nethermind.sh` as the benchmark user. The origin returned HTTP 206 with the correct content range. The script uses eight parallel requests, checks the SHA-256 of the compressed data before extraction and records UTC milestones. Check the host's `restore.log` when redirecting output there, and `/mnt/zevm-expb/milestones`. A complete compressed copy and the extracted database coexist during restore.
+
+Nethermind 2.3.0 accepts `--Init.BaseDbPath /absolute/database/path` alongside `--config mainnet_archive --FlatDb.Enabled true --FlatDb.HistoryEnabled true`. We verified on a fresh database that it creates the `flat`, `flatHistory`, `headers` and `blocks` directories directly inside that path. The pinned archive has a single top-level `mainnet_archive/` prefix, which the extraction step removes. Keep RPC and peer listeners on loopback. After the last run, retain verification records and samples on the builder and delete the temporary instance. Local SSD contents disappear upon deletion.
+
+## Preparing the two databases
+
+Restore Nethermind in an empty directory using the flags from the pinned snapshot metadata. Its last processed block on disk is 26,032,429. Allow the client to replay to 26,032,570 during startup, outside the timed interval. Keep Engine API and JSON-RPC listeners on loopback. Verify the block number, hash and state root against the manifest before sending any payload. Keep this original database read-only after stopping the node cleanly and use a writable filesystem clone for each run.
+
+ZEVM uses its own flat_lsm format. It needs its own parent database. One candidate is isolated snap sync from the restored Nethermind peer. ZEVM mainnet selects a pivot 16 blocks behind the peer head and needs a trusted forkchoice target. Verify the pivot, complete the catch-up to the exact parent, stop cleanly and verify a cold restart before saving the database. We verified the peer configuration and clean restart on a small disk-backed chain. The full mainnet state copy is a separate qualification. The project estimates 1.5–2 TB for a full mainnet ZEVM datadir. [ZEVM full-node guide](https://zevm.sh/docs/quickstart/run-full-node)
+
+With discovery disabled, set ZEVM’s bootnode to Nethermind’s loopback enode and call `admin_addPeer(zevmLoopbackEnode, true)` on Nethermind. Send the pinned forkchoice target over ZEVM’s authenticated Engine API. In the GCE preflight the static peer negotiated `snap/1`, ZEVM adopted block 16 with 51 accounts and 25 slots, and both clients returned the same block hash, state root and receipts root. After shutting down the peer, a fresh ZEVM process reopened the same roots from disk. Records are in `p2p-trial/matched.json` and `p2p-trial/cold-reopen.json` on the benchmark volume. Durable copies are on the Google Cloud builder under `~/zevm-mainnet-review/dedicated-gce-evidence/p2p-trial/`. A mainnet run also needs to catch up from its selected pivot and verify the pinned mainnet header on restart.
+
+We also exercised the chain-ID-1 SNAP path on a 48-block synthetic chain. ZEVM downloaded 10,070 accounts and 2,064 storage slots from a single loopback peer, adopted the pivot at block 32, replayed the final 16 blocks and reopened at block 48 with the expected roots. A separate wire probe verified one account and 1,490 storage entries at each of three distinct roots (heights 64, 80, and 16) served by a cold-restarted Nethermind flat archive. These checks exercise retention, peer direction and pivot catch-up. The mainnet archive has its own parent hash and independent qualification. During the live seed, run `python3 snap-bootstrap-observe.py --interval 30` to observe per-client CPU and disk rates, SNAP queues, trie-build progress and retry classes. The sampler exports counts and timing fields. [SNAP progress sampler](snap-bootstrap-observe.py)
+
+## Timing
+
+Run each binary on the same machine with the same allocated cores and memory, on separate writable clones of its parent database. Record binary revisions, dependency pins, storage engine, history policy, image or executable digest, and cache conditions. Use independent rounds and identical untimed warm-up prefixes. Verify every newPayload and forkchoice response reports VALID and the expected latestValidHash. Verify head, state root and receipts root after replay. Stop, drain and reopen each client offline at the claimed durable checkpoint. Keep data preparation and restart verification outside the RPC latency timer. Report p99 newPayload, p99 forkchoice, total replay including drain, MGas/s, RSS, and disk bytes written. Discard samples from mismatched heads or roots. A payload capture alone gives no client performance measurement.
+
+## Running EXPB
+
+The existing Google Cloud fixture contains 128 consecutive mainnet payloads, 36,287 transactions and 3,975,393,316 gas. On the builder the EXPB environment and fixture share the directory below. Provide a fresh output path and the JWT file used by the client. Start only the client under test on the loopback ports you pass. Repeat on a fresh parent clone for the other client.
+
+```sh
+r="$HOME/zevm-mainnet-review"
+client=zevm  # or nethermind
+"$r/env/bin/python" bench/cross-client/mainnet-replay/run.py \
+  --client "$client" --inputs "$r/inputs" --out "$r/results/$client-round-1" \
+  --rpc http://127.0.0.1:8545 --engine http://127.0.0.1:8551 \
+  --jwt "$JWT_FILE" --k6 "$r/bin/k6" --warmup 16
+```
+
+On Linux, pass `--client-pid "$pid"` with the process listening on the Engine API port. The runner verifies listener ownership and records user and system CPU across all client threads and kernel-accounted storage read/write bytes in `verified.json`. These totals include warmup, k6 startup and RPC delivery. Per-request latencies use the upstream k6 metrics. Kernel write accounting can precede durable flush. Attribution to native contract compilation needs a compiler counter or matching on-CPU profile. Nethermind’s .NET runtime can also JIT its own client code.
+
+The runner requires the exact starting head, uses the pinned EXPB k6 and payload-server programs, and writes raw k6 samples. It checks the expected latest valid hash for each request and verifies the canonical block, state root and receipts root at every height before writing `verified.json`. For durable-throughput claims, record drain and restart separately.
+
+For a full Google Cloud round, copy `run.py`, `gce-round.py`, the client launchers and the verified inputs to the benchmark volume. The launchers use `/mnt/zevm-expb/tools`. Install the upstream locked Python environment, k6 and each client there, and create `jwt.hex` readable only by the benchmark user. The default ZEVM launcher expects `/mnt/zevm-expb/tools/zevm-reviewed` to point to the qualified executable. A wrapper can set `EXPB_ZEVM_BINARY` to a different build before invoking it.
+
+```bash
+r=/mnt/zevm-expb
+t="$r/tools"
+taskset -c 6,7 "$t/env/bin/python" "$t/gce-round.py" \
+  --parent "$r/nethermind-parent" --out "$r/rounds/nethermind-1" \
+  --start "$t/start-nethermind.sh" --client nethermind --inputs "$t/inputs" \
+  --jwt "$t/jwt.hex" --k6 "$t/bin/k6" --rpc http://127.0.0.1:18545 \
+  --engine http://127.0.0.1:18551 --cpus 0-5 --memory 48G --reset-page-cache
+```
+
+For ZEVM select `zevm-parent`, a fresh output directory, `start-zevm.sh`, `--client zevm` and ports 18546 and 18552. Each run requires a read-only Btrfs parent. The driver records the kernel, CPU affinity and SHA-256 of the executable actually serving RPC, and waits for the expected head after reopening. The driver makes a writable clone, applies the same CPU and memory limits, and restricts client networking to loopback. On the dedicated EPYC 7B13, CPUs 0–5 are six different physical cores and CPUs 6–7 run k6. When requested, the driver resets the host page cache before starting the node. The first 16 payloads warm the client for the 112 measured payloads. Immediately after k6 exits the driver requests a graceful shutdown, records elapsed time through process exit, reopens the same database, and verifies all canonical headers. The restart latency is reported separately. A successful run writes `expb/verified.json`. We exercised this lifecycle on fresh clones with Nethermind and with both ordinary and JIT-enabled ZEVM.
+
+## Verification status
+
+The paired tracing guide shows how to compare the same block hash across clients, inspect native timing windows and correlate file-sync syscalls with each Engine request. A diagnostic round adds `--perf-profile --trace-sync` on Linux. For Nethermind add `--nethermind-diagnostics` to export detailed block timings and loopback Prometheus counters. The optional CLR hook records process-wide JIT, GC and thread-pool counters. The pinned source patch adds `--nethermind-engine-stages` for parallel sender recovery, the validation verdict and head commit. [Nethermind build and collection](nethermind-diagnostics.md) For ZEVM add `--zevm-diagnostics --zevm-stages` with the build containing `engine_stage_timing`. Each flag and the measured binary hash are recorded in the round settings. The separate scorer uses the ordinary client launches. [Tracing guide](paired-tracing.md) · [Three synthetic round pairs and diagnostics](mixed-trace-results.json)
+
+The runner passed on GCE against ZEVM `cde4f9e5` and Nethermind `v2.3.0+8b187c8c` using a synthetic Cancun chain of 16 blocks and 128 signed transactions. The fixture, both verification receipts, and raw samples are under `~/zevm-mainnet-review/smoke-1m8idgoo` on the builder. Mainnet payload capture is complete. Mainnet head-to-head timings require both native parent databases. The builder had 454 GiB free at setup.
+
+A second synthetic Cancun fixture exercised the five-lane integration build against Nethermind on GCE. It contains 768 signed transactions from 48 accounts in 16 blocks, consuming 20,511,468 gas. Half the senders wrote to the same storage slot. With speculative execution, storage lookahead and adaptive persistence enabled, ZEVM validated every block hash, state root and receipts root with worker budgets of one and four. The ZEVM binary SHA-256 is `0b326dee76167247b63f8b68e611aa5036c3521a3335f96a6be90e091e9ba3d7`. The EXPB samples and verification records are under `~/zevm-mainnet-review/smoke-2vzmw41q`. This fixture tests correctness of the combined changes.
+
+The verified metrics include the p50 and p99 HTTP latency for `newPayload` and `forkchoiceUpdated`, the measured gas total, and MGas/s using the sum of timed k6 iteration durations. This throughput includes the input fetch and both Engine requests. The warmup prefix is excluded from those samples. A single failed k6 check, missing measurement or canonical header mismatch invalidates the run, including an incorrect response during warmup.
+
+On the integrated AMD build `cdaf158b70f7b802c410db3824c0c0d5d432116d01d0c9953813eab43bb8cbdf`, we also read ZEVM’s diagnostic counters immediately after importing the 768 transactions. With six available workers, 752 transactions became speculative candidates. The importer reused 384 results in order and detected 368 storage conflicts. The lookahead planner built two plans, reused them 766 times and generated 400 read/write hints. Its 16 demand reads all had a ready hint. The lookahead recorded zero block-cache misses, so this fixture provides no evidence of disk latency saved. With a budget of one, the node admitted zero speculative candidates. Both runs reopened at Nethermind’s block hash, receipts root and state root. This deliberately conflicting fixture exercises the admission, rejection and ordered commit paths. Its disk state fits in memory. The builder keeps both rounds under `~/zevm-mainnet-review/dedicated-gce-evidence/p2p-trial/integration4/`.
+
+## Restoring and running the pinned comparison
+
+```mermaid
+flowchart TD
+    A["Nethermind mainnet archive"] --> B["Verify checksum, restore, recover to block 26,032,570"]
+    B --> N["Read-only Nethermind parent"]
+    N --> S["Serve state to ZEVM over loopback snap/1"]
+    S --> Z["Catch up to the same parent, reopen offline, seal ZEVM database"]
+    N --> NC["Fresh Nethermind clone"]
+    Z --> ZC["Fresh ZEVM clone"]
+    NC --> E["Same 16 warmup blocks and 112 timed blocks per client"]
+    ZC --> E
+    E --> R["Drain and restart, verify 128 block hashes and state and receipts roots"]
+```
+
+The same EXPB environment supplies the 141 recovery payloads preceding the timed input. Generate them into a separate directory on the dedicated volume. These inputs let a crash-consistent Nethermind restore and a ZEVM state-sync pivot reach precisely the same parent before the clock starts.
+
+```bash
+t=/mnt/zevm-expb/tools
+"$t/env/bin/expb" generate-payloads \
+  --rpc-url https://ethereum-rpc.publicnode.com \
+  --beacon-url https://ethereum-beacon-api.publicnode.com \
+  --network mainnet --start-block 26032430 --end-block 26032570 \
+  --output-dir "$t/recovery-inputs" --threads 2
+```
+
+Copy the Python files and the two client launchers in this directory to `$t`. Start `restore-nethermind.sh` in the `expb-restore` systemd unit. Start `"$t/env/bin/python" "$t/bootstrap-mainnet.py"` in a second unit named `expb-mainnet-bootstrap` as the owner of the mounted volume with passwordless sudo for the transient client services. The bootstrap validates the recovery chain, seals each parent and replays from fresh writable snapshots. It takes three isolated Nethermind reference measurements before the long ZEVM state copy. The paired series includes two later Nethermind rounds to check for an ordering effect. After its first verified round it removes the downloaded archive; the original and sealed database remain on the dedicated volume. Progress goes to `/mnt/zevm-expb/bootstrap.jsonl`. Each block in the 128-block fixture must pass its Engine status checks, including warmup.
+
+The round driver journals the systemd exit result. On SIGINT, Nethermind 2.3.0 prints that shutdown completed and exits with status 130 after disposing its stores. ZEVM returns status zero. The driver requires a second successful exit after reopening and verifying every stored header, then seals the result with the SHA-256 of `expb/verified.json` in `round-complete.json`. For the large mainnet run the driver releases each successful writable database clone and waits for Btrfs cleanup before starting the next client. The read-only parent and measurements remain available. A forced kill, a timeout, a wrong root or an incomplete round leaves an error. Preserve the failed run directory for diagnosis and use a fresh output directory to retry.
+
+```bash
+python3 "$t/summarize.py" /mnt/zevm-expb/rounds > /mnt/zevm-expb/summary.json
+```
+
+The summary includes the individual rounds and their medians. It checks the input digests, canonical roots, measured block count, kernel, CPU set and memory limit across all rounds. It also checks the executable and parent are identical within each client’s three runs. Archive the manifests, settings, verification records, raw samples and summary before deleting the temporary VM.
+
+For separate CPU attribution runs, build the instrumented ZEVM described in the JIT study and run the GCE driver with `--jit-profile --perf-profile --zevm-diagnostics`. Install Linux perf and binutils on the dedicated VM. The profiler samples user-space CPU for the client PID and its threads at 499 Hz during k6, records lost sample counts and retains exclusive symbol costs and caller stacks. Compiler thread clocks include user and kernel CPU in the measured routine. The diagnostic round also saves `/metrics` and `/debug/storage` before shutdown. Use the ordinary, uninstrumented round for latency and drain results. [JIT build and measurement](../jit-study/README.md)

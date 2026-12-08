@@ -139,6 +139,7 @@ pub const BlockCache = struct {
         defer shard.mutex.unlock();
         const hit = shard.map.get(key) orelse {
             _ = self.misses.fetchAdd(1, .monotonic);
+            kv.read_miss_probe +%= 1;
             return null;
         };
         _ = self.hits.fetchAdd(1, .monotonic);

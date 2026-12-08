@@ -42,6 +42,14 @@ pub const StorageEngine = enum {
     flat_lsm,
 };
 
+/// When finalized `flat_lsm` layers reach disk.
+/// Mirrors `flat.persist_policy.Mode` without pulling storage modules into `cli.zig`.
+pub const PersistenceMode = enum {
+    sync,
+    fixed,
+    adaptive,
+};
+
 /// Matches `web3_clientVersion` (`zevm/<VERSION>`).
 pub const VERSION = "0.2.0";
 
@@ -92,8 +100,14 @@ pub const usage =
     \\  --in-memory                        Disable the default file-based --datadir on --network
     \\  --sync-mode <snap|full>            Full-node sync strategy (default: snap with --network)
     \\  --cache-mb <MiB>                   Bounded RAM cache budget in MiB (default: 2048, min: 16)
+    \\  --storage-lookahead                Prefetch storage slots that bytecode analysis predicts for
+    \\                                     upcoming transactions (flat_lsm only; default: off)
     \\  --era1-dir <path>                  Directory of pre-Merge era1 files for genesis full sync
     \\  --history-retention <blocks|all>   Blocks of historical state kept in --datadir (default 10064)
+    \\  --persistence <sync|fixed|adaptive>
+    \\                                     When finalized flat_lsm state reaches disk: inside
+    \\                                     forkchoiceUpdated (sync, default) or on a background
+    \\                                     writer in fixed or adaptive batches
     \\  --network <mainnet|sepolia|hoodi>  Public-network preset: chain id, verified genesis, forks,
     \\                                     bootnodes; mining defaults to manual. Conflicts with
     \\                                     --genesis, --fork-url and a different --chain-id
@@ -181,9 +195,12 @@ pub const Options = struct {
     in_memory: bool = false,
     sync_mode: ?SyncMode = null,
     cache_mb: ?u32 = null,
+    /// `--storage-lookahead` presence flag.
+    storage_lookahead: bool = false,
     era1_dir: ?[]const u8 = null,
     /// `--history-retention`: `maxInt(u64)` encodes `all`.
     history_retention: ?u64 = null,
+    persistence: ?PersistenceMode = null,
     p2p_port: ?u16 = null,
     bootnodes: ?[]const u8 = null,
     max_peers: ?u32 = null,
@@ -227,8 +244,8 @@ pub const Options = struct {
             self.chain_rlp_path != null or
             self.execution_apis or self.execution_fixture_rpc_dir != null or
             self.datadir != null or self.storage_engine != null or self.in_memory or self.sync_mode != null or
-            self.cache_mb != null or self.era1_dir != null or
-            self.history_retention != null or self.hasP2p();
+            self.cache_mb != null or self.storage_lookahead or self.era1_dir != null or
+            self.history_retention != null or self.persistence != null or self.hasP2p();
     }
 
     pub fn hasP2p(self: Options) bool {
@@ -404,6 +421,10 @@ pub fn syncModeFromString(value: []const u8) ?SyncMode {
     return null;
 }
 
+pub fn persistenceModeFromString(value: []const u8) ?PersistenceMode {
+    return std.meta.stringToEnum(PersistenceMode, value);
+}
+
 pub fn storageEngineFromString(value: []const u8) ?StorageEngine {
     if (std.mem.eql(u8, value, "flat_lsm") or std.mem.eql(u8, value, "flat-lsm")) return .flat_lsm;
     if (std.mem.eql(u8, value, "legacy_disk") or std.mem.eql(u8, value, "legacy-disk")) return .legacy_disk;
@@ -452,12 +473,19 @@ fn parseFullNodeFlag(options: *Options, args: []const []const u8, index: *usize)
         options.sync_mode = syncModeFromString(try nextValue(args, index)) orelse return error.InvalidFlagValue;
     } else if (std.mem.eql(u8, arg, "--cache-mb")) {
         options.cache_mb = try parseIntValue(u32, try nextValue(args, index));
+    } else if (std.mem.eql(u8, arg, "--storage-lookahead")) {
+        options.storage_lookahead = true;
+    } else if (std.mem.startsWith(u8, arg, "--storage-lookahead=")) {
+        return error.InvalidFlagValue;
     } else if (std.mem.eql(u8, arg, "--era1-dir")) {
         options.era1_dir = try nonEmptyValue(try nextValue(args, index));
     } else if (std.mem.eql(u8, arg, "--history-retention")) {
         const value = try nextValue(args, index);
         const all = std.mem.eql(u8, value, "all");
         options.history_retention = if (all) std.math.maxInt(u64) else try parseIntValue(u64, value);
+    } else if (std.mem.eql(u8, arg, "--persistence")) {
+        const value = try nextValue(args, index);
+        options.persistence = persistenceModeFromString(value) orelse return error.InvalidFlagValue;
     } else if (std.mem.eql(u8, arg, "--p2p-port")) {
         options.p2p_port = try parseIntValue(u16, try nextValue(args, index));
     } else if (std.mem.eql(u8, arg, "--bootnodes")) {

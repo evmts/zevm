@@ -132,11 +132,15 @@ pub const TrustedConfig = struct {
     sync_mode: cli.SyncMode = .full,
     /// `--cache-mb`: bounded RAM cache budget in MiB (default 2048).
     cache_mb: u32 = DEFAULT_CACHE_MB,
+    /// `--storage-lookahead`: prefetch storage slots predicted from bytecode during flat_lsm block import.
+    storage_lookahead: bool = false,
     /// `--era1-dir`: optional directory of pre-Merge era1 files for genesis full sync.
     era1_dir: ?[]const u8 = null,
     /// `--history-retention`: blocks of reverse changesets kept in the
     /// datadir. Null keeps all; zero keeps none.
     history_retention: ?u64 = node_runtime.DEFAULT_HISTORY_RETENTION,
+    /// `--persistence`: when finalized `flat_lsm` state reaches disk.
+    persistence: cli.PersistenceMode = .sync,
     /// devp2p settings; null when P2P networking is disabled (the default).
     p2p: ?P2pConfig = null,
     /// `--network` preset (mainnet, sepolia, hoodi). Startup materializes its
@@ -177,8 +181,14 @@ pub const TrustedConfig = struct {
                 break :blk if (self.network != null or self.era1_dir != null) .flat_lsm else .legacy_disk;
             },
             .cache_mb = if (@import("zevm_build_options").light_only_wasm) {} else self.cache_mb,
+            .storage_lookahead = if (@import("zevm_build_options").light_only_wasm) {} else self.storage_lookahead,
             .era1_dir = if (@import("zevm_build_options").light_only_wasm) {} else self.era1_dir,
             .history_retention = self.history_retention,
+            .persistence = if (@import("zevm_build_options").light_only_wasm) {} else switch (self.persistence) {
+                .sync => .sync,
+                .fixed => .fixed,
+                .adaptive => .adaptive,
+            },
         };
     }
 };
@@ -316,7 +326,9 @@ const FileTrusted = struct {
     storage_engine: ?cli.StorageEngine = null,
     in_memory: ?bool = null,
     sync_mode: ?cli.SyncMode = null,
+    persistence: ?cli.PersistenceMode = null,
     cache_mb: ?u32 = null,
+    storage_lookahead: ?bool = null,
     era1_dir: ?[]const u8 = null,
     p2p_port: ?u16 = null,
     bootnodes: ?[]const u8 = null,
@@ -676,8 +688,10 @@ fn resolveTrusted(
         .storage_engine = options.storage_engine orelse file_value.storage_engine,
         .sync_mode = sync_mode,
         .cache_mb = cache_mb,
+        .storage_lookahead = options.storage_lookahead or (file_value.storage_lookahead orelse false),
         .era1_dir = era1_dir,
         .history_retention = resolveHistoryRetention(options),
+        .persistence = options.persistence orelse file_value.persistence orelse .sync,
         .p2p = p2p,
         .network = if (preset) |value| value.network else null,
         .chain = selected_chain,
@@ -1142,6 +1156,9 @@ fn parseTrusted(value: std.json.Value) LoadError!FileTrusted {
         } else if (std.mem.eql(u8, key, "storageEngine")) {
             const text = try parseString(entry.value_ptr.*);
             trusted.storage_engine = cli.storageEngineFromString(text) orelse return error.InvalidConfig;
+        } else if (std.mem.eql(u8, key, "persistence")) {
+            const text = try parseString(entry.value_ptr.*);
+            trusted.persistence = cli.persistenceModeFromString(text) orelse return error.InvalidConfig;
         } else if (std.mem.eql(u8, key, "inMemory")) {
             trusted.in_memory = try parseBool(entry.value_ptr.*);
         } else if (std.mem.eql(u8, key, "syncMode")) {
@@ -1149,6 +1166,8 @@ fn parseTrusted(value: std.json.Value) LoadError!FileTrusted {
             trusted.sync_mode = cli.syncModeFromString(text) orelse return error.InvalidConfig;
         } else if (std.mem.eql(u8, key, "cacheMb")) {
             trusted.cache_mb = std.math.cast(u32, try parseU64(entry.value_ptr.*)) orelse return error.InvalidConfig;
+        } else if (std.mem.eql(u8, key, "storageLookahead")) {
+            trusted.storage_lookahead = try parseBool(entry.value_ptr.*);
         } else if (std.mem.eql(u8, key, "era1Dir")) {
             trusted.era1_dir = try parseOptionalString(entry.value_ptr.*);
         } else if (std.mem.eql(u8, key, "bootnodes")) {

@@ -29,6 +29,7 @@ const snap_fuzz = @import("snapsync_flat_fuzz_test.zig");
 const p2p_fuzz = @import("p2p_protocol_fuzz_test.zig");
 const fullnode_fuzz = @import("fullnode_e2e_fuzz_test.zig");
 const prewarm_fuzz = @import("prewarm_dao_premerge_fuzz_test.zig");
+const storage_lookahead_fuzz = @import("storage_lookahead_fuzz_test.zig");
 const oom_audit = @import("memory_oom_audit_fuzz_test.zig");
 
 const TargetFn = *const fn (std.mem.Allocator, []const u8) anyerror!void;
@@ -103,6 +104,7 @@ const TARGETS = [_]TargetSpec{
     // Prewarmer + DAO + PreMerge
     .{ .name = "prewarm_hints", .weight = 8, .max_len = 256, .func = prewarm_fuzz.runExtractBlockHints },
     .{ .name = "prewarm_async", .weight = 4, .max_len = 96, .func = prewarm_fuzz.runPrewarmerAsyncPrefetch },
+    .{ .name = "storage_lookahead", .weight = 6, .max_len = 192, .func = storage_lookahead_fuzz.runStorageLookahead },
     .{ .name = "dao_extra_data", .weight = 6, .max_len = 96, .func = prewarm_fuzz.runDaoExtraData },
     .{ .name = "premerge_header", .weight = 10, .max_len = 96, .func = prewarm_fuzz.runPreMergeHeaderValidation },
     .{ .name = "premerge_ommers", .weight = 8, .max_len = 96, .func = prewarm_fuzz.runPreMergeOmmers },

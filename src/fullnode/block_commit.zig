@@ -39,6 +39,8 @@ pub fn computePreviewStateRoot(
     parent_hash: [32]u8,
     prune_empty: bool,
 ) ![32]u8 {
+    // Proves the tip on this thread before trie workers read through it.
+    try db.ensureKnownTip(parent_hash);
     var scratch = flat_layer.BlockLayer.init(
         allocator,
         0,
@@ -141,6 +143,8 @@ pub fn rewindPersistedBlock(
     parent_state_root: [32]u8,
     durable: bool,
 ) !void {
+    // A rewind reads and rewrites state columns at the persisted marker.
+    db.settleInflight();
     const persisted = db.persistedMarker();
     if (persisted.number == 0) return error.BlockOutOfRange;
     const target_number = persisted.number - 1;
@@ -470,9 +474,10 @@ fn runParallelStorageTries(
     }
 
     if (count == 1 and jobs.items[0].mutations.len >= path_parallel.PARALLEL_ROOT_THRESHOLD) {
-        batches[0].result_root = try path_parallel.applyMutationsParallel(
+        batches[0].result_root = try path_parallel.applyMutationsParallelStage(
             allocator,
             exec,
+            .storage_trie,
             batches[0].store,
             batches[0].mutations,
         );

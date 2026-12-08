@@ -145,6 +145,17 @@ test "usage documents --fork-follow" {
     try std.testing.expect(std.mem.indexOf(u8, cli.usage, "--fork-follow") != null);
 }
 
+test "parse --persistence accepts sync, fixed and adaptive" {
+    const adaptive = try cli.parse(&[_][]const u8{ "--datadir", "data", "--persistence", "adaptive" });
+    try std.testing.expectEqual(@as(?cli.PersistenceMode, .adaptive), adaptive.persistence);
+    try std.testing.expect(adaptive.hasTrustedOnly());
+    const fixed = try cli.parse(&[_][]const u8{ "--persistence", "fixed" });
+    try std.testing.expectEqual(@as(?cli.PersistenceMode, .fixed), fixed.persistence);
+    try std.testing.expectEqual(@as(?cli.PersistenceMode, null), (try cli.parse(&[_][]const u8{})).persistence);
+    try std.testing.expectError(error.InvalidFlagValue, cli.parse(&[_][]const u8{ "--persistence", "lazy" }));
+    try std.testing.expect(std.mem.indexOf(u8, cli.usage, "--persistence") != null);
+}
+
 test "parse --history-retention accepts a block count or all" {
     const windowed = try cli.parse(&[_][]const u8{ "--datadir", "data", "--history-retention", "128" });
     try std.testing.expectEqual(@as(?u64, 128), windowed.history_retention);
@@ -198,4 +209,13 @@ test "parse reads --storage-engine flat_lsm and legacy_disk" {
     try std.testing.expectError(error.InvalidFlagValue, cli.parse(&[_][]const u8{ "--storage-engine", "rocksdb" }));
     try std.testing.expectError(error.MissingFlagValue, cli.parse(&[_][]const u8{"--storage-engine"}));
     try std.testing.expect(std.mem.indexOf(u8, cli.usage, "--storage-engine") != null);
+}
+
+test "parse reads --storage-lookahead as a presence flag and lists it in usage" {
+    const defaults = try cli.parse(&[_][]const u8{});
+    try std.testing.expect(!defaults.storage_lookahead);
+    const on = try cli.parse(&[_][]const u8{"--storage-lookahead"});
+    try std.testing.expect(on.storage_lookahead);
+    try std.testing.expectError(error.InvalidFlagValue, cli.parse(&[_][]const u8{"--storage-lookahead=true"}));
+    try std.testing.expect(std.mem.indexOf(u8, cli.usage, "--storage-lookahead") != null);
 }

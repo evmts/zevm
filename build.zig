@@ -981,6 +981,7 @@ pub fn build(b: *std.Build) void {
         .{ .name = "evm-exec", .root = "bench/evm-exec/main.zig" },
         .{ .name = "txpool", .root = "bench/txpool/main.zig" },
         .{ .name = "block-builder", .root = "bench/block-builder/main.zig" },
+        .{ .name = "receipt-root", .root = "bench/receipt-root/main.zig" },
         .{ .name = "indexes", .root = "bench/indexes/main.zig" },
         .{ .name = "mpt-proof", .root = "bench/mpt-proof/main.zig" },
         .{ .name = "consensus-light", .root = "bench/consensus-light/main.zig" },
@@ -1037,6 +1038,28 @@ pub fn build(b: *std.Build) void {
         suite_step.dependOn(&run_bench.step);
         bench_all_step.dependOn(&run_bench.step);
     }
+
+    // Persistence policy benchmark (sync vs fixed vs adaptive). It takes
+    // minutes and needs a prestate directory, so it is not part of `bench`.
+    const bench_persistence_exe = b.addExecutable(.{
+        .name = "bench-persistence",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tools/persistence_bench.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "zevm", .module = mod },
+                .{ .name = "primitives", .module = modules.primitives_mod },
+                .{ .name = "state-manager", .module = modules.state_manager_mod },
+            },
+        }),
+    });
+    bench_persistence_exe.root_module.addIncludePath(modules.c_kzg_include_path);
+    bench_persistence_exe.root_module.addIncludePath(modules.blst_include_path);
+    linkRustSupport(bench_persistence_exe, target, rust_crypto);
+    const install_bench_persistence = b.addInstallArtifact(bench_persistence_exe, .{});
+    const bench_persistence_step = b.step("bench-persistence", "Build the persistence policy benchmark (zig-out/bin)");
+    bench_persistence_step.dependOn(&install_bench_persistence.step);
 
     // Microarchitecture regression tests (comptime cache-line budgets, PMU collector, deterministic probes)
     const microarch_test = b.addTest(.{
@@ -1329,6 +1352,14 @@ fn stageGuillotineZig015(b: *std.Build, guillotine_src: std.Build.LazyPath) ?std
         .{
             .old = "@as(WordType, @truncate(factor))",
             .new = "(if (@bitSizeOf(WordType) >= 64) @as(WordType, factor) else @as(WordType, @truncate(factor)))",
+        },
+        .{
+            .old = "const imm: WordType = @truncate(cursor[1].push_inline.value);",
+            .new = "const imm: WordType = if (@bitSizeOf(WordType) >= 64) cursor[1].push_inline.value else @truncate(cursor[1].push_inline.value);",
+        },
+        .{
+            .old = "                @truncate(block_info.slot_number),",
+            .new = "                @truncate(@as(u256, block_info.slot_number)),",
         },
         .{
             .old = "const subtrahend: WordType = @truncate(cursor[1].push_inline.value);",

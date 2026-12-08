@@ -19,19 +19,33 @@ const flat_db = @import("../flat/flat_db.zig");
 const flat_layer = @import("../flat/layer.zig");
 const chain_store = @import("../chainstore/disk_chain_store.zig");
 const prewarmer_mod = @import("../prewarm/prewarmer.zig");
+const prewarm_root = @import("../prewarm/root.zig");
 const flat_sink = @import("../snapsync/flat_sink.zig");
 const state_backend = @import("state_backend.zig");
 const block_commit = @import("block_commit.zig");
 const dao_fork = @import("dao_fork.zig");
+const persist_policy = @import("../flat/persist_policy.zig");
+const persister_mod = @import("persister.zig");
+
+/// Storage lookahead state; `void` in builds without the Guillotine backend.
+pub const Lookahead = if (prewarm_root.lookahead_supported) prewarm_root.storage_lookahead.Lookahead else void;
+pub const LookaheadOptions = if (prewarm_root.lookahead_supported) prewarm_root.storage_lookahead.Options else struct {
+    enabled: bool = false,
+};
 
 pub const Options = struct {
     cache_bytes: usize = 64 * 1024 * 1024,
+    /// Bytecode-plan storage prefetch during block import. Off unless `enabled` is set.
+    lookahead: LookaheadOptions = .{},
     history_retention: ?u64 = 10_064,
     /// Maximum unfinalized L1 block layers retained before flushing bottom layers to disk.
     max_unpersisted_layers: usize = 128,
     /// Unfinalized canonical tail kept in RAM across periodic flushes so
     /// shallow L1 reorgs never require rewinding persisted state.
     reorg_window: usize = 64,
+    /// How finalized layers reach disk. `sync` flushes inside the forkchoice
+    /// call; the async modes also need `setPersistRunner`.
+    persistence: persist_policy.Config = .{},
 };
 
 pub const FullNode = struct {
@@ -42,8 +56,10 @@ pub const FullNode = struct {
     flat: flat_db.FlatDb,
     chain: chain_store.DiskChainStore,
     prewarmer: prewarmer_mod.Prewarmer,
+    lookahead: Lookahead,
     snap_sink: flat_sink.FlatSnapSink,
     state_adapter: state_backend.FlatStateBackend,
+    persister: persister_mod.Persister,
     head_hash: [32]u8,
     head_number: u64,
 
@@ -61,6 +77,14 @@ pub const FullNode = struct {
         var chain = try chain_store.DiskChainStore.open(allocator, kv);
         errdefer chain.deinit();
 
+        var lookahead: Lookahead = if (comptime prewarm_root.lookahead_supported)
+            try prewarm_root.storage_lookahead.Lookahead.init(allocator, kv, exec, options.lookahead)
+        else {};
+        errdefer if (comptime prewarm_root.lookahead_supported) lookahead.deinit();
+
+        var persister = try persister_mod.Persister.init(allocator, options.persistence);
+        errdefer persister.deinit();
+
         const persisted = flat.persistedMarker();
         return .{
             .allocator = allocator,
@@ -70,17 +94,33 @@ pub const FullNode = struct {
             .flat = flat,
             .chain = chain,
             .prewarmer = prewarmer_mod.Prewarmer.init(allocator, kv, exec),
+            .lookahead = lookahead,
             .snap_sink = flat_sink.FlatSnapSink.init(allocator, kv),
             .state_adapter = state_backend.FlatStateBackend.init(&flat, persisted.hash),
+            .persister = persister,
             .head_hash = persisted.hash,
             .head_number = persisted.number,
         };
     }
 
     pub fn deinit(self: *FullNode) void {
+        if (comptime prewarm_root.lookahead_supported) self.lookahead.deinit();
         self.prewarmer.deinit();
         self.chain.deinit();
+        // Settles the in-flight batch, so the runner must still be alive.
         self.flat.deinit();
+        self.persister.deinit();
+    }
+
+    /// Enables the async persistence modes. `runner` must outlive `deinit`.
+    pub fn setPersistRunner(self: *FullNode, runner: persister_mod.Runner) void {
+        self.persister.runner = runner;
+    }
+
+    /// Persists finalized layers according to `Options.persistence`. Call it
+    /// after every forkchoice update, with or without a finalized hash.
+    pub fn onForkchoice(self: *FullNode, finalized_hash: ?[32]u8) !void {
+        try self.persister.onForkchoice(&self.flat, finalized_hash);
     }
 
     /// Binds `sm` to read directly from `FlatDb` at `parent_hash` (zero hydration).
@@ -141,6 +181,8 @@ pub const FullNode = struct {
     /// recent `min(reorg_window, max_unpersisted_layers / 2)` blocks in RAM so
     /// unfinalized L1 reorgs execute in O(diff) without touching disk.
     pub fn flushRetainingWindow(self: *FullNode, durable: bool) !void {
+        // The walk below needs the marker the in-flight batch will publish.
+        self.flat.settleInflight();
         const keep = @min(self.options.reorg_window, self.options.max_unpersisted_layers / 2);
         if (keep == 0) {
             try self.flat.flushTo(self.head_hash, durable);

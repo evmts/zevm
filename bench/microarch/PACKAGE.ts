@@ -5,14 +5,19 @@ const suite = benchSuite({
   summary: "CPU cache working-set ladders (L1d/L2/L3), branch-prediction sensitivity, comptime cache-line budgets, and HW PMU",
   srcs: [
     "src/database/kv/durable.zig",
+    "src/engine_timing.zig",
     "src/flat/codec.zig",
+    "src/flat/concurrent_reader.zig",
     "src/flat/flat_db.zig",
+    "src/flat/flush_job.zig",
     "src/flat/history.zig",
     "src/flat/keys.zig",
     "src/flat/layer.zig",
     "src/flat/layer_tree.zig",
+    "src/flat/persist_policy.zig",
     "src/flat/read_cache.zig",
     "src/flat/root.zig",
+    "src/flat/stage_stats.zig",
     "src/log.zig",
     "src/lsm/block.zig",
     "src/lsm/block_cache.zig",
@@ -37,6 +42,7 @@ const suite = benchSuite({
     "src/platform/executor.zig",
     "src/platform/kv.zig",
     "src/telemetry.zig",
+    "src/telemetry_workers.zig",
   ],
 })
 

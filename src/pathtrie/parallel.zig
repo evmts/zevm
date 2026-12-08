@@ -55,7 +55,7 @@ pub fn updateStorageTries(
         jobs[i] = .{ .allocator = allocator, .batch = b };
         tasks[i] = .{ .ctx = @ptrCast(&jobs[i]), .run = JobCtx.run };
     }
-    exec.runBatch(tasks);
+    exec.runBatchStage(.storage_trie, tasks);
     for (batches) |b| {
         if (b.err) |e| return e;
     }
@@ -164,6 +164,17 @@ pub fn applyMutationsParallel(
     store: trie.Store,
     mutations: []const trie.Mutation,
 ) ![32]u8 {
+    return applyMutationsParallelStage(allocator, exec, .account_trie, store, mutations);
+}
+
+/// `applyMutationsParallel` with its fork-join attributed to `stage`.
+pub fn applyMutationsParallelStage(
+    allocator: std.mem.Allocator,
+    exec: executor_mod.Executor,
+    stage: executor_mod.Stage,
+    store: trie.Store,
+    mutations: []const trie.Mutation,
+) ![32]u8 {
     if (exec.parallelism() <= 1 or mutations.len < PARALLEL_ROOT_THRESHOLD) {
         return trie.applyMutations(allocator, store, mutations);
     }
@@ -208,7 +219,7 @@ pub fn applyMutationsParallel(
 
     if (job_count <= 1) return trie.applyMutations(allocator, store, mutations);
 
-    exec.runBatch(tasks[0..job_count]);
+    exec.runBatchStage(stage, tasks[0..job_count]);
 
     for (jobs[0..job_count]) |*j| {
         if (j.err) |e| return e;

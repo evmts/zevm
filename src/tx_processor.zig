@@ -105,11 +105,41 @@ pub const ProcessTransactionOptions = struct {
     /// nothing. The block builder deletes the touched accounts that are
     /// empty, including ones that were already empty before the block.
     touched_accounts: ?*std.AutoHashMap(primitives.Address, void) = null,
+    /// Set only by speculative execution on an isolated view. Fee settlement
+    /// is then left to the ordered commit (`settleBeneficiary`), and every
+    /// direct overlay-presence check is recorded as a dependency.
+    speculative: ?*SpeculativeCapture = null,
 
     pub fn withHardfork(self: ProcessTransactionOptions, hardfork: guillotine_mini.Hardfork) ProcessTransactionOptions {
         var options = self;
         options.hardfork_override = hardfork;
         return options;
+    }
+};
+
+/// What a speculative run hands back besides its receipt and write set.
+///
+/// A run on an isolated view cannot settle the beneficiary: every transaction
+/// credits that account, so the balance it would read is not the balance the
+/// ordered execution reads. The run reports the amount instead.
+///
+/// `probes` lists the addresses whose presence in the state overlay the
+/// processor tested without reading through the backend. On an isolated view
+/// the overlay holds only the run's own writes, so the answer differs once an
+/// earlier transaction of the block has written the address.
+pub const SpeculativeCapture = struct {
+    allocator: std.mem.Allocator,
+    probes: std.ArrayListUnmanaged(primitives.Address) = .empty,
+    /// Priority fee owed to the beneficiary. Zero still requires settlement:
+    /// EIP-161 touches the beneficiary even when it earns nothing.
+    beneficiary_payment: u256 = 0,
+
+    pub fn deinit(self: *SpeculativeCapture) void {
+        self.probes.deinit(self.allocator);
+    }
+
+    fn noteProbe(self: *SpeculativeCapture, address: primitives.Address) error{OutOfMemory}!void {
+        try self.probes.append(self.allocator, address);
     }
 };
 
@@ -705,6 +735,7 @@ pub fn processTransactionWithOptions(
         if (options.receipt_type == .eip7702) options.authorization_list else null,
         &warm_authorities,
         &applied_authorities,
+        options.speculative,
     ) catch |err| return stateError(err);
 
     const target_code: []const u8 = if (tx.to) |to|
@@ -746,7 +777,7 @@ pub fn processTransactionWithOptions(
                     sm.setBalance(to, std.math.add(u256, target_balance, tx.value) catch return TxError.StateError) catch |err| return stateError(err);
                 }
             } else {
-                try deleteTouchedEmptyAccount(sm, adapter, to);
+                try deleteTouchedEmptyAccount(sm, adapter, to, options.speculative);
             }
             break :blk evm_backend.ExecutionResult{
                 .success = true,
@@ -860,19 +891,10 @@ pub fn processTransactionWithOptions(
     // to the legacy "all of gas_price goes to the miner" behavior.
     const priority_per_gas: u256 = if (effective_gas_price > base_fee) effective_gas_price - base_fee else 0;
     const coinbase_payment = std.math.mul(u256, priority_per_gas, effective_gas_used_u256) catch return TxError.StateError;
-    if (coinbase_payment > 0) {
-        const coinbase_balance = sm.getBalance(block_ctx.block_coinbase) catch |err| return stateError(err);
-        sm.setBalance(block_ctx.block_coinbase, std.math.add(u256, coinbase_balance, coinbase_payment) catch return TxError.StateError) catch |err| return stateError(err);
-    } else if (hardfork.isAtLeast(.SPURIOUS_DRAGON)) {
-        // EIP-161: fee settlement touches the beneficiary even when it earns
-        // nothing. A beneficiary that exists and is empty is deleted here, so
-        // every caller gets the rule, not only the block builder.
-        try deleteTouchedEmptyAccount(sm, adapter, block_ctx.block_coinbase);
+    if (options.speculative) |capture| {
+        capture.beneficiary_payment = coinbase_payment;
     } else {
-        // Pre-Spurious Dragon: zero-fee transactions still touch the block
-        // beneficiary and materialize an empty account in state.
-        const coinbase_balance = sm.getBalance(block_ctx.block_coinbase) catch |err| return stateError(err);
-        sm.setBalance(block_ctx.block_coinbase, coinbase_balance) catch |err| return stateError(err);
+        try settleBeneficiary(sm, adapter, block_ctx.block_coinbase, coinbase_payment, hardfork);
     }
 
     if (options.touched_accounts) |touched| {
@@ -925,6 +947,33 @@ pub fn processTransactionWithOptions(
     return receipt;
 }
 
+/// Credit `payment` to the block beneficiary, or apply the EIP-161 touch when
+/// it earns nothing. Serial execution calls this at the end of every
+/// transaction; a speculative result calls it on the ordered state at commit.
+pub fn settleBeneficiary(
+    sm: *state_manager.StateManager,
+    adapter: ?*host_adapter.HostAdapter,
+    beneficiary: primitives.Address,
+    payment: u256,
+    hardfork: guillotine_mini.Hardfork,
+) TxError!void {
+    if (payment > 0) {
+        const balance = sm.getBalance(beneficiary) catch |err| return stateError(err);
+        const credited = std.math.add(u256, balance, payment) catch return TxError.StateError;
+        sm.setBalance(beneficiary, credited) catch |err| return stateError(err);
+    } else if (hardfork.isAtLeast(.SPURIOUS_DRAGON)) {
+        // EIP-161: fee settlement touches the beneficiary even when it earns
+        // nothing. A beneficiary that exists and is empty is deleted here, so
+        // every caller gets the rule, not only the block builder.
+        try deleteTouchedEmptyAccount(sm, adapter, beneficiary, null);
+    } else {
+        // Pre-Spurious Dragon: zero-fee transactions still touch the block
+        // beneficiary and materialize an empty account in state.
+        const balance = sm.getBalance(beneficiary) catch |err| return stateError(err);
+        sm.setBalance(beneficiary, balance) catch |err| return stateError(err);
+    }
+}
+
 /// Apply the EIP-7702 authorization list and return the gas refund.
 ///
 /// Appends every recovered authority to `warm_authorities` before the code
@@ -938,6 +987,7 @@ fn applySetCodeAuthorizations(
     maybe_authorizations: ?[]const primitives.Authorization.Authorization,
     warm_authorities: *std.ArrayList(primitives.Address),
     applied_authorities: *std.ArrayList(primitives.Address),
+    capture: ?*SpeculativeCapture,
 ) !u64 {
     const authorizations = maybe_authorizations orelse return 0;
     var refund_counter: u64 = 0;
@@ -958,6 +1008,7 @@ fn applySetCodeAuthorizations(
 
         // Sampled before the reads below: with a fork backend a read caches
         // the account, and existence must not depend on that.
+        if (capture) |c| try c.noteProbe(authority);
         const authority_exists = try authorityExistsInState(sm, adapter, authority);
 
         const authority_code = try sm.getCode(authority);
@@ -997,8 +1048,10 @@ fn deleteTouchedEmptyAccount(
     sm: *state_manager.StateManager,
     adapter: ?*host_adapter.HostAdapter,
     address: primitives.Address,
+    capture: ?*SpeculativeCapture,
 ) TxError!void {
     const journal = &sm.journaled_state;
+    if (capture) |c| c.noteProbe(address) catch return TxError.OutOfMemory;
     // Check presence before reading: a read may cache an absent account.
     if (!journal.account_cache.has(address) and
         !journal.contract_cache.cache.contains(address) and

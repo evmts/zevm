@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+### Storage Lookahead (off by default)
+- `--storage-lookahead` (`mode.trusted.storageLookahead`) prefetches, during `flat_lsm` Engine API block import, the storage slots that Guillotine bytecode analysis predicts for upcoming transactions: fixed slots, calldata- and caller-keyed mapping slots, array elements selected by a stored index, and slots behind forwarding proxies and EIP-7702 delegation. Predicted `SSTORE` targets are prefetched too, labelled write or read-write.
+- Advisory only: workers call `KvBackend.get` and nothing else. Gas, warm/cold access, receipts, state roots and errors are identical with the flag on or off (`src/node/runtime_lookahead_test.zig` imports the same blocks both ways, including a committed SSTORE-only write, a reverted one and an out-of-gas transaction).
+- Bounded: 2 workers, 48 transactions ahead, 24 slots per transaction, 8,192 table entries and 64 plan extractions per block, about 6 MiB allocated once. One physical read per account and slot per block.
+- A storage-read observer on `HostAdapter` hands the value an executing read returned to a worker when that value selects further slots and differs from the prefetched one.
+- `zevm_storageStats` and `/debug/storage` gain `storageLookahead`: per-source counts of hints issued, real block-cache misses, hints ready before demand, late hints, plus worker CPU, I/O time and importer-thread wait.
+- Compiles in only when the pinned Guillotine exports `storage_plan` (`prewarm.lookahead_supported`). At the current pin (`840f87e6`) the feature is compiled out and the flag logs `storage_lookahead_unavailable`; it turns on when `native-dependencies.json` moves to a Guillotine revision that has it. `build.zig` gains two Zig 0.15 staging rewrites that newer Guillotine needs; they match nothing at the current pin. Moving the pin to Guillotine `main` also needs its two new chains (`robinhood`, `robinhood_testnet`) in `src/chains.zig`, which this change does not add.
+- No performance claim yet: the matched mainnet payload benchmark has not been run. See [Storage Lookahead](docs/reference/storage-lookahead.mdx).
+
 Fixes found by the Rubric B Round 3 review of `77f3998c`. npm `0.2.0` was published on 2026-12-06 and does not contain them.
 
 ### Forkchoice Safety & Crash Recovery
@@ -11,6 +20,12 @@ Fixes found by the Rubric B Round 3 review of `77f3998c`. npm `0.2.0` was publis
 - Recover from an unclean shutdown without a peer: canonical blocks above the `FlatDb` persisted marker whose state layers were lost are re-executed from `DiskChainStore` on the next `newPayload` or `forkchoiceUpdated`, instead of answering `SYNCING` forever. A reorg after such a restart also clears the stale canonical heights above the new head.
 - Make persisted rewind failure-safe: `beginPersistedRewind` rolls back when it fails after a durable step, rollback loads parent headers from disk (multi-block rollback after a cold reopen used to fail with `MissingParentBlock`), and a failed rollback points head at the persisted marker so the node reports only state it holds and heals forward.
 - Fix a decoded-block leak and a double free on allocation failure in the rewind snapshot and ancestor walk.
+
+### Receipts Root
+- Compute the receipts root incrementally. `buildBlockWithOptions` and Engine API import feed each receipt to `ReceiptRootStream` (`src/receipt_root_stream.zig`) when its transaction is accepted, in canonical order, instead of encoding and hashing every receipt after the last transaction. The root and logs bloom are byte-identical to `computeReceiptsRoot` and `aggregateLogsBloom`; Debug builds assert that on every block.
+- Engine API imports of 32 or more transactions hash receipts on one long-lived worker thread while later transactions execute. The queue is bounded, an invalid payload cancels the stream before the import returns, and the root is finished and compared with the header before the payload reports `VALID`. `NodeRuntime.receipt_root_strategy` selects `whole_block`, `inline_stream`, or `overlapped` (default).
+- `src/ordered_trie.zig` adds a streaming Merkle Patricia Trie builder for ascending keys and an `RLP(index)` adapter that holds value 0 until its key `0x80` sorts (after indexes 1..127).
+- `zig build bench-receipt-root -- --compare | --mainnet <jsonl> | --engine` compares whole-block, inline, worker-overlapped, and end-of-block parallel hashing. `bench/receipt-root/fetch_mainnet_receipts.mjs` captures real receipts with their header roots.
 
 ### Block Building
 - Fix a crash when building a block on `flat_lsm`: `engine_getPayload` computed the preview state root with the request's single-threaded arena, and a block touching 32 or more accounts fans that work out to the thread pool, so workers corrupted the arena (`SIGSEGV` in ReleaseFast, general protection fault in ReleaseSafe). The preview hook now allocates from the node's thread-safe allocator, as the commit path already did; the era1 import hook gets the same change. Binaries `22c2c6e2…` and `a95ed4f8…` both crash within seconds when they build from a gossiped pool; a validating node that never builds is not affected.

@@ -15,6 +15,14 @@ pub const HostAdapter = struct {
     /// Node console-log buffer. When set, EVM calls to the Hardhat console
     /// address record their calldata here. Not owned by the adapter.
     console_logs: ?*console_log.ConsoleLogBuffer = null,
+    /// Told about every storage read after it succeeds. It observes only: the
+    /// value execution receives is already decided when it runs.
+    storage_observer: ?StorageObserver = null,
+
+    pub const StorageObserver = struct {
+        ctx: *anyopaque,
+        onRead: *const fn (ctx: *anyopaque, address: [20]u8, slot: u256, value: u256) void,
+    };
 
     pub const BalanceChange = struct {
         address: primitives.Address,
@@ -131,6 +139,7 @@ pub const HostAdapter = struct {
             p.host_sload_count += 1;
             p.host_state_ns +|= telemetry.elapsedNs(t0);
         }
+        if (self.storage_observer) |observer| observer.onRead(observer.ctx, address.bytes, slot, val);
         return val;
     }
 

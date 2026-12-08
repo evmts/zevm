@@ -73,6 +73,14 @@
       "status": "landed",
       "wikiPage": "P2P-Sync.md",
       "paths": ["src/guillotine_backend.zig", "src/lsm/native_flat_kv.zig", "src/flat/root.zig", "src/pathtrie/root.zig", "src/chainstore/root.zig", "src/snapsync/flat_sink.zig", "src/era/root.zig", "src/prewarm/prewarmer.zig"]
+    },
+    {
+      "id": "E10",
+      "slug": "bounded-async-adaptive-persistence",
+      "title": "Bounded Asynchronous Adaptive Persistence for flat_lsm",
+      "status": "in-review",
+      "wikiPage": "Architecture.md",
+      "paths": ["src/flat/flush_job.zig", "src/flat/persist_policy.zig", "src/fullnode/persister.zig", "src/node/persist_worker.zig", "src/node/runtime_full_persist.zig", "tools/persistence_bench.zig"]
     }
   ]
 }
