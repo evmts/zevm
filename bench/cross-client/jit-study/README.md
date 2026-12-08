@@ -51,6 +51,8 @@ A 32-block synthetic Cancun chain isolates JIT ownership. Its 48 independent sen
 | Aggressive JIT, ordered EVM and ephemeral workers | 3 | 183.05 | 101.87 ms |
 | Conservative JIT, ordered EVM only | 3 | 211.44 | 77.81 ms |
 
+![WETH replay medians across repeated fresh processes. Canonical-only compilation and JIT off each took about 78 ms in newPayload and 200 ms of process CPU. Enabling conservative JIT on ephemeral workers raised those medians to 104 ms and 300 ms.](../../../docs/public/diagrams/replay/jit-weth-worker-policy.png)
+
 The worker ownership change recovered 16.5% throughput relative to conservative JIT on this contract. JIT off was 0.85% ahead of ordered-only. A single trial measured only about 0.16–0.20 seconds and shared the GCE host with other workloads. Page caches stayed warm. These numbers qualify the policy for a full mainnet replay. [Per-run values, CPU scope and executable fingerprints](weth-qualification.json)
 
 To reproduce the ordered-only executable, start with ZEVM review commit `99299d85` and its Guillotine pin `fd952c42`. Apply `zevm-linux-x86_64.patch` and then `ordered-only.patch` in a disposable Linux checkout. Build with `zig build -Doptimize=ReleaseFast -Dcpu=znver3` using Zig 0.15.2. The ordered-only patch disables native dispatch and admission accounting only for the EVMs that a speculative session creates and destroys within one block. All controls use identical transactions, runtime code, speculation, import verification and resource limits. [Experimental owner policy](ordered-only.patch)
