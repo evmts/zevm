@@ -162,6 +162,7 @@ test {
         _ = @import("node/runtime_full_test.zig");
         _ = @import("node/runtime_forkchoice_safety_test.zig");
         _ = @import("node/runtime_full_rewind_test.zig");
+        _ = @import("node/runtime_full_soak_test.zig");
     }
     _ = @import("node/fork_header.zig");
     _ = @import("node/fork_disk_cache_test.zig");

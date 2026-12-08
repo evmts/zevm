@@ -8,6 +8,8 @@ const runtime_full = @import("runtime_full.zig");
 const block_builder = @import("../block_builder.zig");
 const chain_import = @import("../chain_import.zig");
 const platform = @import("../platform/root.zig");
+const tx_encoding = @import("../transaction_encoding.zig");
+const genesis_mod = @import("../genesis.zig");
 const dispatcher = @import("../rpc/dispatcher.zig");
 const dispatch_wiring = @import("../rpc/dispatch_wiring.zig");
 const pipeline = @import("../rpc/pipeline.zig");
@@ -79,6 +81,59 @@ fn encodeBlockRlp(allocator: std.mem.Allocator, block: *const primitives.Block.B
 /// use `fork_coinbase`, so two calls that share `fork_after` share that prefix
 /// byte-for-byte and diverge above it.
 pub fn produceChain(allocator: std.mem.Allocator, height: u64, fork_after: u64, fork_coinbase: u8) !TestChain {
+    return produceChainWithTransfers(allocator, height, fork_after, fork_coinbase, 0);
+}
+
+/// Queues one signed legacy value transfer from dev account 0 to `to`.
+fn submitTransfer(
+    allocator: std.mem.Allocator,
+    rt: *runtime_mod.NodeRuntime,
+    nonce: u64,
+    to: primitives.Address,
+    first_in_block: bool,
+) !void {
+    const dev_acct = genesis_mod.DEV_ACCOUNTS[0];
+    const unsigned = primitives.Transaction.LegacyTransaction{
+        .nonce = nonce,
+        .gas_price = 10_000_000_000,
+        .gas_limit = 21_000,
+        .to = to,
+        .value = 1,
+        .data = &.{},
+        .v = 0,
+        .r = [_]u8{0} ** 32,
+        .s = [_]u8{0} ** 32,
+    };
+    const signed = try tx_encoding.signLegacyTransaction(allocator, unsigned, dev_acct.private_key, rt.chain_id);
+    const raw = try tx_encoding.encodeLegacyTransactionEnvelope(allocator, signed);
+    defer allocator.free(raw);
+    if (first_in_block) try rt.pool.setNonce(dev_acct.address, nonce);
+    try rt.pool.add(allocator, .{
+        .sender = dev_acct.address,
+        .nonce = signed.nonce,
+        .gas_limit = signed.gas_limit,
+        .max_fee_per_gas = signed.gas_price,
+        .max_priority_fee_per_gas = signed.gas_price,
+        .hash = tx_encoding.transactionHash(raw),
+        .to = signed.to,
+        .value = signed.value,
+        .input = signed.data,
+        .raw = &.{},
+        .v = signed.v,
+        .r = signed.r,
+        .s = signed.s,
+    });
+}
+
+/// `produceChain` with `transfers_per_block` value transfers in every block,
+/// each to an address that did not exist before, so state grows every block.
+pub fn produceChainWithTransfers(
+    allocator: std.mem.Allocator,
+    height: u64,
+    fork_after: u64,
+    fork_coinbase: u8,
+    transfers_per_block: u64,
+) !TestChain {
     var chain = TestChain{ .allocator = allocator };
     errdefer chain.deinit();
 
@@ -95,6 +150,13 @@ pub fn produceChain(allocator: std.mem.Allocator, height: u64, fork_after: u64, 
         producer.setCoinbase(.{ .bytes = [_]u8{coinbase_byte} ** 20 });
         producer.base_fee = try block_builder.expectedBaseFeePerGas(&parent);
         producer.setNextBlockTimestamp(parent.timestamp + 12);
+        var transfer: u64 = 0;
+        while (transfer < transfers_per_block) : (transfer += 1) {
+            const nonce = (number - 1) * transfers_per_block + transfer;
+            var to = primitives.Address{ .bytes = [_]u8{0xa0} ** 20 };
+            std.mem.writeInt(u64, to.bytes[12..20], nonce, .big);
+            try submitTransfer(allocator, &producer, nonce, to, transfer == 0);
+        }
         try producer.mineBlocks(1, 12);
 
         var block = (try producer.blockchain.getBlockByNumber(number)).?;
