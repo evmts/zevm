@@ -39,3 +39,20 @@ The 112 measured mainnet blocks contain one compiler TID that generated native c
 ZEVM allocates a reusable EVM for each speculative worker in a block and destroys it when the speculative session closes. Guillotine attaches a background compiler to each cache in these JIT builds. The recorded TIDs establish when the compiler threads were active. Their identities alone cannot report which program was installed, whether two calls targeted the same hash, or whether native code ran afterward. [Thread distribution and source fingerprints](mainnet-compiler-threads.json)
 
 Recompute the histogram using the canonical index and both recorded diagnostic directories with `python3 compiler_threads.py mainnet-block-index.json rounds/zevm-jit-profile rounds/zevm-jit-aggressive-profile`.
+
+## Can the canonical EVM keep its JIT while workers interpret?
+
+A 32-block synthetic Cancun chain isolates JIT ownership. Its 48 independent senders call the deployed Ethereum mainnet WETH9 runtime (3,124 bytes) in every block. The workload alternates two deposit blocks with two balance-read blocks. All 1,536 transactions execute through the Engine API. Nethermind independently imported the generated payloads and checked every canonical hash, state root and receipts root after reopening its database. Each ZEVM trial repeated those checks against a fresh store. The EXPB driver excludes four warmup blocks. The timing column includes the measured newPayload and forkchoice delivery cycles.
+
+| ZEVM policy | Repetitions | Median Mgas/s | Median sum of newPayload over 28 blocks |
+| --- | ---: | ---: | ---: |
+| JIT off | 4 | 213.26 | 77.68 ms |
+| Conservative JIT, ordered EVM and ephemeral workers | 4 | 181.51 | 103.79 ms |
+| Aggressive JIT, ordered EVM and ephemeral workers | 3 | 183.05 | 101.87 ms |
+| Conservative JIT, ordered EVM only | 3 | 211.44 | 77.81 ms |
+
+The worker ownership change recovered 16.5% throughput relative to conservative JIT on this contract. JIT off was 0.85% ahead of ordered-only. A single trial measured only about 0.16–0.20 seconds and shared the GCE host with other workloads. Page caches stayed warm. These numbers qualify the policy for a full mainnet replay. [Per-run values, CPU scope and executable fingerprints](weth-qualification.json)
+
+To reproduce the ordered-only executable, start with ZEVM review commit `99299d85` and its Guillotine pin `fd952c42`. Apply `zevm-linux-x86_64.patch` and then `ordered-only.patch` in a disposable Linux checkout. Build with `zig build -Doptimize=ReleaseFast -Dcpu=znver3` using Zig 0.15.2. The ordered-only patch disables native dispatch and admission accounting only for the EVMs that a speculative session creates and destroys within one block. All controls use identical transactions, runtime code, speculation, import verification and resource limits. [Experimental owner policy](ordered-only.patch)
+
+The qualification archive (SHA-256 `015e0aed61a026a89a231c6a0005831cddec733b67971db425ffc214e1664941`) contains the public synthetic genesis, signed payloads, forkchoice updates, input manifest and independent post-reopen commitments. Extract it to a new directory. Start each client with that genesis on chain ID 31337, Cancun from genesis, a fresh database, RPC and authenticated Engine endpoints. ZEVM used flat LSM, 256 MiB cache, adaptive persistence, storage lookahead, speculative execution and worker budget 6. Pin the client to six logical CPUs and k6 to two separate CPUs. Use the standard `mainnet-replay/run.py` with the extracted `inputs` directory, `--warmup 4`, and the client PID. Check every canonical block again after graceful stop and restart. The archived `checked-nethermind.json` contains the independent verifier’s commitment. [Public qualification inputs](weth-qualification-inputs.tar.gz) · [Engine replay driver](../mainnet-replay/run.py)

@@ -9,6 +9,24 @@ from pathlib import Path
 import paired_trace
 
 
+def add_interval(totals, previous, current):
+    # Both complete procfs observations are inside this single native span.
+    totals["pairs"] += 1
+    totals["observedNs"] += current["monotonicNs"] - previous["monotonicNs"]
+    for key in ("processCpuTicks", "storageReadBytes", "storageWriteBytes"):
+        delta = current[key] - previous[key]
+        if delta < 0:
+            raise ValueError(f"process counter decreased: {key}")
+        totals[key] += delta
+    for resource, values in current["pressureTotalUs"].items():
+        for kind, value in values.items():
+            before = previous["pressureTotalUs"].get(resource, {}).get(kind)
+            if before is not None:
+                if value < before:
+                    raise ValueError(f"pressure counter decreased: {resource}/{kind}")
+                totals["cgroupPressureUs"][f"{resource}/{kind}"] += value - before
+
+
 def measure(blocks, client, samples):
     starts = [s["monotonicNs"] for s in samples]
     if any(b <= a for a, b in zip(starts, starts[1:])) or any(s["readDurationNs"] < 0 for s in samples):
@@ -22,14 +40,20 @@ def measure(blocks, client, samples):
                 "spans": 0, "spanSamples": 0, "sampledHeights": set(),
                 "processThreadStates": Counter(), "processSleepSites": Counter(),
                 "callerStates": Counter(), "callerSleepSites": Counter(), "absentCaller": 0,
+                "withinSpan": dict(pairs=0, observedNs=0, processCpuTicks=0, storageReadBytes=0,
+                                   storageWriteBytes=0, cgroupPressureUs=Counter()),
             })
             row["spans"] += 1
             start = span["start_monotonic_ns"]
             end = start + span["wall_ns"]
+            prev_index = None
             for i in range(bisect_left(starts, start), bisect_left(starts, end)):
                 snap = samples[i]
                 if starts[i] + snap["readDurationNs"] > end:
                     continue
+                if prev_index is not None and prev_index + 1 == i:
+                    add_interval(row["withinSpan"], samples[prev_index], snap)
+                prev_index = i
                 row["spanSamples"] += 1
                 row["sampledHeights"].add(block["height"])
                 found = False

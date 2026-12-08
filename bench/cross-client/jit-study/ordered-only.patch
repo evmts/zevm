@@ -1,0 +1,68 @@
+--- a/build.zig
++++ b/build.zig
+@@ -1424,6 +1424,15 @@
+                 changed = true;
+             }
+         }
++        if (std.mem.eql(u8, entry.path, "jit/evm_bridge.zig")) {
++            cur = std.mem.replaceOwned(u8, b.allocator, cur, "        cache: ?root.JitCache = null,", "        admit_native: bool = true,\n        cache: ?root.JitCache = null,") catch @panic("OOM");
++            cur = std.mem.replaceOwned(u8, b.allocator, cur, "            if (self.cache) |*cache| return cache;", "            if (!self.admit_native) return null;\n            if (self.cache) |*cache| return cache;") catch @panic("OOM");
++            cur = std.mem.replaceOwned(u8, b.allocator, cur, "            if (comptime !supported) return null;", "            if (comptime !supported) return null;\n            if (!self.admit_native) return null;") catch @panic("OOM");
++            cur = std.mem.replaceOwned(u8, b.allocator, cur, "pub inline fn tracksWork(self: *const Self) bool {", "pub inline fn tracksWork(self: *const Self) bool {\n            if (!self.admit_native) return false;") catch @panic("OOM");
++            cur = std.mem.replaceOwned(u8, b.allocator, cur, "pub inline fn eligibleForWorkTracking(self: *const Self, code_len: usize) bool {", "pub inline fn eligibleForWorkTracking(self: *const Self, code_len: usize) bool {\n            if (!self.admit_native) return false;") catch @panic("OOM");
++            cur = std.mem.replaceOwned(u8, b.allocator, cur, "pub inline fn tracksTicks(self: *const Self) bool {", "pub inline fn tracksTicks(self: *const Self) bool {\n            if (!self.admit_native) return false;") catch @panic("OOM");
++            changed = true;
++        }
+         if (std.mem.startsWith(u8, entry.path, "jit/")) {
+             for (jit_reps) |rep| {
+                 if (std.mem.indexOf(u8, cur, rep.old) == null) continue;
+--- a/src/evm_backend.zig
++++ b/src/evm_backend.zig
+@@ -31,6 +31,7 @@
+ /// worker that binds a lifetime allocator can reuse native code across calls
+ /// arriving on different threads. Concurrent contexts require separate slots.
+ pub const ReusableEvm = struct {
++    compile_contracts: bool = true,
+     evm: GuillotineMiniEvm = undefined,
+     native: if (guillotine_supported) ?guillotine_backend.ReusableEvm else void = if (guillotine_supported) null else {},
+     initialized: bool = false,
+--- a/src/guillotine_backend.zig
++++ b/src/guillotine_backend.zig
+@@ -770,6 +770,7 @@
+     const fork_count = @typeInfo(CanonicalFork).@"enum".fields.len;
+ 
+     allocator: std.mem.Allocator,
++    compile_contracts: bool = true,
+     db: HostDatabase,
+     /// Type-erased `*EvmTypeFor(fork)` pointers indexed by `@intFromEnum(CanonicalFork)`.
+     instances: [fork_count]?*anyopaque = .{null} ** fork_count,
+@@ -863,6 +864,7 @@
+             gas_price,
+             origin,
+         ) catch |err| return mapInitError(err);
++        evm_ptr.jit_bridge.admit_native = self.compile_contracts;
+         self.instances[idx] = evm_ptr;
+         if (telemetry.currentBlockProfile()) |p| p.evm_instances_created +|= 1;
+         return evm_ptr;
+@@ -1204,7 +1206,10 @@
+ ) evm_backend.ExecuteError!evm_backend.ExecutionResult {
+     if (request.reusable_evm) |slot| {
+         if (slot.allocator) |owner| {
+-            if (slot.native == null) slot.native = ReusableEvm.init(owner);
++            if (slot.native == null) {
++                slot.native = ReusableEvm.init(owner);
++                slot.native.?.compile_contracts = slot.compile_contracts;
++            }
+             return slot.native.?.execute(allocator, request);
+         }
+     }
+--- a/src/node/import_speculation.zig
++++ b/src/node/import_speculation.zig
+@@ -143,6 +143,7 @@
+         for (views, workers) |*view, *state| {
+             view.* = speculation.flat_view.FlatViewBackend.init(allocator, reader);
+             state.* = .{ .parent = view.backend(), .evm = evm_backend.ReusableEvm.init(allocator) };
++            state.evm.compile_contracts = false;
+         }
+         self.* = .{
+             .allocator = allocator,

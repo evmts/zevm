@@ -38,13 +38,18 @@ class KernelTraceTest(unittest.TestCase):
     def test_scheduler_join_excludes_boundary_reads_and_clr_managed_thread_ids(self):
         span = dict(method="newPayload", stage="validating", start_monotonic_ns=100, wall_ns=100)
         threads = [dict(tid=7, state="S", wchan="futex_wait"), dict(tid=9, state="D")]
-        samples = [dict(monotonicNs=start, readDurationNs=3, threads=threads) for start in (98, 100, 196, 199, 200)]
+        samples = [dict(monotonicNs=start, readDurationNs=3, threads=threads, processCpuTicks=start,
+                        storageReadBytes=start*2, storageWriteBytes=start*3,
+                        pressureTotalUs={"io": {"full": start*4}}) for start in (98, 100, 196, 199, 200)]
         block = dict(height=1, zevm={"nativeStages": [dict(span, tid=7)]},
                      nethermind={"nativeSpans": [dict(span, start_managed_thread=7)]})
         for client in ("zevm", "nethermind"):
             row = stage_waits.measure([block], client, samples)["newPayload/validating"]
             self.assertEqual(row["spanSamples"], 2)
             self.assertEqual(row["sampledHeights"], 1)
+            self.assertEqual(row["withinSpan"], dict(pairs=1, observedNs=96, processCpuTicks=96,
+                                                     storageReadBytes=192, storageWriteBytes=288,
+                                                     cgroupPressureUs={"io/full": 384}))
             self.assertEqual(row["processSleepSites"], {"S/futex_wait": 2, "D/<unrecorded>": 2})
             if client == "zevm":
                 self.assertEqual(row["callerSleepSites"], {"S/futex_wait": 2})

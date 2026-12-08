@@ -1,0 +1,185 @@
+{
+  "workload": "Synthetic WETH9 deposit and balanceOf, 48 senders in each of 32 Cancun blocks",
+  "qualification": "Each fresh client store and the independent Nethermind store verify every block after reopen. Host page caches are retained.",
+  "measuredBlocks": 28,
+  "settings": {
+    "clientCpus": [
+      24,
+      25,
+      26,
+      27,
+      28,
+      29
+    ],
+    "driverCpus": [
+      30,
+      31
+    ],
+    "warmupBlocks": 4,
+    "speculative": "1"
+  },
+  "canonical": {
+    "parent": "0x26b811927ac464b3e55a6e625476415fdf63a430b7ff4f6992b862100fee8af1",
+    "parentStateRoot": "0x6f3a5619811f628db007ce580d13b36e7f7018af1ec2d1f3db83ee48d26a355f",
+    "tip": "0x595189d5f270426e8a43ec996ff66f45aa92f2793c57c3616a3f33d7584103f1",
+    "tipStateRoot": "0x7c9ac6ad63a63ec343f5ea16339cfa8955de989a8a44dc2fe899030b5ebdf7a8",
+    "tipReceiptsRoot": "0x8d50d261f002333e613422e651a3636d4bd55b8ed75490fd99bc88aa12706376",
+    "verifiedHeaders": 32
+  },
+  "inputsSha256": {
+    "payloads.jsonl": "34f1014b742a15c67eca87fefd135e59d6b31c3d3caab34eaf1da546beeb4e5a",
+    "fcus.jsonl": "62aa8160540734eaa390b685d63c27e185eef1f602c9157094b8d58a9f7098ba"
+  },
+  "byClientExecutableSha256": {
+    "2a7fb5281c703dd3234afad400e826ef19aba89653b1db16deecef11f1e55a52": {
+      "trials": [
+        {
+          "trial": "aggr-q1",
+          "receiptSha256": "6ee8a65a4e8c18702b63ec3f261804e35a506cef68b1ce98b120cbe3cbc971eb",
+          "newPayloadMs": 103.415,
+          "iterationMs": 195.668,
+          "mgasPerSecond": 178.258,
+          "processCpuSecondsIncludingWarmup": 0.3,
+          "processCpuClockTicksPerSecond": 100
+        },
+        {
+          "trial": "aggr-q2",
+          "receiptSha256": "e12450a63c72b19cb125462e667f40a16c4917bc424741fb749979452ddf2d55",
+          "newPayloadMs": 101.37,
+          "iterationMs": 190.324,
+          "mgasPerSecond": 183.263,
+          "processCpuSecondsIncludingWarmup": 0.29,
+          "processCpuClockTicksPerSecond": 100
+        },
+        {
+          "trial": "aggr-q3",
+          "receiptSha256": "4f4d33853fa482d763a4b6c600a73e6b3f343c88ab5a3a49658e0544b93209fa",
+          "newPayloadMs": 101.87,
+          "iterationMs": 190.544,
+          "mgasPerSecond": 183.052,
+          "processCpuSecondsIncludingWarmup": 0.3,
+          "processCpuClockTicksPerSecond": 100
+        }
+      ],
+      "medianMgasPerSecond": 183.052,
+      "medianNewPayloadMs": 101.87
+    },
+    "ba9e36527ce4f819920f963edbbf025237e6d275670ba4dac46368067389f25c": {
+      "trials": [
+        {
+          "trial": "con-q1",
+          "receiptSha256": "a58e728365348f4e92e23e26cb0401034602950059c70f663932eb29fe4a7312",
+          "newPayloadMs": 102.856,
+          "iterationMs": 194.593,
+          "mgasPerSecond": 179.243,
+          "processCpuSecondsIncludingWarmup": 0.29,
+          "processCpuClockTicksPerSecond": 100
+        },
+        {
+          "trial": "con-q2",
+          "receiptSha256": "8fbb86299b59ffb2423b43a023439ebb01ac6de330b4519abfa0116931186c21",
+          "newPayloadMs": 103.936,
+          "iterationMs": 189.8,
+          "mgasPerSecond": 183.769,
+          "processCpuSecondsIncludingWarmup": 0.3,
+          "processCpuClockTicksPerSecond": 100
+        },
+        {
+          "trial": "con-q3",
+          "receiptSha256": "ab3dca68194bbc09aeff85999a3460ba4429d82f8a457468e1ada9bce5d048a4",
+          "newPayloadMs": 103.651,
+          "iterationMs": 189.413,
+          "mgasPerSecond": 184.144,
+          "processCpuSecondsIncludingWarmup": 0.3,
+          "processCpuClockTicksPerSecond": 100
+        },
+        {
+          "trial": "con-q4",
+          "receiptSha256": "2cd11a0b72f24c8a3aa15c29b4f17b71ed8f53422e8a1b06fcb73fe1448b31a0",
+          "newPayloadMs": 106.026,
+          "iterationMs": 195.828,
+          "mgasPerSecond": 178.112,
+          "processCpuSecondsIncludingWarmup": 0.3,
+          "processCpuClockTicksPerSecond": 100
+        }
+      ],
+      "medianMgasPerSecond": 181.506,
+      "medianNewPayloadMs": 103.7935
+    },
+    "85e6e400aa6de6d8afbf9d31a0e5f35143760030485fb1237bfdce865b94e0af": {
+      "trials": [
+        {
+          "trial": "off-q1",
+          "receiptSha256": "221a41b8b4869d9843c375608c95fc0abdb6100e82622897b295b27c5f780166",
+          "newPayloadMs": 77.625,
+          "iterationMs": 160.869,
+          "mgasPerSecond": 216.819,
+          "processCpuSecondsIncludingWarmup": 0.2,
+          "processCpuClockTicksPerSecond": 100
+        },
+        {
+          "trial": "off-q2",
+          "receiptSha256": "12f64c48633212f9ad691775b452540f20846c51d94b6b1bc3e07768c790f522",
+          "newPayloadMs": 77.728,
+          "iterationMs": 160.167,
+          "mgasPerSecond": 217.768,
+          "processCpuSecondsIncludingWarmup": 0.2,
+          "processCpuClockTicksPerSecond": 100
+        },
+        {
+          "trial": "off-q3",
+          "receiptSha256": "66ae240892cd2de0fbada6ff0fe62062274b14b9e00ac329f835014b8fc2cc8c",
+          "newPayloadMs": 77.357,
+          "iterationMs": 166.399,
+          "mgasPerSecond": 209.612,
+          "processCpuSecondsIncludingWarmup": 0.2,
+          "processCpuClockTicksPerSecond": 100
+        },
+        {
+          "trial": "off-q4",
+          "receiptSha256": "ded923e950bf1aee221bef8e86221702af8c60b217930b837820992e264b4e60",
+          "newPayloadMs": 78.382,
+          "iterationMs": 166.335,
+          "mgasPerSecond": 209.693,
+          "processCpuSecondsIncludingWarmup": 0.2,
+          "processCpuClockTicksPerSecond": 100
+        }
+      ],
+      "medianMgasPerSecond": 213.256,
+      "medianNewPayloadMs": 77.6765
+    },
+    "d2dd2d09c0e9e6913b9316c42543b19b5b897a4f6af7ead662f99e0e6a27f680": {
+      "trials": [
+        {
+          "trial": "ordered-q1",
+          "receiptSha256": "056d3f4ab80aa4b93f187a8682f0822f6b0b806d4a476d232d686ef0f315066f",
+          "newPayloadMs": 77.386,
+          "iterationMs": 164.963,
+          "mgasPerSecond": 211.437,
+          "processCpuSecondsIncludingWarmup": 0.2,
+          "processCpuClockTicksPerSecond": 100
+        },
+        {
+          "trial": "ordered-q2",
+          "receiptSha256": "0bb85217eaf9630e110f052af84bb38fc8d46f412de0e3a0c277e9ad03b4bea9",
+          "newPayloadMs": 77.813,
+          "iterationMs": 169.572,
+          "mgasPerSecond": 205.69,
+          "processCpuSecondsIncludingWarmup": 0.2,
+          "processCpuClockTicksPerSecond": 100
+        },
+        {
+          "trial": "ordered-q3",
+          "receiptSha256": "5c6b8c7fcd4b51198dd41b454a0ae768a232c3ead4fbf19c52f550e0a5ab800e",
+          "newPayloadMs": 78.827,
+          "iterationMs": 161.273,
+          "mgasPerSecond": 216.275,
+          "processCpuSecondsIncludingWarmup": 0.2,
+          "processCpuClockTicksPerSecond": 100
+        }
+      ],
+      "medianMgasPerSecond": 211.437,
+      "medianNewPayloadMs": 77.813
+    }
+  }
+}
