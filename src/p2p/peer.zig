@@ -16,6 +16,8 @@
 //! The peer itself keeps no sync state; the downloader coordinates all peers.
 //! Writes come from several threads, so they are serialized by `write_mutex`.
 const std = @import("std");
+const native_net = @import("../platform/native/net.zig");
+const native_io = @import("../platform/native/io.zig");
 const rlpx = @import("rlpx.zig");
 const eth68 = @import("eth68.zig");
 const eth69 = @import("eth69.zig");
@@ -79,9 +81,9 @@ pub const Peer = struct {
     remote_latest_block: u64 = 0,
     /// True when both sides advertised snap/1.
     snap: bool,
-    client_id_buf: [64]u8 = [_]u8{0} ** 64,
+    client_id_buf: [64]u8 = @as([64]u8, @splat(0)),
     client_id_len: u8 = 0,
-    write_mutex: std.Thread.Mutex = .{},
+    write_mutex: native_io.Mutex = .{},
     thread: ?std.Thread = null,
     alive: std.atomic.Value(bool) = std.atomic.Value(bool).init(true),
     /// Senders that hold this peer outside the service's peer lock; `destroy` waits for them.
@@ -89,7 +91,7 @@ pub const Peer = struct {
     /// Hashes this peer already knows (sent by or announced to it). Guarded by `write_mutex`.
     known_txs: known_txs_mod.KnownTxs = .{},
     /// Hash of the last head announced to this peer.
-    announced_head: [32]u8 = [_]u8{0} ** 32,
+    announced_head: [32]u8 = @as([32]u8, @splat(0)),
     next_request_id: u64 = 1,
 
     /// Hello + eth Status exchange. Takes ownership of `conn` on success.
@@ -120,7 +122,7 @@ pub const Peer = struct {
 
         const remote = try exchangeStatus(allocator, rt, &conn, eth_version);
         const peer = try allocator.create(Peer);
-        var cid_buf = [_]u8{0} ** 64;
+        var cid_buf = @as([64]u8, @splat(0));
         const cid_len: usize = @min(remote_hello.hello.client_id.len, cid_buf.len);
         for (remote_hello.hello.client_id[0..cid_len], 0..) |ch, idx| {
             cid_buf[idx] = if (ch >= 0x20 and ch <= 0x7e and ch != ' ' and ch != '"') ch else '_';
@@ -154,7 +156,7 @@ pub const Peer = struct {
     /// Marks the peer dead and unblocks its reader; the service reaps it.
     pub fn kick(self: *Peer) void {
         self.alive.store(false, .seq_cst);
-        std.posix.shutdown(self.conn.stream.handle, .both) catch |err| {
+        native_net.shutdown(self.conn.stream.handle, .both) catch |err| {
             log.debug(.p2p, "peer_shutdown_failed error={s}", .{@errorName(err)});
         };
     }
@@ -164,7 +166,7 @@ pub const Peer = struct {
         self.kick();
         if (self.thread) |thread| thread.join();
         // The socket is shut down, so a pinned sender fails fast and unpins.
-        while (self.pins.load(.seq_cst) != 0) std.Thread.sleep(100 * std.time.ns_per_us);
+        while (self.pins.load(.seq_cst) != 0) native_io.sleep(100 * std.time.ns_per_us);
         self.conn.close();
         self.known_txs.deinit(self.allocator);
         self.allocator.destroy(self);
@@ -228,7 +230,7 @@ pub const Peer = struct {
 
     pub fn sendSnap(self: *Peer, code: snap_messages.MessageCode, data: []const u8) !void {
         if (!self.snap) return error.NoSnapCapability;
-        try self.send(self.snap_offset + @intFromEnum(code), data);
+        try self.send(self.snap_offset + @backingInt(code), data);
     }
 
     fn readLoop(self: *Peer) void {
@@ -256,7 +258,7 @@ pub const Peer = struct {
             rlpx.p2p.ping_code => return self.send(rlpx.p2p.pong_code, &rlpx.p2p.empty_list),
             rlpx.p2p.pong_code => return,
             rlpx.p2p.disconnect_code => {
-                const reason_code: u8 = if (rlpx.p2p.decodeDisconnect(data)) |r| @intFromEnum(r) else |_| 0xff;
+                const reason_code: u8 = if (rlpx.p2p.decodeDisconnect(data)) |r| @backingInt(r) else |_| 0xff;
                 log.info(.p2p, "peer_remote_disconnect id={} snap={} client={s} code={}", .{
                     self.id,
                     self.snap,
@@ -270,11 +272,11 @@ pub const Peer = struct {
         if (code < base_protocol_length) return;
         if (code < self.snap_offset) {
             if (code - base_protocol_length == eth69.block_range_update_code) return self.onBlockRangeUpdate(data);
-            const eth_code = std.meta.intToEnum(eth68.MessageCode, code - base_protocol_length) catch return;
+            const eth_code = std.enums.fromInt(eth68.MessageCode, code - base_protocol_length) orelse return;
             return self.handleEth(eth_code, data);
         }
         if (!self.snap or code >= self.snap_offset + snap_messages.protocol_length) return;
-        const snap_code = std.meta.intToEnum(snap_messages.MessageCode, code - self.snap_offset) catch return;
+        const snap_code = std.enums.fromInt(snap_messages.MessageCode, code - self.snap_offset) orelse return;
         try self.handleSnap(snap_code, data);
     }
 
@@ -318,7 +320,7 @@ pub const Peer = struct {
         while (!self.rt.runtime_mutex.tryLock()) {
             if (self.host.runtimeHeldForReply(self.host.ctx)) return false;
             if (!self.isAlive()) return false;
-            std.Thread.sleep(100 * std.time.ns_per_us);
+            native_io.sleep(100 * std.time.ns_per_us);
         }
         return true;
     }
@@ -420,7 +422,7 @@ pub fn poolHas(rt: *runtime_mod.NodeRuntime, hash: [32]u8) bool {
 }
 
 pub fn ethCode(code: eth68.MessageCode) u64 {
-    return base_protocol_length + @intFromEnum(code);
+    return base_protocol_length + @backingInt(code);
 }
 
 fn hasCapability(caps: []const rlpx.p2p.Capability, name: []const u8, version: u32) bool {

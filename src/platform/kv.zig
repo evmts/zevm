@@ -172,7 +172,7 @@ pub const MemKv = struct {
 
     allocator: std.mem.Allocator,
     columns: [Column.count]std.ArrayListUnmanaged(OwnedEntry),
-    budgets: [Column.count]u64 = [_]u64{0} ** Column.count,
+    budgets: [Column.count]u64 = @as([Column.count]u64, @splat(0)),
     closed: bool = false,
 
     const vtable = KvBackend.VTable{
@@ -186,7 +186,7 @@ pub const MemKv = struct {
     pub fn init(allocator: std.mem.Allocator) MemKv {
         return .{
             .allocator = allocator,
-            .columns = [_]std.ArrayListUnmanaged(OwnedEntry){.empty} ** Column.count,
+            .columns = @as([Column.count]std.ArrayListUnmanaged(OwnedEntry), @splat(.empty)),
         };
     }
 
@@ -233,7 +233,7 @@ pub const MemKv = struct {
 
     /// Applies one op whose copy (`staged`) and insert capacity were reserved. Cannot fail.
     fn applyStaged(self: *MemKv, op: Op, staged: ?OwnedEntry) void {
-        const col = &self.columns[@intFromEnum(op.column)];
+        const col = &self.columns[@backingInt(op.column)];
         const idx = lowerBound(col.items, op.key);
         const found = idx < col.items.len and std.mem.eql(u8, col.items[idx].key, op.key);
         if (staged) |entry| {
@@ -258,7 +258,7 @@ pub const MemKv = struct {
     ) Error!bool {
         const self: *const MemKv = @ptrCast(@alignCast(ptr));
         if (self.closed) return error.Closed;
-        const items = self.columns[@intFromEnum(column)].items;
+        const items = self.columns[@backingInt(column)].items;
         const idx = lowerBound(items, key);
         if (idx >= items.len or !std.mem.eql(u8, items[idx].key, key)) return false;
         out.clearRetainingCapacity();
@@ -275,11 +275,11 @@ pub const MemKv = struct {
         defer self.allocator.free(staged);
         @memset(staged, null);
         errdefer for (staged) |slot| if (slot) |entry| self.freeEntry(entry);
-        var inserts = [_]usize{0} ** Column.count;
+        var inserts = @as([Column.count]usize, @splat(0));
         for (ops, staged) |op, *slot| {
             const value = op.value orelse continue;
             slot.* = try self.copyEntry(op.key, value);
-            inserts[@intFromEnum(op.column)] += 1;
+            inserts[@backingInt(op.column)] += 1;
         }
         for (&self.columns, inserts) |*col, count| {
             col.ensureUnusedCapacity(self.allocator, count) catch return error.OutOfMemory;
@@ -295,7 +295,7 @@ pub const MemKv = struct {
     ) Error!Iterator {
         const self: *const MemKv = @ptrCast(@alignCast(ptr));
         if (self.closed) return error.Closed;
-        const items = self.columns[@intFromEnum(column)].items;
+        const items = self.columns[@backingInt(column)].items;
         const first = lowerBound(items, start);
         const count = items.len - first;
         const copy = allocator.alloc(OwnedEntry, count) catch return error.OutOfMemory;
@@ -323,7 +323,7 @@ pub const MemKv = struct {
         const self: *MemKv = @ptrCast(@alignCast(ptr));
         if (self.closed) return error.Closed;
         if (std.mem.order(u8, start, end) != .lt) return;
-        const col = &self.columns[@intFromEnum(column)];
+        const col = &self.columns[@backingInt(column)];
         const lo = lowerBound(col.items, start);
         const hi = lowerBound(col.items, end);
         std.debug.assert(lo <= hi);
@@ -337,7 +337,7 @@ pub const MemKv = struct {
 
     fn setCacheBudgetVTable(ptr: *anyopaque, column: Column, bytes: u64) void {
         const self: *MemKv = @ptrCast(@alignCast(ptr));
-        self.budgets[@intFromEnum(column)] = bytes;
+        self.budgets[@backingInt(column)] = bytes;
     }
 };
 
@@ -354,7 +354,7 @@ test "MemKv isolates columns, orders keys, and supports deleteRange" {
         .{ .column = .storage, .key = "a", .value = "slot-a" },
     }, true);
 
-    var out = std.ArrayList(u8){};
+    var out: std.ArrayList(u8) = .empty;
     defer out.deinit(allocator);
     try std.testing.expect(try kv.get(.accounts, "a", &out, allocator));
     try std.testing.expectEqualStrings("1", out.items);
@@ -376,5 +376,5 @@ test "MemKv isolates columns, orders keys, and supports deleteRange" {
     try std.testing.expectEqualStrings("3", out.items);
 
     kv.setCacheBudget(.storage, 4096);
-    try std.testing.expectEqual(@as(u64, 4096), mem.budgets[@intFromEnum(Column.storage)]);
+    try std.testing.expectEqual(@as(u64, 4096), mem.budgets[@backingInt(Column.storage)]);
 }

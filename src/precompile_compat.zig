@@ -75,7 +75,7 @@ test "pq precompile overrides dispatch NTT and reject malformed input" {
     const allocator = std.testing.allocator;
     try std.testing.expect(pq_precompile_overrides[0].address.equals(post_quantum.NTT_ADDRESS));
     try std.testing.expect(pq_precompile_overrides[1].address.equals(post_quantum.LEAN_SPHINCS_ADDRESS));
-    var input = [_]u8{0} ** (2 + 512 * 2);
+    var input = @as([(2 + 512 * 2)]u8, @splat(0));
     const out = try pq_precompile_overrides[0].execute(null, allocator, &input, 10_000);
     defer allocator.free(out.output);
     try std.testing.expect(out.success);
@@ -93,7 +93,7 @@ test "precompile_compat ecrecover rejects insufficient gas and invalid v values"
         execute(allocator, ecrecover_addr, &.{}, precompiles.ECRECOVER_GAS - 1, .OSAKA),
     );
 
-    var bad_v = [_]u8{0} ** 128;
+    var bad_v = @as([128]u8, @splat(0));
     bad_v[63] = 29;
     const res = try execute(allocator, ecrecover_addr, &bad_v, precompiles.ECRECOVER_GAS, .OSAKA);
     defer allocator.free(res.output);
@@ -119,14 +119,14 @@ test "precompile_compat delegates non-ecrecover precompiles to SHA256 (0x02)" {
 test "precompile_compat ecrecover accepts high-s and matches the Zig recovery" {
     const allocator = std.testing.allocator;
     const ecrecover_addr = primitives.Address.fromU256(1);
-    var key = [_]u8{0} ** 32;
+    var key = @as([32]u8, @splat(0));
     key[31] = 0x07;
-    const hash = [_]u8{0x5C} ** 32;
+    const hash = @as([32]u8, @splat(0x5C));
     const signature = try crypto.Crypto.unaudited_signHash(hash, key);
     const signer = (try crypto.Crypto.unaudited_getPublicKey(key)).toAddress();
 
     // (r, n - s) with the other parity is the same signature in high-s form.
-    var input = [_]u8{0} ** 128;
+    var input = @as([128]u8, @splat(0));
     @memcpy(input[0..32], &hash);
     input[63] = 27 + (1 - signature.recoveryId());
     std.mem.writeInt(u256, input[64..96], signature.r, .big);
@@ -135,7 +135,7 @@ test "precompile_compat ecrecover accepts high-s and matches the Zig recovery" {
     const res = try execute(allocator, ecrecover_addr, &input, precompiles.ECRECOVER_GAS, .OSAKA);
     defer allocator.free(res.output);
     try std.testing.expectEqual(@as(usize, 32), res.output.len);
-    try std.testing.expectEqualSlices(u8, &([_]u8{0} ** 12), res.output[0..12]);
+    try std.testing.expectEqualSlices(u8, &(@as([12]u8, @splat(0))), res.output[0..12]);
     try std.testing.expectEqualSlices(u8, &signer.bytes, res.output[12..32]);
 
     const zig_pubkey = try crypto.secp256k1.recoverPubkeyAllowHighS(

@@ -378,9 +378,9 @@ fn resolveNumber(rt: *const runtime.NodeRuntime, tag: []const u8) ?u64 {
 }
 
 test "bloomMatchesFilter tests standard Ethereum 2048-bit LogsBloom bits" {
-    const addr = primitives.Address.Address{ .bytes = [_]u8{0xde} ** 20 };
-    const topic = [_]u8{0xab} ** 32;
-    var bloom = [_]u8{0} ** 256;
+    const addr = primitives.Address.Address{ .bytes = @as([20]u8, @splat(0xde)) };
+    const topic = @as([32]u8, @splat(0xab));
+    var bloom = @as([256]u8, @splat(0));
     // Empty bloom rejects address/topic filters.
     try std.testing.expect(!bloomMatchesFilter(&bloom, .{ .addresses = &.{addr} }));
     try std.testing.expect(bloomMatchesFilter(&bloom, .{}));

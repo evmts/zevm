@@ -79,7 +79,7 @@ fn RecordedNode(comptime mode: enum { single, pair, detach }) type {
 const Cursor = struct {
     events: []const Event,
 
-    fn take(self: *Cursor, comptime tag: EventTag) !std.meta.TagPayload(Event, tag) {
+    fn take(self: *Cursor, comptime tag: EventTag) !@FieldType(Event, @tagName(tag)) {
         try expect(self.events.len > 0);
         const event = self.events[0];
         try expectEqual(tag, std.meta.activeTag(event));
@@ -371,7 +371,7 @@ test "trusted control operations deliver their new settings to an extension" {
 }
 
 test "light sync progress publishes status, readiness, checkpoint and head transitions" {
-    const checkpoint = [_]u8{0xa7} ** 32;
+    const checkpoint = @as([32]u8, @splat(0xa7));
     var f: RecordedNode(.single) = .{};
     try f.init(.{
         .mode = .light,
@@ -385,7 +385,7 @@ test "light sync progress publishes status, readiness, checkpoint and head trans
     // Reporting the same progress again must not repeat a transition.
     try rt.setLightSyncProgress(.synced, 12, 11, 10, 120);
     const cursor = try f.finish();
-    var seen = std.EnumSet(EventTag).initEmpty();
+    var seen: std.EnumSet(EventTag) = .empty;
     for (cursor.events) |event| {
         const tag = std.meta.activeTag(event);
         try expect(!seen.contains(tag));
@@ -412,17 +412,17 @@ test "light sync progress publishes status, readiness, checkpoint and head trans
 test "fork follow requires a trusted fork with an upstream URL" {
     try std.testing.expectError(error.InvalidConfig, config.load(allocator, &.{"--fork-follow"}));
     // Supply a valid light configuration and add only the incompatible flag.
-    const light_args = [_][]const u8{ "--mode", "light", "--consensus-rpc-url", "http://beacon.invalid", "--checkpoint", "0x" ++ "11" ** 32 };
+    const light_args = [_][]const u8{ "--mode", "light", "--consensus-rpc-url", "http://beacon.invalid", "--checkpoint", "0x" ++ (std.mem.asBytes(&@as([32][2]u8, @splat("11".*)))) };
     var light = try config.load(allocator, &light_args);
     defer light.deinit(allocator);
     try std.testing.expectError(error.InvalidConfig, config.load(allocator, &(light_args ++ [_][]const u8{"--fork-follow"})));
 
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    try tmp.dir.writeFile(.{ .sub_path = "follow.json", .data = 
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "follow.json", .data =
         \\{"mode":{"trusted":{"fork":{"follow":true}}}}
     });
-    const path = try tmp.dir.realpathAlloc(allocator, "follow.json");
+    const path = try tmp.dir.realPathFileAlloc(std.testing.io, "follow.json", allocator);
     defer allocator.free(path);
     try std.testing.expectError(error.InvalidConfig, config.load(allocator, &.{ "--config", path }));
 }

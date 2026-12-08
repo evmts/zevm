@@ -19,7 +19,7 @@ pub const ecrecover = struct {
     /// Zero-allocation ECRECOVER writing a 32-byte left-padded address into `out`,
     /// returning `out[0..32]` on recovery or `&.{}` on invalid signature.
     pub fn executeInto(input: []const u8, out: *[32]u8) []const u8 {
-        var input_buf = [_]u8{0} ** 128;
+        var input_buf = @as([128]u8, @splat(0));
         const copy_len = @min(input.len, input_buf.len);
         @memcpy(input_buf[0..copy_len], input[0..copy_len]);
 

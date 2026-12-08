@@ -6,6 +6,7 @@
 //!
 //!     ZEVM_SOAK=1 zig build test -Dtest-filter="flat_lsm soak"
 const std = @import("std");
+const native_io = @import("../platform/native/io.zig");
 const runtime_full = @import("runtime_full.zig");
 const fixtures = @import("runtime_full_fixtures_test.zig");
 
@@ -15,7 +16,7 @@ const transfers_per_block: u64 = 48;
 
 test "flat_lsm soak: heap outside the memtable plateaus across memtable flush cycles" {
     if (comptime !runtime_full.enabled) return;
-    if (std.posix.getenv("ZEVM_SOAK") == null) return error.SkipZigTest;
+    if (native_io.getenv("ZEVM_SOAK") == null) return error.SkipZigTest;
 
     var chain = try fixtures.produceChainWithTransfers(
         std.testing.allocator,

@@ -28,11 +28,11 @@ pub const Environment = struct {
 /// `model name` from /proc/cpuinfo on Linux; "unknown" elsewhere.
 pub fn cpuModel(allocator: std.mem.Allocator) []const u8 {
     if (builtin.os.tag != .linux) return "unknown";
-    const text = std.fs.cwd().readFileAlloc(allocator, "/proc/cpuinfo", 1 << 20) catch return "unknown";
+    const text = std.Io.Dir.cwd().readFileAlloc(harness.io(), "/proc/cpuinfo", allocator, .limited(1 << 20)) catch return "unknown";
     var lines = std.mem.splitScalar(u8, text, '\n');
     while (lines.next()) |line| {
         if (!std.mem.startsWith(u8, line, "model name")) continue;
-        const colon = std.mem.indexOfScalar(u8, line, ':') orelse continue;
+        const colon = std.mem.findScalar(u8, line, ':') orelse continue;
         return std.mem.trim(u8, line[colon + 1 ..], " \t");
     }
     return "unknown";
@@ -302,6 +302,6 @@ pub fn markdown(allocator: std.mem.Allocator, r: *const Report) ![]u8 {
 }
 
 pub fn writeFile(path: []const u8, bytes: []const u8) !void {
-    if (std.fs.path.dirname(path)) |dir| try std.fs.cwd().makePath(dir);
-    try std.fs.cwd().writeFile(.{ .sub_path = path, .data = bytes });
+    if (std.fs.path.dirname(path)) |dir| try std.Io.Dir.cwd().createDirPath(harness.io(), dir);
+    try std.Io.Dir.cwd().writeFile(harness.io(), .{ .sub_path = path, .data = bytes });
 }

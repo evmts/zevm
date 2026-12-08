@@ -8,17 +8,18 @@ const TestLog = struct {
     ends: [3]usize,
 
     /// Three one-operation records; the first `synced` are synced before the next append.
-    fn create(dir: std.fs.Dir, synced: usize) !TestLog {
+    fn create(dir: std.Io.Dir, synced: usize) !TestLog {
         const allocator = std.testing.allocator;
         var log = try wal.Wal.open(dir, false);
-        defer log.file.close();
+        defer log.file.close(std.testing.io);
         var ends: [3]usize = undefined;
         for (&ends, 1..) |*end, seq| {
             try log.append(allocator, &.{.{ .column = .meta, .key = "key", .value = "value" }}, seq);
             if (seq <= synced) try log.sync(seq);
             end.* = @intCast(log.len);
         }
-        return .{ .bytes = try log.file.readToEndAlloc(allocator, 1 << 20), .salt = log.salt, .ends = ends };
+        var reader = log.file.reader(std.testing.io, &.{});
+        return .{ .bytes = try reader.interface.allocRemaining(allocator, .limited((1 << 20) + 1)), .salt = log.salt, .ends = ends };
     }
 
     fn replay(self: TestLog, len: usize, flushed: u64) !wal.Reader {
@@ -66,13 +67,13 @@ test "wal refuses damage to synced records and drops unsynced ones" {
 test "wal open locks the store and refuses a damaged or missing log" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    try tmp.dir.writeFile(.{ .sub_path = "MANIFEST", .data = "" });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "MANIFEST", .data = "" });
     try std.testing.expectError(error.Corrupt, wal.Wal.open(tmp.dir, false));
-    try tmp.dir.deleteFile("MANIFEST");
+    try tmp.dir.deleteFile(std.testing.io, "MANIFEST");
     var log = try wal.Wal.open(tmp.dir, false);
     try std.testing.expectError(error.WouldBlock, wal.Wal.open(tmp.dir, false));
-    log.file.close();
-    try tmp.dir.writeFile(.{ .sub_path = "wal.log", .data = "x" ** (@sizeOf(wal.FileHeader) + 1) });
+    log.file.close(std.testing.io);
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "wal.log", .data = (&@as([(@sizeOf(wal.FileHeader) + 1)]u8, @splat("x"[0]))) });
     try std.testing.expectError(error.Corrupt, wal.Wal.open(tmp.dir, false));
 }
 

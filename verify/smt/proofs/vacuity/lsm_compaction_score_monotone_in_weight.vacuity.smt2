@@ -6,7 +6,7 @@
 ;; This file asserts ONLY the hypotheses. Expected `sat`: the hypotheses
 ;; are consistent, so the companion `unsat` proof is not vacuous.
 ;; Modeled Zig source:
-;; --- src/lsm/compaction.zig:45 (levelScore)
+;; --- src/lsm/compaction.zig:46 (levelScore)
 ;;   | pub fn levelScore(weight: u64, level_bytes: u64) u64 {
 ;;   |     return weight *| 1024 / @max(1, level_bytes);
 ;;   | }

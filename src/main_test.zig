@@ -57,9 +57,9 @@ test "fork URL startup log redacts API keys and credentials" {
     for (cases) |case| {
         const safe = log.redactUrl(&buffer, case.url);
         try std.testing.expectEqualStrings(case.expected, safe);
-        try std.testing.expect(std.mem.indexOf(u8, safe, "SECRET") == null);
-        try std.testing.expect(std.mem.indexOf(u8, safe, "Secret") == null);
-        try std.testing.expect(std.mem.indexOf(u8, safe, "hunter2") == null);
+        try std.testing.expect(std.mem.find(u8, safe, "SECRET") == null);
+        try std.testing.expect(std.mem.find(u8, safe, "Secret") == null);
+        try std.testing.expect(std.mem.find(u8, safe, "hunter2") == null);
     }
 }
 
@@ -115,8 +115,8 @@ test "JWT secret hex parser accepts geth format and rejects bad lengths" {
 test "JWT secret file loads from disk" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    try tmp.dir.writeFile(.{ .sub_path = "jwt.hex", .data = "7365637265747365637265747365637265747365637265747365637265747365" });
-    const path = try tmp.dir.realpathAlloc(std.testing.allocator, "jwt.hex");
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "jwt.hex", .data = "7365637265747365637265747365637265747365637265747365637265747365" });
+    const path = try tmp.dir.realPathFileAlloc(std.testing.io, "jwt.hex", std.testing.allocator);
     defer std.testing.allocator.free(path);
 
     const secret = try config.loadJwtSecretFile(std.testing.allocator, path);

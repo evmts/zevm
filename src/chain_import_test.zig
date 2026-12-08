@@ -1,4 +1,5 @@
 const std = @import("std");
+const native_io = @import("platform/native/io.zig");
 const chain_import = @import("chain_import.zig");
 const blockchain_mod = @import("blockchain");
 const primitives = @import("primitives");
@@ -12,7 +13,7 @@ test "decodeNextBlock decodes block header and empty body" {
         .state_root = primitives.State.EMPTY_TRIE_ROOT,
         .transactions_root = primitives.BlockHeader.EMPTY_TRANSACTIONS_ROOT,
         .receipts_root = primitives.BlockHeader.EMPTY_RECEIPTS_ROOT,
-        .logs_bloom = [_]u8{0} ** primitives.BlockHeader.BLOOM_SIZE,
+        .logs_bloom = @as([primitives.BlockHeader.BLOOM_SIZE]u8, @splat(0)),
         .difficulty = 0,
         .number = 1,
         .gas_limit = 1_000_000,
@@ -20,7 +21,7 @@ test "decodeNextBlock decodes block header and empty body" {
         .timestamp = 42,
         .extra_data = "chain",
         .mix_hash = primitives.Hash.ZERO,
-        .nonce = [_]u8{0} ** primitives.BlockHeader.NONCE_SIZE,
+        .nonce = @as([primitives.BlockHeader.NONCE_SIZE]u8, @splat(0)),
         .base_fee_per_gas = 7,
     };
     _ = &header;
@@ -54,7 +55,7 @@ test "decodeNextBlock owns ommer extra data" {
         .state_root = primitives.State.EMPTY_TRIE_ROOT,
         .transactions_root = primitives.BlockHeader.EMPTY_TRANSACTIONS_ROOT,
         .receipts_root = primitives.BlockHeader.EMPTY_RECEIPTS_ROOT,
-        .logs_bloom = [_]u8{0} ** primitives.BlockHeader.BLOOM_SIZE,
+        .logs_bloom = @as([primitives.BlockHeader.BLOOM_SIZE]u8, @splat(0)),
         .difficulty = 0,
         .number = 1,
         .gas_limit = 1_000_000,
@@ -62,7 +63,7 @@ test "decodeNextBlock owns ommer extra data" {
         .timestamp = 42,
         .extra_data = "chain",
         .mix_hash = primitives.Hash.ZERO,
-        .nonce = [_]u8{0} ** primitives.BlockHeader.NONCE_SIZE,
+        .nonce = @as([primitives.BlockHeader.NONCE_SIZE]u8, @splat(0)),
         .base_fee_per_gas = 7,
     };
     _ = &header;
@@ -94,7 +95,7 @@ test "decodeNextBlock owns ommer extra data" {
 }
 
 test "decodeNextBlock accepts fixture chain stream first block" {
-    const bytes = try std.fs.cwd().readFileAlloc(std.testing.allocator, "lib/execution-apis/tests/chain.rlp", 1024 * 1024);
+    const bytes = try std.Io.Dir.cwd().readFileAlloc(native_io.handle(), "lib/execution-apis/tests/chain.rlp", std.testing.allocator, .limited(1024 * 1024));
     defer std.testing.allocator.free(bytes);
 
     var decoded = try chain_import.decodeNextBlock(std.testing.allocator, bytes);
@@ -128,7 +129,7 @@ test "importChainBytes transfers block body ownership to owned_block_bodies with
         .state_root = primitives.State.EMPTY_TRIE_ROOT,
         .transactions_root = primitives.BlockHeader.EMPTY_TRANSACTIONS_ROOT,
         .receipts_root = primitives.BlockHeader.EMPTY_RECEIPTS_ROOT,
-        .logs_bloom = [_]u8{0} ** primitives.BlockHeader.BLOOM_SIZE,
+        .logs_bloom = @as([primitives.BlockHeader.BLOOM_SIZE]u8, @splat(0)),
         .difficulty = 0,
         // number 0 (genesis) so the block is not treated as an orphan by the
         // BlockStore (a non-genesis block whose parent is absent cannot be made
@@ -140,7 +141,7 @@ test "importChainBytes transfers block body ownership to owned_block_bodies with
         .timestamp = 42,
         .extra_data = "chain-import-regression-extra",
         .mix_hash = primitives.Hash.ZERO,
-        .nonce = [_]u8{0} ** primitives.BlockHeader.NONCE_SIZE,
+        .nonce = @as([primitives.BlockHeader.NONCE_SIZE]u8, @splat(0)),
         .base_fee_per_gas = 7,
     };
     _ = &header;
@@ -158,7 +159,7 @@ test "importChainBytes transfers block body ownership to owned_block_bodies with
     var chain = try blockchain_mod.Blockchain.init(std.testing.allocator, null);
     defer chain.deinit();
 
-    var owned_block_bodies = std.ArrayList(chain_import.OwnedBlockBody){};
+    var owned_block_bodies: std.ArrayList(chain_import.OwnedBlockBody) = .empty;
     defer {
         for (owned_block_bodies.items) |*body| {
             body.deinit(std.testing.allocator);
@@ -195,7 +196,7 @@ fn encodeListFromEncoded(allocator: std.mem.Allocator, fields: []const []const u
         total_len += field.len;
     }
 
-    var result = std.ArrayList(u8){};
+    var result: std.ArrayList(u8) = .empty;
     errdefer result.deinit(allocator);
 
     if (total_len < 56) {
@@ -224,7 +225,7 @@ fn encodeBlockOfSize(allocator: std.mem.Allocator, timestamp: u64, total_size: u
         .state_root = primitives.State.EMPTY_TRIE_ROOT,
         .transactions_root = primitives.BlockHeader.EMPTY_TRANSACTIONS_ROOT,
         .receipts_root = primitives.BlockHeader.EMPTY_RECEIPTS_ROOT,
-        .logs_bloom = [_]u8{0} ** primitives.BlockHeader.BLOOM_SIZE,
+        .logs_bloom = @as([primitives.BlockHeader.BLOOM_SIZE]u8, @splat(0)),
         .difficulty = 0,
         .number = 0,
         .gas_limit = 60_000_000,
@@ -232,7 +233,7 @@ fn encodeBlockOfSize(allocator: std.mem.Allocator, timestamp: u64, total_size: u
         .timestamp = timestamp,
         .extra_data = &.{},
         .mix_hash = primitives.Hash.ZERO,
-        .nonce = [_]u8{0} ** primitives.BlockHeader.NONCE_SIZE,
+        .nonce = @as([primitives.BlockHeader.NONCE_SIZE]u8, @splat(0)),
         .base_fee_per_gas = 7,
     };
     _ = &header;
@@ -295,7 +296,7 @@ fn importBlockOfSize(
 
     var chain = try blockchain_mod.Blockchain.init(std.testing.allocator, null);
     defer chain.deinit();
-    var owned_block_bodies = std.ArrayList(chain_import.OwnedBlockBody){};
+    var owned_block_bodies: std.ArrayList(chain_import.OwnedBlockBody) = .empty;
     defer {
         for (owned_block_bodies.items) |*body| body.deinit(std.testing.allocator);
         owned_block_bodies.deinit(std.testing.allocator);
@@ -382,7 +383,7 @@ test "EIP-7934 import rejects an oversized block after valid ones" {
 
     var chain = try blockchain_mod.Blockchain.init(std.testing.allocator, null);
     defer chain.deinit();
-    var owned_block_bodies = std.ArrayList(chain_import.OwnedBlockBody){};
+    var owned_block_bodies: std.ArrayList(chain_import.OwnedBlockBody) = .empty;
     defer {
         for (owned_block_bodies.items) |*body| body.deinit(std.testing.allocator);
         owned_block_bodies.deinit(std.testing.allocator);
@@ -447,7 +448,7 @@ fn encodeLinkedBlock(
         .state_root = primitives.State.EMPTY_TRIE_ROOT,
         .transactions_root = primitives.BlockHeader.EMPTY_TRANSACTIONS_ROOT,
         .receipts_root = primitives.BlockHeader.EMPTY_RECEIPTS_ROOT,
-        .logs_bloom = [_]u8{0} ** primitives.BlockHeader.BLOOM_SIZE,
+        .logs_bloom = @as([primitives.BlockHeader.BLOOM_SIZE]u8, @splat(0)),
         .difficulty = 0,
         .number = number,
         .gas_limit = 1_000_000,
@@ -455,7 +456,7 @@ fn encodeLinkedBlock(
         .timestamp = 42 + number,
         .extra_data = &.{},
         .mix_hash = primitives.Hash.ZERO,
-        .nonce = [_]u8{0} ** primitives.BlockHeader.NONCE_SIZE,
+        .nonce = @as([primitives.BlockHeader.NONCE_SIZE]u8, @splat(0)),
         .base_fee_per_gas = 7,
     };
     _ = &header;
@@ -480,7 +481,7 @@ fn headerHashOf(allocator: std.mem.Allocator, block_rlp: []const u8) ![32]u8 {
 fn importStream(stream: []const u8) !chain_import.ImportStats {
     var chain = try blockchain_mod.Blockchain.init(std.testing.allocator, null);
     defer chain.deinit();
-    var owned_block_bodies = std.ArrayList(chain_import.OwnedBlockBody){};
+    var owned_block_bodies: std.ArrayList(chain_import.OwnedBlockBody) = .empty;
     defer {
         for (owned_block_bodies.items) |*body| body.deinit(std.testing.allocator);
         owned_block_bodies.deinit(std.testing.allocator);
@@ -504,7 +505,7 @@ test "importChainBytes enforces parent hash and block number linkage across a st
     try std.testing.expectEqual(@as(u64, 1), stats.head_block_number);
 
     // Right number, wrong parent hash.
-    const wrong_parent = try encodeLinkedBlock(allocator, 1, [_]u8{0x99} ** 32, null);
+    const wrong_parent = try encodeLinkedBlock(allocator, 1, @as([32]u8, @splat(0x99)), null);
     defer allocator.free(wrong_parent);
     const unlinked = try std.mem.concat(allocator, u8, &.{ genesis, wrong_parent });
     defer allocator.free(unlinked);
@@ -581,7 +582,7 @@ fn encodeBlockWithHeaderFieldCount(allocator: std.mem.Allocator, field_count: us
         .state_root = primitives.State.EMPTY_TRIE_ROOT,
         .transactions_root = primitives.BlockHeader.EMPTY_TRANSACTIONS_ROOT,
         .receipts_root = primitives.BlockHeader.EMPTY_RECEIPTS_ROOT,
-        .logs_bloom = [_]u8{0} ** primitives.BlockHeader.BLOOM_SIZE,
+        .logs_bloom = @as([primitives.BlockHeader.BLOOM_SIZE]u8, @splat(0)),
         .difficulty = 0,
         .number = 1,
         .gas_limit = 1_000_000,
@@ -589,7 +590,7 @@ fn encodeBlockWithHeaderFieldCount(allocator: std.mem.Allocator, field_count: us
         .timestamp = 42,
         .extra_data = extra_data,
         .mix_hash = primitives.Hash.ZERO,
-        .nonce = [_]u8{0} ** primitives.BlockHeader.NONCE_SIZE,
+        .nonce = @as([primitives.BlockHeader.NONCE_SIZE]u8, @splat(0)),
         .base_fee_per_gas = 7,
         .withdrawals_root = primitives.BlockHeader.EMPTY_WITHDRAWALS_ROOT,
     };
@@ -601,7 +602,7 @@ fn encodeBlockWithHeaderFieldCount(allocator: std.mem.Allocator, field_count: us
     try std.testing.expectEqual(@as(u8, 0xf9), shanghai_rlp[0]);
     const shanghai_fields = shanghai_rlp[3..];
 
-    const hash_field = [_]u8{0xa0} ++ [_]u8{0x11} ** 32;
+    const hash_field = [_]u8{0xa0} ++ @as([32]u8, @splat(0x11));
     const appended = [_][]const u8{
         &[_]u8{0x80}, // blob_gas_used = 0
         &[_]u8{0x80}, // excess_blob_gas = 0
@@ -609,7 +610,7 @@ fn encodeBlockWithHeaderFieldCount(allocator: std.mem.Allocator, field_count: us
         &hash_field, // requests_hash
     };
 
-    var fields = std.ArrayList([]const u8){};
+    var fields: std.ArrayList([]const u8) = .empty;
     defer fields.deinit(allocator);
     try fields.append(allocator, shanghai_fields);
     try fields.appendSlice(allocator, appended[0 .. field_count - 17]);
@@ -643,13 +644,13 @@ test "decodeNextBlock accepts only the header field counts a fork defines (NEON-
 test "decodeNextBlock caps header extra data at 32 bytes (NEON-R2-13)" {
     const allocator = std.testing.allocator;
 
-    const at_cap = try encodeBlockWithHeaderFieldCount(allocator, 17, &([_]u8{0xee} ** 32));
+    const at_cap = try encodeBlockWithHeaderFieldCount(allocator, 17, &(@as([32]u8, @splat(0xee))));
     defer allocator.free(at_cap);
     var decoded = try chain_import.decodeNextBlock(allocator, at_cap);
     defer decoded.deinit(allocator);
     try std.testing.expectEqual(@as(usize, 32), decoded.block.header.extra_data.len);
 
-    const over_cap = try encodeBlockWithHeaderFieldCount(allocator, 17, &([_]u8{0xee} ** 33));
+    const over_cap = try encodeBlockWithHeaderFieldCount(allocator, 17, &(@as([33]u8, @splat(0xee))));
     defer allocator.free(over_cap);
     try std.testing.expectError(error.InvalidChainRlp, chain_import.decodeNextBlock(allocator, over_cap));
 }
@@ -659,7 +660,7 @@ test "importChainBytes rejects a first block whose parent the populated store do
 
     var chain = try blockchain_mod.Blockchain.init(allocator, null);
     defer chain.deinit();
-    var owned_block_bodies = std.ArrayList(chain_import.OwnedBlockBody){};
+    var owned_block_bodies: std.ArrayList(chain_import.OwnedBlockBody) = .empty;
     defer {
         for (owned_block_bodies.items) |*body| body.deinit(allocator);
         owned_block_bodies.deinit(allocator);
@@ -674,7 +675,7 @@ test "importChainBytes rejects a first block whose parent the populated store do
 
     // A separate stream starts at block 1 with a parent hash the store does
     // not hold. It is rejected before it reaches the store.
-    const foreign = try encodeLinkedBlock(allocator, 1, [_]u8{0x99} ** 32, null);
+    const foreign = try encodeLinkedBlock(allocator, 1, @as([32]u8, @splat(0x99)), null);
     defer allocator.free(foreign);
     const foreign_hash = try headerHashOf(allocator, foreign);
     try std.testing.expectError(
@@ -686,7 +687,7 @@ test "importChainBytes rejects a first block whose parent the populated store do
     try std.testing.expectEqual(@as(usize, 1), owned_block_bodies.items.len);
 
     // A stream that skips ahead is rejected the same way.
-    const skipped = try encodeLinkedBlock(allocator, 5, [_]u8{0x77} ** 32, null);
+    const skipped = try encodeLinkedBlock(allocator, 5, @as([32]u8, @splat(0x77)), null);
     defer allocator.free(skipped);
     try std.testing.expectError(
         error.MissingParentBlock,
@@ -706,7 +707,7 @@ test "importChainBytes rejects a block 0 that differs from the stored genesis (R
 
     var chain = try blockchain_mod.Blockchain.init(allocator, null);
     defer chain.deinit();
-    var owned_block_bodies = std.ArrayList(chain_import.OwnedBlockBody){};
+    var owned_block_bodies: std.ArrayList(chain_import.OwnedBlockBody) = .empty;
     defer {
         for (owned_block_bodies.items) |*body| body.deinit(allocator);
         owned_block_bodies.deinit(allocator);
@@ -720,7 +721,7 @@ test "importChainBytes rejects a block 0 that differs from the stored genesis (R
 
     // Another chain's block 0: same number, different parent hash field, so
     // a different block hash.
-    const foreign_genesis = try encodeLinkedBlock(allocator, 0, [_]u8{0x99} ** 32, null);
+    const foreign_genesis = try encodeLinkedBlock(allocator, 0, @as([32]u8, @splat(0x99)), null);
     defer allocator.free(foreign_genesis);
     const foreign_hash = try headerHashOf(allocator, foreign_genesis);
     try std.testing.expect(!std.mem.eql(u8, &genesis_hash, &foreign_hash));

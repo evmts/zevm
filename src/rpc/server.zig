@@ -1,4 +1,6 @@
 const std = @import("std");
+const native_net = @import("../platform/native/net.zig");
+const native_io = @import("../platform/native/io.zig");
 const builtin = @import("builtin");
 const jsonrpc = @import("jsonrpc");
 const app_config = @import("../config.zig");
@@ -113,16 +115,16 @@ pub fn run(allocator: std.mem.Allocator, server_config: ServerConfig, handlers: 
 
 pub const RpcServer = struct {
     allocator: std.mem.Allocator,
-    tcp_server: std.net.Server,
+    tcp_server: native_net.Server,
     handlers: *const dispatcher.HandlerRegistry,
     limits: Options,
     stop_requested: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     accept_thread: ?std.Thread = null,
-    serve_error_mutex: std.Thread.Mutex = .{},
+    serve_error_mutex: native_io.Mutex = .{},
     serve_error: ?anyerror = null,
-    connection_slots: std.Thread.Semaphore,
-    active_mutex: std.Thread.Mutex = .{},
-    active_cond: std.Thread.Condition = .{},
+    connection_slots: std.Io.Semaphore,
+    active_mutex: native_io.Mutex = .{},
+    active_cond: native_io.Condition = .{},
     active_head: ?*ConnectionContext = null,
     active_connections: usize = 0,
 
@@ -246,11 +248,11 @@ pub const RpcServer = struct {
 
     pub fn boundHost(self: *const RpcServer, buffer: *[64]u8) []const u8 {
         const endpoint = std.fmt.bufPrint(buffer, "{f}", .{self.address()}) catch return "";
-        const port_separator = std.mem.lastIndexOfScalar(u8, endpoint, ':') orelse return endpoint;
+        const port_separator = std.mem.findScalarLast(u8, endpoint, ':') orelse return endpoint;
         return std.mem.trim(u8, endpoint[0..port_separator], "[]");
     }
 
-    pub fn address(self: *const RpcServer) std.net.Address {
+    pub fn address(self: *const RpcServer) native_net.Address {
         return self.tcp_server.listen_address;
     }
 
@@ -281,26 +283,26 @@ pub const RpcServer = struct {
         while (!self.stop_requested.load(.acquire)) {
             if (!self.waitForConnectionSlot()) break;
             if (!self.waitForAcceptReady()) {
-                self.connection_slots.post();
+                self.connection_slots.post(native_io.handle());
                 break;
             }
 
             const connection = self.tcp_server.accept() catch |err| {
-                self.connection_slots.post();
+                self.connection_slots.post(native_io.handle());
                 if (self.stop_requested.load(.acquire)) break;
 
                 self.setServeError(err);
                 log.warn(.rpc, "accept failed address={f} error={s}", .{ self.address(), @errorName(err) });
                 // Persistent failures such as EMFILE would otherwise spin the CPU.
                 backoff_ns = nextAcceptBackoff(backoff_ns);
-                std.Thread.sleep(backoff_ns);
+                native_io.sleep(backoff_ns);
                 continue;
             };
             backoff_ns = 0;
 
             if (self.stop_requested.load(.acquire)) {
                 connection.stream.close();
-                self.connection_slots.post();
+                self.connection_slots.post(native_io.handle());
                 break;
             }
 
@@ -316,16 +318,16 @@ pub const RpcServer = struct {
             return !self.stop_requested.load(.acquire);
         }
         while (!self.stop_requested.load(.acquire)) {
-            var poll_fds = [1]std.posix.pollfd{.{
+            var poll_fds = [1]native_net.PollFd{.{
                 .fd = self.tcp_server.stream.handle,
-                .events = std.posix.POLL.IN,
+                .events = native_net.POLL.IN,
                 .revents = 0,
             }};
-            const ready = std.posix.poll(&poll_fds, ACCEPT_POLL_TIMEOUT_MS) catch |err| {
+            const ready = native_net.poll(&poll_fds, ACCEPT_POLL_TIMEOUT_MS) catch |err| {
                 if (self.stop_requested.load(.acquire)) return false;
                 self.setServeError(err);
                 log.warn(.rpc, "accept poll failed address={f} error={s}", .{ self.address(), @errorName(err) });
-                std.Thread.sleep(ACCEPT_BACKOFF_INITIAL_NS);
+                native_io.sleep(ACCEPT_BACKOFF_INITIAL_NS);
                 continue;
             };
             if (ready > 0) return !self.stop_requested.load(.acquire);
@@ -335,8 +337,9 @@ pub const RpcServer = struct {
 
     fn waitForConnectionSlot(self: *RpcServer) bool {
         while (!self.stop_requested.load(.acquire)) {
-            self.connection_slots.timedWait(CONNECTION_SLOT_WAIT_NS) catch |err| switch (err) {
+            self.connection_slots.waitTimeout(native_io.handle(), .{ .duration = .{ .raw = .fromNanoseconds(CONNECTION_SLOT_WAIT_NS), .clock = .awake } }) catch |err| switch (err) {
                 error.Timeout => continue,
+                error.Canceled => return false,
             };
             return true;
         }
@@ -344,11 +347,11 @@ pub const RpcServer = struct {
         return false;
     }
 
-    fn spawnConnection(self: *RpcServer, connection: std.net.Server.Connection) !void {
+    fn spawnConnection(self: *RpcServer, connection: native_net.Server.Connection) !void {
         var registered = false;
         errdefer if (!registered) {
             connection.stream.close();
-            self.connection_slots.post();
+            self.connection_slots.post(native_io.handle());
         };
 
         const ctx = try self.allocator.create(ConnectionContext);
@@ -361,7 +364,7 @@ pub const RpcServer = struct {
             self.allocator.destroy(ctx);
             log.warn(.rpc, "per-ip connection limit reached remote={f} limit={}", .{ connection.address, MAX_CONNECTIONS_PER_IP });
             connection.stream.close();
-            self.connection_slots.post();
+            self.connection_slots.post(native_io.handle());
             return;
         };
         registered = true;
@@ -424,7 +427,7 @@ pub const RpcServer = struct {
             std.debug.assert(self.active_connections > 0);
             // Post before the count drops: once waitForConnections observes
             // zero, stop() returns and the caller may free `self`.
-            self.connection_slots.post();
+            self.connection_slots.post(native_io.handle());
             self.active_connections -= 1;
             self.active_cond.broadcast();
         }
@@ -445,14 +448,14 @@ pub const RpcServer = struct {
 
         var node = self.active_head;
         while (node) |ctx| : (node = ctx.next) {
-            std.posix.shutdown(ctx.connection.stream.handle, .both) catch |err| {
+            native_net.shutdown(ctx.connection.stream.handle, .both) catch |err| {
                 log.debug(.rpc, "active_connection_shutdown_failed error={s}", .{@errorName(err)});
             };
         }
     }
 
     fn unblockAccept(self: *const RpcServer) void {
-        const stream = std.net.tcpConnectToAddress(connectableAddress(self.address())) catch return;
+        const stream = native_net.tcpConnectToAddress(connectableAddress(self.address())) catch return;
         stream.close();
     }
 
@@ -496,36 +499,36 @@ pub fn isLoopbackHost(host: []const u8) bool {
     return isLoopbackAddress(address);
 }
 
-pub fn isLoopbackAddress(address: std.net.Address) bool {
+pub fn isLoopbackAddress(address: native_net.Address) bool {
     return switch (address.any.family) {
         std.posix.AF.INET => @as([4]u8, @bitCast(address.in.sa.addr))[0] == 127,
-        std.posix.AF.INET6 => std.mem.eql(u8, &address.in6.sa.addr, &([_]u8{0} ** 15 ++ [_]u8{1})),
+        std.posix.AF.INET6 => std.mem.eql(u8, &address.in6.sa.addr, &(@as([15]u8, @splat(0)) ++ [_]u8{1})),
         else => false,
     };
 }
 
 /// Resolves a listen host. Accepts IPv4/IPv6 literals and `localhost`.
-pub fn parseListenAddress(host: []const u8, port: u16) !std.net.Address {
+pub fn parseListenAddress(host: []const u8, port: u16) !native_net.Address {
     if (std.ascii.eqlIgnoreCase(host, "localhost")) {
-        return std.net.Address.initIp4(.{ 127, 0, 0, 1 }, port);
+        return native_net.Address.initIp4(.{ 127, 0, 0, 1 }, port);
     }
-    return std.net.Address.parseIp(host, port);
+    return native_net.Address.parseIp(host, port);
 }
 
 /// Maps a wildcard bind address to the matching loopback address so a local
 /// connect reaches the listener.
-pub fn connectableAddress(bound: std.net.Address) std.net.Address {
+pub fn connectableAddress(bound: native_net.Address) native_net.Address {
     switch (bound.any.family) {
         std.posix.AF.INET => {
             if (bound.in.sa.addr == 0) {
-                return std.net.Address.initIp4(.{ 127, 0, 0, 1 }, bound.getPort());
+                return native_net.Address.initIp4(.{ 127, 0, 0, 1 }, bound.getPort());
             }
         },
         std.posix.AF.INET6 => {
             if (std.mem.allEqual(u8, &bound.in6.sa.addr, 0)) {
-                var loopback = [_]u8{0} ** 16;
+                var loopback = @as([16]u8, @splat(0));
                 loopback[15] = 1;
-                return std.net.Address.initIp6(loopback, bound.getPort(), 0, 0);
+                return native_net.Address.initIp6(loopback, bound.getPort(), 0, 0);
             }
         },
         else => {},
@@ -533,13 +536,13 @@ pub fn connectableAddress(bound: std.net.Address) std.net.Address {
     return bound;
 }
 
-fn sendRawResponse(stream: std.net.Stream, bytes: []const u8) void {
+fn sendRawResponse(stream: native_net.Stream, bytes: []const u8) void {
     stream.writeAll(bytes) catch |err| {
         log.debug(.rpc, "raw_response_write_failed error={s}", .{@errorName(err)});
     };
 }
 
-fn sameIp(a: std.net.Address, b: std.net.Address) bool {
+fn sameIp(a: native_net.Address, b: native_net.Address) bool {
     if (a.any.family != b.any.family) return false;
     return switch (a.any.family) {
         std.posix.AF.INET => a.in.sa.addr == b.in.sa.addr,
@@ -548,13 +551,13 @@ fn sameIp(a: std.net.Address, b: std.net.Address) bool {
     };
 }
 
-pub fn sameIpForTest(a: std.net.Address, b: std.net.Address) bool {
+pub fn sameIpForTest(a: native_net.Address, b: native_net.Address) bool {
     return sameIp(a, b);
 }
 
 const ConnectionContext = struct {
     server: *RpcServer,
-    connection: std.net.Server.Connection,
+    connection: native_net.Server.Connection,
     prev: ?*ConnectionContext = null,
     next: ?*ConnectionContext = null,
 };
@@ -589,7 +592,7 @@ pub const TestListener = struct {
         try self.server.start();
     }
 
-    pub fn address(self: *const TestListener) std.net.Address {
+    pub fn address(self: *const TestListener) native_net.Address {
         return self.server.address();
     }
 
@@ -615,7 +618,7 @@ fn connectionThread(ctx: *ConnectionContext) void {
         return;
     };
 
-    const dispatch_mutex: ?*std.Thread.Mutex = if (ctx.server.limits.shadow_diff) |sd| &sd.dispatch_mutex else null;
+    const dispatch_mutex: ?*native_io.Mutex = if (ctx.server.limits.shadow_diff) |sd| &sd.dispatch_mutex else null;
     handleConnection(ctx.server.allocator, ctx.server.handlers, ctx.connection, dispatch_mutex, ctx.server.limits, &ctx.server.stop_requested) catch |err| {
         if (!ctx.server.stop_requested.load(.seq_cst)) {
             log.warn(.rpc, "connection failed remote={f} error={s}", .{ ctx.connection.address, @errorName(err) });
@@ -688,16 +691,16 @@ pub fn handleHttpRequestForTestWithOptions(
 }
 
 const DeadlineStreamReader = struct {
-    stream: std.net.Stream,
+    stream: native_net.Stream,
     read_timeout_ms: u32,
     last_timeout_ms: u32,
     deadline_ms: ?i64 = null,
     arm_on_first_byte_ms: ?i64 = null,
     timed_out: bool = false,
-    err: ?std.net.Stream.ReadError = null,
+    err: ?native_net.Stream.ReadError = null,
     interface: std.Io.Reader,
 
-    fn init(stream: std.net.Stream, buffer: []u8, read_timeout_ms: u32) DeadlineStreamReader {
+    fn init(stream: native_net.Stream, buffer: []u8, read_timeout_ms: u32) DeadlineStreamReader {
         return .{
             .stream = stream,
             .read_timeout_ms = read_timeout_ms,
@@ -715,7 +718,7 @@ const DeadlineStreamReader = struct {
         self.timed_out = false;
         self.err = null;
         if (is_first_request or self.interface.bufferedLen() > 0) {
-            self.deadline_ms = std.time.milliTimestamp() + head_deadline_ms;
+            self.deadline_ms = native_io.milliTimestamp() + head_deadline_ms;
             self.arm_on_first_byte_ms = null;
         } else {
             // Keep-alive idle wait between requests (e.g. Engine API 12s slots):
@@ -729,7 +732,7 @@ const DeadlineStreamReader = struct {
         self.timed_out = false;
         self.err = null;
         self.arm_on_first_byte_ms = null;
-        self.deadline_ms = std.time.milliTimestamp() + body_deadline_ms;
+        self.deadline_ms = native_io.milliTimestamp() + body_deadline_ms;
     }
 
     fn clearDeadline(self: *DeadlineStreamReader) void {
@@ -740,14 +743,14 @@ const DeadlineStreamReader = struct {
     fn isExpired(self: *const DeadlineStreamReader) bool {
         if (self.timed_out) return true;
         const deadline = self.deadline_ms orelse return false;
-        return std.time.milliTimestamp() >= deadline;
+        return native_io.milliTimestamp() >= deadline;
     }
 
     fn streamFn(r: *std.Io.Reader, w: *std.Io.Writer, limit: std.Io.Limit) std.Io.Reader.StreamError!usize {
         const self: *DeadlineStreamReader = @alignCast(@fieldParentPtr("interface", r));
 
         if (self.deadline_ms) |deadline| {
-            const remaining = deadline - std.time.milliTimestamp();
+            const remaining = deadline - native_io.milliTimestamp();
             if (remaining <= 0) {
                 self.timed_out = true;
                 return error.ReadFailed;
@@ -786,7 +789,7 @@ const DeadlineStreamReader = struct {
 
         if (self.deadline_ms == null) {
             if (self.arm_on_first_byte_ms) |head_ms| {
-                self.deadline_ms = std.time.milliTimestamp() + head_ms;
+                self.deadline_ms = native_io.milliTimestamp() + head_ms;
                 self.arm_on_first_byte_ms = null;
             }
         }
@@ -799,8 +802,8 @@ const DeadlineStreamReader = struct {
 fn handleConnection(
     allocator: std.mem.Allocator,
     handlers: *const dispatcher.HandlerRegistry,
-    connection: std.net.Server.Connection,
-    dispatch_mutex: ?*std.Thread.Mutex,
+    connection: native_net.Server.Connection,
+    dispatch_mutex: ?*native_io.Mutex,
     limits: RpcServer.Options,
     stop_requested: ?*const std.atomic.Value(bool),
 ) !void {
@@ -895,7 +898,7 @@ fn handleRequest(
     handlers: *const dispatcher.HandlerRegistry,
     request: *std.http.Server.Request,
     connection_reader: *DeadlineStreamReader,
-    dispatch_mutex: ?*std.Thread.Mutex,
+    dispatch_mutex: ?*native_io.Mutex,
     limits: RpcServer.Options,
     stop_requested: ?*const std.atomic.Value(bool),
 ) !bool {
@@ -941,7 +944,7 @@ fn handleRequest(
 
     if (limits.jwt_secret) |jwt_secret| {
         const authorized = if (req_headers.authorization) |header_value|
-            validateJwtAuthorizationNoAlloc(header_value, jwt_secret, std.time.timestamp(), limits.jwt_max_time_drift_seconds)
+            validateJwtAuthorizationNoAlloc(header_value, jwt_secret, native_io.timestamp(), limits.jwt_max_time_drift_seconds)
         else
             false;
         if (!authorized) {
@@ -985,7 +988,7 @@ fn handleRequest(
     }
 
     const policy = limits.requestPolicy();
-    var resp_fb = std.heap.stackFallback(4096, allocator);
+    var resp_fb = native_io.stackFallback(4096, allocator);
     const resp_alloc = resp_fb.get();
     const response_body = blk: {
         if (dispatch_mutex) |mutex| {
@@ -1043,7 +1046,7 @@ fn handleUpgrade(
     handlers: *const dispatcher.HandlerRegistry,
     request: *std.http.Server.Request,
     reader: *DeadlineStreamReader,
-    dispatch_mutex: ?*std.Thread.Mutex,
+    dispatch_mutex: ?*native_io.Mutex,
     limits: RpcServer.Options,
     headers: RequestHeaders,
     upgrade: websocket.Upgrade,
@@ -1072,7 +1075,7 @@ fn handleUpgrade(
         const authorized = validateJwtAuthorizationNoAlloc(
             authorization,
             secret,
-            std.time.timestamp(),
+            native_io.timestamp(),
             limits.jwt_max_time_drift_seconds,
         );
         if (!authorized) {
@@ -1091,7 +1094,7 @@ fn serveWebSocket(
     handlers: *const dispatcher.HandlerRegistry,
     reader: *DeadlineStreamReader,
     writer: *std.Io.Writer,
-    dispatch_mutex: ?*std.Thread.Mutex,
+    dispatch_mutex: ?*native_io.Mutex,
     limits: RpcServer.Options,
     stop_requested: ?*const std.atomic.Value(bool),
 ) !void {
@@ -1169,11 +1172,11 @@ fn flushWebSocketNotifications(
     return sent;
 }
 
-fn webSocketReadable(stream: std.net.Stream, timeout_ms: i32) !bool {
+fn webSocketReadable(stream: native_net.Stream, timeout_ms: i32) !bool {
     if (builtin.os.tag == .windows or builtin.os.tag == .wasi) return true;
-    var fds = [1]std.posix.pollfd{.{ .fd = stream.handle, .events = std.posix.POLL.IN, .revents = 0 }};
+    var fds = [1]native_net.PollFd{.{ .fd = stream.handle, .events = native_net.POLL.IN, .revents = 0 }};
     // Idle sockets periodically check their bounded notification queues.
-    return try std.posix.poll(&fds, timeout_ms) != 0;
+    return try native_net.poll(&fds, timeout_ms) != 0;
 }
 
 fn corsResponseHeaders(buffer: *[4]std.http.Header, limits: RpcServer.Options) []const std.http.Header {
@@ -1216,7 +1219,7 @@ fn isValidHostPort(port_str: []const u8) bool {
 /// (e.g. "localhost:8545" -> "localhost"). Rejects malformed ports.
 fn hostWithoutPort(host: []const u8) ?[]const u8 {
     if (std.mem.startsWith(u8, host, "[")) {
-        const close = std.mem.indexOfScalar(u8, host, ']') orelse return null;
+        const close = std.mem.findScalar(u8, host, ']') orelse return null;
         const host_part = host[0 .. close + 1];
         const rest = host[close + 1 ..];
         if (rest.len == 0) return host_part;
@@ -1224,7 +1227,7 @@ fn hostWithoutPort(host: []const u8) ?[]const u8 {
         if (!isValidHostPort(rest[1..])) return null;
         return host_part;
     }
-    if (std.mem.indexOfScalar(u8, host, ':')) |colon| {
+    if (std.mem.findScalar(u8, host, ':')) |colon| {
         if (!isValidHostPort(host[colon + 1 ..])) return null;
         return host[0..colon];
     }
@@ -1300,10 +1303,10 @@ fn validateJwtTokenNoAlloc(
 ) bool {
     if (max_time_drift_seconds < 0) return false;
 
-    const header_end = std.mem.indexOfScalar(u8, token, '.') orelse return false;
-    const payload_end_relative = std.mem.indexOfScalar(u8, token[header_end + 1 ..], '.') orelse return false;
+    const header_end = std.mem.findScalar(u8, token, '.') orelse return false;
+    const payload_end_relative = std.mem.findScalar(u8, token[header_end + 1 ..], '.') orelse return false;
     const payload_end = header_end + 1 + payload_end_relative;
-    if (std.mem.indexOfScalar(u8, token[payload_end + 1 ..], '.') != null) return false;
+    if (std.mem.findScalar(u8, token[payload_end + 1 ..], '.') != null) return false;
 
     const header_segment = token[0..header_end];
     const payload_segment = token[header_end + 1 .. payload_end];
@@ -1464,22 +1467,22 @@ fn readRequestBody(allocator: std.mem.Allocator, request: *std.http.Server.Reque
     return request_body.toOwnedSlice(allocator);
 }
 
-fn setSocketReadTimeout(stream: std.net.Stream, read_timeout_ms: u32) !void {
+fn setSocketReadTimeout(stream: native_net.Stream, read_timeout_ms: u32) !void {
     if (builtin.os.tag == .wasi) return;
     if (builtin.os.tag == .windows) {
-        try std.posix.setsockopt(stream.handle, std.posix.SOL.SOCKET, std.posix.SO.RCVTIMEO, std.mem.asBytes(&read_timeout_ms));
+        try native_net.setsockopt(stream.handle, std.posix.SOL.SOCKET, std.posix.SO.RCVTIMEO, std.mem.asBytes(&read_timeout_ms));
         return;
     }
     const read_timeout = timevalFromMillis(read_timeout_ms);
-    try std.posix.setsockopt(stream.handle, std.posix.SOL.SOCKET, std.posix.SO.RCVTIMEO, std.mem.asBytes(&read_timeout));
+    try native_net.setsockopt(stream.handle, std.posix.SOL.SOCKET, std.posix.SO.RCVTIMEO, std.mem.asBytes(&read_timeout));
 }
 
-fn setConnectionTimeouts(stream: std.net.Stream, limits: RpcServer.Options) !void {
+fn setConnectionTimeouts(stream: native_net.Stream, limits: RpcServer.Options) !void {
     if (builtin.os.tag == .wasi) return;
 
     // Disable Nagle's algorithm so small JSON-RPC responses flush immediately without delayed-ACK stalls.
     const nodelay: c_int = 1;
-    std.posix.setsockopt(
+    native_net.setsockopt(
         stream.handle,
         std.posix.IPPROTO.TCP,
         std.posix.TCP.NODELAY,
@@ -1490,12 +1493,12 @@ fn setConnectionTimeouts(stream: std.net.Stream, limits: RpcServer.Options) !voi
 
     if (builtin.os.tag == .windows) {
         const write_timeout_ms = limits.write_timeout_ms;
-        try std.posix.setsockopt(stream.handle, std.posix.SOL.SOCKET, std.posix.SO.SNDTIMEO, std.mem.asBytes(&write_timeout_ms));
+        try native_net.setsockopt(stream.handle, std.posix.SOL.SOCKET, std.posix.SO.SNDTIMEO, std.mem.asBytes(&write_timeout_ms));
         return;
     }
 
     const write_timeout = timevalFromMillis(limits.write_timeout_ms);
-    try std.posix.setsockopt(stream.handle, std.posix.SOL.SOCKET, std.posix.SO.SNDTIMEO, std.mem.asBytes(&write_timeout));
+    try native_net.setsockopt(stream.handle, std.posix.SOL.SOCKET, std.posix.SO.SNDTIMEO, std.mem.asBytes(&write_timeout));
 }
 
 fn timevalFromMillis(milliseconds: u32) std.posix.timeval {
@@ -1629,7 +1632,7 @@ fn handlePostWithPolicyAllocators(
     const trace_telemetry = !isTestBuild() and log.shouldLog(.info);
     const record_metrics = comptime !builtin.target.cpu.arch.isWasm();
     const start_ns = if (trace_telemetry or record_metrics) telemetry.nowNs() else 0;
-    var stack_fb = std.heap.stackFallback(8192, scratch_allocator);
+    var stack_fb = native_io.stackFallback(8192, scratch_allocator);
     var req_arena = std.heap.ArenaAllocator.init(stack_fb.get());
     defer req_arena.deinit();
     const req_alloc = req_arena.allocator();
@@ -1849,7 +1852,7 @@ fn handleBatch(
     // Reuse one stack-backed arena across batch items, falling back to the
     // backing heap allocator (not `out_allocator` / `resp_fb`) so response
     // serialization and item scratch space never contend on the same buffer.
-    var item_fb = std.heap.stackFallback(4096, scratch_allocator);
+    var item_fb = native_io.stackFallback(4096, scratch_allocator);
     var item_arena = std.heap.ArenaAllocator.init(item_fb.get());
     defer item_arena.deinit();
 

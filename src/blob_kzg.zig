@@ -1,9 +1,10 @@
 const std = @import("std");
+const native_io = @import("platform/native/io.zig");
 const builtin = @import("builtin");
 const browser_kzg_setup = @import("browser_kzg_setup.zig");
 const crypto = @import("crypto");
 const transaction_encoding = @import("transaction_encoding.zig");
-const ckzg = @cImport(@cInclude("ckzg.h"));
+const ckzg = @import("ckzg");
 
 const KZG_PRECOMPUTE: u64 = 8;
 const verify_only_target = builtin.target.cpu.arch.isWasm();
@@ -20,7 +21,7 @@ const CELL_INDICES: [ckzg.CELLS_PER_EXT_BLOB]u64 = blk: {
 pub const Verifier = struct {
     settings: ckzg.KZGSettings = undefined,
     initialized: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
-    mutex: std.Thread.Mutex = .{},
+    mutex: native_io.Mutex = .{},
     /// Load only the fields verification reads (see `browser_kzg_setup.zig`).
     /// Always on for WASM, where the full ceremony file is not embedded.
     verify_only: bool = verify_only_target,
@@ -127,7 +128,7 @@ pub const Verifier = struct {
                     .cells => |*proofs| {
                         var ok: bool = false;
                         try check(ckzg.compute_cells_and_kzg_proofs(cells.ptr, null, @ptrCast(&sidecar.blob), settings));
-                        const commitments = [_]ckzg.Bytes48{.{ .bytes = sidecar.commitment }} ** ckzg.CELLS_PER_EXT_BLOB;
+                        const commitments = @as([ckzg.CELLS_PER_EXT_BLOB]ckzg.Bytes48, @splat(.{ .bytes = sidecar.commitment }));
                         try check(ckzg.verify_cell_kzg_proof_batch(
                             &ok,
                             &commitments,
@@ -198,7 +199,7 @@ test "both v0 blob proof and v1 cell proof formats verify the zero polynomial an
     const allocator = std.testing.allocator;
     const sidecars = try allocator.alloc(transaction_encoding.BlobSidecar, 2);
     defer allocator.free(sidecars);
-    const infinity = [_]u8{0xc0} ++ [_]u8{0} ** 47;
+    const infinity = [_]u8{0xc0} ++ @as([47]u8, @splat(0));
     for (sidecars) |*s| {
         @memset(&s.blob, 0);
         s.commitment = infinity;
@@ -208,7 +209,7 @@ test "both v0 blob proof and v1 cell proof formats verify the zero polynomial an
     inline for (.{ false, true }) |cells| {
         for (sidecars) |*s| {
             s.proofs = if (cells)
-                .{ .cells = [_][48]u8{infinity} ** ckzg.CELLS_PER_EXT_BLOB }
+                .{ .cells = @as([ckzg.CELLS_PER_EXT_BLOB][48]u8, @splat(infinity)) }
             else
                 .{ .blob = infinity };
             s.blob[31] = 0;

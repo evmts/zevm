@@ -4,13 +4,13 @@ const write_batch = @import("write_batch.zig");
 
 const small = db_mod.Options{ .memtable_bytes = 2048, .cache_bytes = 8192, .block_bytes = 128, .max_tables = 3, .full_sync = false };
 
-fn tmpPath(allocator: std.mem.Allocator, tmp: *std.testing.TmpDir) ![]u8 {
-    return tmp.dir.realpathAlloc(allocator, ".");
+fn tmpPath(allocator: std.mem.Allocator, tmp: *std.testing.TmpDir) ![:0]u8 {
+    return tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
 }
 
 /// Sorted reference model: key id -> value seed (null = absent).
 const Model = struct {
-    values: std.AutoArrayHashMapUnmanaged(u32, u32) = .empty,
+    values: std.array_hash_map.Auto(u32, u32) = .empty,
 
     fn deinit(self: *Model, allocator: std.mem.Allocator) void {
         self.values.deinit(allocator);
@@ -79,7 +79,7 @@ fn expectMatches(allocator: std.mem.Allocator, db: *db_mod.Db, model: *Model, ke
     }
     try std.testing.expect((try it.next()) == null);
 
-    var out = std.ArrayList(u8){};
+    var out: std.ArrayList(u8) = .empty;
     defer out.deinit(allocator);
     var id: u32 = 0;
     while (id < key_space) : (id += 7) {
@@ -181,7 +181,7 @@ test "kv store recovers atomically from an injected crash at every stage" {
             defer model.deinit(allocator);
             var batch = write_batch.WriteBatch{};
             defer batch.deinit(allocator);
-            var prng = std.Random.DefaultPrng.init(@as(u64, skip) * 131 + @intFromEnum(point));
+            var prng = std.Random.DefaultPrng.init(@as(u64, skip) * 131 + @backingInt(point));
             var fault = db_mod.Fault{ .point = point, .skip = skip };
             var options = small;
             options.fault = &fault;
@@ -237,31 +237,31 @@ test "kv store discards a corrupted wal tail and stray table files" {
     }
     {
         // Flip one byte inside the second batch: its CRC no longer matches.
-        const file = try tmp.dir.openFile(db_mod.wal_name, .{ .mode = .read_write });
-        defer file.close();
-        const end = try file.getEndPos();
+        const file = try tmp.dir.openFile(std.testing.io, db_mod.wal_name, .{ .mode = .read_write });
+        defer file.close(std.testing.io);
+        const end = try file.length(std.testing.io);
         var byte: [1]u8 = undefined;
-        _ = try file.preadAll(&byte, end - 30);
+        _ = try file.readPositionalAll(std.testing.io, &byte, end - 30);
         byte[0] ^= 0x01;
-        try file.pwriteAll(&byte, end - 30);
+        try file.writePositionalAll(std.testing.io, &byte, end - 30);
     }
-    try tmp.dir.writeFile(.{ .sub_path = "000000000042.sst", .data = "left by a crashed compaction" });
-    try tmp.dir.writeFile(.{ .sub_path = "000000000043.sst.tmp", .data = "half written" });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "000000000042.sst", .data = "left by a crashed compaction" });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "000000000043.sst.tmp", .data = "half written" });
 
     var db = try db_mod.Db.open(allocator, path, .{});
     defer db.deinit();
     try std.testing.expect(db.recovered_torn_bytes > 0);
     try std.testing.expect(try db.contains("kept"));
     try std.testing.expect(!try db.contains("flipped"));
-    try std.testing.expectError(error.FileNotFound, tmp.dir.statFile("000000000042.sst"));
-    try std.testing.expectError(error.FileNotFound, tmp.dir.statFile("000000000043.sst.tmp"));
+    try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(std.testing.io, "000000000042.sst", .{}));
+    try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(std.testing.io, "000000000043.sst.tmp", .{}));
 }
 
 test "kv store refuses a log damaged before its last committed batch" {
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const path = try tmp.dir.realpathAlloc(allocator, ".");
+    const path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(path);
     {
         var db = try db_mod.Db.open(allocator, path, .{});
@@ -273,14 +273,14 @@ test "kv store refuses a log damaged before its last committed batch" {
             try db.write(&batch);
         }
     }
-    const before = try tmp.dir.readFileAlloc(allocator, db_mod.wal_name, 1 << 20);
+    const before = try tmp.dir.readFileAlloc(std.testing.io, db_mod.wal_name, allocator, .limited((1 << 20) + 1));
     defer allocator.free(before);
-    const at = std.mem.indexOf(u8, before, "second") orelse return error.TestMissingRecord;
+    const at = std.mem.find(u8, before, "second") orelse return error.TestMissingRecord;
     before[at] ^= 0x01;
-    try tmp.dir.writeFile(.{ .sub_path = db_mod.wal_name, .data = before });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = db_mod.wal_name, .data = before });
     try std.testing.expectError(error.CorruptKvWal, db_mod.Db.open(allocator, path, .{}));
     // The refused log keeps every byte for manual recovery.
-    const after = try tmp.dir.readFileAlloc(allocator, db_mod.wal_name, 1 << 20);
+    const after = try tmp.dir.readFileAlloc(std.testing.io, db_mod.wal_name, allocator, .limited((1 << 20) + 1));
     defer allocator.free(after);
     try std.testing.expectEqualSlices(u8, before, after);
 }
@@ -365,7 +365,7 @@ test "kv heap stays bounded while the data set is far larger than the cache" {
     }
     var db = try db_mod.Db.open(allocator, path, options);
     defer db.deinit();
-    var out = std.ArrayList(u8){};
+    var out: std.ArrayList(u8) = .empty;
     defer out.deinit(allocator);
     var id: u32 = 0;
     while (id < entries) : (id += 37) {

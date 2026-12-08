@@ -27,12 +27,12 @@ test "NodeRuntime flat_lsm commits blocks with bounded RAM, reopens in O(1), and
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const datadir = try tmp.dir.realpathAlloc(allocator, ".");
+    const datadir = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(datadir);
 
-    const alice = primitives.Address{ .bytes = [_]u8{0xaa} ** 20 };
-    const bob = primitives.Address{ .bytes = [_]u8{0xbb} ** 20 };
-    const contract = primitives.Address{ .bytes = [_]u8{0xcc} ** 20 };
+    const alice = primitives.Address{ .bytes = @as([20]u8, @splat(0xaa)) };
+    const bob = primitives.Address{ .bytes = @as([20]u8, @splat(0xbb)) };
+    const contract = primitives.Address{ .bytes = @as([20]u8, @splat(0xcc)) };
     // Simple SSTORE bytecode: PUSH1 0x2a PUSH1 0x01 SSTORE STOP
     const code = "\x60\x2a\x60\x01\x55\x00";
 
@@ -63,7 +63,7 @@ test "NodeRuntime flat_lsm commits blocks with bounded RAM, reopens in O(1), and
         while (b <= 5) : (b += 1) {
             var k: u64 = 0;
             while (k < 40) : (k += 1) {
-                var raw = [_]u8{0} ** 20;
+                var raw = @as([20]u8, @splat(0));
                 std.mem.writeInt(u64, raw[12..20], b * 1000 + k, .big);
                 const addr = primitives.Address{ .bytes = raw };
                 try rt.state.setBalance(addr, (b * 1000 + k) * 100);
@@ -73,7 +73,7 @@ test "NodeRuntime flat_lsm commits blocks with bounded RAM, reopens in O(1), and
                 try rt.state.setBalance(alice, 10_000_000_000_000_000_000);
                 try rt.state.setCode(contract, code);
             }
-            var h = [_]u8{0} ** 32;
+            var h = @as([32]u8, @splat(0));
             std.mem.writeInt(u64, h[24..32], b, .big);
             expected_root = try runtime_full.commitBlock(&rt, .{
                 .block_number = b,
@@ -153,7 +153,7 @@ test "NodeRuntime flat_lsm commits blocks with bounded RAM, reopens in O(1), and
         // Verify contract wrote slot 1 = 0x2a directly on top of cold-reopened disk state!
         try std.testing.expectEqual(@as(u256, 0x2a), try rt.state.getStorage(contract, 1));
 
-        const h6 = [_]u8{6} ** 32;
+        const h6 = @as([32]u8, @splat(6));
         const root6 = try runtime_full.commitBlock(&rt, .{
             .block_number = 6,
             .block_hash = h6,
@@ -174,7 +174,7 @@ test "NodeRuntime flat_lsm adopts snap/1 pivot and executes block pivot+1 with z
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const datadir = try tmp.dir.realpathAlloc(allocator, ".");
+    const datadir = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(datadir);
 
     var rt = try runtime_mod.NodeRuntime.init(allocator, .{
@@ -185,8 +185,8 @@ test "NodeRuntime flat_lsm adopts snap/1 pivot and executes block pivot+1 with z
     defer rt.deinit();
 
     // Synthesize a snap/1 state at pivot block 100 containing one hashed account (no preimage!).
-    const alice = primitives.Address{ .bytes = [_]u8{0x55} ** 20 };
-    const bob = primitives.Address{ .bytes = [_]u8{0x66} ** 20 };
+    const alice = primitives.Address{ .bytes = @as([20]u8, @splat(0x55)) };
+    const bob = primitives.Address{ .bytes = @as([20]u8, @splat(0x66)) };
     const alice_hash = flat_keys.accountHash(alice.bytes);
     const rec = flat_codec.AccountRecord{
         .nonce = 3,
@@ -203,10 +203,10 @@ test "NodeRuntime flat_lsm adopts snap/1 pivot and executes block pivot+1 with z
 
     // Clear genesis account from flat KV so snap pivot contains strictly the snap-synced state.
     const host = rt.full.?;
-    try host.node.kv.deleteRange(.accounts, &.{}, &([_]u8{0xff} ** 32));
-    try host.node.kv.deleteRange(.trie_accounts, &.{}, &([_]u8{0xff} ** 33));
+    try host.node.kv.deleteRange(.accounts, &.{}, &(@as([32]u8, @splat(0xff))));
+    try host.node.kv.deleteRange(.trie_accounts, &.{}, &(@as([33]u8, @splat(0xff))));
 
-    const pivot_hash = [_]u8{0x99} ** 32;
+    const pivot_hash = @as([32]u8, @splat(0x99));
     var slim_buf: [flat_codec.max_account_rlp_len]u8 = undefined;
     const slim_rlp = flat_codec.encodeSlimAccount(&slim_buf, rec);
     try host.node.snap_sink.writeAccountRange(
@@ -230,7 +230,7 @@ test "NodeRuntime flat_lsm adopts snap/1 pivot and executes block pivot+1 with z
     try rt.state.setBalance(alice, 4_000_000);
     try rt.state.setNonce(alice, 4);
     try rt.state.setBalance(bob, 1_000_000);
-    const h101 = [_]u8{0x9a} ** 32;
+    const h101 = @as([32]u8, @splat(0x9a));
     const root101 = try runtime_full.commitBlock(&rt, .{
         .block_number = 101,
         .block_hash = h101,
@@ -264,10 +264,10 @@ test "NodeRuntime flat_lsm cold reopen serves history, PathTrie EIP-1186 proofs,
 
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const datadir = try tmp.dir.realpathAlloc(allocator, ".");
+    const datadir = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(datadir);
 
-    const alice = primitives.Address{ .bytes = [_]u8{0x31} ** 20 };
+    const alice = primitives.Address{ .bytes = @as([20]u8, @splat(0x31)) };
     const code = "\x60\x01\x60\x00\x55\x00";
     var block1_hash: [32]u8 = undefined;
     var block3_root: [32]u8 = undefined;
@@ -423,7 +423,7 @@ test "NodeRuntime flat_lsm preserves disk contract on storage-only write across 
 
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const datadir = try tmp.dir.realpathAlloc(allocator, ".");
+    const datadir = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(datadir);
 
     var rt = try runtime_mod.NodeRuntime.init(allocator, .{
@@ -434,7 +434,7 @@ test "NodeRuntime flat_lsm preserves disk contract on storage-only write across 
     defer rt.deinit();
 
     // Deploy a zero-balance, zero-nonce contract with pre-existing storage on disk.
-    const contract = primitives.Address{ .bytes = [_]u8{0x55} ** 20 };
+    const contract = primitives.Address{ .bytes = @as([20]u8, @splat(0x55)) };
     const code = "\x60\x2a\x60\x01\x55\x00";
     try rt.setCode(contract, code);
     try rt.setStorage(contract, 1, 100);
@@ -456,7 +456,7 @@ test "NodeRuntime flat_lsm engine_newPayloadV3 succeeds after cold reopen withou
 
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const datadir = try tmp.dir.realpathAlloc(allocator, ".");
+    const datadir = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(datadir);
 
     var block4: primitives.Block.Block = undefined;
@@ -524,7 +524,7 @@ test "NodeRuntime flat_lsm preserves Pectra/Osaka requests_hash and exact block 
 
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const datadir = try tmp.dir.realpathAlloc(allocator, ".");
+    const datadir = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(datadir);
 
     const empty_requests_hash = block_builder.computeRequestsHash(.{});
@@ -560,10 +560,10 @@ test "NodeRuntime flat_lsm preserves Pectra/Osaka requests_hash and exact block 
 
         try std.testing.expectEqual(@as(u64, 1), rt.head_block_number);
         const host = rt.full.?;
-        var raw_hdr = std.ArrayList(u8){};
+        var raw_hdr: std.ArrayList(u8) = .empty;
         defer raw_hdr.deinit(allocator);
         try std.testing.expect(try host.node.chain.getHeader(1, osaka_hash, &raw_hdr, allocator));
-        var raw_body = std.ArrayList(u8){};
+        var raw_body: std.ArrayList(u8) = .empty;
         defer raw_body.deinit(allocator);
         try std.testing.expect(try host.node.chain.getBody(1, osaka_hash, &raw_body, allocator));
         const raw_full = try runtime_full.queries.assembleFullBlockRlp(allocator, raw_hdr.items, raw_body.items);
@@ -586,7 +586,7 @@ test "NodeRuntime flat_lsm handles live sibling reorg and returns SYNCING (never
 
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const datadir = try tmp.dir.realpathAlloc(allocator, ".");
+    const datadir = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(datadir);
 
     // Produce a canonical branch 0 -> 1 -> 2A -> 3A and a competing sibling 1 -> 2B -> 3B
@@ -611,8 +611,8 @@ test "NodeRuntime flat_lsm handles live sibling reorg and returns SYNCING (never
     var block3b_owned = false;
     defer if (block3b_owned) block3b_body.deinit(allocator);
 
-    const coinbase_a = primitives.Address{ .bytes = [_]u8{0x11} ** 20 };
-    const coinbase_b = primitives.Address{ .bytes = [_]u8{0x22} ** 20 };
+    const coinbase_a = primitives.Address{ .bytes = @as([20]u8, @splat(0x11)) };
+    const coinbase_b = primitives.Address{ .bytes = @as([20]u8, @splat(0x22)) };
 
     {
         const platform = @import("../platform/root.zig");
@@ -744,8 +744,8 @@ fn submitSignedLegacyCall(
         .value = 0,
         .data = data,
         .v = 0,
-        .r = [_]u8{0} ** 32,
-        .s = [_]u8{0} ** 32,
+        .r = @as([32]u8, @splat(0)),
+        .s = @as([32]u8, @splat(0)),
     };
     const signed = try tx_encoding.signLegacyTransaction(allocator, unsigned, dev_acct.private_key, rt.chain_id);
     const raw = try tx_encoding.encodeLegacyTransactionEnvelope(allocator, signed);
@@ -788,11 +788,11 @@ test "NodeRuntime flat_lsm persisted rewind: newPayload isolation, finality floo
     //   Branch B: 1 -> 2B (emits topic 0xbb) -> 3B (emits topic 0xcc)
     //   Branch B_bad: 1 -> 2B -> 3B_bad (valid blockHash, corrupted state_root)
     const emitter_init = "\x68\x60\x00\x35\x60\x00\x60\x00\xa1\x00\x60\x00\x52\x60\x09\x60\x17\xf3";
-    var topic_aa = [_]u8{0} ** 32;
+    var topic_aa = @as([32]u8, @splat(0));
     topic_aa[31] = 0xaa;
-    var topic_bb = [_]u8{0} ** 32;
+    var topic_bb = @as([32]u8, @splat(0));
     topic_bb[31] = 0xbb;
-    var topic_cc = [_]u8{0} ** 32;
+    var topic_cc = @as([32]u8, @splat(0));
     topic_cc[31] = 0xcc;
 
     var block1: primitives.Block.Block = undefined;
@@ -820,8 +820,8 @@ test "NodeRuntime flat_lsm persisted rewind: newPayload isolation, finality floo
     var block3b_bad_owned = false;
     defer if (block3b_bad_owned) block3b_bad_body.deinit(allocator);
 
-    const coinbase_a = primitives.Address{ .bytes = [_]u8{0x11} ** 20 };
-    const coinbase_b = primitives.Address{ .bytes = [_]u8{0x22} ** 20 };
+    const coinbase_a = primitives.Address{ .bytes = @as([20]u8, @splat(0x11)) };
+    const coinbase_b = primitives.Address{ .bytes = @as([20]u8, @splat(0x22)) };
 
     {
         var clock_a = platform.ManualClock{ .unix_seconds = 1_760_000_000 };
@@ -918,7 +918,7 @@ test "NodeRuntime flat_lsm persisted rewind: newPayload isolation, finality floo
 
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const datadir = try tmp.dir.realpathAlloc(allocator, ".");
+    const datadir = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(datadir);
 
     // Phase 1: Stage 1, 2A (canonical), then non-canonical sibling 2B.

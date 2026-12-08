@@ -8,6 +8,8 @@ const suite = benchSuite({
     "src/database/state_store.zig",
     "src/host_adapter.zig",
     "src/platform/clock.zig",
+    "src/platform/native/io.zig",
+    "src/platform/native/stack_fallback.zig",
     "src/telemetry.zig",
   ],
 })

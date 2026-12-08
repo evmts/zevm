@@ -31,8 +31,8 @@ const ActiveNode = union(enum) {
         child: *ActiveNode,
     },
     branch: struct {
-        children: [16]?*ActiveNode = [_]?*ActiveNode{null} ** 16,
-        committed: [16]node_codec.ChildRef = [_]node_codec.ChildRef{.empty} ** 16,
+        children: [16]?*ActiveNode = @as([16]?*ActiveNode, @splat(null)),
+        committed: [16]node_codec.ChildRef = @as([16]node_codec.ChildRef, @splat(.empty)),
     },
 
     fn deinit(self: *ActiveNode, allocator: std.mem.Allocator) void {
@@ -62,7 +62,7 @@ pub const StackTrie = struct {
     store: path_trie.Store,
     root: ActiveNode = .empty,
     has_prev: bool = false,
-    prev_key: [32]u8 = [_]u8{0} ** 32,
+    prev_key: [32]u8 = @as([32]u8, @splat(0)),
     leaf_count: u64 = 0,
 
     pub fn init(allocator: std.mem.Allocator, store: path_trie.Store) StackTrie {

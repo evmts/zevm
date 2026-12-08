@@ -125,8 +125,8 @@ pub const PendingChain = struct {
 
 fn testBlock(number: u8, parent: u8, with_diff: bool) PendingBlock {
     return .{
-        .hash = [_]u8{number} ** 32,
-        .parent_hash = [_]u8{parent} ** 32,
+        .hash = @as([32]u8, @splat(number)),
+        .parent_hash = @as([32]u8, @splat(parent)),
         .number = number,
         .captured = .{ .diff = if (with_diff) state_diff.BlockStateDiff{} else null },
     };
@@ -136,34 +136,34 @@ test "PendingChain finds canonical prefixes and drops them" {
     const allocator = std.testing.allocator;
     var chain = PendingChain{};
     defer chain.deinit(allocator);
-    chain.reset(allocator, [_]u8{0} ** 32);
+    chain.reset(allocator, @as([32]u8, @splat(0)));
     chain.append(allocator, testBlock(1, 0, true));
     chain.append(allocator, testBlock(2, 1, true));
     chain.append(allocator, testBlock(3, 2, true));
 
-    const genesis = [_]u8{0} ** 32;
-    try std.testing.expectEqual(@as(?usize, 2), chain.prefixLength(genesis, [_]u8{2} ** 32));
-    try std.testing.expectEqual(@as(?usize, null), chain.prefixLength([_]u8{1} ** 32, [_]u8{2} ** 32));
-    try std.testing.expectEqual(@as(?usize, null), chain.prefixLength(genesis, [_]u8{9} ** 32));
+    const genesis = @as([32]u8, @splat(0));
+    try std.testing.expectEqual(@as(?usize, 2), chain.prefixLength(genesis, @as([32]u8, @splat(2))));
+    try std.testing.expectEqual(@as(?usize, null), chain.prefixLength(@as([32]u8, @splat(1)), @as([32]u8, @splat(2))));
+    try std.testing.expectEqual(@as(?usize, null), chain.prefixLength(genesis, @as([32]u8, @splat(9))));
 
     chain.dropPrefix(allocator, 2);
-    try std.testing.expectEqualSlices(u8, &([_]u8{2} ** 32), &chain.base_hash.?);
+    try std.testing.expectEqualSlices(u8, &(@as([32]u8, @splat(2))), &chain.base_hash.?);
     try std.testing.expectEqual(@as(usize, 1), chain.blocks.items.len);
 
-    chain.trimTo(allocator, [_]u8{3} ** 32);
+    chain.trimTo(allocator, @as([32]u8, @splat(3)));
     try std.testing.expectEqual(@as(usize, 0), chain.blocks.items.len);
-    try std.testing.expectEqualSlices(u8, &([_]u8{3} ** 32), &chain.tipHash().?);
+    try std.testing.expectEqualSlices(u8, &(@as([32]u8, @splat(3))), &chain.tipHash().?);
 }
 
 test "PendingChain breaks on gaps, missing diffs, and overflow" {
     const allocator = std.testing.allocator;
     var chain = PendingChain{};
     defer chain.deinit(allocator);
-    const genesis = [_]u8{0} ** 32;
+    const genesis = @as([32]u8, @splat(0));
 
     chain.reset(allocator, genesis);
     chain.append(allocator, testBlock(1, 0, false));
-    try std.testing.expectEqual(@as(?usize, null), chain.prefixLength(genesis, [_]u8{1} ** 32));
+    try std.testing.expectEqual(@as(?usize, null), chain.prefixLength(genesis, @as([32]u8, @splat(1))));
 
     chain.append(allocator, testBlock(5, 4, true));
     try std.testing.expect(chain.base_hash == null);

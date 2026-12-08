@@ -237,14 +237,14 @@ test "resolveForkName maps bogota/hegota to EIP-8141 post-quantum config" {
 
 test "post_quantum negacyclic NTT matches schoolbook multiplication for Falcon" {
     const allocator = std.testing.allocator;
-    var a = [_]u64{0} ** FALCON.n;
-    var b = [_]u64{0} ** FALCON.n;
+    var a = @as([FALCON.n]u64, @splat(0));
+    var b = @as([FALCON.n]u64, @splat(0));
     a[0] = 3;
     a[FALCON.n - 1] = 17;
     b[0] = 5;
     b[FALCON.n - 1] = 23;
 
-    var expected = [_]u64{0} ** FALCON.n;
+    var expected = @as([FALCON.n]u64, @splat(0));
     for (0..FALCON.n) |i| {
         if (a[i] == 0) continue;
         for (0..FALCON.n) |j| {
@@ -258,8 +258,8 @@ test "post_quantum negacyclic NTT matches schoolbook multiplication for Falcon" 
         }
     }
 
-    var in_a = [_]u8{0} ** (2 + FALCON.n * 2);
-    var in_b = [_]u8{0} ** (2 + FALCON.n * 2);
+    var in_a = @as([(2 + FALCON.n * 2)]u8, @splat(0));
+    var in_b = @as([(2 + FALCON.n * 2)]u8, @splat(0));
     for (0..FALCON.n) |i| {
         std.mem.writeInt(u16, in_a[2 + i * 2 ..][0..2], @intCast(a[i]), .big);
         std.mem.writeInt(u16, in_b[2 + i * 2 ..][0..2], @intCast(b[i]), .big);
@@ -269,7 +269,7 @@ test "post_quantum negacyclic NTT matches schoolbook multiplication for Falcon" 
     const nb = try executeOptInPqPrecompile(allocator, NTT_ADDRESS, &in_b, 10_000);
     defer allocator.free(nb.output);
 
-    var in_inv = [_]u8{0} ** (2 + FALCON.n * 2);
+    var in_inv = @as([(2 + FALCON.n * 2)]u8, @splat(0));
     in_inv[1] = 1;
     for (0..FALCON.n) |i| {
         const va: u64 = std.mem.readInt(u16, na.output[i * 2 ..][0..2], .big);

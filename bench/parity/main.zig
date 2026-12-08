@@ -30,9 +30,9 @@ const ParityArgs = struct {
     inject_mismatch: bool = false,
 };
 
-fn parseParityArgs(allocator: std.mem.Allocator) !ParityArgs {
+fn parseParityArgs(allocator: std.mem.Allocator, process_args: std.process.Args) !ParityArgs {
     var out = ParityArgs{};
-    var args = try std.process.argsWithAllocator(allocator);
+    var args = try process_args.iterateAllocator(allocator);
     defer args.deinit();
     _ = args.next();
     while (args.next()) |arg| {
@@ -287,10 +287,10 @@ fn printVerdict(gate: *const gate_mod.Gate, title: []const u8) void {
     }
 }
 
-pub fn main() !void {
+pub fn main(init: std.process.Init.Minimal) !void {
     const allocator = std.heap.smp_allocator;
-    const cfg = try harness.parseArgs(allocator, "parity");
-    const args = try parseParityArgs(allocator);
+    const cfg = try harness.parseArgs(allocator, init.args, "parity");
+    const args = try parseParityArgs(allocator, init.args);
     var runner = harness.Runner.init(allocator, cfg);
     defer runner.deinit();
     var arena_state = std.heap.ArenaAllocator.init(allocator);

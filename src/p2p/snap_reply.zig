@@ -12,8 +12,8 @@ const snap_account = @import("snap_account.zig");
 pub const max_response_bytes: u64 = 512 * 1024;
 pub const max_trie_nodes: usize = 1024;
 
-const zero_hash = [_]u8{0x00} ** 32;
-const max_hash = [_]u8{0xff} ** 32;
+const zero_hash = @as([32]u8, @splat(0x00));
+const max_hash = @as([32]u8, @splat(0xff));
 
 fn budgetOf(requested: u64) u64 {
     return @min(requested, max_response_bytes);

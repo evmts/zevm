@@ -1,5 +1,6 @@
 //! Verify externally produced header, signed transactions and receipts from the pinned execution-apis chain.
 const std = @import("std");
+const native_io = @import("platform/native/io.zig");
 const query = @import("light_query.zig");
 const j = @import("light_query_json.zig");
 const runtime = @import("node/runtime.zig");
@@ -9,7 +10,7 @@ const receipts = @import("light_query_receipts.zig");
 const primitives = @import("primitives");
 
 fn vector(a: std.mem.Allocator, comptime file: []const u8) !std.json.Value {
-    const input = std.fs.cwd().readFileAlloc(a, "lib/execution-apis/tests/" ++ file, 1 << 20) catch |err| switch (err) {
+    const input = std.Io.Dir.cwd().readFileAlloc(native_io.handle(), "lib/execution-apis/tests/" ++ file, a, .limited(1 << 20)) catch |err| switch (err) {
         error.FileNotFound => return error.SkipZigTest,
         else => return err,
     };
@@ -81,7 +82,7 @@ const Fixture = struct {
                 .consensus_rpc_url = "fixture://beacon",
                 .proof_resolver = .{ .context = f, .resolve = resolve },
                 .advance_on_request = false,
-                .checkpoint = .{0xaa} ** 32,
+                .checkpoint = @splat(0xaa),
                 .checkpoint_source = .explicit,
             },
         });
@@ -120,12 +121,12 @@ test "light query verifies Prague header and trie roots even for hash-only block
     try std.testing.expectError(error.ProofVerifyFailed, blocks.verify(a, f.anchor, f.block, false));
     array.array.items = txs;
     const sender = try j.field(txs[0], "from");
-    try txs[0].object.put("from", .{ .string = "0x" ++ "ee" ** 20 });
+    try txs[0].object.put(a, "from", .{ .string = "0x" ++ (std.mem.asBytes(&@as([20][2]u8, @splat("ee".*)))) });
     try std.testing.expectError(error.ProofVerifyFailed, blocks.verify(a, f.anchor, f.block, true));
-    try txs[0].object.put("from", sender);
+    try txs[0].object.put(a, "from", sender);
     const clean = try blocks.verify(a, f.anchor, f.block, true);
     try std.testing.expect(!(try j.field(clean.json, "transactions")).array.items[0].object.contains("blockTimestamp"));
-    try f.block.object.put("miner", .{ .string = "0x" ++ "ab" ** 20 });
+    try f.block.object.put(a, "miner", .{ .string = "0x" ++ (std.mem.asBytes(&@as([20][2]u8, @splat("ab".*)))) });
     try std.testing.expectError(error.ProofVerifyFailed, blocks.verify(a, f.anchor, f.block, false));
 }
 
@@ -139,14 +140,14 @@ test "light query external receipts reject forged gas status and global log posi
     try std.testing.expectEqual(@as(u32, 1), verified.records[4].logs[0].log_index.?);
     const r = &f.batch.array.items[4];
     const entry = &(try j.field(r.*, "logs")).array.items[0];
-    try entry.object.put("logIndex", .{ .string = "0x0" });
+    try entry.object.put(a, "logIndex", .{ .string = "0x0" });
     try std.testing.expectError(error.ProofVerifyFailed, receipts.verify(a, &b, 1, f.batch));
-    try entry.object.put("logIndex", .{ .string = "0x1" });
+    try entry.object.put(a, "logIndex", .{ .string = "0x1" });
     const gas = try j.field(r.*, "gasUsed");
-    try r.object.put("gasUsed", .{ .string = "0x0" });
+    try r.object.put(a, "gasUsed", .{ .string = "0x0" });
     try std.testing.expectError(error.ProofVerifyFailed, receipts.verify(a, &b, 1, f.batch));
-    try r.object.put("gasUsed", gas);
-    try r.object.put("status", .{ .string = "0x0" });
+    try r.object.put(a, "gasUsed", gas);
+    try r.object.put(a, "status", .{ .string = "0x0" });
     try std.testing.expectError(error.ProofVerifyFailed, receipts.verify(a, &b, 1, f.batch));
 }
 
@@ -174,14 +175,14 @@ test "light query RPCs bind index hints logs fees and relay to local commitments
         try std.testing.expectEqualStrings("0x4", (try j.field(result, "transactionIndex")).string);
     }
     var filter = j.object(a);
-    try filter.object.put("address", .{ .string = "0x" ++ "ab" ** 20 });
+    try filter.object.put(a, "address", .{ .string = "0x" ++ (std.mem.asBytes(&@as([20][2]u8, @splat("ab".*)))) });
     const reads = f.block_reads;
     var empty = try call(&rt, "eth_getLogs", &.{filter});
     defer j.deinit(std.testing.allocator, &empty);
     try std.testing.expectEqual(@as(usize, 0), empty.array.items.len);
     try std.testing.expectEqual(reads, f.block_reads);
     const log = (try j.field(f.batch.array.items[4], "logs")).array.items[0];
-    try filter.object.put("address", try j.field(log, "address"));
+    try filter.object.put(a, "address", try j.field(log, "address"));
     var matched = try call(&rt, "eth_getLogs", &.{filter});
     defer j.deinit(std.testing.allocator, &matched);
     try std.testing.expect(matched.array.items.len > 0);

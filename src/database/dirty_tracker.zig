@@ -170,7 +170,7 @@ test "dirty tracker records slot writes, forwards them and detects replacement" 
     try std.testing.expect(tracker.installed(&cache) and tracker.all_storage);
     tracker.resetStorage();
 
-    const alice = primitives.Address{ .bytes = [_]u8{0xa1} ** 20 };
+    const alice = primitives.Address{ .bytes = @as([20]u8, @splat(0xa1)) };
     try cache.put(alice, 3, 30);
     try cache.put(alice, 3, 30);
     try cache.put(alice, 4, 40);

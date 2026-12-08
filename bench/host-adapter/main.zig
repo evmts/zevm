@@ -10,10 +10,10 @@ fn makeAddress(seed: u64) primitives.Address {
     return addr;
 }
 
-pub fn main() !void {
+pub fn main(init: std.process.Init.Minimal) !void {
     const allocator = std.heap.smp_allocator;
 
-    const cfg = try harness.parseArgs(allocator, "host-adapter");
+    const cfg = try harness.parseArgs(allocator, init.args, "host-adapter");
     var runner = harness.Runner.init(allocator, cfg);
     defer runner.deinit();
 
@@ -22,7 +22,7 @@ pub fn main() !void {
 
     const addr = makeAddress(1);
     const contract = makeAddress(2);
-    const code = [_]u8{0x5b} ** 512;
+    const code = @as([512]u8, @splat(0x5b));
     try sm.setBalance(addr, 10_000_000_000);
     try sm.setNonce(addr, 42);
     try sm.setCode(contract, &code);

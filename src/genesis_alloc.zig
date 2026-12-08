@@ -1,4 +1,5 @@
 const std = @import("std");
+const native_io = @import("platform/native/io.zig");
 const primitives = @import("primitives");
 const state_manager = @import("state-manager");
 
@@ -14,7 +15,7 @@ pub const HeaderConfig = struct {
     timestamp: u64 = 0,
     extra_data: ?[]u8 = null,
     mix_hash: primitives.Hash.Hash = primitives.Hash.ZERO,
-    nonce: [8]u8 = [_]u8{0} ** 8,
+    nonce: [8]u8 = @as([8]u8, @splat(0)),
     base_fee_per_gas: ?u256 = null,
     withdrawals_root: ?primitives.Hash.Hash = null,
     blob_gas_used: ?u64 = null,
@@ -55,7 +56,7 @@ pub fn loadGenesisFile(
     sm: *state_manager.StateManager,
     path: []const u8,
 ) !LoadedGenesis {
-    const bytes = try std.fs.cwd().readFileAlloc(allocator, path, 64 * 1024 * 1024);
+    const bytes = try std.Io.Dir.cwd().readFileAlloc(native_io.handle(), path, allocator, .limited(64 * 1024 * 1024 + 1));
     defer allocator.free(bytes);
 
     return try loadGenesisJson(allocator, sm, bytes);

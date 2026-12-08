@@ -172,9 +172,9 @@ pub fn applyMutationsParallel(
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    var root_buf = std.ArrayList(u8){};
+    var root_buf: std.ArrayList(u8) = .empty;
     const cur_root: ?[]const u8 = if (try store.get(&.{}, &root_buf, arena)) root_buf.items else null;
-    var children = [_]node_codec.ChildRef{.empty} ** 16;
+    var children = @as([16]node_codec.ChildRef, @splat(.empty));
     if (cur_root) |rlp| {
         const decoded = try node_codec.decodeNode(arena, rlp);
         switch (decoded) {
@@ -368,11 +368,11 @@ test "updateStorageTries runs parallel batches deterministically with InlineExec
     var s2 = MemPathStore.init(allocator);
     defer s2.deinit();
 
-    const m1 = [_]trie.Mutation{.{ .key_hash = [_]u8{1} ** 32, .value = "\x01" }};
-    const m2 = [_]trie.Mutation{.{ .key_hash = [_]u8{2} ** 32, .value = "\x02" }};
+    const m1 = [_]trie.Mutation{.{ .key_hash = @as([32]u8, @splat(1)), .value = "\x01" }};
+    const m2 = [_]trie.Mutation{.{ .key_hash = @as([32]u8, @splat(2)), .value = "\x02" }};
     var batches = [_]StorageBatch{
-        .{ .account_hash = [_]u8{0xa1} ** 32, .store = s1.store(), .mutations = &m1 },
-        .{ .account_hash = [_]u8{0xb2} ** 32, .store = s2.store(), .mutations = &m2 },
+        .{ .account_hash = @as([32]u8, @splat(0xa1)), .store = s1.store(), .mutations = &m1 },
+        .{ .account_hash = @as([32]u8, @splat(0xb2)), .store = s2.store(), .mutations = &m2 },
     };
     try updateStorageTries(allocator, executor_mod.InlineExecutor.executor(), &batches);
     try std.testing.expect(!std.mem.eql(u8, &node_codec.empty_trie_root, &batches[0].result_root));

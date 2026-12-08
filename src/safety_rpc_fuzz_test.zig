@@ -1,6 +1,7 @@
 // The deterministic properties and coverage-guided targets share the same oracles.
 // Fuzz bytes select individual fields/operations so a mutation stays local.
 const std = @import("std");
+const byte_input = @import("fuzz/byte_input.zig");
 const t = std.testing;
 const alloc = t.allocator;
 const primitives = @import("primitives");
@@ -43,7 +44,7 @@ const Input = struct {
                 else => edge +| 1,
             };
         }
-        var buf = [_]u8{0} ** 32;
+        var buf = @as([32]u8, @splat(0));
         const n = @min(self.bytes.len, if (choice == 5) @as(usize, 2) else buf.len);
         @memcpy(buf[0..n], self.bytes[0..n]);
         self.bytes = self.bytes[n..];
@@ -170,7 +171,7 @@ test "checked fees agree with 512-bit accounting and settlement" {
 }
 
 test "fuzz checked fees" {
-    try t.fuzz({}, checkFees, .{ .corpus = &.{ "\x01\x02" ** 48, "\x02\x03\x00\x04\x00" ** 24 } });
+    try byte_input.fuzz({}, checkFees, .{ .corpus = &.{ (std.mem.asBytes(&@as([48][2]u8, @splat("\x01\x02".*)))), (std.mem.asBytes(&@as([24][5]u8, @splat("\x02\x03\x00\x04\x00".*)))) } });
 }
 
 fn nibble(c: u8) ?u8 {
@@ -226,16 +227,16 @@ test "quantity and data grammar including oversized and non-string inputs" {
             try t.expectError(error.InvalidParams, parse.parseHexDataBytes(alloc, v));
         }
     }
-    for ([_][]const u8{ "0x", "0x00", "0X1", "0x-1", "-0x1", "0xFF", "0x1_2", "0x\xff", "0x" ++ "f" ** 8192 }) |text|
+    for ([_][]const u8{ "0x", "0x00", "0X1", "0x-1", "-0x1", "0xFF", "0x1_2", "0x\xff", "0x" ++ (&@as([8192]u8, @splat("f"[0]))) }) |text|
         try checkText({}, text);
 }
 
 test "fuzz raw quantity and hex data bytes" {
-    try t.fuzz({}, checkText, .{ .corpus = &.{ "0x" ++ "aB" ** 32, "0x" ++ "0" ** 64, "0x" ++ "a" ** 65 } });
+    try byte_input.fuzz({}, checkText, .{ .corpus = &.{ "0x" ++ (std.mem.asBytes(&@as([32][2]u8, @splat("aB".*)))), "0x" ++ (&@as([64]u8, @splat("0"[0]))), "0x" ++ (&@as([65]u8, @splat("a"[0]))) } });
 }
 
 fn hash(id: u8) [32]u8 {
-    return [_]u8{id} ** 32;
+    return @as([32]u8, @splat(id));
 }
 
 const sample_topics = [_][32]u8{hash(1)};
@@ -263,7 +264,7 @@ fn receiptFor(block: u8, tx: u8, logs: []const Log) Receipt {
         .to = null,
         .contract_address = null,
         .logs = logs,
-        .logs_bloom = [_]u8{0} ** 256,
+        .logs_bloom = @as([256]u8, @splat(0)),
         .cumulative_gas_used = 21000,
         .gas_used = 21000,
         .status = .{ .success = true, .gas_used = 21000 },
@@ -348,7 +349,7 @@ test "receipt index randomized put replace rollback snapshot and OOM" {
 }
 
 test "fuzz receipt index operation sequences" {
-    try t.fuzz({}, receiptSequence, .{ .corpus = &.{"\x03\x00\x07\x00\x04\x00\x01\x00"} });
+    try byte_input.fuzz({}, receiptSequence, .{ .corpus = &.{"\x03\x00\x07\x00\x04\x00\x01\x00"} });
 }
 
 test "receipt snapshot preserves an absent tx lookup after re-seal and removal" {
@@ -390,7 +391,7 @@ fn logSequence(_: void, bytes: []const u8) !void {
     const a = failing.allocator();
     var idx = log_index.LogIndex.init();
     defer idx.deinit(a);
-    var counts = [_]u8{0} ** 32;
+    var counts = @as([32]u8, @splat(0));
     for (bytes[0..@min(bytes.len, counts.len)], 0..) |op, i| {
         const block: u8 = @intCast(i);
         if (op & 1 == 1) failing.fail_index = failing.alloc_index + (op >> 1) % 12;
@@ -415,7 +416,7 @@ test "log index randomized append rollback query and OOM" {
 }
 
 test "fuzz log index operation sequences" {
-    try t.fuzz({}, logSequence, .{ .corpus = &.{"\x10\x20\x43\x30"} });
+    try byte_input.fuzz({}, logSequence, .{ .corpus = &.{"\x10\x20\x43\x30"} });
 }
 
 // Start each allocation-failure replay from scratch. On every error read back
@@ -425,7 +426,7 @@ fn indexAllocations(a: std.mem.Allocator) !void {
     defer receipts.deinit(a);
     var logs = log_index.LogIndex.init();
     defer logs.deinit(a);
-    var counts = [_]u8{0} ** 8;
+    var counts = @as([8]u8, @splat(0));
     for (0..counts.len) |i| {
         const block: u8 = @intCast(i);
         const events = [_]Log{ logFor(block, block, "abc"), logFor(block, block, "d") };
@@ -574,7 +575,7 @@ fn checkRpc(rt: *NodeRuntime, bytes: []const u8) !void {
     if (in.byte() % 4 == 0) {
         var historical = try rpc(rt, "eth_getStorageAt", &.{ str(addr), slot_text, str("earliest") });
         defer historical.deinit(alloc);
-        try t.expectEqualStrings("0x" ++ "0" ** 64, (historical.result orelse return error.MissingStorage).string);
+        try t.expectEqualStrings("0x" ++ (&@as([64]u8, @splat("0"[0]))), (historical.result orelse return error.MissingStorage).string);
     }
 
     const selected_height = in.byte() % 4;
@@ -609,22 +610,22 @@ fn checkRpc(rt: *NodeRuntime, bytes: []const u8) !void {
     try expectRpcError(mutation, -32602);
     try t.expectEqual(before, try rt.getBalance(address));
 
-    var filter = std.json.ObjectMap.init(a);
+    var filter: std.json.ObjectMap = .empty;
     var from = try selector(a, in.byte());
     var to = try selector(a, in.byte());
     const flags = in.byte();
-    if (flags & 1 == 0) try filter.put("fromBlock", from.value) else from.height = 3;
-    if (flags & 2 == 0) try filter.put("toBlock", to.value) else to.height = 3;
+    if (flags & 1 == 0) try filter.put(a, "fromBlock", from.value) else from.height = 3;
+    if (flags & 2 == 0) try filter.put(a, "toBlock", to.value) else to.height = 3;
     var valid = from.height != null and to.height != null and from.height.? <= to.height.? and to.height.? <= 3;
     if (flags & 4 != 0) {
         const height = in.byte() % 4;
         const h = rt.blockchain.getCanonicalHash(height).?;
-        try filter.put("blockHash", str(try std.fmt.allocPrint(a, "0x{x}", .{&h})));
+        try filter.put(a, "blockHash", str(try std.fmt.allocPrint(a, "0x{x}", .{&h})));
         valid = flags & 3 == 3;
         from.height = height;
         to.height = height;
     }
-    if (flags & 8 != 0) try filter.put("address", str(if (flags & 16 == 0) addr else addr2));
+    if (flags & 8 != 0) try filter.put(a, "address", str(if (flags & 16 == 0) addr else addr2));
     var logs = try rpc(rt, "eth_getLogs", &.{.{ .object = filter }});
     defer logs.deinit(alloc);
     if (!valid) {
@@ -746,19 +747,19 @@ test "storage data mutation rejection log ranges and fee history over JSON-RPC" 
 }
 
 test "fuzz JSON-RPC storage logs and fee history" {
-    try t.fuzz({}, rpcFuzz, .{ .corpus = &.{ "\x00" ** 24, "\x04\x00" ** 10, "mixed selectors and percentiles" } });
+    try byte_input.fuzz({}, rpcFuzz, .{ .corpus = &.{ (&@as([24]u8, @splat("\x00"[0]))), (std.mem.asBytes(&@as([10][2]u8, @splat("\x04\x00".*)))), "mixed selectors and percentiles" } });
 }
 
 const submit = @import("rpc/handlers/tx_submission.zig");
 const dev_addr = "0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266";
 
 fn request(a: std.mem.Allocator, from: []const u8, gas: u64, price: u256, value: u256) !jsonrpc.eth.SendTransaction.Params {
-    var obj = std.json.ObjectMap.init(a);
-    try obj.put("from", str(from));
-    try obj.put("to", str(addr2));
-    try obj.put("gas", try quantity(a, gas));
-    try obj.put("gasPrice", try quantity(a, price));
-    try obj.put("value", try quantity(a, value));
+    var obj: std.json.ObjectMap = .empty;
+    try obj.put(a, "from", str(from));
+    try obj.put(a, "to", str(addr2));
+    try obj.put(a, "gas", try quantity(a, gas));
+    try obj.put(a, "gasPrice", try quantity(a, price));
+    try obj.put(a, "value", try quantity(a, value));
     return .{ .transaction = .{ .value = .{ .object = obj } } };
 }
 
@@ -769,7 +770,7 @@ fn setupSubmission(rt: *NodeRuntime) !void {
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
     var params = try request(arena.allocator(), addr, 21000, rt.gas_price, 0);
-    try params.transaction.value.object.put("nonce", str("0x4"));
+    try params.transaction.value.object.put(arena.allocator(), "nonce", str("0x4"));
     _ = try submit.handleSendTransaction(alloc, rt, params);
 }
 
@@ -854,7 +855,7 @@ test "submission balance threshold and selective automine eviction" {
 }
 
 test "fuzz submission and automine eviction" {
-    try t.fuzz({}, submissionFuzz, .{ .corpus = &.{ "\x02\x00\x01" ** 8, "\xff" ** 40 } });
+    try byte_input.fuzz({}, submissionFuzz, .{ .corpus = &.{ (std.mem.asBytes(&@as([8][3]u8, @splat("\x02\x00\x01".*)))), (&@as([40]u8, @splat("\xff"[0]))) } });
 }
 
 fn parseOwnedFilter(a: std.mem.Allocator, ctx: *queries.BlockQueryContext, value: Value) !void {
@@ -868,7 +869,7 @@ test "owned log filter cleans up partial addresses and topics on rejection and O
     var rt = try NodeRuntime.init(alloc, null);
     defer rt.deinit();
     var ctx: queries.BlockQueryContext = .{ .rt = &rt, .blockchain = &rt.blockchain, .log_index = &rt.log_index, .receipt_index = &rt.receipt_index };
-    const topic = "\"" ++ "0x" ++ "11" ** 32 ++ "\"";
+    const topic = "\"" ++ "0x" ++ (std.mem.asBytes(&@as([32][2]u8, @splat("11".*)))) ++ "\"";
     const filter = "{\"address\":[\"" ++ addr ++ "\"],\"topics\":[" ++ topic ++ ",[" ++ topic ++ "]]}";
     const valid = try std.json.parseFromSlice(Value, alloc, filter, .{});
     defer valid.deinit();
@@ -936,7 +937,7 @@ fn cadenceFuzz(_: void, bytes: []const u8) !void {
 }
 
 test "fuzz mining cadence" {
-    try t.fuzz({}, cadenceFuzz, .{ .corpus = &.{"\x00\x01\x02\x03" ** 16} });
+    try byte_input.fuzz({}, cadenceFuzz, .{ .corpus = &.{(std.mem.asBytes(&@as([16][4]u8, @splat("\x00\x01\x02\x03".*))))} });
 }
 
 test "explicit two-second interval applies to the first block too" {

@@ -1,4 +1,5 @@
 const std = @import("std");
+const byte_input = @import("byte_input");
 const c_bindings = @import("c_bindings");
 
 extern fn zevm_abi_version() callconv(.c) u32;
@@ -111,13 +112,13 @@ fn fuzzCAbiLightAndMetadata(_: void, input: []const u8) anyerror!void {
     defer allocator.free(s2);
 
     const net_id: c_int = if (input.len > 1) @mod(@as(c_int, input[1]), 5) else 0;
-    var checkpoint = [_]u8{0} ** 32;
+    var checkpoint = @as([32]u8, @splat(0));
     const checkpoint_len = @min(input.len, checkpoint.len);
     @memcpy(checkpoint[0..checkpoint_len], input[0..checkpoint_len]);
     const use_checkpoint = code & 1 != 0;
     const extended_handle = zevm_light_init_ex(net_id, s1.ptr, s2.ptr, if (use_checkpoint) &checkpoint else null, code);
     defer zevm_light_shutdown(extended_handle);
-    var out_checkpoint = [_]u8{0xa5} ** 32;
+    var out_checkpoint = @as([32]u8, @splat(0xa5));
     try std.testing.expectEqual(@as(c_int, 1), zevm_light_get_checkpoint(null, &out_checkpoint));
     try std.testing.expectEqual(@as(c_int, 1), zevm_light_get_checkpoint(extended_handle, null));
 
@@ -163,7 +164,7 @@ fn fuzzCAbiLightAndMetadata(_: void, input: []const u8) anyerror!void {
 
 test "fuzz: C ABI light client lifecycle, error paths, null pointers and string parsing" {
     try fuzzCAbiLightAndMetadata({}, "");
-    try std.testing.fuzz({}, fuzzCAbiLightAndMetadata, .{ .corpus = &.{
+    try byte_input.fuzz({}, fuzzCAbiLightAndMetadata, .{ .corpus = &.{
         "\x00\x00http://127.0.0.1:5052http://127.0.0.1:8545",
         "\x01\x010x00000000000000000000000000000000000000010x01",
         "\x02\x020xdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef0xffffffff",
@@ -212,7 +213,7 @@ fn fuzzCAbiNodeRpc(_: void, input: []const u8) anyerror!void {
 }
 
 test "fuzz: C ABI zevm_node_create and zevm_node_rpc on arbitrary JSON configs and RPC payloads" {
-    try std.testing.fuzz({}, fuzzCAbiNodeRpc, .{ .corpus = &.{
+    try byte_input.fuzz({}, fuzzCAbiNodeRpc, .{ .corpus = &.{
         "\x00{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"eth_chainId\",\"params\":[]}",
         "\x00{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"eth_blockNumber\",\"params\":[]}",
         "\x00{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"evm_mine\",\"params\":[]}",
@@ -270,12 +271,12 @@ fn fuzzCAbiNodeStepMachine(_: void, input: []const u8) anyerror!void {
     try std.testing.expectEqual(@as(c_int, 0), zevm_node_rpc(node, chain_id.ptr, chain_id.len, &resp, &resp_len));
     const ptr = resp orelse return error.MissingResponse;
     defer zevm_node_free_response(ptr, resp_len);
-    try std.testing.expect(std.mem.indexOf(u8, ptr[0..resp_len], "\"result\"") != null);
+    try std.testing.expect(std.mem.find(u8, ptr[0..resp_len], "\"result\"") != null);
 }
 
 test "fuzz: C ABI zevm_node_begin/step/respond lifecycle, null arguments, and abandoned operations" {
     try fuzzCAbiNodeStepMachine({}, "");
-    try std.testing.fuzz({}, fuzzCAbiNodeStepMachine, .{ .corpus = &.{
+    try byte_input.fuzz({}, fuzzCAbiNodeStepMachine, .{ .corpus = &.{
         "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"eth_blockNumber\",\"params\":[]}",
         "[{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"evm_mine\"},{\"jsonrpc\":\"2.0\",\"method\":\"eth_chainId\"}]",
         "{malformed",

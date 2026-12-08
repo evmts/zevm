@@ -15,6 +15,7 @@
 //! `src/fuzz/blob_fee_fuzz_test.zig`.
 
 const std = @import("std");
+const byte_input = @import("fuzz/byte_input.zig");
 const primitives = @import("primitives");
 const jsonrpc = @import("jsonrpc");
 const console_log = @import("console_log.zig");
@@ -172,7 +173,7 @@ fn fillCalldata(buf: *[1_024]u8, len: usize, sequence: usize, seed: u8) []const 
 /// Reference FIFO: keeps the newest `capacity` entries.
 const ConsoleModel = struct {
     capacity: usize,
-    entries: std.ArrayList([]u8) = .{},
+    entries: std.ArrayList([]u8) = .empty,
 
     fn deinit(self: *ConsoleModel) void {
         self.clear();
@@ -276,7 +277,7 @@ test "console fuzz: ConsoleLogBuffer matches a bounded FIFO model" {
 }
 
 test "console fuzz: ConsoleLogBuffer (std.testing.fuzz)" {
-    try std.testing.fuzz({}, fuzzTarget(checkConsoleBuffer), .{ .corpus = &.{
+    try byte_input.fuzz({}, fuzzTarget(checkConsoleBuffer), .{ .corpus = &.{
         "",
         "\x01\x00\x00\x00\x00\x00\x00\x00\x05\x06",
         "\x02\x04\x00\x00\x00\x04\x01\x01\x01\x05\x06\x03\x00\x0e\x09\x00",
@@ -356,7 +357,7 @@ test "console fuzz: concurrent console writers keep per-thread FIFO order" {
         var drained = buffer.drain();
         defer drained.deinit();
         try std.testing.expectEqual(@min(capacity, thread_count * @as(usize, records_per_thread)), drained.entries.items.len);
-        var next_sequence = [_]?u16{null} ** thread_count;
+        var next_sequence = @as([thread_count]?u16, @splat(null));
         for (drained.entries.items) |entry| {
             const sequence = std.mem.readInt(u16, entry[1..3], .big);
             if (next_sequence[entry[0]]) |expected| {
@@ -424,11 +425,11 @@ fn hexAlloc(allocator: std.mem.Allocator, bytes: []const u8) ![]u8 {
 /// Sends `method` from the first dev account to `to` with `data_hex` and no gas
 /// limit, adding the `latest` block tag for eth_call, and returns the response.
 fn dispatchTransaction(rt: *runtime_mod.NodeRuntime, method: []const u8, to: []const u8, data_hex: []const u8) !jsonrpc.envelope.ResponseEnvelope {
-    var tx = std.json.ObjectMap.init(std.testing.allocator);
-    defer tx.deinit();
-    try tx.put("from", .{ .string = SENDER_TEXT });
-    try tx.put("to", .{ .string = to });
-    try tx.put("data", .{ .string = data_hex });
+    var tx: std.json.ObjectMap = .{};
+    defer tx.deinit(std.testing.allocator);
+    try tx.put(std.testing.allocator, "from", .{ .string = SENDER_TEXT });
+    try tx.put(std.testing.allocator, "to", .{ .string = to });
+    try tx.put(std.testing.allocator, "data", .{ .string = data_hex });
 
     var params = std.json.Array.init(std.testing.allocator);
     defer params.deinit();
@@ -521,7 +522,7 @@ test "console fuzz: CALL, STATICCALL, and direct console calls drain in FIFO ord
 }
 
 test "console fuzz: console capture over JSON-RPC (std.testing.fuzz)" {
-    try std.testing.fuzz({}, fuzzTarget(checkConsoleEvmSequence), .{ .corpus = &.{
+    try byte_input.fuzz({}, fuzzTarget(checkConsoleEvmSequence), .{ .corpus = &.{
         "",
         "\x03\x00\x00\x03\x11\x02\x00\x0e\x22\x04\x00\x00\x33\x07\x08",
         "\x00\x04\x00\x03\x01\x04\x00\x04\x02\x00\x00\x0e\x03\x06\x00\x03\x04\x08",

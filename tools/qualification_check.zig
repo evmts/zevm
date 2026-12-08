@@ -1,5 +1,9 @@
 const std = @import("std");
 
+fn io() std.Io {
+    return std.Io.Threaded.global_single_threaded.io();
+}
+
 pub const schema_version = "zevm-release-qualification-map.v1";
 pub const default_map_path = "docs/specs/qualification/assertion-map.json";
 
@@ -108,8 +112,8 @@ pub const QualificationError = error{
     ValueMismatch,
 };
 
-pub fn main() !void {
-    runMain() catch |err| {
+pub fn main(init: std.process.Init) !void {
+    runMain(init) catch |err| {
         if (err == error.InvalidArgs) {
             std.debug.print(
                 "usage: qualification-check [--map PATH] [--require-covered]\n",
@@ -122,13 +126,9 @@ pub fn main() !void {
     };
 }
 
-fn runMain() !void {
-    var gpa = std.heap.GeneralPurposeAllocator(.{}){};
-    defer _ = gpa.deinit();
-    const allocator = gpa.allocator();
-
-    const args = try std.process.argsAlloc(allocator);
-    defer std.process.argsFree(allocator, args);
+fn runMain(init: std.process.Init) !void {
+    const allocator = init.gpa;
+    const args = try init.minimal.args.toSlice(init.arena.allocator());
 
     const options = try parseArgs(args);
     const report = try checkFile(allocator, options);
@@ -144,7 +144,7 @@ fn runMain() !void {
     }
 }
 
-pub fn parseArgs(args: []const [:0]u8) QualificationError!Options {
+pub fn parseArgs(args: []const [:0]const u8) QualificationError!Options {
     var options = Options{};
     var index: usize = 1;
     while (index < args.len) {
@@ -164,7 +164,7 @@ pub fn parseArgs(args: []const [:0]u8) QualificationError!Options {
 }
 
 pub fn checkFile(allocator: std.mem.Allocator, options: Options) !Report {
-    const bytes = try std.fs.cwd().readFileAlloc(allocator, options.map_path, 1024 * 1024);
+    const bytes = try std.Io.Dir.cwd().readFileAlloc(io(), options.map_path, allocator, .limited(1024 * 1024));
     defer allocator.free(bytes);
     return validateMapJson(allocator, bytes, options);
 }
@@ -202,8 +202,8 @@ pub fn validateMapJson(
     if (records.items.len == 0) return error.MissingField;
 
     var report = Report{ .total_records = records.items.len };
-    var category_seen = [_]bool{false} ** categories.len;
-    var release_asset_seen = [_]bool{false} ** release_asset_surface_ids.len;
+    var category_seen = @as([categories.len]bool, @splat(false));
+    var release_asset_seen = @as([release_asset_surface_ids.len]bool, @splat(false));
 
     for (records.items, 0..) |record_value, index| {
         const record = switch (record_value) {
@@ -308,7 +308,7 @@ fn validateCoveredAssertionEvidence(
         }
         if (std.mem.startsWith(u8, part, "zig build")) return error.UnsupportedAssertionCommand;
 
-        if (std.mem.indexOfScalar(u8, part, ':')) |colon_index| {
+        if (std.mem.findScalar(u8, part, ':')) |colon_index| {
             const file_path = std.mem.trim(u8, part[0..colon_index], " \t\r\n");
             const rest = part[colon_index + 1 ..];
             const trimmed_rest = if (std.mem.startsWith(u8, rest, ":")) rest[1..] else rest;
@@ -351,17 +351,17 @@ fn isAllowedGateCommand(command: []const u8) bool {
 
 fn validateFileReference(file_path: []const u8) QualificationError!void {
     if (!isRepoRelativePath(file_path)) return error.InvalidAssertionEvidence;
-    std.fs.cwd().access(file_path, .{}) catch return error.MissingAssertionFile;
+    std.Io.Dir.cwd().access(io(), file_path, .{}) catch return error.MissingAssertionFile;
 }
 
 fn zigFileHasTests(allocator: std.mem.Allocator, file_path: []const u8) !bool {
-    const bytes = std.fs.cwd().readFileAlloc(allocator, file_path, 4 * 1024 * 1024) catch |err| switch (err) {
+    const bytes = std.Io.Dir.cwd().readFileAlloc(io(), file_path, allocator, .limited(4 * 1024 * 1024)) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return error.MissingAssertionFile,
     };
     defer allocator.free(bytes);
 
-    const source = try allocator.dupeZ(u8, bytes);
+    const source = try allocator.dupeSentinel(u8, bytes, 0);
     defer allocator.free(source);
 
     var tokenizer = std.zig.Tokenizer.init(source);
@@ -379,13 +379,13 @@ fn validateZigTestName(
 ) !void {
     if (!std.mem.endsWith(u8, file_path, ".zig")) return error.InvalidAssertionEvidence;
 
-    const bytes = std.fs.cwd().readFileAlloc(allocator, file_path, 4 * 1024 * 1024) catch |err| switch (err) {
+    const bytes = std.Io.Dir.cwd().readFileAlloc(io(), file_path, allocator, .limited(4 * 1024 * 1024)) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return error.MissingAssertionFile,
     };
     defer allocator.free(bytes);
 
-    const source = try allocator.dupeZ(u8, bytes);
+    const source = try allocator.dupeSentinel(u8, bytes, 0);
     defer allocator.free(source);
 
     var tokenizer = std.zig.Tokenizer.init(source);
@@ -410,10 +410,10 @@ fn validateZigTestName(
 fn isRepoRelativePath(value: []const u8) bool {
     if (value.len == 0) return false;
     if (std.fs.path.isAbsolute(value)) return false;
-    if (std.mem.indexOf(u8, value, "\\") != null) return false;
-    if (std.mem.indexOf(u8, value, "..") != null) return false;
+    if (std.mem.find(u8, value, "\\") != null) return false;
+    if (std.mem.find(u8, value, "..") != null) return false;
     if (std.mem.startsWith(u8, value, "zig build")) return false;
-    return std.mem.indexOfScalar(u8, value, '/') != null or
+    return std.mem.findScalar(u8, value, '/') != null or
         std.mem.endsWith(u8, value, ".zig") or
         std.mem.endsWith(u8, value, ".json") or
         std.mem.endsWith(u8, value, ".md") or

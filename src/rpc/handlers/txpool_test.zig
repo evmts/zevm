@@ -10,7 +10,7 @@ fn makeRuntime() !runtime.NodeRuntime {
 }
 
 fn makeHash(byte: u8) [32]u8 {
-    return [_]u8{byte} ** 32;
+    return @as([32]u8, @splat(byte));
 }
 
 fn makeRequest(method: []const u8, params: ?std.json.Value) !jsonrpc.envelope.RequestEnvelope {
@@ -136,7 +136,7 @@ test "txpool_content and txpool_inspect include EIP-4844 blob transactions" {
         .max_fee_per_blob_gas = 1,
         .receipt_type = .eip4844,
         .to = runtime.DEFAULT_DEV_ACCOUNTS[1],
-        .blob_versioned_hashes = &.{[_]u8{0x01} ++ [_]u8{0xab} ** 31},
+        .blob_versioned_hashes = &.{[_]u8{0x01} ++ @as([31]u8, @splat(0xab))},
         .hash = makeHash(0x22),
     });
     // A queued blob transaction lands in the queued section.

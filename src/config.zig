@@ -1,4 +1,5 @@
 const std = @import("std");
+const native_io = @import("platform/native/io.zig");
 const zevm_build_options = @import("zevm_build_options");
 const cli = @import("cli.zig");
 const consensus_sync = @import("consensus_sync.zig");
@@ -90,7 +91,7 @@ pub fn parseJwtSecretHex(text: []const u8) JwtSecretError![ENGINE_JWT_SECRET_BYT
 
 /// Reads and parses a JWT secret file.
 pub fn loadJwtSecretFile(allocator: std.mem.Allocator, path: []const u8) ![ENGINE_JWT_SECRET_BYTES]u8 {
-    const bytes = try std.fs.cwd().readFileAlloc(allocator, path, MAX_JWT_SECRET_FILE_BYTES);
+    const bytes = try std.Io.Dir.cwd().readFileAlloc(native_io.handle(), path, allocator, .limited(MAX_JWT_SECRET_FILE_BYTES + 1));
     defer {
         std.crypto.secureZero(u8, bytes);
         allocator.free(bytes);
@@ -396,7 +397,7 @@ pub fn loadWithDiagnostics(
 
     if (options.config_path) |path| {
         diagnostics.config_path = path;
-        const bytes = std.fs.cwd().readFileAlloc(allocator, path, 1024 * 1024) catch |err| {
+        const bytes = std.Io.Dir.cwd().readFileAlloc(native_io.handle(), path, allocator, .limited(1024 * 1024 + 1)) catch |err| {
             diagnostics.failure_class = classifyConfigReadError(err);
             return mapIoOrAllocError(err);
         };
@@ -731,11 +732,9 @@ fn resolveDatadir(
     return try defaultNetworkDatadir(allocator, net.network);
 }
 
-fn envVarOrNull(allocator: std.mem.Allocator, name: []const u8) LoadError!?[]u8 {
-    return std.process.getEnvVarOwned(allocator, name) catch |err| switch (err) {
-        error.EnvironmentVariableNotFound, error.InvalidWtf8 => null,
-        error.OutOfMemory => error.OutOfMemory,
-    };
+fn envVarOrNull(allocator: std.mem.Allocator, comptime name: [:0]const u8) LoadError!?[]u8 {
+    const value = native_io.getenv(name) orelse return null;
+    return try allocator.dupe(u8, value);
 }
 
 fn defaultNetworkDatadir(allocator: std.mem.Allocator, network: Network) LoadError![]u8 {
@@ -941,13 +940,13 @@ fn readPersistedCheckpoint(
     allocator: std.mem.Allocator,
     checkpoint_dir: []const u8,
 ) LoadError!?[32]u8 {
-    var dir = std.fs.openDirAbsolute(checkpoint_dir, .{}) catch |err| switch (err) {
+    var dir = std.Io.Dir.openDirAbsolute(native_io.handle(), checkpoint_dir, .{}) catch |err| switch (err) {
         error.FileNotFound, error.NotDir => return null,
         else => return error.InvalidConfig,
     };
-    defer dir.close();
+    defer dir.close(native_io.handle());
 
-    const bytes = dir.readFileAlloc(allocator, "checkpoint", 1024) catch |err| switch (err) {
+    const bytes = dir.readFileAlloc(native_io.handle(), "checkpoint", allocator, .limited(1024 + 1)) catch |err| switch (err) {
         error.FileNotFound => return null,
         error.OutOfMemory => return error.OutOfMemory,
         else => return error.InvalidConfig,
@@ -979,7 +978,7 @@ fn resolveCheckpointDir(
         return allocator.dupe(u8, expanded);
     }
 
-    const cwd = std.process.getCwdAlloc(allocator) catch |err| return mapIoOrAllocError(err);
+    const cwd = std.process.currentPathAlloc(native_io.handle(), allocator) catch |err| return mapIoOrAllocError(err);
     defer allocator.free(cwd);
 
     return std.fs.path.resolve(allocator, &.{ cwd, expanded });
@@ -994,7 +993,7 @@ fn expandNetworkTemplate(
     errdefer output.deinit(allocator);
 
     var remainder = template;
-    while (std.mem.indexOf(u8, remainder, "<network>")) |index| {
+    while (std.mem.find(u8, remainder, "<network>")) |index| {
         try output.appendSlice(allocator, remainder[0..index]);
         try output.appendSlice(allocator, network_name);
         remainder = remainder[index + "<network>".len ..];

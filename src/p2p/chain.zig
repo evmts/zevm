@@ -86,7 +86,7 @@ pub fn serveHeaders(allocator: std.mem.Allocator, rt: *runtime_mod.NodeRuntime, 
                 try headers.append(scratch, try primitives.BlockHeader.rlpEncode(&block.header, scratch));
             } else if (comptime runtime_full.enabled) {
                 const host = rt.full orelse break;
-                var hdr_buf = std.ArrayList(u8){};
+                var hdr_buf: std.ArrayList(u8) = .empty;
                 if ((try host.node.chain.getCanonicalHeader(number, &hdr_buf, scratch)) == null) break;
                 try headers.append(scratch, hdr_buf.items);
             } else {
@@ -130,7 +130,7 @@ pub fn serveBodies(allocator: std.mem.Allocator, rt: *runtime_mod.NodeRuntime, r
         if (comptime runtime_full.enabled) {
             if (rt.full) |host| {
                 if (try host.node.chain.getBlockNumberByHash(hash)) |num| {
-                    var body_buf = std.ArrayList(u8){};
+                    var body_buf: std.ArrayList(u8) = .empty;
                     if (try host.node.chain.getBody(num, hash, &body_buf, scratch)) {
                         try bodies.append(scratch, body_buf.items);
                     }
@@ -422,12 +422,12 @@ test "p2p chain: serveReceipts69 encodes legacy and typed receipts without the b
     // [0x80 (type 0), 0x01 (status), 0x825208 (21000), 0xc0 (no logs)]
     try std.testing.expectEqualSlices(u8, &.{ 0xc6, 0x80, 0x01, 0x82, 0x52, 0x08, 0xc0 }, got[0]);
     // [0x02, 0x80 (failed), 0x830186a0, [[address, [topic], data]]]
-    const log_rlp = [_]u8{ 0xf8, 0x3a, 0x94 } ++ [_]u8{0x11} ** 20 ++ [_]u8{ 0xe1, 0xa0 } ++ [_]u8{0x22} ** 32 ++
+    const log_rlp = [_]u8{ 0xf8, 0x3a, 0x94 } ++ @as([20]u8, @splat(0x11)) ++ [_]u8{ 0xe1, 0xa0 } ++ @as([32]u8, @splat(0x22)) ++
         [_]u8{ 0x82, 0xde, 0xad };
     const typed_rlp = [_]u8{ 0xf8, 0x44, 0x02, 0x80, 0x83, 0x01, 0x86, 0xa0, 0xf8, 0x3c } ++ log_rlp;
     try std.testing.expectEqualSlices(u8, &typed_rlp, got[1]);
     // [0x80, 32-byte post-state root, 0x8301d8a8 (121000), 0xc0]
-    const root_rlp = [_]u8{ 0xe7, 0x80, 0xa0 } ++ [_]u8{0x33} ** 32 ++ [_]u8{ 0x83, 0x01, 0xd8, 0xa8, 0xc0 };
+    const root_rlp = [_]u8{ 0xe7, 0x80, 0xa0 } ++ @as([32]u8, @splat(0x33)) ++ [_]u8{ 0x83, 0x01, 0xd8, 0xa8, 0xc0 };
     try std.testing.expectEqualSlices(u8, &root_rlp, got[2]);
 
     // Every eth/69 receipt is a 4-item list far smaller than the 256-byte bloom
@@ -439,12 +439,12 @@ test "p2p chain: serveReceipts69 encodes legacy and typed receipts without the b
     const legacy_reply = try serveReceipts(allocator, &rt, .{ .request_id = 77, .hashes = &.{block_hash} });
     defer allocator.free(legacy_reply);
     try std.testing.expect(legacy_reply.len > reply.len + 3 * 256);
-    try std.testing.expect(std.mem.indexOf(u8, legacy_reply, &([_]u8{0xff} ** 256)) != null);
-    try std.testing.expect(std.mem.indexOf(u8, reply, &([_]u8{0xff} ** 256)) == null);
+    try std.testing.expect(std.mem.find(u8, legacy_reply, &(@as([256]u8, @splat(0xff)))) != null);
+    try std.testing.expect(std.mem.find(u8, reply, &(@as([256]u8, @splat(0xff)))) == null);
 
     const raw_req = try (eth68.GetReceipts{ .request_id = 5, .hashes = &.{block_hash} }).encode(allocator);
     defer allocator.free(raw_req);
     const raw_reply = try serveReceipts69Raw(allocator, &rt, raw_req);
     defer allocator.free(raw_reply);
-    try std.testing.expect(std.mem.indexOf(u8, raw_reply, &typed_rlp) != null);
+    try std.testing.expect(std.mem.find(u8, raw_reply, &typed_rlp) != null);
 }

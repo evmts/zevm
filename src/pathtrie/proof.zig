@@ -31,7 +31,7 @@ pub fn provePath(allocator: std.mem.Allocator, store: trie.Store, key_hash: [32]
         for (nodes.items) |n| allocator.free(n);
         nodes.deinit(allocator);
     }
-    var buf = std.ArrayList(u8){};
+    var buf: std.ArrayList(u8) = .empty;
     defer buf.deinit(allocator);
 
     var depth: usize = 0;
@@ -170,11 +170,11 @@ test "PathTrie provePath generates verifiable inclusion and exclusion proofs inc
     defer store.deinit();
 
     // Empty trie exclusion proof.
-    var empty_proof = try provePath(allocator, store.store(), [_]u8{0x11} ** 32);
+    var empty_proof = try provePath(allocator, store.store(), @as([32]u8, @splat(0x11)));
     defer empty_proof.deinit(allocator);
     try std.testing.expectEqual(@as(usize, 0), empty_proof.nodes.len);
     try std.testing.expect(empty_proof.value == null);
-    try std.testing.expect((try verifyProof(allocator, node_codec.empty_trie_root, [_]u8{0x11} ** 32, &.{}) == null));
+    try std.testing.expect((try verifyProof(allocator, node_codec.empty_trie_root, @as([32]u8, @splat(0x11)), &.{}) == null));
 
     // Populate 20 keys with mixed short (inline) and long (hashed) values.
     var hashes: [20][32]u8 = undefined;
@@ -204,7 +204,7 @@ test "PathTrie provePath generates verifiable inclusion and exclusion proofs inc
     }
 
     // Absent key must produce a valid exclusion proof.
-    const missing = [_]u8{0xfe} ** 32;
+    const missing = @as([32]u8, @splat(0xfe));
     var miss_proof = try provePath(allocator, store.store(), missing);
     defer miss_proof.deinit(allocator);
     try std.testing.expect(miss_proof.value == null);

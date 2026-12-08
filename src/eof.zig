@@ -226,7 +226,7 @@ const OpcodeMeta = struct {
 
 const OPCODE_TABLE: [256]OpcodeMeta = blk: {
     @setEvalBranchQuota(10_000);
-    var table = [_]OpcodeMeta{.{}} ** 256;
+    var table = @as([256]OpcodeMeta, @splat(.{}));
 
     // Fixed immediate sizes (matching original instructionSize for all 256 byte values).
     for (0x60..0x80) |op| {
@@ -613,7 +613,7 @@ test "EOF1 header, counts, section zero type, exact body length" {
         defer a.free(bytes);
         try std.testing.expectError(error.InvalidSectionCount, validateContainer(a, bytes, .runtime));
     }
-    try std.testing.expectError(error.ContainerTooLarge, validateContainer(a, "\x00" ** (max_container_size + 1), .runtime));
+    try std.testing.expectError(error.ContainerTooLarge, validateContainer(a, (&@as([(max_container_size + 1)]u8, @splat("\x00"[0]))), .runtime));
 }
 
 test "legacy and undefined instructions, immediate widths and fallthrough" {
@@ -622,9 +622,9 @@ test "legacy and undefined instructions, immediate widths and fallthrough" {
     try checkCode("\x5b\x00", 0, error.LegacyJumpdest);
     for ([_]u8{ 0x60, 0x7f, rjump, rjumpi, rjumpv, callf, jumpf, dataloadn, dupn, swapn, exchange, eofcreate, returncontract }) |op|
         try checkCode(&.{op}, 0, error.TruncatedImmediate);
-    try checkCode("\x7f" ++ "\xff" ** 32 ++ "\x00", 1, null);
+    try checkCode("\x7f" ++ (&@as([32]u8, @splat("\xff"[0]))) ++ "\x00", 1, null);
     try checkCode("\x5f\xe2\x01\x00\x00\x00", 1, error.TruncatedImmediate);
-    try checkCode("\x5f\xe2\xff" ++ "\x00" ** 512 ++ "\xfe", 1, null);
+    try checkCode("\x5f\xe2\xff" ++ (&@as([512]u8, @splat("\x00"[0]))) ++ "\xfe", 1, null);
     try checkCode("\x5f\xe1\xff\xfc", 1, error.MissingTerminator);
     try checkCode("\x5f", 1, error.MissingTerminator);
     try checkCode("\xfe", 0, null);
@@ -664,14 +664,14 @@ test "forward joins use both bounds and backward edges must preserve the entire 
 test "stack heights and indexed stack instructions" {
     try checkCode("\x5f\x00", 0, error.InvalidMaxStackHeight);
     try checkCode("\x5f\x00", 2, error.InvalidMaxStackHeight);
-    try checkCode("\x5f" ** 1023 ++ "\x00", 1023, null);
-    try checkCode("\x5f" ** 1024 ++ "\x00", 1023, error.StackOverflow);
-    try checkCode("\x5f" ** 256 ++ "\xe6\xff\x00", 257, null);
-    try checkCode("\x5f" ** 255 ++ "\xe6\xff\x00", 256, error.StackUnderflow);
-    try checkCode("\x5f" ** 257 ++ "\xe7\xff\x00", 257, null);
-    try checkCode("\x5f" ** 256 ++ "\xe7\xff\x00", 256, error.StackUnderflow);
-    try checkCode("\x5f" ** 33 ++ "\xe8\xff\x00", 33, null);
-    try checkCode("\x5f" ** 32 ++ "\xe8\xff\x00", 32, error.StackUnderflow);
+    try checkCode((&@as([1023]u8, @splat("\x5f"[0]))) ++ "\x00", 1023, null);
+    try checkCode((&@as([1024]u8, @splat("\x5f"[0]))) ++ "\x00", 1023, error.StackOverflow);
+    try checkCode((&@as([256]u8, @splat("\x5f"[0]))) ++ "\xe6\xff\x00", 257, null);
+    try checkCode((&@as([255]u8, @splat("\x5f"[0]))) ++ "\xe6\xff\x00", 256, error.StackUnderflow);
+    try checkCode((&@as([257]u8, @splat("\x5f"[0]))) ++ "\xe7\xff\x00", 257, null);
+    try checkCode((&@as([256]u8, @splat("\x5f"[0]))) ++ "\xe7\xff\x00", 256, error.StackUnderflow);
+    try checkCode((&@as([33]u8, @splat("\x5f"[0]))) ++ "\xe8\xff\x00", 33, null);
+    try checkCode((&@as([32]u8, @splat("\x5f"[0]))) ++ "\xe8\xff\x00", 32, error.StackUnderflow);
     try checkCode("\x5f\xf7\x00", 1, null);
     try checkCode("\x5f\x5f\x5f\xf8\x00", 3, error.StackUnderflow);
     try checkCode("\x5f\x5f\x5f\xf9\x00", 3, null);
@@ -712,7 +712,7 @@ test "CALLF, RETF, tail calls and section graph reachability" {
 test "CALLF and JUMPF account for peak stack usage in the callee" {
     var sections = [_]TestSection{
         .{ .code = "\x5f\xe3\x00\x01\x00", .max_height = 1 },
-        .{ .code = "\x5f" ** 1023 ++ "\x50" ** 1023 ++ "\xe4", .outputs = 0, .max_height = 1023 },
+        .{ .code = (&@as([1023]u8, @splat("\x5f"[0]))) ++ (&@as([1023]u8, @splat("\x50"[0]))) ++ "\xe4", .outputs = 0, .max_height = 1023 },
     };
     const example = Example{ .sections = &sections };
     try example.check(.runtime, null); // Global stack may reach 1024 across frames.
@@ -720,13 +720,13 @@ test "CALLF and JUMPF account for peak stack usage in the callee" {
     try example.check(.runtime, error.StackOverflow);
     sections[0].code = "\x5f\x5f\xe5\x00\x01";
     sections[1].outputs = non_returning;
-    sections[1].code = "\x5f" ** 1023 ++ "\x00";
+    sections[1].code = (&@as([1023]u8, @splat("\x5f"[0]))) ++ "\x00";
     try example.check(.runtime, error.StackOverflow);
 }
 
 test "DATALOADN checks a full word against the declared data size" {
     var s = [_]TestSection{.{ .code = "\xd1\x00\x01\x00", .max_height = 1 }};
-    var example = Example{ .sections = &s, .data_size = 33, .data = "\x00" ** 33 };
+    var example = Example{ .sections = &s, .data_size = 33, .data = (&@as([33]u8, @splat("\x00"[0]))) };
     try example.check(.runtime, null);
     s[0].code = "\xd1\x00\x02\x00";
     try example.check(.runtime, error.InvalidDataOffset);

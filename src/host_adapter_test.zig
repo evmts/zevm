@@ -11,7 +11,7 @@ test "host adapter get/set balance" {
     var adapter = host_adapter.HostAdapter{ .state = &sm };
     const host = adapter.hostInterface();
 
-    const addr = primitives.Address{ .bytes = [_]u8{0x11} ++ [_]u8{0} ** 19 };
+    const addr = primitives.Address{ .bytes = [_]u8{0x11} ++ @as([19]u8, @splat(0)) };
 
     // Default balance should be 0
     try std.testing.expectEqual(@as(u256, 0), host.getBalance(addr));
@@ -28,7 +28,7 @@ test "host adapter get/set nonce" {
     var adapter = host_adapter.HostAdapter{ .state = &sm };
     const host = adapter.hostInterface();
 
-    const addr = primitives.Address{ .bytes = [_]u8{0x22} ++ [_]u8{0} ** 19 };
+    const addr = primitives.Address{ .bytes = [_]u8{0x22} ++ @as([19]u8, @splat(0)) };
 
     try std.testing.expectEqual(@as(u64, 0), host.getNonce(addr));
 
@@ -43,7 +43,7 @@ test "host adapter get/set storage" {
     var adapter = host_adapter.HostAdapter{ .state = &sm };
     const host = adapter.hostInterface();
 
-    const addr = primitives.Address{ .bytes = [_]u8{0x33} ++ [_]u8{0} ** 19 };
+    const addr = primitives.Address{ .bytes = [_]u8{0x33} ++ @as([19]u8, @splat(0)) };
     const slot: u256 = 7;
 
     try std.testing.expectEqual(@as(u256, 0), host.getStorage(addr, slot));
@@ -59,7 +59,7 @@ test "host adapter get/set code" {
     var adapter = host_adapter.HostAdapter{ .state = &sm };
     const host = adapter.hostInterface();
 
-    const addr = primitives.Address{ .bytes = [_]u8{0x44} ++ [_]u8{0} ** 19 };
+    const addr = primitives.Address{ .bytes = [_]u8{0x44} ++ @as([19]u8, @splat(0)) };
     const bytecode = [_]u8{ 0x60, 0x00, 0x60, 0x00, 0xfd };
 
     try std.testing.expectEqual(@as(usize, 0), host.getCode(addr).len);
@@ -75,7 +75,7 @@ test "host adapter checkpoint and revert" {
     var adapter = host_adapter.HostAdapter{ .state = &sm };
     const host = adapter.hostInterface();
 
-    const addr = primitives.Address{ .bytes = [_]u8{0x55} ++ [_]u8{0} ** 19 };
+    const addr = primitives.Address{ .bytes = [_]u8{0x55} ++ @as([19]u8, @splat(0)) };
 
     host.setBalance(addr, 100);
     try sm.checkpoint();
@@ -94,8 +94,8 @@ test "host adapter multiple addresses independent" {
     var adapter = host_adapter.HostAdapter{ .state = &sm };
     const host = adapter.hostInterface();
 
-    const addr1 = primitives.Address{ .bytes = [_]u8{0x01} ++ [_]u8{0} ** 19 };
-    const addr2 = primitives.Address{ .bytes = [_]u8{0x02} ++ [_]u8{0} ** 19 };
+    const addr1 = primitives.Address{ .bytes = [_]u8{0x01} ++ @as([19]u8, @splat(0)) };
+    const addr2 = primitives.Address{ .bytes = [_]u8{0x02} ++ @as([19]u8, @splat(0)) };
 
     host.setBalance(addr1, 100);
     host.setBalance(addr2, 200);
@@ -114,7 +114,7 @@ test "host adapter read failures set host error" {
     var adapter = host_adapter.HostAdapter{ .state = &sm };
     const host = adapter.hostInterface();
 
-    const addr = primitives.Address{ .bytes = [_]u8{0x66} ++ [_]u8{0} ** 19 };
+    const addr = primitives.Address{ .bytes = [_]u8{0x66} ++ @as([19]u8, @splat(0)) };
 
     try std.testing.expectEqual(@as(u256, 0), host.getBalance(addr));
     try expectHostError(&adapter, .rpc_pending);
@@ -140,7 +140,7 @@ test "host adapter write failures set host error" {
     var adapter = host_adapter.HostAdapter{ .state = &sm };
     const host = adapter.hostInterface();
 
-    const addr = primitives.Address{ .bytes = [_]u8{0x77} ++ [_]u8{0} ** 19 };
+    const addr = primitives.Address{ .bytes = [_]u8{0x77} ++ @as([19]u8, @splat(0)) };
     const code = [_]u8{ 0x60, 0x00 };
 
     failing_allocator.fail_index = failing_allocator.alloc_index;
@@ -169,7 +169,7 @@ test "host adapter direct methods propagate errors" {
     defer sm.deinit();
 
     var adapter = host_adapter.HostAdapter{ .state = &sm };
-    const addr = primitives.Address{ .bytes = [_]u8{0x88} ++ [_]u8{0} ** 19 };
+    const addr = primitives.Address{ .bytes = [_]u8{0x88} ++ @as([19]u8, @splat(0)) };
 
     try std.testing.expectError(error.RpcPending, adapter.getBalance(addr));
     try std.testing.expectEqual(@as(?host_adapter.HostAdapter.HostError, null), adapter.getHostError());
@@ -181,12 +181,12 @@ test "host adapter accountExists follows EIP-161 non-emptiness, not cache presen
 
     var adapter = host_adapter.HostAdapter{ .state = &sm };
     const host = adapter.hostInterface();
-    const absent = primitives.Address{ .bytes = [_]u8{0x99} ++ [_]u8{0} ** 19 };
-    const touched_empty = primitives.Address{ .bytes = [_]u8{0xaa} ++ [_]u8{0} ** 19 };
-    const with_nonce = primitives.Address{ .bytes = [_]u8{0xbb} ++ [_]u8{0} ** 19 };
-    const with_code = primitives.Address{ .bytes = [_]u8{0xcc} ++ [_]u8{0} ** 19 };
-    const with_balance = primitives.Address{ .bytes = [_]u8{0xdd} ++ [_]u8{0} ** 19 };
-    const storage_only = primitives.Address{ .bytes = [_]u8{0xee} ++ [_]u8{0} ** 19 };
+    const absent = primitives.Address{ .bytes = [_]u8{0x99} ++ @as([19]u8, @splat(0)) };
+    const touched_empty = primitives.Address{ .bytes = [_]u8{0xaa} ++ @as([19]u8, @splat(0)) };
+    const with_nonce = primitives.Address{ .bytes = [_]u8{0xbb} ++ @as([19]u8, @splat(0)) };
+    const with_code = primitives.Address{ .bytes = [_]u8{0xcc} ++ @as([19]u8, @splat(0)) };
+    const with_balance = primitives.Address{ .bytes = [_]u8{0xdd} ++ @as([19]u8, @splat(0)) };
+    const storage_only = primitives.Address{ .bytes = [_]u8{0xee} ++ @as([19]u8, @splat(0)) };
     const code = [_]u8{0x00};
 
     try std.testing.expect(!try adapter.accountExists(absent));
@@ -223,8 +223,8 @@ test "host adapter deleteAccount clears the account and is undone by revert" {
 
     var adapter = host_adapter.HostAdapter{ .state = &sm };
     const host = adapter.hostInterface();
-    const doomed = primitives.Address{ .bytes = [_]u8{0x5d} ++ [_]u8{0} ** 19 };
-    const bystander = primitives.Address{ .bytes = [_]u8{0x5e} ++ [_]u8{0} ** 19 };
+    const doomed = primitives.Address{ .bytes = [_]u8{0x5d} ++ @as([19]u8, @splat(0)) };
+    const bystander = primitives.Address{ .bytes = [_]u8{0x5e} ++ @as([19]u8, @splat(0)) };
     const code = [_]u8{ 0x60, 0x00, 0xff };
 
     try sm.setBalance(doomed, 1234);
@@ -278,7 +278,7 @@ test "host adapter EIP-7610 accountHasStorage detects local and remote storage" 
 
     var adapter = host_adapter.HostAdapter{ .state = &sm };
     const host = adapter.hostInterface();
-    const addr = primitives.Address{ .bytes = [_]u8{0x76} ++ [_]u8{0} ** 19 };
+    const addr = primitives.Address{ .bytes = [_]u8{0x76} ++ @as([19]u8, @splat(0)) };
 
     try std.testing.expect(!adapter.accountHasStorage(addr));
     try std.testing.expect(!host.accountHasStorage(addr));
@@ -339,7 +339,7 @@ test "host adapter fork deleteAccount suppresses unseen remote slots and reverts
 
     var adapter = host_adapter.HostAdapter{ .state = &sm };
     const host = adapter.hostInterface();
-    const addr = primitives.Address{ .bytes = [_]u8{0x91} ++ [_]u8{0} ** 19 };
+    const addr = primitives.Address{ .bytes = [_]u8{0x91} ++ @as([19]u8, @splat(0)) };
 
     // Before deletion: remote storage_root is non-empty (EIP-7610 collision).
     try std.testing.expect(host.accountHasStorage(addr));
@@ -382,7 +382,7 @@ test "host adapter vtable methods record block telemetry counters" {
 
     var adapter = host_adapter.HostAdapter{ .state = &sm };
     const host = adapter.hostInterface();
-    const addr = primitives.Address{ .bytes = [_]u8{0x42} ++ [_]u8{0} ** 19 };
+    const addr = primitives.Address{ .bytes = [_]u8{0x42} ++ @as([19]u8, @splat(0)) };
 
     var scope = telemetry.BlockScope.begin(.build_block, 1);
     scope.attach();
@@ -408,7 +408,7 @@ test "host adapter setBalance does not swallow getBalance error when tracking ba
     var sm = try state_manager.StateManager.init(std.testing.allocator, &fork_backend);
     defer sm.deinit();
 
-    var changes = std.ArrayList(host_adapter.HostAdapter.BalanceChange){};
+    var changes: std.ArrayList(host_adapter.HostAdapter.BalanceChange) = .empty;
     defer changes.deinit(std.testing.allocator);
 
     var adapter = host_adapter.HostAdapter{
@@ -417,7 +417,7 @@ test "host adapter setBalance does not swallow getBalance error when tracking ba
         .balance_changes = &changes,
     };
     const host = adapter.hostInterface();
-    const addr = primitives.Address{ .bytes = [_]u8{0x89} ++ [_]u8{0} ** 19 };
+    const addr = primitives.Address{ .bytes = [_]u8{0x89} ++ @as([19]u8, @splat(0)) };
 
     try std.testing.expectError(error.RpcPending, adapter.setBalance(addr, 100));
     try std.testing.expectEqual(@as(usize, 0), changes.items.len);

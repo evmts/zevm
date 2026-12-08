@@ -21,7 +21,7 @@ pub const max_chunk_uncompressed: usize = 65536;
 
 /// Masked CRC32C per Snappy framing format specification.
 pub fn maskCrc32c(data: []const u8) u32 {
-    const crc = std.hash.crc.Crc32Iscsi.hash(data);
+    const crc = std.hash.crc.@"CRC-32/ISCSI".hash(data);
     return ((crc >> 15) | (crc << 17)) +% 0xa282ead8;
 }
 
@@ -36,7 +36,7 @@ pub fn decompress(allocator: std.mem.Allocator, input: []const u8, max_len: usiz
         return error.InvalidStreamHeader;
     }
 
-    var out = std.ArrayList(u8){};
+    var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
 
     var pos: usize = 10;
@@ -86,7 +86,7 @@ pub fn decompress(allocator: std.mem.Allocator, input: []const u8, max_len: usiz
 /// Compresses `input` into a Snappy framed stream. Useful for generating test
 /// `era1` archives and verifying framed round-trips.
 pub fn compress(allocator: std.mem.Allocator, input: []const u8) ![]u8 {
-    var out = std.ArrayList(u8){};
+    var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
 
     try out.appendSlice(allocator, &[_]u8{ stream_identifier_tag, 6, 0, 0 });
@@ -119,7 +119,7 @@ pub fn compress(allocator: std.mem.Allocator, input: []const u8) ![]u8 {
 
 test "snappy_framed round-trips compressed, uncompressed, and multi-chunk streams" {
     const allocator = std.testing.allocator;
-    const sample = "ethereum-era1-block-header-" ** 100;
+    const sample = (std.mem.asBytes(&@as([100][27]u8, @splat("ethereum-era1-block-header-".*))));
     const framed = try compress(allocator, sample);
     defer allocator.free(framed);
     const decoded = try decompress(allocator, framed, 1024 * 1024);

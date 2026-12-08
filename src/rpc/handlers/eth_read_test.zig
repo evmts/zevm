@@ -88,7 +88,7 @@ test "eth_getBalance returns 0 for unknown address" {
         arena.allocator(),
         &rt,
         .{
-            .address = .{ .bytes = [_]u8{0xde} ** 20 },
+            .address = .{ .bytes = @as([20]u8, @splat(0xde)) },
             .block = makeBlockSpec("latest"),
         },
     );
@@ -190,21 +190,21 @@ test "eth_getTransactionCount pending tag includes consecutive pool transactions
         .nonce = 0,
         .gas_limit = 21_000,
         .max_fee_per_gas = 1_000_000_000,
-        .hash = [_]u8{0x11} ** 32,
+        .hash = @as([32]u8, @splat(0x11)),
     });
     try rt.pool.add(std.testing.allocator, .{
         .sender = .{ .bytes = sender.bytes },
         .nonce = 1,
         .gas_limit = 21_000,
         .max_fee_per_gas = 1_000_000_000,
-        .hash = [_]u8{0x22} ** 32,
+        .hash = @as([32]u8, @splat(0x22)),
     });
     try rt.pool.add(std.testing.allocator, .{
         .sender = .{ .bytes = sender.bytes },
         .nonce = 3,
         .gas_limit = 21_000,
         .max_fee_per_gas = 1_000_000_000,
-        .hash = [_]u8{0x33} ** 32,
+        .hash = @as([32]u8, @splat(0x33)),
     });
 
     // "pending" must reflect the next usable nonce after the two consecutive txs.
@@ -443,7 +443,7 @@ test "eth_feeHistory validates reward percentiles" {
         },
     ));
 
-    const too_many = [_]f64{0.0} ** (eth_read.MAX_REWARD_PERCENTILES + 1);
+    const too_many = @as([(eth_read.MAX_REWARD_PERCENTILES + 1)]f64, @splat(0.0));
     try std.testing.expectError(error.InvalidParams, eth_read.handleEthFeeHistory(
         arena.allocator(),
         &rt,
@@ -487,7 +487,7 @@ test "eth_blobBaseFee and eth_feeHistory reflect EIP-7892 BPO2 max and EIP-7918 
         .state_root = parent.header.state_root,
         .transactions_root = primitives.BlockHeader.EMPTY_TRANSACTIONS_ROOT,
         .receipts_root = primitives.BlockHeader.EMPTY_RECEIPTS_ROOT,
-        .logs_bloom = [_]u8{0} ** primitives.BlockHeader.BLOOM_SIZE,
+        .logs_bloom = @as([primitives.BlockHeader.BLOOM_SIZE]u8, @splat(0)),
         .difficulty = 0,
         .number = 1,
         .gas_limit = 30_000_000,
@@ -536,14 +536,14 @@ test "eth_blobBaseFee and eth_feeHistory reflect EIP-7892 BPO2 max and EIP-7918 
 }
 
 fn sendLegacyTransfer(rt: *runtime.NodeRuntime, nonce_hex: []const u8, gas_price_hex: []const u8) !void {
-    var obj = std.json.ObjectMap.init(std.testing.allocator);
-    defer obj.deinit();
-    try obj.put("from", .{ .string = "0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266" });
-    try obj.put("to", .{ .string = "0x70997970C51812dc3A010C7d01b50e0d17dc79C8" });
-    try obj.put("nonce", .{ .string = nonce_hex });
-    try obj.put("gasPrice", .{ .string = gas_price_hex });
-    try obj.put("value", .{ .string = "0x1" });
-    try obj.put("gas", .{ .string = "0x5208" });
+    var obj: std.json.ObjectMap = .empty;
+    defer obj.deinit(std.testing.allocator);
+    try obj.put(std.testing.allocator, "from", .{ .string = "0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266" });
+    try obj.put(std.testing.allocator, "to", .{ .string = "0x70997970C51812dc3A010C7d01b50e0d17dc79C8" });
+    try obj.put(std.testing.allocator, "nonce", .{ .string = nonce_hex });
+    try obj.put(std.testing.allocator, "gasPrice", .{ .string = gas_price_hex });
+    try obj.put(std.testing.allocator, "value", .{ .string = "0x1" });
+    try obj.put(std.testing.allocator, "gas", .{ .string = "0x5208" });
     _ = try tx_submission.handleSendTransaction(std.testing.allocator, rt, .{
         .transaction = .{ .value = .{ .object = obj } },
     });
@@ -662,9 +662,9 @@ fn blockHashSelector(
     require_canonical: ?bool,
 ) !jsonrpc.types.BlockSpec {
     const hex = std.fmt.bytesToHex(hash, .lower);
-    var object = std.json.ObjectMap.init(allocator);
-    try object.put("blockHash", .{ .string = try std.fmt.allocPrint(allocator, "0x{s}", .{&hex}) });
-    if (require_canonical) |flag| try object.put("requireCanonical", .{ .bool = flag });
+    var object: std.json.ObjectMap = .empty;
+    try object.put(allocator, "blockHash", .{ .string = try std.fmt.allocPrint(allocator, "0x{s}", .{&hex}) });
+    if (require_canonical) |flag| try object.put(allocator, "requireCanonical", .{ .bool = flag });
     return .{ .value = .{ .object = object } };
 }
 

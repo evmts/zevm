@@ -1,4 +1,5 @@
 const std = @import("std");
+const byte_input = @import("byte_input.zig");
 const runtime_mod = @import("../node/runtime.zig");
 const dispatcher = @import("../rpc/dispatcher.zig");
 const dispatch_wiring = @import("../rpc/dispatch_wiring.zig");
@@ -72,9 +73,9 @@ fn fuzzEngineApiRaw(_: void, input: []const u8) anyerror!void {
 }
 
 test "fuzz: Engine API and testing_buildBlockV1 JSON-RPC methods on arbitrary payloads" {
-    const z32 = "0x" ++ ("00" ** 32);
-    const z20 = "0x" ++ ("00" ** 20);
-    try std.testing.fuzz({}, fuzzEngineApiRaw, .{ .corpus = &.{
+    const z32 = "0x" ++ ((std.mem.asBytes(&@as([32][2]u8, @splat("00".*)))));
+    const z20 = "0x" ++ ((std.mem.asBytes(&@as([20][2]u8, @splat("00".*)))));
+    try byte_input.fuzz({}, fuzzEngineApiRaw, .{ .corpus = &.{
         "\x00[{\"code\":\"CL\",\"name\":\"fuzz\",\"version\":\"v0.1\",\"commit\":\"0x01020304\"}]",
         "\x01[[\"engine_newPayloadV3\",\"engine_forkchoiceUpdatedV3\"]]",
         "\x02[{\"terminalTotalDifficulty\":\"0x0\",\"terminalBlockHash\":\"" ++ z32 ++ "\",\"terminalBlockNumber\":\"0x0\"}]",
@@ -169,7 +170,7 @@ test "property: Engine API forkchoice -> getPayload -> newPayload -> forkchoice 
             defer allocator.free(tampered_payload_json);
             const block_hash_field = try std.fmt.allocPrint(allocator, "\"blockHash\":\"{s}\"", .{built_block_hash});
             defer allocator.free(block_hash_field);
-            const hash_field_pos = std.mem.indexOf(u8, tampered_payload_json, block_hash_field) orelse return error.MissingBlockHashField;
+            const hash_field_pos = std.mem.find(u8, tampered_payload_json, block_hash_field) orelse return error.MissingBlockHashField;
             const last_nibble_idx = hash_field_pos + block_hash_field.len - 2;
             tampered_payload_json[last_nibble_idx] = if (tampered_payload_json[last_nibble_idx] == '0') '1' else '0';
 

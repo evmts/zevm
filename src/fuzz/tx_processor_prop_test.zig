@@ -16,6 +16,7 @@
 //! in the production formulas cannot hide behind a tautology.
 
 const std = @import("std");
+const byte_input = @import("byte_input.zig");
 const primitives = @import("primitives");
 const state_manager = @import("state-manager");
 const guillotine_mini = @import("guillotine_mini");
@@ -56,7 +57,7 @@ const op_invalid: u8 = 0xfe;
 /// Test addresses carry a non-zero leading byte so they never collide with a
 /// precompile address.
 fn testAddress(tag: u8) primitives.Address {
-    var bytes = [_]u8{0} ** 20;
+    var bytes = @as([20]u8, @splat(0));
     bytes[0] = 0xA5;
     bytes[19] = tag;
     return .{ .bytes = bytes };
@@ -92,8 +93,8 @@ fn legacyTx(params: struct {
         .value = params.value,
         .data = params.data,
         .v = 0,
-        .r = [_]u8{0} ** 32,
-        .s = [_]u8{0} ** 32,
+        .r = @as([32]u8, @splat(0)),
+        .s = @as([32]u8, @splat(0)),
     };
 }
 
@@ -492,7 +493,7 @@ test "property: blob fee is burned exactly and blob-count boundaries hold per fo
 
         var blob_hashes: [9][32]u8 = undefined;
         for (blob_hashes[0..blob_count], 0..) |*h, idx| {
-            h.* = [_]u8{@intCast(idx)} ** 32;
+            h.* = @as([32]u8, @splat(@intCast(idx)));
             h[0] = 0x01;
         }
         const total_before = try totalBalance(&sm);
@@ -1211,7 +1212,7 @@ fn runAtomicPlan(plan: AtomicPlan, terminal: AtomicTerminal) !void {
     try std.testing.expectEqual(@as(u256, plan.sink_balance), try sm.getBalance(sink_address));
     try std.testing.expectEqual(@as(u256, plan.contract_balance), try sm.getBalance(contract_address));
     try std.testing.expectEqual(@as(usize, 0), receipt.logs.len);
-    try std.testing.expectEqualSlices(u8, &([_]u8{0} ** 256), &receipt.logs_bloom);
+    try std.testing.expectEqualSlices(u8, &(@as([256]u8, @splat(0))), &receipt.logs_bloom);
     // The sender still pays effective_gas_price * gas_used and nothing else.
     try std.testing.expectEqual(plan.sender_balance - price * gas_used, try sm.getBalance(sender_address));
 
@@ -1570,7 +1571,7 @@ fn fuzzExecute(
     const total_after = try totalBalance(&sm);
     const burned = base_fee * gas_used;
     try std.testing.expect(total_after + burned <= before.total_balance);
-    const can_create = std.mem.indexOfAny(u8, code, &.{ 0xf0, 0xf5 }) != null;
+    const can_create = std.mem.findAny(u8, code, &.{ 0xf0, 0xf5 }) != null;
     if (!can_create) try std.testing.expectEqual(before.total_balance, total_after + burned);
 
     if (!success) {
@@ -1607,12 +1608,12 @@ const fuzz_seed_value_call = [_]u8{ 0x01, 0x00, 0x8a, 0x00 } ++
 
 // CLZ over a 32-byte calldata word: valid on Osaka, invalid on Prague.
 const fuzz_seed_clz = [_]u8{ 0x02, 0x20, 0x10, 0x00 } ++
-    [_]u8{0x00} ** 16 ++ [_]u8{0x5a} ** 16 ++
+    @as([16]u8, @splat(0x00)) ++ @as([16]u8, @splat(0x5a)) ++
     clz_contract_code;
 
 // Copies 160 bytes of calldata to memory and STATICCALLs P256VERIFY at 0x0100.
 const fuzz_seed_p256_staticcall = [_]u8{ 0x03, 0xa0, 0x05, 0x00 } ++
-    [_]u8{0x11} ** 160 ++
+    @as([160]u8, @splat(0x11)) ++
     [_]u8{ 0x36, 0x60, 0x00, 0x60, 0x00, 0x37 } ++
     [_]u8{ 0x60, 0x20, 0x60, 0x00, 0x36, 0x60, 0x00, 0x61, 0x01, 0x00, 0x5a, 0xfa } ++
     [_]u8{ 0x60, 0x20, 0x60, 0x00, 0xf3 };
@@ -1633,7 +1634,7 @@ const fuzz_seed_truncated_push = [_]u8{ 0x08, 0x00, 0x01, 0x00 } ++ [_]u8{ 0x7f,
 
 // MSTORE at offset 2^256 - 1: memory expansion must fail with out-of-gas.
 const fuzz_seed_huge_mstore = [_]u8{ 0x09, 0x00, 0x33, 0x00 } ++
-    [_]u8{ 0x60, 0x01, 0x7f } ++ [_]u8{0xff} ** 32 ++ [_]u8{0x52};
+    [_]u8{ 0x60, 0x01, 0x7f } ++ @as([32]u8, @splat(0xff)) ++ [_]u8{0x52};
 
 // TSTORE, TLOAD, SLOAD, BALANCE of self, RETURNDATASIZE, then RETURN(0, 32).
 const fuzz_seed_transient_and_reads = [_]u8{ 0x0a, 0x04, 0x7f, 0x00 } ++
@@ -1641,7 +1642,7 @@ const fuzz_seed_transient_and_reads = [_]u8{ 0x0a, 0x04, 0x7f, 0x00 } ++
     [_]u8{ 0x60, 0x2a, 0x60, 0x01, 0x5d, 0x60, 0x01, 0x5c, 0x60, 0x00, 0x54, 0x30, 0x31, 0x3d, 0x60, 0x20, 0x60, 0x00, 0xf3 };
 
 test "fuzz: tx_processor executes arbitrary bytecode and calldata on Prague and Osaka" {
-    try std.testing.fuzz({}, fuzzTxProcessor, .{
+    try byte_input.fuzz({}, fuzzTxProcessor, .{
         .corpus = &.{
             &fuzz_seed_empty_code,
             &fuzz_seed_sstore_log_revert,

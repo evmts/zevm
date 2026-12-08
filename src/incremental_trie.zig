@@ -47,7 +47,7 @@ const NodeRef = packed struct(u32) {
 };
 
 const EncodedNode = struct {
-    buf: [33]u8 = .{0x80} ++ .{0} ** 32,
+    buf: [33]u8 = [_]u8{0x80} ++ @as([32]u8, @splat(0)),
     len: u8 = 1,
     is_hash: bool = false,
 
@@ -85,7 +85,7 @@ const EncodedNode = struct {
 /// Compact 33-byte nibble path storing up to 64 nibbles packed 2 per byte
 /// (high nibble first, matching Keccak-256 key nibble ordering).
 const PackedNibbles = struct {
-    bytes: [32]u8 = [_]u8{0} ** 32,
+    bytes: [32]u8 = @as([32]u8, @splat(0)),
     len: u8 = 0,
 
     inline fn get(self: *const PackedNibbles, idx: usize) u8 {
@@ -261,7 +261,7 @@ const ExtNode = struct {
 const BranchNode = struct {
     cached: EncodedNode = EncodedNode.empty,
     dirty: bool = true,
-    children: [16]NodeRef = [_]NodeRef{NodeRef.none} ** 16,
+    children: [16]NodeRef = @as([16]NodeRef, @splat(NodeRef.none)),
 };
 
 pub const IncrementalSecureTrie = struct {
@@ -380,7 +380,7 @@ pub const IncrementalSecureTrie = struct {
         self.branches.items[idx] = .{
             .cached = EncodedNode.empty,
             .dirty = true,
-            .children = [_]NodeRef{NodeRef.none} ** 16,
+            .children = @as([16]NodeRef, @splat(NodeRef.none)),
         };
         return NodeRef.branch(idx);
     }
@@ -884,9 +884,9 @@ test "IncrementalSecureTrie matches TrieHash.secure_trie_root across 300 random 
 
         // Verify exact bit-for-bit equality against reference TrieHash every 5 steps and at the end
         if (step % 5 == 0 or step == 299) {
-            var keys_list = std.ArrayList([]const u8){};
+            var keys_list: std.ArrayList([]const u8) = .empty;
             defer keys_list.deinit(allocator);
-            var vals_list = std.ArrayList([]const u8){};
+            var vals_list: std.ArrayList([]const u8) = .empty;
             defer vals_list.deinit(allocator);
             var it = map.iterator();
             while (it.next()) |entry| {
@@ -908,17 +908,17 @@ test "IncrementalSecureTrie OOM safety across leaf split, extension split, branc
 
             // Crafted hashed keys to force every structural transition:
             // k1 & k2 share 4 nibbles (0xaa, 0xbb) -> leaf split with prefix extension.
-            const k1: Hash32 = .{ 0xaa, 0xbb, 0x10 } ++ .{0} ** 29;
-            const k2: Hash32 = .{ 0xaa, 0xbb, 0x20 } ++ .{0} ** 29;
+            const k1: Hash32 = [_]u8{ 0xaa, 0xbb, 0x10 } ++ @as([29]u8, @splat(0));
+            const k2: Hash32 = [_]u8{ 0xaa, 0xbb, 0x20 } ++ @as([29]u8, @splat(0));
             // k3 diverges inside the prefix extension (after 1 nibble 0xa) -> extension split.
-            const k3: Hash32 = .{ 0xa0, 0x00, 0x00 } ++ .{0} ** 29;
+            const k3: Hash32 = [_]u8{ 0xa0, 0x00, 0x00 } ++ @as([29]u8, @splat(0));
             // k4 shares 0xaa, 0xbb, 0x11 -> creates branch-over-branch under 0xaa, 0xbb.
-            const k4: Hash32 = .{ 0xaa, 0xbb, 0x11 } ++ .{0} ** 29;
+            const k4: Hash32 = [_]u8{ 0xaa, 0xbb, 0x11 } ++ @as([29]u8, @splat(0));
             // k5 diverges at nibble 0 -> root branch over branch.
-            const k5: Hash32 = .{ 0x10, 0x00, 0x00 } ++ .{0} ** 29;
+            const k5: Hash32 = [_]u8{ 0x10, 0x00, 0x00 } ++ @as([29]u8, @splat(0));
 
-            const big_val1 = [_]u8{0x5a} ** 80; // >64 bytes -> val_heap
-            const big_val2 = [_]u8{0xa5} ** 96; // >64 bytes -> val_heap overwrite
+            const big_val1 = @as([80]u8, @splat(0x5a)); // >64 bytes -> val_heap
+            const big_val2 = @as([96]u8, @splat(0xa5)); // >64 bytes -> val_heap overwrite
 
             try trie.putHashed(&k1, &big_val1);
             try trie.putHashed(&k1, &big_val2); // overwrite heap value
@@ -948,9 +948,9 @@ test "IncrementalSecureTrie OOM safety across leaf split, extension split, branc
 
 test "IncrementalSecureTrie leaf.setValue preserves old heap value on OOM" {
     const allocator = std.testing.allocator;
-    const k1: Hash32 = .{ 0x12, 0x34 } ++ .{0} ** 30;
-    const big1 = [_]u8{0x11} ** 80;
-    const big2 = [_]u8{0x22} ** 128;
+    const k1: Hash32 = [_]u8{ 0x12, 0x34 } ++ @as([30]u8, @splat(0));
+    const big1 = @as([80]u8, @splat(0x11));
+    const big2 = @as([128]u8, @splat(0x22));
 
     var trie = IncrementalSecureTrie.init(allocator);
     defer trie.deinit();

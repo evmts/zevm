@@ -204,7 +204,7 @@ pub fn decodeBlobNetworkWrapper(raw: []const u8) TransactionEncodingError!?BlobN
         3 => .{ .v0, items[0..3] },
         4 => blk: {
             const version_bytes = try rlpItemString(items[0]);
-            if (version_bytes.len != 1 or version_bytes[0] != @intFromEnum(BlobWrapperVersion.v1)) {
+            if (version_bytes.len != 1 or version_bytes[0] != @backingInt(BlobWrapperVersion.v1)) {
                 return error.UnsupportedBlobWrapperVersion;
             }
             break :blk .{ .v1, items[1..4] };
@@ -311,7 +311,7 @@ pub fn encodeBlobNetworkEnvelope(
     @memcpy(out[offset .. offset + canonical.len - 1], canonical[1..]);
     offset += canonical.len - 1;
     if (is_v1) {
-        out[offset] = @intFromEnum(BlobWrapperVersion.v1);
+        out[offset] = @backingInt(BlobWrapperVersion.v1);
         offset += 1;
     }
 
@@ -1355,7 +1355,7 @@ fn rlpItemToTransactionAccessList(
     item: RlpItem,
 ) TransactionEncodingError![]primitives.Transaction.AccessListItem {
     const payload = try rlpItemList(item);
-    var entries = std.ArrayList(primitives.Transaction.AccessListItem){};
+    var entries: std.ArrayList(primitives.Transaction.AccessListItem) = .empty;
     errdefer {
         for (entries.items) |entry| {
             allocator.free(entry.storage_keys);
@@ -1371,7 +1371,7 @@ fn rlpItemToTransactionAccessList(
         const keys_payload = try rlpItemList(try parseRlpItem(entry_payload, &entry_index));
         if (entry_index != entry_payload.len) return error.InvalidLength;
 
-        var keys = std.ArrayList([32]u8){};
+        var keys: std.ArrayList([32]u8) = .empty;
         errdefer {
             keys.deinit(allocator);
         }
@@ -1406,7 +1406,7 @@ fn rlpItemToBlobVersionedHashes(
     item: RlpItem,
 ) TransactionEncodingError![]primitives.Blob.VersionedHash {
     const payload = try rlpItemList(item);
-    var hashes = std.ArrayList(primitives.Blob.VersionedHash){};
+    var hashes: std.ArrayList(primitives.Blob.VersionedHash) = .empty;
     errdefer hashes.deinit(allocator);
 
     var index: usize = 0;
@@ -1423,7 +1423,7 @@ fn rlpItemToAuthorizationList(
     item: RlpItem,
 ) TransactionEncodingError![]primitives.Authorization.Authorization {
     const payload = try rlpItemList(item);
-    var authorizations = std.ArrayList(primitives.Authorization.Authorization){};
+    var authorizations: std.ArrayList(primitives.Authorization.Authorization) = .empty;
     errdefer authorizations.deinit(allocator);
 
     var index: usize = 0;
@@ -1510,7 +1510,7 @@ fn rlpStringToFixed32(bytes: []const u8) TransactionEncodingError![32]u8 {
     if (bytes.len > 32) return error.InvalidLength;
     if (bytes.len == 1 and bytes[0] == 0) return error.NonCanonicalInteger;
     if (bytes.len > 1 and bytes[0] == 0) return error.NonCanonicalInteger;
-    var out: [32]u8 = [_]u8{0} ** 32;
+    var out: [32]u8 = @as([32]u8, @splat(0));
     @memcpy(out[32 - bytes.len ..], bytes);
     return out;
 }
@@ -1539,7 +1539,7 @@ fn encodeRlpListFromEncodedFields(
         total_len = std.math.add(usize, total_len, field.len) catch return error.RlpPayloadTooLarge;
     }
 
-    var result = std.ArrayList(u8){};
+    var result: std.ArrayList(u8) = .empty;
     defer result.deinit(allocator);
 
     if (total_len < 56) {
@@ -1560,8 +1560,8 @@ fn encodeRlpListFromEncodedFields(
 
 test "legacy envelope encodes signature scalars canonically" {
     const data = [_]u8{ 0xaa, 0xbb };
-    var r = [_]u8{0} ** 32;
-    var s = [_]u8{0} ** 32;
+    var r = @as([32]u8, @splat(0));
+    var s = @as([32]u8, @splat(0));
     r[31] = 0x01;
     s[31] = 0x80;
 
@@ -1569,7 +1569,7 @@ test "legacy envelope encodes signature scalars canonically" {
         .nonce = 1,
         .gas_price = 2,
         .gas_limit = 21_000,
-        .to = primitives.Address{ .bytes = [_]u8{0x11} ** 20 },
+        .to = primitives.Address{ .bytes = @as([20]u8, @splat(0x11)) },
         .value = 3,
         .data = &data,
         .v = 37,
@@ -1596,8 +1596,8 @@ test "eip4844 blob sidecars decode from network wrapper" {
     const blob = try allocator.alloc(u8, primitives.Blob.BYTES_PER_BLOB);
     defer allocator.free(blob);
     @memset(blob, 0xab);
-    const commitment = [_]u8{0x11} ** 48;
-    const proof = [_]u8{0x22} ** 48;
+    const commitment = @as([48]u8, @splat(0x11));
+    const proof = @as([48]u8, @splat(0x22));
     const versioned_hash = primitives.Blob.commitmentToVersionedHash(commitment);
     const versioned_hashes = [_]primitives.Blob.VersionedHash{versioned_hash};
 
@@ -1607,15 +1607,15 @@ test "eip4844 blob sidecars decode from network wrapper" {
         .max_priority_fee_per_gas = 1,
         .max_fee_per_gas = 2,
         .gas_limit = 21_000,
-        .to = primitives.Address{ .bytes = [_]u8{0x33} ** 20 },
+        .to = primitives.Address{ .bytes = @as([20]u8, @splat(0x33)) },
         .value = 0,
         .data = &.{},
         .access_list = &.{},
         .max_fee_per_blob_gas = 3,
         .blob_versioned_hashes = &versioned_hashes,
         .y_parity = 1,
-        .r = [_]u8{0x44} ** 32,
-        .s = [_]u8{0x55} ** 32,
+        .r = @as([32]u8, @splat(0x44)),
+        .s = @as([32]u8, @splat(0x55)),
     };
     const canonical = try primitives.Transaction.encodeEip4844ForSigning(allocator, tx);
     defer allocator.free(canonical);
@@ -1677,8 +1677,8 @@ test "eip4844 blob sidecars decode from network wrapper" {
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
     const temp = arena.allocator();
-    var cell_fields = [_][]const u8{encoded_proof} ** CELLS_PER_EXT_BLOB;
-    const last_proof = [_]u8{0x88} ** 48;
+    var cell_fields = @as([CELLS_PER_EXT_BLOB][]const u8, @splat(encoded_proof));
+    const last_proof = @as([48]u8, @splat(0x88));
     cell_fields[127] = try primitives.Rlp.encodeBytes(temp, &last_proof);
     const cells = try encodeRlpListFromEncodedFields(temp, &cell_fields);
     const v1_payload = try encodeRlpListFromEncodedFields(temp, &.{ canonical[1..], &.{1}, blobs, commitments, cells });
@@ -1742,8 +1742,8 @@ test "eip4844 blob sidecars decode from network wrapper" {
 }
 
 test "legacy envelope decodes pre-eip155 and eip155 chain ids" {
-    var r = [_]u8{0} ** 32;
-    var s = [_]u8{0} ** 32;
+    var r = @as([32]u8, @splat(0));
+    var s = @as([32]u8, @splat(0));
     r[31] = 1;
     s[31] = 1;
 
@@ -1788,8 +1788,8 @@ test "legacy envelope rejects noncanonical rlp and invalid signature v" {
     };
     try std.testing.expectError(error.NonCanonicalInteger, decodeLegacyEnvelope(&noncanonical_nonce));
 
-    var r = [_]u8{0} ** 32;
-    var s = [_]u8{0} ** 32;
+    var r = @as([32]u8, @splat(0));
+    var s = @as([32]u8, @splat(0));
     r[31] = 1;
     s[31] = 1;
     const invalid_v = try encodeLegacyTransactionEnvelope(std.testing.allocator, .{
@@ -1820,7 +1820,7 @@ test "eip155V rejects chain ids whose v does not fit u64" {
     try std.testing.expectError(error.Overflow, eip155V(std.math.maxInt(u64), 1));
     try std.testing.expectError(error.InvalidSignatureV, eip155V(1, 2));
 
-    var private_key = [_]u8{0} ** 32;
+    var private_key = @as([32]u8, @splat(0));
     private_key[31] = 1;
     const tx = primitives.Transaction.LegacyTransaction{
         .nonce = 0,
@@ -1830,8 +1830,8 @@ test "eip155V rejects chain ids whose v does not fit u64" {
         .value = 0,
         .data = &.{},
         .v = 0,
-        .r = [_]u8{0} ** 32,
-        .s = [_]u8{0} ** 32,
+        .r = @as([32]u8, @splat(0)),
+        .s = @as([32]u8, @splat(0)),
     };
     try std.testing.expectError(error.Overflow, signLegacyTransaction(std.testing.allocator, tx, private_key, std.math.maxInt(u64)));
     const signed = try signLegacyTransaction(std.testing.allocator, tx, private_key, 1);
@@ -1839,7 +1839,7 @@ test "eip155V rejects chain ids whose v does not fit u64" {
 }
 
 test "sender recovery enforces EIP-2 low-s from Homestead and allows high-s on Frontier" {
-    var private_key = [_]u8{0} ** 32;
+    var private_key = @as([32]u8, @splat(0));
     private_key[31] = 0x2a;
     const signer = (try crypto.Crypto.unaudited_getPublicKey(private_key)).toAddress();
 
@@ -1851,8 +1851,8 @@ test "sender recovery enforces EIP-2 low-s from Homestead and allows high-s on F
         .value = 7,
         .data = &.{},
         .v = 27,
-        .r = [_]u8{0} ** 32,
-        .s = [_]u8{0} ** 32,
+        .r = @as([32]u8, @splat(0)),
+        .s = @as([32]u8, @splat(0)),
     };
     const signing_hash = try legacySigningHash(std.testing.allocator, tx);
     const signature = try crypto.Crypto.unaudited_signHash(signing_hash, private_key);
@@ -1875,14 +1875,14 @@ test "sender recovery enforces EIP-2 low-s from Homestead and allows high-s on F
     if (recoverLegacySender(std.testing.allocator, tx)) |_| return error.ExpectedHighSRejection else |_| {}
 
     // Frontier still rejects s outside [1, n-1].
-    tx.s = [_]u8{0} ** 32;
+    tx.s = @as([32]u8, @splat(0));
     if (recoverLegacySenderForFork(std.testing.allocator, tx, .FRONTIER)) |_| return error.ExpectedInvalidSignature else |_| {}
     std.mem.writeInt(u256, &tx.s, crypto.Crypto.SECP256K1_N, .big);
     if (recoverLegacySenderForFork(std.testing.allocator, tx, .FRONTIER)) |_| return error.ExpectedInvalidSignature else |_| {}
 }
 
 test "EIP-155 legacy signatures recover from Spurious Dragon and are rejected before it" {
-    var private_key = [_]u8{0} ** 32;
+    var private_key = @as([32]u8, @splat(0));
     private_key[31] = 0x2a;
     const signer = (try crypto.Crypto.unaudited_getPublicKey(private_key)).toAddress();
 
@@ -1894,8 +1894,8 @@ test "EIP-155 legacy signatures recover from Spurious Dragon and are rejected be
         .value = 7,
         .data = &.{},
         .v = 0,
-        .r = [_]u8{0} ** 32,
-        .s = [_]u8{0} ** 32,
+        .r = @as([32]u8, @splat(0)),
+        .s = @as([32]u8, @splat(0)),
     };
     const protected = try signLegacyTransaction(std.testing.allocator, unsigned, private_key, 1);
     try std.testing.expect(protected.v == 37 or protected.v == 38);
@@ -1921,15 +1921,15 @@ test "EIP-155 legacy signatures recover from Spurious Dragon and are rejected be
 test "eip7702 authorization chain ids decode across the full u256 range" {
     const allocator = std.testing.allocator;
 
-    const address_item = [_]u8{0x94} ++ [_]u8{0xaa} ** 20;
+    const address_item = [_]u8{0x94} ++ @as([20]u8, @splat(0xaa));
     // nonce = 0, y_parity = 0, r = 1, s = 1.
     const tuple_tail = [_]u8{ 0x80, 0x80, 0x01, 0x01 };
 
     // chain_id = 2^64: nine big-endian bytes.
-    const wide_payload = [_]u8{ 0x89, 0x01 } ++ [_]u8{0} ** 8 ++ address_item ++ tuple_tail;
+    const wide_payload = [_]u8{ 0x89, 0x01 } ++ @as([8]u8, @splat(0)) ++ address_item ++ tuple_tail;
     const wide = [_]u8{0xc0 + wide_payload.len} ++ wide_payload;
     // chain_id = 2^256 - 1: thirty-two 0xff bytes.
-    const max_payload = [_]u8{0xa0} ++ [_]u8{0xff} ** 32 ++ address_item ++ tuple_tail;
+    const max_payload = [_]u8{0xa0} ++ @as([32]u8, @splat(0xff)) ++ address_item ++ tuple_tail;
     const max = [_]u8{ 0xf8, max_payload.len } ++ max_payload;
 
     const authorization_payload = wide ++ max;
@@ -1952,7 +1952,7 @@ test "eip7702 authorization chain ids decode across the full u256 range" {
     try std.testing.expectEqual(@as(u64, 1), decoded.eip7702.chain_id);
 
     // A 33-byte chain id is not a u256 and still fails to decode.
-    const oversized_payload = [_]u8{ 0xa1, 0x01 } ++ [_]u8{0} ** 32 ++ address_item ++ tuple_tail;
+    const oversized_payload = [_]u8{ 0xa1, 0x01 } ++ @as([32]u8, @splat(0)) ++ address_item ++ tuple_tail;
     const oversized = [_]u8{ 0xf8, oversized_payload.len } ++ oversized_payload;
     const oversized_list = [_]u8{ 0xf8, oversized.len } ++ oversized;
     const oversized_tx_payload = [_]u8{ 0x01, 0x80, 0x01, 0x02, 0x82, 0x52, 0x08 } ++ address_item ++
@@ -1976,12 +1976,12 @@ test "requireCanonicalEnvelope rejects only network wrappers and streaming signi
         .nonce = 7,
         .gas_price = 10,
         .gas_limit = 21_000,
-        .to = primitives.Address{ .bytes = [_]u8{0xab} ** 20 },
+        .to = primitives.Address{ .bytes = @as([20]u8, @splat(0xab)) },
         .value = 42,
         .data = &.{ 0xde, 0xad },
         .v = 37,
-        .r = [_]u8{0} ** 32,
-        .s = [_]u8{0} ** 32,
+        .r = @as([32]u8, @splat(0)),
+        .s = @as([32]u8, @splat(0)),
     };
     const expected_preimage = try encodeLegacySigningPreimage(std.testing.allocator, legacy_tx, 1);
     defer std.testing.allocator.free(expected_preimage);
@@ -1994,13 +1994,13 @@ test "requireCanonicalEnvelope rejects only network wrappers and streaming signi
         .max_priority_fee_per_gas = 3,
         .max_fee_per_gas = 4,
         .gas_limit = 21_000,
-        .to = primitives.Address{ .bytes = [_]u8{0xcd} ** 20 },
+        .to = primitives.Address{ .bytes = @as([20]u8, @splat(0xcd)) },
         .value = 5,
         .data = &.{ 0x01, 0x02 },
         .access_list = &.{},
         .y_parity = 0,
-        .r = [_]u8{0} ** 32,
-        .s = [_]u8{0} ** 32,
+        .r = @as([32]u8, @splat(0)),
+        .s = @as([32]u8, @splat(0)),
     };
     const ref_1559 = try primitives.Transaction.encodeEip1559ForSigning(std.testing.allocator, eip1559_tx);
     defer std.testing.allocator.free(ref_1559);
@@ -2017,8 +2017,8 @@ test "envelopeGasLimit reads the gas limit from framing without signature checks
         .value = 0,
         .data = &.{},
         .v = 0,
-        .r = [_]u8{0} ** 32,
-        .s = [_]u8{0} ** 32,
+        .r = @as([32]u8, @splat(0)),
+        .s = @as([32]u8, @splat(0)),
     });
     defer std.testing.allocator.free(unsigned_legacy);
     try std.testing.expectError(error.InvalidSignatureV, decodeLegacyEnvelope(unsigned_legacy));

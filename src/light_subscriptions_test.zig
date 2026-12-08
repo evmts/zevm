@@ -1,5 +1,7 @@
 //! Light-mode subscription behavior against the in-process fixture chain.
 const std = @import("std");
+const native_net = @import("platform/native/net.zig");
+const native_io = @import("platform/native/io.zig");
 const fixture = @import("light_fixture_test.zig");
 const subscriptions = @import("rpc/subscriptions.zig");
 const dispatcher = @import("rpc/dispatcher.zig");
@@ -100,7 +102,7 @@ test "light newHeads withholds a header that fails verification on every executi
 }
 
 fn vector(a: std.mem.Allocator, comptime file: []const u8) !std.json.Value {
-    const input = std.fs.cwd().readFileAlloc(a, "lib/execution-apis/tests/" ++ file, 1 << 20) catch |err| switch (err) {
+    const input = std.Io.Dir.cwd().readFileAlloc(native_io.handle(), "lib/execution-apis/tests/" ++ file, a, .limited(1 << 20)) catch |err| switch (err) {
         error.FileNotFound => return error.SkipZigTest,
         else => return err,
     };
@@ -154,7 +156,7 @@ test "light logs subscriptions receive receipt-verified logs that match their fi
     const filter = try std.fmt.allocPrint(a, "[\"logs\",{{\"address\":\"{s}\"}}]", .{address});
     const params = try std.json.parseFromSliceLeaky(std.json.Value, a, filter, .{});
     _ = try rt.rpc_subscriptions.subscribeWith(&matching, a, params, .{ .allow_pending = false });
-    try subscribe(&rt.rpc_subscriptions, &other, "[\"logs\",{\"address\":\"0x" ++ "ee" ** 20 ++ "\"}]");
+    try subscribe(&rt.rpc_subscriptions, &other, "[\"logs\",{\"address\":\"0x" ++ (std.mem.asBytes(&@as([20][2]u8, @splat("ee".*)))) ++ "\"}]");
 
     try chain.addBlock(
         execution,
@@ -178,19 +180,17 @@ const handshake = "GET / HTTP/1.1\r\nHost: localhost\r\nUpgrade: WebSocket\r\n" 
     "Sec-WebSocket-Version: 13\r\n\r\n";
 
 const Socket = struct {
-    stream: std.net.Stream,
-    reader: std.net.Stream.Reader,
+    stream: native_net.Stream,
+    reader: std.Io.net.Stream.Reader,
     buffer: [8192]u8 = undefined,
 
-    fn upgrade(self: *Socket, address: std.net.Address) !void {
-        self.stream = try std.net.tcpConnectToAddress(address);
+    fn upgrade(self: *Socket, address: native_net.Address) !void {
+        self.stream = try native_net.tcpConnectToAddress(address);
         errdefer self.stream.close();
-        const timeout = std.posix.timeval{ .sec = 10, .usec = 0 };
-        const option = std.mem.asBytes(&timeout);
-        try std.posix.setsockopt(self.stream.handle, std.posix.SOL.SOCKET, std.posix.SO.RCVTIMEO, option);
+        try native_net.setSocketTimeout(self.stream.handle, 10 * std.time.ms_per_s, std.posix.SO.RCVTIMEO);
         self.reader = self.stream.reader(&self.buffer);
         try self.stream.writeAll(handshake);
-        const reader = self.reader.interface();
+        const reader = &self.reader.interface;
         var end: usize = 0;
         while (true) : (end += 1) {
             const prefix = try reader.peek(end + 4);
@@ -219,7 +219,7 @@ const Socket = struct {
     }
 
     fn read(self: *Socket, a: std.mem.Allocator) !std.json.Value {
-        const reader = self.reader.interface();
+        const reader = &self.reader.interface;
         try std.testing.expectEqual(@as(u8, 0x81), try reader.takeByte());
         const marker = try reader.takeByte();
         const len: usize = switch (marker) {
@@ -265,7 +265,7 @@ test "light WebSocket clients follow verified heads in the background and cannot
 
     try rt.startBackgroundServices();
     var waited: usize = 0;
-    while (!isReady(&rt) and waited < 500) : (waited += 1) std.Thread.sleep(10 * std.time.ns_per_ms);
+    while (!isReady(&rt) and waited < 500) : (waited += 1) native_io.sleep(10 * std.time.ns_per_ms);
     try std.testing.expect(isReady(&rt));
 
     try chain.addEmptyBlock();

@@ -33,7 +33,7 @@ const microarchGate = CiJob.make("opt-loop-microarch-gate", {
         "  base=\"bench/baselines/microarch-${arch}-${os}.json\"",
         "  if [ -f \"$base\" ]; then node tools/arch_profile.mjs compare \"$base\" /tmp/zevm-opt-loop.json --max-regression-pct 10; fi",
         "else",
-        "  echo 'zig 0.15.2 unavailable in container'",
+        "  echo 'zig 0.17.1 unavailable in container'",
         "fi",
       ].join("\n"),
       timeoutSeconds: 600,

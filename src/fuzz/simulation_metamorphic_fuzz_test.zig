@@ -1,4 +1,5 @@
 const std = @import("std");
+const byte_input = @import("byte_input.zig");
 const primitives = @import("primitives");
 const crypto = @import("crypto");
 const guillotine_mini = @import("guillotine_mini");
@@ -36,16 +37,16 @@ fn fuzzDecodeRevertReason(_: void, input: []const u8) anyerror!void {
 test "fuzz: simulation.decodeRevertReason on arbitrary ABI and malformed revert bytes" {
     // Valid Error(string) "boom": selector 08c379a0 + offset 0x20 + len 4 + "boom"
     const valid_error = "\x08\xc3\x79\xa0" ++
-        ("\x00" ** 31) ++ "\x20" ++
-        ("\x00" ** 31) ++ "\x04" ++
-        "boom" ++ ("\x00" ** 28);
+        ((&@as([31]u8, @splat("\x00"[0])))) ++ "\x20" ++
+        ((&@as([31]u8, @splat("\x00"[0])))) ++ "\x04" ++
+        "boom" ++ ((&@as([28]u8, @splat("\x00"[0]))));
     // Solidity 0x4e487b71 (arithmetic overflow)
-    const valid_panic = "\x4e\x48\x7b\x71" ++ ("\x00" ** 31) ++ "\x11";
+    const valid_panic = "\x4e\x48\x7b\x71" ++ ((&@as([31]u8, @splat("\x00"[0])))) ++ "\x11";
     // Huge offset / huge length attacks
-    const huge_offset = "\x08\xc3\x79\xa0" ++ ("\xff" ** 32) ++ ("\x00" ** 32);
-    const huge_len = "\x08\xc3\x79\xa0" ++ ("\x00" ** 31) ++ "\x20" ++ ("\xff" ** 32);
+    const huge_offset = "\x08\xc3\x79\xa0" ++ ((&@as([32]u8, @splat("\xff"[0])))) ++ ((&@as([32]u8, @splat("\x00"[0]))));
+    const huge_len = "\x08\xc3\x79\xa0" ++ ((&@as([31]u8, @splat("\x00"[0])))) ++ "\x20" ++ ((&@as([32]u8, @splat("\xff"[0]))));
     try fuzzDecodeRevertReason({}, "");
-    try std.testing.fuzz({}, fuzzDecodeRevertReason, .{ .corpus = &.{
+    try byte_input.fuzz({}, fuzzDecodeRevertReason, .{ .corpus = &.{
         "\x08\xc3\x79\xa0",
         valid_error,
         valid_error[0 .. valid_error.len - 10],
@@ -97,14 +98,14 @@ fn fuzzPrecompileCompat(_: void, input: []const u8) anyerror!void {
             // Ecrecover output is always either 0 bytes or 32 bytes with 12 leading zero bytes.
             try std.testing.expect(res.output.len == 0 or res.output.len == 32);
             if (res.output.len == 32) {
-                try std.testing.expectEqualSlices(u8, &([_]u8{0} ** 12), res.output[0..12]);
+                try std.testing.expectEqualSlices(u8, &(@as([12]u8, @splat(0))), res.output[0..12]);
             }
             try std.testing.expectEqual(@as(u64, 3000), res.gas_used);
         } else if (addr_id == 0x0100 and fork.isAtLeast(.OSAKA)) {
             // P256VERIFY output is always 0 bytes or 32 bytes (0x..01).
             try std.testing.expect(res.output.len == 0 or res.output.len == 32);
             if (res.output.len == 32) {
-                try std.testing.expectEqualSlices(u8, &([_]u8{0} ** 31 ++ [_]u8{1}), res.output);
+                try std.testing.expectEqualSlices(u8, &(@as([31]u8, @splat(0)) ++ [_]u8{1}), res.output);
             }
         }
     } else |err| {
@@ -113,20 +114,20 @@ fn fuzzPrecompileCompat(_: void, input: []const u8) anyerror!void {
 }
 
 test "fuzz: precompile_compat.execute across all precompiles 0x01..0x11 and 0x0100 across Frontier..Osaka" {
-    try std.testing.fuzz({}, fuzzPrecompileCompat, .{
+    try byte_input.fuzz({}, fuzzPrecompileCompat, .{
         .corpus = &.{
-            "\x09\x00\x00\x04" ++ ("\x00" ** 128), // ecrecover
+            "\x09\x00\x00\x04" ++ ((&@as([128]u8, @splat("\x00"[0])))), // ecrecover
             "\x09\x01\x00\x04hello world", // sha256
             "\x09\x02\x00\x04hello world", // ripemd160
             "\x09\x03\x00\x04identity payload", // identity
-            "\x09\x04\x00\x10" ++ ("\x00" ** 31) ++ "\x01" ++ ("\x00" ** 31) ++ "\x01" ++ ("\x00" ** 31) ++ "\x01\x02\x03\x05", // modexp
-            "\x09\x05\x00\x10" ++ ("\x00" ** 128), // ecAdd
-            "\x09\x06\x00\x10" ++ ("\x00" ** 96), // ecMul
-            "\x09\x07\xff\xff" ++ ("\x00" ** 192), // ecPairing
-            "\x09\x08\x00\x10" ++ ("\x00" ** 212) ++ "\x01", // blake2f
-            "\x09\x09\xff\xff" ++ ("\x00" ** 192), // kzg point eval
-            "\x09\x11\xff\xff" ++ ("\x00" ** 160), // P256VERIFY on Osaka
-            "\x08\x11\xff\xff" ++ ("\x00" ** 160), // P256VERIFY on Prague
+            "\x09\x04\x00\x10" ++ ((&@as([31]u8, @splat("\x00"[0])))) ++ "\x01" ++ ((&@as([31]u8, @splat("\x00"[0])))) ++ "\x01" ++ ((&@as([31]u8, @splat("\x00"[0])))) ++ "\x01\x02\x03\x05", // modexp
+            "\x09\x05\x00\x10" ++ ((&@as([128]u8, @splat("\x00"[0])))), // ecAdd
+            "\x09\x06\x00\x10" ++ ((&@as([96]u8, @splat("\x00"[0])))), // ecMul
+            "\x09\x07\xff\xff" ++ ((&@as([192]u8, @splat("\x00"[0])))), // ecPairing
+            "\x09\x08\x00\x10" ++ ((&@as([212]u8, @splat("\x00"[0])))) ++ "\x01", // blake2f
+            "\x09\x09\xff\xff" ++ ((&@as([192]u8, @splat("\x00"[0])))), // kzg point eval
+            "\x09\x11\xff\xff" ++ ((&@as([160]u8, @splat("\x00"[0])))), // P256VERIFY on Osaka
+            "\x08\x11\xff\xff" ++ ((&@as([160]u8, @splat("\x00"[0])))), // P256VERIFY on Prague
         },
     });
 }
@@ -152,7 +153,7 @@ test "property: ecrecover precompile recovers exact signer address for random se
         random.bytes(&msg_hash);
         const sig = try crypto.Crypto.unaudited_signHash(msg_hash, key);
 
-        var input = [_]u8{0} ** 128;
+        var input = @as([128]u8, @splat(0));
         @memcpy(input[0..32], &msg_hash);
         input[63] = sig.v;
         std.mem.writeInt(u256, input[64..96], sig.r, .big);
@@ -229,7 +230,7 @@ fn fuzzSimulationRpcPayloads(_: void, input: []const u8) anyerror!void {
 }
 
 test "fuzz: simulation RPC methods (eth_call, estimateGas, createAccessList, simulateV1, debug_traceCall) never mutate state or leak" {
-    try std.testing.fuzz({}, fuzzSimulationRpcPayloads, .{ .corpus = &.{
+    try byte_input.fuzz({}, fuzzSimulationRpcPayloads, .{ .corpus = &.{
         "\x00[{\"to\":\"0x0000000000000000000000000000000000001000\"},\"latest\"]",
         "\x00[{\"to\":\"0x0000000000000000000000000000000000001000\"},\"latest\",{\"0x0000000000000000000000000000000000001000\":{\"stateDiff\":{\"0x0000000000000000000000000000000000000000000000000000000000000000\":\"0x0000000000000000000000000000000000000000000000000000000000000029\"}}}]",
         "\x01[{\"to\":\"0x0000000000000000000000000000000000001000\"}]",
@@ -464,7 +465,7 @@ test "property: 0-value self-CALL reads CALLVALUE 0 for arbitrary nonzero outer 
     comptime std.debug.assert(self_code[25] == 0x5b);
     try rt.setCode(self_addr, &self_code);
 
-    const zero_word = "0x" ++ "0" ** 64;
+    const zero_word = "0x" ++ (&@as([64]u8, @splat("0"[0])));
     const senders = [_][]const u8{
         // Contract calls itself as the transaction sender: parent and child
         // share both address and caller, the shape the old override misread.

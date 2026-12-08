@@ -26,16 +26,16 @@ fn addrFromU64(seed: u64) primitives.Address {
 }
 
 fn makeBenchDir(allocator: std.mem.Allocator, tag: []const u8) ![]u8 {
-    const base = std.posix.getenv("TMPDIR") orelse "/tmp";
-    const ts: u64 = @intCast(@max(0, std.time.nanoTimestamp()));
+    const base = if (std.c.getenv("TMPDIR")) |value| std.mem.span(value) else "/tmp";
+    const ts: u64 = @intCast(@max(0, std.Io.Clock.real.now(harness.io()).nanoseconds));
     const dir = try std.fmt.allocPrint(allocator, "{s}/zevm-bench-{s}-{x}", .{ base, tag, ts });
-    try std.fs.cwd().makePath(dir);
+    try std.Io.Dir.cwd().createDirPath(harness.io(), dir);
     return dir;
 }
 
-pub fn main() !void {
+pub fn main(init: std.process.Init.Minimal) !void {
     const allocator = std.heap.smp_allocator;
-    const cfg = try harness.parseArgs(allocator, "fullnode");
+    const cfg = try harness.parseArgs(allocator, init.args, "fullnode");
     var runner = harness.Runner.init(allocator, cfg);
     defer runner.deinit();
 
@@ -43,7 +43,7 @@ pub fn main() !void {
     {
         const dir = try makeBenchDir(allocator, "fullnode-commit");
         defer {
-            std.fs.cwd().deleteTree(dir) catch {};
+            std.Io.Dir.cwd().deleteTree(harness.io(), dir) catch {};
             allocator.free(dir);
         }
 
@@ -75,7 +75,7 @@ pub fn main() !void {
         _ = try node.commitBlock(&sm, .{
             .block_number = 0,
             .block_hash = gen_hash,
-            .parent_hash = [_]u8{0} ** 32,
+            .parent_hash = @as([32]u8, @splat(0)),
         }, .{
             .number = 0,
             .hash = gen_hash,

@@ -136,7 +136,7 @@ const PrecompileMove = struct {
 };
 
 const PrecompileMoveState = struct {
-    moves: std.ArrayList(PrecompileMove) = .{},
+    moves: std.ArrayList(PrecompileMove) = .empty,
 
     fn deinit(self: *PrecompileMoveState, allocator: std.mem.Allocator) void {
         self.moves.deinit(allocator);
@@ -654,7 +654,7 @@ const TraceResponse = struct {
                 try writer.beginArray();
                 var offset: usize = 0;
                 while (offset < memory.len) : (offset += 32) {
-                    var word = [_]u8{0} ** 32;
+                    var word = @as([32]u8, @splat(0));
                     const size = @min(32, memory.len - offset);
                     @memcpy(word[0..size], memory[offset..][0..size]);
                     var text: [64]u8 = undefined;
@@ -888,7 +888,7 @@ fn accessListResult(
     }
     if (gas_used < final_intrinsic) gas_used = final_intrinsic;
 
-    var obj = std.json.ObjectMap.init(allocator);
+    var obj: std.json.ObjectMap = .empty;
     errdefer {
         var cleanup = std.json.Value{ .object = obj };
         deinitJsonValue(allocator, &cleanup);
@@ -977,14 +977,14 @@ pub fn handleEthSimulateV1(
     else
         null;
     var parent_hash = rt.blockchain.getCanonicalHash(selected_block_number) orelse
-        (if (disk_parent) |b| b.hash else [_]u8{0} ** 32);
+        (if (disk_parent) |b| b.hash else @as([32]u8, @splat(0)));
     var parent_header = if (try rt.blockchain.getBlockByNumber(selected_block_number)) |block|
         block.header
     else if (disk_parent) |block|
         block.header
     else
         primitives.BlockHeader.BlockHeader{
-            .parent_hash = [_]u8{0} ** 32,
+            .parent_hash = @as([32]u8, @splat(0)),
             .ommers_hash = primitives.BlockHeader.EMPTY_OMMERS_HASH,
             .beneficiary = parent_ctx.block_coinbase,
             .state_root = block_builder.computeStateRootForFork(allocator, &rt.state, block_builder.hardforkFromEvm(rt.hardforkForBlockContext(parent_ctx))) catch primitives.State.EMPTY_TRIE_ROOT,
@@ -1005,7 +1005,7 @@ pub fn handleEthSimulateV1(
     var next_ctx = try nextSimulatedBlockContext(rt, parent_ctx, parent_header, options.validation);
     next_ctx.block_hashes = appendRecentBlockHash(&recent_block_hashes, parent_ctx.block_hashes, parent_hash);
     var remaining_request_gas: u64 = SIMULATE_DEFAULT_GAS_CAP;
-    var nonce_tracker = std.ArrayList(SimulatedNonceState){};
+    var nonce_tracker: std.ArrayList(SimulatedNonceState) = .empty;
     defer nonce_tracker.deinit(allocator);
     var precompile_moves = PrecompileMoveState{};
     defer precompile_moves.deinit(allocator);
@@ -1530,7 +1530,7 @@ fn clearAccountStorage(
     // Zero each known slot through the journaled setter. Removing the slot map
     // from the cache directly bypasses the journal, so a revert that does not
     // restore the whole cache would leave the live contract without storage.
-    var keys = std.ArrayList(u256){};
+    var keys: std.ArrayList(u256) = .empty;
     defer keys.deinit(allocator);
     if (state.journaled_state.storage_cache.cache.getPtr(address)) |slots| {
         try keys.ensureTotalCapacity(allocator, slots.count());
@@ -1693,27 +1693,27 @@ fn simulateBlock(
     var adapter = host_adapter.HostAdapter{ .state = &rt.state, .console_logs = &rt.console_logs };
     const host = adapter.hostInterface();
 
-    var receipts = std.ArrayList(primitives.Receipt.Receipt){};
+    var receipts: std.ArrayList(primitives.Receipt.Receipt) = .empty;
     defer {
         for (receipts.items) |receipt| receipt.deinit(allocator);
         receipts.deinit(allocator);
     }
-    var outputs = std.ArrayList([]u8){};
+    var outputs: std.ArrayList([]u8) = .empty;
     defer {
         for (outputs.items) |output| allocator.free(output);
         outputs.deinit(allocator);
     }
-    var transfer_sets = std.ArrayList([]SimulatedTransfer){};
+    var transfer_sets: std.ArrayList([]SimulatedTransfer) = .empty;
     defer {
         for (transfer_sets.items) |transfers| allocator.free(transfers);
         transfer_sets.deinit(allocator);
     }
-    var transactions = std.ArrayList(SimulatedTransaction){};
+    var transactions: std.ArrayList(SimulatedTransaction) = .empty;
     errdefer {
         for (transactions.items) |*tx| tx.deinit(allocator);
         transactions.deinit(allocator);
     }
-    var raw_txs = std.ArrayList(primitives.BlockBody.TransactionData){};
+    var raw_txs: std.ArrayList(primitives.BlockBody.TransactionData) = .empty;
     defer raw_txs.deinit(allocator);
 
     var gas_used: u64 = 0;
@@ -1743,17 +1743,13 @@ fn simulateBlock(
         var output: []u8 = &.{};
         var output_owned = true;
         errdefer if (output_owned) allocator.free(output);
-        var balance_changes = std.ArrayList(host_adapter.HostAdapter.BalanceChange){};
+        var balance_changes: std.ArrayList(host_adapter.HostAdapter.BalanceChange) = .empty;
         defer balance_changes.deinit(allocator);
         if (options.trace_transfers) {
             adapter.balance_change_allocator = allocator;
             adapter.balance_changes = &balance_changes;
         }
-        var receipt = processSimulatedTransaction(allocator, rt, &adapter, host, simulated_tx, block_ctx, options, prepared_precompile_overrides.overrides, &output, if (preserved_empty_accounts != null) &touched_accounts else null) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            error.SimulationRpcError => return error.SimulationRpcError,
-            else => return err,
-        };
+        var receipt = try processSimulatedTransaction(allocator, rt, &adapter, host, simulated_tx, block_ctx, options, prepared_precompile_overrides.overrides, &output, if (preserved_empty_accounts != null) &touched_accounts else null);
         adapter.balance_change_allocator = null;
         adapter.balance_changes = null;
         // `receipts` owns the receipt once it is appended; freeing it here as
@@ -1873,7 +1869,7 @@ fn simulateBlock(
 
     const size = try simulatedBlockSize(allocator, header, requests_hash, raw_txs.items, fork);
     const owned_transactions = try transactions.toOwnedSlice(allocator);
-    transactions = std.ArrayList(SimulatedTransaction){};
+    transactions = .empty;
     return .{
         .data = .{
             .block_ctx = block_ctx,
@@ -1915,8 +1911,8 @@ fn processSimulatedTransaction(
         .value = simulated_tx.value,
         .data = simulated_tx.input,
         .v = 0,
-        .r = [_]u8{0} ** 32,
-        .s = [_]u8{0} ** 32,
+        .r = @as([32]u8, @splat(0)),
+        .s = @as([32]u8, @splat(0)),
     };
     const receipt_type: primitives.Receipt.TransactionType = switch (simulated_tx.tx_type) {
         0 => .legacy,
@@ -2238,7 +2234,7 @@ fn encodeSimulatedTransactionEnvelope(
 /// Owns encoded RLP items until the enclosing list is assembled. Each item is
 /// freed by `deinit`, so a failure while encoding a later item leaks nothing.
 const RlpFields = struct {
-    items: std.ArrayList([]const u8) = .{},
+    items: std.ArrayList([]const u8) = .empty,
 
     fn deinit(self: *RlpFields, allocator: std.mem.Allocator) void {
         for (self.items.items) |item| allocator.free(item);
@@ -2446,7 +2442,7 @@ fn executeLightOnce(
             try session.check();
         }
     }
-    var children = [_]guillotine_mini.Inspector{session.inspector()} ** 2;
+    var children = @as([2]guillotine_mini.Inspector, @splat(session.inspector()));
     if (options.inspector) |observer| children[1] = observer;
     var mux = guillotine_mini.MuxInspector.init(&children);
     var observed = options;
@@ -2612,7 +2608,7 @@ fn executeCreate(
     // EIP-2929 warm set (origin, coinbase, precompiles) and the EIP-2930
     // access list are installed here. The zero target warms no extra address;
     // creation warms the new contract address itself.
-    evm.preWarmTransaction(primitives.Address{ .bytes = [_]u8{0} ** 20 }) catch |err| return warmingError(err);
+    evm.preWarmTransaction(primitives.Address{ .bytes = @as([20]u8, @splat(0)) }) catch |err| return warmingError(err);
     if (tx.processor_access_list.len != 0) {
         evm.access_list_manager.pre_warm_from_access_list(tx.processor_access_list) catch |err| return warmingError(err);
     }
@@ -2771,7 +2767,7 @@ fn simulateCallValueFromReceipt(
     options: SimulateOptions,
     next_log_index: *u32,
 ) !std.json.Value {
-    var obj = std.json.ObjectMap.init(allocator);
+    var obj: std.json.ObjectMap = .empty;
     errdefer {
         var cleanup = std.json.Value{ .object = obj };
         deinitJsonValue(allocator, &cleanup);
@@ -2783,7 +2779,7 @@ fn simulateCallValueFromReceipt(
     try putOwnedJsonValue(&obj, allocator, "maxUsedGas", try hexQuantityU256(allocator, receipt.gas_used));
     try putOwnedJsonValue(&obj, allocator, "status", .{ .string = try allocator.dupe(u8, if (success) "0x1" else "0x0") });
     if (!success) {
-        var err_obj = std.json.ObjectMap.init(allocator);
+        var err_obj: std.json.ObjectMap = .empty;
         errdefer {
             var cleanup = std.json.Value{ .object = err_obj };
             deinitJsonValue(allocator, &cleanup);
@@ -2839,7 +2835,7 @@ fn simulatedTransfersFromBalanceChanges(
     allocator: std.mem.Allocator,
     changes: []const host_adapter.HostAdapter.BalanceChange,
 ) ![]SimulatedTransfer {
-    var transfers = std.ArrayList(SimulatedTransfer){};
+    var transfers: std.ArrayList(SimulatedTransfer) = .empty;
     errdefer transfers.deinit(allocator);
 
     var pending: ?PendingBalanceDelta = null;
@@ -2981,13 +2977,13 @@ fn traceTransferLogValue(
     transaction_index: u32,
     log_index: u32,
 ) !std.json.Value {
-    var obj = std.json.ObjectMap.init(allocator);
+    var obj: std.json.ObjectMap = .empty;
     errdefer {
         var cleanup = std.json.Value{ .object = obj };
         deinitJsonValue(allocator, &cleanup);
     }
 
-    const eth_transfer_address = primitives.Address{ .bytes = [_]u8{0xee} ** 20 };
+    const eth_transfer_address = primitives.Address{ .bytes = @as([20]u8, @splat(0xee)) };
     var topics = [_][32]u8{
         [_]u8{ 0xdd, 0xf2, 0x52, 0xad, 0x1b, 0xe2, 0xc8, 0x9b, 0x69, 0xc2, 0xb0, 0x68, 0xfc, 0x37, 0x8d, 0xaa, 0x95, 0x2b, 0xa7, 0xf1, 0x63, 0xc4, 0xa1, 0x16, 0x28, 0xf5, 0x5a, 0x4d, 0xf5, 0x23, 0xb3, 0xef },
         paddedAddressTopic(from),
@@ -3009,7 +3005,7 @@ fn traceTransferLogValue(
 }
 
 fn paddedAddressTopic(address: primitives.Address) [32]u8 {
-    var out = [_]u8{0} ** 32;
+    var out = @as([32]u8, @splat(0));
     @memcpy(out[12..], &address.bytes);
     return out;
 }
@@ -3024,14 +3020,14 @@ fn simulatedBlockValue(
     transactions: []const SimulatedTransaction,
     return_full_transactions: bool,
 ) !std.json.Value {
-    var obj = std.json.ObjectMap.init(allocator);
+    var obj: std.json.ObjectMap = .empty;
     errdefer {
         var cleanup = std.json.Value{ .object = obj };
         deinitJsonValue(allocator, &cleanup);
     }
 
-    const zero_nonce = [_]u8{0} ** 8;
-    const zero_hash = [_]u8{0} ** 32;
+    const zero_nonce = @as([8]u8, @splat(0));
+    const zero_hash = @as([32]u8, @splat(0));
 
     try putOwnedJsonValue(&obj, allocator, "hash", try hashValue(allocator, block.block_hash));
     try putOwnedJsonValue(&obj, allocator, "parentHash", try hashValue(allocator, block.parent_hash));
@@ -3099,7 +3095,7 @@ fn simulatedTransactionValue(
     block: SimulatedBlockData,
     transaction_index: u32,
 ) !std.json.Value {
-    var obj = std.json.ObjectMap.init(allocator);
+    var obj: std.json.ObjectMap = .empty;
     errdefer {
         var cleanup = std.json.Value{ .object = obj };
         deinitJsonValue(allocator, &cleanup);
@@ -3141,7 +3137,7 @@ fn logsValue(
         array.deinit();
     }
     for (logs, 0..) |event_log, log_offset| {
-        var obj = std.json.ObjectMap.init(allocator);
+        var obj: std.json.ObjectMap = .empty;
         errdefer {
             var cleanup = std.json.Value{ .object = obj };
             deinitJsonValue(allocator, &cleanup);
@@ -3180,7 +3176,7 @@ fn accessListJsonValue(
         array.deinit();
     }
     for (access_list) |entry| {
-        var obj = std.json.ObjectMap.init(allocator);
+        var obj: std.json.ObjectMap = .empty;
         errdefer {
             var cleanup = std.json.Value{ .object = obj };
             deinitJsonValue(allocator, &cleanup);
@@ -3219,7 +3215,7 @@ fn simulatedHeader(
         .timestamp = block_ctx.block_timestamp,
         .extra_data = &.{},
         .mix_hash = intToHash(block_ctx.block_prevrandao),
-        .nonce = [_]u8{0} ** 8,
+        .nonce = @as([8]u8, @splat(0)),
         .base_fee_per_gas = if (fork.isAtLeast(.LONDON)) block_ctx.block_base_fee else null,
         .withdrawals_root = if (fork.isAtLeast(.SHANGHAI)) primitives.BlockHeader.EMPTY_WITHDRAWALS_ROOT else null,
         .blob_gas_used = if (fork.isAtLeast(.CANCUN)) blob_gas_used else null,
@@ -3320,7 +3316,7 @@ fn encodeTransactionsListForBlock(
 fn encodeRlpList(allocator: std.mem.Allocator, fields: []const []const u8) ![]u8 {
     var total_len: usize = 0;
     for (fields) |field| total_len = try std.math.add(usize, total_len, field.len);
-    var out = std.ArrayList(u8){};
+    var out: std.ArrayList(u8) = .empty;
     defer out.deinit(allocator);
     if (total_len < 56) {
         try out.append(allocator, 0xc0 + @as(u8, @intCast(total_len)));
@@ -3393,7 +3389,7 @@ fn putOwnedJsonValue(
 ) !void {
     const owned_key = try allocator.dupe(u8, key);
     errdefer allocator.free(owned_key);
-    try obj.put(owned_key, value);
+    try obj.put(allocator, owned_key, value);
 }
 
 fn deinitJsonValue(allocator: std.mem.Allocator, value: *std.json.Value) void {
@@ -3409,7 +3405,7 @@ fn deinitJsonValue(allocator: std.mem.Allocator, value: *std.json.Value) void {
                 allocator.free(entry.key_ptr.*);
                 deinitJsonValue(allocator, entry.value_ptr);
             }
-            object.deinit();
+            object.deinit(allocator);
         },
         else => {},
     }
@@ -3434,7 +3430,7 @@ fn accessListToJson(allocator: std.mem.Allocator, entries: []const guillotine_mi
         array.deinit();
     }
     for (entries) |entry| {
-        var entry_obj = std.json.ObjectMap.init(allocator);
+        var entry_obj: std.json.ObjectMap = .empty;
         var entry_transferred = false;
         errdefer if (!entry_transferred) {
             var cleanup = std.json.Value{ .object = entry_obj };

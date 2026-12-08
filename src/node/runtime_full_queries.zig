@@ -42,7 +42,7 @@ pub fn encodeBlockReceipts(
     allocator: std.mem.Allocator,
     receipts: []const primitives.Receipt.Receipt,
 ) ![]u8 {
-    var out = std.ArrayList(u8){};
+    var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
     try database.disk_codec.encodeReceipts(.{ .allocator = allocator, .out = &out }, receipts);
     return out.toOwnedSlice(allocator);
@@ -98,11 +98,11 @@ pub fn loadBlockByNumberAndHash(
     number: u64,
     hash: [32]u8,
 ) !?chain_import.DecodedBlock {
-    var hdr = std.ArrayList(u8){};
+    var hdr: std.ArrayList(u8) = .empty;
     defer hdr.deinit(allocator);
     if (!try chain.getHeader(number, hash, &hdr, allocator)) return null;
 
-    var body = std.ArrayList(u8){};
+    var body: std.ArrayList(u8) = .empty;
     defer body.deinit(allocator);
     if (!try chain.getBody(number, hash, &body, allocator)) return null;
 
@@ -132,7 +132,7 @@ pub fn loadReceiptsByHash(
     hash: [32]u8,
 ) !?[]primitives.Receipt.Receipt {
     const number = (try chain.getBlockNumberByHash(hash)) orelse return null;
-    var raw = std.ArrayList(u8){};
+    var raw: std.ArrayList(u8) = .empty;
     defer raw.deinit(allocator);
     if (!try chain.getReceipts(number, hash, &raw, allocator)) return null;
     if (raw.items.len < 4) return null;
@@ -175,7 +175,7 @@ pub fn fillRecentBlockHashesFromTip(
 ) ![]const [32]u8 {
     var write_start: usize = out.len;
     var cursor_hash = tip_hash;
-    var hdr_buf = std.ArrayList(u8){};
+    var hdr_buf: std.ArrayList(u8) = .empty;
     defer hdr_buf.deinit(allocator);
 
     while (write_start > 0) {
@@ -300,7 +300,7 @@ pub fn proveAccountAndStorage(
     }
 
     const acct = maybe_acct orelse flat_codec.AccountRecord{};
-    const zero_hash = [_]u8{0} ** 32;
+    const zero_hash = @as([32]u8, @splat(0));
     return .{
         .balance = acct.balance,
         .nonce = acct.nonce,
@@ -417,7 +417,7 @@ test "runtime_full_queries roundtrips block body RLP, receipts, and FlatDb EIP-1
     const allocator = std.testing.allocator;
     const header = primitives.BlockHeader.BlockHeader{ .number = 7, .timestamp = 1234 };
     const withdrawals = [_]primitives.BlockBody.Withdrawal{
-        .{ .index = 0, .validator_index = 9, .address = .{ .bytes = [_]u8{0xab} ** 20 }, .amount = 42 },
+        .{ .index = 0, .validator_index = 9, .address = .{ .bytes = @as([20]u8, @splat(0xab)) }, .amount = 42 },
     };
     const body = primitives.BlockBody.BlockBody{
         .transactions = &.{},

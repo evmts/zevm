@@ -7,7 +7,7 @@
 ;; Method  : assert hypotheses and NOT(claim). Expected `unsat`: no
 ;;           counterexample exists over the full bit-precise input space.
 ;; Modeled Zig source:
-;; --- src/lsm/wal.zig:113 (payloadLen)
+;; --- src/lsm/wal.zig:114 (payloadLen)
 ;;   | pub fn payloadLen(ops: []const kv.Op) !usize {
 ;;   |     var total: usize = 0;
 ;;   |     for (ops) |op| {

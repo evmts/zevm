@@ -64,7 +64,7 @@ pub fn address(seed: u64) primitives.Address {
 }
 
 pub fn contractAddress(c: Contract) primitives.Address {
-    return address(0xC000 + @as(u64, @intFromEnum(c)));
+    return address(0xC000 + @as(u64, @backingInt(c)));
 }
 
 pub fn senderAddress(i: usize) primitives.Address {
@@ -116,7 +116,7 @@ pub const Workload = struct {
         for (0..sender_count) |i| try sm.setBalance(senderAddress(i), sender_balance);
         try sm.setBalance(senderAddress(0), sender_balance + extra_wei);
         for (self.codes, 0..) |code, i| {
-            const addr = contractAddress(@enumFromInt(i));
+            const addr = contractAddress(@fromBackingInt(i));
             try sm.setCode(addr, code);
             try sm.setNonce(addr, 1);
             try sm.setBalance(addr, 1_000_000_000_000_000_000);
@@ -145,10 +145,10 @@ pub const Options = struct {
 const Generator = struct {
     arena: std.mem.Allocator,
     rng: std.Random.DefaultPrng,
-    nonces: [sender_count]u64 = [_]u64{0} ** sender_count,
+    nonces: [sender_count]u64 = @as([sender_count]u64, @splat(0)),
     auth_keys: [authority_count][32]u8,
     authorities: [authority_count]primitives.Address,
-    auth_nonces: [authority_count]u64 = [_]u64{0} ** authority_count,
+    auth_nonces: [authority_count]u64 = @as([authority_count]u64, @splat(0)),
     fresh: u64 = 0,
     withdrawal_index: u64 = 0,
 
@@ -189,7 +189,7 @@ pub fn generate(allocator: std.mem.Allocator, options: Options) !Workload {
         try asm_.logEmitter(arena),
         try asm_.reverter(arena),
         try asm_.gasBurner(arena),
-        try arena.dupe(u8, &.{@intFromEnum(asm_.Op.invalid)}),
+        try arena.dupe(u8, &.{@backingInt(asm_.Op.invalid)}),
         try asm_.precompileCaller(arena),
         try asm_.envProbe(arena),
         try asm_.factory(arena),
@@ -226,7 +226,7 @@ fn initGenerator(arena: std.mem.Allocator, seed: u64) !Generator {
         .authorities = undefined,
     };
     for (0..authority_count) |i| {
-        gen.auth_keys[i] = [_]u8{0} ** 32;
+        gen.auth_keys[i] = @as([32]u8, @splat(0));
         gen.auth_keys[i][31] = @intCast(0x10 + i);
         gen.authorities[i] = (try crypto.Crypto.unaudited_getPublicKey(gen.auth_keys[i])).toAddress();
     }
@@ -248,7 +248,7 @@ fn generateBlock(gen: *Generator, number: u64, first: bool, ts0: u64, txs_per_bl
     const all_kinds = @typeInfo(Kind).@"enum".fields.len;
     for (0..txs_per_block) |ti| {
         var kind: Kind = if (first and ti < all_kinds)
-            @enumFromInt(ti)
+            @fromBackingInt(ti)
         else
             gen.random().enumValue(Kind);
         var call = try buildCall(gen, kind);
@@ -442,7 +442,7 @@ fn selfdestructInitcode(gen: *Generator) ![]const u8 {
     const out = try gen.arena.alloc(u8, 22);
     out[0] = 0x73;
     @memcpy(out[1..21], &gen.freshAddress().bytes);
-    out[21] = @intFromEnum(asm_.Op.selfdestruct);
+    out[21] = @backingInt(asm_.Op.selfdestruct);
     return out;
 }
 
@@ -458,8 +458,8 @@ fn buildTx(gen: *Generator, call: Call, envelope: Envelope, ti: usize) !zevm.tx_
             .value = call.value,
             .data = call.data,
             .v = 27,
-            .r = [_]u8{1} ** 32,
-            .s = [_]u8{1} ** 32,
+            .r = @as([32]u8, @splat(1)),
+            .s = @as([32]u8, @splat(1)),
         },
     };
     gen.nonces[sender] += 1;
@@ -480,7 +480,7 @@ fn applyEnvelope(gen: *Generator, item: *zevm.tx_processor.ExecutionTx, envelope
     if (envelope == .eip2930) {
         const keys = try gen.arena.alloc([32]u8, 2);
         for (keys, 0..) |*k, i| {
-            k.* = [_]u8{0} ** 32;
+            k.* = @as([32]u8, @splat(0));
             k[31] = @intCast(r.uintAtMost(u8, 64) +| @as(u8, @intCast(i)));
         }
         const entries = try gen.arena.alloc(primitives.AccessList.AccessListEntry, 2);

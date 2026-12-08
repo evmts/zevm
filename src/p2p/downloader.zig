@@ -14,6 +14,7 @@
 //! Import failures of our own (memory, storage) pause following; they are
 //! never charged to a peer.
 const std = @import("std");
+const native_io = @import("../platform/native/io.zig");
 const eth68 = @import("eth68.zig");
 const chain = @import("chain.zig");
 const sync_scheduler = @import("sync_scheduler.zig");
@@ -53,10 +54,10 @@ pub const Downloader = struct {
     rt: *runtime_mod.NodeRuntime,
     net: Net,
     sched: sync_scheduler.Scheduler,
-    inbox_mutex: std.Thread.Mutex = .{},
+    inbox_mutex: native_io.Mutex = .{},
     inbox: std.ArrayListUnmanaged(Event) = .empty,
     /// Best known peer head, published for other threads.
-    best_mutex: std.Thread.Mutex = .{},
+    best_mutex: native_io.Mutex = .{},
     best: ?Head = null,
     stop_requested: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     blocks_imported: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
@@ -153,14 +154,14 @@ pub const Downloader = struct {
         defer actions.deinit(self.allocator);
         while (!self.stop_requested.load(.seq_cst)) {
             actions.clearRetainingCapacity();
-            const now = std.time.milliTimestamp();
+            const now = native_io.milliTimestamp();
             const busy = self.round(now, &actions) catch |err| blk: {
                 log.warn(.p2p, "downloader_round_failed error={s}", .{@errorName(err)});
                 break :blk false;
             };
             self.execute(actions.items);
             self.publish();
-            if (!busy) std.Thread.sleep(if (self.sched.isSyncing()) syncing_sleep_ns else idle_sleep_ns);
+            if (!busy) native_io.sleep(if (self.sched.isSyncing()) syncing_sleep_ns else idle_sleep_ns);
         }
     }
 

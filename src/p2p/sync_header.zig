@@ -61,14 +61,14 @@ pub fn fakeHeader(allocator: std.mem.Allocator, parent_hash: [32]u8, number: u64
 
 test "p2p sync header: parse and run linkage" {
     const allocator = std.testing.allocator;
-    const a = try fakeHeader(allocator, [_]u8{1} ** 32, 7, 0);
+    const a = try fakeHeader(allocator, @as([32]u8, @splat(1)), 7, 0);
     defer allocator.free(a);
     const info = try parse(a);
     try std.testing.expectEqual(@as(u64, 7), info.number);
-    try std.testing.expectEqual([_]u8{1} ** 32, info.parent_hash);
+    try std.testing.expectEqual(@as([32]u8, @splat(1)), info.parent_hash);
     const b = try fakeHeader(allocator, info.hash, 8, 0);
     defer allocator.free(b);
-    const c = try fakeHeader(allocator, [_]u8{9} ** 32, 9, 0);
+    const c = try fakeHeader(allocator, @as([32]u8, @splat(9)), 9, 0);
     defer allocator.free(c);
     const run = try checkRun(&.{ a, b }, 7);
     try std.testing.expectEqual(@as(u64, 8), run.last.number);

@@ -31,21 +31,21 @@ const Summary = struct {
     failed: usize = 0,
 };
 
-pub fn main() !void {
+pub fn main(init: std.process.Init) !void {
+    const io = init.io;
     var gpa = std.heap.DebugAllocator(.{}){};
     defer _ = gpa.deinit();
     const allocator = gpa.allocator();
 
-    const args = try std.process.argsAlloc(allocator);
-    defer std.process.argsFree(allocator, args);
+    const args = try init.minimal.args.toSlice(init.arena.allocator());
     if (args.len < 2) return TestError.MissingArgument;
 
     var summary = Summary{};
-    try runGenesisTests(allocator, args[1], &summary);
-    try runGenesisHashesTest(allocator, args[1], &summary);
-    try runHexEncodeTest(allocator, args[1], &summary);
-    try runKeyAddrTest(allocator, args[1], &summary);
-    try runTxTest(allocator, args[1], &summary);
+    try runGenesisTests(io, allocator, args[1], &summary);
+    try runGenesisHashesTest(io, allocator, args[1], &summary);
+    try runHexEncodeTest(io, allocator, args[1], &summary);
+    try runKeyAddrTest(io, allocator, args[1], &summary);
+    try runTxTest(io, allocator, args[1], &summary);
 
     std.debug.print("genesis-basic-tests: complete passed={d} failed={d}\n", .{
         summary.passed,
@@ -54,10 +54,10 @@ pub fn main() !void {
     if (summary.failed != 0) return TestError.Mismatch;
 }
 
-fn readJsonFile(allocator: std.mem.Allocator, repo_root: []const u8, rel: []const u8) !std.json.Parsed(std.json.Value) {
+fn readJsonFile(io: std.Io, allocator: std.mem.Allocator, repo_root: []const u8, rel: []const u8) !std.json.Parsed(std.json.Value) {
     const path = try std.fs.path.join(allocator, &.{ repo_root, rel });
     defer allocator.free(path);
-    const raw = try std.fs.cwd().readFileAlloc(allocator, path, 8 * 1024 * 1024);
+    const raw = try std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(8 * 1024 * 1024));
     defer allocator.free(raw);
     return std.json.parseFromSlice(std.json.Value, allocator, raw, .{ .allocate = .alloc_always });
 }
@@ -78,10 +78,10 @@ fn parseHexBytes(allocator: std.mem.Allocator, s: []const u8) ![]u8 {
 
 fn parseHexFixed(comptime N: usize, s: []const u8) ![N]u8 {
     const clean = strip0x(s);
-    var out = [_]u8{0} ** N;
+    var out = @as([N]u8, @splat(0));
     if (clean.len == 0) return out;
     if (clean.len > N * 2) return TestError.InvalidFixture;
-    var padded = [_]u8{'0'} ** (N * 2);
+    var padded = @as([(N * 2)]u8, @splat('0'));
     @memcpy(padded[N * 2 - clean.len ..], clean);
     _ = std.fmt.hexToBytes(&out, &padded) catch return TestError.InvalidFixture;
     return out;
@@ -172,8 +172,8 @@ fn computeStorageRoot(allocator: std.mem.Allocator, storage_obj: std.json.Object
     return pathtrie.trie.applyMutations(allocator, store.store(), muts.items);
 }
 
-fn runGenesisTests(allocator: std.mem.Allocator, repo_root: []const u8, summary: *Summary) !void {
-    var parsed = try readJsonFile(allocator, repo_root, "lib/ethereum-tests/GenesisTests/basic_genesis_tests.json");
+fn runGenesisTests(io: std.Io, allocator: std.mem.Allocator, repo_root: []const u8, summary: *Summary) !void {
+    var parsed = try readJsonFile(io, allocator, repo_root, "lib/ethereum-tests/GenesisTests/basic_genesis_tests.json");
     defer parsed.deinit();
 
     var it = parsed.value.object.iterator();
@@ -191,7 +191,7 @@ fn runGenesisTests(allocator: std.mem.Allocator, repo_root: []const u8, summary:
             .state_root = state_root,
             .transactions_root = primitives.BlockHeader.EMPTY_TRANSACTIONS_ROOT,
             .receipts_root = primitives.BlockHeader.EMPTY_RECEIPTS_ROOT,
-            .logs_bloom = [_]u8{0} ** primitives.BlockHeader.BLOOM_SIZE,
+            .logs_bloom = @as([primitives.BlockHeader.BLOOM_SIZE]u8, @splat(0)),
             .difficulty = try parseU256(obj.get("difficulty").?.string),
             .number = 0,
             .gas_limit = try parseU64(obj.get("gasLimit").?.string),
@@ -221,7 +221,7 @@ fn runGenesisTests(allocator: std.mem.Allocator, repo_root: []const u8, summary:
 fn encodeEmptyBlockRlp(allocator: std.mem.Allocator, header_rlp: []const u8) ![]u8 {
     // RLP([header, [], []]) = list_prefix(header_rlp.len + 2) || header_rlp || 0xc0 || 0xc0
     const payload_len = header_rlp.len + 2;
-    var out = std.ArrayList(u8){};
+    var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
     if (payload_len <= 55) {
         try out.append(allocator, @intCast(0xc0 + payload_len));
@@ -236,8 +236,8 @@ fn encodeEmptyBlockRlp(allocator: std.mem.Allocator, header_rlp: []const u8) ![]
     return out.toOwnedSlice(allocator);
 }
 
-fn runGenesisHashesTest(allocator: std.mem.Allocator, repo_root: []const u8, summary: *Summary) !void {
-    var parsed = try readJsonFile(allocator, repo_root, "lib/ethereum-tests/BasicTests/genesishashestest.json");
+fn runGenesisHashesTest(io: std.Io, allocator: std.mem.Allocator, repo_root: []const u8, summary: *Summary) !void {
+    var parsed = try readJsonFile(io, allocator, repo_root, "lib/ethereum-tests/BasicTests/genesishashestest.json");
     defer parsed.deinit();
     const obj = parsed.value.object;
 
@@ -261,8 +261,8 @@ fn runGenesisHashesTest(allocator: std.mem.Allocator, repo_root: []const u8, sum
     }
 }
 
-fn runHexEncodeTest(allocator: std.mem.Allocator, repo_root: []const u8, summary: *Summary) !void {
-    var parsed = try readJsonFile(allocator, repo_root, "lib/ethereum-tests/BasicTests/hexencodetest.json");
+fn runHexEncodeTest(io: std.Io, allocator: std.mem.Allocator, repo_root: []const u8, summary: *Summary) !void {
+    var parsed = try readJsonFile(io, allocator, repo_root, "lib/ethereum-tests/BasicTests/hexencodetest.json");
     defer parsed.deinit();
 
     var it = parsed.value.object.iterator();
@@ -286,8 +286,8 @@ fn runHexEncodeTest(allocator: std.mem.Allocator, repo_root: []const u8, summary
     }
 }
 
-fn runKeyAddrTest(allocator: std.mem.Allocator, repo_root: []const u8, summary: *Summary) !void {
-    var parsed = try readJsonFile(allocator, repo_root, "lib/ethereum-tests/BasicTests/keyaddrtest.json");
+fn runKeyAddrTest(io: std.Io, allocator: std.mem.Allocator, repo_root: []const u8, summary: *Summary) !void {
+    var parsed = try readJsonFile(io, allocator, repo_root, "lib/ethereum-tests/BasicTests/keyaddrtest.json");
     defer parsed.deinit();
 
     var empty_keccak: [32]u8 = undefined;
@@ -324,8 +324,8 @@ fn runKeyAddrTest(allocator: std.mem.Allocator, repo_root: []const u8, summary: 
     }
 }
 
-fn runTxTest(allocator: std.mem.Allocator, repo_root: []const u8, summary: *Summary) !void {
-    var parsed = try readJsonFile(allocator, repo_root, "lib/ethereum-tests/BasicTests/txtest.json");
+fn runTxTest(io: std.Io, allocator: std.mem.Allocator, repo_root: []const u8, summary: *Summary) !void {
+    var parsed = try readJsonFile(io, allocator, repo_root, "lib/ethereum-tests/BasicTests/txtest.json");
     defer parsed.deinit();
 
     for (parsed.value.array.items, 0..) |item, idx| {

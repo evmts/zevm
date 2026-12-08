@@ -1,6 +1,6 @@
 # ZEVM
 
-ZEVM is a high-performance, embeddable Ethereum execution full client and proof-backed light client written in Zig (`0.15.2`), part of the **Tevm** Ethereum stack. One native Zig core runs as an **Ethereum Full Node** (`flat_lsm` + Engine API v1–v5 + devp2p `eth/69`/`eth/68`/`snap/1`), a **Trustless Light Client** (`zevm-light.wasm`), a **Local Dev / Fork Node**, an 11-platform Node.js addon (`@evmts/zevm`), a browser WebAssembly reactor, a C library (`libzevm`), and a Zig library.
+ZEVM is a high-performance, embeddable Ethereum execution full client and proof-backed light client written in Zig (`0.17.1`), part of the **Tevm** Ethereum stack. One native Zig core runs as an **Ethereum Full Node** (`flat_lsm` + Engine API v1–v5 + devp2p `eth/69`/`eth/68`/`snap/1`), a **Trustless Light Client** (`zevm-light.wasm`), a **Local Dev / Fork Node**, an 11-platform Node.js addon (`@evmts/zevm`), a browser WebAssembly reactor, a C library (`libzevm`), and a Zig library.
 
 ![ZEVM Architecture: Full Node, Trustless Light Client, and Local Dev / Fork / Embedded](./docs/public/diagrams/architecture-3-modes.svg)
 
@@ -45,7 +45,7 @@ ZEVM is package version `0.2.0` (`build.zig.zon`, `@evmts/zevm`, C ABI) and unde
 
 ### CLI: build from source
 
-There are no prebuilt CLI binaries, Docker images, or installers yet. Building takes one command and needs Zig `0.15.2`, Rust/Cargo, and [jj](https://jj-vcs.dev) (Jujutsu):
+There are no prebuilt CLI binaries, Docker images, or installers yet. Building takes one command and needs Zig `0.17.1`, Rust/Cargo, and [jj](https://jj-vcs.dev) (Jujutsu):
 
 ```bash
 jj git clone https://github.com/evmts/zevm.git

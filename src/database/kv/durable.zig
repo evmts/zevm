@@ -23,6 +23,7 @@
 //!
 //! A genuine storage failure is therefore always returned to the caller.
 const std = @import("std");
+const native_io = @import("../../platform/native/io.zig");
 const builtin = @import("builtin");
 
 /// `F_FULLFSYNC` from `<sys/fcntl.h>` on Darwin.
@@ -45,7 +46,11 @@ const Outcome = enum { synced, unsupported };
 fn fsyncDescriptor(fd: std.posix.fd_t) SyncError!Outcome {
     var interrupts: u32 = 0;
     while (interrupts < max_interrupts) : (interrupts += 1) {
-        switch (std.posix.errno(std.posix.system.fsync(fd))) {
+        const errno = if (comptime builtin.os.tag == .linux and !builtin.link_libc)
+            std.os.linux.errno(std.os.linux.fsync(fd))
+        else
+            std.c.errno(std.c.fsync(fd));
+        switch (errno) {
             .SUCCESS => return .synced,
             .INTR => continue,
             .INVAL => return .unsupported,
@@ -66,12 +71,12 @@ const has_posix_fsync = switch (builtin.os.tag) {
     else => true,
 };
 
-pub fn syncFile(file: std.fs.File, full: bool) !void {
-    if (comptime !has_posix_fsync) return file.sync();
+pub fn syncFile(file: std.Io.File, full: bool) !void {
+    if (comptime !has_posix_fsync) return file.sync(native_io.handle());
     if (comptime builtin.os.tag.isDarwin()) {
         if (full) {
             // Not every file system supports the full flush; fall back to fsync.
-            if (std.posix.fcntl(file.handle, darwin_full_fsync, 0)) |_| return else |_| {}
+            if (std.c.fcntl(file.handle, darwin_full_fsync, @as(c_int, 0)) >= 0) return;
         }
     }
     switch (try fsyncDescriptor(file.handle)) {
@@ -81,27 +86,27 @@ pub fn syncFile(file: std.fs.File, full: bool) !void {
     }
 }
 
-pub fn syncDir(dir: std.fs.Dir) !void {
+pub fn syncDir(dir: std.Io.Dir) !void {
     if (comptime !has_posix_fsync) return;
-    var readable = try dir.openDir(".", .{ .iterate = true });
-    defer readable.close();
+    const readable = try dir.openDir(native_io.handle(), ".", .{ .iterate = true });
+    defer readable.close(native_io.handle());
     // `unsupported` means the file system has no directory fsync. The rename
     // or create it would have covered is still atomic, so this is not an error.
-    _ = try fsyncDescriptor(readable.fd);
+    _ = try fsyncDescriptor(readable.handle);
 }
 
 test "syncDir accepts a directory handle opened without iterate" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    try tmp.dir.writeFile(.{ .sub_path = "a", .data = "payload" });
-    try tmp.dir.rename("a", "b");
+    try tmp.dir.writeFile(native_io.handle(), .{ .sub_path = "a", .data = "payload" });
+    try tmp.dir.rename("a", tmp.dir, "b", native_io.handle());
     try syncDir(tmp.dir);
-    const file = try tmp.dir.openFile("b", .{ .mode = .read_write });
-    defer file.close();
+    const file = try tmp.dir.openFile(native_io.handle(), "b", .{ .mode = .read_write });
+    defer file.close(native_io.handle());
     try syncFile(file, true);
     try syncFile(file, false);
     var buf: [7]u8 = undefined;
-    try std.testing.expectEqual(@as(usize, 7), try file.preadAll(&buf, 0));
+    try std.testing.expectEqual(@as(usize, 7), try file.readPositionalAll(native_io.handle(), &buf, 0));
     try std.testing.expectEqualStrings("payload", &buf);
 }
 
@@ -109,9 +114,9 @@ test "fsync on a closed descriptor is an error, not a trap" {
     if (comptime !has_posix_fsync) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const file = try tmp.dir.createFile("gone", .{});
+    const file = try tmp.dir.createFile(native_io.handle(), "gone", .{});
     const stale = file.handle;
-    file.close();
+    file.close(native_io.handle());
     try std.testing.expectError(error.BadSyncHandle, fsyncDescriptor(stale));
 }
 
@@ -119,8 +124,8 @@ test "fsync on a read-only descriptor of a regular file still succeeds" {
     if (comptime !has_posix_fsync) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    try tmp.dir.writeFile(.{ .sub_path = "ro", .data = "x" });
-    const file = try tmp.dir.openFile("ro", .{});
-    defer file.close();
+    try tmp.dir.writeFile(native_io.handle(), .{ .sub_path = "ro", .data = "x" });
+    const file = try tmp.dir.openFile(native_io.handle(), "ro", .{});
+    defer file.close(native_io.handle());
     try std.testing.expectEqual(Outcome.synced, try fsyncDescriptor(file.handle));
 }

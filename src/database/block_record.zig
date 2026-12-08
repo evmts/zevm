@@ -47,15 +47,15 @@ pub fn decode(allocator: std.mem.Allocator, payload: []const u8) !StoredBlock {
 
 test "block record roundtrip and trailing-byte rejection" {
     const allocator = std.testing.allocator;
-    var buf = std.ArrayList(u8){};
+    var buf: std.ArrayList(u8) = .empty;
     defer buf.deinit(allocator);
-    try encode(allocator, &buf, 9, [_]u8{0x09} ** 32, [_]u8{0x77} ** 32, "rlp-bytes", "receipt-bytes");
+    try encode(allocator, &buf, 9, @as([32]u8, @splat(0x09)), @as([32]u8, @splat(0x77)), "rlp-bytes", "receipt-bytes");
     var block = try decode(allocator, buf.items);
     defer block.deinit(allocator);
     try std.testing.expectEqual(@as(u64, 9), block.number);
     try std.testing.expectEqualStrings("rlp-bytes", block.rlp);
     try std.testing.expectEqualStrings("receipt-bytes", block.receipts);
-    try std.testing.expectEqual(@as(?[32]u8, [_]u8{0x77} ** 32), block.requests_hash);
+    try std.testing.expectEqual(@as(?[32]u8, @as([32]u8, @splat(0x77))), block.requests_hash);
     try buf.append(allocator, 0);
     try std.testing.expectError(error.CorruptRecord, decode(allocator, buf.items));
 }

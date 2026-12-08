@@ -5,6 +5,8 @@
 //! in this native adapter; core modules (`beacon_api`, `consensus_sync`,
 //! `light_proof`, `node/runtime`) only see `platform.http.HttpTransport`.
 const std = @import("std");
+const native_net = @import("net.zig");
+const native_io = @import("io.zig");
 const builtin = @import("builtin");
 const platform_http = @import("../http.zig");
 const http_plain = @import("http_plain.zig");
@@ -12,10 +14,10 @@ const http_plain = @import("http_plain.zig");
 /// Interrupts the actual socket even when HTTP framing, TLS, or decompression
 /// performs several reads internally before returning to the caller.
 pub const UpstreamDeadline = struct {
-    done: std.Thread.ResetEvent,
+    done: native_io.ResetEvent,
     interrupted: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     watchdog: std.Thread,
-    timer: std.time.Timer,
+    timer: native_io.Timer,
     budget_ns: u64,
 
     pub const DEFAULT_IDLE_TIMEOUT_MS: u32 = 15 * std.time.ms_per_s;
@@ -25,7 +27,7 @@ pub const UpstreamDeadline = struct {
         try self.startWithTimeouts(connection, DEFAULT_IDLE_TIMEOUT_MS, DEFAULT_TOTAL_BUDGET_NS);
     }
 
-    pub fn startWithTimer(self: *UpstreamDeadline, connection: *std.http.Client.Connection, started: std.time.Timer) !void {
+    pub fn startWithTimer(self: *UpstreamDeadline, connection: *std.http.Client.Connection, started: native_io.Timer) !void {
         try self.startWithTimerAndTimeouts(connection, started, DEFAULT_IDLE_TIMEOUT_MS, DEFAULT_TOTAL_BUDGET_NS);
     }
 
@@ -35,13 +37,13 @@ pub const UpstreamDeadline = struct {
         idle_ms: u32,
         budget_ns: u64,
     ) !void {
-        try self.startWithTimerAndTimeouts(connection, try std.time.Timer.start(), idle_ms, budget_ns);
+        try self.startWithTimerAndTimeouts(connection, try native_io.Timer.start(), idle_ms, budget_ns);
     }
 
     pub fn startWithTimerAndTimeouts(
         self: *UpstreamDeadline,
         connection: *std.http.Client.Connection,
-        started: std.time.Timer,
+        started: native_io.Timer,
         idle_ms: u32,
         budget_ns: u64,
     ) !void {
@@ -49,13 +51,11 @@ pub const UpstreamDeadline = struct {
         if (timer.read() >= budget_ns) {
             return error.UpstreamTimeout;
         }
-        const socket = connection.stream_reader.getStream().handle;
-        const timeout = if (builtin.os.tag == .windows) idle_ms else std.posix.timeval{
-            .sec = @intCast(idle_ms / std.time.ms_per_s),
-            .usec = @intCast((idle_ms % std.time.ms_per_s) * std.time.us_per_ms),
-        };
-        try std.posix.setsockopt(socket, std.posix.SOL.SOCKET, std.posix.SO.RCVTIMEO, std.mem.asBytes(&timeout));
-        try std.posix.setsockopt(socket, std.posix.SOL.SOCKET, std.posix.SO.SNDTIMEO, std.mem.asBytes(&timeout));
+        const socket = connection.stream_reader.stream.socket.handle;
+        connection.stream_reader.io = native_net.socketIo();
+        connection.stream_writer.io = native_net.socketIo();
+        try native_net.setSocketTimeout(socket, idle_ms, std.posix.SO.RCVTIMEO);
+        try native_net.setSocketTimeout(socket, idle_ms, std.posix.SO.SNDTIMEO);
         self.* = .{
             .done = .{},
             .interrupted = std.atomic.Value(bool).init(false),
@@ -67,17 +67,17 @@ pub const UpstreamDeadline = struct {
     }
 
     fn interruptAtDeadline(
-        done: *std.Thread.ResetEvent,
+        done: *native_io.ResetEvent,
         interrupted: *std.atomic.Value(bool),
-        socket: std.net.Stream.Handle,
-        started: std.time.Timer,
+        socket: native_net.Handle,
+        started: native_io.Timer,
         budget_ns: u64,
     ) void {
         var timer = started;
         done.timedWait(budget_ns -| timer.read()) catch {
             if (!done.isSet()) {
                 interrupted.store(true, .release);
-                std.posix.shutdown(socket, .both) catch return;
+                native_net.shutdown(socket, .both) catch return;
             }
         };
     }
@@ -90,7 +90,7 @@ pub const UpstreamDeadline = struct {
     pub fn check(self: *UpstreamDeadline, connection: *const std.http.Client.Connection) error{UpstreamTimeout}!void {
         if (self.interrupted.load(.acquire) or
             self.timer.read() >= self.budget_ns or
-            isTimeout(connection.stream_reader.getError()) or
+            isTimeout(connection.stream_reader.err) or
             isTimeout(connection.stream_writer.err))
         {
             return error.UpstreamTimeout;
@@ -99,7 +99,7 @@ pub const UpstreamDeadline = struct {
 
     pub fn isTimeout(err: ?anyerror) bool {
         const e = err orelse return false;
-        return e == error.WouldBlock or e == error.ConnectionTimedOut or e == error.Timeout;
+        return e == error.WouldBlock or e == error.Timeout or e == error.ConnectionTimedOut;
     }
 };
 
@@ -109,6 +109,7 @@ const native_http_supported = !builtin.single_threaded and builtin.os.tag != .wa
 /// Optionally reuses a caller-owned `*std.http.Client` for keep-alive pooling
 /// on native multi-threaded targets.
 pub const NativeHttpTransport = struct {
+    /// Initialize an injected client with socketIo() on Windows.
     shared_client: if (native_http_supported) ?*std.http.Client else void = if (native_http_supported) null else {},
 
     const vtable = platform_http.HttpTransport.VTable{
@@ -153,12 +154,12 @@ pub const NativeHttpTransport = struct {
 
         const keep_alive = self.shared_client != null;
         const client: *std.http.Client = self.shared_client orelse blk: {
-            owned_client = .{ .allocator = allocator };
+            owned_client = .{ .allocator = allocator, .io = native_net.socketIo() };
             break :blk &owned_client.?;
         };
 
         const uri = std.Uri.parse(req.url) catch return error.InvalidUrl;
-        const started = std.time.Timer.start() catch return error.NetworkFailed;
+        const started = native_io.Timer.start() catch return error.NetworkFailed;
 
         // Plain stateless HTTP uses our connect-bounded client so total_timeout_ms
         // bounds non-blocking IP/localhost connect and all request/response I/O
@@ -196,7 +197,7 @@ pub const NativeHttpTransport = struct {
             .keep_alive = keep_alive,
             .extra_headers = std_headers,
         }) catch |err| {
-            if (err == error.ConnectionTimedOut) return error.UpstreamTimeout;
+            if (err == error.Timeout) return error.UpstreamTimeout;
             if (err == error.OutOfMemory) return error.OutOfMemory;
             return error.NetworkFailed;
         };
@@ -247,7 +248,7 @@ pub const NativeHttpTransport = struct {
         }
 
         // Capture response headers (e.g., Eth-Consensus-Version for Beacon API).
-        var headers_list = std.ArrayListUnmanaged(platform_http.OwnedHeader){};
+        var headers_list: std.ArrayListUnmanaged(platform_http.OwnedHeader) = .empty;
         errdefer {
             for (headers_list.items) |*h| h.deinit(allocator);
             headers_list.deinit(allocator);
@@ -285,7 +286,7 @@ pub const NativeHttpTransport = struct {
         try deadline.check(connection);
 
         return .{
-            .status = @intFromEnum(response.head.status),
+            .status = @backingInt(response.head.status),
             .body = body,
             .headers = try headers_list.toOwnedSlice(allocator),
         };
@@ -294,4 +295,41 @@ pub const NativeHttpTransport = struct {
 
 test {
     _ = http_plain;
+}
+
+test "HTTP transports report a stalled socket as an idle timeout" {
+    if (comptime !native_http_supported) return error.SkipZigTest;
+    const Upstream = struct {
+        fn run(server: *native_net.Server) void {
+            var fds = [1]native_net.PollFd{.{ .fd = server.stream.handle, .events = native_net.POLL.IN, .revents = 0 }};
+            if ((native_net.poll(&fds, 1000) catch return) == 0) return;
+            const accepted = server.accept() catch return;
+            defer accepted.stream.close();
+            native_io.sleep(200 * std.time.ns_per_ms);
+        }
+    };
+    for ([_]bool{ false, true }) |shared| {
+        const address = try native_net.Address.parseIp4("127.0.0.1", 0);
+        var listener = try address.listen(.{ .reuse_address = true });
+        defer listener.deinit();
+
+        const thread = try std.Thread.spawn(.{}, Upstream.run, .{&listener});
+        defer thread.join();
+
+        const allocator = std.testing.allocator;
+        var client: std.http.Client = .{ .allocator = allocator, .io = native_net.socketIo() };
+        defer client.deinit();
+        var transport: NativeHttpTransport = .{ .shared_client = if (shared) &client else null };
+        const url = try std.fmt.allocPrint(allocator, "http://127.0.0.1:{d}/", .{listener.listen_address.getPort()});
+        defer allocator.free(url);
+
+        try std.testing.expectError(error.UpstreamTimeout, transport.send(allocator, .{
+            .url = url,
+            .method = .GET,
+            .headers = &.{},
+            .idle_timeout_ms = 50,
+            .total_timeout_ms = 2000,
+            .max_response_bytes = 1024,
+        }));
+    }
 }

@@ -7,7 +7,7 @@ const std = @import("std");
 /// costs code size and time. Discarding it also drops every log format string.
 pub fn discardLog(
     comptime level: std.log.Level,
-    comptime scope: @Type(.enum_literal),
+    comptime scope: @EnumLiteral(),
     comptime format: []const u8,
     args: anytype,
 ) void {

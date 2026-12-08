@@ -123,17 +123,17 @@ pub fn historyBlockPrefix(block_number: u64) [9]u8 {
 }
 
 test "flat keys hash deterministically and compute prefix bounds" {
-    const addr = [_]u8{0x11} ** 20;
+    const addr = @as([20]u8, @splat(0x11));
     const ah = accountHash(addr);
     const sh = slotHash(42);
     const sk = storageKey(ah, sh);
     try std.testing.expectEqualSlices(u8, &ah, sk[0..32]);
     try std.testing.expectEqualSlices(u8, &sh, sk[32..64]);
 
-    const p0 = [_]u8{0x00} ** 31 ++ [_]u8{0xfe};
+    const p0 = @as([31]u8, @splat(0x00)) ++ [_]u8{0xfe};
     const p1 = prefixEnd32(p0).?;
     try std.testing.expectEqual(@as(u8, 0xff), p1[31]);
-    try std.testing.expect(prefixEnd32([_]u8{0xff} ** 32) == null);
+    try std.testing.expect(prefixEnd32(@as([32]u8, @splat(0xff))) == null);
 
     const low = historyAccountIndex(ah, 10);
     const high = historyAccountIndex(ah, 11);

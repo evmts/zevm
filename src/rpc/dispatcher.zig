@@ -224,7 +224,7 @@ fn mapDispatchError(request: jsonrpc.envelope.RequestEnvelope, err: anyerror) js
         error.TooManyFilters => jsonrpc.envelope.ResponseEnvelope.makeError(request.id, RuntimeErrorCode.BUILD_BLOCK_FAILED, "Too many active filters"),
         else => blk: {
             if (!isTestBuild()) {
-                if (builtin.mode == .Debug) {
+                if (builtin.mode == .debug) {
                     log.warn(.rpc, "rpc internal error method={s} error={s}", .{ request.method, @errorName(err) });
                 } else {
                     log.err(.rpc, "rpc internal error method={s} error={s}", .{ request.method, @errorName(err) });

@@ -32,7 +32,7 @@ test "KnownTxs never exceeds its bound and reports duplicates" {
     var known = KnownTxs{};
     defer known.deinit(allocator);
 
-    var hash = [_]u8{0} ** 32;
+    var hash = @as([32]u8, @splat(0));
     var i: u64 = 0;
     while (i < 3 * max_entries + 7) : (i += 1) {
         std.mem.writeInt(u64, hash[0..8], i, .big);

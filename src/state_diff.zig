@@ -306,9 +306,9 @@ test "capture and apply replay accounts, slots, code, and storage resets" {
     var target = try state_manager.StateManager.init(allocator, null);
     defer target.deinit();
 
-    const a = primitives.Address{ .bytes = [_]u8{0xaa} ** 20 };
-    const b = primitives.Address{ .bytes = [_]u8{0xbb} ** 20 };
-    const c = primitives.Address{ .bytes = [_]u8{0xcc} ** 20 };
+    const a = primitives.Address{ .bytes = @as([20]u8, @splat(0xaa)) };
+    const b = primitives.Address{ .bytes = @as([20]u8, @splat(0xbb)) };
+    const c = primitives.Address{ .bytes = @as([20]u8, @splat(0xcc)) };
     for ([_]*state_manager.StateManager{ &source, &target }) |sm| {
         var account = state_manager.AccountState.init();
         account.balance = 7;
@@ -358,7 +358,7 @@ test "capture and apply keep an empty storage map the block created" {
     var target = try state_manager.StateManager.init(allocator, null);
     defer target.deinit();
 
-    const a = primitives.Address{ .bytes = [_]u8{0x01} ** 20 };
+    const a = primitives.Address{ .bytes = @as([20]u8, @splat(0x01)) };
     try source.checkpoint();
     const marks = JournalMarks.current(&source);
     try source.journaled_state.storage_cache.put(a, 4, 0);

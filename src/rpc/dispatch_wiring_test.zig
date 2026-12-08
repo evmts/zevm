@@ -1,4 +1,5 @@
 const std = @import("std");
+const native_io = @import("../platform/native/io.zig");
 const jsonrpc = @import("jsonrpc");
 const primitives = @import("primitives");
 const dispatcher = @import("dispatcher.zig");
@@ -118,10 +119,10 @@ fn rpcBlockNumber(handlers: *const dispatcher.HandlerRegistry) !u64 {
 }
 
 fn waitForRpcBlockNumberAtLeast(handlers: *const dispatcher.HandlerRegistry, target: u64) !void {
-    const deadline = std.time.nanoTimestamp() + 4 * std.time.ns_per_s;
-    while (std.time.nanoTimestamp() < deadline) {
+    const deadline = native_io.nanoTimestamp() + 4 * std.time.ns_per_s;
+    while (native_io.nanoTimestamp() < deadline) {
         if ((try rpcBlockNumber(handlers)) >= target) return;
-        std.Thread.sleep(25 * std.time.ns_per_ms);
+        native_io.sleep(25 * std.time.ns_per_ms);
     }
     return error.TimeoutWaitingForIntervalMining;
 }
@@ -162,7 +163,7 @@ const upstream_execution_api_method_dirs = [_][]const u8{
 };
 
 fn collectContractMethodInventory(allocator: std.mem.Allocator, methods: *ContractMethodInventory) !void {
-    const docs = try std.fs.cwd().readFileAlloc(allocator, "docs/specs/json-rpc-contract.md", 2 * 1024 * 1024);
+    const docs = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, "docs/specs/json-rpc-contract.md", allocator, .limited(2 * 1024 * 1024));
 
     try collectMethodsFromSection(methods, docs, "## 8. Trusted-Mode Standard Methods", "## 12. Deferred Trusted Helpers");
     try collectMethodsFromSection(methods, docs, "## 13. Light-Mode Methods", "## 14. WebSocket Subscriptions");
@@ -170,27 +171,27 @@ fn collectContractMethodInventory(allocator: std.mem.Allocator, methods: *Contra
 }
 
 fn collectSourceMethodInventory(allocator: std.mem.Allocator, methods: *ContractMethodInventory) !void {
-    const dispatcher_source = try std.fs.cwd().readFileAlloc(allocator, "src/rpc/dispatcher.zig", 512 * 1024);
-    const wiring_source = try std.fs.cwd().readFileAlloc(allocator, "src/rpc/dispatch_wiring.zig", 1024 * 1024);
+    const dispatcher_source = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, "src/rpc/dispatcher.zig", allocator, .limited(512 * 1024));
+    const wiring_source = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, "src/rpc/dispatch_wiring.zig", allocator, .limited(1024 * 1024));
 
     try collectQuotedMethodTokens(methods, dispatcher_source);
     try collectQuotedMethodTokens(methods, wiring_source);
-    inline for (std.meta.fields(debug_trace.Method)) |method| try methods.put(method.name, {});
+    for (std.enums.values(debug_trace.Method)) |method| try methods.put(@tagName(method), {});
 }
 
 fn collectUpstreamExecutionApiMethodInventory(allocator: std.mem.Allocator, methods: *ContractMethodInventory) !void {
-    const cwd = std.fs.cwd();
+    const cwd = std.Io.Dir.cwd();
     for (upstream_execution_api_method_dirs) |dir_path| {
-        var dir = try cwd.openDir(dir_path, .{ .iterate = true });
-        defer dir.close();
+        var dir = try cwd.openDir(std.testing.io, dir_path, .{ .iterate = true });
+        defer dir.close(std.testing.io);
 
         var entries = dir.iterate();
-        while (try entries.next()) |entry| {
+        while (try entries.next(std.testing.io)) |entry| {
             if (entry.kind != .file) continue;
             if (!std.mem.endsWith(u8, entry.name, ".yaml") and !std.mem.endsWith(u8, entry.name, ".yml")) continue;
 
             const file_path = try std.fs.path.join(allocator, &.{ dir_path, entry.name });
-            const contents = try cwd.readFileAlloc(allocator, file_path, 2 * 1024 * 1024);
+            const contents = try cwd.readFileAlloc(std.testing.io, file_path, allocator, .limited(2 * 1024 * 1024));
             try collectTopLevelYamlMethods(methods, contents);
         }
     }
@@ -214,15 +215,15 @@ fn collectMethodsFromSection(
     start_marker: []const u8,
     end_marker: []const u8,
 ) !void {
-    const start = std.mem.indexOf(u8, docs, start_marker) orelse return error.ContractSectionMissing;
-    const end = std.mem.indexOfPos(u8, docs, start + start_marker.len, end_marker) orelse return error.ContractSectionMissing;
+    const start = std.mem.find(u8, docs, start_marker) orelse return error.ContractSectionMissing;
+    const end = std.mem.findPos(u8, docs, start + start_marker.len, end_marker) orelse return error.ContractSectionMissing;
     try collectMethodTokens(methods, docs[start..end]);
 }
 
 fn collectQuotedMethodTokens(methods: *ContractMethodInventory, source: []const u8) !void {
     var cursor: usize = 0;
-    while (std.mem.indexOfScalarPos(u8, source, cursor, '"')) |start| {
-        const end = std.mem.indexOfScalarPos(u8, source, start + 1, '"') orelse return error.MalformedStringLiteral;
+    while (std.mem.findScalarPos(u8, source, cursor, '"')) |start| {
+        const end = std.mem.findScalarPos(u8, source, start + 1, '"') orelse return error.MalformedStringLiteral;
         const text = source[start + 1 .. end];
         if (isConcreteMethodName(text) and !dispatcher.isDeferredMethod(text) and !methods.contains(text)) try methods.put(text, {});
         cursor = end + 1;
@@ -419,25 +420,25 @@ fn contractProbeParams(allocator: std.mem.Allocator, method: []const u8) !?std.j
         return try arrayParams(allocator, &.{.{ .array = std.json.Array.init(allocator) }});
     }
     if (std.mem.eql(u8, method, "engine_exchangeTransitionConfigurationV1")) {
-        var config = std.json.ObjectMap.init(allocator);
-        try config.put("terminalTotalDifficulty", .{ .string = "0x0" });
-        try config.put("terminalBlockHash", hash32Value());
-        try config.put("terminalBlockNumber", .{ .string = "0x0" });
+        var config: std.json.ObjectMap = .empty;
+        try config.put(allocator, "terminalTotalDifficulty", .{ .string = "0x0" });
+        try config.put(allocator, "terminalBlockHash", hash32Value());
+        try config.put(allocator, "terminalBlockNumber", .{ .string = "0x0" });
         return try arrayParams(allocator, &.{.{ .object = config }});
     }
     if (std.mem.eql(u8, method, "engine_getClientVersionV1")) {
-        var client = std.json.ObjectMap.init(allocator);
-        try client.put("code", .{ .string = "CL" });
-        try client.put("name", .{ .string = "probe" });
-        try client.put("version", .{ .string = "v0.0.0" });
-        try client.put("commit", .{ .string = "0x00000000" });
+        var client: std.json.ObjectMap = .empty;
+        try client.put(allocator, "code", .{ .string = "CL" });
+        try client.put(allocator, "name", .{ .string = "probe" });
+        try client.put(allocator, "version", .{ .string = "v0.0.0" });
+        try client.put(allocator, "commit", .{ .string = "0x00000000" });
         return try arrayParams(allocator, &.{.{ .object = client }});
     }
     if (methodIs(method, &.{ "engine_forkchoiceUpdatedV1", "engine_forkchoiceUpdatedV2", "engine_forkchoiceUpdatedV3", "engine_forkchoiceUpdatedV4" })) {
-        var state = std.json.ObjectMap.init(allocator);
-        try state.put("headBlockHash", hash32Value());
-        try state.put("safeBlockHash", hash32Value());
-        try state.put("finalizedBlockHash", hash32Value());
+        var state: std.json.ObjectMap = .empty;
+        try state.put(allocator, "headBlockHash", hash32Value());
+        try state.put(allocator, "safeBlockHash", hash32Value());
+        try state.put(allocator, "finalizedBlockHash", hash32Value());
         return try arrayParams(allocator, &.{.{ .object = state }});
     }
     if (methodIs(method, &.{ "engine_newPayloadV1", "engine_newPayloadV2" })) {
@@ -473,10 +474,10 @@ fn contractProbeParams(allocator: std.mem.Allocator, method: []const u8) !?std.j
         return try arrayParams(allocator, &.{ addressValue(), bytes32Value(), .{ .string = "latest" } });
     }
     if (std.mem.eql(u8, method, "eth_getStorageValues")) {
-        var storage_request = std.json.ObjectMap.init(allocator);
+        var storage_request: std.json.ObjectMap = .empty;
         var slots = std.json.Array.init(allocator);
         try slots.append(bytes32Value());
-        try storage_request.put(managedAddressText(), .{ .array = slots });
+        try storage_request.put(allocator, managedAddressText(), .{ .array = slots });
         return try arrayParams(allocator, &.{ .{ .object = storage_request }, .{ .string = "latest" } });
     }
     if (std.mem.eql(u8, method, "eth_getProof")) {
@@ -510,19 +511,19 @@ fn contractProbeParams(allocator: std.mem.Allocator, method: []const u8) !?std.j
         return try arrayParams(allocator, &.{ try transactionRequestValue(allocator), .{ .string = "latest" } });
     }
     if (std.mem.eql(u8, method, "eth_simulateV1")) {
-        var payload = std.json.ObjectMap.init(allocator);
+        var payload: std.json.ObjectMap = .empty;
         var blocks = std.json.Array.init(allocator);
         try blocks.append(try emptyObjectValue(allocator));
-        try payload.put("blockStateCalls", .{ .array = blocks });
+        try payload.put(allocator, "blockStateCalls", .{ .array = blocks });
         return try arrayParams(allocator, &.{.{ .object = payload }});
     }
     if (std.mem.eql(u8, method, "testing_buildBlockV1")) {
-        var attrs = std.json.ObjectMap.init(allocator);
-        try attrs.put("parentBeaconBlockRoot", bytes32Value());
-        try attrs.put("prevRandao", bytes32Value());
-        try attrs.put("suggestedFeeRecipient", addressValue());
-        try attrs.put("timestamp", .{ .string = "0x1" });
-        try attrs.put("withdrawals", .{ .array = std.json.Array.init(allocator) });
+        var attrs: std.json.ObjectMap = .empty;
+        try attrs.put(allocator, "parentBeaconBlockRoot", bytes32Value());
+        try attrs.put(allocator, "prevRandao", bytes32Value());
+        try attrs.put(allocator, "suggestedFeeRecipient", addressValue());
+        try attrs.put(allocator, "timestamp", .{ .string = "0x1" });
+        try attrs.put(allocator, "withdrawals", .{ .array = std.json.Array.init(allocator) });
         return try arrayParams(allocator, &.{ hash32Value(), .{ .object = attrs }, .{ .array = std.json.Array.init(allocator) }, .{ .string = "0x" } });
     }
     if (std.mem.eql(u8, method, "eth_sendTransaction")) {
@@ -714,27 +715,27 @@ fn arrayParams(allocator: std.mem.Allocator, values: []const std.json.Value) !st
     return .{ .array = array };
 }
 
-fn emptyObjectValue(allocator: std.mem.Allocator) !std.json.Value {
-    return .{ .object = std.json.ObjectMap.init(allocator) };
+fn emptyObjectValue(_: std.mem.Allocator) !std.json.Value {
+    return .{ .object = .empty };
 }
 
 fn transactionRequestValue(allocator: std.mem.Allocator) !std.json.Value {
-    var object = std.json.ObjectMap.init(allocator);
-    try object.put("from", .{ .string = managedAddressText() });
-    try object.put("to", addressValue());
-    try object.put("gas", .{ .string = "0x5208" });
-    try object.put("gasPrice", .{ .string = "0x3b9aca00" });
-    try object.put("value", .{ .string = "0x0" });
-    try object.put("data", .{ .string = "0x" });
+    var object: std.json.ObjectMap = .empty;
+    try object.put(allocator, "from", .{ .string = managedAddressText() });
+    try object.put(allocator, "to", addressValue());
+    try object.put(allocator, "gas", .{ .string = "0x5208" });
+    try object.put(allocator, "gasPrice", .{ .string = "0x3b9aca00" });
+    try object.put(allocator, "value", .{ .string = "0x0" });
+    try object.put(allocator, "data", .{ .string = "0x" });
     return .{ .object = object };
 }
 
 fn accountStateValueForProbe(allocator: std.mem.Allocator) !std.json.Value {
-    var object = std.json.ObjectMap.init(allocator);
-    try object.put("balance", .{ .string = "0x1" });
-    try object.put("nonce", .{ .string = "0x0" });
-    try object.put("code", .{ .string = "0x" });
-    try object.put("storage", try emptyObjectValue(allocator));
+    var object: std.json.ObjectMap = .empty;
+    try object.put(allocator, "balance", .{ .string = "0x1" });
+    try object.put(allocator, "nonce", .{ .string = "0x0" });
+    try object.put(allocator, "code", .{ .string = "0x" });
+    try object.put(allocator, "storage", try emptyObjectValue(allocator));
     return .{ .object = object };
 }
 
@@ -1313,16 +1314,16 @@ test "installed dispatch wiring handles full account get and set" {
     const storage_key = "0x0000000000000000000000000000000000000000000000000000000000000001";
     const storage_value = "0x000000000000000000000000000000000000000000000000000000000000002a";
 
-    var storage = std.json.ObjectMap.init(std.testing.allocator);
-    defer storage.deinit();
-    try storage.put(storage_key, .{ .string = storage_value });
+    var storage: std.json.ObjectMap = .empty;
+    defer storage.deinit(std.testing.allocator);
+    try storage.put(std.testing.allocator, storage_key, .{ .string = storage_value });
 
-    var account = std.json.ObjectMap.init(std.testing.allocator);
-    defer account.deinit();
-    try account.put("balance", .{ .string = "0x2a" });
-    try account.put("nonce", .{ .string = "0x3" });
-    try account.put("code", .{ .string = "0x6001" });
-    try account.put("storage", .{ .object = storage });
+    var account: std.json.ObjectMap = .empty;
+    defer account.deinit(std.testing.allocator);
+    try account.put(std.testing.allocator, "balance", .{ .string = "0x2a" });
+    try account.put(std.testing.allocator, "nonce", .{ .string = "0x3" });
+    try account.put(std.testing.allocator, "code", .{ .string = "0x6001" });
+    try account.put(std.testing.allocator, "storage", .{ .object = storage });
 
     var set_params = std.json.Array.init(std.testing.allocator);
     defer set_params.deinit();
@@ -1615,10 +1616,10 @@ test "installed dispatch wiring removes txpool transactions" {
     var handlers = dispatcher.HandlerRegistry{};
     dispatch_wiring.install(&handlers, &rt);
 
-    const hash_a = [_]u8{0xaa} ** 32;
-    const hash_b = [_]u8{0xbb} ** 32;
-    const hash_c = [_]u8{0xcc} ** 32;
-    const missing_hash = [_]u8{0xdd} ** 32;
+    const hash_a = @as([32]u8, @splat(0xaa));
+    const hash_b = @as([32]u8, @splat(0xbb));
+    const hash_c = @as([32]u8, @splat(0xcc));
+    const missing_hash = @as([32]u8, @splat(0xdd));
     const hash_a_hex = try primitives.Hex.bytesToHex(std.testing.allocator, &hash_a);
     defer std.testing.allocator.free(hash_a_hex);
     const hash_b_hex = try primitives.Hex.bytesToHex(std.testing.allocator, &hash_b);
@@ -1685,8 +1686,8 @@ test "engine_getBlobsV1 returns blob sidecars from txpool" {
 
     var sidecar: tx_encoding.BlobSidecar = undefined;
     @memset(sidecar.blob[0..], 0xab);
-    sidecar.commitment = [_]u8{0x11} ** 48;
-    sidecar.proofs = .{ .blob = [_]u8{0x22} ** 48 };
+    sidecar.commitment = @as([48]u8, @splat(0x11));
+    sidecar.proofs = .{ .blob = @as([48]u8, @splat(0x22)) };
     const versioned_hash = primitives.Blob.commitmentToVersionedHash(sidecar.commitment).bytes;
     const hash_hex = try primitives.Hex.bytesToHex(std.testing.allocator, &versioned_hash);
     defer std.testing.allocator.free(hash_hex);
@@ -1700,7 +1701,7 @@ test "engine_getBlobsV1 returns blob sidecars from txpool" {
         .gas_limit = 21_000,
         .max_fee_per_gas = runtime_mod.DEFAULT_GAS_PRICE,
         .receipt_type = .eip4844,
-        .hash = [_]u8{0x44} ** 32,
+        .hash = @as([32]u8, @splat(0x44)),
         .blob_versioned_hashes = &[_][32]u8{versioned_hash},
         .blob_sidecars = &[_]tx_encoding.BlobSidecar{sidecar},
     });
@@ -1735,14 +1736,14 @@ test "engine_getBlobsV2 and V3 return 128 PeerDAS cell proofs and follow all-or-
     const sidecar = try std.testing.allocator.create(tx_encoding.BlobSidecar);
     defer std.testing.allocator.destroy(sidecar);
     @memset(sidecar.blob[0..], 0xcd);
-    sidecar.commitment = [_]u8{0x21} ** 48;
-    sidecar.proofs = .{ .cells = [_][48]u8{[_]u8{0x31} ** 48} ** tx_encoding.CELLS_PER_EXT_BLOB };
-    sidecar.proofs.cells[127] = [_]u8{0x99} ** 48;
+    sidecar.commitment = @as([48]u8, @splat(0x21));
+    sidecar.proofs = .{ .cells = @as([tx_encoding.CELLS_PER_EXT_BLOB][48]u8, @splat(@as([48]u8, @splat(0x31)))) };
+    sidecar.proofs.cells[127] = @as([48]u8, @splat(0x99));
 
     const versioned_hash = primitives.Blob.commitmentToVersionedHash(sidecar.commitment).bytes;
     const hash_hex = try primitives.Hex.bytesToHex(std.testing.allocator, &versioned_hash);
     defer std.testing.allocator.free(hash_hex);
-    const missing_hash = [_]u8{0x01} ++ [_]u8{0xfe} ** 31;
+    const missing_hash = [_]u8{0x01} ++ @as([31]u8, @splat(0xfe));
     const missing_hex = try primitives.Hex.bytesToHex(std.testing.allocator, &missing_hash);
     defer std.testing.allocator.free(missing_hex);
     const last_proof_hex = try primitives.Hex.bytesToHex(std.testing.allocator, &sidecar.proofs.cells[127]);
@@ -1755,7 +1756,7 @@ test "engine_getBlobsV2 and V3 return 128 PeerDAS cell proofs and follow all-or-
         .gas_limit = 21_000,
         .max_fee_per_gas = runtime_mod.DEFAULT_GAS_PRICE,
         .receipt_type = .eip4844,
-        .hash = [_]u8{0x55} ** 32,
+        .hash = @as([32]u8, @splat(0x55)),
         .blob_versioned_hashes = &[_][32]u8{versioned_hash},
         .blob_sidecars = sidecar[0..1],
     });
@@ -1824,18 +1825,18 @@ test "transaction queries enforce canonical-mined-only and omit nonstandard bloc
     dispatch_wiring.install(&handlers, &rt);
 
     {
-        const unknown_hash = "0x" ++ "00" ** 32;
+        const unknown_hash = "0x" ++ (std.mem.asBytes(&@as([32][2]u8, @splat("00".*))));
         var response = try dispatchOneStringParam(&handlers, "eth_getTransactionByHash", unknown_hash);
         defer response.deinit(allocator);
         try std.testing.expect(response.error_value == null);
         try std.testing.expect(response.result.? == .null);
     }
 
-    var tx = std.json.ObjectMap.init(allocator);
-    defer tx.deinit();
-    try tx.put("from", .{ .string = managedAddressText() });
-    try tx.put("to", .{ .string = target_text });
-    try tx.put("gas", .{ .string = "0x100000" });
+    var tx: std.json.ObjectMap = .empty;
+    defer tx.deinit(allocator);
+    try tx.put(allocator, "from", .{ .string = managedAddressText() });
+    try tx.put(allocator, "to", .{ .string = target_text });
+    try tx.put(allocator, "gas", .{ .string = "0x100000" });
     var send_params = std.json.Array.init(allocator);
     defer send_params.deinit();
     try send_params.append(.{ .object = tx });
@@ -1912,9 +1913,9 @@ test "transaction queries enforce canonical-mined-only and omit nonstandard bloc
     }
 
     {
-        var filter = std.json.ObjectMap.init(allocator);
-        defer filter.deinit();
-        try filter.put("blockHash", .{ .string = block_hash });
+        var filter: std.json.ObjectMap = .empty;
+        defer filter.deinit(allocator);
+        try filter.put(allocator, "blockHash", .{ .string = block_hash });
         var params = std.json.Array.init(allocator);
         defer params.deinit();
         try params.append(.{ .object = filter });
@@ -2025,7 +2026,7 @@ test "installed dispatch wiring maps unsupported methods to method not found" {
 }
 
 fn testCheckpoint(byte: u8) [32]u8 {
-    return [_]u8{byte} ** 32;
+    return @as([32]u8, @splat(byte));
 }
 
 const LightProofFixtureMode = enum {
@@ -2054,7 +2055,7 @@ const LightProofFixture = struct {
         if (self.expected_block_tag) |block_tag| {
             const expected_tail = try std.fmt.allocPrint(allocator, "\"{s}\"]", .{block_tag});
             defer allocator.free(expected_tail);
-            if (std.mem.indexOf(u8, request.params_json, expected_tail) == null) return error.InvalidBlockTag;
+            if (std.mem.find(u8, request.params_json, expected_tail) == null) return error.InvalidBlockTag;
         }
 
         if (self.mode == .malformed) {
@@ -2067,7 +2068,7 @@ const LightProofFixture = struct {
             return try std.fmt.allocPrint(allocator, "\"{s}\"", .{code_hex});
         }
 
-        const has_storage = std.mem.indexOf(u8, request.params_json, ",[\"0x") != null;
+        const has_storage = std.mem.find(u8, request.params_json, ",[\"0x") != null;
         if (has_storage) {
             return std.fmt.allocPrint(
                 allocator,
@@ -2223,9 +2224,9 @@ test "light simulations require a verified head" {
     var rt = try initLightRuntime(null);
     defer rt.deinit();
 
-    var tx = std.json.ObjectMap.init(std.testing.allocator);
-    defer tx.deinit();
-    try tx.put("to", validAddress());
+    var tx: std.json.ObjectMap = .empty;
+    defer tx.deinit(std.testing.allocator);
+    try tx.put(std.testing.allocator, "to", validAddress());
 
     var params = std.json.Array.init(std.testing.allocator);
     defer params.deinit();
@@ -2316,7 +2317,7 @@ test "historical tracing validates its tuple before the light-mode boundary" {
         try params.append(.{ .string = if (std.mem.eql(u8, method, "debug_traceBlockByNumber"))
             "latest"
         else
-            "0x" ++ "00" ** 32 });
+            "0x" ++ (std.mem.asBytes(&@as([32][2]u8, @splat("00".*)))) });
         try expectErrorCode(&light, method, .{ .array = params }, -32010);
     }
 }
@@ -2483,7 +2484,7 @@ test "light mode safe and finalized selectors use distinct heads" {
         &rt,
         .{ .block_number = 10_000, .state_root = primitives.AccountState.EMPTY_TRIE_ROOT },
         .{ .block_number = 9_500, .state_root = primitives.AccountState.EMPTY_TRIE_ROOT },
-        .{ .block_number = 9_000, .state_root = [_]u8{0x42} ** 32 },
+        .{ .block_number = 9_000, .state_root = @as([32]u8, @splat(0x42)) },
     );
 
     {
@@ -2644,7 +2645,7 @@ test "installed dispatch wiring interval mining seals periodically and stops on 
     }
 
     const stopped_head = try rpcBlockNumber(&handlers);
-    std.Thread.sleep(1200 * std.time.ns_per_ms);
+    native_io.sleep(1200 * std.time.ns_per_ms);
     try std.testing.expectEqual(stopped_head, try rpcBlockNumber(&handlers));
 }
 
@@ -2817,10 +2818,10 @@ test "engine forkchoice validates against known canonical blocks" {
     const allocator = arena.allocator();
     const head_text = try hashText(allocator, head.hash);
 
-    var forkchoice = std.json.ObjectMap.init(allocator);
-    try forkchoice.put("headBlockHash", .{ .string = head_text });
-    try forkchoice.put("safeBlockHash", hash32Value());
-    try forkchoice.put("finalizedBlockHash", hash32Value());
+    var forkchoice: std.json.ObjectMap = .empty;
+    try forkchoice.put(allocator, "headBlockHash", .{ .string = head_text });
+    try forkchoice.put(allocator, "safeBlockHash", hash32Value());
+    try forkchoice.put(allocator, "finalizedBlockHash", hash32Value());
 
     var params = std.json.Array.init(allocator);
     try params.append(.{ .object = forkchoice });
@@ -2850,10 +2851,10 @@ test "engine forkchoice reports syncing for unknown head" {
     defer arena.deinit();
     const allocator = arena.allocator();
 
-    var forkchoice = std.json.ObjectMap.init(allocator);
-    try forkchoice.put("headBlockHash", .{ .string = "0x1111111111111111111111111111111111111111111111111111111111111111" });
-    try forkchoice.put("safeBlockHash", hash32Value());
-    try forkchoice.put("finalizedBlockHash", hash32Value());
+    var forkchoice: std.json.ObjectMap = .empty;
+    try forkchoice.put(allocator, "headBlockHash", .{ .string = "0x1111111111111111111111111111111111111111111111111111111111111111" });
+    try forkchoice.put(allocator, "safeBlockHash", hash32Value());
+    try forkchoice.put(allocator, "finalizedBlockHash", hash32Value());
 
     var params = std.json.Array.init(allocator);
     try params.append(.{ .object = forkchoice });
@@ -2899,10 +2900,10 @@ test "engine forkchoice reports invalid for known invalid head" {
     const invalid_head_text = try hashText(allocator, invalid_head.hash);
     const latest_valid_text = try hashText(allocator, genesis_block.hash);
 
-    var forkchoice = std.json.ObjectMap.init(allocator);
-    try forkchoice.put("headBlockHash", .{ .string = invalid_head_text });
-    try forkchoice.put("safeBlockHash", hash32Value());
-    try forkchoice.put("finalizedBlockHash", hash32Value());
+    var forkchoice: std.json.ObjectMap = .empty;
+    try forkchoice.put(allocator, "headBlockHash", .{ .string = invalid_head_text });
+    try forkchoice.put(allocator, "safeBlockHash", hash32Value());
+    try forkchoice.put(allocator, "finalizedBlockHash", hash32Value());
 
     var params = std.json.Array.init(allocator);
     try params.append(.{ .object = forkchoice });
@@ -2934,12 +2935,12 @@ test "engine newPayload stores a locally built payload until forkchoice applies 
     const head = try rt.blockchain.getCanonicalHeadBlock();
     const head_text = try hashText(allocator, head.hash);
 
-    var attrs = std.json.ObjectMap.init(allocator);
-    try attrs.put("timestamp", .{ .string = "0x1" });
-    try attrs.put("prevRandao", hash32Value());
-    try attrs.put("suggestedFeeRecipient", validAddress());
-    try attrs.put("withdrawals", emptyArrayValueForTest(allocator));
-    try attrs.put("parentBeaconBlockRoot", hash32Value());
+    var attrs: std.json.ObjectMap = .empty;
+    try attrs.put(allocator, "timestamp", .{ .string = "0x1" });
+    try attrs.put(allocator, "prevRandao", hash32Value());
+    try attrs.put(allocator, "suggestedFeeRecipient", validAddress());
+    try attrs.put(allocator, "withdrawals", emptyArrayValueForTest(allocator));
+    try attrs.put(allocator, "parentBeaconBlockRoot", hash32Value());
 
     var build_params = std.json.Array.init(allocator);
     try build_params.append(.{ .string = head_text });
@@ -2972,10 +2973,10 @@ test "engine newPayload stores a locally built payload until forkchoice applies 
     try std.testing.expectEqual(@as(u64, 0), rt.head_block_number);
     try std.testing.expect(rt.blockchain.getBlockLocal(imported_hash) != null);
 
-    var forkchoice = std.json.ObjectMap.init(allocator);
-    try forkchoice.put("headBlockHash", .{ .string = try hashText(allocator, imported_hash) });
-    try forkchoice.put("safeBlockHash", hash32Value());
-    try forkchoice.put("finalizedBlockHash", hash32Value());
+    var forkchoice: std.json.ObjectMap = .empty;
+    try forkchoice.put(allocator, "headBlockHash", .{ .string = try hashText(allocator, imported_hash) });
+    try forkchoice.put(allocator, "safeBlockHash", hash32Value());
+    try forkchoice.put(allocator, "finalizedBlockHash", hash32Value());
 
     var forkchoice_params = std.json.Array.init(allocator);
     try forkchoice_params.append(.{ .object = forkchoice });
@@ -3010,8 +3011,8 @@ test "engine forkchoice removes canonicalized payload transactions from txpool" 
         .value = 1,
         .data = &.{},
         .v = 0,
-        .r = [_]u8{0} ** 32,
-        .s = [_]u8{0} ** 32,
+        .r = @as([32]u8, @splat(0)),
+        .s = @as([32]u8, @splat(0)),
     };
     const signed = try tx_encoding.signLegacyTransaction(
         std.testing.allocator,
@@ -3043,12 +3044,12 @@ test "engine forkchoice removes canonicalized payload transactions from txpool" 
     const head = try rt.blockchain.getCanonicalHeadBlock();
     const head_text = try hashText(allocator, head.hash);
 
-    var attrs = std.json.ObjectMap.init(allocator);
-    try attrs.put("timestamp", .{ .string = "0x1" });
-    try attrs.put("prevRandao", hash32Value());
-    try attrs.put("suggestedFeeRecipient", validAddress());
-    try attrs.put("withdrawals", emptyArrayValueForTest(allocator));
-    try attrs.put("parentBeaconBlockRoot", hash32Value());
+    var attrs: std.json.ObjectMap = .empty;
+    try attrs.put(allocator, "timestamp", .{ .string = "0x1" });
+    try attrs.put(allocator, "prevRandao", hash32Value());
+    try attrs.put(allocator, "suggestedFeeRecipient", validAddress());
+    try attrs.put(allocator, "withdrawals", emptyArrayValueForTest(allocator));
+    try attrs.put(allocator, "parentBeaconBlockRoot", hash32Value());
 
     var build_params = std.json.Array.init(allocator);
     try build_params.append(.{ .string = head_text });
@@ -3078,10 +3079,10 @@ test "engine forkchoice removes canonicalized payload transactions from txpool" 
     try std.testing.expect(new_payload_response.error_value == null);
     try std.testing.expectEqual(@as(usize, 1), rt.pool.items().len);
 
-    var forkchoice = std.json.ObjectMap.init(allocator);
-    try forkchoice.put("headBlockHash", .{ .string = try hashText(allocator, imported_hash) });
-    try forkchoice.put("safeBlockHash", hash32Value());
-    try forkchoice.put("finalizedBlockHash", hash32Value());
+    var forkchoice: std.json.ObjectMap = .empty;
+    try forkchoice.put(allocator, "headBlockHash", .{ .string = try hashText(allocator, imported_hash) });
+    try forkchoice.put(allocator, "safeBlockHash", hash32Value());
+    try forkchoice.put(allocator, "finalizedBlockHash", hash32Value());
 
     var forkchoice_params = std.json.Array.init(allocator);
     try forkchoice_params.append(.{ .object = forkchoice });
@@ -3109,17 +3110,17 @@ test "engine forkchoice payload attributes produce getPayload result" {
     const head = try rt.blockchain.getCanonicalHeadBlock();
     const head_text = try hashText(allocator, head.hash);
 
-    var forkchoice = std.json.ObjectMap.init(allocator);
-    try forkchoice.put("headBlockHash", .{ .string = head_text });
-    try forkchoice.put("safeBlockHash", hash32Value());
-    try forkchoice.put("finalizedBlockHash", hash32Value());
+    var forkchoice: std.json.ObjectMap = .empty;
+    try forkchoice.put(allocator, "headBlockHash", .{ .string = head_text });
+    try forkchoice.put(allocator, "safeBlockHash", hash32Value());
+    try forkchoice.put(allocator, "finalizedBlockHash", hash32Value());
 
-    var attrs = std.json.ObjectMap.init(allocator);
-    try attrs.put("timestamp", .{ .string = "0x1" });
-    try attrs.put("prevRandao", hash32Value());
-    try attrs.put("suggestedFeeRecipient", validAddress());
-    try attrs.put("withdrawals", emptyArrayValueForTest(allocator));
-    try attrs.put("parentBeaconBlockRoot", hash32Value());
+    var attrs: std.json.ObjectMap = .empty;
+    try attrs.put(allocator, "timestamp", .{ .string = "0x1" });
+    try attrs.put(allocator, "prevRandao", hash32Value());
+    try attrs.put(allocator, "suggestedFeeRecipient", validAddress());
+    try attrs.put(allocator, "withdrawals", emptyArrayValueForTest(allocator));
+    try attrs.put(allocator, "parentBeaconBlockRoot", hash32Value());
 
     var forkchoice_params = std.json.Array.init(allocator);
     try forkchoice_params.append(.{ .object = forkchoice });
@@ -3225,9 +3226,9 @@ test "installed dispatch wiring rejects structurally invalid fork URLs" {
     }
 
     {
-        var cfg_obj = std.json.ObjectMap.init(std.testing.allocator);
-        defer cfg_obj.deinit();
-        try cfg_obj.put("url", .{ .string = "http://" });
+        var cfg_obj: std.json.ObjectMap = .empty;
+        defer cfg_obj.deinit(std.testing.allocator);
+        try cfg_obj.put(std.testing.allocator, "url", .{ .string = "http://" });
 
         var params = std.json.Array.init(std.testing.allocator);
         defer params.deinit();
@@ -3401,11 +3402,11 @@ fn installConsoleLogCaller(rt: *runtime_mod.NodeRuntime, comptime call_opcode: u
 }
 
 fn dispatchCallToForTest(rt: *runtime_mod.NodeRuntime, method: []const u8, to: []const u8, data: ?[]const u8) !jsonrpc.envelope.ResponseEnvelope {
-    var tx = std.json.ObjectMap.init(std.testing.allocator);
-    defer tx.deinit();
-    try tx.put("from", .{ .string = managedAddressText() });
-    try tx.put("to", .{ .string = to });
-    if (data) |bytes| try tx.put("data", .{ .string = bytes });
+    var tx: std.json.ObjectMap = .empty;
+    defer tx.deinit(std.testing.allocator);
+    try tx.put(std.testing.allocator, "from", .{ .string = managedAddressText() });
+    try tx.put(std.testing.allocator, "to", .{ .string = to });
+    if (data) |bytes| try tx.put(std.testing.allocator, "data", .{ .string = bytes });
 
     var params = std.json.Array.init(std.testing.allocator);
     defer params.deinit();
@@ -3487,11 +3488,11 @@ test "tevm_drainConsoleLogs records console calldata from a mined eth_sendTransa
     defer rt.deinit();
     try installConsoleLogCaller(&rt, 0xfa);
 
-    var tx = std.json.ObjectMap.init(std.testing.allocator);
-    defer tx.deinit();
-    try tx.put("from", .{ .string = managedAddressText() });
-    try tx.put("to", .{ .string = CONSOLE_CALLER_ADDRESS_TEXT });
-    try tx.put("gas", .{ .string = "0x186a0" });
+    var tx: std.json.ObjectMap = .empty;
+    defer tx.deinit(std.testing.allocator);
+    try tx.put(std.testing.allocator, "from", .{ .string = managedAddressText() });
+    try tx.put(std.testing.allocator, "to", .{ .string = CONSOLE_CALLER_ADDRESS_TEXT });
+    try tx.put(std.testing.allocator, "gas", .{ .string = "0x186a0" });
 
     var params = std.json.Array.init(std.testing.allocator);
     defer params.deinit();
@@ -3546,14 +3547,14 @@ test "eth_config returns current fork config with null next and last on the defa
 }
 
 fn transitionConfigParams(allocator: std.mem.Allocator, extra_nested: bool) !std.json.Value {
-    var config = std.json.ObjectMap.init(allocator);
-    try config.put("terminalTotalDifficulty", .{ .string = "0xc70d815d562d3cfa955" });
-    try config.put("terminalBlockHash", hash32Value());
-    try config.put("terminalBlockNumber", .{ .string = "0x0" });
+    var config: std.json.ObjectMap = .empty;
+    try config.put(allocator, "terminalTotalDifficulty", .{ .string = "0xc70d815d562d3cfa955" });
+    try config.put(allocator, "terminalBlockHash", hash32Value());
+    try config.put(allocator, "terminalBlockNumber", .{ .string = "0x0" });
     if (extra_nested) {
-        var nested = std.json.ObjectMap.init(allocator);
-        try nested.put("deep", .{ .array = std.json.Array.init(allocator) });
-        try config.put("extra", .{ .object = nested });
+        var nested: std.json.ObjectMap = .empty;
+        try nested.put(allocator, "deep", .{ .array = std.json.Array.init(allocator) });
+        try config.put(allocator, "extra", .{ .object = nested });
     }
     return arrayParams(allocator, &.{.{ .object = config }});
 }
@@ -3670,12 +3671,12 @@ test "testing_buildBlockV1 on genesis reports the requested parent hash" {
     const head = try rt.blockchain.getCanonicalHeadBlock();
     const head_text = try hashText(allocator, head.hash);
 
-    var attrs = std.json.ObjectMap.init(allocator);
-    try attrs.put("timestamp", .{ .string = "0x1" });
-    try attrs.put("prevRandao", hash32Value());
-    try attrs.put("suggestedFeeRecipient", validAddress());
-    try attrs.put("withdrawals", emptyArrayValueForTest(allocator));
-    try attrs.put("parentBeaconBlockRoot", hash32Value());
+    var attrs: std.json.ObjectMap = .empty;
+    try attrs.put(allocator, "timestamp", .{ .string = "0x1" });
+    try attrs.put(allocator, "prevRandao", hash32Value());
+    try attrs.put(allocator, "suggestedFeeRecipient", validAddress());
+    try attrs.put(allocator, "withdrawals", emptyArrayValueForTest(allocator));
+    try attrs.put(allocator, "parentBeaconBlockRoot", hash32Value());
     const params = try arrayParams(allocator, &.{ .{ .string = head_text }, .{ .object = attrs }, .null, .{ .string = "0x" } });
 
     var response = try dispatchForTest(&rt, "testing_buildBlockV1", params);
@@ -3693,7 +3694,7 @@ test "engineBlockRlpSize counts the Prague requests_hash header field" {
     header.withdrawals_root = primitives.BlockHeader.EMPTY_WITHDRAWALS_ROOT;
     header.blob_gas_used = 0;
     header.excess_blob_gas = 0;
-    header.parent_beacon_block_root = [_]u8{0} ** 32;
+    header.parent_beacon_block_root = @as([32]u8, @splat(0));
     const body = primitives.BlockBody.BlockBody{
         .transactions = &.{},
         .ommers = &.{},
@@ -3701,7 +3702,7 @@ test "engineBlockRlpSize counts the Prague requests_hash header field" {
     };
 
     const without = try dispatch_wiring.engineBlockRlpSize(std.testing.allocator, &header, &body, null);
-    const with = try dispatch_wiring.engineBlockRlpSize(std.testing.allocator, &header, &body, [_]u8{0x11} ** 32);
+    const with = try dispatch_wiring.engineBlockRlpSize(std.testing.allocator, &header, &body, @as([32]u8, @splat(0x11)));
     try std.testing.expectEqual(without + 33, with);
 
     const block = try primitives.Block.from(&header, &body, std.testing.allocator);
@@ -3730,9 +3731,9 @@ test "loadState JSON depth scan ignores brackets inside strings" {
     try std.testing.expect(!dispatch_wiring.jsonNestingDepthWithin("{\"a\":[[1]]}", 2));
     try std.testing.expect(dispatch_wiring.jsonNestingDepthWithin("{\"a\":\"[[[[[[\\\"[[[\"}", 1));
 
-    const deep = "[" ** (dispatch_wiring.MAX_LOAD_STATE_JSON_DEPTH + 1) ++ "]" ** (dispatch_wiring.MAX_LOAD_STATE_JSON_DEPTH + 1);
+    const deep = (&@as([(dispatch_wiring.MAX_LOAD_STATE_JSON_DEPTH + 1)]u8, @splat("["[0]))) ++ (&@as([(dispatch_wiring.MAX_LOAD_STATE_JSON_DEPTH + 1)]u8, @splat("]"[0])));
     try std.testing.expect(!dispatch_wiring.jsonNestingDepthWithin(deep, dispatch_wiring.MAX_LOAD_STATE_JSON_DEPTH));
-    const at_limit = "[" ** dispatch_wiring.MAX_LOAD_STATE_JSON_DEPTH ++ "]" ** dispatch_wiring.MAX_LOAD_STATE_JSON_DEPTH;
+    const at_limit = (&@as([dispatch_wiring.MAX_LOAD_STATE_JSON_DEPTH]u8, @splat("["[0]))) ++ (&@as([dispatch_wiring.MAX_LOAD_STATE_JSON_DEPTH]u8, @splat("]"[0])));
     try std.testing.expect(dispatch_wiring.jsonNestingDepthWithin(at_limit, dispatch_wiring.MAX_LOAD_STATE_JSON_DEPTH));
 }
 
@@ -3772,29 +3773,29 @@ test "engine_newPayloadV3 returns INVALID status for undecodable transaction" {
     defer arena.deinit();
     const allocator = arena.allocator();
 
-    const bloom_hex = "0x" ++ "00" ** 256;
+    const bloom_hex = "0x" ++ (std.mem.asBytes(&@as([256][2]u8, @splat("00".*))));
 
-    var payload_obj = std.json.ObjectMap.init(allocator);
-    try payload_obj.put("parentHash", hash32Value());
-    try payload_obj.put("feeRecipient", validAddress());
-    try payload_obj.put("stateRoot", hash32Value());
-    try payload_obj.put("receiptsRoot", hash32Value());
-    try payload_obj.put("logsBloom", .{ .string = bloom_hex });
-    try payload_obj.put("prevRandao", hash32Value());
-    try payload_obj.put("blockNumber", .{ .string = "0x1" });
-    try payload_obj.put("gasLimit", .{ .string = "0x1000000" });
-    try payload_obj.put("gasUsed", .{ .string = "0x0" });
-    try payload_obj.put("timestamp", .{ .string = "0x1" });
-    try payload_obj.put("extraData", .{ .string = "0x" });
-    try payload_obj.put("baseFeePerGas", .{ .string = "0x1" });
-    try payload_obj.put("blockHash", hash32Value());
-    try payload_obj.put("blobGasUsed", .{ .string = "0x0" });
-    try payload_obj.put("excessBlobGas", .{ .string = "0x0" });
-    try payload_obj.put("withdrawals", emptyArrayValueForTest(allocator));
+    var payload_obj: std.json.ObjectMap = .empty;
+    try payload_obj.put(allocator, "parentHash", hash32Value());
+    try payload_obj.put(allocator, "feeRecipient", validAddress());
+    try payload_obj.put(allocator, "stateRoot", hash32Value());
+    try payload_obj.put(allocator, "receiptsRoot", hash32Value());
+    try payload_obj.put(allocator, "logsBloom", .{ .string = bloom_hex });
+    try payload_obj.put(allocator, "prevRandao", hash32Value());
+    try payload_obj.put(allocator, "blockNumber", .{ .string = "0x1" });
+    try payload_obj.put(allocator, "gasLimit", .{ .string = "0x1000000" });
+    try payload_obj.put(allocator, "gasUsed", .{ .string = "0x0" });
+    try payload_obj.put(allocator, "timestamp", .{ .string = "0x1" });
+    try payload_obj.put(allocator, "extraData", .{ .string = "0x" });
+    try payload_obj.put(allocator, "baseFeePerGas", .{ .string = "0x1" });
+    try payload_obj.put(allocator, "blockHash", hash32Value());
+    try payload_obj.put(allocator, "blobGasUsed", .{ .string = "0x0" });
+    try payload_obj.put(allocator, "excessBlobGas", .{ .string = "0x0" });
+    try payload_obj.put(allocator, "withdrawals", emptyArrayValueForTest(allocator));
 
     var txs = std.json.Array.init(allocator);
     try txs.append(.{ .string = "0xdeadbeef" });
-    try payload_obj.put("transactions", .{ .array = txs });
+    try payload_obj.put(allocator, "transactions", .{ .array = txs });
 
     const expected_hashes = std.json.Array.init(allocator);
 
@@ -3821,7 +3822,7 @@ test "anvil_loadState rejects JSON nested beyond the depth limit" {
     try rt.setBalance(existing, 9);
 
     const depth = dispatch_wiring.MAX_LOAD_STATE_JSON_DEPTH + 8;
-    const deep_json = "{\"version\":1,\"accounts\":{},\"x\":" ++ "[" ** depth ++ "]" ** depth ++ "}";
+    const deep_json = "{\"version\":1,\"accounts\":{},\"x\":" ++ (&@as([depth]u8, @splat("["[0]))) ++ (&@as([depth]u8, @splat("]"[0]))) ++ "}";
     const hex = try std.fmt.allocPrint(std.testing.allocator, "0x{x}", .{deep_json});
     defer std.testing.allocator.free(hex);
 

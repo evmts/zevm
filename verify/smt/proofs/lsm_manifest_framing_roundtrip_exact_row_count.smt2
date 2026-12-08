@@ -8,10 +8,10 @@
 ;; Method  : assert hypotheses and NOT(claim). Expected `unsat`: no
 ;;           counterexample exists over the full bit-precise input space.
 ;; Modeled Zig source:
-;; --- src/lsm/manifest.zig:49 (read)
-;;   | pub fn read(allocator: std.mem.Allocator, dir: std.fs.Dir) !Manifest {
+;; --- src/lsm/manifest.zig:50 (read)
+;;   | pub fn read(allocator: std.mem.Allocator, dir: std.Io.Dir) !Manifest {
 ;;   |     if (!try exists(dir)) return .{};
-;;   |     const bytes = try dir.readFileAlloc(allocator, file_name, max_bytes);
+;;   |     const bytes = try dir.readFileAlloc(native_io.handle(), file_name, allocator, .limited(max_bytes + 1));
 ;;   |     defer allocator.free(bytes);
 ;;   |     const body = try block.checked(bytes);
 ;;   |     const header = try block.load(Header, body);
@@ -25,10 +25,10 @@
 ;;   |     }
 ;;   |     return .{ .header = header, .rows = rows };
 ;;   | }
-;; --- src/lsm/manifest.zig:67 (write)
+;; --- src/lsm/manifest.zig:68 (write)
 ;;   | pub fn write(store: *const native_flat_kv.NativeFlatKv, flushed_seq: u64) !void {
 ;;   |     const header = Header{ .next_table_id = store.next_table_id.load(.acquire), .flushed_seq = flushed_seq };
-;;   |     var bytes = std.ArrayList(u8){};
+;;   |     var bytes: std.ArrayList(u8) = .empty;
 ;;   |     defer bytes.deinit(store.allocator);
 ;;   |     try bytes.appendSlice(store.allocator, std.mem.asBytes(&header));
 ;;   |     for (store.columns, 0..) |state, column| {
@@ -40,12 +40,12 @@
 ;;   |     }
 ;;   |     try bytes.appendSlice(store.allocator, std.mem.asBytes(&block.crc(bytes.items)));
 ;;   |     {
-;;   |         const tmp = try store.dir.createFile(tmp_name, .{});
-;;   |         defer tmp.close();
-;;   |         try tmp.writeAll(bytes.items);
+;;   |         const tmp = try store.dir.createFile(native_io.handle(), tmp_name, .{});
+;;   |         defer tmp.close(native_io.handle());
+;;   |         try tmp.writeStreamingAll(native_io.handle(), bytes.items);
 ;;   |         try durable.syncFile(tmp, store.options.full_sync);
 ;;   |     }
-;;   |     try store.dir.rename(tmp_name, file_name);
+;;   |     try store.dir.rename(tmp_name, store.dir, file_name, native_io.handle());
 ;;   |     try durable.syncDir(store.dir);
 ;;   | }
 ;; ==========================================================================

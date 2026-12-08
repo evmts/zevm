@@ -1,6 +1,7 @@
 //! Stateful differential & corruption fuzz suite for `DiskChainStore`,
 //! `runtime_full_queries`, and `full_chain_fallback` 2048-bit log bloom filters.
 const std = @import("std");
+const byte_input = @import("byte_input.zig");
 const primitives = @import("primitives");
 const kv_mod = @import("../platform/kv.zig");
 const chainstore = @import("../chainstore/root.zig");
@@ -12,7 +13,7 @@ const log_index = @import("../log_index.zig");
 const max_blocks = 12;
 
 fn makeHash(seed: u64, tag: u8) [32]u8 {
-    var out = [_]u8{0} ** 32;
+    var out = @as([32]u8, @splat(0));
     std.mem.writeInt(u64, out[0..8], seed, .big);
     out[31] = tag;
     return out;
@@ -29,8 +30,8 @@ pub fn runChainStoreReorgModel(allocator: std.mem.Allocator, input: []const u8) 
     var store = try chainstore.DiskChainStore.open(allocator, mem.backend());
     defer store.deinit();
 
-    var canon_hashes = [_]?[32]u8{null} ** max_blocks;
-    var canon_txs = [_]?[32]u8{null} ** max_blocks;
+    var canon_hashes = @as([max_blocks]?[32]u8, @splat(null));
+    var canon_txs = @as([max_blocks]?[32]u8, @splat(null));
     var head_num: ?u64 = null;
 
     var pos: usize = 0;
@@ -44,7 +45,7 @@ pub fn runChainStoreReorgModel(allocator: std.mem.Allocator, input: []const u8) 
         const bhash = makeHash(num * 16 + branch_tag + 1, 0xb1);
         const tx_hash = makeHash(num * 16 + branch_tag + 1, 0x7a);
 
-        var bloom = [_]u8{0} ** 256;
+        var bloom = @as([256]u8, @splat(0));
         bloom[num % 256] = branch_tag + 1;
 
         var hdr: [4]u8 = undefined;
@@ -205,7 +206,7 @@ pub fn runLogBloomSoundness(_: std.mem.Allocator, input: []const u8) !void {
     const addr = primitives.Address{ .bytes = input[0..20].* };
     const topic0: [32]u8 = input[20..52].*;
 
-    var bloom = [_]u8{0} ** 256;
+    var bloom = @as([256]u8, @splat(0));
     bloomAdd(&bloom, &addr.bytes);
     bloomAdd(&bloom, &topic0);
 
@@ -220,7 +221,7 @@ pub fn runLogBloomSoundness(_: std.mem.Allocator, input: []const u8) !void {
     }));
 
     // Empty bloom MUST reject any non-empty address filter!
-    const zero_bloom = [_]u8{0} ** 256;
+    const zero_bloom = @as([256]u8, @splat(0));
     try std.testing.expect(!full_fallback.bloomMatchesFilter(&zero_bloom, .{ .addresses = &.{addr} }));
     try std.testing.expect(!full_fallback.bloomMatchesFilter(&zero_bloom, .{ .topics = &topics }));
     try std.testing.expect(full_fallback.bloomMatchesFilter(&zero_bloom, log_index.LogFilter{}));
@@ -250,7 +251,7 @@ pub fn runBodyAndReceiptCodec(allocator: std.mem.Allocator, input: []const u8) !
     const w_count: usize = input[0] % 4;
     var withdrawals: [4]primitives.BlockBody.Withdrawal = undefined;
     for (0..w_count) |i| {
-        var wb = [_]u8{0} ** 20;
+        var wb = @as([20]u8, @splat(0));
         wb[0] = input[(1 + i) % input.len];
         withdrawals[i] = .{
             .index = i,
@@ -336,13 +337,13 @@ pub fn runCorruptChainStoreFailClosed(allocator: std.mem.Allocator, input: []con
     const payload = input[0..@min(input.len, 128)];
     try b.write(&.{
         .{ .column = .meta, .key = "chain.head", .value = payload },
-        .{ .column = .tx_index, .key = &([_]u8{0x42} ** 32), .value = payload },
+        .{ .column = .tx_index, .key = &(@as([32]u8, @splat(0x42))), .value = payload },
     }, false);
 
     if (chainstore.DiskChainStore.open(allocator, b)) |*opened| {
         var s = opened.*;
         defer s.deinit();
-        _ = s.getTxLocation([_]u8{0x42} ** 32) catch |err| switch (err) {
+        _ = s.getTxLocation(@as([32]u8, @splat(0x42))) catch |err| switch (err) {
             error.OutOfMemory => return err,
             else => {},
         };
@@ -357,7 +358,7 @@ pub fn runCorruptChainStoreFailClosed(allocator: std.mem.Allocator, input: []con
 // ---------------------------------------------------------------------------
 
 test "fuzz: DiskChainStore stateful putBlock, promoteCanonicalChain, reorgs, and tx_index vs ReferenceChain" {
-    try std.testing.fuzz({}, struct {
+    try byte_input.fuzz({}, struct {
         fn f(_: void, input: []const u8) !void {
             try runChainStoreReorgModel(std.testing.allocator, input);
         }
@@ -365,7 +366,7 @@ test "fuzz: DiskChainStore stateful putBlock, promoteCanonicalChain, reorgs, and
 }
 
 test "fuzz: DiskChainStore forkchoice head/safe/finalized persistence across reopen" {
-    try std.testing.fuzz({}, struct {
+    try byte_input.fuzz({}, struct {
         fn f(_: void, input: []const u8) !void {
             try runForkchoiceReopen(std.testing.allocator, input);
         }
@@ -373,15 +374,15 @@ test "fuzz: DiskChainStore forkchoice head/safe/finalized persistence across reo
 }
 
 test "fuzz: DiskChainStore log_blooms storage and eth_getLogs 2048-bit bloom filter soundness" {
-    try std.testing.fuzz({}, struct {
+    try byte_input.fuzz({}, struct {
         fn f(_: void, input: []const u8) !void {
             try runLogBloomSoundness(std.testing.allocator, input);
         }
-    }.f, .{ .corpus = &.{ "", "\xaa" ** 20 ++ "\xbb" ** 32 } });
+    }.f, .{ .corpus = &.{ "", (&@as([20]u8, @splat("\xaa"[0]))) ++ (&@as([32]u8, @splat("\xbb"[0]))) } });
 }
 
 test "fuzz: DiskChainStore runtime_full_queries body RLP and receipt lossless round-trip" {
-    try std.testing.fuzz({}, struct {
+    try byte_input.fuzz({}, struct {
         fn f(_: void, input: []const u8) !void {
             try runBodyAndReceiptCodec(std.testing.allocator, input);
         }
@@ -389,7 +390,7 @@ test "fuzz: DiskChainStore runtime_full_queries body RLP and receipt lossless ro
 }
 
 test "fuzz: DiskChainStore fillRecentCanonicalHashes BLOCKHASH window across reorgs" {
-    try std.testing.fuzz({}, struct {
+    try byte_input.fuzz({}, struct {
         fn f(_: void, input: []const u8) !void {
             try runBlockhashWindow(std.testing.allocator, input);
         }
@@ -397,9 +398,9 @@ test "fuzz: DiskChainStore fillRecentCanonicalHashes BLOCKHASH window across reo
 }
 
 test "fuzz: DiskChainStore corrupt meta and header records fail closed without leaks" {
-    try std.testing.fuzz({}, struct {
+    try byte_input.fuzz({}, struct {
         fn f(_: void, input: []const u8) !void {
             try runCorruptChainStoreFailClosed(std.testing.allocator, input);
         }
-    }.f, .{ .corpus = &.{ "", "\x00" ** 40, "\xff" ** 12 } });
+    }.f, .{ .corpus = &.{ "", (&@as([40]u8, @splat("\x00"[0]))), (&@as([12]u8, @splat("\xff"[0]))) } });
 }

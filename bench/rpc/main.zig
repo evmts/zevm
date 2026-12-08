@@ -13,10 +13,10 @@ fn dispatchJson(
     std.mem.doNotOptimizeAway(&resp.status);
 }
 
-pub fn main() !void {
+pub fn main(init: std.process.Init.Minimal) !void {
     const allocator = std.heap.smp_allocator;
 
-    const cfg = try harness.parseArgs(allocator, "rpc");
+    const cfg = try harness.parseArgs(allocator, init.args, "rpc");
     zevm.log.init(.err);
     var runner = harness.Runner.init(allocator, cfg);
     defer runner.deinit();
@@ -79,7 +79,7 @@ pub fn main() !void {
         const req_logs = "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"eth_getLogs\",\"params\":[{\"fromBlock\":\"0x0\",\"toBlock\":\"latest\"}]}";
 
         // Build 20-request JSON-RPC batch
-        var batch_buf = std.ArrayList(u8){};
+        var batch_buf: std.ArrayList(u8) = .empty;
         defer batch_buf.deinit(allocator);
         try batch_buf.append(allocator, '[');
         for (0..20) |i| {

@@ -142,7 +142,7 @@ test "--fork-follow counts as a trusted-only flag and part of the fork unit" {
 }
 
 test "usage documents --fork-follow" {
-    try std.testing.expect(std.mem.indexOf(u8, cli.usage, "--fork-follow") != null);
+    try std.testing.expect(std.mem.find(u8, cli.usage, "--fork-follow") != null);
 }
 
 test "parse --history-retention accepts a block count or all" {
@@ -152,7 +152,7 @@ test "parse --history-retention accepts a block count or all" {
     const archive = try cli.parse(&[_][]const u8{ "--history-retention", "all" });
     try std.testing.expectEqual(@as(?u64, std.math.maxInt(u64)), archive.history_retention);
     try std.testing.expectError(error.InvalidFlagValue, cli.parse(&[_][]const u8{ "--history-retention", "many" }));
-    try std.testing.expect(std.mem.indexOf(u8, cli.usage, "--history-retention") != null);
+    try std.testing.expect(std.mem.find(u8, cli.usage, "--history-retention") != null);
 }
 
 test "parse reads --snap and --fork-policy as trusted P2P flags" {
@@ -197,5 +197,5 @@ test "parse reads --storage-engine flat_lsm and legacy_disk" {
 
     try std.testing.expectError(error.InvalidFlagValue, cli.parse(&[_][]const u8{ "--storage-engine", "rocksdb" }));
     try std.testing.expectError(error.MissingFlagValue, cli.parse(&[_][]const u8{"--storage-engine"}));
-    try std.testing.expect(std.mem.indexOf(u8, cli.usage, "--storage-engine") != null);
+    try std.testing.expect(std.mem.find(u8, cli.usage, "--storage-engine") != null);
 }

@@ -1,4 +1,6 @@
 const std = @import("std");
+const native_net = @import("../platform/native/net.zig");
+const byte_input = @import("byte_input.zig");
 const jsonrpc = @import("jsonrpc");
 const parse = @import("../rpc/parse.zig");
 const dispatcher = @import("../rpc/dispatcher.zig");
@@ -339,11 +341,11 @@ test "property: fragmented HTTP heads fit up to and including the receive buffer
 
 // Half-close after the complete request, then collect the entire small response.
 fn checkWire(listener: *const server.TestListener, bytes: []const u8, expected: ?std.http.Status) !void {
-    const stream = try std.net.tcpConnectToAddress(listener.address());
+    const stream = try native_net.tcpConnectToAddress(listener.address());
     defer stream.close();
     try stream.writeAll(bytes);
-    std.posix.shutdown(stream.handle, .send) catch |err| switch (err) {
-        error.SocketNotConnected, error.ConnectionResetByPeer => {},
+    native_net.shutdown(stream.handle, .send) catch |err| switch (err) {
+        error.SocketUnconnected, error.ConnectionResetByPeer => {},
         else => return err,
     };
     var buf: [1024]u8 = undefined;
@@ -358,7 +360,7 @@ fn checkWire(listener: *const server.TestListener, bytes: []const u8, expected: 
     }
     const status = expected orelse return std.testing.expectEqual(@as(usize, 0), used);
     if (used == buf.len) return error.ResponseTooLong;
-    const end = std.mem.indexOf(u8, buf[0..used], "\r\n\r\n") orelse return error.MissingResponseHead;
+    const end = std.mem.find(u8, buf[0..used], "\r\n\r\n") orelse return error.MissingResponseHead;
     const head = try std.http.Client.Response.Head.parse(buf[0 .. end + 4]);
     try std.testing.expectEqual(status, head.status);
     if (head.content_length) |length| try std.testing.expectEqual(@as(u64, 0), length);
@@ -381,7 +383,7 @@ test "listener applies an inclusive decoded body limit to fixed and chunked fram
     var listener = try server.TestListener.initWithLimits(std.testing.allocator, "127.0.0.1", &handlers, .{ .max_request_body_bytes = limit });
     defer listener.deinit();
     try listener.start();
-    var body = [_]u8{' '} ** (limit + 1);
+    var body = @as([(limit + 1)]u8, @splat(' '));
     @memcpy(body[0..notification.len], notification);
     // Run the below/above controls for both framings before testing equality.
     for ([_]usize{ limit - 1, limit + 1, limit }) |len| {
@@ -483,7 +485,7 @@ fn fuzzParsers(_: void, input: []const u8) anyerror!void {
 }
 
 test "fuzz: RPC parsers on raw bytes and decoded JSON values" {
-    try std.testing.fuzz({}, fuzzParsers, .{ .corpus = &.{
+    try byte_input.fuzz({}, fuzzParsers, .{ .corpus = &.{
         "\x00\xff0x",
         "0x",
         "0x0",
@@ -491,9 +493,9 @@ test "fuzz: RPC parsers on raw bytes and decoded JSON values" {
         "0x00",
         "0xff",
         "0x10000000000000000",
-        "0x1" ++ "0" ** 64,
-        "\"0x" ++ "aF" ** 20 ++ "\"",
-        "\"0x" ++ "B1" ** 32 ++ "\"",
+        "0x1" ++ (&@as([64]u8, @splat("0"[0]))),
+        "\"0x" ++ (std.mem.asBytes(&@as([20][2]u8, @splat("aF".*)))) ++ "\"",
+        "\"0x" ++ (std.mem.asBytes(&@as([32][2]u8, @splat("B1".*)))) ++ "\"",
         "[null,true,42,-1,2.5,18446744073709551616,\"\\u0030xFf\",\"0x123\"]",
         "{\"first\":\"earliest\",\"head\":\"latest\",\"next\":\"pending\",\"safe\":\"safe\",\"final\":\"finalized\"}",
     } });
@@ -537,7 +539,7 @@ fn fuzzDispatch(_: void, input: []const u8) anyerror!void {
 }
 
 test "fuzz: dispatcher and serialized JSON-RPC responses agree" {
-    try std.testing.fuzz({}, fuzzDispatch, .{ .corpus = &.{
+    try byte_input.fuzz({}, fuzzDispatch, .{ .corpus = &.{
         "{",
         "\xff",
         "[]",

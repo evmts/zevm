@@ -162,7 +162,7 @@ pub fn handleEthGetStorageValuesValue(
     };
     if (requests.count() == 0) return error.InvalidParams;
 
-    var result = std.json.ObjectMap.init(allocator);
+    var result: std.json.ObjectMap = .empty;
     errdefer {
         var cleanup = std.json.Value{ .object = result };
         deinitJsonValue(allocator, &cleanup);
@@ -190,7 +190,7 @@ pub fn handleEthGetStorageValuesValue(
 
         const owned_key = try allocator.dupe(u8, entry.key_ptr.*);
         errdefer allocator.free(owned_key);
-        try result.put(owned_key, .{ .array = values });
+        try result.put(allocator, owned_key, .{ .array = values });
     }
 
     return .{ .object = result };
@@ -222,11 +222,11 @@ pub fn handleEthGetProofValue(
     const nonce = try read_state.getNonce(address);
     const code = try read_state.getCode(address);
     const exists = accountExistsInState(read_state, address, balance, nonce, code);
-    const zero_hash = [_]u8{0} ** 32;
+    const zero_hash = @as([32]u8, @splat(0));
     const code_hash = if (exists) codeHash(code) else zero_hash;
     const storage_hash = if (exists) try block_builder.computeStorageRoot(allocator, read_state, address) else zero_hash;
 
-    var obj = std.json.ObjectMap.init(allocator);
+    var obj: std.json.ObjectMap = .empty;
     errdefer {
         var cleanup = std.json.Value{ .object = obj };
         deinitJsonValue(allocator, &cleanup);
@@ -430,7 +430,7 @@ pub fn handleEthFeeHistoryValue(
 ) !std.json.Value {
     const range = try resolveFeeHistoryRange(rt, params);
 
-    var obj = std.json.ObjectMap.init(allocator);
+    var obj: std.json.ObjectMap = .empty;
     errdefer {
         var cleanup = std.json.Value{ .object = obj };
         deinitJsonValue(allocator, &cleanup);
@@ -456,8 +456,8 @@ pub fn handleEthSyncing(
     if (rt.fork_config) |fork| {
         if (fork.block_number) |highest| {
             if (highest > rt.head_block_number) {
-                var obj = std.json.ObjectMap.init(allocator);
-                errdefer obj.deinit();
+                var obj: std.json.ObjectMap = .empty;
+                errdefer obj.deinit(allocator);
                 try putOwnedJson(&obj, allocator, "startingBlock", .{ .string = try std.fmt.allocPrint(allocator, "0x{x}", .{@as(u64, 0)}) });
                 try putOwnedJson(&obj, allocator, "currentBlock", .{ .string = try std.fmt.allocPrint(allocator, "0x{x}", .{rt.head_block_number}) });
                 try putOwnedJson(&obj, allocator, "highestBlock", .{ .string = try std.fmt.allocPrint(allocator, "0x{x}", .{highest}) });
@@ -1040,12 +1040,12 @@ fn storageProofValue(
 
     // Collect and RLP-encode the account's storage entries once for the whole
     // request instead of once per requested key.
-    var trie_keys = std.ArrayList([]const u8){};
+    var trie_keys: std.ArrayList([]const u8) = .empty;
     defer {
         for (trie_keys.items) |key| allocator.free(key);
         trie_keys.deinit(allocator);
     }
-    var trie_values = std.ArrayList([]const u8){};
+    var trie_values: std.ArrayList([]const u8) = .empty;
     defer {
         for (trie_values.items) |value| allocator.free(value);
         trie_values.deinit(allocator);
@@ -1057,7 +1057,7 @@ fn storageProofValue(
     for (keys) |key_value| {
         const slot = try parseProofStorageKey(key_value);
         const value: u256 = if (account_exists) try sm.getStorage(address, slot) else 0;
-        var entry = std.json.ObjectMap.init(allocator);
+        var entry: std.json.ObjectMap = .empty;
         errdefer {
             var cleanup = std.json.Value{ .object = entry };
             deinitJsonValue(allocator, &cleanup);
@@ -1084,12 +1084,12 @@ fn accountProofValue(
     sm: *state_manager.StateManager,
     address: primitives.Address,
 ) !std.json.Value {
-    var keys = std.ArrayList([]const u8){};
+    var keys: std.ArrayList([]const u8) = .empty;
     defer {
         for (keys.items) |key| allocator.free(key);
         keys.deinit(allocator);
     }
-    var values = std.ArrayList([]const u8){};
+    var values: std.ArrayList([]const u8) = .empty;
     defer {
         for (values.items) |value| allocator.free(value);
         values.deinit(allocator);
@@ -1139,7 +1139,7 @@ fn tryFlatNodeProofValue(
     );
     defer proof.deinit(allocator);
 
-    var obj = std.json.ObjectMap.init(allocator);
+    var obj: std.json.ObjectMap = .empty;
     errdefer {
         var cleanup = std.json.Value{ .object = obj };
         deinitJsonValue(allocator, &cleanup);
@@ -1157,7 +1157,7 @@ fn tryFlatNodeProofValue(
         sp_array.deinit();
     }
     for (proof.storage_proofs) |sp| {
-        var entry = std.json.ObjectMap.init(allocator);
+        var entry: std.json.ObjectMap = .empty;
         errdefer {
             var cleanup = std.json.Value{ .object = entry };
             deinitJsonValue(allocator, &cleanup);
@@ -1272,12 +1272,12 @@ fn computeAccountStorageRootForProof(
     address: primitives.Address,
     fallback_root: [32]u8,
 ) ![32]u8 {
-    var keys = std.ArrayList([]const u8){};
+    var keys: std.ArrayList([]const u8) = .empty;
     defer {
         for (keys.items) |key| allocator.free(key);
         keys.deinit(allocator);
     }
-    var values = std.ArrayList([]const u8){};
+    var values: std.ArrayList([]const u8) = .empty;
     defer {
         for (values.items) |value| allocator.free(value);
         values.deinit(allocator);
@@ -1337,7 +1337,7 @@ fn parseProofStorageKey(value: std.json.Value) !u256 {
         if (!rpc_parse.hasHexPrefix(text)) return error.InvalidParams;
         const hex = text[2..];
         if (hex.len == 0 or hex.len > 64 or hex.len % 2 != 0) return error.InvalidParams;
-        var bytes: [32]u8 = [_]u8{0} ** 32;
+        var bytes: [32]u8 = @as([32]u8, @splat(0));
         _ = std.fmt.hexToBytes(bytes[32 - hex.len / 2 ..], hex) catch return error.InvalidParams;
         return std.mem.readInt(u256, &bytes, .big);
     };
@@ -1435,7 +1435,7 @@ fn putOwnedJson(
 ) !void {
     const owned_key = try allocator.dupe(u8, key);
     errdefer allocator.free(owned_key);
-    try obj.put(owned_key, value);
+    try obj.put(allocator, owned_key, value);
 }
 
 fn putOwnedJsonValue(
@@ -1449,7 +1449,7 @@ fn putOwnedJsonValue(
 
     const owned_key = try allocator.dupe(u8, key);
     errdefer allocator.free(owned_key);
-    try obj.put(owned_key, owned_value);
+    try obj.put(allocator, owned_key, owned_value);
 }
 
 fn deinitJsonValue(allocator: std.mem.Allocator, value: *std.json.Value) void {
@@ -1468,7 +1468,7 @@ fn deinitJsonValue(allocator: std.mem.Allocator, value: *std.json.Value) void {
                 allocator.free(entry.key_ptr.*);
                 deinitJsonValue(allocator, entry.value_ptr);
             }
-            object.deinit();
+            object.deinit(allocator);
         },
         else => {},
     }
@@ -1478,10 +1478,10 @@ test "account proof storage root: recorded root without cached slots, empty root
     var rt = try runtime.NodeRuntime.init(std.testing.allocator, null);
     defer rt.deinit();
 
-    const recorded_root = [_]u8{0x11} ** 32;
+    const recorded_root = @as([32]u8, @splat(0x11));
 
     // Storage never loaded: the account's recorded root stands.
-    const untouched = primitives.Address{ .bytes = [_]u8{0xa1} ** 20 };
+    const untouched = primitives.Address{ .bytes = @as([20]u8, @splat(0xa1)) };
     try std.testing.expectEqualSlices(
         u8,
         &recorded_root,
@@ -1495,7 +1495,7 @@ test "account proof storage root: recorded root without cached slots, empty root
 
     // Every cached slot is zero: the storage was cleared, so the recorded
     // root is stale and the trie is empty.
-    const cleared = primitives.Address{ .bytes = [_]u8{0xa2} ** 20 };
+    const cleared = primitives.Address{ .bytes = @as([20]u8, @splat(0xa2)) };
     try rt.state.setStorage(cleared, 1, 5);
     const populated = try computeAccountStorageRootForProof(std.testing.allocator, &rt.state, cleared, recorded_root);
     try std.testing.expect(!std.mem.eql(u8, &populated, &recorded_root));

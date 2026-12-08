@@ -1,6 +1,7 @@
 //! Fuzz suite for ZEVM's Nethermind-style `Prewarmer`, EIP-779 `dao_fork`,
 //! and pre-Merge PoW difficulty & ommer consensus validators (`fullnode/premerge.zig`).
 const std = @import("std");
+const byte_input = @import("byte_input.zig");
 const primitives = @import("primitives");
 const kv_mod = @import("../platform/kv.zig");
 const executor_mod = @import("../platform/executor.zig");
@@ -36,7 +37,7 @@ pub fn runExtractBlockHints(allocator: std.mem.Allocator, input: []const u8) !vo
             .ommers = &.{},
             .withdrawals = if (w_count > 0) ws[0..w_count] else null,
         },
-        .hash = [_]u8{0} ** 32,
+        .hash = @as([32]u8, @splat(0)),
         .size = 0,
     };
 
@@ -90,7 +91,7 @@ pub fn runPrewarmerAsyncPrefetch(allocator: std.mem.Allocator, input: []const u8
     var addrs: [8][20]u8 = undefined;
     var slots: [8]prewarm.SlotHint = undefined;
     for (0..n_addrs) |i| {
-        addrs[i] = [_]u8{0} ** 20;
+        addrs[i] = @as([20]u8, @splat(0));
         addrs[i][0] = if (input.len > 0) input[i % input.len] else @intCast(i);
         slots[i] = .{ .address = addrs[i], .slot = i };
     }
@@ -151,7 +152,7 @@ pub fn runPreMergeHeaderValidation(_: std.mem.Allocator, input: []const u8) !voi
     parent.number = block_num -| 1;
     parent.timestamp = parent_ts;
     parent.difficulty = parent_diff;
-    parent.ommers_hash = if (has_uncles) [_]u8{0xab} ** 32 else primitives.BlockHeader.EMPTY_OMMERS_HASH;
+    parent.ommers_hash = if (has_uncles) @as([32]u8, @splat(0xab)) else primitives.BlockHeader.EMPTY_OMMERS_HASH;
 
     var hdr = primitives.BlockHeader.BlockHeader{};
     hdr.number = block_num;
@@ -191,25 +192,25 @@ pub fn runPreMergeOmmers(_: std.mem.Allocator, input: []const u8) !void {
         ommers[i] = .{};
         const offset: u64 = input[(2 + i) % input.len] % 10;
         ommers[i].number = if (offset == 0) block_num else block_num -| offset;
-        hashes[i] = [_]u8{input[(3 + i) % input.len] % 4} ** 32;
+        hashes[i] = @as([32]u8, @splat(input[(3 + i) % input.len] % 4));
     }
 
     const anc = [_][32]u8{
-        [_]u8{0x00} ** 32,
-        [_]u8{0x11} ** 32,
-        [_]u8{0x22} ** 32,
-        [_]u8{0x33} ** 32,
-        [_]u8{0x44} ** 32,
-        [_]u8{0x55} ** 32,
-        [_]u8{0x66} ** 32,
+        @as([32]u8, @splat(0x00)),
+        @as([32]u8, @splat(0x11)),
+        @as([32]u8, @splat(0x22)),
+        @as([32]u8, @splat(0x33)),
+        @as([32]u8, @splat(0x44)),
+        @as([32]u8, @splat(0x55)),
+        @as([32]u8, @splat(0x66)),
     };
-    const inc = [_][32]u8{[_]u8{0x01} ** 32};
+    const inc = [_][32]u8{@as([32]u8, @splat(0x01))};
     for (0..count) |i| {
         const offset: u64 = input[(2 + i) % input.len] % 10;
         if (offset >= 1 and offset <= 6 and (input[(4 + i) % input.len] & 1) == 0) {
             ommers[i].parent_hash = anc[offset];
         } else {
-            ommers[i].parent_hash = [_]u8{0xfe} ** 32;
+            ommers[i].parent_hash = @as([32]u8, @splat(0xfe));
         }
     }
 
@@ -226,15 +227,15 @@ pub fn runPreMergeOmmers(_: std.mem.Allocator, input: []const u8) !void {
 // ---------------------------------------------------------------------------
 
 test "fuzz: Prewarmer extractBlockHints deduplicates arbitrary envelopes, access lists, and withdrawals" {
-    try std.testing.fuzz({}, struct {
+    try byte_input.fuzz({}, struct {
         fn f(_: void, input: []const u8) !void {
             try runExtractBlockHints(std.testing.allocator, input);
         }
-    }.f, .{ .corpus = &.{ "", "\x02\xc0", "\xaa" ** 40 } });
+    }.f, .{ .corpus = &.{ "", "\x02\xc0", (&@as([40]u8, @splat("\xaa"[0]))) } });
 }
 
 test "fuzz: Prewarmer async prefetch against FlatDb never corrupts or leaks under random hints" {
-    try std.testing.fuzz({}, struct {
+    try byte_input.fuzz({}, struct {
         fn f(_: void, input: []const u8) !void {
             try runPrewarmerAsyncPrefetch(std.testing.allocator, input);
         }
@@ -242,7 +243,7 @@ test "fuzz: Prewarmer async prefetch against FlatDb never corrupts or leaks unde
 }
 
 test "fuzz: dao_fork validateDaoExtraData enforces mainnet block window and extra-data bytes" {
-    try std.testing.fuzz({}, struct {
+    try byte_input.fuzz({}, struct {
         fn f(_: void, input: []const u8) !void {
             try runDaoExtraData(std.testing.allocator, input);
         }
@@ -250,15 +251,15 @@ test "fuzz: dao_fork validateDaoExtraData enforces mainnet block window and extr
 }
 
 test "fuzz: premerge difficultyForkForBlock and validatePreMergeHeader enforce timestamp/gas/difficulty bounds" {
-    try std.testing.fuzz({}, struct {
+    try byte_input.fuzz({}, struct {
         fn f(_: void, input: []const u8) !void {
             try runPreMergeHeaderValidation(std.testing.allocator, input);
         }
-    }.f, .{ .corpus = &.{ "", "\x00\x00\x00\x00\x00\x1d\x4c\x00" ++ "\x01" ** 16 } });
+    }.f, .{ .corpus = &.{ "", "\x00\x00\x00\x00\x00\x1d\x4c\x00" ++ (&@as([16]u8, @splat("\x01"[0]))) } });
 }
 
 test "fuzz: premerge validateOmmers enforces depth, duplicate, and uncle-hash consensus rules" {
-    try std.testing.fuzz({}, struct {
+    try byte_input.fuzz({}, struct {
         fn f(_: void, input: []const u8) !void {
             try runPreMergeOmmers(std.testing.allocator, input);
         }

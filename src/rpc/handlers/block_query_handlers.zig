@@ -863,7 +863,7 @@ fn putJson(
 ) !void {
     const owned_key = try allocator.dupe(u8, key);
     errdefer allocator.free(owned_key);
-    try obj.put(owned_key, value);
+    try obj.put(allocator, owned_key, value);
 }
 
 fn quantityValue(allocator: std.mem.Allocator, n: anytype) !std.json.Value {
@@ -949,7 +949,7 @@ fn blockResponseValue(
     resp: block_queries.BlockResponse,
     include_body: bool,
 ) !std.json.Value {
-    var obj = std.json.ObjectMap.init(allocator);
+    var obj: std.json.ObjectMap = .empty;
 
     try putJson(&obj, allocator, "hash", try hashValue(allocator, resp.hash));
     try putJson(&obj, allocator, "parentHash", try hashValue(allocator, resp.parentHash));
@@ -1356,7 +1356,7 @@ fn transactionResponseValue(
     allocator: std.mem.Allocator,
     tx: block_queries.TxResponse,
 ) !std.json.Value {
-    var obj = std.json.ObjectMap.init(allocator);
+    var obj: std.json.ObjectMap = .empty;
 
     try putJson(&obj, allocator, "type", try quantityValue(allocator, tx.type_field));
     try putJson(&obj, allocator, "hash", try hashValue(allocator, tx.hash));
@@ -1391,7 +1391,7 @@ fn accessListValue(
 ) !std.json.Value {
     var array = std.json.Array.init(allocator);
     for (access_list) |entry| {
-        var obj = std.json.ObjectMap.init(allocator);
+        var obj: std.json.ObjectMap = .empty;
         try putJson(&obj, allocator, "address", try addressValue(allocator, entry.address));
         try putJson(&obj, allocator, "storageKeys", try hashArrayValue(allocator, entry.storage_keys));
         try array.append(.{ .object = obj });
@@ -1405,7 +1405,7 @@ fn authorizationListValue(
 ) !std.json.Value {
     var array = std.json.Array.init(allocator);
     for (authorization_list) |entry| {
-        var obj = std.json.ObjectMap.init(allocator);
+        var obj: std.json.ObjectMap = .empty;
         try putJson(&obj, allocator, "chainId", try quantityValue(allocator, entry.chain_id));
         try putJson(&obj, allocator, "address", try addressValue(allocator, entry.address));
         try putJson(&obj, allocator, "nonce", try quantityValue(allocator, entry.nonce));
@@ -1423,7 +1423,7 @@ fn withdrawalsValue(
 ) !std.json.Value {
     var array = std.json.Array.init(allocator);
     for (withdrawals) |withdrawal| {
-        var obj = std.json.ObjectMap.init(allocator);
+        var obj: std.json.ObjectMap = .empty;
         try putJson(&obj, allocator, "index", try quantityValue(allocator, withdrawal.index));
         try putJson(&obj, allocator, "validatorIndex", try quantityValue(allocator, withdrawal.validatorIndex));
         try putJson(&obj, allocator, "address", try addressValue(allocator, withdrawal.address));
@@ -1437,7 +1437,7 @@ fn receiptResponseValue(
     allocator: std.mem.Allocator,
     resp: block_queries.ReceiptResponse,
 ) !std.json.Value {
-    var obj = std.json.ObjectMap.init(allocator);
+    var obj: std.json.ObjectMap = .empty;
 
     try putJson(&obj, allocator, "transactionHash", try hashValue(allocator, resp.transactionHash));
     try putJson(&obj, allocator, "transactionIndex", try quantityValue(allocator, resp.transactionIndex));
@@ -1478,7 +1478,7 @@ pub fn logResponseValue(
     allocator: std.mem.Allocator,
     resp: block_queries.LogResponse,
 ) !std.json.Value {
-    var obj = std.json.ObjectMap.init(allocator);
+    var obj: std.json.ObjectMap = .empty;
     try putJson(&obj, allocator, "removed", .{ .bool = resp.removed });
     try putJson(&obj, allocator, "logIndex", if (resp.logIndex) |i| try quantityValue(allocator, i) else .null);
     try putJson(&obj, allocator, "transactionIndex", if (resp.transactionIndex) |i| try quantityValue(allocator, i) else .null);
@@ -1677,7 +1677,7 @@ fn internalTxToRpc(
         .type = txTypeToRpc(tx.type_field),
         .hash = hashToRpc(tx.hash),
         .nonce = try quantityFromU64(allocator, tx.nonce),
-        .blockHash = hashToRpc(tx.blockHash orelse [_]u8{0} ** 32),
+        .blockHash = hashToRpc(tx.blockHash orelse @as([32]u8, @splat(0))),
         .blockNumber = try quantityFromU64(allocator, tx.blockNumber orelse 0),
         .transactionIndex = try quantityFromU64(allocator, @as(u64, @intCast(tx.transactionIndex orelse 0))),
         .from = addrToRpc(tx.from),
@@ -1743,7 +1743,7 @@ fn internalLogToRpc(
         .removed = resp.removed,
         .logIndex = if (resp.logIndex) |li| try quantityFromU64(allocator, @as(u64, @intCast(li))) else null,
         .transactionIndex = if (resp.transactionIndex) |ti| try quantityFromU64(allocator, @as(u64, @intCast(ti))) else null,
-        .transactionHash = if (resp.transactionHash) |th| hashToRpc(th) else hashToRpc([_]u8{0} ** 32),
+        .transactionHash = if (resp.transactionHash) |th| hashToRpc(th) else hashToRpc(@as([32]u8, @splat(0))),
         .blockHash = hashToRpc(resp.blockHash),
         .blockNumber = if (resp.blockNumber) |bn| try quantityFromU64(allocator, bn) else null,
         .address = addrToRpc(resp.address),

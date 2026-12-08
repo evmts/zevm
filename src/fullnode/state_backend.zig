@@ -113,17 +113,17 @@ test "FlatStateBackend serves StateManager reads directly from FlatDb without ov
     var fdb = try flat_db.FlatDb.open(allocator, mem.backend(), .{ .cache_bytes = 4096 });
     defer fdb.deinit();
 
-    const alice = primitives.Address{ .bytes = [_]u8{0xa1} ** 20 };
+    const alice = primitives.Address{ .bytes = @as([20]u8, @splat(0xa1)) };
     const code = "\x60\x2a";
     const code_hash = flat_keys.keccak256(code);
     const h0 = fdb.persistedMarker().hash;
-    const h1 = [_]u8{1} ** 32;
+    const h1 = @as([32]u8, @splat(1));
 
-    var l1 = flat_layer.BlockLayer.init(allocator, 1, h1, h0, [_]u8{2} ** 32);
+    var l1 = flat_layer.BlockLayer.init(allocator, 1, h1, h0, @as([32]u8, @splat(2)));
     try l1.putAccount(flat_keys.accountHash(alice.bytes), .{
         .nonce = 4,
         .balance = 777,
-        .storage_root = [_]u8{0x99} ** 32,
+        .storage_root = @as([32]u8, @splat(0x99)),
         .code_hash = code_hash,
     });
     try l1.putStorage(flat_keys.storageKeyFromRaw(alice.bytes, 5), 888);

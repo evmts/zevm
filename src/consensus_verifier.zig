@@ -1,4 +1,5 @@
 const std = @import("std");
+const native_io = @import("platform/native/io.zig");
 const primitives = @import("primitives");
 const crypto = @import("crypto");
 const platform_crypto = @import("platform/crypto.zig");
@@ -18,7 +19,7 @@ pub const ConsensusVerifierError = error{
 };
 
 const SYNC_COMMITTEE_DOMAIN_TYPE: [4]u8 = .{ 7, 0, 0, 0 };
-const ZERO_CHUNK: [32]u8 = [_]u8{0} ** 32;
+const ZERO_CHUNK: [32]u8 = @as([32]u8, @splat(0));
 const UPDATE_TIMEOUT: u64 = primitives.ConsensusSpec.SLOTS_PER_SYNC_COMMITTEE_PERIOD;
 const CURRENT_SYNC_COMMITTEE_GINDEX: u64 = 54;
 const NEXT_SYNC_COMMITTEE_GINDEX: u64 = 55;
@@ -28,14 +29,14 @@ const NEXT_SYNC_COMMITTEE_GINDEX_ELECTRA: u64 = 87;
 const FINALIZED_ROOT_GINDEX_ELECTRA: u64 = 169;
 
 pub fn computeDomain(domain_type: [4]u8, fork_data_root: [32]u8) [32]u8 {
-    var domain: [32]u8 = [_]u8{0} ** 32;
+    var domain: [32]u8 = @as([32]u8, @splat(0));
     @memcpy(domain[0..4], domain_type[0..]);
     @memcpy(domain[4..32], fork_data_root[0..28]);
     return domain;
 }
 
 pub fn computeForkDataRoot(fork_version: [4]u8, genesis_validators_root: [32]u8) ![32]u8 {
-    var fork_version_root: [32]u8 = [_]u8{0} ** 32;
+    var fork_version_root: [32]u8 = @as([32]u8, @splat(0));
     @memcpy(fork_version_root[0..4], fork_version[0..]);
     return primitives.Ssz.merkle.hashPair(fork_version_root, genesis_validators_root);
 }
@@ -56,14 +57,14 @@ pub const SyncCommitteeKeyCache = if (native_crypto.cached_bls_available) struct
 
     const Entry = struct {
         populated: bool = false,
-        pubkeys_digest: [32]u8 = [_]u8{0} ** 32,
+        pubkeys_digest: [32]u8 = @as([32]u8, @splat(0)),
         all_valid: bool = false,
-        point_valid: [512]bool = [_]bool{false} ** 512,
+        point_valid: [512]bool = @as([512]bool, @splat(false)),
         points: [512]crypto.bls12_381.G1Point = undefined,
         full_agg: crypto.bls12_381.G1Point = undefined,
     };
 
-    entries: [SLOTS]Entry = [_]Entry{.{}} ** SLOTS,
+    entries: [SLOTS]Entry = @as([SLOTS]Entry, @splat(.{})),
     next_slot: usize = 0,
 
     pub fn reset(self: *SyncCommitteeKeyCache) void {
@@ -184,7 +185,7 @@ pub const SyncCommitteeKeyCache = if (native_crypto.cached_bls_available) struct
     pub fn reset(_: *@This()) void {}
 };
 
-var default_committee_cache_mutex: std.Thread.Mutex = .{};
+var default_committee_cache_mutex: native_io.Mutex = .{};
 var default_committee_cache: SyncCommitteeKeyCache = .{};
 
 fn aggregateParticipatingWithCache(
@@ -919,7 +920,7 @@ pub fn executionPayloadHeaderFieldsRoot(
     execution: *const primitives.LightClientHeader.LightClientHeader.ExecutionPayloadHeaderFields,
     fork: primitives.LightClientHeader.Fork,
 ) ![32]u8 {
-    var field_roots: [32][32]u8 = [_][32]u8{ZERO_CHUNK} ** 32;
+    var field_roots: [32][32]u8 = @as([32][32]u8, @splat(ZERO_CHUNK));
     var field_count: usize = 0;
 
     field_roots[field_count] = execution.parent_hash;
@@ -977,16 +978,16 @@ pub fn executionPayloadHeaderFieldsRoot(
 fn byteListRoot(bytes: []const u8) ![32]u8 {
     if (bytes.len > 32) return error.ExtraDataTooLong;
 
-    var chunk: [32]u8 = [_]u8{0} ** 32;
+    var chunk: [32]u8 = @as([32]u8, @splat(0));
     @memcpy(chunk[0..bytes.len], bytes);
 
-    var length_chunk: [32]u8 = [_]u8{0} ** 32;
+    var length_chunk: [32]u8 = @as([32]u8, @splat(0));
     std.mem.writeInt(u64, length_chunk[0..8], bytes.len, .little);
     return primitives.Ssz.merkle.hashPair(chunk, length_chunk);
 }
 
 fn fixedBytesRoot(bytes: []const u8) [32]u8 {
-    var root: [32]u8 = [_]u8{0} ** 32;
+    var root: [32]u8 = @as([32]u8, @splat(0));
     @memcpy(root[0..bytes.len], bytes);
     return root;
 }
@@ -1078,7 +1079,7 @@ pub fn beaconHeaderRoot(beacon_header: primitives.LightClientHeader.LightClientH
 }
 
 fn testHash(marker: u8) [32]u8 {
-    return [_]u8{marker} ** 32;
+    return @as([32]u8, @splat(marker));
 }
 
 fn fillTestBranch(branch: [][32]u8, start_marker: u8) void {
@@ -1230,10 +1231,10 @@ fn testLightClientHeader(slot: u64, marker: u8) primitives.LightClientHeader.Lig
         },
         .execution = .{
             .parent_hash = testHash(marker +% 3),
-            .fee_recipient = [_]u8{marker} ** 20,
+            .fee_recipient = @as([20]u8, @splat(marker)),
             .state_root = testHash(marker +% 4),
             .receipts_root = testHash(marker +% 5),
-            .logs_bloom = [_]u8{0} ** 256,
+            .logs_bloom = @as([256]u8, @splat(0)),
             .prev_randao = testHash(marker +% 6),
             .block_number = slot,
             .gas_limit = 30_000_000,
@@ -1246,7 +1247,7 @@ fn testLightClientHeader(slot: u64, marker: u8) primitives.LightClientHeader.Lig
             .blob_gas_used = 0,
             .excess_blob_gas = 0,
         },
-        .execution_branch = [_][32]u8{ZERO_CHUNK} ** 4,
+        .execution_branch = @as([4][32]u8, @splat(ZERO_CHUNK)),
     };
 }
 
@@ -1254,8 +1255,8 @@ fn testBootstrappedStore(slot: u64) primitives.LightClientUpdate.LightClientStor
     const header = testLightClientHeader(slot, 0x10);
     return .{
         .finalized_header = header,
-        .current_sync_committee_pubkeys = [_][48]u8{[_]u8{0xaa} ** 48} ** 512,
-        .current_sync_committee_aggregate_pubkey = [_]u8{0xbb} ** 48,
+        .current_sync_committee_pubkeys = @as([512][48]u8, @splat(@as([48]u8, @splat(0xaa)))),
+        .current_sync_committee_aggregate_pubkey = @as([48]u8, @splat(0xbb)),
         .next_sync_committee_pubkeys = null,
         .next_sync_committee_aggregate_pubkey = null,
         .best_valid_update = null,
@@ -1266,7 +1267,7 @@ fn testBootstrappedStore(slot: u64) primitives.LightClientUpdate.LightClientStor
 }
 
 fn testParticipantBits(count: usize) [64]u8 {
-    var bits = [_]u8{0} ** 64;
+    var bits = @as([64]u8, @splat(0));
     for (0..count) |index| {
         bits[index / 8] |= @as(u8, 1) << @as(u3, @intCast(index % 8));
     }
@@ -1277,7 +1278,7 @@ fn testOptimisticUpdate(attested_slot: u64, participants: usize) primitives.Ligh
     return .{
         .attested_header = testLightClientHeader(attested_slot, 0x40),
         .sync_committee_bits = testParticipantBits(participants),
-        .sync_committee_signature = [_]u8{0} ** 96,
+        .sync_committee_signature = @as([96]u8, @splat(0)),
         .signature_slot = attested_slot + 1,
         .next_sync_committee_pubkeys = null,
         .next_sync_committee_aggregate_pubkey = null,
@@ -1333,7 +1334,7 @@ test "a zero finality branch ranks like an absent branch" {
     const optimistic = testOptimisticUpdate(65, 342);
     var candidate = optimistic;
     candidate.finalized_header = testLightClientHeader(0, 0);
-    var branch = [_][32]u8{ZERO_CHUNK} ** 6;
+    var branch = @as([6][32]u8, @splat(ZERO_CHUNK));
     candidate.finality_branch = &branch;
     try std.testing.expect(!isBetterUpdate(&candidate, &optimistic));
     try std.testing.expect(!isBetterUpdate(&optimistic, &candidate));

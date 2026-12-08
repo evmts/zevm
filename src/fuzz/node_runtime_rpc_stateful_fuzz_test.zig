@@ -1,4 +1,5 @@
 const std = @import("std");
+const byte_input = @import("byte_input.zig");
 const primitives = @import("primitives");
 const runtime_mod = @import("../node/runtime.zig");
 const dispatcher = @import("../rpc/dispatcher.zig");
@@ -463,7 +464,7 @@ fn runStatefulNodeStream(_: void, input: []const u8) anyerror!void {
 
 test "fuzz: stateful NodeRuntime + JSON-RPC state machine, snapshots, mining and EIP-1186 proof verification" {
     try runStatefulNodeStream({}, "");
-    try std.testing.fuzz({}, runStatefulNodeStream, .{ .corpus = &.{
+    try byte_input.fuzz({}, runStatefulNodeStream, .{ .corpus = &.{
         "\x00\x02\x05\x02\x02\x03\x04\x00\x00\x06\x00\x00\x0c\x02\x01\x05\x00\x00",
         "\x04\x00\x00\x00\x01\x10\x01\x01\x07\x03\x02\x00\x07\x00\x05\x05\x00\x00",
         "\x08\x00\x00\x07\x00\x02\x0d\x00\x01\x0d\x00\x02\x0d\x00\x03\x06\x00\x00",
@@ -515,7 +516,7 @@ fn fuzzRawRpcAgainstRealNode(_: void, input: []const u8) anyerror!void {
 }
 
 test "fuzz: arbitrary JSON-RPC requests and batches against live trusted and light NodeRuntime" {
-    try std.testing.fuzz({}, fuzzRawRpcAgainstRealNode, .{ .corpus = &.{
+    try byte_input.fuzz({}, fuzzRawRpcAgainstRealNode, .{ .corpus = &.{
         "\x00{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"eth_blockNumber\",\"params\":[]}",
         "\x01{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"zevm_lightSyncStatus\",\"params\":[]}",
         "\x01{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"eth_call\",\"params\":[{},\"latest\"]}",
@@ -551,8 +552,8 @@ test "property: debug_getRawBlock round-trips through chain_import for blocks wi
         .value = 12345,
         .data = &.{},
         .v = 0,
-        .r = [_]u8{0} ** 32,
-        .s = [_]u8{0} ** 32,
+        .r = @as([32]u8, @splat(0)),
+        .s = @as([32]u8, @splat(0)),
     };
     const signed = try transaction_encoding.signLegacyTransaction(allocator, unsigned, priv, rt.chain_id);
     const raw_tx = try transaction_encoding.encodeLegacyTransactionEnvelope(allocator, signed);

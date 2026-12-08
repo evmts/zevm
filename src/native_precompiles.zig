@@ -133,7 +133,7 @@ pub fn executeEcrecover(
 ) voltaire_precompiles.PrecompileError!voltaire_precompiles.PrecompileResult {
     if (gas_limit < ECRECOVER_GAS) return error.OutOfGas;
 
-    var input_buf = [_]u8{0} ** 128;
+    var input_buf = @as([128]u8, @splat(0));
     const copy_len = @min(input.len, input_buf.len);
     @memcpy(input_buf[0..copy_len], input[0..copy_len]);
 
@@ -191,7 +191,7 @@ pub fn executeModexp(
 
     const exp_start: usize = 96 + base_len;
     const mod_start: usize = exp_start + exp_len;
-    var exp_head_buf = [_]u8{0} ** 32;
+    var exp_head_buf = @as([32]u8, @splat(0));
     if (exp_start < input.len) {
         const copy_len = @min(exp_len, input.len - exp_start);
         @memcpy(exp_head_buf[0..copy_len], input[exp_start .. exp_start + copy_len]);
@@ -270,14 +270,14 @@ fn expectMatchesVoltaire(case: EcrecoverCase) !void {
 }
 
 fn signedInput(seed: u8, high_s: bool) !EcrecoverCase {
-    var key = [_]u8{0} ** 32;
+    var key = @as([32]u8, @splat(0));
     key[0] = 0x31;
     key[31] = seed;
     var hash: [32]u8 = undefined;
     std.crypto.hash.sha3.Keccak256.hash(&[_]u8{ seed, 0x01 }, &hash, .{});
     const signature = try crypto.Crypto.unaudited_signHash(hash, key);
 
-    var input = [_]u8{0} ** 128;
+    var input = @as([128]u8, @splat(0));
     @memcpy(input[0..32], &hash);
     const parity = signature.recoveryId();
     // (r, n - s) with the other parity is the same signature in high-s form.
@@ -300,7 +300,7 @@ test "native ecrecover (0x01) matches Voltaire on valid, high-s, malformed and o
     out_of_gas.gas_limit = ECRECOVER_GAS - 1;
     try expectMatchesVoltaire(out_of_gas);
 
-    var malformed: [6]EcrecoverCase = .{valid} ** 6;
+    var malformed: [6]EcrecoverCase = @splat(valid);
     malformed[0].input[63] = 29; // v outside {27, 28}
     malformed[1].input[32] = 1; // v word with a high byte set
     @memset(malformed[2].input[64..96], 0); // r = 0
@@ -314,7 +314,7 @@ test "native ecrecover (0x01) pads short input and ignores bytes past 128" {
     const allocator = std.testing.allocator;
     const valid = try signedInput(11, false);
 
-    var long_input: [160]u8 = [_]u8{0xEE} ** 160;
+    var long_input: [160]u8 = @as([160]u8, @splat(0xEE));
     @memcpy(long_input[0..128], &valid.input);
     const long = try execute(allocator, ECRECOVER_ADDRESS, &long_input, 10_000, .OSAKA);
     defer long.deinit(allocator);
@@ -373,7 +373,7 @@ test "native modexp (0x05) fast path matches Voltaire across odd, even, zero, sh
 test "native bn254_mul (0x07) and bn254_pairing (0x08) match Voltaire on valid, infinity and invalid inputs" {
     const allocator = std.testing.allocator;
     // Generator G1 = (1, 2) * scalar
-    var mul_in = [_]u8{0} ** 96;
+    var mul_in = @as([96]u8, @splat(0));
     mul_in[31] = 1;
     mul_in[63] = 2;
     mul_in[95] = 7;

@@ -137,7 +137,7 @@ fn appendCanonicalBlock(rt: *runtime_mod.NodeRuntime, store: *database.DiskStore
     const block = (try rt.blockchain.getBlockByNumber(number)) orelse return error.MissingCanonicalBlock;
     const rlp = try primitives.Block.rlpEncode(&block, allocator);
     defer allocator.free(rlp);
-    var receipts_bytes = std.ArrayList(u8){};
+    var receipts_bytes: std.ArrayList(u8) = .empty;
     defer receipts_bytes.deinit(allocator);
     const receipts = rt.receipt_index.getByBlockHash(block.hash) orelse &.{};
     try database.disk_codec.encodeReceipts(.{ .allocator = allocator, .out = &receipts_bytes }, receipts);

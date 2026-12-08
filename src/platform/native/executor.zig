@@ -1,16 +1,46 @@
-//! Native thread-pool implementation of `platform.Executor`.
-//!
-//! Uses `std.Thread.Pool` for parallel storage-trie merkleization (`runBatch`)
-//! and speculative transaction prewarming (`spawnAdvisory`).
+//! Native worker pool for storage-trie merkleization and speculative prewarming.
 const std = @import("std");
 const executor_mod = @import("../executor.zig");
+const native_io = @import("io.zig");
 
 pub const NativeExecutor = struct {
+    const Pending = struct {
+        mutex: native_io.Mutex = .{},
+        finished: native_io.Condition = .{},
+        count: usize = 0,
+
+        fn reserve(self: *Pending) void {
+            self.mutex.lock();
+            defer self.mutex.unlock();
+            self.count += 1;
+        }
+
+        fn complete(self: *Pending) void {
+            self.mutex.lock();
+            defer self.mutex.unlock();
+            self.count -= 1;
+            if (self.count == 0) self.finished.broadcast();
+        }
+
+        fn wait(self: *Pending) void {
+            self.mutex.lock();
+            defer self.mutex.unlock();
+            while (self.count != 0) self.finished.wait(&self.mutex);
+        }
+    };
+
+    const Work = struct {
+        task: executor_mod.Task,
+        pending: *Pending,
+    };
+
     allocator: std.mem.Allocator,
-    pool: std.Thread.Pool = undefined,
-    advisory_wg: std.Thread.WaitGroup = .{},
-    workers: u32 = 1,
-    initialized: bool = false,
+    workers: []std.Thread = &.{},
+    available: native_io.Condition = .{},
+    mutex: native_io.Mutex = .{},
+    queue: std.ArrayList(Work) = .empty,
+    closing: bool = false,
+    advisory: Pending = .{},
 
     const vtable = executor_mod.Executor.VTable{
         .parallelism = parallelismVTable,
@@ -20,68 +50,95 @@ pub const NativeExecutor = struct {
     };
 
     pub fn init(self: *NativeExecutor, allocator: std.mem.Allocator, max_workers: ?u32) !void {
+        self.* = .{ .allocator = allocator };
         const cpu_count: u32 = @intCast(std.Thread.getCpuCount() catch 1);
-        const requested = max_workers orelse cpu_count;
-        const workers: u32 = @max(@as(u32, 1), requested);
-        self.* = .{
-            .allocator = allocator,
-            .workers = workers,
-        };
-        if (workers > 1) {
-            try self.pool.init(.{
-                .allocator = allocator,
-                .n_jobs = workers,
-            });
-            self.initialized = true;
+        const workers = max_workers orelse cpu_count;
+        if (workers <= 1) return;
+
+        const threads = try allocator.alloc(std.Thread, workers);
+        var started: usize = 0;
+        errdefer {
+            self.stopWorkers(threads[0..started]);
+            allocator.free(threads);
         }
+        while (started < threads.len) : (started += 1) {
+            threads[started] = try std.Thread.spawn(.{}, worker, .{self});
+        }
+        self.workers = threads;
     }
 
     pub fn deinit(self: *NativeExecutor) void {
-        self.advisory_wg.wait();
-        if (self.initialized) {
-            self.pool.deinit();
-            self.initialized = false;
+        self.advisory.wait();
+        self.stopWorkers(self.workers);
+        self.allocator.free(self.workers);
+        self.queue.deinit(self.allocator);
+    }
+
+    fn stopWorkers(self: *NativeExecutor, threads: []const std.Thread) void {
+        self.mutex.lock();
+        self.closing = true;
+        self.available.broadcast();
+        self.mutex.unlock();
+        for (threads) |thread| thread.join();
+    }
+
+    fn worker(self: *NativeExecutor) void {
+        while (self.nextWork()) |item| {
+            item.task.run(item.task.ctx);
+            item.pending.complete();
         }
+    }
+
+    fn nextWork(self: *NativeExecutor) ?Work {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        while (self.queue.items.len == 0 and !self.closing) self.available.wait(&self.mutex);
+        return self.queue.pop();
+    }
+
+    fn enqueue(self: *NativeExecutor, task: executor_mod.Task, pending: *Pending) void {
+        self.mutex.lock();
+        self.queue.append(self.allocator, .{ .task = task, .pending = pending }) catch {
+            self.mutex.unlock();
+            task.run(task.ctx);
+            return;
+        };
+        pending.reserve();
+        self.available.signal();
+        self.mutex.unlock();
     }
 
     pub fn executor(self: *NativeExecutor) executor_mod.Executor {
         return .{ .ptr = @ptrCast(self), .vtable = &vtable };
     }
 
-    fn runTask(task: executor_mod.Task) void {
-        task.run(task.ctx);
-    }
-
     fn parallelismVTable(ptr: *anyopaque) u32 {
         const self: *const NativeExecutor = @ptrCast(@alignCast(ptr));
-        return self.workers;
+        return @intCast(@max(1, self.workers.len));
     }
 
     fn runBatchVTable(ptr: *anyopaque, tasks: []const executor_mod.Task) void {
         const self: *NativeExecutor = @ptrCast(@alignCast(ptr));
-        if (!self.initialized or tasks.len <= 1) {
+        if (self.workers.len == 0 or tasks.len <= 1) {
             for (tasks) |task| task.run(task.ctx);
             return;
         }
-        var wg: std.Thread.WaitGroup = .{};
-        for (tasks[1..]) |task| {
-            self.pool.spawnWg(&wg, runTask, .{task});
-        }
+        var pending: Pending = .{};
+        for (tasks[1..]) |task| self.enqueue(task, &pending);
         tasks[0].run(tasks[0].ctx);
-        wg.wait();
+        pending.wait();
     }
 
     fn spawnAdvisoryVTable(ptr: *anyopaque, task: executor_mod.Task) bool {
         const self: *NativeExecutor = @ptrCast(@alignCast(ptr));
-        if (!self.initialized) return false;
-        self.pool.spawnWg(&self.advisory_wg, runTask, .{task});
+        if (self.workers.len == 0) return false;
+        self.enqueue(task, &self.advisory);
         return true;
     }
 
     fn drainVTable(ptr: *anyopaque) void {
         const self: *NativeExecutor = @ptrCast(@alignCast(ptr));
-        self.advisory_wg.wait();
-        self.advisory_wg.reset();
+        self.advisory.wait();
     }
 };
 

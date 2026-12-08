@@ -4,17 +4,17 @@ const zevm = @import("zevm");
 const harness = @import("harness");
 
 fn buildFinalityUpdateJson(allocator: std.mem.Allocator) ![]u8 {
-    var out = std.ArrayList(u8){};
-    errdefer out.deinit(allocator);
-    const w = out.writer(allocator);
+    var out = std.Io.Writer.Allocating.init(allocator);
+    defer out.deinit();
+    const w = &out.writer;
 
-    const beacon_root = zevm.beacon_api.bytesToHex(32, [_]u8{0x01} ** 32);
-    const execution_hash = zevm.beacon_api.bytesToHex(32, [_]u8{0x04} ** 32);
-    const fee_recipient = zevm.beacon_api.bytesToHex(20, [_]u8{0x05} ** 20);
-    const logs_bloom = zevm.beacon_api.bytesToHex(256, [_]u8{0x08} ** 256);
-    const branch_el = zevm.beacon_api.bytesToHex(32, [_]u8{0x0d} ** 32);
-    const bits_hex = zevm.beacon_api.bytesToHex(64, [_]u8{0xaa} ** 64);
-    const sig_hex = zevm.beacon_api.bytesToHex(96, [_]u8{0xbb} ** 96);
+    const beacon_root = zevm.beacon_api.bytesToHex(32, @as([32]u8, @splat(0x01)));
+    const execution_hash = zevm.beacon_api.bytesToHex(32, @as([32]u8, @splat(0x04)));
+    const fee_recipient = zevm.beacon_api.bytesToHex(20, @as([20]u8, @splat(0x05)));
+    const logs_bloom = zevm.beacon_api.bytesToHex(256, @as([256]u8, @splat(0x08)));
+    const branch_el = zevm.beacon_api.bytesToHex(32, @as([32]u8, @splat(0x0d)));
+    const bits_hex = zevm.beacon_api.bytesToHex(64, @as([64]u8, @splat(0xaa)));
+    const sig_hex = zevm.beacon_api.bytesToHex(96, @as([96]u8, @splat(0xbb)));
 
     try w.writeAll("{\"version\":\"electra\",\"data\":{\"attested_header\":");
     inline for (0..2) |h| {
@@ -40,13 +40,13 @@ fn buildFinalityUpdateJson(allocator: std.mem.Allocator) ![]u8 {
         "],\"sync_aggregate\":{{\"sync_committee_bits\":\"{s}\",\"sync_committee_signature\":\"{s}\"}},\"signature_slot\":\"8000001\"}}}}",
         .{ bits_hex, sig_hex },
     );
-    return try out.toOwnedSlice(allocator);
+    return try out.toOwnedSlice();
 }
 
-pub fn main() !void {
+pub fn main(init: std.process.Init.Minimal) !void {
     const allocator = std.heap.smp_allocator;
 
-    const cfg = try harness.parseArgs(allocator, "consensus-light");
+    const cfg = try harness.parseArgs(allocator, init.args, "consensus-light");
     var runner = harness.Runner.init(allocator, cfg);
     defer runner.deinit();
 
@@ -54,7 +54,7 @@ pub fn main() !void {
     {
         const finality_json = try buildFinalityUpdateJson(allocator);
         defer allocator.free(finality_json);
-        const hex32 = zevm.beacon_api.bytesToHex(32, [_]u8{0x5c} ** 32);
+        const hex32 = zevm.beacon_api.bytesToHex(32, @as([32]u8, @splat(0x5c)));
 
         const Ctx = struct {
             allocator: std.mem.Allocator,
@@ -87,12 +87,12 @@ pub fn main() !void {
         const header = primitives.LightClientHeader.LightClientHeader.BeaconBlockHeader{
             .slot = 8_500_000,
             .proposer_index = 42_123,
-            .parent_root = [_]u8{0x11} ** 32,
-            .state_root = [_]u8{0x22} ** 32,
-            .body_root = [_]u8{0x33} ** 32,
+            .parent_root = @as([32]u8, @splat(0x11)),
+            .state_root = @as([32]u8, @splat(0x22)),
+            .body_root = @as([32]u8, @splat(0x33)),
         };
         const fork_version = [_]u8{ 0x05, 0x00, 0x00, 0x00 };
-        const genesis_validators_root = [_]u8{0x4b} ** 32;
+        const genesis_validators_root = @as([32]u8, @splat(0x4b));
         const fork_data_root = try zevm.consensus_verifier.computeForkDataRoot(fork_version, genesis_validators_root);
 
         var committee: primitives.SyncCommittee.SyncCommittee = undefined;
@@ -100,7 +100,7 @@ pub fn main() !void {
             @memset(&committee.pubkeys[i], @intCast(i & 0xff));
         }
         @memset(&committee.aggregate_pubkey, 0xaa);
-        const bits = [_]u8{0xef} ** 64; // ~448 of 512 bits set
+        const bits = @as([64]u8, @splat(0xef)); // ~448 of 512 bits set
 
         const Ctx = struct {
             allocator: std.mem.Allocator,
@@ -143,12 +143,12 @@ pub fn main() !void {
     // 3. Checkpoint save + load roundtrip (temp dir under .zig-cache)
     {
         const dir_path = ".zig-cache/bench-tmp/checkpoint";
-        try std.fs.cwd().makePath(dir_path);
+        try std.Io.Dir.cwd().createDirPath(harness.io(), dir_path);
 
         const Ctx = struct {
             allocator: std.mem.Allocator,
             dir: []const u8,
-            hash: [32]u8 = [_]u8{0x7e} ** 32,
+            hash: [32]u8 = @as([32]u8, @splat(0x7e)),
         };
         var ctx = Ctx{ .allocator = allocator, .dir = dir_path };
 

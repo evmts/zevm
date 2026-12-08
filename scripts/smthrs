@@ -13,8 +13,8 @@ set -eu
 root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 cd "$root"
 
-# Resolve pinned Zig 0.15.2 and macOS SDKROOT automatically so agents never hunt PATH.
-for zcand in "$HOME/.local/share/mise/installs/zig/0.15.2/bin" "$HOME/.zvm/0.15.2" "$HOME/zig-0.15.2"; do
+# Resolve pinned Zig 0.17.1 and macOS SDKROOT automatically so agents never hunt PATH.
+for zcand in "$HOME/.local/share/mise/installs/zig/0.17.1/bin" "$HOME/.zvm/0.17.1" "$HOME/zig-0.17.1"; do
   if [ -x "$zcand/zig" ]; then
     PATH="$zcand:$PATH"
     break

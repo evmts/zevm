@@ -8,7 +8,7 @@
 ;; Method  : assert hypotheses and NOT(claim). Expected `unsat`: no
 ;;           counterexample exists over the full bit-precise input space.
 ;; Modeled Zig source:
-;; --- src/chain_import.zig:620 (sizedSpan)
+;; --- src/chain_import.zig:621 (sizedSpan)
 ;;   | fn sizedSpan(
 ;;   |     bytes: []const u8,
 ;;   |     start: usize,

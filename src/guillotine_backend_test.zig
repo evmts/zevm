@@ -47,7 +47,7 @@ fn testRequest(
 }
 
 fn osakaInstance(reusable: *guillotine_backend.ReusableEvm) !*guillotine_backend.EvmTypeFor(.OSAKA) {
-    const raw = reusable.instances[@intFromEnum(guillotine_backend.CanonicalFork.OSAKA)] orelse
+    const raw = reusable.instances[@backingInt(guillotine_backend.CanonicalFork.OSAKA)] orelse
         return error.TestUnexpectedResult;
     return @ptrCast(@alignCast(raw));
 }
@@ -265,7 +265,7 @@ test "ReusableEvm routes balance_changes tracing (eth_simulateV1 traceTransfers)
     const allocator = std.testing.allocator;
     var sm = try state_manager.StateManager.init(allocator, null);
     defer sm.deinit();
-    var changes: std.ArrayList(host_adapter.HostAdapter.BalanceChange) = .{};
+    var changes: std.ArrayList(host_adapter.HostAdapter.BalanceChange) = .empty;
     defer changes.deinit(allocator);
     var adapter = host_adapter.HostAdapter{ .state = &sm, .balance_changes = &changes };
 

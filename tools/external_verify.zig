@@ -6,6 +6,16 @@ const guillotine_mini = @import("guillotine_mini");
 const zevm = @import("zevm");
 const rlp_tests = @import("rlp_tests");
 
+var process_io: std.Io = undefined;
+
+fn io() std.Io {
+    return if (builtin.is_test) std.testing.io else process_io;
+}
+
+fn sleep(ns: u64) void {
+    io().sleep(.fromNanoseconds(ns), .awake) catch {};
+}
+
 const VerifyError = error{
     MissingArgument,
     InvalidArgument,
@@ -114,30 +124,30 @@ const ProgressState = struct {
     done: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     task_started_ns: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
     task_sequence: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
-    mutex: std.Thread.Mutex = .{},
-    current_task: [1024]u8 = [_]u8{0} ** 1024,
+    mutex: std.Io.Mutex = .init,
+    current_task: [1024]u8 = @as([1024]u8, @splat(0)),
     current_task_len: usize = 0,
 
     fn setCurrentTask(self: *ProgressState, label: []const u8, started_ns: u64) void {
-        self.mutex.lock();
+        self.mutex.lockUncancelable(io());
         const len = @min(label.len, self.current_task.len);
         @memcpy(self.current_task[0..len], label[0..len]);
         self.current_task_len = len;
-        self.mutex.unlock();
+        self.mutex.unlock(io());
         self.task_started_ns.store(started_ns, .release);
         _ = self.task_sequence.fetchAdd(1, .release);
     }
 
     fn clearCurrentTask(self: *ProgressState) void {
         self.task_started_ns.store(0, .release);
-        self.mutex.lock();
+        self.mutex.lockUncancelable(io());
         self.current_task_len = 0;
-        self.mutex.unlock();
+        self.mutex.unlock(io());
     }
 
     fn copyCurrentTask(self: *ProgressState, buffer: []u8) []const u8 {
-        self.mutex.lock();
-        defer self.mutex.unlock();
+        self.mutex.lockUncancelable(io());
+        defer self.mutex.unlock(io());
         const len = @min(self.current_task_len, buffer.len);
         @memcpy(buffer[0..len], self.current_task[0..len]);
         return buffer[0..len];
@@ -153,7 +163,7 @@ const VerifyContext = struct {
     options: VerifyOptions,
     early_counts: ?*EarlyCounts = null,
     progress: *ProgressState,
-    timer: *std.time.Timer,
+    started_ns: u64,
     mid_forks_only: bool,
     state_counts: std.EnumArray(guillotine_mini.Hardfork, struct { passed: usize = 0, failed: usize = 0 }) = .initFill(.{}),
 
@@ -170,11 +180,11 @@ const VerifyContext = struct {
 
     fn matchesLabel(self: *const VerifyContext, label: []const u8) bool {
         const pattern = self.options.match orelse return true;
-        return std.mem.indexOf(u8, label, pattern) != null;
+        return std.mem.find(u8, label, pattern) != null;
     }
 
     fn startTask(self: *VerifyContext, task_id: usize, suite: []const u8, label: []const u8) u64 {
-        const started_ns = self.timer.read();
+        const started_ns = (monotonicNowNs() -| self.started_ns);
         self.progress.setCurrentTask(label, monotonicNowNs());
         if ((task_id - 1) % self.options.progress_every == 0) {
             std.debug.print("external-verify: start #{d} suite={s} fixture=\"{s}\"\n", .{ task_id, suite, label });
@@ -183,7 +193,7 @@ const VerifyContext = struct {
     }
 
     fn finishTask(self: *VerifyContext, task_id: usize, suite: []const u8, started_ns: u64) void {
-        const elapsed_ms = (self.timer.read() - started_ns) / std.time.ns_per_ms;
+        const elapsed_ms = ((monotonicNowNs() -| self.started_ns) - started_ns) / std.time.ns_per_ms;
         _ = self.progress.completed.fetchAdd(1, .monotonic);
         if ((task_id - 1) % self.options.progress_every == 0) {
             std.debug.print("external-verify: ok #{d} suite={s} elapsed_ms={d}\n", .{ task_id, suite, elapsed_ms });
@@ -199,7 +209,7 @@ const VerifyContext = struct {
     }
 
     fn failTask(self: *VerifyContext, task_id: usize, suite: []const u8, label: []const u8, started_ns: u64, err: anyerror) void {
-        const elapsed_ms = (self.timer.read() - started_ns) / std.time.ns_per_ms;
+        const elapsed_ms = ((monotonicNowNs() -| self.started_ns) - started_ns) / std.time.ns_per_ms;
         _ = self.progress.failed.fetchAdd(1, .monotonic);
         std.debug.print("external-verify: FAIL #{d} suite={s} fixture=\"{s}\" elapsed_ms={d} error={s}\n", .{ task_id, suite, label, elapsed_ms, @errorName(err) });
         printMemoryDiagnostics("external-verify: failure diagnostics", null);
@@ -207,27 +217,22 @@ const VerifyContext = struct {
     }
 };
 
-fn parseVerifyOptions(allocator: std.mem.Allocator, args: []const []const u8) !VerifyOptions {
+fn parseVerifyOptions(args: []const []const u8) !VerifyOptions {
     var options = VerifyOptions{};
 
-    if (try envOwned(allocator, "ZEVM_VERIFY_SHARD")) |value| {
-        defer allocator.free(value);
+    if (environmentValue("ZEVM_VERIFY_SHARD")) |value| {
         try parseShard(value, &options);
     }
-    if (try envOwned(allocator, "ZEVM_VERIFY_SHARD_INDEX")) |value| {
-        defer allocator.free(value);
+    if (environmentValue("ZEVM_VERIFY_SHARD_INDEX")) |value| {
         options.shard_index = try parseUsizeText(value);
     }
-    if (try envOwned(allocator, "ZEVM_VERIFY_SHARD_TOTAL")) |value| {
-        defer allocator.free(value);
+    if (environmentValue("ZEVM_VERIFY_SHARD_TOTAL")) |value| {
         options.shard_total = try parseUsizeText(value);
     }
-    if (try envOwned(allocator, "ZEVM_VERIFY_TIMEOUT_SECONDS")) |value| {
-        defer allocator.free(value);
+    if (environmentValue("ZEVM_VERIFY_TIMEOUT_SECONDS")) |value| {
         options.timeout_seconds = try parseU64Text(value);
     }
-    if (try envOwned(allocator, "ZEVM_VERIFY_PROGRESS_EVERY")) |value| {
-        defer allocator.free(value);
+    if (environmentValue("ZEVM_VERIFY_PROGRESS_EVERY")) |value| {
         options.progress_every = try parseUsizeText(value);
     }
 
@@ -297,15 +302,13 @@ fn parseVerifyOptions(allocator: std.mem.Allocator, args: []const []const u8) !V
     return options;
 }
 
-fn envOwned(allocator: std.mem.Allocator, name: []const u8) !?[]u8 {
-    return std.process.getEnvVarOwned(allocator, name) catch |err| switch (err) {
-        error.EnvironmentVariableNotFound => null,
-        else => err,
-    };
+fn environmentValue(name: [:0]const u8) ?[]const u8 {
+    const value = std.c.getenv(name) orelse return null;
+    return std.mem.span(value);
 }
 
 fn parseShard(text: []const u8, options: *VerifyOptions) !void {
-    const slash = std.mem.indexOfScalar(u8, text, '/') orelse return VerifyError.InvalidArgument;
+    const slash = std.mem.findScalar(u8, text, '/') orelse return VerifyError.InvalidArgument;
     options.shard_index = try parseUsizeText(text[0..slash]);
     options.shard_total = try parseUsizeText(text[slash + 1 ..]);
 }
@@ -325,7 +328,7 @@ fn watchdogMain(progress: *ProgressState, timeout_ns: u64) void {
 
     var last_reported_sequence: u64 = std.math.maxInt(u64);
     while (!progress.done.load(.acquire)) {
-        std.Thread.sleep(@min(timeout_ns, 5 * std.time.ns_per_s));
+        sleep(@min(timeout_ns, 5 * std.time.ns_per_s));
 
         const started_ns = progress.task_started_ns.load(.acquire);
         if (started_ns == 0) continue;
@@ -345,7 +348,7 @@ fn watchdogMain(progress: *ProgressState, timeout_ns: u64) void {
 }
 
 fn monotonicNowNs() u64 {
-    const now_ns = std.time.nanoTimestamp();
+    const now_ns = std.Io.Clock.awake.now(io()).nanoseconds;
     return if (now_ns < 0) 0 else @intCast(now_ns);
 }
 
@@ -379,7 +382,8 @@ fn maxResidentSetBytes(raw: isize) u64 {
     };
 }
 
-pub fn main() !void {
+pub fn main(init: std.process.Init) !void {
+    process_io = init.io;
     var gpa = std.heap.DebugAllocator(.{
         .stack_trace_frames = 0,
         .enable_memory_limit = true,
@@ -388,19 +392,18 @@ pub fn main() !void {
     defer _ = gpa.deinit();
     const allocator = gpa.allocator();
 
-    const args = try std.process.argsAlloc(allocator);
-    defer std.process.argsFree(allocator, args);
+    const args = try init.minimal.args.toSlice(init.arena.allocator());
     if (args.len < 3) return VerifyError.MissingArgument;
 
     const repo_root = args[1];
-    const options = try parseVerifyOptions(allocator, args[3..]);
+    const options = try parseVerifyOptions(args[3..]);
 
-    var timer = try std.time.Timer.start();
+    const started_ns = monotonicNowNs();
     var progress = ProgressState{};
     var ctx = VerifyContext{
         .options = options,
         .progress = &progress,
-        .timer = &timer,
+        .started_ns = started_ns,
         .mid_forks_only = std.mem.eql(u8, args[2], "--mid-forks"),
     };
     defer for (std.enums.values(guillotine_mini.Hardfork)) |fork| {
@@ -444,7 +447,7 @@ pub fn main() !void {
         const current = progress.copyCurrentTask(&task_buffer);
         std.debug.print("external-verify: failed error={s} elapsed_ms={d} current=\"{s}\"\n", .{
             @errorName(err),
-            timer.read() / std.time.ns_per_ms,
+            (monotonicNowNs() -| started_ns) / std.time.ns_per_ms,
             current,
         });
         printMemoryDiagnostics("external-verify: final diagnostics", gpa.total_requested_bytes);
@@ -461,7 +464,7 @@ pub fn main() !void {
         progress.unsupported.load(.monotonic),
         progress.failed.load(.monotonic),
         progress.skipped.load(.monotonic),
-        timer.read() / std.time.ns_per_ms,
+        (monotonicNowNs() -| started_ns) / std.time.ns_per_ms,
     });
     printMemoryDiagnostics("external-verify: final diagnostics", gpa.total_requested_bytes);
 }
@@ -479,7 +482,7 @@ fn runExternalVerify(allocator: std.mem.Allocator, repo_root: []const u8, zevm_b
 fn runRlpFixtures(allocator: std.mem.Allocator, repo_root: []const u8, ctx: *VerifyContext) !void {
     const root_path = try std.fs.path.join(allocator, &.{ repo_root, rlp_tests.fixture_root });
     defer allocator.free(root_path);
-    const files = try rlp_tests.listFixtureFiles(allocator, root_path);
+    const files = try rlp_tests.listFixtureFiles(io(), allocator, root_path);
     defer rlp_tests.freeFixtureFiles(allocator, files);
     if (files.len == 0) return VerifyError.InvalidFixture;
 
@@ -702,17 +705,17 @@ fn resolveRepoPath(allocator: std.mem.Allocator, repo_root: []const u8, path: []
 }
 
 fn runLegacyStateFixtureDir(allocator: std.mem.Allocator, path: []const u8, label_path: []const u8, ctx: *VerifyContext) !void {
-    var dir = try std.fs.openDirAbsolute(path, .{ .iterate = true });
-    defer dir.close();
+    var dir = try std.Io.Dir.cwd().openDir(io(), path, .{ .iterate = true });
+    defer dir.close(io());
 
-    var names = std.ArrayList([]const u8){};
+    var names: std.ArrayList([]const u8) = .empty;
     defer {
         for (names.items) |name| allocator.free(name);
         names.deinit(allocator);
     }
 
     var it = dir.iterate();
-    while (try it.next()) |entry| {
+    while (try it.next(io())) |entry| {
         if (entry.kind != .file or !std.mem.endsWith(u8, entry.name, ".json")) continue;
         try names.append(allocator, try allocator.dupe(u8, entry.name));
     }
@@ -946,9 +949,9 @@ const LatestForkStateReport = struct {
     /// Writes the failure lines to `path`, replacing the file. An empty file
     /// means the run had no failures.
     fn writeFailures(self: *const LatestForkStateReport, path: []const u8) !void {
-        var file = try std.fs.createFileAbsolute(path, .{ .truncate = true });
-        defer file.close();
-        for (self.failures.items) |line| try file.writeAll(line);
+        var file = try std.Io.Dir.cwd().createFile(io(), path, .{ .truncate = true });
+        defer file.close(io());
+        for (self.failures.items) |line| try file.writeStreamingAll(io(), line);
     }
 
     fn get(self: *const LatestForkStateReport, allocator: std.mem.Allocator, fork: []const u8, category: []const u8) !?LatestForkStateTally {
@@ -982,9 +985,9 @@ fn latestForkStateForkName(name: []const u8) ?[]const u8 {
 fn latestForkStateCategory(member_name: []const u8) ?[]const u8 {
     const marker = "GeneralStateTests/";
     if (!std.mem.endsWith(u8, member_name, ".json")) return null;
-    const start = (std.mem.indexOf(u8, member_name, marker) orelse return null) + marker.len;
+    const start = (std.mem.find(u8, member_name, marker) orelse return null) + marker.len;
     const relative = member_name[start..];
-    const slash = std.mem.lastIndexOfScalar(u8, relative, '/') orelse return null;
+    const slash = std.mem.findScalarLast(u8, relative, '/') orelse return null;
     const category = relative[0..slash];
     if (category.len == 0 or category[0] == '.') return null;
     return category;
@@ -1005,10 +1008,10 @@ fn runLatestForkStateReport(allocator: std.mem.Allocator, repo_root: []const u8,
     var report = LatestForkStateReport{};
     defer report.deinit(allocator);
 
-    var file = try std.fs.openFileAbsolute(archive_path, .{});
-    defer file.close();
+    var file = try std.Io.Dir.cwd().openFile(io(), archive_path, .{});
+    defer file.close(io());
     var file_buffer: [64 * 1024]u8 = undefined;
-    var file_reader = file.reader(&file_buffer);
+    var file_reader = file.reader(io(), &file_buffer);
     const window = try allocator.alloc(u8, std.compress.flate.max_window_len);
     defer allocator.free(window);
     var decompress = std.compress.flate.Decompress.init(&file_reader.interface, .gzip, window);
@@ -1240,7 +1243,7 @@ fn dumpStateRootHypotheses(
     const no_coinbase_hex = std.fmt.bytesToHex(no_coinbase_root, .lower);
     std.debug.print("state root hypothesis=no-coinbase-fee root=0x{s}\n", .{&no_coinbase_hex});
 
-    var storage_addresses = std.ArrayList(primitives.Address){};
+    var storage_addresses: std.ArrayList(primitives.Address) = .empty;
     defer storage_addresses.deinit(allocator);
     var storage_it = sm.journaled_state.storage_cache.cache.iterator();
     while (storage_it.next()) |entry| {
@@ -1349,7 +1352,7 @@ fn runBlockchainFixtureStructuralFile(parent_allocator: std.mem.Allocator, path:
         case_count += 1;
         const fixture = entry.value_ptr.*;
         const genesis_hash = try stringField(try field(fixture, "genesisBlockHeader"), "hash");
-        const valid_chain = std.mem.indexOf(u8, path, "invalid") == null;
+        const valid_chain = std.mem.find(u8, path, "invalid") == null;
         if (fixture.object.get("blocks")) |blocks| {
             if (blocks.array.items.len == 0) return VerifyError.InvalidFixture;
 
@@ -1417,7 +1420,7 @@ fn runHiveRpcCompatibilityFixtures(allocator: std.mem.Allocator, repo_root: []co
         "lib/hive/simulators/ethereum/rpc-compat/testload.go",
     });
     defer allocator.free(simulator_path);
-    std.fs.accessAbsolute(simulator_path, .{}) catch return VerifyError.InvalidFixture;
+    std.Io.Dir.cwd().access(io(), simulator_path, .{}) catch return VerifyError.InvalidFixture;
 
     const forkenv_path = try std.fs.path.join(allocator, &.{ repo_root, "lib/execution-apis/tests/forkenv.json" });
     defer allocator.free(forkenv_path);
@@ -1433,25 +1436,25 @@ fn runHiveRpcCompatibilityFixtures(allocator: std.mem.Allocator, repo_root: []co
     const engine_port = ports.engine;
     const config_path = try writeHiveRpcCompatibilityConfig(allocator, repo_root, forkenv.value, port, genesis_path, chain_rlp_path);
     defer {
-        std.fs.cwd().deleteFile(config_path) catch {};
+        std.Io.Dir.cwd().deleteFile(io(), config_path) catch {};
         allocator.free(config_path);
     }
 
     const secret_path = try std.mem.concat(allocator, u8, &.{ config_path, ".jwt" });
     defer allocator.free(secret_path);
     var secret: [32]u8 = undefined;
-    std.crypto.random.bytes(&secret);
-    const secret_file = try std.fs.cwd().createFile(secret_path, .{ .exclusive = true, .mode = 0o600 });
-    defer std.fs.cwd().deleteFile(secret_path) catch {};
+    try io().randomSecure(&secret);
+    const secret_file = try std.Io.Dir.cwd().createFile(io(), secret_path, .{ .exclusive = true, .permissions = .fromMode(0o600) });
+    defer std.Io.Dir.cwd().deleteFile(io(), secret_path) catch {};
     {
-        defer secret_file.close();
-        try secret_file.writeAll(&std.fmt.bytesToHex(secret, .lower));
+        defer secret_file.close(io());
+        try secret_file.writeStreamingAll(io(), &std.fmt.bytesToHex(secret, .lower));
     }
 
     var port_buf: [5]u8 = undefined;
     const port_arg = try std.fmt.bufPrint(&port_buf, "{d}", .{engine_port});
-    var engine_child = try spawnFixtureNode(allocator, repo_root, &.{ zevm_bin, "--config", config_path, "--engine-port", port_arg, "--authrpc.jwtsecret", secret_path });
-    defer _ = engine_child.kill() catch {};
+    var engine_child = try spawnFixtureNode(repo_root, &.{ zevm_bin, "--config", config_path, "--engine-port", port_arg, "--authrpc.jwtsecret", secret_path });
+    defer engine_child.kill(io());
 
     if (ctx.claimTask(hive_rpc_head_forkchoice_path)) |task_id| {
         const started_ns = ctx.startTask(task_id, "hive-rpc-compat", hive_rpc_head_forkchoice_path);
@@ -1467,8 +1470,8 @@ fn runHiveRpcCompatibilityFixtures(allocator: std.mem.Allocator, repo_root: []co
     // Dev RPC methods are available on the loopback-only node with Engine RPC disabled.
     var dev_port_buf: [5]u8 = undefined;
     const dev_port_arg = try std.fmt.bufPrint(&dev_port_buf, "{d}", .{ports.dev});
-    var dev_child = try spawnFixtureNode(allocator, repo_root, &.{ zevm_bin, "--config", config_path, "--port", dev_port_arg });
-    defer _ = dev_child.kill() catch {};
+    var dev_child = try spawnFixtureNode(repo_root, &.{ zevm_bin, "--config", config_path, "--port", dev_port_arg });
+    defer dev_child.kill(io());
 
     const hive_rpc_fixture_paths = try discoverHiveRpcFixturePaths(allocator, repo_root);
     defer freeStringList(allocator, hive_rpc_fixture_paths);
@@ -1492,54 +1495,54 @@ fn runHiveRpcCompatibilityFixtures(allocator: std.mem.Allocator, repo_root: []co
     }
 }
 
-fn spawnFixtureNode(allocator: std.mem.Allocator, repo_root: []const u8, args: []const []const u8) !std.process.Child {
-    var child = std.process.Child.init(args, allocator);
-    child.cwd = repo_root;
-    child.stdin_behavior = .Close;
-    child.stdout_behavior = .Close;
-    child.stderr_behavior = .Close;
-    try child.spawn();
-    return child;
+fn spawnFixtureNode(repo_root: []const u8, args: []const []const u8) !std.process.Child {
+    return std.process.spawn(io(), .{
+        .argv = args,
+        .cwd = .{ .path = repo_root },
+        .stdin = .close,
+        .stdout = .close,
+        .stderr = .close,
+    });
 }
 
 fn discoverHiveRpcFixturePaths(allocator: std.mem.Allocator, repo_root: []const u8) ![][]const u8 {
     const tests_dir = try std.fs.path.join(allocator, &.{ repo_root, "lib/execution-apis/tests" });
     defer allocator.free(tests_dir);
 
-    var root = try std.fs.openDirAbsolute(tests_dir, .{ .iterate = true });
-    defer root.close();
+    var root = try std.Io.Dir.cwd().openDir(io(), tests_dir, .{ .iterate = true });
+    defer root.close(io());
 
-    var method_dirs = std.ArrayList([]const u8){};
+    var method_dirs: std.ArrayList([]const u8) = .empty;
     defer {
         for (method_dirs.items) |method_dir| allocator.free(method_dir);
         method_dirs.deinit(allocator);
     }
 
     var root_it = root.iterate();
-    while (try root_it.next()) |entry| {
+    while (try root_it.next(io())) |entry| {
         if (entry.kind != .directory) continue;
         try method_dirs.append(allocator, try allocator.dupe(u8, entry.name));
     }
     std.mem.sort([]const u8, method_dirs.items, {}, lessThanBytes);
 
-    var paths = std.ArrayList([]const u8){};
+    var paths: std.ArrayList([]const u8) = .empty;
     errdefer {
         for (paths.items) |path| allocator.free(path);
         paths.deinit(allocator);
     }
 
     for (method_dirs.items) |method_dir| {
-        var subdir = try root.openDir(method_dir, .{ .iterate = true });
-        defer subdir.close();
+        var subdir = try root.openDir(io(), method_dir, .{ .iterate = true });
+        defer subdir.close(io());
 
-        var file_names = std.ArrayList([]const u8){};
+        var file_names: std.ArrayList([]const u8) = .empty;
         defer {
             for (file_names.items) |file_name| allocator.free(file_name);
             file_names.deinit(allocator);
         }
 
         var sub_it = subdir.iterate();
-        while (try sub_it.next()) |entry| {
+        while (try sub_it.next(io())) |entry| {
             if (entry.kind != .file or !std.mem.endsWith(u8, entry.name, ".io")) continue;
             try file_names.append(allocator, try allocator.dupe(u8, entry.name));
         }
@@ -1579,9 +1582,9 @@ fn writeHiveRpcCompatibilityConfig(
 ) ![]u8 {
     const temp_dir = try std.fs.path.join(allocator, &.{ repo_root, ".zig-cache", "tmp" });
     defer allocator.free(temp_dir);
-    try std.fs.cwd().makePath(temp_dir);
+    try std.Io.Dir.cwd().createDirPath(io(), temp_dir);
 
-    const timestamp = std.time.nanoTimestamp();
+    const timestamp = std.Io.Clock.real.now(io()).nanoseconds;
     const file_name = try std.fmt.allocPrint(allocator, "external-verify-hive-rpc-{d}.json", .{timestamp});
     defer allocator.free(file_name);
     const config_path = try std.fs.path.join(allocator, &.{ temp_dir, file_name });
@@ -1659,9 +1662,9 @@ fn writeHiveRpcCompatibilityConfig(
     const body = try out.toOwnedSlice();
     defer allocator.free(body);
 
-    var file = try std.fs.cwd().createFile(config_path, .{ .truncate = true });
-    defer file.close();
-    try file.writeAll(body);
+    var file = try std.Io.Dir.cwd().createFile(io(), config_path, .{ .truncate = true });
+    defer file.close(io());
+    try file.writeStreamingAll(io(), body);
 
     return config_path;
 }
@@ -1695,7 +1698,7 @@ fn parseDecimalU64Json(value: std.json.Value) !u64 {
 }
 
 fn runHiveHeadForkchoice(allocator: std.mem.Allocator, engine_port: u16, path: []const u8, secret: *const [32]u8) !void {
-    const body = try std.fs.cwd().readFileAlloc(allocator, path, 64 * 1024);
+    const body = try std.Io.Dir.cwd().readFileAlloc(io(), path, allocator, .limited(64 * 1024));
     defer allocator.free(body);
 
     var parsed_request = std.json.parseFromSlice(std.json.Value, allocator, body, .{
@@ -1706,7 +1709,7 @@ fn runHiveHeadForkchoice(allocator: std.mem.Allocator, engine_port: u16, path: [
     if (params != .array or params.array.items.len < 1) return VerifyError.InvalidFixture;
     const head_hash = try stringField(params.array.items[0], "headBlockHash");
 
-    const authorization = try zevm.rpc.server.engineJwtAuthorization(allocator, secret, std.time.timestamp());
+    const authorization = try zevm.rpc.server.engineJwtAuthorization(allocator, secret, std.Io.Clock.real.now(io()).toSeconds());
     defer allocator.free(authorization);
     const response_text = try waitForRpc(allocator, engine_port, body, authorization);
     defer allocator.free(response_text);
@@ -1743,10 +1746,10 @@ const RpcIoTest = struct {
 };
 
 fn readRpcIoTest(allocator: std.mem.Allocator, path: []const u8) !RpcIoTest {
-    const bytes = try std.fs.cwd().readFileAlloc(allocator, path, 1024 * 1024);
+    const bytes = try std.Io.Dir.cwd().readFileAlloc(io(), path, allocator, .limited(1024 * 1024));
     defer allocator.free(bytes);
 
-    var messages = std.ArrayList(RpcIoMessage){};
+    var messages: std.ArrayList(RpcIoMessage) = .empty;
     var in_header = true;
     var speconly = false;
     errdefer {
@@ -1815,18 +1818,18 @@ fn runRpcIoTest(allocator: std.mem.Allocator, port: u16, test_case: RpcIoTest, m
 }
 
 fn reserveDistinctLoopbackPorts() !ReservedPorts {
-    const address = try std.net.Address.parseIp("127.0.0.1", 0);
-    var rpc_server = try address.listen(.{});
-    defer rpc_server.deinit();
-    var engine_server = try address.listen(.{});
-    defer engine_server.deinit();
-    var dev_server = try address.listen(.{});
-    defer dev_server.deinit();
+    const address: std.Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    var rpc_server = try address.listen(io(), .{});
+    defer rpc_server.deinit(io());
+    var engine_server = try address.listen(io(), .{});
+    defer engine_server.deinit(io());
+    var dev_server = try address.listen(io(), .{});
+    defer dev_server.deinit(io());
 
     return .{
-        .dev = dev_server.listen_address.getPort(),
-        .rpc = rpc_server.listen_address.getPort(),
-        .engine = engine_server.listen_address.getPort(),
+        .dev = dev_server.socket.address.getPort(),
+        .rpc = rpc_server.socket.address.getPort(),
+        .engine = engine_server.socket.address.getPort(),
     };
 }
 
@@ -2007,7 +2010,7 @@ fn jsonObjectComparableFieldCount(object: std.json.ObjectMap, ignore_error_messa
 }
 
 fn readJson(allocator: std.mem.Allocator, path: []const u8) !std.json.Parsed(std.json.Value) {
-    const bytes = try std.fs.cwd().readFileAlloc(allocator, path, 32 * 1024 * 1024);
+    const bytes = try std.Io.Dir.cwd().readFileAlloc(io(), path, allocator, .limited(32 * 1024 * 1024));
     defer allocator.free(bytes);
     return std.json.parseFromSlice(std.json.Value, allocator, bytes, .{ .allocate = .alloc_always });
 }
@@ -2141,8 +2144,8 @@ fn legacyTxFromFixtureCase(allocator: std.mem.Allocator, fixture: std.json.Value
             .value = value,
             .data = data,
             .v = 0,
-            .r = [_]u8{0} ** 32,
-            .s = [_]u8{0} ** 32,
+            .r = @as([32]u8, @splat(0)),
+            .s = @as([32]u8, @splat(0)),
         },
         .options = .{
             .access_list = access_list,
@@ -2296,7 +2299,7 @@ fn parseIndex(value: std.json.Value) !usize {
 fn senderFromPre(pre: std.json.Value) !primitives.Address {
     var it = pre.object.iterator();
     while (it.next()) |entry| {
-        if (std.mem.indexOf(u8, entry.key_ptr.*, "sender")) |_| {
+        if (std.mem.find(u8, entry.key_ptr.*, "sender")) |_| {
             return parseAddressText(entry.key_ptr.*);
         }
     }
@@ -2397,12 +2400,12 @@ fn computeStateRoot(
     block_coinbase: primitives.Address,
     pre_state: std.json.Value,
 ) !primitives.Hash.Hash {
-    var keys = std.ArrayList([]const u8){};
+    var keys: std.ArrayList([]const u8) = .empty;
     defer {
         for (keys.items) |key| allocator.free(key);
         keys.deinit(allocator);
     }
-    var values = std.ArrayList([]const u8){};
+    var values: std.ArrayList([]const u8) = .empty;
     defer {
         for (values.items) |value| allocator.free(value);
         values.deinit(allocator);
@@ -2520,12 +2523,12 @@ fn preStateHasEmptyAccount(pre_state: std.json.Value, address: primitives.Addres
 fn computeStorageRoot(allocator: std.mem.Allocator, sm: *state_manager.StateManager, address: primitives.Address) !primitives.Hash.Hash {
     const slots = sm.journaled_state.storage_cache.cache.getPtr(address) orelse return primitives.State.EMPTY_TRIE_ROOT;
 
-    var keys = std.ArrayList([]const u8){};
+    var keys: std.ArrayList([]const u8) = .empty;
     defer {
         for (keys.items) |key| allocator.free(key);
         keys.deinit(allocator);
     }
-    var values = std.ArrayList([]const u8){};
+    var values: std.ArrayList([]const u8) = .empty;
     defer {
         for (values.items) |value| allocator.free(value);
         values.deinit(allocator);
@@ -2555,7 +2558,7 @@ fn computeStorageRoot(allocator: std.mem.Allocator, sm: *state_manager.StateMana
 }
 
 fn computeLogsHash(allocator: std.mem.Allocator, logs: []const primitives.EventLog.EventLog) !primitives.Hash.Hash {
-    var encoded_logs = std.ArrayList([]const u8){};
+    var encoded_logs: std.ArrayList([]const u8) = .empty;
     defer {
         for (encoded_logs.items) |encoded| allocator.free(encoded);
         encoded_logs.deinit(allocator);
@@ -2577,7 +2580,7 @@ fn encodeLogForHash(allocator: std.mem.Allocator, log: primitives.EventLog.Event
     const address = try primitives.Rlp.encodeBytes(allocator, log.address.bytes[0..]);
     defer allocator.free(address);
 
-    var encoded_topics = std.ArrayList([]const u8){};
+    var encoded_topics: std.ArrayList([]const u8) = .empty;
     defer {
         for (encoded_topics.items) |topic| allocator.free(topic);
         encoded_topics.deinit(allocator);
@@ -2601,7 +2604,7 @@ fn encodeRlpListFromEncoded(allocator: std.mem.Allocator, encoded_items: []const
         payload_len = std.math.add(usize, payload_len, item.len) catch return VerifyError.InvalidFixture;
     }
 
-    var result = std.ArrayList(u8){};
+    var result: std.ArrayList(u8) = .empty;
     errdefer result.deinit(allocator);
     if (payload_len < 56) {
         try result.append(allocator, 0xc0 + @as(u8, @intCast(payload_len)));
@@ -2707,7 +2710,7 @@ fn parseAddressValue(value: std.json.Value) !primitives.Address {
 }
 
 fn parseAddressText(text: []const u8) !primitives.Address {
-    const start = if (std.mem.lastIndexOf(u8, text, "0x")) |index| index + 2 else 0;
+    const start = if (std.mem.findLast(u8, text, "0x")) |index| index + 2 else 0;
     if (text.len < start + 40) return VerifyError.InvalidAddress;
     const hex = text[start .. start + 40];
     var bytes: [20]u8 = undefined;
@@ -2788,7 +2791,7 @@ fn waitForRpc(allocator: std.mem.Allocator, port: u16, body: []const u8, authori
             return response;
         } else |err| {
             last_error = err;
-            std.Thread.sleep(100 * std.time.ns_per_ms);
+            sleep(100 * std.time.ns_per_ms);
         }
     }
     if (last_error) |err| {
@@ -2804,8 +2807,9 @@ fn waitForRpc(allocator: std.mem.Allocator, port: u16, body: []const u8, authori
 }
 
 fn sendRpcRequest(allocator: std.mem.Allocator, port: u16, body: []const u8, authorization: ?[]const u8) ![]u8 {
-    var stream = try std.net.tcpConnectToHost(allocator, "127.0.0.1", port);
-    defer stream.close();
+    const address: std.Io.net.IpAddress = .{ .ip4 = .loopback(port) };
+    var stream = try address.connect(io(), .{ .mode = .stream, .protocol = .tcp });
+    defer stream.close(io());
 
     const request = if (authorization) |value| try std.fmt.allocPrint(
         allocator,
@@ -2817,23 +2821,26 @@ fn sendRpcRequest(allocator: std.mem.Allocator, port: u16, body: []const u8, aut
         .{ port, body.len, body },
     );
     defer allocator.free(request);
-    try stream.writeAll(request);
+    var stream_writer = stream.writer(io(), &.{});
+    try stream_writer.interface.writeAll(request);
+    try stream_writer.interface.flush();
 
-    var response = std.ArrayList(u8){};
+    var response: std.ArrayList(u8) = .empty;
     errdefer response.deinit(allocator);
     var body_start: ?usize = null;
     var content_length: ?usize = null;
     var buffer: [4096]u8 = undefined;
+    var stream_reader = stream.reader(io(), &.{});
     while (true) {
-        const amount = try stream.read(&buffer);
-        if (amount == 0) {
-            if (body_start == null or content_length == null) return VerifyError.RpcSmokeFailed;
-            break;
-        }
+        var slices = [_][]u8{&buffer};
+        const amount = stream_reader.interface.readVec(&slices) catch |err| switch (err) {
+            error.EndOfStream => break,
+            error.ReadFailed => return stream_reader.err.?,
+        };
         try response.appendSlice(allocator, buffer[0..amount]);
 
         if (body_start == null) {
-            if (std.mem.indexOf(u8, response.items, "\r\n\r\n")) |index| {
+            if (std.mem.find(u8, response.items, "\r\n\r\n")) |index| {
                 body_start = index + 4;
                 content_length = parseHttpContentLength(response.items[0..index]) orelse return VerifyError.RpcSmokeFailed;
             }
@@ -2859,7 +2866,7 @@ fn parseHttpContentLength(headers: []const u8) ?usize {
     var lines = std.mem.splitScalar(u8, headers, '\n');
     while (lines.next()) |raw_line| {
         const line = std.mem.trim(u8, raw_line, " \t\r");
-        const colon = std.mem.indexOfScalar(u8, line, ':') orelse continue;
+        const colon = std.mem.findScalar(u8, line, ':') orelse continue;
         const name = std.mem.trim(u8, line[0..colon], " \t\r");
         if (!std.ascii.eqlIgnoreCase(name, "content-length")) continue;
         const value = std.mem.trim(u8, line[colon + 1 ..], " \t\r");
@@ -2981,13 +2988,13 @@ test "latest-fork state report writes one line per failure" {
 
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
     const path = try std.fs.path.join(allocator, &.{ dir_path, "failures.tsv" });
     defer allocator.free(path);
     try report.writeFailures(path);
 
-    const written = try tmp.dir.readFileAlloc(allocator, "failures.tsv", 4096);
+    const written = try tmp.dir.readFileAlloc(std.testing.io, "failures.tsv", allocator, .limited(4096));
     defer allocator.free(written);
     try std.testing.expectEqualStrings(
         "Cancun\tstCreate2\tUnexpectedState\ta.json :: a :: Cancun post=0\n" ++

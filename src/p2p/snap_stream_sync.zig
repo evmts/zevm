@@ -5,6 +5,7 @@
 //! bounded working RAM, resumable per-shard checkpoints, repivot-tolerant
 //! storage fetching, 16-way parallel `StackTrie`, `DiskHealer`, and ancestor backfill.
 const std = @import("std");
+const native_io = @import("../platform/native/io.zig");
 const snapsync = @import("../snapsync/root.zig");
 const runtime_mod = @import("../node/runtime.zig");
 const runtime_full = @import("../node/runtime_full.zig");
@@ -41,8 +42,8 @@ pub const Report = struct {
     repivots: u64,
 };
 
-const zero_hash = [_]u8{0} ** 32;
-const max_hash = [_]u8{0xff} ** 32;
+const zero_hash = @as([32]u8, @splat(0));
+const max_hash = @as([32]u8, @splat(0xff));
 
 fn shardStart(shard_id: u8) [32]u8 {
     var out = zero_hash;
@@ -62,7 +63,7 @@ const StreamSyncer = struct {
     host: *runtime_full.FullNodeHost,
     client: stream_client.SnapPeerClient,
     options: Options,
-    pivot_mutex: std.Thread.Mutex = .{},
+    pivot_mutex: native_io.Mutex = .{},
     pivot: snap_fetch.Pivot = undefined,
     accounts_synced: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
     storage_slots_synced: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
@@ -77,7 +78,7 @@ const StreamSyncer = struct {
     }
 
     pub fn setPhase(self: *const StreamSyncer, phase: runtime_mod.NodeRuntime.SnapPhase) void {
-        self.svc.rt.snap_phase.store(@intFromEnum(phase), .seq_cst);
+        self.svc.rt.snap_phase.store(@backingInt(phase), .seq_cst);
     }
 
     pub fn currentPivot(self: *StreamSyncer) snap_fetch.Pivot {
@@ -100,7 +101,7 @@ const StreamSyncer = struct {
     }
 
     pub fn maybeLogProgress(self: *StreamSyncer, stage: []const u8) void {
-        const now = std.time.milliTimestamp();
+        const now = native_io.milliTimestamp();
         const prev = self.last_log_ms.load(.monotonic);
         if (now - prev < 5_000) return;
         if (self.last_log_ms.cmpxchgWeak(prev, now, .monotonic, .monotonic) != null) return;
@@ -131,7 +132,7 @@ const StreamSyncer = struct {
         const hi: u64 = self.svc.rt.p2p_highest_block.load(.monotonic);
         const p = self.currentPivot();
         if (hi <= p.number + 96) return;
-        const now = std.time.milliTimestamp();
+        const now = native_io.milliTimestamp();
         const prev = self.last_proactive_repivot_ms.load(.monotonic);
         if (now - prev < 30_000) return;
         if (self.last_proactive_repivot_ms.cmpxchgWeak(prev, now, .monotonic, .monotonic) != null) return;
@@ -159,7 +160,7 @@ const StreamSyncer = struct {
                 ) catch |err| switch (err) {
                     error.OutOfMemory => return err,
                     else => {
-                        std.Thread.sleep(500 * std.time.ns_per_ms);
+                        native_io.sleep(500 * std.time.ns_per_ms);
                         continue;
                     },
                 };
@@ -169,7 +170,7 @@ const StreamSyncer = struct {
                     next_pivot = next;
                     break;
                 }
-                std.Thread.sleep(500 * std.time.ns_per_ms);
+                native_io.sleep(500 * std.time.ns_per_ms);
             }
         }
         const next = next_pivot orelse return error.PivotUnavailable;
@@ -184,9 +185,9 @@ const StreamSyncer = struct {
             if (cur.accounts_complete) return;
         } else {
             try self.host.node.kv.deleteRange(.accounts, &.{}, &max_hash);
-            try self.host.node.kv.deleteRange(.storage, &.{}, &([_]u8{0xff} ** 64));
-            try self.host.node.kv.deleteRange(.trie_accounts, &.{}, &([_]u8{0xff} ** 33));
-            try self.host.node.kv.deleteRange(.trie_storage, &.{}, &([_]u8{0xff} ** 65));
+            try self.host.node.kv.deleteRange(.storage, &.{}, &(@as([64]u8, @splat(0xff))));
+            try self.host.node.kv.deleteRange(.trie_accounts, &.{}, &(@as([33]u8, @splat(0xff))));
+            try self.host.node.kv.deleteRange(.trie_storage, &.{}, &(@as([65]u8, @splat(0xff))));
             try self.host.node.snap_sink.clearShardCursors();
             try self.host.node.snap_sink.clearStorageShardCursors();
             try snap_disk_heal.clearPersistedHealState(self.host.node.kv);
@@ -217,8 +218,8 @@ const StreamSyncer = struct {
     }
 
     fn runParallelAccountShards(self: *StreamSyncer) !void {
-        var errs = [_]?anyerror{null} ** 16;
-        var threads = [_]?std.Thread{null} ** 16;
+        var errs = @as([16]?anyerror, @splat(null));
+        var threads = @as([16]?std.Thread, @splat(null));
         for (0..16) |i| {
             const sid: u8 = @intCast(i);
             threads[i] = std.Thread.spawn(.{}, accountShardWorker, .{ self, sid, &errs[i] }) catch null;
@@ -257,7 +258,7 @@ const StreamSyncer = struct {
                 limit_key,
                 self.options.response_bytes,
             )) orelse {
-                std.Thread.sleep(250 * std.time.ns_per_ms);
+                native_io.sleep(250 * std.time.ns_per_ms);
                 continue;
             };
             defer res.range.deinit(self.allocator);
@@ -349,7 +350,7 @@ const StreamSyncer = struct {
         self.heal_nodes.store(progress.nodes_healed, .monotonic);
         self.bytecodes_synced.store(progress.codes_fetched, .monotonic);
         self.syncTelemetry();
-        const now = std.time.milliTimestamp();
+        const now = native_io.milliTimestamp();
         const prev = self.last_log_ms.load(.monotonic);
         if (now - prev < 5_000) return;
         if (self.last_log_ms.cmpxchgWeak(prev, now, .monotonic, .monotonic) != null) return;
@@ -421,7 +422,7 @@ const StreamSyncer = struct {
             var peer_ids: [64]u64 = undefined;
             while (wait_steps < 60 and !self.isStopped()) : (wait_steps += 1) {
                 if (self.client.link.peers(true, &peer_ids).len >= 4) break;
-                std.Thread.sleep(500 * std.time.ns_per_ms);
+                native_io.sleep(500 * std.time.ns_per_ms);
             }
         }
         // Immediately advance any stale pre-trie_build pivot before launching DiskHealer.

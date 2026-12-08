@@ -2,6 +2,7 @@
 //! when `ZEVM_HEAP_ACCOUNTING=1`, the root allocator's live-byte counters
 //! (`heap_accounting.zig`).
 const std = @import("std");
+const native_io = @import("platform/native/io.zig");
 const builtin = @import("builtin");
 const heap_accounting = @import("heap_accounting.zig");
 
@@ -20,7 +21,7 @@ pub fn parseProcessStatus(text: []const u8) ?ProcessMemory {
     var threads: ?u64 = null;
     var lines = std.mem.tokenizeScalar(u8, text, '\n');
     while (lines.next()) |line| {
-        const colon = std.mem.indexOfScalar(u8, line, ':') orelse continue;
+        const colon = std.mem.findScalar(u8, line, ':') orelse continue;
         var fields = std.mem.tokenizeAny(u8, line[colon + 1 ..], " \t");
         const value = std.fmt.parseInt(u64, fields.next() orelse continue, 10) catch continue;
         const key = line[0..colon];
@@ -39,9 +40,11 @@ pub fn parseProcessStatus(text: []const u8) ?ProcessMemory {
 pub fn readProcessMemory() ?ProcessMemory {
     if (builtin.os.tag != .linux) return null;
     var buf: [4096]u8 = undefined;
-    const file = std.fs.openFileAbsolute("/proc/self/status", .{}) catch return null;
-    defer file.close();
-    const n = file.readAll(&buf) catch return null;
+    const io = native_io.handle();
+    const file = std.Io.Dir.openFileAbsolute(io, "/proc/self/status", .{}) catch return null;
+    defer file.close(io);
+    var reader = file.reader(io, &.{});
+    const n = reader.interface.readSliceShort(&buf) catch return null;
     return parseProcessStatus(buf[0..n]);
 }
 
@@ -83,15 +86,15 @@ test "parseProcessStatus reads the anon/file split and thread count" {
 
 test "write emits heap gauges only when accounting is on" {
     const allocator = std.testing.allocator;
-    var out = std.ArrayList(u8){};
-    defer out.deinit(allocator);
+    var out = std.Io.Writer.Allocating.init(allocator);
+    defer out.deinit();
     const process = ProcessMemory{ .rss_anon_bytes = 100, .rss_file_bytes = 20, .threads = 3 };
-    try write(out.writer(allocator), process, null);
-    try std.testing.expect(std.mem.indexOf(u8, out.items, "zevm_process_rss_anon_bytes 100\n") != null);
-    try std.testing.expect(std.mem.indexOf(u8, out.items, "zevm_heap_") == null);
+    try write(&out.writer, process, null);
+    try std.testing.expect(std.mem.find(u8, out.written(), "zevm_process_rss_anon_bytes 100\n") != null);
+    try std.testing.expect(std.mem.find(u8, out.written(), "zevm_heap_") == null);
 
     out.clearRetainingCapacity();
-    try write(out.writer(allocator), null, .{
+    try write(&out.writer, null, .{
         .live_bytes = 9000,
         .live_allocations = 2,
         .allocated_bytes_total = 20000,
@@ -99,8 +102,8 @@ test "write emits heap gauges only when accounting is on" {
         .small_live_bytes = 5000,
         .small_class_live_bytes = 8192,
     });
-    try std.testing.expect(std.mem.indexOf(u8, out.items, "zevm_process_") == null);
+    try std.testing.expect(std.mem.find(u8, out.written(), "zevm_process_") == null);
     const live = "# TYPE zevm_heap_live_bytes gauge\nzevm_heap_live_bytes 9000\n";
-    try std.testing.expect(std.mem.indexOf(u8, out.items, live) != null);
-    try std.testing.expect(std.mem.indexOf(u8, out.items, "zevm_heap_small_class_live_bytes 8192\n") != null);
+    try std.testing.expect(std.mem.find(u8, out.written(), live) != null);
+    try std.testing.expect(std.mem.find(u8, out.written(), "zevm_heap_small_class_live_bytes 8192\n") != null);
 }

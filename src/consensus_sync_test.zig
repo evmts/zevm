@@ -15,9 +15,9 @@ fn testConfig(genesis_time: u64, max_checkpoint_age: u64) consensus_sync.Network
     return .{
         .chain_id = 1,
         .genesis_time = genesis_time,
-        .genesis_validators_root = [_]u8{0} ** 32,
+        .genesis_validators_root = @as([32]u8, @splat(0)),
         .fork_config = primitives.ForkConfig.ForkConfig.mainnet(),
-        .default_checkpoint = [_]u8{0} ** 32,
+        .default_checkpoint = @as([32]u8, @splat(0)),
         .consensus_rpc = "http://localhost:5052",
         .max_checkpoint_age = max_checkpoint_age,
         .strict_checkpoint_age = false,
@@ -41,7 +41,7 @@ test "NetworkConfig.mainnet has expected genesis values" {
 test "expectedCurrentSlot matches primitives consensus calculation" {
     var engine = consensus_sync.ConsensusSyncEngine.init(testConfig(0, 1_209_600));
 
-    const expected = primitives.consensus.expectedCurrentSlot(engine.config.genesis_time);
+    const expected = primitives.consensus.expectedCurrentSlot(std.testing.io, engine.config.genesis_time);
     try std.testing.expectEqual(expected, engine.expectedCurrentSlot());
 }
 
@@ -69,17 +69,17 @@ test "advance recovers the next committee from a timed-out verified update befor
     engine.store.finalized_header.beacon.slot = 32;
     engine.verified_finalized_header = engine.store.finalized_header;
     engine.finalized_is_verified = true;
-    const initial_checkpoint = [_]u8{0x55} ** 32;
+    const initial_checkpoint = @as([32]u8, @splat(0x55));
     engine.last_checkpoint = initial_checkpoint;
-    engine.store.next_sync_committee_pubkeys = [_][48]u8{[_]u8{1} ** 48} ** 512;
-    engine.store.next_sync_committee_aggregate_pubkey = [_]u8{2} ** 48;
+    engine.store.next_sync_committee_pubkeys = @as([512][48]u8, @splat(@as([48]u8, @splat(1))));
+    engine.store.next_sync_committee_aggregate_pubkey = @as([48]u8, @splat(2));
 
     var update = std.mem.zeroes(primitives.LightClientUpdate.GenericUpdate);
     update.attested_header.beacon.slot = period_slots;
     update.signature_slot = period_slots + 1;
-    const next_branch = [_][32]u8{[_]u8{0x33} ** 32} ** 5;
-    update.next_sync_committee_pubkeys = [_][48]u8{[_]u8{3} ** 48} ** 512;
-    update.next_sync_committee_aggregate_pubkey = [_]u8{4} ** 48;
+    const next_branch = @as([5][32]u8, @splat(@as([32]u8, @splat(0x33))));
+    update.next_sync_committee_pubkeys = @as([512][48]u8, @splat(@as([48]u8, @splat(3))));
+    update.next_sync_committee_aggregate_pubkey = @as([48]u8, @splat(4));
     update.next_sync_committee_branch = next_branch[0..];
     @memset(&update.sync_committee_bits, 0xff);
     _ = consensus_verifier.applyUpdate(&engine.store, &update);
@@ -93,7 +93,7 @@ test "advance recovers the next committee from a timed-out verified update befor
     try std.testing.expectEqual(@as(u64, period_slots), engine.finalizedSlot());
     try std.testing.expectEqual(engine.finalizedSlot(), engine.optimisticSlot());
     try std.testing.expectEqual(@as(u8, 1), engine.store.current_sync_committee_pubkeys[0][0]);
-    try std.testing.expectEqual([_]u8{2} ** 48, engine.store.current_sync_committee_aggregate_pubkey);
+    try std.testing.expectEqual(@as([48]u8, @splat(2)), engine.store.current_sync_committee_aggregate_pubkey);
     try std.testing.expect(engine.store.best_valid_update == null);
     try std.testing.expectEqual(initial_checkpoint, engine.lastCheckpoint().?);
     try std.testing.expectEqual(@as(u64, 32), engine.verifiedFinalizedSlot());
@@ -108,14 +108,14 @@ test "sync failure during bootstrap does not zero an already-synced store" {
     engine.store.optimistic_header.beacon.slot = 130;
     engine.verified_finalized_header = engine.store.finalized_header;
     engine.finalized_is_verified = true;
-    const saved_checkpoint = [_]u8{0x77} ** 32;
+    const saved_checkpoint = @as([32]u8, @splat(0x77));
     engine.last_checkpoint = saved_checkpoint;
     engine.has_verified_store = true;
     engine.status = .synced;
 
     try std.testing.expectError(
         error.InvalidEndpointUrl,
-        engine.sync(std.testing.allocator, [_]u8{0x99} ** 32, .{ .source = "test" }),
+        engine.sync(std.testing.allocator, @as([32]u8, @splat(0x99)), .{ .source = "test" }),
     );
     try std.testing.expectEqual(@as(u64, 128), engine.finalizedSlot());
     try std.testing.expectEqual(@as(u64, 130), engine.optimisticSlot());
@@ -167,14 +167,14 @@ test "checkpointAgeInfo records stale startup warning fields" {
 
 test "checkpoint age derives from beacon genesis and header data" {
     var config = testConfig(0, 120);
-    config.genesis_validators_root = [_]u8{0x44} ** 32;
+    config.genesis_validators_root = @as([32]u8, @splat(0x44));
     var engine = consensus_sync.ConsensusSyncEngine.init(config);
 
-    const checkpoint = [_]u8{0xaa} ** 32;
+    const checkpoint = @as([32]u8, @splat(0xaa));
     const info = try engine.checkpointAgeInfoFromBeaconData(
         .{
             .genesis_time = 1_000,
-            .genesis_validators_root = [_]u8{0x44} ** 32,
+            .genesis_validators_root = @as([32]u8, @splat(0x44)),
         },
         .{
             .root = checkpoint,
@@ -192,7 +192,7 @@ test "checkpoint age derives from beacon genesis and header data" {
 
 test "checkpoint age rejects mismatched beacon network" {
     var config = testConfig(0, 120);
-    config.genesis_validators_root = [_]u8{0x44} ** 32;
+    config.genesis_validators_root = @as([32]u8, @splat(0x44));
     var engine = consensus_sync.ConsensusSyncEngine.init(config);
 
     try std.testing.expectError(
@@ -200,13 +200,13 @@ test "checkpoint age rejects mismatched beacon network" {
         engine.checkpointAgeInfoFromBeaconData(
             .{
                 .genesis_time = 1_000,
-                .genesis_validators_root = [_]u8{0x45} ** 32,
+                .genesis_validators_root = @as([32]u8, @splat(0x45)),
             },
             .{
-                .root = [_]u8{0xaa} ** 32,
+                .root = @as([32]u8, @splat(0xaa)),
                 .slot = 5,
             },
-            [_]u8{0xaa} ** 32,
+            @as([32]u8, @splat(0xaa)),
             1_180,
         ),
     );
@@ -214,7 +214,7 @@ test "checkpoint age rejects mismatched beacon network" {
 
 test "checkpoint age rejects header root mismatch" {
     var config = testConfig(0, 120);
-    config.genesis_validators_root = [_]u8{0x44} ** 32;
+    config.genesis_validators_root = @as([32]u8, @splat(0x44));
     var engine = consensus_sync.ConsensusSyncEngine.init(config);
 
     try std.testing.expectError(
@@ -222,20 +222,20 @@ test "checkpoint age rejects header root mismatch" {
         engine.checkpointAgeInfoFromBeaconData(
             .{
                 .genesis_time = 1_000,
-                .genesis_validators_root = [_]u8{0x44} ** 32,
+                .genesis_validators_root = @as([32]u8, @splat(0x44)),
             },
             .{
-                .root = [_]u8{0xab} ** 32,
+                .root = @as([32]u8, @splat(0xab)),
                 .slot = 5,
             },
-            [_]u8{0xaa} ** 32,
+            @as([32]u8, @splat(0xaa)),
             1_180,
         ),
     );
 }
 
 test "strict checkpoint age rejects stale startup while non-strict warns and continues" {
-    const checkpoint = [_]u8{0xaa} ** 32;
+    const checkpoint = @as([32]u8, @splat(0xaa));
     const stale_info = consensus_sync.CheckpointAgeInfo{
         .checkpoint_time_seconds = 1_000,
         .startup_time_seconds = 1_121,
@@ -285,14 +285,14 @@ test "genericFromFinalityUpdate preserves the real finality branch length" {
     const header = std.mem.zeroes(primitives.LightClientHeader.LightClientHeader);
     // Pre-Electra (Deneb) finality branch has 6 elements; the backing array is
     // 7 elements, so the bug would have surfaced a length-7 branch.
-    const finality_branch = [_][32]u8{[_]u8{0xab} ** 32} ** 6;
+    const finality_branch = @as([6][32]u8, @splat(@as([32]u8, @splat(0xab))));
 
     const finality_update = try primitives.LightClientUpdate.LightClientFinalityUpdate.fromBranch(
         header,
         header,
         finality_branch[0..],
-        [_]u8{0xaa} ** 64,
-        [_]u8{0xbb} ** 96,
+        @as([64]u8, @splat(0xaa)),
+        @as([96]u8, @splat(0xbb)),
         8_000_001,
     );
 
@@ -303,21 +303,21 @@ test "genericFromFinalityUpdate preserves the real finality branch length" {
 
 test "genericFromLightClientUpdate preserves real branch lengths" {
     const header = std.mem.zeroes(primitives.LightClientHeader.LightClientHeader);
-    const pubkeys = [_][48]u8{[_]u8{0} ** 48} ** 512;
+    const pubkeys = @as([512][48]u8, @splat(@as([48]u8, @splat(0))));
     // Pre-Electra: next-committee branch has 5 elements (backing array is 6),
     // finality branch has 6 elements (backing array is 7).
-    const next_branch = [_][32]u8{[_]u8{0xcd} ** 32} ** 5;
-    const finality_branch = [_][32]u8{[_]u8{0xab} ** 32} ** 6;
+    const next_branch = @as([5][32]u8, @splat(@as([32]u8, @splat(0xcd))));
+    const finality_branch = @as([6][32]u8, @splat(@as([32]u8, @splat(0xab))));
 
     const update = try primitives.LightClientUpdate.LightClientUpdate.fromBranches(
         header,
         pubkeys,
-        [_]u8{0} ** 48,
+        @as([48]u8, @splat(0)),
         next_branch[0..],
         header,
         finality_branch[0..],
-        [_]u8{0xaa} ** 64,
-        [_]u8{0xbb} ** 96,
+        @as([64]u8, @splat(0xaa)),
+        @as([96]u8, @splat(0xbb)),
         8_000_001,
     );
 
