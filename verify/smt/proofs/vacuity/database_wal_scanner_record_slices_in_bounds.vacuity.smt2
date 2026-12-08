@@ -14,7 +14,7 @@
 ;;   |         const rest = self.bytes[self.offset..];
 ;;   |         if (rest.len < overhead) return null;
 ;;   |         if (!std.mem.eql(u8, rest[0..2], &magic)) return null;
-;;   |         const tag: Tag = @enumFromInt(rest[2]);
+;;   |         const tag: Tag = @fromBackingInt(rest[2]);
 ;;   |         const payload_len = std.mem.readInt(u32, rest[3..7], .little);
 ;;   |         if (payload_len > max_payload_len) return null;
 ;;   |         const total = overhead + @as(usize, payload_len);

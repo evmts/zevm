@@ -112,14 +112,14 @@ pub fn main(init: std.process.Init.Minimal) !void {
         const calldata = std.mem.asBytes(&@as([256][4]u8, @splat(.{ 0x00, 0xab, 0xcd, 0xef })));
         const topics = [_][32]u8{ @as([32]u8, @splat(0xaa)), @as([32]u8, @splat(0xbb)) };
         const log_entries: [8]primitives.EventLog.EventLog = @splat(.{
-                .address = storage_contract,
-                .topics = &topics,
-                .data = calldata[0..64],
-                .block_number = 1,
-                .transaction_hash = @as([32]u8, @splat(0)),
-                .transaction_index = 0,
-                .log_index = 0,
-                .removed = false,
+            .address = storage_contract,
+            .topics = &topics,
+            .data = calldata[0..64],
+            .block_number = 1,
+            .transaction_hash = @as([32]u8, @splat(0)),
+            .transaction_index = 0,
+            .log_index = 0,
+            .removed = false,
         });
 
         const Ctx = struct {

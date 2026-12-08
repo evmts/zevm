@@ -237,8 +237,8 @@ const empty_account = "{\"nonce\":\"0x0\",\"balance\":\"0x0\",\"codeHash\":\"0xc
 test "fuzz: EIP-1186 response decoding and authenticated RLP nodes" {
     try fuzzProof({}, "");
     try byte_input.fuzz({}, fuzzProof, .{ .corpus = &.{
-        empty_account,          "{\"accountProof\":[\"0xc0\",\"0xgg\"]}", "{\"accountProof\":[],\"storageProof\":[{\"key\":\"0x0\",\"value\":\"0x1\",\"proof\":[\"0xc0\"]},null]}",
-        "\xc0",                 "\x80",                                   "\xc2\x20\x01",
+        empty_account,                               "{\"accountProof\":[\"0xc0\",\"0xgg\"]}",                      "{\"accountProof\":[],\"storageProof\":[{\"key\":\"0x0\",\"value\":\"0x1\",\"proof\":[\"0xc0\"]},null]}",
+        "\xc0",                                      "\x80",                                                        "\xc2\x20\x01",
         "\xd1" ++ (&@as([17]u8, @splat("\x80"[0]))), "\xe3\xa1\x20" ++ (&@as([32]u8, @splat("\x00"[0]))) ++ "\x01",
     } });
 }

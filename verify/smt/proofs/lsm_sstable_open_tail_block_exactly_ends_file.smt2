@@ -12,16 +12,16 @@
 ;; Method  : assert hypotheses and NOT(claim). Expected `unsat`: no
 ;;           counterexample exists over the full bit-precise input space.
 ;; Modeled Zig source:
-;; --- src/lsm/sstable.zig:77 (open)
-;;   |     pub fn open(allocator: std.mem.Allocator, dir: std.fs.Dir, column: u8, id: u64) !*Table {
+;; --- src/lsm/sstable.zig:78 (open)
+;;   |     pub fn open(allocator: std.mem.Allocator, dir: std.Io.Dir, column: u8, id: u64) !*Table {
 ;;   |         var name: NameBuffer = undefined;
-;;   |         const file = dir.openFile(fileName(&name, id), .{}) catch |err|
+;;   |         const file = dir.openFile(native_io.handle(), fileName(&name, id), .{}) catch |err|
 ;;   |             return if (err == error.FileNotFound) error.Corrupt else err;
-;;   |         errdefer file.close();
-;;   |         const size = try file.getEndPos();
+;;   |         errdefer file.close(native_io.handle());
+;;   |         const size = try file.length(native_io.handle());
 ;;   |         const footer_at = std.math.sub(u64, size, Footer.disk_len) catch return error.Corrupt;
 ;;   |         var footer: Footer = undefined;
-;;   |         if (try file.preadAll(std.mem.asBytes(&footer), footer_at) != @sizeOf(Footer)) return error.Corrupt;
+;;   |         if (try file.readPositionalAll(native_io.handle(), std.mem.asBytes(&footer), footer_at) != @sizeOf(Footer)) return error.Corrupt;
 ;;   |         if (!std.mem.eql(u8, &footer.magic, &magic)) return error.Corrupt;
 ;;   |         const tail_at = std.math.sub(u64, footer_at, footer.bounds_len) catch return error.Corrupt;
 ;;   |         const tail_len = std.math.cast(u32, size - tail_at - block.crc_len) orelse return error.Corrupt;
@@ -53,7 +53,7 @@
 ;;   |         std.debug.assert(block.order(self.min, self.max) != .gt);
 ;;   |         return self;
 ;;   |     }
-;; --- src/lsm/sstable.zig:167 (blockInFile)
+;; --- src/lsm/sstable.zig:168 (blockInFile)
 ;;   | pub fn blockInFile(size: u64, offset: u64, len: u32) bool {
 ;;   |     const total = @as(u64, len) + block.crc_len;
 ;;   |     return total <= size and offset <= size - total;

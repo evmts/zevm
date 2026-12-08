@@ -1709,7 +1709,7 @@ fn runHiveHeadForkchoice(allocator: std.mem.Allocator, engine_port: u16, path: [
     if (params != .array or params.array.items.len < 1) return VerifyError.InvalidFixture;
     const head_hash = try stringField(params.array.items[0], "headBlockHash");
 
-    const authorization = try zevm.rpc.server.engineJwtAuthorization(allocator, secret, std.time.timestamp());
+    const authorization = try zevm.rpc.server.engineJwtAuthorization(allocator, secret, std.Io.Clock.real.now(io()).toSeconds());
     defer allocator.free(authorization);
     const response_text = try waitForRpc(allocator, engine_port, body, authorization);
     defer allocator.free(response_text);

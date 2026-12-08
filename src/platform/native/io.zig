@@ -11,8 +11,51 @@ pub fn handle() std.Io {
 const wasi_vtable = vtable: {
     var vtable = std.Io.failing.vtable.*;
     vtable.now = wasiNow;
+    vtable.swapCancelProtection = wasiSwapCancelProtection;
+    vtable.lockStderr = wasiLockStderr;
+    vtable.unlockStderr = wasiUnlockStderr;
     break :vtable vtable;
 };
+
+var wasi_cancel_protection: std.Io.CancelProtection = .unblocked;
+var wasi_stderr = writer: {
+    var writer = std.Io.File.Writer.initStreaming(.stderr(), .failing, &.{});
+    writer.interface.vtable = &.{ .drain = wasiDrainStderr };
+    break :writer writer;
+};
+
+fn wasiSwapCancelProtection(_: ?*anyopaque, new: std.Io.CancelProtection) std.Io.CancelProtection {
+    const previous = wasi_cancel_protection;
+    wasi_cancel_protection = new;
+    return previous;
+}
+
+fn wasiLockStderr(_: ?*anyopaque, mode: ?std.Io.Terminal.Mode) std.Io.Cancelable!std.Io.LockedStderr {
+    return .{ .file_writer = &wasi_stderr, .terminal_mode = mode orelse .no_color };
+}
+
+fn wasiUnlockStderr(_: ?*anyopaque) void {
+    wasi_stderr.interface.flush() catch {};
+    wasi_stderr.interface.end = 0;
+    wasi_stderr.interface.buffer = &.{};
+}
+
+fn wasiDrainStderr(writer: *std.Io.Writer, data: []const []const u8, splat: usize) std.Io.Writer.Error!usize {
+    if (writer.end != 0) return writer.consume(try wasiWriteStderr(writer.buffered()));
+    const len = if (splat == 0) data.len -| 1 else data.len;
+    for (data[0..len]) |bytes| {
+        if (bytes.len != 0) return wasiWriteStderr(bytes);
+    }
+    return 0;
+}
+
+fn wasiWriteStderr(bytes: []const u8) std.Io.Writer.Error!usize {
+    const vec: [1]std.os.wasi.ciovec_t = .{.{ .base = bytes.ptr, .len = bytes.len }};
+    var written: usize = undefined;
+    if (std.os.wasi.fd_write(2, &vec, vec.len, &written) == .SUCCESS and written != 0) return written;
+    wasi_stderr.err = error.Unexpected;
+    return error.WriteFailed;
+}
 
 fn wasiNow(_: ?*anyopaque, clock: std.Io.Clock) std.Io.Timestamp {
     const id: std.os.wasi.clockid_t = switch (clock) {
