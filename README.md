@@ -199,7 +199,9 @@ The exact method list, parameters, and error codes are in [docs/specs/json-rpc-c
 
 ### Full-Node `flat_lsm` vs Nethermind, Reth, and Geth (`2026-12-07`, x86_64 Linux, 48 CPUs, `--network host`, Kernel `VmHWM`)
 
-> **Binary provenance:** these cross-client results were measured on ZEVM binary `7f8b4639…` built from commit `2ecd0f53`. They have not been re-run on later commits, which changed log isolation, RAM block pruning, persisted rewind, and forkchoice handling. The raw `disk-r3.json` and `disk-cold-r3.json` predate the `networkMode` and `zevmBinarySha256` fields; `report.md` carries both facts.
+> **Latest run (commit `77116d32`, binary `a95ed4f8…`, [`report.md`](./bench/cross-client/results/2026-12-07-77116d32/report.md)):** on 1,000 consecutive mixed blocks ZEVM is the slowest of four clients (`25.13 s`; Reth `11.48 s`, Nethermind `13.34 s`, Geth `19.96 s`) with the lowest peak memory (`666 MiB`). On 12 single-block workloads its `newPayloadV3` geomean is `634.2 MGas/s` (`1.18×` Nethermind, `1.12×` Geth, `0.56×` Reth); it beats both Nethermind and Geth on 8/12 and Reth on 0/12. It restarts fastest (`187.5 ms`).
+>
+> **Binary provenance of the tables below:** they were measured earlier on ZEVM binary `7f8b4639…` (commit `2ecd0f53`) on a busier host, so every client is slower there than in the latest run. Do not mix the two. The raw `disk-r3.json` and `disk-cold-r3.json` of that run predate the `networkMode` and `zevmBinarySha256` fields.
 
 Consensus-verified on-disk Engine API, 1,000-block sustained mixed-workload, 20k-prestate Warm-OS Restart (`pageCacheDropped: false`), and concurrent JSON-RPC benchmarks comparing **ZEVM `flat_lsm` v0.2.0** against **Nethermind v2.3.0** (HalfPath RocksDB), **Reth v2.11.0** (MDBX), **Geth v1.17.12** (PathDB), and ZEVM `legacy_disk` are published in [Benchmarks](./docs/reference/benchmarks.mdx) and [`bench/cross-client/results/2026-12-07-v0.2.0/report.md`](./bench/cross-client/results/2026-12-07-v0.2.0/report.md). All containerized clients run under `--network host` (`host-loopback`) for fair transport latency parity with native ZEVM.
 

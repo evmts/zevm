@@ -10,7 +10,7 @@ Modeled directly on the Ethereum ecosystem's canonical client benchmarking stand
 
 ## Status of the numbers
 
-The current release numbers are the `2026-12-07` x86_64 Linux results in [`results/2026-12-07-v0.2.0/`](results/2026-12-07-v0.2.0/) (ZEVM binary `7f8b4639…`, commit `2ecd0f53`); see its `report.md`. The Apple Silicon results below are the earlier `2026-12-03/04` baseline.
+The latest numbers are the x86_64 Linux results in [`results/2026-12-07-77116d32/`](results/2026-12-07-77116d32/) (ZEVM binary `a95ed4f8…`, commit `77116d32`); see its `report.md`. [`results/2026-12-07-v0.2.0/`](results/2026-12-07-v0.2.0/) holds the earlier run on binary `7f8b4639…` (commit `2ecd0f53`). The Apple Silicon results below are the earlier `2026-12-03/04` baseline.
 
 Published 3-round quiet-host cross-client results (Apple Silicon arm64, 16 CPUs, load average 7.0–11.5, full Guillotine default backend, Linux Docker vs Docker) live in [`results/2026-12-03-ship/`](results/2026-12-03-ship/):
 
