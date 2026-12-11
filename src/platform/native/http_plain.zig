@@ -587,8 +587,13 @@ test "http_plain enforces connect timeout, rejects hostile chunk overflow/long l
                 const conn = self.server.accept() catch return;
                 defer conn.stream.close();
                 var rbuf: [1024]u8 = undefined;
-                _ = conn.stream.read(&rbuf) catch return;
-                conn.stream.writeAll(p) catch return;
+                _ = socketRead(conn.stream, &rbuf) catch return;
+                var written: usize = 0;
+                while (written < p.len) {
+                    const n = socketWrite(conn.stream, p[written..]) catch return;
+                    if (n == 0) return;
+                    written += n;
+                }
             }
         }
     };
@@ -728,7 +733,7 @@ test "send reports a stalled or refused upstream within the total budget" {
                 var rbuf: [1024]u8 = undefined;
                 // Returns the request, then 0 or an error once the client gives up.
                 while (true) {
-                    const n = conn.stream.read(&rbuf) catch return;
+                    const n = socketRead(conn.stream, &rbuf) catch return;
                     if (n == 0) return;
                 }
             }
