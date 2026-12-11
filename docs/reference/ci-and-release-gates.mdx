@@ -138,7 +138,7 @@ prepare ─┬▶ native (11-target matrix) ─┬▶ pack ─▶ publish (npm) 
 
 The workflow publishes no CLI binaries, C libraries, or container images. The release platform set is `optionalDependencies` in `npm/zevm/package.json`: `darwin-arm64`, `darwin-x64`, `freebsd-arm64`, `freebsd-x64`, `linux-arm64-gnu`, `linux-arm64-musl`, `linux-x64-gnu`, `linux-x64-musl`, `win32-arm64-msvc`, `win32-ia32-msvc`, and `win32-x64-msvc`. `verify-release.cjs`, `stage-artifacts.cjs`, and `publish-all.cjs` read that list, so a package directory under `npm/platforms/` that is not listed is never verified, staged, or published.
 
-`verify:release` fails unless the tag equals `v<version>` and that version matches `npm/zevm/package.json`, every listed platform package, the main package's `optionalDependencies` pins, `build.zig.zon`, and `ZEVM_VERSION` in `src/c_bindings.zig`. To cut a release:
+`verify:release` fails unless the tag equals `v<version>` and that version matches `npm/zevm/package.json`, every listed platform package, the main package's `optionalDependencies` pins, `build.zig.zon`, `ZEVM_VERSION` in `src/c_bindings.zig`, and `VERSION` in `src/cli.zig` (the version `web3_clientVersion`, `zevm --version`, MCP, and OTLP report). To cut a release:
 
 ```bash
 npm --prefix npm/zevm run verify:release -- v0.1.0

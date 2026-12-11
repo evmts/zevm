@@ -5,7 +5,7 @@ description: Run or embed ZEVM with EVM execution profiles for 20 Guillotine-bac
 
 ZEVM provides **EVM execution profiles for 20 chains (35 mainnet and testnet networks)** backed directly by [Guillotine's](https://github.com/evmts/guillotine) comptime `ChainSpec` registry (`src/chains.zig`), mapped onto **8 deduplicated comptime `ExecutionClass` instantiations**. Both CLI operators and Zig library embedders get chain-specific gas schedules, code-size limits, disabled precompiles, and native chain precompile overrides with **zero runtime chain checks on the hot path**.
 
-> **Scope note (v0.2.0):** Multi-chain support covers **EVM execution semantics** (chain IDs, hardfork defaults, bytecode/initcode size limits, cold-access gas schedules, disabled precompiles, and chain precompile overrides). Chain-specific L2 rollup derivation pipelines, non-Ethereum deposit transaction envelopes (e.g. OP Stack `0x7E` deposits), and custom chain consensus/sequencer rules are outside the v0.2.0 execution-profile scope.
+> **Scope note (v0.3.0):** Multi-chain support covers **EVM execution semantics** (chain IDs, hardfork defaults, bytecode/initcode size limits, cold-access gas schedules, disabled precompiles, and chain precompile overrides). Chain-specific L2 rollup derivation pipelines, non-Ethereum deposit transaction envelopes (e.g. OP Stack `0x7E` deposits), and custom chain consensus/sequencer rules are outside the v0.3.0 execution-profile scope.
 
 ## How Zero-Cost Comptime Specialization Works
 
