@@ -36,6 +36,7 @@ const suite = benchSuite({
     "src/platform/clock.zig",
     "src/platform/executor.zig",
     "src/platform/kv.zig",
+    "src/portable_atomic.zig",
     "src/telemetry.zig",
   ],
 })

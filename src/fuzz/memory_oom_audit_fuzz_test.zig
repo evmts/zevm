@@ -14,6 +14,7 @@
 //! `runOomHavoc` drives the same targets with fuzzer-chosen fail indices for
 //! `std.testing.fuzz` and `fuzz_campaign.zig`.
 const std = @import("std");
+const portable_atomic = @import("../portable_atomic.zig");
 const primitives = @import("primitives");
 const kv_mod = @import("../platform/kv.zig");
 const lsm = @import("../lsm/root.zig");
@@ -202,7 +203,7 @@ fn plain(comptime f: anytype) RunFn {
     }.run;
 }
 
-var temp_seq = std.atomic.Value(u64).init(1);
+var temp_seq = portable_atomic.Value(u64).init(1);
 
 /// Temp directory whose path needs no allocation, so it never shifts fail indices.
 const TempDir = struct {
