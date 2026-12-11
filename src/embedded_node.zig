@@ -13,6 +13,7 @@
 //! always rolled back, then run once for real. Without a probe slot they fail
 //! instead of running unprotected.
 const std = @import("std");
+const log = @import("log.zig");
 const builtin = @import("builtin");
 const browser_http = @import("browser_http.zig");
 const embedded_node_plan = @import("embedded_node_plan.zig");
@@ -187,7 +188,8 @@ pub fn createNode(config_json: []const u8, transport: Transport) ?*EmbeddedNode 
         if (config.cache_mb) |mb| rt_cfg.cache_mb = mb;
         rt_cfg.era1_dir = config.era1_dir;
     }
-    node.runtime = node_runtime.NodeRuntime.init(allocator, rt_cfg) catch {
+    node.runtime = node_runtime.NodeRuntime.init(allocator, rt_cfg) catch |err| {
+        log.err(.startup, "embedded_node_init_failed stage=runtime error={s}", .{@errorName(err)});
         allocator.destroy(node);
         return null;
     };

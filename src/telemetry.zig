@@ -10,6 +10,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
+const portable_atomic = @import("portable_atomic.zig");
 const platform_clock = @import("platform/clock.zig");
 
 pub const PROFILE_ENV_VAR = "ZEVM_PROFILE";
@@ -201,29 +202,32 @@ comptime {
     }
 }
 
-const has_u64_atomics = !builtin.target.cpu.arch.isWasm();
+/// WebAssembly builds are single-threaded and keep plain values. Native targets
+/// share this state across threads; `portable_atomic` supplies the 64-bit
+/// atomics that 32-bit targets such as `x86-windows` lack.
+const has_threads = !builtin.target.cpu.arch.isWasm();
 var enabled_flag = std.atomic.Value(bool).init(false);
 var log_blocks_flag = std.atomic.Value(bool).init(false);
-var start_ns_ref: if (has_u64_atomics) std.atomic.Value(i64) else i64 = if (has_u64_atomics) std.atomic.Value(i64).init(0) else 0;
-var wall_origin_ns: if (has_u64_atomics) std.atomic.Value(u64) else u64 = if (has_u64_atomics) std.atomic.Value(u64).init(0) else 0;
-var trace_seed: if (has_u64_atomics) std.atomic.Value(u64) else u64 = if (has_u64_atomics) std.atomic.Value(u64).init(0) else 0;
+var start_ns_ref: if (has_threads) portable_atomic.Value(i64) else i64 = if (has_threads) portable_atomic.Value(i64).init(0) else 0;
+var wall_origin_ns: if (has_threads) portable_atomic.Value(u64) else u64 = if (has_threads) portable_atomic.Value(u64).init(0) else 0;
+var trace_seed: if (has_threads) portable_atomic.Value(u64) else u64 = if (has_threads) portable_atomic.Value(u64).init(0) else 0;
 var clock_mutex: std.Thread.Mutex = .{};
 var injected_clock: ?platform_clock.Clock = null;
 var has_injected_clock = std.atomic.Value(bool).init(false);
 
 fn loadStartNsRef() i64 {
-    return if (comptime has_u64_atomics) start_ns_ref.load(.acquire) else start_ns_ref;
+    return if (comptime has_threads) start_ns_ref.load(.acquire) else start_ns_ref;
 }
 
 fn loadWallOriginNs() u64 {
-    return if (comptime has_u64_atomics) wall_origin_ns.load(.acquire) else wall_origin_ns;
+    return if (comptime has_threads) wall_origin_ns.load(.acquire) else wall_origin_ns;
 }
 
 /// Process-unique non-zero 64-bit random seed for OTLP trace/span IDs.
 /// Generated once per process so IDs are stable across repeated scrapes yet never
 /// collide across nodes or restarts in a shared collector.
 pub fn processTraceSeed() u64 {
-    if (comptime !has_u64_atomics) {
+    if (comptime !has_threads) {
         if (trace_seed == 0) trace_seed = 0x5a45564d9e3779b9;
         return trace_seed;
     }
@@ -315,7 +319,7 @@ fn currentWallUnixNs() u64 {
 fn anchorClockOrigin(force: bool) void {
     if (!force and loadStartNsRef() != 0) return;
     const mono = @as(i64, @intCast(@min(@max(nowNs(), 1), std.math.maxInt(i64))));
-    if (comptime has_u64_atomics) {
+    if (comptime has_threads) {
         if (force) {
             start_ns_ref.store(mono, .release);
             wall_origin_ns.store(currentWallUnixNs(), .release);
