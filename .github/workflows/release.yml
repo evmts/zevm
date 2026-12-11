@@ -25,8 +25,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: zevm-npm-${{ (github.ref_type == 'tag' || inputs.publish) && 'publish' || github.sha }}
-  cancel-in-progress: false
+  group: zevm-npm-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || (github.ref_type == 'tag' || inputs.publish) && 'publish' || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   prepare:
@@ -164,6 +164,7 @@ jobs:
           sha256sum -c node-lib.sha256
           echo "ZEVM_NODE_IMPORT_LIB=$(cygpath -w "$PWD/$dir/node.lib")" >> "$GITHUB_ENV"
       - name: Exercise Winsock loopback and full-width counters on Windows
+        timeout-minutes: 5
         if: runner.os == 'Windows'
         run: |
           cat > src/windows-npm-tests.zig <<'EOF'
@@ -176,9 +177,17 @@ jobs:
       - name: Build addon
         run: zig build npm-platform-artifacts -Doptimize=ReleaseSafe -Dtarget=${{ matrix.zig }}
       - name: Execute native smoke
+        id: native_smoke
         if: "!startsWith(matrix.platform, 'freebsd-') && !endsWith(matrix.platform, '-musl')"
         run: |
           addon=zig-out/npm/prebuilds/${{ matrix.platform }}/zevm.node
+          node npm/zevm/scripts/smoke.cjs "$addon"
+          node npm/zevm/scripts/execution-smoke.cjs "$addon"
+      - name: Re-run a failing Windows smoke with ReleaseSafe debug information
+        if: failure() && runner.os == 'Windows' && steps.native_smoke.conclusion == 'failure'
+        run: |
+          zig build npm-platform-artifacts -Doptimize=ReleaseSafe -Dtarget=${{ matrix.zig }} -Dnpm-debug-info=true -p zig-out/diagnostics
+          addon=zig-out/diagnostics/npm/prebuilds/${{ matrix.platform }}/zevm.node
           node npm/zevm/scripts/smoke.cjs "$addon"
           node npm/zevm/scripts/execution-smoke.cjs "$addon"
       - name: Execute musl smoke

@@ -949,7 +949,8 @@ pub fn build(b: *std.Build) void {
         }
         if (npm_platform_name) |name| {
             const npm_platform_c_mod = createCBindingsModule(b, target, release_optimize, release_modules);
-            npm_platform_c_mod.strip = true;
+            const npm_debug_info = b.option(bool, "npm-debug-info", "Retain debug information in the Node-API addon for diagnostics") orelse false;
+            npm_platform_c_mod.strip = !npm_debug_info;
             const npm_platform_addon = addNapiAddon(
                 b,
                 target,

@@ -494,13 +494,17 @@ fn readChunkedBody(
         const semi = std.mem.indexOfScalar(u8, line, ';') orelse line.len;
         const size_str = std.mem.trim(u8, line[0..semi], " \t");
         if (!isStrictHexChunkSize(size_str)) return error.InvalidResponse;
-        const chunk_len = std.fmt.parseInt(usize, size_str, 16) catch return error.InvalidResponse;
+        // Up to 16 hex digits are accepted, so parse 64 bits on every target. A
+        // `usize` parse would overflow on 32-bit targets and misreport an
+        // oversized chunk as a malformed one.
+        const declared_len = std.fmt.parseInt(u64, size_str, 16) catch return error.InvalidResponse;
         pos = crlf + 2;
-        if (chunk_len == 0) {
+        if (declared_len == 0) {
             try consumeChunkTrailers(allocator, stream, &buf, pos, &total_wire_bytes, wire_cap, timer, budget_ns);
             break;
         }
-        if (chunk_len > max_body_bytes - decoded.items.len) return error.ResponseTooLarge;
+        if (declared_len > max_body_bytes - decoded.items.len) return error.ResponseTooLarge;
+        const chunk_len: usize = @intCast(declared_len);
         while (buf.items.len - pos < chunk_len or buf.items.len - pos - chunk_len < 2) {
             try fillChunkBuf(allocator, stream, &buf, &total_wire_bytes, wire_cap, timer, budget_ns);
         }
@@ -584,6 +588,10 @@ test "http_plain enforces connect timeout, rejects hostile chunk overflow/long l
                 "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n1\r\nA\r\n0\r\n",
             };
             for (payloads) |p| {
+                // Let a failed assertion unwind even if the client never requests the next case.
+                var fds = [_]std.posix.pollfd{.{ .fd = self.server.stream.handle, .events = std.posix.POLL.IN, .revents = 0 }};
+                const ready = std.posix.poll(&fds, 5_000) catch return;
+                if (ready == 0) return;
                 const conn = self.server.accept() catch return;
                 defer conn.stream.close();
                 var rbuf: [1024]u8 = undefined;

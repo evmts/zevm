@@ -236,9 +236,12 @@ function flatLsmFullClientSmoke() {
     history_retention: 64,
     allow_engine_methods: true,
   });
-  const call = (handle, method, params = []) =>
-    JSON.parse(native.nodeRpc(handle, JSON.stringify({ jsonrpc: '2.0', id: 1, method, params })));
+  const call = (handle, method, params = []) => {
+    console.log(`native flat_lsm smoke: ${method}`);
+    return JSON.parse(native.nodeRpc(handle, JSON.stringify({ jsonrpc: '2.0', id: 1, method, params })));
+  };
   try {
+    console.log('native flat_lsm smoke: create');
     const first = native.nodeCreate(cfg);
     try {
       const stats = call(first, 'zevm_storageStats').result;
@@ -249,16 +252,19 @@ function flatLsmFullClientSmoke() {
       assert.equal(call(first, 'eth_getBalance', [target, 'latest']).result, '0x1234');
       assert.ok(Array.isArray(call(first, 'engine_exchangeCapabilities', [[]]).result));
     } finally {
+      console.log('native flat_lsm smoke: close');
       native.nodeDestroy(first);
     }
 
     // Cold reopen against the same flat_lsm datadir verifies O(1) reopen + durable state!
+    console.log('native flat_lsm smoke: reopen');
     const reopened = native.nodeCreate(cfg);
     try {
       assert.equal(call(reopened, 'eth_blockNumber').result, '0x1');
       assert.equal(call(reopened, 'eth_getBalance', [target, 'latest']).result, '0x1234');
       assert.equal(call(reopened, 'zevm_storageStats').result.storageEngine, 'flat_lsm');
     } finally {
+      console.log('native flat_lsm smoke: close reopened database');
       native.nodeDestroy(reopened);
     }
     console.log('native flat_lsm full-client cold-reopen smoke passed');
