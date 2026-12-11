@@ -6,6 +6,11 @@
 //! `Transfer-Encoding: chunked`, or `Connection: close`), with
 //! `redirect_behavior = .unhandled`, strict wire-memory bounds, and premature-EOF
 //! detection. Note: non-literal DNS resolution uses the OS resolver synchronously.
+//!
+//! Windows has no `fcntl`, takes socket timeouts as a `DWORD` of milliseconds,
+//! and reports socket failures through `WSAGetLastError`. Each of those steps
+//! has a Winsock branch below that returns `platform_http.Error`, never panics,
+//! and enforces the same total and idle budgets as the POSIX branch.
 const std = @import("std");
 const builtin = @import("builtin");
 const platform_http = @import("../http.zig");
@@ -29,7 +34,7 @@ pub fn send(
     const port: u16 = uri.port orelse 80;
 
     const stream = try connectHostBounded(allocator, dial_host, port, &timer, budget_ns);
-    defer stream.close();
+    defer closeSocket(stream.handle);
     try setSocketTimeouts(stream.handle, req.idle_timeout_ms, &timer, budget_ns);
 
     try writeHttpRequest(allocator, stream, uri, raw_host, port, req, &timer, budget_ns);
@@ -90,32 +95,147 @@ fn connectAddrBounded(
         std.posix.SOCK.STREAM | std.posix.SOCK.CLOEXEC,
         std.posix.IPPROTO.TCP,
     ) catch return error.NetworkFailed;
-    errdefer std.posix.close(sock);
+    errdefer closeSocket(sock);
 
-    const orig_flags = std.posix.fcntl(sock, std.posix.F.GETFL, 0) catch return error.NetworkFailed;
-    const nb_bit: usize = @intCast(@as(u32, @bitCast(std.posix.O{ .NONBLOCK = true })));
-    _ = std.posix.fcntl(sock, std.posix.F.SETFL, orig_flags | nb_bit) catch return error.NetworkFailed;
+    const blocking_mode = try enterNonBlocking(sock);
 
-    var needs_poll = false;
-    std.posix.connect(sock, &addr.any, addr.getOsSockLen()) catch |err| switch (err) {
-        error.WouldBlock, error.ConnectionPending => needs_poll = true,
-        error.ConnectionTimedOut => return error.UpstreamTimeout,
-        else => return error.NetworkFailed,
-    };
-    if (needs_poll) {
+    if (try startConnect(sock, addr)) {
         const rem_ns = budget_ns -| timer.read();
         if (rem_ns == 0) return error.UpstreamTimeout;
         const rem_ms: i32 = @intCast(@min(@max(rem_ns / std.time.ns_per_ms, 1), std.math.maxInt(i32)));
         var fds = [1]std.posix.pollfd{.{ .fd = sock, .events = std.posix.POLL.OUT, .revents = 0 }};
         const ready = std.posix.poll(&fds, rem_ms) catch return error.NetworkFailed;
         if (ready == 0) return error.UpstreamTimeout;
-        std.posix.getsockoptError(sock) catch |err| switch (err) {
-            error.ConnectionTimedOut => return error.UpstreamTimeout,
-            else => return error.NetworkFailed,
+        try finishConnect(sock, fds[0].revents);
+    }
+    try restoreBlocking(sock, blocking_mode);
+    return .{ .handle = sock };
+}
+
+/// What `restoreBlocking` needs to undo `enterNonBlocking`: the original file
+/// status flags on POSIX. A new Winsock socket is always blocking, so Windows
+/// keeps nothing.
+const BlockingMode = if (builtin.os.tag == .windows) void else usize;
+
+fn enterNonBlocking(sock: std.posix.socket_t) platform_http.Error!BlockingMode {
+    if (builtin.os.tag == .windows) {
+        try setWinsockNonBlocking(sock, true);
+        return {};
+    }
+    const orig_flags = std.posix.fcntl(sock, std.posix.F.GETFL, 0) catch return error.NetworkFailed;
+    const nb_bit: usize = @intCast(@as(u32, @bitCast(std.posix.O{ .NONBLOCK = true })));
+    _ = std.posix.fcntl(sock, std.posix.F.SETFL, orig_flags | nb_bit) catch return error.NetworkFailed;
+    return orig_flags;
+}
+
+fn restoreBlocking(sock: std.posix.socket_t, mode: BlockingMode) platform_http.Error!void {
+    if (builtin.os.tag == .windows) return setWinsockNonBlocking(sock, false);
+    _ = std.posix.fcntl(sock, std.posix.F.SETFL, mode) catch return error.NetworkFailed;
+}
+
+fn setWinsockNonBlocking(sock: std.os.windows.ws2_32.SOCKET, enabled: bool) platform_http.Error!void {
+    var mode: u32 = @intFromBool(enabled);
+    if (std.os.windows.ws2_32.ioctlsocket(sock, std.os.windows.ws2_32.FIONBIO, &mode) != 0) {
+        return error.NetworkFailed;
+    }
+}
+
+/// Starts a non-blocking connect. Returns true when the connection is still in
+/// progress and the caller must poll for writability.
+fn startConnect(sock: std.posix.socket_t, addr: std.net.Address) platform_http.Error!bool {
+    if (builtin.os.tag == .windows) {
+        // `std.posix.connect` treats several Winsock codes a caller-supplied
+        // address can produce (for example WSAEACCES for a broadcast address) as
+        // unreachable. Map every code to an error instead.
+        if (std.os.windows.ws2_32.connect(sock, &addr.any, @intCast(addr.getOsSockLen())) == 0) return false;
+        return switch (std.os.windows.ws2_32.WSAGetLastError()) {
+            .WSAEWOULDBLOCK, .WSAEINPROGRESS, .WSAEALREADY => true,
+            .WSAETIMEDOUT => error.UpstreamTimeout,
+            else => error.NetworkFailed,
         };
     }
-    _ = std.posix.fcntl(sock, std.posix.F.SETFL, orig_flags) catch return error.NetworkFailed;
-    return .{ .handle = sock };
+    std.posix.connect(sock, &addr.any, addr.getOsSockLen()) catch |err| switch (err) {
+        error.WouldBlock, error.ConnectionPending => return true,
+        error.ConnectionTimedOut => return error.UpstreamTimeout,
+        else => return error.NetworkFailed,
+    };
+    return false;
+}
+
+/// Reads the result of a polled non-blocking connect from `SO_ERROR`.
+fn finishConnect(sock: std.posix.socket_t, revents: i16) platform_http.Error!void {
+    if (builtin.os.tag == .windows) {
+        var so_error: i32 = 0;
+        var so_error_len: i32 = @sizeOf(i32);
+        const rc = std.os.windows.ws2_32.getsockopt(
+            sock,
+            std.os.windows.ws2_32.SOL.SOCKET,
+            std.os.windows.ws2_32.SO.ERROR,
+            @ptrCast(&so_error),
+            &so_error_len,
+        );
+        if (rc != 0) return error.NetworkFailed;
+        if (so_error == @intFromEnum(std.os.windows.ws2_32.WinsockError.WSAETIMEDOUT)) return error.UpstreamTimeout;
+        if (so_error != 0) return error.NetworkFailed;
+        // WSAPoll reports a failed connect as POLLERR or POLLHUP. Only POLLWRNORM
+        // with a clear SO_ERROR is an established connection.
+        const failed = std.os.windows.ws2_32.POLL.ERR | std.os.windows.ws2_32.POLL.HUP | std.os.windows.ws2_32.POLL.NVAL;
+        if (revents & failed != 0) return error.NetworkFailed;
+        return;
+    }
+    std.posix.getsockoptError(sock) catch |err| switch (err) {
+        error.ConnectionTimedOut => return error.UpstreamTimeout,
+        else => return error.NetworkFailed,
+    };
+}
+
+/// Closes a socket. Winsock sockets need `closesocket`, not `CloseHandle`, and a
+/// failed close is not a reason to panic.
+fn closeSocket(sock: std.posix.socket_t) void {
+    if (builtin.os.tag == .windows) {
+        _ = std.os.windows.ws2_32.closesocket(sock);
+        return;
+    }
+    std.posix.close(sock);
+}
+
+/// A timed-out or would-block socket operation is `WouldBlock`; callers report it
+/// as `error.UpstreamTimeout`. Every other failure is `Failed`.
+const SocketIoError = error{ WouldBlock, Failed };
+
+fn socketRead(stream: std.net.Stream, buf: []u8) SocketIoError!usize {
+    if (builtin.os.tag == .windows) {
+        const len: i32 = @intCast(@min(buf.len, std.math.maxInt(i32)));
+        const rc = std.os.windows.ws2_32.recv(stream.handle, buf.ptr, len, 0);
+        if (rc >= 0) return @intCast(rc);
+        return winsockIoError();
+    }
+    return stream.read(buf) catch |err| switch (err) {
+        error.WouldBlock => error.WouldBlock,
+        else => error.Failed,
+    };
+}
+
+fn socketWrite(stream: std.net.Stream, bytes: []const u8) SocketIoError!usize {
+    if (builtin.os.tag == .windows) {
+        const len: i32 = @intCast(@min(bytes.len, std.math.maxInt(i32)));
+        const rc = std.os.windows.ws2_32.send(stream.handle, bytes.ptr, len, 0);
+        if (rc >= 0) return @intCast(rc);
+        return winsockIoError();
+    }
+    return stream.write(bytes) catch |err| switch (err) {
+        error.WouldBlock => error.WouldBlock,
+        else => error.Failed,
+    };
+}
+
+/// An expired `SO_RCVTIMEO` or `SO_SNDTIMEO` surfaces as WSAETIMEDOUT on Windows,
+/// where POSIX reports EAGAIN.
+fn winsockIoError() SocketIoError {
+    return switch (std.os.windows.ws2_32.WSAGetLastError()) {
+        .WSAETIMEDOUT, .WSAEWOULDBLOCK => error.WouldBlock,
+        else => error.Failed,
+    };
 }
 
 fn setSocketTimeouts(
@@ -126,13 +246,27 @@ fn setSocketTimeouts(
 ) platform_http.Error!void {
     const rem_ns = budget_ns -| timer.read();
     if (rem_ns == 0) return error.UpstreamTimeout;
-    const eff_ms: u64 = @min(@as(u64, idle_ms), @max(rem_ns / std.time.ns_per_ms, 1));
+    const eff_ms: u64 = effectiveIdleMs(idle_ms, rem_ns);
+    if (builtin.os.tag == .windows) {
+        // Winsock reads SO_RCVTIMEO and SO_SNDTIMEO as a DWORD of milliseconds.
+        // A `timeval` here would be read as its seconds field alone.
+        const timeout_ms: std.os.windows.DWORD = @intCast(eff_ms);
+        std.posix.setsockopt(fd, std.posix.SOL.SOCKET, std.posix.SO.RCVTIMEO, std.mem.asBytes(&timeout_ms)) catch return error.NetworkFailed;
+        std.posix.setsockopt(fd, std.posix.SOL.SOCKET, std.posix.SO.SNDTIMEO, std.mem.asBytes(&timeout_ms)) catch return error.NetworkFailed;
+        return;
+    }
     const tv = std.posix.timeval{
         .sec = @intCast(eff_ms / 1000),
         .usec = @intCast((eff_ms % 1000) * 1000),
     };
     std.posix.setsockopt(fd, std.posix.SOL.SOCKET, std.posix.SO.RCVTIMEO, std.mem.asBytes(&tv)) catch return error.NetworkFailed;
     std.posix.setsockopt(fd, std.posix.SOL.SOCKET, std.posix.SO.SNDTIMEO, std.mem.asBytes(&tv)) catch return error.NetworkFailed;
+}
+
+/// The idle timeout, capped by what is left of the total budget. Never more than
+/// `idle_ms`, so it always fits the `u32` both socket option encodings carry.
+fn effectiveIdleMs(idle_ms: u32, rem_ns: u64) u64 {
+    return @min(@as(u64, idle_ms), @max(rem_ns / std.time.ns_per_ms, 1));
 }
 
 fn writeHttpRequest(
@@ -184,7 +318,7 @@ fn writeHttpRequest(
     var written: usize = 0;
     while (written < out.items.len) {
         if (timer.read() >= budget_ns) return error.UpstreamTimeout;
-        const n = stream.write(out.items[written..]) catch |err| {
+        const n = socketWrite(stream, out.items[written..]) catch |err| {
             if (timer.read() >= budget_ns or err == error.WouldBlock) return error.UpstreamTimeout;
             return error.NetworkFailed;
         };
@@ -207,7 +341,7 @@ fn readHttpResponse(
 
     while (header_end == null) {
         try waitReadable(stream.handle, timer, budget_ns);
-        const n = stream.read(&tmp) catch |err| {
+        const n = socketRead(stream, &tmp) catch |err| {
             if (timer.read() >= budget_ns or err == error.WouldBlock) return error.UpstreamTimeout;
             return error.NetworkFailed;
         };
@@ -279,7 +413,7 @@ fn readUnchunkedBody(
             }
         }
         try waitReadable(stream.handle, timer, budget_ns);
-        const n = stream.read(&tmp) catch |err| {
+        const n = socketRead(stream, &tmp) catch |err| {
             if (timer.read() >= budget_ns or err == error.WouldBlock) return error.UpstreamTimeout;
             return error.NetworkFailed;
         };
@@ -315,7 +449,7 @@ fn fillChunkBuf(
 ) platform_http.Error!void {
     var tmp: [8192]u8 = undefined;
     try waitReadable(stream.handle, timer, budget_ns);
-    const n = stream.read(&tmp) catch |err| {
+    const n = socketRead(stream, &tmp) catch |err| {
         if (timer.read() >= budget_ns or err == error.WouldBlock) return error.UpstreamTimeout;
         return error.NetworkFailed;
     };
@@ -360,13 +494,17 @@ fn readChunkedBody(
         const semi = std.mem.indexOfScalar(u8, line, ';') orelse line.len;
         const size_str = std.mem.trim(u8, line[0..semi], " \t");
         if (!isStrictHexChunkSize(size_str)) return error.InvalidResponse;
-        const chunk_len = std.fmt.parseInt(usize, size_str, 16) catch return error.InvalidResponse;
+        // Up to 16 hex digits are accepted, so parse 64 bits on every target. A
+        // `usize` parse would overflow on 32-bit targets and misreport an
+        // oversized chunk as a malformed one.
+        const declared_len = std.fmt.parseInt(u64, size_str, 16) catch return error.InvalidResponse;
         pos = crlf + 2;
-        if (chunk_len == 0) {
+        if (declared_len == 0) {
             try consumeChunkTrailers(allocator, stream, &buf, pos, &total_wire_bytes, wire_cap, timer, budget_ns);
             break;
         }
-        if (chunk_len > max_body_bytes - decoded.items.len) return error.ResponseTooLarge;
+        if (declared_len > max_body_bytes - decoded.items.len) return error.ResponseTooLarge;
+        const chunk_len: usize = @intCast(declared_len);
         while (buf.items.len - pos < chunk_len or buf.items.len - pos - chunk_len < 2) {
             try fillChunkBuf(allocator, stream, &buf, &total_wire_bytes, wire_cap, timer, budget_ns);
         }
@@ -494,4 +632,152 @@ test "http_plain enforces connect timeout, rejects hostile chunk overflow/long l
     // 3. IPv6 bracket stripping helper sanity check.
     try std.testing.expectEqualStrings("::1", stripIpv6Brackets("[::1]"));
     try std.testing.expectEqualStrings("127.0.0.1", stripIpv6Brackets("127.0.0.1"));
+}
+
+/// Reads `SO_RCVTIMEO` or `SO_SNDTIMEO` back in milliseconds using the
+/// platform's own encoding: a `DWORD` on Windows, a `timeval` elsewhere.
+fn testSocketTimeoutMs(fd: std.posix.socket_t, optname: u32) !u64 {
+    if (builtin.os.tag == .windows) {
+        var timeout_ms: std.os.windows.DWORD = 0;
+        var len: i32 = @sizeOf(std.os.windows.DWORD);
+        const rc = std.os.windows.ws2_32.getsockopt(fd, std.os.windows.ws2_32.SOL.SOCKET, @intCast(optname), @ptrCast(&timeout_ms), &len);
+        if (rc != 0) return error.TestUnexpectedResult;
+        try std.testing.expectEqual(@as(i32, @sizeOf(std.os.windows.DWORD)), len);
+        return timeout_ms;
+    }
+    var tv: std.posix.timeval = undefined;
+    try std.posix.getsockopt(fd, std.posix.SOL.SOCKET, optname, std.mem.asBytes(&tv));
+    return @as(u64, @intCast(tv.sec)) * 1000 + @as(u64, @intCast(tv.usec)) / 1000;
+}
+
+test "effectiveIdleMs caps the idle timeout by the remaining total budget" {
+    try std.testing.expectEqual(@as(u64, 30_000), effectiveIdleMs(30_000, 60 * std.time.ns_per_s));
+    try std.testing.expectEqual(@as(u64, 300), effectiveIdleMs(5_000, 300 * std.time.ns_per_ms));
+    // Less than a millisecond of budget still arms a 1 ms timeout, never "wait forever".
+    try std.testing.expectEqual(@as(u64, 1), effectiveIdleMs(100, 1));
+    try std.testing.expectEqual(@as(u64, std.math.maxInt(u32)), effectiveIdleMs(std.math.maxInt(u32), std.math.maxInt(u64)));
+}
+
+test "setSocketTimeouts arms the idle budget in milliseconds on the socket" {
+    if (comptime builtin.os.tag == .wasi or builtin.target.cpu.arch.isWasm()) return;
+    const sock = try std.posix.socket(std.posix.AF.INET, std.posix.SOCK.STREAM, std.posix.IPPROTO.TCP);
+    defer closeSocket(sock);
+
+    // The kernel may round to its timer tick; a `timeval` misread as a DWORD
+    // would be off by a factor of 1000.
+    const tick_ms: u64 = 20;
+    var timer = try std.time.Timer.start();
+    try setSocketTimeouts(sock, 1500, &timer, 60 * std.time.ns_per_s);
+    for ([_]u32{ std.posix.SO.RCVTIMEO, std.posix.SO.SNDTIMEO }) |optname| {
+        const armed_ms = try testSocketTimeoutMs(sock, optname);
+        try std.testing.expect(armed_ms >= 1500 and armed_ms <= 1500 + tick_ms);
+    }
+
+    // A total budget shorter than the idle timeout wins.
+    timer.reset();
+    try setSocketTimeouts(sock, 30_000, &timer, 400 * std.time.ns_per_ms);
+    for ([_]u32{ std.posix.SO.RCVTIMEO, std.posix.SO.SNDTIMEO }) |optname| {
+        const armed_ms = try testSocketTimeoutMs(sock, optname);
+        try std.testing.expect(armed_ms >= 1 and armed_ms <= 400 + tick_ms);
+    }
+
+    // An exhausted budget is a timeout, not a socket with no timeout.
+    try std.testing.expectError(error.UpstreamTimeout, setSocketTimeouts(sock, 1500, &timer, 0));
+}
+
+test "connectAddrBounded returns a blocking socket that honors the idle timeout" {
+    if (comptime builtin.os.tag == .wasi or builtin.target.cpu.arch.isWasm()) return;
+    const listen_addr = try std.net.Address.parseIp("127.0.0.1", 0);
+    var srv = try listen_addr.listen(.{ .reuse_address = true });
+    defer srv.deinit();
+
+    var timer = try std.time.Timer.start();
+    const budget_ns = 5 * std.time.ns_per_s;
+    const stream = try connectAddrBounded(srv.listen_address, &timer, budget_ns);
+    defer closeSocket(stream.handle);
+    const accepted = try srv.accept();
+    defer accepted.stream.close();
+
+    if (builtin.os.tag != .windows) {
+        const flags = try std.posix.fcntl(stream.handle, std.posix.F.GETFL, 0);
+        const nb_bit: usize = @intCast(@as(u32, @bitCast(std.posix.O{ .NONBLOCK = true })));
+        try std.testing.expectEqual(@as(usize, 0), flags & nb_bit);
+    }
+
+    // The peer sends nothing. A socket left non-blocking fails at once; a
+    // blocking socket waits for the 150 ms idle timeout and then reports it.
+    try setSocketTimeouts(stream.handle, 150, &timer, budget_ns);
+    var buf: [16]u8 = undefined;
+    var wait = try std.time.Timer.start();
+    try std.testing.expectError(error.WouldBlock, socketRead(stream, &buf));
+    const waited_ms = wait.read() / std.time.ns_per_ms;
+    try std.testing.expect(waited_ms >= 100);
+    try std.testing.expect(waited_ms < 3000);
+}
+
+test "send reports a stalled or refused upstream within the total budget" {
+    if (comptime builtin.os.tag == .wasi or builtin.target.cpu.arch.isWasm()) return;
+    const allocator = std.testing.allocator;
+    const listen_addr = try std.net.Address.parseIp("127.0.0.1", 0);
+
+    // 1. The server accepts and reads the request but never answers.
+    {
+        var srv = try listen_addr.listen(.{ .reuse_address = true });
+        defer srv.deinit();
+        const Stalled = struct {
+            server: *std.net.Server,
+            fn run(self: *@This()) void {
+                const conn = self.server.accept() catch return;
+                defer conn.stream.close();
+                var rbuf: [1024]u8 = undefined;
+                // Returns the request, then 0 or an error once the client gives up.
+                while (true) {
+                    const n = conn.stream.read(&rbuf) catch return;
+                    if (n == 0) return;
+                }
+            }
+        };
+        var stalled = Stalled{ .server = &srv };
+        const th = try std.Thread.spawn(.{}, Stalled.run, .{&stalled});
+        defer th.join();
+
+        var ubuf: [64]u8 = undefined;
+        const url = try std.fmt.bufPrint(&ubuf, "http://127.0.0.1:{d}/stall", .{srv.listen_address.getPort()});
+        var started = try std.time.Timer.start();
+        try std.testing.expectError(error.UpstreamTimeout, send(allocator, try std.Uri.parse(url), .{
+            .method = .GET,
+            .url = url,
+            .idle_timeout_ms = 5000,
+            .total_timeout_ms = 300,
+        }, started));
+        const elapsed_ms = started.read() / std.time.ns_per_ms;
+        try std.testing.expect(elapsed_ms >= 250);
+        try std.testing.expect(elapsed_ms < 3000);
+    }
+
+    // 2. Nothing listens on the port. The connect fails or runs out of budget;
+    // it must not hang or panic. Windows retries a refused loopback connect for
+    // longer than this budget, so it reports the timeout.
+    {
+        var srv = try listen_addr.listen(.{ .reuse_address = true });
+        const port = srv.listen_address.getPort();
+        srv.deinit();
+
+        var ubuf: [64]u8 = undefined;
+        const url = try std.fmt.bufPrint(&ubuf, "http://127.0.0.1:{d}/refused", .{port});
+        var started = try std.time.Timer.start();
+        if (send(allocator, try std.Uri.parse(url), .{
+            .method = .GET,
+            .url = url,
+            .idle_timeout_ms = 300,
+            .total_timeout_ms = 300,
+        }, started)) |ok| {
+            var response = ok;
+            response.deinit(allocator);
+            return error.TestUnexpectedResult;
+        } else |err| {
+            try std.testing.expect(err == error.NetworkFailed or err == error.UpstreamTimeout);
+        }
+        try std.testing.expect(started.read() / std.time.ns_per_ms < 3000);
+    }
 }

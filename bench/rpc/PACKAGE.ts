@@ -154,6 +154,7 @@ const suite = benchSuite({
     "src/platform/scheduler.zig",
     "src/platform/services.zig",
     "src/platform/store.zig",
+    "src/portable_atomic.zig",
     "src/post_quantum.zig",
     "src/precompile_compat.zig",
     "src/prewarm/prewarmer.zig",

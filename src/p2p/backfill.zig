@@ -10,6 +10,7 @@
 //! waits, `active` is set so peer reader threads skip work that needs the
 //! runtime lock instead of blocking in front of the awaited reply.
 const std = @import("std");
+const portable_atomic = @import("../portable_atomic.zig");
 const chain = @import("chain.zig");
 const sync_link = @import("sync_link.zig");
 const sync_header = @import("sync_header.zig");
@@ -27,8 +28,8 @@ pub const Source = struct {
     active: *std.atomic.Value(bool),
     /// Fetched blocks (RLP) not yet handed to the runtime, by hash.
     cache: std.AutoHashMapUnmanaged([32]u8, []u8) = .empty,
-    blocks_fetched: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
-    requests_sent: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+    blocks_fetched: portable_atomic.Value(u64) = portable_atomic.Value(u64).init(0),
+    requests_sent: portable_atomic.Value(u64) = portable_atomic.Value(u64).init(0),
 
     pub fn init(allocator: std.mem.Allocator, link: sync_link.Link, active: *std.atomic.Value(bool)) Source {
         return .{ .allocator = allocator, .link = link, .active = active };

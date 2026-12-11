@@ -5,6 +5,7 @@
 //! subtree's `.trie_accounts` concurrently on up to 16 threads, then combining
 //! the 16 child references into the canonical root branch node.
 const std = @import("std");
+const portable_atomic = @import("../portable_atomic.zig");
 const kv_mod = @import("../platform/kv.zig");
 const lsm = @import("../lsm/root.zig");
 const lsm_block = @import("../lsm/block.zig");
@@ -82,10 +83,10 @@ const ShardResult = struct {
 };
 
 const BuildProgress = struct {
-    accounts_hashed: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
-    contracts_hashed: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+    accounts_hashed: portable_atomic.Value(u64) = portable_atomic.Value(u64).init(0),
+    contracts_hashed: portable_atomic.Value(u64) = portable_atomic.Value(u64).init(0),
     shards_done: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
-    last_log_ms: std.atomic.Value(i64) = std.atomic.Value(i64).init(0),
+    last_log_ms: portable_atomic.Value(i64) = portable_atomic.Value(i64).init(0),
 
     fn maybeLog(self: *BuildProgress) void {
         const now = std.time.milliTimestamp();
@@ -727,10 +728,10 @@ const VerifyShardResult = struct {
 };
 
 const VerifyProgress = struct {
-    checked_accts: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
-    contracts: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+    checked_accts: portable_atomic.Value(u64) = portable_atomic.Value(u64).init(0),
+    contracts: portable_atomic.Value(u64) = portable_atomic.Value(u64).init(0),
     shards_done: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
-    last_log_ms: std.atomic.Value(i64) = std.atomic.Value(i64).init(0),
+    last_log_ms: portable_atomic.Value(i64) = portable_atomic.Value(i64).init(0),
 
     fn maybeLog(self: *VerifyProgress) void {
         const now = std.time.milliTimestamp();

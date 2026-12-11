@@ -2,6 +2,11 @@
 //! never import OS/POSIX/socket/thread/filesystem/clock primitives directly
 //! and that core runtime modules do not scatter `builtin.os.tag == .wasi` or
 //! `builtin.target.cpu.arch == .wasm32` feature-disabling branches.
+//!
+//! It also keeps direct 64-bit atomics out of `src/`. They do not compile on
+//! 32-bit targets such as `x86-windows` (the `win32-ia32` npm addon), and Zig
+//! only reports that for code the 32-bit build reaches. `src/portable_atomic.zig`
+//! is the one place allowed to use them.
 const std = @import("std");
 
 const pure_modules = [_][]const u8{
@@ -76,6 +81,24 @@ const forbidden_direct_os_io = [_][]const u8{
     "std.time.timestamp",
 };
 
+const portable_atomic_dir = "src";
+const portable_atomic_module = "src/portable_atomic.zig";
+
+const forbidden_wide_atomics = [_][]const u8{
+    "std.atomic.Value(u64)",
+    "std.atomic.Value(i64)",
+    "@atomicLoad(u64",
+    "@atomicLoad(i64",
+    "@atomicStore(u64",
+    "@atomicStore(i64",
+    "@atomicRmw(u64",
+    "@atomicRmw(i64",
+    "@cmpxchgStrong(u64",
+    "@cmpxchgStrong(i64",
+    "@cmpxchgWeak(u64",
+    "@cmpxchgWeak(i64",
+};
+
 pub fn main() !void {
     var gpa = std.heap.GeneralPurposeAllocator(.{}){};
     defer _ = gpa.deinit();
@@ -87,8 +110,9 @@ pub fn main() !void {
         violations += try checkFile(allocator, path, &forbidden_in_pure);
     }
     for (pure_dirs) |dir_path| {
-        violations += try checkDir(allocator, dir_path, &forbidden_in_pure);
+        violations += try checkDir(allocator, dir_path, &forbidden_in_pure, null);
     }
+    violations += try checkDir(allocator, portable_atomic_dir, &forbidden_wide_atomics, portable_atomic_module);
     for (no_target_gate_modules) |path| {
         violations += try checkFile(allocator, path, &forbidden_target_gates);
     }
@@ -106,6 +130,7 @@ fn checkDir(
     allocator: std.mem.Allocator,
     dir_path: []const u8,
     forbidden: []const []const u8,
+    exempt_path: ?[]const u8,
 ) !usize {
     var dir = std.fs.cwd().openDir(dir_path, .{ .iterate = true }) catch |err| switch (err) {
         error.FileNotFound => return 0,
@@ -120,6 +145,9 @@ fn checkDir(
         if (entry.kind != .file or !std.mem.endsWith(u8, entry.path, ".zig")) continue;
         const full = try std.fs.path.join(allocator, &.{ dir_path, entry.path });
         defer allocator.free(full);
+        if (exempt_path) |exempt| {
+            if (std.mem.eql(u8, full, exempt)) continue;
+        }
         violations += try checkFile(allocator, full, forbidden);
     }
     return violations;
