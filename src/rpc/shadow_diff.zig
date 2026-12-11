@@ -7,6 +7,7 @@
 //! writes a redacted 0600 divergence artifact, and exits with code 134 (semantic
 //! divergence) or 135 (reference transport/timeout failure).
 const std = @import("std");
+const atomic64 = @import("../atomic64.zig");
 const builtin = @import("builtin");
 const zevm_build_options = @import("zevm_build_options");
 const log = @import("../log.zig");
@@ -85,10 +86,10 @@ pub const ShadowDiff = struct {
     /// Shared serialization lock held across ZEVM dispatch + Geth mirroring across
     /// all concurrent HTTP/WS connections and both public & Engine API listeners.
     dispatch_mutex: std.Thread.Mutex = .{},
-    compared_total: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
-    matched_total: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
-    diverged_total: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
-    transport_errors: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+    compared_total: atomic64.Value(u64) = atomic64.Value(u64).init(0),
+    matched_total: atomic64.Value(u64) = atomic64.Value(u64).init(0),
+    diverged_total: atomic64.Value(u64) = atomic64.Value(u64).init(0),
+    transport_errors: atomic64.Value(u64) = atomic64.Value(u64).init(0),
     detail_mutex: std.Thread.Mutex = .{},
     last_method_buf: [64]u8 = [_]u8{0} ** 64,
     last_method_len: usize = 0,

@@ -15,6 +15,7 @@
 //! with usage. The run exits 1 on any failure or leak and always ends with one
 //! `zevm-fuzz-campaign-summary` line listing per-target iteration counts.
 const std = @import("std");
+const atomic64 = @import("../atomic64.zig");
 
 pub const std_options: std.Options = .{
     .log_level = .err,
@@ -186,10 +187,10 @@ fn mutateHavoc(rng: std.Random, buf: []u8, cur_len: usize, max_len: usize) usize
 
 const SharedState = struct {
     stop_flag: std.atomic.Value(bool) = .init(false),
-    total_iters: std.atomic.Value(u64) = .init(0),
-    crashes: std.atomic.Value(u64) = .init(0),
-    leaks: std.atomic.Value(u64) = .init(0),
-    target_iters: [TARGETS.len]std.atomic.Value(u64) = [_]std.atomic.Value(u64){.init(0)} ** TARGETS.len,
+    total_iters: atomic64.Value(u64) = .init(0),
+    crashes: atomic64.Value(u64) = .init(0),
+    leaks: atomic64.Value(u64) = .init(0),
+    target_iters: [TARGETS.len]atomic64.Value(u64) = [_]atomic64.Value(u64){.init(0)} ** TARGETS.len,
     crash_mutex: std.Thread.Mutex = .{},
 };
 

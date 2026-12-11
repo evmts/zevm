@@ -4,6 +4,7 @@ const execution_fixture_rpc = @import("../execution_fixture_rpc.zig");
 const platform_mod = @import("../platform/root.zig");
 const rebase_fork = @import("../rebase_fork.zig");
 const std = @import("std");
+const atomic64 = @import("../atomic64.zig");
 const subscriptions = @import("../rpc/subscriptions.zig");
 const state_manager = @import("state-manager");
 const primitives = @import("primitives");
@@ -1096,12 +1097,12 @@ pub const NodeRuntime = struct {
     };
 
     pub const SnapSyncStats = struct {
-        pivot_number: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
-        accounts_synced: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
-        storage_slots_synced: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
-        bytecodes_synced: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
-        heal_nodes: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
-        repivots: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+        pivot_number: atomic64.Value(u64) = atomic64.Value(u64).init(0),
+        accounts_synced: atomic64.Value(u64) = atomic64.Value(u64).init(0),
+        storage_slots_synced: atomic64.Value(u64) = atomic64.Value(u64).init(0),
+        bytecodes_synced: atomic64.Value(u64) = atomic64.Value(u64).init(0),
+        heal_nodes: atomic64.Value(u64) = atomic64.Value(u64).init(0),
+        repivots: atomic64.Value(u64) = atomic64.Value(u64).init(0),
     };
 
     pub fn recordClSyncTarget(

@@ -85,6 +85,19 @@ fn connectAddrBounded(
     budget_ns: u64,
 ) platform_http.Error!std.net.Stream {
     if (timer.read() >= budget_ns) return error.UpstreamTimeout;
+    if (comptime builtin.os.tag == .windows) {
+        // Windows has no fcntl. Connect blocking, then enforce the budget; the
+        // per-socket timeouts and the request deadline still bound I/O.
+        const stream = std.net.tcpConnectToAddress(addr) catch |err| switch (err) {
+            error.ConnectionTimedOut => return error.UpstreamTimeout,
+            else => return error.NetworkFailed,
+        };
+        if (timer.read() >= budget_ns) {
+            stream.close();
+            return error.UpstreamTimeout;
+        }
+        return stream;
+    }
     const sock = std.posix.socket(
         addr.any.family,
         std.posix.SOCK.STREAM | std.posix.SOCK.CLOEXEC,
@@ -127,7 +140,8 @@ fn setSocketTimeouts(
     const rem_ns = budget_ns -| timer.read();
     if (rem_ns == 0) return error.UpstreamTimeout;
     const eff_ms: u64 = @min(@as(u64, idle_ms), @max(rem_ns / std.time.ns_per_ms, 1));
-    const tv = std.posix.timeval{
+    // Windows takes SO_RCVTIMEO/SO_SNDTIMEO as a DWORD of milliseconds.
+    const tv = if (comptime builtin.os.tag == .windows) @as(u32, @intCast(eff_ms)) else std.posix.timeval{
         .sec = @intCast(eff_ms / 1000),
         .usec = @intCast((eff_ms % 1000) * 1000),
     };

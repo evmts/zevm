@@ -9,6 +9,7 @@
 //! and `system_calls_*_ns` (it is a sub-timing breakdown, not disjoint from `evm_exec_ns`).
 
 const std = @import("std");
+const atomic64 = @import("atomic64.zig");
 const builtin = @import("builtin");
 const platform_clock = @import("platform/clock.zig");
 
@@ -204,9 +205,9 @@ comptime {
 const has_u64_atomics = !builtin.target.cpu.arch.isWasm();
 var enabled_flag = std.atomic.Value(bool).init(false);
 var log_blocks_flag = std.atomic.Value(bool).init(false);
-var start_ns_ref: if (has_u64_atomics) std.atomic.Value(i64) else i64 = if (has_u64_atomics) std.atomic.Value(i64).init(0) else 0;
-var wall_origin_ns: if (has_u64_atomics) std.atomic.Value(u64) else u64 = if (has_u64_atomics) std.atomic.Value(u64).init(0) else 0;
-var trace_seed: if (has_u64_atomics) std.atomic.Value(u64) else u64 = if (has_u64_atomics) std.atomic.Value(u64).init(0) else 0;
+var start_ns_ref: if (has_u64_atomics) atomic64.Value(i64) else i64 = if (has_u64_atomics) atomic64.Value(i64).init(0) else 0;
+var wall_origin_ns: if (has_u64_atomics) atomic64.Value(u64) else u64 = if (has_u64_atomics) atomic64.Value(u64).init(0) else 0;
+var trace_seed: if (has_u64_atomics) atomic64.Value(u64) else u64 = if (has_u64_atomics) atomic64.Value(u64).init(0) else 0;
 var clock_mutex: std.Thread.Mutex = .{};
 var injected_clock: ?platform_clock.Clock = null;
 var has_injected_clock = std.atomic.Value(bool).init(false);

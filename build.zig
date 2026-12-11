@@ -1372,8 +1372,10 @@ fn stageGuillotineZig015(b: *std.Build, guillotine_src: std.Build.LazyPath) ?std
         }
         const raw = dir.readFileAlloc(b.allocator, entry.path, 4 * 1024 * 1024) catch |err|
             std.debug.panic("cannot read guillotine {s}: {s}", .{ entry.path, @errorName(err) });
-        var cur = raw;
-        var changed = false;
+        // Git for Windows checks out CRLF by default; the replacements below are LF.
+        const crlf = std.mem.indexOf(u8, raw, "\r\n") != null;
+        var cur = if (crlf) std.mem.replaceOwned(u8, b.allocator, raw, "\r\n", "\n") catch @panic("OOM") else raw;
+        var changed = crlf;
         for (reps) |rep| {
             if (std.mem.indexOf(u8, cur, rep.old) != null) {
                 cur = std.mem.replaceOwned(u8, b.allocator, cur, rep.old, rep.new) catch @panic("OOM");

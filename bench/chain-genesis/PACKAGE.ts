@@ -5,6 +5,7 @@ const suite = benchSuite({
   summary: "Genesis block creation, premine state root, RLP block decoding, and 20-block chain import",
   srcs: [
     "src/account_trie_cache.zig",
+    "src/atomic64.zig",
     "src/blob_fee.zig",
     "src/block_builder.zig",
     "src/chain_import.zig",

@@ -181,6 +181,7 @@ test {
     _ = @import("eof.zig");
     _ = @import("exex.zig");
     _ = @import("rebase_fork.zig");
+    _ = @import("atomic64.zig");
     _ = @import("telemetry.zig");
     if (!zevm_build_options.light_only_wasm and builtin.target.cpu.arch != .wasm32) {
         _ = @import("otel.zig");

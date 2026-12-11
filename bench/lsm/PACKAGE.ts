@@ -4,6 +4,7 @@ const suite = benchSuite({
   name: "lsm",
   summary: "NativeFlatKv LSM Bloom filters, batched WAL/memtable writes, SSTable reads, and deleteRange wipes",
   srcs: [
+    "src/atomic64.zig",
     "src/blob_kzg.zig",
     "src/browser_kzg_setup.zig",
     "src/checkpoint.zig",

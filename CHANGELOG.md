@@ -8,6 +8,7 @@ npm `0.2.0` was built from `cb8fb685` and contains only the changes listed under
 - Add `createFullClient({ datadir, ... })`, a `flat_lsm` full node with Engine API methods enabled.
 - `NativeNode` accepts `datadir`, `storageEngine` (`'flat_lsm' | 'legacy_disk'`), `cacheMb`, `historyRetention`, `era1Dir`, `genesisAllocPath`, and `allowEngineMethods`.
 - 64-bit native builds execute with Guillotine by default; `win32-ia32-msvc` and WASM keep `guillotine-mini`. Pins move from `guillotine` `884b35d7` to `840f87e6` and `guillotine-mini` `4f409844` to `695bd57a`. The C ABI version stays 1.
+- On Windows, upstream HTTP connects block until the OS connect timeout and then check the request budget, because Windows has no `fcntl`. On `win32-ia32-msvc`, 64-bit counters use a mutex-guarded cell because 32-bit x86 has no native 64-bit atomics in Zig 0.15.
 
 ### Full Ethereum Execution Client (`flat_lsm`) & Guillotine Default 64-Bit EVM
 - Ship the Nethermind-inspired `flat_lsm` full-node storage engine (`--storage-engine flat_lsm --cache-mb <N>`): 12-column `NativeFlatKv` LSM with Bloom filters and leveled background compaction, hashed `FlatDb` state with unfinalized `LayerTree` diff layers and `10,064`-block reverse pre-image history, parallel 16-way `PathTrie` (HalfPath MPT), `DiskChainStore`, and advisory `Prewarmer`.

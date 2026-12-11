@@ -15,6 +15,7 @@
 //! so after a failure the next write retries. A failed fsync is different: writes
 //! are then refused until the store is reopened.
 const std = @import("std");
+const atomic64 = @import("../atomic64.zig");
 const block = @import("block.zig");
 const block_cache = @import("block_cache.zig");
 const compaction = @import("compaction.zig");
@@ -83,9 +84,9 @@ pub const NativeFlatKv = struct {
     compactor_stop_atomic: std.atomic.Value(bool) = .init(false),
     compactor_needed: bool = false,
     compactor_thread: ?std.Thread = null,
-    visible_seq: std.atomic.Value(u64) = .init(0),
-    flushed_seq: std.atomic.Value(u64) = .init(0),
-    next_table_id: std.atomic.Value(u64),
+    visible_seq: atomic64.Value(u64) = .init(0),
+    flushed_seq: atomic64.Value(u64) = .init(0),
+    next_table_id: atomic64.Value(u64),
     closed: bool = false,
     stats: Stats = .{},
 
