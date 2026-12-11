@@ -4,7 +4,6 @@ const suite = benchSuite({
   name: "microarch",
   summary: "CPU cache working-set ladders (L1d/L2/L3), branch-prediction sensitivity, comptime cache-line budgets, and HW PMU",
   srcs: [
-    "src/atomic64.zig",
     "src/database/kv/durable.zig",
     "src/flat/codec.zig",
     "src/flat/flat_db.zig",

@@ -14,7 +14,6 @@
 //! Import failures of our own (memory, storage) pause following; they are
 //! never charged to a peer.
 const std = @import("std");
-const atomic64 = @import("../atomic64.zig");
 const eth68 = @import("eth68.zig");
 const chain = @import("chain.zig");
 const sync_scheduler = @import("sync_scheduler.zig");
@@ -60,20 +59,20 @@ pub const Downloader = struct {
     best_mutex: std.Thread.Mutex = .{},
     best: ?Head = null,
     stop_requested: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
-    blocks_imported: atomic64.Value(u64) = atomic64.Value(u64).init(0),
-    reorgs: atomic64.Value(u64) = atomic64.Value(u64).init(0),
+    blocks_imported: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+    reorgs: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
     /// Peers that currently hold a positive score (delivered verified data).
     rewarded_peers: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
     /// Sessions that ended because no connected peer could serve them.
-    sessions_unavailable: atomic64.Value(u64) = atomic64.Value(u64).init(0),
+    sessions_unavailable: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
     /// Sessions that ended because the peer is on another branch.
-    sessions_diverged: atomic64.Value(u64) = atomic64.Value(u64).init(0),
+    sessions_diverged: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
     /// Imports that failed for local reasons (memory, state backend).
-    local_failures: atomic64.Value(u64) = atomic64.Value(u64).init(0),
+    local_failures: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
     /// Blocks imported whose datadir write failed.
-    persist_failures: atomic64.Value(u64) = atomic64.Value(u64).init(0),
+    persist_failures: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
     /// Peers banned for data that failed verification.
-    peers_banned: atomic64.Value(u64) = atomic64.Value(u64).init(0),
+    peers_banned: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
     thread: ?std.Thread = null,
 
     pub fn create(

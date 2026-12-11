@@ -4,7 +4,6 @@ const suite = benchSuite({
   name: "tx-processor",
   summary: "EVM transaction execution (ETH transfer, storage+log contract, keccak loop, CREATE, SHA256 precompile)",
   srcs: [
-    "src/atomic64.zig",
     "src/blob_fee.zig",
     "src/console_log.zig",
     "src/database/state_store.zig",

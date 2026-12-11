@@ -1,16 +1,16 @@
 //! Prometheus 0.0.4 and JSON observability renderers for ZEVM.
 const std = @import("std");
-const atomic64 = @import("atomic64.zig");
 const builtin = @import("builtin");
 const cli = @import("cli.zig");
 const telemetry = @import("telemetry.zig");
+const portable_atomic = @import("portable_atomic.zig");
 const otel = @import("otel.zig");
 const shadow_diff = @import("rpc/shadow_diff.zig");
 const runtime_mod = @import("node/runtime.zig");
 const heap_accounting = @import("heap_accounting.zig");
 const metrics_memory = @import("metrics_memory.zig");
 
-var process_start_ts = if (builtin.target.cpu.arch.isWasm()) @as(i64, 0) else atomic64.Value(i64).init(0);
+var process_start_ts = if (builtin.target.cpu.arch.isWasm()) @as(i64, 0) else portable_atomic.Value(i64).init(0);
 
 /// Returns a process-wide Unix start timestamp shared across `/healthz`, `/metrics`, and RPC.
 pub fn processStartTs() i64 {

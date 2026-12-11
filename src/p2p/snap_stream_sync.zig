@@ -5,7 +5,6 @@
 //! bounded working RAM, resumable per-shard checkpoints, repivot-tolerant
 //! storage fetching, 16-way parallel `StackTrie`, `DiskHealer`, and ancestor backfill.
 const std = @import("std");
-const atomic64 = @import("../atomic64.zig");
 const snapsync = @import("../snapsync/root.zig");
 const runtime_mod = @import("../node/runtime.zig");
 const runtime_full = @import("../node/runtime_full.zig");
@@ -65,13 +64,13 @@ const StreamSyncer = struct {
     options: Options,
     pivot_mutex: std.Thread.Mutex = .{},
     pivot: snap_fetch.Pivot = undefined,
-    accounts_synced: atomic64.Value(u64) = atomic64.Value(u64).init(0),
-    storage_slots_synced: atomic64.Value(u64) = atomic64.Value(u64).init(0),
-    bytecodes_synced: atomic64.Value(u64) = atomic64.Value(u64).init(0),
-    heal_nodes: atomic64.Value(u64) = atomic64.Value(u64).init(0),
-    repivots: atomic64.Value(u64) = atomic64.Value(u64).init(0),
-    last_log_ms: atomic64.Value(i64) = atomic64.Value(i64).init(0),
-    last_proactive_repivot_ms: atomic64.Value(i64) = atomic64.Value(i64).init(0),
+    accounts_synced: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+    storage_slots_synced: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+    bytecodes_synced: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+    heal_nodes: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+    repivots: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+    last_log_ms: std.atomic.Value(i64) = std.atomic.Value(i64).init(0),
+    last_proactive_repivot_ms: std.atomic.Value(i64) = std.atomic.Value(i64).init(0),
 
     pub fn isStopped(self: *const StreamSyncer) bool {
         return self.svc.stop_requested.load(.seq_cst);

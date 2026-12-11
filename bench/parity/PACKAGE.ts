@@ -7,7 +7,6 @@ const suite = benchSuite({
     "Zero-tolerance differential parity gate (Guillotine vs Guillotine Mini receipts and roots, every state-root engine, MemKv vs native LSM), then interleaved cold/warm timing",
   srcs: [
     "src/account_trie_cache.zig",
-    "src/atomic64.zig",
     "src/blob_fee.zig",
     "src/blob_kzg.zig",
     "src/block_builder.zig",

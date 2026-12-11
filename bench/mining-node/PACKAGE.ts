@@ -5,7 +5,6 @@ const suite = benchSuite({
   summary: "NodeRuntime init, state reads, evm_snapshot/evm_revert, and block mining with queued transactions",
   srcs: [
     "src/account_trie_cache.zig",
-    "src/atomic64.zig",
     "src/beacon_api.zig",
     "src/blob_fee.zig",
     "src/blob_kzg.zig",

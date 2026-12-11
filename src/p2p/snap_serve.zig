@@ -8,7 +8,6 @@
 //! reply, which the snap spec defines as "state not available" and which
 //! tells a syncing client to pick a newer pivot.
 const std = @import("std");
-const atomic64 = @import("../atomic64.zig");
 const snap_messages = @import("snap_messages.zig");
 const snap_store = @import("snap_store.zig");
 const snap_state = @import("snap_state.zig");
@@ -33,7 +32,7 @@ pub const Server = struct {
     snapshots: std.ArrayListUnmanaged(Snapshot) = .empty,
     clock: u64 = 0,
     snapshots_built: u64 = 0,
-    requests_served: atomic64.Value(u64) = atomic64.Value(u64).init(0),
+    requests_served: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
 
     pub fn init(allocator: std.mem.Allocator) Server {
         return .{ .allocator = allocator };

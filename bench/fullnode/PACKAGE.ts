@@ -5,7 +5,6 @@ const suite = benchSuite({
   summary: "FullNode end-to-end block commit, O(1) cold reopen, parallel Prewarmer, and FlatSnapSink range ingest",
   srcs: [
     "src/account_trie_cache.zig",
-    "src/atomic64.zig",
     "src/blob_fee.zig",
     "src/blob_kzg.zig",
     "src/block_builder.zig",

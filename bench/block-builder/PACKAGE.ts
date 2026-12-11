@@ -5,7 +5,6 @@ const suite = benchSuite({
   summary: "Block construction, transactions/receipts/state roots, and logs bloom aggregation",
   srcs: [
     "src/account_trie_cache.zig",
-    "src/atomic64.zig",
     "src/blob_fee.zig",
     "src/block_builder.zig",
     "src/console_log.zig",

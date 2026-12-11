@@ -5,7 +5,6 @@ const suite = benchSuite({
   summary: "EVM interpreter throughput (Mgas/s), precompiles, crypto primitives, and state-scale benchmarks",
   srcs: [
     "src/account_trie_cache.zig",
-    "src/atomic64.zig",
     "src/blob_fee.zig",
     "src/block_builder.zig",
     "src/console_log.zig",

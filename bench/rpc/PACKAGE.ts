@@ -5,7 +5,6 @@ const suite = benchSuite({
   summary: "JSON-RPC parse helpers, direct dispatch, and HTTP end-to-end eth_* single and batch handlers",
   srcs: [
     "src/account_trie_cache.zig",
-    "src/atomic64.zig",
     "src/beacon_api.zig",
     "src/blob_fee.zig",
     "src/blob_kzg.zig",
