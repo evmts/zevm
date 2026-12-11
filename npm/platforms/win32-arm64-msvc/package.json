@@ -1,6 +1,6 @@
 {
   "name": "@evmts/zevm-win32-arm64-msvc",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "ZEVM native Node-API addon for Windows arm64 MSVC.",
   "license": "MIT",
   "os": [

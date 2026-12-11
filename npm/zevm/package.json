@@ -1,6 +1,6 @@
 {
   "name": "@evmts/zevm",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "ZEVM execution bindings for Node.js and browsers",
   "license": "MIT",
   "author": "evmts",
@@ -70,17 +70,17 @@
   },
   "dependencies": {},
   "optionalDependencies": {
-    "@evmts/zevm-darwin-arm64": "0.2.0",
-    "@evmts/zevm-darwin-x64": "0.2.0",
-    "@evmts/zevm-freebsd-arm64": "0.2.0",
-    "@evmts/zevm-freebsd-x64": "0.2.0",
-    "@evmts/zevm-linux-arm64-gnu": "0.2.0",
-    "@evmts/zevm-linux-arm64-musl": "0.2.0",
-    "@evmts/zevm-linux-x64-gnu": "0.2.0",
-    "@evmts/zevm-linux-x64-musl": "0.2.0",
-    "@evmts/zevm-win32-arm64-msvc": "0.2.0",
-    "@evmts/zevm-win32-ia32-msvc": "0.2.0",
-    "@evmts/zevm-win32-x64-msvc": "0.2.0"
+    "@evmts/zevm-darwin-arm64": "0.3.0",
+    "@evmts/zevm-darwin-x64": "0.3.0",
+    "@evmts/zevm-freebsd-arm64": "0.3.0",
+    "@evmts/zevm-freebsd-x64": "0.3.0",
+    "@evmts/zevm-linux-arm64-gnu": "0.3.0",
+    "@evmts/zevm-linux-arm64-musl": "0.3.0",
+    "@evmts/zevm-linux-x64-gnu": "0.3.0",
+    "@evmts/zevm-linux-x64-musl": "0.3.0",
+    "@evmts/zevm-win32-arm64-msvc": "0.3.0",
+    "@evmts/zevm-win32-ia32-msvc": "0.3.0",
+    "@evmts/zevm-win32-x64-msvc": "0.3.0"
   },
   "devDependencies": {}
 }

@@ -1,8 +1,36 @@
 # Changelog
 
-## Unreleased
+## 0.3.0
 
-Fixes found by the Rubric B Round 3 review of `77f3998c`. npm `0.2.0` was published on 2026-12-06 and does not contain them.
+npm `0.2.0` was built from `cb8fb685` and contains only the changes listed under 0.2.0 below. Every change in this section ships on npm for the first time in `0.3.0`, including the full-node work that earlier revisions of this file listed under 0.2.0.
+
+### npm Package
+- Add `createFullClient({ datadir, ... })`, a `flat_lsm` full node with Engine API methods enabled.
+- `NativeNode` accepts `datadir`, `storageEngine` (`'flat_lsm' | 'legacy_disk'`), `cacheMb`, `historyRetention`, `era1Dir`, `genesisAllocPath`, and `allowEngineMethods`.
+- 64-bit native builds execute with Guillotine by default; `win32-ia32-msvc` and WASM keep `guillotine-mini`. Pins move from `guillotine` `884b35d7` to `840f87e6` and `guillotine-mini` `4f409844` to `695bd57a`. The C ABI version stays 1.
+
+### Full Ethereum Execution Client (`flat_lsm`) & Guillotine Default 64-Bit EVM
+- Ship the Nethermind-inspired `flat_lsm` full-node storage engine (`--storage-engine flat_lsm --cache-mb <N>`): 12-column `NativeFlatKv` LSM with Bloom filters and leveled background compaction, hashed `FlatDb` state with unfinalized `LayerTree` diff layers and `10,064`-block reverse pre-image history, parallel 16-way `PathTrie` (HalfPath MPT), `DiskChainStore`, and advisory `Prewarmer`.
+- Retain a 64-block unfinalized canonical tail in `FlatDb.layers` across periodic flushes (`flushRetainingWindow`) so shallow L1 reorgs execute in O(diff) RAM, and add cryptographically-verified persisted rewind (`rewindPersistedBlock` / FCU-only `beginPersistedRewind` + `rollbackPersistedRewind` with strict finalized-height floor and automatic rollback on validation/ancestry failure) using reverse `.history` pre-images and parallel `PathTrie` `state_root` verification for post-restart reorg recovery.
+- Switch the default 64-bit native EVM execution backend from `guillotine-mini` to `evmts/guillotine` (`840f87e6`) with persistent `ReusableEvm` pooling, keeping `guillotine-mini` (`695bd57a`) for 32-bit/WASM targets and opcode-level inspector tracing (`debug_trace*`). Pin `guillotine` in `native-dependencies.json`, `dependency-preflight`, and `ReleaseTuple.guillotineGitRevision`.
+- Support full Ethereum Mainnet `eth/69` + `snap/1` streaming state sync (`FlatSnapSink` with zero preimage gap, verified pivot header/body chain, and `DiskHealer`), Engine API V1–V4 (`engine_newPayloadV4`, `engine_forkchoiceUpdatedV4`), and Era1 pre-Merge historical archive import (`--era1-dir`).
+
+### Multi-Chain Comptime Execution Profiles (20 Chains / 35 Networks)
+- Add Guillotine-backed comptime execution profiles for 20 EVM chains (35 mainnet and testnet networks) via `--chain <name>`, `--list-chains`, `ChainNode(comptime chain)`, and 8 deduplicated `ExecutionClass` instantiations (`ethereum`, `op_stack`, `polygon`, `monad`, `bsc`, `hyperevm`, `tempo`, `avalanche`) with zero bytes added to `zevm-light.wasm`.
+- Enforce strict tracing parity: specialized non-Ethereum execution classes return `error.UnsupportedChainInspector` when an opcode inspector is requested rather than silently falling back to Ethereum rules.
+
+### Observability, Fail-Fast Geth Shadow-Diff, & Agent Tooling (`zevm mcp`)
+- Add live fail-fast Geth shadow-diff mode (`--debug-shadow-rpc`, `--debug-shadow-engine`) comparing state roots, receipts, and RPC outputs against a reference Geth node and halting immediately with a structured diff bundle on divergence.
+- Add Prometheus metrics (`--metrics-host`, `--metrics-port`), OpenTelemetry OTLP export, per-stage `zevm_telemetry` block execution profiling (including accurate `evmExec` timing inside `guillotine_backend`), Chrome/Perfetto trace export, and the native `zevm mcp` MCP server.
+
+### 4-Layer Formal Verification & Security Hardening
+- Expand the 4-layer formal verification stack (`zig build verify-formal`, report committed in `verify/v0.2.0-verification-report.json`): 240 Lean 4.35.0 `ZevmSpec` theorems (including all 55 `ForkchoiceSpec` theorems wired into default `lake build`, 0 `sorry`), 29 Zean Zig-AIR -> Lean 4.35.0 theorems (0 `sorry`), 121 SMT-LIB2 theorems / 201 queries / 90 SHA-256 Zig source-body pins (Bitwuzla + Z3), 35/35 compiled `ReleaseFast` LLVM 20 IR kernel pairs proved equivalent + UB/poison-free, 117 native Zig fuzz targets (`110` `std.testing.fuzz` + `7` `t.fuzz` call sites; `118` entries in `tools/fuzz_ubuntu.sh --list`), and 1,628 audited memory scopes / 43 FFI boundary symbols (`0` issues).
+- Harden `FlatDb.ensureKnownTip` (rejecting reads on evicted/unknown tips), enforce fail-closed Era1 ommer ancestry & parent-hash verification, isolate `flat_lsm` `eth_getLogs` strictly onto canonical `DiskChainStore` with bounded in-RAM block retention, restrict legacy post-Cancun header hash fallback strictly to 20-field headers, enforce `ommers_hash` / `transactions_root` / `withdrawals_root` verification on `snap/1` pivot blocks, and eliminate all non-test `unreachable`, `@panic`, `std.debug.print`, and empty `catch {}` in `src/`.
+
+### WASM Size
+- `zevm-light.wasm` (`zig build wasm-light`) measures 1,728,391 bytes raw / 461,718 bytes gzip-9 (Zig `ReleaseSmall`, `-Dwasm-opt=false`), or 1,085,203 bytes raw / 451,905 bytes gzip-9 with Binaryen `wasm-opt -Oz` (CI & `release.yml`), with full-node storage, P2P, and multi-chain Guillotine tables comptime-excluded (`light_only_wasm`).
+
+The sections below fix findings from the Rubric B Round 3 review of `77f3998c`.
 
 ### Forkchoice Safety & Crash Recovery
 - Never lower or clear the finalized block: `NodeRuntime.setEngineFinalityHeads` and `DiskChainStore` keep the stored finalized pointer when a later `forkchoiceUpdated` names an older or zero finalized hash, so the reorg and persisted-rewind floor cannot regress.
@@ -37,26 +65,17 @@ Fixes found by the Rubric B Round 3 review of `77f3998c`. npm `0.2.0` was publis
 
 ## 0.2.0
 
-### Full Ethereum Execution Client (`flat_lsm`) & Guillotine Default 64-Bit EVM
-- Ship the Nethermind-inspired `flat_lsm` full-node storage engine (`--storage-engine flat_lsm --cache-mb <N>`): 12-column `NativeFlatKv` LSM with Bloom filters and leveled background compaction, hashed `FlatDb` state with unfinalized `LayerTree` diff layers and `10,064`-block reverse pre-image history, parallel 16-way `PathTrie` (HalfPath MPT), `DiskChainStore`, and advisory `Prewarmer`.
-- Retain a 64-block unfinalized canonical tail in `FlatDb.layers` across periodic flushes (`flushRetainingWindow`) so shallow L1 reorgs execute in O(diff) RAM, and add cryptographically-verified persisted rewind (`rewindPersistedBlock` / FCU-only `beginPersistedRewind` + `rollbackPersistedRewind` with strict finalized-height floor and automatic rollback on validation/ancestry failure) using reverse `.history` pre-images and parallel `PathTrie` `state_root` verification for post-restart reorg recovery.
-- Switch the default 64-bit native EVM execution backend from `guillotine-mini` to `evmts/guillotine` (`840f87e6`) with persistent `ReusableEvm` pooling, keeping `guillotine-mini` (`695bd57a`) for 32-bit/WASM targets and opcode-level inspector tracing (`debug_trace*`). Pin `guillotine` in `native-dependencies.json`, `dependency-preflight`, and `ReleaseTuple.guillotineGitRevision`.
-- Support full Ethereum Mainnet `eth/69` + `snap/1` streaming state sync (`FlatSnapSink` with zero preimage gap, verified pivot header/body chain, and `DiskHealer`), Engine API V1–V4 (`engine_newPayloadV4`, `engine_forkchoiceUpdatedV4`), and Era1 pre-Merge historical archive import (`--era1-dir`).
-
-### Multi-Chain Comptime Execution Profiles (20 Chains / 35 Networks)
-- Add Guillotine-backed comptime execution profiles for 20 EVM chains (35 mainnet and testnet networks) via `--chain <name>`, `--list-chains`, `ChainNode(comptime chain)`, and 8 deduplicated `ExecutionClass` instantiations (`ethereum`, `op_stack`, `polygon`, `monad`, `bsc`, `hyperevm`, `tempo`, `avalanche`) with zero bytes added to `zevm-light.wasm`.
-- Enforce strict tracing parity: specialized non-Ethereum execution classes return `error.UnsupportedChainInspector` when an opcode inspector is requested rather than silently falling back to Ethereum rules.
-
-### Observability, Fail-Fast Geth Shadow-Diff, & Agent Tooling (`zevm mcp`)
-- Add live fail-fast Geth shadow-diff mode (`--debug-shadow-rpc`, `--debug-shadow-engine`) comparing state roots, receipts, and RPC outputs against a reference Geth node and halting immediately with a structured diff bundle on divergence.
-- Add Prometheus metrics (`--metrics-host`, `--metrics-port`), OpenTelemetry OTLP export, per-stage `zevm_telemetry` block execution profiling (including accurate `evmExec` timing inside `guillotine_backend`), Chrome/Perfetto trace export, and the native `zevm mcp` MCP server.
-
-### 4-Layer Formal Verification & Security Hardening
-- Expand the 4-layer formal verification stack (`zig build verify-formal`, report committed in `verify/v0.2.0-verification-report.json`): 240 Lean 4.35.0 `ZevmSpec` theorems (including all 55 `ForkchoiceSpec` theorems wired into default `lake build`, 0 `sorry`), 29 Zean Zig-AIR -> Lean 4.35.0 theorems (0 `sorry`), 121 SMT-LIB2 theorems / 201 queries / 90 SHA-256 Zig source-body pins (Bitwuzla + Z3), 35/35 compiled `ReleaseFast` LLVM 20 IR kernel pairs proved equivalent + UB/poison-free, 117 native Zig fuzz targets (`110` `std.testing.fuzz` + `7` `t.fuzz` call sites; `118` entries in `tools/fuzz_ubuntu.sh --list`), and 1,628 audited memory scopes / 43 FFI boundary symbols (`0` issues).
-- Harden `FlatDb.ensureKnownTip` (rejecting reads on evicted/unknown tips), enforce fail-closed Era1 ommer ancestry & parent-hash verification, isolate `flat_lsm` `eth_getLogs` strictly onto canonical `DiskChainStore` with bounded in-RAM block retention, restrict legacy post-Cancun header hash fallback strictly to 20-field headers, enforce `ommers_hash` / `transactions_root` / `withdrawals_root` verification on `snap/1` pivot blocks, and eliminate all non-test `unreachable`, `@panic`, `std.debug.print`, and empty `catch {}` in `src/`.
-
 ### Light Client, WASM, RPC Conformance, & Prague/Osaka
-- Add `zevm-light.wasm`, a light-client-only browser reactor (`zig build wasm-light`): 1,728,391 bytes raw / 461,718 bytes gzip-9 (Zig `ReleaseSmall`, `-Dwasm-opt=false`), or 1,085,203 bytes raw / 451,905 bytes gzip-9 with Binaryen `wasm-opt -Oz` (CI & `release.yml`), with full-node storage, P2P, and multi-chain Guillotine tables comptime-excluded (`light_only_wasm`).
+- Add `zevm-light.wasm`, a light-client-only browser reactor (`zig build wasm-light`): 1,110,492
+  bytes raw, 463,145 gzip, 367,795 brotli, down from 3,064,148 / 829,450 / 622,684 for the
+  combined reactor it replaces as `createWasmLightClient`'s default. The `light_only_wasm` build
+  option comptime-removes trusted mode. `zevm.wasm` shrinks to 1,847,838 / 750,127 / 586,016:
+  `wasm` and `wasm-light` run Binaryen `wasm-opt -Oz` when it is on `PATH`, minus single-caller
+  inlining and `remove-unused-brs`, which slowed the 200k-iteration `eth_call` loop from 2.9 ms
+  to 7.2 ms in V8. libsecp256k1 uses the 10x26 field on WASM (133 KiB to 30 KiB of code; sender
+  recovery 2x faster), links no libc `printf`, and the browser roots discard `std.log` records
+  the loader never showed. Fix `zig build wasm-opt`, which passed `-o<path>` as one argument
+  that Binaryen rejects.
 - Shrink the browser reactor's embedded tables. libsecp256k1 uses `ECMULT_WINDOW_SIZE=10`
   on WASM (32 KiB instead of 1 MiB; override with `-Dwasm-ecmult-window`), and blob and cell
   KZG proof verification builds verify-only settings from 9,312 bytes of the ceremony file

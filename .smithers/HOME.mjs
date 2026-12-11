@@ -231,10 +231,16 @@ export const home = {
           title: "Releases",
           releases: [
             {
+              name: "v0.3.0",
+              url: "https://github.com/evmts/zevm/blob/main/CHANGELOG.md",
+              date: "2026-12-10",
+              summary: "Guillotine default 64-bit EVM, flat_lsm full-node storage, PathTrie, eth/69 + snap/1, 20-chain execution profiles, createFullClient, crash recovery, and 4-layer formal proofs.",
+            },
+            {
               name: "v0.2.0",
               url: "https://github.com/evmts/zevm/blob/main/CHANGELOG.md",
-              date: "2026-12-05",
-              summary: "Full Guillotine default 64-bit EVM, flat_lsm full-node storage, PathTrie, eth/69 + snap/1, 4-layer formal proofs, 116 fuzz targets, and browser WASM forking.",
+              date: "2026-12-06",
+              summary: "Light-client-only zevm-light.wasm, light-mode eth_subscribe and eth_feeHistory, RPC URL fallback lists, and Prague/Osaka system contracts in dev genesis.",
             },
             {
               name: "v0.1.0",

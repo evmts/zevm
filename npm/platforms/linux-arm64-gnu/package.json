@@ -1,6 +1,6 @@
 {
   "name": "@evmts/zevm-linux-arm64-gnu",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "ZEVM native Node-API addon for Linux arm64 glibc.",
   "license": "MIT",
   "os": [

@@ -580,7 +580,7 @@ async function testLiveGethShadowAndObservability() {
     const lines = mcpRes.stdout.trim().split("\n").map((l) => JSON.parse(l));
     assert.equal(lines.length, 18);
     assert.equal(lines[0].result.protocolVersion, "2024-11-05");
-    assert.equal(lines[0].result.serverInfo.version, "0.2.0");
+    assert.equal(lines[0].result.serverInfo.version, "0.3.0");
     assert.equal(lines[1].result.tools.length, 10);
     assert.ok(lines[2].result.content[0].text.includes('"storageEngine":"flat_lsm"'));
     assert.ok(lines[3].result.content[0].text.includes('"lsmBlockCache"'));
