@@ -15,6 +15,7 @@
 //! so after a failure the next write retries. A failed fsync is different: writes
 //! are then refused until the store is reopened.
 const std = @import("std");
+const portable_atomic = @import("../portable_atomic.zig");
 const block = @import("block.zig");
 const block_cache = @import("block_cache.zig");
 const compaction = @import("compaction.zig");
@@ -83,9 +84,9 @@ pub const NativeFlatKv = struct {
     compactor_stop_atomic: std.atomic.Value(bool) = .init(false),
     compactor_needed: bool = false,
     compactor_thread: ?std.Thread = null,
-    visible_seq: std.atomic.Value(u64) = .init(0),
-    flushed_seq: std.atomic.Value(u64) = .init(0),
-    next_table_id: std.atomic.Value(u64),
+    visible_seq: portable_atomic.Value(u64) = .init(0),
+    flushed_seq: portable_atomic.Value(u64) = .init(0),
+    next_table_id: portable_atomic.Value(u64),
     closed: bool = false,
     stats: Stats = .{},
 
@@ -292,15 +293,19 @@ pub const NativeFlatKv = struct {
         if (ops.len == 0) return if (sync) self.syncLog();
         _ = try wal.payloadLen(ops);
         if (self.memtableBytes() >= self.options.memtable_bytes) try self.maintain();
-        const first_seq = self.visible_seq.load(.monotonic) + 1;
+        const previous_seq = self.visible_seq.load(.monotonic);
+        const last_seq = try std.math.add(u64, previous_seq, ops.len);
+        // WAL replay uses the sequence after the final record as its cursor.
+        if (last_seq == std.math.maxInt(u64)) return error.Overflow;
+        const first_seq = previous_seq + 1;
         const nodes = try self.allocator.alloc(*memtable.Node, ops.len);
         defer self.allocator.free(nodes);
         // Allocate before logging, so nothing can fail once the batch is in the log.
-        for (nodes, ops, first_seq..) |*node, op, seq| {
+        for (nodes, ops, 0..) |*node, op, index| {
+            const seq = first_seq + index;
             node.* = try self.columns[@intFromEnum(op.column)].memory.prepare(op.key, op.value, seq);
         }
         try self.log_file.append(self.allocator, ops, first_seq);
-        const last_seq = first_seq + ops.len - 1;
         if (sync) try self.log_file.sync(last_seq);
         for (nodes, ops) |node, op| self.columns[@intFromEnum(op.column)].memory.link(node);
         self.visible_seq.store(last_seq, .release);
@@ -809,4 +814,31 @@ test "NativeFlatKv put, get, deleteRange, and reopen preserve committed state" {
     defer out.deinit(allocator);
     try std.testing.expect(try reopened.backend().get(.accounts, "k1", &out, allocator));
     try std.testing.expectEqualStrings("v1", out.items);
+}
+
+test "NativeFlatKv commits full-width sequence numbers on every pointer width" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmp.dir.realpathAlloc(allocator, ".");
+    defer allocator.free(path);
+    var store: NativeFlatKv = undefined;
+    try store.init(allocator, path, .{ .cache_bytes = 64 * 1024, .full_sync = false });
+    defer store.deinit();
+
+    const before: u64 = std.math.maxInt(u32);
+    store.visible_seq.store(before, .release);
+    const ops = [_]kv.Op{
+        .{ .column = .accounts, .key = "first", .value = "a" },
+        .{ .column = .accounts, .key = "second", .value = "b" },
+    };
+    try store.commit(&ops, true);
+    try std.testing.expectEqual(before + 2, store.visible_seq.load(.acquire));
+    try std.testing.expectEqual(before + 2, store.log_file.synced_seq);
+
+    store.visible_seq.store(std.math.maxInt(u64) - 2, .release);
+    const wal_len = store.log_file.len;
+    try std.testing.expectError(error.Overflow, store.commit(&ops, true));
+    try std.testing.expectEqual(wal_len, store.log_file.len);
+    try std.testing.expectEqual(@as(u64, std.math.maxInt(u64) - 2), store.visible_seq.load(.acquire));
 }

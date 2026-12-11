@@ -183,13 +183,48 @@ jobs:
           addon=zig-out/npm/prebuilds/${{ matrix.platform }}/zevm.node
           node npm/zevm/scripts/smoke.cjs "$addon"
           node npm/zevm/scripts/execution-smoke.cjs "$addon"
+      - name: Diagnose a failing Windows addon with a standalone storage test
+        if: failure() && runner.os == 'Windows' && steps.native_smoke.conclusion == 'failure'
+        run: |
+          cat > src/windows-npm-storage-test.zig <<'EOF'
+          test {
+              _ = @import("lsm/native_flat_kv.zig");
+          }
+          EOF
+          zig test src/windows-npm-storage-test.zig -target ${{ matrix.zig }} -OReleaseSafe --test-filter NativeFlatKv
       - name: Re-run a failing Windows smoke with ReleaseSafe debug information
         if: failure() && runner.os == 'Windows' && steps.native_smoke.conclusion == 'failure'
         run: |
           zig build npm-platform-artifacts -Doptimize=ReleaseSafe -Dtarget=${{ matrix.zig }} -Dnpm-debug-info=true -p zig-out/diagnostics
           addon=zig-out/diagnostics/npm/prebuilds/${{ matrix.platform }}/zevm.node
-          node npm/zevm/scripts/smoke.cjs "$addon"
-          node npm/zevm/scripts/execution-smoke.cjs "$addon"
+          dir=$(dirname "$addon")
+          cp "$(node -p 'process.execPath')" "$dir/node.exe"
+          "$dir/node.exe" npm/zevm/scripts/smoke.cjs "$addon"
+          log="$RUNNER_TEMP/zevm-smoke.log"
+          status=0
+          ZEVM_DIAGNOSTIC_IMAGE_BASE=1 "$dir/node.exe" npm/zevm/scripts/execution-smoke.cjs "$addon" > "$log" 2>&1 || status=$?
+          cat "$log"
+          if [ "$status" -ne 0 ]; then
+            base=$(sed -n 's/^zevm.node image base \(0x[[:xdigit:]]*\).*/\1/p' "$log" | head -1)
+            mapfile -t frames < <(sed -n 's/.* \(0x[[:xdigit:]]*\) in .* (zevm.node).*/\1/p' "$log")
+            if [ -n "$base" ] && [ "${#frames[@]}" -gt 0 ]; then
+              for frame in "${frames[@]}"; do
+                offset=$(printf '0x%x' "$((frame - base))")
+                echo "zevm.node RVA $offset"
+                if command -v llvm-symbolizer >/dev/null; then llvm-symbolizer --obj="$addon" --relative-address "$offset"; fi
+              done
+            fi
+          fi
+          exit "$status"
+      - name: Save Windows symbols for a failing diagnostic
+        if: failure() && runner.os == 'Windows' && steps.native_smoke.conclusion == 'failure'
+        uses: actions/upload-artifact@v7
+        with:
+          name: symbols-${{ matrix.platform }}
+          path: |
+            zevm/zig-out/diagnostics/npm/prebuilds/${{ matrix.platform }}/*.node
+            zevm/zig-out/diagnostics/npm/prebuilds/${{ matrix.platform }}/*.pdb
+          retention-days: 2
       - name: Execute musl smoke
         if: endsWith(matrix.platform, '-musl')
         run: |

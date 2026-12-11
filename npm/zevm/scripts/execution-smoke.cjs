@@ -5,6 +5,13 @@ const http = require('node:http');
 const os = require('node:os');
 const path = require('node:path');
 const native = require(path.resolve(process.argv[2]));
+if (process.platform === 'win32' && process.env.ZEVM_DIAGNOSTIC_IMAGE_BASE === '1') {
+  const { execFileSync } = require('node:child_process');
+  const query = `((Get-Process -Id ${process.pid}).Modules | Where-Object ModuleName -eq 'zevm.node').BaseAddress.ToInt64().ToString('x')`;
+  const base = execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', query], { encoding: 'utf8' }).trim();
+  assert.match(base, /^[0-9a-f]+$/i);
+  console.log(`zevm.node image base 0x${base}`);
+}
 const node = native.nodeCreate('{"chain_id":31337}');
 const other = native.nodeCreate('{}');
 const address = '0x0000000000000000000000000000000000000123';

@@ -92,7 +92,7 @@ pub fn validateOmmers(
         // Parent height is `ommer.number - 1 == block_number - (depth + 1)`, which sits
         // at index `depth` in `ancestor_hashes` (`ancestor_hashes[0]` is `block_number - 1`).
         if (depth >= ancestor_hashes.len) return error.InvalidOmmerParent;
-        if (!std.mem.eql(u8, &ommer.parent_hash, &ancestor_hashes[depth])) {
+        if (!std.mem.eql(u8, &ommer.parent_hash, &ancestor_hashes[@intCast(depth)])) {
             return error.InvalidOmmerParent;
         }
         for (ommer_hashes[0..idx]) |prev_hash| {
