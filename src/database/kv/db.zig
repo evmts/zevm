@@ -21,6 +21,7 @@
 //! `error.CorruptKvWal` and the log is left as it is. The store is single-writer and not thread-safe; callers hold
 //! the runtime mutex.
 const std = @import("std");
+const native_io = @import("../../platform/native/io.zig");
 const wal = @import("../wal.zig");
 const block_cache = @import("block_cache.zig");
 const durable = @import("durable.zig");
@@ -63,13 +64,13 @@ pub const Options = struct {
 
 pub const Db = struct {
     allocator: std.mem.Allocator,
-    dir: std.fs.Dir,
-    wal_file: std.fs.File,
+    dir: std.Io.Dir,
+    wal_file: std.Io.File,
     wal_len: u64 = 0,
     options: Options,
     mem: memtable.Memtable,
     /// Oldest first.
-    tables: std.ArrayList(sstable.Table) = .{},
+    tables: std.ArrayList(sstable.Table) = .empty,
     cache: block_cache.BlockCache,
     next_table_id: u64 = 1,
     /// Sequence of the newest committed batch.
@@ -85,11 +86,11 @@ pub const Db = struct {
 
     pub fn open(allocator: std.mem.Allocator, path: []const u8, options: Options) !Db {
         std.debug.assert(options.max_tables >= 2 and options.max_tables < merge_iter.max_sources);
-        try std.fs.cwd().makePath(path);
-        var dir = try std.fs.cwd().openDir(path, .{ .iterate = true });
-        errdefer dir.close();
-        const wal_file = try dir.createFile(wal_name, .{ .read = true, .truncate = false });
-        errdefer wal_file.close();
+        try std.Io.Dir.cwd().createDirPath(native_io.handle(), path);
+        const dir = try std.Io.Dir.cwd().openDir(native_io.handle(), path, .{ .iterate = true });
+        errdefer dir.close(native_io.handle());
+        const wal_file = try dir.createFile(native_io.handle(), wal_name, .{ .read = true, .truncate = false });
+        errdefer wal_file.close(native_io.handle());
         // Make the log's directory entry durable before any batch relies on it.
         try durable.syncDir(dir);
         var db = Db{
@@ -109,8 +110,8 @@ pub const Db = struct {
     pub fn deinit(self: *Db) void {
         std.debug.assert(self.live_iterators == 0);
         self.releaseMemory();
-        self.wal_file.close();
-        self.dir.close();
+        self.wal_file.close(native_io.handle());
+        self.dir.close(native_io.handle());
     }
 
     fn releaseMemory(self: *Db) void {
@@ -150,33 +151,33 @@ pub const Db = struct {
 
     /// Deletes temp files and tables a crashed flush or compaction left behind.
     fn removeStrayFiles(self: *Db, live: []const u64) !void {
-        var stray = std.ArrayList([]u8){};
+        var stray: std.ArrayList([]u8) = .empty;
         defer {
             for (stray.items) |name| self.allocator.free(name);
             stray.deinit(self.allocator);
         }
         var it = self.dir.iterate();
-        while (try it.next()) |entry| {
+        while (try it.next(native_io.handle())) |entry| {
             if (entry.kind != .file) continue;
             const is_tmp = std.mem.endsWith(u8, entry.name, ".tmp");
             const is_table = std.mem.endsWith(u8, entry.name, ".sst");
             if (!is_tmp and !is_table) continue;
             if (is_table) {
                 const id = std.fmt.parseInt(u64, entry.name[0 .. entry.name.len - 4], 10) catch continue;
-                if (std.mem.indexOfScalar(u64, live, id) != null) continue;
+                if (std.mem.findScalar(u64, live, id) != null) continue;
             }
             const owned = try self.allocator.dupe(u8, entry.name);
             errdefer self.allocator.free(owned);
             try stray.append(self.allocator, owned);
         }
-        for (stray.items) |name| try self.dir.deleteFile(name);
+        for (stray.items) |name| try self.dir.deleteFile(native_io.handle(), name);
     }
 
     fn replayWal(self: *Db) !void {
-        const size = try self.wal_file.getEndPos();
+        const size = try self.wal_file.length(native_io.handle());
         const bytes = try self.allocator.alloc(u8, std.math.cast(usize, size) orelse return error.FileTooBig);
         defer self.allocator.free(bytes);
-        if ((try self.wal_file.preadAll(bytes, 0)) != bytes.len) return error.UnexpectedEndOfFile;
+        if ((try self.wal_file.readPositionalAll(native_io.handle(), bytes, 0)) != bytes.len) return error.UnexpectedEndOfFile;
         var keep_len: usize = 0;
         var batch_start: usize = 0;
         var scanner = wal.Scanner.init(bytes);
@@ -198,7 +199,7 @@ pub const Db = struct {
             if (wal.lastCommitAfter(bytes, keep_len)) |last| {
                 if (last > self.seq + 1) return error.CorruptKvWal;
             }
-            try self.wal_file.setEndPos(keep_len);
+            try self.wal_file.setLength(native_io.handle(), keep_len);
             try durable.syncFile(self.wal_file, self.options.full_sync);
         }
         self.wal_len = keep_len;
@@ -228,18 +229,18 @@ pub const Db = struct {
         if (batch.count == 0) return;
         self.failed = true;
         const seq = self.seq + 1;
-        var commit = std.ArrayList(u8){};
+        var commit: std.ArrayList(u8) = .empty;
         defer commit.deinit(self.allocator);
         var seq_bytes: [8]u8 = undefined;
         std.mem.writeInt(u64, &seq_bytes, seq, .little);
         try wal.appendRecord(self.allocator, &commit, .commit, &seq_bytes);
 
         if (self.hit(.wal_torn)) {
-            try self.wal_file.pwriteAll(batch.bytes.items[0 .. batch.bytes.items.len / 2], self.wal_len);
+            try self.wal_file.writePositionalAll(native_io.handle(), batch.bytes.items[0 .. batch.bytes.items.len / 2], self.wal_len);
             return error.InjectedCrash;
         }
-        try self.wal_file.pwriteAll(batch.bytes.items, self.wal_len);
-        try self.wal_file.pwriteAll(commit.items, self.wal_len + batch.bytes.items.len);
+        try self.wal_file.writePositionalAll(native_io.handle(), batch.bytes.items, self.wal_len);
+        try self.wal_file.writePositionalAll(native_io.handle(), commit.items, self.wal_len + batch.bytes.items.len);
         try durable.syncFile(self.wal_file, self.options.full_sync);
         if (self.hit(.wal_synced)) return error.InjectedCrash;
 
@@ -279,7 +280,7 @@ pub const Db = struct {
         try self.persistManifest();
         if (self.hit(.flush_manifest_written)) return error.InjectedCrash;
         if (self.wal_len != 0) {
-            try self.wal_file.setEndPos(0);
+            try self.wal_file.setLength(native_io.handle(), 0);
             try durable.syncFile(self.wal_file, self.options.full_sync);
             self.wal_len = 0;
         }
@@ -296,8 +297,8 @@ pub const Db = struct {
         const tmp_name = try std.fmt.bufPrint(&tmp_buf, "{s}.tmp", .{name});
         var entries: u64 = 0;
         {
-            const file = try self.dir.createFile(tmp_name, .{ .truncate = true });
-            defer file.close();
+            const file = try self.dir.createFile(native_io.handle(), tmp_name, .{ .truncate = true });
+            defer file.close(native_io.handle());
             var writer = sstable.TableWriter.init(self.allocator, file, self.options.block_bytes);
             defer writer.deinit();
             while (try merged.next()) |entry| try writer.add(entry.key, entry.value);
@@ -305,10 +306,10 @@ pub const Db = struct {
             entries = writer.entries;
         }
         if (entries == 0) {
-            try self.dir.deleteFile(tmp_name);
+            try self.dir.deleteFile(native_io.handle(), tmp_name);
             return 0;
         }
-        try self.dir.rename(tmp_name, name);
+        try self.dir.rename(tmp_name, self.dir, name, native_io.handle());
         try durable.syncDir(self.dir);
         return entries;
     }
@@ -366,7 +367,7 @@ pub const Db = struct {
             entries = try self.writeTable(id, &merged);
         }
         if (self.hit(.compact_table_written)) return error.InjectedCrash;
-        var replaced = std.ArrayList(sstable.Table){};
+        var replaced: std.ArrayList(sstable.Table) = .empty;
         defer replaced.deinit(self.allocator);
         try replaced.appendSlice(self.allocator, self.tables.items[start..]);
         var merged_table: ?sstable.Table = null;
@@ -384,7 +385,7 @@ pub const Db = struct {
         if (self.hit(.compact_manifest_written)) return error.InjectedCrash;
         for (replaced.items) |table| {
             var name_buf: [32]u8 = undefined;
-            try self.dir.deleteFile(sstable.fileName(&name_buf, table.id));
+            try self.dir.deleteFile(native_io.handle(), sstable.fileName(&name_buf, table.id));
         }
         self.compactions += 1;
     }
@@ -414,7 +415,7 @@ pub const Db = struct {
     }
 
     pub fn contains(self: *Db, key: []const u8) !bool {
-        var scratch = std.ArrayList(u8){};
+        var scratch: std.ArrayList(u8) = .empty;
         defer scratch.deinit(self.allocator);
         return self.get(key, &scratch);
     }

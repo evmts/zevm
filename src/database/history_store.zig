@@ -30,7 +30,7 @@ const write_batch = @import("kv/write_batch.zig");
 pub const account_image_len: usize = 1 + disk_state_store.account_record_len;
 
 pub fn encodeAccountImage(previous: ?disk_state_store.AccountRecord) [account_image_len]u8 {
-    var out = [_]u8{0} ** account_image_len;
+    var out = @as([account_image_len]u8, @splat(0));
     if (previous) |account| {
         out[0] = 1;
         out[1..].* = disk_state_store.encodeAccount(account);
@@ -225,7 +225,7 @@ pub const AccountAt = union(enum) {
 };
 
 pub fn accountAt(db: *kv.Db, block: u64, address: primitives.Address) !AccountAt {
-    var scratch = std.ArrayList(u8){};
+    var scratch: std.ArrayList(u8) = .empty;
     defer scratch.deinit(db.allocator);
     const subject = keys.Subject.ofAccount(address);
     if (!try imageAt(db, block, &subject, &scratch)) return .live;
@@ -234,7 +234,7 @@ pub fn accountAt(db: *kv.Db, block: u64, address: primitives.Address) !AccountAt
 
 /// Slot value at the end of `block`; null when unchanged since (use the live value).
 pub fn storageAt(db: *kv.Db, block: u64, address: primitives.Address, slot: u256) !?u256 {
-    var scratch = std.ArrayList(u8){};
+    var scratch: std.ArrayList(u8) = .empty;
     defer scratch.deinit(db.allocator);
     const subject = keys.Subject.ofStorage(address, slot);
     if (!try imageAt(db, block, &subject, &scratch)) return null;

@@ -140,7 +140,7 @@ fn encodeHead(a: std.mem.Allocator, block_json: std.json.Value) ![]const u8 {
         const omitted = for (header_only_omitted) |name| {
             if (std.mem.eql(u8, name, field.key_ptr.*)) break true;
         } else false;
-        if (!omitted) try head.object.put(field.key_ptr.*, field.value_ptr.*);
+        if (!omitted) try head.object.put(a, field.key_ptr.*, field.value_ptr.*);
     }
     return std.json.Stringify.valueAlloc(a, head, .{});
 }

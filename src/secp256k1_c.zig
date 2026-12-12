@@ -150,7 +150,7 @@ const TestSignature = struct {
 };
 
 fn testSignature(seed: u8) !TestSignature {
-    var key_bytes = [_]u8{0} ** 32;
+    var key_bytes = @as([32]u8, @splat(0));
     key_bytes[31] = seed;
     key_bytes[0] = 0x11;
     var hash: [32]u8 = undefined;
@@ -216,7 +216,7 @@ test "secp256k1_c rejects out-of-range r, s, and recovery ids" {
 test "secp256k1_c agrees with the Zig implementation on small r values" {
     // Small x coordinates mix points on the curve with values that have none;
     // both implementations must accept and reject exactly the same ones.
-    const hash = [_]u8{0x42} ** 32;
+    const hash = @as([32]u8, @splat(0x42));
     const s = u256Bytes(1);
     var x: u256 = 1;
     while (x <= 24) : (x += 1) {

@@ -6,6 +6,8 @@
 //! skipped spans during bursts), `OTEL_EXPORTER_OTLP_HEADERS` auth support,
 //! `partialSuccess` diagnostics, and periodic + shutdown + abort OTLP/HTTP push.
 const std = @import("std");
+const native_net = @import("platform/native/net.zig");
+const native_io = @import("platform/native/io.zig");
 const builtin = @import("builtin");
 const log = @import("log.zig");
 const telemetry = @import("telemetry.zig");
@@ -83,13 +85,13 @@ pub fn exportOtlpJsonPage(
 
     const base_wall_ns: u64 = if (snap.wall_origin_ns > 0) snap.wall_origin_ns else blk: {
         if (builtin.os.tag == .wasi or builtin.target.cpu.arch.isWasm()) break :blk 0;
-        const ts = std.time.nanoTimestamp();
+        const ts = native_io.nanoTimestamp();
         break :blk if (ts > 0) @intCast(@min(ts, std.math.maxInt(u64))) else 0;
     };
 
-    var out = std.ArrayList(u8){};
-    errdefer out.deinit(allocator);
-    const w = out.writer(allocator);
+    var out: std.Io.Writer.Allocating = .init(allocator);
+    defer out.deinit();
+    const w = &out.writer;
 
     try w.writeAll("{\"resourceSpans\":[{\"resource\":{\"attributes\":[" ++
         "{\"key\":\"service.name\",\"value\":{\"stringValue\":\"zevm\"}}," ++
@@ -131,7 +133,7 @@ pub fn exportOtlpJsonPage(
 
     try w.writeAll("]}]}]}");
     return .{
-        .json = try out.toOwnedSlice(allocator),
+        .json = try out.toOwnedSlice(),
         .max_span_id = max_id,
         .span_count = emitted,
         .has_more = has_more,
@@ -200,7 +202,7 @@ fn parseOtlpHeaders(
     while (it.next()) |pair| {
         if (count >= out.len) break;
         const trimmed = std.mem.trim(u8, pair, " \t\r\n");
-        const eq = std.mem.indexOfScalar(u8, trimmed, '=') orelse continue;
+        const eq = std.mem.findScalar(u8, trimmed, '=') orelse continue;
         const name = std.mem.trim(u8, trimmed[0..eq], " \t");
         const raw_val = std.mem.trim(u8, trimmed[eq + 1 ..], " \t");
         if (name.len == 0 or raw_val.len == 0) continue;
@@ -283,7 +285,7 @@ fn pushOtlpToEndpointOpts(
     if (builtin.os.tag == .wasi or builtin.target.cpu.arch.isWasm()) return;
     if (endpoint.len == 0) return;
 
-    const trimmed = std.mem.trimRight(u8, endpoint, "/");
+    const trimmed = std.mem.trimEnd(u8, endpoint, "/");
     const url = if (std.mem.endsWith(u8, trimmed, "/v1/traces"))
         allocator.dupe(u8, trimmed) catch return
     else
@@ -371,8 +373,8 @@ pub fn pushOtlpSince(
     storage_engine: []const u8,
     cursor: *u64,
 ) void {
-    const base = std.posix.getenv(OTLP_ENDPOINT_ENV_VAR) orelse return;
-    const raw_hdrs = std.posix.getenv(OTLP_HEADERS_ENV_VAR);
+    const base = native_io.getenv(OTLP_ENDPOINT_ENV_VAR) orelse return;
+    const raw_hdrs = native_io.getenv(OTLP_HEADERS_ENV_VAR);
     pushOtlpToEndpoint(allocator, base, raw_hdrs, service_version, chain_id, storage_engine, cursor, MAX_EXPORT_SPANS);
 }
 
@@ -389,8 +391,8 @@ pub const OtlpPusher = struct {
     headers_override: ?[]const u8 = null,
     page_limit: usize = MAX_EXPORT_SPANS,
     interval_ns: u64 = DEFAULT_PUSH_INTERVAL_NS,
-    stop_event: std.Thread.ResetEvent = .{},
-    mutex: std.Thread.Mutex = .{},
+    stop_event: native_io.ResetEvent = .{},
+    mutex: native_io.Mutex = .{},
     last_span_id: u64 = 0,
     thread: ?std.Thread = null,
 
@@ -410,7 +412,7 @@ pub const OtlpPusher = struct {
 
     pub fn startIfConfigured(self: *OtlpPusher) void {
         if (builtin.os.tag == .wasi or builtin.target.cpu.arch.isWasm()) return;
-        const ep = self.endpoint_override orelse (std.posix.getenv(OTLP_ENDPOINT_ENV_VAR) orelse return);
+        const ep = self.endpoint_override orelse (native_io.getenv(OTLP_ENDPOINT_ENV_VAR) orelse return);
         if (ep.len == 0) return;
         active_pusher.store(self, .release);
         self.thread = std.Thread.spawn(.{}, runLoop, .{self}) catch |err| {
@@ -474,7 +476,7 @@ const AbortFlushJob = struct {
     cursor: u64,
     page_limit: usize,
     timeout_ms: u32,
-    done: std.Thread.ResetEvent = .{},
+    done: native_io.ResetEvent = .{},
     refs: std.atomic.Value(u8) = std.atomic.Value(u8).init(2),
 
     fn release(self: *AbortFlushJob) void {
@@ -522,7 +524,7 @@ pub fn flushOnAbortBounded(
 ) bool {
     if (builtin.os.tag == .wasi or builtin.target.cpu.arch.isWasm()) return true;
     if (endpoint.len == 0) return true;
-    var timer = std.time.Timer.start() catch return false;
+    var timer = native_io.Timer.start() catch return false;
     const budget_ns = @as(u64, timeout_ms) * std.time.ns_per_ms;
     const alloc = std.heap.page_allocator;
     const job = alloc.create(AbortFlushJob) catch return false;
@@ -587,11 +589,11 @@ pub fn flushOnAbort(_: std.mem.Allocator) void {
             log.warn(.startup, "otlp_abort_flush_skipped reason=pusher_busy", .{});
             return;
         }
-        const ep = pusher.endpoint_override orelse (std.posix.getenv(OTLP_ENDPOINT_ENV_VAR) orelse {
+        const ep = pusher.endpoint_override orelse (native_io.getenv(OTLP_ENDPOINT_ENV_VAR) orelse {
             pusher.mutex.unlock();
             return;
         });
-        const hdrs = pusher.headers_override orelse std.posix.getenv(OTLP_HEADERS_ENV_VAR);
+        const hdrs = pusher.headers_override orelse native_io.getenv(OTLP_HEADERS_ENV_VAR);
         const cur = pusher.last_span_id;
         const limit = pusher.page_limit;
         const ver = pusher.service_version;
@@ -601,8 +603,8 @@ pub fn flushOnAbort(_: std.mem.Allocator) void {
         _ = flushOnAbortBounded(ep, hdrs, ver, cid, eng, cur, limit, 1_000);
         return;
     }
-    const base = std.posix.getenv(OTLP_ENDPOINT_ENV_VAR) orelse return;
-    const raw_hdrs = std.posix.getenv(OTLP_HEADERS_ENV_VAR);
+    const base = native_io.getenv(OTLP_ENDPOINT_ENV_VAR) orelse return;
+    const raw_hdrs = native_io.getenv(OTLP_HEADERS_ENV_VAR);
     _ = flushOnAbortBounded(base, raw_hdrs, "0.2.0", 0, "unknown", 0, MAX_EXPORT_SPANS, 1_000);
 }
 
@@ -645,7 +647,7 @@ test "exportOtlpJson preserves linkage/uniqueness, OtlpPusher delivers exact spa
     // 1. Parse baseline expected spanIds from exportOtlpJsonSince.
     const baseline = try exportOtlpJsonSince(allocator, "0.2.0", 1, "flat_lsm", telemetry.processTraceSeed(), 0);
     defer allocator.free(baseline.json);
-    var expected_ids = std.ArrayList([16]u8){};
+    var expected_ids: std.ArrayList([16]u8) = .empty;
     defer expected_ids.deinit(allocator);
     try collectOtlpSpanIds(allocator, baseline.json, &expected_ids);
     try std.testing.expectEqual(@as(usize, 5), expected_ids.items.len);
@@ -657,16 +659,16 @@ test "exportOtlpJson preserves linkage/uniqueness, OtlpPusher delivers exact spa
     try std.testing.expect(!std.mem.eql(u8, proc_a.json, proc_b.json));
 
     // 2. Live OtlpPusher pagination test: parses posted OTLP JSON and verifies the EXACT 5 expected spanIds!
-    const addr = try std.net.Address.parseIp("127.0.0.1", 0);
+    const addr = try native_net.Address.parseIp("127.0.0.1", 0);
     var srv = try addr.listen(.{ .reuse_address = true });
     defer srv.deinit();
     const port = srv.listen_address.getPort();
     const Collector = struct {
-        server: *std.net.Server,
+        server: *native_net.Server,
         allocator: std.mem.Allocator,
         posts: usize = 0,
         saw_auth_hdr: bool = false,
-        got_ids: std.ArrayList([16]u8) = .{},
+        got_ids: std.ArrayList([16]u8) = .empty,
         fn run(self: *@This()) void {
             for (0..3) |_| {
                 const conn = self.server.accept() catch return;
@@ -677,13 +679,13 @@ test "exportOtlpJson preserves linkage/uniqueness, OtlpPusher delivers exact spa
                     const n = conn.stream.read(rbuf[total..]) catch break;
                     if (n == 0) break;
                     total += n;
-                    if (std.mem.indexOf(u8, rbuf[0..total], "]}]}]}") != null) break;
+                    if (std.mem.find(u8, rbuf[0..total], "]}]}]}") != null) break;
                 }
                 const raw = rbuf[0..total];
-                if (std.mem.indexOf(u8, raw, "x-otlp-token: Bearer tok+1") != null) {
+                if (std.mem.find(u8, raw, "x-otlp-token: Bearer tok+1") != null) {
                     self.saw_auth_hdr = true;
                 }
-                if (std.mem.indexOf(u8, raw, "\r\n\r\n")) |hdr_end| {
+                if (std.mem.find(u8, raw, "\r\n\r\n")) |hdr_end| {
                     collectOtlpSpanIds(self.allocator, raw[hdr_end + 4 ..], &self.got_ids) catch return;
                 }
                 self.posts += 1;
@@ -720,10 +722,10 @@ test "exportOtlpJson preserves linkage/uniqueness, OtlpPusher delivers exact spa
     var stall_srv = try addr.listen(.{ .reuse_address = true });
     defer stall_srv.deinit();
     const stall_port = stall_srv.listen_address.getPort();
-    var release_stall = std.Thread.ResetEvent{};
+    var release_stall = native_io.ResetEvent{};
     const StallCtx = struct {
-        server: *std.net.Server,
-        release: *std.Thread.ResetEvent,
+        server: *native_net.Server,
+        release: *native_io.ResetEvent,
         fn run(self: *@This()) void {
             const conn = self.server.accept() catch return;
             defer conn.stream.close();
@@ -740,7 +742,7 @@ test "exportOtlpJson preserves linkage/uniqueness, OtlpPusher delivers exact spa
     const stall_ep = try std.fmt.bufPrint(&stall_ep_buf, "https://127.0.0.1:{d}", .{stall_port});
     var dyn_ver = [_]u8{ '0', '.', '2', '.', '0' };
     var dyn_eng = [_]u8{ 'f', 'l', 'a', 't', '_', 'l', 's', 'm' };
-    var abort_timer = try std.time.Timer.start();
+    var abort_timer = try native_io.Timer.start();
     const completed = flushOnAbortBounded(stall_ep, null, &dyn_ver, 1, &dyn_eng, 0, MAX_EXPORT_SPANS, 250);
     const abort_ms = abort_timer.read() / std.time.ns_per_ms;
     // Overwrite caller buffers immediately after timeout return to prove worker owns all copies!

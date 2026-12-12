@@ -233,7 +233,7 @@ const NESTED_STATICCALL_CODE = [_]u8{
 };
 
 fn computeMappingSlot(addr: primitives.Address) u256 {
-    var buf: [64]u8 = [_]u8{0} ** 64;
+    var buf: [64]u8 = @as([64]u8, @splat(0));
     @memcpy(buf[12..32], &addr.bytes);
     var hash: [32]u8 = undefined;
     std.crypto.hash.sha3.Keccak256.hash(&buf, &hash, .{});
@@ -327,10 +327,10 @@ fn runEvmReused(
     } });
 }
 
-pub fn main() !void {
+pub fn main(init: std.process.Init.Minimal) !void {
     const allocator = std.heap.smp_allocator;
 
-    const cfg = try harness.parseArgs(allocator, "evm-exec");
+    const cfg = try harness.parseArgs(allocator, init.args, "evm-exec");
     var runner = harness.Runner.init(allocator, cfg);
     defer runner.deinit();
 
@@ -416,7 +416,7 @@ pub fn main() !void {
 
         // Nested STATICCALL depth 16
         try sm.setCode(contract_addr, &nested_code);
-        var depth_input: [32]u8 = [_]u8{0} ** 32;
+        var depth_input: [32]u8 = @as([32]u8, @splat(0));
         depth_input[31] = 16;
         const probe_nested = try runEvmDirect(allocator, adapter.hostInterface(), block_ctx, sender, contract_addr, &nested_code, &depth_input, 1_000_000);
         if (!probe_nested.success or probe_nested.output_len != 32) return error.BenchmarkProbeFailed;
@@ -436,7 +436,7 @@ pub fn main() !void {
         try sm.setCode(contract_addr, &ERC20_TRANSFER_CODE);
         try sm.setStorage(contract_addr, computeMappingSlot(sender), 1_000_000_000_000_000_000);
         try sm.setStorage(contract_addr, computeMappingSlot(recipient), 1_000_000);
-        var erc20_input: [68]u8 = [_]u8{0} ** 68;
+        var erc20_input: [68]u8 = @as([68]u8, @splat(0));
         @memcpy(erc20_input[0..4], &[_]u8{ 0xa9, 0x05, 0x9c, 0xbb });
         @memcpy(erc20_input[16..36], &recipient.bytes);
         erc20_input[67] = 1; // transfer 1 token per call
@@ -551,10 +551,10 @@ pub fn main() !void {
         var adapter = zevm.host_adapter.HostAdapter{ .state = &sm };
 
         // 0x01 ECRECOVER
-        const priv_key = [_]u8{0x22} ** 32;
-        const msg_hash = [_]u8{0x33} ** 32;
+        const priv_key = @as([32]u8, @splat(0x22));
+        const msg_hash = @as([32]u8, @splat(0x33));
         const sig = try crypto.Crypto.unaudited_signHash(msg_hash, priv_key);
-        var ecrecover_in: [128]u8 = [_]u8{0} ** 128;
+        var ecrecover_in: [128]u8 = @as([128]u8, @splat(0));
         @memcpy(ecrecover_in[0..32], &msg_hash);
         ecrecover_in[63] = sig.v;
         std.mem.writeInt(u256, ecrecover_in[64..96], sig.r, .big);
@@ -581,7 +581,7 @@ pub fn main() !void {
         }.f, .{ .gas_per_op = 3000 });
 
         // 0x02 SHA256 (4 KiB)
-        const buf_4k = [_]u8{0x5a} ** 4096;
+        const buf_4k = @as([4096]u8, @splat(0x5a));
         const p_sha = try runEvmDirect(allocator, adapter.hostInterface(), block_ctx, sender, primitives.Address.fromU256(2), &.{}, &buf_4k, 100_000);
         if (!p_sha.success or p_sha.output_len != 32) return error.BenchmarkProbeFailed;
         var ctx_sha = PreCtx{ .allocator = allocator, .adapter = &adapter, .block_ctx = block_ctx, .caller = sender, .to = primitives.Address.fromU256(2), .input = &buf_4k, .gas = 100_000 };
@@ -593,7 +593,7 @@ pub fn main() !void {
         }.f, .{ .bytes_per_op = 4096 });
 
         // 0x05 MODEXP (256-bit base/exp/mod)
-        var modexp_in: [96 + 96]u8 = [_]u8{0} ** (96 + 96);
+        var modexp_in: [96 + 96]u8 = @as([(96 + 96)]u8, @splat(0));
         modexp_in[31] = 32; // base_len = 32
         modexp_in[63] = 32; // exp_len = 32
         modexp_in[95] = 32; // mod_len = 32
@@ -612,7 +612,7 @@ pub fn main() !void {
         }.f, .{ .gas_per_op = 500_000 - p_mod.gas_left });
 
         // 0x06 BN254 ecAdd (G1 + G1)
-        var bn_add_in: [128]u8 = [_]u8{0} ** 128;
+        var bn_add_in: [128]u8 = @as([128]u8, @splat(0));
         bn_add_in[31] = 1;
         bn_add_in[63] = 2;
         bn_add_in[95] = 1;
@@ -628,7 +628,7 @@ pub fn main() !void {
         }.f, .{ .gas_per_op = 150 });
 
         // 0x07 BN254 ecMul (G1 * scalar)
-        var bn_mul_in: [96]u8 = [_]u8{0} ** 96;
+        var bn_mul_in: [96]u8 = @as([96]u8, @splat(0));
         bn_mul_in[31] = 1;
         bn_mul_in[63] = 2;
         @memset(bn_mul_in[64..96], 0x55);
@@ -643,7 +643,7 @@ pub fn main() !void {
         }.f, .{ .gas_per_op = 6000 });
 
         // 0x09 BLAKE2f (12 rounds)
-        var blake_in: [213]u8 = [_]u8{0} ** 213;
+        var blake_in: [213]u8 = @as([213]u8, @splat(0));
         blake_in[3] = 12; // 12 rounds big-endian
         blake_in[212] = 1; // final flag
         const p_blake = try runEvmDirect(allocator, adapter.hostInterface(), block_ctx, sender, primitives.Address.fromU256(9), &.{}, &blake_in, 100_000);
@@ -659,8 +659,8 @@ pub fn main() !void {
 
     // 3. Crypto Primitives (Keccak256 std vs asm)
     {
-        const buf32 = [_]u8{0xab} ** 32;
-        const buf4k = [_]u8{0xcd} ** 4096;
+        const buf32 = @as([32]u8, @splat(0xab));
+        const buf4k = @as([4096]u8, @splat(0xcd));
         const HashCtx = struct {
             b32: []const u8,
             b4k: []const u8,
@@ -744,8 +744,8 @@ pub fn main() !void {
                     .value = 1000,
                     .data = &.{},
                     .v = 27,
-                    .r = [_]u8{1} ** 32,
-                    .s = [_]u8{1} ** 32,
+                    .r = @as([32]u8, @splat(1)),
+                    .s = @as([32]u8, @splat(1)),
                 },
             };
         }

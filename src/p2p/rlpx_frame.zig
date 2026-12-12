@@ -28,7 +28,7 @@ const CtrStream = struct {
     counter: [16]u8,
 
     fn init(key: [32]u8) CtrStream {
-        return .{ .cipher = std.crypto.core.aes.Aes256.initEnc(key), .counter = [_]u8{0} ** 16 };
+        return .{ .cipher = std.crypto.core.aes.Aes256.initEnc(key), .counter = @as([16]u8, @splat(0)) };
     }
 
     /// Frames are always 16-byte aligned, so the keystream never splits a block.
@@ -102,7 +102,7 @@ pub const FrameCodec = struct {
         const out = try allocator.alloc(u8, 32 + body_len + 16);
         errdefer allocator.free(out);
 
-        var header = [_]u8{0} ** 16;
+        var header = @as([16]u8, @splat(0));
         std.mem.writeInt(u24, header[0..3], @intCast(frame_data.len), .big);
         // header-data = [capability-id = 0, context-id = 0]
         header[3] = 0xc2;
@@ -166,11 +166,11 @@ fn testSecrets(swap: bool) Secrets {
     var ingress = std.crypto.hash.sha3.Keccak256.init(.{});
     ingress.update("ingress");
     return .{
-        .aes_secret = [_]u8{0x11} ** 32,
-        .mac_secret = [_]u8{0x22} ** 32,
+        .aes_secret = @as([32]u8, @splat(0x11)),
+        .mac_secret = @as([32]u8, @splat(0x22)),
         .egress_mac = if (swap) ingress else egress,
         .ingress_mac = if (swap) egress else ingress,
-        .remote_public_key = [_]u8{0} ** 64,
+        .remote_public_key = @as([64]u8, @splat(0)),
     };
 }
 

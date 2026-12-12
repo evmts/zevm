@@ -43,10 +43,10 @@ pub const Version = struct {
         const fresh = try create(self.allocator);
         errdefer fresh.release();
         for (self.levels, 0..) |level, depth| {
-            var next = std.ArrayList(*sstable.Table){};
+            var next: std.ArrayList(*sstable.Table) = .empty;
             defer next.deinit(self.allocator);
             for (level) |table| {
-                const kept = std.mem.indexOfScalar(*sstable.Table, removed, table) == null;
+                const kept = std.mem.findScalar(*sstable.Table, removed, table) == null;
                 if (kept) try next.append(self.allocator, table);
             }
             if (depth == target) try next.appendSlice(self.allocator, added);
@@ -124,7 +124,7 @@ const Source = union(enum) {
 pub const MergeIterator = struct {
     allocator: std.mem.Allocator,
     cache: ?*block_cache.BlockCache,
-    sources: std.ArrayList(Source) = .{},
+    sources: std.ArrayList(Source) = .empty,
     /// Source of the entry returned last.
     winner: ?usize = null,
 

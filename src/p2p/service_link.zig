@@ -3,6 +3,7 @@
 //! takes the service as its opaque context and holds `peers_mutex` while it
 //! touches a peer, so a peer cannot be reaped mid-send.
 const std = @import("std");
+const native_io = @import("../platform/native/io.zig");
 const eth68 = @import("eth68.zig");
 const sync_link = @import("sync_link.zig");
 const service_mod = @import("service.zig");
@@ -77,7 +78,7 @@ pub fn drop(ctx: *anyopaque, id: u64) void {
     defer self.peers_mutex.unlock();
     const peer = self.findPeer(id) orelse return;
     log.info(.p2p, "peer_dropped id={} snap={} client={s}", .{ peer.id, peer.snap, peer.clientId() });
-    const until = std.time.milliTimestamp() +| self.config.peer_ban_ms;
+    const until = native_io.milliTimestamp() +| self.config.peer_ban_ms;
     self.bans.put(self.allocator, peer.conn.remote_public_key, until) catch |err| {
         log.debug(.p2p, "peer_ban_record_failed error={s}", .{@errorName(err)});
     };

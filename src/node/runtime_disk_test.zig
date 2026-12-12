@@ -29,7 +29,7 @@ const Rpc = struct {
     fn call(self: *const Rpc, allocator: std.mem.Allocator, body: []const u8) ![]u8 {
         const response = (try pipeline.handleJsonRpcBytes(allocator, body, &self.handlers, .{})) orelse
             return error.MissingResponse;
-        if (std.mem.indexOf(u8, response, "\"error\"") != null) {
+        if (std.mem.find(u8, response, "\"error\"") != null) {
             std.log.err("rpc error for {s}: {s}", .{ body, response });
             allocator.free(response);
             return error.RpcFailed;
@@ -109,8 +109,8 @@ const Observed = struct {
     }
 };
 
-fn datadirPath(allocator: std.mem.Allocator, tmp: *std.testing.TmpDir) ![]u8 {
-    return tmp.dir.realpathAlloc(allocator, ".");
+fn datadirPath(allocator: std.mem.Allocator, tmp: *std.testing.TmpDir) ![:0]u8 {
+    return tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
 }
 
 test "datadir restart restores chain, state, receipts and logs identically" {
@@ -129,8 +129,8 @@ test "datadir restart restores chain, state, receipts and logs identically" {
         break :blk try Observed.capture(allocator, &rt);
     };
     defer before.deinit(allocator);
-    try std.testing.expect(std.mem.indexOf(u8, before.responses[5], "6007600155") != null);
-    try std.testing.expect(std.mem.indexOf(u8, before.responses[12], "\"logIndex\"") != null);
+    try std.testing.expect(std.mem.find(u8, before.responses[5], "6007600155") != null);
+    try std.testing.expect(std.mem.find(u8, before.responses[12], "\"logIndex\"") != null);
 
     var rt = try runtime.NodeRuntime.init(allocator, .{ .datadir = path });
     defer rt.deinit();
@@ -163,15 +163,15 @@ test "datadir recovers from a torn WAL tail to the last committed block" {
     };
     defer before.deinit(allocator);
 
-    var torn = std.ArrayList(u8){};
+    var torn: std.ArrayList(u8) = .empty;
     defer torn.deinit(allocator);
-    try wal.appendRecord(allocator, &torn, .kv_put, &([_]u8{0x5a} ** 300));
+    try wal.appendRecord(allocator, &torn, .kv_put, &(@as([300]u8, @splat(0x5a))));
     {
-        var kv_dir = try tmp.dir.openDir(disk_store.kv_dir_name, .{});
-        defer kv_dir.close();
-        const file = try kv_dir.openFile(kv.wal_name, .{ .mode = .read_write });
-        defer file.close();
-        try file.pwriteAll(torn.items[0 .. torn.items.len / 2], try file.getEndPos());
+        var kv_dir = try tmp.dir.openDir(std.testing.io, disk_store.kv_dir_name, .{});
+        defer kv_dir.close(std.testing.io);
+        const file = try kv_dir.openFile(std.testing.io, kv.wal_name, .{ .mode = .read_write });
+        defer file.close(std.testing.io);
+        try file.writePositionalAll(std.testing.io, torn.items[0 .. torn.items.len / 2], try file.length(std.testing.io));
     }
 
     var rt = try runtime.NodeRuntime.init(allocator, .{ .datadir = path });
@@ -242,7 +242,7 @@ test "datadir sync stays exact after the runtime replaces the storage observer" 
         break :blk try Observed.capture(allocator, &rt);
     };
     defer before.deinit(allocator);
-    try std.testing.expect(std.mem.indexOf(u8, before.responses[8], "11\"") != null);
+    try std.testing.expect(std.mem.find(u8, before.responses[8], "11\"") != null);
 
     var rt = try runtime.NodeRuntime.init(allocator, .{ .datadir = path });
     defer rt.deinit();
@@ -321,7 +321,7 @@ test "datadir Engine API skips disk sync on newPayload and persists via diff-dri
         // Trigger payload build via FCU with payloadAttributes.
         const fcu_build = try std.fmt.allocPrint(
             allocator,
-            "{{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"engine_forkchoiceUpdatedV3\",\"params\":[{{\"headBlockHash\":\"{s}\",\"safeBlockHash\":\"{s}\",\"finalizedBlockHash\":\"{s}\"}},{{\"timestamp\":\"0x{x}\",\"prevRandao\":\"0x" ++ "00" ** 32 ++ "\",\"suggestedFeeRecipient\":\"" ++ recipient ++ "\",\"withdrawals\":[],\"parentBeaconBlockRoot\":\"0x" ++ "00" ** 32 ++ "\"}}]}}",
+            "{{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"engine_forkchoiceUpdatedV3\",\"params\":[{{\"headBlockHash\":\"{s}\",\"safeBlockHash\":\"{s}\",\"finalizedBlockHash\":\"{s}\"}},{{\"timestamp\":\"0x{x}\",\"prevRandao\":\"0x" ++ (std.mem.asBytes(&@as([32][2]u8, @splat("00".*)))) ++ "\",\"suggestedFeeRecipient\":\"" ++ recipient ++ "\",\"withdrawals\":[],\"parentBeaconBlockRoot\":\"0x" ++ (std.mem.asBytes(&@as([32][2]u8, @splat("00".*)))) ++ "\"}}]}}",
             .{ head0_hex, head0_hex, head0_hex, head0.header.timestamp + 12 },
         );
         defer allocator.free(fcu_build);
@@ -357,13 +357,13 @@ test "datadir Engine API skips disk sync on newPayload and persists via diff-dri
         const epoch_before_np = store.tracker.epoch;
         const np_req = try std.fmt.allocPrint(
             allocator,
-            "{{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"engine_newPayloadV3\",\"params\":[{s},[],\"0x" ++ "00" ** 32 ++ "\"]}}",
+            "{{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"engine_newPayloadV3\",\"params\":[{s},[],\"0x" ++ (std.mem.asBytes(&@as([32][2]u8, @splat("00".*)))) ++ "\"]}}",
             .{payload_json.written()},
         );
         defer allocator.free(np_req);
         const np_resp = try rpc.call(allocator, np_req);
         defer allocator.free(np_resp);
-        try std.testing.expect(std.mem.indexOf(u8, np_resp, "\"VALID\"") != null);
+        try std.testing.expect(std.mem.find(u8, np_resp, "\"VALID\"") != null);
         try std.testing.expectEqual(seq_before_get, store.meta.?.seq);
         try std.testing.expectEqual(epoch_before_np, store.tracker.epoch);
 
@@ -377,7 +377,7 @@ test "datadir Engine API skips disk sync on newPayload and persists via diff-dri
         defer allocator.free(fcu_commit);
         const fcu_commit_resp = try rpc.call(allocator, fcu_commit);
         defer allocator.free(fcu_commit_resp);
-        try std.testing.expect(std.mem.indexOf(u8, fcu_commit_resp, "\"VALID\"") != null);
+        try std.testing.expect(std.mem.find(u8, fcu_commit_resp, "\"VALID\"") != null);
         try std.testing.expectEqual(@as(u64, 1), rt.engine_fcu_fast_path_blocks);
         try std.testing.expectEqual(epoch_before_np, store.tracker.epoch);
         try std.testing.expect(store.meta.?.seq > seq_before_get);

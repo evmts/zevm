@@ -39,10 +39,10 @@ fn defaultBlockCtx(number: u64) guillotine_mini.BlockContext {
     };
 }
 
-pub fn main() !void {
+pub fn main(init: std.process.Init.Minimal) !void {
     const allocator = std.heap.smp_allocator;
 
-    const cfg = try harness.parseArgs(allocator, "block-builder");
+    const cfg = try harness.parseArgs(allocator, init.args, "block-builder");
     var runner = harness.Runner.init(allocator, cfg);
     defer runner.deinit();
 
@@ -99,8 +99,8 @@ pub fn main() !void {
                     .value = 1000,
                     .data = &.{},
                     .v = 27,
-                    .r = [_]u8{1} ** 32,
-                    .s = [_]u8{1} ** 32,
+                    .r = @as([32]u8, @splat(1)),
+                    .s = @as([32]u8, @splat(1)),
                 },
             };
         }
@@ -140,8 +140,8 @@ pub fn main() !void {
     {
         var txs: [50]zevm.tx_processor.ExecutionTx = undefined;
         var receipts: [50]primitives.Receipt.Receipt = undefined;
-        const topics = [_][32]u8{[_]u8{0xdd} ** 32};
-        const log_data = [_]u8{0xee} ** 32;
+        const topics = [_][32]u8{@as([32]u8, @splat(0xdd))};
+        const log_data = @as([32]u8, @splat(0xee));
         var logs_arr: [2]primitives.EventLog.EventLog = undefined;
         for (0..2) |j| {
             logs_arr[j] = .{
@@ -149,7 +149,7 @@ pub fn main() !void {
                 .topics = &topics,
                 .data = &log_data,
                 .block_number = 1,
-                .transaction_hash = [_]u8{@intCast(j)} ** 32,
+                .transaction_hash = @as([32]u8, @splat(@intCast(j))),
                 .transaction_index = 0,
                 .log_index = @intCast(j),
                 .removed = false,
@@ -168,14 +168,14 @@ pub fn main() !void {
                     .value = 1000,
                     .data = &.{},
                     .v = 27,
-                    .r = [_]u8{1} ** 32,
-                    .s = [_]u8{1} ** 32,
+                    .r = @as([32]u8, @splat(1)),
+                    .s = @as([32]u8, @splat(1)),
                 },
             };
             receipts[i] = .{
-                .transaction_hash = [_]u8{@intCast(i)} ** 32,
+                .transaction_hash = @as([32]u8, @splat(@intCast(i))),
                 .transaction_index = @intCast(i),
-                .block_hash = [_]u8{0xaa} ** 32,
+                .block_hash = @as([32]u8, @splat(0xaa)),
                 .block_number = 1,
                 .sender = makeAddress(i + 1),
                 .to = makeAddress(1000 + i),

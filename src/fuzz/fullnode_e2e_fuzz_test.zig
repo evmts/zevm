@@ -3,6 +3,8 @@
 //! in-memory `StateManager` reference state root across multi-block mutations,
 //! storage wipes, EIP-1186 PathTrie proofs, reorgs, finality flushes, and cold reopens.
 const std = @import("std");
+const byte_input = @import("byte_input.zig");
+const native_io = @import("../platform/native/io.zig");
 const primitives = @import("primitives");
 const state_manager = @import("state-manager");
 const kv_mod = @import("../platform/kv.zig");
@@ -19,7 +21,7 @@ const max_accts = 4;
 const max_slots = 4;
 
 fn fuzzAddr(idx: usize) primitives.Address {
-    var b = [_]u8{0} ** 20;
+    var b = @as([20]u8, @splat(0));
     b[0] = @intCast(0xa0 + idx);
     b[19] = @intCast(idx + 1);
     return .{ .bytes = b };
@@ -30,7 +32,7 @@ fn fuzzSlot(idx: usize) u256 {
 }
 
 fn blockHash(seed: u64, branch: u8) [32]u8 {
-    var out = [_]u8{0} ** 32;
+    var out = @as([32]u8, @splat(0));
     std.mem.writeInt(u64, out[0..8], seed, .big);
     out[31] = branch;
     return out;
@@ -81,7 +83,7 @@ pub fn runFullNodeStateRootParity(allocator: std.mem.Allocator, input: []const u
     defer ref_sm.deinit();
 
     const n_blocks: usize = 1 + (if (input.len > 0) input[0] % 5 else 0);
-    var parent_hash = [_]u8{0} ** 32;
+    var parent_hash = @as([32]u8, @splat(0));
     const stride: usize = @max(@as(usize, 3), input.len / @max(n_blocks, 1));
 
     for (1..n_blocks + 1) |bn| {
@@ -155,14 +157,14 @@ pub fn runFullNodeEip1186Proofs(allocator: std.mem.Allocator, input: []const u8)
 
     var sm = try state_manager.StateManager.init(allocator, null);
     defer sm.deinit();
-    node.attachStateManager(&sm, [_]u8{0} ** 32);
+    node.attachStateManager(&sm, @as([32]u8, @splat(0)));
     try applyOpsToStateManager(&sm, input[0..@min(input.len, 24)]);
 
     const bhash = blockHash(1, 0x02);
     const root = try node.commitBlock(&sm, .{
         .block_number = 1,
         .block_hash = bhash,
-        .parent_hash = [_]u8{0} ** 32,
+        .parent_hash = @as([32]u8, @splat(0)),
         .prune_empty = true,
     }, .{
         .number = 1,
@@ -237,14 +239,14 @@ pub fn runFullNodeColdReopen(allocator: std.mem.Allocator, input: []const u8) !v
         var sm = try state_manager.StateManager.init(allocator, null);
         defer sm.deinit();
 
-        node.attachStateManager(&sm, [_]u8{0} ** 32);
+        node.attachStateManager(&sm, @as([32]u8, @splat(0)));
         try applyOpsToStateManager(&sm, c1);
         try applyOpsToStateManager(&ref_b1, c1);
         try applyOpsToStateManager(&ref_b2, c1);
         _ = try node.commitBlock(&sm, .{
             .block_number = 1,
             .block_hash = h1,
-            .parent_hash = [_]u8{0} ** 32,
+            .parent_hash = @as([32]u8, @splat(0)),
             .expected_state_root = try block_builder.computeStateRoot(allocator, &ref_b1),
             .prune_empty = false,
         }, .{
@@ -329,12 +331,12 @@ pub fn runFullNodeForkReorg(allocator: std.mem.Allocator, input: []const u8) !vo
 
     var sm_a = try state_manager.StateManager.init(allocator, null);
     defer sm_a.deinit();
-    node.attachStateManager(&sm_a, [_]u8{0} ** 32);
+    node.attachStateManager(&sm_a, @as([32]u8, @splat(0)));
     try applyOpsToStateManager(&sm_a, branch_a);
     _ = try node.commitBlock(&sm_a, .{
         .block_number = 1,
         .block_hash = ha,
-        .parent_hash = [_]u8{0} ** 32,
+        .parent_hash = @as([32]u8, @splat(0)),
         .prune_empty = true,
     }, .{
         .number = 1,
@@ -350,14 +352,14 @@ pub fn runFullNodeForkReorg(allocator: std.mem.Allocator, input: []const u8) !vo
     defer sm_b.deinit();
     var ref_b = try state_manager.StateManager.init(allocator, null);
     defer ref_b.deinit();
-    node.attachStateManager(&sm_b, [_]u8{0} ** 32);
+    node.attachStateManager(&sm_b, @as([32]u8, @splat(0)));
     try applyOpsToStateManager(&sm_b, branch_b);
     try applyOpsToStateManager(&ref_b, branch_b);
     const exp_b = try block_builder.computeStateRoot(allocator, &ref_b);
     const got_b = try node.commitBlock(&sm_b, .{
         .block_number = 1,
         .block_hash = hb,
-        .parent_hash = [_]u8{0} ** 32,
+        .parent_hash = @as([32]u8, @splat(0)),
         .expected_state_root = exp_b,
         .prune_empty = false,
     }, .{
@@ -384,18 +386,18 @@ var rt_tmp_seq = std.atomic.Value(u64).init(1);
 
 pub fn runNodeRuntimeFlatMining(allocator: std.mem.Allocator, input: []const u8) !void {
     if (comptime !runtime_full.enabled) return;
-    const tmp_root = std.posix.getenv("TMPDIR") orelse "/tmp";
+    const tmp_root = native_io.getenv("TMPDIR") orelse "/tmp";
     const id = rt_tmp_seq.fetchAdd(1, .monotonic);
     const dir = try std.fmt.allocPrint(allocator, "{s}/zevm-rt-fuzz-{d}-{d}", .{
         tmp_root,
-        std.time.nanoTimestamp(),
+        native_io.nanoTimestamp(),
         id,
     });
     defer {
-        std.fs.cwd().deleteTree(dir) catch {};
+        std.Io.Dir.cwd().deleteTree(native_io.handle(), dir) catch {};
         allocator.free(dir);
     }
-    try std.fs.cwd().makePath(dir);
+    try std.Io.Dir.cwd().createDirPath(native_io.handle(), dir);
 
     var rt = try runtime_mod.NodeRuntime.init(allocator, .{
         .datadir = dir,
@@ -440,7 +442,7 @@ pub fn runNodeRuntimeFlatMining(allocator: std.mem.Allocator, input: []const u8)
 // ---------------------------------------------------------------------------
 
 test "fuzz: FullNode multi-block state mutations, wipes, and commits match Voltaire StateManager root" {
-    try std.testing.fuzz({}, struct {
+    try byte_input.fuzz({}, struct {
         fn f(_: void, input: []const u8) !void {
             try runFullNodeStateRootParity(std.testing.allocator, input);
         }
@@ -448,7 +450,7 @@ test "fuzz: FullNode multi-block state mutations, wipes, and commits match Volta
 }
 
 test "fuzz: FullNode proveAccountAndStorage EIP-1186 proofs verify against PathTrie root on every block" {
-    try std.testing.fuzz({}, struct {
+    try byte_input.fuzz({}, struct {
         fn f(_: void, input: []const u8) !void {
             try runFullNodeEip1186Proofs(std.testing.allocator, input);
         }
@@ -456,7 +458,7 @@ test "fuzz: FullNode proveAccountAndStorage EIP-1186 proofs verify against PathT
 }
 
 test "fuzz: FullNode cold reopen preserves exact account, storage, code, and history parity" {
-    try std.testing.fuzz({}, struct {
+    try byte_input.fuzz({}, struct {
         fn f(_: void, input: []const u8) !void {
             try runFullNodeColdReopen(std.testing.allocator, input);
         }
@@ -473,7 +475,7 @@ test "fuzz: FullNode cold reopen preserves exact account, storage, code, and his
 }
 
 test "fuzz: FullNode multi-branch fork reorg and finality flush preserve canonical state" {
-    try std.testing.fuzz({}, struct {
+    try byte_input.fuzz({}, struct {
         fn f(_: void, input: []const u8) !void {
             try runFullNodeForkReorg(std.testing.allocator, input);
         }
@@ -481,7 +483,7 @@ test "fuzz: FullNode multi-branch fork reorg and finality flush preserve canonic
 }
 
 test "fuzz: FullNode NodeRuntime flat_lsm mining, eth_getProof, and BLOCKHASH consistency" {
-    try std.testing.fuzz({}, struct {
+    try byte_input.fuzz({}, struct {
         fn f(_: void, input: []const u8) !void {
             try runNodeRuntimeFlatMining(std.testing.allocator, input);
         }

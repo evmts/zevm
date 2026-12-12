@@ -9,6 +9,7 @@
  * - Zero external JS dependencies; graceful offline font fallbacks
  */
 
+import { gzipSync } from "node:zlib";
 import { escapeHtml, safeJsonForScript } from "./glob.mjs";
 import { buildClientScript } from "./render_client_js.mjs";
 
@@ -1429,6 +1430,30 @@ function compactTelemetryForHtml(telemetry) {
   };
 }
 
+function renderReviewScripts(payload) {
+  const json = safeJsonForScript(payload);
+  const clientScript = buildClientScript();
+  if (Buffer.byteLength(json) <= 1024 * 1024) {
+    return `<script>window.__REVIEW_DATA__ = ${json};</script>
+  <script>${clientScript}</script>`;
+  }
+
+  // Keep large reviews self-contained and retain the same data as inline JSON.
+  const compressed = gzipSync(json).toString("base64");
+  return `<script>
+(async () => {
+  const bytes = Uint8Array.from(atob("${compressed}"), (char) => char.charCodeAt(0));
+  const data = new Blob([bytes]).stream().pipeThrough(new DecompressionStream("gzip"));
+  window.__REVIEW_DATA__ = await new Response(data).json();
+  ${clientScript}
+})().catch((error) => {
+  console.error("Could not load the Changeset Review data", error);
+  document.getElementById("hero-title").textContent = "Review data could not load";
+  document.getElementById("hero-subtitle").textContent = "Open this artifact in a browser with gzip decompression support.";
+});
+</script>`;
+}
+
 export function renderChangesetReviewHtml(telemetry, narrative, config, markdownSummary, { relatedLinks = [] } = {}) {
   const payload = {
     telemetry: compactTelemetryForHtml(telemetry),
@@ -1930,8 +1955,7 @@ export function renderChangesetReviewHtml(telemetry, narrative, config, markdown
   <!-- Toast -->
   <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
 
-  <script>window.__REVIEW_DATA__ = ${safeJsonForScript(payload)};</script>
-  <script>${buildClientScript()}</script>
+  ${renderReviewScripts(payload)}
 </body>
 </html>`;
 }

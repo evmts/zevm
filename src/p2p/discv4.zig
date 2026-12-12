@@ -174,7 +174,7 @@ pub fn encodePacket(allocator: std.mem.Allocator, private_key: [32]u8, packet: P
     if (total > max_packet_size) return error.PacketTooLarge;
     const out = try allocator.alloc(u8, total);
     errdefer allocator.free(out);
-    out[97] = @intFromEnum(std.meta.activeTag(packet));
+    out[97] = @backingInt(std.meta.activeTag(packet));
     @memcpy(out[98..], payload);
     const signature = try ecies.sign(keccak(out[97..]), private_key);
     @memcpy(out[32..97], &signature);
@@ -268,7 +268,7 @@ pub fn decodePacket(allocator: std.mem.Allocator, bytes: []const u8) !Decoded {
     if (!std.mem.eql(u8, &hash, bytes[0..32])) return error.InvalidHash;
     const signature: [65]u8 = bytes[32..97].*;
     const sender = ecies.recover(keccak(bytes[97..]), signature) catch return error.InvalidSignature;
-    const packet_type = std.meta.intToEnum(PacketType, bytes[97]) catch return error.UnknownPacketType;
+    const packet_type = std.enums.fromInt(PacketType, bytes[97]) orelse return error.UnknownPacketType;
     const packet = try decodePayload(allocator, packet_type, bytes[98..]);
     std.debug.assert(std.meta.activeTag(packet) == packet_type);
     return .{ .hash = hash, .sender = sender, .packet = packet };

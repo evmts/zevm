@@ -4,6 +4,7 @@
 //! runtime lock for a transaction, so it stays free to read replies that the
 //! lock holder (Engine ancestor backfill) is waiting for.
 const std = @import("std");
+const native_io = @import("../platform/native/io.zig");
 const dispatcher = @import("../rpc/dispatcher.zig");
 const pipeline = @import("../rpc/pipeline.zig");
 const log = @import("../log.zig");
@@ -13,7 +14,7 @@ const log = @import("../log.zig");
 pub const max_queued: usize = 4096;
 
 pub const TxRelay = struct {
-    mutex: std.Thread.Mutex = .{},
+    mutex: native_io.Mutex = .{},
     queue: std.ArrayListUnmanaged([]u8) = .empty,
     dropped: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
 

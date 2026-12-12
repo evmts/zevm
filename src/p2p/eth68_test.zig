@@ -12,16 +12,16 @@ fn sampleStatus() eth68.Status {
     return .{
         .network_id = 1,
         .total_difficulty = 0x0400,
-        .best_hash = [_]u8{0x11} ** 32,
-        .genesis_hash = [_]u8{0x22} ** 32,
+        .best_hash = @as([32]u8, @splat(0x11)),
+        .genesis_hash = @as([32]u8, @splat(0x22)),
         .fork_id = .{ .hash = .{ 0xfc, 0x64, 0xec, 0x04 }, .next = 1_150_000 },
     };
 }
 
 test "p2p eth68 status hand-checked vector" {
     const allocator = std.testing.allocator;
-    const expected = [_]u8{ 0xf8, 0x51, 0x44, 0x01, 0x82, 0x04, 0x00, 0xa0 } ++ [_]u8{0x11} ** 32 ++
-        [_]u8{0xa0} ++ [_]u8{0x22} ** 32 ++ [_]u8{ 0xc9, 0x84, 0xfc, 0x64, 0xec, 0x04, 0x83, 0x11, 0x8c, 0x30 };
+    const expected = [_]u8{ 0xf8, 0x51, 0x44, 0x01, 0x82, 0x04, 0x00, 0xa0 } ++ @as([32]u8, @splat(0x11)) ++
+        [_]u8{0xa0} ++ @as([32]u8, @splat(0x22)) ++ [_]u8{ 0xc9, 0x84, 0xfc, 0x64, 0xec, 0x04, 0x83, 0x11, 0x8c, 0x30 };
     const encoded = try sampleStatus().encode(allocator);
     defer allocator.free(encoded);
     try std.testing.expectEqualSlices(u8, &expected, encoded);
@@ -49,8 +49,8 @@ test "p2p eth68 status rejects malformed bytes" {
 test "p2p eth68 new block hashes roundtrip" {
     const allocator = std.testing.allocator;
     const entries = [_]eth68.BlockHashNumber{
-        .{ .hash = [_]u8{0xaa} ** 32, .number = 0 },
-        .{ .hash = [_]u8{0xbb} ** 32, .number = 19_000_000 },
+        .{ .hash = @as([32]u8, @splat(0xaa)), .number = 0 },
+        .{ .hash = @as([32]u8, @splat(0xbb)), .number = 19_000_000 },
     };
     const encoded = try (eth68.NewBlockHashes{ .entries = &entries }).encode(allocator);
     defer allocator.free(encoded);
@@ -84,7 +84,7 @@ test "p2p eth68 get block headers roundtrip by hash and number" {
     const allocator = std.testing.allocator;
     const requests = [_]eth68.GetBlockHeaders{
         .{ .request_id = 7, .origin = .{ .number = 1234 }, .amount = 192, .skip = 0, .reverse = false },
-        .{ .request_id = 0, .origin = .{ .hash = [_]u8{0x33} ** 32 }, .amount = 1, .skip = 5, .reverse = true },
+        .{ .request_id = 0, .origin = .{ .hash = @as([32]u8, @splat(0x33)) }, .amount = 1, .skip = 5, .reverse = true },
     };
     for (requests) |request| {
         const encoded = try request.encode(allocator);
@@ -98,7 +98,7 @@ test "p2p eth68 get block headers roundtrip by hash and number" {
 
 test "p2p eth68 hash requests roundtrip" {
     const allocator = std.testing.allocator;
-    const hashes = [_][32]u8{ [_]u8{1} ** 32, [_]u8{2} ** 32 };
+    const hashes = [_][32]u8{ @as([32]u8, @splat(1)), @as([32]u8, @splat(2)) };
     inline for (.{ eth68.GetBlockBodies, eth68.GetPooledTransactions, eth68.GetReceipts }) |T| {
         const encoded = try (T{ .request_id = 99, .hashes = &hashes }).encode(allocator);
         defer allocator.free(encoded);
@@ -166,7 +166,7 @@ test "p2p eth68 new pooled transaction hashes roundtrip" {
     const message = eth68.NewPooledTransactionHashes{
         .types = &.{ 0x00, 0x02, 0x03 },
         .sizes = &.{ 120, 300, 131_072 },
-        .hashes = &.{ [_]u8{4} ** 32, [_]u8{5} ** 32, [_]u8{6} ** 32 },
+        .hashes = &.{ @as([32]u8, @splat(4)), @as([32]u8, @splat(5)), @as([32]u8, @splat(6)) },
     };
     const encoded = try message.encode(allocator);
     defer allocator.free(encoded);
@@ -247,7 +247,7 @@ test "p2p eth68 random and mutated bytes never crash decoders" {
 }
 
 // 64 one-byte items: a peer-sized count that 32-byte hashes could not fill.
-const one_byte_items = [_]u8{ 0xf8, 0x40 } ++ [_]u8{0x01} ** 64;
+const one_byte_items = [_]u8{ 0xf8, 0x40 } ++ @as([64]u8, @splat(0x01));
 
 test "memaudit: p2p eth68 hash lists reject impossible counts before allocating" {
     // fail_index 0: any allocation sized from the forged count fails with OutOfMemory.

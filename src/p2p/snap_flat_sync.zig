@@ -63,10 +63,10 @@ pub fn syncIntoFullNode(
 
     const host = svc.rt.full orelse return error.DataDirUnsupportedMode;
     // Clear any prior genesis/partial state before streaming the verified pivot.
-    try host.node.kv.deleteRange(.accounts, &.{}, &([_]u8{0xff} ** 32));
-    try host.node.kv.deleteRange(.storage, &.{}, &([_]u8{0xff} ** 64));
-    try host.node.kv.deleteRange(.trie_accounts, &.{}, &([_]u8{0xff} ** 33));
-    try host.node.kv.deleteRange(.trie_storage, &.{}, &([_]u8{0xff} ** 65));
+    try host.node.kv.deleteRange(.accounts, &.{}, &(@as([32]u8, @splat(0xff))));
+    try host.node.kv.deleteRange(.storage, &.{}, &(@as([64]u8, @splat(0xff))));
+    try host.node.kv.deleteRange(.trie_accounts, &.{}, &(@as([33]u8, @splat(0xff))));
+    try host.node.kv.deleteRange(.trie_storage, &.{}, &(@as([65]u8, @splat(0xff))));
 
     const accounts_written = try streamAccountsToSink(allocator, &host.node.snap_sink, &res.syncer.store, pivot);
     const slots_written = try streamStorageToSink(allocator, &host.node.snap_sink, &res.syncer.store);
@@ -254,18 +254,18 @@ test "p2p snap flat loopback: FullNode B snap-syncs FullNode A, adopts pivot, an
     const allocator = std.testing.allocator;
     const loopback = @import("sync_loopback_test.zig");
     const no_key = @import("enode.zig").NodeKey{
-        .private_key = [_]u8{0} ** 32,
-        .public_key = [_]u8{0} ** 64,
+        .private_key = @as([32]u8, @splat(0)),
+        .public_key = @as([64]u8, @splat(0)),
     };
 
     var tmp_a = std.testing.tmpDir(.{});
     defer tmp_a.cleanup();
-    const dir_a = try tmp_a.dir.realpathAlloc(allocator, ".");
+    const dir_a = try tmp_a.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_a);
 
     var tmp_b = std.testing.tmpDir(.{});
     defer tmp_b.cleanup();
-    const dir_b = try tmp_b.dir.realpathAlloc(allocator, ".");
+    const dir_b = try tmp_b.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_b);
 
     var node_a = try runtime_mod.NodeRuntime.init(allocator, .{
@@ -285,8 +285,8 @@ test "p2p snap flat loopback: FullNode B snap-syncs FullNode A, adopts pivot, an
     defer node_b.deinit();
 
     // Seed accounts, contract bytecode, and storage on FullNode A and mine 2 blocks.
-    const contract = primitives.Address{ .bytes = [_]u8{0xc0} ** 20 };
-    const bob = primitives.Address{ .bytes = [_]u8{0xb0} ** 20 };
+    const contract = primitives.Address{ .bytes = @as([20]u8, @splat(0xc0)) };
+    const bob = primitives.Address{ .bytes = @as([20]u8, @splat(0xb0)) };
     const code = "\x60\x2a\x60\x00\x55\x00";
     try node_a.setBalance(contract, 9_876_543);
     try node_a.setCode(contract, code);

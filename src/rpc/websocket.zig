@@ -89,7 +89,7 @@ pub const Frame = struct {
         if (bytes[0] & 0x70 != 0 or bytes[1] & 0x80 == 0) return error.Protocol;
         const opcode = std.enums.fromInt(Opcode, bytes[0] & 0x0f) orelse return error.Protocol;
         const final = bytes[0] & 0x80 != 0;
-        const control = @intFromEnum(opcode) >= 8;
+        const control = @backingInt(opcode) >= 8;
         const marker = bytes[1] & 0x7f;
         if (control and (!final or marker > 125)) return error.Protocol;
         const len: u64 = switch (marker) {
@@ -119,7 +119,7 @@ pub const Frame = struct {
 };
 
 pub fn writeFrame(writer: *std.Io.Writer, opcode: Opcode, payload: []const u8) !void {
-    try writer.writeByte(0x80 | @as(u8, @intFromEnum(opcode)));
+    try writer.writeByte(0x80 | @as(u8, @backingInt(opcode)));
     if (payload.len <= 125) {
         try writer.writeByte(@intCast(payload.len));
     } else if (payload.len <= std.math.maxInt(u16)) {
@@ -255,7 +255,7 @@ test "invalid frame flags, sizes, close payloads and continuations" {
 }
 
 test "server writes all three length encodings without masking" {
-    var data = [_]u8{'x'} ** 65536;
+    var data = @as([65536]u8, @splat('x'));
     const lengths = [_]usize{ 0, 125, 126, 65535, 65536 };
     const headers = [_][]const u8{
         "\x81\x00",

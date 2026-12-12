@@ -99,11 +99,11 @@ test "eth/69 Status69 and BlockRangeUpdate roundtrip and reject inverted ranges"
     const allocator = std.testing.allocator;
     const status = Status69{
         .network_id = 1,
-        .genesis_hash = [_]u8{0x11} ** 32,
+        .genesis_hash = @as([32]u8, @splat(0x11)),
         .fork_id = .{ .hash = .{ 0xfc, 0x64, 0xec, 0x04 }, .next = 1_920_000 },
         .earliest_block = 15_537_394,
         .latest_block = 22_000_000,
-        .latest_block_hash = [_]u8{0x22} ** 32,
+        .latest_block_hash = @as([32]u8, @splat(0x22)),
     };
     const enc = try status.encode(allocator);
     defer allocator.free(enc);
@@ -116,7 +116,7 @@ test "eth/69 Status69 and BlockRangeUpdate roundtrip and reject inverted ranges"
     const upd = BlockRangeUpdate{
         .earliest_block = 15_537_394,
         .latest_block = 22_000_128,
-        .latest_block_hash = [_]u8{0x33} ** 32,
+        .latest_block_hash = @as([32]u8, @splat(0x33)),
     };
     const uenc = try upd.encode(allocator);
     defer allocator.free(uenc);
@@ -126,7 +126,7 @@ test "eth/69 Status69 and BlockRangeUpdate roundtrip and reject inverted ranges"
     const bad = BlockRangeUpdate{
         .earliest_block = 20,
         .latest_block = 10,
-        .latest_block_hash = [_]u8{0x44} ** 32,
+        .latest_block_hash = @as([32]u8, @splat(0x44)),
     };
     try std.testing.expectError(error.InvalidMessage, bad.encode(allocator));
 }

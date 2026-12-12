@@ -4,6 +4,7 @@
 //! ZEVM's CLI, JSON-RPC, JWT-bound Engine API, storage engine, telemetry,
 //! Chrome/OTel tracing, Prometheus metrics, and live Geth shadow-diff state.
 const std = @import("std");
+const native_io = @import("platform/native/io.zig");
 const builtin = @import("builtin");
 const zevm_build_options = @import("zevm_build_options");
 const cli = @import("cli.zig");
@@ -40,16 +41,16 @@ pub fn parseArgs(allocator: std.mem.Allocator, args: []const []const u8) !McpCon
             return cfg;
         }
     }
-    if (std.posix.getenv("ZEVM_RPC_URL")) |v| if (v.len > 0) {
+    if (native_io.getenv("ZEVM_RPC_URL")) |v| if (v.len > 0) {
         cfg.rpc_url = v;
     };
-    if (std.posix.getenv("ZEVM_ENGINE_URL")) |v| if (v.len > 0) {
+    if (native_io.getenv("ZEVM_ENGINE_URL")) |v| if (v.len > 0) {
         cfg.engine_url = v;
     };
-    if (std.posix.getenv("ZEVM_METRICS_URL")) |v| if (v.len > 0) {
+    if (native_io.getenv("ZEVM_METRICS_URL")) |v| if (v.len > 0) {
         cfg.metrics_url = v;
     };
-    if (std.posix.getenv("ZEVM_JWT_SECRET")) |path| if (path.len > 0) {
+    if (native_io.getenv("ZEVM_JWT_SECRET")) |path| if (path.len > 0) {
         cfg.jwt_secret = try config.loadJwtSecretFile(allocator, path);
     };
 
@@ -90,7 +91,7 @@ pub const LineReadResult = union(enum) {
 /// Chunk-buffered bounded newline reader (4 KiB syscalls, strict 8 MiB line cap,
 /// overflow draining so subsequent lines remain cleanly parseable).
 pub const BufferedLineReader = struct {
-    file: std.fs.File,
+    file: std.Io.File,
     chunk: [4096]u8 = undefined,
     pos: usize = 0,
     len: usize = 0,
@@ -101,7 +102,10 @@ pub const BufferedLineReader = struct {
         var saw_any = false;
         while (true) {
             if (self.pos == self.len) {
-                const n = try self.file.read(&self.chunk);
+                const n = self.file.readStreaming(native_io.handle(), &.{&self.chunk}) catch |err| switch (err) {
+                    error.EndOfStream => 0,
+                    else => return err,
+                };
                 if (n == 0) {
                     if (!saw_any) return .eof;
                     return if (overflowed) .too_long else .{ .line = buf.items };
@@ -111,7 +115,7 @@ pub const BufferedLineReader = struct {
             }
             saw_any = true;
             const avail = self.chunk[self.pos..self.len];
-            if (std.mem.indexOfScalar(u8, avail, '\n')) |nl| {
+            if (std.mem.findScalar(u8, avail, '\n')) |nl| {
                 const seg = avail[0..nl];
                 self.pos += nl + 1;
                 if (!overflowed) {
@@ -143,13 +147,13 @@ pub fn runStdio(allocator: std.mem.Allocator, args: []const []const u8) !void {
     var cfg = try parseArgs(allocator, args);
     defer if (cfg.jwt_secret) |*secret| std.crypto.secureZero(u8, secret);
     if (cfg.show_help) {
-        try std.fs.File.stdout().writeAll(catalog.MCP_USAGE);
+        try std.Io.File.stdout().writeStreamingAll(native_io.handle(), catalog.MCP_USAGE);
         return;
     }
 
-    var reader = BufferedLineReader{ .file = std.fs.File.stdin() };
-    const stdout = std.fs.File.stdout();
-    var line_buf = std.ArrayList(u8){};
+    var reader = BufferedLineReader{ .file = std.Io.File.stdin() };
+    const stdout = std.Io.File.stdout();
+    var line_buf: std.ArrayList(u8) = .empty;
     defer line_buf.deinit(allocator);
 
     while (true) {
@@ -174,9 +178,9 @@ pub fn runStdio(allocator: std.mem.Allocator, args: []const []const u8) !void {
     }
 }
 
-fn writeLine(stdout: std.fs.File, bytes: []const u8) !void {
-    try stdout.writeAll(bytes);
-    try stdout.writeAll("\n");
+fn writeLine(stdout: std.Io.File, bytes: []const u8) !void {
+    try stdout.writeStreamingAll(native_io.handle(), bytes);
+    try stdout.writeStreamingAll(native_io.handle(), "\n");
 }
 
 const ToolOutput = struct {
@@ -368,7 +372,7 @@ fn handleToolCall(arena: std.mem.Allocator, cfg: McpConfig, params: ?std.json.Va
     if (std.mem.eql(u8, name, "zevm_metrics")) {
         const m_url = try resolveAllowedUrl(cfg, args_obj, "metricsUrl", cfg.metrics_url) orelse
             return .{ .protocol_err = .{ .code = -32602, .message = "Invalid params: disallowed metricsUrl origin" } };
-        const target = try std.fmt.allocPrint(arena, "{s}/metrics", .{std.mem.trimRight(u8, m_url, "/")});
+        const target = try std.fmt.allocPrint(arena, "{s}/metrics", .{std.mem.trimEnd(u8, m_url, "/")});
         return .{ .ok = httpGetOutcome(arena, target) };
     }
     return .{ .protocol_err = .{ .code = -32602, .message = "Unknown tool name" } };
@@ -423,7 +427,7 @@ fn fetchMetricsOrRpc(
     if (explicit_metrics != null and explicit_rpc == null) {
         const m_url = try resolveAllowedUrl(cfg, args_obj, "metricsUrl", cfg.metrics_url) orelse
             return .{ .protocol_err = .{ .code = -32602, .message = "Invalid params: disallowed metricsUrl origin" } };
-        const target = try std.fmt.allocPrint(arena, "{s}{s}", .{ std.mem.trimRight(u8, m_url, "/"), metrics_path });
+        const target = try std.fmt.allocPrint(arena, "{s}{s}", .{ std.mem.trimEnd(u8, m_url, "/"), metrics_path });
         return .{ .ok = httpGetOutcome(arena, target) };
     }
 
@@ -431,7 +435,7 @@ fn fetchMetricsOrRpc(
         return .{ .protocol_err = .{ .code = -32602, .message = "Invalid params: disallowed metricsUrl origin" } };
     const r_url = try resolveAllowedUrl(cfg, args_obj, "rpcUrl", cfg.rpc_url) orelse
         return .{ .protocol_err = .{ .code = -32602, .message = "Invalid params: disallowed rpcUrl origin" } };
-    const target = try std.fmt.allocPrint(arena, "{s}{s}", .{ std.mem.trimRight(u8, m_url, "/"), metrics_path });
+    const target = try std.fmt.allocPrint(arena, "{s}{s}", .{ std.mem.trimEnd(u8, m_url, "/"), metrics_path });
     const http_res = httpGetOutcome(arena, target);
     if (!http_res.is_error) return .{ .ok = http_res };
     return .{ .ok = callJsonRpcUnwrapped(arena, r_url, rpc_method, null, null, false) };
@@ -458,7 +462,7 @@ fn handleResourceRead(arena: std.mem.Allocator, cfg: McpConfig, params: ?std.jso
         };
     } else if (std.mem.eql(u8, uri, "zevm://node/metrics")) blk: {
         mime = "text/plain";
-        const target = try std.fmt.allocPrint(arena, "{s}/metrics", .{std.mem.trimRight(u8, cfg.metrics_url, "/")});
+        const target = try std.fmt.allocPrint(arena, "{s}/metrics", .{std.mem.trimEnd(u8, cfg.metrics_url, "/")});
         break :blk httpGetOutcome(arena, target);
     } else if (std.mem.eql(u8, uri, "zevm://node/telemetry")) blk: {
         const res = try fetchMetricsOrRpc(arena, null, cfg, "/debug/telemetry", "zevm_telemetry");
@@ -639,7 +643,7 @@ fn formatTransportError(arena: std.mem.Allocator, url: []const u8, err: anyerror
 fn makeJwtBearer(out: *[256]u8, secret: [32]u8) ![]const u8 {
     const hdr = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9";
     var raw: [64]u8 = undefined;
-    const payload = try std.fmt.bufPrint(&raw, "{{\"iat\":{d}}}", .{std.time.timestamp()});
+    const payload = try std.fmt.bufPrint(&raw, "{{\"iat\":{d}}}", .{native_io.timestamp()});
     var b64_buf: [96]u8 = undefined;
     const b64 = std.base64.url_safe_no_pad.Encoder.encode(&b64_buf, payload);
     var input_buf: [160]u8 = undefined;

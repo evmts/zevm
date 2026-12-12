@@ -109,7 +109,7 @@ pub fn codeAt(
         if (exactFullHost(rt, block)) |host| {
             const acct = (try host.node.flat.getAccountAt(host.node.head_hash, block, address.bytes)) orelse
                 return allocator.alloc(u8, 0);
-            var buf = std.ArrayList(u8){};
+            var buf: std.ArrayList(u8) = .empty;
             errdefer buf.deinit(allocator);
             _ = try host.node.flat.getCode(host.node.head_hash, acct.code_hash, &buf, allocator);
             return buf.toOwnedSlice(allocator);

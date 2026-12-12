@@ -37,7 +37,7 @@ const BlockRange = struct {
     /// Block the range belongs to, so `removeBlocksAbove` can retire the
     /// by-hash entry of a block that carries no logs.
     block_number: u64 = 0,
-    block_hash: [32]u8 = [_]u8{0} ** 32,
+    block_hash: [32]u8 = @as([32]u8, @splat(0)),
 };
 
 pub const LogIndex = struct {
@@ -55,10 +55,10 @@ pub const LogIndex = struct {
 
     pub fn init() LogIndex {
         return .{
-            .logs = .{},
+            .logs = .empty,
             .block_range = .{},
             .block_hash_range = .{},
-            .block_entries = .{},
+            .block_entries = .empty,
         };
     }
 
@@ -299,7 +299,7 @@ pub const LogIndex = struct {
                         return try allocator.dupe(IndexedLog, slice[0..take]);
                     }
                     if (compiled.mayMatch(range.bloom, filter)) {
-                        var results = std.ArrayListUnmanaged(IndexedLog){};
+                        var results: std.ArrayListUnmanaged(IndexedLog) = .empty;
                         errdefer results.deinit(allocator);
                         for (self.logs.items[range.start..range.end]) |entry| {
                             if (matchesFilter(entry, filter)) {
@@ -314,7 +314,7 @@ pub const LogIndex = struct {
             return try allocator.alloc(IndexedLog, 0);
         }
 
-        var results = std.ArrayListUnmanaged(IndexedLog){};
+        var results: std.ArrayListUnmanaged(IndexedLog) = .empty;
         errdefer results.deinit(allocator);
 
         // Contiguous binary search + linear scan over sorted block_entries (zero HashMap lookups, zero per-block hashing!)

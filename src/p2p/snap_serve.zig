@@ -8,6 +8,7 @@
 //! reply, which the snap spec defines as "state not available" and which
 //! tells a syncing client to pick a newer pivot.
 const std = @import("std");
+const native_io = @import("../platform/native/io.zig");
 const snap_messages = @import("snap_messages.zig");
 const snap_store = @import("snap_store.zig");
 const snap_state = @import("snap_state.zig");
@@ -28,7 +29,7 @@ const Snapshot = struct {
 pub const Server = struct {
     allocator: std.mem.Allocator,
     /// Serializes snap serving and guards `snapshots`.
-    mutex: std.Thread.Mutex = .{},
+    mutex: native_io.Mutex = .{},
     snapshots: std.ArrayListUnmanaged(Snapshot) = .empty,
     clock: u64 = 0,
     snapshots_built: u64 = 0,
@@ -162,7 +163,7 @@ pub const Server = struct {
 fn lockRuntime(rt: *runtime_mod.NodeRuntime, runtime_busy: *const std.atomic.Value(bool)) bool {
     while (!rt.runtime_mutex.tryLock()) {
         if (runtime_busy.load(.seq_cst)) return false;
-        std.Thread.sleep(100 * std.time.ns_per_us);
+        native_io.sleep(100 * std.time.ns_per_us);
     }
     return true;
 }

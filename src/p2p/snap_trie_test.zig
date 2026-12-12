@@ -77,7 +77,7 @@ test "p2p snap trie root matches ethereum-tests secure trie vectors" {
     try std.testing.expectEqualSlices(u8, &trie.empty_root, &keccak(&.{0x80}));
     try expectSecureRoot(
         comptime hex32("e9e2935138352776cad724d31c9fa5266a5c593bb97726dd2a908fe6d53284df"),
-        &.{.{ "A", "a" ** 50 }},
+        &.{.{ "A", (&@as([50]u8, @splat("a"[0]))) }},
     );
     try expectSecureRoot(
         comptime hex32("d4cd937e4a4368d7931a9cf51686b7e10abb3dce38a39000fd7902a092b64585"),
@@ -97,7 +97,7 @@ test "p2p snap trie single leaf encodes to the hand-computed node" {
     const allocator = std.testing.allocator;
     const leaves = [_]trie.Leaf{.{ .key = @splat(0x11), .value = &.{0x01} }};
     // [hex-prefix(64 nibbles, leaf) = 0x20 ++ key (33 bytes -> 0xa1), value 0x01]: 35 payload bytes -> 0xe3.
-    const expected = [_]u8{ 0xe3, 0xa1, 0x20 } ++ [_]u8{0x11} ** 32 ++ [_]u8{0x01};
+    const expected = [_]u8{ 0xe3, 0xa1, 0x20 } ++ @as([32]u8, @splat(0x11)) ++ [_]u8{0x01};
     const encoded = (try trie.nodeAt(allocator, &leaves, &.{})).?;
     defer allocator.free(encoded);
     try std.testing.expectEqualSlices(u8, &expected, encoded);
@@ -309,7 +309,7 @@ test "p2p snap trie nodeAt walks from the root to every leaf" {
     for (leaves) |leaf| try walkToLeaf(leaves, leaf);
     try std.testing.expect(try trie.nodeAt(allocator, &.{}, &.{}) == null);
     try std.testing.expectError(error.InvalidPath, trie.nodeAt(allocator, leaves, &.{16}));
-    try std.testing.expectError(error.InvalidPath, trie.nodeAt(allocator, leaves, &([_]u8{0} ** 65)));
+    try std.testing.expectError(error.InvalidPath, trie.nodeAt(allocator, leaves, &(@as([65]u8, @splat(0)))));
 }
 
 test "p2p snap trie prove covers present and absent keys without duplicates" {

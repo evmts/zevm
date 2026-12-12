@@ -100,7 +100,7 @@ pub fn applyMutations(allocator: std.mem.Allocator, store: Store, mutations: []c
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    var scratch = std.ArrayList(u8){};
+    var scratch: std.ArrayList(u8) = .empty;
     const cur_root: ?[]const u8 = if (try store.get(&.{}, &scratch, arena)) scratch.items else null;
     if (mutations.len == 0) {
         if (cur_root) |r| return node_codec.rootHashOfRlp(r);
@@ -160,7 +160,7 @@ fn loadNode(
         .empty => return null,
         .inline_rlp => return try node_codec.decodeNode(arena, ref.inlineSlice()),
         .hash => {
-            var buf = std.ArrayList(u8){};
+            var buf: std.ArrayList(u8) = .empty;
             if (!try store.get(path.slice(), &buf, arena)) return error.CorruptTrie;
             return try node_codec.decodeNode(arena, buf.items);
         },
@@ -327,7 +327,7 @@ fn updateExtensionBatch(
     const old_nib = prefix[common];
     const old_tail = prefix[common + 1 ..];
 
-    var children = [_]node_codec.ChildRef{.empty} ** 16;
+    var children = @as([16]node_codec.ChildRef, @splat(.empty));
     var old_handled = false;
     var idx: usize = 0;
     while (idx < batch.len) {
@@ -468,7 +468,7 @@ test "applyMutations empty and insert-then-delete return canonical empty trie ro
     const empty_root = try applyMutations(allocator, store.store(), &.{});
     try std.testing.expectEqualSlices(u8, &node_codec.empty_trie_root, &empty_root);
 
-    const k = [_]u8{0xab} ** 32;
+    const k = @as([32]u8, @splat(0xab));
     const r1 = try applyMutations(allocator, store.store(), &.{.{ .key_hash = k, .value = "hello" }});
     try std.testing.expect(!std.mem.eql(u8, &node_codec.empty_trie_root, &r1));
     const r2 = try applyMutations(allocator, store.store(), &.{.{ .key_hash = k, .value = null }});

@@ -30,10 +30,10 @@ pub const Source = union(enum) {
 
 pub const MergeIter = struct {
     allocator: std.mem.Allocator,
-    sources: std.ArrayList(Source) = .{},
-    heads: std.ArrayList(?memtable.Entry) = .{},
-    key_buf: std.ArrayList(u8) = .{},
-    value_buf: std.ArrayList(u8) = .{},
+    sources: std.ArrayList(Source) = .empty,
+    heads: std.ArrayList(?memtable.Entry) = .empty,
+    key_buf: std.ArrayList(u8) = .empty,
+    value_buf: std.ArrayList(u8) = .empty,
     /// When set, deleted keys are skipped instead of returned with a null value.
     skip_tombstones: bool = true,
     primed: bool = false,

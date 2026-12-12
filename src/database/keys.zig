@@ -156,7 +156,7 @@ pub fn numberOf(key: []const u8) !u64 {
 }
 
 test "history keys sort by block within one subject" {
-    const alice = primitives.Address{ .bytes = [_]u8{0xa1} ** 20 };
+    const alice = primitives.Address{ .bytes = @as([20]u8, @splat(0xa1)) };
     const subject = Subject.ofStorage(alice, 7);
     const low = index(&subject, 255);
     const high = index(&subject, 256);

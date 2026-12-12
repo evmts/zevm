@@ -188,10 +188,10 @@ test "handleZevmReset with fork object replaces fork URL and block" {
     });
     defer rt.deinit();
 
-    var cfg_obj = std.json.ObjectMap.init(std.testing.allocator);
-    defer cfg_obj.deinit();
-    try cfg_obj.put("url", .{ .string = "https://rpc-b.example" });
-    try cfg_obj.put("blockNumber", .{ .string = "0x2a" });
+    var cfg_obj: std.json.ObjectMap = .empty;
+    defer cfg_obj.deinit(std.testing.allocator);
+    try cfg_obj.put(std.testing.allocator, "url", .{ .string = "https://rpc-b.example" });
+    try cfg_obj.put(std.testing.allocator, "blockNumber", .{ .string = "0x2a" });
 
     var args = std.json.Array.init(std.testing.allocator);
     defer args.deinit();
@@ -209,10 +209,10 @@ test "handleZevmReset rejects non-minimal fork block number" {
     });
     defer rt.deinit();
 
-    var cfg_obj = std.json.ObjectMap.init(std.testing.allocator);
-    defer cfg_obj.deinit();
-    try cfg_obj.put("url", .{ .string = "https://rpc-b.example" });
-    try cfg_obj.put("blockNumber", .{ .string = "0x02" });
+    var cfg_obj: std.json.ObjectMap = .empty;
+    defer cfg_obj.deinit(std.testing.allocator);
+    try cfg_obj.put(std.testing.allocator, "url", .{ .string = "https://rpc-b.example" });
+    try cfg_obj.put(std.testing.allocator, "blockNumber", .{ .string = "0x02" });
 
     var args = std.json.Array.init(std.testing.allocator);
     defer args.deinit();

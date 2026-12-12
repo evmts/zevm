@@ -15,6 +15,7 @@
 //! so after a failure the next write retries. A failed fsync is different: writes
 //! are then refused until the store is reopened.
 const std = @import("std");
+const native_io = @import("../platform/native/io.zig");
 const block = @import("block.zig");
 const block_cache = @import("block_cache.zig");
 const compaction = @import("compaction.zig");
@@ -45,7 +46,7 @@ fn mapError(operation: []const u8, err: anyerror) kv.Error {
 }
 
 const ColumnState = struct {
-    dir: std.fs.Dir,
+    dir: std.Io.Dir,
     memory: *memtable.Memtable,
     version: *version_mod.Version,
 
@@ -57,7 +58,7 @@ const ColumnState = struct {
     fn close(self: *ColumnState) void {
         std.debug.assert(self.memory.refs.count.load(.acquire) == 1);
         self.release();
-        self.dir.close();
+        self.dir.close(native_io.handle());
     }
 };
 
@@ -66,19 +67,19 @@ pub const NativeFlatKv = struct {
 
     allocator: std.mem.Allocator,
     options: compaction.Options,
-    dir: std.fs.Dir,
+    dir: std.Io.Dir,
     log_file: wal.Wal,
     cache: block_cache.BlockCache,
     columns: [kv.Column.count]ColumnState = undefined,
     /// Compacted tables the manifest on disk may still list.
-    retired: std.ArrayList(*sstable.Table) = .{},
-    write_mutex: std.Thread.Mutex = .{},
+    retired: std.ArrayList(*sstable.Table) = .empty,
+    write_mutex: native_io.Mutex = .{},
     /// Serializes `columns[*].version` updates, `retired`, and `MANIFEST` writes.
     /// Lock order: `write_mutex` -> `version_mutex` -> `state_lock`.
-    version_mutex: std.Thread.Mutex = .{},
-    state_lock: std.Thread.RwLock = .{},
-    compactor_mutex: std.Thread.Mutex = .{},
-    compactor_cond: std.Thread.Condition = .{},
+    version_mutex: native_io.Mutex = .{},
+    state_lock: native_io.RwLock = .{},
+    compactor_mutex: native_io.Mutex = .{},
+    compactor_cond: native_io.Condition = .{},
     compactor_stop: bool = false,
     compactor_stop_atomic: std.atomic.Value(bool) = .init(false),
     compactor_needed: bool = false,
@@ -109,13 +110,13 @@ pub const NativeFlatKv = struct {
     }
 
     fn open(self: *Self, allocator: std.mem.Allocator, datadir: []const u8, options: compaction.Options) !void {
-        var root = try std.fs.cwd().makeOpenPath(datadir, .{});
-        defer root.close();
-        var dir = try root.makeOpenPath("kv", .{});
-        errdefer dir.close();
+        const root = try std.Io.Dir.cwd().createDirPathOpen(native_io.handle(), datadir, .{ .open_options = .{} });
+        defer root.close(native_io.handle());
+        const dir = try root.createDirPathOpen(native_io.handle(), "kv", .{ .open_options = .{} });
+        errdefer dir.close(native_io.handle());
         // Opening the log locks the store, so it comes first.
         var log_file = try wal.Wal.open(dir, options.full_sync);
-        errdefer log_file.file.close();
+        errdefer log_file.file.close(native_io.handle());
         const listed = try manifest.read(allocator, dir);
         defer allocator.free(listed.rows);
         self.* = .{
@@ -140,12 +141,12 @@ pub const NativeFlatKv = struct {
     }
 
     fn openColumn(self: *Self, column: usize, listed: manifest.Manifest) !ColumnState {
-        const name = @as(kv.Column, @enumFromInt(column)).name();
-        var dir = try self.dir.makeOpenPath(name, .{ .iterate = true });
-        errdefer dir.close();
+        const name = @as(kv.Column, @fromBackingInt(@intCast(column))).name();
+        const dir = try self.dir.createDirPathOpen(native_io.handle(), name, .{ .open_options = .{ .iterate = true } });
+        errdefer dir.close(native_io.handle());
         // Delete tables an interrupted flush left behind.
         var files = dir.iterate();
-        while (try files.next()) |file| {
+        while (try files.next(native_io.handle())) |file| {
             if (!std.mem.endsWith(u8, file.name, ".sst")) continue;
             const id = std.fmt.parseInt(u64, file.name[0 .. file.name.len - 4], 10) catch continue;
             if (!listed.lists(column, id)) sstable.deleteFile(dir, id);
@@ -153,7 +154,7 @@ pub const NativeFlatKv = struct {
         var version = try version_mod.Version.create(self.allocator);
         errdefer version.release();
         for (0..version_mod.level_count) |level| {
-            var tables = std.ArrayList(*sstable.Table){};
+            var tables: std.ArrayList(*sstable.Table) = .empty;
             defer {
                 for (tables.items) |table| table.release();
                 tables.deinit(self.allocator);
@@ -171,11 +172,12 @@ pub const NativeFlatKv = struct {
     }
 
     fn replayLog(self: *Self, flushed_seq: u64) !void {
-        const bytes = try self.log_file.file.readToEndAlloc(self.allocator, std.math.maxInt(usize));
+        var file_reader = self.log_file.file.reader(native_io.handle(), &.{});
+        const bytes = try file_reader.interface.allocRemaining(self.allocator, .unlimited);
         defer self.allocator.free(bytes);
         var reader = wal.Reader{ .bytes = bytes, .salt = self.log_file.salt, .applied = flushed_seq };
         while (try reader.next()) |item| {
-            const memory = self.columns[@intFromEnum(item.op.column)].memory;
+            const memory = self.columns[@backingInt(item.op.column)].memory;
             memory.link(try memory.prepare(item.op.key, item.op.value, item.seq));
         }
         const torn = bytes.len - reader.offset;
@@ -211,8 +213,8 @@ pub const NativeFlatKv = struct {
         self.retired.deinit(self.allocator);
         for (&self.columns) |*state| state.close();
         self.cache.deinit();
-        self.log_file.file.close();
-        self.dir.close();
+        self.log_file.file.close(native_io.handle());
+        self.dir.close(native_io.handle());
     }
 
     pub fn backend(self: *Self) kv.KvBackend {
@@ -251,7 +253,7 @@ pub const NativeFlatKv = struct {
         self.state_lock.lockShared();
         defer self.state_lock.unlockShared();
         if (self.closed) return error.Closed;
-        const state = self.columns[@intFromEnum(column)];
+        const state = self.columns[@backingInt(column)];
         state.memory.refs.retain();
         state.version.refs.retain();
         return .{ state, self.visible_seq.load(.acquire) };
@@ -273,7 +275,7 @@ pub const NativeFlatKv = struct {
         const self = from(ptr);
         self.state_lock.lockShared();
         defer self.state_lock.unlockShared();
-        if (!self.closed) self.cache.setBudget(@intFromEnum(column), bytes);
+        if (!self.closed) self.cache.setBudget(@backingInt(column), bytes);
     }
 
     fn writeVTable(ptr: *anyopaque, ops: []const kv.Op, sync: bool) kv.Error!void {
@@ -297,12 +299,12 @@ pub const NativeFlatKv = struct {
         defer self.allocator.free(nodes);
         // Allocate before logging, so nothing can fail once the batch is in the log.
         for (nodes, ops, first_seq..) |*node, op, seq| {
-            node.* = try self.columns[@intFromEnum(op.column)].memory.prepare(op.key, op.value, seq);
+            node.* = try self.columns[@backingInt(op.column)].memory.prepare(op.key, op.value, seq);
         }
         try self.log_file.append(self.allocator, ops, first_seq);
         const last_seq = first_seq + ops.len - 1;
         if (sync) try self.log_file.sync(last_seq);
-        for (nodes, ops) |node, op| self.columns[@intFromEnum(op.column)].memory.link(node);
+        for (nodes, ops) |node, op| self.columns[@backingInt(op.column)].memory.link(node);
         self.visible_seq.store(last_seq, .release);
     }
 
@@ -327,7 +329,7 @@ pub const NativeFlatKv = struct {
         while (true) {
             var arena = std.heap.ArenaAllocator.init(self.allocator);
             defer arena.deinit();
-            var ops = std.ArrayList(kv.Op){};
+            var ops: std.ArrayList(kv.Op) = .empty;
             var batch_bytes: usize = 0;
             var hit_limit = false;
             var last_key: ?[]const u8 = null;
@@ -409,7 +411,7 @@ pub const NativeFlatKv = struct {
             const stopping = self.compactor_stop;
             self.compactor_mutex.unlock();
             if (stopping) return;
-            std.Thread.sleep(20 * std.time.ns_per_ms);
+            native_io.sleep(20 * std.time.ns_per_ms);
         }
     }
 
@@ -588,7 +590,7 @@ pub const NativeFlatKv = struct {
     /// Empties `column` cleanly (memtable + all SSTable levels) in preparation
     /// for parallel zero-compaction L4 bulk ingestion (`BulkShardWriter`).
     pub fn resetColumnForBulk(self: *Self, column: kv.Column) !void {
-        const col = @intFromEnum(column);
+        const col = @backingInt(column);
         self.write_mutex.lock();
         defer self.write_mutex.unlock();
         if (self.closed) return error.Closed;
@@ -617,7 +619,7 @@ pub const NativeFlatKv = struct {
     /// write amplification and zero L0->L3 compaction.
     pub fn installBulkLevel4(self: *Self, column: kv.Column, tables: []const *sstable.Table) !void {
         if (tables.len == 0) return;
-        const col = @intFromEnum(column);
+        const col = @backingInt(column);
         try durable.syncDir(self.columns[col].dir);
         self.version_mutex.lock();
         defer self.version_mutex.unlock();
@@ -632,7 +634,7 @@ pub const NativeFlatKv = struct {
     pub const BulkShardWriter = struct {
         const ActiveFile = struct {
             id: u64,
-            file: std.fs.File,
+            file: std.Io.File,
             arena: std.heap.ArenaAllocator,
             writer: sstable.TableWriter,
         };
@@ -649,14 +651,14 @@ pub const NativeFlatKv = struct {
         pub fn init(store: *NativeFlatKv, column: kv.Column, target_table_bytes: u64) BulkShardWriter {
             return .{
                 .store = store,
-                .column = @intFromEnum(column),
+                .column = @backingInt(column),
                 .target_table_bytes = @max(target_table_bytes, 64 * 1024),
             };
         }
 
         pub fn deinit(self: *BulkShardWriter) void {
             if (self.active) |act| {
-                act.file.close();
+                act.file.close(native_io.handle());
                 sstable.deleteFile(self.store.columns[self.column].dir, act.id);
                 act.arena.deinit();
                 self.store.allocator.destroy(act);
@@ -696,9 +698,9 @@ pub const NativeFlatKv = struct {
             const id = self.store.next_table_id.fetchAdd(1, .acq_rel);
             const dir = self.store.columns[self.column].dir;
             var name: sstable.NameBuffer = undefined;
-            const file = try dir.createFile(sstable.fileName(&name, id), .{});
+            const file = try dir.createFile(native_io.handle(), sstable.fileName(&name, id), .{});
             errdefer {
-                file.close();
+                file.close(native_io.handle());
                 sstable.deleteFile(dir, id);
             }
             const act = try alloc.create(ActiveFile);
@@ -713,7 +715,7 @@ pub const NativeFlatKv = struct {
             const io_buf = try act.arena.allocator().alloc(u8, 256 * 1024);
             act.writer = .{
                 .allocator = act.arena.allocator(),
-                .out = act.file.writer(io_buf),
+                .out = act.file.writer(native_io.handle(), io_buf),
                 .block_bytes = self.store.options.block_bytes,
             };
             self.active = act;
@@ -728,14 +730,14 @@ pub const NativeFlatKv = struct {
             var keep_file = false;
             var file_closed = false;
             defer {
-                if (!file_closed) act.file.close();
+                if (!file_closed) act.file.close(native_io.handle());
                 if (!keep_file) sstable.deleteFile(dir, act.id);
                 act.arena.deinit();
                 alloc.destroy(act);
             }
             try act.writer.finish();
             try durable.syncFile(act.file, self.store.options.full_sync);
-            act.file.close();
+            act.file.close(native_io.handle());
             file_closed = true;
             keep_file = true;
             try self.tables.ensureUnusedCapacity(alloc, 1);
@@ -794,7 +796,7 @@ test "NativeFlatKv put, get, deleteRange, and reopen preserve committed state" {
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const path = try tmp.dir.realpathAlloc(allocator, ".");
+    const path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(path);
 
     var store: NativeFlatKv = undefined;
@@ -805,7 +807,7 @@ test "NativeFlatKv put, get, deleteRange, and reopen preserve committed state" {
     var reopened: NativeFlatKv = undefined;
     try reopened.init(allocator, path, .{ .memtable_bytes = 4096, .cache_bytes = 64 * 1024, .full_sync = false });
     defer reopened.deinit();
-    var out = std.ArrayList(u8){};
+    var out: std.ArrayList(u8) = .empty;
     defer out.deinit(allocator);
     try std.testing.expect(try reopened.backend().get(.accounts, "k1", &out, allocator));
     try std.testing.expectEqualStrings("v1", out.items);

@@ -5,6 +5,7 @@
 //! `std.http.Server` networking so CLI, N-API, C ABI, Browser WASM, and
 //! Cloudflare Workers all share one transport-independent protocol engine.
 const std = @import("std");
+const native_io = @import("../platform/native/io.zig");
 const jsonrpc = @import("jsonrpc");
 const platform_clock = @import("../platform/clock.zig");
 const dispatcher = @import("dispatcher.zig");
@@ -23,7 +24,7 @@ pub const RequestPolicy = struct {
 };
 
 /// Validates an Engine API `Authorization: Bearer <jwt>` header using an
-/// injected `platform.Clock` instead of wall-clock `std.time.timestamp()`.
+/// injected `platform.Clock` instead of wall-clock `native_io.timestamp()`.
 pub fn validateJwtBearerWithClock(
     auth_header: []const u8,
     secret: []const u8,
@@ -43,10 +44,10 @@ fn validateJwtToken(
     max_drift_seconds: i64,
 ) bool {
     if (secret.len != 32) return false;
-    const dot1 = std.mem.indexOfScalar(u8, token, '.') orelse return false;
+    const dot1 = std.mem.findScalar(u8, token, '.') orelse return false;
     const rest = token[dot1 + 1 ..];
-    const dot2_rel = std.mem.indexOfScalar(u8, rest, '.') orelse return false;
-    if (std.mem.indexOfScalar(u8, rest[dot2_rel + 1 ..], '.') != null) return false;
+    const dot2_rel = std.mem.findScalar(u8, rest, '.') orelse return false;
+    if (std.mem.findScalar(u8, rest[dot2_rel + 1 ..], '.') != null) return false;
 
     const header_b64 = token[0..dot1];
     const payload_b64 = rest[0..dot2_rel];
@@ -128,7 +129,7 @@ pub fn handleJsonRpcBytes(
             if (arr.items.len == 0 or arr.items.len > policy.max_batch_size) {
                 return try encodeErrorEnvelope(allocator, null, jsonrpc.envelope.ErrorCode.INVALID_REQUEST, "Invalid Request");
             }
-            var responses = std.ArrayListUnmanaged(DispatchedItem){};
+            var responses: std.ArrayListUnmanaged(DispatchedItem) = .empty;
             for (arr.items) |item| {
                 const resp: ?DispatchedItem = switch (item) {
                     .object => |obj| try dispatchObject(scratch, obj, handlers, policy),
@@ -345,7 +346,7 @@ test "handleJsonRpcBytes enforces policy and dispatches cleanly without sockets"
         .{ .allow_engine_methods = false },
     )).?;
     defer std.testing.allocator.free(blocked);
-    try std.testing.expect(std.mem.indexOf(u8, blocked, "-32601") != null);
+    try std.testing.expect(std.mem.find(u8, blocked, "-32601") != null);
 
     // Notification returns null.
     const notif = try handleJsonRpcBytes(

@@ -34,8 +34,8 @@ const node_codec = @import("../pathtrie/node_codec.zig");
 
 pub const enabled = !zevm_build_options.light_only_wasm and !builtin.target.cpu.arch.isWasm();
 
-const zero_hash = [_]u8{0x00} ** 32;
-const max_hash = [_]u8{0xff} ** 32;
+const zero_hash = @as([32]u8, @splat(0x00));
+const max_hash = @as([32]u8, @splat(0xff));
 
 /// The persisted flat state of a full node.
 pub const Source = struct {

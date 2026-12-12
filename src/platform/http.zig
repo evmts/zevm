@@ -214,7 +214,7 @@ pub const MockHttpTransport = struct {
         const self: *MockHttpTransport = @ptrCast(@alignCast(ptr));
         self.calls += 1;
         for (self.entries) |entry| {
-            if (std.mem.indexOf(u8, request.url, entry.url_contains) != null) {
+            if (std.mem.find(u8, request.url, entry.url_contains) != null) {
                 if (entry.body.len > request.max_response_bytes) return error.ResponseTooLarge;
                 const body = try allocator.dupe(u8, entry.body);
                 errdefer allocator.free(body);

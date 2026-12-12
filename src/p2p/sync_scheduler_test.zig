@@ -27,7 +27,7 @@ const Model = struct {
         var number: u64 = 0;
         while (number < len) : (number += 1) {
             const shared = parent != null and number <= fork_at;
-            const parent_hash = if (number == 0) [_]u8{0} ** 32 else model.hashes.items[number - 1];
+            const parent_hash = if (number == 0) @as([32]u8, @splat(0)) else model.hashes.items[number - 1];
             const raw = if (shared)
                 try t.allocator.dupe(u8, parent.?.headers.items[number])
             else
@@ -255,7 +255,7 @@ const Sim = struct {
         while (number < start + amount and number <= model.head()) : (number += 1) {
             const lie = sim_peer.behavior == .unlinked_headers and amount > 1 and number == start + 1;
             const raw = if (lie)
-                try sync_header.fakeHeader(t.allocator, [_]u8{0xee} ** 32, number, 99)
+                try sync_header.fakeHeader(t.allocator, @as([32]u8, @splat(0xee)), number, 99)
             else
                 try t.allocator.dupe(u8, model.headers.items[number]);
             errdefer t.allocator.free(raw);
@@ -272,7 +272,7 @@ const Sim = struct {
         for (hashes) |hash| {
             // Like a real node: only blocks of its own chain have bodies.
             if (sim_peer.model.numberOf(hash) == null) continue;
-            const fill: [32]u8 = if (sim_peer.behavior == .wrong_bodies) [_]u8{0} ** 32 else hash;
+            const fill: [32]u8 = if (sim_peer.behavior == .wrong_bodies) @as([32]u8, @splat(0)) else hash;
             const body = try t.allocator.dupe(u8, &fill);
             errdefer t.allocator.free(body);
             try items.append(t.allocator, body);

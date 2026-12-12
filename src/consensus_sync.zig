@@ -179,17 +179,17 @@ pub const ConsensusSyncEngine = struct {
         if (!self.has_verified_store) {
             self.setStatus(.syncing);
         }
-        errdefer |err| {
-            log.warn(.consensus_sync, "sync failed phase=initial error={s}", .{@errorName(err)});
-            if (!self.has_verified_store) {
-                self.setStatus(.err);
-            }
-        }
 
         const checkpoint_hex = std.fmt.bytesToHex(checkpoint, .lower);
         log.info(.consensus_sync, "light checkpoint resolved checkpoint=0x{s}", .{checkpoint_hex[0..]});
 
-        try self.syncAcrossEndpoints(allocator, checkpoint, startup_context);
+        self.syncAcrossEndpoints(allocator, checkpoint, startup_context) catch |err| {
+            log.warn(.consensus_sync, "sync failed phase=initial error={s}", .{@errorName(err)});
+            if (!self.has_verified_store) {
+                self.setStatus(.err);
+            }
+            return err;
+        };
 
         self.has_verified_store = true;
         self.setStatus(.synced);
@@ -285,7 +285,8 @@ pub const ConsensusSyncEngine = struct {
     pub fn advance(self: *ConsensusSyncEngine, allocator: std.mem.Allocator) anyerror!void {
         const current_slot = self.expectedCurrentSlot();
         if (self.last_advance_slot == current_slot and self.consecutive_advance_failures == 0) return;
-        errdefer |err| {
+
+        self.advanceAcrossEndpoints(allocator, current_slot) catch |err| {
             self.consecutive_advance_failures +|= 1;
             log.warn(.consensus_sync, "sync failed phase=advance error={s} consecutive_failures={} verified_store={}", .{
                 @errorName(err),
@@ -295,9 +296,8 @@ pub const ConsensusSyncEngine = struct {
             if (!self.has_verified_store) {
                 self.setStatus(.err);
             }
-        }
-
-        try self.advanceAcrossEndpoints(allocator, current_slot);
+            return err;
+        };
 
         self.consecutive_advance_failures = 0;
         self.last_advance_slot = current_slot;
@@ -413,12 +413,9 @@ pub const ConsensusSyncEngine = struct {
     }
 
     pub fn expectedCurrentSlot(self: *ConsensusSyncEngine) u64 {
-        if (self.clock) |c| {
-            const now = c.nowUnixSeconds();
-            if (now <= self.config.genesis_time) return 0;
-            return (now - self.config.genesis_time) / primitives.ConsensusSpec.SECONDS_PER_SLOT;
-        }
-        return primitives.consensus.expectedCurrentSlot(self.config.genesis_time);
+        const now = self.nowUnixSeconds();
+        if (now <= self.config.genesis_time) return 0;
+        return (now - self.config.genesis_time) / primitives.ConsensusSpec.SECONDS_PER_SLOT;
     }
 
     pub fn isValidCheckpoint(self: *ConsensusSyncEngine, slot: u64) bool {
@@ -556,8 +553,10 @@ pub const ConsensusSyncEngine = struct {
         checkpoint: [32]u8,
         verified_bootstrap_slot: u64,
     ) anyerror!CheckpointAgeInfo {
-        errdefer |err| log.warn(.consensus_sync, "startup checkpoint age resolution failed error={s}", .{@errorName(err)});
-        return try self.startupCheckpointAgeInfo(allocator, api, checkpoint, verified_bootstrap_slot);
+        return self.startupCheckpointAgeInfo(allocator, api, checkpoint, verified_bootstrap_slot) catch |err| {
+            log.warn(.consensus_sync, "startup checkpoint age resolution failed error={s}", .{@errorName(err)});
+            return err;
+        };
     }
 
     pub fn slotTimestamp(self: *ConsensusSyncEngine, slot: u64) u64 {
@@ -596,8 +595,10 @@ pub const ConsensusSyncEngine = struct {
     ) anyerror!primitives.LightClientUpdate.LightClientBootstrap {
         _ = self;
         const checkpoint_hex = std.fmt.bytesToHex(checkpoint, .lower);
-        errdefer |err| log.warn(.consensus_sync, "upstream request failed operation=get_bootstrap checkpoint=0x{s} error={s}", .{ checkpoint_hex[0..], @errorName(err) });
-        return try api.getBootstrap(allocator, checkpoint);
+        return api.getBootstrap(allocator, checkpoint) catch |err| {
+            log.warn(.consensus_sync, "upstream request failed operation=get_bootstrap checkpoint=0x{s} error={s}", .{ checkpoint_hex[0..], @errorName(err) });
+            return err;
+        };
     }
 
     fn getUpdatesBatchWithTelemetry(
@@ -608,8 +609,10 @@ pub const ConsensusSyncEngine = struct {
         count: u8,
     ) anyerror![]primitives.LightClientUpdate.LightClientUpdate {
         _ = self;
-        errdefer |err| log.warn(.consensus_sync, "upstream request failed operation=get_updates start_period={} count={} error={s}", .{ start_period, count, @errorName(err) });
-        return try api.getUpdates(allocator, start_period, count);
+        return api.getUpdates(allocator, start_period, count) catch |err| {
+            log.warn(.consensus_sync, "upstream request failed operation=get_updates start_period={} count={} error={s}", .{ start_period, count, @errorName(err) });
+            return err;
+        };
     }
 
     fn getFinalityUpdateWithTelemetry(
@@ -618,8 +621,10 @@ pub const ConsensusSyncEngine = struct {
         api: beacon_api.BeaconApi,
     ) anyerror!primitives.LightClientUpdate.LightClientFinalityUpdate {
         _ = self;
-        errdefer |err| log.warn(.consensus_sync, "upstream request failed operation=get_finality_update error={s}", .{@errorName(err)});
-        return try api.getFinalityUpdate(allocator);
+        return api.getFinalityUpdate(allocator) catch |err| {
+            log.warn(.consensus_sync, "upstream request failed operation=get_finality_update error={s}", .{@errorName(err)});
+            return err;
+        };
     }
 
     fn getOptimisticUpdateWithTelemetry(
@@ -628,8 +633,10 @@ pub const ConsensusSyncEngine = struct {
         api: beacon_api.BeaconApi,
     ) anyerror!primitives.LightClientUpdate.LightClientOptimisticUpdate {
         _ = self;
-        errdefer |err| log.warn(.consensus_sync, "upstream request failed operation=get_optimistic_update error={s}", .{@errorName(err)});
-        return try api.getOptimisticUpdate(allocator);
+        return api.getOptimisticUpdate(allocator) catch |err| {
+            log.warn(.consensus_sync, "upstream request failed operation=get_optimistic_update error={s}", .{@errorName(err)});
+            return err;
+        };
     }
 
     fn processLatestUpdates(self: *ConsensusSyncEngine, allocator: std.mem.Allocator, api: beacon_api.BeaconApi) !void {
@@ -666,20 +673,20 @@ pub const ConsensusSyncEngine = struct {
         checkpoint: [32]u8,
         allocator: std.mem.Allocator,
     ) anyerror!void {
-        errdefer |err| {
+        consensus_verifier.verifyBootstrapRef(
+            bootstrap_update,
+            checkpoint,
+            self.config.fork_config,
+            allocator,
+        ) catch |err| {
             const checkpoint_hex = std.fmt.bytesToHex(checkpoint, .lower);
             log.warn(.consensus_sync, "proof verification failed kind=bootstrap checkpoint=0x{s} header_slot={} error={s}", .{
                 checkpoint_hex[0..],
                 bootstrap_update.header.beacon.slot,
                 @errorName(err),
             });
-        }
-        try consensus_verifier.verifyBootstrapRef(
-            bootstrap_update,
-            checkpoint,
-            self.config.fork_config,
-            allocator,
-        );
+            return err;
+        };
     }
 
     fn verifyUpdateWithTelemetry(
@@ -688,17 +695,6 @@ pub const ConsensusSyncEngine = struct {
         update: *const primitives.LightClientUpdate.GenericUpdate,
         allocator: std.mem.Allocator,
     ) anyerror!void {
-        errdefer |err| {
-            const finalized_slot = if (update.finalized_header) |*header| header.beacon.slot else 0;
-            log.warn(.consensus_sync, "proof verification failed kind={s} error={s} expected_current_slot={} attested_slot={} finalized_slot={} signature_slot={}", .{
-                kind,
-                @errorName(err),
-                self.expectedCurrentSlot(),
-                update.attested_header.beacon.slot,
-                finalized_slot,
-                update.signature_slot,
-            });
-        }
         const current_slot = self.expectedCurrentSlot();
         // During catch-up, the following period's update can arrive before
         // sync() or advance() returns. Recover the committee chain first.
@@ -709,7 +705,7 @@ pub const ConsensusSyncEngine = struct {
         {
             self.forceUpdateIfTimedOut(current_slot);
         }
-        try consensus_verifier.verifyUpdateWithBlsVerifier(
+        consensus_verifier.verifyUpdateWithBlsVerifier(
             update,
             current_slot,
             &self.store,
@@ -717,7 +713,18 @@ pub const ConsensusSyncEngine = struct {
             self.config.fork_config,
             allocator,
             self.bls_verifier,
-        );
+        ) catch |err| {
+            const finalized_slot = if (update.finalized_header) |*header| header.beacon.slot else 0;
+            log.warn(.consensus_sync, "proof verification failed kind={s} error={s} expected_current_slot={} attested_slot={} finalized_slot={} signature_slot={}", .{
+                kind,
+                @errorName(err),
+                self.expectedCurrentSlot(),
+                update.attested_header.beacon.slot,
+                finalized_slot,
+                update.signature_slot,
+            });
+            return err;
+        };
     }
 
     fn forceUpdateIfTimedOut(self: *ConsensusSyncEngine, current_slot: u64) void {
@@ -866,7 +873,7 @@ test "checkpoint age from verified bootstrap rejects /headers slot mismatch" {
     config.genesis_time = 1_000;
     config.max_checkpoint_age = 120;
     const engine = ConsensusSyncEngine.init(config);
-    const checkpoint = [_]u8{0xaa} ** 32;
+    const checkpoint = @as([32]u8, @splat(0xaa));
     const genesis = beacon_api.GenesisInfo{
         .genesis_time = 0,
         .genesis_validators_root = config.genesis_validators_root,
@@ -905,7 +912,7 @@ test "checkpoint age from verified bootstrap rejects /headers slot mismatch" {
 test "advance failure keeps a verified store synced and recovers on the next call" {
     // Port 1 on loopback refuses connections, so advance() fails in transport.
     var engine = ConsensusSyncEngine.init(NetworkConfig.mainnet("http://127.0.0.1:1"));
-    engine.store.finalized_header.beacon.slot = primitives.consensus.expectedCurrentSlot(engine.config.genesis_time);
+    engine.store.finalized_header.beacon.slot = primitives.consensus.expectedCurrentSlot(std.testing.io, engine.config.genesis_time);
     engine.store.optimistic_header = engine.store.finalized_header;
     engine.has_verified_store = true;
     engine.status = .synced;

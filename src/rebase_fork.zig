@@ -24,6 +24,7 @@
 //! must refresh `access_set` from the re-execution before the next rebase.
 
 const std = @import("std");
+const native_io = @import("platform/native/io.zig");
 const primitives = @import("primitives");
 
 pub const StorageSlotKey = struct {
@@ -239,8 +240,8 @@ pub const PollingError = error{
 /// The tracker must not move after `startPolling`; the worker holds `self`.
 pub const RebaseTracker = struct {
     allocator: std.mem.Allocator,
-    mutex: std.Thread.Mutex = .{},
-    cond: std.Thread.Condition = .{},
+    mutex: native_io.Mutex = .{},
+    cond: native_io.Condition = .{},
     upstream_url: []u8,
     follow: bool,
     current_fork_block: u64,
@@ -434,7 +435,7 @@ pub const RebaseTracker = struct {
         self.mutex.lock();
         defer self.mutex.unlock();
         const interval_ns = self.poll_interval_ms *| std.time.ns_per_ms;
-        var timer = std.time.Timer.start() catch {
+        var timer = native_io.Timer.start() catch {
             // No monotonic clock: fall back to a single wait.
             if (self.stop_flag.load(.acquire)) return true;
             self.cond.timedWait(&self.mutex, interval_ns) catch |err| switch (err) {
@@ -457,7 +458,7 @@ pub const RebaseTracker = struct {
 // ---------------------------------------------------------------------------
 
 fn testAddress(byte: u8) [20]u8 {
-    return [_]u8{byte} ++ [_]u8{0} ** 19;
+    return [_]u8{byte} ++ @as([19]u8, @splat(0));
 }
 
 const TestAccess = struct {
@@ -483,7 +484,7 @@ fn makeAccessSet(allocator: std.mem.Allocator, access: TestAccess) !TxAccessSet 
 
 fn makeEntry(allocator: std.mem.Allocator, hash_byte: u8, caller_byte: u8, access: TestAccess) !LocalTxEntry {
     var entry = LocalTxEntry{
-        .tx_hash = [_]u8{hash_byte} ** 32,
+        .tx_hash = @as([32]u8, @splat(hash_byte)),
         .caller = primitives.Address{ .bytes = testAddress(caller_byte) },
         .raw_tx = try allocator.dupe(u8, &[_]u8{ 0x02, hash_byte }),
         .access_set = TxAccessSet.init(),
@@ -801,7 +802,7 @@ const PollCounter = struct {
         var attempts: usize = 0;
         while (self.count.load(.acquire) < target) : (attempts += 1) {
             if (attempts > 5_000) return error.PollerDidNotRun;
-            std.Thread.sleep(std.time.ns_per_ms);
+            native_io.sleep(std.time.ns_per_ms);
         }
     }
 };
@@ -820,7 +821,7 @@ test "polling thread starts, polls, stops, and restarts cleanly" {
     try std.testing.expect(tracker.worker_thread == null);
 
     const after_stop = counter.count.load(.acquire);
-    std.Thread.sleep(10 * std.time.ns_per_ms);
+    native_io.sleep(10 * std.time.ns_per_ms);
     try std.testing.expectEqual(after_stop, counter.count.load(.acquire));
 
     // Stopping twice is a no-op; the tracker can restart.
@@ -838,7 +839,7 @@ test "stopPolling wakes a poller sleeping on a long interval" {
 
     var counter = PollCounter{};
     try tracker.startPolling(&counter, PollCounter.poll);
-    var timer = try std.time.Timer.start();
+    var timer = try native_io.Timer.start();
     tracker.stopPolling();
     try std.testing.expect(timer.read() < 5 * std.time.ns_per_s);
     try std.testing.expectEqual(@as(usize, 0), counter.count.load(.acquire));

@@ -37,7 +37,7 @@ pub const ImportReport = struct {
     blocks_imported: u64 = 0,
     first_block: u64 = 0,
     last_block: u64 = 0,
-    last_hash: [32]u8 = [_]u8{0} ** 32,
+    last_hash: [32]u8 = @as([32]u8, @splat(0)),
 };
 
 const HookCtx = struct {
@@ -158,7 +158,7 @@ fn loadParentHeaderFromChain(
     parent_number: u64,
     expected_parent_hash: [32]u8,
 ) !primitives.BlockHeader.BlockHeader {
-    var hdr_buf = std.ArrayList(u8){};
+    var hdr_buf: std.ArrayList(u8) = .empty;
     defer hdr_buf.deinit(allocator);
     if (!try node.chain.getHeader(parent_number, expected_parent_hash, &hdr_buf, allocator)) {
         return error.MissingParentHeader;
@@ -186,7 +186,7 @@ fn validateEra1Ommers(
     var anc_count: usize = 0;
     var included_ommers = std.ArrayListUnmanaged([32]u8).empty;
     defer included_ommers.deinit(allocator);
-    var body_buf = std.ArrayList(u8){};
+    var body_buf: std.ArrayList(u8) = .empty;
     defer body_buf.deinit(allocator);
     var depth: u64 = 1;
     while (depth <= 7 and header.number >= depth) : (depth += 1) {
@@ -349,10 +349,10 @@ fn executeAndCommitEra1Block(
 }
 
 const DecodedPreMergeBody = struct {
-    txs: std.ArrayList(tx_processor.ExecutionTx) = .{},
-    raw_txs: std.ArrayList([]u8) = .{},
-    ommers: std.ArrayList(primitives.BlockBody.UncleHeader) = .{},
-    ommer_hashes: std.ArrayList([32]u8) = .{},
+    txs: std.ArrayList(tx_processor.ExecutionTx) = .empty,
+    raw_txs: std.ArrayList([]u8) = .empty,
+    ommers: std.ArrayList(primitives.BlockBody.UncleHeader) = .empty,
+    ommer_hashes: std.ArrayList([32]u8) = .empty,
     ommer_list_raw: []const u8 = "\xc0",
 
     fn deinit(self: *DecodedPreMergeBody, allocator: std.mem.Allocator) void {
@@ -443,7 +443,7 @@ fn computeKeccak(data: []const u8) [32]u8 {
 
 test "importEra1Bytes executes Snappy-framed Frontier blocks with miner rewards and exact state root" {
     const allocator = std.testing.allocator;
-    const miner = primitives.Address{ .bytes = [_]u8{0x42} ** 20 };
+    const miner = primitives.Address{ .bytes = @as([20]u8, @splat(0x42)) };
 
     // Build genesis (block 0) and block 1 (Frontier, 0 txs, 5 ETH miner reward).
     var h0 = primitives.BlockHeader.BlockHeader{};
@@ -540,7 +540,7 @@ test "importEra1Bytes executes Snappy-framed Frontier blocks with miner rewards 
     h3_bad.parent_hash = h2_hash;
     h3_bad.number = 3;
     h3_bad.timestamp = h2.timestamp + 15;
-    h3_bad.ommers_hash = [_]u8{0xde} ** 32;
+    h3_bad.ommers_hash = @as([32]u8, @splat(0xde));
     h3_bad.difficulty = @import("../difficulty.zig").calcDifficulty(.frontier, h2.timestamp, h3_bad.timestamp, h2.difficulty, 3, false);
     const h3_bad_rlp = try primitives.BlockHeader.rlpEncode(&h3_bad, allocator);
     defer allocator.free(h3_bad_rlp);
@@ -558,7 +558,7 @@ fn buildTestEra1(allocator: std.mem.Allocator, blocks: []const TestBlockTuple) !
 }
 
 fn buildTestEra1StartingAt(allocator: std.mem.Allocator, start_block: u64, blocks: []const TestBlockTuple) ![]u8 {
-    var buf = std.ArrayList(u8){};
+    var buf: std.ArrayList(u8) = .empty;
     errdefer buf.deinit(allocator);
     try era_mod.e2store.appendEntry(allocator, &buf, era_mod.EntryType.version, &.{});
     const offs = try allocator.alloc(usize, blocks.len);
@@ -603,7 +603,7 @@ test "validateEra1Ommers fails closed on missing/corrupt ancestors and enforces 
     const empty_body = "\xc2\xc0\xc0";
     var hashes: [3][32]u8 = undefined;
     for (0..3) |i| {
-        hashes[i] = [_]u8{@intCast(0x10 + i)} ** 32;
+        hashes[i] = @as([32]u8, @splat(@intCast(0x10 + i)));
         try node.chain.putBlock(.{
             .number = i,
             .hash = hashes[i],
@@ -619,7 +619,7 @@ test "validateEra1Ommers fails closed on missing/corrupt ancestors and enforces 
     var hdr = primitives.BlockHeader.BlockHeader{};
     hdr.number = 3;
     hdr.ommers_hash = computeKeccak(ommer_list_raw);
-    const ommer_hash = [_]u8{0xaa} ** 32;
+    const ommer_hash = @as([32]u8, @splat(0xaa));
 
     const valid_ommer = primitives.BlockBody.UncleHeader{ .parent_hash = hashes[1], .number = 2 };
     try validateEra1Ommers(allocator, &node, &hdr, &.{valid_ommer}, &.{ommer_hash}, ommer_list_raw);

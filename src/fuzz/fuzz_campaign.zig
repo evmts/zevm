@@ -15,6 +15,7 @@
 //! with usage. The run exits 1 on any failure or leak and always ends with one
 //! `zevm-fuzz-campaign-summary` line listing per-target iteration counts.
 const std = @import("std");
+const native_io = @import("../platform/native/io.zig");
 
 pub const std_options: std.Options = .{
     .log_level = .err,
@@ -189,8 +190,8 @@ const SharedState = struct {
     total_iters: std.atomic.Value(u64) = .init(0),
     crashes: std.atomic.Value(u64) = .init(0),
     leaks: std.atomic.Value(u64) = .init(0),
-    target_iters: [TARGETS.len]std.atomic.Value(u64) = [_]std.atomic.Value(u64){.init(0)} ** TARGETS.len,
-    crash_mutex: std.Thread.Mutex = .{},
+    target_iters: [TARGETS.len]std.atomic.Value(u64) = @as([TARGETS.len]std.atomic.Value(u64), @splat(.init(0))),
+    crash_mutex: native_io.Mutex = .{},
 };
 
 const WorkerConfig = struct {
@@ -205,18 +206,18 @@ const WorkerConfig = struct {
 
 fn writeStderr(comptime fmt: []const u8, args: anytype) void {
     var buf: [1024]u8 = undefined;
-    var stderr = std.fs.File.stderr().writer(&buf);
+    var stderr = std.Io.File.stderr().writer(native_io.handle(), &buf);
     stderr.interface.print(fmt, args) catch return;
     stderr.interface.flush() catch return;
 }
 
 fn saveCrash(name: []const u8, seed: u64, data: []const u8) void {
-    std.fs.cwd().makePath(".fuzz-crashes") catch return;
+    std.Io.Dir.cwd().createDirPath(native_io.handle(), ".fuzz-crashes") catch return;
     var path_buf: [256]u8 = undefined;
     const path = std.fmt.bufPrint(&path_buf, ".fuzz-crashes/{s}_seed{d}.bin", .{ name, seed }) catch return;
-    const file = std.fs.cwd().createFile(path, .{}) catch return;
-    defer file.close();
-    file.writeAll(data) catch |err| {
+    const file = std.Io.Dir.cwd().createFile(native_io.handle(), path, .{}) catch return;
+    defer file.close(native_io.handle());
+    file.writeStreamingAll(native_io.handle(), data) catch |err| {
         writeStderr("WARN failed to write crash artifact {s}: {s}\n", .{ path, @errorName(err) });
     };
 }
@@ -237,7 +238,7 @@ fn workerMain(cfg: WorkerConfig) void {
 
     const ring_size = 32;
     var ring: [ring_size][MAX_BUF_LEN]u8 = undefined;
-    var ring_lens: [ring_size]usize = [_]usize{0} ** ring_size;
+    var ring_lens: [ring_size]usize = @as([ring_size]usize, @splat(0));
     for (0..ring_size) |i| {
         const tmpl = SEED_TEMPLATES[i % SEED_TEMPLATES.len];
         @memcpy(ring[i][0..tmpl.len], tmpl);
@@ -252,7 +253,7 @@ fn workerMain(cfg: WorkerConfig) void {
             if (cfg.shared.total_iters.load(.monotonic) >= limit) break;
         }
         if (cfg.end_ns) |deadline| {
-            if ((local_iters & 63) == 0 and std.time.nanoTimestamp() >= deadline) {
+            if ((local_iters & 63) == 0 and native_io.nanoTimestamp() >= deadline) {
                 cfg.shared.stop_flag.store(true, .release);
                 break;
             }
@@ -266,7 +267,7 @@ fn workerMain(cfg: WorkerConfig) void {
         const cur_len = mutateHavoc(rng, &work_buf, seed_len, target.max_len);
         const input = work_buf[0..cur_len];
 
-        var gpa = std.heap.GeneralPurposeAllocator(.{ .safety = true, .stack_trace_frames = 0 }){};
+        var gpa = std.heap.DebugAllocator(.{ .safety = true, .stack_trace_frames = 0 }).init;
         const iter_seed = cfg.base_seed +% local_iters +% (@as(u64, cfg.worker_id) << 32);
         const res = target.func(gpa.allocator(), input);
         const leak_status = gpa.deinit();
@@ -354,7 +355,7 @@ fn parseArgs(args: []const []const u8) ArgError!Options {
             opts.help = true;
             continue;
         }
-        const eq = std.mem.indexOfScalar(u8, arg, '=');
+        const eq = std.mem.findScalar(u8, arg, '=');
         const flag = arg[0 .. eq orelse arg.len];
         const known = [_][]const u8{ "--seconds", "--iters", "--threads", "--seed", "--target" };
         for (known) |name| {
@@ -418,13 +419,12 @@ fn printSummary(shared: *const SharedState, opts: Options, secs: f64) void {
     writeStderr("\n", .{});
 }
 
-pub fn main() !void {
-    var gpa = std.heap.GeneralPurposeAllocator(.{}){};
+pub fn main(init: std.process.Init) !void {
+    var gpa = std.heap.DebugAllocator(.{}).init;
     defer _ = gpa.deinit();
     const allocator = gpa.allocator();
 
-    const args = try std.process.argsAlloc(allocator);
-    defer std.process.argsFree(allocator, args);
+    const args = try init.minimal.args.toSlice(init.arena.allocator());
 
     const opts = parseArgs(args[1..]) catch {
         writeStderr("{s}", .{usage});
@@ -447,7 +447,7 @@ pub fn main() !void {
     for (TARGETS) |t| total_weight += t.weight;
 
     var shared = SharedState{};
-    const start_ns = std.time.nanoTimestamp();
+    const start_ns = native_io.nanoTimestamp();
     const end_ns: ?i128 = if (opts.seconds) |s| start_ns + @as(i128, s) * std.time.ns_per_s else null;
 
     const threads = try allocator.alloc(std.Thread, opts.threads);
@@ -465,7 +465,7 @@ pub fn main() !void {
     }
     for (threads) |t| t.join();
 
-    const elapsed_ns = @max(@as(i128, 1), std.time.nanoTimestamp() - start_ns);
+    const elapsed_ns = @max(@as(i128, 1), native_io.nanoTimestamp() - start_ns);
     printSummary(&shared, opts, @as(f64, @floatFromInt(elapsed_ns)) / 1e9);
     if (shared.crashes.load(.acquire) > 0 or shared.leaks.load(.acquire) > 0) std.process.exit(1);
 }

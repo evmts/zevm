@@ -8,11 +8,11 @@
 ;; Method  : assert hypotheses and NOT(claim). Expected `unsat`: no
 ;;           counterexample exists over the full bit-precise input space.
 ;; Modeled Zig source:
-;; --- src/lsm/sstable.zig:161 (weightOf)
+;; --- src/lsm/sstable.zig:162 (weightOf)
 ;;   | pub fn weightOf(size: u64, entries: u64, deletions: u64) u64 {
 ;;   |     return if (deletions *| 2 >= entries) size *| 8 else size;
 ;;   | }
-;; --- src/lsm/sstable.zig:129 (weight)
+;; --- src/lsm/sstable.zig:130 (weight)
 ;;   |     pub fn weight(self: *const Table) u64 {
 ;;   |         return weightOf(self.size, self.footer.entries, self.footer.deletions);
 ;;   |     }

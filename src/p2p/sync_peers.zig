@@ -146,10 +146,10 @@ test "p2p sync peers: scoring, ban and best selection" {
     while (i < 20) : (i += 1) table.reward(1);
     try std.testing.expectEqual(@as(i32, 8), table.get(1).?.score);
     // A divergent head is skipped without touching the score, until the head changes.
-    table.get(2).?.head_hash = [_]u8{7} ** 32;
-    table.get(2).?.divergent_head = [_]u8{7} ** 32;
+    table.get(2).?.head_hash = @as([32]u8, @splat(7));
+    table.get(2).?.divergent_head = @as([32]u8, @splat(7));
     try std.testing.expect(table.best(200, 5) == null or table.best(200, 5).?.id != 2);
-    table.get(2).?.head_hash = [_]u8{8} ** 32;
+    table.get(2).?.head_hash = @as([32]u8, @splat(8));
     try std.testing.expectEqual(@as(i32, 1), table.get(2).?.score);
     try std.testing.expect(!table.get(2).?.headIsDivergent());
     table.remove(1);

@@ -9,10 +9,10 @@ fn makeAddress(seed: u64) primitives.Address {
     return addr;
 }
 
-pub fn main() !void {
+pub fn main(init: std.process.Init.Minimal) !void {
     const allocator = std.heap.smp_allocator;
 
-    const cfg = try harness.parseArgs(allocator, "database");
+    const cfg = try harness.parseArgs(allocator, init.args, "database");
     var runner = harness.Runner.init(allocator, cfg);
     defer runner.deinit();
 
@@ -117,7 +117,7 @@ pub fn main() !void {
     {
         var contracts = zevm.database.Contracts.init();
         defer contracts.deinit(allocator);
-        const code = [_]u8{0x60} ** 2048;
+        const code = @as([2048]u8, @splat(0x60));
         var hash: primitives.Hash.Hash = undefined;
         std.crypto.hash.sha3.Keccak256.hash(&code, &hash, .{});
         try contracts.put(allocator, hash, &code);
@@ -152,8 +152,8 @@ pub fn main() !void {
         try db.state.setNonce(eoa, 7);
 
         const contract = makeAddress(11);
-        const code = [_]u8{ 0x60, 0x00, 0x60, 0x00, 0xf3 } ** 64;
-        try db.state.setCode(contract, &code);
+        const code: [64][5]u8 = @splat(.{ 0x60, 0x00, 0x60, 0x00, 0xf3 });
+        try db.state.setCode(contract, std.mem.asBytes(&code));
         for (0..32) |slot| {
             try db.state.setStorage(contract, slot + 1, (slot + 1) * 9999);
         }

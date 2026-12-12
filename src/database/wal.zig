@@ -46,8 +46,8 @@ pub const Record = struct {
 };
 
 pub fn checksum(tag: Tag, payload: []const u8) u32 {
-    var hasher = std.hash.crc.Crc32Iscsi.init();
-    const tag_byte = [1]u8{@intFromEnum(tag)};
+    var hasher = std.hash.crc.@"CRC-32/ISCSI".init();
+    const tag_byte = [1]u8{@backingInt(tag)};
     hasher.update(&tag_byte);
     var len_bytes: [4]u8 = undefined;
     std.mem.writeInt(u32, &len_bytes, @intCast(payload.len), .little);
@@ -67,7 +67,7 @@ pub fn appendRecord(
     try out.ensureUnusedCapacity(allocator, overhead + payload.len);
     const start = out.items.len;
     out.appendSliceAssumeCapacity(&magic);
-    out.appendAssumeCapacity(@intFromEnum(tag));
+    out.appendAssumeCapacity(@backingInt(tag));
     var len_bytes: [4]u8 = undefined;
     std.mem.writeInt(u32, &len_bytes, @intCast(payload.len), .little);
     out.appendSliceAssumeCapacity(&len_bytes);
@@ -92,7 +92,7 @@ pub const Scanner = struct {
         const rest = self.bytes[self.offset..];
         if (rest.len < overhead) return null;
         if (!std.mem.eql(u8, rest[0..2], &magic)) return null;
-        const tag: Tag = @enumFromInt(rest[2]);
+        const tag: Tag = @fromBackingInt(rest[2]);
         const payload_len = std.mem.readInt(u32, rest[3..7], .little);
         if (payload_len > max_payload_len) return null;
         const total = overhead + @as(usize, payload_len);
@@ -142,10 +142,10 @@ pub fn lastCommitAfter(bytes: []const u8, offset: usize) ?u64 {
 
 test "wal finds commits behind a damaged record but not inside a payload" {
     const allocator = std.testing.allocator;
-    var embedded = std.ArrayList(u8){};
+    var embedded: std.ArrayList(u8) = .empty;
     defer embedded.deinit(allocator);
     try appendRecord(allocator, &embedded, .commit, &[_]u8{ 99, 0, 0, 0, 0, 0, 0, 0 });
-    var buf = std.ArrayList(u8){};
+    var buf: std.ArrayList(u8) = .empty;
     defer buf.deinit(allocator);
     try appendRecord(allocator, &buf, .kv_put, embedded.items);
     try std.testing.expectEqual(@as(?u64, null), lastCommitAfter(buf.items, 0));
@@ -158,7 +158,7 @@ test "wal finds commits behind a damaged record but not inside a payload" {
 
 test "wal record roundtrip and checksum" {
     const allocator = std.testing.allocator;
-    var buf = std.ArrayList(u8){};
+    var buf: std.ArrayList(u8) = .empty;
     defer buf.deinit(allocator);
     try appendRecord(allocator, &buf, .account, "hello");
     try appendRecord(allocator, &buf, .commit, &[_]u8{ 1, 2, 3, 4, 5, 6, 7, 8 });
@@ -176,7 +176,7 @@ test "wal record roundtrip and checksum" {
 
 test "wal scanner stops at torn and corrupted tails" {
     const allocator = std.testing.allocator;
-    var buf = std.ArrayList(u8){};
+    var buf: std.ArrayList(u8) = .empty;
     defer buf.deinit(allocator);
     try appendRecord(allocator, &buf, .storage, "first");
     const good_len = buf.items.len;
@@ -199,5 +199,5 @@ test "wal scanner stops at torn and corrupted tails" {
 
 test "wal crc32c matches the Castagnoli check value" {
     // CRC-32C("123456789") == 0xE3069283.
-    try std.testing.expectEqual(@as(u32, 0xE3069283), std.hash.crc.Crc32Iscsi.hash("123456789"));
+    try std.testing.expectEqual(@as(u32, 0xE3069283), std.hash.crc.@"CRC-32/ISCSI".hash("123456789"));
 }

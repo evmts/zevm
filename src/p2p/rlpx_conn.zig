@@ -1,5 +1,7 @@
-//! Blocking RLPx connection over `std.net.Stream`: handshake, Hello, and framed messages.
+//! Blocking RLPx connection over `native_net.Stream`: handshake, Hello, and framed messages.
 const std = @import("std");
+const native_io = @import("../platform/native/io.zig");
+const native_net = @import("../platform/native/net.zig");
 const rlpx = @import("rlpx.zig");
 const p2p = @import("rlpx_p2p.zig");
 const frame = @import("rlpx_frame.zig");
@@ -30,7 +32,7 @@ pub const Error = error{
     MessageTooLarge,
 };
 
-fn readExact(stream: std.net.Stream, buffer: []u8) !void {
+fn readExact(stream: native_net.Stream, buffer: []u8) !void {
     var index: usize = 0;
     while (index < buffer.len) {
         const amount = try stream.read(buffer[index..]);
@@ -40,7 +42,7 @@ fn readExact(stream: std.net.Stream, buffer: []u8) !void {
 }
 
 /// Reads one size-prefixed EIP-8 handshake message. Caller owns the result.
-fn readHandshakeMessage(allocator: std.mem.Allocator, stream: std.net.Stream) ![]u8 {
+fn readHandshakeMessage(allocator: std.mem.Allocator, stream: native_net.Stream) ![]u8 {
     var prefix: [2]u8 = undefined;
     try readExact(stream, &prefix);
     const size = std.mem.readInt(u16, &prefix, .big);
@@ -52,31 +54,23 @@ fn readHandshakeMessage(allocator: std.mem.Allocator, stream: std.net.Stream) ![
 }
 
 /// Sets SO_RCVTIMEO and SO_SNDTIMEO so blocking reads and writes fail instead of hanging.
-pub fn setTimeouts(stream: std.net.Stream, milliseconds: u32) !void {
+pub fn setTimeouts(stream: native_net.Stream, milliseconds: u32) !void {
     try setRecvTimeout(stream, milliseconds);
     try setSendTimeout(stream, milliseconds);
 }
 
 /// Bounds blocking reads only; zero waits for the next message forever.
-pub fn setRecvTimeout(stream: std.net.Stream, milliseconds: u32) !void {
-    const timeout: std.posix.timeval = .{
-        .sec = @intCast(milliseconds / 1000),
-        .usec = @intCast((milliseconds % 1000) * 1000),
-    };
-    try std.posix.setsockopt(stream.handle, std.posix.SOL.SOCKET, std.posix.SO.RCVTIMEO, std.mem.asBytes(&timeout));
+pub fn setRecvTimeout(stream: native_net.Stream, milliseconds: u32) !void {
+    try native_net.setSocketTimeout(stream.handle, milliseconds, std.posix.SO.RCVTIMEO);
 }
 
 /// Bounds blocking writes only; reads keep waiting for the next message.
-pub fn setSendTimeout(stream: std.net.Stream, milliseconds: u32) !void {
-    const timeout: std.posix.timeval = .{
-        .sec = @intCast(milliseconds / 1000),
-        .usec = @intCast((milliseconds % 1000) * 1000),
-    };
-    try std.posix.setsockopt(stream.handle, std.posix.SOL.SOCKET, std.posix.SO.SNDTIMEO, std.mem.asBytes(&timeout));
+pub fn setSendTimeout(stream: native_net.Stream, milliseconds: u32) !void {
+    try native_net.setSocketTimeout(stream.handle, milliseconds, std.posix.SO.SNDTIMEO);
 }
 
 pub const Conn = struct {
-    stream: std.net.Stream,
+    stream: native_net.Stream,
     codec: frame.FrameCodec,
     remote_public_key: [64]u8,
     /// True once both Hellos advertise protocol version >= 5.
@@ -87,20 +81,13 @@ pub const Conn = struct {
     pub fn dial(
         allocator: std.mem.Allocator,
         random: std.Random,
-        address: std.net.Address,
+        address: native_net.Address,
         local: LocalKey,
         remote_public_key: [64]u8,
     ) !Conn {
-        const sock = try std.posix.socket(
-            address.any.family,
-            std.posix.SOCK.STREAM | std.posix.SOCK.CLOEXEC,
-            std.posix.IPPROTO.TCP,
-        );
-        const stream = std.net.Stream{ .handle = sock };
+        const timer = try native_io.Timer.start();
+        const stream = try native_net.connectBounded(address, &timer, 1500 * std.time.ns_per_ms);
         errdefer stream.close();
-        try setSendTimeout(stream, 1500);
-        try setRecvTimeout(stream, 3000);
-        try std.posix.connect(sock, &address.any, address.getOsSockLen());
         try setTimeouts(stream, 3000);
         return initiate(allocator, random, stream, local, remote_public_key);
     }
@@ -109,7 +96,7 @@ pub const Conn = struct {
     pub fn initiate(
         allocator: std.mem.Allocator,
         random: std.Random,
-        stream: std.net.Stream,
+        stream: native_net.Stream,
         local: LocalKey,
         remote_public_key: [64]u8,
     ) !Conn {
@@ -128,7 +115,7 @@ pub const Conn = struct {
 
     /// Runs the recipient handshake on an accepted stream and learns the remote public key.
     /// Takes ownership of `stream` on success.
-    pub fn accept(allocator: std.mem.Allocator, random: std.Random, stream: std.net.Stream, local: LocalKey) !Conn {
+    pub fn accept(allocator: std.mem.Allocator, random: std.Random, stream: native_net.Stream, local: LocalKey) !Conn {
         var handshake = try rlpx.Handshake.init(random, .recipient, local.private_key, null);
         defer handshake.deinit(allocator);
         const auth = try readHandshakeMessage(allocator, stream);
@@ -194,7 +181,7 @@ pub const Conn = struct {
 };
 
 const LoopbackServer = struct {
-    server: *std.net.Server,
+    server: *native_net.Server,
     key: LocalKey,
     result: anyerror!void = {},
 
@@ -243,7 +230,7 @@ test "p2p rlpx loopback tcp handshake, hello, ping/pong, and 100KB message" {
     const allocator = std.testing.allocator;
     const server_key = try testKey(100);
     const client_key = try testKey(200);
-    const listen_address = try std.net.Address.parseIp4("127.0.0.1", 0);
+    const listen_address = try native_net.Address.parseIp4("127.0.0.1", 0);
     var server = try listen_address.listen(.{ .reuse_address = true });
     defer server.deinit();
     var loopback: LoopbackServer = .{ .server = &server, .key = server_key };

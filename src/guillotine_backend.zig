@@ -22,7 +22,7 @@ const evm_backend = @import("evm_backend.zig");
 const host_adapter = @import("host_adapter.zig");
 const telemetry = @import("telemetry.zig");
 
-const ZERO_CODE_HASH = [_]u8{0} ** 32;
+const ZERO_CODE_HASH = @as([32]u8, @splat(0));
 
 /// Distinct EVM hardforks recognized by Guillotine's comptime configuration.
 /// Pinned `guillotine` enforces EIP-2929 (Berlin+) and EIP-3529 (London+) gas
@@ -56,6 +56,7 @@ pub const CanonicalFork = enum(u8) {
             .CANCUN => .CANCUN,
             .PRAGUE => .PRAGUE,
             .OSAKA, .AMSTERDAM => .OSAKA,
+            .BOGOTA => null,
         };
     }
 
@@ -168,8 +169,8 @@ pub const HostDatabase = struct {
     cleared_storage_addrs: std.AutoHashMapUnmanaged([20]u8, void) = .{},
     code_by_hash: std.AutoHashMapUnmanaged([32]u8, []const u8) = .{},
 
-    snapshots: std.ArrayListUnmanaged(Snapshot) = .{},
-    undo_log: std.ArrayListUnmanaged(UndoEntry) = .{},
+    snapshots: std.ArrayListUnmanaged(Snapshot) = .empty,
+    undo_log: std.ArrayListUnmanaged(UndoEntry) = .empty,
     next_snapshot_id: u64 = 1,
 
     pub fn init(allocator: std.mem.Allocator) HostDatabase {
@@ -348,7 +349,7 @@ pub const HostDatabase = struct {
         }
         self.cleared_storage_addrs.put(self.allocator, address, {}) catch return self.noteOom();
 
-        var keys_to_clear: std.ArrayListUnmanaged(StorageKey) = .{};
+        var keys_to_clear: std.ArrayListUnmanaged(StorageKey) = .empty;
         defer keys_to_clear.deinit(self.allocator);
 
         var it = self.storage.iterator();
@@ -765,12 +766,12 @@ pub fn handles(request: evm_backend.ExecutionRequest) bool {
 /// and memory pools, the call arena, and `HostDatabase` backing maps across
 /// transactions.
 pub const ReusableEvm = struct {
-    const fork_count = @typeInfo(CanonicalFork).@"enum".fields.len;
+    const fork_count = std.enums.values(CanonicalFork).len;
 
     allocator: std.mem.Allocator,
     db: HostDatabase,
-    /// Type-erased `*EvmTypeFor(fork)` pointers indexed by `@intFromEnum(CanonicalFork)`.
-    instances: [fork_count]?*anyopaque = .{null} ** fork_count,
+    /// Type-erased `*EvmTypeFor(fork)` pointers indexed by `@backingInt(CanonicalFork)`.
+    instances: [fork_count]?*anyopaque = @splat(null),
     /// Scratch buffer holding `block_hashes` in Guillotine's newest-first order
     /// (`hashes[i]` = block `current - 1 - i`) for the active transaction.
     recent_block_hashes: [256][32]u8 = undefined,
@@ -783,9 +784,8 @@ pub const ReusableEvm = struct {
     }
 
     pub fn deinit(self: *ReusableEvm) void {
-        inline for (@typeInfo(CanonicalFork).@"enum".fields, 0..) |field, idx| {
+        inline for (std.enums.values(CanonicalFork), 0..) |fork, idx| {
             if (self.instances[idx]) |raw| {
-                const fork: CanonicalFork = @enumFromInt(field.value);
                 const EvmT = EvmTypeFor(fork);
                 const evm_ptr: *EvmT = @ptrCast(@alignCast(raw));
                 evm_ptr.deinit();
@@ -838,7 +838,7 @@ pub const ReusableEvm = struct {
         gas_price: u256,
         origin: primitives.Address,
     ) evm_backend.ExecuteError!*EvmTypeFor(fork) {
-        const idx = @intFromEnum(fork);
+        const idx = @backingInt(fork);
         const EvmT = EvmTypeFor(fork);
         if (self.instances[idx]) |raw| {
             if (telemetry.currentBlockProfile()) |p| p.evm_instances_reused +|= 1;
@@ -1121,7 +1121,7 @@ fn mapBlockInfo(
     const parent_hash = if (recent_block_hashes.len > 0)
         recent_block_hashes[0]
     else
-        [_]u8{0} ** 32;
+        @as([32]u8, @splat(0));
 
     return .{
         .chain_id = @truncate(ctx.chain_id),
@@ -1268,7 +1268,7 @@ test "guillotine backend executes bytecode and ReusableEvm caches analysis acros
     try std.testing.expectEqual(r1.gas_left, r2.gas_left);
     try std.testing.expectEqualSlices(u8, r1.output, r2.output);
 
-    const osaka_raw = reusable.instances[@intFromEnum(CanonicalFork.OSAKA)].?;
+    const osaka_raw = reusable.instances[@backingInt(CanonicalFork.OSAKA)].?;
     const osaka_evm: *EvmTypeFor(.OSAKA) = @ptrCast(@alignCast(osaka_raw));
     try std.testing.expectEqual(@as(u32, 1), osaka_evm.dispatch_cache.entries.count());
 }
@@ -1342,8 +1342,8 @@ test "guillotine differential: SSTORE refund, LOG1, REVERT, BLOCKHASH, BLOBHASH,
     const caller = primitives.Address.fromU256(0x1000);
     const target = primitives.Address.fromU256(0x2000);
     const coinbase = primitives.Address.fromU256(0x3000);
-    const prev_hash = [_]u8{0xab} ** 32;
-    const blob_hash = [_]u8{0x01} ++ [_]u8{0xcd} ** 31;
+    const prev_hash = @as([32]u8, @splat(0xab));
+    const blob_hash = [_]u8{0x01} ++ @as([31]u8, @splat(0xcd));
     const block_hashes = [_][32]u8{prev_hash};
     const blob_hashes = [_][32]u8{blob_hash};
 
@@ -1371,8 +1371,7 @@ test "guillotine differential: SSTORE refund, LOG1, REVERT, BLOCKHASH, BLOBHASH,
             0x5f, 0xa1,
             // BLOCKHASH(49)
             0x60,
-            49,
-            0x40,
+            49,   0x40,
             // BLOBHASH(0)
             0x5f, 0x49, 0x18, // XOR
             // BLOBBASEFEE
@@ -1384,7 +1383,7 @@ test "guillotine differential: SSTORE refund, LOG1, REVERT, BLOCKHASH, BLOBHASH,
             0x5f, 0xf3,
         };
 
-        const storage_keys = [_][32]u8{[_]u8{0} ** 32};
+        const storage_keys = [_][32]u8{@as([32]u8, @splat(0))};
         const access_entries = [_]primitives.AccessList.AccessListEntry{
             .{ .address = target, .storage_keys = &storage_keys },
         };

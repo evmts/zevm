@@ -16,24 +16,24 @@ const Counts = struct {
     failed: usize = 0,
 };
 
-pub fn main() !void {
+pub fn main(init: std.process.Init) !void {
+    const io = init.io;
     const allocator = std.heap.page_allocator;
-    const args = try std.process.argsAlloc(allocator);
-    defer std.process.argsFree(allocator, args);
+    const args = try init.minimal.args.toSlice(init.arena.allocator());
     if (args.len > 2) return error.ExpectedSingleFixtureDirectory;
     const path = if (args.len == 2) args[1] else "lib/ethereum-tests/DifficultyTests";
-    var dir = std.fs.cwd().openDir(path, .{ .iterate = true }) catch |err| {
+    var dir = std.Io.Dir.cwd().openDir(io, path, .{ .iterate = true }) catch |err| {
         std.debug.print("Cannot open DifficultyTests at {s}: {s}\n", .{ path, @errorName(err) });
         return err;
     };
-    defer dir.close();
+    defer dir.close(io);
 
     var walker = try dir.walk(allocator);
     defer walker.deinit();
     var counts: Counts = .{};
-    while (try walker.next()) |entry| {
+    while (try walker.next(io)) |entry| {
         if (entry.kind != .file or !std.mem.endsWith(u8, entry.basename, ".json")) continue;
-        runFile(allocator, dir, entry.path, &counts) catch |err| {
+        runFile(io, allocator, dir, entry.path, &counts) catch |err| {
             std.debug.print("{s}: {s}\n", .{ entry.path, @errorName(err) });
             counts.failed += 1;
         };
@@ -44,11 +44,11 @@ pub fn main() !void {
     if (counts.passed == 0) return error.NoDifficultyTests;
 }
 
-fn runFile(backing: std.mem.Allocator, dir: std.fs.Dir, path: []const u8, counts: *Counts) !void {
+fn runFile(io: std.Io, backing: std.mem.Allocator, dir: std.Io.Dir, path: []const u8, counts: *Counts) !void {
     var arena = std.heap.ArenaAllocator.init(backing);
     defer arena.deinit();
     const allocator = arena.allocator();
-    const json = try dir.readFileAlloc(allocator, path, 32 * 1024 * 1024);
+    const json = try dir.readFileAlloc(io, path, allocator, .limited(32 * 1024 * 1024));
     const suites = try std.json.parseFromSliceLeaky(
         std.json.ArrayHashMap(std.json.ArrayHashMap(std.json.Value)),
         allocator,

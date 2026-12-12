@@ -7,7 +7,7 @@
 ;; This file asserts ONLY the hypotheses. Expected `sat`: the hypotheses
 ;; are consistent, so the companion `unsat` proof is not vacuous.
 ;; Modeled Zig source:
-;; --- src/lsm/compaction.zig:50 (pick)
+;; --- src/lsm/compaction.zig:51 (pick)
 ;;   | pub fn pick(version: *const version_mod.Version, options: *const Options) ?Plan {
 ;;   |     var worst: u64 = 1023;
 ;;   |     var chosen: ?usize = null;

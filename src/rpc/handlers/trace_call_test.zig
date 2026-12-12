@@ -6,16 +6,16 @@ const server = @import("../server.zig");
 const runtime = @import("../../node/runtime.zig");
 
 const sender = "0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266";
-const recipient = "0x" ++ "00" ** 19 ++ "20";
-const parent = "0x" ++ "00" ** 19 ++ "10";
-const child = "0x" ++ "00" ** 19 ++ "11";
-const reverter = "0x" ++ "00" ** 19 ++ "12";
+const recipient = "0x" ++ (std.mem.asBytes(&@as([19][2]u8, @splat("00".*)))) ++ "20";
+const parent = "0x" ++ (std.mem.asBytes(&@as([19][2]u8, @splat("00".*)))) ++ "10";
+const child = "0x" ++ (std.mem.asBytes(&@as([19][2]u8, @splat("00".*)))) ++ "11";
+const reverter = "0x" ++ (std.mem.asBytes(&@as([19][2]u8, @splat("00".*)))) ++ "12";
 /// First contract the sender deploys at nonce 0.
 const created = "0x5fbdb2315678afecb367f032d93f642f64180aa3";
-const slot0 = "0x" ++ "00" ** 32;
-const slot1 = "0x" ++ "00" ** 31 ++ "01";
-const word42 = "0x" ++ "00" ** 31 ++ "2a";
-const word7 = "0x" ++ "00" ** 31 ++ "07";
+const slot0 = "0x" ++ (std.mem.asBytes(&@as([32][2]u8, @splat("00".*))));
+const slot1 = "0x" ++ (std.mem.asBytes(&@as([31][2]u8, @splat("00".*)))) ++ "01";
+const word42 = "0x" ++ (std.mem.asBytes(&@as([31][2]u8, @splat("00".*)))) ++ "2a";
+const word7 = "0x" ++ (std.mem.asBytes(&@as([31][2]u8, @splat("00".*)))) ++ "07";
 /// Stores 7 in slot 1, then returns the one-byte runtime code 0x00.
 const initcode = "0x600760015560016000f3";
 
@@ -60,9 +60,9 @@ pub fn errorCode(response: std.json.Parsed(std.json.Value)) ?i64 {
     return err.object.get("code").?.integer;
 }
 
-pub fn field(value: std.json.Value, comptime path: []const []const u8) ?std.json.Value {
+pub fn field(value: std.json.Value, path: []const []const u8) ?std.json.Value {
     var current = value;
-    inline for (path) |key| {
+    for (path) |key| {
         if (current != .object) return null;
         current = current.object.get(key) orelse return null;
     }
@@ -98,8 +98,8 @@ pub fn installContracts(rt: *runtime.NodeRuntime) !void {
     const child_code = [_]u8{ 0x5f, 0x5f, 0xa0, 0x60, 0x77, 0x5f, 0x53, 0x60, 0x01, 0x5f, 0xfd };
     // CODECOPY the Error("boom") payload after the prologue, then REVERT.
     const reverter_code = [_]u8{ 0x60, 0x64, 0x60, 0x0c, 0x5f, 0x39, 0x60, 0x64, 0x5f, 0xfd, 0x00, 0x00 } ++
-        [_]u8{ 0x08, 0xc3, 0x79, 0xa0 } ++ [_]u8{0} ** 31 ++ [_]u8{0x20} ++ [_]u8{0} ** 31 ++ [_]u8{4} ++
-        "boom".* ++ [_]u8{0} ** 28;
+        [_]u8{ 0x08, 0xc3, 0x79, 0xa0 } ++ @as([31]u8, @splat(0)) ++ [_]u8{0x20} ++ @as([31]u8, @splat(0)) ++ [_]u8{4} ++
+        "boom".* ++ @as([28]u8, @splat(0));
     try rt.setCode(try primitives.Address.fromHex(parent), &parent_code);
     try rt.setCode(try primitives.Address.fromHex(child), &child_code);
     try rt.setCode(try primitives.Address.fromHex(reverter), &reverter_code);
@@ -201,7 +201,7 @@ test "debug_traceCall prestateTracer reports a plain transfer" {
     try node.init(null);
     defer node.deinit();
     const funds = try node.rt.getBalance(try primitives.Address.fromHex(sender));
-    const coinbase = "0x" ++ "00" ** 19 ++ "c0";
+    const coinbase = "0x" ++ (std.mem.asBytes(&@as([19][2]u8, @splat("00".*)))) ++ "c0";
     node.rt.setCoinbase(try primitives.Address.fromHex(coinbase));
     try node.rt.mineBlocks(1, 0);
     const transfer = ",\"to\":\"" ++ recipient ++ "\",\"value\":\"0x1\"";
@@ -265,7 +265,7 @@ test "debug_traceCall prestateTracer reports an SSTORE with pre and post slots" 
     const overwrite = try traceCall(&node, store, prestate_diff);
     defer overwrite.deinit();
     const overwritten = try result(overwrite);
-    try expectString(overwritten, &.{ "pre", parent, "storage", slot0 }, "0x" ++ "00" ** 31 ++ "05");
+    try expectString(overwritten, &.{ "pre", parent, "storage", slot0 }, "0x" ++ (std.mem.asBytes(&@as([31][2]u8, @splat("00".*)))) ++ "05");
     try expectString(overwritten, &.{ "post", parent, "storage", slot0 }, word42);
 }
 

@@ -74,8 +74,8 @@ pub const Leaves = struct {
     /// Index range of the leaves whose key starts with `nibbles`.
     pub fn prefixSpan(self: *const Leaves, nibbles: []const u8) Span {
         std.debug.assert(nibbles.len <= 64);
-        var low = [_]u8{0x00} ** 32;
-        var high = [_]u8{0xff} ** 32;
+        var low = @as([32]u8, @splat(0x00));
+        var high = @as([32]u8, @splat(0xff));
         for (nibbles, 0..) |nibble, index| {
             const shift: u3 = if (index % 2 == 0) 4 else 0;
             const mask = ~(@as(u8, 0x0f) << shift);
@@ -175,7 +175,7 @@ pub const Store = struct {
 };
 
 fn keyOf(byte: u8, last: u8) [32]u8 {
-    var key = [_]u8{byte} ** 32;
+    var key = @as([32]u8, @splat(byte));
     key[31] = last;
     return key;
 }
@@ -204,7 +204,7 @@ test "p2p snap store: sorted leaves, prefix spans and removal" {
 
     var all_ff = Leaves{};
     defer all_ff.deinit(allocator);
-    try all_ff.put(allocator, [_]u8{0xff} ** 32, "z");
+    try all_ff.put(allocator, @as([32]u8, @splat(0xff)), "z");
     try std.testing.expectEqual(Span{ .start = 0, .end = 1 }, all_ff.prefixSpan(&.{ 0xf, 0xf }));
 }
 

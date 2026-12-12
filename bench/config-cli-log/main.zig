@@ -2,10 +2,10 @@ const std = @import("std");
 const zevm = @import("zevm");
 const harness = @import("harness");
 
-pub fn main() !void {
+pub fn main(init: std.process.Init.Minimal) !void {
     const allocator = std.heap.smp_allocator;
 
-    const cfg = try harness.parseArgs(allocator, "config-cli-log");
+    const cfg = try harness.parseArgs(allocator, init.args, "config-cli-log");
     var runner = harness.Runner.init(allocator, cfg);
     defer runner.deinit();
 

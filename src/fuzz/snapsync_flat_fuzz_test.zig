@@ -2,6 +2,7 @@
 //! `snapsync/flat_sink.zig`, `p2p/snap_trie.zig`, `p2p/snap_messages.zig`,
 //! `p2p/snap_account.zig`, and `p2p/snap_flat_serve.zig`.
 const std = @import("std");
+const byte_input = @import("byte_input.zig");
 const kv_mod = @import("../platform/kv.zig");
 const flat = @import("../flat/root.zig");
 const pathtrie = @import("../pathtrie/root.zig");
@@ -26,7 +27,7 @@ pub fn runSnapCursor(_: std.mem.Allocator, input: []const u8) !void {
         try std.testing.expectEqualSlices(u8, input, &enc);
     }
 
-    var hash = [_]u8{0} ** 32;
+    var hash = @as([32]u8, @splat(0));
     for (&hash, 0..) |*dst, i| dst.* = if (input.len > 0) input[i % input.len] else 0;
     const cur = snapsync.SnapCursor{
         .pivot_number = if (input.len > 0) input[0] else 0,
@@ -59,7 +60,7 @@ pub fn runFlatSnapSinkMultiAccount(allocator: std.mem.Allocator, input: []const 
 
     for (0..n_accts) |i| {
         const seed = if (input.len > 0) input[(1 + i) % input.len] else @as(u8, @intCast(i + 1));
-        var addr = [_]u8{0} ** 20;
+        var addr = @as([20]u8, @splat(0));
         addr[0] = @intCast(i + 1);
         addr[19] = seed;
         const ah = flat.keys.accountHash(addr);
@@ -102,7 +103,7 @@ pub fn runFlatSnapSinkMultiAccount(allocator: std.mem.Allocator, input: []const 
     defer oracle_trie.deinit();
     const expected_root = try pathtrie.applyMutations(allocator, oracle_trie.store(), trie_muts[0..n_accts]);
 
-    const pivot_hash = [_]u8{0x77} ** 32;
+    const pivot_hash = @as([32]u8, @splat(0x77));
     try sink.writeAccountRange(leaves[0..n_accts], .{
         .pivot_number = 99,
         .pivot_hash = pivot_hash,
@@ -116,8 +117,8 @@ pub fn runFlatSnapSinkMultiAccount(allocator: std.mem.Allocator, input: []const 
     try std.testing.expectError(error.StateRootMismatch, sink.verifyAndAdoptPivot(99, pivot_hash, bad_root, false));
 
     // Clear trie_accounts after failed attempt and verify true root succeeds!
-    try mem.backend().deleteRange(.trie_accounts, &.{}, &([_]u8{0xff} ** 33));
-    try mem.backend().deleteRange(.trie_storage, &.{}, &([_]u8{0xff} ** 65));
+    try mem.backend().deleteRange(.trie_accounts, &.{}, &(@as([33]u8, @splat(0xff))));
+    try mem.backend().deleteRange(.trie_storage, &.{}, &(@as([65]u8, @splat(0xff))));
     try sink.verifyAndAdoptPivot(99, pivot_hash, expected_root, true);
     try std.testing.expect((try sink.loadCursor()) == null);
 }
@@ -134,7 +135,7 @@ pub fn runSnapTrieRangeProof(allocator: std.mem.Allocator, input: []const u8) !v
     var leaves: [10]snap_trie.Leaf = undefined;
 
     for (0..count) |i| {
-        keys_arr[i] = [_]u8{0} ** 32;
+        keys_arr[i] = @as([32]u8, @splat(0));
         keys_arr[i][0] = @intCast(i * 17 + 1);
         keys_arr[i][31] = input[i % input.len];
         const vlen: usize = 1 + (input[(1 + i) % input.len] % 12);
@@ -229,8 +230,8 @@ pub fn runSnapAccountCodec(allocator: std.mem.Allocator, input: []const u8) !voi
     const acc = snap_account.Account{
         .nonce = input[0],
         .balance = (@as(u256, input[1]) << 8) | input[2],
-        .storage_root = if ((input[3] & 1) == 0) snap_account.empty_storage_root else [_]u8{input[3]} ** 32,
-        .code_hash = if ((input[3] & 2) == 0) snap_account.empty_code_hash else [_]u8{input[3] ^ 0xff} ** 32,
+        .storage_root = if ((input[3] & 1) == 0) snap_account.empty_storage_root else @as([32]u8, @splat(input[3])),
+        .code_hash = if ((input[3] & 2) == 0) snap_account.empty_code_hash else @as([32]u8, @splat(input[3] ^ 0xff)),
     };
     const slim = try snap_account.encodeSlim(allocator, acc);
     defer allocator.free(slim);
@@ -274,15 +275,15 @@ pub fn runSnapFlatServe(allocator: std.mem.Allocator, input: []const u8) !void {
 // ---------------------------------------------------------------------------
 
 test "fuzz: snapsync SnapCursor encode/decode round-trip and corruption rejection" {
-    try std.testing.fuzz({}, struct {
+    try byte_input.fuzz({}, struct {
         fn f(_: void, input: []const u8) !void {
             try runSnapCursor(std.testing.allocator, input);
         }
-    }.f, .{ .corpus = &.{ "", "\x00" ** 105, "\x01" ** 105 } });
+    }.f, .{ .corpus = &.{ "", (&@as([105]u8, @splat("\x00"[0]))), (&@as([105]u8, @splat("\x01"[0]))) } });
 }
 
 test "fuzz: snapsync FlatSnapSink multi-account range write, verifyAndAdoptPivot, and root mismatch rejection" {
-    try std.testing.fuzz({}, struct {
+    try byte_input.fuzz({}, struct {
         fn f(_: void, input: []const u8) !void {
             try runFlatSnapSinkMultiAccount(std.testing.allocator, input);
         }
@@ -290,7 +291,7 @@ test "fuzz: snapsync FlatSnapSink multi-account range write, verifyAndAdoptPivot
 }
 
 test "fuzz: snapsync snap_trie root and range proof verifyRange agree with PathTrie and reject mutations" {
-    try std.testing.fuzz({}, struct {
+    try byte_input.fuzz({}, struct {
         fn f(_: void, input: []const u8) !void {
             try runSnapTrieRangeProof(std.testing.allocator, input);
         }
@@ -298,7 +299,7 @@ test "fuzz: snapsync snap_trie root and range proof verifyRange agree with PathT
 }
 
 test "fuzz: snapsync snap_messages GetAccountRange/AccountRange/StorageRanges/ByteCodes/TrieNodes decode safety" {
-    try std.testing.fuzz({}, struct {
+    try byte_input.fuzz({}, struct {
         fn f(_: void, input: []const u8) !void {
             try runSnapMessagesDecode(std.testing.allocator, input);
         }
@@ -306,7 +307,7 @@ test "fuzz: snapsync snap_messages GetAccountRange/AccountRange/StorageRanges/By
 }
 
 test "fuzz: snapsync snap_account slim and full RLP codecs round-trip and reject malformed bodies" {
-    try std.testing.fuzz({}, struct {
+    try byte_input.fuzz({}, struct {
         fn f(_: void, input: []const u8) !void {
             try runSnapAccountCodec(std.testing.allocator, input);
         }
@@ -314,7 +315,7 @@ test "fuzz: snapsync snap_account slim and full RLP codecs round-trip and reject
 }
 
 test "fuzz: snapsync snap_flat_serve handles arbitrary GetAccountRange/StorageRanges/ByteCodes/TrieNodes safely" {
-    try std.testing.fuzz({}, struct {
+    try byte_input.fuzz({}, struct {
         fn f(_: void, input: []const u8) !void {
             try runSnapFlatServe(std.testing.allocator, input);
         }

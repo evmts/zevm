@@ -4,6 +4,10 @@
 //! `builtin.target.cpu.arch == .wasm32` feature-disabling branches.
 const std = @import("std");
 
+fn io() std.Io {
+    return std.Io.Threaded.global_single_threaded.io();
+}
+
 const pure_modules = [_][]const u8{
     "src/platform/clock.zig",
     "src/platform/http.zig",
@@ -77,7 +81,7 @@ const forbidden_direct_os_io = [_][]const u8{
 };
 
 pub fn main() !void {
-    var gpa = std.heap.GeneralPurposeAllocator(.{}){};
+    var gpa = std.heap.DebugAllocator(.{}).init;
     defer _ = gpa.deinit();
     const allocator = gpa.allocator();
 
@@ -107,16 +111,16 @@ fn checkDir(
     dir_path: []const u8,
     forbidden: []const []const u8,
 ) !usize {
-    var dir = std.fs.cwd().openDir(dir_path, .{ .iterate = true }) catch |err| switch (err) {
+    var dir = std.Io.Dir.cwd().openDir(io(), dir_path, .{ .iterate = true }) catch |err| switch (err) {
         error.FileNotFound => return 0,
         else => return err,
     };
-    defer dir.close();
+    defer dir.close(io());
 
     var walker = try dir.walk(allocator);
     defer walker.deinit();
     var violations: usize = 0;
-    while (try walker.next()) |entry| {
+    while (try walker.next(io())) |entry| {
         if (entry.kind != .file or !std.mem.endsWith(u8, entry.path, ".zig")) continue;
         const full = try std.fs.path.join(allocator, &.{ dir_path, entry.path });
         defer allocator.free(full);
@@ -130,17 +134,17 @@ fn checkFile(
     path: []const u8,
     forbidden: []const []const u8,
 ) !usize {
-    const content = try std.fs.cwd().readFileAlloc(allocator, path, 4 * 1024 * 1024);
+    const content = try std.Io.Dir.cwd().readFileAlloc(io(), path, allocator, .limited(4 * 1024 * 1024));
     defer allocator.free(content);
 
     var violations: usize = 0;
     var lines = std.mem.splitScalar(u8, content, '\n');
     var line_no: usize = 1;
     while (lines.next()) |line| : (line_no += 1) {
-        const trimmed = std.mem.trimLeft(u8, line, " \t");
+        const trimmed = std.mem.trimStart(u8, line, " \t");
         if (std.mem.startsWith(u8, trimmed, "//")) continue;
         for (forbidden) |needle| {
-            if (std.mem.indexOf(u8, trimmed, needle) != null) {
+            if (std.mem.find(u8, trimmed, needle) != null) {
                 std.debug.print("PURITY VIOLATION {s}:{}: forbidden '{s}'\n", .{ path, line_no, needle });
                 violations += 1;
             }

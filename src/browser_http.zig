@@ -150,7 +150,7 @@ test "browser HTTP replay sends one request per step and preserves ordered POST 
 
     try std.testing.expectError(error.TransportUnavailable, transport.send(allocator, first));
     try std.testing.expectError(error.TransportUnavailable, transport.send(allocator, second));
-    try std.testing.expect(std.mem.indexOf(u8, replay.pending.?.json, "first") != null);
+    try std.testing.expect(std.mem.find(u8, replay.pending.?.json, "first") != null);
     try replay.respond(503, "[]", "unavailable");
     var response = try transport.send(allocator, first);
     defer response.deinit(allocator);

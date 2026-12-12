@@ -1,4 +1,5 @@
 const std = @import("std");
+const byte_input = @import("byte_input.zig");
 const primitives = @import("primitives");
 const state_manager = @import("state-manager");
 const cli = @import("../cli.zig");
@@ -112,7 +113,7 @@ fn fuzzCliParse(_: void, input: []const u8) anyerror!void {
 
 test "fuzz: CLI flag parser and config resolver on arbitrary token streams" {
     try fuzzCliParse({}, "");
-    try std.testing.fuzz({}, fuzzCliParse, .{ .corpus = &.{
+    try byte_input.fuzz({}, fuzzCliParse, .{ .corpus = &.{
         "\x81\x07trusted\x83\x048545\x86\x0531337",
         "\x81\x05light\x94\x07mainnet\x95\x12http://127.0.0.1:1",
         "\x8d\x08interval\x8e\x0212",
@@ -130,8 +131,8 @@ fn fuzzConfigJson(_: void, input: []const u8) anyerror!void {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    try tmp.dir.writeFile(.{ .sub_path = "config.json", .data = input });
-    const full_path = try tmp.dir.realpathAlloc(allocator, "config.json");
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "config.json", .data = input });
+    const full_path = try tmp.dir.realPathFileAlloc(std.testing.io, "config.json", allocator);
     defer allocator.free(full_path);
 
     var diagnostics = config.LoadDiagnostics{};
@@ -150,7 +151,7 @@ fn fuzzConfigJson(_: void, input: []const u8) anyerror!void {
 
 test "fuzz: config.loadWithDiagnostics JSON schema and validation on arbitrary bytes" {
     try fuzzConfigJson({}, "");
-    try std.testing.fuzz({}, fuzzConfigJson, .{ .corpus = &.{
+    try byte_input.fuzz({}, fuzzConfigJson, .{ .corpus = &.{
         "{",
         "{}",
         "{\"mode\":\"trusted\"}",
@@ -182,7 +183,7 @@ fn fuzzGenesisAllocJson(_: void, input: []const u8) anyerror!void {
 
 test "fuzz: genesis_alloc.loadGenesisJson on arbitrary JSON payloads" {
     try fuzzGenesisAllocJson({}, "");
-    try std.testing.fuzz({}, fuzzGenesisAllocJson, .{ .corpus = &.{
+    try byte_input.fuzz({}, fuzzGenesisAllocJson, .{ .corpus = &.{
         "{}",
         "{\"alloc\":{}}",
         "{\"gasLimit\":\"0x1c9c380\",\"timestamp\":\"0x0\",\"baseFeePerGas\":\"0x3b9aca00\",\"alloc\":{\"0x0000000000000000000000000000000000000001\":{\"balance\":\"0x100\",\"nonce\":\"0x1\",\"code\":\"0x6000\",\"storage\":{\"0x01\":\"0x02\"}}}}",
@@ -199,8 +200,8 @@ fn fuzzCheckpointBytes(_: void, input: []const u8) anyerror!void {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    try tmp.dir.writeFile(.{ .sub_path = "checkpoint", .data = input });
-    const dir_path = try tmp.dir.realpathAlloc(allocator, ".");
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "checkpoint", .data = input });
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir_path);
 
     try std.testing.expect(checkpoint.checkpointExists(dir_path));
@@ -219,12 +220,12 @@ fn fuzzCheckpointBytes(_: void, input: []const u8) anyerror!void {
 
 test "fuzz: checkpoint.loadCheckpoint and saveCheckpoint round-trip on arbitrary bytes" {
     try fuzzCheckpointBytes({}, "");
-    try std.testing.fuzz({}, fuzzCheckpointBytes, .{ .corpus = &.{
+    try byte_input.fuzz({}, fuzzCheckpointBytes, .{ .corpus = &.{
         "0000000000000000000000000000000000000000000000000000000000000000",
         "  deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef \n",
         "0x0000000000000000000000000000000000000000000000000000000000000000",
         "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz",
-        "a" ** 1025,
+        (&@as([1025]u8, @splat("a"[0]))),
     } });
 }
 
@@ -270,11 +271,11 @@ test "property: genesis premine state root agrees with Database trie and is orde
 }
 
 fn hardforkRank(fork: primitives.Hardfork) u8 {
-    return @intFromEnum(fork);
+    return @backingInt(fork);
 }
 
 fn fuzzHardforkSchedule(_: void, input: []const u8) anyerror!void {
-    var buf = [_]u8{0} ** 40;
+    var buf = @as([40]u8, @splat(0));
     const len = @min(buf.len, input.len);
     @memcpy(buf[0..len], input[0..len]);
 
@@ -307,9 +308,9 @@ fn fuzzHardforkSchedule(_: void, input: []const u8) anyerror!void {
 }
 
 test "fuzz: hardfork schedule monotonicity across full u64 block and timestamp domain" {
-    try std.testing.fuzz({}, fuzzHardforkSchedule, .{ .corpus = &.{
-        &([_]u8{0} ** 40),
-        &([_]u8{0xff} ** 40),
+    try byte_input.fuzz({}, fuzzHardforkSchedule, .{ .corpus = &.{
+        &(@as([40]u8, @splat(0))),
+        &(@as([40]u8, @splat(0xff))),
         "\x00\x00\x00\x00\x00\x00\x00\x00\xff\xff\xff\xff\xff\xff\xff\xff\x00\x00\x00\x00\x00\x00\x00\x00\xff\xff\xff\xff\xff\xff\xff\xff\x01\x00\x00\x00\x0c\x00\x00\x00",
     } });
 }
@@ -330,7 +331,7 @@ fn fuzzBlockSpec(_: void, input: []const u8) anyerror!void {
 }
 
 test "fuzz: block_spec.resolveBlockNumber on arbitrary JSON values" {
-    try std.testing.fuzz({}, fuzzBlockSpec, .{ .corpus = &.{
+    try byte_input.fuzz({}, fuzzBlockSpec, .{ .corpus = &.{
         "\"latest\"",
         "\"pending\"",
         "\"earliest\"",

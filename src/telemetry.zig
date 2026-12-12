@@ -9,6 +9,7 @@
 //! and `system_calls_*_ns` (it is a sub-timing breakdown, not disjoint from `evm_exec_ns`).
 
 const std = @import("std");
+const native_io = @import("platform/native/io.zig");
 const builtin = @import("builtin");
 const platform_clock = @import("platform/clock.zig");
 
@@ -144,7 +145,7 @@ pub const RpcMethodStats = struct {
     dispatch_ns: u64 = 0,
     serialize_ns: u64 = 0,
     /// Log2 latency histogram in nanoseconds: bucket i covers [2^i, 2^(i+1)) ns up to 2^63 ns.
-    buckets: [HIST_BUCKETS]u64 = [_]u64{0} ** HIST_BUCKETS,
+    buckets: [HIST_BUCKETS]u64 = @as([HIST_BUCKETS]u64, @splat(0)),
 
     pub fn methodName(self: *const RpcMethodStats) []const u8 {
         return self.name_buf[0..self.name_len];
@@ -207,7 +208,7 @@ var log_blocks_flag = std.atomic.Value(bool).init(false);
 var start_ns_ref: if (has_u64_atomics) std.atomic.Value(i64) else i64 = if (has_u64_atomics) std.atomic.Value(i64).init(0) else 0;
 var wall_origin_ns: if (has_u64_atomics) std.atomic.Value(u64) else u64 = if (has_u64_atomics) std.atomic.Value(u64).init(0) else 0;
 var trace_seed: if (has_u64_atomics) std.atomic.Value(u64) else u64 = if (has_u64_atomics) std.atomic.Value(u64).init(0) else 0;
-var clock_mutex: std.Thread.Mutex = .{};
+var clock_mutex: native_io.Mutex = .{};
 var injected_clock: ?platform_clock.Clock = null;
 var has_injected_clock = std.atomic.Value(bool).init(false);
 
@@ -229,7 +230,8 @@ pub fn processTraceSeed() u64 {
     }
     const existing = trace_seed.load(.acquire);
     if (existing != 0) return existing;
-    var fresh = std.crypto.random.int(u64);
+    var fresh: u64 = undefined;
+    native_io.handle().random(std.mem.asBytes(&fresh));
     if (fresh == 0) fresh = 1;
     if (trace_seed.cmpxchgStrong(0, fresh, .acq_rel, .acquire)) |winner| {
         return winner;
@@ -276,7 +278,7 @@ pub fn setClock(clock: ?platform_clock.Clock) void {
 }
 
 const Registry = struct {
-    mutex: std.Thread.Mutex = .{},
+    mutex: native_io.Mutex = .{},
     blocks: [MAX_RECENT_BLOCKS]BlockStageProfile = undefined,
     block_head: usize = 0,
     block_count: usize = 0,
@@ -308,7 +310,7 @@ pub inline fn isEnabled() bool {
 
 fn currentWallUnixNs() u64 {
     if (builtin.os.tag == .wasi or builtin.target.cpu.arch.isWasm()) return 0;
-    const ts = std.time.nanoTimestamp();
+    const ts = native_io.nanoTimestamp();
     return if (ts > 0) @intCast(@min(ts, std.math.maxInt(u64))) else 0;
 }
 
@@ -348,7 +350,7 @@ pub fn setTraceFilePath(path: []const u8) void {
 
 pub fn initFromEnv() void {
     if (builtin.os.tag == .wasi or builtin.target.cpu.arch.isWasm()) return;
-    if (std.posix.getenv(PROFILE_ENV_VAR)) |val| {
+    if (native_io.getenv(PROFILE_ENV_VAR)) |val| {
         if (val.len > 0 and !std.mem.eql(u8, val, "0") and !std.ascii.eqlIgnoreCase(val, "false")) {
             setEnabled(true);
             if (std.ascii.eqlIgnoreCase(val, "log") or std.ascii.eqlIgnoreCase(val, "stderr")) {
@@ -356,10 +358,10 @@ pub fn initFromEnv() void {
             }
         }
     }
-    if (std.posix.getenv(TRACE_FILE_ENV_VAR)) |path| {
+    if (native_io.getenv(TRACE_FILE_ENV_VAR)) |path| {
         if (path.len > 0) setTraceFilePath(path);
     }
-    if (std.posix.getenv(OTLP_ENDPOINT_ENV_VAR)) |ep| {
+    if (native_io.getenv(OTLP_ENDPOINT_ENV_VAR)) |ep| {
         if (ep.len > 0) setEnabled(true);
     }
 }
@@ -385,11 +387,7 @@ pub inline fn nowNs() i128 {
         if (injected_clock) |c| return c.nowMonotonicNs();
     }
     if (builtin.os.tag == .wasi or builtin.target.cpu.arch.isWasm()) return 0;
-    if (comptime builtin.os.tag == .linux or builtin.os.tag == .macos) {
-        const ts = std.posix.clock_gettime(.MONOTONIC) catch return std.time.nanoTimestamp();
-        return @as(i128, ts.sec) * std.time.ns_per_s + ts.nsec;
-    }
-    return std.time.nanoTimestamp();
+    return std.Io.Clock.awake.now(native_io.handle()).nanoseconds;
 }
 
 pub inline fn elapsedNs(start: i128) u64 {
@@ -594,7 +592,7 @@ fn logBlockProfileStderr(profile: BlockStageProfile) void {
             profile.evm_instances_reused + profile.evm_instances_created,
         },
     ) catch return;
-    std.fs.File.stderr().writeAll(line) catch return;
+    std.Io.File.stderr().writeStreamingAll(native_io.handle(), line) catch return;
 }
 
 /// Sanitizes an arbitrary RPC method name to safe ASCII label characters `[A-Za-z0-9_.:/-]`.
@@ -705,9 +703,9 @@ pub fn exportSnapshotJson(allocator: std.mem.Allocator) ![]u8 {
         }
     }
 
-    var out = std.ArrayList(u8){};
-    errdefer out.deinit(allocator);
-    const w = out.writer(allocator);
+    var out: std.Io.Writer.Allocating = .init(allocator);
+    defer out.deinit();
+    const w = &out.writer;
 
     try w.print("{{\"enabled\":{},\"totalBlocksRecorded\":{},", .{
         snap.enabled,
@@ -732,7 +730,7 @@ pub fn exportSnapshotJson(allocator: std.mem.Allocator) ![]u8 {
         try writeRpcMethodJson(w, m);
     }
     try w.writeAll("}}");
-    return out.toOwnedSlice(allocator);
+    return out.toOwnedSlice();
 }
 
 fn writeRpcMethodJson(w: anytype, m: *const RpcMethodStats) !void {
@@ -816,9 +814,9 @@ pub fn exportChromeTraceJson(allocator: std.mem.Allocator) ![]u8 {
     defer allocator.destroy(snap);
     copyTraceSnapshot(snap);
 
-    var out = std.ArrayList(u8){};
-    errdefer out.deinit(allocator);
-    const w = out.writer(allocator);
+    var out: std.Io.Writer.Allocating = .init(allocator);
+    defer out.deinit();
+    const w = &out.writer;
 
     try w.writeAll("{\"traceEvents\":[");
     for (0..snap.trace_count) |i| {
@@ -844,7 +842,7 @@ pub fn exportChromeTraceJson(allocator: std.mem.Allocator) ![]u8 {
         );
     }
     try w.writeAll("]}");
-    return out.toOwnedSlice(allocator);
+    return out.toOwnedSlice();
 }
 
 /// Lightweight mutex-synchronized snapshot for Prometheus `/metrics` scrapes (no trace ring copy).
@@ -947,17 +945,20 @@ pub fn flushTraceFileIfConfigured(allocator: std.mem.Allocator) void {
 /// Writes `data` to an exclusively created `0600` sibling file and atomically renames it into `path`,
 /// guaranteeing strict `0600` permissions even when replacing a pre-existing looser-mode file.
 pub fn writeFileAtomic0600(allocator: std.mem.Allocator, path: []const u8, data: []const u8) !void {
-    const nonce = std.crypto.random.int(u64);
+    const io = native_io.handle();
+    var nonce: u64 = undefined;
+    try io.randomSecure(std.mem.asBytes(&nonce));
     const tmp_path = try std.fmt.allocPrint(allocator, "{s}.tmp.{x:0>16}", .{ path, nonce });
     defer allocator.free(tmp_path);
 
-    const file = try std.fs.cwd().createFile(tmp_path, .{ .exclusive = true, .mode = 0o600 });
-    errdefer std.fs.cwd().deleteFile(tmp_path) catch |err| reportTraceFlushError(tmp_path, err);
+    const cwd = std.Io.Dir.cwd();
+    const file = try cwd.createFile(io, tmp_path, .{ .exclusive = true, .permissions = .fromMode(0o600) });
+    errdefer cwd.deleteFile(io, tmp_path) catch |err| reportTraceFlushError(tmp_path, err);
     {
-        defer file.close();
-        try file.writeAll(data);
+        defer file.close(io);
+        try file.writeStreamingAll(io, data);
     }
-    try std.fs.cwd().rename(tmp_path, path);
+    try cwd.rename(tmp_path, cwd, path, io);
 }
 
 fn reportTraceFlushError(path: []const u8, err: anyerror) void {
@@ -966,7 +967,7 @@ fn reportTraceFlushError(path: []const u8, err: anyerror) void {
         path,
         @errorName(err),
     }) catch return;
-    std.fs.File.stderr().writeAll(msg) catch return;
+    std.Io.File.stderr().writeStreamingAll(native_io.handle(), msg) catch return;
 }
 
 test "telemetry: child stage spans, RPC spans, lifetime monotonicity, and multi-second percentiles" {
@@ -1031,13 +1032,13 @@ test "telemetry: child stage spans, RPC spans, lifetime monotonicity, and multi-
     // Verify atomic 0600 trace file flush replaces a looser-mode file cleanly.
     var tmp_dir = std.testing.tmpDir(.{});
     defer tmp_dir.cleanup();
-    const pre = try tmp_dir.dir.createFile("trace.json", .{ .mode = 0o644 });
-    pre.close();
-    const trace_path = try tmp_dir.dir.realpathAlloc(allocator, "trace.json");
+    const pre = try tmp_dir.dir.createFile(std.testing.io, "trace.json", .{ .permissions = .fromMode(0o644) });
+    pre.close(std.testing.io);
+    const trace_path = try tmp_dir.dir.realPathFileAlloc(std.testing.io, "trace.json", allocator);
     defer allocator.free(trace_path);
     setTraceFilePath(trace_path);
     defer setTraceFilePath("");
     flushTraceFileIfConfigured(allocator);
-    const st = try std.fs.cwd().statFile(trace_path);
-    try std.testing.expectEqual(@as(std.fs.File.Mode, 0o600), st.mode & 0o777);
+    const st = try std.Io.Dir.cwd().statFile(std.testing.io, trace_path, .{});
+    try std.testing.expectEqual(@as(std.posix.mode_t, 0o600), st.permissions.toMode() & 0o777);
 }

@@ -46,8 +46,8 @@ test "save overwrites existing checkpoint" {
     const dir_path = try testDirPath(std.testing.allocator, &tmp_dir);
     defer std.testing.allocator.free(dir_path);
 
-    const first: [32]u8 = [_]u8{0x11} ** 32;
-    const second: [32]u8 = [_]u8{0xEE} ** 32;
+    const first: [32]u8 = @as([32]u8, @splat(0x11));
+    const second: [32]u8 = @as([32]u8, @splat(0xEE));
 
     try checkpoint.saveCheckpoint(std.testing.allocator, dir_path, first);
     try checkpoint.saveCheckpoint(std.testing.allocator, dir_path, second);

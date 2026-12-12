@@ -16,6 +16,9 @@
 //! This is a native module: it owns sockets and threads. The runtime only
 //! sees the atomics above, so core code stays free of OS IO.
 const std = @import("std");
+const entropy = @import("entropy.zig");
+const native_net = @import("../platform/native/net.zig");
+const native_io = @import("../platform/native/io.zig");
 const rlpx = @import("rlpx.zig");
 const enode = @import("enode.zig");
 const eth68 = @import("eth68.zig");
@@ -77,17 +80,17 @@ pub const Service = struct {
     rt: *runtime_mod.NodeRuntime,
     config: Config,
     handlers: dispatcher.HandlerRegistry = .{},
-    server: std.net.Server,
+    server: native_net.Server,
     udp: ?discv4.Service = null,
     peers: std.ArrayListUnmanaged(*peer_mod.Peer) = .empty,
-    peers_mutex: std.Thread.Mutex = .{},
+    peers_mutex: native_io.Mutex = .{},
     stop_requested: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     accept_thread: ?std.Thread = null,
     announce_thread: ?std.Thread = null,
     discovery_thread: ?std.Thread = null,
-    dial_threads: [dial_worker_count]?std.Thread = .{null} ** dial_worker_count,
+    dial_threads: [dial_worker_count]?std.Thread = @splat(null),
     snap_thread: ?std.Thread = null,
-    dial_mutex: std.Thread.Mutex = .{},
+    dial_mutex: native_io.Mutex = .{},
     dial_queue: std.ArrayListUnmanaged(enode.Enode) = .empty,
     enode_text: []u8 = &.{},
     downloader: *downloader_mod.Downloader = undefined,
@@ -106,7 +109,7 @@ pub const Service = struct {
     pub fn start(allocator: std.mem.Allocator, rt: *runtime_mod.NodeRuntime, config: Config) !*Service {
         const self = try allocator.create(Service);
         errdefer allocator.destroy(self);
-        const address = std.net.Address.initIp4(config.listen_ip, config.port);
+        const address = native_net.Address.initIp4(config.listen_ip, config.port);
         // Own the bootnode list: the discovery thread reads it after `start` returns.
         var owned_config = config;
         owned_config.bootnodes = try allocator.dupe(enode.Enode, config.bootnodes);
@@ -132,7 +135,7 @@ pub const Service = struct {
         dispatch_wiring.install(&self.handlers, rt);
         const bound_port = self.listenPort();
         if (config.discovery) {
-            const udp_address = std.net.Address.initIp4(config.listen_ip, bound_port);
+            const udp_address = native_net.Address.initIp4(config.listen_ip, bound_port);
             self.udp = try discv4.Service.bind(allocator, config.node_key.private_key, udp_address);
         }
         errdefer if (self.udp) |*udp| udp.deinit();
@@ -175,8 +178,8 @@ pub const Service = struct {
 
     /// Wakes the blocking accept() with a throwaway connection to the listener.
     fn wakeAccept(self: *const Service) void {
-        const address = std.net.Address.initIp4(advertisedIp(self.config.listen_ip), self.listenPort());
-        if (std.net.tcpConnectToAddress(address)) |stream| {
+        const address = native_net.Address.initIp4(advertisedIp(self.config.listen_ip), self.listenPort());
+        if (native_net.tcpConnectToAddress(address)) |stream| {
             stream.close();
         } else |err| log.debug(.p2p, "accept_wake_failed error={s}", .{@errorName(err)});
     }
@@ -293,7 +296,7 @@ pub const Service = struct {
         self.peers_mutex.lock();
         defer self.peers_mutex.unlock();
         const until = self.bans.get(pubkey) orelse return false;
-        if (until > std.time.milliTimestamp()) return true;
+        if (until > native_io.milliTimestamp()) return true;
         _ = self.bans.remove(pubkey);
         return false;
     }
@@ -362,8 +365,10 @@ pub const Service = struct {
         if (self.isConnected(node.pubkey)) return;
         if (self.isBanned(node.pubkey)) return error.PeerBanned;
         if (self.peerCount() >= self.config.max_peers) return error.TooManyPeers;
-        const address = std.net.Address.initIp4(node.ip, node.tcp_port);
-        const conn = try rlpx.Conn.dial(self.allocator, std.crypto.random, address, self.localKey(), node.pubkey);
+        const address = native_net.Address.initIp4(node.ip, node.tcp_port);
+        var generator = try entropy.init();
+        defer entropy.clear(&generator);
+        const conn = try rlpx.Conn.dial(self.allocator, generator.random(), address, self.localKey(), node.pubkey);
         try self.adopt(conn);
     }
 
@@ -459,8 +464,13 @@ pub const Service = struct {
             rlpx.setTimeouts(connection.stream, 5000) catch |err| {
                 log.debug(.p2p, "accept_timeout_failed error={s}", .{@errorName(err)});
             };
-            const random = std.crypto.random;
-            const conn = rlpx.Conn.accept(self.allocator, random, connection.stream, self.localKey()) catch |err| {
+            var generator = entropy.init() catch |err| {
+                log.warn(.p2p, "p2p_inbound_entropy_failed error={s}", .{@errorName(err)});
+                connection.stream.close();
+                continue;
+            };
+            defer entropy.clear(&generator);
+            const conn = rlpx.Conn.accept(self.allocator, generator.random(), connection.stream, self.localKey()) catch |err| {
                 log.info(.p2p, "p2p_inbound_handshake_failed error={s}", .{@errorName(err)});
                 connection.stream.close();
                 continue;
@@ -475,7 +485,7 @@ pub const Service = struct {
         var waited: u64 = 0;
         while (waited < ms) : (waited += 10) {
             if (self.stop_requested.load(.seq_cst)) return false;
-            std.Thread.sleep(10 * std.time.ns_per_ms);
+            native_io.sleep(10 * std.time.ns_per_ms);
         }
         return !self.stop_requested.load(.seq_cst);
     }
@@ -539,7 +549,7 @@ pub const Service = struct {
             self.enqueueDial(node);
         }
 
-        var last_lookup = std.time.milliTimestamp();
+        var last_lookup = native_io.milliTimestamp();
         var tick: u64 = 0;
         while (!self.stop_requested.load(.seq_cst)) {
             const need_snap_peers = self.config.auto_snap and
@@ -554,7 +564,7 @@ pub const Service = struct {
                 };
                 if (ev.kind == .timeout) break;
             }
-            const now = std.time.milliTimestamp();
+            const now = native_io.milliTimestamp();
             self.enqueueRecentNeighbors(&dial_cooldown, now);
             const interval = if (need_snap_peers) fast_discovery_interval_ms else discovery_interval_ms;
             if (now - last_lookup < interval) continue;
@@ -562,7 +572,7 @@ pub const Service = struct {
             tick += 1;
 
             var target: [64]u8 = self.config.node_key.public_key;
-            if (tick % 2 == 0) std.crypto.random.bytes(&target);
+            if (tick % 2 == 0) native_io.handle().random(&target);
             const queried = udp.lookup(target) catch |err| blk: {
                 log.debug(.p2p, "discv4_lookup_failed error={s}", .{@errorName(err)});
                 break :blk @as(usize, 0);
@@ -679,13 +689,13 @@ pub const Service = struct {
                 break :blk cur != null;
             };
             if (!needs_snap) {
-                self.rt.snap_phase.store(@intFromEnum(runtime_mod.NodeRuntime.SnapPhase.synced), .seq_cst);
+                self.rt.snap_phase.store(@backingInt(runtime_mod.NodeRuntime.SnapPhase.synced), .seq_cst);
                 return;
             }
             var snap_ids: [32]u64 = undefined;
             const snap_count = self.link().peers(true, &snap_ids).len;
             if (snap_count == 0) {
-                self.rt.snap_phase.store(@intFromEnum(runtime_mod.NodeRuntime.SnapPhase.waiting_peers), .seq_cst);
+                self.rt.snap_phase.store(@backingInt(runtime_mod.NodeRuntime.SnapPhase.waiting_peers), .seq_cst);
                 continue;
             }
             if (self.rt.chain_id == 1 and snap_count < 4 and peer_wait_ticks < 6) {
@@ -703,7 +713,7 @@ pub const Service = struct {
                 .parallel_workers = workers,
             }) catch |err| {
                 if (self.stop_requested.load(.seq_cst) or err == error.Interrupted) return;
-                self.rt.snap_phase.store(@intFromEnum(runtime_mod.NodeRuntime.SnapPhase.err), .seq_cst);
+                self.rt.snap_phase.store(@backingInt(runtime_mod.NodeRuntime.SnapPhase.err), .seq_cst);
                 log.warn(.p2p, "snap_stream_retry error={s}", .{@errorName(err)});
                 _ = self.sleepUnlessStopped(2_000);
                 continue;

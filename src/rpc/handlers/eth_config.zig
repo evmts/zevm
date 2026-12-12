@@ -106,7 +106,7 @@ pub fn ethConfigValue(
     };
     const future = entries[future_start..];
 
-    var obj = std.json.ObjectMap.init(allocator);
+    var obj: std.json.ObjectMap = .empty;
     errdefer {
         var value = std.json.Value{ .object = obj };
         deinitValue(allocator, &value);
@@ -217,7 +217,7 @@ fn forkConfigValue(
     info: ChainInfo,
     entry: ForkEntry,
 ) !std.json.Value {
-    var obj = std.json.ObjectMap.init(allocator);
+    var obj: std.json.ObjectMap = .empty;
     errdefer {
         var value = std.json.Value{ .object = obj };
         deinitValue(allocator, &value);
@@ -240,7 +240,7 @@ fn forkConfigValue(
 }
 
 fn blobScheduleValue(allocator: std.mem.Allocator, schedule: hardfork_schedule.BlobConfig) !std.json.Value {
-    var obj = std.json.ObjectMap.init(allocator);
+    var obj: std.json.ObjectMap = .empty;
     errdefer {
         var value = std.json.Value{ .object = obj };
         deinitValue(allocator, &value);
@@ -270,7 +270,7 @@ fn addressTableValue(
     fork: primitives.Hardfork,
     deposit_override: ?primitives.Address,
 ) !std.json.Value {
-    var obj = std.json.ObjectMap.init(allocator);
+    var obj: std.json.ObjectMap = .empty;
     errdefer {
         var value = std.json.Value{ .object = obj };
         deinitValue(allocator, &value);
@@ -294,7 +294,7 @@ fn putOwned(obj: *std.json.ObjectMap, allocator: std.mem.Allocator, key: []const
     }
     const owned_key = try allocator.dupe(u8, key);
     errdefer allocator.free(owned_key);
-    try obj.put(owned_key, value);
+    try obj.put(allocator, owned_key, value);
 }
 
 pub fn deinitValue(allocator: std.mem.Allocator, value: *std.json.Value) void {
@@ -306,7 +306,7 @@ pub fn deinitValue(allocator: std.mem.Allocator, value: *std.json.Value) void {
                 allocator.free(entry.key_ptr.*);
                 deinitValue(allocator, entry.value_ptr);
             }
-            object.deinit();
+            object.deinit(allocator);
         },
         else => {},
     }
@@ -404,7 +404,7 @@ test "ethConfigValue omits Prague and Osaka entries before those forks" {
 test "ethConfigValue honors custom deposit_contract_address in ChainConfig" {
     const allocator = std.testing.allocator;
     var config = hardfork_schedule.MAINNET_CHAIN_CONFIG;
-    config.deposit_contract_address = .{ .bytes = [_]u8{0x42} ** 20 };
+    config.deposit_contract_address = .{ .bytes = @as([20]u8, @splat(0x42)) };
 
     var value = try ethConfigValue(allocator, config, mainnetInfo(config.osaka_timestamp));
     defer deinitValue(allocator, &value);

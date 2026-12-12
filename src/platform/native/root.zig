@@ -83,3 +83,5 @@ test {
         _ = @import("scheduler.zig");
     }
 }
+
+pub const io = @import("io.zig");

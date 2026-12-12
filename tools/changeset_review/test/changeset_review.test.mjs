@@ -4,6 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { runInNewContext } from "node:vm";
 import { runCli } from "../cli.mjs";
 import { analyzeSourceMetrics, buildRepoImportGraph, computeBlastRadius, computeFunctionDiff, scanDiffHazards } from "../lib/code_analysis.mjs";
 import { collectChangesetTelemetry } from "../lib/collect.mjs";
@@ -298,6 +299,38 @@ test("end-to-end collection, synthesis, HTML, Markdown, and Factory feed work on
   } finally {
     fixture.cleanup();
   }
+});
+
+test("large review HTML loads its exact inline payload before the client runs", async () => {
+  const { config } = loadReviewConfig(REPO_ROOT);
+  const telemetry = {
+    configMeta: { path: ".smithers/review.config.json" },
+    vcs: { base: { shortSha: "abc" }, head: { shortSha: "def" } },
+    risk: { verdict: { label: "Low" }, composite: 1 },
+    history: { analyzedCommits: 1 },
+    files: [{ path: "src/example.zig", hunks: [{ lines: [{ type: "ctx", oldLine: 4, newLine: 4, text: "context" }] }] }],
+  };
+  const narrative = { executive: { headline: "Review", tldr: "Test review" } };
+  const markdown = "Markdown summary";
+  const smallHtml = renderChangesetReviewHtml(telemetry, narrative, config, markdown);
+  const smallPayload = JSON.parse(smallHtml.match(/<script>window\.__REVIEW_DATA__ = (.*);<\/script>/)[1]);
+
+  const text = "</script><script>é → &\u2028\u2029".repeat(60_000);
+  telemetry.files[0].hunks[0].lines.push({ type: "add", oldLine: null, newLine: 5, text });
+  const html = renderChangesetReviewHtml(telemetry, narrative, config, markdown);
+  assert.ok(Buffer.byteLength(html) < 2 * 1024 * 1024);
+  const script = html.match(/<script>\n(\(async \(\) => \{[\s\S]*?)<\/script>/)[1];
+  assert.ok(!script.includes(text.slice(0, 100)));
+
+  smallPayload.telemetry.files[0].hunks[0].lines.push(["a", null, 5, text]);
+  const window = {};
+  const testClient = "window.renderedData = window.__REVIEW_DATA__;";
+  assert.ok(script.includes(buildClientScript()));
+  await runInNewContext(script.replace(buildClientScript(), testClient), {
+    window, atob, Uint8Array, Blob, DecompressionStream, Response, console,
+  });
+  assert.equal(window.renderedData, window.__REVIEW_DATA__);
+  assert.deepEqual(window.renderedData, smallPayload);
 });
 
 test("buildRepoImportGraph resolves real Zig @import edges inside ZEVM", () => {

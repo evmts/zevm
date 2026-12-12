@@ -20,7 +20,7 @@ const zigFast = CiJob.make("zig-fast", {
   steps: [
     { name: "checkout-native", run: "bash tools/checkout-native.sh" },
     { name: "fetch-zig", run: "zig build --fetch" },
-    { name: "preflight", run: "zig build dependency-preflight -- --zig-version 0.15.2" },
+    { name: "preflight", run: "zig build dependency-preflight -- --zig-version 0.17.1" },
     { name: "verify-fast", run: "zig build verify-fast", timeoutSeconds: 600 },
     { name: "c-and-npm-smoke", run: "zig build c-smoke && zig build npm-smoke", timeoutSeconds: 600 }
   ]

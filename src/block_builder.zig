@@ -1119,7 +1119,7 @@ pub fn validateHeader(
 
     if (atLeast(fork, .paris)) {
         if (header.difficulty != 0) return error.InvalidPostParisDifficulty;
-        if (!std.mem.eql(u8, &header.nonce, &([_]u8{0} ** 8))) return error.InvalidPostParisNonce;
+        if (!std.mem.eql(u8, &header.nonce, &(@as([8]u8, @splat(0))))) return error.InvalidPostParisNonce;
         if (!std.mem.eql(u8, &header.ommers_hash, &primitives.BlockHeader.EMPTY_OMMERS_HASH)) {
             return error.InvalidPostParisOmmersHash;
         }
@@ -1495,7 +1495,7 @@ pub fn pruneEmptyAccounts(
 ) !void {
     var stack_buf: [16]primitives.Address = undefined;
     var stack_len: usize = 0;
-    var heap_list = std.ArrayList(primitives.Address){};
+    var heap_list: std.ArrayList(primitives.Address) = .empty;
     defer heap_list.deinit(allocator);
 
     const recordDelete = struct {
@@ -1650,7 +1650,7 @@ pub fn computeWithdrawalsRoot(
 
 pub fn aggregateLogsBloom(receipts: []const primitives.Receipt.Receipt) [256]u8 {
     const Vec = @Vector(32, u8);
-    var acc: [8]Vec = [_]Vec{@splat(0)} ** 8;
+    var acc: [8]Vec = @as([8]Vec, @splat(@splat(0)));
     for (receipts) |*receipt| {
         inline for (0..8) |chunk| {
             const slice: Vec = receipt.logs_bloom[chunk * 32 ..][0..32].*;
@@ -1828,7 +1828,7 @@ fn systemCallBlockContext() guillotine_mini.BlockContext {
         .block_timestamp = 0,
         .block_difficulty = 0,
         .block_prevrandao = 0,
-        .block_coinbase = primitives.Address{ .bytes = [_]u8{0} ** 20 },
+        .block_coinbase = primitives.Address{ .bytes = @as([20]u8, @splat(0)) },
         .block_gas_limit = SYSTEM_CALL_GAS_LIMIT,
         .block_base_fee = 0,
         .blob_base_fee = 0,
@@ -1959,7 +1959,7 @@ pub fn extractDepositRequestsFrom(
     receipts: []const primitives.Receipt.Receipt,
     deposit_contract_address: primitives.Address,
 ) !?[]u8 {
-    var deposits = std.ArrayList(u8){};
+    var deposits: std.ArrayList(u8) = .empty;
     errdefer deposits.deinit(allocator);
 
     for (receipts) |*receipt| {
@@ -1979,7 +1979,7 @@ pub fn extractDepositRequestsFromLogs(
     logs: []const primitives.EventLog.EventLog,
     deposit_contract_address: primitives.Address,
 ) !?[]u8 {
-    var deposits = std.ArrayList(u8){};
+    var deposits: std.ArrayList(u8) = .empty;
     errdefer deposits.deinit(allocator);
 
     try appendDepositRequests(allocator, &deposits, logs, deposit_contract_address);
@@ -2981,7 +2981,7 @@ pub fn hardforkFromEvm(fork: guillotine_mini.Hardfork) Hardfork {
 }
 
 fn atLeast(fork: Hardfork, minimum: Hardfork) bool {
-    return @intFromEnum(fork) >= @intFromEnum(minimum);
+    return @backingInt(fork) >= @backingInt(minimum);
 }
 
 // ---------------------------------------------------------------------------
@@ -2990,17 +2990,17 @@ fn atLeast(fork: Hardfork, minimum: Hardfork) bool {
 
 fn testReceipt(logs: []const primitives.EventLog.EventLog) primitives.Receipt.Receipt {
     return .{
-        .transaction_hash = [_]u8{0x11} ** 32,
+        .transaction_hash = @as([32]u8, @splat(0x11)),
         .transaction_index = 0,
         .block_hash = primitives.Hash.ZERO,
         .block_number = 1,
-        .sender = primitives.Address{ .bytes = [_]u8{0x01} ++ [_]u8{0} ** 19 },
+        .sender = primitives.Address{ .bytes = [_]u8{0x01} ++ @as([19]u8, @splat(0)) },
         .to = null,
         .cumulative_gas_used = 21_000,
         .gas_used = 21_000,
         .contract_address = null,
         .logs = logs,
-        .logs_bloom = [_]u8{0} ** 256,
+        .logs_bloom = @as([256]u8, @splat(0)),
         .status = .{ .success = true, .gas_used = 21_000 },
         .root = null,
         .effective_gas_price = 1,
@@ -3026,7 +3026,7 @@ fn testLog(address: primitives.Address, topics: []const [32]u8, data: []const u8
 /// A well-formed `DepositEvent` payload whose five fields are filled with
 /// `seed`, `seed + 1`, ... so each one is recognisable in the request.
 fn testDepositEventData(seed: u8) [DEPOSIT_EVENT_DATA_SIZE]u8 {
-    var data = [_]u8{0} ** DEPOSIT_EVENT_DATA_SIZE;
+    var data = @as([DEPOSIT_EVENT_DATA_SIZE]u8, @splat(0));
     const offsets = [_]usize{ 160, 256, 320, 384, 512 };
     const sizes = [_]usize{ 48, 32, 8, 96, 8 };
     for (offsets, sizes, 0..) |offset, size, index| {
@@ -3069,8 +3069,8 @@ test "extractDepositRequests reads deposit contract logs in order and ignores ot
     const first = testDepositEventData(0x10);
     const second = testDepositEventData(0x20);
     const topics = [_][32]u8{DEPOSIT_EVENT_TOPIC};
-    const other_topics = [_][32]u8{[_]u8{0x99} ** 32};
-    const other_address = primitives.Address{ .bytes = [_]u8{0xab} ** 20 };
+    const other_topics = [_][32]u8{@as([32]u8, @splat(0x99))};
+    const other_address = primitives.Address{ .bytes = @as([20]u8, @splat(0xab)) };
 
     const logs_a = [_]primitives.EventLog.EventLog{
         // Same topic from another contract, and another event from the
@@ -3087,7 +3087,7 @@ test "extractDepositRequests reads deposit contract logs in order and ignores ot
     try std.testing.expectEqual(2 * DEPOSIT_REQUEST_SIZE, deposits.len);
 
     // pubkey || withdrawal_credentials || amount || signature || index.
-    const expected_first = [_]u8{0x10} ** 48 ++ [_]u8{0x11} ** 32 ++ [_]u8{0x12} ** 8 ++ [_]u8{0x13} ** 96 ++ [_]u8{0x14} ** 8;
+    const expected_first = @as([48]u8, @splat(0x10)) ++ @as([32]u8, @splat(0x11)) ++ @as([8]u8, @splat(0x12)) ++ @as([96]u8, @splat(0x13)) ++ @as([8]u8, @splat(0x14));
     try std.testing.expectEqualSlices(u8, &expected_first, deposits[0..DEPOSIT_REQUEST_SIZE]);
     try std.testing.expectEqual(@as(u8, 0x20), deposits[DEPOSIT_REQUEST_SIZE]);
     try std.testing.expectEqual(@as(u8, 0x24), deposits[deposits.len - 1]);
@@ -3138,11 +3138,11 @@ test "system calls write nothing when the system address has no code" {
     var sm = try state_manager.StateManager.init(allocator, null);
     defer sm.deinit();
 
-    const funded = primitives.Address{ .bytes = [_]u8{0x01} ++ [_]u8{0} ** 19 };
+    const funded = primitives.Address{ .bytes = [_]u8{0x01} ++ @as([19]u8, @splat(0)) };
     try sm.setBalance(funded, 1);
     const root_before = try computeStateRoot(allocator, &sm);
 
-    const word = [_]u8{0x42} ** 32;
+    const word = @as([32]u8, @splat(0x42));
     try applyBeaconRootsSystemCall(&sm, 8193, word);
     try applyHistoricalBlockHashSystemCall(&sm, 8193, word);
 
@@ -3168,7 +3168,7 @@ test "system calls execute deployed code as SYSTEM_ADDRESS" {
     // mstore8(0, 0xaa); return(0, 1)
     const one_byte = [_]u8{ 0x60, 0xaa, 0x60, 0x00, 0x53, 0x60, 0x01, 0x60, 0x00, 0xf3 };
 
-    const word = [_]u8{0x42} ** 32;
+    const word = @as([32]u8, @splat(0x42));
     try sm.setCode(BEACON_ROOTS_ADDRESS, &store_input);
     try applyBeaconRootsSystemCall(&sm, 8193, word);
     try std.testing.expectEqual(std.mem.readInt(u256, &word, .big), try sm.getStorage(BEACON_ROOTS_ADDRESS, 0));
@@ -3216,8 +3216,8 @@ test "system calls execute deployed code as SYSTEM_ADDRESS" {
 
 test "validateBlock rejects a requests hash that execution does not reproduce" {
     const headers = testHeaders();
-    const claimed = [_]u8{0xaa} ** 32;
-    const other = [_]u8{0xbb} ** 32;
+    const claimed = @as([32]u8, @splat(0xaa));
+    const other = @as([32]u8, @splat(0xbb));
     var input = BlockValidationInput{
         .header = &headers.child,
         .parent_header = &headers.parent,
@@ -3266,18 +3266,18 @@ test "validateBlock checks parent hash, ommers hash, and the Cancun beacon root"
     const allocator = std.testing.allocator;
     const headers = testHeaders();
     var child = headers.child;
-    child.parent_hash = [_]u8{0x01} ** 32;
+    child.parent_hash = @as([32]u8, @splat(0x01));
 
     try std.testing.expectError(error.InvalidParentHash, validateBlock(allocator, .{
         .header = &child,
         .parent_header = &headers.parent,
-        .parent_hash = [_]u8{0x02} ** 32,
+        .parent_hash = @as([32]u8, @splat(0x02)),
     }));
     try std.testing.expectError(error.InvalidOmmersHash, validateBlock(allocator, .{
         .header = &child,
         .parent_header = &headers.parent,
         .parent_hash = child.parent_hash,
-        .ommers_hash = [_]u8{0x03} ** 32,
+        .ommers_hash = @as([32]u8, @splat(0x03)),
     }));
     _ = try validateBlock(allocator, .{
         .header = &child,
@@ -3335,8 +3335,8 @@ test "zero-amount withdrawals never create an account" {
     var sm = try state_manager.StateManager.init(allocator, null);
     defer sm.deinit();
 
-    const absent = primitives.Address{ .bytes = [_]u8{0x77} ++ [_]u8{0} ** 19 };
-    const paid = primitives.Address{ .bytes = [_]u8{0x78} ++ [_]u8{0} ** 19 };
+    const absent = primitives.Address{ .bytes = [_]u8{0x77} ++ @as([19]u8, @splat(0)) };
+    const paid = primitives.Address{ .bytes = [_]u8{0x78} ++ @as([19]u8, @splat(0)) };
     const root_before = try computeStateRoot(allocator, &sm);
 
     try applyWithdrawals(&sm, &.{.{ .index = 1, .validator_index = 2, .address = absent, .amount = 0 }});
@@ -3374,7 +3374,7 @@ test "transaction and withdrawal roots free everything when an allocation fails"
         }
 
         fn withdrawals(allocator: std.mem.Allocator) !void {
-            const recipient = primitives.Address{ .bytes = [_]u8{0x77} ** 20 };
+            const recipient = primitives.Address{ .bytes = @as([20]u8, @splat(0x77)) };
             const items = [_]primitives.BlockBody.Withdrawal{
                 .{ .index = 1, .validator_index = 2, .address = recipient, .amount = 3 },
                 .{ .index = 2, .validator_index = 3, .address = recipient, .amount = 4 },
@@ -3397,10 +3397,10 @@ test "computeTransactionsRoot commits to the canonical envelope when the transac
         .value = 0,
         .data = &.{},
         .v = 0,
-        .r = [_]u8{0} ** 32,
-        .s = [_]u8{0} ** 32,
+        .r = @as([32]u8, @splat(0)),
+        .s = @as([32]u8, @splat(0)),
     };
-    const caller = primitives.Address{ .bytes = [_]u8{0x01} ++ [_]u8{0} ** 19 };
+    const caller = primitives.Address{ .bytes = [_]u8{0x01} ++ @as([19]u8, @splat(0)) };
 
     const with_raw = [_]tx_processor.ExecutionTx{.{ .caller = caller, .tx = tx, .receipt_type = .eip1559, .raw = &typed_envelope }};
     const envelopes = [_]primitives.BlockBody.TransactionData{.{ .raw = &typed_envelope }};
@@ -3426,7 +3426,7 @@ test "headerRlpSize matches the canonical encoding and counts the Prague request
     defer allocator.free(cancun_encoded);
     try std.testing.expectEqual(cancun_encoded.len, headerRlpSize(&header, .cancun, null));
 
-    const requests_hash = [_]u8{0x5a} ** 32;
+    const requests_hash = @as([32]u8, @splat(0x5a));
     const prague_encoded = try encodeHeaderWithRequestsHash(allocator, &header, requests_hash);
     defer allocator.free(prague_encoded);
     try std.testing.expectEqual(prague_encoded.len, headerRlpSize(&header, .prague, requests_hash));
@@ -3449,8 +3449,8 @@ test "strict builds reject a transaction that exceeds the remaining block gas" {
     defer sm.deinit();
     var adapter = host_adapter.HostAdapter{ .state = &sm };
 
-    const sender = primitives.Address{ .bytes = [_]u8{0x01} ++ [_]u8{0} ** 19 };
-    const recipient = primitives.Address{ .bytes = [_]u8{0x02} ++ [_]u8{0} ** 19 };
+    const sender = primitives.Address{ .bytes = [_]u8{0x01} ++ @as([19]u8, @splat(0)) };
+    const recipient = primitives.Address{ .bytes = [_]u8{0x02} ++ @as([19]u8, @splat(0)) };
     try sm.setBalance(sender, 1_000_000);
     try sm.setNonce(sender, 0);
 
@@ -3464,8 +3464,8 @@ test "strict builds reject a transaction that exceeds the remaining block gas" {
             .value = 0,
             .data = &.{},
             .v = 0,
-            .r = [_]u8{0} ** 32,
-            .s = [_]u8{0} ** 32,
+            .r = @as([32]u8, @splat(0)),
+            .s = @as([32]u8, @splat(0)),
         } };
     }
     var block_ctx = systemCallBlockContext();
@@ -3562,7 +3562,7 @@ test "collectPragueRequestsWithOptions reads deposits from the configured contra
     defer sm.deinit();
     var adapter = host_adapter.HostAdapter{ .state = &sm };
 
-    const custom = primitives.Address{ .bytes = [_]u8{0xde} ** 20 };
+    const custom = primitives.Address{ .bytes = @as([20]u8, @splat(0xde)) };
     const deposit = testDepositEventData(0x10);
     const topics = [_][32]u8{DEPOSIT_EVENT_TOPIC};
     const logs = [_]primitives.EventLog.EventLog{testLog(custom, &topics, &deposit)};
@@ -3585,8 +3585,8 @@ test "collectPragueRequestsWithOptions reads deposits from the configured contra
 }
 
 test "the deposit contract address falls back from options to the chain config to mainnet" {
-    const from_options = primitives.Address{ .bytes = [_]u8{0x0a} ** 20 };
-    const from_config = primitives.Address{ .bytes = [_]u8{0x0b} ** 20 };
+    const from_options = primitives.Address{ .bytes = @as([20]u8, @splat(0x0a)) };
+    const from_config = primitives.Address{ .bytes = @as([20]u8, @splat(0x0b)) };
     var config = hardfork_schedule.MAINNET_CHAIN_CONFIG;
 
     try std.testing.expect((BuildBlockOptions{}).effectiveDepositContractAddress().equals(DEPOSIT_CONTRACT_ADDRESS));

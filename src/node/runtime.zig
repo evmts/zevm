@@ -4,6 +4,7 @@ const execution_fixture_rpc = @import("../execution_fixture_rpc.zig");
 const platform_mod = @import("../platform/root.zig");
 const rebase_fork = @import("../rebase_fork.zig");
 const std = @import("std");
+const native_io = @import("../platform/native/io.zig");
 const subscriptions = @import("../rpc/subscriptions.zig");
 const state_manager = @import("state-manager");
 const primitives = @import("primitives");
@@ -839,7 +840,7 @@ const RebaseAccessObserver = struct {
 // another request can see them. Nested runtime operations share the snapshot.
 const RuntimeMutex = struct {
     const SenderNonce = struct { sender: [20]u8, nonce: u64 };
-    inner: std.Thread.Mutex.Recursive = .init,
+    inner: native_io.Mutex.Recursive = .init,
     observing: bool = false,
     chain_id: u64 = 0,
     coinbase: [20]u8 = undefined,
@@ -911,7 +912,7 @@ pub const NodeRuntime = struct {
     event_hub: ?*exex.EventHub = null,
     rebase_tracker: ?*rebase_fork.RebaseTracker = null,
     background_started: bool = false,
-    rebase_mutex: std.Thread.Mutex = .{},
+    rebase_mutex: native_io.Mutex = .{},
     light_last_status: ?consensus_sync.SyncStatus = null,
     light_last_ready: ?bool = null,
     light_last_checkpoint: ?[32]u8 = null,
@@ -1043,7 +1044,7 @@ pub const NodeRuntime = struct {
     /// the canonical head, so peer sync must not move it.
     engine_forkchoice_seen: bool = false,
     /// Latest consensus-layer forkchoice target when the local chain is behind.
-    cl_sync_head_hash: [32]u8 = [_]u8{0} ** 32,
+    cl_sync_head_hash: [32]u8 = @as([32]u8, @splat(0)),
     cl_sync_safe_hash: ?[32]u8 = null,
     cl_sync_finalized_hash: ?[32]u8 = null,
     cl_sync_target_active: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
@@ -1129,14 +1130,14 @@ pub const NodeRuntime = struct {
         pub const capacity: usize = 8;
 
         pub const Entry = struct {
-            block_hash: [32]u8 = [_]u8{0} ** 32,
+            block_hash: [32]u8 = @as([32]u8, @splat(0)),
             requests_hash: ?[32]u8 = null,
             full_txs: bool = false,
             execution_api_timestamps: bool = false,
             json: ?[]u8 = null,
         };
 
-        entries: [capacity]Entry = [_]Entry{.{}} ** capacity,
+        entries: [capacity]Entry = @as([capacity]Entry, @splat(.{})),
         next_slot: usize = 0,
 
         pub fn clear(self: *BlockJsonCache, allocator: std.mem.Allocator) void {
@@ -1365,7 +1366,7 @@ pub const NodeRuntime = struct {
             primitives.Address.ZERO_ADDRESS
         else
             default_coinbase;
-        var owned_block_bodies = std.ArrayList(chain_import.OwnedBlockBody){};
+        var owned_block_bodies: std.ArrayList(chain_import.OwnedBlockBody) = .empty;
         errdefer {
             clearOwnedBlockBodyList(allocator, &owned_block_bodies);
             owned_block_bodies.deinit(allocator);
@@ -1605,7 +1606,7 @@ pub const NodeRuntime = struct {
             .replay_state_cache_number = null,
             .replay_state_cache_hash = null,
             .engine_invalid_payloads = engine_invalid_payloads,
-            .pending_transaction_filter_events = .{},
+            .pending_transaction_filter_events = .empty,
             .impersonated_accounts = impersonated_accounts,
             .auto_impersonate_account = false,
             .runtime_mutex = .{},
@@ -3284,7 +3285,7 @@ pub const NodeRuntime = struct {
         maybe_session: ?*ForkchoiceRewindSession,
     ) anyerror!bool {
         const has_remote_source = self.engine_sync_fallback_url != null or self.engine_ancestor_source != null;
-        var fetched = std.ArrayList(FetchedEngineFallbackBlock){};
+        var fetched: std.ArrayList(FetchedEngineFallbackBlock) = .empty;
         defer {
             for (fetched.items) |*item| item.deinit(self.allocator);
             fetched.deinit(self.allocator);
@@ -3773,7 +3774,7 @@ pub const NodeRuntime = struct {
         // immediately free the original snapshot entry.
         // Collect newer snapshot ids before mutating anything: an OOM here
         // must leave state, indexes, and snapshots untouched.
-        var to_remove = std.ArrayList(u64){};
+        var to_remove: std.ArrayList(u64) = .empty;
         defer to_remove.deinit(self.allocator);
         try to_remove.ensureTotalCapacity(self.allocator, self.snapshots.count());
         var newer_it = self.snapshots.keyIterator();
@@ -4429,7 +4430,7 @@ pub const NodeRuntime = struct {
         block_hash: [32]u8,
         for_trace: bool,
     ) !state_manager.StateManager {
-        var path = std.ArrayList(primitives.Block.Block){};
+        var path: std.ArrayList(primitives.Block.Block) = .empty;
         defer path.deinit(self.allocator);
 
         var checkpoint_state: ?*state_manager.StateManager = null;
@@ -5031,7 +5032,7 @@ pub const NodeRuntime = struct {
 
         // Collect canonical-branch tx hashes BEFORE mutating state/blockchain
         // so an OOM here never leaves new state installed under the old head.
-        var pre_collected_mined_hashes = std.ArrayList([32]u8){};
+        var pre_collected_mined_hashes: std.ArrayList([32]u8) = .empty;
         defer pre_collected_mined_hashes.deinit(self.allocator);
         var first_new_canonical: ?u64 = null;
         if (!already_current) {
@@ -5243,7 +5244,7 @@ pub const NodeRuntime = struct {
         head_hash: [32]u8,
         stop_hash: ?[32]u8,
     ) !void {
-        var mined_hashes = std.ArrayList([32]u8){};
+        var mined_hashes: std.ArrayList([32]u8) = .empty;
         defer mined_hashes.deinit(self.allocator);
 
         var cursor = self.blockchain.getBlockLocal(head_hash) orelse return error.ImportedBlockMissing;
@@ -5264,9 +5265,9 @@ pub const NodeRuntime = struct {
     }
 
     fn revalidatePoolNonces(self: *NodeRuntime) void {
-        var senders = std.ArrayList(primitives.Address){};
+        var senders: std.ArrayList(primitives.Address) = .empty;
         defer senders.deinit(self.allocator);
-        var nonces = std.ArrayList(u64){};
+        var nonces: std.ArrayList(u64) = .empty;
         defer nonces.deinit(self.allocator);
         var bn_it = self.pool.base_nonces.iterator();
         while (bn_it.next()) |entry| {
@@ -5710,7 +5711,7 @@ pub const NodeRuntime = struct {
             header.block.state_root
         else
             try block_builder.computeStateRoot(self.allocator, &self.state);
-        var new_owned_block_bodies = std.ArrayList(chain_import.OwnedBlockBody){};
+        var new_owned_block_bodies: std.ArrayList(chain_import.OwnedBlockBody) = .empty;
         errdefer {
             clearOwnedBlockBodyList(self.allocator, &new_owned_block_bodies);
             new_owned_block_bodies.deinit(self.allocator);
@@ -5907,7 +5908,7 @@ fn cloneQueryIndexSnapshot(
     var blockchain = try blockchain_mod.Blockchain.init(allocator, null);
     errdefer blockchain.deinit();
 
-    var owned_block_bodies = std.ArrayList(chain_import.OwnedBlockBody){};
+    var owned_block_bodies: std.ArrayList(chain_import.OwnedBlockBody) = .empty;
     errdefer {
         clearOwnedBlockBodyList(allocator, &owned_block_bodies);
         owned_block_bodies.deinit(allocator);
@@ -6189,7 +6190,7 @@ fn materializeImportedBlock(
     }
     if (active_prof) |p| p.system_calls_pre_ns +|= telemetry.elapsedNs(t_sys_pre);
 
-    var receipts = std.ArrayList(primitives.Receipt.Receipt){};
+    var receipts: std.ArrayList(primitives.Receipt.Receipt) = .empty;
     defer {
         for (receipts.items) |receipt| receipt.deinit(allocator);
         receipts.deinit(allocator);
@@ -6826,7 +6827,7 @@ fn initBlockchainWithGenesis(
         .state_root = state_root,
         .transactions_root = primitives.BlockHeader.EMPTY_TRANSACTIONS_ROOT,
         .receipts_root = primitives.BlockHeader.EMPTY_RECEIPTS_ROOT,
-        .logs_bloom = [_]u8{0} ** primitives.BlockHeader.BLOOM_SIZE,
+        .logs_bloom = @as([primitives.BlockHeader.BLOOM_SIZE]u8, @splat(0)),
         .difficulty = genesis_header.difficulty,
         .number = root.number,
         .gas_limit = gas_limit,
@@ -6919,7 +6920,7 @@ test "Hive rpc-compat chain materializes canonical state roots" {
     defer loaded.deinit(allocator);
 
     const genesis_state_root = try block_builder.computeStateRoot(allocator, &state);
-    var owned_block_bodies = std.ArrayList(chain_import.OwnedBlockBody){};
+    var owned_block_bodies: std.ArrayList(chain_import.OwnedBlockBody) = .empty;
     defer {
         clearOwnedBlockBodyList(allocator, &owned_block_bodies);
         owned_block_bodies.deinit(allocator);
@@ -7085,7 +7086,7 @@ fn initLightModeState(
         .engine = engine,
         .safe_slot = engine.safeSlot(),
         .safe_head = finalized_head,
-        .retained_heads = .{},
+        .retained_heads = .empty,
         .proof_source = .{
             .url = proof_rpc_url,
             .resolver = config.proof_resolver,
@@ -7152,7 +7153,7 @@ fn validateForkUrl(url: []const u8) !void {
 }
 
 pub fn isValidForkCacheDir(dir: []const u8) bool {
-    return dir.len != 0 and std.mem.indexOfScalar(u8, dir, 0) == null;
+    return dir.len != 0 and std.mem.findScalar(u8, dir, 0) == null;
 }
 
 fn allocForkConfig(allocator: std.mem.Allocator, fork: ?ForkConfig) !?ForkConfig {
@@ -7299,7 +7300,7 @@ fn forkScalarString(payload: []const u8) ![]const u8 {
     const trimmed = std.mem.trim(u8, payload, " \t\r\n");
     if (trimmed.len < 2 or trimmed[0] != '"' or trimmed[trimmed.len - 1] != '"') return error.InvalidUpstreamRpcResponse;
     const text = trimmed[1 .. trimmed.len - 1];
-    if (std.mem.indexOfAny(u8, text, "\"\\") != null) return error.InvalidUpstreamRpcResponse;
+    if (std.mem.findAny(u8, text, "\"\\") != null) return error.InvalidUpstreamRpcResponse;
     return text;
 }
 

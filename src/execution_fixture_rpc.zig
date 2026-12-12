@@ -1,9 +1,10 @@
 const std = @import("std");
+const native_io = @import("platform/native/io.zig");
 const jsonrpc = @import("jsonrpc");
 
 pub const Cache = struct {
-    entries: std.ArrayList(Entry) = .{},
-    method_index: std.StringHashMapUnmanaged(std.ArrayListUnmanaged(usize)) = .{},
+    entries: std.ArrayList(Entry) = .empty,
+    method_index: std.StringHashMapUnmanaged(std.ArrayListUnmanaged(usize)) = .empty,
 
     pub fn loadFromGenesisPath(
         allocator: std.mem.Allocator,
@@ -18,41 +19,42 @@ pub const Cache = struct {
         allocator: std.mem.Allocator,
         tests_dir: []const u8,
     ) !?Cache {
-        var root = std.fs.cwd().openDir(tests_dir, .{ .iterate = true }) catch |err| switch (err) {
+        const io = native_io.handle();
+        var root = std.Io.Dir.cwd().openDir(io, tests_dir, .{ .iterate = true }) catch |err| switch (err) {
             error.FileNotFound => return null,
             error.NotDir => return null,
             else => return err,
         };
-        defer root.close();
+        defer root.close(io);
 
         var cache = Cache{};
         errdefer cache.deinit(allocator);
 
-        var method_dirs = std.ArrayList([]u8){};
+        var method_dirs: std.ArrayList([]u8) = .empty;
         defer {
             for (method_dirs.items) |name| allocator.free(name);
             method_dirs.deinit(allocator);
         }
 
         var root_it = root.iterate();
-        while (try root_it.next()) |entry| {
+        while (try root_it.next(io)) |entry| {
             if (entry.kind != .directory) continue;
             try appendOwnedName(allocator, &method_dirs, entry.name);
         }
         std.mem.sortUnstable([]u8, method_dirs.items, {}, lessThanBytes);
 
         for (method_dirs.items) |method_dir| {
-            var subdir = try root.openDir(method_dir, .{ .iterate = true });
-            defer subdir.close();
+            var subdir = try root.openDir(io, method_dir, .{ .iterate = true });
+            defer subdir.close(io);
 
-            var file_names = std.ArrayList([]u8){};
+            var file_names: std.ArrayList([]u8) = .empty;
             defer {
                 for (file_names.items) |name| allocator.free(name);
                 file_names.deinit(allocator);
             }
 
             var sub_it = subdir.iterate();
-            while (try sub_it.next()) |entry| {
+            while (try sub_it.next(io)) |entry| {
                 if (entry.kind != .file or !std.mem.endsWith(u8, entry.name, ".io")) continue;
                 try appendOwnedName(allocator, &file_names, entry.name);
             }
@@ -100,7 +102,7 @@ pub const Cache = struct {
         allocator: std.mem.Allocator,
         path: []const u8,
     ) !void {
-        const bytes = try std.fs.cwd().readFileAlloc(allocator, path, 16 * 1024 * 1024);
+        const bytes = try std.Io.Dir.cwd().readFileAlloc(native_io.handle(), path, allocator, .limited(16 * 1024 * 1024 + 1));
         defer allocator.free(bytes);
 
         var pending_request: ?[]u8 = null;
@@ -108,7 +110,7 @@ pub const Cache = struct {
 
         var lines = std.mem.splitScalar(u8, bytes, '\n');
         while (lines.next()) |line_raw| {
-            const line = std.mem.trimRight(u8, line_raw, "\r");
+            const line = std.mem.trimEnd(u8, line_raw, "\r");
             if (std.mem.startsWith(u8, line, ">> ")) {
                 const next_request = try allocator.dupe(u8, line[3..]);
                 if (pending_request) |request_json| allocator.free(request_json);
@@ -141,7 +143,7 @@ pub const Cache = struct {
 
                 const gop = try self.method_index.getOrPut(allocator, self.entries.items[entry_index].method);
                 if (!gop.found_existing) {
-                    gop.value_ptr.* = .{};
+                    gop.value_ptr.* = .empty;
                 }
                 try gop.value_ptr.append(allocator, entry_index);
             }
@@ -384,7 +386,7 @@ fn cloneJsonValue(allocator: std.mem.Allocator, value: std.json.Value) !std.json
             break :blk .{ .array = out };
         },
         .object => |obj| blk: {
-            var out = std.json.ObjectMap.init(allocator);
+            var out: std.json.ObjectMap = .empty;
             errdefer {
                 var out_value = std.json.Value{ .object = out };
                 deinitJsonValue(allocator, &out_value);
@@ -395,7 +397,7 @@ fn cloneJsonValue(allocator: std.mem.Allocator, value: std.json.Value) !std.json
                 errdefer allocator.free(key);
                 var cloned = try cloneJsonValue(allocator, entry.value_ptr.*);
                 errdefer deinitJsonValue(allocator, &cloned);
-                try out.put(key, cloned);
+                try out.put(allocator, key, cloned);
             }
             break :blk .{ .object = out };
         },
@@ -416,7 +418,7 @@ fn deinitJsonValue(allocator: std.mem.Allocator, value: *std.json.Value) void {
                 allocator.free(entry.key_ptr.*);
                 deinitJsonValue(allocator, entry.value_ptr);
             }
-            obj.deinit();
+            obj.deinit(allocator);
         },
         else => {},
     }
@@ -433,13 +435,13 @@ fn lessThanBytes(_: void, lhs: []const u8, rhs: []const u8) bool {
     return std.mem.lessThan(u8, lhs, rhs);
 }
 
-fn writeFixture(dir: std.fs.Dir, sub_path: []const u8, data: []const u8) !void {
-    if (std.fs.path.dirname(sub_path)) |parent| try dir.makePath(parent);
-    try dir.writeFile(.{ .sub_path = sub_path, .data = data });
+fn writeFixture(dir: std.Io.Dir, sub_path: []const u8, data: []const u8) !void {
+    if (std.fs.path.dirname(sub_path)) |parent| try dir.createDirPath(std.testing.io, parent);
+    try dir.writeFile(std.testing.io, .{ .sub_path = sub_path, .data = data });
 }
 
 fn loadFixtureTree(allocator: std.mem.Allocator, tmp: *std.testing.TmpDir) !?Cache {
-    const root = try tmp.dir.realpathAlloc(allocator, ".");
+    const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(root);
     return Cache.loadFromTestsDir(allocator, root);
 }

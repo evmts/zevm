@@ -2,6 +2,7 @@
 //! `snappy.zig`, `enode.zig`, `forkid.zig`, `eth68.zig`, `eth69.zig`,
 //! `discv4.zig`, and `sync_scheduler.zig`.
 const std = @import("std");
+const byte_input = @import("byte_input.zig");
 const p2p = @import("../p2p/root.zig");
 const sync_scheduler = @import("../p2p/sync_scheduler.zig");
 const hardfork_schedule = @import("../hardfork_schedule.zig");
@@ -62,7 +63,7 @@ pub fn runEnodeAndKeys(allocator: std.mem.Allocator, input: []const u8) !void {
 pub fn runForkIdAxioms(_: std.mem.Allocator, input: []const u8) !void {
     if (input.len < 24) return;
     const genesis_hash: [32]u8 = blk: {
-        var out = [_]u8{0} ** 32;
+        var out = @as([32]u8, @splat(0));
         for (&out, 0..) |*dst, i| dst.* = input[i % input.len];
         break :blk out;
     };
@@ -187,7 +188,7 @@ pub fn runEth69Codecs(allocator: std.mem.Allocator, input: []const u8) !void {
         const upd = p2p.eth69.BlockRangeUpdate{
             .earliest_block = earliest,
             .latest_block = latest,
-            .latest_block_hash = [_]u8{input[0]} ** 32,
+            .latest_block_hash = @as([32]u8, @splat(input[0])),
         };
         const enc = try upd.encode(allocator);
         defer allocator.free(enc);
@@ -212,7 +213,7 @@ pub fn runDiscv4Packets(allocator: std.mem.Allocator, input: []const u8) !void {
 
     if (input.len < 8) return;
     // Fixed valid secp256k1 private key for deterministic signing round-trip.
-    const priv = [_]u8{0} ** 31 ++ [_]u8{0x07};
+    const priv = @as([31]u8, @splat(0)) ++ [_]u8{0x07};
     const nk = try p2p.enode.NodeKey.fromPrivateKey(priv);
     const ep = p2p.discv4.Endpoint{
         .ip = .{ .v4 = .{ input[0], input[1], input[2], input[3] } },
@@ -261,7 +262,7 @@ const DummyChain = struct {
     }
 
     fn hashFn(_: *anyopaque, number: u64) ?[32]u8 {
-        var h = [_]u8{0} ** 32;
+        var h = @as([32]u8, @splat(0));
         std.mem.writeInt(u64, h[0..8], number + 1, .big);
         return h;
     }
@@ -302,7 +303,7 @@ pub fn runSyncScheduler(allocator: std.mem.Allocator, input: []const u8) !void {
         switch ((op >> 2) % 6) {
             0 => try sched.addPeer(peer_id),
             1 => {
-                var h = [_]u8{0} ** 32;
+                var h = @as([32]u8, @splat(0));
                 h[0] = arg;
                 sched.announce(peer_id, h, @as(u64, arg % 24) + 1);
             },
@@ -327,7 +328,7 @@ pub fn runSyncScheduler(allocator: std.mem.Allocator, input: []const u8) !void {
 // ---------------------------------------------------------------------------
 
 test "fuzz: p2p snappy raw compress/decompress round-trip and adversarial input safety" {
-    try std.testing.fuzz({}, struct {
+    try byte_input.fuzz({}, struct {
         fn f(_: void, input: []const u8) !void {
             try runP2pSnappy(std.testing.allocator, input);
         }
@@ -335,23 +336,23 @@ test "fuzz: p2p snappy raw compress/decompress round-trip and adversarial input 
 }
 
 test "fuzz: p2p enode URL parser, nodeId, and hex key codecs on arbitrary UTF-8" {
-    try std.testing.fuzz({}, struct {
+    try byte_input.fuzz({}, struct {
         fn f(_: void, input: []const u8) !void {
             try runEnodeAndKeys(std.testing.allocator, input);
         }
-    }.f, .{ .corpus = &.{ "", "enode://", "\x01" ** 32 } });
+    }.f, .{ .corpus = &.{ "", "enode://", (&@as([32]u8, @splat("\x01"[0]))) } });
 }
 
 test "fuzz: p2p EIP-2124 forkid compute and validate monotonicity and compatibility axioms" {
-    try std.testing.fuzz({}, struct {
+    try byte_input.fuzz({}, struct {
         fn f(_: void, input: []const u8) !void {
             try runForkIdAxioms(std.testing.allocator, input);
         }
-    }.f, .{ .corpus = &.{ "", "\x00" ** 24, "\x11" ** 32 } });
+    }.f, .{ .corpus = &.{ "", (&@as([24]u8, @splat("\x00"[0]))), (&@as([32]u8, @splat("\x11"[0]))) } });
 }
 
 test "fuzz: p2p eth/68 Status, NewBlockHashes, GetBlockHeaders, NewBlock, splitBody decode safety" {
-    try std.testing.fuzz({}, struct {
+    try byte_input.fuzz({}, struct {
         fn f(_: void, input: []const u8) !void {
             try runEth68Codecs(std.testing.allocator, input);
         }
@@ -359,7 +360,7 @@ test "fuzz: p2p eth/68 Status, NewBlockHashes, GetBlockHeaders, NewBlock, splitB
 }
 
 test "fuzz: p2p eth/69 Status69 and BlockRangeUpdate round-trip and adversarial decode safety" {
-    try std.testing.fuzz({}, struct {
+    try byte_input.fuzz({}, struct {
         fn f(_: void, input: []const u8) !void {
             try runEth69Codecs(std.testing.allocator, input);
         }
@@ -367,7 +368,7 @@ test "fuzz: p2p eth/69 Status69 and BlockRangeUpdate round-trip and adversarial 
 }
 
 test "fuzz: p2p discv4 Ping, Pong, FindNode, Neighbors packet signing and adversarial decode" {
-    try std.testing.fuzz({}, struct {
+    try byte_input.fuzz({}, struct {
         fn f(_: void, input: []const u8) !void {
             try runDiscv4Packets(std.testing.allocator, input);
         }
@@ -375,7 +376,7 @@ test "fuzz: p2p discv4 Ping, Pong, FindNode, Neighbors packet signing and advers
 }
 
 test "fuzz: p2p sync_scheduler stateful peer announcements, punishments, and timeout state machine" {
-    try std.testing.fuzz({}, struct {
+    try byte_input.fuzz({}, struct {
         fn f(_: void, input: []const u8) !void {
             try runSyncScheduler(std.testing.allocator, input);
         }

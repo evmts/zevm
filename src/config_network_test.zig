@@ -12,7 +12,7 @@ fn tmpPath(tmp_dir: *std.testing.TmpDir, name: []const u8) ![]u8 {
 }
 
 fn writeConfig(tmp_dir: *std.testing.TmpDir, name: []const u8, body: []const u8) ![]u8 {
-    try tmp_dir.dir.writeFile(.{ .sub_path = name, .data = body });
+    try tmp_dir.dir.writeFile(std.testing.io, .{ .sub_path = name, .data = body });
     return tmpPath(tmp_dir, name);
 }
 
@@ -94,7 +94,7 @@ test "trusted --network defaults bootnodes only when P2P is enabled" {
     try std.testing.expect(std.mem.startsWith(u8, mainnet_p2p.bootnodes.?, network_presets.MAINNET.bootnodes[0]));
 
     // Explicit --bootnodes wins over the preset list.
-    const custom = "enode://" ++ ("ab" ** 64) ++ "@10.0.0.1:30303";
+    const custom = "enode://" ++ ((std.mem.asBytes(&@as([64][2]u8, @splat("ab".*))))) ++ "@10.0.0.1:30303";
     var explicit = try config.load(allocator, &.{ "--network", "sepolia", "--bootnodes", custom });
     defer explicit.deinit(allocator);
     try std.testing.expectEqualStrings(custom, (try expectTrusted(explicit)).p2p.?.bootnodes.?);

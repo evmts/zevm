@@ -2,6 +2,7 @@
 //! Node A holds a generated chain with contracts, storage and code; node B
 //! negotiates snap/1 and state-syncs A's head, across a pivot move.
 const std = @import("std");
+const native_io = @import("../platform/native/io.zig");
 const service_mod = @import("service.zig");
 const snap_client = @import("snap_client.zig");
 const snap_state = @import("snap_state.zig");
@@ -12,7 +13,7 @@ const runtime_mod = @import("../node/runtime.zig");
 
 const t = std.testing;
 const node_config = runtime_mod.NodeConfig{ .base_fee = 875_000_000 };
-const no_key = @import("enode.zig").NodeKey{ .private_key = [_]u8{0} ** 32, .public_key = [_]u8{0} ** 64 };
+const no_key = @import("enode.zig").NodeKey{ .private_key = @as([32]u8, @splat(0)), .public_key = @as([64]u8, @splat(0)) };
 
 fn call(rt: *runtime_mod.NodeRuntime, comptime method: []const u8, comptime fmt: []const u8, args: anytype) !void {
     const body = try std.fmt.allocPrint(
@@ -68,7 +69,7 @@ const MoveHead = struct {
 
     /// Changes A's state and mines while B is syncing.
     fn run(self: *MoveHead) void {
-        std.Thread.sleep(40 * std.time.ns_per_ms);
+        native_io.sleep(40 * std.time.ns_per_ms);
         seedState(self.rt, 500, 6, 4) catch {
             self.failed = true;
         };

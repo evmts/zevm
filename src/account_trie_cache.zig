@@ -112,7 +112,7 @@ pub const AccountTrieCache = struct {
     }
 
     fn removeStaleLeaves(self: *AccountTrieCache) !void {
-        var stale = std.ArrayListUnmanaged(primitives.Address){};
+        var stale: std.ArrayListUnmanaged(primitives.Address) = .empty;
         defer stale.deinit(self.allocator);
         try stale.ensureTotalCapacity(self.allocator, self.leaves.count() - self.round_synced);
         var it = self.leaves.iterator();
@@ -156,12 +156,12 @@ test "AccountTrieCache matches a full secure trie rebuild across rounds" {
 
     var addresses: [64]primitives.Address = undefined;
     for (&addresses, 0..) |*address, i| {
-        address.* = .{ .bytes = [_]u8{0} ** 20 };
+        address.* = .{ .bytes = @as([20]u8, @splat(0)) };
         address.bytes[0] = @intCast(i);
         address.bytes[19] = @truncate(i * 7);
     }
-    var nonces = [_]u8{1} ** 64;
-    var live = [_]bool{true} ** 64;
+    var nonces = @as([64]u8, @splat(1));
+    var live = @as([64]bool, @splat(true));
     var bufs: [64][MAX_LEAF_LEN]u8 = undefined;
 
     for (0..40) |round| {
@@ -173,9 +173,9 @@ test "AccountTrieCache matches a full secure trie rebuild across rounds" {
                 live[i] = random.boolean() or round % 5 != 0;
             }
         }
-        var live_addresses = std.ArrayListUnmanaged(primitives.Address){};
+        var live_addresses: std.ArrayListUnmanaged(primitives.Address) = .empty;
         defer live_addresses.deinit(allocator);
-        var live_values = std.ArrayListUnmanaged([]const u8){};
+        var live_values: std.ArrayListUnmanaged([]const u8) = .empty;
         defer live_values.deinit(allocator);
 
         cache.beginRound();
@@ -199,8 +199,8 @@ test "AccountTrieCache only rewrites changed leaves and removes unsynced ones" {
     const allocator = std.testing.allocator;
     var cache = AccountTrieCache.init(allocator);
     defer cache.deinit();
-    const a = primitives.Address{ .bytes = [_]u8{0xa1} ** 20 };
-    const b = primitives.Address{ .bytes = [_]u8{0xb2} ** 20 };
+    const a = primitives.Address{ .bytes = @as([20]u8, @splat(0xa1)) };
+    const b = primitives.Address{ .bytes = @as([20]u8, @splat(0xb2)) };
     var buf_a: [MAX_LEAF_LEN]u8 = undefined;
     var buf_b: [MAX_LEAF_LEN]u8 = undefined;
 

@@ -141,20 +141,20 @@ test "validatePreMergeHeader enforces Frontier/Homestead difficulty and DAO extr
 test "validateOmmers enforces count, depth, parent hash, uniqueness, and ancestor exclusion" {
     // anc[k] = canonical block hash at height 100 - (k + 1): anc[0]=#99, ..., anc[6]=#93.
     const anc = [_][32]u8{
-        [_]u8{0x99} ** 32, // #99
-        [_]u8{0x98} ** 32, // #98
-        [_]u8{0x97} ** 32, // #97
-        [_]u8{0x96} ** 32, // #96
-        [_]u8{0x95} ** 32, // #95
-        [_]u8{0x94} ** 32, // #94
-        [_]u8{0x93} ** 32, // #93
+        @as([32]u8, @splat(0x99)), // #99
+        @as([32]u8, @splat(0x98)), // #98
+        @as([32]u8, @splat(0x97)), // #97
+        @as([32]u8, @splat(0x96)), // #96
+        @as([32]u8, @splat(0x95)), // #95
+        @as([32]u8, @splat(0x94)), // #94
+        @as([32]u8, @splat(0x93)), // #93
     };
     // uncle1 at #94 (depth 6) must have parent #93 = anc[6].
     const uncle1 = primitives.BlockBody.UncleHeader{ .parent_hash = anc[6], .beneficiary = primitives.Address.ZERO_ADDRESS, .number = 94 };
     // uncle2 at #99 (depth 1) must have parent #98 = anc[1].
     const uncle2 = primitives.BlockBody.UncleHeader{ .parent_hash = anc[1], .beneficiary = primitives.Address.ZERO_ADDRESS, .number = 99 };
-    const h1 = [_]u8{1} ** 32;
-    const h2 = [_]u8{2} ** 32;
+    const h1 = @as([32]u8, @splat(1));
+    const h2 = @as([32]u8, @splat(2));
 
     try validateOmmers(100, &.{ uncle1, uncle2 }, &.{ h1, h2 }, &anc, &.{});
     try std.testing.expectError(error.TooManyOmmers, validateOmmers(100, &.{ uncle1, uncle2, uncle1 }, &.{ h1, h2, h1 }, &anc, &.{}));

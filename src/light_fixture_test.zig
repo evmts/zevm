@@ -3,6 +3,7 @@
 //! execution headers, so the production verifier runs unchanged. Only the
 //! BLS aggregate check is replaced, through the injected platform verifier.
 const std = @import("std");
+const native_io = @import("platform/native/io.zig");
 const primitives = @import("primitives");
 const consensus_verifier = @import("consensus_verifier.zig");
 const platform = @import("platform/root.zig");
@@ -26,7 +27,7 @@ const Block = struct { hash: [32]u8, json: []const u8, receipts_json: []const u8
 
 pub const Chain = struct {
     arena: std.heap.ArenaAllocator,
-    mutex: std.Thread.Mutex = .{},
+    mutex: native_io.Mutex = .{},
     now_seconds: u64 = 0,
     finalized: primitives.LightClientHeader.LightClientHeader = undefined,
     attested: primitives.LightClientHeader.LightClientHeader = undefined,
@@ -237,7 +238,7 @@ pub const Chain = struct {
         defer self.mutex.unlock();
         var mode: EndpointMode = .healthy;
         for (self.endpoints[0..self.endpoint_count]) |*entry| {
-            if (std.mem.indexOf(u8, request.url, entry.name) == null) continue;
+            if (std.mem.find(u8, request.url, entry.name) == null) continue;
             entry.requests += 1;
             mode = entry.mode;
         }
@@ -254,7 +255,7 @@ pub const Chain = struct {
     fn respond(self: *Chain, a: std.mem.Allocator, request: platform.http.Request, lying: bool) ![]const u8 {
         const url = request.url;
         if (request.method == .POST) return self.respondExecution(a, request.body, lying);
-        if (std.mem.indexOf(u8, url, "/light_client/bootstrap/0x")) |at| {
+        if (std.mem.find(u8, url, "/light_client/bootstrap/0x")) |at| {
             const root = try parseRoot(url[at + "/light_client/bootstrap/".len ..]);
             return bootstrapJson(a, try self.findBootstrap(root));
         }
@@ -263,19 +264,19 @@ pub const Chain = struct {
             "{{\"data\":{{\"genesis_time\":\"{}\",\"genesis_validators_root\":\"0x{s}\"}}}}",
             .{ GENESIS_TIME, GENESIS_ROOT_HEX },
         );
-        if (std.mem.indexOf(u8, url, "/beacon/headers/0x")) |at| {
+        if (std.mem.find(u8, url, "/beacon/headers/0x")) |at| {
             const root = try parseRoot(url[at + "/beacon/headers/".len ..]);
             const header = try self.findBootstrap(root);
             return std.fmt.allocPrint(a, "{{\"data\":{{\"root\":\"0x{x}\",\"header\":{{\"message\":{s}}}}}}}", .{
                 &root, try beaconJson(a, header.beacon),
             });
         }
-        if (std.mem.indexOf(u8, url, "/light_client/updates") != null) return "[]";
+        if (std.mem.find(u8, url, "/light_client/updates") != null) return "[]";
         var attested = self.attested;
         // A lying endpoint claims a block the Beacon body root does not commit to.
         if (lying) attested.execution.block_number += 1;
         const signed = try std.fmt.allocPrint(a, "\"attested_header\":{s},\"sync_aggregate\":{{" ++
-            "\"sync_committee_bits\":\"0x" ++ "ff" ** 64 ++ "\",\"sync_committee_signature\":\"0x" ++ "00" ** 96 ++
+            "\"sync_committee_bits\":\"0x" ++ (std.mem.asBytes(&@as([64][2]u8, @splat("ff".*)))) ++ "\",\"sync_committee_signature\":\"0x" ++ (std.mem.asBytes(&@as([96][2]u8, @splat("00".*)))) ++
             "\"}},\"signature_slot\":\"{}\"", .{ try headerJson(a, attested), attested.beacon.slot + 1 });
         if (std.mem.endsWith(u8, url, "/light_client/optimistic_update")) {
             return std.fmt.allocPrint(a, "{{\"version\":\"fulu\",\"data\":{{{s}}}}}", .{signed});
@@ -372,7 +373,7 @@ fn zeroBranchJson(a: std.mem.Allocator, len: usize) ![]const u8 {
     try out.append(a, '[');
     for (0..len) |i| {
         if (i != 0) try out.append(a, ',');
-        try out.appendSlice(a, "\"0x" ++ "00" ** 32 ++ "\"");
+        try out.appendSlice(a, "\"0x" ++ (std.mem.asBytes(&@as([32][2]u8, @splat("00".*)))) ++ "\"");
     }
     try out.append(a, ']');
     return out.items;
@@ -410,10 +411,10 @@ fn bootstrapJson(a: std.mem.Allocator, header: primitives.LightClientHeader.Ligh
     var keys: std.ArrayList(u8) = .empty;
     for (0..512) |i| {
         if (i != 0) try keys.append(a, ',');
-        try keys.appendSlice(a, "\"0x" ++ "aa" ** 48 ++ "\"");
+        try keys.appendSlice(a, "\"0x" ++ (std.mem.asBytes(&@as([48][2]u8, @splat("aa".*)))) ++ "\"");
     }
     return std.fmt.allocPrint(a, "{{\"version\":\"fulu\",\"data\":{{\"header\":{s},\"current_sync_committee\":{{" ++
-        "\"pubkeys\":[{s}],\"aggregate_pubkey\":\"0x" ++ "bb" ** 48 ++ "\"}}," ++
+        "\"pubkeys\":[{s}],\"aggregate_pubkey\":\"0x" ++ (std.mem.asBytes(&@as([48][2]u8, @splat("bb".*)))) ++ "\"}}," ++
         "\"current_sync_committee_branch\":{s}}}}}", .{
         try headerJson(a, header), keys.items, try zeroBranchJson(a, 6),
     });
@@ -489,7 +490,7 @@ pub const Vector = struct {
 
 fn vectorResult(a: std.mem.Allocator, comptime file: []const u8) !std.json.Value {
     const path = "lib/execution-apis/tests/" ++ file;
-    const input = std.fs.cwd().readFileAlloc(a, path, 1 << 20) catch |err| switch (err) {
+    const input = std.Io.Dir.cwd().readFileAlloc(native_io.handle(), path, a, .limited(1 << 20)) catch |err| switch (err) {
         error.FileNotFound => return error.SkipZigTest,
         else => return err,
     };

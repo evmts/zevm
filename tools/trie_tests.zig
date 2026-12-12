@@ -54,19 +54,19 @@ const Summary = struct {
     excluded_files: usize = 0,
 };
 
-pub fn main() !void {
+pub fn main(init: std.process.Init) !void {
+    const io = init.io;
     var gpa = std.heap.DebugAllocator(.{}){};
     defer _ = gpa.deinit();
     const allocator = gpa.allocator();
 
-    const args = try std.process.argsAlloc(allocator);
-    defer std.process.argsFree(allocator, args);
+    const args = try init.minimal.args.toSlice(init.arena.allocator());
     if (args.len < 2) return TrieTestError.MissingArgument;
 
     const dir_path = try std.fs.path.join(allocator, &.{ args[1], fixture_dir });
     defer allocator.free(dir_path);
 
-    const summary = try runFixtureDir(allocator, dir_path);
+    const summary = try runFixtureDir(io, allocator, dir_path);
     std.debug.print("trie-tests: complete passed={d} failed={d} excluded_files={d}\n", .{
         summary.passed,
         summary.failed,
@@ -75,15 +75,15 @@ pub fn main() !void {
     if (summary.failed != 0) return TrieTestError.RootMismatch;
 }
 
-fn runFixtureDir(allocator: std.mem.Allocator, dir_path: []const u8) !Summary {
-    var dir = std.fs.cwd().openDir(dir_path, .{ .iterate = true }) catch |err| {
+fn runFixtureDir(io: std.Io, allocator: std.mem.Allocator, dir_path: []const u8) !Summary {
+    var dir = std.Io.Dir.cwd().openDir(io, dir_path, .{ .iterate = true }) catch |err| {
         std.debug.print("trie-tests: cannot open {s}: {s} (run `git submodule update --init lib/ethereum-tests`)\n", .{ dir_path, @errorName(err) });
         return err;
     };
-    defer dir.close();
+    defer dir.close(io);
 
     var it = dir.iterate();
-    while (try it.next()) |entry| {
+    while (try it.next(io)) |entry| {
         if (entry.kind != .file or !std.mem.endsWith(u8, entry.name, ".json")) continue;
         if (findFixtureFile(entry.name) == null) {
             std.debug.print("trie-tests: unclassified fixture file {s}\n", .{entry.name});
@@ -98,7 +98,7 @@ fn runFixtureDir(allocator: std.mem.Allocator, dir_path: []const u8) !Summary {
             summary.excluded_files += 1;
             continue;
         }
-        const bytes = try dir.readFileAlloc(allocator, file.name, 16 * 1024 * 1024);
+        const bytes = try dir.readFileAlloc(io, file.name, allocator, .limited(16 * 1024 * 1024));
         defer allocator.free(bytes);
         try runFixtureFile(allocator, file.name, bytes, file.kind == .secure, &summary);
     }

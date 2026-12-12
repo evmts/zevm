@@ -44,13 +44,13 @@ pub const Summary = struct {
     excluded: usize = 0,
 };
 
-pub fn main() !void {
-    var gpa = std.heap.GeneralPurposeAllocator(.{}){};
+pub fn main(init: std.process.Init) !void {
+    const io = init.io;
+    var gpa = std.heap.DebugAllocator(.{}).init;
     defer _ = gpa.deinit();
     const allocator = gpa.allocator();
 
-    const args = try std.process.argsAlloc(allocator);
-    defer std.process.argsFree(allocator, args);
+    const args = try init.minimal.args.toSlice(init.arena.allocator());
     if (args.len != 2) {
         std.debug.print("usage: abi-tests <repo-root>\n", .{});
         return error.InvalidArgument;
@@ -59,7 +59,7 @@ pub fn main() !void {
     const dir_path = try std.fs.path.join(allocator, &.{ args[1], fixture_dir });
     defer allocator.free(dir_path);
 
-    const summary = runDir(allocator, dir_path) catch |err| {
+    const summary = runDir(io, allocator, dir_path) catch |err| {
         if (err == error.FileNotFound) {
             std.debug.print("ABITests fixtures not found at {s}; run `git submodule update --init --depth 1 -- lib/ethereum-tests`\n", .{dir_path});
         }
@@ -70,9 +70,9 @@ pub fn main() !void {
     if (summary.passed == 0) return error.NoAbiTestsRan;
 }
 
-pub fn runDir(allocator: std.mem.Allocator, dir_path: []const u8) !Summary {
-    var dir = try std.fs.cwd().openDir(dir_path, .{ .iterate = true });
-    defer dir.close();
+pub fn runDir(io: std.Io, allocator: std.mem.Allocator, dir_path: []const u8) !Summary {
+    var dir = try std.Io.Dir.cwd().openDir(io, dir_path, .{ .iterate = true });
+    defer dir.close(io);
 
     var names: std.ArrayList([]u8) = .empty;
     defer {
@@ -80,7 +80,7 @@ pub fn runDir(allocator: std.mem.Allocator, dir_path: []const u8) !Summary {
         names.deinit(allocator);
     }
     var iterator = dir.iterate();
-    while (try iterator.next()) |entry| {
+    while (try iterator.next(io)) |entry| {
         if (entry.kind != .file or !std.mem.endsWith(u8, entry.name, ".json")) continue;
         try names.append(allocator, try allocator.dupe(u8, entry.name));
     }
@@ -88,7 +88,7 @@ pub fn runDir(allocator: std.mem.Allocator, dir_path: []const u8) !Summary {
 
     var summary: Summary = .{};
     for (names.items) |name| {
-        const bytes = try dir.readFileAlloc(allocator, name, 16 * 1024 * 1024);
+        const bytes = try dir.readFileAlloc(io, name, allocator, .limited(16 * 1024 * 1024));
         defer allocator.free(bytes);
         try runFile(allocator, name, bytes, &summary);
     }
@@ -176,9 +176,9 @@ fn decodeHex(allocator: std.mem.Allocator, text: []const u8) ![]u8 {
 
 /// Maps a Solidity type name onto the matching `primitives.Abi.AbiValue` member.
 fn parseValue(allocator: std.mem.Allocator, type_name: []const u8, arg: std.json.Value) !primitives.Abi.AbiValue {
-    inline for (@typeInfo(primitives.Abi.AbiValue).@"union".fields) |member| {
-        if (std.mem.eql(u8, member.name, type_name)) {
-            return @unionInit(primitives.Abi.AbiValue, member.name, try parseAs(member.type, allocator, arg));
+    inline for (comptime std.meta.fieldNames(primitives.Abi.AbiValue)) |name| {
+        if (std.mem.eql(u8, name, type_name)) {
+            return @unionInit(primitives.Abi.AbiValue, name, try parseAs(@FieldType(primitives.Abi.AbiValue, name), allocator, arg));
         }
     }
     return CaseError.UnsupportedAbiType;

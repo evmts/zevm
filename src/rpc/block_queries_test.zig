@@ -50,8 +50,8 @@ fn makeSignedLegacyTx(
         .value = value,
         .data = data,
         .v = 0,
-        .r = [_]u8{0} ** 32,
-        .s = [_]u8{0} ** 32,
+        .r = @as([32]u8, @splat(0)),
+        .s = @as([32]u8, @splat(0)),
     };
     return tx_encoding.signLegacyTransaction(allocator, unsigned, genesis_mod.DEV_ACCOUNTS[0].private_key, chain_id);
 }
@@ -200,7 +200,7 @@ test "getBlockByHash: returns null for zero hash" {
     var bc = try setupBlockchain(allocator);
     defer bc.deinit();
 
-    const result = try block_queries.getBlockByHash(allocator, &bc, [_]u8{0} ** 32, false);
+    const result = try block_queries.getBlockByHash(allocator, &bc, @as([32]u8, @splat(0)), false);
     try testing.expect(result == null);
 }
 
@@ -219,7 +219,7 @@ test "getBlockTransactionCountByHash: returns null for missing block" {
     var bc = try setupBlockchain(allocator);
     defer bc.deinit();
 
-    const result = try block_queries.getBlockTxCountByHash(&bc, [_]u8{0xff} ** 32);
+    const result = try block_queries.getBlockTxCountByHash(&bc, @as([32]u8, @splat(0xff)));
     try testing.expect(result == null);
 }
 
@@ -326,7 +326,7 @@ fn makeTestReceipt(allocator: std.mem.Allocator, tx_hash: [32]u8, block_hash: [3
         .block_hash = block_hash,
         .block_number = block_number,
         .sender = primitives.Address.ZERO_ADDRESS,
-        .to = primitives.Address{ .bytes = [_]u8{0x42} ** 20 },
+        .to = primitives.Address{ .bytes = @as([20]u8, @splat(0x42)) },
         .cumulative_gas_used = 21000,
         .gas_used = 21000,
         .contract_address = null,
@@ -408,7 +408,7 @@ test "getTransactionReceipt: contractAddress non-null for create tx" {
     var receipt = try makeTestReceipt(allocator, tx_hash, block_hash, 1, true);
     defer receipt.deinit(allocator);
     receipt.to = null;
-    receipt.contract_address = primitives.Address{ .bytes = [_]u8{0x99} ** 20 };
+    receipt.contract_address = primitives.Address{ .bytes = @as([20]u8, @splat(0x99)) };
 
     try ri.putBlockReceipts(allocator, block_hash, &[_]primitives.Receipt.Receipt{receipt});
 

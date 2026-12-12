@@ -42,7 +42,7 @@ pub fn computePreviewStateRoot(
     var scratch = flat_layer.BlockLayer.init(
         allocator,
         0,
-        [_]u8{0} ** 32,
+        @as([32]u8, @splat(0)),
         parent_hash,
         flat_codec.empty_trie_root,
     );
@@ -708,7 +708,7 @@ test "computePreviewStateRoot matches commitBlock root without mutating FlatDb" 
 
     var sm = try state_manager.StateManager.init(allocator, null);
     defer sm.deinit();
-    const alice = primitives.Address{ .bytes = [_]u8{0xab} ** 20 };
+    const alice = primitives.Address{ .bytes = @as([20]u8, @splat(0xab)) };
     try sm.setBalance(alice, 42);
     try sm.setStorage(alice, 1, 99);
 
@@ -717,7 +717,7 @@ test "computePreviewStateRoot matches commitBlock root without mutating FlatDb" 
     try std.testing.expectEqual(@as(usize, 0), db.layers.count());
     const committed = try commitBlock(allocator, &db, executor_mod.InlineExecutor.executor(), &sm, .{
         .block_number = 1,
-        .block_hash = [_]u8{1} ** 32,
+        .block_hash = @as([32]u8, @splat(1)),
         .parent_hash = parent,
         .expected_state_root = preview,
     });
@@ -735,12 +735,12 @@ test "rewindPersistedBlock atomically restores accounts, storage, wipes, and Pat
     const state_backend = @import("state_backend.zig");
 
     const h0 = db.persistedMarker().hash;
-    const h1 = [_]u8{0x11} ** 32;
-    const h2a = [_]u8{0x2a} ** 32;
-    const h2b = [_]u8{0x2b} ** 32;
-    const alice = primitives.Address{ .bytes = [_]u8{0xa1} ** 20 };
-    const bob = primitives.Address{ .bytes = [_]u8{0xb2} ** 20 };
-    const contract = primitives.Address{ .bytes = [_]u8{0xc3} ** 20 };
+    const h1 = @as([32]u8, @splat(0x11));
+    const h2a = @as([32]u8, @splat(0x2a));
+    const h2b = @as([32]u8, @splat(0x2b));
+    const alice = primitives.Address{ .bytes = @as([20]u8, @splat(0xa1)) };
+    const bob = primitives.Address{ .bytes = @as([20]u8, @splat(0xb2)) };
+    const contract = primitives.Address{ .bytes = @as([20]u8, @splat(0xc3)) };
 
     // Block 1: fund alice + contract with 2 storage slots, flush to disk.
     var adapter = state_backend.FlatStateBackend.init(&db, h0);

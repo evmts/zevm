@@ -125,7 +125,7 @@ fn findAccumulator(bytes: []const u8, index_entry_offset: usize) !?[32]u8 {
 
 test "Era1Reader parses version, accumulator, footer index, and O(1) block tuples" {
     const allocator = std.testing.allocator;
-    var buf = std.ArrayList(u8){};
+    var buf: std.ArrayList(u8) = .empty;
     defer buf.deinit(allocator);
 
     try e2store.appendEntry(allocator, &buf, e2store.EntryType.version, &.{});
@@ -137,7 +137,7 @@ test "Era1Reader parses version, accumulator, footer index, and O(1) block tuple
     std.mem.writeInt(u256, &td0, 17_179_869_184, .little);
     try e2store.appendEntry(allocator, &buf, e2store.EntryType.total_difficulty, &td0);
 
-    const acc = [_]u8{0xab} ** 32;
+    const acc = @as([32]u8, @splat(0xab));
     try e2store.appendEntry(allocator, &buf, e2store.EntryType.accumulator, &acc);
 
     const idx_off = buf.items.len;

@@ -51,7 +51,7 @@ test "caching resolver writes endpoint-scoped entries and serves them offline" {
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const dir = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir);
 
     var online = CountingUpstream{};
@@ -64,12 +64,12 @@ test "caching resolver writes endpoint-scoped entries and serves them offline" {
     std.crypto.hash.sha2.Sha256.hash(url, &digest, .{});
     const path = try std.fmt.allocPrint(allocator, "endpoints/{x}/10/42/eth_getStorageAt", .{&digest});
     defer allocator.free(path);
-    var block_dir = try tmp.dir.openDir(path, .{ .iterate = true });
-    defer block_dir.close();
+    const block_dir = try tmp.dir.openDir(std.testing.io, path, .{ .iterate = true });
+    defer block_dir.close(std.testing.io);
     var entries = block_dir.iterate();
-    const entry = (try entries.next()) orelse return error.MissingCacheEntry;
+    const entry = (try entries.next(std.testing.io)) orelse return error.MissingCacheEntry;
     try std.testing.expect(std.mem.endsWith(u8, entry.name, ".json"));
-    try std.testing.expect((try entries.next()) == null);
+    try std.testing.expect((try entries.next(std.testing.io)) == null);
 
     var offline = CountingUpstream{ .offline = true };
     var cold = fork_disk_cache.CachingResolver{ .inner = offline.resolver(), .dir = dir, .url = url, .block_number = 42 };
@@ -83,7 +83,7 @@ test "fork_disk_cache isolates URLs with the same chain ID and fork block" {
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const dir = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir);
     const urls = [_][]const u8{ url, "https://other.example" };
     const markers = [_][]const u8{ "\"from A\"", "\"from B\"" };
@@ -119,7 +119,7 @@ test "caching resolver never stores null results or moving-tag reads" {
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const dir = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir);
 
     var online = CountingUpstream{};

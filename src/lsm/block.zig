@@ -51,7 +51,7 @@ pub fn load(comptime T: type, bytes: []const u8) !T {
 }
 
 pub fn crc(bytes: []const u8) u32 {
-    return std.hash.crc.Crc32Iscsi.hash(bytes);
+    return std.hash.crc.@"CRC-32/ISCSI".hash(bytes);
 }
 
 /// Strips and verifies a CRC trailer.
@@ -82,8 +82,8 @@ pub fn appendEntry(
 
 /// Accumulates one block on an arena. Keys must ascend.
 pub const Builder = struct {
-    bytes: std.ArrayList(u8) = .{},
-    restarts: std.ArrayList(u32) = .{},
+    bytes: std.ArrayList(u8) = .empty,
+    restarts: std.ArrayList(u32) = .empty,
     count: usize = 0,
 
     pub fn add(self: *Builder, allocator: std.mem.Allocator, key: []const u8, value: ?[]const u8) !void {

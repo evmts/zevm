@@ -28,7 +28,7 @@ pub fn handleStatus(
 ) !std.json.Value {
     try validateNoParams(params);
 
-    var obj = std.json.ObjectMap.init(allocator);
+    var obj: std.json.ObjectMap = .empty;
     try putOwnedJson(&obj, allocator, "pending", .{ .string = try quantityHex(allocator, rt.pool.pendingCount()) });
     try putOwnedJson(&obj, allocator, "queued", .{ .string = try quantityHex(allocator, rt.pool.queuedCount()) });
     return .{ .object = obj };
@@ -74,8 +74,8 @@ fn poolEntriesFiltered(
     shape: EntryShape,
     only_sender: ?primitives.Address,
 ) !std.json.Value {
-    var pending = std.json.ObjectMap.init(allocator);
-    var queued = std.json.ObjectMap.init(allocator);
+    var pending: std.json.ObjectMap = .empty;
+    var queued: std.json.ObjectMap = .empty;
 
     var ready_ranges = std.AutoHashMapUnmanaged([20]u8, txpool_mod.TransactionPool.ReadyRange){};
     defer ready_ranges.deinit(allocator);
@@ -94,7 +94,7 @@ fn poolEntriesFiltered(
         }
     }
 
-    var obj = std.json.ObjectMap.init(allocator);
+    var obj: std.json.ObjectMap = .empty;
     try putOwnedJson(&obj, allocator, "pending", .{ .object = pending });
     try putOwnedJson(&obj, allocator, "queued", .{ .object = queued });
     return .{ .object = obj };
@@ -137,7 +137,7 @@ pub fn transactionObject(allocator: std.mem.Allocator, tx: txpool_mod.PooledTran
 }
 
 fn fallbackTransactionObject(allocator: std.mem.Allocator, tx: txpool_mod.PooledTransaction) !std.json.Value {
-    var obj = std.json.ObjectMap.init(allocator);
+    var obj: std.json.ObjectMap = .empty;
     const type_field: u8 = switch (tx.receipt_type) {
         .legacy => 0,
         .eip2930 => 1,
@@ -166,7 +166,7 @@ fn decodedTransactionObject(
     pooled: txpool_mod.PooledTransaction,
     decoded: tx_encoding.DecodedEnvelope,
 ) !std.json.Value {
-    var obj = std.json.ObjectMap.init(allocator);
+    var obj: std.json.ObjectMap = .empty;
     switch (decoded) {
         .legacy => |tx| {
             try putCommonTransactionFields(&obj, allocator, pooled, tx.nonce, tx.gas_limit, tx.to, tx.value, tx.data, 0);
@@ -263,7 +263,7 @@ fn accessListValue(
 ) !std.json.Value {
     var array = std.json.Array.init(allocator);
     for (access_list) |entry| {
-        var obj = std.json.ObjectMap.init(allocator);
+        var obj: std.json.ObjectMap = .empty;
         try putOwnedJson(&obj, allocator, "address", .{ .string = try addressString(allocator, entry.address) });
         try putOwnedJson(&obj, allocator, "storageKeys", try hashArrayValue(allocator, entry.storage_keys));
         try array.append(.{ .object = obj });
@@ -277,7 +277,7 @@ fn authorizationListValue(
 ) !std.json.Value {
     var array = std.json.Array.init(allocator);
     for (authorization_list) |entry| {
-        var obj = std.json.ObjectMap.init(allocator);
+        var obj: std.json.ObjectMap = .empty;
         try putOwnedJson(&obj, allocator, "chainId", .{ .string = try quantityHex(allocator, entry.chain_id) });
         try putOwnedJson(&obj, allocator, "address", .{ .string = try addressString(allocator, entry.address) });
         try putOwnedJson(&obj, allocator, "nonce", .{ .string = try quantityHex(allocator, entry.nonce) });
@@ -340,7 +340,7 @@ fn getOrCreateAccount(
 
     const owned_key = try allocator.dupe(u8, key);
     errdefer allocator.free(owned_key);
-    try section.put(owned_key, .{ .object = std.json.ObjectMap.init(allocator) });
+    try section.put(allocator, owned_key, .{ .object = .empty });
 
     const inserted = section.getPtr(key) orelse return error.InvalidTxpoolShape;
     return switch (inserted.*) {
@@ -384,7 +384,7 @@ fn putOwnedJson(
 ) !void {
     const owned_key = try allocator.dupe(u8, key);
     errdefer allocator.free(owned_key);
-    try obj.put(owned_key, value);
+    try obj.put(allocator, owned_key, value);
 }
 
 fn putJsonOwnedKey(
@@ -394,7 +394,7 @@ fn putJsonOwnedKey(
     value: std.json.Value,
 ) !void {
     errdefer allocator.free(key);
-    try obj.put(key, value);
+    try obj.put(allocator, key, value);
 }
 
 fn decimalKey(allocator: std.mem.Allocator, nonce: u64) ![]u8 {

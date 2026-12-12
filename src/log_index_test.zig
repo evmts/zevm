@@ -152,8 +152,8 @@ test "log_index: filter by single address" {
     var bh: [32]u8 = undefined;
     @memset(&bh, 0x01);
 
-    const addr1 = primitives.Address{ .bytes = [_]u8{0x01} ** 20 };
-    const addr2 = primitives.Address{ .bytes = [_]u8{0x02} ** 20 };
+    const addr1 = primitives.Address{ .bytes = @as([20]u8, @splat(0x01)) };
+    const addr2 = primitives.Address{ .bytes = @as([20]u8, @splat(0x02)) };
 
     var r1 = try makeReceiptWithLogs(allocator, addr1, null, 1);
     defer r1.deinit(allocator);
@@ -182,9 +182,9 @@ test "log_index: filter by address array (OR semantics)" {
     var bh: [32]u8 = undefined;
     @memset(&bh, 0x01);
 
-    const addr1 = primitives.Address{ .bytes = [_]u8{0x01} ** 20 };
-    const addr2 = primitives.Address{ .bytes = [_]u8{0x02} ** 20 };
-    const addr3 = primitives.Address{ .bytes = [_]u8{0x03} ** 20 };
+    const addr1 = primitives.Address{ .bytes = @as([20]u8, @splat(0x01)) };
+    const addr2 = primitives.Address{ .bytes = @as([20]u8, @splat(0x02)) };
+    const addr3 = primitives.Address{ .bytes = @as([20]u8, @splat(0x03)) };
 
     var r1 = try makeReceiptWithLogs(allocator, addr1, null, 1);
     defer r1.deinit(allocator);
@@ -396,9 +396,9 @@ test "log_index: failed append leaves the index unchanged (#53)" {
     defer idx.deinit(allocator);
 
     const addr = primitives.Address.ZERO_ADDRESS;
-    const topic = [_]u8{0x77} ** 32;
-    const block_one = [_]u8{0x01} ** 32;
-    const block_two = [_]u8{0x02} ** 32;
+    const topic = @as([32]u8, @splat(0x77));
+    const block_one = @as([32]u8, @splat(0x01));
+    const block_two = @as([32]u8, @splat(0x02));
 
     var first = try makeReceiptWithLogs(testing.allocator, addr, topic, 1);
     defer first.deinit(testing.allocator);
@@ -443,7 +443,7 @@ test "log_index: empty address list is a wildcard" {
 
     var bh: [32]u8 = undefined;
     @memset(&bh, 0x01);
-    const addr = primitives.Address{ .bytes = [_]u8{0x11} ** 20 };
+    const addr = primitives.Address{ .bytes = @as([20]u8, @splat(0x11)) };
 
     var receipt = try makeReceiptWithLogs(allocator, addr, null, 2);
     defer receipt.deinit(allocator);
@@ -464,7 +464,7 @@ test "log_index: removeBlocksAbove drops stale blocks by number and by hash" {
     var idx = log_index.LogIndex.init();
     defer idx.deinit(allocator);
 
-    const addr = primitives.Address{ .bytes = [_]u8{0x22} ** 20 };
+    const addr = primitives.Address{ .bytes = @as([20]u8, @splat(0x22)) };
     var hashes: [4][32]u8 = undefined;
     for (&hashes, 0..) |*hash, i| @memset(hash, @intCast(i + 1));
 
@@ -505,7 +505,7 @@ test "log_index: failed append leaves the index unchanged" {
     var idx = log_index.LogIndex.init();
     defer idx.deinit(base);
 
-    const addr = primitives.Address{ .bytes = [_]u8{0x33} ** 20 };
+    const addr = primitives.Address{ .bytes = @as([20]u8, @splat(0x33)) };
     var bh: [32]u8 = undefined;
     @memset(&bh, 0x07);
     var receipt = try makeReceiptWithLogs(base, addr, null, 3);
@@ -537,7 +537,7 @@ test "log_index: wildcard topic positions still require that many topics (Geth p
 
     var bh: [32]u8 = undefined;
     @memset(&bh, 0x09);
-    const topic_a = [_]u8{0xaa} ** 32;
+    const topic_a = @as([32]u8, @splat(0xaa));
 
     var log0_receipt = try makeReceiptWithLogs(allocator, primitives.Address.ZERO_ADDRESS, null, 1);
     defer log0_receipt.deinit(allocator);
@@ -580,8 +580,8 @@ test "log_index: overwriting a block number removes the old block hash from bloc
     var idx = log_index.LogIndex.init();
     defer idx.deinit(allocator);
 
-    const old_hash = [_]u8{0x11} ** 32;
-    const new_hash = [_]u8{0x22} ** 32;
+    const old_hash = @as([32]u8, @splat(0x11));
+    const new_hash = @as([32]u8, @splat(0x22));
 
     var r1 = try makeReceiptWithLogs(allocator, primitives.Address.ZERO_ADDRESS, null, 1);
     defer r1.deinit(allocator);
@@ -608,8 +608,8 @@ test "log_index: queryBounded stops early at max_results" {
 
     var r = try makeReceiptWithLogs(allocator, primitives.Address.ZERO_ADDRESS, null, 3);
     defer r.deinit(allocator);
-    try idx.appendBlockLogs(allocator, 1, [_]u8{0x01} ** 32, &[_]primitives.Receipt.Receipt{r});
-    try idx.appendBlockLogs(allocator, 2, [_]u8{0x02} ** 32, &[_]primitives.Receipt.Receipt{r});
+    try idx.appendBlockLogs(allocator, 1, @as([32]u8, @splat(0x01)), &[_]primitives.Receipt.Receipt{r});
+    try idx.appendBlockLogs(allocator, 2, @as([32]u8, @splat(0x02)), &[_]primitives.Receipt.Receipt{r});
 
     const bounded = try idx.queryBounded(allocator, .{ .from_block = 1, .to_block = 2 }, 2, 4);
     defer allocator.free(bounded);

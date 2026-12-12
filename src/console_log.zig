@@ -1,4 +1,5 @@
 const std = @import("std");
+const native_io = @import("platform/native/io.zig");
 const primitives = @import("primitives");
 const guillotine_mini = @import("guillotine_mini");
 
@@ -18,8 +19,8 @@ pub const MAX_ENTRY_BYTES: usize = 64 * 1024;
 pub const ConsoleLogBuffer = struct {
     allocator: std.mem.Allocator,
     capacity: usize = DEFAULT_CAPACITY,
-    mutex: std.Thread.Mutex = .{},
-    slots: std.ArrayList([]u8) = .{},
+    mutex: native_io.Mutex = .{},
+    slots: std.ArrayList([]u8) = .empty,
     head: usize = 0,
     count: usize = 0,
 
@@ -110,13 +111,13 @@ pub const ConsoleLogBuffer = struct {
         var entries = self.slots;
         const head = self.head;
         const count = self.count;
-        self.slots = .{};
+        self.slots = .empty;
         self.head = 0;
         self.count = 0;
 
         if (count == 0) {
             entries.deinit(self.allocator);
-            entries = .{};
+            entries = .empty;
         } else {
             if (head != 0) {
                 std.mem.rotate([]u8, entries.items, head);

@@ -1,4 +1,5 @@
 const std = @import("std");
+const byte_input = @import("byte_input.zig");
 const builtin = @import("builtin");
 const primitives = @import("primitives");
 const crypto = @import("crypto");
@@ -10,10 +11,10 @@ const formats = std.enums.values(Format);
 /// default `zig build test` graph runs a reduced count that still covers every
 /// format and all 32 signature byte widths. `zig build fuzz -Doptimize=ReleaseSafe`
 /// (CI fuzz job) runs the full count.
-const trials = if (builtin.mode == .Debug) 36 else 312;
+const trials = if (builtin.mode == .debug) 36 else 312;
 /// Byte stride for the exhaustive wire-position mutation pass on the seeds.
-const mutation_stride: usize = if (builtin.mode == .Debug) 7 else 1;
-const zero_scalar = [_]u8{0} ** 32;
+const mutation_stride: usize = if (builtin.mode == .debug) 7 else 1;
+const zero_scalar = @as([32]u8, @splat(0));
 
 fn quantity(random: std.Random, comptime T: type) T {
     return switch (random.uintLessThan(u8, 8)) {
@@ -334,15 +335,15 @@ fn seedList(comptime fields: []const u8) []const u8 {
         std.fmt.comptimePrint("{c}{c}{s}", .{ @as(u8, 0xf8), @as(u8, fields.len), fields });
 }
 
-const address = "\x94" ++ "\x22" ** 20;
+const address = "\x94" ++ (&@as([20]u8, @splat("\x22"[0])));
 // This r is the x coordinate of a secp256k1 point, and s is in the low half.
 // Recovery therefore reaches address comparison on these hand-built seeds.
-const full_rs = "\xa0" ++ "\x22" ** 32 ++ "\xa0" ++ "\x33" ** 32;
+const full_rs = "\xa0" ++ (&@as([32]u8, @splat("\x22"[0]))) ++ "\xa0" ++ (&@as([32]u8, @splat("\x33"[0])));
 const legacy_fields = "\x01\x02\x82\x52\x08\x80\x80\x80";
 const dynamic_fields = "\x01\x80\x01\x02\x82\x52\x08" ++ address ++ "\x80\x82\x00\xff";
-const key_list = seedList("\xa0" ++ "\x00" ** 31 ++ "\x01");
+const key_list = seedList("\xa0" ++ (&@as([31]u8, @splat("\x00"[0]))) ++ "\x01");
 const access_list = seedList(seedList(address ++ key_list));
-const blob_hash_list = seedList("\xa0\x01" ++ "\x42" ** 31);
+const blob_hash_list = seedList("\xa0\x01" ++ (&@as([31]u8, @splat("\x42"[0]))));
 const auth_fields = "\x01" ++ address ++ "\x80\x01";
 const auth_list = seedList(seedList(auth_fields ++ full_rs));
 const short_auth_list = seedList(seedList(auth_fields ++ "\x01\x02"));
@@ -361,7 +362,7 @@ const malformed_seeds = [_][]const u8{
     "\x00",
     "\x7f\xc0",
     "\x03\xc2\xc0\x01",
-    "\xff" ++ "\xff" ** 8,
+    "\xff" ++ (&@as([8]u8, @splat("\xff"[0]))),
     "\x01\xf8\x00",
     seedList("\x82\x00\x01" ++ legacy_fields[1..] ++ "\x1b\x01\x02"),
 };
@@ -424,7 +425,7 @@ test "property: malformed RLP, integer padding, remainders and unknown types are
         defer allocator.free(unknown_wire);
         try expectRejected(unknown_wire, error.InvalidTransactionType);
 
-        var huge = [_]u8{0xff} ** 9;
+        var huge = @as([9]u8, @splat(0xff));
         if (i % 2 == 0) {
             random.bytes(huge[2..]);
             huge[1] = 0x80;
@@ -521,7 +522,7 @@ fn checkHelpers(decoded: encoding.DecodedEnvelope, raw: []const u8) !void {
             const receipt = @field(primitives.Receipt.TransactionType, @tagName(tag));
             try std.testing.expectEqual(receipt, encoding.envelopeReceiptType(decoded));
             const wire_type: u8 = if (raw[0] >= 0xc0) 0 else raw[0];
-            try std.testing.expectEqual(wire_type, @intFromEnum(@field(primitives.Transaction.TransactionType, @tagName(tag))));
+            try std.testing.expectEqual(wire_type, @backingInt(@field(primitives.Transaction.TransactionType, @tagName(tag))));
             const chain: ?u64 = if (tag != .legacy) tx.chain_id else if (tx.v >= 35) (tx.v - 35) / 2 else null;
             try std.testing.expectEqual(chain, encoding.envelopeChainId(decoded));
             const entries: []const primitives.Transaction.AccessListItem = if (tag == .legacy) &.{} else tx.access_list;
@@ -649,7 +650,7 @@ fn fuzzWithCorpus(comptime target: fn (void, []const u8) anyerror!void) !void {
     defer allocator.free(wires.v0);
     defer allocator.free(wires.v1);
     const corpus = wire_seeds ++ malformed_seeds ++ [_][]const u8{ wires.v0, wires.v1, short_typed, short_auth, zero_signature };
-    try std.testing.fuzz({}, target, .{ .corpus = &corpus });
+    try byte_input.fuzz({}, target, .{ .corpus = &corpus });
 }
 
 test "fuzz: decodeEnvelope preserves canonical bytes, hashes and decoded fields" {

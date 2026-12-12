@@ -46,7 +46,7 @@ fn parseFork(name: []const u8) ?Fork {
 fn classify(seal: []const u8, network: []const u8) ?Outcome {
     if (eq(u8, seal, "Ethash")) return .ethash_pow_seal;
     if (!eq(u8, seal, "NoProof")) return .other_seal;
-    if (std.mem.indexOf(u8, network, "To") != null) return .transition_fork;
+    if (std.mem.find(u8, network, "To") != null) return .transition_fork;
     const fork = parseFork(network) orelse return .other_fork;
     if (fork.isBefore(.MERGE)) return .legacy_pow;
     if (fork.isAtLeast(.OSAKA)) return .other_fork;
@@ -337,7 +337,7 @@ fn runJsonBytes(path: []const u8, data: []const u8, opts: Options, counts: *Coun
     // negative unit test ("This is a unit test for retesteth logic") that pairs a
     // valid 1-byte `extraData` block with a deliberately false EXTRA_DATA_TOO_BIG
     // expectation; Geth/Reth/Nethermind/evmone exclude it from consensus runs.
-    if (std.mem.indexOf(u8, path, "bcExpectSection/filling_unexpectedException.json") != null) return;
+    if (std.mem.find(u8, path, "bcExpectSection/filling_unexpectedException.json") != null) return;
     var file_arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer file_arena.deinit();
     const a = file_arena.allocator();
@@ -346,7 +346,7 @@ fn runJsonBytes(path: []const u8, data: []const u8, opts: Options, counts: *Coun
     var it = fixtures.object.iterator();
     while (it.next()) |entry| {
         const name = entry.key_ptr.*;
-        if (std.mem.indexOf(u8, path, opts.filter) == null and std.mem.indexOf(u8, name, opts.filter) == null) continue;
+        if (std.mem.find(u8, path, opts.filter) == null and std.mem.find(u8, name, opts.filter) == null) continue;
         var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
         defer arena.deinit();
         const outcome = runCase(arena.allocator(), entry.value_ptr.*) catch |err| {
@@ -358,17 +358,17 @@ fn runJsonBytes(path: []const u8, data: []const u8, opts: Options, counts: *Coun
         if (opts.mode == .verbose) std.debug.print("{s} [{s}] {s}\n", .{ path, name, @tagName(outcome) });
     }
 }
-fn runFile(dir: std.fs.Dir, path: []const u8, opts: Options, counts: *Counts) !void {
+fn runFile(io: std.Io, dir: std.Io.Dir, path: []const u8, opts: Options, counts: *Counts) !void {
     var read_arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer read_arena.deinit();
-    const data = try dir.readFileAlloc(read_arena.allocator(), path, 256 * 1024 * 1024);
+    const data = try dir.readFileAlloc(io, path, read_arena.allocator(), .limited(256 * 1024 * 1024));
     try runJsonBytes(path, data, opts, counts);
 }
-fn runArchive(a: Allocator, archive_path: []const u8, opts: Options, counts: *Counts, file_errors: *usize) !void {
-    var file = try std.fs.cwd().openFile(archive_path, .{});
-    defer file.close();
+fn runArchive(io: std.Io, a: Allocator, archive_path: []const u8, opts: Options, counts: *Counts, file_errors: *usize) !void {
+    var file = try std.Io.Dir.cwd().openFile(io, archive_path, .{});
+    defer file.close(io);
     var file_buffer: [64 * 1024]u8 = undefined;
-    var file_reader = file.reader(&file_buffer);
+    var file_reader = file.reader(io, &file_buffer);
     const window = try a.alloc(u8, std.compress.flate.max_window_len);
     defer a.free(window);
     var decompress = std.compress.flate.Decompress.init(&file_reader.interface, .gzip, window);
@@ -381,7 +381,7 @@ fn runArchive(a: Allocator, archive_path: []const u8, opts: Options, counts: *Co
     while (try it.next()) |member| {
         if (member.kind != .file) continue;
         if (!std.mem.endsWith(u8, member.name, ".json")) continue;
-        if (std.mem.indexOf(u8, member.name, "/.meta/") != null) continue;
+        if (std.mem.find(u8, member.name, "/.meta/") != null) continue;
         var contents: std.Io.Writer.Allocating = .init(std.heap.page_allocator);
         defer contents.deinit();
         try it.streamRemaining(member, &contents.writer);
@@ -394,27 +394,28 @@ fn runArchive(a: Allocator, archive_path: []const u8, opts: Options, counts: *Co
 fn less(_: void, l: []const u8, r: []const u8) bool {
     return std.mem.lessThan(u8, l, r);
 }
-pub fn main() !void {
+pub fn main(init: std.process.Init) !void {
+    const io = init.io;
     var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const args = try std.process.argsAlloc(a);
+    const args = try init.minimal.args.toSlice(init.arena.allocator());
     const opts = try options(args[1..]);
     var counts = Counts.initFill(0);
     var file_errors: usize = 0;
     if (opts.archive) |archive_path| {
-        try runArchive(a, archive_path, opts, &counts, &file_errors);
+        try runArchive(io, a, archive_path, opts, &counts, &file_errors);
     } else {
-        var dir = try std.fs.cwd().openDir(opts.path, .{ .iterate = true });
-        defer dir.close();
+        var dir = try std.Io.Dir.cwd().openDir(io, opts.path, .{ .iterate = true });
+        defer dir.close(io);
         var walker = try dir.walk(a);
         defer walker.deinit();
         var paths: std.ArrayList([]const u8) = .empty;
-        while (try walker.next()) |entry| {
+        while (try walker.next(io)) |entry| {
             if (entry.kind == .file and std.mem.endsWith(u8, entry.basename, ".json") and !eq(u8, entry.path, ".meta/index.json")) try paths.append(a, try a.dupe(u8, entry.path));
         }
         std.mem.sort([]const u8, paths.items, {}, less);
-        for (paths.items) |path| runFile(dir, path, opts, &counts) catch |err| {
+        for (paths.items) |path| runFile(io, dir, path, opts, &counts) catch |err| {
             if (opts.mode != .summary) std.debug.print("{s} {s}\n", .{ path, @errorName(err) });
             file_errors += 1;
         };
@@ -472,7 +473,7 @@ test "inline NoProof valid import and invalid commitment leave the expected head
     h.base_fee_per_gas = 7;
     const child = try emptyBlockRlp(a, &h);
     const child_hash = (try decode(a, child)).hash;
-    h.receipts_root = [_]u8{0xff} ** 32;
+    h.receipts_root = @as([32]u8, @splat(0xff));
     const invalid = try emptyBlockRlp(a, &h);
     for ([_]bool{ false, true }) |expect_invalid| {
         const json = try std.json.Stringify.valueAlloc(a, .{

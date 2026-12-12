@@ -67,7 +67,7 @@ const max_labels: usize = 8;
 pub const Asm = struct {
     allocator: std.mem.Allocator,
     code: std.ArrayListUnmanaged(u8) = .empty,
-    labels: [max_labels]?u16 = [_]?u16{null} ** max_labels,
+    labels: [max_labels]?u16 = @as([max_labels]?u16, @splat(null)),
     fixups: std.ArrayListUnmanaged(Fixup) = .empty,
 
     const Fixup = struct { at: usize, label: u8 };
@@ -82,7 +82,7 @@ pub const Asm = struct {
     }
 
     pub fn op(self: *Asm, o: Op) !void {
-        try self.code.append(self.allocator, @intFromEnum(o));
+        try self.code.append(self.allocator, @backingInt(o));
     }
 
     pub fn ops(self: *Asm, list: []const Op) !void {
@@ -95,7 +95,7 @@ pub const Asm = struct {
         const len: usize = (256 - @clz(value) + 7) / 8;
         var be: [32]u8 = undefined;
         std.mem.writeInt(u256, &be, value, .big);
-        try self.code.append(self.allocator, @intFromEnum(Op.push1) + @as(u8, @intCast(len - 1)));
+        try self.code.append(self.allocator, @backingInt(Op.push1) + @as(u8, @intCast(len - 1)));
         try self.code.appendSlice(self.allocator, be[32 - len ..]);
     }
 
@@ -299,7 +299,7 @@ const child_initcode = [_]u8{ 0x60, 0x2a, 0x5f, 0x55, 0x60, 0x01, 0x5f, 0xf3 };
 const doomed_initcode = [_]u8{ 0x33, 0xff };
 
 fn leftAligned(bytes: []const u8) u256 {
-    var word = [_]u8{0} ** 32;
+    var word = @as([32]u8, @splat(0));
     @memcpy(word[0..bytes.len], bytes);
     return std.mem.readInt(u256, &word, .big);
 }

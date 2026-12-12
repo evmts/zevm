@@ -147,7 +147,7 @@ fn testId(seed: u8) [64]u8 {
 }
 
 test "p2p discv4 log distance" {
-    const zero = [_]u8{0} ** 32;
+    const zero = @as([32]u8, @splat(0));
     try std.testing.expectEqual(@as(u16, 0), logDistance(zero, zero));
     var one = zero;
     one[31] = 1;
@@ -194,7 +194,7 @@ test "p2p discv4 table bucket holds at most k entries" {
     var full_seen = false;
     var seed: u16 = 1;
     while (seed < 200) : (seed += 1) {
-        var id = [_]u8{0} ** 64;
+        var id = @as([64]u8, @splat(0));
         std.mem.writeInt(u16, id[0..2], seed, .big);
         const result = try addTest(&table, allocator, id, false);
         if (result == .full) full_seen = true;

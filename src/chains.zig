@@ -235,11 +235,11 @@ fn effectiveSpecFor(comptime chain: ChainId) guillotine_chains.ChainSpec {
 pub fn metadata(chain: ChainId) ChainMetadata {
     if (comptime evm_backend.guillotine_supported) {
         const table = comptime blk: {
-            const count = @typeInfo(ChainId).@"enum".fields.len;
+            const count = std.enums.values(ChainId).len;
             var arr: [count]ChainMetadata = undefined;
             for (ChainId.ALL) |cid| {
                 const s = effectiveSpecFor(cid);
-                arr[@intFromEnum(cid)] = .{
+                arr[@backingInt(cid)] = .{
                     .id = cid,
                     .name = s.name,
                     .chain_id = s.chain_id,
@@ -264,7 +264,7 @@ pub fn metadata(chain: ChainId) ChainMetadata {
             }
             break :blk arr;
         };
-        return table[@intFromEnum(chain)];
+        return table[@backingInt(chain)];
     } else {
         return wasmFallbackMetadata(chain);
     }
@@ -1099,7 +1099,7 @@ test "live positive and negative execution vectors across all 8 execution classe
         defer eth.deinit();
 
         // base=3, exp=2, mod=5 => 3^2 mod 5 = 4
-        var modexp_input = [_]u8{0} ** 99;
+        var modexp_input = @as([99]u8, @splat(0));
         modexp_input[31] = 1;
         modexp_input[63] = 1;
         modexp_input[95] = 1;
@@ -1183,7 +1183,7 @@ test "live positive and negative execution vectors across all 8 execution classe
         const crypto = @import("crypto");
         const curve = crypto.secp256k1;
         const n = curve.SECP256K1_N;
-        const hash = [_]u8{0x33} ** 32;
+        const hash = @as([32]u8, @splat(0x33));
         const k: u256 = 0x1337;
         const r = curve.AffinePoint.generator().scalarMul(k).x % n;
         const e = std.mem.readInt(u256, &hash, .big) % n;

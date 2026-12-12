@@ -42,7 +42,7 @@ fn rpc(allocator: std.mem.Allocator, rt: *runtime.NodeRuntime, body: []const u8)
 fn send(allocator: std.mem.Allocator, rt: *runtime.NodeRuntime, body: []const u8) !void {
     const response = try rpc(allocator, rt, body);
     defer allocator.free(response);
-    if (std.mem.indexOf(u8, response, "\"error\"") != null) {
+    if (std.mem.find(u8, response, "\"error\"") != null) {
         std.log.err("rpc error for {s}: {s}", .{ body, response });
         return error.RpcFailed;
     }
@@ -97,7 +97,7 @@ test "history index equals block replay at every block of a per-block chain" {
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const path = try tmp.dir.realpathAlloc(allocator, ".");
+    const path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(path);
     var rt = try runtime.NodeRuntime.init(allocator, .{ .datadir = path, .history_retention = null });
     defer rt.deinit();
@@ -123,7 +123,7 @@ test "history index survives restart and falls back to replay for unrecorded blo
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const path = try tmp.dir.realpathAlloc(allocator, ".");
+    const path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(path);
     {
         var rt = try runtime.NodeRuntime.init(allocator, .{ .datadir = path, .history_retention = null });
@@ -169,7 +169,7 @@ const historical_queries = [_][]const u8{
 
 /// Runs every historical query at every block and returns the joined responses.
 fn captureHistorical(allocator: std.mem.Allocator, rt: *runtime.NodeRuntime) ![]u8 {
-    var out = std.ArrayList(u8){};
+    var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
     var number: u64 = 0;
     while (number <= rt.head_block_number) : (number += 1) {
@@ -180,7 +180,7 @@ fn captureHistorical(allocator: std.mem.Allocator, rt: *runtime.NodeRuntime) ![]
             defer allocator.free(body);
             const response = try rpc(allocator, rt, body);
             defer allocator.free(response);
-            try std.testing.expect(std.mem.indexOf(u8, response, "\"error\"") == null);
+            try std.testing.expect(std.mem.find(u8, response, "\"error\"") == null);
             try out.appendSlice(allocator, response);
             try out.append(allocator, '\n');
         }
@@ -192,7 +192,7 @@ test "historical JSON-RPC answers are byte-identical with and without the histor
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const path = try tmp.dir.realpathAlloc(allocator, ".");
+    const path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(path);
     const with_history = blk: {
         var rt = try runtime.NodeRuntime.init(allocator, .{ .datadir = path, .history_retention = null });
@@ -216,7 +216,7 @@ test "history retention window prunes old blocks and replay still answers them" 
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const path = try tmp.dir.realpathAlloc(allocator, ".");
+    const path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(path);
     var rt = try runtime.NodeRuntime.init(allocator, .{ .datadir = path, .history_retention = 2 });
     defer rt.deinit();
@@ -238,7 +238,7 @@ test "history keeps a dev override made at an unchanged head" {
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const path = try tmp.dir.realpathAlloc(allocator, ".");
+    const path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(path);
     var rt = try runtime.NodeRuntime.init(allocator, .{ .datadir = path, .history_retention = null });
     defer rt.deinit();
@@ -270,7 +270,7 @@ test "historical eth_call reads past contract state from the history index witho
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const path = try tmp.dir.realpathAlloc(allocator, ".");
+    const path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(path);
     var rt = try runtime.NodeRuntime.init(allocator, .{ .datadir = path, .history_retention = null });
     defer rt.deinit();

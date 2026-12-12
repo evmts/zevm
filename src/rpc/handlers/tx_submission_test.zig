@@ -49,8 +49,8 @@ fn signTestLegacyTx(
         .value = value,
         .data = &[_]u8{},
         .v = 0,
-        .r = [_]u8{0} ** 32,
-        .s = [_]u8{0} ** 32,
+        .r = @as([32]u8, @splat(0)),
+        .s = @as([32]u8, @splat(0)),
     };
 
     const signed_tx = try tx_encoding.signLegacyTransaction(allocator, unsigned_tx, private_key, chain_id);
@@ -202,7 +202,7 @@ test "eth_sendRawTransaction valid tx returns hash and inserts into pool" {
     const result = try tx_submission.handleSendRawTransaction(std.testing.allocator, &rt, makeRawTxParams(hex));
 
     // Should return a non-zero hash
-    const zero_hash = [_]u8{0} ** 32;
+    const zero_hash = @as([32]u8, @splat(0));
     try std.testing.expect(!std.mem.eql(u8, &result.value.bytes, &zero_hash));
 
     // Pool should contain 1 tx
@@ -416,19 +416,19 @@ test "eth_sendTransaction managed account signs and returns hash" {
     defer rt.deinit();
     try rt.setMiningConfig(.manual);
 
-    var obj = std.json.ObjectMap.init(std.testing.allocator);
-    defer obj.deinit();
-    try obj.put("from", .{ .string = "0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266" });
-    try obj.put("to", .{ .string = "0x70997970C51812dc3A010C7d01b50e0d17dc79C8" });
-    try obj.put("value", .{ .string = "0x3e8" }); // 1000 wei
-    try obj.put("gas", .{ .string = "0x5208" }); // 21000
+    var obj: std.json.ObjectMap = .empty;
+    defer obj.deinit(std.testing.allocator);
+    try obj.put(std.testing.allocator, "from", .{ .string = "0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266" });
+    try obj.put(std.testing.allocator, "to", .{ .string = "0x70997970C51812dc3A010C7d01b50e0d17dc79C8" });
+    try obj.put(std.testing.allocator, "value", .{ .string = "0x3e8" }); // 1000 wei
+    try obj.put(std.testing.allocator, "gas", .{ .string = "0x5208" }); // 21000
 
     const params = jsonrpc.eth.SendTransaction.Params{
         .transaction = .{ .value = .{ .object = obj } },
     };
 
     const result = try tx_submission.handleSendTransaction(std.testing.allocator, &rt, params);
-    const zero_hash = [_]u8{0} ** 32;
+    const zero_hash = @as([32]u8, @splat(0));
     try std.testing.expect(!std.mem.eql(u8, &result.value.bytes, &zero_hash));
     try std.testing.expectEqual(@as(usize, 1), rt.pool.pendingCount());
 
@@ -474,14 +474,14 @@ test "eth_sendTransaction uses runtime hardfork policy for intrinsic gas" {
 
     // STOP followed by padding is valid initcode, so estimation reaches the
     // intrinsic floor and still distinguishes pre-Shanghai initcode pricing.
-    const initcode_bytes = [_]u8{0x00} ** 33;
+    const initcode_bytes = @as([33]u8, @splat(0x00));
     const initcode_hex = "0x000000000000000000000000000000000000000000000000000000000000000000";
     try std.testing.expectEqual(@as(usize, initcode_bytes.len), (initcode_hex.len - 2) / 2);
 
-    var obj = std.json.ObjectMap.init(std.testing.allocator);
-    defer obj.deinit();
-    try obj.put("from", .{ .string = "0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266" });
-    try obj.put("data", .{ .string = initcode_hex });
+    var obj: std.json.ObjectMap = .empty;
+    defer obj.deinit(std.testing.allocator);
+    try obj.put(std.testing.allocator, "from", .{ .string = "0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266" });
+    try obj.put(std.testing.allocator, "data", .{ .string = initcode_hex });
 
     const params = jsonrpc.eth.SendTransaction.Params{
         .transaction = .{ .value = .{ .object = obj } },
@@ -497,13 +497,13 @@ test "eth_sendTransaction queues explicit future nonce" {
     var rt = try makeRuntime();
     defer rt.deinit();
 
-    var obj = std.json.ObjectMap.init(std.testing.allocator);
-    defer obj.deinit();
-    try obj.put("from", .{ .string = "0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266" });
-    try obj.put("to", .{ .string = "0x70997970C51812dc3A010C7d01b50e0d17dc79C8" });
-    try obj.put("nonce", .{ .string = "0x2" });
-    try obj.put("value", .{ .string = "0x3e8" });
-    try obj.put("gas", .{ .string = "0x5208" });
+    var obj: std.json.ObjectMap = .empty;
+    defer obj.deinit(std.testing.allocator);
+    try obj.put(std.testing.allocator, "from", .{ .string = "0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266" });
+    try obj.put(std.testing.allocator, "to", .{ .string = "0x70997970C51812dc3A010C7d01b50e0d17dc79C8" });
+    try obj.put(std.testing.allocator, "nonce", .{ .string = "0x2" });
+    try obj.put(std.testing.allocator, "value", .{ .string = "0x3e8" });
+    try obj.put(std.testing.allocator, "gas", .{ .string = "0x5208" });
 
     const params = jsonrpc.eth.SendTransaction.Params{
         .transaction = .{ .value = .{ .object = obj } },
@@ -523,12 +523,12 @@ test "eth_sendTransaction rejects explicit gas price below runtime minimum" {
     try rt.setMiningConfig(.manual);
     rt.gas_price = runtime.DEFAULT_GAS_PRICE + 1;
 
-    var obj = std.json.ObjectMap.init(std.testing.allocator);
-    defer obj.deinit();
-    try obj.put("from", .{ .string = "0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266" });
-    try obj.put("to", .{ .string = "0x70997970C51812dc3A010C7d01b50e0d17dc79C8" });
-    try obj.put("gasPrice", .{ .string = "0x3b9aca00" });
-    try obj.put("gas", .{ .string = "0x5208" });
+    var obj: std.json.ObjectMap = .empty;
+    defer obj.deinit(std.testing.allocator);
+    try obj.put(std.testing.allocator, "from", .{ .string = "0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266" });
+    try obj.put(std.testing.allocator, "to", .{ .string = "0x70997970C51812dc3A010C7d01b50e0d17dc79C8" });
+    try obj.put(std.testing.allocator, "gasPrice", .{ .string = "0x3b9aca00" });
+    try obj.put(std.testing.allocator, "gas", .{ .string = "0x5208" });
 
     const params = jsonrpc.eth.SendTransaction.Params{
         .transaction = .{ .value = .{ .object = obj } },
@@ -543,13 +543,13 @@ test "eth_sendTransaction accepts matching data aliases without leaking parser b
     defer rt.deinit();
     try rt.setMiningConfig(.manual);
 
-    var obj = std.json.ObjectMap.init(std.testing.allocator);
-    defer obj.deinit();
-    try obj.put("from", .{ .string = "0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266" });
-    try obj.put("to", .{ .string = "0x70997970C51812dc3A010C7d01b50e0d17dc79C8" });
-    try obj.put("gas", .{ .string = "0x5218" });
-    try obj.put("data", .{ .string = "0xab" });
-    try obj.put("input", .{ .string = "0xab" });
+    var obj: std.json.ObjectMap = .empty;
+    defer obj.deinit(std.testing.allocator);
+    try obj.put(std.testing.allocator, "from", .{ .string = "0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266" });
+    try obj.put(std.testing.allocator, "to", .{ .string = "0x70997970C51812dc3A010C7d01b50e0d17dc79C8" });
+    try obj.put(std.testing.allocator, "gas", .{ .string = "0x5218" });
+    try obj.put(std.testing.allocator, "data", .{ .string = "0xab" });
+    try obj.put(std.testing.allocator, "input", .{ .string = "0xab" });
 
     const params = jsonrpc.eth.SendTransaction.Params{
         .transaction = .{ .value = .{ .object = obj } },
@@ -564,11 +564,11 @@ test "eth_sendTransaction frees parser buffers on data alias mismatch" {
     var rt = try makeRuntime();
     defer rt.deinit();
 
-    var obj = std.json.ObjectMap.init(std.testing.allocator);
-    defer obj.deinit();
-    try obj.put("from", .{ .string = "0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266" });
-    try obj.put("data", .{ .string = "0xab" });
-    try obj.put("input", .{ .string = "0xcd" });
+    var obj: std.json.ObjectMap = .empty;
+    defer obj.deinit(std.testing.allocator);
+    try obj.put(std.testing.allocator, "from", .{ .string = "0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266" });
+    try obj.put(std.testing.allocator, "data", .{ .string = "0xab" });
+    try obj.put(std.testing.allocator, "input", .{ .string = "0xcd" });
 
     const params = jsonrpc.eth.SendTransaction.Params{
         .transaction = .{ .value = .{ .object = obj } },
@@ -585,12 +585,12 @@ test "eth_sendTransaction automine executes and persists canonical block" {
     const recipient = runtime.DEFAULT_DEV_ACCOUNTS[1];
     const recipient_balance_before = try rt.state.getBalance(recipient);
 
-    var obj = std.json.ObjectMap.init(std.testing.allocator);
-    defer obj.deinit();
-    try obj.put("from", .{ .string = "0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266" });
-    try obj.put("to", .{ .string = "0x70997970C51812dc3A010C7d01b50e0d17dc79C8" });
-    try obj.put("value", .{ .string = "0x3e8" });
-    try obj.put("gas", .{ .string = "0x5208" });
+    var obj: std.json.ObjectMap = .empty;
+    defer obj.deinit(std.testing.allocator);
+    try obj.put(std.testing.allocator, "from", .{ .string = "0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266" });
+    try obj.put(std.testing.allocator, "to", .{ .string = "0x70997970C51812dc3A010C7d01b50e0d17dc79C8" });
+    try obj.put(std.testing.allocator, "value", .{ .string = "0x3e8" });
+    try obj.put(std.testing.allocator, "gas", .{ .string = "0x5208" });
 
     const params = jsonrpc.eth.SendTransaction.Params{
         .transaction = .{ .value = .{ .object = obj } },
@@ -616,11 +616,11 @@ test "eth_sendTransaction unmanaged account returns error" {
     var rt = try makeRuntime();
     defer rt.deinit();
 
-    var obj = std.json.ObjectMap.init(std.testing.allocator);
-    defer obj.deinit();
-    try obj.put("from", .{ .string = "0x0000000000000000000000000000000000000001" });
-    try obj.put("to", .{ .string = "0x70997970C51812dc3A010C7d01b50e0d17dc79C8" });
-    try obj.put("value", .{ .string = "0x3e8" });
+    var obj: std.json.ObjectMap = .empty;
+    defer obj.deinit(std.testing.allocator);
+    try obj.put(std.testing.allocator, "from", .{ .string = "0x0000000000000000000000000000000000000001" });
+    try obj.put(std.testing.allocator, "to", .{ .string = "0x70997970C51812dc3A010C7d01b50e0d17dc79C8" });
+    try obj.put(std.testing.allocator, "value", .{ .string = "0x3e8" });
 
     const params = jsonrpc.eth.SendTransaction.Params{
         .transaction = .{ .value = .{ .object = obj } },
@@ -639,12 +639,12 @@ test "eth_sendTransaction impersonated mined tx hydrates sender from receipt met
     try rt.impersonateAccount(sender);
     try rt.setBalance(sender, 1_000_000_000_000_000_000);
 
-    var obj = std.json.ObjectMap.init(std.testing.allocator);
-    defer obj.deinit();
-    try obj.put("from", .{ .string = "0x0000000000000000000000000000000000000042" });
-    try obj.put("to", .{ .string = "0x70997970C51812dc3A010C7d01b50e0d17dc79C8" });
-    try obj.put("value", .{ .string = "0x3e8" });
-    try obj.put("gas", .{ .string = "0x5208" });
+    var obj: std.json.ObjectMap = .empty;
+    defer obj.deinit(std.testing.allocator);
+    try obj.put(std.testing.allocator, "from", .{ .string = "0x0000000000000000000000000000000000000042" });
+    try obj.put(std.testing.allocator, "to", .{ .string = "0x70997970C51812dc3A010C7d01b50e0d17dc79C8" });
+    try obj.put(std.testing.allocator, "value", .{ .string = "0x3e8" });
+    try obj.put(std.testing.allocator, "gas", .{ .string = "0x5208" });
 
     const params = jsonrpc.eth.SendTransaction.Params{
         .transaction = .{ .value = .{ .object = obj } },
@@ -751,12 +751,12 @@ test "eth_sendTransaction auto-impersonated txpool and mined queries preserve se
     const recipient = runtime.DEFAULT_DEV_ACCOUNTS[1];
     try rt.setBalance(sender, 1_000_000_000_000_000_000);
 
-    var obj = std.json.ObjectMap.init(std.testing.allocator);
-    defer obj.deinit();
-    try obj.put("from", .{ .string = "0x0000000000000000000000000000000000000043" });
-    try obj.put("to", .{ .string = "0x70997970C51812dc3A010C7d01b50e0d17dc79C8" });
-    try obj.put("value", .{ .string = "0x2a" });
-    try obj.put("gas", .{ .string = "0x5208" });
+    var obj: std.json.ObjectMap = .empty;
+    defer obj.deinit(std.testing.allocator);
+    try obj.put(std.testing.allocator, "from", .{ .string = "0x0000000000000000000000000000000000000043" });
+    try obj.put(std.testing.allocator, "to", .{ .string = "0x70997970C51812dc3A010C7d01b50e0d17dc79C8" });
+    try obj.put(std.testing.allocator, "value", .{ .string = "0x2a" });
+    try obj.put(std.testing.allocator, "gas", .{ .string = "0x5208" });
 
     const params = jsonrpc.eth.SendTransaction.Params{
         .transaction = .{ .value = .{ .object = obj } },
@@ -871,12 +871,12 @@ test "eth_sendTransaction rejects 'type' field" {
     defer rt.deinit();
     try rt.setMiningConfig(.manual);
 
-    var obj = std.json.ObjectMap.init(std.testing.allocator);
-    defer obj.deinit();
-    try obj.put("from", .{ .string = "0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266" });
-    try obj.put("to", .{ .string = "0x70997970C51812dc3A010C7d01b50e0d17dc79C8" });
-    try obj.put("value", .{ .string = "0x3e8" });
-    try obj.put("type", .{ .string = "0x2" });
+    var obj: std.json.ObjectMap = .empty;
+    defer obj.deinit(std.testing.allocator);
+    try obj.put(std.testing.allocator, "from", .{ .string = "0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266" });
+    try obj.put(std.testing.allocator, "to", .{ .string = "0x70997970C51812dc3A010C7d01b50e0d17dc79C8" });
+    try obj.put(std.testing.allocator, "value", .{ .string = "0x3e8" });
+    try obj.put(std.testing.allocator, "type", .{ .string = "0x2" });
 
     const params = jsonrpc.eth.SendTransaction.Params{
         .transaction = .{ .value = .{ .object = obj } },
@@ -890,13 +890,13 @@ test "eth_sendTransaction rejects EIP-1559 dynamic-fee fields" {
     defer rt.deinit();
     try rt.setMiningConfig(.manual);
 
-    var obj = std.json.ObjectMap.init(std.testing.allocator);
-    defer obj.deinit();
-    try obj.put("from", .{ .string = "0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266" });
-    try obj.put("to", .{ .string = "0x70997970C51812dc3A010C7d01b50e0d17dc79C8" });
-    try obj.put("value", .{ .string = "0x3e8" });
-    try obj.put("maxFeePerGas", .{ .string = "0x3b9aca00" });
-    try obj.put("maxPriorityFeePerGas", .{ .string = "0x77359400" });
+    var obj: std.json.ObjectMap = .empty;
+    defer obj.deinit(std.testing.allocator);
+    try obj.put(std.testing.allocator, "from", .{ .string = "0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266" });
+    try obj.put(std.testing.allocator, "to", .{ .string = "0x70997970C51812dc3A010C7d01b50e0d17dc79C8" });
+    try obj.put(std.testing.allocator, "value", .{ .string = "0x3e8" });
+    try obj.put(std.testing.allocator, "maxFeePerGas", .{ .string = "0x3b9aca00" });
+    try obj.put(std.testing.allocator, "maxPriorityFeePerGas", .{ .string = "0x77359400" });
 
     const params = jsonrpc.eth.SendTransaction.Params{
         .transaction = .{ .value = .{ .object = obj } },
@@ -913,12 +913,12 @@ test "eth_sendTransaction rejects EIP-2930 access-list field" {
     var access_list = std.json.Array.init(std.testing.allocator);
     defer access_list.deinit();
 
-    var obj = std.json.ObjectMap.init(std.testing.allocator);
-    defer obj.deinit();
-    try obj.put("from", .{ .string = "0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266" });
-    try obj.put("to", .{ .string = "0x70997970C51812dc3A010C7d01b50e0d17dc79C8" });
-    try obj.put("value", .{ .string = "0x3e8" });
-    try obj.put("accessList", .{ .array = access_list });
+    var obj: std.json.ObjectMap = .empty;
+    defer obj.deinit(std.testing.allocator);
+    try obj.put(std.testing.allocator, "from", .{ .string = "0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266" });
+    try obj.put(std.testing.allocator, "to", .{ .string = "0x70997970C51812dc3A010C7d01b50e0d17dc79C8" });
+    try obj.put(std.testing.allocator, "value", .{ .string = "0x3e8" });
+    try obj.put(std.testing.allocator, "accessList", .{ .array = access_list });
 
     const params = jsonrpc.eth.SendTransaction.Params{
         .transaction = .{ .value = .{ .object = obj } },
@@ -935,12 +935,12 @@ test "eth_sendTransaction rejects EIP-4844 blob fields" {
     var blob_hashes = std.json.Array.init(std.testing.allocator);
     defer blob_hashes.deinit();
 
-    var obj = std.json.ObjectMap.init(std.testing.allocator);
-    defer obj.deinit();
-    try obj.put("from", .{ .string = "0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266" });
-    try obj.put("to", .{ .string = "0x70997970C51812dc3A010C7d01b50e0d17dc79C8" });
-    try obj.put("maxFeePerBlobGas", .{ .string = "0x1" });
-    try obj.put("blobVersionedHashes", .{ .array = blob_hashes });
+    var obj: std.json.ObjectMap = .empty;
+    defer obj.deinit(std.testing.allocator);
+    try obj.put(std.testing.allocator, "from", .{ .string = "0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266" });
+    try obj.put(std.testing.allocator, "to", .{ .string = "0x70997970C51812dc3A010C7d01b50e0d17dc79C8" });
+    try obj.put(std.testing.allocator, "maxFeePerBlobGas", .{ .string = "0x1" });
+    try obj.put(std.testing.allocator, "blobVersionedHashes", .{ .array = blob_hashes });
 
     const params = jsonrpc.eth.SendTransaction.Params{
         .transaction = .{ .value = .{ .object = obj } },
@@ -957,12 +957,12 @@ test "eth_sendTransaction rejects EIP-7702 authorization-list field" {
     var auth_list = std.json.Array.init(std.testing.allocator);
     defer auth_list.deinit();
 
-    var obj = std.json.ObjectMap.init(std.testing.allocator);
-    defer obj.deinit();
-    try obj.put("from", .{ .string = "0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266" });
-    try obj.put("to", .{ .string = "0x70997970C51812dc3A010C7d01b50e0d17dc79C8" });
-    try obj.put("value", .{ .string = "0x3e8" });
-    try obj.put("authorizationList", .{ .array = auth_list });
+    var obj: std.json.ObjectMap = .empty;
+    defer obj.deinit(std.testing.allocator);
+    try obj.put(std.testing.allocator, "from", .{ .string = "0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266" });
+    try obj.put(std.testing.allocator, "to", .{ .string = "0x70997970C51812dc3A010C7d01b50e0d17dc79C8" });
+    try obj.put(std.testing.allocator, "value", .{ .string = "0x3e8" });
+    try obj.put(std.testing.allocator, "authorizationList", .{ .array = auth_list });
 
     const params = jsonrpc.eth.SendTransaction.Params{
         .transaction = .{ .value = .{ .object = obj } },
@@ -976,12 +976,12 @@ test "eth_sendTransaction rejects chainId field" {
     defer rt.deinit();
     try rt.setMiningConfig(.manual);
 
-    var obj = std.json.ObjectMap.init(std.testing.allocator);
-    defer obj.deinit();
-    try obj.put("from", .{ .string = "0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266" });
-    try obj.put("to", .{ .string = "0x70997970C51812dc3A010C7d01b50e0d17dc79C8" });
-    try obj.put("value", .{ .string = "0x3e8" });
-    try obj.put("chainId", .{ .string = "0x7a69" });
+    var obj: std.json.ObjectMap = .empty;
+    defer obj.deinit(std.testing.allocator);
+    try obj.put(std.testing.allocator, "from", .{ .string = "0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266" });
+    try obj.put(std.testing.allocator, "to", .{ .string = "0x70997970C51812dc3A010C7d01b50e0d17dc79C8" });
+    try obj.put(std.testing.allocator, "value", .{ .string = "0x3e8" });
+    try obj.put(std.testing.allocator, "chainId", .{ .string = "0x7a69" });
 
     const params = jsonrpc.eth.SendTransaction.Params{
         .transaction = .{ .value = .{ .object = obj } },
@@ -1062,12 +1062,12 @@ test "EIP-7594 admission gates v0/v1 wrappers, verifies KZG proofs, upgrades sid
     defer arena.deinit();
     const temp = arena.allocator();
 
-    const infinity = [_]u8{0xc0} ++ [_]u8{0} ** 47;
+    const infinity = [_]u8{0xc0} ++ @as([47]u8, @splat(0));
     const versioned_hash = primitives.Blob.commitmentToVersionedHash(infinity);
     const sidecar = try temp.create(tx_encoding.BlobSidecar);
     @memset(&sidecar.blob, 0);
     sidecar.commitment = infinity;
-    sidecar.proofs = .{ .cells = [_][48]u8{infinity} ** tx_encoding.CELLS_PER_EXT_BLOB };
+    sidecar.proofs = .{ .cells = @as([tx_encoding.CELLS_PER_EXT_BLOB][48]u8, @splat(infinity)) };
 
     var tx = primitives.Transaction.Eip4844Transaction{
         .chain_id = runtime.DEFAULT_CHAIN_ID,
@@ -1082,8 +1082,8 @@ test "EIP-7594 admission gates v0/v1 wrappers, verifies KZG proofs, upgrades sid
         .max_fee_per_blob_gas = 1,
         .blob_versioned_hashes = &.{versioned_hash},
         .y_parity = 0,
-        .r = [_]u8{0} ** 32,
-        .s = [_]u8{0} ** 32,
+        .r = @as([32]u8, @splat(0)),
+        .s = @as([32]u8, @splat(0)),
     };
     const unsigned = try primitives.Transaction.encodeEip4844ForSigning(temp, tx);
     const sig = try crypto.Crypto.unaudited_signHash(tx_encoding.transactionHash(unsigned), genesis.DEV_ACCOUNTS[0].private_key);
@@ -1112,7 +1112,7 @@ test "EIP-7594 admission gates v0/v1 wrappers, verifies KZG proofs, upgrades sid
     rt.hardfork_config.osaka_timestamp = 0;
     try std.testing.expectError(error.BlobWrapperVersionMismatch, tx_submission.handleSendRawTransaction(temp, &rt, v0_params));
 
-    sidecar.proofs = .{ .cells = [_][48]u8{infinity} ** tx_encoding.CELLS_PER_EXT_BLOB };
+    sidecar.proofs = .{ .cells = @as([tx_encoding.CELLS_PER_EXT_BLOB][48]u8, @splat(infinity)) };
     sidecar.blob[31] = 1;
     const tampered_v1 = try tx_encoding.encodeBlobNetworkEnvelope(temp, signed, sidecar[0..1]);
     try std.testing.expectError(error.DecodeFailed, tx_submission.handleSendRawTransaction(temp, &rt, makeRawTxParams(try bytesToHexAlloc(temp, tampered_v1))));
@@ -1125,13 +1125,13 @@ test "EIP-7594 admission gates v0/v1 wrappers, verifies KZG proofs, upgrades sid
     try std.testing.expectEqual(infinity, pooled.blob_sidecars[0].proofs.cells[127]);
 
     // Fusaka 6-blobs-per-tx cap: 7-blob tx rejected with TooManyBlobs on Osaka even if block max > 6.
-    const seven_hashes = [_]primitives.Blob.VersionedHash{versioned_hash} ** 7;
+    const seven_hashes = @as([7]primitives.Blob.VersionedHash, @splat(versioned_hash));
     var tx7 = tx;
     tx7.nonce = 1;
     tx7.blob_versioned_hashes = &seven_hashes;
     tx7.y_parity = 0;
-    tx7.r = [_]u8{0} ** 32;
-    tx7.s = [_]u8{0} ** 32;
+    tx7.r = @as([32]u8, @splat(0));
+    tx7.s = @as([32]u8, @splat(0));
     const unsigned7 = try primitives.Transaction.encodeEip4844ForSigning(temp, tx7);
     const sig7 = try crypto.Crypto.unaudited_signHash(tx_encoding.transactionHash(unsigned7), genesis.DEV_ACCOUNTS[0].private_key);
     tx7.y_parity = sig7.v - 27;
@@ -1148,12 +1148,12 @@ test "eth_sendTransaction returns an error when gasPrice * gas overflows u256 (#
     defer rt.deinit();
     try rt.setMiningConfig(.manual);
 
-    var obj = std.json.ObjectMap.init(std.testing.allocator);
-    defer obj.deinit();
-    try obj.put("from", .{ .string = "0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266" });
-    try obj.put("to", .{ .string = "0x70997970C51812dc3A010C7d01b50e0d17dc79C8" });
-    try obj.put("gasPrice", .{ .string = "0xffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff" });
-    try obj.put("gas", .{ .string = "0x5208" });
+    var obj: std.json.ObjectMap = .empty;
+    defer obj.deinit(std.testing.allocator);
+    try obj.put(std.testing.allocator, "from", .{ .string = "0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266" });
+    try obj.put(std.testing.allocator, "to", .{ .string = "0x70997970C51812dc3A010C7d01b50e0d17dc79C8" });
+    try obj.put(std.testing.allocator, "gasPrice", .{ .string = "0xffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff" });
+    try obj.put(std.testing.allocator, "gas", .{ .string = "0x5208" });
 
     const result = tx_submission.handleSendTransaction(std.testing.allocator, &rt, .{
         .transaction = .{ .value = .{ .object = obj } },
@@ -1168,12 +1168,12 @@ test "eth_sendTransaction rejects value + gas cost overflow even with a u256-max
     try rt.setMiningConfig(.manual);
     try rt.setBalance(runtime.DEFAULT_DEV_ACCOUNTS[0], std.math.maxInt(u256));
 
-    var obj = std.json.ObjectMap.init(std.testing.allocator);
-    defer obj.deinit();
-    try obj.put("from", .{ .string = "0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266" });
-    try obj.put("to", .{ .string = "0x70997970C51812dc3A010C7d01b50e0d17dc79C8" });
-    try obj.put("value", .{ .string = "0xffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff" });
-    try obj.put("gas", .{ .string = "0x5208" });
+    var obj: std.json.ObjectMap = .empty;
+    defer obj.deinit(std.testing.allocator);
+    try obj.put(std.testing.allocator, "from", .{ .string = "0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266" });
+    try obj.put(std.testing.allocator, "to", .{ .string = "0x70997970C51812dc3A010C7d01b50e0d17dc79C8" });
+    try obj.put(std.testing.allocator, "value", .{ .string = "0xffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff" });
+    try obj.put(std.testing.allocator, "gas", .{ .string = "0x5208" });
 
     // A saturating sum equals the balance and would be accepted.
     const result = tx_submission.handleSendTransaction(std.testing.allocator, &rt, .{
@@ -1247,12 +1247,12 @@ test "automine failure fails eth_sendTransaction and evicts the transaction (#56
     var rt = try makeRuntime();
     defer rt.deinit();
 
-    var obj = std.json.ObjectMap.init(std.testing.allocator);
-    defer obj.deinit();
-    try obj.put("from", .{ .string = "0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266" });
-    try obj.put("to", .{ .string = "0x70997970C51812dc3A010C7d01b50e0d17dc79C8" });
-    try obj.put("value", .{ .string = "0x3e8" });
-    try obj.put("gas", .{ .string = "0x5208" });
+    var obj: std.json.ObjectMap = .empty;
+    defer obj.deinit(std.testing.allocator);
+    try obj.put(std.testing.allocator, "from", .{ .string = "0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266" });
+    try obj.put(std.testing.allocator, "to", .{ .string = "0x70997970C51812dc3A010C7d01b50e0d17dc79C8" });
+    try obj.put(std.testing.allocator, "value", .{ .string = "0x3e8" });
+    try obj.put(std.testing.allocator, "gas", .{ .string = "0x5208" });
     const params = jsonrpc.eth.SendTransaction.Params{ .transaction = .{ .value = .{ .object = obj } } };
 
     rt.next_block_timestamp = rt.head_block_timestamp;
@@ -1273,12 +1273,12 @@ test "eth_sendTransaction with gasPrice=maxInt(u256) returns InsufficientBalance
     defer rt.deinit();
     try rt.setMiningConfig(.manual);
 
-    var obj = std.json.ObjectMap.init(std.testing.allocator);
-    defer obj.deinit();
-    try obj.put("from", .{ .string = "0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266" });
-    try obj.put("to", .{ .string = "0x70997970C51812dc3A010C7d01b50e0d17dc79C8" });
-    try obj.put("gasPrice", .{ .string = "0xffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff" });
-    try obj.put("gas", .{ .string = "0x5208" });
+    var obj: std.json.ObjectMap = .empty;
+    defer obj.deinit(std.testing.allocator);
+    try obj.put(std.testing.allocator, "from", .{ .string = "0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266" });
+    try obj.put(std.testing.allocator, "to", .{ .string = "0x70997970C51812dc3A010C7d01b50e0d17dc79C8" });
+    try obj.put(std.testing.allocator, "gasPrice", .{ .string = "0xffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff" });
+    try obj.put(std.testing.allocator, "gas", .{ .string = "0x5208" });
 
     const params = jsonrpc.eth.SendTransaction.Params{
         .transaction = .{ .value = .{ .object = obj } },
@@ -1296,12 +1296,12 @@ test "eth_sendTransaction value plus gas cost overflow returns InsufficientBalan
     defer rt.deinit();
     try rt.setMiningConfig(.manual);
 
-    var obj = std.json.ObjectMap.init(std.testing.allocator);
-    defer obj.deinit();
-    try obj.put("from", .{ .string = "0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266" });
-    try obj.put("to", .{ .string = "0x70997970C51812dc3A010C7d01b50e0d17dc79C8" });
-    try obj.put("value", .{ .string = "0xffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff" });
-    try obj.put("gas", .{ .string = "0x5208" });
+    var obj: std.json.ObjectMap = .empty;
+    defer obj.deinit(std.testing.allocator);
+    try obj.put(std.testing.allocator, "from", .{ .string = "0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266" });
+    try obj.put(std.testing.allocator, "to", .{ .string = "0x70997970C51812dc3A010C7d01b50e0d17dc79C8" });
+    try obj.put(std.testing.allocator, "value", .{ .string = "0xffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff" });
+    try obj.put(std.testing.allocator, "gas", .{ .string = "0x5208" });
 
     const params = jsonrpc.eth.SendTransaction.Params{
         .transaction = .{ .value = .{ .object = obj } },
@@ -1314,14 +1314,14 @@ test "eth_sendTransaction value plus gas cost overflow returns InsufficientBalan
 }
 
 fn sendLegacyRequest(rt: *runtime.NodeRuntime, gas_price_hex: []const u8, value_hex: []const u8) tx_submission.TxSubmissionError!jsonrpc.eth.SendTransaction.Result {
-    var obj = std.json.ObjectMap.init(std.testing.allocator);
-    defer obj.deinit();
-    try obj.put("from", .{ .string = "0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266" });
-    try obj.put("to", .{ .string = "0x70997970C51812dc3A010C7d01b50e0d17dc79C8" });
-    try obj.put("nonce", .{ .string = "0x0" });
-    try obj.put("gasPrice", .{ .string = gas_price_hex });
-    try obj.put("value", .{ .string = value_hex });
-    try obj.put("gas", .{ .string = "0x5208" });
+    var obj: std.json.ObjectMap = .empty;
+    defer obj.deinit(std.testing.allocator);
+    try obj.put(std.testing.allocator, "from", .{ .string = "0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266" });
+    try obj.put(std.testing.allocator, "to", .{ .string = "0x70997970C51812dc3A010C7d01b50e0d17dc79C8" });
+    try obj.put(std.testing.allocator, "nonce", .{ .string = "0x0" });
+    try obj.put(std.testing.allocator, "gasPrice", .{ .string = gas_price_hex });
+    try obj.put(std.testing.allocator, "value", .{ .string = value_hex });
+    try obj.put(std.testing.allocator, "gas", .{ .string = "0x5208" });
     return tx_submission.handleSendTransaction(std.testing.allocator, rt, .{
         .transaction = .{ .value = .{ .object = obj } },
     });
@@ -1369,8 +1369,8 @@ test "eth_sendRawTransaction rejects a priority fee above the fee cap" {
         .data = &.{},
         .access_list = &.{},
         .y_parity = 0,
-        .r = [_]u8{0} ** 32,
-        .s = [_]u8{0} ** 32,
+        .r = @as([32]u8, @splat(0)),
+        .s = @as([32]u8, @splat(0)),
     };
     const unsigned = try primitives.Transaction.encodeEip1559ForSigning(temp, tx);
     const sig = try crypto.Crypto.unaudited_signHash(tx_encoding.transactionHash(unsigned), genesis.DEV_ACCOUNTS[0].private_key);
@@ -1469,7 +1469,7 @@ test "eth_sendRawTransaction enforces EIP-3607 on the recovered sender" {
     try std.testing.expectEqual(@as(usize, 0), rt.pool.items().len);
 
     // A 23-byte 0xef0100 delegation designator is an EOA from Prague on.
-    const delegation = [_]u8{ 0xef, 0x01, 0x00 } ++ [_]u8{0x11} ** 20;
+    const delegation = [_]u8{ 0xef, 0x01, 0x00 } ++ @as([20]u8, @splat(0x11));
     try rt.setCode(sender, &delegation);
     const delegated = submitSignedLegacy(&rt, 0, runtime.DEFAULT_GAS_PRICE);
     if (rt.pendingHardfork().isAtLeast(.PRAGUE)) {
@@ -1483,7 +1483,7 @@ test "eth_sendRawTransaction enforces EIP-3607 on the recovered sender" {
     var rt_long = try makeRuntime();
     defer rt_long.deinit();
     try rt_long.setMiningConfig(.manual);
-    const not_delegation = [_]u8{ 0xef, 0x01, 0x00 } ++ [_]u8{0x11} ** 21;
+    const not_delegation = [_]u8{ 0xef, 0x01, 0x00 } ++ @as([21]u8, @splat(0x11));
     try rt_long.setCode(sender, &not_delegation);
     try std.testing.expectError(
         tx_submission.TxSubmissionError.SenderNotEOA,

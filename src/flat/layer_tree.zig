@@ -208,26 +208,26 @@ pub const LayerTree = struct {
 
 test "LayerTree supports forked branches, storage wipe barriers, and persisted advance" {
     const allocator = std.testing.allocator;
-    const h0 = [_]u8{0} ** 32;
-    const h1a = [_]u8{1} ** 32;
-    const h1b = [_]u8{2} ** 32;
-    const h2a = [_]u8{3} ** 32;
-    const ah = [_]u8{0xaa} ** 32;
-    const sk = [_]u8{0xaa} ** 32 ++ [_]u8{0x01} ** 32;
+    const h0 = @as([32]u8, @splat(0));
+    const h1a = @as([32]u8, @splat(1));
+    const h1b = @as([32]u8, @splat(2));
+    const h2a = @as([32]u8, @splat(3));
+    const ah = @as([32]u8, @splat(0xaa));
+    const sk = @as([32]u8, @splat(0xaa)) ++ @as([32]u8, @splat(0x01));
 
     var tree = LayerTree.init(allocator, .{ .number = 0, .hash = h0, .state_root = codec.empty_trie_root });
     defer tree.deinit();
 
-    var l1a = layer_mod.BlockLayer.init(allocator, 1, h1a, h0, [_]u8{0x11} ** 32);
+    var l1a = layer_mod.BlockLayer.init(allocator, 1, h1a, h0, @as([32]u8, @splat(0x11)));
     try l1a.putAccount(ah, .{ .nonce = 1, .balance = 100 });
     try l1a.putStorage(sk, 77);
     try tree.push(l1a);
 
-    var l1b = layer_mod.BlockLayer.init(allocator, 1, h1b, h0, [_]u8{0x22} ** 32);
+    var l1b = layer_mod.BlockLayer.init(allocator, 1, h1b, h0, @as([32]u8, @splat(0x22)));
     try l1b.putAccount(ah, .{ .nonce = 2, .balance = 200 });
     try tree.push(l1b);
 
-    var l2a = layer_mod.BlockLayer.init(allocator, 2, h2a, h1a, [_]u8{0x33} ** 32);
+    var l2a = layer_mod.BlockLayer.init(allocator, 2, h2a, h1a, @as([32]u8, @splat(0x33)));
     try l2a.markStorageWiped(ah);
     try tree.push(l2a);
 

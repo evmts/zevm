@@ -4,7 +4,7 @@ ZEVM uses docs-first changes and compiles three pinned native dependencies that 
 
 ## Prerequisites
 
-- Zig `0.15.2`
+- Zig `0.17.1`
 - Rust/Cargo
 - `jj` (Jujutsu) for `tools/checkout-native.sh` and for all version-control work in this repository; the tooling never runs `git` directly
 - Node `22.12.0` or newer for npm package checks (`engines.node` in `npm/zevm/package.json`)
@@ -17,12 +17,12 @@ bash tools/build.sh
 npm --prefix npm/zevm install --ignore-scripts
 ```
 
-`tools/build.sh` runs `tools/checkout-native.sh` and then `zig build` with Zig `0.15.2`; arguments go to `zig build` (`bash tools/build.sh test`). The two steps also run separately:
+`tools/build.sh` runs `tools/checkout-native.sh` and then `zig build` with Zig `0.17.1`; arguments go to `zig build` (`bash tools/build.sh test`). The two steps also run separately:
 
 ```bash
 bash tools/checkout-native.sh
 zig build --fetch
-zig build dependency-preflight -- --zig-version 0.15.2
+zig build dependency-preflight -- --zig-version 0.17.1
 zig build
 ```
 

@@ -12,6 +12,7 @@
 //! bounded `BlockCache`, so memory does not grow with table size beyond one
 //! top entry per `block_bytes^2 / entry` of data.
 const std = @import("std");
+const native_io = @import("../../platform/native/io.zig");
 const block = @import("block.zig");
 const block_cache = @import("block_cache.zig");
 const memtable = @import("memtable.zig");
@@ -26,22 +27,22 @@ pub fn fileName(buf: *[32]u8, id: u64) []const u8 {
 }
 
 fn crc(bytes: []const u8) u32 {
-    return std.hash.crc.Crc32Iscsi.hash(bytes);
+    return std.hash.crc.@"CRC-32/ISCSI".hash(bytes);
 }
 
 /// Streams sorted entries into a table file. Keys must be strictly ascending.
 pub const TableWriter = struct {
     allocator: std.mem.Allocator,
-    file: std.fs.File,
+    file: std.Io.File,
     block_bytes: usize,
     offset: u64 = 0,
-    data: std.ArrayList(u8) = .{},
-    index: std.ArrayList(u8) = .{},
-    top: std.ArrayList(u8) = .{},
-    last_key: std.ArrayList(u8) = .{},
+    data: std.ArrayList(u8) = .empty,
+    index: std.ArrayList(u8) = .empty,
+    top: std.ArrayList(u8) = .empty,
+    last_key: std.ArrayList(u8) = .empty,
     entries: u64 = 0,
 
-    pub fn init(allocator: std.mem.Allocator, file: std.fs.File, block_bytes: usize) TableWriter {
+    pub fn init(allocator: std.mem.Allocator, file: std.Io.File, block_bytes: usize) TableWriter {
         std.debug.assert(block_bytes > 0);
         return .{ .allocator = allocator, .file = file, .block_bytes = block_bytes };
     }
@@ -66,8 +67,8 @@ pub const TableWriter = struct {
         if (payload.len > max_block_len) return error.KvBlockTooLarge;
         var trailer: [block.crc_len]u8 = undefined;
         std.mem.writeInt(u32, &trailer, crc(payload), .little);
-        try self.file.pwriteAll(payload, self.offset);
-        try self.file.pwriteAll(&trailer, self.offset + payload.len);
+        try self.file.writePositionalAll(native_io.handle(), payload, self.offset);
+        try self.file.writePositionalAll(native_io.handle(), &trailer, self.offset + payload.len);
         const handle = block.Handle{ .offset = self.offset, .len = @intCast(payload.len) };
         self.offset += payload.len + block.crc_len;
         return handle;
@@ -99,7 +100,7 @@ pub const TableWriter = struct {
         std.mem.writeInt(u64, footer[12..20], self.entries, .little);
         @memcpy(footer[20..28], &magic);
         std.mem.writeInt(u32, footer[28..32], crc(footer[0..28]), .little);
-        try self.file.pwriteAll(&footer, self.offset);
+        try self.file.writePositionalAll(native_io.handle(), &footer, self.offset);
         self.offset += footer_len;
         try durable.syncFile(self.file, full_sync);
     }
@@ -107,20 +108,20 @@ pub const TableWriter = struct {
 
 pub const Table = struct {
     id: u64,
-    file: std.fs.File,
+    file: std.Io.File,
     size: u64,
     entries: u64,
     /// Top-index block payload, owned.
     top: []u8,
 
-    pub fn open(allocator: std.mem.Allocator, dir: std.fs.Dir, id: u64) !Table {
+    pub fn open(allocator: std.mem.Allocator, dir: std.Io.Dir, id: u64) !Table {
         var name_buf: [32]u8 = undefined;
-        const file = try dir.openFile(fileName(&name_buf, id), .{});
-        errdefer file.close();
-        const size = try file.getEndPos();
+        const file = try dir.openFile(native_io.handle(), fileName(&name_buf, id), .{});
+        errdefer file.close(native_io.handle());
+        const size = try file.length(native_io.handle());
         if (size < footer_len + block.crc_len) return error.CorruptKvTable;
         var footer: [footer_len]u8 = undefined;
-        if ((try file.preadAll(&footer, size - footer_len)) != footer_len) return error.CorruptKvTable;
+        if ((try file.readPositionalAll(native_io.handle(), &footer, size - footer_len)) != footer_len) return error.CorruptKvTable;
         if (!std.mem.eql(u8, footer[20..28], &magic)) return error.CorruptKvTable;
         if (std.mem.readInt(u32, footer[28..32], .little) != crc(footer[0..28])) return error.CorruptKvTable;
         const handle = block.Handle{
@@ -142,7 +143,7 @@ pub const Table = struct {
 
     pub fn close(self: *Table, allocator: std.mem.Allocator) void {
         allocator.free(self.top);
-        self.file.close();
+        self.file.close(native_io.handle());
     }
 
     /// Iterates entries with `key >= start`, tombstones included.
@@ -159,11 +160,11 @@ pub const Table = struct {
     }
 };
 
-fn readPayload(allocator: std.mem.Allocator, file: std.fs.File, handle: block.Handle) ![]u8 {
+fn readPayload(allocator: std.mem.Allocator, file: std.Io.File, handle: block.Handle) ![]u8 {
     if (handle.len > max_block_len) return error.CorruptKvTable;
     const raw = try allocator.alloc(u8, @as(usize, handle.len) + block.crc_len);
     defer allocator.free(raw);
-    if ((try file.preadAll(raw, handle.offset)) != raw.len) return error.CorruptKvTable;
+    if ((try file.readPositionalAll(native_io.handle(), raw, handle.offset)) != raw.len) return error.CorruptKvTable;
     const payload = raw[0..handle.len];
     if (std.mem.readInt(u32, raw[handle.len..][0..4], .little) != crc(payload)) return error.CorruptKvTable;
     return allocator.dupe(u8, payload);
@@ -251,10 +252,10 @@ pub const TableIter = struct {
     }
 };
 
-fn writeTestTable(allocator: std.mem.Allocator, dir: std.fs.Dir, id: u64, count: u32, block_bytes: usize) !void {
+fn writeTestTable(allocator: std.mem.Allocator, dir: std.Io.Dir, id: u64, count: u32, block_bytes: usize) !void {
     var name_buf: [32]u8 = undefined;
-    const file = try dir.createFile(fileName(&name_buf, id), .{});
-    defer file.close();
+    const file = try dir.createFile(native_io.handle(), fileName(&name_buf, id), .{});
+    defer file.close(native_io.handle());
     var writer = TableWriter.init(allocator, file, block_bytes);
     defer writer.deinit();
     var i: u32 = 0;
@@ -308,15 +309,15 @@ test "memaudit: table open rejects a footer offset that would overflow the size 
     try writeTestTable(allocator, tmp.dir, 6, 40, 64);
     var name_buf: [32]u8 = undefined;
     {
-        const file = try tmp.dir.openFile(fileName(&name_buf, 6), .{ .mode = .read_write });
-        defer file.close();
-        const footer_at = (try file.getEndPos()) - footer_len;
+        const file = try tmp.dir.openFile(native_io.handle(), fileName(&name_buf, 6), .{ .mode = .read_write });
+        defer file.close(native_io.handle());
+        const footer_at = (try file.length(native_io.handle())) - footer_len;
         var footer: [footer_len]u8 = undefined;
-        _ = try file.preadAll(&footer, footer_at);
+        _ = try file.readPositionalAll(native_io.handle(), &footer, footer_at);
         std.mem.writeInt(u64, footer[0..8], std.math.maxInt(u64) - 8, .little);
         std.mem.writeInt(u32, footer[8..12], 0, .little);
         std.mem.writeInt(u32, footer[28..32], crc(footer[0..28]), .little);
-        try file.pwriteAll(&footer, footer_at);
+        try file.writePositionalAll(native_io.handle(), &footer, footer_at);
     }
     try std.testing.expectError(error.CorruptKvTable, Table.open(allocator, tmp.dir, 6));
 }
@@ -329,12 +330,12 @@ test "table open rejects a flipped byte" {
     var name_buf: [32]u8 = undefined;
     const name = fileName(&name_buf, 5);
     {
-        const file = try tmp.dir.openFile(name, .{ .mode = .read_write });
-        defer file.close();
+        const file = try tmp.dir.openFile(native_io.handle(), name, .{ .mode = .read_write });
+        defer file.close(native_io.handle());
         var byte: [1]u8 = undefined;
-        _ = try file.preadAll(&byte, 10);
+        _ = try file.readPositionalAll(native_io.handle(), &byte, 10);
         byte[0] ^= 0x40;
-        try file.pwriteAll(&byte, 10);
+        try file.writePositionalAll(native_io.handle(), &byte, 10);
     }
     var cache = block_cache.BlockCache.init(allocator, 4096);
     defer cache.deinit();

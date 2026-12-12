@@ -4,6 +4,7 @@
 //! column's budget is split evenly between shards and no column evicts another.
 //! An evicted block stays readable until its last user releases it.
 const std = @import("std");
+const native_io = @import("../platform/native/io.zig");
 const block = @import("block.zig");
 const kv = @import("../platform/kv.zig");
 const ref_count = @import("ref_count.zig");
@@ -55,9 +56,9 @@ const ColumnLru = struct {
 };
 
 const Shard = struct {
-    mutex: std.Thread.Mutex align(std.atomic.cache_line) = .{},
+    mutex: native_io.Mutex align(std.atomic.cache_line) = .{},
     /// An array hash map, because `AutoHashMap` slows down under LRU churn.
-    map: std.AutoArrayHashMapUnmanaged(Key, *Block) = .empty,
+    map: std.array_hash_map.Auto(Key, *Block) = .empty,
     columns: [kv.Column.count]ColumnLru = @splat(.{}),
 
     fn evictTo(self: *Shard, column: *ColumnLru, limit: u64, evictions: *std.atomic.Value(u64)) void {

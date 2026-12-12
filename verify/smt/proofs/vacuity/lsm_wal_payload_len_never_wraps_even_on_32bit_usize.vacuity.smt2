@@ -8,7 +8,7 @@
 ;; This file asserts ONLY the hypotheses. Expected `sat`: the hypotheses
 ;; are consistent, so the companion `unsat` proof is not vacuous.
 ;; Modeled Zig source:
-;; --- src/lsm/wal.zig:113 (payloadLen)
+;; --- src/lsm/wal.zig:114 (payloadLen)
 ;;   | pub fn payloadLen(ops: []const kv.Op) !usize {
 ;;   |     var total: usize = 0;
 ;;   |     for (ops) |op| {

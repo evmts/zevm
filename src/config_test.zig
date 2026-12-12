@@ -15,9 +15,9 @@ fn writeTmpFile(
     name: []const u8,
     body: []const u8,
 ) ![]u8 {
-    var file = try tmp_dir.dir.createFile(name, .{ .truncate = true });
-    defer file.close();
-    try file.writeAll(body);
+    var file = try tmp_dir.dir.createFile(std.testing.io, name, .{ .truncate = true });
+    defer file.close(std.testing.io);
+    try file.writeStreamingAll(std.testing.io, body);
     return tmpPath(allocator, tmp_dir, name);
 }
 
@@ -569,9 +569,9 @@ test "load selects persisted checkpoint when explicit inputs are absent" {
     var tmp_dir = std.testing.tmpDir(.{});
     defer tmp_dir.cleanup();
 
-    var checkpoint_file = try tmp_dir.dir.createFile("checkpoint", .{ .truncate = true });
-    defer checkpoint_file.close();
-    try checkpoint_file.writeAll("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n");
+    var checkpoint_file = try tmp_dir.dir.createFile(std.testing.io, "checkpoint", .{ .truncate = true });
+    defer checkpoint_file.close(std.testing.io);
+    try checkpoint_file.writeStreamingAll(std.testing.io, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n");
 
     const checkpoint_dir = try tmpPath(std.testing.allocator, &tmp_dir, "");
     defer std.testing.allocator.free(checkpoint_dir);
@@ -730,12 +730,12 @@ test "load parses hoodi light network from CLI and uses its baked checkpoint" {
 }
 
 test "LightNetwork names round-trip and map to distinct chain ids" {
-    inline for (std.meta.fields(node_runtime.LightNetwork)) |field| {
-        const network: node_runtime.LightNetwork = @enumFromInt(field.value);
-        try std.testing.expectEqualStrings(field.name, network.name());
-        try std.testing.expectEqual(network, try node_runtime.LightNetwork.fromString(field.name));
-        const cli_network = cli.networkFromString(field.name) orelse return error.TestUnexpectedResult;
-        try std.testing.expectEqualStrings(field.name, cli.networkName(cli_network));
+    for (std.meta.tags(node_runtime.LightNetwork)) |network| {
+        const name = @tagName(network);
+        try std.testing.expectEqualStrings(name, network.name());
+        try std.testing.expectEqual(network, try node_runtime.LightNetwork.fromString(name));
+        const cli_network = cli.networkFromString(name) orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqualStrings(name, cli.networkName(cli_network));
     }
     try std.testing.expectError(error.InvalidLightNetwork, node_runtime.LightNetwork.fromString("goerli"));
     try std.testing.expectEqual(@as(u64, 1), node_runtime.LightNetwork.mainnet.networkConfig("").chain_id);

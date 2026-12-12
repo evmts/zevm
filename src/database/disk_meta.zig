@@ -12,6 +12,7 @@
 //! Files are written via temp file + sync + rename, so readers only ever
 //! observe a complete manifest.
 const std = @import("std");
+const native_io = @import("../platform/native/io.zig");
 const durable = @import("kv/durable.zig");
 
 pub const file_name = "meta.json";
@@ -98,8 +99,8 @@ pub fn decodeVersion(allocator: std.mem.Allocator, bytes: []const u8, version: u
 const VersionJson = struct { version: u32 };
 
 /// Layout version named by `<dir>/meta.json`, or null when the file is absent.
-pub fn readVersion(allocator: std.mem.Allocator, dir: std.fs.Dir) !?u32 {
-    const bytes = dir.readFileAlloc(allocator, file_name, 64 * 1024) catch |err| switch (err) {
+pub fn readVersion(allocator: std.mem.Allocator, dir: std.Io.Dir) !?u32 {
+    const bytes = dir.readFileAlloc(native_io.handle(), file_name, allocator, .limited((64 * 1024) + 1)) catch |err| switch (err) {
         error.FileNotFound => return null,
         else => return err,
     };
@@ -118,8 +119,8 @@ fn parseHash(text: []const u8) ![32]u8 {
 }
 
 /// Returns null when no manifest exists (a fresh datadir).
-pub fn read(allocator: std.mem.Allocator, dir: std.fs.Dir) !?Meta {
-    const bytes = dir.readFileAlloc(allocator, file_name, 64 * 1024) catch |err| switch (err) {
+pub fn read(allocator: std.mem.Allocator, dir: std.Io.Dir) !?Meta {
+    const bytes = dir.readFileAlloc(native_io.handle(), file_name, allocator, .limited((64 * 1024) + 1)) catch |err| switch (err) {
         error.FileNotFound => return null,
         else => return err,
     };
@@ -128,20 +129,20 @@ pub fn read(allocator: std.mem.Allocator, dir: std.fs.Dir) !?Meta {
 }
 
 /// Writes a version-1 manifest.
-pub fn writeAtomic(allocator: std.mem.Allocator, dir: std.fs.Dir, meta: Meta) !void {
+pub fn writeAtomic(allocator: std.mem.Allocator, dir: std.Io.Dir, meta: Meta) !void {
     return writeAtomicVersion(allocator, dir, meta, format_version);
 }
 
-pub fn writeAtomicVersion(allocator: std.mem.Allocator, dir: std.fs.Dir, meta: Meta, version: u32) !void {
+pub fn writeAtomicVersion(allocator: std.mem.Allocator, dir: std.Io.Dir, meta: Meta, version: u32) !void {
     const bytes = try encodeVersion(allocator, meta, version);
     defer allocator.free(bytes);
     {
-        const tmp = try dir.createFile(tmp_name, .{ .truncate = true });
-        defer tmp.close();
-        try tmp.writeAll(bytes);
+        const tmp = try dir.createFile(native_io.handle(), tmp_name, .{ .truncate = true });
+        defer tmp.close(native_io.handle());
+        try tmp.writeStreamingAll(native_io.handle(), bytes);
         try durable.syncFile(tmp, true);
     }
-    try dir.rename(tmp_name, file_name);
+    try dir.rename(tmp_name, dir, file_name, native_io.handle());
     try durable.syncDir(dir);
 }
 
@@ -149,10 +150,10 @@ test "disk meta json roundtrip" {
     const allocator = std.testing.allocator;
     const meta = Meta{
         .chain_id = 31337,
-        .genesis_hash = [_]u8{0xab} ** 32,
+        .genesis_hash = @as([32]u8, @splat(0xab)),
         .seq = 4,
         .head_number = 5,
-        .head_hash = [_]u8{0xcd} ** 32,
+        .head_hash = @as([32]u8, @splat(0xcd)),
         .head_timestamp = 1_700_000_000,
         .base_fee = 875_000_000,
         .blob_base_fee = 1,
@@ -171,9 +172,9 @@ test "disk meta names its layout version and each decoder accepts only its own" 
     defer tmp.cleanup();
     const meta = Meta{
         .chain_id = 1,
-        .genesis_hash = [_]u8{0x01} ** 32,
+        .genesis_hash = @as([32]u8, @splat(0x01)),
         .head_number = 0,
-        .head_hash = [_]u8{0x01} ** 32,
+        .head_hash = @as([32]u8, @splat(0x01)),
         .head_timestamp = 0,
         .base_fee = 1,
         .blob_base_fee = 1,
@@ -184,14 +185,14 @@ test "disk meta names its layout version and each decoder accepts only its own" 
     try writeAtomicVersion(allocator, tmp.dir, meta, kv_format_version);
     try std.testing.expectEqual(@as(?u32, 2), try readVersion(allocator, tmp.dir));
 
-    const marker = try tmp.dir.readFileAlloc(allocator, file_name, 4096);
+    const marker = try tmp.dir.readFileAlloc(native_io.handle(), file_name, allocator, .limited(4096 + 1));
     defer allocator.free(marker);
     // What a version-1 binary does with a key-value datadir: refuse it.
     try std.testing.expectError(error.UnsupportedDataDirVersion, decode(allocator, marker));
     try std.testing.expect(meta.eql(try decodeVersion(allocator, marker, kv_format_version)));
 
-    try tmp.dir.writeFile(.{ .sub_path = file_name, .data = "{\"version\":7,\"future\":true}" });
+    try tmp.dir.writeFile(native_io.handle(), .{ .sub_path = file_name, .data = "{\"version\":7,\"future\":true}" });
     try std.testing.expectEqual(@as(?u32, 7), try readVersion(allocator, tmp.dir));
-    try tmp.dir.writeFile(.{ .sub_path = file_name, .data = "not json" });
+    try tmp.dir.writeFile(native_io.handle(), .{ .sub_path = file_name, .data = "not json" });
     try std.testing.expectError(error.CorruptMeta, readVersion(allocator, tmp.dir));
 }

@@ -117,7 +117,7 @@ test "forkchoice safety: deep extension with an unknown finalized hash does not 
 
     // The dispatcher rejects this forkchoice state with -38002 once preparation
     // returns, so preparation itself must not have promoted any ancestor.
-    const unknown_finalized = [_]u8{0xde} ** 32;
+    const unknown_finalized = @as([32]u8, @splat(0xde));
     {
         var session = runtime_mod.NodeRuntime.ForkchoiceRewindSession{};
         defer session.deinitAndRollbackIfUncommitted(&rt);

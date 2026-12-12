@@ -192,7 +192,7 @@ const PrefetchJob = struct {
 
     fn run(raw: *anyopaque) void {
         const self: *PrefetchJob = @ptrCast(@alignCast(raw));
-        var scratch = std.ArrayList(u8){};
+        var scratch: std.ArrayList(u8) = .empty;
         defer scratch.deinit(self.allocator);
 
         for (self.addresses) |addr| {
@@ -282,7 +282,7 @@ test "Prewarmer is a clean no-op on InlineExecutor and drains cleanly" {
     var pw = Prewarmer.init(allocator, mem.backend(), executor_mod.InlineExecutor.executor());
     defer pw.deinit();
 
-    const addrs = [_][20]u8{ [_]u8{1} ** 20, [_]u8{2} ** 20 };
+    const addrs = [_][20]u8{ @as([20]u8, @splat(1)), @as([20]u8, @splat(2)) };
     const slots = [_]SlotHint{.{ .address = addrs[0], .slot = 9 }};
     try std.testing.expectEqual(@as(usize, 0), try pw.start(.{ .addresses = &addrs, .slots = &slots }));
     pw.cancelAndDrain();
@@ -290,12 +290,12 @@ test "Prewarmer is a clean no-op on InlineExecutor and drains cleanly" {
 
 test "extractBlockHints deduplicates beneficiary, withdrawals, senders, and access-list slots" {
     const allocator = std.testing.allocator;
-    const beneficiary = primitives.Address{ .bytes = [_]u8{0x11} ** 20 };
-    const w_addr = primitives.Address{ .bytes = [_]u8{0x22} ** 20 };
-    const sender = [_]u8{0x33} ** 20;
-    const target = primitives.Address{ .bytes = [_]u8{0x44} ** 20 };
-    const al_addr = primitives.Address{ .bytes = [_]u8{0x55} ** 20 };
-    var slot_be: [32]u8 = [_]u8{0} ** 32;
+    const beneficiary = primitives.Address{ .bytes = @as([20]u8, @splat(0x11)) };
+    const w_addr = primitives.Address{ .bytes = @as([20]u8, @splat(0x22)) };
+    const sender = @as([20]u8, @splat(0x33));
+    const target = primitives.Address{ .bytes = @as([20]u8, @splat(0x44)) };
+    const al_addr = primitives.Address{ .bytes = @as([20]u8, @splat(0x55)) };
+    var slot_be: [32]u8 = @as([32]u8, @splat(0));
     slot_be[31] = 0x2a;
 
     // Build a real EIP-1559 envelope (0x02 || RLP([chain_id, nonce, tip, ...])).
@@ -303,7 +303,7 @@ test "extractBlockHints deduplicates beneficiary, withdrawals, senders, and acce
         fn call(a: std.mem.Allocator, items: []const []const u8) ![]u8 {
             var total: usize = 0;
             for (items) |it| total += it.len;
-            var out = std.ArrayList(u8){};
+            var out: std.ArrayList(u8) = .empty;
             if (total <= 55) {
                 try out.append(a, @intCast(0xc0 + total));
             } else {
@@ -323,8 +323,8 @@ test "extractBlockHints deduplicates beneficiary, withdrawals, senders, and acce
     const slot_list = try wrapList(a, &.{ enc_slot, enc_slot });
     const al_entry = try wrapList(a, &.{ try primitives.Rlp.encodeBytes(a, &al_addr.bytes), slot_list });
     const al_list = try wrapList(a, &.{al_entry});
-    const r_bytes = [_]u8{1} ** 32;
-    const s_bytes = [_]u8{1} ** 32;
+    const r_bytes = @as([32]u8, @splat(1));
+    const s_bytes = @as([32]u8, @splat(1));
     const tx_body = try wrapList(a, &.{
         try primitives.Rlp.encode(a, @as(u64, 1)),
         try primitives.Rlp.encode(a, @as(u64, 0)),
@@ -358,7 +358,7 @@ test "extractBlockHints deduplicates beneficiary, withdrawals, senders, and acce
             .ommers = &.{},
             .withdrawals = &withdrawals,
         },
-        .hash = [_]u8{0} ** 32,
+        .hash = @as([32]u8, @splat(0)),
         .size = 0,
     };
 

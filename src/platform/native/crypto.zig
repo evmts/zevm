@@ -1,13 +1,14 @@
 //! Native cryptographic verification adapters backed by Voltaire's `blst`
 //! BLS12-381 and `c-kzg-4844` C/Rust libraries.
 const std = @import("std");
+const native_io = @import("io.zig");
 const builtin = @import("builtin");
 const crypto = @import("crypto");
 const blob_kzg = @import("../../blob_kzg.zig");
 const consensus_verifier = @import("../../consensus_verifier.zig");
 const transaction_encoding = @import("../../transaction_encoding.zig");
 const platform_crypto = @import("../crypto.zig");
-const blst = @cImport(@cInclude("blst.h"));
+const blst = @import("blst");
 
 /// Both supported build profiles link Voltaire's blst archive.
 pub const native_bls_available = true;
@@ -17,7 +18,7 @@ pub const cached_bls_available = builtin.target.cpu.arch != .wasm32;
 /// Thread-safe native BLS12-381 sync-committee signature verifier with an
 /// instance-owned 2-slot key aggregation cache (no global mutex).
 pub const NativeBlsVerifier = struct {
-    mutex: std.Thread.Mutex = .{},
+    mutex: native_io.Mutex = .{},
     cache: consensus_verifier.SyncCommitteeKeyCache = .{},
 
     const vtable = platform_crypto.BlsVerifier.VTable{
@@ -176,12 +177,12 @@ pub const NativeKzgVerifier = struct {
 };
 
 test "NativeBlsVerifier and PortableBlsVerifier reject zero participation, mismatch, and infinity sig" {
-    const pubkeys: [512][48]u8 = [_][48]u8{[_]u8{0} ** 48} ** 512;
-    const zero_bits: [64]u8 = [_]u8{0} ** 64;
-    var one_bit: [64]u8 = [_]u8{0} ** 64;
+    const pubkeys: [512][48]u8 = @as([512][48]u8, @splat(@as([48]u8, @splat(0))));
+    const zero_bits: [64]u8 = @as([64]u8, @splat(0));
+    var one_bit: [64]u8 = @as([64]u8, @splat(0));
     one_bit[0] = 0x01;
-    const root: [32]u8 = [_]u8{0xab} ** 32;
-    const zero_sig: [96]u8 = [_]u8{0} ** 96;
+    const root: [32]u8 = @as([32]u8, @splat(0xab));
+    const zero_sig: [96]u8 = @as([96]u8, @splat(0));
 
     var native = NativeBlsVerifier{};
     const nv = native.verifier();

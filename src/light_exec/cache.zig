@@ -157,7 +157,7 @@ test "LightProofHost sticky poison, read-only write rejection, and empty-trie/co
             .url = "http://127.0.0.1:0",
             .resolver = .{ .context = &dummy, .resolve = DummyResolver.resolve },
         },
-        .root = [_]u8{0xaa} ** 32,
+        .root = @as([32]u8, @splat(0xaa)),
         .block_tag = "latest",
     };
     defer host_state.deinit();

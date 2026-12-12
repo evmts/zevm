@@ -51,7 +51,7 @@ const zigCommon = {
 const dependencyPreflight = S.Shell.Test({
   summary: "Validate build.zig.zon dependency pins and the Zig toolchain version",
   ...zigCommon,
-  args: ["build", "dependency-preflight", "--", "--zig-version", "0.15.2"],
+  args: ["build", "dependency-preflight", "--", "--zig-version", "0.17.1"],
   data: [zigSources],
   timeout: "10m",
 })

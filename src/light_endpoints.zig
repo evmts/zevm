@@ -129,7 +129,7 @@ test "endpoint list validation rejects non-HTTP entries and oversized lists" {
     try validate("https://a.example,http://127.0.0.1:5052");
     try std.testing.expectError(error.InvalidEndpointUrl, validate("https://a.example,ftp://b.example"));
     try std.testing.expectError(error.InvalidEndpointUrl, validate(""));
-    try std.testing.expectError(error.TooManyEndpoints, validate("http://a" ++ ",http://a" ** MAX_ENDPOINTS));
+    try std.testing.expectError(error.TooManyEndpoints, validate("http://a" ++ (std.mem.asBytes(&@as([MAX_ENDPOINTS][9]u8, @splat(",http://a".*))))));
 }
 
 test "endpoint failure classes separate upstream faults from request faults" {

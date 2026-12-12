@@ -3,10 +3,10 @@ const primitives = @import("primitives");
 const zevm = @import("zevm");
 const harness = @import("harness");
 
-pub fn main() !void {
+pub fn main(init: std.process.Init.Minimal) !void {
     const allocator = std.heap.smp_allocator;
 
-    const cfg = try harness.parseArgs(allocator, "mining-node");
+    const cfg = try harness.parseArgs(allocator, init.args, "mining-node");
     zevm.log.init(.err);
     var runner = harness.Runner.init(allocator, cfg);
     defer runner.deinit();
@@ -93,8 +93,8 @@ pub fn main() !void {
                 .value = 1_000,
                 .data = &.{},
                 .v = 0,
-                .r = [_]u8{0} ** 32,
-                .s = [_]u8{0} ** 32,
+                .r = @as([32]u8, @splat(0)),
+                .s = @as([32]u8, @splat(0)),
             }, priv_key, rt.chain_id);
             raw_bufs[i] = try zevm.transaction_encoding.encodeLegacyTransactionEnvelope(allocator, signed);
             txs[i] = .{

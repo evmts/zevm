@@ -23,10 +23,10 @@ fn populateKeysAndValues(
     return .{ .keys = keys, .values = values };
 }
 
-pub fn main() !void {
+pub fn main(init: std.process.Init.Minimal) !void {
     const allocator = std.heap.smp_allocator;
 
-    const cfg = try harness.parseArgs(allocator, "mpt-proof");
+    const cfg = try harness.parseArgs(allocator, init.args, "mpt-proof");
     var runner = harness.Runner.init(allocator, cfg);
     defer runner.deinit();
 

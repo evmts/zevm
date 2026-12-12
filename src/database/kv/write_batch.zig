@@ -8,8 +8,8 @@ const std = @import("std");
 const wal = @import("../wal.zig");
 
 pub const WriteBatch = struct {
-    bytes: std.ArrayList(u8) = .{},
-    scratch: std.ArrayList(u8) = .{},
+    bytes: std.ArrayList(u8) = .empty,
+    scratch: std.ArrayList(u8) = .empty,
     count: usize = 0,
 
     pub fn deinit(self: *WriteBatch, allocator: std.mem.Allocator) void {

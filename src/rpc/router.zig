@@ -121,21 +121,21 @@ pub const RpcRouter = struct {
     /// Returns a JSON object mapping each registered module name to `"1.0"`
     /// (suitable for `rpc_modules`).
     pub fn modulesJsonValue(self: *const RpcRouter, allocator: std.mem.Allocator) !std.json.Value {
-        var map = std.json.ObjectMap.init(allocator);
+        var map: std.json.ObjectMap = .empty;
         errdefer {
             var it = map.iterator();
             while (it.next()) |entry| {
                 allocator.free(entry.key_ptr.*);
                 allocator.free(entry.value_ptr.*.string);
             }
-            map.deinit();
+            map.deinit(allocator);
         }
         for (self.modules.items) |module| {
             const key = try allocator.dupe(u8, module.name());
             errdefer allocator.free(key);
             const val = try allocator.dupe(u8, "1.0");
             errdefer allocator.free(val);
-            try map.put(key, .{ .string = val });
+            try map.put(allocator, key, .{ .string = val });
         }
         return .{ .object = map };
     }

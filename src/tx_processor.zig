@@ -440,7 +440,7 @@ fn allocateEventLogs(
 }
 
 pub fn computeLogsBloom(logs: []const primitives.EventLog.EventLog) [256]u8 {
-    var bloom: [256]u8 = [_]u8{0} ** 256;
+    var bloom: [256]u8 = @as([256]u8, @splat(0));
     for (logs) |event_log| {
         addBloomValue(&bloom, event_log.address.bytes[0..]);
         for (event_log.topics) |topic| {

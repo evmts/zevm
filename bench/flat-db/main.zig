@@ -22,9 +22,9 @@ fn makeAccount(nonce: u64, balance: u256) flat.AccountRecord {
     };
 }
 
-pub fn main() !void {
+pub fn main(init: std.process.Init.Minimal) !void {
     const allocator = std.heap.smp_allocator;
-    const cfg = try harness.parseArgs(allocator, "flat-db");
+    const cfg = try harness.parseArgs(allocator, init.args, "flat-db");
     var runner = harness.Runner.init(allocator, cfg);
     defer runner.deinit();
 
@@ -134,7 +134,7 @@ pub fn main() !void {
             allocator: std.mem.Allocator,
             mem: kv_mod.MemKv,
             db: flat.FlatDb,
-            tip: [32]u8 = [_]u8{0} ** 32,
+            tip: [32]u8 = @as([32]u8, @splat(0)),
             round: u64 = 0,
         };
         var ctx = Ctx{

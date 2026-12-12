@@ -79,7 +79,7 @@ pub fn verify(a: std.mem.Allocator, head: runtime.LightReadHead, v: std.json.Val
         "withdrawalsRoot", "excessBlobGas", "blobGasUsed", "parentBeaconBlockRoot", "requestsHash",
     };
     for (optional) |key| {
-        if (v.object.get(key)) |val| try json.object.put(key, val);
+        if (v.object.get(key)) |val| try json.object.put(a, key, val);
     }
     const list = try j.items(try j.field(v, "transactions"));
     // EIP-3529 caps refunds at one fifth of charged gas, including 21,000 intrinsic gas.
@@ -93,17 +93,17 @@ pub fn verify(a: std.mem.Allocator, head: runtime.LightReadHead, v: std.json.Val
         try values.array.append(if (full) t.json else try j.hex(a, &t.hash));
     }
     try j.checkHash(h.transactions_root, try builder.computeRawTransactionsRoot(a, raw));
-    try json.object.put("transactions", values);
+    try json.object.put(a, "transactions", values);
     const uncles = try j.field(v, "uncles");
     if ((try j.items(uncles)).len != 0) return error.ProofVerifyFailed;
     try j.checkHash(h.ommers_hash, primitives.BlockHeader.EMPTY_OMMERS_HASH);
-    try json.object.put("uncles", uncles);
+    try json.object.put(a, "uncles", uncles);
     const body = primitives.BlockBody.BlockBody{
         .transactions = raw,
         .withdrawals = try withdrawals(a, v, &json, h.withdrawals_root),
     };
     const wire = try primitives.BlockBody.rlpEncodeWithHeader(&body, a, verified.rlp);
-    try j.putClaim(&json, v, "size", try j.quantity(a, wire.len));
+    try j.putClaim(a, &json, v, "size", try j.quantity(a, wire.len));
     return .{ .header = h, .hash = hash, .transactions = txs, .json = json };
 }
 
@@ -165,13 +165,13 @@ fn withdrawals(
         try clean.array.append(try j.project(a, item, &.{ "index", "validatorIndex", "address", "amount" }));
     }
     try j.checkHash(expected, try builder.computeWithdrawalsRoot(a, parsed));
-    try out.object.put("withdrawals", clean);
+    try out.object.put(a, "withdrawals", clean);
     return parsed;
 }
 
 test "light query missing Beacon execution anchor fails closed" {
     try std.testing.expectError(error.ProofVerifyFailed, verify(std.testing.allocator, .{
-        .state_root = .{0} ** 32,
+        .state_root = @splat(0),
         .block_number = 1,
     }, .null, false));
 }

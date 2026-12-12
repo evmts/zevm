@@ -12,6 +12,7 @@
 //! `meta.json` names the newest batch durable in both WALs; batches with
 //! `snapshot_seq < seq <= meta.seq` are replayed and anything later ignored.
 const std = @import("std");
+const native_io = @import("../platform/native/io.zig");
 const primitives = @import("primitives");
 const wal = @import("wal.zig");
 const disk_codec = @import("disk_codec.zig");
@@ -24,7 +25,6 @@ pub const state_wal_name = "state.wal";
 pub const chain_wal_name = "chain.wal";
 pub const snapshot_name = "snapshot.bin";
 pub const snapshot_tmp_name = "snapshot.bin.tmp";
-const max_file_bytes: usize = std.math.maxInt(usize);
 
 pub const Legacy = struct {
     arena: std.heap.ArenaAllocator,
@@ -79,9 +79,9 @@ pub const Legacy = struct {
         }
     }
 
-    fn loadSnapshot(self: *Legacy, dir: std.fs.Dir) !void {
+    fn loadSnapshot(self: *Legacy, dir: std.Io.Dir) !void {
         const arena = self.arena.allocator();
-        const bytes = dir.readFileAlloc(arena, snapshot_name, max_file_bytes) catch |err| switch (err) {
+        const bytes = dir.readFileAlloc(native_io.handle(), snapshot_name, arena, .unlimited) catch |err| switch (err) {
             error.FileNotFound => return,
             else => return err,
         };
@@ -104,9 +104,9 @@ pub const Legacy = struct {
     /// Replays the acknowledged batches newer than the snapshot. Every sequence
     /// in `(snapshot_seq, meta.seq]` must be present: a log that lost or damaged
     /// an acknowledged batch is refused, so stale state is never imported.
-    fn replayWal(self: *Legacy, dir: std.fs.Dir, name: []const u8) !void {
+    fn replayWal(self: *Legacy, dir: std.Io.Dir, name: []const u8) !void {
         const arena = self.arena.allocator();
-        const bytes = dir.readFileAlloc(arena, name, max_file_bytes) catch |err| switch (err) {
+        const bytes = dir.readFileAlloc(native_io.handle(), name, arena, .unlimited) catch |err| switch (err) {
             error.FileNotFound => if (self.meta.seq > self.snapshot_seq) return error.CorruptDataDir else return,
             else => return err,
         };
@@ -137,7 +137,7 @@ fn readSeq(payload: []const u8) !u64 {
 }
 
 /// Loads the last committed version-1 state, or null when `dir` holds none.
-pub fn load(allocator: std.mem.Allocator, dir: std.fs.Dir) !?Legacy {
+pub fn load(allocator: std.mem.Allocator, dir: std.Io.Dir) !?Legacy {
     const meta = (try disk_meta.read(allocator, dir)) orelse return null;
     var legacy = Legacy{ .arena = std.heap.ArenaAllocator.init(allocator), .meta = meta };
     errdefer legacy.deinit();
@@ -163,19 +163,19 @@ const max_archives: u32 = 1000;
 /// Name of the directory the version-1 files are moved into: `legacy-v1`, or
 /// `legacy-v1.<n>` when earlier complete archives exist. A directory without
 /// `meta.json` is an archive that was interrupted, and is resumed.
-fn archiveName(dir: std.fs.Dir, buf: *[32]u8) ![]const u8 {
+fn archiveName(dir: std.Io.Dir, buf: *[32]u8) ![]const u8 {
     var index: u32 = 0;
     while (index < max_archives) : (index += 1) {
         const name = if (index == 0)
             try std.fmt.bufPrint(buf, "{s}", .{archive_dir_name})
         else
             try std.fmt.bufPrint(buf, "{s}.{d}", .{ archive_dir_name, index });
-        var existing = dir.openDir(name, .{}) catch |err| switch (err) {
+        const existing = dir.openDir(native_io.handle(), name, .{}) catch |err| switch (err) {
             error.FileNotFound => return name,
             else => return err,
         };
-        defer existing.close();
-        existing.access(disk_meta.file_name, .{}) catch |err| switch (err) {
+        defer existing.close(native_io.handle());
+        existing.access(native_io.handle(), disk_meta.file_name, .{}) catch |err| switch (err) {
             error.FileNotFound => return name,
             else => return err,
         };
@@ -187,14 +187,14 @@ fn archiveName(dir: std.fs.Dir, buf: *[32]u8) ![]const u8 {
 /// is deleted: the archive is a complete version-1 datadir that the previous
 /// release can open after it is moved back. Renames stay on one file system,
 /// so each file is either in place or in the archive, never partial.
-pub fn archive(dir: std.fs.Dir) !void {
+pub fn archive(dir: std.Io.Dir) !void {
     var name_buf: [32]u8 = undefined;
     const name = try archiveName(dir, &name_buf);
-    try dir.makePath(name);
-    var target = try dir.openDir(name, .{});
-    defer target.close();
+    try dir.createDirPath(native_io.handle(), name);
+    const target = try dir.openDir(native_io.handle(), name, .{});
+    defer target.close(native_io.handle());
     for (file_names) |file_name| {
-        std.fs.rename(dir, file_name, target, file_name) catch |err| switch (err) {
+        dir.rename(file_name, target, file_name, native_io.handle()) catch |err| switch (err) {
             error.FileNotFound => continue,
             else => return err,
         };

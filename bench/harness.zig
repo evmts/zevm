@@ -122,6 +122,14 @@ pub const InterleavedResult = struct {
 
 pub const max_interleaved_sides: usize = 8;
 
+pub fn io() std.Io {
+    return std.Io.Threaded.global_single_threaded.io();
+}
+
+fn monotonicNanoseconds() u64 {
+    return @intCast(@max(0, std.Io.Clock.awake.now(io()).nanoseconds));
+}
+
 pub const BenchOptions = struct {
     bytes_per_op: ?u64 = null,
     gas_per_op: ?u64 = null,
@@ -130,9 +138,9 @@ pub const BenchOptions = struct {
     max_iters: ?usize = null,
 };
 
-pub fn parseArgs(allocator: std.mem.Allocator, default_suite: []const u8) !Config {
+pub fn parseArgs(allocator: std.mem.Allocator, process_args: std.process.Args, default_suite: []const u8) !Config {
     var cfg = Config{ .suite = default_suite };
-    var args = try std.process.argsWithAllocator(allocator);
+    var args = try process_args.iterateAllocator(allocator);
     defer args.deinit();
     _ = args.next(); // argv[0]
 
@@ -164,7 +172,7 @@ pub fn parseArgs(allocator: std.mem.Allocator, default_suite: []const u8) !Confi
 pub const Runner = struct {
     allocator: std.mem.Allocator,
     config: Config,
-    metrics: std.ArrayListUnmanaged(Metric) = .{},
+    metrics: std.ArrayList(Metric) = .empty,
     pmu_collector: pmu.Collector,
     /// Extra top-level JSON members (`"key": value, ...`, no trailing comma)
     /// appended after `benchmarks`. Suites use it for parity and environment
@@ -189,7 +197,7 @@ pub const Runner = struct {
 
     pub fn shouldRun(self: *const Runner, name: []const u8) bool {
         if (self.config.filter) |flt| {
-            return std.mem.indexOf(u8, name, flt) != null;
+            return std.mem.find(u8, name, flt) != null;
         }
         return true;
     }
@@ -218,12 +226,12 @@ pub const Runner = struct {
         // Calibrate iterations per sample
         var iters_per_sample: usize = min_iters;
         while (iters_per_sample < max_iters) {
-            var timer = try std.time.Timer.start();
+            const start_ns = monotonicNanoseconds();
             var i: usize = 0;
             while (i < iters_per_sample) : (i += 1) {
                 try benchFn(ctx);
             }
-            const elapsed = timer.read();
+            const elapsed = (monotonicNanoseconds() -| start_ns);
             if (elapsed >= target_sample_ns) break;
             if (elapsed == 0) {
                 iters_per_sample = @min(max_iters, iters_per_sample * 10);
@@ -243,12 +251,12 @@ pub const Runner = struct {
         for (0..sample_count) |s| {
             const capture_pmu = (s == sample_count / 2);
             if (capture_pmu) self.pmu_collector.start();
-            var timer = try std.time.Timer.start();
+            const start_ns = monotonicNanoseconds();
             var i: usize = 0;
             while (i < iters_per_sample) : (i += 1) {
                 try benchFn(ctx);
             }
-            const elapsed = timer.read();
+            const elapsed = (monotonicNanoseconds() -| start_ns);
             if (capture_pmu) pmu_mid = self.pmu_collector.stop();
             sample_ns[s] = @as(f64, @floatFromInt(elapsed)) / @as(f64, @floatFromInt(iters_per_sample));
             total_iters += iters_per_sample;
@@ -291,9 +299,9 @@ pub const Runner = struct {
             while (i < iters_per_sample) : (i += 1) {
                 try setupFn(ctx);
                 defer teardownFn(ctx);
-                var timer = try std.time.Timer.start();
+                const start_ns = monotonicNanoseconds();
                 try benchFn(ctx);
-                elapsed += timer.read();
+                elapsed += (monotonicNanoseconds() -| start_ns);
             }
             if (elapsed >= target_sample_ns) break;
             if (elapsed == 0) {
@@ -319,9 +327,9 @@ pub const Runner = struct {
                 try setupFn(ctx);
                 defer teardownFn(ctx);
                 if (capture_pmu and i == 0) self.pmu_collector.start();
-                var timer = try std.time.Timer.start();
+                const start_ns = monotonicNanoseconds();
                 try benchFn(ctx);
-                elapsed += timer.read();
+                elapsed += (monotonicNanoseconds() -| start_ns);
                 if (capture_pmu and i == 0) pmu_mid = self.pmu_collector.stop();
             }
             sample_ns[s] = @as(f64, @floatFromInt(elapsed)) / @as(f64, @floatFromInt(iters_per_sample));
@@ -417,7 +425,7 @@ pub const Runner = struct {
     pub fn finish(self: *const Runner) !void {
         // Print human-readable table to stdout
         var out_buf: [16 * 1024]u8 = undefined;
-        var stdout_writer = std.fs.File.stdout().writer(&out_buf);
+        var stdout_writer = std.Io.File.stdout().writer(io(), &out_buf);
         const w = &stdout_writer.interface;
 
         try w.print("\n=== Benchmark Suite: {s} ({s}, zig {s}) ===\n", .{
@@ -433,7 +441,7 @@ pub const Runner = struct {
             "ops/s",
             "iters",
         });
-        try w.print("{s}\n", .{"-" ** 108});
+        try w.print("{s}\n", .{(&@as([108]u8, @splat("-"[0])))});
 
         for (self.metrics.items) |m| {
             var p50_buf: [32]u8 = undefined;
@@ -477,13 +485,13 @@ pub const Runner = struct {
 
     pub fn writeJson(self: *const Runner, path: []const u8) !void {
         if (std.fs.path.dirname(path)) |dir| {
-            try std.fs.cwd().makePath(dir);
+            try std.Io.Dir.cwd().createDirPath(io(), dir);
         }
-        const file = try std.fs.cwd().createFile(path, .{ .truncate = true });
-        defer file.close();
+        const file = try std.Io.Dir.cwd().createFile(io(), path, .{ .truncate = true });
+        defer file.close(io());
 
         var buf: [16 * 1024]u8 = undefined;
-        var file_writer = file.writer(&buf);
+        var file_writer = file.writer(io(), &buf);
         const w = &file_writer.interface;
 
         try w.writeAll("{\n  \"schemaVersion\": \"zevm-bench.v1\",\n  \"suite\": ");
@@ -608,9 +616,9 @@ fn timeSide(side: TimedSide, iters: usize) !u64 {
     for (0..iters) |_| {
         if (side.setup) |setup| try setup(side.ctx);
         defer if (side.teardown) |teardown| teardown(side.ctx);
-        var timer = try std.time.Timer.start();
+        const start_ns = monotonicNanoseconds();
         try side.run(side.ctx);
-        elapsed += timer.read();
+        elapsed += (monotonicNanoseconds() -| start_ns);
     }
     return elapsed;
 }

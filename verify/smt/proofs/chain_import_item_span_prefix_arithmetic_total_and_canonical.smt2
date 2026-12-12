@@ -9,7 +9,7 @@
 ;; Method  : assert hypotheses and NOT(claim). Expected `unsat`: no
 ;;           counterexample exists over the full bit-precise input space.
 ;; Modeled Zig source:
-;; --- src/chain_import.zig:587 (itemSpan)
+;; --- src/chain_import.zig:588 (itemSpan)
 ;;   | fn itemSpan(bytes: []const u8, start: usize) !RlpSpan {
 ;;   |     if (start >= bytes.len) return error.InvalidChainRlp;
 ;;   |     const prefix = bytes[start];
@@ -42,7 +42,7 @@
 ;;   |     const len = try parseLength(bytes, start, len_of_len);
 ;;   |     return sizedSpan(bytes, start, 1 + len_of_len, len, .list);
 ;;   | }
-;; --- src/chain_import.zig:639 (parseLength)
+;; --- src/chain_import.zig:640 (parseLength)
 ;;   | fn parseLength(bytes: []const u8, start: usize, len_of_len: usize) !usize {
 ;;   |     if (len_of_len == 0 or len_of_len > @sizeOf(usize)) return error.InvalidChainRlp;
 ;;   |     const len_start = start + 1;

@@ -45,7 +45,7 @@ pub const DevRuntime = struct {
         block_gas_limit: u64,
     ) DevRuntime {
         return .{
-            .snapshots = .{},
+            .snapshots = .empty,
             .next_snapshot_id = 1,
             .default_block_gas_limit = block_gas_limit,
             .config = defaultConfigWithBlockGasLimit(coinbase, block_gas_limit),
@@ -259,8 +259,8 @@ test "clearNextBlockOverrides keeps persistent block environment overrides" {
 
 test "resetConfig restores configured default block gas limit" {
     const allocator = std.testing.allocator;
-    const configured_coinbase = primitives.Address.Address{ .bytes = [_]u8{0x12} ++ [_]u8{0} ** 19 };
-    const reset_coinbase = primitives.Address.Address{ .bytes = [_]u8{0x34} ++ [_]u8{0} ** 19 };
+    const configured_coinbase = primitives.Address.Address{ .bytes = [_]u8{0x12} ++ @as([19]u8, @splat(0)) };
+    const reset_coinbase = primitives.Address.Address{ .bytes = [_]u8{0x34} ++ @as([19]u8, @splat(0)) };
     var runtime = DevRuntime.initWithCoinbaseAndBlockGasLimit(configured_coinbase, 12_345_678);
     defer runtime.deinit(allocator);
 

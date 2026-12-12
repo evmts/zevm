@@ -27,8 +27,8 @@ fn makeLegacyTx(params: struct {
         .value = params.value,
         .data = params.data,
         .v = 0,
-        .r = [_]u8{0} ** 32,
-        .s = [_]u8{0} ** 32,
+        .r = @as([32]u8, @splat(0)),
+        .s = @as([32]u8, @splat(0)),
     };
 }
 
@@ -39,7 +39,7 @@ fn defaultBlockContext() guillotine_mini.BlockContext {
         .block_timestamp = 1_710_338_135,
         .block_difficulty = 0,
         .block_prevrandao = 0,
-        .block_coinbase = primitives.Address{ .bytes = [_]u8{0xCB} ++ [_]u8{0} ** 19 },
+        .block_coinbase = primitives.Address{ .bytes = [_]u8{0xCB} ++ @as([19]u8, @splat(0)) },
         .block_gas_limit = 30_000_000,
         .block_base_fee = 0,
         .blob_base_fee = 0,
@@ -64,8 +64,8 @@ test "intrinsic gas calculation" {
     try std.testing.expectEqual(@as(u64, 21_000), tx_processor.intrinsicGas(&[_]u8{}, false));
     try std.testing.expectEqual(@as(u64, 21_000 + 32_000), tx_processor.intrinsicGas(&[_]u8{}, true));
     try std.testing.expectEqual(@as(u64, 21_000 + 16 + 4 + 16), tx_processor.intrinsicGas(&[_]u8{ 0x01, 0x00, 0x02 }, false));
-    try std.testing.expectEqual(@as(u64, 21_000 + 32_000 + 8 + 16 * 100), tx_processor.intrinsicGasForFork(&([_]u8{0x01} ** 100), true, .CANCUN));
-    try std.testing.expectEqual(@as(u64, 21_000 + 32_000 + 16 * 100), tx_processor.intrinsicGasForFork(&([_]u8{0x01} ** 100), true, .LONDON));
+    try std.testing.expectEqual(@as(u64, 21_000 + 32_000 + 8 + 16 * 100), tx_processor.intrinsicGasForFork(&(@as([100]u8, @splat(0x01))), true, .CANCUN));
+    try std.testing.expectEqual(@as(u64, 21_000 + 32_000 + 16 * 100), tx_processor.intrinsicGasForFork(&(@as([100]u8, @splat(0x01))), true, .LONDON));
 }
 
 test "contract creation intrinsic gas follows the Homestead boundary" {
@@ -75,7 +75,7 @@ test "contract creation intrinsic gas follows the Homestead boundary" {
 
 test "EIP-3860 rejects oversized creation transactions from Shanghai" {
     const max_size = primitives.GasConstants.MaxInitcodeSize;
-    const data = [_]u8{0} ** (max_size + 1);
+    const data = @as([(max_size + 1)]u8, @splat(0));
     const sender = primitives.Address.fromU256(0x100);
     const recipient = primitives.Address.fromU256(0x200);
     const cases = [_]struct { fork: guillotine_mini.Hardfork, len: usize, to: ?primitives.Address, valid: bool }{
@@ -161,8 +161,8 @@ test "processTransaction uses block-context hardfork for intrinsic gas" {
     defer sm.deinit();
 
     var adapter = host_adapter.HostAdapter{ .state = &sm };
-    const sender = primitives.Address{ .bytes = [_]u8{0x01} ++ [_]u8{0} ** 19 };
-    const recipient = primitives.Address{ .bytes = [_]u8{0x02} ++ [_]u8{0} ** 19 };
+    const sender = primitives.Address{ .bytes = [_]u8{0x01} ++ @as([19]u8, @splat(0)) };
+    const recipient = primitives.Address{ .bytes = [_]u8{0x02} ++ @as([19]u8, @splat(0)) };
 
     try sm.setBalance(sender, 1_000_000_000_000);
     try sm.setNonce(sender, 0);
@@ -198,8 +198,8 @@ test "process simple ETH transfer" {
     var adapter = host_adapter.HostAdapter{ .state = &sm };
     const host = adapter.hostInterface();
 
-    const sender = primitives.Address{ .bytes = [_]u8{0x01} ++ [_]u8{0} ** 19 };
-    const recipient = primitives.Address{ .bytes = [_]u8{0x02} ++ [_]u8{0} ** 19 };
+    const sender = primitives.Address{ .bytes = [_]u8{0x01} ++ @as([19]u8, @splat(0)) };
+    const recipient = primitives.Address{ .bytes = [_]u8{0x02} ++ @as([19]u8, @splat(0)) };
 
     try sm.setBalance(sender, 1_000_000_000_000);
     try sm.setNonce(sender, 0);
@@ -237,10 +237,10 @@ test "processTransaction receipt hash uses canonical signed legacy envelope" {
     var adapter = host_adapter.HostAdapter{ .state = &sm };
     const host = adapter.hostInterface();
 
-    const sender = primitives.Address{ .bytes = [_]u8{0x01} ++ [_]u8{0} ** 19 };
-    const recipient = primitives.Address{ .bytes = [_]u8{0x02} ++ [_]u8{0} ** 19 };
-    var r = [_]u8{0} ** 32;
-    var s = [_]u8{0} ** 32;
+    const sender = primitives.Address{ .bytes = [_]u8{0x01} ++ @as([19]u8, @splat(0)) };
+    const recipient = primitives.Address{ .bytes = [_]u8{0x02} ++ @as([19]u8, @splat(0)) };
+    var r = @as([32]u8, @splat(0));
+    var s = @as([32]u8, @splat(0));
     r[31] = 0x01;
     s[31] = 0x80;
 
@@ -283,7 +283,7 @@ test "precompile call executes even with empty input" {
     var adapter = host_adapter.HostAdapter{ .state = &sm };
     const host = adapter.hostInterface();
 
-    const sender = primitives.Address{ .bytes = [_]u8{0x01} ++ [_]u8{0} ** 19 };
+    const sender = primitives.Address{ .bytes = [_]u8{0x01} ++ @as([19]u8, @splat(0)) };
     const precompile = primitives.Address.fromU256(4);
 
     try sm.setBalance(sender, 1_000_000);
@@ -319,9 +319,9 @@ test "processTransaction aborts when EVM host read records an error" {
 
     var adapter = host_adapter.HostAdapter{ .state = &sm };
 
-    const sender = primitives.Address{ .bytes = [_]u8{0x01} ++ [_]u8{0} ** 19 };
-    const contract = primitives.Address{ .bytes = [_]u8{0x02} ++ [_]u8{0} ** 19 };
-    const remote = primitives.Address{ .bytes = [_]u8{0x99} ++ [_]u8{0} ** 19 };
+    const sender = primitives.Address{ .bytes = [_]u8{0x01} ++ @as([19]u8, @splat(0)) };
+    const contract = primitives.Address{ .bytes = [_]u8{0x02} ++ @as([19]u8, @splat(0)) };
+    const remote = primitives.Address{ .bytes = [_]u8{0x99} ++ @as([19]u8, @splat(0)) };
     const code = balanceProbeBytecode(remote);
 
     try sm.initAccount(sender, 0);
@@ -355,16 +355,16 @@ test "reject wrong nonce" {
 
     var adapter = host_adapter.HostAdapter{ .state = &sm };
 
-    try sm.setBalance(primitives.Address{ .bytes = [_]u8{0x01} ++ [_]u8{0} ** 19 }, 1_000_000_000_000);
-    try sm.setNonce(primitives.Address{ .bytes = [_]u8{0x01} ++ [_]u8{0} ** 19 }, 5);
+    try sm.setBalance(primitives.Address{ .bytes = [_]u8{0x01} ++ @as([19]u8, @splat(0)) }, 1_000_000_000_000);
+    try sm.setNonce(primitives.Address{ .bytes = [_]u8{0x01} ++ @as([19]u8, @splat(0)) }, 5);
 
     const result = tx_processor.processTransaction(
         std.testing.allocator,
         &sm,
         adapter.hostInterface(),
-        primitives.Address{ .bytes = [_]u8{0x01} ++ [_]u8{0} ** 19 },
+        primitives.Address{ .bytes = [_]u8{0x01} ++ @as([19]u8, @splat(0)) },
         makeLegacyTx(.{
-            .to = primitives.Address{ .bytes = [_]u8{0x02} ++ [_]u8{0} ** 19 },
+            .to = primitives.Address{ .bytes = [_]u8{0x02} ++ @as([19]u8, @splat(0)) },
             .value = 0,
             .data = &[_]u8{},
             .gas_limit = 21_000,
@@ -382,7 +382,7 @@ test "reject transaction from sender with code" {
     defer sm.deinit();
 
     var adapter = host_adapter.HostAdapter{ .state = &sm };
-    const sender = primitives.Address{ .bytes = [_]u8{0x01} ++ [_]u8{0} ** 19 };
+    const sender = primitives.Address{ .bytes = [_]u8{0x01} ++ @as([19]u8, @splat(0)) };
 
     try sm.setBalance(sender, 1_000_000_000_000);
     try sm.setNonce(sender, 0);
@@ -394,7 +394,7 @@ test "reject transaction from sender with code" {
         adapter.hostInterface(),
         sender,
         makeLegacyTx(.{
-            .to = primitives.Address{ .bytes = [_]u8{0x02} ++ [_]u8{0} ** 19 },
+            .to = primitives.Address{ .bytes = [_]u8{0x02} ++ @as([19]u8, @splat(0)) },
             .value = 0,
             .data = &[_]u8{},
             .gas_limit = 21_000,
@@ -413,8 +413,8 @@ test "reject typed transactions before activation fork" {
     defer sm.deinit();
 
     var adapter = host_adapter.HostAdapter{ .state = &sm };
-    const sender = primitives.Address{ .bytes = [_]u8{0x01} ++ [_]u8{0} ** 19 };
-    const recipient = primitives.Address{ .bytes = [_]u8{0x02} ++ [_]u8{0} ** 19 };
+    const sender = primitives.Address{ .bytes = [_]u8{0x01} ++ @as([19]u8, @splat(0)) };
+    const recipient = primitives.Address{ .bytes = [_]u8{0x02} ++ @as([19]u8, @splat(0)) };
 
     try sm.setBalance(sender, 1_000_000_000_000);
     try sm.setNonce(sender, 0);
@@ -463,8 +463,8 @@ test "reject invalid dynamic fee caps" {
     defer sm.deinit();
 
     var adapter = host_adapter.HostAdapter{ .state = &sm };
-    const sender = primitives.Address{ .bytes = [_]u8{0x01} ++ [_]u8{0} ** 19 };
-    const recipient = primitives.Address{ .bytes = [_]u8{0x02} ++ [_]u8{0} ** 19 };
+    const sender = primitives.Address{ .bytes = [_]u8{0x01} ++ @as([19]u8, @splat(0)) };
+    const recipient = primitives.Address{ .bytes = [_]u8{0x02} ++ @as([19]u8, @splat(0)) };
     var block_ctx = defaultBlockContext();
     block_ctx.block_base_fee = 100;
 
@@ -535,8 +535,8 @@ test "dynamic fee transaction exposes effective gas precharge during execution" 
     defer sm.deinit();
 
     var adapter = host_adapter.HostAdapter{ .state = &sm };
-    const sender = primitives.Address{ .bytes = [_]u8{0x01} ++ [_]u8{0} ** 19 };
-    const contract = primitives.Address{ .bytes = [_]u8{0x02} ++ [_]u8{0} ** 19 };
+    const sender = primitives.Address{ .bytes = [_]u8{0x01} ++ @as([19]u8, @splat(0)) };
+    const contract = primitives.Address{ .bytes = [_]u8{0x02} ++ @as([19]u8, @splat(0)) };
     const sender_balance: u256 = 1_000_000_000_000_000_000;
     const gas_limit: u64 = 60_000;
     const base_fee: u256 = 11;
@@ -587,8 +587,8 @@ test "reject transaction gas limit above block gas limit" {
     defer sm.deinit();
 
     var adapter = host_adapter.HostAdapter{ .state = &sm };
-    const sender = primitives.Address{ .bytes = [_]u8{0x01} ++ [_]u8{0} ** 19 };
-    const recipient = primitives.Address{ .bytes = [_]u8{0x02} ++ [_]u8{0} ** 19 };
+    const sender = primitives.Address{ .bytes = [_]u8{0x01} ++ @as([19]u8, @splat(0)) };
+    const recipient = primitives.Address{ .bytes = [_]u8{0x02} ++ @as([19]u8, @splat(0)) };
     var block_ctx = defaultBlockContext();
     block_ctx.block_gas_limit = 20_999;
 
@@ -620,16 +620,16 @@ test "reject insufficient balance" {
 
     var adapter = host_adapter.HostAdapter{ .state = &sm };
 
-    try sm.setBalance(primitives.Address{ .bytes = [_]u8{0x01} ++ [_]u8{0} ** 19 }, 100);
-    try sm.setNonce(primitives.Address{ .bytes = [_]u8{0x01} ++ [_]u8{0} ** 19 }, 0);
+    try sm.setBalance(primitives.Address{ .bytes = [_]u8{0x01} ++ @as([19]u8, @splat(0)) }, 100);
+    try sm.setNonce(primitives.Address{ .bytes = [_]u8{0x01} ++ @as([19]u8, @splat(0)) }, 0);
 
     const result = tx_processor.processTransaction(
         std.testing.allocator,
         &sm,
         adapter.hostInterface(),
-        primitives.Address{ .bytes = [_]u8{0x01} ++ [_]u8{0} ** 19 },
+        primitives.Address{ .bytes = [_]u8{0x01} ++ @as([19]u8, @splat(0)) },
         makeLegacyTx(.{
-            .to = primitives.Address{ .bytes = [_]u8{0x02} ++ [_]u8{0} ** 19 },
+            .to = primitives.Address{ .bytes = [_]u8{0x02} ++ @as([19]u8, @splat(0)) },
             .value = 0,
             .data = &[_]u8{},
             .gas_limit = 21_000,
@@ -648,16 +648,16 @@ test "reject gas limit below intrinsic" {
 
     var adapter = host_adapter.HostAdapter{ .state = &sm };
 
-    try sm.setBalance(primitives.Address{ .bytes = [_]u8{0x01} ++ [_]u8{0} ** 19 }, 1_000_000_000_000);
-    try sm.setNonce(primitives.Address{ .bytes = [_]u8{0x01} ++ [_]u8{0} ** 19 }, 0);
+    try sm.setBalance(primitives.Address{ .bytes = [_]u8{0x01} ++ @as([19]u8, @splat(0)) }, 1_000_000_000_000);
+    try sm.setNonce(primitives.Address{ .bytes = [_]u8{0x01} ++ @as([19]u8, @splat(0)) }, 0);
 
     const result = tx_processor.processTransaction(
         std.testing.allocator,
         &sm,
         adapter.hostInterface(),
-        primitives.Address{ .bytes = [_]u8{0x01} ++ [_]u8{0} ** 19 },
+        primitives.Address{ .bytes = [_]u8{0x01} ++ @as([19]u8, @splat(0)) },
         makeLegacyTx(.{
-            .to = primitives.Address{ .bytes = [_]u8{0x02} ++ [_]u8{0} ** 19 },
+            .to = primitives.Address{ .bytes = [_]u8{0x02} ++ @as([19]u8, @splat(0)) },
             .value = 0,
             .data = &[_]u8{},
             .gas_limit = 20_000,
@@ -677,9 +677,9 @@ test "gas accounting: sender pays gas, coinbase receives" {
     var adapter = host_adapter.HostAdapter{ .state = &sm };
     const host = adapter.hostInterface();
 
-    const sender = primitives.Address{ .bytes = [_]u8{0x01} ++ [_]u8{0} ** 19 };
-    const recipient = primitives.Address{ .bytes = [_]u8{0x02} ++ [_]u8{0} ** 19 };
-    const coinbase = primitives.Address{ .bytes = [_]u8{0xCB} ++ [_]u8{0} ** 19 };
+    const sender = primitives.Address{ .bytes = [_]u8{0x01} ++ @as([19]u8, @splat(0)) };
+    const recipient = primitives.Address{ .bytes = [_]u8{0x02} ++ @as([19]u8, @splat(0)) };
+    const coinbase = primitives.Address{ .bytes = [_]u8{0xCB} ++ @as([19]u8, @splat(0)) };
 
     const initial_balance: u256 = 1_000_000;
     try sm.setBalance(sender, initial_balance);
@@ -717,8 +717,8 @@ test "sequential transactions increment nonce" {
     var adapter = host_adapter.HostAdapter{ .state = &sm };
     const host = adapter.hostInterface();
 
-    const sender = primitives.Address{ .bytes = [_]u8{0x01} ++ [_]u8{0} ** 19 };
-    const recipient = primitives.Address{ .bytes = [_]u8{0x02} ++ [_]u8{0} ** 19 };
+    const sender = primitives.Address{ .bytes = [_]u8{0x01} ++ @as([19]u8, @splat(0)) };
+    const recipient = primitives.Address{ .bytes = [_]u8{0x02} ++ @as([19]u8, @splat(0)) };
 
     try sm.setBalance(sender, 1_000_000);
     try sm.setNonce(sender, 0);
@@ -1019,8 +1019,8 @@ test "dynamic fee caps near u256 max return an error instead of overflowing (#55
     defer sm.deinit();
 
     var adapter = host_adapter.HostAdapter{ .state = &sm };
-    const sender = primitives.Address{ .bytes = [_]u8{0x01} ++ [_]u8{0} ** 19 };
-    const recipient = primitives.Address{ .bytes = [_]u8{0x02} ++ [_]u8{0} ** 19 };
+    const sender = primitives.Address{ .bytes = [_]u8{0x01} ++ @as([19]u8, @splat(0)) };
+    const recipient = primitives.Address{ .bytes = [_]u8{0x02} ++ @as([19]u8, @splat(0)) };
     var block_ctx = defaultBlockContext();
     block_ctx.block_base_fee = 100;
 
@@ -1050,8 +1050,8 @@ test "dynamic fee caps near u256 max return an error instead of overflowing (#55
     try std.testing.expectEqual(@as(u256, max), try sm.getBalance(sender));
 }
 
-const r1_sender = primitives.Address{ .bytes = [_]u8{0x01} ++ [_]u8{0} ** 19 };
-const r1_recipient = primitives.Address{ .bytes = [_]u8{0x02} ++ [_]u8{0} ** 19 };
+const r1_sender = primitives.Address{ .bytes = [_]u8{0x01} ++ @as([19]u8, @splat(0)) };
+const r1_recipient = primitives.Address{ .bytes = [_]u8{0x02} ++ @as([19]u8, @splat(0)) };
 const r1_sender_balance: u256 = 1_000_000_000_000_000_000;
 
 /// Runs one transaction from a funded sender against fresh state and asserts
@@ -1212,8 +1212,8 @@ test "EIP-3860 rejects oversized creation init code before any state change" {
 test "EIP-4844 requires a recipient and well-formed blob versioned hashes" {
     const call = makeLegacyTx(.{ .to = r1_recipient, .value = 0, .data = &.{}, .gas_limit = 21_000, .gas_price = 1, .nonce = 0 });
     const create = makeLegacyTx(.{ .to = null, .value = 0, .data = &.{}, .gas_limit = 100_000, .gas_price = 1, .nonce = 0 });
-    const good_hash = [_]u8{0x01} ++ [_]u8{0xab} ** 31;
-    const bad_hash = [_]u8{0x02} ++ [_]u8{0xab} ** 31;
+    const good_hash = [_]u8{0x01} ++ @as([31]u8, @splat(0xab));
+    const bad_hash = [_]u8{0x02} ++ @as([31]u8, @splat(0xab));
     const blob_gas: u256 = primitives.Blob.BLOB_GAS_PER_BLOB;
 
     var options = tx_processor.ProcessTransactionOptions{
@@ -1260,7 +1260,7 @@ test "EIP-7702 requires a recipient and a non-empty authorization list" {
 }
 
 test "receipt uses canonical_tx_hash when provided" {
-    const canonical = [_]u8{0x7e} ** 32;
+    const canonical = @as([32]u8, @splat(0x7e));
     const tx = makeLegacyTx(.{ .to = r1_recipient, .value = 0, .data = &.{}, .gas_limit = 21_000, .gas_price = 1, .nonce = 0 });
 
     var sm = try state_manager.StateManager.init(std.testing.allocator, null);
@@ -1404,11 +1404,11 @@ test "pre-Spurious creation resets the created nonce inside the EVM checkpoint" 
 }
 
 test "ECRECOVER precompile accepts a high-s signature through processTransaction" {
-    var private_key = [_]u8{0} ** 32;
+    var private_key = @as([32]u8, @splat(0));
     private_key[31] = 0x2a;
     const signer = (try crypto.Crypto.unaudited_getPublicKey(private_key)).toAddress();
 
-    const message_hash = [_]u8{0x3c} ** 32;
+    const message_hash = @as([32]u8, @splat(0x3c));
     const low_s = try crypto.Crypto.unaudited_signHash(message_hash, private_key);
     try std.testing.expect(low_s.s <= crypto.Crypto.SECP256K1_N >> 1);
 
@@ -1417,7 +1417,7 @@ test "ECRECOVER precompile accepts a high-s signature through processTransaction
     try std.testing.expect(high_s > crypto.Crypto.SECP256K1_N >> 1);
     const flipped_v: u8 = if (low_s.v == 27) 28 else 27;
 
-    var input = [_]u8{0} ** 128;
+    var input = @as([128]u8, @splat(0));
     @memcpy(input[0..32], &message_hash);
     input[63] = flipped_v;
     std.mem.writeInt(u256, input[64..96], low_s.r, .big);
@@ -1443,16 +1443,16 @@ test "ECRECOVER precompile accepts a high-s signature through processTransaction
 
     try std.testing.expect(receipt.status.?.success);
     try std.testing.expectEqual(@as(usize, 32), out.len);
-    try std.testing.expectEqualSlices(u8, &([_]u8{0} ** 12), out[0..12]);
+    try std.testing.expectEqualSlices(u8, &(@as([12]u8, @splat(0))), out[0..12]);
     try std.testing.expectEqualSlices(u8, &signer.bytes, out[12..32]);
 }
 
 test "EIP-7702 warms a recovered authority whose tuple is skipped for a nonce mismatch" {
-    var private_key = [_]u8{0} ** 32;
+    var private_key = @as([32]u8, @splat(0));
     private_key[31] = 0x2a;
     const authority = (try crypto.Crypto.unaudited_getPublicKey(private_key)).toAddress();
-    const delegate = primitives.Address{ .bytes = [_]u8{0xde} ++ [_]u8{0} ** 19 };
-    const probe = primitives.Address{ .bytes = [_]u8{0xc0} ++ [_]u8{0} ** 19 };
+    const delegate = primitives.Address{ .bytes = [_]u8{0xde} ++ @as([19]u8, @splat(0)) };
+    const probe = primitives.Address{ .bytes = [_]u8{0xc0} ++ @as([19]u8, @splat(0)) };
     try std.testing.expect(!authority.equals(r1_sender));
     try std.testing.expect(!authority.equals(probe));
 
@@ -1501,9 +1501,9 @@ test "EIP-7702 warms a recovered authority whose tuple is skipped for a nonce mi
 }
 
 test "EIP-7702 leaves an address cold when no authorization recovers to it" {
-    const cold = primitives.Address{ .bytes = [_]u8{0xab} ++ [_]u8{0} ** 19 };
-    const probe = primitives.Address{ .bytes = [_]u8{0xc0} ++ [_]u8{0} ** 19 };
-    var private_key = [_]u8{0} ** 32;
+    const cold = primitives.Address{ .bytes = [_]u8{0xab} ++ @as([19]u8, @splat(0)) };
+    const probe = primitives.Address{ .bytes = [_]u8{0xc0} ++ @as([19]u8, @splat(0)) };
+    var private_key = @as([32]u8, @splat(0));
     private_key[31] = 0x2a;
     const authorizations = [_]primitives.Authorization.Authorization{
         try primitives.Authorization.createAuthorization(std.testing.allocator, 1, probe, 5, private_key),
@@ -1635,8 +1635,8 @@ fn signAuthorizationForChain(
         .address = delegate,
         .nonce = nonce,
         .v = 0,
-        .r = [_]u8{0} ** 32,
-        .s = [_]u8{0} ** 32,
+        .r = @as([32]u8, @splat(0)),
+        .s = @as([32]u8, @splat(0)),
     };
     const signature = try crypto.Crypto.unaudited_signHash(try auth.signingHash(), private_key);
     auth.v = if (signature.v >= 27) signature.v - 27 else signature.v;
@@ -1646,11 +1646,11 @@ fn signAuthorizationForChain(
 }
 
 test "EIP-7702 skips a tuple whose chain id is at or above 2^64 and keeps the transaction valid" {
-    var private_key = [_]u8{0} ** 32;
+    var private_key = @as([32]u8, @splat(0));
     private_key[31] = 0x2a;
     const authority = (try crypto.Crypto.unaudited_getPublicKey(private_key)).toAddress();
-    const delegate = primitives.Address{ .bytes = [_]u8{0xde} ++ [_]u8{0} ** 19 };
-    const recipient = primitives.Address{ .bytes = [_]u8{0xc0} ++ [_]u8{0} ** 19 };
+    const delegate = primitives.Address{ .bytes = [_]u8{0xde} ++ @as([19]u8, @splat(0)) };
+    const recipient = primitives.Address{ .bytes = [_]u8{0xc0} ++ @as([19]u8, @splat(0)) };
 
     const Case = struct { chain_id: u256, applied: bool };
     const cases = [_]Case{
@@ -1709,8 +1709,8 @@ test "EIP-7702 skips a tuple whose chain id is at or above 2^64 and keeps the tr
 }
 
 test "EIP-161 deletes an empty beneficiary that a zero-tip transaction touches" {
-    const recipient = primitives.Address{ .bytes = [_]u8{0xc0} ++ [_]u8{0} ** 19 };
-    const untouched_empty = primitives.Address{ .bytes = [_]u8{0xE1} ++ [_]u8{0} ** 19 };
+    const recipient = primitives.Address{ .bytes = [_]u8{0xc0} ++ @as([19]u8, @splat(0)) };
+    const untouched_empty = primitives.Address{ .bytes = [_]u8{0xE1} ++ @as([19]u8, @splat(0)) };
 
     const Case = struct { fork: guillotine_mini.Hardfork, base_fee: u256, gas_price: u256, deleted: bool };
     const cases = [_]Case{
@@ -1766,7 +1766,7 @@ test "a rejected transaction adds nothing to the EIP-161 touch set" {
     var sm = try state_manager.StateManager.init(std.testing.allocator, null);
     defer sm.deinit();
     var adapter = host_adapter.HostAdapter{ .state = &sm };
-    const recipient = primitives.Address{ .bytes = [_]u8{0xc0} ++ [_]u8{0} ** 19 };
+    const recipient = primitives.Address{ .bytes = [_]u8{0xc0} ++ @as([19]u8, @splat(0)) };
     try sm.setBalance(r1_sender, r1_sender_balance);
 
     var touched = std.AutoHashMap(primitives.Address, void).init(std.testing.allocator);
@@ -1785,20 +1785,20 @@ test "a rejected transaction adds nothing to the EIP-161 touch set" {
 }
 
 test "bytecode at 0x01 does not shadow native ECRECOVER (R4-M1)" {
-    var private_key = [_]u8{0} ** 32;
+    var private_key = @as([32]u8, @splat(0));
     private_key[31] = 0x2a;
     const signer = (try crypto.Crypto.unaudited_getPublicKey(private_key)).toAddress();
 
-    const message_hash = [_]u8{0x3c} ** 32;
+    const message_hash = @as([32]u8, @splat(0x3c));
     const signature = try crypto.Crypto.unaudited_signHash(message_hash, private_key);
-    var input = [_]u8{0} ** 128;
+    var input = @as([128]u8, @splat(0));
     @memcpy(input[0..32], &message_hash);
     input[63] = signature.v;
     std.mem.writeInt(u256, input[64..96], signature.r, .big);
     std.mem.writeInt(u256, input[96..128], signature.s, .big);
 
     const ecrecover = primitives.Address.fromU256(1);
-    const caller_contract = primitives.Address{ .bytes = [_]u8{0xc0} ++ [_]u8{0} ** 19 };
+    const caller_contract = primitives.Address{ .bytes = [_]u8{0xc0} ++ @as([19]u8, @splat(0)) };
 
     // Returns the 32-byte word 0xaa: what a CALL to 0x01 would yield if the
     // account bytecode ran instead of the precompile.
@@ -1852,16 +1852,16 @@ test "bytecode at 0x01 does not shadow native ECRECOVER (R4-M1)" {
 
     try std.testing.expect(receipt.status.?.success);
     try std.testing.expectEqual(@as(usize, 32), out.len);
-    try std.testing.expectEqualSlices(u8, &([_]u8{0} ** 12), out[0..12]);
+    try std.testing.expectEqualSlices(u8, &(@as([12]u8, @splat(0))), out[0..12]);
     try std.testing.expectEqualSlices(u8, &signer.bytes, out[12..32]);
 }
 
 test "EIP-7702 credits the refund for an authority that exists and is empty (R4-03)" {
-    var private_key = [_]u8{0} ** 32;
+    var private_key = @as([32]u8, @splat(0));
     private_key[31] = 0x2a;
     const authority = (try crypto.Crypto.unaudited_getPublicKey(private_key)).toAddress();
-    const delegate = primitives.Address{ .bytes = [_]u8{0xde} ++ [_]u8{0} ** 19 };
-    const recipient = primitives.Address{ .bytes = [_]u8{0xc0} ++ [_]u8{0} ** 19 };
+    const delegate = primitives.Address{ .bytes = [_]u8{0xde} ++ @as([19]u8, @splat(0)) };
+    const recipient = primitives.Address{ .bytes = [_]u8{0xc0} ++ @as([19]u8, @splat(0)) };
 
     const authorizations = [_]primitives.Authorization.Authorization{
         try primitives.Authorization.createAuthorization(std.testing.allocator, 1, delegate, 0, private_key),
@@ -1966,7 +1966,7 @@ test "pre-Spurious Dragon zero-fee transaction materializes coinbase in state" {
 
 test "EIP-4844 derives blob_gas_used from hashes when omitted and enforces Osaka 6-blob cap" {
     const call = makeLegacyTx(.{ .to = r1_recipient, .value = 0, .data = &.{}, .gas_limit = 21_000, .gas_price = 1, .nonce = 0 });
-    const h1 = [_]u8{0x01} ++ [_]u8{0x11} ** 31;
+    const h1 = [_]u8{0x01} ++ @as([31]u8, @splat(0x11));
     const two_hashes = [_][32]u8{ h1, h1 };
     const seven_hashes = [_][32]u8{ h1, h1, h1, h1, h1, h1, h1 };
 
@@ -2020,7 +2020,7 @@ test "EIP-4844 derives blob_gas_used from hashes when omitted and enforces Osaka
 
 test "EIP-4844 rejects a blob transaction that exceeds the remaining block blob gas" {
     const call = makeLegacyTx(.{ .to = r1_recipient, .value = 0, .data = &.{}, .gas_limit = 21_000, .gas_price = 1, .nonce = 0 });
-    const h1 = [_]u8{0x01} ++ [_]u8{0x11} ** 31;
+    const h1 = [_]u8{0x01} ++ @as([31]u8, @splat(0x11));
     const seven_hashes = [_][32]u8{ h1, h1, h1, h1, h1, h1, h1 };
     const cancun_max_blob_gas = 6 * blob_fee.GAS_PER_BLOB;
     const prague_max_blob_gas = 9 * blob_fee.GAS_PER_BLOB;
@@ -2080,8 +2080,8 @@ test "EIP-4844 rejects a blob transaction that exceeds the remaining block blob 
 }
 
 test "validateEnvelope enforces EIP-4844 and EIP-7702 structural checks and blob fee overflow" {
-    const good_hash = primitives.Blob.VersionedHash{ .bytes = [_]u8{0x01} ++ [_]u8{0xaa} ** 31 };
-    const bad_hash = primitives.Blob.VersionedHash{ .bytes = [_]u8{0x02} ++ [_]u8{0xaa} ** 31 };
+    const good_hash = primitives.Blob.VersionedHash{ .bytes = [_]u8{0x01} ++ @as([31]u8, @splat(0xaa)) };
+    const bad_hash = primitives.Blob.VersionedHash{ .bytes = [_]u8{0x02} ++ @as([31]u8, @splat(0xaa)) };
     const seven_hashes = [_]primitives.Blob.VersionedHash{ good_hash, good_hash, good_hash, good_hash, good_hash, good_hash, good_hash };
 
     var blob_tx = primitives.Transaction.Eip4844Transaction{
@@ -2097,8 +2097,8 @@ test "validateEnvelope enforces EIP-4844 and EIP-7702 structural checks and blob
         .max_fee_per_blob_gas = 1,
         .blob_versioned_hashes = &.{},
         .y_parity = 0,
-        .r = [_]u8{0} ** 32,
-        .s = [_]u8{0} ** 32,
+        .r = @as([32]u8, @splat(0)),
+        .s = @as([32]u8, @splat(0)),
     };
 
     try std.testing.expectError(error.EmptyBlobHashes, tx_processor.validateEnvelope(.{ .eip4844 = blob_tx }, .CANCUN, 1));
@@ -2129,8 +2129,8 @@ test "validateEnvelope enforces EIP-4844 and EIP-7702 structural checks and blob
         .access_list = &.{},
         .authorization_list = &.{},
         .y_parity = 0,
-        .r = [_]u8{0} ** 32,
-        .s = [_]u8{0} ** 32,
+        .r = @as([32]u8, @splat(0)),
+        .s = @as([32]u8, @splat(0)),
     };
     try std.testing.expectError(error.EmptyAuthorizationList, tx_processor.validateEnvelope(.{ .eip7702 = empty_7702 }, .PRAGUE, 1));
 }
@@ -2214,14 +2214,14 @@ fn runNestedEcrecover(input: *const [128]u8, call_gas: u64) !NestedEcrecoverResu
 }
 
 test "nested STATICCALL to ecrecover (0x01) recovers low-s and high-s signers like Voltaire" {
-    const private_key = [_]u8{0x42} ** 32;
-    const message_hash = [_]u8{0x7E} ** 32;
+    const private_key = @as([32]u8, @splat(0x42));
+    const message_hash = @as([32]u8, @splat(0x7E));
     const signature = try crypto.Crypto.unaudited_signHash(message_hash, private_key);
     const signer = (try crypto.Crypto.unaudited_getPublicKey(private_key)).toAddress();
     const secp256k1_n: u256 = 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD0364141;
 
     for ([_]bool{ false, true }) |high_s| {
-        var input = [_]u8{0} ** 128;
+        var input = @as([128]u8, @splat(0));
         @memcpy(input[0..32], &message_hash);
         const parity = signature.recoveryId();
         // (r, n - s) with the other parity is the same signature in high-s form.
@@ -2248,10 +2248,10 @@ test "nested STATICCALL to ecrecover (0x01) recovers low-s and high-s signers li
 }
 
 test "nested STATICCALL to ecrecover (0x01) fails below 3000 gas and returns empty output on malformed input" {
-    const private_key = [_]u8{0x42} ** 32;
-    const message_hash = [_]u8{0x7E} ** 32;
+    const private_key = @as([32]u8, @splat(0x42));
+    const message_hash = @as([32]u8, @splat(0x7E));
     const signature = try crypto.Crypto.unaudited_signHash(message_hash, private_key);
-    var input = [_]u8{0} ** 128;
+    var input = @as([128]u8, @splat(0));
     @memcpy(input[0..32], &message_hash);
     input[63] = 27 + signature.recoveryId();
     std.mem.writeInt(u256, input[64..96], signature.r, .big);

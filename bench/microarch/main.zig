@@ -230,9 +230,9 @@ fn runPathTrieHpBranchProbe(allocator: std.mem.Allocator, chaotic: bool, ops: us
     return acc;
 }
 
-pub fn main() !void {
+pub fn main(init: std.process.Init.Minimal) !void {
     const allocator = std.heap.smp_allocator;
-    const cfg = try harness.parseArgs(allocator, "microarch");
+    const cfg = try harness.parseArgs(allocator, init.args, "microarch");
     var runner = harness.Runner.init(allocator, cfg);
     defer runner.deinit();
 
@@ -429,7 +429,7 @@ pub fn main() !void {
 
     // Print hot-struct cache-line summary + derived cache-knee / branch-penalty table
     var out_buf: [8192]u8 = undefined;
-    var stdout_writer = std.fs.File.stdout().writer(&out_buf);
+    var stdout_writer = std.Io.File.stdout().writer(harness.io(), &out_buf);
     const w = &stdout_writer.interface;
     try w.print("\n=== ZEVM Hot-Struct Cache-Line Budgets ({s}-{s}, pmu={s}) ===\n", .{
         @tagName(builtin.cpu.arch),

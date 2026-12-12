@@ -1,6 +1,7 @@
 //! Checkpoint persistence, endpoint fallback and automatic recovery against
 //! the in-process fixture chain.
 const std = @import("std");
+const native_io = @import("platform/native/io.zig");
 const fixture = @import("light_fixture_test.zig");
 const follow = @import("light_follow.zig");
 const checkpoint = @import("checkpoint.zig");
@@ -258,7 +259,7 @@ test "background follow advances the head, persists finality and recovers after 
     // An outage keeps the verified head. The loop catches up afterwards.
     chain.endpoint("beacon.test", .down);
     try chain.addEmptyBlock();
-    std.Thread.sleep(1500 * std.time.ns_per_ms);
+    native_io.sleep(1500 * std.time.ns_per_ms);
     try std.testing.expect(headNumber(&rt) < chain.headNumber());
     chain.endpoint("beacon.test", .healthy);
     chain.advanceClock(follow_backoff_ceiling_seconds);
@@ -275,6 +276,6 @@ fn headNumber(rt: *@import("node/runtime.zig").NodeRuntime) u64 {
 
 fn waitForHead(rt: *@import("node/runtime.zig").NodeRuntime, number: u64) !void {
     var waited: usize = 0;
-    while (headNumber(rt) != number and waited < 1000) : (waited += 1) std.Thread.sleep(10 * std.time.ns_per_ms);
+    while (headNumber(rt) != number and waited < 1000) : (waited += 1) native_io.sleep(10 * std.time.ns_per_ms);
     try std.testing.expectEqual(number, headNumber(rt));
 }

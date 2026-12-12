@@ -16,8 +16,8 @@ const ModuleSet = struct {
     guillotine_layer2_mod: ?*std.Build.Module,
     zevm_build_options_mod: *std.Build.Module,
     zevm_mod: *std.Build.Module,
-    c_kzg_include_path: std.Build.LazyPath,
-    blst_include_path: std.Build.LazyPath,
+    ckzg_bindings: *std.Build.Module,
+    blst_bindings: *std.Build.Module,
 };
 
 /// Native crypto every ZEVM artifact links: Voltaire's Rust archive and the
@@ -36,10 +36,10 @@ pub fn build(b: *std.Build) void {
     const lto_option = b.option(bool, "lto", "Enable LLVM LTO for release executables and shared libraries (defaults to true for ReleaseFast/ReleaseSmall)");
     const want_lto = lto_option orelse defaultWantsLto(target, optimize);
     const release_optimize = b.option(
-        std.builtin.OptimizeMode,
+        std.lang.Optimize,
         "release-optimize",
         "Optimize mode for release-binaries and npm-platform-artifacts (defaults to -Doptimize when non-Debug, else ReleaseFast)",
-    ) orelse (if (optimize != .Debug) optimize else .ReleaseFast);
+    ) orelse (if (optimize != .debug) optimize else .fast);
     const test_filter = b.option([]const u8, "test-filter", "Run matching ZEVM module tests (e.g. safety_rpc_fuzz_test)");
     const test_filters: []const []const u8 = if (test_filter) |filter| &.{filter} else &.{};
     const target_supports_guillotine = !target.result.cpu.arch.isWasm() and target.result.ptrBitWidth() >= 64;
@@ -88,9 +88,7 @@ pub fn build(b: *std.Build) void {
     const release_metadata_step = b.step("release-metadata", "Generate release metadata artifacts");
     const release_metadata_cmd = b.addRunArtifact(release_metadata_exe);
     release_metadata_cmd.step.dependOn(launch_policy_preflight_step);
-    if (b.args) |args| {
-        release_metadata_cmd.addArgs(args);
-    }
+    release_metadata_cmd.addPassthruArgs();
     release_metadata_step.dependOn(&release_metadata_cmd.step);
 
     const qualification_check_exe = b.addExecutable(.{
@@ -107,9 +105,7 @@ pub fn build(b: *std.Build) void {
     qualification_check_cmd.step.dependOn(launch_policy_preflight_step);
     qualification_check_cmd.addArg("--map");
     qualification_check_cmd.addFileArg(b.path("docs/specs/qualification/assertion-map.json"));
-    if (b.args) |args| {
-        qualification_check_cmd.addArgs(args);
-    }
+    qualification_check_cmd.addPassthruArgs();
     qualification_check_step.dependOn(&qualification_check_cmd.step);
 
     const test_graph_check_exe = b.addExecutable(.{
@@ -146,9 +142,7 @@ pub fn build(b: *std.Build) void {
     const dependency_preflight_step = b.step("dependency-preflight", "Validate package dependency pins and optional expected revisions");
     const dependency_preflight_cmd = b.addRunArtifact(dependency_preflight_exe);
     dependency_preflight_cmd.step.dependOn(launch_policy_preflight_step);
-    if (b.args) |args| {
-        dependency_preflight_cmd.addArgs(args);
-    }
+    dependency_preflight_cmd.addPassthruArgs();
     dependency_preflight_step.dependOn(&dependency_preflight_cmd.step);
 
     const qualification_check_tests = b.addTest(.{
@@ -192,9 +186,9 @@ pub fn build(b: *std.Build) void {
         b.invalid_user_input = true;
     }
     wasm_ecmult_window = std.math.clamp(requested_ecmult_window, 2, 15);
-    const wasm_deps = voltaireDependency(b, wasm_target, .ReleaseSmall);
-    const wasm_light_deps = voltaireDependencyWithOptions(b, wasm_target, .ReleaseSmall, false);
-    const wasm_rust_crypto = configureRustCrypto(b, wasm_target, "wasm32-unknown-unknown", .ReleaseSmall, wasm_deps, true);
+    const wasm_deps = voltaireDependency(b, wasm_target, .small);
+    const wasm_light_deps = voltaireDependencyWithOptions(b, wasm_target, .small, false);
+    const wasm_rust_crypto = configureRustCrypto(b, wasm_target, "wasm32-unknown-unknown", .small, wasm_deps, true);
     const wasm_strip = b.option(bool, "wasm-strip", "Strip the browser reactor name section (default: true)") orelse true;
     // Binaryen is a host tool, not a Zig dependency. Default: optimize the
     // installed reactors when a `wasm-opt` that accepts `--skip-pass` is on
@@ -290,9 +284,7 @@ pub fn build(b: *std.Build) void {
     run_cmd.step.dependOn(launch_policy_preflight_step);
     run_step.dependOn(&run_cmd.step);
     run_cmd.step.dependOn(b.getInstallStep());
-    if (b.args) |args| {
-        run_cmd.addArgs(args);
-    }
+    run_cmd.addPassthruArgs();
 
     // Tests
     const mod_tests = b.addTest(.{
@@ -325,7 +317,7 @@ pub fn build(b: *std.Build) void {
         .root_module = c_bindings_test_mod,
         .filters = test_filters,
     });
-    c_bindings_tests.linkLibC();
+    c_bindings_tests.root_module.link_libc = true;
     linkRustSupport(c_bindings_tests, target, rust_crypto);
     const run_c_bindings_tests = b.addRunArtifact(c_bindings_tests);
     run_c_bindings_tests.step.dependOn(launch_policy_preflight_step);
@@ -364,8 +356,8 @@ pub fn build(b: *std.Build) void {
     if (modules.guillotine_precompiles_mod) |gp_mod| fuzz_mod.addImport("guillotine_precompiles", gp_mod);
     if (modules.guillotine_chains_mod) |gc_mod| fuzz_mod.addImport("guillotine_chains", gc_mod);
     if (modules.guillotine_layer2_mod) |gl_mod| fuzz_mod.addImport("guillotine_layer2", gl_mod);
-    fuzz_mod.addIncludePath(modules.c_kzg_include_path);
-    fuzz_mod.addIncludePath(modules.blst_include_path);
+    fuzz_mod.addImport("ckzg", modules.ckzg_bindings);
+    fuzz_mod.addImport("blst", modules.blst_bindings);
 
     const fuzz_tests = b.addTest(.{
         .name = "zevm-fuzz",
@@ -387,13 +379,14 @@ pub fn build(b: *std.Build) void {
             .{ .name = "c_bindings", .module = c_abi_fuzz_c_mod },
         },
     });
+    c_abi_fuzz_mod.addAnonymousImport("byte_input", .{ .root_source_file = b.path("src/fuzz/byte_input.zig") });
     const c_abi_fuzz_tests = b.addTest(.{
         .name = "zevm-c-abi-fuzz",
         .root_module = c_abi_fuzz_mod,
         .filters = fuzz_filters,
         .use_llvm = true,
     });
-    c_abi_fuzz_tests.linkLibC();
+    c_abi_fuzz_tests.root_module.link_libc = true;
     linkRustSupport(c_abi_fuzz_tests, target, rust_crypto);
     const run_c_abi_fuzz_tests = b.addRunArtifact(c_abi_fuzz_tests);
     run_c_abi_fuzz_tests.step.dependOn(launch_policy_preflight_step);
@@ -426,8 +419,8 @@ pub fn build(b: *std.Build) void {
     if (modules.guillotine_precompiles_mod) |gp_mod| fuzz_campaign_mod.addImport("guillotine_precompiles", gp_mod);
     if (modules.guillotine_chains_mod) |gc_mod| fuzz_campaign_mod.addImport("guillotine_chains", gc_mod);
     if (modules.guillotine_layer2_mod) |gl_mod| fuzz_campaign_mod.addImport("guillotine_layer2", gl_mod);
-    fuzz_campaign_mod.addIncludePath(modules.c_kzg_include_path);
-    fuzz_campaign_mod.addIncludePath(modules.blst_include_path);
+    fuzz_campaign_mod.addImport("ckzg", modules.ckzg_bindings);
+    fuzz_campaign_mod.addImport("blst", modules.blst_bindings);
 
     const fuzz_campaign_exe = b.addExecutable(.{
         .name = "zevm-fuzz-campaign",
@@ -437,7 +430,7 @@ pub fn build(b: *std.Build) void {
     linkRustSupport(fuzz_campaign_exe, target, rust_crypto);
     const run_fuzz_campaign = b.addRunArtifact(fuzz_campaign_exe);
     run_fuzz_campaign.step.dependOn(launch_policy_preflight_step);
-    if (b.args) |args| run_fuzz_campaign.addArgs(args);
+    run_fuzz_campaign.addPassthruArgs();
     const fuzz_campaign_step = b.step(
         "fuzz-campaign",
         "Run multi-threaded havoc fuzz campaign across FullNode/FlatDB/PathTrie/LSM/SnapSync/P2P targets",
@@ -461,24 +454,21 @@ pub fn build(b: *std.Build) void {
     linkRustSupport(lean_diff_fuzz, target, rust_crypto);
     const run_lean_diff_fuzz = b.addRunArtifact(lean_diff_fuzz);
     run_lean_diff_fuzz.step.dependOn(launch_policy_preflight_step);
-    if (b.args) |args| {
-        run_lean_diff_fuzz.addArgs(args);
-    } else {
-        run_lean_diff_fuzz.addArgs(&.{ "--lean-bin", "spec/lean/.lake/build/bin/zevm-spec" });
-    }
+    run_lean_diff_fuzz.addArgs(&.{ "--lean-bin", "spec/lean/.lake/build/bin/zevm-spec" });
+    run_lean_diff_fuzz.addPassthruArgs();
     const diff_fuzz_lean_step = b.step("diff-fuzz-lean", "Run differential fuzzing comparing Zig implementations against the Lean 4 reference spec");
     diff_fuzz_lean_step.dependOn(&run_lean_diff_fuzz.step);
 
     // 4-Layer Formal Verification (Guillotine style: SMT-LIB2, LLVM 20 SSA IR, Lean 4, Zean AIR)
-    const verify_voltaire = if (optimize == .ReleaseFast) voltaire else voltaireDependency(b, target, .ReleaseFast);
-    const verify_modules = if (optimize == .ReleaseFast)
+    const verify_voltaire = if (optimize == .fast) voltaire else voltaireDependency(b, target, .fast);
+    const verify_modules = if (optimize == .fast)
         modules
     else
-        createModuleSet(b, target, .ReleaseFast, "zevm-verify", verify_voltaire, rust_crypto, false, null, false);
+        createModuleSet(b, target, .fast, "zevm-verify", verify_voltaire, rust_crypto, false, null, false);
     const verify_exports_mod = b.createModule(.{
         .root_source_file = b.path("verify/zig/verify_exports.zig"),
         .target = target,
-        .optimize = .ReleaseFast,
+        .optimize = .fast,
         .imports = &.{
             .{ .name = "zevm", .module = verify_modules.zevm_mod },
         },
@@ -633,9 +623,7 @@ pub fn build(b: *std.Build) void {
     run_external_verify.step.dependOn(launch_policy_preflight_step);
     run_external_verify.addDirectoryArg(b.path("."));
     run_external_verify.addArtifactArg(exe);
-    if (b.args) |args| {
-        run_external_verify.addArgs(args);
-    }
+    run_external_verify.addPassthruArgs();
 
     const trie_tests_module = b.createModule(.{
         .root_source_file = b.path("tools/trie_tests.zig"),
@@ -679,7 +667,7 @@ pub fn build(b: *std.Build) void {
     linkRustSupport(transaction_tests, target, rust_crypto);
     const run_transaction_tests = b.addRunArtifact(transaction_tests);
     run_transaction_tests.step.dependOn(launch_policy_preflight_step);
-    if (b.args) |args| run_transaction_tests.addArgs(args);
+    run_transaction_tests.addPassthruArgs();
     b.step("transaction-tests", "Run the ethereum-tests TransactionTests fixtures").dependOn(&run_transaction_tests.step);
 
     const difficulty_tests = b.addExecutable(.{
@@ -696,7 +684,7 @@ pub fn build(b: *std.Build) void {
     linkRustSupport(difficulty_tests, target, rust_crypto);
     const run_difficulty_tests = b.addRunArtifact(difficulty_tests);
     run_difficulty_tests.step.dependOn(launch_policy_preflight_step);
-    if (b.args) |args| run_difficulty_tests.addArgs(args);
+    run_difficulty_tests.addPassthruArgs();
     b.step("difficulty-tests", "Run the ethereum-tests DifficultyTests fixtures").dependOn(&run_difficulty_tests.step);
 
     const eof_tests = b.addExecutable(.{
@@ -713,7 +701,7 @@ pub fn build(b: *std.Build) void {
     linkRustSupport(eof_tests, target, rust_crypto);
     const run_eof_tests = b.addRunArtifact(eof_tests);
     run_eof_tests.step.dependOn(launch_policy_preflight_step);
-    if (b.args) |args| run_eof_tests.addArgs(args);
+    run_eof_tests.addPassthruArgs();
     b.step("eof-tests", "Run the ethereum-tests EOFTests static validation fixtures").dependOn(&run_eof_tests.step);
 
     const blockchain_tests_module = b.createModule(.{
@@ -734,14 +722,14 @@ pub fn build(b: *std.Build) void {
     linkRustSupport(blockchain_tests, target, rust_crypto);
     const run_blockchain_tests = b.addRunArtifact(blockchain_tests);
     run_blockchain_tests.step.dependOn(launch_policy_preflight_step);
-    if (b.args) |args| run_blockchain_tests.addArgs(args);
+    run_blockchain_tests.addPassthruArgs();
     const blockchain_tests_step = b.step("blockchain-tests", "Run the ethereum-tests BlockchainTests fixtures");
     blockchain_tests_step.dependOn(&run_blockchain_tests.step);
 
     const run_blockchain_tests_archive = b.addRunArtifact(blockchain_tests);
     run_blockchain_tests_archive.step.dependOn(launch_policy_preflight_step);
     run_blockchain_tests_archive.addArg("--archive=lib/ethereum-tests/fixtures_blockchain_tests.tgz");
-    if (b.args) |args| run_blockchain_tests_archive.addArgs(args);
+    run_blockchain_tests_archive.addPassthruArgs();
     const blockchain_tests_archive_step = b.step(
         "blockchain-tests-archive",
         "Run all 3,006 ethereum-tests BlockchainTests JSON files from fixtures_blockchain_tests.tgz",
@@ -760,14 +748,14 @@ pub fn build(b: *std.Build) void {
     run_early_state.step.dependOn(launch_policy_preflight_step);
     run_early_state.addDirectoryArg(b.path("."));
     run_early_state.addArg("--early-state");
-    if (b.args) |args| run_early_state.addArgs(args);
+    run_early_state.addPassthruArgs();
     early_state_step.dependOn(&run_early_state.step);
 
     const run_mid_forks = b.addRunArtifact(external_verify_exe);
     run_mid_forks.step.dependOn(launch_policy_preflight_step);
     run_mid_forks.addDirectoryArg(b.path("."));
     run_mid_forks.addArg("--mid-forks");
-    if (b.args) |args| run_mid_forks.addArgs(args);
+    run_mid_forks.addPassthruArgs();
     b.step("verify-mid-forks", "Verify Berlin and Shanghai external state tests").dependOn(&run_mid_forks.step);
 
     const external_verify_tests = b.addTest(.{ .root_module = external_verify_exe.root_module, .filters = test_filters });
@@ -785,9 +773,7 @@ pub fn build(b: *std.Build) void {
     run_latest_fork_state.addDirectoryArg(b.path("."));
     run_latest_fork_state.addArtifactArg(exe);
     run_latest_fork_state.addArg("--latest-fork-state");
-    if (b.args) |args| {
-        run_latest_fork_state.addArgs(args);
-    }
+    run_latest_fork_state.addPassthruArgs();
     const latest_fork_state_step = b.step("verify-latest-state", "Run Cancun and Prague GeneralStateTests and check per-category pass floors");
     latest_fork_state_step.dependOn(&run_latest_fork_state.step);
 
@@ -878,10 +864,10 @@ pub fn build(b: *std.Build) void {
             .link_libc = true,
         }),
     });
-    c_smoke_exe.addCSourceFile(.{ .file = b.path("tools/c_smoke.c"), .flags = &.{"-std=c11"} });
-    c_smoke_exe.addIncludePath(b.path("include"));
-    c_smoke_exe.linkLibrary(static_lib);
-    c_smoke_exe.linkLibC();
+    c_smoke_exe.root_module.addCSourceFile(.{ .file = b.path("tools/c_smoke.c"), .flags = &.{"-std=c11"} });
+    c_smoke_exe.root_module.addIncludePath(b.path("include"));
+    c_smoke_exe.root_module.linkLibrary(static_lib);
+    c_smoke_exe.root_module.link_libc = true;
     linkRustSupport(c_smoke_exe, target, rust_crypto);
 
     const run_c_smoke = b.addRunArtifact(c_smoke_exe);
@@ -906,13 +892,15 @@ pub fn build(b: *std.Build) void {
     const npm_native_step = b.step("npm-native", "Build the local Node-API addon at zig-out/npm/native/zevm.node");
     npm_native_step.dependOn(&npm_native.step);
 
-    const npm_native_path = b.getInstallPath(.{ .custom = "npm/native" }, "zevm.node");
-    const npm_smoke_cmd = b.addSystemCommand(&.{ "node", "npm/zevm/scripts/smoke.cjs", npm_native_path });
+    const npm_native_path = b.graph.path(.install_prefix, "npm/native/zevm.node");
+    const npm_smoke_cmd = b.addSystemCommand(&.{ "node", "npm/zevm/scripts/smoke.cjs" });
+    npm_smoke_cmd.addFileArg(npm_native_path);
     const npm_smoke_step = b.step("npm-smoke", "Run a Node-API addon smoke test");
     npm_smoke_step.dependOn(&npm_native.step);
     npm_smoke_cmd.step.dependOn(&npm_native.step);
     npm_smoke_step.dependOn(&npm_smoke_cmd.step);
-    const execution_smoke = b.addSystemCommand(&.{ "node", "npm/zevm/scripts/execution-smoke.cjs", npm_native_path });
+    const execution_smoke = b.addSystemCommand(&.{ "node", "npm/zevm/scripts/execution-smoke.cjs" });
+    execution_smoke.addFileArg(npm_native_path);
     execution_smoke.step.dependOn(&npm_native.step);
     npm_smoke_step.dependOn(&execution_smoke.step);
 
@@ -1016,19 +1004,17 @@ pub fn build(b: *std.Build) void {
             }),
         });
         if (suite.link_c_abi) {
-            bench_exe.linkLibrary(static_lib);
-            bench_exe.linkLibC();
+            bench_exe.root_module.linkLibrary(static_lib);
+            bench_exe.root_module.link_libc = true;
         }
-        bench_exe.root_module.addIncludePath(modules.c_kzg_include_path);
-        bench_exe.root_module.addIncludePath(modules.blst_include_path);
-        if (want_lto) bench_exe.want_lto = true;
+        bench_exe.root_module.addImport("ckzg", modules.ckzg_bindings);
+        bench_exe.root_module.addImport("blst", modules.blst_bindings);
+        if (want_lto) bench_exe.lto = .full;
         linkRustSupport(bench_exe, target, rust_crypto);
 
         const run_bench = b.addRunArtifact(bench_exe);
         run_bench.step.dependOn(launch_policy_preflight_step);
-        if (b.args) |args| {
-            run_bench.addArgs(args);
-        }
+        run_bench.addPassthruArgs();
 
         const suite_step = b.step(
             b.fmt("bench-{s}", .{suite.name}),
@@ -1051,8 +1037,8 @@ pub fn build(b: *std.Build) void {
             },
         }),
     });
-    microarch_test.root_module.addIncludePath(modules.c_kzg_include_path);
-    microarch_test.root_module.addIncludePath(modules.blst_include_path);
+    microarch_test.root_module.addImport("ckzg", modules.ckzg_bindings);
+    microarch_test.root_module.addImport("blst", modules.blst_bindings);
     linkRustSupport(microarch_test, target, rust_crypto);
     const pmu_test = b.addTest(.{
         .name = "pmu-tests",
@@ -1079,7 +1065,7 @@ pub fn build(b: *std.Build) void {
 /// top-level step uses LLVM when the Guillotine backend is compiled in.
 fn requireLlvmForGuillotine(b: *std.Build) void {
     var visited = std.AutoHashMap(*std.Build.Step, void).init(b.allocator);
-    var pending = std.ArrayList(*std.Build.Step){};
+    var pending: std.ArrayList(*std.Build.Step) = .empty;
     var top_level = b.top_level_steps.iterator();
     while (top_level.next()) |entry| pending.append(b.allocator, &entry.value_ptr.*.step) catch @panic("OOM");
     while (pending.pop()) |step| {
@@ -1106,12 +1092,15 @@ fn resolveGuillotineRoot(b: *std.Build, override: ?[]const u8) std.Build.LazyPat
         (if (std.fs.path.isAbsolute(path)) .{ .cwd_relative = path } else b.path(path))
     else
         b.path(".deps/guillotine");
-    const probe = root.path(b, "src/evm.zig").getPath(b);
-    std.fs.cwd().access(probe, .{}) catch {
+    const source_dir = override orelse ".deps/guillotine";
+    const probe = b.pathJoin(&.{ source_dir, "src/evm.zig" });
+    b.dependOnFileMetadata(root.path(b, "src/evm.zig"));
+    const base = if (std.fs.path.isAbsolute(probe)) std.Build.Cache.Path.cwd() else b.root;
+    base.access(b.graph.io, probe, .{}) catch {
         std.debug.panic(
             "Guillotine sources not found at {s}; run `bash tools/checkout-native.sh` " ++
                 "or pass -Dguillotine-path=<checkout> (or -Devm-backend=guillotine-mini)",
-            .{root.getPath(b)},
+            .{source_dir},
         );
     };
     return root;
@@ -1121,7 +1110,7 @@ fn createGuillotineModule(
     b: *std.Build,
     guillotine_root: std.Build.LazyPath,
     target: std.Build.ResolvedTarget,
-    optimize: std.builtin.OptimizeMode,
+    optimize: std.lang.Optimize,
     zevm_module_name: []const u8,
     primitives_mod: *std.Build.Module,
     crypto_mod: *std.Build.Module,
@@ -1180,7 +1169,7 @@ fn createGuillotineModule(
 
     // Build Guillotine's vendored Nitro Brotli-0 C encoder for Arbitrum/Robinhood
     // chain fee accounting (`src/chains/robinhood/fees.zig`).
-    const brotli_native = b.createModule(.{ .target = target, .optimize = .ReleaseFast, .link_libc = true });
+    const brotli_native = b.createModule(.{ .target = target, .optimize = .fast, .link_libc = true });
     brotli_native.addIncludePath(guillotine_root.path(b, "lib/nitro-brotli/vendor/c/include"));
     brotli_native.addCSourceFiles(.{
         .root = guillotine_root.path(b, "lib/nitro-brotli/vendor/c"),
@@ -1207,12 +1196,9 @@ fn createGuillotineModule(
     });
     nitro_brotli_mod.linkLibrary(brotli_lib);
 
-    const guillotine_compat_dir = stageGuillotineZig015(b, guillotine_src);
-    const guillotine_effective_src = guillotine_compat_dir orelse guillotine_src;
-
-    const omit_frame_pointer: ?bool = if (optimize == .ReleaseFast or optimize == .ReleaseSmall) true else null;
+    const omit_frame_pointer: ?bool = if (optimize == .fast or optimize == .small) true else null;
     const guillotine_mod = b.addModule(b.fmt("guillotine_for_{s}", .{zevm_module_name}), .{
-        .root_source_file = guillotine_effective_src.path(b, "root.zig"),
+        .root_source_file = guillotine_src.path(b, "root.zig"),
         .target = target,
         .optimize = optimize,
         .omit_frame_pointer = omit_frame_pointer,
@@ -1226,7 +1212,7 @@ fn createGuillotineModule(
     });
 
     const guillotine_layer2_mod = b.addModule(b.fmt("guillotine_layer2_for_{s}", .{zevm_module_name}), .{
-        .root_source_file = guillotine_effective_src.path(b, "layer2_package.zig"),
+        .root_source_file = guillotine_src.path(b, "layer2_package.zig"),
         .target = target,
         .optimize = optimize,
         .imports = &.{
@@ -1236,7 +1222,7 @@ fn createGuillotineModule(
     });
 
     const guillotine_chains_mod = b.addModule(b.fmt("guillotine_chains_for_{s}", .{zevm_module_name}), .{
-        .root_source_file = guillotine_effective_src.path(b, "chains_package.zig"),
+        .root_source_file = guillotine_src.path(b, "chains_package.zig"),
         .target = target,
         .optimize = optimize,
         .imports = &.{
@@ -1255,144 +1241,10 @@ fn createGuillotineModule(
     };
 }
 
-/// Adapts Zig 0.17 syntax (`@backingInt`, `@fromBackingInt`, `@Int`, lowercase
-/// `OptimizeMode` tags) in pinned Guillotine sources when ZEVM builds on Zig 0.15.
-/// Becomes a zero-cost pass-through on Zig 0.16+.
-fn stageGuillotineZig015(b: *std.Build, guillotine_src: std.Build.LazyPath) ?std.Build.LazyPath {
-    if (comptime @import("builtin").zig_version.minor >= 16) return null;
-
-    const src_root = guillotine_src.getPath(b);
-    var dir = std.fs.cwd().openDir(src_root, .{ .iterate = true }) catch |err|
-        std.debug.panic("cannot open guillotine src dir {s}: {s}", .{ src_root, @errorName(err) });
-    defer dir.close();
-
-    const wf = b.addWriteFiles();
-    const reps = [_]struct { old: []const u8, new: []const u8 }{
-        .{ .old = "@fromBackingInt(@intCast(", .new = "@enumFromInt((" },
-        .{ .old = "@backingInt(", .new = "@intFromEnum(" },
-        .{ .old = "@fromBackingInt(", .new = "@enumFromInt(" },
-        .{ .old = "@Int(", .new = "@import(\"std\").meta.Int(" },
-        .{ .old = "std.array_hash_map.Auto(", .new = "std.AutoArrayHashMapUnmanaged(" },
-        .{ .old = "std.array_hash_map.Custom(", .new = "std.ArrayHashMapUnmanaged(" },
-        .{ .old = "builtin.mode == .debug", .new = "builtin.mode == .Debug" },
-        .{ .old = "builtin.mode != .debug", .new = "builtin.mode != .Debug" },
-        .{ .old = "builtin.mode == .safe", .new = "builtin.mode == .ReleaseSafe" },
-        .{ .old = "builtin.mode != .safe", .new = "builtin.mode != .ReleaseSafe" },
-        .{ .old = "builtin.mode == .fast", .new = "builtin.mode == .ReleaseFast" },
-        .{ .old = "builtin.mode != .fast", .new = "builtin.mode != .ReleaseFast" },
-        .{ .old = "builtin.mode == .small", .new = "builtin.mode == .ReleaseSmall" },
-        .{ .old = "builtin.mode != .small", .new = "builtin.mode != .ReleaseSmall" },
-        .{
-            .old = "crypto.kzg_setup.initPointEval()",
-            .new = "crypto.kzg_setup.init()",
-        },
-        .{
-            .old = "s.push_unsafe(@as(Word, @truncate(value)));",
-            .new = "s.push_unsafe(if (@bitSizeOf(Word) < 64) @as(Word, @truncate(value)) else @as(Word, value));",
-        },
-        .{
-            .old = "    fn io() std.Io {\n        return std.Io.Threaded.global_single_threaded.io();\n    }",
-            .new = "    const FutexCompat = struct {\n        pub fn futexWaitUncancelable(_: @This(), comptime T: type, ptr: *T, expect: T) void {\n            const val: u32 = if (@typeInfo(T) == .@\"enum\") @intFromEnum(expect) else @intCast(expect);\n            std.Thread.Futex.wait(@ptrCast(ptr), val);\n        }\n        pub fn futexWake(_: @This(), comptime _: type, ptr: anytype, max_waiters: u32) void {\n            std.Thread.Futex.wake(@ptrCast(ptr), max_waiters);\n        }\n    };\n    fn io() FutexCompat {\n        return .{};\n    }",
-        },
-        .{
-            .old = "std.Io.Timestamp.now(std.Io.Threaded.global_single_threaded.io(), .awake)",
-            .new = ".{ .nanoseconds = std.time.nanoTimestamp() }",
-        },
-        .{
-            .old = "if (demand_commit) .{} else .{ .READ = true, .WRITE = true },",
-            .new = "if (demand_commit) std.posix.PROT.NONE else std.posix.PROT.READ | std.posix.PROT.WRITE,",
-        },
-        .{
-            .old = "            self.list.capacity - keep,\n            .{},\n            .{ .TYPE = .PRIVATE, .ANONYMOUS = true, .FIXED = true },",
-            .new = "            self.list.capacity - keep,\n            std.posix.PROT.NONE,\n            .{ .TYPE = .PRIVATE, .ANONYMOUS = true, .FIXED = true },",
-        },
-        .{
-            .old = "const protection: std.posix.PROT = .{ .READ = true, .WRITE = true };",
-            .new = "const protection = std.posix.PROT.READ | std.posix.PROT.WRITE;",
-        },
-        .{
-            .old = "const dec: WordType = @truncate(cursor[1].push_inline.value);",
-            .new = "const dec: WordType = if (@bitSizeOf(WordType) >= 64) cursor[1].push_inline.value else @truncate(cursor[1].push_inline.value);",
-        },
-        .{
-            .old = "const v1: WordType = @truncate(cursor[1].push_inline.value);",
-            .new = "const v1: WordType = if (@bitSizeOf(WordType) >= 64) cursor[1].push_inline.value else @truncate(cursor[1].push_inline.value);",
-        },
-        .{
-            .old = "const v2: WordType = @truncate(cursor[2].push_inline.value);",
-            .new = "const v2: WordType = if (@bitSizeOf(WordType) >= 64) cursor[2].push_inline.value else @truncate(cursor[2].push_inline.value);",
-        },
-        .{
-            .old = "s.push_unsafe(@truncate(cursor[1].push_inline.value));",
-            .new = "s.push_unsafe(if (@bitSizeOf(WordType) >= 64) @as(WordType, cursor[1].push_inline.value) else @as(WordType, @truncate(cursor[1].push_inline.value)));",
-        },
-        .{
-            .old = "@as(WordType, @truncate(factor))",
-            .new = "(if (@bitSizeOf(WordType) >= 64) @as(WordType, factor) else @as(WordType, @truncate(factor)))",
-        },
-        .{
-            .old = "const subtrahend: WordType = @truncate(cursor[1].push_inline.value);",
-            .new = "const subtrahend: WordType = if (@bitSizeOf(WordType) >= 64) cursor[1].push_inline.value else @truncate(cursor[1].push_inline.value);",
-        },
-        .{
-            .old = "pub const handler_cc: CallingConvention = if (!has_preserve_none) .c else switch (builtin.cpu.arch) {",
-            .new = "pub const handler_cc: CallingConvention = if (!has_preserve_none) .auto else switch (builtin.cpu.arch) {",
-        },
-        .{
-            .old = "} else extern union {",
-            .new = "} else union {",
-        },
-        .{
-            .old = "0xaa, 0xb0, 0xb1, 0xb2, 0xb3, 0xb4, 0xb5 => .BOGOTA,",
-            .new = "0xaa, 0xb0, 0xb1, 0xb2, 0xb3, 0xb4, 0xb5 => if (@hasField(Hardfork, \"BOGOTA\")) @field(Hardfork, \"BOGOTA\") else return false,",
-        },
-        .{
-            .old = "        const bogota = amsterdam ++ [_]u16{ 8141, 8250, 8288 };\n",
-            .new = "",
-        },
-        .{
-            .old = "            .AMSTERDAM => &amsterdam,\n            .BOGOTA => &bogota,\n        };",
-            .new = "            .AMSTERDAM => &amsterdam,\n        };",
-        },
-    };
-
-    var walker = dir.walk(b.allocator) catch @panic("OOM");
-    defer walker.deinit();
-    while (walker.next() catch |err| std.debug.panic("walk guillotine src failed: {s}", .{@errorName(err)})) |entry| {
-        if (entry.kind != .file) continue;
-        // Skip test/doc/bench/provider artifacts that are not imported by evm/chains/layer2.
-        if (std.mem.endsWith(u8, entry.path, ".md") or
-            std.mem.endsWith(u8, entry.path, ".txt") or
-            std.mem.endsWith(u8, entry.path, ".sol") or
-            std.mem.endsWith(u8, entry.path, ".log")) continue;
-        const dst_rel = b.pathJoin(&.{ "guillotine_src", entry.path });
-        if (!std.mem.endsWith(u8, entry.path, ".zig")) {
-            _ = wf.addCopyFile(guillotine_src.path(b, entry.path), dst_rel);
-            continue;
-        }
-        const raw = dir.readFileAlloc(b.allocator, entry.path, 4 * 1024 * 1024) catch |err|
-            std.debug.panic("cannot read guillotine {s}: {s}", .{ entry.path, @errorName(err) });
-        var cur = raw;
-        var changed = false;
-        for (reps) |rep| {
-            if (std.mem.indexOf(u8, cur, rep.old) != null) {
-                cur = std.mem.replaceOwned(u8, b.allocator, cur, rep.old, rep.new) catch @panic("OOM");
-                changed = true;
-            }
-        }
-        if (changed) {
-            _ = wf.add(dst_rel, cur);
-        } else {
-            _ = wf.addCopyFile(guillotine_src.path(b, entry.path), dst_rel);
-        }
-    }
-    return wf.getDirectory().path(b, "guillotine_src");
-}
-
 fn createModuleSet(
     b: *std.Build,
     target: std.Build.ResolvedTarget,
-    optimize: std.builtin.OptimizeMode,
+    optimize: std.lang.Optimize,
     zevm_module_name: []const u8,
     voltaire: *std.Build.Dependency,
     rust_crypto: RustCrypto,
@@ -1488,10 +1340,11 @@ fn createModuleSet(
         zevm_mod.addImport("guillotine_layer2", gm.guillotine_layer2_mod);
     }
 
-    const c_kzg_include_path = voltaire.path("packages/voltaire-zig/lib/c-kzg-4844/src");
-    const blst_include_path = voltaire.path("packages/voltaire-zig/lib/c-kzg-4844/blst/bindings");
-    zevm_mod.addIncludePath(c_kzg_include_path);
-    zevm_mod.addIncludePath(blst_include_path);
+    const c_kzg = voltaire.module("c_kzg");
+    const ckzg_bindings = c_kzg.import_table.get("ckzg_c") orelse @panic("Voltaire is missing the translated c-kzg headers");
+    const blst_bindings = c_kzg.import_table.get("blst_c") orelse @panic("Voltaire is missing the translated blst headers");
+    zevm_mod.addImport("ckzg", ckzg_bindings);
+    zevm_mod.addImport("blst", blst_bindings);
 
     return .{
         .rust_crypto = rust_crypto,
@@ -1508,8 +1361,8 @@ fn createModuleSet(
         .guillotine_layer2_mod = if (g_mods) |gm| gm.guillotine_layer2_mod else null,
         .zevm_build_options_mod = zevm_build_options_mod,
         .zevm_mod = zevm_mod,
-        .c_kzg_include_path = c_kzg_include_path,
-        .blst_include_path = blst_include_path,
+        .ckzg_bindings = ckzg_bindings,
+        .blst_bindings = blst_bindings,
     };
 }
 
@@ -1526,7 +1379,7 @@ fn guillotineMiniPath(b: *std.Build, sub_path: []const u8) std.Build.LazyPath {
         return .{ .cwd_relative = b.pathJoin(&.{ root, sub_path }) };
     }
     const default_root = ".deps/guillotine-mini";
-    b.build_root.handle.access(b.pathJoin(&.{ default_root, sub_path }), .{}) catch |err| std.debug.panic(
+    b.root.access(b.graph.io, b.pathJoin(&.{ default_root, sub_path }), .{}) catch |err| std.debug.panic(
         "cannot read {s}/{s}: {s}. Run `bash tools/checkout-native.sh` or pass -Dguillotine-mini-path=<dir>.",
         .{ default_root, sub_path, @errorName(err) },
     );
@@ -1536,7 +1389,7 @@ fn guillotineMiniPath(b: *std.Build, sub_path: []const u8) std.Build.LazyPath {
 fn voltaireDependency(
     b: *std.Build,
     target: std.Build.ResolvedTarget,
-    optimize: std.builtin.OptimizeMode,
+    optimize: std.lang.Optimize,
 ) *std.Build.Dependency {
     return voltaireDependencyWithOptions(b, target, optimize, true);
 }
@@ -1544,7 +1397,7 @@ fn voltaireDependency(
 fn voltaireDependencyWithOptions(
     b: *std.Build,
     target: std.Build.ResolvedTarget,
-    optimize: std.builtin.OptimizeMode,
+    optimize: std.lang.Optimize,
     state_backend: bool,
 ) *std.Build.Dependency {
     const dependency = b.dependency("voltaire", .{
@@ -1556,11 +1409,13 @@ fn voltaireDependencyWithOptions(
         // MSVC translates the C KeccakResult enum as signed. Keep the upstream
         // wrapper and select its actual ABI type in the generated crypto module.
         const crypto_dir = dependency.path("packages/voltaire-zig/src/crypto");
-        const wrapper = crypto_dir.path(b, "keccak_asm.zig");
-        const source = std.fs.cwd().readFileAlloc(b.allocator, wrapper.getPath(b), 1024 * 1024) catch |err|
+        const wrapper_subpath = "packages/voltaire-zig/src/crypto/keccak_asm.zig";
+        b.dependOnFileContents(dependency.path(wrapper_subpath));
+        const wrapper = dependency.builder.root.join(b.allocator, wrapper_subpath) catch @panic("OOM");
+        const source = wrapper.root_dir.handle.readFileAlloc(b.graph.io, wrapper.sub_path, b.allocator, .limited(1024 * 1024)) catch |err|
             std.debug.panic("cannot read Voltaire Keccak wrapper: {s}", .{@errorName(err)});
         const old_signature = "fn keccakResultToError(result: c_uint)";
-        if (std.mem.indexOf(u8, source, old_signature) != null) {
+        if (std.mem.find(u8, source, old_signature) != null) {
             const files = b.addWriteFiles();
             const dir = files.addCopyDirectory(crypto_dir, "crypto", .{ .exclude_extensions = &.{"keccak_asm.zig"} });
             const patched = std.mem.replaceOwned(u8, b.allocator, source, old_signature, "fn keccakResultToError(result: c.KeccakResult)") catch @panic("OOM");
@@ -1619,8 +1474,8 @@ fn voltaireDependencyWithOptions(
 /// Zig links Mach-O with its own linker, and LLVM LTO requires LLD, so the
 /// release default enables LTO only where LLD links (ELF, COFF, Wasm).
 /// An explicit `-Dlto=true` still requests it on every target.
-fn defaultWantsLto(target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode) bool {
-    if (optimize != .ReleaseFast and optimize != .ReleaseSmall) return false;
+fn defaultWantsLto(target: std.Build.ResolvedTarget, optimize: std.lang.Optimize) bool {
+    if (optimize != .fast and optimize != .small) return false;
     return target.result.ofmt != .macho;
 }
 
@@ -1634,7 +1489,7 @@ var wasm_ecmult_window: u8 = 10;
 fn addSecp256k1Library(
     b: *std.Build,
     target: std.Build.ResolvedTarget,
-    optimize: std.builtin.OptimizeMode,
+    optimize: std.lang.Optimize,
     voltaire: *std.Build.Dependency,
 ) *std.Build.Step.Compile {
     const lib = b.addLibrary(.{
@@ -1642,7 +1497,7 @@ fn addSecp256k1Library(
         .linkage = .static,
         .root_module = b.createModule(.{
             .target = target,
-            .optimize = if (optimize == .Debug) .ReleaseSafe else optimize,
+            .optimize = if (optimize == .debug) .safe else optimize,
             .link_libc = true,
             .pic = if (target.result.cpu.arch == .wasm32 or target.result.os.tag == .windows) null else true,
         }),
@@ -1680,8 +1535,8 @@ fn addSecp256k1Library(
     return lib;
 }
 
-fn usesRustReleaseFast(optimize: std.builtin.OptimizeMode) bool {
-    return optimize == .ReleaseFast or optimize == .ReleaseSafe;
+fn usesRustReleaseFast(optimize: std.lang.Optimize) bool {
+    return optimize == .fast or optimize == .safe;
 }
 
 fn supportsKeccakAsm(target: std.Build.ResolvedTarget) bool {
@@ -1697,7 +1552,7 @@ fn configureRustCrypto(
     b: *std.Build,
     target: std.Build.ResolvedTarget,
     rust_target: []const u8,
-    optimize: std.builtin.OptimizeMode,
+    optimize: std.lang.Optimize,
     voltaire: *std.Build.Dependency,
     skip_rust_build: bool,
 ) RustCrypto {
@@ -1708,7 +1563,7 @@ fn configureRustCrypto(
         "crypto_wrappers.lib"
     else
         "libcrypto_wrappers.a";
-    const target_dir = b.graph.env_map.get("CARGO_TARGET_DIR") orelse "";
+    const target_dir = b.graph.environ_map.get("CARGO_TARGET_DIR") orelse "";
     const cargo_output: std.Build.LazyPath = if (std.fs.path.isAbsolute(target_dir))
         .{ .cwd_relative = target_dir }
     else
@@ -1836,7 +1691,7 @@ fn npmPlatformName(b: *std.Build, target: std.Build.ResolvedTarget) ?[]const u8 
 fn addZevmCli(
     b: *std.Build,
     target: std.Build.ResolvedTarget,
-    optimize: std.builtin.OptimizeMode,
+    optimize: std.lang.Optimize,
     modules: ModuleSet,
     want_lto: bool,
 ) *std.Build.Step.Compile {
@@ -1846,13 +1701,13 @@ fn addZevmCli(
             .root_source_file = b.path("src/main.zig"),
             .target = target,
             .optimize = optimize,
-            .strip = if (optimize == .ReleaseFast or optimize == .ReleaseSmall) true else null,
+            .strip = if (optimize == .fast or optimize == .small) true else null,
             .imports = &.{
                 .{ .name = "zevm", .module = modules.zevm_mod },
             },
         }),
     });
-    if (want_lto) exe.want_lto = true;
+    if (want_lto) exe.lto = .full;
     linkRustSupport(exe, target, modules.rust_crypto);
     return exe;
 }
@@ -1875,8 +1730,8 @@ fn addBrowserReactor(
     options: BrowserReactorOptions,
 ) *std.Build.Step.Compile {
     const module_name = b.fmt("zevm_browser_{s}", .{if (options.light_only) "light" else "full"});
-    const modules = createModuleSet(b, wasm_target, .ReleaseSmall, module_name, wasm_deps, rust_crypto, false, null, options.light_only);
-    const root = createCBindingsModule(b, wasm_target, .ReleaseSmall, modules);
+    const modules = createModuleSet(b, wasm_target, .small, module_name, wasm_deps, rust_crypto, false, null, options.light_only);
+    const root = createCBindingsModule(b, wasm_target, .small, modules);
     root.root_source_file = b.path(options.root_source);
     root.strip = options.strip;
     root.single_threaded = true;
@@ -1886,20 +1741,19 @@ fn addBrowserReactor(
     const reactor = b.addExecutable(.{ .name = options.name, .root_module = root });
     reactor.entry = .disabled;
     reactor.wasi_exec_model = .reactor;
-    reactor.linkLibC();
+    reactor.root_module.link_libc = true;
     reactor.root_module.linkLibrary(modules.rust_crypto.secp256k1);
     return reactor;
 }
 
 /// Returns the `wasm-opt` on PATH when it supports `--skip-pass`.
 fn findWasmOpt(b: *std.Build) ?[]const u8 {
-    const path = b.findProgram(&.{"wasm-opt"}, &.{}) catch return null;
-    const result = std.process.Child.run(.{
-        .allocator = b.allocator,
-        .argv = &.{ path, "--help" },
-        .max_output_bytes = 1 << 20,
-    }) catch return null;
-    if (std.mem.indexOf(u8, result.stdout, "--skip-pass") == null) return null;
+    const path = b.findProgram(.{ .names = &.{"wasm-opt"} }) orelse return null;
+    const stdout = switch (b.runFallible(&.{ path, "--help" }, .{ .stderr_behavior = .ignore, .stdout_limit = .limited(1 << 20) })) {
+        .success => |stdout| stdout,
+        else => return null,
+    };
+    if (std.mem.find(u8, stdout, "--skip-pass") == null) return null;
     return path;
 }
 
@@ -1937,7 +1791,7 @@ fn addWasmOpt(
 fn createCBindingsModule(
     b: *std.Build,
     target: std.Build.ResolvedTarget,
-    optimize: std.builtin.OptimizeMode,
+    optimize: std.lang.Optimize,
     modules: ModuleSet,
 ) *std.Build.Module {
     const c_bindings_mod = b.createModule(.{
@@ -1959,22 +1813,22 @@ fn createCBindingsModule(
     if (modules.guillotine_precompiles_mod) |gp_mod| c_bindings_mod.addImport("guillotine_precompiles", gp_mod);
     if (modules.guillotine_chains_mod) |gc_mod| c_bindings_mod.addImport("guillotine_chains", gc_mod);
     if (modules.guillotine_layer2_mod) |gl_mod| c_bindings_mod.addImport("guillotine_layer2", gl_mod);
-    c_bindings_mod.addIncludePath(modules.c_kzg_include_path);
-    c_bindings_mod.addIncludePath(modules.blst_include_path);
+    c_bindings_mod.addImport("ckzg", modules.ckzg_bindings);
+    c_bindings_mod.addImport("blst", modules.blst_bindings);
     return c_bindings_mod;
 }
 
 fn addCAbiLibrary(
     b: *std.Build,
     name: []const u8,
-    linkage: std.builtin.LinkMode,
+    linkage: std.lang.LinkMode,
     target: std.Build.ResolvedTarget,
-    optimize: std.builtin.OptimizeMode,
+    optimize: std.lang.Optimize,
     modules: ModuleSet,
     want_lto: bool,
 ) *std.Build.Step.Compile {
     const c_mod = createCBindingsModule(b, target, optimize, modules);
-    if (optimize != .Debug) c_mod.strip = true;
+    if (optimize != .debug) c_mod.strip = true;
     const lib = b.addLibrary(.{
         .name = name,
         .linkage = linkage,
@@ -1985,8 +1839,8 @@ fn addCAbiLibrary(
         // default backend, which bundles the Rust crypto objects c-smoke needs.
         .use_llvm = if (linkage == .dynamic) true else null,
     });
-    if (linkage == .dynamic and want_lto) lib.want_lto = true;
-    lib.linkLibC();
+    if (linkage == .dynamic and want_lto) lib.lto = .full;
+    lib.root_module.link_libc = true;
     if (linkage == .dynamic) {
         linkRustSupport(lib, target, modules.rust_crypto);
     } else if (modules.rust_crypto.build_step) |step| {
@@ -2013,20 +1867,20 @@ fn addNapiAddon(
         // addon on its first nodeRpc call.
         .use_llvm = true,
     });
-    if (want_lto) napi_lib.want_lto = true;
+    if (want_lto) napi_lib.lto = .full;
     const napi_c_flags: []const []const u8 = if (target.result.os.tag == .windows)
         &.{"-std=c11"}
     else
         &.{ "-std=c11", "-fvisibility=hidden" };
-    napi_lib.addCSourceFile(.{ .file = b.path("npm/zevm/native/zevm_napi.c"), .flags = napi_c_flags });
-    napi_lib.addIncludePath(b.path("include"));
-    napi_lib.addIncludePath(b.path("npm/zevm/native"));
-    napi_lib.linkLibC();
+    napi_lib.root_module.addCSourceFile(.{ .file = b.path("npm/zevm/native/zevm_napi.c"), .flags = napi_c_flags });
+    napi_lib.root_module.addIncludePath(b.path("include"));
+    napi_lib.root_module.addIncludePath(b.path("npm/zevm/native"));
+    napi_lib.root_module.link_libc = true;
     if (target.result.os.tag == .windows) {
-        if (b.graph.env_map.get("ZEVM_NODE_IMPORT_LIB")) |lib| {
+        if (b.graph.environ_map.get("ZEVM_NODE_IMPORT_LIB")) |lib| {
             napi_lib.root_module.addObjectFile(.{ .cwd_relative = lib });
         } else {
-            napi_lib.linkSystemLibrary("node");
+            napi_lib.root_module.linkSystemLibrary("node", .{});
         }
     } else {
         napi_lib.linker_allow_shlib_undefined = true;
@@ -2044,7 +1898,7 @@ fn linkRustSupport(compile: *std.Build.Step.Compile, target: std.Build.ResolvedT
     compile.root_module.linkLibrary(rust_crypto.secp256k1);
     if (target.result.cpu.arch != .wasm32) compile.root_module.addObjectFile(rust_crypto.archive);
     if (target.result.os.tag == .linux) {
-        compile.linkSystemLibrary(if (target.result.abi == .musl) "unwind" else "gcc_s");
+        compile.root_module.linkSystemLibrary(if (target.result.abi == .musl) "unwind" else "gcc_s", .{});
     } else if (target.result.os.tag == .windows and target.result.abi == .msvc) {
         // Rust's staticlib already supplies compiler_builtins. On COFF the
         // weak aliases in Zig's second runtime collide at final link.
@@ -2053,23 +1907,23 @@ fn linkRustSupport(compile: *std.Build.Step.Compile, target: std.Build.ResolvedT
         // quad-precision math routine and the two f80 conversions it uses.
         const b = compile.step.owner;
         for ([_][]const u8{ "round.zig", "extendxftf2.zig", "trunctfxf2.zig" }) |file| {
-            const source = b.graph.zig_lib_directory.join(b.allocator, &.{ "compiler_rt", file }) catch @panic("OOM");
+            const source = std.Build.LazyPath.zig_lib.path(b, b.pathJoin(&.{ "compiler_rt", file }));
             const obj = b.addObject(.{
                 .name = std.fs.path.stem(file),
                 .root_module = b.createModule(.{
-                    .root_source_file = .{ .cwd_relative = source },
+                    .root_source_file = source,
                     .target = target,
-                    .optimize = .ReleaseFast,
+                    .optimize = .fast,
                     .link_libc = true,
                 }),
             });
             obj.bundle_compiler_rt = false;
-            compile.addObject(obj);
+            compile.root_module.addObject(obj);
         }
         // Synchronization.lib supplies the Win32 address waits used by std.
         for ([_][]const u8{ "kernel32", "ntdll", "userenv", "ws2_32", "dbghelp", "synchronization" }) |lib|
-            compile.linkSystemLibrary(lib);
+            compile.root_module.linkSystemLibrary(lib, .{});
     } else if (target.result.os.tag == .windows and target.result.abi == .gnu) {
-        compile.linkSystemLibrary("gcc_eh");
+        compile.root_module.linkSystemLibrary("gcc_eh", .{});
     }
 }

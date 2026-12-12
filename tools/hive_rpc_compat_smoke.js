@@ -4,7 +4,7 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 const root = dirname(dirname(fileURLToPath(import.meta.url)));
 const image = process.env.ZEVM_HIVE_IMAGE ?? "zevm/hive-client:local";
-const zigVersion = process.env.ZIG_VERSION ?? "0.15.2";
+const zigVersion = process.env.ZIG_VERSION ?? "0.17.1";
 
 const clientTemplate = join(root, "tools/hive/zevm-client");
 const clientDir = join(root, "lib/hive/clients/zevm");

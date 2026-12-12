@@ -11,20 +11,20 @@ const address_count = 6;
 const slot_count = 4;
 
 const Snapshot = struct {
-    accounts: [address_count]?disk_state_store.AccountRecord = [_]?disk_state_store.AccountRecord{null} ** address_count,
-    slots: [address_count][slot_count]u256 = [_][slot_count]u256{[_]u256{0} ** slot_count} ** address_count,
+    accounts: [address_count]?disk_state_store.AccountRecord = @as([address_count]?disk_state_store.AccountRecord, @splat(null)),
+    slots: [address_count][slot_count]u256 = @as([address_count][slot_count]u256, @splat(@as([slot_count]u256, @splat(0)))),
 };
 
 fn addressOf(index: usize) primitives.Address {
-    return .{ .bytes = [_]u8{@intCast(0xa0 + index)} ** 20 };
+    return .{ .bytes = @as([20]u8, @splat(@intCast(0xa0 + index))) };
 }
 
 fn metaAt(number: u64, salt: u64) disk_store.Meta {
     return .{
         .chain_id = 31337,
-        .genesis_hash = [_]u8{0x01} ** 32,
+        .genesis_hash = @as([32]u8, @splat(0x01)),
         .head_number = number,
-        .head_hash = [_]u8{@truncate(number +% salt)} ** 32,
+        .head_hash = @as([32]u8, @splat(@truncate(number +% salt))),
         .head_timestamp = salt,
         .base_fee = 7,
         .blob_base_fee = 1,
@@ -72,7 +72,7 @@ const Harness = struct {
         var number = self.store.headNumber();
         for (0..blocks) |index| {
             number += 1;
-            try self.store.appendBlock(number, [_]u8{@truncate(number)} ** 32, null, "rlp", "");
+            try self.store.appendBlock(number, @as([32]u8, @splat(@truncate(number))), null, "rlp", "");
             if (index + 1 < blocks) try self.states.append(self.allocator, null);
         }
         if (blocks > 0) try self.states.append(self.allocator, self.live) else {
@@ -148,7 +148,7 @@ fn runScenario(seed: u64, retention: ?u64, steps: usize) !void {
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const path = try tmp.dir.realpathAlloc(allocator, ".");
+    const path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(path);
     // A tiny memtable pushes history through flushes and compactions too.
     const options = disk_store.Options{
@@ -197,7 +197,7 @@ test "history retention zero records nothing" {
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const path = try tmp.dir.realpathAlloc(allocator, ".");
+    const path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(path);
     var store = try disk_store.DiskStore.openWithOptions(allocator, path, .{ .history_retention = 0 });
     defer store.deinit();
@@ -205,7 +205,7 @@ test "history retention zero records nothing" {
     var number: u64 = 1;
     while (number <= 3) : (number += 1) {
         try store.state.setBalance(addressOf(0), number);
-        try store.appendBlock(number, [_]u8{@truncate(number)} ** 32, null, "rlp", "");
+        try store.appendBlock(number, @as([32]u8, @splat(@truncate(number))), null, "rlp", "");
         try store.commit(metaAt(number, 0));
     }
     try std.testing.expect(!try store.historyCovers(2));
@@ -219,7 +219,7 @@ test "history iterator yields the oldest pre-image first" {
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const path = try tmp.dir.realpathAlloc(allocator, ".");
+    const path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(path);
     var store = try disk_store.DiskStore.openWithOptions(allocator, path, .{ .history_retention = null });
     defer store.deinit();
@@ -227,7 +227,7 @@ test "history iterator yields the oldest pre-image first" {
     var number: u64 = 1;
     while (number <= 3) : (number += 1) {
         try store.state.setStorage(addressOf(1), 5, number * 11);
-        try store.appendBlock(number, [_]u8{@truncate(number)} ** 32, null, "rlp", "");
+        try store.appendBlock(number, @as([32]u8, @splat(@truncate(number))), null, "rlp", "");
         try store.commit(metaAt(number, 0));
     }
     var changes = try history_store.ChangeIterator.init(store.db, 1);

@@ -101,8 +101,8 @@ fn submitTransfer(
         .value = 1,
         .data = &.{},
         .v = 0,
-        .r = [_]u8{0} ** 32,
-        .s = [_]u8{0} ** 32,
+        .r = @as([32]u8, @splat(0)),
+        .s = @as([32]u8, @splat(0)),
     };
     const signed = try tx_encoding.signLegacyTransaction(allocator, unsigned, dev_acct.private_key, rt.chain_id);
     const raw = try tx_encoding.encodeLegacyTransactionEnvelope(allocator, signed);
@@ -147,13 +147,13 @@ pub fn produceChainWithTransfers(
     var number: u64 = 1;
     while (number <= height) : (number += 1) {
         const coinbase_byte = if (number > fork_after) fork_coinbase else base_coinbase;
-        producer.setCoinbase(.{ .bytes = [_]u8{coinbase_byte} ** 20 });
+        producer.setCoinbase(.{ .bytes = @as([20]u8, @splat(coinbase_byte)) });
         producer.base_fee = try block_builder.expectedBaseFeePerGas(&parent);
         producer.setNextBlockTimestamp(parent.timestamp + 12);
         var transfer: u64 = 0;
         while (transfer < transfers_per_block) : (transfer += 1) {
             const nonce = (number - 1) * transfers_per_block + transfer;
-            var to = primitives.Address{ .bytes = [_]u8{0xa0} ** 20 };
+            var to = primitives.Address{ .bytes = @as([20]u8, @splat(0xa0)) };
             std.mem.writeInt(u64, to.bytes[12..20], nonce, .big);
             try submitTransfer(allocator, &producer, nonce, to, transfer == 0);
         }
@@ -198,12 +198,12 @@ pub const ChainSource = struct {
 
 pub const TmpDatadir = struct {
     tmp: std.testing.TmpDir,
-    path: []u8,
+    path: [:0]u8,
 
     pub fn init(allocator: std.mem.Allocator) !TmpDatadir {
         var tmp = std.testing.tmpDir(.{});
         errdefer tmp.cleanup();
-        return .{ .tmp = tmp, .path = try tmp.dir.realpathAlloc(allocator, ".") };
+        return .{ .tmp = tmp, .path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator) };
     }
 
     pub fn deinit(self: *TmpDatadir, allocator: std.mem.Allocator) void {
@@ -261,7 +261,7 @@ pub const EngineRpc = struct {
         safe: ?[32]u8,
         finalized: ?[32]u8,
     ) ![]u8 {
-        const zero = [_]u8{0} ** 32;
+        const zero = @as([32]u8, @splat(0));
         const body = try std.fmt.allocPrint(
             allocator,
             "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"engine_forkchoiceUpdatedV3\",\"params\":[{{" ++
@@ -286,7 +286,7 @@ pub const EngineRpc = struct {
     ) !void {
         const response = try self.forkchoiceUpdated(allocator, head, safe, finalized);
         defer allocator.free(response);
-        if (std.mem.indexOf(u8, response, needle) == null) {
+        if (std.mem.find(u8, response, needle) == null) {
             std.debug.print("forkchoiceUpdated: expected {s} in {s}\n", .{ needle, response });
             return error.TestUnexpectedResult;
         }

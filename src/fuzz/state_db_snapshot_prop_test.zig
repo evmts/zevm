@@ -12,6 +12,8 @@
 //! is set. All previously fixed StateManager/Trie defects run unconditionally.
 
 const std = @import("std");
+const native_io = @import("../platform/native/io.zig");
+const byte_input = @import("byte_input.zig");
 const primitives = @import("primitives");
 const state_manager = @import("state-manager");
 const database = @import("../database/root.zig");
@@ -28,16 +30,16 @@ const max_depth = 10;
 const max_root_slots = 8;
 
 const universe_addresses = [address_count]primitives.Address{
-    .{ .bytes = [_]u8{0} ** 20 },
-    .{ .bytes = [_]u8{0} ** 19 ++ [_]u8{0x01} },
-    .{ .bytes = [_]u8{0xff} ** 20 },
-    .{ .bytes = [_]u8{0x11} ++ [_]u8{0} ** 19 },
-    .{ .bytes = [_]u8{0xab} ** 10 ++ [_]u8{0xcd} ** 10 },
-    .{ .bytes = [_]u8{0x80} ++ [_]u8{0} ** 18 ++ [_]u8{0x01} },
+    .{ .bytes = @as([20]u8, @splat(0)) },
+    .{ .bytes = @as([19]u8, @splat(0)) ++ [_]u8{0x01} },
+    .{ .bytes = @as([20]u8, @splat(0xff)) },
+    .{ .bytes = [_]u8{0x11} ++ @as([19]u8, @splat(0)) },
+    .{ .bytes = @as([10]u8, @splat(0xab)) ++ @as([10]u8, @splat(0xcd)) },
+    .{ .bytes = [_]u8{0x80} ++ @as([18]u8, @splat(0)) ++ [_]u8{0x01} },
 };
 
 /// An address no operation ever writes; it must stay absent and empty.
-const outsider_address = primitives.Address{ .bytes = [_]u8{0x5a} ** 20 };
+const outsider_address = primitives.Address{ .bytes = @as([20]u8, @splat(0x5a)) };
 
 const slot_keys = [slot_count]u256{
     0,
@@ -52,7 +54,7 @@ const slot_keys = [slot_count]u256{
 const untouched_slot_key: u256 = 0xdead_beef;
 
 fn knownBugReprosEnabled() bool {
-    return std.process.hasEnvVarConstant("ZEVM_FUZZ_KNOWN_BUGS");
+    return native_io.getenv("ZEVM_FUZZ_KNOWN_BUGS") != null;
 }
 
 fn codeHash(code: []const u8) [32]u8 {
@@ -151,10 +153,10 @@ const ModelAccount = struct {
     /// Mirrors presence in the contract cache (any code write, even empty).
     in_contract_cache: bool = false,
     code_len: usize = 0,
-    code: [max_code_len]u8 = [_]u8{0} ** max_code_len,
+    code: [max_code_len]u8 = @as([max_code_len]u8, @splat(0)),
     /// Mirrors presence in the storage cache (any slot write, even zero).
     in_storage_cache: bool = false,
-    slots: [slot_count]u256 = [_]u256{0} ** slot_count,
+    slots: [slot_count]u256 = @as([slot_count]u256, @splat(0)),
 
     fn codeSlice(self: *const ModelAccount) []const u8 {
         return self.code[0..self.code_len];
@@ -170,7 +172,7 @@ const ModelAccount = struct {
 };
 
 const ModelState = struct {
-    accounts: [address_count]ModelAccount = [_]ModelAccount{.{}} ** address_count,
+    accounts: [address_count]ModelAccount = @as([address_count]ModelAccount, @splat(.{})),
 };
 
 const SnapshotRecord = struct {
@@ -352,7 +354,7 @@ const Machine = struct {
                     .vtable => host.setCode(address, code),
                 }
                 account.in_contract_cache = true;
-                account.code = [_]u8{0} ** max_code_len;
+                account.code = @as([max_code_len]u8, @splat(0));
                 @memcpy(account.code[0..args.len], code);
                 account.code_len = args.len;
             },
@@ -547,7 +549,7 @@ fn rootFromModel(model: *const ModelState, order_seed: u64) ![32]u8 {
 }
 
 fn randomCode(random: std.Random, code: *[max_code_len]u8) usize {
-    code.* = [_]u8{0} ** max_code_len;
+    code.* = @as([max_code_len]u8, @splat(0));
     const len: usize = switch (random.uintLessThan(u8, 5)) {
         0 => 0,
         1 => 1,
@@ -669,7 +671,7 @@ test "property: hand-written nested checkpoints revert single and multiple level
     var machine = Machine{ .db = &db, .adapter = &adapter, .changes = &changes };
     defer machine.deinit();
 
-    var code = [_]u8{0} ** max_code_len;
+    var code = @as([max_code_len]u8, @splat(0));
     code[0] = 0x60;
     code[1] = 0x00;
     code[2] = 0xfd;
@@ -1312,7 +1314,7 @@ const ByteReader = struct {
     }
 
     fn nextRoute(self: *ByteReader) Route {
-        return @enumFromInt(self.nextOrZero() % 3);
+        return @fromBackingInt(self.nextOrZero() % 3);
     }
 
     fn nextAccount(self: *ByteReader) usize {
@@ -1345,7 +1347,7 @@ fn decodeOp(reader: *ByteReader) ?Op {
             const account = reader.nextAccount();
             const route = reader.nextRoute();
             const len: usize = reader.nextOrZero() % (max_code_len + 1);
-            var code = [_]u8{0} ** max_code_len;
+            var code = @as([max_code_len]u8, @splat(0));
             for (code[0..len]) |*byte| byte.* = reader.nextOrZero();
             return .{ .set_code = .{ .account = account, .code = code, .len = len, .route = route } };
         },
@@ -1404,7 +1406,7 @@ fn fuzzStateDbAgainstReference(_: void, input: []const u8) anyerror!void {
 test "fuzz: byte-stream state mutations and nested snapshots agree with ReferenceState" {
     // Empty program: an untouched database must still sync and agree.
     try fuzzStateDbAgainstReference({}, "");
-    try std.testing.fuzz({}, fuzzStateDbAgainstReference, .{
+    try byte_input.fuzz({}, fuzzStateDbAgainstReference, .{
         .corpus = &.{
             // Balance writes through all three routes, then a trie check.
             "\x00\x03\x00\x02" ++ "\x00\x03\x01\x01" ++ "\x00\x03\x02\x04\x7f" ++ "\x0c\x01",
@@ -1415,7 +1417,7 @@ test "fuzz: byte-stream state mutations and nested snapshots agree with Referenc
             // Snapshots: nested ids, revert to the outer id, then stale and bogus ids.
             "\x09\x00\x01\x00\x01" ++ "\x09\x04\x01\x00\x00\x02" ++ "\x09\x02\x02\x00\x03\x60\x00\xfd" ++ "\x0a\x00\x0a\x01\x0a\x07\x0a\xff",
             // Code: max length, empty, self-aliased rewrite, delete, revert of the delete.
-            "\x02\x05\x00\x28" ++ ("\xfe" ** 40) ++ "\x06\x02\x05\x02\x00\x03\x05\x05\x05\x01\x07\x0c\x03",
+            "\x02\x05\x00\x28" ++ ((&@as([40]u8, @splat("\xfe"[0])))) ++ "\x06\x02\x05\x02\x00\x03\x05\x05\x05\x01\x07\x0c\x03",
             // Delete under a checkpoint via the vtable, commit, re-create, snapshot unwind.
             "\x00\x01\x01\x02\x04\x01\x00\x05\x02\x06\x05\x01\x01\x08\x01\x01\x02\x02\x09\x04\x01\x02\x00\x01\x0a\x00",
             // Commit and revert at depth zero, snapshot then plain reverts past it.
@@ -1423,7 +1425,7 @@ test "fuzz: byte-stream state mutations and nested snapshots agree with Referenc
             // Extreme values: max balance, max nonce, 1<<255 and max in the max slot key.
             "\x00\x02\x01\x02" ++ "\x01\x02\x00\x02" ++ "\x04\x02\x02\x05\x03" ++ "\x04\x02\x00\x05\x02" ++ "\x04\x02\x01\x05\x00" ++ "\x0c\xaa",
             // Checkpoint flood past the depth limit, then a deep unwind.
-            ("\x06" ** 14) ++ "\x00\x00\x00\x04\x09" ++ ("\x09" ** 3) ++ "\x0b\x03\x0b\x03\x0b\x03\x0b\x03\x0c\x10",
+            ((&@as([14]u8, @splat("\x06"[0])))) ++ "\x00\x00\x00\x04\x09" ++ ((&@as([3]u8, @splat("\x09"[0])))) ++ "\x0b\x03\x0b\x03\x0b\x03\x0b\x03\x0c\x10",
             // Opcode bytes above the table wrap modulo 13; operands run out mid-op.
             "\xff\xfe\xfd\xfc\xfb\xfa\xf9\xf8\xf7\xf6\xf5\xf4\xf3\xf2\xf1\xf0\x0d\x1a\x27\x04",
             // Interleaved storage churn on one account across reverted snapshots.

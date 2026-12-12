@@ -1,4 +1,5 @@
 const std = @import("std");
+const native_io = zevm.platform.native.io;
 const builtin = @import("builtin");
 const zevm = @import("zevm");
 
@@ -15,17 +16,16 @@ const SHUTDOWN_POLL_NS = 100 * std.time.ns_per_ms;
 
 var shutdown_requested = std.atomic.Value(bool).init(false);
 
-pub fn main() !void {
+pub fn main(init: std.process.Init) !void {
     const allocator = rootAllocator();
-    const args = try std.process.argsAlloc(allocator);
-    defer std.process.argsFree(allocator, args);
+    const args = try init.minimal.args.toSlice(init.arena.allocator());
 
     if (args.len >= 2 and std.mem.eql(u8, args[1], "mcp")) {
         if (comptime zevm.mcp.enabled) {
             zevm.mcp.runStdio(allocator, args[2..]) catch |err| {
                 var buf: [256]u8 = undefined;
                 const msg = std.fmt.bufPrint(&buf, "zevm mcp: error={s}\nRun `zevm mcp --help` for usage.\n", .{@errorName(err)}) catch "zevm mcp: error\n";
-                std.fs.File.stderr().writeAll(msg) catch return;
+                std.Io.File.stderr().writeStreamingAll(init.io, msg) catch return;
                 std.process.exit(2);
             };
             return;
@@ -349,7 +349,7 @@ fn servePublicRpc(
 fn shutdownWatcher(listener: *zevm.rpc.server.RpcServer) void {
     while (!shutdown_requested.load(.seq_cst)) {
         if (listener.stop_requested.load(.seq_cst)) return;
-        std.Thread.sleep(SHUTDOWN_POLL_NS);
+        native_io.sleep(SHUTDOWN_POLL_NS);
     }
     zevm.log.info(.startup, "shutdown requested reason=signal", .{});
     listener.requestShutdown();
@@ -357,10 +357,10 @@ fn shutdownWatcher(listener: *zevm.rpc.server.RpcServer) void {
 
 /// The handler only flips an atomic; the watcher thread does the real work
 /// outside signal context. A second signal exits immediately.
-fn handleShutdownSignal(sig: i32) callconv(.c) void {
+fn handleShutdownSignal(sig: std.posix.SIG) callconv(.c) void {
     _ = sig;
     if (shutdown_requested.swap(true, .seq_cst)) {
-        std.posix.exit(130);
+        std.c._exit(130);
     }
 }
 
@@ -397,20 +397,20 @@ fn resolveEngineJwtSecret(
         else => return err,
     }
 
-    try std.fs.cwd().makePath(GENERATED_JWT_SECRET_DIR);
-    const file = try std.fs.cwd().createFile(GENERATED_JWT_SECRET_PATH, .{ .exclusive = true, .mode = 0o600 });
-    errdefer std.fs.cwd().deleteFile(GENERATED_JWT_SECRET_PATH) catch |cleanup_err| {
+    try std.Io.Dir.cwd().createDirPath(native_io.handle(), GENERATED_JWT_SECRET_DIR);
+    const file = try std.Io.Dir.cwd().createFile(native_io.handle(), GENERATED_JWT_SECRET_PATH, .{ .exclusive = true, .permissions = .fromMode(0o600) });
+    errdefer std.Io.Dir.cwd().deleteFile(native_io.handle(), GENERATED_JWT_SECRET_PATH) catch |cleanup_err| {
         zevm.log.warn(.startup, "engine_jwt_cleanup_failed path={s} error={s}", .{
             GENERATED_JWT_SECRET_PATH,
             @errorName(cleanup_err),
         });
     };
-    defer file.close();
+    defer file.close(native_io.handle());
 
-    std.crypto.random.bytes(out);
+    try native_io.handle().randomSecure(out);
     var hex = std.fmt.bytesToHex(out.*, .lower);
     defer std.crypto.secureZero(u8, &hex);
-    try file.writeAll(&hex);
+    try file.writeStreamingAll(native_io.handle(), &hex);
     zevm.log.warn(.startup, "engine jwt secret generated path={s} hint=pass_--authrpc.jwtsecret_to_pin_a_secret", .{GENERATED_JWT_SECRET_PATH});
 }
 
@@ -454,9 +454,9 @@ fn materializePresetGenesis(allocator: std.mem.Allocator, trusted_config: zevm.c
 /// `ZEVM_HEAP_ACCOUNTING=1` adds live-byte counters to `/metrics`. Both exist
 /// to attribute memory growth; the defaults are unchanged.
 fn rootAllocator() std.mem.Allocator {
-    const use_libc = if (std.posix.getenv("ZEVM_ALLOCATOR")) |name| std.mem.eql(u8, name, "c") else false;
+    const use_libc = if (native_io.getenv("ZEVM_ALLOCATOR")) |name| std.mem.eql(u8, name, "c") else false;
     const base = if (builtin.link_libc and use_libc) std.heap.c_allocator else std.heap.smp_allocator;
-    const accounting = if (std.posix.getenv("ZEVM_HEAP_ACCOUNTING")) |value| std.mem.eql(u8, value, "1") else false;
+    const accounting = if (native_io.getenv("ZEVM_HEAP_ACCOUNTING")) |value| std.mem.eql(u8, value, "1") else false;
     return if (accounting) zevm.heap_accounting.install(base) else base;
 }
 
@@ -493,7 +493,7 @@ fn startP2p(
 
 fn printEarlyAction(action: zevm.cli.EarlyAction) !void {
     var buffer: [4096]u8 = undefined;
-    var stdout = std.fs.File.stdout().writer(&buffer);
+    var stdout = std.Io.File.stdout().writer(native_io.handle(), &buffer);
     switch (action) {
         .help => try stdout.interface.writeAll(zevm.cli.usage),
         .version => try stdout.interface.print("zevm {s}\n", .{zevm.cli.VERSION}),

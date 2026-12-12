@@ -17,6 +17,7 @@
 //! are then moved to `<datadir>/legacy-v1/` and never deleted, and `meta.json`
 //! is rewritten as a version-2 marker that a version-1 binary refuses.
 const std = @import("std");
+const native_io = @import("../platform/native/io.zig");
 const block_record = @import("block_record.zig");
 const dirty_tracker = @import("dirty_tracker.zig");
 const disk_legacy = @import("disk_legacy.zig");
@@ -47,7 +48,7 @@ pub const Options = struct {
 
 pub const DiskStore = struct {
     allocator: std.mem.Allocator,
-    dir: std.fs.Dir,
+    dir: std.Io.Dir,
     /// Heap-allocated so `state` can keep a stable pointer to it.
     db: *kv.Db,
     state: DiskStateStore,
@@ -68,7 +69,7 @@ pub const DiskStore = struct {
     history_cleared: bool = false,
     /// Set when a commit failed part-way; every later commit is refused.
     failed: bool = false,
-    scratch: std.ArrayList(u8) = .{},
+    scratch: std.ArrayList(u8) = .empty,
 
     pub fn open(allocator: std.mem.Allocator, path: []const u8) !DiskStore {
         return openWithOptions(allocator, path, .{});
@@ -76,10 +77,10 @@ pub const DiskStore = struct {
 
     /// Opens (creating if needed) `path` and recovers the last committed state.
     pub fn openWithOptions(allocator: std.mem.Allocator, path: []const u8, options: Options) !DiskStore {
-        try std.fs.cwd().makePath(path);
-        var dir = try std.fs.cwd().openDir(path, .{ .iterate = true });
-        errdefer dir.close();
-        const kv_path = try std.fs.path.join(allocator, &.{ path, kv_dir_name });
+        try std.Io.Dir.cwd().createDirPath(native_io.handle(), path);
+        const dir = try std.Io.Dir.cwd().openDir(native_io.handle(), path, .{ .iterate = true });
+        errdefer dir.close(native_io.handle());
+        const kv_path = try std.Io.Dir.path.join(allocator, &.{ path, kv_dir_name });
         defer allocator.free(kv_path);
         const db = try allocator.create(kv.Db);
         errdefer allocator.destroy(db);
@@ -104,7 +105,7 @@ pub const DiskStore = struct {
         self.releaseMemory();
         self.db.deinit();
         self.allocator.destroy(self.db);
-        self.dir.close();
+        self.dir.close(native_io.handle());
     }
 
     fn releaseMemory(self: *DiskStore) void {

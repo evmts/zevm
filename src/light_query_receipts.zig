@@ -122,19 +122,19 @@ fn parseLog(
 
 fn receiptJson(a: std.mem.Allocator, r: *const primitives.Receipt.Receipt, v: std.json.Value) !std.json.Value {
     var out = try j.project(a, v, &.{ "status", "logsBloom", "cumulativeGasUsed" });
-    try j.putClaim(&out, v, "transactionHash", try j.hex(a, &r.transaction_hash));
-    try j.putClaim(&out, v, "blockHash", try j.hex(a, &r.block_hash));
-    try j.putClaim(&out, v, "blockNumber", try j.quantity(a, r.block_number));
-    try j.putClaim(&out, v, "transactionIndex", try j.quantity(a, r.transaction_index));
-    try j.putClaim(&out, v, "type", try j.quantity(a, @intFromEnum(r.type)));
-    try j.putClaim(&out, v, "from", try j.hex(a, &r.sender.bytes));
-    try j.putClaim(&out, v, "to", if (r.to) |to| try j.hex(a, &to.bytes) else .null);
-    try j.putClaim(&out, v, "contractAddress", if (r.contract_address) |addr| try j.hex(a, &addr.bytes) else .null);
-    try j.putClaim(&out, v, "gasUsed", try j.quantity(a, r.gas_used));
-    try j.putClaim(&out, v, "effectiveGasPrice", try j.quantity(a, r.effective_gas_price));
+    try j.putClaim(a, &out, v, "transactionHash", try j.hex(a, &r.transaction_hash));
+    try j.putClaim(a, &out, v, "blockHash", try j.hex(a, &r.block_hash));
+    try j.putClaim(a, &out, v, "blockNumber", try j.quantity(a, r.block_number));
+    try j.putClaim(a, &out, v, "transactionIndex", try j.quantity(a, r.transaction_index));
+    try j.putClaim(a, &out, v, "type", try j.quantity(a, @backingInt(r.type)));
+    try j.putClaim(a, &out, v, "from", try j.hex(a, &r.sender.bytes));
+    try j.putClaim(a, &out, v, "to", if (r.to) |to| try j.hex(a, &to.bytes) else .null);
+    try j.putClaim(a, &out, v, "contractAddress", if (r.contract_address) |addr| try j.hex(a, &addr.bytes) else .null);
+    try j.putClaim(a, &out, v, "gasUsed", try j.quantity(a, r.gas_used));
+    try j.putClaim(a, &out, v, "effectiveGasPrice", try j.quantity(a, r.effective_gas_price));
     if (r.blob_gas_used) |gas| {
-        try j.putClaim(&out, v, "blobGasUsed", try j.quantity(a, gas));
-        try j.putClaim(&out, v, "blobGasPrice", try j.quantity(a, r.blob_gas_price.?));
+        try j.putClaim(a, &out, v, "blobGasUsed", try j.quantity(a, gas));
+        try j.putClaim(a, &out, v, "blobGasPrice", try j.quantity(a, r.blob_gas_price.?));
     } else {
         try j.checkClaim(v, "blobGasUsed", .null);
         try j.checkClaim(v, "blobGasPrice", .null);
@@ -143,13 +143,13 @@ fn receiptJson(a: std.mem.Allocator, r: *const primitives.Receipt.Receipt, v: st
     for (r.logs, try j.items(try j.field(v, "logs"))) |log, entry| {
         var clean = try j.project(a, entry, &.{ "address", "topics", "data" });
         for ([_][]const u8{ "blockNumber", "blockHash", "transactionIndex", "transactionHash" }) |name| {
-            try j.putClaim(&clean, entry, name, try j.field(out, name));
+            try j.putClaim(a, &clean, entry, name, try j.field(out, name));
         }
-        try j.putClaim(&clean, entry, "logIndex", try j.quantity(a, log.log_index.?));
-        try j.putClaim(&clean, entry, "removed", .{ .bool = false });
+        try j.putClaim(a, &clean, entry, "logIndex", try j.quantity(a, log.log_index.?));
+        try j.putClaim(a, &clean, entry, "removed", .{ .bool = false });
         try values.array.append(clean);
     }
-    try out.object.put("logs", values);
+    try out.object.put(a, "logs", values);
     return out;
 }
 
@@ -159,7 +159,7 @@ test "light query receipts reject a forged commitment even for an empty block" {
     const a = scratch.allocator();
     var b = block.VerifiedBlock{
         .header = .{ .receipts_root = primitives.BlockHeader.EMPTY_RECEIPTS_ROOT },
-        .hash = .{0} ** 32,
+        .hash = @splat(0),
         .transactions = &.{},
         .json = .null,
     };
