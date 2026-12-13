@@ -87,6 +87,7 @@
   "src/tx_processor.zig::processTransactionWithOptions": "6d541b249014e080",
   "src/tx_processor.zig::transactionGasFloorFromZeroBytes": "7ef65baebefd8218",
   "src/txpool.zig::bumpedFee": "6f3bfc19dcf95489",
+  "src/txpool.zig::effectiveTipAtBaseFee": "85f9c54ad9b75552",
   "src/txpool.zig::isPriceReplacement": "b0de18f4e284a432",
-  "src/txpool.zig::readyHigherPriority": "43216122dea05be5"
+  "src/txpool.zig::readyHigherPriority": "99c79228ce21f5b9"
 }

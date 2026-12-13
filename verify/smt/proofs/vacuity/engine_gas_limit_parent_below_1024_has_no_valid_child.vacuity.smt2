@@ -7,7 +7,7 @@
 ;; This file asserts ONLY the hypotheses. Expected `sat`: the hypotheses
 ;; are consistent, so the companion `unsat` proof is not vacuous.
 ;; Modeled Zig source:
-;; --- src/block_builder.zig:1083 (validateGasLimit)
+;; --- src/block_builder.zig:1084 (validateGasLimit)
 ;;   | pub fn validateGasLimit(
 ;;   |     header: *const primitives.BlockHeader.BlockHeader,
 ;;   |     parent: *const primitives.BlockHeader.BlockHeader,

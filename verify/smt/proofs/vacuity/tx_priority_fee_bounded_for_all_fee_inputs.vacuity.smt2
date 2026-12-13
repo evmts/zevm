@@ -8,7 +8,7 @@
 ;; This file asserts ONLY the hypotheses. Expected `sat`: the hypotheses
 ;; are consistent, so the companion `unsat` proof is not vacuous.
 ;; Modeled Zig source:
-;; --- src/tx_processor.zig:511 (processTransactionWithOptions)
+;; --- src/tx_processor.zig:512 (processTransactionWithOptions)
 ;;   | pub fn processTransactionWithOptions(
 ;;   |     allocator: std.mem.Allocator,
 ;;   |     sm: *state_manager.StateManager,

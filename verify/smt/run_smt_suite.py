@@ -2419,17 +2419,20 @@ theorem(Theorem(
 READY_DEFS = """(declare-const ta Word) (declare-const fa Word) (declare-const ia U64)
 (declare-const tb Word) (declare-const fb Word) (declare-const ib U64)
 (declare-const tc Word) (declare-const fc Word) (declare-const ic U64)
-(define-fun eff ((t Word) (f Word)) Word (ite (bvult t f) t f))
-; txpool.zig readyHigherPriority(a, b)
+(declare-const base Word)
+; effectiveTipAtBaseFee uses saturating subtraction so an underpriced cap pays zero.
+(define-fun room ((f Word)) Word (ite (bvult f base) (_ bv0 256) (bvsub f base)))
+(define-fun eff ((t Word) (f Word)) Word (ite (bvult t (room f)) t (room f)))
+; txpool.zig readyHigherPriority(a, b, base)
 (define-fun hp ((t1 Word) (f1 Word) (i1 U64) (t2 Word) (f2 Word) (i2 U64)) Bool
   (ite (not (= (eff t1 f1) (eff t2 f2))) (bvugt (eff t1 f1) (eff t2 f2))
     (ite (not (= f1 f2)) (bvugt f1 f2) (bvult i1 i2))))"""
 
 theorem(Theorem(
     name="txpool_ready_heap_priority_is_strict_total_order",
-    claim="""For ALL u256 tips/fee caps and distinct usize pool indexes of three transactions:
+    claim="""For any shared u256 child base fee, u256 tips/fee caps and distinct usize pool indexes:
   readyHigherPriority is irreflexive, asymmetric, transitive, and total on distinct indexes, so the
-  getReady binary heap orders by (min(tip, cap) desc, cap desc, index asc) deterministically.""",
+  getReadyAtBaseFee heap orders by (min(tip, max(cap - base, 0)) desc, cap desc, index asc).""",
     logic="QF_BV",
     decls=READY_DEFS,
     hyps=[("distinct pool indexes", "(and (not (= ia ib)) (not (= ib ic)) (not (= ia ic)))")],
@@ -2437,7 +2440,7 @@ theorem(Theorem(
      (=> (hp ta fa ia tb fb ib) (not (hp tb fb ib ta fa ia)))
      (=> (and (hp ta fa ia tb fb ib) (hp tb fb ib tc fc ic)) (hp ta fa ia tc fc ic))
      (or (hp ta fa ia tb fb ib) (hp tb fb ib ta fa ia)))""",
-    sources=src(TXPOOL, "readyHigherPriority"),
+    sources=src(TXPOOL, "effectiveTipAtBaseFee", "readyHigherPriority"),
 ))
 
 # ===========================================================================
