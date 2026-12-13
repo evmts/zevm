@@ -131,6 +131,26 @@ pub const HostDatabase = struct {
 
     const StorageMap = std.HashMapUnmanaged(StorageKey, u256, StorageKeyContext, std.hash_map.default_max_load_percentage);
 
+    // Each cached value keeps its transaction-start value through nested commits.
+    // The EVM owns warmth, gas and refunds independently of this cache.
+    const Slot = struct {
+        original: u256,
+        current: u256,
+        checkpoint: u64 = 0,
+        listed: bool = false,
+    };
+
+    const AccountSlots = struct {
+        slots: std.AutoArrayHashMapUnmanaged(u256, Slot) = .{},
+        nonzero: usize = 0,
+
+        fn update(self: *AccountSlots, slot: *Slot, value: u256) void {
+            if (slot.current == 0 and value != 0) self.nonzero += 1;
+            if (slot.current != 0 and value == 0) self.nonzero -= 1;
+            slot.current = value;
+        }
+    };
+
     const Snapshot = struct {
         id: u64,
         undo_len: usize,
@@ -138,7 +158,7 @@ pub const HostDatabase = struct {
 
     const UndoEntry = union(enum) {
         account: struct { address: [20]u8, prev: ?(?guillotine.Account) },
-        storage: struct { key: StorageKey, prev: ?u256 },
+        storage: struct { key: StorageKey, prev: ?u256, checkpoint: u64, listed: bool },
         transient: struct { key: StorageKey, prev: ?u256 },
         cleared_storage: struct { address: [20]u8, was_cleared: bool },
     };
@@ -162,8 +182,8 @@ pub const HostDatabase = struct {
 
     orig_accounts: std.AutoHashMapUnmanaged([20]u8, ?guillotine.Account) = .{},
     accounts: std.AutoHashMapUnmanaged([20]u8, ?guillotine.Account) = .{},
-    orig_storage: StorageMap = .{},
-    storage: StorageMap = .{},
+    storage: std.AutoHashMapUnmanaged([20]u8, AccountSlots) = .{},
+    dirty_slots: std.ArrayListUnmanaged(StorageKey) = .{},
     transient_storage: StorageMap = .{},
     cleared_storage_addrs: std.AutoHashMapUnmanaged([20]u8, void) = .{},
     code_by_hash: std.AutoHashMapUnmanaged([32]u8, []const u8) = .{},
@@ -182,7 +202,8 @@ pub const HostDatabase = struct {
     pub fn deinit(self: *HostDatabase) void {
         self.orig_accounts.deinit(self.allocator);
         self.accounts.deinit(self.allocator);
-        self.orig_storage.deinit(self.allocator);
+        self.clearSlots();
+        self.dirty_slots.deinit(self.allocator);
         self.storage.deinit(self.allocator);
         self.transient_storage.deinit(self.allocator);
         self.cleared_storage_addrs.deinit(self.allocator);
@@ -213,8 +234,7 @@ pub const HostDatabase = struct {
 
         self.orig_accounts.clearRetainingCapacity();
         self.accounts.clearRetainingCapacity();
-        self.orig_storage.clearRetainingCapacity();
-        self.storage.clearRetainingCapacity();
+        self.clearSlots();
         self.transient_storage.clearRetainingCapacity();
         self.cleared_storage_addrs.clearRetainingCapacity();
         self.code_by_hash.clearRetainingCapacity();
@@ -348,17 +368,11 @@ pub const HostDatabase = struct {
         }
         self.cleared_storage_addrs.put(self.allocator, address, {}) catch return self.noteOom();
 
-        var keys_to_clear: std.ArrayListUnmanaged(StorageKey) = .{};
-        defer keys_to_clear.deinit(self.allocator);
-
-        var it = self.storage.iterator();
-        while (it.next()) |entry| {
-            if (std.mem.eql(u8, &entry.key_ptr.address, &address) and entry.value_ptr.* != 0) {
-                keys_to_clear.append(self.allocator, entry.key_ptr.*) catch return self.noteOom();
-            }
-        }
-        for (keys_to_clear.items) |k| {
-            try self.set_storage(k.address, k.key, 0);
+        const group = self.storage.getPtr(address) orelse return;
+        if (group.nonzero == 0) return;
+        // writeSlot only mutates values. No iterator or key survives table growth.
+        for (group.slots.keys(), group.slots.values()) |key, *slot| {
+            if (slot.current != 0) try self.writeSlot(group, .{ .address = address, .key = key }, slot, 0, false);
         }
     }
 
@@ -405,15 +419,27 @@ pub const HostDatabase = struct {
         return true;
     }
 
-    pub fn get_storage(self: *HostDatabase, address: [20]u8, key: u256) Error!u256 {
-        const sk = StorageKey{ .address = address, .key = key };
-        if (self.storage.get(sk)) |v| return v;
-        if (self.cleared_storage_addrs.contains(address)) return 0;
+    fn clearSlots(self: *HostDatabase) void {
+        var groups = self.storage.valueIterator();
+        while (groups.next()) |group| group.slots.deinit(self.allocator);
+        self.storage.clearRetainingCapacity();
+        self.dirty_slots.clearRetainingCapacity();
+    }
 
+    fn accountSlots(self: *HostDatabase, address: [20]u8) Error!*AccountSlots {
+        const entry = self.storage.getOrPut(self.allocator, address) catch return self.noteOom();
+        if (!entry.found_existing) entry.value_ptr.* = .{};
+        return entry.value_ptr;
+    }
+
+    pub fn get_storage(self: *HostDatabase, address: [20]u8, key: u256) Error!u256 {
+        const group = try self.accountSlots(address);
+        if (group.slots.getPtr(key)) |slot| return slot.current;
+        if (self.cleared_storage_addrs.contains(address)) return 0;
         const host = self.host orelse return 0;
         const val = host.getStorage(.{ .bytes = address }, key);
-        self.orig_storage.put(self.allocator, sk, val) catch return self.noteOom();
-        self.storage.put(self.allocator, sk, val) catch return self.noteOom();
+        group.slots.put(self.allocator, key, .{ .original = val, .current = val }) catch return self.noteOom();
+        if (val != 0) group.nonzero += 1;
         return val;
     }
 
@@ -425,12 +451,9 @@ pub const HostDatabase = struct {
     }
 
     pub fn has_storage(self: *HostDatabase, address: [20]u8) Error!bool {
-        // Check local working storage map first.
-        var it = self.storage.iterator();
-        while (it.next()) |entry| {
-            if (std.mem.eql(u8, &entry.key_ptr.address, &address) and entry.value_ptr.* != 0) {
-                return true;
-            }
+        const group = self.storage.getPtr(address);
+        if (group) |cached| {
+            if (cached.nonzero != 0) return true;
         }
         if (self.cleared_storage_addrs.contains(address)) return false;
 
@@ -443,12 +466,10 @@ pub const HostDatabase = struct {
                     if (adapter.state.journaled_state.storage_cache.cache.get(addr)) |slots| {
                         var slot_it = slots.iterator();
                         while (slot_it.next()) |slot_entry| {
-                            const sk = StorageKey{ .address = address, .key = slot_entry.key_ptr.* };
-                            if (self.storage.get(sk)) |override_val| {
-                                if (override_val != 0) return true;
-                            } else if (slot_entry.value_ptr.* != 0) {
-                                return true;
+                            if (group) |cached| {
+                                if (cached.slots.contains(slot_entry.key_ptr.*)) continue;
                             }
+                            if (slot_entry.value_ptr.* != 0) return true;
                         }
                     }
                     return false;
@@ -467,21 +488,49 @@ pub const HostDatabase = struct {
     }
 
     pub fn set_storage(self: *HostDatabase, address: [20]u8, key: u256, value: u256) Error!void {
-        const sk = StorageKey{ .address = address, .key = key };
-        if (!self.orig_storage.contains(sk)) {
-            const orig: u256 = if (self.cleared_storage_addrs.contains(address))
-                0
-            else if (self.host) |h|
-                h.getStorage(.{ .bytes = address }, key)
+        const group = try self.accountSlots(address);
+        const entry = group.slots.getOrPut(self.allocator, key) catch return self.noteOom();
+        const slot = entry.value_ptr;
+        const after_clear = !entry.found_existing and self.cleared_storage_addrs.contains(address);
+        if (!entry.found_existing) {
+            if (after_clear and value == 0) {
+                _ = group.slots.swapRemove(key);
+                return;
+            }
+            const original = if (!after_clear and self.host != null)
+                self.host.?.getStorage(.{ .bytes = address }, key)
             else
                 0;
-            self.orig_storage.put(self.allocator, sk, orig) catch return self.noteOom();
+            slot.* = .{ .original = original, .current = original };
+            if (original != 0) group.nonzero += 1;
         }
-        const prev = self.storage.get(sk);
-        if (self.snapshots.items.len > 0) {
-            self.undo_log.append(self.allocator, .{ .storage = .{ .key = sk, .prev = prev } }) catch return self.noteOom();
+        errdefer if (after_clear) {
+            _ = group.slots.swapRemove(key);
+        };
+        try self.writeSlot(group, .{ .address = address, .key = key }, slot, value, after_clear);
+    }
+
+    fn writeSlot(self: *HostDatabase, group: *AccountSlots, key: StorageKey, slot: *Slot, value: u256, after_clear: bool) Error!void {
+        if (slot.current == value) return;
+        if (!slot.listed) self.dirty_slots.ensureUnusedCapacity(self.allocator, 1) catch return self.noteOom();
+        if (self.snapshots.getLastOrNull()) |snapshot| {
+            // First mutation per snapshot. Committed children retain their undo
+            // records until the outermost snapshot commits or rolls back.
+            if (slot.checkpoint != snapshot.id) {
+                self.undo_log.append(self.allocator, .{ .storage = .{
+                    .key = key,
+                    .prev = if (after_clear) null else slot.current,
+                    .checkpoint = slot.checkpoint,
+                    .listed = slot.listed,
+                } }) catch return self.noteOom();
+                slot.checkpoint = snapshot.id;
+            }
         }
-        self.storage.put(self.allocator, sk, value) catch return self.noteOom();
+        if (!slot.listed) {
+            self.dirty_slots.appendAssumeCapacity(key);
+            slot.listed = true;
+        }
+        group.update(slot, value);
     }
 
     pub fn get_transient_storage(self: *HostDatabase, address: [20]u8, key: u256) Error!u256 {
@@ -567,14 +616,18 @@ pub const HostDatabase = struct {
                     }
                 },
                 .storage => |s| {
-                    if (s.prev) |prev_val| {
-                        self.storage.put(self.allocator, s.key, prev_val) catch {
-                            self.oom_occurred = true;
-                            if (self.failure == null) self.failure = error.OutOfMemory;
-                            return;
-                        };
+                    const group = self.storage.getPtr(s.key.address).?;
+                    const slot = group.slots.getPtr(s.key.key).?;
+                    // Undo order is exactly the reverse of first-write order.
+                    if (!s.listed) _ = self.dirty_slots.pop();
+                    group.update(slot, s.prev orelse 0);
+                    if (s.prev == null) {
+                        // The original zero was synthetic after a clear. A later
+                        // direct write must fetch the real original from the host.
+                        _ = group.slots.swapRemove(s.key.key);
                     } else {
-                        _ = self.storage.remove(s.key);
+                        slot.listed = s.listed;
+                        slot.checkpoint = s.checkpoint;
                     }
                 },
                 .transient => |t| {
@@ -703,18 +756,13 @@ pub const HostDatabase = struct {
             }
         }
 
-        var st_it = self.storage.iterator();
-        while (st_it.next()) |entry| {
-            const sk = entry.key_ptr.*;
-            // Deleted accounts already had their storage cleared by `deleteAccount`.
+        for (self.dirty_slots.items) |sk| {
+            const slot = self.storage.getPtr(sk.address).?.slots.getPtr(sk.key).?;
+            if (slot.current == slot.original) continue;
             if (self.accounts.get(sk.address)) |acc_opt| {
                 if (acc_opt == null) continue;
             }
-            const final_val = entry.value_ptr.*;
-            const orig_val = self.orig_storage.get(sk) orelse 0;
-            if (final_val != orig_val) {
-                host.setStorage(.{ .bytes = sk.address }, sk.key, final_val);
-            }
+            host.setStorage(.{ .bytes = sk.address }, sk.key, slot.current);
         }
     }
 };

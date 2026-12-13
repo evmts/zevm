@@ -1870,42 +1870,57 @@ test "EIP-7702 credits the refund for an authority that exists and is empty (R4-
 
     // intrinsic = 21_000 + 25_000. The 12_500 refund is capped at a fifth of
     // the gas used (9_200).
-    const Case = struct { authority_in_state: bool, gas_used: u256 };
+    const Case = struct { balance: ?u256, gas_used: u256 };
     const cases = [_]Case{
-        .{ .authority_in_state = false, .gas_used = 46_000 },
-        .{ .authority_in_state = true, .gas_used = 46_000 - 9_200 },
+        .{ .balance = null, .gas_used = 46_000 },
+        .{ .balance = 0, .gas_used = 46_000 - 9_200 },
+        .{ .balance = 1, .gas_used = 46_000 - 9_200 },
     };
 
-    for (cases) |case| {
-        var sm = try state_manager.StateManager.init(std.testing.allocator, null);
-        defer sm.deinit();
-        var adapter = host_adapter.HostAdapter{ .state = &sm };
-        try sm.setBalance(r1_sender, r1_sender_balance);
-        try sm.setBalance(recipient, 1);
-        // In the state with zero nonce, zero balance and no code.
-        if (case.authority_in_state) try sm.setBalance(authority, 0);
+    for ([_]bool{ false, true }) |persistent| {
+        if (!state_manager.state_backend_enabled and persistent) continue;
+        for (cases) |case| {
+            var backend = state_manager.MemoryStateBackend.init(std.testing.allocator);
+            defer backend.deinit();
+            var sm = try state_manager.StateManager.init(std.testing.allocator, null);
+            defer sm.deinit();
+            if (state_manager.state_backend_enabled and persistent) sm.attachBackend(backend.backend());
+            var adapter = host_adapter.HostAdapter{ .state = &sm };
+            try sm.setBalance(r1_sender, r1_sender_balance);
+            try sm.setBalance(recipient, 1);
+            // Only the absent case is ineligible, even when the balance is zero.
+            if (case.balance) |balance| {
+                if (persistent) {
+                    var account = state_manager.AccountState.init();
+                    account.balance = balance;
+                    try backend.putAccount(authority, account);
+                } else {
+                    try sm.setBalance(authority, balance);
+                }
+            }
 
-        var receipt = try tx_processor.processTransactionWithOptions(
-            std.testing.allocator,
-            &sm,
-            adapter.hostInterface(),
-            r1_sender,
-            makeLegacyTx(.{ .to = recipient, .value = 0, .data = &.{}, .gas_limit = 100_000, .gas_price = 1, .nonce = 0 }),
-            defaultBlockContext(),
-            .{
-                .receipt_type = .eip7702,
-                .max_fee_per_gas = 1,
-                .max_priority_fee_per_gas = 1,
-                .authorization_list = &authorizations,
-                .hardfork_override = .PRAGUE,
-            },
-        );
-        defer receipt.deinit(std.testing.allocator);
+            var receipt = try tx_processor.processTransactionWithOptions(
+                std.testing.allocator,
+                &sm,
+                adapter.hostInterface(),
+                r1_sender,
+                makeLegacyTx(.{ .to = recipient, .value = 0, .data = &.{}, .gas_limit = 100_000, .gas_price = 1, .nonce = 0 }),
+                defaultBlockContext(),
+                .{
+                    .receipt_type = .eip7702,
+                    .max_fee_per_gas = 1,
+                    .max_priority_fee_per_gas = 1,
+                    .authorization_list = &authorizations,
+                    .hardfork_override = .PRAGUE,
+                },
+            );
+            defer receipt.deinit(std.testing.allocator);
 
-        try std.testing.expect(receipt.status.?.success);
-        try std.testing.expectEqual(case.gas_used, receipt.gas_used);
-        try std.testing.expectEqual(@as(u64, 1), try sm.getNonce(authority));
-        try std.testing.expectEqual(@as(usize, 23), (try sm.getCode(authority)).len);
+            try std.testing.expect(receipt.status.?.success);
+            try std.testing.expectEqual(case.gas_used, receipt.gas_used);
+            try std.testing.expectEqual(@as(u64, 1), try sm.getNonce(authority));
+            try std.testing.expectEqual(@as(usize, 23), (try sm.getCode(authority)).len);
+        }
     }
 }
 

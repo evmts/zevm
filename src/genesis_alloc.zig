@@ -50,12 +50,14 @@ pub const LoadedGenesis = struct {
     }
 };
 
+pub const max_file_bytes = 64 * 1024 * 1024;
+
 pub fn loadGenesisFile(
     allocator: std.mem.Allocator,
     sm: *state_manager.StateManager,
     path: []const u8,
 ) !LoadedGenesis {
-    const bytes = try std.fs.cwd().readFileAlloc(allocator, path, 64 * 1024 * 1024);
+    const bytes = try std.fs.cwd().readFileAlloc(allocator, path, max_file_bytes);
     defer allocator.free(bytes);
 
     return try loadGenesisJson(allocator, sm, bytes);

@@ -1,6 +1,7 @@
 const std = @import("std");
 const primitives = @import("primitives");
 const state_manager = @import("state-manager");
+const state_diff = @import("state_diff.zig");
 const guillotine_mini = @import("guillotine_mini");
 const tx_processor = @import("tx_processor.zig");
 const tx_encoding = @import("transaction_encoding.zig");
@@ -1374,6 +1375,62 @@ pub fn computeStateRootWithCaches(
     }
 
     return try primitives.TrieHash.secure_trie_root(arena_alloc, keys[0..idx], values[0..idx]);
+}
+
+/// Only the owner of an uninterrupted checkpoint may use this entry point.
+/// The cache must describe the state at `marks`. Invalidate on rollback or
+/// state replacement. A missing seed or retired journal forces a full sync.
+pub fn computeJournaledStateRoot(
+    allocator: std.mem.Allocator,
+    sm: *state_manager.StateManager,
+    caches: StateRootCaches,
+    marks: state_diff.JournalMarks,
+) ![32]u8 {
+    const cache = caches.account_trie_cache orelse return computeStateRootWithCaches(allocator, sm, caches);
+    const journal = &sm.journaled_state;
+    const end = state_diff.JournalMarks.current(sm);
+    if (!cache.valid or journal.account_cache.checkpoints.items.len == 0 or
+        marks.accounts > end.accounts or marks.code > end.code or
+        marks.storage > end.storage or marks.cleared > end.cleared)
+    {
+        return computeStateRootWithCaches(allocator, sm, caches);
+    }
+
+    errdefer cache.invalidate();
+    var dirty = std.AutoHashMapUnmanaged(primitives.Address, void){};
+    defer dirty.deinit(allocator);
+    for (journal.account_cache.undo_log.items[marks.accounts..]) |entry| try dirty.put(allocator, entry.address, {});
+    for (journal.contract_cache.undo_log.items[marks.code..]) |entry| try dirty.put(allocator, entry.address, {});
+    for (journal.cleared_storage_accounts.undo_log.items[marks.cleared..]) |entry| {
+        try dirty.put(allocator, entry.address, {});
+    }
+    for (journal.storage_cache.undo_log.items[marks.storage..]) |entry| {
+        try dirty.put(allocator, switch (entry) {
+            .slot => |slot| slot.address,
+            .new_account => |address| address,
+            .removed_account => |removed| removed.address,
+        }, {});
+    }
+
+    cache.beginRound();
+    var it = dirty.keyIterator();
+    while (it.next()) |key| {
+        const address = key.*;
+        const account = journal.account_cache.get(address);
+        if (account == null and !journal.contract_cache.has(address) and
+            !journal.storage_cache.cache.contains(address))
+        {
+            try cache.removeLeaf(address);
+            continue;
+        }
+        try syncAccountLeaf(allocator, sm, cache, address, account orelse
+            state_manager.AccountState.init(), caches.storage_trie_cache);
+    }
+    const root = try cache.finishDelta();
+    if (telemetry.currentBlockProfile()) |p| {
+        p.account_trie_incremental_updates +|= cache.last_round_updates + cache.last_round_removals;
+    }
+    return root;
 }
 
 /// Sync every account leaf of `sm` into `cache` and return the root. Visits
@@ -3598,4 +3655,61 @@ test "the deposit contract address falls back from options to the chain config t
         .hardfork_config = config,
         .deposit_contract_address = from_options,
     }).effectiveDepositContractAddress().equals(from_options));
+}
+
+test "journaled root encodes only changed addresses and rebuilds after rollback" {
+    const allocator = std.testing.allocator;
+    var sm = try state_manager.StateManager.init(allocator, null);
+    defer sm.deinit();
+    var cache = account_trie_cache.AccountTrieCache.init(allocator);
+    defer cache.deinit();
+    const caches = StateRootCaches{ .account_trie_cache = &cache };
+    for (0..128) |i| {
+        try sm.setBalance(.{ .bytes = [_]u8{@intCast(i)} ** 20 }, i + 1);
+    }
+    const a = primitives.Address{ .bytes = [_]u8{1} ** 20 };
+    const b = primitives.Address{ .bytes = [_]u8{2} ** 20 };
+    const c = primitives.Address{ .bytes = [_]u8{0xcc} ** 20 };
+    const d = primitives.Address{ .bytes = [_]u8{0xdd} ** 20 };
+    const initial = try computeStateRootWithCaches(allocator, &sm, caches);
+    try sm.checkpoint();
+    const marks = state_diff.JournalMarks.current(&sm);
+    try sm.setBalance(a, 999);
+    try sm.setBalance(a, 1000);
+    try sm.checkpoint();
+    try sm.setBalance(b, 888);
+    sm.revert();
+    const updated = try computeJournaledStateRoot(allocator, &sm, caches, marks);
+    try std.testing.expectEqual(try computeStateRoot(allocator, &sm), updated);
+    try std.testing.expectEqual(@as(usize, 1), cache.round_synced);
+
+    // Code-only and storage-only addresses count even without account entries.
+    try sm.checkpoint();
+    try sm.setCode(c, &.{ 0x60, 1 });
+    try sm.setStorage(d, 1, 123);
+    sm.commit();
+    removeCachedAccount(&sm, b);
+    try std.testing.expectEqual(
+        try computeStateRoot(allocator, &sm),
+        try computeJournaledStateRoot(allocator, &sm, caches, marks),
+    );
+    try std.testing.expectEqual(@as(usize, 3), cache.round_synced);
+    try std.testing.expectEqual(@as(usize, 1), cache.last_round_removals);
+
+    // Replace an entire map and drop a code-only leaf.
+    sm.journaled_state.storage_cache.deleteAccount(d);
+    try sm.setStorage(d, 2, 456);
+    removeCachedAccount(&sm, c);
+    try std.testing.expectEqual(
+        try computeStateRoot(allocator, &sm),
+        try computeJournaledStateRoot(allocator, &sm, caches, marks),
+    );
+    try std.testing.expectEqual(@as(usize, 1), cache.last_round_removals);
+    sm.revert();
+    cache.invalidate();
+    try sm.checkpoint();
+    const restored = try computeJournaledStateRoot(allocator, &sm, caches, state_diff.JournalMarks.current(&sm));
+    try std.testing.expectEqual(initial, restored);
+    try std.testing.expectEqual(@as(usize, 128), cache.round_synced);
+    sm.commit();
 }

@@ -93,6 +93,7 @@ const suite = benchSuite({
     "src/rpc/dev_runtime.zig",
     "src/secp256k1_c.zig",
     "src/snapsync/flat_sink.zig",
+    "src/state_diff.zig",
     "src/system_contracts.zig",
     "src/telemetry.zig",
     "src/transaction_encoding.zig",

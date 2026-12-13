@@ -2236,8 +2236,13 @@ fn engineGetPayloadValue(
     else
         0;
     const blob_base_fee = blob_fee.blobBaseFeeAt(rt.hardfork_config, block_number, job.attrs.timestamp, excess_blob_gas);
+    const block_base_fee = if (hardfork.isAtLeast(.LONDON))
+        block_builder.expectedBaseFeePerGas(&parent_block.header) catch return error.BuildBlockFailed
+    else
+        0;
 
-    const candidates = try rt.pool.getReady(temp);
+    // Rank by the tip each transaction pays in the child block.
+    const candidates = try rt.pool.getReadyAtBaseFee(temp, block_base_fee);
     var eligible: usize = 0;
     for (candidates) |pooled| {
         if (pooled.receipt_type == .eip4844 and (pooled.blob_sidecars.len == 0 or
@@ -2268,10 +2273,6 @@ fn engineGetPayloadValue(
 
     var recent_block_hashes: [256][32]u8 = undefined;
     const block_hashes = rt.recentBlockHashesFromTip(job.parent_hash, &recent_block_hashes) catch return error.UnknownPayload;
-    const block_base_fee = if (hardfork.isAtLeast(.LONDON))
-        block_builder.expectedBaseFeePerGas(&parent_block.header) catch return error.BuildBlockFailed
-    else
-        0;
     const block_gas_limit = childTestingBlockGasLimit(parent_block.header.gas_limit, rt.dev_runtime.config.block_gas_limit);
 
     const block_ctx = guillotine_mini.BlockContext{
@@ -4066,11 +4067,16 @@ fn handleTestingBuildBlockV1(
     else
         0;
     const blob_base_fee = blob_fee.blobBaseFeeAt(rt.hardfork_config, block_number, attrs.timestamp, excess_blob_gas);
+    const block_base_fee = if (hardfork.isAtLeast(.LONDON))
+        block_builder.expectedBaseFeePerGas(&parent_block.header) catch return error.BuildBlockFailed
+    else
+        0;
 
     const from_pool = items[2] == .null;
     switch (items[2]) {
         .null => {
-            const ready = try rt.pool.getReady(temp);
+            // Rank by the tip each transaction pays in the child block.
+            const ready = try rt.pool.getReadyAtBaseFee(temp, block_base_fee);
             for (ready) |pooled| {
                 try appendTestingBuildBlockTx(temp, pooled.raw, &raw_txs, &exec_txs, blob_base_fee);
             }
@@ -4086,10 +4092,6 @@ fn handleTestingBuildBlockV1(
 
     var recent_block_hashes: [256][32]u8 = undefined;
     const block_hashes = rt.recentBlockHashesFromTip(parent_hash, &recent_block_hashes) catch return error.BuildBlockFailed;
-    const block_base_fee = if (hardfork.isAtLeast(.LONDON))
-        block_builder.expectedBaseFeePerGas(&parent_block.header) catch return error.BuildBlockFailed
-    else
-        0;
     const block_gas_limit = childTestingBlockGasLimit(parent_block.header.gas_limit, rt.dev_runtime.config.block_gas_limit);
 
     const block_ctx = guillotine_mini.BlockContext{
@@ -5258,7 +5260,7 @@ fn parseSingleHexDataBytesArg(allocator: std.mem.Allocator, params: ?std.json.Va
 }
 
 fn clearLocalState(rt: *runtime_mod.NodeRuntime) void {
-    rt.historical_prestate_dirty = true;
+    rt.noteDevStateOverride();
     rt.state.journaled_state.account_cache.clear();
     rt.state.journaled_state.storage_cache.clear();
     rt.state.journaled_state.contract_cache.clear();

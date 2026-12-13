@@ -11,10 +11,10 @@
 //! when it changed, and `finishRound` deletes addresses that were not synced.
 //! Trie hashing drops to `O(k * log_16 N)` for `k` changed accounts.
 //!
-//! The cache diffs against the live state on every round instead of trusting
-//! mutation hooks, so snapshot reverts, reorgs, `anvil_set*`, state loads, and
-//! even a different `StateManager` can never leave a stale root. Any error
-//! inside a round invalidates the cache; the next round reseeds it.
+//! A caller with an uninterrupted journal can instead use a delta round:
+//! sync only changed leaves, remove explicit deletions and finishDelta.
+//! All other callers use full rounds, including after a rollback or switch
+//! of state. Any error inside a round invalidates the cache.
 
 const std = @import("std");
 const primitives = @import("primitives");
@@ -99,6 +99,23 @@ pub const AccountTrieCache = struct {
         self.round_synced += 1;
         try self.trie.put(&address.bytes, rlp);
         self.last_round_updates += 1;
+    }
+
+    /// Explicit deletion during a delta round. Transient writes may have
+    /// created and deleted an address that never appeared in the trie.
+    pub fn removeLeaf(self: *AccountTrieCache, address: primitives.Address) !void {
+        std.debug.assert(self.valid);
+        errdefer self.invalidate();
+        if (!self.leaves.remove(address)) return;
+        try self.trie.remove(&address.bytes);
+        self.last_round_removals += 1;
+    }
+
+    /// A delta deliberately omitted all untouched leaves. Never sweep them.
+    pub fn finishDelta(self: *AccountTrieCache) ![32]u8 {
+        std.debug.assert(self.valid);
+        errdefer self.invalidate();
+        return try self.trie.rootHash();
     }
 
     /// Delete leaves not synced this round and return the state root.

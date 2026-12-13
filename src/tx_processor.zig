@@ -9,6 +9,7 @@ const hardfork_schedule = @import("hardfork_schedule.zig");
 const evm_backend = @import("evm_backend.zig");
 const console_log = @import("console_log.zig");
 const precompile_compat = @import("precompile_compat.zig");
+const zevm_build_options = @import("zevm_build_options");
 const INTRINSIC_GAS: u64 = 21_000;
 const CALLDATA_ZERO_BYTE_GAS: u64 = 4;
 const CALLDATA_NONZERO_BYTE_GAS: u64 = 16;
@@ -1029,15 +1030,20 @@ fn isValidDelegationCode(code: []const u8) bool {
 /// exists and is empty (zero nonce, zero balance, no code) counts, as
 /// `account_exists` does in the execution specs.
 ///
-/// Without a fork backend the caches are the state, so presence in any of
-/// them is existence (the rule `deleteTouchedEmptyAccount` uses). With a fork
-/// backend a read caches accounts the remote state does not hold, so presence
-/// proves nothing and the EIP-161 non-empty rule decides.
+/// With a persistent state backend (for example `FlatDb`), the backend's
+/// three-way presence decides: an `.empty` account is in the state. Without a
+/// fork backend the caches are the state, so presence in any of them is
+/// existence (the rule `deleteTouchedEmptyAccount` uses). With a fork backend
+/// a read caches accounts the remote state does not hold, so presence proves
+/// nothing and the EIP-161 non-empty rule decides.
 fn authorityExistsInState(
     sm: *state_manager.StateManager,
     adapter: ?*host_adapter.HostAdapter,
     authority: primitives.Address,
 ) !bool {
+    if (!zevm_build_options.light_only_wasm and sm.hasBackend()) {
+        return (try sm.accountPresence(authority)) != .absent;
+    }
     const journal = &sm.journaled_state;
     if (journal.fork_backend == null) {
         if (journal.account_cache.has(authority) or

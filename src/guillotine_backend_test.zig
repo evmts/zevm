@@ -381,3 +381,147 @@ test "ReusableEvm matches guillotine-mini on EIP-7702 nested CALL gas and EXTCOD
     try std.testing.expectEqualSlices(u8, res_mini.output, res_guil.output);
     try std.testing.expectEqual(@as(u256, (0x42 << 8) | 23), std.mem.readInt(u256, res_guil.output[0..32], .big));
 }
+
+test "HostDatabase writeback tracks siblings, committed descendants, growth and transaction resets" {
+    const a = std.testing.allocator;
+    var sm = try state_manager.StateManager.init(a, null);
+    defer sm.deinit();
+    var adapter = host_adapter.HostAdapter{ .state = &sm };
+    var db = guillotine_backend.HostDatabase.init(a);
+    defer db.deinit();
+    const target = primitives.Address.fromU256(target_seed);
+    try sm.setStorage(target, 7, 13);
+    db.resetForTx(adapter.hostInterface(), .OSAKA, target, &.{});
+    const outer = try db.create_snapshot();
+    try std.testing.expectEqual(@as(u256, 13), try db.get_storage(target.bytes, 7));
+    try db.set_storage(target.bytes, 7, 16);
+    try db.set_storage(target.bytes, 7, 17);
+    try db.set_storage(target.bytes, 7, 17);
+    try std.testing.expectEqual(@as(u256, 13), try sm.getStorage(target, 7));
+    const child = try db.create_snapshot();
+    try std.testing.expectEqual(@as(u256, 17), try db.get_storage(target.bytes, 7));
+    try db.set_storage(target.bytes, 7, 18);
+    const grandchild = try db.create_snapshot();
+    try db.set_storage(target.bytes, 7, 19);
+    for (100..1100) |i| try db.set_storage(target.bytes, i, i);
+    try db.commit_snapshot(grandchild);
+    try std.testing.expectEqual(@as(u256, 19), try db.get_storage(target.bytes, 7));
+    try db.revert_to_snapshot(child);
+    try std.testing.expectEqual(@as(u256, 17), try db.get_storage(target.bytes, 7));
+    try std.testing.expectEqual(@as(u256, 0), try db.get_storage(target.bytes, 666));
+    const sibling = try db.create_snapshot();
+    try db.set_storage(target.bytes, 7, 21);
+    try db.set_storage(target.bytes, 8, 9);
+    try db.commit_snapshot(sibling);
+    try std.testing.expectEqual(@as(u256, 21), try db.get_storage(target.bytes, 7));
+    try db.set_storage(target.bytes, 7, 22);
+    try db.revert_to_snapshot(outer);
+    db.flushToHost();
+    try std.testing.expectEqual(@as(u256, 13), try sm.getStorage(target, 7));
+    try std.testing.expectEqual(@as(u256, 0), try sm.getStorage(target, 8));
+    try db.set_storage(target.bytes, 7, 0);
+    try db.set_storage(target.bytes, 8, 10);
+    db.flushToHost();
+    try std.testing.expectEqual(@as(u256, 0), try sm.getStorage(target, 7));
+    try std.testing.expectEqual(@as(u256, 10), try sm.getStorage(target, 8));
+    try sm.setStorage(target, 7, 99);
+    db.resetForTx(adapter.hostInterface(), .PRAGUE, target, &.{});
+    try std.testing.expectEqual(@as(u256, 99), try db.get_storage(target.bytes, 7));
+}
+
+test "HostDatabase restores previously unseen host slots across a reverted clear and rewrite" {
+    const a = std.testing.allocator;
+    var sm = try state_manager.StateManager.init(a, null);
+    defer sm.deinit();
+    var adapter = host_adapter.HostAdapter{ .state = &sm };
+    var db = guillotine_backend.HostDatabase.init(a);
+    defer db.deinit();
+    const target = primitives.Address.fromU256(target_seed);
+    try sm.setStorage(target, 2, 27);
+    try sm.setStorage(target, 3, 38);
+    db.resetForTx(adapter.hostInterface(), .OSAKA, target, &.{});
+    const parent = try db.create_snapshot();
+    try db.set_storage(target.bytes, 1, 11);
+    const nested = try db.create_snapshot();
+    try db.clear_account_storage(target.bytes);
+    try std.testing.expectEqual(@as(u256, 0), try db.get_storage(target.bytes, 1));
+    try db.set_storage(target.bytes, 2, 0);
+    try db.set_storage(target.bytes, 3, 5);
+    try db.revert_to_snapshot(nested);
+    try std.testing.expectEqual(@as(u256, 11), try db.get_storage(target.bytes, 1));
+    try std.testing.expectEqual(@as(u256, 27), try db.get_storage(target.bytes, 2));
+    // A new write after rollback must compare to 38, not to the cleared zero.
+    try db.set_storage(target.bytes, 3, 0);
+    try db.commit_snapshot(parent);
+    db.flushToHost();
+    try std.testing.expectEqual(@as(u256, 0), try sm.getStorage(target, 3));
+    try std.testing.expectEqual(@as(u256, 11), try sm.getStorage(target, 1));
+}
+
+test "ReusableEvm writeback preserves EIP-2200 restore refunds and EIP-2929 cold gas" {
+    const a = std.testing.allocator;
+    var sm = try state_manager.StateManager.init(a, null);
+    defer sm.deinit();
+    var adapter = host_adapter.HostAdapter{ .state = &sm };
+    var evm = guillotine_backend.ReusableEvm.init(a);
+    defer evm.deinit();
+    const to = primitives.Address.fromU256(target_seed);
+    // Store one into empty slot 0, read the dirty slot, restore zero and stop.
+    const code = [_]u8{ 0x60, 1, 0x5f, 0x55, 0x5f, 0x54, 0x50, 0x5f, 0x5f, 0x55, 0x00 };
+    try sm.setCode(to, &code);
+    for ([_]primitives.Hardfork{ .PRAGUE, .OSAKA, .PRAGUE }) |fork| {
+        var result = try evm.execute(a, testRequest(&adapter, fork, to, &code));
+        defer result.deinit(a);
+        try std.testing.expect(result.success);
+        try std.testing.expectEqual(@as(u64, 22100 + 100 + 100 + 13), call_gas - result.gas_left);
+        try std.testing.expectEqual(@as(u64, 19900), result.refund_counter);
+        try std.testing.expectEqual(@as(u256, 0), try sm.getStorage(to, 0));
+    }
+}
+
+test "HostDatabase presence index and dirty list survive nested snapshot permutations" {
+    const a = std.testing.allocator;
+    var sm = try state_manager.StateManager.init(a, null);
+    defer sm.deinit();
+    var adapter = host_adapter.HostAdapter{ .state = &sm };
+    var db = guillotine_backend.HostDatabase.init(a);
+    defer db.deinit();
+    const target = primitives.Address.fromU256(target_seed);
+    db.resetForTx(adapter.hostInterface(), .OSAKA, target, &.{});
+    for (0..256) |i| _ = try db.get_storage(target.bytes, i);
+    try std.testing.expectEqual(@as(usize, 0), db.dirty_slots.items.len);
+    var prng = std.Random.DefaultPrng.init(0xd1_2026);
+    const rng = prng.random();
+    var model = [_]u256{0} ** 16;
+    for (0..100) |_| {
+        const before = model;
+        const outer = try db.create_snapshot();
+        for (0..4) |_| {
+            const saved = model;
+            const inner = try db.create_snapshot();
+            if (rng.boolean()) {
+                try db.clear_account_storage(target.bytes);
+                @memset(&model, 0);
+            }
+            for (0..8) |_| {
+                const i = rng.uintLessThan(usize, model.len);
+                model[i] = rng.int(u4);
+                try db.set_storage(target.bytes, i, model[i]);
+            }
+            if (rng.boolean()) {
+                try db.revert_to_snapshot(inner);
+                model = saved;
+            } else try db.commit_snapshot(inner);
+        }
+        if (rng.boolean()) {
+            try db.revert_to_snapshot(outer);
+            model = before;
+        } else try db.commit_snapshot(outer);
+        try std.testing.expectEqual(!std.mem.allEqual(u256, &model, 0), try db.has_storage(target.bytes));
+        try std.testing.expect(!try db.has_storage(primitives.Address.fromU256(target_seed + 1).bytes));
+        try std.testing.expect(db.dirty_slots.items.len <= model.len);
+        for (model, 0..) |value, i| try std.testing.expectEqual(value, try db.get_storage(target.bytes, i));
+    }
+    db.flushToHost();
+    for (model, 0..) |value, i| try std.testing.expectEqual(value, try sm.getStorage(target, i));
+}

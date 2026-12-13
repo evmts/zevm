@@ -1839,6 +1839,7 @@ test "engine trie caches built on a fresh import state survive adoption and drop
     try expectEngineHeadMatches(&dst, &src, 2);
     try std.testing.expect(dst.engine_account_trie_cache.last_round_updates <= 8);
     try std.testing.expect(dst.engine_account_trie_cache.last_round_updates < leaf_count);
+    try std.testing.expect(dst.engine_account_trie_cache.round_synced < leaf_count);
     try std.testing.expect(dst.engine_storage_trie_cache.entries.get(large).?.valid);
 
     // A sibling of block 2 replays from block 1 and fails: the storage trie
@@ -1850,9 +1851,74 @@ test "engine trie caches built on a fresh import state survive adoption and drop
     const rejected = try dst.importEnginePayloadBlock(invalid, null);
     try std.testing.expectEqual(runtime.EnginePayloadImportStatus.invalid, rejected.status);
     try std.testing.expect(!dst.engine_storage_trie_cache.entries.get(large).?.valid);
+    try std.testing.expect(!dst.engine_account_trie_cache.valid);
 
     // The engine import state at block 2 still extends correctly.
     try importAndForkchoice(&dst, block_3);
     try expectEngineHeadMatches(&dst, &src, 3);
     try expectSameReceipts(&dst, &src, &tx_hashes);
+}
+
+fn siblingPayload(original: primitives.Block.Block, tag: []const u8) !primitives.Block.Block {
+    var sibling = original;
+    sibling.header.extra_data = tag;
+    sibling.hash = try block_builder.computeHeaderHashWithRequestsHash(
+        std.testing.allocator,
+        &sibling.header,
+        sibling.header.requests_hash,
+    );
+    return sibling;
+}
+
+test "engine reuses alternating non-head parents and drops checkpoints across state generations" {
+    const allocator = std.testing.allocator;
+    var src = try runtime.NodeRuntime.init(allocator, null);
+    defer src.deinit();
+    var tx_hashes: [6][32]u8 = undefined;
+    try mineEngineTestChain(&src, &tx_hashes);
+    var dst = try runtime.NodeRuntime.init(allocator, null);
+    defer dst.deinit();
+    for (1..4) |n| try importAndForkchoice(&dst, (try src.blockchain.getBlockByNumber(n)).?);
+    const second = (try src.blockchain.getBlockByNumber(2)).?;
+    const third = (try src.blockchain.getBlockByNumber(3)).?;
+    const valid = runtime.EnginePayloadImportStatus.valid;
+
+    // Both parents are behind the canonical head. The second miss can extend
+    // the first checkpoint. Neither repeated sibling may execute an ancestor.
+    const a = try siblingPayload(second, "a");
+    const b = try siblingPayload(third, "b");
+    try std.testing.expectEqual(valid, (try dst.importEnginePayloadBlock(a, null)).status);
+    try std.testing.expectEqual(valid, (try dst.importEnginePayloadBlock(b, null)).status);
+    try std.testing.expectEqual(@as(u64, 2), dst.engine_parents.replayed_blocks);
+    try std.testing.expectEqual(@as(u64, 1), dst.engine_import_genesis_replays);
+    const hits = dst.engine_parents.hits;
+    var bad = second;
+    bad.header.state_root[0] ^= 1;
+    bad = try siblingPayload(bad, "bad");
+    const rejected_sibling = try dst.importEnginePayloadBlock(bad, null);
+    try std.testing.expectEqual(runtime.EnginePayloadImportStatus.invalid, rejected_sibling.status);
+    const c = try siblingPayload(second, "c");
+    const d = try siblingPayload(third, "d");
+    try std.testing.expectEqual(valid, (try dst.importEnginePayloadBlock(c, null)).status);
+    try std.testing.expectEqual(valid, (try dst.importEnginePayloadBlock(d, null)).status);
+    try std.testing.expectEqual(hits + 3, dst.engine_parents.hits);
+    try std.testing.expectEqual(@as(u64, 2), dst.engine_parents.replayed_blocks);
+    try expectEngineHeadMatches(&dst, &src, 3);
+    try expectSameReceipts(&dst, &src, &tx_hashes);
+
+    const snap = try dst.snapshot();
+    try std.testing.expect(dst.engine_parents.entries[0] == null);
+    const e = try siblingPayload(second, "e");
+    try std.testing.expectEqual(valid, (try dst.importEnginePayloadBlock(e, null)).status);
+    try std.testing.expectEqual(@as(u64, 3), dst.engine_parents.replayed_blocks);
+    try std.testing.expect(try dst.revertToSnapshot(snap));
+    try std.testing.expect(dst.engine_parents.entries[0] == null);
+    const f = try siblingPayload(second, "f");
+    try std.testing.expectEqual(valid, (try dst.importEnginePayloadBlock(f, null)).status);
+    try dst.setBalance(genesis.DEV_ACCOUNTS[0].address, 42);
+    try std.testing.expect(dst.engine_parents.entries[0] == null);
+    const g = try siblingPayload(second, "g");
+    try std.testing.expectEqual(valid, (try dst.importEnginePayloadBlock(g, null)).status);
+    try dst.reset(.keep_current);
+    try std.testing.expect(dst.engine_parents.entries[0] == null);
 }

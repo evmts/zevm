@@ -651,6 +651,84 @@ pub const EnginePayloadJob = struct {
     }
 };
 
+/// Two immutable replay checkpoints retain both sides of an alternating fork.
+/// Only in-memory Engine API imports use these. No observers, borrowed code,
+/// receipt indexes or mutable state escape from a retained checkpoint.
+const EngineParents = struct {
+    const Entry = struct {
+        hash: [32]u8,
+        generation: u64,
+        state: state_manager.StateManager,
+    };
+    entries: [2]?Entry = .{ null, null },
+    generation: u64 = 0,
+    genesis_digest: ?[32]u8 = null,
+    hits: u64 = 0,
+    replayed_blocks: u64 = 0,
+
+    fn clear(self: *EngineParents) void {
+        for (&self.entries) |*slot| {
+            if (slot.*) |*entry| entry.state.deinit();
+            slot.* = null;
+        }
+        self.generation +%= 1;
+        self.genesis_digest = null;
+    }
+
+    fn checkGenesis(self: *EngineParents, bytes: []const u8) void {
+        var digest: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(bytes, &digest, .{});
+        if (self.genesis_digest) |previous| {
+            if (!std.mem.eql(u8, &digest, &previous)) self.clear();
+        }
+        self.genesis_digest = digest;
+    }
+
+    fn find(self: *EngineParents, hash: [32]u8) ?*state_manager.StateManager {
+        for (&self.entries, 0..) |*slot, i| {
+            const entry = &(slot.* orelse continue);
+            if (entry.generation != self.generation or !std.mem.eql(u8, &hash, &entry.hash)) continue;
+            if (i != 0) std.mem.swap(?Entry, &self.entries[0], slot);
+            self.hits +|= 1;
+            return &self.entries[0].?.state;
+        }
+        return null;
+    }
+
+    /// Estimated size of a fresh overlay copy, allowing for hash table slack,
+    /// nested slot maps and code bytes. Never retain oversized parents.
+    fn fits(state: *state_manager.StateManager) bool {
+        const journal = &state.journaled_state;
+        const limit = 48 * 1024 * 1024;
+        var bytes: usize = @as(usize, journal.account_cache.cache.count()) *| 384;
+        bytes +|= @as(usize, journal.cleared_storage_accounts.map.count()) *| 64;
+        if (comptime state_manager.state_backend_enabled) {
+            bytes +|= @as(usize, journal.deleted_accounts.map.count()) *| 64;
+        }
+        var code = journal.contract_cache.cache.valueIterator();
+        while (code.next()) |value| bytes +|= value.len +| 256;
+        var storage = journal.storage_cache.cache.valueIterator();
+        while (storage.next()) |slots| bytes +|= 1024 +| @as(usize, slots.count()) *| 192;
+        return bytes <= limit;
+    }
+
+    fn remember(
+        self: *EngineParents,
+        allocator: std.mem.Allocator,
+        hash: [32]u8,
+        state: *state_manager.StateManager,
+    ) void {
+        std.debug.assert(state.journaled_state.fork_backend == null);
+        std.debug.assert(state.journaled_state.storage_cache.observer == null);
+        if (!fits(state)) return;
+        if (self.entries[1]) |*old| old.state.deinit();
+        self.entries[1] = null;
+        const copy = NodeRuntime.copyOverlay(allocator, state) catch return;
+        self.entries[1] = self.entries[0];
+        self.entries[0] = .{ .hash = hash, .generation = self.generation, .state = copy };
+    }
+};
+
 const QueryIndexSnapshot = struct {
     blockchain: blockchain_mod.Blockchain,
     owned_block_bodies: std.ArrayList(chain_import.OwnedBlockBody),
@@ -1008,6 +1086,7 @@ pub const NodeRuntime = struct {
     /// from genesis because neither the engine import state nor the canonical
     /// head state was at the parent.
     engine_import_genesis_replays: u64 = 0,
+    engine_parents: EngineParents = .{},
     // Dev state overrides are outside the transaction stream. Retain the
     // pre-block state at each override boundary so tracing can replay it.
     historical_prestate_dirty: bool = false,
@@ -2266,12 +2345,30 @@ pub const NodeRuntime = struct {
         const journal = &state.journaled_state;
         var copy = try state_manager.StateManager.init(allocator, journal.fork_backend);
         errdefer copy.deinit();
+        const target = &copy.journaled_state;
+        try target.account_cache.cache.ensureTotalCapacity(journal.account_cache.cache.count());
+        try target.contract_cache.cache.ensureTotalCapacity(journal.contract_cache.cache.count());
+        var cleared = state.clearedStorageAccounts();
+        while (cleared.next()) |address| try target.cleared_storage_accounts.mark(address.*);
+        if (comptime state_manager.state_backend_enabled) {
+            var deleted = state.deletedAccounts();
+            while (deleted.next()) |address| try target.deleted_accounts.mark(address.*);
+        }
         var accounts = state.accountIterator();
         while (accounts.next()) |account| try copy.journaled_state.putAccount(account.key_ptr.*, account.value_ptr.*);
         var code = journal.contract_cache.cache.iterator();
-        while (code.next()) |item| try copy.setCode(item.key_ptr.*, item.value_ptr.*);
+        while (code.next()) |item| {
+            try copy.setCode(item.key_ptr.*, item.value_ptr.*);
+            if (journal.contract_cache.cached_code_hashes.get(item.key_ptr.*)) |hash| {
+                try target.contract_cache.cached_code_hashes.put(item.key_ptr.*, hash);
+            }
+        }
         var storage = journal.storage_cache.cache.iterator();
         while (storage.next()) |item| {
+            // An empty storage map still contributes a leaf to the account trie.
+            const empty = std.AutoHashMap(u256, u256).init(allocator);
+            try target.storage_cache.cache.put(item.key_ptr.*, empty);
+            try target.storage_cache.cache.getPtr(item.key_ptr.*).?.ensureTotalCapacity(item.value_ptr.count());
             var slots = item.value_ptr.iterator();
             while (slots.next()) |slot| try copy.setStorage(item.key_ptr.*, slot.key_ptr.*, slot.value_ptr.*);
         }
@@ -2397,6 +2494,17 @@ pub const NodeRuntime = struct {
         return entry;
     }
 
+    /// Base fee of the block `coordinator` mines next, including the
+    /// `setNextBlockBaseFeePerGas` override, so pool selection ranks
+    /// transactions by the tip they pay in that block.
+    fn nextMinedBlockBaseFee(self: *NodeRuntime, coordinator: *const mining_coordinator.MiningCoordinator) u256 {
+        const options = mining_coordinator.MiningBlockOptions{ .dev_runtime = &self.dev_runtime };
+        return block_builder.blockContextWithEnvironmentOverrides(
+            &self.dev_runtime,
+            coordinator.blockContext(options),
+        ).block_base_fee;
+    }
+
     pub fn mineBlocks(self: *NodeRuntime, count: u64, interval: u64) !void {
         self.runtime_mutex.lock();
         defer self.runtime_mutex.unlock();
@@ -2426,7 +2534,7 @@ pub const NodeRuntime = struct {
                 coordinator.current_timestamp = std.math.add(u64, coordinator.current_timestamp, interval - 1) catch return error.InvalidParams;
             }
 
-            const ready = try self.pool.getReady(self.allocator);
+            const ready = try self.pool.getReadyAtBaseFee(self.allocator, self.nextMinedBlockBaseFee(&coordinator));
             defer self.allocator.free(ready);
 
             // Decoded access/authorization lists live until this block is built;
@@ -2892,6 +3000,7 @@ pub const NodeRuntime = struct {
     }
 
     fn clearEngineImportState(self: *NodeRuntime) void {
+        self.engine_parents.clear();
         self.releaseEngineImportState();
         self.engine_storage_trie_cache.invalidateAll();
         self.engine_account_trie_cache.invalidate();
@@ -2923,8 +3032,8 @@ pub const NodeRuntime = struct {
     /// becomes the engine import state if its payload is valid, so its block
     /// builds the caches the next payload reuses. The storage trie cache
     /// follows one state through its observer, so entries for the previous
-    /// import state go first. The account trie cache diffs against whatever
-    /// state it syncs and needs no reset.
+    /// import state go first. Seed the account trie from the new state before
+    /// allowing subsequent blocks to apply journal deltas.
     fn attachEngineTrieCaches(
         self: *NodeRuntime,
         state: *state_manager.StateManager,
@@ -2932,6 +3041,7 @@ pub const NodeRuntime = struct {
     ) void {
         std.debug.assert(state.journaled_state.storage_cache.observer == null);
         self.engine_storage_trie_cache.invalidateAll();
+        self.engine_account_trie_cache.invalidate();
         state.journaled_state.storage_cache.observer = self.engine_storage_trie_cache.observer();
         caches.storage_trie_cache = self.engine_storage_trie_cache;
     }
@@ -2943,6 +3053,7 @@ pub const NodeRuntime = struct {
         if (state.journaled_state.storage_cache.observer != null) {
             state.journaled_state.storage_cache.observer = null;
             self.engine_storage_trie_cache.invalidateAll();
+            self.engine_account_trie_cache.invalidate();
         }
         state.deinit();
     }
@@ -3615,6 +3726,14 @@ pub const NodeRuntime = struct {
         return try recentLocalBlockHashes(&self.blockchain, tip_hash, out);
     }
 
+    /// A dev edit (including loading an empty dump) breaks the continuity of
+    /// states derived from the block stream.
+    pub fn noteDevStateOverride(self: *NodeRuntime) void {
+        self.historical_prestate_dirty = true;
+        self.invalidateDiskAccountTracking();
+        self.clearEngineImportState();
+    }
+
     pub fn setBalance(self: *NodeRuntime, address: primitives.Address, balance: u256) !void {
         const old = if (self.event_hub != null) try self.getBalance(address) else null;
         while (true) {
@@ -3625,9 +3744,7 @@ pub const NodeRuntime = struct {
                 },
                 else => return err,
             };
-            self.historical_prestate_dirty = true;
-            self.invalidateDiskAccountTracking();
-            self.clearEngineImportState();
+            self.noteDevStateOverride();
             if (old) |before| {
                 if (before != balance) self.emitExEx(.{ .state_change = .{ .address = address.bytes, .field = .balance, .old_u256 = before, .new_u256 = balance } });
             }
@@ -3645,9 +3762,7 @@ pub const NodeRuntime = struct {
                 },
                 else => return err,
             };
-            self.historical_prestate_dirty = true;
-            self.invalidateDiskAccountTracking();
-            self.clearEngineImportState();
+            self.noteDevStateOverride();
             if (old) |before| {
                 if (before != nonce) self.emitExEx(.{ .state_change = .{ .address = address.bytes, .field = .nonce, .old_u256 = before, .new_u256 = nonce } });
             }
@@ -3659,9 +3774,7 @@ pub const NodeRuntime = struct {
         const old = if (self.event_hub != null) try self.allocator.dupe(u8, try self.getCode(address)) else null;
         defer if (old) |before| self.allocator.free(before);
         try self.state.setCode(address, code);
-        self.historical_prestate_dirty = true;
-        self.invalidateDiskAccountTracking();
-        self.clearEngineImportState();
+        self.noteDevStateOverride();
         if (old) |before| {
             const current = try self.getCode(address);
             if (!std.mem.eql(u8, before, current)) self.emitExEx(.{ .state_change = .{ .address = address.bytes, .field = .code, .old_bytes = before, .new_bytes = @constCast(current) } });
@@ -3671,9 +3784,7 @@ pub const NodeRuntime = struct {
     pub fn setStorage(self: *NodeRuntime, address: primitives.Address, slot: u256, value: u256) !void {
         const old = if (self.event_hub != null) try self.getStorage(address, slot) else null;
         try self.state.setStorage(address, slot, value);
-        self.historical_prestate_dirty = true;
-        self.invalidateDiskAccountTracking();
-        self.clearEngineImportState();
+        self.noteDevStateOverride();
         if (old) |before| {
             if (before != value) self.emitExEx(.{ .state_change = .{ .address = address.bytes, .field = .storage, .old_u256 = before, .new_u256 = value, .storage_slot = slot } });
         }
@@ -3756,6 +3867,7 @@ pub const NodeRuntime = struct {
             .auto_impersonate_account = self.auto_impersonate_account,
         });
 
+        self.engine_parents.clear();
         self.emitExEx(.{ .snapshot_created = .{ .snapshot_id = snapshot_id, .block_number = self.head_block_number } });
         return snapshot_id;
     }
@@ -4421,20 +4533,40 @@ pub const NodeRuntime = struct {
 
     pub fn replayStateToBlockHash(self: *NodeRuntime, block_hash: [32]u8) !state_manager.StateManager {
         if (self.fork_backend != null) return error.HistoricalStateUnavailable;
-        return self.replayBlockPath(block_hash, false);
+        return self.replayBlockPath(block_hash, .read, null);
+    }
+
+    fn replayEngineParent(self: *NodeRuntime, hash: [32]u8) !state_manager.StateManager {
+        if (self.fork_backend != null) return error.HistoricalStateUnavailable;
+        // Compare the very bytes parsed on a miss. Edits of equal size and
+        // file I/O errors must remain observable on repeated engine replays.
+        const bytes = if (self.genesis_alloc_path) |path|
+            try std.fs.cwd().readFileAlloc(self.allocator, path, genesis_alloc.max_file_bytes)
+        else
+            null;
+        defer if (bytes) |data| self.allocator.free(data);
+        if (bytes) |data| self.engine_parents.checkGenesis(data);
+        return self.replayBlockPath(hash, .engine, bytes);
     }
 
     fn replayBlockPath(
         self: *NodeRuntime,
         block_hash: [32]u8,
-        for_trace: bool,
+        mode: enum { read, trace, engine },
+        genesis_bytes: ?[]const u8,
     ) !state_manager.StateManager {
+        const for_trace = mode == .trace;
         var path = std.ArrayList(primitives.Block.Block){};
         defer path.deinit(self.allocator);
 
         var checkpoint_state: ?*state_manager.StateManager = null;
         var cursor = self.blockchain.getBlockLocal(block_hash) orelse return error.ImportedBlockMissing;
-        while (cursor.header.number > self.chain_base_number) {
+        while (true) {
+            if (mode == .engine) {
+                checkpoint_state = self.engine_parents.find(cursor.hash);
+                if (checkpoint_state != null) break;
+            }
+            if (cursor.header.number <= self.chain_base_number) break;
             try path.append(self.allocator, cursor);
             if (for_trace) {
                 checkpoint_state = self.historical_prestates.getPtr(cursor.hash);
@@ -4443,10 +4575,16 @@ pub const NodeRuntime = struct {
             cursor = self.blockchain.getBlockLocal(cursor.header.parent_hash) orelse return error.MissingParentBlock;
         }
 
+        if (mode == .engine and checkpoint_state == null) self.engine_import_genesis_replays +|= 1;
         var historical = if (checkpoint_state) |state|
             try copyOverlay(self.allocator, state)
-        else
-            try self.initReplayStateWithBackend(if (for_trace) self.fork_backend else null);
+        else if (genesis_bytes) |bytes| seed: {
+            var seed_state = try state_manager.StateManager.init(self.allocator, null);
+            errdefer seed_state.deinit();
+            var loaded = try genesis_alloc.loadGenesisJson(self.allocator, &seed_state, bytes);
+            loaded.deinit(self.allocator);
+            break :seed seed_state;
+        } else try self.initReplayStateWithBackend(if (for_trace) self.fork_backend else null);
         errdefer historical.deinit();
 
         var receipt_index = receipt_index_mod.ReceiptIndex.init(self.allocator);
@@ -4455,6 +4593,9 @@ pub const NodeRuntime = struct {
         defer log_index.deinit(self.allocator);
 
         var options = self.replayMaterializeOptions();
+        // Parent reconstruction needs post-state only. The actual candidate
+        // still undergoes strict receipt, bloom and state-root validation.
+        if (mode == .engine) options.replay_only = true;
         if (for_trace) {
             options.replay_only = true;
             options.source_receipts = &self.receipt_index;
@@ -4475,6 +4616,10 @@ pub const NodeRuntime = struct {
                 path.items[index],
                 options,
             );
+            if (mode == .engine) self.engine_parents.replayed_blocks +|= 1;
+        }
+        if (mode == .engine and (checkpoint_state == null or path.items.len != 0)) {
+            self.engine_parents.remember(self.allocator, block_hash, &historical);
         }
 
         return historical;
@@ -4512,8 +4657,8 @@ pub const NodeRuntime = struct {
                     break :blk sm;
                 }
             }
-            break :blk try self.replayBlockPath(block.header.parent_hash, true);
-        } else try self.replayBlockPath(block.header.parent_hash, true);
+            break :blk try self.replayBlockPath(block.header.parent_hash, .trace, null);
+        } else try self.replayBlockPath(block.header.parent_hash, .trace, null);
         defer {
             historical.detachBackend();
             historical.deinit();
@@ -4674,6 +4819,9 @@ pub const NodeRuntime = struct {
                 block,
                 options,
             );
+            // The first block seeded the trie from this extension's state.
+            // No unrelated mutation is possible until this loop finishes.
+            options.continuous_account_trie = true;
         }
 
         self.state.commit();
@@ -4800,7 +4948,11 @@ pub const NodeRuntime = struct {
         var replayed_state: ?state_manager.StateManager = null;
         defer if (replayed_state) |*state| self.discardFreshEngineState(state);
         var checkpointed_import_state = false;
-        defer if (checkpointed_import_state) self.engine_import_state.?.revert();
+        defer if (checkpointed_import_state) {
+            self.engine_import_state.?.revert();
+            // A rejected payload may already have computed its post-state root.
+            self.engine_account_trie_cache.invalidate();
+        };
         var temp_receipt_index = receipt_index_mod.ReceiptIndex.init(self.allocator);
         defer temp_receipt_index.deinit(self.allocator);
         var temp_log_index = log_index_mod.LogIndex.init();
@@ -4860,8 +5012,7 @@ pub const NodeRuntime = struct {
             // the parent is usually the canonical head `state` already holds.
             replayed_state = try self.copyCanonicalHeadState(parent.hash);
             if (replayed_state == null) {
-                self.engine_import_genesis_replays += 1;
-                replayed_state = try self.replayStateToBlockHash(parent.hash);
+                replayed_state = try self.replayEngineParent(parent.hash);
             }
             self.attachEngineTrieCaches(&replayed_state.?, &state_root_caches);
             break :blk &replayed_state.?;
@@ -4905,6 +5056,7 @@ pub const NodeRuntime = struct {
                 .reusable_evm = &self.reusable_evm,
                 .pq_precompiles = self.post_quantum.enable_pq_precompiles,
                 .state_root_caches = state_root_caches,
+                .continuous_account_trie = checkpointed_import_state,
                 .capture = &captured,
                 .precomputed_recent_hashes = precomputed_recent_hashes,
                 .prewarm_target = if (comptime light_only_build) {} else if (using_full) &prewarm_target else null,
@@ -6043,6 +6195,9 @@ const MaterializeImportedBlockOptions = struct {
     /// Incremental trie caches for `sm`. The storage trie cache must be the
     /// observer attached to `sm`'s storage cache.
     state_root_caches: block_builder.StateRootCaches = .{},
+    /// Caller guarantees this trie covers the exact pre-block state and
+    /// will invalidate it if execution or a later persistence step fails.
+    continuous_account_trie: bool = false,
     /// When set, the block's receipts and post-state diff move here and the
     /// receipt and log indexes stay untouched.
     capture: ?*engine_pending.CapturedBlock = null,
@@ -6430,6 +6585,8 @@ fn materializeImportedBlock(
     const t_sr = if (active_prof != null) telemetry.nowNs() else 0;
     const state_root = if (!zevm_build_options.light_only_wasm and options.state_root_hook != null)
         try options.state_root_hook.?.compute(options.state_root_hook.?.ctx, allocator, sm)
+    else if (options.continuous_account_trie)
+        try block_builder.computeJournaledStateRoot(allocator, sm, options.state_root_caches, journal_marks)
     else
         try block_builder.computeStateRootWithCaches(allocator, sm, options.state_root_caches);
     if (active_prof) |p| {
@@ -7421,4 +7578,34 @@ test "light sync cancellation flag short-circuits startup sync before network wo
     // so deinit can join the light-sync thread promptly.
     rt.light_sync_stop_requested.store(true, .seq_cst);
     try std.testing.expectError(error.Canceled, rt.runLightStartupSyncDetached());
+}
+
+test "engine parent eviction preserves the recently used overlay and rejects same-size genesis edits" {
+    const allocator = std.testing.allocator;
+    var state = try state_manager.StateManager.init(allocator, null);
+    defer state.deinit();
+    var parents = EngineParents{};
+    defer parents.clear();
+    const a = [_]u8{1} ** 32;
+    const b = [_]u8{2} ** 32;
+    const c = [_]u8{3} ** 32;
+    const address = primitives.Address{ .bytes = [_]u8{1} ** 20 };
+
+    parents.checkGenesis("abc");
+    try state.setCode(address, &.{1});
+    try state.setStorage(address, 0, 1);
+    parents.remember(allocator, a, &state);
+    try state.setCode(address, &.{2});
+    try state.setStorage(address, 0, 2);
+    parents.remember(allocator, b, &state);
+    const first = parents.find(a) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualSlices(u8, &.{1}, try first.getCode(address));
+    try std.testing.expectEqual(@as(u256, 1), try first.getStorage(address, 0));
+    parents.remember(allocator, c, &state);
+    try std.testing.expect(parents.find(b) == null);
+    parents.checkGenesis("abc");
+    try std.testing.expect(parents.find(a) != null);
+    parents.checkGenesis("def");
+    try std.testing.expect(parents.find(a) == null);
+    try std.testing.expect(parents.find(c) == null);
 }
