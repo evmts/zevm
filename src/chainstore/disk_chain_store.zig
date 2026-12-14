@@ -125,6 +125,7 @@ pub const DiskChainStore = struct {
         }
     }
 
+    /// Safe is the complete current value. Only finalized has ratchet semantics.
     pub fn setForkchoice(
         self: *DiskChainStore,
         head: BlockPointer,
@@ -144,6 +145,9 @@ pub const DiskChainStore = struct {
             safe_bytes = encodePointer(s);
             ops[count] = .{ .column = .meta, .key = meta_safe, .value = &safe_bytes };
             count += 1;
+        } else if (self.safe != null) {
+            ops[count] = .{ .column = .meta, .key = meta_safe, .value = null };
+            count += 1;
         }
         var fin_bytes: [40]u8 = undefined;
         if (finalized) |f| {
@@ -153,7 +157,7 @@ pub const DiskChainStore = struct {
         }
         try self.kv.write(ops[0..count], durable);
         self.head = head;
-        if (safe) |s| self.safe = s;
+        self.safe = safe;
         if (finalized) |f| self.finalized = f;
     }
 
@@ -225,11 +229,11 @@ pub const DiskChainStore = struct {
 
         const head_v = try arena.dupe(u8, &encodePointer(new_head));
         try ops.append(arena, .{ .column = .meta, .key = meta_head, .value = head_v });
-        const clear_stale_safe = safe == null and self.safe != null and self.safe.?.number > new_head.number;
+        // The caller has resolved the surviving safe pointer against the new branch.
         if (safe) |s| {
             const safe_v = try arena.dupe(u8, &encodePointer(s));
             try ops.append(arena, .{ .column = .meta, .key = meta_safe, .value = safe_v });
-        } else if (clear_stale_safe) {
+        } else if (self.safe != null) {
             try ops.append(arena, .{ .column = .meta, .key = meta_safe, .value = null });
         }
         if (finalized) |f| {
@@ -239,11 +243,7 @@ pub const DiskChainStore = struct {
 
         try self.kv.write(ops.items, durable);
         self.head = new_head;
-        if (safe) |s| {
-            self.safe = s;
-        } else if (clear_stale_safe) {
-            self.safe = null;
-        }
+        self.safe = safe;
         if (finalized) |f| self.finalized = f;
     }
 
@@ -579,4 +579,29 @@ test "snap header keeps body and receipts unavailable until backfill" {
     try std.testing.expectEqualStrings("body", out.items);
     try std.testing.expect(try store.getReceipts(1, hash, &out, a));
     try std.testing.expectEqualStrings("receipts", out.items);
+}
+
+test "sibling reorg clears disconnected safe pointer with no finalized fallback" {
+    const a = std.testing.allocator;
+    var mem = kv_mod.MemKv.init(a);
+    defer mem.deinit();
+    var store = try DiskChainStore.open(a, mem.backend());
+    defer store.deinit();
+    const before = BlockPointer{ .number = 1, .hash = [_]u8{1} ** 32 };
+    const after = BlockPointer{ .number = 1, .hash = [_]u8{2} ** 32 };
+    try store.setForkchoice(before, before, null, true);
+    try store.promoteCanonicalChain(&.{.{ .number = 1, .hash = after.hash }}, &.{}, 1, after, null, null, true);
+    try std.testing.expect(store.safe == null);
+    var reopened = try DiskChainStore.open(a, mem.backend());
+    defer reopened.deinit();
+    try std.testing.expect(reopened.safe == null);
+    try std.testing.expectEqual(after.hash, (try reopened.getCanonicalHash(1)).?);
+
+    // A subsequent explicit zero safe hash clears the pointer even without a reorg.
+    try reopened.setForkchoice(after, after, after, true);
+    try reopened.setForkchoice(after, null, null, true);
+    var cleared = try DiskChainStore.open(a, mem.backend());
+    defer cleared.deinit();
+    try std.testing.expect(cleared.safe == null);
+    try std.testing.expectEqual(after, cleared.finalized.?);
 }
