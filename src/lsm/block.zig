@@ -235,16 +235,15 @@ pub const View = struct {
     }
 
     fn at(self: View, restart: usize) !Cursor {
-        const offset = try load(u32, self.restarts[restart * 4 ..]);
+        const offset = std.mem.readInt(u32, self.restarts[restart * 4 ..][0..4], .little);
         if (offset >= self.entries.len) return error.Corrupt;
         return .{ .entries = self.entries, .pos = offset };
     }
 
-    /// Cursor whose next entry is the first with key >= `target`.
-    pub fn seek(self: View, target: []const u8) !Cursor {
+    fn seekRestartCursor(self: View, target: []const u8) !?Cursor {
         var low: usize = 0;
         var high: usize = self.restarts.len / 4;
-        if (high == 0) return .{};
+        if (high == 0) return null;
         // Restarts below `low` start before `target`; those from `high` on do not.
         while (low < high) {
             const mid = low + (high - low) / 2;
@@ -252,7 +251,12 @@ pub const View = struct {
             const entry = try probe.next() orelse return error.Corrupt;
             if (order(entry.key, target) == .lt) low = mid + 1 else high = mid;
         }
-        var cursor = try self.at(low -| 1);
+        return try self.at(low -| 1);
+    }
+
+    /// Cursor whose next entry is the first with key >= `target`.
+    pub fn seek(self: View, target: []const u8) !Cursor {
+        var cursor = (try self.seekRestartCursor(target)) orelse return .{};
         while (true) {
             const before = cursor.pos;
             const entry = try cursor.next() orelse return cursor;
@@ -260,6 +264,37 @@ pub const View = struct {
             cursor.pos = before;
             return cursor;
         }
+    }
+
+    /// Returns the first entry with `key >= target` directly (no cursor rewind
+    /// or duplicate `EntryHeader` decode). Used for index-block lookups.
+    pub fn lowerBoundEntry(self: View, target: []const u8) !?Entry {
+        var cursor = (try self.seekRestartCursor(target)) orelse return null;
+        while (try cursor.next()) |entry| {
+            if (order(entry.key, target) != .lt) return entry;
+        }
+        return null;
+    }
+
+    pub const FindResult = union(enum) {
+        found: Entry,
+        missing,
+        past_end,
+    };
+
+    /// Searches a data block in one pass without cursor rewind or redundant
+    /// key equality re-check. Returns `.past_end` when every entry is `< target`
+    /// so `Table.getCovered` can flag an index/data mismatch as `error.Corrupt`.
+    pub fn findExact(self: View, target: []const u8) !FindResult {
+        var cursor = (try self.seekRestartCursor(target)) orelse return .past_end;
+        while (try cursor.next()) |entry| {
+            switch (order(entry.key, target)) {
+                .lt => continue,
+                .eq => return .{ .found = entry },
+                .gt => return .missing,
+            }
+        }
+        return .past_end;
     }
 };
 

@@ -197,7 +197,20 @@ pub const Table = struct {
     /// Looks `key` up directly using lazily pinned index blocks (zero `RunIterator`
     /// allocation and zero index-block cache-lock overhead on warm lookups).
     pub fn get(self: *const Table, cache: *block_cache.BlockCache, key: []const u8, hash: u64, out: Sink) !Lookup {
-        if (!self.covers(key) or !bloom.mayContainFast(self.filter.payload(), self.filter_blocked_count, hash)) {
+        if (!self.covers(key)) return .missing;
+        return self.getCovered(cache, key, hash, out);
+    }
+
+    /// Fast-path lookup when the caller already verified `self.min <= key <= self.max`
+    /// (e.g., `Version.get` on sorted non-overlapping levels 1..4).
+    pub fn getCovered(
+        self: *const Table,
+        cache: *block_cache.BlockCache,
+        key: []const u8,
+        hash: u64,
+        out: Sink,
+    ) !Lookup {
+        if (!bloom.mayContainFast(self.filter.payload(), self.filter_blocked_count, hash)) {
             return .missing;
         }
         const slot_idx = if (self.index_slots.len == 1) 0 else lowerBoundSlot(self.index_slots, key);
@@ -205,15 +218,16 @@ pub const Table = struct {
         const idx_ref = try self.acquireIndexBlock(&self.index_slots[slot_idx], cache);
         defer if (idx_ref.owned) idx_ref.blk.release();
         const idx_view = try block.View.init(idx_ref.blk.payload());
-        var idx_cur = try idx_view.seek(key);
-        const data_entry = try idx_cur.next() orelse return error.Corrupt;
+        const data_entry = try idx_view.lowerBoundEntry(key) orelse return error.Corrupt;
         const data_handle = try block.load(block.Handle, data_entry.value orelse "");
         const data_blk = try self.readHandle(cache, data_handle);
         defer data_blk.release();
         const data_view = try block.View.init(data_blk.payload());
-        var data_cur = try data_view.seek(key);
-        const entry = try data_cur.next() orelse return error.Corrupt;
-        if (!std.mem.eql(u8, entry.key, key)) return .missing;
+        const entry = switch (try data_view.findExact(key)) {
+            .found => |e| e,
+            .missing => return .missing,
+            .past_end => return error.Corrupt,
+        };
         try out.set(entry.value orelse return .deleted);
         return .found;
     }
