@@ -184,14 +184,18 @@ pub const LayerTree = struct {
 
     /// Applies a plan from `planAdvance`. Cannot fail.
     pub fn applyAdvance(self: *LayerTree, plan: AdvancePlan) void {
-        for (plan.doomed) |h| {
-            if (self.layers.fetchRemove(h)) |removed| {
-                self.total_bytes -= removed.value.approx_bytes;
-                removed.value.deinit();
-                self.allocator.destroy(removed.value);
-            }
-        }
+        for (plan.doomed) |h| self.removeLayer(h);
         self.persisted = plan.marker;
+    }
+
+    /// Remove a failed insertion or a layer already scheduled for pruning.
+    /// The caller must leave no surviving children referencing this layer.
+    pub fn removeLayer(self: *LayerTree, hash: [32]u8) void {
+        if (self.layers.fetchRemove(hash)) |removed| {
+            self.total_bytes -= removed.value.approx_bytes;
+            removed.value.deinit();
+            self.allocator.destroy(removed.value);
+        }
     }
 
     fn descendsFrom(self: *const LayerTree, candidate: [32]u8, ancestor: [32]u8) bool {

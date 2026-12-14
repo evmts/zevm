@@ -95,22 +95,29 @@ pub fn commitPreparedLayer(
     layer: flat_layer.BlockLayer,
     expected_state_root: ?[32]u8,
 ) ![32]u8 {
+    _ = try stageLayer(db, layer, expected_state_root);
+    sm.resetOverlay();
+    return layer.state_root;
+}
+
+/// Consumes the layer and reports whether this call added it to the tree.
+/// A duplicate belongs to the earlier caller and must survive a failed retry.
+pub fn stageLayer(
+    db: *flat_db.FlatDb,
+    layer: flat_layer.BlockLayer,
+    expected_state_root: ?[32]u8,
+) !bool {
     var owned = layer;
     errdefer owned.deinit();
     if (expected_state_root) |expected| {
         if (!std.mem.eql(u8, &owned.state_root, &expected)) return error.InvalidStateRoot;
     }
-    const state_root = owned.state_root;
     if (db.layers.contains(owned.block_hash)) {
-        // Idempotent re-stage of an already validated block hash (e.g. CL retrying
-        // `engine_newPayload` for a block staged above canonical head before FCU).
         owned.deinit();
-        sm.resetOverlay();
-        return state_root;
+        return false;
     }
     try db.pushLayer(owned);
-    sm.resetOverlay();
-    return state_root;
+    return true;
 }
 
 /// Commits one executed block's `StateManager` overlay into `db.layers` as an

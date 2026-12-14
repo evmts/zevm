@@ -99,17 +99,8 @@ pub const FullNode = struct {
         bundle: chain_store.BlockBundle,
         durable: bool,
     ) ![32]u8 {
-        const root = try block_commit.commitBlock(self.allocator, &self.flat, self.exec, sm, commit_input);
-        try self.chain.putBlock(bundle, durable);
-        if (bundle.canonical) {
-            self.head_hash = commit_input.block_hash;
-            self.head_number = commit_input.block_number;
-            self.state_adapter.setTip(self.head_hash);
-        }
-        if (self.flat.layers.count() >= self.options.max_unpersisted_layers) {
-            try self.flushRetainingWindow(durable);
-        }
-        return root;
+        const layer = try block_commit.buildBlockLayer(self.allocator, &self.flat, self.exec, sm, commit_input);
+        return self.commitPreparedLayer(sm, layer, null, bundle, durable);
     }
 
     /// Commits a pre-built `BlockLayer` (eliminating duplicate PathTrie work on
@@ -124,8 +115,15 @@ pub const FullNode = struct {
     ) ![32]u8 {
         const block_hash = layer.block_hash;
         const block_number = layer.block_number;
-        const root = try block_commit.commitPreparedLayer(&self.flat, sm, layer, expected_state_root);
-        try self.chain.putBlock(bundle, durable);
+        const root = layer.state_root;
+        const inserted = try block_commit.stageLayer(&self.flat, layer, expected_state_root);
+        // A layer signals a completed newPayload on retry. Undo only our insertion
+        // if the bundle write fails and leave the caller's overlay intact.
+        self.chain.putBlock(bundle, durable) catch |err| {
+            if (inserted) self.flat.layers.removeLayer(block_hash);
+            return err;
+        };
+        sm.resetOverlay();
         if (bundle.canonical) {
             self.head_hash = block_hash;
             self.head_number = block_number;
@@ -352,4 +350,57 @@ fn computeReferenceRoot(
     const a_keys = [_][]const u8{&addr.bytes};
     const a_vals = [_][]const u8{acct_rlp};
     return primitives.TrieHash.secure_trie_root(allocator, &a_keys, &a_vals);
+}
+
+test "failed block write preserves overlay and retry persists staged receipts" {
+    const allocator = std.testing.allocator;
+    var mem = kv_mod.MemKv.init(allocator);
+    defer mem.deinit();
+    var vtable = mem.backend().vtable.*;
+    vtable.write = struct {
+        fn fail(_: *anyopaque, _: []const kv_mod.Op, _: bool) kv_mod.Error!void {
+            return error.Io;
+        }
+    }.fail;
+    const backend = kv_mod.KvBackend{ .ptr = &mem, .vtable = &vtable };
+    var node = try FullNode.open(allocator, backend, executor_mod.InlineExecutor.executor(), .{});
+    defer node.deinit();
+    var sm = try state_manager.StateManager.init(allocator, null);
+    defer sm.deinit();
+    node.attachStateManager(&sm, node.head_hash);
+    const alice = primitives.Address.fromU256(300);
+    try sm.setBalance(alice, 100);
+    const hash = [_]u8{1} ** 32;
+    const input = block_commit.CommitInput{ .block_number = 1, .block_hash = hash, .parent_hash = node.head_hash };
+    var bundle = chain_store.BlockBundle{
+        .number = 1,
+        .hash = hash,
+        .header_rlp = "header",
+        .body_rlp = "body",
+        .receipts_bytes = "receipts",
+    };
+    try std.testing.expectError(error.Io, node.commitBlock(&sm, input, bundle, true));
+    try std.testing.expectEqual(@as(u64, 0), node.head_number);
+    bundle.canonical = false;
+    const layer = try block_commit.buildBlockLayer(allocator, &node.flat, node.exec, &sm, input);
+    try std.testing.expectError(error.Io, node.commitPreparedLayer(&sm, layer, layer.state_root, bundle, false));
+    try std.testing.expect(!node.flat.layers.contains(hash));
+    try std.testing.expectEqual(@as(usize, 0), node.flat.layers.total_bytes);
+    try std.testing.expectEqual(@as(u256, 100), try sm.getBalance(alice));
+    try std.testing.expect(try node.chain.getBlockNumberByHash(hash) == null);
+
+    vtable.write = mem.backend().vtable.write;
+    _ = try node.commitBlock(&sm, input, bundle, false);
+    try std.testing.expect(node.flat.layers.contains(hash));
+    const head = chain_store.BlockPointer{ .number = 1, .hash = hash };
+    try node.chain.promoteCanonicalChain(&.{.{ .number = 1, .hash = hash }}, &.{}, 0, head, null, null, true);
+    try node.flat.flushTo(hash, true);
+    var reopened = try FullNode.open(allocator, backend, executor_mod.InlineExecutor.executor(), .{});
+    defer reopened.deinit();
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(allocator);
+    try std.testing.expect(try reopened.chain.getReceipts(1, hash, &out, allocator));
+    try std.testing.expectEqualStrings("receipts", out.items);
+    reopened.attachStateManager(&sm, hash);
+    try std.testing.expectEqual(@as(u256, 100), try sm.getBalance(alice));
 }
