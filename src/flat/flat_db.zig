@@ -28,6 +28,9 @@ pub const FlatDb = struct {
     layers: layer_tree.LayerTree,
     cache: read_cache.ReadCache,
     history_floor: u64 = 0,
+    /// Earliest block number known to potentially hold unpruned `'d'` history entries
+    /// (`null` = not yet scanned; `maxInt(u64)` = no unpruned entries in `.history`).
+    next_prune_block: ?u64 = null,
     scratch: std.ArrayList(u8) = .{},
 
     /// Opens an existing or fresh FlatDB in O(1) time without hydrating state.
@@ -81,6 +84,7 @@ pub const FlatDb = struct {
         self.layers.deinit();
         self.layers = layer_tree.LayerTree.init(self.allocator, persisted);
         self.history_floor = floor;
+        self.next_prune_block = null;
         self.cache.clear();
     }
 
@@ -96,10 +100,11 @@ pub const FlatDb = struct {
     }
 
     pub fn getAccountByHash(self: *FlatDb, tip_hash: [32]u8, account_hash: [32]u8) !?codec.AccountRecord {
-        try self.ensureKnownTip(tip_hash);
-        switch (self.layers.getAccount(tip_hash, account_hash)) {
-            .present => |rec| return rec,
-            .miss => {},
+        if (try self.layers.resolveTip(tip_hash)) |tip_node| {
+            switch (self.layers.getAccountFrom(tip_node, account_hash)) {
+                .present => |rec| return rec,
+                .miss => {},
+            }
         }
         if (self.cache.accounts.get(account_hash)) |cached| return cached;
         const found = try self.kv.get(.accounts, &account_hash, &self.scratch, self.allocator);
@@ -113,12 +118,13 @@ pub const FlatDb = struct {
     }
 
     pub fn getStorageByHash(self: *FlatDb, tip_hash: [32]u8, account_hash: [32]u8, slot_hash: [32]u8) !u256 {
-        try self.ensureKnownTip(tip_hash);
         const sk = keys.storageKey(account_hash, slot_hash);
-        switch (self.layers.getStorage(tip_hash, account_hash, sk)) {
-            .present => |val| return val,
-            .wiped => return 0,
-            .miss => {},
+        if (try self.layers.resolveTip(tip_hash)) |tip_node| {
+            switch (self.layers.getStorageFrom(tip_node, account_hash, sk)) {
+                .present => |val| return val,
+                .wiped => return 0,
+                .miss => {},
+            }
         }
         if (self.cache.storage.get(sk)) |cached| return cached;
         const found = try self.kv.get(.storage, &sk, &self.scratch, self.allocator);
@@ -147,15 +153,17 @@ pub const FlatDb = struct {
         out: *std.ArrayList(u8),
         allocator: std.mem.Allocator,
     ) !bool {
-        try self.ensureKnownTip(tip_hash);
+        const tip_node = try self.layers.resolveTip(tip_hash);
         if (std.mem.eql(u8, &code_hash, &codec.empty_code_hash)) {
             out.clearRetainingCapacity();
             return true;
         }
-        if (self.layers.getCode(tip_hash, code_hash)) |bytes| {
-            out.clearRetainingCapacity();
-            try out.appendSlice(allocator, bytes);
-            return true;
+        if (tip_node) |node| {
+            if (self.layers.getCodeFrom(node, code_hash)) |bytes| {
+                out.clearRetainingCapacity();
+                try out.appendSlice(allocator, bytes);
+                return true;
+            }
         }
         if (self.cache.codes.get(code_hash)) |bytes| {
             out.clearRetainingCapacity();
@@ -174,18 +182,20 @@ pub const FlatDb = struct {
         out: *std.ArrayList(u8),
         allocator: std.mem.Allocator,
     ) !bool {
-        try self.ensureKnownTip(tip_hash);
-        switch (self.layers.getTrieAccount(tip_hash, path_key)) {
-            .present => |maybe| {
-                out.clearRetainingCapacity();
-                if (maybe) |bytes| {
-                    try out.appendSlice(allocator, bytes);
-                    return true;
-                }
-                return false;
-            },
-            .miss => return self.kv.get(.trie_accounts, path_key, out, allocator),
+        if (try self.layers.resolveTip(tip_hash)) |tip_node| {
+            switch (self.layers.getTrieAccountFrom(tip_node, path_key)) {
+                .present => |maybe| {
+                    out.clearRetainingCapacity();
+                    if (maybe) |bytes| {
+                        try out.appendSlice(allocator, bytes);
+                        return true;
+                    }
+                    return false;
+                },
+                .miss => {},
+            }
         }
+        return self.kv.get(.trie_accounts, path_key, out, allocator);
     }
 
     pub fn getTrieStorage(
@@ -196,18 +206,20 @@ pub const FlatDb = struct {
         out: *std.ArrayList(u8),
         allocator: std.mem.Allocator,
     ) !bool {
-        try self.ensureKnownTip(tip_hash);
-        switch (self.layers.getTrieStorage(tip_hash, account_hash, full_key)) {
-            .present => |maybe| {
-                out.clearRetainingCapacity();
-                if (maybe) |bytes| {
-                    try out.appendSlice(allocator, bytes);
-                    return true;
-                }
-                return false;
-            },
-            .miss => return self.kv.get(.trie_storage, full_key, out, allocator),
+        if (try self.layers.resolveTip(tip_hash)) |tip_node| {
+            switch (self.layers.getTrieStorageFrom(tip_node, account_hash, full_key)) {
+                .present => |maybe| {
+                    out.clearRetainingCapacity();
+                    if (maybe) |bytes| {
+                        try out.appendSlice(allocator, bytes);
+                        return true;
+                    }
+                    return false;
+                },
+                .miss => {},
+            }
         }
+        return self.kv.get(.trie_storage, full_key, out, allocator);
     }
 
     /// Atomically flushes every layer on the chain `persisted -> target_hash`

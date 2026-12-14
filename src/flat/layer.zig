@@ -6,6 +6,11 @@
 //! persisted disk base, making unfinalized reorgs and side branches O(diff).
 const std = @import("std");
 const codec = @import("codec.zig");
+const read_cache = @import("read_cache.zig");
+
+const Hash32Ctx = read_cache.FixedBytesContext(32);
+const Hash64Ctx = read_cache.FixedBytesContext(64);
+const load_pct = std.hash_map.default_max_load_percentage;
 
 pub const BlockLayer = struct {
     allocator: std.mem.Allocator,
@@ -14,13 +19,13 @@ pub const BlockLayer = struct {
     parent_hash: [32]u8,
     state_root: [32]u8,
     /// Hashed address -> new account record (`null` = deleted tombstone).
-    accounts: std.AutoHashMapUnmanaged([32]u8, ?codec.AccountRecord) = .empty,
+    accounts: std.HashMapUnmanaged([32]u8, ?codec.AccountRecord, Hash32Ctx, load_pct) = .empty,
     /// `account_hash || slot_hash` -> new slot value (`0` = deleted).
-    storage: std.AutoHashMapUnmanaged([64]u8, u256) = .empty,
+    storage: std.HashMapUnmanaged([64]u8, u256, Hash64Ctx, load_pct) = .empty,
     /// Accounts whose storage was wiped in this block (pre-Cancun SELFDESTRUCT / CREATE2).
-    wiped_storage: std.AutoHashMapUnmanaged([32]u8, void) = .empty,
+    wiped_storage: std.HashMapUnmanaged([32]u8, void, Hash32Ctx, load_pct) = .empty,
     /// `code_hash` -> owned bytecode slice.
-    codes: std.AutoHashMapUnmanaged([32]u8, []u8) = .empty,
+    codes: std.HashMapUnmanaged([32]u8, []u8, Hash32Ctx, load_pct) = .empty,
     /// `trie_accounts` path key -> owned node RLP (`null` = deleted node).
     trie_accounts: std.StringHashMapUnmanaged(?[]u8) = .empty,
     /// `trie_storage` (`account_hash || path`) -> owned node RLP (`null` = deleted node).
