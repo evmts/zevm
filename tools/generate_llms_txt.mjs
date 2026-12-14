@@ -4,6 +4,10 @@
  * mirrors under docs/public/raw/<slug>.md so https://zevm.sh/docs/llms.txt and
  * Smithers Cloud MCP (docs_list / docs_read) index every ZEVM doc page.
  *
+ * Also publishes skills/zevm/SKILL.md unchanged as docs/public/SKILL.md, so an
+ * agent with no checkout can load the skill from https://zevm.sh/docs/SKILL.md
+ * (https://zevm.sh/SKILL.md redirects there).
+ *
  * Usage:
  *   node tools/generate_llms_txt.mjs --write
  *   node tools/generate_llms_txt.mjs --check
@@ -115,6 +119,7 @@ const llmsLines = [
   "",
   `- Coding Factory: https://smithers.sh/evmts/zevm`,
   `- Public MCP Server: https://smithers.sh/evmts/zevm/mcp`,
+  `- Agent Skill: ${siteOrigin}${docsBase}/SKILL.md`,
   `- Lighthouse Backpressure Audit: ${siteOrigin}${docsBase}/audit/`,
   `- Full Markdown Bundle: ${siteOrigin}${docsBase}/llms-full.txt`,
   "",
@@ -140,6 +145,9 @@ const llmsFullTxt =
 
 const llmsPath = path.join(publicDir, "llms.txt");
 const llmsFullPath = path.join(publicDir, "llms-full.txt");
+const skillSourcePath = path.join(repoRoot, "skills", "zevm", "SKILL.md");
+const skillPath = path.join(publicDir, "SKILL.md");
+const skillMd = fs.readFileSync(skillSourcePath, "utf8");
 
 function walkExistingRaw(dir, out = []) {
   if (!fs.existsSync(dir)) return out;
@@ -160,6 +168,7 @@ if (writeMode) {
   fs.mkdirSync(rawDir, { recursive: true });
   fs.writeFileSync(llmsPath, llmsTxt);
   fs.writeFileSync(llmsFullPath, llmsFullTxt);
+  fs.writeFileSync(skillPath, skillMd);
   for (const page of pages) {
     const dest = path.join(rawDir, `${page.slug}.md`);
     fs.mkdirSync(path.dirname(dest), { recursive: true });
@@ -173,6 +182,9 @@ if (writeMode) {
   }
   if (!fs.existsSync(llmsFullPath) || fs.readFileSync(llmsFullPath, "utf8") !== llmsFullTxt) {
     errors.push("docs/public/llms-full.txt is missing or out of date");
+  }
+  if (!fs.existsSync(skillPath) || fs.readFileSync(skillPath, "utf8") !== skillMd) {
+    errors.push("docs/public/SKILL.md is missing or differs from skills/zevm/SKILL.md (run node tools/generate_llms_txt.mjs --write)");
   }
   for (const page of pages) {
     const dest = path.join(rawDir, `${page.slug}.md`);
