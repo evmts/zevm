@@ -1066,3 +1066,25 @@ test "NodeRuntime flat_lsm persisted rewind: newPayload isolation, finality floo
         try std.testing.expectEqualSlices(u8, &topic_cc, &logs_b[1].topics[0]);
     }
 }
+
+test "flat_lsm rejects dev snapshots before publishing an unusable handle" {
+    if (comptime !runtime_full.enabled) return;
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realpathAlloc(allocator, ".");
+    defer allocator.free(dir);
+    var rt = try runtime_mod.NodeRuntime.init(allocator, .{
+        .datadir = dir,
+        .storage_engine = .flat_lsm,
+        .cache_mb = 16,
+    });
+    defer rt.deinit();
+    const next = rt.next_snapshot_id;
+    try std.testing.expectError(error.ModeUnsupported, rt.snapshot());
+    try std.testing.expectEqual(next, rt.next_snapshot_id);
+    try std.testing.expectEqual(@as(u32, 0), rt.snapshots.count());
+    try std.testing.expectEqual(@as(usize, 0), rt.state.snapshots.items.len);
+    try rt.mineBlocks(1, 12);
+    try std.testing.expectEqual(@as(u64, 1), rt.head_block_number);
+}

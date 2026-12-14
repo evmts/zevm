@@ -22,6 +22,8 @@ Fork config union:
 
 `zevm_snapshot` and `zevm_revert` operate on trusted-mode local state and ZEVM-owned runtime metadata.
 
+For snapshots that span mined blocks, use the in-memory dev node. A persistent `flat_lsm` full node clears the execution overlay when it commits a block. On that storage engine, `zevm_snapshot` and its aliases return `-32010` before allocating a snapshot ID.
+
 Included boundary:
 
 - local overlay/journal state

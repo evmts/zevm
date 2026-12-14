@@ -1169,10 +1169,24 @@ test "snapshot table is bounded and evicts the oldest snapshot" {
     var rt = try runtime.NodeRuntime.init(std.testing.allocator, null);
     defer rt.deinit();
 
+    const addr = primitives.Address.fromU256(777);
     const first = try rt.snapshot();
-    for (0..runtime.MAX_SNAPSHOTS) |_| _ = try rt.snapshot();
+    const count = 2 * runtime.MAX_SNAPSHOTS;
+    for (1..count + 1) |i| {
+        try rt.setBalance(addr, i);
+        _ = try rt.snapshot();
+    }
     try std.testing.expectEqual(@as(u32, runtime.MAX_SNAPSHOTS), rt.snapshots.count());
+    try std.testing.expectEqual(runtime.MAX_SNAPSHOTS, rt.state.snapshots.items.len);
+    try std.testing.expectEqual(runtime.MAX_SNAPSHOTS, rt.state.journaled_state.account_cache.checkpoints.items.len);
     try std.testing.expect(!(try rt.revertToSnapshot(first)));
+    try rt.setBalance(addr, 999);
+    try std.testing.expect(try rt.revertToSnapshot(first + count));
+    try std.testing.expectEqual(@as(u256, count), try rt.getBalance(addr));
+    try std.testing.expect(try rt.revertToSnapshot(first + runtime.MAX_SNAPSHOTS + 1));
+    try std.testing.expectEqual(@as(u256, runtime.MAX_SNAPSHOTS + 1), try rt.getBalance(addr));
+    try std.testing.expectEqual(@as(usize, 0), rt.state.snapshots.items.len);
+    try std.testing.expectEqual(@as(usize, 0), rt.state.journaled_state.account_cache.checkpoints.items.len);
 }
 
 test "engine payload jobs are bounded and evict the oldest job" {

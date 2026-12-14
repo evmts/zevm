@@ -3811,6 +3811,11 @@ pub const NodeRuntime = struct {
     pub fn snapshot(self: *NodeRuntime) !u64 {
         self.runtime_mutex.lock();
         defer self.runtime_mutex.unlock();
+        // The full node discards its overlay on each committed block. Its
+        // canonical disk indexes cannot be restored by a dev checkpoint.
+        if (comptime full_node_enabled) {
+            if (self.full != null) return error.ModeUnsupported;
+        }
         const state_snapshot_id = try self.state.snapshot();
         // Reverting to a snapshot taken just now only pops its checkpoint.
         errdefer self.state.revertToSnapshot(state_snapshot_id) catch |revert_err| {
@@ -3835,6 +3840,10 @@ pub const NodeRuntime = struct {
         // Each snapshot clones the block store and indexes; drop the oldest.
         if (self.snapshots.count() >= MAX_SNAPSHOTS) {
             if (minKey(u64, SnapshotEntry, &self.snapshots)) |oldest| {
+                // Retire the bottom journal checkpoint before dropping its
+                // handle. An enclosing checkpoint may prevent retirement.
+                const state_id = self.snapshots.getPtr(oldest).?.state_snapshot_id;
+                if (!self.state.retireOldestSnapshot(state_id)) return error.TooManySnapshots;
                 var removed = self.snapshots.fetchRemove(oldest).?.value;
                 deinitSnapshotEntry(self.allocator, &removed);
             }

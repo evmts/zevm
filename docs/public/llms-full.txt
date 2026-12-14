@@ -728,6 +728,8 @@ Fork config union:
 
 `zevm_snapshot` and `zevm_revert` operate on trusted-mode local state and ZEVM-owned runtime metadata.
 
+For snapshots that span mined blocks, use the in-memory dev node. A persistent `flat_lsm` full node clears the execution overlay when it commits a block. On that storage engine, `zevm_snapshot` and its aliases return `-32010` before allocating a snapshot ID.
+
 Included boundary:
 
 - local overlay/journal state
@@ -4884,6 +4886,7 @@ Forked rebase `NodeMetadata` example:
 ## Method Rules
 
 - malformed addresses, quantities, bytes, selectors, tuple lengths, or object fields return `-32602`
+- `zevm_snapshot`, `evm_snapshot` and `anvil_snapshot` return `-32010` on a persistent `flat_lsm` full node. Use an in-memory dev node to snapshot and revert across mined blocks.
 - `zevm_revert` returns `false` for unknown snapshot id
 - all methods and aliases above return `-32010` in light mode
 - `zevm_snapshot`/`zevm_revert` capture and restore trusted local runtime state: local chain, state/journal, receipt/log indexes, pending tx pool, mining and block-environment overrides, impersonation, and time controls
