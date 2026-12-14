@@ -525,3 +525,148 @@ test "HostDatabase presence index and dirty list survive nested snapshot permuta
     db.flushToHost();
     for (model, 0..) |value, i| try std.testing.expectEqual(value, try sm.getStorage(target, i));
 }
+
+test "HostDatabase fast-path hooks maintain epochs, dirty tracking, reverts, and cachedCode" {
+    const a = std.testing.allocator;
+    var sm = try state_manager.StateManager.init(a, null);
+    defer sm.deinit();
+    var adapter = host_adapter.HostAdapter{ .state = &sm };
+    var db = guillotine_backend.HostDatabase.init(a);
+    defer db.deinit();
+
+    const target = primitives.Address.fromU256(target_seed);
+    const delegated = primitives.Address.fromU256(target_seed + 1);
+    const code = [_]u8{ 0x60, 0x01, 0x00 };
+    const designator = [_]u8{ 0xef, 0x01, 0x00 } ++ target.bytes;
+    try sm.setCode(target, &code);
+    try sm.setCode(delegated, &designator);
+    try sm.setStorage(target, 5, 42);
+
+    db.resetForTx(adapter.hostInterface(), .OSAKA, target, &.{});
+    try std.testing.expect(db.cachedCode(target.bytes) == null);
+    _ = try db.get_account(target.bytes);
+    const hit = db.cachedCode(target.bytes) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualSlices(u8, &code, hit.bytes);
+    // EIP-7702 delegation designators must never enter `cachedCode`.
+    _ = try db.get_account(delegated.bytes);
+    try std.testing.expect(db.cachedCode(delegated.bytes) == null);
+
+    // Deleting or reverting account invalidates `cachedCode`.
+    const acc_snap = try db.create_snapshot();
+    try db.delete_account(target.bytes);
+    try std.testing.expect(db.cachedCode(target.bytes) == null);
+    try db.revert_to_snapshot(acc_snap);
+    try std.testing.expect(db.cachedCode(target.bytes) == null);
+
+    // Warm-slot fast-path reads and in-place updates preserve undo logs & flush.
+    const e0 = db.read_storage_entry_hashed(target.bytes, 5, 0);
+    try std.testing.expectEqual(@as(u256, 42), e0.value);
+    try std.testing.expect(e0.writable and e0.slot_ptr != null);
+    // Zero<->non-zero transition returns false so caller updates nonzero counts.
+    try std.testing.expect(!db.try_update_slot_fast(target.bytes, 5, e0.slot_ptr.?, 42, 0));
+
+    const s1 = try db.create_snapshot();
+    try std.testing.expect(db.try_update_slot_fast(target.bytes, 5, e0.slot_ptr.?, 42, 99));
+    try std.testing.expectEqual(@as(u256, 99), db.read_storage_hashed(target.bytes, 5, 0));
+    // Re-hashing via many inserts must bump `storage_epoch` to invalidate old pointers.
+    const epoch_before = db.storage_epoch;
+    for (10..200) |slot| _ = try db.set_absent_storage_hashed_ptr(target.bytes, slot, 0, slot);
+    try std.testing.expect(db.storage_epoch != epoch_before);
+    try db.revert_to_snapshot(s1);
+    try std.testing.expectEqual(@as(u256, 42), db.read_storage_hashed(target.bytes, 5, 0));
+    try std.testing.expectEqual(@as(u256, 0), db.read_storage_hashed(target.bytes, 150, 0));
+
+    // Direct fast update without open snapshot flushes net change to host.
+    const e1 = db.read_storage_entry_hashed(target.bytes, 5, 0);
+    try std.testing.expect(db.try_update_slot_fast(target.bytes, 5, e1.slot_ptr.?, 42, 77));
+    db.flushToHost();
+    try std.testing.expectEqual(@as(u256, 77), try sm.getStorage(target, 5));
+}
+
+test "ReusableEvm Tier 2 JIT + keccak_cache matches guillotine-mini on >=256B hot contract" {
+    const a = std.testing.allocator;
+    const caller = primitives.Address.fromU256(caller_seed);
+    const target = primitives.Address.fromU256(target_seed);
+
+    // Build a >= 256-byte contract with repeated SLOAD/SSTORE/KECCAK256 so it
+    // qualifies for Tier 2 JIT admission (`min_code_bytes = 256`).
+    var code_list = std.ArrayList(u8){};
+    defer code_list.deinit(a);
+    // Repeated KECCAK256(0, 64) + SLOAD/SSTORE across 8 iterations, padded with JUMPDESTs >= 260B.
+    try code_list.appendSlice(a, &.{
+        0x60, 0x08, // PUSH1 8
+        0x5b, // JUMPDEST (pc=2)
+        0x80, 0x15, 0x60, 0x20, 0x57, // DUP1 ISZERO PUSH1 32 JUMPI
+        0x80, 0x5f, 0x52, // DUP1 PUSH0 MSTORE
+        0x60, 0x40, 0x5f, 0x20, // PUSH1 64 PUSH0 KECCAK256 -> [i, key]
+        0x80, 0x54, 0x60, 0x01, 0x01, // DUP1 SLOAD PUSH1 1 ADD
+        0x90, 0x55, // SWAP1 SSTORE
+        0x60, 0x01, 0x90, 0x03, // PUSH1 1 SWAP1 SUB
+        0x60, 0x02, 0x56, // PUSH1 2 JUMP
+        0x00, 0x00, 0x00,
+        0x5b, // JUMPDEST (pc=32)
+        0x50, 0x60, 0x20, 0x5f, 0xf3, // POP PUSH1 32 PUSH0 RETURN
+    });
+    while (code_list.items.len < 270) try code_list.append(a, 0x5b);
+
+    var sm_mini = try state_manager.StateManager.init(a, null);
+    defer sm_mini.deinit();
+    try sm_mini.setBalance(caller, 1_000_000_000);
+    try sm_mini.setCode(target, code_list.items);
+    var ad_mini = host_adapter.HostAdapter{ .state = &sm_mini };
+
+    var sm_g = try state_manager.StateManager.init(a, null);
+    defer sm_g.deinit();
+    try sm_g.setBalance(caller, 1_000_000_000);
+    try sm_g.setCode(target, code_list.items);
+    var ad_g = host_adapter.HostAdapter{ .state = &sm_g };
+
+    var reusable = guillotine_backend.ReusableEvm.init(a);
+    defer reusable.deinit();
+
+    var req_mini = testRequest(&ad_mini, .OSAKA, target, code_list.items);
+    req_mini.gas = 1_000_000;
+    var req_g = testRequest(&ad_g, .OSAKA, target, code_list.items);
+    req_g.gas = 1_000_000;
+
+    // Run 6 consecutive transactions to exercise Tier 0 -> Tier 1 -> Tier 2 JIT + keccak_cache.
+    for (0..6) |_| {
+        var rm = try evm_backend.Backend.execute(.guillotine_mini, a, req_mini);
+        defer rm.deinit(a);
+        var rg = try reusable.execute(a, req_g);
+        defer rg.deinit(a);
+        try std.testing.expectEqual(rm.success, rg.success);
+        try std.testing.expectEqual(rm.gas_left, rg.gas_left);
+        try std.testing.expectEqual(rm.refund_counter, rg.refund_counter);
+        try std.testing.expectEqualSlices(u8, rm.output, rg.output);
+    }
+}
+
+test "ReusableEvm KECCAK256 matches std Keccak256 across empty, 32B, 64B, single-block, and multi-block inputs" {
+    const a = std.testing.allocator;
+    const target = primitives.Address.fromU256(target_seed);
+    // CALLDATASIZE PUSH0 PUSH0 CALLDATACOPY CALLDATASIZE PUSH0 KECCAK256 PUSH0 MSTORE PUSH1 32 PUSH0 RETURN
+    const code = [_]u8{ 0x36, 0x5f, 0x5f, 0x37, 0x36, 0x5f, 0x20, 0x5f, 0x52, 0x60, 0x20, 0x5f, 0xf3 };
+
+    var sm = try state_manager.StateManager.init(a, null);
+    defer sm.deinit();
+    try sm.setCode(target, &code);
+    var adapter = host_adapter.HostAdapter{ .state = &sm };
+    var reusable = guillotine_backend.ReusableEvm.init(a);
+    defer reusable.deinit();
+
+    var data: [420]u8 = undefined;
+    for (&data, 0..) |*b, i| b.* = @truncate(i *% 37 +% 11);
+    const lengths = [_]usize{ 0, 1, 31, 32, 33, 63, 64, 65, 87, 88, 135, 136, 137, 256, 420 };
+    for (lengths) |len| {
+        var req = testRequest(&adapter, .OSAKA, target, &code);
+        req.input = data[0..len];
+        req.gas = 500_000;
+        var expected: [32]u8 = undefined;
+        std.crypto.hash.sha3.Keccak256.hash(req.input, &expected, .{});
+        const expected_word = std.mem.readInt(u256, &expected, .big);
+        // Run twice to exercise both miss and keccak_cache hit paths.
+        try std.testing.expectEqual(expected_word, try outputWord(&reusable, req));
+        try std.testing.expectEqual(expected_word, try outputWord(&reusable, req));
+    }
+}
