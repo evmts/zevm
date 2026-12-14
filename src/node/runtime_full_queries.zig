@@ -216,7 +216,7 @@ pub fn fillRecentBlockHashesFromTip(
     return out[write_start..];
 }
 
-fn extractHeaderParentHash(header_rlp: []const u8) ![32]u8 {
+pub fn extractHeaderParentHash(header_rlp: []const u8) ![32]u8 {
     const outer = try parseRlpPrefix(header_rlp);
     if (!outer.is_list or outer.end != header_rlp.len) return error.InvalidRlp;
     const first = try parseRlpPrefix(header_rlp[outer.payload_start..outer.end]);

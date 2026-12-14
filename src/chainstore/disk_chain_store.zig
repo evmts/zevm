@@ -21,8 +21,9 @@ pub const BlockBundle = struct {
     number: u64,
     hash: [32]u8,
     header_rlp: []const u8,
-    body_rlp: []const u8,
-    receipts_bytes: []const u8,
+    /// A header-only backfill must leave already downloaded payloads intact.
+    body_rlp: ?[]const u8,
+    receipts_bytes: ?[]const u8,
     logs_bloom: [256]u8 = [_]u8{0} ** 256,
     total_difficulty: u256 = 0,
     tx_hashes: []const [32]u8 = &.{},
@@ -92,8 +93,8 @@ pub const DiskChainStore = struct {
         try ops.append(arena, .{ .column = .headers, .key = hk, .value = bundle.header_rlp });
         try ops.append(arena, .{ .column = .headers, .key = nk, .value = num_be });
         try ops.append(arena, .{ .column = .headers, .key = tk, .value = td_be });
-        try ops.append(arena, .{ .column = .bodies, .key = bk, .value = bundle.body_rlp });
-        try ops.append(arena, .{ .column = .receipts, .key = bk, .value = bundle.receipts_bytes });
+        if (bundle.body_rlp) |bytes| try ops.append(arena, .{ .column = .bodies, .key = bk, .value = bytes });
+        if (bundle.receipts_bytes) |bytes| try ops.append(arena, .{ .column = .receipts, .key = bk, .value = bytes });
 
         if (bundle.canonical) {
             const ck = try arena.dupe(u8, &canonicalHashKey(bundle.number));
@@ -545,4 +546,37 @@ test "DiskChainStore promoteCanonicalChain handles extensions, reorgs, tx_index 
     const got_hash = (try reopened.getCanonicalHeader(2, &hdr, allocator)).?;
     try std.testing.expectEqualSlices(u8, &h2b, &got_hash);
     try std.testing.expectEqualStrings("h2b", hdr.items);
+}
+
+test "snap header keeps body and receipts unavailable until backfill" {
+    const a = std.testing.allocator;
+    var mem = kv_mod.MemKv.init(a);
+    defer mem.deinit();
+    var store = try DiskChainStore.open(a, mem.backend());
+    defer store.deinit();
+    const hash = [_]u8{1} ** 32;
+    const header = BlockBundle{
+        .number = 1,
+        .hash = hash,
+        .header_rlp = "header",
+        .body_rlp = null,
+        .receipts_bytes = null,
+        .logs_bloom = [_]u8{7} ** 256,
+    };
+    try store.putBlock(header, false);
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(a);
+    try std.testing.expectEqual(hash, (try store.getCanonicalHeader(1, &out, a)).?);
+    try std.testing.expectEqual(header.logs_bloom, (try store.getLogBloom(1)).?);
+    try std.testing.expect(!try store.getBody(1, hash, &out, a));
+    try std.testing.expect(!try store.getReceipts(1, hash, &out, a));
+    var complete = header;
+    complete.body_rlp = "body";
+    complete.receipts_bytes = "receipts";
+    try store.putBlock(complete, true);
+    try store.putBlock(header, true);
+    try std.testing.expect(try store.getBody(1, hash, &out, a));
+    try std.testing.expectEqualStrings("body", out.items);
+    try std.testing.expect(try store.getReceipts(1, hash, &out, a));
+    try std.testing.expectEqualStrings("receipts", out.items);
 }

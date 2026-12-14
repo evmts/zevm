@@ -10,6 +10,7 @@
 const std = @import("std");
 const primitives = @import("primitives");
 const service_mod = @import("service.zig");
+const stream_client = @import("snap_stream_client.zig");
 const snap_client = @import("snap_client.zig");
 const snap_sync = @import("snap_sync.zig");
 const snap_fetch = @import("snap_fetch.zig");
@@ -49,14 +50,16 @@ pub fn syncIntoFullNode(
     defer res.syncer.deinit();
 
     const pivot = res.pivot;
-    const pivot_block = try fetchPivotHeaderAndBody(allocator, &client, pivot);
+    var peer = stream_client.SnapPeerClient{
+        .svc = svc,
+        .link = client.link,
+        .timeout_ms = client.config.request_timeout_ms,
+    };
+    const pivot_block = try peer.fetchPivotBlock(allocator, pivot.hash);
     defer {
         allocator.free(pivot_block.header_rlp);
         allocator.free(pivot_block.body_rlp);
     }
-
-    const empty_receipts = try runtime_full.queries.encodeBlockReceipts(allocator, &.{});
-    defer allocator.free(empty_receipts);
 
     svc.rt.runtime_mutex.lock();
     defer svc.rt.runtime_mutex.unlock();
@@ -72,16 +75,7 @@ pub fn syncIntoFullNode(
     const slots_written = try streamStorageToSink(allocator, &host.node.snap_sink, &res.syncer.store);
     const codes_written = try streamCodesToSink(allocator, &host.node.snap_sink, &res.syncer.store);
 
-    try runtime_full.adoptSnapPivot(
-        svc.rt,
-        pivot.number,
-        pivot.hash,
-        pivot.state_root,
-        pivot_block.header_rlp,
-        pivot_block.body_rlp,
-        empty_receipts,
-        0,
-    );
+    try stream_client.adoptDownloadedPivot(svc.rt, pivot, pivot_block, false);
 
     return .{
         .pivot = pivot,
@@ -90,46 +84,6 @@ pub fn syncIntoFullNode(
         .bytecodes_written = codes_written,
         .stats = res.syncer.stats,
     };
-}
-
-fn fetchPivotHeaderAndBody(
-    allocator: std.mem.Allocator,
-    client: *snap_client.Client,
-    pivot: snap_fetch.Pivot,
-) !struct { header_rlp: []u8, body_rlp: []u8 } {
-    var peer_ids: [16]u64 = undefined;
-    const peers = client.link.peers(false, &peer_ids);
-    const timeout_ms = client.config.request_timeout_ms;
-
-    for (peers) |peer| {
-        const maybe_headers = try client.link.fetchHeaders(
-            allocator,
-            peer,
-            .{ .hash = pivot.hash },
-            1,
-            false,
-            timeout_ms,
-        );
-        var headers = maybe_headers orelse continue;
-        defer headers.deinit(allocator);
-        if (headers.items.items.len != 1) continue;
-        const header_rlp = try allocator.dupe(u8, headers.items.items[0]);
-        errdefer allocator.free(header_rlp);
-
-        var body_rlp: []u8 = undefined;
-        if (try client.link.fetchBodies(allocator, peer, &.{pivot.hash}, timeout_ms)) |*bodies_val| {
-            var bodies = bodies_val.*;
-            defer bodies.deinit(allocator);
-            body_rlp = if (bodies.items.items.len == 1)
-                try allocator.dupe(u8, bodies.items.items[0])
-            else
-                try allocator.dupe(u8, "\xc2\xc0\xc0");
-        } else {
-            body_rlp = try allocator.dupe(u8, "\xc2\xc0\xc0");
-        }
-        return .{ .header_rlp = header_rlp, .body_rlp = body_rlp };
-    }
-    return error.PivotUnavailable;
 }
 
 fn streamAccountsToSink(

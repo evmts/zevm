@@ -5519,30 +5519,24 @@ pub const NodeRuntime = struct {
         descendant_hash: [32]u8,
     ) bool {
         const mut_self = @constCast(self);
-        var chain = &mut_self.blockchain;
-        const ancestor = chain.getBlockLocal(ancestor_hash) orelse blk: {
-            if (comptime !light_only_build) {
-                break :blk runtime_full.ensureLocalBlock(mut_self, ancestor_hash) catch null;
+        const ancestor_number = mut_self.localBlockNumber(ancestor_hash) orelse return false;
+        var number = mut_self.localBlockNumber(descendant_hash) orelse return false;
+        var cursor = descendant_hash;
+        var header: std.ArrayList(u8) = .empty;
+        defer header.deinit(self.allocator);
+        while (number > ancestor_number) : (number -= 1) {
+            if (mut_self.blockchain.getBlockLocal(cursor)) |block| {
+                if (block.header.number != number) return false;
+                cursor = block.header.parent_hash;
+                continue;
             }
-            break :blk null;
-        } orelse return false;
-        var cursor = chain.getBlockLocal(descendant_hash) orelse blk: {
-            if (comptime !light_only_build) {
-                break :blk runtime_full.ensureLocalBlock(mut_self, descendant_hash) catch null;
-            }
-            break :blk null;
-        } orelse return false;
-        if (ancestor.header.number > cursor.header.number) return false;
-
-        while (cursor.header.number > ancestor.header.number) {
-            cursor = chain.getBlockLocal(cursor.header.parent_hash) orelse blk: {
-                if (comptime !light_only_build) {
-                    break :blk runtime_full.ensureLocalBlock(mut_self, cursor.header.parent_hash) catch null;
-                }
-                break :blk null;
-            } orelse return false;
+            // Snap ancestors may have authenticated headers without bodies.
+            if (comptime !full_node_enabled) return false;
+            const host = self.full orelse return false;
+            if (!(host.node.chain.getHeader(number, cursor, &header, self.allocator) catch return false)) return false;
+            cursor = runtime_full.queries.extractHeaderParentHash(header.items) catch return false;
         }
-        return std.mem.eql(u8, &cursor.hash, &ancestor_hash);
+        return number == ancestor_number and std.mem.eql(u8, &cursor, &ancestor_hash);
     }
 
     fn rebuildState(self: *NodeRuntime, target_fork: ?ForkConfig) !void {

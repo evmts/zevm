@@ -548,8 +548,7 @@ pub fn adoptVerifiedSnapPivot(
     total_difficulty: u256,
 ) !void {
     if (comptime !enabled) return error.DataDirUnsupportedMode;
-    const host = rt.full orelse return error.DataDirUnsupportedMode;
-    try host.node.adoptPivot(.{
+    try adoptPivotBundle(rt, .{
         .number = pivot_number,
         .hash = pivot_hash,
         .header_rlp = header_rlp,
@@ -557,10 +556,6 @@ pub fn adoptVerifiedSnapPivot(
         .receipts_bytes = receipts_bytes,
         .total_difficulty = total_difficulty,
     }, pivot_state_root, true);
-    rt.head_block_number = pivot_number;
-    rt.state.resetOverlay();
-    host.node.attachStateManager(&rt.state, pivot_hash);
-    try restoreHeadOnReopen(rt, host);
 }
 
 /// Adopts a verified `FlatSnapSink` pivot directly into `FullNode` and binds
@@ -576,8 +571,7 @@ pub fn adoptSnapPivot(
     total_difficulty: u256,
 ) !void {
     if (comptime !enabled) return error.DataDirUnsupportedMode;
-    const host = rt.full orelse return error.DataDirUnsupportedMode;
-    try host.node.adoptPivot(.{
+    try adoptPivotBundle(rt, .{
         .number = pivot_number,
         .hash = pivot_hash,
         .header_rlp = header_rlp,
@@ -585,9 +579,19 @@ pub fn adoptSnapPivot(
         .receipts_bytes = receipts_bytes,
         .total_difficulty = total_difficulty,
     }, pivot_state_root, false);
-    rt.head_block_number = pivot_number;
+}
+
+pub fn adoptPivotBundle(
+    rt: *runtime_mod.NodeRuntime,
+    bundle: if (enabled) chain_store.BlockBundle else void,
+    root: [32]u8,
+    built: bool,
+) !void {
+    if (comptime !enabled) return error.DataDirUnsupportedMode;
+    const host = rt.full orelse return error.DataDirUnsupportedMode;
+    try host.node.adoptPivot(bundle, root, built);
     rt.state.resetOverlay();
-    host.node.attachStateManager(&rt.state, pivot_hash);
+    host.node.attachStateManager(&rt.state, bundle.hash);
     try restoreHeadOnReopen(rt, host);
 }
 

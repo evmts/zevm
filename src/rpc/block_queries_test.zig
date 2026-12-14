@@ -498,3 +498,15 @@ test "getLogs: error on reversed block range" {
     });
     try testing.expectError(error.InvalidFilter, result);
 }
+
+test "nonempty imported block with unavailable receipts returns null" {
+    const a = testing.allocator;
+    var bc = try setupBlockchain(a);
+    defer bc.deinit();
+    var ri = receipt_index_mod.ReceiptIndex.init(a);
+    defer ri.deinit(a);
+    const genesis = (try bc.getBlockByNumber(0)).?;
+    const block = try addBlockWithRawTransactions(a, &bc, genesis.hash, 1, &.{.{ .raw = "tx" }});
+    try testing.expect(try block_queries.getBlockReceipts(a, &bc, &ri, "latest") == null);
+    try testing.expect(try block_queries.getBlockReceiptsByHash(a, &bc, &ri, block.hash) == null);
+}

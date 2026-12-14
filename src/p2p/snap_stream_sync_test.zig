@@ -73,6 +73,15 @@ test "snap_stream_sync loopback: disk-streaming sync, ancestor headers, adopt pi
         node_b.snap_phase.load(.seq_cst),
     );
     try std.testing.expect(node_b.localBlockIsAncestorOf(blk1_a.hash, head_a.hash));
+    // Ancestors provide header linkage, while the pivot includes a verified body.
+    const chain = &node_b.full.?.node.chain;
+    var bytes: std.ArrayList(u8) = .empty;
+    defer bytes.deinit(allocator);
+    try std.testing.expect(try chain.getHeader(1, blk1_a.hash, &bytes, allocator));
+    try std.testing.expect(!try chain.getBody(1, blk1_a.hash, &bytes, allocator));
+    try std.testing.expect(!try chain.getReceipts(1, blk1_a.hash, &bytes, allocator));
+    try std.testing.expect(try chain.getBody(3, head_a.hash, &bytes, allocator));
+    try std.testing.expectEqual(head_a.header.logs_bloom, (try chain.getLogBloom(3)).?);
     try std.testing.expectEqual(@as(u256, 12_345_678), try node_b.state.getBalance(contract));
     try std.testing.expectEqual(@as(u256, 0xfeedface), try node_b.state.getStorage(contract, 9));
     try std.testing.expectEqualSlices(u8, "\x60\x42\x60\x00\x55\x00", try node_b.state.getCode(contract));

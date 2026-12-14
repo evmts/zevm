@@ -5,6 +5,7 @@ const block_builder = @import("../block_builder.zig");
 const chain_import = @import("../chain_import.zig");
 const flat_codec = @import("../flat/codec.zig");
 const node_codec = @import("../pathtrie/node_codec.zig");
+const runtime_mod = @import("../node/runtime.zig");
 const runtime_full = @import("../node/runtime_full.zig");
 const service_mod = @import("service.zig");
 const sync_link = @import("sync_link.zig");
@@ -836,8 +837,6 @@ pub fn adoptPivotWithAncestors(
         for (ancestors) |h| allocator.free(h.header_rlp);
         allocator.free(ancestors);
     }
-    const empty_receipts = try runtime_full.queries.encodeBlockReceipts(allocator, &.{});
-    defer allocator.free(empty_receipts);
 
     svc.rt.runtime_mutex.lock();
     defer svc.rt.runtime_mutex.unlock();
@@ -850,19 +849,41 @@ pub fn adoptPivotWithAncestors(
             .number = anc.number,
             .hash = anc.hash,
             .header_rlp = anc.header_rlp,
-            .body_rlp = empty_body_rlp,
-            .receipts_bytes = empty_receipts,
+            .body_rlp = null,
+            .receipts_bytes = null,
+            .logs_bloom = try sync_header.logsBloomOf(anc.header_rlp),
             .total_difficulty = 0,
         }, false);
     }
-    try runtime_full.adoptVerifiedSnapPivot(
-        svc.rt,
-        pivot.number,
-        pivot.hash,
-        pivot.state_root,
-        pivot_block.header_rlp,
-        pivot_block.body_rlp,
-        empty_receipts,
-        0,
-    );
+    try adoptDownloadedPivot(svc.rt, pivot, pivot_block, true);
+}
+
+/// The peer supplied a verified body, but no receipts. Only the empty
+/// transaction list and matching empty receipt root prove an empty receipt set.
+pub fn adoptDownloadedPivot(
+    rt: *runtime_mod.NodeRuntime,
+    pivot: snap_fetch.Pivot,
+    block: PivotBlock,
+    built: bool,
+) !void {
+    if (comptime !runtime_full.enabled) return error.DataDirUnsupportedMode;
+    var arena = std.heap.ArenaAllocator.init(rt.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const raw = try runtime_full.queries.assembleFullBlockRlp(a, block.header_rlp, block.body_rlp);
+    const decoded = try chain_import.decodeNextBlock(a, raw);
+    const header = decoded.block.header;
+    if (header.number != pivot.number or !std.mem.eql(u8, &decoded.block.hash, &pivot.hash) or
+        !std.mem.eql(u8, &header.state_root, &pivot.state_root)) return error.InvalidPivot;
+    const hashes = try runtime_full.queries.collectTxHashes(a, &decoded.block);
+    const empty = hashes.len == 0 and std.mem.eql(u8, &header.receipts_root, &node_codec.empty_trie_root);
+    try runtime_full.adoptPivotBundle(rt, .{
+        .number = pivot.number,
+        .hash = pivot.hash,
+        .header_rlp = block.header_rlp,
+        .body_rlp = block.body_rlp,
+        .receipts_bytes = if (empty) try runtime_full.queries.encodeBlockReceipts(a, &.{}) else null,
+        .tx_hashes = hashes,
+        .logs_bloom = header.logs_bloom,
+    }, pivot.state_root, built);
 }

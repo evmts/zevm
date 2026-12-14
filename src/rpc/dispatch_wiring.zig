@@ -1722,15 +1722,9 @@ fn validateForkchoiceAncestry(
         if (!rt.localBlockIsAncestorOf(stored, head_hash)) return error.InvalidForkchoiceState;
     }
     if (safe_hash) |hash| {
-        const has_safe = rt.blockchain.getBlockLocal(hash) != null or
-            (comptime runtime_full.enabled) and (try runtime_full.ensureLocalBlock(rt, hash)) != null;
-        if (!has_safe) return error.InvalidForkchoiceState;
         if (!rt.localBlockIsAncestorOf(hash, head_hash)) return error.InvalidForkchoiceState;
     }
     if (finalized_hash) |hash| {
-        const has_fin = rt.blockchain.getBlockLocal(hash) != null or
-            (comptime runtime_full.enabled) and (try runtime_full.ensureLocalBlock(rt, hash)) != null;
-        if (!has_fin) return error.InvalidForkchoiceState;
         if (!rt.localBlockIsAncestorOf(hash, head_hash)) return error.InvalidForkchoiceState;
         if (safe_hash) |safe| {
             if (!rt.localBlockIsAncestorOf(hash, safe)) return error.InvalidForkchoiceState;

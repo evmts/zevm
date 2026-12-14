@@ -261,7 +261,7 @@ pub fn getBlockReceipts(
 ) !?[]ReceiptResponse {
     const number = resolveBlockTag(bc, tag) orelse return null;
     const block = (try bc.getBlockByNumber(number)) orelse return null;
-    return try receiptsForBlockHash(allocator, ri, block.hash);
+    return try receiptsForBlockHash(allocator, ri, block.hash, block.body.transactions.len);
 }
 
 pub fn getBlockReceiptsByHash(
@@ -271,15 +271,17 @@ pub fn getBlockReceiptsByHash(
     hash: [32]u8,
 ) !?[]ReceiptResponse {
     const block = (try bc.getBlockByHash(hash)) orelse return null;
-    return try receiptsForBlockHash(allocator, ri, block.hash);
+    return try receiptsForBlockHash(allocator, ri, block.hash, block.body.transactions.len);
 }
 
 fn receiptsForBlockHash(
     allocator: std.mem.Allocator,
     ri: *const receipt_index_mod.ReceiptIndex,
     block_hash: [32]u8,
+    tx_count: usize,
 ) !?[]ReceiptResponse {
     const receipts = ri.getByBlockHash(block_hash) orelse {
+        if (tx_count != 0) return null;
         return try allocator.alloc(ReceiptResponse, 0);
     };
 

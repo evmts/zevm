@@ -28,6 +28,13 @@ pub fn stateRootOf(raw: []const u8) ![32]u8 {
     return rlp.decodeFixed(32, raw, try iter.need());
 }
 
+/// Logs bloom (field 6) for canonical headers downloaded without a body.
+pub fn logsBloomOf(raw: []const u8) ![256]u8 {
+    var iter = try rlp.openMessage(raw);
+    for (0..6) |_| _ = try iter.need();
+    return rlp.decodeFixed(256, raw, try iter.need());
+}
+
 /// Checks that `raws` are consecutive, parent-linked headers starting at
 /// `first_number`, and returns the info of the first and last one.
 pub fn checkRun(raws: []const []const u8, first_number: u64) !struct { first: Info, last: Info } {
