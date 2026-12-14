@@ -44,6 +44,22 @@ fn mapError(operation: []const u8, err: anyerror) kv.Error {
     };
 }
 
+const read_stripe_count: usize = 32;
+
+const ReadStripe = struct {
+    mutex: std.Thread.Mutex align(std.atomic.cache_line) = .{},
+};
+
+var next_read_stripe: std.atomic.Value(usize) = .init(0);
+threadlocal var tls_read_stripe: usize = std.math.maxInt(usize);
+
+inline fn currentReadStripeIndex() usize {
+    if (tls_read_stripe == std.math.maxInt(usize)) {
+        tls_read_stripe = next_read_stripe.fetchAdd(1, .monotonic) & (read_stripe_count - 1);
+    }
+    return tls_read_stripe;
+}
+
 const ColumnState = struct {
     dir: std.fs.Dir,
     memory: *memtable.Memtable,
@@ -74,9 +90,12 @@ pub const NativeFlatKv = struct {
     retired: std.ArrayList(*sstable.Table) = .{},
     write_mutex: std.Thread.Mutex = .{},
     /// Serializes `columns[*].version` updates, `retired`, and `MANIFEST` writes.
-    /// Lock order: `write_mutex` -> `version_mutex` -> `state_lock`.
+    /// Lock order: `write_mutex` -> `version_mutex` -> `read_stripes[0..N]` -> `cache`.
     version_mutex: std.Thread.Mutex = .{},
-    state_lock: std.Thread.RwLock = .{},
+    /// Big-reader striped locks: each reader thread acquires its own cache-line-aligned
+    /// stripe (zero cross-core lock or refcount bouncing on `get`), while rare pointer
+    /// swaps (`install`, `deinit`) acquire all stripes in ascending order.
+    read_stripes: [read_stripe_count]ReadStripe = @splat(.{}),
     compactor_mutex: std.Thread.Mutex = .{},
     compactor_cond: std.Thread.Condition = .{},
     compactor_stop: bool = false,
@@ -123,7 +142,7 @@ pub const NativeFlatKv = struct {
             .options = options,
             .dir = dir,
             .log_file = log_file,
-            .cache = .init(allocator, options.cache_bytes / kv.Column.count),
+            .cache = .initUnified(allocator, options.cache_bytes),
             .flushed_seq = .init(listed.header.flushed_seq),
             .next_table_id = .init(listed.header.next_table_id),
         };
@@ -202,17 +221,28 @@ pub const NativeFlatKv = struct {
         }
         self.write_mutex.lock();
         defer self.write_mutex.unlock();
-        self.state_lock.lock();
-        defer self.state_lock.unlock();
-        if (self.closed) return;
-        self.syncLog() catch |err| log.warn(.lsm, "close_sync_failed error={s}", .{@errorName(err)});
+        self.lockAllStripes();
+        if (self.closed) {
+            self.unlockAllStripes();
+            return;
+        }
         self.closed = true;
+        self.unlockAllStripes();
+        self.syncLog() catch |err| log.warn(.lsm, "close_sync_failed error={s}", .{@errorName(err)});
         for (self.retired.items) |table| table.release();
         self.retired.deinit(self.allocator);
         for (&self.columns) |*state| state.close();
         self.cache.deinit();
         self.log_file.file.close();
         self.dir.close();
+    }
+
+    fn lockAllStripes(self: *Self) void {
+        for (&self.read_stripes) |*stripe| stripe.mutex.lock();
+    }
+
+    fn unlockAllStripes(self: *Self) void {
+        for (&self.read_stripes) |*stripe| stripe.mutex.unlock();
     }
 
     pub fn backend(self: *Self) kv.KvBackend {
@@ -235,21 +265,26 @@ pub const NativeFlatKv = struct {
     }
 
     fn get(self: *Self, column: kv.Column, key: []const u8, out: sstable.Sink) !bool {
-        // Pin refcounted memtable + version under the shared lock for O(1) ns,
-        // then run skip-list / Bloom / SSTable I/O completely outside `state_lock`
-        // so concurrent flushes and compactions never stall behind disk reads.
-        const state, const seq = try self.pin(column);
-        defer state.release();
+        // Hold this thread's private read stripe across the lookup: eliminates all
+        // global lock contention and 4 atomic refcount RMWs (`memory`/`version`) per
+        // `get`, while rare `install`/`deinit` pointer swaps synchronize across stripes.
+        const stripe = &self.read_stripes[currentReadStripeIndex()];
+        stripe.mutex.lock();
+        defer stripe.mutex.unlock();
+        if (self.closed) return error.Closed;
+        const state = self.columns[@intFromEnum(column)];
+        const seq = self.visible_seq.load(.acquire);
         const entry = state.memory.get(key, seq) orelse
             return state.version.get(&self.cache, key, out);
         try out.set(entry.value orelse return false);
         return true;
     }
 
-    /// Retains the state of a column and the sequence to read it at.
+    /// Retains the state of a column and the sequence to read it at (for iterators).
     fn pin(self: *Self, column: kv.Column) !struct { ColumnState, u64 } {
-        self.state_lock.lockShared();
-        defer self.state_lock.unlockShared();
+        const stripe = &self.read_stripes[currentReadStripeIndex()];
+        stripe.mutex.lock();
+        defer stripe.mutex.unlock();
         if (self.closed) return error.Closed;
         const state = self.columns[@intFromEnum(column)];
         state.memory.refs.retain();
@@ -271,8 +306,9 @@ pub const NativeFlatKv = struct {
 
     fn setCacheBudgetVTable(ptr: *anyopaque, column: kv.Column, bytes: u64) void {
         const self = from(ptr);
-        self.state_lock.lockShared();
-        defer self.state_lock.unlockShared();
+        const stripe = &self.read_stripes[currentReadStripeIndex()];
+        stripe.mutex.lock();
+        defer stripe.mutex.unlock();
         if (!self.closed) self.cache.setBudget(@intFromEnum(column), bytes);
     }
 
@@ -576,12 +612,12 @@ pub const NativeFlatKv = struct {
     /// Takes over both references. Without a new memtable the current one stays.
     fn install(self: *Self, column: usize, version: *version_mod.Version, memory: ?*memtable.Memtable) void {
         const state = &self.columns[column];
-        self.state_lock.lock();
+        self.lockAllStripes();
         const replaced = state.*;
         if (memory == null) replaced.memory.refs.retain();
         state.version = version;
         state.memory = memory orelse replaced.memory;
-        self.state_lock.unlock();
+        self.unlockAllStripes();
         replaced.release();
     }
 

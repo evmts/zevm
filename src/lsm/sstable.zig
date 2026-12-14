@@ -57,6 +57,14 @@ pub const Footer = extern struct {
     pub const disk_len: usize = @sizeOf(Footer) + block.crc_len;
 };
 
+pub const IndexSlot = struct {
+    /// Last key in this index block (slices into `Table.top_block.payload()`).
+    max_key: []const u8,
+    handle: block.Handle,
+    /// Lazily loaded and pinned index block. Released in `Table.release()`.
+    pinned: std.atomic.Value(?*block_cache.Block) = .init(null),
+};
+
 pub const Table = struct {
     allocator: std.mem.Allocator,
     dir: std.fs.Dir,
@@ -69,8 +77,10 @@ pub const Table = struct {
     min: []const u8,
     max: []const u8,
     filter: *block_cache.Block,
+    filter_blocked_count: usize,
     top_block: *block_cache.Block,
     top: block.View,
+    index_slots: []IndexSlot,
     refs: ref_count.RefCount = .{},
     obsolete: std.atomic.Value(bool) = .init(false),
 
@@ -95,6 +105,8 @@ pub const Table = struct {
         const top_block = try readBlock(allocator, file, size, footer.top);
         errdefer top_block.release();
         const top = try block.View.init(top_block.payload());
+        const index_slots = try parseTopSlots(allocator, top);
+        errdefer allocator.free(index_slots);
         const self = try allocator.create(Table);
         self.* = .{
             .allocator = allocator,
@@ -108,11 +120,24 @@ pub const Table = struct {
             .min = bounds.key,
             .max = bounds.value orelse "",
             .filter = filter,
+            .filter_blocked_count = bloom.blockedBlockCount(filter.payload()),
             .top_block = top_block,
             .top = top,
+            .index_slots = index_slots,
         };
         std.debug.assert(block.order(self.min, self.max) != .gt);
         return self;
+    }
+
+    fn parseTopSlots(allocator: std.mem.Allocator, top: block.View) ![]IndexSlot {
+        var list = std.ArrayListUnmanaged(IndexSlot).empty;
+        errdefer list.deinit(allocator);
+        var cur = block.Cursor{ .entries = top.entries };
+        while (try cur.next()) |entry| {
+            const handle = try block.load(block.Handle, entry.value orelse "");
+            try list.append(allocator, .{ .max_key = entry.key, .handle = handle });
+        }
+        return list.toOwnedSlice(allocator);
     }
 
     /// The last release closes the file, and deletes it once obsolete.
@@ -120,6 +145,10 @@ pub const Table = struct {
         if (!self.refs.release()) return;
         self.file.close();
         if (self.obsolete.load(.acquire)) deleteFile(self.dir, self.id);
+        for (self.index_slots) |*slot| {
+            if (slot.pinned.load(.acquire)) |held| held.release();
+        }
+        self.allocator.free(self.index_slots);
         for ([_]*block_cache.Block{ self.tail, self.filter, self.top_block }) |held| held.release();
         self.allocator.destroy(self);
     }
@@ -134,26 +163,82 @@ pub const Table = struct {
         return block.order(key, self.min) != .lt and block.order(key, self.max) != .gt;
     }
 
-    /// Looks `key` up. `hash` is `bloom.hashKey(key)`; `out` is set only on `.found`.
+    const IndexBlockRef = struct {
+        blk: *block_cache.Block,
+        owned: bool,
+    };
+
+    fn acquireIndexBlock(
+        self: *const Table,
+        slot: *IndexSlot,
+        cache: *block_cache.BlockCache,
+    ) !IndexBlockRef {
+        if (slot.pinned.load(.acquire)) |pinned| {
+            return .{ .blk = pinned, .owned = false };
+        }
+        const key = block_cache.Key{ .column = self.column, .table = self.id, .offset = slot.handle.offset };
+        const fresh = cache.get(key) orelse try readBlock(self.allocator, self.file, self.size, slot.handle);
+        errdefer fresh.release();
+        // Validate before pinning so corrupt blocks are never cached in `slot.pinned`.
+        _ = try block.View.init(fresh.payload());
+        if (cache.hasBudget()) {
+            if (slot.pinned.cmpxchgStrong(null, fresh, .acq_rel, .acquire)) |existing| {
+                if (existing) |pinned| {
+                    fresh.release();
+                    return .{ .blk = pinned, .owned = false };
+                }
+            } else {
+                return .{ .blk = fresh, .owned = false };
+            }
+        }
+        return .{ .blk = fresh, .owned = true };
+    }
+
+    /// Looks `key` up directly using lazily pinned index blocks (zero `RunIterator`
+    /// allocation and zero index-block cache-lock overhead on warm lookups).
     pub fn get(self: *const Table, cache: *block_cache.BlockCache, key: []const u8, hash: u64, out: Sink) !Lookup {
-        if (!self.covers(key) or !bloom.mayContainHash(self.filter.payload(), hash)) return .missing;
-        var at = try RunIterator.init(&.{self}, cache, key);
-        defer at.deinit();
-        const entry = at.current orelse return error.Corrupt;
+        if (!self.covers(key) or !bloom.mayContainFast(self.filter.payload(), self.filter_blocked_count, hash)) {
+            return .missing;
+        }
+        const slot_idx = if (self.index_slots.len == 1) 0 else lowerBoundSlot(self.index_slots, key);
+        if (slot_idx >= self.index_slots.len) return error.Corrupt;
+        const idx_ref = try self.acquireIndexBlock(&self.index_slots[slot_idx], cache);
+        defer if (idx_ref.owned) idx_ref.blk.release();
+        const idx_view = try block.View.init(idx_ref.blk.payload());
+        var idx_cur = try idx_view.seek(key);
+        const data_entry = try idx_cur.next() orelse return error.Corrupt;
+        const data_handle = try block.load(block.Handle, data_entry.value orelse "");
+        const data_blk = try self.readHandle(cache, data_handle);
+        defer data_blk.release();
+        const data_view = try block.View.init(data_blk.payload());
+        var data_cur = try data_view.seek(key);
+        const entry = try data_cur.next() orelse return error.Corrupt;
         if (!std.mem.eql(u8, entry.key, key)) return .missing;
         try out.set(entry.value orelse return .deleted);
         return .found;
     }
 
-    fn read(self: *const Table, cache: ?*block_cache.BlockCache, entry: block.Entry) !*block_cache.Block {
-        const handle = try block.load(block.Handle, entry.value orelse "");
+    fn readHandle(self: *const Table, cache: ?*block_cache.BlockCache, handle: block.Handle) !*block_cache.Block {
         const key = block_cache.Key{ .column = self.column, .table = self.id, .offset = handle.offset };
         if (cache) |shared| if (shared.get(key)) |hit| return hit;
         const fresh = try readBlock(self.allocator, self.file, self.size, handle);
         if (cache) |shared| shared.insert(key, fresh);
         return fresh;
     }
+
+    fn read(self: *const Table, cache: ?*block_cache.BlockCache, entry: block.Entry) !*block_cache.Block {
+        const handle = try block.load(block.Handle, entry.value orelse "");
+        return self.readHandle(cache, handle);
+    }
 };
+
+fn lowerBoundSlot(slots: []const IndexSlot, key: []const u8) usize {
+    return std.sort.lowerBound(IndexSlot, slots, key, compareSlotMax);
+}
+
+fn compareSlotMax(key: []const u8, slot: IndexSlot) std.math.Order {
+    return block.order(key, slot.max_key);
+}
 
 /// Compaction weight of a table of `size` bytes. The footer counts come from
 /// disk unchecked, so the deletion test saturates instead of trapping on a
@@ -362,4 +447,13 @@ test "sstable TableWriter and Table round-trip point gets and bloom rejection" {
     try std.testing.expectEqual(Lookup.found, try tbl.get(&cache, "a", bloom.hashKey("a"), sink));
     try std.testing.expectEqualStrings("1", out.items);
     try std.testing.expectEqual(Lookup.missing, try tbl.get(&cache, "b", bloom.hashKey("b"), sink));
+    // Verify the index block was lazily pinned after the first point lookup and
+    // subsequent lookups hit the pinned slot without extra BlockCache misses.
+    try std.testing.expect(tbl.index_slots.len > 0);
+    try std.testing.expect(tbl.index_slots[0].pinned.load(.acquire) != null);
+    const before = cache.stats();
+    try std.testing.expectEqual(Lookup.found, try tbl.get(&cache, "c", bloom.hashKey("c"), sink));
+    try std.testing.expectEqualStrings("3", out.items);
+    const after = cache.stats();
+    try std.testing.expectEqual(before.misses, after.misses);
 }

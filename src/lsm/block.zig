@@ -9,6 +9,7 @@
 //! Every 16th entry is a restart point. A lookup binary-searches those, then scans
 //! at most one interval. Integers are native little endian.
 const std = @import("std");
+const builtin = @import("builtin");
 
 pub const restart_interval: usize = 16;
 pub const tombstone_len: u32 = 0xFFFF_FFFF;
@@ -50,8 +51,98 @@ pub fn load(comptime T: type, bytes: []const u8) !T {
     return std.mem.bytesToValue(T, bytes[0..@sizeOf(T)]);
 }
 
+const arm64_has_crc = builtin.cpu.arch == .aarch64 and
+    (std.Target.aarch64.featureSetHas(builtin.cpu.features, .crc) or builtin.os.tag == .macos);
+const x86_comptime_sse42 = builtin.cpu.arch == .x86_64 and
+    std.Target.x86.featureSetHas(builtin.cpu.features, .sse4_2);
+
+var x86_sse42_state: std.atomic.Value(u8) = .init(0);
+
+fn x86HasSse42() bool {
+    if (comptime builtin.cpu.arch != .x86_64) return false;
+    if (comptime x86_comptime_sse42) return true;
+    const cached = x86_sse42_state.load(.monotonic);
+    if (cached != 0) return cached == 2;
+    var ecx: u32 = undefined;
+    asm volatile ("cpuid"
+        : [_] "={ecx}" (ecx),
+        : [_] "{eax}" (@as(u32, 1)),
+        : .{ .eax = true, .ebx = true, .edx = true });
+    const supported = (ecx & (@as(u32, 1) << 20)) != 0;
+    x86_sse42_state.store(if (supported) 2 else 1, .monotonic);
+    return supported;
+}
+
+fn crc32cArm64(seed: u32, bytes: []const u8) u32 {
+    var acc: u32 = ~seed;
+    var i: usize = 0;
+    while (i + 8 <= bytes.len) : (i += 8) {
+        const w = std.mem.readInt(u64, bytes[i..][0..8], .little);
+        acc = asm (
+            \\.arch_extension crc
+            \\crc32cx %[out:w], %[in:w], %[val]
+            : [out] "=r" (-> u32),
+            : [in] "r" (acc),
+              [val] "r" (w),
+        );
+    }
+    if (i + 4 <= bytes.len) {
+        const w = std.mem.readInt(u32, bytes[i..][0..4], .little);
+        acc = asm (
+            \\.arch_extension crc
+            \\crc32cw %[out:w], %[in:w], %[val:w]
+            : [out] "=r" (-> u32),
+            : [in] "r" (acc),
+              [val] "r" (w),
+        );
+        i += 4;
+    }
+    while (i < bytes.len) : (i += 1) {
+        acc = asm (
+            \\.arch_extension crc
+            \\crc32cb %[out:w], %[in:w], %[val:w]
+            : [out] "=r" (-> u32),
+            : [in] "r" (acc),
+              [val] "r" (@as(u32, bytes[i])),
+        );
+    }
+    return ~acc;
+}
+
+fn crc32cX86(seed: u32, bytes: []const u8) u32 {
+    var acc: u64 = ~seed;
+    var i: usize = 0;
+    while (i + 8 <= bytes.len) : (i += 8) {
+        const w = std.mem.readInt(u64, bytes[i..][0..8], .little);
+        asm ("crc32q %[val], %[crc]"
+            : [crc] "+r" (acc),
+            : [val] "r" (w),
+        );
+    }
+    while (i < bytes.len) : (i += 1) {
+        const b: u8 = bytes[i];
+        asm ("crc32b %[val], %[crc:k]"
+            : [crc] "+r" (acc),
+            : [val] "r" (b),
+        );
+    }
+    return ~@as(u32, @truncate(acc));
+}
+
+pub fn crcUpdate(seed: u32, bytes: []const u8) u32 {
+    if (!@inComptime()) {
+        if (comptime arm64_has_crc) return crc32cArm64(seed, bytes);
+        if (comptime builtin.cpu.arch == .x86_64) {
+            if (x86HasSse42()) return crc32cX86(seed, bytes);
+        }
+    }
+    var hasher = std.hash.crc.Crc32Iscsi{ .crc = ~seed };
+    hasher.update(bytes);
+    return hasher.final();
+}
+
 pub fn crc(bytes: []const u8) u32 {
-    return std.hash.crc.Crc32Iscsi.hash(bytes);
+    return crcUpdate(0, bytes);
 }
 
 /// Strips and verifies a CRC trailer.
@@ -192,4 +283,23 @@ test "block Builder and View seek round-trip sorted entries and tombstones" {
     try std.testing.expectEqualStrings("d", e2.key);
     try std.testing.expectEqualStrings("4", e2.value.?);
     try std.testing.expect((try cur.next()) == null);
+}
+
+test "hardware CRC32C matches std Crc32Iscsi across lengths, alignments, and chained updates" {
+    var buf: [4300]u8 = undefined;
+    for (&buf, 0..) |*b, i| b.* = @truncate(i *% 73 +% 19);
+
+    const lengths = [_]usize{ 0, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 31, 63, 64, 127, 513, 4096, 4291 };
+    for (0..8) |off| {
+        for (lengths) |len| {
+            const slice = buf[off..][0..len];
+            try std.testing.expectEqual(std.hash.crc.Crc32Iscsi.hash(slice), crc(slice));
+        }
+    }
+
+    var sw = std.hash.crc.Crc32Iscsi.init();
+    sw.update(buf[0..8]);
+    sw.update(buf[8..4104]);
+    const chained = crcUpdate(crcUpdate(0, buf[0..8]), buf[8..4104]);
+    try std.testing.expectEqual(sw.final(), chained);
 }

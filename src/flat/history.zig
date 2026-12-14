@@ -38,6 +38,7 @@ const RunningState = struct {
 
     fn currentAccount(self: *RunningState, ah: [32]u8) !?codec.AccountRecord {
         if (self.accounts.get(ah)) |rec| return rec;
+        if (self.db.cache.accounts.peek(ah)) |cached| return cached;
         if (try self.db.kv.get(.accounts, &ah, &self.db.scratch, self.db.allocator)) {
             return try codec.decodeAccount(self.db.scratch.items);
         }
@@ -47,6 +48,7 @@ const RunningState = struct {
     fn currentStorage(self: *RunningState, sk: [64]u8) !u256 {
         if (self.storage.get(sk)) |val| return val;
         if (self.wiped.contains(sk[0..32].*)) return 0;
+        if (self.db.cache.storage.peek(sk)) |cached| return cached;
         if (try self.db.kv.get(.storage, &sk, &self.db.scratch, self.db.allocator)) {
             return try codec.decodeSlotValue(self.db.scratch.items);
         }

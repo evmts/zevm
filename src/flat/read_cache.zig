@@ -51,6 +51,12 @@ pub fn BoundedLru(comptime K: type, comptime V: type, comptime entry_bytes: usiz
             return self.map.count();
         }
 
+        /// Non-mutating lookup that leaves LRU order and hit/miss counters untouched.
+        pub fn peek(self: *const Self, key: K) ?V {
+            const idx = self.map.get(key) orelse return null;
+            return self.nodes.items[idx].value;
+        }
+
         pub fn get(self: *Self, key: K) ?V {
             const idx = self.map.get(key) orelse {
                 self.misses += 1;
