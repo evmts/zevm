@@ -220,7 +220,7 @@ pub fn rewindPersistedBlock(
 
     var storage_roots = std.AutoHashMapUnmanaged([32]u8, [32]u8).empty;
     defer storage_roots.deinit(allocator);
-    try runParallelStorageTries(allocator, db, exec, persisted.hash, &scratch_layer, &slots_by_acct, &storage_roots);
+    try runParallelStorageTries(allocator, db, exec, persisted.hash, &scratch_layer, &slots_by_acct, &storage_roots, &.{});
 
     // Every contract whose storage was rewound must match its pre-image storage_root.
     var sr_it = storage_roots.iterator();
@@ -322,6 +322,46 @@ const SlotWrite = struct {
     value: u256,
 };
 
+const DirtyAccount = struct {
+    addr: primitives.Address,
+    account_hash: [32]u8,
+};
+
+const AccountTriePrefetchCtx = struct {
+    db: *flat_db.FlatDb,
+    parent_hash: [32]u8,
+    root_rlp: []const u8,
+    entries: []const DirtyAccount,
+
+    fn runItem(
+        raw: *anyopaque,
+        index: usize,
+        scratch: *std.ArrayList(u8),
+        allocator: std.mem.Allocator,
+        remaining_work: *const std.atomic.Value(usize),
+    ) void {
+        const self: *const AccountTriePrefetchCtx = @ptrCast(@alignCast(raw));
+        const nibs = path_key.Nibbles.fromHash(self.entries[index].account_hash);
+        const first_step = node_codec.nextChildOnPath(self.root_rlp, &nibs.buf, 0) catch return;
+        var depth: usize = switch (first_step) {
+            .done => return,
+            .descend => |next_depth| next_depth,
+        };
+        while (depth < path_key.max_nibbles) {
+            if (remaining_work.load(.acquire) == 0) return;
+            const pk = path_key.encodePath(nibs.buf[0..depth]);
+            scratch.clearRetainingCapacity();
+            const found = self.db.getTrieAccount(self.parent_hash, pk.slice(), scratch, allocator) catch return;
+            if (!found) return;
+            const step = node_codec.nextChildOnPath(scratch.items, &nibs.buf, depth) catch return;
+            switch (step) {
+                .done => return,
+                .descend => |next_depth| depth = next_depth,
+            }
+        }
+    }
+};
+
 const StorageJob = struct {
     account_hash: [32]u8,
     store: ScratchStorageTrieStore,
@@ -348,6 +388,21 @@ fn buildLayerAndRoot(
     defer dirty_addrs.deinit(allocator);
     try collectDirtyAddresses(allocator, sm, &dirty_addrs);
 
+    const dirty_entries = try allocator.alloc(DirtyAccount, dirty_addrs.count());
+    defer allocator.free(dirty_entries);
+    {
+        var di: usize = 0;
+        var addr_it = dirty_addrs.keyIterator();
+        while (addr_it.next()) |addr_ptr| {
+            const addr = addr_ptr.*;
+            dirty_entries[di] = .{
+                .addr = addr,
+                .account_hash = flat_keys.accountHash(addr.bytes),
+            };
+            di += 1;
+        }
+    }
+
     try stageWipesAndCode(sm, layer);
 
     var slots_by_acct = std.AutoHashMapUnmanaged([32]u8, std.ArrayListUnmanaged(SlotWrite)).empty;
@@ -358,12 +413,23 @@ fn buildLayerAndRoot(
     }
     try stageDirtyStorage(allocator, sm, layer, &slots_by_acct);
 
-    // Parallel per-contract storage trie merkleization via `platform.Executor`.
+    // Parallel per-contract (and 16-way split heavy-contract) storage trie
+    // merkleization via `platform.Executor`, overlapping account-trie path
+    // prefetching onto idle workers while stragglers finish.
     var storage_roots = std.AutoHashMapUnmanaged([32]u8, [32]u8).empty;
     defer storage_roots.deinit(allocator);
     const prof = telemetry.currentBlockProfile();
     const t_stor = if (prof != null) telemetry.nowNs() else 0;
-    try runParallelStorageTries(allocator, db, exec, parent_hash, layer, &slots_by_acct, &storage_roots);
+    try runParallelStorageTries(
+        allocator,
+        db,
+        exec,
+        parent_hash,
+        layer,
+        &slots_by_acct,
+        &storage_roots,
+        dirty_entries,
+    );
     if (prof) |p| p.storage_roots_ns +|= telemetry.elapsedNs(t_stor);
 
     return stageAccountsAndComputeRoot(
@@ -374,7 +440,7 @@ fn buildLayerAndRoot(
         parent_hash,
         prune_empty,
         layer,
-        &dirty_addrs,
+        dirty_entries,
         &storage_roots,
     );
 }
@@ -428,6 +494,7 @@ fn runParallelStorageTries(
     layer: *flat_layer.BlockLayer,
     slots_by_acct: *const std.AutoHashMapUnmanaged([32]u8, std.ArrayListUnmanaged(SlotWrite)),
     storage_roots: *std.AutoHashMapUnmanaged([32]u8, [32]u8),
+    account_prefetch_entries: []const DirtyAccount,
 ) !void {
     const count = slots_by_acct.count();
     if (count == 0) return;
@@ -456,13 +523,13 @@ fn runParallelStorageTries(
         }
         jobs.appendAssumeCapacity(.{
             .account_hash = ah,
-            .store = .{
-                .allocator = allocator,
-                .db = db,
-                .parent_hash = parent_hash,
-                .account_hash = ah,
-                .wiped = layer.wiped_storage.contains(ah),
-            },
+            .store = ScratchStorageTrieStore.init(
+                allocator,
+                db,
+                parent_hash,
+                ah,
+                layer.wiped_storage.contains(ah),
+            ),
             .mutations = muts,
             .rlp_bufs = bufs,
         });
@@ -476,16 +543,28 @@ fn runParallelStorageTries(
         };
     }
 
-    if (count == 1 and jobs.items[0].mutations.len >= path_parallel.PARALLEL_ROOT_THRESHOLD) {
-        batches[0].result_root = try path_parallel.applyMutationsParallel(
-            allocator,
-            exec,
-            batches[0].store,
-            batches[0].mutations,
-        );
-    } else {
-        try path_parallel.updateStorageTries(allocator, exec, batches);
+    var acct_root_buf = std.ArrayList(u8){};
+    defer acct_root_buf.deinit(allocator);
+    var prefetch_ctx: AccountTriePrefetchCtx = undefined;
+    var prefetch: ?path_parallel.IdlePrefetch = null;
+    if (exec.parallelism() > 1 and account_prefetch_entries.len > 0) {
+        const root_pk = path_key.encodePath(&.{});
+        if (db.getTrieAccount(parent_hash, root_pk.slice(), &acct_root_buf, allocator) catch false) {
+            prefetch_ctx = .{
+                .db = db,
+                .parent_hash = parent_hash,
+                .root_rlp = acct_root_buf.items,
+                .entries = account_prefetch_entries,
+            };
+            prefetch = .{
+                .ctx = @ptrCast(&prefetch_ctx),
+                .count = account_prefetch_entries.len,
+                .run_item = AccountTriePrefetchCtx.runItem,
+            };
+        }
     }
+
+    try path_parallel.updateStorageTriesWithPrefetch(allocator, exec, batches, prefetch);
 
     for (jobs.items, batches) |*j, b| {
         try storage_roots.put(allocator, j.account_hash, b.result_root);
@@ -504,7 +583,7 @@ fn stageAccountsAndComputeRoot(
     parent_hash: [32]u8,
     prune_empty: bool,
     layer: *flat_layer.BlockLayer,
-    dirty_addrs: *const std.AutoHashMapUnmanaged(primitives.Address, void),
+    dirty_entries: []const DirtyAccount,
     storage_roots: *const std.AutoHashMapUnmanaged([32]u8, [32]u8),
 ) ![32]u8 {
     var acct_muts = std.ArrayListUnmanaged(path_trie.Mutation).empty;
@@ -515,10 +594,9 @@ fn stageAccountsAndComputeRoot(
         acct_muts.deinit(allocator);
     }
 
-    var addr_it = dirty_addrs.keyIterator();
-    while (addr_it.next()) |addr_ptr| {
-        const addr = addr_ptr.*;
-        const ah = flat_keys.accountHash(addr.bytes);
+    for (dirty_entries) |entry| {
+        const addr = entry.addr;
+        const ah = entry.account_hash;
         if (sm.isAccountDeleted(addr) and !hasOverlayWrites(sm, addr)) {
             try layer.putAccount(ah, null);
             try acct_muts.append(allocator, .{ .key_hash = ah, .value = null });
@@ -646,9 +724,9 @@ const LayerAccountTrieStore = struct {
     }
 };
 
-/// Per-contract lock-free scratch store used by parallel storage trie workers.
+/// Per-contract lock-free arena-backed scratch store used by parallel storage trie workers.
 const ScratchStorageTrieStore = struct {
-    allocator: std.mem.Allocator,
+    arena_state: std.heap.ArenaAllocator,
     db: *flat_db.FlatDb,
     parent_hash: [32]u8,
     account_hash: [32]u8,
@@ -657,13 +735,24 @@ const ScratchStorageTrieStore = struct {
 
     const vtable = path_trie.Store.VTable{ .get = getVTable, .put = putVTable };
 
+    fn init(
+        allocator: std.mem.Allocator,
+        db: *flat_db.FlatDb,
+        parent_hash: [32]u8,
+        account_hash: [32]u8,
+        wiped: bool,
+    ) ScratchStorageTrieStore {
+        return .{
+            .arena_state = std.heap.ArenaAllocator.init(allocator),
+            .db = db,
+            .parent_hash = parent_hash,
+            .account_hash = account_hash,
+            .wiped = wiped,
+        };
+    }
+
     fn deinit(self: *ScratchStorageTrieStore) void {
-        var it = self.staged.iterator();
-        while (it.next()) |e| {
-            self.allocator.free(e.key_ptr.*);
-            if (e.value_ptr.*) |v| self.allocator.free(v);
-        }
-        self.staged.deinit(self.allocator);
+        self.arena_state.deinit();
     }
 
     fn store(self: *ScratchStorageTrieStore) path_trie.Store {
@@ -692,17 +781,15 @@ const ScratchStorageTrieStore = struct {
 
     fn putVTable(ptr: *anyopaque, nibbles: []const u8, rlp: ?[]const u8) anyerror!void {
         const self: *ScratchStorageTrieStore = @ptrCast(@alignCast(ptr));
+        const arena = self.arena_state.allocator();
         const sk = path_key.encodeStoragePath(self.account_hash, nibbles);
-        const dup_val: ?[]u8 = if (rlp) |b| try self.allocator.dupe(u8, b) else null;
-        errdefer if (dup_val) |v| self.allocator.free(v);
+        const dup_val: ?[]u8 = if (rlp) |b| try arena.dupe(u8, b) else null;
         if (self.staged.getPtr(sk.slice())) |existing| {
-            if (existing.*) |old| self.allocator.free(old);
             existing.* = dup_val;
             return;
         }
-        const dup_key = try self.allocator.dupe(u8, sk.slice());
-        errdefer self.allocator.free(dup_key);
-        try self.staged.put(self.allocator, dup_key, dup_val);
+        const dup_key = try arena.dupe(u8, sk.slice());
+        try self.staged.put(arena, dup_key, dup_val);
     }
 };
 

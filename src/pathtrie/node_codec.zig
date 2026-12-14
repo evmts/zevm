@@ -62,27 +62,96 @@ pub const Node = union(enum) {
     }
 };
 
-/// Encodes `node` as canonical Ethereum MPT RLP. Caller owns returned slice.
+/// Encodes `node` as canonical Ethereum MPT RLP in a single exact-size
+/// allocation (zero intermediate payload buffer growth or second copy).
+/// Caller owns returned slice.
 pub fn encodeNode(allocator: std.mem.Allocator, node: *const Node) ![]u8 {
-    var payload = std.ArrayList(u8){};
-    defer payload.deinit(allocator);
     switch (node.*) {
         .leaf => |l| {
-            var hp: [33]u8 = undefined;
-            try appendRlpBytes(allocator, &payload, path_key.hpEncode(&hp, l.suffix.slice(), true));
-            try appendRlpBytes(allocator, &payload, l.value);
+            var hp_buf: [33]u8 = undefined;
+            const hp = path_key.hpEncode(&hp_buf, l.suffix.slice(), true);
+            const payload_len = rlpBytesEncodedLen(hp) + rlpBytesEncodedLen(l.value);
+            const total_len = rlpListHeaderLen(payload_len) + payload_len;
+            const out = try allocator.alloc(u8, total_len);
+            var pos = writeListHeader(out, payload_len);
+            pos += writeRlpBytes(out[pos..], hp);
+            pos += writeRlpBytes(out[pos..], l.value);
+            std.debug.assert(pos == total_len);
+            return out;
         },
         .extension => |e| {
-            var hp: [33]u8 = undefined;
-            try appendRlpBytes(allocator, &payload, path_key.hpEncode(&hp, e.prefix.slice(), false));
-            try appendChildRef(allocator, &payload, &e.child);
+            var hp_buf: [33]u8 = undefined;
+            const hp = path_key.hpEncode(&hp_buf, e.prefix.slice(), false);
+            const payload_len = rlpBytesEncodedLen(hp) + childRefEncodedLen(&e.child);
+            const total_len = rlpListHeaderLen(payload_len) + payload_len;
+            const out = try allocator.alloc(u8, total_len);
+            var pos = writeListHeader(out, payload_len);
+            pos += writeRlpBytes(out[pos..], hp);
+            pos += writeChildRef(out[pos..], &e.child);
+            std.debug.assert(pos == total_len);
+            return out;
         },
         .branch => |*b| {
-            for (&b.children) |*child| try appendChildRef(allocator, &payload, child);
-            try payload.append(allocator, 0x80); // 17th item: empty value for fixed-length secure keys
+            var payload_len: usize = 1; // 17th item: empty value (0x80) for fixed-length secure keys
+            for (&b.children) |*child| payload_len += childRefEncodedLen(child);
+            const total_len = rlpListHeaderLen(payload_len) + payload_len;
+            const out = try allocator.alloc(u8, total_len);
+            var pos = writeListHeader(out, payload_len);
+            for (&b.children) |*child| pos += writeChildRef(out[pos..], child);
+            out[pos] = 0x80;
+            pos += 1;
+            std.debug.assert(pos == total_len);
+            return out;
         },
     }
-    return wrapRlpList(allocator, payload.items);
+}
+
+/// Result of inspecting a persisted MPT node RLP along a target 64-nibble key
+/// path without heap allocation.
+pub const PathStep = union(enum) {
+    /// Target path terminates here (leaf, empty child, inline child, or diverged extension).
+    done,
+    /// Next disk-persisted (`>= 32`-byte, hash-referenced) child lives at `nibbles[0..next_depth]`.
+    descend: usize,
+};
+
+/// Inspects canonical MPT node `rlp` at `depth` along target `nibbles` with zero
+/// heap allocations, returning the next persisted child depth if the walk should
+/// descend further on disk.
+pub fn nextChildOnPath(rlp: []const u8, nibbles: []const u8, depth: usize) error{Corrupt}!PathStep {
+    if (depth >= nibbles.len) return .done;
+    const body = try unwrapRlpList(rlp);
+    var items: [17]RlpItem = undefined;
+    var count: usize = 0;
+    var pos: usize = 0;
+    while (pos < body.len) {
+        if (count >= 17) return error.Corrupt;
+        items[count] = try readRlpItem(body, &pos);
+        count += 1;
+    }
+    if (count == 2) {
+        if (items[0].is_list) return error.Corrupt;
+        const hp = try path_key.hpDecode(items[0].payload);
+        if (hp.is_leaf) return .done;
+        const pref = hp.nibbles.slice();
+        if (pref.len == 0 or depth + pref.len > nibbles.len) return .done;
+        if (!std.mem.eql(u8, pref, nibbles[depth .. depth + pref.len])) return .done;
+        const child = try parseChildRef(items[1]);
+        return switch (child) {
+            .hash => .{ .descend = depth + pref.len },
+            .empty, .inline_rlp => .done,
+        };
+    }
+    if (count == 17) {
+        const nib = nibbles[depth];
+        if (nib >= 16) return error.Corrupt;
+        const child = try parseChildRef(items[nib]);
+        return switch (child) {
+            .hash => .{ .descend = depth + 1 },
+            .empty, .inline_rlp => .done,
+        };
+    }
+    return error.Corrupt;
 }
 
 /// Decodes canonical MPT node RLP. Caller owns returned `Node` (call `deinit`).
@@ -127,54 +196,85 @@ pub fn rootHashOfRlp(rlp: []const u8) [32]u8 {
     return out;
 }
 
-fn appendChildRef(allocator: std.mem.Allocator, out: *std.ArrayList(u8), child: *const ChildRef) !void {
-    switch (child.*) {
-        .empty => try out.append(allocator, 0x80),
-        .inline_rlp => try out.appendSlice(allocator, child.inlineSlice()),
-        .hash => |h| {
-            try out.append(allocator, 0x80 + 32);
-            try out.appendSlice(allocator, &h);
-        },
-    }
+fn beLenBytes(len: usize) usize {
+    var v: u64 = @intCast(len);
+    var n: usize = 0;
+    while (v > 0) : (v >>= 8) n += 1;
+    return n;
 }
 
-fn appendRlpBytes(allocator: std.mem.Allocator, out: *std.ArrayList(u8), bytes: []const u8) !void {
+fn rlpBytesEncodedLen(bytes: []const u8) usize {
+    if (bytes.len == 1 and bytes[0] < 0x80) return 1;
+    if (bytes.len <= 55) return 1 + bytes.len;
+    return 1 + beLenBytes(bytes.len) + bytes.len;
+}
+
+fn childRefEncodedLen(child: *const ChildRef) usize {
+    return switch (child.*) {
+        .empty => 1,
+        .inline_rlp => child.inline_rlp.len,
+        .hash => 33,
+    };
+}
+
+fn rlpListHeaderLen(payload_len: usize) usize {
+    if (payload_len <= 55) return 1;
+    return 1 + beLenBytes(payload_len);
+}
+
+fn writeListHeader(out: []u8, payload_len: usize) usize {
+    if (payload_len <= 55) {
+        out[0] = 0xc0 + @as(u8, @intCast(payload_len));
+        return 1;
+    }
+    var len_be: [8]u8 = undefined;
+    std.mem.writeInt(u64, &len_be, payload_len, .big);
+    var start: usize = 0;
+    while (start < 8 and len_be[start] == 0) : (start += 1) {}
+    const n = 8 - start;
+    out[0] = 0xf7 + @as(u8, @intCast(n));
+    @memcpy(out[1 .. 1 + n], len_be[start..8]);
+    return 1 + n;
+}
+
+fn writeRlpBytes(out: []u8, bytes: []const u8) usize {
     if (bytes.len == 1 and bytes[0] < 0x80) {
-        try out.append(allocator, bytes[0]);
-        return;
+        out[0] = bytes[0];
+        return 1;
     }
     if (bytes.len <= 55) {
-        try out.append(allocator, 0x80 + @as(u8, @intCast(bytes.len)));
-        try out.appendSlice(allocator, bytes);
-        return;
+        out[0] = 0x80 + @as(u8, @intCast(bytes.len));
+        @memcpy(out[1 .. 1 + bytes.len], bytes);
+        return 1 + bytes.len;
     }
     var len_be: [8]u8 = undefined;
     std.mem.writeInt(u64, &len_be, bytes.len, .big);
     var start: usize = 0;
     while (start < 8 and len_be[start] == 0) : (start += 1) {}
     const n = 8 - start;
-    try out.append(allocator, 0xb7 + @as(u8, @intCast(n)));
-    try out.appendSlice(allocator, len_be[start..8]);
-    try out.appendSlice(allocator, bytes);
+    out[0] = 0xb7 + @as(u8, @intCast(n));
+    @memcpy(out[1 .. 1 + n], len_be[start..8]);
+    @memcpy(out[1 + n .. 1 + n + bytes.len], bytes);
+    return 1 + n + bytes.len;
 }
 
-fn wrapRlpList(allocator: std.mem.Allocator, payload: []const u8) ![]u8 {
-    if (payload.len <= 55) {
-        const out = try allocator.alloc(u8, 1 + payload.len);
-        out[0] = 0xc0 + @as(u8, @intCast(payload.len));
-        @memcpy(out[1..], payload);
-        return out;
+fn writeChildRef(out: []u8, child: *const ChildRef) usize {
+    switch (child.*) {
+        .empty => {
+            out[0] = 0x80;
+            return 1;
+        },
+        .inline_rlp => {
+            const slice = child.inlineSlice();
+            @memcpy(out[0..slice.len], slice);
+            return slice.len;
+        },
+        .hash => |h| {
+            out[0] = 0x80 + 32;
+            @memcpy(out[1..33], &h);
+            return 33;
+        },
     }
-    var len_be: [8]u8 = undefined;
-    std.mem.writeInt(u64, &len_be, payload.len, .big);
-    var start: usize = 0;
-    while (start < 8 and len_be[start] == 0) : (start += 1) {}
-    const n = 8 - start;
-    const out = try allocator.alloc(u8, 1 + n + payload.len);
-    out[0] = 0xf7 + @as(u8, @intCast(n));
-    @memcpy(out[1 .. 1 + n], len_be[start..8]);
-    @memcpy(out[1 + n ..], payload);
-    return out;
 }
 
 const RlpItem = struct {
@@ -268,4 +368,75 @@ test "node codec roundtrips leaf, extension, and branch with inline children" {
     try std.testing.expectEqualSlices(u8, leaf_rlp, dec.branch.children[0].inlineSlice());
     try std.testing.expectEqualSlices(u8, &([_]u8{0xab} ** 32), &dec.branch.children[15].hash);
     try std.testing.expect(dec.branch.children[7].isEmpty());
+}
+
+test "single-pass encodeNode handles long RLP boundaries and nextChildOnPath walks without allocation" {
+    const allocator = std.testing.allocator;
+    const lengths = [_]usize{ 0, 1, 55, 56, 300 };
+    for (lengths) |len| {
+        const val = try allocator.alloc(u8, len);
+        defer allocator.free(val);
+        for (val, 0..) |*b, i| b.* = if (len == 1) 0x7f else @intCast((i * 31 + 7) & 0xff);
+        var leaf = Node{ .leaf = .{
+            .suffix = path_key.Nibbles.fromSlice(&.{ 0xa, 0xb, 0xc, 0xd }),
+            .value = val,
+        } };
+        const encoded = try encodeNode(allocator, &leaf);
+        defer allocator.free(encoded);
+        var decoded = try decodeNode(allocator, encoded);
+        defer decoded.deinit(allocator);
+        try std.testing.expectEqualSlices(u8, val, decoded.leaf.value);
+        try std.testing.expectEqualSlices(u8, &.{ 0xa, 0xb, 0xc, 0xd }, decoded.leaf.suffix.slice());
+    }
+
+    // Single-byte >= 0x80 leaf value
+    var high_byte = [_]u8{0x80};
+    const high_leaf = Node{ .leaf = .{
+        .suffix = path_key.Nibbles.fromSlice(&.{1}),
+        .value = &high_byte,
+    } };
+    const high_enc = try encodeNode(allocator, &high_leaf);
+    defer allocator.free(high_enc);
+    var high_dec = try decodeNode(allocator, high_enc);
+    defer high_dec.deinit(allocator);
+    try std.testing.expectEqualSlices(u8, &high_byte, high_dec.leaf.value);
+
+    // nextChildOnPath on leaf -> .done
+    var nibs: [64]u8 = [_]u8{0} ** 64;
+    nibs[0] = 0xf;
+    nibs[1] = 0x2;
+    nibs[2] = 0x9;
+    try std.testing.expectEqual(PathStep.done, try nextChildOnPath(high_enc, &nibs, 0));
+
+    // nextChildOnPath on extension (matching vs diverging vs inline)
+    const ext_hash = Node{ .extension = .{
+        .prefix = path_key.Nibbles.fromSlice(&.{ 0xf, 0x2 }),
+        .child = .{ .hash = [_]u8{0xcd} ** 32 },
+    } };
+    const ext_hash_rlp = try encodeNode(allocator, &ext_hash);
+    defer allocator.free(ext_hash_rlp);
+    try std.testing.expectEqual(PathStep{ .descend = 2 }, try nextChildOnPath(ext_hash_rlp, &nibs, 0));
+    var other_nibs = nibs;
+    other_nibs[1] = 0x3;
+    try std.testing.expectEqual(PathStep.done, try nextChildOnPath(ext_hash_rlp, &other_nibs, 0));
+
+    const ext_inline = Node{ .extension = .{
+        .prefix = path_key.Nibbles.fromSlice(&.{ 0xf, 0x2 }),
+        .child = ChildRef.fromNodeRlp(high_enc),
+    } };
+    const ext_inline_rlp = try encodeNode(allocator, &ext_inline);
+    defer allocator.free(ext_inline_rlp);
+    try std.testing.expectEqual(PathStep.done, try nextChildOnPath(ext_inline_rlp, &nibs, 0));
+
+    // nextChildOnPath on branch (hash vs inline vs empty)
+    var branch = Node{ .branch = .{} };
+    branch.branch.children[0] = ChildRef.fromNodeRlp(high_enc);
+    branch.branch.children[15] = .{ .hash = [_]u8{0xab} ** 32 };
+    const branch_rlp = try encodeNode(allocator, &branch);
+    defer allocator.free(branch_rlp);
+    try std.testing.expectEqual(PathStep{ .descend = 1 }, try nextChildOnPath(branch_rlp, &nibs, 0));
+    var zero_nibs = [_]u8{0} ** 64;
+    try std.testing.expectEqual(PathStep.done, try nextChildOnPath(branch_rlp, &zero_nibs, 0));
+    var empty_nibs = [_]u8{7} ** 64;
+    try std.testing.expectEqual(PathStep.done, try nextChildOnPath(branch_rlp, &empty_nibs, 0));
 }
