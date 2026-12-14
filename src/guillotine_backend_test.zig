@@ -670,3 +670,26 @@ test "ReusableEvm KECCAK256 matches std Keccak256 across empty, 32B, 64B, single
         try std.testing.expectEqual(expected_word, try outputWord(&reusable, req));
     }
 }
+
+test "HostDatabase pointer rollback preserves unrelated parent writes after clear" {
+    const a = std.testing.allocator;
+    for ([_]bool{ false, true }) |mutate| {
+        var sm = try state_manager.StateManager.init(a, null);
+        defer sm.deinit();
+        var adapter = host_adapter.HostAdapter{ .state = &sm };
+        var db = guillotine_backend.HostDatabase.init(a);
+        defer db.deinit();
+        const parent = primitives.Address.fromU256(300);
+        const child = primitives.Address.fromU256(301);
+        db.resetForTx(adapter.hostInterface(), .OSAKA, parent, &.{});
+        try db.set_storage(parent.bytes, 1, 42);
+        const snapshot = try db.create_snapshot();
+        try db.clear_account_storage(child.bytes);
+        _ = try db.set_absent_storage_hashed_ptr(child.bytes, 1, 0, 0);
+        if (mutate) try db.set_storage(child.bytes, 1, 9);
+        try db.revert_to_snapshot(snapshot);
+        db.flushToHost();
+        try std.testing.expectEqual(@as(u256, 42), try sm.getStorage(parent, 1));
+        try std.testing.expectEqual(@as(u256, 0), try sm.getStorage(child, 1));
+    }
+}

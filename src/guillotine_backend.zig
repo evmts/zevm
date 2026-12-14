@@ -154,6 +154,7 @@ pub const HostDatabase = struct {
     const Snapshot = struct {
         id: u64,
         undo_len: usize,
+        dirty_len: usize,
     };
 
     const UndoEntry = union(enum) {
@@ -838,11 +839,14 @@ pub const HostDatabase = struct {
 
     pub fn revert_to_depth(self: *HostDatabase, depth: usize) void {
         if (depth >= self.snapshots.items.len) return;
-        const target_undo_len = self.snapshots.items[depth].undo_len;
+        const target = self.snapshots.items[depth];
+        // A synthetic zero after a clear can have an undo record without
+        // ever joining the dirty list. Restore each list independently.
+        self.dirty_slots.shrinkRetainingCapacity(target.dirty_len);
         self.snapshots.shrinkRetainingCapacity(depth);
         self.bumpStorageEpoch();
         self.bumpSnapshotEpoch();
-        self.unwindUndoLog(target_undo_len);
+        self.unwindUndoLog(target.undo_len);
     }
 
     pub fn commit_to_depth(self: *HostDatabase, depth: usize) void {
@@ -874,8 +878,6 @@ pub const HostDatabase = struct {
                 .storage => |s| {
                     const group = self.storage.getPtr(s.key.address).?;
                     const slot = group.slots.getPtr(s.key.key).?;
-                    // Undo order is exactly the reverse of first-write order.
-                    if (!s.listed) _ = self.dirty_slots.pop();
                     group.update(slot, s.prev orelse 0);
                     if (s.prev == null) {
                         // The original zero was synthetic after a clear. A later
@@ -918,6 +920,7 @@ pub const HostDatabase = struct {
         self.snapshots.append(self.allocator, .{
             .id = id,
             .undo_len = self.undo_log.items.len,
+            .dirty_len = self.dirty_slots.items.len,
         }) catch return self.noteOom();
         self.bumpSnapshotEpoch();
         return id;
@@ -1081,13 +1084,15 @@ pub fn handles(request: evm_backend.ExecutionRequest) bool {
 /// and memory pools, the call arena, and `HostDatabase` backing maps across
 /// transactions.
 pub const ReusableEvm = struct {
+    // Older pins provide thread-local caching only. Attach a shared table
+    // when the backend supports per-instance ownership.
+    const owns_keccak_table = @hasDecl(guillotine.keccak_cache, "OwnedTable");
     const fork_count = @typeInfo(CanonicalFork).@"enum".fields.len;
 
     allocator: std.mem.Allocator,
     db: HostDatabase,
-    /// Persistent `2^17`-entry Keccak-256 cache owned by this EVM so Engine API
-    /// requests handled on different HTTP worker threads share one warm table.
-    keccak_table: guillotine.keccak_cache.OwnedTable = .{},
+    keccak_table: if (owns_keccak_table) guillotine.keccak_cache.OwnedTable else void =
+        if (owns_keccak_table) .{} else {},
     /// Type-erased `*EvmTypeFor(fork)` pointers indexed by `@intFromEnum(CanonicalFork)`.
     instances: [fork_count]?*anyopaque = .{null} ** fork_count,
     /// Scratch buffer holding `block_hashes` in Guillotine's newest-first order
@@ -1112,7 +1117,7 @@ pub const ReusableEvm = struct {
                 self.instances[idx] = null;
             }
         }
-        self.keccak_table.deinit();
+        if (comptime owns_keccak_table) self.keccak_table.deinit();
         self.db.deinit();
     }
 
@@ -1194,8 +1199,8 @@ pub const ReusableEvm = struct {
     ) evm_backend.ExecuteError!evm_backend.ExecutionResult {
         const EvmT = EvmTypeFor(fork);
         const hardfork = comptime fork.toHardfork();
-        self.keccak_table.attach();
-        defer self.keccak_table.detach();
+        if (comptime owns_keccak_table) self.keccak_table.attach();
+        defer if (comptime owns_keccak_table) self.keccak_table.detach();
         const prepared = prepareTxContext(&self.db, &self.recent_block_hashes, request);
         const evm = try self.getOrCreateInstance(fork, prepared.block_info, prepared.tx_context, request.gas_price, request.caller);
         return executeOnEvm(EvmT, hardfork, evm, &self.db, result_allocator, request, &.{});
