@@ -32,6 +32,9 @@ pub const Memtable = struct {
     arena: std.heap.ArenaAllocator,
     refs: ref_count.RefCount = .{},
     head: *Node,
+    /// Highest linked skip-list height (`0` when empty). Allows readers to skip
+    /// empty memtables in a single atomic load and start searches at live height.
+    max_level: std.atomic.Value(usize) = .init(0),
     random: std.Random.DefaultPrng = .init(0x5A45_564D),
     /// Approximate memory of the linked nodes. Writer only.
     bytes: usize = 0,
@@ -51,14 +54,27 @@ pub const Memtable = struct {
         self.allocator.destroy(self);
     }
 
+    /// Allocates `Node`, `links[height]`, `key`, and `value` in a single
+    /// contiguous arena slab so skip-list links and key bytes share cache lines.
     fn allocNode(self: *Memtable, key: []const u8, value: ?[]const u8, seq: u64, height: usize) !*Node {
         std.debug.assert(height >= 1 and height <= max_height);
-        const arena = self.arena.allocator();
-        const node = try arena.create(Node);
-        const links = try arena.alloc(?*Node, height);
+        const links_off = std.mem.alignForward(usize, @sizeOf(Node), @alignOf(?*Node));
+        const key_off = links_off + height * @sizeOf(?*Node);
+        const val_len = if (value) |bytes| bytes.len else 0;
+        const total = key_off + key.len + val_len;
+        const raw = try self.arena.allocator().alignedAlloc(u8, .fromByteUnits(@alignOf(Node)), total);
+        const node: *Node = @ptrCast(raw.ptr);
+        const links_ptr: [*]?*Node = @ptrCast(@alignCast(raw.ptr + links_off));
+        const links = links_ptr[0..height];
         @memset(links, null);
-        const owned_value = if (value) |bytes| try arena.dupe(u8, bytes) else null;
-        node.* = .{ .seq = seq, .entry = .{ .key = try arena.dupe(u8, key), .value = owned_value }, .links = links };
+        const owned_key = raw[key_off..][0..key.len];
+        @memcpy(owned_key, key);
+        const owned_val: ?[]const u8 = if (value) |bytes| blk: {
+            const dst = raw[key_off + key.len ..][0..bytes.len];
+            @memcpy(dst, bytes);
+            break :blk dst;
+        } else null;
+        node.* = .{ .seq = seq, .entry = .{ .key = owned_key, .value = owned_val }, .links = links };
         return node;
     }
 
@@ -73,20 +89,30 @@ pub const Memtable = struct {
     /// Publishes a prepared node. Writer only.
     pub fn link(self: *Memtable, node: *Node) void {
         var before: [max_height]*Node = undefined;
-        const after = self.search(node.entry.key, node.seq, &before);
+        const after = self.searchFrom(node.entry.key, node.seq, max_height, &before);
         std.debug.assert(after == null or after.?.seq != node.seq);
         for (node.links, before[0..node.links.len], 0..) |*slot, previous, level| {
             slot.* = previous.next(level);
             @atomicStore(?*Node, &previous.links[level], node, .release);
         }
+        if (node.links.len > self.max_level.load(.monotonic)) {
+            self.max_level.store(node.links.len, .release);
+        }
         const value_len = if (node.entry.value) |value| value.len else 0;
         self.bytes += @sizeOf(Node) + node.links.len * @sizeOf(?*Node) + node.entry.key.len + value_len;
     }
 
-    /// First node at or after (`key`, `seq`), with its predecessors.
-    fn search(self: *const Memtable, key: []const u8, seq: u64, before: ?*[max_height]*Node) ?*Node {
+    /// First node at or after (`key`, `seq`), starting from `start_level`.
+    fn searchFrom(
+        self: *const Memtable,
+        key: []const u8,
+        seq: u64,
+        start_level: usize,
+        before: ?*[max_height]*Node,
+    ) ?*Node {
+        std.debug.assert(start_level >= 1 and start_level <= max_height);
         var node = self.head;
-        var level: usize = max_height;
+        var level: usize = start_level;
         while (true) {
             level -= 1;
             var next = node.next(level);
@@ -101,14 +127,18 @@ pub const Memtable = struct {
 
     /// Newest entry of `key` visible at `seq`.
     pub fn get(self: *const Memtable, key: []const u8, seq: u64) ?block.Entry {
-        const node = self.search(key, seq, null) orelse return null;
+        const top = self.max_level.load(.acquire);
+        if (top == 0) return null;
+        const node = self.searchFrom(key, seq, top, null) orelse return null;
         return if (std.mem.eql(u8, node.entry.key, key)) node.entry else null;
     }
 
     /// Iterates the newest version at `seq` of each key >= `start`.
     pub fn iterate(self: *const Memtable, start: []const u8, seq: u64) Iterator {
+        const top = self.max_level.load(.acquire);
         var iterator = Iterator{ .seq = seq };
-        iterator.settle(self.search(start, std.math.maxInt(u64), null));
+        if (top == 0) return iterator;
+        iterator.settle(self.searchFrom(start, std.math.maxInt(u64), top, null));
         return iterator;
     }
 };

@@ -794,3 +794,85 @@ test "background compaction: concurrent readers, writer, and reopen preserve exa
     }
     try testing.expect(store_gpa.deinit() == .ok);
 }
+
+test "async flush rotated WAL crash recovery preserves every synced batch across segments" {
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmp.dir.realpathAlloc(allocator, ".");
+    defer allocator.free(path);
+
+    var opts = small;
+    opts.background_compaction = true;
+    opts.memtable_bytes = 256;
+
+    // 1. Run writes triggering multiple async flushes + rotated WAL segments, then close cleanly
+    //    WITHOUT calling explicit `flush()`, leaving the final rotated WAL segment live on disk.
+    var store: native_flat_kv.NativeFlatKv = undefined;
+    try store.init(allocator, path, opts);
+    for (0..40) |i| try writeNumbered(store.backend(), @intCast(i), true);
+    store.deinit();
+
+    // Reopen must replay any rotated WAL segment, flush cleanly, and preserve all 40 batches.
+    var reopened: native_flat_kv.NativeFlatKv = undefined;
+    try reopened.init(allocator, path, opts);
+    try expectNumbered(reopened.backend(), 40);
+
+    // 2. Simulate crash mid-rotation (trailing empty rotated segment) AND torn tail on a second segment.
+    reopened.deinit();
+    try tmp.dir.writeFile(.{ .sub_path = "kv/wal-000000000099.log", .data = "" });
+    try reopened.init(allocator, path, opts);
+    try expectNumbered(reopened.backend(), 40);
+    // Uncommitted empty trailing segment must have been cleaned up.
+    try testing.expectError(error.FileNotFound, tmp.dir.access("kv/wal-000000000099.log", .{}));
+
+    // 3. Simulate crash between WAL rotation and MANIFEST swap:
+    //    reopen with large memtable so batches 40..44 stay unflushed in `wal.log`,
+    //    then synthesize rotated segment `wal-000000000001.log` with batches 45..47 + torn tail.
+    reopened.deinit();
+    var big_opts = opts;
+    big_opts.memtable_bytes = 1024 * 1024;
+    try reopened.init(allocator, path, big_opts);
+    for (40..45) |i| try writeNumbered(reopened.backend(), @intCast(i), true);
+    reopened.deinit();
+
+    // Manually synthesize a rotated segment containing batches 45..47 continuing exact sequence numbers.
+    {
+        var kv_dir = try tmp.dir.openDir("kv", .{});
+        defer kv_dir.close();
+        const wal_bytes = try kv_dir.readFileAlloc(allocator, "wal.log", 1 << 20);
+        defer allocator.free(wal_bytes);
+        const hdr = try wal.parseFileHeader(wal_bytes);
+        const manifest = @import("manifest.zig");
+        const listed = try manifest.read(allocator, kv_dir);
+        defer allocator.free(listed.rows);
+        var r = wal.Reader{ .bytes = wal_bytes, .salt = hdr.salt, .applied = listed.header.flushed_seq };
+        while (try r.next()) |_| {}
+
+        var seg = try wal.Wal.createSegment(kv_dir, 1, r.applied, false);
+        defer seg.file.close();
+        var next_seq = r.applied + 1;
+        for (45..48) |i| {
+            var key: [4]u8 = undefined;
+            std.mem.writeInt(u32, &key, @intCast(i), .big);
+            const batch = [_]kv.Op{
+                .{ .column = .accounts, .key = &key, .value = &key },
+                .{ .column = .storage, .key = &key, .value = &key },
+                .{ .column = .history, .key = "latest", .value = &key },
+            };
+            try seg.append(allocator, &batch, next_seq);
+            next_seq += batch.len;
+            try seg.sync(next_seq - 1);
+        }
+        // Append torn partial bytes at the tail of the rotated segment.
+        try seg.file.pwriteAll("ZWB2partial", seg.len);
+    }
+
+    // Reopen must replay wal.log (40..44) + wal-000000000001.log (45..47), drop torn tail,
+    // flush cleanly, delete wal-000000000001.log, and expose all 48 batches identically!
+    try reopened.init(allocator, path, opts);
+    defer reopened.deinit();
+    try testing.expectEqual(@as(u64, "ZWB2partial".len), reopened.stats.recovered_torn_bytes);
+    try expectNumbered(reopened.backend(), 48);
+    try testing.expectError(error.FileNotFound, tmp.dir.access("kv/wal-000000000001.log", .{}));
+}
