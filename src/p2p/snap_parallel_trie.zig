@@ -22,21 +22,8 @@ const code_cache_slots: usize = 4096;
 const bulk_table_bytes: u64 = 64 * 1024 * 1024;
 const monster_contract_node_threshold: usize = 200_000;
 
-pub const MissingStorage = struct {
-    account_hash: [32]u8,
-    storage_root: [32]u8,
-};
-
-pub const BuildResult = struct {
-    root: [32]u8,
-    missing_storage: []MissingStorage = &.{},
-    missing_codes: [][32]u8 = &.{},
-
-    pub fn deinit(self: *BuildResult, allocator: std.mem.Allocator) void {
-        if (self.missing_storage.len > 0) allocator.free(self.missing_storage);
-        if (self.missing_codes.len > 0) allocator.free(self.missing_codes);
-    }
-};
+pub const MissingStorage = flat_sink.MissingStorage;
+pub const BuildResult = flat_sink.BuildResult;
 
 const OwnedKvPair = struct {
     column: kv_mod.Column,

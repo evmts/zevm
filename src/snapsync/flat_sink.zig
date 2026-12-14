@@ -17,6 +17,22 @@ const path_trie = @import("../pathtrie/trie.zig");
 const stack_trie = @import("../pathtrie/stack_trie.zig");
 const node_codec = @import("../pathtrie/node_codec.zig");
 
+pub const MissingStorage = struct {
+    account_hash: [32]u8,
+    storage_root: [32]u8,
+};
+
+pub const BuildResult = struct {
+    root: [32]u8,
+    missing_storage: []MissingStorage = &.{},
+    missing_codes: [][32]u8 = &.{},
+
+    pub fn deinit(self: *BuildResult, allocator: std.mem.Allocator) void {
+        if (self.missing_storage.len > 0) allocator.free(self.missing_storage);
+        if (self.missing_codes.len > 0) allocator.free(self.missing_codes);
+    }
+};
+
 pub const AccountLeaf = struct {
     account_hash: [32]u8,
     /// `snap/1` slim RLP account body (written verbatim to `.accounts`).
@@ -240,10 +256,7 @@ pub const FlatSnapSink = struct {
         try self.kv.write(ops, durable);
     }
 
-    /// Builds `trie_storage` and `trie_accounts` from flat state using O(1)-RAM
-    /// streaming `StackTrie`s, verifies every contract's storage root, bytecode
-    /// presence, and the final state root against `expected_state_root`, then
-    /// atomically adopts the pivot into `meta.persisted` and clears `meta.snap_cursor`.
+    /// Rebuild and verify every contract before committing a pivot.
     pub fn verifyAndAdoptPivot(
         self: *FlatSnapSink,
         pivot_number: u64,
@@ -251,58 +264,30 @@ pub const FlatSnapSink = struct {
         expected_state_root: [32]u8,
         durable: bool,
     ) !void {
-        var acct_store = BatchedKvPathStore.init(self.allocator, self.kv, .trie_accounts, null);
-        defer acct_store.deinit();
-        var acct_trie = stack_trie.StackTrie.init(self.allocator, acct_store.store());
-        defer acct_trie.deinit();
-
-        const it = try self.kv.iterate(self.allocator, .accounts, &.{});
-        defer it.deinit();
-        var code_scratch = std.ArrayList(u8){};
-        defer code_scratch.deinit(self.allocator);
-
-        while (try it.next()) |entry| {
-            if (entry.key.len != 32) return error.Corrupt;
-            const ah = entry.key[0..32].*;
-            const acct = try flat_codec.decodeAccount(entry.value);
-            if (!std.mem.eql(u8, &acct.code_hash, &flat_codec.empty_code_hash)) {
-                if (!try self.kv.get(.code, &acct.code_hash, &code_scratch, self.allocator)) {
-                    return error.MissingCode;
-                }
-            }
-            const sroot = try self.buildContractStorageTrie(ah);
-            if (!std.mem.eql(u8, &sroot, &acct.storage_root)) return error.StorageRootMismatch;
-
-            var full_buf: [flat_codec.max_account_rlp_len]u8 = undefined;
-            const full_rlp = flat_codec.encodeFullAccount(&full_buf, acct);
-            try acct_trie.update(ah, full_rlp);
-        }
-
-        const computed_root = try acct_trie.finish();
-        try acct_store.flush();
-        if (!std.mem.eql(u8, &computed_root, &expected_state_root)) return error.StateRootMismatch;
-
-        const marker = flat_codec.encodePersistedMarker(.{
-            .number = pivot_number,
-            .hash = pivot_hash,
-            .state_root = expected_state_root,
-        });
-        var floor_buf: [8]u8 = undefined;
-        std.mem.writeInt(u64, &floor_buf, pivot_number, .big);
-        try self.kv.write(&.{
-            .{ .column = .meta, .key = flat_keys.meta_persisted, .value = &marker },
-            .{ .column = .meta, .key = flat_keys.meta_history_floor, .value = &floor_buf },
-            .{ .column = .meta, .key = flat_keys.meta_snap_cursor, .value = null },
-            .{ .column = .meta, .key = meta_snap_storage_done, .value = null },
-        }, durable);
-        try self.clearStorageShardCursors();
+        const result = try self.buildTries(.strict);
+        if (!std.mem.eql(u8, &result.root, &expected_state_root)) return error.StateRootMismatch;
+        try self.commitAdoptedPivot(pivot_number, pivot_hash, expected_state_root, durable);
     }
 
-    /// Builds `trie_storage` and `trie_accounts` from current flat columns in
-    /// O(1) RAM using `StackTrie` without aborting on stale repivot mismatches.
-    /// Returns the computed local account trie root (ready for `DiskHealer` or
-    /// direct `commitAdoptedPivot` when it already matches `expected_state_root`).
+    /// Root-only helper for rebuilding tries when repair work is tracked separately.
     pub fn buildLocalTries(self: *FlatSnapSink) ![32]u8 {
+        return (try self.buildTries(.root_only)).root;
+    }
+
+    /// Collect missing data even when the account trie matches. Its leaves
+    /// contain the advertised hashes regardless of what was downloaded.
+    pub fn buildForHealing(self: *FlatSnapSink) !BuildResult {
+        return self.buildTries(.collect);
+    }
+
+    fn buildTries(self: *FlatSnapSink, comptime mode: enum { root_only, collect, strict }) !BuildResult {
+        const allocator = self.allocator;
+        var missing_storage: std.ArrayList(MissingStorage) = .empty;
+        defer missing_storage.deinit(allocator);
+        var missing_codes: std.AutoArrayHashMapUnmanaged([32]u8, void) = .empty;
+        defer missing_codes.deinit(allocator);
+        var code: std.ArrayList(u8) = .empty;
+        defer code.deinit(allocator);
         var acct_store = BatchedKvPathStore.init(self.allocator, self.kv, .trie_accounts, null);
         defer acct_store.deinit();
         var acct_trie = stack_trie.StackTrie.init(self.allocator, acct_store.store());
@@ -315,8 +300,18 @@ pub const FlatSnapSink = struct {
             if (entry.key.len != 32) return error.Corrupt;
             const ah = entry.key[0..32].*;
             const acct = try flat_codec.decodeAccount(entry.value);
-            if (!std.mem.eql(u8, &acct.storage_root, &node_codec.empty_trie_root)) {
-                _ = try self.buildContractStorageTrie(ah);
+            if (mode != .root_only and !std.mem.eql(u8, &acct.code_hash, &flat_codec.empty_code_hash)) {
+                if (!try self.kv.get(.code, &acct.code_hash, &code, allocator)) {
+                    if (mode == .strict) return error.MissingCode;
+                    try missing_codes.put(allocator, acct.code_hash, {});
+                }
+            }
+            if (mode == .strict or !std.mem.eql(u8, &acct.storage_root, &node_codec.empty_trie_root)) {
+                const root = try self.buildContractStorageTrie(ah);
+                if (mode != .root_only and !std.mem.eql(u8, &root, &acct.storage_root)) {
+                    if (mode == .strict) return error.StorageRootMismatch;
+                    try missing_storage.append(allocator, .{ .account_hash = ah, .storage_root = acct.storage_root });
+                }
             }
             var full_buf: [flat_codec.max_account_rlp_len]u8 = undefined;
             const full_rlp = flat_codec.encodeFullAccount(&full_buf, acct);
@@ -325,7 +320,14 @@ pub const FlatSnapSink = struct {
 
         const computed_root = try acct_trie.finish();
         try acct_store.flush();
-        return computed_root;
+        if (mode != .collect) return .{ .root = computed_root };
+        const codes = try allocator.dupe([32]u8, missing_codes.keys());
+        errdefer allocator.free(codes);
+        return .{
+            .root = computed_root,
+            .missing_codes = codes,
+            .missing_storage = try missing_storage.toOwnedSlice(allocator),
+        };
     }
 
     /// Commits `meta.persisted` and clears `meta.snap_cursor` once the caller
@@ -584,11 +586,24 @@ test "FlatSnapSink streams hashed accounts, storage, code, verifies roots, and a
         .{ .pivot_number = 100, .pivot_hash = pivot_hash, .pivot_state_root = expected_root, .accounts_complete = true },
         true,
     );
+    // A truncated peer response can leave the root intact and both payloads absent.
+    var partial = try sink.buildForHealing();
+    defer partial.deinit(allocator);
+    try std.testing.expectEqual(expected_root, partial.root);
+    try std.testing.expectEqualSlices([32]u8, &.{code_hash}, partial.missing_codes);
+    try std.testing.expectEqual(@as(usize, 1), partial.missing_storage.len);
+    try std.testing.expectEqual(ah, partial.missing_storage[0].account_hash);
+    try std.testing.expectEqual(sroot, partial.missing_storage[0].storage_root);
+
     var vbuf: [32]u8 = undefined;
     try sink.writeStorageRange(ah, &.{.{ .slot_hash = sh, .value_bytes = flat_codec.encodeSlotValue(&vbuf, 42) }}, true);
     try sink.writeBytecodes(&.{code}, true);
 
     try std.testing.expect((try sink.loadCursor()).?.accounts_complete);
+    var complete = try sink.buildForHealing();
+    defer complete.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 0), complete.missing_storage.len);
+    try std.testing.expectEqual(@as(usize, 0), complete.missing_codes.len);
     try sink.verifyAndAdoptPivot(100, pivot_hash, expected_root, true);
     try std.testing.expect((try sink.loadCursor()) == null);
 

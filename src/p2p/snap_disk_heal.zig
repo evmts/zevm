@@ -210,17 +210,17 @@ pub fn persistTrieBuiltCheckpoint(
     if (n > 0) try kv.write(ops[0..n], false);
 
     var marker: [33]u8 = undefined;
-    marker[0] = 2; // v2: strict bottom-up parent commitment invariant
+    marker[0] = 3; // v2 single-worker builds could omit missing code and storage.
     marker[1..33].* = root;
     try kv.write(&.{.{ .column = .meta, .key = trie_built_meta_key, .value = &marker }}, true);
 }
 
-/// Reads the persisted v2 `snap:trie_built` account root if present.
+/// Reads the persisted v3 `snap:trie_built` account root if present.
 pub fn loadTrieBuiltRoot(allocator: std.mem.Allocator, kv: kv_mod.KvBackend) !?[32]u8 {
     var scratch = std.ArrayList(u8){};
     defer scratch.deinit(allocator);
     if (!try kv.get(.meta, trie_built_meta_key, &scratch, allocator)) return null;
-    if (scratch.items.len != 33 or scratch.items[0] != 2) return null;
+    if (scratch.items.len != 33 or scratch.items[0] != 3) return null;
     return scratch.items[1..33].*;
 }
 
@@ -1835,4 +1835,18 @@ test "DiskHealer bottom-up commit never masks unhealed subtrees across repivot" 
     // Rebuilding ALL local tries from flat `.accounts` MUST match P2 state_root byte-for-byte!
     const rebuilt = try local_sink.buildLocalTries();
     try std.testing.expectEqualSlices(u8, &p2_root, &rebuilt);
+}
+
+test "single-worker build checkpoint requires verified repair list on resume" {
+    const a = std.testing.allocator;
+    var mem = kv_mod.MemKv.init(a);
+    defer mem.deinit();
+    const kv = mem.backend();
+    const root = [_]u8{1} ** 32;
+    const legacy = [_]u8{2} ++ root;
+    try kv.write(&.{.{ .column = .meta, .key = trie_built_meta_key, .value = &legacy }}, true);
+    try std.testing.expect(try loadTrieBuiltRoot(a, kv) == null);
+    try persistTrieBuiltCheckpoint(a, kv, root, &.{[_]u8{2} ** 32}, &.{[_]u8{3} ** 32});
+    try std.testing.expectEqual(root, (try loadTrieBuiltRoot(a, mem.backend())).?);
+    try std.testing.expect(try hasPersistedHealWork(a, mem.backend()));
 }
