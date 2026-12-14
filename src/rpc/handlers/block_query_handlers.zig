@@ -700,7 +700,8 @@ pub fn handleGetTransactionByHashValue(
             }
         }
     }
-    if (ctx.receipt_index.getByTxHash(params.transaction_hash.bytes) != null) {
+    const indexed = ctx.receipt_index.getByTxHash(params.transaction_hash.bytes) != null;
+    if (indexed) {
         const internal = try block_queries.getTransactionByHashFromRoot(
             scratch.allocator(),
             ctx.blockchain,
@@ -716,19 +717,15 @@ pub fn handleGetTransactionByHashValue(
             return txpool_handlers.transactionObject(allocator, pooled);
         }
     }
-    const tx = try block_queries.getTransactionByHashFromRoot(
+    if (indexed) return .null;
+    const tx = (try block_queries.getTransactionByHashFromRoot(
         scratch.allocator(),
         ctx.blockchain,
         ctx.receipt_index,
         ctx.rt.chain_base_number,
         params.transaction_hash.bytes,
-    ) orelse blk: {
-        if (comptime runtime_full.enabled) {
-            break :blk try full_fallback.getTxByHash(scratch.allocator(), ctx.rt, params.transaction_hash.bytes);
-        }
-        break :blk null;
-    };
-    return if (tx) |mined| try transactionResponseValue(allocator, mined) else .null;
+    )) orelse return .null;
+    return transactionResponseValue(allocator, tx);
 }
 
 // ============================================================================

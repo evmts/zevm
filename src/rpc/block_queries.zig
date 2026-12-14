@@ -337,29 +337,34 @@ fn findTransactionByHashInBlocks(
     local_root: u64,
     tx_hash: [32]u8,
 ) !?TxResponse {
-    const head = bc.getHeadBlockNumber() orelse return null;
-    if (local_root > head) return null;
-    var block_number = local_root;
-    while (true) : (block_number += 1) {
-        if (try bc.getBlockByNumber(block_number)) |block| {
-            for (block.body.transactions, 0..) |tx_data, index| {
-                if (!std.mem.eql(u8, &computeTxHash(tx_data.raw), &tx_hash)) continue;
-                if (index > std.math.maxInt(u32)) return null;
-                return try txResponseFromRawWithBaseFee(
-                    allocator,
-                    tx_data.raw,
-                    block.hash,
-                    block.header.number,
-                    @intCast(index),
-                    null,
-                    null,
-                    block.header.base_fee_per_gas,
-                );
-            }
+    // A snap node can retain only genesis and the head. Walk the actual
+    // canonical map so holes never trigger RPC reads or a scan from genesis.
+    // Preserve ascending-height precedence for repeated imported transactions.
+    var found: ?struct { block: primitives.Block.Block, index: u32 } = null;
+    var it = bc.block_store.canonical_chain.iterator();
+    while (it.next()) |entry| {
+        const number = entry.key_ptr.*;
+        if (number < local_root) continue;
+        if (found) |prev| if (number >= prev.block.header.number) continue;
+        const block = bc.getBlockLocal(entry.value_ptr.*) orelse continue;
+        for (block.body.transactions, 0..) |tx_data, index| {
+            if (!std.mem.eql(u8, &computeTxHash(tx_data.raw), &tx_hash)) continue;
+            if (index > std.math.maxInt(u32)) return null;
+            found = .{ .block = block, .index = @intCast(index) };
+            break;
         }
-        if (block_number == head) break;
     }
-    return null;
+    const match = found orelse return null;
+    return try txResponseFromRawWithBaseFee(
+        allocator,
+        match.block.body.transactions[match.index].raw,
+        match.block.hash,
+        match.block.header.number,
+        match.index,
+        null,
+        null,
+        match.block.header.base_fee_per_gas,
+    );
 }
 
 pub fn getTransactionByBlockHashAndIndex(

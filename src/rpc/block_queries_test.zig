@@ -510,3 +510,20 @@ test "nonempty imported block with unavailable receipts returns null" {
     try testing.expect(try block_queries.getBlockReceipts(a, &bc, &ri, "latest") == null);
     try testing.expect(try block_queries.getBlockReceiptsByHash(a, &bc, &ri, block.hash) == null);
 }
+
+test "sparse transaction lookup handles missing bodies and respects local root" {
+    const a = testing.allocator;
+    var bc = try setupBlockchain(a);
+    defer bc.deinit();
+    var ri = receipt_index_mod.ReceiptIndex.init(a);
+    defer ri.deinit(a);
+    const genesis = (try bc.getBlockByNumber(0)).?;
+    const raw = [_]u8{ 0x02, 0xc0 };
+    const block = try addBlockWithRawTransactions(a, &bc, genesis.hash, 1, &.{.{ .raw = &raw }});
+    try bc.block_store.canonical_chain.put(26_000_000, [_]u8{7} ** 32);
+    const hash = tx_encoding.transactionHash(&raw);
+    const match = (try block_queries.getTransactionByHashFromRoot(a, &bc, &ri, 1, hash)).?;
+    try testing.expectEqual(block.hash, match.blockHash.?);
+    try testing.expect(try block_queries.getTransactionByHashFromRoot(a, &bc, &ri, 2, hash) == null);
+    try testing.expect(try block_queries.getTransactionByHash(a, &bc, &ri, [_]u8{3} ** 32) == null);
+}
