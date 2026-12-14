@@ -9,7 +9,7 @@
 ;; This file asserts ONLY the hypotheses. Expected `sat`: the hypotheses
 ;; are consistent, so the companion `unsat` proof is not vacuous.
 ;; Modeled Zig source:
-;; --- src/lsm/block.zig:115 (next)
+;; --- src/lsm/block.zig:223 (next)
 ;;   |     pub fn next(self: *Cursor) !?Entry {
 ;;   |         std.debug.assert(self.pos <= self.entries.len);
 ;;   |         if (self.pos == self.entries.len) return null;

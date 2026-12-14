@@ -2,21 +2,27 @@
 ;; Theorem : lsm_bloom_zero_false_negatives_and_monotonicity
 ;; Suite   : verify/smt/run_smt_suite.py (generated; do not edit by hand)
 ;; Claim   :
-;;   For ALL 2^64 hash values, ALL 64-bit initial bloom words f0, and ANY extra OR'd bits noise:
-;;     inserting all 7 probes of `hash` into f0 (giving f1) and OR'ing arbitrary extra keys (f2 = f1 | noise)
-;;     ALWAYS satisfies mayContainHash(f1, hash) = true AND mayContainHash(f2, hash) = true.
+;;   For ALL 2^64 hash values, ALL 64-bit initial legacy bloom words f0, and ANY extra OR'd bits noise:
+;;     inserting all 7 legacy probes of `hash` into f0 (giving f1) and OR'ing arbitrary extra keys (f2 = f1 | noise)
+;;     ALWAYS satisfies mayContainLegacy(f1, hash) = true AND mayContainLegacy(f2, hash) = true
+;;     (dispatched by mayContainHash whenever blockedBlockCount(filter) == 0).
 ;; Method  : assert hypotheses and NOT(claim). Expected `unsat`: no
 ;;           counterexample exists over the full bit-precise input space.
 ;; Modeled Zig source:
-;; --- src/lsm/bloom.zig:48 (mayContainHash)
-;;   | pub fn mayContainHash(filter: []const u8, hash: u64) bool {
+;; --- src/lsm/bloom.zig:105 (mayContainLegacy)
+;;   | fn mayContainLegacy(filter: []const u8, hash: u64) bool {
 ;;   |     if (filter.len == 0) return true;
-;;   |     var probes = Probes.init(filter, hash);
-;;   |     for (0..probe_count) |_| {
+;;   |     var probes = LegacyProbes.init(filter, hash);
+;;   |     for (0..legacy_probes) |_| {
 ;;   |         const byte, const mask = probes.next();
 ;;   |         if (filter[byte] & mask == 0) return false;
 ;;   |     }
 ;;   |     return true;
+;;   | }
+;; --- src/lsm/bloom.zig:116 (mayContainHash)
+;;   | pub fn mayContainHash(filter: []const u8, hash: u64) bool {
+;;   |     if (filter.len == 0) return true;
+;;   |     return mayContainFast(filter, blockedBlockCount(filter), hash);
 ;;   | }
 ;; ==========================================================================
 (set-info :smt-lib-version 2.6)

@@ -100,8 +100,8 @@ pub fn applyMutations(allocator: std.mem.Allocator, store: Store, mutations: []c
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    var scratch = std.ArrayList(u8){};
-    const cur_root: ?[]const u8 = if (try store.get(&.{}, &scratch, arena)) scratch.items else null;
+    var load_buf = std.ArrayList(u8){};
+    const cur_root: ?[]const u8 = if (try store.get(&.{}, &load_buf, arena)) load_buf.items else null;
     if (mutations.len == 0) {
         if (cur_root) |r| return node_codec.rootHashOfRlp(r);
         try store.put(&.{}, null);
@@ -110,7 +110,7 @@ pub fn applyMutations(allocator: std.mem.Allocator, store: Store, mutations: []c
 
     const entries = try prepareEntries(arena, mutations);
     const start_ref: node_codec.ChildRef = if (cur_root) |r| .{ .hash = node_codec.rootHashOfRlp(r) } else .empty;
-    const next = try updateBatchAt(arena, store, path_key.Nibbles{}, 0, start_ref, cur_root, entries);
+    const next = try updateBatchAt(arena, store, path_key.Nibbles{}, 0, start_ref, cur_root, entries, &load_buf);
     if (next.rlp) |r| {
         try store.put(&.{}, r);
         return node_codec.rootHashOfRlp(r);
@@ -129,7 +129,8 @@ pub fn updateSubtreeBatch(
     batch: []const SortedEntry,
 ) !UpdateResult {
     std.debug.assert(batch.len > 0 and depth <= 64);
-    return updateBatchAt(arena, store, path, depth, ref, null, batch);
+    var load_buf = std.ArrayList(u8){};
+    return updateBatchAt(arena, store, path, depth, ref, null, batch, &load_buf);
 }
 
 /// Collapses or persists a root branch after its 16 children have been updated
@@ -139,7 +140,8 @@ pub fn finalizeRootBranch(
     store: Store,
     children: *[16]node_codec.ChildRef,
 ) ![32]u8 {
-    const res = try finishBranch(arena, store, path_key.Nibbles{}, children);
+    var load_buf = std.ArrayList(u8){};
+    const res = try finishBranch(arena, store, path_key.Nibbles{}, children, &load_buf);
     if (res.rlp) |r| {
         try store.put(&.{}, r);
         return node_codec.rootHashOfRlp(r);
@@ -154,15 +156,16 @@ fn loadNode(
     path: path_key.Nibbles,
     ref: node_codec.ChildRef,
     known_rlp: ?[]const u8,
+    load_buf: *std.ArrayList(u8),
 ) !?node_codec.Node {
     if (known_rlp) |rlp| return try node_codec.decodeNode(arena, rlp);
     switch (ref) {
         .empty => return null,
         .inline_rlp => return try node_codec.decodeNode(arena, ref.inlineSlice()),
         .hash => {
-            var buf = std.ArrayList(u8){};
-            if (!try store.get(path.slice(), &buf, arena)) return error.CorruptTrie;
-            return try node_codec.decodeNode(arena, buf.items);
+            load_buf.clearRetainingCapacity();
+            if (!try store.get(path.slice(), load_buf, arena)) return error.CorruptTrie;
+            return try node_codec.decodeNode(arena, load_buf.items);
         },
     }
 }
@@ -192,17 +195,18 @@ fn updateBatchAt(
     ref: node_codec.ChildRef,
     known_rlp: ?[]const u8,
     batch: []const SortedEntry,
+    load_buf: *std.ArrayList(u8),
 ) anyerror!UpdateResult {
     std.debug.assert(batch.len > 0);
-    const existing = (try loadNode(arena, store, path, ref, known_rlp)) orelse {
+    const existing = (try loadNode(arena, store, path, ref, known_rlp, load_buf)) orelse {
         return buildFreshSubtree(arena, store, path, depth, batch);
     };
     return switch (existing) {
         .leaf => |l| updateLeafBatch(arena, store, path, depth, l.suffix.slice(), l.value, batch),
-        .extension => |e| updateExtensionBatch(arena, store, path, depth, e.prefix.slice(), e.child, batch),
+        .extension => |e| updateExtensionBatch(arena, store, path, depth, e.prefix.slice(), e.child, batch, load_buf),
         .branch => |b| blk: {
             var children = b.children;
-            break :blk updateBranchBatch(arena, store, path, depth, &children, batch);
+            break :blk updateBranchBatch(arena, store, path, depth, &children, batch, load_buf);
         },
     };
 }
@@ -306,6 +310,7 @@ fn updateExtensionBatch(
     prefix: []const u8,
     child: node_codec.ChildRef,
     batch: []const SortedEntry,
+    load_buf: *std.ArrayList(u8),
 ) anyerror!UpdateResult {
     var common: usize = prefix.len;
     for (batch) |entry| {
@@ -314,12 +319,12 @@ fn updateExtensionBatch(
     }
     if (common == prefix.len) {
         const child_path = path.appendSlice(prefix);
-        const updated = try updateBatchAt(arena, store, child_path, depth + prefix.len, child, null, batch);
+        const updated = try updateBatchAt(arena, store, child_path, depth + prefix.len, child, null, batch, load_buf);
         if (updated.ref.isEmpty()) {
             try store.put(path.slice(), null);
             return .{ .ref = .empty };
         }
-        return collapseExtension(arena, store, path, prefix, child_path, updated.ref);
+        return collapseExtension(arena, store, path, prefix, child_path, updated.ref, load_buf);
     }
 
     const branch_depth = depth + common;
@@ -339,9 +344,9 @@ fn updateExtensionBatch(
         if (nib == old_nib) {
             old_handled = true;
             children[nib] = if (old_tail.len == 0)
-                (try updateBatchAt(arena, store, child_path, branch_depth + 1, child, null, sub)).ref
+                (try updateBatchAt(arena, store, child_path, branch_depth + 1, child, null, sub, load_buf)).ref
             else
-                (try updateExtensionBatch(arena, store, child_path, branch_depth + 1, old_tail, child, sub)).ref;
+                (try updateExtensionBatch(arena, store, child_path, branch_depth + 1, old_tail, child, sub, load_buf)).ref;
         } else {
             children[nib] = (try buildFreshSubtree(arena, store, child_path, branch_depth + 1, sub)).ref;
         }
@@ -359,13 +364,13 @@ fn updateExtensionBatch(
         }
     }
 
-    if (common == 0) return finishBranch(arena, store, path, &children);
-    const branch_res = try finishBranch(arena, store, branch_path, &children);
+    if (common == 0) return finishBranch(arena, store, path, &children, load_buf);
+    const branch_res = try finishBranch(arena, store, branch_path, &children, load_buf);
     if (branch_res.ref.isEmpty()) {
         try store.put(path.slice(), null);
         return .{ .ref = .empty };
     }
-    return collapseExtension(arena, store, path, prefix[0..common], branch_path, branch_res.ref);
+    return collapseExtension(arena, store, path, prefix[0..common], branch_path, branch_res.ref, load_buf);
 }
 
 fn updateBranchBatch(
@@ -375,6 +380,7 @@ fn updateBranchBatch(
     depth: usize,
     children: *[16]node_codec.ChildRef,
     batch: []const SortedEntry,
+    load_buf: *std.ArrayList(u8),
 ) anyerror!UpdateResult {
     var idx: usize = 0;
     while (idx < batch.len) {
@@ -389,11 +395,12 @@ fn updateBranchBatch(
             children[nib],
             null,
             batch[idx..end],
+            load_buf,
         );
         children[nib] = updated.ref;
         idx = end;
     }
-    return finishBranch(arena, store, path, children);
+    return finishBranch(arena, store, path, children, load_buf);
 }
 
 fn finishBranch(
@@ -401,6 +408,7 @@ fn finishBranch(
     store: Store,
     path: path_key.Nibbles,
     children: *[16]node_codec.ChildRef,
+    load_buf: *std.ArrayList(u8),
 ) anyerror!UpdateResult {
     var live_count: usize = 0;
     var sole_idx: usize = 0;
@@ -417,7 +425,7 @@ fn finishBranch(
     if (live_count == 1) {
         const only_nib = [_]u8{@intCast(sole_idx)};
         const child_path = path.appendOne(@intCast(sole_idx));
-        return collapseExtension(arena, store, path, &only_nib, child_path, children[sole_idx]);
+        return collapseExtension(arena, store, path, &only_nib, child_path, children[sole_idx], load_buf);
     }
     const branch = node_codec.Node{ .branch = .{ .children = children.* } };
     return persistNode(arena, store, path, &branch);
@@ -430,8 +438,9 @@ fn collapseExtension(
     prefix: []const u8,
     child_path: path_key.Nibbles,
     child_ref: node_codec.ChildRef,
+    load_buf: *std.ArrayList(u8),
 ) anyerror!UpdateResult {
-    const child_node = (try loadNode(arena, store, child_path, child_ref, null)) orelse return error.CorruptTrie;
+    const child_node = (try loadNode(arena, store, child_path, child_ref, null, load_buf)) orelse return error.CorruptTrie;
     switch (child_node) {
         .branch => {
             const ext = node_codec.Node{ .extension = .{

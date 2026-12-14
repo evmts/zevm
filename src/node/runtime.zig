@@ -6584,6 +6584,13 @@ fn materializeImportedBlock(
     stats.logs_bloom_mismatch = !std.mem.eql(u8, &logs_bloom, &block.header.logs_bloom);
     if (active_prof) |p| p.receipts_root_ns +|= telemetry.elapsedNs(t_rcpt);
 
+    // Stop advisory prewarm workers before parallel PathTrie state-root
+    // merkleization so all NativeExecutor worker threads serve `buildBlockLayer`
+    // without pool contention.
+    if (comptime !zevm_build_options.light_only_wasm and NodeRuntime.full_node_enabled) {
+        if (options.prewarm_target) |pt| runtime_full.stopPrewarm(pt.rt);
+    }
+
     const stor_before = if (active_prof) |p| p.storage_roots_ns else 0;
     const t_sr = if (active_prof != null) telemetry.nowNs() else 0;
     const state_root = if (!zevm_build_options.light_only_wasm and options.state_root_hook != null)

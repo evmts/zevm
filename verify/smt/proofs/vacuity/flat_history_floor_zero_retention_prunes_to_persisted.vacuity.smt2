@@ -6,7 +6,7 @@
 ;; This file asserts ONLY the hypotheses. Expected `sat`: the hypotheses
 ;; are consistent, so the companion `unsat` proof is not vacuous.
 ;; Modeled Zig source:
-;; --- src/flat/history.zig:133 (computeHistoryFloor)
+;; --- src/flat/history.zig:294 (computeHistoryFloor)
 ;;   | pub fn computeHistoryFloor(current_floor: u64, retention: ?u64, persisted_block: u64) u64 {
 ;;   |     const ret = retention orelse return current_floor;
 ;;   |     const candidate = if (ret == 0)

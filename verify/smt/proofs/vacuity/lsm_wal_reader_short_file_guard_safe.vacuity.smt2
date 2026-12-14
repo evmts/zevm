@@ -8,7 +8,7 @@
 ;; This file asserts ONLY the hypotheses. Expected `sat`: the hypotheses
 ;; are consistent, so the companion `unsat` proof is not vacuous.
 ;; Modeled Zig source:
-;; --- src/lsm/wal.zig:86 (nextRecord)
+;; --- src/lsm/wal.zig:116 (nextRecord)
 ;;   |     fn nextRecord(self: *Reader) !bool {
 ;;   |         if (self.offset > self.bytes.len) return false;
 ;;   |         while (RecordHeader.decode(self.salt, self.bytes[self.offset..])) |header| {

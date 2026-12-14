@@ -8,13 +8,13 @@
 ;; This file asserts ONLY the hypotheses. Expected `sat`: the hypotheses
 ;; are consistent, so the companion `unsat` proof is not vacuous.
 ;; Modeled Zig source:
-;; --- src/lsm/bloom.zig:17 (init)
-;;   |     fn init(filter: []const u8, hash: u64) Probes {
+;; --- src/lsm/bloom.zig:26 (init)
+;;   |     fn init(filter: []const u8, hash: u64) LegacyProbes {
 ;;   |         std.debug.assert(filter.len > 0);
 ;;   |         return .{ .bits = filter.len * 8, .at = hash, .step = std.math.rotr(u64, hash, 33) | 1 };
 ;;   |     }
-;; --- src/lsm/bloom.zig:22 (next)
-;;   |     fn next(self: *Probes) struct { usize, u8 } {
+;; --- src/lsm/bloom.zig:31 (next)
+;;   |     fn next(self: *LegacyProbes) struct { usize, u8 } {
 ;;   |         const bit = self.at % self.bits;
 ;;   |         self.at +%= self.step;
 ;;   |         return .{ @intCast(bit / 8), @as(u8, 1) << @intCast(bit % 8) };
