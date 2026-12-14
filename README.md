@@ -56,6 +56,8 @@ bash tools/build.sh -Doptimize=ReleaseFast
 
 `tools/build.sh` clones the three pinned native dependencies (`voltaire`, `guillotine`, and `guillotine-mini`) with `jj` into the untracked `.deps/` directory at the commits pinned in `native-dependencies.json`, then runs `zig build` (64-bit native builds default to full Guillotine; pass `-Devm-backend=guillotine-mini` to select the mini interpreter). See [Installation](./docs/quickstart/installation.mdx) and [CONTRIBUTING.md](./CONTRIBUTING.md).
 
+With Zig `0.15.2`, the native Guillotine backend uses both interpreter tiers, the dispatch cache and thread-local Keccak caching. The pinned JIT needs newer Zig mutex and reflection APIs, so this build leaves native code generation off.
+
 ### Node.js and browsers: npm
 
 ```bash

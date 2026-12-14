@@ -583,7 +583,7 @@ test "HostDatabase fast-path hooks maintain epochs, dirty tracking, reverts, and
     try std.testing.expectEqual(@as(u256, 77), try sm.getStorage(target, 5));
 }
 
-test "ReusableEvm Tier 2 JIT + keccak_cache matches guillotine-mini on >=256B hot contract" {
+test "ReusableEvm with keccak_cache matches guillotine-mini on >=256B hot contract" {
     const a = std.testing.allocator;
     const caller = primitives.Address.fromU256(caller_seed);
     const target = primitives.Address.fromU256(target_seed);
@@ -629,7 +629,7 @@ test "ReusableEvm Tier 2 JIT + keccak_cache matches guillotine-mini on >=256B ho
     var req_g = testRequest(&ad_g, .OSAKA, target, code_list.items);
     req_g.gas = 1_000_000;
 
-    // Run 6 consecutive transactions to exercise Tier 0 -> Tier 1 -> Tier 2 JIT + keccak_cache.
+    // Warm dispatch and Keccak caches across transactions, including JIT where available.
     for (0..6) |_| {
         var rm = try evm_backend.Backend.execute(.guillotine_mini, a, req_mini);
         defer rm.deinit(a);

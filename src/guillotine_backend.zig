@@ -1036,7 +1036,9 @@ pub fn EvmTypeFor(comptime fork: CanonicalFork) type {
         .enable_precompiles = true,
         .track_state_dump = false,
         .enable_cold_tier0 = true,
-        .enable_jit = true,
+        // Pinned Guillotine's JIT needs the newer mutex and reflection APIs.
+        // Keep both interpreter tiers and their caches on Zig 0.15.
+        .enable_jit = @hasDecl(std.atomic, "Mutex") and @hasField(std.builtin.Type.Struct, "field_names"),
         .enable_keccak_cache = true,
         .tier_policy = .{
             .admission = .ski_rental_ticks,
