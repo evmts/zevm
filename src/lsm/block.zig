@@ -34,6 +34,23 @@ pub const Handle = extern struct {
     len: u32,
 };
 
+/// First 8 bytes of `bytes` as a big-endian `u64` (right-zero-padded if `< 8`
+/// bytes). Strictly order-preserving on inequality: `prefix8(a) < prefix8(b)`
+/// implies `order(a, b) == .lt`, and `>` implies `.gt` for slices of any length.
+pub inline fn prefix8(bytes: []const u8) u64 {
+    if (bytes.len >= 8) return std.mem.readInt(u64, bytes[0..8], .big);
+    var padded: [8]u8 = @splat(0);
+    @memcpy(padded[0..bytes.len], bytes);
+    return std.mem.readInt(u64, &padded, .big);
+}
+
+/// Lexicographic byte order using precomputed `a_prefix = prefix8(a)` and
+/// `b_prefix = prefix8(b)`, avoiding pointer chases into `b` on inequality.
+pub inline fn orderPrefixed(a: []const u8, a_prefix: u64, b: []const u8, b_prefix: u64) std.math.Order {
+    if (a_prefix != b_prefix) return std.math.order(a_prefix, b_prefix);
+    return order(a, b);
+}
+
 /// Lexicographic byte order, eight bytes at a time.
 pub fn order(a: []const u8, b: []const u8) std.math.Order {
     const shared = @min(a.len, b.len);
@@ -337,4 +354,28 @@ test "hardware CRC32C matches std Crc32Iscsi across lengths, alignments, and cha
     sw.update(buf[8..4104]);
     const chained = crcUpdate(crcUpdate(0, buf[0..8]), buf[8..4104]);
     try std.testing.expectEqual(sw.final(), chained);
+}
+
+test "orderPrefixed matches order across empty, short, null-byte, and long slices" {
+    const samples = [_][]const u8{
+        "",
+        "\x00",
+        "\x00\x00",
+        "a",
+        "a\x00",
+        "aa",
+        "aaaaaaa",
+        "aaaaaaa\x00",
+        "aaaaaaaa",
+        "aaaaaaaa\x00",
+        "aaaaaaaa\x01",
+        "aaaaaaab",
+        "\xff\xff\xff\xff\xff\xff\xff\xff",
+        "\xff\xff\xff\xff\xff\xff\xff\xff\x00",
+    };
+    for (samples) |a| {
+        for (samples) |b| {
+            try std.testing.expectEqual(order(a, b), orderPrefixed(a, prefix8(a), b, prefix8(b)));
+        }
+    }
 }

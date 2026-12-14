@@ -67,21 +67,24 @@ pub const Version = struct {
 
     pub fn get(self: *const Version, cache: *block_cache.BlockCache, key: []const u8, out: sstable.Sink) !bool {
         const hash = bloom.hashKey(key);
+        const key_prefix = block.prefix8(key);
         // Level 0 tables may overlap; scan newest to oldest.
         const l0 = self.levels[0];
         var i = l0.len;
         while (i > 0) : (i -= 1) {
-            const result = try l0[i - 1].get(cache, key, hash, out);
+            const tbl = l0[i - 1];
+            if (!tbl.coversPrefixed(key, key_prefix)) continue;
+            const result = try tbl.getCoveredPrefixed(cache, key, key_prefix, hash, out);
             if (result != .missing) return result == .found;
         }
         // Levels 1..4 are sorted and non-overlapping: at most one table covers `key`.
         for (self.levels[1..]) |tables| {
             if (tables.len == 0) continue;
-            const idx = sstable.lowerBound(tables, key);
+            const idx = sstable.lowerBoundPrefixed(tables, key, key_prefix);
             if (idx >= tables.len) continue;
             const tbl = tables[idx];
-            if (block.order(key, tbl.min) == .lt) continue;
-            const result = try tbl.getCovered(cache, key, hash, out);
+            if (block.orderPrefixed(key, key_prefix, tbl.min, tbl.min_prefix) == .lt) continue;
+            const result = try tbl.getCoveredPrefixed(cache, key, key_prefix, hash, out);
             if (result != .missing) return result == .found;
         }
         return false;
