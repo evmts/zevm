@@ -69,7 +69,10 @@ pub fn planRequest(gpa: std.mem.Allocator, raw: []const u8) !Plan {
     if (elements.len > 0 and elements.len <= rpc_pipeline.DEFAULT_MAX_BATCH_SIZE) {
         const items = try a.alloc(Item, elements.len);
         for (elements, items) |element, *item| {
-            item.* = try planItem(a, try std.json.Stringify.valueAlloc(a, element, .{}), element);
+            // A nested array is one invalid member. Replaying it verbatim
+            // would give the pipeline a second top-level executable batch.
+            const raw_item = if (element == .array) "null" else try std.json.Stringify.valueAlloc(a, element, .{});
+            item.* = try planItem(a, raw_item, element);
         }
         return .{ .arena = arena, .items = items, .batch = true };
     }
@@ -121,4 +124,29 @@ test "planRequest keeps malformed and empty batches whole for the pipeline" {
         try std.testing.expect(!plan.batch);
         try std.testing.expectEqualStrings(raw, plan.items[0].request);
     }
+}
+
+test "planRequest never dispatches a nested batch as a standalone request" {
+    const a = std.testing.allocator;
+    const raw =
+        \\[[{"jsonrpc":"2.0","id":8,"method":"evm_mine"}],[],7,{"jsonrpc":"2.0","method":"eth_chainId"}]
+    ;
+    var plan = try planRequest(a, raw);
+    defer plan.deinit();
+    const Handler = struct {
+        fn unexpected(_: std.mem.Allocator, _: []const u8, _: ?std.json.Value) anyerror!std.json.Value {
+            return error.TestUnexpectedResult;
+        }
+    };
+    const registry = @import("rpc/dispatcher.zig").HandlerRegistry{ .on_method = Handler.unexpected };
+    try std.testing.expectEqual(@as(usize, 4), plan.items.len);
+    for (plan.items[0..3]) |item| {
+        try std.testing.expect(!item.probe and !item.notification);
+        const result = (try rpc_pipeline.handleJsonRpcBytes(a, item.request, &registry, .{})).?;
+        defer a.free(result);
+        try std.testing.expectEqualStrings(
+            \\{"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"Invalid Request"}}
+        , result);
+    }
+    try std.testing.expect(plan.items[3].notification);
 }
