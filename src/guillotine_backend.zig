@@ -1083,11 +1083,15 @@ pub fn handles(request: evm_backend.ExecutionRequest) bool {
 pub const ReusableEvm = struct {
     const fork_count = @typeInfo(CanonicalFork).@"enum".fields.len;
 
+    /// The pinned engine owns a 2^17-entry cache per thread and releases it
+    /// on thread exit. Engines with an explicit owner can instead carry a
+    /// table across worker threads for the lifetime of this ReusableEvm.
+    const owns_keccak = @hasDecl(guillotine.keccak_cache, "OwnedTable");
+    const KeccakTable = if (owns_keccak) guillotine.keccak_cache.OwnedTable else void;
+
     allocator: std.mem.Allocator,
     db: HostDatabase,
-    /// Persistent `2^17`-entry Keccak-256 cache owned by this EVM so Engine API
-    /// requests handled on different HTTP worker threads share one warm table.
-    keccak_table: guillotine.keccak_cache.OwnedTable = .{},
+    keccak_table: KeccakTable = if (owns_keccak) .{} else {},
     /// Type-erased `*EvmTypeFor(fork)` pointers indexed by `@intFromEnum(CanonicalFork)`.
     instances: [fork_count]?*anyopaque = .{null} ** fork_count,
     /// Scratch buffer holding `block_hashes` in Guillotine's newest-first order
@@ -1112,7 +1116,7 @@ pub const ReusableEvm = struct {
                 self.instances[idx] = null;
             }
         }
-        self.keccak_table.deinit();
+        if (comptime owns_keccak) self.keccak_table.deinit();
         self.db.deinit();
     }
 
@@ -1194,8 +1198,8 @@ pub const ReusableEvm = struct {
     ) evm_backend.ExecuteError!evm_backend.ExecutionResult {
         const EvmT = EvmTypeFor(fork);
         const hardfork = comptime fork.toHardfork();
-        self.keccak_table.attach();
-        defer self.keccak_table.detach();
+        if (comptime owns_keccak) self.keccak_table.attach();
+        defer if (comptime owns_keccak) self.keccak_table.detach();
         const prepared = prepareTxContext(&self.db, &self.recent_block_hashes, request);
         const evm = try self.getOrCreateInstance(fork, prepared.block_info, prepared.tx_context, request.gas_price, request.caller);
         return executeOnEvm(EvmT, hardfork, evm, &self.db, result_allocator, request, &.{});
