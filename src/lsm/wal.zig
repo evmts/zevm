@@ -49,10 +49,7 @@ pub const RecordHeader = extern struct {
 };
 
 fn saltedCrc(salt: u64, bytes: []const u8) u32 {
-    var hasher = std.hash.crc.Crc32Iscsi.init();
-    hasher.update(std.mem.asBytes(&salt));
-    hasher.update(bytes);
-    return hasher.final();
+    return block.crcUpdate(block.crcUpdate(0, std.mem.asBytes(&salt)), bytes);
 }
 
 /// Replays the operations of a log image.
