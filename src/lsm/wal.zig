@@ -15,11 +15,44 @@ const std = @import("std");
 const block = @import("block.zig");
 const durable = @import("../database/kv/durable.zig");
 const kv = @import("../platform/kv.zig");
+const log = @import("../log.zig");
 const manifest = @import("manifest.zig");
 
 const max_payload_len: usize = 1 << 31;
 const file_magic: [8]u8 = "ZEVMWAL2".*;
 const record_magic: [4]u8 = "ZWB2".*;
+
+pub const SegmentNameBuffer = [32]u8;
+
+pub fn segmentFileName(buffer: *SegmentNameBuffer, id: u64) []const u8 {
+    if (id == 0) return "wal.log";
+    return std.fmt.bufPrint(buffer, "wal-{d:0>12}.log", .{id}) catch buffer[0..0];
+}
+
+pub fn parseSegmentId(name: []const u8) ?u64 {
+    if (name.len != 20) return null;
+    if (!std.mem.startsWith(u8, name, "wal-") or !std.mem.endsWith(u8, name, ".log")) return null;
+    const id = std.fmt.parseInt(u64, name[4..16], 10) catch return null;
+    return if (id > 0) id else null;
+}
+
+pub fn deleteSegment(dir: std.fs.Dir, id: u64) void {
+    std.debug.assert(id > 0);
+    var buf: SegmentNameBuffer = undefined;
+    dir.deleteFile(segmentFileName(&buf, id)) catch |err| {
+        log.warn(.lsm, "wal_segment_delete_failed id={} error={s}", .{ id, @errorName(err) });
+    };
+}
+
+/// Decodes and validates a WAL `FileHeader` from raw file bytes.
+pub fn parseFileHeader(bytes: []const u8) !FileHeader {
+    if (bytes.len < @sizeOf(FileHeader)) return error.ShortHeader;
+    const header = try block.load(FileHeader, bytes);
+    if (!std.mem.eql(u8, &header.magic, &file_magic) or header.crc != saltedCrc(header.salt, &header.magic)) {
+        return error.Corrupt;
+    }
+    return header;
+}
 
 pub const FileHeader = extern struct {
     magic: [8]u8 = file_magic,
@@ -153,6 +186,31 @@ pub const Wal = struct {
         return .{ .file = file, .salt = header.salt, .len = @max(len, @sizeOf(FileHeader)), .full_sync = full_sync };
     }
 
+    /// Creates a rotated WAL segment (`wal-NNNNNNNNNNNN.log`) while `wal.log`
+    /// retains the exclusive store flock. `synced_seq` carries forward the last
+    /// durable sequence from the prior segment for cross-segment corruption detection.
+    pub fn createSegment(dir: std.fs.Dir, id: u64, synced_seq: u64, full_sync: bool) !Wal {
+        std.debug.assert(id > 0);
+        var buf: SegmentNameBuffer = undefined;
+        const name = segmentFileName(&buf, id);
+        const file = try dir.createFile(name, .{ .read = true, .truncate = true });
+        errdefer {
+            file.close();
+            deleteSegment(dir, id);
+        }
+        var header = FileHeader{ .salt = std.crypto.random.int(u64) };
+        header.crc = saltedCrc(header.salt, &header.magic);
+        try file.pwriteAll(std.mem.asBytes(&header), 0);
+        try durable.syncFile(file, full_sync);
+        return .{
+            .file = file,
+            .salt = header.salt,
+            .len = @sizeOf(FileHeader),
+            .synced_seq = synced_seq,
+            .full_sync = full_sync,
+        };
+    }
+
     /// Syncs even when nothing is dropped, so that replayed records are durable.
     pub fn truncate(self: *Wal, len: u64, synced_seq: u64) !void {
         std.debug.assert(len >= @sizeOf(FileHeader) and len <= self.len);
@@ -161,17 +219,32 @@ pub const Wal = struct {
         try self.sync(synced_seq);
     }
 
-    /// Writes `ops` as one unsynced record. A failure is rolled back.
-    pub fn append(self: *Wal, allocator: std.mem.Allocator, ops: []const kv.Op, first_seq: u64) !void {
+    /// Writes `ops` as one unsynced record using a caller-owned reusable scratch buffer.
+    /// A failure is rolled back.
+    pub fn appendWithBuf(
+        self: *Wal,
+        allocator: std.mem.Allocator,
+        record: *std.ArrayList(u8),
+        ops: []const kv.Op,
+        first_seq: u64,
+    ) !void {
         std.debug.assert(ops.len > 0 and first_seq > self.synced_seq);
         if (self.broken) return error.LogBroken;
         const payload_len = try payloadLen(ops);
-        var record = try std.ArrayList(u8).initCapacity(allocator, @sizeOf(RecordHeader) + payload_len);
-        defer record.deinit(allocator);
+        const total_len = @sizeOf(RecordHeader) + payload_len;
+        record.clearRetainingCapacity();
+        try record.ensureTotalCapacity(allocator, total_len);
         record.items.len = @sizeOf(RecordHeader);
         for (ops) |op| {
             record.appendAssumeCapacity(@intFromEnum(op.column));
-            try block.appendEntry(allocator, &record, op.key, op.value);
+            const body = op.value orelse "";
+            const entry_hdr = block.EntryHeader{
+                .key_len = @intCast(op.key.len),
+                .value_len = if (op.value == null) block.tombstone_len else @intCast(body.len),
+            };
+            record.appendSliceAssumeCapacity(std.mem.asBytes(&entry_hdr));
+            record.appendSliceAssumeCapacity(op.key);
+            record.appendSliceAssumeCapacity(body);
         }
         var header = RecordHeader{
             .payload_len = @intCast(payload_len),
@@ -189,6 +262,13 @@ pub const Wal = struct {
             return err;
         };
         self.len += record.items.len;
+    }
+
+    /// Writes `ops` as one unsynced record. A failure is rolled back.
+    pub fn append(self: *Wal, allocator: std.mem.Allocator, ops: []const kv.Op, first_seq: u64) !void {
+        var record = std.ArrayList(u8){};
+        defer record.deinit(allocator);
+        return self.appendWithBuf(allocator, &record, ops, first_seq);
     }
 
     pub fn sync(self: *Wal, last_seq: u64) !void {
