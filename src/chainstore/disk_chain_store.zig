@@ -66,11 +66,22 @@ pub const DiskChainStore = struct {
     /// Atomically persists a block's header, body, receipts, TD, bloom, and
     /// canonical/tx-index pointers in one `KvBackend.write` batch.
     pub fn putBlock(self: *DiskChainStore, bundle: BlockBundle, durable: bool) !void {
+        return self.putBlockWithOps(bundle, &.{}, durable);
+    }
+
+    /// Publish state metadata and its matching block in the same durable write.
+    pub fn putBlockWithOps(
+        self: *DiskChainStore,
+        bundle: BlockBundle,
+        extra_ops: []const kv_mod.Op,
+        durable: bool,
+    ) !void {
         var arena_state = std.heap.ArenaAllocator.init(self.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
 
         var ops = std.ArrayListUnmanaged(kv_mod.Op).empty;
+        try ops.appendSlice(arena, extra_ops);
         const hk = try arena.dupe(u8, &headerKey(bundle.number, bundle.hash));
         const nk = try arena.dupe(u8, &hashToNumberKey(bundle.hash));
         const num_be = try arena.dupe(u8, &encodeU64(bundle.number));

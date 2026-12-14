@@ -536,9 +536,7 @@ pub fn ensureLocalBlock(rt: *runtime_mod.NodeRuntime, hash: [32]u8) !?primitives
     return decoded.block;
 }
 
-/// Adopts a pivot whose on-disk flat + trie columns are already verified and
-/// committed via `FlatSnapSink.commitAdoptedPivot` (used by streaming Mainnet
-/// snap sync after `StackTrie` + `DiskHealer`).
+/// Adopts a pivot after streaming trie construction and healing.
 pub fn adoptVerifiedSnapPivot(
     rt: *runtime_mod.NodeRuntime,
     pivot_number: u64,
@@ -551,18 +549,14 @@ pub fn adoptVerifiedSnapPivot(
 ) !void {
     if (comptime !enabled) return error.DataDirUnsupportedMode;
     const host = rt.full orelse return error.DataDirUnsupportedMode;
-    try host.node.snap_sink.commitAdoptedPivot(pivot_number, pivot_hash, pivot_state_root, true);
-    try host.node.flat.reloadPersisted();
-    try host.node.chain.putBlock(.{
+    try host.node.adoptPivot(.{
         .number = pivot_number,
         .hash = pivot_hash,
         .header_rlp = header_rlp,
         .body_rlp = body_rlp,
         .receipts_bytes = receipts_bytes,
         .total_difficulty = total_difficulty,
-    }, true);
-    host.node.head_number = pivot_number;
-    host.node.head_hash = pivot_hash;
+    }, pivot_state_root, true);
     rt.head_block_number = pivot_number;
     rt.state.resetOverlay();
     host.node.attachStateManager(&rt.state, pivot_hash);
@@ -583,18 +577,14 @@ pub fn adoptSnapPivot(
 ) !void {
     if (comptime !enabled) return error.DataDirUnsupportedMode;
     const host = rt.full orelse return error.DataDirUnsupportedMode;
-    try host.node.snap_sink.verifyAndAdoptPivot(pivot_number, pivot_hash, pivot_state_root, true);
-    try host.node.flat.reloadPersisted();
-    try host.node.chain.putBlock(.{
+    try host.node.adoptPivot(.{
         .number = pivot_number,
         .hash = pivot_hash,
         .header_rlp = header_rlp,
         .body_rlp = body_rlp,
         .receipts_bytes = receipts_bytes,
         .total_difficulty = total_difficulty,
-    }, true);
-    host.node.head_number = pivot_number;
-    host.node.head_hash = pivot_hash;
+    }, pivot_state_root, false);
     rt.head_block_number = pivot_number;
     rt.state.resetOverlay();
     host.node.attachStateManager(&rt.state, pivot_hash);

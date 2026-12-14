@@ -89,6 +89,22 @@ pub const FullNode = struct {
         sm.attachBackend(self.state_adapter.backend());
     }
 
+    /// A crash must leave either the resumable snap cursor or a complete head.
+    pub fn adoptPivot(self: *FullNode, bundle: chain_store.BlockBundle, root: [32]u8, built: bool) !void {
+        if (!bundle.canonical) return error.NonCanonicalPivot;
+        const marker = @import("../flat/codec.zig").PersistedMarker{
+            .number = bundle.number,
+            .hash = bundle.hash,
+            .state_root = root,
+        };
+        var commit = try self.snap_sink.preparePivot(marker, built);
+        try self.chain.putBlockWithOps(bundle, &commit.ops(), true);
+        self.flat.applyPersisted(marker, bundle.number);
+        self.head_number = bundle.number;
+        self.head_hash = bundle.hash;
+        self.state_adapter.setTip(bundle.hash);
+    }
+
     /// Commits one executed block's overlay into `FlatDb.layers`, updates
     /// `DiskChainStore`, resets `sm` overlay to 0 RAM, and flushes when the
     /// layer window is exceeded.
@@ -403,4 +419,51 @@ test "failed block write preserves overlay and retry persists staged receipts" {
     try std.testing.expectEqualStrings("receipts", out.items);
     reopened.attachStateManager(&sm, hash);
     try std.testing.expectEqual(@as(u256, 100), try sm.getBalance(alice));
+}
+
+test "pivot adoption publishes block and cursor deletion together across restart" {
+    const a = std.testing.allocator;
+    var mem = kv_mod.MemKv.init(a);
+    defer mem.deinit();
+    var vt = mem.backend().vtable.*;
+    var node = try FullNode.open(a, .{ .ptr = &mem, .vtable = &vt }, executor_mod.InlineExecutor.executor(), .{});
+    defer node.deinit();
+    const hash = [_]u8{7} ** 32;
+    const root = @import("../flat/codec.zig").empty_trie_root;
+    const block = chain_store.BlockBundle{
+        .number = 10,
+        .hash = hash,
+        .header_rlp = "header",
+        .body_rlp = "body",
+        .receipts_bytes = "receipts",
+    };
+    try node.snap_sink.writeAccountRange(&.{}, .{
+        .pivot_number = 10,
+        .pivot_hash = hash,
+        .pivot_state_root = root,
+        .accounts_complete = true,
+    }, true);
+    vt.write = struct {
+        fn fail(_: *anyopaque, ops: []const kv_mod.Op, _: bool) kv_mod.Error!void {
+            for (ops) |op| if (op.column == .bodies) return error.Io;
+            return error.Corrupt;
+        }
+    }.fail;
+    try std.testing.expectError(error.Io, node.adoptPivot(block, root, true));
+    var resumed = try FullNode.open(a, mem.backend(), executor_mod.InlineExecutor.executor(), .{});
+    defer resumed.deinit();
+    try std.testing.expectEqual(@as(u64, 0), resumed.head_number);
+    try std.testing.expectEqual(hash, (try resumed.snap_sink.loadCursor()).?.pivot_hash);
+    try std.testing.expect(try resumed.chain.getBlockNumberByHash(hash) == null);
+
+    try resumed.adoptPivot(block, root, true);
+    var after = try FullNode.open(a, mem.backend(), executor_mod.InlineExecutor.executor(), .{});
+    defer after.deinit();
+    try std.testing.expectEqual(@as(u64, 10), after.head_number);
+    try std.testing.expectEqual(hash, (try after.chain.getCanonicalHash(10)).?);
+    try std.testing.expect(try after.snap_sink.loadCursor() == null);
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(a);
+    try std.testing.expect(try after.chain.getBody(10, hash, &out, a));
+    try std.testing.expectEqualStrings("body", out.items);
 }

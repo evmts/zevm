@@ -498,7 +498,6 @@ pub fn syncIntoFullNode(allocator: std.mem.Allocator, svc: *service_mod.Service,
     syncer.setPhase(.adopting);
     const final_p = syncer.currentPivot();
     try stream_client.adoptPivotWithAncestors(allocator, &syncer.client, svc, host, final_p, options.ancestor_headers);
-    try snap_disk_heal.clearPersistedHealState(host.node.kv);
     syncer.setPhase(.synced);
 
     const rep = Report{

@@ -78,6 +78,11 @@ pub const FlatDb = struct {
             if (self.scratch.items.len != 8) return error.Corrupt;
             floor = std.mem.readInt(u64, self.scratch.items[0..8], .big);
         }
+        self.applyPersisted(persisted, floor);
+    }
+
+    /// Apply a marker already written atomically with the chain head.
+    pub fn applyPersisted(self: *FlatDb, persisted: codec.PersistedMarker, floor: u64) void {
         self.layers.deinit();
         self.layers = layer_tree.LayerTree.init(self.allocator, persisted);
         self.history_floor = floor;

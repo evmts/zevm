@@ -112,6 +112,27 @@ fn storageShardMetaKey(shard_id: u8) [11]u8 {
 
 const meta_snap_storage_done = "snap_storage_done";
 
+/// Owns the buffers borrowed by the operations until the KV batch commits.
+pub const PivotCommit = struct {
+    marker: [flat_codec.persisted_marker_len]u8,
+    floor: [8]u8,
+    storage_keys: [16][11]u8 = undefined,
+
+    pub fn ops(self: *PivotCommit) [21]kv_mod.Op {
+        var batch: [21]kv_mod.Op = undefined;
+        batch[0] = .{ .column = .meta, .key = flat_keys.meta_persisted, .value = &self.marker };
+        batch[1] = .{ .column = .meta, .key = flat_keys.meta_history_floor, .value = &self.floor };
+        batch[2] = .{ .column = .meta, .key = flat_keys.meta_snap_cursor, .value = null };
+        batch[3] = .{ .column = .meta, .key = meta_snap_storage_done, .value = null };
+        batch[4] = .{ .column = .meta, .key = "snap:trie_built", .value = null };
+        for (&self.storage_keys, batch[5..], 0..) |*key, *op, i| {
+            key.* = storageShardMetaKey(@intCast(i));
+            op.* = .{ .column = .meta, .key = key, .value = null };
+        }
+        return batch;
+    }
+};
+
 /// Streams verified `snap/1` ranges into `KvBackend` with bounded RAM.
 pub const FlatSnapSink = struct {
     allocator: std.mem.Allocator,
@@ -264,9 +285,12 @@ pub const FlatSnapSink = struct {
         expected_state_root: [32]u8,
         durable: bool,
     ) !void {
-        const result = try self.buildTries(.strict);
-        if (!std.mem.eql(u8, &result.root, &expected_state_root)) return error.StateRootMismatch;
-        try self.commitAdoptedPivot(pivot_number, pivot_hash, expected_state_root, durable);
+        var commit = try self.preparePivot(.{
+            .number = pivot_number,
+            .hash = pivot_hash,
+            .state_root = expected_state_root,
+        }, false);
+        try self.kv.write(&commit.ops(), durable);
     }
 
     /// Root-only helper for rebuilding tries when repair work is tracked separately.
@@ -340,6 +364,26 @@ pub const FlatSnapSink = struct {
         expected_state_root: [32]u8,
         durable: bool,
     ) !void {
+        var commit = try self.preparePivot(.{
+            .number = pivot_number,
+            .hash = pivot_hash,
+            .state_root = expected_state_root,
+        }, true);
+        try self.kv.write(&commit.ops(), durable);
+    }
+
+    pub fn preparePivot(self: *FlatSnapSink, marker: flat_codec.PersistedMarker, built: bool) !PivotCommit {
+        if (!built) {
+            const result = try self.buildTries(.strict);
+            if (!std.mem.eql(u8, &result.root, &marker.state_root)) return error.StateRootMismatch;
+        }
+        try self.verifyBuiltRoot(marker.state_root);
+        var commit = PivotCommit{ .marker = flat_codec.encodePersistedMarker(marker), .floor = undefined };
+        std.mem.writeInt(u64, &commit.floor, marker.number, .big);
+        return commit;
+    }
+
+    fn verifyBuiltRoot(self: *FlatSnapSink, expected_state_root: [32]u8) !void {
         // Refuse to adopt if DiskHealer still has persisted pending storage or code jobs.
         if (try self.hasMetaPrefix("snap:hst:") or try self.hasMetaPrefix("snap:hcd:")) {
             return error.UnhealedState;
@@ -393,20 +437,6 @@ pub const FlatSnapSink = struct {
                 },
             }
         }
-        const marker = flat_codec.encodePersistedMarker(.{
-            .number = pivot_number,
-            .hash = pivot_hash,
-            .state_root = expected_state_root,
-        });
-        var floor_buf: [8]u8 = undefined;
-        std.mem.writeInt(u64, &floor_buf, pivot_number, .big);
-        try self.kv.write(&.{
-            .{ .column = .meta, .key = flat_keys.meta_persisted, .value = &marker },
-            .{ .column = .meta, .key = flat_keys.meta_history_floor, .value = &floor_buf },
-            .{ .column = .meta, .key = flat_keys.meta_snap_cursor, .value = null },
-            .{ .column = .meta, .key = meta_snap_storage_done, .value = null },
-        }, durable);
-        try self.clearStorageShardCursors();
     }
 
     fn hasMetaPrefix(self: *FlatSnapSink, prefix: []const u8) !bool {
