@@ -89,38 +89,75 @@ pub const Memtable = struct {
     /// Publishes a prepared node. Writer only.
     pub fn link(self: *Memtable, node: *Node) void {
         var before: [max_height]*Node = undefined;
-        const after = self.searchFrom(node.entry.key, node.seq, max_height, &before);
-        std.debug.assert(after == null or after.?.seq != node.seq);
+        const cur_top = self.max_level.load(.monotonic);
+        if (cur_top == 0) {
+            for (before[0..node.links.len]) |*slot| slot.* = self.head;
+        } else {
+            if (node.links.len > cur_top) {
+                for (before[cur_top..node.links.len]) |*slot| slot.* = self.head;
+            }
+            const after = self.searchWriter(node.entry.key, node.seq, cur_top, &before);
+            std.debug.assert(after == null or after.?.seq != node.seq);
+        }
         for (node.links, before[0..node.links.len], 0..) |*slot, previous, level| {
-            slot.* = previous.next(level);
+            slot.* = previous.links[level];
             @atomicStore(?*Node, &previous.links[level], node, .release);
         }
-        if (node.links.len > self.max_level.load(.monotonic)) {
+        if (node.links.len > cur_top) {
             self.max_level.store(node.links.len, .release);
         }
         const value_len = if (node.entry.value) |value| value.len else 0;
         self.bytes += @sizeOf(Node) + node.links.len * @sizeOf(?*Node) + node.entry.key.len + value_len;
     }
 
-    /// First node at or after (`key`, `seq`), starting from `start_level`.
-    fn searchFrom(
+    /// Writer-only skip-list search: avoids acquire barriers (single writer owns all
+    /// link updates) and skips re-comparing the same `stop` splice node across levels.
+    fn searchWriter(
         self: *const Memtable,
         key: []const u8,
         seq: u64,
         start_level: usize,
-        before: ?*[max_height]*Node,
+        before: *[max_height]*Node,
     ) ?*Node {
         std.debug.assert(start_level >= 1 and start_level <= max_height);
         var node = self.head;
         var level: usize = start_level;
+        var stop: ?*Node = null;
+        while (true) {
+            level -= 1;
+            var next = node.links[level];
+            while (next) |candidate| : (next = node.links[level]) {
+                if (candidate == stop) break;
+                if (!candidate.precedes(key, seq)) break;
+                node = candidate;
+            }
+            before[level] = node;
+            stop = next;
+            if (level == 0) return next;
+        }
+    }
+
+    /// Lock-free reader search starting from `start_level` with `stop`-pointer
+    /// pruning (never re-compares an immutable node already proven `>= (key, seq)`).
+    fn searchReader(
+        self: *const Memtable,
+        key: []const u8,
+        seq: u64,
+        start_level: usize,
+    ) ?*Node {
+        std.debug.assert(start_level >= 1 and start_level <= max_height);
+        var node = self.head;
+        var level: usize = start_level;
+        var stop: ?*Node = null;
         while (true) {
             level -= 1;
             var next = node.next(level);
             while (next) |candidate| : (next = node.next(level)) {
+                if (candidate == stop) break;
                 if (!candidate.precedes(key, seq)) break;
                 node = candidate;
             }
-            if (before) |slots| slots[level] = node;
+            stop = next;
             if (level == 0) return next;
         }
     }
@@ -129,7 +166,7 @@ pub const Memtable = struct {
     pub fn get(self: *const Memtable, key: []const u8, seq: u64) ?block.Entry {
         const top = self.max_level.load(.acquire);
         if (top == 0) return null;
-        const node = self.searchFrom(key, seq, top, null) orelse return null;
+        const node = self.searchReader(key, seq, top) orelse return null;
         return if (std.mem.eql(u8, node.entry.key, key)) node.entry else null;
     }
 
@@ -138,7 +175,7 @@ pub const Memtable = struct {
         const top = self.max_level.load(.acquire);
         var iterator = Iterator{ .seq = seq };
         if (top == 0) return iterator;
-        iterator.settle(self.searchFrom(start, std.math.maxInt(u64), top, null));
+        iterator.settle(self.searchReader(start, std.math.maxInt(u64), top));
         return iterator;
     }
 };
