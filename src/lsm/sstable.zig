@@ -58,6 +58,8 @@ pub const Footer = extern struct {
 };
 
 pub const IndexSlot = struct {
+    /// Cached big-endian 8-byte prefix of `max_key` (avoids `top_block` pointer chases).
+    max_prefix: u64,
     /// Last key in this index block (slices into `Table.top_block.payload()`).
     max_key: []const u8,
     handle: block.Handle,
@@ -74,6 +76,8 @@ pub const Table = struct {
     size: u64,
     footer: Footer,
     tail: *block_cache.Block,
+    min_prefix: u64,
+    max_prefix: u64,
     min: []const u8,
     max: []const u8,
     filter: *block_cache.Block,
@@ -107,6 +111,8 @@ pub const Table = struct {
         const top = try block.View.init(top_block.payload());
         const index_slots = try parseTopSlots(allocator, top);
         errdefer allocator.free(index_slots);
+        const min_key = bounds.key;
+        const max_key = bounds.value orelse "";
         const self = try allocator.create(Table);
         self.* = .{
             .allocator = allocator,
@@ -117,8 +123,10 @@ pub const Table = struct {
             .size = size,
             .footer = footer,
             .tail = tail,
-            .min = bounds.key,
-            .max = bounds.value orelse "",
+            .min_prefix = block.prefix8(min_key),
+            .max_prefix = block.prefix8(max_key),
+            .min = min_key,
+            .max = max_key,
             .filter = filter,
             .filter_blocked_count = bloom.blockedBlockCount(filter.payload()),
             .top_block = top_block,
@@ -135,7 +143,11 @@ pub const Table = struct {
         var cur = block.Cursor{ .entries = top.entries };
         while (try cur.next()) |entry| {
             const handle = try block.load(block.Handle, entry.value orelse "");
-            try list.append(allocator, .{ .max_key = entry.key, .handle = handle });
+            try list.append(allocator, .{
+                .max_prefix = block.prefix8(entry.key),
+                .max_key = entry.key,
+                .handle = handle,
+            });
         }
         return list.toOwnedSlice(allocator);
     }
@@ -159,8 +171,13 @@ pub const Table = struct {
         return weightOf(self.size, self.footer.entries, self.footer.deletions);
     }
 
+    pub fn coversPrefixed(self: *const Table, key: []const u8, key_prefix: u64) bool {
+        return block.orderPrefixed(key, key_prefix, self.min, self.min_prefix) != .lt and
+            block.orderPrefixed(key, key_prefix, self.max, self.max_prefix) != .gt;
+    }
+
     pub fn covers(self: *const Table, key: []const u8) bool {
-        return block.order(key, self.min) != .lt and block.order(key, self.max) != .gt;
+        return self.coversPrefixed(key, block.prefix8(key));
     }
 
     const IndexBlockRef = struct {
@@ -197,8 +214,9 @@ pub const Table = struct {
     /// Looks `key` up directly using lazily pinned index blocks (zero `RunIterator`
     /// allocation and zero index-block cache-lock overhead on warm lookups).
     pub fn get(self: *const Table, cache: *block_cache.BlockCache, key: []const u8, hash: u64, out: Sink) !Lookup {
-        if (!self.covers(key)) return .missing;
-        return self.getCovered(cache, key, hash, out);
+        const key_prefix = block.prefix8(key);
+        if (!self.coversPrefixed(key, key_prefix)) return .missing;
+        return self.getCoveredPrefixed(cache, key, key_prefix, hash, out);
     }
 
     /// Fast-path lookup when the caller already verified `self.min <= key <= self.max`
@@ -210,10 +228,21 @@ pub const Table = struct {
         hash: u64,
         out: Sink,
     ) !Lookup {
+        return self.getCoveredPrefixed(cache, key, block.prefix8(key), hash, out);
+    }
+
+    pub fn getCoveredPrefixed(
+        self: *const Table,
+        cache: *block_cache.BlockCache,
+        key: []const u8,
+        key_prefix: u64,
+        hash: u64,
+        out: Sink,
+    ) !Lookup {
         if (!bloom.mayContainFast(self.filter.payload(), self.filter_blocked_count, hash)) {
             return .missing;
         }
-        const slot_idx = if (self.index_slots.len == 1) 0 else lowerBoundSlot(self.index_slots, key);
+        const slot_idx = if (self.index_slots.len == 1) 0 else lowerBoundSlot(self.index_slots, key, key_prefix);
         if (slot_idx >= self.index_slots.len) return error.Corrupt;
         const idx_ref = try self.acquireIndexBlock(&self.index_slots[slot_idx], cache);
         defer if (idx_ref.owned) idx_ref.blk.release();
@@ -246,12 +275,17 @@ pub const Table = struct {
     }
 };
 
-fn lowerBoundSlot(slots: []const IndexSlot, key: []const u8) usize {
-    return std.sort.lowerBound(IndexSlot, slots, key, compareSlotMax);
+const PrefixedKey = struct {
+    key: []const u8,
+    prefix: u64,
+};
+
+fn lowerBoundSlot(slots: []const IndexSlot, key: []const u8, key_prefix: u64) usize {
+    return std.sort.lowerBound(IndexSlot, slots, PrefixedKey{ .key = key, .prefix = key_prefix }, compareSlotMax);
 }
 
-fn compareSlotMax(key: []const u8, slot: IndexSlot) std.math.Order {
-    return block.order(key, slot.max_key);
+fn compareSlotMax(target: PrefixedKey, slot: IndexSlot) std.math.Order {
+    return block.orderPrefixed(target.key, target.prefix, slot.max_key, slot.max_prefix);
 }
 
 /// Compaction weight of a table of `size` bytes. The footer counts come from
@@ -339,11 +373,15 @@ pub const RunIterator = struct {
 
 /// Index of the first table in an ascending run whose max key is >= `key`.
 pub fn lowerBound(tables: []const *const Table, key: []const u8) usize {
-    return std.sort.lowerBound(*const Table, tables, key, compareMax);
+    return lowerBoundPrefixed(tables, key, block.prefix8(key));
 }
 
-fn compareMax(key: []const u8, table: *const Table) std.math.Order {
-    return block.order(key, table.max);
+pub fn lowerBoundPrefixed(tables: []const *const Table, key: []const u8, key_prefix: u64) usize {
+    return std.sort.lowerBound(*const Table, tables, PrefixedKey{ .key = key, .prefix = key_prefix }, compareMax);
+}
+
+fn compareMax(target: PrefixedKey, table: *const Table) std.math.Order {
+    return block.orderPrefixed(target.key, target.prefix, table.max, table.max_prefix);
 }
 
 /// Streams ascending entries into a table file.
