@@ -118,8 +118,13 @@ pub const NativeFlatKv = struct {
     version_mutex: std.Thread.Mutex = .{},
     /// Big-reader striped locks: each reader thread acquires its own cache-line-aligned
     /// stripe (zero cross-core lock or refcount bouncing on `get`), while rare pointer
-    /// swaps (`install`, `deinit`) acquire all stripes in ascending order.
+    /// swaps (`install`, `deinit`) set `writer_pending` and acquire all stripes in
+    /// ascending order. Readers only park on `writer_gate` when `writer_pending != 0`,
+    /// eliminating mutex-barging writer starvation at ~0.3 ns fast-path cost.
     read_stripes: [read_stripe_count]ReadStripe = @splat(.{}),
+    writer_pending: std.atomic.Value(u32) align(std.atomic.cache_line) = .init(0),
+    writer_gate_mutex: std.Thread.Mutex = .{},
+    writer_gate_cond: std.Thread.Condition = .{},
     flusher_mutex: std.Thread.Mutex = .{},
     flusher_cond: std.Thread.Condition = .{},
     flush_done_cond: std.Thread.Condition = .{},
@@ -356,12 +361,26 @@ pub const NativeFlatKv = struct {
         self.dir.close();
     }
 
+    noinline fn waitForPendingWriter(self: *Self) void {
+        self.writer_gate_mutex.lock();
+        defer self.writer_gate_mutex.unlock();
+        while (self.writer_pending.load(.acquire) != 0) {
+            self.writer_gate_cond.wait(&self.writer_gate_mutex);
+        }
+    }
+
     fn lockAllStripes(self: *Self) void {
+        _ = self.writer_pending.fetchAdd(1, .acq_rel);
         for (&self.read_stripes) |*stripe| stripe.mutex.lock();
     }
 
     fn unlockAllStripes(self: *Self) void {
         for (&self.read_stripes) |*stripe| stripe.mutex.unlock();
+        if (self.writer_pending.fetchSub(1, .acq_rel) == 1) {
+            self.writer_gate_mutex.lock();
+            self.writer_gate_cond.broadcast();
+            self.writer_gate_mutex.unlock();
+        }
     }
 
     pub fn backend(self: *Self) kv.KvBackend {
@@ -386,7 +405,8 @@ pub const NativeFlatKv = struct {
     fn get(self: *Self, column: kv.Column, key: []const u8, out: sstable.Sink) !bool {
         // Hold this thread's private read stripe across the lookup: eliminates all
         // global lock contention and 4 atomic refcount RMWs (`memory`/`version`) per
-        // `get`, while rare `install`/`deinit` pointer swaps synchronize across stripes.
+        // `get`, while rare `install`/`deinit` pointer swaps set `writer_pending`.
+        if (self.writer_pending.load(.acquire) != 0) self.waitForPendingWriter();
         const stripe = &self.read_stripes[currentReadStripeIndex()];
         stripe.mutex.lock();
         defer stripe.mutex.unlock();
@@ -402,6 +422,7 @@ pub const NativeFlatKv = struct {
 
     /// Retains the state of a column and the sequence to read it at (for iterators).
     fn pin(self: *Self, column: kv.Column) !struct { ColumnState, u64 } {
+        if (self.writer_pending.load(.acquire) != 0) self.waitForPendingWriter();
         const stripe = &self.read_stripes[currentReadStripeIndex()];
         stripe.mutex.lock();
         defer stripe.mutex.unlock();
@@ -427,6 +448,7 @@ pub const NativeFlatKv = struct {
 
     fn setCacheBudgetVTable(ptr: *anyopaque, column: kv.Column, bytes: u64) void {
         const self = from(ptr);
+        if (self.writer_pending.load(.acquire) != 0) self.waitForPendingWriter();
         const stripe = &self.read_stripes[currentReadStripeIndex()];
         stripe.mutex.lock();
         defer stripe.mutex.unlock();

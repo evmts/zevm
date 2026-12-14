@@ -876,3 +876,77 @@ test "async flush rotated WAL crash recovery preserves every synced batch across
     try expectNumbered(reopened.backend(), 48);
     try testing.expectError(error.FileNotFound, tmp.dir.access("kv/wal-000000000001.log", .{}));
 }
+
+test "writer_pending fairness prevents install starvation under saturated concurrent readers" {
+    var store_gpa = std.heap.GeneralPurposeAllocator(.{
+        .thread_safe = true,
+        .safety = true,
+        .stack_trace_frames = 0,
+    }){};
+    const alloc = store_gpa.allocator();
+    {
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const path = try tmp.dir.realpathAlloc(alloc, ".");
+        defer alloc.free(path);
+
+        var opts = small;
+        opts.background_compaction = true;
+        var store_impl: native_flat_kv.NativeFlatKv = undefined;
+        try store_impl.init(alloc, path, opts);
+        defer store_impl.deinit();
+        const store = store_impl.backend();
+
+        for (0..64) |i| {
+            var k: [4]u8 = undefined;
+            std.mem.writeInt(u32, &k, @intCast(i), .big);
+            try store.write(&.{.{ .column = .accounts, .key = &k, .value = "seed" }}, false);
+        }
+        try store_impl.flush();
+
+        var done = std.atomic.Value(bool).init(false);
+        const HotReader = struct {
+            store: kv.KvBackend,
+            done: *std.atomic.Value(bool),
+            reads: u64 = 0,
+            fn run(r: *@This()) void {
+                var out = std.ArrayList(u8){};
+                defer out.deinit(std.heap.page_allocator);
+                var n: u64 = 0;
+                while (!r.done.load(.acquire)) : (n += 1) {
+                    var k: [4]u8 = undefined;
+                    std.mem.writeInt(u32, &k, @intCast(n & 63), .big);
+                    _ = r.store.get(.accounts, &k, &out, std.heap.page_allocator) catch break;
+                }
+                r.reads = n;
+            }
+        };
+        var readers: [4]HotReader = undefined;
+        var threads: [4]std.Thread = undefined;
+        for (&readers, &threads) |*r, *t| {
+            r.* = .{ .store = store, .done = &done };
+            t.* = try std.Thread.spawn(.{}, HotReader.run, .{r});
+        }
+        var joined = false;
+        defer if (!joined) {
+            done.store(true, .release);
+            for (threads) |t| t.join();
+        };
+
+        // 40 flushes under saturated concurrent readers must make steady bounded progress.
+        for (0..40) |i| {
+            var k: [4]u8 = undefined;
+            std.mem.writeInt(u32, &k, @intCast(i & 63), .big);
+            try store.write(&.{.{ .column = .accounts, .key = &k, .value = "updated" }}, false);
+            try store_impl.flush();
+        }
+        done.store(true, .release);
+        for (threads) |t| t.join();
+        joined = true;
+        var total_reads: u64 = 0;
+        for (readers) |r| total_reads += r.reads;
+        try testing.expect(total_reads > 0);
+        try testing.expectEqual(@as(u32, 0), store_impl.writer_pending.load(.acquire));
+    }
+    try testing.expect(store_gpa.deinit() == .ok);
+}
