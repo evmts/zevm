@@ -260,8 +260,11 @@ pub const NativeFlatKv = struct {
         var applied = flushed_seq;
         var total_torn: u64 = 0;
         {
+            // Windows positional header I/O advances the cursor. Reader expects the entire WAL.
+            try self.log_file.file.seekTo(0);
             const bytes = try self.log_file.file.readToEndAlloc(self.allocator, std.math.maxInt(usize));
             defer self.allocator.free(bytes);
+            if (bytes.len < @sizeOf(wal.FileHeader)) return error.Corrupt;
             var reader = wal.Reader{ .bytes = bytes, .salt = self.log_file.salt, .applied = applied };
             while (try reader.next()) |item| {
                 const memory = self.columns[@intFromEnum(item.op.column)].memory;
@@ -1283,4 +1286,52 @@ test "NativeFlatKv prefix seek conservatively handles SST entries and tombstones
     const after_reset = generation.load(.acquire);
     try std.testing.expect(after_reset != before_reset and after_reset % 2 == 0);
     try std.testing.expect(!try has(db.ptr, a, .storage, "ac"));
+}
+
+test "NativeFlatKv replays the complete WAL when header I/O moves the file cursor" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmp.dir.realpathAlloc(allocator, ".");
+    defer allocator.free(path);
+
+    var store: NativeFlatKv = undefined;
+    try store.init(allocator, path, .{ .full_sync = false });
+    defer store.deinit();
+
+    // Model Windows pwrite of a new header, then pread of an existing header.
+    const file = store.log_file.file;
+    try file.seekTo(@sizeOf(wal.FileHeader));
+    try store.replayLog(0);
+    try std.testing.expectEqual(@as(u64, @sizeOf(wal.FileHeader)), try file.getEndPos());
+
+    try store.log_file.append(allocator, &.{.{ .column = .accounts, .key = "a", .value = "b" }}, 1);
+    try store.log_file.sync(1);
+    const len = try file.getEndPos();
+    try file.seekTo(@sizeOf(wal.FileHeader));
+    try store.replayLog(0);
+
+    try std.testing.expectEqual(len, try file.getEndPos());
+    try std.testing.expectEqual(0, store.stats.recovered_torn_bytes);
+    try std.testing.expectEqual(1, store.visible_seq.load(.acquire));
+    var out = std.ArrayList(u8){};
+    defer out.deinit(allocator);
+    try std.testing.expect(try store.backend().get(.accounts, "a", &out, allocator));
+    try std.testing.expectEqualStrings("b", out.items);
+}
+
+test "NativeFlatKv rejects a shortened WAL before replay can truncate it" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmp.dir.realpathAlloc(allocator, ".");
+    defer allocator.free(path);
+
+    var store: NativeFlatKv = undefined;
+    try store.init(allocator, path, .{ .full_sync = false });
+    defer store.deinit();
+    const short_len: u64 = @sizeOf(wal.FileHeader) - 1;
+    try store.log_file.file.setEndPos(short_len);
+    try std.testing.expectError(error.Corrupt, store.replayLog(0));
+    try std.testing.expectEqual(short_len, try store.log_file.file.getEndPos());
 }
