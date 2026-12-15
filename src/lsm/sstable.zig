@@ -57,6 +57,14 @@ pub const Footer = extern struct {
     pub const disk_len: usize = @sizeOf(Footer) + block.crc_len;
 };
 
+pub const IndexSlot = struct {
+    /// Cached big-endian 8-byte prefix of `max_key` (avoids `top_block` pointer chases).
+    max_prefix: u64,
+    /// Last key in this index block (slices into `Table.top_block.payload()`).
+    max_key: []const u8,
+    handle: block.Handle,
+};
+
 pub const Table = struct {
     allocator: std.mem.Allocator,
     dir: std.fs.Dir,
@@ -66,11 +74,15 @@ pub const Table = struct {
     size: u64,
     footer: Footer,
     tail: *block_cache.Block,
+    min_prefix: u64,
+    max_prefix: u64,
     min: []const u8,
     max: []const u8,
     filter: *block_cache.Block,
+    filter_blocked_count: usize,
     top_block: *block_cache.Block,
     top: block.View,
+    index_slots: []IndexSlot,
     refs: ref_count.RefCount = .{},
     obsolete: std.atomic.Value(bool) = .init(false),
 
@@ -95,6 +107,10 @@ pub const Table = struct {
         const top_block = try readBlock(allocator, file, size, footer.top);
         errdefer top_block.release();
         const top = try block.View.init(top_block.payload());
+        const index_slots = try parseTopSlots(allocator, top);
+        errdefer allocator.free(index_slots);
+        const min_key = bounds.key;
+        const max_key = bounds.value orelse "";
         const self = try allocator.create(Table);
         self.* = .{
             .allocator = allocator,
@@ -105,14 +121,33 @@ pub const Table = struct {
             .size = size,
             .footer = footer,
             .tail = tail,
-            .min = bounds.key,
-            .max = bounds.value orelse "",
+            .min_prefix = block.prefix8(min_key),
+            .max_prefix = block.prefix8(max_key),
+            .min = min_key,
+            .max = max_key,
             .filter = filter,
+            .filter_blocked_count = bloom.blockedBlockCount(filter.payload()),
             .top_block = top_block,
             .top = top,
+            .index_slots = index_slots,
         };
         std.debug.assert(block.order(self.min, self.max) != .gt);
         return self;
+    }
+
+    fn parseTopSlots(allocator: std.mem.Allocator, top: block.View) ![]IndexSlot {
+        var list = std.ArrayListUnmanaged(IndexSlot).empty;
+        errdefer list.deinit(allocator);
+        var cur = block.Cursor{ .entries = top.entries };
+        while (try cur.next()) |entry| {
+            const handle = try block.load(block.Handle, entry.value orelse "");
+            try list.append(allocator, .{
+                .max_prefix = block.prefix8(entry.key),
+                .max_key = entry.key,
+                .handle = handle,
+            });
+        }
+        return list.toOwnedSlice(allocator);
     }
 
     /// The last release closes the file, and deletes it once obsolete.
@@ -120,6 +155,7 @@ pub const Table = struct {
         if (!self.refs.release()) return;
         self.file.close();
         if (self.obsolete.load(.acquire)) deleteFile(self.dir, self.id);
+        self.allocator.free(self.index_slots);
         for ([_]*block_cache.Block{ self.tail, self.filter, self.top_block }) |held| held.release();
         self.allocator.destroy(self);
     }
@@ -130,30 +166,90 @@ pub const Table = struct {
         return weightOf(self.size, self.footer.entries, self.footer.deletions);
     }
 
-    pub fn covers(self: *const Table, key: []const u8) bool {
-        return block.order(key, self.min) != .lt and block.order(key, self.max) != .gt;
+    pub fn coversPrefixed(self: *const Table, key: []const u8, key_prefix: u64) bool {
+        return block.orderPrefixed(key, key_prefix, self.min, self.min_prefix) != .lt and
+            block.orderPrefixed(key, key_prefix, self.max, self.max_prefix) != .gt;
     }
 
-    /// Looks `key` up. `hash` is `bloom.hashKey(key)`; `out` is set only on `.found`.
+    pub fn covers(self: *const Table, key: []const u8) bool {
+        return self.coversPrefixed(key, block.prefix8(key));
+    }
+
+    /// Direct point lookup. Both index and data blocks share the column budget.
     pub fn get(self: *const Table, cache: *block_cache.BlockCache, key: []const u8, hash: u64, out: Sink) !Lookup {
-        if (!self.covers(key) or !bloom.mayContainHash(self.filter.payload(), hash)) return .missing;
-        var at = try RunIterator.init(&.{self}, cache, key);
-        defer at.deinit();
-        const entry = at.current orelse return error.Corrupt;
-        if (!std.mem.eql(u8, entry.key, key)) return .missing;
+        const key_prefix = block.prefix8(key);
+        if (!self.coversPrefixed(key, key_prefix)) return .missing;
+        return self.getCoveredPrefixed(cache, key, key_prefix, hash, out);
+    }
+
+    /// Fast-path lookup when the caller already verified `self.min <= key <= self.max`
+    /// (e.g., `Version.get` on sorted non-overlapping levels 1..4).
+    pub fn getCovered(
+        self: *const Table,
+        cache: *block_cache.BlockCache,
+        key: []const u8,
+        hash: u64,
+        out: Sink,
+    ) !Lookup {
+        return self.getCoveredPrefixed(cache, key, block.prefix8(key), hash, out);
+    }
+
+    pub fn getCoveredPrefixed(
+        self: *const Table,
+        cache: *block_cache.BlockCache,
+        key: []const u8,
+        key_prefix: u64,
+        hash: u64,
+        out: Sink,
+    ) !Lookup {
+        if (!bloom.mayContainFast(self.filter.payload(), self.filter_blocked_count, hash)) {
+            return .missing;
+        }
+        const slot_idx = if (self.index_slots.len == 1) 0 else lowerBoundSlot(self.index_slots, key, key_prefix);
+        if (slot_idx >= self.index_slots.len) return error.Corrupt;
+        const index = try self.readHandle(cache, self.index_slots[slot_idx].handle);
+        defer index.release();
+        const idx_view = try block.View.init(index.payload());
+        const data_entry = try idx_view.lowerBoundEntry(key) orelse return error.Corrupt;
+        const data_handle = try block.load(block.Handle, data_entry.value orelse "");
+        const data_blk = try self.readHandle(cache, data_handle);
+        defer data_blk.release();
+        const data_view = try block.View.init(data_blk.payload());
+        const entry = switch (try data_view.findExact(key)) {
+            .found => |e| e,
+            .missing => return .missing,
+            .past_end => return error.Corrupt,
+        };
         try out.set(entry.value orelse return .deleted);
         return .found;
     }
 
-    fn read(self: *const Table, cache: ?*block_cache.BlockCache, entry: block.Entry) !*block_cache.Block {
-        const handle = try block.load(block.Handle, entry.value orelse "");
+    fn readHandle(self: *const Table, cache: ?*block_cache.BlockCache, handle: block.Handle) !*block_cache.Block {
         const key = block_cache.Key{ .column = self.column, .table = self.id, .offset = handle.offset };
         if (cache) |shared| if (shared.get(key)) |hit| return hit;
         const fresh = try readBlock(self.allocator, self.file, self.size, handle);
         if (cache) |shared| shared.insert(key, fresh);
         return fresh;
     }
+
+    fn read(self: *const Table, cache: ?*block_cache.BlockCache, entry: block.Entry) !*block_cache.Block {
+        const handle = try block.load(block.Handle, entry.value orelse "");
+        return self.readHandle(cache, handle);
+    }
 };
+
+const PrefixedKey = struct {
+    key: []const u8,
+    prefix: u64,
+};
+
+fn lowerBoundSlot(slots: []const IndexSlot, key: []const u8, key_prefix: u64) usize {
+    return std.sort.lowerBound(IndexSlot, slots, PrefixedKey{ .key = key, .prefix = key_prefix }, compareSlotMax);
+}
+
+fn compareSlotMax(target: PrefixedKey, slot: IndexSlot) std.math.Order {
+    return block.orderPrefixed(target.key, target.prefix, slot.max_key, slot.max_prefix);
+}
 
 /// Compaction weight of a table of `size` bytes. The footer counts come from
 /// disk unchecked, so the deletion test saturates instead of trapping on a
@@ -240,11 +336,15 @@ pub const RunIterator = struct {
 
 /// Index of the first table in an ascending run whose max key is >= `key`.
 pub fn lowerBound(tables: []const *const Table, key: []const u8) usize {
-    return std.sort.lowerBound(*const Table, tables, key, compareMax);
+    return lowerBoundPrefixed(tables, key, block.prefix8(key));
 }
 
-fn compareMax(key: []const u8, table: *const Table) std.math.Order {
-    return block.order(key, table.max);
+pub fn lowerBoundPrefixed(tables: []const *const Table, key: []const u8, key_prefix: u64) usize {
+    return std.sort.lowerBound(*const Table, tables, PrefixedKey{ .key = key, .prefix = key_prefix }, compareMax);
+}
+
+fn compareMax(target: PrefixedKey, table: *const Table) std.math.Order {
+    return block.orderPrefixed(target.key, target.prefix, table.max, table.max_prefix);
 }
 
 /// Streams ascending entries into a table file.
@@ -352,6 +452,7 @@ test "sstable TableWriter and Table round-trip point gets and bloom rejection" {
         var w = TableWriter{ .allocator = arena.allocator(), .out = f.writer(try arena.allocator().alloc(u8, 4096)), .block_bytes = 64 };
         try w.add("a", "1");
         try w.add("c", "3");
+        for (0..64) |i| try w.add(&.{ 'd', @intCast(i) }, "extra");
         try w.finish();
     }
     const tbl = try Table.open(allocator, tmp.dir, 0, 1);
@@ -362,4 +463,20 @@ test "sstable TableWriter and Table round-trip point gets and bloom rejection" {
     try std.testing.expectEqual(Lookup.found, try tbl.get(&cache, "a", bloom.hashKey("a"), sink));
     try std.testing.expectEqualStrings("1", out.items);
     try std.testing.expectEqual(Lookup.missing, try tbl.get(&cache, "b", bloom.hashKey("b"), sink));
+    const before = cache.stats();
+    try std.testing.expectEqual(Lookup.found, try tbl.get(&cache, "c", bloom.hashKey("c"), sink));
+    try std.testing.expectEqualStrings("3", out.items);
+    const after = cache.stats();
+    try std.testing.expectEqual(before.misses, after.misses);
+    try std.testing.expect(tbl.index_slots.len > 1);
+    cache.setBudget(0, 1);
+    for (tbl.index_slots) |slot| {
+        const prior = cache.stats();
+        const key = slot.max_key;
+        try std.testing.expectEqual(Lookup.found, try tbl.get(&cache, key, bloom.hashKey(key), sink));
+        try std.testing.expectEqual(Lookup.found, try tbl.get(&cache, key, bloom.hashKey(key), sink));
+        // Both index and data must miss on each read, even for a previously warm slot.
+        try std.testing.expectEqual(prior.misses + 4, cache.stats().misses);
+        try std.testing.expectEqual(@as(u64, 0), cache.columnUsedBytes(0));
+    }
 }

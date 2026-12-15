@@ -6,6 +6,9 @@
 const std = @import("std");
 const codec = @import("codec.zig");
 const layer_mod = @import("layer.zig");
+const read_cache = @import("read_cache.zig");
+
+const Hash32Ctx = read_cache.FixedBytesContext(32);
 
 pub const AccountLookup = union(enum) {
     miss,
@@ -26,7 +29,7 @@ pub const TrieLookup = union(enum) {
 pub const LayerTree = struct {
     allocator: std.mem.Allocator,
     persisted: codec.PersistedMarker,
-    layers: std.AutoHashMapUnmanaged([32]u8, *layer_mod.BlockLayer) = .empty,
+    layers: std.HashMapUnmanaged([32]u8, *layer_mod.BlockLayer, Hash32Ctx, std.hash_map.default_max_load_percentage) = .empty,
     total_bytes: usize = 0,
 
     pub fn init(allocator: std.mem.Allocator, persisted: codec.PersistedMarker) LayerTree {
@@ -60,6 +63,62 @@ pub const LayerTree = struct {
         owned.* = layer;
         try self.layers.put(self.allocator, owned.block_hash, owned);
         self.total_bytes += owned.approx_bytes;
+    }
+
+    /// Resolves `tip_hash` once: returns `null` if it equals `persisted.hash`,
+    /// the tip `*const BlockLayer` if present, or `error.UnknownParentLayer`.
+    pub fn resolveTip(self: *const LayerTree, tip_hash: [32]u8) error{UnknownParentLayer}!?*const layer_mod.BlockLayer {
+        if (std.mem.eql(u8, &tip_hash, &self.persisted.hash)) return null;
+        return self.layers.get(tip_hash) orelse error.UnknownParentLayer;
+    }
+
+    pub fn getAccountFrom(
+        self: *const LayerTree,
+        tip_node: *const layer_mod.BlockLayer,
+        account_hash: [32]u8,
+    ) AccountLookup {
+        if (tip_node.accounts.get(account_hash)) |rec| return .{ .present = rec };
+        return self.getAccount(tip_node.parent_hash, account_hash);
+    }
+
+    pub fn getStorageFrom(
+        self: *const LayerTree,
+        tip_node: *const layer_mod.BlockLayer,
+        account_hash: [32]u8,
+        storage_key: [64]u8,
+    ) StorageLookup {
+        if (tip_node.storage.get(storage_key)) |val| return .{ .present = val };
+        if (tip_node.wiped_storage.contains(account_hash)) return .wiped;
+        return self.getStorage(tip_node.parent_hash, account_hash, storage_key);
+    }
+
+    pub fn getCodeFrom(
+        self: *const LayerTree,
+        tip_node: *const layer_mod.BlockLayer,
+        code_hash: [32]u8,
+    ) ?[]const u8 {
+        if (tip_node.codes.get(code_hash)) |bytes| return bytes;
+        return self.getCode(tip_node.parent_hash, code_hash);
+    }
+
+    pub fn getTrieAccountFrom(
+        self: *const LayerTree,
+        tip_node: *const layer_mod.BlockLayer,
+        key: []const u8,
+    ) TrieLookup {
+        if (tip_node.trie_accounts.get(key)) |val| return .{ .present = val };
+        return self.getTrieAccount(tip_node.parent_hash, key);
+    }
+
+    pub fn getTrieStorageFrom(
+        self: *const LayerTree,
+        tip_node: *const layer_mod.BlockLayer,
+        account_hash: [32]u8,
+        key: []const u8,
+    ) TrieLookup {
+        if (tip_node.trie_storage.get(key)) |val| return .{ .present = val };
+        if (tip_node.wiped_storage.contains(account_hash)) return .{ .present = null };
+        return self.getTrieStorage(tip_node.parent_hash, account_hash, key);
     }
 
     pub fn getAccount(self: *const LayerTree, tip_hash: [32]u8, account_hash: [32]u8) AccountLookup {

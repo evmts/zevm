@@ -39,30 +39,306 @@ const JobCtx = struct {
     }
 };
 
-/// Updates every dirty contract's storage trie in parallel via `exec.runBatch`.
+/// Optional read-only prefetch hook run only by workers after every storage-trie
+/// work item has been claimed, cancelling immediately once all storage-trie
+/// tasks finish (`remaining_work.load(.acquire) == 0`).
+pub const IdlePrefetch = struct {
+    ctx: *anyopaque,
+    count: usize,
+    run_item: *const fn (
+        ctx: *anyopaque,
+        index: usize,
+        scratch: *std.ArrayList(u8),
+        allocator: std.mem.Allocator,
+        remaining_work: *const std.atomic.Value(usize),
+    ) void,
+};
+
+const WorkKind = enum { whole, subtree };
+
+const WorkItem = struct {
+    kind: WorkKind,
+    idx: usize,
+    weight: usize,
+
+    fn greaterWeight(_: void, a: WorkItem, b: WorkItem) bool {
+        if (a.weight != b.weight) return a.weight > b.weight;
+        if (a.kind != b.kind) return @intFromEnum(a.kind) < @intFromEnum(b.kind);
+        return a.idx < b.idx;
+    }
+};
+
+const SplitContract = struct {
+    batch_idx: usize,
+    children: [16]node_codec.ChildRef,
+    first_job: usize,
+    job_count: usize,
+};
+
+const WorkCoordinator = struct {
+    allocator: std.mem.Allocator,
+    work: []const WorkItem,
+    whole_jobs: []JobCtx,
+    subtree_jobs: []RootSubtreeJob,
+    next_work: std.atomic.Value(usize),
+    remaining_work: std.atomic.Value(usize),
+    prefetch: ?IdlePrefetch,
+    next_prefetch: std.atomic.Value(usize),
+
+    fn runWorker(raw: *anyopaque) void {
+        const self: *WorkCoordinator = @ptrCast(@alignCast(raw));
+        while (true) {
+            const wi = self.next_work.fetchAdd(1, .monotonic);
+            if (wi >= self.work.len) break;
+            const item = self.work[wi];
+            switch (item.kind) {
+                .whole => JobCtx.run(@ptrCast(&self.whole_jobs[item.idx])),
+                .subtree => RootSubtreeJob.run(@ptrCast(&self.subtree_jobs[item.idx])),
+            }
+            _ = self.remaining_work.fetchSub(1, .release);
+        }
+        if (self.prefetch) |pf| {
+            if (self.remaining_work.load(.acquire) > 0) {
+                var pf_buf = std.ArrayList(u8){};
+                defer pf_buf.deinit(self.allocator);
+                while (self.remaining_work.load(.acquire) > 0) {
+                    const pi = self.next_prefetch.fetchAdd(1, .monotonic);
+                    if (pi >= pf.count) break;
+                    pf.run_item(pf.ctx, pi, &pf_buf, self.allocator, &self.remaining_work);
+                }
+            }
+        }
+    }
+};
+
+/// Updates every dirty contract's storage trie in parallel via `exec.runBatch`,
+/// automatically splitting heavy contracts (`>= PARALLEL_ROOT_THRESHOLD` unique
+/// slots across `> 1` root nibbles) into up to 16 top-level nibble subtrees
+/// scheduled largest-first (LPT) in one flattened work-stealing batch.
 pub fn updateStorageTries(
     allocator: std.mem.Allocator,
     exec: executor_mod.Executor,
     batches: []StorageBatch,
 ) !void {
-    if (batches.len == 0) return;
-    const jobs = try allocator.alloc(JobCtx, batches.len);
-    defer allocator.free(jobs);
-    const tasks = try allocator.alloc(executor_mod.Task, batches.len);
-    defer allocator.free(tasks);
+    return updateStorageTriesWithPrefetch(allocator, exec, batches, null);
+}
 
-    for (batches, 0..) |*b, i| {
-        jobs[i] = .{ .allocator = allocator, .batch = b };
-        tasks[i] = .{ .ctx = @ptrCast(&jobs[i]), .run = JobCtx.run };
+/// Same as `updateStorageTries`, additionally letting workers that finish their
+/// storage-trie tasks early execute cancellable read-only `prefetch` items while
+/// remaining storage-trie stragglers complete.
+pub fn updateStorageTriesWithPrefetch(
+    allocator: std.mem.Allocator,
+    exec: executor_mod.Executor,
+    batches: []StorageBatch,
+    prefetch: ?IdlePrefetch,
+) !void {
+    if (batches.len == 0) return;
+
+    if (exec.parallelism() <= 1) {
+        for (batches) |*b| {
+            b.result_root = trie.applyMutations(allocator, b.store, b.mutations) catch |e| {
+                b.err = e;
+                return e;
+            };
+        }
+        return;
     }
+    const has_prefetch = if (prefetch) |pf| pf.count > 0 else false;
+    if (!has_prefetch and canUseSmallFastPath(batches)) return runSmallWholeBatches(allocator, exec, batches);
+
+    var plan_arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer plan_arena_state.deinit();
+    const plan_arena = plan_arena_state.allocator();
+
+    var whole_jobs = std.ArrayListUnmanaged(JobCtx).empty;
+    var split_contracts = std.ArrayListUnmanaged(SplitContract).empty;
+    var subtree_jobs = std.ArrayListUnmanaged(RootSubtreeJob).empty;
+    defer for (subtree_jobs.items) |*j| j.deinit();
+    var work = std.ArrayListUnmanaged(WorkItem).empty;
+    try work.ensureTotalCapacity(plan_arena, batches.len);
+
+    var root_buf = std.ArrayList(u8){};
+    for (batches, 0..) |*b, batch_idx| {
+        if (try trySplitContract(
+            allocator,
+            plan_arena,
+            b,
+            batch_idx,
+            &root_buf,
+            &subtree_jobs,
+            &work,
+            &split_contracts,
+        )) continue;
+        const job_idx = whole_jobs.items.len;
+        try whole_jobs.append(plan_arena, .{ .allocator = allocator, .batch = b });
+        try work.append(plan_arena, .{ .kind = .whole, .idx = job_idx, .weight = b.mutations.len });
+    }
+
+    if (work.items.len > 1) std.mem.sortUnstable(WorkItem, work.items, {}, WorkItem.greaterWeight);
+    const max_par: usize = @intCast(exec.parallelism());
+    const worker_count = if (has_prefetch) max_par else @min(max_par, work.items.len);
+
+    var coord = WorkCoordinator{
+        .allocator = allocator,
+        .work = work.items,
+        .whole_jobs = whole_jobs.items,
+        .subtree_jobs = subtree_jobs.items,
+        .next_work = std.atomic.Value(usize).init(0),
+        .remaining_work = std.atomic.Value(usize).init(work.items.len),
+        .prefetch = if (has_prefetch) prefetch else null,
+        .next_prefetch = std.atomic.Value(usize).init(0),
+    };
+    const tasks = try plan_arena.alloc(executor_mod.Task, worker_count);
+    for (tasks) |*t| t.* = .{ .ctx = @ptrCast(&coord), .run = WorkCoordinator.runWorker };
     exec.runBatch(tasks);
+
+    return finishSplitContracts(plan_arena, batches, split_contracts.items, subtree_jobs.items);
+}
+
+fn trySplitContract(
+    allocator: std.mem.Allocator,
+    plan_arena: std.mem.Allocator,
+    b: *StorageBatch,
+    batch_idx: usize,
+    root_buf: *std.ArrayList(u8),
+    subtree_jobs: *std.ArrayListUnmanaged(RootSubtreeJob),
+    work: *std.ArrayListUnmanaged(WorkItem),
+    split_contracts: *std.ArrayListUnmanaged(SplitContract),
+) !bool {
+    if (b.mutations.len < PARALLEL_ROOT_THRESHOLD) return false;
+    root_buf.clearRetainingCapacity();
+    const has_root = b.store.get(&.{}, root_buf, plan_arena) catch |e| {
+        b.err = e;
+        return e;
+    };
+    var children = [_]node_codec.ChildRef{.empty} ** 16;
+    if (has_root) {
+        const peeked = node_codec.peekNode(root_buf.items) catch |e| {
+            b.err = e;
+            return e;
+        };
+        switch (peeked) {
+            .branch => |br| node_codec.decodeBranchChildrenBody(br.body, &children) catch |e| {
+                b.err = e;
+                return e;
+            },
+            .leaf, .extension => return false,
+        }
+    }
+    const entries = try trie.prepareCompactEntries(plan_arena, allocator, b.mutations);
+    if (entries.len < PARALLEL_ROOT_THRESHOLD) return false;
+    var nibble_groups: usize = 0;
+    var scan: usize = 0;
+    while (scan < entries.len) : (nibble_groups += 1) {
+        scan = nextTopNibbleEnd(entries, scan);
+    }
+    if (nibble_groups <= 1) return false;
+
+    const first_job = subtree_jobs.items.len;
+    try subtree_jobs.ensureUnusedCapacity(plan_arena, nibble_groups);
+    try work.ensureUnusedCapacity(plan_arena, nibble_groups);
+    var idx: usize = 0;
+    while (idx < entries.len) {
+        const nib = path_key.nibbleAt(&entries[idx].key_hash, 0);
+        const end = nextTopNibbleEnd(entries, idx);
+        const job_idx = subtree_jobs.items.len;
+        subtree_jobs.appendAssumeCapacity(.{
+            .parent_alloc = allocator,
+            .base_store = b.store,
+            .nibble = nib,
+            .child_ref = children[nib],
+            .batch = entries[idx..end],
+        });
+        work.appendAssumeCapacity(.{ .kind = .subtree, .idx = job_idx, .weight = end - idx });
+        idx = end;
+    }
+    try split_contracts.append(plan_arena, .{
+        .batch_idx = batch_idx,
+        .children = children,
+        .first_job = first_job,
+        .job_count = nibble_groups,
+    });
+    return true;
+}
+
+fn nextTopNibbleEnd(entries: []const trie.CompactEntry, start: usize) usize {
+    const nib = path_key.nibbleAt(&entries[start].key_hash, 0);
+    var end = start + 1;
+    while (end < entries.len and path_key.nibbleAt(&entries[end].key_hash, 0) == nib) : (end += 1) {}
+    return end;
+}
+
+fn finishSplitContracts(
+    plan_arena: std.mem.Allocator,
+    batches: []StorageBatch,
+    split_contracts: []SplitContract,
+    subtree_jobs: []RootSubtreeJob,
+) !void {
+    for (split_contracts) |sc| {
+        for (subtree_jobs[sc.first_job .. sc.first_job + sc.job_count]) |*j| {
+            if (j.err) |e| {
+                batches[sc.batch_idx].err = e;
+                break;
+            }
+        }
+    }
+    for (batches) |b| if (b.err) |e| return e;
+
+    for (split_contracts) |*sc| {
+        const b = &batches[sc.batch_idx];
+        for (subtree_jobs[sc.first_job .. sc.first_job + sc.job_count]) |*j| {
+            for (j.scratch.writes.items) |w| try b.store.put(w.nibbles, w.rlp);
+            sc.children[j.nibble] = j.result_ref;
+        }
+        b.result_root = try trie.finalizeRootBranch(plan_arena, b.store, &sc.children);
+    }
+}
+
+fn canUseSmallFastPath(batches: []const StorageBatch) bool {
+    if (batches.len > 16) return false;
+    for (batches) |b| if (b.mutations.len >= PARALLEL_ROOT_THRESHOLD) return false;
+    return true;
+}
+
+fn runSmallWholeBatches(
+    allocator: std.mem.Allocator,
+    exec: executor_mod.Executor,
+    batches: []StorageBatch,
+) !void {
+    var whole_jobs: [16]JobCtx = undefined;
+    var work: [16]WorkItem = undefined;
+    for (batches, 0..) |*b, i| {
+        whole_jobs[i] = .{ .allocator = allocator, .batch = b };
+        work[i] = .{ .kind = .whole, .idx = i, .weight = b.mutations.len };
+    }
+    const work_slice = work[0..batches.len];
+    if (work_slice.len > 1) {
+        std.mem.sortUnstable(WorkItem, work_slice, {}, WorkItem.greaterWeight);
+    }
+    const max_par: usize = @intCast(exec.parallelism());
+    const worker_count = @min(max_par, work_slice.len);
+    var coord = WorkCoordinator{
+        .allocator = allocator,
+        .work = work_slice,
+        .whole_jobs = whole_jobs[0..batches.len],
+        .subtree_jobs = &.{},
+        .next_work = std.atomic.Value(usize).init(0),
+        .remaining_work = std.atomic.Value(usize).init(work_slice.len),
+        .prefetch = null,
+        .next_prefetch = std.atomic.Value(usize).init(0),
+    };
+    var tasks: [16]executor_mod.Task = undefined;
+    for (tasks[0..worker_count]) |*t| {
+        t.* = .{ .ctx = @ptrCast(&coord), .run = WorkCoordinator.runWorker };
+    }
+    exec.runBatch(tasks[0..worker_count]);
     for (batches) |b| {
         if (b.err) |e| return e;
     }
 }
 
 const StagedWrite = struct {
-    nibbles: path_key.Nibbles,
+    nibbles: []const u8,
     rlp: ?[]const u8,
 };
 
@@ -88,13 +364,15 @@ const SubtreeScratchStore = struct {
         allocator: std.mem.Allocator,
     ) anyerror!bool {
         const self: *const SubtreeScratchStore = @ptrCast(@alignCast(ptr));
-        if (self.index.get(nibbles)) |idx| {
-            out.clearRetainingCapacity();
-            if (self.writes.items[idx].rlp) |bytes| {
-                try out.appendSlice(allocator, bytes);
-                return true;
+        if (self.writes.items.len > 0) {
+            if (self.index.get(nibbles)) |idx| {
+                out.clearRetainingCapacity();
+                if (self.writes.items[idx].rlp) |bytes| {
+                    try out.appendSlice(allocator, bytes);
+                    return true;
+                }
+                return false;
             }
-            return false;
         }
         return self.base.get(nibbles, out, allocator);
     }
@@ -102,14 +380,15 @@ const SubtreeScratchStore = struct {
     fn putVTable(ptr: *anyopaque, nibbles: []const u8, rlp: ?[]const u8) anyerror!void {
         const self: *SubtreeScratchStore = @ptrCast(@alignCast(ptr));
         const dup_rlp: ?[]const u8 = if (rlp) |b| try self.arena.dupe(u8, b) else null;
-        if (self.index.get(nibbles)) |idx| {
-            self.writes.items[idx].rlp = dup_rlp;
-            return;
+        if (self.writes.items.len > 0) {
+            if (self.index.get(nibbles)) |idx| {
+                self.writes.items[idx].rlp = dup_rlp;
+                return;
+            }
         }
         const idx = self.writes.items.len;
-        const nib = path_key.Nibbles.fromSlice(nibbles);
         const key_dup = try self.arena.dupe(u8, nibbles);
-        try self.writes.append(self.arena, .{ .nibbles = nib, .rlp = dup_rlp });
+        try self.writes.append(self.arena, .{ .nibbles = key_dup, .rlp = dup_rlp });
         try self.index.put(self.arena, key_dup, idx);
     }
 };
@@ -119,7 +398,7 @@ const RootSubtreeJob = struct {
     base_store: trie.Store,
     nibble: u8,
     child_ref: node_codec.ChildRef,
-    batch: []const trie.SortedEntry,
+    batch: []const trie.CompactEntry,
     arena_state: std.heap.ArenaAllocator = undefined,
     arena_initialized: bool = false,
     scratch: SubtreeScratchStore = undefined,
@@ -136,14 +415,20 @@ const RootSubtreeJob = struct {
         self.arena_initialized = true;
         const arena = self.arena_state.allocator();
         self.scratch = .{ .arena = arena, .base = self.base_store };
+        const est: usize = @min(self.batch.len * 2 + 4, 512);
+        self.scratch.writes.ensureTotalCapacity(arena, est) catch |e| {
+            self.err = e;
+            return;
+        };
+        self.scratch.index.ensureTotalCapacity(arena, @intCast(est)) catch |e| {
+            self.err = e;
+            return;
+        };
 
-        var path = path_key.Nibbles{};
-        path = path.appendOne(self.nibble);
-        const res = trie.updateSubtreeBatch(
+        const res = trie.updateSubtreeCompact(
             arena,
             self.scratch.store(),
-            path,
-            1,
+            self.nibble,
             self.child_ref,
             self.batch,
         ) catch |e| {
@@ -168,22 +453,20 @@ pub fn applyMutationsParallel(
         return trie.applyMutations(allocator, store, mutations);
     }
 
-    var arena_state = std.heap.ArenaAllocator.init(allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-
     var root_buf = std.ArrayList(u8){};
-    const cur_root: ?[]const u8 = if (try store.get(&.{}, &root_buf, arena)) root_buf.items else null;
+    defer root_buf.deinit(allocator);
+    const has_root = try store.get(&.{}, &root_buf, allocator);
     var children = [_]node_codec.ChildRef{.empty} ** 16;
-    if (cur_root) |rlp| {
-        const decoded = try node_codec.decodeNode(arena, rlp);
-        switch (decoded) {
-            .branch => |b| children = b.children,
+    if (has_root) {
+        switch (try node_codec.peekNode(root_buf.items)) {
+            .branch => |br| try node_codec.decodeBranchChildrenBody(br.body, &children),
             .leaf, .extension => return trie.applyMutations(allocator, store, mutations),
         }
     }
 
-    const entries = try trie.prepareEntries(arena, mutations);
+    const entries = try trie.prepareCompactEntries(allocator, allocator, mutations);
+    defer allocator.free(entries.ptr[0..mutations.len]);
+    if (entries.len < PARALLEL_ROOT_THRESHOLD) return trie.applyMutations(allocator, store, mutations);
     var jobs: [16]RootSubtreeJob = undefined;
     var tasks: [16]executor_mod.Task = undefined;
     var job_count: usize = 0;
@@ -191,9 +474,8 @@ pub fn applyMutationsParallel(
 
     var idx: usize = 0;
     while (idx < entries.len) {
-        const nib = entries[idx].nibbles[0];
-        var end = idx + 1;
-        while (end < entries.len and entries[end].nibbles[0] == nib) : (end += 1) {}
+        const nib = path_key.nibbleAt(&entries[idx].key_hash, 0);
+        const end = nextTopNibbleEnd(entries, idx);
         jobs[job_count] = .{
             .parent_alloc = allocator,
             .base_store = store,
@@ -201,23 +483,30 @@ pub fn applyMutationsParallel(
             .child_ref = children[nib],
             .batch = entries[idx..end],
         };
-        tasks[job_count] = .{ .ctx = @ptrCast(&jobs[job_count]), .run = RootSubtreeJob.run };
         job_count += 1;
         idx = end;
     }
-
     if (job_count <= 1) return trie.applyMutations(allocator, store, mutations);
 
+    var order: [16]usize = undefined;
+    for (0..job_count) |i| order[i] = i;
+    const SortCtx = struct {
+        jobs: []const RootSubtreeJob,
+        fn lessThan(ctx: @This(), a: usize, b: usize) bool {
+            if (ctx.jobs[a].batch.len != ctx.jobs[b].batch.len) return ctx.jobs[a].batch.len > ctx.jobs[b].batch.len;
+            return a < b;
+        }
+    };
+    std.mem.sortUnstable(usize, order[0..job_count], SortCtx{ .jobs = jobs[0..job_count] }, SortCtx.lessThan);
+    for (order[0..job_count], 0..) |ji, ti| tasks[ti] = .{ .ctx = @ptrCast(&jobs[ji]), .run = RootSubtreeJob.run };
     exec.runBatch(tasks[0..job_count]);
 
     for (jobs[0..job_count]) |*j| {
         if (j.err) |e| return e;
-        for (j.scratch.writes.items) |w| {
-            try store.put(w.nibbles.slice(), w.rlp);
-        }
+        for (j.scratch.writes.items) |w| try store.put(w.nibbles, w.rlp);
         children[j.nibble] = j.result_ref;
     }
-    return trie.finalizeRootBranch(arena, store, &children);
+    return trie.finalizeRootBranch(allocator, store, &children);
 }
 
 /// Pure in-memory path store used by unit and differential fuzz tests.
@@ -377,4 +666,75 @@ test "updateStorageTries runs parallel batches deterministically with InlineExec
     try updateStorageTries(allocator, executor_mod.InlineExecutor.executor(), &batches);
     try std.testing.expect(!std.mem.eql(u8, &node_codec.empty_trie_root, &batches[0].result_root));
     try std.testing.expect(!std.mem.eql(u8, &batches[0].result_root, &batches[1].result_root));
+}
+
+test "updateStorageTries splits heavy multi-contract batches identically to sequential applyMutations" {
+    const allocator = std.testing.allocator;
+    const n_contracts = 6;
+    var par_stores: [n_contracts]MemPathStore = undefined;
+    var seq_stores: [n_contracts]MemPathStore = undefined;
+    for (0..n_contracts) |c| {
+        par_stores[c] = MemPathStore.init(allocator);
+        seq_stores[c] = MemPathStore.init(allocator);
+    }
+    defer for (0..n_contracts) |c| {
+        par_stores[c].deinit();
+        seq_stores[c].deinit();
+    };
+
+    var prng = std.Random.DefaultPrng.init(0x51a7e001);
+    const rand = prng.random();
+    var arena_vals = std.heap.ArenaAllocator.init(allocator);
+    defer arena_vals.deinit();
+    const va = arena_vals.allocator();
+
+    // Skewed workload: contract 0 gets 128 mutations, contract 1 gets 64, others get 1..6.
+    const counts = [n_contracts]usize{ 128, 64, 6, 4, 2, 1 };
+    var keys: [n_contracts][128][32]u8 = undefined;
+    for (0..n_contracts) |c| {
+        for (0..counts[c]) |i| {
+            var seed: [8]u8 = undefined;
+            std.mem.writeInt(u32, seed[0..4], @intCast(c), .big);
+            std.mem.writeInt(u32, seed[4..8], @intCast(i), .big);
+            std.crypto.hash.sha3.Keccak256.hash(&seed, &keys[c][i], .{});
+        }
+    }
+
+    for (0..12) |round| {
+        var batches: [n_contracts]StorageBatch = undefined;
+        for (0..n_contracts) |c| {
+            const m_slice = try va.alloc(trie.Mutation, counts[c]);
+            for (m_slice, 0..) |*m, i| {
+                const key_idx = if (i % 7 == 0 and i > 0) i - 1 else i;
+                if (round >= 6 and rand.uintLessThan(u8, 3) == 0) {
+                    m.* = .{ .key_hash = keys[c][key_idx], .value = null };
+                } else {
+                    const vlen = 1 + rand.uintLessThan(usize, 32);
+                    const val = try va.alloc(u8, vlen);
+                    rand.bytes(val);
+                    m.* = .{ .key_hash = keys[c][key_idx], .value = val };
+                }
+            }
+            var ah = [_]u8{0} ** 32;
+            ah[0] = @intCast(c + 1);
+            batches[c] = .{
+                .account_hash = ah,
+                .store = par_stores[c].store(),
+                .mutations = m_slice,
+            };
+        }
+
+        try updateStorageTries(allocator, FakeParallelExecutor.executor(), &batches);
+
+        for (0..n_contracts) |c| {
+            const seq_root = try trie.applyMutations(allocator, seq_stores[c].store(), batches[c].mutations);
+            try std.testing.expectEqualSlices(u8, &seq_root, &batches[c].result_root);
+            try std.testing.expectEqual(seq_stores[c].map.count(), par_stores[c].map.count());
+            var it = seq_stores[c].map.iterator();
+            while (it.next()) |e| {
+                const par_val = par_stores[c].map.get(e.key_ptr.*) orelse return error.MissingNode;
+                try std.testing.expectEqualSlices(u8, e.value_ptr.*, par_val);
+            }
+        }
+    }
 }

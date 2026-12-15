@@ -28,6 +28,9 @@ pub const FlatDb = struct {
     layers: layer_tree.LayerTree,
     cache: read_cache.ReadCache,
     history_floor: u64 = 0,
+    /// Earliest block number known to potentially hold unpruned `'d'` history entries
+    /// (`null` = not yet scanned; `maxInt(u64)` = no unpruned entries in `.history`).
+    next_prune_block: ?u64 = null,
     scratch: std.ArrayList(u8) = .{},
 
     /// Opens an existing or fresh FlatDB in O(1) time without hydrating state.
@@ -86,6 +89,7 @@ pub const FlatDb = struct {
         self.layers.deinit();
         self.layers = layer_tree.LayerTree.init(self.allocator, persisted);
         self.history_floor = floor;
+        self.next_prune_block = null;
         self.cache.clear();
     }
 
@@ -101,10 +105,11 @@ pub const FlatDb = struct {
     }
 
     pub fn getAccountByHash(self: *FlatDb, tip_hash: [32]u8, account_hash: [32]u8) !?codec.AccountRecord {
-        try self.ensureKnownTip(tip_hash);
-        switch (self.layers.getAccount(tip_hash, account_hash)) {
-            .present => |rec| return rec,
-            .miss => {},
+        if (try self.layers.resolveTip(tip_hash)) |tip_node| {
+            switch (self.layers.getAccountFrom(tip_node, account_hash)) {
+                .present => |rec| return rec,
+                .miss => {},
+            }
         }
         if (self.cache.accounts.get(account_hash)) |cached| return cached;
         const found = try self.kv.get(.accounts, &account_hash, &self.scratch, self.allocator);
@@ -118,12 +123,13 @@ pub const FlatDb = struct {
     }
 
     pub fn getStorageByHash(self: *FlatDb, tip_hash: [32]u8, account_hash: [32]u8, slot_hash: [32]u8) !u256 {
-        try self.ensureKnownTip(tip_hash);
         const sk = keys.storageKey(account_hash, slot_hash);
-        switch (self.layers.getStorage(tip_hash, account_hash, sk)) {
-            .present => |val| return val,
-            .wiped => return 0,
-            .miss => {},
+        if (try self.layers.resolveTip(tip_hash)) |tip_node| {
+            switch (self.layers.getStorageFrom(tip_node, account_hash, sk)) {
+                .present => |val| return val,
+                .wiped => return 0,
+                .miss => {},
+            }
         }
         if (self.cache.storage.get(sk)) |cached| return cached;
         const found = try self.kv.get(.storage, &sk, &self.scratch, self.allocator);
@@ -152,15 +158,17 @@ pub const FlatDb = struct {
         out: *std.ArrayList(u8),
         allocator: std.mem.Allocator,
     ) !bool {
-        try self.ensureKnownTip(tip_hash);
+        const tip_node = try self.layers.resolveTip(tip_hash);
         if (std.mem.eql(u8, &code_hash, &codec.empty_code_hash)) {
             out.clearRetainingCapacity();
             return true;
         }
-        if (self.layers.getCode(tip_hash, code_hash)) |bytes| {
-            out.clearRetainingCapacity();
-            try out.appendSlice(allocator, bytes);
-            return true;
+        if (tip_node) |node| {
+            if (self.layers.getCodeFrom(node, code_hash)) |bytes| {
+                out.clearRetainingCapacity();
+                try out.appendSlice(allocator, bytes);
+                return true;
+            }
         }
         if (self.cache.codes.get(code_hash)) |bytes| {
             out.clearRetainingCapacity();
@@ -179,18 +187,20 @@ pub const FlatDb = struct {
         out: *std.ArrayList(u8),
         allocator: std.mem.Allocator,
     ) !bool {
-        try self.ensureKnownTip(tip_hash);
-        switch (self.layers.getTrieAccount(tip_hash, path_key)) {
-            .present => |maybe| {
-                out.clearRetainingCapacity();
-                if (maybe) |bytes| {
-                    try out.appendSlice(allocator, bytes);
-                    return true;
-                }
-                return false;
-            },
-            .miss => return self.kv.get(.trie_accounts, path_key, out, allocator),
+        if (try self.layers.resolveTip(tip_hash)) |tip_node| {
+            switch (self.layers.getTrieAccountFrom(tip_node, path_key)) {
+                .present => |maybe| {
+                    out.clearRetainingCapacity();
+                    if (maybe) |bytes| {
+                        try out.appendSlice(allocator, bytes);
+                        return true;
+                    }
+                    return false;
+                },
+                .miss => {},
+            }
         }
+        return self.kv.get(.trie_accounts, path_key, out, allocator);
     }
 
     pub fn getTrieStorage(
@@ -201,18 +211,20 @@ pub const FlatDb = struct {
         out: *std.ArrayList(u8),
         allocator: std.mem.Allocator,
     ) !bool {
-        try self.ensureKnownTip(tip_hash);
-        switch (self.layers.getTrieStorage(tip_hash, account_hash, full_key)) {
-            .present => |maybe| {
-                out.clearRetainingCapacity();
-                if (maybe) |bytes| {
-                    try out.appendSlice(allocator, bytes);
-                    return true;
-                }
-                return false;
-            },
-            .miss => return self.kv.get(.trie_storage, full_key, out, allocator),
+        if (try self.layers.resolveTip(tip_hash)) |tip_node| {
+            switch (self.layers.getTrieStorageFrom(tip_node, account_hash, full_key)) {
+                .present => |maybe| {
+                    out.clearRetainingCapacity();
+                    if (maybe) |bytes| {
+                        try out.appendSlice(allocator, bytes);
+                        return true;
+                    }
+                    return false;
+                },
+                .miss => {},
+            }
         }
+        return self.kv.get(.trie_storage, full_key, out, allocator);
     }
 
     /// Atomically flushes every layer on the chain `persisted -> target_hash`
@@ -231,8 +243,9 @@ pub const FlatDb = struct {
 
         try history.flushChainAtomic(self, chain, durable);
 
-        // Invalidate touched entries in ReadCache before advancing layers.
-        for (chain) |blk| self.invalidateCacheForLayer(blk);
+        // Refresh touched entries in ReadCache in place before advancing layers
+        // so hot accounts/slots stay warm on the very next block without disk reads.
+        for (chain) |blk| self.refreshCacheForLayer(blk);
         self.layers.applyAdvance(plan);
     }
 
@@ -267,15 +280,32 @@ pub const FlatDb = struct {
         return history.storageAt(self, tip_hash, block_number, account_hash, slot_hash);
     }
 
-    fn invalidateCacheForLayer(self: *FlatDb, blk: *const layer_mod.BlockLayer) void {
+    /// Infallibly refreshes `ReadCache` in place with post-flush values.
+    /// On OOM during new-entry insertion, invalidates the key so no stale value
+    /// can ever survive. On contract storage wipes, clears only `cache.storage`
+    /// (preserving hot `accounts` and `codes`), then re-warms post-wipe writes.
+    fn refreshCacheForLayer(self: *FlatDb, blk: *const layer_mod.BlockLayer) void {
         if (blk.wiped_storage.count() > 0) {
-            self.cache.clear();
-            return;
+            self.cache.storage.clear();
         }
-        var acct_it = blk.accounts.keyIterator();
-        while (acct_it.next()) |ah| self.cache.accounts.invalidate(ah.*);
-        var slot_it = blk.storage.keyIterator();
-        while (slot_it.next()) |sk| self.cache.storage.invalidate(sk.*);
+        var acct_it = blk.accounts.iterator();
+        while (acct_it.next()) |entry| {
+            self.cache.accounts.put(entry.key_ptr.*, entry.value_ptr.*) catch {
+                self.cache.accounts.invalidate(entry.key_ptr.*);
+            };
+        }
+        var slot_it = blk.storage.iterator();
+        while (slot_it.next()) |entry| {
+            self.cache.storage.put(entry.key_ptr.*, entry.value_ptr.*) catch {
+                self.cache.storage.invalidate(entry.key_ptr.*);
+            };
+        }
+        var code_it = blk.codes.iterator();
+        while (code_it.next()) |entry| {
+            self.cache.codes.put(entry.key_ptr.*, entry.value_ptr.*) catch {
+                // Immutable code is already persisted in KV; skipping warm insert is safe.
+            };
+        }
     }
 };
 
@@ -326,4 +356,53 @@ test "FlatDb cascades layers, flushes atomically, reopens in O(1), and bounds ca
     try std.testing.expectError(error.UnknownParentLayer, reopened.getStorage(unknown_tip, alice, 7));
     try std.testing.expectError(error.UnknownParentLayer, reopened.getCode(unknown_tip, [_]u8{0xcc} ** 32, &code_buf, allocator));
     try std.testing.expectError(error.UnknownParentLayer, reopened.getTrieAccount(unknown_tip, &.{}, &code_buf, allocator));
+}
+
+test "FlatDb.flushTo refreshes ReadCache in place and preserves accounts cache across contract wipes" {
+    const allocator = std.testing.allocator;
+    var mem = kv_mod.MemKv.init(allocator);
+    defer mem.deinit();
+
+    var db = try FlatDb.open(allocator, mem.backend(), .{ .cache_bytes = 64 * 1024 });
+    defer db.deinit();
+
+    const h0 = db.persistedMarker().hash;
+    const h1 = [_]u8{1} ** 32;
+    const h2 = [_]u8{2} ** 32;
+    const ah1 = keys.accountHash([_]u8{0xa1} ** 20);
+    const ah2 = keys.accountHash([_]u8{0xa2} ** 20);
+    const sk1 = keys.storageKey(ah1, keys.slotHash(1));
+    const sk2 = keys.storageKey(ah1, keys.slotHash(2));
+
+    var l1 = layer_mod.BlockLayer.init(allocator, 1, h1, h0, [_]u8{0x11} ** 32);
+    try l1.putAccount(ah1, .{ .nonce = 1, .balance = 100 });
+    try l1.putAccount(ah2, .{ .nonce = 7, .balance = 700 });
+    try l1.putStorage(sk1, 42);
+    try db.pushLayer(l1);
+    try db.flushTo(h1, true);
+
+    // Flush refreshed ReadCache in place: zero misses on post-flush reads.
+    const hits_before = db.cache.accounts.hits;
+    const misses_before = db.cache.accounts.misses;
+    try std.testing.expectEqual(@as(u256, 100), (try db.getAccountByHash(h1, ah1)).?.balance);
+    try std.testing.expectEqual(@as(u256, 700), (try db.getAccountByHash(h1, ah2)).?.balance);
+    try std.testing.expectEqual(@as(u256, 42), try db.getStorageByHash(h1, ah1, keys.slotHash(1)));
+    try std.testing.expectEqual(hits_before + 2, db.cache.accounts.hits);
+    try std.testing.expectEqual(misses_before, db.cache.accounts.misses);
+
+    // Block 2 wipes ah1 storage and updates ah1 balance, leaving ah2 untouched.
+    var l2 = layer_mod.BlockLayer.init(allocator, 2, h2, h1, [_]u8{0x22} ** 32);
+    try l2.putAccount(ah1, .{ .nonce = 2, .balance = 250 });
+    try l2.markStorageWiped(ah1);
+    try l2.putStorage(sk2, 99);
+    try db.pushLayer(l2);
+    try db.flushTo(h2, true);
+
+    // Wiped old slot must be 0, new slot and both accounts stay warm in ReadCache.
+    const acct_misses_after_wipe = db.cache.accounts.misses;
+    try std.testing.expectEqual(@as(u256, 250), (try db.getAccountByHash(h2, ah1)).?.balance);
+    try std.testing.expectEqual(@as(u256, 700), (try db.getAccountByHash(h2, ah2)).?.balance);
+    try std.testing.expectEqual(acct_misses_after_wipe, db.cache.accounts.misses);
+    try std.testing.expectEqual(@as(u256, 0), try db.getStorageByHash(h2, ah1, keys.slotHash(1)));
+    try std.testing.expectEqual(@as(u256, 99), try db.getStorageByHash(h2, ah1, keys.slotHash(2)));
 }

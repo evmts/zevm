@@ -8,7 +8,7 @@
 ;; Method  : assert hypotheses and NOT(claim). Expected `unsat`: no
 ;;           counterexample exists over the full bit-precise input space.
 ;; Modeled Zig source:
-;; --- src/lsm/block.zig:89 (add)
+;; --- src/lsm/block.zig:199 (add)
 ;;   |     pub fn add(self: *Builder, allocator: std.mem.Allocator, key: []const u8, value: ?[]const u8) !void {
 ;;   |         if (self.count % restart_interval == 0) {
 ;;   |             const offset = std.math.cast(u32, self.bytes.items.len) orelse return error.BlockTooLarge;
@@ -17,7 +17,7 @@
 ;;   |         try appendEntry(allocator, &self.bytes, key, value);
 ;;   |         self.count += 1;
 ;;   |     }
-;; --- src/lsm/block.zig:99 (finish)
+;; --- src/lsm/block.zig:209 (finish)
 ;;   |     pub fn finish(self: *Builder, allocator: std.mem.Allocator) !*std.ArrayList(u8) {
 ;;   |         const restart_count: u32 = @intCast(self.restarts.items.len);
 ;;   |         std.debug.assert(restart_count == (self.count + restart_interval - 1) / restart_interval);

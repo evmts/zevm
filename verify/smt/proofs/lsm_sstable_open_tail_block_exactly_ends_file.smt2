@@ -12,7 +12,7 @@
 ;; Method  : assert hypotheses and NOT(claim). Expected `unsat`: no
 ;;           counterexample exists over the full bit-precise input space.
 ;; Modeled Zig source:
-;; --- src/lsm/sstable.zig:77 (open)
+;; --- src/lsm/sstable.zig:89 (open)
 ;;   |     pub fn open(allocator: std.mem.Allocator, dir: std.fs.Dir, column: u8, id: u64) !*Table {
 ;;   |         var name: NameBuffer = undefined;
 ;;   |         const file = dir.openFile(fileName(&name, id), .{}) catch |err|
@@ -34,6 +34,10 @@
 ;;   |         const top_block = try readBlock(allocator, file, size, footer.top);
 ;;   |         errdefer top_block.release();
 ;;   |         const top = try block.View.init(top_block.payload());
+;;   |         const index_slots = try parseTopSlots(allocator, top);
+;;   |         errdefer allocator.free(index_slots);
+;;   |         const min_key = bounds.key;
+;;   |         const max_key = bounds.value orelse "";
 ;;   |         const self = try allocator.create(Table);
 ;;   |         self.* = .{
 ;;   |             .allocator = allocator,
@@ -44,16 +48,20 @@
 ;;   |             .size = size,
 ;;   |             .footer = footer,
 ;;   |             .tail = tail,
-;;   |             .min = bounds.key,
-;;   |             .max = bounds.value orelse "",
+;;   |             .min_prefix = block.prefix8(min_key),
+;;   |             .max_prefix = block.prefix8(max_key),
+;;   |             .min = min_key,
+;;   |             .max = max_key,
 ;;   |             .filter = filter,
+;;   |             .filter_blocked_count = bloom.blockedBlockCount(filter.payload()),
 ;;   |             .top_block = top_block,
 ;;   |             .top = top,
+;;   |             .index_slots = index_slots,
 ;;   |         };
 ;;   |         std.debug.assert(block.order(self.min, self.max) != .gt);
 ;;   |         return self;
 ;;   |     }
-;; --- src/lsm/sstable.zig:167 (blockInFile)
+;; --- src/lsm/sstable.zig:263 (blockInFile)
 ;;   | pub fn blockInFile(size: u64, offset: u64, len: u32) bool {
 ;;   |     const total = @as(u64, len) + block.crc_len;
 ;;   |     return total <= size and offset <= size - total;
