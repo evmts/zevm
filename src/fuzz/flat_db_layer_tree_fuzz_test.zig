@@ -180,11 +180,11 @@ pub fn runReadCache(allocator: std.mem.Allocator, input: []const u8) !void {
             4 => _ = code_cache.get(h),
             5 => {
                 cache.clear();
-                try std.testing.expectEqual(@as(usize, 0), cache.accounts.map.count());
+                try std.testing.expectEqual(@as(usize, 0), cache.accounts.count());
             },
             else => unreachable,
         }
-        try std.testing.expect(cache.accounts.map.count() <= cache.accounts.max_entries);
+        try std.testing.expect(cache.accounts.count() <= cache.accounts.max_entries);
     }
 }
 

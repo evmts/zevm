@@ -693,3 +693,41 @@ test "HostDatabase pointer rollback preserves unrelated parent writes after clea
         try std.testing.expectEqual(@as(u256, 0), try sm.getStorage(child, 1));
     }
 }
+
+test "HostDatabase dirty and undo walks handle gaps, shared keys and changes of address" {
+    const a = std.testing.allocator;
+    var sm = try state_manager.StateManager.init(a, null);
+    defer sm.deinit();
+    var adapter = host_adapter.HostAdapter{ .state = &sm };
+    var db = guillotine_backend.HostDatabase.init(a);
+    defer db.deinit();
+    const alice = primitives.Address.fromU256(target_seed);
+    const bob = primitives.Address.fromU256(target_seed + 1);
+    const high = @as(u256, 1) << 250;
+    db.resetForTx(adapter.hostInterface(), .OSAKA, alice, &.{});
+    const outer = try db.create_snapshot();
+    // Interleaved read-only slots break the correspondence between dirty
+    // list positions and dense map indices. Both accounts use the same keys.
+    for (0..512) |i| {
+        if (i % 7 == 0) _ = try db.get_storage(alice.bytes, high + i);
+        try db.set_storage(alice.bytes, i, i + 1);
+        if (i % 8 == 0) try db.set_storage(bob.bytes, i, i + 2);
+    }
+    const nested = try db.create_snapshot();
+    for (0..512) |i| {
+        const k = (i * 73) % 512;
+        try db.set_storage(alice.bytes, k, 9000);
+        if (k % 8 == 0) try db.set_storage(bob.bytes, k, 9999);
+    }
+    try db.clear_account_storage(bob.bytes);
+    for (0..128) |i| try db.set_storage(bob.bytes, high + i, 1);
+    try db.revert_to_snapshot(nested);
+    try db.commit_snapshot(outer);
+    db.flushToHost();
+    for (0..512) |i| {
+        try std.testing.expectEqual(@as(u256, i + 1), try sm.getStorage(alice, i));
+        const expected: u256 = if (i % 8 == 0) i + 2 else 0;
+        try std.testing.expectEqual(expected, try sm.getStorage(bob, i));
+        try std.testing.expectEqual(@as(u256, 0), try sm.getStorage(bob, high + i));
+    }
+}
