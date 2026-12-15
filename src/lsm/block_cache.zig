@@ -137,6 +137,7 @@ pub const CacheStats = struct {
 
 pub const BlockCache = struct {
     allocator: std.mem.Allocator,
+    unified: bool = false,
     active_shards: usize = shard_count,
     shard_mask: usize = shard_count - 1,
     shards: [shard_count]Shard = @splat(.{}),
@@ -148,7 +149,7 @@ pub const BlockCache = struct {
     }
 
     /// Per-column bounded initializer: each column is capped at `column_budget`
-    /// bytes, enforcing strict per-column isolation while using lock-free Clock hits.
+    /// bytes, enforcing strict per-column isolation with a sharded Clock cache.
     pub fn init(allocator: std.mem.Allocator, column_budget: u64) BlockCache {
         const active = chooseActiveShards(column_budget, 4096);
         const per_col = column_budget / active;
@@ -170,6 +171,7 @@ pub const BlockCache = struct {
         const active = chooseActiveShards(total_bytes, 16 * 1024);
         const per_shard = total_bytes / active;
         var self = BlockCache{
+            .unified = true,
             .allocator = allocator,
             .active_shards = active,
             .shard_mask = active - 1,
@@ -279,7 +281,10 @@ pub const BlockCache = struct {
             shard.lock.lock();
             defer shard.lock.unlock();
             shard.col_cap[column] = cap;
-            if (cap > shard.total_budget) shard.total_budget = cap;
+            if (!self.unified) {
+                shard.total_budget = 0;
+                for (shard.col_cap) |limit| shard.total_budget +|= limit;
+            }
             shard.evictColumnTo(column, cap);
         }
     }
@@ -319,4 +324,18 @@ test "BlockCache Clock eviction enforces strict unified byte bound across column
     const st = cache.stats();
     try std.testing.expect(st.used_bytes <= st.budget_bytes);
     try std.testing.expect(st.entries > 0);
+}
+
+test "column caps sum for isolated caches and never resize a shared pool" {
+    var isolated = BlockCache.init(std.testing.allocator, 0);
+    defer isolated.deinit();
+    isolated.setBudget(0, 4096);
+    isolated.setBudget(1, 8192);
+    try std.testing.expectEqual(@as(u64, 12288), isolated.stats().budget_bytes);
+    isolated.setBudget(1, 0);
+    try std.testing.expectEqual(@as(u64, 4096), isolated.stats().budget_bytes);
+    var shared = BlockCache.initUnified(std.testing.allocator, 4096);
+    defer shared.deinit();
+    shared.setBudget(0, 8192);
+    try std.testing.expectEqual(@as(u64, 4096), shared.stats().budget_bytes);
 }

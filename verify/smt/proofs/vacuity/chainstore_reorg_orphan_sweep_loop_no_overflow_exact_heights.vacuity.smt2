@@ -9,7 +9,7 @@
 ;; This file asserts ONLY the hypotheses. Expected `sat`: the hypotheses
 ;; are consistent, so the companion `unsat` proof is not vacuous.
 ;; Modeled Zig source:
-;; --- src/chainstore/disk_chain_store.zig:176 (promoteCanonicalChain)
+;; --- src/chainstore/disk_chain_store.zig:174 (promoteCanonicalChain)
 ;;   |     pub fn promoteCanonicalChain(
 ;;   |         self: *DiskChainStore,
 ;;   |         new_canonical: []const CanonicalBlockMeta,

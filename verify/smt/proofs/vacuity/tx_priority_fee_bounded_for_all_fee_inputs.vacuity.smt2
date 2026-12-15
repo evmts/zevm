@@ -408,7 +408,11 @@
 ;;   |         .to = tx.to,
 ;;   |         .cumulative_gas_used = effective_gas_used_u256,
 ;;   |         .gas_used = effective_gas_used_u256,
-;;   |         .contract_address = result.created_address,
+;;   |         // Report the attempted address even if the constructor reverted.
+;;   |         .contract_address = if (tx.to == null)
+;;   |             result.created_address orelse (primitives.Address.calculateCreateAddress(allocator, caller, tx.nonce) catch return TxError.OutOfMemory)
+;;   |         else
+;;   |             null,
 ;;   |         .logs = logs,
 ;;   |         .logs_bloom = computeLogsBloom(logs),
 ;;   |         .status = primitives.Receipt.TransactionStatus{ .success = result.success, .gas_used = effective_gas_used_u256 },

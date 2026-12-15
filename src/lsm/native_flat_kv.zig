@@ -129,6 +129,8 @@ pub const NativeFlatKv = struct {
     flusher_cond: std.Thread.Condition = .{},
     flush_done_cond: std.Thread.Condition = .{},
     pending_flush: ?PendingFlush = null,
+    // Keep failed generations and their WAL intact until reopen/replay.
+    // Clearing only the error would let a later flush replace immutable data.
     flush_error: ?anyerror = null,
     flusher_stop: bool = false,
     flusher_thread: ?std.Thread = null,
@@ -265,6 +267,9 @@ pub const NativeFlatKv = struct {
                 memory.link(try memory.prepare(item.op.key, item.op.value, item.seq));
             }
             const torn = bytes.len - reader.offset;
+            // Rotation follows a successful sync. Only the final log may
+            // contain a partial write, even if its successor is still empty.
+            if (torn != 0 and seg_ids.items.len != 0) return error.Corrupt;
             total_torn += torn;
             if (torn > 0) log.warn(.lsm, "wal_tail_truncated bytes={}", .{torn});
             applied = reader.applied;

@@ -9,7 +9,7 @@
 ;; Method  : assert hypotheses and NOT(claim). Expected `unsat`: no
 ;;           counterexample exists over the full bit-precise input space.
 ;; Modeled Zig source:
-;; --- src/lsm/block.zig:223 (next)
+;; --- src/lsm/block.zig:225 (next)
 ;;   |     pub fn next(self: *Cursor) !?Entry {
 ;;   |         std.debug.assert(self.pos <= self.entries.len);
 ;;   |         if (self.pos == self.entries.len) return null;
