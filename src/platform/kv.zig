@@ -69,6 +69,13 @@ pub const Iterator = struct {
 
 /// Multi-column ordered KV vtable. `get` must be safe for concurrent readers.
 pub const KvBackend = struct {
+    /// Optional bounded seek. False proves absence until the next write.
+    /// Backends advance the generation on writes that can introduce keys.
+    pub const PrefixProbe = struct {
+        generation: *const std.atomic.Value(u64),
+        mayContain: *const fn (*anyopaque, std.mem.Allocator, Column, []const u8) Error!bool,
+    };
+    prefix_probe: ?PrefixProbe = null,
     ptr: *anyopaque,
     vtable: *const VTable,
 
@@ -174,6 +181,7 @@ pub const MemKv = struct {
     columns: [Column.count]std.ArrayListUnmanaged(OwnedEntry),
     budgets: [Column.count]u64 = [_]u64{0} ** Column.count,
     closed: bool = false,
+    generation: std.atomic.Value(u64) = .init(0),
 
     const vtable = KvBackend.VTable{
         .get = getVTable,
@@ -199,10 +207,14 @@ pub const MemKv = struct {
             col.deinit(self.allocator);
         }
         self.closed = true;
+        _ = self.generation.fetchAdd(1, .release);
     }
 
     pub fn backend(self: *MemKv) KvBackend {
-        return .{ .ptr = @ptrCast(self), .vtable = &vtable };
+        return .{ .ptr = @ptrCast(self), .vtable = &vtable, .prefix_probe = .{
+            .generation = &self.generation,
+            .mayContain = hasPrefixVTable,
+        } };
     }
 
     fn lowerBound(items: []const OwnedEntry, key: []const u8) usize {
@@ -285,6 +297,15 @@ pub const MemKv = struct {
             col.ensureUnusedCapacity(self.allocator, count) catch return error.OutOfMemory;
         }
         for (ops, staged) |op, slot| self.applyStaged(op, slot);
+        _ = self.generation.fetchAdd(1, .release);
+    }
+
+    fn hasPrefixVTable(ptr: *anyopaque, _: std.mem.Allocator, column: Column, prefix: []const u8) Error!bool {
+        const self: *const MemKv = @ptrCast(@alignCast(ptr));
+        if (self.closed) return error.Closed;
+        const items = self.columns[@intFromEnum(column)].items;
+        const i = lowerBound(items, prefix);
+        return i < items.len and std.mem.startsWith(u8, items[i].key, prefix);
     }
 
     fn iterateVTable(
@@ -333,6 +354,7 @@ pub const MemKv = struct {
             self.allocator.free(item.value);
         }
         col.replaceRangeAssumeCapacity(lo, hi - lo, &.{});
+        _ = self.generation.fetchAdd(1, .release);
     }
 
     fn setCacheBudgetVTable(ptr: *anyopaque, column: Column, bytes: u64) void {

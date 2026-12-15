@@ -140,6 +140,7 @@ pub const NativeFlatKv = struct {
     compactor_stop_atomic: std.atomic.Value(bool) = .init(false),
     compactor_needed: bool = false,
     compactor_thread: ?std.Thread = null,
+    prefix_generation: std.atomic.Value(u64) = .init(0),
     visible_seq: std.atomic.Value(u64) = .init(0),
     flushed_seq: std.atomic.Value(u64) = .init(0),
     next_table_id: std.atomic.Value(u64),
@@ -352,6 +353,7 @@ pub const NativeFlatKv = struct {
             return;
         }
         self.closed = true;
+        _ = self.prefix_generation.fetchAdd(1, .release);
         self.unlockAllStripes();
         self.syncLog() catch |err| log.warn(.lsm, "close_sync_failed error={s}", .{@errorName(err)});
         for (self.retired.items) |table| table.release();
@@ -389,7 +391,10 @@ pub const NativeFlatKv = struct {
     }
 
     pub fn backend(self: *Self) kv.KvBackend {
-        return .{ .ptr = self, .vtable = &vtable };
+        return .{ .ptr = self, .vtable = &vtable, .prefix_probe = .{
+            .generation = &self.prefix_generation,
+            .mayContain = mayContainPrefix,
+        } };
     }
 
     fn from(ptr: *anyopaque) *Self {
@@ -437,6 +442,16 @@ pub const NativeFlatKv = struct {
         if (state.immutable) |imm| imm.refs.retain();
         state.version.refs.retain();
         return .{ state, self.visible_seq.load(.acquire) };
+    }
+
+    fn mayContainPrefix(ptr: *anyopaque, allocator: std.mem.Allocator, column: kv.Column, prefix: []const u8) kv.Error!bool {
+        // Inspect just the first merged entry. Treat a tombstone within
+        // the prefix as inconclusive instead of scanning the deleted range.
+        const pinned = Snapshot.create(from(ptr), allocator, column, prefix) catch |err|
+            return mapError("prefix", err);
+        defer pinned.destroy();
+        const entry = (pinned.merged.next() catch |err| return mapError("prefix", err)) orelse return false;
+        return std.mem.startsWith(u8, entry.key, prefix);
     }
 
     fn iterateVTable(
@@ -522,6 +537,7 @@ pub const NativeFlatKv = struct {
             for (nodes, ops) |node, op| self.columns[@intFromEnum(op.column)].memory.link(node);
         }
         self.visible_seq.store(last_seq, .release);
+        _ = self.prefix_generation.fetchAdd(1, .release);
         if (self.wal_buf.capacity > 8 * 1024 * 1024) self.wal_buf.shrinkAndFree(self.allocator, 0);
         if (self.node_buf.capacity > 65536) self.node_buf.shrinkAndFree(self.allocator, 0);
     }
@@ -1037,6 +1053,7 @@ pub const NativeFlatKv = struct {
         defer self.version_mutex.unlock();
         const derived = try self.columns[col].version.derive(&.{}, tables, version_mod.level_count - 1);
         self.install(col, derived, null);
+        _ = self.prefix_generation.fetchAdd(1, .release);
         try self.publishManifestLocked();
     }
 
@@ -1224,4 +1241,32 @@ test "NativeFlatKv put, get, deleteRange, and reopen preserve committed state" {
     defer out.deinit(allocator);
     try std.testing.expect(try reopened.backend().get(.accounts, "k1", &out, allocator));
     try std.testing.expectEqualStrings("v1", out.items);
+}
+
+test "NativeFlatKv prefix seek conservatively handles SST entries and tombstones" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmp.dir.realpathAlloc(a, ".");
+    defer a.free(path);
+    const opts: compaction.Options = .{ .memtable_bytes = 4096, .cache_bytes = 64 * 1024, .full_sync = false };
+    var store: NativeFlatKv = undefined;
+    try store.init(a, path, opts);
+    defer store.deinit();
+    const db = store.backend();
+    const has = db.prefix_probe.?.mayContain;
+    try db.write(&.{
+        .{ .column = .storage, .key = "ab1", .value = "1" },
+        .{ .column = .storage, .key = "ab2", .value = "2" },
+        .{ .column = .storage, .key = "ac1", .value = "3" },
+    }, true);
+    try store.flush();
+    try std.testing.expect(try has(db.ptr, a, .storage, "ab"));
+    try std.testing.expect(!try has(db.ptr, a, .storage, "aa"));
+    try db.write(&.{.{ .column = .storage, .key = "ab1", .value = null }}, true);
+    try std.testing.expect(try has(db.ptr, a, .storage, "ab"));
+    try db.write(&.{.{ .column = .storage, .key = "ab2", .value = null }}, true);
+    try std.testing.expect(try has(db.ptr, a, .storage, "ab"));
+    try std.testing.expect(try has(db.ptr, a, .storage, "ac"));
+    try std.testing.expect(!try has(db.ptr, a, .storage, "ad"));
 }

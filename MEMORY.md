@@ -11,13 +11,13 @@ memory operation is added, removed, or changed without updating its row here.
 | Metric | Count |
 | --- | ---: |
 | Production Zig files with memory operations | 209 |
-| Audited `(file, scope)` entries | 1666 |
-| Tracked allocation, growth, mapping, spawn, and free operations | 4626 |
+| Audited `(file, scope)` entries | 1667 |
+| Tracked allocation, growth, mapping, spawn, and free operations | 4628 |
 | FFI boundary symbols (C ABI, WASM ABI, Node-API) | 43 |
-| Scopes with `[FV]` evidence | 25 / 1666 (1%) |
-| Scopes with `[FUZZ]` evidence | 1034 / 1666 (62%) |
-| Scopes with `[TEST]` evidence | 1666 / 1666 (100%) |
-| Scopes with an `[ARG]` safety argument | 1666 / 1666 (100%) |
+| Scopes with `[FV]` evidence | 25 / 1667 (1%) |
+| Scopes with `[FUZZ]` evidence | 1035 / 1667 (62%) |
+| Scopes with `[TEST]` evidence | 1667 / 1667 (100%) |
+| Scopes with an `[ARG]` safety argument | 1667 / 1667 (100%) |
 | Scopes whose argument a reviewer wrote by hand | 226 |
 <!-- MEMORY_AUDIT_SUMMARY_END -->
 
@@ -260,6 +260,7 @@ The flat_lsm stack. `NativeFlatKv` owns the memtable, WAL, manifest, block cache
 | `src/lsm/native_flat_kv.zig` | `NativeFlatKv.deleteRange` | `ArenaAllocator:1, append:1, create:1, deinit:1, destroy:1, dupe:3, free:2` | [FV] `spec/lean/ZevmSpec/LsmSpec.lean`; [FUZZ] `src/fuzz/memory_oom_audit_fuzz_test.zig`, `src/fuzz/lsm_crash_compaction_fuzz_test.zig`; [TEST] `src/lsm/native_flat_kv.zig`; [ARG] | The cursor dupe is freed by defer and replaced only after next_cursor is duplicated. Keys and ops live in a per-chunk arena freed by defer arena.deinit, and last_key is copied before that arena dies. The Snapshot is destroyed by block-scoped defer before commit can swap memtables. Chunks are capped at 8192 ops and 32 MiB. |
 | `src/lsm/native_flat_kv.zig` | `NativeFlatKv.flushColumn` | `create:1, deinit:1, free:1` | [FUZZ] `src/fuzz/memory_oom_audit_fuzz_test.zig`, `src/fuzz/lsm_crash_compaction_fuzz_test.zig`; [TEST] `src/lsm/native_flat_kv.zig`; [ARG] | The new memtable is released by errdefer if compaction.rewrite fails. On success install takes the new version and memtable and releases the replaced pair, while concurrent readers keep their own pinned references. The merge source is freed by defer source.deinit(). |
 | `src/lsm/native_flat_kv.zig` | `NativeFlatKv.iterateVTable` | `create:1` | [FUZZ] `src/fuzz/memory_oom_audit_fuzz_test.zig`, `src/fuzz/lsm_crash_compaction_fuzz_test.zig`; [TEST] `src/lsm/native_flat_kv.zig`; [ARG] | Snapshot.create allocates the snapshot with the caller's allocator and stores it, so Snapshot.destroy frees with the same allocator. Errors are mapped without leaking because Snapshot.create unwinds through its own errdefers. |
+| `src/lsm/native_flat_kv.zig` | `NativeFlatKv.mayContainPrefix` | `create:1, destroy:1` | [FUZZ] `src/fuzz/memory_oom_audit_fuzz_test.zig`, `src/fuzz/lsm_crash_compaction_fuzz_test.zig`; [TEST] `src/lsm/native_flat_kv.zig`; [ARG] | Uses the `std.mem.Allocator` passed by the caller, who keeps it for the paired release. 1 `defer` statement releases scope-local resources on every exit path. |
 | `src/lsm/native_flat_kv.zig` | `NativeFlatKv.open` | `deinit:2, free:1, spawn:2` | [FUZZ] `src/fuzz/memory_oom_audit_fuzz_test.zig`, `src/fuzz/lsm_crash_compaction_fuzz_test.zig`; [TEST] `src/lsm/native_flat_kv.zig`; [ARG] | The dir, the log file and, once self.* is assigned, the block cache and each opened ColumnState are guarded by errdefers (dir.close, log_file.file.close, cache.deinit, close of columns[0..opened]), so a failure in openColumn, replayLog or syncDir unwinds in reverse order. listed.rows is freed by defer with the same allocator manifest.read used. |
 | `src/lsm/native_flat_kv.zig` | `NativeFlatKv.openColumn` | `create:2, deinit:1, ensureUnusedCapacity:1` | [FUZZ] `src/fuzz/memory_oom_audit_fuzz_test.zig`, `src/fuzz/lsm_crash_compaction_fuzz_test.zig`; [TEST] `src/lsm/native_flat_kv.zig`; [ARG] | Each opened Table is stored in a slot reserved beforehand, and the block-scoped defer releases the open reference after derive has taken the version's reference. errdefer version.release() and errdefer dir.close() undo a failed Table.open, derive or Memtable.create. |
 | `src/lsm/native_flat_kv.zig` | `NativeFlatKv.replayLog` | `append:1, deinit:1, free:2, readToEndAlloc:2` | [FUZZ] `src/fuzz/memory_oom_audit_fuzz_test.zig`, `src/fuzz/lsm_crash_compaction_fuzz_test.zig`; [TEST] `src/lsm/native_flat_kv.zig`; [ARG] | The log image read by readToEndAlloc is freed by defer with self.allocator. Every replayed op is copied into the column memtable arena by prepare, so no memtable node aliases the freed image. |
