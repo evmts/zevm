@@ -140,8 +140,10 @@ pub const HostDatabase = struct {
         listed: bool = false,
     };
 
+    const SlotMap = std.ArrayHashMapUnmanaged(u256, Slot, std.array_hash_map.AutoContext(u256), true);
+
     const AccountSlots = struct {
-        slots: std.AutoArrayHashMapUnmanaged(u256, Slot) = .{},
+        slots: SlotMap = .{},
         nonzero: usize = 0,
 
         fn update(self: *AccountSlots, slot: *Slot, value: u256) void {
@@ -204,7 +206,7 @@ pub const HostDatabase = struct {
     orig_accounts: std.AutoHashMapUnmanaged([20]u8, ?guillotine.Account) = .{},
     accounts: std.AutoHashMapUnmanaged([20]u8, ?guillotine.Account) = .{},
     storage: std.AutoHashMapUnmanaged([20]u8, AccountSlots) = .{},
-    free_slot_maps: std.ArrayListUnmanaged(std.AutoArrayHashMapUnmanaged(u256, Slot)) = .{},
+    free_slot_maps: std.ArrayListUnmanaged(SlotMap) = .{},
     dirty_slots: std.ArrayListUnmanaged(StorageKey) = .{},
     transient_storage: StorageMap = .{},
     cleared_storage_addrs: std.AutoHashMapUnmanaged([20]u8, void) = .{},
@@ -548,7 +550,7 @@ pub const HostDatabase = struct {
     fn accountSlots(self: *HostDatabase, address: [20]u8) Error!*AccountSlots {
         const entry = self.storage.getOrPut(self.allocator, address) catch return self.noteOom();
         if (!entry.found_existing) {
-            const recycled = self.free_slot_maps.pop() orelse std.AutoArrayHashMapUnmanaged(u256, Slot){};
+            const recycled = self.free_slot_maps.pop() orelse SlotMap{};
             entry.value_ptr.* = .{ .slots = recycled };
         }
         return entry.value_ptr;

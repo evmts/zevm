@@ -731,3 +731,37 @@ test "HostDatabase dirty and undo walks handle gaps, shared keys and changes of 
         try std.testing.expectEqual(@as(u256, 0), try sm.getStorage(bob, high + i));
     }
 }
+
+test "HostDatabase keeps colliding slot hashes distinct through growth, undo and recycling" {
+    const a = std.testing.allocator;
+    var sm = try state_manager.StateManager.init(a, null);
+    defer sm.deinit();
+    var adapter = host_adapter.HostAdapter{ .state = &sm };
+    var db = guillotine_backend.HostDatabase.init(a);
+    defer db.deinit();
+    const target = primitives.Address.fromU256(target_seed);
+    // A shared 32-bit AutoContext hash on little-endian Zig 0.15.2. Only
+    // equality of the full keys is authoritative, on every architecture.
+    const x = (@as(u256, 4031) << 191) | 4031;
+    const y = (@as(u256, 31956) << 191) | 31956;
+    if (@import("builtin").target.cpu.arch.endian() == .little) {
+        const ctx = std.array_hash_map.AutoContext(u256){};
+        try std.testing.expectEqual(ctx.hash(x), ctx.hash(y));
+    }
+    db.resetForTx(adapter.hostInterface(), .PRAGUE, target, &.{});
+    try db.set_storage(target.bytes, x, 21);
+    for (0..1024) |i| try db.set_storage(target.bytes, i, i + 1);
+    try db.set_storage(target.bytes, y, 42);
+    const snap = try db.create_snapshot();
+    try db.set_storage(target.bytes, y, 0);
+    try db.set_storage(target.bytes, x, 87);
+    try db.revert_to_snapshot(snap);
+    db.flushToHost();
+    try std.testing.expectEqual(@as(u256, 21), try sm.getStorage(target, x));
+    try std.testing.expectEqual(@as(u256, 42), try sm.getStorage(target, y));
+    try sm.setStorage(target, x, 101);
+    try sm.setStorage(target, y, 202);
+    db.resetForTx(adapter.hostInterface(), .PRAGUE, target, &.{});
+    try std.testing.expectEqual(@as(u256, 202), try db.get_storage(target.bytes, y));
+    try std.testing.expectEqual(@as(u256, 101), try db.get_storage(target.bytes, x));
+}
