@@ -100,6 +100,12 @@ Measured with `tools/measure_artifacts.mjs` and `npm/zevm/scripts/browser-bench.
 
 ## Run
 
+**Before upgrading a flat_lsm store**, stop the node and back up its data directory.
+ZEVM reads V2 manifests and publishes V3 on the next manifest write or before
+rotating the write-ahead log. V2 clients cannot read V3 stores because they
+do not understand the new Bloom filters and rotated logs. To downgrade, restore
+the pre-upgrade backup or sync into a fresh directory.
+
 ### 1. Ethereum Full Node (Mainnet / Sepolia / Hoodi + Engine API + `snap/1`)
 
 ```bash

@@ -11,7 +11,10 @@ const version_mod = @import("version.zig");
 
 pub const file_name = "MANIFEST";
 const tmp_name = "MANIFEST.tmp";
-const magic: [8]u8 = "ZEVMMAN2".*;
+// V3 keeps the same row layout, but readers must understand split-block
+// filters and rotated logs. Older clients must fail closed on upgraded stores.
+const magic: [8]u8 = "ZEVMMAN3".*;
+const legacy_magic: [8]u8 = "ZEVMMAN2".*;
 const max_bytes: usize = 64 * 1024 * 1024;
 
 pub const Header = extern struct {
@@ -53,7 +56,8 @@ pub fn read(allocator: std.mem.Allocator, dir: std.fs.Dir) !Manifest {
     const body = try block.checked(bytes);
     const header = try block.load(Header, body);
     const raw_rows = body[@sizeOf(Header)..];
-    if (!std.mem.eql(u8, &header.magic, &magic) or raw_rows.len % @sizeOf(Row) != 0) return error.Corrupt;
+    if (!std.mem.eql(u8, &header.magic, &magic) and !std.mem.eql(u8, &header.magic, &legacy_magic)) return error.Corrupt;
+    if (raw_rows.len % @sizeOf(Row) != 0) return error.Corrupt;
     const rows = try allocator.dupe(Row, std.mem.bytesAsSlice(Row, raw_rows));
     errdefer allocator.free(rows);
     for (rows) |row| {
@@ -97,4 +101,17 @@ test "Manifest read returns empty manifest on fresh directory and lists checks m
     const sample = Manifest{ .rows = &.{.{ .id = 7, .column = 2, .level = 1 }} };
     try std.testing.expect(sample.lists(2, 7));
     try std.testing.expect(!sample.lists(2, 8));
+}
+
+test "V3 manifests fence old clients and V2 manifests still open" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try std.testing.expectEqualStrings("ZEVMMAN3", &(Header{}).magic);
+    const old = Header{ .magic = legacy_magic, .flushed_seq = 42 };
+    const bytes = std.mem.asBytes(&old);
+    const crc = block.crc(bytes);
+    try tmp.dir.writeFile(.{ .sub_path = file_name, .data = &(bytes.* ++ std.mem.asBytes(&crc).*) });
+    const loaded = try read(std.testing.allocator, tmp.dir);
+    defer std.testing.allocator.free(loaded.rows);
+    try std.testing.expectEqual(@as(u64, 42), loaded.header.flushed_seq);
 }

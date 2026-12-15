@@ -9,7 +9,7 @@
 ;; Method  : assert hypotheses and NOT(claim). Expected `unsat`: no
 ;;           counterexample exists over the full bit-precise input space.
 ;; Modeled Zig source:
-;; --- src/lsm/block.zig:244 (init)
+;; --- src/lsm/block.zig:246 (init)
 ;;   |     pub fn init(payload: []const u8) !View {
 ;;   |         if (payload.len < 4) return error.Corrupt;
 ;;   |         const body = payload[0 .. payload.len - 4];

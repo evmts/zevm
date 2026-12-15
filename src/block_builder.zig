@@ -293,7 +293,7 @@ pub const BuildBlockOptions = struct {
     /// the EIP-7002 or EIP-7251 predeploy has no code. Replay of a real
     /// chain sets this; dev chains without the predeploys leave it false.
     require_system_contracts: bool = false,
-    /// Pluggable EVM execution backend for transactions in this block.
+    /// Execution backend for transactions and system contracts in this block.
     backend: evm_backend.Backend = evm_backend.default_backend,
     /// Optional per-transaction EVM inspector forwarded into each transaction.
     inspector: ?guillotine_mini.Inspector = null,
@@ -483,7 +483,7 @@ pub fn buildBlockWithOptions(
 
     var local_block_evm = evm_backend.ReusableEvm.init(allocator);
     defer local_block_evm.deinit();
-    const block_evm = options.reusable_evm orelse &local_block_evm;
+    const block_evm = BlockEvm{ .backend = options.backend, .reusable = options.reusable_evm orelse &local_block_evm };
 
     const t_sys_pre = if (prof != null) telemetry.nowNs() else 0;
     if (options.parent_beacon_block_root) |root| {
@@ -569,9 +569,9 @@ pub fn buildBlockWithOptions(
             .pq_precompiles = options.pq_precompiles,
             .remaining_block_gas = remaining,
             .canonical_tx_hash = item.tx_hash,
-            .backend = options.backend,
+            .backend = block_evm.backend,
             .inspector = options.inspector orelse if (options.block_hooks) |hooks| hooks.tx_inspector else null,
-            .reusable_evm = block_evm,
+            .reusable_evm = block_evm.reusable,
             .touched_accounts = if (preserved_empty_accounts != null) &touched_accounts else null,
         };
 
@@ -1779,9 +1779,14 @@ pub fn applyBeaconRootsSystemCallWithContext(
         block_ctx,
         hardfork,
         parent_beacon_block_root,
-        null,
+        .{},
     );
 }
+
+const BlockEvm = struct {
+    backend: evm_backend.Backend = evm_backend.default_backend,
+    reusable: ?*evm_backend.ReusableEvm = null,
+};
 
 fn applyBeaconRootsSystemCallInternal(
     allocator: std.mem.Allocator,
@@ -1790,7 +1795,7 @@ fn applyBeaconRootsSystemCallInternal(
     block_ctx: guillotine_mini.BlockContext,
     hardfork: guillotine_mini.Hardfork,
     parent_beacon_block_root: [32]u8,
-    reusable_evm: ?*evm_backend.ReusableEvm,
+    block_evm: BlockEvm,
 ) !void {
     const output = try runSystemContractCallWithMode(
         allocator,
@@ -1802,7 +1807,7 @@ fn applyBeaconRootsSystemCallInternal(
         &parent_beacon_block_root,
         .unchecked,
         false,
-        reusable_evm,
+        block_evm,
     );
     if (output) |bytes| allocator.free(bytes);
 }
@@ -1845,7 +1850,7 @@ pub fn applyHistoricalBlockHashSystemCallWithContext(
         block_ctx,
         hardfork,
         parent_hash,
-        null,
+        .{},
     );
 }
 
@@ -1856,7 +1861,7 @@ fn applyHistoricalBlockHashSystemCallInternal(
     block_ctx: guillotine_mini.BlockContext,
     hardfork: guillotine_mini.Hardfork,
     parent_hash: [32]u8,
-    reusable_evm: ?*evm_backend.ReusableEvm,
+    block_evm: BlockEvm,
 ) !void {
     if (block_ctx.block_number == 0) return;
 
@@ -1870,7 +1875,7 @@ fn applyHistoricalBlockHashSystemCallInternal(
         &parent_hash,
         .unchecked,
         false,
-        reusable_evm,
+        block_evm,
     );
     if (output) |bytes| allocator.free(bytes);
 }
@@ -1906,7 +1911,7 @@ pub fn collectPragueRequestsSystemCalls(
     block_ctx: guillotine_mini.BlockContext,
     hardfork: guillotine_mini.Hardfork,
 ) !PragueSystemRequests {
-    return collectPragueSystemCallRequests(allocator, sm, host_iface, block_ctx, hardfork, false, null);
+    return collectPragueSystemCallRequests(allocator, sm, host_iface, block_ctx, hardfork, false, .{});
 }
 
 /// The EIP-7002 and EIP-7251 system calls. With `require_system_contracts` a
@@ -1919,7 +1924,7 @@ fn collectPragueSystemCallRequests(
     block_ctx: guillotine_mini.BlockContext,
     hardfork: guillotine_mini.Hardfork,
     require_system_contracts: bool,
-    reusable_evm: ?*evm_backend.ReusableEvm,
+    block_evm: BlockEvm,
 ) !PragueSystemRequests {
     var requests = PragueSystemRequests{};
     errdefer requests.deinit(allocator);
@@ -1934,7 +1939,7 @@ fn collectPragueSystemCallRequests(
         &.{},
         .checked,
         require_system_contracts,
-        reusable_evm,
+        block_evm,
     );
     requests.consolidations = try runSystemContractCallWithMode(
         allocator,
@@ -1946,7 +1951,7 @@ fn collectPragueSystemCallRequests(
         &.{},
         .checked,
         require_system_contracts,
-        reusable_evm,
+        block_evm,
     );
     return requests;
 }
@@ -1988,7 +1993,7 @@ pub fn collectPragueRequestsWithOptions(
         block_ctx,
         hardfork,
         options.require_system_contracts,
-        null,
+        .{},
     );
     errdefer requests.deinit(allocator);
     requests.deposits = try extractDepositRequestsFromLogs(allocator, logs, options.deposit_contract_address);
@@ -2151,7 +2156,7 @@ pub fn collectBlockExecutionRequestsWithOptions(
         block_ctx,
         evmHardforkFromBlockBuilderFork(hardfork),
         options.require_system_contracts,
-        null,
+        .{},
     );
     defer requests.deinit(allocator);
     requests.deposits = try extractDepositRequestsFrom(allocator, receipts, options.deposit_contract_address);
@@ -2282,7 +2287,7 @@ pub fn runSystemContractCall(
         input,
         .checked,
         true,
-        null,
+        .{},
     )) orelse error.SystemContractMissingCode;
 }
 
@@ -2310,7 +2315,7 @@ fn runSystemContractCallWithMode(
     input: []const u8,
     mode: SystemCallMode,
     require_system_contracts: bool,
-    reusable_evm: ?*evm_backend.ReusableEvm,
+    block_evm: BlockEvm,
 ) !?[]u8 {
     const code = try sm.getCode(to);
     if (code.len == 0) {
@@ -2329,53 +2334,22 @@ fn runSystemContractCallWithMode(
     var settled = false;
     errdefer if (!settled) sm.revert();
 
-    const EvmType = guillotine_mini.Evm(.{});
-    var local_evm: EvmType = undefined;
-    const evm: *EvmType = if (reusable_evm) |slot| blk: {
-        if (!slot.initialized) {
-            try slot.evm.init(
-                slot.allocator orelse allocator,
-                host_iface,
-                hardfork,
-                block_ctx,
-                SYSTEM_ADDRESS,
-                0,
-                null,
-            );
-            slot.initialized = true;
-        }
-        slot.evm.reconfigureForTx(
-            host_iface,
-            hardfork,
-            block_ctx,
-            SYSTEM_ADDRESS,
-            0,
-            &.{},
-        );
-        break :blk &slot.evm;
-    } else blk: {
-        try local_evm.init(
-            allocator,
-            host_iface,
-            hardfork,
-            block_ctx,
-            SYSTEM_ADDRESS,
-            0,
-            null,
-        );
-        break :blk &local_evm;
-    };
-    defer if (reusable_evm == null) local_evm.deinit();
-    evm.setBytecode(code);
-    evm.setAccessList(null);
-
-    const result = evm.call(.{ .call = .{
+    var result = try block_evm.backend.execute(allocator, .{
+        .host = host_iface,
+        .hardfork = hardfork,
+        .block_context = block_ctx,
         .caller = SYSTEM_ADDRESS,
         .to = to,
         .value = 0,
         .input = input,
         .gas = SYSTEM_CALL_GAS_LIMIT,
-    } });
+        .gas_price = 0,
+        .code = code,
+        .reusable_evm = block_evm.reusable,
+        .borrow_reusable_result = true,
+        .capture_output = mode == .checked,
+    });
+    defer result.deinit(allocator);
 
     if (adapter) |a| {
         if (a.takeHostError()) |host_err| {
@@ -2386,12 +2360,6 @@ fn runSystemContractCallWithMode(
         }
     }
     if (!result.success) {
-        // guillotine-mini reports allocation failure as a failed call tagged
-        // with the error name. That is a node fault: it must neither
-        // invalidate the block (`.checked`) nor be dropped (`.unchecked`).
-        if (result.error_info) |info| {
-            if (std.mem.eql(u8, info, @errorName(error.OutOfMemory))) return error.OutOfMemory;
-        }
         if (mode == .checked) return error.SystemContractCallFailed;
         sm.revert();
         settled = true;

@@ -13,7 +13,7 @@
 ;; Method  : assert hypotheses and NOT(claim). Expected `unsat`: no
 ;;           counterexample exists over the full bit-precise input space.
 ;; Modeled Zig source:
-;; --- src/lsm/block.zig:260 (seekRestartCursor)
+;; --- src/lsm/block.zig:262 (seekRestartCursor)
 ;;   |     fn seekRestartCursor(self: View, target: []const u8) !?Cursor {
 ;;   |         var low: usize = 0;
 ;;   |         var high: usize = self.restarts.len / 4;
@@ -27,7 +27,7 @@
 ;;   |         }
 ;;   |         return try self.at(low -| 1);
 ;;   |     }
-;; --- src/lsm/block.zig:275 (seek)
+;; --- src/lsm/block.zig:277 (seek)
 ;;   |     pub fn seek(self: View, target: []const u8) !Cursor {
 ;;   |         var cursor = (try self.seekRestartCursor(target)) orelse return .{};
 ;;   |         while (true) {
@@ -38,7 +38,7 @@
 ;;   |             return cursor;
 ;;   |         }
 ;;   |     }
-;; --- src/lsm/block.zig:254 (at)
+;; --- src/lsm/block.zig:256 (at)
 ;;   |     fn at(self: View, restart: usize) !Cursor {
 ;;   |         const offset = std.mem.readInt(u32, self.restarts[restart * 4 ..][0..4], .little);
 ;;   |         if (offset >= self.entries.len) return error.Corrupt;

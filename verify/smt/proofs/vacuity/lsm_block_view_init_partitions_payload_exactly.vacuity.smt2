@@ -9,7 +9,7 @@
 ;; This file asserts ONLY the hypotheses. Expected `sat`: the hypotheses
 ;; are consistent, so the companion `unsat` proof is not vacuous.
 ;; Modeled Zig source:
-;; --- src/lsm/block.zig:244 (init)
+;; --- src/lsm/block.zig:246 (init)
 ;;   |     pub fn init(payload: []const u8) !View {
 ;;   |         if (payload.len < 4) return error.Corrupt;
 ;;   |         const body = payload[0 .. payload.len - 4];
