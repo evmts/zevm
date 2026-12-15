@@ -7,7 +7,7 @@
 ;; Method  : assert hypotheses and NOT(claim). Expected `unsat`: no
 ;;           counterexample exists over the full bit-precise input space.
 ;; Modeled Zig source:
-;; --- src/flat/read_cache.zig:32 (init)
+;; --- src/flat/read_cache.zig:71 (init)
 ;;   |         pub fn init(allocator: std.mem.Allocator, max_bytes: usize) Self {
 ;;   |             const cap = max_bytes / @max(entry_bytes, 1);
 ;;   |             return .{ .allocator = allocator, .max_entries = cap };

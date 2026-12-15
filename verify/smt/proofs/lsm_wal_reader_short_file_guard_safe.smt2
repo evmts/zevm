@@ -8,7 +8,7 @@
 ;; Method  : assert hypotheses and NOT(claim). Expected `unsat`: no
 ;;           counterexample exists over the full bit-precise input space.
 ;; Modeled Zig source:
-;; --- src/lsm/wal.zig:86 (nextRecord)
+;; --- src/lsm/wal.zig:116 (nextRecord)
 ;;   |     fn nextRecord(self: *Reader) !bool {
 ;;   |         if (self.offset > self.bytes.len) return false;
 ;;   |         while (RecordHeader.decode(self.salt, self.bytes[self.offset..])) |header| {

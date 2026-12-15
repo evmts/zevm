@@ -7,7 +7,7 @@
 ;; Method  : assert hypotheses and NOT(claim). Expected `unsat`: no
 ;;           counterexample exists over the full bit-precise input space.
 ;; Modeled Zig source:
-;; --- src/lsm/version.zig:99 (weigh)
+;; --- src/lsm/version.zig:112 (weigh)
 ;;   | pub fn weigh(tables: []const *sstable.Table) u64 {
 ;;   |     var total: u64 = 0;
 ;;   |     for (tables) |table| total +|= table.weight();

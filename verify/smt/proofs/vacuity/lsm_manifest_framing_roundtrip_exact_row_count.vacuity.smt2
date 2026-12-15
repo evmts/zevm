@@ -8,7 +8,7 @@
 ;; This file asserts ONLY the hypotheses. Expected `sat`: the hypotheses
 ;; are consistent, so the companion `unsat` proof is not vacuous.
 ;; Modeled Zig source:
-;; --- src/lsm/manifest.zig:49 (read)
+;; --- src/lsm/manifest.zig:52 (read)
 ;;   | pub fn read(allocator: std.mem.Allocator, dir: std.fs.Dir) !Manifest {
 ;;   |     if (!try exists(dir)) return .{};
 ;;   |     const bytes = try dir.readFileAlloc(allocator, file_name, max_bytes);
@@ -16,7 +16,8 @@
 ;;   |     const body = try block.checked(bytes);
 ;;   |     const header = try block.load(Header, body);
 ;;   |     const raw_rows = body[@sizeOf(Header)..];
-;;   |     if (!std.mem.eql(u8, &header.magic, &magic) or raw_rows.len % @sizeOf(Row) != 0) return error.Corrupt;
+;;   |     if (!std.mem.eql(u8, &header.magic, &magic) and !std.mem.eql(u8, &header.magic, &legacy_magic)) return error.Corrupt;
+;;   |     if (raw_rows.len % @sizeOf(Row) != 0) return error.Corrupt;
 ;;   |     const rows = try allocator.dupe(Row, std.mem.bytesAsSlice(Row, raw_rows));
 ;;   |     errdefer allocator.free(rows);
 ;;   |     for (rows) |row| {
@@ -25,7 +26,7 @@
 ;;   |     }
 ;;   |     return .{ .header = header, .rows = rows };
 ;;   | }
-;; --- src/lsm/manifest.zig:67 (write)
+;; --- src/lsm/manifest.zig:71 (write)
 ;;   | pub fn write(store: *const native_flat_kv.NativeFlatKv, flushed_seq: u64) !void {
 ;;   |     const header = Header{ .next_table_id = store.next_table_id.load(.acquire), .flushed_seq = flushed_seq };
 ;;   |     var bytes = std.ArrayList(u8){};

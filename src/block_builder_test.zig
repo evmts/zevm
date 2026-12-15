@@ -1988,3 +1988,88 @@ test "EIP-161 collectEmptyAccounts and pruneEmptyAccounts treat storage-only acc
     try std.testing.expectEqual(@as(u256, 42), try sm.getStorage(untouched_storage_only, 1));
     try std.testing.expectEqual(@as(u256, 0), try sm.getStorage(touched_storage_only, 1));
 }
+
+test "block backend receives all four Prague system calls even with no transactions" {
+    const backend = @import("evm_backend.zig");
+    const Probe = struct {
+        targets: [4]primitives.Address = undefined,
+        count: usize = 0,
+        fail_at: ?usize = null,
+
+        fn execute(context: ?*anyopaque, alloc: std.mem.Allocator, req: backend.ExecutionRequest) backend.ExecuteError!backend.ExecutionResult {
+            const self: *@This() = @ptrCast(@alignCast(context.?));
+            if (self.fail_at == self.count) return error.OutOfMemory;
+            if (self.count >= self.targets.len or req.to == null or req.code.len == 0 or
+                !std.meta.eql(req.caller, block_builder.SYSTEM_ADDRESS) or req.value != 0 or
+                req.gas != 30_000_000 or req.gas_price != 0 or req.reusable_evm == null or
+                req.input.len != @as(usize, if (self.count < 2) 32 else 0) or
+                req.capture_output != (self.count >= 2)) return error.EvmInitError;
+            self.targets[self.count] = req.to.?;
+            self.count += 1;
+            return backend.ExecutionResult.initOwned(alloc, .{
+                .success = true,
+                .gas_left = req.gas,
+                .output = if (req.capture_output) &.{0xaa} else &.{},
+            });
+        }
+    };
+    const allocator = std.testing.allocator;
+    var sm = try state_manager.StateManager.init(allocator, null);
+    defer sm.deinit();
+    var adapter = host_adapter.HostAdapter{ .state = &sm };
+    const targets = [_]primitives.Address{
+        block_builder.BEACON_ROOTS_ADDRESS,
+        block_builder.HISTORY_STORAGE_ADDRESS,
+        block_builder.WITHDRAWAL_REQUESTS_ADDRESS,
+        block_builder.CONSOLIDATION_REQUESTS_ADDRESS,
+    };
+    for (targets) |addr| try sm.setCode(addr, &.{0x00});
+    var ctx = blockContextWithGasLimit(30_000_000);
+    ctx.block_timestamp = hardfork_schedule.MAINNET_CHAIN_CONFIG.prague_timestamp;
+    ctx.block_number = 22_500_000;
+    var probe = Probe{};
+    const options = block_builder.BuildBlockOptions{
+        .fork = .prague,
+        .hardfork_config = hardfork_schedule.MAINNET_CHAIN_CONFIG,
+        .withdrawals = &.{},
+        .parent_beacon_block_root = [_]u8{0xbe} ** 32,
+        .parent_hash = [_]u8{0x11} ** 32,
+        .require_system_contracts = true,
+        .backend = .{ .external = .{ .context = &probe, .execute = Probe.execute } },
+    };
+    for (0..4) |index| {
+        probe = .{ .fail_at = index };
+        try std.testing.expectError(error.OutOfMemory, block_builder.buildBlockWithOptions(
+            allocator,
+            &sm,
+            adapter.hostInterface(),
+            &.{},
+            ctx,
+            options,
+        ));
+        try std.testing.expectEqual(index, probe.count);
+    }
+    probe = .{};
+    var built = try block_builder.buildBlockWithOptions(allocator, &sm, adapter.hostInterface(), &.{}, ctx, options);
+    defer built.deinit(allocator);
+    try std.testing.expectEqual(targets.len, probe.count);
+    try std.testing.expectEqualDeep(targets, probe.targets);
+    try std.testing.expectEqual(@as(usize, 2), built.execution_requests.len);
+    try std.testing.expectEqualSlices(u8, &.{ 1, 0xaa }, built.execution_requests[0]);
+    try std.testing.expectEqualSlices(u8, &.{ 2, 0xaa }, built.execution_requests[1]);
+
+    // Empty transaction list, so only the system contracts can initialize
+    // the Mini slot. Exercise real bytecode in addition to the probe.
+    for ([_]backend.Backend{ .guillotine_mini, .guillotine }) |selected| {
+        if (selected == .guillotine and !backend.guillotine_supported) continue;
+        var reusable = backend.ReusableEvm.init(allocator);
+        defer reusable.deinit();
+        var actual_options = options;
+        actual_options.backend = selected;
+        actual_options.reusable_evm = &reusable;
+        var actual = try block_builder.buildBlockWithOptions(allocator, &sm, adapter.hostInterface(), &.{}, ctx, actual_options);
+        defer actual.deinit(allocator);
+        try std.testing.expectEqual(selected == .guillotine_mini, reusable.initialized);
+        try std.testing.expectEqual(@as(usize, 0), actual.execution_requests.len);
+    }
+}

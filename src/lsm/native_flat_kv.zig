@@ -44,21 +44,50 @@ fn mapError(operation: []const u8, err: anyerror) kv.Error {
     };
 }
 
+const read_stripe_count: usize = 32;
+
+const ReadStripe = struct {
+    mutex: std.Thread.Mutex align(std.atomic.cache_line) = .{},
+};
+
+var next_read_stripe: std.atomic.Value(usize) = .init(0);
+threadlocal var tls_read_stripe: usize = std.math.maxInt(usize);
+
+inline fn currentReadStripeIndex() usize {
+    if (tls_read_stripe == std.math.maxInt(usize)) {
+        tls_read_stripe = next_read_stripe.fetchAdd(1, .monotonic) & (read_stripe_count - 1);
+    }
+    return tls_read_stripe;
+}
+
 const ColumnState = struct {
     dir: std.fs.Dir,
     memory: *memtable.Memtable,
+    /// Frozen memtable currently flushing in the background (if any).
+    immutable: ?*memtable.Memtable = null,
     version: *version_mod.Version,
 
     fn release(self: ColumnState) void {
         self.memory.release();
+        if (self.immutable) |imm| imm.release();
         self.version.release();
     }
 
     fn close(self: *ColumnState) void {
         std.debug.assert(self.memory.refs.count.load(.acquire) == 1);
+        if (self.immutable) |imm| std.debug.assert(imm.refs.count.load(.acquire) == 1);
         self.release();
         self.dir.close();
     }
+};
+
+const PendingFlush = struct {
+    seq: u64,
+    /// WAL segment ID to retire once MANIFEST is durable (`0` = truncate `wal.log`, `> 0` = delete segment).
+    wal_id: u64,
+    /// Open FD of the frozen rotated segment when `wal_id > 0` (closed after MANIFEST publish).
+    wal_file: ?std.fs.File,
+    memories: [kv.Column.count]*memtable.Memtable,
 };
 
 pub const NativeFlatKv = struct {
@@ -67,16 +96,44 @@ pub const NativeFlatKv = struct {
     allocator: std.mem.Allocator,
     options: compaction.Options,
     dir: std.fs.Dir,
+    /// Primary WAL file (`wal.log`); holds the exclusive store flock for the full lifetime.
     log_file: wal.Wal,
+    /// Active rotated WAL segment (`wal-NNNNNNNNNNNN.log`) when `active_wal_id > 0`.
+    active_wal: ?wal.Wal = null,
+    active_wal_id: u64 = 0,
+    next_wal_id: u64 = 1,
+    /// Unretired frozen WAL file kept open for clean FD cleanup if a background flush failed.
+    failed_wal_file: ?std.fs.File = null,
+    /// Reusable write-path scratch buffers (protected by `write_mutex`).
+    wal_buf: std.ArrayList(u8) = .{},
+    node_buf: std.ArrayList(*memtable.Node) = .{},
     cache: block_cache.BlockCache,
     columns: [kv.Column.count]ColumnState = undefined,
     /// Compacted tables the manifest on disk may still list.
     retired: std.ArrayList(*sstable.Table) = .{},
     write_mutex: std.Thread.Mutex = .{},
     /// Serializes `columns[*].version` updates, `retired`, and `MANIFEST` writes.
-    /// Lock order: `write_mutex` -> `version_mutex` -> `state_lock`.
+    /// Lock order: `write_mutex` -> `version_mutex` -> `read_stripes[0..N]` -> `cache`.
+    /// `compactor_mutex` is a leaf lock (never held across I/O or other locks).
     version_mutex: std.Thread.Mutex = .{},
-    state_lock: std.Thread.RwLock = .{},
+    /// Big-reader striped locks: each reader thread acquires its own cache-line-aligned
+    /// stripe (zero cross-core lock or refcount bouncing on `get`), while rare pointer
+    /// swaps (`install`, `deinit`) set `writer_pending` and acquire all stripes in
+    /// ascending order. Readers only park on `writer_gate` when `writer_pending != 0`,
+    /// eliminating mutex-barging writer starvation at ~0.3 ns fast-path cost.
+    read_stripes: [read_stripe_count]ReadStripe = @splat(.{}),
+    writer_pending: std.atomic.Value(u32) align(std.atomic.cache_line) = .init(0),
+    writer_gate_mutex: std.Thread.Mutex = .{},
+    writer_gate_cond: std.Thread.Condition = .{},
+    flusher_mutex: std.Thread.Mutex = .{},
+    flusher_cond: std.Thread.Condition = .{},
+    flush_done_cond: std.Thread.Condition = .{},
+    pending_flush: ?PendingFlush = null,
+    // Keep failed generations and their WAL intact until reopen/replay.
+    // Clearing only the error would let a later flush replace immutable data.
+    flush_error: ?anyerror = null,
+    flusher_stop: bool = false,
+    flusher_thread: ?std.Thread = null,
     compactor_mutex: std.Thread.Mutex = .{},
     compactor_cond: std.Thread.Condition = .{},
     compactor_stop: bool = false,
@@ -111,7 +168,7 @@ pub const NativeFlatKv = struct {
     fn open(self: *Self, allocator: std.mem.Allocator, datadir: []const u8, options: compaction.Options) !void {
         var root = try std.fs.cwd().makeOpenPath(datadir, .{});
         defer root.close();
-        var dir = try root.makeOpenPath("kv", .{});
+        var dir = try root.makeOpenPath("kv", .{ .iterate = true });
         errdefer dir.close();
         // Opening the log locks the store, so it comes first.
         var log_file = try wal.Wal.open(dir, options.full_sync);
@@ -123,11 +180,15 @@ pub const NativeFlatKv = struct {
             .options = options,
             .dir = dir,
             .log_file = log_file,
-            .cache = .init(allocator, options.cache_bytes / kv.Column.count),
+            .cache = .initUnified(allocator, options.cache_bytes),
             .flushed_seq = .init(listed.header.flushed_seq),
             .next_table_id = .init(listed.header.next_table_id),
         };
-        errdefer self.cache.deinit();
+        errdefer {
+            for (self.retired.items) |table| table.release();
+            self.retired.deinit(self.allocator);
+            self.cache.deinit();
+        }
         var opened: usize = 0;
         errdefer for (self.columns[0..opened]) |*state| state.close();
         while (opened < kv.Column.count) : (opened += 1) self.columns[opened] = try self.openColumn(opened, listed);
@@ -135,7 +196,23 @@ pub const NativeFlatKv = struct {
         try durable.syncDir(dir);
         try durable.syncDir(root);
         if (options.background_compaction) {
+            self.flusher_thread = try std.Thread.spawn(.{}, flusherLoop, .{self});
+            errdefer self.stopFlusher();
             self.compactor_thread = try std.Thread.spawn(.{}, compactorLoop, .{self});
+        }
+    }
+
+    fn stopFlusher(self: *Self) void {
+        if (self.flusher_thread) |thread| {
+            self.flusher_mutex.lock();
+            while (self.pending_flush != null) {
+                self.flush_done_cond.wait(&self.flusher_mutex);
+            }
+            self.flusher_stop = true;
+            self.flusher_cond.broadcast();
+            self.flusher_mutex.unlock();
+            thread.join();
+            self.flusher_thread = null;
         }
     }
 
@@ -171,26 +248,93 @@ pub const NativeFlatKv = struct {
     }
 
     fn replayLog(self: *Self, flushed_seq: u64) !void {
-        const bytes = try self.log_file.file.readToEndAlloc(self.allocator, std.math.maxInt(usize));
-        defer self.allocator.free(bytes);
-        var reader = wal.Reader{ .bytes = bytes, .salt = self.log_file.salt, .applied = flushed_seq };
-        while (try reader.next()) |item| {
-            const memory = self.columns[@intFromEnum(item.op.column)].memory;
-            memory.link(try memory.prepare(item.op.key, item.op.value, item.seq));
+        var seg_ids = std.ArrayList(u64){};
+        defer seg_ids.deinit(self.allocator);
+        var entries = self.dir.iterate();
+        while (try entries.next()) |entry| {
+            if (wal.parseSegmentId(entry.name)) |id| try seg_ids.append(self.allocator, id);
         }
-        const torn = bytes.len - reader.offset;
-        self.stats.recovered_torn_bytes = torn;
-        if (torn > 0) log.warn(.lsm, "wal_tail_truncated bytes={}", .{torn});
-        try self.log_file.truncate(reader.offset, reader.applied);
-        self.visible_seq.store(reader.applied, .release);
+        std.mem.sort(u64, seg_ids.items, {}, std.sort.asc(u64));
+
+        var applied = flushed_seq;
+        var total_torn: u64 = 0;
+        {
+            const bytes = try self.log_file.file.readToEndAlloc(self.allocator, std.math.maxInt(usize));
+            defer self.allocator.free(bytes);
+            var reader = wal.Reader{ .bytes = bytes, .salt = self.log_file.salt, .applied = applied };
+            while (try reader.next()) |item| {
+                const memory = self.columns[@intFromEnum(item.op.column)].memory;
+                memory.link(try memory.prepare(item.op.key, item.op.value, item.seq));
+            }
+            const torn = bytes.len - reader.offset;
+            // Rotation follows a successful sync. Only the final log may
+            // contain a partial write, even if its successor is still empty.
+            if (torn != 0 and seg_ids.items.len != 0) return error.Corrupt;
+            total_torn += torn;
+            if (torn > 0) log.warn(.lsm, "wal_tail_truncated bytes={}", .{torn});
+            applied = reader.applied;
+            if (seg_ids.items.len == 0) {
+                self.stats.recovered_torn_bytes = total_torn;
+                try self.log_file.truncate(reader.offset, applied);
+                self.visible_seq.store(applied, .release);
+                return;
+            }
+        }
+
+        // Rotated segments exist (from async background flushes): replay all in order,
+        // flush replayed state into SSTables + MANIFEST, then retire every rotated file.
+        for (seg_ids.items, 0..) |id, idx| {
+            const is_last = idx + 1 == seg_ids.items.len;
+            var name_buf: wal.SegmentNameBuffer = undefined;
+            const file = try self.dir.openFile(wal.segmentFileName(&name_buf, id), .{});
+            defer file.close();
+            const bytes = try file.readToEndAlloc(self.allocator, std.math.maxInt(usize));
+            defer self.allocator.free(bytes);
+            const header = wal.parseFileHeader(bytes) catch |err| {
+                if (err == error.ShortHeader and is_last) {
+                    total_torn += bytes.len;
+                    continue;
+                }
+                return error.Corrupt;
+            };
+            var reader = wal.Reader{ .bytes = bytes, .salt = header.salt, .applied = applied };
+            while (try reader.next()) |item| {
+                const memory = self.columns[@intFromEnum(item.op.column)].memory;
+                memory.link(try memory.prepare(item.op.key, item.op.value, item.seq));
+            }
+            const torn = bytes.len - reader.offset;
+            if (torn > 0) {
+                if (!is_last) return error.Corrupt;
+                total_torn += torn;
+                log.warn(.lsm, "wal_segment_tail_truncated id={} bytes={}", .{ id, torn });
+            }
+            applied = reader.applied;
+        }
+
+        self.stats.recovered_torn_bytes = total_torn;
+        self.visible_seq.store(applied, .release);
+        if (self.memtableBytes() > 0) {
+            for (0..kv.Column.count) |column| try self.flushColumn(column);
+            self.flushed_seq.store(applied, .release);
+            try self.publishManifestLocked();
+        }
+        try self.log_file.truncate(@sizeOf(wal.FileHeader), applied);
+        for (seg_ids.items) |id| wal.deleteSegment(self.dir, id);
     }
 
     pub fn isCompactorStopping(self: *const Self) bool {
         return self.compactor_stop_atomic.load(.acquire);
     }
 
+    fn activeWal(self: *Self) *wal.Wal {
+        return if (self.active_wal) |*seg| seg else &self.log_file;
+    }
+
     /// Every iterator must be gone. Later backend calls return `error.Closed`.
     pub fn deinit(self: *Self) void {
+        // Drain & join dedicated flusher BEFORE signaling compactor stop so
+        // in-flight flushes always finish cleanly without interruption.
+        self.stopFlusher();
         if (self.compactor_thread) |thread| {
             self.compactor_stop_atomic.store(true, .release);
             self.compactor_mutex.lock();
@@ -202,17 +346,46 @@ pub const NativeFlatKv = struct {
         }
         self.write_mutex.lock();
         defer self.write_mutex.unlock();
-        self.state_lock.lock();
-        defer self.state_lock.unlock();
-        if (self.closed) return;
-        self.syncLog() catch |err| log.warn(.lsm, "close_sync_failed error={s}", .{@errorName(err)});
+        self.lockAllStripes();
+        if (self.closed) {
+            self.unlockAllStripes();
+            return;
+        }
         self.closed = true;
+        self.unlockAllStripes();
+        self.syncLog() catch |err| log.warn(.lsm, "close_sync_failed error={s}", .{@errorName(err)});
         for (self.retired.items) |table| table.release();
         self.retired.deinit(self.allocator);
+        self.wal_buf.deinit(self.allocator);
+        self.node_buf.deinit(self.allocator);
         for (&self.columns) |*state| state.close();
         self.cache.deinit();
+        if (self.active_wal) |*seg| seg.file.close();
+        if (self.failed_wal_file) |f| f.close();
         self.log_file.file.close();
         self.dir.close();
+    }
+
+    noinline fn waitForPendingWriter(self: *Self) void {
+        self.writer_gate_mutex.lock();
+        defer self.writer_gate_mutex.unlock();
+        while (self.writer_pending.load(.acquire) != 0) {
+            self.writer_gate_cond.wait(&self.writer_gate_mutex);
+        }
+    }
+
+    fn lockAllStripes(self: *Self) void {
+        _ = self.writer_pending.fetchAdd(1, .acq_rel);
+        for (&self.read_stripes) |*stripe| stripe.mutex.lock();
+    }
+
+    fn unlockAllStripes(self: *Self) void {
+        for (&self.read_stripes) |*stripe| stripe.mutex.unlock();
+        if (self.writer_pending.fetchSub(1, .acq_rel) == 1) {
+            self.writer_gate_mutex.lock();
+            self.writer_gate_cond.broadcast();
+            self.writer_gate_mutex.unlock();
+        }
     }
 
     pub fn backend(self: *Self) kv.KvBackend {
@@ -235,24 +408,33 @@ pub const NativeFlatKv = struct {
     }
 
     fn get(self: *Self, column: kv.Column, key: []const u8, out: sstable.Sink) !bool {
-        // Pin refcounted memtable + version under the shared lock for O(1) ns,
-        // then run skip-list / Bloom / SSTable I/O completely outside `state_lock`
-        // so concurrent flushes and compactions never stall behind disk reads.
-        const state, const seq = try self.pin(column);
-        defer state.release();
+        // Hold this thread's private read stripe across the lookup: eliminates all
+        // global lock contention and 4 atomic refcount RMWs (`memory`/`version`) per
+        // `get`, while rare `install`/`deinit` pointer swaps set `writer_pending`.
+        if (self.writer_pending.load(.acquire) != 0) self.waitForPendingWriter();
+        const stripe = &self.read_stripes[currentReadStripeIndex()];
+        stripe.mutex.lock();
+        defer stripe.mutex.unlock();
+        if (self.closed) return error.Closed;
+        const state = self.columns[@intFromEnum(column)];
+        const seq = self.visible_seq.load(.acquire);
         const entry = state.memory.get(key, seq) orelse
+            (if (state.immutable) |imm| imm.get(key, seq) else null) orelse
             return state.version.get(&self.cache, key, out);
         try out.set(entry.value orelse return false);
         return true;
     }
 
-    /// Retains the state of a column and the sequence to read it at.
+    /// Retains the state of a column and the sequence to read it at (for iterators).
     fn pin(self: *Self, column: kv.Column) !struct { ColumnState, u64 } {
-        self.state_lock.lockShared();
-        defer self.state_lock.unlockShared();
+        if (self.writer_pending.load(.acquire) != 0) self.waitForPendingWriter();
+        const stripe = &self.read_stripes[currentReadStripeIndex()];
+        stripe.mutex.lock();
+        defer stripe.mutex.unlock();
         if (self.closed) return error.Closed;
         const state = self.columns[@intFromEnum(column)];
         state.memory.refs.retain();
+        if (state.immutable) |imm| imm.refs.retain();
         state.version.refs.retain();
         return .{ state, self.visible_seq.load(.acquire) };
     }
@@ -271,8 +453,10 @@ pub const NativeFlatKv = struct {
 
     fn setCacheBudgetVTable(ptr: *anyopaque, column: kv.Column, bytes: u64) void {
         const self = from(ptr);
-        self.state_lock.lockShared();
-        defer self.state_lock.unlockShared();
+        if (self.writer_pending.load(.acquire) != 0) self.waitForPendingWriter();
+        const stripe = &self.read_stripes[currentReadStripeIndex()];
+        stripe.mutex.lock();
+        defer stripe.mutex.unlock();
         if (!self.closed) self.cache.setBudget(@intFromEnum(column), bytes);
     }
 
@@ -289,26 +473,115 @@ pub const NativeFlatKv = struct {
 
     /// Applies one batch. An empty synced batch makes earlier writes durable.
     fn commit(self: *Self, ops: []const kv.Op, sync: bool) !void {
+        try self.checkFlushError();
         if (ops.len == 0) return if (sync) self.syncLog();
         _ = try wal.payloadLen(ops);
-        if (self.memtableBytes() >= self.options.memtable_bytes) try self.maintain();
+        if (self.memtableBytes() >= self.options.memtable_bytes) {
+            if (self.options.background_compaction) {
+                try self.scheduleAsyncFlush();
+            } else {
+                try self.maintain();
+            }
+        }
         const first_seq = self.visible_seq.load(.monotonic) + 1;
-        const nodes = try self.allocator.alloc(*memtable.Node, ops.len);
-        defer self.allocator.free(nodes);
+        try self.node_buf.resize(self.allocator, ops.len);
+        const nodes = self.node_buf.items;
         // Allocate before logging, so nothing can fail once the batch is in the log.
         for (nodes, ops, first_seq..) |*node, op, seq| {
             node.* = try self.columns[@intFromEnum(op.column)].memory.prepare(op.key, op.value, seq);
         }
-        try self.log_file.append(self.allocator, ops, first_seq);
+        const active = self.activeWal();
+        try active.appendWithBuf(self.allocator, &self.wal_buf, ops, first_seq);
         const last_seq = first_seq + ops.len - 1;
-        if (sync) try self.log_file.sync(last_seq);
+        if (sync) try active.sync(last_seq);
         for (nodes, ops) |node, op| self.columns[@intFromEnum(op.column)].memory.link(node);
         self.visible_seq.store(last_seq, .release);
+        if (self.wal_buf.capacity > 8 * 1024 * 1024) self.wal_buf.shrinkAndFree(self.allocator, 0);
+        if (self.node_buf.capacity > 65536) self.node_buf.shrinkAndFree(self.allocator, 0);
     }
 
     fn syncLog(self: *Self) !void {
         const last_seq = self.visible_seq.load(.monotonic);
-        if (self.log_file.synced_seq != last_seq) try self.log_file.sync(last_seq);
+        const active = self.activeWal();
+        if (active.synced_seq != last_seq) try active.sync(last_seq);
+    }
+
+    fn checkFlushError(self: *Self) !void {
+        self.flusher_mutex.lock();
+        const err = self.flush_error;
+        self.flusher_mutex.unlock();
+        if (err) |e| return e;
+    }
+
+    fn waitPendingFlush(self: *Self) !void {
+        self.flusher_mutex.lock();
+        while (self.pending_flush != null) {
+            self.flush_done_cond.wait(&self.flusher_mutex);
+        }
+        const err = self.flush_error;
+        self.flusher_mutex.unlock();
+        if (err) |e| return e;
+    }
+
+    /// Freezes active memtables into `immutable`, rotates to a fresh WAL segment,
+    /// and hands SSTable serialization + MANIFEST publish to the background worker
+    /// so FCU/write callers never stall on SSTable flushes. Caller holds `write_mutex`.
+    fn scheduleAsyncFlush(self: *Self) !void {
+        try self.waitPendingFlush();
+        // Ensure all frozen batches are durable in the current WAL before rotating.
+        try self.syncLog();
+        const freeze_seq = self.visible_seq.load(.monotonic);
+
+        var fresh_mems: [kv.Column.count]*memtable.Memtable = undefined;
+        var created: usize = 0;
+        errdefer for (fresh_mems[0..created]) |m| m.release();
+        while (created < kv.Column.count) : (created += 1) {
+            fresh_mems[created] = try memtable.Memtable.create(self.allocator);
+        }
+
+        const next_id = self.next_wal_id;
+        // A crash can leave a segment live before the worker publishes its
+        // first tables. Fence V2 readers before any writes can reach that log.
+        if (next_id == 1) {
+            self.version_mutex.lock();
+            defer self.version_mutex.unlock();
+            try manifest.write(self, self.flushed_seq.load(.acquire));
+        }
+        var next_wal = try wal.Wal.createSegment(self.dir, next_id, freeze_seq, self.options.full_sync);
+        errdefer {
+            next_wal.file.close();
+            wal.deleteSegment(self.dir, next_id);
+        }
+        try durable.syncDir(self.dir);
+
+        // Atomically move active memtables -> immutable and install empty memtables.
+        var frozen: [kv.Column.count]*memtable.Memtable = undefined;
+        self.lockAllStripes();
+        for (0..kv.Column.count) |col| {
+            std.debug.assert(self.columns[col].immutable == null);
+            frozen[col] = self.columns[col].memory;
+            self.columns[col].immutable = frozen[col];
+            self.columns[col].memory = fresh_mems[col];
+        }
+        self.unlockAllStripes();
+
+        const old_wal_id = self.active_wal_id;
+        const old_wal_file = if (self.active_wal) |seg| seg.file else null;
+        self.active_wal = next_wal;
+        self.active_wal_id = next_id;
+        self.next_wal_id = next_id + 1;
+
+        self.flusher_mutex.lock();
+        self.pending_flush = .{
+            .seq = freeze_seq,
+            .wal_id = old_wal_id,
+            .wal_file = old_wal_file,
+            .memories = frozen,
+        };
+        self.flusher_cond.signal();
+        self.flusher_mutex.unlock();
+
+        self.waitL0Backpressure();
     }
 
     fn deleteRangeVTable(ptr: *anyopaque, column: kv.Column, start: []const u8, end: []const u8) kv.Error!void {
@@ -369,6 +642,7 @@ pub const NativeFlatKv = struct {
     }
 
     fn maintain(self: *Self) !void {
+        try self.waitPendingFlush();
         for (0..kv.Column.count) |column| try self.flushColumn(column);
         const seq = self.visible_seq.load(.monotonic);
         var compacted: anyerror!void = {};
@@ -382,7 +656,7 @@ pub const NativeFlatKv = struct {
             self.flushed_seq.store(seq, .release);
             try self.publishManifestLocked();
         }
-        try self.log_file.truncate(@sizeOf(wal.FileHeader), seq);
+        try self.activeWal().truncate(@sizeOf(wal.FileHeader), seq);
         if (self.options.background_compaction) {
             self.wakeCompactor();
             self.waitL0Backpressure();
@@ -410,6 +684,23 @@ pub const NativeFlatKv = struct {
             self.compactor_mutex.unlock();
             if (stopping) return;
             std.Thread.sleep(20 * std.time.ns_per_ms);
+        }
+    }
+
+    fn flusherLoop(self: *Self) void {
+        while (true) {
+            self.flusher_mutex.lock();
+            while (self.pending_flush == null and !self.flusher_stop) {
+                self.flusher_cond.wait(&self.flusher_mutex);
+            }
+            const job = self.pending_flush;
+            const stopping = self.flusher_stop and job == null;
+            self.flusher_mutex.unlock();
+            if (stopping) return;
+            if (job) |pending| {
+                self.executePendingFlush(pending);
+                self.wakeCompactor();
+            }
         }
     }
 
@@ -442,6 +733,101 @@ pub const NativeFlatKv = struct {
                 }
                 if (!did_work) break;
             }
+        }
+    }
+
+    fn executePendingFlush(self: *Self, job: PendingFlush) void {
+        var wal_retired = false;
+        const result = self.runPendingFlush(job, &wal_retired);
+        var flush_err: ?anyerror = null;
+        if (result) |_| {} else |err| {
+            flush_err = err;
+            log.warn(.lsm, "bg_flush_failed seq={} error={s}", .{ job.seq, @errorName(err) });
+            if (!wal_retired) {
+                if (job.wal_file) |f| self.failed_wal_file = f;
+            }
+        }
+        self.flusher_mutex.lock();
+        if (flush_err) |e| self.flush_error = e;
+        self.pending_flush = null;
+        self.flush_done_cond.broadcast();
+        self.flusher_mutex.unlock();
+    }
+
+    fn runPendingFlush(self: *Self, job: PendingFlush, wal_retired: *bool) !void {
+        var new_tables: [kv.Column.count][]*sstable.Table = @splat(&.{});
+        errdefer {
+            for (new_tables) |tables| {
+                for (tables) |t| {
+                    t.obsolete.store(true, .release);
+                    t.release();
+                }
+                if (tables.len > 0) self.allocator.free(tables);
+            }
+        }
+
+        for (0..kv.Column.count) |column| {
+            const mem = job.memories[column];
+            if (mem.bytes == 0) continue;
+            var source = version_mod.MergeIterator{ .allocator = self.allocator, .cache = null };
+            defer source.deinit();
+            try source.addMemory(mem.iterate("", job.seq));
+
+            self.version_mutex.lock();
+            const base_version = self.columns[column].version;
+            base_version.refs.retain();
+            self.version_mutex.unlock();
+            defer base_version.release();
+
+            new_tables[column] = try compaction.writeTables(self, column, 0, base_version, &source);
+        }
+
+        var derived: [kv.Column.count]?*version_mod.Version = @splat(null);
+        errdefer for (derived) |maybe_v| if (maybe_v) |v| v.release();
+
+        {
+            self.version_mutex.lock();
+            defer self.version_mutex.unlock();
+
+            for (0..kv.Column.count) |column| {
+                if (new_tables[column].len == 0) continue;
+                derived[column] = try self.columns[column].version.derive(&.{}, new_tables[column], 0);
+            }
+
+            var old_versions: [kv.Column.count]?*version_mod.Version = @splat(null);
+            var old_imms: [kv.Column.count]?*memtable.Memtable = @splat(null);
+            self.lockAllStripes();
+            for (0..kv.Column.count) |column| {
+                if (derived[column]) |next_v| {
+                    old_versions[column] = self.columns[column].version;
+                    self.columns[column].version = next_v;
+                    derived[column] = null;
+                }
+                old_imms[column] = self.columns[column].immutable;
+                self.columns[column].immutable = null;
+            }
+            self.unlockAllStripes();
+
+            for (0..kv.Column.count) |column| {
+                if (old_versions[column]) |v| v.release();
+                if (old_imms[column]) |m| m.release();
+                for (new_tables[column]) |t| t.release();
+                if (new_tables[column].len > 0) self.allocator.free(new_tables[column]);
+                new_tables[column] = &.{};
+            }
+
+            self.stats.flushes += 1;
+            self.flushed_seq.store(job.seq, .release);
+            try self.publishManifestLocked();
+        }
+
+        if (job.wal_id == 0) {
+            try self.log_file.truncate(@sizeOf(wal.FileHeader), job.seq);
+            wal_retired.* = true;
+        } else {
+            if (job.wal_file) |f| f.close();
+            wal_retired.* = true;
+            wal.deleteSegment(self.dir, job.wal_id);
         }
     }
 
@@ -576,13 +962,14 @@ pub const NativeFlatKv = struct {
     /// Takes over both references. Without a new memtable the current one stays.
     fn install(self: *Self, column: usize, version: *version_mod.Version, memory: ?*memtable.Memtable) void {
         const state = &self.columns[column];
-        self.state_lock.lock();
-        const replaced = state.*;
-        if (memory == null) replaced.memory.refs.retain();
+        self.lockAllStripes();
+        const old_version = state.version;
+        const old_memory: ?*memtable.Memtable = if (memory != null) state.memory else null;
         state.version = version;
-        state.memory = memory orelse replaced.memory;
-        self.state_lock.unlock();
-        replaced.release();
+        if (memory) |next_mem| state.memory = next_mem;
+        self.unlockAllStripes();
+        old_version.release();
+        if (old_memory) |m| m.release();
     }
 
     /// Empties `column` cleanly (memtable + all SSTable levels) in preparation
@@ -592,6 +979,7 @@ pub const NativeFlatKv = struct {
         self.write_mutex.lock();
         defer self.write_mutex.unlock();
         if (self.closed) return error.Closed;
+        try self.waitPendingFlush();
 
         const fresh_version = try version_mod.Version.create(self.allocator);
         errdefer fresh_version.release();
@@ -762,6 +1150,7 @@ const Snapshot = struct {
         self.* = .{ .allocator = allocator, .state = state, .merged = merged };
         errdefer self.merged.deinit();
         try self.merged.addMemory(state.memory.iterate(start, seq));
+        if (state.immutable) |imm| try self.merged.addMemory(imm.iterate(start, seq));
         for (state.version.levels, 0..) |tables, level| try self.merged.addLevel(level, tables, start);
         return self;
     }

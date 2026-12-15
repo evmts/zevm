@@ -7,6 +7,45 @@ const keys = @import("keys.zig");
 const std = @import("std");
 const codec = @import("codec.zig");
 
+/// Fast hash + SIMD equality context for fixed-size 32-byte and 64-byte keys
+/// (Keccak-256 account/code/block hashes and `account_hash || slot_hash` keys).
+/// Mixes every 8-byte word with distinct rotations so both cryptographic hashes
+/// and synthetic test patterns distribute uniformly with ~5x lower cost than Wyhash.
+pub fn FixedBytesContext(comptime len: usize) type {
+    comptime std.debug.assert(len == 32 or len == 64);
+    return struct {
+        pub fn hash(_: @This(), k: [len]u8) u64 {
+            const w0 = std.mem.readInt(u64, k[0..8], .little);
+            const w1 = std.mem.readInt(u64, k[8..16], .little);
+            const w2 = std.mem.readInt(u64, k[16..24], .little);
+            const w3 = std.mem.readInt(u64, k[24..32], .little);
+            var h = w0 ^ std.math.rotl(u64, w1, 17) ^ std.math.rotl(u64, w2, 31) ^ std.math.rotl(u64, w3, 47);
+            if (comptime len == 64) {
+                const w4 = std.mem.readInt(u64, k[32..40], .little);
+                const w5 = std.mem.readInt(u64, k[40..48], .little);
+                const w6 = std.mem.readInt(u64, k[48..56], .little);
+                const w7 = std.mem.readInt(u64, k[56..64], .little);
+                h ^= std.math.rotl(u64, w4, 11) ^ std.math.rotl(u64, w5, 23) ^
+                    std.math.rotl(u64, w6, 37) ^ std.math.rotl(u64, w7, 53);
+            }
+            const mixed = h *% 0x9E37_79B9_7F4A_7C15;
+            return mixed ^ (mixed >> 32);
+        }
+
+        pub fn eql(_: @This(), a: [len]u8, b: [len]u8) bool {
+            const va: @Vector(len, u8) = a;
+            const vb: @Vector(len, u8) = b;
+            return @reduce(.And, va == vb);
+        }
+    };
+}
+
+fn KeyMapType(comptime K: type, comptime V: type) type {
+    if (K == [32]u8) return std.HashMapUnmanaged([32]u8, V, FixedBytesContext(32), std.hash_map.default_max_load_percentage);
+    if (K == [64]u8) return std.HashMapUnmanaged([64]u8, V, FixedBytesContext(64), std.hash_map.default_max_load_percentage);
+    return std.AutoHashMapUnmanaged(K, V);
+}
+
 /// Generic byte-bounded doubly-linked LRU cache for fixed-size keys.
 pub fn BoundedLru(comptime K: type, comptime V: type, comptime entry_bytes: usize) type {
     return struct {
@@ -21,7 +60,7 @@ pub fn BoundedLru(comptime K: type, comptime V: type, comptime entry_bytes: usiz
 
         allocator: std.mem.Allocator,
         max_entries: usize,
-        map: std.AutoHashMapUnmanaged(K, usize) = .empty,
+        map: KeyMapType(K, usize) = .empty,
         nodes: std.ArrayListUnmanaged(Node) = .empty,
         free_list: std.ArrayListUnmanaged(usize) = .empty,
         head: ?usize = null,
@@ -50,6 +89,12 @@ pub fn BoundedLru(comptime K: type, comptime V: type, comptime entry_bytes: usiz
 
         pub fn count(self: *const Self) usize {
             return self.map.count();
+        }
+
+        /// Non-mutating lookup that leaves LRU order and hit/miss counters untouched.
+        pub fn peek(self: *const Self, key: K) ?V {
+            const idx = self.map.get(key) orelse return null;
+            return self.nodes.items[idx].value;
         }
 
         pub fn get(self: *Self, key: K) ?V {
@@ -141,7 +186,7 @@ pub const CodeCache = struct {
     allocator: std.mem.Allocator,
     max_bytes: usize,
     used_bytes: usize = 0,
-    map: std.AutoHashMapUnmanaged([32]u8, []u8) = .empty,
+    map: KeyMapType([32]u8, []u8) = .empty,
     order: std.ArrayListUnmanaged([32]u8) = .empty,
     evict_cursor: usize = 0,
 

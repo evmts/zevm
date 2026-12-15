@@ -951,9 +951,10 @@ theorem(Theorem(
 
 theorem(Theorem(
     name="lsm_bloom_zero_false_negatives_and_monotonicity",
-    claim="""For ALL 2^64 hash values, ALL 64-bit initial bloom words f0, and ANY extra OR'd bits noise:
-  inserting all 7 probes of `hash` into f0 (giving f1) and OR'ing arbitrary extra keys (f2 = f1 | noise)
-  ALWAYS satisfies mayContainHash(f1, hash) = true AND mayContainHash(f2, hash) = true.""",
+    claim="""For ALL 2^64 hash values, ALL 64-bit initial legacy bloom words f0, and ANY extra OR'd bits noise:
+  inserting all 7 legacy probes of `hash` into f0 (giving f1) and OR'ing arbitrary extra keys (f2 = f1 | noise)
+  ALWAYS satisfies mayContainLegacy(f1, hash) = true AND mayContainLegacy(f2, hash) = true
+  (dispatched by mayContainHash whenever blockedBlockCount(filter) == 0).""",
     logic="QF_BV",
     decls=f"""(declare-const hash U64) (declare-const f0 U64) (declare-const noise U64)
 (define-fun rotr33 ((h U64)) U64 (bvor (bvlshr h {w64(33)}) (bvshl h {w64(31)})))
@@ -967,7 +968,192 @@ theorem(Theorem(
   (let ((f2 (bvor f1 noise)))
     (and (= (bvand f1 (all7 hash)) (all7 hash))
          (= (bvand f2 (all7 hash)) (all7 hash)))))""",
-    sources=src(LSM_BLOOM, "mayContainHash"),
+    sources=src(LSM_BLOOM, "mayContainLegacy", "mayContainHash"),
+))
+
+SIMD_BLOOM_SALTS = (
+    0x47b6137b, 0x44974d91, 0x8824ad5b, 0xa2b7289d,
+    0x705495c7, 0x2df1424b, 0x9efc4947, 0x5c6bfb31,
+)
+
+BLOCKED_BLOOM_SIZE_DEFS = f"""(define-fun BLOCK_BYTES () U64 {w64(32)})
+(define-fun BLOCK_BITS () U64 {w64(256)})
+(define-fun TRAILER_LEN () U64 {w64(8)})
+(define-fun MIN_BLOCKED_LEN () U64 {w64(40)})
+; bloom.zig build: raw_blocks = @max(1, (hashes.len * 10 + 255) / 256)
+(define-fun rawBlocks ((k U64)) U64
+  (let ((q (bvlshr (bvadd (bvmul k {w64(10)}) {w64(255)}) {w64(8)})))
+    (ite (bvuge q {w64(1)}) q {w64(1)})))
+; bloom.zig build: legacy_len = @max(8, hashes.len * 10 / 8 + 1)
+(define-fun legacyLen ((k U64)) U64
+  (let ((c (bvadd (bvlshr (bvmul k {w64(10)}) {w64(3)}) {w64(1)})))
+    (ite (bvuge c {w64(8)}) c {w64(8)})))
+; bloom.zig build: if (num_blocks * 32 + 8 == legacy_len) num_blocks += 1
+(define-fun numBlocks ((k U64)) U64
+  (let ((nb (rawBlocks k)))
+    (ite (= (bvadd (bvmul nb BLOCK_BYTES) TRAILER_LEN) (legacyLen k))
+         (bvadd nb {w64(1)})
+         nb)))
+(define-fun totalLen ((k U64)) U64
+  (bvadd (bvmul (numBlocks k) BLOCK_BYTES) TRAILER_LEN))
+; bloom.zig blockedBlockCount(filter): length >= 40, body_len % 32 == 0, magic trailer matches
+(define-fun blockedCount ((len U64) (mag Bool)) U64
+  (ite (bvult len MIN_BLOCKED_LEN) {w64(0)}
+    (let ((body (bvsub len TRAILER_LEN)))
+      (ite (not (= (bvand body {w64(31)}) {w64(0)})) {w64(0)}
+        (ite (not mag) {w64(0)}
+          (bvlshr body {w64(5)}))))))"""
+
+theorem(Theorem(
+    name="lsm_bloom_blocked_sizing_and_trailer_roundtrip",
+    claim="""For ALL u64 key_count n < 2^56 and ALL 2^64 arbitrary filter byte lengths flen:
+  (1) blockedBlockCount's length guard (< 40) prevents subtraction underflow, and whenever
+      blockedBlockCount(flen, mag_ok) = nb > 0, flen >= 40, mag_ok holds, nb >= 1, and
+      nb * 32 + 8 == flen exactly in unbounded arithmetic;
+  (2) bloom.build(n) allocates num_blocks >= 1 and total_len = num_blocks * 32 + 8 >= 40 bytes
+      without overflow, strictly exceeding legacy_len(n), providing >= 10 * n filter bits,
+      and round-tripping through blockedBlockCount(total_len(n), true) == num_blocks(n)
+      (with n = 0 yielding num_blocks = 1, total_len = 40).""",
+    logic="QF_BV",
+    decls=BLOCKED_BLOOM_SIZE_DEFS + "\n(declare-const n U64)\n(declare-const flen U64)\n(declare-const mag_ok Bool)",
+    hyps=[("n < 2^56", f"(bvult n {w64(1 << 56)})")],
+    goal=f"""(let ((nb_f (blockedCount flen mag_ok))
+      (nb_b (numBlocks n))
+      (tot (totalLen n))
+      (leg (legacyLen n)))
+  (and
+    (=> (bvult flen MIN_BLOCKED_LEN) (= nb_f {w64(0)}))
+    (=> (bvugt nb_f {w64(0)})
+        (and (bvuge flen MIN_BLOCKED_LEN)
+             mag_ok
+             (= (bvadd (bvmul {zext("nb_f", 64, 128)} {w128(32)}) {w128(8)})
+                {zext("flen", 64, 128)})))
+    (= (bvugt (blockedCount flen true) {w64(0)})
+       (and (bvuge flen MIN_BLOCKED_LEN)
+            (= (bvand (bvsub flen TRAILER_LEN) {w64(31)}) {w64(0)})))
+    (bvuge nb_b {w64(1)})
+    (bvuge tot MIN_BLOCKED_LEN)
+    (bvugt tot leg)
+    (= (blockedCount tot true) nb_b)
+    (bvuge (bvmul {zext("nb_b", 64, 128)} {w128(256)})
+           (bvmul {zext("n", 64, 128)} {w128(10)}))
+    (= {zext("tot", 64, 128)}
+       (bvadd (bvmul {zext("nb_b", 64, 128)} {w128(32)}) {w128(8)}))
+    (= (numBlocks {w64(0)}) {w64(1)})
+    (= (totalLen {w64(0)}) MIN_BLOCKED_LEN)))""",
+    sources=src(LSM_BLOOM, "build", "blockedBlockCount"),
+))
+
+SIMD_BLOOM_INVS = tuple(pow(s, -1, 1 << 32) for s in SIMD_BLOOM_SALTS)
+
+SIMD_MASK_LANE_DEFS = "\n".join([
+    f"(define-fun SALT_{i} () (_ BitVec 32) {w32(s)})"
+    for i, s in enumerate(SIMD_BLOOM_SALTS)
+] + [
+    f"(define-fun rawShift_{i} ((h1 (_ BitVec 32))) (_ BitVec 32) (bvlshr (bvmul h1 SALT_{i}) {w32(27)}))"
+    for i in range(8)
+] + [
+    f"(define-fun u5Shift_{i} ((h1 (_ BitVec 32))) (_ BitVec 5) ((_ extract 4 0) (rawShift_{i} h1)))"
+    for i in range(8)
+] + [
+    f"(define-fun laneMask_{i} ((h1 (_ BitVec 32))) (_ BitVec 32) (bvshl {w32(1)} ((_ zero_extend 27) (u5Shift_{i} h1))))"
+    for i in range(8)
+])
+
+SIMD_MASK_INV_DEFS = "\n".join(
+    f"(define-fun INV_{i} () (_ BitVec 32) {w32(inv)})"
+    for i, inv in enumerate(SIMD_BLOOM_INVS)
+)
+
+theorem(Theorem(
+    name="lsm_bloom_simd_mask_eight_single_bit_lanes",
+    claim="""For ALL 2^64 hash values:
+  every one of the 8 SIMD lanes in simdMask(hash) has:
+  (1) shift = ((h1 *% simd_salt[i]) >> 27) < 32 with zero truncation in @truncate to u5,
+  (2) lane_mask = (1 << shift) is nonzero and a power of two (single bit set per lane, 8 bits total),
+  (3) each simd_salt[i] is odd and invertible mod 2^32 ((h1 *% simd_salt[i]) *% inv[i] == h1,
+      so multiplication by each salt is a full bijection on u32).""",
+    logic="QF_BV",
+    decls=SIMD_MASK_LANE_DEFS + "\n" + SIMD_MASK_INV_DEFS + "\n(declare-const hash U64)",
+    hyps=[],
+    goal="(let ((h1 ((_ extract 31 0) hash)))\n  (and\n" + "\n".join(
+        f"    (= ((_ zero_extend 27) (u5Shift_{i} h1)) (rawShift_{i} h1))\n"
+        f"    (bvult (rawShift_{i} h1) {w32(32)})\n"
+        f"    (not (= (laneMask_{i} h1) {w32(0)}))\n"
+        f"    (= (bvand (laneMask_{i} h1) (bvsub (laneMask_{i} h1) {w32(1)})) {w32(0)})\n"
+        f"    (= (bvand SALT_{i} {w32(1)}) {w32(1)})\n"
+        f"    (= (bvmul (bvmul h1 SALT_{i}) INV_{i}) h1)"
+        for i in range(8)
+    ) + "))",
+    sources=src(LSM_BLOOM, "simdMask"),
+))
+
+theorem(Theorem(
+    name="lsm_bloom_blocked_index_and_slice_in_bounds",
+    claim="""For ALL 2^64 hash values and ALL block counts 1 <= num_blocks <= 2^32 + 1
+  (the exact non-overflow domain of u64(h2) * u64(num_blocks), covering every SSTable u32 filter <= 4 GiB
+  and standalone filters up to 128 GiB):
+  (1) h2 = hash >> 32 lies in [0, 2^32 - 1] and (@as(u64, h2) * @as(u64, num_blocks)) never overflows u64,
+  (2) idx = blockIndex(num_blocks, hash) strictly satisfies 0 <= idx < num_blocks (and fits u32 when num_blocks < 2^32),
+  (3) off = idx * 32 never overflows and filter[off..][0..32] lies strictly inside the body [0 .. num_blocks * 32),
+      never overwriting or reading the 8-byte ZEVMBB01 trailer [num_blocks * 32 .. num_blocks * 32 + 8).""",
+    logic="QF_NIA",
+    decls=f"""(declare-const hash Int)
+(declare-const num_blocks Int)
+(define-fun h2 () Int (div hash {1 << 32}))
+(define-fun prod () Int (* h2 num_blocks))
+(define-fun idx () Int (div prod {1 << 32}))
+(define-fun off () Int (* idx 32))
+(define-fun bodyLen () Int (* num_blocks 32))
+(define-fun totalLen () Int (+ bodyLen 8))""",
+    hyps=[
+        ("hash is u64", f"(and (>= hash 0) (<= hash {(1 << 64) - 1}))"),
+        ("1 <= num_blocks <= 2^32 + 1", f"(and (>= num_blocks 1) (<= num_blocks {(1 << 32) + 1}))"),
+    ],
+    goal=f"""(and (>= h2 0) (<= h2 {(1 << 32) - 1})
+     (>= prod 0) (<= prod {(1 << 64) - 1})
+     (>= idx 0) (< idx num_blocks)
+     (<= bodyLen {(1 << 64) - 1}) (<= totalLen {(1 << 64) - 1})
+     (>= off 0) (<= (+ off 32) bodyLen) (< (+ off 32) totalLen)
+     (=> (<= num_blocks {(1 << 32) - 1}) (< idx {1 << 32})))""",
+    sources=src(LSM_BLOOM, "blockIndex", "blockedBlockCount", "mayContainFast", "build"),
+    notes="Upper bound 2^32 + 1 is sharp: at num_blocks = 2^32 + 2 and h2 = 2^32 - 1, "
+          "(2^32 - 1) * (2^32 + 2) = 2^64 + 2^32 - 2 overflows u64. SSTable filters have u32 length, "
+          "bounding num_blocks <= (2^32 - 9) / 32 = 134,217,727 < 2^27.",
+    solver="z3",
+))
+
+theorem(Theorem(
+    name="lsm_bloom_blocked_zero_false_negatives_and_monotonicity",
+    claim="""For ALL 2^64 hash values, ALL 256-bit initial block words w0[0..7], and ANY 256-bit extra OR'd bits noise[0..7]:
+  (1) inserting hash via storeWords(blk, loadWords(blk) | simdMask(hash)) produces w1 passing
+      @reduce(.And, (w1 & mask) == mask) (zero false negatives),
+  (2) OR'ing any additional keys into the block (w2 = w1 | noise) preserves @reduce(.And, (w2 & mask) == mask),
+  (3) probing is monotone in bit-set inclusion (if w0 passes, w0 | noise also passes),
+  (4) an all-zero block ALWAYS returns false (non-triviality),
+  (5) big-endian @byteSwap in loadWords/storeWords is an exact involution across all 8 lanes.""",
+    logic="QF_BV",
+    decls=SIMD_MASK_LANE_DEFS + """
+(declare-const hash U64)
+""" + "\n".join(
+        f"(declare-const w0_{i} (_ BitVec 32)) (declare-const noise_{i} (_ BitVec 32))"
+        for i in range(8)
+    ) + """
+(define-fun bswap32 ((x (_ BitVec 32))) (_ BitVec 32)
+  (concat ((_ extract 7 0) x) ((_ extract 15 8) x) ((_ extract 23 16) x) ((_ extract 31 24) x)))""",
+    hyps=[],
+    goal="(let ((h1 ((_ extract 31 0) hash)))\n"
+         "  (let (" + " ".join(f"(m_{i} (laneMask_{i} h1))" for i in range(8)) + ")\n"
+         "  (let (" + " ".join(f"(w1_{i} (bvor w0_{i} m_{i}))" for i in range(8)) + ")\n"
+         "  (let (" + " ".join(f"(w2_{i} (bvor w1_{i} noise_{i}))" for i in range(8)) + ")\n"
+         "    (and\n"
+         "      (and " + " ".join(f"(= (bvand w1_{i} m_{i}) m_{i})" for i in range(8)) + ")\n"
+         "      (and " + " ".join(f"(= (bvand w2_{i} m_{i}) m_{i})" for i in range(8)) + ")\n"
+         "      (=> (and " + " ".join(f"(= (bvand w0_{i} m_{i}) m_{i})" for i in range(8)) + ")\n"
+         "          (and " + " ".join(f"(= (bvand (bvor w0_{i} noise_{i}) m_{i}) m_{i})" for i in range(8)) + "))\n"
+         "      (not (and " + " ".join(f"(= (bvand {w32(0)} m_{i}) m_{i})" for i in range(8)) + "))\n"
+         "      (and " + " ".join(f"(= (bswap32 (bswap32 w1_{i})) w1_{i})" for i in range(8)) + "))))))",
+    sources=src(LSM_BLOOM, "build", "simdMask", "loadWords", "storeWords", "mayContainFast"),
 ))
 
 theorem(Theorem(
@@ -1517,14 +1703,22 @@ theorem(Theorem(
 
 theorem(Theorem(
     name="lsm_bloom_size_always_at_least_8_bytes",
-    claim="For ALL u64 key_count < 2^56: bloom.build allocates @max(8, key_count * 10 / 8 + 1) >= 8 bytes (64+ bits, never zero).",
+    claim="""For ALL u64 key_count n < 2^56:
+  bloom.build's legacy size formula legacy_len = @max(8, n * 10 / 8 + 1) >= 8 bytes (64+ bits, never zero),
+  AND the actual blocked SIMD filter allocation total_len = num_blocks * 32 + 8 is ALWAYS >= 40 bytes
+  (>= 8 bytes, >= 320 bits, never zero), never overflows u64, and never equals legacy_len.""",
     logic="QF_BV",
-    decls=f"""(declare-const n U64)
-(define-fun filterLen ((k U64)) U64
-  (let ((calc (bvadd (bvlshr (bvmul k {w64(10)}) {w64(3)}) {w64(1)})))
-    (ite (bvuge calc {w64(8)}) calc {w64(8)})))""",
+    decls=BLOCKED_BLOOM_SIZE_DEFS + "\n(declare-const n U64)",
     hyps=[("n < 2^56", f"(bvult n {w64(1 << 56)})")],
-    goal=f"(and (bvuge (filterLen n) {w64(8)}) (bvugt (bvshl (filterLen n) {w64(3)}) {w64(0)}))",
+    goal=f"""(let ((leg (legacyLen n)) (nb (numBlocks n)) (tot (totalLen n)))
+  (and (bvuge leg {w64(8)})
+       (bvugt (bvshl leg {w64(3)}) {w64(0)})
+       (bvuge nb {w64(1)})
+       (bvuge tot {w64(40)})
+       (bvuge tot {w64(8)})
+       (bvugt (bvshl tot {w64(3)}) {w64(0)})
+       (not (= tot leg))
+       (= {zext("tot", 64, 128)} (bvadd (bvmul {zext("nb", 64, 128)} {w128(32)}) {w128(8)}))))""",
     sources=src(LSM_BLOOM, "build"),
 ))
 
@@ -2032,11 +2226,105 @@ theorem(Theorem(
 ))
 
 theorem(Theorem(
+    name="lsm_bloom_dispatch_and_sstable_filter_bounds_safe",
+    claim="""For ALL 2^32 SSTable Footer.filter.len values flen, ALL trailer-match states mag_ok, and ALL 2^64 hashes:
+  let nb = blockedBlockCount(flen, mag_ok) (cached in Table.open as filter_blocked_count and used by
+  Table.getCoveredPrefixed / mayContainFast / mayContainHash):
+  (1) flen = 0 => nb = 0, so both mayContainHash and mayContainFast -> mayContainLegacy hit the empty-filter
+      guard returning true without invoking LegacyProbes.init (which asserts filter.len > 0) or SIMD indexing;
+  (2) nb != 0 => flen >= 40, mag_ok = true, 1 <= nb <= 134,217,727 (< 2^27), blockIndex(nb, hash) never
+      overflows u64 and fits 32-bit usize, and filter[off..][0..32] lies strictly inside [0 .. flen - 8);
+  (3) nb = 0 and flen > 0 => 1 <= flen < 2^60, satisfying LegacyProbes.init's non-empty and non-overflowing
+      `bits = flen * 8` precondition.""",
+    logic="QF_NIA",
+    decls=f"""(declare-const flen Int)
+(declare-const mag_ok Bool)
+(declare-const hash Int)
+(define-fun blockedCount ((len Int) (mag Bool)) Int
+  (ite (< len 40) 0
+    (let ((body (- len 8)))
+      (ite (not (= (mod body 32) 0)) 0
+        (ite (not mag) 0 (div body 32))))))
+(define-fun nb () Int (blockedCount flen mag_ok))
+(define-fun h2 () Int (div hash {1 << 32}))
+(define-fun prod () Int (* h2 nb))
+(define-fun idx () Int (div prod {1 << 32}))
+(define-fun off () Int (* idx 32))""",
+    hyps=[
+        ("Footer.filter.len is u32 and hash is u64", f"(and (>= flen 0) (<= flen {(1 << 32) - 1}) (>= hash 0) (<= hash {MAX64}))"),
+    ],
+    goal=f"""(and
+  (=> (= flen 0) (= nb 0))
+  (=> (not (= nb 0))
+      (and (>= flen 40)
+           mag_ok
+           (>= nb 1)
+           (<= nb {((1 << 32) - 1 - 8) // 32})
+           (>= prod 0) (<= prod {MAX64})
+           (>= idx 0) (< idx nb) (< idx {1 << 32})
+           (= (+ (* nb 32) 8) flen)
+           (>= off 0) (<= (+ off 32) (- flen 8))))
+  (=> (and (= nb 0) (> flen 0))
+      (and (> flen 0) (< flen {1 << 60}) (<= (* flen 8) {MAX64}))))""",
+    sources=src(LSM_BLOOM, "blockedBlockCount", "mayContainFast", "mayContainLegacy", "mayContainHash")
+            + src(LSM_SSTABLE, "open", "getCoveredPrefixed"),
+    solver="z3",
+))
+
+theorem(Theorem(
+    name="lsm_block_prefix8_order_preserving",
+    claim="""For ALL slices a, b of arbitrary u64 lengths la, lb (including empty, < 8 bytes, embedded 0x00,
+  and >= 8 bytes with arbitrary suffix ordering tail_ord in {LT, EQ, GT}):
+  (1) prefix8(a) < prefix8(b) => block.order(a, b) == .lt,
+  (2) prefix8(a) > prefix8(b) => block.order(a, b) == .gt,
+  (3) orderPrefixed(a, prefix8(a), b, prefix8(b)) == block.order(a, b) identically,
+      so Table.open's cached min_prefix/max_prefix and coversPrefixed are bit-exact with block.order.""",
+    logic="QF_BV",
+    decls="""(declare-const la U64) (declare-const lb U64)
+""" + "\n".join(f"(declare-const a{i} (_ BitVec 8)) (declare-const b{i} (_ BitVec 8))" for i in range(8)) + f"""
+(declare-const tail_ord (_ BitVec 2))
+(define-fun ORD_LT () (_ BitVec 2) #b00)
+(define-fun ORD_EQ () (_ BitVec 2) #b01)
+(define-fun ORD_GT () (_ BitVec 2) #b10)
+(define-fun byteOr0 ((x (_ BitVec 8)) (idx U64) (len U64)) (_ BitVec 8)
+  (ite (bvult idx len) x #x00))
+(define-fun pa () U64
+  (concat (byteOr0 a0 {w64(0)} la) (byteOr0 a1 {w64(1)} la) (byteOr0 a2 {w64(2)} la) (byteOr0 a3 {w64(3)} la)
+          (byteOr0 a4 {w64(4)} la) (byteOr0 a5 {w64(5)} la) (byteOr0 a6 {w64(6)} la) (byteOr0 a7 {w64(7)} la)))
+(define-fun pb () U64
+  (concat (byteOr0 b0 {w64(0)} lb) (byteOr0 b1 {w64(1)} lb) (byteOr0 b2 {w64(2)} lb) (byteOr0 b3 {w64(3)} lb)
+          (byteOr0 b4 {w64(4)} lb) (byteOr0 b5 {w64(5)} lb) (byteOr0 b6 {w64(6)} lb) (byteOr0 b7 {w64(7)} lb)))
+(define-fun stepOrd ((idx U64) (ax (_ BitVec 8)) (bx (_ BitVec 8)) (rest (_ BitVec 2))) (_ BitVec 2)
+  (let ((ha (bvult idx la)) (hb (bvult idx lb)))
+    (ite (and (not ha) (not hb)) ORD_EQ
+      (ite (not ha) ORD_LT
+        (ite (not hb) ORD_GT
+          (ite (bvult ax bx) ORD_LT
+            (ite (bvugt ax bx) ORD_GT rest)))))))
+(define-fun after8 () (_ BitVec 2)
+  (ite (and (= la {w64(8)}) (= lb {w64(8)})) ORD_EQ
+    (ite (= la {w64(8)}) ORD_LT
+      (ite (= lb {w64(8)}) ORD_GT tail_ord))))
+(define-fun exactOrd () (_ BitVec 2)
+  (stepOrd {w64(0)} a0 b0 (stepOrd {w64(1)} a1 b1 (stepOrd {w64(2)} a2 b2 (stepOrd {w64(3)} a3 b3
+  (stepOrd {w64(4)} a4 b4 (stepOrd {w64(5)} a5 b5 (stepOrd {w64(6)} a6 b6 (stepOrd {w64(7)} a7 b7 after8)))))))))
+(define-fun prefixedOrd () (_ BitVec 2)
+  (ite (bvult pa pb) ORD_LT (ite (bvugt pa pb) ORD_GT exactOrd)))""",
+    hyps=[("tail_ord in {LT, EQ, GT}", "(bvule tail_ord #b10)")],
+    goal="""(and (= prefixedOrd exactOrd)
+     (=> (bvult pa pb) (= exactOrd ORD_LT))
+     (=> (bvugt pa pb) (= exactOrd ORD_GT)))""",
+    sources=src(LSM_BLOCK, "prefix8", "orderPrefixed") + src(LSM_SSTABLE, "coversPrefixed"),
+))
+
+theorem(Theorem(
     name="lsm_block_seek_bisection_in_bounds_and_terminates",
     claim="""For ALL restart counts c = restarts.len / 4 < 2^62 and loop states 0 <= low < high <= c:
-  mid = low + (high - low) / 2 satisfies low <= mid < high, so `at(mid)` loads restarts[mid*4 .. mid*4+4]
-  within restarts.len; both successor intervals (mid+1, high) and (low, mid) keep low <= high <= c and
-  strictly shrink; and the final `at(low -| 1)` indexes a valid restart whenever c > 0.""",
+  mid = low + (high - low) / 2 satisfies low <= mid < high, so `at(mid)`'s direct slice read
+  restarts[mid*4 ..][0..4] is in bounds without overflow; both successor intervals (mid+1, high) and
+  (low, mid) keep low <= high <= c and strictly shrink; and after the `if (high == 0) return null;`
+  branch guard, the final `at(low -| 1)` indexes a valid restart with `(low -| 1)*4 + 4 <= 4*c`
+  without overflow whenever c > 0.""",
     logic="QF_BV",
     decls=sat_sub_u64("satSub") + """
 (declare-const c U64) (declare-const low U64) (declare-const high U64) (declare-const lowF U64)
@@ -2046,12 +2334,21 @@ theorem(Theorem(
         ("loop state", "(and (bvult low high) (bvule high c))"),
         ("final low after loop", "(bvule lowF c)"),
     ],
-    goal=f"""(and (bvule low mid) (bvult mid high)
-     (bvule (bvadd (bvmul mid {w64(4)}) {w64(4)}) (bvmul c {w64(4)}))
-     (bvule (bvadd mid {w64(1)}) high) (bvult (bvsub high (bvadd mid {w64(1)})) (bvsub high low))
-     (bvule low mid) (bvult (bvsub mid low) (bvsub high low))
-     (=> (bvugt c {w64(0)}) (bvult (satSub lowF {w64(1)}) c)))""",
-    sources=src(LSM_BLOCK, "seek", "at"),
+    goal=f"""(let ((rF (satSub lowF {w64(1)})))
+  (and (bvule low mid) (bvult mid high)
+       (= {zext("(bvadd (bvmul mid #x0000000000000004) #x0000000000000004)", 64, 128)}
+          (bvadd (bvmul {zext("mid", 64, 128)} {w128(4)}) {w128(4)}))
+       (bvule (bvadd (bvmul mid {w64(4)}) {w64(4)}) (bvmul c {w64(4)}))
+       (bvule (bvadd mid {w64(1)}) high) (bvult (bvsub high (bvadd mid {w64(1)})) (bvsub high low))
+       (bvule low mid) (bvult (bvsub mid low) (bvsub high low))
+       (=> (bvugt c {w64(0)})
+           (and (bvult rF c)
+                (= {zext("(bvadd (bvmul rF #x0000000000000004) #x0000000000000004)", 64, 128)}
+                   (bvadd (bvmul {zext("rF", 64, 128)} {w128(4)}) {w128(4)}))
+                (bvule (bvadd (bvmul rF {w64(4)}) {w64(4)}) (bvmul c {w64(4)}))))))""",
+    sources=src(LSM_BLOCK, "seekRestartCursor", "seek", "at"),
+    notes="View.seek, View.lowerBoundEntry, and View.findExact all delegate restart bisection to "
+          "View.seekRestartCursor, which guards `high == 0` before invoking View.at's direct 4-byte read.",
 ))
 
 theorem(Theorem(
