@@ -311,32 +311,45 @@ fn HashMemo(comptime K: type, comptime digest: fn (K) [32]u8) type {
 }
 
 pub const ReadCache = struct {
+    const Page = struct { hashes: [1024][32]u8 align(64) };
+    const empty = [_]u8{0} ** 32;
+    const slot_bytes_per_entry = 144;
+    const entries_per_page = (@sizeOf(Page) + slot_bytes_per_entry - 1) / slot_bytes_per_entry;
     accounts: BoundedLru([32]u8, ?codec.AccountRecord, 192),
-    storage: BoundedLru([64]u8, u256, 144),
+    storage: BoundedLru([64]u8, u256, slot_bytes_per_entry),
     codes: CodeCache,
     addresses: HashMemo([20]u8, keys.accountHash),
     slots: HashMemo(u256, keys.slotHash),
+    // A numeric slot has the same Keccak preimage across all contracts.
+    // Allocate pages on demand so a few layout slots need only one page.
+    pages: [64]?*Page = @splat(null),
+    dense_limit: usize,
+    pages_exhausted: bool = false,
 
     pub fn init(allocator: std.mem.Allocator, total_bytes: usize) ReadCache {
-        // Reserve at most 1/64 of the existing budget, leaving small caches alone.
+        // Reserve at most 1/64 for general hash tables and 1/64 for numeric slots.
         const budget = if (total_bytes < 256 * 1024) 0 else @min(total_bytes / 64, 512 * 1024);
         const addresses = HashMemo([20]u8, keys.accountHash).init(budget / 3);
         const slots = HashMemo(u256, keys.slotHash).init(budget - budget / 3);
         const state_bytes = total_bytes - addresses.reserved() - slots.reserved();
         const acct_bytes = (state_bytes * 25) / 100;
         const slot_bytes = (state_bytes * 60) / 100;
+        const page_charge = entries_per_page * slot_bytes_per_entry;
+        const page_count: usize = @min(64, total_bytes / 64 / page_charge);
         const code_bytes = state_bytes - acct_bytes - slot_bytes;
         return .{
             .addresses = addresses,
             .slots = slots,
             .accounts = BoundedLru([32]u8, ?codec.AccountRecord, 192).init(allocator, acct_bytes),
-            .storage = BoundedLru([64]u8, u256, 144).init(allocator, slot_bytes),
+            .storage = BoundedLru([64]u8, u256, slot_bytes_per_entry).init(allocator, slot_bytes),
+            .dense_limit = page_count * 1024,
             .codes = CodeCache.init(allocator, code_bytes),
         };
     }
 
     pub fn deinit(self: *ReadCache) void {
         self.storage.allocator.free(self.addresses.entries);
+        for (self.pages) |page| if (page) |p| self.storage.allocator.destroy(p);
         self.storage.allocator.free(self.slots.entries);
         self.accounts.deinit();
         self.storage.deinit();
@@ -348,6 +361,32 @@ pub const ReadCache = struct {
     }
 
     pub fn slotHash(self: *ReadCache, slot: u256) [32]u8 {
+        if (slot < self.dense_limit) {
+            const index: usize = @intCast(slot);
+            const page = &self.pages[index / 1024];
+            if (page.* == null) {
+                // Charge a page against unused storage capacity only. Never
+                // evict a live slot or charge for pages that went untouched.
+                if (self.pages_exhausted) return keys.slotHash(slot);
+                if (self.storage.max_entries - self.storage.count() < entries_per_page)
+                    return self.slots.get(self.storage.allocator, slot);
+                const fresh = self.storage.allocator.create(Page) catch {
+                    // Keep warm pages. Avoid retries and a larger memo allocation under OOM.
+                    self.pages_exhausted = true;
+                    return keys.slotHash(slot);
+                };
+                @memset(&fresh.hashes, empty);
+                self.storage.max_entries -= entries_per_page;
+                page.* = fresh;
+            }
+            const entry = &page.*.?.hashes[index % 1024];
+            // A zero digest is a miss even if previously computed. Rehashing
+            // in that case returns the same value without a separate tag.
+            if (!std.mem.eql(u8, entry, &empty)) return entry.*;
+            const hash = keys.slotHash(slot);
+            entry.* = hash;
+            return hash;
+        }
         return self.slots.get(self.storage.allocator, slot);
     }
 
@@ -561,4 +600,95 @@ test "BoundedLru replaces full slots and refills after clear without allocating"
     try std.testing.expectEqual(@as(usize, 256), cache.count());
     try std.testing.expectEqual(@as(u64, 42), cache.get(42).?);
     try std.testing.expect(!failing.has_induced_failure);
+}
+
+test "slot hash table compares full width keys at and beyond its limit" {
+    const alloc = std.testing.allocator;
+    for ([_]usize{ 0, 1024 * 1024, 64 * 1024 * 1024, 512 * 1024 * 1024 }) |budget| {
+        var cache = ReadCache.init(alloc, budget);
+        defer cache.deinit();
+        const limit = cache.dense_limit;
+        try std.testing.expectEqual(@as(usize, 32768), @sizeOf(ReadCache.Page));
+        try std.testing.expectEqual(budget >= 64 * 1024 * 1024, limit > 0);
+        try std.testing.expect(limit * 32 <= budget / 64);
+        const before = cache.storage.max_entries * 144 + cache.accounts.max_entries * 192 +
+            cache.codes.max_bytes + cache.slots.reserved() + cache.addresses.reserved();
+        try std.testing.expect(before <= budget);
+        for ([_]u256{ limit, 0, 1023, 1024, limit -| 1, @as(u256, 1) << 248, 0, std.math.maxInt(u256), limit -| 1 }) |slot| {
+            try std.testing.expectEqual(keys.slotHash(slot), cache.slotHash(slot));
+            cache.clear();
+        }
+        try std.testing.expect((cache.pages[0] != null) == (limit != 0));
+        if (limit != 0) {
+            try std.testing.expect(cache.pages[1] != null);
+            try std.testing.expect(cache.pages[2] == null);
+            try std.testing.expect(cache.pages[limit / 1024 - 1] != null);
+            try std.testing.expectEqual(keys.slotHash(0), cache.pages[0].?.hashes[0]);
+        }
+    }
+}
+
+test "slot hash table allocation failure falls back to ordinary hashing" {
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
+    var cache = ReadCache.init(failing.allocator(), 64 * 1024 * 1024);
+    defer cache.deinit();
+    const capacity = cache.slots.capacity;
+    for (0..32) |i| try std.testing.expectEqual(keys.slotHash(i), cache.slotHash(i));
+    try std.testing.expect(cache.pages_exhausted);
+    try std.testing.expectEqual(capacity, cache.slots.capacity);
+    try std.testing.expect(failing.has_induced_failure);
+    try std.testing.expect(cache.pages[0] == null);
+}
+
+test "a failed page allocation leaves populated pages and the general memo usable" {
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+    var cache = ReadCache.init(failing.allocator(), 64 * 1024 * 1024);
+    defer cache.deinit();
+    const high = @as(u256, 1) << 192;
+    try std.testing.expectEqual(keys.slotHash(high), cache.slotHash(high));
+    try std.testing.expectEqual(keys.slotHash(0), cache.slotHash(0));
+    const allocated = failing.alloc_index;
+    failing.fail_index = allocated;
+    try std.testing.expectEqual(keys.slotHash(1024), cache.slotHash(1024));
+    try std.testing.expect(failing.has_induced_failure);
+    failing.fail_index = std.math.maxInt(usize);
+    for ([_]u256{ 1, 1024, 2048, high, 0 }) |slot| {
+        try std.testing.expectEqual(keys.slotHash(slot), cache.slotHash(slot));
+    }
+    try std.testing.expectEqual(allocated, failing.alloc_index);
+    try std.testing.expectEqual(keys.slotHash(1), cache.pages[0].?.hashes[1]);
+    try std.testing.expect(cache.pages[1] == null);
+}
+
+test "slot hash pages do not shrink a full storage cache or evict live slots" {
+    var cache = ReadCache.init(std.testing.allocator, 64 * 1024 * 1024);
+    defer cache.deinit();
+    const original = cache.storage.max_entries;
+    const high = std.math.maxInt(u256);
+    try std.testing.expectEqual(keys.slotHash(high), cache.slotHash(high));
+    try std.testing.expectEqual(original, cache.storage.max_entries);
+    try std.testing.expectEqual(keys.slotHash(0), cache.slotHash(0));
+    try std.testing.expectEqual(original - ReadCache.entries_per_page, cache.storage.max_entries);
+    cache.storage.max_entries = ReadCache.entries_per_page;
+    const key = [_]u8{0x55} ** 64;
+    try cache.storage.put(key, 7);
+    try std.testing.expectEqual(keys.slotHash(1024), cache.slotHash(1024));
+    try std.testing.expect(cache.pages[1] == null);
+    try std.testing.expectEqual(@as(u256, 7), cache.storage.get(key).?);
+    try std.testing.expectEqual(ReadCache.entries_per_page, cache.storage.max_entries);
+}
+
+test "exactly enough free entries for a hash page leaves the LRU able to evict" {
+    var cache = ReadCache.init(std.testing.allocator, 64 * 1024 * 1024);
+    defer cache.deinit();
+    cache.storage.max_entries = ReadCache.entries_per_page + 1;
+    const a = [_]u8{1} ** 64;
+    const b = [_]u8{2} ** 64;
+    try cache.storage.put(a, 1);
+    try std.testing.expectEqual(keys.slotHash(0), cache.slotHash(0));
+    try std.testing.expectEqual(@as(usize, 1), cache.storage.max_entries);
+    try std.testing.expectEqual(@as(u256, 1), cache.storage.peek(a).?);
+    try cache.storage.put(b, 2);
+    try std.testing.expect(cache.storage.peek(a) == null);
+    try std.testing.expectEqual(@as(u256, 2), cache.storage.peek(b).?);
 }
