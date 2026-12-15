@@ -406,3 +406,38 @@ test "FlatDb.flushTo refreshes ReadCache in place and preserves accounts cache a
     try std.testing.expectEqual(@as(u256, 0), try db.getStorageByHash(h2, ah1, keys.slotHash(1)));
     try std.testing.expectEqual(@as(u256, 99), try db.getStorageByHash(h2, ah1, keys.slotHash(2)));
 }
+
+test "FlatDb partial flush preserves indexed writes and wipe barriers through reopen" {
+    const a = std.testing.allocator;
+    var mem = kv_mod.MemKv.init(a);
+    defer mem.deinit();
+    var db = try FlatDb.open(a, mem.backend(), .{ .cache_bytes = 4096 });
+    defer db.deinit();
+    const alice = [_]u8{0xab} ** 20;
+    const ah = keys.accountHash(alice);
+    var hashes: [13][32]u8 = undefined;
+    hashes[0] = db.persistedMarker().hash;
+    for (1..hashes.len) |i| {
+        hashes[i] = @splat(@intCast(i));
+        var layer = layer_mod.BlockLayer.init(a, i, hashes[i], hashes[i - 1], hashes[i]);
+        errdefer layer.deinit();
+        if (i == 2) try layer.putStorage(keys.storageKeyFromRaw(alice, 7), 11);
+        if (i == 8) {
+            try layer.markStorageWiped(ah);
+            try layer.putStorage(keys.storageKeyFromRaw(alice, 8), 22);
+        }
+        try layer.putAccount(ah, .{ .nonce = i });
+        try db.pushLayer(layer);
+    }
+    for ([_]usize{ 5, 8, 12 }) |height| {
+        try db.flushTo(hashes[height], true);
+        try std.testing.expectEqual(@as(u256, 0), try db.getStorage(hashes[12], alice, 7));
+        try std.testing.expectEqual(@as(u256, 22), try db.getStorage(hashes[12], alice, 8));
+        try std.testing.expectEqual(@as(u64, 12), (try db.getAccount(hashes[12], alice)).?.nonce);
+        var reopened = try FlatDb.open(a, mem.backend(), .{});
+        defer reopened.deinit();
+        try std.testing.expectEqual(@as(u256, if (height < 8) 11 else 0), try reopened.getStorage(hashes[height], alice, 7));
+        try std.testing.expectEqual(@as(u256, if (height < 8) 0 else 22), try reopened.getStorage(hashes[height], alice, 8));
+        try std.testing.expectEqual(@as(u64, height), (try reopened.getAccount(hashes[height], alice)).?.nonce);
+    }
+}
