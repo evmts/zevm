@@ -750,8 +750,8 @@ test "HostDatabase keeps colliding slot hashes distinct through growth, undo and
     }
     db.resetForTx(adapter.hostInterface(), .PRAGUE, target, &.{});
     try db.set_storage(target.bytes, x, 21);
-    for (0..1024) |i| try db.set_storage(target.bytes, i, i + 1);
     try db.set_storage(target.bytes, y, 42);
+    for (0..1024) |i| try db.set_storage(target.bytes, i, i + 1);
     const snap = try db.create_snapshot();
     try db.set_storage(target.bytes, y, 0);
     try db.set_storage(target.bytes, x, 87);
@@ -762,6 +762,15 @@ test "HostDatabase keeps colliding slot hashes distinct through growth, undo and
     try sm.setStorage(target, x, 101);
     try sm.setStorage(target, y, 202);
     db.resetForTx(adapter.hostInterface(), .PRAGUE, target, &.{});
+    // Both keys are absent from the recycled map. Undoing their first
+    // writes after a clear must remove them so we reload the host values.
+    const clear = try db.create_snapshot();
+    try db.clear_account_storage(target.bytes);
+    try db.set_storage(target.bytes, x, 7);
+    try db.set_storage(target.bytes, y, 9);
+    try std.testing.expectEqual(@as(u256, 7), try db.get_storage(target.bytes, x));
+    try std.testing.expectEqual(@as(u256, 9), try db.get_storage(target.bytes, y));
+    try db.revert_to_snapshot(clear);
     try std.testing.expectEqual(@as(u256, 202), try db.get_storage(target.bytes, y));
     try std.testing.expectEqual(@as(u256, 101), try db.get_storage(target.bytes, x));
 }
