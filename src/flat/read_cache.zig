@@ -3,6 +3,7 @@
 //! Pure OS-free module (`std.Thread` forbidden). Caches both hits and negative
 //! lookups (`null` account / `0` slot) to avoid repeated KV probes on cold reads,
 //! strictly evicting least-recently-used entries once `used_bytes > max_bytes`.
+const keys = @import("keys.zig");
 const std = @import("std");
 const codec = @import("codec.zig");
 
@@ -39,27 +40,36 @@ pub fn FixedBytesContext(comptime len: usize) type {
     };
 }
 
+fn KeyContext(comptime K: type) type {
+    if (K == [32]u8) return FixedBytesContext(32);
+    if (K == [64]u8) return FixedBytesContext(64);
+    return std.hash_map.AutoContext(K);
+}
+
 fn KeyMapType(comptime K: type, comptime V: type) type {
-    if (K == [32]u8) return std.HashMapUnmanaged([32]u8, V, FixedBytesContext(32), std.hash_map.default_max_load_percentage);
-    if (K == [64]u8) return std.HashMapUnmanaged([64]u8, V, FixedBytesContext(64), std.hash_map.default_max_load_percentage);
-    return std.AutoHashMapUnmanaged(K, V);
+    return std.HashMapUnmanaged(K, V, KeyContext(K), std.hash_map.default_max_load_percentage);
 }
 
 /// Generic byte-bounded doubly-linked LRU cache for fixed-size keys.
 pub fn BoundedLru(comptime K: type, comptime V: type, comptime entry_bytes: usize) type {
     return struct {
+        const end = std.math.maxInt(usize);
+        const ctx = KeyContext(K){};
         const Self = @This();
         const Node = struct {
             key: K,
             value: V,
             prev: ?usize = null,
             next: ?usize = null,
+            bucket_next: usize = end,
             live: bool = false,
         };
 
         allocator: std.mem.Allocator,
         max_entries: usize,
-        map: KeyMapType(K, usize) = .empty,
+        // Each power-of-two bucket heads a chain of node indices. Keys live
+        // only in nodes. Removing an entry unlinks it without leaving a tombstone.
+        buckets: []usize = &.{},
         nodes: std.ArrayListUnmanaged(Node) = .empty,
         free_list: std.ArrayListUnmanaged(usize) = .empty,
         head: ?usize = null,
@@ -73,13 +83,13 @@ pub fn BoundedLru(comptime K: type, comptime V: type, comptime entry_bytes: usiz
         }
 
         pub fn deinit(self: *Self) void {
-            self.map.deinit(self.allocator);
+            self.allocator.free(self.buckets);
             self.nodes.deinit(self.allocator);
             self.free_list.deinit(self.allocator);
         }
 
         pub fn clear(self: *Self) void {
-            self.map.clearRetainingCapacity();
+            @memset(self.buckets, end);
             self.nodes.clearRetainingCapacity();
             self.free_list.clearRetainingCapacity();
             self.head = null;
@@ -87,17 +97,53 @@ pub fn BoundedLru(comptime K: type, comptime V: type, comptime entry_bytes: usiz
         }
 
         pub fn count(self: *const Self) usize {
-            return self.map.count();
+            return self.nodes.items.len - self.free_list.items.len;
+        }
+
+        fn bucket(self: *const Self, key: K) usize {
+            return @as(usize, @truncate(ctx.hash(key))) & (self.buckets.len - 1);
+        }
+
+        fn find(self: *const Self, key: K) ?usize {
+            if (self.buckets.len == 0) return null;
+            var idx = self.buckets[self.bucket(key)];
+            while (idx != end) {
+                const node = &self.nodes.items[idx];
+                if (ctx.eql(node.key, key)) return idx;
+                idx = node.bucket_next;
+            }
+            return null;
+        }
+
+        fn indexNode(self: *Self, idx: usize) void {
+            const node = &self.nodes.items[idx];
+            const top = &self.buckets[self.bucket(node.key)];
+            node.bucket_next = top.*;
+            top.* = idx;
+        }
+
+        // Keep the average chain length at most 1/2. Only initial growth
+        // rebuilds the index. Replacing an evicted entry never grows it.
+        fn growIndex(self: *Self) !void {
+            if (self.count() < self.buckets.len / 2) return;
+            const size = std.math.mul(usize, @max(self.buckets.len, 4), 2) catch return error.OutOfMemory;
+            const replacement = try self.allocator.alloc(usize, size);
+            @memset(replacement, end);
+            self.allocator.free(self.buckets);
+            self.buckets = replacement;
+            for (self.nodes.items, 0..) |node, idx| {
+                if (node.live) self.indexNode(idx);
+            }
         }
 
         /// Non-mutating lookup that leaves LRU order and hit/miss counters untouched.
         pub fn peek(self: *const Self, key: K) ?V {
-            const idx = self.map.get(key) orelse return null;
+            const idx = self.find(key) orelse return null;
             return self.nodes.items[idx].value;
         }
 
         pub fn get(self: *Self, key: K) ?V {
-            const idx = self.map.get(key) orelse {
+            const idx = self.find(key) orelse {
                 self.misses += 1;
                 return null;
             };
@@ -108,53 +154,43 @@ pub fn BoundedLru(comptime K: type, comptime V: type, comptime entry_bytes: usiz
 
         pub fn put(self: *Self, key: K, value: V) !void {
             if (self.max_entries == 0) return;
-            if (self.map.get(key)) |idx| {
+            if (self.find(key)) |idx| {
                 self.nodes.items[idx].value = value;
                 self.moveToFront(idx);
                 return;
             }
-            // Keep room for every slot so invalidate/evict never drop a freed one.
-            try self.free_list.ensureTotalCapacity(self.allocator, self.nodes.items.len + 1);
-            while (self.map.count() >= self.max_entries) {
-                self.evictTail();
+            if (self.count() == self.max_entries) {
+                self.remove(self.tail.?);
             }
-            const idx = try self.allocSlot();
+            try self.growIndex();
+            const idx = self.free_list.pop() orelse blk: {
+                // Reserve a free-list entry per node before publishing it.
+                // Invalidation and eviction must never need an allocation.
+                const next = self.nodes.items.len;
+                try self.free_list.ensureTotalCapacity(self.allocator, next + 1);
+                try self.nodes.append(self.allocator, undefined);
+                break :blk next;
+            };
             self.nodes.items[idx] = .{ .key = key, .value = value, .live = true };
-            errdefer {
-                self.nodes.items[idx].live = false;
-                if (self.free_list.items.len < self.free_list.capacity) {
-                    self.free_list.appendAssumeCapacity(idx);
-                }
-            }
-            try self.map.put(self.allocator, key, idx);
+            self.indexNode(idx);
             self.attachFront(idx);
         }
 
         pub fn invalidate(self: *Self, key: K) void {
-            const removed = self.map.fetchRemove(key) orelse return;
-            self.unlink(removed.value);
-            self.nodes.items[removed.value].live = false;
-            if (self.free_list.items.len < self.free_list.capacity) {
-                self.free_list.appendAssumeCapacity(removed.value);
+            if (self.find(key)) |idx| self.remove(idx);
+        }
+
+        fn remove(self: *Self, idx: usize) void {
+            const node = &self.nodes.items[idx];
+            var link = &self.buckets[self.bucket(node.key)];
+            while (link.* != idx) {
+                std.debug.assert(link.* != end);
+                link = &self.nodes.items[link.*].bucket_next;
             }
-        }
-
-        fn allocSlot(self: *Self) !usize {
-            if (self.free_list.pop()) |idx| return idx;
-            const idx = self.nodes.items.len;
-            try self.nodes.append(self.allocator, undefined);
-            return idx;
-        }
-
-        fn evictTail(self: *Self) void {
-            const idx = self.tail orelse return;
-            const key = self.nodes.items[idx].key;
-            _ = self.map.remove(key);
+            link.* = node.bucket_next;
             self.unlink(idx);
-            self.nodes.items[idx].live = false;
-            if (self.free_list.items.len < self.free_list.capacity) {
-                self.free_list.appendAssumeCapacity(idx);
-            }
+            node.live = false;
+            self.free_list.appendAssumeCapacity(idx);
         }
 
         fn moveToFront(self: *Self, idx: usize) void {
@@ -233,16 +269,66 @@ pub const CodeCache = struct {
     }
 };
 
+/// Per-FlatDb, like the state LRUs. Only the serialized read path mutates
+/// these tables. Pure hashes stay valid across clears, wipes and reorgs.
+fn HashMemo(comptime K: type, comptime digest: fn (K) [32]u8) type {
+    return struct {
+        const Entry = struct {
+            key: K = undefined,
+            hash: [32]u8 = undefined,
+            valid: bool = false,
+        };
+
+        entries: []Entry = &.{},
+        capacity: usize,
+
+        fn init(bytes: usize) @This() {
+            const n = bytes / @sizeOf(Entry);
+            return .{ .capacity = if (n == 0) 0 else std.math.floorPowerOfTwo(usize, n) };
+        }
+
+        fn reserved(self: @This()) usize {
+            return self.capacity * @sizeOf(Entry);
+        }
+
+        fn get(self: *@This(), allocator: std.mem.Allocator, key: K) [32]u8 {
+            if (self.capacity == 0) return digest(key);
+            if (self.entries.len == 0) {
+                self.entries = allocator.alloc(Entry, self.capacity) catch {
+                    self.capacity = 0;
+                    return digest(key);
+                };
+                @memset(self.entries, .{});
+            }
+            const index = std.hash.Wyhash.hash(0, std.mem.asBytes(&key)) & (self.capacity - 1);
+            const entry = &self.entries[@intCast(index)];
+            if (entry.valid and std.meta.eql(entry.key, key)) return entry.hash;
+            const hash = digest(key);
+            entry.* = .{ .key = key, .hash = hash, .valid = true };
+            return hash;
+        }
+    };
+}
+
 pub const ReadCache = struct {
     accounts: BoundedLru([32]u8, ?codec.AccountRecord, 192),
     storage: BoundedLru([64]u8, u256, 144),
     codes: CodeCache,
+    addresses: HashMemo([20]u8, keys.accountHash),
+    slots: HashMemo(u256, keys.slotHash),
 
     pub fn init(allocator: std.mem.Allocator, total_bytes: usize) ReadCache {
-        const acct_bytes = (total_bytes * 25) / 100;
-        const slot_bytes = (total_bytes * 60) / 100;
-        const code_bytes = total_bytes - acct_bytes - slot_bytes;
+        // Reserve at most 1/64 of the existing budget, leaving small caches alone.
+        const budget = if (total_bytes < 256 * 1024) 0 else @min(total_bytes / 64, 512 * 1024);
+        const addresses = HashMemo([20]u8, keys.accountHash).init(budget / 3);
+        const slots = HashMemo(u256, keys.slotHash).init(budget - budget / 3);
+        const state_bytes = total_bytes - addresses.reserved() - slots.reserved();
+        const acct_bytes = (state_bytes * 25) / 100;
+        const slot_bytes = (state_bytes * 60) / 100;
+        const code_bytes = state_bytes - acct_bytes - slot_bytes;
         return .{
+            .addresses = addresses,
+            .slots = slots,
             .accounts = BoundedLru([32]u8, ?codec.AccountRecord, 192).init(allocator, acct_bytes),
             .storage = BoundedLru([64]u8, u256, 144).init(allocator, slot_bytes),
             .codes = CodeCache.init(allocator, code_bytes),
@@ -250,9 +336,19 @@ pub const ReadCache = struct {
     }
 
     pub fn deinit(self: *ReadCache) void {
+        self.storage.allocator.free(self.addresses.entries);
+        self.storage.allocator.free(self.slots.entries);
         self.accounts.deinit();
         self.storage.deinit();
         self.codes.deinit();
+    }
+
+    pub fn accountHash(self: *ReadCache, address: [20]u8) [32]u8 {
+        return self.addresses.get(self.storage.allocator, address);
+    }
+
+    pub fn slotHash(self: *ReadCache, slot: u256) [32]u8 {
+        return self.slots.get(self.storage.allocator, slot);
     }
 
     pub fn clear(self: *ReadCache) void {
@@ -321,4 +417,148 @@ test "memaudit: BoundedLru reuses invalidated slots instead of growing" {
         for (0..64) |key| lru.invalidate(key);
     }
     try std.testing.expect(lru.nodes.items.len <= 64);
+}
+
+test "ReadCache checks full hash preimages on collision and across clears" {
+    const budget = 64 * 1024 * 1024;
+    var cache = ReadCache.init(std.testing.allocator, budget);
+    defer cache.deinit();
+    try std.testing.expect(cache.addresses.reserved() + cache.slots.reserved() <= budget / 64);
+    try std.testing.expectEqual(@as(usize, 0), cache.addresses.entries.len);
+    cache.addresses.capacity = 1;
+    cache.slots.capacity = 1;
+    for ([_]u8{ 0, 1, 1, 0, 255, 0 }) |i| {
+        var addr = [_]u8{0} ** 20;
+        addr[19] = i;
+        const slot = @as(u256, i) << 248;
+        try std.testing.expectEqual(keys.accountHash(addr), cache.accountHash(addr));
+        try std.testing.expectEqual(keys.slotHash(slot), cache.slotHash(slot));
+        cache.clear();
+    }
+    try std.testing.expectEqual(@as(usize, 1), cache.slots.entries.len);
+    try std.testing.expectEqual(@as(usize, 1), cache.addresses.entries.len);
+}
+
+test "ReadCache computes hashes directly for small budgets and allocation failure" {
+    for ([_]usize{ 0, 4096, 256 * 1024 }) |budget| {
+        var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
+        var cache = ReadCache.init(failing.allocator(), budget);
+        defer cache.deinit();
+        const addr = [_]u8{0xfa} ** 20;
+        try std.testing.expectEqual(keys.accountHash(addr), cache.accountHash(addr));
+        try std.testing.expectEqual(keys.slotHash(42), cache.slotHash(42));
+        try std.testing.expectEqual(budget >= 256 * 1024, failing.has_induced_failure);
+        try std.testing.expectEqual(@as(usize, 0), cache.addresses.capacity + cache.slots.capacity);
+    }
+}
+
+test "BoundedLru fills misses, updates hits and recycles evicted slots" {
+    const allocator = std.testing.allocator;
+    var cache = BoundedLru(u64, ?u64, 16).init(allocator, 32);
+    defer cache.deinit();
+    try std.testing.expect(cache.get(1) == null);
+    try cache.put(1, null);
+    try std.testing.expect(cache.get(1).? == null);
+    try cache.put(2, 22);
+    try cache.put(1, 11);
+    try std.testing.expect(cache.get(3) == null);
+    try cache.put(3, 33);
+    try std.testing.expectEqual(@as(usize, 2), cache.count());
+    try std.testing.expect(cache.get(2) == null);
+    try std.testing.expectEqual(@as(u64, 11), cache.get(1).?.?);
+    try std.testing.expectEqual(@as(u64, 33), cache.get(3).?.?);
+    cache.invalidate(1);
+    try cache.put(1, 44);
+    try std.testing.expectEqual(@as(u64, 44), cache.get(1).?.?);
+    try std.testing.expectEqual(@as(usize, 2), cache.nodes.items.len);
+
+    var disabled = BoundedLru(u64, u64, 16).init(allocator, 0);
+    defer disabled.deinit();
+    try disabled.put(1, 0);
+    try std.testing.expectEqual(@as(usize, 0), disabled.count());
+}
+
+test "BoundedLru index growth preserves live keys and eviction order across repeated churn" {
+    inline for (.{ 32, 64 }) |len| {
+        var cache = BoundedLru([len]u8, usize, 128).init(std.testing.allocator, 128 * 8);
+        defer cache.deinit();
+        var sample_keys: [128][len]u8 = undefined;
+        var prng = std.Random.DefaultPrng.init(731);
+        for (&sample_keys) |*key| prng.random().bytes(key);
+        for (sample_keys, 0..) |key, i| {
+            try std.testing.expect(cache.get(key) == null);
+            try cache.put(key, i);
+            if (i >= 8) try std.testing.expect(cache.peek(sample_keys[i - 8]) == null);
+            for (i -| 7..i + 1) |j| try std.testing.expectEqual(j, cache.peek(sample_keys[j]).?);
+        }
+        for (sample_keys[120..]) |key| cache.invalidate(key);
+        try std.testing.expectEqual(@as(usize, 0), cache.count());
+        try std.testing.expectEqual(@as(usize, 8), cache.free_list.items.len);
+        try cache.put(sample_keys[0], 42);
+        cache.clear();
+
+        try std.testing.expect(cache.peek(sample_keys[0]) == null);
+    }
+}
+
+test "BoundedLru unlinks colliding entries independently of LRU order" {
+    var cache = BoundedLru(u64, u64, 16).init(std.testing.allocator, 4 * 16);
+    defer cache.deinit();
+    try cache.put(0, 0);
+    var colliding = [_]u64{0} ** 6;
+    var n: usize = 1;
+    for (1..1024) |i| {
+        if (cache.bucket(i) != cache.bucket(0)) continue;
+        colliding[n] = i;
+        n += 1;
+        if (n == colliding.len) break;
+    }
+    try std.testing.expectEqual(colliding.len, n);
+    for (colliding[1..4]) |k| try cache.put(k, k);
+    _ = cache.get(0);
+    try cache.put(colliding[4], 42);
+    try std.testing.expect(cache.peek(colliding[1]) == null);
+    cache.invalidate(colliding[4]);
+    cache.invalidate(0);
+    try cache.put(colliding[5], 55);
+    try std.testing.expectEqual(@as(usize, 3), cache.count());
+    for (colliding[2..4]) |k| try std.testing.expectEqual(k, cache.get(k).?);
+    try std.testing.expectEqual(@as(u64, 55), cache.get(colliding[5]).?);
+}
+
+fn growLruForTest(allocator: std.mem.Allocator) !void {
+    var cache = BoundedLru(u64, u64, 16).init(allocator, 16 * 32);
+    defer cache.deinit();
+    for (0..32) |i| {
+        cache.put(i, i) catch |err| {
+            try std.testing.expectEqual(i, cache.count());
+            for (0..i) |j| try std.testing.expectEqual(j, cache.peek(j).?);
+            return err;
+        };
+    }
+    for (0..32) |i| cache.invalidate(i);
+    try std.testing.expectEqual(@as(usize, 0), cache.count());
+}
+
+test "BoundedLru preserves existing entries on every growth allocation failure" {
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, growLruForTest, .{});
+}
+
+test "BoundedLru replaces full slots and refills after clear without allocating" {
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+    var cache = BoundedLru(u64, u64, 16).init(failing.allocator(), 16 * 256);
+    defer cache.deinit();
+    for (0..256) |i| try cache.put(i, i);
+    const capacity = cache.buckets.len;
+    failing.fail_index = failing.alloc_index;
+    for (256..2048) |i| {
+        try cache.put(i, i);
+        try std.testing.expect(cache.peek(i - 256) == null);
+        try std.testing.expectEqual(capacity, cache.buckets.len);
+    }
+    cache.clear();
+    for (0..256) |i| try cache.put(i, i);
+    try std.testing.expectEqual(@as(usize, 256), cache.count());
+    try std.testing.expectEqual(@as(u64, 42), cache.get(42).?);
+    try std.testing.expect(!failing.has_induced_failure);
 }
