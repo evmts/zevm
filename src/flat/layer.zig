@@ -105,6 +105,11 @@ pub const BlockLayer = struct {
         try putTrieNode(self.allocator, &self.trie_accounts, key, value, &self.approx_bytes);
     }
 
+    /// Reserve map space without taking ownership of any paths or values.
+    pub fn reserveTrieStorage(self: *BlockLayer, additional: u32) !void {
+        try self.trie_storage.ensureUnusedCapacity(self.allocator, additional);
+    }
+
     pub fn putTrieStorage(self: *BlockLayer, key: []const u8, value: ?[]const u8) !void {
         try putTrieNode(self.allocator, &self.trie_storage, key, value, &self.approx_bytes);
     }
@@ -129,7 +134,7 @@ pub const BlockLayer = struct {
         }
         const owned_key = try allocator.dupe(u8, key);
         errdefer allocator.free(owned_key);
-        try map.put(allocator, owned_key, owned_val);
+        try map.putNoClobber(allocator, owned_key, owned_val);
         approx_bytes.* += 32 + owned_key.len + (if (owned_val) |v| v.len else 0);
     }
 
@@ -166,4 +171,30 @@ test "BlockLayer stores flat diffs, wipes, code, and trie nodes without leaks" {
     try std.testing.expectEqualStrings("node-v2", layer.trie_accounts.get("p1").?.?);
     try std.testing.expect(layer.trie_storage.get("sp1").? == null);
     try std.testing.expect(layer.approx_bytes > 0);
+}
+
+test "BlockLayer reserved trie storage owns paths, replaces values and accounts for tombstones" {
+    var layer = BlockLayer.init(std.testing.allocator, 1, @splat(1), @splat(0), @splat(2));
+    defer layer.deinit();
+    try layer.reserveTrieStorage(64);
+    const capacity = layer.trie_storage.capacity();
+    try std.testing.expectEqual(@as(usize, 0), layer.approx_bytes);
+    try std.testing.expectEqual(@as(u32, 0), layer.trie_storage.count());
+    var key = [_]u8{0} ** 33;
+    var value = [_]u8{0} ** 32;
+    for (0..64) |i| {
+        key[32] = @intCast(i);
+        value[0] = @intCast(i);
+        try layer.putTrieStorage(&key, &value);
+    }
+    try std.testing.expectEqual(capacity, layer.trie_storage.capacity());
+    try std.testing.expectEqual(@as(usize, 64 * (32 + 33 + 32)), layer.approx_bytes);
+    key[32] = 7;
+    try std.testing.expectEqual(@as(u8, 7), layer.trie_storage.get(&key).?.?[0]);
+    try layer.putTrieStorage(&key, null);
+    try std.testing.expect(layer.trie_storage.get(&key).? == null);
+    try layer.putTrieStorage(&key, "new");
+    try std.testing.expectEqualStrings("new", layer.trie_storage.get(&key).?.?);
+    try std.testing.expectEqual(@as(u32, 64), layer.trie_storage.count());
+    try std.testing.expectEqual(@as(usize, 64 * (32 + 33 + 32) - 32 + 3), layer.approx_bytes);
 }

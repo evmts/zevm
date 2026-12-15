@@ -568,6 +568,8 @@ fn runParallelStorageTries(
 
     for (jobs.items, batches) |*j, b| {
         try storage_roots.put(allocator, j.account_hash, b.result_root);
+        const staged_count = j.store.staged.count();
+        if (staged_count > 0) try layer.reserveTrieStorage(staged_count);
         var sit = j.store.staged.iterator();
         while (sit.next()) |e| {
             try layer.putTrieStorage(e.key_ptr.*, e.value_ptr.*);
@@ -789,7 +791,7 @@ const ScratchStorageTrieStore = struct {
             return;
         }
         const dup_key = try arena.dupe(u8, sk.slice());
-        try self.staged.put(arena, dup_key, dup_val);
+        try self.staged.putNoClobber(arena, dup_key, dup_val);
     }
 };
 
