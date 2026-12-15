@@ -535,6 +535,13 @@ pub const NativeFlatKv = struct {
         }
 
         const next_id = self.next_wal_id;
+        // A crash can leave a segment live before the worker publishes its
+        // first tables. Fence V2 readers before any writes can reach that log.
+        if (next_id == 1) {
+            self.version_mutex.lock();
+            defer self.version_mutex.unlock();
+            try manifest.write(self, self.flushed_seq.load(.acquire));
+        }
         var next_wal = try wal.Wal.createSegment(self.dir, next_id, freeze_seq, self.options.full_sync);
         errdefer {
             next_wal.file.close();

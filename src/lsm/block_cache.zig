@@ -139,7 +139,6 @@ pub const BlockCache = struct {
     allocator: std.mem.Allocator,
     active_shards: usize = shard_count,
     shard_mask: usize = shard_count - 1,
-    has_budget: std.atomic.Value(bool) = .init(false),
     shards: [shard_count]Shard = @splat(.{}),
 
     fn chooseActiveShards(budget: u64, min_per_shard: u64) usize {
@@ -158,7 +157,6 @@ pub const BlockCache = struct {
             .allocator = allocator,
             .active_shards = active,
             .shard_mask = active - 1,
-            .has_budget = .init(per_shard > 0),
         };
         for (self.shards[0..active]) |*shard| {
             shard.total_budget = per_shard;
@@ -175,16 +173,11 @@ pub const BlockCache = struct {
             .allocator = allocator,
             .active_shards = active,
             .shard_mask = active - 1,
-            .has_budget = .init(per_shard > 0),
         };
         for (self.shards[0..active]) |*shard| {
             shard.total_budget = per_shard;
         }
         return self;
-    }
-
-    pub fn hasBudget(self: *const BlockCache) bool {
-        return self.has_budget.load(.monotonic);
     }
 
     pub fn deinit(self: *BlockCache) void {
@@ -282,7 +275,6 @@ pub const BlockCache = struct {
 
     pub fn setBudget(self: *BlockCache, column: u8, bytes: u64) void {
         const cap: u64 = bytes / self.active_shards;
-        if (cap > 0) self.has_budget.store(true, .monotonic);
         for (self.shards[0..self.active_shards]) |*shard| {
             shard.lock.lock();
             defer shard.lock.unlock();

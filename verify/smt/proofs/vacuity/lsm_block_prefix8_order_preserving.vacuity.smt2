@@ -23,7 +23,7 @@
 ;;   |     if (a_prefix != b_prefix) return std.math.order(a_prefix, b_prefix);
 ;;   |     return order(a, b);
 ;;   | }
-;; --- src/lsm/sstable.zig:174 (coversPrefixed)
+;; --- src/lsm/sstable.zig:169 (coversPrefixed)
 ;;   |     pub fn coversPrefixed(self: *const Table, key: []const u8, key_prefix: u64) bool {
 ;;   |         return block.orderPrefixed(key, key_prefix, self.min, self.min_prefix) != .lt and
 ;;   |             block.orderPrefixed(key, key_prefix, self.max, self.max_prefix) != .gt;

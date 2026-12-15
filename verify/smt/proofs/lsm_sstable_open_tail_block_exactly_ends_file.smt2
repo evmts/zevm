@@ -12,7 +12,7 @@
 ;; Method  : assert hypotheses and NOT(claim). Expected `unsat`: no
 ;;           counterexample exists over the full bit-precise input space.
 ;; Modeled Zig source:
-;; --- src/lsm/sstable.zig:91 (open)
+;; --- src/lsm/sstable.zig:89 (open)
 ;;   |     pub fn open(allocator: std.mem.Allocator, dir: std.fs.Dir, column: u8, id: u64) !*Table {
 ;;   |         var name: NameBuffer = undefined;
 ;;   |         const file = dir.openFile(fileName(&name, id), .{}) catch |err|
@@ -61,7 +61,7 @@
 ;;   |         std.debug.assert(block.order(self.min, self.max) != .gt);
 ;;   |         return self;
 ;;   |     }
-;; --- src/lsm/sstable.zig:300 (blockInFile)
+;; --- src/lsm/sstable.zig:263 (blockInFile)
 ;;   | pub fn blockInFile(size: u64, offset: u64, len: u32) bool {
 ;;   |     const total = @as(u64, len) + block.crc_len;
 ;;   |     return total <= size and offset <= size - total;
