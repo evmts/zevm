@@ -11,13 +11,13 @@ memory operation is added, removed, or changed without updating its row here.
 | Metric | Count |
 | --- | ---: |
 | Production Zig files with memory operations | 209 |
-| Audited `(file, scope)` entries | 1644 |
-| Tracked allocation, growth, mapping, spawn, and free operations | 4591 |
+| Audited `(file, scope)` entries | 1645 |
+| Tracked allocation, growth, mapping, spawn, and free operations | 4594 |
 | FFI boundary symbols (C ABI, WASM ABI, Node-API) | 43 |
-| Scopes with `[FV]` evidence | 25 / 1644 (1%) |
-| Scopes with `[FUZZ]` evidence | 1012 / 1644 (61%) |
-| Scopes with `[TEST]` evidence | 1644 / 1644 (100%) |
-| Scopes with an `[ARG]` safety argument | 1644 / 1644 (100%) |
+| Scopes with `[FV]` evidence | 25 / 1645 (1%) |
+| Scopes with `[FUZZ]` evidence | 1013 / 1645 (61%) |
+| Scopes with `[TEST]` evidence | 1645 / 1645 (100%) |
+| Scopes with an `[ARG]` safety argument | 1645 / 1645 (100%) |
 | Scopes whose argument a reviewer wrote by hand | 227 |
 <!-- MEMORY_AUDIT_SUMMARY_END -->
 
@@ -213,7 +213,8 @@ The flat_lsm stack. `NativeFlatKv` owns the memtable, WAL, manifest, block cache
 | `src/flat/read_cache.zig` | `BoundedLru.put` | `ensureTotalCapacity:1, put:1` | [FUZZ] `src/fuzz/memory_oom_audit_fuzz_test.zig`, `src/fuzz/flat_db_layer_tree_fuzz_test.zig`, `src/fuzz/fullnode_e2e_fuzz_test.zig`; [TEST] `src/flat/read_cache.zig`; [ARG] | Reserves free_list capacity for nodes.len + 1 before evicting or allocating a slot, so every slot freed by evictTail, invalidate or put's errdefer fits and is reused; nodes therefore never exceed max_entries + 1. If map.put fails the errdefer marks the slot dead and returns it to the free list. Keys and values are inline, so no per-entry heap memory exists. Regression: test memaudit: BoundedLru reuses invalidated slots instead of growing. |
 | `src/flat/read_cache.zig` | `CodeCache.deinit` | `deinit:2, free:1` | [FUZZ] `src/fuzz/memory_oom_audit_fuzz_test.zig`, `src/fuzz/flat_db_layer_tree_fuzz_test.zig`, `src/fuzz/fullnode_e2e_fuzz_test.zig`; [TEST] `src/flat/read_cache.zig`; [ARG] | Uses the allocator stored on the owning value at construction, so each release uses the allocator that made the allocation. Release-only scope (3 release calls): it frees memory its owner acquired earlier and does not read that memory afterwards. |
 | `src/flat/read_cache.zig` | `CodeCache.put` | `dupe:1, ensureUnusedCapacity:1, free:2, put:1` | [FUZZ] `src/fuzz/memory_oom_audit_fuzz_test.zig`, `src/fuzz/flat_db_layer_tree_fuzz_test.zig`, `src/fuzz/fullnode_e2e_fuzz_test.zig`; [TEST] `src/flat/read_cache.zig`; [ARG] | Evicted bytecodes are fetchRemove'd and freed with the cache allocator. The consumed order prefix is compacted in place when it is at least half the list, so order stays within about twice the live entry count. order capacity is reserved before the dupe, and the dupe is errdefer-freed only until map.put succeeds; appendAssumeCapacity cannot fail afterwards, so the map never references freed bytes. Regression: tests memaudit: CodeCache.put frees nothing the map still references on OOM and memaudit: CodeCache eviction order stays proportional to live entries under churn. |
-| `src/flat/read_cache.zig` | `ReadCache.deinit` | `deinit:3` | [FUZZ] `src/fuzz/memory_oom_audit_fuzz_test.zig`, `src/fuzz/flat_db_layer_tree_fuzz_test.zig`, `src/fuzz/fullnode_e2e_fuzz_test.zig`; [TEST] `src/flat/read_cache.zig`; [ARG] | Deinits the account LRU, the storage LRU and the code cache, each with the allocator passed to ReadCache.init. |
+| `src/flat/read_cache.zig` | `HashMemo.get` | `alloc:1` | [FUZZ] `src/fuzz/memory_oom_audit_fuzz_test.zig`, `src/fuzz/flat_db_layer_tree_fuzz_test.zig`, `src/fuzz/fullnode_e2e_fuzz_test.zig`; [TEST] `src/flat/read_cache.zig`; [ARG] | Uses the `std.mem.Allocator` passed by the caller, who keeps it for the paired release. The allocation is stored in, or handed to, an owner that frees it in its `deinit`. |
+| `src/flat/read_cache.zig` | `ReadCache.deinit` | `deinit:3, free:2` | [FUZZ] `src/fuzz/memory_oom_audit_fuzz_test.zig`, `src/fuzz/flat_db_layer_tree_fuzz_test.zig`, `src/fuzz/fullnode_e2e_fuzz_test.zig`; [TEST] `src/flat/read_cache.zig`; [ARG] | Deinits the account LRU, the storage LRU and the code cache, each with the allocator passed to ReadCache.init. |
 | `src/incremental_trie.zig` | `IncrementalSecureTrie.allocBranch` | `addOne:1` | [TEST] `src/incremental_trie.zig`; [ARG] | Uses the allocator stored on the owning value at construction, so each release uses the allocator that made the allocation. The allocation is stored in, or handed to, an owner that frees it in its `deinit`. |
 | `src/incremental_trie.zig` | `IncrementalSecureTrie.allocExt` | `addOne:1` | [TEST] `src/incremental_trie.zig`; [ARG] | Uses the allocator stored on the owning value at construction, so each release uses the allocator that made the allocation. The allocation is stored in, or handed to, an owner that frees it in its `deinit`. |
 | `src/incremental_trie.zig` | `IncrementalSecureTrie.allocLeaf` | `addOne:1, dupe:1, free:1` | [TEST] `src/incremental_trie.zig`; [ARG] | Uses the allocator stored on the owning value at construction, so each release uses the allocator that made the allocation. 1 `errdefer` statement undoes partial work when a later step fails. |
