@@ -12,7 +12,7 @@ memory operation is added, removed, or changed without updating its row here.
 | --- | ---: |
 | Production Zig files with memory operations | 209 |
 | Audited `(file, scope)` entries | 1668 |
-| Tracked allocation, growth, mapping, spawn, and free operations | 4630 |
+| Tracked allocation, growth, mapping, spawn, and free operations | 4631 |
 | FFI boundary symbols (C ABI, WASM ABI, Node-API) | 43 |
 | Scopes with `[FV]` evidence | 25 / 1668 (1%) |
 | Scopes with `[FUZZ]` evidence | 1036 / 1668 (62%) |
@@ -473,7 +473,7 @@ Account and contract stores, the disk chain store, era1 import framing, and the 
 | `src/state_diff.zig` | `captureAccounts` | `append:1, deinit:1, getOrPut:1` | [TEST] `src/state_diff.zig`; [ARG] | Uses the `std.mem.Allocator` passed by the caller, who keeps it for the paired release. 1 `defer` statement releases scope-local resources on every exit path. |
 | `src/state_diff.zig` | `captureCleared` | `append:1, deinit:1, getOrPut:1` | [TEST] `src/state_diff.zig`; [ARG] | Uses the `std.mem.Allocator` passed by the caller, who keeps it for the paired release. 1 `defer` statement releases scope-local resources on every exit path. |
 | `src/state_diff.zig` | `captureCode` | `deinit:1, dupe:1, ensureUnusedCapacity:1, getOrPut:1` | [TEST] `src/state_diff.zig`; [ARG] | Uses the `std.mem.Allocator` passed by the caller, who keeps it for the paired release. 1 `defer` statement releases scope-local resources on every exit path. |
-| `src/state_diff.zig` | `captureStorage` | `append:3, deinit:2, getOrPut:2, put:1` | [TEST] `src/state_diff.zig`; [ARG] | Uses the `std.mem.Allocator` passed by the caller, who keeps it for the paired release. 2 `defer` statements release scope-local resources on every exit path. |
+| `src/state_diff.zig` | `captureStorage` | `append:3, deinit:2, ensureUnusedCapacity:1, getOrPut:2, put:1` | [TEST] `src/state_diff.zig`; [ARG] | Uses the `std.mem.Allocator` passed by the caller, who keeps it for the paired release. 2 `defer` statements release scope-local resources on every exit path. |
 | `src/state_diff.zig` | `syncStorageMapPresence` | `put:1` | [TEST] `src/state_diff.zig`; [ARG] | Works through a container or handle that carries its allocator; no allocator is chosen here. Growth lands in a container owned by the caller or by `self`; a failed growth returns the error and leaves the earlier contents valid. |
 
 ### 3. Execution: full node, chain import, block building, transaction pool

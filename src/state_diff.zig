@@ -474,3 +474,28 @@ test "capture deduplicates insert delete reinsert and overwrite after a mark" {
     try std.testing.expectEqual(@as(?u256, 6), diff.slots.items[0].post);
     try std.testing.expectEqual(@as(?u256, 8), diff.slots.items[1].post);
 }
+
+test "capture keeps surviving inserts into an existing map after nested rollback" {
+    const allocator = std.testing.allocator;
+    var source = try state_manager.StateManager.init(allocator, null);
+    defer source.deinit();
+    const a = primitives.Address{ .bytes = [_]u8{1} ** 20 };
+    const storage = &source.journaled_state.storage_cache;
+    try storage.put(a, 0, 17);
+    try source.checkpoint();
+    const marks = JournalMarks.current(&source);
+    try storage.put(a, 1, 0);
+    try source.checkpoint();
+    try storage.put(a, 1, 7);
+    try storage.put(a, 2, 9);
+    source.revert();
+    try storage.put(a, 2, 11);
+    var diff = try capture(allocator, &source, marks);
+    defer diff.deinit(allocator);
+    try std.testing.expectEqual(0, diff.storage_maps.items.len);
+    try std.testing.expectEqual(2, diff.slots.items.len);
+    try std.testing.expectEqual(@as(u256, 1), diff.slots.items[0].slot);
+    try std.testing.expectEqual(@as(?u256, 0), diff.slots.items[0].post);
+    try std.testing.expectEqual(@as(u256, 2), diff.slots.items[1].slot);
+    try std.testing.expectEqual(@as(?u256, 11), diff.slots.items[1].post);
+}
