@@ -9,7 +9,7 @@
 ;; Method  : assert hypotheses and NOT(claim). Expected `unsat`: no
 ;;           counterexample exists over the full bit-precise input space.
 ;; Modeled Zig source:
-;; --- src/chainstore/disk_chain_store.zig:176 (promoteCanonicalChain)
+;; --- src/chainstore/disk_chain_store.zig:174 (promoteCanonicalChain)
 ;;   |     pub fn promoteCanonicalChain(
 ;;   |         self: *DiskChainStore,
 ;;   |         new_canonical: []const CanonicalBlockMeta,

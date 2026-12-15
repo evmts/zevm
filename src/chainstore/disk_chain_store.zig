@@ -77,46 +77,44 @@ pub const DiskChainStore = struct {
         extra_ops: []const kv_mod.Op,
         durable: bool,
     ) !void {
-        var arena_state = std.heap.ArenaAllocator.init(self.allocator);
-        defer arena_state.deinit();
-        const arena = arena_state.allocator();
+        // The backend consumes the batch synchronously. Keep fixed-size keys
+        // alive through write and borrow the bundle's hashes and bloom.
+        const hk = headerKey(bundle.number, bundle.hash);
+        const nk = hashToNumberKey(bundle.hash);
+        const num_be = encodeU64(bundle.number);
+        const tk = tdKey(bundle.number, bundle.hash);
+        const td_be = encodeU256(bundle.total_difficulty);
+        const bk = blockDataKey(bundle.number, bundle.hash);
+        const ck = canonicalHashKey(bundle.number);
+        const head_v = encodePointer(.{ .number = bundle.number, .hash = bundle.hash });
 
-        var ops = std.ArrayListUnmanaged(kv_mod.Op).empty;
-        try ops.appendSlice(arena, extra_ops);
-        const hk = try arena.dupe(u8, &headerKey(bundle.number, bundle.hash));
-        const nk = try arena.dupe(u8, &hashToNumberKey(bundle.hash));
-        const num_be = try arena.dupe(u8, &encodeU64(bundle.number));
-        const tk = try arena.dupe(u8, &tdKey(bundle.number, bundle.hash));
-        const td_be = try arena.dupe(u8, &encodeU256(bundle.total_difficulty));
-        const bk = try arena.dupe(u8, &blockDataKey(bundle.number, bundle.hash));
+        // At most five payload records and three canonical records in
+        // addition to the supplied metadata and one location per transaction.
+        const tx_count = if (bundle.canonical) bundle.tx_hashes.len else 0;
+        const cap = extra_ops.len + 5 + if (bundle.canonical) 3 + tx_count else 0;
+        var ops = try std.ArrayListUnmanaged(kv_mod.Op).initCapacity(self.allocator, cap);
+        defer ops.deinit(self.allocator);
+        const tx_locs = try self.allocator.alloc([12]u8, tx_count);
+        defer self.allocator.free(tx_locs);
 
-        try ops.append(arena, .{ .column = .headers, .key = hk, .value = bundle.header_rlp });
-        try ops.append(arena, .{ .column = .headers, .key = nk, .value = num_be });
-        try ops.append(arena, .{ .column = .headers, .key = tk, .value = td_be });
-        if (bundle.body_rlp) |bytes| try ops.append(arena, .{ .column = .bodies, .key = bk, .value = bytes });
-        if (bundle.receipts_bytes) |bytes| try ops.append(arena, .{ .column = .receipts, .key = bk, .value = bytes });
+        ops.appendSliceAssumeCapacity(extra_ops);
+        ops.appendAssumeCapacity(.{ .column = .headers, .key = &hk, .value = bundle.header_rlp });
+        ops.appendAssumeCapacity(.{ .column = .headers, .key = &nk, .value = &num_be });
+        ops.appendAssumeCapacity(.{ .column = .headers, .key = &tk, .value = &td_be });
+        if (bundle.body_rlp) |data| ops.appendAssumeCapacity(.{ .column = .bodies, .key = &bk, .value = data });
+        if (bundle.receipts_bytes) |data| ops.appendAssumeCapacity(.{ .column = .receipts, .key = &bk, .value = data });
 
         if (bundle.canonical) {
-            const ck = try arena.dupe(u8, &canonicalHashKey(bundle.number));
-            const h_val = try arena.dupe(u8, &bundle.hash);
-            try ops.append(arena, .{ .column = .headers, .key = ck, .value = h_val });
-
-            const bloom_k = try arena.dupe(u8, &encodeU64(bundle.number));
-            const bloom_v = try arena.dupe(u8, &bundle.logs_bloom);
-            try ops.append(arena, .{ .column = .log_blooms, .key = bloom_k, .value = bloom_v });
-
-            for (bundle.tx_hashes, 0..) |tx_hash, i| {
-                const tx_k = try arena.dupe(u8, &tx_hash);
-                const loc_v = try arena.dupe(u8, &encodeTxLoc(.{
+            ops.appendAssumeCapacity(.{ .column = .headers, .key = &ck, .value = &bundle.hash });
+            ops.appendAssumeCapacity(.{ .column = .log_blooms, .key = &num_be, .value = &bundle.logs_bloom });
+            for (bundle.tx_hashes, 0..) |*tx_hash, i| {
+                tx_locs[i] = encodeTxLoc(.{
                     .block_number = bundle.number,
                     .tx_index = @intCast(i),
-                }));
-                try ops.append(arena, .{ .column = .tx_index, .key = tx_k, .value = loc_v });
+                });
+                ops.appendAssumeCapacity(.{ .column = .tx_index, .key = tx_hash, .value = &tx_locs[i] });
             }
-
-            const head_ptr = BlockPointer{ .number = bundle.number, .hash = bundle.hash };
-            const head_v = try arena.dupe(u8, &encodePointer(head_ptr));
-            try ops.append(arena, .{ .column = .meta, .key = meta_head, .value = head_v });
+            ops.appendAssumeCapacity(.{ .column = .meta, .key = meta_head, .value = &head_v });
         }
 
         try self.kv.write(ops.items, durable);
@@ -604,4 +602,63 @@ test "sibling reorg clears disconnected safe pointer with no finalized fallback"
     defer cleared.deinit();
     try std.testing.expect(cleared.safe == null);
     try std.testing.expectEqual(after, cleared.finalized.?);
+}
+
+test "block batch keeps distinct transaction locations and publishes metadata atomically" {
+    const a = std.testing.allocator;
+    var mem = kv_mod.MemKv.init(a);
+    defer mem.deinit();
+    var store = try DiskChainStore.open(a, mem.backend());
+    defer store.deinit();
+
+    const hashes = [_][32]u8{ @splat(11), @splat(22), @splat(33) };
+    var block = BlockBundle{
+        .number = 42,
+        .hash = @splat(7),
+        .header_rlp = "header",
+        .body_rlp = "body",
+        .receipts_bytes = "receipts",
+        .tx_hashes = &hashes,
+        .canonical = false,
+    };
+    const marker = kv_mod.Op{ .column = .meta, .key = "test-parent", .value = "sealed" };
+    try store.putBlock(block, false);
+    for (hashes) |hash| try std.testing.expect(try store.getTxLocation(hash) == null);
+    try std.testing.expect(store.head == null);
+
+    block.canonical = true;
+    try store.putBlockWithOps(block, &.{marker}, true);
+    var buf = std.ArrayList(u8).empty;
+    defer buf.deinit(a);
+    try std.testing.expect(try store.kv.get(.meta, marker.key, &buf, a));
+    try std.testing.expectEqualStrings("sealed", buf.items);
+    for (hashes, 0..) |hash, i| {
+        const loc = (try store.getTxLocation(hash)).?;
+        try std.testing.expectEqual(block.number, loc.block_number);
+        try std.testing.expectEqual(i, loc.tx_index);
+    }
+    try std.testing.expectEqual(block.hash, store.head.?.hash);
+}
+
+test "block batch allocation failures leave head and transaction index untouched" {
+    const a = std.testing.allocator;
+    var mem = kv_mod.MemKv.init(a);
+    defer mem.deinit();
+    const hash: [32]u8 = @splat(91);
+    for (0..2) |index| {
+        var fail = std.testing.FailingAllocator.init(a, .{ .fail_index = index });
+        var store = try DiskChainStore.open(fail.allocator(), mem.backend());
+        defer store.deinit();
+        try std.testing.expectError(error.OutOfMemory, store.putBlock(.{
+            .number = 1,
+            .hash = @splat(42),
+            .header_rlp = "header",
+            .body_rlp = null,
+            .receipts_bytes = null,
+            .tx_hashes = &.{hash},
+        }, true));
+        try std.testing.expect(store.head == null);
+        try std.testing.expect(try store.getTxLocation(hash) == null);
+        try std.testing.expect(try store.getCanonicalHash(1) == null);
+    }
 }
