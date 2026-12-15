@@ -411,7 +411,7 @@ fn buildLayerAndRoot(
         while (it.next()) |list| list.deinit(allocator);
         slots_by_acct.deinit(allocator);
     }
-    try stageDirtyStorage(allocator, sm, layer, &slots_by_acct);
+    try stageDirtyStorage(allocator, exec, sm, layer, &slots_by_acct);
 
     // Parallel per-contract (and 16-way split heavy-contract) storage trie
     // merkleization via `platform.Executor`, overlapping account-trie path
@@ -458,8 +458,34 @@ fn stageWipesAndCode(sm: *state_manager.StateManager, layer: *flat_layer.BlockLa
     }
 }
 
+const SlotHashBatch = struct {
+    writes: []SlotWrite,
+
+    fn run(raw: *anyopaque) void {
+        const batch: *const SlotHashBatch = @ptrCast(@alignCast(raw));
+        for (batch.writes) |*write| write.slot_hash = flat_keys.keccak256(&write.slot_hash);
+    }
+
+    fn hashAll(exec: executor_mod.Executor, writes: []SlotWrite) void {
+        const count = @min(16, exec.parallelism(), writes.len / 256);
+        std.debug.assert(count >= 2);
+        var batches: [16]SlotHashBatch = undefined;
+        var tasks: [16]executor_mod.Task = undefined;
+        var begin: usize = 0;
+        for (0..count) |i| {
+            const end = begin + (writes.len - begin) / (count - i);
+            batches[i] = .{ .writes = writes[begin..end] };
+            tasks[i] = .{ .ctx = &batches[i], .run = run };
+            begin = end;
+        }
+        std.debug.assert(begin == writes.len);
+        exec.runBatch(tasks[0..count]);
+    }
+};
+
 fn stageDirtyStorage(
     allocator: std.mem.Allocator,
+    exec: executor_mod.Executor,
     sm: *state_manager.StateManager,
     layer: *flat_layer.BlockLayer,
     slots_by_acct: *std.AutoHashMapUnmanaged([32]u8, std.ArrayListUnmanaged(SlotWrite)),
@@ -477,6 +503,20 @@ fn stageDirtyStorage(
         try gop.value_ptr.ensureUnusedCapacity(allocator, count);
         try layer.reserveStorage(count);
         var slots = account.value_ptr.iterator();
+        if (count >= 1024 and exec.parallelism() > 1) {
+            // Temporarily hold the big-endian preimages in the reserved output.
+            // Workers only replace disjoint slices. Publish after the join.
+            const start = gop.value_ptr.items.len;
+            while (slots.next()) |slot| {
+                var preimage: [32]u8 = undefined;
+                std.mem.writeInt(u256, &preimage, slot.key_ptr.*, .big);
+                gop.value_ptr.appendAssumeCapacity(.{ .slot_hash = preimage, .value = slot.value_ptr.* });
+            }
+            const writes = gop.value_ptr.items[start..];
+            SlotHashBatch.hashAll(exec, writes);
+            for (writes) |write| try layer.putStorage(flat_keys.storageKey(ah, write.slot_hash), write.value);
+            continue;
+        }
         while (slots.next()) |slot| {
             const sh = flat_keys.slotHash(slot.key_ptr.*);
             const value = slot.value_ptr.*;
@@ -939,7 +979,7 @@ test "grouped storage staging preserves final writes and tombstones and skips em
         while (lists.next()) |list| list.deinit(allocator);
         groups.deinit(allocator);
     }
-    try stageDirtyStorage(allocator, &sm, &layer, &groups);
+    try stageDirtyStorage(allocator, executor_mod.InlineExecutor.executor(), &sm, &layer, &groups);
     try std.testing.expectEqual(3, groups.count());
     try std.testing.expect(!groups.contains(flat_keys.accountHash(c.bytes)));
     var reference = flat_layer.BlockLayer.init(allocator, 1, zero, zero, zero);
@@ -966,4 +1006,71 @@ test "grouped storage staging preserves final writes and tombstones and skips em
     try std.testing.expectEqual(index, groups.get(last.?).?.items.len);
     try std.testing.expectEqual(514, layer.storage.count());
     try std.testing.expectEqual(reference.approx_bytes, layer.approx_bytes);
+}
+
+test "parallel slot hashing preserves scalar order across uneven partitions and tombstones" {
+    const Reverse = struct {
+        dispatched: usize = 0,
+        const vtable = executor_mod.Executor.VTable{
+            .runBatch = runBatch,
+            .spawnAdvisory = decline,
+            .drain = drain,
+            .parallelism = parallelism,
+        };
+        fn parallelism(_: *anyopaque) u32 {
+            return 32;
+        }
+        fn runBatch(raw: *anyopaque, tasks: []const executor_mod.Task) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.dispatched += tasks.len;
+            var i = tasks.len;
+            while (i != 0) {
+                i -= 1;
+                tasks[i].run(tasks[i].ctx);
+            }
+        }
+        fn decline(_: *anyopaque, _: executor_mod.Task) bool {
+            return false;
+        }
+        fn drain(_: *anyopaque) void {}
+    };
+    const a = std.testing.allocator;
+    var sm = try state_manager.StateManager.init(a, null);
+    defer sm.deinit();
+    const zero = [_]u8{0} ** 32;
+    const address = primitives.Address{ .bytes = @splat(0x42) };
+    const hash = flat_keys.accountHash(address.bytes);
+    var reverse = Reverse{};
+    const exec = executor_mod.Executor{ .ptr = &reverse, .vtable = &Reverse.vtable };
+    var filled: usize = 0;
+    for ([_]usize{ 1023, 1024, 1799, 4103 }) |count| {
+        for (filled..count) |i| {
+            const key = (@as(u256, i) << 232) | i;
+            try sm.journaled_state.storage_cache.put(address, key, if (i % 17 == 0) 0 else i);
+        }
+        filled = count;
+        var layer = flat_layer.BlockLayer.init(a, 1, zero, zero, zero);
+        defer layer.deinit();
+        var groups = std.AutoHashMapUnmanaged([32]u8, std.ArrayListUnmanaged(SlotWrite)).empty;
+        defer {
+            var lists = groups.valueIterator();
+            while (lists.next()) |list| list.deinit(a);
+            groups.deinit(a);
+        }
+        reverse.dispatched = 0;
+        try stageDirtyStorage(a, exec, &sm, &layer, &groups);
+        try std.testing.expectEqual(if (count < 1024) @as(usize, 0) else @min(count / 256, 16), reverse.dispatched);
+        const writes = groups.get(hash).?.items;
+        try std.testing.expectEqual(count, writes.len);
+        try std.testing.expectEqual(count, layer.storage.count());
+        var it = sm.dirtyStorage();
+        for (writes) |write| {
+            const expected = it.next().?;
+            const slot_hash = flat_keys.slotHash(expected.slot);
+            try std.testing.expectEqual(slot_hash, write.slot_hash);
+            try std.testing.expectEqual(expected.value, write.value);
+            try std.testing.expectEqual(expected.value, layer.storage.get(flat_keys.storageKey(hash, slot_hash)).?);
+        }
+        try std.testing.expect(it.next() == null);
+    }
 }
