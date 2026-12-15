@@ -18,6 +18,10 @@ pub const StorageBatch = struct {
     account_hash: [32]u8,
     store: trie.Store,
     mutations: []const trie.Mutation,
+    /// Called sequentially on the submitting thread after all workers have
+    /// joined, before replaying a split contract's subtree writes. The store
+    /// must retain read-after-write behavior for root collapse.
+    before_merge: ?*const fn (*anyopaque, usize) anyerror!void = null,
     result_root: [32]u8 = node_codec.empty_trie_root,
     err: ?anyerror = null,
 };
@@ -286,6 +290,11 @@ fn finishSplitContracts(
 
     for (split_contracts) |*sc| {
         const b = &batches[sc.batch_idx];
+        if (b.before_merge) |begin| {
+            var count: usize = 0;
+            for (subtree_jobs[sc.first_job .. sc.first_job + sc.job_count]) |*j| count += j.scratch.writes.items.len;
+            try begin(b.store.ptr, count);
+        }
         for (subtree_jobs[sc.first_job .. sc.first_job + sc.job_count]) |*j| {
             for (j.scratch.writes.items) |w| try b.store.put(w.nibbles, w.rlp);
             sc.children[j.nibble] = j.result_ref;

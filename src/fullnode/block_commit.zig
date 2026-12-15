@@ -526,6 +526,7 @@ fn stageDirtyStorage(
     }
 }
 
+/// On failure discard the layer and storage roots. Both may contain partial writes.
 fn runParallelStorageTries(
     allocator: std.mem.Allocator,
     db: *flat_db.FlatDb,
@@ -576,7 +577,11 @@ fn runParallelStorageTries(
     }
 
     for (jobs.items, 0..) |*j, i| {
+        // A new layer has no storage trie entries. Distinct accounts have
+        // disjoint key prefixes. Only the serial merge may write this layer.
+        if (layer.trie_storage.count() == 0) j.store.destination = layer;
         batches[i] = .{
+            .before_merge = ScratchStorageTrieStore.beforeMerge,
             .account_hash = j.account_hash,
             .store = j.store.store(),
             .mutations = j.mutations,
@@ -775,7 +780,18 @@ const ScratchStorageTrieStore = struct {
     parent_hash: [32]u8,
     account_hash: [32]u8,
     wiped: bool,
+    destination: ?*flat_layer.BlockLayer = null,
+    merged: bool = false,
     staged: std.StringHashMapUnmanaged(?[]u8) = .empty,
+
+    fn beforeMerge(ptr: *anyopaque, count: usize) !void {
+        const self: *ScratchStorageTrieStore = @ptrCast(@alignCast(ptr));
+        const layer = self.destination orelse return;
+        std.debug.assert(self.staged.count() == 0);
+        const additional = std.math.cast(u32, count) orelse return error.OutOfMemory;
+        if (additional > 0) try layer.reserveTrieStorage(additional);
+        self.merged = true;
+    }
 
     const vtable = path_trie.Store.VTable{ .get = getVTable, .put = putVTable };
 
@@ -811,7 +827,8 @@ const ScratchStorageTrieStore = struct {
     ) anyerror!bool {
         const self: *ScratchStorageTrieStore = @ptrCast(@alignCast(ptr));
         const sk = path_key.encodeStoragePath(self.account_hash, nibbles);
-        if (self.staged.get(sk.slice())) |maybe| {
+        const written = if (self.merged) self.destination.?.trie_storage.get(sk.slice()) else self.staged.get(sk.slice());
+        if (written) |maybe| {
             out.clearRetainingCapacity();
             if (maybe) |bytes| {
                 try out.appendSlice(allocator, bytes);
@@ -827,6 +844,7 @@ const ScratchStorageTrieStore = struct {
         const self: *ScratchStorageTrieStore = @ptrCast(@alignCast(ptr));
         const arena = self.arena_state.allocator();
         const sk = path_key.encodeStoragePath(self.account_hash, nibbles);
+        if (self.merged) return self.destination.?.putTrieStorage(sk.slice(), rlp);
         const dup_val: ?[]u8 = if (rlp) |b| try arena.dupe(u8, b) else null;
         if (self.staged.getPtr(sk.slice())) |existing| {
             existing.* = dup_val;
@@ -1008,40 +1026,40 @@ test "grouped storage staging preserves final writes and tombstones and skips em
     try std.testing.expectEqual(reference.approx_bytes, layer.approx_bytes);
 }
 
-test "parallel slot hashing preserves scalar order across uneven partitions and tombstones" {
-    const Reverse = struct {
-        dispatched: usize = 0,
-        const vtable = executor_mod.Executor.VTable{
-            .runBatch = runBatch,
-            .spawnAdvisory = decline,
-            .drain = drain,
-            .parallelism = parallelism,
-        };
-        fn parallelism(_: *anyopaque) u32 {
-            return 32;
-        }
-        fn runBatch(raw: *anyopaque, tasks: []const executor_mod.Task) void {
-            const self: *@This() = @ptrCast(@alignCast(raw));
-            self.dispatched += tasks.len;
-            var i = tasks.len;
-            while (i != 0) {
-                i -= 1;
-                tasks[i].run(tasks[i].ctx);
-            }
-        }
-        fn decline(_: *anyopaque, _: executor_mod.Task) bool {
-            return false;
-        }
-        fn drain(_: *anyopaque) void {}
+const ReverseStorageExecutor = struct {
+    dispatched: usize = 0,
+    const vtable = executor_mod.Executor.VTable{
+        .runBatch = runBatch,
+        .spawnAdvisory = decline,
+        .drain = drain,
+        .parallelism = parallelism,
     };
+    fn parallelism(_: *anyopaque) u32 {
+        return 32;
+    }
+    fn runBatch(raw: *anyopaque, tasks: []const executor_mod.Task) void {
+        const self: *@This() = @ptrCast(@alignCast(raw));
+        self.dispatched += tasks.len;
+        var i = tasks.len;
+        while (i != 0) {
+            i -= 1;
+            tasks[i].run(tasks[i].ctx);
+        }
+    }
+    fn decline(_: *anyopaque, _: executor_mod.Task) bool {
+        return false;
+    }
+    fn drain(_: *anyopaque) void {}
+};
+test "parallel slot hashing preserves scalar order across uneven partitions and tombstones" {
     const a = std.testing.allocator;
     var sm = try state_manager.StateManager.init(a, null);
     defer sm.deinit();
     const zero = [_]u8{0} ** 32;
     const address = primitives.Address{ .bytes = @splat(0x42) };
     const hash = flat_keys.accountHash(address.bytes);
-    var reverse = Reverse{};
-    const exec = executor_mod.Executor{ .ptr = &reverse, .vtable = &Reverse.vtable };
+    var reverse = ReverseStorageExecutor{};
+    const exec = executor_mod.Executor{ .ptr = &reverse, .vtable = &ReverseStorageExecutor.vtable };
     var filled: usize = 0;
     for ([_]usize{ 1023, 1024, 1799, 4103 }) |count| {
         for (filled..count) |i| {
@@ -1073,4 +1091,124 @@ test "parallel slot hashing preserves scalar order across uneven partitions and 
         }
         try std.testing.expect(it.next() == null);
     }
+}
+
+test "serial split merge matches staged roots and every node for mixed contracts" {
+    const a = std.testing.allocator;
+    var mem = kv_mod.MemKv.init(a);
+    defer mem.deinit();
+    var db = try flat_db.FlatDb.open(a, mem.backend(), .{});
+    defer db.deinit();
+    const parent = db.persistedMarker().hash;
+    const ah = [_]u8{0x42} ** 32;
+    var groups = std.AutoHashMapUnmanaged([32]u8, std.ArrayListUnmanaged(SlotWrite)).empty;
+    defer groups.deinit(a);
+    var writes = std.ArrayListUnmanaged(SlotWrite).empty;
+    defer writes.deinit(a);
+    for (0..257) |i| try writes.append(a, .{ .slot_hash = flat_keys.slotHash(i), .value = if (i % 13 == 0) 0 else i });
+    try groups.put(a, ah, writes);
+    const second = [_]u8{0x43} ** 32;
+    const third = [_]u8{0x44} ** 32;
+    var sparse = std.ArrayListUnmanaged(SlotWrite).empty;
+    defer sparse.deinit(a);
+    // A single surviving hashed leaf must be readable during root collapse.
+    for (0..129) |i| try sparse.append(a, .{ .slot_hash = flat_keys.slotHash(i), .value = if (i == 12) 99 else 0 });
+    try groups.put(a, second, sparse);
+    // This small batch cannot split and must stay isolated until the join.
+    try groups.put(a, third, .{ .items = writes.items[0..6], .capacity = 6 });
+    var direct = flat_layer.BlockLayer.init(a, 1, ah, parent, parent);
+    defer direct.deinit();
+    var staged = flat_layer.BlockLayer.init(a, 1, ah, parent, parent);
+    defer staged.deinit();
+    // An existing unrelated trie entry forces the scratch path.
+    try staged.putTrieStorage("sentinel", "retained");
+    const overhead = staged.approx_bytes;
+    var roots = std.AutoHashMapUnmanaged([32]u8, [32]u8).empty;
+    defer roots.deinit(a);
+    var worker = ReverseStorageExecutor{};
+    const exec = executor_mod.Executor{ .ptr = &worker, .vtable = &ReverseStorageExecutor.vtable };
+    try runParallelStorageTries(a, &db, exec, parent, &staged, &groups, &roots, &.{});
+    const expected = roots.get(ah).?;
+    const collapsed = roots.get(second).?;
+    const small = roots.get(third).?;
+    roots.clearRetainingCapacity();
+    worker.dispatched = 0;
+    try runParallelStorageTries(a, &db, exec, parent, &direct, &groups, &roots, &.{});
+    try std.testing.expect(worker.dispatched > 1);
+    try std.testing.expectEqual(expected, roots.get(ah).?);
+    try std.testing.expectEqual(collapsed, roots.get(second).?);
+    try std.testing.expectEqual(small, roots.get(third).?);
+    try std.testing.expectEqual(staged.approx_bytes - overhead, direct.approx_bytes);
+    try std.testing.expectEqual(staged.trie_storage.count() - 1, direct.trie_storage.count());
+    try std.testing.expectEqualStrings("retained", staged.trie_storage.get("sentinel").?.?);
+    var entries = direct.trie_storage.iterator();
+    while (entries.next()) |entry| {
+        const original = staged.trie_storage.get(entry.key_ptr.*).?;
+        if (entry.value_ptr.*) |value| {
+            try std.testing.expectEqualSlices(u8, original.?, value);
+        } else try std.testing.expect(original == null);
+    }
+
+    // Fail the first reservation, then a later node copy. In both cases
+    // the caller can discard the partial layer without affecting the DB.
+    for ([_]usize{ 0, 4 }) |fail_index| {
+        var failing = std.testing.FailingAllocator.init(a, .{ .fail_index = fail_index });
+        var partial = flat_layer.BlockLayer.init(failing.allocator(), 1, ah, parent, parent);
+        defer partial.deinit();
+        roots.clearRetainingCapacity();
+        try std.testing.expectError(error.OutOfMemory, runParallelStorageTries(
+            a,
+            &db,
+            exec,
+            parent,
+            &partial,
+            &groups,
+            &roots,
+            &.{},
+        ));
+        // Direct publication fails before any roots are copied back. The
+        // staged path would already have published at least one root.
+        try std.testing.expectEqual(0, roots.count());
+        try std.testing.expectEqual(0, db.layers.count());
+    }
+}
+
+test "split merge reads the persisted sibling on collapse and respects storage wipes" {
+    const a = std.testing.allocator;
+    var mem = kv_mod.MemKv.init(a);
+    defer mem.deinit();
+    var db = try flat_db.FlatDb.open(a, mem.backend(), .{});
+    defer db.deinit();
+    var sm = try state_manager.StateManager.init(a, null);
+    defer sm.deinit();
+    const survivor = primitives.Address{ .bytes = @splat(0x17) };
+    const cleared = primitives.Address{ .bytes = @splat(0x18) };
+    const parent = [_]u8{0xc7} ** 32;
+    const backend = @import("state_backend.zig").FlatStateBackend;
+    var adapter = backend.init(&db, db.persistedMarker().hash);
+    sm.attachBackend(adapter.backend());
+    for ([_]primitives.Address{ survivor, cleared }) |address| {
+        try sm.setBalance(address, 1);
+        for (0..129) |slot| try sm.setStorage(address, slot, slot + 1);
+    }
+    const serial = executor_mod.InlineExecutor.executor();
+    _ = try commitBlock(a, &db, serial, &sm, .{
+        .block_number = 1,
+        .block_hash = parent,
+        .parent_hash = db.persistedMarker().hash,
+    });
+    try db.flushTo(parent, true);
+    adapter = backend.init(&db, parent);
+    sm.attachBackend(adapter.backend());
+    try sm.markStorageCleared(cleared);
+    for (0..128) |slot| {
+        try sm.setStorage(survivor, slot, 0);
+        try sm.setStorage(cleared, slot + 200, slot + 1);
+    }
+    const expected = try computePreviewStateRoot(a, &db, serial, &sm, parent, true);
+    var worker = ReverseStorageExecutor{};
+    const exec = executor_mod.Executor{ .ptr = &worker, .vtable = &ReverseStorageExecutor.vtable };
+    const actual = try computePreviewStateRoot(a, &db, exec, &sm, parent, true);
+    try std.testing.expect(worker.dispatched > 1);
+    try std.testing.expectEqual(expected, actual);
 }
