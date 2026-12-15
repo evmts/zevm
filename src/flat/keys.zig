@@ -4,6 +4,7 @@
 //! `keccak256(address) || keccak256(slot)` so EVM point reads are direct flat
 //! lookups AND `snap/1` hashed ranges ingest directly with zero preimage gap.
 const std = @import("std");
+const crypto = @import("crypto");
 
 pub const account_key_len: usize = 32;
 pub const storage_key_len: usize = 64;
@@ -26,9 +27,7 @@ pub const meta_snap_cursor = "snap_cursor";
 pub const schema_version: u32 = 3;
 
 pub fn keccak256(bytes: []const u8) [32]u8 {
-    var out: [32]u8 = undefined;
-    std.crypto.hash.sha3.Keccak256.hash(bytes, &out, .{});
-    return out;
+    return crypto.keccak_arm64.digest(bytes);
 }
 
 pub fn accountHash(address: [20]u8) [32]u8 {
@@ -138,4 +137,14 @@ test "flat keys hash deterministically and compute prefix bounds" {
     const low = historyAccountIndex(ah, 10);
     const high = historyAccountIndex(ah, 11);
     try std.testing.expect(std.mem.order(u8, low.slice(), high.slice()) == .lt);
+}
+
+test "flat account and big endian slot keys match portable Keccak" {
+    const address = [_]u8{0x42} ** 20;
+    const bytes = [_]u8{0x80} ++ [_]u8{0} ** 30 ++ [_]u8{0x12};
+    var expected: [32]u8 = undefined;
+    std.crypto.hash.sha3.Keccak256.hash(&address, &expected, .{});
+    try std.testing.expectEqual(expected, accountHash(address));
+    std.crypto.hash.sha3.Keccak256.hash(&bytes, &expected, .{});
+    try std.testing.expectEqual(expected, slotHash(std.mem.readInt(u256, &bytes, .big)));
 }

@@ -8,7 +8,7 @@
 ;; Method  : assert hypotheses and NOT(claim). Expected `unsat`: no
 ;;           counterexample exists over the full bit-precise input space.
 ;; Modeled Zig source:
-;; --- src/flat/keys.zig:100 (historyAccountIndex)
+;; --- src/flat/keys.zig:99 (historyAccountIndex)
 ;;   | pub fn historyAccountIndex(account_hash: [32]u8, block_number: u64) HistoryKey {
 ;;   |     var out = HistoryKey{ .len = 1 + 1 + 32 + 8 };
 ;;   |     out.buf[0] = 'i';

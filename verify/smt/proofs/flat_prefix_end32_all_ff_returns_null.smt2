@@ -6,7 +6,7 @@
 ;; Method  : assert hypotheses and NOT(claim). Expected `unsat`: no
 ;;           counterexample exists over the full bit-precise input space.
 ;; Modeled Zig source:
-;; --- src/flat/keys.zig:57 (prefixEnd32)
+;; --- src/flat/keys.zig:56 (prefixEnd32)
 ;;   | pub fn prefixEnd32(prefix: [32]u8) ?[32]u8 {
 ;;   |     var out = prefix;
 ;;   |     var i: usize = 32;

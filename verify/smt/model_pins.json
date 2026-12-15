@@ -78,7 +78,7 @@
   "src/p2p/eth69.zig::decode": "dbf8af721b27e14d",
   "src/p2p/eth69.zig::encode": "96066ee59bbb4a22",
   "src/p2p/forkid.zig::validate": "cb8c6a134d468162",
-  "src/pathtrie/node_codec.zig::fromNodeRlp": "c6ecb5a8390063a3",
+  "src/pathtrie/node_codec.zig::fromNodeRlp": "5c57eb061e2a7a4b",
   "src/pathtrie/path_key.zig::commonPrefixLen": "2213207f7cb1aaa3",
   "src/pathtrie/path_key.zig::encodePath": "6d3c70f5421c000e",
   "src/pathtrie/path_key.zig::encodeStoragePath": "bcd57ea27a7e9a51",

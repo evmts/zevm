@@ -7,7 +7,7 @@
 ;; This file asserts ONLY the hypotheses. Expected `sat`: the hypotheses
 ;; are consistent, so the companion `unsat` proof is not vacuous.
 ;; Modeled Zig source:
-;; --- src/flat/read_cache.zig:70 (init)
+;; --- src/flat/read_cache.zig:71 (init)
 ;;   |         pub fn init(allocator: std.mem.Allocator, max_bytes: usize) Self {
 ;;   |             const cap = max_bytes / @max(entry_bytes, 1);
 ;;   |             return .{ .allocator = allocator, .max_entries = cap };
