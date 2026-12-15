@@ -54,7 +54,8 @@ pub const StorageMapWrite = struct {
     /// Whether the address has a storage map after the block.
     present: bool,
     /// True when the block removed the whole map (self-destruct, `clear`);
-    /// `apply` then drops the target map and rebuilds it from `reset_slots`.
+    /// `apply` then drops the target map, rebuilds its slots from `reset_slots`,
+    /// and uses `present` to restore a map with no surviving slots.
     reset: bool,
 };
 
@@ -262,7 +263,10 @@ pub fn apply(diff: *const BlockStateDiff, target: *state_manager.StateManager) !
     const storage = &journal.storage_cache;
 
     for (diff.storage_maps.items) |write| {
-        if (write.reset) storage.deleteAccount(write.address);
+        if (!write.reset) continue;
+        // deleteAccount journals a removed map but cannot report allocation failure.
+        if (storage.checkpoints.items.len > 0) try storage.undo_log.ensureUnusedCapacity(storage.allocator, 1);
+        storage.deleteAccount(write.address);
     }
     for (diff.reset_slots.items) |write| {
         try storage.put(write.address, write.slot, write.post orelse 0);
@@ -275,7 +279,7 @@ pub fn apply(diff: *const BlockStateDiff, target: *state_manager.StateManager) !
         }
     }
     for (diff.storage_maps.items) |write| {
-        if (write.reset) continue;
+        // A reset may recreate an empty map, leaving no reset slots to put.
         try syncStorageMapPresence(storage, write);
     }
     for (diff.accounts.items) |write| {
@@ -306,6 +310,9 @@ fn syncStorageMapPresence(storage: *state_manager.StorageCache, write: StorageMa
     if (has_map) return;
     // The block left an empty storage map behind. Create one through the
     // journaled API: write a slot, then remove it.
+    // Reserve the new map, put and delete together. The final delete cannot
+    // report allocation failure, and put only reserves the first two entries.
+    if (storage.checkpoints.items.len > 0) try storage.undo_log.ensureUnusedCapacity(storage.allocator, 3);
     try storage.put(write.address, 0, 0);
     _ = storage.delete(write.address, 0);
 }
@@ -419,6 +426,66 @@ fn expectSameState(expected: *state_manager.StateManager, actual: *state_manager
         try std.testing.expectEqualSlices(u8, kv.value_ptr.*, other);
     }
     try std.testing.expectEqual(e.cleared_storage_accounts.count(), a.cleared_storage_accounts.count());
+}
+
+test "apply preserves an empty recreated map and reverts to the original slots" {
+    const a = std.testing.allocator;
+    var source = try state_manager.StateManager.init(a, null);
+    defer source.deinit();
+    var target = try state_manager.StateManager.init(a, null);
+    defer target.deinit();
+    const address = primitives.Address{ .bytes = @splat(0xa5) };
+    const removed = primitives.Address{ .bytes = @splat(0xb6) };
+    for ([_]*state_manager.StateManager{ &source, &target }) |sm| {
+        try sm.journaled_state.storage_cache.put(address, 0, 41);
+        try sm.journaled_state.storage_cache.put(removed, 7, 43);
+    }
+    try source.checkpoint();
+    const marks = JournalMarks.current(&source);
+    const storage = &source.journaled_state.storage_cache;
+    storage.deleteAccount(address);
+    storage.deleteAccount(removed);
+    try storage.put(address, 4, 11);
+    try std.testing.expect(storage.delete(address, 4));
+    var diff = try capture(a, &source, marks);
+    defer diff.deinit(a);
+    try std.testing.expectEqual(0, diff.reset_slots.items.len);
+    const replayed = &target.journaled_state.storage_cache;
+    var trie = @import("block_builder.zig").StorageTrieCache.init(a);
+    defer trie.deinit();
+    replayed.observer = trie.observer();
+    defer replayed.observer = null;
+    const before = try trie.computeRoot(address, replayed.cache.getPtr(address).?);
+    try target.checkpoint();
+    try apply(&diff, &target);
+    try std.testing.expect(replayed.cache.contains(address));
+    try std.testing.expect(!replayed.cache.contains(removed));
+    try expectSameState(&source, &target);
+    const empty = try trie.computeRoot(address, replayed.cache.getPtr(address).?);
+    try std.testing.expectEqual(primitives.State.EMPTY_TRIE_ROOT, empty);
+    source.revert();
+    target.revert();
+    try expectSameState(&source, &target);
+    try std.testing.expectEqual(before, try trie.computeRoot(address, replayed.cache.getPtr(address).?));
+    try std.testing.expectEqual(@as(?u256, 41), replayed.get(address, 0));
+    try std.testing.expectEqual(@as(?u256, 43), replayed.get(removed, 7));
+}
+
+test "creating an empty map is reversible under allocation failure" {
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, struct {
+        fn run(allocator: std.mem.Allocator) !void {
+            var storage = try state_manager.StorageCache.init(allocator);
+            defer storage.deinit();
+            const address = primitives.Address{ .bytes = @splat(0x57) };
+            try storage.checkpoint();
+            defer {
+                storage.revert();
+                std.debug.assert(!storage.cache.contains(address));
+            }
+            try syncStorageMapPresence(&storage, .{ .address = address, .present = true, .reset = true });
+            try std.testing.expectEqual(0, storage.cache.get(address).?.count());
+        }
+    }.run, .{});
 }
 
 test "capture preserves insert order across accounts and isolates resets" {
