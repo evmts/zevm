@@ -6,7 +6,7 @@
 ;; Method  : assert hypotheses and NOT(claim). Expected `unsat`: no
 ;;           counterexample exists over the full bit-precise input space.
 ;; Modeled Zig source:
-;; --- src/flat/keys.zig:109 (historyStorageIndex)
+;; --- src/flat/keys.zig:108 (historyStorageIndex)
 ;;   | pub fn historyStorageIndex(storage_key: [64]u8, block_number: u64) HistoryKey {
 ;;   |     var out = HistoryKey{ .len = 1 + 1 + 64 + 8 };
 ;;   |     out.buf[0] = 'i';

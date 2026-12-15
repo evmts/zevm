@@ -3,6 +3,7 @@
 //! Encodes and decodes branch (17-item), extension (2-item), and leaf (2-item)
 //! nodes with exact Yellow Paper `<32`-byte child inlining semantics.
 const std = @import("std");
+const crypto = @import("crypto");
 const path_key = @import("path_key.zig");
 
 pub const empty_trie_root: [32]u8 = .{
@@ -27,9 +28,7 @@ pub const ChildRef = union(enum) {
             @memcpy(out.inline_rlp.buf[0..rlp.len], rlp);
             return out;
         }
-        var h: [32]u8 = undefined;
-        std.crypto.hash.sha3.Keccak256.hash(rlp, &h, .{});
-        return .{ .hash = h };
+        return .{ .hash = rootHashOfRlp(rlp) };
     }
 
     pub fn isEmpty(self: ChildRef) bool {
@@ -296,9 +295,7 @@ pub fn decodeNode(allocator: std.mem.Allocator, rlp: []const u8) !Node {
 /// Computes the canonical 32-byte root hash of a root node RLP (`keccak256(rlp)`).
 pub fn rootHashOfRlp(rlp: []const u8) [32]u8 {
     if (rlp.len == 0) return empty_trie_root;
-    var out: [32]u8 = undefined;
-    std.crypto.hash.sha3.Keccak256.hash(rlp, &out, .{});
-    return out;
+    return crypto.keccak_arm64.digest(rlp);
 }
 
 const RawPeek = union(enum) {
@@ -620,4 +617,22 @@ test "single-slot replacement requires canonical sibling encodings" {
     const body = [_]u8{ 0xb8, 32 } ++ ([_]u8{1} ** 32) ++ ([_]u8{0x80} ** 16);
     try std.testing.expect(!(try inspectBranchSlotBody(&body, 1, 1)).canonical);
     try std.testing.expect(!(try inspectBranchSlotBody(&body, 1, 0)).canonical);
+}
+
+test "trie hashes match portable Keccak across inline and sponge boundaries" {
+    var data: [534]u8 = undefined;
+    for (&data, 0..) |*b, i| b.* = @truncate(i * 43 + 7);
+    try std.testing.expectEqual(empty_trie_root, rootHashOfRlp(""));
+    for ([_]usize{ 1, 31, 32, 33, 55, 56, 135, 136, 137, 271, 272, 273, 532 }) |len| {
+        const input = data[1..][0..len];
+        var expected: [32]u8 = undefined;
+        std.crypto.hash.sha3.Keccak256.hash(input, &expected, .{});
+        try std.testing.expectEqual(expected, rootHashOfRlp(input));
+        const child = ChildRef.fromNodeRlp(input);
+        if (len < 32) {
+            try std.testing.expectEqualSlices(u8, input, child.inline_rlp.buf[0..len]);
+        } else {
+            try std.testing.expectEqual(expected, child.hash);
+        }
+    }
 }
