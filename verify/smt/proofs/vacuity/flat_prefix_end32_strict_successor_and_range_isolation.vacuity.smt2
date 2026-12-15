@@ -9,7 +9,7 @@
 ;; This file asserts ONLY the hypotheses. Expected `sat`: the hypotheses
 ;; are consistent, so the companion `unsat` proof is not vacuous.
 ;; Modeled Zig source:
-;; --- src/flat/keys.zig:57 (prefixEnd32)
+;; --- src/flat/keys.zig:56 (prefixEnd32)
 ;;   | pub fn prefixEnd32(prefix: [32]u8) ?[32]u8 {
 ;;   |     var out = prefix;
 ;;   |     var i: usize = 32;

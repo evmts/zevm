@@ -6,7 +6,7 @@
 ;; Method  : assert hypotheses and NOT(claim). Expected `unsat`: no
 ;;           counterexample exists over the full bit-precise input space.
 ;; Modeled Zig source:
-;; --- src/flat/keys.zig:44 (storageKey)
+;; --- src/flat/keys.zig:43 (storageKey)
 ;;   | pub fn storageKey(account_hash: [32]u8, slot_hash: [32]u8) [64]u8 {
 ;;   |     var out: [64]u8 = undefined;
 ;;   |     out[0..32].* = account_hash;

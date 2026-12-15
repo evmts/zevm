@@ -7,7 +7,7 @@
 ;; Method  : assert hypotheses and NOT(claim). Expected `unsat`: no
 ;;           counterexample exists over the full bit-precise input space.
 ;; Modeled Zig source:
-;; --- src/pathtrie/node_codec.zig:23 (fromNodeRlp)
+;; --- src/pathtrie/node_codec.zig:24 (fromNodeRlp)
 ;;   |     pub fn fromNodeRlp(rlp: []const u8) ChildRef {
 ;;   |         if (rlp.len == 0) return .empty;
 ;;   |         if (rlp.len < 32) {
@@ -15,9 +15,7 @@
 ;;   |             @memcpy(out.inline_rlp.buf[0..rlp.len], rlp);
 ;;   |             return out;
 ;;   |         }
-;;   |         var h: [32]u8 = undefined;
-;;   |         std.crypto.hash.sha3.Keccak256.hash(rlp, &h, .{});
-;;   |         return .{ .hash = h };
+;;   |         return .{ .hash = rootHashOfRlp(rlp) };
 ;;   |     }
 ;; ==========================================================================
 (set-info :smt-lib-version 2.6)

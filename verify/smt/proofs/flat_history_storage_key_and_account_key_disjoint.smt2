@@ -6,7 +6,7 @@
 ;; Method  : assert hypotheses and NOT(claim). Expected `unsat`: no
 ;;           counterexample exists over the full bit-precise input space.
 ;; Modeled Zig source:
-;; --- src/flat/keys.zig:81 (historyAccountChange)
+;; --- src/flat/keys.zig:80 (historyAccountChange)
 ;;   | pub fn historyAccountChange(block_number: u64, account_hash: [32]u8) HistoryKey {
 ;;   |     var out = HistoryKey{ .len = 1 + 8 + 1 + 32 };
 ;;   |     out.buf[0] = 'd';
@@ -15,7 +15,7 @@
 ;;   |     out.buf[10..42].* = account_hash;
 ;;   |     return out;
 ;;   | }
-;; --- src/flat/keys.zig:90 (historyStorageChange)
+;; --- src/flat/keys.zig:89 (historyStorageChange)
 ;;   | pub fn historyStorageChange(block_number: u64, storage_key: [64]u8) HistoryKey {
 ;;   |     var out = HistoryKey{ .len = 1 + 8 + 1 + 64 };
 ;;   |     out.buf[0] = 'd';
