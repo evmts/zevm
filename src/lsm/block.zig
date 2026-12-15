@@ -80,11 +80,13 @@ fn x86HasSse42() bool {
     if (comptime x86_comptime_sse42) return true;
     const cached = x86_sse42_state.load(.monotonic);
     if (cached != 0) return cached == 2;
+    var eax: u32 = undefined;
     var ecx: u32 = undefined;
     asm volatile ("cpuid"
-        : [_] "={ecx}" (ecx),
+        : [_] "={eax}" (eax),
+          [_] "={ecx}" (ecx),
         : [_] "{eax}" (@as(u32, 1)),
-        : .{ .eax = true, .ebx = true, .edx = true });
+        : .{ .ebx = true, .edx = true });
     const supported = (ecx & (@as(u32, 1) << 20)) != 0;
     x86_sse42_state.store(if (supported) 2 else 1, .monotonic);
     return supported;

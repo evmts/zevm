@@ -47,7 +47,7 @@
 ;;   |     if (filter.len == 0) return true;
 ;;   |     return mayContainFast(filter, blockedBlockCount(filter), hash);
 ;;   | }
-;; --- src/lsm/sstable.zig:91 (open)
+;; --- src/lsm/sstable.zig:89 (open)
 ;;   |     pub fn open(allocator: std.mem.Allocator, dir: std.fs.Dir, column: u8, id: u64) !*Table {
 ;;   |         var name: NameBuffer = undefined;
 ;;   |         const file = dir.openFile(fileName(&name, id), .{}) catch |err|
@@ -96,7 +96,7 @@
 ;;   |         std.debug.assert(block.order(self.min, self.max) != .gt);
 ;;   |         return self;
 ;;   |     }
-;; --- src/lsm/sstable.zig:234 (getCoveredPrefixed)
+;; --- src/lsm/sstable.zig:197 (getCoveredPrefixed)
 ;;   |     pub fn getCoveredPrefixed(
 ;;   |         self: *const Table,
 ;;   |         cache: *block_cache.BlockCache,
@@ -110,9 +110,9 @@
 ;;   |         }
 ;;   |         const slot_idx = if (self.index_slots.len == 1) 0 else lowerBoundSlot(self.index_slots, key, key_prefix);
 ;;   |         if (slot_idx >= self.index_slots.len) return error.Corrupt;
-;;   |         const idx_ref = try self.acquireIndexBlock(&self.index_slots[slot_idx], cache);
-;;   |         defer if (idx_ref.owned) idx_ref.blk.release();
-;;   |         const idx_view = try block.View.init(idx_ref.blk.payload());
+;;   |         const index = try self.readHandle(cache, self.index_slots[slot_idx].handle);
+;;   |         defer index.release();
+;;   |         const idx_view = try block.View.init(index.payload());
 ;;   |         const data_entry = try idx_view.lowerBoundEntry(key) orelse return error.Corrupt;
 ;;   |         const data_handle = try block.load(block.Handle, data_entry.value orelse "");
 ;;   |         const data_blk = try self.readHandle(cache, data_handle);

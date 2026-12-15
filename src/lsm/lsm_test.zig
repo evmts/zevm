@@ -960,6 +960,23 @@ test "writer_pending fairness prevents install starvation under saturated concur
     try testing.expect(store_gpa.deinit() == .ok);
 }
 
+test "crash: a torn primary WAL before an empty successor is corruption" {
+    var h: Harness = undefined;
+    try h.init(small);
+    defer h.release();
+    try writeNumbered(h.store.backend(), 0, true);
+    h.store.deinit();
+    const image = try h.logBytes();
+    defer testing.allocator.free(image);
+    const truncated = image[0 .. image.len - 1];
+    try h.tmp.dir.writeFile(.{ .sub_path = "kv/wal.log", .data = truncated });
+    try h.tmp.dir.writeFile(.{ .sub_path = "kv/wal-000000000001.log", .data = "" });
+    try testing.expectError(error.Corrupt, h.store.init(testing.allocator, h.path, small));
+    const after = try h.logBytes();
+    defer testing.allocator.free(after);
+    try testing.expectEqualSlices(u8, truncated, after);
+}
+
 test "batched publication keeps caller order for repeated keys across columns and WAL replay" {
     var h: Harness = undefined;
     try h.init(.{ .background_compaction = false });
