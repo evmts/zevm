@@ -119,7 +119,7 @@ pub const FlatDb = struct {
     }
 
     pub fn getAccount(self: *FlatDb, tip_hash: [32]u8, address: [20]u8) !?codec.AccountRecord {
-        return self.getAccountByHash(tip_hash, keys.accountHash(address));
+        return self.getAccountByHash(tip_hash, self.cache.accountHash(address));
     }
 
     pub fn getStorageByHash(self: *FlatDb, tip_hash: [32]u8, account_hash: [32]u8, slot_hash: [32]u8) !u256 {
@@ -139,12 +139,12 @@ pub const FlatDb = struct {
     }
 
     pub fn getStorage(self: *FlatDb, tip_hash: [32]u8, address: [20]u8, slot: u256) !u256 {
-        return self.getStorageByHash(tip_hash, keys.accountHash(address), keys.slotHash(slot));
+        return self.getStorageByHash(tip_hash, self.cache.accountHash(address), self.cache.slotHash(slot));
     }
 
     /// EIP-7610 disk-aware non-empty storage check (never hydrates all slots).
     pub fn hasStorage(self: *FlatDb, tip_hash: [32]u8, address: [20]u8) !bool {
-        const ah = keys.accountHash(address);
+        const ah = self.cache.accountHash(address);
         if (try self.getAccountByHash(tip_hash, ah)) |acct| {
             return !std.mem.eql(u8, &acct.storage_root, &codec.empty_trie_root);
         }
@@ -254,7 +254,7 @@ pub const FlatDb = struct {
     }
 
     pub fn getAccountAt(self: *FlatDb, tip_hash: [32]u8, block_number: u64, address: [20]u8) !?codec.AccountRecord {
-        return history.accountAt(self, tip_hash, block_number, keys.accountHash(address));
+        return history.accountAt(self, tip_hash, block_number, self.cache.accountHash(address));
     }
 
     pub fn getAccountByHashAt(
@@ -267,7 +267,7 @@ pub const FlatDb = struct {
     }
 
     pub fn getStorageAt(self: *FlatDb, tip_hash: [32]u8, block_number: u64, address: [20]u8, slot: u256) !u256 {
-        return history.storageAt(self, tip_hash, block_number, keys.accountHash(address), keys.slotHash(slot));
+        return history.storageAt(self, tip_hash, block_number, self.cache.accountHash(address), self.cache.slotHash(slot));
     }
 
     pub fn getStorageByHashAt(

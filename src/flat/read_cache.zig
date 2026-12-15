@@ -3,6 +3,7 @@
 //! Pure OS-free module (`std.Thread` forbidden). Caches both hits and negative
 //! lookups (`null` account / `0` slot) to avoid repeated KV probes on cold reads,
 //! strictly evicting least-recently-used entries once `used_bytes > max_bytes`.
+const keys = @import("keys.zig");
 const std = @import("std");
 const codec = @import("codec.zig");
 
@@ -233,16 +234,66 @@ pub const CodeCache = struct {
     }
 };
 
+/// Per-FlatDb, like the state LRUs. Only the serialized read path mutates
+/// these tables. Pure hashes stay valid across clears, wipes and reorgs.
+fn HashMemo(comptime K: type, comptime digest: fn (K) [32]u8) type {
+    return struct {
+        const Entry = struct {
+            key: K = undefined,
+            hash: [32]u8 = undefined,
+            valid: bool = false,
+        };
+
+        entries: []Entry = &.{},
+        capacity: usize,
+
+        fn init(bytes: usize) @This() {
+            const n = bytes / @sizeOf(Entry);
+            return .{ .capacity = if (n == 0) 0 else std.math.floorPowerOfTwo(usize, n) };
+        }
+
+        fn reserved(self: @This()) usize {
+            return self.capacity * @sizeOf(Entry);
+        }
+
+        fn get(self: *@This(), allocator: std.mem.Allocator, key: K) [32]u8 {
+            if (self.capacity == 0) return digest(key);
+            if (self.entries.len == 0) {
+                self.entries = allocator.alloc(Entry, self.capacity) catch {
+                    self.capacity = 0;
+                    return digest(key);
+                };
+                @memset(self.entries, .{});
+            }
+            const index = std.hash.Wyhash.hash(0, std.mem.asBytes(&key)) & (self.capacity - 1);
+            const entry = &self.entries[@intCast(index)];
+            if (entry.valid and std.meta.eql(entry.key, key)) return entry.hash;
+            const hash = digest(key);
+            entry.* = .{ .key = key, .hash = hash, .valid = true };
+            return hash;
+        }
+    };
+}
+
 pub const ReadCache = struct {
     accounts: BoundedLru([32]u8, ?codec.AccountRecord, 192),
     storage: BoundedLru([64]u8, u256, 144),
     codes: CodeCache,
+    addresses: HashMemo([20]u8, keys.accountHash),
+    slots: HashMemo(u256, keys.slotHash),
 
     pub fn init(allocator: std.mem.Allocator, total_bytes: usize) ReadCache {
-        const acct_bytes = (total_bytes * 25) / 100;
-        const slot_bytes = (total_bytes * 60) / 100;
-        const code_bytes = total_bytes - acct_bytes - slot_bytes;
+        // Reserve at most 1/64 of the existing budget, leaving small caches alone.
+        const budget = if (total_bytes < 256 * 1024) 0 else @min(total_bytes / 64, 512 * 1024);
+        const addresses = HashMemo([20]u8, keys.accountHash).init(budget / 3);
+        const slots = HashMemo(u256, keys.slotHash).init(budget - budget / 3);
+        const state_bytes = total_bytes - addresses.reserved() - slots.reserved();
+        const acct_bytes = (state_bytes * 25) / 100;
+        const slot_bytes = (state_bytes * 60) / 100;
+        const code_bytes = state_bytes - acct_bytes - slot_bytes;
         return .{
+            .addresses = addresses,
+            .slots = slots,
             .accounts = BoundedLru([32]u8, ?codec.AccountRecord, 192).init(allocator, acct_bytes),
             .storage = BoundedLru([64]u8, u256, 144).init(allocator, slot_bytes),
             .codes = CodeCache.init(allocator, code_bytes),
@@ -250,9 +301,19 @@ pub const ReadCache = struct {
     }
 
     pub fn deinit(self: *ReadCache) void {
+        self.storage.allocator.free(self.addresses.entries);
+        self.storage.allocator.free(self.slots.entries);
         self.accounts.deinit();
         self.storage.deinit();
         self.codes.deinit();
+    }
+
+    pub fn accountHash(self: *ReadCache, address: [20]u8) [32]u8 {
+        return self.addresses.get(self.storage.allocator, address);
+    }
+
+    pub fn slotHash(self: *ReadCache, slot: u256) [32]u8 {
+        return self.slots.get(self.storage.allocator, slot);
     }
 
     pub fn clear(self: *ReadCache) void {
@@ -321,4 +382,37 @@ test "memaudit: BoundedLru reuses invalidated slots instead of growing" {
         for (0..64) |key| lru.invalidate(key);
     }
     try std.testing.expect(lru.nodes.items.len <= 64);
+}
+
+test "ReadCache checks full hash preimages on collision and across clears" {
+    const budget = 64 * 1024 * 1024;
+    var cache = ReadCache.init(std.testing.allocator, budget);
+    defer cache.deinit();
+    try std.testing.expect(cache.addresses.reserved() + cache.slots.reserved() <= budget / 64);
+    try std.testing.expectEqual(@as(usize, 0), cache.addresses.entries.len);
+    cache.addresses.capacity = 1;
+    cache.slots.capacity = 1;
+    for ([_]u8{ 0, 1, 1, 0, 255, 0 }) |i| {
+        var addr = [_]u8{0} ** 20;
+        addr[19] = i;
+        const slot = @as(u256, i) << 248;
+        try std.testing.expectEqual(keys.accountHash(addr), cache.accountHash(addr));
+        try std.testing.expectEqual(keys.slotHash(slot), cache.slotHash(slot));
+        cache.clear();
+    }
+    try std.testing.expectEqual(@as(usize, 1), cache.slots.entries.len);
+    try std.testing.expectEqual(@as(usize, 1), cache.addresses.entries.len);
+}
+
+test "ReadCache computes hashes directly for small budgets and allocation failure" {
+    for ([_]usize{ 0, 4096, 256 * 1024 }) |budget| {
+        var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
+        var cache = ReadCache.init(failing.allocator(), budget);
+        defer cache.deinit();
+        const addr = [_]u8{0xfa} ** 20;
+        try std.testing.expectEqual(keys.accountHash(addr), cache.accountHash(addr));
+        try std.testing.expectEqual(keys.slotHash(42), cache.slotHash(42));
+        try std.testing.expectEqual(budget >= 256 * 1024, failing.has_induced_failure);
+        try std.testing.expectEqual(@as(usize, 0), cache.addresses.capacity + cache.slots.capacity);
+    }
 }
