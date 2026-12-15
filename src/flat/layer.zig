@@ -70,6 +70,11 @@ pub const BlockLayer = struct {
         gop.value_ptr.* = record;
     }
 
+    /// Reserve space without publishing slots or charging their logical size.
+    pub fn reserveStorage(self: *BlockLayer, additional: u32) !void {
+        try self.storage.ensureUnusedCapacity(self.allocator, additional);
+    }
+
     pub fn putStorage(self: *BlockLayer, storage_key: [64]u8, value: u256) !void {
         const gop = try self.storage.getOrPut(self.allocator, storage_key);
         if (!gop.found_existing) self.approx_bytes += 112;

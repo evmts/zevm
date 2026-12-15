@@ -464,25 +464,25 @@ fn stageDirtyStorage(
     layer: *flat_layer.BlockLayer,
     slots_by_acct: *std.AutoHashMapUnmanaged([32]u8, std.ArrayListUnmanaged(SlotWrite)),
 ) !void {
-    var last_addr: ?[20]u8 = null;
-    var last_ah: [32]u8 = undefined;
-    var slot_it = sm.dirtyStorage();
-    while (slot_it.next()) |entry| {
-        const ah = if (last_addr) |prev| blk: {
-            if (std.mem.eql(u8, &prev, &entry.address.bytes)) break :blk last_ah;
-            last_addr = entry.address.bytes;
-            last_ah = flat_keys.accountHash(entry.address.bytes);
-            break :blk last_ah;
-        } else blk: {
-            last_addr = entry.address.bytes;
-            last_ah = flat_keys.accountHash(entry.address.bytes);
-            break :blk last_ah;
-        };
-        const sh = flat_keys.slotHash(entry.slot);
-        try layer.putStorage(flat_keys.storageKey(ah, sh), entry.value);
+    // The dirty storage overlay is already grouped by account. Reserve once
+    // per group, including zero-valued tombstones but excluding empty maps.
+    // Only the destination layer changes while these overlay iterators are live.
+    var accounts = sm.dirtyStorage().accounts;
+    while (accounts.next()) |account| {
+        const count = account.value_ptr.count();
+        if (count == 0) continue;
+        const ah = flat_keys.accountHash(account.key_ptr.bytes);
         const gop = try slots_by_acct.getOrPut(allocator, ah);
         if (!gop.found_existing) gop.value_ptr.* = .empty;
-        try gop.value_ptr.append(allocator, .{ .slot_hash = sh, .value = entry.value });
+        try gop.value_ptr.ensureUnusedCapacity(allocator, count);
+        try layer.reserveStorage(count);
+        var slots = account.value_ptr.iterator();
+        while (slots.next()) |slot| {
+            const sh = flat_keys.slotHash(slot.key_ptr.*);
+            const value = slot.value_ptr.*;
+            try layer.putStorage(flat_keys.storageKey(ah, sh), value);
+            gop.value_ptr.appendAssumeCapacity(.{ .slot_hash = sh, .value = value });
+        }
     }
 }
 
@@ -641,8 +641,10 @@ fn collectDirtyAddresses(
     while (a_it.next()) |e| try out.put(allocator, e.key_ptr.*, {});
     var c_it = sm.dirtyCode();
     while (c_it.next()) |e| try out.put(allocator, e.key_ptr.*, {});
-    var s_it = sm.dirtyStorage();
-    while (s_it.next()) |e| try out.put(allocator, e.address, {});
+    var s_it = sm.dirtyStorage().accounts;
+    while (s_it.next()) |account| {
+        if (account.value_ptr.count() != 0) try out.put(allocator, account.key_ptr.*, {});
+    }
     var w_it = sm.clearedStorageAccounts();
     while (w_it.next()) |a| try out.put(allocator, a.*, {});
     var d_it = sm.deletedAccounts();
@@ -902,4 +904,64 @@ test "rewindPersistedBlock atomically restores accounts, storage, wipes, and Pat
     });
     try std.testing.expect(!std.mem.eql(u8, &root2a, &root2b));
     try std.testing.expect(!std.mem.eql(u8, &root1, &root2b));
+}
+
+test "grouped storage staging preserves final writes and tombstones and skips empty maps" {
+    const allocator = std.testing.allocator;
+    var sm = try state_manager.StateManager.init(allocator, null);
+    defer sm.deinit();
+    const zero = [_]u8{0} ** 32;
+    var layer = flat_layer.BlockLayer.init(allocator, 1, zero, zero, zero);
+    defer layer.deinit();
+    const a = primitives.Address{ .bytes = [_]u8{1} ** 20 };
+    const b = primitives.Address{ .bytes = [_]u8{2} ** 20 };
+    const c = primitives.Address{ .bytes = [_]u8{3} ** 20 };
+    const d = primitives.Address{ .bytes = [_]u8{4} ** 20 };
+    const cache = &sm.journaled_state.storage_cache;
+    for (0..512) |i| try cache.put(a, i, i + 1);
+    try cache.put(a, 7, 0);
+    try cache.put(b, 7, 12);
+    try cache.put(c, 1, 14);
+    try std.testing.expect(cache.delete(c, 1));
+    try std.testing.expectEqual(0, cache.cache.getPtr(c).?.count());
+    try cache.put(d, 9, 0);
+
+    var dirty = std.AutoHashMapUnmanaged(primitives.Address, void).empty;
+    defer dirty.deinit(allocator);
+    try collectDirtyAddresses(allocator, &sm, &dirty);
+    try std.testing.expect(dirty.contains(a) and dirty.contains(b) and !dirty.contains(c));
+    try std.testing.expect(dirty.contains(d));
+    var groups = std.AutoHashMapUnmanaged([32]u8, std.ArrayListUnmanaged(SlotWrite)).empty;
+    defer {
+        var lists = groups.valueIterator();
+        while (lists.next()) |list| list.deinit(allocator);
+        groups.deinit(allocator);
+    }
+    try stageDirtyStorage(allocator, &sm, &layer, &groups);
+    try std.testing.expectEqual(3, groups.count());
+    try std.testing.expect(!groups.contains(flat_keys.accountHash(c.bytes)));
+    var reference = flat_layer.BlockLayer.init(allocator, 1, zero, zero, zero);
+    defer reference.deinit();
+    var expected = sm.dirtyStorage();
+    var last: ?[32]u8 = null;
+    var index: usize = 0;
+    while (expected.next()) |entry| {
+        const ah = flat_keys.accountHash(entry.address.bytes);
+        const sh = flat_keys.slotHash(entry.slot);
+        const key = flat_keys.storageKey(ah, sh);
+        try reference.putStorage(key, entry.value);
+        if (last == null or !std.mem.eql(u8, &last.?, &ah)) {
+            if (last) |prev| try std.testing.expectEqual(index, groups.get(prev).?.items.len);
+            last = ah;
+            index = 0;
+        }
+        const write = groups.get(ah).?.items[index];
+        try std.testing.expectEqual(sh, write.slot_hash);
+        try std.testing.expectEqual(entry.value, write.value);
+        try std.testing.expectEqual(entry.value, layer.storage.get(key).?);
+        index += 1;
+    }
+    try std.testing.expectEqual(index, groups.get(last.?).?.items.len);
+    try std.testing.expectEqual(514, layer.storage.count());
+    try std.testing.expectEqual(reference.approx_bytes, layer.approx_bytes);
 }
