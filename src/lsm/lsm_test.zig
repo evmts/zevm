@@ -685,6 +685,15 @@ test "four readers see complete batches while a writer flushes and compacts" {
                 value[0..4].* = key;
                 var generation: [8]u8 = undefined;
                 std.mem.writeInt(u64, &generation, i, .big);
+                // Exercise both publication paths under concurrent readers.
+                if (i % 32 == 0) {
+                    var batch: [33]kv.Op = undefined;
+                    for (batch[0..32], 0..) |*op, j| {
+                        op.* = .{ .column = .meta, .key = if (j % 2 == 0) "z" else "a", .value = &generation };
+                    }
+                    batch[32] = .{ .column = .accounts, .key = &key, .value = &value };
+                    return target.write(&batch, false);
+                }
                 try target.write(&.{
                     .{ .column = .meta, .key = "a", .value = &generation },
                     .{ .column = .accounts, .key = &key, .value = &value },
@@ -949,4 +958,29 @@ test "writer_pending fairness prevents install starvation under saturated concur
         try testing.expectEqual(@as(u32, 0), store_impl.writer_pending.load(.acquire));
     }
     try testing.expect(store_gpa.deinit() == .ok);
+}
+
+test "batched publication keeps caller order for repeated keys across columns and WAL replay" {
+    var h: Harness = undefined;
+    try h.init(.{ .background_compaction = false });
+    defer h.deinit();
+    var ops: [192]kv.Op = undefined;
+    for (&ops, 0..) |*op, i| {
+        op.* = .{
+            .column = if (i % 2 == 0) .accounts else .storage,
+            .key = if (i % 4 < 2) "z" else "a",
+            .value = "old",
+        };
+    }
+    ops[188].value = null;
+    ops[189].value = "slot";
+    ops[190].value = "account";
+    ops[191].value = null;
+    try h.store.backend().write(&ops, true);
+    for (0..3) |i| {
+        if (i == 1) try h.reopen();
+        if (i == 2) try h.store.flush();
+        try expectScan(h.store.backend(), .accounts, "", &.{"a=account"});
+        try expectScan(h.store.backend(), .storage, "", &.{"z=slot"});
+    }
 }

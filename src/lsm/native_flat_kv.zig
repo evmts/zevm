@@ -482,14 +482,40 @@ pub const NativeFlatKv = struct {
         try self.node_buf.resize(self.allocator, ops.len);
         const nodes = self.node_buf.items;
         // Allocate before logging, so nothing can fail once the batch is in the log.
-        for (nodes, ops, first_seq..) |*node, op, seq| {
-            node.* = try self.columns[@intFromEnum(op.column)].memory.prepare(op.key, op.value, seq);
+        // Bucket large writes in the existing pointer buffer. Do not reorder
+        // ops or change per-column allocation order or per-operation sequence.
+        var ends = [_]usize{0} ** kv.Column.count;
+        if (ops.len >= memtable.batch_threshold) {
+            for (ops) |op| ends[@intFromEnum(op.column)] += 1;
+            var start: usize = 0;
+            for (&ends) |*offset| {
+                const count = offset.*;
+                offset.* = start;
+                start += count;
+            }
+            for (ops, first_seq..) |op, seq| {
+                const c = @intFromEnum(op.column);
+                nodes[ends[c]] = try self.columns[c].memory.prepare(op.key, op.value, seq);
+                ends[c] += 1;
+            }
+        } else {
+            for (nodes, ops, first_seq..) |*node, op, seq| {
+                node.* = try self.columns[@intFromEnum(op.column)].memory.prepare(op.key, op.value, seq);
+            }
         }
         const active = self.activeWal();
         try active.appendWithBuf(self.allocator, &self.wal_buf, ops, first_seq);
         const last_seq = first_seq + ops.len - 1;
         if (sync) try active.sync(last_seq);
-        for (nodes, ops) |node, op| self.columns[@intFromEnum(op.column)].memory.link(node);
+        if (ops.len >= memtable.batch_threshold) {
+            var start: usize = 0;
+            for (ends, 0..) |end, c| {
+                if (end > start) self.columns[c].memory.linkBatch(nodes[start..end]);
+                start = end;
+            }
+        } else {
+            for (nodes, ops) |node, op| self.columns[@intFromEnum(op.column)].memory.link(node);
+        }
         self.visible_seq.store(last_seq, .release);
         if (self.wal_buf.capacity > 8 * 1024 * 1024) self.wal_buf.shrinkAndFree(self.allocator, 0);
         if (self.node_buf.capacity > 65536) self.node_buf.shrinkAndFree(self.allocator, 0);
