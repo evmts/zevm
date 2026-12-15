@@ -2288,3 +2288,29 @@ test "nested STATICCALL to ecrecover (0x01) fails below 3000 gas and returns emp
         try std.testing.expectEqual(@as(u256, 0), result.word);
     }
 }
+
+test "failed creation receipt retains the attempted address without deploying code" {
+    const allocator = std.testing.allocator;
+    var sm = try state_manager.StateManager.init(allocator, null);
+    defer sm.deinit();
+    var adapter = host_adapter.HostAdapter{ .state = &sm };
+    try sm.setBalance(r1_sender, r1_sender_balance);
+    const nonce = 128;
+    try sm.setNonce(r1_sender, nonce);
+    const expected = try primitives.Address.calculateCreateAddress(allocator, r1_sender, nonce);
+    const revert_init = [_]u8{ 0x60, 0, 0x60, 0, 0xfd };
+    var receipt = try tx_processor.processTransactionWithOptions(
+        allocator,
+        &sm,
+        adapter.hostInterface(),
+        r1_sender,
+        makeLegacyTx(.{ .to = null, .value = 0, .data = &revert_init, .gas_limit = 100_000, .gas_price = 1, .nonce = nonce }),
+        defaultBlockContext(),
+        .{ .hardfork_override = .BYZANTIUM },
+    );
+    defer receipt.deinit(allocator);
+    try std.testing.expect(!receipt.status.?.success);
+    try std.testing.expectEqual(@as(?primitives.Address, expected), receipt.contract_address);
+    try std.testing.expectEqual(@as(u64, nonce + 1), try sm.getNonce(r1_sender));
+    try std.testing.expectEqual(@as(usize, 0), (try sm.getCode(expected)).len);
+}
