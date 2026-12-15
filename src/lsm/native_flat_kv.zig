@@ -353,7 +353,7 @@ pub const NativeFlatKv = struct {
             return;
         }
         self.closed = true;
-        _ = self.prefix_generation.fetchAdd(1, .release);
+        _ = self.prefix_generation.fetchAdd(2, .release);
         self.unlockAllStripes();
         self.syncLog() catch |err| log.warn(.lsm, "close_sync_failed error={s}", .{@errorName(err)});
         for (self.retired.items) |table| table.release();
@@ -536,6 +536,9 @@ pub const NativeFlatKv = struct {
         } else {
             for (nodes, ops) |node, op| self.columns[@intFromEnum(op.column)].memory.link(node);
         }
+        // The write mutex serializes commits. Mark the publication window
+        // before exposing any new sequence to readers, then close it.
+        _ = self.prefix_generation.fetchAdd(1, .acq_rel);
         self.visible_seq.store(last_seq, .release);
         _ = self.prefix_generation.fetchAdd(1, .release);
         if (self.wal_buf.capacity > 8 * 1024 * 1024) self.wal_buf.shrinkAndFree(self.allocator, 0);
@@ -1009,6 +1012,9 @@ pub const NativeFlatKv = struct {
         const old_memory: ?*memtable.Memtable = if (memory != null) state.memory else null;
         state.version = version;
         if (memory) |next_mem| state.memory = next_mem;
+        // No reader can pin the new version before invalidation. An even
+        // increment preserves any overlapping commit's publication bit.
+        _ = self.prefix_generation.fetchAdd(2, .release);
         self.unlockAllStripes();
         old_version.release();
         if (old_memory) |m| m.release();
@@ -1053,7 +1059,6 @@ pub const NativeFlatKv = struct {
         defer self.version_mutex.unlock();
         const derived = try self.columns[col].version.derive(&.{}, tables, version_mod.level_count - 1);
         self.install(col, derived, null);
-        _ = self.prefix_generation.fetchAdd(1, .release);
         try self.publishManifestLocked();
     }
 
@@ -1255,11 +1260,15 @@ test "NativeFlatKv prefix seek conservatively handles SST entries and tombstones
     defer store.deinit();
     const db = store.backend();
     const has = db.prefix_probe.?.mayContain;
+    const generation = db.prefix_probe.?.generation;
+    const before = generation.load(.acquire);
     try db.write(&.{
         .{ .column = .storage, .key = "ab1", .value = "1" },
         .{ .column = .storage, .key = "ab2", .value = "2" },
         .{ .column = .storage, .key = "ac1", .value = "3" },
     }, true);
+    const published = generation.load(.acquire);
+    try std.testing.expect(published != before and published % 2 == 0);
     try store.flush();
     try std.testing.expect(try has(db.ptr, a, .storage, "ab"));
     try std.testing.expect(!try has(db.ptr, a, .storage, "aa"));
@@ -1269,4 +1278,9 @@ test "NativeFlatKv prefix seek conservatively handles SST entries and tombstones
     try std.testing.expect(try has(db.ptr, a, .storage, "ab"));
     try std.testing.expect(try has(db.ptr, a, .storage, "ac"));
     try std.testing.expect(!try has(db.ptr, a, .storage, "ad"));
+    const before_reset = generation.load(.acquire);
+    try store.resetColumnForBulk(.storage);
+    const after_reset = generation.load(.acquire);
+    try std.testing.expect(after_reset != before_reset and after_reset % 2 == 0);
+    try std.testing.expect(!try has(db.ptr, a, .storage, "ac"));
 }

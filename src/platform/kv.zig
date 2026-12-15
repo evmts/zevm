@@ -70,7 +70,7 @@ pub const Iterator = struct {
 /// Multi-column ordered KV vtable. `get` must be safe for concurrent readers.
 pub const KvBackend = struct {
     /// Optional bounded seek. False proves absence until the next write.
-    /// Backends advance the generation on writes that can introduce keys.
+    /// Only even generations are stable. Odd means publication is in progress.
     pub const PrefixProbe = struct {
         generation: *const std.atomic.Value(u64),
         mayContain: *const fn (*anyopaque, std.mem.Allocator, Column, []const u8) Error!bool,
@@ -207,7 +207,7 @@ pub const MemKv = struct {
             col.deinit(self.allocator);
         }
         self.closed = true;
-        _ = self.generation.fetchAdd(1, .release);
+        _ = self.generation.fetchAdd(2, .release);
     }
 
     pub fn backend(self: *MemKv) KvBackend {
@@ -297,7 +297,7 @@ pub const MemKv = struct {
             col.ensureUnusedCapacity(self.allocator, count) catch return error.OutOfMemory;
         }
         for (ops, staged) |op, slot| self.applyStaged(op, slot);
-        _ = self.generation.fetchAdd(1, .release);
+        _ = self.generation.fetchAdd(2, .release);
     }
 
     fn hasPrefixVTable(ptr: *anyopaque, _: std.mem.Allocator, column: Column, prefix: []const u8) Error!bool {
@@ -354,7 +354,7 @@ pub const MemKv = struct {
             self.allocator.free(item.value);
         }
         col.replaceRangeAssumeCapacity(lo, hi - lo, &.{});
-        _ = self.generation.fetchAdd(1, .release);
+        _ = self.generation.fetchAdd(2, .release);
     }
 
     fn setCacheBudgetVTable(ptr: *anyopaque, column: Column, bytes: u64) void {

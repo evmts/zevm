@@ -103,7 +103,7 @@ pub const FlatStateBackend = struct {
                 const hash = self.db.cache.accountHash(address.bytes);
                 const generation = seek.generation.load(.acquire);
                 // Failure or an inconclusive seek leaves normal point reads in place.
-                if (!(seek.mayContain(self.db.kv.ptr, self.db.allocator, .storage, &hash) catch true)) {
+                if (generation % 2 == 0 and !(seek.mayContain(self.db.kv.ptr, self.db.allocator, .storage, &hash) catch true)) {
                     probe.empty_at = generation;
                     return 0;
                 }
@@ -209,8 +209,21 @@ test "storage prefix seeks cover only the proven empty persisted address and tip
     for (0..80) |i| try std.testing.expectEqual(@as(u256, 0), try view.getStorage(bob, i));
     try std.testing.expectEqual(@as(u256, 17), try view.getStorage(bob, 777));
     for (0..80) |i| try std.testing.expectEqual(@as(u256, 0), try view.getStorage(alice, i));
+    try std.testing.expect(adapter.probe.?.empty_at != null);
+    // Simulate a writer between invalidation and publication. An existing
+    // negative must expire and a second reader must not cache the odd epoch.
+    var previous = adapter;
+    _ = mem.generation.fetchAdd(1, .acq_rel);
+    _ = try previous.backend().getStorage(alice, 777);
+    try std.testing.expect(previous.probe.?.empty_at == null);
+    var concurrent = FlatStateBackend.init(&db, h1);
+    for (0..70) |i| _ = try concurrent.backend().getStorage(alice, i + 80);
+    try std.testing.expect(concurrent.probe.?.empty_at == null);
+    _ = mem.generation.fetchAdd(1, .release);
+    adapter.setTip(h1);
+    for (0..80) |i| _ = try view.getStorage(alice, i);
     const misses = db.cache.storage.misses;
-    try std.testing.expectEqual(@as(u256, 0), try view.getStorage(alice, 777));
+    try std.testing.expectEqual(@as(u256, 0), try view.getStorage(alice, 778));
     try std.testing.expectEqual(misses, db.cache.storage.misses);
     // A raw snapshot import may change KV without advancing the marker.
     var imported = adapter;
