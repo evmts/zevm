@@ -859,7 +859,32 @@ pub const HostDatabase = struct {
         }
     }
 
+    // The outer storage map is stable throughout writeback and rollback.
+    // Traverse dense slots in either direction, always checking the key:
+    // reads, nested calls and swap-removal can all break insertion order.
+    const SlotCursor = struct {
+        address: [20]u8 = undefined,
+        group: ?*AccountSlots = null,
+        next: usize = 0,
+
+        fn lookup(self: *SlotCursor, db: *HostDatabase, sk: StorageKey, comptime reverse: bool) *Slot {
+            if (self.group == null or !std.mem.eql(u8, &self.address, &sk.address)) {
+                self.address = sk.address;
+                self.group = db.storage.getPtr(sk.address).?;
+                self.next = if (reverse) self.group.?.slots.count() -| 1 else 0;
+            }
+            const slots = &self.group.?.slots;
+            const index = if (self.next < slots.count() and slots.keys()[self.next] == sk.key)
+                self.next
+            else
+                slots.getIndex(sk.key).?;
+            self.next = if (reverse) index -| 1 else index + 1;
+            return &slots.values()[index];
+        }
+    };
+
     fn unwindUndoLog(self: *HostDatabase, target_undo_len: usize) void {
+        var cursor = SlotCursor{};
         while (self.undo_log.items.len > target_undo_len) {
             const entry = self.undo_log.pop().?;
             switch (entry) {
@@ -876,8 +901,8 @@ pub const HostDatabase = struct {
                     }
                 },
                 .storage => |s| {
-                    const group = self.storage.getPtr(s.key.address).?;
-                    const slot = group.slots.getPtr(s.key.key).?;
+                    const slot = cursor.lookup(self, s.key, true);
+                    const group = cursor.group.?;
                     group.update(slot, s.prev orelse 0);
                     if (s.prev == null) {
                         // The original zero was synthetic after a clear. A later
@@ -1017,8 +1042,9 @@ pub const HostDatabase = struct {
             }
         }
 
+        var cursor = SlotCursor{};
         for (self.dirty_slots.items) |sk| {
-            const slot = self.storage.getPtr(sk.address).?.slots.getPtr(sk.key).?;
+            const slot = cursor.lookup(self, sk, false);
             if (slot.current == slot.original) continue;
             if (self.accounts.get(sk.address)) |acc_opt| {
                 if (acc_opt == null) continue;
