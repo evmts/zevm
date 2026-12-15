@@ -8,6 +8,7 @@ const block = @import("block.zig");
 const ref_count = @import("ref_count.zig");
 
 const max_height: usize = 12;
+pub const batch_threshold = 32;
 
 pub const Node = struct {
     seq: u64,
@@ -16,6 +17,10 @@ pub const Node = struct {
 
     fn next(self: *const Node, level: usize) ?*Node {
         return @atomicLoad(?*Node, &self.links[level], .acquire);
+    }
+
+    fn lessThan(_: void, a: *Node, b: *Node) bool {
+        return a.precedes(b.entry.key, b.seq);
     }
 
     fn precedes(self: *const Node, key: []const u8, seq: u64) bool {
@@ -99,15 +104,59 @@ pub const Memtable = struct {
             const after = self.searchWriter(node.entry.key, node.seq, cur_top, &before);
             std.debug.assert(after == null or after.?.seq != node.seq);
         }
-        for (node.links, before[0..node.links.len], 0..) |*slot, previous, level| {
-            slot.* = previous.links[level];
-            @atomicStore(?*Node, &previous.links[level], node, .release);
-        }
+        self.splice(node, &before);
         if (node.links.len > cur_top) {
             self.max_level.store(node.links.len, .release);
         }
+    }
+
+    /// Publish from level zero upward. Advance the predecessor array so it
+    /// can serve as the search finger for the next node in sorted order.
+    fn splice(self: *Memtable, node: *Node, before: *[max_height]*Node) void {
+        for (node.links, 0..) |*slot, level| {
+            const previous = before[level];
+            slot.* = previous.links[level];
+            @atomicStore(?*Node, &previous.links[level], node, .release);
+            before[level] = node;
+        }
         const value_len = if (node.entry.value) |value| value.len else 0;
         self.bytes += @sizeOf(Node) + node.links.len * @sizeOf(?*Node) + node.entry.key.len + value_len;
+    }
+
+    /// Writer only. The sequence numbers still encode original WAL order.
+    /// Sort only the scratch pointers, then keep the last predecessor at
+    /// each level. Readers at an older sequence ignore every new node.
+    pub fn linkBatch(self: *Memtable, nodes: []*Node) void {
+        if (nodes.len < batch_threshold) {
+            for (nodes) |node| self.link(node);
+            return;
+        }
+        std.mem.sortUnstable(*Node, nodes, {}, Node.lessThan);
+        var finger: [max_height]*Node = @splat(self.head);
+        var top = self.max_level.load(.monotonic);
+        for (nodes) |node| {
+            // Climb until the next link bounds this key from above. At
+            // higher levels the old predecessor is still the correct one.
+            var level: usize = 0;
+            while (level < top) : (level += 1) {
+                const next = finger[level].links[level] orelse break;
+                if (!Node.lessThan({}, next, node)) break;
+            }
+            if (level != 0) {
+                var prev = finger[level - 1];
+                while (level != 0) {
+                    level -= 1;
+                    while (prev.links[level]) |next| {
+                        if (!Node.lessThan({}, next, node)) break;
+                        prev = next;
+                    }
+                    finger[level] = prev;
+                }
+            }
+            self.splice(node, &finger);
+            top = @max(top, node.links.len);
+        }
+        self.max_level.store(top, .release);
     }
 
     /// Writer-only skip-list search: avoids acquire barriers (single writer owns all
@@ -218,4 +267,38 @@ test "Memtable MVCC visibility isolates snapshots by sequence number" {
     try std.testing.expectEqualStrings("v1", mt.get("k1", 1).?.value.?);
     try std.testing.expectEqualStrings("v2", mt.get("k1", 2).?.value.?);
     try std.testing.expect(mt.get("k1", 3).?.value == null);
+}
+
+test "batch linking matches sequential links at intermediate snapshot sequences" {
+    const reference = try Memtable.create(std.testing.allocator);
+    defer reference.release();
+    const actual = try Memtable.create(std.testing.allocator);
+    defer actual.release();
+    var prng = std.Random.DefaultPrng.init(12345);
+    var nodes: [512]*Node = undefined;
+    var seq: u64 = 0;
+    for ([_]usize{ 512, 1, 31, 32, 33, 512, 128, 256 }) |size| {
+        for (nodes[0..size]) |*node| {
+            seq += 1;
+            var key = [_]u8{0} ** 12;
+            std.mem.writeInt(u32, key[8..12], prng.random().intRangeLessThan(u32, 0, 300), .big);
+            const len = if (seq % 7 == 0) seq % 12 else key.len;
+            const value: ?[]const u8 = if (seq % 5 == 0) null else std.mem.asBytes(&seq);
+            reference.link(try reference.prepare(key[0..len], value, seq));
+            node.* = try actual.prepare(key[0..len], value, seq);
+        }
+        actual.linkBatch(nodes[0..size]);
+        try std.testing.expectEqual(reference.bytes, actual.bytes);
+        for ([_]u64{ 0, seq - size, seq - size / 2, seq - 1, seq }) |snapshot| {
+            var expected = reference.iterate("", snapshot);
+            var got = actual.iterate("", snapshot);
+            while (expected.current) |entry| {
+                try std.testing.expectEqualDeep(entry, got.current orelse return error.MissingEntry);
+                try std.testing.expectEqualDeep(entry, actual.get(entry.key, snapshot).?);
+                try expected.advance();
+                try got.advance();
+            }
+            try std.testing.expect(got.current == null);
+        }
+    }
 }
