@@ -12,7 +12,7 @@ const zevm_build_options = @import("zevm_build_options");
 const log = @import("../log.zig");
 const runtime_mod = @import("runtime.zig");
 
-pub const enabled = !zevm_build_options.light_only_wasm and !builtin.target.cpu.arch.isWasm() and @sizeOf(usize) >= 8;
+pub const enabled = !zevm_build_options.light_only_wasm and !builtin.target.cpu.arch.isWasm();
 
 const lsm = if (enabled) @import("../lsm/root.zig") else struct {};
 const native_exec = if (enabled) @import("../platform/native/executor.zig") else struct {};
@@ -55,7 +55,7 @@ pub const FullNodeHost = if (enabled) struct {
 
         const total_cache: u64 = @as(u64, @max(options.cache_mb, 16)) * 1024 * 1024;
         const lsm_cache = options.lsm_cache_bytes_override orelse (total_cache / 2);
-        const flat_cache: usize = options.flat_cache_bytes_override orelse @intCast(total_cache / 4);
+        const flat_cache: usize = options.flat_cache_bytes_override orelse (std.math.cast(usize, total_cache / 4) orelse return error.InvalidCacheBudget);
 
         const mib: u64 = 1024 * 1024;
         const lsm_opts: lsm.Options = if (options.lsm_cache_bytes_override == null and options.cache_mb >= 512) .{

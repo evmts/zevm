@@ -1,6 +1,16 @@
 name: npm Release
 
 on:
+  pull_request:
+    paths:
+      - '.github/workflows/release.yml'
+      - 'build.zig'
+      - 'src/platform/native/http_plain.zig'
+      - 'src/portable_atomic.zig'
+      - 'src/metrics_render.zig'
+      - 'src/rpc/shadow_diff.zig'
+      - 'src/telemetry.zig'
+      - 'tools/guillotine_zig015_compat.zig'
   workflow_dispatch:
     inputs:
       publish:
@@ -15,8 +25,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: zevm-npm-${{ (github.ref_type == 'tag' || inputs.publish) && 'publish' || github.sha }}
-  cancel-in-progress: false
+  group: zevm-npm-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || (github.ref_type == 'tag' || inputs.publish) && 'publish' || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   prepare:
@@ -29,14 +39,16 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - name: Check version and main commit
+      - name: Require the current main commit for manual releases and tags
+        if: github.event_name != 'pull_request'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           test "$GITHUB_REF_TYPE" = tag || test "$GITHUB_REF" = refs/heads/main
           main_sha=$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)
           test "$main_sha" = "$GITHUB_SHA"
-          node npm/zevm/scripts/verify-release.cjs
+      - name: Verify release metadata
+        run: node npm/zevm/scripts/verify-release.cjs
       - id: pins
         run: |
           jq -er '"voltaire=" + .voltaire.revision, "guillotine=" + .["guillotine-mini"].revision, "guillotine_full=" + .guillotine.revision' native-dependencies.json >> "$GITHUB_OUTPUT"
@@ -151,14 +163,68 @@ jobs:
           curl -fsSL "$url/SHASUMS256.txt" | awk -v lib="$dir/node.lib" '$2 == lib {print}' > node-lib.sha256
           sha256sum -c node-lib.sha256
           echo "ZEVM_NODE_IMPORT_LIB=$(cygpath -w "$PWD/$dir/node.lib")" >> "$GITHUB_ENV"
+      - name: Exercise Winsock loopback and full-width counters on Windows
+        timeout-minutes: 5
+        if: runner.os == 'Windows'
+        run: |
+          cat > src/windows-npm-tests.zig <<'EOF'
+          test {
+              _ = @import("platform/native/http_plain.zig");
+              _ = @import("portable_atomic.zig");
+          }
+          EOF
+          zig test src/windows-npm-tests.zig -target ${{ matrix.zig }} -lws2_32
       - name: Build addon
         run: zig build npm-platform-artifacts -Doptimize=ReleaseSafe -Dtarget=${{ matrix.zig }}
       - name: Execute native smoke
+        id: native_smoke
         if: "!startsWith(matrix.platform, 'freebsd-') && !endsWith(matrix.platform, '-musl')"
         run: |
           addon=zig-out/npm/prebuilds/${{ matrix.platform }}/zevm.node
           node npm/zevm/scripts/smoke.cjs "$addon"
           node npm/zevm/scripts/execution-smoke.cjs "$addon"
+      - name: Diagnose a failing Windows addon with a standalone storage test
+        if: failure() && runner.os == 'Windows' && steps.native_smoke.conclusion == 'failure'
+        run: |
+          cat > src/windows-npm-storage-test.zig <<'EOF'
+          test {
+              _ = @import("lsm/native_flat_kv.zig");
+          }
+          EOF
+          zig test src/windows-npm-storage-test.zig -target ${{ matrix.zig }} -OReleaseSafe --test-filter NativeFlatKv
+      - name: Re-run a failing Windows smoke with ReleaseSafe debug information
+        if: failure() && runner.os == 'Windows' && steps.native_smoke.conclusion == 'failure'
+        run: |
+          zig build npm-platform-artifacts -Doptimize=ReleaseSafe -Dtarget=${{ matrix.zig }} -Dnpm-debug-info=true -p zig-out/diagnostics
+          addon=zig-out/diagnostics/npm/prebuilds/${{ matrix.platform }}/zevm.node
+          dir=$(dirname "$addon")
+          cp "$(node -p 'process.execPath')" "$dir/node.exe"
+          "$dir/node.exe" npm/zevm/scripts/smoke.cjs "$addon"
+          log="$RUNNER_TEMP/zevm-smoke.log"
+          status=0
+          ZEVM_DIAGNOSTIC_IMAGE_BASE=1 "$dir/node.exe" npm/zevm/scripts/execution-smoke.cjs "$addon" > "$log" 2>&1 || status=$?
+          cat "$log"
+          if [ "$status" -ne 0 ]; then
+            base=$(sed -n 's/^zevm.node image base \(0x[[:xdigit:]]*\).*/\1/p' "$log" | head -1)
+            mapfile -t frames < <(sed -n 's/.* \(0x[[:xdigit:]]*\) in .* (zevm.node).*/\1/p' "$log")
+            if [ -n "$base" ] && [ "${#frames[@]}" -gt 0 ]; then
+              for frame in "${frames[@]}"; do
+                offset=$(printf '0x%x' "$((frame - base))")
+                echo "zevm.node RVA $offset"
+                if command -v llvm-symbolizer >/dev/null; then llvm-symbolizer --obj="$addon" --relative-address "$offset"; fi
+              done
+            fi
+          fi
+          exit "$status"
+      - name: Save Windows symbols for a failing diagnostic
+        if: failure() && runner.os == 'Windows' && steps.native_smoke.conclusion == 'failure'
+        uses: actions/upload-artifact@v7
+        with:
+          name: symbols-${{ matrix.platform }}
+          path: |
+            zevm/zig-out/diagnostics/npm/prebuilds/${{ matrix.platform }}/*.node
+            zevm/zig-out/diagnostics/npm/prebuilds/${{ matrix.platform }}/*.pdb
+          retention-days: 2
       - name: Execute musl smoke
         if: endsWith(matrix.platform, '-musl')
         run: |
@@ -255,7 +321,7 @@ jobs:
           if-no-files-found: error
 
   publish:
-    if: github.ref_type == 'tag' || inputs.publish
+    if: github.event_name != 'pull_request' && (github.ref_type == 'tag' || inputs.publish)
     needs: pack
     runs-on: ubuntu-24.04
     environment: npm

@@ -4,6 +4,7 @@
 //! column's budget is split evenly between shards and no column evicts another.
 //! An evicted block stays readable until its last user releases it.
 const std = @import("std");
+const portable_atomic = @import("../portable_atomic.zig");
 const block = @import("block.zig");
 const kv = @import("../platform/kv.zig");
 const ref_count = @import("ref_count.zig");
@@ -60,9 +61,9 @@ const Shard = struct {
     map: std.AutoArrayHashMapUnmanaged(Key, *Block) = .empty,
     columns: [kv.Column.count]ColumnLru = @splat(.{}),
 
-    fn evictTo(self: *Shard, column: *ColumnLru, limit: u64, evictions: *std.atomic.Value(u64)) void {
+    fn evictTo(self: *Shard, column: *ColumnLru, limit: u64, evictions: *portable_atomic.Value(u64)) void {
         while (column.used > limit) {
-            const victim: *Block = @fieldParentPtr("node", column.list.pop() orelse break);
+            const victim: *Block = @alignCast(@fieldParentPtr("node", column.list.pop() orelse break));
             const removed = self.map.swapRemove(victim.key);
             std.debug.assert(removed);
             column.used -= victim.charge();
@@ -84,9 +85,9 @@ pub const CacheStats = struct {
 pub const BlockCache = struct {
     allocator: std.mem.Allocator,
     shards: [shard_count]Shard = @splat(.{}),
-    hits: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
-    misses: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
-    evictions: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+    hits: portable_atomic.Value(u64) = portable_atomic.Value(u64).init(0),
+    misses: portable_atomic.Value(u64) = portable_atomic.Value(u64).init(0),
+    evictions: portable_atomic.Value(u64) = portable_atomic.Value(u64).init(0),
 
     pub fn init(allocator: std.mem.Allocator, column_budget: u64) BlockCache {
         var self = BlockCache{ .allocator = allocator };

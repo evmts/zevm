@@ -5,6 +5,13 @@ const http = require('node:http');
 const os = require('node:os');
 const path = require('node:path');
 const native = require(path.resolve(process.argv[2]));
+if (process.platform === 'win32' && process.env.ZEVM_DIAGNOSTIC_IMAGE_BASE === '1') {
+  const { execFileSync } = require('node:child_process');
+  const query = `((Get-Process -Id ${process.pid}).Modules | Where-Object ModuleName -eq 'zevm.node').BaseAddress.ToInt64().ToString('x')`;
+  const base = execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', query], { encoding: 'utf8' }).trim();
+  assert.match(base, /^[0-9a-f]+$/i);
+  console.log(`zevm.node image base 0x${base}`);
+}
 const node = native.nodeCreate('{"chain_id":31337}');
 const other = native.nodeCreate('{}');
 const address = '0x0000000000000000000000000000000000000123';
@@ -236,9 +243,12 @@ function flatLsmFullClientSmoke() {
     history_retention: 64,
     allow_engine_methods: true,
   });
-  const call = (handle, method, params = []) =>
-    JSON.parse(native.nodeRpc(handle, JSON.stringify({ jsonrpc: '2.0', id: 1, method, params })));
+  const call = (handle, method, params = []) => {
+    console.log(`native flat_lsm smoke: ${method}`);
+    return JSON.parse(native.nodeRpc(handle, JSON.stringify({ jsonrpc: '2.0', id: 1, method, params })));
+  };
   try {
+    console.log('native flat_lsm smoke: create');
     const first = native.nodeCreate(cfg);
     try {
       const stats = call(first, 'zevm_storageStats').result;
@@ -249,16 +259,19 @@ function flatLsmFullClientSmoke() {
       assert.equal(call(first, 'eth_getBalance', [target, 'latest']).result, '0x1234');
       assert.ok(Array.isArray(call(first, 'engine_exchangeCapabilities', [[]]).result));
     } finally {
+      console.log('native flat_lsm smoke: close');
       native.nodeDestroy(first);
     }
 
     // Cold reopen against the same flat_lsm datadir verifies O(1) reopen + durable state!
+    console.log('native flat_lsm smoke: reopen');
     const reopened = native.nodeCreate(cfg);
     try {
       assert.equal(call(reopened, 'eth_blockNumber').result, '0x1');
       assert.equal(call(reopened, 'eth_getBalance', [target, 'latest']).result, '0x1234');
       assert.equal(call(reopened, 'zevm_storageStats').result.storageEngine, 'flat_lsm');
     } finally {
+      console.log('native flat_lsm smoke: close reopened database');
       native.nodeDestroy(reopened);
     }
     console.log('native flat_lsm full-client cold-reopen smoke passed');

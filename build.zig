@@ -1,5 +1,6 @@
 const builtin = @import("builtin");
 const std = @import("std");
+const guillotine_zig015_compat = @import("tools/guillotine_zig015_compat.zig");
 
 const ModuleSet = struct {
     rust_crypto: RustCrypto,
@@ -171,6 +172,16 @@ pub fn build(b: *std.Build) void {
     });
     const run_dependency_preflight_tests = b.addRunArtifact(dependency_preflight_tests);
     run_dependency_preflight_tests.step.dependOn(launch_policy_preflight_step);
+    const guillotine_zig015_compat_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tools/guillotine_zig015_compat.zig"),
+            .target = b.graph.host,
+            .optimize = optimize,
+        }),
+        .filters = test_filters,
+    });
+    const run_guillotine_zig015_compat_tests = b.addRunArtifact(guillotine_zig015_compat_tests);
+    run_guillotine_zig015_compat_tests.step.dependOn(launch_policy_preflight_step);
     const run_test_graph_check = b.addRunArtifact(test_graph_check_exe);
     run_test_graph_check.step.dependOn(launch_policy_preflight_step);
 
@@ -609,6 +620,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_c_bindings_tests.step);
     test_step.dependOn(&run_qualification_check_tests.step);
     test_step.dependOn(&run_dependency_preflight_tests.step);
+    test_step.dependOn(&run_guillotine_zig015_compat_tests.step);
     test_step.dependOn(&run_abi_tests_tests.step);
     test_step.dependOn(&run_rlp_tests_unit.step);
 
@@ -937,7 +949,8 @@ pub fn build(b: *std.Build) void {
         }
         if (npm_platform_name) |name| {
             const npm_platform_c_mod = createCBindingsModule(b, target, release_optimize, release_modules);
-            npm_platform_c_mod.strip = true;
+            const npm_debug_info = b.option(bool, "npm-debug-info", "Retain debug information in the Node-API addon for diagnostics") orelse false;
+            npm_platform_c_mod.strip = !npm_debug_info;
             const npm_platform_addon = addNapiAddon(
                 b,
                 target,
@@ -1257,7 +1270,8 @@ fn createGuillotineModule(
 
 /// Adapts Zig 0.17 syntax (`@backingInt`, `@fromBackingInt`, `@Int`, lowercase
 /// `OptimizeMode` tags) in pinned Guillotine sources when ZEVM builds on Zig 0.15.
-/// Becomes a zero-cost pass-through on Zig 0.16+.
+/// Becomes a zero-cost pass-through on Zig 0.16+. The rewrite rules live in
+/// `tools/guillotine_zig015_compat.zig`.
 fn stageGuillotineZig015(b: *std.Build, guillotine_src: std.Build.LazyPath) ?std.Build.LazyPath {
     if (comptime @import("builtin").zig_version.minor >= 16) return null;
 
@@ -1267,94 +1281,6 @@ fn stageGuillotineZig015(b: *std.Build, guillotine_src: std.Build.LazyPath) ?std
     defer dir.close();
 
     const wf = b.addWriteFiles();
-    const reps = [_]struct { old: []const u8, new: []const u8 }{
-        .{ .old = "@fromBackingInt(@intCast(", .new = "@enumFromInt((" },
-        .{ .old = "@backingInt(", .new = "@intFromEnum(" },
-        .{ .old = "@fromBackingInt(", .new = "@enumFromInt(" },
-        .{ .old = "@Int(", .new = "@import(\"std\").meta.Int(" },
-        .{ .old = "std.array_hash_map.Auto(", .new = "std.AutoArrayHashMapUnmanaged(" },
-        .{ .old = "std.array_hash_map.Custom(", .new = "std.ArrayHashMapUnmanaged(" },
-        .{ .old = "builtin.mode == .debug", .new = "builtin.mode == .Debug" },
-        .{ .old = "builtin.mode != .debug", .new = "builtin.mode != .Debug" },
-        .{ .old = "builtin.mode == .safe", .new = "builtin.mode == .ReleaseSafe" },
-        .{ .old = "builtin.mode != .safe", .new = "builtin.mode != .ReleaseSafe" },
-        .{ .old = "builtin.mode == .fast", .new = "builtin.mode == .ReleaseFast" },
-        .{ .old = "builtin.mode != .fast", .new = "builtin.mode != .ReleaseFast" },
-        .{ .old = "builtin.mode == .small", .new = "builtin.mode == .ReleaseSmall" },
-        .{ .old = "builtin.mode != .small", .new = "builtin.mode != .ReleaseSmall" },
-        .{
-            .old = "crypto.kzg_setup.initPointEval()",
-            .new = "crypto.kzg_setup.init()",
-        },
-        .{
-            .old = "s.push_unsafe(@as(Word, @truncate(value)));",
-            .new = "s.push_unsafe(if (@bitSizeOf(Word) < 64) @as(Word, @truncate(value)) else @as(Word, value));",
-        },
-        .{
-            .old = "    fn io() std.Io {\n        return std.Io.Threaded.global_single_threaded.io();\n    }",
-            .new = "    const FutexCompat = struct {\n        pub fn futexWaitUncancelable(_: @This(), comptime T: type, ptr: *T, expect: T) void {\n            const val: u32 = if (@typeInfo(T) == .@\"enum\") @intFromEnum(expect) else @intCast(expect);\n            std.Thread.Futex.wait(@ptrCast(ptr), val);\n        }\n        pub fn futexWake(_: @This(), comptime _: type, ptr: anytype, max_waiters: u32) void {\n            std.Thread.Futex.wake(@ptrCast(ptr), max_waiters);\n        }\n    };\n    fn io() FutexCompat {\n        return .{};\n    }",
-        },
-        .{
-            .old = "std.Io.Timestamp.now(std.Io.Threaded.global_single_threaded.io(), .awake)",
-            .new = ".{ .nanoseconds = std.time.nanoTimestamp() }",
-        },
-        .{
-            .old = "if (demand_commit) .{} else .{ .READ = true, .WRITE = true },",
-            .new = "if (demand_commit) std.posix.PROT.NONE else std.posix.PROT.READ | std.posix.PROT.WRITE,",
-        },
-        .{
-            .old = "            self.list.capacity - keep,\n            .{},\n            .{ .TYPE = .PRIVATE, .ANONYMOUS = true, .FIXED = true },",
-            .new = "            self.list.capacity - keep,\n            std.posix.PROT.NONE,\n            .{ .TYPE = .PRIVATE, .ANONYMOUS = true, .FIXED = true },",
-        },
-        .{
-            .old = "const protection: std.posix.PROT = .{ .READ = true, .WRITE = true };",
-            .new = "const protection = std.posix.PROT.READ | std.posix.PROT.WRITE;",
-        },
-        .{
-            .old = "const dec: WordType = @truncate(cursor[1].push_inline.value);",
-            .new = "const dec: WordType = if (@bitSizeOf(WordType) >= 64) cursor[1].push_inline.value else @truncate(cursor[1].push_inline.value);",
-        },
-        .{
-            .old = "const v1: WordType = @truncate(cursor[1].push_inline.value);",
-            .new = "const v1: WordType = if (@bitSizeOf(WordType) >= 64) cursor[1].push_inline.value else @truncate(cursor[1].push_inline.value);",
-        },
-        .{
-            .old = "const v2: WordType = @truncate(cursor[2].push_inline.value);",
-            .new = "const v2: WordType = if (@bitSizeOf(WordType) >= 64) cursor[2].push_inline.value else @truncate(cursor[2].push_inline.value);",
-        },
-        .{
-            .old = "s.push_unsafe(@truncate(cursor[1].push_inline.value));",
-            .new = "s.push_unsafe(if (@bitSizeOf(WordType) >= 64) @as(WordType, cursor[1].push_inline.value) else @as(WordType, @truncate(cursor[1].push_inline.value)));",
-        },
-        .{
-            .old = "@as(WordType, @truncate(factor))",
-            .new = "(if (@bitSizeOf(WordType) >= 64) @as(WordType, factor) else @as(WordType, @truncate(factor)))",
-        },
-        .{
-            .old = "const subtrahend: WordType = @truncate(cursor[1].push_inline.value);",
-            .new = "const subtrahend: WordType = if (@bitSizeOf(WordType) >= 64) cursor[1].push_inline.value else @truncate(cursor[1].push_inline.value);",
-        },
-        .{
-            .old = "pub const handler_cc: CallingConvention = if (!has_preserve_none) .c else switch (builtin.cpu.arch) {",
-            .new = "pub const handler_cc: CallingConvention = if (!has_preserve_none) .auto else switch (builtin.cpu.arch) {",
-        },
-        .{
-            .old = "} else extern union {",
-            .new = "} else union {",
-        },
-        .{
-            .old = "0xaa, 0xb0, 0xb1, 0xb2, 0xb3, 0xb4, 0xb5 => .BOGOTA,",
-            .new = "0xaa, 0xb0, 0xb1, 0xb2, 0xb3, 0xb4, 0xb5 => if (@hasField(Hardfork, \"BOGOTA\")) @field(Hardfork, \"BOGOTA\") else return false,",
-        },
-        .{
-            .old = "        const bogota = amsterdam ++ [_]u16{ 8141, 8250, 8288 };\n",
-            .new = "",
-        },
-        .{
-            .old = "            .AMSTERDAM => &amsterdam,\n            .BOGOTA => &bogota,\n        };",
-            .new = "            .AMSTERDAM => &amsterdam,\n        };",
-        },
-    };
 
     var walker = dir.walk(b.allocator) catch @panic("OOM");
     defer walker.deinit();
@@ -1372,16 +1298,9 @@ fn stageGuillotineZig015(b: *std.Build, guillotine_src: std.Build.LazyPath) ?std
         }
         const raw = dir.readFileAlloc(b.allocator, entry.path, 4 * 1024 * 1024) catch |err|
             std.debug.panic("cannot read guillotine {s}: {s}", .{ entry.path, @errorName(err) });
-        var cur = raw;
-        var changed = false;
-        for (reps) |rep| {
-            if (std.mem.indexOf(u8, cur, rep.old) != null) {
-                cur = std.mem.replaceOwned(u8, b.allocator, cur, rep.old, rep.new) catch @panic("OOM");
-                changed = true;
-            }
-        }
-        if (changed) {
-            _ = wf.add(dst_rel, cur);
+        const adapted = guillotine_zig015_compat.apply(b.allocator, raw) catch @panic("OOM");
+        if (adapted) |source| {
+            _ = wf.add(dst_rel, source);
         } else {
             _ = wf.addCopyFile(guillotine_src.path(b, entry.path), dst_rel);
         }

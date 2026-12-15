@@ -45,6 +45,7 @@ const suite = benchSuite({
     "src/platform/scheduler.zig",
     "src/platform/services.zig",
     "src/platform/store.zig",
+    "src/portable_atomic.zig",
     "src/secp256k1_c.zig",
     "src/transaction_encoding.zig",
   ],
