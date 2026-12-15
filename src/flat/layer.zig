@@ -31,6 +31,11 @@ pub const BlockLayer = struct {
     /// `trie_storage` (`account_hash || path`) -> owned node RLP (`null` = deleted node).
     trie_storage: std.StringHashMapUnmanaged(?[]u8) = .empty,
     approx_bytes: usize = 0,
+    // Set only by LayerTree. The tree owns each node at a stable address.
+    parent_ptr: ?*BlockLayer = null,
+    layer_seq: u64 = 0,
+    layer_depth: u32 = 1,
+    in_overlay: bool = false,
 
     pub fn init(
         allocator: std.mem.Allocator,
