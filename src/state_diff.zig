@@ -158,6 +158,7 @@ fn captureStorage(
     const cache = &sm.journaled_state.storage_cache;
     const entries = cache.undo_log.items[mark..];
 
+    var inserts_only = true;
     var maps = std.AutoArrayHashMapUnmanaged(primitives.Address, bool){};
     defer maps.deinit(allocator);
     for (entries) |entry| {
@@ -167,10 +168,18 @@ fn captureStorage(
                 const gop = try maps.getOrPut(allocator, address);
                 if (!gop.found_existing) gop.value_ptr.* = false;
             },
-            .slot => {},
+            .slot => |write| if (write.prev != null) {
+                inserts_only = false;
+            },
         }
     }
 
+    // A repeat write or deletion records a previous value. Whole-account
+    // removals use reset_slots instead, including writes before the reset.
+    // For pure insertions the journal already lists each surviving key once.
+    if (inserts_only and maps.count() == 0) {
+        try diff.slots.ensureUnusedCapacity(allocator, entries.len);
+    }
     var seen = std.AutoHashMapUnmanaged(SlotKey, void){};
     defer seen.deinit(allocator);
     for (entries) |entry| {
@@ -179,8 +188,10 @@ fn captureStorage(
             else => continue,
         };
         if (maps.get(write.address) orelse false) continue;
-        const gop = try seen.getOrPut(allocator, .{ .address = write.address, .slot = write.slot });
-        if (gop.found_existing) continue;
+        if (!inserts_only) {
+            const gop = try seen.getOrPut(allocator, .{ .address = write.address, .slot = write.slot });
+            if (gop.found_existing) continue;
+        }
         try diff.slots.append(allocator, .{
             .address = write.address,
             .slot = write.slot,
@@ -475,4 +486,83 @@ test "creating an empty map is reversible under allocation failure" {
             try std.testing.expectEqual(0, storage.cache.get(address).?.count());
         }
     }.run, .{});
+}
+
+test "capture preserves insert order across accounts and isolates resets" {
+    const allocator = std.testing.allocator;
+    var source = try state_manager.StateManager.init(allocator, null);
+    defer source.deinit();
+    var target = try state_manager.StateManager.init(allocator, null);
+    defer target.deinit();
+    const a = primitives.Address{ .bytes = [_]u8{1} ** 20 };
+    const b = primitives.Address{ .bytes = [_]u8{2} ** 20 };
+    const c = primitives.Address{ .bytes = [_]u8{3} ** 20 };
+    const storage = &source.journaled_state.storage_cache;
+    try source.checkpoint();
+    const marks = JournalMarks.current(&source);
+    try storage.put(c, 7, 19);
+    for (0..2048) |i| {
+        try storage.put(a, i, i);
+        try storage.put(b, i, i + 1);
+    }
+    storage.deleteAccount(c);
+    try storage.put(c, 7, 31);
+    var diff = try capture(allocator, &source, marks);
+    defer diff.deinit(allocator);
+    try std.testing.expectEqual(4096, diff.slots.items.len);
+    for (diff.slots.items, 0..) |slot, i| {
+        try std.testing.expectEqual(if (i % 2 == 0) a else b, slot.address);
+        try std.testing.expectEqual(@as(u256, i / 2), slot.slot);
+    }
+    try std.testing.expectEqual(1, diff.reset_slots.items.len);
+    try std.testing.expectEqual(@as(?u256, 31), diff.reset_slots.items[0].post);
+    source.commit();
+    try apply(&diff, &target);
+    try expectSameState(&source, &target);
+}
+
+test "capture deduplicates insert delete reinsert and overwrite after a mark" {
+    const allocator = std.testing.allocator;
+    var source = try state_manager.StateManager.init(allocator, null);
+    defer source.deinit();
+    const a = primitives.Address{ .bytes = [_]u8{1} ** 20 };
+    const storage = &source.journaled_state.storage_cache;
+    try source.checkpoint();
+    try storage.put(a, 1, 5);
+    const marks = JournalMarks.current(&source);
+    try storage.put(a, 2, 0);
+    try std.testing.expect(storage.delete(a, 2));
+    try storage.put(a, 2, 6);
+    try storage.put(a, 1, 7);
+    try storage.put(a, 1, 8);
+    var diff = try capture(allocator, &source, marks);
+    defer diff.deinit(allocator);
+    try std.testing.expectEqual(2, diff.slots.items.len);
+    try std.testing.expectEqual(@as(?u256, 6), diff.slots.items[0].post);
+    try std.testing.expectEqual(@as(?u256, 8), diff.slots.items[1].post);
+}
+
+test "capture keeps surviving inserts into an existing map after nested rollback" {
+    const allocator = std.testing.allocator;
+    var source = try state_manager.StateManager.init(allocator, null);
+    defer source.deinit();
+    const a = primitives.Address{ .bytes = [_]u8{1} ** 20 };
+    const storage = &source.journaled_state.storage_cache;
+    try storage.put(a, 0, 17);
+    try source.checkpoint();
+    const marks = JournalMarks.current(&source);
+    try storage.put(a, 1, 0);
+    try source.checkpoint();
+    try storage.put(a, 1, 7);
+    try storage.put(a, 2, 9);
+    source.revert();
+    try storage.put(a, 2, 11);
+    var diff = try capture(allocator, &source, marks);
+    defer diff.deinit(allocator);
+    try std.testing.expectEqual(0, diff.storage_maps.items.len);
+    try std.testing.expectEqual(2, diff.slots.items.len);
+    try std.testing.expectEqual(@as(u256, 1), diff.slots.items[0].slot);
+    try std.testing.expectEqual(@as(?u256, 0), diff.slots.items[0].post);
+    try std.testing.expectEqual(@as(u256, 2), diff.slots.items[1].slot);
+    try std.testing.expectEqual(@as(?u256, 11), diff.slots.items[1].post);
 }
