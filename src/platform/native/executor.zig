@@ -71,6 +71,30 @@ pub const NativeExecutor = struct {
         wg.wait();
     }
 
+    /// One task with a private lifetime. Unlike advisory work, this must be
+    /// joined by its owner, independently of any other user of the pool.
+    pub const Join = struct {
+        group: std.Thread.WaitGroup = .{},
+        active: bool = false,
+
+        pub fn wait(self: *Join) void {
+            if (!self.active) return;
+            self.group.wait();
+            self.active = false;
+        }
+    };
+
+    /// The caller keeps join and task.ctx alive at stable addresses until
+    /// join.wait(). A single-worker executor leaves execution to the caller.
+    pub fn spawnJoined(self: *NativeExecutor, join: *Join, task: executor_mod.Task) bool {
+        if (!self.initialized) return false;
+        std.debug.assert(!join.active);
+        join.group.reset();
+        join.active = true;
+        self.pool.spawnWg(&join.group, runTask, .{task});
+        return true;
+    }
+
     fn spawnAdvisoryVTable(ptr: *anyopaque, task: executor_mod.Task) bool {
         const self: *NativeExecutor = @ptrCast(@alignCast(ptr));
         if (!self.initialized) return false;
@@ -115,4 +139,33 @@ test "NativeExecutor executes batches and advisory tasks concurrently" {
     try std.testing.expect(exec.spawnAdvisory(tasks[1]));
     exec.drain();
     try std.testing.expectEqual(@as(usize, 6), counter.value.load(.monotonic));
+}
+
+test "joined task survives an independent advisory drain and owner error" {
+    const Probe = struct {
+        finished: bool = false,
+        fn run(ctx: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.finished = true;
+        }
+        fn failAfterSubmit(self: *@This(), pool: *NativeExecutor, join: *NativeExecutor.Join) !void {
+            if (!pool.spawnJoined(join, .{ .ctx = self, .run = run })) return error.UnexpectedDecline;
+            defer join.wait();
+            pool.executor().drain();
+            return error.StateRootFailed;
+        }
+    };
+    var native: NativeExecutor = undefined;
+    try native.init(std.testing.allocator, 2);
+    defer native.deinit();
+    var join = NativeExecutor.Join{};
+    for (0..4) |_| {
+        var work = Probe{};
+        var advisory = Probe{};
+        try std.testing.expect(native.executor().spawnAdvisory(.{ .ctx = &advisory, .run = Probe.run }));
+        defer native.executor().drain();
+        try std.testing.expectError(error.StateRootFailed, work.failAfterSubmit(&native, &join));
+        try std.testing.expect(!join.active);
+        try std.testing.expect(work.finished and advisory.finished);
+    }
 }

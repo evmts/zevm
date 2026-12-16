@@ -6260,6 +6260,52 @@ fn materializeImportedChain(
     return stats;
 }
 
+/// Receipts are immutable once transaction execution has finished. Only the
+/// calling thread touches the state manager and its allocator. A worker owns
+/// its scratch allocations until computeReceiptsRoot frees its temporary arena.
+const ReceiptCommitment = struct {
+    const threaded = !@import("builtin").single_threaded and !@import("builtin").target.cpu.arch.isWasm();
+    const Pool = platform_mod.native.executor.NativeExecutor;
+    const Result = struct { root: [32]u8, bloom: [256]u8 };
+    receipts: []const primitives.Receipt.Receipt,
+    worker_allocator: std.mem.Allocator = undefined,
+    join: if (threaded) Pool.Join else void = if (threaded) .{} else {},
+    result: anyerror!Result = undefined,
+
+    fn compute(self: *const ReceiptCommitment, allocator: std.mem.Allocator) !Result {
+        return .{
+            .root = try block_builder.computeReceiptsRoot(allocator, self.receipts),
+            .bloom = block_builder.aggregateLogsBloom(self.receipts),
+        };
+    }
+
+    fn worker(ctx: *anyopaque) void {
+        const self: *ReceiptCommitment = @ptrCast(@alignCast(ctx));
+        self.result = self.compute(self.worker_allocator);
+    }
+
+    fn start(self: *ReceiptCommitment, pool: ?*Pool, allocator: std.mem.Allocator) !void {
+        if (comptime threaded) {
+            if (pool) |exec| {
+                // Use the thread-safe host allocator shared by trie workers.
+                // The caller may be using a single-threaded request arena.
+                self.worker_allocator = exec.allocator;
+                if (self.receipts.len >= 64 and exec.spawnJoined(&self.join, .{ .ctx = self, .run = worker })) return;
+            }
+        }
+        self.result = try self.compute(allocator);
+    }
+
+    fn wait(self: *ReceiptCommitment) void {
+        if (comptime threaded) self.join.wait();
+    }
+
+    fn finish(self: *ReceiptCommitment) !Result {
+        self.wait();
+        return self.result;
+    }
+};
+
 fn materializeImportedBlock(
     allocator: std.mem.Allocator,
     sm: *state_manager.StateManager,
@@ -6353,8 +6399,12 @@ fn materializeImportedBlock(
         receipts.deinit(allocator);
     }
 
+    const import_pool: ?*ReceiptCommitment.Pool = if (comptime !zevm_build_options.light_only_wasm and NodeRuntime.full_node_enabled)
+        if (options.prewarm_target) |pt| (if (pt.rt.full) |host| host.exec else null) else null
+    else
+        null;
     const recovery_exec = if (comptime !zevm_build_options.light_only_wasm and NodeRuntime.full_node_enabled)
-        if (options.prewarm_target) |pt| (if (pt.rt.full) |host| host.exec.executor() else null) else null
+        if (import_pool) |pool| pool.executor() else null
     else
         null;
     var prepared = try PreparedTransactions.init(
@@ -6577,33 +6627,41 @@ fn materializeImportedBlock(
         return .{ .transaction_count = block.body.transactions.len };
     }
 
-    const t_rcpt = if (active_prof != null) telemetry.nowNs() else 0;
-    const receipts_root = try block_builder.computeReceiptsRoot(allocator, receipts.items);
-    stats.receipt_root_mismatch = !std.mem.eql(u8, &receipts_root, &block.header.receipts_root);
-    const logs_bloom = block_builder.aggregateLogsBloom(receipts.items);
-    stats.logs_bloom_mismatch = !std.mem.eql(u8, &logs_bloom, &block.header.logs_bloom);
-    if (active_prof) |p| p.receipts_root_ns +|= telemetry.elapsedNs(t_rcpt);
-
-    // Stop advisory prewarm workers before parallel PathTrie state-root
-    // merkleization so all NativeExecutor worker threads serve `buildBlockLayer`
-    // without pool contention.
+    // End prewarming before using the pool for the two independent roots.
     if (comptime !zevm_build_options.light_only_wasm and NodeRuntime.full_node_enabled) {
         if (options.prewarm_target) |pt| runtime_full.stopPrewarm(pt.rt);
     }
 
+    var receipt_job = ReceiptCommitment{ .receipts = receipts.items };
+    const t_rcpt = if (active_prof != null) telemetry.nowNs() else 0;
+    try receipt_job.start(import_pool, allocator);
+    defer receipt_job.wait();
+    if (active_prof) |p| p.receipts_root_ns +|= telemetry.elapsedNs(t_rcpt);
+
     const stor_before = if (active_prof) |p| p.storage_roots_ns else 0;
     const t_sr = if (active_prof != null) telemetry.nowNs() else 0;
-    const state_root = if (!zevm_build_options.light_only_wasm and options.state_root_hook != null)
-        try options.state_root_hook.?.compute(options.state_root_hook.?.ctx, allocator, sm)
+    // Capture the result without returning on error. Join the receipt task
+    // before unwinding the checkpoint or freeing any borrowed receipt data.
+    const state_result = if (!zevm_build_options.light_only_wasm and options.state_root_hook != null)
+        options.state_root_hook.?.compute(options.state_root_hook.?.ctx, allocator, sm)
     else if (options.continuous_account_trie)
-        try block_builder.computeJournaledStateRoot(allocator, sm, options.state_root_caches, journal_marks)
+        block_builder.computeJournaledStateRoot(allocator, sm, options.state_root_caches, journal_marks)
     else
-        try block_builder.computeStateRootWithCaches(allocator, sm, options.state_root_caches);
+        block_builder.computeStateRootWithCaches(allocator, sm, options.state_root_caches);
     if (active_prof) |p| {
         const sr_total = telemetry.elapsedNs(t_sr);
         const stor_delta = p.storage_roots_ns -| stor_before;
         p.state_root_ns +|= sr_total -| stor_delta;
     }
+    // Charge only the non-overlapping tail to the receipt stage.
+    const t_join = if (active_prof != null) telemetry.nowNs() else 0;
+    const commitment = try receipt_job.finish();
+    const receipts_root = commitment.root;
+    const logs_bloom = commitment.bloom;
+    stats.receipt_root_mismatch = !std.mem.eql(u8, &receipts_root, &block.header.receipts_root);
+    stats.logs_bloom_mismatch = !std.mem.eql(u8, &logs_bloom, &block.header.logs_bloom);
+    if (active_prof) |p| p.receipts_root_ns +|= telemetry.elapsedNs(t_join);
+    const state_root = try state_result;
     stats.state_root_mismatch = !std.mem.eql(u8, &state_root, &block.header.state_root);
 
     const t_val = if (active_prof != null) telemetry.nowNs() else 0;
@@ -7618,4 +7676,53 @@ test "engine parent eviction preserves the recently used overlay and rejects sam
     parents.checkGenesis("def");
     try std.testing.expect(parents.find(a) == null);
     try std.testing.expect(parents.find(c) == null);
+}
+
+test "receipt commitment joins native work and preserves the root, bloom and encoding errors" {
+    const allocator = std.testing.allocator;
+    var receipts: [129]primitives.Receipt.Receipt = undefined;
+    for (&receipts, 0..) |*receipt, i| {
+        receipt.* = std.mem.zeroes(primitives.Receipt.Receipt);
+        receipt.type = if (i % 2 == 0) .legacy else .eip1559;
+        receipt.cumulative_gas_used = 21_000 * (i + 1);
+        receipt.status = .{ .success = i % 3 != 0, .gas_used = 21_000 };
+        receipt.logs_bloom[i] = 1;
+    }
+    const expected = try block_builder.computeReceiptsRoot(allocator, &receipts);
+    const bloom = block_builder.aggregateLogsBloom(&receipts);
+    var serial = ReceiptCommitment{ .receipts = &receipts };
+    try serial.start(null, allocator);
+    try std.testing.expectEqual(expected, (try serial.finish()).root);
+    receipts[128].status = null;
+    var invalid = ReceiptCommitment{ .receipts = &receipts };
+    try std.testing.expectError(error.InvalidReceipt, invalid.start(null, allocator));
+    receipts[128].status = .{ .success = true, .gas_used = 21_000 };
+
+    if (comptime !ReceiptCommitment.threaded) return;
+    for ([_]u32{ 1, 2 }) |workers| {
+        var pool: ReceiptCommitment.Pool = undefined;
+        try pool.init(allocator, workers);
+        defer pool.deinit();
+        for ([_]usize{ 63, 64, 129, 129 }) |n| {
+            var job = ReceiptCommitment{ .receipts = receipts[0..n] };
+            try job.start(&pool, allocator);
+            defer job.wait();
+            try std.testing.expectEqual(workers > 1 and n >= 64, job.join.active);
+            const reference = try block_builder.computeReceiptsRoot(allocator, receipts[0..n]);
+            const actual = try job.finish();
+            try std.testing.expect(!job.join.active);
+            try std.testing.expectEqual(reference, actual.root);
+            if (n == receipts.len) {
+                try std.testing.expectEqual(expected, actual.root);
+                try std.testing.expectEqual(bloom, actual.bloom);
+            }
+        }
+        if (workers > 1) {
+            receipts[128].status = null;
+            try invalid.start(&pool, allocator);
+            defer invalid.wait();
+            try std.testing.expectError(error.InvalidReceipt, invalid.finish());
+            try std.testing.expect(!invalid.join.active);
+        }
+    }
 }

@@ -1106,3 +1106,48 @@ test "flat_lsm rejects dev snapshots before publishing an unusable handle" {
     try rt.mineBlocks(1, 12);
     try std.testing.expectEqual(@as(u64, 1), rt.head_block_number);
 }
+
+test "NodeRuntime flat_lsm receipt commitment rejects a bad root and accepts the original block" {
+    if (comptime !runtime_full.enabled) return;
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const datadir = try tmp.dir.realpathAlloc(allocator, ".");
+    defer allocator.free(datadir);
+
+    var producer = try runtime_mod.NodeRuntime.init(allocator, .{});
+    defer producer.deinit();
+    var rt = try runtime_mod.NodeRuntime.init(allocator, .{
+        .datadir = datadir,
+        .storage_engine = .flat_lsm,
+        .cache_mb = 16,
+    });
+    defer rt.deinit();
+
+    const genesis = (try producer.blockchain.getBlockByNumber(0)).?;
+    producer.base_fee = try block_builder.expectedBaseFeePerGas(&genesis.header);
+    const recipient = genesis_mod.DEV_ACCOUNTS[1].address;
+    for (0..64) |nonce| try submitSignedLegacyCall(allocator, &producer, nonce, recipient, &.{});
+    // The single-call helper updates the pool's base nonce on each submission.
+    try producer.pool.setNonce(genesis_mod.DEV_ACCOUNTS[0].address, 0);
+    try producer.mineBlocks(1, 12);
+    const block = (try producer.blockchain.getBlockByNumber(1)).?;
+    try std.testing.expectEqual(@as(usize, 64), block.body.transactions.len);
+
+    var bad = block;
+    bad.header.receipts_root[0] ^= 1;
+    const encoded = try primitives.BlockHeader.rlpEncode(&bad.header, allocator);
+    defer allocator.free(encoded);
+    bad.hash = primitives.Hash.keccak256(encoded);
+    const rejected = try rt.importEnginePayloadBlock(bad, null);
+    try std.testing.expectEqual(runtime_mod.EnginePayloadImportStatus.invalid, rejected.status);
+    try std.testing.expectEqual(@as(u64, 0), rt.head_block_number);
+
+    const staged = try rt.importEnginePayloadBlock(block, null);
+    try std.testing.expectEqual(runtime_mod.EnginePayloadImportStatus.valid, staged.status);
+    try std.testing.expectEqual(@as(u64, 0), rt.head_block_number);
+    const promoted = try rt.setEngineCanonicalHead(block.hash);
+    try std.testing.expectEqual(runtime_mod.EnginePayloadImportStatus.valid, promoted.status);
+    try std.testing.expectEqual(@as(u64, 1), rt.head_block_number);
+    try std.testing.expectEqual(block.hash, rt.full.?.node.head_hash);
+}
