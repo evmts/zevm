@@ -126,6 +126,39 @@ const Chunk = struct {
     }
 };
 
+// Let faster workers claim more ranges on heterogeneous machines. Each
+// ticket owns an exclusive output slice. A worker need only record its first
+// failure because the tickets it receives are monotonically increasing.
+const RecoveryWorker = struct {
+    inputs: []const Input,
+    out: []primitives.Address,
+    fork: primitives.Hardfork,
+    next: *std.atomic.Value(usize),
+    failure: ?Failure = null,
+
+    const batch = 16;
+
+    fn run(ctx: *anyopaque) void {
+        const self: *RecoveryWorker = @ptrCast(@alignCast(ctx));
+        while (true) {
+            const start = self.next.fetchAdd(batch, .monotonic);
+            if (start >= self.inputs.len) return;
+            const end = @min(self.inputs.len, start + batch);
+            var chunk = Chunk{
+                .inputs = self.inputs[start..end],
+                .out = self.out[start..end],
+                .fork = self.fork,
+                .base_index = start,
+            };
+            chunk.run();
+            if (chunk.failure) |failure| {
+                self.failure = failure;
+                return;
+            }
+        }
+    }
+};
+
 fn recoverOnExecutor(
     inputs: []const Input,
     fork: primitives.Hardfork,
@@ -138,6 +171,23 @@ fn recoverOnExecutor(
         var single = Chunk{ .inputs = inputs, .fork = fork, .out = out, .base_index = 0 };
         single.run();
         return single.failure;
+    }
+    if (inputs.len >= 4 * RecoveryWorker.batch * capped) {
+        var next = std.atomic.Value(usize).init(0);
+        var crew: [MAX_WORKERS]RecoveryWorker = undefined;
+        var tasks: [MAX_WORKERS]executor_mod.Task = undefined;
+        for (crew[0..capped], tasks[0..capped]) |*worker, *task| {
+            worker.* = .{ .inputs = inputs, .out = out, .fork = fork, .next = &next };
+            task.* = .{ .ctx = worker, .run = RecoveryWorker.run };
+        }
+        exec.runBatch(tasks[0..capped]);
+        var first: ?Failure = null;
+        for (crew[0..capped]) |worker| {
+            if (worker.failure) |failure| {
+                if (first == null or failure.index < first.?.index) first = failure;
+            }
+        }
+        return first;
     }
     var chunks: [MAX_WORKERS]Chunk = undefined;
     var tasks: [MAX_WORKERS]executor_mod.Task = undefined;
@@ -301,4 +351,34 @@ test "workerCount stays within bounds" {
     const many = workerCount(10_000);
     try std.testing.expect(many >= 1 and many <= MAX_WORKERS);
     try std.testing.expect(workerCount(PARALLEL_THRESHOLD) <= PARALLEL_THRESHOLD / MIN_CHUNK);
+}
+
+test "dynamic recovery preserves skipped senders and lowest failing transaction" {
+    if (comptime !threads_available) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var block = try makeTestBlock(a, 513);
+    defer block.deinit(a);
+    const out = try a.dupe(primitives.Address, block.expected);
+    defer a.free(out);
+    const sentinel = primitives.Address{ .bytes = @splat(0xcc) };
+    @memset(out, sentinel);
+    block.inputs[31].recover = false;
+    block.inputs[31].decoded.legacy.s = @splat(0);
+    var pool: @import("../platform/native/executor.zig").NativeExecutor = undefined;
+    try pool.init(a, 4);
+    defer pool.deinit();
+    try std.testing.expect(recoverOnExecutor(block.inputs, .CANCUN, out, 4, pool.executor()) == null);
+    for (out, block.expected, 0..) |got, expected, i| {
+        try std.testing.expectEqual(if (i == 31) sentinel else expected, got);
+    }
+    for ([_]usize{ 512, 211, 101, 35 }) |idx| block.inputs[idx].decoded.legacy.s = @splat(0);
+    for (0..6) |_| {
+        @memset(out, sentinel);
+        const failure = recoverOnExecutor(block.inputs, .CANCUN, out, 4, pool.executor()) orelse return error.TestExpectedFailure;
+        try std.testing.expectEqual(35, failure.index);
+        try std.testing.expectEqual(error.InvalidSignature, failure.err);
+        for (out[0..35], block.expected[0..35], 0..) |got, expected, i| {
+            try std.testing.expectEqual(if (i == 31) sentinel else expected, got);
+        }
+    }
 }
