@@ -18,7 +18,7 @@
 ;;   |     }
 ;;   |     return @max(parent_limit - delta, desired_limit);
 ;;   | }
-;; --- src/block_builder.zig:1098 (validateGasLimit)
+;; --- src/block_builder.zig:1100 (validateGasLimit)
 ;;   | pub fn validateGasLimit(
 ;;   |     header: *const primitives.BlockHeader.BlockHeader,
 ;;   |     parent: *const primitives.BlockHeader.BlockHeader,
