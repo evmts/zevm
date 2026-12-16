@@ -2027,7 +2027,7 @@ fn parseEngineNewPayload(
         .ommers = &.{},
         .withdrawals = withdrawals,
     };
-    var header = primitives.BlockHeader.BlockHeader{
+    const header = primitives.BlockHeader.BlockHeader{
         .parent_hash = parent_hash,
         .ommers_hash = primitives.BlockHeader.EMPTY_OMMERS_HASH,
         .beneficiary = fee_recipient,
@@ -2050,10 +2050,14 @@ fn parseEngineNewPayload(
         .parent_beacon_block_root = parent_beacon_block_root,
         .requests_hash = requests_hash,
     };
-    _ = &header;
-    var block = try primitives.Block.from(&header, &body, allocator);
-    block.hash = declared_hash;
-    block.size = try engineBlockRlpSize(allocator, &header, &body, requests_hash);
+    // The runtime checks the declared hash against the reconstructed header.
+    // Keep it intact and measure the body without materializing its encoding.
+    const block = primitives.Block.Block{
+        .header = header,
+        .body = body,
+        .hash = declared_hash,
+        .size = try engineBlockRlpSize(allocator, &header, &body, requests_hash),
+    };
     return .{
         .block = block,
         .requests_hash = requests_hash,
@@ -2069,10 +2073,17 @@ pub fn engineBlockRlpSize(
     body: *const primitives.BlockBody.BlockBody,
     requests_hash: ?[32]u8,
 ) !u64 {
-    const base_block = try primitives.Block.from(header, body, allocator);
+    // Retain Voltaire's header field validation, including fork dependencies.
+    // Only non-Engine callers can supply ommers or an oversized header.
+    var buf: [1024]u8 = undefined;
+    const encoded = try primitives.BlockHeader.rlpEncodeInto(header, &buf);
+    const measured = if (body.ommers.len == 0 and encoded != null)
+        block_builder.executionPayloadRlpSize(encoded.?.len, body.transactions, body.withdrawals)
+    else
+        @as(usize, @intCast((try primitives.Block.from(header, body, allocator)).size));
     const fork: block_builder.Hardfork = if (requests_hash != null) .prague else .cancun;
     return @intCast(block_builder.blockRlpSizeWithRequestsHash(
-        @intCast(base_block.size),
+        measured,
         header,
         fork,
         requests_hash,

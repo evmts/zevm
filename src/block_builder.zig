@@ -862,6 +862,20 @@ fn blockRlpSize(fixed_payload_size: usize, transactions_payload_size: usize) usi
     return rlpItemSize(fixed_payload_size +| rlpItemSize(transactions_payload_size));
 }
 
+/// Size of an Engine payload with an already encoded header and empty ommers.
+/// Legacy transactions are embedded lists. Typed envelopes are byte strings.
+pub fn executionPayloadRlpSize(
+    header_size: usize,
+    transactions: []const primitives.BlockBody.TransactionData,
+    withdrawals: ?[]const primitives.BlockBody.Withdrawal,
+) usize {
+    var payload: usize = 0;
+    for (transactions) |tx| {
+        payload +|= if (tx.raw.len != 0 and tx.raw[0] >= 0xc0) tx.raw.len else rlpBytesSize(tx.raw);
+    }
+    return blockRlpSize(blockRlpFixedPayloadSize(withdrawals, header_size), payload);
+}
+
 /// Exact size of the canonical RLP encoding of `header`; performs no
 /// allocation. From Prague the encoding carries the EIP-7685 requests hash as
 /// its 21st field: pass the hash kept beside the header in `requests_hash`
