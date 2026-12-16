@@ -37,11 +37,39 @@ pub const AttachOptions = struct {
     flat_cache_bytes_override: ?usize = null,
 };
 
+/// Keep one validated payload's transaction hashes for the usual newPayload
+/// followed by forkchoice. The block hash commits to the transaction root.
+/// A miss (including a restart or a larger block) uses the canonical envelopes.
+const StagedHashes = struct {
+    block_hash: ?[32]u8 = null,
+    count: usize = 0,
+    hashes: [1024][32]u8 = undefined,
+
+    fn remember(self: *StagedHashes, block: *const primitives.Block.Block, receipts: []const primitives.Receipt.Receipt) void {
+        self.block_hash = null;
+        if (receipts.len != block.body.transactions.len or receipts.len > self.hashes.len) return;
+        for (receipts, 0..) |*receipt, i| {
+            if (receipt.transaction_index != i or receipt.block_number != block.header.number or
+                !std.mem.eql(u8, &receipt.block_hash, &block.hash)) return;
+            self.hashes[i] = receipt.transaction_hash;
+        }
+        self.count = receipts.len;
+        self.block_hash = block.hash;
+    }
+
+    pub fn lookup(self: *const StagedHashes, block: *const primitives.Block.Block) ?[]const [32]u8 {
+        const hash = self.block_hash orelse return null;
+        if (self.count != block.body.transactions.len or !std.mem.eql(u8, &hash, &block.hash)) return null;
+        return self.hashes[0..self.count];
+    }
+};
+
 pub const FullNodeHost = if (enabled) struct {
     allocator: std.mem.Allocator,
     kv: *lsm.NativeFlatKv,
     exec: *native_exec.NativeExecutor,
     node: fullnode.FullNode,
+    staged_hashes: StagedHashes = .{},
     /// False only when a test simulates an unclean shutdown (`kill -9`, OOM,
     /// power loss): `deinit` then skips the final head flush.
     flush_on_close: bool = true,
@@ -242,8 +270,8 @@ pub const PreviewRootHookCtx = if (enabled) struct {
 } else struct {};
 
 /// Commits a validated Engine/P2P block overlay as a non-canonical `BlockLayer`
-/// in `FlatDb.layers` and persists its real RLP header/body, lossless receipts,
-/// and tx hashes in `DiskChainStore`, resetting `sm` overlay to 0 RAM.
+/// in `FlatDb.layers` and persists its RLP header/body and lossless receipts
+/// in `DiskChainStore`. Only promotion publishes transaction locations.
 pub fn stageEngineBlock(
     rt: *runtime_mod.NodeRuntime,
     sm: *if (enabled) state_manager.StateManager else void,
@@ -263,9 +291,6 @@ pub fn stageEngineBlock(
     defer rt.allocator.free(body_rlp);
     const receipts_bytes = try queries.encodeBlockReceipts(rt.allocator, receipts);
     defer rt.allocator.free(receipts_bytes);
-    const tx_hashes = try queries.collectTxHashes(rt.allocator, &block);
-    defer rt.allocator.free(tx_hashes);
-
     const parent_td: u256 = if (block.header.number > 0)
         (try host.node.chain.getTotalDifficulty(block.header.number - 1, parent_hash)) orelse 0
     else
@@ -280,20 +305,22 @@ pub fn stageEngineBlock(
         .canonical = false,
         .logs_bloom = block.header.logs_bloom,
         .total_difficulty = parent_td +| block.header.difficulty,
-        .tx_hashes = tx_hashes,
     };
+    // The execution loop has already hashed each canonical raw transaction
+    // into its receipt. Copy only those hashes after a successful commit.
     if (owned_layer) |layer| {
         owned_layer = null;
         _ = try host.node.commitPreparedLayer(sm, layer, block.header.state_root, bundle, false);
-        return;
+    } else {
+        _ = try host.node.commitBlock(sm, .{
+            .block_number = block.header.number,
+            .block_hash = block.hash,
+            .parent_hash = parent_hash,
+            .expected_state_root = block.header.state_root,
+            .prune_empty = prune_empty,
+        }, bundle, false);
     }
-    _ = try host.node.commitBlock(sm, .{
-        .block_number = block.header.number,
-        .block_hash = block.hash,
-        .parent_hash = parent_hash,
-        .expected_state_root = block.header.state_root,
-        .prune_empty = prune_empty,
-    }, bundle, false);
+    host.staged_hashes.remember(&block, receipts);
 }
 
 /// Switches `FullNode` canonical head atomically (both extension and reorgs),
@@ -334,7 +361,9 @@ pub fn promoteEngineHead(
             }
         }
         const blk = try loadLocalOrDiskBlock(arena, rt, host, cursor_num, cursor_hash) orelse break;
-        const tx_hashes = try queries.collectTxHashes(arena, &blk);
+        // Promotion consumes the borrowed slice synchronously. No payload
+        // can replace it while we walk the ancestry and write the batch.
+        const tx_hashes = host.staged_hashes.lookup(&blk) orelse try queries.collectTxHashes(arena, &blk);
         try rev_new.append(arena, .{
             .number = blk.header.number,
             .hash = blk.hash,
@@ -745,4 +774,37 @@ fn importEra1Directory(rt: *runtime_mod.NodeRuntime, host: *FullNodeHost, dir_pa
             rep.last_block,
         });
     }
+}
+
+test "staged transaction hashes invalidate on mismatched or oversized captures" {
+    var cache = StagedHashes{};
+    var block: primitives.Block.Block = undefined;
+    block.header.number = 1;
+    block.hash = [_]u8{1} ** 32;
+    const txs = try std.testing.allocator.alloc(primitives.BlockBody.TransactionData, cache.hashes.len + 1);
+    defer std.testing.allocator.free(txs);
+    const receipts = try std.testing.allocator.alloc(primitives.Receipt.Receipt, txs.len);
+    defer std.testing.allocator.free(receipts);
+    for (receipts, 0..) |*receipt, i| {
+        receipt.block_hash = block.hash;
+        receipt.block_number = block.header.number;
+        receipt.transaction_index = @intCast(i);
+        receipt.transaction_hash = [_]u8{@truncate(i)} ** 32;
+    }
+    const n = cache.hashes.len;
+    block.body.transactions = txs[0..n];
+    cache.remember(&block, receipts[0..n]);
+    try std.testing.expectEqual(receipts[n - 1].transaction_hash, cache.lookup(&block).?[n - 1]);
+    block.body.transactions = txs;
+    try std.testing.expect(cache.lookup(&block) == null);
+    cache.remember(&block, receipts);
+    block.body.transactions = txs[0..n];
+    try std.testing.expect(cache.lookup(&block) == null);
+
+    cache.remember(&block, receipts[0..n]);
+    receipts[n - 1].transaction_index = 0;
+    cache.remember(&block, receipts[0..n]);
+    try std.testing.expect(cache.lookup(&block) == null);
+    cache.remember(&block, receipts[0..1]);
+    try std.testing.expect(cache.lookup(&block) == null);
 }

@@ -884,6 +884,11 @@ test "NodeRuntime flat_lsm persisted rewind: newPayload isolation, finality floo
         block3b_bad.hash = primitives.Hash.keccak256(bad_hdr_rlp);
     }
 
+    const tx_a = tx_encoding.transactionHash(block2a.body.transactions[0].raw);
+    const tx_b = tx_encoding.transactionHash(block2b.body.transactions[0].raw);
+    const tx_c = tx_encoding.transactionHash(block3b.body.transactions[0].raw);
+    try std.testing.expect(!std.mem.eql(u8, &tx_a, &tx_b));
+
     const rlp_2b = try encodeTestBlockRlp(allocator, &block2b);
     defer allocator.free(rlp_2b);
     const rlp_3b = try encodeTestBlockRlp(allocator, &block3b);
@@ -939,8 +944,16 @@ test "NodeRuntime flat_lsm persisted rewind: newPayload isolation, finality floo
         try std.testing.expectEqual(runtime_mod.EnginePayloadImportStatus.valid, (try rt.importEnginePayloadBlock(block2a, null)).status);
         try std.testing.expectEqual(runtime_mod.EnginePayloadImportStatus.valid, (try rt.setEngineCanonicalHead(block2a.hash)).status);
 
+        const host = rt.full.?;
+        try std.testing.expectEqual(tx_a, host.staged_hashes.lookup(&block2a).?[0]);
+        try std.testing.expectEqual(@as(u64, 2), (try host.node.chain.getTxLocation(tx_a)).?.block_number);
+
         // Stage non-canonical sibling 2B without promoting it.
         try std.testing.expectEqual(runtime_mod.EnginePayloadImportStatus.valid, (try rt.importEnginePayloadBlock(block2b, null)).status);
+        try std.testing.expect(host.staged_hashes.lookup(&block2a) == null);
+        try std.testing.expectEqual(tx_b, host.staged_hashes.lookup(&block2b).?[0]);
+        try std.testing.expect((try host.node.chain.getTxLocation(tx_b)) == null);
+        try std.testing.expect((try host.node.chain.getTxLocation(tx_a)) != null);
         try std.testing.expectEqual(@as(usize, 0), rt.log_index.logs.items.len);
 
         var arena = std.heap.ArenaAllocator.init(allocator);
@@ -1060,6 +1073,11 @@ test "NodeRuntime flat_lsm persisted rewind: newPayload isolation, finality floo
 
         var arena = std.heap.ArenaAllocator.init(allocator);
         defer arena.deinit();
+        const host = rt.full.?;
+        try std.testing.expect(host.staged_hashes.lookup(&block3b) == null);
+        try std.testing.expect((try host.node.chain.getTxLocation(tx_a)) == null);
+        try std.testing.expectEqual(@as(u64, 2), (try host.node.chain.getTxLocation(tx_b)).?.block_number);
+        try std.testing.expectEqual(@as(u64, 3), (try host.node.chain.getTxLocation(tx_c)).?.block_number);
         const logs_b = try full_fallback.getLogs(arena.allocator(), &rt, .{ .from_block = 2, .to_block = 3 });
         try std.testing.expectEqual(@as(usize, 2), logs_b.len);
         try std.testing.expectEqualSlices(u8, &topic_bb, &logs_b[0].topics[0]);
