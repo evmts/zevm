@@ -135,15 +135,19 @@ const RecoveryWorker = struct {
     fork: primitives.Hardfork,
     next: *std.atomic.Value(usize),
     failure: ?Failure = null,
+    batch: usize,
 
-    const batch = 16;
+    // Shorter ranges keep medium blocks balanced on asymmetric processors.
+    // Retain the original ticket size for high transaction counts.
+    const small_batch = 4;
+    const large_batch = 16;
 
     fn run(ctx: *anyopaque) void {
         const self: *RecoveryWorker = @ptrCast(@alignCast(ctx));
         while (true) {
-            const start = self.next.fetchAdd(batch, .monotonic);
+            const start = self.next.fetchAdd(self.batch, .monotonic);
             if (start >= self.inputs.len) return;
-            const end = @min(self.inputs.len, start + batch);
+            const end = @min(self.inputs.len, start + self.batch);
             var chunk = Chunk{
                 .inputs = self.inputs[start..end],
                 .out = self.out[start..end],
@@ -172,12 +176,16 @@ fn recoverOnExecutor(
         single.run();
         return single.failure;
     }
-    if (inputs.len >= 4 * RecoveryWorker.batch * capped) {
+    if (inputs.len >= 4 * RecoveryWorker.small_batch * capped) {
+        const batch: usize = if (inputs.len >= 4 * RecoveryWorker.large_batch * capped)
+            RecoveryWorker.large_batch
+        else
+            RecoveryWorker.small_batch;
         var next = std.atomic.Value(usize).init(0);
         var crew: [MAX_WORKERS]RecoveryWorker = undefined;
         var tasks: [MAX_WORKERS]executor_mod.Task = undefined;
         for (crew[0..capped], tasks[0..capped]) |*worker, *task| {
-            worker.* = .{ .inputs = inputs, .out = out, .fork = fork, .next = &next };
+            worker.* = .{ .inputs = inputs, .out = out, .fork = fork, .next = &next, .batch = batch };
             task.* = .{ .ctx = worker, .run = RecoveryWorker.run };
         }
         exec.runBatch(tasks[0..capped]);
@@ -380,5 +388,40 @@ test "dynamic recovery preserves skipped senders and lowest failing transaction"
         for (out[0..35], block.expected[0..35], 0..) |got, expected, i| {
             try std.testing.expectEqual(if (i == 31) sentinel else expected, got);
         }
+    }
+}
+
+test "dynamic recovery handles both ticket boundaries and partial ranges" {
+    if (comptime !threads_available) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var block = try makeTestBlock(a, 257);
+    defer block.deinit(a);
+    const sentinel = primitives.Address{ .bytes = @splat(0xcc) };
+    var out: [257]primitives.Address = undefined;
+    var pool: @import("../platform/native/executor.zig").NativeExecutor = undefined;
+    try pool.init(a, 4);
+    defer pool.deinit();
+    block.inputs[3].recover = false;
+    block.inputs[3].decoded.legacy.s = @splat(0);
+    for ([_]usize{ 63, 64, 65, 255, 256, 257 }) |n| {
+        @memset(&out, sentinel);
+        const inputs = block.inputs[0..n];
+        try std.testing.expect(recoverOnExecutor(inputs, .CANCUN, out[0..n], 4, pool.executor()) == null);
+        for (out, block.expected, 0..) |actual, want, i| {
+            try std.testing.expectEqual(if (i == 3 or i >= n) sentinel else want, actual);
+        }
+        const first = inputs[19].decoded.legacy.s;
+        const last = inputs[n - 1].decoded.legacy.s;
+        inputs[19].decoded.legacy.s = @splat(0);
+        inputs[n - 1].decoded.legacy.s = @splat(0);
+        @memset(&out, sentinel);
+        const failure = recoverOnExecutor(inputs, .CANCUN, out[0..n], 4, pool.executor()) orelse return error.TestExpectedFailure;
+        try std.testing.expectEqual(19, failure.index);
+        try std.testing.expectEqual(error.InvalidSignature, failure.err);
+        for (out[0..19], block.expected[0..19], 0..) |actual, want, i| {
+            try std.testing.expectEqual(if (i == 3) sentinel else want, actual);
+        }
+        inputs[19].decoded.legacy.s = first;
+        inputs[n - 1].decoded.legacy.s = last;
     }
 }
