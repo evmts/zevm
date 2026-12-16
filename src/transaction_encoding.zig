@@ -1377,16 +1377,7 @@ fn rlpItemToTransactionAccessList(
         const keys_payload = try rlpItemList(try parseRlpItem(entry_payload, &entry_index));
         if (entry_index != entry_payload.len) return error.InvalidLength;
 
-        var keys = std.ArrayList([32]u8){};
-        errdefer {
-            keys.deinit(allocator);
-        }
-        var keys_index: usize = 0;
-        while (keys_index < keys_payload.len) {
-            try keys.append(allocator, try rlpStringToRawFixed32(try rlpItemString(try parseRlpItem(keys_payload, &keys_index))));
-        }
-
-        const owned_keys = try keys.toOwnedSlice(allocator);
+        const owned_keys = try decodeHashList([32]u8, allocator, keys_payload);
         errdefer allocator.free(owned_keys);
         try entries.append(allocator, .{
             .address = address,
@@ -1411,17 +1402,32 @@ fn rlpItemToBlobVersionedHashes(
     allocator: std.mem.Allocator,
     item: RlpItem,
 ) TransactionEncodingError![]primitives.Blob.VersionedHash {
-    const payload = try rlpItemList(item);
-    var hashes = std.ArrayList(primitives.Blob.VersionedHash){};
-    errdefer hashes.deinit(allocator);
+    return decodeHashList(primitives.Blob.VersionedHash, allocator, try rlpItemList(item));
+}
 
+/// Storage keys and blob hashes are each encoded as 0xa0 and 32 bytes.
+/// Check framing before allocation and use the RLP parser for the first
+/// malformed item to preserve its exact error, including a truncated tail.
+fn decodeHashList(
+    comptime T: type,
+    allocator: std.mem.Allocator,
+    payload: []const u8,
+) TransactionEncodingError![]T {
+    if (payload.len == 0) return &.{};
     var index: usize = 0;
-    while (index < payload.len) {
-        try hashes.append(allocator, .{
-            .bytes = try rlpStringToRawFixed32(try rlpItemString(try parseRlpItem(payload, &index))),
-        });
+    while (index < payload.len) : (index += 33) {
+        if (payload[index] != 0xa0 or payload.len - index < 33) {
+            _ = try rlpItemString(try parseRlpItem(payload, &index));
+            return error.InvalidLength;
+        }
     }
-    return hashes.toOwnedSlice(allocator);
+
+    const hashes = try allocator.alloc(T, payload.len / 33);
+    for (hashes, 0..) |*hash, i| {
+        const bytes = payload[i * 33 + 1 ..][0..32].*;
+        hash.* = if (T == [32]u8) bytes else .{ .bytes = bytes };
+    }
+    return hashes;
 }
 
 fn rlpItemToAuthorizationList(
@@ -1517,11 +1523,6 @@ fn rlpStringToFixed32(bytes: []const u8) TransactionEncodingError![32]u8 {
     return out;
 }
 
-fn rlpStringToRawFixed32(bytes: []const u8) TransactionEncodingError![32]u8 {
-    if (bytes.len != 32) return error.InvalidLength;
-    return bytes[0..32].*;
-}
-
 fn rlpStringToOptionalAddress(bytes: []const u8) TransactionEncodingError!?primitives.Address {
     if (bytes.len == 0) return null;
     return try rlpStringToAddress(bytes);
@@ -1605,6 +1606,36 @@ test "legacy envelope encodes signature scalars canonically" {
         0x82, 0xaa, 0xbb, 0x25, 0x01, 0x81, 0x80,
     };
     try std.testing.expectEqualSlices(u8, &expected, encoded);
+}
+
+test "fixed-width RLP hash lists allocate once and retain leading zeros" {
+    const first = [_]u8{0} ** 32;
+    const second = [_]u8{0xff} ** 32;
+    const payload = "\xa0" ++ first ++ "\xa0" ++ second;
+    inline for (.{ [32]u8, primitives.Blob.VersionedHash }) |T| {
+        var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 1 });
+        const allocator = failing.allocator();
+        const empty = try decodeHashList(T, allocator, &.{});
+        defer allocator.free(empty);
+        try std.testing.expectEqual(@as(usize, 0), empty.len);
+        const hashes = try decodeHashList(T, allocator, payload);
+        defer allocator.free(hashes);
+        try std.testing.expectEqual(@as(usize, 2), hashes.len);
+        try std.testing.expectEqual(first, if (T == [32]u8) hashes[0] else hashes[0].bytes);
+        try std.testing.expectEqual(second, if (T == [32]u8) hashes[1] else hashes[1].bytes);
+        try std.testing.expectEqual(@as(usize, 1), failing.allocations);
+    }
+}
+
+test "fixed-width RLP hash lists report the first malformed item before allocating" {
+    const valid = "\xa0" ++ [_]u8{0x42} ** 32;
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
+    const allocator = failing.allocator();
+    try std.testing.expectError(error.InputTooShort, decodeHashList([32]u8, allocator, valid ++ "\xa0\x01"));
+    try std.testing.expectError(error.NonCanonicalSize, decodeHashList([32]u8, allocator, valid ++ "\x81\x01"));
+    try std.testing.expectError(error.UnexpectedInput, decodeHashList([32]u8, allocator, valid ++ "\xc0\xa0"));
+    try std.testing.expectError(error.InvalidLength, decodeHashList([32]u8, allocator, valid ++ "\x80" ++ valid));
+    try std.testing.expectError(error.OutOfMemory, decodeHashList([32]u8, allocator, valid));
 }
 
 test "eip4844 blob sidecars decode from network wrapper" {
