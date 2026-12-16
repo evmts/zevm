@@ -1106,7 +1106,6 @@ test "flat_lsm rejects dev snapshots before publishing an unusable handle" {
     try rt.mineBlocks(1, 12);
     try std.testing.expectEqual(@as(u64, 1), rt.head_block_number);
 }
-
 test "NodeRuntime flat_lsm receipt commitment rejects a bad root and accepts the original block" {
     if (comptime !runtime_full.enabled) return;
     const allocator = std.testing.allocator;
@@ -1150,4 +1149,51 @@ test "NodeRuntime flat_lsm receipt commitment rejects a bad root and accepts the
     try std.testing.expectEqual(runtime_mod.EnginePayloadImportStatus.valid, promoted.status);
     try std.testing.expectEqual(@as(u64, 1), rt.head_block_number);
     try std.testing.expectEqual(block.hash, rt.full.?.node.head_hash);
+}
+
+test "Engine import routes all four system calls through the configured backend" {
+    if (comptime !runtime_full.enabled) return error.SkipZigTest;
+    const fixtures = @import("runtime_full_fixtures_test.zig");
+    const Recorder = struct {
+        targets: [4]primitives.Address = undefined,
+        count: usize = 0,
+
+        fn execute(ctx: ?*anyopaque, alloc: std.mem.Allocator, request: evm_backend.ExecutionRequest) evm_backend.ExecuteError!evm_backend.ExecutionResult {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            if (self.count < self.targets.len) self.targets[self.count] = request.to orelse return error.EvmInitError;
+            self.count += 1;
+            return evm_backend.default_backend.execute(alloc, request);
+        }
+    };
+    const allocator = std.testing.allocator;
+    // No transactions, so only block-level calls can reach the recorder.
+    const config = hardfork_schedule.chainConfigForHardfork(.OSAKA);
+    var producer = try runtime_mod.NodeRuntime.init(allocator, .{ .hardfork_config = config });
+    defer producer.deinit();
+    const parent = (try producer.blockchain.getBlockByNumber(0)).?;
+    producer.base_fee = try block_builder.expectedBaseFeePerGas(&parent.header);
+    producer.setNextBlockTimestamp(parent.header.timestamp + 12);
+    try producer.mineBlocks(1, 12);
+    const block = (try producer.blockchain.getBlockByNumber(1)).?;
+
+    var datadir = try fixtures.TmpDatadir.init(allocator);
+    defer datadir.deinit(allocator);
+    var recorder = Recorder{};
+    var rt = try runtime_mod.NodeRuntime.init(allocator, .{
+        .datadir = datadir.path,
+        .storage_engine = .flat_lsm,
+        .cache_mb = 16,
+        .hardfork_config = config,
+        .evm_backend = .{ .external = .{ .context = &recorder, .execute = Recorder.execute } },
+    });
+    defer rt.deinit();
+    const imported = try rt.importEnginePayloadBlock(block, null);
+    try std.testing.expectEqual(runtime_mod.EnginePayloadImportStatus.valid, imported.status);
+    try std.testing.expectEqual(@as(usize, 4), recorder.count);
+    try std.testing.expectEqualDeep([_]primitives.Address{
+        block_builder.BEACON_ROOTS_ADDRESS,
+        block_builder.HISTORY_STORAGE_ADDRESS,
+        block_builder.WITHDRAWAL_REQUESTS_ADDRESS,
+        block_builder.CONSOLIDATION_REQUESTS_ADDRESS,
+    }, recorder.targets);
 }

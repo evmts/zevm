@@ -6368,27 +6368,33 @@ fn materializeImportedBlock(
     var touched_accounts = std.AutoHashMap(primitives.Address, void).init(allocator);
     defer touched_accounts.deinit();
 
+    const block_evm = block_builder.BlockEvm{
+        .backend = options.backend,
+        .reusable = options.reusable_evm,
+    };
     const t_sys_pre = if (active_prof != null) telemetry.nowNs() else 0;
     if (hardfork.isAtLeast(.CANCUN)) {
         if (block.header.parent_beacon_block_root) |root| {
-            try block_builder.applyBeaconRootsSystemCallWithContext(
+            try block_builder.applyBeaconRootsSystemCallWithEvm(
                 allocator,
                 sm,
                 adapter.hostInterface(),
                 block_ctx,
                 hardfork,
                 root,
+                block_evm,
             );
         }
     }
     if (hardfork.isAtLeast(.PRAGUE)) {
-        try block_builder.applyHistoricalBlockHashSystemCallWithContext(
+        try block_builder.applyHistoricalBlockHashSystemCallWithEvm(
             allocator,
             sm,
             adapter.hostInterface(),
             block_ctx,
             hardfork,
             block.header.parent_hash,
+            block_evm,
         );
     }
     if (active_prof) |p| p.system_calls_pre_ns +|= telemetry.elapsedNs(t_sys_pre);
@@ -6598,6 +6604,7 @@ fn materializeImportedBlock(
             blockBuilderHardfork(hardfork),
             block_ctx,
             .{
+                .evm = block_evm,
                 .deposit_contract_address = deposit_addr,
                 .require_system_contracts = options.require_system_contracts,
             },

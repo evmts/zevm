@@ -112,6 +112,8 @@ pub const PragueSystemRequests = struct {
 pub const PragueRequests = PragueSystemRequests;
 
 pub const PragueRequestsOptions = struct {
+    /// Execute both request contracts with the same backend as transactions.
+    evm: BlockEvm = .{},
     /// EIP-6110 deposit contract whose `DepositEvent` logs become deposits.
     deposit_contract_address: primitives.Address = DEPOSIT_CONTRACT_ADDRESS,
     /// True makes an EIP-7002 or EIP-7251 predeploy without code an error
@@ -488,14 +490,14 @@ pub fn buildBlockWithOptions(
     const t_sys_pre = if (prof != null) telemetry.nowNs() else 0;
     if (options.parent_beacon_block_root) |root| {
         if (!atLeast(effective_fork, .cancun)) return error.BeaconRootBeforeCancun;
-        try applyBeaconRootsSystemCallInternal(allocator, sm, host_iface, effective_block_ctx, system_call_fork, root, block_evm);
+        try applyBeaconRootsSystemCallWithEvm(allocator, sm, host_iface, effective_block_ctx, system_call_fork, root, block_evm);
     } else if (atLeast(effective_fork, .cancun) and options.require_system_contracts) {
         return error.MissingParentBeaconBlockRoot;
     }
 
     if (prague_rules) {
         const parent_hash = options.parent_hash orelse return error.MissingParentHash;
-        try applyHistoricalBlockHashSystemCallInternal(allocator, sm, host_iface, effective_block_ctx, system_call_fork, parent_hash, block_evm);
+        try applyHistoricalBlockHashSystemCallWithEvm(allocator, sm, host_iface, effective_block_ctx, system_call_fork, parent_hash, block_evm);
     }
     if (!zevm_build_options.light_only_wasm and
         options.apply_dao_fork and
@@ -1786,7 +1788,7 @@ pub fn applyBeaconRootsSystemCallWithContext(
     hardfork: guillotine_mini.Hardfork,
     parent_beacon_block_root: [32]u8,
 ) !void {
-    return applyBeaconRootsSystemCallInternal(
+    return applyBeaconRootsSystemCallWithEvm(
         allocator,
         sm,
         host_iface,
@@ -1797,12 +1799,13 @@ pub fn applyBeaconRootsSystemCallWithContext(
     );
 }
 
-const BlockEvm = struct {
+/// Backend and optional reusable execution state shared by block-level calls.
+pub const BlockEvm = struct {
     backend: evm_backend.Backend = evm_backend.default_backend,
     reusable: ?*evm_backend.ReusableEvm = null,
 };
 
-fn applyBeaconRootsSystemCallInternal(
+pub fn applyBeaconRootsSystemCallWithEvm(
     allocator: std.mem.Allocator,
     sm: *state_manager.StateManager,
     host_iface: guillotine_mini.HostInterface,
@@ -1857,7 +1860,7 @@ pub fn applyHistoricalBlockHashSystemCallWithContext(
     hardfork: guillotine_mini.Hardfork,
     parent_hash: [32]u8,
 ) !void {
-    return applyHistoricalBlockHashSystemCallInternal(
+    return applyHistoricalBlockHashSystemCallWithEvm(
         allocator,
         sm,
         host_iface,
@@ -1868,7 +1871,7 @@ pub fn applyHistoricalBlockHashSystemCallWithContext(
     );
 }
 
-fn applyHistoricalBlockHashSystemCallInternal(
+pub fn applyHistoricalBlockHashSystemCallWithEvm(
     allocator: std.mem.Allocator,
     sm: *state_manager.StateManager,
     host_iface: guillotine_mini.HostInterface,
@@ -2007,7 +2010,7 @@ pub fn collectPragueRequestsWithOptions(
         block_ctx,
         hardfork,
         options.require_system_contracts,
-        .{},
+        options.evm,
     );
     errdefer requests.deinit(allocator);
     requests.deposits = try extractDepositRequestsFromLogs(allocator, logs, options.deposit_contract_address);
@@ -2170,7 +2173,7 @@ pub fn collectBlockExecutionRequestsWithOptions(
         block_ctx,
         evmHardforkFromBlockBuilderFork(hardfork),
         options.require_system_contracts,
-        .{},
+        options.evm,
     );
     defer requests.deinit(allocator);
     requests.deposits = try extractDepositRequestsFrom(allocator, receipts, options.deposit_contract_address);
