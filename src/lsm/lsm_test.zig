@@ -1001,3 +1001,70 @@ test "batched publication keeps caller order for repeated keys across columns an
         try expectScan(h.store.backend(), .storage, "", &.{"z=slot"});
     }
 }
+
+test "parallel column failure preserves the log for retry and recovery" {
+    for ([_]bool{ false, true }) |reopen_first| {
+        var h: Harness = undefined;
+        var options = small;
+        options.background_compaction = true;
+        try h.init(options);
+        defer h.deinit();
+        var ops: [kv.Column.count]kv.Op = undefined;
+        for (std.enums.values(kv.Column), &ops) |column, *op| {
+            op.* = .{ .column = column, .key = "k", .value = column.name() };
+        }
+        try h.store.backend().write(&ops, false);
+        const last = h.store.visible_seq.load(.acquire);
+        try testing.expect(h.store.log_file.synced_seq < last);
+        const original = try h.logBytes();
+        defer testing.allocator.free(original);
+        const seq = h.store.flushed_seq.load(.acquire);
+
+        // Block just the third table creation, irrespective of which column
+        // claims that ID. No completed column may become visible on failure.
+        const memory = h.store.memtableBytes();
+        const generation = h.store.prefix_generation.load(.acquire);
+        var buf: @import("sstable.zig").NameBuffer = undefined;
+        const id = h.store.next_table_id.load(.acquire) + 2;
+        const name = @import("sstable.zig").fileName(&buf, id);
+        for (&h.store.columns) |*column| try column.dir.makeDir(name);
+        try testing.expectError(error.Io, h.store.flush());
+        for (&h.store.columns) |*column| try column.dir.deleteDir(name);
+        try testing.expectEqual(seq, h.store.flushed_seq.load(.acquire));
+        try testing.expectEqual(last, h.store.log_file.synced_seq);
+        try testing.expectEqual(memory, h.store.memtableBytes());
+        try testing.expectEqual(generation, h.store.prefix_generation.load(.acquire));
+        for (h.store.columns) |column| try testing.expectEqual(@as(usize, 0), column.version.levels[0].len);
+        const after = try h.logBytes();
+        defer testing.allocator.free(after);
+        try testing.expectEqualSlices(u8, original, after);
+
+        if (reopen_first) try h.reopen();
+        for (ops) |op| try expectValue(h.store.backend(), op.column, op.key, op.value);
+        try h.store.flush();
+        try testing.expectEqual(@as(usize, 0), h.store.memtableBytes());
+        try h.reopen();
+        for (ops) |op| try expectValue(h.store.backend(), op.column, op.key, op.value);
+    }
+}
+
+test "blocking memtable turnover keeps overwrites and deletes across all columns" {
+    var h: Harness = undefined;
+    var options = small;
+    options.memtable_bytes = 1;
+    try h.init(options);
+    defer h.deinit();
+    var ops: [kv.Column.count]kv.Op = undefined;
+    for (std.enums.values(kv.Column), &ops) |column, *op| {
+        op.* = .{ .column = column, .key = "k", .value = "first" };
+    }
+    const store = h.store.backend();
+    try store.write(&ops, true);
+    for (&ops, 0..) |*op, i| op.value = if (i % 2 == 0) null else op.column.name();
+    try store.write(&ops, true);
+    try store.write(&.{.{ .column = .meta, .key = "separator", .value = "last" }}, true);
+    try testing.expectEqual(@as(u64, 2), h.store.stats.flushes);
+    try h.reopen();
+    for (ops) |op| try expectValue(h.store.backend(), op.column, op.key, op.value);
+    try expectValue(h.store.backend(), .meta, "separator", "last");
+}

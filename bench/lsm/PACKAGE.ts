@@ -15,6 +15,7 @@ const suite = benchSuite({
     "src/lsm/block_cache.zig",
     "src/lsm/bloom.zig",
     "src/lsm/compaction.zig",
+    "src/lsm/flush_columns.zig",
     "src/lsm/manifest.zig",
     "src/lsm/memtable.zig",
     "src/lsm/native_flat_kv.zig",

@@ -318,7 +318,7 @@ pub const NativeFlatKv = struct {
         self.stats.recovered_torn_bytes = total_torn;
         self.visible_seq.store(applied, .release);
         if (self.memtableBytes() > 0) {
-            for (0..kv.Column.count) |column| try self.flushColumn(column);
+            try self.flushTogether();
             self.flushed_seq.store(applied, .release);
             try self.publishManifestLocked();
         }
@@ -691,7 +691,10 @@ pub const NativeFlatKv = struct {
 
     fn maintain(self: *Self) !void {
         try self.waitPendingFlush();
-        for (0..kv.Column.count) |column| try self.flushColumn(column);
+        // A background compactor could publish after the swap but before
+        // flushed_seq advances. Keep the complete WAL replayable until then.
+        if (self.options.background_compaction) try self.syncLog();
+        try self.flushTogether();
         const seq = self.visible_seq.load(.monotonic);
         var compacted: anyerror!void = {};
         {
@@ -927,14 +930,18 @@ pub const NativeFlatKv = struct {
             for (new_tables) |t| t.release();
             self.allocator.free(new_tables);
         }
-        errdefer for (new_tables) |t| t.obsolete.store(true, .release);
 
         self.version_mutex.lock();
         defer self.version_mutex.unlock();
-        try self.retired.ensureUnusedCapacity(self.allocator, inputs.len);
-        const derived = try self.columns[column].version.derive(inputs, new_tables, plan_level + 1);
-        for (inputs) |table| table.refs.retain();
-        self.install(column, derived, null);
+        {
+            // Once installed, these tables belong to the live version. A
+            // failed manifest write can be retried with that same version.
+            errdefer for (new_tables) |t| t.obsolete.store(true, .release);
+            try self.retired.ensureUnusedCapacity(self.allocator, inputs.len);
+            const derived = try self.columns[column].version.derive(inputs, new_tables, plan_level + 1);
+            for (inputs) |table| table.refs.retain();
+            self.install(column, derived, null);
+        }
         self.retired.appendSliceAssumeCapacity(inputs);
         self.stats.compactions += 1;
         try self.publishManifestLocked();
@@ -958,32 +965,21 @@ pub const NativeFlatKv = struct {
         self.retired.clearRetainingCapacity();
     }
 
-    fn flushColumn(self: *Self, column: usize) !void {
-        const mem = self.columns[column].memory;
-        if (mem.bytes == 0) return;
-        var source = version_mod.MergeIterator{ .allocator = self.allocator, .cache = null };
-        defer source.deinit();
-        try source.addMemory(mem.iterate("", self.visible_seq.load(.monotonic)));
-        const new_memory = try memtable.Memtable.create(self.allocator);
-        errdefer new_memory.release();
-
-        self.version_mutex.lock();
-        const base_version = self.columns[column].version;
-        base_version.refs.retain();
-        self.version_mutex.unlock();
-        defer base_version.release();
-
-        const tables = try compaction.writeTables(self, column, 0, base_version, &source);
-        defer {
-            for (tables) |t| t.release();
-            self.allocator.free(tables);
-        }
-        errdefer for (tables) |t| t.obsolete.store(true, .release);
-
+    /// Caller owns the writer lock, or is replaying the log before startup.
+    /// New versions are derived against the latest completed compactions.
+    /// No reader sees a new table until all columns are ready to install.
+    fn flushTogether(self: *Self) !void {
+        var batch = @import("flush_columns.zig").Batch{ .store = self };
+        defer batch.deinit();
+        try batch.prepare();
+        if (batch.count == 0) return;
         self.version_mutex.lock();
         defer self.version_mutex.unlock();
-        const derived = try self.columns[column].version.derive(&.{}, tables, 0);
-        self.install(column, derived, new_memory);
+        try batch.derive();
+        self.lockAllStripes();
+        batch.install();
+        _ = self.prefix_generation.fetchAdd(2, .release);
+        self.unlockAllStripes();
     }
 
     fn compactLocked(self: *Self, column: usize, plan: compaction.Plan) !void {
@@ -1287,7 +1283,6 @@ test "NativeFlatKv prefix seek conservatively handles SST entries and tombstones
     try std.testing.expect(after_reset != before_reset and after_reset % 2 == 0);
     try std.testing.expect(!try has(db.ptr, a, .storage, "ac"));
 }
-
 test "NativeFlatKv replays the complete WAL when header I/O moves the file cursor" {
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -1334,4 +1329,41 @@ test "NativeFlatKv rejects a shortened WAL before replay can truncate it" {
     try store.log_file.file.setEndPos(short_len);
     try std.testing.expectError(error.Corrupt, store.replayLog(0));
     try std.testing.expectEqual(short_len, try store.log_file.file.getEndPos());
+}
+
+test "manifest retry preserves installed compaction output across reopen" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmp.dir.realpathAlloc(a, ".");
+    defer a.free(path);
+    const opts = compaction.Options{ .full_sync = false };
+    {
+        var store: NativeFlatKv = undefined;
+        try store.init(a, path, opts);
+        defer store.deinit();
+        for ([_][]const u8{ "older", "latest" }) |value| {
+            try store.backend().write(&.{.{ .column = .accounts, .key = "k", .value = value }}, true);
+            try store.flush();
+        }
+        // Run the background step deterministically without a competing thread.
+        store.options.level0_tables = 2;
+        try tmp.dir.makePath("kv/MANIFEST.tmp");
+        if (store.compactBackgroundStep(@intFromEnum(kv.Column.accounts))) |_| {
+            return error.ExpectedManifestFailure;
+        } else |err| switch (err) {
+            error.IsDir, error.AccessDenied => {},
+            else => return err,
+        }
+        try std.testing.expectEqual(@as(u64, 1), store.stats.compactions);
+        try tmp.dir.deleteDir("kv/MANIFEST.tmp");
+        try store.flush();
+    }
+    var reopened: NativeFlatKv = undefined;
+    try reopened.init(a, path, opts);
+    defer reopened.deinit();
+    var out = std.ArrayList(u8){};
+    defer out.deinit(a);
+    try std.testing.expect(try reopened.backend().get(.accounts, "k", &out, a));
+    try std.testing.expectEqualStrings("latest", out.items);
 }
