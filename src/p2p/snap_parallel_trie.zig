@@ -677,9 +677,7 @@ pub fn buildParallelNative(
 
     if (native_kv) |nkv| {
         if (non_empty >= 2) {
-            try nkv.installBulkLevel4(.trie_accounts, all_acct_tables.items);
-            try nkv.installBulkLevel4(.trie_storage, all_stor_tables.items);
-            tables_installed = true;
+            try nkv.installBulkTrie(all_acct_tables.items, all_stor_tables.items, &tables_installed);
             if (top_kv_ops.items.len > 0) try kv.write(top_kv_ops.items, false);
         }
     }

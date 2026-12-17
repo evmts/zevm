@@ -116,6 +116,9 @@ pub const NativeFlatKv = struct {
     /// Lock order: `write_mutex` -> `version_mutex` -> `read_stripes[0..N]` -> `cache`.
     /// `compactor_mutex` is a leaf lock (never held across I/O or other locks).
     version_mutex: std.Thread.Mutex = .{},
+    /// A reset must not race a background merge of the column it discards.
+    /// Take the column gate before version_mutex, never across a flush wait.
+    bulk_gates: [kv.Column.count]std.Thread.Mutex = @splat(.{}),
     /// Big-reader striped locks: each reader thread acquires its own cache-line-aligned
     /// stripe (zero cross-core lock or refcount bouncing on `get`), while rare pointer
     /// swaps (`install`, `deinit`) set `writer_pending` and acquire all stripes in
@@ -883,6 +886,8 @@ pub const NativeFlatKv = struct {
     }
 
     fn compactBackgroundStep(self: *Self, column: usize) !bool {
+        self.bulk_gates[column].lock();
+        defer self.bulk_gates[column].unlock();
         var plan_level: usize = 0;
         var base_version: *version_mod.Version = undefined;
         var upper: []*sstable.Table = &.{};
@@ -1028,36 +1033,93 @@ pub const NativeFlatKv = struct {
         if (self.closed) return error.Closed;
         try self.waitPendingFlush();
 
-        const fresh_version = try version_mod.Version.create(self.allocator);
-        errdefer fresh_version.release();
-        const fresh_memory = try memtable.Memtable.create(self.allocator);
-        errdefer fresh_memory.release();
+        // The log is shared across columns. Finish a pending generation before
+        // resetting this column so replay cannot bring its old entries back.
+        if (self.columns[col].memory.bytes != 0) try self.maintain();
 
+        self.bulk_gates[col].lock();
+        defer self.bulk_gates[col].unlock();
         self.version_mutex.lock();
         defer self.version_mutex.unlock();
-        const old_version = self.columns[col].version;
-        for (old_version.levels) |level_tables| {
-            try self.retired.ensureUnusedCapacity(self.allocator, level_tables.len);
-            for (level_tables) |t| {
-                t.refs.retain();
-                self.retired.appendAssumeCapacity(t);
+        const old = self.columns[col].version;
+        var count: usize = 0;
+        for (old.levels) |level| count += level.len;
+        try self.retired.ensureUnusedCapacity(self.allocator, count);
+        {
+            const fresh = try version_mod.Version.create(self.allocator);
+            errdefer fresh.release();
+            const memory = try memtable.Memtable.create(self.allocator);
+            for (old.levels) |level| {
+                for (level) |table| table.refs.retain();
+                self.retired.appendSliceAssumeCapacity(level);
             }
+            self.install(col, fresh, memory);
         }
-        self.install(col, fresh_version, fresh_memory);
+        // The live column owns both replacements even if publication needs
+        // a retry. Old files are retired only after a durable manifest.
         try self.publishManifestLocked();
     }
 
-    /// Atomically installs non-overlapping sorted SSTables produced in parallel
-    /// by `BulkShardWriter` directly into the bottom level (L4) with zero WAL
-    /// write amplification and zero L0->L3 compaction.
+    const BulkColumn = struct {
+        column: kv.Column,
+        tables: []const *sstable.Table,
+    };
+
+    /// Installs non-overlapping sorted SSTables directly into the bottom
+    /// level. The caller retains its own table references.
     pub fn installBulkLevel4(self: *Self, column: kv.Column, tables: []const *sstable.Table) !void {
-        if (tables.len == 0) return;
-        const col = @intFromEnum(column);
-        try durable.syncDir(self.columns[col].dir);
+        var installed = false;
+        try self.installBulkColumns(&.{.{ .column = column, .tables = tables }}, &installed);
+    }
+
+    /// The two sets of shards share one manifest. Once installed, the caller
+    /// must drop its references without deleting files, even on a sync error.
+    pub fn installBulkTrie(
+        self: *Self,
+        accounts: []const *sstable.Table,
+        storage: []const *sstable.Table,
+        installed: *bool,
+    ) !void {
+        try self.installBulkColumns(&.{
+            .{ .column = .trie_accounts, .tables = accounts },
+            .{ .column = .trie_storage, .tables = storage },
+        }, installed);
+    }
+
+    fn installBulkColumns(self: *Self, inputs: []const BulkColumn, installed: *bool) !void {
+        installed.* = false;
+        self.write_mutex.lock();
+        defer self.write_mutex.unlock();
+        if (self.closed) return error.Closed;
+        try self.waitPendingFlush();
+        var any = false;
+        for (inputs) |input| {
+            if (input.tables.len == 0) continue;
+            try durable.syncDir(self.columns[@intFromEnum(input.column)].dir);
+            any = true;
+        }
+        if (!any) {
+            installed.* = true;
+            return;
+        }
+        var versions: [kv.Column.count]?*version_mod.Version = @splat(null);
+        defer for (versions) |item| if (item) |v| v.release();
         self.version_mutex.lock();
         defer self.version_mutex.unlock();
-        const derived = try self.columns[col].version.derive(&.{}, tables, version_mod.level_count - 1);
-        self.install(col, derived, null);
+        for (inputs) |input| {
+            if (input.tables.len == 0) continue;
+            const col = @intFromEnum(input.column);
+            std.debug.assert(versions[col] == null);
+            const base = self.columns[col].version;
+            versions[col] = try base.derive(&.{}, input.tables, version_mod.level_count - 1);
+        }
+        self.lockAllStripes();
+        for (&versions, &self.columns) |*v, *column| {
+            if (v.* != null) std.mem.swap(*version_mod.Version, &v.*.?, &column.version);
+        }
+        _ = self.prefix_generation.fetchAdd(2, .release);
+        self.unlockAllStripes();
+        installed.* = true;
         try self.publishManifestLocked();
     }
 

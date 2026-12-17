@@ -472,6 +472,118 @@ test "a failed manifest swap loses nothing and is retried" {
     try expectNumbered(store, written);
 }
 
+test "bulk trie reset cannot resurrect a pending log entry on reopen" {
+    var h: Harness = undefined;
+    try h.init(.{ .background_compaction = true, .full_sync = false });
+    defer h.deinit();
+    try h.store.backend().write(&.{
+        .{ .column = .trie_storage, .key = "stale", .value = "old" },
+        .{ .column = .accounts, .key = "flat", .value = "keep" },
+    }, true);
+    try h.store.resetColumnForBulk(.trie_storage);
+    try expectValue(h.store.backend(), .trie_storage, "stale", null);
+    try h.reopen();
+    try expectValue(h.store.backend(), .trie_storage, "stale", null);
+    try expectValue(h.store.backend(), .accounts, "flat", "keep");
+}
+
+test "bulk trie reset retains the live replacement across a failed manifest and a retry" {
+    var h: Harness = undefined;
+    try h.init(.{ .full_sync = false });
+    defer h.deinit();
+    try h.store.backend().write(&.{
+        .{ .column = .trie_accounts, .key = "stale", .value = "old" },
+        .{ .column = .code, .key = "flat", .value = "keep" },
+    }, true);
+    try h.store.flush();
+    {
+        const it = try h.store.backend().iterate(testing.allocator, .trie_accounts, "");
+        defer it.deinit();
+        try h.tmp.dir.makePath("kv/MANIFEST.tmp");
+        if (h.store.resetColumnForBulk(.trie_accounts)) |_| {
+            return error.TestUnexpectedResult;
+        } else |err| switch (err) {
+            error.IsDir, error.AccessDenied => {},
+            else => return err,
+        }
+        try testing.expectEqual(@as(usize, 1), h.store.retired.items.len);
+        try expectValue(h.store.backend(), .trie_accounts, "stale", null);
+        try h.tmp.dir.deleteDir("kv/MANIFEST.tmp");
+        try h.store.resetColumnForBulk(.trie_accounts);
+        try testing.expectEqual(@as(usize, 0), h.store.retired.items.len);
+        const old = (try it.next()) orelse return error.TestUnexpectedResult;
+        try testing.expectEqualStrings("old", old.value);
+    }
+    try h.reopen();
+    try expectValue(h.store.backend(), .trie_accounts, "stale", null);
+    try expectValue(h.store.backend(), .code, "flat", "keep");
+}
+
+fn makeBulkTable(store: *native_flat_kv.NativeFlatKv, column: kv.Column) ![]*@import("sstable.zig").Table {
+    var shard = native_flat_kv.NativeFlatKv.BulkShardWriter.init(store, column, 64 * 1024);
+    defer shard.deinit();
+    try shard.putSorted("node", column.name());
+    return shard.finish();
+}
+
+fn dropBulkTables(tables: []*@import("sstable.zig").Table, installed: bool) void {
+    for (tables) |table| {
+        if (!installed) table.obsolete.store(true, .release);
+        table.release();
+    }
+    testing.allocator.free(tables);
+}
+
+test "bulk trie activation takes both columns before manifest failure and preserves files on retry" {
+    var h: Harness = undefined;
+    try h.init(.{ .full_sync = false });
+    defer h.deinit();
+    {
+        var installed = false;
+        const accounts = try makeBulkTable(&h.store, .trie_accounts);
+        defer dropBulkTables(accounts, installed);
+        const storage = try makeBulkTable(&h.store, .trie_storage);
+        defer dropBulkTables(storage, installed);
+        try h.tmp.dir.makePath("kv/MANIFEST.tmp");
+        if (h.store.installBulkTrie(accounts, storage, &installed)) |_| {
+            return error.TestUnexpectedResult;
+        } else |err| switch (err) {
+            error.IsDir, error.AccessDenied => {},
+            else => return err,
+        }
+        try testing.expect(installed);
+        try h.tmp.dir.deleteDir("kv/MANIFEST.tmp");
+    }
+    try h.store.flush();
+    try h.reopen();
+    for ([_]kv.Column{ .trie_accounts, .trie_storage }) |col| {
+        try expectValue(h.store.backend(), col, "node", col.name());
+    }
+}
+
+test "bulk trie rejects an overlapping second column without publishing the first" {
+    var h: Harness = undefined;
+    try h.init(.{ .full_sync = false });
+    defer h.deinit();
+    {
+        const original = try makeBulkTable(&h.store, .trie_storage);
+        defer dropBulkTables(original, true);
+        try h.store.installBulkLevel4(.trie_storage, original);
+        var installed = false;
+        const accounts = try makeBulkTable(&h.store, .trie_accounts);
+        defer dropBulkTables(accounts, installed);
+        const storage = try makeBulkTable(&h.store, .trie_storage);
+        defer dropBulkTables(storage, installed);
+        try testing.expectError(error.Corrupt, h.store.installBulkTrie(accounts, storage, &installed));
+        try testing.expect(!installed);
+        try expectValue(h.store.backend(), .trie_accounts, "node", null);
+    }
+    try h.store.flush();
+    try h.reopen();
+    try expectValue(h.store.backend(), .trie_accounts, "node", null);
+    try expectValue(h.store.backend(), .trie_storage, "node", kv.Column.trie_storage.name());
+}
+
 // ---- compaction ----
 
 /// Applies the same random puts, deletes and range deletes to both stores.
