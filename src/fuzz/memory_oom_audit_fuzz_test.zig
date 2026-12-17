@@ -30,6 +30,9 @@ const p2p = @import("../p2p/root.zig");
 const snap_messages = @import("../p2p/snap_messages.zig");
 const encoding = @import("../transaction_encoding.zig");
 const runtime_mod = @import("../node/runtime.zig");
+const state_manager = @import("state-manager");
+const engine_pending = @import("../node/engine_pending.zig");
+const state_diff = @import("../state_diff.zig");
 const dispatcher = @import("../rpc/dispatcher.zig");
 const dispatch_wiring = @import("../rpc/dispatch_wiring.zig");
 const rpc_server = @import("../rpc/server.zig");
@@ -1554,6 +1557,51 @@ test "oom sweep: flat_lsm (lsm memtable/WAL/SSTable/manifest/NativeFlatKv, MemKv
 
 test "oom sweep: RLP and transaction encoding (all tx types, blob wrappers, pathtrie node codec)" {
     try sweepArea(.rlp_tx);
+}
+
+test "oom sweep: Engine capture preserves the owner on failure in both import modes" {
+    const base = std.testing.allocator;
+    var sm = try state_manager.StateManager.init(base, null);
+    defer sm.deinit();
+    try sm.checkpoint();
+    defer sm.revert();
+    const marks = state_diff.JournalMarks.current(&sm);
+    const addr = primitives.Address.fromU256(77);
+    try sm.setBalance(addr, 19);
+    try sm.setStorage(addr, 7, 11);
+    const Capture = struct {
+        fn run(
+            backing: std.mem.Allocator,
+            state: *state_manager.StateManager,
+            start: state_diff.JournalMarks,
+            disk: bool,
+        ) !void {
+            // Force toOwnedSlice to allocate after the pending diff is built.
+            // A successful in-place shrink would miss this cleanup path.
+            var fixed = std.testing.FailingAllocator.init(backing, .{ .resize_fail_index = 0 });
+            const a = fixed.allocator();
+            var list = try std.ArrayList(primitives.Receipt.Receipt).initCapacity(a, 2);
+            defer list.deinit(a);
+            try list.append(a, std.mem.zeroes(primitives.Receipt.Receipt));
+            var out = engine_pending.CapturedBlock{};
+            defer out.deinit(a);
+            const target: engine_pending.CaptureTarget = if (disk)
+                .{ .staged = &out.receipts }
+            else
+                .{ .pending = &out };
+            target.take(a, state, start, &list) catch |err| {
+                try std.testing.expectEqual(1, list.items.len);
+                try std.testing.expect(out.receipts.len == 0 and out.diff == null);
+                return err;
+            };
+            try std.testing.expectEqual(0, list.items.len);
+            try std.testing.expectEqual(1, out.receipts.len);
+            try std.testing.expectEqual(disk, out.diff == null);
+        }
+    };
+    for ([_]bool{ false, true }) |disk| {
+        try std.testing.checkAllAllocationFailures(base, Capture.run, .{ &sm, marks, disk });
+    }
 }
 
 test "oom sweep: Engine API flow, NodeRuntime init, JSON-RPC dispatch, and rpc/parse" {

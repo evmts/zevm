@@ -5066,7 +5066,10 @@ pub const NodeRuntime = struct {
                 .pq_precompiles = self.post_quantum.enable_pq_precompiles,
                 .state_root_caches = state_root_caches,
                 .continuous_account_trie = checkpointed_import_state,
-                .capture = &captured,
+                .capture = if (using_full)
+                    .{ .staged = &captured.receipts }
+                else
+                    .{ .pending = &captured },
                 .precomputed_recent_hashes = precomputed_recent_hashes,
                 .prewarm_target = if (comptime light_only_build) {} else if (using_full) &prewarm_target else null,
                 .state_root_hook = if (comptime light_only_build) {} else if (comptime !full_node_enabled)
@@ -6201,9 +6204,8 @@ const MaterializeImportedBlockOptions = struct {
     /// Caller guarantees this trie covers the exact pre-block state and
     /// will invalidate it if execution or a later persistence step fails.
     continuous_account_trie: bool = false,
-    /// When set, the block's receipts and post-state diff move here and the
-    /// receipt and log indexes stay untouched.
-    capture: ?*engine_pending.CapturedBlock = null,
+    /// Transfer execution output to the caller and leave the receipt and log indexes untouched.
+    capture: ?engine_pending.CaptureTarget = null,
     /// Optional pre-resolved 256 ancestor hashes (oldest-to-newest) from `DiskChainStore`.
     precomputed_recent_hashes: ?[]const [32]u8 = null,
     /// Optional advisory prewarmer target fired once txs are decoded & senders recovered.
@@ -6720,8 +6722,8 @@ fn materializeImportedBlock(
     }
 
     const t_idx = if (active_prof != null) telemetry.nowNs() else 0;
-    if (options.capture) |out| {
-        try captureImportedBlock(allocator, sm, journal_marks, &receipts, out);
+    if (options.capture) |target| {
+        try target.take(allocator, sm, journal_marks, &receipts);
     } else {
         try receipt_index.putBlockReceipts(allocator, block.hash, receipts.items);
         errdefer receipt_index.removeBlockReceipts(allocator, block.hash);
@@ -6833,25 +6835,6 @@ fn decodeImportedTransaction(
         else => return err,
     };
     return .{ .decoded = decoded };
-}
-
-/// Move the block's receipts and post-state diff into `out`. A journal the
-/// diff cannot express leaves `out.diff` null so forkchoice re-executes the
-/// block instead of failing the import.
-fn captureImportedBlock(
-    allocator: std.mem.Allocator,
-    sm: *state_manager.StateManager,
-    marks: state_diff.JournalMarks,
-    receipts: *std.ArrayList(primitives.Receipt.Receipt),
-    out: *engine_pending.CapturedBlock,
-) !void {
-    var diff: ?state_diff.BlockStateDiff = state_diff.capture(allocator, sm, marks) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        error.UnsupportedStateDiff, error.InvalidJournalMarks => null,
-    };
-    errdefer if (diff) |*d| d.deinit(allocator);
-    const owned_receipts = try receipts.toOwnedSlice(allocator);
-    out.* = .{ .receipts = owned_receipts, .diff = diff };
 }
 
 /// Up to 256 ancestor hashes ending at `tip_hash`. A chain rooted at genesis

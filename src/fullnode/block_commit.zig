@@ -13,6 +13,7 @@ const flat_keys = @import("../flat/keys.zig");
 const flat_codec = @import("../flat/codec.zig");
 const flat_layer = @import("../flat/layer.zig");
 const flat_db = @import("../flat/flat_db.zig");
+const read_cache = @import("../flat/read_cache.zig");
 const path_key = @import("../pathtrie/path_key.zig");
 const path_trie = @import("../pathtrie/trie.zig");
 const path_parallel = @import("../pathtrie/parallel.zig");
@@ -397,13 +398,13 @@ fn buildLayerAndRoot(
             const addr = addr_ptr.*;
             dirty_entries[di] = .{
                 .addr = addr,
-                .account_hash = flat_keys.accountHash(addr.bytes),
+                .account_hash = db.cache.accountHash(addr.bytes),
             };
             di += 1;
         }
     }
 
-    try stageWipesAndCode(sm, layer);
+    try stageWipesAndCode(sm, layer, &db.cache);
 
     var slots_by_acct = std.AutoHashMapUnmanaged([32]u8, std.ArrayListUnmanaged(SlotWrite)).empty;
     defer {
@@ -411,7 +412,7 @@ fn buildLayerAndRoot(
         while (it.next()) |list| list.deinit(allocator);
         slots_by_acct.deinit(allocator);
     }
-    try stageDirtyStorage(allocator, exec, sm, layer, &slots_by_acct);
+    try stageDirtyStorage(allocator, exec, sm, layer, &db.cache, &slots_by_acct);
 
     // Parallel per-contract (and 16-way split heavy-contract) storage trie
     // merkleization via `platform.Executor`, overlapping account-trie path
@@ -445,11 +446,15 @@ fn buildLayerAndRoot(
     );
 }
 
-fn stageWipesAndCode(sm: *state_manager.StateManager, layer: *flat_layer.BlockLayer) !void {
+fn stageWipesAndCode(
+    sm: *state_manager.StateManager,
+    layer: *flat_layer.BlockLayer,
+    hashes: *read_cache.ReadCache,
+) !void {
     var cleared_it = sm.clearedStorageAccounts();
-    while (cleared_it.next()) |addr| try layer.markStorageWiped(flat_keys.accountHash(addr.bytes));
+    while (cleared_it.next()) |addr| try layer.markStorageWiped(hashes.accountHash(addr.bytes));
     var deleted_it = sm.deletedAccounts();
-    while (deleted_it.next()) |addr| try layer.markStorageWiped(flat_keys.accountHash(addr.bytes));
+    while (deleted_it.next()) |addr| try layer.markStorageWiped(hashes.accountHash(addr.bytes));
     var code_it = sm.dirtyCode();
     while (code_it.next()) |entry| {
         if (entry.value_ptr.*.len > 0) {
@@ -488,6 +493,7 @@ fn stageDirtyStorage(
     exec: executor_mod.Executor,
     sm: *state_manager.StateManager,
     layer: *flat_layer.BlockLayer,
+    hashes: *read_cache.ReadCache,
     slots_by_acct: *std.AutoHashMapUnmanaged([32]u8, std.ArrayListUnmanaged(SlotWrite)),
 ) !void {
     // The dirty storage overlay is already grouped by account. Reserve once
@@ -497,7 +503,7 @@ fn stageDirtyStorage(
     while (accounts.next()) |account| {
         const count = account.value_ptr.count();
         if (count == 0) continue;
-        const ah = flat_keys.accountHash(account.key_ptr.bytes);
+        const ah = hashes.accountHash(account.key_ptr.bytes);
         const gop = try slots_by_acct.getOrPut(allocator, ah);
         if (!gop.found_existing) gop.value_ptr.* = .empty;
         try gop.value_ptr.ensureUnusedCapacity(allocator, count);
@@ -518,7 +524,9 @@ fn stageDirtyStorage(
             continue;
         }
         while (slots.next()) |slot| {
-            const sh = flat_keys.slotHash(slot.key_ptr.*);
+            // Parent-state reads already computed many of these hashes.
+            // Only the staging thread accesses the memo tables.
+            const sh = hashes.slotHash(slot.key_ptr.*);
             const value = slot.value_ptr.*;
             try layer.putStorage(flat_keys.storageKey(ah, sh), value);
             gop.value_ptr.appendAssumeCapacity(.{ .slot_hash = sh, .value = value });
@@ -997,7 +1005,11 @@ test "grouped storage staging preserves final writes and tombstones and skips em
         while (lists.next()) |list| list.deinit(allocator);
         groups.deinit(allocator);
     }
-    try stageDirtyStorage(allocator, executor_mod.InlineExecutor.executor(), &sm, &layer, &groups);
+    var hashes = read_cache.ReadCache.init(allocator, 4 * 1024 * 1024);
+    defer hashes.deinit();
+    _ = hashes.accountHash(a.bytes);
+    _ = hashes.slotHash(7);
+    try stageDirtyStorage(allocator, executor_mod.InlineExecutor.executor(), &sm, &layer, &hashes, &groups);
     try std.testing.expectEqual(3, groups.count());
     try std.testing.expect(!groups.contains(flat_keys.accountHash(c.bytes)));
     var reference = flat_layer.BlockLayer.init(allocator, 1, zero, zero, zero);
@@ -1076,7 +1088,9 @@ test "parallel slot hashing preserves scalar order across uneven partitions and 
             groups.deinit(a);
         }
         reverse.dispatched = 0;
-        try stageDirtyStorage(a, exec, &sm, &layer, &groups);
+        var hashes = read_cache.ReadCache.init(a, 0);
+        defer hashes.deinit();
+        try stageDirtyStorage(a, exec, &sm, &layer, &hashes, &groups);
         try std.testing.expectEqual(if (count < 1024) @as(usize, 0) else @min(count / 256, 16), reverse.dispatched);
         const writes = groups.get(hash).?.items;
         try std.testing.expectEqual(count, writes.len);

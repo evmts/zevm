@@ -818,6 +818,10 @@ Inspired by Nethermind FlatDB's isolated RocksDB column families, `platform.KvBa
 
 ## Layered Snapshots, Prewarming & Reverse-Diff History
 
+When a full node validates an Engine payload, it builds a `BlockLayer` to compute the state root. After validation, the node stages that same layer with the block and its receipts. The in-memory Engine path keeps a separate journal diff so it can replay pending blocks at forkchoice.
+
+The staging thread reuses account and slot hashes from the flat database read cache. Large storage groups still use parallel hashing. The workers operate on separate slices and leave the shared cache to the staging thread.
+
 - **`LayerTree` (`src/flat/layer_tree.zig`):** Unfinalized blocks sit in a parent-linked in-memory tree of per-block diffs (`BlockLayer`) above `meta.persisted`. Side branches and unfinalized reorgs cost `O(diff)` with zero disk rewrites; `engine_newPayloadV*` builds the `BlockLayer` once during state-root verification and hands it straight to `commitPreparedLayer` without double merkleization; `flushTo()` merges canonical ancestors into one atomic cross-column batch.
 - **Reverse-Diff Historical State (`src/flat/history.zig`):** Controlled by `--history-retention <blocks|all>` (default `10064` blocks, ~33 hours; `0` disables; `all` retains full archive pre-images). Every canonical block records compact hashed pre-images in the `history` column so historical `eth_call`, `eth_getBalance`, `eth_getStorageAt`, `eth_estimateGas`, `eth_createAccessList`, and `debug_trace*` reconstruct past state in `O(log N)` directly from disk without replaying from genesis (`884.6 ns` at 64 blocks back).
 - **Parallel Merkleization & Prewarming (`src/pathtrie/parallel.zig`, `src/prewarm/`):** Dirty contract storage tries hash concurrently through `platform.Executor.runBatch`, while `Prewarmer` prefetches transaction accounts and slots into the thread-safe sharded block cache via `platform.Executor.spawnAdvisory` (a deterministic no-op on `InlineExecutor` / WASM).

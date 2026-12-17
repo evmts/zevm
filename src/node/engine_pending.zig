@@ -11,6 +11,7 @@
 //! A null `base_hash` marks the chain unusable until the next reset.
 
 const std = @import("std");
+const state_manager = @import("state-manager");
 const primitives = @import("primitives");
 const state_diff = @import("../state_diff.zig");
 
@@ -29,6 +30,36 @@ pub const CapturedBlock = struct {
         allocator.free(self.receipts);
         if (self.diff) |*diff| diff.deinit(allocator);
         self.* = .{};
+    }
+};
+
+/// A full node stages its validated BlockLayer and only needs receipts.
+/// In-memory forkchoice also needs the journal diff for replay.
+pub const CaptureTarget = union(enum) {
+    staged: *[]primitives.Receipt.Receipt,
+    pending: *CapturedBlock,
+
+    pub fn take(
+        self: CaptureTarget,
+        allocator: std.mem.Allocator,
+        sm: *state_manager.StateManager,
+        marks: state_diff.JournalMarks,
+        receipts: *std.ArrayList(primitives.Receipt.Receipt),
+    ) !void {
+        const out = switch (self) {
+            .staged => |dest| {
+                dest.* = try receipts.toOwnedSlice(allocator);
+                return;
+            },
+            .pending => |dest| dest,
+        };
+        // Forkchoice re-executes a pending block if its journal cannot be replayed.
+        var diff: ?state_diff.BlockStateDiff = state_diff.capture(allocator, sm, marks) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.UnsupportedStateDiff, error.InvalidJournalMarks => null,
+        };
+        errdefer if (diff) |*d| d.deinit(allocator);
+        out.* = .{ .receipts = try receipts.toOwnedSlice(allocator), .diff = diff };
     }
 };
 
@@ -177,4 +208,47 @@ test "PendingChain breaks on gaps, missing diffs, and overflow" {
     try std.testing.expectEqual(MAX_PENDING_BLOCKS, chain.blocks.items.len);
     chain.append(allocator, testBlock(number, number - 1, true));
     try std.testing.expect(chain.base_hash == null);
+}
+
+test "staged blocks transfer receipts without allocating a diff and pending blocks replay writes" {
+    const a = std.testing.allocator;
+    var sm = try state_manager.StateManager.init(a, null);
+    defer sm.deinit();
+    try sm.checkpoint();
+    defer sm.revert();
+    const marks = state_diff.JournalMarks.current(&sm);
+    const address = primitives.Address.fromU256(123);
+    try sm.setBalance(address, 77);
+    try sm.setStorage(address, 4, 55);
+
+    var receipts: std.ArrayList(primitives.Receipt.Receipt) = .empty;
+    defer receipts.deinit(a);
+    var staged = CapturedBlock{};
+    defer staged.deinit(a);
+    const disk = CaptureTarget{ .staged = &staged.receipts };
+    var pending = CapturedBlock{};
+    defer pending.deinit(a);
+    const memory = CaptureTarget{ .pending = &pending };
+    var fail = std.testing.FailingAllocator.init(a, .{ .fail_index = 0 });
+    try disk.take(fail.allocator(), &sm, marks, &receipts);
+    try std.testing.expect(!fail.has_induced_failure);
+    try std.testing.expectError(error.OutOfMemory, memory.take(fail.allocator(), &sm, marks, &receipts));
+
+    for ([_]CaptureTarget{ disk, memory }) |target| {
+        var receipt = std.mem.zeroes(primitives.Receipt.Receipt);
+        receipt.gas_used = 21_000;
+        try receipts.append(a, receipt);
+        try target.take(a, &sm, marks, &receipts);
+        try std.testing.expectEqual(0, receipts.items.len);
+    }
+    try std.testing.expectEqual(1, staged.receipts.len);
+    try std.testing.expectEqual(1, pending.receipts.len);
+    try std.testing.expectEqual(@as(u256, 21_000), staged.receipts[0].gas_used);
+    try std.testing.expectEqual(staged.receipts[0].gas_used, pending.receipts[0].gas_used);
+    try std.testing.expect(staged.diff == null);
+    var replay = try state_manager.StateManager.init(a, null);
+    defer replay.deinit();
+    try state_diff.apply(&pending.diff.?, &replay);
+    try std.testing.expectEqual(@as(u256, 77), try replay.getBalance(address));
+    try std.testing.expectEqual(@as(u256, 55), try replay.getStorage(address, 4));
 }
