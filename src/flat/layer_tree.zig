@@ -315,6 +315,9 @@ pub const LayerTree = struct {
         owned.layer_depth = depth;
         owned.in_overlay = false;
         try self.layers.put(self.allocator, owned.block_hash, owned);
+        // After the last fallible ownership step, before the overlay borrows
+        // any keys. A failed push leaves all of the caller's slices intact.
+        owned.reclaimTrieSpace();
         self.next_seq += 1;
         self.total_bytes += owned.approx_bytes;
 
@@ -803,4 +806,98 @@ test "LayerTree optional index allocation failure preserves authoritative reads"
     try std.testing.expect(failing.has_induced_failure);
     try std.testing.expect(tree.overlay_tip == null);
     try std.testing.expectEqual(@as(u64, 6), tree.getAccount(testHash(6), testHash(6)).present.?.nonce);
+}
+
+fn pageTestKey(h: u8, slot: u8) [40]u8 {
+    var key: [40]u8 = @splat(h);
+    key[39] = slot;
+    return key;
+}
+fn pageTestLayer(a: std.mem.Allocator, h: u8, pack: bool) !layer_mod.BlockLayer {
+    var layer = layer_mod.BlockLayer.init(a, h, testHash(h), testHash(h - 1), testHash(h));
+    errdefer layer.deinit();
+    const val = [_]u8{h} ** 512;
+    for (0..24) |slot| try layer.putTrieStorage(&pageTestKey(h, @intCast(slot)), &val);
+    try layer.putTrieAccount(&.{h}, &.{h});
+    if (pack) try layer.putTrieAccount(&.{h}, &.{ h, h });
+    if (pack) {
+        for (0..28) |i| try layer.putTrieStorage(&pageTestKey(h, @intCast(i + 40)), &val);
+        for (0..28) |i| try layer.putTrieStorage(&pageTestKey(h, @intCast(i + 40)), null);
+    }
+    try std.testing.expectEqual(pack, layer.discarded_bytes >= 4096);
+    return layer;
+}
+fn expectPageLayer(tree: *const LayerTree, tip: u8, h: u8, compacted: bool) !void {
+    const node = tree.layers.get(testHash(h)).?;
+    try std.testing.expectEqual(0, node.discarded_bytes);
+    if (compacted) for (0..28) |i| {
+        const key = pageTestKey(h, @intCast(i + 40));
+        try std.testing.expect(tree.getTrieStorage(testHash(tip), testHash(h), &key).present == null);
+    };
+
+    const val = [_]u8{h} ** 512;
+    for (0..24) |slot| {
+        const key = pageTestKey(h, @intCast(slot));
+        const got = tree.getTrieStorage(testHash(tip), testHash(h), &key);
+        try std.testing.expectEqualSlices(u8, &val, got.present.?);
+    }
+    const account = tree.getTrieAccount(testHash(tip), &.{h}).present.?;
+    try std.testing.expectEqualSlices(u8, if (compacted) &.{ h, h } else &.{h}, account);
+}
+test "LayerTree push failures preserve slices and retry ownership" {
+    for ([_]bool{ false, true }) |compacted| {
+        var count: usize = 0;
+        for (0..9) |offset| {
+            var counter = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+            const a = counter.allocator();
+            var tree = LayerTree.init(a, .{ .number = 0, .hash = testHash(0), .state_root = codec.empty_trie_root });
+            defer tree.deinit();
+            var layer = try pageTestLayer(a, 1, compacted);
+            var owns = true;
+            defer if (owns) layer.deinit();
+            const old = layer.trie_storage.get(&pageTestKey(1, 17)).?.?;
+            counter.fail_index = counter.alloc_index + offset;
+            const before = tree.next_seq;
+            var failed = false;
+            tree.push(layer) catch |e| {
+                failed = true;
+                try std.testing.expect(e == error.OutOfMemory and counter.has_induced_failure);
+                counter.fail_index = std.math.maxInt(usize);
+                try std.testing.expectEqual(0, tree.count());
+                try std.testing.expectEqual(0, tree.total_bytes);
+                try std.testing.expectEqual(before, tree.next_seq);
+                try std.testing.expect(old.ptr == layer.trie_storage.get(&pageTestKey(1, 17)).?.?.ptr);
+                try std.testing.expectEqualSlices(u8, &([_]u8{1} ** 512), old);
+                count += 1;
+                try tree.push(layer);
+            };
+            owns = false;
+            try expectPageLayer(&tree, 1, 1, compacted);
+            if (!failed) break;
+        }
+        try std.testing.expect(count >= 2);
+    }
+}
+test "LayerTree eviction releases only obsolete paths across mixed ownership" {
+    const a = std.testing.allocator;
+    var tree = LayerTree.init(a, .{ .number = 0, .hash = testHash(0), .state_root = codec.empty_trie_root });
+    defer tree.deinit();
+    for (1..13) |i| {
+        const h: u8 = @intCast(i);
+        var layer = try pageTestLayer(a, h, i % 2 == 0);
+        errdefer layer.deinit();
+        try tree.push(layer);
+    }
+    try std.testing.expect(tree.overlay_tip != null);
+    for (1..13) |i| try expectPageLayer(&tree, 12, @intCast(i), i % 2 == 0);
+    try tree.advancePersisted(testHash(4));
+    try std.testing.expect(tree.overlay_tip != null);
+    for (1..5) |i| {
+        const h: u8 = @intCast(i);
+        try std.testing.expect(tree.getTrieAccount(testHash(12), &.{h}) == .miss);
+        try std.testing.expect(tree.getTrieStorage(testHash(12), testHash(h), &pageTestKey(h, 0)) == .miss);
+    }
+    for (5..13) |i| try expectPageLayer(&tree, 12, @intCast(i), i % 2 == 0);
+    tree.removeLayer(testHash(12));
+    for (5..12) |i| try expectPageLayer(&tree, 11, @intCast(i), i % 2 == 0);
 }
