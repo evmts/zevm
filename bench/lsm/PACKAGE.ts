@@ -9,6 +9,7 @@ const suite = benchSuite({
     "src/checkpoint.zig",
     "src/consensus_verifier.zig",
     "src/database/kv/durable.zig",
+    "src/kzg_verification.zig",
     "src/log.zig",
     "src/lsm/block.zig",
     "src/lsm/block_cache.zig",

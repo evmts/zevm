@@ -7,7 +7,9 @@ const ModuleSet = struct {
     state_manager_mod: *std.Build.Module,
     blockchain_mod: *std.Build.Module,
     crypto_mod: *std.Build.Module,
+    kzg_mod: *std.Build.Module,
     precompiles_mod: *std.Build.Module,
+    voltaire_precompiles_mod: *std.Build.Module,
     jsonrpc_mod: *std.Build.Module,
     guillotine_mini_mod: *std.Build.Module,
     guillotine_mod: ?*std.Build.Module,
@@ -303,6 +305,22 @@ pub fn build(b: *std.Build) void {
     const run_mod_tests = b.addRunArtifact(mod_tests);
     run_mod_tests.step.dependOn(launch_policy_preflight_step);
 
+    // Linking test support must not add the Rust archive to the production module.
+    const kzg_tests = b.addTest(.{
+        .root_module = createKzgModule(
+            b,
+            target,
+            optimize,
+            modules.crypto_mod,
+            modules.c_kzg_include_path,
+            modules.blst_include_path,
+        ),
+        .filters = test_filters,
+    });
+    linkRustSupport(kzg_tests, target, rust_crypto);
+    const run_kzg_tests = b.addRunArtifact(kzg_tests);
+    run_kzg_tests.step.dependOn(launch_policy_preflight_step);
+
     const precompiles_tests = b.addTest(.{
         .root_module = b.createModule(.{
             .root_source_file = b.path("src/native_precompiles.zig"),
@@ -311,7 +329,7 @@ pub fn build(b: *std.Build) void {
             .imports = &.{
                 .{ .name = "primitives", .module = modules.primitives_mod },
                 .{ .name = "crypto", .module = modules.crypto_mod },
-                .{ .name = "voltaire_precompiles", .module = voltaire.module("precompiles") },
+                .{ .name = "voltaire_precompiles", .module = modules.voltaire_precompiles_mod },
             },
         }),
         .filters = test_filters,
@@ -357,6 +375,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "precompiles", .module = modules.precompiles_mod },
             .{ .name = "guillotine_mini", .module = modules.guillotine_mini_mod },
             .{ .name = "zevm_build_options", .module = modules.zevm_build_options_mod },
+            .{ .name = "kzg_verification", .module = modules.kzg_mod },
             .{ .name = "jsonrpc", .module = modules.jsonrpc_mod },
         },
     });
@@ -419,6 +438,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "precompiles", .module = modules.precompiles_mod },
             .{ .name = "guillotine_mini", .module = modules.guillotine_mini_mod },
             .{ .name = "zevm_build_options", .module = modules.zevm_build_options_mod },
+            .{ .name = "kzg_verification", .module = modules.kzg_mod },
             .{ .name = "jsonrpc", .module = modules.jsonrpc_mod },
         },
     });
@@ -606,6 +626,7 @@ pub fn build(b: *std.Build) void {
     }
     test_step.dependOn(&run_mod_tests.step);
     test_step.dependOn(&run_precompiles_tests.step);
+    test_step.dependOn(&run_kzg_tests.step);
     test_step.dependOn(&run_c_bindings_tests.step);
     test_step.dependOn(&run_qualification_check_tests.step);
     test_step.dependOn(&run_dependency_preflight_tests.step);
@@ -1125,6 +1146,8 @@ fn createGuillotineModule(
     zevm_module_name: []const u8,
     primitives_mod: *std.Build.Module,
     crypto_mod: *std.Build.Module,
+    kzg_mod: *std.Build.Module,
+    point_precompiles: *std.Build.Module,
     precompiles_mod: *std.Build.Module,
     guillotine_mini_mod: *std.Build.Module,
 ) GuillotineModules {
@@ -1163,8 +1186,12 @@ fn createGuillotineModule(
         .optimize = optimize,
         .imports = &.{
             .{ .name = "real_crypto", .module = crypto_mod },
+            .{ .name = "kzg_verification", .module = kzg_mod },
         },
     });
+    // Guillotine initializes the setup and Voltaire verifies the proof.
+    // Both sides of that call must use the same context.
+    point_precompiles.addImport("crypto", g_crypto_mod);
 
     const g_precompiles_mod = b.createModule(.{
         .root_source_file = b.path("src/guillotine_precompiles_shim.zig"),
@@ -1283,10 +1310,6 @@ fn stageGuillotineZig015(b: *std.Build, guillotine_src: std.Build.LazyPath) ?std
         .{ .old = "builtin.mode == .small", .new = "builtin.mode == .ReleaseSmall" },
         .{ .old = "builtin.mode != .small", .new = "builtin.mode != .ReleaseSmall" },
         .{
-            .old = "crypto.kzg_setup.initPointEval()",
-            .new = "crypto.kzg_setup.init()",
-        },
-        .{
             .old = "s.push_unsafe(@as(Word, @truncate(value)));",
             .new = "s.push_unsafe(if (@bitSizeOf(Word) < 64) @as(Word, @truncate(value)) else @as(Word, value));",
         },
@@ -1389,6 +1412,25 @@ fn stageGuillotineZig015(b: *std.Build, guillotine_src: std.Build.LazyPath) ?std
     return wf.getDirectory().path(b, "guillotine_src");
 }
 
+fn createKzgModule(
+    b: *std.Build,
+    target: std.Build.ResolvedTarget,
+    optimize: std.builtin.OptimizeMode,
+    crypto_mod: *std.Build.Module,
+    kzg_include: std.Build.LazyPath,
+    blst_include: std.Build.LazyPath,
+) *std.Build.Module {
+    const kzg_mod = b.createModule(.{
+        .root_source_file = b.path("src/kzg_verification.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "crypto", .module = crypto_mod }},
+    });
+    kzg_mod.addIncludePath(kzg_include);
+    kzg_mod.addIncludePath(blst_include);
+    return kzg_mod;
+}
+
 fn createModuleSet(
     b: *std.Build,
     target: std.Build.ResolvedTarget,
@@ -1406,6 +1448,20 @@ fn createModuleSet(
     const blockchain_mod = voltaire.module("blockchain");
     const crypto_mod = voltaire.module("crypto");
     const jsonrpc_mod = voltaire.module("jsonrpc");
+    const c_kzg_include_path = voltaire.path("packages/voltaire-zig/lib/c-kzg-4844/src");
+    const blst_include_path = voltaire.path("packages/voltaire-zig/lib/c-kzg-4844/blst/bindings");
+    const kzg_mod = createKzgModule(b, target, optimize, crypto_mod, c_kzg_include_path, blst_include_path);
+
+    // Voltaire modules can be shared between release, verification and CLI
+    // graphs. Keep the native adapter local to this module set.
+    const upstream = voltaire.module("precompiles");
+    const point_precompiles = if (enable_guillotine) b.createModule(.{
+        .root_source_file = upstream.root_source_file,
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "primitives", .module = primitives_mod }},
+    }) else upstream;
+
     // Every ZEVM module, guillotine-mini and Guillotine import this one
     // `precompiles` module: Voltaire's table with ECRECOVER on libsecp256k1.
     const precompiles_mod = b.createModule(.{
@@ -1415,7 +1471,7 @@ fn createModuleSet(
         .imports = &.{
             .{ .name = "primitives", .module = primitives_mod },
             .{ .name = "crypto", .module = crypto_mod },
-            .{ .name = "voltaire_precompiles", .module = voltaire.module("precompiles") },
+            .{ .name = "voltaire_precompiles", .module = point_precompiles },
         },
     });
 
@@ -1460,6 +1516,8 @@ fn createModuleSet(
             zevm_module_name,
             primitives_mod,
             crypto_mod,
+            kzg_mod,
+            point_precompiles,
             precompiles_mod,
             guillotine_mini_mod,
         )
@@ -1478,6 +1536,7 @@ fn createModuleSet(
             .{ .name = "precompiles", .module = precompiles_mod },
             .{ .name = "guillotine_mini", .module = guillotine_mini_mod },
             .{ .name = "zevm_build_options", .module = zevm_build_options_mod },
+            .{ .name = "kzg_verification", .module = kzg_mod },
             .{ .name = "jsonrpc", .module = jsonrpc_mod },
         },
     });
@@ -1488,8 +1547,6 @@ fn createModuleSet(
         zevm_mod.addImport("guillotine_layer2", gm.guillotine_layer2_mod);
     }
 
-    const c_kzg_include_path = voltaire.path("packages/voltaire-zig/lib/c-kzg-4844/src");
-    const blst_include_path = voltaire.path("packages/voltaire-zig/lib/c-kzg-4844/blst/bindings");
     zevm_mod.addIncludePath(c_kzg_include_path);
     zevm_mod.addIncludePath(blst_include_path);
 
@@ -1499,7 +1556,9 @@ fn createModuleSet(
         .state_manager_mod = state_manager_mod,
         .blockchain_mod = blockchain_mod,
         .crypto_mod = crypto_mod,
+        .kzg_mod = kzg_mod,
         .precompiles_mod = precompiles_mod,
+        .voltaire_precompiles_mod = point_precompiles,
         .jsonrpc_mod = jsonrpc_mod,
         .guillotine_mini_mod = guillotine_mini_mod,
         .guillotine_mod = if (g_mods) |gm| gm.guillotine_mod else null,
@@ -1952,6 +2011,7 @@ fn createCBindingsModule(
             .{ .name = "precompiles", .module = modules.precompiles_mod },
             .{ .name = "guillotine_mini", .module = modules.guillotine_mini_mod },
             .{ .name = "zevm_build_options", .module = modules.zevm_build_options_mod },
+            .{ .name = "kzg_verification", .module = modules.kzg_mod },
             .{ .name = "jsonrpc", .module = modules.jsonrpc_mod },
         },
     });

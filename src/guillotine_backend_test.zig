@@ -774,3 +774,57 @@ test "HostDatabase keeps colliding slot hashes distinct through growth, undo and
     try std.testing.expectEqual(@as(u256, 202), try db.get_storage(target.bytes, y));
     try std.testing.expectEqual(@as(u256, 101), try db.get_storage(target.bytes, x));
 }
+
+test "KZG point evaluation initializes only the verifier and preserves gas, output and rejection" {
+    const allocator = std.testing.allocator;
+    const setup = @import("guillotine").kzg_setup;
+    const full = @import("crypto").kzg_setup;
+    setup.deinit(allocator);
+    defer setup.deinit(allocator);
+    const generation = setup.deinitGeneration();
+    var sm = try state_manager.StateManager.init(allocator, null);
+    defer sm.deinit();
+    var adapter = host_adapter.HostAdapter{ .state = &sm };
+    var evm = guillotine_backend.ReusableEvm.init(allocator);
+    defer evm.deinit();
+
+    // EIP-4844 verify_kzg_proof_case_correct_proof_1_0, constant polynomial 2.
+    var input = [_]u8{0} ** 192;
+    input[95] = 2;
+    _ = try std.fmt.hexToBytes(input[96..144], "a572cbea904d67468808c8eb50a9450c9721db309128012543902d0ac358a62ae28f75bb8f1c7c42c39a8c5529bf0f4e");
+    input[144] = 0xc0;
+    std.crypto.hash.sha2.Sha256.hash(input[96..144], input[0..32], .{});
+    input[0] = 1;
+    var req = testRequest(&adapter, .CANCUN, primitives.Address.fromU256(10), &.{});
+    req.input = &input;
+    req.gas = 50_000;
+    {
+        var result = try evm.execute(allocator, req);
+        defer result.deinit(allocator);
+        try std.testing.expect(result.success);
+        try std.testing.expectEqual(@as(u64, 0), result.gas_left);
+        try std.testing.expectEqual(@as(usize, 64), result.output.len);
+        try std.testing.expectEqual(@as(u256, 4096), std.mem.readInt(u256, result.output[0..32], .big));
+        const modulus = 0x73eda753299d7d483339d80809a1d80553bda402fffe5bfeffffffff00000001;
+        try std.testing.expectEqual(@as(u256, modulus), std.mem.readInt(u256, result.output[32..64], .big));
+    }
+    try std.testing.expect(setup.isInitialized());
+    try std.testing.expect(!full.isInitialized());
+    input[95] ^= 1;
+    {
+        var result = try evm.execute(allocator, req);
+        defer result.deinit(allocator);
+        try std.testing.expect(!result.success);
+        try std.testing.expectEqual(@as(u64, 0), result.gas_left);
+        try std.testing.expectEqual(@as(usize, 0), result.output.len);
+    }
+    try std.testing.expect(!full.isInitialized());
+    setup.deinit(allocator);
+    try std.testing.expect(!setup.isInitialized());
+    try std.testing.expectEqual(generation +% 1, setup.deinitGeneration());
+    input[95] ^= 1;
+    try std.testing.expectError(error.EvmInitError, evm.execute(allocator, req));
+    try setup.initPointEval();
+    try std.testing.expectEqual(@as(u64, 50_000), try gasUsed(&evm, req));
+    try std.testing.expect(!full.isInitialized());
+}

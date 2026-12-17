@@ -16,6 +16,7 @@ const suite = benchSuite({
     "src/flat/layer_tree.zig",
     "src/flat/read_cache.zig",
     "src/flat/root.zig",
+    "src/kzg_verification.zig",
     "src/log.zig",
     "src/modexp256.zig",
     "src/native_precompiles.zig",

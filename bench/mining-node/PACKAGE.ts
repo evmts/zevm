@@ -69,6 +69,7 @@ const suite = benchSuite({
     "src/hardfork_schedule.zig",
     "src/host_adapter.zig",
     "src/incremental_trie.zig",
+    "src/kzg_verification.zig",
     "src/lean_sphincs.zig",
     "src/light_default_checkpoints.zig",
     "src/light_endpoints.zig",

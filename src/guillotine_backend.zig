@@ -1379,6 +1379,8 @@ pub fn executeOnEvm(
         return error.OutOfMemory;
     }
     if (evm.host_failure) |host_err| {
+        // A missing trusted setup is a host failure, never an invalid proof.
+        if (host_err == error.TrustedSetupNotLoaded) return error.EvmInitError;
         if (host_err == error.OutOfMemory or host_err == error.AllocationError) {
             return error.OutOfMemory;
         }

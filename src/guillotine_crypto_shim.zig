@@ -270,25 +270,8 @@ pub const keccak_fast = struct {
     }
 };
 
-/// Re-exports `real_crypto.kzg_setup` plus Guillotine's `initPointEval` and
-/// `deinitGeneration` hooks.
-pub const kzg_setup = struct {
-    pub const init = real_crypto.kzg_setup.init;
-    pub const initFromFile = real_crypto.kzg_setup.initFromFile;
-    pub const deinit = real_crypto.kzg_setup.deinit;
-    pub const isInitialized = real_crypto.kzg_setup.isInitialized;
-    pub const verifyKZGProof = real_crypto.kzg_setup.verifyKZGProof;
-    pub const verifyBlobKZGProof = real_crypto.kzg_setup.verifyBlobKZGProof;
-    pub const verifyBlobKZGProofBatch = real_crypto.kzg_setup.verifyBlobKZGProofBatch;
-
-    pub fn initPointEval() !void {
-        return real_crypto.kzg_setup.init();
-    }
-
-    pub fn deinitGeneration() u64 {
-        return 0;
-    }
-};
+/// The native precompile and Guillotine share the same verifier.
+pub const kzg_setup = @import("kzg_verification");
 
 /// BLS12-381 signature verification adapter for BSC BEP-126 precompile `0x66`,
 /// backed by Voltaire's native BLST `bls12_381` implementation.

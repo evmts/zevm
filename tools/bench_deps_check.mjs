@@ -30,7 +30,10 @@ function parseRootExports() {
 
 // Named modules whose root file lives in src/ (build.zig `createModuleSet`).
 // Importing one by name pulls its whole file tree into the dependency set.
-const LOCAL_MODULE_ROOTS = new Map([["precompiles", "src/native_precompiles.zig"]]);
+const LOCAL_MODULE_ROOTS = new Map([
+  ["precompiles", "src/native_precompiles.zig"],
+  ["kzg_verification", "src/kzg_verification.zig"],
+]);
 
 function collectTransitiveZigImports(entryFiles) {
   const visited = new Set();
