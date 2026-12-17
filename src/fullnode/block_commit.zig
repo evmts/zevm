@@ -51,10 +51,10 @@ pub fn computePreviewStateRoot(
     return buildLayerAndRoot(allocator, db, exec, sm, parent_hash, prune_empty, &scratch);
 }
 
-/// Builds an immutable `BlockLayer` and canonical `PathTrie` state root from
-/// `sm`'s current dirty overlay without mutating `db` or `sm`. Callers that
-/// validate a block header first (`engine_newPayload`) can pass the returned
-/// layer directly into `commitPreparedLayer` to avoid merkleizing twice.
+/// Builds a `BlockLayer` and canonical `PathTrie` root from the dirty overlay.
+/// Reads may warm the database caches. The persisted state, layer tree and
+/// overlay remain unchanged. After validating the header, the caller can
+/// pass the returned layer to `commitPreparedLayer` without hashing it again.
 pub fn buildBlockLayer(
     allocator: std.mem.Allocator,
     db: *flat_db.FlatDb,
@@ -863,7 +863,7 @@ const ScratchStorageTrieStore = struct {
     }
 };
 
-test "computePreviewStateRoot matches commitBlock root without mutating FlatDb" {
+test "computePreviewStateRoot matches commitBlock and preserves the parent and overlay" {
     const allocator = std.testing.allocator;
     var mem = kv_mod.MemKv.init(allocator);
     defer mem.deinit();
@@ -879,6 +879,9 @@ test "computePreviewStateRoot matches commitBlock root without mutating FlatDb" 
     const parent = db.persistedMarker().hash;
     const preview = try computePreviewStateRoot(allocator, &db, executor_mod.InlineExecutor.executor(), &sm, parent, true);
     try std.testing.expectEqual(@as(usize, 0), db.layers.count());
+    try std.testing.expectEqualSlices(u8, &parent, &db.persistedMarker().hash);
+    try std.testing.expectEqual(@as(u256, 42), try sm.getBalance(alice));
+    try std.testing.expectEqual(@as(u256, 99), try sm.getStorage(alice, 1));
     const committed = try commitBlock(allocator, &db, executor_mod.InlineExecutor.executor(), &sm, .{
         .block_number = 1,
         .block_hash = [_]u8{1} ** 32,
