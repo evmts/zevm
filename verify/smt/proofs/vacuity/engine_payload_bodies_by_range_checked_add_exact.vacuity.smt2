@@ -9,7 +9,7 @@
 ;; This file asserts ONLY the hypotheses. Expected `sat`: the hypotheses
 ;; are consistent, so the companion `unsat` proof is not vacuous.
 ;; Modeled Zig source:
-;; --- src/rpc/dispatch_wiring.zig:1906 (parseEnginePayloadBodiesRangeParams)
+;; --- src/rpc/dispatch_wiring.zig:2035 (parseEnginePayloadBodiesRangeParams)
 ;;   | fn parseEnginePayloadBodiesRangeParams(params: ?std.json.Value) !EnginePayloadBodiesRange {
 ;;   |     const items = try paramsArrayItems(params);
 ;;   |     if (items.len != 2) return error.InvalidParams;
@@ -19,7 +19,7 @@
 ;;   |     if (count > MAX_ENGINE_PAYLOAD_BODIES) return error.TooLargeRequest;
 ;;   |     return .{ .start = start, .count = count };
 ;;   | }
-;; --- src/rpc/dispatch_wiring.zig:2687 (enginePayloadBodiesByRangeValue)
+;; --- src/rpc/dispatch_wiring.zig:2895 (enginePayloadBodiesByRangeValue)
 ;;   | fn enginePayloadBodiesByRangeValue(
 ;;   |     allocator: std.mem.Allocator,
 ;;   |     rt: *runtime_mod.NodeRuntime,
