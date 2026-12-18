@@ -178,7 +178,22 @@ pub fn parseHexDataBytes(allocator: std.mem.Allocator, value: std.json.Value) ![
     if (hex.len % 2 != 0) return error.InvalidParams;
     const out = try allocator.alloc(u8, hex.len / 2);
     errdefer allocator.free(out);
-    for (out, 0..) |*dst, i| {
+    var pos: usize = 0;
+    // Decode 16 bytes at a time. Wrapping subtraction maps bytes below each
+    // range to large values. Fold ASCII case only for the letter test.
+    const V = @Vector(32, u8);
+    while (out.len - pos >= 16) : (pos += 16) {
+        const ascii: V = hex[pos * 2 ..][0..32].*;
+        const digits = ascii -% @as(V, @splat('0'));
+        const letters = (ascii | @as(V, @splat(0x20))) -% @as(V, @splat('a'));
+        const invalid = (digits > @as(V, @splat(9))) & (letters > @as(V, @splat(5)));
+        if (@reduce(.Or, invalid)) return error.InvalidParams;
+        const values = @select(u8, digits <= @as(V, @splat(9)), digits, letters +% @as(V, @splat(10)));
+        const high = @shuffle(u8, values, undefined, [16]i32{ 0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30 });
+        const low = @shuffle(u8, values, undefined, [16]i32{ 1, 3, 5, 7, 9, 11, 13, 15, 17, 19, 21, 23, 25, 27, 29, 31 });
+        out[pos..][0..16].* = (high << @splat(4)) | low;
+    }
+    for (out[pos..], pos..) |*dst, i| {
         dst.* = decodeHexPair(hex[i * 2], hex[i * 2 + 1]) orelse return error.InvalidParams;
     }
     return out;
@@ -271,4 +286,40 @@ test "QuantityHex rejects negative and non-string numbers instead of reinterpret
     try std.testing.expectError(error.InvalidParams, parseQuantityString(u64, "0x10000000000000000"));
     try std.testing.expectEqual(std.math.maxInt(u256), try parseQuantityString(u256, "0x" ++ "f" ** 64));
     try std.testing.expectError(error.InvalidParams, parseQuantityString(u256, "0x1" ++ "0" ** 64));
+}
+
+test "parseHexDataBytes matches scalar decoding at vector boundaries" {
+    const text = "0x" ++ "0aB1C2d3E4f56789" ** 8;
+    for (0..65) |len| {
+        const decoded = try parseHexDataBytes(std.testing.allocator, .{ .string = text[0 .. 2 + 2 * len] });
+        defer std.testing.allocator.free(decoded);
+        try std.testing.expectEqual(len, decoded.len);
+        for (decoded, 0..) |byte, i| {
+            try std.testing.expectEqual(decodeHexPair(text[2 + 2 * i], text[3 + 2 * i]).?, byte);
+        }
+    }
+    for ([_][]const u8{ "", "0Xaa", "ab", "0x1", text[0 .. text.len - 1] }) |bad| {
+        try std.testing.expectError(error.InvalidParams, parseHexDataBytes(std.testing.allocator, .{ .string = bad }));
+    }
+    try std.testing.expectError(error.InvalidParams, parseHexDataBytes(std.testing.allocator, .{ .string = "0x" ++ "ff" ** 31 ++ "fg" }));
+}
+
+test "parseHexDataBytes checks every byte value in each vector lane and tail" {
+    var text = ("0x" ++ "aB" ** 33).*;
+    for (text[2..], 0..) |*slot, index| {
+        const original = slot.*;
+        defer slot.* = original;
+        for (0..256) |c| {
+            slot.* = @intCast(c);
+            var buf: [33]u8 = undefined;
+            var fixed = std.heap.FixedBufferAllocator.init(&buf);
+            const start = 2 + (index / 2) * 2;
+            const result = parseHexDataBytes(fixed.allocator(), .{ .string = &text });
+            if (decodeHexPair(text[start], text[start + 1])) |expected| {
+                try std.testing.expectEqual(expected, (try result)[index / 2]);
+            } else {
+                try std.testing.expectError(error.InvalidParams, result);
+            }
+        }
+    }
 }
