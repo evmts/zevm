@@ -6814,6 +6814,7 @@ fn materializeImportedBlock(
             try receipts.append(allocator, receipt);
             receipt_owned = false;
         }
+        if (streaming_opt) |*sr| sr.cancelAndDrain();
     }
 
     // EIP-4895 withdrawals and pre-Merge rewards settle before the Prague

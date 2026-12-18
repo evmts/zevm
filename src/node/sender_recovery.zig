@@ -267,10 +267,14 @@ fn recoverParallel(
 /// account prewarming. Workers claim small ascending batches via `exec.spawnAdvisory`
 /// and publish each batch with release semantics so the calling thread can begin
 /// serial EVM execution as soon as batch 0 finishes (~0.1ms) instead of waiting
-/// for all 500-1,000 signatures behind a full barrier.
+/// for all 500-1,000 signatures behind a full barrier. When the calling thread
+/// catches up to workers in `waitForTx`, it helps recover unclaimed batches so
+/// all cores stay saturated on recovery-bound blocks; workers only run
+/// deduplicated LSM account warming after all signature batches are claimed.
 pub const StreamingRecovery = struct {
     pub const BATCH_SIZE: usize = 4;
     pub const MIN_TXS: usize = 32;
+    const WARM_WORDS: usize = 64; // 4,096-bit lock-free deduplication filter.
 
     const WorkerSlot = struct {
         parent: *StreamingRecovery,
@@ -289,12 +293,15 @@ pub const StreamingRecovery = struct {
     batch_ready: []std.atomic.Value(u8),
     batch_failure: []?Failure,
     num_batches: usize,
-    next_batch: std.atomic.Value(usize),
-    cancel: std.atomic.Value(bool),
     warm_kv: ?kv_mod.KvBackend,
     slots: [MAX_WORKERS]WorkerSlot = undefined,
     exec: ?executor_mod.Executor = null,
     active: bool = false,
+    next_batch: std.atomic.Value(usize) align(64),
+    consumer_batch: std.atomic.Value(usize) align(64),
+    next_warm_batch: std.atomic.Value(usize) align(64),
+    cancel: std.atomic.Value(bool) align(64),
+    warm_seen: [WARM_WORDS]std.atomic.Value(u64) align(64),
 
     pub fn init(
         allocator: std.mem.Allocator,
@@ -315,6 +322,8 @@ pub const StreamingRecovery = struct {
         const batch_failure = try allocator.alloc(?Failure, num_batches);
         errdefer allocator.free(batch_failure);
         @memset(batch_failure, null);
+        var warm_seen: [WARM_WORDS]std.atomic.Value(u64) = undefined;
+        for (&warm_seen) |*word| word.* = std.atomic.Value(u64).init(0);
         return .{
             .inputs = inputs,
             .raw_txs = raw_txs,
@@ -324,9 +333,12 @@ pub const StreamingRecovery = struct {
             .batch_ready = batch_ready,
             .batch_failure = batch_failure,
             .num_batches = num_batches,
-            .next_batch = std.atomic.Value(usize).init(0),
-            .cancel = std.atomic.Value(bool).init(false),
             .warm_kv = warm_kv,
+            .next_batch = std.atomic.Value(usize).init(0),
+            .consumer_batch = std.atomic.Value(usize).init(0),
+            .next_warm_batch = std.atomic.Value(usize).init(1),
+            .cancel = std.atomic.Value(bool).init(false),
+            .warm_seen = warm_seen,
         };
     }
 
@@ -364,11 +376,27 @@ pub const StreamingRecovery = struct {
     }
 
     /// Blocks until the batch containing `tx_index` has finished recovery and
-    /// tx-hashing, returning any recovery error specifically at `tx_index`.
+    /// tx-hashing, helping recover unclaimed batches instead of busy-spinning.
+    /// Returns any recovery error specifically at `tx_index`.
     pub fn waitForTx(self: *StreamingRecovery, tx_index: usize) !void {
+        std.debug.assert(tx_index < self.inputs.len);
         const batch_idx = tx_index / BATCH_SIZE;
-        while (self.batch_ready[batch_idx].load(.acquire) == 0) {
-            std.atomic.spinLoopHint();
+        if (tx_index % BATCH_SIZE == 0) {
+            self.consumer_batch.store(batch_idx, .release);
+        }
+        if (self.batch_ready[batch_idx].load(.acquire) == 0) {
+            var fallback_arena = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
+            defer fallback_arena.deinit();
+            var sfa = std.heap.stackFallback(4096, fallback_arena.allocator());
+            const scratch = sfa.get();
+            while (self.batch_ready[batch_idx].load(.acquire) == 0) {
+                const claimed = self.next_batch.fetchAdd(1, .monotonic);
+                if (claimed < self.num_batches) {
+                    self.recoverBatch(claimed, scratch, &sfa.fixed_buffer_allocator, &fallback_arena);
+                } else {
+                    std.atomic.spinLoopHint();
+                }
+            }
         }
         if (self.batch_failure[batch_idx]) |f| {
             if (f.index == tx_index) return f.err;
@@ -391,56 +419,107 @@ pub const StreamingRecovery = struct {
         self.active = false;
     }
 
+    fn recoverBatch(
+        self: *StreamingRecovery,
+        batch_idx: usize,
+        scratch: std.mem.Allocator,
+        fba: *std.heap.FixedBufferAllocator,
+        fallback_arena: *std.heap.ArenaAllocator,
+    ) void {
+        std.debug.assert(batch_idx < self.num_batches);
+        const start_idx = batch_idx * BATCH_SIZE;
+        const end_idx = @min(self.inputs.len, start_idx + BATCH_SIZE);
+        var failed = false;
+        var i = start_idx;
+        while (i < end_idx) : (i += 1) {
+            self.tx_hashes[i] = tx_encoding.transactionHash(self.raw_txs[i].raw);
+            if (failed or !self.inputs[i].recover) continue;
+            fba.reset();
+            defer _ = fallback_arena.reset(.retain_capacity);
+            self.senders[i] = tx_encoding.recoverEnvelopeSenderForFork(
+                scratch,
+                self.inputs[i].decoded,
+                self.fork,
+            ) catch |err| {
+                self.batch_failure[batch_idx] = .{ .index = i, .err = err };
+                failed = true;
+                continue;
+            };
+        }
+        self.batch_ready[batch_idx].store(1, .release);
+    }
+
+    fn markWarmAddress(self: *StreamingRecovery, addr: *const [20]u8) bool {
+        const lo = std.mem.readInt(u64, addr[0..8], .little);
+        const mid = std.mem.readInt(u64, addr[8..16], .little);
+        const hi = std.mem.readInt(u32, addr[16..20], .little);
+        var h: u64 = (lo ^ 0x9e3779b97f4a7c15) *% (mid ^ 0x243f6a8885a308d3) +% hi;
+        h ^= h >> 30;
+        h *%= 0xbf58476d1ce4e5b9;
+        const bit: u12 = @truncate(h >> 27);
+        const mask: u64 = @as(u64, 1) << @as(u6, @truncate(bit));
+        return (self.warm_seen[@as(usize, bit >> 6)].fetchOr(mask, .monotonic) & mask) == 0;
+    }
+
+    fn warmBatch(
+        self: *StreamingRecovery,
+        kv: kv_mod.KvBackend,
+        batch_idx: usize,
+        warm_scratch: *std.ArrayList(u8),
+    ) void {
+        const start_idx = batch_idx * BATCH_SIZE;
+        const end_idx = @min(self.inputs.len, start_idx + BATCH_SIZE);
+        var wi = start_idx;
+        while (wi < end_idx) : (wi += 1) {
+            if (self.cancel.load(.acquire)) return;
+            if (self.inputs[wi].recover and self.markWarmAddress(&self.senders[wi].bytes)) {
+                const sender_hash = primitives.Hash.keccak256(&self.senders[wi].bytes);
+                warm_scratch.clearRetainingCapacity();
+                _ = kv.get(.accounts, &sender_hash, warm_scratch, std.heap.smp_allocator) catch continue;
+            }
+            if (tx_encoding.envelopeToLegacyLikeTx(self.inputs[wi].decoded).to) |to_addr| {
+                if (self.markWarmAddress(&to_addr.bytes)) {
+                    const to_hash = primitives.Hash.keccak256(&to_addr.bytes);
+                    warm_scratch.clearRetainingCapacity();
+                    _ = kv.get(.accounts, &to_hash, warm_scratch, std.heap.smp_allocator) catch continue;
+                }
+            }
+        }
+    }
+
+    fn warmRemaining(self: *StreamingRecovery, kv: kv_mod.KvBackend) void {
+        var warm_scratch = std.ArrayList(u8){};
+        defer warm_scratch.deinit(std.heap.smp_allocator);
+        while (!self.cancel.load(.acquire)) {
+            const batch_idx = self.next_warm_batch.fetchAdd(1, .monotonic);
+            if (batch_idx >= self.num_batches) return;
+            const consumer = self.consumer_batch.load(.acquire);
+            if (batch_idx <= consumer) {
+                _ = self.next_warm_batch.fetchMax(consumer + 1, .monotonic);
+                continue;
+            }
+            if (self.batch_ready[batch_idx].load(.acquire) == 0) continue;
+            if (self.batch_failure[batch_idx] != null) continue;
+            self.warmBatch(kv, batch_idx, &warm_scratch);
+        }
+    }
+
     fn workerLoop(self: *StreamingRecovery) void {
         var fallback_arena = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
         defer fallback_arena.deinit();
         var sfa = std.heap.stackFallback(4096, fallback_arena.allocator());
         const scratch = sfa.get();
-        var warm_scratch = std.ArrayList(u8){};
-        defer warm_scratch.deinit(std.heap.smp_allocator);
 
-        while (true) {
-            if (self.cancel.load(.acquire)) return;
+        // Phase 1: prioritize signature recovery across all threads.
+        while (!self.cancel.load(.acquire)) {
             const batch_idx = self.next_batch.fetchAdd(1, .monotonic);
-            if (batch_idx >= self.num_batches) return;
-            const start_idx = batch_idx * BATCH_SIZE;
-            const end_idx = @min(self.inputs.len, start_idx + BATCH_SIZE);
-
-            var failed = false;
-            var i = start_idx;
-            while (i < end_idx) : (i += 1) {
-                self.tx_hashes[i] = tx_encoding.transactionHash(self.raw_txs[i].raw);
-                if (failed or !self.inputs[i].recover) continue;
-                sfa.fixed_buffer_allocator.reset();
-                defer _ = fallback_arena.reset(.retain_capacity);
-                self.senders[i] = tx_encoding.recoverEnvelopeSenderForFork(scratch, self.inputs[i].decoded, self.fork) catch |err| {
-                    self.batch_failure[batch_idx] = .{ .index = i, .err = err };
-                    failed = true;
-                    continue;
-                };
-            }
-            // Publish batch immediately so the serial EVM loop never stalls behind disk prefetching.
-            self.batch_ready[batch_idx].store(1, .release);
-
-            // Best-effort parallel SSTable block-cache warming for upcoming batches.
-            if (!failed and batch_idx >= 4) {
-                if (self.warm_kv) |kv| {
-                    var wi = start_idx;
-                    while (wi < end_idx) : (wi += 1) {
-                        if (self.cancel.load(.acquire)) return;
-                        if (self.inputs[wi].recover) {
-                            const sender_hash = primitives.Hash.keccak256(&self.senders[wi].bytes);
-                            warm_scratch.clearRetainingCapacity();
-                            _ = kv.get(.accounts, &sender_hash, &warm_scratch, std.heap.smp_allocator) catch continue;
-                        }
-                        if (tx_encoding.envelopeToLegacyLikeTx(self.inputs[wi].decoded).to) |to_addr| {
-                            const to_hash = primitives.Hash.keccak256(&to_addr.bytes);
-                            warm_scratch.clearRetainingCapacity();
-                            _ = kv.get(.accounts, &to_hash, &warm_scratch, std.heap.smp_allocator) catch continue;
-                        }
-                    }
-                }
-            }
+            if (batch_idx >= self.num_batches) break;
+            self.recoverBatch(batch_idx, scratch, &sfa.fixed_buffer_allocator, &fallback_arena);
+        }
+        // Phase 2: once all signature batches are claimed, warm unique upcoming
+        // accounts in LSM while the main thread finishes serial EVM execution.
+        if (self.warm_kv) |kv| {
+            if (!self.cancel.load(.acquire)) self.warmRemaining(kv);
         }
     }
 };
@@ -661,5 +740,123 @@ test "StreamingRecovery matches sequential recovery and reports earliest error o
             };
         }
         try std.testing.expectEqual(@as(?usize, 17), failed_at);
+    }
+}
+
+test "StreamingRecovery waitForTx work-helps solo without workers and preserves earliest failure" {
+    const a = std.testing.allocator;
+    var block = try makeTestBlock(a, 40);
+    defer block.deinit(a);
+    const raw_txs = try a.alloc(primitives.BlockBody.TransactionData, block.inputs.len);
+    defer {
+        for (raw_txs) |tx| a.free(tx.raw);
+        a.free(raw_txs);
+    }
+    for (raw_txs, 0..) |*tx, i| {
+        const bytes = try a.alloc(u8, 8);
+        std.mem.writeInt(u64, bytes[0..8], @intCast(i + 100), .big);
+        tx.* = .{ .raw = bytes };
+    }
+    const senders = try a.alloc(primitives.Address, block.inputs.len);
+    defer a.free(senders);
+    const sentinel = primitives.Address{ .bytes = @splat(0xab) };
+    @memset(senders, sentinel);
+    block.inputs[5].recover = false;
+    block.inputs[5].decoded.legacy.s = @splat(0);
+
+    // Without calling start(), waitForTx must still recover every batch via work-helping.
+    {
+        var sr = try StreamingRecovery.init(a, block.inputs, raw_txs, .CANCUN, senders, null);
+        defer sr.deinit(a);
+        for (0..block.inputs.len) |i| {
+            try sr.waitForTx(i);
+            const want = if (i == 5) sentinel else block.expected[i];
+            try std.testing.expectEqualSlices(u8, &want.bytes, &senders[i].bytes);
+        }
+    }
+
+    // Break tx 13 and tx 29; solo work-helping must report 13 (earliest) and not 29.
+    block.inputs[13].decoded.legacy.s = @splat(0);
+    block.inputs[29].decoded.legacy.s = @splat(0);
+    {
+        var sr = try StreamingRecovery.init(a, block.inputs, raw_txs, .CANCUN, senders, null);
+        defer sr.deinit(a);
+        var failed_at: ?usize = null;
+        for (0..block.inputs.len) |i| {
+            sr.waitForTx(i) catch |err| {
+                try std.testing.expectEqual(error.InvalidSignature, err);
+                failed_at = i;
+                break;
+            };
+        }
+        try std.testing.expectEqual(@as(?usize, 13), failed_at);
+    }
+}
+
+test "StreamingRecovery phase-2 warming deduplicates repeated addresses" {
+    if (comptime !threads_available) return error.SkipZigTest;
+    const CountingKv = struct {
+        gets: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
+        const vtable = kv_mod.KvBackend.VTable{
+            .get = getFn,
+            .write = writeFn,
+            .iterate = iterateFn,
+            .deleteRange = deleteRangeFn,
+            .setCacheBudget = setCacheBudgetFn,
+        };
+        fn backend(self: *@This()) kv_mod.KvBackend {
+            return .{ .ptr = @ptrCast(self), .vtable = &vtable };
+        }
+        fn getFn(
+            ptr: *anyopaque,
+            column: kv_mod.Column,
+            _: []const u8,
+            _: *std.ArrayList(u8),
+            _: std.mem.Allocator,
+        ) kv_mod.Error!bool {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            if (column == .accounts) _ = self.gets.fetchAdd(1, .monotonic);
+            return false;
+        }
+        fn writeFn(_: *anyopaque, _: []const kv_mod.Op, _: bool) kv_mod.Error!void {}
+        fn iterateFn(_: *anyopaque, _: std.mem.Allocator, _: kv_mod.Column, _: []const u8) kv_mod.Error!kv_mod.Iterator {
+            return error.Closed;
+        }
+        fn deleteRangeFn(_: *anyopaque, _: kv_mod.Column, _: []const u8, _: []const u8) kv_mod.Error!void {}
+        fn setCacheBudgetFn(_: *anyopaque, _: kv_mod.Column, _: u64) void {}
+    };
+
+    const a = std.testing.allocator;
+    var block = try makeTestBlock(a, 128);
+    defer block.deinit(a);
+    const raw_txs = try a.alloc(primitives.BlockBody.TransactionData, block.inputs.len);
+    defer {
+        for (raw_txs) |tx| a.free(tx.raw);
+        a.free(raw_txs);
+    }
+    for (raw_txs, 0..) |*tx, i| {
+        const bytes = try a.alloc(u8, 8);
+        std.mem.writeInt(u64, bytes[0..8], @intCast(i + 200), .big);
+        tx.* = .{ .raw = bytes };
+    }
+    const senders = try a.alloc(primitives.Address, block.inputs.len);
+    defer a.free(senders);
+
+    var counting_kv = CountingKv{};
+    var pool: @import("../platform/native/executor.zig").NativeExecutor = undefined;
+    try pool.init(a, 4);
+    defer pool.deinit();
+
+    var sr = try StreamingRecovery.init(a, block.inputs, raw_txs, .CANCUN, senders, counting_kv.backend());
+    defer sr.deinit(a);
+    try std.testing.expect(sr.start(pool.executor()));
+    sr.drain();
+
+    // 128 txs share 12 unique senders + 1 shared `to` address = at most 13 unique addresses.
+    const total_gets = counting_kv.gets.load(.acquire);
+    try std.testing.expect(total_gets >= 1 and total_gets <= 13);
+    for (0..block.inputs.len) |i| {
+        try sr.waitForTx(i);
+        try std.testing.expectEqualSlices(u8, &block.expected[i].bytes, &senders[i].bytes);
     }
 }
