@@ -4,6 +4,7 @@
 
 - Coding Factory: https://smithers.sh/evmts/zevm
 - Public MCP Server: https://smithers.sh/evmts/zevm/mcp
+- Agent Skill: https://zevm.sh/docs/SKILL.md
 - Lighthouse Backpressure Audit: https://zevm.sh/docs/audit/
 - Full Markdown Bundle: https://zevm.sh/docs/llms-full.txt
 
