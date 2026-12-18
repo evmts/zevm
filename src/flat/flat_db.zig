@@ -180,6 +180,118 @@ pub const FlatDb = struct {
         return found;
     }
 
+    /// Lock-free, non-mutating account lookup against a pre-resolved `tip_node`
+    /// for concurrent parallel execution and shared-lock RPC readers.
+    pub fn getAccountByHashConst(
+        self: *const FlatDb,
+        tip_node: ?*const layer_mod.BlockLayer,
+        account_hash: [32]u8,
+        scratch: *std.ArrayList(u8),
+        scratch_alloc: std.mem.Allocator,
+    ) !?codec.AccountRecord {
+        if (tip_node) |node| {
+            switch (self.layers.getAccountFrom(node, account_hash)) {
+                .present => |rec| return rec,
+                .miss => {},
+            }
+        }
+        if (self.cache.accounts.peek(account_hash)) |cached| return cached;
+        const found = try self.kv.get(.accounts, &account_hash, scratch, scratch_alloc);
+        return if (found) try codec.decodeAccount(scratch.items) else null;
+    }
+
+    pub fn getAccountConst(
+        self: *const FlatDb,
+        tip_node: ?*const layer_mod.BlockLayer,
+        address: [20]u8,
+        scratch: *std.ArrayList(u8),
+        scratch_alloc: std.mem.Allocator,
+    ) !?codec.AccountRecord {
+        return self.getAccountByHashConst(tip_node, self.cache.accountHashConst(address), scratch, scratch_alloc);
+    }
+
+    /// Lock-free, non-mutating storage lookup against a pre-resolved `tip_node`.
+    pub fn getStorageByHashConst(
+        self: *const FlatDb,
+        tip_node: ?*const layer_mod.BlockLayer,
+        account_hash: [32]u8,
+        slot_hash: [32]u8,
+        scratch: *std.ArrayList(u8),
+        scratch_alloc: std.mem.Allocator,
+    ) !u256 {
+        const sk = keys.storageKey(account_hash, slot_hash);
+        if (tip_node) |node| {
+            switch (self.layers.getStorageFrom(node, account_hash, sk)) {
+                .present => |val| return val,
+                .wiped => return 0,
+                .miss => {},
+            }
+        }
+        if (self.cache.storage.peek(sk)) |cached| return cached;
+        const found = try self.kv.get(.storage, &sk, scratch, scratch_alloc);
+        return if (found) try codec.decodeSlotValue(scratch.items) else 0;
+    }
+
+    pub fn getStorageConst(
+        self: *const FlatDb,
+        tip_node: ?*const layer_mod.BlockLayer,
+        address: [20]u8,
+        slot: u256,
+        scratch: *std.ArrayList(u8),
+        scratch_alloc: std.mem.Allocator,
+    ) !u256 {
+        return self.getStorageByHashConst(
+            tip_node,
+            self.cache.accountHashConst(address),
+            self.cache.slotHashConst(slot),
+            scratch,
+            scratch_alloc,
+        );
+    }
+
+    /// Lock-free, non-mutating non-empty storage check against `tip_node`.
+    pub fn hasStorageConst(
+        self: *const FlatDb,
+        tip_node: ?*const layer_mod.BlockLayer,
+        address: [20]u8,
+        scratch: *std.ArrayList(u8),
+        scratch_alloc: std.mem.Allocator,
+    ) !bool {
+        if (try self.getAccountConst(tip_node, address, scratch, scratch_alloc)) |acct| {
+            return !std.mem.eql(u8, &acct.storage_root, &codec.empty_trie_root);
+        }
+        return false;
+    }
+
+    /// Zero-copy borrowed code lookup from `layers` or `cache.codes` only.
+    pub fn peekCodeConst(
+        self: *const FlatDb,
+        tip_node: ?*const layer_mod.BlockLayer,
+        code_hash: [32]u8,
+    ) ?[]const u8 {
+        if (std.mem.eql(u8, &code_hash, &codec.empty_code_hash)) return &.{};
+        if (tip_node) |node| {
+            if (self.layers.getCodeFrom(node, code_hash)) |bytes| return bytes;
+        }
+        return self.cache.codes.get(code_hash);
+    }
+
+    /// Lock-free, non-mutating code lookup copying into `out` on KV hit.
+    pub fn getCodeConst(
+        self: *const FlatDb,
+        tip_node: ?*const layer_mod.BlockLayer,
+        code_hash: [32]u8,
+        out: *std.ArrayList(u8),
+        out_alloc: std.mem.Allocator,
+    ) !bool {
+        if (self.peekCodeConst(tip_node, code_hash)) |bytes| {
+            out.clearRetainingCapacity();
+            try out.appendSlice(out_alloc, bytes);
+            return true;
+        }
+        return self.kv.get(.code, &code_hash, out, out_alloc);
+    }
+
     pub fn getTrieAccount(
         self: *FlatDb,
         tip_hash: [32]u8,

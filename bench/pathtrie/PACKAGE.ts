@@ -5,6 +5,7 @@ const suite = benchSuite({
   summary: "PathTrie HalfPath codecs, incremental batch updates, EIP-1186 proofs, and parallel storage tries",
   srcs: [
     "src/blob_kzg.zig",
+    "src/bn254_fast.zig",
     "src/browser_kzg_setup.zig",
     "src/checkpoint.zig",
     "src/consensus_verifier.zig",

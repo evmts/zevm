@@ -206,8 +206,7 @@ const PrefetchJob = struct {
         // for the sequential EVM execution thread.
         for (self.addresses) |addr| {
             if (self.cancelled.load(.acquire)) return;
-            var ah: [32]u8 = undefined;
-            std.crypto.hash.sha3.Keccak256.hash(&addr, &ah, .{});
+            const ah = primitives.Hash.keccak256(&addr);
             acct_hashes.append(self.allocator, ah) catch {};
             scratch.clearRetainingCapacity();
             const found = self.kv.get(.accounts, &ah, &scratch, self.allocator) catch return;
@@ -228,10 +227,10 @@ const PrefetchJob = struct {
         for (self.slots) |s| {
             if (self.cancelled.load(.acquire)) return;
             var sk: [64]u8 = undefined;
-            std.crypto.hash.sha3.Keccak256.hash(&s.address, sk[0..32], .{});
+            sk[0..32].* = primitives.Hash.keccak256(&s.address);
             var be: [32]u8 = undefined;
             std.mem.writeInt(u256, &be, s.slot, .big);
-            std.crypto.hash.sha3.Keccak256.hash(&be, sk[32..64], .{});
+            sk[32..64].* = primitives.Hash.keccak256(&be);
             slot_keys.append(self.allocator, sk) catch {};
             scratch.clearRetainingCapacity();
             _ = self.kv.get(.storage, &sk, &scratch, self.allocator) catch return;

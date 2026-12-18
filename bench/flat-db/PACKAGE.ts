@@ -5,6 +5,7 @@ const suite = benchSuite({
   summary: "FlatDB account/slot codecs, LayerTree reads, ReadCache hits, atomic finality flush, and O(log N) history",
   srcs: [
     "src/blob_kzg.zig",
+    "src/bn254_fast.zig",
     "src/browser_kzg_setup.zig",
     "src/checkpoint.zig",
     "src/consensus_verifier.zig",

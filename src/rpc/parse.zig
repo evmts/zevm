@@ -168,7 +168,7 @@ pub fn validateHexDataValue(value: std.json.Value) !void {
     try validateHexData(text);
 }
 
-pub fn parseHexDataBytes(allocator: std.mem.Allocator, value: std.json.Value) ![]u8 {
+pub fn hexDataByteLen(value: std.json.Value) !usize {
     const text = switch (value) {
         .string => |s| s,
         else => return error.InvalidParams,
@@ -176,8 +176,17 @@ pub fn parseHexDataBytes(allocator: std.mem.Allocator, value: std.json.Value) ![
     if (!hasHexPrefix(text)) return error.InvalidParams;
     const hex = text[2..];
     if (hex.len % 2 != 0) return error.InvalidParams;
-    const out = try allocator.alloc(u8, hex.len / 2);
-    errdefer allocator.free(out);
+    return hex.len / 2;
+}
+
+pub fn decodeHexDataInto(value: std.json.Value, out: []u8) !void {
+    const text = switch (value) {
+        .string => |s| s,
+        else => return error.InvalidParams,
+    };
+    if (!hasHexPrefix(text)) return error.InvalidParams;
+    const hex = text[2..];
+    if (hex.len != out.len * 2) return error.InvalidParams;
     var pos: usize = 0;
     // Decode 16 bytes at a time. Wrapping subtraction maps bytes below each
     // range to large values. Fold ASCII case only for the letter test.
@@ -196,6 +205,13 @@ pub fn parseHexDataBytes(allocator: std.mem.Allocator, value: std.json.Value) ![
     for (out[pos..], pos..) |*dst, i| {
         dst.* = decodeHexPair(hex[i * 2], hex[i * 2 + 1]) orelse return error.InvalidParams;
     }
+}
+
+pub fn parseHexDataBytes(allocator: std.mem.Allocator, value: std.json.Value) ![]u8 {
+    const byte_len = try hexDataByteLen(value);
+    const out = try allocator.alloc(u8, byte_len);
+    errdefer allocator.free(out);
+    try decodeHexDataInto(value, out);
     return out;
 }
 

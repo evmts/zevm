@@ -21,6 +21,7 @@ const voltaire_precompiles = @import("voltaire_precompiles");
 
 pub const secp256k1_c = @import("secp256k1_c.zig");
 pub const modexp256 = @import("modexp256.zig");
+pub const bn254_fast = @import("bn254_fast.zig");
 
 const is_wasm = builtin.cpu.arch.isWasm();
 
@@ -101,7 +102,7 @@ pub fn execute(
         0x04 => identity.execute(allocator, input, gas_limit),
         0x05 => executeModexp(allocator, input, gas_limit, hardfork),
         0x06 => bn254_add.executeWithHardfork(allocator, input, gas_limit, hardfork),
-        0x07 => bn254_mul.executeWithHardfork(allocator, input, gas_limit, hardfork),
+        0x07 => executeBn254Mul(allocator, input, gas_limit, hardfork),
         0x08 => executeBn254Pairing(allocator, input, gas_limit, hardfork),
         0x09 => blake2f.execute(allocator, input, gas_limit),
         0x0A => point_evaluation.execute(allocator, input, gas_limit),
@@ -218,6 +219,31 @@ pub fn executeModexp(
     return .{ .output = output, .gas_used = gas_cost };
 }
 
+/// BN254MUL (0x07) backed by `bn254_fast` (64 KiB fixed-base GLV 2-table comb
+/// for `±G1` with division-free scalar decomposition, falling back to Voltaire
+/// GLV wNAF for arbitrary points).
+pub fn executeBn254Mul(
+    allocator: std.mem.Allocator,
+    input: []const u8,
+    gas_limit: u64,
+    hardfork: primitives.Hardfork,
+) voltaire_precompiles.PrecompileError!voltaire_precompiles.PrecompileResult {
+    const gas_cost = bn254_mul.gasCost(hardfork);
+    if (gas_limit < gas_cost) return error.OutOfGas;
+    const output = try allocator.alloc(u8, 64);
+    errdefer allocator.free(output);
+    bn254_fast.ecMulInto(input, output[0..64]) catch return error.InvalidPoint;
+    return .{ .output = output, .gas_used = gas_cost };
+}
+
+pub fn executeBn254MulIstanbul(
+    allocator: std.mem.Allocator,
+    input: []const u8,
+    gas_limit: u64,
+) voltaire_precompiles.PrecompileError!voltaire_precompiles.PrecompileResult {
+    return executeBn254Mul(allocator, input, gas_limit, .ISTANBUL);
+}
+
 /// BN254PAIRING (0x08) backed by arkworks Rust (`libcrypto_wrappers`) on
 /// native targets and Voltaire's pure-Zig fallback on WASM.
 pub fn executeBn254Pairing(
@@ -245,6 +271,7 @@ pub fn executeBn254Pairing(
 test {
     _ = secp256k1_c;
     _ = modexp256;
+    _ = bn254_fast;
 }
 
 const EcrecoverCase = struct {

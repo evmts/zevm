@@ -76,6 +76,10 @@ pub const BlockLayer = struct {
         self.releasePages(self.first);
     }
 
+    pub fn reserveAccounts(self: *BlockLayer, additional: u32) !void {
+        try self.accounts.ensureUnusedCapacity(self.allocator, additional);
+    }
+
     pub fn putAccount(self: *BlockLayer, account_hash: [32]u8, record: ?codec.AccountRecord) !void {
         const gop = try self.accounts.getOrPut(self.allocator, account_hash);
         if (!gop.found_existing) self.approx_bytes += 160;

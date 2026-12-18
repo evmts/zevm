@@ -1,5 +1,7 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const primitives = @import("primitives");
+const executor_mod = @import("platform/executor.zig");
 const state_manager = @import("state-manager");
 const state_diff = @import("state_diff.zig");
 const guillotine_mini = @import("guillotine_mini");
@@ -385,6 +387,9 @@ pub const BlockValidationInput = struct {
     /// keccak256 of the RLP-encoded ommers list of the block body. When set,
     /// `header.ommers_hash` must equal it.
     ommers_hash: ?[32]u8 = null,
+    /// Optional precomputed transactions root. When set, `validateBlock` compares
+    /// it against `header.transactions_root` instead of rebuilding the tx trie.
+    precomputed_transactions_root: ?[32]u8 = null,
     /// Optional precomputed receipts root. When set, `validateBlock` compares
     /// it against `header.receipts_root` instead of re-encoding `receipts`.
     precomputed_receipts_root: ?[32]u8 = null,
@@ -1018,7 +1023,7 @@ pub fn validateBlock(allocator: std.mem.Allocator, input: BlockValidationInput) 
     const tx_count = if (input.transaction_envelopes) |envelopes| envelopes.len else input.execution_transactions.len;
     if (tx_count != input.receipts.len) return error.TransactionReceiptCountMismatch;
 
-    const transactions_root = if (input.transaction_envelopes) |envelopes|
+    const transactions_root = input.precomputed_transactions_root orelse if (input.transaction_envelopes) |envelopes|
         try computeRawTransactionsRoot(allocator, envelopes)
     else
         try computeTransactionsRoot(allocator, input.execution_transactions);
@@ -1235,48 +1240,444 @@ fn computeIncludedTransactionsRoot(
     return primitives.TrieHash.trie_root(arena_alloc, keys, values);
 }
 
+const OrderedTrieNode = struct {
+    buf: [33]u8 = undefined,
+    len: u8 = 0,
+    is_hash: bool = false,
+
+    const empty: OrderedTrieNode = .{
+        .buf = .{0x80} ++ .{0} ** 32,
+        .len = 1,
+        .is_hash = false,
+    };
+
+    inline fn slice(self: *const OrderedTrieNode) []const u8 {
+        return self.buf[0..self.len];
+    }
+
+    inline fn fromRawRlp(rlp: []const u8) OrderedTrieNode {
+        var node: OrderedTrieNode = undefined;
+        if (rlp.len < 32) {
+            @memcpy(node.buf[0..rlp.len], rlp);
+            node.len = @intCast(rlp.len);
+            node.is_hash = false;
+        } else {
+            const digest = primitives.Hash.keccak256(rlp);
+            node.buf[0] = 0xa0;
+            @memcpy(node.buf[1..33], &digest);
+            node.len = 33;
+            node.is_hash = true;
+        }
+        return node;
+    }
+};
+
+const RlpIndexKey = struct {
+    buf: [9]u8 = undefined,
+    len: u8 = 0,
+
+    inline fn init(index: usize) RlpIndexKey {
+        var key: RlpIndexKey = undefined;
+        key.len = @intCast(writeRlpUint(&key.buf, 0, @as(u64, @intCast(index))));
+        return key;
+    }
+
+    inline fn slice(self: *const RlpIndexKey) []const u8 {
+        return self.buf[0..self.len];
+    }
+};
+
+/// Closed-form lexicographical ordering of RLP-encoded sequential indices `0..count-1`:
+/// `RLP(1..min(count-1,127)) = 0x01..0x7f`, then `RLP(0) = 0x80`, then `RLP(128..count-1) = 0x81..`.
+inline fn orderedIndexAtPos(pos: usize, count: usize) usize {
+    const zero_pos = @min(count, 128) - 1;
+    if (pos < zero_pos) return pos + 1;
+    if (pos == zero_pos) return 0;
+    return pos;
+}
+
+inline fn orderedNibbleAt(key: []const u8, pos: usize) u8 {
+    const b = key[pos >> 1];
+    return if ((pos & 1) == 0) b >> 4 else b & 0x0f;
+}
+
+fn orderedCommonNibblePrefixLen(a: []const u8, b: []const u8, level: usize) usize {
+    const max_nibs = @min(a.len, b.len) * 2;
+    if (level >= max_nibs) return 0;
+    var pos = level;
+    if ((pos & 1) != 0) {
+        if ((a[pos >> 1] & 0x0f) != (b[pos >> 1] & 0x0f)) return 0;
+        pos += 1;
+    }
+    var byte_idx = pos >> 1;
+    const max_bytes = max_nibs >> 1;
+    while (byte_idx < max_bytes and a[byte_idx] == b[byte_idx]) : (byte_idx += 1) {}
+    pos = byte_idx << 1;
+    if (pos < max_nibs and (a[byte_idx] >> 4) == (b[byte_idx] >> 4)) {
+        pos += 1;
+    }
+    return pos - level;
+}
+
+fn writeOrderedHexPathInto(key: []const u8, start_nib: usize, nib_len: usize, is_leaf: bool, out: []u8) usize {
+    if (nib_len == 0) {
+        out[0] = if (is_leaf) 0x20 else 0x00;
+        return 1;
+    }
+    if ((nib_len & 1) == 1) {
+        out[0] = (if (is_leaf) @as(u8, 0x30) else @as(u8, 0x10)) | orderedNibbleAt(key, start_nib);
+        const pairs = nib_len >> 1;
+        if (((start_nib + 1) & 1) == 0) {
+            const byte_start = (start_nib + 1) >> 1;
+            @memcpy(out[1 .. 1 + pairs], key[byte_start .. byte_start + pairs]);
+        } else {
+            for (0..pairs) |i| {
+                const p = start_nib + 1 + i * 2;
+                out[1 + i] = (orderedNibbleAt(key, p) << 4) | orderedNibbleAt(key, p + 1);
+            }
+        }
+        return 1 + pairs;
+    }
+    out[0] = if (is_leaf) 0x20 else 0x00;
+    const pairs = nib_len >> 1;
+    if ((start_nib & 1) == 0) {
+        const byte_start = start_nib >> 1;
+        @memcpy(out[1 .. 1 + pairs], key[byte_start .. byte_start + pairs]);
+    } else {
+        for (0..pairs) |i| {
+            const p = start_nib + i * 2;
+            out[1 + i] = (orderedNibbleAt(key, p) << 4) | orderedNibbleAt(key, p + 1);
+        }
+    }
+    return 1 + pairs;
+}
+
+fn writeOrderedHpRlpInto(key: []const u8, start_nib: usize, nib_len: usize, is_leaf: bool, hp_len: usize, out: []u8) usize {
+    if (hp_len == 1) return writeOrderedHexPathInto(key, start_nib, nib_len, is_leaf, out);
+    const off = writeRlpHeader(out, 0, hp_len, 0x80, 0xb7);
+    const written = writeOrderedHexPathInto(key, start_nib, nib_len, is_leaf, out[off..]);
+    std.debug.assert(written == hp_len);
+    return off + written;
+}
+
+fn encodeOrderedLeafNode(
+    allocator: std.mem.Allocator,
+    key: []const u8,
+    start_nib: usize,
+    value: []const u8,
+) !OrderedTrieNode {
+    if (value.len == 0) return error.EmptyInput;
+    const nib_len = key.len * 2 - start_nib;
+    const hp_len = (nib_len >> 1) + 1;
+    const hp_rlp_len = if (hp_len == 1) 1 else rlpLengthPrefixBytes(hp_len) + hp_len;
+    const payload_len = hp_rlp_len + rlpBytesEncodedLen(value);
+    const total_len = rlpListEncodedLen(payload_len);
+
+    var stack_buf: [1024]u8 = undefined;
+    const heap_buf: ?[]u8 = if (total_len > stack_buf.len) try allocator.alloc(u8, total_len) else null;
+    defer if (heap_buf) |b| allocator.free(b);
+    const buf = if (heap_buf) |b| b else stack_buf[0..total_len];
+
+    var pos = writeRlpListHeader(buf, 0, payload_len);
+    pos += writeOrderedHpRlpInto(key, start_nib, nib_len, true, hp_len, buf[pos..]);
+    pos = writeRlpBytes(buf, pos, value);
+    std.debug.assert(pos == total_len);
+    return OrderedTrieNode.fromRawRlp(buf);
+}
+
+fn encodeOrderedExtensionNode(
+    key: []const u8,
+    start_nib: usize,
+    nib_len: usize,
+    child: *const OrderedTrieNode,
+) OrderedTrieNode {
+    // Sequential index keys are at most 9 bytes (18 nibbles -> hp_len <= 10),
+    // and child is at most 33 bytes, so extension RLP always fits on the stack.
+    const hp_len = (nib_len >> 1) + 1;
+    const hp_rlp_len = if (hp_len == 1) 1 else rlpLengthPrefixBytes(hp_len) + hp_len;
+    const child_slice = child.slice();
+    const payload_len = hp_rlp_len + child_slice.len;
+    const total_len = rlpListEncodedLen(payload_len);
+
+    var buf: [64]u8 = undefined;
+    var pos = writeRlpListHeader(&buf, 0, payload_len);
+    pos += writeOrderedHpRlpInto(key, start_nib, nib_len, false, hp_len, buf[pos..]);
+    @memcpy(buf[pos .. pos + child_slice.len], child_slice);
+    pos += child_slice.len;
+    std.debug.assert(pos == total_len);
+    return OrderedTrieNode.fromRawRlp(buf[0..total_len]);
+}
+
+fn encodeOrderedBranchNode(children: *const [16]OrderedTrieNode) OrderedTrieNode {
+    // Max branch size with empty value: 3 (list header) + 16 * 33 + 1 = 532 bytes.
+    var payload_len: usize = 1; // empty value byte 0x80
+    for (children) |*child| payload_len += child.len;
+    const total_len = rlpListEncodedLen(payload_len);
+
+    var buf: [544]u8 = undefined;
+    var pos = writeRlpListHeader(&buf, 0, payload_len);
+    for (children) |*child| {
+        const s = child.slice();
+        @memcpy(buf[pos .. pos + s.len], s);
+        pos += s.len;
+    }
+    buf[pos] = 0x80;
+    pos += 1;
+    std.debug.assert(pos == total_len);
+    return OrderedTrieNode.fromRawRlp(buf[0..total_len]);
+}
+
+fn patricializeOrderedRange(
+    comptime Source: type,
+    allocator: std.mem.Allocator,
+    source: Source,
+    count: usize,
+    lo: usize,
+    hi: usize,
+    level: usize,
+) anyerror!OrderedTrieNode {
+    if (lo == hi) return OrderedTrieNode.empty;
+    if (hi - lo == 1) {
+        const idx = orderedIndexAtPos(lo, count);
+        const key = RlpIndexKey.init(idx);
+        return source.encodeLeaf(allocator, idx, key.slice(), level);
+    }
+
+    const first_key = RlpIndexKey.init(orderedIndexAtPos(lo, count));
+    const last_key = RlpIndexKey.init(orderedIndexAtPos(hi - 1, count));
+    const prefix_len = orderedCommonNibblePrefixLen(first_key.slice(), last_key.slice(), level);
+    if (prefix_len > 0) {
+        const child = try patricializeOrderedRange(Source, allocator, source, count, lo, hi, level + prefix_len);
+        return encodeOrderedExtensionNode(first_key.slice(), level, prefix_len, &child);
+    }
+
+    // Distinct RLP-encoded non-negative integers are prefix-free, so branch value is always empty.
+    std.debug.assert(@as(usize, first_key.len) * 2 > level);
+    var children: [16]OrderedTrieNode = [_]OrderedTrieNode{OrderedTrieNode.empty} ** 16;
+    var cur = lo;
+    while (cur < hi) {
+        const cur_key = RlpIndexKey.init(orderedIndexAtPos(cur, count));
+        const nib = orderedNibbleAt(cur_key.slice(), level);
+        const start = cur;
+        // Binary search for the end of this nibble bucket in sorted position space.
+        var left = cur + 1;
+        var right = hi;
+        while (left < right) {
+            const mid = left + (right - left) / 2;
+            const mid_key = RlpIndexKey.init(orderedIndexAtPos(mid, count));
+            if (orderedNibbleAt(mid_key.slice(), level) == nib) {
+                left = mid + 1;
+            } else {
+                right = mid;
+            }
+        }
+        cur = left;
+        children[nib] = try patricializeOrderedRange(Source, allocator, source, count, start, cur, level + 1);
+    }
+    return encodeOrderedBranchNode(&children);
+}
+
+fn computeOrderedTrieRoot(
+    comptime Source: type,
+    allocator: std.mem.Allocator,
+    source: Source,
+    count: usize,
+) ![32]u8 {
+    if (count == 0) return primitives.BlockHeader.EMPTY_TRANSACTIONS_ROOT;
+    const root = try patricializeOrderedRange(Source, allocator, source, count, 0, count, 0);
+    if (root.is_hash) return root.buf[1..33].*;
+    return primitives.Hash.keccak256(root.slice());
+}
+
+fn orderedLeafStartNib(pos: usize, count: usize) usize {
+    if (count <= 1) return 0;
+    const cur_key = RlpIndexKey.init(orderedIndexAtPos(pos, count));
+    var max_lcp: usize = 0;
+    if (pos > 0) {
+        const prev_key = RlpIndexKey.init(orderedIndexAtPos(pos - 1, count));
+        max_lcp = orderedCommonNibblePrefixLen(prev_key.slice(), cur_key.slice(), 0);
+    }
+    if (pos + 1 < count) {
+        const next_key = RlpIndexKey.init(orderedIndexAtPos(pos + 1, count));
+        const right_lcp = orderedCommonNibblePrefixLen(cur_key.slice(), next_key.slice(), 0);
+        if (right_lcp > max_lcp) max_lcp = right_lcp;
+    }
+    return max_lcp + 1;
+}
+
+fn patricializePrehashedRange(
+    leaves: []const OrderedTrieNode,
+    count: usize,
+    lo: usize,
+    hi: usize,
+    level: usize,
+) OrderedTrieNode {
+    if (lo == hi) return OrderedTrieNode.empty;
+    if (hi - lo == 1) {
+        std.debug.assert(level == orderedLeafStartNib(lo, count));
+        return leaves[lo];
+    }
+
+    const first_key = RlpIndexKey.init(orderedIndexAtPos(lo, count));
+    const last_key = RlpIndexKey.init(orderedIndexAtPos(hi - 1, count));
+    const prefix_len = orderedCommonNibblePrefixLen(first_key.slice(), last_key.slice(), level);
+    if (prefix_len > 0) {
+        const child = patricializePrehashedRange(leaves, count, lo, hi, level + prefix_len);
+        return encodeOrderedExtensionNode(first_key.slice(), level, prefix_len, &child);
+    }
+
+    std.debug.assert(@as(usize, first_key.len) * 2 > level);
+    var children: [16]OrderedTrieNode = [_]OrderedTrieNode{OrderedTrieNode.empty} ** 16;
+    var cur = lo;
+    while (cur < hi) {
+        const cur_key = RlpIndexKey.init(orderedIndexAtPos(cur, count));
+        const nib = orderedNibbleAt(cur_key.slice(), level);
+        const start = cur;
+        var left = cur + 1;
+        var right = hi;
+        while (left < right) {
+            const mid = left + (right - left) / 2;
+            const mid_key = RlpIndexKey.init(orderedIndexAtPos(mid, count));
+            if (orderedNibbleAt(mid_key.slice(), level) == nib) {
+                left = mid + 1;
+            } else {
+                right = mid;
+            }
+        }
+        cur = left;
+        children[nib] = patricializePrehashedRange(leaves, count, start, cur, level + 1);
+    }
+    return encodeOrderedBranchNode(&children);
+}
+
+fn computeOrderedTrieRootParallel(
+    comptime Source: type,
+    allocator: std.mem.Allocator,
+    exec: ?executor_mod.Executor,
+    source: Source,
+    count: usize,
+) ![32]u8 {
+    if (count == 0) return primitives.BlockHeader.EMPTY_TRANSACTIONS_ROOT;
+    const par_exec = exec orelse return computeOrderedTrieRoot(Source, allocator, source, count);
+    const par = par_exec.parallelism();
+    if (count < 128 or par <= 1) {
+        return computeOrderedTrieRoot(Source, allocator, source, count);
+    }
+
+    const leaves = try allocator.alloc(OrderedTrieNode, count);
+    defer allocator.free(leaves);
+
+    const max_chunks: usize = 12;
+    const workers = @min(max_chunks, @min(@as(usize, @intCast(par)), count / 32));
+    if (workers <= 1) {
+        return computeOrderedTrieRoot(Source, allocator, source, count);
+    }
+
+    const worker_alloc: std.mem.Allocator = if (comptime builtin.single_threaded or builtin.target.cpu.arch.isWasm())
+        allocator
+    else
+        std.heap.smp_allocator;
+
+    const Chunk = struct {
+        source: Source,
+        leaves: []OrderedTrieNode,
+        count: usize,
+        start: usize,
+        end: usize,
+        alloc: std.mem.Allocator,
+        err: ?anyerror = null,
+
+        fn run(raw: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            var pos = self.start;
+            while (pos < self.end) : (pos += 1) {
+                const idx = orderedIndexAtPos(pos, self.count);
+                const key = RlpIndexKey.init(idx);
+                const level = orderedLeafStartNib(pos, self.count);
+                self.leaves[pos] = self.source.encodeLeaf(self.alloc, idx, key.slice(), level) catch |e| {
+                    self.err = e;
+                    return;
+                };
+            }
+        }
+    };
+
+    var chunks: [max_chunks]Chunk = undefined;
+    var tasks: [max_chunks]executor_mod.Task = undefined;
+    var begin: usize = 0;
+    for (0..workers) |i| {
+        const end = begin + (count - begin) / (workers - i);
+        chunks[i] = .{
+            .source = source,
+            .leaves = leaves,
+            .count = count,
+            .start = begin,
+            .end = end,
+            .alloc = worker_alloc,
+        };
+        tasks[i] = .{ .ctx = @ptrCast(&chunks[i]), .run = Chunk.run };
+        begin = end;
+    }
+    std.debug.assert(begin == count);
+    par_exec.runBatch(tasks[0..workers]);
+    for (chunks[0..workers]) |chunk| {
+        if (chunk.err) |e| return e;
+    }
+
+    const root = patricializePrehashedRange(leaves, count, 0, count, 0);
+    if (root.is_hash) return root.buf[1..33].*;
+    return primitives.Hash.keccak256(root.slice());
+}
+
 pub fn computeRawTransactionsRoot(
     allocator: std.mem.Allocator,
     transactions: []const primitives.BlockBody.TransactionData,
 ) ![32]u8 {
+    return computeRawTransactionsRootParallel(allocator, null, transactions);
+}
+
+pub fn computeRawTransactionsRootParallel(
+    allocator: std.mem.Allocator,
+    exec: ?executor_mod.Executor,
+    transactions: []const primitives.BlockBody.TransactionData,
+) ![32]u8 {
     if (transactions.len == 0) return primitives.BlockHeader.EMPTY_TRANSACTIONS_ROOT;
-    var arena = std.heap.ArenaAllocator.init(allocator);
-    defer arena.deinit();
-    const arena_alloc = arena.allocator();
-
-    const key_bufs = try arena_alloc.alloc([9]u8, transactions.len);
-    const keys = try arena_alloc.alloc([]const u8, transactions.len);
-    const values = try arena_alloc.alloc([]const u8, transactions.len);
-
-    for (transactions, 0..) |item, i| {
-        const key_len = writeRlpUint(&key_bufs[i], 0, @as(u64, @intCast(i)));
-        keys[i] = key_bufs[i][0..key_len];
-        values[i] = item.raw;
-    }
-
-    return primitives.TrieHash.trie_root(arena_alloc, keys, values);
+    const RawTxSource = struct {
+        txs: []const primitives.BlockBody.TransactionData,
+        pub fn encodeLeaf(self: @This(), alloc: std.mem.Allocator, idx: usize, key: []const u8, level: usize) !OrderedTrieNode {
+            return encodeOrderedLeafNode(alloc, key, level, self.txs[idx].raw);
+        }
+    };
+    return computeOrderedTrieRootParallel(RawTxSource, allocator, exec, .{ .txs = transactions }, transactions.len);
 }
 
 pub fn computeReceiptsRoot(
     allocator: std.mem.Allocator,
     receipts: []const primitives.Receipt.Receipt,
 ) ![32]u8 {
+    return computeReceiptsRootParallel(allocator, null, receipts);
+}
+
+pub fn computeReceiptsRootParallel(
+    allocator: std.mem.Allocator,
+    exec: ?executor_mod.Executor,
+    receipts: []const primitives.Receipt.Receipt,
+) ![32]u8 {
     if (receipts.len == 0) return primitives.BlockHeader.EMPTY_RECEIPTS_ROOT;
-    var arena = std.heap.ArenaAllocator.init(allocator);
-    defer arena.deinit();
-    const arena_alloc = arena.allocator();
-
-    const key_bufs = try arena_alloc.alloc([9]u8, receipts.len);
-    const keys = try arena_alloc.alloc([]const u8, receipts.len);
-    const values = try arena_alloc.alloc([]const u8, receipts.len);
-
-    for (receipts, 0..) |*receipt, i| {
-        const key_len = writeRlpUint(&key_bufs[i], 0, @as(u64, @intCast(i)));
-        keys[i] = key_bufs[i][0..key_len];
-        values[i] = try encodeReceiptEnvelopePtr(arena_alloc, receipt);
-    }
-
-    return primitives.TrieHash.trie_root(arena_alloc, keys, values);
+    const ReceiptSource = struct {
+        items: []const primitives.Receipt.Receipt,
+        pub fn encodeLeaf(self: @This(), alloc: std.mem.Allocator, idx: usize, key: []const u8, level: usize) !OrderedTrieNode {
+            const receipt = &self.items[idx];
+            const layout = try computeReceiptEnvelopeLayout(receipt);
+            var rcpt_stack: [1024]u8 = undefined;
+            const rcpt_heap: ?[]u8 = if (layout.total_len > rcpt_stack.len) try alloc.alloc(u8, layout.total_len) else null;
+            defer if (rcpt_heap) |b| alloc.free(b);
+            const rcpt_buf = if (rcpt_heap) |b| b else rcpt_stack[0..layout.total_len];
+            try writeReceiptEnvelopeWithLayout(rcpt_buf, receipt, layout);
+            return encodeOrderedLeafNode(alloc, key, level, rcpt_buf);
+        }
+    };
+    return computeOrderedTrieRootParallel(ReceiptSource, allocator, exec, .{ .items = receipts }, receipts.len);
 }
 
 pub fn computeStateRoot(
@@ -2734,10 +3135,14 @@ pub fn encodeReceiptEnvelope(
     return encodeReceiptEnvelopePtr(allocator, &receipt);
 }
 
-fn encodeReceiptEnvelopePtr(
-    allocator: std.mem.Allocator,
-    receipt: *const primitives.Receipt.Receipt,
-) ![]u8 {
+const ReceiptEnvelopeLayout = struct {
+    type_byte: ?u8,
+    logs_payload_len: usize,
+    receipt_payload_len: usize,
+    total_len: usize,
+};
+
+fn computeReceiptEnvelopeLayout(receipt: *const primitives.Receipt.Receipt) !ReceiptEnvelopeLayout {
     const type_byte: ?u8 = switch (receipt.type) {
         .legacy => null,
         .eip2930 => 0x01,
@@ -2768,16 +3173,23 @@ fn encodeReceiptEnvelopePtr(
     const receipt_payload_len = status_or_root_len + cum_gas_len + bloom_len + logs_item_len;
     const receipt_rlp_len = rlpListEncodedLen(receipt_payload_len);
     const prefix_len: usize = if (type_byte != null) 1 else 0;
+    return .{
+        .type_byte = type_byte,
+        .logs_payload_len = logs_payload_len,
+        .receipt_payload_len = receipt_payload_len,
+        .total_len = prefix_len + receipt_rlp_len,
+    };
+}
 
-    const out = try allocator.alloc(u8, prefix_len + receipt_rlp_len);
-    errdefer allocator.free(out);
+fn writeReceiptEnvelopeWithLayout(out: []u8, receipt: *const primitives.Receipt.Receipt, layout: ReceiptEnvelopeLayout) !void {
+    std.debug.assert(out.len == layout.total_len);
     var pos: usize = 0;
-    if (type_byte) |byte| {
+    if (layout.type_byte) |byte| {
         out[pos] = byte;
         pos += 1;
     }
 
-    pos = writeRlpListHeader(out, pos, receipt_payload_len);
+    pos = writeRlpListHeader(out, pos, layout.receipt_payload_len);
     if (receipt.root) |root| {
         pos = writeRlpBytes(out, pos, &root);
     } else if (receipt.status) |status| {
@@ -2788,7 +3200,7 @@ fn encodeReceiptEnvelopePtr(
     pos = writeRlpUint(out, pos, receipt.cumulative_gas_used);
     pos = writeRlpBytes(out, pos, &receipt.logs_bloom);
 
-    pos = writeRlpListHeader(out, pos, logs_payload_len);
+    pos = writeRlpListHeader(out, pos, layout.logs_payload_len);
     for (receipt.logs) |event_log| {
         const topics_payload_len = event_log.topics.len * 33;
         const topics_item_len = rlpListEncodedLen(topics_payload_len);
@@ -2803,6 +3215,16 @@ fn encodeReceiptEnvelopePtr(
     }
 
     std.debug.assert(pos == out.len);
+}
+
+fn encodeReceiptEnvelopePtr(
+    allocator: std.mem.Allocator,
+    receipt: *const primitives.Receipt.Receipt,
+) ![]u8 {
+    const layout = try computeReceiptEnvelopeLayout(receipt);
+    const out = try allocator.alloc(u8, layout.total_len);
+    errdefer allocator.free(out);
+    try writeReceiptEnvelopeWithLayout(out, receipt, layout);
     return out;
 }
 

@@ -12,6 +12,7 @@ const block_builder = @import("../block_builder.zig");
 const blob_fee = @import("../blob_fee.zig");
 const dispatcher_mod = @import("dispatcher.zig");
 const log_index_mod = @import("../log_index.zig");
+const executor_mod = @import("../platform/executor.zig");
 
 const block_query_handlers = @import("handlers/block_query_handlers.zig");
 const full_fallback = @import("handlers/full_chain_fallback.zig");
@@ -148,6 +149,39 @@ fn dispatchRawMethod(
     if (!is_by_num and !is_by_hash and !is_logs) return null;
 
     const rt: *runtime_mod.NodeRuntime = @ptrCast(@alignCast(context orelse return null));
+    // Fast path: concurrent shared-lock reads when fork header hydration is not
+    // needed and no fixture/light mode is active (eth_getLogs, eth_getBlockBy*).
+    {
+        rt.runtime_mutex.lockShared();
+        const can_share = !rt.isLightMode() and
+            rt.fork_config == null and
+            (rt.fixture_cache orelse installed_fixture_cache) == null;
+        if (can_share) {
+            defer rt.runtime_mutex.unlockShared();
+            var ctx = blockQueryContext(rt);
+            if (is_by_num) {
+                return try block_query_handlers.handleGetBlockByNumberRawJson(
+                    allocator,
+                    &ctx,
+                    try parseGetBlockByNumberParams(params),
+                );
+            }
+            if (is_by_hash) {
+                return try block_query_handlers.handleGetBlockByHashRawJson(
+                    allocator,
+                    &ctx,
+                    try parseGetBlockByHashParams(allocator, params),
+                );
+            }
+            return try block_query_handlers.handleGetLogsRawJson(
+                allocator,
+                &ctx,
+                try parseGetLogsParams(params),
+            );
+        }
+        rt.runtime_mutex.unlockShared();
+    }
+
     rt.runtime_mutex.lock();
     defer rt.runtime_mutex.unlock();
 
@@ -184,6 +218,9 @@ fn dispatchMethod(
     params: ?std.json.Value,
 ) anyerror!std.json.Value {
     const rt: *runtime_mod.NodeRuntime = @ptrCast(@alignCast(context orelse return error.MethodNotFound));
+    if (comptime !runtime_mod.NodeRuntime.light_only_build) {
+        if (try tryDispatchSharedRead(allocator, rt, method_name, params)) |val| return val;
+    }
     rt.runtime_mutex.lock();
     defer rt.runtime_mutex.unlock();
 
@@ -204,6 +241,94 @@ fn dispatchMethod(
         "eth_simulateV1",                        "txpool_content",                          "txpool_contentFrom",
     })) try addExecutionApiTimestamps(allocator, rt, &result, null);
     return result;
+}
+
+/// Concurrent shared-lock read path for pure non-mutating JSON-RPC methods
+/// (`eth_chainId`, `eth_blockNumber`, `eth_gasPrice`, `eth_maxPriorityFeePerGas`,
+/// and `flat_lsm` latest-tip `eth_getBalance`/`eth_getTransactionCount`/`eth_getStorageAt`).
+/// Returns `null` to fall back to the exclusive lock for fork/light/historical queries.
+fn tryDispatchSharedRead(
+    allocator: std.mem.Allocator,
+    rt: *runtime_mod.NodeRuntime,
+    method_name: []const u8,
+    params: ?std.json.Value,
+) anyerror!?std.json.Value {
+    const tag = hot_methods.get(method_name) orelse return null;
+    switch (tag) {
+        .eth_chainId,
+        .eth_blockNumber,
+        .eth_gasPrice,
+        .eth_maxPriorityFeePerGas,
+        .eth_getBalance,
+        .eth_getTransactionCount,
+        .eth_getStorageAt,
+        => {},
+        else => return null,
+    }
+    rt.runtime_mutex.lockShared();
+    defer rt.runtime_mutex.unlockShared();
+
+    if (rt.isLightMode() or rt.fork_config != null) return null;
+    if ((rt.fixture_cache orelse installed_fixture_cache) != null) return null;
+
+    switch (tag) {
+        .eth_chainId => {
+            try validateNoParams(params);
+            return try hexQuantity(allocator, rt.chain_id);
+        },
+        .eth_blockNumber => {
+            try validateNoParams(params);
+            return try hexQuantity(allocator, rt.head_block_number);
+        },
+        .eth_gasPrice => {
+            try validateNoParams(params);
+            return try hexU256(allocator, rt.gas_price);
+        },
+        .eth_maxPriorityFeePerGas => {
+            try validateNoParams(params);
+            return try hexU256(allocator, rt.max_priority_fee);
+        },
+        .eth_getBalance, .eth_getTransactionCount, .eth_getStorageAt => {
+            if (comptime !runtime_mod.NodeRuntime.full_node_enabled) return null;
+            const host = rt.full orelse return null;
+            if (host.node.head_number != rt.head_block_number) return null;
+            if (rt.state.journaled_state.account_cache.cache.count() != 0 or
+                rt.state.journaled_state.storage_cache.cache.count() != 0) return null;
+            const tip_node = host.node.flat.layers.resolveTip(host.node.head_hash) catch return null;
+            var scratch = std.ArrayList(u8){};
+            defer scratch.deinit(allocator);
+
+            if (tag == .eth_getBalance) {
+                const parsed = try eth_read.parseEthGetBalanceParams(params);
+                if (!isLatestBlockSpec(parsed.block, rt.head_block_number)) return null;
+                const acct = try host.node.flat.getAccountConst(tip_node, parsed.address.bytes, &scratch, allocator);
+                return try hexU256(allocator, if (acct) |a| a.balance else 0);
+            }
+            if (tag == .eth_getTransactionCount) {
+                const parsed = try eth_read.parseEthGetTransactionCountParams(params);
+                if (!isLatestBlockSpec(parsed.block, rt.head_block_number)) return null;
+                const acct = try host.node.flat.getAccountConst(tip_node, parsed.address.bytes, &scratch, allocator);
+                return try hexQuantity(allocator, if (acct) |a| a.nonce else 0);
+            }
+            const parsed = try eth_read.parseEthGetStorageAtParams(params);
+            if (!isLatestBlockSpec(parsed.block, rt.head_block_number)) return null;
+            const slot = eth_read.parseStorageSlotToU256(parsed.storage_slot) catch return error.InvalidParams;
+            const slot_val = try host.node.flat.getStorageConst(tip_node, parsed.address.bytes, slot, &scratch, allocator);
+            return .{ .string = try std.fmt.allocPrint(allocator, "0x{x:0>64}", .{slot_val}) };
+        },
+        else => return null,
+    }
+}
+
+fn isLatestBlockSpec(spec: jsonrpc.types.BlockSpec, head_number: u64) bool {
+    return switch (spec.value) {
+        .string => |text| blk: {
+            if (std.mem.eql(u8, text, "latest") or std.mem.eql(u8, text, "pending")) break :blk true;
+            const num = rpc_parse.parseQuantityValue(u64, spec.value) catch break :blk false;
+            break :blk num == head_number;
+        },
+        else => false,
+    };
 }
 
 /// Methods that never read upstream fork data and must not trigger the lazy
@@ -1330,7 +1455,11 @@ fn dispatchEngineMethod(
     if (isEngineNewPayloadMethod(method_name)) {
         var temp_arena = std.heap.ArenaAllocator.init(allocator);
         defer temp_arena.deinit();
-        const payload = try parseEngineNewPayload(temp_arena.allocator(), method_name, params);
+        const engine_exec: ?executor_mod.Executor = if (comptime runtime_mod.NodeRuntime.full_node_enabled)
+            if (rt.full) |host| host.exec.executor() else null
+        else
+            null;
+        const payload = try parseEngineNewPayloadWithExecutor(temp_arena.allocator(), method_name, params, engine_exec);
         try validateEngineNewPayloadForFork(rt, method_name, payload.block);
         if (payload.expected_blob_versioned_hashes) |expected| {
             validateExpectedBlobVersionedHashes(temp_arena.allocator(), payload.block.body.transactions, expected) catch |err| switch (err) {
@@ -1339,7 +1468,7 @@ fn dispatchEngineMethod(
                 else => return err,
             };
         }
-        const imported = try rt.importEnginePayloadBlock(payload.block, payload.requests_hash);
+        const imported = try rt.importEnginePayloadBlockTrustedTxsRoot(payload.block, payload.requests_hash);
         return enginePayloadStatusFromImport(allocator, imported);
     }
     if (isEngineGetPayloadMethod(method_name)) {
@@ -1676,7 +1805,7 @@ fn applyEngineForkchoice(
     };
     try validateForkchoiceAncestry(rt, state.head_hash, safe_hash, finalized_hash);
 
-    const applied = rt.setEngineCanonicalHeadDirect(state.head_hash) catch |err| switch (err) {
+    const applied = rt.setEngineCanonicalHeadWithFinality(state.head_hash, safe_hash, finalized_hash) catch |err| switch (err) {
         error.OutOfMemory => return err,
         error.FinalizedRewindForbidden => return error.InvalidForkchoiceState,
         else => if (runtime_mod.isDeterministicPayloadError(err))
@@ -1972,6 +2101,15 @@ fn parseEngineNewPayload(
     method_name: []const u8,
     params: ?std.json.Value,
 ) !EngineNewPayload {
+    return parseEngineNewPayloadWithExecutor(allocator, method_name, params, null);
+}
+
+fn parseEngineNewPayloadWithExecutor(
+    allocator: std.mem.Allocator,
+    method_name: []const u8,
+    params: ?std.json.Value,
+    exec: ?executor_mod.Executor,
+) !EngineNewPayload {
     try validateEngineNewPayloadParams(method_name, params);
     const items = try paramsArrayItems(params);
     const payload_obj = items[0].object;
@@ -1991,7 +2129,7 @@ fn parseEngineNewPayload(
     if (extra_data.len > primitives.BlockHeader.MAX_EXTRA_DATA_SIZE) return error.InvalidParams;
     const base_fee = try parseU256Json(payload_obj.get("baseFeePerGas") orelse return error.InvalidParams);
     const declared_hash = try rpc_parse.parseHash32Value(payload_obj.get("blockHash") orelse return error.InvalidParams);
-    const transactions = try parseEnginePayloadTransactions(allocator, payload_obj.get("transactions") orelse return error.InvalidParams);
+    const transactions = try parseEnginePayloadTransactionsWithExecutor(allocator, payload_obj.get("transactions") orelse return error.InvalidParams, exec);
 
     const withdrawals: ?[]const primitives.BlockBody.Withdrawal = if (payload_obj.get("withdrawals")) |value| blk: {
         if (value == .null) break :blk null;
@@ -2006,7 +2144,7 @@ fn parseEngineNewPayload(
     else
         null;
 
-    const transactions_root = try block_builder.computeRawTransactionsRoot(allocator, transactions);
+    const transactions_root = try block_builder.computeRawTransactionsRootParallel(allocator, exec, transactions);
     const parent_beacon_block_root = if (version >= 3)
         try rpc_parse.parseHash32Value(items[2])
     else
@@ -2130,20 +2268,89 @@ fn parseFixedHexBytesValue(
     return bytes[0..len].*;
 }
 
-fn parseEnginePayloadTransactions(
+fn parseEnginePayloadTransactionsWithExecutor(
     allocator: std.mem.Allocator,
     value: std.json.Value,
+    exec: ?executor_mod.Executor,
 ) ![]const primitives.BlockBody.TransactionData {
     const items = switch (value) {
         .array => |array| array.items,
         else => return error.InvalidParams,
     };
     const transactions = try allocator.alloc(primitives.BlockBody.TransactionData, items.len);
+    if (items.len == 0) return transactions;
+
+    var total_bytes: usize = 0;
     for (items, 0..) |item, index| {
-        const raw = try rpc_parse.parseHexDataBytes(allocator, item);
-        if (raw.len == 0) return error.InvalidParams;
-        tx_encoding.requireCanonicalEnvelope(raw) catch return error.InvalidParams;
-        transactions[index] = .{ .raw = raw };
+        const len = try rpc_parse.hexDataByteLen(item);
+        if (len == 0) return error.InvalidParams;
+        total_bytes = std.math.add(usize, total_bytes, len) catch return error.InvalidParams;
+        transactions[index] = .{ .raw = &[_]u8{} };
+    }
+    const slab = try allocator.alloc(u8, total_bytes);
+    var offset: usize = 0;
+    for (items, 0..) |item, index| {
+        const len = try rpc_parse.hexDataByteLen(item);
+        transactions[index] = .{ .raw = slab[offset .. offset + len] };
+        offset += len;
+    }
+
+    if (exec) |par_exec| {
+        const par = par_exec.parallelism();
+        if (items.len >= 128 and par > 1) {
+            const max_chunks: usize = 8;
+            const workers = @min(max_chunks, @min(@as(usize, @intCast(par)), items.len / 32));
+            if (workers > 1) {
+                const Chunk = struct {
+                    items: []const std.json.Value,
+                    txs: []const primitives.BlockBody.TransactionData,
+                    start: usize,
+                    end: usize,
+                    failed: bool = false,
+
+                    fn run(raw: *anyopaque) void {
+                        const self: *@This() = @ptrCast(@alignCast(raw));
+                        var i = self.start;
+                        while (i < self.end) : (i += 1) {
+                            const dst = @constCast(self.txs[i].raw);
+                            rpc_parse.decodeHexDataInto(self.items[i], dst) catch {
+                                self.failed = true;
+                                return;
+                            };
+                            tx_encoding.requireCanonicalEnvelope(dst) catch {
+                                self.failed = true;
+                                return;
+                            };
+                        }
+                    }
+                };
+                var chunks: [max_chunks]Chunk = undefined;
+                var tasks: [max_chunks]executor_mod.Task = undefined;
+                var begin: usize = 0;
+                for (0..workers) |i| {
+                    const end = begin + (items.len - begin) / (workers - i);
+                    chunks[i] = .{
+                        .items = items,
+                        .txs = transactions,
+                        .start = begin,
+                        .end = end,
+                    };
+                    tasks[i] = .{ .ctx = @ptrCast(&chunks[i]), .run = Chunk.run };
+                    begin = end;
+                }
+                par_exec.runBatch(tasks[0..workers]);
+                for (chunks[0..workers]) |chunk| {
+                    if (chunk.failed) return error.InvalidParams;
+                }
+                return transactions;
+            }
+        }
+    }
+
+    for (items, 0..) |item, index| {
+        const dst = @constCast(transactions[index].raw);
+        try rpc_parse.decodeHexDataInto(item, dst);
+        tx_encoding.requireCanonicalEnvelope(dst) catch return error.InvalidParams;
     }
     return transactions;
 }
@@ -2159,6 +2366,7 @@ fn validateExpectedBlobVersionedHashes(
     };
     var expected_index: usize = 0;
     for (transactions) |transaction| {
+        if (transaction.raw.len == 0 or transaction.raw[0] != 0x03) continue;
         var decoded = tx_encoding.decodeEnvelope(allocator, transaction.raw) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => return error.EnvelopeDecodeFailed,

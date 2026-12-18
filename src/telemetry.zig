@@ -264,6 +264,12 @@ pub const NoopTelemetry = struct {
     pub inline fn currentBlockProfile() ?*BlockStageProfile {
         return null;
     }
+
+    pub inline fn suspendBlockProfile() ?*BlockStageProfile {
+        return null;
+    }
+
+    pub inline fn resumeBlockProfile(_: ?*BlockStageProfile) void {}
 };
 
 /// Injects an explicit monotonic clock for telemetry timestamps (e.g. `ManualClock`
@@ -401,6 +407,16 @@ pub inline fn elapsedNs(start: i128) u64 {
 pub inline fn currentBlockProfile() ?*BlockStageProfile {
     if (!isEnabled()) return null;
     return tls_active_block;
+}
+
+pub inline fn suspendBlockProfile() ?*BlockStageProfile {
+    const prev = tls_active_block;
+    tls_active_block = null;
+    return prev;
+}
+
+pub inline fn resumeBlockProfile(prev: ?*BlockStageProfile) void {
+    tls_active_block = prev;
 }
 
 pub const BlockScope = struct {

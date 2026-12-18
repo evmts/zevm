@@ -117,7 +117,7 @@ pub const bn254_add = struct {
 pub const bn254_mul = struct {
     pub const GAS = real_precompiles.bn254_mul.GAS;
     pub const BYZANTIUM_GAS = real_precompiles.bn254_mul.BYZANTIUM_GAS;
-    pub const execute = real_precompiles.bn254_mul.execute;
+    pub const execute = real_precompiles.executeBn254MulIstanbul;
     pub fn executeAtFork(
         allocator: std.mem.Allocator,
         input: []const u8,

@@ -45,6 +45,7 @@ const guillotine_mini = @import("guillotine_mini");
 const database = @import("../database/root.zig");
 const runtime_disk = @import("runtime_disk.zig");
 const runtime_full = if (zevm_build_options.light_only_wasm) struct {} else @import("runtime_full.zig");
+const parallel_exec = if (zevm_build_options.light_only_wasm) struct {} else @import("parallel_exec.zig");
 const prewarmer_mod = if (zevm_build_options.light_only_wasm) struct {} else @import("../prewarm/prewarmer.zig");
 const fork_header = @import("fork_header.zig");
 const fork_disk_cache = @import("fork_disk_cache.zig");
@@ -917,43 +918,88 @@ const RebaseAccessObserver = struct {
 // another request can see them. Nested runtime operations share the snapshot.
 const RuntimeMutex = struct {
     const SenderNonce = struct { sender: [20]u8, nonce: u64 };
-    inner: std.Thread.Mutex.Recursive = .init,
+    const invalid_tid: std.Thread.Id = std.math.maxInt(std.Thread.Id);
+
+    rw: std.Thread.RwLock = .{},
+    owner_tid: std.atomic.Value(std.Thread.Id) = .init(invalid_tid),
+    lock_count: usize = 0,
     observing: bool = false,
     chain_id: u64 = 0,
     coinbase: [20]u8 = undefined,
     gas_limit: u64 = 0,
     pool_before: std.AutoHashMapUnmanaged(SenderNonce, [32]u8) = .empty,
+
     pub fn lock(self: *RuntimeMutex) void {
-        self.inner.lock();
+        const tid = std.Thread.getCurrentId();
+        if (self.owner_tid.load(.monotonic) == tid) {
+            self.lock_count += 1;
+            return;
+        }
+        self.rw.lock();
+        self.owner_tid.store(tid, .monotonic);
+        self.lock_count = 1;
         self.begin();
     }
+
     pub fn tryLock(self: *RuntimeMutex) bool {
-        if (!self.inner.tryLock()) return false;
+        const tid = std.Thread.getCurrentId();
+        if (self.owner_tid.load(.monotonic) == tid) {
+            self.lock_count += 1;
+            return true;
+        }
+        if (!self.rw.tryLock()) return false;
+        self.owner_tid.store(tid, .monotonic);
+        self.lock_count = 1;
         self.begin();
         return true;
     }
+
+    pub fn lockShared(self: *RuntimeMutex) void {
+        if (self.owner_tid.load(.monotonic) == std.Thread.getCurrentId()) {
+            self.lock_count += 1;
+            return;
+        }
+        self.rw.lockShared();
+    }
+
+    pub fn unlockShared(self: *RuntimeMutex) void {
+        if (self.owner_tid.load(.monotonic) == std.Thread.getCurrentId()) {
+            self.lock_count -= 1;
+            return;
+        }
+        self.rw.unlockShared();
+    }
+
     fn begin(self: *RuntimeMutex) void {
         const rt: *NodeRuntime = @alignCast(@fieldParentPtr("runtime_mutex", self));
-        if (rt.event_hub == null or self.inner.lock_count != 1) return;
+        if (rt.event_hub == null or self.lock_count != 1) return;
         self.observing = true;
         self.chain_id = rt.chain_id;
         self.coinbase = rt.coinbase.bytes;
         self.gas_limit = rt.dev_runtime.config.block_gas_limit;
         for (rt.pool.items()) |tx| self.pool_before.put(rt.allocator, .{ .sender = tx.sender.bytes, .nonce = tx.nonce }, tx.hash) catch break;
     }
+
     pub fn unlock(self: *RuntimeMutex) void {
-        defer self.inner.unlock();
-        if (!self.observing or self.inner.lock_count != 1) return;
-        const rt: *NodeRuntime = @alignCast(@fieldParentPtr("runtime_mutex", self));
-        self.observing = false;
-        if (self.chain_id != rt.chain_id) rt.emitExEx(.{ .chain_id_changed = .{ .old_chain_id = self.chain_id, .new_chain_id = rt.chain_id } });
-        if (!std.mem.eql(u8, &self.coinbase, &rt.coinbase.bytes)) rt.emitExEx(.{ .coinbase_changed = .{ .old_coinbase = self.coinbase, .new_coinbase = rt.coinbase.bytes } });
-        if (self.gas_limit != rt.dev_runtime.config.block_gas_limit) rt.emitExEx(.{ .block_gas_limit_changed = .{ .old_gas_limit = self.gas_limit, .new_gas_limit = rt.dev_runtime.config.block_gas_limit } });
-        var it = self.pool_before.valueIterator();
-        while (it.next()) |hash| {
-            if (!rt.pool.hash_index.contains(hash.*)) rt.emitExEx(.{ .tx_pool_drop = .{ .tx_hash = hash.*, .reason = .dropped } });
+        if (self.lock_count > 1) {
+            self.lock_count -= 1;
+            return;
         }
-        self.pool_before.clearRetainingCapacity();
+        if (self.observing) {
+            const rt: *NodeRuntime = @alignCast(@fieldParentPtr("runtime_mutex", self));
+            self.observing = false;
+            if (self.chain_id != rt.chain_id) rt.emitExEx(.{ .chain_id_changed = .{ .old_chain_id = self.chain_id, .new_chain_id = rt.chain_id } });
+            if (!std.mem.eql(u8, &self.coinbase, &rt.coinbase.bytes)) rt.emitExEx(.{ .coinbase_changed = .{ .old_coinbase = self.coinbase, .new_coinbase = rt.coinbase.bytes } });
+            if (self.gas_limit != rt.dev_runtime.config.block_gas_limit) rt.emitExEx(.{ .block_gas_limit_changed = .{ .old_gas_limit = self.gas_limit, .new_gas_limit = rt.dev_runtime.config.block_gas_limit } });
+            var it = self.pool_before.valueIterator();
+            while (it.next()) |hash| {
+                if (!rt.pool.hash_index.contains(hash.*)) rt.emitExEx(.{ .tx_pool_drop = .{ .tx_hash = hash.*, .reason = .dropped } });
+            }
+            self.pool_before.clearRetainingCapacity();
+        }
+        self.lock_count = 0;
+        self.owner_tid.store(invalid_tid, .monotonic);
+        self.rw.unlock();
     }
 };
 pub const HistoricalTrace = struct {
@@ -1133,6 +1179,7 @@ pub const NodeRuntime = struct {
     snap_stats: if (full_node_enabled) SnapSyncStats else void = if (full_node_enabled) .{} else {},
     /// Bounded cache of serialized JSON for immutable blocks keyed by
     /// `(block_hash, requests_hash, full_txs, execution_api_timestamps)`.
+    block_json_cache_mutex: std.Thread.Mutex = .{},
     block_json_cache: BlockJsonCache = .{},
     /// Disk-backed mainnet full-node engine (`FlatDb` + `PathTrie` + `NativeFlatKv`),
     /// comptime-omitted from `zevm-light.wasm`.
@@ -3138,6 +3185,10 @@ pub const NodeRuntime = struct {
     fn hasExecutableState(self: *const NodeRuntime, block: primitives.Block.Block) bool {
         if (comptime full_node_enabled) {
             if (self.full) |host| {
+                if (host.node.chain.finalized) |fin| {
+                    if (block.header.number < fin.number) return false;
+                    if (block.header.number == fin.number and !std.mem.eql(u8, &block.hash, &fin.hash)) return false;
+                }
                 return host.node.flat.layers.contains(block.hash);
             }
         }
@@ -4860,6 +4911,30 @@ pub const NodeRuntime = struct {
         payload_block: primitives.Block.Block,
         requests_hash: ?[32]u8,
     ) anyerror!EnginePayloadImportResult {
+        return self.importEnginePayloadBlockWithOptions(payload_block, requests_hash, null);
+    }
+
+    /// Like `importEnginePayloadBlock`, for callers (such as Engine API JSON-RPC
+    /// `parseEngineNewPayload`) that just derived `payload_block.header.transactions_root`
+    /// directly from `payload_block.body.transactions`, avoiding a duplicate tx-trie pass.
+    pub fn importEnginePayloadBlockTrustedTxsRoot(
+        self: *NodeRuntime,
+        payload_block: primitives.Block.Block,
+        requests_hash: ?[32]u8,
+    ) anyerror!EnginePayloadImportResult {
+        return self.importEnginePayloadBlockWithOptions(
+            payload_block,
+            requests_hash,
+            payload_block.header.transactions_root,
+        );
+    }
+
+    fn importEnginePayloadBlockWithOptions(
+        self: *NodeRuntime,
+        payload_block: primitives.Block.Block,
+        requests_hash: ?[32]u8,
+        precomputed_transactions_root: ?[32]u8,
+    ) anyerror!EnginePayloadImportResult {
         var block = payload_block;
         var block_scope = telemetry.BlockScope.begin(.engine_new_payload, block.header.number);
         block_scope.attach();
@@ -5046,6 +5121,9 @@ pub const NodeRuntime = struct {
             PrewarmTarget{ .rt = self, .hints = &prewarm_hints }
         else {};
 
+        var pre_encoded = if (comptime full_node_enabled) runtime_full.PreEncodedStageBytes{} else {};
+        defer if (comptime full_node_enabled) pre_encoded.deinit(self.allocator);
+
         _ = materializeImportedBlock(
             self.allocator,
             sm,
@@ -5070,6 +5148,11 @@ pub const NodeRuntime = struct {
                     .{ .staged = &captured.receipts }
                 else
                     .{ .pending = &captured },
+                .pre_encoded_stage = if (comptime light_only_build or !full_node_enabled) {} else if (using_full)
+                    &pre_encoded
+                else
+                    null,
+                .precomputed_transactions_root = precomputed_transactions_root,
                 .precomputed_recent_hashes = precomputed_recent_hashes,
                 .prewarm_target = if (comptime light_only_build) {} else if (using_full) &prewarm_target else null,
                 .state_root_hook = if (comptime light_only_build) {} else if (comptime !full_node_enabled)
@@ -5112,6 +5195,7 @@ pub const NodeRuntime = struct {
                     captured.receipts,
                     full_hook_ctx.prune_empty,
                     if (comptime full_node_enabled) full_hook_ctx.takeLayer() else {},
+                    if (comptime full_node_enabled) &pre_encoded else null,
                 );
                 // Re-anchor `host.node.state_adapter` to canonical head for RPC reads.
                 // Receipts and logs are stored durably in `DiskChainStore` keyed by
@@ -5176,6 +5260,29 @@ pub const NodeRuntime = struct {
     /// nested ancestor resolution. Callers using `ForkchoiceRewindSession` must
     /// call `session.commit()` only after this returns `.valid`.
     pub fn setEngineCanonicalHeadDirect(self: *NodeRuntime, head_hash: [32]u8) !EnginePayloadImportResult {
+        return self.setEngineCanonicalHeadImpl(head_hash, .{});
+    }
+
+    pub fn setEngineCanonicalHeadWithFinality(
+        self: *NodeRuntime,
+        head_hash: [32]u8,
+        safe_hash: ?[32]u8,
+        finalized_hash: ?[32]u8,
+    ) !EnginePayloadImportResult {
+        const fin = self.ratchetFinalized(finalized_hash);
+        const safe = self.clampSafeToFinalized(safe_hash, fin);
+        return self.setEngineCanonicalHeadImpl(head_hash, if (comptime !light_only_build) .{
+            .apply = true,
+            .safe_hash = safe,
+            .finalized_hash = fin,
+        } else .{});
+    }
+
+    fn setEngineCanonicalHeadImpl(
+        self: *NodeRuntime,
+        head_hash: [32]u8,
+        finality: if (light_only_build) struct {} else runtime_full.PromoteFinality,
+    ) !EnginePayloadImportResult {
         const head_block = self.blockchain.getBlockLocal(head_hash) orelse
             (if (comptime !light_only_build) try runtime_full.ensureLocalBlock(self, head_hash) else null) orelse {
             return .{ .status = .syncing };
@@ -5195,10 +5302,13 @@ pub const NodeRuntime = struct {
 
         // Collect canonical-branch tx hashes BEFORE mutating state/blockchain
         // so an OOM here never leaves new state installed under the old head.
+        // Skip the walk completely when both mempool and subscription clients are empty.
         var pre_collected_mined_hashes = std.ArrayList([32]u8){};
         defer pre_collected_mined_hashes.deinit(self.allocator);
         var first_new_canonical: ?u64 = null;
-        if (!already_current) {
+        const need_pool_eviction = self.pool.pendingCount() + self.pool.queuedCount() > 0;
+        const need_sub_publish = self.rpc_subscriptions.hasClients();
+        if (!already_current and (need_pool_eviction or need_sub_publish)) {
             var cursor = self.blockchain.getBlockLocal(head_hash) orelse return error.ImportedBlockMissing;
             while (true) {
                 if (current_head_hash) |hash| {
@@ -5213,8 +5323,10 @@ pub const NodeRuntime = struct {
                     if (std.mem.eql(u8, &canon, &cursor.hash)) break;
                 }
                 first_new_canonical = cursor.header.number;
-                for (cursor.body.transactions) |tx| {
-                    try pre_collected_mined_hashes.append(self.allocator, tx_encoding.transactionHash(tx.raw));
+                if (need_pool_eviction) {
+                    for (cursor.body.transactions) |tx| {
+                        try pre_collected_mined_hashes.append(self.allocator, tx_encoding.transactionHash(tx.raw));
+                    }
                 }
                 if (cursor.header.number == 0) break;
                 cursor = self.blockchain.getBlockLocal(cursor.header.parent_hash) orelse
@@ -5240,6 +5352,7 @@ pub const NodeRuntime = struct {
                         head_block.header.number,
                         previous_head_hash,
                         previous_head_number,
+                        finality,
                     ) catch |err| {
                         if (previous_head_hash) |hash| {
                             self.blockchain.setCanonicalHead(hash) catch |rollback_err| {
@@ -5407,6 +5520,7 @@ pub const NodeRuntime = struct {
         head_hash: [32]u8,
         stop_hash: ?[32]u8,
     ) !void {
+        if (self.pool.items().len == 0) return;
         var mined_hashes = std.ArrayList([32]u8){};
         defer mined_hashes.deinit(self.allocator);
 
@@ -6206,6 +6320,10 @@ const MaterializeImportedBlockOptions = struct {
     continuous_account_trie: bool = false,
     /// Transfer execution output to the caller and leave the receipt and log indexes untouched.
     capture: ?engine_pending.CaptureTarget = null,
+    /// Optional pre-encoded stage bundle populated concurrently with state-root merkleization.
+    pre_encoded_stage: if (zevm_build_options.light_only_wasm or !NodeRuntime.full_node_enabled) void else ?*runtime_full.PreEncodedStageBytes = if (zevm_build_options.light_only_wasm or !NodeRuntime.full_node_enabled) {} else null,
+    /// Optional precomputed transactions root (from Engine payload reconstruction).
+    precomputed_transactions_root: ?[32]u8 = null,
     /// Optional pre-resolved 256 ancestor hashes (oldest-to-newest) from `DiskChainStore`.
     precomputed_recent_hashes: ?[]const [32]u8 = null,
     /// Optional advisory prewarmer target fired once txs are decoded & senders recovered.
@@ -6415,33 +6533,64 @@ fn materializeImportedBlock(
         if (import_pool) |pool| pool.executor() else null
     else
         null;
-    var prepared = try PreparedTransactions.init(
+    var prepared = try PreparedTransactions.decodeOnly(
         allocator,
         block,
         options.allow_impersonated_legacy,
-        hardfork,
-        recovery_exec,
     );
     defer prepared.deinit(allocator);
-    if (comptime !zevm_build_options.light_only_wasm and NodeRuntime.full_node_enabled) {
+
+    const will_run_parallel_evm = if (comptime !zevm_build_options.light_only_wasm and NodeRuntime.full_node_enabled) blk: {
         if (options.prewarm_target) |pt| {
-            if (prepared.inputs.len > 0) {
-                const envs = allocator.alloc(tx_encoding.DecodedEnvelope, prepared.inputs.len) catch null;
-                if (envs) |slice| {
-                    defer allocator.free(slice);
-                    for (prepared.inputs, 0..) |inp, i| slice[i] = inp.decoded;
-                    const sender_count = if (prepared.recovery_failure) |f| f.index else prepared.inputs.len;
-                    pt.hints.* = prewarmer_mod.extractPreparedHints(
-                        pt.rt.allocator,
-                        &block,
-                        slice,
-                        prepared.senders[0..sender_count],
-                    ) catch .{};
-                    runtime_full.prewarmBlock(pt.rt, pt.hints.asHints());
-                }
+            if (pt.rt.full) |host| {
+                break :blk prepared.decode_error == null and
+                    parallel_exec.canRunParallel(
+                        block.body.transactions.len,
+                        hardfork,
+                        options.backend,
+                        options.trace != null,
+                        options.pq_precompiles,
+                        host.exec.executor(),
+                    ) and
+                    parallel_exec.hasHeavyDecodedWork(prepared.inputs);
             }
         }
+        break :blk false;
+    } else false;
+
+    var streaming_opt: ?sender_recovery.StreamingRecovery = null;
+    defer if (streaming_opt) |*sr| sr.deinit(allocator);
+
+    const want_streaming = !will_run_parallel_evm and
+        options.trace == null and
+        prepared.inputs.len >= sender_recovery.StreamingRecovery.MIN_TXS and
+        recovery_exec != null and
+        recovery_exec.?.parallelism() > 1;
+    if (want_streaming) {
+        if (comptime !zevm_build_options.light_only_wasm and NodeRuntime.full_node_enabled) {
+            if (options.prewarm_target) |pt| runtime_full.stopPrewarm(pt.rt);
+        }
+        const warm_kv: ?@import("../platform/kv.zig").KvBackend = if (comptime !zevm_build_options.light_only_wasm and NodeRuntime.full_node_enabled)
+            if (options.prewarm_target) |pt| (if (pt.rt.full) |host| host.kv.backend() else null) else null
+        else
+            null;
+        streaming_opt = try sender_recovery.StreamingRecovery.init(
+            allocator,
+            prepared.inputs,
+            block.body.transactions,
+            hardfork,
+            prepared.senders[0..prepared.inputs.len],
+            warm_kv,
+        );
+        if (!streaming_opt.?.start(recovery_exec.?)) {
+            streaming_opt.?.deinit(allocator);
+            streaming_opt = null;
+        }
     }
+    if (streaming_opt == null) {
+        try prepared.recoverAll(allocator, hardfork, recovery_exec);
+    }
+
     const original_receipts = if (options.source_receipts) |source| source.getByBlockHash(block.hash) else null;
     const max_block_blob_gas: ?u64 = if (hardfork.isAtLeast(.CANCUN))
         blob_fee.blobParamsForFork(hardfork_config, hardfork, block.header.timestamp).max_blob_gas
@@ -6450,128 +6599,221 @@ fn materializeImportedBlock(
     var cumulative_gas_used: u64 = 0;
     var cumulative_blob_gas_used: u64 = 0;
     var next_log_index: u32 = 0;
-    for (block.body.transactions, 0..) |transaction_data, tx_index| {
-        const t_dec = if (active_prof != null) telemetry.nowNs() else 0;
-        if (prepared.decodeErrorAt(tx_index)) |err| return err;
-        const decoded = prepared.inputs[tx_index].decoded;
-        const impersonated_legacy = !prepared.inputs[tx_index].recover;
-        if (options.validate_tx_chain_id and !impersonated_legacy) {
-            if (tx_encoding.envelopeChainId(decoded)) |tx_chain_id| {
-                if (tx_chain_id != chain_id) return error.InvalidTransactionChainId;
+
+    var ran_parallel = false;
+    if (comptime !zevm_build_options.light_only_wasm and NodeRuntime.full_node_enabled) {
+        if (will_run_parallel_evm and prepared.recovery_failure == null) {
+            if (options.prewarm_target) |pt| {
+                if (pt.rt.full) |host| {
+                    const par_inputs = try allocator.alloc(parallel_exec.TxInput, block.body.transactions.len);
+                    defer allocator.free(par_inputs);
+                    for (block.body.transactions, 0..) |tx_data, i| {
+                        const decoded = prepared.inputs[i].decoded;
+                        const imp = !prepared.inputs[i].recover;
+                        const sender = if (imp) blk_s: {
+                            if (original_receipts) |orig| {
+                                if (i < orig.len) break :blk_s orig[i].sender;
+                            }
+                            break :blk_s block.header.beneficiary;
+                        } else prepared.senders[i];
+                        par_inputs[i] = .{
+                            .decoded = decoded,
+                            .tx = tx_encoding.envelopeToLegacyLikeTx(decoded),
+                            .sender = sender,
+                            .tx_hash = tx_encoding.transactionHash(tx_data.raw),
+                            .impersonated_legacy = imp,
+                        };
+                    }
+                    if (try parallel_exec.executeBlockParallel(
+                        allocator,
+                        sm,
+                        &adapter,
+                        &host.node.flat,
+                        host.exec.executor(),
+                        &host.parallel_pool,
+                        par_inputs,
+                        .{
+                            .block_hash = block.hash,
+                            .parent_hash = block.header.parent_hash,
+                            .block_number = block.header.number,
+                            .block_gas_limit = block.header.gas_limit,
+                            .max_block_blob_gas = max_block_blob_gas,
+                            .chain_id = chain_id,
+                            .validate_tx_chain_id = options.validate_tx_chain_id,
+                            .hardfork = hardfork,
+                            .block_ctx = block_ctx,
+                            .backend = options.backend,
+                            .reusable_evm = options.reusable_evm,
+                            .pq_precompiles = options.pq_precompiles,
+                            .record_touched = preserved_empty_accounts != null,
+                        },
+                        if (preserved_empty_accounts != null) &touched_accounts else null,
+                        &receipts,
+                    )) |par_res| {
+                        cumulative_gas_used = par_res.cumulative_gas_used;
+                        cumulative_blob_gas_used = par_res.cumulative_blob_gas_used;
+                        next_log_index = par_res.next_log_index;
+                        ran_parallel = true;
+                    }
+                }
             }
         }
-        const tx = tx_encoding.envelopeToLegacyLikeTx(decoded);
-        if (active_prof) |p| p.tx_decode_ns +|= telemetry.elapsedNs(t_dec);
+    }
 
-        if (prepared.recoveryErrorAt(tx_index)) |err| return err;
-        const sender = if (impersonated_legacy) sender: {
-            if (original_receipts) |original| {
-                if (tx_index < original.len) break :sender original[tx_index].sender;
-            }
-            break :sender block.header.beneficiary;
-        } else prepared.senders[tx_index];
-
-        const t_dec2 = if (active_prof != null) telemetry.nowNs() else 0;
-        const access_list = try processorAccessListFromEnvelope(allocator, tx_encoding.envelopeAccessList(decoded));
-        defer allocator.free(access_list);
-        const blob_versioned_hashes = try tx_encoding.envelopeBlobVersionedHashBytes(allocator, decoded);
-        defer if (blob_versioned_hashes) |hashes| allocator.free(hashes);
-        const canonical_tx_hash = tx_encoding.transactionHash(transaction_data.raw);
-        if (active_prof) |p| p.tx_decode_ns +|= telemetry.elapsedNs(t_dec2);
-        const remaining_block_gas = std.math.sub(u64, block.header.gas_limit, cumulative_gas_used) catch return error.BlockGasLimitExceeded;
-        const remaining_block_blob_gas: ?u64 = if (max_block_blob_gas) |max_blob|
-            std.math.sub(u64, max_blob, cumulative_blob_gas_used) catch return error.TooManyBlobs
-        else
-            null;
-
-        const trace_this = if (options.trace) |trace|
-            tx_index >= trace.first and tx_index <= trace.last
-        else
-            false;
-        var output: []u8 = &.{};
-        defer allocator.free(output);
-        if (trace_this) if (options.trace.?.prepare) |prepare| try prepare(options.trace.?.context, sm);
-        const inspector = if (trace_this) options.trace.?.begin(options.trace.?.context) else null;
-        var receipt = try tx_processor.processTransactionWithOptions(
-            allocator,
-            sm,
-            adapter.hostInterface(),
-            sender,
-            tx,
-            block_ctx,
-            .{
-                .backend = options.backend,
-                .inspector = inspector,
-                .capture_output = if (trace_this) &output else null,
-                .access_list = access_list,
-                .receipt_type = tx_encoding.envelopeReceiptType(decoded),
-                .max_fee_per_gas = tx_encoding.envelopeMaxFeePerGas(decoded),
-                .max_priority_fee_per_gas = tx_encoding.envelopeMaxPriorityFeePerGas(decoded),
-                .authorization_list = tx_encoding.envelopeAuthorizationList(decoded),
-                .blob_gas_used = tx_encoding.envelopeBlobGasUsed(decoded),
-                .blob_gas_price = if (tx_encoding.envelopeBlobGasUsed(decoded) != null) block_ctx.blob_base_fee else null,
-                .max_fee_per_blob_gas = tx_encoding.envelopeMaxFeePerBlobGas(decoded),
-                .blob_versioned_hashes = blob_versioned_hashes,
-                .hardfork_override = hardfork,
-                .remaining_block_gas = remaining_block_gas,
-                .remaining_block_blob_gas = remaining_block_blob_gas,
-                .canonical_tx_hash = canonical_tx_hash,
-                .touched_accounts = if (preserved_empty_accounts != null) &touched_accounts else null,
-                .reusable_evm = options.reusable_evm,
-                .pq_precompiles = options.pq_precompiles,
-            },
-        );
-        var receipt_owned = true;
-        errdefer if (receipt_owned) receipt.deinit(allocator);
-
-        if (trace_this) {
-            const trace = options.trace.?;
-            receipt.transaction_hash = canonical_tx_hash;
-            try trace.end(trace.context, tx, receipt, output);
-            if (tx_index == trace.last) {
-                const used = std.math.cast(u64, receipt.gas_used) orelse return error.GasOverflow;
-                receipt.deinit(allocator);
-                sm.commit();
-                committed = true;
-                local_scope.end(tx_index + 1, cumulative_gas_used +| used);
-                return .{ .transaction_count = tx_index + 1 };
+    if (!ran_parallel) {
+        if (streaming_opt == null) {
+            if (comptime !zevm_build_options.light_only_wasm and NodeRuntime.full_node_enabled) {
+                if (options.prewarm_target) |pt| {
+                    if (prepared.inputs.len > 0) {
+                        const envs = allocator.alloc(tx_encoding.DecodedEnvelope, prepared.inputs.len) catch null;
+                        if (envs) |slice| {
+                            defer allocator.free(slice);
+                            for (prepared.inputs, 0..) |inp, i| slice[i] = inp.decoded;
+                            const sender_count = if (prepared.recovery_failure) |f| f.index else prepared.inputs.len;
+                            pt.hints.* = prewarmer_mod.extractPreparedHints(
+                                pt.rt.allocator,
+                                &block,
+                                slice,
+                                prepared.senders[0..sender_count],
+                            ) catch .{};
+                            runtime_full.prewarmBlock(pt.rt, pt.hints.asHints());
+                        }
+                    }
+                }
             }
         }
-
-        if (hardfork.isBefore(.BYZANTIUM)) {
-            if (preserved_empty_accounts) |*accounts| {
-                try block_builder.pruneEmptyAccounts(allocator, sm, accounts, &touched_accounts);
+        for (block.body.transactions, 0..) |transaction_data, tx_index| {
+            const t_dec = if (active_prof != null) telemetry.nowNs() else 0;
+            if (prepared.decodeErrorAt(tx_index)) |err| return err;
+            const decoded = prepared.inputs[tx_index].decoded;
+            const impersonated_legacy = !prepared.inputs[tx_index].recover;
+            if (options.validate_tx_chain_id and !impersonated_legacy) {
+                if (tx_encoding.envelopeChainId(decoded)) |tx_chain_id| {
+                    if (tx_chain_id != chain_id) return error.InvalidTransactionChainId;
+                }
             }
-            receipt.root = if (!zevm_build_options.light_only_wasm and options.state_root_hook != null)
-                try options.state_root_hook.?.compute(options.state_root_hook.?.ctx, allocator, sm)
+            const tx = tx_encoding.envelopeToLegacyLikeTx(decoded);
+            if (active_prof) |p| p.tx_decode_ns +|= telemetry.elapsedNs(t_dec);
+
+            if (streaming_opt) |*sr| {
+                const t_wait = if (active_prof != null) telemetry.nowNs() else 0;
+                try sr.waitForTx(tx_index);
+                if (active_prof) |p| p.sig_recovery_ns +|= telemetry.elapsedNs(t_wait);
+            } else {
+                if (prepared.recoveryErrorAt(tx_index)) |err| return err;
+            }
+            const sender = if (impersonated_legacy) sender: {
+                if (original_receipts) |original| {
+                    if (tx_index < original.len) break :sender original[tx_index].sender;
+                }
+                break :sender block.header.beneficiary;
+            } else prepared.senders[tx_index];
+
+            const t_dec2 = if (active_prof != null) telemetry.nowNs() else 0;
+            const access_list = try processorAccessListFromEnvelope(allocator, tx_encoding.envelopeAccessList(decoded));
+            defer allocator.free(access_list);
+            const blob_versioned_hashes = try tx_encoding.envelopeBlobVersionedHashBytes(allocator, decoded);
+            defer if (blob_versioned_hashes) |hashes| allocator.free(hashes);
+            const canonical_tx_hash = if (streaming_opt) |*sr|
+                sr.tx_hashes[tx_index]
             else
-                try block_builder.computeStateRootWithCaches(allocator, sm, options.state_root_caches);
-            receipt.status = null;
-        }
+                tx_encoding.transactionHash(transaction_data.raw);
+            if (active_prof) |p| p.tx_decode_ns +|= telemetry.elapsedNs(t_dec2);
+            const remaining_block_gas = std.math.sub(u64, block.header.gas_limit, cumulative_gas_used) catch return error.BlockGasLimitExceeded;
+            const remaining_block_blob_gas: ?u64 = if (max_block_blob_gas) |max_blob|
+                std.math.sub(u64, max_blob, cumulative_blob_gas_used) catch return error.TooManyBlobs
+            else
+                null;
 
-        const gas_used = std.math.cast(u64, receipt.gas_used) orelse return error.GasOverflow;
-        cumulative_gas_used = std.math.add(u64, cumulative_gas_used, gas_used) catch return error.GasOverflow;
-        if (receipt.blob_gas_used) |tx_blob_gas| {
-            const tx_blob_gas_u64 = std.math.cast(u64, tx_blob_gas) orelse return error.TooManyBlobs;
-            cumulative_blob_gas_used = std.math.add(u64, cumulative_blob_gas_used, tx_blob_gas_u64) catch return error.TooManyBlobs;
-        }
-        receipt.transaction_hash = canonical_tx_hash;
-        receipt.transaction_index = @intCast(tx_index);
-        receipt.block_hash = block.hash;
-        receipt.block_number = block.header.number;
-        receipt.cumulative_gas_used = @as(u256, cumulative_gas_used);
+            const trace_this = if (options.trace) |trace|
+                tx_index >= trace.first and tx_index <= trace.last
+            else
+                false;
+            var output: []u8 = &.{};
+            defer allocator.free(output);
+            if (trace_this) if (options.trace.?.prepare) |prepare| try prepare(options.trace.?.context, sm);
+            const inspector = if (trace_this) options.trace.?.begin(options.trace.?.context) else null;
+            var receipt = try tx_processor.processTransactionWithOptions(
+                allocator,
+                sm,
+                adapter.hostInterface(),
+                sender,
+                tx,
+                block_ctx,
+                .{
+                    .backend = options.backend,
+                    .inspector = inspector,
+                    .capture_output = if (trace_this) &output else null,
+                    .access_list = access_list,
+                    .receipt_type = tx_encoding.envelopeReceiptType(decoded),
+                    .max_fee_per_gas = tx_encoding.envelopeMaxFeePerGas(decoded),
+                    .max_priority_fee_per_gas = tx_encoding.envelopeMaxPriorityFeePerGas(decoded),
+                    .authorization_list = tx_encoding.envelopeAuthorizationList(decoded),
+                    .blob_gas_used = tx_encoding.envelopeBlobGasUsed(decoded),
+                    .blob_gas_price = if (tx_encoding.envelopeBlobGasUsed(decoded) != null) block_ctx.blob_base_fee else null,
+                    .max_fee_per_blob_gas = tx_encoding.envelopeMaxFeePerBlobGas(decoded),
+                    .blob_versioned_hashes = blob_versioned_hashes,
+                    .hardfork_override = hardfork,
+                    .remaining_block_gas = remaining_block_gas,
+                    .remaining_block_blob_gas = remaining_block_blob_gas,
+                    .canonical_tx_hash = canonical_tx_hash,
+                    .touched_accounts = if (preserved_empty_accounts != null) &touched_accounts else null,
+                    .reusable_evm = options.reusable_evm,
+                    .pq_precompiles = options.pq_precompiles,
+                },
+            );
+            var receipt_owned = true;
+            errdefer if (receipt_owned) receipt.deinit(allocator);
 
-        const mutable_logs = @constCast(receipt.logs);
-        for (mutable_logs) |*event_log| {
-            event_log.block_number = block.header.number;
-            event_log.transaction_hash = receipt.transaction_hash;
-            event_log.transaction_index = receipt.transaction_index;
-            event_log.log_index = next_log_index;
-            next_log_index += 1;
-        }
+            if (trace_this) {
+                const trace = options.trace.?;
+                receipt.transaction_hash = canonical_tx_hash;
+                try trace.end(trace.context, tx, receipt, output);
+                if (tx_index == trace.last) {
+                    const used = std.math.cast(u64, receipt.gas_used) orelse return error.GasOverflow;
+                    receipt.deinit(allocator);
+                    sm.commit();
+                    committed = true;
+                    local_scope.end(tx_index + 1, cumulative_gas_used +| used);
+                    return .{ .transaction_count = tx_index + 1 };
+                }
+            }
 
-        try receipts.append(allocator, receipt);
-        receipt_owned = false;
+            if (hardfork.isBefore(.BYZANTIUM)) {
+                if (preserved_empty_accounts) |*accounts| {
+                    try block_builder.pruneEmptyAccounts(allocator, sm, accounts, &touched_accounts);
+                }
+                receipt.root = if (!zevm_build_options.light_only_wasm and options.state_root_hook != null)
+                    try options.state_root_hook.?.compute(options.state_root_hook.?.ctx, allocator, sm)
+                else
+                    try block_builder.computeStateRootWithCaches(allocator, sm, options.state_root_caches);
+                receipt.status = null;
+            }
+
+            const gas_used = std.math.cast(u64, receipt.gas_used) orelse return error.GasOverflow;
+            cumulative_gas_used = std.math.add(u64, cumulative_gas_used, gas_used) catch return error.GasOverflow;
+            if (receipt.blob_gas_used) |tx_blob_gas| {
+                const tx_blob_gas_u64 = std.math.cast(u64, tx_blob_gas) orelse return error.TooManyBlobs;
+                cumulative_blob_gas_used = std.math.add(u64, cumulative_blob_gas_used, tx_blob_gas_u64) catch return error.TooManyBlobs;
+            }
+            receipt.transaction_hash = canonical_tx_hash;
+            receipt.transaction_index = @intCast(tx_index);
+            receipt.block_hash = block.hash;
+            receipt.block_number = block.header.number;
+            receipt.cumulative_gas_used = @as(u256, cumulative_gas_used);
+
+            const mutable_logs = @constCast(receipt.logs);
+            for (mutable_logs) |*event_log| {
+                event_log.block_number = block.header.number;
+                event_log.transaction_hash = receipt.transaction_hash;
+                event_log.transaction_index = receipt.transaction_index;
+                event_log.log_index = next_log_index;
+                next_log_index += 1;
+            }
+
+            try receipts.append(allocator, receipt);
+            receipt_owned = false;
+        }
     }
 
     // EIP-4895 withdrawals and pre-Merge rewards settle before the Prague
@@ -6636,41 +6878,198 @@ fn materializeImportedBlock(
         return .{ .transaction_count = block.body.transactions.len };
     }
 
-    // End prewarming before using the pool for the two independent roots.
+    // Ensure any streaming recovery / prewarm advisory workers are drained
+    // before post-execution tasks reuse the advisory waitgroup.
+    if (streaming_opt) |*sr| sr.drain();
     if (comptime !zevm_build_options.light_only_wasm and NodeRuntime.full_node_enabled) {
         if (options.prewarm_target) |pt| runtime_full.stopPrewarm(pt.rt);
     }
 
-    var receipt_job = ReceiptCommitment{ .receipts = receipts.items };
-    const t_rcpt = if (active_prof != null) telemetry.nowNs() else 0;
-    try receipt_job.start(import_pool, allocator);
-    defer receipt_job.wait();
-    if (active_prof) |p| p.receipts_root_ns +|= telemetry.elapsedNs(t_rcpt);
+    var receipts_root: [32]u8 = undefined;
+    var logs_bloom: [256]u8 = undefined;
+    var state_root: [32]u8 = undefined;
 
-    const stor_before = if (active_prof) |p| p.storage_roots_ns else 0;
-    const t_sr = if (active_prof != null) telemetry.nowNs() else 0;
-    // Capture the result without returning on error. Join the receipt task
-    // before unwinding the checkpoint or freeing any borrowed receipt data.
-    const state_result = if (!zevm_build_options.light_only_wasm and options.state_root_hook != null)
-        options.state_root_hook.?.compute(options.state_root_hook.?.ctx, allocator, sm)
-    else if (options.continuous_account_trie)
-        block_builder.computeJournaledStateRoot(allocator, sm, options.state_root_caches, journal_marks)
-    else
-        block_builder.computeStateRootWithCaches(allocator, sm, options.state_root_caches);
-    if (active_prof) |p| {
-        const sr_total = telemetry.elapsedNs(t_sr);
-        const stor_delta = p.storage_roots_ns -| stor_before;
-        p.state_root_ns +|= sr_total -| stor_delta;
+    const parallel_post_exec = if (comptime !zevm_build_options.light_only_wasm and NodeRuntime.full_node_enabled) blk: {
+        if (receipts.items.len >= 32) {
+            if (options.prewarm_target) |pt| {
+                if (pt.rt.full) |host| {
+                    if (host.exec.executor().parallelism() > 1) break :blk host;
+                }
+            }
+        }
+        break :blk null;
+    } else null;
+
+    if (comptime !zevm_build_options.light_only_wasm and NodeRuntime.full_node_enabled) {
+        if (parallel_post_exec) |host| {
+            const exec = host.exec.executor();
+            // Compute receiptsRoot with full multi-core leaf parallelism (~0.1ms for 1,000 receipts)
+            // when the block has >= 128 receipts so thin-stateRoot blocks (e.g. 1,000 EOA transfers)
+            // never stall waiting for a single-threaded receipts trie worker.
+            const run_rcpt_root_upfront = receipts.items.len >= 128;
+            if (run_rcpt_root_upfront) {
+                const t_rcpt = if (active_prof != null) telemetry.nowNs() else 0;
+                receipts_root = try block_builder.computeReceiptsRootParallel(allocator, exec, receipts.items);
+                if (active_prof) |p| p.receipts_root_ns +|= telemetry.elapsedNs(t_rcpt);
+            }
+
+            const ReceiptsTask = struct {
+                alloc: std.mem.Allocator,
+                items: []const primitives.Receipt.Receipt,
+                compute_root: bool,
+                encode_disk: bool,
+                root: [32]u8 = undefined,
+                bloom: [256]u8 = undefined,
+                receipts_bytes: ?[]u8 = null,
+                err: ?anyerror = null,
+
+                fn run(raw: *anyopaque) void {
+                    const self: *@This() = @ptrCast(@alignCast(raw));
+                    if (self.compute_root) {
+                        self.root = block_builder.computeReceiptsRoot(self.alloc, self.items) catch |e| {
+                            self.err = e;
+                            return;
+                        };
+                    }
+                    self.bloom = block_builder.aggregateLogsBloom(self.items);
+                    if (self.encode_disk) {
+                        self.receipts_bytes = runtime_full.queries.encodeBlockReceipts(self.alloc, self.items) catch |e| {
+                            self.err = e;
+                            return;
+                        };
+                    }
+                }
+            };
+            const BodyTask = struct {
+                alloc: std.mem.Allocator,
+                blk: *const primitives.Block.Block,
+                header_rlp: ?[]u8 = null,
+                body_rlp: ?[]u8 = null,
+                err: ?anyerror = null,
+
+                fn run(raw: *anyopaque) void {
+                    const self: *@This() = @ptrCast(@alignCast(raw));
+                    self.header_rlp = primitives.BlockHeader.rlpEncode(&self.blk.header, self.alloc) catch |e| {
+                        self.err = e;
+                        return;
+                    };
+                    self.body_rlp = runtime_full.queries.encodeBlockBodyRlp(self.alloc, self.blk) catch |e| {
+                        self.err = e;
+                        return;
+                    };
+                }
+            };
+
+            const want_stage = options.pre_encoded_stage != null;
+            var rcpt_task = ReceiptsTask{
+                .alloc = host.allocator,
+                .items = receipts.items,
+                .compute_root = !run_rcpt_root_upfront,
+                .encode_disk = want_stage,
+            };
+            var body_task = BodyTask{
+                .alloc = host.allocator,
+                .blk = &block,
+            };
+            var active_tasks = false;
+            defer {
+                if (active_tasks) host.exec.executor().drain();
+                if (rcpt_task.receipts_bytes) |b| host.allocator.free(b);
+                if (body_task.header_rlp) |b| host.allocator.free(b);
+                if (body_task.body_rlp) |b| host.allocator.free(b);
+            }
+
+            const spawned_rcpt = exec.spawnAdvisory(.{ .ctx = @ptrCast(&rcpt_task), .run = ReceiptsTask.run });
+            const spawned_body = if (want_stage)
+                exec.spawnAdvisory(.{ .ctx = @ptrCast(&body_task), .run = BodyTask.run })
+            else
+                false;
+            active_tasks = spawned_rcpt or spawned_body;
+
+            const stor_before = if (active_prof) |p| p.storage_roots_ns else 0;
+            const t_sr = if (active_prof != null) telemetry.nowNs() else 0;
+            state_root = if (options.state_root_hook != null)
+                try options.state_root_hook.?.compute(options.state_root_hook.?.ctx, allocator, sm)
+            else if (options.continuous_account_trie)
+                try block_builder.computeJournaledStateRoot(allocator, sm, options.state_root_caches, journal_marks)
+            else
+                try block_builder.computeStateRootWithCaches(allocator, sm, options.state_root_caches);
+            if (active_prof) |p| {
+                const sr_total = telemetry.elapsedNs(t_sr);
+                const stor_delta = p.storage_roots_ns -| stor_before;
+                p.state_root_ns +|= sr_total -| stor_delta;
+            }
+
+            const t_rcpt_wait = if (active_prof != null) telemetry.nowNs() else 0;
+            if (!spawned_rcpt) ReceiptsTask.run(@ptrCast(&rcpt_task));
+            if (want_stage and !spawned_body) BodyTask.run(@ptrCast(&body_task));
+            if (active_tasks) {
+                exec.drain();
+                active_tasks = false;
+            }
+            if (active_prof) |p| p.receipts_root_ns +|= telemetry.elapsedNs(t_rcpt_wait);
+
+            if (rcpt_task.err) |e| return e;
+            if (body_task.err) |e| return e;
+            if (!run_rcpt_root_upfront) receipts_root = rcpt_task.root;
+            logs_bloom = rcpt_task.bloom;
+            if (options.pre_encoded_stage) |stage| {
+                stage.header_rlp = body_task.header_rlp;
+                body_task.header_rlp = null;
+                stage.body_rlp = body_task.body_rlp;
+                body_task.body_rlp = null;
+                stage.receipts_bytes = rcpt_task.receipts_bytes;
+                rcpt_task.receipts_bytes = null;
+            }
+        } else {
+            var receipt_job = ReceiptCommitment{ .receipts = receipts.items };
+            const t_rcpt = if (active_prof != null) telemetry.nowNs() else 0;
+            try receipt_job.start(import_pool, allocator);
+            defer receipt_job.wait();
+            if (active_prof) |p| p.receipts_root_ns +|= telemetry.elapsedNs(t_rcpt);
+
+            const stor_before = if (active_prof) |p| p.storage_roots_ns else 0;
+            const t_sr = if (active_prof != null) telemetry.nowNs() else 0;
+            const state_result = if (options.state_root_hook != null)
+                options.state_root_hook.?.compute(options.state_root_hook.?.ctx, allocator, sm)
+            else if (options.continuous_account_trie)
+                block_builder.computeJournaledStateRoot(allocator, sm, options.state_root_caches, journal_marks)
+            else
+                block_builder.computeStateRootWithCaches(allocator, sm, options.state_root_caches);
+            if (active_prof) |p| {
+                const sr_total = telemetry.elapsedNs(t_sr);
+                const stor_delta = p.storage_roots_ns -| stor_before;
+                p.state_root_ns +|= sr_total -| stor_delta;
+            }
+            const t_join = if (active_prof != null) telemetry.nowNs() else 0;
+            const commitment = try receipt_job.finish();
+            receipts_root = commitment.root;
+            logs_bloom = commitment.bloom;
+            if (active_prof) |p| p.receipts_root_ns +|= telemetry.elapsedNs(t_join);
+            state_root = try state_result;
+        }
+    } else {
+        const t_rcpt = if (active_prof != null) telemetry.nowNs() else 0;
+        receipts_root = try block_builder.computeReceiptsRoot(allocator, receipts.items);
+        logs_bloom = block_builder.aggregateLogsBloom(receipts.items);
+        if (active_prof) |p| p.receipts_root_ns +|= telemetry.elapsedNs(t_rcpt);
+
+        const stor_before = if (active_prof) |p| p.storage_roots_ns else 0;
+        const t_sr = if (active_prof != null) telemetry.nowNs() else 0;
+        state_root = if (!zevm_build_options.light_only_wasm and options.state_root_hook != null)
+            try options.state_root_hook.?.compute(options.state_root_hook.?.ctx, allocator, sm)
+        else if (options.continuous_account_trie)
+            try block_builder.computeJournaledStateRoot(allocator, sm, options.state_root_caches, journal_marks)
+        else
+            try block_builder.computeStateRootWithCaches(allocator, sm, options.state_root_caches);
+        if (active_prof) |p| {
+            const sr_total = telemetry.elapsedNs(t_sr);
+            const stor_delta = p.storage_roots_ns -| stor_before;
+            p.state_root_ns +|= sr_total -| stor_delta;
+        }
     }
-    // Charge only the non-overlapping tail to the receipt stage.
-    const t_join = if (active_prof != null) telemetry.nowNs() else 0;
-    const commitment = try receipt_job.finish();
-    const receipts_root = commitment.root;
-    const logs_bloom = commitment.bloom;
     stats.receipt_root_mismatch = !std.mem.eql(u8, &receipts_root, &block.header.receipts_root);
     stats.logs_bloom_mismatch = !std.mem.eql(u8, &logs_bloom, &block.header.logs_bloom);
-    if (active_prof) |p| p.receipts_root_ns +|= telemetry.elapsedNs(t_join);
-    const state_root = try state_result;
     stats.state_root_mismatch = !std.mem.eql(u8, &state_root, &block.header.state_root);
 
     const t_val = if (active_prof != null) telemetry.nowNs() else 0;
@@ -6683,6 +7082,7 @@ fn materializeImportedBlock(
             .hardfork_config = hardfork_config,
             .transaction_envelopes = block.body.transactions,
             .receipts = receipts.items,
+            .precomputed_transactions_root = options.precomputed_transactions_root,
             .precomputed_receipts_root = receipts_root,
             .precomputed_logs_bloom = logs_bloom,
             .withdrawals = block.body.withdrawals,
@@ -6751,12 +7151,10 @@ const PreparedTransactions = struct {
     decode_error: ?anyerror,
     recovery_failure: ?sender_recovery.Failure,
 
-    fn init(
+    fn decodeOnly(
         allocator: std.mem.Allocator,
         block: primitives.Block.Block,
         allow_impersonated_legacy: bool,
-        hardfork: primitives.Hardfork,
-        recovery_exec: ?@import("../platform/executor.zig").Executor,
     ) !PreparedTransactions {
         const transactions = block.body.transactions;
         const inputs = try allocator.alloc(sender_recovery.Input, transactions.len);
@@ -6782,23 +7180,32 @@ const PreparedTransactions = struct {
         }
         if (prof) |p| p.tx_decode_ns +|= telemetry.elapsedNs(t_dec);
 
-        const t_sig = if (prof != null) telemetry.nowNs() else 0;
-        const failure = sender_recovery.recoverSendersWithExecutor(
-            allocator,
-            inputs[0..decoded_count],
-            hardfork,
-            senders[0..decoded_count],
-            recovery_exec,
-        );
-        if (prof) |p| p.sig_recovery_ns +|= telemetry.elapsedNs(t_sig);
-        if (failure) |f| if (f.err == error.OutOfMemory) return error.OutOfMemory;
-
         return .{
             .inputs = inputs[0..decoded_count],
             .senders = senders,
             .decode_error = decode_error,
-            .recovery_failure = failure,
+            .recovery_failure = null,
         };
+    }
+
+    fn recoverAll(
+        self: *PreparedTransactions,
+        allocator: std.mem.Allocator,
+        hardfork: primitives.Hardfork,
+        recovery_exec: ?@import("../platform/executor.zig").Executor,
+    ) !void {
+        const prof = telemetry.currentBlockProfile();
+        const t_sig = if (prof != null) telemetry.nowNs() else 0;
+        const failure = sender_recovery.recoverSendersWithExecutor(
+            allocator,
+            self.inputs,
+            hardfork,
+            self.senders[0..self.inputs.len],
+            recovery_exec,
+        );
+        if (prof) |p| p.sig_recovery_ns +|= telemetry.elapsedNs(t_sig);
+        if (failure) |f| if (f.err == error.OutOfMemory) return error.OutOfMemory;
+        self.recovery_failure = failure;
     }
 
     fn deinit(self: *PreparedTransactions, allocator: std.mem.Allocator) void {

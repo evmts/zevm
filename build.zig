@@ -617,6 +617,13 @@ pub fn build(b: *std.Build) void {
     verify_rlp_step.dependOn(&run_rlp_tests_unit.step);
     verify_rlp_step.dependOn(&run_rlp_tests.step);
 
+    const test_precompiles_step = b.step("test-precompiles", "Run native precompile unit tests");
+    test_precompiles_step.dependOn(&run_precompiles_tests.step);
+
+    const test_lib_step = b.step("test-lib", "Run core zevm library and precompile unit tests");
+    test_lib_step.dependOn(&run_mod_tests.step);
+    test_lib_step.dependOn(&run_precompiles_tests.step);
+
     const test_step = b.step("test", "Run tests");
     if (test_filter == null) {
         test_step.dependOn(&run_test_graph_check.step);
@@ -649,6 +656,7 @@ pub fn build(b: *std.Build) void {
         }),
     });
 
+    if (!target.result.cpu.arch.isWasm()) external_verify_exe.stack_size = 32 * 1024 * 1024;
     linkRustSupport(external_verify_exe, target, rust_crypto);
     const run_external_verify = b.addRunArtifact(external_verify_exe);
     run_external_verify.step.dependOn(launch_policy_preflight_step);
@@ -752,6 +760,7 @@ pub fn build(b: *std.Build) void {
         .name = "blockchain-tests",
         .root_module = blockchain_tests_module,
     });
+    if (!target.result.cpu.arch.isWasm()) blockchain_tests.stack_size = 32 * 1024 * 1024;
     linkRustSupport(blockchain_tests, target, rust_crypto);
     const run_blockchain_tests = b.addRunArtifact(blockchain_tests);
     run_blockchain_tests.step.dependOn(launch_policy_preflight_step);
@@ -1963,6 +1972,7 @@ fn addZevmCli(
             },
         }),
     });
+    if (!target.result.cpu.arch.isWasm()) exe.stack_size = 32 * 1024 * 1024;
     if (want_lto) exe.want_lto = true;
     linkRustSupport(exe, target, modules.rust_crypto);
     return exe;

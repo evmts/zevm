@@ -202,6 +202,12 @@ pub const HostDatabase = struct {
     hot_code_gen: u64 = 1,
     hot_code_gens: [256]u64 = .{0} ** 256,
     hot_code: [256]CachedCode = undefined,
+    last_code_ptr: usize = 0,
+    last_code_len: usize = 0,
+    last_code_hash: [32]u8 = ZERO_CODE_HASH,
+    precompile_probed: bool = false,
+    precompile_accounts_mask: u32 = 0,
+    precompile_p256_account_present: bool = false,
 
     orig_accounts: std.AutoHashMapUnmanaged([20]u8, ?guillotine.Account) = .{},
     accounts: std.AutoHashMapUnmanaged([20]u8, ?guillotine.Account) = .{},
@@ -280,6 +286,55 @@ pub const HostDatabase = struct {
         self.hot_code_gens[idx] = self.hot_code_gen;
     }
 
+    pub inline fn hasPrecompileAccount(self: *const HostDatabase, address: [20]u8) bool {
+        if (!self.precompile_probed) return true;
+        if (address[18] == 0) {
+            if (address[19] < 32) {
+                return (self.precompile_accounts_mask & (@as(u32, 1) << @intCast(address[19]))) != 0;
+            }
+            return true;
+        }
+        if (address[18] == 0x01 and address[19] == 0x00) {
+            return self.precompile_p256_account_present;
+        }
+        return true;
+    }
+
+    inline fn notePrecompileAccount(self: *HostDatabase, address: [20]u8) void {
+        const hi = std.mem.readInt(u128, address[0..16], .big) |
+            @as(u128, std.mem.readInt(u16, address[16..18], .big));
+        if (hi != 0) return;
+        if (address[18] == 0 and address[19] < 32) {
+            self.precompile_accounts_mask |= @as(u32, 1) << @intCast(address[19]);
+        } else if (address[18] == 0x01 and address[19] == 0x00) {
+            self.precompile_p256_account_present = true;
+        }
+    }
+
+    /// Probes the four zero-allocation fast-builtin precompile addresses once
+    /// per heavy contract call so Guillotine's `executeFastBuiltinPrecompile`
+    /// can bypass nested frame creation when those addresses hold no account state.
+    pub fn probeFastPrecompiles(self: *HostDatabase, hardfork: primitives.Hardfork) void {
+        const host = self.host orelse return;
+        var mask: u32 = 0;
+        inline for ([_]u8{ 1, 2, 4 }) |id| {
+            var addr = [_]u8{0} ** 20;
+            addr[19] = id;
+            if (host.accountExists(.{ .bytes = addr })) {
+                mask |= @as(u32, 1) << id;
+            }
+        }
+        var p256_present = false;
+        if (hardfork.isAtLeast(.OSAKA)) {
+            var p256 = [_]u8{0} ** 20;
+            p256[18] = 0x01;
+            p256_present = host.accountExists(.{ .bytes = p256 });
+        }
+        self.precompile_accounts_mask = mask;
+        self.precompile_p256_account_present = p256_present;
+        self.precompile_probed = true;
+    }
+
     pub fn resetForTx(
         self: *HostDatabase,
         host: guillotine_mini.HostInterface,
@@ -292,6 +347,9 @@ pub const HostDatabase = struct {
         self.synthetic_zero_nonce_sender = null;
         self.oom_occurred = false;
         self.failure = null;
+        self.precompile_probed = false;
+        self.precompile_accounts_mask = 0;
+        self.precompile_p256_account_present = false;
         // Hashing `code` here cost one Keccak256 per transaction even though the
         // host usually holds the same code; `overrideCodeFor` hashes on demand.
         self.top_level_code_override = if (to) |target| blk: {
@@ -330,8 +388,7 @@ pub const HostDatabase = struct {
         const ovr = &(self.top_level_code_override orelse return null);
         if (!std.mem.eql(u8, &ovr.address, &address)) return null;
         const hash = ovr.code_hash orelse blk: {
-            var computed: [32]u8 = undefined;
-            std.crypto.hash.sha3.Keccak256.hash(ovr.code, &computed, .{});
+            const computed = primitives.Hash.keccak256(ovr.code);
             ovr.code_hash = computed;
             break :blk computed;
         };
@@ -343,15 +400,28 @@ pub const HostDatabase = struct {
     /// A `HostAdapter` host serves the hash from `ContractCache.getCodeHash`,
     /// which hashes each deployed code once and drops the entry whenever the
     /// code at `address` changes or reverts; other hosts hash every load.
+    fn cachedHostCodeHash(
+        self: *HostDatabase,
+        host: guillotine_mini.HostInterface,
+        address: primitives.Address,
+        code: []const u8,
+    ) [32]u8 {
+        const ptr = @intFromPtr(code.ptr);
+        if (ptr == self.last_code_ptr and code.len == self.last_code_len) return self.last_code_hash;
+        const hash = hostCodeHash(host, address, code);
+        self.last_code_ptr = ptr;
+        self.last_code_len = code.len;
+        self.last_code_hash = hash;
+        return hash;
+    }
+
     fn hostCodeHash(host: guillotine_mini.HostInterface, address: primitives.Address, code: []const u8) [32]u8 {
         std.debug.assert(code.len > 0);
         if (host_adapter.HostAdapter.fromHostInterface(host)) |adapter| {
             const contracts = &adapter.state.journaled_state.contract_cache;
             if (contracts.getCodeHash(address)) |hash| return hash;
         }
-        var hash: [32]u8 = undefined;
-        std.crypto.hash.sha3.Keccak256.hash(code, &hash, .{});
-        return hash;
+        return primitives.Hash.keccak256(code);
     }
 
     fn parseDelegationTarget(code: []const u8) ?primitives.Address {
@@ -375,11 +445,10 @@ pub const HostDatabase = struct {
                 if (parseDelegationTarget(code)) |target| delegated_address = target;
             }
             if (delegated_address == null) {
-                code_hash = if (!isEmptyCodeHash(known_code_hash)) known_code_hash else blk: {
-                    var computed: [32]u8 = undefined;
-                    std.crypto.hash.sha3.Keccak256.hash(code, &computed, .{});
-                    break :blk computed;
-                };
+                code_hash = if (!isEmptyCodeHash(known_code_hash))
+                    known_code_hash
+                else
+                    primitives.Hash.keccak256(code);
                 self.code_by_hash.put(self.allocator, code_hash, code) catch return self.noteOom();
                 self.rememberCode(address, code_hash, code);
             }
@@ -426,7 +495,7 @@ pub const HostDatabase = struct {
             }
         } else if (host.accountExists(addr)) {
             const code = host.getCode(addr);
-            const known_hash = if (code.len > 0) hostCodeHash(host, addr, code) else ZERO_CODE_HASH;
+            const known_hash = if (code.len > 0) self.cachedHostCodeHash(host, addr, code) else ZERO_CODE_HASH;
             loaded = try self.buildLoadedAccount(address, host.getBalance(addr), host.getNonce(addr), code, known_hash);
         } else if (try self.overrideCodeFor(address)) |hash| {
             if (self.top_level_code_override) |ovr| self.rememberCode(address, hash, ovr.code);
@@ -452,6 +521,7 @@ pub const HostDatabase = struct {
             self.undo_log.append(self.allocator, .{ .account = .{ .address = address, .prev = prev } }) catch return self.noteOom();
         }
         self.accounts.put(self.allocator, address, account) catch return self.noteOom();
+        self.notePrecompileAccount(address);
         self.invalidateHotCode(address);
         if (account.delegated_address == null and !isEmptyCodeHash(account.code_hash)) {
             if (self.code_by_hash.get(account.code_hash)) |bytes| {
@@ -826,8 +896,7 @@ pub const HostDatabase = struct {
     }
 
     pub fn set_code_and_slice(self: *HostDatabase, code: []const u8) Error!struct { hash: [32]u8, bytes: []const u8 } {
-        var hash: [32]u8 = undefined;
-        std.crypto.hash.sha3.Keccak256.hash(code, &hash, .{});
+        const hash = primitives.Hash.keccak256(code);
         if (self.code_by_hash.get(hash)) |existing| return .{ .hash = hash, .bytes = existing };
 
         const copy = self.code_arena.allocator().dupe(u8, code) catch return self.noteOom();
@@ -1071,8 +1140,8 @@ pub fn EvmTypeFor(comptime fork: CanonicalFork) type {
         .enable_keccak_cache = true,
         .tier_policy = .{
             .admission = .ski_rental_ticks,
-            .compile = if (builtin.is_test) .sync else .{ .background = 2 },
-            .async_ski_mult_x10 = 2,
+            .compile = .sync,
+            .ski_mult_x10 = 10,
             .min_code_bytes = 32,
             .enable_templates = true,
             .cache_capacity = 4096,
@@ -1305,6 +1374,9 @@ pub fn executeOnEvm(
 
     // Pre-warm EIP-2929 / EIP-3651 / EIP-2930 / EIP-7702 access lists.
     try preWarmAccessList(EvmT, hardfork, evm, request);
+    if (request.gas >= 250_000 and request.code.len > 0 and request.precompile_overrides.len == 0 and extra_precompile_overrides.len == 0) {
+        db.probeFastPrecompiles(hardfork);
+    }
 
     // Top-level CREATE: `tx_processor` already incremented `caller`'s nonce before
     // calling the backend (unless `skip_nonce_state_increment` was set on a 0-nonce

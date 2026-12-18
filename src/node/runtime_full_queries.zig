@@ -11,17 +11,137 @@ const flat_codec = @import("../flat/codec.zig");
 const pathtrie = @import("../pathtrie/root.zig");
 const tx_encoding = @import("../transaction_encoding.zig");
 
-/// RLP-encodes a block body `[transactions, ommers, withdrawals?]` from a
-/// `primitives.Block.Block` so `DiskChainStore` stores real canonical bodies.
+/// RLP-encodes a block body `[transactions, ommers, withdrawals?]` directly in
+/// a single pre-sized allocation (omitting header encoding and per-tx scratch
+/// allocations for post-Merge zero-ommer blocks).
 pub fn encodeBlockBodyRlp(allocator: std.mem.Allocator, block: *const primitives.Block.Block) ![]u8 {
-    const full = try primitives.Block.rlpEncode(block, allocator);
-    defer allocator.free(full);
+    if (block.body.ommers.len > 0) {
+        return primitives.BlockBody.rlpEncode(&block.body, allocator);
+    }
+    var txs_payload_len: usize = 0;
+    for (block.body.transactions) |tx| {
+        if (tx.raw.len > 0 and tx.raw[0] >= 0xc0) {
+            txs_payload_len += tx.raw.len;
+        } else {
+            txs_payload_len += rlpBytesItemLen(tx.raw);
+        }
+    }
+    const txs_item_len = rlpListHeaderLen(txs_payload_len) + txs_payload_len;
+    const ommers_item_len: usize = 1; // 0xc0 empty list
 
-    const outer = try parseRlpPrefix(full);
-    if (!outer.is_list or outer.end != full.len) return error.InvalidRlp;
-    const header_item = try parseRlpPrefix(full[outer.payload_start..outer.end]);
-    const body_payload = full[outer.payload_start + header_item.end .. outer.end];
-    return wrapRlpList(allocator, &.{body_payload});
+    var withdrawals_payload_len: usize = 0;
+    const withdrawals_item_len: usize = if (block.body.withdrawals) |ws| blk: {
+        for (ws) |w| {
+            const w_pl = rlpU64ItemLen(w.index) + rlpU64ItemLen(w.validator_index) + 21 + rlpU64ItemLen(w.amount);
+            withdrawals_payload_len += rlpListHeaderLen(w_pl) + w_pl;
+        }
+        break :blk rlpListHeaderLen(withdrawals_payload_len) + withdrawals_payload_len;
+    } else 0;
+
+    const body_payload_len = txs_item_len + ommers_item_len + withdrawals_item_len;
+    const total_len = rlpListHeaderLen(body_payload_len) + body_payload_len;
+    const out = try allocator.alloc(u8, total_len);
+    var pos: usize = 0;
+    writeRlpPrefix(out, &pos, 0xc0, body_payload_len);
+    writeRlpPrefix(out, &pos, 0xc0, txs_payload_len);
+    for (block.body.transactions) |tx| {
+        if (tx.raw.len > 0 and tx.raw[0] >= 0xc0) {
+            @memcpy(out[pos .. pos + tx.raw.len], tx.raw);
+            pos += tx.raw.len;
+        } else {
+            writeRlpBytesItem(out, &pos, tx.raw);
+        }
+    }
+    out[pos] = 0xc0; // empty ommers
+    pos += 1;
+    if (block.body.withdrawals) |ws| {
+        writeRlpPrefix(out, &pos, 0xc0, withdrawals_payload_len);
+        for (ws) |w| {
+            const w_pl = rlpU64ItemLen(w.index) + rlpU64ItemLen(w.validator_index) + 21 + rlpU64ItemLen(w.amount);
+            writeRlpPrefix(out, &pos, 0xc0, w_pl);
+            writeRlpU64Item(out, &pos, w.index);
+            writeRlpU64Item(out, &pos, w.validator_index);
+            out[pos] = 0x80 + 20;
+            pos += 1;
+            @memcpy(out[pos .. pos + 20], &w.address.bytes);
+            pos += 20;
+            writeRlpU64Item(out, &pos, w.amount);
+        }
+    }
+    std.debug.assert(pos == total_len);
+    return out;
+}
+
+inline fn rlpLenBytes(len: usize) usize {
+    var v = len;
+    var n: usize = 0;
+    while (v > 0) : (v >>= 8) n += 1;
+    return n;
+}
+
+inline fn rlpListHeaderLen(payload_len: usize) usize {
+    return if (payload_len < 56) 1 else 1 + rlpLenBytes(payload_len);
+}
+
+inline fn rlpBytesItemLen(data: []const u8) usize {
+    if (data.len == 1 and data[0] < 0x80) return 1;
+    return rlpListHeaderLen(data.len) + data.len;
+}
+
+inline fn rlpU64ItemLen(v: u64) usize {
+    if (v < 0x80) return 1;
+    var x = v;
+    var n: usize = 0;
+    while (x > 0) : (x >>= 8) n += 1;
+    return 1 + n;
+}
+
+fn writeRlpPrefix(out: []u8, pos: *usize, base: u8, len: usize) void {
+    if (len < 56) {
+        out[pos.*] = @intCast(base + len);
+        pos.* += 1;
+        return;
+    }
+    var be: [8]u8 = undefined;
+    std.mem.writeInt(u64, &be, @intCast(len), .big);
+    var skip: usize = 0;
+    while (skip < 7 and be[skip] == 0) : (skip += 1) {}
+    const ll = 8 - skip;
+    out[pos.*] = @intCast(base + 55 + ll);
+    @memcpy(out[pos.* + 1 .. pos.* + 1 + ll], be[skip..]);
+    pos.* += 1 + ll;
+}
+
+fn writeRlpBytesItem(out: []u8, pos: *usize, data: []const u8) void {
+    if (data.len == 1 and data[0] < 0x80) {
+        out[pos.*] = data[0];
+        pos.* += 1;
+        return;
+    }
+    writeRlpPrefix(out, pos, 0x80, data.len);
+    @memcpy(out[pos.* .. pos.* + data.len], data);
+    pos.* += data.len;
+}
+
+fn writeRlpU64Item(out: []u8, pos: *usize, v: u64) void {
+    if (v == 0) {
+        out[pos.*] = 0x80;
+        pos.* += 1;
+        return;
+    }
+    if (v < 0x80) {
+        out[pos.*] = @intCast(v);
+        pos.* += 1;
+        return;
+    }
+    var be: [8]u8 = undefined;
+    std.mem.writeInt(u64, &be, v, .big);
+    var skip: usize = 0;
+    while (skip < 7 and be[skip] == 0) : (skip += 1) {}
+    const n = 8 - skip;
+    out[pos.*] = @intCast(0x80 + n);
+    @memcpy(out[pos.* + 1 .. pos.* + 1 + n], be[skip..]);
+    pos.* += 1 + n;
 }
 
 /// Assembles a full RLP block `[header, transactions, ommers, withdrawals?]`
@@ -75,36 +195,40 @@ pub fn collectTxHashes(
 /// Decodes a canonical block from `DiskChainStore` by height without hydrating RAM.
 pub fn loadBlockByNumber(
     allocator: std.mem.Allocator,
-    chain: *chain_store.DiskChainStore,
+    chain: *const chain_store.DiskChainStore,
     number: u64,
 ) !?chain_import.DecodedBlock {
-    const hash = (try chain.getCanonicalHash(number)) orelse return null;
+    var scratch = std.ArrayList(u8){};
+    defer scratch.deinit(allocator);
+    const hash = (try chain.getCanonicalHashConst(number, &scratch, allocator)) orelse return null;
     return loadBlockByNumberAndHash(allocator, chain, number, hash);
 }
 
 /// Decodes any stored block (canonical or side-branch) by hash from `DiskChainStore`.
 pub fn loadBlockByHash(
     allocator: std.mem.Allocator,
-    chain: *chain_store.DiskChainStore,
+    chain: *const chain_store.DiskChainStore,
     hash: [32]u8,
 ) !?chain_import.DecodedBlock {
-    const number = (try chain.getBlockNumberByHash(hash)) orelse return null;
+    var scratch = std.ArrayList(u8){};
+    defer scratch.deinit(allocator);
+    const number = (try chain.getBlockNumberByHashConst(hash, &scratch, allocator)) orelse return null;
     return loadBlockByNumberAndHash(allocator, chain, number, hash);
 }
 
 pub fn loadBlockByNumberAndHash(
     allocator: std.mem.Allocator,
-    chain: *chain_store.DiskChainStore,
+    chain: *const chain_store.DiskChainStore,
     number: u64,
     hash: [32]u8,
 ) !?chain_import.DecodedBlock {
     var hdr = std.ArrayList(u8){};
     defer hdr.deinit(allocator);
-    if (!try chain.getHeader(number, hash, &hdr, allocator)) return null;
+    if (!try chain.getHeaderConst(number, hash, &hdr, allocator)) return null;
 
     var body = std.ArrayList(u8){};
     defer body.deinit(allocator);
-    if (!try chain.getBody(number, hash, &body, allocator)) return null;
+    if (!try chain.getBodyConst(number, hash, &body, allocator)) return null;
 
     const full_rlp = try assembleFullBlockRlp(allocator, hdr.items, body.items);
     defer allocator.free(full_rlp);

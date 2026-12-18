@@ -291,6 +291,14 @@ fn HashMemo(comptime K: type, comptime digest: fn (K) [32]u8) type {
             return self.capacity * @sizeOf(Entry);
         }
 
+        fn peek(self: *const @This(), key: K) ?[32]u8 {
+            if (self.entries.len == 0) return null;
+            const index = std.hash.Wyhash.hash(0, std.mem.asBytes(&key)) & (self.capacity - 1);
+            const entry = &self.entries[@intCast(index)];
+            if (entry.valid and std.meta.eql(entry.key, key)) return entry.hash;
+            return null;
+        }
+
         fn get(self: *@This(), allocator: std.mem.Allocator, key: K) [32]u8 {
             if (self.capacity == 0) return digest(key);
             if (self.entries.len == 0) {
@@ -358,6 +366,24 @@ pub const ReadCache = struct {
 
     pub fn accountHash(self: *ReadCache, address: [20]u8) [32]u8 {
         return self.addresses.get(self.storage.allocator, address);
+    }
+
+    /// Thread-safe, non-mutating account hash lookup (peeks memo, falls back to Keccak).
+    pub fn accountHashConst(self: *const ReadCache, address: [20]u8) [32]u8 {
+        return self.addresses.peek(address) orelse keys.accountHash(address);
+    }
+
+    /// Thread-safe, non-mutating storage slot hash lookup (peeks pages/memo, falls back to Keccak).
+    pub fn slotHashConst(self: *const ReadCache, slot: u256) [32]u8 {
+        if (slot < self.dense_limit) {
+            const index: usize = @intCast(slot);
+            if (self.pages[index / 1024]) |page| {
+                const entry = &page.hashes[index % 1024];
+                if (!std.mem.eql(u8, entry, &empty)) return entry.*;
+            }
+            return keys.slotHash(slot);
+        }
+        return self.slots.peek(slot) orelse keys.slotHash(slot);
     }
 
     pub fn slotHash(self: *ReadCache, slot: u256) [32]u8 {

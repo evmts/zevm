@@ -1442,17 +1442,22 @@ fn readRequestBodyInto(
 }
 
 fn readRequestBody(allocator: std.mem.Allocator, request: *std.http.Server.Request, max_request_body_bytes: usize) ![]u8 {
-    var reader_buffer: [4096]u8 = undefined;
+    var reader_buffer: [32 * 1024]u8 = undefined;
     const reader = try request.readerExpectContinue(&reader_buffer);
-
-    var request_body = std.ArrayList(u8).empty;
-    errdefer request_body.deinit(allocator);
 
     if (request.head.content_length) |cl| {
         if (cl <= max_request_body_bytes and request.head.transfer_encoding != .chunked) {
-            try request_body.ensureTotalCapacity(allocator, @intCast(cl));
+            const cl_usize: usize = @intCast(cl);
+            const out = try allocator.alloc(u8, cl_usize);
+            errdefer allocator.free(out);
+            try reader.readSliceAll(out);
+            _ = try reader.discardRemaining();
+            return out;
         }
     }
+
+    var request_body = std.ArrayList(u8).empty;
+    errdefer request_body.deinit(allocator);
 
     // Allow reading up to max + 1 bytes so a body of length == max_request_body_bytes
     // hits EOF cleanly instead of triggering StreamTooLong on the inclusive boundary.
@@ -1523,42 +1528,55 @@ fn scanJsonShapeWithLimit(body: []const u8, depth_limit: usize, value_limit: usi
     var max_depth: usize = 0;
     var value_count: usize = 0;
     var in_primitive = false;
-    var in_string = false;
-    var escaped = false;
     var root_is_array: ?bool = null;
     var top_level_separators: usize = 0;
     var top_level_has_element = false;
 
-    for (body, 0..) |byte, index| {
-        if (in_string) {
-            if (escaped) {
-                escaped = false;
-            } else if (byte == '\\') {
-                escaped = true;
-            } else if (byte == '"') {
-                in_string = false;
-                // A string followed by a colon is an object key.
-                const next = std.mem.trimStart(u8, body[index + 1 ..], " \t\r\n");
-                if (next.len == 0 or next[0] != ':') {
-                    value_count += 1;
-                    if (value_count > value_limit) break;
+    var index: usize = 0;
+    while (index < body.len) {
+        const byte = body[index];
+        if (byte == '"') {
+            in_primitive = false;
+            if (depth == 1) top_level_has_element = true;
+            index += 1;
+            // Fast scan past long hex strings (e.g., 1,000 raw transactions) without
+            // checking every byte in a scalar branch chain.
+            while (index < body.len) {
+                const special = std.mem.indexOfAnyPos(u8, body, index, "\"\\") orelse {
+                    index = body.len;
+                    break;
+                };
+                if (body[special] == '\\') {
+                    index = @min(body.len, special + 2);
+                    continue;
                 }
+                index = special + 1;
+                // A string followed by a colon is an object key, not a counted value.
+                var next_idx = index;
+                while (next_idx < body.len) : (next_idx += 1) {
+                    switch (body[next_idx]) {
+                        ' ', '\t', '\r', '\n' => continue,
+                        else => break,
+                    }
+                }
+                if (next_idx >= body.len or body[next_idx] != ':') {
+                    value_count += 1;
+                }
+                break;
             }
+            if (value_count > value_limit) break;
             continue;
         }
 
+        index += 1;
         const starts_primitive = switch (byte) {
-            '"', '[', '{', ']', '}', ':', ',', ' ', '\t', '\r', '\n' => false,
+            '[', '{', ']', '}', ':', ',', ' ', '\t', '\r', '\n' => false,
             else => true,
         };
         if (starts_primitive and !in_primitive) value_count += 1;
         in_primitive = starts_primitive;
 
         switch (byte) {
-            '"' => {
-                in_string = true;
-                if (depth == 1) top_level_has_element = true;
-            },
             '[', '{' => {
                 value_count += 1;
                 if (depth == 0 and root_is_array == null) root_is_array = byte == '[';
@@ -1592,6 +1610,73 @@ fn scanJsonShapeWithLimit(body: []const u8, depth_limit: usize, value_limit: usi
             top_level_separators + 1
         else
             0,
+    };
+}
+
+/// Arena-backed zero-copy JSON-RPC request/batch parser borrowing unescaped
+/// strings directly from `body` (which outlives the request arena).
+fn parseSingleOrBatchLeaky(
+    allocator: std.mem.Allocator,
+    body: []const u8,
+) !jsonrpc.envelope.RequestBatch.Kind {
+    const value = try std.json.parseFromSliceLeaky(std.json.Value, allocator, body, .{
+        .allocate = .alloc_if_needed,
+    });
+    return switch (value) {
+        .object => .{ .single = try parseRequestBorrowed(value) },
+        .array => |array| blk: {
+            if (array.items.len == 0) return error.InvalidRequest;
+            const requests = try allocator.alloc(jsonrpc.envelope.RequestEnvelope, array.items.len);
+            for (array.items, 0..) |item, i| {
+                requests[i] = parseRequestBorrowed(item) catch |err| switch (err) {
+                    error.InvalidRequest => .{
+                        .jsonrpc = "2.0",
+                        .id = null,
+                        .method = "",
+                        .params = null,
+                        .invalid = true,
+                    },
+                    else => return err,
+                };
+            }
+            break :blk .{ .batch = requests };
+        },
+        else => error.InvalidRequest,
+    };
+}
+
+fn parseRequestBorrowed(value: std.json.Value) !jsonrpc.envelope.RequestEnvelope {
+    if (value != .object) return error.InvalidRequest;
+    const obj = value.object;
+
+    const jsonrpc_value = obj.get("jsonrpc") orelse return error.InvalidRequest;
+    if (jsonrpc_value != .string or !std.mem.eql(u8, jsonrpc_value.string, "2.0")) {
+        return error.InvalidRequest;
+    }
+
+    const method_value = obj.get("method") orelse return error.InvalidRequest;
+    if (method_value != .string) return error.InvalidRequest;
+
+    const id_borrowed: ?jsonrpc.envelope.Id = if (obj.get("id")) |raw| switch (raw) {
+        .integer => |n| .{ .integer = n },
+        .string => |s| .{ .string = s },
+        .null => .null_value,
+        else => return error.InvalidRequest,
+    } else null;
+
+    const params_value = obj.get("params");
+    if (params_value) |raw| {
+        switch (raw) {
+            .array, .object => {},
+            else => return error.InvalidRequest,
+        }
+    }
+
+    return .{
+        .jsonrpc = jsonrpc_value.string,
+        .id = id_borrowed,
+        .method = method_value.string,
+        .params = params_value,
     };
 }
 
@@ -1652,7 +1737,7 @@ fn handlePostWithPolicyAllocators(
         return @as(?[]u8, try writeErrorResponse(out_allocator, req_alloc, null, jsonrpc.envelope.ErrorCode.INVALID_REQUEST, "Invalid Request"));
     }
 
-    const request_batch = jsonrpc.envelope.parseSingleOrBatch(req_alloc, body) catch |err| switch (err) {
+    const request_kind = parseSingleOrBatchLeaky(req_alloc, body) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.InvalidRequest => {
             if (record_metrics) recordRpcMetric("_invalid", jsonrpc.envelope.ErrorCode.INVALID_REQUEST, telemetry.elapsedNs(start_ns), 0, 0);
@@ -1684,7 +1769,7 @@ fn handlePostWithPolicyAllocators(
 
     const parse_ns: u64 = if (record_metrics) telemetry.elapsedNs(start_ns) else 0;
 
-    return switch (request_batch.kind) {
+    return switch (request_kind) {
         .single => |request| handleSingleRequest(out_allocator, req_alloc, request, handlers, policy, parse_ns),
         .batch => |batch| blk: {
             // The pre-parse scan already bounds this; keep the parsed count authoritative.

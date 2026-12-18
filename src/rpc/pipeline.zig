@@ -109,13 +109,13 @@ pub fn handleJsonRpcBytes(
         return try encodeErrorEnvelope(allocator, null, jsonrpc.envelope.ErrorCode.INVALID_REQUEST, "Invalid Request");
     }
 
-    const parsed = std.json.parseFromSlice(std.json.Value, scratch, body, .{}) catch |err| switch (err) {
+    const parsed_value = std.json.parseFromSliceLeaky(std.json.Value, scratch, body, .{ .allocate = .alloc_if_needed }) catch |err| switch (err) {
         // Running out of memory is not the client's fault; do not call valid JSON a parse error.
         error.OutOfMemory => return error.OutOfMemory,
         else => return try encodeErrorEnvelope(allocator, null, jsonrpc.envelope.ErrorCode.PARSE_ERROR, "Parse error"),
     };
 
-    switch (parsed.value) {
+    switch (parsed_value) {
         .object => |obj| {
             const response = try dispatchObject(scratch, obj, handlers, policy);
             if (response == null) return null;

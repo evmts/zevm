@@ -641,33 +641,29 @@ fn stageAccountsAndComputeRoot(
     dirty_entries: []const DirtyAccount,
     storage_roots: *const std.AutoHashMapUnmanaged([32]u8, [32]u8),
 ) ![32]u8 {
-    var acct_muts = std.ArrayListUnmanaged(path_trie.Mutation).empty;
-    var acct_rlps = std.ArrayListUnmanaged([]u8).empty;
-    defer {
-        for (acct_rlps.items) |r| allocator.free(r);
-        acct_rlps.deinit(allocator);
-        acct_muts.deinit(allocator);
-    }
+    var acct_muts = try std.ArrayListUnmanaged(path_trie.Mutation).initCapacity(allocator, dirty_entries.len);
+    defer acct_muts.deinit(allocator);
+    const rlp_bufs = try allocator.alloc([flat_codec.max_account_rlp_len]u8, dirty_entries.len);
+    defer allocator.free(rlp_bufs);
+    if (dirty_entries.len > 0) try layer.reserveAccounts(@intCast(dirty_entries.len));
 
-    for (dirty_entries) |entry| {
+    for (dirty_entries, 0..) |entry, i| {
         const addr = entry.addr;
         const ah = entry.account_hash;
         if (sm.isAccountDeleted(addr) and !hasOverlayWrites(sm, addr)) {
             try layer.putAccount(ah, null);
-            try acct_muts.append(allocator, .{ .key_hash = ah, .value = null });
+            acct_muts.appendAssumeCapacity(.{ .key_hash = ah, .value = null });
             continue;
         }
         const live = try buildAccountRecord(db, layer, parent_hash, sm, addr, ah, storage_roots.get(ah));
         if (prune_empty and live.isEmpty()) {
             try layer.putAccount(ah, null);
-            try acct_muts.append(allocator, .{ .key_hash = ah, .value = null });
+            acct_muts.appendAssumeCapacity(.{ .key_hash = ah, .value = null });
             continue;
         }
         try layer.putAccount(ah, live);
-        var full_buf: [flat_codec.max_account_rlp_len]u8 = undefined;
-        const full_rlp = try allocator.dupe(u8, flat_codec.encodeFullAccount(&full_buf, live));
-        try acct_rlps.append(allocator, full_rlp);
-        try acct_muts.append(allocator, .{ .key_hash = ah, .value = full_rlp });
+        const full_rlp = flat_codec.encodeFullAccount(&rlp_bufs[i], live);
+        acct_muts.appendAssumeCapacity(.{ .key_hash = ah, .value = full_rlp });
     }
 
     var acct_trie_store = LayerAccountTrieStore{

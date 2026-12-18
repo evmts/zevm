@@ -25,6 +25,7 @@ const block_builder = if (enabled) @import("../block_builder.zig") else struct {
 const blob_fee = if (enabled) @import("../blob_fee.zig") else struct {};
 const chain_import = if (enabled) @import("../chain_import.zig") else struct {};
 const state_manager = if (enabled) @import("state-manager") else struct {};
+const parallel_exec = if (enabled) @import("parallel_exec.zig") else struct {};
 pub const queries = if (enabled) @import("runtime_full_queries.zig") else struct {};
 pub const state_backend = if (enabled) @import("../fullnode/state_backend.zig") else struct {};
 
@@ -70,6 +71,7 @@ pub const FullNodeHost = if (enabled) struct {
     exec: *native_exec.NativeExecutor,
     node: fullnode.FullNode,
     staged_hashes: StagedHashes = .{},
+    parallel_pool: parallel_exec.WorkerPool,
     /// False only when a test simulates an unclean shutdown (`kill -9`, OOM,
     /// power loss): `deinit` then skips the final head flush.
     flush_on_close: bool = true,
@@ -116,6 +118,7 @@ pub const FullNodeHost = if (enabled) struct {
             .kv = kv_ptr,
             .exec = exec_ptr,
             .node = node,
+            .parallel_pool = parallel_exec.WorkerPool.init(allocator),
         };
         return host;
     }
@@ -126,6 +129,7 @@ pub const FullNodeHost = if (enabled) struct {
                 log.err(.startup, "fullnode_final_flush_failed error={s}", .{@errorName(err)});
             };
         }
+        self.parallel_pool.deinit();
         self.node.deinit();
         self.exec.deinit();
         self.allocator.destroy(self.exec);
@@ -269,6 +273,19 @@ pub const PreviewRootHookCtx = if (enabled) struct {
     }
 } else struct {};
 
+pub const PreEncodedStageBytes = struct {
+    header_rlp: ?[]u8 = null,
+    body_rlp: ?[]u8 = null,
+    receipts_bytes: ?[]u8 = null,
+
+    pub fn deinit(self: *PreEncodedStageBytes, allocator: std.mem.Allocator) void {
+        if (self.header_rlp) |b| allocator.free(b);
+        if (self.body_rlp) |b| allocator.free(b);
+        if (self.receipts_bytes) |b| allocator.free(b);
+        self.* = .{};
+    }
+};
+
 /// Commits a validated Engine/P2P block overlay as a non-canonical `BlockLayer`
 /// in `FlatDb.layers` and persists its RLP header/body and lossless receipts
 /// in `DiskChainStore`. Only promotion publishes transaction locations.
@@ -280,17 +297,32 @@ pub fn stageEngineBlock(
     receipts: []const primitives.Receipt.Receipt,
     prune_empty: bool,
     prepared_layer: if (enabled) ?flat_layer.BlockLayer else void,
+    pre_encoded: ?*const PreEncodedStageBytes,
 ) !void {
     if (comptime !enabled) return;
     var owned_layer = prepared_layer;
     errdefer if (owned_layer) |*l| l.deinit();
     const host = rt.full orelse return;
-    const header_rlp = try primitives.BlockHeader.rlpEncode(&block.header, rt.allocator);
-    defer rt.allocator.free(header_rlp);
-    const body_rlp = try queries.encodeBlockBodyRlp(rt.allocator, &block);
-    defer rt.allocator.free(body_rlp);
-    const receipts_bytes = try queries.encodeBlockReceipts(rt.allocator, receipts);
-    defer rt.allocator.free(receipts_bytes);
+    const header_rlp_owned: ?[]u8 = if (pre_encoded != null and pre_encoded.?.header_rlp != null)
+        null
+    else
+        try primitives.BlockHeader.rlpEncode(&block.header, rt.allocator);
+    defer if (header_rlp_owned) |b| rt.allocator.free(b);
+    const header_rlp = if (header_rlp_owned) |b| b else pre_encoded.?.header_rlp.?;
+
+    const body_rlp_owned: ?[]u8 = if (pre_encoded != null and pre_encoded.?.body_rlp != null)
+        null
+    else
+        try queries.encodeBlockBodyRlp(rt.allocator, &block);
+    defer if (body_rlp_owned) |b| rt.allocator.free(b);
+    const body_rlp = if (body_rlp_owned) |b| b else pre_encoded.?.body_rlp.?;
+
+    const receipts_bytes_owned: ?[]u8 = if (pre_encoded != null and pre_encoded.?.receipts_bytes != null)
+        null
+    else
+        try queries.encodeBlockReceipts(rt.allocator, receipts);
+    defer if (receipts_bytes_owned) |b| rt.allocator.free(b);
+    const receipts_bytes = if (receipts_bytes_owned) |b| b else pre_encoded.?.receipts_bytes.?;
     const parent_td: u256 = if (block.header.number > 0)
         (try host.node.chain.getTotalDifficulty(block.header.number - 1, parent_hash)) orelse 0
     else
@@ -305,6 +337,7 @@ pub fn stageEngineBlock(
         .canonical = false,
         .logs_bloom = block.header.logs_bloom,
         .total_difficulty = parent_td +| block.header.difficulty,
+        .tx_hashes = &.{},
     };
     // The execution loop has already hashed each canonical raw transaction
     // into its receipt. Copy only those hashes after a successful commit.
@@ -323,6 +356,12 @@ pub fn stageEngineBlock(
     host.staged_hashes.remember(&block, receipts);
 }
 
+pub const PromoteFinality = struct {
+    apply: bool = false,
+    safe_hash: ?[32]u8 = null,
+    finalized_hash: ?[32]u8 = null,
+};
+
 /// Switches `FullNode` canonical head atomically (both extension and reorgs),
 /// updates canonical pointers / `tx_index` / `log_blooms` in `DiskChainStore`,
 /// and re-attaches `rt.state` to the new tip with zero RAM hydration.
@@ -332,6 +371,7 @@ pub fn promoteEngineHead(
     head_number: u64,
     previous_head_hash: ?[32]u8,
     previous_head_number: u64,
+    finality: PromoteFinality,
 ) !void {
     if (comptime !enabled) return;
     const host = rt.full orelse return;
@@ -400,7 +440,9 @@ pub fn promoteEngineHead(
         }
     }
 
-    const next_safe: ?chain_store.BlockPointer = if (host.node.chain.safe) |s| blk: {
+    const next_safe: ?chain_store.BlockPointer = if (finality.apply)
+        resolveBlockPointer(rt, host, finality.safe_hash)
+    else if (host.node.chain.safe) |s| blk: {
         const safe_disconnected = if (common_ancestor_num) |ca|
             s.number > ca and (s.number > head_number or !std.mem.eql(u8, &s.hash, &head_hash))
         else
@@ -408,13 +450,18 @@ pub fn promoteEngineHead(
         break :blk if (safe_disconnected) host.node.chain.finalized else s;
     } else null;
 
+    const next_finalized: ?chain_store.BlockPointer = if (finality.apply)
+        resolveBlockPointer(rt, host, finality.finalized_hash)
+    else
+        host.node.chain.finalized;
+
     try host.node.chain.promoteCanonicalChain(
         rev_new.items,
         disconnected.items,
         if (previous_head_hash != null) old_canonical_max else null,
         .{ .number = head_number, .hash = head_hash },
         next_safe,
-        host.node.chain.finalized,
+        next_finalized,
         false,
     );
 
@@ -438,8 +485,11 @@ pub const ram_recent_window = rewind.ram_recent_window;
 pub const ram_block_retention_bound = rewind.ram_block_retention_bound;
 
 /// Persists `safe` and `finalized` forkchoice pointers in `DiskChainStore` and
-/// flushes `FlatDb` up to `finalized` so `LayerTree` stays shallow (O(1) reads
-/// and bounded RAM). `FullNodeHost.deinit` always runs a durable `fsync` flush.
+/// flushes finalized `FlatDb` layers in coalesced batches (every 16 finalized
+/// blocks, or immediately when a competing side branch exists) while
+/// `hasExecutableState` immediately enforces the finalized floor. Periodic
+/// durable `fsync` runs every 256 finalized blocks and unconditionally on
+/// `FullNodeHost.deinit`.
 pub fn syncFinalityHeads(
     rt: *runtime_mod.NodeRuntime,
     safe_hash: ?[32]u8,
@@ -450,21 +500,40 @@ pub fn syncFinalityHeads(
 
     const safe_ptr = resolveBlockPointer(rt, host, safe_hash);
     const fin_ptr = resolveBlockPointer(rt, host, finalized_hash);
-    const will_flush = finalized_hash != null and host.node.flat.layers.layers.contains(finalized_hash.?);
-    host.node.chain.setForkchoice(
-        .{ .number = host.node.head_number, .hash = host.node.head_hash },
-        safe_ptr,
-        fin_ptr,
-        false,
-    ) catch |err| {
-        log.warn(.startup, "fullnode_forkchoice_persist_failed error={s}", .{@errorName(err)});
-    };
+    const head_ptr = chain_store.BlockPointer{ .number = host.node.head_number, .hash = host.node.head_hash };
+    if (!forkchoiceMatches(host.node.chain.head, head_ptr) or
+        !optPointerEql(host.node.chain.safe, safe_ptr) or
+        !optPointerEql(host.node.chain.finalized, fin_ptr))
+    {
+        host.node.chain.setForkchoice(head_ptr, safe_ptr, fin_ptr, false) catch |err| {
+            log.warn(.startup, "fullnode_forkchoice_persist_failed error={s}", .{@errorName(err)});
+        };
+    }
 
-    if (will_flush) {
-        host.node.flat.flushTo(finalized_hash.?, true) catch |err| {
+    const fin_hash = finalized_hash orelse return;
+    const fin_node = host.node.flat.layers.layers.get(fin_hash) orelse return;
+    const layer_count = host.node.flat.layers.count();
+    const has_sibling_branch = std.mem.eql(u8, &fin_hash, &host.node.head_hash) and
+        layer_count > @as(usize, fin_node.layer_depth);
+    const batch_ready = fin_node.layer_depth >= 16 or layer_count >= 32;
+    if (batch_ready or has_sibling_branch) {
+        const persisted_gap = fin_node.block_number -| host.node.flat.persistedMarker().number;
+        const durable_checkpoint = persisted_gap >= 256;
+        host.node.flat.flushTo(fin_hash, durable_checkpoint) catch |err| {
             log.warn(.startup, "fullnode_finalized_flush_failed error={s}", .{@errorName(err)});
         };
     }
+}
+
+fn forkchoiceMatches(existing: ?chain_store.BlockPointer, target: chain_store.BlockPointer) bool {
+    const cur = existing orelse return false;
+    return cur.number == target.number and std.mem.eql(u8, &cur.hash, &target.hash);
+}
+
+fn optPointerEql(a: ?chain_store.BlockPointer, b: ?chain_store.BlockPointer) bool {
+    if (a == null and b == null) return true;
+    if (a == null or b == null) return false;
+    return a.?.number == b.?.number and std.mem.eql(u8, &a.?.hash, &b.?.hash);
 }
 
 /// Commits a locally mined block from `rt.state` into `FullNode` with real

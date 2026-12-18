@@ -8,6 +8,7 @@ const receipt_index_mod = @import("../../receipt_index.zig");
 const runtime = @import("../../node/runtime.zig");
 const runtime_full = @import("../../node/runtime_full.zig");
 const full_fallback = @import("full_chain_fallback.zig");
+const database = @import("../../database/root.zig");
 const rpc_parse = @import("../parse.zig");
 const txpool_handlers = @import("txpool.zig");
 
@@ -598,16 +599,15 @@ pub fn handleGetLogsRawJson(
         error.OutOfMemory => return error.OutOfMemory,
         else => return error.InvalidParams,
     };
-    const internal = if (shouldUseDiskLogs(ctx, filter))
-        full_fallback.getLogs(scratch_allocator, ctx.rt, filter) catch |err| switch (err) {
-            error.InvalidFilter => return error.InvalidParams,
-            else => return err,
-        }
-    else
-        block_queries.getLogs(scratch_allocator, ctx.blockchain, ctx.log_index, filter) catch |err| switch (err) {
-            error.InvalidFilter => return error.InvalidParams,
-            else => return err,
-        };
+    const include_ts = ctx.rt.execution_api_timestamps;
+    if (shouldUseDiskLogs(ctx, filter)) {
+        return streamDiskLogsRawJson(allocator, scratch_allocator, ctx, filter, include_ts);
+    }
+
+    const internal = block_queries.getLogs(scratch_allocator, ctx.blockchain, ctx.log_index, filter) catch |err| switch (err) {
+        error.InvalidFilter => return error.InvalidParams,
+        else => return err,
+    };
     if (internal.len > MAX_GET_LOGS_RESULTS) return error.InvalidParams;
 
     const est_bytes = internal.len *| 448 +| 2;
@@ -615,7 +615,6 @@ pub fn handleGetLogsRawJson(
     errdefer out.deinit();
     const w = &out.writer;
 
-    const include_ts = ctx.rt.execution_api_timestamps;
     var cached_hash: ?[32]u8 = null;
     var cached_ts: ?u64 = null;
 
@@ -642,6 +641,145 @@ pub fn handleGetLogsRawJson(
     }
     try w.writeByte(']');
     return out.toOwnedSlice();
+}
+
+fn streamDiskLogsRawJson(
+    allocator: std.mem.Allocator,
+    scratch_allocator: std.mem.Allocator,
+    ctx: *const BlockQueryContext,
+    filter: log_index_mod.LogFilter,
+    include_ts: bool,
+) ![]u8 {
+    var out = std.ArrayList(u8){};
+    errdefer out.deinit(allocator);
+    try out.ensureTotalCapacity(allocator, 4096);
+    out.appendAssumeCapacity('[');
+
+    const StreamCtx = struct {
+        allocator: std.mem.Allocator,
+        scratch: std.mem.Allocator,
+        query: *const BlockQueryContext,
+        out: *std.ArrayList(u8),
+        include_ts: bool,
+        count: usize = 0,
+        cached_hash: ?[32]u8 = null,
+        cached_ts: ?u64 = null,
+
+        fn onMatch(self: *@This(), raw: database.disk_codec.RawScannedLog) anyerror!bool {
+            if (self.count >= MAX_GET_LOGS_RESULTS) return error.TooManyLogs;
+            var block_ts: ?u64 = null;
+            if (self.include_ts) {
+                if (self.cached_hash) |prev| {
+                    if (std.mem.eql(u8, &prev, &raw.block_hash)) {
+                        block_ts = self.cached_ts;
+                    } else {
+                        self.cached_hash = raw.block_hash;
+                        self.cached_ts = try resolveBlockTimestampForLog(self.scratch, self.query, raw.block_hash);
+                        block_ts = self.cached_ts;
+                    }
+                } else {
+                    self.cached_hash = raw.block_hash;
+                    self.cached_ts = try resolveBlockTimestampForLog(self.scratch, self.query, raw.block_hash);
+                    block_ts = self.cached_ts;
+                }
+            }
+            try appendRawScannedLogJson(self.allocator, self.out, raw, self.count > 0, self.include_ts, block_ts);
+            self.count += 1;
+            return true;
+        }
+    };
+
+    var stream_ctx = StreamCtx{
+        .allocator = allocator,
+        .scratch = scratch_allocator,
+        .query = ctx,
+        .out = &out,
+        .include_ts = include_ts,
+    };
+    full_fallback.forEachMatchingLog(scratch_allocator, ctx.rt, filter, &stream_ctx, StreamCtx.onMatch) catch |err| switch (err) {
+        error.InvalidFilter, error.TooManyLogs => return error.InvalidParams,
+        else => return err,
+    };
+    try out.append(allocator, ']');
+    return out.toOwnedSlice(allocator);
+}
+
+fn appendRawScannedLogJson(
+    allocator: std.mem.Allocator,
+    out: *std.ArrayList(u8),
+    raw: database.disk_codec.RawScannedLog,
+    comma: bool,
+    include_ts: bool,
+    block_ts: ?u64,
+) !void {
+    // Upper bound for fixed fields + topics + hex data + optional timestamp.
+    const needed: usize = 420 + @as(usize, raw.topic_count) * 70 + raw.data.len * 2;
+    try out.ensureUnusedCapacity(allocator, needed);
+    if (comma) out.appendAssumeCapacity(',');
+    out.appendSliceAssumeCapacity(if (raw.removed) "{\"removed\":true,\"logIndex\":" else "{\"removed\":false,\"logIndex\":");
+    if (raw.log_index) |li| appendQuantityQuotedAssume(out, li) else out.appendSliceAssumeCapacity("null");
+    out.appendSliceAssumeCapacity(",\"transactionIndex\":");
+    appendQuantityQuotedAssume(out, raw.transaction_index);
+    out.appendSliceAssumeCapacity(",\"transactionHash\":\"0x");
+    appendHexLowerAssume(out, &raw.transaction_hash);
+    out.appendSliceAssumeCapacity("\",\"blockHash\":\"0x");
+    appendHexLowerAssume(out, &raw.block_hash);
+    out.appendSliceAssumeCapacity("\",\"blockNumber\":");
+    appendQuantityQuotedAssume(out, raw.block_number);
+    out.appendSliceAssumeCapacity(",\"address\":\"0x");
+    appendHexLowerAssume(out, &raw.address.bytes);
+    out.appendSliceAssumeCapacity("\",\"data\":\"0x");
+    appendHexLowerAssume(out, raw.data);
+    out.appendSliceAssumeCapacity("\",\"topics\":[");
+    var ti: u32 = 0;
+    while (ti < raw.topic_count) : (ti += 1) {
+        if (ti > 0) out.appendAssumeCapacity(',');
+        out.appendSliceAssumeCapacity("\"0x");
+        appendHexLowerAssume(out, raw.topics_bytes[ti * 32 ..][0..32]);
+        out.appendAssumeCapacity('"');
+    }
+    out.appendAssumeCapacity(']');
+    if (include_ts) {
+        out.appendSliceAssumeCapacity(",\"blockTimestamp\":");
+        if (block_ts) |ts| appendQuantityQuotedAssume(out, ts) else out.appendSliceAssumeCapacity("null");
+    }
+    out.appendAssumeCapacity('}');
+}
+
+inline fn appendHexLowerAssume(out: *std.ArrayList(u8), src: []const u8) void {
+    const start = out.items.len;
+    out.items.len = start + src.len * 2;
+    writeHexLower(out.items[start..], src);
+}
+
+inline fn appendQuantityQuotedAssume(out: *std.ArrayList(u8), value: anytype) void {
+    var buf: [68]u8 = undefined;
+    const text = formatQuantityQuoted(&buf, value);
+    out.appendSliceAssumeCapacity(text);
+}
+
+fn formatQuantityQuoted(buf: *[68]u8, value: anytype) []const u8 {
+    buf[0] = '"';
+    buf[1] = '0';
+    buf[2] = 'x';
+    if (value == 0) {
+        buf[3] = '0';
+        buf[4] = '"';
+        return buf[0..5];
+    }
+    const alphabet = "0123456789abcdef";
+    const T = @TypeOf(value);
+    const bits: usize = @bitSizeOf(T);
+    const digits: usize = (bits - @as(usize, @clz(value)) + 3) / 4;
+    var v = value;
+    var i: usize = digits;
+    while (i > 0) {
+        i -= 1;
+        buf[3 + i] = alphabet[@intCast(v & 0xf)];
+        v >>= 4;
+    }
+    buf[3 + digits] = '"';
+    return buf[0 .. 4 + digits];
 }
 
 fn resolveBlockTimestampForLog(
@@ -893,11 +1031,20 @@ fn addressValue(allocator: std.mem.Allocator, a: primitives.Address.Address) !st
     return .{ .string = out };
 }
 
-fn writeHexLower(out: []u8, src: []const u8) void {
+const hex_pair_table: [256][2]u8 = blk: {
     const alphabet = "0123456789abcdef";
+    var tbl: [256][2]u8 = undefined;
+    for (0..256) |i| {
+        tbl[i] = .{ alphabet[i >> 4], alphabet[i & 0x0f] };
+    }
+    break :blk tbl;
+};
+
+fn writeHexLower(out: []u8, src: []const u8) void {
     for (src, 0..) |byte, i| {
-        out[i * 2] = alphabet[(byte >> 4) & 0x0f];
-        out[i * 2 + 1] = alphabet[byte & 0x0f];
+        const pair = hex_pair_table[byte];
+        out[i * 2] = pair[0];
+        out[i * 2 + 1] = pair[1];
     }
 }
 
@@ -1035,8 +1182,12 @@ fn renderBlockRawJsonCached(
 ) ![]u8 {
     const req_hash = requestsHashForHeader(ctx.rt, block.hash, block.header.number, block.header.timestamp);
     const include_ts = ctx.rt.execution_api_timestamps;
-    if (ctx.rt.block_json_cache.get(block.hash, req_hash, full_txs, include_ts)) |cached| {
-        return try allocator.dupe(u8, cached);
+    {
+        ctx.rt.block_json_cache_mutex.lock();
+        defer ctx.rt.block_json_cache_mutex.unlock();
+        if (ctx.rt.block_json_cache.get(block.hash, req_hash, full_txs, include_ts)) |cached| {
+            return try allocator.dupe(u8, cached);
+        }
     }
 
     var scratch = std.heap.ArenaAllocator.init(allocator);
@@ -1059,7 +1210,11 @@ fn renderBlockRawJsonCached(
     const owned = try out.toOwnedSlice();
     errdefer allocator.free(owned);
 
-    try ctx.rt.block_json_cache.put(ctx.rt.allocator, block.hash, req_hash, full_txs, include_ts, owned);
+    {
+        ctx.rt.block_json_cache_mutex.lock();
+        defer ctx.rt.block_json_cache_mutex.unlock();
+        try ctx.rt.block_json_cache.put(ctx.rt.allocator, block.hash, req_hash, full_txs, include_ts, owned);
+    }
     return owned;
 }
 
@@ -1097,9 +1252,8 @@ fn writeBytesQuoted(w: *std.Io.Writer, bytes: []const u8) !void {
 }
 
 fn writeQuantityQuoted(w: *std.Io.Writer, value: anytype) !void {
-    var buf: [72]u8 = undefined;
-    const text = try std.fmt.bufPrint(&buf, "\"0x{x}\"", .{value});
-    try w.writeAll(text);
+    var buf: [68]u8 = undefined;
+    try w.writeAll(formatQuantityQuoted(&buf, value));
 }
 
 fn writeHashArrayJson(w: *std.Io.Writer, hashes: []const [32]u8) !void {

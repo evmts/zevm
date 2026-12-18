@@ -910,14 +910,47 @@ pub fn legacyChainId(tx: primitives.Transaction.LegacyTransaction) ?u64 {
     return null;
 }
 
-fn hashRlpHeader(hasher: *std.crypto.hash.sha3.Keccak256, base: u8, payload_len: usize) void {
+/// Stack-buffered Keccak-256 hasher that routes payloads <= 1 KiB (almost all
+/// signed transactions) through hardware-accelerated `primitives.Hash.keccak256`
+/// (ARM64 SHA3) and falls back seamlessly to streaming Keccak-256 for large txs.
+const FastKeccak = struct {
+    buf: [1024]u8 = undefined,
+    len: usize = 0,
+    fallback: ?std.crypto.hash.sha3.Keccak256 = null,
+
+    inline fn update(self: *FastKeccak, data: []const u8) void {
+        if (self.fallback) |*fb| {
+            fb.update(data);
+            return;
+        }
+        if (self.len + data.len <= self.buf.len) {
+            @memcpy(self.buf[self.len .. self.len + data.len], data);
+            self.len += data.len;
+            return;
+        }
+        var fb = std.crypto.hash.sha3.Keccak256.init(.{});
+        fb.update(self.buf[0..self.len]);
+        fb.update(data);
+        self.fallback = fb;
+    }
+
+    inline fn final(self: *FastKeccak, out: *[32]u8) void {
+        if (self.fallback) |*fb| {
+            fb.final(out);
+            return;
+        }
+        out.* = primitives.Hash.keccak256(self.buf[0..self.len]);
+    }
+};
+
+fn hashRlpHeader(hasher: *FastKeccak, base: u8, payload_len: usize) void {
     var buf: [1 + @sizeOf(usize)]u8 = undefined;
     var offset: usize = 0;
     writeRlpHeader(&buf, &offset, base, payload_len);
     hasher.update(buf[0..offset]);
 }
 
-fn hashRlpBytes(hasher: *std.crypto.hash.sha3.Keccak256, bytes: []const u8) void {
+fn hashRlpBytes(hasher: *FastKeccak, bytes: []const u8) void {
     if (bytes.len == 1 and bytes[0] < 0x80) {
         hasher.update(bytes);
         return;
@@ -926,7 +959,7 @@ fn hashRlpBytes(hasher: *std.crypto.hash.sha3.Keccak256, bytes: []const u8) void
     hasher.update(bytes);
 }
 
-fn hashRlpUint(comptime T: type, hasher: *std.crypto.hash.sha3.Keccak256, value: T) void {
+fn hashRlpUint(comptime T: type, hasher: *FastKeccak, value: T) void {
     var buf: [1 + @sizeOf(T)]u8 = undefined;
     var offset: usize = 0;
     writeRlpUint(T, &buf, &offset, value);
@@ -944,7 +977,7 @@ fn rlpAccessListPayloadLen(access_list: []const primitives.Transaction.AccessLis
 }
 
 fn hashRlpAccessList(
-    hasher: *std.crypto.hash.sha3.Keccak256,
+    hasher: *FastKeccak,
     access_list: []const primitives.Transaction.AccessListItem,
     payload_len: usize,
 ) void {
@@ -981,7 +1014,7 @@ fn rlpAuthorizationListPayloadLen(auth_list: []const primitives.Authorization.Au
 }
 
 fn hashRlpAuthorizationList(
-    hasher: *std.crypto.hash.sha3.Keccak256,
+    hasher: *FastKeccak,
     auth_list: []const primitives.Authorization.Authorization,
     payload_len: usize,
 ) void {
@@ -1014,7 +1047,7 @@ fn legacySigningHashForChainId(
         payload_len += rlpUintLen(u64, id) + 2;
     }
 
-    var hasher = std.crypto.hash.sha3.Keccak256.init(.{});
+    var hasher = FastKeccak{};
     hashRlpHeader(&hasher, 0xc0, payload_len);
     hashRlpUint(u64, &hasher, tx.nonce);
     hashRlpUint(u256, &hasher, tx.gas_price);
@@ -1122,7 +1155,7 @@ fn typedSigningHash(
     tx: anytype,
 ) ![32]u8 {
     _ = allocator;
-    var hasher = std.crypto.hash.sha3.Keccak256.init(.{});
+    var hasher = FastKeccak{};
     const type_prefix = [_]u8{tx_type};
     hasher.update(&type_prefix);
 

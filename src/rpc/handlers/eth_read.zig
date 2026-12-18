@@ -748,7 +748,7 @@ fn parseQuantityToU256(q: jsonrpc.types.Quantity) !u256 {
     return rpc_parse.parseQuantity(u256, q) catch return error.InvalidQuantity;
 }
 
-fn parseStorageSlotToU256(q: jsonrpc.types.Quantity) !u256 {
+pub fn parseStorageSlotToU256(q: jsonrpc.types.Quantity) !u256 {
     switch (q.value) {
         .string => |text| {
             if (rpc_parse.isHash32(text)) {

@@ -2073,3 +2073,114 @@ test "block backend receives all four Prague system calls even with no transacti
         try std.testing.expectEqual(@as(usize, 0), actual.execution_requests.len);
     }
 }
+
+test "ordered trie root matches Voltaire TrieHash across boundary counts and inline values" {
+    const allocator = std.testing.allocator;
+    const counts = [_]usize{ 0, 1, 2, 3, 15, 16, 17, 127, 128, 129, 255, 256, 257, 520 };
+    for (counts) |count| {
+        const txs = try allocator.alloc(primitives.BlockBody.TransactionData, count);
+        defer {
+            for (txs) |tx| allocator.free(tx.raw);
+            allocator.free(txs);
+        }
+        const keys = try allocator.alloc([]const u8, count);
+        defer {
+            for (keys) |k| allocator.free(k);
+            allocator.free(keys);
+        }
+        const vals = try allocator.alloc([]const u8, count);
+        defer allocator.free(vals);
+
+        for (0..count) |i| {
+            // Mix tiny values (<32B to exercise inline MPT nodes) and full-size values.
+            const len: usize = if (i % 3 == 0) 4 else 96;
+            const raw = try allocator.alloc(u8, len);
+            for (raw, 0..) |*b, j| b.* = @truncate((i * 31 + j * 17 + 5) & 0xff);
+            txs[i] = .{ .raw = raw };
+            keys[i] = try primitives.Rlp.encode(allocator, @as(u64, @intCast(i)));
+            vals[i] = raw;
+        }
+
+        const expected = if (count == 0)
+            primitives.BlockHeader.EMPTY_TRANSACTIONS_ROOT
+        else
+            try primitives.TrieHash.trie_root(allocator, keys, vals);
+        const got = try block_builder.computeRawTransactionsRoot(allocator, txs);
+        try std.testing.expectEqualSlices(u8, &expected, &got);
+
+        if (count >= 128 and !@import("builtin").single_threaded and !@import("builtin").target.cpu.arch.isWasm()) {
+            var pool: @import("platform/native/executor.zig").NativeExecutor = undefined;
+            try pool.init(allocator, 4);
+            defer pool.deinit();
+            const got_par = try block_builder.computeRawTransactionsRootParallel(allocator, pool.executor(), txs);
+            try std.testing.expectEqualSlices(u8, &expected, &got_par);
+        }
+    }
+
+    // Differential test for computeReceiptsRoot across empty, legacy, EIP-1559, and logged receipts.
+    var topics_buf = [_][32]u8{ [_]u8{0xaa} ** 32, [_]u8{0xbb} ** 32 };
+    var log_data = [_]u8{0x11} ** 64;
+    var sample_logs = [_]primitives.EventLog.EventLog{.{
+        .address = .{ .bytes = [_]u8{0x42} ** 20 },
+        .topics = &topics_buf,
+        .data = &log_data,
+        .block_number = 7,
+        .transaction_hash = [_]u8{0x01} ** 32,
+        .transaction_index = 0,
+        .log_index = 0,
+        .removed = false,
+    }};
+    for ([_]usize{ 0, 1, 2, 128, 129, 300 }) |count| {
+        const receipts = try allocator.alloc(primitives.Receipt.Receipt, count);
+        defer allocator.free(receipts);
+        const keys = try allocator.alloc([]const u8, count);
+        defer {
+            for (keys) |k| allocator.free(k);
+            allocator.free(keys);
+        }
+        const vals = try allocator.alloc([]const u8, count);
+        defer {
+            for (vals) |v| allocator.free(v);
+            allocator.free(vals);
+        }
+        for (0..count) |i| {
+            var bloom = [_]u8{0} ** 256;
+            if (i % 5 == 0) bloom[i % 256] = 0x04;
+            receipts[i] = .{
+                .transaction_hash = [_]u8{@truncate(i)} ** 32,
+                .transaction_index = @intCast(i),
+                .block_hash = [_]u8{0x02} ** 32,
+                .block_number = 7,
+                .sender = .{ .bytes = [_]u8{0x10} ** 20 },
+                .to = .{ .bytes = [_]u8{0x20} ** 20 },
+                .cumulative_gas_used = @as(u256, (i + 1) * 21_000),
+                .gas_used = 21_000,
+                .contract_address = null,
+                .logs = if (i % 5 == 0) &sample_logs else &.{},
+                .logs_bloom = bloom,
+                .status = .{ .success = (i % 7 != 0), .gas_used = 21_000 },
+                .root = null,
+                .effective_gas_price = 1_000_000_000,
+                .blob_gas_used = null,
+                .blob_gas_price = null,
+                .type = if (i % 2 == 0) .eip1559 else .legacy,
+            };
+            keys[i] = try primitives.Rlp.encode(allocator, @as(u64, @intCast(i)));
+            vals[i] = try block_builder.encodeReceiptEnvelope(allocator, receipts[i]);
+        }
+        const expected = if (count == 0)
+            primitives.BlockHeader.EMPTY_RECEIPTS_ROOT
+        else
+            try primitives.TrieHash.trie_root(allocator, keys, vals);
+        const got = try block_builder.computeReceiptsRoot(allocator, receipts);
+        try std.testing.expectEqualSlices(u8, &expected, &got);
+
+        if (count >= 128 and !@import("builtin").single_threaded and !@import("builtin").target.cpu.arch.isWasm()) {
+            var pool: @import("platform/native/executor.zig").NativeExecutor = undefined;
+            try pool.init(allocator, 4);
+            defer pool.deinit();
+            const got_par = try block_builder.computeReceiptsRootParallel(allocator, pool.executor(), receipts);
+            try std.testing.expectEqualSlices(u8, &expected, &got_par);
+        }
+    }
+}

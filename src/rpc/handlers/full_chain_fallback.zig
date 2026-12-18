@@ -6,6 +6,7 @@
 const std = @import("std");
 const primitives = @import("primitives");
 const block_queries = @import("../block_queries.zig");
+const database = @import("../../database/root.zig");
 const log_index_mod = @import("../../log_index.zig");
 const runtime = @import("../../node/runtime.zig");
 const runtime_full = @import("../../node/runtime_full.zig");
@@ -230,7 +231,75 @@ pub fn getBlockReceiptsByNumber(
     return getBlockReceiptsByHash(arena, rt, hash);
 }
 
-/// Scans `DiskChainStore` logs with O(1) 256-byte `.log_blooms` pre-filtering.
+/// Streams every matching log from `DiskChainStore` directly to `onMatch`
+/// without allocating intermediate `LogResponse`, topic, or data buffers.
+/// Thread-safe under a shared `runtime_mutex` lock.
+pub fn forEachMatchingLog(
+    arena: std.mem.Allocator,
+    rt: *runtime.NodeRuntime,
+    filter: log_index_mod.LogFilter,
+    ctx: anytype,
+    comptime onMatch: fn (@TypeOf(ctx), database.disk_codec.RawScannedLog) anyerror!bool,
+) !void {
+    if (comptime !runtime_full.enabled) return;
+    const host = rt.full orelse return;
+    if (filter.block_hash != null and (filter.from_block != null or filter.to_block != null)) {
+        return error.InvalidFilter;
+    }
+    var scratch = std.ArrayList(u8){};
+    var raw_receipts = std.ArrayList(u8){};
+    const chain = &host.node.chain;
+
+    const Adapter = struct {
+        filter: log_index_mod.LogFilter,
+        inner: @TypeOf(ctx),
+        stopped: bool = false,
+        fn onRaw(self: *@This(), raw: database.disk_codec.RawScannedLog) anyerror!bool {
+            if (!rawLogMatchesFilter(raw, self.filter)) return true;
+            const cont = try onMatch(self.inner, raw);
+            if (!cont) self.stopped = true;
+            return cont;
+        }
+    };
+    var adapter = Adapter{ .filter = filter, .inner = ctx };
+
+    if (filter.block_hash) |bh| {
+        const num = (try chain.getBlockNumberByHashConst(bh, &scratch, arena)) orelse return;
+        if (try chain.getReceiptsConst(num, bh, &raw_receipts, arena)) {
+            if (raw_receipts.items.len >= 4) {
+                database.disk_codec.scanReceiptLogs(raw_receipts.items, &adapter, Adapter.onRaw) catch |err| switch (err) {
+                    error.CorruptRecord => return,
+                    else => return err,
+                };
+            }
+        }
+        return;
+    }
+
+    const from = filter.from_block orelse 0;
+    const to = @min(filter.to_block orelse rt.head_block_number, rt.head_block_number);
+    if (from > to) return;
+
+    const compiled_bloom = try CompiledBloomFilter.init(arena, filter);
+    var n = from;
+    while (n <= to and !adapter.stopped) : (n += 1) {
+        if (try chain.getLogBloomConst(n, &scratch, arena)) |bloom| {
+            if (!compiled_bloom.matches(&bloom)) continue;
+        }
+        const hash = (try chain.getCanonicalHashConst(n, &scratch, arena)) orelse continue;
+        raw_receipts.clearRetainingCapacity();
+        if (!try chain.getReceiptsConst(n, hash, &raw_receipts, arena)) continue;
+        if (raw_receipts.items.len < 4) continue;
+        database.disk_codec.scanReceiptLogs(raw_receipts.items, &adapter, Adapter.onRaw) catch |err| switch (err) {
+            error.CorruptRecord => continue,
+            else => return err,
+        };
+    }
+}
+
+/// Scans `DiskChainStore` logs with O(1) precompiled 256-byte `.log_blooms`
+/// pre-filtering and zero-copy streaming receipt log decoding. Thread-safe
+/// under a shared `runtime_mutex` lock (never mutates `DiskChainStore.scratch`).
 pub fn getLogs(
     arena: std.mem.Allocator,
     rt: *runtime.NodeRuntime,
@@ -242,10 +311,15 @@ pub fn getLogs(
         return error.InvalidFilter;
     }
     var out = std.ArrayListUnmanaged(block_queries.LogResponse).empty;
+    var scratch = std.ArrayList(u8){};
+    var raw_receipts = std.ArrayList(u8){};
+    const chain = &host.node.chain;
 
     if (filter.block_hash) |bh| {
-        const receipts = (try runtime_full.queries.loadReceiptsByHash(arena, &host.node.chain, bh)) orelse return &.{};
-        try appendMatchingReceiptLogs(arena, receipts, filter, &out);
+        const num = (try chain.getBlockNumberByHashConst(bh, &scratch, arena)) orelse return &.{};
+        if (try chain.getReceiptsConst(num, bh, &raw_receipts, arena)) {
+            try scanRawReceiptsForLogs(arena, raw_receipts.items, filter, &out);
+        }
         return out.items;
     }
 
@@ -253,50 +327,71 @@ pub fn getLogs(
     const to = @min(filter.to_block orelse rt.head_block_number, rt.head_block_number);
     if (from > to) return &.{};
 
+    const compiled_bloom = try CompiledBloomFilter.init(arena, filter);
     var n = from;
     while (n <= to) : (n += 1) {
-        if (try host.node.chain.getLogBloom(n)) |bloom| {
-            if (!bloomMatchesFilter(&bloom, filter)) continue;
+        if (try chain.getLogBloomConst(n, &scratch, arena)) |bloom| {
+            if (!compiled_bloom.matches(&bloom)) continue;
         }
-        const hash = (try host.node.chain.getCanonicalHash(n)) orelse continue;
-        const receipts = (try runtime_full.queries.loadReceiptsByHash(arena, &host.node.chain, hash)) orelse continue;
-        try appendMatchingReceiptLogs(arena, receipts, filter, &out);
+        const hash = (try chain.getCanonicalHashConst(n, &scratch, arena)) orelse continue;
+        raw_receipts.clearRetainingCapacity();
+        if (!try chain.getReceiptsConst(n, hash, &raw_receipts, arena)) continue;
+        try scanRawReceiptsForLogs(arena, raw_receipts.items, filter, &out);
         if (out.items.len > max_disk_logs) break;
     }
     return out.items;
 }
 
-fn appendMatchingReceiptLogs(
+const LogScanCtx = struct {
     arena: std.mem.Allocator,
-    receipts: []const primitives.Receipt.Receipt,
+    filter: log_index_mod.LogFilter,
+    out: *std.ArrayListUnmanaged(block_queries.LogResponse),
+};
+
+fn scanRawReceiptsForLogs(
+    arena: std.mem.Allocator,
+    bytes: []const u8,
     filter: log_index_mod.LogFilter,
     out: *std.ArrayListUnmanaged(block_queries.LogResponse),
 ) !void {
-    for (receipts) |receipt| {
-        for (receipt.logs) |ev| {
-            if (!logMatchesFilter(ev, filter)) continue;
-            try out.append(arena, .{
-                .address = ev.address,
-                .topics = ev.topics,
-                .data = ev.data,
-                .blockNumber = ev.block_number orelse receipt.block_number,
-                .blockHash = receipt.block_hash,
-                .transactionHash = ev.transaction_hash orelse receipt.transaction_hash,
-                .transactionIndex = ev.transaction_index orelse receipt.transaction_index,
-                .logIndex = ev.log_index,
-                .removed = ev.removed,
-            });
-            if (out.items.len > max_disk_logs) return;
-        }
-    }
+    if (bytes.len < 4) return;
+    var ctx = LogScanCtx{ .arena = arena, .filter = filter, .out = out };
+    database.disk_codec.scanReceiptLogs(bytes, &ctx, onScannedLog) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => return,
+    };
 }
 
-fn logMatchesFilter(ev: primitives.EventLog.EventLog, filter: log_index_mod.LogFilter) bool {
+fn onScannedLog(ctx: *LogScanCtx, raw: database.disk_codec.RawScannedLog) anyerror!bool {
+    if (!rawLogMatchesFilter(raw, ctx.filter)) return true;
+    const topics: []const [32]u8 = if (raw.topic_count > 0) blk: {
+        const dst = try ctx.arena.alloc([32]u8, raw.topic_count);
+        for (0..raw.topic_count) |i| {
+            dst[i] = raw.topics_bytes[i * 32 ..][0..32].*;
+        }
+        break :blk dst;
+    } else &.{};
+    const data: []const u8 = if (raw.data.len > 0) try ctx.arena.dupe(u8, raw.data) else &.{};
+    try ctx.out.append(ctx.arena, .{
+        .address = raw.address,
+        .topics = topics,
+        .data = data,
+        .blockNumber = raw.block_number,
+        .blockHash = raw.block_hash,
+        .transactionHash = raw.transaction_hash,
+        .transactionIndex = raw.transaction_index,
+        .logIndex = raw.log_index,
+        .removed = raw.removed,
+    });
+    return ctx.out.items.len <= max_disk_logs;
+}
+
+fn rawLogMatchesFilter(raw: database.disk_codec.RawScannedLog, filter: log_index_mod.LogFilter) bool {
     if (filter.addresses) |addrs| {
         if (addrs.len > 0) {
             var matched = false;
             for (addrs) |a| {
-                if (std.mem.eql(u8, &a.bytes, &ev.address.bytes)) {
+                if (std.mem.eql(u8, &a.bytes, &raw.address.bytes)) {
                     matched = true;
                     break;
                 }
@@ -308,10 +403,11 @@ fn logMatchesFilter(ev: primitives.EventLog.EventLog, filter: log_index_mod.LogF
         for (topic_slots, 0..) |maybe_set, idx| {
             const allowed = maybe_set orelse continue;
             if (allowed.len == 0) continue;
-            if (idx >= ev.topics.len) return false;
+            if (idx >= raw.topic_count) return false;
+            const raw_topic = raw.topics_bytes[idx * 32 ..][0..32];
             var matched = false;
             for (allowed) |t| {
-                if (std.mem.eql(u8, &t, &ev.topics[idx])) {
+                if (std.mem.eql(u8, &t, raw_topic)) {
                     matched = true;
                     break;
                 }
@@ -321,6 +417,80 @@ fn logMatchesFilter(ev: primitives.EventLog.EventLog, filter: log_index_mod.LogF
     }
     return true;
 }
+
+const BloomTriple = struct {
+    idx: [3]u8,
+    mask: [3]u8,
+
+    fn fromBytes(input: []const u8) BloomTriple {
+        const digest = primitives.Hash.keccak256(input);
+        var out: BloomTriple = undefined;
+        inline for (0..3) |k| {
+            const bit: u11 = @truncate((@as(u16, digest[k * 2]) << 8) | digest[k * 2 + 1]);
+            out.idx[k] = @intCast(255 - (bit >> 3));
+            out.mask[k] = @as(u8, 1) << @as(u3, @truncate(bit & 7));
+        }
+        return out;
+    }
+
+    inline fn matches(self: BloomTriple, bloom: *const [256]u8) bool {
+        return (bloom[self.idx[0]] & self.mask[0]) != 0 and
+            (bloom[self.idx[1]] & self.mask[1]) != 0 and
+            (bloom[self.idx[2]] & self.mask[2]) != 0;
+    }
+};
+
+const CompiledBloomFilter = struct {
+    addresses: []const BloomTriple = &.{},
+    topics: [4][]const BloomTriple = .{ &.{}, &.{}, &.{}, &.{} },
+
+    fn init(arena: std.mem.Allocator, filter: log_index_mod.LogFilter) !CompiledBloomFilter {
+        var out = CompiledBloomFilter{};
+        if (filter.addresses) |addrs| {
+            if (addrs.len > 0) {
+                const list = try arena.alloc(BloomTriple, addrs.len);
+                for (addrs, list) |a, *dst| dst.* = BloomTriple.fromBytes(&a.bytes);
+                out.addresses = list;
+            }
+        }
+        if (filter.topics) |slots| {
+            const n = @min(slots.len, 4);
+            for (0..n) |i| {
+                const allowed = slots[i] orelse continue;
+                if (allowed.len == 0) continue;
+                const list = try arena.alloc(BloomTriple, allowed.len);
+                for (allowed, list) |t, *dst| dst.* = BloomTriple.fromBytes(&t);
+                out.topics[i] = list;
+            }
+        }
+        return out;
+    }
+
+    fn matches(self: *const CompiledBloomFilter, bloom: *const [256]u8) bool {
+        if (self.addresses.len > 0) {
+            var any = false;
+            for (self.addresses) |tr| {
+                if (tr.matches(bloom)) {
+                    any = true;
+                    break;
+                }
+            }
+            if (!any) return false;
+        }
+        for (self.topics) |slot_list| {
+            if (slot_list.len == 0) continue;
+            var any = false;
+            for (slot_list) |tr| {
+                if (tr.matches(bloom)) {
+                    any = true;
+                    break;
+                }
+            }
+            if (!any) return false;
+        }
+        return true;
+    }
+};
 
 /// Checks whether a 256-byte Ethereum LogsBloom may contain logs matching `filter`.
 pub fn bloomMatchesFilter(bloom: *const [256]u8, filter: log_index_mod.LogFilter) bool {

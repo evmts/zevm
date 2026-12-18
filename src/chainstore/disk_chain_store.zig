@@ -189,54 +189,62 @@ pub const DiskChainStore = struct {
         defer arena_state.deinit();
         const arena = arena_state.allocator();
 
-        var ops = std.ArrayListUnmanaged(kv_mod.Op).empty;
+        var total_tx_puts: usize = 0;
+        for (new_canonical) |blk| total_tx_puts += blk.tx_hashes.len;
+        const orphan_count: usize = if (old_head_number) |old_max|
+            if (old_max > new_head.number) @intCast(old_max - new_head.number) else 0
+        else
+            0;
+        const estimated_ops = disconnected_tx_hashes.len + orphan_count * 2 + new_canonical.len * 2 + total_tx_puts + 3;
+        var ops = try std.ArrayListUnmanaged(kv_mod.Op).initCapacity(arena, estimated_ops);
+        const loc_buf = try arena.alloc([12]u8, total_tx_puts);
+        var loc_cursor: usize = 0;
 
-        for (disconnected_tx_hashes) |tx_hash| {
-            const tx_k = try arena.dupe(u8, &tx_hash);
-            try ops.append(arena, .{ .column = .tx_index, .key = tx_k, .value = null });
+        for (disconnected_tx_hashes) |*tx_hash| {
+            ops.appendAssumeCapacity(.{ .column = .tx_index, .key = tx_hash, .value = null });
         }
 
         if (old_head_number) |old_max| {
             var n: u64 = new_head.number + 1;
             while (n <= old_max) : (n += 1) {
                 const ck = try arena.dupe(u8, &canonicalHashKey(n));
-                try ops.append(arena, .{ .column = .headers, .key = ck, .value = null });
+                ops.appendAssumeCapacity(.{ .column = .headers, .key = ck, .value = null });
                 const bk = try arena.dupe(u8, &encodeU64(n));
-                try ops.append(arena, .{ .column = .log_blooms, .key = bk, .value = null });
+                ops.appendAssumeCapacity(.{ .column = .log_blooms, .key = bk, .value = null });
             }
         }
 
-        for (new_canonical) |blk| {
+        for (new_canonical) |*blk| {
             const ck = try arena.dupe(u8, &canonicalHashKey(blk.number));
-            const h_val = try arena.dupe(u8, &blk.hash);
-            try ops.append(arena, .{ .column = .headers, .key = ck, .value = h_val });
+            ops.appendAssumeCapacity(.{ .column = .headers, .key = ck, .value = &blk.hash });
 
             const bloom_k = try arena.dupe(u8, &encodeU64(blk.number));
-            const bloom_v = try arena.dupe(u8, &blk.logs_bloom);
-            try ops.append(arena, .{ .column = .log_blooms, .key = bloom_k, .value = bloom_v });
+            ops.appendAssumeCapacity(.{ .column = .log_blooms, .key = bloom_k, .value = &blk.logs_bloom });
 
-            for (blk.tx_hashes, 0..) |tx_hash, i| {
-                const tx_k = try arena.dupe(u8, &tx_hash);
-                const loc_v = try arena.dupe(u8, &encodeTxLoc(.{
+            for (blk.tx_hashes, 0..) |*tx_hash, i| {
+                loc_buf[loc_cursor] = encodeTxLoc(.{
                     .block_number = blk.number,
                     .tx_index = @intCast(i),
-                }));
-                try ops.append(arena, .{ .column = .tx_index, .key = tx_k, .value = loc_v });
+                });
+                ops.appendAssumeCapacity(.{ .column = .tx_index, .key = tx_hash, .value = &loc_buf[loc_cursor] });
+                loc_cursor += 1;
             }
         }
 
-        const head_v = try arena.dupe(u8, &encodePointer(new_head));
-        try ops.append(arena, .{ .column = .meta, .key = meta_head, .value = head_v });
+        const head_encoded = encodePointer(new_head);
+        ops.appendAssumeCapacity(.{ .column = .meta, .key = meta_head, .value = &head_encoded });
         // The caller has resolved the surviving safe pointer against the new branch.
+        var safe_encoded: [40]u8 = undefined;
         if (safe) |s| {
-            const safe_v = try arena.dupe(u8, &encodePointer(s));
-            try ops.append(arena, .{ .column = .meta, .key = meta_safe, .value = safe_v });
+            safe_encoded = encodePointer(s);
+            ops.appendAssumeCapacity(.{ .column = .meta, .key = meta_safe, .value = &safe_encoded });
         } else if (self.safe != null) {
-            try ops.append(arena, .{ .column = .meta, .key = meta_safe, .value = null });
+            ops.appendAssumeCapacity(.{ .column = .meta, .key = meta_safe, .value = null });
         }
+        var fin_encoded: [40]u8 = undefined;
         if (finalized) |f| {
-            const fin_v = try arena.dupe(u8, &encodePointer(f));
-            try ops.append(arena, .{ .column = .meta, .key = meta_finalized, .value = fin_v });
+            fin_encoded = encodePointer(f);
+            ops.appendAssumeCapacity(.{ .column = .meta, .key = meta_finalized, .value = &fin_encoded });
         }
 
         try self.kv.write(ops.items, durable);
@@ -335,6 +343,79 @@ pub const DiskChainStore = struct {
         if (!try self.kv.get(.log_blooms, &bk, &self.scratch, self.allocator)) return null;
         if (self.scratch.items.len != 256) return error.Corrupt;
         return self.scratch.items[0..256].*;
+    }
+
+    /// Thread-safe `*const` canonical hash lookup using caller-owned `scratch`.
+    pub fn getCanonicalHashConst(
+        self: *const DiskChainStore,
+        number: u64,
+        scratch: *std.ArrayList(u8),
+        scratch_alloc: std.mem.Allocator,
+    ) !?[32]u8 {
+        const ck = canonicalHashKey(number);
+        if (!try self.kv.get(.headers, &ck, scratch, scratch_alloc)) return null;
+        if (scratch.items.len != 32) return error.Corrupt;
+        return scratch.items[0..32].*;
+    }
+
+    /// Thread-safe `*const` block-number lookup by hash using caller-owned `scratch`.
+    pub fn getBlockNumberByHashConst(
+        self: *const DiskChainStore,
+        hash: [32]u8,
+        scratch: *std.ArrayList(u8),
+        scratch_alloc: std.mem.Allocator,
+    ) !?u64 {
+        const nk = hashToNumberKey(hash);
+        if (!try self.kv.get(.headers, &nk, scratch, scratch_alloc)) return null;
+        if (scratch.items.len != 8) return error.Corrupt;
+        return std.mem.readInt(u64, scratch.items[0..8], .big);
+    }
+
+    /// Thread-safe `*const` 256-byte log bloom lookup using caller-owned `scratch`.
+    pub fn getLogBloomConst(
+        self: *const DiskChainStore,
+        number: u64,
+        scratch: *std.ArrayList(u8),
+        scratch_alloc: std.mem.Allocator,
+    ) !?[256]u8 {
+        const bk = encodeU64(number);
+        if (!try self.kv.get(.log_blooms, &bk, scratch, scratch_alloc)) return null;
+        if (scratch.items.len != 256) return error.Corrupt;
+        return scratch.items[0..256].*;
+    }
+
+    /// Thread-safe `*const` header, body, and receipt payload reads.
+    pub fn getHeaderConst(
+        self: *const DiskChainStore,
+        number: u64,
+        hash: [32]u8,
+        out: *std.ArrayList(u8),
+        allocator: std.mem.Allocator,
+    ) !bool {
+        const hk = headerKey(number, hash);
+        return self.kv.get(.headers, &hk, out, allocator);
+    }
+
+    pub fn getBodyConst(
+        self: *const DiskChainStore,
+        number: u64,
+        hash: [32]u8,
+        out: *std.ArrayList(u8),
+        allocator: std.mem.Allocator,
+    ) !bool {
+        const bk = blockDataKey(number, hash);
+        return self.kv.get(.bodies, &bk, out, allocator);
+    }
+
+    pub fn getReceiptsConst(
+        self: *const DiskChainStore,
+        number: u64,
+        hash: [32]u8,
+        out: *std.ArrayList(u8),
+        allocator: std.mem.Allocator,
+    ) !bool {
+        const bk = blockDataKey(number, hash);
+        return self.kv.get(.receipts, &bk, out, allocator);
     }
 
     fn readPointer(self: *DiskChainStore, key: []const u8) !?BlockPointer {
