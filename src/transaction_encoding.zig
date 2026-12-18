@@ -765,7 +765,7 @@ pub fn decodeLegacyEnvelopeAllowInvalidSignature(raw: []const u8) TransactionEnc
 
     var payload_index: usize = 0;
     var fields: [9][]const u8 = undefined;
-    for (&fields) |*field| {
+    inline for (&fields) |*field| {
         const item = try parseRlpItem(payload, &payload_index);
         field.* = switch (item) {
             .string => |bytes| bytes,
@@ -1263,7 +1263,9 @@ fn legacyVIsValidForFork(v: u64, fork: primitives.Hardfork) bool {
     return v == 27 or v == 28;
 }
 
-fn parseRlpItem(input: []const u8, index: *usize) TransactionEncodingError!RlpItem {
+// Keep the single-byte and short-string paths inline in fixed-field decoders.
+// Long strings and lists share a helper so unrolling does not duplicate them.
+inline fn parseRlpItem(input: []const u8, index: *usize) TransactionEncodingError!RlpItem {
     if (index.* >= input.len) return error.InputTooShort;
 
     const prefix = input[index.*];
@@ -1282,6 +1284,10 @@ fn parseRlpItem(input: []const u8, index: *usize) TransactionEncodingError!RlpIt
         return .{ .string = input[start..end] };
     }
 
+    return parseLongStringOrList(input, index, prefix);
+}
+
+fn parseLongStringOrList(input: []const u8, index: *usize, prefix: u8) TransactionEncodingError!RlpItem {
     if (prefix <= 0xbf) {
         const len_of_len: usize = prefix - 0xb7;
         const len = try readLongLength(input, index, len_of_len);
@@ -1452,7 +1458,7 @@ fn decodeRlpPayloadFields(
 ) TransactionEncodingError![field_count]RlpItem {
     var payload_index: usize = 0;
     var fields: [field_count]RlpItem = undefined;
-    for (&fields) |*field| {
+    inline for (&fields) |*field| {
         field.* = try parseRlpItem(payload, &payload_index);
     }
     if (payload_index != payload.len) return error.InvalidLength;
@@ -1552,6 +1558,21 @@ fn encodeRlpListFromEncodedFields(
     }
 
     return try result.toOwnedSlice(allocator);
+}
+
+test "fixed RLP fields advance across short and long string and list boundaries" {
+    const bytes = [_]u8{0x42} ** 56;
+    const payload = "\x7f\x81\x80\xb7" ++ bytes[0..55] ++ "\xb8\x38" ++ bytes ++ "\xf7" ++ bytes[0..55] ++ "\xf8\x38" ++ bytes;
+    const fields = try decodeRlpPayloadFields(6, payload);
+    try std.testing.expectEqualSlices(u8, "\x7f", try rlpItemString(fields[0]));
+    try std.testing.expectEqualSlices(u8, "\x80", try rlpItemString(fields[1]));
+    try std.testing.expectEqualSlices(u8, bytes[0..55], try rlpItemString(fields[2]));
+    try std.testing.expectEqualSlices(u8, &bytes, try rlpItemString(fields[3]));
+    try std.testing.expectEqualSlices(u8, bytes[0..55], try rlpItemList(fields[4]));
+    try std.testing.expectEqualSlices(u8, &bytes, try rlpItemList(fields[5]));
+    try std.testing.expectError(error.InvalidLength, decodeRlpPayloadFields(5, payload));
+    try std.testing.expectError(error.InputTooShort, decodeRlpPayloadFields(6, payload[0 .. payload.len - 1]));
+    try std.testing.expectError(error.NonCanonicalSize, decodeRlpPayloadFields(2, "\x01\xb8\x37" ++ bytes[0..55]));
 }
 
 test "legacy envelope encodes signature scalars canonically" {
