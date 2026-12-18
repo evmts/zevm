@@ -1032,6 +1032,12 @@ Source: https://zevm.sh/docs/raw/index.md
 
 ZEVM is a high-performance, embeddable Ethereum execution and light client written in Zig (`0.15.2`), part of the **Tevm** Ethereum stack. One native Zig core runs as an **Ethereum Full Node**, a **Trustless Light Client**, a **Local Dev / Fork Node**, an 11-platform Node-API addon (`@evmts/zevm`), a browser WebAssembly reactor, a C library (`libzevm`), and a Zig library.
 
+<nav class="zevm-paths" aria-label="Quickstart">
+  <a href="/docs/quickstart/installation/">Install ZEVM</a>
+  <a href="/docs/quickstart/run-trusted-mode/">Start a dev node</a>
+  <a href="/docs/quickstart/run-light-mode/">Run a light client</a>
+</nav>
+
 ![ZEVM Architecture: Full Node, Trustless Light Client, and Local Dev / Fork / Embedded](/docs/diagrams/architecture-3-modes.svg)
 
 ZEVM serves **three primary operating profiles** (selected via CLI `--mode trusted | light` plus full-node network/Engine/P2P flags):

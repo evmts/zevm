@@ -10,3 +10,78 @@
   --sl-color-accent-high: #ccfbf1;
 }
 
+/* Keep API names and long paths within the article column. */
+.sl-markdown-content {
+  overflow-wrap: anywhere;
+}
+
+.sl-markdown-content :is(h1, h2, h3) {
+  text-wrap: balance;
+  letter-spacing: -0.022em;
+}
+
+.sl-markdown-content > p {
+  text-wrap: pretty;
+}
+
+.sl-markdown-content :is(a, summary):focus-visible {
+  outline: 2px solid var(--sl-color-accent);
+  outline-offset: 3px;
+}
+
+.zevm-paths {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.65rem;
+  margin-block: 1.4rem;
+}
+
+.zevm-paths a {
+  margin: 0;
+  padding: 0.55rem 1rem;
+  border-radius: 0.5rem;
+  border: 1px solid var(--sl-color-gray-5);
+  color: var(--sl-color-accent-high);
+  font-weight: 600;
+  text-decoration: none;
+}
+
+.zevm-paths a:first-child,
+.zevm-paths a:hover {
+  border-color: var(--sl-color-accent);
+  background-color: var(--sl-color-accent-low);
+}
+
+/* Preserve column context when reading dense benchmarks on narrow screens. */
+.sl-markdown-content table {
+  border: 1px solid var(--sl-color-gray-5);
+  border-radius: 0.625rem;
+  font-size: var(--sl-text-sm);
+  line-height: 1.6;
+}
+
+.sl-markdown-content :is(th, td) {
+  vertical-align: top;
+  padding: 0.8rem 1rem;
+  min-width: min(11rem, 40vw);
+  font-variant-numeric: tabular-nums;
+}
+
+.sl-markdown-content th {
+  color: var(--sl-color-accent-high);
+  background-color: var(--sl-color-accent-low);
+}
+
+.sl-markdown-content tbody tr:nth-child(even) {
+  background-color: var(--sl-color-gray-6);
+}
+
+.sl-markdown-content :is(tr:last-child td, td:last-child, th:last-child) {
+  padding-inline: 1rem;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .zevm-paths a {
+    transition: border-color 150ms ease, background-color 150ms ease;
+  }
+}
