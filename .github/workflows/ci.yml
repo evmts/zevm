@@ -43,7 +43,7 @@ jobs:
       - name: Set up Node
         uses: actions/setup-node@v7
         with:
-          node-version: "22"
+          node-version: "26.15.1"
 
       - name: Run observability linter, DevX unit tests, bench dep soundness, and agent eval self-check
         working-directory: zevm
@@ -96,7 +96,7 @@ jobs:
       - name: Set up Node
         uses: actions/setup-node@v7
         with:
-          node-version: "22"
+          node-version: "26.15.1"
 
       - name: Install native build dependencies
         run: sudo apt-get update && sudo apt-get install -y cargo perl rustc
@@ -284,7 +284,7 @@ jobs:
       - name: Set up Node
         uses: actions/setup-node@v7
         with:
-          node-version: "24"
+          node-version: "26.15.1"
 
       - name: Set up Bun
         uses: oven-sh/setup-bun@v2
@@ -356,7 +356,7 @@ jobs:
       - name: Set up Node
         uses: actions/setup-node@v7
         with:
-          node-version: "24"
+          node-version: "26.15.1"
 
       - name: Set up Bun
         uses: oven-sh/setup-bun@v2
