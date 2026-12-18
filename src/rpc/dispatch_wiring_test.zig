@@ -3708,6 +3708,49 @@ test "engineBlockRlpSize counts the Prague requests_hash header field" {
     try std.testing.expectEqual(block.size, without);
 }
 
+test "engineBlockRlpSize matches serialized envelopes and withdrawals without body allocations" {
+    var header = primitives.BlockHeader.init();
+    header.base_fee_per_gas = 7;
+    header.withdrawals_root = primitives.BlockHeader.EMPTY_WITHDRAWALS_ROOT;
+    header.blob_gas_used = 0;
+    header.excess_blob_gas = 0;
+    header.parent_beacon_block_root = [_]u8{0} ** 32;
+    const requests = [_]u8{0x11} ** 32;
+    const withdrawals = [_]primitives.BlockBody.Withdrawal{
+        .{},
+        .{ .index = 127, .validator_index = 128, .amount = std.math.maxInt(u64) },
+    };
+    const raw = try std.testing.allocator.alloc(u8, 65536);
+    defer std.testing.allocator.free(raw);
+    @memset(raw, 2);
+    var empty = std.heap.FixedBufferAllocator.init(&.{});
+    for ([_]usize{ 0, 1, 2, 54, 55, 56, 127, 128, 255, 256, 65535, 65536 }) |len| {
+        const txs = [_]primitives.BlockBody.TransactionData{
+            .{ .raw = "\xc1\x01" },
+            .{ .raw = raw[0..len] },
+            .{ .raw = "\x80" },
+        };
+        for ([_]?[]const primitives.BlockBody.Withdrawal{ null, &.{}, &withdrawals }) |items| {
+            const body = primitives.BlockBody.BlockBody{ .transactions = &txs, .ommers = &.{}, .withdrawals = items };
+            header.requests_hash = null;
+            const base = try primitives.Block.from(&header, &body, std.testing.allocator);
+            try std.testing.expectEqual(base.size, try dispatch_wiring.engineBlockRlpSize(empty.allocator(), &header, &body, null));
+            const sidecar = try dispatch_wiring.engineBlockRlpSize(empty.allocator(), &header, &body, requests);
+            header.requests_hash = requests;
+            const full = try primitives.Block.from(&header, &body, std.testing.allocator);
+            try std.testing.expectEqual(full.size, sidecar);
+            try std.testing.expectEqual(full.size, try dispatch_wiring.engineBlockRlpSize(empty.allocator(), &header, &body, requests));
+        }
+    }
+}
+
+test "engineBlockRlpSize retains header validation" {
+    var header = primitives.BlockHeader.init();
+    header.blob_gas_used = 0;
+    const body = primitives.BlockBody.init();
+    try std.testing.expectError(error.InvalidBlockHeader, dispatch_wiring.engineBlockRlpSize(std.testing.allocator, &header, &body, null));
+}
+
 test "engine getPayload V1/V2/V6 fork windows return UnsupportedFork" {
     try dispatch_wiring.validateEngineGetPayloadForFork(1, .MERGE);
     try std.testing.expectError(error.UnsupportedFork, dispatch_wiring.validateEngineGetPayloadForFork(1, .SHANGHAI));
