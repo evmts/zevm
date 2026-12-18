@@ -9,9 +9,9 @@
     "dev": "alchemy dev"
   },
   "dependencies": {
-    "alchemy": "^0.94.0"
+    "alchemy": "^2.0.0-beta.88"
   },
   "devDependencies": {
-    "@cloudflare/workers-types": "^5.20261122.2"
+    "@cloudflare/workers-types": "^5.20261217.1"
   }
 }

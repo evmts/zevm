@@ -106,7 +106,7 @@ jobs:
           version: 0.15.2
       - uses: actions/setup-node@v7
         with:
-          node-version: 22
+          node-version: "26.15.1"
           architecture: ${{ matrix.node_arch }}
       - name: Install Rust target
         run: rustup target add "${{ matrix.rust }}"
@@ -196,7 +196,7 @@ jobs:
           version: 0.15.2
       - uses: actions/setup-node@v7
         with:
-          node-version: 22
+          node-version: "26.15.1"
       - name: Install Binaryen wasm-opt
         run: |
           # Pinned: the light reactor's 475 KB gzip budget is measured after wasm-opt -Oz.
@@ -233,7 +233,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-node@v7
         with:
-          node-version: 24
+          node-version: "26.15.1"
       - uses: actions/download-artifact@v4
         with:
           path: zig-out/npm/prebuilds
@@ -269,7 +269,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-node@v7
         with:
-          node-version: 24
+          node-version: "26.15.1"
       - uses: actions/download-artifact@v4
         with:
           name: npm-tarballs
@@ -283,8 +283,6 @@ jobs:
           test -n "$run"
           gh run watch "$run" --exit-status --interval 30
       - name: Publish platform tarballs then the main package
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
         run: node npm/zevm/scripts/release-tarballs.cjs publish
 
   github-release:
