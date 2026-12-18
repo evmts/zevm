@@ -1064,14 +1064,16 @@ pub fn EvmTypeFor(comptime fork: CanonicalFork) type {
         .enable_precompiles = true,
         .track_state_dump = false,
         .enable_cold_tier0 = true,
-        // Pinned Guillotine's JIT needs the newer mutex and reflection APIs.
-        // Keep both interpreter tiers and their caches on Zig 0.15.
-        .enable_jit = @hasDecl(std.atomic, "Mutex") and @hasField(std.builtin.Type.Struct, "field_names"),
+        // Enable Guillotine's native AArch64 / x86-64 Tier 2 JIT on supported
+        // native hosts (`stageGuillotineZig015` bridges Zig 0.17 stdlib syntax).
+        .enable_jit = (builtin.os.tag == .macos or builtin.os.tag == .linux) and
+            (builtin.cpu.arch == .aarch64 or builtin.cpu.arch == .x86_64),
         .enable_keccak_cache = true,
         .tier_policy = .{
             .admission = .ski_rental_ticks,
             .compile = if (builtin.is_test) .sync else .{ .background = 2 },
             .async_ski_mult_x10 = 2,
+            .min_code_bytes = 32,
             .enable_templates = true,
             .cache_capacity = 4096,
             .max_native_bytes = 256 * 1024 * 1024,

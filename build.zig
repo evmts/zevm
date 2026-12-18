@@ -1377,6 +1377,54 @@ fn stageGuillotineZig015(b: *std.Build, guillotine_src: std.Build.LazyPath) ?std
             .old = "            .AMSTERDAM => &amsterdam,\n            .BOGOTA => &bogota,\n        };",
             .new = "            .AMSTERDAM => &amsterdam,\n        };",
         },
+        .{
+            .old = "lock: std.atomic.Mutex align(std.atomic.cache_line) = .unlocked,",
+            .new = "lock: std.Thread.Mutex align(std.atomic.cache_line) = .{},",
+        },
+        .{
+            .old = "std.atomic.Mutex = .unlocked",
+            .new = "std.Thread.Mutex = .{}",
+        },
+        .{
+            .old = "std.atomic.Mutex",
+            .new = "std.Thread.Mutex",
+        },
+        .{
+            .old = "inline for (info.field_names, info.field_types) |name, Field| {",
+            .new = "inline for (info.fields) |field_info| {\n            const name = field_info.name;\n            const Field = field_info.type;",
+        },
+        .{
+            .old = "inline for (@typeInfo(engine_mod.Stats).@\"struct\".field_names) |name| {",
+            .new = "inline for (@typeInfo(engine_mod.Stats).@\"struct\".fields) |field_info| {\n            const name = field_info.name;",
+        },
+        .{
+            .old = ".@\"enum\".field_names.len",
+            .new = ".@\"enum\".fields.len",
+        },
+        .{
+            .old = "fn protect(bytes: []align(std.heap.page_size_min) u8, prot: std.posix.PROT) ProtectError!void {",
+            .new = "fn protect(bytes: []align(std.heap.page_size_min) u8, prot: u32) ProtectError!void {",
+        },
+        .{
+            .old = "std.posix.system.mprotect(@ptrCast(@alignCast(bytes.ptr)), bytes.len, prot)",
+            .new = "std.posix.system.mprotect(@ptrCast(@alignCast(bytes.ptr)), bytes.len, @intCast(prot))",
+        },
+        .{
+            .old = ".{ .READ = true, .WRITE = true, .EXEC = true },",
+            .new = "std.posix.PROT.READ | std.posix.PROT.WRITE | std.posix.PROT.EXEC,",
+        },
+        .{
+            .old = ".{ .READ = true, .WRITE = true },",
+            .new = "std.posix.PROT.READ | std.posix.PROT.WRITE,",
+        },
+        .{
+            .old = ".{ .READ = true, .EXEC = true },",
+            .new = "std.posix.PROT.READ | std.posix.PROT.EXEC,",
+        },
+        .{
+            .old = "try protect(bytes, .{ .READ = true, .EXEC = true });",
+            .new = "try protect(bytes, std.posix.PROT.READ | std.posix.PROT.EXEC);",
+        },
     };
 
     var walker = dir.walk(b.allocator) catch @panic("OOM");
