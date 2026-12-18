@@ -1486,8 +1486,9 @@ fn readLongLength(
 
 fn rlpStringToU64(bytes: []const u8) TransactionEncodingError!u64 {
     if (bytes.len > 8) return error.InvalidLength;
-    const value = try rlpStringToU256(bytes);
-    return std.math.cast(u64, value) orelse error.InvalidLength;
+    if (bytes.len == 0) return 0;
+    if (bytes[0] == 0) return error.NonCanonicalInteger;
+    return std.mem.readVarInt(u64, bytes, .big);
 }
 
 fn rlpStringToU8(bytes: []const u8) TransactionEncodingError!u8 {
@@ -1496,14 +1497,9 @@ fn rlpStringToU8(bytes: []const u8) TransactionEncodingError!u8 {
 }
 
 fn rlpStringToU256(bytes: []const u8) TransactionEncodingError!u256 {
-    if (bytes.len > 32) return error.InvalidLength;
-    if (bytes.len == 1 and bytes[0] == 0) return error.NonCanonicalInteger;
-    if (bytes.len > 1 and bytes[0] == 0) return error.NonCanonicalInteger;
-    var out: u256 = 0;
-    for (bytes) |byte| {
-        out = (out << 8) | byte;
-    }
-    return out;
+    if (bytes.len <= 8) return try rlpStringToU64(bytes);
+    const padded = try rlpStringToFixed32(bytes);
+    return std.mem.readInt(u256, &padded, .big);
 }
 
 fn rlpStringToFixed32(bytes: []const u8) TransactionEncodingError![32]u8 {
@@ -2032,4 +2028,30 @@ test "envelopeGasLimit reads the gas limit from framing without signature checks
     try std.testing.expectError(error.InvalidTransactionType, envelopeGasLimit(&.{ 0x05, 0xc0 }));
     try std.testing.expectError(error.InputTooShort, envelopeGasLimit(&.{ 0x02, 0xc2, 0x01, 0x80 }));
     try std.testing.expectError(error.InvalidRemainder, envelopeGasLimit(&.{ 0xc0, 0x00 }));
+}
+
+test "RLP integer widths decode big endian values and reject noncanonical zero" {
+    var input: [33]u8 = undefined;
+    for (&input, 0..) |*byte, i| byte.* = @intCast(255 - i);
+    for (0..33) |len| {
+        var expected: u256 = 0;
+        for (input[0..len]) |byte| expected = (expected << 8) | byte;
+        try std.testing.expectEqual(expected, try rlpStringToU256(input[0..len]));
+        if (len <= 8) {
+            try std.testing.expectEqual(@as(u64, @intCast(expected)), try rlpStringToU64(input[0..len]));
+        } else {
+            try std.testing.expectError(error.InvalidLength, rlpStringToU64(input[0..len]));
+        }
+    }
+    try std.testing.expectError(error.InvalidLength, rlpStringToU256(&input));
+    input[0] = 0;
+    for (1..33) |len| {
+        try std.testing.expectError(error.NonCanonicalInteger, rlpStringToU256(input[0..len]));
+        if (len <= 8) {
+            try std.testing.expectError(error.NonCanonicalInteger, rlpStringToU64(input[0..len]));
+        } else {
+            try std.testing.expectError(error.InvalidLength, rlpStringToU64(input[0..len]));
+        }
+    }
+    try std.testing.expectError(error.InvalidLength, rlpStringToU256(&input));
 }
