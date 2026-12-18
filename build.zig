@@ -1425,6 +1425,10 @@ fn stageGuillotineZig015(b: *std.Build, guillotine_src: std.Build.LazyPath) ?std
             .old = "try protect(bytes, .{ .READ = true, .EXEC = true });",
             .new = "try protect(bytes, std.posix.PROT.READ | std.posix.PROT.EXEC);",
         },
+        .{
+            .old = "linux.errno(",
+            .new = "linux.E.init(",
+        },
     };
 
     var walker = dir.walk(b.allocator) catch @panic("OOM");
