@@ -8,6 +8,7 @@ const suite = benchSuite({
     "src/blob_kzg.zig",
     "src/browser_kzg_setup.zig",
     "src/hardfork_schedule.zig",
+    "src/kzg_verification.zig",
     "src/modexp256.zig",
     "src/native_precompiles.zig",
     "src/secp256k1_c.zig",

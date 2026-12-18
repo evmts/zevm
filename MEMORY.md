@@ -10,15 +10,15 @@ memory operation is added, removed, or changed without updating its row here.
 <!-- MEMORY_AUDIT_SUMMARY_START -->
 | Metric | Count |
 | --- | ---: |
-| Production Zig files with memory operations | 209 |
-| Audited `(file, scope)` entries | 1668 |
-| Tracked allocation, growth, mapping, spawn, and free operations | 4633 |
+| Production Zig files with memory operations | 210 |
+| Audited `(file, scope)` entries | 1669 |
+| Tracked allocation, growth, mapping, spawn, and free operations | 4634 |
 | FFI boundary symbols (C ABI, WASM ABI, Node-API) | 43 |
-| Scopes with `[FV]` evidence | 25 / 1668 (1%) |
-| Scopes with `[FUZZ]` evidence | 1036 / 1668 (62%) |
-| Scopes with `[TEST]` evidence | 1668 / 1668 (100%) |
-| Scopes with an `[ARG]` safety argument | 1668 / 1668 (100%) |
-| Scopes whose argument a reviewer wrote by hand | 226 |
+| Scopes with `[FV]` evidence | 25 / 1669 (1%) |
+| Scopes with `[FUZZ]` evidence | 1036 / 1669 (62%) |
+| Scopes with `[TEST]` evidence | 1669 / 1669 (100%) |
+| Scopes with an `[ARG]` safety argument | 1669 / 1669 (100%) |
+| Scopes whose argument a reviewer wrote by hand | 227 |
 <!-- MEMORY_AUDIT_SUMMARY_END -->
 
 The counts above are written by `scripts/memory-audit-rows.py` from the scan of
@@ -1852,6 +1852,7 @@ Process entry point, configuration parsing, logging, metrics, and release metada
 | `src/config.zig` | `resolveTrusted` | `free:6` | [FUZZ] `src/fuzz/config_cli_genesis_fuzz_test.zig`; [TEST] `src/config_test.zig`; [ARG] | Uses the `std.mem.Allocator` passed by the caller, who keeps it for the paired release. Release-only scope (6 release calls): it frees memory its owner acquired earlier and does not read that memory afterwards. 8 `errdefer` statements undo partial work when a later step fails. |
 | `src/heap_accounting.zig` | `alloc` | `rawAlloc:1` | [TEST] `src/heap_accounting.zig`; [ARG] | Uses the `std.mem.Allocator` passed by the caller, who keeps it for the paired release. The result (`?[*]u8`) is returned to the caller, which owns and frees it. |
 | `src/heap_accounting.zig` | `free` | `rawFree:1` | [TEST] `src/heap_accounting.zig`; [ARG] | Works through a container or handle that carries its allocator; no allocator is chosen here. Release-only scope (1 release call): it frees memory its owner acquired earlier and does not read that memory afterwards. |
+| `src/kzg_verification.zig` | `deinit` | `deinit:1` | [TEST] `src/kzg_verification.zig`; [ARG] | The exclusive lock drains verification readers before release. The ready flag guards a single c-kzg free of the verifier fields. Voltaire owns the separate full setup and receives the caller allocator for its own teardown. |
 | `src/log.zig` | `buildEventName` | `alloc:1, dupe:1, free:3` | [FUZZ] `src/fuzz/eof_difficulty_schedule_fuzz_test.zig`; [TEST] `src/log.zig`; [ARG] | Uses the `std.mem.Allocator` passed by the caller, who keeps it for the paired release. 1 `errdefer` statement undoes partial work when a later step fails. |
 | `src/log.zig` | `formatForTest` | `Allocating:2, deinit:2, toOwnedSlice:1` | [FUZZ] `src/fuzz/eof_difficulty_schedule_fuzz_test.zig`; [TEST] `src/log.zig`; [ARG] | Uses the `std.mem.Allocator` passed by the caller, who keeps it for the paired release. 1 `errdefer` statement undoes partial work when a later step fails. 1 `defer` statement releases scope-local resources on every exit path. |
 | `src/log.zig` | `logFn` | `Allocating:1, deinit:1, page_allocator:2` | [FUZZ] `src/fuzz/eof_difficulty_schedule_fuzz_test.zig`; [TEST] `src/log.zig`; [ARG] | Memory comes from `std.heap.page_allocator`; whole pages are mapped and returned, no sub-allocation state. 2 `defer` statements release scope-local resources on every exit path. |

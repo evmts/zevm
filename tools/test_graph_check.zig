@@ -5,6 +5,7 @@ const root_test_entries = [_][]const u8{
     "src/c_bindings.zig",
     "src/fuzz_tests.zig",
     "src/native_precompiles.zig",
+    "src/kzg_verification.zig",
 };
 
 pub fn main() !void {
