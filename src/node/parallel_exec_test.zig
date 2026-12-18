@@ -11,6 +11,9 @@ const tx_encoding = @import("../transaction_encoding.zig");
 const tx_processor = @import("../tx_processor.zig");
 const block_builder = @import("../block_builder.zig");
 const native_exec = @import("../platform/native/executor.zig");
+const kv_mod = @import("../platform/kv.zig");
+const fullnode = @import("../fullnode/root.zig");
+const chain_store = @import("../chainstore/disk_chain_store.zig");
 const parallel_exec = @import("parallel_exec.zig");
 
 const SenderKey = struct {
@@ -294,4 +297,295 @@ test "parallel_exec matches sequential execution bit-for-bit on disjoint, confli
     const seq_state_root = try block_builder.computeStateRootWithCaches(allocator, &sm_seq, .{});
     const par_state_root = try block_builder.computeStateRootWithCaches(allocator, &sm_par, .{});
     try std.testing.expectEqualSlices(u8, &seq_state_root, &par_state_root);
+}
+
+fn makeBlockHash(tag: u8, block_num: u64) [32]u8 {
+    var h = [_]u8{tag} ** 32;
+    std.mem.writeInt(u64, h[24..32], block_num, .big);
+    return h;
+}
+
+fn commitFlatBlock(
+    node: *fullnode.FullNode,
+    sm: *state_manager.StateManager,
+    block_num: u64,
+    parent_hash: [32]u8,
+    block_hash: [32]u8,
+) ![32]u8 {
+    const bundle = chain_store.BlockBundle{
+        .number = block_num,
+        .hash = block_hash,
+        .header_rlp = &.{},
+        .body_rlp = null,
+        .receipts_bytes = null,
+        .canonical = true,
+    };
+    return try node.commitBlock(sm, .{
+        .block_number = block_num,
+        .block_hash = block_hash,
+        .parent_hash = parent_hash,
+        .prune_empty = true,
+    }, bundle, false);
+}
+
+fn seedFlatState(
+    node: *fullnode.FullNode,
+    sm: *state_manager.StateManager,
+    senders: []const SenderKey,
+    coinbase: primitives.Address,
+    contract_a: primitives.Address,
+    code_a: []const u8,
+    contract_b: primitives.Address,
+    code_b: []const u8,
+    genesis_hash: [32]u8,
+) ![32]u8 {
+    const init_bal: u256 = 10_000_000_000_000_000_000;
+    for (senders) |s| try sm.setBalance(s.address, init_bal);
+    try sm.setBalance(coinbase, 1);
+    try sm.setCode(contract_a, code_a);
+    try sm.setCode(contract_b, code_b);
+    for (0..8) |slot| {
+        try sm.setStorage(contract_a, slot, slot + 10);
+        try sm.setStorage(contract_b, slot, slot + 100);
+    }
+    const root = try commitFlatBlock(node, sm, 0, node.head_hash, genesis_hash);
+    try node.flat.flushTo(genesis_hash, false);
+    return root;
+}
+
+fn appendSignedTx(
+    allocator: std.mem.Allocator,
+    owned_raws: *std.ArrayList([]u8),
+    inputs: *std.ArrayList(parallel_exec.TxInput),
+    sender: SenderKey,
+    nonce: *u64,
+    to: primitives.Address,
+    value: u256,
+    data: []const u8,
+    gas_limit: u64,
+) !void {
+    const s = try signLegacy(allocator, sender, nonce.*, to, value, data, gas_limit, 2_000_000_000);
+    nonce.* += 1;
+    try owned_raws.append(allocator, s.raw);
+    try inputs.append(allocator, .{
+        .decoded = s.decoded,
+        .tx = tx_encoding.envelopeToLegacyLikeTx(s.decoded),
+        .sender = sender.address,
+        .tx_hash = s.hash,
+        .impersonated_legacy = false,
+    });
+}
+
+fn buildFlatBlockInputs(
+    allocator: std.mem.Allocator,
+    senders: []const SenderKey,
+    nonces: []u64,
+    contract_a: primitives.Address,
+    contract_b: primitives.Address,
+    round: u64,
+    owned_raws: *std.ArrayList([]u8),
+    inputs: *std.ArrayList(parallel_exec.TxInput),
+) !void {
+    for (0..8) |i| {
+        var data = [_]u8{0} ** 64;
+        data[31] = @intCast((i + round) % 8);
+        const target = if ((i + round) % 2 == 0) contract_a else contract_b;
+        try appendSignedTx(allocator, owned_raws, inputs, senders[i], &nonces[i], target, 0, &data, 250_000);
+    }
+    for (0..4) |i| {
+        var data = [_]u8{0} ** 64;
+        data[31] = @intCast(round % 4);
+        if (i == 2) data[63] = 1;
+        const target = if (round % 2 == 0) contract_b else contract_a;
+        try appendSignedTx(allocator, owned_raws, inputs, senders[i], &nonces[i], target, 0, &data, 250_000);
+    }
+    for (0..4) |i| {
+        const dst = senders[(i + 1) % senders.len].address;
+        const idx = i + 4;
+        try appendSignedTx(allocator, owned_raws, inputs, senders[idx], &nonces[idx], dst, 500 + round, &.{}, 21_000);
+    }
+}
+
+fn verifyFlatBlockParity(
+    allocator: std.mem.Allocator,
+    node_seq: *fullnode.FullNode,
+    sm_seq: *state_manager.StateManager,
+    node_par: *fullnode.FullNode,
+    sm_par: *state_manager.StateManager,
+    exec: *native_exec.NativeExecutor,
+    pool: *parallel_exec.WorkerPool,
+    par_reusable: *evm_backend.ReusableEvm,
+    inputs: []const parallel_exec.TxInput,
+    coinbase: primitives.Address,
+    block_num: u64,
+    parent_hash: [32]u8,
+    block_hash: [32]u8,
+) !void {
+    const cfg = parallel_exec.ParallelConfig{
+        .block_hash = block_hash,
+        .parent_hash = parent_hash,
+        .block_number = block_num,
+        .block_gas_limit = 30_000_000,
+        .max_block_blob_gas = null,
+        .chain_id = 1,
+        .validate_tx_chain_id = true,
+        .hardfork = .CANCUN,
+        .block_ctx = .{
+            .chain_id = 1,
+            .block_number = block_num,
+            .block_timestamp = 1_700_000_000 + block_num * 12,
+            .block_difficulty = 0,
+            .block_prevrandao = 0,
+            .block_coinbase = coinbase,
+            .block_gas_limit = 30_000_000,
+            .block_base_fee = 1_000_000_000,
+            .blob_base_fee = 1,
+        },
+        .backend = .guillotine,
+        .reusable_evm = par_reusable,
+        .pq_precompiles = false,
+        .record_touched = true,
+        .force_parallel = true,
+    };
+
+    var seq_receipts = std.ArrayList(primitives.Receipt.Receipt){};
+    defer {
+        for (seq_receipts.items) |r| r.deinit(allocator);
+        seq_receipts.deinit(allocator);
+    }
+    const seq_gas = try runSequential(allocator, sm_seq, inputs, cfg, &seq_receipts);
+    const seq_root = try commitFlatBlock(node_seq, sm_seq, block_num, parent_hash, block_hash);
+
+    var adapter = host_adapter.HostAdapter{ .state = sm_par };
+    var par_receipts = std.ArrayList(primitives.Receipt.Receipt){};
+    defer {
+        for (par_receipts.items) |r| r.deinit(allocator);
+        par_receipts.deinit(allocator);
+    }
+    const par_res = (try parallel_exec.executeBlockParallel(
+        allocator,
+        sm_par,
+        &adapter,
+        &node_par.flat,
+        exec.executor(),
+        pool,
+        inputs,
+        cfg,
+        null,
+        &par_receipts,
+    )).?;
+    const par_root = try commitFlatBlock(node_par, sm_par, block_num, parent_hash, block_hash);
+
+    try std.testing.expectEqual(seq_gas, par_res.cumulative_gas_used);
+    try std.testing.expect(par_res.committed_parallel >= 8);
+    try std.testing.expectEqualSlices(u8, &seq_root, &par_root);
+    const seq_rr = try block_builder.computeReceiptsRoot(allocator, seq_receipts.items);
+    const par_rr = try block_builder.computeReceiptsRoot(allocator, par_receipts.items);
+    try std.testing.expectEqualSlices(u8, &seq_rr, &par_rr);
+}
+
+test "parallel_exec across multiple cold FlatDb blocks matches sequential roots without scratch corruption" {
+    const allocator = std.testing.allocator;
+    const coinbase = primitives.Address.fromU256(0xFEE1);
+    const contract_a = primitives.Address.fromU256(0xC0DE1);
+    const contract_b = primitives.Address.fromU256(0xC0DE2);
+
+    // Same-length bytecodes differing only in their increment constant (1 vs 2)
+    // to exercise KV code loads and HostDatabase code-hash caching across blocks.
+    const code_a = [_]u8{
+        0x60, 0x20, 0x35, 0x60, 0x01, 0x14, 0x60, 0x1e, 0x57,
+        0x60, 0x00, 0x35, 0x80, 0x54, 0x60, 0x01, 0x01, 0x80,
+        0x82, 0x55, 0x60, 0x00, 0x52, 0x90, 0x60, 0x20, 0x60,
+        0x00, 0xa1, 0x00, 0x5b, 0x60, 0x00, 0x60, 0x00, 0xfd,
+    };
+    var code_b = code_a;
+    code_b[15] = 0x02;
+
+    var senders: [8]SenderKey = undefined;
+    for (0..8) |i| senders[i] = try makeSender(@intCast(i));
+
+    var exec: native_exec.NativeExecutor = undefined;
+    try exec.init(allocator, 4);
+    defer exec.deinit();
+
+    var mem_seq = kv_mod.MemKv.init(allocator);
+    defer mem_seq.deinit();
+    var mem_par = kv_mod.MemKv.init(allocator);
+    defer mem_par.deinit();
+
+    const opts = fullnode.Options{ .cache_bytes = 0, .max_unpersisted_layers = 1, .reorg_window = 0 };
+    var node_seq = try fullnode.FullNode.open(allocator, mem_seq.backend(), exec.executor(), opts);
+    defer node_seq.deinit();
+    var node_par = try fullnode.FullNode.open(allocator, mem_par.backend(), exec.executor(), opts);
+    defer node_par.deinit();
+
+    var sm_seq = try state_manager.StateManager.init(allocator, null);
+    defer sm_seq.deinit();
+    var sm_par = try state_manager.StateManager.init(allocator, null);
+    defer sm_par.deinit();
+
+    const genesis_hash = makeBlockHash(0x11, 0);
+    node_seq.attachStateManager(&sm_seq, node_seq.head_hash);
+    node_par.attachStateManager(&sm_par, node_par.head_hash);
+    const seq_g = try seedFlatState(
+        &node_seq,
+        &sm_seq,
+        &senders,
+        coinbase,
+        contract_a,
+        &code_a,
+        contract_b,
+        &code_b,
+        genesis_hash,
+    );
+    const par_g = try seedFlatState(
+        &node_par,
+        &sm_par,
+        &senders,
+        coinbase,
+        contract_a,
+        &code_a,
+        contract_b,
+        &code_b,
+        genesis_hash,
+    );
+    try std.testing.expectEqualSlices(u8, &seq_g, &par_g);
+
+    var pool = parallel_exec.WorkerPool.init(allocator);
+    defer pool.deinit();
+    var par_reusable = evm_backend.ReusableEvm.init(allocator);
+    defer par_reusable.deinit();
+
+    var nonces = [_]u64{0} ** 8;
+    var parent_hash = genesis_hash;
+    for (1..5) |block_num| {
+        const block_hash = makeBlockHash(0x22, block_num);
+        var owned_raws = std.ArrayList([]u8){};
+        defer {
+            for (owned_raws.items) |r| allocator.free(r);
+            owned_raws.deinit(allocator);
+        }
+        var inputs = std.ArrayList(parallel_exec.TxInput){};
+        defer {
+            for (inputs.items) |*inp| inp.decoded.deinit(allocator);
+            inputs.deinit(allocator);
+        }
+        try buildFlatBlockInputs(allocator, &senders, &nonces, contract_a, contract_b, block_num, &owned_raws, &inputs);
+        try verifyFlatBlockParity(
+            allocator,
+            &node_seq,
+            &sm_seq,
+            &node_par,
+            &sm_par,
+            &exec,
+            &pool,
+            &par_reusable,
+            inputs.items,
+            coinbase,
+            block_num,
+            parent_hash,
+            block_hash,
+        );
+        parent_hash = block_hash;
+    }
 }

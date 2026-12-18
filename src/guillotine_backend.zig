@@ -369,6 +369,8 @@ pub const HostDatabase = struct {
         self.bumpStorageEpoch();
         self.bumpSnapshotEpoch();
         self.resetHotCode();
+        self.last_code_ptr = 0;
+        self.last_code_len = 0;
         _ = self.code_arena.reset(.retain_capacity);
     }
 

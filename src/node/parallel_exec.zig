@@ -209,6 +209,7 @@ const WorkerCtx = struct {
         const evm = &self.pool.evms[self.worker_id];
         const arena = self.pool.arenas[self.worker_id].allocator();
         const scratch = &self.pool.scratches[self.worker_id];
+        const scratch_alloc = workerAlloc(self.pool.allocator);
 
         while (self.completed.load(.acquire) < n) {
             const idx = self.claimNextReady() orelse {
@@ -218,6 +219,7 @@ const WorkerCtx = struct {
             self.outcomes[idx] = executeTxSpeculative(
                 arena,
                 scratch,
+                scratch_alloc,
                 evm,
                 self.base,
                 self.mv,
@@ -362,6 +364,7 @@ pub fn executeBlockParallel(
 fn executeTxSpeculative(
     arena: std.mem.Allocator,
     scratch: *std.ArrayList(u8),
+    scratch_alloc: std.mem.Allocator,
     evm: *guillotine_backend.ReusableEvm,
     base: *const parallel_state.BaseSnapshot,
     mv: *parallel_state.MVMemory,
@@ -390,6 +393,7 @@ fn executeTxSpeculative(
 
     var spec = parallel_state.SpeculativeHost{
         .arena = arena,
+        .scratch_alloc = scratch_alloc,
         .base = base,
         .mv = mv,
         .tx_idx = tx_idx,
