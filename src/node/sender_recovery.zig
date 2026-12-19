@@ -385,7 +385,10 @@ pub const StreamingRecovery = struct {
             self.consumer_batch.store(batch_idx, .release);
         }
         if (self.batch_ready[batch_idx].load(.acquire) == 0) {
-            var fallback_arena = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
+            // Solo callers can help without start(). Zig's page allocator uses
+            // WasmAllocator on WASM, where SmpAllocator cannot be instantiated.
+            const backing = if (comptime threads_available) std.heap.smp_allocator else std.heap.page_allocator;
+            var fallback_arena = std.heap.ArenaAllocator.init(backing);
             defer fallback_arena.deinit();
             var sfa = std.heap.stackFallback(4096, fallback_arena.allocator());
             const scratch = sfa.get();
@@ -770,6 +773,8 @@ test "StreamingRecovery waitForTx work-helps solo without workers and preserves 
         defer sr.deinit(a);
         for (0..block.inputs.len) |i| {
             try sr.waitForTx(i);
+            const expected_hash = tx_encoding.transactionHash(raw_txs[i].raw);
+            try std.testing.expectEqualSlices(u8, &expected_hash, &sr.tx_hashes[i]);
             const want = if (i == 5) sentinel else block.expected[i];
             try std.testing.expectEqualSlices(u8, &want.bytes, &senders[i].bytes);
         }
