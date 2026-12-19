@@ -94,7 +94,8 @@ pub const TxInput = struct {
     decoded: tx_encoding.DecodedEnvelope,
     tx: primitives.Transaction.LegacyTransaction,
     sender: primitives.Address,
-    tx_hash: [32]u8,
+    /// Borrowed signed envelope. The block owns the bytes through runBatch.
+    raw: []const u8,
     impersonated_legacy: bool,
 };
 
@@ -130,6 +131,8 @@ const SpecLog = struct {
 };
 
 const TxOutcome = struct {
+    // WorkerCtx fills this for every result before publishing completion.
+    tx_hash: [32]u8 = undefined,
     force_serial: bool = true,
     accessed_coinbase: bool = false,
     success: bool = false,
@@ -227,6 +230,9 @@ const WorkerCtx = struct {
                 &self.inputs[idx],
                 self.cfg,
             );
+            // Each index is claimed once. Hash even a speculative failure so
+            // ordered re-execution uses the original signed bytes as well.
+            self.outcomes[idx].tx_hash = tx_encoding.transactionHash(self.inputs[idx].raw);
             self.tx_status[idx].store(2, .release);
             _ = self.completed.fetchAdd(1, .acq_rel);
         }
@@ -681,6 +687,7 @@ fn commitOutcomes(
             sm,
             adapter,
             &inp,
+            out.tx_hash,
             cfg,
             tx_index,
             remaining_gas,
@@ -841,6 +848,7 @@ fn executeSerialFallback(
     sm: *state_manager.StateManager,
     adapter: *host_adapter.HostAdapter,
     inp: *const TxInput,
+    tx_hash: [32]u8,
     cfg: ParallelConfig,
     tx_index: usize,
     remaining_gas: u64,
@@ -885,7 +893,7 @@ fn executeSerialFallback(
             .hardfork_override = cfg.hardfork,
             .remaining_block_gas = remaining_gas,
             .remaining_block_blob_gas = remaining_blob,
-            .canonical_tx_hash = inp.tx_hash,
+            .canonical_tx_hash = tx_hash,
             .touched_accounts = touched_accounts,
             .reusable_evm = cfg.reusable_evm,
             .pq_precompiles = cfg.pq_precompiles,
@@ -900,14 +908,14 @@ fn executeSerialFallback(
         const bg_u64 = std.math.cast(u64, bg) orelse return error.TooManyBlobs;
         cumulative_blob_gas.* = std.math.add(u64, cumulative_blob_gas.*, bg_u64) catch return error.TooManyBlobs;
     }
-    receipt.transaction_hash = inp.tx_hash;
+    receipt.transaction_hash = tx_hash;
     receipt.transaction_index = @intCast(tx_index);
     receipt.block_hash = cfg.block_hash;
     receipt.block_number = cfg.block_number;
     receipt.cumulative_gas_used = @as(u256, cumulative_gas.*);
     for (@constCast(receipt.logs)) |*ev| {
         ev.block_number = cfg.block_number;
-        ev.transaction_hash = inp.tx_hash;
+        ev.transaction_hash = tx_hash;
         ev.transaction_index = receipt.transaction_index;
         ev.log_index = next_log_index.*;
         next_log_index.* += 1;
@@ -925,9 +933,9 @@ fn buildCommittedReceipt(
     cumulative_gas: u64,
     next_log_index: *u32,
 ) !primitives.Receipt.Receipt {
-    const logs = try cloneLogsForReceipt(allocator, out.logs, cfg.block_number, inp.tx_hash, @intCast(tx_index), next_log_index);
+    const logs = try cloneLogsForReceipt(allocator, out.logs, cfg.block_number, out.tx_hash, @intCast(tx_index), next_log_index);
     return .{
-        .transaction_hash = inp.tx_hash,
+        .transaction_hash = out.tx_hash,
         .transaction_index = @intCast(tx_index),
         .block_hash = cfg.block_hash,
         .block_number = cfg.block_number,

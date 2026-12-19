@@ -71,6 +71,7 @@ fn runSequential(
     var cum_gas: u64 = 0;
     var next_log: u32 = 0;
     for (inputs, 0..) |inp, i| {
+        const tx_hash = tx_encoding.transactionHash(inp.raw);
         var r = try tx_processor.processTransactionWithOptions(
             allocator,
             sm,
@@ -82,20 +83,20 @@ fn runSequential(
                 .backend = cfg.backend,
                 .hardfork_override = cfg.hardfork,
                 .remaining_block_gas = cfg.block_gas_limit - cum_gas,
-                .canonical_tx_hash = inp.tx_hash,
+                .canonical_tx_hash = tx_hash,
                 .reusable_evm = &reusable,
             },
         );
         errdefer r.deinit(allocator);
         cum_gas += @intCast(r.gas_used);
-        r.transaction_hash = inp.tx_hash;
+        r.transaction_hash = tx_hash;
         r.transaction_index = @intCast(i);
         r.block_hash = cfg.block_hash;
         r.block_number = cfg.block_number;
         r.cumulative_gas_used = cum_gas;
         for (@constCast(r.logs)) |*ev| {
             ev.block_number = cfg.block_number;
-            ev.transaction_hash = inp.tx_hash;
+            ev.transaction_hash = tx_hash;
             ev.transaction_index = r.transaction_index;
             ev.log_index = next_log;
             next_log += 1;
@@ -112,19 +113,16 @@ test "parallel_exec matches sequential execution bit-for-bit on disjoint, confli
 
     // Contract: reads slot = calldataload(0), increments by 1, stores back, emits LOG1(slot, new_val),
     // and reverts if calldataload(32) == 1.
-    // PUSH1 0x20 CALLDATALOAD PUSH1 1 EQ PUSH1 0x2b JUMPI
+    // PUSH1 0x20 CALLDATALOAD PUSH1 1 EQ PUSH1 0x1d JUMPI
     // PUSH1 0x00 CALLDATALOAD DUP1 SLOAD PUSH1 1 ADD DUP1 DUP3 SSTORE
-    // PUSH1 0x00 MSTORE SWAP1 PUSH1 0x20 PUSH1 0x00 LOG1 STOP
-    // JUMPDEST(0x2b) PUSH1 0x00 PUSH1 0x00 REVERT
-    const bytecode = [_]u8{
-        0x60, 0x20, 0x35, 0x60, 0x01, 0x14, 0x60, 0x1c, 0x57,
+    // PUSH1 0x00 MSTORE PUSH1 0x20 PUSH1 0x00 LOG1 STOP
+    // JUMPDEST(0x1d) PUSH1 0x00 PUSH1 0x00 REVERT
+    const code = [_]u8{
+        0x60, 0x20, 0x35, 0x60, 0x01, 0x14, 0x60, 0x1d, 0x57,
         0x60, 0x00, 0x35, 0x80, 0x54, 0x60, 0x01, 0x01, 0x80,
-        0x82, 0x55, 0x60, 0x00, 0x52, 0x90, 0x60, 0x20, 0x60,
-        0x00, 0xa1, 0x00, 0x5b, 0x60, 0x00, 0x60, 0x00, 0xfd,
+        0x82, 0x55, 0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00,
+        0xa1, 0x00, 0x5b, 0x60, 0x00, 0x60, 0x00, 0xfd,
     };
-    // Patch JUMPI target to offset 30 (0x1e, where JUMPDEST 0x5b sits).
-    var code = bytecode;
-    code[7] = 0x1e;
 
     var senders: [8]SenderKey = undefined;
     for (0..8) |i| senders[i] = try makeSender(@intCast(i));
@@ -156,6 +154,8 @@ test "parallel_exec matches sequential execution bit-for-bit on disjoint, confli
     }
 
     var nonces = [_]u64{0} ** 8;
+    var signed_hashes = std.ArrayList([32]u8){};
+    defer signed_hashes.deinit(allocator);
     // 1. 8 disjoint contract calls (slots 0..7)
     for (0..8) |i| {
         var data = [_]u8{0} ** 64;
@@ -163,11 +163,12 @@ test "parallel_exec matches sequential execution bit-for-bit on disjoint, confli
         const s = try signLegacy(allocator, senders[i], nonces[i], contract, 0, &data, 100_000, 2_000_000_000);
         nonces[i] += 1;
         try owned_raws.append(allocator, s.raw);
+        try signed_hashes.append(allocator, s.hash);
         try inputs.append(allocator, .{
             .decoded = s.decoded,
             .tx = tx_encoding.envelopeToLegacyLikeTx(s.decoded),
             .sender = senders[i].address,
-            .tx_hash = s.hash,
+            .raw = s.raw,
             .impersonated_legacy = false,
         });
     }
@@ -179,11 +180,12 @@ test "parallel_exec matches sequential execution bit-for-bit on disjoint, confli
         const s = try signLegacy(allocator, senders[i], nonces[i], contract, 0, &data, 100_000, 2_000_000_000);
         nonces[i] += 1;
         try owned_raws.append(allocator, s.raw);
+        try signed_hashes.append(allocator, s.hash);
         try inputs.append(allocator, .{
             .decoded = s.decoded,
             .tx = tx_encoding.envelopeToLegacyLikeTx(s.decoded),
             .sender = senders[i].address,
-            .tx_hash = s.hash,
+            .raw = s.raw,
             .impersonated_legacy = false,
         });
     }
@@ -193,11 +195,12 @@ test "parallel_exec matches sequential execution bit-for-bit on disjoint, confli
         const s = try signLegacy(allocator, senders[pair[0]], nonces[pair[0]], senders[pair[1]].address, 12345, &.{}, 21_000, 2_000_000_000);
         nonces[pair[0]] += 1;
         try owned_raws.append(allocator, s.raw);
+        try signed_hashes.append(allocator, s.hash);
         try inputs.append(allocator, .{
             .decoded = s.decoded,
             .tx = tx_encoding.envelopeToLegacyLikeTx(s.decoded),
             .sender = senders[pair[0]].address,
-            .tx_hash = s.hash,
+            .raw = s.raw,
             .impersonated_legacy = false,
         });
     }
@@ -206,12 +209,30 @@ test "parallel_exec matches sequential execution bit-for-bit on disjoint, confli
         const s = try signLegacy(allocator, senders[7], nonces[7], coinbase, 9999, &.{}, 21_000, 2_000_000_000);
         nonces[7] += 1;
         try owned_raws.append(allocator, s.raw);
+        try signed_hashes.append(allocator, s.hash);
         try inputs.append(allocator, .{
             .decoded = s.decoded,
             .tx = tx_encoding.envelopeToLegacyLikeTx(s.decoded),
             .sender = senders[7].address,
-            .tx_hash = s.hash,
+            .raw = s.raw,
             .impersonated_legacy = false,
+        });
+    }
+
+    // 5. Exercise the early force_serial return with a separate signed call.
+    // It emits a log so the ordered path must set both contextual hashes.
+    {
+        var data = [_]u8{0} ** 64;
+        data[31] = 8;
+        const s = try signLegacy(allocator, senders[0], nonces[0], contract, 0, &data, 100_000, 2_000_000_000);
+        try owned_raws.append(allocator, s.raw);
+        try signed_hashes.append(allocator, s.hash);
+        try inputs.append(allocator, .{
+            .decoded = s.decoded,
+            .tx = tx_encoding.envelopeToLegacyLikeTx(s.decoded),
+            .sender = senders[0].address,
+            .raw = s.raw,
+            .impersonated_legacy = true,
         });
     }
 
@@ -285,6 +306,22 @@ test "parallel_exec matches sequential execution bit-for-bit on disjoint, confli
     try std.testing.expectEqual(seq_gas, par_res.cumulative_gas_used);
     try std.testing.expect(par_res.committed_parallel >= 8);
     try std.testing.expectEqual(seq_receipts.items.len, par_receipts.items.len);
+    // The receipt trie omits contextual RPC fields, including the signed
+    // transaction hash on each receipt and log. Check those independently.
+    try std.testing.expect(par_res.reexecuted_serial >= 1);
+    try std.testing.expectEqual(1, par_receipts.items[0].logs.len);
+    try std.testing.expectEqual(1, par_receipts.items[par_receipts.items.len - 1].logs.len);
+    try std.testing.expectEqual(signed_hashes.items.len, par_receipts.items.len);
+    for (signed_hashes.items, seq_receipts.items, par_receipts.items) |expected, seq, par| {
+        try std.testing.expectEqual(expected, seq.transaction_hash);
+        try std.testing.expectEqual(expected, par.transaction_hash);
+        try std.testing.expectEqual(seq.logs.len, par.logs.len);
+        for (seq.logs, par.logs) |sl, pl| {
+            try std.testing.expectEqual(expected, sl.transaction_hash);
+            try std.testing.expectEqual(expected, pl.transaction_hash);
+            try std.testing.expectEqual(sl.log_index, pl.log_index);
+        }
+    }
 
     const seq_rcpt_root = try block_builder.computeReceiptsRoot(allocator, seq_receipts.items);
     const par_rcpt_root = try block_builder.computeReceiptsRoot(allocator, par_receipts.items);
@@ -371,7 +408,7 @@ fn appendSignedTx(
         .decoded = s.decoded,
         .tx = tx_encoding.envelopeToLegacyLikeTx(s.decoded),
         .sender = sender.address,
-        .tx_hash = s.hash,
+        .raw = s.raw,
         .impersonated_legacy = false,
     });
 }

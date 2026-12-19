@@ -6620,7 +6620,7 @@ fn materializeImportedBlock(
                             .decoded = decoded,
                             .tx = tx_encoding.envelopeToLegacyLikeTx(decoded),
                             .sender = sender,
-                            .tx_hash = tx_encoding.transactionHash(tx_data.raw),
+                            .raw = tx_data.raw,
                             .impersonated_legacy = imp,
                         };
                     }
