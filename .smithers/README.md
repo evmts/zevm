@@ -16,7 +16,7 @@ ZEVM (`evmts/zevm`) is built, audited, and published through its public Smithers
 - **Non-maintainers are encouraged to run tests, fuzzers, and Uphill audits locally and on PRs.**
 - Pull requests and external runs execute with `SMITHERS_TRUST=untrusted`, `SMITHERS_CACHE_NAMESPACE=pr-<N>`, and zero write tokens (`build.smithers.sh` returns `403` on writes with a read token).
 - Untrusted runs produce full advisory audit reports clearly badged `Untrusted External Run`, and can **never** poison trunk cache or skip required controlled-sandbox merge gates.
-- Approvals and merges are locked to authenticated humans (`policy.approvals: { approve: "person", merge: "person" }`, `.smithers/merge.json`).
+- An independent AI reviewer such as Fable can complete repository review. Authorized agents may use the GitHub landing path after checks pass. Smithers Cloud still enforces its own identity checks for Cloud approvals and merges.
 
 ## Native Dependency Keys
 

@@ -33,7 +33,7 @@ ZEVM uses `https://build.smithers.sh` as its shared Smithers Cloud object store 
 - Pull requests and external contributor runs use `SMITHERS_TRUST=untrusted`, `SMITHERS_CACHE_NAMESPACE=pr-<number>`, and read-only cache credentials (`build.smithers.sh` refuses `PUT`/`DELETE` with `403`).
 - Untrusted runs produce advisory audit reports badged `Untrusted External Run` and can never poison trunk cache or bypass required controlled-sandbox gates.
 - Trunk cache writes (`SMITHERS_CACHE_WRITE_TOKEN`) run exclusively on controlled `main` builds.
-- Approvals and merges are locked to authenticated humans (`policy.approvals: { approve: "person", merge: "person" }`, `.smithers/merge.json`).
+- An independent AI reviewer such as Fable can perform the code review. Authorized agents may land verified changes through GitHub. Smithers Cloud separately restricts its approval and merge operations to authenticated people.
 
 ## Lighthouse-Style Backpressure Audit
 

@@ -159,7 +159,7 @@ Under the assignment, the agent may do the following without further maintainer 
 - Land it only after a review by a separate model session that did not write the change, with every blocking finding fixed.
 - Dispatch `release.yml` with `publish=true` once `CI` passes on that exact `main` commit, then watch it to completion.
 
-The assignment does not let the agent approve or merge any other change, change or bypass the `.smithers/FACTORY.ts` approval policy or protected paths, bypass CI or `npm` environment protection rules, read or change secrets, or publish a version that npm already has. The assignment does not cover edits to this Agent-Owned Releases section or to `AGENTS.md` rule 4; those need maintainer review. If FACTORY.ts enforcement blocks the landing, the agent stops and reports. Without an assignment, rule 4 in `AGENTS.md` applies unchanged.
+The assignment does not let the agent approve or merge any other change, change or bypass the `.smithers/FACTORY.ts` approval policy or protected paths, bypass CI or `npm` environment protection rules, read or change secrets, or publish a version that npm already has. Changes to this section or to `AGENTS.md` rule 4 need separate authorization and independent review. An AI reviewer such as Fable can perform that review. If FACTORY.ts enforcement blocks the landing, the agent stops and reports. Without an assignment, rule 4 in `AGENTS.md` applies unchanged.
 
 ## Published Release Asset Gate
 
