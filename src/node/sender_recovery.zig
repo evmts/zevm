@@ -43,7 +43,7 @@ pub const Failure = struct {
 /// `out[i]` under `fork` rules (see `tx_encoding.recoverEnvelopeSenderForFork`).
 /// Returns null on success, or the lowest-index failure. `allocator` is used
 /// only on the sequential path; parallel workers recover into private arenas
-/// on `std.heap.page_allocator`, so `allocator` need not be thread-safe.
+/// on `std.heap.smp_allocator`, so `allocator` need not be thread-safe.
 /// `out.len` must equal `inputs.len`.
 pub fn recoverSenders(
     allocator: std.mem.Allocator,
