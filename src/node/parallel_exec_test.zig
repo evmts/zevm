@@ -236,6 +236,17 @@ test "parallel_exec matches sequential execution bit-for-bit on disjoint, confli
         });
     }
 
+    // Sender 0's previous call must run serially. An intervening transfer
+    // and a second call to the same slot must still observe canonical order.
+    nonces[0] += 1;
+    try appendSignedTx(allocator, &owned_raws, &inputs, senders[4], &nonces[4], senders[0].address, 900, &.{}, 21_000);
+    var same_slot = [_]u8{0} ** 64;
+    same_slot[31] = 8;
+    try appendSignedTx(allocator, &owned_raws, &inputs, senders[0], &nonces[0], contract, 0, &same_slot, 100_000);
+    for (inputs.items[signed_hashes.items.len..]) |input| {
+        try signed_hashes.append(allocator, tx_encoding.transactionHash(input.raw));
+    }
+
     const block_ctx = guillotine_mini.BlockContext{
         .chain_id = 1,
         .block_number = 10,
@@ -308,7 +319,9 @@ test "parallel_exec matches sequential execution bit-for-bit on disjoint, confli
     try std.testing.expectEqual(seq_receipts.items.len, par_receipts.items.len);
     // The receipt trie omits contextual RPC fields, including the signed
     // transaction hash on each receipt and log. Check those independently.
-    try std.testing.expect(par_res.reexecuted_serial >= 1);
+    try std.testing.expect(par_res.reexecuted_serial >= 2);
+    try std.testing.expectEqual(inputs.items.len, par_res.committed_parallel + par_res.reexecuted_serial);
+    try std.testing.expectEqual(2, try sm_par.getStorage(contract, 8));
     try std.testing.expectEqual(1, par_receipts.items[0].logs.len);
     try std.testing.expectEqual(1, par_receipts.items[par_receipts.items.len - 1].logs.len);
     try std.testing.expectEqual(signed_hashes.items.len, par_receipts.items.len);

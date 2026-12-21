@@ -168,25 +168,31 @@ pub fn canRunParallel(
     return exec.parallelism() > 1;
 }
 
-/// Builds per-tx `sender_prev[i]` dependency links and counts unique senders.
-fn buildSenderDeps(
+/// Each sender forms one chain in block order. Only the worker claiming
+/// its head can follow its links, so publication between successive nonces
+/// needs no per-transaction synchronization. Commit still runs in block order.
+fn buildSenderChains(
     allocator: std.mem.Allocator,
     inputs: []const TxInput,
-    sender_prev: []?u32,
+    heads: []u32,
+    next: []?u32,
 ) !usize {
     var last_by_sender = std.AutoHashMapUnmanaged([20]u8, u32).empty;
     defer last_by_sender.deinit(allocator);
     try last_by_sender.ensureTotalCapacity(allocator, @intCast(@min(inputs.len, 2048)));
+    var count: usize = 0;
     for (inputs, 0..) |inp, i| {
         const gop = try last_by_sender.getOrPut(allocator, inp.sender.bytes);
         if (gop.found_existing) {
-            sender_prev[i] = gop.value_ptr.*;
+            next[gop.value_ptr.*] = @intCast(i);
         } else {
-            sender_prev[i] = null;
+            heads[count] = @intCast(i);
+            count += 1;
         }
         gop.value_ptr.* = @intCast(i);
+        next[i] = null;
     }
-    return last_by_sender.count();
+    return count;
 }
 
 const WorkerCtx = struct {
@@ -195,12 +201,11 @@ const WorkerCtx = struct {
     base: *const parallel_state.BaseSnapshot,
     mv: *parallel_state.MVMemory,
     inputs: []const TxInput,
-    sender_prev: []const ?u32,
-    tx_status: []std.atomic.Value(u8),
+    heads: []const u32,
+    next: []const ?u32,
     outcomes: []TxOutcome,
     cfg: *const ParallelConfig,
-    scan_floor: *std.atomic.Value(usize),
-    completed: *std.atomic.Value(usize),
+    next_head: *std.atomic.Value(usize),
 
     fn runTask(raw: *anyopaque) void {
         const self: *WorkerCtx = @ptrCast(@alignCast(raw));
@@ -208,53 +213,32 @@ const WorkerCtx = struct {
     }
 
     fn run(self: *WorkerCtx) void {
-        const n = self.inputs.len;
         const evm = &self.pool.evms[self.worker_id];
         const arena = self.pool.arenas[self.worker_id].allocator();
         const scratch = &self.pool.scratches[self.worker_id];
         const scratch_alloc = workerAlloc(self.pool.allocator);
 
-        while (self.completed.load(.acquire) < n) {
-            const idx = self.claimNextReady() orelse {
-                std.atomic.spinLoopHint();
-                continue;
-            };
-            self.outcomes[idx] = executeTxSpeculative(
-                arena,
-                scratch,
-                scratch_alloc,
-                evm,
-                self.base,
-                self.mv,
-                @intCast(idx),
-                &self.inputs[idx],
-                self.cfg,
-            );
-            // Each index is claimed once. Hash even a speculative failure so
-            // ordered re-execution uses the original signed bytes as well.
-            self.outcomes[idx].tx_hash = tx_encoding.transactionHash(self.inputs[idx].raw);
-            self.tx_status[idx].store(2, .release);
-            _ = self.completed.fetchAdd(1, .acq_rel);
-        }
-    }
-
-    fn claimNextReady(self: *WorkerCtx) ?usize {
-        const n = self.inputs.len;
-        var floor = self.scan_floor.load(.monotonic);
-        while (floor < n and self.tx_status[floor].load(.acquire) != 0) : (floor += 1) {}
-        _ = self.scan_floor.fetchMax(floor, .monotonic);
-
-        var i = floor;
-        while (i < n) : (i += 1) {
-            if (self.tx_status[i].load(.monotonic) != 0) continue;
-            if (self.sender_prev[i]) |prev| {
-                if (self.tx_status[prev].load(.acquire) < 2) continue;
-            }
-            if (self.tx_status[i].cmpxchgWeak(0, 1, .acq_rel, .monotonic) == null) {
-                return i;
+        while (true) {
+            const ticket = self.next_head.fetchAdd(1, .monotonic);
+            if (ticket >= self.heads.len) return;
+            var pending: ?u32 = self.heads[ticket];
+            while (pending) |idx| : (pending = self.next[idx]) {
+                self.outcomes[idx] = executeTxSpeculative(
+                    arena,
+                    scratch,
+                    scratch_alloc,
+                    evm,
+                    self.base,
+                    self.mv,
+                    @intCast(idx),
+                    &self.inputs[idx],
+                    self.cfg,
+                );
+                // Each index is claimed once. Hash even a speculative failure so
+                // ordered re-execution uses the original signed bytes as well.
+                self.outcomes[idx].tx_hash = tx_encoding.transactionHash(self.inputs[idx].raw);
             }
         }
-        return null;
     }
 };
 
@@ -312,9 +296,11 @@ pub fn executeBlockParallel(
     if (n < min_parallel_txs) return null;
     if (!cfg.force_parallel and !hasHeavyParallelWork(inputs)) return null;
 
-    const sender_prev = try allocator.alloc(?u32, n);
-    defer allocator.free(sender_prev);
-    const unique_senders = try buildSenderDeps(allocator, inputs, sender_prev);
+    const heads = try allocator.alloc(u32, n);
+    defer allocator.free(heads);
+    const next = try allocator.alloc(?u32, n);
+    defer allocator.free(next);
+    const unique_senders = try buildSenderChains(allocator, inputs, heads, next);
     if (unique_senders < 2) return null;
 
     const base = try parallel_state.BaseSnapshot.init(sm, flat, cfg.parent_hash);
@@ -329,14 +315,7 @@ pub fn executeBlockParallel(
 
     const outcomes = try allocator.alloc(TxOutcome, n);
     defer allocator.free(outcomes);
-    @memset(outcomes, .{});
-
-    const tx_status = try allocator.alloc(std.atomic.Value(u8), n);
-    defer allocator.free(tx_status);
-    for (tx_status) |*st| st.* = std.atomic.Value(u8).init(0);
-
-    var scan_floor = std.atomic.Value(usize).init(0);
-    var completed = std.atomic.Value(usize).init(0);
+    var next_head = std.atomic.Value(usize).init(0);
 
     const prof = telemetry.currentBlockProfile();
     const t_exec = if (prof != null) telemetry.nowNs() else 0;
@@ -350,12 +329,11 @@ pub fn executeBlockParallel(
             .base = &base,
             .mv = &mv,
             .inputs = inputs,
-            .sender_prev = sender_prev,
-            .tx_status = tx_status,
+            .heads = heads[0..unique_senders],
+            .next = next,
             .outcomes = outcomes,
             .cfg = &cfg,
-            .scan_floor = &scan_floor,
-            .completed = &completed,
+            .next_head = &next_head,
         };
         tasks[w] = .{ .ctx = @ptrCast(&ctxs[w]), .run = WorkerCtx.runTask };
     }
@@ -1043,4 +1021,23 @@ fn accessListFromEnvelope(
         items[i] = .{ .address = entry.address, .storage_keys = entry.storage_keys };
     }
     return items;
+}
+
+test "parallel_exec partitions interleaved senders in first-seen order without duplicate work" {
+    const senders = [_]u8{ 7, 9, 7, 3, 7, 9, 7, 7, 7, 2, 7 };
+    var inputs: [senders.len]TxInput = undefined;
+    for (senders, &inputs) |id, *input| input.sender = primitives.Address.fromU256(id);
+    var heads: [senders.len]u32 = undefined;
+    var next: [senders.len]?u32 = undefined;
+    const count = try buildSenderChains(std.testing.allocator, &inputs, &heads, &next);
+    try std.testing.expectEqualSlices(u32, &.{ 0, 1, 3, 9 }, heads[0..count]);
+    const expected = [_]?u32{ 2, 5, 4, null, 6, null, 7, 8, 10, null, null };
+    try std.testing.expectEqualSlices(?u32, &expected, &next);
+
+    // The caller skips parallel execution for a single sender.
+    for (&inputs) |*input| input.sender = primitives.Address.ZERO;
+    try std.testing.expectEqual(1, try buildSenderChains(std.testing.allocator, &inputs, &heads, &next));
+    try std.testing.expectEqual(0, heads[0]);
+    for (next[0 .. next.len - 1], 1..) |link, i| try std.testing.expectEqual(i, link.?);
+    try std.testing.expect(next[next.len - 1] == null);
 }
