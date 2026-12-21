@@ -488,8 +488,10 @@ pub const ram_recent_window = rewind.ram_recent_window;
 pub const ram_block_retention_bound = rewind.ram_block_retention_bound;
 
 /// Persists `safe` and `finalized` forkchoice pointers in `DiskChainStore` and
-/// flushes finalized `FlatDb` layers in coalesced batches (every 16 finalized
-/// blocks, or immediately when a competing side branch exists) while
+/// batches finalized `FlatDb` writes at 16 layers, or four when a long
+/// unfinalized chain keeps the layer count high. At that threshold,
+/// branches, staged descendants and retention pressure force a flush.
+/// In the meantime,
 /// `hasExecutableState` immediately enforces the finalized floor. Periodic
 /// durable checkpoints cover each 256-block boundary, including jumps.
 pub fn syncFinalityHeads(
@@ -519,6 +521,8 @@ pub fn syncFinalityHeads(
     };
 }
 
+const delayed_batch_threshold = 32;
+
 fn checkpointFinality(host: *FullNodeHost, fin: chain_store.BlockPointer) !void {
     const db = &host.node.flat;
     const durable = fin.number / 256 > host.synced_finalized / 256;
@@ -531,7 +535,17 @@ fn checkpointFinality(host: *FullNodeHost, fin: chain_store.BlockPointer) !void 
         const layer = db.layers.layers.get(fin.hash) orelse return;
         const count = db.layers.count();
         const has_sibling = std.mem.eql(u8, &fin.hash, &host.node.head_hash) and count > layer.layer_depth;
-        if (!durable and layer.layer_depth < 16 and count < 32 and !has_sibling) return;
+        if (!durable and layer.layer_depth < 16 and !has_sibling) {
+            if (count < delayed_batch_threshold) return;
+            // A straight chain can have many descendants above finality.
+            // Only the finalized prefix is flushable. Keep that batch short
+            // and leave room for the next import before the retention limit.
+            if (layer.layer_depth < 4 and count < host.node.options.max_unpersisted_layers -| 1) {
+                if (db.layers.layers.get(host.node.head_hash)) |head| {
+                    if (head.layer_depth == count) return;
+                }
+            }
+        }
         try db.flushTo(fin.hash, durable);
     }
     if (durable) host.synced_finalized = fin.number;
@@ -705,6 +719,49 @@ pub fn adoptPivotBundle(
     try restoreHeadOnReopen(rt, host);
 }
 
+fn restoreHeader(rt: *runtime_mod.NodeRuntime, hdr: *const primitives.BlockHeader.BlockHeader) void {
+    rt.head_block_timestamp = hdr.timestamp;
+    if (!rt.dev_runtime.config.block_gas_limit_overridden and hdr.gas_limit > 0) {
+        rt.dev_runtime.config.block_gas_limit = hdr.gas_limit;
+    }
+    if (hdr.base_fee_per_gas) |bf| {
+        const child_fork = rt.hardforkAt(hdr.number + 1, hdr.timestamp + 1);
+        rt.base_fee = if (child_fork.isAtLeast(.LONDON))
+            block_builder.expectedBaseFeePerGas(hdr) catch bf
+        else
+            bf;
+    }
+    if (hdr.excess_blob_gas) |excess| {
+        rt.blob_base_fee = blob_fee.blobBaseFeeAt(rt.hardfork_config, hdr.number, hdr.timestamp, excess);
+    }
+}
+
+/// A delayed batch can leave a few finalized layers behind after a crash.
+/// Finish only the verified prefix before accepting new payloads. The saved
+/// canonical index stays in place until forkchoice validates a new head.
+pub fn finishRecoveredBatch(rt: *runtime_mod.NodeRuntime) !void {
+    if (comptime !enabled) return;
+    const host = rt.full orelse return;
+    const node = &host.node;
+    const saved = node.chain.head orelse return;
+    const marker = node.flat.persistedMarker();
+    // Below the delayed-write threshold preserve the short-window restart
+    // contract: the marker remains the head with finalized layers in RAM.
+    if (saved.number -| marker.number < delayed_batch_threshold) return;
+    const fin = node.chain.finalized orelse return;
+    if (node.head_number >= fin.number or fin.number <= marker.number) return;
+    const block = rt.blockchain.getBlockLocal(fin.hash) orelse return error.MissingCanonicalBlock;
+    try node.flat.flushTo(fin.hash, false);
+    node.head_hash = fin.hash;
+    node.head_number = fin.number;
+    rt.state.resetOverlay();
+    node.attachStateManager(&rt.state, fin.hash);
+    rt.head_block_number = fin.number;
+    restoreHeader(rt, &block.header);
+    rt.blockchain.block_store.cached_head = fin.number;
+    rt.blockchain.block_store.cached_head_count = rt.blockchain.block_store.canonical_chain.count();
+}
+
 fn restoreHeadOnReopen(rt: *runtime_mod.NodeRuntime, host: *FullNodeHost) !void {
     rt.head_block_number = host.node.head_number;
     if (host.node.chain.safe) |s| rt.engine_safe_hash = s.hash;
@@ -730,21 +787,7 @@ fn restoreHeadOnReopen(rt: *runtime_mod.NodeRuntime, host: *FullNodeHost) !void 
         var owned_transferred = false;
         defer if (!owned_transferred) d.deinit(rt.allocator);
 
-        const hdr = d.block.header;
-        rt.head_block_timestamp = hdr.timestamp;
-        if (!rt.dev_runtime.config.block_gas_limit_overridden and hdr.gas_limit > 0) {
-            rt.dev_runtime.config.block_gas_limit = hdr.gas_limit;
-        }
-        if (hdr.base_fee_per_gas) |bf| {
-            const child_fork = rt.hardforkAt(hdr.number + 1, hdr.timestamp + 1);
-            rt.base_fee = if (child_fork.isAtLeast(.LONDON))
-                block_builder.expectedBaseFeePerGas(&hdr) catch bf
-            else
-                bf;
-        }
-        if (hdr.excess_blob_gas) |excess| {
-            rt.blob_base_fee = blob_fee.blobBaseFeeAt(rt.hardfork_config, hdr.number, hdr.timestamp, excess);
-        }
+        restoreHeader(rt, &d.block.header);
 
         // Seed head block cleanly into `rt.blockchain` without orphan status so
         // `getBlockByNumber(head)` and parent lookups work immediately in O(1).

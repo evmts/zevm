@@ -3415,35 +3415,69 @@ pub const NodeRuntime = struct {
         return blk.header.number;
     }
 
+    const BackfillCheckpoints = struct {
+        const interval = 64;
+        restore_head: ?u64 = null,
+
+        fn due(self: BackfillCheckpoints, number: u64, imported: usize, remaining: usize) bool {
+            // Never truncate the on-disk canonical chain during catch-up.
+            // Reattach its tip first so retention can make progress.
+            if (self.restore_head) |saved| {
+                if (number <= saved) return number == saved;
+                // Align recovered checkpoints from the tip so at most one
+                // 64-block window remains after the last checkpoint.
+                return imported >= interval and remaining > 0 and remaining % interval == 0;
+            }
+            return remaining >= interval and imported % interval == 0;
+        }
+    };
+
     /// A deep backfill may checkpoint canonical head only when all of these
     /// hold, so a checkpoint can never promote a block that the finished
     /// `forkchoiceUpdated` would not also have made canonical:
     ///   - the call is `forkchoiceUpdated`, not `newPayload`;
     ///   - no persisted rewind is in flight;
-    ///   - the branch extends the current canonical head (not a reorg);
+    ///   - the branch extends the current canonical head and any saved
+    ///     head ahead of the state marker after restart;
     ///   - safe and finalized, when given, lie on that chain with
     ///     `finalized <= safe`.
-    fn backfillMayCheckpoint(
+    /// A pending reorg or newPayload can stage more than a retention
+    /// window. Neither may make a partial branch canonical to free RAM.
+    fn backfillCheckpoints(
         self: *NodeRuntime,
         opts: AncestorImport,
         anchor_hash: [32]u8,
         rewound: bool,
         fetched: []const FetchedEngineFallbackBlock,
-    ) bool {
-        if (!opts.is_forkchoice or rewound) return false;
-        const head_hash = self.canonicalHeadHash() orelse return false;
-        if (!std.mem.eql(u8, &head_hash, &anchor_hash)) return false;
-        var safe_number: ?u64 = null;
-        if (opts.safe_hash) |hash| {
-            safe_number = self.backfillTargetNumber(anchor_hash, fetched, hash) orelse return false;
-        }
-        if (opts.finalized_hash) |hash| {
-            const fin_number = self.backfillTargetNumber(anchor_hash, fetched, hash) orelse return false;
-            if (safe_number) |sn| {
-                if (fin_number > sn) return false;
+    ) ?BackfillCheckpoints {
+        if (!opts.is_forkchoice or rewound) return null;
+        const head_hash = self.canonicalHeadHash() orelse return null;
+        if (!std.mem.eql(u8, &head_hash, &anchor_hash)) return null;
+        var plan = BackfillCheckpoints{};
+        if (comptime full_node_enabled) {
+            if (self.full) |host| {
+                if (host.node.chain.head) |saved| {
+                    // The persisted state can lag the canonical index after
+                    // restart. A branch off that state may still be a reorg.
+                    if (saved.number > self.head_block_number) {
+                        if (fetched.len < 2 * BackfillCheckpoints.interval) return null;
+                        if (fetchedContains(fetched, saved.hash) != saved.number) return null;
+                        plan.restore_head = saved.number;
+                    }
+                }
             }
         }
-        return true;
+        var safe_number: ?u64 = null;
+        if (opts.safe_hash) |hash| {
+            safe_number = self.backfillTargetNumber(anchor_hash, fetched, hash) orelse return null;
+        }
+        if (opts.finalized_hash) |hash| {
+            const fin_number = self.backfillTargetNumber(anchor_hash, fetched, hash) orelse return null;
+            if (safe_number) |sn| {
+                if (fin_number > sn) return null;
+            }
+        }
+        return plan;
     }
 
     fn importEngineMissingAncestors(
@@ -3546,18 +3580,18 @@ pub const NodeRuntime = struct {
                 );
             }
         }
-        const may_checkpoint = self.backfillMayCheckpoint(opts, cursor, rewind_target != null, fetched.items);
-        return self.importFetchedAncestors(missing_hash, fetched.items, may_checkpoint, maybe_session);
+        const checkpoints = self.backfillCheckpoints(opts, cursor, rewind_target != null, fetched.items);
+        return self.importFetchedAncestors(missing_hash, fetched.items, checkpoints, maybe_session);
     }
 
     /// Executes `fetched` oldest-first. Blocks are staged as non-canonical
     /// layers; canonical head moves only at a checkpoint, and only when
-    /// `may_checkpoint` (see `backfillMayCheckpoint`).
+    /// allowed by `backfillCheckpoints`.
     fn importFetchedAncestors(
         self: *NodeRuntime,
         missing_hash: [32]u8,
         fetched: []FetchedEngineFallbackBlock,
-        may_checkpoint: bool,
+        checkpoints: ?BackfillCheckpoints,
         maybe_session: ?*ForkchoiceRewindSession,
     ) anyerror!bool {
         const total_to_import = fetched.len;
@@ -3566,7 +3600,7 @@ pub const NodeRuntime = struct {
                 total_to_import,
                 fetched[total_to_import - 1].block.header.number,
                 fetched[0].block.header.number,
-                may_checkpoint,
+                checkpoints != null,
             });
         }
         var imported_count: usize = 0;
@@ -3593,8 +3627,10 @@ pub const NodeRuntime = struct {
             // newPayload backfills never checkpoint: they validate the whole
             // branch before any canonical pointer moves.
             if (comptime full_node_enabled) {
-                if (may_checkpoint and index >= 64 and imported_count % 64 == 0 and self.full != null) {
-                    _ = try self.setEngineCanonicalHeadDirect(item.block.hash);
+                if (checkpoints) |plan| {
+                    if (self.full != null and plan.due(item.block.header.number, imported_count, index)) {
+                        _ = try self.setEngineCanonicalHeadDirect(item.block.hash);
+                    }
                 }
             }
             if (imported_count % 25 == 0 or imported_count == total_to_import) {

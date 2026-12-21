@@ -26,7 +26,10 @@ pub fn recoverFinalizedLayers(rt: *runtime_mod.NodeRuntime) !void {
     const host = rt.full orelse return;
     const fin = host.node.chain.finalized orelse return;
     const marker = host.node.flat.persistedMarker();
-    if (fin.number <= marker.number or host.node.flat.layers.contains(fin.hash)) return;
+    if (fin.number <= marker.number) return;
+    // A failed write can leave a fully replayed prefix. Recheck its
+    // canonical path on retry, but never move a live head backwards.
+    if (host.node.head_number >= fin.number and host.node.flat.layers.contains(fin.hash)) return;
     if (fin.number - marker.number > host.node.options.max_unpersisted_layers) return error.FinalizedGapTooLarge;
 
     const anchor = (try host.node.chain.getCanonicalHash(marker.number)) orelse return error.MissingCanonicalBlock;
@@ -62,6 +65,7 @@ pub fn recoverFinalizedLayers(rt: *runtime_mod.NodeRuntime) !void {
         const block = rt.blockchain.getBlockLocal(next) orelse return error.MissingParentBlock;
         try rt.replayBlockIntoFlatLayer(block, block.header.requests_hash);
     }
+    try runtime_full.finishRecoveredBatch(rt);
 }
 
 /// Deterministic fault points for tests. Production builds never read this.

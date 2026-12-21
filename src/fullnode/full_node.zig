@@ -155,6 +155,9 @@ pub const FullNode = struct {
     /// recent `min(reorg_window, max_unpersisted_layers / 2)` blocks in RAM so
     /// unfinalized L1 reorgs execute in O(diff) without touching disk.
     pub fn flushRetainingWindow(self: *FullNode, durable: bool) !void {
+        if (self.finalizedRetentionTarget()) |target| {
+            return self.flat.flushTo(target, durable);
+        }
         const keep = @min(self.options.reorg_window, self.options.max_unpersisted_layers / 2);
         if (keep == 0) {
             try self.flat.flushTo(self.head_hash, durable);
@@ -169,6 +172,25 @@ pub const FullNode = struct {
         }
         if (std.mem.eql(u8, &cursor, &self.flat.layers.persisted.hash)) return;
         try self.flat.flushTo(cursor, durable);
+    }
+
+    /// A burst of staged payloads can fill the window between forkchoices.
+    /// Prefer the pending finalized prefix if it frees enough space by itself.
+    /// Flushing past it could evict a valid competing child before promotion.
+    fn finalizedRetentionTarget(self: *const FullNode) ?[32]u8 {
+        const count = self.flat.layers.count();
+        const limit = self.options.max_unpersisted_layers;
+        if (count < limit) return null;
+        const fin = self.chain.finalized orelse return null;
+        const prefix = self.flat.layers.layers.get(fin.hash) orelse return null;
+        if (count -| prefix.layer_depth >= limit) return null;
+
+        // The target must be an ancestor of the current head, even during a head switch.
+        var ancestor = self.flat.layers.layers.get(self.head_hash) orelse return null;
+        while (ancestor.layer_depth > prefix.layer_depth) {
+            ancestor = ancestor.parent_ptr orelse return null;
+        }
+        return if (ancestor == prefix) fin.hash else null;
     }
 
     pub fn flushHead(self: *FullNode, durable: bool) !void {
