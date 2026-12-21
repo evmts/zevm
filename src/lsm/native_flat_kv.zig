@@ -90,6 +90,60 @@ const PendingFlush = struct {
     memories: [kv.Column.count]*memtable.Memtable,
 };
 
+/// Sort only private node pointers while the writer appends the original ops
+/// to the WAL. Each worker owns one disjoint column. Neither links nor reader
+/// visibility change until all workers join and the requested sync succeeds.
+const BatchOrder = struct {
+    const max_workers = 3;
+    const min_nodes = 2048;
+
+    comptime {
+        std.debug.assert(min_nodes >= memtable.batch_threshold);
+    }
+
+    workers: [max_workers]std.Thread = undefined,
+    started: usize = 0,
+    sorted: [kv.Column.count]bool = @splat(false),
+
+    fn start(self: *BatchOrder, nodes: []*memtable.Node, ends: *const [kv.Column.count]usize) void {
+        // One large column (e.g. an ordered deleteRange) cannot amortize
+        // thread startup reliably. Require at least two independent sorts.
+        if (@import("builtin").single_threaded or nodes.len < 2 * min_nodes) return;
+        var count: usize = 0;
+        var start_at: usize = 0;
+        for (ends) |end| {
+            if (end - start_at >= min_nodes) count += 1;
+            start_at = end;
+        }
+        if (count < 2) return;
+        const cpus = std.Thread.getCpuCount() catch return;
+        const limit = @min(cpus -| 1, max_workers, count);
+        while (self.started < limit) {
+            var best: ?usize = null;
+            var largest: usize = min_nodes - 1;
+            var offset: usize = 0;
+            for (ends, 0..) |end, c| {
+                if (!self.sorted[c] and end - offset > largest) {
+                    best = c;
+                    largest = end - offset;
+                }
+                offset = end;
+            }
+            const column = best orelse return;
+            const end = ends[column];
+            const slice = nodes[end - largest .. end];
+            self.workers[self.started] = std.Thread.spawn(.{}, memtable.sortBatch, .{slice}) catch return;
+            self.started += 1;
+            self.sorted[column] = true;
+        }
+    }
+
+    fn join(self: *BatchOrder) void {
+        for (self.workers[0..self.started]) |worker| worker.join();
+        self.started = 0;
+    }
+};
+
 pub const NativeFlatKv = struct {
     const Self = @This();
 
@@ -529,14 +583,23 @@ pub const NativeFlatKv = struct {
                 node.* = try self.columns[@intFromEnum(op.column)].memory.prepare(op.key, op.value, seq);
             }
         }
-        const active = self.activeWal();
-        try active.appendWithBuf(self.allocator, &self.wal_buf, ops, first_seq);
         const last_seq = first_seq + ops.len - 1;
-        if (sync) try active.sync(last_seq);
+        var order = BatchOrder{};
+        {
+            order.start(nodes, &ends);
+            defer order.join();
+            const active = self.activeWal();
+            try active.appendWithBuf(self.allocator, &self.wal_buf, ops, first_seq);
+            if (sync) try active.sync(last_seq);
+        }
         if (ops.len >= memtable.batch_threshold) {
             var start: usize = 0;
             for (ends, 0..) |end, c| {
-                if (end > start) self.columns[c].memory.linkBatch(nodes[start..end]);
+                if (order.sorted[c]) {
+                    self.columns[c].memory.linkSortedBatch(nodes[start..end]);
+                } else if (end > start) {
+                    self.columns[c].memory.linkBatch(nodes[start..end]);
+                }
                 start = end;
             }
         } else {

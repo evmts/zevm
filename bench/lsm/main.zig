@@ -206,5 +206,49 @@ pub fn main() !void {
         }.teardown, .{ .warmup_iters = 2, .min_iters = 1, .max_iters = 32 });
     }
 
+    try benchMultiColumnWrite(allocator, &runner);
     try runner.finish();
+}
+
+/// Isolate a large WAL append and memtable publication. A separate store
+/// keeps the small-write benchmark's 64 KiB flush threshold out of the timer.
+fn benchMultiColumnWrite(allocator: std.mem.Allocator, runner: *harness.Runner) !void {
+    const dir = try makeBenchDir(allocator, "lsm-columns");
+    defer allocator.free(dir);
+    defer std.fs.cwd().deleteTree(dir) catch |err| {
+        std.log.warn("failed to remove LSM benchmark directory: {s}", .{@errorName(err)});
+    };
+    var store: lsm.NativeFlatKv = undefined;
+    try store.init(allocator, dir, .{ .memtable_bytes = 128 * 1024 * 1024 });
+    defer store.deinit();
+
+    const columns = [_]kv_mod.Column{ .accounts, .storage, .history };
+    const keys = try allocator.alloc([32]u8, 4096);
+    defer allocator.free(keys);
+    const ops = try allocator.alloc(kv_mod.Op, keys.len * columns.len);
+    defer allocator.free(ops);
+    var value = [_]u8{0x37} ** 48;
+    for (keys, 0..) |*key, i| {
+        key.* = hashFromU64(8_000_000 + i);
+        for (columns, 0..) |column, j| {
+            ops[i * columns.len + j] = .{ .column = column, .key = key, .value = &value };
+        }
+    }
+
+    const Context = struct {
+        backend: kv_mod.KvBackend,
+        ops: []const kv_mod.Op,
+        value: *[48]u8,
+
+        fn publish(ctx: *@This()) !void {
+            ctx.value[0] +%= 1;
+            try ctx.backend.write(ctx.ops, false);
+        }
+    };
+    var ctx = Context{ .backend = store.backend(), .ops = ops, .value = &value };
+    try runner.run("lsm/kv_write_3_columns_x_4096", &ctx, Context.publish, .{
+        .bytes_per_op = ops.len * (32 + value.len),
+        .warmup_iters = 2,
+        .max_iters = 1,
+    });
 }

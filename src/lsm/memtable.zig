@@ -32,6 +32,11 @@ pub const Node = struct {
     }
 };
 
+/// Orders an unpublished slice of prepared nodes without modifying any node.
+pub fn sortBatch(nodes: []*Node) void {
+    std.mem.sortUnstable(*Node, nodes, {}, Node.lessThan);
+}
+
 pub const Memtable = struct {
     allocator: std.mem.Allocator,
     arena: std.heap.ArenaAllocator,
@@ -131,7 +136,13 @@ pub const Memtable = struct {
             for (nodes) |node| self.link(node);
             return;
         }
-        std.mem.sortUnstable(*Node, nodes, {}, Node.lessThan);
+        sortBatch(nodes);
+        self.linkSortedBatch(nodes);
+    }
+
+    /// Writer only. Nodes must have been ordered by sortBatch for this column.
+    pub fn linkSortedBatch(self: *Memtable, nodes: []const *Node) void {
+        std.debug.assert(nodes.len >= batch_threshold);
         var finger: [max_height]*Node = @splat(self.head);
         var top = self.max_level.load(.monotonic);
         for (nodes) |node| {
