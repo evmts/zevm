@@ -2,6 +2,7 @@
 //! canonical head moves only on a validated `forkchoiceUpdated`, finality
 //! never regresses, and RAM block retention stays inside its window.
 const std = @import("std");
+const kv_mod = @import("../platform/kv.zig");
 const runtime_mod = @import("runtime.zig");
 const runtime_full = @import("runtime_full.zig");
 const fixtures = @import("runtime_full_fixtures_test.zig");
@@ -276,4 +277,68 @@ test "forkchoice safety: in-memory runtime rejects a head that does not descend 
     var rt = try runtime_mod.NodeRuntime.init(std.testing.allocator, .{});
     defer rt.deinit();
     try expectReorgBelowFinalityRejected(&rt, true);
+}
+
+test "forkchoice safety: periodic sync survives earlier writes and retries a failed checkpoint" {
+    if (comptime !runtime_full.enabled) return;
+    const allocator = std.testing.allocator;
+    var chain = try fixtures.produceChain(allocator, 258, 258, fixtures.base_coinbase);
+    defer chain.deinit();
+    const Fault = struct {
+        var durable_ops: ?usize = null;
+        fn write(_: *anyopaque, ops: []const kv_mod.Op, durable: bool) kv_mod.Error!void {
+            if (durable) durable_ops = ops.len;
+            return error.Io;
+        }
+    };
+    for ([_]bool{ false, true }) |already_flushed| {
+        var datadir = try fixtures.TmpDatadir.init(allocator);
+        defer datadir.deinit(allocator);
+        var rt = try fixtures.openFull(allocator, datadir.path);
+        defer rt.deinit();
+        const host = rt.full.?;
+        const db = &host.node.flat;
+        for (1..256) |n| {
+            try fixtures.importAndPromote(&rt, &chain, n, n);
+            rt.setEngineFinalityHeads(chain.at(n).hash, chain.at(n).hash);
+        }
+        try std.testing.expectEqual(@as(u64, 240), db.persistedMarker().number);
+        // Leave a single unflushed layer at 256, below both batching limits.
+        if (!already_flushed) try host.node.flushHead(false);
+        // Test both an exact boundary and a jump from 255 to 257.
+        const height: u64 = if (already_flushed) 257 else 256;
+        try fixtures.importAndPromote(&rt, &chain, 256, height);
+        if (already_flushed) try host.node.flushHead(false);
+        const hash = chain.at(height).hash;
+        {
+            const original = db.kv.vtable;
+            var failing = original.*;
+            failing.write = Fault.write;
+            Fault.durable_ops = null;
+            db.kv.vtable = &failing;
+            defer db.kv.vtable = original;
+            rt.setEngineFinalityHeads(hash, hash);
+        }
+        try std.testing.expect(Fault.durable_ops != null);
+        try std.testing.expectEqual(already_flushed, Fault.durable_ops.? == 0);
+        try std.testing.expectEqual(if (already_flushed) height else 255, db.persistedMarker().number);
+        try std.testing.expectEqual(height, host.node.chain.finalized.?.number);
+        try std.testing.expectEqual(@as(u64, 0), host.synced_finalized);
+
+        const kv = host.kv;
+        const before = if (kv.active_wal) |wal| wal.synced_seq else kv.log_file.synced_seq;
+        try std.testing.expect(before < kv.visible_seq.load(.acquire));
+
+        // Retry with an identical forkchoice or a stale finalized ancestor.
+        rt.setEngineFinalityHeads(hash, if (already_flushed) chain.at(255).hash else hash);
+        try std.testing.expectEqual(height, db.persistedMarker().number);
+        try std.testing.expectEqual(height, host.synced_finalized);
+        const synced = if (kv.active_wal) |wal| wal.synced_seq else kv.log_file.synced_seq;
+        try std.testing.expectEqual(kv.visible_seq.load(.acquire), synced);
+        try fixtures.importAndPromote(&rt, &chain, height + 1, 258);
+        rt.setEngineFinalityHeads(chain.at(258).hash, chain.at(258).hash);
+        try std.testing.expectEqual(height, db.persistedMarker().number);
+        try std.testing.expect(kv.visible_seq.load(.acquire) > synced);
+        try std.testing.expectEqual(synced, if (kv.active_wal) |wal| wal.synced_seq else kv.log_file.synced_seq);
+    }
 }

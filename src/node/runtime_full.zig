@@ -72,8 +72,11 @@ pub const FullNodeHost = if (enabled) struct {
     node: fullnode.FullNode,
     staged_hashes: StagedHashes = .{},
     parallel_pool: parallel_exec.WorkerPool,
-    /// False only when a test simulates an unclean shutdown (`kill -9`, OOM,
-    /// power loss): `deinit` then skips the final head flush.
+    /// Ordinary layer writes move the persisted marker without syncing the
+    /// log. Only a successful durable checkpoint advances this height.
+    /// Start conservatively after reopen, even if forkchoice survived.
+    synced_finalized: u64 = 0,
+    /// Skip the head flush on recovery failure or simulated abrupt shutdown.
     flush_on_close: bool = true,
 
     pub fn open(allocator: std.mem.Allocator, datadir: []const u8, options: AttachOptions) !*FullNodeHost {
@@ -488,8 +491,7 @@ pub const ram_block_retention_bound = rewind.ram_block_retention_bound;
 /// flushes finalized `FlatDb` layers in coalesced batches (every 16 finalized
 /// blocks, or immediately when a competing side branch exists) while
 /// `hasExecutableState` immediately enforces the finalized floor. Periodic
-/// durable `fsync` runs every 256 finalized blocks and unconditionally on
-/// `FullNodeHost.deinit`.
+/// durable checkpoints cover each 256-block boundary, including jumps.
 pub fn syncFinalityHeads(
     rt: *runtime_mod.NodeRuntime,
     safe_hash: ?[32]u8,
@@ -507,22 +509,32 @@ pub fn syncFinalityHeads(
     {
         host.node.chain.setForkchoice(head_ptr, safe_ptr, fin_ptr, false) catch |err| {
             log.warn(.startup, "fullnode_forkchoice_persist_failed error={s}", .{@errorName(err)});
+            return;
         };
     }
 
-    const fin_hash = finalized_hash orelse return;
-    const fin_node = host.node.flat.layers.layers.get(fin_hash) orelse return;
-    const layer_count = host.node.flat.layers.count();
-    const has_sibling_branch = std.mem.eql(u8, &fin_hash, &host.node.head_hash) and
-        layer_count > @as(usize, fin_node.layer_depth);
-    const batch_ready = fin_node.layer_depth >= 16 or layer_count >= 32;
-    if (batch_ready or has_sibling_branch) {
-        const persisted_gap = fin_node.block_number -| host.node.flat.persistedMarker().number;
-        const durable_checkpoint = persisted_gap >= 256;
-        host.node.flat.flushTo(fin_hash, durable_checkpoint) catch |err| {
-            log.warn(.startup, "fullnode_finalized_flush_failed error={s}", .{@errorName(err)});
-        };
+    const fin = host.node.chain.finalized orelse return;
+    checkpointFinality(host, fin) catch |err| {
+        log.warn(.startup, "fullnode_finalized_flush_failed error={s}", .{@errorName(err)});
+    };
+}
+
+fn checkpointFinality(host: *FullNodeHost, fin: chain_store.BlockPointer) !void {
+    const db = &host.node.flat;
+    const durable = fin.number / 256 > host.synced_finalized / 256;
+    if (fin.number <= db.persistedMarker().number) {
+        // Retention pressure can write the state before it is finalized.
+        // Sync the existing log, including the new forkchoice pointers.
+        if (!durable) return;
+        try db.kv.write(&.{}, true);
+    } else {
+        const layer = db.layers.layers.get(fin.hash) orelse return;
+        const count = db.layers.count();
+        const has_sibling = std.mem.eql(u8, &fin.hash, &host.node.head_hash) and count > layer.layer_depth;
+        if (!durable and layer.layer_depth < 16 and count < 32 and !has_sibling) return;
+        try db.flushTo(fin.hash, durable);
     }
+    if (durable) host.synced_finalized = fin.number;
 }
 
 fn forkchoiceMatches(existing: ?chain_store.BlockPointer, target: chain_store.BlockPointer) bool {
