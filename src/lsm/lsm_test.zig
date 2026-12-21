@@ -767,6 +767,16 @@ const Reader = struct {
         @memcpy(&first, (try it.next() orelse return error.KeyLost).value);
         const second = try it.next() orelse return error.KeyLost;
         if (!std.mem.eql(u8, &first, second.value)) return error.TornBatch;
+
+        // A new read may observe a later commit. It cannot see an older
+        // version of the account from the generation already visible in meta.
+        const generation = std.mem.readInt(u64, &first, .big);
+        var key: [4]u8 = undefined;
+        std.mem.writeInt(u32, &key, @intCast(generation % 2000), .big);
+        var out = std.ArrayList(u8){};
+        defer out.deinit(alloc);
+        if (!try self.store.get(.accounts, &key, &out, alloc)) return error.KeyLost;
+        if (std.mem.readInt(u64, out.items[4..12], .big) < generation) return error.TornBatch;
     }
 };
 
@@ -797,7 +807,20 @@ test "four readers see complete batches while a writer flushes and compacts" {
                 value[0..4].* = key;
                 var generation: [8]u8 = undefined;
                 std.mem.writeInt(u64, &generation, i, .big);
-                // Exercise both publication paths under concurrent readers.
+                value[4..12].* = generation;
+                // Exercise parallel column linking while readers hold snapshots.
+                if (i % 512 == 0) {
+                    var ops: [2048]kv.Op = undefined;
+                    for (0..1024) |j| {
+                        ops[2 * j] = .{ .column = .accounts, .key = &key, .value = &value };
+                        ops[2 * j + 1] = .{
+                            .column = .meta,
+                            .key = if (j % 2 == 0) "z" else "a",
+                            .value = &generation,
+                        };
+                    }
+                    return target.write(&ops, false);
+                }
                 if (i % 32 == 0) {
                     var batch: [33]kv.Op = undefined;
                     for (batch[0..32], 0..) |*op, j| {
@@ -869,6 +892,7 @@ test "background compaction: concurrent readers, writer, and reopen preserve exa
                 value[0..4].* = key;
                 var generation: [8]u8 = undefined;
                 std.mem.writeInt(u64, &generation, i, .big);
+                value[4..12].* = generation;
                 try target.write(&.{
                     .{ .column = .meta, .key = "a", .value = &generation },
                     .{ .column = .accounts, .key = &key, .value = &value },
@@ -1257,5 +1281,41 @@ fn checkSortedColumns(backend: kv.KvBackend, columns: []const kv.Column, keys: [
             try testing.expectEqualStrings(column.name(), item.value);
         }
         try testing.expect(try it.next() == null);
+    }
+}
+
+test "cancelled column workers cannot publish when a later batch reuses their sequences" {
+    var h: Harness = undefined;
+    try h.init(.{ .full_sync = false });
+    defer h.deinit();
+    const backend = h.store.backend();
+
+    const ops = try testing.allocator.alloc(kv.Op, 2048);
+    defer testing.allocator.free(ops);
+    for (ops, 0..) |*op, i| {
+        op.* = .{
+            .column = if (i % 2 == 0) .accounts else .storage,
+            .key = "rejected",
+            .value = "must stay absent",
+        };
+    }
+    h.store.log_file.broken = true;
+    try testing.expectError(error.Io, backend.write(ops, false));
+    h.store.log_file.broken = false;
+    // Reuse the same sequence range with different keys. A stale link would
+    // now be visible to readers even though it never reached the WAL.
+    for (ops) |*op| {
+        op.key = "committed";
+        op.value = "ok";
+    }
+    try backend.write(ops, true);
+    for ([_]kv.Column{ .accounts, .storage }) |column| {
+        try expectValue(backend, column, "committed", "ok");
+        try expectValue(backend, column, "rejected", null);
+    }
+    try h.reopen();
+    for ([_]kv.Column{ .accounts, .storage }) |column| {
+        try expectValue(h.store.backend(), column, "committed", "ok");
+        try expectValue(h.store.backend(), column, "rejected", null);
     }
 }
