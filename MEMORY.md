@@ -11,13 +11,13 @@ memory operation is added, removed, or changed without updating its row here.
 | Metric | Count |
 | --- | ---: |
 | Production Zig files with memory operations | 213 |
-| Audited `(file, scope)` entries | 1721 |
-| Tracked allocation, growth, mapping, spawn, and free operations | 4745 |
+| Audited `(file, scope)` entries | 1722 |
+| Tracked allocation, growth, mapping, spawn, and free operations | 4747 |
 | FFI boundary symbols (C ABI, WASM ABI, Node-API) | 43 |
-| Scopes with `[FV]` evidence | 25 / 1721 (1%) |
-| Scopes with `[FUZZ]` evidence | 1068 / 1721 (62%) |
-| Scopes with `[TEST]` evidence | 1721 / 1721 (100%) |
-| Scopes with an `[ARG]` safety argument | 1721 / 1721 (100%) |
+| Scopes with `[FV]` evidence | 25 / 1722 (1%) |
+| Scopes with `[FUZZ]` evidence | 1068 / 1722 (62%) |
+| Scopes with `[TEST]` evidence | 1722 / 1722 (100%) |
+| Scopes with an `[ARG]` safety argument | 1722 / 1722 (100%) |
 | Scopes whose argument a reviewer wrote by hand | 236 |
 <!-- MEMORY_AUDIT_SUMMARY_END -->
 
@@ -1267,6 +1267,7 @@ Everything that parses untrusted network bytes. Message decoders bound lengths b
 | `src/node/runtime_full_rewind.zig` | `beginPersistedRewind` | `append:1, deinit:2` | [TEST] `src/node/runtime_full_rewind_test.zig`; [ARG] | Works through a container or handle that carries its allocator; no allocator is chosen here. 1 `errdefer` statement undoes partial work when a later step fails. |
 | `src/node/runtime_full_rewind.zig` | `deinit` | `deinit:2` | [TEST] `src/node/runtime_full_rewind_test.zig`; [ARG] | Uses the allocator stored on the owning value at construction, so each release uses the allocator that made the allocation. Release-only scope (2 release calls): it frees memory its owner acquired earlier and does not read that memory afterwards. |
 | `src/node/runtime_full_rewind.zig` | `pruneRamBlocks` | `deinit:2` | [TEST] `src/node/runtime_full_rewind_test.zig`; [ARG] | Works through a container or handle that carries its allocator; no allocator is chosen here. Release-only scope (2 release calls): it frees memory its owner acquired earlier and does not read that memory afterwards. |
+| `src/node/runtime_full_rewind.zig` | `recoverFinalizedLayers` | `append:1, deinit:1` | [TEST] `src/node/runtime_full_rewind_test.zig`; [ARG] | Works through a container or handle that carries its allocator; no allocator is chosen here. 1 `defer` statement releases scope-local resources on every exit path. |
 | `src/node/runtime_full_rewind.zig` | `rewindFlatTo` | `ArenaAllocator:1, deinit:1` | [TEST] `src/node/runtime_full_rewind_test.zig`; [ARG] | Allocations go to an arena that its owner releases as a whole, so no per-object free is needed and an early return cannot leak. 1 `defer` statement releases scope-local resources on every exit path. |
 | `src/node/sender_recovery.zig` | `Chunk.run` | `ArenaAllocator:1, deinit:1, smp_allocator:1` | [TEST] `src/node/sender_recovery.zig`; [ARG] | The arena is backed by thread-safe `std.heap.smp_allocator`, reset after every transaction (`retain_capacity`) and freed by `defer arena.deinit()` on both the success and first-failure return; the recovered `Address` values are copied out by value, so nothing from the arena escapes. |
 | `src/node/sender_recovery.zig` | `StreamingRecovery.deinit` | `free:3` | [TEST] `src/node/sender_recovery.zig`; [ARG] | Uses the `std.mem.Allocator` passed by the caller, who keeps it for the paired release. Release-only scope (3 release calls): it frees memory its owner acquired earlier and does not read that memory afterwards. |

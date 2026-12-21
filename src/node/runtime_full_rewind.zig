@@ -15,7 +15,54 @@ const log = @import("../log.zig");
 const runtime_mod = @import("runtime.zig");
 const runtime_full = @import("runtime_full.zig");
 
+const block_builder = if (runtime_full.enabled) @import("../block_builder.zig") else struct {};
 const chain_import = if (runtime_full.enabled) @import("../chain_import.zig") else struct {};
+
+/// Forkchoice metadata can survive a crash ahead of the most recent state
+/// batch. Recover just that canonical gap, without letting a public request
+/// use a parent below finality or moving any chain pointers during replay.
+pub fn recoverFinalizedLayers(rt: *runtime_mod.NodeRuntime) !void {
+    if (comptime !runtime_full.enabled) return;
+    const host = rt.full orelse return;
+    const fin = host.node.chain.finalized orelse return;
+    const marker = host.node.flat.persistedMarker();
+    if (fin.number <= marker.number or host.node.flat.layers.contains(fin.hash)) return;
+    if (fin.number - marker.number > host.node.options.max_unpersisted_layers) return error.FinalizedGapTooLarge;
+
+    const anchor = (try host.node.chain.getCanonicalHash(marker.number)) orelse return error.MissingCanonicalBlock;
+    if (!std.mem.eql(u8, &anchor, &marker.hash)) return error.InvalidCanonicalChain;
+
+    // Verify the entire path against the canonical index and the persisted
+    // anchor before staging anything. Fail startup if the path is incomplete.
+    var missing = std.ArrayList([32]u8){};
+    defer missing.deinit(rt.allocator);
+    var hash = fin.hash;
+    var height = fin.number;
+    while (height > marker.number) : (height -= 1) {
+        const canonical = (try host.node.chain.getCanonicalHash(height)) orelse return error.MissingCanonicalBlock;
+        if (!std.mem.eql(u8, &canonical, &hash)) return error.InvalidCanonicalChain;
+        const block = (try runtime_full.ensureLocalBlock(rt, hash)) orelse return error.MissingCanonicalBlock;
+        if (block.header.number != height or !std.mem.eql(u8, &block.hash, &hash)) return error.InvalidCanonicalChain;
+        const computed = try block_builder.computeHeaderHashWithRequestsHash(
+            rt.allocator,
+            &block.header,
+            block.header.requests_hash,
+        );
+        if (!std.mem.eql(u8, &computed, &hash)) return error.InvalidCanonicalChain;
+        try missing.append(rt.allocator, hash);
+        hash = block.header.parent_hash;
+    }
+    if (!std.mem.eql(u8, &hash, &marker.hash)) return error.InvalidCanonicalChain;
+    if ((try runtime_full.ensureLocalBlock(rt, hash)) == null) return error.MissingParentBlock;
+
+    // Replay oldest first. Each layer is validated against the stored state
+    // root. A retry can reuse a previously verified prefix.
+    while (missing.pop()) |next| {
+        if (host.node.flat.layers.contains(next)) continue;
+        const block = rt.blockchain.getBlockLocal(next) orelse return error.MissingParentBlock;
+        try rt.replayBlockIntoFlatLayer(block, block.header.requests_hash);
+    }
+}
 
 /// Deterministic fault points for tests. Production builds never read this.
 pub const RewindFault = enum { none, after_first_rewind_step, on_rollback_replay };

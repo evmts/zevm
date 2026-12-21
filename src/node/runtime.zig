@@ -1340,6 +1340,13 @@ pub const NodeRuntime = struct {
                         .history_retention = config.history_retention,
                         .era1_dir = config.era1_dir,
                     });
+                    if (comptime full_node_enabled) {
+                        runtime_full.rewind.recoverFinalizedLayers(&rt) catch |err| {
+                            // Never flush partially recovered state on the error path.
+                            rt.full.?.flush_on_close = false;
+                            return err;
+                        };
+                    }
                 } else {
                     try runtime_disk.attach(&rt, path, .{ .history_retention = config.history_retention });
                 }
