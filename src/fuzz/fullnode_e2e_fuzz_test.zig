@@ -3,6 +3,7 @@
 //! in-memory `StateManager` reference state root across multi-block mutations,
 //! storage wipes, EIP-1186 PathTrie proofs, reorgs, finality flushes, and cold reopens.
 const std = @import("std");
+const portable_atomic = @import("../portable_atomic.zig");
 const primitives = @import("primitives");
 const state_manager = @import("state-manager");
 const kv_mod = @import("../platform/kv.zig");
@@ -380,7 +381,7 @@ pub fn runFullNodeForkReorg(allocator: std.mem.Allocator, input: []const u8) !vo
 // 5. NodeRuntime flat_lsm mining, eth_getProof, and BLOCKHASH consistency
 // ---------------------------------------------------------------------------
 
-var rt_tmp_seq = std.atomic.Value(u64).init(1);
+var rt_tmp_seq = portable_atomic.Value(u64).init(1);
 
 pub fn runNodeRuntimeFlatMining(allocator: std.mem.Allocator, input: []const u8) !void {
     if (comptime !runtime_full.enabled) return;

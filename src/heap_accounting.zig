@@ -17,6 +17,7 @@
 //! The counters are process-wide atomics. Accounting is off by default: each
 //! allocation then costs nothing extra.
 const std = @import("std");
+const portable_atomic = @import("portable_atomic.zig");
 
 /// Requests whose power-of-two class is below this come from retained slabs.
 pub const small_class_limit: usize = 64 * 1024;
@@ -34,12 +35,12 @@ pub const Snapshot = struct {
 
 var child: std.mem.Allocator = undefined;
 var enabled = std.atomic.Value(bool).init(false);
-var live_bytes = std.atomic.Value(u64).init(0);
-var live_allocations = std.atomic.Value(u64).init(0);
-var allocated_bytes_total = std.atomic.Value(u64).init(0);
-var allocations_total = std.atomic.Value(u64).init(0);
-var small_live_bytes = std.atomic.Value(u64).init(0);
-var small_class_live_bytes = std.atomic.Value(u64).init(0);
+var live_bytes = portable_atomic.Value(u64).init(0);
+var live_allocations = portable_atomic.Value(u64).init(0);
+var allocated_bytes_total = portable_atomic.Value(u64).init(0);
+var allocations_total = portable_atomic.Value(u64).init(0);
+var small_live_bytes = portable_atomic.Value(u64).init(0);
+var small_class_live_bytes = portable_atomic.Value(u64).init(0);
 
 const vtable: std.mem.Allocator.VTable = .{
     .alloc = alloc,

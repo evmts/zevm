@@ -4,6 +4,7 @@ const execution_fixture_rpc = @import("../execution_fixture_rpc.zig");
 const platform_mod = @import("../platform/root.zig");
 const rebase_fork = @import("../rebase_fork.zig");
 const std = @import("std");
+const portable_atomic = @import("../portable_atomic.zig");
 const subscriptions = @import("../rpc/subscriptions.zig");
 const state_manager = @import("state-manager");
 const primitives = @import("primitives");
@@ -1226,12 +1227,12 @@ pub const NodeRuntime = struct {
     };
 
     pub const SnapSyncStats = struct {
-        pivot_number: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
-        accounts_synced: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
-        storage_slots_synced: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
-        bytecodes_synced: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
-        heal_nodes: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
-        repivots: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+        pivot_number: portable_atomic.Value(u64) = portable_atomic.Value(u64).init(0),
+        accounts_synced: portable_atomic.Value(u64) = portable_atomic.Value(u64).init(0),
+        storage_slots_synced: portable_atomic.Value(u64) = portable_atomic.Value(u64).init(0),
+        bytecodes_synced: portable_atomic.Value(u64) = portable_atomic.Value(u64).init(0),
+        heal_nodes: portable_atomic.Value(u64) = portable_atomic.Value(u64).init(0),
+        repivots: portable_atomic.Value(u64) = portable_atomic.Value(u64).init(0),
     };
 
     pub fn recordClSyncTarget(
@@ -6628,7 +6629,7 @@ fn materializeImportedBlock(
     );
     defer prepared.deinit(allocator);
 
-    const will_run_parallel_evm = if (comptime !zevm_build_options.light_only_wasm and NodeRuntime.full_node_enabled) blk: {
+    const will_run_parallel_evm = if (comptime NodeRuntime.full_node_enabled and evm_backend.guillotine_supported) blk: {
         if (options.prewarm_target) |pt| {
             if (pt.rt.full) |host| {
                 break :blk prepared.decode_error == null and
@@ -6689,7 +6690,7 @@ fn materializeImportedBlock(
     var next_log_index: u32 = 0;
 
     var ran_parallel = false;
-    if (comptime !zevm_build_options.light_only_wasm and NodeRuntime.full_node_enabled) {
+    if (comptime NodeRuntime.full_node_enabled and evm_backend.guillotine_supported) {
         if (will_run_parallel_evm and prepared.recovery_failure == null) {
             if (options.prewarm_target) |pt| {
                 if (pt.rt.full) |host| {

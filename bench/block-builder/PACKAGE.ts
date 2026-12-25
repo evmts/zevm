@@ -22,6 +22,7 @@ const suite = benchSuite({
     "src/native_precompiles.zig",
     "src/platform/clock.zig",
     "src/platform/executor.zig",
+    "src/portable_atomic.zig",
     "src/post_quantum.zig",
     "src/precompile_compat.zig",
     "src/rpc/dev_runtime.zig",
