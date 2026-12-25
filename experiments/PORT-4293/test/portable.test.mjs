@@ -98,13 +98,23 @@ test("negative: closed nodes, bad configs and modules with hidden state", () => 
 test("open: loads native when possible, explains and falls back when not", async () => {
   const host = currentHost();
   const best = await openNode({ zevmDir: ZEVM_DIR, addonPath: ZEVM_ADDON });
-  assert.equal(best.backend, incompatibilities(inspectAddon(ZEVM_ADDON), host).length ? "portable" : "native");
-  const old = await openNode({ zevmDir: ZEVM_DIR, addonPath: ZEVM_ADDON, host: { ...host, glibc: "2.17" } });
-  assert.equal(old.backend, "portable");
-  assert.match(old.reasons[0], /addon needs glibc 2\.\d+/);
-  assert.equal(client(old.node)("eth_chainId"), "0x7a69");
+  if (process.platform === "linux") {
+    assert.equal(best.backend, incompatibilities(inspectAddon(ZEVM_ADDON), host).length ? "portable" : "native");
+    const old = await openNode({ zevmDir: ZEVM_DIR, addonPath: ZEVM_ADDON, host: { ...host, glibc: "2.17" } });
+    assert.equal(old.backend, "portable");
+    assert.match(old.reasons[0], /addon needs glibc 2\.\d+/);
+    assert.equal(client(old.node)("eth_chainId"), "0x7a69");
+    old.node.close();
+  } else {
+    // The Linux loader must explain why it cannot open a non-ELF addon.
+    assert.equal(best.backend, "portable");
+    assert.match(best.reasons[0], /ELF64/);
+  }
+  assert.equal(client(best.node)("eth_chainId"), "0x7a69");
+  best.node.close();
   const missing = await openNode({ zevmDir: ZEVM_DIR, addonPath: "/nonexistent/zevm.node" });
   assert.equal(missing.backend, "portable");
+  missing.node.close();
   await assert.rejects(openNode({ zevmDir: ZEVM_DIR, addonPath: "/nonexistent/zevm.node", config: { datadir: "/x" } }), /datadir needs the native addon/);
 });
 
