@@ -3,6 +3,7 @@ import { readFile } from "node:fs/promises";
 import { gzipSync } from "node:zlib";
 import { createWasmBackend, createWasmLightClient } from "../src/browser.js";
 import { createTransaction, lightMethodTranscript, testLightClient } from "./browser-light-smoke.mjs";
+import { testUpstreamFailures } from "./browser-upstream-smoke.mjs";
 
 // ZEVM_WASM selects another build of the combined reactor, such as zig-out/npm/browser/zevm.opt.wasm.
 // ZEVM_LIGHT_WASM selects another build of the light-only reactor.
@@ -81,6 +82,8 @@ assert.throws(() => node.rpc("{}"), /closed/);
 console.log("browser reactor execution smoke passed");
 await testLightClient(wasm);
 console.log("browser light-client sync, proof and mutation replay smoke passed");
+await testUpstreamFailures(wasm, (await createTransaction(wasm)).raw);
+console.log("browser upstream timeout, size limit and recovery smoke passed");
 await testLightOnlyReactor();
 
 // Sends the public execution-apis blob transaction (one blob with its KZG commitment and proof)

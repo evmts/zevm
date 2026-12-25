@@ -20,6 +20,7 @@ test {
     _ = @import("read_cache.zig");
     _ = @import("layer.zig");
     _ = @import("layer_tree.zig");
+    _ = @import("layer_tree_model_test.zig");
     _ = @import("history.zig");
     _ = @import("flat_db.zig");
 }
