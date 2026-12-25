@@ -6,6 +6,32 @@ checkouts and their existing Voltaire static archive. All 17 build steps passed.
 The VibeLang compiler at `1ac0a844` built the four Bun executables.
 The native preview failed with AOT005. Both CLI binaries reported 0.3.0.
 
+## Fork-aware signing
+
+The Zig Debug build of [a8773412](https://github.com/evmts/zevm/commit/a87734120376384dd6c0f6787a204ae782bbcdeb)
+and this revised Bun port both signed for the pending block. Before the change
+the development accounts used a chain ID even on Frontier. The signed
+transaction failed strict historical replay. Wire admission remains unchanged.
+
+- `node test/legacy-signing.mjs CLIENT_BINARY` passed for each client on
+  Frontier, Homestead, Spurious Dragon and Prague. The test checks the
+  envelope, matching signed and submitted bytes, historical balance and nonce.
+- `node test/compare.mjs "$REF" build/zevm 21260 frontier homestead spurious`
+  found **zero differences across 12,983 requests**. The transaction scenario
+  matched all 187 requests per fork. The two earlier groups of 31 differences
+  did not recur. The harness normalized 42 storage maps across the three forks.
+- `node test/history.mjs "$REF" build/zevm` matched 72 reads per client.
+
+A separate run with the signing correction applied to Zig `c735f4fa` replayed
+the five state-fuzz sequences listed below. All 15,000 steps completed with
+zero differences, reference replay errors or clock differences. This does
+not establish which intervening change resolved the original discrepancies.
+
+The focused runs used Zig 0.15.2 and the rebuilt Bun client
+(SHA-256 `416ce2bf02b5319ea0e18a85fb336ac530848d92b6b605ba6be4b8fe77c42dc3`).
+The other eleven schedules, upstream forks and Engine scenarios were outside
+this retest.
+
 ## Focused retest
 
 The Zig Debug build from [bf42c27e](https://github.com/evmts/zevm/commit/bf42c27e9eefdb13abbd6e2be43a14e9413aac03)

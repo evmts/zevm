@@ -218,7 +218,7 @@ export effect function sendTransaction(n: DevNode, value: unknown): string!RpcEr
   if (cost > U256_MAX || n.state.getBalance(r.from) < cost) throw rpcFailure("InsufficientBalance")
   const key = n.signingKey(r.from)
   const plain = legacyOf(r, nonce, price, gas)
-  const t = key === null ? plain : signTransaction({ ...plain, chainId: n.chainId }, key)
+  const t = key === null ? plain : signTransaction({ ...plain, chainId: hf >= SPURIOUS_DRAGON ? n.chainId : null }, key)
   const raw = encodeTransaction(t)
   return try admit(n, { tx: t, raw, hash: keccakBytes(raw), sender: r.from, managed: key !== null }, [], current)
 }
@@ -229,5 +229,5 @@ export effect function signTransactionRequest(n: DevNode, value: unknown): strin
   const hf = n.pendingFork()
   const gas = try requestGas(n, r, value, hf)
   const nonce = r.nonce === null ? n.state.getNonce(r.from) : r.nonce
-  return bytesToHex(encodeTransaction(signTransaction({ ...legacyOf(r, nonce, r.gasPrice === null ? n.settings.gasPrice : r.gasPrice, gas), chainId: n.chainId }, key)))
+  return bytesToHex(encodeTransaction(signTransaction({ ...legacyOf(r, nonce, r.gasPrice === null ? n.settings.gasPrice : r.gasPrice, gas), chainId: hf >= SPURIOUS_DRAGON ? n.chainId : null }, key)))
 }

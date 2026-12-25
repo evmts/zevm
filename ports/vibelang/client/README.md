@@ -95,6 +95,8 @@ export REF=../../../zig-out/bin/zevm
 node parity/generate.mjs
 node test/disk.mjs "$REF" build/zevm
 node test/history.mjs "$REF" build/zevm
+node test/legacy-signing.mjs "$REF"
+node test/legacy-signing.mjs build/zevm
 node test/chains.mjs "$REF" build/zevm
 node test/recover.mjs
 node test/compare.mjs "$REF" build/zevm 21260 cancun prague
@@ -119,9 +121,12 @@ retest](RESULTS.md#focused-retest), Zig at `bf42c27e` and this port returned
 the same balances and proofs before and after revert. Use a reference with
 that fix for `test/history.mjs`. The test now requires every read to succeed.
 
-The old-fork development signer uses the configured chain id like Zig.
-Strict wire import still refuses EIP-155 signatures before Spurious Dragon,
-which also affects the reference node's historical replay.
+Development accounts sign for the pending block. Before Spurious Dragon
+they use legacy transactions with no chain ID. These signatures are only
+for local test accounts. From Spurious Dragon onward they include the
+configured chain ID. Strict wire import still rejects EIP-155 signatures
+before activation. Older reference binaries that always included the chain
+ID will fail the Frontier and Homestead checks in `test/legacy-signing.mjs`.
 
 Known gaps include upstream fork root reconstruction and disk caching,
 fork following, full peer-to-peer sync, era1, tracing telemetry, shadow mode,
