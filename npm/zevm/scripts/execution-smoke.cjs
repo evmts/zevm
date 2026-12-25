@@ -248,6 +248,12 @@ function flatLsmFullClientSmoke() {
       assert.equal(call(first, 'eth_blockNumber').result, '0x1');
       assert.equal(call(first, 'eth_getBalance', [target, 'latest']).result, '0x1234');
       assert.ok(Array.isArray(call(first, 'engine_exchangeCapabilities', [[]]).result));
+      // One node owns a datadir: a second handle is refused with either engine.
+      for (const engine of ['flat_lsm', 'legacy_disk']) {
+        const second = JSON.stringify({ ...JSON.parse(cfg), storage_engine: engine });
+        assert.throws(() => native.nodeCreate(second), { code: 'ZEVM_INIT_FAILED' });
+      }
+      assert.equal(call(first, 'eth_blockNumber').result, '0x1');
     } finally {
       native.nodeDestroy(first);
     }

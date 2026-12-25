@@ -10,14 +10,14 @@ memory operation is added, removed, or changed without updating its row here.
 <!-- MEMORY_AUDIT_SUMMARY_START -->
 | Metric | Count |
 | --- | ---: |
-| Production Zig files with memory operations | 213 |
-| Audited `(file, scope)` entries | 1722 |
-| Tracked allocation, growth, mapping, spawn, and free operations | 4747 |
+| Production Zig files with memory operations | 214 |
+| Audited `(file, scope)` entries | 1724 |
+| Tracked allocation, growth, mapping, spawn, and free operations | 4750 |
 | FFI boundary symbols (C ABI, WASM ABI, Node-API) | 43 |
-| Scopes with `[FV]` evidence | 25 / 1722 (1%) |
-| Scopes with `[FUZZ]` evidence | 1068 / 1722 (62%) |
-| Scopes with `[TEST]` evidence | 1722 / 1722 (100%) |
-| Scopes with an `[ARG]` safety argument | 1722 / 1722 (100%) |
+| Scopes with `[FV]` evidence | 25 / 1724 (1%) |
+| Scopes with `[FUZZ]` evidence | 1068 / 1724 (61%) |
+| Scopes with `[TEST]` evidence | 1724 / 1724 (100%) |
+| Scopes with an `[ARG]` safety argument | 1724 / 1724 (100%) |
 | Scopes whose argument a reviewer wrote by hand | 236 |
 <!-- MEMORY_AUDIT_SUMMARY_END -->
 
@@ -1252,6 +1252,8 @@ Everything that parses untrusted network bytes. Message decoders bound lengths b
 | `src/node/runtime_full.zig` | `restoreHeadOnReopen` | `deinit:1, ensureUnusedCapacity:1, put:2` | [FUZZ] `src/fuzz/fullnode_e2e_fuzz_test.zig`; [TEST] `src/node/runtime_full_test.zig`, `src/node/runtime_full.zig`; [ARG] | Works through a container or handle that carries its allocator; no allocator is chosen here. 1 `defer` statement releases scope-local resources on every exit path. |
 | `src/node/runtime_full.zig` | `seedGenesisFromRuntime` | `free:3` | [FUZZ] `src/fuzz/fullnode_e2e_fuzz_test.zig`; [TEST] `src/node/runtime_full_test.zig`, `src/node/runtime_full.zig`; [ARG] | Works through a container or handle that carries its allocator; no allocator is chosen here. The scope obtains an owned value from a callee and releases it with `defer`, so every exit path, including each error return, frees it exactly once. |
 | `src/node/runtime_full.zig` | `stageEngineBlock` | `deinit:1, free:3` | [FUZZ] `src/fuzz/fullnode_e2e_fuzz_test.zig`; [TEST] `src/node/runtime_full_test.zig`, `src/node/runtime_full.zig`; [ARG] | Works through a container or handle that carries its allocator; no allocator is chosen here. The scope obtains an owned value from a callee and releases it with `defer`, so every exit path, including each error return, frees it exactly once. 1 `errdefer` statement undoes partial work when a later step fails. |
+| `src/node/runtime_full_identity.zig` | `isDevGenesis` | `ArenaAllocator:1, deinit:1` | [TEST] `src/node/runtime_full_identity_test.zig`; [ARG] | Allocations go to an arena that its owner releases as a whole, so no per-object free is needed and an early return cannot leak. 1 `defer` statement releases scope-local resources on every exit path. |
+| `src/node/runtime_full_identity.zig` | `verifyChainId` | `deinit:1` | [TEST] `src/node/runtime_full_identity_test.zig`; [ARG] | Works through a container or handle that carries its allocator; no allocator is chosen here. The scope obtains an owned value from a callee and releases it with `defer`, so every exit path, including each error return, frees it exactly once. |
 | `src/node/runtime_full_queries.zig` | `AccountAndStorageProof.deinit` | `deinit:1, free:3` | [FUZZ] `src/fuzz/chainstore_reorg_fuzz_test.zig`, `src/fuzz/fullnode_e2e_fuzz_test.zig`; [TEST] `src/node/runtime_full_queries.zig`; [ARG] | Uses the `std.mem.Allocator` passed by the caller, who keeps it for the paired release. Release-only scope (4 release calls): it frees memory its owner acquired earlier and does not read that memory afterwards. |
 | `src/node/runtime_full_queries.zig` | `StorageSlotProof.deinit` | `free:2` | [FUZZ] `src/fuzz/chainstore_reorg_fuzz_test.zig`, `src/fuzz/fullnode_e2e_fuzz_test.zig`; [TEST] `src/node/runtime_full_queries.zig`; [ARG] | Uses the `std.mem.Allocator` passed by the caller, who keeps it for the paired release. Release-only scope (2 release calls): it frees memory its owner acquired earlier and does not read that memory afterwards. |
 | `src/node/runtime_full_queries.zig` | `collectTxHashes` | `alloc:1` | [FUZZ] `src/fuzz/chainstore_reorg_fuzz_test.zig`, `src/fuzz/fullnode_e2e_fuzz_test.zig`; [TEST] `src/node/runtime_full_queries.zig`; [ARG] | Uses the `std.mem.Allocator` passed by the caller, who keeps it for the paired release. The result (`![][32]u8`) is returned to the caller, which owns and frees it. |

@@ -43,6 +43,7 @@ const telemetry = @import("../telemetry.zig");
 const rpc_parse = @import("../rpc/parse.zig");
 const guillotine_mini = @import("guillotine_mini");
 const database = @import("../database/root.zig");
+const datadir_lock = @import("datadir_lock.zig");
 const runtime_disk = @import("runtime_disk.zig");
 const runtime_full = if (zevm_build_options.light_only_wasm) struct {} else @import("runtime_full.zig");
 const parallel_exec = if (zevm_build_options.light_only_wasm) struct {} else @import("parallel_exec.zig");
@@ -1151,6 +1152,9 @@ pub const NodeRuntime = struct {
     light_sync_stop_requested: std.atomic.Value(bool),
     /// Crash-safe `--datadir` store; null for the default in-memory node.
     disk: ?*database.DiskStore = null,
+    /// Ownership of `--datadir` for either storage engine, held from before the
+    /// engine opens until after it closes.
+    datadir_lock: datadir_lock.DatadirLock = .{},
     /// Live peer count reported by an attached P2P service (`net_peerCount`).
     p2p_peer_count: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
     /// Live `snap/1`-capable peer count reported by an attached P2P service.
@@ -1333,6 +1337,7 @@ pub const NodeRuntime = struct {
         var rt = try initInMemory(allocator, config);
         if (config.datadir) |path| {
             errdefer rt.deinit();
+            rt.datadir_lock = try datadir_lock.DatadirLock.acquire(path);
             if (comptime !light_only_build) {
                 if (config.storage_engine == .flat_lsm) {
                     try runtime_full.attach(&rt, path, .{
@@ -4444,6 +4449,7 @@ pub const NodeRuntime = struct {
         self.stopBackgroundServices();
         if (comptime !light_only_build) runtime_full.detach(self);
         runtime_disk.detach(self);
+        self.datadir_lock.release();
         self.destroyTracker();
         self.runtime_mutex.pool_before.deinit(self.allocator);
         self.blob_verifier.deinit();
@@ -5378,6 +5384,10 @@ pub const NodeRuntime = struct {
             }
         }
 
+        var post_commit_error: ?anyerror = null;
+        if (comptime full_node_enabled) {
+            if (already_current) try runtime_full.prepareCurrentFinality(self, finality);
+        }
         if (!already_current) {
             const previous_head_hash = current_head_hash;
             const previous_head_number = self.head_block_number;
@@ -5397,6 +5407,12 @@ pub const NodeRuntime = struct {
                         previous_head_number,
                         finality,
                     ) catch |err| {
+                        // Disk promotion succeeded but a later state or finality batch failed.
+                        // Publish the same head in RAM before returning the write error.
+                        if (std.mem.eql(u8, &self.full.?.node.head_hash, &head_hash)) {
+                            post_commit_error = err;
+                            break :blk true;
+                        }
                         if (previous_head_hash) |hash| {
                             self.blockchain.setCanonicalHead(hash) catch |rollback_err| {
                                 log.warn(.startup, "canonical_head_rollback_failed error={s}", .{@errorName(rollback_err)});
@@ -5484,6 +5500,7 @@ pub const NodeRuntime = struct {
                 self.rpc_subscriptions.publishBlock(self, head_block, false);
             }
         }
+        if (post_commit_error) |err| return err;
         return .{ .status = .valid, .latest_valid_hash = head_hash };
     }
 
