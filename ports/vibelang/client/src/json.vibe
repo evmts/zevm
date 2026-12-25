@@ -1,0 +1,162 @@
+// JSON text with the reading rules of Zig's std.json `Value`: an integer
+// token that fits i64 is a bigint, a larger one is a `BigNumberText`, every
+// other number is a number, and a repeated object key is an error.
+import { jsonQuote, jsonUnquote, toBig } from "./platform.ts"
+export class BigNumberText { constructor(readonly text: string) {} }
+type JsonResult = { readonly value: unknown } | null
+
+const I64_LOW = -(1n << 63n)
+const I64_HIGH = (1n << 63n) - 1n
+const NUMBER_TOKEN = /-?(?:0|[1-9][0-9]*)(\.[0-9]+)?([eE][+-]?[0-9]+)?/y
+const FAILED = Symbol("failed")
+const MAX_NESTING = 5000
+
+class JsonReader {
+  at = 0
+  depth = 0
+  constructor(readonly text: string) {}
+  skip(): void {
+    while (this.at < this.text.length) {
+      const c = this.text.charCodeAt(this.at)
+      if (c !== 32 && c !== 10 && c !== 13 && c !== 9) return
+      this.at++
+    }
+  }
+  word(w: string, v: unknown): unknown {
+    if (!this.text.startsWith(w, this.at)) return FAILED
+    this.at += w.length
+    return v
+  }
+  str(): string | null {
+    const start = this.at++
+    let escaped = false
+    while (this.at < this.text.length) {
+      const c = this.text.charCodeAt(this.at)
+      if (c === 34) {
+        this.at++
+        if (!escaped) return this.text.slice(start + 1, this.at - 1)
+        return jsonUnquote(this.text.slice(start, this.at))
+      }
+      if (c < 32) return null
+      if (c === 92) { escaped = true; this.at++ }
+      this.at++
+    }
+    return null
+  }
+  num(): unknown {
+    NUMBER_TOKEN.lastIndex = this.at
+    const m = NUMBER_TOKEN.exec(this.text)
+    if (m === null) return FAILED
+    this.at = NUMBER_TOKEN.lastIndex
+    const next = this.text.charCodeAt(this.at)
+    if ((next >= 48 && next <= 57) || next === 46 || next === 101 || next === 69) return FAILED
+    const t = m[0]
+    if (m[1] !== undefined || m[2] !== undefined || t === "-0") return Number(t)
+    if (t.length > 20) return new BigNumberText(t)
+    const n = toBig(t)
+    return n < I64_LOW || n > I64_HIGH ? new BigNumberText(t) : n
+  }
+  /** Zig has no limit; this one keeps the stack safe. */
+  value(): unknown {
+    if (this.depth >= MAX_NESTING) return FAILED
+    this.depth++
+    const v = this.inner()
+    this.depth--
+    return v
+  }
+  inner(): unknown {
+    this.skip()
+    const c = this.text.charCodeAt(this.at)
+    if (c === 34) { const s = this.str(); return s === null ? FAILED : s }
+    if (c === 123) {
+      this.at++
+      const o: Record<string, unknown> = Object.create(null)
+      this.skip()
+      if (this.text.charCodeAt(this.at) === 125) { this.at++; return o }
+      while (true) {
+        this.skip()
+        if (this.text.charCodeAt(this.at) !== 34) return FAILED
+        const k = this.str()
+        this.skip()
+        if (k === null || k in o || this.text.charCodeAt(this.at) !== 58) return FAILED
+        this.at++
+        const v = this.value()
+        if (v === FAILED) return FAILED
+        o[k] = v
+        this.skip()
+        const e = this.text.charCodeAt(this.at++)
+        if (e === 125) return o
+        if (e !== 44) return FAILED
+      }
+    }
+    if (c === 91) {
+      this.at++
+      const a: unknown[] = []
+      this.skip()
+      if (this.text.charCodeAt(this.at) === 93) { this.at++; return a }
+      while (true) {
+        const v = this.value()
+        if (v === FAILED) return FAILED
+        a.push(v)
+        this.skip()
+        const e = this.text.charCodeAt(this.at++)
+        if (e === 93) return a
+        if (e !== 44) return FAILED
+      }
+    }
+    if (c === 116) return this.word("true", true)
+    if (c === 102) return this.word("false", false)
+    if (c === 110) return this.word("null", null)
+    return this.num()
+  }
+}
+/** The parsed value in a box, or null when the text is not valid JSON. */
+export function parseJsonText(text: string): JsonResult {
+  const r = new JsonReader(text)
+  const v = r.value()
+  if (v === FAILED) return null
+  r.skip()
+  return r.at === text.length ? { value: v } : null
+}
+
+/** The source text of one member of an object, or null. Both texts are valid JSON. */
+export function memberText(text: string, name: string): string | null {
+  const r = new JsonReader(text)
+  r.skip()
+  if (text.charCodeAt(r.at++) !== 123) return null
+  while (true) {
+    r.skip()
+    if (text.charCodeAt(r.at) !== 34) return null
+    const key = r.str()
+    r.skip()
+    r.at++
+    r.skip()
+    const start = r.at
+    r.value()
+    if (key === name) return text.slice(start, r.at)
+    r.skip()
+    r.at++
+  }
+}
+function zeros(n: number): string { let out = ""; for (let i = 0; i < n; i++) out += "0"; return out }
+/** A number without an exponent, from its shortest digits. */
+function plainNumber(x: number): string {
+  if (Object.is(x, -0)) return "-0"
+  const m = /^(-?)([0-9]+)(?:\.([0-9]+))?e([+-][0-9]+)$/.exec(String(x))
+  if (m === null) return String(x)
+  const whole = m[2]!
+  const part = m[3] === undefined ? "" : m[3]
+  const shift = Number(m[4])
+  return m[1]! + (shift < 0 ? "0." + zeros(-shift - 1) + whole + part : whole + part + zeros(shift - part.length))
+}
+/** Valid JSON as Zig's std.json writes it back: no space, fewest escapes, members in their order. */
+export function compactJson(text: string): string {
+  return text.replace(/"(?:[^"\\]|\\.)*"|[ \t\r\n]+|-?[0-9][0-9.eE+-]*/g, (t) => {
+    const c = t.charCodeAt(0)
+    if (c === 34) return t.includes("\\") ? jsonQuote(String(jsonUnquote(t))) : t
+    if (c <= 32) return ""
+    const x = Number(t)
+    // A number too large for a float keeps its text.
+    return Number.isFinite(x) && (/[.eE]/.test(t) || t === "-0") ? plainNumber(x) : t
+  })
+}

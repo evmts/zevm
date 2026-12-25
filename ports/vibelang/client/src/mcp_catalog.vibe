@@ -1,0 +1,85 @@
+// src/mcp_catalog.zig: the tools, resources and recipes that `zevm mcp` lists.
+import { jsonQuote } from "./platform.ts"
+type ToolField = readonly [name: string, schema: string]
+const TEXT_FIELD = '{"type":"string"}'
+const NODE_URLS: readonly ToolField[] = [["rpcUrl", TEXT_FIELD], ["metricsUrl", TEXT_FIELD]]
+function described(type: string, about: string): string { return '{"type":"' + type + '","description":' + jsonQuote(about) + "}" }
+function choices(names: readonly string[], about: string | null): string { return '{"type":"string","enum":[' + names.map(jsonQuote).join(",") + "]" + (about === null ? "" : ',"description":' + jsonQuote(about)) + "}" }
+function toolText(name: string, about: string, changes: boolean, fields: readonly ToolField[], required: string | null): string {
+  const hints = changes ? '"readOnlyHint":false,"destructiveHint":true,"idempotentHint":false' : '"readOnlyHint":true,"destructiveHint":false,"idempotentHint":true'
+  const schema = fields.map((f) => jsonQuote(f[0]) + ":" + f[1]).join(",")
+  return '{"name":' + jsonQuote(name) + ',"description":' + jsonQuote(about) + ',"annotations":{' + hints + ',"openWorldHint":false},"inputSchema":{"type":"object","properties":{' + schema + "}" + (required === null ? "" : ',"required":[' + jsonQuote(required) + "]") + "}}"
+}
+const CHANGING_TOOLS: readonly string[] = [
+  toolText("zevm_rpc", "Invoke any JSON-RPC method (eth_*, debug_*, txpool_*, net_*, web3_*, zevm_*, anvil_*) on a running ZEVM node.", true, [["method", described("string", "JSON-RPC method name")], ["params", described("array", "Positional JSON-RPC params array")], ["rpcUrl", described("string", "Optional configured-origin RPC URL override")]], "method"),
+  toolText("zevm_engine_rpc", "Invoke a JWT-authenticated Engine API method (engine_*) on the operator-configured --engine-url using automatic HS256 Bearer auth. Per-call URL overrides are forbidden to prevent JWT credential exfiltration.", true, [["method", described("string", "Engine API method")], ["params", described("array", "Positional Engine API params")]], "method")
+]
+const READING_TOOLS: readonly string[] = [
+  toolText("zevm_node_health", "Fetch node health, readiness, chain head, sync/snap state, peer count, storage engine, uptime, RSS, and txpool counts.", false, NODE_URLS, null),
+  toolText("zevm_light_sync_status", "Fetch trustless Helios-style light client sync status (zevm_lightSyncStatus) including checkpoint, verified beacon slot, and finality.", false, [["rpcUrl", TEXT_FIELD]], null),
+  toolText("zevm_storage_stats", "Inspect ZEVM flat_lsm storage engine: FlatDB hot layers, account/storage LRU hit/miss counts, code cache entries/bytes, LSM block cache, and RSS.", false, NODE_URLS, null),
+  toolText("zevm_telemetry", "Fetch per-stage block execution timings (Mgas/s, sig recovery, EVM exec, PathTrie storage/state roots, persist) and RPC p50/p95/p99 histograms.", false, NODE_URLS, null),
+  toolText("zevm_trace", "Export parent/child block-stage and RPC trace spans in Chrome Trace / Perfetto JSON or OpenTelemetry OTLP/JSON format.", false, [["format", choices(["chrome", "otel"], "Trace format: chrome (Perfetto) or otel (OTLP/JSON)")], ["rpcUrl", TEXT_FIELD], ["metricsUrl", TEXT_FIELD]], null),
+  toolText("zevm_shadow_diff", "Inspect live side-by-side Geth shadow-diff counters (comparedTotal, matchedTotal, divergedTotal, transportErrors, lastMethod, lastDiff).", false, NODE_URLS, null),
+  toolText("zevm_metrics", "Fetch raw Prometheus 0.0.4 metrics exposition from the ZEVM observability server (/metrics).", false, [["metricsUrl", TEXT_FIELD]], null),
+  toolText("zevm_cli_reference", "Return ZEVM CLI usage, flags, and operational recipes for full-node flat_lsm, light client, dev/fork, Engine API, shadow-diff, and observability.", false, [["topic", choices(["all", "fullnode", "light", "dev", "shadow", "observability"], null)]], null)
+]
+export function toolList(readOnly: boolean): string { return '{"tools":[' + (readOnly ? READING_TOOLS : [...CHANGING_TOOLS, ...READING_TOOLS]).join(",") + "]}" }
+const RESOURCES: readonly (readonly [uri: string, name: string, about: string, type: string])[] = [
+  ["zevm://node/health", "ZEVM Node Health", "Live node health, readiness, chain head, sync/snap status, peers, and txpool", "application/json"],
+  ["zevm://node/storage", "ZEVM Storage Stats", "FlatDB layers, read caches, LSM block cache, and RSS", "application/json"],
+  ["zevm://node/telemetry", "ZEVM Telemetry", "Per-stage block execution timings and RPC latency histograms", "application/json"],
+  ["zevm://node/shadow-diff", "ZEVM Geth Shadow-Diff Status", "Side-by-side Geth differential verification counters", "application/json"],
+  ["zevm://node/metrics", "ZEVM Prometheus Metrics", "Prometheus 0.0.4 metrics exposition", "text/plain"],
+  ["zevm://docs/cli-reference", "ZEVM CLI Reference", "Complete ZEVM CLI flags and mode recipes", "text/plain"]
+]
+export const RESOURCE_LIST = '{"resources":[' + RESOURCES.map((r) => '{"uri":' + jsonQuote(r[0]) + ',"name":' + jsonQuote(r[1]) + ',"description":' + jsonQuote(r[2]) + ',"mimeType":' + jsonQuote(r[3]) + "}").join(",") + "]}"
+/** Recipes for the Zig node; this port does not have every option in them. */
+const RECIPES: Record<string, string> = {
+  fullnode: `ZEVM Full Node (Nethermind-inspired flat_lsm):
+  zevm --network mainnet --datadir /data/zevm --storage-engine flat_lsm \\
+    --sync-mode snap --cache-mb 4096 --history-retention 10064 \\
+    --p2p-port 30303 --max-peers 50 --snap \\
+    --engine-host 127.0.0.1 --engine-port 8551 --authrpc.jwtsecret /data/jwt.hex \\
+    --metrics-host 127.0.0.1 --metrics-port 6060 --host 127.0.0.1 --port 8545
+`,
+  shadow: `ZEVM Live Side-by-Side Geth Fail-Fast Shadow Mode:
+  zevm --datadir /tmp/zevm --storage-engine flat_lsm --genesis /tmp/genesis.json \\
+    --engine-host 127.0.0.1 --engine-port 8551 --authrpc.jwtsecret /tmp/jwt.hex \\
+    --debug-shadow-rpc http://127.0.0.1:18545 \\
+    --debug-shadow-engine http://127.0.0.1:18551 \\
+    --debug-shadow-dump /tmp/zevm-divergence.json
+  Exits immediately with code 134 on semantic divergence (135 on transport error).
+  Pass --debug-shadow-no-abort to log and count divergences without aborting.
+`,
+  observability: `ZEVM Observability & Tracing:
+  Flags: --metrics-host 127.0.0.1 --metrics-port 6060
+  Env:   ZEVM_PROFILE=1 ZEVM_TRACE_FILE=/tmp/zevm-trace.json OTEL_EXPORTER_OTLP_ENDPOINT=...
+  HTTP:  /metrics (Prometheus 0.0.4), /healthz, /readyz, /debug/telemetry,
+         /debug/trace (Chrome/Perfetto), /debug/otel (OTLP/JSON),
+         /debug/storage, /debug/shadow
+  RPC:   zevm_telemetry, zevm_chromeTrace, zevm_otelTrace,
+         zevm_storageStats, zevm_syncStatus, zevm_shadowDiffStatus, zevm_lightSyncStatus
+`,
+  light: `ZEVM Trustless Helios-style Light Client:
+  zevm --mode light --network mainnet --consensus-rpc-url <beacon-url> \\
+    --execution-rpc-url <el-url> --port 8545 --metrics-port 6060
+`,
+  dev: `ZEVM Dev / Fork Server:
+  zevm --port 8545 --fork-url <rpc-url> --fork-block-number <num>
+`
+}
+export function recipeOf(topic: string): string | null { const r = Object.hasOwn(RECIPES, topic) ? RECIPES[topic] : undefined; return r === undefined ? null : r }
+export const MCP_USAGE = `Usage: zevm mcp [options]
+
+Runs the built-in ZEVM Model Context Protocol (MCP) JSON-RPC 2.0 server over stdio.
+
+Options:
+  --rpc-url <url>                    Default JSON-RPC URL (env: ZEVM_RPC_URL, default: http://127.0.0.1:8545)
+  --engine-url <url>                 Operator-bound Engine API URL (env: ZEVM_ENGINE_URL, default: http://127.0.0.1:8551)
+  --metrics-url <url>                Default observability HTTP URL (env: ZEVM_METRICS_URL, default: http://127.0.0.1:6060)
+  --jwt-secret <path>                Hex-encoded 32-byte Engine JWT secret (env: ZEVM_JWT_SECRET)
+  --authrpc.jwtsecret <path>         Alias for --jwt-secret
+  --read-only                        Disable mutating tools (\`zevm_rpc\`, \`zevm_engine_rpc\`) for production safety
+  --allow-arbitrary-urls             Allow per-call rpcUrl/metricsUrl overrides outside configured origins (never applies to Engine JWT)
+  -h, --help                         Print this help and exit`

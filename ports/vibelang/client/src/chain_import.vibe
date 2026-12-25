@@ -1,0 +1,64 @@
+// `--chain-rlp`: concatenated block RLP, as src/chain_import.zig, followed by
+// execution of every block. A file that does not decode or link stops the
+// start; a block that does not execute ends the import at the block before it.
+// As there, header rules such as the base fee are not checked, only what
+// execution commits to.
+import { type DevNode, nextBaseFeeOf } from "./node.vibe"
+import { type Block, decodeBlock } from "./block.vibe"
+import { BlockError } from "./header.vibe"
+import { importDecoded } from "./chain.vibe"
+import { type Header, headerHash } from "./header.vibe"
+import { RlpError, rlpFirstItem } from "./rlp.vibe"
+import { TransactionError } from "./transaction.vibe"
+import { LONDON } from "./fork.vibe"
+import { blobBaseFee, blobConfigFor } from "./blob_fee.vibe"
+import { bytesEqual, bytesToHexRaw } from "./bytes.vibe"
+
+export const MAX_CHAIN_FILE = 536870912
+export interface ChainImport { readonly blocks: number; readonly executed: number; readonly stopped: string | null }
+
+/** Every block of the file, linked to the one before it and to the genesis block. */
+effect function decodeChain(n: DevNode, bytes: Uint8Array): Block[]!(BlockError | RlpError | TransactionError) {
+  const out: Block[] = []
+  const genesis = n.chain.genesis
+  let hash = genesis.hash
+  let number = genesis.block.header.number
+  for (let at = 0; at < bytes.length;) {
+    const raw = try rlpFirstItem(bytes.subarray(at))
+    const block = try decodeBlock(raw, (h) => n.forkAtBlock(h.number, h.timestamp))
+    const h = block.header
+    if (at === 0 && h.number === 0n) {
+      if (!bytesEqual(headerHash(h), genesis.hash)) throw new BlockError({ reason: "GenesisHashMismatch" })
+    } else {
+      if (!bytesEqual(h.parentHash, hash)) throw new BlockError({ reason: out.length === 0 ? "MissingParentBlock" : "InvalidParentHash" })
+      if (h.number !== number + 1n) throw new BlockError({ reason: "InvalidBlockNumber" })
+      out.push(block)
+      hash = headerHash(h)
+      number = h.number
+    }
+    at += raw.length
+  }
+  return out
+}
+function adoptFees(n: DevNode, h: Header): void {
+  const s = n.settings
+  if (h.baseFee !== null) s.baseFee = n.forkAtBlock(h.number + 1n, h.timestamp + 1n) >= LONDON ? nextBaseFeeOf(h.baseFee, h.gasUsed, h.gasLimit) : h.baseFee
+  if (h.excessBlobGas !== null) s.blobBaseFee = blobBaseFee(blobConfigFor(n.chain.config, n.forkAtBlock(h.number, h.timestamp), h.timestamp), h.excessBlobGas)
+}
+export effect function importChain(n: DevNode, bytes: Uint8Array): ChainImport!(BlockError | RlpError | TransactionError) {
+  const blocks = try decodeChain(n, bytes)
+  const c = n.chain
+  let stopped: string | null = null
+  let executed = 0
+  for (const block of blocks) {
+    const h = block.header
+    const stored = importDecoded(c, block, c.head, n.forkAtBlock(h.number, h.timestamp), false) catch (e) => { stopped = e.reason; return null }
+    if (stored === null) break
+    c.head = stored
+    n.noteApplied(stored)
+    executed++
+  }
+  adoptFees(n, n.head())
+  return { blocks: blocks.length, executed, stopped }
+}
+export function importedHead(n: DevNode): string { return String(n.head().number) + " 0x" + bytesToHexRaw(n.chain.head.hash) }

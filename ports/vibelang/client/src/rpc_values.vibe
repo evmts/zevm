@@ -1,0 +1,141 @@
+// JSON-RPC values: strict parameter parsing (src/rpc/parse.zig) and ordered
+// JSON output. Objects are `JsonObject` (a Map), because a plain object would
+// move decimal keys such as pool nonces to the front.
+import { bytesToHex, hexToBytesOrNull, addressHex, hash32, quantity, bytesToBig, U64_MAX, U256_MAX } from "./bytes.vibe"
+import { keccakBytes } from "./crypto.vibe"
+import { BigNumberText } from "./json.vibe"
+import { jsonQuote, toBig } from "./platform.ts"
+
+export type JsonObject = Map<string, unknown>
+
+/**
+ * `reason` is the Zig error name; src/rpc/dispatcher.zig maps it to a code and
+ * text (`failureOf` in rpc.vibe). With `reason` "SimulationRpcError" the
+ * response is `code` and `text`; `data` belongs to a revert.
+ */
+export error RpcError { reason: string; code: number; text: string; data: string | null }
+export function rpcFailure(reason: string): RpcError { return new RpcError({ reason, code: 0, text: "", data: null }) }
+export function rpcFailureWith(code: number, text: string): RpcError { return new RpcError({ reason: "SimulationRpcError", code, text, data: null }) }
+
+export function jsonText(v: unknown): string {
+  if (typeof v === "string") return jsonQuote(v)
+  if (v === null || v === undefined) return "null"
+  if (typeof v === "boolean" || typeof v === "number" || typeof v === "bigint") return String(v)
+  if (Array.isArray(v)) return "[" + v.map((x) => jsonText(x)).join(",") + "]"
+  if (v instanceof Map) {
+    const parts: string[] = []
+    for (const [k, x] of v) if (x !== undefined) parts.push(jsonQuote(k) + ":" + jsonText(x))
+    return "{" + parts.join(",") + "}"
+  }
+  return "null"
+}
+
+export type Fields = Record<string, unknown>
+export function isObject(v: unknown): v is Fields { return typeof v === "object" && v !== null && !Array.isArray(v) && !(v instanceof BigNumberText) }
+
+const QUANTITY = /^0x(0|[1-9a-fA-F][0-9a-fA-F]*)$/
+const HEX_DATA = /^0x([0-9a-fA-F]{2})*$/
+const HASH_TEXT = /^0x[0-9a-fA-F]{64}$/
+const ADDRESS_TEXT = /^0x[0-9a-fA-F]{40}$/
+
+export function isHashText(v: unknown): v is string { return typeof v === "string" && HASH_TEXT.test(v) }
+export function isQuantityText(v: unknown): v is string { return typeof v === "string" && QUANTITY.test(v) }
+
+export effect function paramItems(params: unknown): unknown[]!RpcError {
+  if (!Array.isArray(params)) throw rpcFailure("InvalidParams")
+  return params
+}
+export effect function exactParams(params: unknown, n: number): unknown[]!RpcError {
+  if (!Array.isArray(params) || params.length !== n) throw rpcFailure("InvalidParams")
+  return params
+}
+export effect function noParams(params: unknown): void!RpcError {
+  if (params !== undefined && (!Array.isArray(params) || params.length !== 0)) throw rpcFailure("InvalidParams")
+}
+effect function boundedQuantity(v: unknown, max: bigint): bigint!RpcError {
+  if (typeof v !== "string" || v.length > 66 || !QUANTITY.test(v)) throw rpcFailure("InvalidParams")
+  const n = toBig(v)
+  if (n > max) throw rpcFailure("InvalidParams")
+  return n
+}
+export effect function asU64(v: unknown): bigint!RpcError { return try boundedQuantity(v, U64_MAX) }
+export effect function asU256(v: unknown): bigint!RpcError { return try boundedQuantity(v, U256_MAX) }
+/** Time controls also accept a non-negative JSON integer. */
+export effect function asU64OrInteger(v: unknown): bigint!RpcError {
+  if (typeof v === "bigint") {
+    if (v < 0n) throw rpcFailure("InvalidParams")
+    return v
+  }
+  return try asU64(v)
+}
+export effect function asAddress(v: unknown): bigint!RpcError {
+  if (typeof v !== "string" || !ADDRESS_TEXT.test(v)) throw rpcFailure("InvalidParams")
+  return toBig(v)
+}
+export effect function asHash(v: unknown): string!RpcError {
+  if (!isHashText(v)) throw rpcFailure("InvalidParams")
+  return v.slice(2).toLowerCase()
+}
+export effect function asWord(v: unknown): bigint!RpcError {
+  if (!isHashText(v)) throw rpcFailure("InvalidParams")
+  return toBig(v)
+}
+/** A 32-byte word or a quantity. */
+export effect function asSlot(v: unknown): bigint!RpcError {
+  if (isHashText(v)) return toBig(v)
+  return try asU256(v)
+}
+export effect function asData(v: unknown): Uint8Array!RpcError {
+  const b = typeof v === "string" && HEX_DATA.test(v) ? hexToBytesOrNull(v) : null
+  if (b === null) throw rpcFailure("InvalidParams")
+  return b
+}
+export effect function asBool(v: unknown): boolean!RpcError {
+  if (typeof v !== "boolean") throw rpcFailure("InvalidParams")
+  return v
+}
+export effect function asList(v: unknown): unknown[]!RpcError {
+  if (!Array.isArray(v)) throw rpcFailure("InvalidParams")
+  return v
+}
+export effect function asObject(v: unknown): Fields!RpcError {
+  if (!isObject(v)) throw rpcFailure("InvalidParams")
+  return v
+}
+
+export const BLOCK_TAGS: readonly string[] = ["latest", "earliest", "pending", "safe", "finalized"]
+export function isBlockSelector(v: unknown): boolean { return typeof v === "string" && (BLOCK_TAGS.includes(v) || QUANTITY.test(v)) }
+
+export function checksumAddress(a: bigint): string {
+  const hex = addressHex(a).slice(2)
+  const h = keccakBytes(new TextEncoder().encode(hex))
+  let out = "0x"
+  for (let i = 0; i < 40; i++) {
+    const nibble = (h[i >> 1]! >> (i % 2 === 0 ? 4 : 0)) & 15
+    out += nibble >= 8 ? hex[i]!.toUpperCase() : hex[i]!
+  }
+  return out
+}
+export function optionalAddress(a: bigint | null): string | null { return a === null ? null : addressHex(a) }
+
+export effect function parseLogAddresses(v: unknown): bigint[]!RpcError {
+  const list = Array.isArray(v) ? v : [v]
+  if (list.length > 256) throw rpcFailure("InvalidParams")
+  const out: bigint[] = []
+  for (const x of list) { const a = try asAddress(x); out.push(a) }
+  return out
+}
+export effect function parseLogTopics(v: unknown): (bigint[] | null)[]!RpcError {
+  const list = try asList(v)
+  if (list.length > 4) throw rpcFailure("InvalidParams")
+  const out: (bigint[] | null)[] = []
+  for (const t of list) {
+    if (t === null) { out.push(null); continue }
+    const choices = Array.isArray(t) ? t : [t]
+    if (choices.length > 256) throw rpcFailure("InvalidParams")
+    const words: bigint[] = []
+    for (const c of choices) { const w = try asWord(c); words.push(w) }
+    out.push(words)
+  }
+  return out
+}

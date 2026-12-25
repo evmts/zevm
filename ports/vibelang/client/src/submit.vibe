@@ -1,0 +1,233 @@
+// eth_sendRawTransaction, eth_sendTransaction, eth_signTransaction:
+// src/rpc/handlers/tx_submission.zig and the blob wrapper of
+// src/transaction_encoding.zig.
+import { type DevNode, mineOne } from "./node.vibe"
+import { PoolEntry, type BlobSidecar } from "./txpool.vibe"
+import { type Transaction, type SignedTransaction, BLANK_TRANSACTION, TX_BLOB, TX_LEGACY, TX_SET_CODE, MAX_BLOBS_PER_TRANSACTION, decodeTransaction, encodeTransaction, signTransaction, signingDigest } from "./transaction.vibe"
+import { transactionTypeSupported, intrinsicGas, calldataFloor, MAX_TRANSACTION_GAS } from "./processor.vibe"
+import { blobConfigFor } from "./blob_fee.vibe"
+import { rlpDecode, rlpEncode, type RlpItem } from "./rlp.vibe"
+import { delegationTarget, MAX_INITCODE } from "./interpreter.vibe"
+import { kzgSetup } from "./precompiles.vibe"
+import { sha256 } from "@noble/hashes/sha2.js"
+import { estimateGas } from "./simulate.vibe"
+import { GAS_PER_BLOB, HOMESTEAD, SPURIOUS_DRAGON, LONDON, SHANGHAI, PRAGUE, OSAKA } from "./fork.vibe"
+import { keccakBytes, recoverAddress, SECP256K1_HALF_N } from "./crypto.vibe"
+import { EMPTY_BYTES, U64_MAX, U256_MAX, bytesEqual, bytesToBig, bytesToHex, concatBytes } from "./bytes.vibe"
+import { RpcError, rpcFailure, asAddress, asData, asU64, asU256, isObject } from "./rpc_values.vibe"
+import { holds, toBig } from "./platform.ts"
+
+const BLOB_BYTES = 131072
+const POINT_BYTES = 48
+export const CELLS_PER_BLOB = 128
+
+interface BlobWrapper { readonly cells: boolean; readonly envelope: Uint8Array; readonly sidecars: readonly BlobSidecar[] }
+
+function fixedList(item: RlpItem | undefined, size: number): Uint8Array[] | null {
+  if (item === undefined || item instanceof Uint8Array) return null
+  const out: Uint8Array[] = []
+  for (const x of item) {
+    if (!(x instanceof Uint8Array) || x.length !== size) return null
+    out.push(x)
+  }
+  return out
+}
+/** EIP-4844 / EIP-7594 network form. Null when `raw` is not wrapped. */
+effect function decodeBlobWrapper(raw: Uint8Array): (BlobWrapper | null)!RpcError {
+  if (raw.length === 0 || raw[0] !== 3) return null
+  const item = rlpDecode(raw.subarray(1)) catch (_e) => null
+  if (item === null || item instanceof Uint8Array) throw rpcFailure("DecodeFailed")
+  const inner = item[0]
+  if (inner === undefined || inner instanceof Uint8Array) return null
+  const cells = item.length === 5
+  const mark = item[1]
+  if (item.length !== 4 && !cells) throw rpcFailure("DecodeFailed")
+  if (cells && !(mark instanceof Uint8Array && mark.length === 1 && mark[0] === 1)) throw rpcFailure("DecodeFailed")
+  const at = cells ? 2 : 1
+  const blobs = fixedList(item[at], BLOB_BYTES)
+  const commitments = fixedList(item[at + 1], POINT_BYTES)
+  const proofs = fixedList(item[at + 2], POINT_BYTES)
+  const per = cells ? CELLS_PER_BLOB : 1
+  if (blobs === null || commitments === null || proofs === null || blobs.length === 0 || commitments.length !== blobs.length || proofs.length !== blobs.length * per) throw rpcFailure("DecodeFailed")
+  const sidecars = blobs.map((blob, i) => ({ blob, commitment: commitments[i]!, proofs: proofs.slice(i * per, i * per + per) }))
+  return { cells, envelope: concatBytes([new Uint8Array([3]), rlpEncode(inner)]), sidecars }
+}
+/** The canonical envelope of a raw transaction, without its blobs. */
+export effect function unwrapBlobEnvelope(raw: Uint8Array): Uint8Array!RpcError {
+  const w = try decodeBlobWrapper(raw)
+  return w === null ? raw : w.envelope
+}
+export function versionedHashOf(commitment: Uint8Array): bigint {
+  const h = sha256(commitment)
+  h[0] = 1
+  return bytesToBig(h)
+}
+function sidecarsVerify(w: BlobWrapper): boolean {
+  const kzg = kzgSetup()
+  if (!w.cells) return kzg.verifyBlobProofBatch(w.sidecars.map((s) => bytesToHex(s.blob)), w.sidecars.map((s) => bytesToHex(s.commitment)), w.sidecars.map((s) => bytesToHex(s.proofs[0]!)))
+  const indices = Array.from({ length: CELLS_PER_BLOB }, (_x, i) => i)
+  for (const s of w.sidecars) {
+    const commitment = bytesToHex(s.commitment)
+    if (!kzg.verifyCellKzgProofBatch(indices.map(() => commitment), indices, kzg.computeCells(bytesToHex(s.blob)), s.proofs.map((p) => bytesToHex(p)))) return false
+  }
+  return true
+}
+
+/** `validateBlobWrapperForFork`; "" when the blobs belong to the transaction. */
+function wrapperFault(w: BlobWrapper, t: Transaction, hf: number): string {
+  if (w.sidecars.length !== t.blobHashes.length || w.sidecars.some((s, i) => versionedHashOf(s.commitment) !== t.blobHashes[i])) return "DecodeFailed"
+  return w.cells !== hf >= OSAKA ? "BlobWrapperVersionMismatch" : ""
+}
+/** The checks of `tx_processor.validateEnvelope`, as submission errors; "" when valid. */
+function envelopeFault(t: Transaction, hf: number, chainId: bigint): string {
+  if (!transactionTypeSupported(t.type, hf)) return "UnsupportedTxType"
+  if (t.chainId !== null && (t.chainId !== chainId || (t.type === TX_LEGACY && hf < SPURIOUS_DRAGON))) return "ChainIdMismatch"
+  if (t.to === null) {
+    if (t.type === TX_BLOB || t.type === TX_SET_CODE) return "DecodeFailed"
+    if (hf >= SHANGHAI && t.data.length > MAX_INITCODE) return "InitcodeTooLarge"
+  }
+  if (t.type === TX_BLOB) {
+    if (t.blobHashes.length === 0) return "DecodeFailed"
+    if (hf >= OSAKA && t.blobHashes.length > MAX_BLOBS_PER_TRANSACTION) return "TooManyBlobs"
+    for (const h of t.blobHashes) if (h >> 248n !== 1n) return "DecodeFailed"
+  }
+  if (t.type === TX_SET_CODE && t.authorizations.length === 0) return "DecodeFailed"
+  if (t.nonce === U64_MAX) return "NonceTooHigh"
+  if (t.maxPriorityFee > t.maxFee) return "DecodeFailed"
+  if (t.maxFee * t.gasLimit + t.maxBlobFee * GAS_PER_BLOB * toBig(t.blobHashes.length) > U256_MAX) return "InsufficientBalance"
+  if (hf >= OSAKA && t.gasLimit > MAX_TRANSACTION_GAS) return "TransactionGasLimitExceeded"
+  const need = intrinsicGas(t, hf)
+  const floor = calldataFloor(t.data, hf)
+  return t.gasLimit < need || t.gasLimit < floor ? "IntrinsicGasExceedsLimit" : ""
+}
+/** What a light node checks before it passes a transaction on; "" when valid. */
+export effect function relayFault(raw: Uint8Array, t: Transaction, hf: number, chainId: bigint): string!RpcError {
+  const fault = envelopeFault(t, hf, chainId)
+  const w = try decodeBlobWrapper(raw)
+  return fault !== "" || w === null ? fault : wrapperFault(w, t, hf)
+}
+function isEoaCode(code: Uint8Array, hf: number): boolean { return code.length === 0 || (hf >= PRAGUE && code.length === 23 && delegationTarget(code) >= 0n) }
+
+effect function admit(n: DevNode, signed: SignedTransaction, sidecars: readonly BlobSidecar[], stateNonce: bigint): string!RpcError {
+  const e = new PoolEntry(signed, sidecars)
+  const fault = n.pool.insert(e, stateNonce)
+  if (fault !== "") throw rpcFailure("PoolInsertFailed")
+  n.notePending(e)
+  if (n.settings.mining === "auto" && signed.tx.nonce === stateNonce) {
+    mineOne(n, n.settings.nextTimestamp !== null ? n.pendingTimestamp() : n.unspacedTimestamp()) catch effect (_e) => {
+      n.pool.removeByHash(e.id)
+      throw rpcFailure("MiningFailed")
+    }
+  }
+  return "0x" + e.id
+}
+
+export effect function sendRawTransaction(n: DevNode, value: unknown): string!RpcError {
+  const raw = try asData(value)
+  if (raw.length === 0) throw rpcFailure("InvalidHexData")
+  const time = n.pendingTimestamp()
+  const hf = n.pendingFork()
+  const wrapper = try decodeBlobWrapper(raw)
+  const envelope = wrapper === null ? raw : wrapper.envelope
+  if (envelope[0]! <= 0x7f && (envelope[0]! < 1 || envelope[0]! > 4)) throw rpcFailure("UnsupportedTxType")
+  const t = decodeTransaction(envelope) catch (_e) => null
+  if (t === null) throw rpcFailure("DecodeFailed")
+  const fault = envelopeFault(t, hf, n.chainId)
+  if (fault !== "") throw rpcFailure(fault)
+  if (t.type === TX_BLOB) {
+    if (toBig(t.blobHashes.length) > blobConfigFor(n.chain.config, hf, time).max) throw rpcFailure("TooManyBlobs")
+    if (wrapper !== null) {
+      const wrong = wrapperFault(wrapper, t, hf)
+      if (wrong !== "") throw rpcFailure(wrong)
+    }
+  }
+  const sender = hf >= HOMESTEAD && t.s > SECP256K1_HALF_N ? null : recoverAddress(signingDigest(t), t.parity, t.r, t.s)
+  if (sender === null) throw rpcFailure("SenderRecoveryFailed")
+  const s = n.state
+  if (!isEoaCode(s.getCode(sender), hf)) throw rpcFailure("SenderNotEOA")
+  const nonce = s.getNonce(sender)
+  if (t.nonce < nonce) throw rpcFailure("NonceMismatch")
+  if (t.gasLimit > n.settings.gasLimit) throw rpcFailure("IntrinsicGasExceedsLimit")
+  if (hf >= LONDON && t.maxFee < n.settings.baseFee) throw rpcFailure("GasPriceBelowBaseFee")
+  if (t.type === TX_BLOB && t.maxBlobFee < n.settings.blobBaseFee) throw rpcFailure("GasPriceBelowBaseFee")
+  const cost = t.value + t.maxFee * t.gasLimit + t.maxBlobFee * GAS_PER_BLOB * toBig(t.blobHashes.length)
+  if (cost > U256_MAX || s.getBalance(sender) < cost) throw rpcFailure("InsufficientBalance")
+  if (wrapper !== null) {
+    const verified = holds(() => sidecarsVerify(wrapper))
+    if (!verified) throw rpcFailure("DecodeFailed")
+  }
+  return try admit(n, { tx: t, raw: envelope, hash: keccakBytes(envelope), sender }, wrapper === null ? [] : wrapper.sidecars, nonce)
+}
+
+interface SendRequest { from: bigint; to: bigint | null; gas: bigint | null; gasPrice: bigint | null; value: bigint; nonce: bigint | null; data: Uint8Array }
+const TYPED_KEYS: readonly string[] = ["type", "accessList", "maxFeePerGas", "maxPriorityFeePerGas", "maxFeePerBlobGas", "blobVersionedHashes", "blobs", "commitments", "proofs", "authorizationList"]
+effect function parseSendRequest(v: unknown): SendRequest!RpcError {
+  if (!isObject(v) || v.from === undefined) throw rpcFailure("InvalidParams")
+  const r: SendRequest = { from: 0n, to: null, gas: null, gasPrice: null, value: 0n, nonce: null, data: EMPTY_BYTES }
+  let data: Uint8Array | null = null
+  let input: Uint8Array | null = null
+  for (const key of Object.keys(v)) {
+    const f = v[key]
+    if (key === "from") r.from = try asAddress(f)
+    else if (key === "to") { if (f !== null) r.to = try asAddress(f) }
+    else if (key === "gas") r.gas = try asU64(f)
+    else if (key === "gasPrice") r.gasPrice = try asU256(f)
+    else if (key === "value") r.value = try asU256(f)
+    else if (key === "nonce") r.nonce = try asU64(f)
+    else if (key === "data") data = try asData(f)
+    else if (key === "input") input = try asData(f)
+    else if (TYPED_KEYS.includes(key)) throw rpcFailure("UnsupportedTxType")
+    else throw rpcFailure("InvalidParams")
+  }
+  if (data !== null && input !== null && !bytesEqual(data, input)) throw rpcFailure("InvalidParams")
+  r.data = data !== null ? data : input !== null ? input : EMPTY_BYTES
+  return r
+}
+/** Gas limit with the shared initcode, cap and intrinsic checks. */
+effect function requestGas(n: DevNode, r: SendRequest, raw: unknown, hf: number): bigint!RpcError {
+  if (hf >= SHANGHAI && r.to === null && r.data.length > MAX_INITCODE) throw rpcFailure("InitcodeTooLarge")
+  let gas = r.gas
+  if (gas === null) {
+    const g = estimateGas(n, [raw], (_v) => null) catch (_e) => null
+    if (g === null) throw rpcFailure("IntrinsicGasExceedsLimit")
+    gas = g
+  }
+  if (hf >= OSAKA && gas > MAX_TRANSACTION_GAS) throw rpcFailure("TransactionGasLimitExceeded")
+  if (intrinsicGas({ ...BLANK_TRANSACTION, to: r.to, data: r.data }, hf) > gas) throw rpcFailure("IntrinsicGasExceedsLimit")
+  return gas
+}
+function legacyOf(r: SendRequest, nonce: bigint, gasPrice: bigint, gasLimit: bigint): Transaction {
+  return { ...BLANK_TRANSACTION, nonce, gasPrice, maxFee: gasPrice, maxPriorityFee: gasPrice, gasLimit, to: r.to, value: r.value, data: r.data }
+}
+
+export effect function sendTransaction(n: DevNode, value: unknown): string!RpcError {
+  const r = try parseSendRequest(value)
+  if (!n.canSignFor(r.from)) throw rpcFailure("UnmanagedAccount")
+  const current = n.state.getNonce(r.from)
+  const nonce = r.nonce === null ? n.pool.nextNonce(r.from, current) : r.nonce
+  if (nonce < current) throw rpcFailure("NonceMismatch")
+  if (nonce === U64_MAX) throw rpcFailure("NonceTooHigh")
+  const hf = n.pendingFork()
+  if (!isEoaCode(n.state.getCode(r.from), hf)) throw rpcFailure("SenderNotEOA")
+  const price = r.gasPrice === null ? n.settings.gasPrice : r.gasPrice
+  if (price < n.settings.gasPrice) throw rpcFailure("GasPriceBelowMinimum")
+  if (hf >= LONDON && price < n.settings.baseFee) throw rpcFailure("GasPriceBelowBaseFee")
+  const gas = try requestGas(n, r, value, hf)
+  if (calldataFloor(r.data, hf) > gas || gas > n.settings.gasLimit) throw rpcFailure("IntrinsicGasExceedsLimit")
+  const cost = r.value + price * gas
+  if (cost > U256_MAX || n.state.getBalance(r.from) < cost) throw rpcFailure("InsufficientBalance")
+  const key = n.signingKey(r.from)
+  const plain = legacyOf(r, nonce, price, gas)
+  const t = key === null ? plain : signTransaction({ ...plain, chainId: n.chainId }, key)
+  const raw = encodeTransaction(t)
+  return try admit(n, { tx: t, raw, hash: keccakBytes(raw), sender: r.from, managed: key !== null }, [], current)
+}
+export effect function signTransactionRequest(n: DevNode, value: unknown): string!RpcError {
+  const r = try parseSendRequest(value)
+  const key = n.signingKey(r.from)
+  if (key === null) throw rpcFailure("InvalidParams")
+  const hf = n.pendingFork()
+  const gas = try requestGas(n, r, value, hf)
+  const nonce = r.nonce === null ? n.state.getNonce(r.from) : r.nonce
+  return bytesToHex(encodeTransaction(signTransaction({ ...legacyOf(r, nonce, r.gasPrice === null ? n.settings.gasPrice : r.gasPrice, gas), chainId: n.chainId }, key)))
+}

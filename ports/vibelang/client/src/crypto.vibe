@@ -1,0 +1,42 @@
+// Every primitive comes from @noble (audited) or, for public key recovery where
+// its binary loads, libsecp256k1. This file only adapts types; it holds no
+// cryptographic code of its own.
+import { keccak_256 } from "@noble/hashes/sha3.js"
+import { secp256k1 } from "@noble/curves/secp256k1.js"
+import { hasNativeRecovery, nativeRecover } from "./platform.ts"
+import { bytesToBig, bigToBytes, EMPTY_BYTES } from "./bytes.vibe"
+
+export function keccakBytes(b: Uint8Array): Uint8Array { return keccak_256(b) }
+export function keccakBig(b: Uint8Array): bigint { return bytesToBig(keccak_256(b)) }
+
+export const EMPTY_CODE_HASH = keccakBytes(EMPTY_BYTES)
+export const EMPTY_CODE_HASH_BIG = bytesToBig(EMPTY_CODE_HASH)
+export const SECP256K1_N = secp256k1.Point.Fn.ORDER
+export const SECP256K1_HALF_N = SECP256K1_N >> 1n
+
+/** Recovers the signer address, or null when the signature is not valid. */
+export function recoverAddress(digest: Uint8Array, parity: number, r: bigint, s: bigint): bigint | null {
+  if (r <= 0n || r >= SECP256K1_N || s <= 0n || s >= SECP256K1_N || (parity !== 0 && parity !== 1)) return null
+  if (hasNativeRecovery) {
+    const signature = new Uint8Array(64)
+    signature.set(bigToBytes(r, 32))
+    signature.set(bigToBytes(s, 32), 32)
+    const key = nativeRecover(digest, signature, parity)
+    return key === null ? null : bytesToBig(keccak_256(key.subarray(1)).subarray(12))
+  }
+  try {
+    const pub = new secp256k1.Signature(r, s, parity).recoverPublicKey(digest).toBytes(false)
+    return bytesToBig(keccak_256(pub.subarray(1)).subarray(12))
+  } catch (_e) {
+    return null
+  }
+}
+
+/** Signs for local development accounts and tests. */
+export function signDigest(digest: Uint8Array, privateKey: bigint): { r: bigint, s: bigint, parity: number } {
+  const sig = secp256k1.sign(digest, bigToBytes(privateKey, 32), { lowS: true, prehash: false, format: "recovered" })
+  return { parity: sig[0]!, r: bytesToBig(sig.subarray(1, 33)), s: bytesToBig(sig.subarray(33, 65)) }
+}
+export function addressOfKey(privateKey: bigint): bigint {
+  return bytesToBig(keccak_256(secp256k1.getPublicKey(bigToBytes(privateKey, 32), false).subarray(1)).subarray(12))
+}

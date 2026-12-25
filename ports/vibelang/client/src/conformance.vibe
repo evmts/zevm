@@ -1,0 +1,177 @@
+// Runs ethereum/tests and execution-spec-tests blockchain fixtures through
+// the client: the counterpart of tools/blockchain_tests.zig.
+//
+//   conformance [--shard=I/N] [--filter=TEXT] [--verbose] [--exclude=TEXT] FILE|DIR...
+import { hexToBytesOrNull, bytesEqual, EMPTY_BYTES } from "./bytes.vibe"
+import { Chain, importBlock, moveState, putGenesisAccount } from "./chain.vibe"
+import { decodeBlock } from "./block.vibe"
+import { Interpreter } from "./interpreter.vibe"
+import { networkByName, withFixtureBlobs } from "./networks.vibe"
+import { BlockError, type Header } from "./header.vibe"
+import { DevNode, defaultNodeOptions } from "./node.vibe"
+import { BLANK_GENESIS } from "./genesis.vibe"
+import { engineMethod } from "./engine.vibe"
+import { failureOf } from "./rpc.vibe"
+import { RpcError } from "./rpc_values.vibe"
+import { TxError } from "./processor.vibe"
+import { RlpError } from "./rlp.vibe"
+import { TransactionError } from "./transaction.vibe"
+import { exitWith, guarded, isDirectory, listDirectory, monotonicMs, numbersText, parseFixtureFile, programArguments, toBig, writeOut } from "./platform.ts"
+
+interface FixtureAccount { readonly nonce: string; readonly balance: string; readonly code: string; readonly storage: Record<string, string> }
+interface FixtureBlock { readonly rlp: string; readonly blockHeader?: unknown }
+interface FixturePayload { readonly params: unknown; readonly newPayloadVersion: string; readonly forkchoiceUpdatedVersion: string; readonly validationError?: string; readonly errorCode?: string }
+interface Fixture {
+  readonly network: string
+  readonly genesisRLP?: string
+  readonly genesisBlockHeader?: Record<string, string>
+  readonly pre: Record<string, FixtureAccount>
+  readonly blocks?: readonly FixtureBlock[]
+  readonly engineNewPayloads?: readonly FixturePayload[]
+  readonly lastblockhash: string
+  readonly postState?: Record<string, FixtureAccount>
+  readonly config?: { readonly chainid?: string, readonly blobSchedule?: Record<string, { target: string, max: string, baseFeeUpdateFraction: string }> }
+}
+
+function listFiles(path: string, out: string[]): void {
+  if (isDirectory(path)) for (const e of listDirectory(path).sort()) listFiles(path + "/" + e, out)
+  else if (path.endsWith(".json")) out.push(path)
+}
+function bigOf(s: string): bigint { return s === "0x" || s === "" ? 0n : toBig(s) }
+function rawOf(s: string): Uint8Array { const b = hexToBytesOrNull(s); return b === null ? EMPTY_BYTES : b }
+
+export function loadPre(c: Chain, pre: Record<string, FixtureAccount>): void {
+  for (const a of Object.keys(pre)) {
+    const p = pre[a]!
+    putGenesisAccount(c.state, toBig(a), bigOf(p.nonce), bigOf(p.balance), rawOf(p.code), Object.keys(p.storage).map((k) => [bigOf(k), bigOf(p.storage[k]!)] as const))
+  }
+}
+/** First difference between the state and a fixture's expected accounts, or "". */
+function comparePost(c: Chain, post: Record<string, FixtureAccount>): string {
+  const keys = Object.keys(post)
+  if (keys.length !== c.state.accounts.size) return "account count " + String(c.state.accounts.size) + " != " + String(keys.length)
+  for (const a of keys) {
+    const want = post[a]!
+    const got = c.state.accounts.get(toBig(a))
+    if (got === undefined) return "missing " + a
+    if (got.nonce !== bigOf(want.nonce) || got.balance !== bigOf(want.balance)) return "nonce/balance of " + a
+    if (!bytesEqual(got.code, rawOf(want.code))) return "code of " + a
+    const slots = Object.keys(want.storage).filter((k) => bigOf(want.storage[k]!) !== 0n)
+    if (slots.length !== got.storage.size) return "storage size of " + a
+    for (const k of slots) if (got.storage.get(bigOf(k)) !== bigOf(want.storage[k]!)) return "slot " + k + " of " + a
+  }
+  return ""
+}
+
+function genesisFromFields(g: Record<string, string>): Header {
+  const optional = (k: string): bigint | null => g[k] === undefined ? null : bigOf(g[k]!)
+  const bytes = (k: string): Uint8Array | null => g[k] === undefined ? null : rawOf(g[k]!)
+  return {
+    parentHash: rawOf(g.parentHash!), ommersHash: rawOf(g.uncleHash!), coinbase: bigOf(g.coinbase!), stateRoot: rawOf(g.stateRoot!), transactionsRoot: rawOf(g.transactionsTrie!), receiptsRoot: rawOf(g.receiptTrie!), bloom: rawOf(g.bloom!),
+    difficulty: bigOf(g.difficulty!), number: bigOf(g.number!), gasLimit: bigOf(g.gasLimit!), gasUsed: bigOf(g.gasUsed!), timestamp: bigOf(g.timestamp!), extraData: rawOf(g.extraData!), mixHash: rawOf(g.mixHash!), nonce: rawOf(g.nonce!),
+    baseFee: optional("baseFeePerGas"), withdrawalsRoot: bytes("withdrawalsRoot"), blobGasUsed: optional("blobGasUsed"), excessBlobGas: optional("excessBlobGas"), parentBeaconRoot: bytes("parentBeaconBlockRoot"), requestsHash: bytes("requestsHash")
+  }
+}
+function statusOf(v: unknown): string {
+  const o = v instanceof Map ? v.get("payloadStatus") instanceof Map ? v.get("payloadStatus") as Map<string, unknown> : v as Map<string, unknown> : new Map<string, unknown>()
+  return String(o.get("status")) + (o.get("validationError") === null ? "" : ": " + String(o.get("validationError")))
+}
+/** Reason given for each refused payload beside the fixture's name for it. */
+const refusals: string[] = []
+/** Sends every payload through the Engine API, and makes each valid one the head. */
+effect function runEngineFixture(f: Fixture, c: Chain, chainId: bigint, payloads: readonly FixturePayload[]): string {
+  const h = genesisFromFields(f.genesisBlockHeader!)
+  if (!bytesEqual(c.trie.root(), h.stateRoot)) return "genesis state root"
+  const g = c.setGenesis({ header: h, transactions: [], ommers: [], withdrawals: h.withdrawalsRoot === null ? null : [], size: 0 }, null)
+  if ("0x" + g.id !== f.genesisBlockHeader!.hash) return "genesis hash " + g.id
+  const n = new DevNode({ ...defaultNodeOptions(c.evm), chainId }, { ...BLANK_GENESIS }, c, null)
+  for (let i = 0; i < payloads.length; i++) {
+    const p = payloads[i]!
+    const at = "payload " + String(i) + " "
+    const r = engineMethod(n, "engine_newPayloadV" + p.newPayloadVersion, p.params) catch (e) => String(failureOf("", e).code)
+    if (p.errorCode !== undefined) { if (r !== p.errorCode) return at + "gave " + (typeof r === "string" ? r : statusOf(r)) + ", expected error " + p.errorCode; continue }
+    if (typeof r === "string") return at + "error " + r
+    const status = statusOf(r)
+    if (p.validationError !== undefined) refusals.push("REFUSED " + status + " | " + p.validationError)
+    if (status.startsWith("INVALID") !== (p.validationError !== undefined) || (p.validationError === undefined && status !== "VALID")) return at + status + (p.validationError === undefined ? "" : ", expected " + p.validationError)
+    if (status !== "VALID") continue
+    const hash = ((p.params as unknown[])[0] as Record<string, string>).blockHash!
+    const moved = engineMethod(n, "engine_forkchoiceUpdatedV" + p.forkchoiceUpdatedVersion, [{ headBlockHash: hash, safeBlockHash: hash, finalizedBlockHash: g.id === "" ? hash : "0x" + g.id }, null]) catch (e) => String(failureOf("", e).code)
+    if (typeof moved === "string" || statusOf(moved) !== "VALID") return at + "forkchoice " + (typeof moved === "string" ? moved : statusOf(moved))
+    if (!bytesEqual(c.trie.root(), c.head.block.header.stateRoot)) return at + "state root after forkchoice"
+  }
+  if (c.head.id !== f.lastblockhash.replace("0x", "")) return "head " + c.head.id + " != " + f.lastblockhash
+  return f.postState === undefined ? "" : comparePost(c, f.postState)
+}
+
+/** "" on success, otherwise the first mismatch. */
+effect function runFixture(f: Fixture): string {
+  const base = networkByName(f.network)
+  if (base === null) return "unsupported network " + f.network
+  const net = withFixtureBlobs(base, f.config === undefined ? undefined : f.config.blobSchedule)
+  const chainId = f.config !== undefined && f.config.chainid !== undefined ? toBig(f.config.chainid) : 1n
+  const c = new Chain(new Interpreter(), net.config, chainId, net.terminalDifficulty, true)
+  loadPre(c, f.pre)
+  if (f.engineNewPayloads !== undefined) return try runEngineFixture(f, c, chainId, f.engineNewPayloads)
+  if (f.genesisRLP === undefined || f.blocks === undefined) return "unsupported fixture"
+  const genesis = decodeBlock(rawOf(f.genesisRLP), (_h) => 0) catch (_e) => null
+  if (genesis === null) return "genesis does not decode"
+  if (!bytesEqual(c.trie.root(), genesis.header.stateRoot)) return "genesis state root"
+  c.setGenesis(genesis, null)
+  for (let i = 0; i < f.blocks.length; i++) {
+    const b = f.blocks[i]!
+    const invalid = Object.keys(b).some((k) => k.startsWith("expectException")) || b.blockHeader === undefined
+    const r = importBlock(c, rawOf(b.rlp)) catch (e) => e.reason
+    if (typeof r === "string") { if (!invalid) return "block " + String(i) + " rejected: " + r }
+    else if (invalid) return "block " + String(i) + " accepted, expected rejection"
+  }
+  if (c.head.id !== f.lastblockhash.replace("0x", "")) return "head " + c.head.id + " != " + f.lastblockhash
+  const moved = moveState(c, c.head.id) catch (e) => e.reason
+  if (typeof moved === "string") return "move to head: " + moved
+  if (!bytesEqual(c.trie.root(), c.head.block.header.stateRoot)) return "final state root"
+  return f.postState === undefined ? "" : comparePost(c, f.postState)
+}
+
+const cliArgs = programArguments()
+function flagValue(name: string, fallback: string): string {
+  for (const a of cliArgs) if (a.startsWith("--" + name + "=")) return a.slice(name.length + 3)
+  return fallback
+}
+const shardSpec = flagValue("shard", "0/1").split("/")
+const nameFilter = flagValue("filter", "")
+const verboseRun = cliArgs.includes("--verbose")
+const allFiles: string[] = []
+for (const a of cliArgs) if (!a.startsWith("--")) listFiles(a, allFiles)
+/** Files left out by --exclude=TEXT; every one is printed. */
+const excludeText = flagValue("exclude", "")
+const excludedFiles = excludeText === "" ? [] : allFiles.filter((f) => f.includes(excludeText))
+const fixtureFiles = allFiles.filter((f) => !excludedFiles.includes(f))
+const tally = { files: 0, tests: 0, passed: 0, failed: 0, unsupported: 0, blocks: 0 }
+// One statement: vibelang aot joins the lines of a plain body that calls an effect function.
+function runOne(f: Fixture): string { return runSync(runFixture(f)) }
+function runShard(): void {
+  for (const x of excludedFiles) if (shardSpec[0] === "0") writeOut("EXCLUDED " + x)
+  for (let i = Number(shardSpec[0]); i < fixtureFiles.length; i += Number(shardSpec[1])) {
+    const path = fixtureFiles[i]!
+    const doc = parseFixtureFile(path) as Record<string, Fixture>
+    tally.files++
+    const fileStart = monotonicMs()
+    for (const name of Object.keys(doc)) {
+      const f = doc[name]!
+      if (f.network === undefined || (f.blocks === undefined && f.engineNewPayloads === undefined) || (nameFilter !== "" && !name.includes(nameFilter))) continue
+      tally.tests++
+      tally.blocks += f.blocks !== undefined ? f.blocks.length : f.engineNewPayloads!.length
+      const result = guarded(() => runOne(f))
+      if (result === "") tally.passed++
+      else if (result.startsWith("unsupported")) { tally.unsupported++; if (verboseRun) writeOut("SKIP " + path + " :: " + name + " :: " + result) }
+      else { tally.failed++; writeOut("FAIL " + path + " :: " + name + " :: " + result) }
+    }
+    if (verboseRun) for (const r of refusals) writeOut(r)
+    refusals.length = 0
+    if (verboseRun) writeOut("FILE " + String(Math.round(monotonicMs() - fileStart)) + "ms " + path)
+  }
+}
+const startedAt = monotonicMs()
+runShard()
+writeOut("SUMMARY " + numbersText({ ...tally, ms: Math.round(monotonicMs() - startedAt) }))
+exitWith(tally.failed === 0 ? 0 : 1)

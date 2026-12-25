@@ -1,0 +1,108 @@
+// src/metrics.zig and src/metrics_render.zig: the state of the node as JSON and as
+// Prometheus text. This node has no peers, no snap sync, no disk engine and no shadow
+// comparison, so those numbers are zero. It records no stage or call timings.
+import { type DevNode } from "./node.vibe"
+import { type LightNode } from "./light_node.vibe"
+import { jsonText } from "./rpc_values.vibe"
+import { type PageAnswer, type RequestHead, readTextOrNull, residentBytes, secondsUp } from "./platform.ts"
+import { CLIENT_VERSION } from "./version.vibe"
+
+const SNAP_PHASES: readonly string[] = ["idle", "waiting_peers", "accounts", "storage_and_code", "trie_build", "healing", "adopting", "synced", "error"]
+type StatusFields = Map<string, unknown>
+function headOf(n: DevNode, l: LightNode | null): bigint { return l === null ? n.head().number : l.lastHead() }
+/** `notReadyReason`: null for a node that can serve. */
+function notReady(n: DevNode, l: LightNode | null): string | null {
+  if (l !== null) return l.ready() ? null : "light_client_not_synced"
+  return n.awaitsTarget && n.head().number === 0n ? "cl_sync_pending" : null
+}
+/** `zevm_syncStatus`, `/healthz` and, with `probe`, `/readyz`. */
+export function healthOf(n: DevNode, l: LightNode | null, probe: boolean): StatusFields {
+  const reason = notReady(n, l)
+  return new Map<string, unknown>([
+    ["status", probe && reason !== null ? "not_ready" : "ok"], ["ready", reason === null], ["notReadyReason", reason], ["version", CLIENT_VERSION], ["mode", l === null ? "trusted" : "light"], ["storageEngine", "memory"],
+    ["chainId", l === null ? n.chainId : l.options.network.chainId], ["headBlock", headOf(n, l)], ["peers", 0], ["snapPeers", 0], ["syncing", false], ["highestBlock", 0], ["clTargetActive", n.awaitsTarget], ["snapPhase", "idle"], ["snapPivotBlock", 0],
+    ["snapAccountsSynced", 0], ["snapStorageSlotsSynced", 0], ["snapBytecodesSynced", 0], ["snapHealNodes", 0], ["snapRepivots", 0],
+    ["txpoolPending", n.pool.pendingCount()], ["txpoolQueued", n.pool.queuedCount()], ["uptimeSeconds", secondsUp()], ["residentMemoryBytes", residentBytes()]
+  ])
+}
+/** `zevm_storageStats` and `/debug/storage`. */
+export function storageOf(n: DevNode, l: LightNode | null): StatusFields {
+  return new Map<string, unknown>([["storageEngine", "memory"], ["headBlock", headOf(n, l)], ["residentMemoryBytes", residentBytes()], ["flatDb", null], ["lsmBlockCache", null]])
+}
+/** `zevm_shadowDiffStatus` and `/debug/shadow`: there is no reference node to compare with. */
+export function shadowStatus(): StatusFields {
+  return new Map<string, unknown>([["active", false], ["failFast", true], ["comparedTotal", 0], ["matchedTotal", 0], ["divergedTotal", 0], ["transportErrors", 0], ["lastMethod", null], ["lastDiff", null]])
+}
+
+function family(name: string, about: string, type: string): string { return "# HELP " + name + " " + about + "\n# TYPE " + name + " " + type + "\n" }
+function sample(name: string, about: string, type: string, value: bigint | number): string { return family(name, about, type) + name + " " + String(value) + "\n" }
+/** The anonymous and file-backed memory and the threads of the process; empty where /proc is missing. */
+function processMetrics(): string {
+  const text = readTextOrNull("/proc/self/status")
+  const field = (name: string): number | null => { const m = text === null ? null : new RegExp("^" + name + ":\\s*([0-9]+)", "m").exec(text); return m === null ? null : Number(m[1]) }
+  const anonymous = field("RssAnon")
+  const mapped = field("RssFile")
+  const threads = field("Threads")
+  if (anonymous === null || mapped === null || threads === null) return ""
+  return sample("zevm_process_rss_anon_bytes", "Anonymous resident memory (heap, stacks).", "gauge", anonymous * 1024) + sample("zevm_process_rss_file_bytes", "File-backed resident memory.", "gauge", mapped * 1024) + sample("zevm_process_threads", "Threads in the process.", "gauge", threads)
+}
+function prometheusText(n: DevNode, l: LightNode | null): string {
+  const ready = notReady(n, l) === null ? 1 : 0
+  return family("zevm_info", "Static node metadata.", "gauge") + 'zevm_info{version="' + CLIENT_VERSION + '",mode="' + (l === null ? "trusted" : "light") + '",storage_engine="memory"} 1\n' +
+    sample("zevm_ready", "1 when the node is ready to serve requests, 0 otherwise.", "gauge", ready) +
+    sample("zevm_chain_id", "Configured Ethereum chain ID.", "gauge", l === null ? n.chainId : l.options.network.chainId) +
+    sample("zevm_chain_head_block", "Current canonical head block number.", "gauge", headOf(n, l)) +
+    sample("zevm_p2p_peers", "Active devp2p peer count.", "gauge", 0) +
+    sample("zevm_p2p_snap_peers", "Active snap/1-capable devp2p peer count.", "gauge", 0) +
+    sample("zevm_p2p_syncing", "1 while initial/catch-up sync is active.", "gauge", 0) +
+    sample("zevm_p2p_highest_block", "Highest block number observed from peers or CL.", "gauge", 0) +
+    sample("zevm_cl_target_active", "1 when a consensus client Engine API target is active.", "gauge", n.awaitsTarget ? 1 : 0) +
+    sample("zevm_txpool_pending", "Pending executable transactions in txpool.", "gauge", n.pool.pendingCount()) +
+    sample("zevm_txpool_queued", "Queued non-executable transactions in txpool.", "gauge", n.pool.queuedCount()) +
+    sample("zevm_txpool_bytes", "Total encoded bytes retained in txpool.", "gauge", n.pool.size()) +
+    sample("zevm_process_uptime_seconds", "Process uptime in seconds.", "gauge", secondsUp()) +
+    sample("zevm_process_resident_memory_bytes", "Process resident set size in bytes.", "gauge", residentBytes()) + processMetrics() +
+    family("zevm_snap_phase", "Current snap-sync phase state-set (1 for active phase).", "gauge") + SNAP_PHASES.map((p) => 'zevm_snap_phase{phase="' + p + '"} ' + (p === "idle" ? "1" : "0") + "\n").join("") +
+    sample("zevm_snap_pivot_block", "Active snap-sync pivot block number.", "gauge", 0) +
+    sample("zevm_snap_accounts_synced_total", "Verified accounts persisted during snap sync.", "counter", 0) +
+    sample("zevm_snap_storage_slots_synced_total", "Verified storage slots persisted during snap sync.", "counter", 0) +
+    sample("zevm_snap_bytecodes_synced_total", "Verified contract bytecodes persisted during snap sync.", "counter", 0) +
+    sample("zevm_snap_heal_nodes_total", "Trie nodes healed during snap sync.", "counter", 0) +
+    sample("zevm_snap_repivots_total", "Number of snap-sync pivot advances.", "counter", 0) +
+    sample("zevm_shadow_diff_active", "1 when side-by-side Geth shadow mode is enabled.", "gauge", 0) +
+    sample("zevm_shadow_diff_compared_total", "Total shadow-diff comparisons completed.", "counter", 0) +
+    sample("zevm_shadow_diff_matched_total", "Total shadow-diff comparisons matching Geth.", "counter", 0) +
+    sample("zevm_shadow_diff_diverged_total", "Total shadow-diff divergences detected.", "counter", 0) +
+    sample("zevm_shadow_diff_transport_errors_total", "Total reference Geth transport failures.", "counter", 0)
+}
+
+/** The host of a Host header without its port; null when it is malformed. */
+function authorityHost(value: string): string | null {
+  const m = value.startsWith("[") ? /^\[([0-9A-Fa-f:.]*:[0-9A-Fa-f:.]*)\](?::([0-9]+))?$/.exec(value) : /^([^:]*)(?::([0-9]+))?$/.exec(value)
+  if (m === null || value === "" || (m[2] !== undefined && Number(m[2]) > 65535)) return null
+  return m[1]!
+}
+/** `validateLoopbackHostHeader`: 0, 400 or 403. */
+function pageHostStatus(h: RequestHead): number {
+  const given = h.header("host")
+  if (given.length > 1) return 400
+  if (given.length === 0) return h.version === "1.1" ? 400 : 0
+  const host = authorityHost(given[0]!)
+  if (host === null) return 400
+  return host.toLowerCase() === "localhost" || /^127\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}$/.test(host) || /^[0:]*:0*1$/.test(host) ? 0 : 403
+}
+function plainPage(status: number, body: string): PageAnswer { return { status, type: "text/plain", body: body + "\n" } }
+function jsonPage(status: number, v: StatusFields): PageAnswer { return { status, type: "application/json", body: jsonText(v) } }
+/** Answers one request to the metrics listener. */
+export function metricsPage(n: DevNode, l: LightNode | null, h: RequestHead, loopback: boolean): PageAnswer {
+  const host = loopback ? pageHostStatus(h) : 0
+  if (host !== 0) return plainPage(host, host === 400 ? "invalid host header" : "forbidden host header")
+  if (h.method !== "GET" && h.method !== "HEAD") return plainPage(405, "method not allowed")
+  const path = h.url.split("?")[0]!
+  if (path === "/metrics") return { status: 200, type: "text/plain; version=0.0.4; charset=utf-8", body: prometheusText(n, l) }
+  if (path === "/healthz") return jsonPage(200, healthOf(n, l, false))
+  if (path === "/readyz") return jsonPage(notReady(n, l) === null ? 200 : 503, healthOf(n, l, true))
+  if (path === "/debug/storage") return jsonPage(200, storageOf(n, l))
+  if (path === "/debug/shadow") return jsonPage(200, shadowStatus())
+  return plainPage(404, "endpoints: /metrics /healthz /readyz /debug/storage /debug/shadow")
+}
