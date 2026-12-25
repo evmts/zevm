@@ -6,6 +6,22 @@ checkouts and their existing Voltaire static archive. All 17 build steps passed.
 The VibeLang compiler at `1ac0a844` built the four Bun executables.
 The native preview failed with AOT005. Both CLI binaries reported 0.3.0.
 
+## Focused retest
+
+The Zig Debug build from [bf42c27e](https://github.com/evmts/zevm/commit/bf42c27e9eefdb13abbd6e2be43a14e9413aac03)
+and the existing Bun client produced the following results on 2026-12-25.
+
+- `node test/history.mjs "$REF" build/zevm` passed 72 reads per client. The
+  test requires equal balances and proofs for blocks 0–8 before and after a
+  revert, with and without a nonce edit. The stricter test fails at block 3
+  on the original Zig reference with the edit.
+- `node test/compare.mjs "$REF" build/zevm 21260 frontier homestead` failed
+  with 31 differences in 4,287 requests per fork. Both were in the transaction
+  suite. For example, Zig returned an internal error for a historical storage
+  read at block 1. The port returned the zero slot. Upstream forking was skipped.
+
+The remaining tables record the original run against `c65784dd`.
+
 ## Public fixtures and focused checks
 
 | Check | Observed outcome |

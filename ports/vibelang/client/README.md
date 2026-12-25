@@ -113,12 +113,12 @@ fixtures or endpoints. The current results make no claims for unrun suites.
 
 ## Known differences
 
-Zig builds historical state from genesis in `materializeCanonicalStateAndIndexes`
-and `extendReplayStateCache`. Those replay paths omit development edits recorded
-by the tracing path. Changing a sender nonce before block 3 can make all reads
-at blocks 3–7 fail while both heads and historical block roots agree. The
-failure is already present before `evm_revert`. This port keeps the committed
-state at each block and checks its proofs against an independent MPT library.
+With the original Zig reference at `c65784dd`, changing a sender nonce
+before block 3 broke historical reads at blocks 3–7. In the [focused
+retest](RESULTS.md#focused-retest), Zig at `bf42c27e` and this port returned
+the same balances and proofs before and after revert. Use a reference with
+that fix for `test/history.mjs`. The test now requires every read to succeed.
+
 The old-fork development signer uses the configured chain id like Zig.
 Strict wire import still refuses EIP-155 signatures before Spurious Dragon,
 which also affects the reference node's historical replay.
