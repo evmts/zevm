@@ -75,10 +75,10 @@ const System = struct {
     }
 
     fn apply(self: *System, op: Op) !void {
-        const node = if (op.at) |i| self.live.items[i] else self.root;
         switch (op.kind) {
-            .push => try self.push(node),
+            .push => try self.push(op.at),
             .advance => {
+                const node = if (op.at) |i| self.live.items[i] else self.root;
                 const chain = try self.path(node);
                 const flushed = try self.tree.collectChain(self.a, blockHash(node.id));
                 try require(chain.len == flushed.len);
@@ -95,13 +95,17 @@ const System = struct {
                 self.root = node;
             },
             .remove => {
-                self.tree.removeLayer(blockHash(node.id));
-                _ = self.live.orderedRemove(op.at.?);
+                const index = op.at.?;
+                self.tree.removeLayer(blockHash(self.live.items[index].id));
+                _ = self.live.orderedRemove(index);
             },
         }
     }
 
-    fn push(self: *System, parent: Node) !void {
+    fn push(self: *System, parent_index: ?usize) !void {
+        // Growing the list can invalidate a parent borrowed from its old storage.
+        try self.live.ensureUnusedCapacity(self.a, 1);
+        const parent = if (parent_index) |i| self.live.items[i] else self.root;
         var used: [max_live]bool = @splat(false);
         for (self.live.items) |node| used[node.slot] = true;
         const slot = std.mem.indexOfScalar(bool, &used, false).?;
@@ -125,7 +129,6 @@ const System = struct {
             try layer.putStorage(key ++ key, value.*);
             try layer.putTrieStorage(&(key ++ key), bytes);
         }
-        try self.live.ensureUnusedCapacity(self.a, 1);
         try self.tree.push(layer);
         self.live.appendAssumeCapacity(.{
             .id = id,
@@ -296,7 +299,10 @@ test "LayerTree refines the block state model in every reachable state" {
     const patterns = try makePatterns(a);
     var states = std.ArrayListUnmanaged(State).empty;
     var seen = std.StringHashMapUnmanaged(void).empty;
+    var forests = std.StringHashMapUnmanaged(void).empty;
     var sizes: [max_live + 1]usize = @splat(0);
+    sizes[0] = 1;
+    try forests.put(a, "()", {});
     try states.append(a, .{ .from = 0, .op = null, .live = 0 });
     try seen.put(a, "()", {});
     var evicted: usize = 0;
@@ -328,15 +334,16 @@ test "LayerTree refines the block state model in every reachable state" {
             }
             const key = try a.dupe(u8, try system.encode(system.root.id, after));
             if ((try seen.getOrPut(a, key)).found_existing) continue;
+            // A forest can be reachable only with an indexed tip at the
+            // layer bound. Count the unmarked shape once, but still explore
+            // every distinct overlay state and check every live lookup.
+            const forest = try a.dupe(u8, try system.encode(system.root.id, null));
+            if (!(try forests.getOrPut(a, forest)).found_existing) sizes[system.live.items.len] += 1;
             try states.append(a, .{ .from = next, .op = op, .live = system.live.items.len });
             for (system.live.items) |node| try system.checkLookups(node, try system.path(node));
         };
     }
     // The search is complete: it met every forest within the bound.
-    var keys = seen.keyIterator();
-    while (keys.next()) |key| {
-        if (std.mem.indexOfScalar(u8, key.*, '[') == null) sizes[key.len / 2 - 1] += 1;
-    }
     try std.testing.expectEqualSlices(usize, forest_counts[0 .. max_live + 1], &sizes);
     // It is not vacuous: advances evicted from a live index and forks moved it.
     try std.testing.expect(evicted > 0 and moved > 0);
