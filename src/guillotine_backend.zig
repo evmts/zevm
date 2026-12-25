@@ -27,7 +27,11 @@ const ZERO_CODE_HASH = [_]u8{0} ** 32;
 /// Distinct EVM hardforks recognized by Guillotine's comptime configuration.
 /// Pinned `guillotine` enforces EIP-2929 (Berlin+) and EIP-3529 (London+) gas
 /// and refund rules, so pre-London forks (`FRONTIER..BERLIN`) route to
-/// `guillotine-mini` via `handles(request)` and are excluded here.
+/// `guillotine-mini` via `handles(request)` and are excluded here. `AMSTERDAM`
+/// is excluded too: the pin lacks its opcodes (EIP-7843, EIP-8024), its gas
+/// schedule (EIP-8037, EIP-8038), and its transfer logs (EIP-7708). Map a fork
+/// here only when Guillotine implements that fork; an older fork's rules
+/// return wrong results without an error.
 pub const CanonicalFork = enum(u8) {
     LONDON,
     MERGE,
@@ -49,13 +53,14 @@ pub const CanonicalFork = enum(u8) {
             .ISTANBUL,
             .MUIR_GLACIER,
             .BERLIN,
+            .AMSTERDAM,
             => null,
             .LONDON, .ARROW_GLACIER, .GRAY_GLACIER => .LONDON,
             .MERGE => .MERGE,
             .SHANGHAI => .SHANGHAI,
             .CANCUN => .CANCUN,
             .PRAGUE => .PRAGUE,
-            .OSAKA, .AMSTERDAM => .OSAKA,
+            .OSAKA => .OSAKA,
         };
     }
 
@@ -1164,8 +1169,8 @@ pub fn EvmTypeFor(comptime fork: CanonicalFork) type {
 
 /// Reports whether Guillotine can run `request` itself. Requests with an
 /// inspector, intermediate balance-change tracing (`eth_simulateV1`
-/// `traceTransfers`), or pre-London hardforks (before EIP-2929/EIP-3529
-/// gas/refund rules) route transparently to `guillotine-mini`.
+/// `traceTransfers`), or a hardfork without a `CanonicalFork` (pre-London and
+/// Amsterdam) route transparently to `guillotine-mini`.
 pub fn handles(request: evm_backend.ExecutionRequest) bool {
     if (request.inspector != null) return false;
     if (host_adapter.HostAdapter.fromHostInterface(request.host)) |adapter| {

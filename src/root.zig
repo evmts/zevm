@@ -171,6 +171,7 @@ test {
     _ = @import("node/fork_disk_cache_test.zig");
     _ = @import("node/fork_root_test.zig");
     _ = @import("node/history_index.zig");
+    _ = @import("node/historical_replay_test.zig");
     _ = @import("node/config.zig");
     _ = @import("node/node.zig");
     _ = @import("receipt_index_test.zig");

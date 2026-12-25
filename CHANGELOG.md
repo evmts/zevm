@@ -40,6 +40,13 @@ The sections below fix findings from the Rubric B Round 3 review of `77f3998c`.
 - Make persisted rewind failure-safe: `beginPersistedRewind` rolls back when it fails after a durable step, rollback loads parent headers from disk (multi-block rollback after a cold reopen used to fail with `MissingParentBlock`), and a failed rollback points head at the persisted marker so the node reports only state it holds and heals forward.
 - Fix a decoded-block leak and a double free on allocation failure in the rewind snapshot and ancestor walk.
 
+### Historical reads
+- Historical queries on a local node now use the actual sender of an impersonated transaction. After a balance, nonce, code or storage override they use the state saved before the next block. These override snapshots live in memory and are lost on restart.
+
+### Amsterdam Execution
+- Execute mined Amsterdam transactions with Amsterdam rules on 64-bit native builds. The Guillotine adapter mapped `AMSTERDAM` to Osaka, so with `hardfork: 'amsterdam'`, `'glamsterdam'`, `'bogota'`, or `'hegota'`, `eth_call`, `eth_estimateGas`, and `debug_trace*` followed Amsterdam while mined transactions rejected `SLOTNUM`, `DUPN`, `SWAPN`, and `EXCHANGE` and paid Osaka gas. Amsterdam blocks now run on `guillotine-mini`, serially.
+- Emit the `EIP-7708` log for plain ETH transfers and value-bearing calls to overridden precompiles on Amsterdam, on every target including WASM. Balance-only shortcuts skipped the EVM and dropped the log.
+
 ### Block Building
 - Fix a crash when building a block on `flat_lsm`: `engine_getPayload` computed the preview state root with the request's single-threaded arena, and a block touching 32 or more accounts fans that work out to the thread pool, so workers corrupted the arena (`SIGSEGV` in ReleaseFast, general protection fault in ReleaseSafe). The preview hook now allocates from the node's thread-safe allocator, as the commit path already did; the era1 import hook gets the same change. Binaries `22c2c6e2…` and `a95ed4f8…` both crash within seconds when they build from a gossiped pool; a validating node that never builds is not affected.
 

@@ -639,3 +639,132 @@ test "parallel_exec across multiple cold FlatDb blocks matches sequential roots 
         parent_hash = block_hash;
     }
 }
+
+test "canRunParallel keeps forks Guillotine does not implement on the serial path" {
+    var exec: native_exec.NativeExecutor = undefined;
+    try exec.init(std.testing.allocator, 4);
+    defer exec.deinit();
+    const Case = struct { fork: primitives.Hardfork, parallel: bool };
+    const cases = [_]Case{
+        .{ .fork = .BERLIN, .parallel = false },
+        .{ .fork = .LONDON, .parallel = true },
+        .{ .fork = .OSAKA, .parallel = true },
+        .{ .fork = .AMSTERDAM, .parallel = false },
+    };
+    for (cases) |case| {
+        try std.testing.expectEqual(
+            case.parallel,
+            parallel_exec.canRunParallel(64, case.fork, .guillotine, false, false, exec.executor()),
+        );
+    }
+}
+
+test "parallel_exec forced onto Amsterdam matches sequential receipts and transfer logs" {
+    const allocator = std.testing.allocator;
+    const coinbase = primitives.Address.fromU256(0xFEE2);
+    const contract = primitives.Address.fromU256(0xC0DE3);
+    // CALLER, SSTORE of 1 at that slot, STOP: every sender writes its own slot.
+    const code = [_]u8{ 0x60, 0x01, 0x33, 0x55, 0x00 };
+
+    var senders: [8]SenderKey = undefined;
+    for (&senders, 0..) |*sender, i| sender.* = try makeSender(@intCast(i));
+    var sm_seq = try state_manager.StateManager.init(allocator, null);
+    defer sm_seq.deinit();
+    var sm_par = try state_manager.StateManager.init(allocator, null);
+    defer sm_par.deinit();
+    for ([_]*state_manager.StateManager{ &sm_seq, &sm_par }) |sm| {
+        for (senders) |sender| try sm.setBalance(sender.address, 1_000_000_000_000_000_000);
+        try sm.setCode(contract, &code);
+    }
+
+    var owned_raws = std.ArrayList([]u8){};
+    defer {
+        for (owned_raws.items) |raw| allocator.free(raw);
+        owned_raws.deinit(allocator);
+    }
+    var inputs = std.ArrayList(parallel_exec.TxInput){};
+    defer {
+        for (inputs.items) |*input| input.decoded.deinit(allocator);
+        inputs.deinit(allocator);
+    }
+    var nonces = [_]u64{0} ** 8;
+    for (senders, 0..) |sender, i| {
+        try appendSignedTx(allocator, &owned_raws, &inputs, sender, &nonces[i], contract, 0, &.{}, 200_000);
+        const to = primitives.Address.fromU256(0xE0A00 + i);
+        try appendSignedTx(allocator, &owned_raws, &inputs, sender, &nonces[i], to, 700 + i, &.{}, 21_000);
+    }
+
+    const cfg = parallel_exec.ParallelConfig{
+        .block_hash = [_]u8{0xcd} ** 32,
+        .parent_hash = [_]u8{0xcc} ** 32,
+        .block_number = 11,
+        .block_gas_limit = 30_000_000,
+        .max_block_blob_gas = null,
+        .chain_id = 1,
+        .validate_tx_chain_id = true,
+        .hardfork = .AMSTERDAM,
+        .block_ctx = .{
+            .chain_id = 1,
+            .block_number = 11,
+            .block_timestamp = 1_800_000_000,
+            .block_difficulty = 0,
+            .block_prevrandao = 0,
+            .block_coinbase = coinbase,
+            .block_gas_limit = 30_000_000,
+            .block_base_fee = 1_000_000_000,
+            .blob_base_fee = 1,
+        },
+        .backend = .guillotine,
+        .reusable_evm = null,
+        .pq_precompiles = false,
+        .record_touched = true,
+        .force_parallel = true,
+    };
+
+    var seq_receipts = std.ArrayList(primitives.Receipt.Receipt){};
+    defer {
+        for (seq_receipts.items) |r| r.deinit(allocator);
+        seq_receipts.deinit(allocator);
+    }
+    const seq_gas = try runSequential(allocator, &sm_seq, inputs.items, cfg, &seq_receipts);
+
+    var exec: native_exec.NativeExecutor = undefined;
+    try exec.init(allocator, 4);
+    defer exec.deinit();
+    var pool = parallel_exec.WorkerPool.init(allocator);
+    defer pool.deinit();
+    var par_reusable = evm_backend.ReusableEvm.init(allocator);
+    defer par_reusable.deinit();
+    var par_cfg = cfg;
+    par_cfg.reusable_evm = &par_reusable;
+    var adapter = host_adapter.HostAdapter{ .state = &sm_par };
+    var par_receipts = std.ArrayList(primitives.Receipt.Receipt){};
+    defer {
+        for (par_receipts.items) |r| r.deinit(allocator);
+        par_receipts.deinit(allocator);
+    }
+    const par_res = (try parallel_exec.executeBlockParallel(
+        allocator,
+        &sm_par,
+        &adapter,
+        null,
+        exec.executor(),
+        &pool,
+        inputs.items,
+        par_cfg,
+        null,
+        &par_receipts,
+    )).?;
+
+    // 21000 + 5 (PUSH1, CALLER) + a cold new slot, then a 21000 transfer, per sender.
+    try std.testing.expectEqual(@as(u64, 8 * (21_005 + 12_100 + 64 * 1_530 + 21_000)), seq_gas);
+    try std.testing.expectEqual(seq_gas, par_res.cumulative_gas_used);
+    try std.testing.expectEqual(@as(u32, 8), par_res.next_log_index);
+    for (seq_receipts.items, par_receipts.items, 0..) |seq, par, i| {
+        try std.testing.expectEqual(@as(usize, i % 2), seq.logs.len);
+        try std.testing.expectEqual(seq.logs.len, par.logs.len);
+    }
+    const seq_rr = try block_builder.computeReceiptsRoot(allocator, seq_receipts.items);
+    const par_rr = try block_builder.computeReceiptsRoot(allocator, par_receipts.items);
+    try std.testing.expectEqualSlices(u8, &seq_rr, &par_rr);
+}

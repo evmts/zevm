@@ -718,7 +718,9 @@ pub fn processTransactionWithOptions(
     // code, is not a precompile, and no external backend/precompile override targets `to`.
     // Both built-in backends (guillotine-mini and Guillotine) produce exactly this
     // result for such a transfer; only `.external` runners may observe or mock it.
+    // A transfer that emits a log needs the EVM to produce it.
     const is_fast_eoa_transfer = tx.to != null and
+        !valueTransferEmitsLog(hardfork, tx.value) and
         target_code.len == 0 and
         adapter != null and
         adapter.?.balance_changes == null and
@@ -760,7 +762,7 @@ pub fn processTransactionWithOptions(
         }
 
         if (tx.to) |to| {
-            if (target_code.len == 0) {
+            if (target_code.len == 0 and !valueTransferEmitsLog(hardfork, tx.value)) {
                 if (findPrecompileOverride(effective_precompile_overrides, to)) |override| {
                     if (tx.value > 0) {
                         const caller_balance = sm.getBalance(caller) catch |err| return stateError(err);
@@ -784,7 +786,15 @@ pub fn processTransactionWithOptions(
             }
         }
 
-        break :blk options.backend.execute(allocator, .{
+        // A registered top-level override takes precedence over an external
+        // runner. Mini invokes it and journals the Amsterdam transfer log.
+        const backend: evm_backend.Backend = if (options.backend == .external and
+            tx.to != null and target_code.len == 0 and valueTransferEmitsLog(hardfork, tx.value) and
+            findPrecompileOverride(effective_precompile_overrides, tx.to.?) != null)
+            .guillotine_mini
+        else
+            options.backend;
+        break :blk backend.execute(allocator, .{
             .host = host_iface,
             .hardfork = hardfork,
             .block_context = block_ctx,
@@ -928,6 +938,13 @@ pub fn processTransactionWithOptions(
 
     if (options.capture_output) |output| output.* = captured_output.?;
     return receipt;
+}
+
+/// Whether a top-level transfer of `value` can emit a log (EIP-7708, Amsterdam).
+/// Only the EVM produces that log, so a shortcut that just moves balances must
+/// not settle such a transfer. Self-transfers emit nothing; the EVM decides that.
+pub fn valueTransferEmitsLog(hardfork: guillotine_mini.Hardfork, value: u256) bool {
+    return value > 0 and hardfork.isAtLeast(.AMSTERDAM);
 }
 
 /// Apply the EIP-7702 authorization list and return the gas refund.

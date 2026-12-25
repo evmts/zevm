@@ -498,3 +498,134 @@ test "embedded_node create, eth_chainId RPC, invalid args, and destroy" {
     try std.testing.expectEqual(@as(i64, 7), parsed.value.object.get("id").?.integer);
     try std.testing.expectEqualStrings("0xaa36a7", parsed.value.object.get("result").?.string);
 }
+
+/// Returns the `result` of a JSON-RPC reply, printing the reply when it has none.
+fn rpcOk(parsed: std.json.Parsed(std.json.Value)) !std.json.Value {
+    return parsed.value.object.get("result") orelse {
+        std.debug.print("unexpected JSON-RPC reply: {f}\n", .{std.json.fmt(parsed.value, .{})});
+        return error.TestUnexpectedResult;
+    };
+}
+
+test "an Amsterdam node executes Amsterdam rules in eth_call, receipts, logs, and traces" {
+    const allocator = std.testing.allocator;
+    const Case = struct { config: [:0]const u8, amsterdam: bool, sstore_gas: u64 };
+    const cases = [_]Case{
+        // 21000 intrinsic + 6 for two PUSH1 + a cold new slot under each fork.
+        .{ .config = "{\"hardfork\":\"osaka\"}", .amsterdam = false, .sstore_gas = 21_006 + 22_100 },
+        .{ .config = "{\"hardfork\":\"amsterdam\"}", .amsterdam = true, .sstore_gas = 21_006 + 12_100 + 64 * 1_530 },
+        .{ .config = "{\"hardfork\":\"bogota\"}", .amsterdam = true, .sstore_gas = 21_006 + 12_100 + 64 * 1_530 },
+    };
+    for (cases) |case| {
+        const node = embedded_node.zevm_node_create(case.config.ptr) orelse return error.TestUnexpectedResult;
+        defer embedded_node.zevm_node_destroy(node);
+
+        // SLOTNUM (EIP-7843), PUSH1 0, MSTORE, PUSH1 32, PUSH1 0, RETURN.
+        const slotnum = try rpcResult(node, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"eth_call\",\"params\":[{\"data\":\"0x4b60005260206000f3\"},\"latest\"]}");
+        defer slotnum.deinit();
+        if (case.amsterdam) {
+            try std.testing.expectEqualStrings("0x" ++ "00" ** 32, (try rpcOk(slotnum)).string);
+        } else {
+            try std.testing.expect(slotnum.value.object.get("error") != null);
+        }
+
+        const accounts = try rpcResult(node, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"eth_accounts\"}");
+        defer accounts.deinit();
+        const from = (try rpcOk(accounts)).array.items[0].string;
+
+        const transfer_receipt = try sendAndMine(node, from, "0x000000000000000000000000000000000000beef", "0x7b");
+        defer transfer_receipt.deinit();
+        const transfer = (try rpcOk(transfer_receipt)).object;
+        try std.testing.expectEqualStrings("0x1", transfer.get("status").?.string);
+        try std.testing.expectEqualStrings("0x5208", transfer.get("gasUsed").?.string);
+        const logs = transfer.get("logs").?.array.items;
+        try std.testing.expectEqual(@as(usize, @intFromBool(case.amsterdam)), logs.len);
+        if (case.amsterdam) {
+            const log = logs[0].object;
+            try std.testing.expectEqualStrings("0xfffffffffffffffffffffffffffffffffffffffe", log.get("address").?.string);
+            try std.testing.expectEqualStrings("0x" ++ "00" ** 31 ++ "7b", log.get("data").?.string);
+        }
+        const query = try std.fmt.allocPrint(
+            allocator,
+            "{{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"eth_getLogs\",\"params\":[{{\"blockHash\":\"{s}\"}}]}}",
+            .{transfer.get("blockHash").?.string},
+        );
+        defer allocator.free(query);
+        const indexed = try rpcResult(node, query);
+        defer indexed.deinit();
+        try std.testing.expectEqual(logs.len, (try rpcOk(indexed)).array.items.len);
+
+        // PUSH1 1, PUSH1 0, SSTORE, STOP. The receipt and the trace must agree
+        // on gas: the trace always runs on guillotine-mini.
+        const set_code = try rpcResult(node, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"anvil_setCode\",\"params\":[\"" ++ contract ++ "\",\"0x600160005500\"]}");
+        defer set_code.deinit();
+        _ = try rpcOk(set_code);
+        const store_receipt = try sendAndMine(node, from, contract, "0x0");
+        defer store_receipt.deinit();
+        const store = (try rpcOk(store_receipt)).object;
+        try std.testing.expectEqualStrings("0x1", store.get("status").?.string);
+        try std.testing.expectEqual(case.sstore_gas, try std.fmt.parseInt(u64, store.get("gasUsed").?.string, 0));
+        const trace_request = try std.fmt.allocPrint(
+            allocator,
+            "{{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"debug_traceTransaction\",\"params\":[\"{s}\"]}}",
+            .{store.get("transactionHash").?.string},
+        );
+        defer allocator.free(trace_request);
+        const trace = try rpcResult(node, trace_request);
+        defer trace.deinit();
+        try std.testing.expectEqual(case.sstore_gas, @as(u64, @intCast((try rpcOk(trace)).object.get("gas").?.integer)));
+    }
+}
+
+/// Sends `value` wei with 200000 gas, mines a block, and returns the parsed receipt reply.
+fn sendAndMine(node: *node_runtime.NodeRuntime, from: []const u8, to: []const u8, value: []const u8) !std.json.Parsed(std.json.Value) {
+    const allocator = std.testing.allocator;
+    const send = try std.fmt.allocPrint(
+        allocator,
+        "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"eth_sendTransaction\",\"params\":[{{\"from\":\"{s}\",\"to\":\"{s}\",\"value\":\"{s}\",\"gas\":\"0x30d40\"}}]}}",
+        .{ from, to, value },
+    );
+    defer allocator.free(send);
+    const sent = try rpcResult(node, send);
+    defer sent.deinit();
+    const mined = try rpcResult(node, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"evm_mine\"}");
+    defer mined.deinit();
+    _ = try rpcOk(mined);
+    const receipt = try std.fmt.allocPrint(
+        allocator,
+        "{{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"eth_getTransactionReceipt\",\"params\":[\"{s}\"]}}",
+        .{(try rpcOk(sent)).string},
+    );
+    defer allocator.free(receipt);
+    return rpcResult(node, receipt);
+}
+
+test "Amsterdam SLOTNUM uses the estimated gas when mined" {
+    const node = embedded_node.zevm_node_create("{\"hardfork\":\"amsterdam\"}") orelse
+        return error.TestUnexpectedResult;
+    defer embedded_node.zevm_node_destroy(node);
+    const setup = try rpcResult(node,
+        \\{"jsonrpc":"2.0","id":1,"method":"anvil_setCode","params":["0x000000000000000000000000000000000000beef","0x4b5000"]}
+    );
+    defer setup.deinit();
+    _ = try rpcOk(setup);
+
+    const accounts = try rpcResult(node, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"eth_accounts\"}");
+    defer accounts.deinit();
+    const from = (try rpcOk(accounts)).array.items[0].string;
+    const to = "0x000000000000000000000000000000000000beef";
+    const body = try std.fmt.allocPrint(std.testing.allocator,
+        \\{{"jsonrpc":"2.0","id":3,"method":"eth_estimateGas","params":[{{"from":"{s}","to":"{s}"}}]}}
+    , .{ from, to });
+    defer std.testing.allocator.free(body);
+    const estimate = try rpcResult(node, body);
+    defer estimate.deinit();
+    const gas = try std.fmt.parseInt(u64, (try rpcOk(estimate)).string, 0);
+    try std.testing.expectEqual(@as(u64, 21_004), gas);
+
+    const mined = try sendAndMine(node, from, to, "0x0");
+    defer mined.deinit();
+    const receipt = (try rpcOk(mined)).object;
+    try std.testing.expectEqualStrings("0x1", receipt.get("status").?.string);
+    try std.testing.expectEqual(gas, try std.fmt.parseInt(u64, receipt.get("gasUsed").?.string, 0));
+}

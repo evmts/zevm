@@ -275,8 +275,9 @@ test "historical eth_call reads past contract state from the history index witho
     var rt = try runtime.NodeRuntime.init(allocator, .{ .datadir = path, .history_retention = null });
     defer rt.deinit();
 
-    // Code and values are dev overrides. Block replay never re-executes those,
-    // so only the history index can return the values expected below.
+    // Values are dev overrides made at each head. Block replay sees such an
+    // override only from the next block on, so only the history index can
+    // return the values expected below.
     const set_code = "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"anvil_setCode\",\"params\":[\"" ++ contract ++
         "\",\"" ++ getter_code ++ "\"]}";
     try send(allocator, &rt, set_code);
@@ -306,9 +307,10 @@ test "historical eth_call reads past contract state from the history index witho
     }
     try std.testing.expectEqual(seq, rt.disk.?.meta.?.seq);
 
-    // The same past block by replay: the override contract does not exist there.
+    // The same past block by replay: block 1 was mined on 0x100, and 0x101 was
+    // set after it.
     const hash = rt.blockchain.getCanonicalHash(1) orelse return error.TestMissingBlock;
     var replayed = try rt.replayStateToBlockHash(hash);
     defer replayed.deinit();
-    try std.testing.expectEqual(@as(usize, 0), (try replayed.getCode(addressOf(contract))).len);
+    try std.testing.expectEqual(@as(u256, 0x100), try replayed.getStorage(addressOf(contract), 0));
 }

@@ -163,7 +163,8 @@ pub fn canRunParallel(
 ) bool {
     if (tx_count < min_parallel_txs) return false;
     if (has_trace or pq_precompiles) return false;
-    if (!hardfork.isAtLeast(.LONDON)) return false;
+    // Workers run Guillotine only. Forks it does not implement stay serial.
+    if (guillotine_backend.CanonicalFork.fromHardfork(hardfork) == null) return false;
     if (backend == .external or backend == .guillotine_mini) return false;
     return exec.parallelism() > 1;
 }
@@ -417,6 +418,7 @@ fn runSpeculativeBody(
 
     const target_code: []const u8 = if (tx.to) |to| try spec.getCode(to) else &.{};
     const is_fast_eoa = tx.to != null and target_code.len == 0 and
+        !tx_processor.valueTransferEmitsLog(cfg.hardfork, tx.value) and
         !guillotine_mini.evm.isPrecompileAddress(tx.to.?, cfg.hardfork);
     const execution_gas = tx.gas_limit - fees.intrinsic;
 

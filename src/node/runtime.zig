@@ -4502,10 +4502,12 @@ pub const NodeRuntime = struct {
         self.fork_config = null;
     }
 
+    /// Options shared by every replay of blocks this node already accepted.
     fn replayMaterializeOptions(self: *NodeRuntime) MaterializeImportedBlockOptions {
         return .{
             .infer_legacy_hardfork = self.legacy_fixture_chain,
             .allow_impersonated_legacy = self.genesis_alloc_path == null,
+            .source_receipts = &self.receipt_index,
             .reusable_evm = &self.reusable_evm,
             .pq_precompiles = self.post_quantum.enable_pq_precompiles,
         };
@@ -4517,10 +4519,8 @@ pub const NodeRuntime = struct {
         // Reverse changesets rebuild the state without executing any block.
         if (try history_index.materialize(self, block_number)) |state| return state;
 
-        var materialized = try self.materializeCanonicalStateAndIndexes(block_number);
-        materialized.receipt_index.deinit(self.allocator);
-        materialized.log_index.deinit(self.allocator);
-        return materialized.state;
+        const target_hash = self.blockchain.getCanonicalHash(block_number) orelse return error.ImportedBlockMissing;
+        return self.replayBlockPath(target_hash, .read, null);
     }
 
     pub fn readStateAtBlock(self: *NodeRuntime, block_number: u64) !*state_manager.StateManager {
@@ -4583,10 +4583,7 @@ pub const NodeRuntime = struct {
             self.replay_state_cache_hash = target_hash;
             return &self.replay_state_cache.?;
         }
-        var materialized = try self.materializeCanonicalStateAndIndexes(block_number);
-        materialized.receipt_index.deinit(self.allocator);
-        materialized.log_index.deinit(self.allocator);
-        self.replay_state_cache = materialized.state;
+        self.replay_state_cache = try self.replayBlockPath(target_hash, .read, null);
         self.replay_state_cache_number = block_number;
         self.replay_state_cache_hash = target_hash;
         return &self.replay_state_cache.?;
@@ -4603,7 +4600,24 @@ pub const NodeRuntime = struct {
         var temp_log_index = log_index_mod.LogIndex.init();
         defer temp_log_index.deinit(self.allocator);
 
+        // Match cold replay. An older block may lack its impersonation receipts
+        // while a later saved prestate already includes all of its effects.
         var number = from_block_number;
+        if (self.historical_prestates.count() != 0) {
+            var cursor = to_block_number;
+            while (true) {
+                const hash = self.blockchain.getCanonicalHash(cursor) orelse return error.ImportedBlockMissing;
+                if (self.historical_prestates.getPtr(hash)) |prestate| {
+                    const resumed = try copyOverlay(self.allocator, prestate);
+                    self.replay_state_cache.?.deinit();
+                    self.replay_state_cache = resumed;
+                    number = cursor;
+                    break;
+                }
+                if (cursor == from_block_number) break;
+                cursor -= 1;
+            }
+        }
         while (number <= to_block_number) : (number += 1) {
             const block = self.blockchain.getBlockByNumberLocal(number) orelse return error.ImportedBlockMissing;
             _ = try materializeImportedBlock(
@@ -4652,6 +4666,10 @@ pub const NodeRuntime = struct {
         return self.replayBlockPath(hash, .engine, bytes);
     }
 
+    /// Rebuilds the state at the end of `block_hash`. Reads and traces start from
+    /// the nearest state saved before a block that a dev override preceded,
+    /// because no transaction carries the override. Otherwise replay starts from
+    /// genesis, or for `.engine` from a remembered parent.
     fn replayBlockPath(
         self: *NodeRuntime,
         block_hash: [32]u8,
@@ -4671,7 +4689,7 @@ pub const NodeRuntime = struct {
             }
             if (cursor.header.number <= self.chain_base_number) break;
             try path.append(self.allocator, cursor);
-            if (for_trace) {
+            if (mode != .engine) {
                 checkpoint_state = self.historical_prestates.getPtr(cursor.hash);
                 if (checkpoint_state != null) break;
             }
@@ -4701,7 +4719,6 @@ pub const NodeRuntime = struct {
         if (mode == .engine) options.replay_only = true;
         if (for_trace) {
             options.replay_only = true;
-            options.source_receipts = &self.receipt_index;
             options.backend = self.evm_backend;
         }
         var index = path.items.len;
@@ -4773,7 +4790,6 @@ pub const NodeRuntime = struct {
         defer logs.deinit(self.allocator);
         var options = self.replayMaterializeOptions();
         options.trace = trace;
-        options.source_receipts = &self.receipt_index;
         options.backend = self.evm_backend;
         options.precomputed_recent_hashes = precomputed_recent_hashes;
         _ = try materializeImportedBlock(
@@ -4850,6 +4866,13 @@ pub const NodeRuntime = struct {
         var number: u64 = self.chain_base_number + 1;
         while (number <= block_number) : (number += 1) {
             const block = (try self.blockchain.getBlockByNumber(number)) orelse return error.ImportedBlockMissing;
+            // A canonical rebuild still needs every earlier receipt and log.
+            // Restore each override at its boundary without discarding indexes.
+            if (self.historical_prestates.getPtr(block.hash)) |prestate| {
+                const resumed = try copyOverlay(self.allocator, prestate);
+                historical.deinit();
+                historical = resumed;
+            }
             _ = try materializeImportedBlock(
                 self.allocator,
                 &historical,
@@ -4903,6 +4926,8 @@ pub const NodeRuntime = struct {
         defer if (!state_committed) self.state.revert();
 
         var options = self.replayMaterializeOptions();
+        // Rebuilding a block may replace its entry in the destination index.
+        options.source_receipts = &receipt_backup;
         options.state_root_caches = .{
             .storage_trie_cache = self.storage_trie_cache,
             .account_trie_cache = &self.account_trie_cache,
@@ -6329,6 +6354,8 @@ const MaterializeImportedBlockOptions = struct {
     /// the block (`post_quantum.enable_pq_precompiles`).
     pq_precompiles: bool = false,
     replay_only: bool = false,
+    /// Receipts recorded when the block was mined. They are the only record of
+    /// who sent an unsigned impersonated transaction.
     source_receipts: ?*const receipt_index_mod.ReceiptIndex = null,
     backend: evm_backend.Backend = .guillotine_mini,
     strict: bool = false,
@@ -6341,7 +6368,8 @@ const MaterializeImportedBlockOptions = struct {
     infer_legacy_hardfork: bool = false,
     /// When true, a legacy transaction with an invalid signature v value is
     /// decoded with `decodeLegacyEnvelopeAllowInvalidSignature` and its sender
-    /// is set to `block.header.beneficiary`. MUST remain false on Engine API
+    /// is read from `source_receipts`. A transaction without a recorded sender
+    /// fails with `HistoricalStateUnavailable`. MUST remain false on Engine API
     /// payloads, external genesis imports, and any path where `strict == true`
     /// or `validate_tx_chain_id == true`.
     allow_impersonated_legacy: bool = false,
@@ -6653,12 +6681,7 @@ fn materializeImportedBlock(
                     for (block.body.transactions, 0..) |tx_data, i| {
                         const decoded = prepared.inputs[i].decoded;
                         const imp = !prepared.inputs[i].recover;
-                        const sender = if (imp) blk_s: {
-                            if (original_receipts) |orig| {
-                                if (i < orig.len) break :blk_s orig[i].sender;
-                            }
-                            break :blk_s block.header.beneficiary;
-                        } else prepared.senders[i];
+                        const sender = if (imp) try recordedSender(original_receipts, i) else prepared.senders[i];
                         par_inputs[i] = .{
                             .decoded = decoded,
                             .tx = tx_encoding.envelopeToLegacyLikeTx(decoded),
@@ -6745,12 +6768,10 @@ fn materializeImportedBlock(
             } else {
                 if (prepared.recoveryErrorAt(tx_index)) |err| return err;
             }
-            const sender = if (impersonated_legacy) sender: {
-                if (original_receipts) |original| {
-                    if (tx_index < original.len) break :sender original[tx_index].sender;
-                }
-                break :sender block.header.beneficiary;
-            } else prepared.senders[tx_index];
+            const sender = if (impersonated_legacy)
+                try recordedSender(original_receipts, tx_index)
+            else
+                prepared.senders[tx_index];
 
             const t_dec2 = if (active_prof != null) telemetry.nowNs() else 0;
             const access_list = try processorAccessListFromEnvelope(allocator, tx_encoding.envelopeAccessList(decoded));
@@ -7271,6 +7292,14 @@ const PreparedTransactions = struct {
         return if (failure.index == index) failure.err else null;
     }
 };
+
+/// Sender of an unsigned impersonated transaction. Its bytes do not identify
+/// one, so guessing would replay the block with the wrong account.
+fn recordedSender(receipts: ?[]const primitives.Receipt.Receipt, tx_index: usize) !primitives.Address {
+    const recorded = receipts orelse return error.HistoricalStateUnavailable;
+    if (tx_index >= recorded.len) return error.HistoricalStateUnavailable;
+    return recorded[tx_index].sender;
+}
 
 fn decodeImportedTransaction(
     allocator: std.mem.Allocator,
