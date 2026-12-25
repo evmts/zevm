@@ -549,6 +549,37 @@ test "fork follow reexecutes a transaction that reads NUMBER after the fork adva
     try expectEqual(102, try rt.getStorage(Upstream.recorder, 0));
 }
 
+test "a block gas limit set over RPC emits one event and survives a fork rebase" {
+    for ([_][]const u8{ "zevm_setBlockGasLimit", "anvil_setBlockGasLimit", "evm_setBlockGasLimit" }) |method| {
+        var upstream = Upstream{};
+        var f: RecordedNode(.single) = .{};
+        try f.init(upstream.nodeConfig(true));
+        defer f.deinit();
+        const rt = &f.node.runtime;
+        const old_limit = rt.dev_runtime.config.block_gas_limit;
+        const new_limit = old_limit + 1000;
+
+        var params: [32]u8 = undefined;
+        try expectRpcSuccess(rt, method, try std.fmt.bufPrint(&params, "[\"0x{x}\"]", .{new_limit}));
+        try expectEqual(new_limit, rt.dev_runtime.config.block_gas_limit);
+
+        upstream.head = 101;
+        const summary = (try rt.pollUpstreamAndRebase()) orelse return error.MissingRebase;
+        try expectEqual(101, summary.new_fork_block);
+        try expectEqual(new_limit, rt.dev_runtime.config.block_gas_limit);
+
+        const events = (try f.finish()).events;
+        var changes: usize = 0;
+        for (events) |event| {
+            if (event != .block_gas_limit_changed) continue;
+            changes += 1;
+            try expectEqual(old_limit, event.block_gas_limit_changed.old_gas_limit);
+            try expectEqual(new_limit, event.block_gas_limit_changed.new_gas_limit);
+        }
+        try expectEqual(1, changes);
+    }
+}
+
 fn objectField(value: std.json.Value, key: []const u8) !std.json.Value {
     try expect(value == .object);
     return value.object.get(key) orelse error.MissingRpcField;

@@ -1095,7 +1095,7 @@ fn dispatchLocked(allocator: std.mem.Allocator, rt: *runtime_mod.NodeRuntime, me
     if (methodIs(method_name, &.{ "zevm_setBlockGasLimit", "anvil_setBlockGasLimit", "evm_setBlockGasLimit" })) {
         const items = try paramsArrayItems(params);
         if (items.len != 1) return error.InvalidParams;
-        rt.dev_runtime.config.block_gas_limit = try parseU64Json(items[0]);
+        rt.setBlockGasLimit(try parseU64Json(items[0]));
         return .{ .bool = true };
     }
     if (methodIs(method_name, &.{ "zevm_setNextBlockBaseFeePerGas", "anvil_setNextBlockBaseFeePerGas", "hardhat_setNextBlockBaseFeePerGas" })) {
@@ -3446,6 +3446,7 @@ fn isLightModeUnsupportedMethod(method_name: []const u8) bool {
         "net_version",
         "net_listening",
         "net_peerCount",
+        "admin_nodeInfo",
         "eth_config",
         "eth_feeHistory",
         "eth_coinbase",
@@ -3655,6 +3656,7 @@ fn validateLightUnsupportedParams(
         "net_version",
         "net_listening",
         "net_peerCount",
+        "admin_nodeInfo",
         "eth_config",
         "eth_coinbase",
         "eth_accounts",

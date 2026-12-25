@@ -10,6 +10,7 @@ const chain_import = @import("../chain_import.zig");
 const log_index = @import("../log_index.zig");
 
 const max_blocks = 12;
+const branch_count = 4;
 
 fn makeHash(seed: u64, tag: u8) [32]u8 {
     var out = [_]u8{0} ** 32;
@@ -22,6 +23,16 @@ fn makeHash(seed: u64, tag: u8) [32]u8 {
 // 1. DiskChainStore stateful putBlock, reorgs, promoteCanonicalChain, tx_index
 // ---------------------------------------------------------------------------
 
+/// `tx` resolves to `number` only while it is that height's canonical transaction.
+fn expectTxLocation(store: *chainstore.DiskChainStore, number: u64, canonical_tx: ?[32]u8, tx: [32]u8) !void {
+    const is_canonical = if (canonical_tx) |canon| std.mem.eql(u8, &canon, &tx) else false;
+    const expected: ?chainstore.TxLocation = if (is_canonical)
+        .{ .block_number = number, .tx_index = 0 }
+    else
+        null;
+    try std.testing.expectEqual(expected, try store.getTxLocation(tx));
+}
+
 pub fn runChainStoreReorgModel(allocator: std.mem.Allocator, input: []const u8) !void {
     var mem = kv_mod.MemKv.init(allocator);
     defer mem.deinit();
@@ -31,6 +42,7 @@ pub fn runChainStoreReorgModel(allocator: std.mem.Allocator, input: []const u8) 
 
     var canon_hashes = [_]?[32]u8{null} ** max_blocks;
     var canon_txs = [_]?[32]u8{null} ** max_blocks;
+    var canon_blooms = [_]?[256]u8{null} ** max_blocks;
     var head_num: ?u64 = null;
 
     var pos: usize = 0;
@@ -40,7 +52,7 @@ pub fn runChainStoreReorgModel(allocator: std.mem.Allocator, input: []const u8) 
         pos += 1;
         const num: u64 = (if (pos < input.len) input[pos] else op) % max_blocks;
         if (pos < input.len) pos += 1;
-        const branch_tag: u8 = (if (pos < input.len) input[pos] else @as(u8, @truncate(step))) & 0x03;
+        const branch_tag: u8 = (if (pos < input.len) input[pos] else @as(u8, @truncate(step))) % branch_count;
         const bhash = makeHash(num * 16 + branch_tag + 1, 0xb1);
         const tx_hash = makeHash(num * 16 + branch_tag + 1, 0x7a);
 
@@ -63,6 +75,8 @@ pub fn runChainStoreReorgModel(allocator: std.mem.Allocator, input: []const u8) 
                 .total_difficulty = num + 1,
                 .tx_hashes = &.{tx_hash},
             }, false);
+            // Staging alone must not index the side block's transaction.
+            try expectTxLocation(&store, num, canon_txs[num], tx_hash);
 
             var disc_buf: [max_blocks][32]u8 = undefined;
             var disc_len: usize = 0;
@@ -84,6 +98,7 @@ pub fn runChainStoreReorgModel(allocator: std.mem.Allocator, input: []const u8) 
                         }
                         canon_hashes[n] = null;
                         canon_txs[n] = null;
+                        canon_blooms[n] = null;
                     }
                 }
             }
@@ -104,6 +119,7 @@ pub fn runChainStoreReorgModel(allocator: std.mem.Allocator, input: []const u8) 
             );
             canon_hashes[num] = bhash;
             canon_txs[num] = tx_hash;
+            canon_blooms[num] = bloom;
             head_num = num;
         } else {
             // Direct canonical extension strictly above current head.
@@ -120,21 +136,17 @@ pub fn runChainStoreReorgModel(allocator: std.mem.Allocator, input: []const u8) 
             }, false);
             canon_hashes[num] = bhash;
             canon_txs[num] = tx_hash;
+            canon_blooms[num] = bloom;
             head_num = num;
         }
 
         // Verify canonical hash, bloom, and tx_index match the oracle!
         for (0..max_blocks) |n| {
-            const got_hash = try store.getCanonicalHash(n);
-            if (canon_hashes[n]) |exp| {
-                try std.testing.expect(got_hash != null);
-                try std.testing.expectEqualSlices(u8, &exp, &got_hash.?);
-                const got_tx = try store.getTxLocation(canon_txs[n].?);
-                try std.testing.expect(got_tx != null);
-                try std.testing.expectEqual(@as(u64, n), got_tx.?.block_number);
-                try std.testing.expectEqual(@as(u32, 0), got_tx.?.tx_index);
-            } else {
-                try std.testing.expect(got_hash == null);
+            try std.testing.expectEqualDeep(canon_hashes[n], try store.getCanonicalHash(n));
+            try std.testing.expectEqualDeep(canon_blooms[n], try store.getLogBloom(n));
+            // Check every transaction the model can produce, so disconnected ones must stop resolving.
+            for (0..branch_count) |tag| {
+                try expectTxLocation(&store, n, canon_txs[n], makeHash(n * 16 + tag + 1, 0x7a));
             }
         }
     }
@@ -296,59 +308,131 @@ pub fn runBodyAndReceiptCodec(allocator: std.mem.Allocator, input: []const u8) !
 // 5. fillRecentCanonicalHashes BLOCKHASH window across reorgs
 // ---------------------------------------------------------------------------
 
+const blockhash_window = 256;
+const max_window_height = blockhash_window + 50;
+
+fn expectBlockhashWindow(store: *chainstore.DiskChainStore, canonical: []const [32]u8) !void {
+    var buf: [blockhash_window][32]u8 = undefined;
+    const filled = try full_queries.fillRecentCanonicalHashes(store, canonical.len, &buf);
+    // Oldest-to-newest order (`filled[len - 1]` is `height - 1`), matching BLOCKHASH indexing.
+    const expected = canonical[canonical.len -| blockhash_window..];
+    try std.testing.expectEqual(expected.len, filled.len);
+    for (expected, filled) |*want, *got| try std.testing.expectEqualSlices(u8, want, got);
+}
+
 pub fn runBlockhashWindow(allocator: std.mem.Allocator, input: []const u8) !void {
     var mem = kv_mod.MemKv.init(allocator);
     defer mem.deinit();
     var store = try chainstore.DiskChainStore.open(allocator, mem.backend());
     defer store.deinit();
 
-    const height: u64 = 1 + (if (input.len > 0) input[0] % 32 else 0);
-    for (0..height) |n| {
-        const h = makeHash(n + 1, if (input.len > 0) input[n % input.len] else 1);
-        try store.putBlock(.{
-            .number = n,
-            .hash = h,
-            .header_rlp = "\xc0",
-            .body_rlp = "\xc2\xc0\xc0",
-            .receipts_bytes = &.{ 0, 0, 0, 0 },
-            .canonical = true,
-        }, false);
-    }
+    var knobs = [_]u8{0} ** 4;
+    const knob_count = @min(input.len, knobs.len);
+    @memcpy(knobs[0..knob_count], input[0..knob_count]);
 
-    var buf: [256][32]u8 = undefined;
-    const filled = try full_queries.fillRecentCanonicalHashes(&store, height, &buf);
-    try std.testing.expectEqual(@as(usize, @intCast(height)), filled.len);
-    for (0..height) |i| {
-        // Oldest-to-newest order (`filled[len - 1]` is `height - 1`), matching BLOCKHASH indexing.
-        const exp_hash = makeHash(i + 1, if (input.len > 0) input[i % input.len] else 1);
-        try std.testing.expectEqualSlices(u8, &exp_hash, &filled[i]);
+    // Heights 1..303 straddle the 256-hash window.
+    const height: usize = 1 + @as(usize, knobs[0]) + knobs[1] % 48;
+    // The new branch replaces [fork, new_height) and ends up to two blocks below or above the old tip.
+    const fork: usize = height * knobs[2] / 256;
+    const new_height: usize = @max(fork + 1, (height + knobs[3] % 5) -| 2);
+
+    var hashes: [max_window_height][32]u8 = undefined;
+    const metas = try allocator.alloc(chainstore.disk_chain_store.CanonicalBlockMeta, max_window_height);
+    defer allocator.free(metas);
+
+    for (0..height) |n| {
+        hashes[n] = makeHash(n + 1, 0xa1);
+        metas[n] = .{ .number = n, .hash = hashes[n] };
     }
+    const old_tip = chainstore.BlockPointer{ .number = height - 1, .hash = hashes[height - 1] };
+    try store.promoteCanonicalChain(metas[0..height], &.{}, null, old_tip, null, null, false);
+    try expectBlockhashWindow(&store, hashes[0..height]);
+
+    for (fork..new_height) |n| {
+        hashes[n] = makeHash(n + 1, 0xb2);
+        metas[n] = .{ .number = n, .hash = hashes[n] };
+    }
+    const new_tip = chainstore.BlockPointer{ .number = new_height - 1, .hash = hashes[new_height - 1] };
+    try store.promoteCanonicalChain(metas[fork..new_height], &.{}, old_tip.number, new_tip, null, null, false);
+    try expectBlockhashWindow(&store, hashes[0..new_height]);
 }
 
 // ---------------------------------------------------------------------------
-// 6. Corrupt meta / tx_index / header bytes fail closed without leaks
+// 6. Corrupt meta / tx_index / header / bloom records fail closed without leaks
 // ---------------------------------------------------------------------------
+
+/// Overwrites the records the store itself wrote, so the test cannot drift from
+/// the store's private key encoding. `only` selects one record by position.
+fn corruptRecords(
+    allocator: std.mem.Allocator,
+    kv: kv_mod.KvBackend,
+    column: kv_mod.Column,
+    only: ?usize,
+    payload: []const u8,
+) !void {
+    const it = try kv.iterate(allocator, column, "");
+    defer it.deinit();
+    var index: usize = 0;
+    var written: usize = 0;
+    while (try it.next()) |entry| : (index += 1) {
+        if (only) |wanted| if (index != wanted) continue;
+        try kv.write(&.{.{ .column = column, .key = entry.key, .value = payload }}, false);
+        written += 1;
+    }
+    try std.testing.expect(written > 0);
+}
+
+/// A fixed-width record decodes only at its exact width; any other width is `error.Corrupt`.
+fn expectFixedWidth(result: anytype, payload: []const u8, width: usize) !void {
+    if (result) |value| {
+        try std.testing.expect(value != null);
+        try std.testing.expectEqual(width, payload.len);
+    } else |err| switch (err) {
+        error.Corrupt => try std.testing.expect(payload.len != width),
+        else => return err,
+    }
+}
 
 pub fn runCorruptChainStoreFailClosed(allocator: std.mem.Allocator, input: []const u8) !void {
     var mem = kv_mod.MemKv.init(allocator);
     defer mem.deinit();
     const b = mem.backend();
     const payload = input[0..@min(input.len, 128)];
-    try b.write(&.{
-        .{ .column = .meta, .key = "chain.head", .value = payload },
-        .{ .column = .tx_index, .key = &([_]u8{0x42} ** 32), .value = payload },
+    const tip = chainstore.BlockPointer{ .number = 1, .hash = makeHash(1, 0xcc) };
+    const tx_hash = [_]u8{0x42} ** 32;
+
+    var store = try chainstore.DiskChainStore.open(allocator, b);
+    defer store.deinit();
+    try store.putBlock(.{
+        .number = tip.number,
+        .hash = tip.hash,
+        .header_rlp = "\xc0",
+        .body_rlp = "\xc2\xc0\xc0",
+        .receipts_bytes = &.{ 0, 0, 0, 0 },
+        .tx_hashes = &.{tx_hash},
     }, false);
 
-    if (chainstore.DiskChainStore.open(allocator, b)) |*opened| {
-        var s = opened.*;
-        defer s.deinit();
-        _ = s.getTxLocation([_]u8{0x42} ** 32) catch |err| switch (err) {
-            error.OutOfMemory => return err,
-            else => {},
-        };
-    } else |err| switch (err) {
-        error.OutOfMemory => return err,
-        else => {},
+    for ([_]kv_mod.Column{ .headers, .tx_index, .log_blooms }) |column| {
+        try corruptRecords(allocator, b, column, null, payload);
+    }
+    try expectFixedWidth(store.getCanonicalHash(tip.number), payload, 32);
+    try expectFixedWidth(store.getBlockNumberByHash(tip.hash), payload, 8);
+    try expectFixedWidth(store.getTotalDifficulty(tip.number, tip.hash), payload, 32);
+    try expectFixedWidth(store.getTxLocation(tx_hash), payload, 12);
+    try expectFixedWidth(store.getLogBloom(tip.number), payload, 256);
+
+    // Head, safe, and finalized: corrupt one at a time so an earlier one cannot mask a later one.
+    for (0..3) |pointer| {
+        try store.setForkchoice(tip, tip, tip, false);
+        try corruptRecords(allocator, b, .meta, pointer, payload);
+        if (chainstore.DiskChainStore.open(allocator, b)) |opened| {
+            var reopened = opened;
+            defer reopened.deinit();
+            try std.testing.expectEqual(@as(usize, 40), payload.len);
+        } else |err| switch (err) {
+            error.Corrupt => try std.testing.expect(payload.len != 40),
+            else => return err,
+        }
     }
 }
 
@@ -361,7 +445,7 @@ test "fuzz: DiskChainStore stateful putBlock, promoteCanonicalChain, reorgs, and
         fn f(_: void, input: []const u8) !void {
             try runChainStoreReorgModel(std.testing.allocator, input);
         }
-    }.f, .{ .corpus = &.{ "", "\x01\x00\x00\x01\x01\x00\x00\x01\x01\x00\x00\x02" } });
+    }.f, .{ .corpus = &.{ "", "\x01\x00\x00\x01\x01\x00\x00\x01\x01\x00\x00\x02", "\x01\x02\x00\x02\x03" } });
 }
 
 test "fuzz: DiskChainStore forkchoice head/safe/finalized persistence across reopen" {
@@ -393,7 +477,16 @@ test "fuzz: DiskChainStore fillRecentCanonicalHashes BLOCKHASH window across reo
         fn f(_: void, input: []const u8) !void {
             try runBlockhashWindow(std.testing.allocator, input);
         }
-    }.f, .{ .corpus = &.{ "", "\x08\x01\x02\x03\x04" } });
+    }.f, .{
+        .corpus = &.{
+            "", // height 1
+            "\x08\x01\x02\x03\x04",
+            "\xfe\x00\x80\x04", // height 255, reorg to 257
+            "\xff\x00\x80\x02", // height 256, reorg to 256
+            "\xff\x01\xff\x00", // height 257, reorg to 257
+            "\xff\x2f\x00\x01", // height 303, reorg from genesis to 302
+        },
+    });
 }
 
 test "fuzz: DiskChainStore corrupt meta and header records fail closed without leaks" {
@@ -401,5 +494,5 @@ test "fuzz: DiskChainStore corrupt meta and header records fail closed without l
         fn f(_: void, input: []const u8) !void {
             try runCorruptChainStoreFailClosed(std.testing.allocator, input);
         }
-    }.f, .{ .corpus = &.{ "", "\x00" ** 40, "\xff" ** 12 } });
+    }.f, .{ .corpus = &.{ "", "\x00" ** 40, "\xff" ** 12, "\x11" ** 8, "\x22" ** 32, "\x33" ** 41 } });
 }

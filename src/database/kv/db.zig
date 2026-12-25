@@ -19,7 +19,8 @@
 //! record (a torn append) is truncated away, so a batch is applied entirely or
 //! not at all. A damaged batch followed by later commits is refused with
 //! `error.CorruptKvWal` and the log is left as it is. The store is single-writer and not thread-safe; callers hold
-//! the runtime mutex.
+//! the runtime mutex. An exclusive lock on `kv.wal`, held until `deinit`, keeps a second process out:
+//! `open` returns `error.DataDirLocked` before it reads or changes any file.
 const std = @import("std");
 const wal = @import("../wal.zig");
 const block_cache = @import("block_cache.zig");
@@ -88,7 +89,13 @@ pub const Db = struct {
         try std.fs.cwd().makePath(path);
         var dir = try std.fs.cwd().openDir(path, .{ .iterate = true });
         errdefer dir.close();
-        const wal_file = try dir.createFile(wal_name, .{ .read = true, .truncate = false });
+        // Recovery deletes stray tables and truncates the log, so the lock comes first.
+        const wal_file = dir.createFile(wal_name, .{
+            .read = true,
+            .truncate = false,
+            .lock = .exclusive,
+            .lock_nonblocking = true,
+        }) catch |err| return if (err == error.WouldBlock) error.DataDirLocked else err;
         errdefer wal_file.close();
         // Make the log's directory entry durable before any batch relies on it.
         try durable.syncDir(dir);

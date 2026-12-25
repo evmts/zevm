@@ -686,6 +686,7 @@ These methods are intentionally exposed in trusted mode as compatibility helpers
 | `net_version` | `[]` or omitted | decimal chain-id string | `-32602` for non-empty params |
 | `net_listening` | `[]` or omitted | `true` | `-32602` for non-empty params |
 | `net_peerCount` | `[]` or omitted | `QuantityHex` peer count; phase-1 trusted mode returns `0x0` | `-32602` for non-empty params |
+| `admin_nodeInfo` | `[]` or omitted | object with `name`, `enode` (string, or `null` when P2P is disabled), and `chainId`, `headBlockNumber`, and `peerCount` as `QuantityHex` | `-32602` for non-empty params |
 | `eth_mining` | `[]` or omitted | boolean; `true` when mining mode is not manual | `-32602` for non-empty params |
 | `eth_syncing` | `[]` or omitted | `false` in trusted mode | `-32602` for non-empty params |
 | `eth_protocolVersion` | `[]` or omitted | protocol version string; phase-1 trusted mode returns `0x41` | `-32602` for non-empty params |
