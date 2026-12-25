@@ -17,6 +17,7 @@ test {
     _ = @import("flat_db_layer_tree_fuzz_test.zig");
     _ = @import("fullnode_e2e_fuzz_test.zig");
     _ = @import("light_consensus_fuzz_test.zig");
+    _ = @import("lsm_batch_publication_prop_test.zig");
     _ = @import("lsm_crash_compaction_fuzz_test.zig");
     _ = @import("memory_oom_audit_fuzz_test.zig");
     _ = @import("fuzz_campaign.zig");
