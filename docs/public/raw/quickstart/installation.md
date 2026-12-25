@@ -75,9 +75,9 @@ Its default artifact output path (`.ops/release-metadata/$RELEASE_IDENTIFIER/`) 
 If you want a pinned source build without running the full runbook automation:
 
 1. Open the selected release on [ZEVM release metadata](https://github.com/evmts/zevm/releases) and fetch both `release-tuple.json` and `light-default-checkpoints.json` for the same `releaseIdentifier`.
-2. Check out `zevm` to the pinned `zevmGitRevision`, then run `bash tools/checkout-native.sh`. At that revision, `native-dependencies.json` pins `voltaireGitRevision` and `guillotineMiniGitRevision`, and the script moves `.deps/` to those commits.
+2. Check out `zevm` to the pinned `zevmGitRevision`, then run `bash tools/checkout-native.sh`. At that revision, `native-dependencies.json` pins `voltaireGitRevision`, `guillotineGitRevision`, and `guillotineMiniGitRevision`, and the script moves `.deps/` to those commits.
 3. Confirm local Zig matches tuple `zigVersion` with `zig version`.
-4. Run `zig build dependency-preflight -- --voltaire-revision "$VOLTAIRE_REVISION" --guillotine-mini-revision "$GUILLOTINE_MINI_REVISION" --zig-version "$PINNED_ZIG_VERSION"`.
+4. Run `zig build dependency-preflight -- --voltaire-revision "$VOLTAIRE_REVISION" --guillotine-revision "$GUILLOTINE_REVISION" --guillotine-mini-revision "$GUILLOTINE_MINI_REVISION" --zig-version "$PINNED_ZIG_VERSION"`.
 5. Keep `light-default-checkpoints.json` available for [Run Light Mode](./run-light-mode#2-choose-startup-checkpoint-input) checkpoint selection.
 
 For canonical public reproducibility claims, do not stop at tuple pinning alone; complete the full [Release Metadata Runbook](../reference/release-metadata-runbook).
@@ -132,7 +132,7 @@ Multi-platform releases should run those commands in an OS/architecture matrix. 
 
 - In this docs site, **phase 1** refers to the current public CLI/RPC contract: two CLI `--mode` selectors (`trusted` for Ethereum Full Nodes and Local Dev/Fork Nodes, and `light` for the Trustless Light Client), JSON-RPC over HTTP and WebSocket on one port (no built-in TLS/auth), an optional HS256 JWT-authenticated Engine API listener (`--engine-port`), and an optional loopback observability server (`--metrics-port`).
 - `build.zig.zon` resolves `voltaire` and `guillotine-mini` from `.deps/`; `native-dependencies.json` holds the pinned commits that CI and `release-tuple.json` use.
-- Align `zevm`, `voltaire`, and `guillotine-mini` revisions through release tuple metadata before making reproducibility claims.
+- Align `zevm`, `voltaire`, `guillotine`, and `guillotine-mini` revisions through release tuple metadata before making reproducibility claims.
 - For canonical release-metadata reproducibility, follow [Release Metadata Runbook](../reference/release-metadata-runbook) end-to-end.
 - If the selected `releaseIdentifier` does not publish valid `release-tuple.json` and `light-default-checkpoints.json`, treat it as an unpublished source-build boundary in this workflow.
 - Phase-1 limitation: ZEVM does not expose `releaseIdentifier` via runtime JSON-RPC or CLI; keep operator provenance records for release/build identity.
