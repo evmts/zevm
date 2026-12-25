@@ -1,0 +1,20 @@
+{
+  "facts": {
+    "leanSpec": 254, "zean": 29, "leanTotal": 283,
+    "smtTheorems": 127, "smtQueries": 211, "smtVacuity": 84, "smtPins": 103,
+    "fuzzTargets": 117, "fuzzStd": 110, "fuzzLocal": 7, "fuzzSrc": 114, "fuzzTools": 3, "fuzzListed": 118,
+    "auditedScopes": 1722, "ffiSymbols": 43
+  },
+  "cases": [
+    { "from": ".smithers/HOME.mjs", "text": "214 Lean + 77 SMT + 28 IR proofs, 116 fuzz targets", "expect": "254 Lean + 127 SMT + 28 IR proofs, 117 fuzz targets" },
+    { "from": ".smithers/HOME.mjs", "text": "label: \"214 Lean 4 + 77 SMT + 28 LLVM IR\"", "expect": "label: \"254 Lean 4 + 127 SMT + 28 LLVM IR\"" },
+    { "from": ".smithers/HOME.mjs", "text": "{ value: \"116 Targets\", label: \"Fuzz targets + 348k havoc iters\" }", "expect": "{ value: \"117 Targets\", label: \"Fuzz targets + 348k havoc iters\" }" },
+    { "from": ".smithers/review.config.json", "text": "any of the 46 SHA-256 SMT pins in verify/smt/model_pins.json", "expect": "any of the 103 SHA-256 SMT pins in verify/smt/model_pins.json" },
+    { "from": "docs/concepts", "text": "**121 theorems** (**201 / 201** queries = 121 theorem proofs + 80 vacuity checks)", "expect": "**127 theorems** (**211 / 211** queries = 127 theorem proofs + 84 vacuity checks)" },
+    { "from": "docs/concepts", "text": "**1,630 audited memory scopes / 43 FFI boundary symbols**", "expect": "**1,722 audited memory scopes / 43 FFI boundary symbols**" },
+    { "from": "gardening.md, floor claim is still true", "text": "Lean 4 theorem counts (92+), and fuzz target counts (50)", "expect": "Lean 4 theorem counts (92+), and fuzz target counts (117)" },
+    { "from": "README.md, cites a commit-bound report", "text": "[`verify/verification-report-77116d32.json`]: **121** bit-precise SMT-LIB2 theorems / **90** SHA-256 source pins", "expect": "[`verify/verification-report-77116d32.json`]: **121** bit-precise SMT-LIB2 theorems / **90** SHA-256 source pins", "bound": 2 },
+    { "from": "review.config.json, digit inside a name", "text": "Bitwuzla/Z3 SMT + Bitwuzla+Z3 SMT proofs", "expect": "Bitwuzla/Z3 SMT + Bitwuzla+Z3 SMT proofs" },
+    { "from": "changeset-review.mdx, another project's count", "text": "286 SMT pins, 850 Lean 4 theorems", "expect": "286 SMT pins, 850 Lean 4 theorems" }
+  ]
+}

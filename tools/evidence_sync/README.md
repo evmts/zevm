@@ -1,0 +1,44 @@
+# evidence-sync
+
+Keeps the published verification evidence equal to the evidence in the tree:
+
+- `MEMORY.md`, through `scripts/memory-audit-rows.py`
+- theorem, query, pin, fuzz-target, and audited-scope counts in the README, docs, wiki, `HOME.mjs`, and review configs
+- the docs mirror, `llms.txt`, and `home.json`, through their own generators
+
+CI already fails on a stale ledger or mirror. Nothing checks the counts, or notices when a
+reviewer's safety argument in `memory-audit-reviewed.json` outlives the memory operations it describes.
+
+## Use
+
+```sh
+node tools/evidence_sync/cli.mjs            # dry run, no install. Exit 0 current, 1 drift, 2 blocked
+
+cd tools/evidence_sync && npm install       # Smithers packages, only for the approval flow
+node host.ts propose --root ../..           # plan, then wait for a maintainer
+node host.ts answer --root ../.. --run RUN --as LOGIN --choice approve
+```
+
+Planning runs in a temporary copy, including the repository's own checks. `propose` records the run and
+the full diff under `.flows/evidence-sync/`. An approval covers one plan digest: if the tree changes
+after the question was asked, nothing is written.
+
+## What it leaves to people
+
+- `REREAD` scopes: the operations changed and the reviewed argument did not. Update the argument, or
+  approve with the option that says you re-read it.
+- Counts on a line that cites a `verify/*report*.json` file. The report describes one commit, so the
+  fix is a new report.
+- FFI symbols without a reviewed argument block the plan.
+- SMT source pins. A changed pin means the model needs review, so this tool never re-pins.
+- LLVM kernel counts and per-topic theorem breakdowns, which cannot be read from committed files.
+
+Counts come from committed files. `verify.yml` is what proves them. `--as` is not authentication: anyone
+who can run `host.ts` can already edit the tree.
+
+## Test
+
+```sh
+node --test tools/evidence_sync/test/evidence_sync.test.mjs   # no install
+cd tools/evidence_sync && npm test                            # also the durable flow
+```
