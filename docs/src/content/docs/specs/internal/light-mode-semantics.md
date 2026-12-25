@@ -111,7 +111,7 @@ Canonical release metadata artifact for baked defaults:
 - `light-default-checkpoints.json` top-level fields are exactly `schemaVersion`, `releaseIdentifier`, and `defaults`
 - `schemaVersion` is `zevm-light-default-checkpoints.v1`
 - `releaseIdentifier` matches the publishing `releaseIdentifier`
-- `defaults` contains exactly `mainnet`, `sepolia`, and `holesky`; each value is a `0x`-prefixed 32-byte hash (`Hash32`) equal to that release/build's bundled baked default for the network
+- `defaults` contains exactly `mainnet`, `sepolia`, `holesky`, and `hoodi`; each value is a `0x`-prefixed 32-byte hash (`Hash32`) equal to that release/build's bundled baked default for the network
 - values are immutable per published release identifier; corrections publish a new release identifier with its own `light-default-checkpoints.json`
 - correction releases include one release-notes supersession note under heading `## ZEVM Supersession Note` with required lines: `schemaVersion`, `supersedesReleaseIdentifier`, `correctedArtifacts`, and `reason`
 - publication-time validation gate is mandatory for canonical publication claims: before a release is treated or announced as canonical under this contract, CI/release automation validates both required artifacts (`release-tuple.json`, `light-default-checkpoints.json`) from published release assets against PRD section 3.4 requirements
