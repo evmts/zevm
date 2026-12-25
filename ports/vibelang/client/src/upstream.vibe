@@ -1,0 +1,86 @@
+// The upstream node of a forked chain (src/node/fork_header.zig and the fork
+// backend of the Zig client). Reads are not verified, as in Zig, so balance, nonce,
+// code and slots come from the plain read methods instead of eth_getProof.
+import { type RemoteAccount, type RemoteState } from "./state.vibe"
+import { type Header, EMPTY_BLOOM, EMPTY_OMMERS_HASH, ZERO_HASH } from "./header.vibe"
+import { EMPTY_BYTES, U64_MAX, U256_MAX, addressHex, bytesToBig, hash32, hexToBytesOrNull } from "./bytes.vibe"
+import { EMPTY_CODE_HASH, keccakBytes } from "./crypto.vibe"
+import { EMPTY_TRIE_ROOT } from "./trie.vibe"
+import { parseJsonText } from "./json.vibe"
+import { isObject } from "./rpc_values.vibe"
+import { jsonQuote, postAndWait, toBig } from "./platform.ts"
+
+const UPSTREAM_TIMEOUT_MS = 30000
+function upstreamQuantity(v: unknown, most: bigint): bigint | null {
+  if (typeof v !== "string" || !/^0x[0-9a-fA-F]{1,64}$/.test(v)) return null
+  const n = toBig(v)
+  return n > most ? null : n
+}
+function upstreamBytes(v: unknown, size: number): Uint8Array | null {
+  const b = typeof v === "string" ? hexToBytesOrNull(v) : null
+  return b === null || (size > 0 && b.length !== size) ? null : b
+}
+/** `validateForkUrl`: http or https with a host and no blanks. */
+export function isUpstreamUrl(url: string): boolean { return /^https?:\/\/[^\s\/?#\x00-\x20\x7f][^\s\x00-\x20\x7f]*$/.test(url) }
+/** src/log.zig `redactUrl`: scheme and host only. */
+export function redactedUrl(url: string): string {
+  const m = /^([A-Za-z0-9+.-]+):\/\/([^\/?#]*)/.exec(url)
+  const host = m === null ? "" : m[2]!.slice(m[2]!.lastIndexOf("@") + 1)
+  return host === "" ? "<redacted>" : m![1]! + "://" + host
+}
+
+export interface UpstreamRoot { readonly header: Header; readonly hash: Uint8Array }
+export class Upstream implements RemoteState {
+  /** Set when a read had no usable answer; the request that caused it fails. */
+  failed = false
+  constructor(public url: string, public tag: string) {}
+  /** The result of one call as parsed JSON; undefined when there is none. */
+  private ask(method: string, params: readonly string[]): unknown {
+    const text = postAndWait(this.url, '{"jsonrpc":"2.0","id":1,"method":"' + method + '","params":[' + params.join(",") + "]}", UPSTREAM_TIMEOUT_MS)
+    const reply = text === null ? null : parseJsonText(text)
+    return reply !== null && isObject(reply.value) && (reply.value.error === undefined || reply.value.error === null) ? reply.value.result : undefined
+  }
+  account(a: bigint): RemoteAccount | null {
+    const at = [jsonQuote(addressHex(a)), jsonQuote(this.tag)]
+    const balance = upstreamQuantity(this.ask("eth_getBalance", at), U256_MAX)
+    const nonce = upstreamQuantity(this.ask("eth_getTransactionCount", at), U64_MAX)
+    const code = upstreamBytes(this.ask("eth_getCode", at), 0)
+    if (balance === null || nonce === null || code === null) { this.failed = true; return null }
+    if (balance === 0n && nonce === 0n && code.length === 0) return null
+    return { nonce, balance, code, codeHash: code.length === 0 ? EMPTY_CODE_HASH : keccakBytes(code) }
+  }
+  slot(a: bigint, slot: bigint): bigint {
+    const v = upstreamQuantity(this.ask("eth_getStorageAt", [jsonQuote(addressHex(a)), jsonQuote(hash32(slot)), jsonQuote(this.tag)]), U256_MAX)
+    if (v === null) this.failed = true
+    return v === null ? 0n : v
+  }
+  /** The block the chain forks from; null when the answer lacks a field a header needs. */
+  root(): UpstreamRoot | null {
+    const b = this.ask("eth_getBlockByNumber", [jsonQuote(this.tag), "false"])
+    return isObject(b) ? upstreamRoot(b) : null
+  }
+}
+/** `parseBlockJson`: fields that older chains lack get their empty value. */
+function upstreamRoot(b: Record<string, unknown>): UpstreamRoot | null {
+  let bad = false
+  const absent = (k: string): boolean => b[k] === undefined || b[k] === null
+  const fixed = (k: string, size: number): Uint8Array | null => { if (absent(k)) return null; const v = upstreamBytes(b[k], size); if (v === null) bad = true; return v }
+  const amount = (k: string, most: bigint): bigint | null => { if (absent(k)) return null; const v = upstreamQuantity(b[k], most); if (v === null) bad = true; return v }
+  const hash = fixed("hash", 32)
+  const parentHash = fixed("parentHash", 32)
+  const number = amount("number", U64_MAX)
+  const timestamp = amount("timestamp", U64_MAX)
+  const gasLimit = amount("gasLimit", U64_MAX)
+  const miner = fixed("miner", 20)
+  const extraData = fixed("extraData", 0)
+  if (hash === null || parentHash === null || number === null || timestamp === null || gasLimit === null) return null
+  const header: Header = {
+    parentHash, number, timestamp, gasLimit, coinbase: miner === null ? 0n : bytesToBig(miner), extraData: extraData === null ? EMPTY_BYTES : extraData,
+    ommersHash: fixed("sha3Uncles", 32) ?? EMPTY_OMMERS_HASH, stateRoot: fixed("stateRoot", 32) ?? ZERO_HASH, transactionsRoot: fixed("transactionsRoot", 32) ?? EMPTY_TRIE_ROOT,
+    receiptsRoot: fixed("receiptsRoot", 32) ?? EMPTY_TRIE_ROOT, bloom: fixed("logsBloom", 256) ?? EMPTY_BLOOM, difficulty: amount("difficulty", U256_MAX) ?? 0n,
+    gasUsed: amount("gasUsed", U64_MAX) ?? 0n, mixHash: fixed("mixHash", 32) ?? ZERO_HASH, nonce: fixed("nonce", 8) ?? new Uint8Array(8), baseFee: amount("baseFeePerGas", U256_MAX),
+    withdrawalsRoot: fixed("withdrawalsRoot", 32), blobGasUsed: amount("blobGasUsed", U64_MAX), excessBlobGas: amount("excessBlobGas", U64_MAX),
+    parentBeaconRoot: fixed("parentBeaconBlockRoot", 32), requestsHash: fixed("requestsHash", 32)
+  }
+  return bad ? null : { header, hash }
+}

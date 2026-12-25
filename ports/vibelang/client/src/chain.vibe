@@ -1,0 +1,185 @@
+// Block store, fork choice and import: src/chain_import.zig, the ommer rules
+// and the block-level part of src/node/runtime.zig.
+import { type EvmBackend } from "./evm_interface.vibe"
+import { WorldState, Account } from "./state.vibe"
+import { StateTrie } from "./trie.vibe"
+import { bytesToHexRaw, bytesToHex, bytesToBig, bytesEqual } from "./bytes.vibe"
+import { keccakBytes } from "./crypto.vibe"
+import { type Header, BlockError, headerHash, encodeHeader, validateHeader } from "./header.vibe"
+import { type Block, type ExecutedBlock, decodeBlock, executeBlock, checkCommitments, transactionsRoot, withdrawalsRoot, MAX_RLP_BLOCK_SIZE } from "./block.vibe"
+import { rlpEncodeList, RlpError } from "./rlp.vibe"
+import { TransactionError } from "./transaction.vibe"
+import { TxError, type Receipt } from "./processor.vibe"
+import { DAO_EXTRA_DATA, DAO_EXTRA_RANGE } from "./dao.vibe"
+import { DAO, HOMESTEAD, MERGE, SHANGHAI, OSAKA, UNSCHEDULED, resolveHardfork, type ChainConfig } from "./fork.vibe"
+import { blobConfigFor } from "./blob_fee.vibe"
+
+export interface StoredBlock {
+  readonly block: Block
+  readonly hash: Uint8Array
+  readonly id: string
+  readonly parent: string
+  readonly totalDifficulty: bigint
+  receipts: readonly Receipt[]
+}
+
+export class Chain {
+  readonly blocks = new Map<string, StoredBlock>()
+  readonly state = new WorldState()
+  readonly trie: StateTrie
+  head!: StoredBlock
+  genesis!: StoredBlock
+  /** The root block came from the upstream node of a forked chain. */
+  rootKnown = false
+  /** Blocks applied to `state` after genesis, with the journal position before each. */
+  applied: { id: string, start: number }[] = []
+  private hashes = new Map<bigint, bigint>()
+  constructor(readonly evm: EvmBackend, readonly config: ChainConfig, readonly chainId: bigint, readonly terminalDifficulty: bigint | null, readonly requireSystemContracts: boolean) {
+    this.trie = new StateTrie(this.state)
+    this.state.hashOfBlock = (n) => { const h = this.hashes.get(n); return h === undefined ? 0n : h }
+  }
+
+  /** `known` is the hash an upstream node gives for the root of a forked chain. */
+  setGenesis(block: Block, known: Uint8Array | null): StoredBlock {
+    const hash = known === null ? headerHash(block.header) : known
+    const s: StoredBlock = { block, hash, id: bytesToHexRaw(hash), parent: "", totalDifficulty: block.header.difficulty, receipts: [] }
+    this.blocks.set(s.id, s)
+    this.genesis = s
+    this.head = s
+    this.state.forgetHistory()
+    this.hashes.set(block.header.number, bytesToBig(hash))
+    return s
+  }
+
+  /** Active fork; a terminal total difficulty overrides the merge block. */
+  forkAt(number: bigint, time: bigint, parentTotal: bigint | null): number {
+    if (this.terminalDifficulty !== null && parentTotal !== null) {
+      if (parentTotal < this.terminalDifficulty) return Math.min(resolveHardfork(this.config, number, 0n), MERGE - 1)
+      return Math.max(resolveHardfork(this.config, number, time), MERGE)
+    }
+    return resolveHardfork(this.config, number, time)
+  }
+
+  headState(): string { return this.applied.length === 0 ? this.genesis.id : this.applied[this.applied.length - 1]!.id }
+  unapply(): void {
+    const a = this.applied.pop()!
+    this.state.revertTo(a.start)
+    this.hashes.delete(this.blocks.get(a.id)!.block.header.number)
+  }
+  recordApplied(id: string, start: number, number: bigint, hash: Uint8Array): void {
+    this.applied.push({ id, start })
+    this.hashes.set(number, bytesToBig(hash))
+  }
+}
+
+effect function runBlock(c: Chain, block: Block, hf: number): ExecutedBlock!(BlockError | TxError) {
+  const h = block.header
+  const start = c.state.snapshot()
+  const env = { state: c.state, trie: c.trie, evm: c.evm, config: c.config, chainId: c.chainId, hf, blobs: blobConfigFor(c.config, hf, h.timestamp), skipInvalid: false, requireSystemContracts: c.requireSystemContracts }
+  return executeBlock(env, h, block.transactions, block.ommers, block.withdrawals) catch effect (e) => {
+    c.state.revertTo(start)
+    throw e
+  }
+}
+
+/** Moves `state` to the post-state of `target`, unwinding and replaying as needed. */
+export effect function moveState(c: Chain, target: string): void!(BlockError | TxError) {
+  const path: StoredBlock[] = []
+  const on = new Set<string>([c.genesis.id])
+  for (const a of c.applied) on.add(a.id)
+  let at = target
+  while (!on.has(at)) {
+    const s = c.blocks.get(at)
+    if (s === undefined) throw new BlockError({ reason: "UnknownParent" })
+    path.push(s)
+    at = s.parent
+  }
+  while (c.headState() !== at) c.unapply()
+  for (let i = path.length - 1; i >= 0; i--) {
+    const s = path[i]!
+    const start = c.state.snapshot()
+    const h = s.block.header
+    try runBlock(c, s.block, c.forkAt(h.number, h.timestamp, c.blocks.get(s.parent)!.totalDifficulty))
+    c.recordApplied(s.id, start, h.number, s.hash)
+  }
+}
+
+effect function validateOmmers(c: Chain, block: Block, parent: StoredBlock): void!BlockError {
+  const ommers = block.ommers
+  if (!bytesEqual(keccakBytes(rlpEncodeList(ommers.map((o) => encodeHeader(o)))), block.header.ommersHash)) throw new BlockError({ reason: "InvalidOmmersHash" })
+  if (ommers.length === 0) return
+  if (ommers.length > 2) throw new BlockError({ reason: "TooManyOmmers" })
+  const ancestors = new Set<string>()
+  const used = new Set<string>()
+  let a: StoredBlock | undefined = parent
+  for (let i = 0; i < 7 && a !== undefined; i++) {
+    ancestors.add(a.id)
+    for (const o of a.block.ommers) used.add(bytesToHexRaw(headerHash(o)))
+    a = c.blocks.get(a.parent)
+  }
+  for (const o of ommers) {
+    const id = bytesToHexRaw(headerHash(o))
+    if (ancestors.has(id) || used.has(id)) throw new BlockError({ reason: "OmmerAlreadyIncluded" })
+    used.add(id)
+    const pid = bytesToHexRaw(o.parentHash)
+    const p = c.blocks.get(pid)
+    if (!ancestors.has(pid) || pid === parent.id || p === undefined) throw new BlockError({ reason: "InvalidOmmerParent" })
+    const hf = c.forkAt(o.number, o.timestamp, p.totalDifficulty)
+    try validateHeader(o, p.block.header, hf, p.block.ommers.length > 0, blobConfigFor(c.config, hf, o.timestamp))
+  }
+}
+
+/** Validates, executes and stores one RLP block; selects it as head when it wins. */
+export effect function importBlock(c: Chain, raw: Uint8Array): StoredBlock!(BlockError | TxError | RlpError | TransactionError) {
+  let parent: StoredBlock | undefined = undefined
+  let hf = 0
+  const block = try decodeBlock(raw, (x) => {
+    parent = c.blocks.get(bytesToHexRaw(x.parentHash))
+    hf = c.forkAt(x.number, x.timestamp, parent === undefined ? null : parent.totalDifficulty)
+    return hf
+  })
+  return try importDecoded(c, block, parent, hf, true)
+}
+
+/** `rules` off skips the header and ommer rules, which chains of the development node do not follow; every root is still checked. */
+export effect function importDecoded(c: Chain, block: Block, parent: StoredBlock | undefined, hf: number, rules: boolean): StoredBlock!(BlockError | TxError) {
+  const h = block.header
+  const hash = headerHash(h)
+  const id = bytesToHexRaw(hash)
+  const known = c.blocks.get(id)
+  if (known !== undefined) return known
+  if (parent === undefined) throw new BlockError({ reason: "UnknownParent" })
+  const blobs = blobConfigFor(c.config, hf, h.timestamp)
+  if (rules) try validateHeader(h, parent.block.header, hf, parent.block.ommers.length > 0, blobs)
+  const daoBlock = c.config.blocks[DAO - HOMESTEAD]!
+  if (rules && daoBlock !== UNSCHEDULED && daoBlock > 0n && h.number >= daoBlock && h.number < daoBlock + DAO_EXTRA_RANGE && bytesToHex(h.extraData) !== DAO_EXTRA_DATA) {
+    throw new BlockError({ reason: "InvalidDaoExtraData" })
+  }
+  if (hf >= OSAKA && block.size > MAX_RLP_BLOCK_SIZE) throw new BlockError({ reason: "BlockRlpSizeExceeded" })
+  if (!bytesEqual(transactionsRoot(block.transactions), h.transactionsRoot)) throw new BlockError({ reason: "InvalidTransactionsRoot" })
+  if (hf >= SHANGHAI) {
+    if (block.withdrawals === null) throw new BlockError({ reason: "MissingWithdrawals" })
+    if (h.withdrawalsRoot === null || !bytesEqual(withdrawalsRoot(block.withdrawals), h.withdrawalsRoot)) throw new BlockError({ reason: "InvalidWithdrawalsRoot" })
+  } else if (block.withdrawals !== null) throw new BlockError({ reason: "WithdrawalsBeforeShanghai" })
+  if (rules) try validateOmmers(c, block, parent)
+  try moveState(c, parent.id)
+  const start = c.state.snapshot()
+  const done = try runBlock(c, block, hf)
+  checkCommitments(h, done) catch effect (e) => {
+    c.state.revertTo(start)
+    throw e
+  }
+  const stored: StoredBlock = { block, hash, id, parent: parent.id, totalDifficulty: parent.totalDifficulty + h.difficulty, receipts: done.receipts }
+  c.blocks.set(id, stored)
+  c.recordApplied(id, start, h.number, hash)
+  if (stored.totalDifficulty > c.head.totalDifficulty || (h.difficulty === 0n && h.number > c.head.block.header.number)) c.head = stored
+  return stored
+}
+
+/** Adds a genesis account outside any block. */
+export function putGenesisAccount(state: WorldState, address: bigint, nonce: bigint, balance: bigint, code: Uint8Array, slots: readonly (readonly [bigint, bigint])[]): void {
+  state.setBalance(address, balance)
+  if (nonce !== 0n) state.setNonce(address, nonce)
+  if (code.length > 0) state.setCode(address, code)
+  for (const [k, v] of slots) if (v !== 0n) state.setStorage(address, k, v)
+}

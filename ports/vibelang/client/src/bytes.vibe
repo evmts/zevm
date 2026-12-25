@@ -1,0 +1,106 @@
+// Byte, hex and big-endian integer helpers. Counterpart of the voltaire
+// `primitives.Hex` helpers the Zig client imports.
+import { toBig } from "./platform.ts"
+export const EMPTY_BYTES = new Uint8Array(0)
+export const U256_MOD = 1n << 256n
+export const U256_MAX = U256_MOD - 1n
+export const U64_MAX = (1n << 64n) - 1n
+export const ADDRESS_MASK = (1n << 160n) - 1n
+
+const HEX_OF: string[] = []
+for (let i = 0; i < 256; i++) HEX_OF.push(i.toString(16).padStart(2, "0"))
+
+export function hexNibble(c: number): number {
+  if (c >= 48 && c <= 57) return c - 48
+  if (c >= 97 && c <= 102) return c - 87
+  if (c >= 65 && c <= 70) return c - 55
+  return -1
+}
+
+/** Lowercase hex without a prefix. */
+export function bytesToHexRaw(b: Uint8Array): string {
+  let s = ""
+  for (let i = 0; i < b.length; i++) s += HEX_OF[b[i]!]!
+  return s
+}
+export function bytesToHex(b: Uint8Array): string { return "0x" + bytesToHexRaw(b) }
+
+/** Parses hex with an optional 0x prefix; null when malformed. */
+export function hexToBytesOrNull(s: string): Uint8Array | null {
+  const start = s.length >= 2 && s.charCodeAt(0) === 48 && (s.charCodeAt(1) === 120 || s.charCodeAt(1) === 88) ? 2 : 0
+  const n = s.length - start
+  if ((n & 1) !== 0) return null
+  const out = new Uint8Array(n >> 1)
+  for (let i = 0; i < out.length; i++) {
+    const hi = hexNibble(s.charCodeAt(start + 2 * i))
+    const lo = hexNibble(s.charCodeAt(start + 2 * i + 1))
+    if (hi < 0 || lo < 0) return null
+    out[i] = (hi << 4) | lo
+  }
+  return out
+}
+
+export function concatBytes(parts: Uint8Array[]): Uint8Array {
+  let n = 0
+  for (const p of parts) n += p.length
+  const out = new Uint8Array(n)
+  let o = 0
+  for (const p of parts) { out.set(p, o); o += p.length }
+  return out
+}
+
+export function bytesEqual(a: Uint8Array, b: Uint8Array): boolean {
+  if (a.length !== b.length) return false
+  for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false
+  return true
+}
+
+/** Big-endian bytes to a non-negative bigint of any width. */
+export function bytesToBig(b: Uint8Array): bigint {
+  const n = b.length
+  if (n === 0) return 0n
+  if (n <= 6) {
+    let v = 0
+    for (let i = 0; i < n; i++) v = v * 256 + b[i]!
+    return toBig(v)
+  }
+  if (n === 32) {
+    const d = new DataView(b.buffer, b.byteOffset, 32)
+    return (d.getBigUint64(0) << 192n) | (d.getBigUint64(8) << 128n) | (d.getBigUint64(16) << 64n) | d.getBigUint64(24)
+  }
+  return toBig("0x" + bytesToHexRaw(b))
+}
+
+/** Low `size` bytes of `v`, big-endian, left-padded. */
+export function bigToBytes(v: bigint, size: number): Uint8Array {
+  const out = new Uint8Array(size)
+  if (size === 32) {
+    const d = new DataView(out.buffer)
+    d.setBigUint64(24, BigInt.asUintN(64, v))
+    if (v > U64_MAX) {
+      d.setBigUint64(16, BigInt.asUintN(64, v >> 64n))
+      d.setBigUint64(8, BigInt.asUintN(64, v >> 128n))
+      d.setBigUint64(0, BigInt.asUintN(64, v >> 192n))
+    }
+    return out
+  }
+  const h = v.toString(16)
+  let e = h.length
+  for (let i = size - 1; i >= 0 && e > 0; i--) {
+    const lo = hexNibble(h.charCodeAt(e - 1))
+    const hi = e > 1 ? hexNibble(h.charCodeAt(e - 2)) : 0
+    out[i] = (hi << 4) | lo
+    e -= 2
+  }
+  return out
+}
+
+/** Minimal big-endian bytes; zero is the empty string (RLP integers). */
+export function bigToMinBytes(v: bigint): Uint8Array {
+  if (v === 0n) return EMPTY_BYTES
+  return bigToBytes(v, (v.toString(16).length + 1) >> 1)
+}
+
+export function hash32(v: bigint): string { return "0x" + v.toString(16).padStart(64, "0") }
+export function addressHex(v: bigint): string { return "0x" + v.toString(16).padStart(40, "0") }
+export function quantity(v: bigint | number): string { return "0x" + v.toString(16) }

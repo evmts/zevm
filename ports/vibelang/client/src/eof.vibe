@@ -1,0 +1,218 @@
+// EOF1 container validation in the ethereum/tests format: src/eof.zig, error
+// names included. The interpreter does not run EOF code, as in the Zig node.
+import { EMPTY_BYTES } from "./bytes.vibe"
+
+export error EofError { reason: string }
+const MAX_CONTAINER = 49152
+const MAX_SECTION_HEIGHT = 1023
+/** Output count that marks a section which never returns. */
+const NON_RETURNING = 0x80
+const RJUMP = 0xe0
+const RJUMPI = 0xe1
+const RJUMPV = 0xe2
+const CALLF = 0xe3
+const RETF = 0xe4
+const JUMPF = 0xe5
+const DUPN = 0xe6
+const SWAPN = 0xe7
+const EXCHANGE = 0xe8
+const EOFCREATE = 0xec
+const RETURNCONTRACT = 0xee
+const DATALOADN = 0xd1
+
+interface EofSection { readonly code: Uint8Array; readonly inputs: number; readonly outputs: number; readonly maxHeight: number; reachable: boolean }
+interface EofChild { readonly bytes: Uint8Array; initcode: boolean | null }
+interface EofContainer { readonly sections: readonly EofSection[]; readonly children: readonly EofChild[]; readonly dataSize: number }
+/** Lowest and highest stack height an instruction can be reached with. */
+interface StackRange { readonly low: number; readonly high: number }
+
+/** Inputs, outputs and length of each defined instruction; the others are absent. */
+const EOF_OPS = new Map<number, readonly [number, number, number]>()
+function defineOps(ops: readonly number[], inputs: number, outputs: number, size: number): void { for (const op of ops) EOF_OPS.set(op, [inputs, outputs, size]) }
+defineOps([0x00, 0xfe], 0, 0, 1)
+defineOps([0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x0a, 0x0b, 0x10, 0x11, 0x12, 0x13, 0x14, 0x16, 0x17, 0x18, 0x1a, 0x1b, 0x1c, 0x1d, 0x20], 2, 1, 1)
+defineOps([0x08, 0x09, 0xf9, 0xfb], 3, 1, 1)
+defineOps([0x15, 0x19, 0x31, 0x35, 0x40, 0x49, 0x51, 0x54, 0x5c, 0xd0, 0xf7], 1, 1, 1)
+defineOps([0x30, 0x32, 0x33, 0x34, 0x36, 0x3a, 0x3d, 0x41, 0x42, 0x43, 0x44, 0x45, 0x46, 0x47, 0x48, 0x4a, 0x59, 0x5f, 0xd2], 0, 1, 1)
+defineOps([0x37, 0x3e, 0x5e, 0xd3], 3, 0, 1)
+defineOps([0x50], 1, 0, 1)
+defineOps([0x52, 0x53, 0x55, 0x5d, 0xf3, 0xfd], 2, 0, 1)
+defineOps([0xf8], 4, 1, 1)
+defineOps([EOFCREATE], 4, 1, 2)
+defineOps([RETURNCONTRACT], 2, 0, 2)
+defineOps([RJUMP], 0, 0, 3)
+defineOps([RJUMPI], 1, 0, 3)
+defineOps([DATALOADN], 0, 1, 3)
+for (let i = 0; i < 32; i++) defineOps([0x60 + i], 0, 1, i + 2)
+for (let i = 0; i < 16; i++) { defineOps([0x80 + i], i + 1, i + 2, 1); defineOps([0x90 + i], i + 2, i + 2, 1) }
+for (let i = 0; i < 5; i++) defineOps([0xa0 + i], i + 2, 0, 1)
+const EOF_TERMINATORS = new Set([0x00, 0xf3, 0xfd, 0xfe, RETF, JUMPF, RETURNCONTRACT, RJUMP])
+
+function eofError(reason: string): EofError { return new EofError({ reason }) }
+function wordAt(b: Uint8Array, at: number): number { return b[at]! * 256 + b[at + 1]! }
+/** Reads a header; the first problem is kept in `bad` and later reads return nothing. */
+class EofCursor {
+  at = 0
+  bad = ""
+  constructor(readonly buf: Uint8Array) {}
+  fail(reason: string): void { if (this.bad === "") this.bad = reason }
+  take(n: number): Uint8Array {
+    if (this.bad !== "" || this.at + n > this.buf.length) { this.fail("InvalidBodySize"); return new Uint8Array(n) }
+    this.at += n
+    return this.buf.subarray(this.at - n, this.at)
+  }
+  marker(v: number): void { if (this.buf[this.at] !== v) this.fail("InvalidHeader"); else if (this.bad === "") this.at++ }
+  word(): number { return wordAt(this.take(2), 0) }
+  sizes(limit: number): number[] {
+    const n = this.word()
+    if (n === 0 || n > limit) this.fail("InvalidSectionCount")
+    return this.bad !== "" ? [] : Array.from({ length: n }, () => this.word())
+  }
+  section(size: number): Uint8Array {
+    if (size === 0) this.fail("EmptySection")
+    return this.bad !== "" ? EMPTY_BYTES : this.take(size)
+  }
+}
+effect function parseContainer(bytes: Uint8Array, shortData: boolean): EofContainer!EofError {
+  const c = new EofCursor(bytes)
+  for (const v of [0xef, 0x00, 0x01, 0x01]) c.marker(v)
+  const typeSize = c.word()
+  c.marker(2)
+  const codeSizes = c.sizes(1024)
+  if (typeSize !== 4 * codeSizes.length) c.fail("InvalidType")
+  let childSizes: number[] = []
+  if (bytes[c.at] === 3) { c.marker(3); childSizes = c.sizes(256) }
+  c.marker(4)
+  const dataSize = c.word()
+  c.marker(0)
+  const types = c.take(c.bad === "" ? typeSize : 0)
+  const sections: EofSection[] = []
+  for (let i = 0; i < codeSizes.length && c.bad === ""; i++) {
+    const s = { code: c.section(codeSizes[i]!), inputs: types[4 * i]!, outputs: types[4 * i + 1]!, maxHeight: wordAt(types, 4 * i + 2), reachable: false }
+    if (s.inputs > 0x7f || s.outputs > NON_RETURNING) c.fail("InvalidType")
+    if (s.maxHeight > MAX_SECTION_HEIGHT || s.maxHeight < s.inputs) c.fail("InvalidMaxStackHeight")
+    sections.push(s)
+  }
+  if (c.bad === "" && (sections[0]!.inputs !== 0 || sections[0]!.outputs !== NON_RETURNING)) c.fail("InvalidType")
+  const children = childSizes.map((n) => ({ bytes: c.section(n), initcode: null }))
+  const left = bytes.length - c.at
+  if (left > dataSize || (!shortData && left !== dataSize)) c.fail("InvalidBodySize")
+  if (c.bad !== "") throw eofError(c.bad)
+  return { sections, children, dataSize }
+}
+
+/** Instruction lengths by position, 0 inside an instruction. */
+effect function layoutOf(code: Uint8Array): Uint16Array!EofError {
+  const sizes = new Uint16Array(code.length)
+  for (let pc = 0; pc < code.length;) {
+    const op = code[pc]!
+    const known = EOF_OPS.get(op)
+    const size = op === RJUMPV ? 2 + 2 * ((code[pc + 1] ?? 0) + 1) : op === CALLF || op === JUMPF ? 3 : op === DUPN || op === SWAPN || op === EXCHANGE ? 2 : known === undefined ? 1 : known[2]
+    if (pc + size > code.length) throw eofError("TruncatedImmediate")
+    sizes[pc] = size
+    pc += size
+  }
+  return sizes
+}
+effect function stackEffect(op: number, imm: number, allowNop: boolean): readonly [number, number]!EofError {
+  if (op === RJUMPV) return [1, 0]
+  if (op === DUPN) return [imm + 1, imm + 2]
+  if (op === SWAPN) return [imm + 2, imm + 2]
+  if (op === EXCHANGE) { const n = (imm >> 4) + (imm & 15) + 3; return [n, n] }
+  if (op === 0x5b) {
+    if (!allowNop) throw eofError("LegacyJumpdest")
+    return [0, 0]
+  }
+  const known = EOF_OPS.get(op)
+  if (known === undefined) throw eofError("UndefinedOpcode")
+  return [known[0], known[1]]
+}
+effect function shifted(h: StackRange, inputs: number, outputs: number): StackRange!EofError {
+  if (h.low < inputs) throw eofError("StackUnderflow")
+  if (h.high - inputs + outputs > MAX_SECTION_HEIGHT) throw eofError("StackOverflow")
+  return { low: h.low - inputs + outputs, high: h.high - inputs + outputs }
+}
+function isExactly(h: StackRange, n: number): boolean { return h.low === n && h.high === n }
+/** Records that `target` is reached with heights `h`: a jump back must agree, a jump ahead widens the range. */
+effect function reachWith(sizes: Uint16Array, seen: (StackRange | undefined)[], pc: number, target: number, h: StackRange): void!EofError {
+  if (target < 0 || target >= sizes.length || sizes[target] === 0) throw eofError("InvalidJumpTarget")
+  const prior = seen[target]
+  if (prior === undefined) seen[target] = h
+  else if (target > pc) seen[target] = { low: Math.min(prior.low, h.low), high: Math.max(prior.high, h.high) }
+  else if (prior.low !== h.low || prior.high !== h.high) throw eofError("ConflictingStackHeight")
+}
+function jumpOffset(code: Uint8Array, at: number): number { const v = wordAt(code, at); return v > 0x7fff ? v - 0x10000 : v }
+
+/** Checks the kind of container an instruction needs, and marks the child it refers to. */
+effect function checkContainerUse(c: EofContainer, op: number, imm: number, initcode: boolean): void!EofError {
+  if (initcode ? op === 0x00 || op === 0xf3 : op === RETURNCONTRACT) throw eofError("InvalidContainerKind")
+  if (op !== EOFCREATE && op !== RETURNCONTRACT) return
+  const child = c.children[imm]
+  if (child === undefined) throw eofError("InvalidContainerIndex")
+  if (child.initcode !== null && child.initcode !== (op === EOFCREATE)) throw eofError("InvalidContainerKind")
+  child.initcode = op === EOFCREATE
+}
+effect function validateSection(c: EofContainer, s: EofSection, initcode: boolean, allowNop: boolean, work: EofSection[]): void!EofError {
+  const code = s.code
+  const sizes = try layoutOf(code)
+  const seen: (StackRange | undefined)[] = [{ low: s.inputs, high: s.inputs }]
+  let peak = s.inputs
+  let returns = false
+  for (let pc = 0; pc < code.length;) {
+    const op = code[pc]!
+    const next = pc + sizes[pc]!
+    const h = seen[pc]
+    if (h === undefined) throw eofError("UnreachableInstruction")
+    if (h.high > peak) peak = h.high
+    let after = h
+    if (op === CALLF || op === JUMPF) {
+      const target = c.sections[wordAt(code, pc + 1)]
+      if (target === undefined) throw eofError("InvalidSectionIndex")
+      if (!target.reachable) { target.reachable = true; work.push(target) }
+      if (h.low < target.inputs) throw eofError("StackUnderflow")
+      if (h.high - target.inputs + target.maxHeight > 1024) throw eofError("StackOverflow")
+      if (op === CALLF) {
+        if (target.outputs === NON_RETURNING) throw eofError("InvalidReturn")
+        after = try shifted(h, target.inputs, target.outputs)
+      } else if (target.outputs !== NON_RETURNING) {
+        if (s.outputs === NON_RETURNING || s.outputs < target.outputs || !isExactly(h, s.outputs - target.outputs + target.inputs)) throw eofError("InvalidReturn")
+        returns = true
+      }
+    } else if (op === RETF) {
+      if (s.outputs === NON_RETURNING || !isExactly(h, s.outputs)) throw eofError("InvalidReturn")
+      returns = true
+    } else {
+      const imm = next > pc + 1 ? code[pc + 1]! : 0
+      try checkContainerUse(c, op, imm, initcode)
+      if (op === DATALOADN && wordAt(code, pc + 1) + 32 > c.dataSize) throw eofError("InvalidDataOffset")
+      const [inputs, outputs] = try stackEffect(op, imm, allowNop)
+      after = try shifted(h, inputs, outputs)
+    }
+    if (op === RJUMP || op === RJUMPI) try reachWith(sizes, seen, pc, next + jumpOffset(code, pc + 1), after)
+    if (op === RJUMPV) for (let at = pc + 2; at < next; at += 2) try reachWith(sizes, seen, pc, next + jumpOffset(code, at), after)
+    if (!EOF_TERMINATORS.has(op)) {
+      if (next === code.length) throw eofError("MissingTerminator")
+      try reachWith(sizes, seen, pc, next, after)
+    }
+    pc = next
+  }
+  if (returns !== (s.outputs !== NON_RETURNING)) throw eofError("InvalidReturn")
+  if (peak !== s.maxHeight) throw eofError("InvalidMaxStackHeight")
+}
+/** Validates a container and every container inside it. `allowNop` accepts 0x5b, as EIP-4750 does. */
+export effect function validateEof(bytes: Uint8Array, initcode: boolean, allowNop: boolean): void!EofError {
+  if (bytes.length > MAX_CONTAINER) throw eofError("ContainerTooLarge")
+  const pending = [{ bytes, initcode, shortData: false }]
+  while (pending.length > 0) {
+    const item = pending.pop()!
+    const c = try parseContainer(item.bytes, item.shortData)
+    const work = [c.sections[0]!]
+    c.sections[0]!.reachable = true
+    while (work.length > 0) try validateSection(c, work.pop()!, item.initcode, allowNop, work)
+    if (c.sections.some((s) => !s.reachable)) throw eofError("UnreachableSection")
+    for (const child of c.children) {
+      if (child.initcode === null) throw eofError("UnreferencedContainer")
+      pending.push({ bytes: child.bytes, initcode: child.initcode, shortData: !child.initcode })
+    }
+  }
+}

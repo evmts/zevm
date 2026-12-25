@@ -1,0 +1,405 @@
+// Journaled world state. Counterpart of voltaire's `state-manager`
+// (`StateManager`, `JournaledState`) and src/host_adapter.zig.
+import { type EvmHost, type EvmLog } from "./evm_interface.vibe"
+import { EMPTY_BYTES, bytesToBig } from "./bytes.vibe"
+import { keccakBytes, EMPTY_CODE_HASH, EMPTY_CODE_HASH_BIG } from "./crypto.vibe"
+
+/** The kept storage trie of an account; `storageRoot` in trie.vibe brings it up to date. */
+export interface StorageTree { put(key: Uint8Array, value: Uint8Array): void; remove(key: Uint8Array): void; root(): Uint8Array }
+export class Account {
+  nonce = 0n
+  balance = 0n
+  code: Uint8Array = EMPTY_BYTES
+  codeHash: Uint8Array = EMPTY_CODE_HASH
+  storage = new Map<bigint, bigint>()
+  /** Cached storage trie root; null when a slot changed since. */
+  root: Uint8Array | null = null
+  tree: StorageTree | null = null
+  /** Slots written since `tree` was brought up to date. */
+  readonly stale = new Set<bigint>()
+  /** Upstream slot values read so far, for an account of a forked chain; null for one created here. */
+  remote: Map<bigint, bigint> | null = null
+  /** Writes a slot; `storage` keeps what differs from the upstream value, or from zero. */
+  put(slot: bigint, v: bigint): void {
+    const base = this.remote === null ? 0n : this.remote.get(slot)
+    if (v === base) this.storage.delete(slot); else this.storage.set(slot, v)
+    this.root = null
+    if (this.tree !== null) this.stale.add(slot)
+  }
+  isEmpty(): boolean { return this.nonce === 0n && this.balance === 0n && this.code.length === 0 }
+}
+
+/** An account as the upstream node of a forked chain has it. */
+export interface RemoteAccount { readonly nonce: bigint; readonly balance: bigint; readonly code: Uint8Array; readonly codeHash: Uint8Array }
+/** Where a forked chain reads what it does not hold. */
+/** `failed` is set when the last read had no usable answer; such a value is not kept. */
+export interface RemoteState { readonly failed: boolean; account(a: bigint): RemoteAccount | null; slot(a: bigint, slot: bigint): bigint }
+
+const J_ACCOUNT = 0
+const J_NONCE = 1
+const J_BALANCE = 2
+const J_CODE = 3
+const J_STORAGE = 4
+const J_WARM_ADDRESS = 5
+const J_WARM_SLOT = 6
+const J_TRANSIENT = 7
+const J_LOG = 8
+const J_CREATED = 9
+const J_DESTRUCT = 10
+const J_TOUCH = 11
+
+interface JournalEntry { readonly kind: number; readonly a: bigint; readonly acc: Account | undefined; readonly k: bigint; readonly v: bigint; readonly code: Uint8Array; readonly hash: Uint8Array }
+
+/** EIP-161: a failed call into the RIPEMD precompile keeps its touch (mainnet block 2,675,119). */
+const RIPEMD_ADDRESS = 3n
+
+/** What a block did to one account. `whole` replaces the account, null removes it; otherwise only `slots` of its storage changed. */
+export interface AccountChange { readonly whole: boolean; readonly account: Account | null; readonly slots: ReadonlyMap<bigint, bigint> }
+export type StateDiff = ReadonlyMap<bigint, AccountChange>
+function copyAccount(from: Account, storage: boolean): Account {
+  const to = new Account()
+  to.nonce = from.nonce
+  to.balance = from.balance
+  to.code = from.code
+  to.codeHash = from.codeHash
+  to.remote = from.remote
+  if (storage) for (const [k, v] of from.storage) to.storage.set(k, v)
+  return to
+}
+export interface BalanceChange { readonly address: bigint; readonly before: bigint; readonly after: bigint }
+export class WorldState implements EvmHost {
+  accounts = new Map<bigint, Account>()
+  /** Set on a forked chain. Accounts are fetched on first use; `known` holds those already asked for. */
+  remote: RemoteState | null = null
+  known = new Set<bigint>()
+  /** Undo log. Kept across transactions so a block can be unwound. */
+  private journal: JournalEntry[] = []
+  /** Addresses whose trie leaf changed since the last root computation. */
+  dirty = new Set<bigint>()
+  private original = new Map<bigint, Map<bigint, bigint>>()
+  private warm = new Map<bigint, Set<bigint>>()
+  private transient = new Map<bigint, Map<bigint, bigint>>()
+  private created = new Set<bigint>()
+  destructed = new Set<bigint>()
+  touched = new Set<bigint>()
+  logs: EvmLog[] = []
+  hashOfBlock: (n: bigint) => bigint = (_n) => 0n
+  /** While set, every balance write of the EVM in order, writes that undo others included. */
+  balanceLog: BalanceChange[] | null = null
+  /** Sees every EIP-2929 access, warm or cold; slot is null for an address. */
+  observer: ((a: bigint, slot: bigint | null) => void) | null = null
+
+  private push(kind: number, a: bigint, acc: Account | undefined, k: bigint, v: bigint): void {
+    this.journal.push({ kind, a, acc, k, v, code: EMPTY_BYTES, hash: EMPTY_BYTES })
+  }
+  private find(a: bigint): Account | undefined {
+    const acc = this.accounts.get(a)
+    return acc !== undefined || this.remote === null ? acc : this.fetch(a, this.remote)
+  }
+  /** Upstream values do not enter the undo log: they were always there. */
+  private fetch(a: bigint, from: RemoteState): Account | undefined {
+    if (this.known.has(a)) return undefined
+    this.known.add(a)
+    const r = from.account(a)
+    if (from.failed) this.known.delete(a)
+    if (r === null) return undefined
+    const acc = new Account()
+    acc.nonce = r.nonce
+    acc.balance = r.balance
+    acc.code = r.code
+    acc.codeHash = r.codeHash
+    acc.remote = new Map()
+    this.accounts.set(a, acc)
+    return acc
+  }
+  private slotOf(a: bigint, acc: Account, slot: bigint): bigint {
+    const v = acc.storage.get(slot)
+    if (v !== undefined) return v
+    if (acc.remote === null || this.remote === null) return 0n
+    let r = acc.remote.get(slot)
+    if (r === undefined) { r = this.remote.slot(a, slot); if (!this.remote.failed) acc.remote.set(slot, r) }
+    return r
+  }
+  private mutable(a: bigint): Account {
+    this.dirty.add(a)
+    let acc = this.find(a)
+    if (acc === undefined) {
+      acc = new Account()
+      this.push(J_ACCOUNT, a, undefined, 0n, 0n)
+      this.accounts.set(a, acc)
+    }
+    return acc
+  }
+
+  exists(a: bigint): boolean { return this.find(a) !== undefined }
+  isEmpty(a: bigint): boolean { const acc = this.find(a); return acc === undefined || acc.isEmpty() }
+  getBalance(a: bigint): bigint { const acc = this.find(a); return acc === undefined ? 0n : acc.balance }
+  getNonce(a: bigint): bigint { const acc = this.find(a); return acc === undefined ? 0n : acc.nonce }
+  getCode(a: bigint): Uint8Array { const acc = this.find(a); return acc === undefined ? EMPTY_BYTES : acc.code }
+  getCodeHash(a: bigint): bigint {
+    const acc = this.find(a)
+    if (acc === undefined) return 0n
+    return acc.code.length === 0 ? EMPTY_CODE_HASH_BIG : bytesToBig(acc.codeHash)
+  }
+  hasStorage(a: bigint): boolean { const acc = this.find(a); return acc !== undefined && acc.storage.size > 0 && (acc.remote === null || [...acc.storage.values()].some((v) => v !== 0n)) }
+  getStorage(a: bigint, slot: bigint): bigint {
+    const acc = this.find(a)
+    return acc === undefined ? 0n : this.slotOf(a, acc, slot)
+  }
+
+  setBalance(a: bigint, v: bigint): void {
+    const acc = this.mutable(a)
+    if (this.balanceLog !== null) this.balanceLog.push({ address: a, before: acc.balance, after: v })
+    this.push(J_BALANCE, a, acc, 0n, acc.balance)
+    acc.balance = v
+  }
+  setNonce(a: bigint, n: bigint): void {
+    const acc = this.mutable(a)
+    this.push(J_NONCE, a, acc, 0n, acc.nonce)
+    acc.nonce = n
+  }
+  setCode(a: bigint, code: Uint8Array): void {
+    if (this.observer !== null && this.created.has(a)) this.deployed.add(a)
+    const acc = this.mutable(a)
+    this.journal.push({ kind: J_CODE, a, acc, k: 0n, v: 0n, code: acc.code, hash: acc.codeHash })
+    acc.code = code
+    acc.codeHash = code.length === 0 ? EMPTY_CODE_HASH : keccakBytes(code)
+  }
+  setStorage(a: bigint, slot: bigint, v: bigint): void {
+    const acc = this.mutable(a)
+    const old = this.slotOf(a, acc, slot)
+    if (old === v) return
+    let orig = this.original.get(a)
+    if (orig === undefined) { orig = new Map(); this.original.set(a, orig) }
+    if (!orig.has(slot)) orig.set(slot, old)
+    this.push(J_STORAGE, a, acc, slot, old)
+    acc.put(slot, v)
+  }
+  getOriginalStorage(a: bigint, slot: bigint): bigint {
+    const orig = this.original.get(a)
+    if (orig !== undefined) {
+      const v = orig.get(slot)
+      if (v !== undefined) return v
+    }
+    return this.getStorage(a, slot)
+  }
+  transfer(from: bigint, to: bigint, v: bigint): void {
+    if (v !== 0n) this.setBalance(from, this.getBalance(from) - v)
+    const acc = this.mutable(to)
+    if (v !== 0n) {
+      this.push(J_BALANCE, to, acc, 0n, acc.balance)
+      if (this.balanceLog !== null) this.balanceLog.push({ address: to, before: acc.balance, after: acc.balance + v })
+      acc.balance += v
+    }
+  }
+  createContract(a: bigint): void {
+    this.mutable(a)
+    if (!this.created.has(a)) { this.push(J_CREATED, a, undefined, 0n, 0n); this.created.add(a) }
+  }
+  createdInTransaction(a: bigint): boolean { return this.created.has(a) }
+  /** Contracts deployed while observed, including those a caller later reverted. */
+  deployed = new Set<bigint>()
+  scheduleDestruct(a: bigint): boolean {
+    if (this.destructed.has(a)) return false
+    this.push(J_DESTRUCT, a, undefined, 0n, 0n)
+    this.destructed.add(a)
+    return true
+  }
+  touch(a: bigint): void {
+    if (this.touched.has(a)) return
+    this.push(J_TOUCH, a, undefined, 0n, 0n)
+    this.touched.add(a)
+  }
+  get tracksAccess(): boolean { return this.observer !== null }
+  accessAddress(a: bigint): boolean {
+    if (this.observer !== null) this.observer(a, null)
+    if (this.warm.has(a)) return false
+    this.push(J_WARM_ADDRESS, a, undefined, 0n, 0n)
+    this.warm.set(a, new Set())
+    return true
+  }
+  accessSlot(a: bigint, slot: bigint): boolean {
+    if (this.observer !== null) this.observer(a, slot)
+    let s = this.warm.get(a)
+    if (s === undefined) { this.accessAddress(a); s = this.warm.get(a)! }
+    if (s.has(slot)) return false
+    this.push(J_WARM_SLOT, a, undefined, slot, 0n)
+    s.add(slot)
+    return true
+  }
+  getTransient(a: bigint, slot: bigint): bigint {
+    const m = this.transient.get(a)
+    if (m === undefined) return 0n
+    const v = m.get(slot)
+    return v === undefined ? 0n : v
+  }
+  setTransient(a: bigint, slot: bigint, v: bigint): void {
+    let m = this.transient.get(a)
+    if (m === undefined) { m = new Map(); this.transient.set(a, m) }
+    const prev = m.get(slot)
+    this.push(J_TRANSIENT, a, undefined, slot, prev === undefined ? 0n : prev)
+    m.set(slot, v)
+  }
+  addLog(log: EvmLog): void { this.push(J_LOG, 0n, undefined, 0n, 0n); this.logs.push(log) }
+  blockHash(n: bigint): bigint { return this.hashOfBlock(n) }
+
+  snapshot(): number { return this.journal.length }
+  revertTo(id: number): void {
+    const keepRipemd = this.touched.has(RIPEMD_ADDRESS)
+    while (this.journal.length > id) {
+      const e = this.journal.pop()!
+      const acc = e.acc
+      switch (e.kind) {
+        case J_ACCOUNT:
+          if (acc === undefined) this.accounts.delete(e.a); else this.accounts.set(e.a, acc)
+          this.dirty.add(e.a)
+          break
+        case J_NONCE: acc!.nonce = e.v; this.dirty.add(e.a); break
+        case J_BALANCE:
+          if (this.balanceLog !== null) this.balanceLog.push({ address: e.a, before: acc!.balance, after: e.v })
+          acc!.balance = e.v
+          this.dirty.add(e.a)
+          break
+        case J_CODE: acc!.code = e.code; acc!.codeHash = e.hash; this.dirty.add(e.a); break
+        case J_STORAGE:
+          acc!.put(e.k, e.v)
+          this.dirty.add(e.a)
+          break
+        case J_WARM_ADDRESS: this.warm.delete(e.a); break
+        case J_WARM_SLOT: this.warm.get(e.a)!.delete(e.k); break
+        case J_TRANSIENT: this.transient.get(e.a)!.set(e.k, e.v); break
+        case J_LOG: this.logs.pop(); break
+        case J_CREATED: this.created.delete(e.a); break
+        case J_DESTRUCT: this.destructed.delete(e.a); break
+        default: this.touched.delete(e.a)
+      }
+    }
+    if (keepRipemd) this.touched.add(RIPEMD_ADDRESS)
+  }
+
+  /** Final values of everything written since journal position `id`, taken between transactions. */
+  diffSince(id: number): StateDiff {
+    const whole = new Set<bigint>()
+    const slots = new Map<bigint, Set<bigint>>()
+    for (let i = id; i < this.journal.length; i++) {
+      const e = this.journal[i]!
+      if (e.kind > J_STORAGE) continue
+      if (e.kind === J_ACCOUNT) whole.add(e.a)
+      let set = slots.get(e.a)
+      if (set === undefined) { set = new Set(); slots.set(e.a, set) }
+      if (e.kind === J_STORAGE) set.add(e.k)
+    }
+    const out = new Map<bigint, AccountChange>()
+    for (const [a, keys] of slots) {
+      const acc = this.accounts.get(a)
+      const all = acc === undefined || whole.has(a)
+      const values = new Map<bigint, bigint>()
+      if (!all) for (const k of keys) values.set(k, this.getStorage(a, k))
+      out.set(a, { whole: all, account: acc === undefined ? null : copyAccount(acc, all), slots: values })
+    }
+    return out
+  }
+  /** A stable journal tail identifies same-length replacements after a revert. */
+  journalTail(): unknown { return this.journal[this.journal.length - 1] }
+  /** Between-block development edits, separated from the next block's writes. */
+  changesBetween(start: number, end: number): StateDiff {
+    if (start === end) return new Map()
+    return end === this.journal.length ? this.diffSince(start) : this.cloneAt(end, true).diffSince(start)
+  }
+  /** Writes a diff taken from a state equal to this one. */
+  applyDiff(d: StateDiff): void {
+    for (const [a, c] of d) {
+      if (c.whole || c.account === null) {
+        this.push(J_ACCOUNT, a, this.find(a), 0n, 0n)
+        if (c.account === null) this.accounts.delete(a); else this.accounts.set(a, copyAccount(c.account, true))
+        this.dirty.add(a)
+        continue
+      }
+      const now = this.find(a)!
+      if (now.nonce !== c.account.nonce) this.setNonce(a, c.account.nonce)
+      if (now.balance !== c.account.balance) this.setBalance(a, c.account.balance)
+      if (now.code !== c.account.code) this.setCode(a, c.account.code)
+      for (const [k, v] of c.slots) this.setStorage(a, k, v)
+    }
+  }
+
+  /** Independent copy of the state as it was at journal position `id`, taken between transactions. */
+  cloneAt(id: number, retainJournal: boolean = false): WorldState {
+    const out = new WorldState()
+    out.remote = this.remote
+    out.known = new Set(this.known)
+    const copies = new Map<Account, Account>()
+    const copyOf = (acc: Account): Account => {
+      let c = copies.get(acc)
+      if (c === undefined) {
+        c = new Account()
+        c.nonce = acc.nonce
+        c.balance = acc.balance
+        c.code = acc.code
+        c.codeHash = acc.codeHash
+        c.storage = new Map(acc.storage)
+        c.root = acc.root
+        c.remote = acc.remote
+        copies.set(acc, c)
+      }
+      return c
+    }
+    for (const [a, acc] of this.accounts) out.accounts.set(a, copyOf(acc))
+    for (const e of this.journal) out.journal.push(e.acc === undefined ? e : { ...e, acc: copyOf(e.acc) })
+    out.revertTo(id)
+    if (!retainJournal) out.forgetHistory()
+    out.hashOfBlock = this.hashOfBlock
+    return out
+  }
+  /** Drops the storage of one account. */
+  clearStorage(a: bigint): void {
+    const acc = this.find(a)
+    if (acc !== undefined && acc.remote !== null) {
+      const local = copyAccount(acc, false)
+      local.remote = null
+      this.push(J_ACCOUNT, a, acc, 0n, 0n)
+      this.accounts.set(a, local)
+      this.dirty.add(a)
+    } else if (acc !== undefined) for (const k of [...acc.storage.keys()]) this.setStorage(a, k, 0n)
+  }
+
+  deleteAccount(a: bigint): void {
+    const acc = this.find(a)
+    if (acc === undefined) return
+    this.push(J_ACCOUNT, a, acc, 0n, 0n)
+    this.accounts.delete(a)
+    this.dirty.add(a)
+  }
+
+  /** Clears transaction-scoped sets. */
+  beginTransaction(): void {
+    this.original.clear()
+    this.warm.clear()
+    this.transient.clear()
+    this.created.clear()
+    this.destructed.clear()
+    this.touched.clear()
+    this.logs = []
+  }
+
+  /**
+   * Ends a transaction that began at journal position `start`: drops its
+   * transaction-scoped undo records so the rest can unwind a whole block.
+   */
+  endTransaction(start: number): void {
+    const j = this.journal
+    let w = start
+    for (let i = start; i < j.length; i++) if (j[i]!.kind <= J_STORAGE) j[w++] = j[i]!
+    j.length = w
+  }
+  /** Forgets undo history before the current position (finalized blocks). */
+  forgetHistory(): void { this.journal = [] }
+
+  /** EIP-161: removes touched empty accounts. */
+  clearTouchedEmpty(): void {
+    for (const a of this.touched) {
+      const acc = this.find(a)
+      if (acc !== undefined && acc.isEmpty()) this.deleteAccount(a)
+    }
+  }
+}

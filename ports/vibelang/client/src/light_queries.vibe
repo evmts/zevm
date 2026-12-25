@@ -1,0 +1,503 @@
+// Blocks, transactions, receipts, logs and fees of a light node, each checked against a
+// proven block hash (src/light_query*.zig), and the light node's method table.
+import { type LightNode, headerByHash, headByHash, lightCall, lightFailure, lightRead, lightSelector, lightStatus, asExecution, executionFork, mustBeReady, proofBytes, resolveHead, strictHeader } from "./light_node.vibe"
+import { type ExecutionHeader } from "./light_client.vibe"
+import { type Header, EMPTY_OMMERS_HASH, headerHash } from "./header.vibe"
+import { type Withdrawal, encodeBlock, encodeReceipt, orBlooms, transactionsRoot, withdrawalsRoot } from "./block.vibe"
+import { type SignedTransaction, BLANK_TRANSACTION, TX_BLOB, TX_DYNAMIC_FEE, TX_LEGACY, decodeSigned } from "./transaction.vibe"
+import { type Receipt, bloomContains, logsBloom } from "./processor.vibe"
+import { type EvmLog } from "./evm_interface.vibe"
+import { createAddressOf } from "./interpreter.vibe"
+import { CANCUN, GAS_PER_BLOB, resolveHardfork } from "./fork.vibe"
+import { blobBaseFee, blobConfigFor, calcExcessBlobGas } from "./blob_fee.vibe"
+import { nextBaseFeeOf } from "./node.vibe"
+import { MAX_LOG_RESULTS, logMatches, rewardRow } from "./views.vibe"
+import { relayFault, unwrapBlobEnvelope } from "./submit.vibe"
+import { type SubscriptionHub } from "./subscriptions.vibe"
+import { orderedTrieRoot } from "./trie.vibe"
+import { rlpEncodeBig, rlpEncodeBytes, rlpEncodeList } from "./rlp.vibe"
+import { keccakBytes } from "./crypto.vibe"
+import { EMPTY_BYTES, U64_MAX, U256_MAX, addressHex, bigToBytes, bytesEqual, bytesToBig, bytesToHex, concatBytes, hexToBytesOrNull, quantity } from "./bytes.vibe"
+import { type JsonObject, RpcError, asData, asHash, asList, asObject, asU64, exactParams, isHashText, isObject, isQuantityText, jsonText, noParams, optionalAddress, paramItems, parseLogAddresses, parseLogTopics, rpcFailure } from "./rpc_values.vibe"
+import { jsonQuote, toBig, writeError } from "./platform.ts"
+
+const LIGHT_LOG_RANGE = 10000n
+const LIGHT_FEE_BLOCKS = 64n
+const LIGHT_PRIORITY_FEE = 1000000000n
+const LIGHT_SLOT_S = 12n
+
+// Readers of upstream JSON. The first fault stays in `l.failure`, so a caller may read a
+// whole object with stand-in values and look at the failure once.
+function malformed(l: LightNode): void { l.refuse("MalformedProof") }
+function unproven(l: LightNode): void { l.refuse("ProofVerifyFailed") }
+function part(l: LightNode, v: unknown, key: string): unknown {
+  if (isObject(v) && v[key] !== undefined) return v[key]
+  malformed(l)
+  return null
+}
+function itemsOf(l: LightNode, v: unknown): unknown[] { if (Array.isArray(v)) return v; malformed(l); return [] }
+function exactBytes(l: LightNode, v: unknown, size: number): Uint8Array { const b = proofBytes(v, size); if (b !== null) return b; malformed(l); return new Uint8Array(size < 0 ? 0 : size) }
+function amountOf(l: LightNode, v: unknown, most: bigint): bigint { if (isQuantityText(v) && toBig(v) <= most) return toBig(v); malformed(l); return 0n }
+function same(l: LightNode, a: Uint8Array, b: Uint8Array): void { if (!bytesEqual(a, b)) unproven(l) }
+/** A field the endpoint may leave out, but may not get wrong. */
+function claim(l: LightNode, source: unknown, key: string, expected: string | boolean | null): void {
+  const given = isObject(source) ? source[key] : undefined
+  if (given === undefined || given === expected) return
+  if (typeof expected === "string" && typeof given === "string" && given.toLowerCase() === expected.toLowerCase()) return
+  unproven(l)
+}
+function setClaim(l: LightNode, o: JsonObject, source: unknown, key: string, expected: string | boolean | null): void { claim(l, source, key, expected); o.set(key, expected) }
+function copied(l: LightNode, source: unknown, keys: readonly string[]): JsonObject { return new Map<string, unknown>(keys.map((k) => [k, part(l, source, k)] as [string, unknown])) }
+
+// ---- transactions ----
+interface ProvenTransaction { readonly signed: SignedTransaction; readonly price: bigint; readonly json: JsonObject }
+const TX_COMMON: readonly string[] = ["gas", "to", "value", "input"]
+const TX_SIGNATURE: readonly string[] = ["yParity", "r", "s"]
+const TX_FEES: readonly string[] = ["chainId", "nonce", "maxPriorityFeePerGas", "maxFeePerGas", ...TX_COMMON, "accessList"]
+const TX_LAYOUTS: readonly (readonly string[])[] = [
+  ["nonce", "gasPrice", ...TX_COMMON, "v", "r", "s"], ["chainId", "nonce", "gasPrice", ...TX_COMMON, "accessList", ...TX_SIGNATURE], [...TX_FEES, ...TX_SIGNATURE],
+  [...TX_FEES, "maxFeePerBlobGas", "blobVersionedHashes", ...TX_SIGNATURE], [...TX_FEES, "authorizationList", ...TX_SIGNATURE]
+]
+interface EncodedPart { readonly rlp: Uint8Array; readonly value: unknown }
+function encodedPart(l: LightNode, key: string, v: unknown): EncodedPart {
+  if (key === "accessList") return encodedObjects(l, v, ["address", "storageKeys"])
+  if (key === "authorizationList") return encodedObjects(l, v, ["chainId", "address", "nonce", "yParity", "r", "s"])
+  if (key === "storageKeys" || key === "blobVersionedHashes") return { rlp: rlpEncodeList(itemsOf(l, v).map((x) => rlpEncodeBytes(exactBytes(l, x, 32)))), value: v }
+  if (key === "to" && v === null) return { rlp: rlpEncodeBytes(EMPTY_BYTES), value: v }
+  if (key === "to" || key === "address") return { rlp: rlpEncodeBytes(exactBytes(l, v, 20)), value: v }
+  if (key === "input") return { rlp: rlpEncodeBytes(exactBytes(l, v, -1)), value: v }
+  return { rlp: rlpEncodeBig(amountOf(l, v, U256_MAX)), value: v }
+}
+function encodedObjects(l: LightNode, v: unknown, keys: readonly string[]): EncodedPart {
+  const rows: Uint8Array[] = []
+  const values = itemsOf(l, v).map((x) => {
+    const o: JsonObject = new Map()
+    const cells = keys.map((k) => { const p = encodedPart(l, k, part(l, x, k)); o.set(k, p.value); return p.rlp })
+    rows.push(rlpEncodeList(cells))
+    return o
+  })
+  return { rlp: rlpEncodeList(rows), value: values }
+}
+const NO_TRANSACTION: SignedTransaction = { tx: BLANK_TRANSACTION, raw: EMPTY_BYTES, hash: EMPTY_BYTES, sender: 0n }
+effect function signedOrNull(raw: Uint8Array): SignedTransaction | null { return decodeSigned(raw, true) catch (_e) => null }
+function signedFrom(raw: Uint8Array): SignedTransaction | null { return runSync(signedOrNull(raw)) }
+/** The transaction whose fields `v` gives, encoded again; its hash is proven by the block's root. */
+function provenTransaction(l: LightNode, v: unknown, block: Uint8Array, h: Header, i: number): ProvenTransaction {
+  const o: JsonObject = new Map()
+  const kind = isObject(v) && v.type !== undefined ? Number(amountOf(l, v.type, 255n)) : TX_LEGACY
+  const layout = TX_LAYOUTS[kind]
+  if (!isObject(v) || layout === undefined) { malformed(l); return { signed: NO_TRANSACTION, price: 0n, json: o } }
+  const parts = layout.map((key) => {
+    const p = encodedPart(l, key, key === "yParity" && v.yParity === undefined ? part(l, v, "v") : part(l, v, key))
+    o.set(key, p.value)
+    return p.rlp
+  })
+  const body = rlpEncodeList(parts)
+  const signed = l.failure !== null ? null : signedFrom(kind === TX_LEGACY ? body : concatBytes([new Uint8Array([kind]), body]))
+  if (signed === null) { malformed(l); return { signed: NO_TRANSACTION, price: 0n, json: o } }
+  const t = signed.tx
+  const base = h.baseFee!
+  const tip = kind >= TX_DYNAMIC_FEE ? t.maxPriorityFee : 0n
+  if (t.maxFee < base || tip > t.maxFee) unproven(l)
+  const room = t.maxFee - base
+  const price = kind >= TX_DYNAMIC_FEE ? base + (tip < room ? tip : room) : t.gasPrice
+  o.set("type", quantity(toBig(kind)))
+  setClaim(l, o, v, "hash", bytesToHex(signed.hash))
+  setClaim(l, o, v, "from", addressHex(signed.sender))
+  setClaim(l, o, v, "blockHash", bytesToHex(block))
+  setClaim(l, o, v, "blockNumber", quantity(h.number))
+  setClaim(l, o, v, "transactionIndex", quantity(toBig(i)))
+  setClaim(l, o, v, "gasPrice", quantity(price))
+  if (kind !== TX_LEGACY) setClaim(l, o, v, "v", String(o.get("yParity")))
+  else if (t.chainId !== null) setClaim(l, o, v, "chainId", quantity(t.chainId))
+  else claim(l, v, "chainId", null)
+  return { signed, price, json: o }
+}
+
+// ---- blocks ----
+interface ProvenBlock { readonly header: Header; readonly hash: Uint8Array; readonly transactions: readonly ProvenTransaction[]; readonly json: JsonObject }
+const BLOCK_FIELDS: readonly string[] = ["hash", "number", "parentHash", "sha3Uncles", "miner", "stateRoot", "transactionsRoot", "receiptsRoot", "logsBloom", "difficulty", "gasLimit", "gasUsed", "timestamp", "extraData", "mixHash", "nonce", "baseFeePerGas"]
+const LATER_FIELDS: readonly string[] = ["withdrawalsRoot", "excessBlobGas", "blobGasUsed", "parentBeaconBlockRoot", "requestsHash"]
+function provenWithdrawals(l: LightNode, v: Record<string, unknown>, root: Uint8Array | null, o: JsonObject): Withdrawal[] | null {
+  if (root === null) { if (v.withdrawals !== undefined) malformed(l); return null }
+  const list = itemsOf(l, part(l, v, "withdrawals"))
+  if (list.length > 16) { malformed(l); return null }
+  const values: JsonObject[] = []
+  const out = list.map((w) => {
+    values.push(copied(l, w, ["index", "validatorIndex", "address", "amount"]))
+    return { index: amountOf(l, part(l, w, "index"), U64_MAX), validator: amountOf(l, part(l, w, "validatorIndex"), U64_MAX), address: bytesToBig(exactBytes(l, part(l, w, "address"), 20)), amount: amountOf(l, part(l, w, "amount"), U64_MAX) }
+  })
+  same(l, root, withdrawalsRoot(out))
+  o.set("withdrawals", values)
+  return out
+}
+/** The block of a proven header; null sets `failure`. */
+function provenBlock(l: LightNode, e: ExecutionHeader, full: boolean): ProvenBlock | null {
+  const hash = e.blockHash
+  const v = l.ask("eth_getBlockByHash", [jsonQuote(bytesToHex(hash)), "true"])
+  if (l.failure !== null) return null
+  if (v === null) { unproven(l); return null }
+  const h = isObject(v) ? strictHeader(v) : null
+  if (h === null || !isObject(v)) { malformed(l); return null }
+  if (h.number !== e.number) unproven(l)
+  same(l, hash, headerHash(h))
+  same(l, hash, exactBytes(l, part(l, v, "hash"), 32))
+  same(l, e.stateRoot, h.stateRoot)
+  same(l, e.receiptsRoot, h.receiptsRoot)
+  const o = copied(l, v, BLOCK_FIELDS)
+  for (const key of LATER_FIELDS) if (v[key] !== undefined) o.set(key, v[key])
+  const list = itemsOf(l, part(l, v, "transactions"))
+  if (toBig(list.length) > h.gasLimit / 16800n) unproven(l)
+  if (l.failure !== null) return null
+  const transactions = list.map((t, i) => provenTransaction(l, t, hash, h, i))
+  if (l.failure !== null) return null
+  const signed = transactions.map((t) => t.signed)
+  same(l, h.transactionsRoot, transactionsRoot(signed))
+  o.set("transactions", transactions.map((t) => full ? t.json : bytesToHex(t.signed.hash)))
+  if (itemsOf(l, part(l, v, "uncles")).length !== 0) unproven(l)
+  same(l, h.ommersHash, EMPTY_OMMERS_HASH)
+  o.set("uncles", [])
+  const withdrawals = provenWithdrawals(l, v, h.withdrawalsRoot, o)
+  if (l.failure !== null) return null
+  setClaim(l, o, v, "size", quantity(toBig(encodeBlock({ header: h, transactions: signed, ommers: [], withdrawals, size: 0 }).length)))
+  return l.failure !== null ? null : { header: h, hash, transactions, json: o }
+}
+
+// ---- receipts ----
+interface ProvenReceipts { readonly receipts: readonly Receipt[]; readonly json: readonly JsonObject[] }
+function provenReceipt(l: LightNode, b: ProvenBlock, i: number, v: unknown, previous: bigint, blobPrice: bigint): Receipt {
+  const s = b.transactions[i]!
+  const t = s.signed.tx
+  const cumulativeGas = amountOf(l, part(l, v, "cumulativeGasUsed"), U64_MAX)
+  if (cumulativeGas < previous || cumulativeGas > b.header.gasUsed || cumulativeGas - previous > t.gasLimit) unproven(l)
+  const status = amountOf(l, part(l, v, "status"), 255n)
+  if (status > 1n || (isObject(v) && v.root !== undefined)) malformed(l)
+  const logs: EvmLog[] = itemsOf(l, part(l, v, "logs")).map((x) => {
+    const topics = itemsOf(l, part(l, x, "topics"))
+    if (topics.length > 4) malformed(l)
+    return { topics: topics.map((y) => bytesToBig(exactBytes(l, y, 32))), address: bytesToBig(exactBytes(l, part(l, x, "address"), 20)), data: exactBytes(l, part(l, x, "data"), -1) }
+  })
+  const bloom = logsBloom(logs)
+  same(l, bloom, exactBytes(l, part(l, v, "logsBloom"), 256))
+  const isBlob = t.type === TX_BLOB
+  if (isBlob && b.header.excessBlobGas === null) unproven(l)
+  return {
+    type: t.type, success: status === 1n, root: null, gasUsed: cumulativeGas - previous, cumulativeGas, bloom, logs, contractAddress: t.to === null ? createAddressOf(s.signed.sender, t.nonce) : null, effectiveGasPrice: s.price,
+    blobGasUsed: isBlob ? toBig(t.blobHashes.length) * GAS_PER_BLOB : 0n, blobGasPrice: isBlob ? blobPrice : 0n, output: EMPTY_BYTES, halt: ""
+  }
+}
+function provenReceiptView(l: LightNode, b: ProvenBlock, i: number, r: Receipt, v: unknown, firstLog: number): JsonObject {
+  const s = b.transactions[i]!.signed
+  const o = copied(l, v, ["status", "logsBloom", "cumulativeGasUsed"])
+  setClaim(l, o, v, "transactionHash", bytesToHex(s.hash))
+  setClaim(l, o, v, "blockHash", bytesToHex(b.hash))
+  setClaim(l, o, v, "blockNumber", quantity(b.header.number))
+  setClaim(l, o, v, "transactionIndex", quantity(toBig(i)))
+  setClaim(l, o, v, "type", quantity(toBig(r.type)))
+  setClaim(l, o, v, "from", addressHex(s.sender))
+  setClaim(l, o, v, "to", optionalAddress(s.tx.to))
+  setClaim(l, o, v, "contractAddress", optionalAddress(r.contractAddress))
+  setClaim(l, o, v, "gasUsed", quantity(r.gasUsed))
+  setClaim(l, o, v, "effectiveGasPrice", quantity(r.effectiveGasPrice))
+  if (r.type === TX_BLOB) {
+    setClaim(l, o, v, "blobGasUsed", quantity(r.blobGasUsed))
+    setClaim(l, o, v, "blobGasPrice", quantity(r.blobGasPrice))
+  } else { claim(l, v, "blobGasUsed", null); claim(l, v, "blobGasPrice", null) }
+  o.set("logs", itemsOf(l, part(l, v, "logs")).map((x, k) => {
+    const entry = copied(l, x, ["address", "topics", "data"])
+    for (const key of ["blockNumber", "blockHash", "transactionIndex", "transactionHash"]) setClaim(l, entry, x, key, String(o.get(key)))
+    setClaim(l, entry, x, "logIndex", quantity(toBig(firstLog + k)))
+    setClaim(l, entry, x, "removed", false)
+    return entry
+  }))
+  return o
+}
+function blobPriceOf(l: LightNode, e: ExecutionHeader): bigint {
+  const hf = executionFork(l, e)
+  return hf < CANCUN ? 0n : blobBaseFee(blobConfigFor(l.config, hf, e.timestamp), e.excessBlobGas)
+}
+/** All receipts of a proven block; null sets `failure`. */
+function provenReceipts(l: LightNode, b: ProvenBlock, e: ExecutionHeader): ProvenReceipts | null {
+  const v = l.ask("eth_getBlockReceipts", [jsonQuote(bytesToHex(b.hash))])
+  if (l.failure !== null) return null
+  const list = itemsOf(l, v)
+  if (list.length !== b.transactions.length) { unproven(l); return null }
+  const receipts: Receipt[] = []
+  const json: JsonObject[] = []
+  const price = blobPriceOf(l, e)
+  let total = 0n
+  let logCount = 0
+  for (let i = 0; i < list.length; i++) {
+    const r = provenReceipt(l, b, i, list[i], total, price)
+    if (l.failure !== null) return null
+    json.push(provenReceiptView(l, b, i, r, list[i], logCount))
+    receipts.push(r)
+    total = r.cumulativeGas
+    logCount += r.logs.length
+  }
+  if (total !== b.header.gasUsed) unproven(l)
+  same(l, b.header.receiptsRoot, orderedTrieRoot(receipts.map((r) => encodeReceipt(r))))
+  same(l, b.header.bloom, orBlooms(receipts.map((r) => r.bloom)))
+  return l.failure !== null ? null : { receipts, json }
+}
+
+// ---- requests ----
+effect function resolveHash(l: LightNode, hash: string): ExecutionHeader!RpcError {
+  const e = headByHash(l, hexToBytesOrNull("0x" + hash)!)
+  try lightFailure(l)
+  return e!
+}
+effect function blockOf(l: LightNode, e: ExecutionHeader, full: boolean): ProvenBlock!RpcError { const b = provenBlock(l, e, full); try lightFailure(l); return b! }
+effect function receiptsOf(l: LightNode, b: ProvenBlock, e: ExecutionHeader): ProvenReceipts!RpcError { const r = provenReceipts(l, b, e); try lightFailure(l); return r! }
+effect function lightBlock(l: LightNode, method: string, params: unknown): unknown!RpcError {
+  const wantReceipts = method === "eth_getBlockReceipts"
+  const p = try exactParams(params, wantReceipts ? 1 : 2)
+  if (!wantReceipts && typeof p[1] !== "boolean") throw rpcFailure("InvalidParams")
+  const hashed = method === "eth_getBlockByHash" || (wantReceipts && isHashText(p[0]))
+  const selector = hashed ? try asHash(p[0]) : try lightSelector(p[0])
+  try mustBeReady(l)
+  const e = hashed ? try resolveHash(l, selector) : try resolveHead(l, selector)
+  const b = try blockOf(l, e, p[1] === true)
+  if (!wantReceipts) return b.json
+  const r = try receiptsOf(l, b, e)
+  return r.json
+}
+/** The endpoint says where a transaction is; the block then proves it. */
+effect function lightTransaction(l: LightNode, method: string, params: unknown): unknown!RpcError {
+  const p = try exactParams(params, 1)
+  const id = try asHash(p[0])
+  const wantReceipt = method === "eth_getTransactionReceipt"
+  const hash = hexToBytesOrNull("0x" + id)!
+  try mustBeReady(l)
+  const hint = l.ask(method, ['"0x' + id + '"'])
+  if (hint === null) unproven(l)
+  try lightFailure(l)
+  same(l, hash, exactBytes(l, part(l, hint, wantReceipt ? "transactionHash" : "hash"), 32))
+  const inBlock = part(l, hint, "blockHash")
+  try lightFailure(l)
+  if (inBlock === null) throw rpcFailure("ModeUnsupported")
+  const number = amountOf(l, part(l, hint, "blockNumber"), U64_MAX)
+  try lightFailure(l)
+  const e = try resolveHead(l, quantity(number))
+  same(l, e.blockHash, exactBytes(l, inBlock, 32))
+  try lightFailure(l)
+  const b = try blockOf(l, e, !wantReceipt)
+  const at = amountOf(l, part(l, hint, "transactionIndex"), U64_MAX)
+  try lightFailure(l)
+  const t = at < toBig(b.transactions.length) ? b.transactions[Number(at)] : undefined
+  if (t === undefined || !bytesEqual(t.signed.hash, hash)) throw rpcFailure("ProofVerifyFailed")
+  if (!wantReceipt) return t.json
+  const r = try receiptsOf(l, b, e)
+  return r.json[Number(at)]
+}
+interface LightLogFilter { readonly addresses: readonly bigint[]; readonly topics: readonly (readonly bigint[] | null)[] }
+/** Whether a block's bloom allows a match. */
+function mayMatch(bloom: Uint8Array, q: LightLogFilter): boolean {
+  if (bloom.every((x) => x === 0)) return false
+  if (q.addresses.length > 0 && !q.addresses.some((a) => bloomContains(bloom, bigToBytes(a, 20)))) return false
+  return q.topics.every((want) => want === null || want.length === 0 || want.some((t) => bloomContains(bloom, bigToBytes(t, 32))))
+}
+effect function appendLogs(l: LightNode, e: ExecutionHeader, q: LightLogFilter, out: JsonObject[]): void!RpcError {
+  if (!mayMatch(e.bloom, q)) return
+  const b = try blockOf(l, e, false)
+  const r = try receiptsOf(l, b, e)
+  r.receipts.forEach((x, i) => {
+    const entries = r.json[i]!.get("logs") as JsonObject[]
+    x.logs.forEach((entry, k) => { if (logMatches(q, entry)) out.push(entries[k]!) })
+  })
+  if (out.length > MAX_LOG_RESULTS) throw rpcFailure("InvalidParams")
+}
+effect function lightLogs(l: LightNode, params: unknown): unknown!RpcError {
+  const p = try exactParams(params, 1)
+  const o = try asObject(p[0])
+  for (const key of Object.keys(o)) if (!["blockHash", "fromBlock", "toBlock", "address", "topics"].includes(key)) throw rpcFailure("InvalidParams")
+  const addresses = o.address === undefined ? [] : try parseLogAddresses(o.address)
+  const topics = o.topics === undefined ? [] : try parseLogTopics(o.topics)
+  const out: JsonObject[] = []
+  if (o.blockHash !== undefined) {
+    if (o.fromBlock !== undefined || o.toBlock !== undefined) throw rpcFailure("InvalidParams")
+    const hash = try asHash(o.blockHash)
+    try mustBeReady(l)
+    const e = try resolveHash(l, hash)
+    try appendLogs(l, e, { addresses, topics }, out)
+    return out
+  }
+  const from = try lightSelector(o.fromBlock === undefined ? "latest" : o.fromBlock)
+  const through = try lightSelector(o.toBlock === undefined ? "latest" : o.toBlock)
+  try mustBeReady(l)
+  let e = try resolveHead(l, from)
+  const last = try resolveHead(l, through)
+  if (last.number < e.number || last.number - e.number >= LIGHT_LOG_RANGE) throw rpcFailure("InvalidParams")
+  for (;;) {
+    try appendLogs(l, e, { addresses, topics }, out)
+    if (e.number === last.number) break
+    const next = try resolveHead(l, quantity(e.number + 1n))
+    if (!bytesEqual(next.parentHash, e.blockHash)) throw rpcFailure("ProofVerifyFailed")
+    e = next
+  }
+  if (!bytesEqual(e.blockHash, last.blockHash)) throw rpcFailure("ProofVerifyFailed")
+  return out
+}
+
+// ---- fees ----
+effect function lightFee(l: LightNode, method: string, params: unknown): unknown!RpcError {
+  try noParams(params)
+  try mustBeReady(l)
+  const e = l.latest().execution
+  if (method === "eth_blobBaseFee") return quantity(blobPriceOf(l, e))
+  const hint = amountOf(l, l.ask("eth_maxPriorityFeePerGas", []), U256_MAX)
+  try lightFailure(l)
+  const tip = hint < LIGHT_PRIORITY_FEE ? hint : LIGHT_PRIORITY_FEE
+  return quantity(method === "eth_gasPrice" ? e.baseFee + tip : tip)
+}
+effect function lightPercentiles(v: unknown): number[]!RpcError {
+  const list = try asList(v)
+  if (list.length > 100) throw rpcFailure("InvalidParams")
+  const out: number[] = []
+  for (const x of list) {
+    const q = typeof x === "bigint" ? Number(x) : x
+    if (typeof q !== "number" || !(q >= (out.length === 0 ? 0 : out[out.length - 1]!)) || !(q <= 100)) throw rpcFailure("InvalidParams")
+    out.push(q)
+  }
+  return out
+}
+effect function rewardsOf(l: LightNode, e: ExecutionHeader, percentiles: readonly number[]): string[]!RpcError {
+  if (percentiles.length === 0) return []
+  const b = try blockOf(l, e, false)
+  const r = try receiptsOf(l, b, e)
+  return rewardRow(r.receipts, e.baseFee, percentiles)
+}
+effect function lightFeeHistory(l: LightNode, params: unknown): unknown!RpcError {
+  const p = try paramItems(params)
+  if (p.length < 2 || p.length > 3) throw rpcFailure("InvalidParams")
+  const wanted = asU64(p[0]) catch (_e) => 0n
+  if (wanted === 0n) throw rpcFailure("InvalidParams")
+  const percentiles = p.length === 3 ? try lightPercentiles(p[2]) : null
+  const selector = try lightSelector(p[1])
+  try mustBeReady(l)
+  const newest = try resolveHead(l, selector)
+  const most = newest.number + 1n < LIGHT_FEE_BLOCKS ? newest.number + 1n : LIGHT_FEE_BLOCKS
+  const count = Number(wanted < most ? wanted : most)
+  const line = [newest]
+  while (line.length < count) {
+    const child = line[0]!
+    const h = headerByHash(l, child.parentHash, child.number - 1n)
+    try lightFailure(l)
+    line.unshift(asExecution(h!, child.parentHash))
+  }
+  const rewards: string[][] = []
+  if (percentiles !== null) for (const e of line) { const row = try rewardsOf(l, e, percentiles); rewards.push(row) }
+  const time = newest.timestamp + LIGHT_SLOT_S
+  const child = blobConfigFor(l.config, resolveHardfork(l.config, newest.number + 1n, time), time)
+  const nextBlob = executionFork(l, newest) < CANCUN ? 0n
+    : blobBaseFee(child, calcExcessBlobGas(resolveHardfork(l.config, newest.number + 1n, time), child, newest.excessBlobGas, newest.blobGasUsed, newest.baseFee))
+  const o: JsonObject = new Map<string, unknown>([
+    ["oldestBlock", quantity(line[0]!.number)], ["baseFeePerGas", [...line.map((e) => quantity(e.baseFee)), quantity(nextBaseFeeOf(newest.baseFee, newest.gasUsed, newest.gasLimit))]],
+    ["gasUsedRatio", line.map((e) => e.gasLimit === 0n ? 0 : Number(e.gasUsed) / Number(e.gasLimit))], ["baseFeePerBlobGas", [...line.map((e) => quantity(blobPriceOf(l, e))), quantity(nextBlob)]],
+    ["blobGasUsedRatio", line.map((e) => {
+      const hf = executionFork(l, e)
+      const room = hf < CANCUN ? 0n : blobConfigFor(l.config, hf, e.timestamp).max * GAS_PER_BLOB
+      return room === 0n ? 0 : Number(e.blobGasUsed) / Number(room)
+    })]
+  ])
+  if (percentiles !== null) o.set("reward", rewards)
+  return o
+}
+/** Checks a signed transaction, passes it on and compares the hash that comes back. */
+effect function relayTransaction(l: LightNode, params: unknown): unknown!RpcError {
+  const p = try exactParams(params, 1)
+  const raw = try asData(p[0])
+  const envelope = unwrapBlobEnvelope(raw) catch (_e) => EMPTY_BYTES
+  const signed = signedFrom(envelope)
+  if (signed === null || (signed.tx.chainId !== null && signed.tx.chainId !== l.options.network.chainId)) throw rpcFailure("InvalidParams")
+  try mustBeReady(l)
+  const e = l.latest().execution
+  const fault = try relayFault(raw, signed.tx, executionFork(l, e), l.options.network.chainId)
+  if (fault !== "") throw rpcFailure("InvalidParams")
+  const answer = l.ask("eth_sendRawTransaction", ['"' + bytesToHex(raw) + '"'])
+  try lightFailure(l)
+  same(l, signed.hash, exactBytes(l, answer, 32))
+  try lightFailure(l)
+  return bytesToHex(signed.hash)
+}
+
+// ---- feeds: src/light_subscriptions.zig ----
+const MAX_FEED_BLOCKS = 32
+const FEED_OMITS: readonly string[] = ["transactions", "uncles", "size", "withdrawals"]
+/** Runs `read` against each endpoint in turn until one answer holds. */
+function acrossEndpoints<T>(l: LightNode, read: () => T | null): T | null {
+  const most = l.options.executions.length
+  for (let attempt = 1; ; attempt++) {
+    l.failure = null
+    const found = read()
+    const why = l.failure as string | null
+    l.failure = null
+    if (why === null) return found
+    if (attempt >= most) { writeError("light subscription stopped error=" + why); return null }
+    nextExecution(l, why)
+  }
+}
+function publishLightBlock(l: LightNode, hub: SubscriptionHub, e: ExecutionHeader): boolean | null {
+  const heads = hub.wantsHeads()
+  const logs = hub.wantsLogs((q) => mayMatch(e.bloom, q))
+  if (!heads && !logs) return true
+  const b = provenBlock(l, e, false)
+  const r = b !== null && logs ? provenReceipts(l, b, e) : null
+  if (b === null || l.failure !== null) return null
+  if (heads) hub.publishHead(jsonText(new Map([...b.json].filter(([key]) => !FEED_OMITS.includes(key)))))
+  if (r !== null) r.receipts.forEach((x, i) => {
+    const entries = r.json[i]!.get("logs") as JsonObject[]
+    x.logs.forEach((entry, k) => hub.publishLog((q) => logMatches(q, entry), jsonText(entries[k])))
+  })
+  return true
+}
+/** Sends every block between the old and the new head, oldest first. */
+export function publishAdvance(l: LightNode, hub: SubscriptionHub, from: ExecutionHeader, to: ExecutionHeader): void {
+  if (!hub.wantsHeads() && !hub.wantsLogs(() => true)) return
+  const line = [to]
+  while (line.length < MAX_FEED_BLOCKS && line[0]!.number > from.number + 1n) {
+    const child = line[0]!
+    const h = acrossEndpoints(l, () => headerByHash(l, child.parentHash, child.number - 1n))
+    if (h === null) break
+    line.unshift(asExecution(h, child.parentHash))
+  }
+  for (const e of line) acrossEndpoints(l, () => publishLightBlock(l, hub, e))
+}
+
+const LIGHT_READS: readonly string[] = ["eth_getBalance", "eth_getCode", "eth_getStorageAt", "eth_getTransactionCount"]
+const LIGHT_CALLS: readonly string[] = ["eth_call", "eth_estimateGas", "eth_createAccessList"]
+const LIGHT_BLOCKS: readonly string[] = ["eth_getBlockByNumber", "eth_getBlockByHash", "eth_getBlockReceipts"]
+const LIGHT_FEES: readonly string[] = ["eth_gasPrice", "eth_maxPriorityFeePerGas", "eth_blobBaseFee"]
+effect function lightOnce(l: LightNode, method: string, params: unknown): unknown!RpcError {
+  if (method === "zevm_lightSyncStatus") { try noParams(params); return lightStatus(l) }
+  if (method === "eth_chainId") { try noParams(params); return quantity(l.options.network.chainId) }
+  if (method === "eth_blockNumber") { try noParams(params); try mustBeReady(l); return quantity(l.latest().execution.number) }
+  if (LIGHT_READS.includes(method)) return try lightRead(l, method, params)
+  if (LIGHT_CALLS.includes(method)) return try lightCall(l, method, params)
+  if (LIGHT_BLOCKS.includes(method)) return try lightBlock(l, method, params)
+  if (LIGHT_FEES.includes(method)) return try lightFee(l, method, params)
+  if (method === "eth_getTransactionByHash" || method === "eth_getTransactionReceipt") return try lightTransaction(l, method, params)
+  if (method === "eth_getLogs") return try lightLogs(l, params)
+  if (method === "eth_feeHistory") return try lightFeeHistory(l, params)
+  if (method === "eth_sendRawTransaction") return try relayTransaction(l, params)
+  throw rpcFailure("ModeUnsupported")
+}
+const ENDPOINT_FAILURES: readonly string[] = ["UpstreamRpcFailed", "InvalidUpstreamRpcResponse", "MalformedProof", "ProofVerifyFailed"]
+function nextExecution(l: LightNode, why: string): void {
+  l.activeExecution = (l.activeExecution + 1) % l.options.executions.length
+  writeError("execution endpoint failover error=" + why + " to_index=" + String(l.activeExecution))
+}
+/** Answers a request; a failed or false answer of one endpoint is asked again of the next. */
+export effect function lightMethod(l: LightNode, method: string, params: unknown): unknown!RpcError {
+  // A relay may have succeeded even when its answer was lost, so it is never sent twice.
+  const most = method === "eth_sendRawTransaction" ? 1 : l.options.executions.length
+  for (let attempt = 1; ; attempt++) {
+    l.failure = null
+    let thrown: RpcError | null = null
+    const result = lightOnce(l, method, params) catch (e) => { thrown = e; return null }
+    if (thrown === null) return result
+    const why = thrown as RpcError
+    if (attempt >= most || !ENDPOINT_FAILURES.includes(why.reason)) throw why
+    nextExecution(l, why.reason)
+  }
+}

@@ -1,0 +1,366 @@
+// eth_simulateV1: src/rpc/handlers/simulation.zig, `handleEthSimulateV1`.
+import { type EvmBlock, type EvmLog } from "./evm_interface.vibe"
+import { type DevNode } from "./node.vibe"
+import { type BalanceChange, type WorldState } from "./state.vibe"
+import { type CallRequest, type PrecompileMoves, type SelectBlock, applyStateOverrides, contextAt, movedPrecompiles, parseCallRequest } from "./simulate.vibe"
+import { type Block, BEACON_ROOTS_ADDRESS, HISTORY_STORAGE_ADDRESS, applyBlockRewards, collectRequests, encodeBlock, encodeReceipt, orBlooms, requestsHashOf, systemCall, transactionsRoot } from "./block.vibe"
+import { type Receipt, type TxOptions, STRICT_OPTIONS, processTransaction } from "./processor.vibe"
+import { type SignedTransaction, type Transaction, BLANK_TRANSACTION, TX_BLOB, TX_DYNAMIC_FEE, TX_LEGACY, encodeTransaction } from "./transaction.vibe"
+import { type Header, EMPTY_OMMERS_HASH, ZERO_HASH, ZERO_NONCE, expectedBaseFee, headerHash } from "./header.vibe"
+import { blobBaseFee, blobConfigFor, calcExcessBlobGas } from "./blob_fee.vibe"
+import { EMPTY_TRIE_ROOT, StateTrie, orderedTrieRoot } from "./trie.vibe"
+import { CANCUN, GAS_PER_BLOB, LONDON, MERGE, PRAGUE, SHANGHAI } from "./fork.vibe"
+import { headerFields } from "./views.vibe"
+import { revertText } from "./trace.vibe"
+import { keccakBytes } from "./crypto.vibe"
+import { EMPTY_BYTES, U256_MAX, U64_MAX, addressHex, bigToBytes, bytesToBig, bytesToHex, hash32, quantity } from "./bytes.vibe"
+import { type JsonObject, RpcError, asAddress, asBool, asHash, asList, asObject, asU256, asU64, isHashText, optionalAddress, paramItems, rpcFailure, rpcFailureWith } from "./rpc_values.vibe"
+import { toBig } from "./platform.ts"
+
+const REQUEST_GAS_CAP = 50000000n
+const MAX_SIMULATED_BLOCKS = 256
+const SIMULATED_BLOCK_TIME = 12n
+const TRANSFER_LOG_ADDRESS = 0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeen
+const TRANSFER_TOPIC = 0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3efn
+
+interface SimulateOptions { readonly transfers: boolean; readonly validation: boolean; readonly fullTransactions: boolean }
+export interface Overrides { number: bigint | null; time: bigint | null; gasLimit: bigint | null; coinbase: bigint | null; prevRandao: bigint | null; baseFee: bigint | null; blobBaseFee: bigint | null }
+interface Transfer { readonly from: bigint; readonly to: bigint; readonly value: bigint }
+interface SimulatedCall { readonly signed: SignedTransaction; readonly receipt: Receipt; readonly transfers: readonly Transfer[] }
+/** What carries over from block to block of one request. */
+interface Session {
+  readonly node: DevNode
+  readonly state: WorldState
+  readonly trie: StateTrie
+  readonly options: SimulateOptions
+  readonly moves: PrecompileMoves
+  readonly nonces: Map<bigint, bigint>
+  readonly blocks: JsonObject[]
+  parent: Header
+  parentHash: Uint8Array
+  /** The context the next block starts from. */
+  next: EvmBlock
+  gasLeft: bigint
+}
+
+effect function flagOption(o: Record<string, unknown>, k: string): boolean!RpcError {
+  if (o[k] === undefined) return false
+  return try asBool(o[k])
+}
+export effect function blockOverrides(v: unknown): Overrides!RpcError {
+  const out: Overrides = { number: null, time: null, gasLimit: null, coinbase: null, prevRandao: null, baseFee: null, blobBaseFee: null }
+  if (v === undefined) return out
+  const o = try asObject(v)
+  for (const k of Object.keys(o)) {
+    const f = o[k]
+    if (k === "number") out.number = try asU64(f)
+    else if (k === "time" || k === "timestamp") out.time = try asU64(f)
+    else if (k === "gasLimit") out.gasLimit = try asU64(f)
+    else if (k === "feeRecipient") out.coinbase = try asAddress(f)
+    else if (k === "baseFeePerGas") out.baseFee = try asU256(f)
+    else if (k === "blobBaseFee") out.blobBaseFee = try asU256(f)
+    else if (k === "prevRandao") {
+      if (isHashText(f)) { const h = try asHash(f); out.prevRandao = toBig("0x" + h) }
+      else out.prevRandao = try asU256(f)
+    } else if (k === "withdrawals") try asList(f)
+    else throw rpcFailure("InvalidParams")
+  }
+  return out
+}
+
+/** `nextSimulatedBlockContext`. */
+effect function nextContext(s: Session, ctx: EvmBlock): EvmBlock!RpcError {
+  const p = s.parent
+  if (p.number === U64_MAX || p.timestamp > U64_MAX - SIMULATED_BLOCK_TIME) throw rpcFailure("Overflow")
+  const number = p.number + 1n
+  const timestamp = p.timestamp + SIMULATED_BLOCK_TIME
+  let baseFee = 0n
+  if (s.options.validation) baseFee = expectedBaseFee(p) catch (_e) => ctx.baseFee
+  return { ...ctx, number, timestamp, gasLimit: p.gasLimit, baseFee, difficulty: s.node.forkAtBlock(number, timestamp) < MERGE ? p.difficulty : 0n, prevRandao: 0n }
+}
+
+/** The nonce of the next call from `from`: tracked over the whole request, whatever the state says. */
+effect function takeNonce(s: Session, from: bigint, given: bigint | null): bigint!RpcError {
+  const tracked = s.nonces.get(from)
+  const expected = tracked === undefined ? s.state.getNonce(from) : tracked
+  const nonce = given === null ? expected : given
+  if (s.options.validation && nonce !== expected) throw rpcFailureWith(-32602, "Invalid params")
+  if (nonce === U64_MAX && s.options.validation) throw rpcFailureWith(-32603, "nonce has max value")
+  s.nonces.set(from, nonce === U64_MAX ? 0n : nonce + 1n)
+  return nonce
+}
+/** An unsigned envelope: every signature field is zero, and `v` of a legacy one says which chain it is for. */
+effect function buildTransaction(s: Session, r: CallRequest, block: EvmBlock, gas: bigint): SignedTransaction!RpcError {
+  const nonce = try takeNonce(s, r.from, r.nonce)
+  const type = r.type !== null ? Number(r.type) : r.blobHashes.length !== 0 ? TX_BLOB : TX_DYNAMIC_FEE
+  const own = s.node.chainId
+  if (r.chainId !== null && r.chainId !== own) throw rpcFailureWith(-32000, "chainId does not match node's (have=" + String(r.chainId) + ", want=" + String(own) + ")")
+  if (type > TX_BLOB || (type === TX_BLOB && r.to === null)) throw rpcFailure("InvalidParams")
+  const chainId = type === TX_LEGACY || r.chainId !== null ? r.chainId : own
+  if (type === TX_LEGACY && chainId !== null && chainId * 2n + 35n > U64_MAX) throw rpcFailure("InvalidParams")
+  const maxFee = r.maxFee !== null ? r.maxFee : r.gasPrice !== null ? r.gasPrice : 0n
+  const tip = r.priorityFee === null ? 0n : r.priorityFee
+  const capped = block.baseFee + tip > U256_MAX ? U256_MAX : block.baseFee + tip
+  const gasPrice = type < TX_DYNAMIC_FEE ? (r.gasPrice === null ? maxFee : r.gasPrice) : maxFee < capped ? maxFee : capped
+  const v = type !== TX_LEGACY ? 0n : chainId === null ? 27n : chainId * 2n + 35n
+  const plain = type < TX_DYNAMIC_FEE
+  const tx: Transaction = {
+    ...BLANK_TRANSACTION, type, chainId, nonce, gasPrice, maxFee: plain ? gasPrice : maxFee, maxPriorityFee: plain ? gasPrice : tip, gasLimit: gas, to: r.to, value: r.value, data: r.data,
+    accessList: r.accessList, maxBlobFee: type === TX_BLOB && r.maxBlobFee !== null ? r.maxBlobFee : 0n, blobHashes: r.blobHashes, v
+  }
+  const raw = encodeTransaction(tx)
+  return { tx, raw, hash: keccakBytes(raw), sender: r.from }
+}
+
+const SIMULATION_FAILURES: ReadonlyMap<string, readonly [number, string]> = new Map<string, readonly [number, string]>([
+  ["IntrinsicGasExceedsLimit", [-38013, "intrinsic gas too low"]], ["TransactionGasLimitExceeded", [-32000, "transaction gas limit exceeds Osaka cap (16777216)"]],
+  ["BlockGasLimitExceeded", [-38015, "block gas limit exceeded"]], ["InsufficientBalance", [-38014, "insufficient funds"]],
+  ["GasPriceBelowBaseFee", [-38012, "err: max fee per gas less than block base fee"]], ["TipExceedsFeeCap", [-32602, "Invalid params"]], ["NonceMismatch", [-32602, "Invalid params"]]
+])
+function processingFailure(reason: string): RpcError {
+  const known = SIMULATION_FAILURES.get(reason)
+  return known === undefined ? rpcFailureWith(-32000, "execution failed") : rpcFailureWith(known[0], known[1])
+}
+
+/** Pairs each debit with the equal credit next to it; a debit without one left the account for good. */
+function transfersOf(changes: readonly BalanceChange[]): Transfer[] {
+  const out: Transfer[] = []
+  let open: { readonly address: bigint; readonly amount: bigint } | null = null
+  for (const c of changes) {
+    const amount = c.after - c.before
+    if (amount === 0n) continue
+    if (open !== null && open.amount === -amount) {
+      out.push(amount > 0n ? { from: open.address, to: c.address, value: amount } : { from: c.address, to: open.address, value: -amount })
+      open = null
+      continue
+    }
+    if (open !== null && open.amount < 0n) out.push({ from: open.address, to: 0n, value: -open.amount })
+    open = { address: c.address, amount }
+  }
+  if (open !== null && open.amount < 0n) out.push({ from: open.address, to: 0n, value: -open.amount })
+  return out
+}
+
+effect function runCalls(s: Session, calls: readonly unknown[], block: EvmBlock, hf: number, maxBlobGas: bigint): SimulatedCall[]!RpcError {
+  const done: SimulatedCall[] = []
+  let used = 0n
+  let blobGas = 0n
+  const moved = movedPrecompiles(s.moves)
+  for (const value of calls) {
+    const r = try parseCallRequest(value)
+    const room = used >= block.gasLimit ? 0n : block.gasLimit - used
+    const wanted = r.gas !== null ? r.gas : s.gasLeft < room ? s.gasLeft : room
+    if (wanted > room) throw rpcFailureWith(-38015, "block gas limit exceeded")
+    if (s.gasLeft === 0n) throw rpcFailureWith(-38015, "request gas cap exceeded (50000000)")
+    const signed = try buildTransaction(s, r, block, wanted < s.gasLeft ? wanted : s.gasLeft)
+    const changes: BalanceChange[] = []
+    const loose = !s.options.validation
+    const options: TxOptions = { ...STRICT_OPTIONS, skipSenderCheck: true, skipNonce: true, skipFees: loose, skipGasCap: loose, movedPrecompiles: moved, balances: changes }
+    const receipt = processTransaction(s.state, s.node.chain.evm, signed.tx, signed.sender, block, hf, options, used) catch effect (e) => { throw processingFailure(e.reason) }
+    used += receipt.gasUsed
+    if (used > block.gasLimit) throw rpcFailureWith(-38015, "block gas limit exceeded")
+    blobGas += receipt.blobGasUsed
+    if (s.options.validation && blobGas > maxBlobGas) throw rpcFailureWith(-38015, "block blob gas limit exceeded")
+    s.gasLeft = s.gasLeft > receipt.gasUsed ? s.gasLeft - receipt.gasUsed : 0n
+    done.push({ signed, receipt, transfers: s.options.transfers && receipt.success ? transfersOf(changes) : [] })
+  }
+  return done
+}
+
+/** `simulateBlock` and `appendSimulatedBlock`. */
+effect function appendBlock(s: Session, given: EvmBlock, blobFee: bigint | null, overrides: unknown, calls: readonly unknown[]): void!RpcError {
+  const n = s.node
+  const config = n.chain.config
+  const evm = n.chain.evm
+  const hf = n.forkAtBlock(given.number, given.timestamp)
+  const blobs = blobConfigFor(config, hf, given.timestamp)
+  const p = s.parent
+  const counted = n.forkAtBlock(p.number, p.timestamp) >= CANCUN
+  const excess = calcExcessBlobGas(hf, blobs, counted && p.excessBlobGas !== null ? p.excessBlobGas : 0n, counted && p.blobGasUsed !== null ? p.blobGasUsed : 0n, p.baseFee === null ? 0n : p.baseFee)
+  const block: EvmBlock = { ...given, blobBaseFee: blobFee !== null ? blobFee : blobBaseFee(blobs, excess) }
+  if (overrides !== undefined) try applyStateOverrides(s.state, overrides, s.moves, hf)
+  if (hf >= CANCUN) systemCall(s.state, evm, block, hf, BEACON_ROOTS_ADDRESS, ZERO_HASH)
+  if (hf >= PRAGUE) systemCall(s.state, evm, block, hf, HISTORY_STORAGE_ADDRESS, s.parentHash)
+  const done = try runCalls(s, calls, block, hf, blobs.max * GAS_PER_BLOB)
+  const receipts = done.map((c) => c.receipt)
+  let requestsHash: Uint8Array | null = null
+  if (hf >= PRAGUE) {
+    const requests = collectRequests(s.state, evm, block, hf, receipts, config, n.chain.requireSystemContracts) catch effect (e) => { throw rpcFailure(e.reason) }
+    requestsHash = requestsHashOf(requests)
+  }
+  if (hf < MERGE) applyBlockRewards(s.state, block.coinbase, [], block.number, hf)
+  const transactions = done.map((c) => c.signed)
+  let gasUsed = 0n
+  let blobGasUsed = 0n
+  for (const r of receipts) { gasUsed += r.gasUsed; blobGasUsed += r.blobGasUsed }
+  const header: Header = {
+    parentHash: s.parentHash, ommersHash: EMPTY_OMMERS_HASH, coinbase: block.coinbase, stateRoot: s.trie.root(), transactionsRoot: transactionsRoot(transactions),
+    receiptsRoot: orderedTrieRoot(receipts.map((r) => encodeReceipt(r))), bloom: orBlooms(receipts.map((r) => r.bloom)), difficulty: block.difficulty, number: block.number, gasLimit: block.gasLimit,
+    gasUsed, timestamp: block.timestamp, extraData: EMPTY_BYTES, mixHash: bigToBytes(block.prevRandao, 32), nonce: ZERO_NONCE, baseFee: hf >= LONDON ? block.baseFee : null,
+    withdrawalsRoot: hf >= SHANGHAI ? EMPTY_TRIE_ROOT : null, blobGasUsed: hf >= CANCUN ? blobGasUsed : null, excessBlobGas: hf >= CANCUN ? excess : null,
+    parentBeaconRoot: hf >= CANCUN ? ZERO_HASH : null, requestsHash
+  }
+  const hash = headerHash(header)
+  const body: Block = { header, transactions, ommers: [], withdrawals: hf >= SHANGHAI ? [] : null, size: 0 }
+  s.blocks.push(simulatedView(header, hash, encodeBlock(body).length, done, s.options))
+  const known = s.state.hashOfBlock
+  const word = bytesToBig(hash)
+  s.state.hashOfBlock = (k) => k === header.number ? word : known(k)
+  s.parent = header
+  s.parentHash = hash
+  s.next = try nextContext(s, block)
+}
+
+function simulatedView(h: Header, hash: Uint8Array, size: number, done: readonly SimulatedCall[], options: SimulateOptions): JsonObject {
+  const o: JsonObject = new Map()
+  o.set("hash", bytesToHex(hash))
+  const f: JsonObject = new Map()
+  headerFields(f, h)
+  f.set("difficulty", quantity(h.difficulty))
+  if (h.parentBeaconRoot !== null) f.set("parentBeaconBlockRoot", bytesToHex(h.parentBeaconRoot))
+  for (const k of ["parentHash", "sha3Uncles", "miner", "stateRoot", "transactionsRoot", "receiptsRoot", "logsBloom", "difficulty", "number", "parentBeaconBlockRoot", "gasLimit", "gasUsed", "timestamp", "extraData", "mixHash", "nonce"]) o.set(k, f.get(k))
+  if (h.baseFee !== null) o.set("baseFeePerGas", quantity(h.baseFee))
+  if (h.blobGasUsed !== null) o.set("blobGasUsed", quantity(h.blobGasUsed))
+  if (h.excessBlobGas !== null) o.set("excessBlobGas", quantity(h.excessBlobGas))
+  if (h.requestsHash !== null) o.set("requestsHash", bytesToHex(h.requestsHash))
+  o.set("size", quantity(toBig(size)))
+  o.set("transactions", done.map((c, i) => options.fullTransactions ? simulatedTransactionView(c.signed, i, h, hash) : bytesToHex(c.signed.hash)))
+  o.set("uncles", [])
+  if (h.withdrawalsRoot !== null) {
+    o.set("withdrawals", [])
+    o.set("withdrawalsRoot", bytesToHex(h.withdrawalsRoot))
+  }
+  let index = 0
+  o.set("calls", done.map((c, i) => {
+    const shown = callView(c, i, h, hash, index, options)
+    index = shown.next
+    return shown.view
+  }))
+  return o
+}
+function simulatedTransactionView(s: SignedTransaction, i: number, h: Header, hash: Uint8Array): JsonObject {
+  const t = s.tx
+  const o: JsonObject = new Map()
+  o.set("blockHash", bytesToHex(hash))
+  o.set("blockNumber", quantity(h.number))
+  o.set("from", addressHex(s.sender))
+  o.set("gas", quantity(t.gasLimit))
+  o.set("gasPrice", quantity(t.gasPrice))
+  if (t.type >= TX_DYNAMIC_FEE) {
+    o.set("maxFeePerGas", quantity(t.maxFee))
+    o.set("maxPriorityFeePerGas", quantity(t.maxPriorityFee))
+  }
+  if (t.type === TX_BLOB) o.set("maxFeePerBlobGas", quantity(t.maxBlobFee))
+  o.set("hash", bytesToHex(s.hash))
+  o.set("input", bytesToHex(t.data))
+  o.set("nonce", quantity(t.nonce))
+  o.set("to", optionalAddress(t.to))
+  o.set("transactionIndex", quantity(toBig(i)))
+  o.set("value", quantity(t.value))
+  o.set("type", quantity(toBig(t.type)))
+  o.set("accessList", t.accessList.map((e) => new Map<string, unknown>([["address", addressHex(e.address)], ["storageKeys", e.slots.map((k) => hash32(k))]])))
+  if (t.chainId !== null) o.set("chainId", quantity(t.chainId))
+  if (t.blobHashes.length !== 0) o.set("blobVersionedHashes", t.blobHashes.map((b) => hash32(b)))
+  for (const k of ["v", "r", "s"]) o.set(k, "0x0")
+  if (t.type !== TX_LEGACY) o.set("yParity", "0x0")
+  return o
+}
+function callView(c: SimulatedCall, i: number, h: Header, hash: Uint8Array, first: number, options: SimulateOptions): { readonly view: JsonObject, readonly next: number } {
+  const r = c.receipt
+  const t = c.signed.tx
+  const id = bytesToHex(c.signed.hash)
+  const logs: JsonObject[] = []
+  const real = (l: EvmLog): void => {
+    logs.push(new Map<string, unknown>([
+      ["address", addressHex(l.address)], ["topics", l.topics.map((x) => hash32(x))], ["data", bytesToHex(l.data)], ["blockNumber", quantity(h.number)], ["transactionHash", id],
+      ["transactionIndex", quantity(toBig(i))], ["blockHash", bytesToHex(hash)], ["logIndex", quantity(toBig(first + logs.length))], ["removed", false]
+    ]))
+  }
+  const synthetic = (x: Transfer): void => {
+    logs.push(new Map<string, unknown>([
+      ["address", addressHex(TRANSFER_LOG_ADDRESS)], ["blockHash", bytesToHex(hash)], ["blockNumber", quantity(h.number)], ["data", hash32(x.value)], ["logIndex", quantity(toBig(first + logs.length))], ["removed", false],
+      ["topics", [hash32(TRANSFER_TOPIC), hash32(x.from), hash32(x.to)]], ["transactionHash", id], ["transactionIndex", quantity(toBig(i))]
+    ]))
+  }
+  for (const l of r.logs) real(l)
+  if (options.transfers && r.success) {
+    for (const x of c.transfers) synthetic(x)
+    if (c.transfers.length === 0 && t.value > 0n && t.to !== null) synthetic({ from: c.signed.sender, to: t.to, value: t.value })
+  }
+  const next = first + logs.length + (options.transfers && !r.success && t.value > 0n ? 1 : 0)
+  const o: JsonObject = new Map()
+  o.set("returnData", bytesToHex(r.success ? r.output : EMPTY_BYTES))
+  o.set("logs", logs)
+  o.set("gasUsed", quantity(r.gasUsed))
+  o.set("maxUsedGas", quantity(r.gasUsed))
+  o.set("status", r.success ? "0x1" : "0x0")
+  if (!r.success) {
+    const failure: JsonObject = new Map()
+    if (r.output.length === 0 && r.gasUsed >= t.gasLimit) {
+      failure.set("message", "out of gas")
+      failure.set("code", -32015)
+    } else {
+      const reason = revertText(r.output)
+      failure.set("message", reason === null ? "execution reverted" : "execution reverted: " + reason)
+      failure.set("code", 3)
+      failure.set("data", bytesToHex(r.output))
+    }
+    o.set("error", failure)
+  }
+  return { view: o, next }
+}
+
+effect function simulateBlocks(s: Session, requests: readonly unknown[]): void!RpcError {
+  for (const value of requests) {
+    const q = try asObject(value)
+    const o = try blockOverrides(q.blockOverrides)
+    const target = o.number === null ? s.next.number : o.number
+    const gap = target > s.next.number ? target - s.next.number : 0n
+    if (gap >= toBig(MAX_SIMULATED_BLOCKS) || s.blocks.length + Number(gap) + 1 > MAX_SIMULATED_BLOCKS) throw rpcFailureWith(-38026, "too many blocks")
+    while (target > s.next.number) try appendBlock(s, s.next, null, undefined, [])
+    if (target <= s.parent.number) throw rpcFailureWith(-38020, "block number must be greater than parent block number")
+    const c = s.next
+    const block: EvmBlock = {
+      ...c, number: target, timestamp: o.time === null ? c.timestamp : o.time, gasLimit: o.gasLimit === null ? c.gasLimit : o.gasLimit, coinbase: o.coinbase === null ? c.coinbase : o.coinbase,
+      baseFee: o.baseFee === null ? c.baseFee : o.baseFee, prevRandao: o.prevRandao === null ? c.prevRandao : o.prevRandao
+    }
+    if (block.timestamp <= s.parent.timestamp) throw rpcFailureWith(-38021, "block timestamps must be in order: " + String(block.timestamp) + " <= " + String(s.parent.timestamp))
+    let calls: unknown[] = []
+    if (q.calls !== undefined) calls = try asList(q.calls)
+    try appendBlock(s, block, o.blobBaseFee, q.stateOverrides, calls)
+  }
+}
+
+export effect function simulateV1(n: DevNode, params: unknown, select: SelectBlock): JsonObject[]!RpcError {
+  const items = try paramItems(params)
+  if (items.length < 1 || items.length > 2) throw rpcFailure("InvalidParams")
+  const payload = try asObject(items[0])
+  const number = items.length === 2 ? select(items[1]) : n.head().number
+  if (number === null) throw rpcFailure("InvalidParams")
+  if (number > n.head().number) throw rpcFailureWith(-32000, "header not found")
+  const requests = try asList(payload.blockStateCalls)
+  if (requests.length > MAX_SIMULATED_BLOCKS) throw rpcFailureWith(-38026, "too many blocks")
+  const transfers = try flagOption(payload, "traceTransfers")
+  const validation = try flagOption(payload, "validation")
+  const fullTransactions = try flagOption(payload, "returnFullTransactions")
+  for (const k of Object.keys(payload)) if (!["blockStateCalls", "traceTransfers", "validation", "returnFullTransactions"].includes(k)) throw rpcFailure("InvalidParams")
+  const parent = n.blockAt(number)!
+  const state = n.stateAt(number)
+  const live = state === n.state
+  const ctx = contextAt(n, number)
+  const s: Session = {
+    node: n, state, trie: live ? n.chain.trie : new StateTrie(state), options: { transfers, validation, fullTransactions }, moves: new Map(), nonces: new Map(), blocks: [],
+    parent: parent.block.header, parentHash: parent.hash, next: ctx, gasLeft: REQUEST_GAS_CAP
+  }
+  s.next = try nextContext(s, ctx)
+  const start = state.snapshot()
+  const known = state.hashOfBlock
+  simulateBlocks(s, requests) catch effect (e) => {
+    state.hashOfBlock = known
+    state.revertTo(start)
+    throw e
+  }
+  state.hashOfBlock = known
+  state.revertTo(start)
+  return s.blocks
+}

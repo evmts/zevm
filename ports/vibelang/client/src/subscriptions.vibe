@@ -1,0 +1,116 @@
+// `eth_subscribe` over WebSocket: src/rpc/subscriptions.zig. Each connection has
+// one client with a bounded queue; the transport takes its messages.
+import { type LogFilter, type NodeEvents } from "./node.vibe"
+import { type StoredBlock } from "./chain.vibe"
+import { type PoolEntry } from "./txpool.vibe"
+import { headView, logMatches, logView, poolView } from "./views.vibe"
+import { type RpcError, asU256, isObject, jsonText, paramItems, parseLogAddresses, parseLogTopics, rpcFailure } from "./rpc_values.vibe"
+import { quantity } from "./bytes.vibe"
+
+const MAX_SUBSCRIPTIONS = 64
+const MAX_QUEUED = 4096
+const MAX_QUEUED_BYTES = 8388608
+
+type SubscriptionTopic = { readonly kind: "heads" } | { readonly kind: "logs", readonly filter: LogFilter } | { readonly kind: "pending", readonly full: boolean }
+interface Subscription { readonly id: bigint; readonly topic: SubscriptionTopic }
+interface QueuedMessage { readonly id: bigint; readonly text: string }
+
+/** One WebSocket connection. */
+export class SubscriptionClient {
+  subscriptions: Subscription[] = []
+  private queue: QueuedMessage[] = []
+  private queuedBytes = 0
+  overflow = false
+  constructor(readonly hub: SubscriptionHub) { hub.clients.add(this) }
+  close(): void { this.hub.clients.delete(this) }
+  enqueue(id: bigint, result: string): void {
+    if (this.overflow) return
+    if (this.queue.length === MAX_QUEUED || result.length + 128 > MAX_QUEUED_BYTES - this.queuedBytes) { this.overflow = true; return }
+    const text = '{"jsonrpc":"2.0","method":"eth_subscription","params":{"subscription":"' + quantity(id) + '","result":' + result + "}}"
+    this.queue.push({ id, text })
+    this.queuedBytes += text.length
+  }
+  /** Queued messages whose subscription still exists, oldest first. */
+  take(): string[] {
+    const out = this.queue.filter((m) => this.subscriptions.some((s) => s.id === m.id)).map((m) => m.text)
+    this.queue = []
+    this.queuedBytes = 0
+    return out
+  }
+}
+
+export class SubscriptionHub implements NodeEvents {
+  readonly clients = new Set<SubscriptionClient>()
+  nextId = 1n
+  private publish(encode: (t: SubscriptionTopic) => string | null): void {
+    for (const c of this.clients) for (const s of c.subscriptions) {
+      const text = encode(s.topic)
+      if (text !== null) c.enqueue(s.id, text)
+    }
+  }
+  onBlock(b: StoredBlock, withLogs: boolean): void {
+    if (this.clients.size === 0) return
+    let head: string | null = null
+    this.publish((t) => {
+      if (t.kind !== "heads") return null
+      if (head === null) head = jsonText(headView(b))
+      return head
+    })
+    if (!withLogs) return
+    let index = 0
+    b.receipts.forEach((r, tx) => {
+      for (const l of r.logs) {
+        const at = index++
+        this.publish((t) => t.kind === "logs" && logMatches(t.filter, l) ? jsonText(logView(b, tx, at, l)) : null)
+      }
+    })
+  }
+  wantsHeads(): boolean { return [...this.clients].some((c) => c.subscriptions.some((s) => s.topic.kind === "heads")) }
+  wantsLogs(could: (q: LogFilter) => boolean): boolean { return [...this.clients].some((c) => !c.overflow && c.subscriptions.some((s) => s.topic.kind === "logs" && could(s.topic.filter))) }
+  /** Already encoded notices, from a light node. */
+  publishHead(text: string): void { this.publish((t) => t.kind === "heads" ? text : null) }
+  publishLog(matches: (q: LogFilter) => boolean, text: string): void { this.publish((t) => t.kind === "logs" && matches(t.filter) ? text : null) }
+  onPending(e: PoolEntry): void { this.publish((t) => t.kind !== "pending" ? null : t.full ? jsonText(poolView(e)) : '"0x' + e.id + '"') }
+}
+
+effect function topicOf(items: readonly unknown[]): SubscriptionTopic!RpcError {
+  const name = items[0]
+  const option = items[1]
+  if (items.length < 1 || items.length > 2) throw rpcFailure("InvalidParams")
+  if (name === "newHeads") {
+    if (items.length === 2) throw rpcFailure("InvalidParams")
+    return { kind: "heads" }
+  }
+  if (name === "newPendingTransactions") {
+    if (option !== undefined && option !== null && typeof option !== "boolean") throw rpcFailure("InvalidParams")
+    return { kind: "pending", full: option === true }
+  }
+  if (name !== "logs") throw rpcFailure("InvalidParams")
+  if (option === undefined || option === null) return { kind: "logs", filter: { addresses: [], topics: [] } }
+  if (!isObject(option) || Object.keys(option).some((k) => k !== "address" && k !== "topics")) throw rpcFailure("InvalidParams")
+  const addresses = option.address === undefined || option.address === null ? [] : try parseLogAddresses(option.address)
+  const topics = option.topics === undefined || option.topics === null ? [] : try parseLogTopics(option.topics)
+  return { kind: "logs", filter: { addresses, topics } }
+}
+export effect function subscribe(c: SubscriptionClient, params: unknown, light: boolean): string!RpcError {
+  const items = try paramItems(params)
+  const topic = try topicOf(items)
+  // A light node has no pool.
+  if (light && topic.kind === "pending") throw rpcFailure("ModeUnsupported")
+  if (c.subscriptions.length === MAX_SUBSCRIPTIONS) throw rpcFailure("TooManySubscriptions")
+  const id = c.hub.nextId
+  c.hub.nextId += 1n
+  c.subscriptions.push({ id, topic })
+  return quantity(id)
+}
+export effect function unsubscribe(c: SubscriptionClient, params: unknown): boolean!RpcError {
+  const items = try paramItems(params)
+  if (items.length !== 1 || typeof items[0] !== "string") throw rpcFailure("InvalidParams")
+  const id = try asU256(items[0])
+  const at = c.subscriptions.findIndex((s) => s.id === id)
+  if (at < 0) return false
+  // The last subscription takes the free place, which later deliveries follow.
+  const last = c.subscriptions.pop()!
+  if (at < c.subscriptions.length) c.subscriptions[at] = last
+  return true
+}

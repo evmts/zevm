@@ -1,0 +1,81 @@
+// SSZ decoding of light-client bootstraps and updates, any fork from Altair on.
+import { type ExecutionHeader, type LightBootstrap, type LightHeader, type LightUpdate, type SyncCommittee, CAPELLA_LC, DENEB_LC, ELECTRA_LC, LightClientError } from "./light_client.vibe"
+import { ZERO_CHUNK, readUint } from "./ssz.vibe"
+
+const BLANK_EXECUTION: ExecutionHeader = {
+  parentHash: ZERO_CHUNK, feeRecipient: new Uint8Array(20), stateRoot: ZERO_CHUNK, receiptsRoot: ZERO_CHUNK, bloom: new Uint8Array(256), prevRandao: ZERO_CHUNK, number: 0n, gasLimit: 0n, gasUsed: 0n, timestamp: 0n,
+  extraData: new Uint8Array(0), baseFee: 0n, blockHash: ZERO_CHUNK, transactionsRoot: ZERO_CHUNK, withdrawalsRoot: ZERO_CHUNK, blobGasUsed: 0n, excessBlobGas: 0n
+}
+/** Takes fields one after another; running past the end sets `bad`. */
+class SszReader {
+  at = 0
+  bad = false
+  constructor(readonly buf: Uint8Array) {}
+  take(n: number): Uint8Array {
+    if (this.at + n > this.buf.length) { this.bad = true; return new Uint8Array(n) }
+    this.at += n
+    return this.buf.subarray(this.at - n, this.at)
+  }
+  uint(n: number): bigint { return readUint(this.take(n), 0, n) }
+  offset(): number { return Number(this.uint(4)) }
+  chunks(n: number): Uint8Array[] { return Array.from({ length: n }, () => this.take(32)) }
+  committee(size: number): SyncCommittee { return { pubkeys: Array.from({ length: size }, () => this.take(48)), aggregate: this.take(48) } }
+}
+function executionAt(r: SszReader, hf: number, size: number): ExecutionHeader {
+  const base = {
+    parentHash: r.take(32), feeRecipient: r.take(20), stateRoot: r.take(32), receiptsRoot: r.take(32), bloom: r.take(256), prevRandao: r.take(32), number: r.uint(8), gasLimit: r.uint(8), gasUsed: r.uint(8), timestamp: r.uint(8)
+  }
+  const start = r.offset()
+  const e = {
+    ...base, baseFee: r.uint(32), blockHash: r.take(32), transactionsRoot: r.take(32), withdrawalsRoot: r.take(32),
+    blobGasUsed: hf >= DENEB_LC ? r.uint(8) : 0n, excessBlobGas: hf >= DENEB_LC ? r.uint(8) : 0n
+  }
+  const fixed = hf >= DENEB_LC ? 584 : 568
+  if (start !== fixed || size < fixed || size > fixed + 32) r.bad = true
+  return { ...e, extraData: r.take(r.bad ? 0 : size - fixed) }
+}
+/** A header of `size` bytes; before Capella it is the beacon header alone. */
+function headerAt(r: SszReader, hf: number, size: number): LightHeader {
+  const beacon = { slot: r.uint(8), proposer: r.uint(8), parentRoot: r.take(32), stateRoot: r.take(32), bodyRoot: r.take(32) }
+  if (hf < CAPELLA_LC) return { beacon, execution: BLANK_EXECUTION, executionBranch: r.chunks(0).concat([ZERO_CHUNK, ZERO_CHUNK, ZERO_CHUNK, ZERO_CHUNK]) }
+  if (r.offset() !== 244) r.bad = true
+  const executionBranch = r.chunks(4)
+  return { beacon, execution: executionAt(r, hf, size - 244), executionBranch }
+}
+function headerOf(buf: Uint8Array, hf: number, start: number, end: number, r: SszReader): LightHeader {
+  const part = new SszReader(buf.subarray(start, end))
+  const h = headerAt(part, hf, end - start)
+  if (part.bad || start > end || end > buf.length) r.bad = true
+  return h
+}
+export effect function decodeBootstrap(buf: Uint8Array, hf: number, committee: number): LightBootstrap!LightClientError {
+  const r = new SszReader(buf)
+  const inline = hf < CAPELLA_LC
+  const early = inline ? headerAt(r, hf, 112) : null
+  const start = inline ? 0 : r.offset()
+  const body = { committee: r.committee(committee), branch: r.chunks(hf >= ELECTRA_LC ? 6 : 5) }
+  if (!inline && start !== r.at) r.bad = true
+  const header = early !== null ? early : headerOf(buf, hf, start, buf.length, r)
+  if (r.bad) throw new LightClientError({ reason: "InvalidSsz" })
+  return { header, ...body }
+}
+export effect function decodeUpdate(buf: Uint8Array, hf: number, committee: number): LightUpdate!LightClientError {
+  const r = new SszReader(buf)
+  const inline = hf < CAPELLA_LC
+  const extra = hf >= ELECTRA_LC ? 1 : 0
+  const attestedEarly = inline ? headerAt(r, hf, 112) : null
+  const attestedAt = inline ? 0 : r.offset()
+  const next = r.committee(committee)
+  const nextBranch = r.chunks(5 + extra)
+  const finalizedEarly = inline ? headerAt(r, hf, 112) : null
+  const finalizedAt = inline ? 0 : r.offset()
+  const finalityBranch = r.chunks(6 + extra)
+  const signed = { bits: r.take(committee / 8), signature: r.take(96), signatureSlot: r.uint(8) }
+  if (inline ? r.at !== buf.length : attestedAt !== r.at) r.bad = true
+  const attested = attestedEarly !== null ? attestedEarly : headerOf(buf, hf, attestedAt, finalizedAt, r)
+  const finalized = finalizedEarly !== null ? finalizedEarly : headerOf(buf, hf, finalizedAt, buf.length, r)
+  if (r.bad) throw new LightClientError({ reason: "InvalidSsz" })
+  // An update without a next committee carries zeros in its place.
+  const absent = [...nextBranch, ...next.pubkeys, next.aggregate].every((b) => b.every((x) => x === 0))
+  return { attested, nextCommittee: absent ? null : next, nextBranch: absent ? null : nextBranch, finalized, finalityBranch, ...signed }
+}

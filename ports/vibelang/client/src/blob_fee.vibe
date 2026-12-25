@@ -1,0 +1,53 @@
+// Blob gas pricing: src/blob_fee.zig (EIP-4844, 7691, 7892, 7918).
+import { CANCUN, PRAGUE, OSAKA, GAS_PER_BLOB, resolveHardfork, type BlobConfig, type ChainConfig } from "./fork.vibe"
+import { U256_MAX, U64_MAX } from "./bytes.vibe"
+
+export const BLOB_BASE_COST = 8192n
+
+export const NO_BLOBS: BlobConfig = { target: 0n, max: 0n, fraction: 0n }
+
+export function blobConfigFor(c: ChainConfig, hf: number, time: bigint): BlobConfig {
+  if (hf < CANCUN) return NO_BLOBS
+  if (hf < PRAGUE) return c.cancunBlobs
+  if (hf < OSAKA) return c.pragueBlobs
+  for (let i = c.blobSchedule.length - 1; i >= 0; i--) if (c.blobSchedule[i]!.timestamp <= time) return c.blobSchedule[i]!
+  return c.osakaBlobs
+}
+/** Saturates at 2^256 - 1, as the Zig u512 loop does. */
+export function fakeExponential(factor: bigint, numerator: bigint, denominator: bigint): bigint {
+  if (denominator === 0n) return U256_MAX
+  const limit = (1n << 256n) * denominator
+  let i = 1n
+  let output = 0n
+  let acc = factor * denominator
+  while (acc > 0n) {
+    output += acc
+    if (output >= limit) return U256_MAX
+    acc = (acc * numerator) / (denominator * i)
+    i += 1n
+  }
+  return output / denominator
+}
+export function blobBaseFee(c: BlobConfig, excess: bigint): bigint {
+  return c.max === 0n || c.fraction === 0n ? 0n : fakeExponential(1n, excess, c.fraction)
+}
+export function blobBaseFeeAt(c: ChainConfig, block: bigint, time: bigint, excess: bigint): bigint {
+  return blobBaseFee(blobConfigFor(c, resolveHardfork(c, block, time), time), excess)
+}
+export function isBlobReservePriceActive(parentBaseFee: bigint, parentBlobFee: bigint): boolean {
+  return BLOB_BASE_COST * parentBaseFee > GAS_PER_BLOB * parentBlobFee
+}
+
+function saturateU64(v: bigint): bigint { return v > U64_MAX ? U64_MAX : v }
+
+/** Child header `excess_blob_gas`; `fork` and `p` belong to the child. */
+export function calcExcessBlobGas(hf: number, p: BlobConfig, excess: bigint, used: bigint, parentBaseFee: bigint): bigint {
+  if (hf < CANCUN) return 0n
+  const total = excess + used
+  const target = saturateU64(p.target * GAS_PER_BLOB)
+  if (total < target) return 0n
+  if (hf >= OSAKA && p.max !== 0n && isBlobReservePriceActive(parentBaseFee, blobBaseFee(p, excess))) {
+    return saturateU64(excess + (used * (p.max > p.target ? p.max - p.target : 0n)) / p.max)
+  }
+  return saturateU64(total - target)
+}

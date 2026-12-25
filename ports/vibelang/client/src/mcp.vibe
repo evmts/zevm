@@ -1,0 +1,283 @@
+// src/mcp.zig: `zevm mcp`, a Model Context Protocol server on standard input and
+// output. One JSON-RPC request per line; its tools ask a running node over HTTP.
+import { type FetchedText, boundedText, decodeUtf8OrNull, environmentValue, exitWith, fetchDirect, jsonQuote, readFileOrFault, readInput, signedToken, unixSeconds, writeError, writeOut } from "./platform.ts"
+import { compactJson, memberText, parseJsonText } from "./json.vibe"
+import { hexToBytesOrNull } from "./bytes.vibe"
+import { isObject } from "./rpc_values.vibe"
+import { CLIENT_VERSION } from "./version.vibe"
+import { MCP_USAGE, RESOURCE_LIST, recipeOf, toolList } from "./mcp_catalog.vibe"
+
+const MCP_LINE_LIMIT = 8388608
+const MCP_OUTPUT_LIMIT = 1048576
+const MCP_HTTP_LIMIT = 4194304
+
+export interface McpSettings { readonly rpcUrl: string; readonly engineUrl: string; readonly metricsUrl: string; readonly secret: Uint8Array | null; readonly readOnly: boolean; readonly anyUrl: boolean; readonly usage: string }
+/** What a tool or a resource gives: text, perhaps of a failure, or a JSON-RPC error. */
+interface McpText { readonly text: string; readonly failed: boolean }
+interface McpFault { readonly code: number; readonly message: string }
+type McpOutcome = McpText | McpFault
+function isFault(x: McpOutcome | string | null): x is McpFault { return x !== null && typeof x === "object" && "code" in x }
+function badParams(why: string): McpFault { return { code: -32602, message: why === "" ? "Invalid params" : "Invalid params: " + why } }
+
+function mcpError(id: string, code: number, message: string): string { return '{"jsonrpc":"2.0","id":' + id + ',"error":{"code":' + String(code) + ',"message":' + jsonQuote(message) + "}}" }
+function mcpResult(id: string, result: string): string { return '{"jsonrpc":"2.0","id":' + id + ',"result":' + result + "}" }
+
+/** An optional string argument: null when it is absent, null or empty. */
+function textArgument(args: Record<string, unknown> | null, name: string): string | null | McpFault {
+  const v = args === null ? undefined : args[name]
+  if (v === undefined || v === null || v === "") return null
+  return typeof v === "string" ? v : badParams("")
+}
+
+interface UrlParts { readonly scheme: string; readonly user: boolean; readonly host: string | null; readonly port: number | null; readonly path: string; readonly rest: string }
+function unescaped(s: string): string { return s.replace(/%([0-9A-Fa-f]{2})/g, (_m, h) => String.fromCharCode(Number("0x" + String(h)))) }
+/** std.Uri.parse, for the parts the origin check reads. */
+function urlParts(text: string): UrlParts | null {
+  const m = /^([A-Za-z0-9+.-]*):(?:(\/\/)([^\/?#]*))?([^?#]*)([?#][^]*)?$/.exec(text)
+  if (m === null) return null
+  const authority = m[3] === undefined ? "" : m[3]
+  const path = m[4]!
+  const rest = m[5] === undefined ? "" : m[5]
+  if (authority === "") return m[2] !== undefined && !path.startsWith("/") ? null : { scheme: m[1]!.toLowerCase(), user: false, host: null, port: null, path, rest }
+  const start = authority.indexOf("@") + 1
+  const place = authority.slice(start)
+  if (place === "") return { scheme: m[1]!.toLowerCase(), user: true, host: null, port: null, path, rest }
+  const h = place.startsWith("[") ? /^(\[[^]*\])[^\]]*?(?::([^:\]]*))?$/.exec(place) : /^([^]*?)(?::([^:]*))?$/.exec(place)
+  if (h === null || h[1] === "" || place.startsWith("]")) return null
+  const port = h[2] === undefined ? null : /^\+?[0-9](?:_?[0-9])*$/.test(h[2]) ? Number(h[2].replaceAll("_", "")) : -1
+  if (port !== null && (port < 0 || port > 65535)) return null
+  return { scheme: m[1]!.toLowerCase(), user: start > 0, host: unescaped(h[1]!).toLowerCase(), port, path, rest }
+}
+function sameOrigin(a: UrlParts, b: UrlParts | null): boolean {
+  if (b === null || a.host === null || a.scheme !== b.scheme || a.host !== b.host) return false
+  const usual = a.scheme === "https" ? 443 : 80
+  return (a.port === null ? usual : a.port) === (b.port === null ? usual : b.port)
+}
+/** The configured URL, or an argument that names one of the configured origins. */
+function allowedUrl(s: McpSettings, args: Record<string, unknown> | null, name: string, usual: string): string | McpFault {
+  const given = textArgument(args, name)
+  if (given === null) return usual
+  if (typeof given !== "string" || s.anyUrl) return given
+  const u = urlParts(given)
+  const plain = u !== null && (u.scheme === "http" || u.scheme === "https") && !u.user && u.rest === "" && (u.path === "" || unescaped(u.path) === "/")
+  return plain && (sameOrigin(u, urlParts(s.rpcUrl)) || sameOrigin(u, urlParts(s.metricsUrl))) ? given : badParams("disallowed " + name + " origin")
+}
+/** `redactUrl` in src/log.zig: the scheme, host and port. */
+function shownUrl(url: string): string {
+  const m = /^([A-Za-z0-9+.-]+):\/\/([^\/?#]*)/.exec(url)
+  const host = m === null ? "" : m[2]!.slice(m[2]!.lastIndexOf("@") + 1)
+  return host === "" || m![1]!.length + host.length + 3 > 256 ? "<redacted>" : m![1]! + "://" + host
+}
+/** The URL as Zig sends it: escapes decoded, no user and no fragment. */
+function sentUrl(u: UrlParts): string { return u.scheme + "://" + String(u.host) + (u.port === null ? "" : ":" + String(u.port)) + unescaped(u.path) + unescaped(u.rest.replace(/#[^]*$/, "")) }
+function exchangeText(url: string, body: string | null, token: string | null): McpText {
+  const u = urlParts(url)
+  const fault = u === null || (u.scheme === "http" && u.host === null) ? "InvalidUrl" : (u.scheme !== "http" && u.scheme !== "https") || u.host === null ? "NetworkFailed" : null
+  const r: FetchedText = fault !== null || u === null ? { status: 0, text: String(fault), version: null } : fetchDirect(sentUrl(u), body, token, MCP_HTTP_LIMIT)
+  if (r.status === 0) return { text: r.text + " (" + shownUrl(url) + ")", failed: true }
+  if (r.status < 200 || r.status > 299) return { text: "HTTP " + String(r.status) + " from " + shownUrl(url), failed: true }
+  return { text: r.text, failed: false }
+}
+function pageText(base: string, path: string): McpText { return exchangeText(base.replace(/\/+$/, "") + path, null, null) }
+/** One JSON-RPC call; without `whole` a success is only the result. */
+function callText(url: string, method: string, params: string, secret: Uint8Array | null, whole: boolean): McpText {
+  const token = secret === null ? null : signedToken('{"iat":' + String(unixSeconds()) + "}", secret)
+  const r = exchangeText(url, '{"jsonrpc":"2.0","id":1,"method":' + jsonQuote(method) + ',"params":' + params + "}", token)
+  if (r.failed) return r
+  const answer = parseJsonText(r.text)
+  if (answer === null) return { text: r.text, failed: true }
+  if (!isObject(answer.value)) return r
+  if ("error" in answer.value) return { text: r.text, failed: true }
+  const result = whole ? null : memberText(r.text, "result")
+  return result === null ? r : { text: compactJson(result), failed: false }
+}
+
+/** A page of the metrics listener, or the RPC method with the same content. */
+function statusText(s: McpSettings, args: Record<string, unknown> | null, path: string, method: string): McpOutcome {
+  const page = textArgument(args, "metricsUrl")
+  if (isFault(page)) return page
+  const node = textArgument(args, "rpcUrl")
+  if (isFault(node)) return node
+  if (node !== null && page === null) {
+    const only = allowedUrl(s, args, "rpcUrl", s.rpcUrl)
+    return typeof only === "string" ? callText(only, method, "[]", null, false) : only
+  }
+  const metrics = allowedUrl(s, args, "metricsUrl", s.metricsUrl)
+  if (typeof metrics !== "string") return metrics
+  if (page !== null && node === null) return pageText(metrics, path)
+  const url = allowedUrl(s, args, "rpcUrl", s.rpcUrl)
+  if (typeof url !== "string") return url
+  const first = pageText(metrics, path)
+  return first.failed ? callText(url, method, "[]", null, false) : first
+}
+function passedCall(s: McpSettings, args: Record<string, unknown> | null, source: string, engine: boolean): McpOutcome {
+  if (s.readOnly) return { code: -32602, message: "Tool disabled in --read-only MCP mode" }
+  // The token goes only to the URL the operator chose.
+  if (engine && args !== null && "engineUrl" in args) return badParams("engineUrl override is forbidden for JWT-authenticated Engine API calls")
+  const method = textArgument(args, "method")
+  if (method === null) return badParams("missing method")
+  if (typeof method !== "string") return method
+  const url = engine ? s.engineUrl : allowedUrl(s, args, "rpcUrl", s.rpcUrl)
+  if (typeof url !== "string") return url
+  const params = args === null || args["params"] === undefined ? null : args["params"]
+  if (params !== null && !Array.isArray(params)) return badParams("params must be array")
+  const given = params === null ? null : memberText(source, "params")
+  return callText(url, method, given === null ? "[]" : compactJson(given), engine ? s.secret : null, true)
+}
+
+const STATUS_PAGES: Record<string, readonly [path: string, method: string]> = {
+  zevm_storage_stats: ["/debug/storage", "zevm_storageStats"], zevm_telemetry: ["/debug/telemetry", "zevm_telemetry"],
+  zevm_shadow_diff: ["/debug/shadow", "zevm_shadowDiffStatus"], zevm_node_health: ["/healthz", "zevm_syncStatus"]
+}
+const RESOURCE_PAGES: Record<string, string> = { "zevm://node/health": "zevm_node_health", "zevm://node/telemetry": "zevm_telemetry", "zevm://node/storage": "zevm_storage_stats", "zevm://node/shadow-diff": "zevm_shadow_diff" }
+
+/** `params` is the source text of the request's params. */
+function toolOutcome(s: McpSettings, p: unknown, params: string): McpOutcome {
+  if (p === undefined) return badParams("missing object")
+  if (!isObject(p)) return badParams("expected object")
+  const name = p["name"]
+  if (name === undefined) return badParams("missing tool name")
+  if (typeof name !== "string") return badParams("tool name must be string")
+  const given = p["arguments"]
+  if (given !== undefined && given !== null && !isObject(given)) return badParams("arguments must be object")
+  const args = given === undefined || given === null ? null : given
+  const source = args === null ? "{}" : String(memberText(params, "arguments"))
+  if (name === "zevm_cli_reference") {
+    const topic = textArgument(args, "topic")
+    if (isFault(topic)) return topic
+    const text = topic === null || topic === "all" ? s.usage : recipeOf(topic)
+    return text === null ? badParams("unknown cli_reference topic") : { text, failed: false }
+  }
+  if (name === "zevm_rpc" || name === "zevm_engine_rpc") return passedCall(s, args, source, name === "zevm_engine_rpc")
+  if (name === "zevm_light_sync_status") {
+    const url = allowedUrl(s, args, "rpcUrl", s.rpcUrl)
+    return typeof url === "string" ? callText(url, "zevm_lightSyncStatus", "[]", null, false) : url
+  }
+  if (name === "zevm_trace") {
+    const format = textArgument(args, "format")
+    if (isFault(format)) return format
+    if (format === "otel") return statusText(s, args, "/debug/otel", "zevm_otelTrace")
+    return format === null || format === "chrome" ? statusText(s, args, "/debug/trace", "zevm_chromeTrace") : badParams("format must be 'chrome' or 'otel'")
+  }
+  if (name === "zevm_metrics") {
+    const url = allowedUrl(s, args, "metricsUrl", s.metricsUrl)
+    return typeof url === "string" ? pageText(url, "/metrics") : url
+  }
+  const page = Object.hasOwn(STATUS_PAGES, name) ? STATUS_PAGES[name] : undefined
+  return page === undefined ? { code: -32602, message: "Unknown tool name" } : statusText(s, args, page[0], page[1])
+}
+function resourceOutcome(s: McpSettings, p: unknown): McpOutcome {
+  if (p === undefined) return badParams("missing object")
+  if (!isObject(p)) return badParams("expected object")
+  const uri = p["uri"]
+  if (uri === undefined) return badParams("missing uri")
+  if (typeof uri !== "string") return badParams("uri must be string")
+  const page = Object.hasOwn(RESOURCE_PAGES, uri) ? STATUS_PAGES[RESOURCE_PAGES[uri]!] : undefined
+  const r = uri === "zevm://docs/cli-reference" ? { text: s.usage, failed: false } : uri === "zevm://node/metrics" ? pageText(s.metricsUrl, "/metrics") : page === undefined ? null : statusText(s, null, page[0], page[1])
+  if (r === null) return { code: -32002, message: "Resource not found" }
+  if (isFault(r)) return r
+  if (r.failed) return { code: -32000, message: boundedText(r.text, 4096) }
+  return { text: '{"contents":[{"uri":' + jsonQuote(uri) + ',"mimeType":"' + (page === undefined ? "text/plain" : "application/json") + '","text":' + jsonQuote(boundedText(r.text, MCP_OUTPUT_LIMIT)) + "}]}", failed: false }
+}
+function filled(v: unknown): boolean { return typeof v === "string" && v !== "" }
+function initializes(p: unknown): boolean {
+  if (!isObject(p) || !filled(p["protocolVersion"]) || !isObject(p["capabilities"])) return false
+  const info = p["clientInfo"]
+  return isObject(info) && filled(info["name"]) && filled(info["version"])
+}
+/** The answer to one line; null for a notification. */
+export function answerLine(s: McpSettings, line: string): string | null {
+  const parsed = parseJsonText(line)
+  if (parsed === null) return mcpError("null", -32700, "Parse error")
+  const o = parsed.value
+  if (!isObject(o)) return mcpError("null", -32600, "Invalid Request")
+  const given = o["id"]
+  if (given !== undefined && typeof given !== "string" && typeof given !== "bigint") return mcpError("null", -32600, "Invalid Request: id must be a non-null string or integer")
+  const id = given === undefined ? "null" : typeof given === "string" ? jsonQuote(given) : String(given)
+  if (o["jsonrpc"] === undefined) return mcpError(id, -32600, "Invalid Request: missing jsonrpc")
+  if (o["jsonrpc"] !== "2.0") return mcpError(id, -32600, "Invalid Request: jsonrpc must be 2.0")
+  const method = o["method"]
+  if (method === undefined) return mcpError(id, -32600, "Invalid Request: missing method")
+  if (typeof method !== "string") return mcpError(id, -32600, "Invalid method")
+  if (given === undefined) return null
+  const p = o["params"]
+  if (method === "initialize") {
+    if (!initializes(p)) return mcpError(id, -32602, "Invalid params: initialize requires protocolVersion, capabilities, and clientInfo")
+    return mcpResult(id, '{"protocolVersion":"2024-11-05","capabilities":{"tools":{},"resources":{}},"serverInfo":{"name":"zevm","version":"' + CLIENT_VERSION + '"}}')
+  }
+  if (method === "ping") return mcpResult(id, "{}")
+  if (method === "tools/list") return mcpResult(id, toolList(s.readOnly))
+  if (method === "resources/list") return mcpResult(id, RESOURCE_LIST)
+  if (method === "tools/call") {
+    const r = toolOutcome(s, p, p === undefined ? "{}" : String(memberText(line, "params")))
+    return isFault(r) ? mcpError(id, r.code, r.message) : mcpResult(id, '{"content":[{"type":"text","text":' + jsonQuote(boundedText(r.text, MCP_OUTPUT_LIMIT)) + '}],"isError":' + String(r.failed) + "}")
+  }
+  if (method === "resources/read") {
+    const r = resourceOutcome(s, p)
+    return isFault(r) ? mcpError(id, r.code, r.message) : mcpResult(id, r.text)
+  }
+  return mcpError(id, -32601, "Method not found")
+}
+
+function mcpStop(fault: string): never { writeError("zevm mcp: error=" + fault + "\nRun `zevm mcp --help` for usage."); return exitWith(2) }
+function secretIn(path: string): Uint8Array {
+  const b = readFileOrFault(path, 1024)
+  if (typeof b === "string") return mcpStop(b)
+  const text = decodeUtf8OrNull(b)
+  const hex = text === null ? "" : text.replace(/^[ \t\r\n]+|[ \t\r\n]+$/g, "").replace(/^0[xX]/, "")
+  const secret = hex.length === 64 ? hexToBytesOrNull("0x" + hex) : null
+  return secret === null ? mcpStop("InvalidJwtSecret") : secret
+}
+function orElse(name: string, usual: string): string { const v = environmentValue(name); return v === "" ? usual : v }
+function mcpSettings(args: readonly string[], usage: string): McpSettings | null {
+  if (args.some((a) => a === "-h" || a === "--help")) return null
+  const file = environmentValue("ZEVM_JWT_SECRET")
+  let s: McpSettings = { rpcUrl: orElse("ZEVM_RPC_URL", "http://127.0.0.1:8545"), engineUrl: orElse("ZEVM_ENGINE_URL", "http://127.0.0.1:8551"), metricsUrl: orElse("ZEVM_METRICS_URL", "http://127.0.0.1:6060"), secret: file === "" ? null : secretIn(file), readOnly: false, anyUrl: false, usage }
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i]!
+    if (a === "--read-only") { s = { ...s, readOnly: true }; continue }
+    if (a === "--allow-arbitrary-urls") { s = { ...s, anyUrl: true }; continue }
+    if (!["--rpc-url", "--engine-url", "--metrics-url", "--jwt-secret", "--authrpc.jwtsecret"].includes(a)) return mcpStop("UnknownMcpFlag")
+    const v = args[++i]
+    if (v === undefined || v === "") return mcpStop("MissingMcpFlagValue")
+    if (a === "--rpc-url") s = { ...s, rpcUrl: v }
+    else if (a === "--engine-url") s = { ...s, engineUrl: v }
+    else if (a === "--metrics-url") s = { ...s, metricsUrl: v }
+    else s = { ...s, secret: secretIn(v) }
+  }
+  return s
+}
+function joined(parts: readonly Uint8Array[], size: number): Uint8Array {
+  const out = new Uint8Array(size)
+  let at = 0
+  for (const p of parts) { out.set(p, at); at += p.length }
+  return out
+}
+/** Serves until the end of standard input. `usage` is the text of `zevm --help`. */
+export function runMcp(args: readonly string[], usage: string): void {
+  const s = mcpSettings(args, usage)
+  if (s === null) return writeOut(MCP_USAGE)
+  let parts: Uint8Array[] = []
+  let size = 0
+  const take = (piece: Uint8Array): void => { size += piece.length; if (size <= MCP_LINE_LIMIT) parts.push(piece); else parts = [] }
+  const finish = (): void => {
+    const over = size > MCP_LINE_LIMIT
+    const bytes = over ? new Uint8Array(0) : joined(parts, size)
+    parts = []
+    size = 0
+    if (over) return writeOut(mcpError("null", -32600, "Request line exceeds 8 MiB limit"))
+    const text = decodeUtf8OrNull(bytes)
+    const line = text === null ? null : text.replace(/^[ \t\r]+|[ \t\r]+$/g, "")
+    if (line === "") return
+    const out = line === null ? mcpError("null", -32700, "Parse error") : answerLine(s, line)
+    if (out !== null) writeOut(out)
+  }
+  while (true) {
+    const chunk = readInput()
+    if (chunk === null) break
+    let start = 0
+    for (let end = chunk.indexOf(10); end >= 0; end = chunk.indexOf(10, start)) { take(chunk.subarray(start, end)); start = end + 1; finish() }
+    take(chunk.subarray(start))
+  }
+  if (size > 0) finish()
+}

@@ -1,0 +1,184 @@
+// Transaction pool: src/txpool.zig. Entries keep the array order of the Zig
+// pool (append, swap-remove), which is visible through `txpool_*` methods.
+import { type SignedTransaction, TX_BLOB } from "./transaction.vibe"
+import { bytesToHexRaw } from "./bytes.vibe"
+
+export const MAX_POOL_TXS = 4096
+export const MAX_POOL_BYTES = 67108864
+export const MAX_PER_SENDER = 64
+export const MAX_NONCE_GAP = 64n
+const BUMP_PERCENT = 10n
+const BLOB_BUMP_PERCENT = 100n
+
+export interface BlobSidecar { readonly blob: Uint8Array; readonly commitment: Uint8Array; readonly proofs: readonly Uint8Array[] }
+const SIDECAR_BYTES = 137265
+export class PoolEntry {
+  index = -1
+  readonly id: string
+  constructor(readonly signed: SignedTransaction, readonly sidecars: readonly BlobSidecar[]) { this.id = bytesToHexRaw(signed.hash) }
+  /** `storedBytes`: a sidecar counts as the Zig struct, whatever its proofs. */
+  bytes(): number { return this.signed.raw.length + this.signed.tx.data.length + 32 * this.signed.tx.blobHashes.length + SIDECAR_BYTES * this.sidecars.length }
+}
+
+function bumped(fee: bigint, percent: bigint): bigint { return fee * (100n + percent) / 100n }
+export function isPriceReplacement(old: SignedTransaction, next: SignedTransaction): boolean {
+  const blob = old.tx.type === TX_BLOB
+  if (blob !== (next.tx.type === TX_BLOB)) return false
+  const percent = blob ? BLOB_BUMP_PERCENT : BUMP_PERCENT
+  if (next.tx.maxFee <= old.tx.maxFee || next.tx.maxFee < bumped(old.tx.maxFee, percent)) return false
+  if (old.tx.maxPriorityFee > 0n && (next.tx.maxPriorityFee <= old.tx.maxPriorityFee || next.tx.maxPriorityFee < bumped(old.tx.maxPriorityFee, percent))) return false
+  return !blob || (next.tx.maxBlobFee > old.tx.maxBlobFee && next.tx.maxBlobFee >= bumped(old.tx.maxBlobFee, percent))
+}
+function tipAt(e: PoolEntry, baseFee: bigint): bigint {
+  const t = e.signed.tx
+  const room = t.maxFee > baseFee ? t.maxFee - baseFee : 0n
+  return t.maxPriorityFee < room ? t.maxPriorityFee : room
+}
+function outranks(a: PoolEntry, b: PoolEntry, baseFee: bigint): boolean {
+  const x = tipAt(a, baseFee)
+  const y = tipAt(b, baseFee)
+  if (x !== y) return x > y
+  if (a.signed.tx.maxFee !== b.signed.tx.maxFee) return a.signed.tx.maxFee > b.signed.tx.maxFee
+  return a.index < b.index
+}
+
+interface SenderSlots { nonce: bigint; readonly byNonce: Map<bigint, PoolEntry> }
+
+export class TransactionPool {
+  readonly entries: PoolEntry[] = []
+  private byHash = new Map<string, PoolEntry>()
+  private senders = new Map<bigint, SenderSlots>()
+  private totalBytes = 0
+  size(): number { return this.totalBytes }
+
+  /** Inserts or replaces; returns "" or the Zig error name. */
+  insert(e: PoolEntry, stateNonce: bigint): string {
+    const tx = e.signed.tx
+    if (tx.nonce < stateNonce) return "NonceGapTooLarge"
+    const size = e.bytes()
+    let slots = this.senders.get(e.signed.sender)
+    const old = slots === undefined ? undefined : slots.byNonce.get(tx.nonce)
+    if (slots !== undefined && old !== undefined) {
+      if (old.id === e.id) { this.rebase(e.signed.sender, stateNonce); return "" }
+      if (!isPriceReplacement(old.signed, e.signed)) return "ReplacementUnderpriced"
+      if (size > MAX_POOL_BYTES - (this.totalBytes - old.bytes())) return "TxPoolFull"
+      this.totalBytes += size - old.bytes()
+      this.byHash.delete(old.id)
+      this.byHash.set(e.id, e)
+      slots.byNonce.set(tx.nonce, e)
+      e.index = old.index
+      this.entries[e.index] = e
+      this.rebase(e.signed.sender, stateNonce)
+      return ""
+    }
+    if (tx.nonce - stateNonce > MAX_NONCE_GAP) return "NonceGapTooLarge"
+    if (this.entries.length >= MAX_POOL_TXS) return "TxPoolFull"
+    if (slots !== undefined && slots.byNonce.size >= MAX_PER_SENDER) return "SenderLimitExceeded"
+    if (size > MAX_POOL_BYTES - this.totalBytes) return "TxPoolFull"
+    if (slots === undefined) { slots = { nonce: stateNonce, byNonce: new Map() }; this.senders.set(e.signed.sender, slots) }
+    slots.byNonce.set(tx.nonce, e)
+    this.byHash.set(e.id, e)
+    this.totalBytes += size
+    e.index = this.entries.length
+    this.entries.push(e)
+    this.rebase(e.signed.sender, stateNonce)
+    return ""
+  }
+  /** Moves a sender to its state nonce and drops entries below it. */
+  rebase(sender: bigint, stateNonce: bigint): void {
+    const slots = this.senders.get(sender)
+    if (slots === undefined || slots.nonce === stateNonce) return
+    slots.nonce = stateNonce
+    for (const e of [...slots.byNonce.values()]) if (e.signed.tx.nonce < stateNonce) this.removeEntry(e)
+  }
+  /** Rebases every sender after a state change. */
+  revalidate(nonceOf: (sender: bigint) => bigint): void { for (const a of [...this.senders.keys()]) this.rebase(a, nonceOf(a)) }
+
+  find(id: string): PoolEntry | undefined { return this.byHash.get(id) }
+  removeByHash(id: string): boolean {
+    const e = this.byHash.get(id)
+    if (e === undefined) return false
+    this.removeEntry(e)
+    return true
+  }
+  private removeEntry(e: PoolEntry): void {
+    const last = this.entries.pop()!
+    if (last !== e) { last.index = e.index; this.entries[e.index] = last }
+    this.byHash.delete(e.id)
+    this.totalBytes -= e.bytes()
+    const slots = this.senders.get(e.signed.sender)!
+    slots.byNonce.delete(e.signed.tx.nonce)
+    if (slots.byNonce.size === 0) this.senders.delete(e.signed.sender)
+  }
+  clear(): void {
+    this.entries.length = 0
+    this.byHash.clear()
+    this.senders.clear()
+    this.totalBytes = 0
+  }
+  copy(): TransactionPool {
+    const out = new TransactionPool()
+    for (const e of this.entries) {
+      const c = new PoolEntry(e.signed, e.sidecars)
+      c.index = e.index
+      out.entries.push(c)
+      out.byHash.set(c.id, c)
+      let s = out.senders.get(e.signed.sender)
+      if (s === undefined) { s = { nonce: this.senders.get(e.signed.sender)!.nonce, byNonce: new Map() }; out.senders.set(e.signed.sender, s) }
+      s.byNonce.set(e.signed.tx.nonce, c)
+    }
+    out.totalBytes = this.totalBytes
+    return out
+  }
+
+  /** First nonce at or above `stateNonce` without an entry. */
+  nextNonce(sender: bigint, stateNonce: bigint): bigint {
+    const slots = this.senders.get(sender)
+    let n = stateNonce
+    if (slots !== undefined) while (slots.byNonce.has(n)) n += 1n
+    return n
+  }
+  isPending(e: PoolEntry): boolean {
+    const slots = this.senders.get(e.signed.sender)!
+    return e.signed.tx.nonce < this.nextNonce(e.signed.sender, slots.nonce)
+  }
+  pendingCount(): number {
+    let n = 0
+    for (const [a, s] of this.senders) n += Number(this.nextNonce(a, s.nonce) - s.nonce)
+    return n
+  }
+  queuedCount(): number { return this.entries.length - this.pendingCount() }
+
+  /** Executable transactions, best effective tip first and in nonce order per sender. */
+  ready(baseFee: bigint): PoolEntry[] {
+    const heap: PoolEntry[] = []
+    const down = (from: number): void => {
+      let at = from
+      while (true) {
+        let best = at * 2 + 1
+        if (best >= heap.length) return
+        if (best + 1 < heap.length && outranks(heap[best + 1]!, heap[best]!, baseFee)) best++
+        if (!outranks(heap[best]!, heap[at]!, baseFee)) return
+        const t = heap[at]!
+        heap[at] = heap[best]!
+        heap[best] = t
+        at = best
+      }
+    }
+    for (const s of this.senders.values()) { const e = s.byNonce.get(s.nonce); if (e !== undefined) heap.push(e) }
+    for (let i = (heap.length >> 1) - 1; i >= 0; i--) down(i)
+    const out: PoolEntry[] = []
+    while (heap.length > 0) {
+      const top = heap[0]!
+      out.push(top)
+      const next = this.senders.get(top.signed.sender)!.byNonce.get(top.signed.tx.nonce + 1n)
+      if (next !== undefined) heap[0] = next
+      else {
+        const last = heap.pop()!
+        if (heap.length > 0) heap[0] = last
+      }
+      down(0)
+    }
+    return out
+  }
+}

@@ -1,0 +1,212 @@
+// Light-client verification and store updates: src/consensus_verifier.zig,
+// error names included. That file is stricter than the consensus-specs in four
+// places, which `strict` selects and the client uses: a header before Capella
+// must prove an execution payload; a finalized header at slot 0 may not carry a
+// proof; a branch must have the exact depth of its fork; and a forced or first
+// optimistic update needs two thirds of the committee.
+import { ZERO_CHUNK, branchHolds, bytesRoot, hashPair, merkleize, shortListRoot, uintChunk } from "./ssz.vibe"
+import { committeeSigned, participates } from "./bls.vibe"
+import { bytesEqual, concatBytes } from "./bytes.vibe"
+
+export error LightClientError { reason: string }
+export const BELLATRIX_LC = 2
+export const CAPELLA_LC = 3
+export const DENEB_LC = 4
+export const ELECTRA_LC = 5
+export const FULU_LC = 6
+export interface BeaconFork { readonly epoch: bigint; readonly version: Uint8Array }
+/** Constants of one consensus network; `forks` is indexed genesis, Altair, Bellatrix, Capella, Deneb, Electra, Fulu. */
+export interface BeaconSpec { readonly committee: number; readonly slotsPerEpoch: bigint; readonly epochsPerPeriod: bigint; readonly genesisRoot: Uint8Array; readonly forks: readonly BeaconFork[]; readonly strict: boolean }
+export interface BeaconHeader { readonly slot: bigint; readonly proposer: bigint; readonly parentRoot: Uint8Array; readonly stateRoot: Uint8Array; readonly bodyRoot: Uint8Array }
+export interface ExecutionHeader {
+  readonly parentHash: Uint8Array; readonly feeRecipient: Uint8Array; readonly stateRoot: Uint8Array; readonly receiptsRoot: Uint8Array; readonly bloom: Uint8Array; readonly prevRandao: Uint8Array
+  readonly number: bigint; readonly gasLimit: bigint; readonly gasUsed: bigint; readonly timestamp: bigint; readonly extraData: Uint8Array; readonly baseFee: bigint; readonly blockHash: Uint8Array
+  readonly transactionsRoot: Uint8Array; readonly withdrawalsRoot: Uint8Array; readonly blobGasUsed: bigint; readonly excessBlobGas: bigint
+  /** Set for a header read from an execution endpoint. */
+  readonly hasBlobs?: boolean
+}
+export interface LightHeader { readonly beacon: BeaconHeader; readonly execution: ExecutionHeader; readonly executionBranch: readonly Uint8Array[] }
+export interface SyncCommittee { readonly pubkeys: readonly Uint8Array[]; readonly aggregate: Uint8Array }
+export interface LightBootstrap { readonly header: LightHeader; readonly committee: SyncCommittee; readonly branch: readonly Uint8Array[] }
+/** One update of any kind; an absent part is null. */
+export interface LightUpdate {
+  readonly attested: LightHeader
+  readonly nextCommittee: SyncCommittee | null; readonly nextBranch: readonly Uint8Array[] | null
+  readonly finalized: LightHeader | null; readonly finalityBranch: readonly Uint8Array[] | null
+  readonly bits: Uint8Array; readonly signature: Uint8Array; readonly signatureSlot: bigint
+}
+export interface LightStore {
+  finalized: LightHeader; optimistic: LightHeader; committee: SyncCommittee; nextCommittee: SyncCommittee | null
+  best: LightUpdate | null; previousMax: number; currentMax: number
+}
+
+function lightError(reason: string): LightClientError { return new LightClientError({ reason }) }
+export function forkAtEpoch(spec: BeaconSpec, epoch: bigint): number {
+  let at = 0
+  spec.forks.forEach((f, i) => { if (epoch >= f.epoch) at = i })
+  return at
+}
+export function syncPeriod(spec: BeaconSpec, slot: bigint): bigint { return slot / spec.slotsPerEpoch / spec.epochsPerPeriod }
+function forkOfSlot(spec: BeaconSpec, slot: bigint): number { return forkAtEpoch(spec, slot / spec.slotsPerEpoch) }
+
+export function beaconRoot(b: BeaconHeader): Uint8Array { return merkleize([uintChunk(b.slot), uintChunk(b.proposer), b.parentRoot, b.stateRoot, b.bodyRoot], 8) }
+export function executionRoot(e: ExecutionHeader, fork: number): Uint8Array {
+  const fields = [
+    e.parentHash, bytesRoot(e.feeRecipient), e.stateRoot, e.receiptsRoot, bytesRoot(e.bloom), e.prevRandao, uintChunk(e.number), uintChunk(e.gasLimit), uintChunk(e.gasUsed), uintChunk(e.timestamp),
+    shortListRoot(e.extraData), uintChunk(e.baseFee), e.blockHash, e.transactionsRoot
+  ]
+  if (fork >= CAPELLA_LC) fields.push(e.withdrawalsRoot)
+  if (fork >= DENEB_LC) fields.push(uintChunk(e.blobGasUsed), uintChunk(e.excessBlobGas))
+  return merkleize(fields, fields.length <= 16 ? 16 : 32)
+}
+function committeeRoot(c: SyncCommittee): Uint8Array { return hashPair(merkleize(c.pubkeys.map((k) => bytesRoot(k)), c.pubkeys.length), bytesRoot(c.aggregate)) }
+export function forkDataRoot(version: Uint8Array, genesisRoot: Uint8Array): Uint8Array { return hashPair(bytesRoot(version), genesisRoot) }
+/** What the committee signs for a header: the root mixed with the sync-committee domain. */
+export function committeeSigningRoot(header: Uint8Array, version: Uint8Array, genesisRoot: Uint8Array): Uint8Array {
+  return hashPair(header, concatBytes([new Uint8Array([7, 0, 0, 0]), forkDataRoot(version, genesisRoot).subarray(0, 28)]))
+}
+
+export function headerProven(spec: BeaconSpec, h: LightHeader): boolean {
+  const fork = forkOfSlot(spec, h.beacon.slot)
+  if (!spec.strict && fork < CAPELLA_LC) return blankExecution(h)
+  return fork >= BELLATRIX_LC && h.executionBranch.length === 4 && branchHolds(executionRoot(h.execution, fork), h.executionBranch, 25, h.beacon.bodyRoot)
+}
+/** The spec lets a branch from a later container start with zeros for the levels its fork does not have. */
+function proves(spec: BeaconSpec, leaf: Uint8Array, branch: readonly Uint8Array[], index: number, root: Uint8Array): boolean {
+  const extra = branch.length - (index < 64 ? 5 : index < 128 ? 6 : 7)
+  return spec.strict || extra <= 0 ? branchHolds(leaf, branch, index, root) : branch.slice(0, extra).every(allZero) && branchHolds(leaf, branch.slice(extra), index, root)
+}
+function currentIndex(spec: BeaconSpec, slot: bigint): number { return forkOfSlot(spec, slot) >= ELECTRA_LC ? 86 : 54 }
+function nextIndex(spec: BeaconSpec, slot: bigint): number { return forkOfSlot(spec, slot) >= ELECTRA_LC ? 87 : 55 }
+function finalizedIndex(spec: BeaconSpec, slot: bigint): number { return forkOfSlot(spec, slot) >= ELECTRA_LC ? 169 : 105 }
+
+function allZero(b: Uint8Array): boolean { return b.every((x) => x === 0) }
+function blankExecution(h: LightHeader): boolean {
+  const e = h.execution
+  return e.number === 0n && e.gasLimit === 0n && e.gasUsed === 0n && e.timestamp === 0n && e.baseFee === 0n && e.blobGasUsed === 0n && e.excessBlobGas === 0n && e.extraData.length === 0
+    && [e.parentHash, e.feeRecipient, e.stateRoot, e.receiptsRoot, e.bloom, e.prevRandao, e.blockHash, e.transactionsRoot, e.withdrawalsRoot, ...h.executionBranch].every(allZero)
+}
+function blankHeader(h: LightHeader): boolean {
+  const b = h.beacon
+  return b.slot === 0n && b.proposer === 0n && [b.parentRoot, b.stateRoot, b.bodyRoot].every(allZero) && blankExecution(h)
+}
+export function participants(u: LightUpdate): number { let n = 0; for (let i = 0; i < u.bits.length * 8; i++) if (participates(u.bits, i)) n++; return n }
+function hasNextCommittee(u: LightUpdate): boolean { return u.nextCommittee !== null && u.nextBranch !== null }
+function hasFinality(u: LightUpdate): boolean { return u.finalized !== null && u.finalityBranch !== null && !u.finalityBranch.every(allZero) }
+function finalizedSlot(u: LightUpdate): bigint { return u.finalized === null ? 0n : u.finalized.beacon.slot }
+function supermajority(spec: BeaconSpec, n: number): boolean { return n * 3 >= spec.committee * 2 }
+function sameCommittee(a: SyncCommittee, b: SyncCommittee): boolean { return bytesEqual(a.aggregate, b.aggregate) && a.pubkeys.length === b.pubkeys.length && a.pubkeys.every((k, i) => bytesEqual(k, b.pubkeys[i]!)) }
+
+export effect function verifyBootstrap(spec: BeaconSpec, b: LightBootstrap, checkpoint: Uint8Array): void!LightClientError {
+  const h = b.header.beacon
+  if (!headerProven(spec, b.header)) throw lightError("InvalidExecutionPayloadProof")
+  if (!proves(spec, committeeRoot(b.committee), b.branch, currentIndex(spec, h.slot), h.stateRoot)) throw lightError("InvalidCurrentSyncCommitteeProof")
+  if (!bytesEqual(beaconRoot(h), checkpoint)) throw lightError("InvalidHeaderHash")
+}
+export function openStore(b: LightBootstrap): LightStore {
+  return { finalized: b.header, optimistic: b.header, committee: b.committee, nextCommittee: null, best: null, previousMax: 0, currentMax: 0 }
+}
+
+effect function verifyFinality(spec: BeaconSpec, u: LightUpdate): void!LightClientError {
+  const f = u.finalized
+  const attested = u.attested.beacon
+  if (f === null) {
+    if (u.finalityBranch !== null) throw lightError("InvalidFinalityProof")
+    return
+  }
+  if (f.beacon.slot === 0n) {
+    const none = u.finalityBranch === null || u.finalityBranch.every(allZero)
+    const genesis = !spec.strict && !none && proves(spec, ZERO_CHUNK, u.finalityBranch!, finalizedIndex(spec, attested.slot), attested.stateRoot)
+    if (!blankHeader(f) || !(none || genesis)) throw lightError("InvalidFinalityProof")
+    return
+  }
+  if (u.finalityBranch === null) throw lightError("InvalidFinalityProof")
+  if (!headerProven(spec, f)) throw lightError("InvalidExecutionPayloadProof")
+  if (!proves(spec, beaconRoot(f.beacon), u.finalityBranch, finalizedIndex(spec, attested.slot), attested.stateRoot)) throw lightError("InvalidFinalityProof")
+}
+/** Checks an update against the store; the store does not change. */
+export effect function verifyUpdate(spec: BeaconSpec, s: LightStore, u: LightUpdate, currentSlot: bigint): void!LightClientError {
+  const attested = u.attested.beacon
+  if (participants(u) === 0) throw lightError("InsufficientParticipation")
+  if (!headerProven(spec, u.attested)) throw lightError("InvalidExecutionPayloadProof")
+  if (currentSlot < u.signatureSlot || u.signatureSlot <= attested.slot || attested.slot < finalizedSlot(u)) throw lightError("InvalidTimestamp")
+  const storePeriod = syncPeriod(spec, s.finalized.beacon.slot)
+  const signedPeriod = syncPeriod(spec, u.signatureSlot)
+  if (signedPeriod !== storePeriod && (s.nextCommittee === null || signedPeriod !== storePeriod + 1n)) throw lightError("InvalidPeriod")
+  const attestedPeriod = syncPeriod(spec, attested.slot)
+  try verifyFinality(spec, u)
+  if (u.nextCommittee !== null && u.nextBranch !== null) {
+    if (attestedPeriod === storePeriod && s.nextCommittee !== null && !sameCommittee(s.nextCommittee, u.nextCommittee)) throw lightError("InvalidNextSyncCommitteeProof")
+    if (!proves(spec, committeeRoot(u.nextCommittee), u.nextBranch, nextIndex(spec, attested.slot), attested.stateRoot)) throw lightError("InvalidNextSyncCommitteeProof")
+  } else if (u.nextCommittee !== null || u.nextBranch !== null) throw lightError("InvalidNextSyncCommitteeProof")
+  const signers = signedPeriod === storePeriod ? s.committee : s.nextCommittee!
+  const before = u.signatureSlot === 0n ? 0n : u.signatureSlot - 1n
+  const root = committeeSigningRoot(beaconRoot(attested), spec.forks[forkOfSlot(spec, before)]!.version, spec.genesisRoot)
+  if (!committeeSigned(signers.pubkeys, u.bits, root, u.signature)) throw lightError("InvalidSignature")
+  if (attested.slot <= s.finalized.beacon.slot && !(s.nextCommittee === null && hasNextCommittee(u) && attestedPeriod === storePeriod)) throw lightError("NotRelevant")
+}
+
+/** `is_better_update` of the consensus-specs. */
+export function isBetterUpdate(spec: BeaconSpec, a: LightUpdate, b: LightUpdate): boolean {
+  const n = participants(a)
+  const m = participants(b)
+  const quorum = supermajority(spec, n)
+  if (quorum !== supermajority(spec, m)) return quorum
+  if (!quorum && n !== m) return n > m
+  const period = (slot: bigint): bigint => syncPeriod(spec, slot)
+  const relevant = (u: LightUpdate): boolean => hasNextCommittee(u) && period(u.attested.beacon.slot) === period(u.signatureSlot)
+  if (relevant(a) !== relevant(b)) return relevant(a)
+  if (hasFinality(a) !== hasFinality(b)) return hasFinality(a)
+  if (hasFinality(a)) {
+    const samePeriod = (u: LightUpdate): boolean => period(finalizedSlot(u)) === period(u.attested.beacon.slot)
+    if (samePeriod(a) !== samePeriod(b)) return samePeriod(a)
+  }
+  if (n !== m) return n > m
+  if (a.attested.beacon.slot !== b.attested.beacon.slot) return a.attested.beacon.slot < b.attested.beacon.slot
+  return a.signatureSlot < b.signatureSlot
+}
+/** Moves the store to an update; the root of a new finalized checkpoint, or null. */
+function adoptUpdate(spec: BeaconSpec, s: LightStore, u: LightUpdate, verified: boolean): Uint8Array | null {
+  const storePeriod = syncPeriod(spec, s.finalized.beacon.slot)
+  const period = syncPeriod(spec, finalizedSlot(u))
+  if (s.nextCommittee === null) {
+    if (period !== storePeriod) return null
+    s.nextCommittee = u.nextCommittee
+  } else if (period === storePeriod + 1n) {
+    s.committee = s.nextCommittee
+    s.nextCommittee = u.nextCommittee
+    s.previousMax = s.currentMax
+    s.currentMax = 0
+  }
+  const f = u.finalized
+  if (f === null || f.beacon.slot <= s.finalized.beacon.slot) return null
+  const newEpoch = f.beacon.slot / spec.slotsPerEpoch > s.finalized.beacon.slot / spec.slotsPerEpoch
+  s.finalized = f
+  if (f.beacon.slot > s.optimistic.beacon.slot) s.optimistic = f
+  return verified && (newEpoch || f.beacon.slot % spec.slotsPerEpoch === 0n) ? beaconRoot(f.beacon) : null
+}
+function optimisticQuorum(spec: BeaconSpec, s: LightStore, n: number): boolean {
+  const seen = Math.max(s.currentMax, s.previousMax)
+  return !spec.strict || supermajority(spec, seen) ? n > Math.floor(seen / 2) : supermajority(spec, n)
+}
+/** Applies a verified update; the root of a new finalized checkpoint, or null. */
+export function applyUpdate(spec: BeaconSpec, s: LightStore, u: LightUpdate): Uint8Array | null {
+  const n = participants(u)
+  if ((hasFinality(u) || hasNextCommittee(u)) && (s.best === null || isBetterUpdate(spec, u, s.best))) s.best = u
+  s.currentMax = Math.max(s.currentMax, n)
+  if (optimisticQuorum(spec, s, n) && u.attested.beacon.slot > s.optimistic.beacon.slot) s.optimistic = u.attested
+  const learnsNext = s.nextCommittee === null && hasNextCommittee(u) && hasFinality(u) && syncPeriod(spec, finalizedSlot(u)) === syncPeriod(spec, u.attested.beacon.slot)
+  if (!supermajority(spec, n) || !(finalizedSlot(u) > s.finalized.beacon.slot || learnsNext)) return null
+  const checkpoint = adoptUpdate(spec, s, u, true)
+  s.best = null
+  return checkpoint
+}
+/** Falls back to the best update seen once a whole period has passed without finality. */
+export function forceUpdate(spec: BeaconSpec, s: LightStore, currentSlot: bigint): Uint8Array | null {
+  const u = s.best
+  if (u === null || currentSlot <= s.finalized.beacon.slot + spec.slotsPerEpoch * spec.epochsPerPeriod || (spec.strict && !supermajority(spec, participants(u)))) return null
+  const ahead = finalizedSlot(u) > s.finalized.beacon.slot
+  const checkpoint = adoptUpdate(spec, s, ahead ? u : { ...u, finalized: u.attested }, ahead && hasFinality(u))
+  s.best = null
+  return checkpoint
+}

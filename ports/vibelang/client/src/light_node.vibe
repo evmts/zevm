@@ -1,0 +1,396 @@
+// A light node: consensus-verified heads, and execution data checked against them
+// (`LightModeState` in src/node/runtime.zig, src/light_follow.zig, src/light_proof.zig,
+// src/light_history.zig, src/light_exec.zig, and the light part of src/rpc/dispatch_wiring.zig).
+import { type BeaconNetwork } from "./beacon.vibe"
+import { type SyncEngine, advanceSync, copyEngine, newSyncEngine, syncFrom } from "./light_sync.vibe"
+import { type ExecutionHeader, type LightHeader } from "./light_client.vibe"
+import { type ChainConfig, MAINNET_BPO1, MAINNET_BPO2, MAINNET_CONFIG, CANCUN, OSAKA, PRAGUE, UNSCHEDULED, chainConfigForHardfork, resolveHardfork } from "./fork.vibe"
+import { type RemoteAccount, type RemoteState, WorldState } from "./state.vibe"
+import { type Header, EMPTY_OMMERS_HASH, ZERO_NONCE, ZERO_HASH, headerHash } from "./header.vibe"
+import { EMPTY_TRIE_ROOT, verifyProof } from "./trie.vibe"
+import { EMPTY_CODE_HASH, keccakBytes } from "./crypto.vibe"
+import { rlpEncodeBig, rlpEncodeBytes, rlpEncodeList } from "./rlp.vibe"
+import { EMPTY_BYTES, U64_MAX, U256_MAX, addressHex, bigToBytes, bytesEqual, bytesToBig, bytesToHex, bytesToHexRaw, hash32, hexToBytesOrNull, quantity } from "./bytes.vibe"
+import { HISTORY_STORAGE_ADDRESS } from "./block.vibe"
+import { type EvmBackend, type EvmBlock } from "./evm_interface.vibe"
+import { Chain } from "./chain.vibe"
+import { BLANK_GENESIS, HISTORY_STORAGE_CODE } from "./genesis.vibe"
+import { DevNode, defaultNodeOptions } from "./node.vibe"
+import { type Overrides, blockOverrides } from "./simulate_v1.vibe"
+import { type AlterBlock, applyStateOverrides, createAccessList, estimateGas, ethCall, parseCallRequest } from "./simulate.vibe"
+import { parseJsonText } from "./json.vibe"
+import { type JsonObject, RpcError, asAddress, asU256, exactParams, isObject, isQuantityText, noParams, paramItems, rpcFailure } from "./rpc_values.vibe"
+import { fetchAndWait, jsonQuote, toBig, unixSeconds, writeCheckpoint, writeError } from "./platform.ts"
+
+/** `LIGHT_RETAINED_HISTORY_BACKTRACK`: how far behind the head a number may be. */
+const LIGHT_HISTORY = 8190n
+const PROOF_TIMEOUT_MS = 30000
+const MAX_PROOF_RESPONSE = 4194304
+const RETRY_FIRST_S = 1n
+const RETRY_MOST_S = 30n
+
+export interface LightOptions {
+  readonly network: BeaconNetwork; readonly beacons: readonly string[]; readonly executions: readonly string[]
+  readonly checkpoint: Uint8Array; readonly source: "explicit" | "persisted" | "default"; readonly directory: string
+  readonly maxAge: bigint; readonly strictAge: boolean; readonly evm: EvmBackend
+}
+/** `executionConfig`: mainnet, or a testnet that starts at the merge with its own times. */
+export function lightChainConfig(name: string): ChainConfig {
+  if (name === "mainnet") return MAINNET_CONFIG
+  const times = name === "sepolia" ? [1677557088n, 1706655072n, 1741159776n, 1760427360n, 1761017184n, 1761607008n]
+    : name === "holesky" ? [1696000704n, 1707305664n, 1740434112n, 1759308480n, 1759800000n, 1760389824n] : [0n, 0n, 1742999832n, 1761677592n, 1762365720n, 1762955544n]
+  return { ...chainConfigForHardfork(OSAKA), times: [...times.slice(0, 4), UNSCHEDULED], blobSchedule: [{ ...MAINNET_BPO1, timestamp: times[4]! }, { ...MAINNET_BPO2, timestamp: times[5]! }] }
+}
+
+export class LightNode {
+  readonly config: ChainConfig
+  engine: SyncEngine
+  /** Execution headers proven earlier, by block number. */
+  retained = new Map<bigint, ExecutionHeader>()
+  activeExecution = 0
+  /** Why the last read from the execution endpoint is not usable. */
+  failure: string | null = null
+  /** Called with the old and the new head after the head has moved. */
+  onAdvance: ((from: ExecutionHeader, to: ExecutionHeader) => void) | null = null
+  private saved: Uint8Array | null
+  private retryAt = 0n
+  private retryDelay = RETRY_FIRST_S
+  constructor(readonly options: LightOptions) {
+    this.config = lightChainConfig(options.network.name)
+    this.engine = newSyncEngine(options.network, options.beacons, options.maxAge, options.strictAge)
+    this.saved = options.source === "persisted" ? options.checkpoint : null
+  }
+  latest(): LightHeader { return this.engine.store!.optimistic }
+  /** The newest verified block number; 0 before the first sync. */
+  lastHead(): bigint { return this.engine.synced ? this.latest().execution.number : 0n }
+  finalized(): LightHeader { return this.engine.verified! }
+  slotsAgree(): boolean { return this.engine.synced && this.finalized().beacon.slot <= this.latest().beacon.slot }
+  status(): string { return !this.engine.synced ? "syncing" : this.slotsAgree() ? "synced" : "error" }
+  ready(): boolean { return this.status() === "synced" }
+
+  private adopt(e: SyncEngine): void {
+    const before = this.engine.synced ? this.latest().execution : null
+    this.keep(e)
+    const now = this.latest().execution
+    if (before !== null && this.onAdvance !== null && !bytesEqual(before.blockHash, now.blockHash)) this.onAdvance(before, now)
+  }
+  private keep(e: SyncEngine): void {
+    this.engine = e
+    const final = this.finalized().execution
+    const head = this.latest().execution.number
+    for (const n of [...this.retained.keys()]) if (n !== 0n && (n > final.number || n + LIGHT_HISTORY < head || n > head)) this.retained.delete(n)
+    this.retained.set(final.number, final)
+    const checkpoint = e.checkpoint
+    if (checkpoint === null || (this.saved !== null && bytesEqual(this.saved, checkpoint))) return
+    if (writeCheckpoint(this.options.directory, bytesToHexRaw(checkpoint))) this.saved = checkpoint
+    else writeError("light_checkpoint_save_failed")
+  }
+  /** One step: the first sync, a new start after an error, or the current slot. */
+  step(): void {
+    const now = unixSeconds()
+    if (now < this.retryAt) return
+    const e = copyEngine(this.engine)
+    const ready = this.ready()
+    const from = this.engine.synced && this.engine.checkpoint !== null ? this.engine.checkpoint : this.options.checkpoint
+    const why = ready ? advanceOnce(e) : syncOnce(e, from)
+    if (why === null) { this.retryAt = 0n; this.retryDelay = RETRY_FIRST_S; this.adopt(e); return }
+    if (ready) { this.engine.active = e.active; this.engine.failures = e.failures }
+    writeError("light sync failed phase=" + (ready ? "advance" : "initial") + " error=" + why + " retry_in_seconds=" + String(this.retryDelay))
+    this.retryAt = now + this.retryDelay
+    this.retryDelay = this.retryDelay * 2n > RETRY_MOST_S ? RETRY_MOST_S : this.retryDelay * 2n
+  }
+  /** The result of one call to the execution endpoint; a failure sets `failure`. */
+  ask(method: string, params: readonly string[]): unknown {
+    const urls = this.options.executions
+    const r = urls.length === 0 ? null : fetchAndWait(urls[this.activeExecution % urls.length]!, '{"jsonrpc":"2.0","id":1,"method":"' + method + '","params":[' + params.join(",") + "]}", PROOF_TIMEOUT_MS, MAX_PROOF_RESPONSE)
+    if (r === null || r.status !== 200) return this.refuse("UpstreamRpcFailed")
+    const parsed = parseJsonText(r.text)
+    if (parsed === null || !isObject(parsed.value)) return this.refuse("InvalidUpstreamRpcResponse")
+    const v = parsed.value
+    if (v.error !== undefined && v.error !== null) return this.refuse("UpstreamRpcFailed")
+    return v.result === undefined ? this.refuse("InvalidUpstreamRpcResponse") : v.result
+  }
+  refuse(reason: string): undefined { if (this.failure === null) this.failure = reason; return undefined }
+}
+function advanceOnce(e: SyncEngine): string | null { return runSync(advanceSync(e)) }
+function syncOnce(e: SyncEngine, checkpoint: Uint8Array): string | null { return runSync(syncFrom(e, checkpoint)) }
+
+// ---- proofs ----
+interface ProvenAccount { readonly nonce: bigint; readonly balance: bigint; readonly storageRoot: Uint8Array; readonly codeHash: Uint8Array }
+const NO_ACCOUNT: ProvenAccount = { nonce: 0n, balance: 0n, storageRoot: EMPTY_TRIE_ROOT, codeHash: EMPTY_CODE_HASH }
+function proofQuantity(v: unknown, most: bigint): bigint | null {
+  if (typeof v !== "string" || !/^0x[0-9a-fA-F]{1,64}$/.test(v)) return null
+  const n = toBig(v)
+  return n > most ? null : n
+}
+export function proofBytes(v: unknown, size: number): Uint8Array | null { const b = typeof v === "string" ? hexToBytesOrNull(v) : null; return b !== null && (size < 0 || b.length === size) ? b : null }
+function proofNodes(v: unknown): Uint8Array[] | null {
+  if (!Array.isArray(v)) return null
+  const out: Uint8Array[] = []
+  for (const x of v) { const b = proofBytes(x, -1); if (b === null) return null; out.push(b) }
+  return out
+}
+/** The proven value of a key (empty for absence), or null when the proof does not hold. */
+effect function provenLeaf(root: Uint8Array, key: Uint8Array, nodes: Uint8Array[]): Uint8Array | null {
+  let bad = false
+  const v = verifyProof(root, keccakBytes(key), nodes) catch (_e) => { bad = true; return null }
+  return bad ? null : v === null ? EMPTY_BYTES : v
+}
+function leafAt(root: Uint8Array, key: Uint8Array, nodes: Uint8Array[]): Uint8Array | null { return runSync(provenLeaf(root, key, nodes)) }
+
+/** State under one proven state root, read with `eth_getProof` and `eth_getCode`. */
+export class ProofState implements RemoteState {
+  private leaves = new Map<bigint, ProvenAccount>()
+  private codes = new Map<string, Uint8Array>()
+  private tag: string
+  constructor(private node: LightNode, private root: Uint8Array, number: bigint) { this.tag = jsonQuote(quantity(number)) }
+  get failed(): boolean { return this.node.failure !== null }
+  private proof(a: bigint, slot: bigint | null): Record<string, unknown> | null {
+    const v = this.node.ask("eth_getProof", [jsonQuote(addressHex(a)), slot === null ? "[]" : "[" + jsonQuote(hash32(slot)) + "]", this.tag])
+    if (this.failed) return null
+    if (!isObject(v)) { this.node.refuse("MalformedProof"); return null }
+    return v
+  }
+  private checked(a: bigint, v: Record<string, unknown>): ProvenAccount | null {
+    const nonce = proofQuantity(v.nonce, U64_MAX)
+    const balance = proofQuantity(v.balance, U256_MAX)
+    const codeHash = proofBytes(v.codeHash, 32)
+    const storageRoot = proofBytes(v.storageHash === undefined ? v.storageRoot : v.storageHash, 32)
+    const nodes = proofNodes(v.accountProof)
+    if (nonce === null || balance === null || codeHash === null || storageRoot === null || nodes === null) { this.node.refuse("MalformedProof"); return null }
+    const leaf = leafAt(this.root, bigToBytes(a, 20), nodes)
+    const blank = nonce === 0n && balance === 0n && (bytesEqual(codeHash, ZERO_HASH) || bytesEqual(codeHash, EMPTY_CODE_HASH)) && (bytesEqual(storageRoot, ZERO_HASH) || bytesEqual(storageRoot, EMPTY_TRIE_ROOT))
+    if (leaf !== null && leaf.length === 0 && blank) return NO_ACCOUNT
+    const claim = rlpEncodeList([rlpEncodeBig(nonce), rlpEncodeBig(balance), rlpEncodeBytes(storageRoot), rlpEncodeBytes(codeHash)])
+    if (leaf === null || !bytesEqual(leaf, claim)) { this.node.refuse("ProofVerifyFailed"); return null }
+    return { nonce, balance, storageRoot, codeHash }
+  }
+  leaf(a: bigint): ProvenAccount | null {
+    const known = this.leaves.get(a)
+    if (known !== undefined) return known
+    const v = this.proof(a, null)
+    const found = v === null ? null : this.checked(a, v)
+    if (found !== null) this.leaves.set(a, found)
+    return found
+  }
+  code(a: bigint, hash: Uint8Array): Uint8Array {
+    if (bytesEqual(hash, EMPTY_CODE_HASH)) return EMPTY_BYTES
+    const id = bytesToHexRaw(hash)
+    const known = this.codes.get(id)
+    if (known !== undefined) return known
+    const v = this.node.ask("eth_getCode", [jsonQuote(addressHex(a)), this.tag])
+    if (this.failed) return EMPTY_BYTES
+    const code = proofBytes(v, -1)
+    if (code === null) { this.node.refuse("MalformedProof"); return EMPTY_BYTES }
+    if (!bytesEqual(keccakBytes(code), hash)) { this.node.refuse("ProofVerifyFailed"); return EMPTY_BYTES }
+    this.codes.set(id, code)
+    return code
+  }
+  account(a: bigint): RemoteAccount | null {
+    const leaf = this.leaf(a)
+    if (leaf === null || leaf === NO_ACCOUNT) return null
+    return { nonce: leaf.nonce, balance: leaf.balance, code: this.code(a, leaf.codeHash), codeHash: leaf.codeHash }
+  }
+  slot(a: bigint, slot: bigint): bigint {
+    const known = this.leaves.get(a)
+    if (known !== undefined && bytesEqual(known.storageRoot, EMPTY_TRIE_ROOT)) return 0n
+    const v = this.proof(a, slot)
+    const leaf = v === null ? null : this.checked(a, v)
+    if (v === null || leaf === null || bytesEqual(leaf.storageRoot, EMPTY_TRIE_ROOT)) return 0n
+    const entry = Array.isArray(v.storageProof) ? v.storageProof.find((x: unknown) => isObject(x) && proofQuantity(x.key, U256_MAX) === slot) : undefined
+    const value = isObject(entry) ? proofQuantity(entry.value, U256_MAX) : null
+    const nodes = isObject(entry) ? proofNodes(entry.proof) : null
+    if (value === null || nodes === null) { this.node.refuse("MalformedProof"); return 0n }
+    const held = leafAt(leaf.storageRoot, bigToBytes(slot, 32), nodes)
+    if (held === null || !bytesEqual(held, value === 0n ? EMPTY_BYTES : rlpEncodeBig(value))) { this.node.refuse("ProofVerifyFailed"); return 0n }
+    return value
+  }
+}
+
+// ---- heads ----
+/** A block of the execution endpoint whose hash is `hash`; null sets `failure`. */
+export function headerByHash(l: LightNode, hash: Uint8Array, number: bigint | null): Header | null {
+  const v = l.ask("eth_getBlockByHash", [jsonQuote(bytesToHex(hash)), "false"])
+  if (l.failure !== null) return null
+  if (v === null) { l.refuse("ProofVerifyFailed"); return null }
+  const h = isObject(v) ? strictHeader(v) : null
+  const claimed = isObject(v) ? proofBytes(v.hash, 32) : null
+  if (h === null) { l.refuse("MalformedProof"); return null }
+  if ((number !== null && h.number !== number) || !bytesEqual(headerHash(h), hash)) { l.refuse("ProofVerifyFailed"); return null }
+  if (claimed === null || !bytesEqual(claimed, hash)) { l.refuse(claimed === null ? "MalformedProof" : "ProofVerifyFailed"); return null }
+  return h
+}
+/** All fields of a header since London; null when one is absent or malformed. */
+export function strictHeader(b: Record<string, unknown>): Header | null {
+  if (b.blockAccessListHash !== undefined) return null
+  let bad = false
+  const fixed = (k: string, size: number): Uint8Array => { const v = proofBytes(b[k], size); if (v === null) bad = true; return v === null ? ZERO_HASH : v }
+  const amount = (k: string, most: bigint): bigint => { const s = b[k]; if (!isQuantityText(s) || toBig(s) > most) { bad = true; return 0n } return toBig(s) }
+  const header: Header = {
+    parentHash: fixed("parentHash", 32), ommersHash: fixed("sha3Uncles", 32), coinbase: bytesToBig(fixed("miner", 20)), stateRoot: fixed("stateRoot", 32), transactionsRoot: fixed("transactionsRoot", 32),
+    receiptsRoot: fixed("receiptsRoot", 32), bloom: fixed("logsBloom", 256), difficulty: amount("difficulty", U256_MAX), number: amount("number", U64_MAX), gasLimit: amount("gasLimit", U64_MAX),
+    gasUsed: amount("gasUsed", U64_MAX), timestamp: amount("timestamp", U64_MAX), extraData: fixed("extraData", -1), mixHash: fixed("mixHash", 32), nonce: fixed("nonce", 8), baseFee: amount("baseFeePerGas", U256_MAX),
+    withdrawalsRoot: b.withdrawalsRoot === undefined ? null : fixed("withdrawalsRoot", 32), blobGasUsed: b.blobGasUsed === undefined ? null : amount("blobGasUsed", U64_MAX),
+    excessBlobGas: b.excessBlobGas === undefined ? null : amount("excessBlobGas", U64_MAX), parentBeaconRoot: b.parentBeaconBlockRoot === undefined ? null : fixed("parentBeaconBlockRoot", 32),
+    requestsHash: b.requestsHash === undefined ? null : fixed("requestsHash", 32)
+  }
+  return bad || header.extraData.length > 32 ? null : header
+}
+/** `executionFields`: a proven header in the form the beacon chain uses. */
+export function asExecution(h: Header, hash: Uint8Array): ExecutionHeader {
+  return {
+    parentHash: h.parentHash, feeRecipient: bigToBytes(h.coinbase, 20), stateRoot: h.stateRoot, receiptsRoot: h.receiptsRoot, bloom: h.bloom, prevRandao: h.mixHash, number: h.number, gasLimit: h.gasLimit,
+    gasUsed: h.gasUsed, timestamp: h.timestamp, extraData: h.extraData, baseFee: h.baseFee === null ? 0n : h.baseFee, blockHash: hash, transactionsRoot: ZERO_HASH, withdrawalsRoot: ZERO_HASH,
+    blobGasUsed: h.blobGasUsed === null ? 0n : h.blobGasUsed, excessBlobGas: h.excessBlobGas === null ? 0n : h.excessBlobGas, hasBlobs: h.excessBlobGas !== null
+  }
+}
+/** The hash of an ancestor, from the parent link or the EIP-2935 contract; null sets `failure`. */
+function ancestorHash(l: LightNode, number: bigint): Uint8Array | null {
+  const anchor = l.latest().execution
+  const distance = anchor.number - number
+  if (distance <= 0n || distance > LIGHT_HISTORY) { l.refuse("ProofVerifyFailed"); return null }
+  if (distance === 1n) return anchor.parentHash
+  if (resolveHardfork(l.config, anchor.number, anchor.timestamp) < PRAGUE) { l.refuse("ProofVerifyFailed"); return null }
+  const s = new ProofState(l, anchor.stateRoot, anchor.number)
+  const contract = s.leaf(HISTORY_STORAGE_ADDRESS)
+  if (contract === null) return null
+  if (!bytesEqual(contract.codeHash, keccakBytes(hexToBytesOrNull(HISTORY_STORAGE_CODE)!))) { l.refuse("ProofVerifyFailed"); return null }
+  const v = s.slot(HISTORY_STORAGE_ADDRESS, number % 8191n)
+  if (l.failure !== null) return null
+  if (v === 0n) { l.refuse("ProofVerifyFailed"); return null }
+  return bigToBytes(v, 32)
+}
+function heldHeads(l: LightNode): ExecutionHeader[] { return [l.latest().execution, l.finalized().execution, ...l.retained.values()] }
+function headByNumber(l: LightNode, number: bigint): ExecutionHeader | null {
+  const held = heldHeads(l).find((e) => e.number === number)
+  if (held !== undefined) return held
+  if (number === 0n) { l.refuse("ProofVerifyFailed"); return null }
+  const hash = ancestorHash(l, number)
+  const h = hash === null ? null : headerByHash(l, hash, number)
+  return hash === null || h === null ? null : asExecution(h, hash)
+}
+export function headByHash(l: LightNode, hash: Uint8Array): ExecutionHeader | null {
+  const held = heldHeads(l).find((e) => bytesEqual(e.blockHash, hash))
+  if (held !== undefined) return held
+  const h = headerByHash(l, hash, null)
+  const canonical = h === null ? null : ancestorHash(l, h.number)
+  if (h === null || canonical === null) return null
+  if (!bytesEqual(canonical, hash)) { l.refuse("ProofVerifyFailed"); return null }
+  return asExecution(h, hash)
+}
+
+// ---- requests ----
+export effect function lightFailure(l: LightNode): void!RpcError { const f = l.failure; if (f !== null) throw rpcFailure(f) }
+export effect function lightSelector(v: unknown): string!RpcError {
+  if (v === "pending") throw rpcFailure("ModeUnsupported")
+  if (v === "latest" || v === "safe" || v === "finalized" || v === "earliest") return v
+  if (!isQuantityText(v) || toBig(v) > U64_MAX) throw rpcFailure("InvalidParams")
+  return v
+}
+export effect function mustBeReady(l: LightNode): void!RpcError {
+  if (l.ready()) l.step()
+  if (!l.ready()) throw rpcFailure("LightNotReady")
+}
+/** The proven header of a selector. */
+export effect function resolveHead(l: LightNode, selector: string): ExecutionHeader!RpcError {
+  if (selector === "latest") return l.latest().execution
+  if (selector === "safe" || selector === "finalized") return l.finalized().execution
+  const number = selector === "earliest" ? 0n : toBig(selector)
+  const head = l.latest().execution.number
+  if (number !== 0n && (number > head || head - number > LIGHT_HISTORY)) throw rpcFailure("InvalidParams")
+  const e = headByNumber(l, number)
+  try lightFailure(l)
+  return e!
+}
+/** The same, after the head has moved to the current slot. */
+effect function selectHead(l: LightNode, selector: string): ExecutionHeader!RpcError { try mustBeReady(l); return try resolveHead(l, selector) }
+export effect function lightRead(l: LightNode, method: string, params: unknown): unknown!RpcError {
+  const slotted = method === "eth_getStorageAt"
+  const p = try exactParams(params, slotted ? 3 : 2)
+  const a = try asAddress(p[0])
+  const slot = slotted ? try asU256(p[1]) : 0n
+  // A malformed selector is refused before the node's state is looked at.
+  const selector = try lightSelector(p[slotted ? 2 : 1])
+  const e = try selectHead(l, selector)
+  const s = new ProofState(l, e.stateRoot, e.number)
+  if (slotted) {
+    const v = s.slot(a, slot)
+    try lightFailure(l)
+    return hash32(v)
+  }
+  const leaf = s.leaf(a)
+  try lightFailure(l)
+  if (method === "eth_getBalance") return quantity(leaf!.balance)
+  if (method === "eth_getTransactionCount") return quantity(leaf!.nonce)
+  const code = s.code(a, leaf!.codeHash)
+  try lightFailure(l)
+  return bytesToHex(code)
+}
+/** `executionFork`: a header with blob fields is Cancun or later whatever the schedule says. */
+export function executionFork(l: LightNode, e: ExecutionHeader): number { const hf = resolveHardfork(l.config, e.number, e.timestamp); return e.hasBlobs === true && hf < CANCUN ? CANCUN : hf }
+/** A node whose only block is the proven one and whose state is read with proofs. */
+function callNode(l: LightNode, e: ExecutionHeader, moved: boolean): DevNode {
+  const hf = executionFork(l, e)
+  // The fork is the block's own, unless an override moves its time.
+  const config = moved ? l.config : { ...chainConfigForHardfork(hf), blobSchedule: l.config.blobSchedule }
+  const header: Header = {
+    parentHash: e.parentHash, ommersHash: EMPTY_OMMERS_HASH, coinbase: bytesToBig(e.feeRecipient), stateRoot: e.stateRoot, transactionsRoot: e.transactionsRoot, receiptsRoot: e.receiptsRoot, bloom: e.bloom, difficulty: 0n,
+    number: e.number, gasLimit: e.gasLimit, gasUsed: e.gasUsed, timestamp: e.timestamp, extraData: e.extraData, mixHash: e.prevRandao, nonce: ZERO_NONCE, baseFee: e.baseFee, withdrawalsRoot: null, blobGasUsed: e.blobGasUsed,
+    excessBlobGas: hf >= CANCUN ? e.excessBlobGas : null, parentBeaconRoot: null, requestsHash: null
+  }
+  const chain = new Chain(l.options.evm, config, l.options.network.chainId, null, false)
+  chain.setGenesis({ header, transactions: [], ommers: [], withdrawals: null, size: 0 }, e.blockHash)
+  chain.rootKnown = true
+  chain.state.remote = new ProofState(l, e.stateRoot, e.number)
+  const ancestors: Uint8Array[] = [e.parentHash]
+  chain.state.hashOfBlock = (number) => {
+    const age = Number(e.number - number)
+    if (age === 0) return bytesToBig(e.blockHash)
+    if (age < 0 || age > 256) { l.refuse("ProofVerifyFailed"); return 0n }
+    while (ancestors.length < age && l.failure === null) {
+      const parent = headerByHash(l, ancestors[ancestors.length - 1]!, e.number - toBig(ancestors.length))
+      if (parent !== null) ancestors.push(parent.parentHash)
+    }
+    return ancestors.length < age ? 0n : bytesToBig(ancestors[age - 1]!)
+  }
+  return new DevNode({ ...defaultNodeOptions(l.options.evm), config, chainId: l.options.network.chainId, gasLimit: e.gasLimit, blobBaseFee: 0n }, BLANK_GENESIS, chain, null)
+}
+function numberOnly(v: unknown): bigint | null { return isQuantityText(v) ? toBig(v) : null }
+effect function runCall(n: DevNode, method: string, params: unknown[], alter: AlterBlock): unknown!RpcError {
+  if (method === "eth_call") return try ethCall(n, params, numberOnly, alter)
+  if (method === "eth_createAccessList") return try createAccessList(n, params, numberOnly, alter)
+  const gas = try estimateGas(n, params, numberOnly, alter)
+  return quantity(gas)
+}
+const NO_OVERRIDES: Overrides = { number: null, time: null, gasLimit: null, coinbase: null, prevRandao: null, baseFee: null, blobBaseFee: null }
+export effect function lightCall(l: LightNode, method: string, params: unknown): unknown!RpcError {
+  const p = try paramItems(params)
+  if (p.length < 1 || p.length > 4 || (p.length < 2 && method === "eth_call")) throw rpcFailure("InvalidParams")
+  // Everything is read before the node's state is looked at.
+  const o = p.length === 4 ? try blockOverrides(p[3]) : NO_OVERRIDES
+  try parseCallRequest(p[0])
+  if (p.length >= 3) try applyStateOverrides(new WorldState(), p[2], new Map(), OSAKA)
+  const selector = p.length < 2 ? "latest" : try lightSelector(p[1])
+  const e = try selectHead(l, selector)
+  const n = callNode(l, e, o.time !== null && o.time !== e.timestamp)
+  const or = (v: bigint | null, other: bigint): bigint => v === null ? other : v
+  const alter = (c: EvmBlock): EvmBlock => ({
+    ...c, number: or(o.number, c.number), timestamp: or(o.time, c.timestamp), gasLimit: or(o.gasLimit, c.gasLimit), coinbase: or(o.coinbase, c.coinbase), baseFee: or(o.baseFee, c.baseFee), blobBaseFee: or(o.blobBaseFee, c.blobBaseFee),
+    prevRandao: or(o.prevRandao, c.prevRandao)
+  })
+  let thrown: RpcError | null = null
+  const result = runCall(n, method, [p[0], quantity(e.number), ...p.slice(2, 3)], alter) catch (x) => { thrown = x; return null }
+  // An endpoint failure outranks whatever the call made of the missing data.
+  try lightFailure(l)
+  if (thrown !== null) throw thrown
+  return result
+}
+export function lightStatus(l: LightNode): JsonObject {
+  l.step()
+  const e = l.engine
+  const final = e.synced ? quantity(l.finalized().beacon.slot) : "0x0"
+  return new Map<string, unknown>([
+    ["status", l.status()], ["ready", l.ready()], ["network", l.options.network.name], ["checkpointSource", l.options.source], ["lastCheckpoint", bytesToHex(e.synced ? e.checkpoint! : l.options.checkpoint)],
+    ["optimisticSlot", e.synced ? quantity(l.latest().beacon.slot) : "0x0"], ["safeSlot", final], ["finalizedSlot", final]
+  ])
+}

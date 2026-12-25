@@ -1,0 +1,168 @@
+// Block headers: encoding, difficulty (src/difficulty.zig) and the
+// parent-relative validity rules of src/block_builder.zig `validateHeader`.
+import { EMPTY_BYTES, bigToBytes, bytesToBig, bytesEqual, bytesToHex } from "./bytes.vibe"
+import { keccakBytes } from "./crypto.vibe"
+import { rlpEncodeList, rlpEncodeBytes, rlpEncodeBig, rlpAsBig, rlpAsBytes, rlpAsFixed, rlpAsList, RlpError, type RlpItem } from "./rlp.vibe"
+import { HOMESTEAD, BYZANTIUM, CONSTANTINOPLE, MUIR_GLACIER, LONDON, ARROW_GLACIER, GRAY_GLACIER, MERGE, SHANGHAI, CANCUN, PRAGUE, type BlobConfig, GAS_PER_BLOB } from "./fork.vibe"
+import { calcExcessBlobGas } from "./blob_fee.vibe"
+
+export interface Header {
+  readonly parentHash: Uint8Array
+  readonly ommersHash: Uint8Array
+  readonly coinbase: bigint
+  readonly stateRoot: Uint8Array
+  readonly transactionsRoot: Uint8Array
+  readonly receiptsRoot: Uint8Array
+  readonly bloom: Uint8Array
+  readonly difficulty: bigint
+  readonly number: bigint
+  readonly gasLimit: bigint
+  readonly gasUsed: bigint
+  readonly timestamp: bigint
+  readonly extraData: Uint8Array
+  readonly mixHash: Uint8Array
+  readonly nonce: Uint8Array
+  readonly baseFee: bigint | null
+  readonly withdrawalsRoot: Uint8Array | null
+  readonly blobGasUsed: bigint | null
+  readonly excessBlobGas: bigint | null
+  readonly parentBeaconRoot: Uint8Array | null
+  readonly requestsHash: Uint8Array | null
+}
+
+/** `reason` is the Zig error name where the Zig client has the check. */
+export error BlockError { reason: string }
+
+export const EMPTY_OMMERS_HASH = keccakBytes(new Uint8Array([0xc0]))
+export const ZERO_HASH = new Uint8Array(32)
+export const ZERO_NONCE = new Uint8Array(8)
+export const EMPTY_BLOOM = new Uint8Array(256)
+export const INITIAL_BASE_FEE = 1000000000n
+const MAX_GAS_LIMIT = (1n << 63n) - 1n
+
+export function encodeHeader(h: Header): Uint8Array {
+  const f = [rlpEncodeBytes(h.parentHash), rlpEncodeBytes(h.ommersHash), rlpEncodeBytes(bigToBytes(h.coinbase, 20)),
+    rlpEncodeBytes(h.stateRoot), rlpEncodeBytes(h.transactionsRoot), rlpEncodeBytes(h.receiptsRoot), rlpEncodeBytes(h.bloom),
+    rlpEncodeBig(h.difficulty), rlpEncodeBig(h.number), rlpEncodeBig(h.gasLimit), rlpEncodeBig(h.gasUsed), rlpEncodeBig(h.timestamp),
+    rlpEncodeBytes(h.extraData), rlpEncodeBytes(h.mixHash), rlpEncodeBytes(h.nonce)]
+  if (h.baseFee !== null) f.push(rlpEncodeBig(h.baseFee))
+  if (h.withdrawalsRoot !== null) f.push(rlpEncodeBytes(h.withdrawalsRoot))
+  if (h.blobGasUsed !== null) f.push(rlpEncodeBig(h.blobGasUsed))
+  if (h.excessBlobGas !== null) f.push(rlpEncodeBig(h.excessBlobGas))
+  if (h.parentBeaconRoot !== null) f.push(rlpEncodeBytes(h.parentBeaconRoot))
+  if (h.requestsHash !== null) f.push(rlpEncodeBytes(h.requestsHash))
+  return rlpEncodeList(f)
+}
+export function headerHash(h: Header): Uint8Array { return keccakBytes(encodeHeader(h)) }
+
+export effect function decodeHeader(item: RlpItem): Header!RlpError {
+  const f = try rlpAsList(item)
+  const n = f.length
+  if (n !== 15 && n !== 16 && n !== 17 && n !== 20 && n !== 21) throw new RlpError({ reason: "InvalidHeader" })
+  const parentHash = try rlpAsFixed(f[0], 32)
+  const ommersHash = try rlpAsFixed(f[1], 32)
+  const coinbase = try rlpAsFixed(f[2], 20)
+  const stateRoot = try rlpAsFixed(f[3], 32)
+  const transactionsRoot = try rlpAsFixed(f[4], 32)
+  const receiptsRoot = try rlpAsFixed(f[5], 32)
+  const bloom = try rlpAsFixed(f[6], 256)
+  const difficulty = try rlpAsBig(f[7], 32)
+  const number = try rlpAsBig(f[8], 8)
+  const gasLimit = try rlpAsBig(f[9], 8)
+  const gasUsed = try rlpAsBig(f[10], 8)
+  const timestamp = try rlpAsBig(f[11], 8)
+  const extraData = try rlpAsBytes(f[12])
+  const mixHash = try rlpAsFixed(f[13], 32)
+  const nonce = try rlpAsFixed(f[14], 8)
+  let baseFee: bigint | null = null
+  let withdrawalsRoot: Uint8Array | null = null
+  let blobGasUsed: bigint | null = null
+  let excessBlobGas: bigint | null = null
+  let parentBeaconRoot: Uint8Array | null = null
+  let requestsHash: Uint8Array | null = null
+  if (n > 15) baseFee = try rlpAsBig(f[15], 32)
+  if (n > 16) withdrawalsRoot = try rlpAsFixed(f[16], 32)
+  if (n > 17) {
+    blobGasUsed = try rlpAsBig(f[17], 8)
+    excessBlobGas = try rlpAsBig(f[18], 8)
+    parentBeaconRoot = try rlpAsFixed(f[19], 32)
+  }
+  if (n > 20) requestsHash = try rlpAsFixed(f[20], 32)
+  return { parentHash, ommersHash, coinbase: bytesToBig(coinbase), stateRoot, transactionsRoot, receiptsRoot, bloom, difficulty, number, gasLimit,
+    gasUsed, timestamp, extraData, mixHash, nonce, baseFee, withdrawalsRoot, blobGasUsed, excessBlobGas, parentBeaconRoot, requestsHash }
+}
+
+function bombDelay(hf: number): bigint {
+  if (hf >= GRAY_GLACIER) return 11400000n
+  if (hf >= ARROW_GLACIER) return 10700000n
+  if (hf >= LONDON) return 9700000n
+  if (hf >= MUIR_GLACIER) return 9000000n
+  if (hf >= CONSTANTINOPLE) return 5000000n
+  return hf >= BYZANTIUM ? 3000000n : 0n
+}
+export function calcDifficulty(hf: number, parentTime: bigint, time: bigint, parentDifficulty: bigint, number: bigint, parentHasUncles: boolean): bigint {
+  if (hf >= MERGE) return 0n
+  const elapsed = time - parentTime
+  let adjustment = 0n
+  if (hf < HOMESTEAD) adjustment = elapsed < 13n ? 1n : -1n
+  else {
+    adjustment = hf < BYZANTIUM ? 1n - elapsed / 10n : (parentHasUncles ? 2n : 1n) - elapsed / 9n
+    if (adjustment < -99n) adjustment = -99n
+  }
+  let d = parentDifficulty + (parentDifficulty / 2048n) * adjustment
+  if (d < 131072n) d = 131072n
+  const delay = bombDelay(hf)
+  const period = (number > delay ? number - delay : 0n) / 100000n
+  return period < 2n ? d : d + (1n << (period - 2n))
+}
+
+export effect function expectedBaseFee(parent: Header): bigint!BlockError {
+  if (parent.baseFee === null) return INITIAL_BASE_FEE
+  const target = parent.gasLimit / 2n
+  if (target === 0n) throw new BlockError({ reason: "InvalidGasLimit" })
+  if (parent.gasUsed === target) return parent.baseFee
+  if (parent.gasUsed > target) {
+    const delta = parent.baseFee * (parent.gasUsed - target) / target / 8n
+    return parent.baseFee + (delta > 1n ? delta : 1n)
+  }
+  return parent.baseFee - parent.baseFee * (target - parent.gasUsed) / target / 8n
+}
+
+effect function validateGasLimit(h: Header, parent: Header, hf: number): void!BlockError {
+  const base = hf >= LONDON && parent.baseFee === null ? parent.gasLimit * 2n : parent.gasLimit
+  const delta = h.gasLimit > base ? h.gasLimit - base : base - h.gasLimit
+  if (delta >= base / 1024n || h.gasLimit < 5000n || h.gasLimit > MAX_GAS_LIMIT) throw new BlockError({ reason: "InvalidGasLimitDelta" })
+}
+
+/** Every header rule that needs only the header, its parent and the fork. */
+export effect function validateHeader(h: Header, parent: Header, hf: number, parentHasUncles: boolean, blobs: BlobConfig): void!BlockError {
+  if (h.gasUsed > h.gasLimit) throw new BlockError({ reason: "HeaderGasUsedExceedsLimit" })
+  try validateGasLimit(h, parent, hf)
+  if (h.timestamp <= parent.timestamp) throw new BlockError({ reason: "InvalidTimestamp" })
+  if (h.number !== parent.number + 1n) throw new BlockError({ reason: "InvalidBlockNumber" })
+  if (h.extraData.length > 32) throw new BlockError({ reason: "ExtraDataTooLarge" })
+  if (hf >= MERGE) {
+    if (h.difficulty !== 0n) throw new BlockError({ reason: "InvalidPostParisDifficulty" })
+    if (!bytesEqual(h.nonce, ZERO_NONCE)) throw new BlockError({ reason: "InvalidPostParisNonce" })
+    if (!bytesEqual(h.ommersHash, EMPTY_OMMERS_HASH)) throw new BlockError({ reason: "InvalidPostParisOmmersHash" })
+  } else if (h.difficulty !== calcDifficulty(hf, parent.timestamp, h.timestamp, parent.difficulty, h.number, parentHasUncles)) {
+    throw new BlockError({ reason: "InvalidDifficulty" })
+  }
+  if (hf >= LONDON) {
+    if (h.baseFee === null) throw new BlockError({ reason: "MissingBaseFeePerGas" })
+    const want = try expectedBaseFee(parent)
+    if (h.baseFee !== want) throw new BlockError({ reason: "InvalidBaseFeePerGas" })
+  } else if (h.baseFee !== null) throw new BlockError({ reason: "BaseFeeBeforeLondon" })
+  if (hf >= SHANGHAI) { if (h.withdrawalsRoot === null) throw new BlockError({ reason: "MissingWithdrawalsRoot" }) }
+  else if (h.withdrawalsRoot !== null) throw new BlockError({ reason: "WithdrawalsRootBeforeShanghai" })
+  if (hf >= CANCUN) {
+    if (h.parentBeaconRoot === null) throw new BlockError({ reason: "MissingParentBeaconBlockRoot" })
+    if (h.blobGasUsed === null || h.excessBlobGas === null) throw new BlockError({ reason: "MissingBlobFields" })
+    if (h.blobGasUsed > blobs.max * GAS_PER_BLOB || h.blobGasUsed % GAS_PER_BLOB !== 0n) throw new BlockError({ reason: "InvalidBlobGasUsed" })
+    const excess = calcExcessBlobGas(hf, blobs, parent.excessBlobGas === null ? 0n : parent.excessBlobGas,
+      parent.blobGasUsed === null ? 0n : parent.blobGasUsed, parent.baseFee === null ? 0n : parent.baseFee)
+    if (h.excessBlobGas !== excess) throw new BlockError({ reason: "InvalidExcessBlobGas" })
+  } else if (h.blobGasUsed !== null || h.excessBlobGas !== null || h.parentBeaconRoot !== null) throw new BlockError({ reason: "BlobFieldsBeforeCancun" })
+  if (hf >= PRAGUE) { if (h.requestsHash === null) throw new BlockError({ reason: "InvalidRequestsHash" }) }
+  else if (h.requestsHash !== null) throw new BlockError({ reason: "InvalidRequestsHash" })
+}

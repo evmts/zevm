@@ -1,0 +1,287 @@
+// Block execution, roots and body validity: src/block_builder.zig and
+// src/system_contracts.zig.
+import { sha256 } from "@noble/hashes/sha2.js"
+import { type EvmBackend, type EvmBlock, type EvmLog, type EvmTracer } from "./evm_interface.vibe"
+import { type WorldState } from "./state.vibe"
+import { EMPTY_BYTES, bigToBytes, bytesToBig, bytesEqual, concatBytes, bytesToHex, U64_MAX } from "./bytes.vibe"
+import { StateTrie, orderedTrieRoot } from "./trie.vibe"
+import { rlpEncodeList, rlpEncodeBytes, rlpEncodeBig, rlpDecode, rlpAsBig, rlpAsFixed, rlpAsList, rlpSplitList, RlpError, type RlpItem } from "./rlp.vibe"
+import { keccakBytes } from "./crypto.vibe"
+import { type Header, BlockError, decodeHeader, encodeHeader } from "./header.vibe"
+import { type SignedTransaction, TransactionError, decodeSigned } from "./transaction.vibe"
+import { type Receipt, type TxOptions, TxError, STRICT_OPTIONS, processTransaction, logsBloom } from "./processor.vibe"
+import { DAO_DRAIN_LIST, DAO_REFUND } from "./dao.vibe"
+import { HOMESTEAD, DAO, SPURIOUS_DRAGON, BYZANTIUM, CONSTANTINOPLE, MERGE, SHANGHAI, CANCUN, PRAGUE, OSAKA, GAS_PER_BLOB, type BlobConfig, type ChainConfig } from "./fork.vibe"
+import { blobBaseFee } from "./blob_fee.vibe"
+import { toBig } from "./platform.ts"
+
+export const BEACON_ROOTS_ADDRESS = 0x000f3df6d732807ef1319fb7b8bb8522d0beac02n
+export const HISTORY_STORAGE_ADDRESS = 0x0000f90827f1c53a10cb7a02335b175320002935n
+export const WITHDRAWAL_REQUESTS_ADDRESS = 0x00000961ef480eb55e80d19ad83579a64c007002n
+export const CONSOLIDATION_REQUESTS_ADDRESS = 0x0000bbddc7ce488642fb579f8b00f3a590007251n
+export const SYSTEM_ADDRESS = 0xfffffffffffffffffffffffffffffffffffffffen
+export const DEPOSIT_CONTRACT_ADDRESS = 0x00000000219ab540356cbb839cbe05303d7705fan
+const DEPOSIT_EVENT_TOPIC = 0x649bbc62d0e31342afea4e5cd82d4049e7e1ee912fc0889aa790803be39038c5n
+const SYSTEM_CALL_GAS = 30000000n
+export const MAX_RLP_BLOCK_SIZE = 8388608
+
+export interface Withdrawal { readonly index: bigint; readonly validator: bigint; readonly address: bigint; readonly amount: bigint }
+export interface Block {
+  readonly header: Header
+  readonly transactions: readonly SignedTransaction[]
+  readonly ommers: readonly Header[]
+  readonly withdrawals: readonly Withdrawal[] | null
+  readonly size: number
+}
+export interface ExecutedBlock {
+  readonly receipts: readonly Receipt[]
+  /** Positions in the candidate list that were included. */
+  readonly included: readonly number[]
+  readonly gasUsed: bigint
+  readonly blobGasUsed: bigint
+  readonly bloom: Uint8Array
+  readonly receiptsRoot: Uint8Array
+  readonly stateRoot: Uint8Array
+  readonly requestsHash: Uint8Array | null
+  readonly requests: readonly Uint8Array[]
+}
+
+export effect function decodeBlock(raw: Uint8Array, forkOf: (h: Header) => number): Block!(RlpError | TransactionError) {
+  const parts = try rlpSplitList(raw)
+  if (parts.length !== 3 && parts.length !== 4) throw new RlpError({ reason: "InvalidBlock" })
+  const headerItem = try rlpDecode(parts[0]!)
+  const header = try decodeHeader(headerItem)
+  const hf = forkOf(header)
+  const encoded = try rlpSplitList(parts[1]!)
+  const transactions: SignedTransaction[] = []
+  for (const e of encoded) {
+    let envelope = e
+    if (e[0]! < 0xc0) {
+      const item = try rlpDecode(e)
+      if (!(item instanceof Uint8Array)) throw new RlpError({ reason: "InvalidTransactionEnvelope" })
+      envelope = item
+      if (envelope.length === 0 || envelope[0]! >= 0xc0) throw new RlpError({ reason: "InvalidTransactionEnvelope" })
+    }
+    const signed = try decodeSigned(envelope, hf >= HOMESTEAD)
+    transactions.push(signed)
+  }
+  const ommerItem = try rlpDecode(parts[2]!)
+  const ommerList = try rlpAsList(ommerItem)
+  const ommers: Header[] = []
+  for (const o of ommerList) {
+    const ommer = try decodeHeader(o)
+    ommers.push(ommer)
+  }
+  let withdrawals: Withdrawal[] | null = null
+  if (parts.length === 4) {
+    withdrawals = []
+    const item = try rlpDecode(parts[3]!)
+    const list = try rlpAsList(item)
+    for (const w of list) {
+      const f = try rlpAsList(w)
+      if (f.length !== 4) throw new RlpError({ reason: "InvalidWithdrawal" })
+      const index = try rlpAsBig(f[0], 8)
+      const validator = try rlpAsBig(f[1], 8)
+      const address = try rlpAsFixed(f[2], 20)
+      const amount = try rlpAsBig(f[3], 8)
+      withdrawals.push({ index, validator, address: bytesToBig(address), amount })
+    }
+  }
+  return { header, transactions, ommers, withdrawals, size: raw.length }
+}
+
+export function encodeWithdrawal(w: Withdrawal): Uint8Array {
+  return rlpEncodeList([rlpEncodeBig(w.index), rlpEncodeBig(w.validator), rlpEncodeBytes(bigToBytes(w.address, 20)), rlpEncodeBig(w.amount)])
+}
+export function encodeBlock(b: Block): Uint8Array {
+  const body = [encodeHeader(b.header), rlpEncodeList(b.transactions.map((t) => t.raw[0]! >= 0xc0 ? t.raw : rlpEncodeBytes(t.raw))), rlpEncodeList(b.ommers.map((o) => encodeHeader(o)))]
+  if (b.withdrawals !== null) body.push(rlpEncodeList(b.withdrawals.map((w) => encodeWithdrawal(w))))
+  return rlpEncodeList(body)
+}
+export function transactionsRoot(txs: readonly SignedTransaction[]): Uint8Array { return orderedTrieRoot(txs.map((t) => t.raw)) }
+export function withdrawalsRoot(ws: readonly Withdrawal[]): Uint8Array { return orderedTrieRoot(ws.map((w) => encodeWithdrawal(w))) }
+
+export function encodeReceipt(r: Receipt): Uint8Array {
+  const logs = r.logs.map((l) => rlpEncodeList([rlpEncodeBytes(bigToBytes(l.address, 20)),
+    rlpEncodeList(l.topics.map((t) => rlpEncodeBytes(bigToBytes(t, 32)))), rlpEncodeBytes(l.data)]))
+  const body = rlpEncodeList([r.root !== null ? rlpEncodeBytes(r.root) : rlpEncodeBig(r.success ? 1n : 0n), rlpEncodeBig(r.cumulativeGas),
+    rlpEncodeBytes(r.bloom), rlpEncodeList(logs)])
+  return r.type === 0 ? body : concatBytes([new Uint8Array([r.type]), body])
+}
+export function orBlooms(blooms: readonly Uint8Array[]): Uint8Array {
+  const out = new Uint8Array(256)
+  for (const b of blooms) for (let i = 0; i < 256; i++) out[i]! |= b[i]!
+  return out
+}
+
+/** Runs a system contract outside any transaction. Null when it has no code or fails. */
+export function systemCall(state: WorldState, evm: EvmBackend, block: EvmBlock, hf: number, target: bigint, input: Uint8Array): Uint8Array | null {
+  if (state.getCode(target).length === 0) return null
+  const start = state.snapshot()
+  state.beginTransaction()
+  const r = evm.execute({ host: state, hf, block, caller: SYSTEM_ADDRESS, to: target, value: 0n, input, gas: SYSTEM_CALL_GAS, gasPrice: 0n, blobHashes: [], createAddress: 0n })
+  state.clearTouchedEmpty()
+  state.endTransaction(start)
+  return r.success ? r.output : null
+}
+
+export function applyWithdrawals(state: WorldState, ws: readonly Withdrawal[]): void {
+  for (const w of ws) {
+    if (w.amount !== 0n) state.setBalance(w.address, state.getBalance(w.address) + w.amount * 1000000000n)
+    else if (state.exists(w.address) && state.isEmpty(w.address)) state.deleteAccount(w.address)
+  }
+}
+
+const DEPOSIT_OFFSETS: readonly number[] = [160, 256, 320, 384, 512]
+const DEPOSIT_SIZES: readonly number[] = [48, 32, 8, 96, 8]
+/** EIP-6110 deposits in log order. */
+export effect function depositRequests(logs: readonly EvmLog[], contract: bigint): Uint8Array!BlockError {
+  const out: Uint8Array[] = []
+  for (const l of logs) {
+    if (l.address !== contract || l.topics.length === 0 || l.topics[0] !== DEPOSIT_EVENT_TOPIC) continue
+    const d = l.data
+    if (d.length !== 576) throw new BlockError({ reason: "InvalidDepositEventLayout" })
+    for (let i = 0; i < 5; i++) {
+      const at = DEPOSIT_OFFSETS[i]!
+      if (bytesToBig(d.subarray(32 * i, 32 * i + 32)) !== toBig(at) || bytesToBig(d.subarray(at, at + 32)) !== toBig(DEPOSIT_SIZES[i]!)) throw new BlockError({ reason: "InvalidDepositEventLayout" })
+      out.push(d.subarray(at + 32, at + 32 + DEPOSIT_SIZES[i]!))
+    }
+  }
+  return concatBytes(out)
+}
+/** A Prague predeploy's requests. A failing call invalidates the block; missing code does so only when `required`. */
+effect function requestCall(state: WorldState, evm: EvmBackend, block: EvmBlock, hf: number, target: bigint, required: boolean): (Uint8Array | null)!BlockError {
+  if (state.getCode(target).length === 0) {
+    if (required) throw new BlockError({ reason: "SystemContractMissingCode" })
+    return null
+  }
+  const out = systemCall(state, evm, block, hf, target, EMPTY_BYTES)
+  if (out === null) throw new BlockError({ reason: "SystemContractCallFailed" })
+  return out
+}
+/** Prague: deposits from the logs, then the EIP-7002 and EIP-7251 predeploys; empty lists are left out. */
+export effect function collectRequests(state: WorldState, evm: EvmBackend, block: EvmBlock, hf: number, receipts: readonly Receipt[], config: ChainConfig, required: boolean): Uint8Array[]!BlockError {
+  const logs: EvmLog[] = []
+  for (const r of receipts) for (const l of r.logs) logs.push(l)
+  const deposits = try depositRequests(logs, config.depositContract === null ? DEPOSIT_CONTRACT_ADDRESS : config.depositContract)
+  const exits = try requestCall(state, evm, block, hf, WITHDRAWAL_REQUESTS_ADDRESS, required)
+  const merges = try requestCall(state, evm, block, hf, CONSOLIDATION_REQUESTS_ADDRESS, required)
+  const bodies = [deposits, exits === null ? EMPTY_BYTES : exits, merges === null ? EMPTY_BYTES : merges]
+  return bodies.map((b, i) => concatBytes([new Uint8Array([i]), b])).filter((r) => r.length > 1)
+}
+export function requestsHashOf(requests: readonly Uint8Array[]): Uint8Array {
+  const parts: Uint8Array[] = []
+  for (const r of requests) if (r.length > 1) parts.push(sha256(r))
+  return sha256(concatBytes(parts))
+}
+
+export function blockReward(hf: number): bigint {
+  if (hf >= MERGE) return 0n
+  return (hf >= CONSTANTINOPLE ? 2n : hf >= BYZANTIUM ? 3n : 5n) * 1000000000000000000n
+}
+export function applyBlockRewards(state: WorldState, coinbase: bigint, ommers: readonly Header[], number: bigint, hf: number): void {
+  const reward = blockReward(hf)
+  if (reward === 0n) return
+  state.setBalance(coinbase, state.getBalance(coinbase) + reward + (reward / 32n) * toBig(ommers.length))
+  for (const o of ommers) state.setBalance(o.coinbase, state.getBalance(o.coinbase) + reward * (8n + o.number - number) / 8n)
+}
+
+export function evmBlockOf(h: Header, chainId: bigint, blobs: BlobConfig): EvmBlock {
+  return {
+    chainId, number: h.number, timestamp: h.timestamp, coinbase: h.coinbase, gasLimit: h.gasLimit, baseFee: h.baseFee === null ? 0n : h.baseFee,
+    blobBaseFee: blobBaseFee(blobs, h.excessBlobGas === null ? 0n : h.excessBlobGas), difficulty: h.difficulty, prevRandao: bytesToBig(h.mixHash)
+  }
+}
+
+export interface BlockEnvironment {
+  readonly state: WorldState
+  readonly trie: StateTrie
+  readonly evm: EvmBackend
+  readonly config: ChainConfig
+  readonly chainId: bigint
+  readonly hf: number
+  readonly blobs: BlobConfig
+  /** Leave out transactions that fail instead of rejecting the block. */
+  readonly skipInvalid: boolean
+  /** Legacy development signing and settlement follow the Zig node. */
+  readonly development?: boolean
+  /** Prague: reject when an EIP-7002/7251 predeploy is missing or fails. */
+  readonly requireSystemContracts: boolean
+  readonly trace?: BlockTrace
+}
+/** Observes chosen transactions of a block: `begin` runs before transaction `i`, `end` after it. */
+export interface BlockTrace { begin(i: number): EvmTracer | null; end(i: number, r: Receipt): void }
+
+/**
+ * Executes a block body over `env.state`. On failure the state holds a
+ * partial block: the caller unwinds to its own snapshot.
+ */
+export effect function executeBlock(env: BlockEnvironment, h: Header, txs: readonly SignedTransaction[], ommers: readonly Header[], withdrawals: readonly Withdrawal[] | null): ExecutedBlock!(BlockError | TxError) {
+  const state = env.state
+  const hf = env.hf
+  const evm = env.evm
+  const block = evmBlockOf(h, env.chainId, env.blobs)
+  if (hf === DAO && h.number === env.config.blocks[DAO - HOMESTEAD]!) {
+    const start = state.snapshot()
+    for (const a of DAO_DRAIN_LIST) {
+      const b = state.getBalance(a)
+      if (b === 0n) continue
+      state.setBalance(DAO_REFUND, state.getBalance(DAO_REFUND) + b)
+      state.setBalance(a, 0n)
+    }
+    state.endTransaction(start)
+  }
+  if (hf >= CANCUN && h.parentBeaconRoot !== null) systemCall(state, evm, block, hf, BEACON_ROOTS_ADDRESS, h.parentBeaconRoot)
+  if (hf >= PRAGUE) systemCall(state, evm, block, hf, HISTORY_STORAGE_ADDRESS, h.parentHash)
+
+  const receipts: Receipt[] = []
+  const included: number[] = []
+  let gasUsed = 0n
+  let blobGasUsed = 0n
+  const blobCap = env.blobs.max * GAS_PER_BLOB
+  for (let i = 0; i < txs.length; i++) {
+    const t = txs[i]!
+    const chain = t.tx.chainId
+    const local = env.development === true && t.managed === true
+    if (chain !== null && (chain !== env.chainId || (t.tx.type === 0 && hf < SPURIOUS_DRAGON && !local))) {
+      if (env.skipInvalid) continue
+      throw new BlockError({ reason: "InvalidIncludedTransaction" })
+    }
+    const options: TxOptions = { ...STRICT_OPTIONS, development: env.development === true, blockGasLeft: h.gasLimit - gasUsed, blockBlobGasLeft: blobCap - blobGasUsed, tracer: env.trace === undefined ? null : env.trace.begin(i) }
+    let r: Receipt | null = null
+    if (env.skipInvalid) r = processTransaction(state, evm, t.tx, t.sender, block, hf, options, gasUsed) catch (_e) => null
+    else r = try processTransaction(state, evm, t.tx, t.sender, block, hf, options, gasUsed)
+    if (r === null) continue
+    if (options.tracer !== null) env.trace!.end(i, r)
+    if (hf < BYZANTIUM && env.trace === undefined) r = { ...r, root: env.trie.root() }
+    gasUsed += r.gasUsed
+    blobGasUsed += r.blobGasUsed
+    receipts.push(r)
+    included.push(i)
+  }
+
+  const tail = state.snapshot()
+  if (withdrawals !== null) applyWithdrawals(state, withdrawals)
+  let requests: Uint8Array[] = []
+  let requestsHash: Uint8Array | null = null
+  if (hf >= PRAGUE) {
+    requests = try collectRequests(state, evm, block, hf, receipts, env.config, env.requireSystemContracts)
+    requestsHash = requestsHashOf(requests)
+  }
+  applyBlockRewards(state, h.coinbase, ommers, h.number, hf)
+  state.endTransaction(tail)
+  return {
+    receipts, included, gasUsed, blobGasUsed, bloom: orBlooms(receipts.map((r) => r.bloom)), receiptsRoot: orderedTrieRoot(receipts.map((r) => encodeReceipt(r))),
+    stateRoot: env.trace === undefined ? env.trie.root() : EMPTY_BYTES, requestsHash, requests
+  }
+}
+
+/** Compares every commitment of `h` with the executed block. */
+export effect function checkCommitments(h: Header, b: ExecutedBlock): void!BlockError {
+  if (b.gasUsed !== h.gasUsed) throw new BlockError({ reason: "InvalidGasUsed" })
+  if (!bytesEqual(b.receiptsRoot, h.receiptsRoot)) throw new BlockError({ reason: "InvalidReceiptsRoot" })
+  if (!bytesEqual(b.bloom, h.bloom)) throw new BlockError({ reason: "InvalidLogsBloom" })
+  if (h.blobGasUsed !== null && b.blobGasUsed !== h.blobGasUsed) throw new BlockError({ reason: "InvalidBlobGasUsed" })
+  if (b.requestsHash !== null && (h.requestsHash === null || !bytesEqual(b.requestsHash, h.requestsHash))) throw new BlockError({ reason: "InvalidRequestsHash" })
+  if (!bytesEqual(b.stateRoot, h.stateRoot)) throw new BlockError({ reason: "InvalidStateRoot" })
+}

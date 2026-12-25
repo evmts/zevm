@@ -1,0 +1,1006 @@
+// JSON-RPC: request envelopes (src/rpc/server.zig, dispatcher.zig) and the
+// trusted-mode method table (src/rpc/dispatch_wiring.zig).
+import { type DevNode, type LogQuery, MAX_RPC_FILTERS, mineBlocks, nextBaseFeeOf, replaceChain, resetNode, type ForkSource } from "./node.vibe"
+import { type StoredBlock } from "./chain.vibe"
+import { type WorldState } from "./state.vibe"
+import { StateTrie, addressKey, slotKey, storageRoot, storageTrie } from "./trie.vibe"
+import { createAccessList, estimateGas, ethCall } from "./simulate.vibe"
+import { debugTraceBlock, debugTraceCall, debugTraceTransaction } from "./debug_trace.vibe"
+import { engineMethod, testingBuildBlock } from "./engine.vibe"
+import { type SubscriptionClient, subscribe, unsubscribe } from "./subscriptions.vibe"
+import { simulateV1 } from "./simulate_v1.vibe"
+import { sendRawTransaction, sendTransaction, signTransactionRequest } from "./submit.vibe"
+import { rewardRow, blockView, logsView, poolContent, poolView, poolContentFrom, receiptView, transactionView } from "./views.vibe"
+import { chainConfigView } from "./chain_config.vibe"
+import { isUpstreamUrl, redactedUrl } from "./upstream.vibe"
+import { DEV_ACCOUNTS } from "./genesis.vibe"
+import { encodeBlock, encodeReceipt } from "./block.vibe"
+import { encodeHeader } from "./header.vibe"
+import { blobBaseFeeAt, blobConfigFor } from "./blob_fee.vibe"
+import { FORK_NAMES, GAS_PER_BLOB, LONDON, CANCUN } from "./fork.vibe"
+import { type LightNode } from "./light_node.vibe"
+import { lightMethod } from "./light_queries.vibe"
+import { parseJsonText } from "./json.vibe"
+import { EMPTY_CODE_HASH, keccakBytes, signDigest } from "./crypto.vibe"
+import { U256_MAX, U64_MAX, addressHex, bigToBytes, bytesToBig, bytesToHex, concatBytes, hash32, quantity } from "./bytes.vibe"
+import {
+  RpcError, rpcFailure, rpcFailureWith, jsonText, isObject, isHashText, isQuantityText, isBlockSelector, paramItems, parseLogAddresses, parseLogTopics, exactParams, noParams, asU64, asU256, asU64OrInteger,
+  asAddress, asHash, asWord, asSlot, asData, asBool, asList, asObject, type JsonObject
+} from "./rpc_values.vibe"
+import { jsonQuote, toBig } from "./platform.ts"
+
+import { CLIENT_VERSION } from "./version.vibe"
+import { healthOf, shadowStatus, storageOf } from "./metrics.vibe"
+export const MAX_BATCH = 256
+export const MAX_JSON_DEPTH = 64
+export const MAX_JSON_VALUES = 100000
+const MAX_MINE = 10000n
+const MAX_LOG_RANGE = 10000n
+const MAX_FEE_BLOCKS = 1024n
+
+export interface RpcFailure { readonly code: number; readonly text: string; readonly data: string | null }
+const STATIC_FAILURES: ReadonlyMap<string, readonly [number, string]> = new Map<string, readonly [number, string]>([
+  ["MethodNotFound", [-32601, "Method not found"]], ["InvalidParams", [-32602, "Invalid params"]], ["TransactionGasLimitExceeded", [-32000, "transaction gas limit exceeds Osaka cap (16777216)"]],
+  ["BuildBlockFailed", [-32000, "Block building failed"]], ["ModeUnsupported", [-32010, "Method unsupported in active mode"]], ["TraceTransactionUnavailable", [-32000, "Transaction not found"]],
+  ["BlockUnavailable", [-32000, "Block not available"]], ["GasPriceBelowBaseFee", [-32000, "Max fee per gas less than block base fee"]], ["SenderNotEOA", [-32000, "Sender is not an EOA"]],
+  ["UnknownPayload", [-38001, "Unknown payload"]], ["InvalidForkchoiceState", [-38002, "Invalid forkchoice state"]], ["InvalidPayloadAttributes", [-38003, "Invalid payload attributes"]],
+  ["SubscriptionTransport", [-32601, "Subscriptions require WebSocket transport"]], ["TooManySubscriptions", [-32000, "Subscription limit reached"]], ["TooLargeRequest", [-38004, "Too large request"]], ["UnsupportedFork", [-38005, "Unsupported fork"]], ["LightNotReady", [-32011, "Light mode not ready"]], ["ProofVerifyFailed", [-32014, "Proof verification failed"]], ["MalformedProof", [-32015, "Malformed proof payload"]], ["InvalidUpstreamRpcResponse", [-32015, "Malformed proof payload"]], ["NonceTooHigh", [-32000, "Nonce too high"]], ["TooManyFilters", [-32000, "Too many active filters"]]
+])
+const SUBMISSION_FAILURES: ReadonlyMap<string, string> = new Map([
+  ["NonceMismatch", "nonce too low"], ["InsufficientBalance", "insufficient funds for gas * price + value"], ["IntrinsicGasExceedsLimit", "intrinsic gas too low"],
+  ["ChainIdMismatch", "invalid chain id for signer"], ["GasPriceBelowMinimum", "transaction underpriced"], ["InitcodeTooLarge", "max initcode size exceeded"]
+])
+const SUBMISSION_INVALID: readonly string[] = ["InvalidHexData", "DecodeFailed", "UnsupportedTxType", "BlobWrapperVersionMismatch", "TooManyBlobs", "SenderRecoveryFailed"]
+
+/** `mapDispatchError` in src/rpc/dispatcher.zig. */
+export function failureOf(method: string, e: { reason: string, code: number, text: string, data: string | null }): RpcFailure {
+  if (e.reason === "SimulationRpcError") return { code: e.code, text: e.text, data: null }
+  if (e.reason === "ExecutionFailed") return { code: 3, text: "execution reverted", data: e.data }
+  if (SUBMISSION_INVALID.includes(e.reason)) return { code: -32602, text: "Invalid params", data: null }
+  const sent = method === "eth_sendRawTransaction" || method === "eth_sendTransaction" ? SUBMISSION_FAILURES.get(e.reason) : undefined
+  if (sent !== undefined) return { code: -32000, text: sent, data: null }
+  const known = STATIC_FAILURES.get(e.reason)
+  return known === undefined ? { code: -32603, text: "Internal error", data: null } : { code: known[0], text: known[1], data: null }
+}
+
+// ---- block selection ----
+/** `resolveTrustedRuntimeBlockSelector`: a number, which may exceed the head, or null. */
+function selectNumber(n: DevNode, v: unknown): bigint | null {
+  if (v === "latest" || v === "pending") return n.head().number
+  if (v === "earliest") return 0n
+  if (v === "safe") return n.safeNumber()
+  if (v === "finalized") return n.finalizedNumber()
+  if (!isQuantityText(v) || v.length > 18) return null
+  return toBig(v)
+}
+effect function hashSelector(n: DevNode, id: string, canonical: boolean): bigint!RpcError {
+  const b = n.chain.blocks.get(id)
+  if (b === undefined) throw rpcFailure("InvalidParams")
+  if (!n.isCanonical(b)) throw rpcFailure(canonical ? "InvalidParams" : "BlockUnavailable")
+  return b.block.header.number
+}
+effect function stateNumber(n: DevNode, v: unknown): bigint!RpcError {
+  let number: bigint | null = null
+  if (isHashText(v)) return try hashSelector(n, v.slice(2).toLowerCase(), true)
+  if (typeof v === "string") number = selectNumber(n, v)
+  else if (isObject(v)) {
+    if (v.blockNumber !== undefined && v.blockHash !== undefined) throw rpcFailure("InvalidParams")
+    if (v.blockNumber !== undefined) number = try asU64(v.blockNumber)
+    else if (v.blockHash !== undefined) {
+      const id = try asHash(v.blockHash)
+      const canonical = v.requireCanonical === undefined ? false : try asBool(v.requireCanonical)
+      return try hashSelector(n, id, canonical)
+    }
+  }
+  if (number === null || number > n.head().number) throw rpcFailure("InvalidParams")
+  return number
+}
+effect function selectedBlock(n: DevNode, v: unknown): (StoredBlock | null)!RpcError {
+  if (!isBlockSelector(v)) throw rpcFailure("InvalidParams")
+  const number = selectNumber(n, v)
+  if (number === null) {
+    if (v === "safe" || v === "finalized") return null
+    throw rpcFailure("InvalidParams")
+  }
+  const b = n.blockAt(number)
+  return b === undefined ? null : b
+}
+/** As `selectedBlock`, but a number beyond u64 is an unknown block. */
+effect function countedBlock(n: DevNode, v: unknown): (StoredBlock | null)!RpcError {
+  if (isQuantityText(v) && v.length > 18) return null
+  return try selectedBlock(n, v)
+}
+effect function blockByHash(n: DevNode, v: unknown): (StoredBlock | null)!RpcError {
+  const id = try asHash(v)
+  const b = n.chain.blocks.get(id)
+  return b === undefined ? null : b
+}
+/** Raw debug reads: missing engine tags are unavailable, not invalid. */
+effect function rawBlock(n: DevNode, params: unknown): (StoredBlock | null)!RpcError {
+  const p = try exactParams(params, 1)
+  const number = selectNumber(n, p[0])
+  if (number === null) throw rpcFailure(p[0] === "safe" || p[0] === "finalized" ? "BlockUnavailable" : "InvalidParams")
+  const b = n.blockAt(number)
+  return b === undefined ? null : b
+}
+effect function simulated(n: DevNode, params: unknown): unknown[]!RpcError {
+  const p = try paramItems(params)
+  if (p.length < 2) return p
+  // Only a tag or a number: these calls take no block object and no hash.
+  const number = selectNumber(n, p[1])
+  if (number === null || number > n.head().number) throw rpcFailure("InvalidParams")
+  return [p[0], quantity(number), ...p.slice(2)]
+}
+function selectPlain(v: unknown): bigint | null { return isQuantityText(v) ? toBig(v) : null }
+
+// ---- constants and node status ----
+effect function ethChainIdRpc(n: DevNode, p: unknown): unknown!RpcError { try noParams(p); return quantity(n.chainId) }
+effect function netVersionRpc(n: DevNode, p: unknown): unknown!RpcError { try noParams(p); return String(n.chainId) }
+effect function netListeningRpc(_n: DevNode, p: unknown): unknown!RpcError { try noParams(p); return true }
+effect function netPeerCountRpc(_n: DevNode, p: unknown): unknown!RpcError { try noParams(p); return "0x0" }
+effect function web3ClientVersionRpc(_n: DevNode, p: unknown): unknown!RpcError { try noParams(p); return "zevm/" + CLIENT_VERSION }
+effect function web3Sha3Rpc(_n: DevNode, p: unknown): unknown!RpcError {
+  const a = try exactParams(p, 1)
+  const data = try asData(a[0])
+  return bytesToHex(keccakBytes(data))
+}
+effect function rpcModulesRpc(_n: DevNode, p: unknown): unknown!RpcError { try noParams(p); return new Map(["eth", "net", "web3", "rpc", "txpool", "debug", "engine", "zevm"].map((m) => [m, "1.0"] as const)) }
+effect function ethProtocolVersionRpc(_n: DevNode, p: unknown): unknown!RpcError { try noParams(p); return "0x41" }
+effect function ethSyncingRpc(_n: DevNode, p: unknown): unknown!RpcError { try noParams(p); return false }
+effect function ethMiningRpc(n: DevNode, p: unknown): unknown!RpcError { try noParams(p); return n.settings.mining !== "manual" }
+effect function ethHashrateRpc(_n: DevNode, p: unknown): unknown!RpcError { try noParams(p); return "0x0" }
+effect function ethGetWorkRpc(_n: DevNode, p: unknown): unknown!RpcError { try noParams(p); return [hash32(0n), hash32(0n), hash32(0n)] }
+effect function ethSubmitWorkRpc(_n: DevNode, p: unknown): unknown!RpcError {
+  const a = try exactParams(p, 3)
+  const nonce = try asData(a[0])
+  try asHash(a[1])
+  try asHash(a[2])
+  if (nonce.length !== 8) throw rpcFailure("InvalidParams")
+  return false
+}
+effect function ethSubmitHashrateRpc(_n: DevNode, p: unknown): unknown!RpcError {
+  const a = try exactParams(p, 2)
+  try asU64(a[0])
+  try asHash(a[1])
+  return true
+}
+effect function ethAccountsRpc(_n: DevNode, p: unknown): unknown!RpcError { try noParams(p); return DEV_ACCOUNTS.map((a) => addressHex(a.address)) }
+effect function ethCoinbaseRpc(n: DevNode, p: unknown): unknown!RpcError { try noParams(p); return addressHex(n.settings.coinbase) }
+effect function ethBlockNumberRpc(n: DevNode, p: unknown): unknown!RpcError { try noParams(p); return quantity(n.head().number) }
+effect function ethGasPriceRpc(n: DevNode, p: unknown): unknown!RpcError { try noParams(p); return quantity(n.settings.gasPrice) }
+effect function ethMaxPriorityFeePerGasRpc(n: DevNode, p: unknown): unknown!RpcError { try noParams(p); return quantity(n.settings.priorityFee) }
+effect function ethBlobBaseFeeRpc(n: DevNode, p: unknown): unknown!RpcError { try noParams(p); return quantity(n.currentBlobBaseFee()) }
+effect function ethConfigRpc(n: DevNode, p: unknown): unknown!RpcError {
+  try noParams(p)
+  // The fork id needs the genesis hash, which a forked chain does not have.
+  if (n.chain.genesis.block.header.number !== 0n) throw rpcFailure("InternalError")
+  return chainConfigView(n)
+}
+effect function adminNodeInfoRpc(n: DevNode, p: unknown): unknown!RpcError {
+  try noParams(p)
+  return new Map<string, unknown>([["name", "zevm"], ["enode", null], ["chainId", quantity(n.chainId)], ["headBlockNumber", quantity(n.head().number)], ["peerCount", "0x0"]])
+}
+
+// ---- state ----
+effect function stateFor(n: DevNode, v: unknown): WorldState!RpcError {
+  const number = try stateNumber(n, v)
+  if (n.upstream !== null && number !== n.head().number) throw rpcFailure("HistoricalStateUnavailable")
+  return n.stateAt(number)
+}
+effect function ethGetBalanceRpc(n: DevNode, p: unknown): unknown!RpcError {
+  const a = try exactParams(p, 2)
+  const address = try asAddress(a[0])
+  const s = try stateFor(n, a[1])
+  return quantity(s.getBalance(address))
+}
+effect function ethGetTransactionCountRpc(n: DevNode, p: unknown): unknown!RpcError {
+  const a = try exactParams(p, 2)
+  const address = try asAddress(a[0])
+  const s = try stateFor(n, a[1])
+  const nonce = s.getNonce(address)
+  return quantity(a[1] === "pending" ? n.pool.nextNonce(address, nonce) : nonce)
+}
+effect function ethGetCodeRpc(n: DevNode, p: unknown): unknown!RpcError {
+  const a = try exactParams(p, 2)
+  const address = try asAddress(a[0])
+  const s = try stateFor(n, a[1])
+  return bytesToHex(s.getCode(address))
+}
+effect function ethGetStorageAtRpc(n: DevNode, p: unknown): unknown!RpcError {
+  const a = try exactParams(p, 3)
+  const address = try asAddress(a[0])
+  const slot = try asSlot(a[1])
+  const s = try stateFor(n, a[2])
+  return hash32(s.getStorage(address, slot))
+}
+effect function ethGetStorageValuesRpc(n: DevNode, p: unknown): unknown!RpcError {
+  const a = try exactParams(p, 2)
+  const wanted = try asObject(a[0])
+  const s = try stateFor(n, a[1])
+  const out: JsonObject = new Map()
+  for (const k of Object.keys(wanted)) {
+    const address = try asAddress(k)
+    const slots = try asList(wanted[k])
+    const words: string[] = []
+    for (const x of slots) { const slot = try asWord(x); words.push(hash32(s.getStorage(address, slot))) }
+    out.set(k, words)
+  }
+  return out
+}
+effect function proofKey(v: unknown): bigint!RpcError {
+  if (typeof v === "string" && /^0x([0-9a-fA-F]{2}){1,32}$/.test(v)) return toBig(v)
+  return try asSlot(v)
+}
+effect function ethGetProofRpc(n: DevNode, p: unknown): unknown!RpcError {
+  const a = try exactParams(p, 3)
+  const address = try asAddress(a[0])
+  const keys = try asList(a[1])
+  if (keys.length > 256) throw rpcFailure("InvalidParams")
+  const slots: bigint[] = []
+  for (const k of keys) { const s = try proofKey(k); slots.push(s) }
+  const state = try stateFor(n, a[2])
+  const trie = (state === n.state ? n.chain.trie : new StateTrie(state)).sync()
+  const acc = state.accounts.get(address)
+  // As in Zig, an empty account that the node holds counts as existing, although the trie has no leaf for it.
+  const live = acc !== undefined
+  const o: JsonObject = new Map()
+  o.set("address", addressHex(address))
+  o.set("accountProof", trie.proof(addressKey(address)).map((x) => bytesToHex(x)))
+  o.set("balance", quantity(state.getBalance(address)))
+  o.set("codeHash", live ? bytesToHex(state.getCode(address).length === 0 ? EMPTY_CODE_HASH : keccakBytes(state.getCode(address))) : hash32(0n))
+  o.set("nonce", quantity(state.getNonce(address)))
+  o.set("storageHash", live ? bytesToHex(storageRoot(acc)) : hash32(0n))
+  const st = live && acc.storage.size > 0 ? storageTrie(acc) : null
+  o.set("storageProof", slots.map((s) => new Map<string, unknown>([["key", quantity(s)], ["value", quantity(live ? state.getStorage(address, s) : 0n)], ["proof", st === null ? [] : st.proof(slotKey(s)).map((x) => bytesToHex(x))]])))
+  return o
+}
+
+// ---- simulation ----
+effect function ethCallRpc(n: DevNode, p: unknown): unknown!RpcError { const a = try simulated(n, p); return try ethCall(n, a, selectPlain) }
+effect function ethEstimateGasRpc(n: DevNode, p: unknown): unknown!RpcError { const a = try simulated(n, p); const g = try estimateGas(n, a, selectPlain); return quantity(g) }
+effect function ethCreateAccessListRpc(n: DevNode, p: unknown): unknown!RpcError { const a = try simulated(n, p); return try createAccessList(n, a, selectPlain) }
+
+// ---- blocks and transactions ----
+effect function ethGetBlockByNumberRpc(n: DevNode, p: unknown): unknown!RpcError {
+  const a = try exactParams(p, 2)
+  const full = try asBool(a[1])
+  const b = try selectedBlock(n, a[0])
+  return b === null ? null : blockView(b, full)
+}
+effect function ethGetBlockByHashRpc(n: DevNode, p: unknown): unknown!RpcError {
+  const a = try exactParams(p, 2)
+  const b = try blockByHash(n, a[0])
+  const full = try asBool(a[1])
+  return b === null ? null : blockView(b, full)
+}
+effect function ethGetBlockTransactionCountByNumberRpc(n: DevNode, p: unknown): unknown!RpcError {
+  const a = try exactParams(p, 1)
+  const b = try countedBlock(n, a[0])
+  return b === null ? null : quantity(toBig(b.block.transactions.length))
+}
+effect function ethGetBlockTransactionCountByHashRpc(n: DevNode, p: unknown): unknown!RpcError {
+  const a = try exactParams(p, 1)
+  const b = try blockByHash(n, a[0])
+  return b === null ? null : quantity(toBig(b.block.transactions.length))
+}
+effect function ethGetUncleCountByBlockNumberRpc(n: DevNode, p: unknown): unknown!RpcError {
+  const a = try exactParams(p, 1)
+  const b = try countedBlock(n, a[0])
+  return b === null ? null : quantity(toBig(b.block.ommers.length))
+}
+effect function ethGetUncleCountByBlockHashRpc(n: DevNode, p: unknown): unknown!RpcError {
+  const a = try exactParams(p, 1)
+  const b = try blockByHash(n, a[0])
+  return b === null ? null : quantity(toBig(b.block.ommers.length))
+}
+effect function ethGetUncleByBlockNumberAndIndexRpc(_n: DevNode, p: unknown): unknown!RpcError {
+  const a = try exactParams(p, 2)
+  if (!isBlockSelector(a[0]) || !isQuantityText(a[1])) throw rpcFailure("InvalidParams")
+  return null
+}
+effect function ethGetUncleByBlockHashAndIndexRpc(_n: DevNode, p: unknown): unknown!RpcError {
+  const a = try exactParams(p, 2)
+  try asHash(a[0])
+  if (!isQuantityText(a[1])) throw rpcFailure("InvalidParams")
+  return null
+}
+effect function transactionAt(b: StoredBlock | null, v: unknown): (JsonObject | null)!RpcError {
+  const i = try asU64(v)
+  return b === null || i >= toBig(b.block.transactions.length) ? null : transactionView(b, Number(i))
+}
+effect function ethGetTransactionByBlockNumberAndIndexRpc(n: DevNode, p: unknown): unknown!RpcError {
+  const a = try exactParams(p, 2)
+  const b = try countedBlock(n, a[0])
+  return try transactionAt(b, a[1])
+}
+effect function ethGetTransactionByBlockHashAndIndexRpc(n: DevNode, p: unknown): unknown!RpcError {
+  const a = try exactParams(p, 2)
+  const b = try blockByHash(n, a[0])
+  return try transactionAt(b, a[1])
+}
+interface Located { readonly block: StoredBlock; readonly index: number }
+effect function locate(n: DevNode, params: unknown): (Located | null)!RpcError {
+  const a = try exactParams(params, 1)
+  const id = try asHash(a[0])
+  const at = n.located.get(id)
+  return at === undefined ? null : { block: n.chain.blocks.get(at.block)!, index: at.index }
+}
+effect function ethGetTransactionByHashRpc(n: DevNode, p: unknown): unknown!RpcError {
+  const l = try locate(n, p)
+  if (l !== null) return transactionView(l.block, l.index)
+  const args = try exactParams(p, 1)
+  const id = try asHash(args[0])
+  const waiting = n.pool.entries.find((e) => e.id === id)
+  return waiting === undefined ? null : poolView(waiting)
+}
+effect function ethGetTransactionReceiptRpc(n: DevNode, p: unknown): unknown!RpcError { const l = try locate(n, p); return l === null ? null : receiptView(l.block, l.index) }
+effect function ethGetBlockReceiptsRpc(n: DevNode, p: unknown): unknown!RpcError {
+  const a = try exactParams(p, 1)
+  const b = isHashText(a[0]) ? try blockByHash(n, a[0]) : try countedBlock(n, a[0])
+  return b === null ? null : b.receipts.map((_r, i) => receiptView(b, i))
+}
+effect function ethGetBlockAccessListRpc(_n: DevNode, p: unknown): unknown!RpcError {
+  const a = try exactParams(p, 1)
+  if (isQuantityText(a[0]) && a[0].length > 18 && a[0].length !== 66) throw rpcFailure("InvalidParams")
+  if (!isBlockSelector(a[0]) && !isHashText(a[0]) && !isObject(a[0])) throw rpcFailure("InvalidParams")
+  return null
+}
+effect function debugGetRawBlockRpc(n: DevNode, p: unknown): unknown!RpcError { const b = try rawBlock(n, p); return b === null ? null : bytesToHex(encodeBlock(b.block)) }
+effect function debugGetRawHeaderRpc(n: DevNode, p: unknown): unknown!RpcError { const b = try rawBlock(n, p); return b === null ? null : bytesToHex(encodeHeader(b.block.header)) }
+effect function debugGetRawReceiptsRpc(n: DevNode, p: unknown): unknown!RpcError { const b = try rawBlock(n, p); return b === null ? null : b.receipts.map((r) => bytesToHex(encodeReceipt(r))) }
+effect function debugGetRawTransactionRpc(n: DevNode, p: unknown): unknown!RpcError { const l = try locate(n, p); return l === null ? null : bytesToHex(l.block.block.transactions[l.index]!.raw) }
+effect function debugGetBadBlocksRpc(_n: DevNode, p: unknown): unknown!RpcError { try noParams(p); return [] }
+
+// ---- logs and filters ----
+effect function filterNumber(n: DevNode, v: unknown): bigint!RpcError {
+  const number = selectNumber(n, v)
+  if (number === null) throw rpcFailure("InvalidParams")
+  return number
+}
+effect function parseLogQuery(n: DevNode, v: unknown): LogQuery!RpcError {
+  const o = try asObject(v)
+  const head = n.head().number
+  let from: bigint | null = null
+  let to: bigint | null = null
+  let blockId: string | null = null
+  let addresses: bigint[] = []
+  let topics: (bigint[] | null)[] = []
+  for (const key of Object.keys(o)) {
+    const f = o[key]
+    if (key === "fromBlock") from = try filterNumber(n, f)
+    else if (key === "toBlock") to = try filterNumber(n, f)
+    else if (key === "blockHash") blockId = try asHash(f)
+    else if (key === "address") addresses = try parseLogAddresses(f)
+    else if (key === "topics") topics = try parseLogTopics(f)
+    else throw rpcFailure("InvalidParams")
+  }
+  if (blockId !== null) {
+    if (from !== null || to !== null) throw rpcFailure("InvalidParams")
+    return { from: 0n, to: 0n, blockId, addresses, topics }
+  }
+  const first = from === null ? head : from
+  const last = to === null ? head : to
+  if (first > last) throw rpcFailure("InvalidParams")
+  const bounded = last < head ? last : head
+  if (bounded >= first && bounded - first >= MAX_LOG_RANGE) throw rpcFailure("InvalidParams")
+  return { from: first, to: last, blockId: null, addresses, topics }
+}
+effect function ethGetLogsRpc(n: DevNode, p: unknown): unknown!RpcError {
+  const a = try exactParams(p, 1)
+  const q = try parseLogQuery(n, a[0])
+  return try logsView(n, q)
+}
+effect function filterRoom(n: DevNode): void!RpcError { if (n.filters.size >= MAX_RPC_FILTERS) throw rpcFailure("TooManyFilters") }
+effect function ethNewFilterRpc(n: DevNode, p: unknown): unknown!RpcError {
+  const a = try exactParams(p, 1)
+  const q = try parseLogQuery(n, a[0])
+  const o = try asObject(a[0])
+  try filterRoom(n)
+  return quantity(n.addFilter({ kind: "log", query: q, next: q.blockId !== null ? 0n : o.fromBlock === undefined ? n.head().number + 1n : q.from, openEnded: o.toBlock === undefined, polled: false }))
+}
+effect function ethNewBlockFilterRpc(n: DevNode, p: unknown): unknown!RpcError { try noParams(p); try filterRoom(n); return quantity(n.addFilter({ kind: "block", last: n.head().number })) }
+effect function ethNewPendingTransactionFilterRpc(n: DevNode, p: unknown): unknown!RpcError { try noParams(p); try filterRoom(n); return quantity(n.addFilter({ kind: "pending", next: n.pendingEvents.length })) }
+effect function filterId(p: unknown): bigint!RpcError {
+  const a = try exactParams(p, 1)
+  return try asU64(a[0])
+}
+effect function ethUninstallFilterRpc(n: DevNode, p: unknown): unknown!RpcError {
+  const id = try filterId(p)
+  const found = n.filters.delete(id)
+  let live = false
+  for (const f of n.filters.values()) if (f.kind === "pending") live = true
+  if (!live) n.pendingEvents = []
+  return found
+}
+effect function ethGetFilterChangesRpc(n: DevNode, p: unknown): unknown!RpcError {
+  const id = try filterId(p)
+  const f = n.filters.get(id)
+  if (f === undefined) throw rpcFailureWith(-32000, "filter not found")
+  const head = n.head().number
+  if (f.kind === "block") {
+    const out: string[] = []
+    for (let i = f.last + 1n; i <= head; i += 1n) out.push(bytesToHex(n.blockAt(i)!.hash))
+    f.last = head
+    return out
+  }
+  if (f.kind === "pending") {
+    const out = n.pendingEvents.slice(f.next).map((x) => "0x" + x)
+    f.next = n.pendingEvents.length
+    return out
+  }
+  if (f.query.blockId !== null) {
+    if (f.polled) return []
+    const logs = try logsView(n, f.query)
+    f.polled = true
+    return logs
+  }
+  const to = f.openEnded || f.query.to > head ? head : f.query.to
+  if (f.next > to) return []
+  const logs = try logsView(n, { ...f.query, from: f.next, to })
+  f.next = to + 1n
+  return logs
+}
+effect function ethGetFilterLogsRpc(n: DevNode, p: unknown): unknown!RpcError {
+  const id = try filterId(p)
+  const f = n.filters.get(id)
+  if (f === undefined || f.kind !== "log") return []
+  return try logsView(n, f.openEnded && f.query.blockId === null ? { ...f.query, to: n.head().number } : f.query)
+}
+
+// ---- fee history: src/rpc/handlers/eth_read.zig ----
+function historyBaseFee(n: DevNode, number: bigint): bigint {
+  const b = n.blockAt(number)
+  if (b !== undefined) return b.block.header.baseFee === null ? 0n : b.block.header.baseFee
+  if (n.forkAtBlock(number, n.pendingTimestamp()) < LONDON) return 0n
+  if (n.settings.nextBaseFee !== null) return n.settings.nextBaseFee
+  const p = n.blockAt(number - 1n)
+  return p !== undefined && p.block.header.baseFee !== null ? nextBaseFeeOf(p.block.header.baseFee, p.block.header.gasUsed, p.block.header.gasLimit) : n.settings.baseFee
+}
+function historyBlobFee(n: DevNode, number: bigint): bigint {
+  const c = n.chain.config
+  const b = n.blockAt(number)
+  if (b !== undefined) {
+    const h = b.block.header
+    return h.excessBlobGas === null ? 0n : blobBaseFeeAt(c, h.number, h.timestamp, h.excessBlobGas)
+  }
+  if (n.forkAtBlock(number, n.pendingTimestamp()) < CANCUN) return 0n
+  return n.childBlobGas(number, n.pendingTimestamp()).price
+}
+function historyRewards(b: StoredBlock, percentiles: readonly number[]): string[] { return rewardRow(b.receipts, b.block.header.baseFee === null ? 0n : b.block.header.baseFee, percentiles) }
+effect function ethFeeHistoryRpc(n: DevNode, p: unknown): unknown!RpcError {
+  const a = try paramItems(p)
+  if (a.length < 2 || a.length > 3) throw rpcFailure("InvalidParams")
+  const wanted = try asU64(a[0])
+  const percentiles: number[] = []
+  if (a.length === 3) {
+    const list = try asList(a[2])
+    if (list.length > 100) throw rpcFailure("InvalidParams")
+    for (const raw of list) {
+      const q = typeof raw === "bigint" ? Number(raw) : raw
+      if (typeof q !== "number" || q < 0 || q > 100 || (percentiles.length > 0 && q < percentiles[percentiles.length - 1]!)) throw rpcFailure("InvalidParams")
+      percentiles.push(q)
+    }
+  }
+  const newest = selectNumber(n, a[1])
+  if (wanted === 0n || newest === null || n.blockAt(newest) === undefined) throw rpcFailure("InvalidParams")
+  let count = wanted < MAX_FEE_BLOCKS ? wanted : MAX_FEE_BLOCKS
+  if (count > newest + 1n) count = newest + 1n
+  const oldest = newest - count + 1n
+  const fees: string[] = []
+  const used: number[] = []
+  const blobFees: string[] = []
+  const blobUsed: number[] = []
+  const rewards: string[][] = []
+  for (let i = oldest; i <= newest; i += 1n) {
+    const b = n.blockAt(i)!
+    const h = b.block.header
+    fees.push(quantity(historyBaseFee(n, i)))
+    used.push(h.gasLimit === 0n ? 0 : Number(h.gasUsed) / Number(h.gasLimit))
+    blobFees.push(quantity(historyBlobFee(n, i)))
+    const most = blobConfigFor(n.chain.config, n.forkAtBlock(h.number, h.timestamp), h.timestamp).max * GAS_PER_BLOB
+    blobUsed.push(h.blobGasUsed === null || most === 0n ? 0 : Number(h.blobGasUsed) / Number(most))
+    rewards.push(historyRewards(b, percentiles))
+  }
+  fees.push(quantity(historyBaseFee(n, newest + 1n)))
+  blobFees.push(quantity(historyBlobFee(n, newest + 1n)))
+  const o: JsonObject = new Map<string, unknown>([["oldestBlock", quantity(oldest)], ["baseFeePerGas", fees], ["gasUsedRatio", used], ["baseFeePerBlobGas", blobFees], ["blobGasUsedRatio", blobUsed]])
+  if (a.length === 3) o.set("reward", rewards)
+  return o
+}
+
+// ---- submission and signing ----
+effect function ethSendRawTransactionRpc(n: DevNode, p: unknown): unknown!RpcError { const a = try exactParams(p, 1); return try sendRawTransaction(n, a[0]) }
+effect function ethSendTransactionRpc(n: DevNode, p: unknown): unknown!RpcError { const a = try exactParams(p, 1); return try sendTransaction(n, a[0]) }
+effect function ethSignTransactionRpc(n: DevNode, p: unknown): unknown!RpcError { const a = try exactParams(p, 1); return try signTransactionRequest(n, a[0]) }
+effect function ethSignRpc(n: DevNode, p: unknown): unknown!RpcError {
+  const a = try exactParams(p, 2)
+  const address = try asAddress(a[0])
+  const message = try asData(a[1])
+  const key = n.signingKey(address)
+  if (key === null) throw rpcFailure("InvalidParams")
+  const prefix = new TextEncoder().encode("\x19Ethereum Signed Message:\n" + String(message.length))
+  const sig = signDigest(keccakBytes(concatBytes([prefix, message])), key)
+  return bytesToHex(concatBytes([bigToBytes(sig.r, 32), bigToBytes(sig.s, 32), new Uint8Array([27 + sig.parity])]))
+}
+
+// ---- pool ----
+effect function txpoolContentRpc(n: DevNode, p: unknown): unknown!RpcError { try noParams(p); return poolContent(n, false) }
+effect function txpoolInspectRpc(n: DevNode, p: unknown): unknown!RpcError { try noParams(p); return poolContent(n, true) }
+effect function txpoolContentFromRpc(n: DevNode, p: unknown): unknown!RpcError { const a = try exactParams(p, 1); const address = try asAddress(a[0]); return poolContentFrom(n, address) }
+effect function txpoolStatusRpc(n: DevNode, p: unknown): unknown!RpcError { try noParams(p); return new Map([["pending", quantity(toBig(n.pool.pendingCount()))], ["queued", quantity(toBig(n.pool.queuedCount()))]]) }
+effect function devDropTransactionRpc(n: DevNode, p: unknown): unknown!RpcError { const a = try exactParams(p, 1); const id = try asHash(a[0]); return n.pool.removeByHash(id) }
+effect function devDropAllTransactionsRpc(n: DevNode, p: unknown): unknown!RpcError {
+  try noParams(p)
+  const count = n.pool.entries.length
+  n.pool.clear()
+  return quantity(toBig(count))
+}
+effect function devRemovePoolTransactionsRpc(n: DevNode, p: unknown): unknown!RpcError {
+  const a = try exactParams(p, 1)
+  const list = try asList(a[0])
+  let removed = 0n
+  for (const x of list) { const id = try asHash(x); if (n.pool.removeByHash(id)) removed += 1n }
+  return quantity(removed)
+}
+
+// ---- development state ----
+/** Runs an edit made between blocks; historical copies stay as they were. */
+effect function amountEdit(p: unknown, edit: (address: bigint, value: bigint) => void, wide: boolean): boolean!RpcError {
+  const a = try exactParams(p, 2)
+  const address = try asAddress(a[0])
+  const value = wide ? try asU256(a[1]) : try asU64(a[1])
+  edit(address, value)
+  return true
+}
+effect function devSetBalanceRpc(n: DevNode, p: unknown): unknown!RpcError { return try amountEdit(p, (a, v) => n.state.setBalance(a, v), true) }
+effect function devSetNonceRpc(n: DevNode, p: unknown): unknown!RpcError { return try amountEdit(p, (a, v) => n.state.setNonce(a, v), false) }
+effect function devAddBalanceRpc(n: DevNode, p: unknown): unknown!RpcError {
+  const a = try exactParams(p, 2)
+  const address = try asAddress(a[0])
+  const more = try asU256(a[1])
+  const next = n.state.getBalance(address) + more
+  if (next > U256_MAX) throw rpcFailure("InvalidParams")
+  n.state.setBalance(address, next)
+  return true
+}
+effect function devSetCodeRpc(n: DevNode, p: unknown): unknown!RpcError {
+  const a = try exactParams(p, 2)
+  const address = try asAddress(a[0])
+  const code = try asData(a[1])
+  n.state.setCode(address, code)
+  return true
+}
+effect function devSetStorageAtRpc(n: DevNode, p: unknown): unknown!RpcError {
+  const a = try exactParams(p, 3)
+  const address = try asAddress(a[0])
+  const slot = try asSlot(a[1])
+  const word = try asSlot(a[2])
+  n.state.setStorage(address, slot, word)
+  return true
+}
+function mappingSlotOf(key: bigint, slot: bigint): bigint { return bytesToBig(keccakBytes(concatBytes([bigToBytes(key, 32), bigToBytes(slot, 32)]))) }
+effect function devDealErc20Rpc(n: DevNode, p: unknown): unknown!RpcError {
+  const a = try exactParams(p, 3)
+  const token = try asAddress(a[0])
+  const holder = try asAddress(a[1])
+  const amount = try asU256(a[2])
+  n.state.setStorage(token, mappingSlotOf(holder, 0n), amount)
+  return true
+}
+effect function devSetErc20AllowanceRpc(n: DevNode, p: unknown): unknown!RpcError {
+  const a = try exactParams(p, 4)
+  const token = try asAddress(a[0])
+  const owner = try asAddress(a[1])
+  const spender = try asAddress(a[2])
+  const amount = try asU256(a[3])
+  n.state.setStorage(token, mappingSlotOf(spender, mappingSlotOf(owner, 1n)), amount)
+  return true
+}
+function accountView(s: WorldState, address: bigint): JsonObject {
+  const acc = s.accounts.get(address)
+  const slots: JsonObject = new Map()
+  if (acc !== undefined) for (const [k, v] of acc.storage) slots.set(hash32(k), hash32(v))
+  return new Map<string, unknown>([["balance", quantity(s.getBalance(address))], ["nonce", quantity(s.getNonce(address))], ["code", bytesToHex(s.getCode(address))], ["storage", slots]])
+}
+interface AccountImage { readonly address: bigint; readonly balance: bigint; readonly nonce: bigint; readonly code: Uint8Array; readonly slots: readonly (readonly [bigint, bigint])[] }
+effect function accountImage(address: bigint, v: unknown): AccountImage!RpcError {
+  const o = try asObject(v)
+  for (const k of Object.keys(o)) if (!["balance", "nonce", "code", "storage"].includes(k)) throw rpcFailure("InvalidParams")
+  const balance = try asU256(o.balance)
+  const nonce = try asU64(o.nonce)
+  const code = try asData(o.code)
+  const storage = try asObject(o.storage)
+  const slots: (readonly [bigint, bigint])[] = []
+  for (const k of Object.keys(storage)) {
+    const slot = try asWord(k)
+    const word = try asWord(storage[k])
+    slots.push([slot, word])
+  }
+  return { address, balance, nonce, code, slots }
+}
+function placeAccount(s: WorldState, a: AccountImage): void {
+  s.setBalance(a.address, a.balance)
+  s.setNonce(a.address, a.nonce)
+  s.setCode(a.address, a.code)
+  s.clearStorage(a.address)
+  for (const [k, v] of a.slots) s.setStorage(a.address, k, v)
+}
+effect function devGetAccountRpc(n: DevNode, p: unknown): unknown!RpcError { const a = try exactParams(p, 1); const address = try asAddress(a[0]); return accountView(n.state, address) }
+effect function devSetAccountRpc(n: DevNode, p: unknown): unknown!RpcError {
+  const a = try exactParams(p, 2)
+  const address = try asAddress(a[0])
+  const image = try accountImage(address, a[1])
+  placeAccount(n.state, image)
+  return true
+}
+effect function devDumpStateRpc(n: DevNode, p: unknown): unknown!RpcError {
+  try noParams(p)
+  const accounts: JsonObject = new Map()
+  for (const a of [...n.state.accounts.keys()].sort((x, y) => x < y ? -1 : x > y ? 1 : 0)) accounts.set(addressHex(a), accountView(n.state, a))
+  return bytesToHex(new TextEncoder().encode(jsonText(new Map<string, unknown>([["version", 1], ["accounts", accounts]]))))
+}
+effect function devLoadStateRpc(n: DevNode, p: unknown): unknown!RpcError {
+  const a = try exactParams(p, 1)
+  const bytes = try asData(a[0])
+  const text = new TextDecoder().decode(bytes)
+  if (!withinLimits(text, MAX_JSON_DEPTH, U64_MAX)) throw rpcFailure("InvalidParams")
+  const root = parseJsonText(text)
+  if (root === null || !isObject(root.value) || root.value.version !== 1n) throw rpcFailure("InvalidParams")
+  const accounts = try asObject(root.value.accounts)
+  const images: AccountImage[] = []
+  for (const k of Object.keys(accounts)) {
+    const address = try asAddress(k)
+    const image = try accountImage(address, accounts[k])
+    images.push(image)
+  }
+  for (const address of [...n.state.accounts.keys()]) n.state.deleteAccount(address)
+  for (const image of images) placeAccount(n.state, image)
+  return true
+}
+effect function devSetCoinbaseRpc(n: DevNode, p: unknown): unknown!RpcError { const a = try exactParams(p, 1); const x = try asAddress(a[0]); n.settings.coinbase = x; return true }
+effect function devSetChainIdRpc(n: DevNode, p: unknown): unknown!RpcError { const a = try exactParams(p, 1); const x = try asU64(a[0]); n.chainId = x; return true }
+effect function devSetBlockGasLimitRpc(n: DevNode, p: unknown): unknown!RpcError { const a = try exactParams(p, 1); const x = try asU64(a[0]); n.settings.gasLimit = x; n.settings.gasLimitFixed = true; return true }
+effect function devSetNextBlockBaseFeePerGasRpc(n: DevNode, p: unknown): unknown!RpcError { const a = try exactParams(p, 1); const x = try asU256(a[0]); n.settings.nextBaseFee = x; return true }
+effect function devSetPrevRandaoRpc(n: DevNode, p: unknown): unknown!RpcError { const a = try exactParams(p, 1); const x = try asWord(a[0]); n.settings.prevRandao = x; return true }
+effect function devSetMinGasPriceRpc(n: DevNode, p: unknown): unknown!RpcError { const a = try exactParams(p, 1); const x = try asU256(a[0]); n.settings.gasPrice = x; return true }
+effect function devEnableTracesRpc(_n: DevNode, p: unknown): unknown!RpcError { try noParams(p); return true }
+effect function hardhatSetLoggingEnabledRpc(_n: DevNode, p: unknown): unknown!RpcError { const a = try exactParams(p, 1); try asBool(a[0]); return true }
+effect function devAddCompilationResultRpc(_n: DevNode, p: unknown): unknown!RpcError {
+  const a = try exactParams(p, 3)
+  if (typeof a[0] !== "string" || !isObject(a[1]) || !isObject(a[2])) throw rpcFailure("InvalidParams")
+  return true
+}
+effect function tevmDrainConsoleLogsRpc(n: DevNode, p: unknown): unknown!RpcError {
+  try noParams(p)
+  const out = n.consoleLogs.map((x) => bytesToHex(x))
+  n.consoleLogs = []
+  return out
+}
+
+// ---- time, mining, snapshots ----
+effect function timeArg(p: unknown): bigint!RpcError { const a = try exactParams(p, 1); return try asU64OrInteger(a[0]) }
+effect function devSetNextBlockTimestampRpc(n: DevNode, p: unknown): unknown!RpcError {
+  const t = try timeArg(p)
+  if (t <= n.head().timestamp) throw rpcFailure("InvalidParams")
+  n.settings.nextTimestamp = t
+  return true
+}
+effect function devSetBlockTimestampIntervalRpc(n: DevNode, p: unknown): unknown!RpcError { const t = try timeArg(p); n.settings.timestampInterval = t; return true }
+effect function devRemoveBlockTimestampIntervalRpc(n: DevNode, p: unknown): unknown!RpcError { try noParams(p); n.settings.timestampInterval = null; return true }
+effect function devIncreaseTimeRpc(n: DevNode, p: unknown): unknown!RpcError {
+  const t = try timeArg(p)
+  const next = n.settings.timeOffset + t
+  if (next > U64_MAX) throw rpcFailure("InvalidParams")
+  n.settings.timeOffset = next
+  return quantity(next < 0n ? 0n : next)
+}
+effect function devSetTimeRpc(n: DevNode, p: unknown): unknown!RpcError { const t = try timeArg(p); n.settings.timeOffset = t - n.options.now(); return quantity(t) }
+effect function devSnapshotRpc(n: DevNode, p: unknown): unknown!RpcError { try noParams(p); return quantity(n.takeSnapshot()) }
+effect function devRevertRpc(n: DevNode, p: unknown): unknown!RpcError { const a = try exactParams(p, 1); const id = try asU64(a[0]); return n.revertSnapshot(id) }
+effect function mineRequest(n: DevNode, p: unknown): void!RpcError {
+  const a = p === undefined ? [] : try paramItems(p)
+  if (a.length > 2) throw rpcFailure("InvalidParams")
+  const count = a.length === 0 ? 1n : try asU64(a[0])
+  if (count > MAX_MINE) throw rpcFailure("InvalidParams")
+  const interval = a.length === 2 ? try asU64(a[1]) : null
+  mineBlocks(n, count, interval) catch effect (e) => {
+    throw e instanceof RpcError ? e : rpcFailure("InternalError")
+  }
+}
+effect function devMineRpc(n: DevNode, p: unknown): unknown!RpcError { try mineRequest(n, p); return true }
+effect function devMineDetailedRpc(n: DevNode, p: unknown): unknown!RpcError {
+  const start = n.head().number
+  try mineRequest(n, p)
+  const out: JsonObject[] = []
+  for (let i = start + 1n; i <= n.head().number; i += 1n) {
+    const b = n.blockAt(i)!
+    out.push(new Map<string, unknown>([["number", quantity(i)], ["hash", bytesToHex(b.hash)], ["timestamp", quantity(b.block.header.timestamp)]]))
+  }
+  return out
+}
+effect function devGetAutomineRpc(n: DevNode, p: unknown): unknown!RpcError { try noParams(p); return n.settings.mining === "auto" }
+effect function devSetAutomineRpc(n: DevNode, p: unknown): unknown!RpcError { const a = try exactParams(p, 1); const on = try asBool(a[0]); n.setMining(on ? "auto" : "manual", 0n); return true }
+effect function devGetIntervalMiningRpc(n: DevNode, p: unknown): unknown!RpcError { try noParams(p); return quantity(n.settings.mining === "interval" ? n.settings.blockTime : 0n) }
+effect function devSetIntervalMiningRpc(n: DevNode, p: unknown): unknown!RpcError { const t = try timeArg(p); n.setMining(t === 0n ? "manual" : "interval", t); return true }
+effect function devImpersonateAccountRpc(n: DevNode, p: unknown): unknown!RpcError { const a = try exactParams(p, 1); const x = try asAddress(a[0]); n.impersonated.add(x); return true }
+effect function devStopImpersonatingAccountRpc(n: DevNode, p: unknown): unknown!RpcError { const a = try exactParams(p, 1); const x = try asAddress(a[0]); n.impersonated.delete(x); return true }
+effect function devAutoImpersonateAccountRpc(n: DevNode, p: unknown): unknown!RpcError { const a = try exactParams(p, 1); const on = try asBool(a[0]); n.settings.autoImpersonate = on; return true }
+effect function devResetRpc(n: DevNode, p: unknown): unknown!RpcError {
+  const a = p === undefined ? [] : try paramItems(p)
+  if (a.length > 1) throw rpcFailure("InvalidParams")
+  if (a.length === 0) { resetNode(n); return true }
+  const source = a[0] === null ? null : try forkParam(a[0])
+  if (source !== null && n.onPersist !== null) throw rpcFailure("ModeUnsupported")
+  replaceChain(n, source) catch effect (_e) => { throw rpcFailure("InternalError") }
+  return true
+}
+/** `parseResetMode`: { forking: { jsonRpcUrl, blockNumber? } } or { url, blockNumber? }. Following the upstream head and a cache directory are not ported. */
+effect function forkParam(v: unknown): ForkSource!RpcError {
+  if (!isObject(v)) throw rpcFailure("InvalidParams")
+  const nested = v.forking !== undefined
+  if (nested && (Object.keys(v).length !== 1 || !isObject(v.forking))) throw rpcFailure("InvalidParams")
+  const o = nested ? v.forking as Record<string, unknown> : v
+  const url = nested ? o.jsonRpcUrl : o.url
+  if (Object.keys(o).some((k) => k !== (nested ? "jsonRpcUrl" : "url") && k !== "blockNumber" && k !== "follow" && k !== "cacheDir")) throw rpcFailure("InvalidParams")
+  if (o.follow !== undefined && typeof o.follow !== "boolean") throw rpcFailure("InvalidParams")
+  if (o.cacheDir !== undefined && o.cacheDir !== null && typeof o.cacheDir !== "string") throw rpcFailure("InvalidParams")
+  const number = o.blockNumber
+  const block = number === undefined ? null : nested && typeof number === "bigint" && number >= 0n && number <= U64_MAX ? number : try asU64(number)
+  if (typeof url !== "string" || !isUpstreamUrl(url)) throw rpcFailure("InvalidParams")
+  if (o.follow === true || typeof o.cacheDir === "string") throw rpcFailure("ModeUnsupported")
+  return { url, block }
+}
+effect function devSetRpcUrlRpc(n: DevNode, p: unknown): unknown!RpcError {
+  const a = try exactParams(p, 1)
+  const url = a[0]
+  if (typeof url !== "string" || !isUpstreamUrl(url)) throw rpcFailure("InvalidParams")
+  const u = n.upstream
+  if (u === null) throw rpcFailure("InternalError")
+  u.url = url
+  n.options = { ...n.options, fork: { url, block: n.options.fork!.block } }
+  return true
+}
+function forkUrlOf(n: DevNode): string | null { const f = n.options.fork; return f === null ? null : redactedUrl(f.url) }
+function forkNumberOf(n: DevNode): string | null { const f = n.options.fork; return f === null || f.block === null ? null : quantity(f.block) }
+effect function devMetadataRpc(n: DevNode, p: unknown): unknown!RpcError {
+  try noParams(p)
+  return new Map<string, unknown>([["mode", "trusted"], ["chainId", quantity(n.chainId)], ["forking", n.options.fork !== null], ["forkFollow", false], ["forkUrl", forkUrlOf(n)], ["forkBlockNumber", forkNumberOf(n)]])
+}
+effect function devNodeInfoRpc(n: DevNode, p: unknown): unknown!RpcError {
+  try noParams(p)
+  const s = n.settings
+  return new Map<string, unknown>([
+    ["chainId", quantity(n.chainId)], ["coinbase", addressHex(s.coinbase)], ["blockNumber", quantity(n.head().number)], ["managedAccounts", DEV_ACCOUNTS.map((a) => addressHex(a.address))],
+    ["mining", new Map<string, unknown>([["type", s.mining], ["blockTime", s.mining === "interval" ? quantity(s.blockTime) : null]])],
+    ["fork", new Map<string, unknown>([["enabled", n.options.fork !== null], ["follow", false], ["url", forkUrlOf(n)], ["blockNumber", forkNumberOf(n)]])],
+    ["hardFork", FORK_NAMES[n.pendingFork()]!.toLowerCase()], ["postQuantum", new Map([["enableEip8141", false], ["enablePqPrecompiles", false]])]
+  ])
+}
+/** Every method this node answers. */
+export const SUPPORTED_METHODS: readonly string[] = [
+  "eth_chainId", "net_version", "net_listening", "net_peerCount", "web3_clientVersion", "web3_sha3", "rpc_modules", "eth_protocolVersion", "eth_syncing", "eth_mining",
+  "eth_hashrate", "eth_getWork", "eth_submitWork", "eth_submitHashrate", "eth_accounts", "eth_coinbase", "eth_blockNumber", "eth_gasPrice", "eth_maxPriorityFeePerGas",
+  "eth_blobBaseFee", "eth_config", "admin_nodeInfo", "eth_getBalance", "eth_getTransactionCount", "eth_getCode", "eth_getStorageAt", "eth_getStorageValues",
+  "eth_getProof", "eth_call", "eth_estimateGas", "eth_createAccessList", "eth_getBlockByNumber", "eth_getBlockByHash", "eth_getBlockTransactionCountByNumber",
+  "eth_getBlockTransactionCountByHash", "eth_getUncleCountByBlockNumber", "eth_getUncleCountByBlockHash", "eth_getUncleByBlockNumberAndIndex",
+  "eth_getUncleByBlockHashAndIndex", "eth_getTransactionByBlockNumberAndIndex", "eth_getTransactionByBlockHashAndIndex", "eth_getTransactionByHash",
+  "eth_getTransactionReceipt", "eth_getBlockReceipts", "eth_getBlockAccessList", "zevm_lightSyncStatus", "eth_simulateV1", "testing_buildBlockV1", "debug_traceCall", "debug_traceTransaction", "debug_traceBlockByNumber", "debug_traceBlockByHash", "debug_getRawBlock", "debug_getRawHeader", "debug_getRawReceipts",
+  "debug_getRawTransaction", "debug_getBadBlocks", "eth_getLogs", "eth_newFilter", "eth_newBlockFilter", "eth_newPendingTransactionFilter", "eth_uninstallFilter",
+  "eth_getFilterChanges", "eth_getFilterLogs", "eth_feeHistory", "eth_sendRawTransaction", "eth_sendTransaction", "eth_signTransaction", "eth_sign", "txpool_content",
+  "txpool_inspect", "txpool_contentFrom", "txpool_status", "zevm_dropTransaction", "anvil_dropTransaction", "hardhat_dropTransaction", "zevm_dropAllTransactions",
+  "anvil_dropAllTransactions", "zevm_removePoolTransactions", "anvil_removePoolTransactions", "zevm_setBalance", "anvil_setBalance", "hardhat_setBalance", "zevm_deal",
+  "anvil_deal", "zevm_setNonce", "anvil_setNonce", "hardhat_setNonce", "zevm_addBalance", "anvil_addBalance", "zevm_setCode", "anvil_setCode", "hardhat_setCode",
+  "zevm_setStorageAt", "anvil_setStorageAt", "hardhat_setStorageAt", "zevm_dealErc20", "anvil_dealErc20", "zevm_setErc20Allowance", "anvil_setErc20Allowance",
+  "zevm_getAccount", "zevm_setAccount", "zevm_dumpState", "anvil_dumpState", "zevm_loadState", "anvil_loadState", "zevm_setCoinbase", "anvil_setCoinbase",
+  "hardhat_setCoinbase", "zevm_setChainId", "anvil_setChainId", "zevm_setBlockGasLimit", "anvil_setBlockGasLimit", "evm_setBlockGasLimit",
+  "zevm_setNextBlockBaseFeePerGas", "anvil_setNextBlockBaseFeePerGas", "hardhat_setNextBlockBaseFeePerGas", "zevm_setPrevRandao", "anvil_setPrevRandao",
+  "hardhat_setPrevRandao", "zevm_setMinGasPrice", "anvil_setMinGasPrice", "hardhat_setMinGasPrice", "zevm_enableTraces", "anvil_enableTraces",
+  "hardhat_setLoggingEnabled", "zevm_addCompilationResult", "hardhat_addCompilationResult", "tevm_drainConsoleLogs", "zevm_setNextBlockTimestamp",
+  "anvil_setNextBlockTimestamp", "evm_setNextBlockTimestamp", "zevm_setBlockTimestampInterval", "anvil_setBlockTimestampInterval", "zevm_removeBlockTimestampInterval",
+  "anvil_removeBlockTimestampInterval", "zevm_increaseTime", "anvil_increaseTime", "evm_increaseTime", "zevm_setTime", "anvil_setTime", "zevm_snapshot",
+  "anvil_snapshot", "evm_snapshot", "zevm_revert", "anvil_revert", "evm_revert", "zevm_mine", "anvil_mine", "evm_mine", "hardhat_mine", "zevm_mineDetailed",
+  "anvil_mineDetailed", "zevm_getAutomine", "anvil_getAutomine", "hardhat_getAutomine", "zevm_setAutomine", "anvil_setAutomine", "evm_setAutomine",
+  "zevm_getIntervalMining", "anvil_getIntervalMining", "zevm_setIntervalMining", "anvil_setIntervalMining", "evm_setIntervalMining", "zevm_impersonateAccount",
+  "anvil_impersonateAccount", "hardhat_impersonateAccount", "zevm_stopImpersonatingAccount", "anvil_stopImpersonatingAccount", "hardhat_stopImpersonatingAccount",
+  "zevm_autoImpersonateAccount", "anvil_autoImpersonateAccount", "zevm_setRpcUrl", "anvil_setRpcUrl", "zevm_reset", "anvil_reset", "hardhat_reset", "zevm_metadata", "anvil_metadata", "hardhat_metadata",
+  "zevm_nodeInfo", "anvil_nodeInfo", "zevm_syncStatus", "zevm_storageStats", "zevm_shadowDiffStatus"
+]
+/** `dispatchLocked`: static calls, because the AOT lowers neither effect functions stored in a table nor `try` inside `switch`. */
+effect function dispatchMethod(n: DevNode, method: string, params: unknown): unknown!RpcError {
+  if (method === "eth_chainId") return try ethChainIdRpc(n, params)
+  if (method === "net_version") return try netVersionRpc(n, params)
+  if (method === "net_listening") return try netListeningRpc(n, params)
+  if (method === "net_peerCount") return try netPeerCountRpc(n, params)
+  if (method === "web3_clientVersion") return try web3ClientVersionRpc(n, params)
+  if (method === "web3_sha3") return try web3Sha3Rpc(n, params)
+  if (method === "rpc_modules") return try rpcModulesRpc(n, params)
+  if (method === "eth_protocolVersion") return try ethProtocolVersionRpc(n, params)
+  if (method === "eth_syncing") return try ethSyncingRpc(n, params)
+  if (method === "eth_mining") return try ethMiningRpc(n, params)
+  if (method === "eth_hashrate") return try ethHashrateRpc(n, params)
+  if (method === "eth_getWork") return try ethGetWorkRpc(n, params)
+  if (method === "eth_submitWork") return try ethSubmitWorkRpc(n, params)
+  if (method === "eth_submitHashrate") return try ethSubmitHashrateRpc(n, params)
+  if (method === "eth_accounts") return try ethAccountsRpc(n, params)
+  if (method === "eth_coinbase") return try ethCoinbaseRpc(n, params)
+  if (method === "eth_blockNumber") return try ethBlockNumberRpc(n, params)
+  if (method === "eth_gasPrice") return try ethGasPriceRpc(n, params)
+  if (method === "eth_maxPriorityFeePerGas") return try ethMaxPriorityFeePerGasRpc(n, params)
+  if (method === "eth_blobBaseFee") return try ethBlobBaseFeeRpc(n, params)
+  if (method === "eth_config") return try ethConfigRpc(n, params)
+  if (method === "admin_nodeInfo") return try adminNodeInfoRpc(n, params)
+  if (method === "eth_getBalance") return try ethGetBalanceRpc(n, params)
+  if (method === "eth_getTransactionCount") return try ethGetTransactionCountRpc(n, params)
+  if (method === "eth_getCode") return try ethGetCodeRpc(n, params)
+  if (method === "eth_getStorageAt") return try ethGetStorageAtRpc(n, params)
+  if (method === "eth_getStorageValues") return try ethGetStorageValuesRpc(n, params)
+  if (method === "eth_getProof") return try ethGetProofRpc(n, params)
+  if (method === "eth_call") return try ethCallRpc(n, params)
+  if (method === "eth_estimateGas") return try ethEstimateGasRpc(n, params)
+  if (method === "eth_createAccessList") return try ethCreateAccessListRpc(n, params)
+  if (method === "eth_getBlockByNumber") return try ethGetBlockByNumberRpc(n, params)
+  if (method === "eth_getBlockByHash") return try ethGetBlockByHashRpc(n, params)
+  if (method === "eth_getBlockTransactionCountByNumber") return try ethGetBlockTransactionCountByNumberRpc(n, params)
+  if (method === "eth_getBlockTransactionCountByHash") return try ethGetBlockTransactionCountByHashRpc(n, params)
+  if (method === "eth_getUncleCountByBlockNumber") return try ethGetUncleCountByBlockNumberRpc(n, params)
+  if (method === "eth_getUncleCountByBlockHash") return try ethGetUncleCountByBlockHashRpc(n, params)
+  if (method === "eth_getUncleByBlockNumberAndIndex") return try ethGetUncleByBlockNumberAndIndexRpc(n, params)
+  if (method === "eth_getUncleByBlockHashAndIndex") return try ethGetUncleByBlockHashAndIndexRpc(n, params)
+  if (method === "eth_getTransactionByBlockNumberAndIndex") return try ethGetTransactionByBlockNumberAndIndexRpc(n, params)
+  if (method === "eth_getTransactionByBlockHashAndIndex") return try ethGetTransactionByBlockHashAndIndexRpc(n, params)
+  if (method === "eth_getTransactionByHash") return try ethGetTransactionByHashRpc(n, params)
+  if (method === "eth_getTransactionReceipt") return try ethGetTransactionReceiptRpc(n, params)
+  if (method === "eth_getBlockReceipts") return try ethGetBlockReceiptsRpc(n, params)
+  if (method === "eth_getBlockAccessList") return try ethGetBlockAccessListRpc(n, params)
+  if (method === "testing_buildBlockV1") return try testingBuildBlock(n, params)
+  if (method === "zevm_lightSyncStatus") throw rpcFailure("ModeUnsupported")
+  if (method === "eth_simulateV1") return try simulateV1(n, params, (v) => selectNumber(n, v))
+  if (method === "debug_traceCall") return try debugTraceCall(n, params, (v) => selectNumber(n, v))
+  if (method === "debug_traceTransaction") return try debugTraceTransaction(n, params)
+  if (method === "debug_traceBlockByNumber") return try debugTraceBlock(n, params, false, (v) => selectNumber(n, v))
+  if (method === "debug_traceBlockByHash") return try debugTraceBlock(n, params, true, (v) => selectNumber(n, v))
+  if (method === "debug_getRawBlock") return try debugGetRawBlockRpc(n, params)
+  if (method === "debug_getRawHeader") return try debugGetRawHeaderRpc(n, params)
+  if (method === "debug_getRawReceipts") return try debugGetRawReceiptsRpc(n, params)
+  if (method === "debug_getRawTransaction") return try debugGetRawTransactionRpc(n, params)
+  if (method === "debug_getBadBlocks") return try debugGetBadBlocksRpc(n, params)
+  if (method === "eth_getLogs") return try ethGetLogsRpc(n, params)
+  if (method === "eth_newFilter") return try ethNewFilterRpc(n, params)
+  if (method === "eth_newBlockFilter") return try ethNewBlockFilterRpc(n, params)
+  if (method === "eth_newPendingTransactionFilter") return try ethNewPendingTransactionFilterRpc(n, params)
+  if (method === "eth_uninstallFilter") return try ethUninstallFilterRpc(n, params)
+  if (method === "eth_getFilterChanges") return try ethGetFilterChangesRpc(n, params)
+  if (method === "eth_getFilterLogs") return try ethGetFilterLogsRpc(n, params)
+  if (method === "eth_feeHistory") return try ethFeeHistoryRpc(n, params)
+  if (method === "eth_sendRawTransaction") return try ethSendRawTransactionRpc(n, params)
+  if (method === "eth_sendTransaction") return try ethSendTransactionRpc(n, params)
+  if (method === "eth_signTransaction") return try ethSignTransactionRpc(n, params)
+  if (method === "eth_sign") return try ethSignRpc(n, params)
+  if (method === "txpool_content") return try txpoolContentRpc(n, params)
+  if (method === "txpool_inspect") return try txpoolInspectRpc(n, params)
+  if (method === "txpool_contentFrom") return try txpoolContentFromRpc(n, params)
+  if (method === "txpool_status") return try txpoolStatusRpc(n, params)
+  if (method === "zevm_dropTransaction" || method === "anvil_dropTransaction" || method === "hardhat_dropTransaction") return try devDropTransactionRpc(n, params)
+  if (method === "zevm_dropAllTransactions" || method === "anvil_dropAllTransactions") return try devDropAllTransactionsRpc(n, params)
+  if (method === "zevm_removePoolTransactions" || method === "anvil_removePoolTransactions") return try devRemovePoolTransactionsRpc(n, params)
+  if (method === "zevm_setBalance" || method === "anvil_setBalance" || method === "hardhat_setBalance" || method === "zevm_deal" || method === "anvil_deal") return try devSetBalanceRpc(n, params)
+  if (method === "zevm_setNonce" || method === "anvil_setNonce" || method === "hardhat_setNonce") return try devSetNonceRpc(n, params)
+  if (method === "zevm_addBalance" || method === "anvil_addBalance") return try devAddBalanceRpc(n, params)
+  if (method === "zevm_setCode" || method === "anvil_setCode" || method === "hardhat_setCode") return try devSetCodeRpc(n, params)
+  if (method === "zevm_setStorageAt" || method === "anvil_setStorageAt" || method === "hardhat_setStorageAt") return try devSetStorageAtRpc(n, params)
+  if (method === "zevm_dealErc20" || method === "anvil_dealErc20") return try devDealErc20Rpc(n, params)
+  if (method === "zevm_setErc20Allowance" || method === "anvil_setErc20Allowance") return try devSetErc20AllowanceRpc(n, params)
+  if (method === "zevm_getAccount") return try devGetAccountRpc(n, params)
+  if (method === "zevm_setAccount") return try devSetAccountRpc(n, params)
+  if (method === "zevm_dumpState" || method === "anvil_dumpState") return try devDumpStateRpc(n, params)
+  if (method === "zevm_loadState" || method === "anvil_loadState") return try devLoadStateRpc(n, params)
+  if (method === "zevm_setCoinbase" || method === "anvil_setCoinbase" || method === "hardhat_setCoinbase") return try devSetCoinbaseRpc(n, params)
+  if (method === "zevm_setChainId" || method === "anvil_setChainId") return try devSetChainIdRpc(n, params)
+  if (method === "zevm_setBlockGasLimit" || method === "anvil_setBlockGasLimit" || method === "evm_setBlockGasLimit") return try devSetBlockGasLimitRpc(n, params)
+  if (method === "zevm_setNextBlockBaseFeePerGas" || method === "anvil_setNextBlockBaseFeePerGas" || method === "hardhat_setNextBlockBaseFeePerGas") return try devSetNextBlockBaseFeePerGasRpc(n, params)
+  if (method === "zevm_setPrevRandao" || method === "anvil_setPrevRandao" || method === "hardhat_setPrevRandao") return try devSetPrevRandaoRpc(n, params)
+  if (method === "zevm_setMinGasPrice" || method === "anvil_setMinGasPrice" || method === "hardhat_setMinGasPrice") return try devSetMinGasPriceRpc(n, params)
+  if (method === "zevm_enableTraces" || method === "anvil_enableTraces") return try devEnableTracesRpc(n, params)
+  if (method === "hardhat_setLoggingEnabled") return try hardhatSetLoggingEnabledRpc(n, params)
+  if (method === "zevm_addCompilationResult" || method === "hardhat_addCompilationResult") return try devAddCompilationResultRpc(n, params)
+  if (method === "tevm_drainConsoleLogs") return try tevmDrainConsoleLogsRpc(n, params)
+  if (method === "zevm_setNextBlockTimestamp" || method === "anvil_setNextBlockTimestamp" || method === "evm_setNextBlockTimestamp") return try devSetNextBlockTimestampRpc(n, params)
+  if (method === "zevm_setBlockTimestampInterval" || method === "anvil_setBlockTimestampInterval") return try devSetBlockTimestampIntervalRpc(n, params)
+  if (method === "zevm_removeBlockTimestampInterval" || method === "anvil_removeBlockTimestampInterval") return try devRemoveBlockTimestampIntervalRpc(n, params)
+  if (method === "zevm_increaseTime" || method === "anvil_increaseTime" || method === "evm_increaseTime") return try devIncreaseTimeRpc(n, params)
+  if (method === "zevm_setTime" || method === "anvil_setTime") return try devSetTimeRpc(n, params)
+  if (method === "zevm_snapshot" || method === "anvil_snapshot" || method === "evm_snapshot") return try devSnapshotRpc(n, params)
+  if (method === "zevm_revert" || method === "anvil_revert" || method === "evm_revert") return try devRevertRpc(n, params)
+  if (method === "zevm_mine" || method === "anvil_mine" || method === "evm_mine" || method === "hardhat_mine") return try devMineRpc(n, params)
+  if (method === "zevm_mineDetailed" || method === "anvil_mineDetailed") return try devMineDetailedRpc(n, params)
+  if (method === "zevm_getAutomine" || method === "anvil_getAutomine" || method === "hardhat_getAutomine") return try devGetAutomineRpc(n, params)
+  if (method === "zevm_setAutomine" || method === "anvil_setAutomine" || method === "evm_setAutomine") return try devSetAutomineRpc(n, params)
+  if (method === "zevm_getIntervalMining" || method === "anvil_getIntervalMining") return try devGetIntervalMiningRpc(n, params)
+  if (method === "zevm_setIntervalMining" || method === "anvil_setIntervalMining" || method === "evm_setIntervalMining") return try devSetIntervalMiningRpc(n, params)
+  if (method === "zevm_impersonateAccount" || method === "anvil_impersonateAccount" || method === "hardhat_impersonateAccount") return try devImpersonateAccountRpc(n, params)
+  if (method === "zevm_stopImpersonatingAccount" || method === "anvil_stopImpersonatingAccount" || method === "hardhat_stopImpersonatingAccount") return try devStopImpersonatingAccountRpc(n, params)
+  if (method === "zevm_autoImpersonateAccount" || method === "anvil_autoImpersonateAccount") return try devAutoImpersonateAccountRpc(n, params)
+  if (method === "zevm_reset" || method === "anvil_reset" || method === "hardhat_reset") return try devResetRpc(n, params)
+  if (method === "zevm_setRpcUrl" || method === "anvil_setRpcUrl") return try devSetRpcUrlRpc(n, params)
+  if (method === "zevm_metadata" || method === "anvil_metadata" || method === "hardhat_metadata") return try devMetadataRpc(n, params)
+  if (method === "zevm_nodeInfo" || method === "anvil_nodeInfo") return try devNodeInfoRpc(n, params)
+  throw rpcFailure("MethodNotFound")
+}
+
+/** Which namespaces a listener serves: `isBlockedByPolicy` in src/rpc/server.zig. */
+export interface RpcAccess { readonly engine: boolean; readonly development: boolean; readonly status: boolean; readonly client: SubscriptionClient | null; readonly light: LightNode | null }
+const DEVELOPMENT_PREFIXES: readonly string[] = ["anvil_", "evm_", "hardhat_", "zevm_", "testing_", "tevm_"]
+const STATUS_METHODS: readonly string[] = ["zevm_syncStatus", "zevm_storageStats", "zevm_shadowDiffStatus"]
+effect function statusRpc(n: DevNode, l: LightNode | null, method: string, params: unknown): unknown!RpcError {
+  try noParams(params)
+  return method === "zevm_syncStatus" ? healthOf(n, l, false) : method === "zevm_storageStats" ? storageOf(n, l) : shadowStatus()
+}
+effect function dispatchAllowed(n: DevNode, method: string, params: unknown, access: RpcAccess): unknown!RpcError {
+  if (!access.development && method !== "zevm_lightSyncStatus" && !(access.status && STATUS_METHODS.includes(method)) && DEVELOPMENT_PREFIXES.some((p) => method.startsWith(p))) throw rpcFailure("MethodNotFound")
+  if (STATUS_METHODS.includes(method)) return try statusRpc(n, access.light, method, params)
+  if (method === "eth_subscribe" || method === "eth_unsubscribe") {
+    const c = access.client
+    if (c === null) throw rpcFailure("SubscriptionTransport")
+    if (method === "eth_subscribe") return try subscribe(c, params, access.light !== null)
+    return try unsubscribe(c, params)
+  }
+  if (access.light !== null) {
+    if (!SUPPORTED_METHODS.includes(method)) throw rpcFailure("MethodNotFound")
+    return try lightMethod(access.light, method, params)
+  }
+  if (!method.startsWith("engine_")) return try dispatchMethod(n, method, params)
+  if (!access.engine) throw rpcFailure("MethodNotFound")
+  return try engineMethod(n, method, params)
+}
+
+// ---- envelopes ----
+/** Nesting and value-count limits, checked on the text before parsing. */
+export function withinLimits(text: string, depthLimit: number, valueLimit: bigint): boolean {
+  let depth = 0
+  let values = 1n
+  for (let i = 0; i < text.length; i++) {
+    const c = text.charCodeAt(i)
+    if (c === 34) { for (i++; i < text.length && text.charCodeAt(i) !== 34; i++) if (text.charCodeAt(i) === 92) i++ }
+    else if (c === 91 || c === 123) { depth++; values += 1n; if (depth > depthLimit || values > valueLimit) return false }
+    else if (c === 93 || c === 125) depth--
+    else if (c === 44) { values += 1n; if (values > valueLimit) return false }
+  }
+  return true
+}
+function errorText(id: unknown, code: number, text: string, data: string | null): string {
+  return '{"jsonrpc":"2.0","id":' + jsonText(id) + ',"error":{"code":' + String(code) + ',"message":' + jsonQuote(text) + (data === null ? "" : ',"data":' + jsonQuote(data)) + "}}"
+}
+function invalidRequest(): string { return errorText(null, -32600, "Invalid Request", null) }
+
+/** Answers one request, or null for a notification. */
+effect function answer(n: DevNode, v: unknown, access: RpcAccess): string | null {
+  if (!isObject(v) || v.jsonrpc !== "2.0" || typeof v.method !== "string") return invalidRequest()
+  const id = v.id
+  if (id !== undefined && id !== null && typeof id !== "string" && typeof id !== "bigint") return invalidRequest()
+  if (v.params !== undefined && !Array.isArray(v.params) && !isObject(v.params)) return invalidRequest()
+  const method = v.method
+  let failure: RpcFailure | null = null
+  const position = n.upstream === null ? 0 : n.state.snapshot()
+  const blocks = n.chain.applied.length
+  const result = dispatchAllowed(n, method, v.params, access) catch (e) => { failure = failureOf(method, e); return null }
+  if (n.upstream !== null && n.upstream.failed) {
+    // A read the upstream node did not answer: undo what the request wrote and report it.
+    if (n.chain.applied.length === blocks && n.state.snapshot() > position) n.state.revertTo(position)
+    n.upstream.failed = false
+    failure = { code: -32603, text: "Internal error", data: null }
+  }
+  if (id === undefined) return null
+  const f = failure as RpcFailure | null
+  return f === null ? '{"jsonrpc":"2.0","id":' + jsonText(id) + ',"result":' + jsonText(result) + "}" : errorText(id, f.code, f.text, f.data)
+}
+/** Answers an HTTP body; null when it held only notifications. */
+export effect function answerBody(n: DevNode, text: string, access: RpcAccess): string | null {
+  if (!withinLimits(text, MAX_JSON_DEPTH, toBig(MAX_JSON_VALUES))) return invalidRequest()
+  const root = parseJsonText(text)
+  if (root === null) return errorText(null, -32700, "Parse error", null)
+  if (!Array.isArray(root.value)) return try answer(n, root.value, access)
+  if (root.value.length === 0 || root.value.length > MAX_BATCH) return invalidRequest()
+  const out: string[] = []
+  for (const item of root.value) { const r = try answer(n, item, access); if (r !== null) out.push(r) }
+  return out.length === 0 ? null : "[" + out.join(",") + "]"
+}

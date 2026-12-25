@@ -1,0 +1,960 @@
+// Reference EVM of the client: a bytecode interpreter over `EvmHost` for
+// every fork from Frontier to Osaka. It stands where src/evm_backend.zig
+// puts guillotine-mini, and is replaced by the Guillotine VibeLang port
+// through `EvmBackend` (evm_interface.vibe).
+//
+// Gas is exact for the full u64 range: a frame spends from a small integer
+// `gas` (at most 2^50) that refills from the bigint `reserve`.
+import { type ExecutionNetwork } from "./chains.vibe"
+import { type EvmBackend, type EvmHost, type EvmRequest, type EvmResult, type EvmBlock, type EvmTracer } from "./evm_interface.vibe"
+import { EMPTY_BYTES, U256_MAX, U256_MOD, U64_MAX, ADDRESS_MASK, bytesToBig, bigToBytes, bigToMinBytes, concatBytes } from "./bytes.vibe"
+import { keccakBig } from "./crypto.vibe"
+import { rlpEncodeList, rlpEncodeBytes } from "./rlp.vibe"
+import { isPrecompile, runPrecompile } from "./precompiles.vibe"
+import { HOMESTEAD, TANGERINE_WHISTLE, SPURIOUS_DRAGON, BYZANTIUM, CONSTANTINOPLE, ISTANBUL, BERLIN, LONDON,
+  MERGE, SHANGHAI, CANCUN, PRAGUE, OSAKA } from "./fork.vibe"
+import { toBig } from "./platform.ts"
+
+const OK = 0
+const REVERTED = 1
+const OUT_OF_GAS = 2
+const STACK_UNDERFLOW = 3
+const STACK_OVERFLOW = 4
+const INVALID_OPCODE = 5
+const INVALID_JUMP = 6
+const STATIC_VIOLATION = 7
+const RETURN_OOB = 8
+const CREATE_COLLISION = 9
+const CODE_REJECTED = 10
+const DEPOSIT_OUT_OF_GAS = 11
+const INVALID_CODE = 12
+const CALL_TOO_DEEP = 13
+const CANNOT_PAY = 14
+const NONCE_OVERFLOW = 15
+const INVALID_INPUT = 16
+const INVALID_POINT = 17
+const INVALID_PAIRING = 18
+const STATIC_REFUSED = -2
+const POPS_FIRST: Uint8Array = (() => {
+  const t = new Uint8Array(256)
+  for (const op of [0x0a, 0x20, 0x31, 0x37, 0x39, 0x3b, 0x3c, 0x3e, 0x3f, 0x51, 0x52, 0x53, 0x54, 0x55, 0x5e, 0xa0, 0xa1, 0xa2, 0xa3, 0xa4, 0xf0, 0xf1, 0xf2, 0xf3, 0xf4, 0xf5, 0xfa, 0xfd, 0xff]) t[op] = 1
+  return t
+})()
+/** Opcodes a static frame refuses, which it does before it pays for them. */
+function isForbiddenWrite(op: number, st: readonly bigint[], sp: number): boolean {
+  return op === 0x55 || op === 0x5d || op === 0xf0 || op === 0xf5 || (op >= 0xa0 && op <= 0xa4) || (op === 0xf1 && st[sp - 3]! !== 0n)
+}
+/** Largest memory offset a guillotine-mini frame accepts. */
+const FRAME_MEMORY_LIMIT = 4294967264n
+const HALT_NAMES: string[] = ["", "Revert", "OutOfGas", "StackUnderflow", "StackOverflow", "InvalidOpcode", "InvalidJump",
+  "StaticCallViolation", "ReturnDataOutOfBounds", "CreateCollision", "CodeRejected", "OutOfGas", "CodeRejected", "", "", "", "OutOfGas", "OutOfGas", "OutOfGas"]
+/** guillotine-mini `formatErrorName`, by status. */
+const TRACE_ERRORS: string[] = ["", "execution reverted", "out of gas", "stack underflow", "stack limit reached 1024", "invalid opcode", "invalid jump destination",
+  "write protection", "return data out of bounds", "contract address collision", "max code size exceeded", "contract creation code storage out of gas", "invalid code",
+  "max call depth exceeded", "insufficient balance for transfer", "nonce uint64 overflow", "InvalidInput", "InvalidPoint", "InvalidPairing"]
+
+const STACK_LIMIT = 1024
+const CALL_DEPTH_LIMIT = 1024
+export const MAX_CODE_SIZE = 24576
+export const MAX_INITCODE = 49152
+const SIGN_BIT = 1n << 255n
+/** Largest gas a frame holds outside its reserve. */
+const GAS_CHUNK = 1125899906842624
+const GAS_CHUNK_BIG = 1125899906842624n
+/** Memory past 4 GiB costs more gas than any block carries. */
+const MEMORY_LIMIT = 4294967296n
+
+const STACK_IN = new Uint8Array(256)
+const STACK_NET = new Int8Array(256)
+
+/** Static gas per opcode; -1 marks an undefined opcode. */
+function buildGasTable(hf: number): Int32Array {
+  const t = new Int32Array(256).fill(-1)
+  const def = (op: number, gas: number, pops: number, pushes: number): void => {
+    t[op] = gas
+    STACK_IN[op] = pops
+    STACK_NET[op] = pushes - pops
+  }
+  def(0x00, 0, 0, 0)
+  def(0x01, 3, 2, 1); def(0x02, 5, 2, 1); def(0x03, 3, 2, 1)
+  for (let op = 0x04; op <= 0x07; op++) def(op, 5, 2, 1)
+  def(0x08, 8, 3, 1); def(0x09, 8, 3, 1); def(0x0a, 10, 2, 1); def(0x0b, 5, 2, 1)
+  for (let op = 0x10; op <= 0x14; op++) def(op, 3, 2, 1)
+  def(0x15, 3, 1, 1)
+  for (let op = 0x16; op <= 0x18; op++) def(op, 3, 2, 1)
+  def(0x19, 3, 1, 1); def(0x1a, 3, 2, 1)
+  if (hf >= CONSTANTINOPLE) for (let op = 0x1b; op <= 0x1d; op++) def(op, 3, 2, 1)
+  if (hf >= OSAKA) def(0x1e, 5, 1, 1)
+  def(0x20, 30, 2, 1)
+  const berlin = hf >= BERLIN
+  def(0x30, 2, 0, 1)
+  def(0x31, berlin ? 0 : hf >= ISTANBUL ? 700 : hf >= TANGERINE_WHISTLE ? 400 : 20, 1, 1)
+  for (let op = 0x32; op <= 0x34; op++) def(op, 2, 0, 1)
+  def(0x35, 3, 1, 1); def(0x36, 2, 0, 1); def(0x37, 3, 3, 0); def(0x38, 2, 0, 1); def(0x39, 3, 3, 0); def(0x3a, 2, 0, 1)
+  const ext = berlin ? 0 : hf >= TANGERINE_WHISTLE ? 700 : 20
+  def(0x3b, ext, 1, 1); def(0x3c, ext, 4, 0)
+  if (hf >= BYZANTIUM) { def(0x3d, 2, 0, 1); def(0x3e, 3, 3, 0) }
+  if (hf >= CONSTANTINOPLE) def(0x3f, berlin ? 0 : hf >= ISTANBUL ? 700 : 400, 1, 1)
+  def(0x40, 20, 1, 1)
+  for (let op = 0x41; op <= 0x45; op++) def(op, 2, 0, 1)
+  if (hf >= ISTANBUL) { def(0x46, 2, 0, 1); def(0x47, 5, 0, 1) }
+  if (hf >= LONDON) def(0x48, 2, 0, 1)
+  if (hf >= CANCUN) { def(0x49, 3, 1, 1); def(0x4a, 2, 0, 1) }
+  def(0x50, 2, 1, 0); def(0x51, 3, 1, 1); def(0x52, 3, 2, 0); def(0x53, 3, 2, 0)
+  def(0x54, berlin ? 0 : hf >= ISTANBUL ? 800 : hf >= TANGERINE_WHISTLE ? 200 : 50, 1, 1)
+  def(0x55, 0, 2, 0)
+  def(0x56, 8, 1, 0); def(0x57, 10, 2, 0); def(0x58, 2, 0, 1); def(0x59, 2, 0, 1); def(0x5a, 2, 0, 1); def(0x5b, 1, 0, 0)
+  if (hf >= CANCUN) { def(0x5c, 100, 1, 1); def(0x5d, 100, 2, 0); def(0x5e, 3, 3, 0) }
+  if (hf >= SHANGHAI) def(0x5f, 2, 0, 1)
+  for (let i = 0; i < 32; i++) def(0x60 + i, 3, 0, 1)
+  for (let i = 0; i < 16; i++) { def(0x80 + i, 3, i + 1, i + 2); def(0x90 + i, 3, i + 2, i + 2) }
+  for (let i = 0; i <= 4; i++) def(0xa0 + i, 375 * (i + 1), i + 2, 0)
+  const call = berlin ? 0 : hf >= TANGERINE_WHISTLE ? 700 : 40
+  def(0xf0, 32000, 3, 1); def(0xf1, call, 7, 1); def(0xf2, call, 7, 1); def(0xf3, 0, 2, 0)
+  if (hf >= HOMESTEAD) def(0xf4, call, 6, 1)
+  if (hf >= CONSTANTINOPLE) def(0xf5, 32000, 4, 1)
+  if (hf >= BYZANTIUM) { def(0xfa, call, 6, 1); def(0xfd, 0, 2, 0) }
+  def(0xff, hf >= TANGERINE_WHISTLE ? 5000 : 0, 1, 0)
+  return t
+}
+const GAS_TABLES: Int32Array[] = Array.from({ length: 20 }, (_x, f) => buildGasTable(f))
+
+/** Jump destinations and lazily decoded push constants of one code blob. */
+class CodeInfo {
+  readonly jumps: Uint8Array
+  readonly consts: (bigint | undefined)[]
+  constructor(readonly code: Uint8Array) {
+    const n = code.length
+    this.jumps = new Uint8Array(n)
+    this.consts = new Array<bigint | undefined>(n)
+    for (let i = 0; i < n; i++) {
+      const op = code[i]!
+      if (op === 0x5b) this.jumps[i] = 1
+      else if (op >= 0x60 && op <= 0x7f) i += op - 0x5f
+    }
+  }
+}
+const CODE_INFO = new WeakMap<Uint8Array, CodeInfo>()
+function codeInfo(code: Uint8Array): CodeInfo {
+  let c = CODE_INFO.get(code)
+  if (c === undefined) { c = new CodeInfo(code); CODE_INFO.set(code, c) }
+  return c
+}
+function decodePush(code: Uint8Array, pc: number, n: number): bigint {
+  const end = pc + 1 + n
+  const v = bytesToBig(code.subarray(pc + 1, Math.min(end, code.length)))
+  return end > code.length ? v << toBig(8 * (end - Math.max(code.length, pc + 1))) : v
+}
+
+/** EIP-7702 delegation target, or -1. */
+export function delegationTarget(code: Uint8Array): bigint {
+  if (code.length !== 23 || code[0] !== 0xef || code[1] !== 1 || code[2] !== 0) return -1n
+  return bytesToBig(code.subarray(3))
+}
+
+export function createAddressOf(sender: bigint, nonce: bigint): bigint {
+  return keccakBig(rlpEncodeList([rlpEncodeBytes(bigToBytes(sender, 20)), rlpEncodeBytes(bigToMinBytes(nonce))])) & ADDRESS_MASK
+}
+export function create2AddressOf(sender: bigint, salt: bigint, init: Uint8Array): bigint {
+  return keccakBig(concatBytes([new Uint8Array([0xff]), bigToBytes(sender, 20), bigToBytes(salt, 32), bigToBytes(keccakBig(init), 32)])) & ADDRESS_MASK
+}
+
+class Frame {
+  mem = new Uint8Array(0)
+  view = new DataView(this.mem.buffer)
+  /** Active memory in bytes, a multiple of 32. */
+  size = 0
+  output: Uint8Array = EMPTY_BYTES
+  ret: Uint8Array = EMPTY_BYTES
+  gas = 0
+  reserve = 0n
+  /** The step being observed: opcode (-1 for none), its operands, total gas before it, and its cost when a call fixed it. */
+  stepOp = -1
+  stepArgs: bigint[] = []
+  stepGas = 0n
+  stepSize = 0
+  stepCost = -1n
+  constructor(readonly code: Uint8Array, readonly input: Uint8Array, readonly caller: bigint, readonly address: bigint,
+    readonly value: bigint, readonly isStatic: boolean, readonly depth: number) {}
+}
+
+function toSigned(v: bigint): bigint { return v >= SIGN_BIT ? v - U256_MOD : v }
+function memoryGas(words: number): number { return 3 * words + Math.floor(words * words / 512) }
+function expMod256(base: bigint, exponent: bigint): bigint {
+  let r = 1n
+  let b = base
+  let e = exponent
+  while (e > 0n) {
+    if ((e & 1n) === 1n) r = (r * b) & U256_MAX
+    e >>= 1n
+    if (e > 0n) b = (b * b) & U256_MAX
+  }
+  return r
+}
+function byteLengthOf(v: bigint): number { return v === 0n ? 0 : (v.toString(16).length + 1) >> 1 }
+
+export class Interpreter implements EvmBackend {
+  readonly name = "vibelang-reference"
+  readonly initLimit: number
+  private readonly codeLimit: number
+  private readonly coldAddress: number
+  private readonly coldSlot: number
+  private readonly forbidDelegatedCreate: boolean
+  private readonly disabled: bigint
+  constructor(network: ExecutionNetwork | null = null) {
+    this.initLimit = network === null ? MAX_INITCODE : network.initLimit
+    this.codeLimit = network === null ? MAX_CODE_SIZE : network.codeLimit
+    this.coldAddress = network === null ? 2600 : network.coldAddress
+    this.coldSlot = network === null ? 2100 : network.coldSlot
+    this.forbidDelegatedCreate = network !== null && network.forbidDelegatedCreate
+    this.disabled = network === null || network.disabled === 0 ? -1n : network.name.startsWith("polygon") ? 10n : 256n
+  }
+  private host!: EvmHost
+  private block!: EvmBlock
+  private hf = 0
+  private table: Int32Array = GAS_TABLES[0]!
+  private origin = 0n
+  private gasPrice = 0n
+  private blobHashes: readonly bigint[] = []
+  private refund = 0
+  /** Results of the last sub-call. */
+  private outGas = 0n
+  private outData: Uint8Array = EMPTY_BYTES
+  private status = 0
+  private stacks: bigint[][] = []
+  private tracer: EvmTracer | null = null
+  private moved: ReadonlyMap<bigint, bigint | null> | null = null
+  /** Gas left after the charge that failed, a negative number. */
+  private deficit = 0n
+  /** Account access gas of the observed step. */
+  private accessPaid = 0
+
+  execute(r: EvmRequest): EvmResult {
+    this.host = r.host
+    this.block = r.block
+    this.hf = r.hf
+    this.table = GAS_TABLES[r.hf]!
+    this.origin = r.caller
+    this.gasPrice = r.gasPrice
+    this.blobHashes = r.blobHashes
+    this.refund = 0
+    this.tracer = r.tracer === undefined ? null : r.tracer
+    this.moved = r.movedPrecompiles === undefined ? null : r.movedPrecompiles
+    if (this.tracer !== null) this.tracer.enter(r.to === null ? 0xf0 : 0xf1, r.caller, r.to === null ? r.createAddress : r.to, r.value, r.gas, r.input)
+    if (r.to === null) this.create(r.caller, r.createAddress, r.value, r.input, r.gas, 0)
+    else this.message(r.caller, r.to, r.to, r.value, r.value, r.input, r.gas, false, 0)
+    if (this.tracer !== null) this.traceExit(r.to === null ? r.createAddress : null)
+    const ok = this.status === OK
+    return {
+      success: ok, reverted: this.status === REVERTED, gasLeft: this.outGas, refund: ok ? toBig(this.refund) : 0n,
+      output: this.outData, halt: HALT_NAMES[this.status]!
+    }
+  }
+
+  /** Runs code at `codeAddress` in the context of `address`. */
+  private message(caller: bigint, address: bigint, codeAddress: bigint, value: bigint, moved: bigint, input: Uint8Array, gas: bigint, isStatic: boolean, depth: number): void {
+    const host = this.host
+    const snap = host.snapshot()
+    const refund = this.refund
+    if (codeAddress === address) {
+      // The Zig transaction processor runs a moved precompile itself and leaves no empty account behind.
+      const bare = depth === 0 && this.moved !== null && this.moved.has(address) && host.getCode(address).length === 0
+      if ((this.hf < SPURIOUS_DRAGON && !bare) || moved !== 0n) host.transfer(caller, address, moved)
+      host.touch(address)
+    }
+    this.outData = EMPTY_BYTES
+    // Only a state override can give a precompile address code. A delegation then goes before the precompile, any code before a moved one.
+    const own = this.moved !== null && this.moved.has(codeAddress) ? this.moved.get(codeAddress) : codeAddress !== this.disabled && isPrecompile(codeAddress, this.hf) ? codeAddress : undefined
+    const source = own === undefined || (own !== codeAddress && host.getCode(codeAddress).length !== 0) || (this.hf >= PRAGUE && delegationTarget(host.getCode(codeAddress)) >= 0n) ? undefined : own
+    if (source === null) { this.outGas = gas; this.status = OK; return }
+    if (source !== undefined) {
+      const p = runPrecompile(source, input, gas, this.hf)
+      this.outData = p.output
+      this.outGas = p.ok ? gas - p.gas : 0n
+      this.status = p.ok ? OK : p.fault === "OutOfGas" ? OUT_OF_GAS : p.fault === "InvalidInput" ? INVALID_INPUT : p.fault === "InvalidPoint" ? INVALID_POINT : INVALID_PAIRING
+    } else {
+      let code = host.getCode(codeAddress)
+      if (this.hf >= PRAGUE && code.length === 23) {
+        const target = delegationTarget(code)
+        if (target >= 0n) {
+          host.accessAddress(target)
+          code = target !== this.disabled && isPrecompile(target, this.hf) ? EMPTY_BYTES : host.getCode(target)
+        }
+      }
+      if (code.length === 0) { this.outGas = gas; this.status = OK; return }
+      this.runFrame(new Frame(code, input, caller, address, value, isStatic, depth), gas)
+    }
+    if (this.status !== OK) { host.revertTo(snap); this.refund = refund }
+  }
+
+  private traceExit(created: bigint | null): void {
+    const ok = this.status === OK
+    this.tracer!.exit(ok, this.outGas, created !== null && ok ? this.host.getCode(created) : this.outData, TRACE_ERRORS[this.status]!, ok ? created : null)
+  }
+  private beginStep(f: Frame, pc: number, op: number, st: bigint[], sp: number, gas: number): void {
+    if (f.stepOp >= 0) this.endStep(f, OK, gas)
+    f.stepOp = op
+    f.stepCost = -1n
+    f.stepSize = f.size
+    this.accessPaid = 0
+    f.stepGas = f.reserve + toBig(gas)
+    f.stepArgs = st.slice(Math.max(0, sp - 7), sp).reverse()
+    if (this.tracer !== null) {
+      this.tracer.step({
+        pc, op, gas: f.stepGas, depth: f.depth + 1, refund: this.refund, address: f.address, stack: st, stackSize: sp,
+        memory: f.mem, memorySize: f.size, returnData: f.ret
+      })
+    }
+  }
+  private endStep(f: Frame, status: number, gas: number): void {
+    const op = f.stepOp
+    f.stepOp = -1
+    let cost = f.stepCost
+    if (cost < 0n) {
+      if (status <= REVERTED) cost = f.stepGas - f.reserve - toBig(gas)
+      else if (status === RETURN_OOB) cost = f.stepGas - f.reserve - toBig(gas)
+      else if (status === OUT_OF_GAS) cost = this.attemptedCost(f, op)
+      else if (status === INVALID_JUMP || status === STACK_UNDERFLOW || status === STACK_OVERFLOW) cost = toBig(this.table[op]!)
+      else cost = 0n
+    }
+    if (this.tracer !== null) this.tracer.stepEnd(op, f.address, cost, TRACE_ERRORS[status]!)
+  }
+  /** The fault guillotine-mini reports when the stack is too small or too large: most opcodes pay first, `POPS_FIRST` ones pop first. */
+  private entryFault(f: Frame, op: number, sp: number, gasAfter: number): number {
+    if (f.isStatic && op !== 0xf1 && isForbiddenWrite(op, [], 0)) return STATIC_VIOLATION
+    if (POPS_FIRST[op] === 1) { f.stepCost = 0n; return STACK_UNDERFLOW }
+    if (f.reserve === 0n && gasAfter < 0) return OUT_OF_GAS
+    return sp < STACK_IN[op]! ? STACK_UNDERFLOW : STACK_OVERFLOW
+  }
+  /**
+   * What the opcode that ran out of gas tried to charge. guillotine-mini adds
+   * up all charges of an opcode and records its account access before paying.
+   */
+  private attemptedCost(f: Frame, op: number): bigint {
+    const a = f.stepArgs
+    const base = toBig(this.table[op]!)
+    const words = (n: bigint): bigint => (n + 31n) / 32n
+    let tooLarge = false
+    const memory = (offset: bigint, len: bigint): bigint => {
+      if (offset + len > FRAME_MEMORY_LIMIT && len !== 0n) tooLarge = true
+      if (len === 0n || offset + len <= toBig(f.stepSize)) return 0n
+      const w = words(offset + len)
+      const old = words(toBig(f.stepSize))
+      return 3n * w + w * w / 512n - 3n * old - old * old / 512n
+    }
+    const larger = (x: bigint, y: bigint): bigint => x > y ? x : y
+    let cost = 0n
+    if (op === 0x20) cost = base + 6n * words(a[1]!) + memory(a[0]!, a[1]!)
+    else if (op === 0x37 || op === 0x39 || op === 0x3e) cost = base + 3n * words(a[2]!) + memory(a[0]!, a[2]!)
+    else if (op === 0x5e) cost = base + 3n * words(a[2]!) + larger(memory(a[0]!, a[2]!), memory(a[1]!, a[2]!))
+    else if (op === 0x31 || op === 0x3b || op === 0x3f || op === 0x3c) {
+      if (op === 0x3c) cost = 3n * words(a[3]!) + memory(a[1]!, a[3]!)
+      if (this.accessPaid === 0 && !tooLarge) this.accessCost(a[0]! & ADDRESS_MASK)
+      cost += base + toBig(this.accessPaid)
+    } else if (op === 0x51 || op === 0x52) cost = base + memory(a[0]!, 32n)
+    else if (op === 0x53) cost = base + memory(a[0]!, 1n)
+    else if (op >= 0xa0 && op <= 0xa4) cost = base + 8n * a[1]! + memory(a[0]!, a[1]!)
+    else if (op === 0xf3 || op === 0xfd) cost = memory(a[0]!, a[1]!)
+    else if (op === 0xf0 || op === 0xf5) {
+      if (this.hf >= SHANGHAI && a[2]! > toBig(this.initLimit)) return f.stepGas
+      cost = base + words(a[2]!) * ((this.hf >= SHANGHAI ? 2n : 0n) + (op === 0xf5 ? 6n : 0n)) + memory(a[1]!, a[2]!)
+    } else if (op === 0xf1 || op === 0xf2 || op === 0xf4 || op === 0xfa) {
+      const at = op === 0xf1 || op === 0xf2 ? 3 : 2
+      const value = at === 3 ? a[2]! : 0n
+      const to = a[1]! & ADDRESS_MASK
+      cost = base + larger(memory(a[at]!, a[at + 1]!), memory(a[at + 2]!, a[at + 3]!)) + (value === 0n ? 0n : 9000n)
+      if (tooLarge) return f.stepGas
+      if (this.accessPaid === 0) this.accessCost(to)
+      cost += toBig(this.accessPaid)
+      if (op === 0xf1 && (this.hf >= SPURIOUS_DRAGON ? value !== 0n && this.host.isEmpty(to) : !this.host.exists(to))) cost += 25000n
+      if (this.hf < TANGERINE_WHISTLE) cost += a[0]! > U64_MAX ? U64_MAX : a[0]!
+      return cost > U64_MAX ? U64_MAX : cost
+    } else {
+      if (op === 0x54 && this.host.tracksAccess) this.host.accessSlot(f.address, a[0]!)
+      return f.stepGas - this.deficit
+    }
+    return tooLarge ? f.stepGas : cost
+  }
+
+  private runFrame(f: Frame, gas: bigint): void {
+    if (gas > GAS_CHUNK_BIG) { f.gas = GAS_CHUNK; f.reserve = gas - GAS_CHUNK_BIG } else f.gas = Number(gas)
+    const status = this.run(f)
+    if (f.stepOp >= 0) this.endStep(f, status, f.gas)
+    this.status = status
+    this.outGas = status <= REVERTED ? f.reserve + toBig(f.gas) : 0n
+    this.outData = status <= REVERTED ? f.output : EMPTY_BYTES
+  }
+
+  /** Runs init code and stores the deployed code. The caller has bumped the creator's nonce. */
+  private create(caller: bigint, address: bigint, value: bigint, init: Uint8Array, gas: bigint, depth: number): void {
+    const host = this.host
+    host.accessAddress(address)
+    this.outData = EMPTY_BYTES
+    if (host.getNonce(address) !== 0n || host.getCode(address).length !== 0 || host.hasStorage(address)) {
+      this.outGas = 0n
+      this.status = CREATE_COLLISION
+      return
+    }
+    const snap = host.snapshot()
+    const refund = this.refund
+    host.createContract(address)
+    if (this.hf >= SPURIOUS_DRAGON) host.setNonce(address, 1n)
+    host.transfer(caller, address, value)
+    host.touch(address)
+    this.runFrame(new Frame(init, EMPTY_BYTES, caller, address, value, false, depth), gas)
+    if (this.status === OK) {
+      const code = this.outData
+      const cost = toBig(code.length) * 200n
+      if (this.hf >= LONDON && code.length > 0 && code[0] === 0xef) this.status = INVALID_CODE
+      else if (this.hf >= SPURIOUS_DRAGON && code.length > this.codeLimit) this.status = CODE_REJECTED
+      else if (cost > this.outGas) {
+        // Frontier keeps the account and drops the code.
+        if (this.hf >= HOMESTEAD) this.status = DEPOSIT_OUT_OF_GAS
+        else host.setCode(address, EMPTY_BYTES)
+      } else {
+        this.outGas -= cost
+        host.setCode(address, code.slice())
+      }
+      this.outData = EMPTY_BYTES
+    }
+    if (this.status !== OK) {
+      if (this.status !== REVERTED) this.outGas = 0n
+      host.revertTo(snap)
+      this.refund = refund
+    }
+  }
+
+  /** Moves gas from the reserve when `gas` went negative; negative when exhausted. */
+  private refill(f: Frame, gas: number): number {
+    const total = f.reserve + toBig(gas)
+    if (total < 0n) { this.deficit = total; return -1 }
+    const take = total > GAS_CHUNK_BIG ? GAS_CHUNK_BIG : total
+    f.reserve = total - take
+    return Number(take)
+  }
+  /** Grows memory to cover `end` bytes; returns the gas left, negative when exhausted. */
+  private grow(f: Frame, end: number, gas: number): number {
+    const words = Math.ceil(end / 32)
+    let left = gas - (memoryGas(words) - memoryGas(f.size / 32))
+    if (left < 0) { left = this.refill(f, left); if (left < 0) return -1 }
+    const size = words * 32
+    if (size > f.mem.length) {
+      if (size > 1073741824) return -1
+      const m = new Uint8Array(Math.max(size, f.mem.length * 2, 1024))
+      m.set(f.mem)
+      f.mem = m
+      f.view = new DataView(m.buffer)
+    }
+    f.size = size
+    return left
+  }
+  /** Charges memory for [offset, offset + len); returns gas left, negative when exhausted. */
+  private reach(f: Frame, offset: bigint, len: bigint, gas: number): number {
+    if (len === 0n) return gas
+    const end = offset + len
+    if (end > MEMORY_LIMIT) return -1
+    const e = Number(end)
+    return e > f.size ? this.grow(f, e, gas) : gas
+  }
+  /** EIP-2929 account access; free before Berlin. */
+  private accessCost(a: bigint): number {
+    if (this.hf >= BERLIN) {
+      const cost = this.host.accessAddress(a) ? this.coldAddress : 100
+      this.accessPaid += cost
+      return cost
+    }
+    if (this.host.tracksAccess) this.host.accessAddress(a)
+    return 0
+  }
+
+  /** Copies `src[from, from + len)` into memory, zero-filling past its end. */
+  private copyIn(f: Frame, dst: number, src: Uint8Array, from: bigint, len: number): void {
+    const start = from >= toBig(src.length) ? src.length : Number(from)
+    const n = Math.min(len, src.length - start)
+    if (n > 0) f.mem.set(src.subarray(start, start + n), dst)
+    if (n < len) f.mem.fill(0, dst + n, dst + len)
+  }
+
+  /** SSTORE gas and refund for every rule set; negative when out of gas. */
+  private sstore(f: Frame, slot: bigint, value: bigint, gas: number): number {
+    const host = this.host
+    const hf = this.hf
+    const a = f.address
+    let cost = 0
+    const netMetered = hf >= ISTANBUL || hf === CONSTANTINOPLE
+    if (hf >= ISTANBUL && f.reserve === 0n && gas <= 2300) { this.deficit = toBig(gas - 2301); return -1 }
+    const cold = (hf >= BERLIN || host.tracksAccess) && host.accessSlot(a, slot) && hf >= BERLIN
+    const current = host.getStorage(a, slot)
+    if (!netMetered) {
+      cost = current === 0n && value !== 0n ? 20000 : 5000
+      if (current !== 0n && value === 0n) this.refund += 15000
+    } else {
+      const read = hf >= BERLIN ? 100 : hf >= ISTANBUL ? 800 : 200
+      const reset = hf >= BERLIN ? 2900 : 5000
+      const clears = hf >= LONDON ? 4800 : 15000
+      if (cold) cost += this.coldSlot
+      if (current === value) cost += read
+      else {
+        const original = host.getOriginalStorage(a, slot)
+        if (original === current) {
+          cost += original === 0n ? 20000 : reset
+          if (original !== 0n && value === 0n) this.refund += clears
+        } else {
+          cost += read
+          if (original !== 0n) {
+            if (current === 0n) this.refund -= clears
+            else if (value === 0n) this.refund += clears
+          }
+          if (original === value) this.refund += original === 0n ? 20000 - read : reset - read
+        }
+      }
+    }
+    let left = gas - cost
+    if (left < 0) { left = this.refill(f, left); if (left < 0) return -1 }
+    host.setStorage(a, slot, value)
+    return left
+  }
+
+  /** CALL family. Returns gas left, negative when out of gas; pushes the flag at `st[sp]`. */
+  private callOp(f: Frame, op: number, st: bigint[], top: number, gasIn: number): number {
+    const host = this.host
+    const hf = this.hf
+    let gas = gasIn
+    let p = top - 1
+    const requested = st[p--]!
+    const to = st[p--]! & ADDRESS_MASK
+    const value = op === 0xf1 || op === 0xf2 ? st[p--]! : 0n
+    const inOff = st[p--]!
+    const inLen = st[p--]!
+    const outOff = st[p--]!
+    const outLen = st[p]!
+    if (host.tracksAccess && ((inLen !== 0n && inOff + inLen > FRAME_MEMORY_LIMIT) || (outLen !== 0n && outOff + outLen > FRAME_MEMORY_LIMIT))) return -1
+    let cost = this.accessCost(to)
+    if (hf >= PRAGUE) {
+      const target = delegationTarget(host.getCode(to))
+      if (target >= 0n) cost += this.accessCost(target)
+    }
+    if (value !== 0n) cost += 9000
+    if (op === 0xf1) {
+      if (hf >= SPURIOUS_DRAGON ? value !== 0n && host.isEmpty(to) : !host.exists(to)) cost += 25000
+    }
+    gas -= cost
+    if (gas < 0) { gas = this.refill(f, gas); if (gas < 0) return -1 }
+    gas = this.reach(f, inOff, inLen, gas)
+    if (gas < 0) return -1
+    gas = this.reach(f, outOff, outLen, gas)
+    if (gas < 0) return -1
+    const total = f.reserve + toBig(gas)
+    let forwarded = requested
+    if (hf >= TANGERINE_WHISTLE) {
+      const cap = total - total / 64n
+      if (forwarded > cap) forwarded = cap
+    } else if (forwarded > total) { this.deficit = total - forwarded; return -1 }
+    gas = this.takeGas(f, total - forwarded)
+    f.stepCost = f.stepGas - total + forwarded
+    const given = value !== 0n ? forwarded + 2300n : forwarded
+    const input = inLen === 0n ? EMPTY_BYTES : f.mem.slice(Number(inOff), Number(inOff + inLen))
+    f.ret = EMPTY_BYTES
+    if (this.tracer !== null) this.tracer.enter(op, f.address, to, op === 0xf4 ? f.value : value, given, input)
+    if (f.depth + 1 > CALL_DEPTH_LIMIT || (value !== 0n && host.getBalance(f.address) < value)) {
+      if (this.tracer !== null) this.tracer.exit(false, given, EMPTY_BYTES, TRACE_ERRORS[f.depth + 1 > CALL_DEPTH_LIMIT ? CALL_TOO_DEEP : CANNOT_PAY]!, null)
+      st[p] = 0n
+      return this.giveGas(f, gas, given)
+    }
+    if (op === 0xf1) this.message(f.address, to, to, value, value, input, given, f.isStatic, f.depth + 1)
+    else if (op === 0xf2) this.message(f.address, f.address, to, value, 0n, input, given, f.isStatic, f.depth + 1)
+    else if (op === 0xf4) this.message(f.caller, f.address, to, f.value, 0n, input, given, f.isStatic, f.depth + 1)
+    else this.message(f.address, to, to, 0n, 0n, input, given, true, f.depth + 1)
+    if (this.tracer !== null) this.traceExit(null)
+    st[p] = this.status === OK ? 1n : 0n
+    const data = this.outData
+    f.ret = data
+    if (outLen !== 0n && data.length > 0) {
+      const n = Math.min(Number(outLen), data.length)
+      f.mem.set(data.subarray(0, n), Number(outOff))
+    }
+    return this.giveGas(f, gas, this.outGas)
+  }
+  /** Splits a total into the frame's chunk and reserve; returns the chunk. */
+  private takeGas(f: Frame, total: bigint): number {
+    if (total > GAS_CHUNK_BIG) { f.reserve = total - GAS_CHUNK_BIG; return GAS_CHUNK }
+    f.reserve = 0n
+    return Number(total)
+  }
+  private giveGas(f: Frame, gas: number, back: bigint): number {
+    if (f.reserve === 0n && back < GAS_CHUNK_BIG && gas < GAS_CHUNK) return gas + Number(back)
+    return this.takeGas(f, f.reserve + toBig(gas) + back)
+  }
+
+  private createOp(f: Frame, op: number, st: bigint[], top: number, gasIn: number): number {
+    const host = this.host
+    const hf = this.hf
+    const value = st[top - 1]!
+    const off = st[top - 2]!
+    const len = st[top - 3]!
+    const slot = op === 0xf5 ? top - 4 : top - 3
+    const salt = st[slot]!
+    let gas = this.reach(f, off, len, gasIn)
+    if (gas < 0) return -1
+    if (hf >= SHANGHAI && len > toBig(this.initLimit)) return -1
+    const words = Math.ceil(Number(len) / 32)
+    gas -= words * ((hf >= SHANGHAI ? 2 : 0) + (op === 0xf5 ? 6 : 0))
+    if (gas < 0) { gas = this.refill(f, gas); if (gas < 0) return -1 }
+    f.ret = EMPTY_BYTES
+    const nonce = host.getNonce(f.address)
+    const total = f.reserve + toBig(gas)
+    const given = hf >= TANGERINE_WHISTLE ? total - total / 64n : total
+    f.stepCost = f.stepGas - total
+    const forbidden = this.forbidDelegatedCreate && delegationTarget(host.getCode(f.address)) >= 0n
+    if (forbidden || f.depth + 1 > CALL_DEPTH_LIMIT || host.getBalance(f.address) < value || nonce === U64_MAX) {
+      if (this.tracer !== null) {
+        const code = f.mem.slice(Number(off), Number(off + len))
+        this.tracer.enter(op, f.address, op === 0xf5 ? create2AddressOf(f.address, salt, code) : createAddressOf(f.address, nonce), value, given, code)
+        this.tracer.exit(false, given, EMPTY_BYTES, TRACE_ERRORS[host.getBalance(f.address) < value ? CANNOT_PAY : nonce === U64_MAX ? NONCE_OVERFLOW : CALL_TOO_DEEP]!, null)
+      }
+      st[slot] = 0n
+      return gas
+    }
+    const init = len === 0n ? EMPTY_BYTES : f.mem.slice(Number(off), Number(off + len))
+    gas = this.takeGas(f, total - given)
+    host.setNonce(f.address, nonce + 1n)
+    const address = op === 0xf5 ? create2AddressOf(f.address, salt, init) : createAddressOf(f.address, nonce)
+    if (this.tracer !== null) this.tracer.enter(op, f.address, address, value, given, init)
+    this.create(f.address, address, value, init, given, f.depth + 1)
+    if (this.tracer !== null) this.traceExit(address)
+    st[slot] = this.status === OK ? address : 0n
+    f.ret = this.status === REVERTED ? this.outData : EMPTY_BYTES
+    return this.giveGas(f, gas, this.outGas)
+  }
+
+  /** Returns gas left, negative when out of gas, or `STATIC_REFUSED`: unlike the other writes it pays first. */
+  private selfDestruct(f: Frame, beneficiary: bigint, gasIn: number): number {
+    const host = this.host
+    const hf = this.hf
+    const a = f.address
+    const balance = host.getBalance(a)
+    let cost = this.accessCost(beneficiary) === this.coldAddress ? this.coldAddress : 0
+    if (hf >= SPURIOUS_DRAGON) { if (balance !== 0n && host.isEmpty(beneficiary)) cost += 25000 }
+    else if (hf >= TANGERINE_WHISTLE && !host.exists(beneficiary)) cost += 25000
+    let gas = gasIn - cost
+    if (gas < 0) { gas = this.refill(f, gas); if (gas < 0) return -1 }
+    if (f.isStatic) { f.stepCost = f.stepGas - f.reserve - toBig(gas); return STATIC_REFUSED }
+    const destroys = hf < CANCUN || host.createdInTransaction(a)
+    // eth_simulateV1 reports transfers from these writes, so their order is that of the Zig node.
+    if (balance === 0n || (hf >= CANCUN && beneficiary !== a)) { if (beneficiary !== a) host.transfer(a, beneficiary, balance) }
+    else if (hf >= CANCUN) {
+      host.setBalance(a, 0n)
+      host.setBalance(a, balance)
+      if (destroys) host.setBalance(a, 0n)
+    } else {
+      host.setBalance(beneficiary, host.getBalance(beneficiary) + balance)
+      host.setBalance(a, 0n)
+    }
+    host.touch(beneficiary)
+    if (destroys && host.scheduleDestruct(a) && hf < LONDON) this.refund += 24000
+    if (this.tracer !== null) this.tracer.selfDestruct(a, beneficiary, balance)
+    return gas
+  }
+
+  private run(f: Frame): number {
+    const host = this.host
+    const block = this.block
+    const table = this.table
+    const code = f.code
+    const info = codeInfo(code)
+    const jumps = info.jumps
+    const consts = info.consts
+    let st = this.stacks[f.depth]
+    if (st === undefined) { st = []; this.stacks[f.depth] = st }
+    let sp = 0
+    let pc = 0
+    let gas = f.gas
+    const end = code.length
+    const observed = this.tracer !== null || host.tracksAccess
+    while (pc < end) {
+      const op = code[pc]!
+      if (observed) this.beginStep(f, pc, op, st, sp, gas)
+      const base = table[op]!
+      if (base < 0) return INVALID_OPCODE
+      if (sp < STACK_IN[op]! || sp + STACK_NET[op]! > STACK_LIMIT) return this.entryFault(f, op, sp, gas - base)
+      gas -= base
+      if (gas < 0) { gas = this.refill(f, gas); if (gas < 0) return f.isStatic && isForbiddenWrite(op, st, sp) ? STATIC_VIOLATION : OUT_OF_GAS }
+      if (op >= 0x60 && op <= 0x7f) {
+        let v = consts[pc]
+        if (v === undefined) { v = decodePush(code, pc, op - 0x5f); consts[pc] = v }
+        st[sp++] = v
+        pc += op - 0x5e
+        continue
+      }
+      if (op >= 0x80 && op <= 0x9f) {
+        if (op < 0x90) { st[sp] = st[sp - 1 - (op - 0x80)]!; sp++ }
+        else { const i = sp - 2 - (op - 0x90); const t = st[sp - 1]!; st[sp - 1] = st[i]!; st[i] = t }
+        pc++
+        continue
+      }
+      pc++
+      switch (op) {
+        case 0x00: f.gas = gas; return OK
+        case 0x01: { const a = st[--sp]!; const r = a + st[sp - 1]!; st[sp - 1] = r > U256_MAX ? r - U256_MOD : r; break }
+        case 0x02: { const a = st[--sp]!; st[sp - 1] = (a * st[sp - 1]!) & U256_MAX; break }
+        case 0x03: { const a = st[--sp]!; const r = a - st[sp - 1]!; st[sp - 1] = r < 0n ? r + U256_MOD : r; break }
+        case 0x04: { const a = st[--sp]!; const b = st[sp - 1]!; st[sp - 1] = b === 0n ? 0n : a / b; break }
+        case 0x05: { const a = toSigned(st[--sp]!); const b = toSigned(st[sp - 1]!); st[sp - 1] = b === 0n ? 0n : (a / b) & U256_MAX; break }
+        case 0x06: { const a = st[--sp]!; const b = st[sp - 1]!; st[sp - 1] = b === 0n ? 0n : a % b; break }
+        case 0x07: { const a = toSigned(st[--sp]!); const b = toSigned(st[sp - 1]!); st[sp - 1] = b === 0n ? 0n : (a % b) & U256_MAX; break }
+        case 0x08: { const a = st[--sp]!; const b = st[--sp]!; const n = st[sp - 1]!; st[sp - 1] = n === 0n ? 0n : (a + b) % n; break }
+        case 0x09: { const a = st[--sp]!; const b = st[--sp]!; const n = st[sp - 1]!; st[sp - 1] = n === 0n ? 0n : (a * b) % n; break }
+        case 0x0a: {
+          const a = st[--sp]!
+          const e = st[sp - 1]!
+          gas -= byteLengthOf(e) * (this.hf >= SPURIOUS_DRAGON ? 50 : 10)
+          if (gas < 0) { gas = this.refill(f, gas); if (gas < 0) return OUT_OF_GAS }
+          st[sp - 1] = expMod256(a, e)
+          break
+        }
+        case 0x0b: {
+          const k = st[--sp]!
+          if (k < 31n) {
+            const v = st[sp - 1]!
+            const bits = 8n * k + 8n
+            st[sp - 1] = ((v >> (bits - 1n)) & 1n) === 1n ? v | (U256_MAX ^ ((1n << bits) - 1n)) : v & ((1n << bits) - 1n)
+          }
+          break
+        }
+        case 0x10: { const a = st[--sp]!; st[sp - 1] = a < st[sp - 1]! ? 1n : 0n; break }
+        case 0x11: { const a = st[--sp]!; st[sp - 1] = a > st[sp - 1]! ? 1n : 0n; break }
+        case 0x12: { const a = toSigned(st[--sp]!); st[sp - 1] = a < toSigned(st[sp - 1]!) ? 1n : 0n; break }
+        case 0x13: { const a = toSigned(st[--sp]!); st[sp - 1] = a > toSigned(st[sp - 1]!) ? 1n : 0n; break }
+        case 0x14: { const a = st[--sp]!; st[sp - 1] = a === st[sp - 1]! ? 1n : 0n; break }
+        case 0x15: st[sp - 1] = st[sp - 1]! === 0n ? 1n : 0n; break
+        case 0x16: { const a = st[--sp]!; st[sp - 1] = a & st[sp - 1]!; break }
+        case 0x17: { const a = st[--sp]!; st[sp - 1] = a | st[sp - 1]!; break }
+        case 0x18: { const a = st[--sp]!; st[sp - 1] = a ^ st[sp - 1]!; break }
+        case 0x19: st[sp - 1] = U256_MAX ^ st[sp - 1]!; break
+        case 0x1a: { const i = st[--sp]!; st[sp - 1] = i > 31n ? 0n : (st[sp - 1]! >> (248n - 8n * i)) & 255n; break }
+        case 0x1b: { const n = st[--sp]!; st[sp - 1] = n > 255n ? 0n : (st[sp - 1]! << n) & U256_MAX; break }
+        case 0x1c: { const n = st[--sp]!; st[sp - 1] = n > 255n ? 0n : st[sp - 1]! >> n; break }
+        case 0x1d: { const n = st[--sp]!; const v = toSigned(st[sp - 1]!); st[sp - 1] = n > 255n ? (v < 0n ? U256_MAX : 0n) : (v >> n) & U256_MAX; break }
+        case 0x1e: { const v = st[sp - 1]!; st[sp - 1] = v === 0n ? 256n : toBig(256 - v.toString(2).length); break }
+        case 0x20: {
+          const off = st[--sp]!
+          const len = st[sp - 1]!
+          gas = this.reach(f, off, len, gas)
+          if (gas < 0) return OUT_OF_GAS
+          const n = Number(len)
+          gas -= 6 * Math.ceil(n / 32)
+          if (gas < 0) { gas = this.refill(f, gas); if (gas < 0) return OUT_OF_GAS }
+          st[sp - 1] = keccakBig(n === 0 ? EMPTY_BYTES : f.mem.subarray(Number(off), Number(off) + n))
+          break
+        }
+        case 0x30: st[sp++] = f.address; break
+        case 0x31: {
+          const a = st[sp - 1]! & ADDRESS_MASK
+          gas -= this.accessCost(a)
+          if (gas < 0) { gas = this.refill(f, gas); if (gas < 0) return OUT_OF_GAS }
+          st[sp - 1] = host.getBalance(a)
+          break
+        }
+        case 0x32: st[sp++] = this.origin; break
+        case 0x33: st[sp++] = f.caller; break
+        case 0x34: st[sp++] = f.value; break
+        case 0x35: {
+          const o = st[sp - 1]!
+          const d = f.input
+          if (o >= toBig(d.length)) st[sp - 1] = 0n
+          else {
+            const i = Number(o)
+            const part = d.subarray(i, i + 32)
+            st[sp - 1] = part.length === 32 ? bytesToBig(part) : bytesToBig(part) << toBig(8 * (32 - part.length))
+          }
+          break
+        }
+        case 0x36: st[sp++] = toBig(f.input.length); break
+        case 0x37: case 0x39: case 0x3c: case 0x3e: {
+          let src = op === 0x37 ? f.input : op === 0x39 ? code : f.ret
+          if (op === 0x3c) {
+            const a = st[--sp]! & ADDRESS_MASK
+            gas -= this.accessCost(a)
+            src = host.getCode(a)
+          }
+          const dst = st[--sp]!
+          const from = st[--sp]!
+          const len = st[--sp]!
+          if (gas < 0) { gas = this.refill(f, gas); if (gas < 0) return OUT_OF_GAS }
+          gas = this.reach(f, dst, len, gas)
+          if (gas < 0) return OUT_OF_GAS
+          const n = Number(len)
+          gas -= 3 * Math.ceil(n / 32)
+          if (gas < 0) { gas = this.refill(f, gas); if (gas < 0) return OUT_OF_GAS }
+          if (op === 0x3e && from + len > toBig(src.length)) { f.gas = gas; return RETURN_OOB }
+          if (len !== 0n) {
+            this.copyIn(f, Number(dst), src, from, n)
+          }
+          break
+        }
+        case 0x38: st[sp++] = toBig(end); break
+        case 0x3a: st[sp++] = this.gasPrice; break
+        case 0x3b: case 0x3f: {
+          const a = st[sp - 1]! & ADDRESS_MASK
+          gas -= this.accessCost(a)
+          if (gas < 0) { gas = this.refill(f, gas); if (gas < 0) return OUT_OF_GAS }
+          st[sp - 1] = op === 0x3b ? toBig(host.getCode(a).length) : host.isEmpty(a) ? 0n : host.getCodeHash(a)
+          break
+        }
+        case 0x3d: st[sp++] = toBig(f.ret.length); break
+        case 0x40: { const n = st[sp - 1]!; st[sp - 1] = n < block.number && n + 256n >= block.number ? host.blockHash(n) : 0n; break }
+        case 0x41: st[sp++] = block.coinbase; break
+        case 0x42: st[sp++] = block.timestamp; break
+        case 0x43: st[sp++] = block.number; break
+        case 0x44: st[sp++] = this.hf >= MERGE ? block.prevRandao : block.difficulty; break
+        case 0x45: st[sp++] = block.gasLimit; break
+        case 0x46: st[sp++] = block.chainId; break
+        case 0x47: st[sp++] = host.getBalance(f.address); break
+        case 0x48: st[sp++] = block.baseFee; break
+        case 0x49: { const i = st[sp - 1]!; st[sp - 1] = i < toBig(this.blobHashes.length) ? this.blobHashes[Number(i)]! : 0n; break }
+        case 0x4a: st[sp++] = block.blobBaseFee; break
+        case 0x50: sp--; break
+        case 0x51: {
+          const o = st[sp - 1]!
+          if (o > MEMORY_LIMIT) return OUT_OF_GAS
+          const i = Number(o)
+          if (i + 32 > f.size) { gas = this.grow(f, i + 32, gas); if (gas < 0) return OUT_OF_GAS }
+          const d = f.view
+          const low = d.getBigUint64(i + 24)
+          const mid = d.getBigUint64(i + 16)
+          const hi = d.getBigUint64(i + 8)
+          const top = d.getBigUint64(i)
+          st[sp - 1] = top === 0n && hi === 0n ? (mid === 0n ? low : (mid << 64n) | low) : (top << 192n) | (hi << 128n) | (mid << 64n) | low
+          break
+        }
+        case 0x52: {
+          const o = st[--sp]!
+          const v = st[--sp]!
+          if (o > MEMORY_LIMIT) return OUT_OF_GAS
+          const i = Number(o)
+          if (i + 32 > f.size) { gas = this.grow(f, i + 32, gas); if (gas < 0) return OUT_OF_GAS }
+          const d = f.view
+          if (v <= U64_MAX) { d.setBigUint64(i, 0n); d.setBigUint64(i + 8, 0n); d.setBigUint64(i + 16, 0n); d.setBigUint64(i + 24, v) }
+          else {
+            d.setBigUint64(i + 24, BigInt.asUintN(64, v))
+            d.setBigUint64(i + 16, BigInt.asUintN(64, v >> 64n))
+            d.setBigUint64(i + 8, BigInt.asUintN(64, v >> 128n))
+            d.setBigUint64(i, v >> 192n)
+          }
+          break
+        }
+        case 0x53: {
+          const o = st[--sp]!
+          const v = st[--sp]!
+          if (o > MEMORY_LIMIT) return OUT_OF_GAS
+          const i = Number(o)
+          if (i + 1 > f.size) { gas = this.grow(f, i + 1, gas); if (gas < 0) return OUT_OF_GAS }
+          f.mem[i] = Number(v & 255n)
+          break
+        }
+        case 0x54: {
+          const slot = st[sp - 1]!
+          if (this.hf >= BERLIN) {
+            gas -= host.accessSlot(f.address, slot) ? this.coldSlot : 100
+            if (gas < 0) { gas = this.refill(f, gas); if (gas < 0) return OUT_OF_GAS }
+          } else if (host.tracksAccess) host.accessSlot(f.address, slot)
+          const word = host.getStorage(f.address, slot)
+          st[sp - 1] = word
+          if (this.tracer !== null) this.tracer.storage(f.address, slot, word)
+          break
+        }
+        case 0x55: {
+          if (f.isStatic) return STATIC_VIOLATION
+          sp -= 2
+          gas = this.sstore(f, st[sp + 1]!, st[sp]!, gas)
+          if (gas < 0) return OUT_OF_GAS
+          if (this.tracer !== null) this.tracer.storage(f.address, st[sp + 1]!, st[sp]!)
+          break
+        }
+        case 0x56: {
+          const d = st[--sp]!
+          if (d >= toBig(end) || jumps[Number(d)] !== 1) return INVALID_JUMP
+          pc = Number(d)
+          break
+        }
+        case 0x57: {
+          sp -= 2
+          if (st[sp]! !== 0n) {
+            const d = st[sp + 1]!
+            if (d >= toBig(end) || jumps[Number(d)] !== 1) return INVALID_JUMP
+            pc = Number(d)
+          }
+          break
+        }
+        case 0x58: st[sp++] = toBig(pc - 1); break
+        case 0x59: st[sp++] = toBig(f.size); break
+        case 0x5a: st[sp++] = f.reserve + toBig(gas); break
+        case 0x5b: break
+        case 0x5c: st[sp - 1] = host.getTransient(f.address, st[sp - 1]!); break
+        case 0x5d: if (f.isStatic) return STATIC_VIOLATION; sp -= 2; host.setTransient(f.address, st[sp + 1]!, st[sp]!); break
+        case 0x5e: {
+          const dst = st[--sp]!
+          const src = st[--sp]!
+          const len = st[--sp]!
+          gas = this.reach(f, dst > src ? dst : src, len, gas)
+          if (gas < 0) return OUT_OF_GAS
+          if (len !== 0n) {
+            const n = Number(len)
+            gas -= 3 * Math.ceil(n / 32)
+            if (gas < 0) { gas = this.refill(f, gas); if (gas < 0) return OUT_OF_GAS }
+            f.mem.copyWithin(Number(dst), Number(src), Number(src) + n)
+          }
+          break
+        }
+        case 0x5f: st[sp++] = 0n; break
+        case 0xa0: case 0xa1: case 0xa2: case 0xa3: case 0xa4: {
+          if (f.isStatic) return STATIC_VIOLATION
+          const off = st[--sp]!
+          const len = st[--sp]!
+          gas = this.reach(f, off, len, gas)
+          if (gas < 0) return OUT_OF_GAS
+          gas -= 8 * Number(len)
+          if (gas < 0) { gas = this.refill(f, gas); if (gas < 0) return OUT_OF_GAS }
+          const topics: bigint[] = []
+          for (let i = 0; i < op - 0xa0; i++) topics.push(st[--sp]!)
+          const entry = { address: f.address, topics, data: len === 0n ? EMPTY_BYTES : f.mem.slice(Number(off), Number(off + len)) }
+          host.addLog(entry)
+          if (this.tracer !== null) this.tracer.log(entry)
+          break
+        }
+        case 0xf0: case 0xf5: {
+          if (f.isStatic) return STATIC_VIOLATION
+          gas = this.createOp(f, op, st, sp, gas)
+          if (gas < 0) return OUT_OF_GAS
+          sp += STACK_NET[op]!
+          break
+        }
+        case 0xf1: case 0xf2: case 0xf4: case 0xfa: {
+          if (op === 0xf1 && f.isStatic && st[sp - 3]! !== 0n) return STATIC_VIOLATION
+          gas = this.callOp(f, op, st, sp, gas)
+          if (gas < 0) return OUT_OF_GAS
+          sp += STACK_NET[op]!
+          break
+        }
+        case 0xf3: case 0xfd: {
+          const off = st[--sp]!
+          const len = st[--sp]!
+          gas = this.reach(f, off, len, gas)
+          if (gas < 0) return OUT_OF_GAS
+          f.output = len === 0n ? EMPTY_BYTES : f.mem.slice(Number(off), Number(off + len))
+          f.gas = gas
+          return op === 0xf3 ? OK : REVERTED
+        }
+        case 0xff: {
+          gas = this.selfDestruct(f, st[--sp]! & ADDRESS_MASK, gas)
+          if (gas < 0) return gas === STATIC_REFUSED ? STATIC_VIOLATION : OUT_OF_GAS
+          f.gas = gas
+          return OK
+        }
+        default: return INVALID_OPCODE
+      }
+    }
+    f.gas = gas
+    return OK
+  }
+}

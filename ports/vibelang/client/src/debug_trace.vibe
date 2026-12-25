@@ -1,0 +1,176 @@
+// debug_traceCall, debug_traceTransaction and debug_traceBlock*:
+// src/rpc/handlers/{simulation,trace_call,debug_trace}.zig.
+import { type EvmTracer } from "./evm_interface.vibe"
+import { type DevNode } from "./node.vibe"
+import { type StoredBlock } from "./chain.vibe"
+import { type Block, type BlockTrace, executeBlock } from "./block.vibe"
+import { type Receipt, calldataFloor, effectiveGasUsed } from "./processor.vibe"
+import { blobConfigFor } from "./blob_fee.vibe"
+import { type CallResult, type SelectBlock, PLAIN_CALL, executeCall, prepareCall } from "./simulate.vibe"
+import { CallTracer, type CallOptionsView, DEFAULT_STRUCT_OPTIONS, MAX_TRACE_BYTES, PrestateCollector, type PrestateOptions, StructLogger, type StructOptions, prestateView } from "./trace.vibe"
+import { type WorldState } from "./state.vibe"
+import { keccakBytes } from "./crypto.vibe"
+import { bytesToHex } from "./bytes.vibe"
+import { type JsonObject, RpcError, asBool, asHash, asObject, paramItems, rpcFailure, rpcFailureWith } from "./rpc_values.vibe"
+
+type TraceOptions =
+  | { readonly kind: "struct"; readonly config: StructOptions }
+  | { readonly kind: "call"; readonly config: CallOptionsView }
+  | { readonly kind: "prestate"; readonly config: PrestateOptions }
+
+/** An object of flags; anything else, or a name outside `known`, is refused. */
+effect function flagsOf(v: unknown, known: readonly string[]): Map<string, boolean>!RpcError {
+  const o = try asObject(v)
+  const out = new Map<string, boolean>()
+  for (const k of Object.keys(o)) {
+    if (!known.includes(k)) throw rpcFailure("InvalidParams")
+    const b = try asBool(o[k])
+    out.set(k, b)
+  }
+  return out
+}
+function flag(m: Map<string, boolean>, k: string): boolean { return m.get(k) === true }
+function structOptions(m: Map<string, boolean>): StructOptions {
+  const explicit = m.get("enableMemory")
+  const memory = explicit !== undefined ? explicit : m.get("disableMemory") === false
+  return { stack: !flag(m, "disableStack"), storage: !flag(m, "disableStorage"), returnData: flag(m, "enableReturnData"), memory: memory && !flag(m, "disableMemory") }
+}
+effect function traceOptions(v: unknown): TraceOptions!RpcError {
+  if (v === undefined || v === null) return { kind: "struct", config: DEFAULT_STRUCT_OPTIONS }
+  const o = try asObject(v)
+  if (o.tracer === undefined) {
+    const m = try flagsOf(o, ["disableStack", "disableStorage", "disableMemory", "enableMemory", "enableReturnData"])
+    return { kind: "struct", config: structOptions(m) }
+  }
+  const given = o.tracerConfig === undefined || o.tracerConfig === null ? {} : o.tracerConfig
+  if (o.tracer === "callTracer") {
+    const m = try flagsOf(given, ["onlyTopCall", "withLog"])
+    return { kind: "call", config: { onlyTopCall: flag(m, "onlyTopCall"), withLog: flag(m, "withLog") } }
+  }
+  if (o.tracer !== "prestateTracer") throw rpcFailure("InvalidParams")
+  const m = try flagsOf(given, ["diffMode", "disableCode"])
+  return { kind: "prestate", config: { diffMode: flag(m, "diffMode"), disableCode: flag(m, "disableCode") } }
+}
+function overBudget(): RpcError { return rpcFailureWith(-32000, "trace exceeds the 32 MiB memory budget; disable stack, memory, or return data capture") }
+function codeHashText(code: Uint8Array): string { return bytesToHex(keccakBytes(code)) }
+
+export effect function debugTraceCall(n: DevNode, params: unknown, select: SelectBlock): JsonObject!RpcError {
+  const items = try paramItems(params)
+  if (items.length < 2 || items.length > 3) throw rpcFailure("InvalidParams")
+  const third = items[2]
+  if (items.length === 3) try asObject(third)
+  const named = items.length === 3 && (third as Record<string, unknown>).tracer !== undefined
+  let options: TraceOptions = { kind: "struct", config: DEFAULT_STRUCT_OPTIONS }
+  if (named) options = try traceOptions(third)
+  else if (items.length === 3) {
+    const m = try flagsOf(third, ["disableStack", "disableStorage", "enableMemory", "enableReturnData"])
+    options = { kind: "struct", config: structOptions(m) }
+  }
+  const p = try prepareCall(n, items.slice(0, 2), 2, select)
+  if (select(items[1]) !== n.head().number) throw rpcFailure("InvalidParams")
+  const gasLimit = p.request.gas === null ? p.ctx.gasLimit : p.request.gas
+  if (options.kind === "struct") {
+    const logger = new StructLogger(options.config, (a, s) => p.state.getStorage(a, s))
+    const r = try executeCall(n, p.state, p.request, p.ctx, gasLimit, { ...PLAIN_CALL, keepFailure: true, tracer: logger })
+    if (logger.bytes > MAX_TRACE_BYTES) throw overBudget()
+    return logger.result(r.gasUsed, r.success)
+  }
+  const hf = n.forkAtBlock(p.ctx.number, p.ctx.timestamp)
+  if (options.kind === "call") {
+    const calls = new CallTracer(options.config)
+    const r = try executeCall(n, p.state, p.request, p.ctx, gasLimit, { ...PLAIN_CALL, keepFailure: true, tracer: calls })
+    const root = calls.root!
+    root.gas = r.gasLimit
+    root.gasUsed = effectiveGasUsed(r.gasUsed, calldataFloor(p.request.data, hf), r.refund, hf)
+    return calls.view(root, false)
+  }
+  const c = new PrestateCollector()
+  let post = c.images(p.state)
+  const settled = (): void => {
+    c.touchAccount(p.request.from)
+    if (p.request.to !== null) c.touchAccount(p.request.to)
+    c.touchAccount(p.ctx.coinbase)
+    post = c.images(p.state)
+  }
+  try executeCall(n, p.state, p.request, p.ctx, gasLimit, { ...PLAIN_CALL, keepFailure: true, tracer: c, settled })
+  return prestateView(c, c.images(p.state), post, options.config, codeHashText)
+}
+
+/** Runs `b` again on a copy of its prestate and traces transactions `first` to `last`. */
+effect function traceBlock(n: DevNode, b: StoredBlock, first: number, last: number, o: TraceOptions): JsonObject[]!RpcError {
+  const h = b.block.header
+  const state = n.prestateOf(b)
+  if (state === null) throw rpcFailure("TraceTransactionUnavailable")
+  const results: JsonObject[] = []
+  let start = 0
+  let failed = false
+  let active: StructLogger | CallTracer | PrestateCollector | null = null
+  const begin = (i: number): EvmTracer | null => {
+    if (i < first || i > last) return null
+    start = state.snapshot()
+    active = o.kind === "struct" ? new StructLogger(o.config, null) : o.kind === "call" ? new CallTracer(o.config) : new PrestateCollector()
+    return active
+  }
+  const end = (i: number, r: Receipt): void => {
+    const t = b.block.transactions[i]!
+    if (active instanceof StructLogger) {
+      if (active.bytes > MAX_TRACE_BYTES) failed = true
+      results.push(active.result(r.gasUsed, r.success))
+    } else if (active instanceof CallTracer) {
+      const root = active.root!
+      root.gas = t.tx.gasLimit
+      root.gasUsed = r.gasUsed
+      results.push(active.view(root, false))
+    } else if (active instanceof PrestateCollector && o.kind === "prestate") {
+      active.touchAccount(t.sender)
+      active.touchAccount(t.tx.to === null ? r.contractAddress! : t.tx.to)
+      active.touchAccount(h.coinbase)
+      const post = active.images(state)
+      state.revertTo(start)
+      results.push(prestateView(active, active.images(state), post, o.config, codeHashText))
+    }
+  }
+  const trace: BlockTrace = { begin, end }
+  const hf = n.forkAtBlock(h.number, h.timestamp)
+  const c = n.chain
+  const env = { state, trie: c.trie, evm: c.evm, config: c.config, chainId: n.chainId, hf, blobs: blobConfigFor(c.config, hf, h.timestamp), skipInvalid: false, development: true, requireSystemContracts: false, trace }
+  const body: Block = b.block
+  executeBlock(env, h, body.transactions.slice(0, last + 1), body.ommers, body.withdrawals) catch effect (e) => { throw rpcFailureWith(-32000, "Historical trace unavailable (" + e.reason + ")") }
+  if (failed) throw overBudget()
+  return results
+}
+
+export effect function debugTraceTransaction(n: DevNode, params: unknown): JsonObject!RpcError {
+  const items = try paramItems(params)
+  if (items.length < 1 || items.length > 2) throw rpcFailure("InvalidParams")
+  const id = try asHash(items[0])
+  const o = try traceOptions(items[1])
+  const at = n.located.get(id)
+  if (at === undefined) throw rpcFailure("TraceTransactionUnavailable")
+  const results = try traceBlock(n, n.chain.blocks.get(at.block)!, at.index, at.index, o)
+  return results[0]!
+}
+
+export effect function debugTraceBlock(n: DevNode, params: unknown, byHash: boolean, select: SelectBlock): JsonObject[]!RpcError {
+  const items = try paramItems(params)
+  if (items.length < 1 || items.length > 2) throw rpcFailure("InvalidParams")
+  let b: StoredBlock | undefined = undefined
+  let o: TraceOptions = { kind: "struct", config: DEFAULT_STRUCT_OPTIONS }
+  if (byHash) {
+    const id = try asHash(items[0])
+    o = try traceOptions(items[1])
+    b = n.chain.blocks.get(id)
+  } else {
+    const engine = items[0] === "safe" || items[0] === "finalized"
+    const number = select(items[0])
+    if (number === null && !engine) throw rpcFailure("InvalidParams")
+    o = try traceOptions(items[1])
+    if (number !== null && items[0] !== "pending") b = n.blockAt(number)
+  }
+  if (o.kind === "prestate") throw rpcFailure("InvalidParams")
+  if (b === undefined) throw rpcFailure("BlockUnavailable")
+  const transactions = b.block.transactions
+  if (transactions.length === 0) return []
+  const results = try traceBlock(n, b, 0, transactions.length - 1, o)
+  return results.map((r, i) => new Map<string, unknown>([["txHash", bytesToHex(transactions[i]!.hash)], ["result", r]]))
+}

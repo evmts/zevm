@@ -1,0 +1,298 @@
+// Hexary Merkle Patricia trie roots and proofs. Counterpart of
+// src/incremental_trie.zig, src/mpt_proof.zig and the root functions of
+// src/block_builder.zig.
+import { EMPTY_BYTES, bytesToHexRaw, bigToBytes, bytesToBig, bytesEqual } from "./bytes.vibe"
+import { keccakBytes, EMPTY_CODE_HASH } from "./crypto.vibe"
+import { rlpEncodeBytes, rlpEncodeList, rlpEncodeBig, rlpDecode, rlpAsBig, type RlpItem } from "./rlp.vibe"
+import { type Account, type WorldState } from "./state.vibe"
+import { toBig } from "./platform.ts"
+
+export const EMPTY_TRIE_ROOT = keccakBytes(new Uint8Array([0x80]))
+const RLP_EMPTY = new Uint8Array([0x80])
+
+export function toNibbles(key: Uint8Array): Uint8Array {
+  const out = new Uint8Array(key.length * 2)
+  for (let i = 0; i < key.length; i++) { out[2 * i] = key[i]! >> 4; out[2 * i + 1] = key[i]! & 15 }
+  return out
+}
+/** Hex-prefix encoding of nibbles[from, to). */
+export function hexPrefix(n: Uint8Array, from: number, to: number, leaf: boolean): Uint8Array {
+  const len = to - from
+  const odd = len & 1
+  const out = new Uint8Array((len >> 1) + 1)
+  out[0] = ((leaf ? 2 : 0) + odd) << 4
+  let p = from
+  if (odd === 1) { out[0]! |= n[p]!; p++ }
+  for (let i = 1; i < out.length; i++) { out[i] = (n[p]! << 4) | n[p + 1]!; p += 2 }
+  return out
+}
+
+/**
+ * Mutable trie with cached node encodings: a change only re-encodes the
+ * nodes on its path.
+ */
+class TrieNode {
+  /** Cached reference (inline RLP or hash string) of this node; null when dirty. */
+  ref: Uint8Array | null = null
+  kids: (TrieNode | null)[] | null = null
+  value: Uint8Array | null = null
+  /** Path of a leaf (value set, kids null) or an extension (kids null, next set). */
+  path: Uint8Array = EMPTY_BYTES
+  next: TrieNode | null = null
+}
+function leafNode(path: Uint8Array, value: Uint8Array): TrieNode { const n = new TrieNode(); n.path = path; n.value = value; return n }
+function branchNode(): TrieNode { const n = new TrieNode(); n.kids = new Array<TrieNode | null>(16).fill(null); return n }
+function extensionNode(path: Uint8Array, next: TrieNode): TrieNode { const n = new TrieNode(); n.path = path; n.next = next; return n }
+
+function insertNode(node: TrieNode | null, key: Uint8Array, at: number, value: Uint8Array): TrieNode {
+  if (node === null) return leafNode(key.subarray(at), value)
+  node.ref = null
+  if (node.kids !== null) {
+    if (at === key.length) node.value = value
+    else node.kids[key[at]!] = insertNode(node.kids[key[at]!]!, key, at + 1, value)
+    return node
+  }
+  const path = node.path
+  const rest = key.length - at
+  let c = 0
+  while (c < path.length && c < rest && path[c] === key[at + c]) c++
+  if (node.next !== null && c === path.length) { node.next = insertNode(node.next, key, at + c, value); return node }
+  if (node.next === null && c === path.length && c === rest) { node.value = value; return node }
+  const b = branchNode()
+  if (c === path.length) b.value = node.value
+  else {
+    const slot = path[c]!
+    const tail = path.subarray(c + 1)
+    if (node.next !== null) b.kids![slot] = tail.length === 0 ? node.next : extensionNode(tail, node.next)
+    else b.kids![slot] = leafNode(tail, node.value!)
+  }
+  if (c === rest) b.value = value
+  else b.kids![key[at + c]!] = leafNode(key.subarray(at + c + 1), value)
+  return c === 0 ? b : extensionNode(key.subarray(at, at + c), b)
+}
+
+function joinPath(a: Uint8Array, b: Uint8Array): Uint8Array { const o = new Uint8Array(a.length + b.length); o.set(a); o.set(b, a.length); return o }
+/** Prefixes a node with a path, merging leaves and extensions. */
+function prefixNode(prefix: Uint8Array, n: TrieNode): TrieNode {
+  if (n.kids !== null) return prefix.length === 0 ? n : extensionNode(prefix, n)
+  return n.next !== null ? extensionNode(joinPath(prefix, n.path), n.next) : leafNode(joinPath(prefix, n.path), n.value!)
+}
+function removeNode(node: TrieNode | null, key: Uint8Array, at: number): TrieNode | null {
+  if (node === null) return null
+  if (node.kids !== null) {
+    if (at === key.length) {
+      if (node.value === null) return node
+      node.value = null
+    } else {
+      const i = key[at]!
+      const old = node.kids[i]!
+      if (old === null) return node
+      node.kids[i] = removeNode(old, key, at + 1)
+    }
+    node.ref = null
+    let count = 0
+    let last = -1
+    for (let i = 0; i < 16; i++) if (node.kids[i] !== null) { count++; last = i }
+    if (count === 0) return node.value === null ? null : leafNode(EMPTY_BYTES, node.value)
+    if (count === 1 && node.value === null) return prefixNode(new Uint8Array([last]), node.kids[last]!)
+    return node
+  }
+  const path = node.path
+  if (key.length - at < path.length) return node
+  for (let i = 0; i < path.length; i++) if (path[i] !== key[at + i]) return node
+  if (node.next === null) return key.length - at === path.length ? null : node
+  const child = removeNode(node.next, key, at + path.length)
+  if (child === null) return null
+  if (child === node.next && child.kids !== null) { if (child.ref === null) node.ref = null; return node }
+  return prefixNode(path, child)
+}
+
+function encodeNode(n: TrieNode): Uint8Array {
+  if (n.kids !== null) {
+    const items: Uint8Array[] = []
+    for (let i = 0; i < 16; i++) { const k = n.kids[i]!; items.push(k === null ? RLP_EMPTY : nodeRef(k)) }
+    items.push(n.value === null ? RLP_EMPTY : rlpEncodeBytes(n.value))
+    return rlpEncodeList(items)
+  }
+  if (n.next !== null) return rlpEncodeList([rlpEncodeBytes(hexPrefix(n.path, 0, n.path.length, false)), nodeRef(n.next)])
+  return rlpEncodeList([rlpEncodeBytes(hexPrefix(n.path, 0, n.path.length, true)), rlpEncodeBytes(n.value!)])
+}
+function nodeRef(n: TrieNode): Uint8Array {
+  if (n.ref !== null) return n.ref
+  const enc = encodeNode(n)
+  if (enc.length < 32) { n.ref = enc; return enc }
+  const out = new Uint8Array(33)
+  out[0] = 0xa0
+  out.set(keccakBytes(enc), 1)
+  n.ref = out
+  return out
+}
+
+export class MerkleTrie {
+  private top: TrieNode | null = null
+  put(key: Uint8Array, value: Uint8Array): void {
+    if (value.length === 0) this.remove(key); else this.top = insertNode(this.top, toNibbles(key), 0, value)
+  }
+  remove(key: Uint8Array): void { this.top = removeNode(this.top, toNibbles(key), 0) }
+  root(): Uint8Array {
+    if (this.top === null) return EMPTY_TRIE_ROOT
+    const r = nodeRef(this.top)
+    return r.length === 33 ? r.subarray(1) : keccakBytes(encodeNode(this.top))
+  }
+  /** Ordered byte keys, including values stored at branch nodes. */
+  keys(): Uint8Array[] {
+    const out: Uint8Array[] = []
+    const nibbles: number[] = []
+    const visit = (n: TrieNode): void => {
+      const at = nibbles.length
+      for (const x of n.path) nibbles.push(x)
+      if (n.value !== null) {
+        const key = new Uint8Array(nibbles.length / 2)
+        for (let i = 0; i < key.length; i++) key[i] = (nibbles[2 * i]! << 4) | nibbles[2 * i + 1]!
+        out.push(key)
+      }
+      if (n.next !== null) visit(n.next)
+      if (n.kids !== null) for (let i = 0; i < n.kids.length; i++) {
+        const child = n.kids[i]!
+        if (child !== null) { nibbles.push(i); visit(child); nibbles.pop() }
+      }
+      nibbles.length = at
+    }
+    if (this.top !== null) visit(this.top)
+    return out
+  }
+  /** Node encodings from the root towards `key` (EIP-1186). */
+  proof(key: Uint8Array): Uint8Array[] {
+    const out: Uint8Array[] = []
+    const k = toNibbles(key)
+    let at = 0
+    let n = this.top
+    while (n !== null) {
+      const enc = encodeNode(n)
+      if (out.length === 0 || enc.length >= 32) out.push(enc)
+      if (n.kids !== null) {
+        if (at === k.length) return out
+        n = n.kids[k[at]!]!
+        at++
+        continue
+      }
+      for (let i = 0; i < n.path.length; i++) if (k[at + i] !== n.path[i]) return out
+      at += n.path.length
+      n = n.next
+    }
+    return out
+  }
+}
+
+export error ProofError { reason: string }
+
+/** Verifies an EIP-1186 proof; null proves absence. */
+export effect function verifyProof(root: Uint8Array, key: Uint8Array, nodes: Uint8Array[]): (Uint8Array | null)!ProofError {
+  const k = toNibbles(key)
+  let at = 0
+  let index = 0
+  if (nodes.length === 0) {
+    if (bytesEqual(root, EMPTY_TRIE_ROOT)) return null
+    throw new ProofError({ reason: "MissingNode" })
+  }
+  let want: RlpItem = root
+  while (true) {
+    let node: RlpItem = want
+    if (want instanceof Uint8Array) {
+      if (want.length === 0) return null
+      if (want.length !== 32 || index >= nodes.length) throw new ProofError({ reason: "MissingNode" })
+      const enc = nodes[index]!
+      index++
+      if (!bytesEqual(keccakBytes(enc), want)) throw new ProofError({ reason: "HashMismatch" })
+      if (enc.length === 1 && enc[0] === 0x80) return null
+      node = rlpDecode(enc) catch (_e) => EMPTY_BYTES
+    }
+    if (node instanceof Uint8Array) throw new ProofError({ reason: "InvalidNode" })
+    if (node.length === 17) {
+      if (at === k.length) {
+        const v: RlpItem = node[16]!
+        if (!(v instanceof Uint8Array)) throw new ProofError({ reason: "InvalidNode" })
+        return v.length === 0 ? null : v
+      }
+      want = node[k[at]!]!
+      at++
+      continue
+    }
+    if (node.length !== 2) throw new ProofError({ reason: "InvalidNode" })
+    const hp: RlpItem = node[0]!
+    if (!(hp instanceof Uint8Array) || hp.length === 0 || hp[0]! > 0x3f || ((hp[0]! & 0x10) === 0 && (hp[0]! & 0x0f) !== 0)) throw new ProofError({ reason: "InvalidNode" })
+    const path = toNibbles(hp).subarray((hp[0]! & 0x10) !== 0 ? 1 : 2)
+    const isLeaf = (hp[0]! & 0x20) !== 0
+    let same = k.length - at >= path.length
+    for (let i = 0; same && i < path.length; i++) if (path[i] !== k[at + i]) same = false
+    if (isLeaf) {
+      const v: RlpItem = node[1]!
+      if (!(v instanceof Uint8Array)) throw new ProofError({ reason: "InvalidNode" })
+      return same && k.length - at === path.length ? v : null
+    }
+    if (!same) return null
+    at += path.length
+    want = node[1]!
+  }
+}
+
+/** Root of a list trie keyed by RLP(index): transactions, receipts, withdrawals. */
+export function orderedTrieRoot(values: Uint8Array[]): Uint8Array {
+  const t = new MerkleTrie()
+  for (let i = 0; i < values.length; i++) t.put(rlpEncodeBig(toBig(i)), values[i]!)
+  return t.root()
+}
+
+const ADDRESS_KEYS = new Map<bigint, Uint8Array>()
+const SLOT_KEYS = new Map<bigint, Uint8Array>()
+const KEY_CACHE_LIMIT = 1 << 18
+function cachedKey(m: Map<bigint, Uint8Array>, v: bigint, size: number): Uint8Array {
+  let k = m.get(v)
+  if (k === undefined) {
+    if (m.size >= KEY_CACHE_LIMIT) m.clear()
+    k = keccakBytes(bigToBytes(v, size))
+    m.set(v, k)
+  }
+  return k
+}
+export function addressKey(a: bigint): Uint8Array { return cachedKey(ADDRESS_KEYS, a, 20) }
+export function slotKey(s: bigint): Uint8Array { return cachedKey(SLOT_KEYS, s, 32) }
+
+export function storageTrie(acc: Account): MerkleTrie {
+  const t = new MerkleTrie()
+  for (const [slot, v] of acc.storage) if (v !== 0n) t.put(slotKey(slot), rlpEncodeBig(v))
+  return t
+}
+export function storageRoot(acc: Account): Uint8Array {
+  if (acc.root !== null) return acc.root
+  if (acc.storage.size === 0) { acc.tree = null; acc.stale.clear(); acc.root = EMPTY_TRIE_ROOT; return EMPTY_TRIE_ROOT }
+  let tree = acc.tree
+  if (tree === null) { tree = storageTrie(acc); acc.tree = tree }
+  else for (const slot of acc.stale) {
+    const v = acc.storage.get(slot)
+    if (v === undefined || v === 0n) tree.remove(slotKey(slot)); else tree.put(slotKey(slot), rlpEncodeBig(v))
+  }
+  acc.stale.clear()
+  const root = tree.root()
+  acc.root = root
+  return root
+}
+export function encodeAccount(acc: Account): Uint8Array {
+  return rlpEncodeList([rlpEncodeBig(acc.nonce), rlpEncodeBig(acc.balance), rlpEncodeBytes(storageRoot(acc)),
+    rlpEncodeBytes(acc.code.length === 0 ? EMPTY_CODE_HASH : acc.codeHash)])
+}
+
+/** Account trie that follows a WorldState through its dirty set. */
+export class StateTrie {
+  private trie = new MerkleTrie()
+  constructor(readonly state: WorldState) { for (const a of state.accounts.keys()) state.dirty.add(a) }
+  sync(): MerkleTrie {
+    for (const a of this.state.dirty) {
+      const acc = this.state.accounts.get(a)
+      if (acc === undefined) this.trie.remove(addressKey(a)); else this.trie.put(addressKey(a), encodeAccount(acc))
+    }
+    this.state.dirty.clear()
+    return this.trie
+  }
+  root(): Uint8Array { return this.sync().root() }
+}

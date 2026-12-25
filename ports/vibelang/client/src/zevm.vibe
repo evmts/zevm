@@ -1,0 +1,376 @@
+// zevm: a trusted-mode Ethereum node over HTTP JSON-RPC (src/main.zig,
+// src/rpc/server.zig). Options match the Zig binary for the ported subset;
+// an option that is not ported stops the program.
+import { chainTable, executionNetwork, type ExecutionNetwork } from "./chains.vibe"
+import { attachStore } from "./disk.vibe"
+import { Interpreter } from "./interpreter.vibe"
+import { type EvmBackend } from "./evm_interface.vibe"
+import { type DevNode, type NodeOptions, type MiningMode, createNode, defaultNodeOptions, mineBlocks } from "./node.vibe"
+import { type RpcAccess, answerBody, withinLimits, MAX_JSON_DEPTH, MAX_JSON_VALUES } from "./rpc.vibe"
+import { isObject } from "./rpc_values.vibe"
+import { type ChainImport, MAX_CHAIN_FILE, importChain, importedHead } from "./chain_import.vibe"
+import { SubscriptionClient, SubscriptionHub } from "./subscriptions.vibe"
+import { CLIENT_VERSION } from "./version.vibe"
+import { bytesToHex, hexToBytesOrNull } from "./bytes.vibe"
+import { parseJsonText } from "./json.vibe"
+import { type FileSettings, fileSettings, hardforkOverrides } from "./config.vibe"
+import { type ChainConfig, chainConfigForHardfork } from "./fork.vibe"
+import { isUpstreamUrl } from "./upstream.vibe"
+import { headerHash } from "./header.vibe"
+import { beaconNetworkNamed } from "./beacon.vibe"
+import { endpointList } from "./light_sync.vibe"
+import { LightNode, type LightOptions } from "./light_node.vibe"
+import { publishAdvance } from "./light_queries.vibe"
+import { metricsPage } from "./metrics.vibe"
+import { runMcp } from "./mcp.vibe"
+import { type Preset, presetGenesis, presetNamed } from "./presets.vibe"
+import { type RequestHead, type SocketService, type SocketSession, base64UrlText, environmentValue, exitOnSignals, exitWith, fileExists, readBytesOrNull, hmacMatches, randomHex, unixSeconds, writePrivateFile, programArguments, readTextOrNull, repeatEvery, serveHttp, servePages, toBig, writeError, writeOut } from "./platform.ts"
+
+const MAX_BODY = 8388608
+const ENGINE_MAX_BODY = 25165824
+const USAGE = `Usage: zevm [options]
+       zevm mcp [options]            Model Context Protocol server (zevm mcp --help)
+  --host <ip>  --port <u16>            JSON-RPC bind address (default 127.0.0.1:8545)
+  --engine-host <ip>  --engine-port <u16>  --authrpc.jwtsecret <path>
+                                       Engine API listener; any of the three turns it on
+  --metrics-host <ip>  --metrics-port <u16>
+                                       Listener with /metrics, /healthz, /readyz, /debug/storage, /debug/shadow
+  --config <path>                      JSON config file with rpc, engineRpc and mode
+  --list-chains                      List all execution networks
+  --chain <name>                     Choose chain defaults and EVM parameters
+  --chain-id <u64>                     Chain id
+  --coinbase-index <0..9>              Development account used as coinbase
+  --initial-balance <wei>  --gas-price <wei>  --base-fee <wei>
+  --blob-base-fee <wei>  --max-priority-fee-per-gas <wei>  --block-gas-limit <u64>
+  --mining <auto|manual|interval>  --block-time <seconds>
+  --genesis <path>                     Genesis alloc JSON
+  --fork-url <url>  --fork-block-number <u64>
+                                       Start from a block of an upstream node (default: its latest)
+  --datadir <path>                    Persist the canonical chain in zevm-vibe-v1.sqlite
+  --network <mainnet|sepolia|hoodi> [--in-memory]
+                                       Public-network chain id, forks and genesis; mining is manual unless set
+  --mode light --consensus-rpc-url <url,...> --execution-rpc-url <url,...>
+                                       Follow a public network (--network, default mainnet) from a checkpoint
+  --checkpoint <0x-hash>  --checkpoint-dir <path>  --max-checkpoint-age-seconds <u64>  --strict-checkpoint-age
+  --chain-rlp <path>                   Concatenated block RLP to execute at start; header rules are not checked
+  -h, --help  -V, --version`
+function stopWith(message: string): never { writeError("zevm: " + message); return exitWith(1) }
+function bigArg(name: string, v: string): bigint {
+  if (!/^[0-9]+$/.test(v)) return stopWith("invalid value for " + name)
+  return toBig(v)
+}
+function jsonFile(path: string): unknown {
+  const text = readTextOrNull(path)
+  if (text === null) return stopWith("cannot read " + path)
+  const parsed = parseJsonText(text)
+  return parsed === null ? stopWith("not valid JSON: " + path) : parsed.value
+}
+function forkConfig(chainId: bigint, overrides: unknown): ChainConfig | string { return runSync(readForkConfig(chainId, overrides === undefined ? {} : overrides)) }
+effect function readForkConfig(chainId: bigint, overrides: unknown): ChainConfig | string { return hardforkOverrides(chainId, overrides) catch (e) => e.reason }
+function parsedSettings(root: unknown): FileSettings | string { return runSync(settingsOrReason(root)) }
+function readConfigFile(path: string): FileSettings {
+  const f = parsedSettings(jsonFile(path))
+  return typeof f === "string" ? stopWith(path + ": " + f) : f
+}
+effect function settingsOrReason(root: unknown): FileSettings | string { return fileSettings(root) catch (e) => e.reason }
+function networkGenesis(name: string, p: Preset): unknown { return runSync(genesisOrReason(name, p)) }
+effect function genesisOrReason(name: string, p: Preset): unknown { return presetGenesis(name, p) catch (e) => e.reason }
+const FLAGS: readonly string[] = ["--list-chains", "--in-memory", "--strict-checkpoint-age", "-h", "--help", "-V", "--version"]
+const TRUSTED_ONLY: readonly string[] = ["--chain", "--chain-id", "--coinbase-index", "--initial-balance", "--gas-price", "--base-fee", "--blob-base-fee", "--max-priority-fee-per-gas", "--block-gas-limit", "--mining", "--block-time", "--fork-url", "--fork-block-number", "--genesis", "--chain-rlp", "--datadir", "--in-memory", "--engine-host", "--engine-port", "--authrpc.jwtsecret"]
+const LIGHT_ONLY: readonly string[] = ["--consensus-rpc-url", "--execution-rpc-url", "--checkpoint", "--checkpoint-dir", "--max-checkpoint-age-seconds", "--strict-checkpoint-age"]
+/** The option names on the command line, without their values. */
+function optionNames(args: readonly string[]): string[] {
+  const out: string[] = []
+  for (let i = 0; i < args.length; i++) { out.push(args[i]!); if (!FLAGS.includes(args[i]!)) i++ }
+  return out
+}
+const GENERATED_SECRET = ".zevm/jwtsecret"
+/** `resolveEngineJwtSecret`: the given file, or one made on the first start. */
+function jwtSecret(path: string | null): Uint8Array {
+  const file = path === null ? GENERATED_SECRET : path
+  if (path === null && !fileExists(file) && !writePrivateFile(".zevm", file, randomHex(32))) return stopWith("cannot write " + file)
+  const text = readTextOrNull(file)
+  if (text === null) return stopWith("cannot read " + file)
+  const hex = text.trim().replace(/^0[xX]/, "")
+  const secret = hex.length === 64 ? hexToBytesOrNull("0x" + hex) : null
+  return secret === null ? stopWith("invalid JWT secret in " + file) : secret
+}
+
+interface EngineListener { readonly host: string; readonly port: number; readonly secret: Uint8Array }
+/** `resolveLight` in src/config.zig: a given checkpoint, else the saved one, else the built-in one. */
+function lightOptions(name: string, beacons: readonly string[], executions: readonly string[], given: string | null, directory: string, maxAge: bigint, strictAge: boolean, evm: EvmBackend): LightOptions {
+  const known = beaconNetworkNamed(name)
+  if (known === null) return stopWith("invalid value for --network")
+  if (beacons.length === 0 || beacons.length > 8 || executions.length > 8) return stopWith("light mode needs 1 to 8 URLs in --consensus-rpc-url, and at most 8 in --execution-rpc-url")
+  const text = given === null ? readTextOrNull(directory + "/checkpoint") : null
+  const chosen = given !== null ? given : text !== null ? "0x" + text.trim() : known.checkpoint
+  const root = /^0x[0-9a-fA-F]{64}$/.test(chosen) ? hexToBytesOrNull(chosen) : null
+  if (root === null) return stopWith("invalid checkpoint")
+  return { network: known, beacons, executions, checkpoint: root, source: given !== null ? "explicit" : text !== null ? "persisted" : "default", directory, maxAge, strictAge, evm }
+}
+interface PageListener { readonly host: string; readonly port: number }
+interface Settings { readonly datadir: string | null; readonly host: string; readonly port: number; readonly node: NodeOptions; readonly engine: EngineListener | null; readonly chainFile: string | null; readonly genesisHash: string | null; readonly light: LightOptions | null; readonly metrics: PageListener | null }
+function readSettings(line: readonly string[]): Settings {
+  const names = optionNames(line)
+  const configAt = names.lastIndexOf("--config")
+  const configPath = configAt < 0 ? undefined : line[line.lastIndexOf("--config") + 1]
+  const file = configPath === undefined || names.some((n) => n === "-h" || n === "--help" || n === "-V" || n === "--version") ? null : readConfigFile(configPath)
+  // Any mining or fork option replaces that whole part of the file.
+  const mining = file === null || names.includes("--mining") || names.includes("--block-time") ? [] : file.mining
+  const fork = file === null || names.includes("--fork-url") || names.includes("--fork-block-number") ? [] : file.fork
+  const args = [...(file === null ? [] : file.options), ...mining, ...fork, ...line]
+  let host = "127.0.0.1"
+  let port = 8545
+  let engineHost: string | null = null
+  let enginePort: number | null = null
+  let secretFile: string | null = null
+  let metricsHost: string | null = null
+  let metricsPort: number | null = null
+  let datadir: string | null = null
+  let chainFile: string | null = null
+  let network: string | null = null
+  let inMemory = false
+  let forkUrl: string | null = null
+  let forkBlock: bigint | null = null
+  let selected: ExecutionNetwork | null = null
+  let chainId: bigint | null = null
+  let lightMode = file !== null && file.light
+  let beacons = ""
+  let executions = ""
+  let checkpoint: string | null = null
+  let checkpoints = ".zevm/checkpoints/<network>"
+  let maxAge = 1209600n
+  let strictAge = false
+  let mode: MiningMode | null = null
+  let o = defaultNodeOptions(new Interpreter())
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i]!
+    if (a === "-h" || a === "--help") { writeOut(USAGE); return exitWith(0) }
+    if (a === "-V" || a === "--version") { writeOut("zevm " + CLIENT_VERSION); return exitWith(0) }
+    if (a === "--list-chains") { writeOut(chainTable()); return exitWith(0) }
+    if (a === "--in-memory") { inMemory = true; continue }
+    if (a === "--strict-checkpoint-age") { strictAge = true; continue }
+    const v = args[++i]
+    if (v === undefined) return stopWith("missing value for " + a)
+    if (a === "--host") host = v
+    else if (a === "--port") port = Number(bigArg(a, v))
+    else if (a === "--engine-host") engineHost = v
+    else if (a === "--engine-port") enginePort = Number(bigArg(a, v))
+    else if (a === "--authrpc.jwtsecret") secretFile = v
+    else if (a === "--metrics-host") metricsHost = v
+    else if (a === "--metrics-port") metricsPort = Number(bigArg(a, v))
+    else if (a === "--datadir") datadir = v
+    else if (a === "--chain-rlp") chainFile = v
+    else if (a === "--config") continue
+    else if (a === "--chain") {
+      selected = executionNetwork(v)
+      if (selected === null) return stopWith("invalid value for --chain")
+    }
+    else if (a === "--chain-id") chainId = bigArg(a, v)
+    else if (a === "--network") network = v
+    else if (a === "--mode") {
+      if (v !== "trusted" && v !== "light") return stopWith("invalid value for --mode")
+      if (file !== null && file.light !== (v === "light")) return stopWith("--mode is not the mode of the config file")
+      lightMode = v === "light"
+    } else if (a === "--consensus-rpc-url") beacons = v
+    else if (a === "--execution-rpc-url") executions = v
+    else if (a === "--checkpoint") checkpoint = v
+    else if (a === "--checkpoint-dir") checkpoints = v
+    else if (a === "--max-checkpoint-age-seconds") maxAge = bigArg(a, v)
+    else if (a === "--fork-url") forkUrl = v
+    else if (a === "--fork-block-number") forkBlock = bigArg(a, v)
+    else if (a === "--coinbase-index") o = { ...o, coinbaseIndex: Number(bigArg(a, v)) }
+    else if (a === "--initial-balance") o = { ...o, balance: bigArg(a, v) }
+    else if (a === "--gas-price") o = { ...o, gasPrice: bigArg(a, v) }
+    else if (a === "--base-fee") o = { ...o, baseFee: bigArg(a, v) }
+    else if (a === "--blob-base-fee") o = { ...o, blobBaseFee: bigArg(a, v) }
+    else if (a === "--max-priority-fee-per-gas") o = { ...o, priorityFee: bigArg(a, v) }
+    else if (a === "--block-gas-limit") o = { ...o, gasLimit: bigArg(a, v) }
+    else if (a === "--mining") {
+      if (v !== "auto" && v !== "manual" && v !== "interval") return stopWith("invalid value for --mining")
+      mode = v
+    } else if (a === "--block-time") o = { ...o, blockTime: bigArg(a, v) }
+    else if (a === "--genesis") o = { ...o, genesis: jsonFile(v) }
+    else return stopWith("option not supported by this port: " + a)
+  }
+  if (names.some((n) => (lightMode ? TRUSTED_ONLY : LIGHT_ONLY).includes(n))) return stopWith("option of the other mode")
+  if (host.trim() === "" || (engineHost !== null && engineHost.trim() === "") || (secretFile !== null && secretFile.trim() === "") || port > 65535 || (enginePort !== null && enginePort > 65535)) return stopWith("invalid host, port or path")
+  if ((metricsPort === null && metricsHost !== null) || (metricsPort !== null && (metricsPort > 65535 || metricsHost === ""))) return stopWith("--metrics-host needs --metrics-port")
+  const metrics = metricsPort === null ? null : { host: metricsHost === null ? "127.0.0.1" : metricsHost.toLowerCase() === "localhost" ? "127.0.0.1" : metricsHost.replace(/^\[(.*)\]$/, "$1"), port: metricsPort }
+  if (lightMode) {
+    const name = network === null ? "mainnet" : network
+    const l = lightOptions(name, endpointList(beacons), endpointList(executions), checkpoint, checkpoints.replaceAll("<network>", name), maxAge, strictAge, o.evm)
+    return { datadir: null, host, port, node: o, engine: null, chainFile: null, genesisHash: null, light: l, metrics }
+  }
+  if (datadir !== null && (inMemory || forkUrl !== null || datadir.trim() === "")) return stopWith("--datadir requires a local chain and excludes --in-memory")
+  if (forkUrl !== null || forkBlock !== null) {
+    if (forkUrl === null || !isUpstreamUrl(forkUrl) || network !== null || o.genesis !== null) return stopWith("--fork-url needs an http or https URL and excludes --network and --genesis")
+    o = { ...o, fork: { url: forkUrl, block: forkBlock } }
+  }
+  if (selected !== null) {
+    if (network !== null && selected.name !== "ethereum") return stopWith("--network needs an Ethereum chain")
+    o = { ...o, simulationEvm: o.evm, evm: new Interpreter(selected), gasLimit: o.gasLimit ?? selected.gasLimit, chainId: selected.id }
+  }
+  const preset = network === null ? null : presetNamed(network)
+  if (network !== null) {
+    if (preset === null) return stopWith("invalid value for --network")
+    if (!inMemory && datadir === null) {
+      const xdg = environmentValue("XDG_DATA_HOME")
+      const home = environmentValue("HOME")
+      datadir = (xdg !== "" ? xdg + "/zevm/" : home !== "" ? home + "/.zevm/" : ".zevm/") + network
+    }
+    if (o.genesis !== null || (chainId !== null && chainId !== preset.chainId)) return stopWith("--network sets the chain id and the genesis")
+    o = { ...o, chainId: preset.chainId, genesis: networkGenesis(network, preset), mining: "manual" }
+  } else if (chainId !== null) o = { ...o, chainId }
+  if (mode !== null) o = { ...o, mining: mode }
+  else if (o.blockTime !== 0n) o = { ...o, mining: "auto" }
+  if (o.coinbaseIndex > 9 || port > 65535 || o.chainId === 0n || o.gasLimit === 0n) return stopWith("option out of range")
+  if (o.mining === "interval" ? o.blockTime === 0n : o.blockTime !== 0n) return stopWith("--mining interval and --block-time go together")
+  const overrides = file === null ? undefined : file.hardfork
+  const forks = selected !== null && selected.name !== "ethereum" && overrides === undefined
+    ? chainConfigForHardfork(selected.hardfork) : forkConfig(o.chainId, overrides)
+  if (typeof forks === "string") return stopWith(forks)
+  if (preset !== null && file !== null && file.hardfork !== undefined) return stopWith("--network sets the fork schedule")
+  const engine = (file === null || !file.engine) && engineHost === null && enginePort === null && secretFile === null ? null : { host: engineHost === null ? host : engineHost, port: enginePort === null ? 8551 : enginePort, secret: jwtSecret(secretFile) }
+  return { datadir, host, port, node: { ...o, config: preset === null ? forks : preset.config }, engine, chainFile, genesisHash: preset === null ? null : preset.genesisHash, light: null, metrics }
+}
+
+interface Listener { readonly host: string; readonly port: number; readonly secret: Uint8Array | null; readonly maxBody: number; readonly access: RpcAccess }
+function isLoopback(host: string): boolean { return host === "localhost" || host === "::1" || /^127\./.test(host) }
+/** Blocks other names for a loopback address (DNS rebinding), and a header with a bad port. */
+function hostAllowed(h: RequestHead, bound: string): boolean {
+  const given = h.header("host")
+  if (given.length > 1) return false
+  if (!isLoopback(bound)) return true
+  const m = given.length === 0 ? null : /^(\[[^\]]*\]|[^:]*)(:([0-9]{1,5}))?$/.exec(given[0]!)
+  if (m === null || (m[3] !== undefined && (Number(m[3]) < 1 || Number(m[3]) > 65535))) return false
+  const name = m[1]!.toLowerCase()
+  return name !== "" && (name === "localhost" || name === "127.0.0.1" || name === "[::1]" || name === bound.toLowerCase())
+}
+/** `validateJwtTokenNoAlloc`: HS256 with an `iat` within a minute of the clock. */
+function jwtAccepted(header: string | null, secret: Uint8Array): boolean {
+  const words = header === null ? [] : header.split(/[ \t]+/).filter((w) => w !== "")
+  if (words.length !== 2 || words[0]!.toLowerCase() !== "bearer") return false
+  const parts = words[1]!.split(".")
+  if (parts.length !== 3 || !hmacMatches(parts[0]! + "." + parts[1]!, parts[2]!, secret)) return false
+  const head = jwtPart(parts[0]!)
+  const body = jwtPart(parts[1]!)
+  if (head === null || body === null || head.alg !== "HS256") return false
+  const iat = body.iat
+  if (typeof iat !== "bigint" && !(typeof iat === "number" && Number.isInteger(iat))) return false
+  const drift = unixSeconds() - toBig(String(iat).includes("e") ? "0" : String(iat))
+  return drift <= 60n && drift >= -60n
+}
+function jwtPart(s: string): Record<string, unknown> | null {
+  const text = base64UrlText(s)
+  if (text === null || !withinLimits(text, MAX_JSON_DEPTH, toBig(MAX_JSON_VALUES))) return null
+  const v = parseJsonText(text)
+  return v !== null && isObject(v.value) ? v.value : null
+}
+function firstOf(h: RequestHead, name: string): string | null { const v = h.header(name)[0]; return v === undefined ? null : v }
+function hasToken(h: RequestHead, name: string, token: string): boolean { return h.header(name).some((v) => v.split(",").some((x) => x.trim().toLowerCase() === token)) }
+function wantsSocket(h: RequestHead): boolean { return h.method === "GET" && hasToken(h, "upgrade", "websocket") }
+function authorized(h: RequestHead, l: Listener): boolean { return l.secret === null || jwtAccepted(firstOf(h, "authorization"), l.secret) }
+/** src/rpc/server.zig request checks, in its order; 0 accepts the request. */
+function headStatus(h: RequestHead, l: Listener): number {
+  const encoding = firstOf(h, "content-encoding")
+  const transfer = h.header("transfer-encoding").join(",").toLowerCase()
+  if ((encoding !== null && encoding.trim().toLowerCase() !== "identity") || /gzip|deflate|compress|zstd/.test(transfer)) return 415
+  if (h.url !== "/") return 404
+  if (wantsSocket(h)) return upgradeStatus(h, l)
+  if (h.method !== "POST") return 405
+  if (!hostAllowed(h, l.host)) return 400
+  if (!authorized(h, l)) return 401
+  const length = firstOf(h, "content-length")
+  if (length === null && transfer === "") return 411
+  const type = firstOf(h, "content-type")
+  if (type === null || type.split(";")[0]!.trim().toLowerCase() !== "application/json") return 415
+  return length !== null && Number(length) > l.maxBody ? 413 : 0
+}
+function runBody(n: DevNode, text: string, access: RpcAccess): string | null { return runSync(answerBody(n, text, access)) }
+function serveBody(n: DevNode, text: string, access: RpcAccess): string | null {
+  const reply = runBody(n, text, access)
+  if (n.onPersist !== null) n.onPersist()
+  return reply
+}
+/** src/rpc/server.zig `handleUpgrade`: a page of another origin may not connect. */
+function upgradeStatus(h: RequestHead, l: Listener): number {
+  const host = firstOf(h, "host")
+  const length = firstOf(h, "content-length")
+  if (host === null || host === "" || !hostAllowed(h, l.host) || h.version !== "1.1" || h.header("transfer-encoding").length > 0 || (length !== null && Number(length) !== 0) || h.header("expect").length > 0) return 400
+  const once = ["sec-websocket-key", "sec-websocket-version", "origin"].every((k) => h.header(k).length < 2)
+  if (!once || !hasToken(h, "connection", "upgrade") || firstOf(h, "sec-websocket-version") !== "13" || !/^[A-Za-z0-9+\/]{21}[AQgw]==$/.test(String(firstOf(h, "sec-websocket-key")))) return -400
+  const origin = firstOf(h, "origin")
+  if (origin !== null && (/^https?:\/\/(.*)$/i.exec(origin) ?? ["", ""])[1]!.toLowerCase() !== host.toLowerCase()) return 403
+  return authorized(h, l) ? 0 : 401
+}
+interface OpenSocket { readonly client: SubscriptionClient; readonly send: (text: string) => void; readonly stop: (code: number) => void }
+const openSockets = new Set<OpenSocket>()
+/** Sends what each connection has queued; one that fell behind is closed. */
+function flushSockets(): void {
+  for (const s of openSockets) {
+    if (s.client.overflow) { s.stop(1013); s.client.close(); openSockets.delete(s) }
+    else for (const text of s.client.take()) s.send(text)
+  }
+}
+function openSocket(n: DevNode, l: Listener, hub: SubscriptionHub, send: (text: string) => void, stop: (code: number) => void): SocketSession {
+  const s: OpenSocket = { client: new SubscriptionClient(hub), send, stop }
+  const access: RpcAccess = { ...l.access, client: s.client }
+  openSockets.add(s)
+  return { receive: (text) => serveBody(n, text, access), close: () => { s.client.close(); openSockets.delete(s) } }
+}
+function listen(n: DevNode, l: Listener, name: string, hub: SubscriptionHub): void {
+  const sockets: SocketService = { check: (h) => { const status = headStatus(h, l); return status === 0 && !wantsSocket(h) ? 400 : status }, open: (send, stop) => openSocket(n, l, hub, send, stop), flush: flushSockets }
+  serveHttp(l.host, l.port, l.maxBody, (h) => headStatus(h, l), (text) => serveBody(n, text, l.access), sockets, () => writeOut("zevm " + name + " listening on http://" + l.host + ":" + String(l.port)))
+}
+function mineTick(n: DevNode): void { runSync(tick(n)) }
+effect function tick(n: DevNode): void { mineBlocks(n, 1n, n.settings.timestampInterval !== null ? null : n.settings.blockTime) catch (_e) => writeError("interval mining failed") }
+function openNode(o: NodeOptions): DevNode | null { return runSync(createOrNull(o)) }
+effect function createOrNull(o: NodeOptions): DevNode | null { return createNode(o) catch (_e) => null }
+
+effect function importOrReason(n: DevNode, bytes: Uint8Array): ChainImport | string { return importChain(n, bytes) catch (e) => e.reason }
+function runImport(n: DevNode, bytes: Uint8Array): ChainImport | string { return runSync(importOrReason(n, bytes)) }
+function loadChainFile(n: DevNode, path: string): void {
+  const bytes = readBytesOrNull(path)
+  if (bytes === null || bytes.length > MAX_CHAIN_FILE) return stopWith("cannot read " + path)
+  const r = runImport(n, bytes)
+  if (typeof r === "string") return stopWith("chain file refused: " + r)
+  writeError("chain_rlp_imported block_count=" + String(r.blocks) + " materialized_blocks=" + String(r.executed) + " head=" + importedHead(n) + (r.stopped === null ? "" : " stopped=" + r.stopped))
+}
+function serve(s: Settings, n: DevNode): void {
+  const light = s.light === null ? null : new LightNode(s.light)
+  if (s.datadir !== null) {
+    const error = attachStore(n, s.datadir, stopWith)
+    if (error !== "") return stopWith("cannot open data directory: " + error)
+  }
+  if (s.chainFile !== null) {
+    if (n.chain.applied.length !== 0) return stopWith("chain import needs an empty data directory")
+    loadChainFile(n, s.chainFile)
+    if (n.onPersist !== null) n.onPersist()
+  }
+  n.onMiningChange = () => repeatEvery(n.settings.mining === "interval" ? Number(n.settings.blockTime) : null, () => { mineTick(n); if (n.onPersist !== null) n.onPersist(); flushSockets() })
+  n.onMiningChange()
+  exitOnSignals()
+  const hub = new SubscriptionHub()
+  n.events = hub
+  // The endpoint calls of a step block the loop, so requests wait for them.
+  if (light !== null) {
+    light.onAdvance = (from, to) => publishAdvance(light, hub, from, to)
+    repeatEvery(1, () => { light.step(); flushSockets() })
+  }
+  const e = s.engine
+  listen(n, { host: s.host, port: s.port, secret: null, maxBody: MAX_BODY, access: { engine: false, development: e === null && isLoopback(s.host), status: isLoopback(s.host), client: null, light } }, "rpc", hub)
+  const m = s.metrics
+  if (m !== null) servePages(m.host, m.port, (h) => metricsPage(n, light, h, isLoopback(m.host)))
+  if (e !== null) listen(n, { host: e.host, port: e.port, secret: e.secret, maxBody: ENGINE_MAX_BODY, access: { engine: true, development: false, status: isLoopback(e.host), client: null, light } }, "engine", hub)
+}
+function startNode(args: readonly string[]): void {
+  const s = readSettings(args)
+  const n = openNode(s.node)
+  if (n === null) stopWith("invalid genesis file")
+  else if (s.genesisHash !== null && bytesToHex(headerHash(n.chain.genesis.block.header)) !== s.genesisHash) stopWith("genesis hash mismatch")
+  else serve(s, n)
+}
+const given = programArguments()
+if (given[0] === "mcp") runMcp(given.slice(1), USAGE + "\n")
+else startNode(given)

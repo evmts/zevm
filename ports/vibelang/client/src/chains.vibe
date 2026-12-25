@@ -1,0 +1,92 @@
+// src/chains.zig ChainMetadata. The CLI defaults and the interpreter use
+// the same registry. The EIP-155 chain id alone never opts in to an override.
+import { CANCUN, PRAGUE, OSAKA, FORK_NAMES } from "./fork.vibe"
+
+export interface ExecutionNetwork {
+  readonly name: string
+  readonly id: bigint
+  readonly symbol: string
+  readonly family: string
+  readonly hardfork: number
+  readonly codeLimit: number
+  readonly initLimit: number
+  readonly gasLimit: bigint
+  readonly blockMs: number
+  readonly coldAddress: number
+  readonly coldSlot: number
+  readonly forbidDelegatedCreate: boolean
+  readonly overrides: number
+  readonly disabled: number
+}
+function networkSpec(name: string, id: bigint, symbol: string, family: string, hardfork: number,
+  codeLimit: number, initLimit: number, gasLimit: bigint, blockMs: number, coldAddress: number, coldSlot: number,
+  forbidDelegatedCreate: boolean, overrides: number, disabled: number): ExecutionNetwork {
+  return { name, id, symbol, family, hardfork, codeLimit, initLimit, gasLimit, blockMs,
+    coldAddress, coldSlot, forbidDelegatedCreate, overrides, disabled }
+}
+export const EXECUTION_NETWORKS: readonly ExecutionNetwork[] = [
+  networkSpec("ethereum", 1n, "ETH", "ethereum_l1", OSAKA, 24_576, 49_152, 36_000_000n, 12_000, 2_600, 2_100, false, 0, 0),
+  networkSpec("base", 8_453n, "ETH", "op_stack", OSAKA, 24_576, 49_152, 150_000_000n, 200, 2_600, 2_100, false, 0, 0),
+  networkSpec("op-mainnet", 10n, "ETH", "op_stack", PRAGUE, 24_576, 49_152, 40_000_000n, 2_000, 2_600, 2_100, false, 5, 0),
+  networkSpec("arbitrum-one", 42_161n, "ETH", "arbitrum_orbit", PRAGUE, 24_576, 49_152, 32_000_000n, 250, 2_600, 2_100, false, 0, 0),
+  networkSpec("arbitrum-nova", 42_170n, "ETH", "arbitrum_orbit", PRAGUE, 24_576, 49_152, 32_000_000n, 250, 2_600, 2_100, false, 0, 0),
+  networkSpec("polygon", 137n, "POL", "custom_l1", OSAKA, 32_768, 49_152, 60_000_000n, 1_000, 2_600, 2_100, false, 0, 1),
+  networkSpec("polygon-amoy", 80_002n, "POL", "custom_l1", OSAKA, 32_768, 49_152, 60_000_000n, 1_000, 2_600, 2_100, false, 0, 1),
+  networkSpec("mantle", 5_000n, "MNT", "op_stack", OSAKA, 24_576, 49_152, 200_000_000_000n, 2_000, 2_600, 2_100, false, 0, 0),
+  networkSpec("mantle-sepolia", 5_003n, "MNT", "op_stack", OSAKA, 24_576, 49_152, 1n << 50n, 2_000, 2_600, 2_100, false, 0, 0),
+  networkSpec("hyperevm", 999n, "HYPE", "custom_l1", CANCUN, 24_576, 49_152, 30_000_000n, 1_000, 2_600, 2_100, false, 28, 0),
+  networkSpec("hyperevm-testnet", 998n, "HYPE", "custom_l1", CANCUN, 24_576, 49_152, 30_000_000n, 1_000, 2_600, 2_100, false, 28, 0),
+  networkSpec("avalanche-fuji", 43_113n, "AVAX", "custom_l1", CANCUN, 24_576, 49_152, 15_000_000n, 1_000, 2_600, 2_100, false, 1, 0),
+  networkSpec("avalanche", 43_114n, "AVAX", "custom_l1", CANCUN, 24_576, 49_152, 15_000_000n, 1_000, 2_600, 2_100, false, 1, 0),
+  networkSpec("flare", 14n, "FLR", "custom_l1", CANCUN, 24_576, 49_152, 15_000_000n, 1_800, 2_600, 2_100, false, 1, 0),
+  networkSpec("bsc", 56n, "BNB", "custom_l1", OSAKA, 24_576, 49_152, 140_000_000n, 450, 2_600, 2_100, false, 6, 0),
+  networkSpec("bsc-chapel", 97n, "BNB", "custom_l1", OSAKA, 24_576, 49_152, 140_000_000n, 450, 2_600, 2_100, false, 6, 0),
+  networkSpec("gnosis", 100n, "xDAI", "custom_l1", OSAKA, 24_576, 49_152, 17_000_000n, 5_000, 2_600, 2_100, false, 0, 0),
+  networkSpec("gnosis-chiado", 10_200n, "xDAI", "custom_l1", OSAKA, 24_576, 49_152, 17_000_000n, 5_000, 2_600, 2_100, false, 0, 0),
+  networkSpec("monad", 143n, "MON", "custom_l1", PRAGUE, 131_072, 262_144, 200_000_000n, 400, 10_100, 8_100, true, 7, 0),
+  networkSpec("monad-testnet", 10_143n, "MON", "custom_l1", PRAGUE, 131_072, 262_144, 200_000_000n, 400, 10_100, 8_100, true, 7, 0),
+  networkSpec("cronos", 25n, "CRO", "custom_l1", PRAGUE, 24_576, 49_152, 60_000_000n, 1_000, 2_600, 2_100, false, 0, 0),
+  networkSpec("cronos-testnet", 338n, "tCRO", "custom_l1", PRAGUE, 24_576, 49_152, 60_000_000n, 1_000, 2_600, 2_100, false, 0, 0),
+  networkSpec("plasma", 9_745n, "XPL", "custom_l1", PRAGUE, 24_576, 49_152, 36_000_000n, 1_000, 2_600, 2_100, false, 0, 0),
+  networkSpec("plasma-testnet", 9_746n, "XPL", "custom_l1", PRAGUE, 24_576, 49_152, 36_000_000n, 1_000, 2_600, 2_100, false, 0, 0),
+  networkSpec("arc", 5_042n, "USDC", "custom_l1", OSAKA, 24_576, 49_152, 30_000_000n, 500, 2_600, 2_100, false, 0, 0),
+  networkSpec("arc-testnet", 5_042_002n, "USDC", "custom_l1", OSAKA, 24_576, 49_152, 30_000_000n, 500, 2_600, 2_100, false, 0, 0),
+  networkSpec("tempo", 4_217n, "USD", "custom_l1", OSAKA, 24_576, 49_152, 500_000_000n, 500, 2_600, 2_100, false, 1, 1),
+  networkSpec("tempo-moderato", 42_431n, "USD", "custom_l1", OSAKA, 24_576, 49_152, 500_000_000n, 500, 2_600, 2_100, false, 1, 1),
+  networkSpec("ink", 57_073n, "ETH", "op_stack", PRAGUE, 24_576, 49_152, 30_000_000n, 1_000, 2_600, 2_100, false, 5, 0),
+  networkSpec("ink-sepolia", 763_373n, "ETH", "op_stack", PRAGUE, 24_576, 49_152, 30_000_000n, 1_000, 2_600, 2_100, false, 5, 0),
+  networkSpec("op-sepolia", 11_155_420n, "ETH", "op_stack", PRAGUE, 24_576, 49_152, 40_000_000n, 2_000, 2_600, 2_100, false, 5, 0),
+  networkSpec("worldchain", 480n, "ETH", "op_stack", PRAGUE, 24_576, 49_152, 100_000_000n, 2_000, 2_600, 2_100, false, 5, 0),
+  networkSpec("worldchain-sepolia", 4_801n, "ETH", "op_stack", PRAGUE, 24_576, 49_152, 100_000_000n, 2_000, 2_600, 2_100, false, 5, 0),
+  networkSpec("xlayer", 196n, "OKB", "op_stack", PRAGUE, 24_576, 49_152, 210_000_000n, 1_000, 2_600, 2_100, false, 5, 0),
+  networkSpec("xlayer-testnet", 1_952n, "OKB", "op_stack", PRAGUE, 24_576, 49_152, 210_000_000n, 1_000, 2_600, 2_100, false, 5, 0)
+]
+const CHAIN_ALIASES = new Map<string, string>([
+  ["eth", "ethereum"], ["mainnet", "ethereum"], ["ethereum-mainnet", "ethereum"],
+  ["op", "op-mainnet"], ["optimism", "op-mainnet"], ["optimism-sepolia", "op-sepolia"],
+  ["arb", "arbitrum-one"], ["arbitrum", "arbitrum-one"], ["matic", "polygon"], ["polygon-pos", "polygon"],
+  ["avax", "avalanche"], ["avalanche-c", "avalanche"], ["fuji", "avalanche-fuji"],
+  ["bnb", "bsc"], ["bnb-chain", "bsc"], ["bsc-mainnet", "bsc"],
+  ["xdai", "gnosis"], ["gnosis-chain", "gnosis"], ["chiado", "gnosis-chiado"],
+  ["hyper", "hyperevm"], ["hyperliquid", "hyperevm"], ["world", "worldchain"],
+  ["world-chain", "worldchain"], ["x-layer", "xlayer"]
+])
+
+export function executionNetwork(raw: string): ExecutionNetwork | null {
+  if (raw.length === 0 || raw.length > 48) return null
+  const s = raw.toLowerCase().replaceAll("_", "-")
+  const canonical = CHAIN_ALIASES.get(s) ?? s
+  return EXECUTION_NETWORKS.find((e) => e.name === canonical) ?? null
+}
+export function executionNetworkById(id: bigint): ExecutionNetwork | null {
+  return EXECUTION_NETWORKS.find((e) => e.id === id) ?? null
+}
+export function chainTable(): string {
+  const lines = ["NAME                 CHAIN_ID    SYMBOL  HARDFORK  MAX_CODE   GAS_LIMIT        COLD_ACC/SLOAD  PRECOMPILES"]
+  for (const x of EXECUTION_NETWORKS) {
+    const row = [x.name.padEnd(20), String(x.id).padEnd(11), x.symbol.padEnd(7), FORK_NAMES[x.hardfork]!.padEnd(9),
+      String(x.codeLimit).padEnd(10), String(x.gasLimit).padEnd(16), String(x.coldAddress) + "/" + String(x.coldSlot).padEnd(10), String(x.overrides)]
+    lines.push(row.join(" "))
+  }
+  return lines.join("\n")
+}

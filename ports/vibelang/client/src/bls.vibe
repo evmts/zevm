@@ -1,0 +1,24 @@
+// Sync-committee signatures through noble's BLS12-381. No arithmetic of our own.
+import { bls12_381 } from "@noble/curves/bls12-381.js"
+import { type PublicPoint, blsPointOrNull, holds } from "./platform.ts"
+
+const ETH2_DST = "BLS_SIG_BLS12381G2_XMD:SHA-256_SSWU_RO_POP_"
+/** Decompressed keys of the committees in use: src/consensus_verifier.zig `SyncCommitteeKeyCache`. */
+const committeeKeys = new WeakMap<readonly Uint8Array[], (PublicPoint | null)[]>()
+function keysOf(committee: readonly Uint8Array[]): (PublicPoint | null)[] {
+  const known = committeeKeys.get(committee)
+  if (known !== undefined) return known
+  const points = committee.map((k) => blsPointOrNull(k))
+  committeeKeys.set(committee, points)
+  return points
+}
+export function participates(bits: Uint8Array, i: number): boolean { return (bits[i >> 3]! >> (i & 7)) % 2 === 1 }
+/** Whether the marked members of `committee` signed `root`; false for an unusable key or signature. */
+export function committeeSigned(committee: readonly Uint8Array[], bits: Uint8Array, root: Uint8Array, signature: Uint8Array): boolean {
+  const signers = keysOf(committee).filter((_k, i) => participates(bits, i))
+  if (signers.length === 0 || signers.includes(null)) return false
+  return holds(() => {
+    const signs = bls12_381.longSignatures
+    return signs.verify(signature, signs.hash(root, ETH2_DST), signs.aggregatePublicKeys(signers as PublicPoint[]))
+  })
+}

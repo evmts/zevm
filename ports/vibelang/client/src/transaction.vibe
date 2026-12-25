@@ -1,0 +1,211 @@
+// EIP-2718 envelopes: src/transaction_encoding.zig.
+import { EMPTY_BYTES, bytesToBig, bigToBytes, concatBytes } from "./bytes.vibe"
+import { keccakBytes, recoverAddress, signDigest, SECP256K1_HALF_N } from "./crypto.vibe"
+import { rlpEncodeList, rlpEncodeBytes, rlpEncodeBig, rlpDecode, rlpAsBig, rlpAsBytes, rlpAsFixed, rlpAsList, RlpError, type RlpItem } from "./rlp.vibe"
+import { toBig } from "./platform.ts"
+
+export const TX_LEGACY = 0
+export const TX_ACCESS_LIST = 1
+export const TX_DYNAMIC_FEE = 2
+export const TX_BLOB = 3
+export const TX_SET_CODE = 4
+export const MAX_BLOBS_PER_TRANSACTION = 6
+
+export interface AccessEntry { readonly address: bigint; readonly slots: readonly bigint[] }
+export interface Authorization {
+  readonly chainId: bigint
+  readonly address: bigint
+  readonly nonce: bigint
+  readonly parity: bigint
+  readonly r: bigint
+  readonly s: bigint
+}
+export interface Transaction {
+  readonly type: number
+  /** Null for a legacy transaction without replay protection. */
+  readonly chainId: bigint | null
+  readonly nonce: bigint
+  readonly gasPrice: bigint
+  readonly maxFee: bigint
+  readonly maxPriorityFee: bigint
+  readonly gasLimit: bigint
+  readonly to: bigint | null
+  readonly value: bigint
+  readonly data: Uint8Array
+  readonly accessList: readonly AccessEntry[]
+  readonly maxBlobFee: bigint
+  readonly blobHashes: readonly bigint[]
+  readonly authorizations: readonly Authorization[]
+  readonly parity: number
+  readonly r: bigint
+  readonly s: bigint
+  readonly v: bigint
+}
+/** Only the development signer sets managed. Wire transactions never inherit it. */
+export interface SignedTransaction { readonly managed?: boolean; readonly tx: Transaction; readonly raw: Uint8Array; readonly hash: Uint8Array; readonly sender: bigint }
+
+export error TransactionError { reason: string }
+
+export const BLANK_TRANSACTION: Transaction = {
+  type: TX_LEGACY, chainId: null, nonce: 0n, gasPrice: 0n, maxFee: 0n, maxPriorityFee: 0n, gasLimit: 0n, to: null, value: 0n,
+  data: EMPTY_BYTES, accessList: [], maxBlobFee: 0n, blobHashes: [], authorizations: [], parity: 0, r: 0n, s: 0n, v: 0n
+}
+
+effect function decodeTo(item: RlpItem | undefined): (bigint | null)!RlpError {
+  const b = try rlpAsBytes(item)
+  if (b.length === 0) return null
+  if (b.length !== 20) throw new RlpError({ reason: "InvalidAddress" })
+  return bytesToBig(b)
+}
+effect function decodeAccessList(item: RlpItem | undefined): AccessEntry[]!RlpError {
+  const list = try rlpAsList(item)
+  const out: AccessEntry[] = []
+  for (const e of list) {
+    const pair = try rlpAsList(e)
+    if (pair.length !== 2) throw new RlpError({ reason: "InvalidAccessList" })
+    const address = bytesToBig(try rlpAsFixed(pair[0], 20))
+    const keys = try rlpAsList(pair[1])
+    const slots: bigint[] = []
+    for (const k of keys) {
+      const slot = try rlpAsFixed(k, 32)
+      slots.push(bytesToBig(slot))
+    }
+    out.push({ address, slots })
+  }
+  return out
+}
+effect function decodeAuthorizations(item: RlpItem | undefined): Authorization[]!RlpError {
+  const list = try rlpAsList(item)
+  const out: Authorization[] = []
+  for (const e of list) {
+    const f = try rlpAsList(e)
+    if (f.length !== 6) throw new RlpError({ reason: "InvalidAuthorization" })
+    const chainId = try rlpAsBig(f[0], 32)
+    const address = bytesToBig(try rlpAsFixed(f[1], 20))
+    const nonce = try rlpAsBig(f[2], 8)
+    const parity = try rlpAsBig(f[3], 1)
+    const r = try rlpAsBig(f[4], 32)
+    const s = try rlpAsBig(f[5], 32)
+    out.push({ chainId, address, nonce, parity, r, s })
+  }
+  return out
+}
+
+effect function decodeLegacy(f: RlpItem[]): Transaction!RlpError {
+  if (f.length !== 9) throw new RlpError({ reason: f.length < 9 ? "InputTooShort" : "InvalidLength" })
+  const nonce = try rlpAsBig(f[0], 8)
+  const gasPrice = try rlpAsBig(f[1], 32)
+  const gasLimit = try rlpAsBig(f[2], 8)
+  const to = try decodeTo(f[3])
+  const value = try rlpAsBig(f[4], 32)
+  const data = try rlpAsBytes(f[5])
+  const v = try rlpAsBig(f[6], 32)
+  const r = try rlpAsBig(f[7], 32)
+  const s = try rlpAsBig(f[8], 32)
+  let chainId: bigint | null = null
+  let parity = 0
+  if (v === 27n || v === 28n) parity = Number(v) - 27
+  else if (v >= 35n) { chainId = (v - 35n) >> 1n; parity = Number((v - 35n) & 1n) }
+  else throw new RlpError({ reason: "InvalidSignatureV" })
+  return { ...BLANK_TRANSACTION, chainId, nonce, gasPrice, maxFee: gasPrice, maxPriorityFee: gasPrice, gasLimit, to, value, data, parity, r, s, v }
+}
+
+effect function decodeTyped(type: number, f: RlpItem[]): Transaction!RlpError {
+  const want = type === TX_ACCESS_LIST ? 11 : type === TX_DYNAMIC_FEE ? 12 : type === TX_BLOB ? 14 : 13
+  if (f.length !== want) throw new RlpError({ reason: f.length < want ? "InputTooShort" : "InvalidLength" })
+  let i = 0
+  const chainId = try rlpAsBig(f[i++], type === TX_SET_CODE ? 32 : 8)
+  const nonce = try rlpAsBig(f[i++], 8)
+  let maxPriorityFee = 0n
+  let maxFee = 0n
+  if (type === TX_ACCESS_LIST) { maxFee = try rlpAsBig(f[i++], 32); maxPriorityFee = maxFee }
+  else { maxPriorityFee = try rlpAsBig(f[i++], 32); maxFee = try rlpAsBig(f[i++], 32) }
+  const gasLimit = try rlpAsBig(f[i++], 8)
+  const to = try decodeTo(f[i++])
+  const value = try rlpAsBig(f[i++], 32)
+  const data = try rlpAsBytes(f[i++])
+  const accessList = try decodeAccessList(f[i++])
+  let maxBlobFee = 0n
+  const blobHashes: bigint[] = []
+  let authorizations: Authorization[] = []
+  if (type === TX_BLOB) {
+    maxBlobFee = try rlpAsBig(f[i++], 32)
+    const hashes = try rlpAsList(f[i++])
+    for (const h of hashes) {
+      const hash = try rlpAsFixed(h, 32)
+      blobHashes.push(bytesToBig(hash))
+    }
+  }
+  if (type === TX_SET_CODE) authorizations = try decodeAuthorizations(f[i++])
+  if ((type === TX_BLOB || type === TX_SET_CODE) && to === null) throw new RlpError({ reason: "ContractCreationNotAllowed" })
+  const v = try rlpAsBig(f[i++], 32)
+  const r = try rlpAsBig(f[i++], 32)
+  const s = try rlpAsBig(f[i++], 32)
+  if (v > 1n) throw new RlpError({ reason: "InvalidSignatureV" })
+  return { type, chainId, nonce, gasPrice: maxFee, maxFee, maxPriorityFee, gasLimit, to, value, data, accessList, maxBlobFee, blobHashes, authorizations, parity: Number(v), r, s, v }
+}
+
+/** Decodes a canonical envelope without recovering its sender. */
+export effect function decodeTransaction(raw: Uint8Array): Transaction!RlpError {
+  if (raw.length === 0) throw new RlpError({ reason: "EmptyTransaction" })
+  const first = raw[0]!
+  if (first >= 0xc0) {
+    const item = try rlpDecode(raw)
+    const fields = try rlpAsList(item)
+    return try decodeLegacy(fields)
+  }
+  if (first < 1 || first > 4) throw new RlpError({ reason: "InvalidTransactionType" })
+  const item = try rlpDecode(raw.subarray(1))
+  const fields = try rlpAsList(item)
+  return try decodeTyped(first, fields)
+}
+
+function rlpTo(to: bigint | null): Uint8Array { return rlpEncodeBytes(to === null ? EMPTY_BYTES : bigToBytes(to, 20)) }
+export function encodeAccessList(l: readonly AccessEntry[]): Uint8Array {
+  return rlpEncodeList(l.map((e) => rlpEncodeList([rlpEncodeBytes(bigToBytes(e.address, 20)), rlpEncodeList(e.slots.map((s) => rlpEncodeBytes(bigToBytes(s, 32))))])))
+}
+function encodeAuthorizations(l: readonly Authorization[]): Uint8Array {
+  return rlpEncodeList(l.map((a) => rlpEncodeList([rlpEncodeBig(a.chainId), rlpEncodeBytes(bigToBytes(a.address, 20)), rlpEncodeBig(a.nonce), rlpEncodeBig(a.parity), rlpEncodeBig(a.r), rlpEncodeBig(a.s)])))
+}
+function payloadFields(tx: Transaction): Uint8Array[] {
+  const tail = [rlpEncodeBig(tx.gasLimit), rlpTo(tx.to), rlpEncodeBig(tx.value), rlpEncodeBytes(tx.data)]
+  if (tx.type === TX_LEGACY) return [rlpEncodeBig(tx.nonce), rlpEncodeBig(tx.gasPrice), ...tail]
+  const chain = rlpEncodeBig(tx.chainId === null ? 0n : tx.chainId)
+  const fees = tx.type === TX_ACCESS_LIST ? [rlpEncodeBig(tx.gasPrice)] : [rlpEncodeBig(tx.maxPriorityFee), rlpEncodeBig(tx.maxFee)]
+  const out = [chain, rlpEncodeBig(tx.nonce), ...fees, ...tail, encodeAccessList(tx.accessList)]
+  if (tx.type === TX_BLOB) out.push(rlpEncodeBig(tx.maxBlobFee), rlpEncodeList(tx.blobHashes.map((h) => rlpEncodeBytes(bigToBytes(h, 32)))))
+  if (tx.type === TX_SET_CODE) out.push(encodeAuthorizations(tx.authorizations))
+  return out
+}
+function withType(type: number, body: Uint8Array): Uint8Array { return type === TX_LEGACY ? body : concatBytes([new Uint8Array([type]), body]) }
+
+export function signingDigest(tx: Transaction): Uint8Array {
+  const f = payloadFields(tx)
+  if (tx.type === TX_LEGACY && tx.chainId !== null) f.push(rlpEncodeBig(tx.chainId), rlpEncodeBig(0n), rlpEncodeBig(0n))
+  return keccakBytes(withType(tx.type, rlpEncodeList(f)))
+}
+export function encodeTransaction(tx: Transaction): Uint8Array {
+  return withType(tx.type, rlpEncodeList([...payloadFields(tx), rlpEncodeBig(tx.v), rlpEncodeBig(tx.r), rlpEncodeBig(tx.s)]))
+}
+export function signTransaction(tx: Transaction, privateKey: bigint): Transaction {
+  const sig = signDigest(signingDigest(tx), privateKey)
+  const parity = toBig(sig.parity)
+  const v = tx.type !== TX_LEGACY ? parity : tx.chainId === null ? 27n + parity : 35n + 2n * tx.chainId + parity
+  return { ...tx, parity: sig.parity, v, r: sig.r, s: sig.s }
+}
+
+/** Decodes an envelope and recovers its sender (EIP-2: low s from Homestead). */
+export effect function decodeSigned(raw: Uint8Array, lowS: boolean): SignedTransaction!(RlpError | TransactionError) {
+  const tx = try decodeTransaction(raw)
+  if (lowS && tx.s > SECP256K1_HALF_N) throw new TransactionError({ reason: "InvalidSignature" })
+  const sender = recoverAddress(signingDigest(tx), tx.parity, tx.r, tx.s)
+  if (sender === null) throw new TransactionError({ reason: "InvalidSignature" })
+  return { tx, raw, hash: keccakBytes(raw), sender }
+}
+
+/** EIP-7702 authority, or null when the signature does not recover. */
+export function recoverAuthority(a: Authorization): bigint | null {
+  if (a.s > SECP256K1_HALF_N || a.parity > 1n) return null
+  const body = rlpEncodeList([rlpEncodeBig(a.chainId), rlpEncodeBytes(bigToBytes(a.address, 20)), rlpEncodeBig(a.nonce)])
+  return recoverAddress(keccakBytes(concatBytes([new Uint8Array([5]), body])), Number(a.parity), a.r, a.s)
+}
