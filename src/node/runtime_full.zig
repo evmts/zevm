@@ -28,6 +28,7 @@ const state_manager = if (enabled) @import("state-manager") else struct {};
 const parallel_exec = if (enabled) @import("parallel_exec.zig") else struct {};
 pub const queries = if (enabled) @import("runtime_full_queries.zig") else struct {};
 pub const state_backend = if (enabled) @import("../fullnode/state_backend.zig") else struct {};
+const identity = @import("runtime_full_identity.zig");
 
 pub const AttachOptions = struct {
     cache_mb: u32 = 2048,
@@ -154,6 +155,7 @@ pub fn attach(rt: *runtime_mod.NodeRuntime, datadir: []const u8, options: Attach
     if (is_fresh) {
         try seedGenesisFromRuntime(rt, host);
     } else {
+        try identity.verify(rt, host);
         // Cold reopen in O(1): drop in-memory genesis overlay, restore head
         // metadata/header from DiskChainStore, and attach disk directly.
         rt.state.resetOverlay();
@@ -458,13 +460,18 @@ pub fn promoteEngineHead(
     else
         host.node.chain.finalized;
 
+    // Payloads staged between two forkchoices can finalize more blocks than
+    // startup replays. Then write head, state and finality in that order: a
+    // stop after any of the three batches leaves a datadir that opens.
+    const new_head = chain_store.BlockPointer{ .number = head_number, .hash = head_hash };
+    const state_first = try rewind.finalityNeedsState(host, head_hash, next_finalized);
     try host.node.chain.promoteCanonicalChain(
         rev_new.items,
         disconnected.items,
         if (previous_head_hash != null) old_canonical_max else null,
-        .{ .number = head_number, .hash = head_hash },
+        new_head,
         next_safe,
-        next_finalized,
+        if (state_first) null else next_finalized,
         false,
     );
 
@@ -472,10 +479,31 @@ pub fn promoteEngineHead(
     host.node.head_number = head_number;
     rt.state.resetOverlay();
     host.node.attachStateManager(&rt.state, head_hash);
+    // Once promotion committed, both in-memory views must follow the disk
+    // head even when the next batch fails. Retrying that head completes it.
+    if (state_first) {
+        try host.node.flat.flushTo(next_finalized.?.hash, false);
+        try host.node.chain.setForkchoice(new_head, next_safe, next_finalized, false);
+        log.info(.rpc, "fullnode_finality_recorded_after_state finalized={} head={}", .{
+            next_finalized.?.number,
+            head_number,
+        });
+    }
     if (host.node.flat.layers.count() >= host.node.options.max_unpersisted_layers) {
         try host.node.flushRetainingWindow(false);
     }
     pruneRamBlocks(rt, host);
+}
+
+/// A repeated forkchoice can advance finality without moving the head.
+pub fn prepareCurrentFinality(rt: *runtime_mod.NodeRuntime, finality: PromoteFinality) !void {
+    if (comptime !enabled) return;
+    const host = rt.full orelse return;
+    if (!finality.apply) return;
+    const fin = resolveBlockPointer(rt, host, finality.finalized_hash) orelse return;
+    if (try rewind.finalityNeedsState(host, host.node.head_hash, fin)) {
+        try host.node.flat.flushTo(fin.hash, false);
+    }
 }
 
 pub const rewind = @import("runtime_full_rewind.zig");
@@ -831,6 +859,7 @@ fn resolveBlockPointer(
 }
 
 fn seedGenesisFromRuntime(rt: *runtime_mod.NodeRuntime, host: *FullNodeHost) !void {
+    try identity.record(rt, host);
     const genesis_block = (try rt.blockchain.getBlockByNumber(0)) orelse return error.MissingGenesisBlock;
     const header_rlp = try primitives.BlockHeader.rlpEncode(&genesis_block.header, rt.allocator);
     defer rt.allocator.free(header_rlp);

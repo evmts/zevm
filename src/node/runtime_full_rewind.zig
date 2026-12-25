@@ -17,6 +17,7 @@ const runtime_full = @import("runtime_full.zig");
 
 const block_builder = if (runtime_full.enabled) @import("../block_builder.zig") else struct {};
 const chain_import = if (runtime_full.enabled) @import("../chain_import.zig") else struct {};
+const chain_store = if (runtime_full.enabled) @import("../chainstore/disk_chain_store.zig") else struct {};
 
 /// Forkchoice metadata can survive a crash ahead of the most recent state
 /// batch. Recover just that canonical gap, without letting a public request
@@ -66,6 +67,26 @@ pub fn recoverFinalizedLayers(rt: *runtime_mod.NodeRuntime) !void {
         try rt.replayBlockIntoFlatLayer(block, block.header.requests_hash);
     }
     try runtime_full.finishRecoveredBatch(rt);
+}
+
+/// The writer's half of the limit above: true when startup would refuse to
+/// replay up to `finalized`, so its state must be on disk before the pointer.
+/// Persisting that state evicts every branch not built on it. A `head_hash`
+/// on such a branch is refused here, before anything is written.
+pub fn finalityNeedsState(
+    host: *const runtime_full.FullNodeHost,
+    head_hash: [32]u8,
+    finalized: ?chain_store.BlockPointer,
+) error{FinalizedRewindForbidden}!bool {
+    if (comptime !runtime_full.enabled) return false;
+    const fin = finalized orelse return false;
+    const node = &host.node;
+    if (fin.number -| node.flat.persistedMarker().number <= node.options.max_unpersisted_layers) return false;
+    var cursor = node.flat.layers.layers.get(head_hash);
+    while (cursor) |layer| : (cursor = layer.parent_ptr) {
+        if (std.mem.eql(u8, &layer.block_hash, &fin.hash)) return true;
+    }
+    return error.FinalizedRewindForbidden;
 }
 
 /// Deterministic fault points for tests. Production builds never read this.
