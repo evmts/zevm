@@ -27,6 +27,47 @@ try {
 
 The loader prefers an explicitly configured `ZEVM_NATIVE_PATH`, then a matching platform package, then the locally built addon. It rejects addons without execution bindings. The existing `LightClient` wrapper remains available independently.
 
+## Save a test setup and branch it in Node.js
+
+Prepare a local account once. Save the fixture for another test process, or call `branch()` to get a second node immediately. Each node owns its state. Run this example as `node setup.mjs` in a directory without an existing `setup.json`.
+
+```js
+import { NativeNode } from '@evmts/zevm'
+import { readFileSync, writeFileSync } from 'node:fs'
+import assert from 'node:assert/strict'
+
+function rpc(node, method, params) {
+  const reply = JSON.parse(node.rpc(JSON.stringify({ jsonrpc: '2.0', id: 1, method, params })))
+  if (reply.error) throw new Error(reply.error.message)
+  return reply.result
+}
+
+const address = '0x0000000000000000000000000000000000001234'
+const setup = new NativeNode({ chainId: 31337, hardfork: 'cancun' })
+let branch, reopened
+try {
+  rpc(setup, 'anvil_setBalance', [address, '0x2a'])
+  writeFileSync('setup.json', setup.exportDevState(), { flag: 'wx', mode: 0o600 })
+
+  branch = setup.branch()
+  rpc(branch, 'anvil_setBalance', [address, '0x1'])
+  reopened = NativeNode.fromDevState(readFileSync('setup.json', 'utf8'))
+
+  const balance = node => rpc(node, 'eth_getBalance', [address, 'latest'])
+  assert.equal(balance(branch), '0x1')
+  assert.equal(balance(setup), '0x2a')
+  assert.equal(balance(reopened), '0x2a')
+} finally {
+  branch?.close()
+  reopened?.close()
+  setup.close()
+}
+```
+
+Both `branch()` and `NativeNode.fromDevState(text)` start at **block zero**. They restore the accounts returned by `zevm_dumpState` (balances, nonces, code and storage), chain ID, active hardfork and post-quantum flags. Blocks, receipts, logs, time overrides, mining settings, impersonation and snapshot IDs are omitted. Use `evm_snapshot` and `evm_revert` for rollback on the original node.
+
+Use an in-memory `NativeNode` with automatic mining and an empty transaction pool. The supported options are `chainId`, `hardfork` and `postQuantum`. Forked nodes and disk-backed clients cannot export fixtures. Keep the SDK and native addon on the same version that wrote the file. The 8 MiB limit applies to the exact UTF-8 string, so save it without reformatting. The checksum detects accidental changes. Only load trusted fixtures and treat the account data and contract storage as private.
+
 ## Browser execution
 
 ```js
