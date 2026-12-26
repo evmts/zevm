@@ -330,7 +330,13 @@ pub fn handleSendTransaction(
     if (balance < total_cost) return TxSubmissionError.InsufficientBalance;
 
     if (rt.managedPrivateKey(request.from)) |private_key| {
-        tx = tx_encoding.signLegacyTransaction(allocator, tx, private_key, rt.chain_id) catch return TxSubmissionError.SigningFailed;
+        tx = tx_encoding.signLegacyTransactionForFork(
+            allocator,
+            tx,
+            private_key,
+            rt.chain_id,
+            hardfork,
+        ) catch return TxSubmissionError.SigningFailed;
     }
 
     const raw = tx_encoding.encodeLegacyTransactionEnvelope(allocator, tx) catch return TxSubmissionError.SigningFailed;
@@ -406,7 +412,13 @@ pub fn handleSignTransaction(
     try tx_processor.validateTransactionGasLimit(tx.gas_limit, hardfork);
     if (intrinsic > tx.gas_limit) return TxSubmissionError.IntrinsicGasExceedsLimit;
 
-    const signed = tx_encoding.signLegacyTransaction(allocator, tx, private_key, rt.chain_id) catch return TxSubmissionError.SigningFailed;
+    const signed = tx_encoding.signLegacyTransactionForFork(
+        allocator,
+        tx,
+        private_key,
+        rt.chain_id,
+        hardfork,
+    ) catch return TxSubmissionError.SigningFailed;
     const raw = tx_encoding.encodeLegacyTransactionEnvelope(allocator, signed) catch return TxSubmissionError.SigningFailed;
     defer allocator.free(raw);
 

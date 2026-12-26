@@ -1374,9 +1374,9 @@ Its default artifact output path (`.ops/release-metadata/$RELEASE_IDENTIFIER/`) 
 If you want a pinned source build without running the full runbook automation:
 
 1. Open the selected release on [ZEVM release metadata](https://github.com/evmts/zevm/releases) and fetch both `release-tuple.json` and `light-default-checkpoints.json` for the same `releaseIdentifier`.
-2. Check out `zevm` to the pinned `zevmGitRevision`, then run `bash tools/checkout-native.sh`. At that revision, `native-dependencies.json` pins `voltaireGitRevision` and `guillotineMiniGitRevision`, and the script moves `.deps/` to those commits.
+2. Check out `zevm` to the pinned `zevmGitRevision`, then run `bash tools/checkout-native.sh`. At that revision, `native-dependencies.json` pins `voltaireGitRevision`, `guillotineGitRevision`, and `guillotineMiniGitRevision`, and the script moves `.deps/` to those commits.
 3. Confirm local Zig matches tuple `zigVersion` with `zig version`.
-4. Run `zig build dependency-preflight -- --voltaire-revision "$VOLTAIRE_REVISION" --guillotine-mini-revision "$GUILLOTINE_MINI_REVISION" --zig-version "$PINNED_ZIG_VERSION"`.
+4. Run `zig build dependency-preflight -- --voltaire-revision "$VOLTAIRE_REVISION" --guillotine-revision "$GUILLOTINE_REVISION" --guillotine-mini-revision "$GUILLOTINE_MINI_REVISION" --zig-version "$PINNED_ZIG_VERSION"`.
 5. Keep `light-default-checkpoints.json` available for [Run Light Mode](./run-light-mode#2-choose-startup-checkpoint-input) checkpoint selection.
 
 For canonical public reproducibility claims, do not stop at tuple pinning alone; complete the full [Release Metadata Runbook](../reference/release-metadata-runbook).
@@ -1431,7 +1431,7 @@ Multi-platform releases should run those commands in an OS/architecture matrix. 
 
 - In this docs site, **phase 1** refers to the current public CLI/RPC contract: two CLI `--mode` selectors (`trusted` for Ethereum Full Nodes and Local Dev/Fork Nodes, and `light` for the Trustless Light Client), JSON-RPC over HTTP and WebSocket on one port (no built-in TLS/auth), an optional HS256 JWT-authenticated Engine API listener (`--engine-port`), and an optional loopback observability server (`--metrics-port`).
 - `build.zig.zon` resolves `voltaire` and `guillotine-mini` from `.deps/`; `native-dependencies.json` holds the pinned commits that CI and `release-tuple.json` use.
-- Align `zevm`, `voltaire`, and `guillotine-mini` revisions through release tuple metadata before making reproducibility claims.
+- Align `zevm`, `voltaire`, `guillotine`, and `guillotine-mini` revisions through release tuple metadata before making reproducibility claims.
 - For canonical release-metadata reproducibility, follow [Release Metadata Runbook](../reference/release-metadata-runbook) end-to-end.
 - If the selected `releaseIdentifier` does not publish valid `release-tuple.json` and `light-default-checkpoints.json`, treat it as an unpublished source-build boundary in this workflow.
 - Phase-1 limitation: ZEVM does not expose `releaseIdentifier` via runtime JSON-RPC or CLI; keep operator provenance records for release/build identity.
@@ -3059,11 +3059,11 @@ When a GitHub release is published, CI validates the release metadata publicatio
 - both assets use the published release tag as `releaseIdentifier`
 - `release-tuple.json.zevmGitRevision` equals the checked-out release tag commit
 - tuple dependency revisions are 40-hex commit identifiers
-- `zig build dependency-preflight` confirms that the `.deps/voltaire` and `.deps/guillotine-mini` checkouts from `tools/checkout-native.sh` are at the exact tuple revisions
+- `zig build dependency-preflight` confirms that the `.deps/voltaire`, `.deps/guillotine`, and `.deps/guillotine-mini` checkouts from `tools/checkout-native.sh` are at the exact tuple revisions
 - Zig is installed at the exact tuple `zigVersion`
 - `zig build verify` and `zig build qualification-check -- --require-covered` pass against the materialized tuple
 - `bun tools/hive_rpc_compat_smoke.js` passes against the materialized tuple
-- default light-mode checkpoints are 32-byte `0x` hashes for `mainnet`, `sepolia`, and `holesky`
+- default light-mode checkpoints are 32-byte `0x` hashes for `mainnet`, `sepolia`, `holesky`, and `hoodi`
 
 If any item fails, the release metadata is invalid for canonical reproducibility claims.
 
@@ -6432,7 +6432,7 @@ Release identifier contract:
 `RELEASE_IDENTIFIER` must exactly match the GitHub release entry that publishes both files.
 Inside those files, `.releaseIdentifier` must exactly equal `RELEASE_IDENTIFIER`.
 Do not mix tuple/checkpoint files from different release identifiers.
-Run the checkout steps below from the directory that contains the `zevm/` checkout. Voltaire and Guillotine Mini are fetched into `zevm/.deps/` (`.deps/voltaire`, `.deps/guillotine-mini`), which `build.zig.zon` resolves by path.
+Run the checkout steps below from the directory that contains the `zevm/` checkout. Voltaire, Guillotine, and Guillotine Mini are fetched into `zevm/.deps/` (`.deps/voltaire`, `.deps/guillotine`, `.deps/guillotine-mini`).
 
 ### Deterministic Publication And Supersession Policy
 
@@ -6462,7 +6462,7 @@ Supersession-note field constraints:
 Use one operator workspace for fetched artifacts:
 
 ```bash
-ARTIFACT_DIR=.ops/release-metadata/"$RELEASE_IDENTIFIER"
+ARTIFACT_DIR="$PWD/.ops/release-metadata/$RELEASE_IDENTIFIER"
 mkdir -p "$ARTIFACT_DIR"
 ```
 
@@ -6524,7 +6524,7 @@ Before asserting canonical release-metadata reproducibility for a selected `RELE
 - publication-time validation gate passed: release asset listing shows exactly one `release-tuple.json` and one `light-default-checkpoints.json` for that identifier (no missing or duplicate required filenames)
 - both required artifacts are published and fetched from that exact identifier: `release-tuple.json` and `light-default-checkpoints.json`
 - both artifacts pass schema/version checks and `.releaseIdentifier` equality checks for that same identifier
-- local checkouts/toolchain match tuple pins exactly (`zevmGitRevision`, `voltaireGitRevision`, `guillotineMiniGitRevision`, `zigVersion`)
+- local checkouts/toolchain match tuple pins exactly (`zevmGitRevision`, `voltaireGitRevision`, `guillotineGitRevision`, `guillotineMiniGitRevision`, `zigVersion`)
 - operator manifest records artifact paths and `sha256` hashes for both files
 - runtime baked-default audit (when used) confirms `checkpointSource = "default"` and `lastCheckpoint == .defaults[NETWORK]` from the selected identifier's `light-default-checkpoints.json`
 
@@ -6544,6 +6544,7 @@ Validate `release-tuple.json` contract fields and values:
 jq -e --arg rid "$RELEASE_IDENTIFIER" '
   (type == "object")
   and ((keys | sort) == [
+    "guillotineGitRevision",
     "guillotineMiniGitRevision",
     "releaseIdentifier",
     "schemaVersion",
@@ -6555,35 +6556,43 @@ jq -e --arg rid "$RELEASE_IDENTIFIER" '
   and (.releaseIdentifier == $rid)
   and (.zevmGitRevision | test("^[0-9a-fA-F]{40}$"))
   and (.voltaireGitRevision | test("^[0-9a-fA-F]{40}$"))
+  and (.guillotineGitRevision | test("^[0-9a-fA-F]{40}$"))
   and (.guillotineMiniGitRevision | test("^[0-9a-fA-F]{40}$"))
   and (.zigVersion | type == "string" and length > 0)
 ' "$ARTIFACT_DIR/release-tuple.json" > /dev/null
 ```
 
-Validate `light-default-checkpoints.json` contract fields and values:
+Read the checkpoint constants at the release revision. The `zevm/` checkout must contain that revision, but it can stay on its current branch during this check.
 
 ```bash
-EXPECTED_MAINNET="0x$(sed -n 's/^pub const mainnet_hex = "\(.*\)";$/\1/p' src/light_default_checkpoints.zig)"
-EXPECTED_SEPOLIA="0x$(sed -n 's/^pub const sepolia_hex = "\(.*\)";$/\1/p' src/light_default_checkpoints.zig)"
-EXPECTED_HOLESKY="0x$(sed -n 's/^pub const holesky_hex = "\(.*\)";$/\1/p' src/light_default_checkpoints.zig)"
+ZEVM_REVISION="$(jq -er '.zevmGitRevision' "$ARTIFACT_DIR/release-tuple.json")"
+CHECKPOINT_SOURCE="$(cd zevm && jj --no-pager --ignore-working-copy file show -r "$ZEVM_REVISION" src/light_default_checkpoints.zig)"
+
+EXPECTED_MAINNET="0x$(sed -n 's/^pub const mainnet_hex = "\(.*\)";$/\1/p' <<< "$CHECKPOINT_SOURCE")"
+EXPECTED_SEPOLIA="0x$(sed -n 's/^pub const sepolia_hex = "\(.*\)";$/\1/p' <<< "$CHECKPOINT_SOURCE")"
+EXPECTED_HOLESKY="0x$(sed -n 's/^pub const holesky_hex = "\(.*\)";$/\1/p' <<< "$CHECKPOINT_SOURCE")"
+EXPECTED_HOODI="0x$(sed -n 's/^pub const hoodi_hex = "\(.*\)";$/\1/p' <<< "$CHECKPOINT_SOURCE")"
 
 jq -e \
   --arg rid "$RELEASE_IDENTIFIER" \
   --arg expected_mainnet "$EXPECTED_MAINNET" \
   --arg expected_sepolia "$EXPECTED_SEPOLIA" \
-  --arg expected_holesky "$EXPECTED_HOLESKY" '
+  --arg expected_holesky "$EXPECTED_HOLESKY" \
+  --arg expected_hoodi "$EXPECTED_HOODI" '
   (type == "object")
   and ((keys | sort) == ["defaults", "releaseIdentifier", "schemaVersion"])
   and (.schemaVersion == "zevm-light-default-checkpoints.v1")
   and (.releaseIdentifier == $rid)
   and (.defaults | type == "object")
-  and ((.defaults | keys | sort) == ["holesky", "mainnet", "sepolia"])
+  and ((.defaults | keys | sort) == ["holesky", "hoodi", "mainnet", "sepolia"])
   and (.defaults.mainnet | test("^0x[0-9a-fA-F]{64}$"))
   and (.defaults.sepolia | test("^0x[0-9a-fA-F]{64}$"))
   and (.defaults.holesky | test("^0x[0-9a-fA-F]{64}$"))
+  and (.defaults.hoodi | test("^0x[0-9a-fA-F]{64}$"))
   and (.defaults.mainnet == $expected_mainnet)
   and (.defaults.sepolia == $expected_sepolia)
   and (.defaults.holesky == $expected_holesky)
+  and (.defaults.hoodi == $expected_hoodi)
 ' "$ARTIFACT_DIR/light-default-checkpoints.json" > /dev/null
 ```
 
@@ -6591,7 +6600,7 @@ Quick schema reference for `light-default-checkpoints.json`:
 
 - `schemaVersion` (`string`): must be `zevm-light-default-checkpoints.v1`
 - `releaseIdentifier` (`string`): must equal the selected `RELEASE_IDENTIFIER`
-- `defaults` (`object`): required network map with exactly `mainnet`, `sepolia`, `holesky`; each value is a `0x`-prefixed 32-byte hex checkpoint (`^0x[0-9a-fA-F]{64}$`)
+- `defaults` (`object`): required network map with exactly `mainnet`, `sepolia`, `holesky`, `hoodi`; each value is a `0x`-prefixed 32-byte hex checkpoint (`^0x[0-9a-fA-F]{64}$`)
 
 Sample payload:
 
@@ -6600,9 +6609,10 @@ Sample payload:
   "schemaVersion": "zevm-light-default-checkpoints.v1",
   "releaseIdentifier": "vX.Y.Z",
   "defaults": {
-    "mainnet": "0x9b41a80f58c52068a00e8535b8d6704769c7577a5fd506af5e0c018687991d55",
-    "sepolia": "0x4065c2509eaa15dbe60e1f80cff5205a532aa95aaa1d73c1c286f7f8535555d4",
-    "holesky": "0xe1f575f0b691404fe82cce68a09c2c98af197816de14ce53c0fe9f9bd02d2399"
+    "mainnet": "0x33999601073fab82073b4f847272d76c57bdc8dbf98c5aefa9dcfcd10fa63281",
+    "sepolia": "0xf5b28e298dd501661fed8a0146d95a4394547d36540ae26d4d2c476c274cccb8",
+    "holesky": "0xe1f575f0b691404fe82cce68a09c2c98af197816de14ce53c0fe9f9bd02d2399",
+    "hoodi": "0xf7c6d77e0dd1457a1b849574cc3c50a186e4ab9d0d9abdec30beda7625d04d7f"
   }
 }
 ```
@@ -6614,6 +6624,7 @@ Operator interpretation of `defaults` entries:
 - `defaults.mainnet`: release-specific baked default checkpoint for `mainnet`, used when checkpoint precedence falls to `default`
 - `defaults.sepolia`: release-specific baked default checkpoint for `sepolia`, used when checkpoint precedence falls to `default`
 - `defaults.holesky`: release-specific baked default checkpoint for `holesky`, used when checkpoint precedence falls to `default`
+- `defaults.hoodi`: release-specific baked default checkpoint for `hoodi`, used when checkpoint precedence falls to `default`
 
 ## 4. Check Out Pinned Revisions And Zig Version
 
@@ -6622,6 +6633,7 @@ Extract the pinned tuple:
 ```bash
 ZEVM_REVISION="$(jq -r '.zevmGitRevision' "$ARTIFACT_DIR/release-tuple.json")"
 VOLTAIRE_REVISION="$(jq -r '.voltaireGitRevision' "$ARTIFACT_DIR/release-tuple.json")"
+GUILLOTINE_REVISION="$(jq -r '.guillotineGitRevision' "$ARTIFACT_DIR/release-tuple.json")"
 GUILLOTINE_MINI_REVISION="$(jq -r '.guillotineMiniGitRevision' "$ARTIFACT_DIR/release-tuple.json")"
 PINNED_ZIG_VERSION="$(jq -r '.zigVersion' "$ARTIFACT_DIR/release-tuple.json")"
 ```
@@ -6633,7 +6645,7 @@ Materialize the ZEVM checkout and its pinned native dependencies:
 bash zevm/tools/checkout-native.sh
 ```
 
-`tools/checkout-native.sh` clones `.deps/voltaire` and `.deps/guillotine-mini` with `jj` at the commits in `native-dependencies.json`, which `release-tuple.json` records as `voltaireGitRevision` and `guillotineMiniGitRevision`. It moves an unedited owned clone to the pinned commit and refuses one with local edits. It leaves a checkout linked with `--link` untouched, so run `bash zevm/tools/checkout-native.sh --unlink voltaire --unlink guillotine-mini` first if you linked maintainer checkouts.
+`tools/checkout-native.sh` clones `.deps/voltaire`, `.deps/guillotine`, and `.deps/guillotine-mini` with `jj` at the commits in `native-dependencies.json`, which `release-tuple.json` records as `voltaireGitRevision`, `guillotineGitRevision`, and `guillotineMiniGitRevision`. It moves an unedited owned clone to the pinned commit and refuses one with local edits. It leaves a checkout linked with `--link` untouched, so run `bash zevm/tools/checkout-native.sh --unlink voltaire --unlink guillotine --unlink guillotine-mini` first if you linked maintainer checkouts.
 
 Verify local state matches tuple pins:
 
@@ -6644,6 +6656,7 @@ cd zevm
 zig build --fetch
 zig build dependency-preflight -- \
   --voltaire-revision "$VOLTAIRE_REVISION" \
+  --guillotine-revision "$GUILLOTINE_REVISION" \
   --guillotine-mini-revision "$GUILLOTINE_MINI_REVISION" \
   --zig-version "$PINNED_ZIG_VERSION"
 ```
@@ -6675,6 +6688,7 @@ jq -n \
   --arg releaseIdentifier "$RELEASE_IDENTIFIER" \
   --arg zevmGitRevision "$ZEVM_REVISION" \
   --arg voltaireGitRevision "$VOLTAIRE_REVISION" \
+  --arg guillotineGitRevision "$GUILLOTINE_REVISION" \
   --arg guillotineMiniGitRevision "$GUILLOTINE_MINI_REVISION" \
   --arg zigVersion "$PINNED_ZIG_VERSION" \
   --arg releaseTuplePath "$ARTIFACT_DIR/release-tuple.json" \
@@ -6688,6 +6702,7 @@ jq -n \
     buildTuple: {
       zevmGitRevision: $zevmGitRevision,
       voltaireGitRevision: $voltaireGitRevision,
+      guillotineGitRevision: $guillotineGitRevision,
       guillotineMiniGitRevision: $guillotineMiniGitRevision,
       zigVersion: $zigVersion
     },
@@ -6712,9 +6727,9 @@ Then verify `checkpointSource = "default"` and compare `lastCheckpoint` with rel
 ```bash
 NETWORK="${NETWORK:-mainnet}"
 case "$NETWORK" in
-  mainnet|sepolia|holesky) ;;
+  mainnet|sepolia|holesky|hoodi) ;;
   *)
-    echo "NETWORK must be one of: mainnet|sepolia|holesky" >&2
+    echo "NETWORK must be one of: mainnet|sepolia|holesky|hoodi" >&2
     exit 1
     ;;
 esac
@@ -7775,6 +7790,7 @@ These methods are intentionally exposed in trusted mode as compatibility helpers
 | `net_version` | `[]` or omitted | decimal chain-id string | `-32602` for non-empty params |
 | `net_listening` | `[]` or omitted | `true` | `-32602` for non-empty params |
 | `net_peerCount` | `[]` or omitted | `QuantityHex` peer count; phase-1 trusted mode returns `0x0` | `-32602` for non-empty params |
+| `admin_nodeInfo` | `[]` or omitted | object with `name`, `enode` (string, or `null` when P2P is disabled), and `chainId`, `headBlockNumber`, and `peerCount` as `QuantityHex` | `-32602` for non-empty params |
 | `eth_mining` | `[]` or omitted | boolean; `true` when mining mode is not manual | `-32602` for non-empty params |
 | `eth_syncing` | `[]` or omitted | `false` in trusted mode | `-32602` for non-empty params |
 | `eth_protocolVersion` | `[]` or omitted | protocol version string; phase-1 trusted mode returns `0x41` | `-32602` for non-empty params |

@@ -32,8 +32,8 @@ Non-normative summary of `docs/specs/prd.md` section 3.3:
 - phase-1 installation contract is source-first with pinned native dependency checkouts
 - canonical build commands are `bash tools/checkout-native.sh`, `zig build --fetch`, and `zig build`
 - minimum Zig version is `0.15.2`
-- required upstream dependencies are checkouts of Voltaire and Guillotine Mini in the ZEVM-owned `.deps/` directory, which `build.zig.zon` resolves by path and `native-dependencies.json` pins to full commit IDs
-- reproducibility pin tuple is `(zevmGitRevision, voltaireGitRevision, guillotineMiniGitRevision, zigVersion)`
+- the ZEVM-owned `.deps/` directory holds Voltaire and Guillotine Mini for `build.zig.zon` and full Guillotine for 64-bit native builds. `native-dependencies.json` pins all three to full commit IDs
+- reproducibility pin tuple is `(zevmGitRevision, voltaireGitRevision, guillotineGitRevision, guillotineMiniGitRevision, zigVersion)`
 - release metadata uses canonical `releaseIdentifier` naming: tag-based `^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`; commit-based `^commit-[0-9a-f]{40}$`
 - each ZEVM `releaseIdentifier` publishes immutable tuple/checkpoint metadata assets at canonical URLs: `https://github.com/evmts/zevm/releases/download/<releaseIdentifier>/release-tuple.json` and `.../light-default-checkpoints.json`
 - metadata-backed reproducibility applies only when both required metadata assets are present exactly once and satisfy PRD 3.4 schema/value invariants

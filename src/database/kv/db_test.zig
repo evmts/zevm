@@ -379,3 +379,39 @@ test "kv heap stays bounded while the data set is far larger than the cache" {
     try std.testing.expect(peak.peak < 1536 * 1024);
     try std.testing.expect(disk > 8 * peak.peak);
 }
+
+test "kv store refuses a second open and leaves the owner's files alone" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmpPath(allocator, &tmp);
+    defer allocator.free(path);
+    var batch = write_batch.WriteBatch{};
+    defer batch.deinit(allocator);
+    // A table the owner is still writing. Recovery in a second opener would delete it.
+    const in_flight = "000000000099.sst.tmp";
+    {
+        var owner = try db_mod.Db.open(allocator, path, small);
+        defer owner.deinit();
+        try batch.put(allocator, "before", "1");
+        try owner.write(&batch);
+        try tmp.dir.writeFile(.{ .sub_path = in_flight, .data = "partial" });
+
+        if (db_mod.Db.open(allocator, path, small)) |opened| {
+            var second = opened;
+            second.deinit();
+            return error.ExpectedExclusiveWriter;
+        } else |err| try std.testing.expectEqual(error.DataDirLocked, err);
+        try tmp.dir.access(in_flight, .{});
+
+        batch.clear();
+        try batch.put(allocator, "after", "2");
+        try owner.write(&batch);
+    }
+    // Closing the owner releases the lock, and every acknowledged write is there.
+    var db = try db_mod.Db.open(allocator, path, small);
+    defer db.deinit();
+    try std.testing.expect(try db.contains("before"));
+    try std.testing.expect(try db.contains("after"));
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(in_flight, .{}));
+}

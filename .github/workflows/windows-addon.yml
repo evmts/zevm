@@ -1,0 +1,119 @@
+name: Windows addon checks
+
+# Exercise the actual addon on each Windows architecture before it reaches main.
+# No release credentials, environment, or artifact publishing.
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/windows-addon.yml'
+      - '.github/workflows/release.yml'
+      - 'build.zig*'
+      - 'native-dependencies.json'
+      - 'npm/zevm/**'
+      - 'src/portable_atomic.zig'
+      - 'src/platform/native/http_plain.zig'
+      - 'src/lsm/native_flat_kv.zig'
+      - 'src/node/runtime_full.zig'
+      - 'tools/guillotine_zig015_compat.zig'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-addon-pr-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  native:
+    name: Windows / ${{ matrix.node_arch }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { platform: win32-arm64-msvc, runner: windows-11-arm, zig: aarch64-windows-msvc, rust: aarch64-pc-windows-msvc, node_arch: arm64 }
+          - { platform: win32-x64-msvc, runner: windows-2025, zig: x86_64-windows-msvc, rust: x86_64-pc-windows-msvc, node_arch: x64 }
+          - { platform: win32-ia32-msvc, runner: windows-2025, zig: x86-windows-msvc, rust: i686-pc-windows-msvc, node_arch: x86 }
+    defaults:
+      run:
+        shell: bash
+        working-directory: zevm
+    steps:
+      - name: Extract Windows-compatible source from the PR merge commit
+        working-directory: .
+        run: |
+          # Git for Windows rejects the deployment state's names even with a sparse checkout.
+          mkdir zevm
+          curl --retry 3 -fsSL "https://codeload.github.com/$GITHUB_REPOSITORY/tar.gz/$GITHUB_SHA" -o zevm-source.tgz
+          tar -xzf zevm-source.tgz -C zevm --strip-components=1 --exclude='*/cloudflare' --exclude='*/cloudflare/*'
+          test -f zevm/build.zig
+      - name: Read dependency revisions
+        id: pins
+        run: |
+          jq -er '"voltaire=" + .voltaire.revision, "guillotine=" + .["guillotine-mini"].revision, "guillotine_full=" + .guillotine.revision' native-dependencies.json >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@v7
+        with:
+          repository: evmts/voltaire
+          ref: ${{ steps.pins.outputs.voltaire }}
+          path: zevm/.deps/voltaire
+          persist-credentials: false
+      - name: Initialize Voltaire native C submodules (libwally-core + secp256k1)
+        working-directory: zevm/.deps/voltaire
+        run: git submodule update --init --recursive --depth 1 packages/voltaire-zig/lib/libwally-core
+      - uses: actions/checkout@v7
+        with:
+          repository: evmts/guillotine-mini
+          ref: ${{ steps.pins.outputs.guillotine }}
+          path: zevm/.deps/guillotine-mini
+          persist-credentials: false
+      - uses: actions/checkout@v7
+        with:
+          repository: evmts/guillotine
+          ref: ${{ steps.pins.outputs.guillotine_full }}
+          path: zevm/.deps/guillotine
+          persist-credentials: false
+      - uses: mlugg/setup-zig@v2.2.1
+        with:
+          version: 0.15.2
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          architecture: ${{ matrix.node_arch }}
+      - name: Install Rust target
+        run: rustup target add "${{ matrix.rust }}"
+      - name: Install Node import library
+        env:
+          NODE_ARCH: ${{ matrix.node_arch }}
+        run: |
+          version=$(node -p process.version)
+          dir=win-$NODE_ARCH
+          mkdir -p "$dir"
+          url=https://nodejs.org/dist/$version
+          curl -fsSLo "$dir/node.lib" "$url/$dir/node.lib"
+          curl -fsSL "$url/SHASUMS256.txt" | awk -v lib="$dir/node.lib" '$2 == lib {print}' > node-lib.sha256
+          sha256sum -c node-lib.sha256
+          echo "ZEVM_NODE_IMPORT_LIB=$(cygpath -w "$PWD/$dir/node.lib")" >> "$GITHUB_ENV"
+      - name: Verify process architecture and package metadata
+        run: |
+          node -e 'require("node:assert/strict").equal(process.arch, process.argv[1])' "${{ matrix.node_arch }}"
+          node npm/zevm/scripts/verify-release.cjs
+      - name: Check sockets, counters and storage recovery
+        timeout-minutes: 10
+        run: |
+          cat > src/windows-npm-tests.zig <<'EOF'
+          test {
+              _ = @import("platform/native/http_plain.zig");
+              _ = @import("portable_atomic.zig");
+          }
+          EOF
+          zig test src/windows-npm-tests.zig -target ${{ matrix.zig }} -lws2_32
+          echo 'test { _ = @import("lsm/native_flat_kv.zig"); }' > src/windows-storage-test.zig
+          zig test src/windows-storage-test.zig -target ${{ matrix.zig }} -OReleaseSafe --test-filter NativeFlatKv
+      - name: Build addon
+        run: zig build npm-platform-artifacts -Doptimize=ReleaseSafe -Dtarget=${{ matrix.zig }}
+      - name: Execute native smoke
+        run: |
+          addon=zig-out/npm/prebuilds/${{ matrix.platform }}/zevm.node
+          node npm/zevm/scripts/smoke.cjs "$addon"
+          node npm/zevm/scripts/execution-smoke.cjs "$addon"

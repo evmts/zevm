@@ -173,10 +173,10 @@ When a GitHub release is published, CI validates the release metadata publicatio
 - both assets use the published release tag as `releaseIdentifier`
 - `release-tuple.json.zevmGitRevision` equals the checked-out release tag commit
 - tuple dependency revisions are 40-hex commit identifiers
-- `zig build dependency-preflight` confirms that the `.deps/voltaire` and `.deps/guillotine-mini` checkouts from `tools/checkout-native.sh` are at the exact tuple revisions
+- `zig build dependency-preflight` confirms that the `.deps/voltaire`, `.deps/guillotine`, and `.deps/guillotine-mini` checkouts from `tools/checkout-native.sh` are at the exact tuple revisions
 - Zig is installed at the exact tuple `zigVersion`
 - `zig build verify` and `zig build qualification-check -- --require-covered` pass against the materialized tuple
 - `bun tools/hive_rpc_compat_smoke.js` passes against the materialized tuple
-- default light-mode checkpoints are 32-byte `0x` hashes for `mainnet`, `sepolia`, and `holesky`
+- default light-mode checkpoints are 32-byte `0x` hashes for `mainnet`, `sepolia`, `holesky`, and `hoodi`
 
 If any item fails, the release metadata is invalid for canonical reproducibility claims.
