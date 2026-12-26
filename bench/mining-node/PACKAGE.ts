@@ -66,6 +66,8 @@ const suite = benchSuite({
     "src/fullnode/state_backend.zig",
     "src/genesis.zig",
     "src/genesis_alloc.zig",
+    "src/gpu_abi.zig",
+    "src/gpu_shadow.zig",
     "src/guillotine_backend.zig",
     "src/hardfork_schedule.zig",
     "src/host_adapter.zig",

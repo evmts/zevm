@@ -1936,3 +1936,22 @@ test "engine reuses alternating non-head parents and drops checkpoints across st
     try dst.reset(.keep_current);
     try std.testing.expect(dst.engine_parents.entries[0] == null);
 }
+
+test "GPU shadow checks mined transfers, creation, storage and logs from a local node" {
+    if (!@import("zevm_build_options").gpu_metal) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    try std.testing.expectError(error.GpuRequiresLocalState, runtime.NodeRuntime.init(a, .{
+        .gpu_shadow = true,
+        .datadir = "unused",
+    }));
+    var rt = try runtime.NodeRuntime.init(a, .{ .gpu_shadow = true });
+    defer rt.deinit();
+    try std.testing.expectError(error.GpuRequiresLocalState, rt.reset(.{ .replace = .{ .url = "http://localhost" } }));
+    var hashes: [6][32]u8 = undefined;
+    try mineEngineTestChain(&rt, &hashes);
+    try std.testing.expectEqual(6, rt.gpu_shadow.?.checked);
+    try std.testing.expectEqual(0, rt.gpu_shadow.?.skipped);
+    try std.testing.expectEqual(0, rt.gpu_shadow.?.mismatches);
+    try std.testing.expectEqual(3, rt.head_block_number);
+    try expectEngineHeadMatches(&rt, &rt, 3);
+}

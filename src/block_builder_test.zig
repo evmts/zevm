@@ -2184,3 +2184,75 @@ test "ordered trie root matches Voltaire TrieHash across boundary counts and inl
         }
     }
 }
+
+test "GPU shadow overlaps local blocks, preserves rollback and handles refusal" {
+    if (!@import("zevm_build_options").gpu_metal) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const gpu = @import("gpu_shadow.zig");
+    var shadow: gpu.Shadow = .{};
+    defer shadow.deinit();
+    var sm = try state_manager.StateManager.init(a, null);
+    defer sm.deinit();
+    var adapter = host_adapter.HostAdapter{ .state = &sm };
+    const sender = primitives.Address{ .bytes = @splat(0x22) };
+    const recipient = primitives.Address{ .bytes = @splat(0x33) };
+    const contract = primitives.Address{ .bytes = @splat(0x44) };
+    try sm.setBalance(sender, 1_000_000_000);
+    // SLOAD, SSTORE, REVERT. The contract and slot have no balance entry.
+    try sm.setCode(contract, &.{ 0x5f, 0x54, 0x60, 1, 0x01, 0x5f, 0x55, 0x5f, 0x5f, 0xfd });
+    try sm.setStorage(contract, 0, 17);
+    const ctx = blockContextWithGasLimit(1_000_000);
+    const opts = block_builder.BuildBlockOptions{
+        .gpu_shadow = &shadow,
+        .fork = .cancun,
+        .hardfork_config = hardfork_schedule.ChainConfig{ .cancun_timestamp = 0 },
+        .withdrawals = &.{},
+    };
+    var txs: [2]tx_processor.ExecutionTx = undefined;
+    for (&txs, 0..) |*item, i| {
+        item.* = .{
+            .caller = sender,
+            .tx = makeLegacyTx(.{
+                .to = if (i == 0) recipient else contract,
+                .value = 11,
+                .data = &.{},
+                .gas_limit = 100_000,
+                .gas_price = 1,
+                .nonce = i,
+            }),
+        };
+    }
+    txs[0].receipt_type = .eip2930;
+    txs[0].access_list = &.{.{ .address = recipient, .storage_keys = &.{@splat(1)} }};
+    txs[1].receipt_type = .eip1559;
+    txs[1].max_fee_per_gas = 1;
+    txs[1].max_priority_fee_per_gas = 1;
+    for (0..2) |i| {
+        var result = try block_builder.buildBlockWithOptions(a, &sm, adapter.hostInterface(), &txs, ctx, opts);
+        defer result.deinit(a);
+        try std.testing.expectEqual(2 * (i + 1), shadow.checked);
+        try std.testing.expect(result.receipts[0].status.?.success);
+        try std.testing.expect(!result.receipts[1].status.?.success);
+        try std.testing.expectEqual(17, try sm.getStorage(contract, 0));
+        try std.testing.expectEqual(11 * (i + 1), try sm.getBalance(recipient));
+        for (&txs) |*item| item.tx.nonce += 2;
+    }
+    try std.testing.expectEqual(0, shadow.mismatches);
+    const handle = shadow.handle;
+    txs[0].receipt_type = .eip7702;
+    try std.testing.expect(shadow.start(a, &sm, &txs, ctx, .CANCUN) == null);
+    try std.testing.expectEqual(1, shadow.skipped);
+    try std.testing.expectEqual(handle, shadow.handle);
+    txs[0].receipt_type = .eip2930;
+    txs[0].tx.nonce = 10;
+    try std.testing.expectError(error.InvalidIncludedTransaction, block_builder.buildBlockWithOptions(
+        a,
+        &sm,
+        adapter.hostInterface(),
+        &txs,
+        ctx,
+        opts,
+    ));
+    try std.testing.expect(shadow.handle == null);
+    try std.testing.expectEqual(22, try sm.getBalance(recipient));
+}

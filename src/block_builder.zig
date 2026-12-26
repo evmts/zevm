@@ -263,6 +263,7 @@ pub const StateRootHook = struct {
 };
 
 pub const BuildBlockOptions = struct {
+    gpu_shadow: ?*@import("gpu_shadow.zig").Shadow = null,
     fork: Hardfork = .paris,
     hardfork_config: ?hardfork_schedule.ChainConfig = null,
     withdrawals: ?[]const primitives.BlockBody.Withdrawal = null,
@@ -513,6 +514,14 @@ pub fn buildBlockWithOptions(
     }
     if (prof) |p| p.system_calls_pre_ns +|= telemetry.elapsedNs(t_sys_pre);
 
+    // Submit a private snapshot after system calls. CPU validation and execution
+    // overlap the Metal command buffer and remain the only writers to sm.
+    var pending = if (options.gpu_shadow) |shadow|
+        shadow.start(allocator, sm, transactions, effective_block_ctx, execution_fork)
+    else
+        null;
+    defer if (pending) |*batch| batch.deinit(allocator);
+
     var receipts = std.array_list.Managed(primitives.Receipt.Receipt).init(allocator);
     errdefer {
         for (receipts.items) |r| r.deinit(allocator);
@@ -653,6 +662,8 @@ pub fn buildBlockWithOptions(
         included_tx_indexes.appendAssumeCapacity(tx_index);
         transactions_rlp_payload_size +|= item_rlp_size;
     }
+
+    if (pending) |*batch| batch.check(receipts.items);
 
     // Execution-specs `apply_body` order: transactions, withdrawals (EIP-4895),
     // then general purpose requests (EIP-7685).

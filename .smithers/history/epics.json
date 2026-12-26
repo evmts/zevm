@@ -16,7 +16,7 @@
       "title": "Trusted Execution Engine & State Database",
       "status": "landed",
       "wikiPage": "Execution-Engine.md",
-      "paths": ["src/database/database.zig", "src/evm_backend.zig", "src/host_adapter.zig", "src/tx_processor.zig", "src/block_builder.zig", "src/mining_coordinator.zig", "src/txpool.zig"]
+      "paths": ["src/database/database.zig", "src/evm_backend.zig", "src/host_adapter.zig", "src/tx_processor.zig", "src/block_builder.zig", "src/gpu_shadow.zig", "src/gpu_abi.zig", "tools/metal/bridge.zig", "tools/metal/build.sh", "src/mining_coordinator.zig", "src/txpool.zig"]
     },
     {
       "id": "E3",
