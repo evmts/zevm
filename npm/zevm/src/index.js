@@ -2,6 +2,7 @@ import { createRequire } from "node:module";
 import { existsSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { exportDevState, openDevState } from "./dev-state.js";
 import { nodeConfigJson } from "./node-config.js";
 export const ZEVM_NETWORK_MAINNET = 0;
 export const ZEVM_NETWORK_SEPOLIA = 1;
@@ -172,6 +173,16 @@ export class LightClient {
     }
 }
 
+function devVersion() {
+    const current = version();
+    if (current !== require("../package.json").version) {
+        throw new Error("ZEVM dev state requires matching SDK and native addon versions");
+    }
+    return current;
+}
+
+const devOptions = new Set(["chain_id", "hardfork", "enable_eip8141", "enable_pq_precompiles"]);
+
 /**
  * An isolated native execution node. Call close to release native memory.
  * `config` takes `chainId`, `hardfork`, `postQuantum: { enableEip8141,
@@ -182,8 +193,24 @@ export class LightClient {
  */
 export class NativeNode {
     #handle;
+    #localDev;
     constructor(config = {}) {
-        this.#handle = native.nodeCreate(nodeConfigJson(config));
+        const json = nodeConfigJson(config);
+        this.#localDev = Object.keys(JSON.parse(json)).every(key => devOptions.has(key));
+        this.#handle = native.nodeCreate(json);
+    }
+    /** Return a UTF-8 account fixture for this version of ZEVM. Omits history. */
+    exportDevState() {
+        if (!this.#localDev) throw new Error("ZEVM dev state requires a local in-memory node");
+        return exportDevState(this, devVersion(), abiVersion());
+    }
+    /** Start a fresh, independent chain at block zero using a saved fixture. */
+    static fromDevState(text) {
+        return openDevState(text, devVersion(), abiVersion(), config => new NativeNode(config));
+    }
+    /** Copy the current dev accounts to a fresh node without changing this node. */
+    branch() {
+        return NativeNode.fromDevState(this.exportDevState());
     }
     /** Dispatch a JSON-RPC string once; notifications return null. */
     rpc(request) {

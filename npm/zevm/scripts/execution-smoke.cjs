@@ -302,6 +302,11 @@ function flatLsmFullClientSmoke() {
 }
 
 flatLsmFullClientSmoke();
+// Exercise the public SDK against the exact addon being qualified.
+require('node:child_process').execFileSync(process.execPath, [path.join(__dirname, 'dev-state-smoke.mjs')], {
+  env: { ...process.env, ZEVM_NATIVE_PATH: path.resolve(process.argv[2]) },
+  stdio: 'inherit',
+});
 asyncSmoke().catch((err) => {
   console.error(err);
   process.exitCode = 1;
