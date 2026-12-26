@@ -68,6 +68,22 @@ Both `branch()` and `NativeNode.fromDevState(text)` start at **block zero**. The
 
 Use an in-memory `NativeNode` with automatic mining and an empty transaction pool. The supported options are `chainId`, `hardfork` and `postQuantum`. Forked nodes and disk-backed clients cannot export fixtures. Keep the SDK and native addon on the same version that wrote the file. The 8 MiB limit applies to the exact UTF-8 string, so save it without reformatting. The checksum detects accidental changes. Only load trusted fixtures and treat the account data and contract storage as private.
 
+### Check a fixture on another machine
+
+From the same ZEVM repository revision on both machines, use Node.js 22.12+ with each machine's matching native addon. You can set `ZEVM_NATIVE_PATH` to its absolute path. From the repository root, write a synthetic fixture to a new file on the first machine.
+
+```sh
+node npm/zevm/scripts/dev-state-smoke.mjs write interchange.json
+```
+
+Copy only `interchange.json` byte for byte to the second machine. Run this command there, also from the repository root.
+
+```sh
+node npm/zevm/scripts/dev-state-smoke.mjs verify interchange.json
+```
+
+Compare the two JSON reports. Their `sha256`, `version` and `abi` must match. The verifier checks this specific fixture's chain ID, hardfork, post-quantum flags, balance, nonce, code, storage and contract output, then changes a branch and checks that the reopened node stays unchanged. Running the script without arguments exercises both commands locally in separate processes.
+
 ## Browser execution
 
 ```js

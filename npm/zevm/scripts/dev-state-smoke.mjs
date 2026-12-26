@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { test } from "node:test";
-import { NativeNode } from "@evmts/zevm";
+import { NativeNode, abiVersion, version } from "@evmts/zevm";
 
 const address = "0x" + "ab".repeat(20);
 const code = "0x60005460005260206000f3"; // return storage slot zero
@@ -18,12 +18,12 @@ function rpc(node, method, params = []) {
   return reply.result;
 }
 
-function assertFixture(node) {
+function assertFixture(node, block = "0x0") {
   assert.equal(rpc(node, "eth_chainId"), "0x22b8");
-  assert.equal(rpc(node, "eth_blockNumber"), "0x0");
+  assert.equal(rpc(node, "eth_blockNumber"), block);
   const info = rpc(node, "zevm_nodeInfo");
   assert.equal(info.hardFork, "shanghai");
-  assert.equal(info.postQuantum.enablePqPrecompiles, true);
+  assert.deepEqual(info.postQuantum, { enableEip8141: false, enablePqPrecompiles: true });
   assert.equal(rpc(node, "eth_getBalance", [address, "latest"]), "0x2a");
   assert.equal(rpc(node, "eth_getTransactionCount", [address, "latest"]), "0x11");
   assert.equal(rpc(node, "eth_getCode", [address, "latest"]), code);
@@ -31,47 +31,86 @@ function assertFixture(node) {
   assert.equal(rpc(node, "eth_call", [{ to: address }, "latest"]), word(7));
 }
 
-if (process.argv[2] === "reopen") {
-  const reopened = NativeNode.fromDevState(readFileSync(process.argv[3], "utf8"));
+function writeFixture(path) {
+  const source = new NativeNode({ chainId: 8888, hardfork: "shanghai", postQuantum: { enablePqPrecompiles: true } });
+  try {
+    rpc(source, "anvil_setBalance", [address, "0x2a"]);
+    rpc(source, "anvil_setNonce", [address, "0x11"]);
+    rpc(source, "anvil_setCode", [address, code]);
+    rpc(source, "anvil_setStorageAt", [address, "0x0", word(7)]);
+    rpc(source, "anvil_setStorageAt", [address, "0x5", word(99)]);
+    rpc(source, "evm_mine");
+    const branch = source.branch();
+    try {
+      assertFixture(branch);
+      rpc(branch, "anvil_setNonce", [address, "0x12"]);
+      assert.equal(rpc(branch, "eth_getTransactionCount", [address, "latest"]), "0x12");
+      assertFixture(source, "0x1");
+    } finally {
+      branch.close();
+    }
+    writeFileSync(path, source.exportDevState(), { flag: "wx", mode: 0o600 });
+  } finally {
+    source.close();
+  }
+}
+
+function verifyFixture(bytes) {
+  const reopened = NativeNode.fromDevState(bytes.toString("utf8"));
   try {
     assertFixture(reopened);
+    const branch = reopened.branch();
+    try {
+      assertFixture(branch);
+      rpc(branch, "anvil_setStorageAt", [address, "0x0", word(8)]);
+      rpc(branch, "anvil_setBalance", [address, "0x1"]);
+      assert.equal(rpc(branch, "eth_call", [{ to: address }, "latest"]), word(8));
+      assert.equal(rpc(branch, "eth_getBalance", [address, "latest"]), "0x1");
+      assertFixture(reopened);
+      reopened.close();
+      assert.throws(() => reopened.branch(), /closed/);
+      rpc(branch, "evm_mine");
+      assert.equal(rpc(branch, "eth_blockNumber"), "0x1");
+    } finally {
+      branch.close();
+    }
   } finally {
     reopened.close();
   }
+}
+
+if (process.argv.length > 2) {
+  const [, , action, path] = process.argv;
+  if (process.argv.length !== 4 || !path || !["write", "verify"].includes(action)) {
+    throw new Error("Usage: node npm/zevm/scripts/dev-state-smoke.mjs [write|verify FILE]");
+  }
+  if (action === "write") writeFixture(path);
+  const bytes = readFileSync(path);
+  if (action === "verify") verifyFixture(bytes);
+  const sha256 = createHash("sha256").update(bytes).digest("hex");
+  const report = { action, platform: process.platform, arch: process.arch, version: version(), abi: abiVersion(), sha256 };
+  writeFileSync(1, JSON.stringify(report) + "\n");
   process.exit(0);
 }
 
-test("save in one process, reopen in another and mutate branches independently", t => {
+test("write and verify the same fixture in separate processes", t => {
   const dir = mkdtempSync(join(tmpdir(), "zevm-fixture-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
-  const path = join(dir, "setup.json");
-  const source = new NativeNode({ chainId: 8888, hardfork: "shanghai", postQuantum: { enablePqPrecompiles: true } });
-  t.after(() => source.close());
-  rpc(source, "anvil_setBalance", [address, "0x2a"]);
-  rpc(source, "anvil_setNonce", [address, "0x11"]);
-  rpc(source, "anvil_setCode", [address, code]);
-  rpc(source, "anvil_setStorageAt", [address, "0x0", word(7)]);
-  rpc(source, "anvil_setStorageAt", [address, "0x5", word(99)]);
-  rpc(source, "evm_mine");
-  const saved = source.exportDevState();
-  writeFileSync(path, saved, { flag: "wx", mode: 0o600 });
-  const a = source.branch();
-  t.after(() => a.close());
-  const b = NativeNode.fromDevState(saved);
-  t.after(() => b.close());
-  assertFixture(a);
-  rpc(a, "anvil_setStorageAt", [address, "0x0", word(8)]);
-  rpc(a, "anvil_setBalance", [address, "0x1"]);
-  assert.equal(rpc(a, "eth_call", [{ to: address }, "latest"]), word(8));
-  assertFixture(b);
-  assert.equal(rpc(source, "eth_blockNumber"), "0x1");
-  assert.equal(rpc(source, "eth_getBalance", [address, "latest"]), "0x2a");
-  assert.equal(rpc(source, "eth_call", [{ to: address }, "latest"]), word(7));
-  source.close();
-  assert.throws(() => source.branch(), /closed/);
-  rpc(b, "evm_mine");
-  assert.equal(rpc(b, "eth_blockNumber"), "0x1");
-  execFileSync(process.execPath, [fileURLToPath(import.meta.url), "reopen", path]);
+  const path = join(dir, "test setup.json");
+  const run = action => JSON.parse(execFileSync(process.execPath, [fileURLToPath(import.meta.url), action, path]));
+  const written = run("write");
+  const verified = run("verify");
+  assert.equal(written.action, "write");
+  assert.equal(verified.action, "verify");
+  for (const report of [written, verified]) {
+    assert.equal(report.version, version());
+    assert.equal(report.abi, abiVersion());
+    assert.equal(report.platform, process.platform);
+    assert.equal(report.arch, process.arch);
+  }
+  assert.equal(written.sha256, verified.sha256);
+  assert.equal(verified.sha256, createHash("sha256").update(readFileSync(path)).digest("hex"));
+  t.diagnostic(JSON.stringify(verified));
 });
 
 test("reject incompatible, damaged and malformed fixtures before loading them", t => {
