@@ -1,12 +1,39 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { test } from "node:test";
-import { NativeNode, abiVersion, version } from "@evmts/zevm";
+import pkg from "../package.json" with { type: "json" };
+
+function finish(message, code = 1) {
+  writeFileSync(code ? 2 : 1, message + "\n");
+  process.exit(code);
+}
+
+const command = "node npm/zevm/scripts/dev-state-smoke.mjs";
+const [, , action, path] = process.argv;
+if (process.argv.slice(2).some(arg => arg === "--help" || arg === "-h")) {
+  finish(`Test a synthetic ZEVM account fixture from the repository root.
+  ${command}                     Run local checks in separate processes
+  ${command} write FILE          Create a new fixture without overwriting
+  ${command} verify FILE         Check a fixture created by write
+
+Use Node.js 22.12+ and a matching native addon. See npm/zevm/README.md for setup.
+Copy FILE unchanged between machines. Compare sha256, version and abi in the JSON reports.
+Only verify trusted files. Open your own setups with NativeNode.fromDevState(text).`, 0);
+}
+if (process.argv.length > 2 && (process.argv.length !== 4 || !path || !["write", "verify"].includes(action))) {
+  finish(`Expected write FILE or verify FILE. Run ${command} --help for examples.`);
+}
+
+const addonHint = `Set ZEVM_NATIVE_PATH to the absolute path of zevm.node for ${process.platform}-${process.arch} and SDK ${pkg.version}. See npm/zevm/README.md.`;
+const { NativeNode, abiVersion, version } = await import("@evmts/zevm").catch(() =>
+  finish("Could not load the ZEVM native addon. " + addonHint));
+if (typeof version !== "function" || typeof abiVersion !== "function") finish("Unsupported ZEVM native addon. " + addonHint);
+if (version() !== pkg.version) finish("SDK and addon versions differ. " + addonHint);
 
 const address = "0x" + "ab".repeat(20);
 const code = "0x60005460005260206000f3"; // return storage slot zero
@@ -79,18 +106,36 @@ function verifyFixture(bytes) {
   }
 }
 
-if (process.argv.length > 2) {
-  const [, , action, path] = process.argv;
-  if (process.argv.length !== 4 || !path || !["write", "verify"].includes(action)) {
-    throw new Error("Usage: node npm/zevm/scripts/dev-state-smoke.mjs [write|verify FILE]");
+// Never echo parser messages or assertion diffs. They can contain account data.
+function recovery(error) {
+  switch (error.code) {
+    case "EEXIST": return "File already exists. Choose a new filename to keep the original.";
+    case "ENOENT": return action === "write" ? "Create the parent directory first." : "File missing. Check the path or run write FILE first.";
+    case "EACCES": case "EPERM": case "EROFS": return "Permission denied. Choose an accessible path.";
+    case "EISDIR": case "ENOTDIR": return "Expected a file path in an existing directory.";
+    case "ENOSPC": return "Disk full. Free space and retry with a new filename.";
+    case "ERR_ASSERTION":
+      if (action === "verify") return "Unexpected test state. Verify the file produced by write. For your own setup use NativeNode.fromDevState(text).";
   }
-  if (action === "write") writeFixture(path);
-  const bytes = readFileSync(path);
-  if (action === "verify") verifyFixture(bytes);
-  const sha256 = createHash("sha256").update(bytes).digest("hex");
-  const report = { action, platform: process.platform, arch: process.arch, version: version(), abi: abiVersion(), sha256 };
-  writeFileSync(1, JSON.stringify(report) + "\n");
-  process.exit(0);
+  if (/^Incompatible ZEVM/.test(error.message)) return "Incompatible fixture. Use the same ZEVM revision and matching addon on both machines.";
+  if (/^(Invalid|Corrupt) ZEVM/.test(error.message)) return "Invalid or damaged fixture. Copy the original bytes again without reformatting.";
+  return "Fixture check failed. Run the script without arguments to test the local SDK and addon.";
+}
+
+if (action) {
+  try {
+    if (action === "write") writeFixture(path);
+    const file = statSync(path);
+    if (!file.isFile()) finish("Expected a regular fixture file. Check the path.");
+    if (file.size > 8 * 1024 * 1024) finish("File exceeds 8 MiB. Choose the fixture created by write.");
+    const bytes = readFileSync(path);
+    if (action === "verify") verifyFixture(bytes);
+    const sha256 = createHash("sha256").update(bytes).digest("hex");
+    const report = { action, platform: process.platform, arch: process.arch, version: version(), abi: abiVersion(), sha256 };
+    finish(JSON.stringify(report), 0);
+  } catch (error) {
+    finish(`ZEVM ${action} failed. ${recovery(error)}`);
+  }
 }
 
 test("write and verify the same fixture in separate processes", t => {
@@ -111,6 +156,39 @@ test("write and verify the same fixture in separate processes", t => {
   assert.equal(written.sha256, verified.sha256);
   assert.equal(verified.sha256, createHash("sha256").update(readFileSync(path)).digest("hex"));
   t.diagnostic(JSON.stringify(verified));
+});
+
+test("CLI help works without an addon and recovery keeps fixture contents private", t => {
+  const dir = mkdtempSync(join(tmpdir(), "zevm-cli-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const path = join(dir, "setup.json");
+  const run = (args, env = process.env) => spawnSync(process.execPath, [fileURLToPath(import.meta.url), ...args], { env, encoding: "utf8" });
+  const missing = { ...process.env, ZEVM_NATIVE_PATH: join(dir, "missing.node") };
+  for (const args of [["--help"], ["write", "-h"]]) {
+    const help = run(args, missing);
+    assert.equal(help.status, 0);
+    assert.match(help.stdout, /verify FILE/);
+  }
+  function fails(args, message, env) {
+    const result = run(args, env);
+    assert.equal(result.status, 1);
+    assert.equal(result.stdout, "");
+    assert.match(result.stderr, message);
+    assert.doesNotMatch(result.stderr, /0xfeedface|AssertionError|\n\s+at /);
+  }
+  fails(["write"], /--help/, missing);
+  fails(["write", path], /ZEVM_NATIVE_PATH/, missing);
+  fails(["verify", path], /File missing/);
+  const custom = new NativeNode({ chainId: 8888, hardfork: "shanghai", postQuantum: { enablePqPrecompiles: true } });
+  t.after(() => custom.close());
+  rpc(custom, "anvil_setBalance", [address, "0xfeedface"]);
+  const saved = custom.exportDevState();
+  writeFileSync(path, saved);
+  fails(["write", path], /already exists/);
+  assert.equal(readFileSync(path, "utf8"), saved);
+  fails(["verify", path], /NativeNode.fromDevState/);
+  writeFileSync(path, saved + "\n");
+  fails(["verify", path], /original bytes/);
 });
 
 test("reject incompatible, damaged and malformed fixtures before loading them", t => {
