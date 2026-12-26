@@ -35,7 +35,7 @@
   "src/flat/read_cache.zig::init": "26b25a81e10d27c8",
   "src/fullnode/dao_fork.zig::validateDaoExtraData": "4faa3266c603794d",
   "src/fullnode/premerge.zig::difficultyForkForBlock": "282d27b502d5072c",
-  "src/fullnode/premerge.zig::validateOmmers": "5ba414886b254db3",
+  "src/fullnode/premerge.zig::validateOmmers": "ecc09eb8f55f7074",
   "src/lsm/block.zig::add": "35bb89eafaf93221",
   "src/lsm/block.zig::at": "34d0d564ab2b527b",
   "src/lsm/block.zig::finish": "336f98174dd60314",

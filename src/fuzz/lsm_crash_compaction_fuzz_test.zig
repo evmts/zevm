@@ -2,6 +2,7 @@
 //! native multi-column LSM (`src/lsm/`):
 //! `bloom.zig`, `block.zig`, `wal.zig`, `manifest.zig`, and `native_flat_kv.zig`.
 const std = @import("std");
+const portable_atomic = @import("../portable_atomic.zig");
 const kv_mod = @import("../platform/kv.zig");
 const lsm = @import("../lsm/root.zig");
 const bloom = @import("../lsm/bloom.zig");
@@ -9,7 +10,7 @@ const block = @import("../lsm/block.zig");
 const wal = @import("../lsm/wal.zig");
 const manifest = @import("../lsm/manifest.zig");
 
-var temp_seq = std.atomic.Value(u64).init(1);
+var temp_seq = portable_atomic.Value(u64).init(1);
 
 const ScopedTempDir = struct {
     allocator: std.mem.Allocator,

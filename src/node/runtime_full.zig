@@ -12,7 +12,7 @@ const zevm_build_options = @import("zevm_build_options");
 const log = @import("../log.zig");
 const runtime_mod = @import("runtime.zig");
 
-pub const enabled = !zevm_build_options.light_only_wasm and !builtin.target.cpu.arch.isWasm() and @sizeOf(usize) >= 8;
+pub const enabled = !zevm_build_options.light_only_wasm and !builtin.target.cpu.arch.isWasm();
 
 const lsm = if (enabled) @import("../lsm/root.zig") else struct {};
 const native_exec = if (enabled) @import("../platform/native/executor.zig") else struct {};
@@ -72,7 +72,7 @@ pub const FullNodeHost = if (enabled) struct {
     exec: *native_exec.NativeExecutor,
     node: fullnode.FullNode,
     staged_hashes: StagedHashes = .{},
-    parallel_pool: parallel_exec.WorkerPool,
+    parallel_pool: if (evm_backend.guillotine_supported) parallel_exec.WorkerPool else void,
     /// Ordinary layer writes move the persisted marker without syncing the
     /// log. Only a successful durable checkpoint advances this height.
     /// Start conservatively after reopen, even if forkchoice survived.
@@ -89,7 +89,7 @@ pub const FullNodeHost = if (enabled) struct {
 
         const total_cache: u64 = @as(u64, @max(options.cache_mb, 16)) * 1024 * 1024;
         const lsm_cache = options.lsm_cache_bytes_override orelse (total_cache / 2);
-        const flat_cache: usize = options.flat_cache_bytes_override orelse @intCast(total_cache / 4);
+        const flat_cache: usize = options.flat_cache_bytes_override orelse (std.math.cast(usize, total_cache / 4) orelse return error.InvalidCacheBudget);
 
         const mib: u64 = 1024 * 1024;
         const lsm_opts: lsm.Options = if (options.lsm_cache_bytes_override == null and options.cache_mb >= 512) .{
@@ -122,7 +122,7 @@ pub const FullNodeHost = if (enabled) struct {
             .kv = kv_ptr,
             .exec = exec_ptr,
             .node = node,
-            .parallel_pool = parallel_exec.WorkerPool.init(allocator),
+            .parallel_pool = if (evm_backend.guillotine_supported) parallel_exec.WorkerPool.init(allocator) else {},
         };
         return host;
     }
@@ -133,7 +133,7 @@ pub const FullNodeHost = if (enabled) struct {
                 log.err(.startup, "fullnode_final_flush_failed error={s}", .{@errorName(err)});
             };
         }
-        self.parallel_pool.deinit();
+        if (comptime evm_backend.guillotine_supported) self.parallel_pool.deinit();
         self.node.deinit();
         self.exec.deinit();
         self.allocator.destroy(self.exec);

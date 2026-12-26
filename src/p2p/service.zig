@@ -16,6 +16,7 @@
 //! This is a native module: it owns sockets and threads. The runtime only
 //! sees the atomics above, so core code stays free of OS IO.
 const std = @import("std");
+const portable_atomic = @import("../portable_atomic.zig");
 const rlpx = @import("rlpx.zig");
 const enode = @import("enode.zig");
 const eth68 = @import("eth68.zig");
@@ -383,7 +384,7 @@ pub const Service = struct {
         const peer = try peer_mod.Peer.handshake(self.allocator, self.rt, self.host(), owned_conn, .{
             .local_public_key = self.config.node_key.public_key,
             .listen_port = self.listenPort(),
-            .id = @atomicRmw(u64, &self.next_peer_id, .Add, 1, .seq_cst),
+            .id = portable_atomic.rmw(u64, &self.next_peer_id, .Add, 1, .seq_cst),
             .snap = self.config.snap,
         });
         conn_transferred = true;

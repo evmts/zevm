@@ -10,6 +10,7 @@
 //! the sequential path with no thread overhead.
 
 const std = @import("std");
+const portable_atomic = @import("../portable_atomic.zig");
 const builtin = @import("builtin");
 const primitives = @import("primitives");
 const crypto = @import("crypto");
@@ -301,7 +302,7 @@ pub const StreamingRecovery = struct {
     consumer_batch: std.atomic.Value(usize) align(64),
     next_warm_batch: std.atomic.Value(usize) align(64),
     cancel: std.atomic.Value(bool) align(64),
-    warm_seen: [WARM_WORDS]std.atomic.Value(u64) align(64),
+    warm_seen: [WARM_WORDS]portable_atomic.Value(u64) align(64),
 
     pub fn init(
         allocator: std.mem.Allocator,
@@ -322,8 +323,8 @@ pub const StreamingRecovery = struct {
         const batch_failure = try allocator.alloc(?Failure, num_batches);
         errdefer allocator.free(batch_failure);
         @memset(batch_failure, null);
-        var warm_seen: [WARM_WORDS]std.atomic.Value(u64) = undefined;
-        for (&warm_seen) |*word| word.* = std.atomic.Value(u64).init(0);
+        var warm_seen: [WARM_WORDS]portable_atomic.Value(u64) = undefined;
+        for (&warm_seen) |*word| word.* = portable_atomic.Value(u64).init(0);
         return .{
             .inputs = inputs,
             .raw_txs = raw_txs,

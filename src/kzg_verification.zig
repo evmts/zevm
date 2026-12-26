@@ -11,7 +11,8 @@ pub const verifyBlobKZGProof = crypto.c_kzg.verifyBlobKZGProof;
 
 var lock: std.Thread.RwLock = .{};
 var ready = std.atomic.Value(bool).init(false);
-var generation = std.atomic.Value(u64).init(0);
+// Protected by the setup lock so 32-bit targets retain the full counter.
+var generation: u64 = 0;
 var settings: ckzg.KZGSettings = undefined;
 
 pub fn isInitialized() bool {
@@ -19,7 +20,9 @@ pub fn isInitialized() bool {
 }
 
 pub fn deinitGeneration() u64 {
-    return generation.load(.acquire);
+    lock.lockShared();
+    defer lock.unlockShared();
+    return generation;
 }
 
 /// Explicit full initialization supersedes the embedded subset. If a
@@ -62,7 +65,7 @@ pub fn deinit(allocator: std.mem.Allocator) void {
     defer lock.unlock();
     // Publish the new generation before an existing EVM can observe
     // unloaded settings and try to reinitialize them.
-    _ = generation.fetchAdd(1, .acq_rel);
+    generation +%= 1;
     releaseSubsetLocked();
     crypto.kzg_setup.deinit(allocator);
 }
