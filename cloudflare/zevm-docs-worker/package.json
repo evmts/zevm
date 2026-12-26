@@ -6,12 +6,13 @@
     "build:docs": "npm --prefix ../../docs run build && rm -rf public && mkdir -p public && cp -R ../../docs/dist/. public/",
     "deploy": "npm run build:docs && alchemy deploy",
     "destroy": "alchemy destroy",
-    "dev": "alchemy dev"
+    "dev": "alchemy dev",
+    "check:imports": "node check-imports.mjs"
   },
   "dependencies": {
     "alchemy": "^0.94.0"
   },
   "devDependencies": {
-    "@cloudflare/workers-types": "^5.20261122.2"
+    "@cloudflare/workers-types": "^5.20261217.1"
   }
 }

@@ -39,13 +39,19 @@ jobs:
 
       - uses: actions/setup-node@v7
         with:
-          node-version: "22"
+          node-version: "26.15.1"
 
       - uses: oven-sh/setup-bun@v2
 
       - uses: mlugg/setup-zig@v2.2.1
         with:
           version: "0.15.2"
+
+      - name: Check docs Worker imports without deploying
+        working-directory: cloudflare/zevm-docs-worker
+        run: |
+          npm ci --ignore-scripts --no-audit --no-fund
+          npm run check:imports
 
       - name: Verify docs mirror, llms.txt, home projection, and Obsidian wiki
         run: |
@@ -101,7 +107,7 @@ jobs:
 
       - uses: actions/setup-node@v7
         with:
-          node-version: "22"
+          node-version: "26.15.1"
 
       - name: Download built docs bundle
         uses: actions/download-artifact@v4
@@ -122,7 +128,7 @@ jobs:
             echo "CLOUDFLARE_API_TOKEN not configured on trunk environment; skipping live zevm.sh deploy"
             exit 0
           fi
-          npm install --no-audit --no-fund
+          npm ci --no-audit --no-fund
           rm -rf public && mkdir -p public && cp -R ../../docs/dist/. public/
           USER=williamcory npx alchemy deploy
 
