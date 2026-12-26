@@ -15,7 +15,79 @@ const log = @import("../log.zig");
 const runtime_mod = @import("runtime.zig");
 const runtime_full = @import("runtime_full.zig");
 
+const block_builder = if (runtime_full.enabled) @import("../block_builder.zig") else struct {};
 const chain_import = if (runtime_full.enabled) @import("../chain_import.zig") else struct {};
+const chain_store = if (runtime_full.enabled) @import("../chainstore/disk_chain_store.zig") else struct {};
+
+/// Forkchoice metadata can survive a crash ahead of the most recent state
+/// batch. Recover just that canonical gap, without letting a public request
+/// use a parent below finality or moving any chain pointers during replay.
+pub fn recoverFinalizedLayers(rt: *runtime_mod.NodeRuntime) !void {
+    if (comptime !runtime_full.enabled) return;
+    const host = rt.full orelse return;
+    const fin = host.node.chain.finalized orelse return;
+    const marker = host.node.flat.persistedMarker();
+    if (fin.number <= marker.number) return;
+    // A failed write can leave a fully replayed prefix. Recheck its
+    // canonical path on retry, but never move a live head backwards.
+    if (host.node.head_number >= fin.number and host.node.flat.layers.contains(fin.hash)) return;
+    if (fin.number - marker.number > host.node.options.max_unpersisted_layers) return error.FinalizedGapTooLarge;
+
+    const anchor = (try host.node.chain.getCanonicalHash(marker.number)) orelse return error.MissingCanonicalBlock;
+    if (!std.mem.eql(u8, &anchor, &marker.hash)) return error.InvalidCanonicalChain;
+
+    // Verify the entire path against the canonical index and the persisted
+    // anchor before staging anything. Fail startup if the path is incomplete.
+    var missing = std.ArrayList([32]u8){};
+    defer missing.deinit(rt.allocator);
+    var hash = fin.hash;
+    var height = fin.number;
+    while (height > marker.number) : (height -= 1) {
+        const canonical = (try host.node.chain.getCanonicalHash(height)) orelse return error.MissingCanonicalBlock;
+        if (!std.mem.eql(u8, &canonical, &hash)) return error.InvalidCanonicalChain;
+        const block = (try runtime_full.ensureLocalBlock(rt, hash)) orelse return error.MissingCanonicalBlock;
+        if (block.header.number != height or !std.mem.eql(u8, &block.hash, &hash)) return error.InvalidCanonicalChain;
+        const computed = try block_builder.computeHeaderHashWithRequestsHash(
+            rt.allocator,
+            &block.header,
+            block.header.requests_hash,
+        );
+        if (!std.mem.eql(u8, &computed, &hash)) return error.InvalidCanonicalChain;
+        try missing.append(rt.allocator, hash);
+        hash = block.header.parent_hash;
+    }
+    if (!std.mem.eql(u8, &hash, &marker.hash)) return error.InvalidCanonicalChain;
+    if ((try runtime_full.ensureLocalBlock(rt, hash)) == null) return error.MissingParentBlock;
+
+    // Replay oldest first. Each layer is validated against the stored state
+    // root. A retry can reuse a previously verified prefix.
+    while (missing.pop()) |next| {
+        if (host.node.flat.layers.contains(next)) continue;
+        const block = rt.blockchain.getBlockLocal(next) orelse return error.MissingParentBlock;
+        try rt.replayBlockIntoFlatLayer(block, block.header.requests_hash);
+    }
+    try runtime_full.finishRecoveredBatch(rt);
+}
+
+/// The writer's half of the limit above: true when startup would refuse to
+/// replay up to `finalized`, so its state must be on disk before the pointer.
+/// Persisting that state evicts every branch not built on it. A `head_hash`
+/// on such a branch is refused here, before anything is written.
+pub fn finalityNeedsState(
+    host: *const runtime_full.FullNodeHost,
+    head_hash: [32]u8,
+    finalized: ?chain_store.BlockPointer,
+) error{FinalizedRewindForbidden}!bool {
+    if (comptime !runtime_full.enabled) return false;
+    const fin = finalized orelse return false;
+    const node = &host.node;
+    if (fin.number -| node.flat.persistedMarker().number <= node.options.max_unpersisted_layers) return false;
+    var cursor = node.flat.layers.layers.get(head_hash);
+    while (cursor) |layer| : (cursor = layer.parent_ptr) {
+        if (std.mem.eql(u8, &layer.block_hash, &fin.hash)) return true;
+    }
+    return error.FinalizedRewindForbidden;
+}
 
 /// Deterministic fault points for tests. Production builds never read this.
 pub const RewindFault = enum { none, after_first_rewind_step, on_rollback_replay };

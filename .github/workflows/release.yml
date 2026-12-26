@@ -60,7 +60,8 @@ jobs:
           - { platform: freebsd-x64, runner: ubuntu-24.04, zig: x86_64-freebsd, rust: x86_64-unknown-freebsd }
           - { platform: win32-arm64-msvc, runner: windows-11-arm, zig: aarch64-windows-msvc, rust: aarch64-pc-windows-msvc, node_arch: arm64 }
           - { platform: win32-x64-msvc, runner: windows-2025, zig: x86_64-windows-msvc, rust: x86_64-pc-windows-msvc, node_arch: x64 }
-          - { platform: win32-ia32-msvc, runner: windows-2025, zig: x86-windows-msvc, rust: i686-pc-windows-msvc, node_arch: x86 }
+          # Node 26 ships neither a Windows x86 runtime nor its node.lib.
+          - { platform: win32-ia32-msvc, runner: windows-2025, zig: x86-windows-msvc, rust: i686-pc-windows-msvc, node_arch: x86, node_version: "22.24.0" }
     defaults:
       run:
         shell: bash
@@ -106,7 +107,7 @@ jobs:
           version: 0.15.2
       - uses: actions/setup-node@v7
         with:
-          node-version: "26.15.1"
+          node-version: ${{ matrix.node_version || '26.15.1' }}
           architecture: ${{ matrix.node_arch }}
       - name: Install Rust target
         run: rustup target add "${{ matrix.rust }}"

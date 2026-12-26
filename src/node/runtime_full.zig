@@ -28,6 +28,7 @@ const state_manager = if (enabled) @import("state-manager") else struct {};
 const parallel_exec = if (enabled) @import("parallel_exec.zig") else struct {};
 pub const queries = if (enabled) @import("runtime_full_queries.zig") else struct {};
 pub const state_backend = if (enabled) @import("../fullnode/state_backend.zig") else struct {};
+const identity = @import("runtime_full_identity.zig");
 
 pub const AttachOptions = struct {
     cache_mb: u32 = 2048,
@@ -72,8 +73,11 @@ pub const FullNodeHost = if (enabled) struct {
     node: fullnode.FullNode,
     staged_hashes: StagedHashes = .{},
     parallel_pool: parallel_exec.WorkerPool,
-    /// False only when a test simulates an unclean shutdown (`kill -9`, OOM,
-    /// power loss): `deinit` then skips the final head flush.
+    /// Ordinary layer writes move the persisted marker without syncing the
+    /// log. Only a successful durable checkpoint advances this height.
+    /// Start conservatively after reopen, even if forkchoice survived.
+    synced_finalized: u64 = 0,
+    /// Skip the head flush on recovery failure or simulated abrupt shutdown.
     flush_on_close: bool = true,
 
     pub fn open(allocator: std.mem.Allocator, datadir: []const u8, options: AttachOptions) !*FullNodeHost {
@@ -151,6 +155,7 @@ pub fn attach(rt: *runtime_mod.NodeRuntime, datadir: []const u8, options: Attach
     if (is_fresh) {
         try seedGenesisFromRuntime(rt, host);
     } else {
+        try identity.verify(rt, host);
         // Cold reopen in O(1): drop in-memory genesis overlay, restore head
         // metadata/header from DiskChainStore, and attach disk directly.
         rt.state.resetOverlay();
@@ -455,13 +460,18 @@ pub fn promoteEngineHead(
     else
         host.node.chain.finalized;
 
+    // Payloads staged between two forkchoices can finalize more blocks than
+    // startup replays. Then write head, state and finality in that order: a
+    // stop after any of the three batches leaves a datadir that opens.
+    const new_head = chain_store.BlockPointer{ .number = head_number, .hash = head_hash };
+    const state_first = try rewind.finalityNeedsState(host, head_hash, next_finalized);
     try host.node.chain.promoteCanonicalChain(
         rev_new.items,
         disconnected.items,
         if (previous_head_hash != null) old_canonical_max else null,
-        .{ .number = head_number, .hash = head_hash },
+        new_head,
         next_safe,
-        next_finalized,
+        if (state_first) null else next_finalized,
         false,
     );
 
@@ -469,10 +479,31 @@ pub fn promoteEngineHead(
     host.node.head_number = head_number;
     rt.state.resetOverlay();
     host.node.attachStateManager(&rt.state, head_hash);
+    // Once promotion committed, both in-memory views must follow the disk
+    // head even when the next batch fails. Retrying that head completes it.
+    if (state_first) {
+        try host.node.flat.flushTo(next_finalized.?.hash, false);
+        try host.node.chain.setForkchoice(new_head, next_safe, next_finalized, false);
+        log.info(.rpc, "fullnode_finality_recorded_after_state finalized={} head={}", .{
+            next_finalized.?.number,
+            head_number,
+        });
+    }
     if (host.node.flat.layers.count() >= host.node.options.max_unpersisted_layers) {
         try host.node.flushRetainingWindow(false);
     }
     pruneRamBlocks(rt, host);
+}
+
+/// A repeated forkchoice can advance finality without moving the head.
+pub fn prepareCurrentFinality(rt: *runtime_mod.NodeRuntime, finality: PromoteFinality) !void {
+    if (comptime !enabled) return;
+    const host = rt.full orelse return;
+    if (!finality.apply) return;
+    const fin = resolveBlockPointer(rt, host, finality.finalized_hash) orelse return;
+    if (try rewind.finalityNeedsState(host, host.node.head_hash, fin)) {
+        try host.node.flat.flushTo(fin.hash, false);
+    }
 }
 
 pub const rewind = @import("runtime_full_rewind.zig");
@@ -485,11 +516,12 @@ pub const ram_recent_window = rewind.ram_recent_window;
 pub const ram_block_retention_bound = rewind.ram_block_retention_bound;
 
 /// Persists `safe` and `finalized` forkchoice pointers in `DiskChainStore` and
-/// flushes finalized `FlatDb` layers in coalesced batches (every 16 finalized
-/// blocks, or immediately when a competing side branch exists) while
+/// batches finalized `FlatDb` writes at 16 layers, or four when a long
+/// unfinalized chain keeps the layer count high. At that threshold,
+/// branches, staged descendants and retention pressure force a flush.
+/// In the meantime,
 /// `hasExecutableState` immediately enforces the finalized floor. Periodic
-/// durable `fsync` runs every 256 finalized blocks and unconditionally on
-/// `FullNodeHost.deinit`.
+/// durable checkpoints cover each 256-block boundary, including jumps.
 pub fn syncFinalityHeads(
     rt: *runtime_mod.NodeRuntime,
     safe_hash: ?[32]u8,
@@ -507,22 +539,44 @@ pub fn syncFinalityHeads(
     {
         host.node.chain.setForkchoice(head_ptr, safe_ptr, fin_ptr, false) catch |err| {
             log.warn(.startup, "fullnode_forkchoice_persist_failed error={s}", .{@errorName(err)});
+            return;
         };
     }
 
-    const fin_hash = finalized_hash orelse return;
-    const fin_node = host.node.flat.layers.layers.get(fin_hash) orelse return;
-    const layer_count = host.node.flat.layers.count();
-    const has_sibling_branch = std.mem.eql(u8, &fin_hash, &host.node.head_hash) and
-        layer_count > @as(usize, fin_node.layer_depth);
-    const batch_ready = fin_node.layer_depth >= 16 or layer_count >= 32;
-    if (batch_ready or has_sibling_branch) {
-        const persisted_gap = fin_node.block_number -| host.node.flat.persistedMarker().number;
-        const durable_checkpoint = persisted_gap >= 256;
-        host.node.flat.flushTo(fin_hash, durable_checkpoint) catch |err| {
-            log.warn(.startup, "fullnode_finalized_flush_failed error={s}", .{@errorName(err)});
-        };
+    const fin = host.node.chain.finalized orelse return;
+    checkpointFinality(host, fin) catch |err| {
+        log.warn(.startup, "fullnode_finalized_flush_failed error={s}", .{@errorName(err)});
+    };
+}
+
+const delayed_batch_threshold = 32;
+
+fn checkpointFinality(host: *FullNodeHost, fin: chain_store.BlockPointer) !void {
+    const db = &host.node.flat;
+    const durable = fin.number / 256 > host.synced_finalized / 256;
+    if (fin.number <= db.persistedMarker().number) {
+        // Retention pressure can write the state before it is finalized.
+        // Sync the existing log, including the new forkchoice pointers.
+        if (!durable) return;
+        try db.kv.write(&.{}, true);
+    } else {
+        const layer = db.layers.layers.get(fin.hash) orelse return;
+        const count = db.layers.count();
+        const has_sibling = std.mem.eql(u8, &fin.hash, &host.node.head_hash) and count > layer.layer_depth;
+        if (!durable and layer.layer_depth < 16 and !has_sibling) {
+            if (count < delayed_batch_threshold) return;
+            // A straight chain can have many descendants above finality.
+            // Only the finalized prefix is flushable. Keep that batch short
+            // and leave room for the next import before the retention limit.
+            if (layer.layer_depth < 4 and count < host.node.options.max_unpersisted_layers -| 1) {
+                if (db.layers.layers.get(host.node.head_hash)) |head| {
+                    if (head.layer_depth == count) return;
+                }
+            }
+        }
+        try db.flushTo(fin.hash, durable);
     }
+    if (durable) host.synced_finalized = fin.number;
 }
 
 fn forkchoiceMatches(existing: ?chain_store.BlockPointer, target: chain_store.BlockPointer) bool {
@@ -693,6 +747,49 @@ pub fn adoptPivotBundle(
     try restoreHeadOnReopen(rt, host);
 }
 
+fn restoreHeader(rt: *runtime_mod.NodeRuntime, hdr: *const primitives.BlockHeader.BlockHeader) void {
+    rt.head_block_timestamp = hdr.timestamp;
+    if (!rt.dev_runtime.config.block_gas_limit_overridden and hdr.gas_limit > 0) {
+        rt.dev_runtime.config.block_gas_limit = hdr.gas_limit;
+    }
+    if (hdr.base_fee_per_gas) |bf| {
+        const child_fork = rt.hardforkAt(hdr.number + 1, hdr.timestamp + 1);
+        rt.base_fee = if (child_fork.isAtLeast(.LONDON))
+            block_builder.expectedBaseFeePerGas(hdr) catch bf
+        else
+            bf;
+    }
+    if (hdr.excess_blob_gas) |excess| {
+        rt.blob_base_fee = blob_fee.blobBaseFeeAt(rt.hardfork_config, hdr.number, hdr.timestamp, excess);
+    }
+}
+
+/// A delayed batch can leave a few finalized layers behind after a crash.
+/// Finish only the verified prefix before accepting new payloads. The saved
+/// canonical index stays in place until forkchoice validates a new head.
+pub fn finishRecoveredBatch(rt: *runtime_mod.NodeRuntime) !void {
+    if (comptime !enabled) return;
+    const host = rt.full orelse return;
+    const node = &host.node;
+    const saved = node.chain.head orelse return;
+    const marker = node.flat.persistedMarker();
+    // Below the delayed-write threshold preserve the short-window restart
+    // contract: the marker remains the head with finalized layers in RAM.
+    if (saved.number -| marker.number < delayed_batch_threshold) return;
+    const fin = node.chain.finalized orelse return;
+    if (node.head_number >= fin.number or fin.number <= marker.number) return;
+    const block = rt.blockchain.getBlockLocal(fin.hash) orelse return error.MissingCanonicalBlock;
+    try node.flat.flushTo(fin.hash, false);
+    node.head_hash = fin.hash;
+    node.head_number = fin.number;
+    rt.state.resetOverlay();
+    node.attachStateManager(&rt.state, fin.hash);
+    rt.head_block_number = fin.number;
+    restoreHeader(rt, &block.header);
+    rt.blockchain.block_store.cached_head = fin.number;
+    rt.blockchain.block_store.cached_head_count = rt.blockchain.block_store.canonical_chain.count();
+}
+
 fn restoreHeadOnReopen(rt: *runtime_mod.NodeRuntime, host: *FullNodeHost) !void {
     rt.head_block_number = host.node.head_number;
     if (host.node.chain.safe) |s| rt.engine_safe_hash = s.hash;
@@ -718,21 +815,7 @@ fn restoreHeadOnReopen(rt: *runtime_mod.NodeRuntime, host: *FullNodeHost) !void 
         var owned_transferred = false;
         defer if (!owned_transferred) d.deinit(rt.allocator);
 
-        const hdr = d.block.header;
-        rt.head_block_timestamp = hdr.timestamp;
-        if (!rt.dev_runtime.config.block_gas_limit_overridden and hdr.gas_limit > 0) {
-            rt.dev_runtime.config.block_gas_limit = hdr.gas_limit;
-        }
-        if (hdr.base_fee_per_gas) |bf| {
-            const child_fork = rt.hardforkAt(hdr.number + 1, hdr.timestamp + 1);
-            rt.base_fee = if (child_fork.isAtLeast(.LONDON))
-                block_builder.expectedBaseFeePerGas(&hdr) catch bf
-            else
-                bf;
-        }
-        if (hdr.excess_blob_gas) |excess| {
-            rt.blob_base_fee = blob_fee.blobBaseFeeAt(rt.hardfork_config, hdr.number, hdr.timestamp, excess);
-        }
+        restoreHeader(rt, &d.block.header);
 
         // Seed head block cleanly into `rt.blockchain` without orphan status so
         // `getBlockByNumber(head)` and parent lookups work immediately in O(1).
@@ -776,6 +859,7 @@ fn resolveBlockPointer(
 }
 
 fn seedGenesisFromRuntime(rt: *runtime_mod.NodeRuntime, host: *FullNodeHost) !void {
+    try identity.record(rt, host);
     const genesis_block = (try rt.blockchain.getBlockByNumber(0)) orelse return error.MissingGenesisBlock;
     const header_rlp = try primitives.BlockHeader.rlpEncode(&genesis_block.header, rt.allocator);
     defer rt.allocator.free(header_rlp);

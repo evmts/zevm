@@ -595,6 +595,24 @@ pub fn build(b: *std.Build) void {
     schema_config_smoke.addCheck(.{ .expect_stderr_match = "failureClass=schema" });
     startup_smoke_step.dependOn(&schema_config_smoke.step);
 
+    const datadir_lock_smoke_exe = b.addExecutable(.{
+        .name = "datadir-lock-smoke",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tools/datadir_lock_smoke.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+    });
+    const run_datadir_lock_smoke = b.addRunArtifact(datadir_lock_smoke_exe);
+    run_datadir_lock_smoke.step.dependOn(launch_policy_preflight_step);
+    run_datadir_lock_smoke.addArtifactArg(exe);
+    const datadir_lock_smoke_step = b.step(
+        "datadir-lock-smoke",
+        "Check that a second zevm process cannot open an owned --datadir",
+    );
+    datadir_lock_smoke_step.dependOn(&run_datadir_lock_smoke.step);
+    startup_smoke_step.dependOn(datadir_lock_smoke_step);
+
     const rlp_tests_mod = b.createModule(.{
         .root_source_file = b.path("tools/rlp_tests.zig"),
         .target = target,

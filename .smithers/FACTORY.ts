@@ -164,7 +164,7 @@ export const factory = S.Factory({
     )
   },
   // Permanent Smithers Cloud switchover:
-  // Smithers Cloud lands human-approved Changes and pushes main to GitHub,
+  // Smithers Cloud lands reviewed Changes and pushes main to GitHub,
   // which automatically triggers GitHub Actions CI, docs publishing (zevm.sh),
   // Lighthouse backpressure audits, and tagged npm/GitHub releases.
   github: S.Github.Policy({

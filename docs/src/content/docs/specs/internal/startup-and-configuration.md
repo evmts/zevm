@@ -193,7 +193,7 @@ Canonical release metadata artifact for baked defaults:
 - `light-default-checkpoints.json` top-level fields are exactly `schemaVersion`, `releaseIdentifier`, and `defaults`
 - `schemaVersion` is `zevm-light-default-checkpoints.v1`
 - `releaseIdentifier` matches the publishing `releaseIdentifier`
-- `defaults` contains exactly `mainnet`, `sepolia`, and `holesky`; each value is a `0x`-prefixed 32-byte hash (`Hash32`) equal to that release/build's bundled baked default for the network
+- `defaults` contains exactly `mainnet`, `sepolia`, `holesky`, and `hoodi`; each value is a `0x`-prefixed 32-byte hash (`Hash32`) equal to that release/build's bundled baked default for the network
 - values are immutable per published release identifier; corrections publish a new release identifier with its own `light-default-checkpoints.json`
 - correction releases include one release-notes supersession note under heading `## ZEVM Supersession Note` with required lines: `schemaVersion`, `supersedesReleaseIdentifier`, `correctedArtifacts`, and `reason`
 - publication-time validation gate is mandatory for canonical publication claims: before a release is treated or announced as canonical under this contract, CI/release automation validates both required artifacts (`release-tuple.json`, `light-default-checkpoints.json`) from published release assets against PRD section 3.4 requirements
@@ -205,7 +205,7 @@ Canonical release metadata artifact for baked defaults:
 - phase 1 does not define a runtime JSON-RPC or CLI surface to directly report `releaseIdentifier`; operators identify release/build boundaries from preserved provenance records
 - phase-1 source-build provenance has exactly two states: metadata-backed published-release provenance and operator-recorded unreleased-commit provenance
 - metadata-backed published-release flow is strict and ordered: select one `releaseIdentifier` -> fetch required assets for that identifier -> validate PRD section 3.4 invariants -> materialize pinned commits/toolchain -> build
-- unreleased-commit flow has no release-asset discovery step; operators derive and record `(zevmGitRevision, voltaireGitRevision, guillotineMiniGitRevision, zigVersion)` from local state
+- unreleased-commit flow has no release-asset discovery step; operators derive and record `(zevmGitRevision, voltaireGitRevision, guillotineGitRevision, guillotineMiniGitRevision, zigVersion)` from local state
 - operators must not mix metadata assets across `releaseIdentifier` values and must not claim metadata-backed reproducibility for metadata-invalid identifiers or unreleased commit builds
 
 Persisted checkpoint startup-input contract:

@@ -132,6 +132,7 @@ pub const BaseSnapshot = struct {
         code_hash: [32]u8,
         arena: std.mem.Allocator,
         scratch: *std.ArrayList(u8),
+        scratch_alloc: std.mem.Allocator,
     ) ![]const u8 {
         if (isEmptyHash(code_hash)) return &.{};
         if (comptime !zevm_build_options.light_only_wasm) {
@@ -139,7 +140,7 @@ pub const BaseSnapshot = struct {
         }
         if (self.flat) |fdb| {
             if (fdb.peekCodeConst(self.tip_node, code_hash)) |code| return code;
-            if (try fdb.getCodeConst(self.tip_node, code_hash, scratch, arena)) {
+            if (try fdb.getCodeConst(self.tip_node, code_hash, scratch, scratch_alloc)) {
                 return try arena.dupe(u8, scratch.items);
             }
         }
@@ -151,23 +152,45 @@ pub const BaseSnapshot = struct {
         addr: primitives.Address,
         arena: std.mem.Allocator,
         scratch: *std.ArrayList(u8),
+        scratch_alloc: std.mem.Allocator,
     ) !AccountValue {
         const journal = &self.sm.journaled_state;
         const overlay_acct = journal.account_cache.cache.get(addr);
         const overlay_code = journal.contract_cache.cache.get(addr);
         if (overlay_acct != null or overlay_code != null) {
-            return self.resolveOverlayAccount(addr, overlay_acct, overlay_code, arena, scratch);
+            return self.resolveOverlayAccount(addr, overlay_acct, overlay_code, arena, scratch, scratch_alloc);
         }
         if (comptime !zevm_build_options.light_only_wasm) {
             if (self.has_backend) {
                 if (journal.deleted_accounts.map.contains(addr)) return .{};
                 if (journal.read_account_cache.get(addr)) |maybe_acc| {
                     const acc = maybe_acc orelse return .{};
-                    return self.buildBackendAccount(acc.balance, acc.nonce, acc.code_hash, acc.storage_root, arena, scratch);
+                    return self.buildBackendAccount(
+                        acc.balance,
+                        acc.nonce,
+                        acc.code_hash,
+                        acc.storage_root,
+                        arena,
+                        scratch,
+                        scratch_alloc,
+                    );
                 }
                 if (self.flat) |fdb| {
-                    const rec = (try fdb.getAccountConst(self.tip_node, addr.bytes, scratch, arena)) orelse return .{};
-                    return self.buildBackendAccount(rec.balance, rec.nonce, rec.code_hash, rec.storage_root, arena, scratch);
+                    const rec = (try fdb.getAccountConst(
+                        self.tip_node,
+                        addr.bytes,
+                        scratch,
+                        scratch_alloc,
+                    )) orelse return .{};
+                    return self.buildBackendAccount(
+                        rec.balance,
+                        rec.nonce,
+                        rec.code_hash,
+                        rec.storage_root,
+                        arena,
+                        scratch,
+                        scratch_alloc,
+                    );
                 }
             }
         }
@@ -184,6 +207,7 @@ pub const BaseSnapshot = struct {
         overlay_code: ?[]const u8,
         arena: std.mem.Allocator,
         scratch: *std.ArrayList(u8),
+        scratch_alloc: std.mem.Allocator,
     ) !AccountValue {
         const journal = &self.sm.journaled_state;
         var balance: u256 = 0;
@@ -198,7 +222,7 @@ pub const BaseSnapshot = struct {
         } else if (comptime !zevm_build_options.light_only_wasm) {
             if (self.has_backend and !journal.deleted_accounts.map.contains(addr)) {
                 if (self.flat) |fdb| {
-                    if (try fdb.getAccountConst(self.tip_node, addr.bytes, scratch, arena)) |rec| {
+                    if (try fdb.getAccountConst(self.tip_node, addr.bytes, scratch, scratch_alloc)) |rec| {
                         balance = rec.balance;
                         nonce = rec.nonce;
                         code_hash = rec.code_hash;
@@ -216,7 +240,7 @@ pub const BaseSnapshot = struct {
                 primitives.Hash.keccak256(c);
             break :blk c;
         } else if (!isEmptyHash(code_hash))
-            try self.loadCodeByHash(code_hash, arena, scratch)
+            try self.loadCodeByHash(code_hash, arena, scratch, scratch_alloc)
         else
             &.{};
         if (code.len == 0) code_hash = primitives.EMPTY_CODE_HASH;
@@ -239,9 +263,13 @@ pub const BaseSnapshot = struct {
         storage_root: [32]u8,
         arena: std.mem.Allocator,
         scratch: *std.ArrayList(u8),
+        scratch_alloc: std.mem.Allocator,
     ) !AccountValue {
         const code_hash = if (isEmptyHash(raw_code_hash)) primitives.EMPTY_CODE_HASH else raw_code_hash;
-        const code = if (isEmptyHash(code_hash)) &.{} else try self.loadCodeByHash(code_hash, arena, scratch);
+        const code = if (isEmptyHash(code_hash))
+            &.{}
+        else
+            try self.loadCodeByHash(code_hash, arena, scratch, scratch_alloc);
         return .{
             .exists = true,
             .non_empty = nonce != 0 or balance != 0 or code.len != 0,
@@ -455,6 +483,7 @@ const LocalSlot = struct {
 /// Tracks exact read-sets and net write-sets for value-based commit validation.
 pub const SpeculativeHost = struct {
     arena: std.mem.Allocator,
+    scratch_alloc: std.mem.Allocator,
     base: *const BaseSnapshot,
     mv: *MVMemory,
     tx_idx: u32,
@@ -507,7 +536,7 @@ pub const SpeculativeHost = struct {
             .storage_root = if (ver.cleared_storage) flat_codec.empty_trie_root else flat_codec.empty_trie_root,
         } else blk: {
             from_base = true;
-            break :blk try self.base.getAccount(addr, self.arena, self.scratch);
+            break :blk try self.base.getAccount(addr, self.arena, self.scratch, self.scratch_alloc);
         };
 
         gop.value_ptr.* = .{ .orig = val, .curr = val };
@@ -593,7 +622,7 @@ pub const SpeculativeHost = struct {
             0
         else blk: {
             from_base = true;
-            break :blk try self.base.getStorage(addr, slot, self.scratch, self.arena);
+            break :blk try self.base.getStorage(addr, slot, self.scratch, self.scratch_alloc);
         };
 
         gop.value_ptr.* = .{ .orig = val, .curr = val };
@@ -627,7 +656,7 @@ pub const SpeculativeHost = struct {
             self.force_serial = true;
             return false;
         }
-        const has = try self.base.hasStorage(addr, self.scratch, self.arena);
+        const has = try self.base.hasStorage(addr, self.scratch, self.scratch_alloc);
         try self.read_has_storage.append(self.arena, .{ .address = addr.bytes, .has_storage = has, .from_base = true });
         return has;
     }

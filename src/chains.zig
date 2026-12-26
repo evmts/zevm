@@ -353,8 +353,8 @@ pub fn EvmTypeFor(comptime chain: ChainId, comptime hardfork_override: ?primitiv
 ///
 /// For chains in the `.ethereum` execution class (`ethereum`, `base`, `arbitrum_one`,
 /// `arbitrum_nova`, `gnosis`, `mantle`, `cronos`, `plasma`, `arc` + testnets), wraps
-/// `guillotine_backend.ReusableEvm` directly (supporting all London..Amsterdam hardforks
-/// and exact `guillotine-mini` tracing fallback). For specialized non-Ethereum execution
+/// `guillotine_backend.ReusableEvm` directly (Guillotine for London..Osaka, and
+/// `guillotine-mini` for tracing and every other fork). For specialized non-Ethereum execution
 /// classes (`polygon`, `monad`, `op_stack`, `bsc`, `hyperevm`, `tempo`, `avalanche`),
 /// compiles ONLY that chain's single `EvmTypeFor(chain, null)` specialization with zero
 /// runtime chain branching and rejects incompatible `guillotine-mini` inspector requests

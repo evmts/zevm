@@ -87,6 +87,34 @@ try {
   native.nodeDestroy(node);
   native.nodeDestroy(other);
 }
+// Amsterdam has SLOTNUM (EIP-7843) and logs plain transfers (EIP-7708). Osaka has neither.
+// Simulation, mining, and tracing must agree on which rules apply.
+for (const [hardfork, amsterdam] of [['osaka', false], ['amsterdam', true]]) {
+  const handle = native.nodeCreate(JSON.stringify({ hardfork }));
+  try {
+    const [from] = rpc('eth_accounts', [], handle).result;
+    const mine = (tx) => {
+      const hash = rpc('eth_sendTransaction', [{ from, gas: '0x30d40', ...tx }], handle).result;
+      assert.equal(rpc('evm_mine', [], handle).error, undefined);
+      return rpc('eth_getTransactionReceipt', [hash], handle).result;
+    };
+    assert.equal(rpc('anvil_setCode', [address, '0x4b5000'], handle).error, undefined); // SLOTNUM POP STOP
+    assert.equal(rpc('eth_call', [{ from, to: address }, 'latest'], handle).error === undefined, amsterdam);
+    const estimate = rpc('eth_estimateGas', [{ from, to: address }], handle);
+    if (amsterdam) assert.equal(Number(estimate.result), 21004);
+    const slotnum = mine({ to: address });
+    assert.equal(slotnum.status, amsterdam ? '0x1' : '0x0');
+    assert.equal(Number(slotnum.gasUsed), amsterdam ? 21004 : 200000);
+    const trace = rpc('debug_traceTransaction', [slotnum.transactionHash], handle).result;
+    assert.deepEqual([trace.failed, trace.gas], [!amsterdam, Number(slotnum.gasUsed)]);
+
+    const transfer = mine({ to: '0x' + '0'.repeat(36) + 'beef', value: '0x1' });
+    assert.equal(transfer.status, '0x1');
+    assert.deepEqual(transfer.logs.map((log) => log.address), amsterdam ? ['0x' + 'f'.repeat(39) + 'e'] : []);
+  } finally {
+    native.nodeDestroy(handle);
+  }
+}
 assert.throws(() => native.nodeRpc(node, '{}'), /closed/);
 native.nodeDestroy(node);
 console.log('native execution smoke passed');
@@ -248,6 +276,12 @@ function flatLsmFullClientSmoke() {
       assert.equal(call(first, 'eth_blockNumber').result, '0x1');
       assert.equal(call(first, 'eth_getBalance', [target, 'latest']).result, '0x1234');
       assert.ok(Array.isArray(call(first, 'engine_exchangeCapabilities', [[]]).result));
+      // One node owns a datadir: a second handle is refused with either engine.
+      for (const engine of ['flat_lsm', 'legacy_disk']) {
+        const second = JSON.stringify({ ...JSON.parse(cfg), storage_engine: engine });
+        assert.throws(() => native.nodeCreate(second), { code: 'ZEVM_INIT_FAILED' });
+      }
+      assert.equal(call(first, 'eth_blockNumber').result, '0x1');
     } finally {
       native.nodeDestroy(first);
     }
@@ -268,6 +302,11 @@ function flatLsmFullClientSmoke() {
 }
 
 flatLsmFullClientSmoke();
+// Exercise the public SDK against the exact addon being qualified.
+require('node:child_process').execFileSync(process.execPath, [path.join(__dirname, 'dev-state-smoke.mjs')], {
+  env: { ...process.env, ZEVM_NATIVE_PATH: path.resolve(process.argv[2]) },
+  stdio: 'inherit',
+});
 asyncSmoke().catch((err) => {
   console.error(err);
   process.exitCode = 1;

@@ -228,6 +228,80 @@ test "ReusableEvm routes pre-London Istanbul/Berlin to guillotine-mini and Londo
     try std.testing.expectEqual(@as(u64, 2710), try gasUsed(&reusable, london_req));
 }
 
+/// `prefix` leaves one word on the stack; return it.
+fn returnTop(comptime prefix: []const u8) []const u8 {
+    // PUSH1 0, MSTORE, PUSH1 32, PUSH1 0, RETURN
+    return prefix ++ [_]u8{ 0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xf3 };
+}
+
+test "ReusableEvm runs Amsterdam opcodes on guillotine-mini and rejects them on Osaka" {
+    const allocator = std.testing.allocator;
+    const target = primitives.Address.fromU256(target_seed);
+    const Case = struct { code: []const u8, word: u256 };
+    const cases = [_]Case{
+        // EIP-7843 SLOTNUM. ZEVM has no slot source yet, so it reads 0.
+        .{ .code = returnTop(&.{0x4b}), .word = 0 },
+        // The next three programs come from the EIP-8024 test vectors.
+        // DUPN 17 copies the bottom item, 1.
+        .{ .code = returnTop(&([_]u8{ 0x60, 0x01, 0x60, 0x00 } ++ [_]u8{0x80} ** 15 ++ [_]u8{ 0xe6, 0x80 })), .word = 1 },
+        // SWAPN 17 swaps the bottom item, 1, with the top item, 2.
+        .{ .code = returnTop(&([_]u8{ 0x60, 0x01, 0x60, 0x00 } ++ [_]u8{0x80} ** 15 ++ [_]u8{ 0x60, 0x02, 0xe7, 0x80 })), .word = 1 },
+        // EXCHANGE 1 2 turns [2, 1, 0] into [2, 0, 1]; two POPs expose the 1.
+        .{ .code = returnTop(&.{ 0x60, 0x00, 0x60, 0x01, 0x60, 0x02, 0xe8, 0x8e, 0x50, 0x50 }), .word = 1 },
+    };
+
+    var reusable = guillotine_backend.ReusableEvm.init(allocator);
+    defer reusable.deinit();
+    for (cases) |case| {
+        var sm = try state_manager.StateManager.init(allocator, null);
+        defer sm.deinit();
+        var adapter = host_adapter.HostAdapter{ .state = &sm };
+        try sm.setCode(target, case.code);
+
+        const amsterdam_req = testRequest(&adapter, .AMSTERDAM, target, case.code);
+        try std.testing.expect(!guillotine_backend.handles(amsterdam_req));
+        try std.testing.expectEqual(case.word, try outputWord(&reusable, amsterdam_req));
+
+        // The same bytes stay undefined on Osaka, which Guillotine still runs.
+        const osaka_req = testRequest(&adapter, .OSAKA, target, case.code);
+        try std.testing.expect(guillotine_backend.handles(osaka_req));
+        var osaka = try reusable.execute(allocator, osaka_req);
+        defer osaka.deinit(allocator);
+        try std.testing.expect(!osaka.success);
+        try std.testing.expectEqual(@as(u64, 0), osaka.gas_left);
+    }
+}
+
+test "every built-in backend charges Amsterdam gas for a new storage slot" {
+    const allocator = std.testing.allocator;
+    const target = primitives.Address.fromU256(target_seed);
+    // PUSH1 1, PUSH1 0, SSTORE, STOP
+    const code = [_]u8{ 0x60, 0x01, 0x60, 0x00, 0x55, 0x00 };
+    const pushes = 6;
+    const Case = struct { fork: primitives.Hardfork, gas: u64 };
+    const cases = [_]Case{
+        // EIP-2929 cold slot + EIP-2200 set.
+        .{ .fork = .OSAKA, .gas = pushes + 2_100 + 20_000 },
+        // EIP-8038 cold slot + STORAGE_WRITE, then EIP-8037 state gas (64 bytes at 1530).
+        .{ .fork = .AMSTERDAM, .gas = pushes + 2_100 + 10_000 + 64 * 1_530 },
+    };
+    for (cases) |case| {
+        for ([_]evm_backend.BackendKind{ .guillotine_mini, .guillotine }) |kind| {
+            var sm = try state_manager.StateManager.init(allocator, null);
+            defer sm.deinit();
+            var adapter = host_adapter.HostAdapter{ .state = &sm };
+            try sm.setCode(target, &code);
+            var request = testRequest(&adapter, case.fork, target, &code);
+            request.gas = 200_000;
+            var result = try evm_backend.fromKind(kind).execute(allocator, request);
+            defer result.deinit(allocator);
+            try std.testing.expect(result.success);
+            try std.testing.expectEqual(case.gas, request.gas - result.gas_left);
+            try std.testing.expectEqual(@as(u256, 1), try sm.getStorage(target, 0));
+        }
+    }
+}
+
 test "ReusableEvm prunes EIP-161 touched empty accounts and stale storage on London+" {
     const allocator = std.testing.allocator;
     var sm = try state_manager.StateManager.init(allocator, null);

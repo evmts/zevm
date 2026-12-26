@@ -13,13 +13,26 @@ pub const batch_threshold = 32;
 pub const Node = struct {
     seq: u64,
     entry: block.Entry,
-    links: []?*Node,
+    height: usize,
+    // A word of the big-endian key prefix replaces the redundant links
+    // pointer. Equal prefixes still require a full key and sequence comparison.
+    prefix: usize,
 
-    fn next(self: *const Node, level: usize) ?*Node {
-        return @atomicLoad(?*Node, &self.links[level], .acquire);
+    // Every node is the beginning of one allocation containing its tower.
+    const links_offset = std.mem.alignForward(usize, @sizeOf(Node), @alignOf(?*Node));
+
+    inline fn links(self: *Node) []?*Node {
+        const bytes: [*]u8 = @ptrCast(self);
+        const slot: [*]?*Node = @ptrCast(@alignCast(bytes + links_offset));
+        return slot[0..self.height];
+    }
+
+    fn next(self: *Node, level: usize) ?*Node {
+        return @atomicLoad(?*Node, &self.links()[level], .acquire);
     }
 
     fn lessThan(_: void, a: *Node, b: *Node) bool {
+        if (a.prefix != b.prefix) return a.prefix < b.prefix;
         return a.precedes(b.entry.key, b.seq);
     }
 
@@ -31,6 +44,11 @@ pub const Node = struct {
         };
     }
 };
+
+/// Orders an unpublished slice of prepared nodes without modifying any node.
+pub fn sortBatch(nodes: []*Node) void {
+    std.mem.sortUnstable(*Node, nodes, {}, Node.lessThan);
+}
 
 pub const Memtable = struct {
     allocator: std.mem.Allocator,
@@ -63,15 +81,11 @@ pub const Memtable = struct {
     /// contiguous arena slab so skip-list links and key bytes share cache lines.
     fn allocNode(self: *Memtable, key: []const u8, value: ?[]const u8, seq: u64, height: usize) !*Node {
         std.debug.assert(height >= 1 and height <= max_height);
-        const links_off = std.mem.alignForward(usize, @sizeOf(Node), @alignOf(?*Node));
-        const key_off = links_off + height * @sizeOf(?*Node);
+        const key_off = Node.links_offset + height * @sizeOf(?*Node);
         const val_len = if (value) |bytes| bytes.len else 0;
         const total = key_off + key.len + val_len;
         const raw = try self.arena.allocator().alignedAlloc(u8, .fromByteUnits(@alignOf(Node)), total);
         const node: *Node = @ptrCast(raw.ptr);
-        const links_ptr: [*]?*Node = @ptrCast(@alignCast(raw.ptr + links_off));
-        const links = links_ptr[0..height];
-        @memset(links, null);
         const owned_key = raw[key_off..][0..key.len];
         @memcpy(owned_key, key);
         const owned_val: ?[]const u8 = if (value) |bytes| blk: {
@@ -79,7 +93,13 @@ pub const Memtable = struct {
             @memcpy(dst, bytes);
             break :blk dst;
         } else null;
-        node.* = .{ .seq = seq, .entry = .{ .key = owned_key, .value = owned_val }, .links = links };
+        node.* = .{
+            .seq = seq,
+            .entry = .{ .key = owned_key, .value = owned_val },
+            .height = height,
+            .prefix = @intCast(block.prefix8(owned_key) >> (64 - @bitSizeOf(usize))),
+        };
+        @memset(node.links(), null);
         return node;
     }
 
@@ -96,31 +116,31 @@ pub const Memtable = struct {
         var before: [max_height]*Node = undefined;
         const cur_top = self.max_level.load(.monotonic);
         if (cur_top == 0) {
-            for (before[0..node.links.len]) |*slot| slot.* = self.head;
+            for (before[0..node.height]) |*slot| slot.* = self.head;
         } else {
-            if (node.links.len > cur_top) {
-                for (before[cur_top..node.links.len]) |*slot| slot.* = self.head;
+            if (node.height > cur_top) {
+                for (before[cur_top..node.height]) |*slot| slot.* = self.head;
             }
             const after = self.searchWriter(node.entry.key, node.seq, cur_top, &before);
             std.debug.assert(after == null or after.?.seq != node.seq);
         }
         self.splice(node, &before);
-        if (node.links.len > cur_top) {
-            self.max_level.store(node.links.len, .release);
+        if (node.height > cur_top) {
+            self.max_level.store(node.height, .release);
         }
     }
 
     /// Publish from level zero upward. Advance the predecessor array so it
     /// can serve as the search finger for the next node in sorted order.
     fn splice(self: *Memtable, node: *Node, before: *[max_height]*Node) void {
-        for (node.links, 0..) |*slot, level| {
+        for (node.links(), 0..) |*slot, level| {
             const previous = before[level];
-            slot.* = previous.links[level];
-            @atomicStore(?*Node, &previous.links[level], node, .release);
+            slot.* = previous.links()[level];
+            @atomicStore(?*Node, &previous.links()[level], node, .release);
             before[level] = node;
         }
         const value_len = if (node.entry.value) |value| value.len else 0;
-        self.bytes += @sizeOf(Node) + node.links.len * @sizeOf(?*Node) + node.entry.key.len + value_len;
+        self.bytes += @sizeOf(Node) + node.height * @sizeOf(?*Node) + node.entry.key.len + value_len;
     }
 
     /// Writer only. The sequence numbers still encode original WAL order.
@@ -131,7 +151,13 @@ pub const Memtable = struct {
             for (nodes) |node| self.link(node);
             return;
         }
-        std.mem.sortUnstable(*Node, nodes, {}, Node.lessThan);
+        sortBatch(nodes);
+        self.linkSortedBatch(nodes);
+    }
+
+    /// Writer only. Nodes must have been ordered by sortBatch for this column.
+    pub fn linkSortedBatch(self: *Memtable, nodes: []const *Node) void {
+        std.debug.assert(nodes.len >= batch_threshold);
         var finger: [max_height]*Node = @splat(self.head);
         var top = self.max_level.load(.monotonic);
         for (nodes) |node| {
@@ -139,14 +165,14 @@ pub const Memtable = struct {
             // higher levels the old predecessor is still the correct one.
             var level: usize = 0;
             while (level < top) : (level += 1) {
-                const next = finger[level].links[level] orelse break;
+                const next = finger[level].links()[level] orelse break;
                 if (!Node.lessThan({}, next, node)) break;
             }
             if (level != 0) {
                 var prev = finger[level - 1];
                 while (level != 0) {
                     level -= 1;
-                    while (prev.links[level]) |next| {
+                    while (prev.links()[level]) |next| {
                         if (!Node.lessThan({}, next, node)) break;
                         prev = next;
                     }
@@ -154,7 +180,7 @@ pub const Memtable = struct {
                 }
             }
             self.splice(node, &finger);
-            top = @max(top, node.links.len);
+            top = @max(top, node.height);
         }
         self.max_level.store(top, .release);
     }
@@ -174,8 +200,8 @@ pub const Memtable = struct {
         var stop: ?*Node = null;
         while (true) {
             level -= 1;
-            var next = node.links[level];
-            while (next) |candidate| : (next = node.links[level]) {
+            var next = node.links()[level];
+            while (next) |candidate| : (next = node.links()[level]) {
                 if (candidate == stop) break;
                 if (!candidate.precedes(key, seq)) break;
                 node = candidate;
@@ -282,7 +308,7 @@ test "batch linking matches sequential links at intermediate snapshot sequences"
             seq += 1;
             var key = [_]u8{0} ** 12;
             std.mem.writeInt(u32, key[8..12], prng.random().intRangeLessThan(u32, 0, 300), .big);
-            const len = if (seq % 7 == 0) seq % 12 else key.len;
+            const len: usize = if (seq % 7 == 0) @intCast(seq % 12) else key.len;
             const value: ?[]const u8 = if (seq % 5 == 0) null else std.mem.asBytes(&seq);
             reference.link(try reference.prepare(key[0..len], value, seq));
             node.* = try actual.prepare(key[0..len], value, seq);

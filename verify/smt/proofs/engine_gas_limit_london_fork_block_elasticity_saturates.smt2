@@ -9,7 +9,7 @@
 ;; Method  : assert hypotheses and NOT(claim). Expected `unsat`: no
 ;;           counterexample exists over the full bit-precise input space.
 ;; Modeled Zig source:
-;; --- src/block_builder.zig:1100 (validateGasLimit)
+;; --- src/block_builder.zig:1105 (validateGasLimit)
 ;;   | pub fn validateGasLimit(
 ;;   |     header: *const primitives.BlockHeader.BlockHeader,
 ;;   |     parent: *const primitives.BlockHeader.BlockHeader,

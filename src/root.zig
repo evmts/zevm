@@ -160,10 +160,14 @@ test {
     _ = @import("node/runtime_test.zig");
     _ = @import("node/runtime_disk_test.zig");
     if (!zevm_build_options.light_only_wasm and builtin.target.cpu.arch != .wasm32) {
+        _ = @import("node/datadir_lock.zig");
+        _ = @import("node/runtime_datadir_lock_test.zig");
         _ = @import("node/runtime_full_test.zig");
+        _ = @import("node/runtime_full_identity_test.zig");
         _ = @import("node/parallel_exec_test.zig");
         _ = @import("node/runtime_forkchoice_safety_test.zig");
         _ = @import("node/runtime_preview_root_test.zig");
+        _ = @import("node/runtime_full_finality_gap_test.zig");
         _ = @import("node/runtime_full_rewind_test.zig");
         _ = @import("node/runtime_full_soak_test.zig");
     }
@@ -171,6 +175,7 @@ test {
     _ = @import("node/fork_disk_cache_test.zig");
     _ = @import("node/fork_root_test.zig");
     _ = @import("node/history_index.zig");
+    _ = @import("node/historical_replay_test.zig");
     _ = @import("node/config.zig");
     _ = @import("node/node.zig");
     _ = @import("receipt_index_test.zig");

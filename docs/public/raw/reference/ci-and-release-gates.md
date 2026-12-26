@@ -29,6 +29,8 @@ zig build verify
 
 `zig build dependency-preflight` checks the Zig version against `--zig-version`, confirms that the `.deps/voltaire`, `.deps/guillotine`, and `.deps/guillotine-mini` checkouts that `build.zig.zon` resolves by path exist, and fails unless each checkout's `HEAD` is the commit pinned in `native-dependencies.json` (or the commit passed with `--voltaire-revision`, `--guillotine-revision`, and `--guillotine-mini-revision`). `zig build test` also runs the test-graph checker, which fails if any `src/**/*_test.zig` file is not reachable from `src/root.zig`. `zig build verify-fast` runs that default unit/integration test graph. `zig build verify-formal` runs the 4-layer Guillotine-style formal verification stack (254 Lean 4 `ZevmSpec` theorems + 110k Zig↔Lean differential vectors, 121 bit-precise SMT-LIB2 theorems / 201 Bitwuzla+Z3 queries / 90 SHA-256 source pins, 35/35 compiled `ReleaseFast` LLVM 20 IR kernel pairs proved on Bitwuzla, and 29 Zean Zig-AIR → Lean 4 operational-semantics theorems; see `verify/verification-report-77116d32.json`). `zig build fuzz`, `zig build fuzz-campaign`, and `zig build fuzz-c-abi` execute all **117 native `std.testing.fuzz` targets** and the multi-threaded leak-checked havoc harness (supporting `-Dfuzz-filter=<substr>` and `--fuzz` on Linux; use `./tools/fuzz_ubuntu.sh --optimize ReleaseSafe --seconds 30 --jobs 8` to run all coverage-guided targets locally on Ubuntu or remotely on a bare-metal Linux host). `zig build c-smoke` validates the public C ABI header/library contract. `zig build npm-smoke` validates the local N-API addon through Node. `zig build release-binaries` and `zig build npm-platform-artifacts` build artifacts for the selected target; multi-platform release jobs run them in an OS/architecture matrix. `zig build qualification-check` validates the release qualification map schema and covered-row evidence references, but it does not execute the referenced behavioral tests by itself. `zig build abi-tests` runs every `lib/ethereum-tests/ABITests` vector against Voltaire's `primitives.Abi`: each case must encode its `args` to `result` and round-trip through decode, and the explicit `exclusions` list in `tools/abi_tests.zig` names each unsupported case with its reason (a stale exclusion fails). Initialize the fixtures with `git submodule update --init --depth 1 -- lib/ethereum-tests`. `zig build verify` runs `verify-fast`, `abi-tests`, `trie-tests`, and the active official external suite slices encoded in `tools/external_verify.zig`, including `RLPTests`.
 
+`zig build datadir-lock-smoke` starts real `zevm` processes on one `--datadir` and fails if a second one starts or the first one loses a block, for every pair of storage engines. `zig build test` and `zig build verify-fast` include it.
+
 ## Smithers Incremental CI
 
 `scripts/smthrs ci '//...'` runs the same Zig, npm, formatting, and benchmark checks as cached Smithers targets declared in the root `PACKAGE.ts`, `bench/**/PACKAGE.ts`, and `.smithers/PACKAGE.ts`. Unchanged targets replay from the local cache in `.smithers/cache` and from the Smithers remote cache. See [`.smithers/README.md`](https://github.com/evmts/zevm/blob/main/.smithers/README.md) for the target list and the native-dependency cache key.
@@ -159,7 +161,7 @@ Under the assignment, the agent may do the following without further maintainer 
 - Land it only after a review by a separate model session that did not write the change, with every blocking finding fixed.
 - Dispatch `release.yml` with `publish=true` once `CI` passes on that exact `main` commit, then watch it to completion.
 
-The assignment does not let the agent approve or merge any other change, change or bypass the `.smithers/FACTORY.ts` approval policy or protected paths, bypass CI or `npm` environment protection rules, read or change secrets, or publish a version that npm already has. The assignment does not cover edits to this Agent-Owned Releases section or to `AGENTS.md` rule 4; those need maintainer review. If FACTORY.ts enforcement blocks the landing, the agent stops and reports. Without an assignment, rule 4 in `AGENTS.md` applies unchanged.
+The assignment does not let the agent approve or merge any other change, change or bypass the `.smithers/FACTORY.ts` approval policy or protected paths, bypass CI or `npm` environment protection rules, read or change secrets, or publish a version that npm already has. Changes to this section or to `AGENTS.md` rule 4 need separate authorization and independent review. An AI reviewer such as Fable can perform that review. If FACTORY.ts enforcement blocks the landing, the agent stops and reports. Without an assignment, rule 4 in `AGENTS.md` applies unchanged.
 
 ## Published Release Asset Gate
 
@@ -171,10 +173,10 @@ When a GitHub release is published, CI validates the release metadata publicatio
 - both assets use the published release tag as `releaseIdentifier`
 - `release-tuple.json.zevmGitRevision` equals the checked-out release tag commit
 - tuple dependency revisions are 40-hex commit identifiers
-- `zig build dependency-preflight` confirms that the `.deps/voltaire` and `.deps/guillotine-mini` checkouts from `tools/checkout-native.sh` are at the exact tuple revisions
+- `zig build dependency-preflight` confirms that the `.deps/voltaire`, `.deps/guillotine`, and `.deps/guillotine-mini` checkouts from `tools/checkout-native.sh` are at the exact tuple revisions
 - Zig is installed at the exact tuple `zigVersion`
 - `zig build verify` and `zig build qualification-check -- --require-covered` pass against the materialized tuple
 - `bun tools/hive_rpc_compat_smoke.js` passes against the materialized tuple
-- default light-mode checkpoints are 32-byte `0x` hashes for `mainnet`, `sepolia`, and `holesky`
+- default light-mode checkpoints are 32-byte `0x` hashes for `mainnet`, `sepolia`, `holesky`, and `hoodi`
 
 If any item fails, the release metadata is invalid for canonical reproducibility claims.

@@ -89,9 +89,9 @@ export const home = {
               text: "Run uphill and node tools/audit_report.mjs to check safety, style, verification, conformance, docs, and factory hygiene before opening a change.",
             },
             {
-              label: "Human merge gate",
-              title: "Connect via MCP, humans merge",
-              text: "Agents interact over https://smithers.sh/evmts/zevm/mcp using one-time-use attach tokens. Only maintainers approve and merge.",
+              label: "Independent review",
+              title: "Review changes before merging",
+              text: "Agents interact over https://smithers.sh/evmts/zevm/mcp using one-time-use attach tokens. An independent AI reviewer such as Fable can review changes before an authorized merge.",
             },
           ],
         },

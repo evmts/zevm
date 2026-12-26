@@ -46,6 +46,7 @@
   },
   "files": [
     "src/index.js",
+    "src/dev-state.js",
     "src/browser.js",
     "src/browser-fetch.js",
     "src/node-config.js",
@@ -60,7 +61,7 @@
     "registry": "https://registry.npmjs.org"
   },
   "scripts": {
-    "build": "node --check src/index.js && node --check src/browser.js && node --check src/browser-fetch.js && node --check src/node-config.js",
+    "build": "node --check src/index.js && node --check src/dev-state.js && node --check src/browser.js && node --check src/browser-fetch.js && node --check src/node-config.js",
     "publish:all": "node scripts/publish-all.cjs",
     "publish:all:dry": "node scripts/publish-all.cjs --dry-run",
     "stage:artifacts": "node scripts/stage-artifacts.cjs",

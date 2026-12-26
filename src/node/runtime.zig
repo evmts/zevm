@@ -43,6 +43,7 @@ const telemetry = @import("../telemetry.zig");
 const rpc_parse = @import("../rpc/parse.zig");
 const guillotine_mini = @import("guillotine_mini");
 const database = @import("../database/root.zig");
+const datadir_lock = @import("datadir_lock.zig");
 const runtime_disk = @import("runtime_disk.zig");
 const runtime_full = if (zevm_build_options.light_only_wasm) struct {} else @import("runtime_full.zig");
 const parallel_exec = if (zevm_build_options.light_only_wasm) struct {} else @import("parallel_exec.zig");
@@ -1151,6 +1152,9 @@ pub const NodeRuntime = struct {
     light_sync_stop_requested: std.atomic.Value(bool),
     /// Crash-safe `--datadir` store; null for the default in-memory node.
     disk: ?*database.DiskStore = null,
+    /// Ownership of `--datadir` for either storage engine, held from before the
+    /// engine opens until after it closes.
+    datadir_lock: datadir_lock.DatadirLock = .{},
     /// Live peer count reported by an attached P2P service (`net_peerCount`).
     p2p_peer_count: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
     /// Live `snap/1`-capable peer count reported by an attached P2P service.
@@ -1333,6 +1337,7 @@ pub const NodeRuntime = struct {
         var rt = try initInMemory(allocator, config);
         if (config.datadir) |path| {
             errdefer rt.deinit();
+            rt.datadir_lock = try datadir_lock.DatadirLock.acquire(path);
             if (comptime !light_only_build) {
                 if (config.storage_engine == .flat_lsm) {
                     try runtime_full.attach(&rt, path, .{
@@ -1340,6 +1345,13 @@ pub const NodeRuntime = struct {
                         .history_retention = config.history_retention,
                         .era1_dir = config.era1_dir,
                     });
+                    if (comptime full_node_enabled) {
+                        runtime_full.rewind.recoverFinalizedLayers(&rt) catch |err| {
+                            // Never flush partially recovered state on the error path.
+                            rt.full.?.flush_on_close = false;
+                            return err;
+                        };
+                    }
                 } else {
                     try runtime_disk.attach(&rt, path, .{ .history_retention = config.history_retention });
                 }
@@ -3408,35 +3420,69 @@ pub const NodeRuntime = struct {
         return blk.header.number;
     }
 
+    const BackfillCheckpoints = struct {
+        const interval = 64;
+        restore_head: ?u64 = null,
+
+        fn due(self: BackfillCheckpoints, number: u64, imported: usize, remaining: usize) bool {
+            // Never truncate the on-disk canonical chain during catch-up.
+            // Reattach its tip first so retention can make progress.
+            if (self.restore_head) |saved| {
+                if (number <= saved) return number == saved;
+                // Align recovered checkpoints from the tip so at most one
+                // 64-block window remains after the last checkpoint.
+                return imported >= interval and remaining > 0 and remaining % interval == 0;
+            }
+            return remaining >= interval and imported % interval == 0;
+        }
+    };
+
     /// A deep backfill may checkpoint canonical head only when all of these
     /// hold, so a checkpoint can never promote a block that the finished
     /// `forkchoiceUpdated` would not also have made canonical:
     ///   - the call is `forkchoiceUpdated`, not `newPayload`;
     ///   - no persisted rewind is in flight;
-    ///   - the branch extends the current canonical head (not a reorg);
+    ///   - the branch extends the current canonical head and any saved
+    ///     head ahead of the state marker after restart;
     ///   - safe and finalized, when given, lie on that chain with
     ///     `finalized <= safe`.
-    fn backfillMayCheckpoint(
+    /// A pending reorg or newPayload can stage more than a retention
+    /// window. Neither may make a partial branch canonical to free RAM.
+    fn backfillCheckpoints(
         self: *NodeRuntime,
         opts: AncestorImport,
         anchor_hash: [32]u8,
         rewound: bool,
         fetched: []const FetchedEngineFallbackBlock,
-    ) bool {
-        if (!opts.is_forkchoice or rewound) return false;
-        const head_hash = self.canonicalHeadHash() orelse return false;
-        if (!std.mem.eql(u8, &head_hash, &anchor_hash)) return false;
-        var safe_number: ?u64 = null;
-        if (opts.safe_hash) |hash| {
-            safe_number = self.backfillTargetNumber(anchor_hash, fetched, hash) orelse return false;
-        }
-        if (opts.finalized_hash) |hash| {
-            const fin_number = self.backfillTargetNumber(anchor_hash, fetched, hash) orelse return false;
-            if (safe_number) |sn| {
-                if (fin_number > sn) return false;
+    ) ?BackfillCheckpoints {
+        if (!opts.is_forkchoice or rewound) return null;
+        const head_hash = self.canonicalHeadHash() orelse return null;
+        if (!std.mem.eql(u8, &head_hash, &anchor_hash)) return null;
+        var plan = BackfillCheckpoints{};
+        if (comptime full_node_enabled) {
+            if (self.full) |host| {
+                if (host.node.chain.head) |saved| {
+                    // The persisted state can lag the canonical index after
+                    // restart. A branch off that state may still be a reorg.
+                    if (saved.number > self.head_block_number) {
+                        if (fetched.len < 2 * BackfillCheckpoints.interval) return null;
+                        if (fetchedContains(fetched, saved.hash) != saved.number) return null;
+                        plan.restore_head = saved.number;
+                    }
+                }
             }
         }
-        return true;
+        var safe_number: ?u64 = null;
+        if (opts.safe_hash) |hash| {
+            safe_number = self.backfillTargetNumber(anchor_hash, fetched, hash) orelse return null;
+        }
+        if (opts.finalized_hash) |hash| {
+            const fin_number = self.backfillTargetNumber(anchor_hash, fetched, hash) orelse return null;
+            if (safe_number) |sn| {
+                if (fin_number > sn) return null;
+            }
+        }
+        return plan;
     }
 
     fn importEngineMissingAncestors(
@@ -3539,18 +3585,18 @@ pub const NodeRuntime = struct {
                 );
             }
         }
-        const may_checkpoint = self.backfillMayCheckpoint(opts, cursor, rewind_target != null, fetched.items);
-        return self.importFetchedAncestors(missing_hash, fetched.items, may_checkpoint, maybe_session);
+        const checkpoints = self.backfillCheckpoints(opts, cursor, rewind_target != null, fetched.items);
+        return self.importFetchedAncestors(missing_hash, fetched.items, checkpoints, maybe_session);
     }
 
     /// Executes `fetched` oldest-first. Blocks are staged as non-canonical
     /// layers; canonical head moves only at a checkpoint, and only when
-    /// `may_checkpoint` (see `backfillMayCheckpoint`).
+    /// allowed by `backfillCheckpoints`.
     fn importFetchedAncestors(
         self: *NodeRuntime,
         missing_hash: [32]u8,
         fetched: []FetchedEngineFallbackBlock,
-        may_checkpoint: bool,
+        checkpoints: ?BackfillCheckpoints,
         maybe_session: ?*ForkchoiceRewindSession,
     ) anyerror!bool {
         const total_to_import = fetched.len;
@@ -3559,7 +3605,7 @@ pub const NodeRuntime = struct {
                 total_to_import,
                 fetched[total_to_import - 1].block.header.number,
                 fetched[0].block.header.number,
-                may_checkpoint,
+                checkpoints != null,
             });
         }
         var imported_count: usize = 0;
@@ -3586,8 +3632,10 @@ pub const NodeRuntime = struct {
             // newPayload backfills never checkpoint: they validate the whole
             // branch before any canonical pointer moves.
             if (comptime full_node_enabled) {
-                if (may_checkpoint and index >= 64 and imported_count % 64 == 0 and self.full != null) {
-                    _ = try self.setEngineCanonicalHeadDirect(item.block.hash);
+                if (checkpoints) |plan| {
+                    if (self.full != null and plan.due(item.block.header.number, imported_count, index)) {
+                        _ = try self.setEngineCanonicalHeadDirect(item.block.hash);
+                    }
                 }
             }
             if (imported_count % 25 == 0 or imported_count == total_to_import) {
@@ -4401,6 +4449,7 @@ pub const NodeRuntime = struct {
         self.stopBackgroundServices();
         if (comptime !light_only_build) runtime_full.detach(self);
         runtime_disk.detach(self);
+        self.datadir_lock.release();
         self.destroyTracker();
         self.runtime_mutex.pool_before.deinit(self.allocator);
         self.blob_verifier.deinit();
@@ -4459,10 +4508,12 @@ pub const NodeRuntime = struct {
         self.fork_config = null;
     }
 
+    /// Options shared by every replay of blocks this node already accepted.
     fn replayMaterializeOptions(self: *NodeRuntime) MaterializeImportedBlockOptions {
         return .{
             .infer_legacy_hardfork = self.legacy_fixture_chain,
             .allow_impersonated_legacy = self.genesis_alloc_path == null,
+            .source_receipts = &self.receipt_index,
             .reusable_evm = &self.reusable_evm,
             .pq_precompiles = self.post_quantum.enable_pq_precompiles,
         };
@@ -4474,10 +4525,8 @@ pub const NodeRuntime = struct {
         // Reverse changesets rebuild the state without executing any block.
         if (try history_index.materialize(self, block_number)) |state| return state;
 
-        var materialized = try self.materializeCanonicalStateAndIndexes(block_number);
-        materialized.receipt_index.deinit(self.allocator);
-        materialized.log_index.deinit(self.allocator);
-        return materialized.state;
+        const target_hash = self.blockchain.getCanonicalHash(block_number) orelse return error.ImportedBlockMissing;
+        return self.replayBlockPath(target_hash, .read, null);
     }
 
     pub fn readStateAtBlock(self: *NodeRuntime, block_number: u64) !*state_manager.StateManager {
@@ -4540,10 +4589,7 @@ pub const NodeRuntime = struct {
             self.replay_state_cache_hash = target_hash;
             return &self.replay_state_cache.?;
         }
-        var materialized = try self.materializeCanonicalStateAndIndexes(block_number);
-        materialized.receipt_index.deinit(self.allocator);
-        materialized.log_index.deinit(self.allocator);
-        self.replay_state_cache = materialized.state;
+        self.replay_state_cache = try self.replayBlockPath(target_hash, .read, null);
         self.replay_state_cache_number = block_number;
         self.replay_state_cache_hash = target_hash;
         return &self.replay_state_cache.?;
@@ -4560,7 +4606,24 @@ pub const NodeRuntime = struct {
         var temp_log_index = log_index_mod.LogIndex.init();
         defer temp_log_index.deinit(self.allocator);
 
+        // Match cold replay. An older block may lack its impersonation receipts
+        // while a later saved prestate already includes all of its effects.
         var number = from_block_number;
+        if (self.historical_prestates.count() != 0) {
+            var cursor = to_block_number;
+            while (true) {
+                const hash = self.blockchain.getCanonicalHash(cursor) orelse return error.ImportedBlockMissing;
+                if (self.historical_prestates.getPtr(hash)) |prestate| {
+                    const resumed = try copyOverlay(self.allocator, prestate);
+                    self.replay_state_cache.?.deinit();
+                    self.replay_state_cache = resumed;
+                    number = cursor;
+                    break;
+                }
+                if (cursor == from_block_number) break;
+                cursor -= 1;
+            }
+        }
         while (number <= to_block_number) : (number += 1) {
             const block = self.blockchain.getBlockByNumberLocal(number) orelse return error.ImportedBlockMissing;
             _ = try materializeImportedBlock(
@@ -4609,6 +4672,10 @@ pub const NodeRuntime = struct {
         return self.replayBlockPath(hash, .engine, bytes);
     }
 
+    /// Rebuilds the state at the end of `block_hash`. Reads and traces start from
+    /// the nearest state saved before a block that a dev override preceded,
+    /// because no transaction carries the override. Otherwise replay starts from
+    /// genesis, or for `.engine` from a remembered parent.
     fn replayBlockPath(
         self: *NodeRuntime,
         block_hash: [32]u8,
@@ -4628,7 +4695,7 @@ pub const NodeRuntime = struct {
             }
             if (cursor.header.number <= self.chain_base_number) break;
             try path.append(self.allocator, cursor);
-            if (for_trace) {
+            if (mode != .engine) {
                 checkpoint_state = self.historical_prestates.getPtr(cursor.hash);
                 if (checkpoint_state != null) break;
             }
@@ -4658,7 +4725,6 @@ pub const NodeRuntime = struct {
         if (mode == .engine) options.replay_only = true;
         if (for_trace) {
             options.replay_only = true;
-            options.source_receipts = &self.receipt_index;
             options.backend = self.evm_backend;
         }
         var index = path.items.len;
@@ -4730,7 +4796,6 @@ pub const NodeRuntime = struct {
         defer logs.deinit(self.allocator);
         var options = self.replayMaterializeOptions();
         options.trace = trace;
-        options.source_receipts = &self.receipt_index;
         options.backend = self.evm_backend;
         options.precomputed_recent_hashes = precomputed_recent_hashes;
         _ = try materializeImportedBlock(
@@ -4807,6 +4872,13 @@ pub const NodeRuntime = struct {
         var number: u64 = self.chain_base_number + 1;
         while (number <= block_number) : (number += 1) {
             const block = (try self.blockchain.getBlockByNumber(number)) orelse return error.ImportedBlockMissing;
+            // A canonical rebuild still needs every earlier receipt and log.
+            // Restore each override at its boundary without discarding indexes.
+            if (self.historical_prestates.getPtr(block.hash)) |prestate| {
+                const resumed = try copyOverlay(self.allocator, prestate);
+                historical.deinit();
+                historical = resumed;
+            }
             _ = try materializeImportedBlock(
                 self.allocator,
                 &historical,
@@ -4860,6 +4932,8 @@ pub const NodeRuntime = struct {
         defer if (!state_committed) self.state.revert();
 
         var options = self.replayMaterializeOptions();
+        // Rebuilding a block may replace its entry in the destination index.
+        options.source_receipts = &receipt_backup;
         options.state_root_caches = .{
             .storage_trie_cache = self.storage_trie_cache,
             .account_trie_cache = &self.account_trie_cache,
@@ -5335,6 +5409,10 @@ pub const NodeRuntime = struct {
             }
         }
 
+        var post_commit_error: ?anyerror = null;
+        if (comptime full_node_enabled) {
+            if (already_current) try runtime_full.prepareCurrentFinality(self, finality);
+        }
         if (!already_current) {
             const previous_head_hash = current_head_hash;
             const previous_head_number = self.head_block_number;
@@ -5354,6 +5432,12 @@ pub const NodeRuntime = struct {
                         previous_head_number,
                         finality,
                     ) catch |err| {
+                        // Disk promotion succeeded but a later state or finality batch failed.
+                        // Publish the same head in RAM before returning the write error.
+                        if (std.mem.eql(u8, &self.full.?.node.head_hash, &head_hash)) {
+                            post_commit_error = err;
+                            break :blk true;
+                        }
                         if (previous_head_hash) |hash| {
                             self.blockchain.setCanonicalHead(hash) catch |rollback_err| {
                                 log.warn(.startup, "canonical_head_rollback_failed error={s}", .{@errorName(rollback_err)});
@@ -5441,6 +5525,7 @@ pub const NodeRuntime = struct {
                 self.rpc_subscriptions.publishBlock(self, head_block, false);
             }
         }
+        if (post_commit_error) |err| return err;
         return .{ .status = .valid, .latest_valid_hash = head_hash };
     }
 
@@ -6286,6 +6371,8 @@ const MaterializeImportedBlockOptions = struct {
     /// the block (`post_quantum.enable_pq_precompiles`).
     pq_precompiles: bool = false,
     replay_only: bool = false,
+    /// Receipts recorded when the block was mined. They are the only record of
+    /// who sent an unsigned impersonated transaction.
     source_receipts: ?*const receipt_index_mod.ReceiptIndex = null,
     backend: evm_backend.Backend = .guillotine_mini,
     strict: bool = false,
@@ -6298,7 +6385,8 @@ const MaterializeImportedBlockOptions = struct {
     infer_legacy_hardfork: bool = false,
     /// When true, a legacy transaction with an invalid signature v value is
     /// decoded with `decodeLegacyEnvelopeAllowInvalidSignature` and its sender
-    /// is set to `block.header.beneficiary`. MUST remain false on Engine API
+    /// is read from `source_receipts`. A transaction without a recorded sender
+    /// fails with `HistoricalStateUnavailable`. MUST remain false on Engine API
     /// payloads, external genesis imports, and any path where `strict == true`
     /// or `validate_tx_chain_id == true`.
     allow_impersonated_legacy: bool = false,
@@ -6610,17 +6698,12 @@ fn materializeImportedBlock(
                     for (block.body.transactions, 0..) |tx_data, i| {
                         const decoded = prepared.inputs[i].decoded;
                         const imp = !prepared.inputs[i].recover;
-                        const sender = if (imp) blk_s: {
-                            if (original_receipts) |orig| {
-                                if (i < orig.len) break :blk_s orig[i].sender;
-                            }
-                            break :blk_s block.header.beneficiary;
-                        } else prepared.senders[i];
+                        const sender = if (imp) try recordedSender(original_receipts, i) else prepared.senders[i];
                         par_inputs[i] = .{
                             .decoded = decoded,
                             .tx = tx_encoding.envelopeToLegacyLikeTx(decoded),
                             .sender = sender,
-                            .tx_hash = tx_encoding.transactionHash(tx_data.raw),
+                            .raw = tx_data.raw,
                             .impersonated_legacy = imp,
                         };
                     }
@@ -6702,12 +6785,10 @@ fn materializeImportedBlock(
             } else {
                 if (prepared.recoveryErrorAt(tx_index)) |err| return err;
             }
-            const sender = if (impersonated_legacy) sender: {
-                if (original_receipts) |original| {
-                    if (tx_index < original.len) break :sender original[tx_index].sender;
-                }
-                break :sender block.header.beneficiary;
-            } else prepared.senders[tx_index];
+            const sender = if (impersonated_legacy)
+                try recordedSender(original_receipts, tx_index)
+            else
+                prepared.senders[tx_index];
 
             const t_dec2 = if (active_prof != null) telemetry.nowNs() else 0;
             const access_list = try processorAccessListFromEnvelope(allocator, tx_encoding.envelopeAccessList(decoded));
@@ -6814,6 +6895,7 @@ fn materializeImportedBlock(
             try receipts.append(allocator, receipt);
             receipt_owned = false;
         }
+        if (streaming_opt) |*sr| sr.cancelAndDrain();
     }
 
     // EIP-4895 withdrawals and pre-Merge rewards settle before the Prague
@@ -7227,6 +7309,14 @@ const PreparedTransactions = struct {
         return if (failure.index == index) failure.err else null;
     }
 };
+
+/// Sender of an unsigned impersonated transaction. Its bytes do not identify
+/// one, so guessing would replay the block with the wrong account.
+fn recordedSender(receipts: ?[]const primitives.Receipt.Receipt, tx_index: usize) !primitives.Address {
+    const recorded = receipts orelse return error.HistoricalStateUnavailable;
+    if (tx_index >= recorded.len) return error.HistoricalStateUnavailable;
+    return recorded[tx_index].sender;
+}
 
 fn decodeImportedTransaction(
     allocator: std.mem.Allocator,

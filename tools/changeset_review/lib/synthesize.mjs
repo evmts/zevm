@@ -360,7 +360,7 @@ function buildDeterministicFindings(telemetry, config) {
       line: 1,
       explanation: `Touched protected paths: ${hitFiles.slice(0, 6).map((f) => `\`${f}\``).join(", ")}${hitFiles.length > 6 ? ` (+${hitFiles.length - 6} more)` : ""}.`,
       firstTimeContext: "Smithers Cloud enforces person-only approval and merge on consensus, ABI, native pin, formal spec, and factory policy files so autonomous agents cannot silently weaken gates.",
-      impact: "Requires explicit human maintainer review and controlled-sandbox CI pass before landing.",
+      impact: "Requires independent review and passing controlled-sandbox CI before landing. An AI reviewer such as Fable can perform the review.",
       remediation: "Verify each protected path change with the corresponding conformance and factory checks.",
       verificationCommand: lensCmd(lens.id, "scripts/smthrs ci //.smithers:factory-check"),
     });

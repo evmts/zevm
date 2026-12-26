@@ -238,3 +238,116 @@ test "persisted rewind: an invalid candidate after a multi-block rewind restores
         try std.testing.expectEqual(@as(u64, 1), rt.full.?.node.chain.finalized.?.number);
     }
 }
+
+test "crash recovery: finalized blocks above the state marker replay before forkchoice or newPayload" {
+    if (comptime !runtime_full.enabled) return;
+    const allocator = std.testing.allocator;
+    var chain = try fixtures.produceChainWithTransfers(allocator, 7, 7, fixtures.base_coinbase, 1);
+    defer chain.deinit();
+
+    var fork = try fixtures.produceChainWithTransfers(allocator, 4, 3, 0x42, 1);
+    defer fork.deinit();
+    const First = enum { forkchoice, next_payload, finalized_payload, side_branch };
+    for (std.enums.values(First)) |first| {
+        var datadir = try fixtures.TmpDatadir.init(allocator);
+        defer datadir.deinit(allocator);
+        {
+            var rt = try fixtures.openFull(allocator, datadir.path);
+            defer rt.deinit();
+            try fixtures.importAndPromote(&rt, &chain, 1, 2);
+            try rt.full.?.node.flushHead(true);
+            try fixtures.importAndPromote(&rt, &chain, 3, 6);
+            rt.setEngineFinalityHeads(chain.at(6).hash, chain.at(5).hash);
+            try std.testing.expectEqual(@as(u64, 5), rt.full.?.node.chain.finalized.?.number);
+            try std.testing.expectEqual(@as(u64, 2), rt.full.?.node.flat.persistedMarker().number);
+            rt.full.?.flush_on_close = false;
+        }
+        {
+            var rt = try fixtures.openFull(allocator, datadir.path);
+            defer rt.deinit();
+            try std.testing.expectEqual(@as(u64, 2), rt.head_block_number);
+            try std.testing.expect(rt.full.?.node.flat.layers.contains(chain.at(5).hash));
+            switch (first) {
+                .forkchoice => {},
+                .next_payload, .finalized_payload => {
+                    const block = chain.at(if (first == .next_payload) 7 else 5);
+                    const result = try rt.importEnginePayloadBlock(block, null);
+                    try std.testing.expectEqual(runtime_mod.EnginePayloadImportStatus.valid, result.status);
+                },
+                .side_branch => {
+                    try std.testing.expectEqualSlices(u8, &chain.at(3).hash, &fork.at(4).header.parent_hash);
+                    const result = try rt.importEnginePayloadBlock(fork.at(4), null);
+                    try std.testing.expectEqual(runtime_mod.EnginePayloadImportStatus.syncing, result.status);
+                    try std.testing.expect(!rt.full.?.node.flat.layers.contains(fork.at(4).hash));
+                },
+            }
+            try std.testing.expectEqual(@as(u64, 2), rt.head_block_number);
+            try std.testing.expectEqual(@as(u64, 2), rt.full.?.node.flat.persistedMarker().number);
+            try std.testing.expectEqualSlices(u8, &chain.at(5).hash, &rt.full.?.node.chain.finalized.?.hash);
+            const target = chain.at(if (first == .next_payload) 7 else 6);
+            const promoted = try rt.setEngineCanonicalHead(target.hash);
+            try std.testing.expectEqual(runtime_mod.EnginePayloadImportStatus.valid, promoted.status);
+            try fixtures.expectCanonical(&rt, target);
+            try std.testing.expectEqualSlices(u8, &chain.at(5).hash, &rt.full.?.node.chain.finalized.?.hash);
+            if (first != .next_payload) try fixtures.importAndPromote(&rt, &chain, 7, 7);
+        }
+        var reopened = try fixtures.openFull(allocator, datadir.path);
+        defer reopened.deinit();
+        try fixtures.expectCanonical(&reopened, chain.at(7));
+        const marker = reopened.full.?.node.flat.persistedMarker();
+        try std.testing.expectEqualSlices(u8, &chain.at(7).header.state_root, &marker.state_root);
+    }
+}
+
+test "crash recovery: a mismatched or overlong finalized path stages no layers" {
+    if (comptime !runtime_full.enabled) return;
+    const allocator = std.testing.allocator;
+    var chain = try fixtures.produceChain(allocator, 5, 5, fixtures.base_coinbase);
+    defer chain.deinit();
+    var datadir = try fixtures.TmpDatadir.init(allocator);
+    defer datadir.deinit(allocator);
+    {
+        var rt = try fixtures.openFull(allocator, datadir.path);
+        defer rt.deinit();
+        try fixtures.importAndPromote(&rt, &chain, 1, 2);
+        try rt.full.?.node.flushHead(true);
+        try fixtures.importAndPromote(&rt, &chain, 3, 5);
+        rt.full.?.flush_on_close = false;
+    }
+    var rt = try fixtures.openFull(allocator, datadir.path);
+    defer rt.deinit();
+    const node = &rt.full.?.node;
+    const saved = node.chain.finalized;
+    defer node.chain.finalized = saved;
+    node.chain.finalized = .{ .number = 5, .hash = chain.at(4).hash };
+    try std.testing.expectError(error.InvalidCanonicalChain, runtime_full.rewind.recoverFinalizedLayers(&rt));
+    node.chain.finalized = .{ .number = 9999, .hash = chain.at(5).hash };
+    try std.testing.expectError(error.FinalizedGapTooLarge, runtime_full.rewind.recoverFinalizedLayers(&rt));
+    try std.testing.expectEqual(@as(usize, 0), node.flat.layers.count());
+    try std.testing.expectEqual(@as(u64, 2), node.flat.persistedMarker().number);
+    try std.testing.expectEqual(@as(u64, 2), rt.head_block_number);
+}
+
+test "crash recovery: initialization fails closed on inconsistent persisted finality" {
+    if (comptime !runtime_full.enabled) return;
+    const allocator = std.testing.allocator;
+    var chain = try fixtures.produceChain(allocator, 4, 4, fixtures.base_coinbase);
+    defer chain.deinit();
+    var datadir = try fixtures.TmpDatadir.init(allocator);
+    defer datadir.deinit(allocator);
+    {
+        var rt = try fixtures.openFull(allocator, datadir.path);
+        defer rt.deinit();
+        try fixtures.importAndPromote(&rt, &chain, 1, 2);
+        try rt.full.?.node.flushHead(true);
+        try fixtures.importAndPromote(&rt, &chain, 3, 4);
+        const store = &rt.full.?.node.chain;
+        try store.setForkchoice(store.head.?, null, .{ .number = 4, .hash = chain.at(3).hash }, true);
+        rt.full.?.flush_on_close = false;
+    }
+    // Opening twice also checks that cleanup released the store and did
+    // not flush the head over the invalid gap.
+    for (0..2) |_| {
+        try std.testing.expectError(error.InvalidCanonicalChain, fixtures.openFull(allocator, datadir.path));
+    }
+}

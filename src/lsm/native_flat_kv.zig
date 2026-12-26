@@ -90,6 +90,91 @@ const PendingFlush = struct {
     memories: [kv.Column.count]*memtable.Memtable,
 };
 
+/// Each worker sorts its own column while the writer appends the original
+/// operations. A worker can link only after the WAL succeeds. Readers still
+/// see the old sequence until every column has finished linking. The writer
+/// holds write_mutex until all workers join. Each memtable, including its
+/// byte counter, has exactly one writer throughout this interval.
+const BatchOrder = struct {
+    const max_workers = 3;
+    const min_nodes = 1024;
+
+    comptime {
+        std.debug.assert(min_nodes >= memtable.batch_threshold);
+    }
+
+    workers: [max_workers]std.Thread = undefined,
+    started: usize = 0,
+    assigned: [kv.Column.count]bool = @splat(false),
+    wal_done: std.Thread.ResetEvent = .{},
+    publish: bool = false,
+
+    fn run(self: *BatchOrder, memory: *memtable.Memtable, nodes: []*memtable.Node) void {
+        memtable.sortBatch(nodes);
+        self.wal_done.wait();
+        if (self.publish) memory.linkSortedBatch(nodes);
+    }
+
+    fn start(
+        self: *BatchOrder,
+        columns: *const [kv.Column.count]ColumnState,
+        nodes: []*memtable.Node,
+        ends: *const [kv.Column.count]usize,
+    ) void {
+        // One large column (e.g. an ordered deleteRange) cannot amortize
+        // thread startup reliably. Require at least two independent sorts.
+        if (@import("builtin").single_threaded or nodes.len < 2 * min_nodes) return;
+        var count: usize = 0;
+        var start_at: usize = 0;
+        for (ends) |end| {
+            if (end - start_at >= min_nodes) count += 1;
+            start_at = end;
+        }
+        if (count < 2) return;
+        const cpus = std.Thread.getCpuCount() catch return;
+        const limit = @min(cpus -| 1, max_workers, count);
+        while (self.started < limit) {
+            var best: ?usize = null;
+            var largest: usize = min_nodes - 1;
+            var offset: usize = 0;
+            for (ends, 0..) |end, c| {
+                if (!self.assigned[c] and end - offset > largest) {
+                    best = c;
+                    largest = end - offset;
+                }
+                offset = end;
+            }
+            const column = best orelse return;
+            const end = ends[column];
+            const slice = nodes[end - largest .. end];
+            for (columns, 0..) |*other, c| {
+                std.debug.assert(c == column or other.memory != columns[column].memory);
+            }
+            const args = .{ self, columns[column].memory, slice };
+            self.workers[self.started] = std.Thread.spawn(.{}, run, args) catch return;
+            self.started += 1;
+            self.assigned[column] = true;
+        }
+    }
+
+    // ResetEvent publishes the WAL result to all workers, even when the
+    // writer finishes before they reach wait().
+    fn allowLink(self: *BatchOrder) void {
+        if (self.started == 0) return;
+        self.publish = true;
+        self.wal_done.set();
+    }
+
+    fn finish(self: *BatchOrder) void {
+        if (self.started == 0) return;
+        // Any exit before allowLink cancels the whole batch, including a
+        // failed sync after a successful append. No worker outlives the buffer.
+        if (!self.publish) self.wal_done.set();
+        for (self.workers[0..self.started]) |worker| worker.join();
+        self.started = 0;
+    }
+};
+
 pub const NativeFlatKv = struct {
     const Self = @This();
 
@@ -529,19 +614,29 @@ pub const NativeFlatKv = struct {
                 node.* = try self.columns[@intFromEnum(op.column)].memory.prepare(op.key, op.value, seq);
             }
         }
-        const active = self.activeWal();
-        try active.appendWithBuf(self.allocator, &self.wal_buf, ops, first_seq);
         const last_seq = first_seq + ops.len - 1;
-        if (sync) try active.sync(last_seq);
-        if (ops.len >= memtable.batch_threshold) {
-            var start: usize = 0;
-            for (ends, 0..) |end, c| {
-                if (end > start) self.columns[c].memory.linkBatch(nodes[start..end]);
-                start = end;
+        var order = BatchOrder{};
+        {
+            order.start(&self.columns, nodes, &ends);
+            defer order.finish();
+            const active = self.activeWal();
+            try active.appendWithBuf(self.allocator, &self.wal_buf, ops, first_seq);
+            if (sync) try active.sync(last_seq);
+
+            if (ops.len >= memtable.batch_threshold) {
+                order.allowLink();
+                var start: usize = 0;
+                for (ends, 0..) |end, c| {
+                    if (!order.assigned[c] and end > start) {
+                        self.columns[c].memory.linkBatch(nodes[start..end]);
+                    }
+                    start = end;
+                }
+            } else {
+                for (nodes, ops) |node, op| self.columns[@intFromEnum(op.column)].memory.link(node);
             }
-        } else {
-            for (nodes, ops) |node, op| self.columns[@intFromEnum(op.column)].memory.link(node);
         }
+        std.debug.assert(order.started == 0);
         // The write mutex serializes commits. Mark the publication window
         // before exposing any new sequence to readers, then close it.
         _ = self.prefix_generation.fetchAdd(1, .acq_rel);

@@ -3,8 +3,9 @@
 //! `tx_processor` owns transaction validity, fee settlement, and receipts. A
 //! backend owns only the execution of one top-level message against a host.
 //! Native 64-bit builds default to `evmts/guillotine` (when enabled at build
-//! time) and automatically route 32-bit/WASM targets or opcode-level inspector
-//! tracing through `guillotine-mini`. A custom EVM plugs in by supplying an
+//! time) and automatically route 32-bit/WASM targets, opcode-level inspector
+//! tracing, or forks Guillotine does not implement (pre-London and Amsterdam)
+//! through `guillotine-mini`. A custom EVM plugs in by supplying an
 //! `ExternalRunner`; `tx_processor` callers do not change.
 const std = @import("std");
 const builtin = @import("builtin");

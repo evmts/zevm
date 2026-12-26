@@ -139,6 +139,7 @@ fn addPooledTransaction(rt: *runtime_mod.NodeRuntime, sender: primitives.Address
 
 const ContractMethodInventory = std.StringHashMap(void);
 const contract_method_prefixes = [_][]const u8{
+    "admin_",
     "debug_",
     "engine_",
     "eth_",
@@ -407,6 +408,7 @@ fn contractProbeParams(allocator: std.mem.Allocator, method: []const u8) !?std.j
         "zevm_enableTraces",
         "anvil_enableTraces",
         "zevm_lightSyncStatus",
+        "admin_nodeInfo",
     })) return null;
 
     if (methodIs(method, &.{ "debug_getRawBlock", "debug_getRawHeader", "debug_getRawReceipts" })) {
@@ -2326,6 +2328,18 @@ test "light mode known trusted controls return mode unsupported" {
     defer rt.deinit();
 
     try expectErrorCode(&rt, "zevm_setBalance", null, dispatcher.RuntimeErrorCode.MODE_UNSUPPORTED);
+}
+
+test "light mode admin_nodeInfo validates its params before returning mode unsupported" {
+    var rt = try initLightRuntime(null);
+    defer rt.deinit();
+
+    var params = std.json.Array.init(std.testing.allocator);
+    defer params.deinit();
+    try expectErrorCode(&rt, "admin_nodeInfo", null, dispatcher.RuntimeErrorCode.MODE_UNSUPPORTED);
+    try expectErrorCode(&rt, "admin_nodeInfo", .{ .array = params }, dispatcher.RuntimeErrorCode.MODE_UNSUPPORTED);
+    try params.append(.{ .bool = true });
+    try expectErrorCode(&rt, "admin_nodeInfo", .{ .array = params }, jsonrpc.envelope.ErrorCode.INVALID_PARAMS);
 }
 
 test "light mode proof reads and block number return not-ready after validation" {

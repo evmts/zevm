@@ -2179,6 +2179,117 @@ test "plain EOA transfer keeps fast path when console_logs buffer is attached" {
     try std.testing.expectEqual(@as(u256, 21_000), receipt.gas_used);
 }
 
+/// Runs one call transaction on `backend` and returns its receipt.
+fn processOnBackend(
+    sm: *state_manager.StateManager,
+    backend: evm_backend.Backend,
+    hardfork: primitives.Hardfork,
+    tx: primitives.Transaction.LegacyTransaction,
+    overrides: []const guillotine_mini.PrecompileOverride,
+) !primitives.Receipt.Receipt {
+    var adapter = host_adapter.HostAdapter{ .state = sm };
+    try sm.setBalance(r1_sender, r1_sender_balance);
+    return tx_processor.processTransactionWithOptions(
+        std.testing.allocator,
+        sm,
+        adapter.hostInterface(),
+        r1_sender,
+        tx,
+        defaultBlockContext(),
+        .{ .hardfork_override = hardfork, .backend = backend, .precompile_overrides = overrides },
+    );
+}
+
+/// Checks the EIP-7708 log for `value` wei sent from `r1_sender` to `to`.
+fn expectTransferLog(log: primitives.EventLog.EventLog, to: primitives.Address, value: u256) !void {
+    const topic0 = [_]u8{
+        0xdd, 0xf2, 0x52, 0xad, 0x1b, 0xe2, 0xc8, 0x9b, 0x69, 0xc2, 0xb0, 0x68, 0xfc, 0x37, 0x8d, 0xaa,
+        0x95, 0x2b, 0xa7, 0xf1, 0x63, 0xc4, 0xa1, 0x16, 0x28, 0xf5, 0x5a, 0x4d, 0xf5, 0x23, 0xb3, 0xef,
+    };
+    try std.testing.expectEqualSlices(u8, &([_]u8{0xff} ** 19 ++ [_]u8{0xfe}), &log.address.bytes);
+    try std.testing.expectEqual(@as(usize, 3), log.topics.len);
+    try std.testing.expectEqualSlices(u8, &topic0, &log.topics[0]);
+    try std.testing.expectEqualSlices(u8, &([_]u8{0} ** 12 ++ r1_sender.bytes), &log.topics[1]);
+    try std.testing.expectEqualSlices(u8, &([_]u8{0} ** 12 ++ to.bytes), &log.topics[2]);
+    try std.testing.expectEqual(@as(usize, 32), log.data.len);
+    try std.testing.expectEqual(value, std.mem.readInt(u256, log.data[0..32], .big));
+}
+
+test "Amsterdam value transfers emit the EIP-7708 log on every built-in backend" {
+    const Case = struct { fork: primitives.Hardfork, to: primitives.Address, value: u256, logs: usize };
+    const cases = [_]Case{
+        .{ .fork = .AMSTERDAM, .to = r1_recipient, .value = 500, .logs = 1 },
+        .{ .fork = .AMSTERDAM, .to = r1_recipient, .value = 0, .logs = 0 },
+        .{ .fork = .AMSTERDAM, .to = r1_sender, .value = 500, .logs = 0 },
+        .{ .fork = .OSAKA, .to = r1_recipient, .value = 500, .logs = 0 },
+    };
+    for ([_]evm_backend.Backend{ .guillotine_mini, .guillotine }) |backend| {
+        for (cases) |case| {
+            var sm = try state_manager.StateManager.init(std.testing.allocator, null);
+            defer sm.deinit();
+            const tx = makeLegacyTx(.{ .to = case.to, .value = case.value, .data = &.{}, .gas_limit = 21_000, .gas_price = 1, .nonce = 0 });
+            var receipt = try processOnBackend(&sm, backend, case.fork, tx, &.{});
+            defer receipt.deinit(std.testing.allocator);
+
+            try std.testing.expect(receipt.status.?.success);
+            try std.testing.expectEqual(@as(u256, 21_000), receipt.gas_used);
+            try std.testing.expectEqual(case.logs, receipt.logs.len);
+            const bloom = tx_processor.computeLogsBloom(receipt.logs);
+            try std.testing.expectEqualSlices(u8, &bloom, &receipt.logs_bloom);
+            const sent = if (case.to.equals(r1_sender)) 0 else case.value;
+            try std.testing.expectEqual(r1_sender_balance - 21_000 - sent, try sm.getBalance(r1_sender));
+            if (sent > 0) try std.testing.expectEqual(sent, try sm.getBalance(case.to));
+            if (case.logs == 1) {
+                try expectTransferLog(receipt.logs[0], case.to, case.value);
+                try std.testing.expect(!std.mem.allEqual(u8, &receipt.logs_bloom, 0));
+            }
+        }
+    }
+}
+
+test "Amsterdam value sent to an overridden precompile logs only when the call succeeds" {
+    const Stub = struct {
+        fn succeed(_: ?*anyopaque, _: std.mem.Allocator, _: []const u8, _: u64) anyerror!guillotine_mini.PrecompileOutput {
+            return .{ .output = &.{}, .gas_used = 7, .success = true };
+        }
+        fn fail(_: ?*anyopaque, _: std.mem.Allocator, _: []const u8, _: u64) anyerror!guillotine_mini.PrecompileOutput {
+            return .{ .output = &.{}, .gas_used = 0, .success = false };
+        }
+    };
+    const target = primitives.Address.fromU256(0x0203);
+    const tx = makeLegacyTx(.{ .to = target, .value = 9, .data = &.{}, .gas_limit = 30_000, .gas_price = 1, .nonce = 0 });
+    var probe = R1ExternalProbe{ .fail_with_oom = true };
+    for ([_]evm_backend.Backend{
+        .guillotine_mini,
+        .guillotine,
+        .{ .external = .{ .context = &probe, .execute = R1ExternalProbe.execute } },
+    }) |backend| {
+        {
+            var sm = try state_manager.StateManager.init(std.testing.allocator, null);
+            defer sm.deinit();
+            const overrides = [_]guillotine_mini.PrecompileOverride{.{ .address = target, .execute = Stub.succeed, .context = null }};
+            var receipt = try processOnBackend(&sm, backend, .AMSTERDAM, tx, &overrides);
+            defer receipt.deinit(std.testing.allocator);
+            try std.testing.expect(receipt.status.?.success);
+            try std.testing.expectEqual(@as(u256, 21_007), receipt.gas_used);
+            try std.testing.expectEqual(@as(u256, 9), try sm.getBalance(target));
+            try std.testing.expectEqual(@as(usize, 1), receipt.logs.len);
+            try expectTransferLog(receipt.logs[0], target, 9);
+        }
+        {
+            var sm = try state_manager.StateManager.init(std.testing.allocator, null);
+            defer sm.deinit();
+            const overrides = [_]guillotine_mini.PrecompileOverride{.{ .address = target, .execute = Stub.fail, .context = null }};
+            var receipt = try processOnBackend(&sm, backend, .AMSTERDAM, tx, &overrides);
+            defer receipt.deinit(std.testing.allocator);
+            try std.testing.expect(!receipt.status.?.success);
+            try std.testing.expectEqual(@as(usize, 0), receipt.logs.len);
+            try std.testing.expectEqual(@as(u256, 0), try sm.getBalance(target));
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 0), probe.calls);
+}
+
 const NestedEcrecoverResult = struct {
     success: u256,
     return_size: u256,

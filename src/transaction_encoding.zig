@@ -724,12 +724,25 @@ pub fn signLegacyTransaction(
     private_key: crypto.Crypto.PrivateKey,
     chain_id: u64,
 ) !primitives.Transaction.LegacyTransaction {
+    return signLegacyTransactionForFork(allocator, tx, private_key, chain_id, .SPURIOUS_DRAGON);
+}
+
+/// For managed development transactions only. A pre-EIP-155 block cannot
+/// replay a chain-ID envelope. The wire decoder enforces that rule separately.
+pub fn signLegacyTransactionForFork(
+    allocator: std.mem.Allocator,
+    tx: primitives.Transaction.LegacyTransaction,
+    private_key: crypto.Crypto.PrivateKey,
+    chain_id: u64,
+    fork: primitives.Hardfork,
+) !primitives.Transaction.LegacyTransaction {
     _ = allocator;
-    const hash = legacySigningHashForChainId(tx, chain_id);
+    const protected = fork.isAtLeast(.SPURIOUS_DRAGON);
+    const hash = legacySigningHashForChainId(tx, if (protected) chain_id else null);
     const signature = try crypto.Crypto.unaudited_signHash(hash, private_key);
 
     var signed = tx;
-    signed.v = try eip155V(chain_id, signature.v - 27);
+    signed.v = if (protected) try eip155V(chain_id, signature.v - 27) else signature.v;
     std.mem.writeInt(u256, &signed.r, signature.r, .big);
     std.mem.writeInt(u256, &signed.s, signature.s, .big);
     return signed;
@@ -1982,10 +1995,16 @@ test "EIP-155 legacy signatures recover from Spurious Dragon and are rejected be
     try std.testing.expect(protected.v == 37 or protected.v == 38);
 
     for ([_]primitives.Hardfork{ .FRONTIER, .HOMESTEAD, .DAO, .TANGERINE_WHISTLE }) |fork| {
+        const signed = try signLegacyTransactionForFork(std.testing.allocator, unsigned, private_key, 1, fork);
+        try std.testing.expect(signed.v == 27 or signed.v == 28);
+        const sender = try recoverLegacySenderForFork(std.testing.allocator, signed, fork);
+        try std.testing.expectEqualSlices(u8, &signer.bytes, &sender.bytes);
         try std.testing.expectError(error.InvalidSignatureV, recoverLegacySenderForFork(std.testing.allocator, protected, fork));
         try std.testing.expectError(error.InvalidSignatureV, recoverEnvelopeSenderForFork(std.testing.allocator, .{ .legacy = protected }, fork));
     }
     for ([_]primitives.Hardfork{ .SPURIOUS_DRAGON, .BYZANTIUM, .CANCUN }) |fork| {
+        const signed = try signLegacyTransactionForFork(std.testing.allocator, unsigned, private_key, 1, fork);
+        try std.testing.expectEqualDeep(protected, signed);
         try std.testing.expectEqualSlices(u8, &signer.bytes, &(try recoverLegacySenderForFork(std.testing.allocator, protected, fork)).bytes);
         try std.testing.expectEqualSlices(u8, &signer.bytes, &(try recoverEnvelopeSenderForFork(std.testing.allocator, .{ .legacy = protected }, fork)).bytes);
     }

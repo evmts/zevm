@@ -12,6 +12,7 @@ test {
     _ = @import("block_cache_test.zig");
     _ = @import("block_test.zig");
     _ = @import("bloom_test.zig");
+    _ = @import("compaction_plan_test.zig");
     _ = @import("compaction_test.zig");
     _ = @import("manifest_test.zig");
     _ = @import("memtable_test.zig");
@@ -767,6 +768,16 @@ const Reader = struct {
         @memcpy(&first, (try it.next() orelse return error.KeyLost).value);
         const second = try it.next() orelse return error.KeyLost;
         if (!std.mem.eql(u8, &first, second.value)) return error.TornBatch;
+
+        // A new read may observe a later commit. It cannot see an older
+        // version of the account from the generation already visible in meta.
+        const generation = std.mem.readInt(u64, &first, .big);
+        var key: [4]u8 = undefined;
+        std.mem.writeInt(u32, &key, @intCast(generation % 2000), .big);
+        var out = std.ArrayList(u8){};
+        defer out.deinit(alloc);
+        if (!try self.store.get(.accounts, &key, &out, alloc)) return error.KeyLost;
+        if (std.mem.readInt(u64, out.items[4..12], .big) < generation) return error.TornBatch;
     }
 };
 
@@ -797,7 +808,20 @@ test "four readers see complete batches while a writer flushes and compacts" {
                 value[0..4].* = key;
                 var generation: [8]u8 = undefined;
                 std.mem.writeInt(u64, &generation, i, .big);
-                // Exercise both publication paths under concurrent readers.
+                value[4..12].* = generation;
+                // Exercise parallel column linking while readers hold snapshots.
+                if (i % 512 == 0) {
+                    var ops: [2048]kv.Op = undefined;
+                    for (0..1024) |j| {
+                        ops[2 * j] = .{ .column = .accounts, .key = &key, .value = &value };
+                        ops[2 * j + 1] = .{
+                            .column = .meta,
+                            .key = if (j % 2 == 0) "z" else "a",
+                            .value = &generation,
+                        };
+                    }
+                    return target.write(&ops, false);
+                }
                 if (i % 32 == 0) {
                     var batch: [33]kv.Op = undefined;
                     for (batch[0..32], 0..) |*op, j| {
@@ -869,6 +893,7 @@ test "background compaction: concurrent readers, writer, and reopen preserve exa
                 value[0..4].* = key;
                 var generation: [8]u8 = undefined;
                 std.mem.writeInt(u64, &generation, i, .big);
+                value[4..12].* = generation;
                 try target.write(&.{
                     .{ .column = .meta, .key = "a", .value = &generation },
                     .{ .column = .accounts, .key = &key, .value = &value },
@@ -1179,4 +1204,119 @@ test "blocking memtable turnover keeps overwrites and deletes across all columns
     try h.reopen();
     for (ops) |op| try expectValue(h.store.backend(), op.column, op.key, op.value);
     try expectValue(h.store.backend(), .meta, "separator", "last");
+}
+
+test "overlapped column sorts preserve WAL order, reader snapshots and replay after append failure" {
+    var h: Harness = undefined;
+    try h.init(.{ .full_sync = false });
+    defer h.deinit();
+    const backend = h.store.backend();
+    try backend.write(&.{.{ .column = .accounts, .key = "old", .value = "before" }}, true);
+
+    // Four large columns exceed the worker limit. Leave gaps between them
+    // and mix in a tiny column to exercise both linking paths in one batch.
+    const columns = [_]kv.Column{ .accounts, .storage, .trie_storage, .history };
+    const ops = try testing.allocator.alloc(kv.Op, 2048 * columns.len + 2);
+    defer testing.allocator.free(ops);
+    var keys: [1024][2]u8 = undefined;
+    for (&keys, 0..) |*key, i| std.mem.writeInt(u16, key, @intCast(i), .big);
+    for (0..2048) |i| {
+        const k = (i * 719) % keys.len;
+        for (columns, 0..) |column, j| {
+            ops[i * columns.len + j] = .{
+                .column = column,
+                .key = &keys[k],
+                .value = if (i < keys.len) "first" else if (k % 3 == 0) null else column.name(),
+            };
+        }
+    }
+    ops[ops.len - 2] = .{ .column = .meta, .key = "marker", .value = "ready" };
+    ops[ops.len - 1] = .{ .column = .accounts, .key = "old", .value = null };
+
+    const before = try h.logBytes();
+    defer testing.allocator.free(before);
+    const generation = h.store.prefix_generation.load(.acquire);
+    const bytes = h.store.memtableBytes();
+    h.store.log_file.broken = true;
+    try testing.expectError(error.Io, backend.write(ops, true));
+    const rejected = try h.logBytes();
+    defer testing.allocator.free(rejected);
+    try testing.expectEqualSlices(u8, before, rejected);
+    try testing.expectEqual(1, h.store.visible_seq.load(.acquire));
+    try testing.expectEqual(generation, h.store.prefix_generation.load(.acquire));
+    try testing.expectEqual(bytes, h.store.memtableBytes());
+    try expectValue(backend, .meta, "marker", null);
+    h.store.log_file.broken = false;
+    {
+        const snapshot = try backend.iterate(testing.allocator, .accounts, "");
+        defer snapshot.deinit();
+        try backend.write(ops, true);
+        const old = (try snapshot.next()).?;
+        try testing.expectEqualStrings("old", old.key);
+        try testing.expectEqualStrings("before", old.value);
+        try testing.expect(try snapshot.next() == null);
+    }
+    const log = try h.logBytes();
+    defer testing.allocator.free(log);
+    var reader = wal.Reader{ .bytes = log, .salt = h.store.log_file.salt, .applied = 1 };
+    for (ops, 2..) |op, seq| {
+        const item = (try reader.next()).?;
+        try testing.expectEqual(seq, item.seq);
+        try testing.expectEqualDeep(op, item.op);
+    }
+    try testing.expect(try reader.next() == null);
+    try checkSortedColumns(backend, &columns, &keys);
+    try h.reopen();
+    try checkSortedColumns(h.store.backend(), &columns, &keys);
+}
+
+fn checkSortedColumns(backend: kv.KvBackend, columns: []const kv.Column, keys: []const [2]u8) !void {
+    try expectValue(backend, .meta, "marker", "ready");
+    for (columns) |column| {
+        const it = try backend.iterate(testing.allocator, column, "");
+        defer it.deinit();
+        for (keys, 0..) |*key, k| {
+            if (k % 3 == 0) continue;
+            const item = (try it.next()).?;
+            try testing.expectEqualSlices(u8, key, item.key);
+            try testing.expectEqualStrings(column.name(), item.value);
+        }
+        try testing.expect(try it.next() == null);
+    }
+}
+
+test "cancelled column workers cannot publish when a later batch reuses their sequences" {
+    var h: Harness = undefined;
+    try h.init(.{ .full_sync = false });
+    defer h.deinit();
+    const backend = h.store.backend();
+
+    const ops = try testing.allocator.alloc(kv.Op, 2048);
+    defer testing.allocator.free(ops);
+    for (ops, 0..) |*op, i| {
+        op.* = .{
+            .column = if (i % 2 == 0) .accounts else .storage,
+            .key = "rejected",
+            .value = "must stay absent",
+        };
+    }
+    h.store.log_file.broken = true;
+    try testing.expectError(error.Io, backend.write(ops, false));
+    h.store.log_file.broken = false;
+    // Reuse the same sequence range with different keys. A stale link would
+    // now be visible to readers even though it never reached the WAL.
+    for (ops) |*op| {
+        op.key = "committed";
+        op.value = "ok";
+    }
+    try backend.write(ops, true);
+    for ([_]kv.Column{ .accounts, .storage }) |column| {
+        try expectValue(backend, column, "committed", "ok");
+        try expectValue(backend, column, "rejected", null);
+    }
+    try h.reopen();
+    for ([_]kv.Column{ .accounts, .storage }) |column| {
+        try expectValue(h.store.backend(), column, "committed", "ok");
+        try expectValue(h.store.backend(), column, "rejected", null);
+    }
 }
