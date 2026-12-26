@@ -48,10 +48,25 @@ jobs:
           gh api "repos/$GITHUB_REPOSITORY/tarball/$GITHUB_SHA" > zevm-source.tgz
           tar -xzf zevm-source.tgz -C zevm --strip-components=1 --exclude='*/cloudflare' --exclude='*/cloudflare/*'
           test -f zevm/build.zig
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          architecture: ${{ matrix.node_arch }}
       - name: Read dependency revisions
         id: pins
         run: |
-          jq -er '"voltaire=" + .voltaire.revision, "guillotine=" + .["guillotine-mini"].revision, "guillotine_full=" + .guillotine.revision' native-dependencies.json >> "$GITHUB_OUTPUT"
+          node <<'NODE' >> "$GITHUB_OUTPUT"
+          const deps = require('./native-dependencies.json')
+          for (const [key, name] of Object.entries({
+            voltaire: 'voltaire', guillotine: 'guillotine-mini', guillotine_full: 'guillotine',
+          })) {
+            const sha = deps[name]?.revision
+            if (typeof sha !== 'string' || !/^[0-9a-f]{40}$/.test(sha)) {
+              throw new Error('Expected a full commit ID for ' + name)
+            }
+            console.log(key + '=' + sha)
+          }
+          NODE
       - uses: actions/checkout@v7
         with:
           repository: evmts/voltaire
@@ -76,19 +91,17 @@ jobs:
       - uses: mlugg/setup-zig@v2.2.1
         with:
           version: 0.15.2
-      - uses: actions/setup-node@v7
-        with:
-          node-version: 22
-          architecture: ${{ matrix.node_arch }}
       - name: Install Rust target
         run: rustup target add "${{ matrix.rust }}"
       - name: Install Node import library
         env:
           NODE_ARCH: ${{ matrix.node_arch }}
         run: |
+          cd "$RUNNER_TEMP"
           version=$(node -p process.version)
           dir=win-$NODE_ARCH
           mkdir -p "$dir"
+          set -o pipefail
           url=https://nodejs.org/dist/$version
           curl -fsSLo "$dir/node.lib" "$url/$dir/node.lib"
           curl -fsSL "$url/SHASUMS256.txt" | awk -v lib="$dir/node.lib" '$2 == lib {print}' > node-lib.sha256
@@ -102,6 +115,7 @@ jobs:
       - name: Check sockets, counters and storage recovery
         timeout-minutes: 10
         run: |
+          trap 'rm -f src/windows-npm-tests.zig src/windows-storage-test.zig' EXIT
           cat > src/windows-npm-tests.zig <<'EOF'
           test {
               _ = @import("platform/native/http_plain.zig");
@@ -110,7 +124,8 @@ jobs:
           EOF
           zig test src/windows-npm-tests.zig -target ${{ matrix.zig }} -lws2_32
           echo 'test { _ = @import("lsm/native_flat_kv.zig"); }' > src/windows-storage-test.zig
-          zig test src/windows-storage-test.zig -target ${{ matrix.zig }} -OReleaseSafe --test-filter NativeFlatKv
+          zig test src/windows-storage-test.zig -target ${{ matrix.zig }} -OReleaseSafe --test-filter NativeFlatKv 2>&1 | tee "$RUNNER_TEMP/storage.log"
+          grep -F 'NativeFlatKv put, get, deleteRange, and reopen preserve committed state' "$RUNNER_TEMP/storage.log"
       - name: Build addon
         run: zig build npm-platform-artifacts -Doptimize=ReleaseSafe -Dtarget=${{ matrix.zig }}
       - name: Execute native smoke
