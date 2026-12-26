@@ -9,11 +9,9 @@ on:
       - '.github/workflows/release.yml'
       - 'build.zig*'
       - 'native-dependencies.json'
-      - 'npm/zevm/**'
-      - 'src/portable_atomic.zig'
-      - 'src/platform/native/http_plain.zig'
-      - 'src/lsm/native_flat_kv.zig'
-      - 'src/node/runtime_full.zig'
+      - 'include/**'
+      - 'npm/**'
+      - 'src/**'
       - 'tools/guillotine_zig015_compat.zig'
 
 permissions:
@@ -42,10 +40,12 @@ jobs:
     steps:
       - name: Extract Windows-compatible source from the PR merge commit
         working-directory: .
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           # Git for Windows rejects the deployment state's names even with a sparse checkout.
           mkdir zevm
-          curl --retry 3 -fsSL "https://codeload.github.com/$GITHUB_REPOSITORY/tar.gz/$GITHUB_SHA" -o zevm-source.tgz
+          gh api "repos/$GITHUB_REPOSITORY/tarball/$GITHUB_SHA" > zevm-source.tgz
           tar -xzf zevm-source.tgz -C zevm --strip-components=1 --exclude='*/cloudflare' --exclude='*/cloudflare/*'
           test -f zevm/build.zig
       - name: Read dependency revisions
@@ -96,7 +96,8 @@ jobs:
           echo "ZEVM_NODE_IMPORT_LIB=$(cygpath -w "$PWD/$dir/node.lib")" >> "$GITHUB_ENV"
       - name: Verify process architecture and package metadata
         run: |
-          node -e 'require("node:assert/strict").equal(process.arch, process.argv[1])' "${{ matrix.node_arch }}"
+          # setup-node calls the 32-bit download x86. The running process and package use ia32.
+          node -e 'require("node:assert/strict").equal(process.platform + "-" + process.arch + "-msvc", process.argv[1])' "${{ matrix.platform }}"
           node npm/zevm/scripts/verify-release.cjs
       - name: Check sockets, counters and storage recovery
         timeout-minutes: 10
