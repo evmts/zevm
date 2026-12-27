@@ -46,6 +46,49 @@ pub fn main() !void {
     var runner = harness.Runner.init(allocator, cfg);
     defer runner.deinit();
 
+    // 9f54b20: compare the Engine body counter with the previous full
+    // serialization path on one shared workload. Header encoding is
+    // outside the counter benchmark, as in executionPayloadRlpSize.
+    {
+        const raw = try allocator.alloc(u8, 1024);
+        defer allocator.free(raw);
+        @memset(raw, 2);
+        var txs: [128]primitives.BlockBody.TransactionData = undefined;
+        for (&txs) |*tx| tx.* = .{ .raw = raw };
+        var header = primitives.BlockHeader.init();
+        header.base_fee_per_gas = 7;
+        header.withdrawals_root = primitives.BlockHeader.EMPTY_WITHDRAWALS_ROOT;
+        var buf: [1024]u8 = undefined;
+        const Ctx = struct {
+            allocator: std.mem.Allocator,
+            header: primitives.BlockHeader.BlockHeader,
+            header_size: usize,
+            body: primitives.BlockBody.BlockBody,
+        };
+        var ctx = Ctx{
+            .allocator = allocator,
+            .header = header,
+            .header_size = (try primitives.BlockHeader.rlpEncodeInto(&header, &buf)).?.len,
+            .body = .{ .transactions = &txs, .ommers = &.{}, .withdrawals = &.{} },
+        };
+        const serialized = try primitives.Block.from(&ctx.header, &ctx.body, allocator);
+        if (serialized.size != zevm.block_builder.executionPayloadRlpSize(ctx.header_size, &txs, &.{}))
+            return error.UnexpectedBlockSize;
+
+        try runner.run("block_builder/payload_size_count_128", &ctx, struct {
+            fn f(c: *Ctx) !void {
+                const size = zevm.block_builder.executionPayloadRlpSize(c.header_size, c.body.transactions, c.body.withdrawals);
+                std.mem.doNotOptimizeAway(size);
+            }
+        }.f, .{});
+        try runner.run("block_builder/payload_size_serialize_128", &ctx, struct {
+            fn f(c: *Ctx) !void {
+                const block = try primitives.Block.from(&c.header, &c.body, c.allocator);
+                std.mem.doNotOptimizeAway(block.size);
+            }
+        }.f, .{});
+    }
+
     // 1. Empty block build
     {
         var sm = try state_manager.StateManager.init(allocator, null);

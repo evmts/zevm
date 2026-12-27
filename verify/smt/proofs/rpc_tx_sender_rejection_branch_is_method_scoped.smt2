@@ -2,12 +2,13 @@
 ;; Theorem : rpc_tx_sender_rejection_branch_is_method_scoped
 ;; Suite   : verify/smt/run_smt_suite.py (generated; do not edit by hand)
 ;; Claim   :
-;;   For the eleven modeled sender errors, only managed and raw submission
+;;   For the twelve modeled sender errors, only managed and raw submission
 ;;   take the sender-rejection branch instead of falling through to the generic
 ;;   error switch. Unrelated failures retain their fallback error code.
 ;; Notes   :
 ;;   Abstract method codes 0/1 denote managed/raw submission. Reason codes
-;;   1..11 denote transactionRejectionReason cases in source order, 0 denotes no
+;;   1..12 denote transactionRejectionReason cases in source order. Intrinsic gas
+;;   and block gas failures are reasons 3 and 4 respectively. Zero denotes no
 ;;   match. The model begins at dispatcher entry after parameter validation.
 ;; Method  : assert hypotheses and NOT(claim). Expected `unsat`: no
 ;;           counterexample exists over the full bit-precise input space.
@@ -75,6 +76,7 @@
 ;;   |         error.NonceMismatch => "nonce too low",
 ;;   |         error.InsufficientBalance => "insufficient funds for gas * price + value",
 ;;   |         error.IntrinsicGasExceedsLimit => "intrinsic gas too low",
+;;   |         error.BlockGasLimitExceeded => "exceeds block gas limit",
 ;;   |         error.ChainIdMismatch => "invalid chain id for signer",
 ;;   |         error.GasPriceBelowMinimum => "transaction underpriced",
 ;;   |         error.SenderRecoveryFailed => "invalid sender",
@@ -97,14 +99,14 @@
 (declare-const reason (_ BitVec 8))
 (declare-const fallback (_ BitVec 32))
 (define-fun submission () Bool (or (= method #x00) (= method #x01)))
-(define-fun matched () Bool (and (bvuge reason #x01) (bvule reason #x0b)))
+(define-fun matched () Bool (and (bvuge reason #x01) (bvule reason #x0c)))
 (define-fun selected () Bool (and submission matched))
 (define-fun code () (_ BitVec 32) (ite selected #xffff8300 fallback))
 
 ;; ---- Negated claim (a model would be a counterexample)
-(assert (not (and (=> (and (bvult method #x02) (bvult (bvsub reason #x01) #x0b))
+(assert (not (and (=> (and (bvult method #x02) (bvult (bvsub reason #x01) #x0c))
                        (and selected (= code #xffff8300) (distinct code #xffff80a5)))
-      (=> (or (bvuge method #x02) (= reason #x00) (bvugt reason #x0b))
+      (=> (or (bvuge method #x02) (= reason #x00) (bvugt reason #x0c))
           (and (not selected) (= code fallback))))))
 (check-sat)
 (exit)

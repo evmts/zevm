@@ -601,6 +601,19 @@ theorem effectiveGasUsed_zero_refund_ge_exec (fork : Hardfork) (execGas z nz : N
   rw [h0, Nat.sub_zero]
   exact Nat.le_max_left _ _
 
+/-- Relative to a zero-refund bill, the savings are exactly the counter
+limited by both the fork cap and the gas above the floor. Natural subtraction
+makes this last limit zero even when the floor exceeds execution gas. -/
+theorem effectiveGasUsed_exact_refund (fork : Hardfork) (execGas refund z nz : Nat) :
+    let floor := calldataFloor fork z nz
+    Nat.max execGas floor - effectiveGasUsed fork execGas refund z nz =
+      Nat.min (Nat.min refund (maxRefund fork execGas)) (execGas - floor) := by
+  unfold effectiveGasUsed
+  generalize Nat.min refund (maxRefund fork execGas) = capped
+  simp only [Nat.max_def, Nat.min_def]
+  repeat' split
+  all_goals omega
+
 /-- Larger refunds never increase effective gas billed. -/
 theorem effectiveGasUsed_antitone_refund (fork : Hardfork) (execGas r1 r2 z nz : Nat)
     (h : r1 ≤ r2) :

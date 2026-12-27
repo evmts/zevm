@@ -2115,6 +2115,85 @@ arithmetic rejects exactly the protected tags that cannot fit u64.""",
                 "legacyRecoveryId", "legacyChainId", "legacyVIsValidForFork"),
 ))
 
+# The encoded-size domain covers the 8 MiB Osaka ceiling with headroom
+# through the last three-byte RLP length. No usize addition saturates here.
+BLOCK_LENGTH_DEFS = """(declare-const payload Int)
+(define-fun encoded ((p Int)) Int
+  (+ p (ite (< p 56) 1 (ite (< p 256) 2 (ite (< p 65536) 3 4)))))
+; Recover the payload by trying one, two, then three length bytes.
+(define-fun candidate ((n Int) (prefix Int)) Bool
+  (and (>= (- n prefix) 56) (= (encoded (- n prefix)) n)))
+(define-fun recover ((n Int)) Int
+  (ite (<= n 56) (- n 1)
+    (ite (candidate n 2) (- n 2)
+      (ite (candidate n 3) (- n 3) (ite (candidate n 4) (- n 4) (- 1))))))"""
+
+theorem(Theorem(
+    name="block_length_prefix_inverse",
+    claim="""Every list payload from zero through 2^24 - 1 bytes round-trips through
+  the RLP list size and inverse. No payload has a whole size of 57, 258 or 65539.""",
+    logic="QF_LIA",
+    decls=BLOCK_LENGTH_DEFS,
+    hyps=[("up to three length bytes", "(<= 0 payload 16777215)")],
+    goal="""(and (= (recover (encoded payload)) payload)
+              (distinct (encoded payload) 57 258 65539))""",
+    sources=src(BLOCK_BUILDER, "rlpItemSize", "rlpItemPayloadSize"),
+))
+
+theorem(Theorem(
+    name="block_length_append_one_envelope",
+    claim="""For a mixed Engine body, appending one legacy list or typed envelope
+  contributes the raw bytes, any required byte-string prefix, and both list prefix
+  expansions. This step preserves an exact running encoded length.""",
+    notes="The prefix sum for earlier transactions and fixed header, ommers and withdrawals is given.",
+    logic="QF_LIA",
+    decls=BLOCK_LENGTH_DEFS + """
+(declare-const fixed Int) (declare-const raw Int) (declare-const first Int)
+(define-fun embedded () Bool (and (> raw 0) (>= first 192)))
+(define-fun literal () Bool (and (= raw 1) (< first 128)))
+(define-fun contribution () Int (ite embedded raw (ite literal 1 (encoded raw))))
+(define-fun total ((n Int)) Int (encoded (+ fixed (encoded n))))
+(define-fun crossings ((x Int) (y Int)) Int
+  (+ (ite (and (< x 56) (>= y 56)) 1 0)
+     (ite (and (< x 256) (>= y 256)) 1 0)
+     (ite (and (< x 65536) (>= y 65536)) 1 0)))
+(define-fun next () Int (+ payload contribution))
+(define-fun added () Int
+  (+ raw (ite (or embedded literal) 0 (+ 1 (crossings 0 raw)))
+     (crossings payload next)
+     (crossings (+ fixed (encoded payload)) (+ fixed (encoded next)))))""",
+    hyps=[("payload and item length", "(and (<= 0 payload) (<= 0 raw) (<= 0 first 255))"),
+          ("both lists use at most three length bytes", "(and (<= 0 fixed) (<= (+ fixed (encoded next)) 16777215))")],
+    goal="(= (- (total next) (total payload)) added)",
+    sources=src(BLOCK_BUILDER, "executionPayloadRlpSize", "blockRlpSize", "rlpItemSize", "rlpBytesSize"),
+))
+
+theorem(Theorem(
+    name="block_length_request_field_and_osaka_ceiling",
+    claim="""For a measured Engine list payload of 512 to 16777182 bytes, adding a
+  separately carried 33-byte field exactly once increases the encoded block length
+  by 34 across the 65536 transition and 33 elsewhere. An Osaka block fits precisely
+  when the final payload plus the four-byte prefix at the ceiling fits in 8 MiB.""",
+    notes="The header size difference is an input of 33 bytes. Zig tests check it against serialized blocks.",
+    logic="QF_LIA",
+    decls=BLOCK_LENGTH_DEFS + """
+(declare-const prague Bool) (declare-const osaka Bool)
+(declare-const separate Bool) (declare-const embedded Bool)
+(define-fun addField () Bool (and prague separate (not embedded)))
+(define-fun before () Int (encoded payload))
+(define-fun after () Int (ite addField (encoded (+ (recover before) 33)) before))
+(define-fun wider () Bool (and (< payload 65536) (>= (+ payload 33) 65536)))
+(define-fun finalPayload () Int (+ payload (ite addField 33 0)))
+(define-fun reject () Bool (and osaka (> after 8388608)))""",
+    hyps=[("block range with room for the field", "(<= 512 payload 16777182)"),
+          ("Osaka follows Prague", "(=> osaka prague)")],
+    goal="""(and (= (- after before) (ite addField (ite wider 34 33) 0))
+              (= (not reject) (or (not osaka) (<= (+ finalPayload 4) 8388608))))""",
+    sources=src(BLOCK_BUILDER, "blockRlpSizeWithRequestsHash", "headerRlpSize", "rlpItemPayloadSize",
+                "rlpItemSize", "validateBlockRlpSize") + src(CHAIN_IMPORT, "validateBlockRlpSize")
+            + src(DISPATCH, "engineBlockRlpSize"),
+))
+
 theorem(Theorem(
     name="gas_admission_london_budget_and_fee_bounds",
     claim="""For any u64 gas limit, block budget, and prior use within that budget, the
@@ -2201,24 +2280,25 @@ address. Address computation, state rollback and allocations are outside this mo
 
 theorem(Theorem(
     name="rpc_tx_sender_rejection_branch_is_method_scoped",
-    claim="""For the eleven modeled sender errors, only managed and raw submission
+    claim="""For the twelve modeled sender errors, only managed and raw submission
 take the sender-rejection branch instead of falling through to the generic
 error switch. Unrelated failures retain their fallback error code.""",
     notes="""Abstract method codes 0/1 denote managed/raw submission. Reason codes
-1..11 denote transactionRejectionReason cases in source order, 0 denotes no
+1..12 denote transactionRejectionReason cases in source order. Intrinsic gas
+and block gas failures are reasons 3 and 4 respectively. Zero denotes no
 match. The model begins at dispatcher entry after parameter validation.""",
     logic="QF_BV",
     decls=f"""(declare-const method (_ BitVec 8))
 (declare-const reason (_ BitVec 8))
 (declare-const fallback (_ BitVec 32))
 (define-fun submission () Bool (or (= method #x00) (= method #x01)))
-(define-fun matched () Bool (and (bvuge reason #x01) (bvule reason #x0b)))
+(define-fun matched () Bool (and (bvuge reason #x01) (bvule reason #x0c)))
 (define-fun selected () Bool (and submission matched))
 (define-fun code () (_ BitVec 32) (ite selected {w32(-32000)} fallback))""",
     hyps=[],
-    goal=f"""(and (=> (and (bvult method #x02) (bvult (bvsub reason #x01) #x0b))
+    goal=f"""(and (=> (and (bvult method #x02) (bvult (bvsub reason #x01) #x0c))
                        (and selected (= code {w32(-32000)}) (distinct code {w32(-32603)})))
-      (=> (or (bvuge method #x02) (= reason #x00) (bvugt reason #x0b))
+      (=> (or (bvuge method #x02) (= reason #x00) (bvugt reason #x0c))
           (and (not selected) (= code fallback))))""",
     sources=src("src/rpc/dispatcher.zig", "mapDispatchError", "isTransactionSubmission", "transactionRejectionReason"),
 ))
@@ -3001,6 +3081,57 @@ def clz64_fun(name: str) -> str:
         expr = f"(ite (= ((_ extract {bit} {bit}) x) #b1) {w64(63 - bit)} {expr})"
     return f"(define-fun {name} ((x U64)) U64\n  {expr})"
 
+
+theorem(Theorem(
+    name="rpc_display_u256_quantity_and_storage_width",
+    claim="""For any u256 quantity, rounding the significant bits to whole nibbles gives
+  the minimal width including a single zero digit for zero. Storage occupies 64 digits.
+  The two widths coincide exactly when the high nibble is nonzero.""",
+    notes="The built-in leading-zero count is specified by the enclosing powers of two.",
+    logic="QF_BV",
+    decls="""(declare-const value Word)
+(declare-const bits (_ BitVec 16))
+(define-fun wide () (_ BitVec 257) ((_ zero_extend 1) value))
+(define-fun power ((k (_ BitVec 16))) (_ BitVec 257)
+  (bvshl (_ bv1 257) ((_ zero_extend 241) k)))
+(define-fun digits () (_ BitVec 16)
+  (ite (= value (_ bv0 256)) #x0001 (bvlshr (bvadd bits #x0003) #x0002)))
+(define-fun storageDigits () (_ BitVec 16) (bvmul #x0020 #x0002))""",
+    hyps=[("bits = 256 - @clz(value)", """(ite (= value (_ bv0 256)) (= bits #x0000)
+  (and (bvuge bits #x0001) (bvule bits #x0100)
+       (bvuge wide (power (bvsub bits #x0001))) (bvult wide (power bits))))""")],
+    goal="""(and (bvuge digits #x0001) (bvule digits storageDigits)
+  (bvule (bvadd digits #x0002) #x0042)
+  (= (= digits storageDigits) (not (= ((_ extract 255 252) value) #x0)))
+  (bvult wide (power (bvmul digits #x0004)))
+  (ite (= value (_ bv0 256)) (= digits #x0001)
+    (bvuge wide (power (bvmul (bvsub digits #x0001) #x0004)))))""",
+    sources=src(DISPATCH, "hexU256", "dataHexU256")
+            + src("src/rpc/handlers/eth_read.zig", "quantityHexU256", "dataHexU256"),
+    solver="z3",
+))
+
+theorem(Theorem(
+    name="rpc_display_mixed_case_hex_byte_roundtrip",
+    claim="""For every byte, either case for each encoded nibble is accepted by the
+  vector decoder. Pairing the high and low nibbles recovers the original byte.""",
+    notes="One valid pair. Zig tests cover the vector lane mapping and the scalar tail.",
+    logic="QF_BV",
+    decls="""(declare-const byte (_ BitVec 8)) (declare-const upperHi Bool) (declare-const upperLo Bool)
+(define-fun encode ((n (_ BitVec 8)) (upper Bool)) (_ BitVec 8)
+  (ite (bvule n #x09) (bvadd n #x30) (bvadd n (ite upper #x37 #x57))))
+(define-fun digit ((c (_ BitVec 8))) (_ BitVec 8) (bvsub c #x30))
+(define-fun letter ((c (_ BitVec 8))) (_ BitVec 8) (bvsub (bvor c #x20) #x61))
+(define-fun valid ((c (_ BitVec 8))) Bool (or (bvule (digit c) #x09) (bvule (letter c) #x05)))
+(define-fun decoded ((c (_ BitVec 8))) (_ BitVec 8)
+  (ite (bvule (digit c) #x09) (digit c) (bvadd (letter c) #x0a)))
+(define-fun hi () (_ BitVec 8) (encode (bvlshr byte #x04) upperHi))
+(define-fun lo () (_ BitVec 8) (encode (bvand byte #x0f) upperLo))""",
+    hyps=[],
+    goal="(and (valid hi) (valid lo) (= (bvor (bvshl (decoded hi) #x04) (decoded lo)) byte))",
+    sources=src(DISPATCH, "writeHexLower") + src("src/rpc/handlers/eth_read.zig", "writeHexLower")
+            + src(RPC_PARSE, "decodeHexDataInto"),
+))
 
 theorem(Theorem(
     name="rpc_hex_quantity_digit_count_minimal_and_in_buffer",
@@ -4045,22 +4176,27 @@ theorem(Theorem(
     name="gpu_snapshot_union_and_slot_projection",
     claim="""For each address across all cache membership combinations, the snapshot emits exactly
   one row iff the address belongs to the old union. It uses the account fields iff present,
-  preserves code independently and emits each existing storage key iff its u256 value is nonzero.""",
+  preserves code independently and emits each existing storage key iff its u256 value is nonzero.
+  With both side caches empty the accounts-only loop yields the same projection.""",
     notes="""Assumes unique keys, stable lookups and complete map iteration. This models selection,
   not pointer lifetimes, byte serialization, enum layout or the device's state loader.""",
     logic="QF_BV",
     decls="""(declare-const a Bool) (declare-const c Bool) (declare-const s Bool)
 (declare-const key_in_store Bool) (declare-const value Word)
-(define-fun from_code () Bool (and c (not a)))
-(define-fun from_store () Bool (and s (not a) (not c)))
+(declare-const codes (_ BitVec 32)) (declare-const stores (_ BitVec 32))
+(define-fun plain () Bool (and (= codes #x00000000) (= stores #x00000000)))
+(define-fun from_code () Bool (and (not plain) c (not a)))
+(define-fun from_store () Bool (and (not plain) s (not a) (not c)))
 (define-fun emitted () (_ BitVec 3)
   (bvadd (ite a #b001 #b000) (ite from_code #b001 #b000) (ite from_store #b001 #b000)))
-(define-fun copies_code () Bool (or (and a c) from_code))
-(define-fun use_map () Bool (or (and a s) (and from_code s) from_store))
+(define-fun copies_code () Bool (or (and (not plain) a c) from_code))
+(define-fun use_map () Bool (or (and (not plain) a s) (and from_code s) from_store))
 (define-fun emits_slot () Bool (and use_map key_in_store (distinct value (_ bv0 256))))""",
-    hyps=[],
+    hyps=[("membership implies a nonempty cache", """(and
+      (=> c (distinct codes #x00000000)) (=> s (distinct stores #x00000000)))""")],
     goal="""(and (= emitted (ite (or a c s) #b001 #b000))
      (= (or from_code from_store) (and (or a c s) (not a)))
+     (=> plain (and (not copies_code) (not use_map) (= emitted (ite a #b001 #b000))))
      (= copies_code c)
      (= use_map s)
      (= emits_slot (and s key_in_store (bvugt value (_ bv0 256)))))""",

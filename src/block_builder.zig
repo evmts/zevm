@@ -4131,3 +4131,16 @@ test "journaled root encodes only changed addresses and rebuilds after rollback"
     try std.testing.expectEqual(@as(usize, 128), cache.round_synced);
     sm.commit();
 }
+
+test "size history: list length inversion at each change of prefix width" {
+    // The first new payload width skips exactly one encoded list size.
+    // Include transitions larger than any block without allocating the body.
+    for ([_]usize{ 56, 256, 65_536, 16_777_216 }, 1..) |boundary, old_prefix| {
+        try std.testing.expectEqual(@as(?usize, null), rlpItemPayloadSize(boundary + old_prefix));
+        for (boundary - 40..boundary + 40) |payload| {
+            const encoded = payload + old_prefix + @as(usize, @intFromBool(payload >= boundary));
+            try std.testing.expectEqual(encoded, rlpItemSize(payload));
+            try std.testing.expectEqual(@as(?usize, payload), rlpItemPayloadSize(encoded));
+        }
+    }
+}
