@@ -79,14 +79,14 @@ jobs:
         with:
           node-version: "22"
 
-      - name: Verify worker redirects, lazy WASM loading, packed client options and benchmark reachability
+      - name: Verify worker, SDK, benchmark, release and evidence regressions
         run: |
           set -euo pipefail
           z3 --version
           node cloudflare/zevm-docs-worker/test/prove-redirects.js
           node npm/zevm/scripts/browser-asset-smoke.mjs --prove
           node npm/zevm/scripts/full-client-consumer.mjs --runtime-only
-          node --test tools/bench_deps_check.test.mjs
+          node --test tools/bench_deps_check.test.mjs tools/evidence_sync/test/rollback.test.mjs tools/verify_release.test.mjs
 
       - name: Suite fails closed on a mutated pin, source body, or proof file
         run: python3 verify/smt/run_smt_suite.py --self-test

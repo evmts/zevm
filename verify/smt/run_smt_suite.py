@@ -2280,6 +2280,95 @@ the RPC tests. Models the dispatchMethod persistence branch only.""",
 ))
 
 
+RELEASE_METADATA = "src/release_metadata.zig"
+
+theorem(Theorem(
+    name="release_history_required_asset_pair",
+    claim="""A list of four assets drawn from the two required names and two
+near misses is accepted exactly when each required name occurs at a single
+position. A missing name takes precedence over duplicates.""",
+    notes="""Uses the same two-bit encoding of each name as the exhaustive Zig
+test. All 256 cases are executed against the actual validator.""",
+    logic="QF_BV",
+    decls="""(declare-const names (_ BitVec 8))
+(define-fun count ((a (_ BitVec 2))) (_ BitVec 4)
+  (bvadd (ite (= ((_ extract 1 0) names) a) #x1 #x0)
+         (ite (= ((_ extract 3 2) names) a) #x1 #x0)
+         (ite (= ((_ extract 5 4) names) a) #x1 #x0)
+         (ite (= ((_ extract 7 6) names) a) #x1 #x0)))
+(define-fun status () (_ BitVec 2)
+  (ite (or (= (count #b01) #x0) (= (count #b10) #x0)) #b01
+    (ite (or (bvugt (count #b01) #x1) (bvugt (count #b10) #x1)) #b10 #b00)))
+(define-fun even () (_ BitVec 8) (bvand #x55 names))
+(define-fun odd () (_ BitVec 8) (bvlshr (bvand #xaa names) #x01))
+(define-fun tuples () (_ BitVec 8) (bvand even (bvnot odd)))
+(define-fun defaults () (_ BitVec 8) (bvand odd (bvnot even)))
+(define-fun singleton ((m (_ BitVec 8))) Bool
+ (and (distinct m #x00) (= (bvand m (bvsub m #x01)) #x00)))""",
+    hyps=[],
+    goal="""(and (= (= status #b00) (and (singleton tuples) (singleton defaults)))
+      (= (= status #b01) (or (= tuples #x00) (= defaults #x00)))
+      (= (bvand tuples defaults) #x00))""",
+    sources=src(RELEASE_METADATA, "validateReleaseAssetNames"),
+))
+
+theorem(Theorem(
+    name="release_history_identity_and_pin_agreement",
+    claim="""When a pair is accepted, the two identifiers must agree, including
+with the commit revision in commit mode. Mutating exactly one valid pin or
+network root cannot preserve acceptance.""",
+    notes="""Models the equality tests after schema and format validation.
+A mask bit marks a mismatched field, in order of comparison. Identifiers
+use symbolic tokens. The Zig test mutates individual valid fields.""",
+    logic="QF_BV",
+    decls="""(declare-const expected U64)
+(declare-const tuple_id U64)
+(declare-const defaults_id U64)
+(declare-const commit_mode Bool)
+(declare-const revision U64)
+(declare-const mismatch (_ BitVec 9))
+(declare-const flipped (_ BitVec 9))
+(define-fun accepted ((bad (_ BitVec 9))) Bool
+ (and (= tuple_id expected) (= defaults_id expected)
+      (or (not commit_mode) (= tuple_id revision))
+      (= ((_ extract 4 0) bad) #b00000) (= ((_ extract 8 5) bad) #x0)))""",
+    hyps=[("one_field", "(and (distinct flipped (_ bv0 9)) (= (bvand flipped (bvsub flipped (_ bv1 9))) (_ bv0 9)))"),
+          ("accepted_pair", "(accepted mismatch)")],
+    goal="""(and (= tuple_id defaults_id) (=> commit_mode (= defaults_id revision))
+      (not (accepted (bvxor mismatch flipped))))""",
+    sources=src(RELEASE_METADATA, "validateReleaseTupleValue", "validateReleaseTupleJson", "validateLightDefaultCheckpointsJson"),
+))
+
+
+theorem(Theorem(
+    name="release_history_required_mapping",
+    claim="""After processing any prefix without duplicate surface identifiers,
+marking an item seen only in the release-asset category recognizes both
+required mappings exactly when each has one matching record.""",
+    notes="""Induction on the two required identifiers. Unknown surfaces are
+ignored. Each bit of the two-bit masks represents one required identifier.
+Record syntax, evidence lookup and the other category checks are separate.""",
+    logic="QF_BV",
+    decls="""(declare-const existing (_ BitVec 2))
+(declare-const marked (_ BitVec 2))
+(declare-const current (_ BitVec 2))
+(declare-const release_category Bool)
+(define-fun now () (_ BitVec 2) (ite release_category current #b00))
+(define-fun duplicate () Bool (distinct (bvand existing current) #b00))
+(define-fun after () (_ BitVec 2) (bvor marked now))
+(define-fun accepted () Bool (and (not duplicate) (= after #b11)))
+(define-fun count ((bit (_ BitVec 2))) (_ BitVec 2)
+ (bvadd (ite (= (bvand bit marked) #b00) #b00 #b01)
+        (ite (= (bvand bit now) #b00) #b00 #b01)))""",
+    hyps=[("prefix_invariant", "(= (bvand marked existing) marked)"),
+          ("at_most_one_identifier", "(distinct current #b11)")],
+    goal="""(and (= (bvand after (bvor existing current)) after)
+      (= accepted (and (not duplicate) (= (count #b01) #b01) (= (count #b10) #b01)))
+      (=> (not release_category) (= after marked)))""",
+    sources=src("tools/qualification_check.zig", "validateRecord", "validateMapJson"),
+))
+
+
 def clz64_fun(name: str) -> str:
     expr = w64(64)
     for bit in range(64):

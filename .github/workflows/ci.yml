@@ -230,17 +230,7 @@ jobs:
           zig build release-metadata -- \
             --out-dir zig-out/release/ci \
             --release-identifier "commit-$(git rev-parse HEAD)"
-          test -s zig-out/release/ci/release-tuple.json
-          test -s zig-out/release/ci/light-default-checkpoints.json
-          test "$(jq -r '.zevmGitRevision' zig-out/release/ci/release-tuple.json)" = "$(git rev-parse HEAD)"
-          test "$(jq -r '.voltaireGitRevision' zig-out/release/ci/release-tuple.json)" = "$(jq -r '.voltaire.revision' native-dependencies.json)"
-          test "$(jq -r '.guillotineGitRevision' zig-out/release/ci/release-tuple.json)" = "$(jq -r '.guillotine.revision' native-dependencies.json)"
-          test "$(jq -r '.guillotineMiniGitRevision' zig-out/release/ci/release-tuple.json)" = "$(jq -r '."guillotine-mini".revision' native-dependencies.json)"
-          test "$(jq -r '.zigVersion' zig-out/release/ci/release-tuple.json)" = "$ZIG_VERSION"
-          EXPECTED_HOODI="0x$(sed -n 's/^pub const hoodi_hex = "\(.*\)";$/\1/p' src/light_default_checkpoints.zig)"
-          jq -e --arg expected "$EXPECTED_HOODI" '
-            .defaults.hoodi | test("^0x[0-9a-fA-F]{64}$") and . == $expected
-          ' zig-out/release/ci/light-default-checkpoints.json > /dev/null
+          node tools/release_artifact_smoke.mjs zig-out/release/ci "$(git rev-parse HEAD)" "$ZIG_VERSION"
 
       - name: Dirty worktree preflight
         working-directory: zevm

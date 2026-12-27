@@ -843,3 +843,69 @@ test "release identifier and hash validators enforce formats" {
     try std.testing.expect(isCheckpointHash("0xAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"));
     try std.testing.expect(!isCheckpointHash("abcdefABCDEF0123456789abcdefABCDEF0123456789abcdefABCDEF0123456789"));
 }
+
+test "asset validation counts exact names in every order including near misses" {
+    const names = [_][]const u8{
+        "release-tuple.json.old",
+        release_tuple_filename,
+        light_default_checkpoints_filename,
+        "LIGHT-DEFAULT-CHECKPOINTS.json",
+    };
+    // Enumerate every four-asset list over this alphabet. Two bits per asset.
+    for (0..256) |encoding| {
+        var assets: [4][]const u8 = undefined;
+        var tuples: u8 = 0;
+        var checkpoints: u8 = 0;
+        for (&assets, 0..) |*asset, i| {
+            const index = (encoding >> @intCast(i * 2)) & 3;
+            asset.* = names[index];
+            if (index == 1) tuples |= @as(u8, 1) << @intCast(i);
+            if (index == 2) checkpoints |= @as(u8, 1) << @intCast(i);
+        }
+        const validation = validateReleaseAssetNames(&assets);
+        if (tuples == 0 or checkpoints == 0) {
+            try std.testing.expectError(error.MissingAsset, validation);
+        } else if (@popCount(tuples | checkpoints) != 2) {
+            try std.testing.expectError(error.DuplicateAsset, validation);
+        } else {
+            try validation;
+        }
+    }
+}
+
+test "generated release metadata rejects individually valid but mismatched pins and checkpoints" {
+    const allocator = std.testing.allocator;
+    var prng = std.Random.DefaultPrng.init(0xf565340);
+    const tuple_json = try generateReleaseTupleJson(allocator, test_tuple);
+    defer allocator.free(tuple_json);
+    const checkpoints_json = try generateLightDefaultCheckpointsJson(allocator, test_checkpoints);
+    defer allocator.free(checkpoints_json);
+
+    for (0..64) |i| {
+        // Keep syntax valid. Every dependency and baked network gets exercised.
+        var tuple = test_tuple;
+        const revision = switch (i % 3) {
+            0 => &tuple.voltaireGitRevision,
+            1 => &tuple.guillotineGitRevision,
+            else => &tuple.guillotineMiniGitRevision,
+        };
+        var pin: [40]u8 = revision.*[0..40].*;
+        const position = prng.random().uintLessThan(usize, pin.len);
+        pin[position] = if (pin[position] == '0') '1' else '0';
+        revision.* = &pin;
+        try std.testing.expectError(error.ValueMismatch, validateReleaseTupleJson(allocator, tuple_json, tuple));
+
+        var checkpoints = test_checkpoints;
+        const network = switch (i % 4) {
+            0 => &checkpoints.defaults.mainnet,
+            1 => &checkpoints.defaults.sepolia,
+            2 => &checkpoints.defaults.holesky,
+            else => &checkpoints.defaults.hoodi,
+        };
+        var root: [66]u8 = network.*[0..66].*;
+        const index = 2 + prng.random().uintLessThan(usize, 64);
+        root[index] = if (root[index] == '0') '1' else '0';
+        network.* = &root;
+        try std.testing.expectError(error.ValueMismatch, validateLightDefaultCheckpointsJson(allocator, checkpoints_json, checkpoints));
+    }
+}
