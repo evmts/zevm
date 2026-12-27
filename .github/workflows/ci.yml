@@ -98,6 +98,12 @@ jobs:
         with:
           node-version: "22"
 
+      - name: Preserve linked native workspaces
+        working-directory: zevm
+        run: |
+          export PATH="$HOME/.local/bin:$PATH"
+          bash tools/native_link_smoke.sh
+
       - name: Install native build dependencies
         run: sudo apt-get update && sudo apt-get install -y cargo perl rustc
 
