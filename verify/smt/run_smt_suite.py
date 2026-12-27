@@ -2115,6 +2115,85 @@ arithmetic rejects exactly the protected tags that cannot fit u64.""",
                 "legacyRecoveryId", "legacyChainId", "legacyVIsValidForFork"),
 ))
 
+# The encoded-size domain covers the 8 MiB Osaka ceiling with headroom
+# through the last three-byte RLP length. No usize addition saturates here.
+BLOCK_LENGTH_DEFS = """(declare-const payload Int)
+(define-fun encoded ((p Int)) Int
+  (+ p (ite (< p 56) 1 (ite (< p 256) 2 (ite (< p 65536) 3 4)))))
+; Recover the payload by trying one, two, then three length bytes.
+(define-fun candidate ((n Int) (prefix Int)) Bool
+  (and (>= (- n prefix) 56) (= (encoded (- n prefix)) n)))
+(define-fun recover ((n Int)) Int
+  (ite (<= n 56) (- n 1)
+    (ite (candidate n 2) (- n 2)
+      (ite (candidate n 3) (- n 3) (ite (candidate n 4) (- n 4) (- 1))))))"""
+
+theorem(Theorem(
+    name="block_length_prefix_inverse",
+    claim="""Every list payload from zero through 2^24 - 1 bytes round-trips through
+  the RLP list size and inverse. No payload has a whole size of 57, 258 or 65539.""",
+    logic="QF_LIA",
+    decls=BLOCK_LENGTH_DEFS,
+    hyps=[("up to three length bytes", "(<= 0 payload 16777215)")],
+    goal="""(and (= (recover (encoded payload)) payload)
+              (distinct (encoded payload) 57 258 65539))""",
+    sources=src(BLOCK_BUILDER, "rlpItemSize", "rlpItemPayloadSize"),
+))
+
+theorem(Theorem(
+    name="block_length_append_one_envelope",
+    claim="""For a mixed Engine body, appending one legacy list or typed envelope
+  contributes the raw bytes, any required byte-string prefix, and both list prefix
+  expansions. This step preserves an exact running encoded length.""",
+    notes="The prefix sum for earlier transactions and fixed header, ommers and withdrawals is given.",
+    logic="QF_LIA",
+    decls=BLOCK_LENGTH_DEFS + """
+(declare-const fixed Int) (declare-const raw Int) (declare-const first Int)
+(define-fun embedded () Bool (and (> raw 0) (>= first 192)))
+(define-fun literal () Bool (and (= raw 1) (< first 128)))
+(define-fun contribution () Int (ite embedded raw (ite literal 1 (encoded raw))))
+(define-fun total ((n Int)) Int (encoded (+ fixed (encoded n))))
+(define-fun crossings ((x Int) (y Int)) Int
+  (+ (ite (and (< x 56) (>= y 56)) 1 0)
+     (ite (and (< x 256) (>= y 256)) 1 0)
+     (ite (and (< x 65536) (>= y 65536)) 1 0)))
+(define-fun next () Int (+ payload contribution))
+(define-fun added () Int
+  (+ raw (ite (or embedded literal) 0 (+ 1 (crossings 0 raw)))
+     (crossings payload next)
+     (crossings (+ fixed (encoded payload)) (+ fixed (encoded next)))))""",
+    hyps=[("payload and item length", "(and (<= 0 payload) (<= 0 raw) (<= 0 first 255))"),
+          ("both lists use at most three length bytes", "(and (<= 0 fixed) (<= (+ fixed (encoded next)) 16777215))")],
+    goal="(= (- (total next) (total payload)) added)",
+    sources=src(BLOCK_BUILDER, "executionPayloadRlpSize", "blockRlpSize", "rlpItemSize", "rlpBytesSize"),
+))
+
+theorem(Theorem(
+    name="block_length_request_field_and_osaka_ceiling",
+    claim="""For a measured Engine list payload of 512 to 16777182 bytes, adding a
+  separately carried 33-byte field exactly once increases the encoded block length
+  by 34 across the 65536 transition and 33 elsewhere. An Osaka block fits precisely
+  when the final payload plus the four-byte prefix at the ceiling fits in 8 MiB.""",
+    notes="The header size difference is an input of 33 bytes. Zig tests check it against serialized blocks.",
+    logic="QF_LIA",
+    decls=BLOCK_LENGTH_DEFS + """
+(declare-const prague Bool) (declare-const osaka Bool)
+(declare-const separate Bool) (declare-const embedded Bool)
+(define-fun addField () Bool (and prague separate (not embedded)))
+(define-fun before () Int (encoded payload))
+(define-fun after () Int (ite addField (encoded (+ (recover before) 33)) before))
+(define-fun wider () Bool (and (< payload 65536) (>= (+ payload 33) 65536)))
+(define-fun finalPayload () Int (+ payload (ite addField 33 0)))
+(define-fun reject () Bool (and osaka (> after 8388608)))""",
+    hyps=[("block range with room for the field", "(<= 512 payload 16777182)"),
+          ("Osaka follows Prague", "(=> osaka prague)")],
+    goal="""(and (= (- after before) (ite addField (ite wider 34 33) 0))
+              (= (not reject) (or (not osaka) (<= (+ finalPayload 4) 8388608))))""",
+    sources=src(BLOCK_BUILDER, "blockRlpSizeWithRequestsHash", "headerRlpSize", "rlpItemPayloadSize",
+                "rlpItemSize", "validateBlockRlpSize") + src(CHAIN_IMPORT, "validateBlockRlpSize")
+            + src(DISPATCH, "engineBlockRlpSize"),
+))
+
 theorem(Theorem(
     name="gas_admission_london_budget_and_fee_bounds",
     claim="""For any u64 gas limit, block budget, and prior use within that budget, the
