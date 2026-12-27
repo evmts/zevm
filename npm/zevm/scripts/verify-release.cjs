@@ -49,6 +49,29 @@ for (const entry of fs.readdirSync(platformsRoot, { withFileTypes: true })) {
   if (!entry.isDirectory() || !fs.existsSync(manifestPath)) continue;
   const manifest = readJson(manifestPath);
   platformNames.add(manifest.name);
+  const [os, cpu, abi] = entry.name.split("-");
+  const target = `${mainPackage.name}-${entry.name}`;
+  invariant(manifest.name === target, `${entry.name} must be named ${target}`);
+  for (const [field, expected] of [["os", os], ["cpu", cpu]]) {
+    const values = manifest[field];
+    invariant(
+      Array.isArray(values) && values.length === 1 && values[0] === expected,
+      `${target} must target ${field} ${expected}`,
+    );
+  }
+  if (os === "linux") {
+    invariant(abi === "gnu" || abi === "musl", `unknown Linux ABI for ${target}`);
+    const libc = abi === "gnu" ? "glibc" : "musl";
+    invariant(
+      Array.isArray(manifest.libc) && manifest.libc.length === 1 && manifest.libc[0] === libc,
+      `${target} must target ${libc}`,
+    );
+  }
+  invariant(manifest.main === "./zevm.node", `${target} must load ./zevm.node`);
+  invariant(
+    Array.isArray(manifest.files) && manifest.files.includes("zevm.node"),
+    `${target} must ship zevm.node`,
+  );
   invariant(manifest.version === version, `${manifest.name}@${manifest.version} != ${version}`);
   invariant(manifest.publishConfig?.access === "public", `${manifest.name} must publish with access public`);
   invariant(
