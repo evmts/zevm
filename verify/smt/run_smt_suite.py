@@ -4035,6 +4035,66 @@ theorem(Theorem(
 ))
 
 
+GPU_SHADOW = "src/gpu_shadow.zig"
+
+theorem(Theorem(
+    name="gpu_log_cursor_step",
+    claim="""For a valid cursor, each advance iteration skips exactly one exhausted receipt,
+  strictly reduces remaining receipts without wrapping and resets the index for any next length.
+  Once the loop stops, a matching callback position permits a safe read and a nonwrapping
+  increment. A mismatched position never permits a read, even at end-of-stream.""",
+    notes="""One inductive step on 64-bit slice lengths. The initial cursor is (0, 0).
+  At the end there is no current log slice and its length is unconstrained.""",
+    logic="QF_BV",
+    decls="""(declare-const n U64) (declare-const t U64) (declare-const i U64)
+(declare-const len U64) (declare-const next_len U64)
+(declare-const tx U64) (declare-const idx U64)
+(define-fun skip () Bool (and (bvult t n) (= i len)))
+(define-fun next_t () U64 (bvadd t (_ bv1 64)))
+(define-fun next_i () U64 (ite skip (_ bv0 64) (bvadd i (_ bv1 64))))
+(define-fun read_log () Bool
+  (and (not skip) (not (or (distinct tx t) (bvuge tx n) (distinct idx i)))))""",
+    hyps=[("cursor invariant", "(and (bvule t n) (=> (bvult t n) (bvule i len)))")],
+    goal="""(and
+  (=> skip (and (bvugt next_t t) (bvule next_t n)
+                (bvult (bvsub n next_t) (bvsub n t))
+                (= next_i (_ bv0 64)) (bvule next_i next_len)))
+  (= read_log (and (bvult t n) (bvult i len) (= tx t) (= idx i)))
+  (=> read_log (and (bvult tx n) (bvult idx len) (bvugt next_i i) (bvule next_i len))))""",
+    sources=src(GPU_SHADOW, "LogCheck.advance", "LogCheck.visit"),
+))
+
+theorem(Theorem(
+    name="gpu_log_stream_rejection",
+    claim="""After advance, a clean stream stays clean exactly for a matching event at the
+  next position or a finish at the end. Any previous mismatch sticks. Every rejection
+  points inside the receipt list or at the invalid-index sentinel.""",
+    notes="""CPU receipt count equals the result count. Cursor points at the next event
+  or end. Field equality is abstract and the visitor arguments are valid for the call.
+  The theorem models one visitor or finish transition, including trailing omissions.""",
+    logic="QF_BV",
+    decls="""(declare-const n U64) (declare-const t U64) (declare-const i U64)
+(declare-const tx U64) (declare-const idx U64)
+(declare-const addr_ok Bool) (declare-const topics_ok Bool) (declare-const data_ok Bool)
+(declare-const failed Bool) (declare-const prev U64) (declare-const finish Bool)
+(define-fun bad_pos () Bool (or (distinct tx t) (bvuge tx n) (distinct idx i)))
+(define-fun bad_data () Bool (or (not addr_ok) (not topics_ok) (not data_ok)))
+(define-fun reject () Bool (or failed (ite finish (bvult t n) (or bad_pos bad_data))))
+(define-fun where_failed () U64
+  (ite failed prev (ite (and (not finish) bad_pos (bvult tx t)) tx t)))""",
+    hyps=[("valid expected position and prior error", "(and (bvule t n) (=> failed (bvule prev n)))")],
+    goal="""(and
+  (= (not reject)
+     (and (not failed) (ite finish (= t n)
+       (and (bvult t n) (= tx t) (= idx i) addr_ok topics_ok data_ok))))
+  (=> failed (and reject (= where_failed prev)))
+  (=> reject (bvule where_failed n))
+  (=> (and reject (not failed) (= where_failed n))
+      (and (not finish) (= t n) (bvuge tx n))))""",
+    sources=src(GPU_SHADOW, "LogCheck.visit", "LogCheck.finish", "Pending.check"),
+))
+
+
 STATE_DIFF = "src/state_diff.zig"
 
 theorem(Theorem(

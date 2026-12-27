@@ -142,7 +142,9 @@ Run these checks from the repository root with Zig 0.15.2, Bitwuzla and Z3.
 They work without Metal. The first test uses the previous temporary address map as a
 differential oracle and exercises allocation failures. The SMT suite checks the
 per-address partition, slot filter and index bounds under immutable map
-iteration. The Zig tests also cover serialization and actual Voltaire caches.
+iteration. It also checks the log cursor bounds and rejection of missing,
+extra or out-of-order events for each step, assuming valid borrowed memory.
+The Zig tests cover field comparisons, serialization and Voltaire caches.
 
 ```sh
 zig test --dep snapshot -Mroot=tools/metal/snapshot_bench.zig -Msnapshot=src/gpu_snapshot.zig
