@@ -131,12 +131,21 @@ pub fn main() !void {
         };
         var ctx = Ctx{ .calldata = &calldata, .logs = &log_entries };
 
-        try runner.run("tx_processor/intrinsic_gas_1kb", &ctx, struct {
+        const charge = struct {
             fn f(c: *Ctx) !void {
                 c.acc +%= zevm.tx_processor.intrinsicGasForFork(c.calldata, false, .PRAGUE);
                 std.mem.doNotOptimizeAway(&c.acc);
             }
-        }.f, .{ .bytes_per_op = calldata.len });
+        }.f;
+        try runner.run("tx_processor/intrinsic_gas_1kb", &ctx, charge, .{ .bytes_per_op = calldata.len });
+
+        // The zero-byte counter processes 32-byte vectors and a scalar tail.
+        // Offset by a byte to exercise unaligned calldata such as ABI slices.
+        inline for (.{ 31, 32, 33, 1023 }) |len| {
+            const name = std.fmt.comptimePrint("tx_processor/intrinsic_gas_unaligned_{d}", .{len});
+            var unaligned = Ctx{ .calldata = calldata[1..][0..len], .logs = &.{} };
+            try runner.run(name, &unaligned, charge, .{ .bytes_per_op = len });
+        }
 
         try runner.run("tx_processor/compute_logs_bloom_8", &ctx, struct {
             fn f(c: *Ctx) !void {
