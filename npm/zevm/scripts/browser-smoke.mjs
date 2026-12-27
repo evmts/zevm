@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import checkHistory from "./rpc-history.cjs";
+import indexHistory from "./index-history.cjs";
 import simulationHistory from "./simulation-history.cjs";
 import runtimeHistory from "./runtime-history.cjs";
 import { readFile } from "node:fs/promises";
@@ -33,6 +34,12 @@ function checkImports(module) {
 }
 checkImports(wasm);
 await testBlobTransaction();
+const indexes = await createWasmBackend({ wasm });
+try {
+  indexHistory(json => indexes.rpc(json));
+} finally {
+  indexes.close();
+}
 const simulation = await createWasmBackend({ wasm });
 try {
   simulationHistory(json => simulation.rpc(json));

@@ -12,6 +12,12 @@ for (const fork of ['prague', 'osaka']) txHistory.gasCap(native, fork);
 txHistory.rejected(native);
 assert.deepEqual(txHistory.createSequence(native, true), txHistory.createSequence(native, false));
 console.log('Managed signing, submission errors, Osaka cap and CREATE receipts passed');
+const indexes = native.nodeCreate('{}');
+try {
+  require('./index-history.cjs')(json => native.nodeRpc(indexes, json));
+} finally {
+  native.nodeDestroy(indexes);
+}
 const simulation = native.nodeCreate('{}');
 try {
   require('./simulation-history.cjs')(json => native.nodeRpc(simulation, json));

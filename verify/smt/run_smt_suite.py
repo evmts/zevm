@@ -2881,6 +2881,80 @@ with a 32-bit length bound, within the trace budget.""",
 ))
 
 
+theorem(Theorem(
+    name="index_history_receipt_ownership",
+    claim="""For a single transaction shared by two blocks, failure before
+publication preserves the previous owner. Removing a replaced block never
+steals the new lookup and removing the new block cannot revive the old one.
+The locator copied by clone has exactly the same owner.""",
+    notes="""A and B both contain the transaction. B is current and a third
+block C attempts to store the same transaction. The publication boundary
+is a model assumption exercised by allocator failure tests. Ownership is
+logical, excluding concrete map layout, allocator and slice lifetime.""",
+    logic="QF_BV",
+    decls="""(declare-const a Word) (declare-const b Word) (declare-const c Word)
+(declare-const copied Bool) (declare-const txRoom Bool) (declare-const blockRoom Bool)
+(define-fun commit () Bool (and copied txRoom blockRoom))
+(define-fun owner () Word (ite commit c b))
+(define-fun survives ((current Word) (removed Word)) Bool (distinct removed current))
+(define-fun afterB () Bool (survives owner b))
+(define-fun cloneLive () Bool afterB)
+(define-fun afterC () Bool (and afterB (survives owner c)))""",
+    hyps=[("distinct blocks", "(distinct a b c)")],
+    goal="""(and (=> (not commit) (= owner b)) (=> commit (= owner c))
+    (survives owner a) (= afterB commit) (= cloneLive commit) (not afterC))""",
+    sources=src("src/receipt_index.zig", "putBlockReceipts", "removeBlockReceipts", "clone"),
+))
+
+
+theorem(Theorem(
+    name="index_history_wildcard_query",
+    claim="""A wildcard-only topic filter still requires every requested
+position. An accepted range contributes at most the remaining result
+budget. A rejected range leaves the count unchanged.""",
+    notes="""One homogeneous range of logs, fixed topic cardinality, no address
+filter. Each null or empty topic slot is a wildcard. The bound holds for
+a single append step given the count invariant.""",
+    logic="QF_BV",
+    decls="""(declare-const required (_ BitVec 8)) (declare-const topics (_ BitVec 8))
+(declare-const used U64) (declare-const cap U64) (declare-const count U64)
+(define-fun fast () Bool (= required #x00))
+(define-fun accepts () Bool (or fast (not (bvugt required topics))))
+(define-fun room () U64 (bvsub cap used))
+(define-fun take () U64 (ite (bvult count room) count room))
+(define-fun total () U64 (ite accepts (bvadd used take) used))""",
+    hyps=[("current result bound", "(bvule used cap)")],
+    goal="""(and (= accepts (bvule required topics)) (bvule used total) (bvule total cap)
+ (=> (bvugt required topics) (= total used))
+ (=> (and accepts (bvuge count room)) (= total cap))
+ (=> (and accepts (bvult count room)) (= (bvsub total used) count)))""",
+    sources=src("src/log_index.zig", "CompiledFilter.init", "matchesFilter", "queryBounded"),
+))
+
+
+theorem(Theorem(
+    name="index_history_automine_eviction",
+    claim="""At maximum u64 timestamp the mining pass cannot advance the
+clock. When automining an admitted transaction, failure removes only its
+own hash and propagates an error instead of returning submission success.""",
+    notes="""One automine invocation with current nonce, the admitted hash in
+the pool and an independent observer hash. Assumes a working removeByHash
+and no concurrent pool mutation. Other mining failures are abstract.""",
+    logic="QF_BV",
+    decls="""(declare-const parent U64) (declare-const otherFailure Bool)
+(declare-const tx Word) (declare-const observer Word)
+(define-fun next () U64 (bvadd parent (_ bv1 64)))
+(define-fun failed () Bool (or (bvult next parent) otherFailure))
+(define-fun returned () Bool (not failed))
+(define-fun evict ((key Word)) Bool (and failed (= key tx)))""",
+    hyps=[("independent observer", "(distinct tx observer)")],
+    goal="""(and (not (evict observer)) (= (evict tx) (not returned))
+  (=> (= parent #xffffffffffffffff) (and (not returned) (evict tx)))
+  (=> returned (bvugt next parent)))""",
+    sources=src("src/rpc/handlers/tx_submission.zig", "automine") + src(RUNTIME, "nextBlockTimestamp"),
+))
+
+
 def clz64_fun(name: str) -> str:
     expr = w64(64)
     for bit in range(64):
