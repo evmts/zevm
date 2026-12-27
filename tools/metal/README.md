@@ -16,7 +16,7 @@ instructions](../../docs/quickstart/installation.mdx) for zEVM, including Zig
 ```sh
 bash tools/checkout-native.sh
 jj git clone https://github.com/evmts/guillotine.git .deps/guillotine-metal
-jj --repository .deps/guillotine-metal new 0dc3ce338ef2d019f2209b0b054815a23e0498bc
+jj --repository .deps/guillotine-metal new bfe668ebeeb4bc0dc72b85f62654df5928434d59
 export GPU_ZIG="$HOME/.local/zig-0.17.1/zig"
 bash tools/metal/build.sh .deps/guillotine-metal
 zig build test-lib -Dgpu-metal=true -Dtest-filter='GPU shadow'
@@ -29,17 +29,24 @@ the pinned CPU dependencies alone. Rebuild the archive and zEVM together after
 changing either bridge, the ABI, or the GPU sources. The first Metal run may
 take a minute to compile pipelines.
 
+This revision includes the [Metal precompile output fix](https://github.com/evmts/guillotine/commit/bfe668ebeeb4bc0dc72b85f62654df5928434d59).
+If you built an earlier archive, update the GPU checkout and rebuild both
+the archive and zEVM. The shadow checks status, gas and log count, so it
+can miss incorrect return bytes when those three values agree.
+
 The bridge requires Guillotine's `Engine.checkedView`. It checks receipt bounds,
 log framing and applicable chunk totals while the Metal buffers are live.
 Only the success flag, gas used and log count cross the ABI. No pointers to
 borrowed data escape the call. This avoids allocating full receipts and
 copying log payloads and return data. The CPU remains authoritative.
-See the [host projection benchmark](https://github.com/evmts/guillotine/blob/0dc3ce338ef2d019f2209b0b054815a23e0498bc/tools/gpu-evm/BENCHMARK.md#receipt-projection).
+See the [host projection benchmark](https://github.com/evmts/guillotine/blob/bfe668ebeeb4bc0dc72b85f62654df5928434d59/tools/gpu-evm/BENCHMARK.md#receipt-projection).
 
 To check the ABI alone, run the randomized transfer and refusal cases
 (seed 901) across Cancun, Prague and Osaka with zEVM's Zig. The same test
 also covers LOG1, return, revert, halt, repeated submissions and a mismatched
-receipt count.
+receipt count. It checks a persistent session with identical account addresses
+but changing nonces, code and storage, then changes the address order. Each
+case checks the exact gas, status and log count.
 
 ```sh
 zig test -lc -lobjc -framework Metal -framework Foundation .deps/metal/libzevm_metal.a \
@@ -86,6 +93,12 @@ migration is required.
 - Metal runs alongside CPU execution. Each batch reloads state and encodes
   fresh transactions. The engine persists across compatible blocks. Blocking
   waits limit CPU polling. The host releases per-batch buffers after use.
+- The pinned [snapshot loader](https://github.com/evmts/guillotine/blob/bfe668ebeeb4bc0dc72b85f62654df5928434d59/tools/gpu-evm/MEV.md#snapshot-loading-and-the-compact-profile)
+  can keep the address index on a healthy engine if the account count and
+  every address in order still match. You still supply a complete snapshot.
+  Balances, nonces, storage and code come from that snapshot. A reordered
+  address list or recovery from an error requires a fresh index. This
+  optimization needs no additional configuration.
 - Empty batches do no GPU work. Unsupported input, device errors and batches
   with CPU-filtered candidates are skipped with a warning. A receipt mismatch
   logs the first differing index. If the CPU rejects the block, it rolls back
@@ -93,10 +106,10 @@ migration is required.
 - The comparison checks success, gas and log count in order. It does not
   certify log contents, post-state, receipts roots or consensus. Imported
   blocks, light clients, individual RPC calls and the Engine API do not
-  use this mining hook. See [known GPU limitations](https://github.com/evmts/guillotine/blob/0dc3ce338ef2d019f2209b0b054815a23e0498bc/tools/gpu-evm/STATUS.md).
+  use this mining hook. See [known GPU limitations](https://github.com/evmts/guillotine/blob/bfe668ebeeb4bc0dc72b85f62654df5928434d59/tools/gpu-evm/STATUS.md).
 
 For repeated fixed-input simulations use the separate
-[synthetic MEV benchmark](https://github.com/evmts/guillotine/blob/0dc3ce338ef2d019f2209b0b054815a23e0498bc/tools/gpu-evm/MEV.md).
+[synthetic MEV benchmark](https://github.com/evmts/guillotine/blob/bfe668ebeeb4bc0dc72b85f62654df5928434d59/tools/gpu-evm/MEV.md).
 Its candidates per second measure a different workload from node throughput.
 
 ## Measure CPU state preparation

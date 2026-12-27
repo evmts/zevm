@@ -147,3 +147,65 @@ test "bridge projects log counts, return, revert and halt with no borrowed data 
     try std.testing.expectEqual(2, zevm_metal_finish_v1(&handle, &out, txs.len - 1));
     try std.testing.expect(handle == null);
 }
+
+test "bridge replaces code, nonce and storage across identical account layouts" {
+    var handle: ?*anyopaque = null;
+    defer zevm_metal_close_v1(handle);
+    const sender: abi.Address = @splat(0x31);
+    const target: abi.Address = @splat(0x41);
+    const miner: abi.Address = @splat(0x51);
+    // SLOAD(0), jump to STOP for nonzero, otherwise revert.
+    const branch = [_]u8{ 0x5f, 0x54, 0x60, 8, 0x57, 0x5f, 0x5f, 0xfd, 0x5b, 0x00 };
+    const slots = [_]abi.Slot{.{ .key = word(0), .value = word(1 << 255) }};
+    var accounts = [_]abi.Account{
+        .{ .address = sender, .balance = word(10_000_000), .nonce = 0, .code = .from(&.{}), .storage = .from(&.{}) },
+        .{ .address = target, .balance = word(0), .nonce = 1, .code = .from(&branch), .storage = .from(&slots) },
+        // Include the fee recipient to keep the post-batch account count fixed.
+        .{ .address = miner, .balance = word(1), .nonce = 0, .code = .from(&.{}), .storage = .from(&.{}) },
+    };
+    var txs = [_]abi.Transaction{.{
+        .kind = 2,
+        .from = sender,
+        .to = target,
+        .create = false,
+        .nonce = 0,
+        .gas = 30_000,
+        .fee = word(2),
+        .tip = word(1),
+        .value = word(0),
+        .data = .from(&.{}),
+        .access = .from(&.{}),
+    }};
+    const block = abi.Block{
+        .fork = 2,
+        .number = 1,
+        .timestamp = 1,
+        .chain_id = 1,
+        .limit = 30_000_000,
+        .coinbase = miner,
+        .base = word(1),
+        .blob = word(1),
+        .randao = word(0),
+        .hashes = .from(&.{}),
+        .accounts = .from(&accounts),
+        .transactions = .from(&txs),
+    };
+    var out: [1]abi.Result = undefined;
+    // Cold SLOAD and the branch cost 2 + 2100 + 3 + 10, followed by
+    // JUMPDEST (1) or two PUSH0s and a zero-length REVERT (4).
+    const hit = abi.Result{ .success = true, .gas = 23_116, .logs = 0 };
+    const miss = abi.Result{ .success = false, .gas = 23_119, .logs = 0 };
+    const plain = abi.Result{ .success = true, .gas = 21_000, .logs = 0 };
+    for ([_]abi.Result{ hit, miss, plain, hit, miss, hit }, 0..) |expected, i| {
+        accounts[0].nonce = i * 7;
+        txs[0].nonce = accounts[0].nonce;
+        accounts[1].code = if (i == 2) .from(&.{}) else .from(&branch);
+        accounts[1].storage = if (i == 0 or i == 3 or i == 5) .from(&slots) else .from(&.{});
+        if (i == 5) std.mem.swap(abi.Account, &accounts[1], &accounts[2]);
+        const previous = handle;
+        try std.testing.expectEqual(0, zevm_metal_submit_v1(&handle, &block));
+        if (i != 0) try std.testing.expect(handle == previous);
+        try std.testing.expectEqual(0, zevm_metal_finish_v1(&handle, &out, 1));
+        try std.testing.expectEqualDeep(expected, out[0]);
+    }
+}
