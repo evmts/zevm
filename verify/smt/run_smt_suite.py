@@ -3509,6 +3509,84 @@ theorem(Theorem(
     solver="z3",
 ))
 
+# Historical gas regressions. The matching transaction tests compare the
+# observed EVM balances, storage and receipt fields against these equations.
+theorem(Theorem(
+    name="gas_history_dynamic_fee_settlement",
+    claim="""For an admitted dynamic-fee transaction the prepayment at effective prices
+  fits the available balance. Returning the unused execution gas leaves exactly the
+  base fee and blob fee burned and the priority fee credited to the beneficiary.""",
+    notes="""Models the fee-only balance changes with distinct payer and beneficiary,
+  no value transfer or other balance writes, and charging enabled. Assumes the
+  validated fee caps and gas used no greater than the gas limit.""",
+    logic="QF_NIA",
+    decls=EGP_INT_DEFS + """
+(declare-const balance Int) (declare-const gas_limit Int) (declare-const used Int)
+(declare-const blob_units Int) (declare-const blob_price Int) (declare-const blob_cap Int)
+(define-fun required () Int (+ (* gas_limit maxfee) (* blob_units blob_cap)))
+(define-fun prepaid () Int (+ (* gas_limit egp) (* blob_units blob_price)))
+(define-fun in_flight () Int (- balance prepaid))
+(define-fun returned () Int (- (* gas_limit egp) (* used egp)))
+(define-fun credited () Int (* used prio))
+(define-fun burned () Int (+ (* used base) (* blob_units blob_price)))""",
+    hyps=[
+        ("execution prices", f"(and (<= 0 base maxfee {MAX256}) (<= 0 tip maxfee))"),
+        ("blob prices", f"(<= 0 blob_price blob_cap {MAX256})"),
+        ("units", f"(and (<= 0 used gas_limit {MAX64}) (<= 0 blob_units {MAX64}))"),
+        ("funded sender", f"(<= required balance {MAX256})"),
+    ],
+    goal="""(and (<= 0 prepaid required) (<= 0 in_flight)
+     (= in_flight (+ (- balance required) (* gas_limit (- maxfee egp)) (* blob_units (- blob_cap blob_price))))
+     (<= 0 returned prepaid) (= (+ in_flight returned credited burned) balance))""",
+    sources=src(TX_PROCESSOR, "processTransactionWithOptions"),
+    solver="z3",
+))
+
+theorem(Theorem(
+    name="gas_history_blob_block_remainder",
+    claim="""For a block with a given remaining blob gas budget, an explicit gas count
+  fits iff the sum of prior usage and that count fits. With derived usage it fits
+  iff the number of blobs is at most the remaining whole-blob capacity.""",
+    notes="""Covers the remaining_block_blob_gas comparison for a blob transaction.
+  Fork-specific transaction limits and other validation rules are separate.""",
+    logic="QF_LIA",
+    decls="""(declare-const block_limit Int) (declare-const prior Int) (declare-const count Int)
+(declare-const supplied Bool) (declare-const declared Int)
+(define-fun remaining () Int (- block_limit prior))
+(define-fun usage () Int (ite supplied declared (* count 131072)))
+(define-fun fits () Bool (not (> usage remaining)))""",
+    hyps=[
+        ("block budget", f"(<= 0 prior block_limit {MAX64})"),
+        ("nonnegative usage", f"(and (<= 0 count {MAX64}) (<= 0 declared {MAX256}))"),
+    ],
+    goal="""(and (= fits (<= (+ prior usage) block_limit))
+     (=> (not supplied) (= fits (<= count (div remaining 131072))))
+     (=> (= usage remaining) fits)
+     (=> (= usage (+ remaining 1)) (not fits)))""",
+    sources=src(TX_PROCESSOR, "processTransactionWithOptions"),
+    solver="z3",
+))
+
+theorem(Theorem(
+    name="gas_history_refund_after_floor",
+    claim="""Refunds reduce the bill only by the lesser of the fork cap, refund counter,
+  and positive distance above the calldata floor. A floor above execution gas
+  prevents any discount, even if there is a storage refund.""",
+    logic="QF_LIA",
+    decls="""(declare-const g Int) (declare-const floor_gas Int)
+(declare-const counter Int) (declare-const london Bool)
+(define-fun capped () Int (ite london (div g 5) (div g 2)))
+(define-fun refund () Int (ite (< counter capped) counter capped))
+(define-fun bill () Int (ite (> (- g refund) floor_gas) (- g refund) floor_gas))
+(define-fun before_refund () Int (ite (> g floor_gas) g floor_gas))
+(define-fun room () Int (- before_refund floor_gas))""",
+    hyps=[("gas quantities", f"(and (<= 0 g {MAX64}) (<= 0 floor_gas {MAX64}) (<= 0 counter {MAX64}))")],
+    goal="""(and (= (- before_refund bill) (ite (< room refund) room refund))
+     (=> (>= floor_gas g) (= bill floor_gas)))""",
+    sources=src(TX_PROCESSOR, "effectiveGasUsed"),
+    solver="z3",
+))
+
 theorem(Theorem(
     name="tx_priority_fee_bounded_for_all_fee_inputs",
     claim="""For ALL u256 base_fee, tip, max_fee (including skip_fee_validation callers with max_fee < base_fee):
