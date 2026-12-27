@@ -3957,6 +3957,65 @@ theorem(Theorem(
 ))
 
 
+STATE_DIFF = "src/state_diff.zig"
+
+theorem(Theorem(
+    name="replay_history_reset_presence_and_slots",
+    claim="""At an arbitrary address and key, resetting a map, replaying its live slots and
+  synchronizing map presence reconstructs the requested post-state, even for an empty map,
+  an explicit zero slot or a key removed by a reset. Ordinary writes obey the same law.""",
+    notes="""Assumes a complete journal, accurate post-state lookups, unique writes per key,
+  and successful cache operations. The model concerns logical map contents after apply.
+  Allocation failure, observers and checkpoint rollback are exercised in Zig.""",
+    logic="QF_BV",
+    decls="""(declare-const old_map Bool) (declare-const old_key Bool) (declare-const old_value Word)
+(declare-const post_map Bool) (declare-const post_key Bool) (declare-const post_value Word)
+(declare-const map_reset Bool) (declare-const recorded_map Bool)
+(declare-const touched Bool) (declare-const other_put Bool)
+(define-fun kept_key () Bool (and (not map_reset) old_key))
+(define-fun ordinary () Bool (and (not map_reset) touched))
+(define-fun put_key () Bool (and post_key (or map_reset ordinary)))
+(define-fun replay_key () Bool (or put_key (and kept_key (not ordinary))))
+(define-fun replay_value () Word (ite put_key post_value old_value))
+(define-fun replay_map () Bool (or (and old_map (not map_reset)) put_key other_put))
+(define-fun create_empty () Bool (and recorded_map post_map (not replay_map)))
+(define-fun remove_map () Bool (and recorded_map (not post_map) replay_map))
+(define-fun result_map () Bool (or create_empty (and replay_map (not remove_map))))
+(define-fun result_key () Bool (and replay_key (not remove_map) (not create_empty)))""",
+    hyps=[("keys belong to maps", "(and (=> old_key old_map) (=> post_key post_map) (=> other_put post_map))"),
+          ("map changes are journaled", "(=> (or map_reset (distinct old_map post_map)) recorded_map)"),
+          ("unchanged keys retain membership and value",
+           "(=> (not (or touched map_reset)) (and (= old_key post_key) (=> old_key (= old_value post_value))))")],
+    goal="""(and (= result_map post_map) (= result_key post_key)
+     (=> result_key (= replay_value post_value))
+     (=> (and map_reset post_map (not post_key) (not other_put)) create_empty))""",
+    sources=src(STATE_DIFF, "captureStorage", "apply", "syncStorageMapPresence"),
+))
+
+theorem(Theorem(
+    name="replay_history_undo_capacity",
+    claim="""A successful reservation before a journaled removal covers its single undo append.
+  For an empty map recreation the three reserved records cover new account, slot put and
+  slot removal. No intermediate journal length wraps a 64-bit counter.""",
+    notes="""Assumes the pinned cache append counts, no concurrent writers, a well-formed
+  journal and ensureUnusedCapacity's successful return contract. The fallible allocation
+  path and mandatory reservation call sites are checked by injected failures in Zig.""",
+    logic="QF_BV",
+    decls="""(declare-const len (_ BitVec 64)) (declare-const cap (_ BitVec 64))
+(declare-const empty_map Bool) (declare-const journaling Bool)
+(define-fun reserved () (_ BitVec 64)
+  (ite journaling (ite empty_map (_ bv3 64) (_ bv1 64)) (_ bv0 64)))
+(define-fun first () (_ BitVec 64) (ite journaling (bvadd len (_ bv1 64)) len))
+(define-fun second () (_ BitVec 64) (ite (and journaling empty_map) (bvadd first (_ bv1 64)) first))
+(define-fun third () (_ BitVec 64) (ite (and journaling empty_map) (bvadd second (_ bv1 64)) second))""",
+    hyps=[("well-formed journal", "(bvule len cap)"),
+          ("successful reserve", "(bvuge (bvsub cap len) reserved)")],
+    goal="""(and (bvule len first) (bvule first second) (bvule second third)
+     (bvule third cap) (= third (bvadd len reserved)))""",
+    sources=src(STATE_DIFF, "reserveDelete", "apply", "syncStorageMapPresence"),
+))
+
+
 # ===========================================================================
 # Runner, Pin Checker, and Solver Driver
 # ===========================================================================
