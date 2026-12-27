@@ -42,6 +42,9 @@ pub fn build(b: *std.Build) void {
         "release-optimize",
         "Optimize mode for release-binaries and npm-platform-artifacts (defaults to -Doptimize when non-Debug, else ReleaseFast)",
     ) orelse (if (optimize != .Debug) optimize else .ReleaseFast);
+    const link_metal = b.option(bool, "gpu-metal", "Link the optional Apple silicon shadow executor from tools/metal/build.sh") orelse false;
+    if (link_metal and (target.result.os.tag != .macos or target.result.cpu.arch != .aarch64))
+        std.debug.panic("-Dgpu-metal requires macOS on Apple silicon", .{});
     const test_filter = b.option([]const u8, "test-filter", "Run matching ZEVM module tests (e.g. safety_rpc_fuzz_test)");
     const test_filters: []const []const u8 = if (test_filter) |filter| &.{filter} else &.{};
     const target_supports_guillotine = !target.result.cpu.arch.isWasm() and target.result.ptrBitWidth() >= 64;
@@ -281,7 +284,7 @@ pub fn build(b: *std.Build) void {
 
     const voltaire = voltaireDependency(b, target, optimize);
     const rust_crypto = configureRustCrypto(b, target, rust_target, optimize, voltaire, skip_rust_build);
-    const modules = createModuleSet(b, target, optimize, "zevm", voltaire, rust_crypto, default_use_guillotine, guillotine_root, false);
+    const modules = createModuleSet(b, target, optimize, "zevm", voltaire, rust_crypto, default_use_guillotine, guillotine_root, false, link_metal);
     const mod = modules.zevm_mod;
 
     const exe = addZevmCli(b, target, optimize, modules, want_lto);
@@ -494,7 +497,7 @@ pub fn build(b: *std.Build) void {
     const verify_modules = if (optimize == .ReleaseFast)
         modules
     else
-        createModuleSet(b, target, .ReleaseFast, "zevm-verify", verify_voltaire, rust_crypto, false, null, false);
+        createModuleSet(b, target, .ReleaseFast, "zevm-verify", verify_voltaire, rust_crypto, false, null, false, false);
     const verify_exports_mod = b.createModule(.{
         .root_source_file = b.path("verify/zig/verify_exports.zig"),
         .target = target,
@@ -974,7 +977,7 @@ pub fn build(b: *std.Build) void {
             rust_crypto
         else
             configureRustCrypto(b, target, rust_target, release_optimize, release_voltaire, skip_rust_build);
-        const release_modules = createModuleSet(b, target, release_optimize, "zevm_release", release_voltaire, release_rust_crypto, default_use_guillotine, guillotine_root, false);
+        const release_modules = createModuleSet(b, target, release_optimize, "zevm_release", release_voltaire, release_rust_crypto, default_use_guillotine, guillotine_root, false, link_metal);
         if (release_name) |name| {
             const release_exe = addZevmCli(b, target, release_optimize, release_modules, release_want_lto);
             release_exe.root_module.strip = true;
@@ -1520,6 +1523,7 @@ fn createModuleSet(
     default_use_guillotine: bool,
     guillotine_root: ?std.Build.LazyPath,
     light_only_wasm: bool,
+    metal: bool,
 ) ModuleSet {
     const enable_guillotine = guillotine_root != null;
     const primitives_mod = voltaire.module("primitives");
@@ -1558,6 +1562,7 @@ fn createModuleSet(
     zevm_build_options.addOption(bool, "default_use_guillotine", default_use_guillotine);
     zevm_build_options.addOption(bool, "enable_guillotine", enable_guillotine);
     zevm_build_options.addOption(bool, "light_only_wasm", light_only_wasm);
+    zevm_build_options.addOption(bool, "gpu_metal", metal);
     const zevm_build_options_mod = zevm_build_options.createModule();
 
     // Import the maintained interpreter sources using the same Voltaire modules
@@ -1626,6 +1631,12 @@ fn createModuleSet(
         zevm_mod.addImport("guillotine_layer2", gm.guillotine_layer2_mod);
     }
 
+    if (metal) {
+        zevm_mod.addObjectFile(b.path(".deps/metal/libzevm_metal.a"));
+        zevm_mod.linkFramework("Metal", .{});
+        zevm_mod.linkFramework("Foundation", .{});
+        zevm_mod.linkSystemLibrary("objc", .{});
+    }
     zevm_mod.addIncludePath(c_kzg_include_path);
     zevm_mod.addIncludePath(blst_include_path);
 
@@ -2014,7 +2025,7 @@ fn addBrowserReactor(
     options: BrowserReactorOptions,
 ) *std.Build.Step.Compile {
     const module_name = b.fmt("zevm_browser_{s}", .{if (options.light_only) "light" else "full"});
-    const modules = createModuleSet(b, wasm_target, .ReleaseSmall, module_name, wasm_deps, rust_crypto, false, null, options.light_only);
+    const modules = createModuleSet(b, wasm_target, .ReleaseSmall, module_name, wasm_deps, rust_crypto, false, null, options.light_only, false);
     const root = createCBindingsModule(b, wasm_target, .ReleaseSmall, modules);
     root.root_source_file = b.path(options.root_source);
     root.strip = options.strip;

@@ -852,3 +852,28 @@ test "load parses --storage-engine and mode.trusted.storageEngine with CLI prece
         try std.testing.expectEqual(node_runtime.StorageEngine.legacy_disk, trusted_cli.toNodeConfig().storage_engine);
     }
 }
+
+test "GPU shadow configuration is explicit and disabled by default" {
+    const a = std.testing.allocator;
+    var defaults = try config.load(a, &.{});
+    defer defaults.deinit(a);
+    try std.testing.expect(!(try expectTrusted(defaults)).toNodeConfig().gpu_shadow);
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try writeTmpFile(a, &tmp, "metal.json",
+        \\{"mode":{"trusted":{"gpuShadow":true}}}
+    );
+    defer a.free(path);
+    var app = try config.load(a, &.{ "--config", path });
+    defer app.deinit(a);
+    const node = (try expectTrusted(app)).toNodeConfig();
+    try std.testing.expect(node.gpu_shadow);
+    if (!@import("zevm_build_options").gpu_metal) {
+        try std.testing.expectError(error.GpuMetalNotBuilt, node_runtime.NodeRuntime.init(a, node));
+    }
+    const bad = try writeTmpFile(a, &tmp, "bad.json",
+        \\{"mode":{"trusted":{"gpuShadow":"yes"}}}
+    );
+    defer a.free(bad);
+    try std.testing.expectError(error.InvalidConfig, config.load(a, &.{ "--config", bad }));
+}

@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Add opt-in [Metal comparisons](./tools/metal/README.md) for locally mined transactions on Apple silicon. Existing CPU builds and configurations are unchanged.
+
 ## 0.3.0
 
 npm `0.2.0` was built from `cb8fb685` and contains only the changes listed under 0.2.0 below. Every change in this section ships on npm for the first time in `0.3.0`, including the full-node work that earlier revisions of this file listed under 0.2.0.

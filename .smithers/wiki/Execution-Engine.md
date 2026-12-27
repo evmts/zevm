@@ -7,6 +7,10 @@ tags: [execution, consensus, state, database]
 
 See also [[Architecture]], [[Fusaka-and-Osaka]], and [[Formal-Verification-and-Fuzzing]].
 
+## Optional GPU checks
+
+The trusted in-memory miner can submit a private copy of each supported transaction batch to Guillotine Metal. See `tools/metal/README.md` for the build and runtime switches. `src/gpu_shadow.zig` compares status, gas and log count with CPU receipts. The Metal engine cannot commit node state.
+
 ## Core Pipeline
 
 1. **Transaction Encoding & Validation (`src/transaction_encoding.zig`, `src/tx_processor.zig`):** decodes Legacy, EIP-2930, EIP-1559, EIP-4844 blob, and EIP-7702 authorization-list transactions. Enforces sender recovery, nonce, balance, intrinsic gas, EIP-7623 calldata floor, EIP-7825 per-tx gas limit cap, and EIP-7918 blob fee reserve before execution.

@@ -246,17 +246,20 @@ export class NativeNode {
 }
 
 /**
- * Convenience factory creating a persistent Nethermind-style `flat_lsm` full
- * client node backed by FlatDB, PathTrie, and NativeFlatKv LSM storage.
- * Requires `options.datadir`.
+ * Creates a persistent node in the required `options.datadir` directory.
+ * Defaults to `flat_lsm` storage with Engine methods enabled. Override either
+ * option in camelCase or snake_case.
  */
 export function createFullClient(options) {
     if (options === null || typeof options !== "object" || typeof options.datadir !== "string" || options.datadir.length === 0) {
         throw new TypeError("createFullClient requires a non-empty datadir path");
     }
-    return new NativeNode({
-        storageEngine: "flat_lsm",
-        allowEngineMethods: true,
-        ...options,
-    });
+    const config = { ...options };
+    if (config.storageEngine === undefined && config.storage_engine === undefined) {
+        config.storageEngine = "flat_lsm";
+    }
+    if (config.allowEngineMethods === undefined && config.allow_engine_methods === undefined) {
+        config.allowEngineMethods = true;
+    }
+    return new NativeNode(config);
 }

@@ -6,30 +6,41 @@ ZEVM runs Ethereum bytecode using the same Zig runtime in Node.js and browsers. 
 npm install @evmts/zevm
 ```
 
-To use a locally built addon instead of the platform package, run this from the repository root:
+For the source checkout, use Node.js 22.12+, Zig 0.15.2, Rust/Cargo and [jj](https://jj-vcs.dev). From the repository root, build the native addon and select it for this shell. The build script checks out the pinned native dependencies.
 
 ```sh
-zig build npm-smoke -Doptimize=ReleaseSafe
-cp zig-out/npm/native/zevm.node npm/zevm/native/zevm.node
+bash tools/build.sh npm-native -Doptimize=ReleaseSafe
+export ZEVM_NATIVE_PATH="$PWD/zig-out/npm/native/zevm.node"
 ```
+
+If you already have a matching addon, set `ZEVM_NATIVE_PATH` to its absolute path. In PowerShell, use `$env:ZEVM_NATIVE_PATH = (Resolve-Path ./zig-out/npm/native/zevm.node).Path` for the build above.
 
 ```js
 import { NativeNode } from '@evmts/zevm'
 const node = new NativeNode({ chainId: 31337 })
 try {
   console.log(node.rpc('{"jsonrpc":"2.0","id":1,"method":"eth_chainId"}'))
+  console.log(await node.rpcAsync('{"jsonrpc":"2.0","id":2,"method":"eth_blockNumber"}'))
 } finally {
   node.close()
 }
 ```
 
-`rpc` accepts raw JSON and returns response JSON, or `null` for a notification. Calls are synchronous. Serialize access to each node. `close` is idempotent and subsequent RPC calls fail; garbage collection is a final fallback for releasing handles. Use TEVM's event-emitting wrapper for asynchronous serialized requests and lifecycle events.
+`rpc` accepts raw JSON and returns response JSON or `null` for a notification. It blocks the event loop until the request finishes. Use `rpcAsync` for fork requests that may wait on an upstream server. It runs on the libuv thread pool and returns a promise for the same result.
+
+Await each request before starting the next on the same node. During a pending request, `rpc` throws and `rpcAsync` rejects with code `ZEVM_BUSY`. TEVM's wrapper adds request queueing and lifecycle events.
+
+Calling `close()` more than once is safe. It blocks new requests immediately. An in-flight request still settles before the addon releases the node.
+
+For a persistent node, use `createFullClient({ datadir })`. It defaults to `storageEngine: "flat_lsm"` and `allowEngineMethods: true`. Both options also accept snake_case names. For example, `createFullClient({ datadir, allow_engine_methods: false })` disables Engine methods. If you provide both spellings of either setting, the defined camelCase value wins.
 
 The loader prefers an explicitly configured `ZEVM_NATIVE_PATH`, then a matching platform package, then the locally built addon. It rejects addons without execution bindings. The existing `LightClient` wrapper remains available independently.
 
 ## Save a test setup and branch it in Node.js
 
-Prepare a local account once. Save the fixture for another test process, or call `branch()` to get a second node immediately. Each node owns its state. Run this example as `node setup.mjs` in a directory without an existing `setup.json`.
+Use this when several tests need the same initial accounts. The example saves a balance of 42 wei, changes it to 1 wei on an independent branch and reopens the original setup from disk.
+
+**Availability.** This example uses the Node.js SDK in this checkout. Older npm releases can lack these methods. For the source build above, save the example as `npm/zevm/setup.mjs` and run `node npm/zevm/setup.mjs` from the repository root. This lets Node resolve the checkout's own `@evmts/zevm`. In a project with a release that includes the methods, save it as `setup.mjs` and run `node setup.mjs` there. Choose a working directory without an existing `setup.json`. The example refuses to overwrite it.
 
 ```js
 import { NativeNode } from '@evmts/zevm'
@@ -57,6 +68,7 @@ try {
   assert.equal(balance(branch), '0x1')
   assert.equal(balance(setup), '0x2a')
   assert.equal(balance(reopened), '0x2a')
+  console.log('Saved setup.json. Original and reopened balances are 42 wei. Branch balance is 1 wei.')
 } finally {
   branch?.close()
   reopened?.close()
@@ -68,11 +80,14 @@ Both `branch()` and `NativeNode.fromDevState(text)` start at **block zero**. The
 
 Use an in-memory `NativeNode` with automatic mining and an empty transaction pool. The supported options are `chainId`, `hardfork` and `postQuantum`. Forked nodes and disk-backed clients cannot export fixtures. Keep the SDK and native addon on the same version that wrote the file. The 8 MiB limit applies to the exact UTF-8 string, so save it without reformatting. The checksum detects accidental changes. Only load trusted fixtures and treat the account data and contract storage as private.
 
-### Check a fixture on another machine
+### Check the same sample on another machine
 
-From the same ZEVM repository revision on both machines, use Node.js 22.12+ with each machine's matching native addon. You can set `ZEVM_NATIVE_PATH` to its absolute path. From the repository root, write a synthetic fixture to a new file on the first machine.
+This repository-only test generates its own synthetic accounts and checks their exact values. **For your own files**, including `setup.json` above, use `NativeNode.fromDevState(readFileSync('setup.json', 'utf8'))` and assert the balances or code you expect. The smoke test will reject a valid setup that differs from its sample.
+
+Use the same ZEVM revision on both machines with each machine's own native addon. From the repository root, run the following on the first machine. Help works before you build the addon.
 
 ```sh
+node npm/zevm/scripts/dev-state-smoke.mjs --help
 node npm/zevm/scripts/dev-state-smoke.mjs write interchange.json
 ```
 

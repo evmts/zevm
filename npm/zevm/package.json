@@ -34,6 +34,7 @@
         "types": "./src/browser.d.ts",
         "default": "./src/browser.js"
       },
+      "types": "./src/index.d.ts",
       "default": "./src/index.js"
     },
     "./package.json": "./package.json",
@@ -46,6 +47,7 @@
   },
   "files": [
     "src/index.js",
+    "src/index.d.ts",
     "src/dev-state.js",
     "src/browser.js",
     "src/browser-fetch.js",
@@ -67,7 +69,7 @@
     "stage:artifacts": "node scripts/stage-artifacts.cjs",
     "smoke:native": "node scripts/smoke.cjs ../../zig-out/npm/native/zevm.node",
     "verify:release": "node scripts/verify-release.cjs",
-    "test": "npm run smoke:native && node scripts/execution-smoke.cjs ../../zig-out/npm/native/zevm.node && node scripts/browser-smoke.mjs && node scripts/browser-fork-smoke.mjs"
+    "test": "node scripts/index-smoke.mjs && npm run smoke:native && node scripts/execution-smoke.cjs ../../zig-out/npm/native/zevm.node && node scripts/browser-smoke.mjs && node scripts/browser-fork-smoke.mjs"
   },
   "dependencies": {},
   "optionalDependencies": {
