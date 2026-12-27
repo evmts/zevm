@@ -5,6 +5,12 @@ const http = require('node:http');
 const os = require('node:os');
 const path = require('node:path');
 const native = require(path.resolve(process.argv[2]));
+const historical = native.nodeCreate('{}');
+try {
+  require('./rpc-history.cjs')(json => native.nodeRpc(historical, json));
+} finally {
+  native.nodeDestroy(historical);
+}
 const node = native.nodeCreate('{"chain_id":31337}');
 const other = native.nodeCreate('{}');
 const address = '0x0000000000000000000000000000000000000123';

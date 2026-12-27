@@ -162,3 +162,25 @@ test "planRequest never dispatches a nested batch as a standalone request" {
     }
     try std.testing.expect(plan.items[3].notification);
 }
+
+test "only valid no-id calls disappear from both planner and pipeline (9997720)" {
+    const a = std.testing.allocator;
+    const registry = @import("rpc/dispatcher.zig").HandlerRegistry{};
+    const versions = [_][]const u8{ "null", "2", "\"1.0\"", "\"2.0\"" };
+    const methods = [_][]const u8{ "null", "0", "[]", "\"unknown\"" };
+    for (versions, 0..) |version, i| {
+        for (methods, 0..) |method, j| {
+            for ([_][]const u8{ "", ",\"id\":null", ",\"id\":1" }, 0..) |id, k| {
+                var buffer: [96]u8 = undefined;
+                const raw = try std.fmt.bufPrint(&buffer, "{{\"jsonrpc\":{s},\"method\":{s}{s}}}", .{ version, method, id });
+                var plan = try planRequest(a, raw);
+                defer plan.deinit();
+                const silent = i == 3 and j == 3 and k == 0;
+                try std.testing.expectEqual(silent, plan.items[0].notification);
+                const response = try rpc_pipeline.handleJsonRpcBytes(a, raw, &registry, .{});
+                defer if (response) |bytes| a.free(bytes);
+                try std.testing.expectEqual(silent, response == null);
+            }
+        }
+    }
+}

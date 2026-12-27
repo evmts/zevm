@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import checkHistory from "./rpc-history.cjs";
 import { readFile } from "node:fs/promises";
 import { gzipSync } from "node:zlib";
 import { createWasmBackend, createWasmLightClient } from "../src/browser.js";
@@ -30,6 +31,12 @@ function checkImports(module) {
 }
 checkImports(wasm);
 await testBlobTransaction();
+const historical = await createWasmBackend({ wasm });
+try {
+  checkHistory(json => historical.rpc(json));
+} finally {
+  historical.close();
+}
 const node = await createWasmBackend({ wasm });
 const other = await createWasmBackend({ wasm, chainId: 1 });
 // Snake_case `chain_id` reaches the node; no camelCase default overwrites it.

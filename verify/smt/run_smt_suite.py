@@ -1958,6 +1958,100 @@ theorem(Theorem(
 ))
 
 
+# Historical RPC regressions. The same boundaries run through the native and
+# browser dispatch paths in npm/zevm/scripts/rpc-history.cjs.
+theorem(Theorem(
+    name="rpc_history_fee_window_is_maximal_and_bounded",
+    claim="""For every selected existing block and nonzero requested u64 count, the
+returned fee window ends at the selected block and contains every available
+requested block subject to the 1024-block work budget, without wrapping.""",
+    logic="QF_BV",
+    decls=f"""(declare-const newest U64)
+(declare-const requested U64)
+(define-fun cap () U64 (ite (bvult requested {w64(1024)}) requested {w64(1024)}))
+(define-fun available () U64 (ite (= newest {w64(-1)}) newest (bvadd newest {w64(1)})))
+(define-fun count () U64 (ite (bvult cap available) cap available))
+(define-fun oldest () U64 (bvsub newest (bvsub count {w64(1)})))""",
+    hyps=[("nonempty request", f"(distinct requested {w64(0)})")],
+    goal=f"""(and (bvugt count {w64(0)}) (bvule count requested) (bvule count {w64(1024)})
+      (or (= oldest {w64(0)}) (= count requested) (= count {w64(1024)}))
+      (= (bvadd {zext('oldest',64,128)} {zext('count',64,128)})
+         (bvadd {zext('newest',64,128)} {w128(1)})))""",
+    sources=src("src/rpc/handlers/eth_read.zig", "resolveFeeHistoryRange"),
+))
+
+theorem(Theorem(
+    name="rpc_history_batch_suppression_and_nested_isolation",
+    claim="""The planner and pipeline omit exactly valid, untagged notifications.
+A nested array is one invalid item regardless of its contents. Extending a
+valid batch by one member never produces more replies than inputs.""",
+    notes="""Abstract JSON kinds after parsing. ID null is present. The transition covers
+one member of a nonempty batch inside the 256-item limit, excluding OOM.""",
+    logic="QF_BV",
+    decls=f"""(declare-const nested Bool)
+(declare-const object Bool)
+(declare-const versionOK Bool)
+(declare-const stringMethod Bool)
+(declare-const present Bool)
+(declare-const validId Bool)
+(declare-const members U64)
+(declare-const replies U64)
+(define-fun plannedObject () Bool (ite nested false object))
+(define-fun plannedSilent () Bool (and plannedObject versionOK stringMethod (not present)))
+(define-fun invalid () Bool (or (not object) (and present (not validId)) (not versionOK) (not stringMethod)))
+(define-fun respond () Bool (ite invalid true present))
+(define-fun delta () U64 (ite respond {w64(1)} {w64(0)}))""",
+    hyps=[("disjoint JSON kinds", "(not (and nested object))"),
+          ("room for one more member", f"(and (bvule replies members) (bvult members {w64(256)}))")],
+    goal=f"""(and (= plannedSilent (not respond))
+      (=> nested (and invalid (not plannedObject) (= delta {w64(1)})))
+      (=> (not present) (= respond (not (and object versionOK stringMethod))))
+      (bvule (bvadd replies delta) (bvadd members {w64(1)})))""",
+    sources=src("src/embedded_node_plan.zig", "planRequest", "planItem")
+          + src("src/rpc/pipeline.zig", "requestMethod", "dispatchObject"),
+))
+
+theorem(Theorem(
+    name="rpc_history_pending_nonce_stops_at_gap_or_max",
+    claim="""Each iteration advances to the first unexamined nonce without wrapping.
+A gap halts without consuming it. If at the u64 ceiling, saturation terminates
+even when the slot is occupied.""",
+    notes="Single-sender loop step assuming a stable pool and exact occupancy lookup.",
+    logic="QF_BV",
+    decls=f"""(declare-const start U64)
+(declare-const current U64)
+(declare-const occupied Bool)
+(define-fun advance () Bool (and occupied (distinct current {w64(-1)})))
+(define-fun after () U64 (ite advance (bvadd current {w64(1)}) current))""",
+    hyps=[("cursor is at or above state nonce", "(bvuge current start)")],
+    goal=f"""(and (bvuge after start)
+      (=> advance (and (bvugt after current)
+          (bvult (bvsub {w64(-1)} after) (bvsub {w64(-1)} current))))
+      (= (= after current) (or (not occupied) (= current {w64(-1)})))
+      (=> (and occupied (bvult current {w64(-1)}))
+          (= {zext('after',64,128)} (bvadd {zext('current',64,128)} {w128(1)}))))""",
+    sources=src("src/txpool.zig", "pendingNonce") + src("src/rpc/handlers/eth_read.zig", "handleEthGetTransactionCount"),
+))
+
+theorem(Theorem(
+    name="rpc_history_quantity_256_shift_preserves_exact_value",
+    claim="""Parsing up to 64 canonical hex digits into u256 cannot truncate the
+next nibble. A shift from a nonzero high nibble must report overflow.""",
+    notes="The loop invariant before each allowed shift is at most 63 previously parsed digits.",
+    logic="QF_BV",
+    decls=f"""(declare-const value Word)
+(declare-const digit (_ BitVec 4))
+(define-fun shifted () Word (bvshl value {w256(4)}))
+(define-fun overflow () Bool (distinct (bvlshr shifted {w256(4)}) value))
+(define-fun parsed () Word (bvor shifted ((_ zero_extend 252) digit)))""",
+    hyps=[],
+    goal=f"""(and (= overflow (bvuge value {w256(1 << 252)}))
+      (=> (not overflow) (= ((_ zero_extend 4) parsed)
+          (bvadd (bvmul ((_ zero_extend 4) value) {bv(16,260)}) ((_ zero_extend 256) digit)))))""",
+    sources=src(RPC_PARSE, "parseQuantityString", "isQuantityHex"),
+))
+
+
 def clz64_fun(name: str) -> str:
     expr = w64(64)
     for bit in range(64):
