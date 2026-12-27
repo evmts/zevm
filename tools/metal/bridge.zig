@@ -119,14 +119,14 @@ fn submit(handle: *?*Session, input: *const abi.Block) !void {
     handle.*.?.pending = count;
 }
 
-fn finish(session: *Session, out: [*]abi.Result, count: usize) !void {
+fn finish(session: *Session, out: [*]abi.Result, count: usize, visitor: ?*const abi.LogVisitor) !void {
     if (session.pending != count) return error.InvalidBatch;
     const engine = &session.engine;
     const outcome = try engine.finish();
     session.pending = 0;
     if (outcome != .committed) return error.Refused;
     // Validate all payloads and chunk totals while the completed flight is
-    // still live. Only scalar values are copied across the toolchain ABI.
+    // still live. Reject the entire batch before calling any log visitor.
     const view = try engine.checkedView(outcome);
     if (view.receipts.len != count) return error.InvalidBatch;
     for (view.receipts, 0..) |*item, i| {
@@ -141,6 +141,22 @@ fn finish(session: *Session, out: [*]abi.Result, count: usize) !void {
             .logs = item.log_count,
         };
     }
+    const sink = visitor orelse return;
+    for (view.receipts, 0..) |*item, i| {
+        if (item.log_count == 0) continue;
+        var it = try view.logIterator(i);
+        var j: usize = 0;
+        while (try it.next()) |event| : (j += 1) {
+            var topics: [4]abi.Word = undefined;
+            for (event.topics, 0..) |value, k| std.mem.writeInt(u256, &topics[k], value, .big);
+            const borrowed = abi.Log{
+                .address = event.address,
+                .topics = .from(topics[0..event.topics.len]),
+                .data = .from(event.data),
+            };
+            sink.visit(sink.context, i, j, &borrowed);
+        }
+    }
 }
 
 export fn zevm_metal_submit_v1(handle: *?*Session, input: *const abi.Block) u8 {
@@ -153,7 +169,11 @@ export fn zevm_metal_submit_v1(handle: *?*Session, input: *const abi.Block) u8 {
 }
 
 export fn zevm_metal_finish_v1(handle: *?*Session, out: [*]abi.Result, count: usize) u8 {
-    finish(handle.* orelse return 2, out, count) catch |err| {
+    return zevm_metal_finish_logs_v1(handle, out, count, null);
+}
+
+export fn zevm_metal_finish_logs_v1(handle: *?*Session, out: [*]abi.Result, count: usize, visitor: ?*const abi.LogVisitor) u8 {
+    finish(handle.* orelse return 2, out, count, visitor) catch |err| {
         zevm_metal_close_v1(handle.*);
         handle.* = null;
         return if (err == error.Refused) 1 else 2;

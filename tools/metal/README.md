@@ -16,7 +16,7 @@ instructions](../../docs/quickstart/installation.mdx) for zEVM, including Zig
 ```sh
 bash tools/checkout-native.sh
 jj git clone https://github.com/evmts/guillotine.git .deps/guillotine-metal
-jj --repository .deps/guillotine-metal new bfe668ebeeb4bc0dc72b85f62654df5928434d59
+jj --repository .deps/guillotine-metal new 0495080a35e55fae33801c65f434ca6b575a2f0f
 export GPU_ZIG="$HOME/.local/zig-0.17.1/zig"
 bash tools/metal/build.sh .deps/guillotine-metal
 zig build test-lib -Dgpu-metal=true -Dtest-filter='GPU shadow'
@@ -29,24 +29,21 @@ the pinned CPU dependencies alone. Rebuild the archive and zEVM together after
 changing either bridge, the ABI, or the GPU sources. The first Metal run may
 take a minute to compile pipelines.
 
-This revision includes the [Metal precompile output fix](https://github.com/evmts/guillotine/commit/bfe668ebeeb4bc0dc72b85f62654df5928434d59).
-If you built an earlier archive, update the GPU checkout and rebuild both
-the archive and zEVM. The shadow checks status, gas and log count, so it
-can miss incorrect return bytes when those three values agree.
-
-The bridge requires Guillotine's `Engine.checkedView`. It checks receipt bounds,
-log framing and applicable chunk totals while the Metal buffers are live.
-Only the success flag, gas used and log count cross the ABI. No pointers to
-borrowed data escape the call. This avoids allocating full receipts and
-copying log payloads and return data. The CPU remains authoritative.
-See the [host projection benchmark](https://github.com/evmts/guillotine/blob/bfe668ebeeb4bc0dc72b85f62654df5928434d59/tools/gpu-evm/BENCHMARK.md#receipt-projection).
+Rebuild older archives. This version requires
+[`View.logIterator`](https://github.com/evmts/guillotine/blob/0495080a35e55fae33801c65f434ca6b575a2f0f/tools/gpu-evm/README.md#reading-receipts-without-allocating)
+and exports `zevm_metal_finish_logs_v1`. The bridge validates receipt bounds,
+log framing and applicable chunk totals before visiting logs. It converts
+up to four topics per event to wire order on the stack. Payloads stay in
+Metal memory and the CPU compares them during the callback. No borrowed
+pointers escape. The original scalar-only `zevm_metal_finish_v1` still works.
 
 To check the ABI alone, run the randomized transfer and refusal cases
 (seed 901) across Cancun, Prague and Osaka with zEVM's Zig. The same test
 also covers LOG1, return, revert, halt, repeated submissions and a mismatched
 receipt count. It checks a persistent session with identical account addresses
 but changing nonces, code and storage, then changes the address order. Each
-case checks the exact gas, status and log count.
+case checks gas, status and log count. LOG1 also checks the emitter, topic
+and payload. A reverted log must never reach the callback.
 
 ```sh
 zig test -lc -lobjc -framework Metal -framework Foundation .deps/metal/libzevm_metal.a \
@@ -70,7 +67,7 @@ Save this configuration as `gpu.json`.
 
 Run `./zig-out/bin/zevm --config gpu.json` and send a local development
 transaction. With info logging, a matching block prints
-`GPU shadow matched 1 transactions (status, gas, log count)`. The test above
+`GPU shadow matched 1 transactions (status, gas, logs)`. The test above
 also mines test batches through the block builder, including a reverting
 contract, with no RPC requests or real funds. Zig callers can set
 `NodeConfig.gpu_shadow = true` and inspect `runtime.gpu_shadow.?` for
@@ -93,7 +90,7 @@ migration is required.
 - Metal runs alongside CPU execution. Each batch reloads state and encodes
   fresh transactions. The engine persists across compatible blocks. Blocking
   waits limit CPU polling. The host releases per-batch buffers after use.
-- The pinned [snapshot loader](https://github.com/evmts/guillotine/blob/bfe668ebeeb4bc0dc72b85f62654df5928434d59/tools/gpu-evm/MEV.md#snapshot-loading-and-the-compact-profile)
+- The pinned [snapshot loader](https://github.com/evmts/guillotine/blob/0495080a35e55fae33801c65f434ca6b575a2f0f/tools/gpu-evm/MEV.md#snapshot-loading-and-the-compact-profile)
   can keep the address index on a healthy engine if the account count and
   every address in order still match. You still supply a complete snapshot.
   Balances, nonces, storage and code come from that snapshot. A reordered
@@ -103,14 +100,34 @@ migration is required.
   with CPU-filtered candidates are skipped with a warning. A receipt mismatch
   logs the first differing index. If the CPU rejects the block, it rolls back
   normally and the pending GPU session is discarded.
-- The comparison checks success, gas and log count in order. It does not
-  certify log contents, post-state, receipts roots or consensus. Imported
+- Each receipt must match success, gas and the complete ordered logs
+  (emitter, topic order and data bytes). Return bytes, created addresses,
+  post-state and receipt roots are outside this check. Imported
   blocks, light clients, individual RPC calls and the Engine API do not
-  use this mining hook. See [known GPU limitations](https://github.com/evmts/guillotine/blob/bfe668ebeeb4bc0dc72b85f62654df5928434d59/tools/gpu-evm/STATUS.md).
+  use this mining hook. See [known GPU limitations](https://github.com/evmts/guillotine/blob/0495080a35e55fae33801c65f434ca6b575a2f0f/tools/gpu-evm/STATUS.md).
 
 For repeated fixed-input simulations use the separate
-[synthetic MEV benchmark](https://github.com/evmts/guillotine/blob/bfe668ebeeb4bc0dc72b85f62654df5928434d59/tools/gpu-evm/MEV.md).
+[synthetic MEV benchmark](https://github.com/evmts/guillotine/blob/0495080a35e55fae33801c65f434ca6b575a2f0f/tools/gpu-evm/MEV.md).
 Its candidates per second measure a different workload from node throughput.
+
+## Measure log comparison
+
+After building the archive, use Zig 0.15.2 to time submission through
+completion, including the callback. Each transaction emits a LOG4 with
+31 bytes of data and an empty LOG0. Each pair uses identical inputs and
+alternates which path runs first. The benchmark drops two warmup pairs
+and checks gas, status, log counts and the streamed contents.
+
+```sh
+zig run -O ReleaseFast -lc -lobjc -framework Metal -framework Foundation \
+  .deps/metal/libzevm_metal.a --dep abi -Mroot=tools/metal/log_bench.zig \
+  -Mabi=src/gpu_abi.zig > log-pairs.csv
+```
+
+In [one M4 Pro run](log-m4pro.csv), the median ratio of full log time to
+scalar time was 1.055, 0.984 and 0.980 for 1, 64 and 512 transactions
+respectively (12 pairs each). The machine was under load. These small
+differences do not establish a speedup or measure node throughput.
 
 ## Measure CPU state preparation
 

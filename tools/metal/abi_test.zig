@@ -4,6 +4,7 @@ const abi = @import("abi");
 
 extern fn zevm_metal_submit_v1(handle: *?*anyopaque, block: *const abi.Block) u8;
 extern fn zevm_metal_finish_v1(handle: *?*anyopaque, out: [*]abi.Result, count: usize) u8;
+extern fn zevm_metal_finish_logs_v1(handle: *?*anyopaque, out: [*]abi.Result, count: usize, visitor: *const abi.LogVisitor) u8;
 extern fn zevm_metal_close_v1(handle: ?*anyopaque) void;
 
 fn word(n: u256) abi.Word {
@@ -134,9 +135,26 @@ test "bridge projects log counts, return, revert and halt with no borrowed data 
         .accounts = .from(&accounts),
         .transactions = .from(&txs),
     };
+    const Probe = struct {
+        seen: usize = 0,
+        matches: bool = true,
+
+        fn visit(context: *anyopaque, tx: usize, index: usize, event: *const abi.Log) callconv(.c) void {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            self.seen += 1;
+            self.matches = self.matches and tx == 0 and index == 0 and
+                std.mem.eql(u8, &event.address, &(@as(abi.Address, @splat(0x42)))) and
+                event.topics.len == 1 and std.mem.eql(u8, &event.topics.ptr[0], &word(7)) and
+                std.mem.eql(u8, event.data.itemsView(), &word(1));
+        }
+    };
     for (0..3) |_| {
+        var probe = Probe{};
+        const visitor = abi.LogVisitor{ .context = &probe, .visit = Probe.visit };
         try std.testing.expectEqual(0, zevm_metal_submit_v1(&handle, &block));
-        try std.testing.expectEqual(0, zevm_metal_finish_v1(&handle, &out, txs.len));
+        try std.testing.expectEqual(0, zevm_metal_finish_logs_v1(&handle, &out, txs.len, &visitor));
+        try std.testing.expectEqual(1, probe.seen);
+        try std.testing.expect(probe.matches);
         // Gas beyond intrinsic is 11 for the memory word, 8 for LOG1 operands,
         // 1006 for LOG1 itself and 5 for the RETURN or REVERT operands.
         try std.testing.expectEqualDeep(abi.Result{ .success = true, .gas = 22_030, .logs = 1 }, out[0]);

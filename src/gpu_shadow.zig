@@ -11,7 +11,7 @@ const processor = @import("tx_processor.zig");
 const enabled = @import("zevm_build_options").gpu_metal;
 
 extern fn zevm_metal_submit_v1(handle: *?*anyopaque, block: *const abi.Block) u8;
-extern fn zevm_metal_finish_v1(handle: *?*anyopaque, out: [*]abi.Result, count: usize) u8;
+extern fn zevm_metal_finish_logs_v1(handle: *?*anyopaque, out: [*]abi.Result, count: usize, visitor: *const abi.LogVisitor) u8;
 extern fn zevm_metal_close_v1(handle: ?*anyopaque) void;
 
 pub const Shadow = struct {
@@ -104,22 +104,63 @@ pub const Pending = struct {
         if (!enabled or self.finished) return;
         self.finished = true;
         const shadow = self.shadow;
-        switch (zevm_metal_finish_v1(&shadow.handle, self.results.ptr, self.results.len)) {
+        var events = LogCheck{ .receipts = receipts };
+        const visitor = abi.LogVisitor{ .context = &events, .visit = LogCheck.visit };
+        switch (zevm_metal_finish_logs_v1(&shadow.handle, self.results.ptr, self.results.len, &visitor)) {
             0 => {},
             1 => return shadow.skip(error.GpuRefused),
             else => return shadow.skip(error.MetalExecutionFailed),
         }
         if (self.results.len != receipts.len) return shadow.skip(error.CpuFilteredCandidates);
+        events.finish();
+        if (events.mismatch == receipts.len) return shadow.skip(error.InvalidLogIndex);
         for (self.results, receipts, 0..) |gpu, cpu, i| {
             const status = cpu.status orelse return shadow.skip(error.NoReceiptStatus);
-            if (gpu.success != status.success or gpu.gas != cpu.gas_used or gpu.logs != cpu.logs.len) {
+            if (gpu.success != status.success or gpu.gas != cpu.gas_used or gpu.logs != cpu.logs.len or events.mismatch == i) {
                 shadow.mismatches +|= 1;
                 log.warn(.gpu, "GPU shadow mismatch at transaction {d}, keeping CPU execution", .{i});
                 return;
             }
         }
         shadow.checked +|= receipts.len;
-        log.info(.gpu, "GPU shadow matched {d} transactions (status, gas, log count)", .{receipts.len});
+        log.info(.gpu, "GPU shadow matched {d} transactions (status, gas, logs)", .{receipts.len});
+    }
+};
+
+/// Receipts and visitor arguments are live only during finish. Compare a stream
+/// of (transaction, log) pairs so omitted, duplicate or reordered logs also fail.
+const LogCheck = struct {
+    receipts: []const primitives.Receipt.Receipt,
+    tx: usize = 0,
+    index: usize = 0,
+    mismatch: ?usize = null,
+
+    fn advance(self: *LogCheck) void {
+        while (self.tx < self.receipts.len and self.index == self.receipts[self.tx].logs.len) {
+            self.tx += 1;
+            self.index = 0;
+        }
+    }
+
+    fn visit(context: *anyopaque, tx: usize, index: usize, event: *const abi.Log) callconv(.c) void {
+        const self: *LogCheck = @ptrCast(@alignCast(context));
+        if (self.mismatch != null) return;
+        self.advance();
+        if (tx != self.tx or tx >= self.receipts.len or index != self.index) {
+            self.mismatch = @min(tx, self.tx);
+            return;
+        }
+        const cpu = self.receipts[tx].logs[index];
+        if (!std.mem.eql(u8, &cpu.address.bytes, &event.address) or
+            !std.mem.eql(u8, std.mem.sliceAsBytes(cpu.topics), std.mem.sliceAsBytes(event.topics.itemsView())) or
+            !std.mem.eql(u8, cpu.data, event.data.itemsView())) self.mismatch = tx;
+        self.index += 1;
+    }
+
+    fn finish(self: *LogCheck) void {
+        if (self.mismatch != null) return;
+        self.advance();
+        if (self.tx < self.receipts.len) self.mismatch = self.tx;
     }
 };
 
@@ -197,6 +238,62 @@ test "GPU shadow snapshot covers the cache union once and drops only zero slots"
         for (slots) |slot| {
             try std.testing.expectEqual(max, std.mem.readInt(u256, &slot.key, .big));
             try std.testing.expectEqual(i, std.mem.readInt(u256, &slot.value, .big));
+        }
+    }
+}
+
+test "GPU shadow checks every log address, topic, payload and position" {
+    var prng = std.Random.DefaultPrng.init(901262);
+    const random = prng.random();
+    for (0..256) |trial| {
+        var address: abi.Address = undefined;
+        var topics: [4]abi.Word = undefined;
+        var bytes: [65]u8 = undefined;
+        random.bytes(&address);
+        random.bytes(std.mem.sliceAsBytes(&topics));
+        random.bytes(&bytes);
+        const n = trial % 5;
+        const len = trial % (bytes.len + 1);
+        const cpu = primitives.EventLog.EventLog{
+            .address = .{ .bytes = address },
+            .topics = topics[0..n],
+            .data = bytes[0..len],
+            .block_number = null,
+            .transaction_hash = null,
+            .transaction_index = null,
+            .log_index = null,
+            .removed = false,
+        };
+        var receipts = [_]primitives.Receipt.Receipt{std.mem.zeroes(primitives.Receipt.Receipt)} ** 3;
+        receipts[1].logs = &.{ cpu, cpu };
+        const event = abi.Log{ .address = address, .topics = .from(topics[0..n]), .data = .from(bytes[0..len]) };
+        for (0..10) |variant| {
+            var check = LogCheck{ .receipts = &receipts };
+            var altered = event;
+            var payload = bytes;
+            var keys = topics;
+            switch (variant) {
+                0 => {},
+                1 => altered.address[trial % 20] ^= 1,
+                2 => {
+                    if (n == 0) continue;
+                    keys[trial % n][trial % 32] ^= 1;
+                    altered.topics = .from(keys[0..n]);
+                },
+                3 => {
+                    if (len == 0) continue;
+                    payload[random.uintLessThan(usize, len)] ^= 1;
+                    altered.data = .from(payload[0..len]);
+                },
+                4 => altered.topics = .from(keys[0 .. (n + 1) % 5]),
+                5 => altered.data = .from(payload[0 .. (len + 1) % (bytes.len + 1)]),
+                else => {},
+            }
+            LogCheck.visit(&check, 1, 0, &event);
+            if (variant != 6) LogCheck.visit(&check, if (variant == 7) 2 else 1, if (variant == 8) 0 else 1, &altered);
+            if (variant == 9) LogCheck.visit(&check, 1, 1, &event);
+            check.finish();
+            try std.testing.expectEqual(if (variant == 0) @as(?usize, null) else 1, check.mismatch);
         }
     }
 }

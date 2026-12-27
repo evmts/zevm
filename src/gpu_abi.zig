@@ -55,3 +55,14 @@ pub const Block = extern struct {
     transactions: Span(Transaction),
 };
 pub const Result = extern struct { success: bool, gas: u64, logs: usize };
+
+/// Synchronous callback. The visitor must not retain event pointers or reenter the engine.
+pub const Log = extern struct {
+    address: Address,
+    topics: Span(Word),
+    data: Span(u8),
+};
+pub const LogVisitor = extern struct {
+    context: *anyopaque,
+    visit: *const fn (*anyopaque, usize, usize, *const Log) callconv(.c) void,
+};
