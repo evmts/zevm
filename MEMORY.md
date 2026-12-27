@@ -10,14 +10,14 @@ memory operation is added, removed, or changed without updating its row here.
 <!-- MEMORY_AUDIT_SUMMARY_START -->
 | Metric | Count |
 | --- | ---: |
-| Production Zig files with memory operations | 215 |
-| Audited `(file, scope)` entries | 1726 |
+| Production Zig files with memory operations | 216 |
+| Audited `(file, scope)` entries | 1728 |
 | Tracked allocation, growth, mapping, spawn, and free operations | 4761 |
 | FFI boundary symbols (C ABI, WASM ABI, Node-API) | 43 |
-| Scopes with `[FV]` evidence | 25 / 1726 (1%) |
-| Scopes with `[FUZZ]` evidence | 1066 / 1726 (61%) |
-| Scopes with `[TEST]` evidence | 1726 / 1726 (100%) |
-| Scopes with an `[ARG]` safety argument | 1726 / 1726 (100%) |
+| Scopes with `[FV]` evidence | 28 / 1728 (1%) |
+| Scopes with `[FUZZ]` evidence | 1066 / 1728 (61%) |
+| Scopes with `[TEST]` evidence | 1728 / 1728 (100%) |
+| Scopes with an `[ARG]` safety argument | 1728 / 1728 (100%) |
 | Scopes whose argument a reviewer wrote by hand | 236 |
 <!-- MEMORY_AUDIT_SUMMARY_END -->
 
@@ -1903,10 +1903,12 @@ Process entry point, configuration parsing, logging, metrics, and release metada
 | `src/config.zig` | `resolveRpc` | `dupe:1` | [FUZZ] `src/fuzz/config_cli_genesis_fuzz_test.zig`; [TEST] `src/config_test.zig`; [ARG] | Uses the `std.mem.Allocator` passed by the caller, who keeps it for the paired release. The allocation is stored in, or handed to, an owner that frees it in its `deinit`. |
 | `src/config.zig` | `resolveShadowDiff` | `dupe:3, free:2` | [FUZZ] `src/fuzz/config_cli_genesis_fuzz_test.zig`; [TEST] `src/config_test.zig`; [ARG] | Uses the `std.mem.Allocator` passed by the caller, who keeps it for the paired release. 2 `errdefer` statements undo partial work when a later step fails. |
 | `src/config.zig` | `resolveTrusted` | `free:6` | [FUZZ] `src/fuzz/config_cli_genesis_fuzz_test.zig`; [TEST] `src/config_test.zig`; [ARG] | Uses the `std.mem.Allocator` passed by the caller, who keeps it for the paired release. Release-only scope (6 release calls): it frees memory its owner acquired earlier and does not read that memory afterwards. 8 `errdefer` statements undo partial work when a later step fails. |
-| `src/gpu_shadow.zig` | `Pending.deinit` | `deinit:1, free:1` | [TEST] `src/block_builder_test.zig`, `src/block_builder.zig`; [ARG] | Uses the `std.mem.Allocator` passed by the caller, who keeps it for the paired release. Release-only scope (2 release calls): it frees memory its owner acquired earlier and does not read that memory afterwards. |
-| `src/gpu_shadow.zig` | `Shadow.submit` | `ArenaAllocator:1, alloc:2, deinit:1, dupe:1, free:1` | [TEST] `src/block_builder_test.zig`, `src/block_builder.zig`; [ARG] | Allocations go to an arena that its owner releases as a whole, so no per-object free is needed and an early return cannot leak. 1 `errdefer` statement undoes partial work when a later step fails. 1 `defer` statement releases scope-local resources on every exit path. |
-| `src/gpu_shadow.zig` | `snapshot` | `alloc:1, append:1, put:1` | [TEST] `src/block_builder_test.zig`, `src/block_builder.zig`; [ARG] | Works through a container or handle that carries its allocator; no allocator is chosen here. The result (`![]abi.Account`) is returned to the caller, which owns and frees it. |
-| `src/gpu_shadow.zig` | `transaction` | `alloc:1` | [TEST] `src/block_builder_test.zig`, `src/block_builder.zig`; [ARG] | Works through a container or handle that carries its allocator; no allocator is chosen here. The allocation is stored in, or handed to, an owner that frees it in its `deinit`. |
+| `src/gpu_shadow.zig` | `Pending.deinit` | `deinit:1, free:1` | [TEST] `src/gpu_shadow.zig`; [ARG] | Uses the `std.mem.Allocator` passed by the caller, who keeps it for the paired release. Release-only scope (2 release calls): it frees memory its owner acquired earlier and does not read that memory afterwards. |
+| `src/gpu_shadow.zig` | `Shadow.submit` | `ArenaAllocator:1, alloc:2, deinit:1, dupe:1, free:1` | [TEST] `src/gpu_shadow.zig`; [ARG] | Allocations go to an arena that its owner releases as a whole, so no per-object free is needed and an early return cannot leak. 1 `errdefer` statement undoes partial work when a later step fails. 1 `defer` statement releases scope-local resources on every exit path. |
+| `src/gpu_shadow.zig` | `transaction` | `alloc:1` | [TEST] `src/gpu_shadow.zig`; [ARG] | Works through a container or handle that carries its allocator; no allocator is chosen here. The allocation is stored in, or handed to, an owner that frees it in its `deinit`. |
+| `src/gpu_snapshot.zig` | `collect` | `alloc:1` | [FV] `verify/smt/model_pins.json`; [TEST] `src/gpu_shadow.zig`; [ARG] | Allocations go to an arena that its owner releases as a whole, so no per-object free is needed and an early return cannot leak. The result (`![]abi.Account`) is returned to the caller, which owns and frees it. |
+| `src/gpu_snapshot.zig` | `extras` | `alloc:1` | [FV] `verify/smt/model_pins.json`; [TEST] `src/gpu_shadow.zig`; [ARG] | Allocations go to an arena that its owner releases as a whole, so no per-object free is needed and an early return cannot leak. The allocation is stored in, or handed to, an owner that frees it in its `deinit`. |
+| `src/gpu_snapshot.zig` | `slots` | `alloc:1` | [FV] `verify/smt/model_pins.json`; [TEST] `src/gpu_shadow.zig`; [ARG] | Allocations go to an arena that its owner releases as a whole, so no per-object free is needed and an early return cannot leak. The allocation is stored in, or handed to, an owner that frees it in its `deinit`. |
 | `src/heap_accounting.zig` | `alloc` | `rawAlloc:1` | [TEST] `src/heap_accounting.zig`; [ARG] | Uses the `std.mem.Allocator` passed by the caller, who keeps it for the paired release. The result (`?[*]u8`) is returned to the caller, which owns and frees it. |
 | `src/heap_accounting.zig` | `free` | `rawFree:1` | [TEST] `src/heap_accounting.zig`; [ARG] | Works through a container or handle that carries its allocator; no allocator is chosen here. Release-only scope (1 release call): it frees memory its owner acquired earlier and does not read that memory afterwards. |
 | `src/kzg_verification.zig` | `deinit` | `deinit:1` | [TEST] `src/kzg_verification.zig`; [ARG] | The exclusive lock drains verification readers before release. The ready flag guards a single c-kzg free of the verifier fields. Voltaire owns the separate full setup and receives the caller allocator for its own teardown. |

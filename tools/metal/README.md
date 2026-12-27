@@ -89,3 +89,67 @@ migration is required.
 For repeated fixed-input simulations use the separate
 [synthetic MEV benchmark](https://github.com/evmts/guillotine/blob/e32abe18b8d9fbe3da5b7385c9731701a6371d1a/tools/gpu-evm/MEV.md).
 Its candidates per second measure a different workload from node throughput.
+
+## Measure CPU state preparation
+
+Before each local block, the shadow copies all addresses in the account, code
+and storage caches. It emits account entries first, then code entries missing
+from accounts, then storage entries missing from both. Empty storage maps still
+contribute an address. Zero-valued slots are omitted. Each nonempty slot list
+is allocated at its exact live length. The bridge consumes borrowed code before
+returning from submit. No cache pointers survive submission.
+
+Run these checks from the repository root with Zig 0.15.2, Bitwuzla and Z3.
+They work without Metal. The first test uses the previous temporary address map as a
+differential oracle and exercises allocation failures. The SMT suite checks the
+per-address partition, slot filter and index bounds under immutable map
+iteration. The Zig tests also cover serialization and actual Voltaire caches.
+
+```sh
+zig test --dep snapshot -Mroot=tools/metal/snapshot_bench.zig -Msnapshot=src/gpu_snapshot.zig
+zig build test-lib -Dtest-filter='GPU shadow snapshot'
+python3 verify/smt/run_smt_suite.py --check --solver auto
+mkdir -p zig-out
+zig build-exe -O ReleaseSafe -lc -femit-bin=zig-out/snapshot-check \
+  --dep snapshot -Mroot=tools/metal/snapshot_bench.zig -Msnapshot=src/gpu_snapshot.zig
+zig-out/snapshot-check --verify 27100000 1000000
+```
+
+To time only the snapshot operation, run the paired benchmark. Every fixture
+is compared before timing. It alternates the order of old and new code, drops
+two warmup pairs and emits 12 matched pairs per size and shape. Both timings
+include arena creation and teardown. Arena capacity is reserved bytes, not
+process RSS. The address column counts generated addresses, including those
+with no cache membership in the mixed case.
+
+```sh
+mkdir -p zig-out
+zig build-exe -O ReleaseFast -lc -femit-bin=zig-out/snapshot-bench \
+  --dep snapshot -Mroot=tools/metal/snapshot_bench.zig -Msnapshot=src/gpu_snapshot.zig
+zig-out/snapshot-bench > zig-out/snapshot.csv
+```
+
+For each shape and size, take the median of the paired ratios
+`reference_ns / candidate_ns`. The reference reproduces the address union
+from [99977208](https://github.com/evmts/zevm/commit/999772089166ad53aa1094702b28e38f9dad5a46).
+This benchmark excludes transaction encoding, GPU dispatch, device execution
+and CPU mining. Its speedups apply only to snapshot preparation.
+
+### M4 Pro diagnostic run
+
+[Raw pairs](snapshot-m4pro.csv) from a 14-core M4 Pro Mac mini, Zig 0.15.2
+ReleaseFast, seeds 903–914. Concurrent builds made this a busy-host run.
+Each cell is the median of 12 paired wall-time ratios. The memory column
+shows median arena KiB at 16,384 generated addresses.
+
+| Cache membership | 64 | 1,024 | 16,384 | Arena KiB before → after |
+| --- | ---: | ---: | ---: | ---: |
+| Accounts only | 6.03× | 7.19× | 11.30× | 5,841 → 2,304 |
+| Random subset of each cache | 1.84× | 1.84× | 1.69× | 5,552 → 3,412 |
+| Every address in all three | 1.37× | 1.36× | 1.59× | 11,949 → 5,088 |
+| Exactly one cache per address | 2.41× | 2.64× | 3.73× | 5,841 → 3,232 |
+
+The separate ReleaseSafe run matched the reference on 1,000,000 generated
+snapshots, seeds 27,100,000 through 28,099,999. These cases use up to 96
+generated addresses and compare account fields, code and every live slot,
+independent of account order.

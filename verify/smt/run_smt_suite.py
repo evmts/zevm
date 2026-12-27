@@ -2903,6 +2903,63 @@ theorem(Theorem(
 ))
 
 
+# The three maps are immutable during a shadow submission. Unique map keys
+# let us reason pointwise, including code-only and zero-storage-only accounts.
+GPU_SNAPSHOT = "src/gpu_snapshot.zig"
+
+theorem(Theorem(
+    name="gpu_snapshot_union_and_slot_projection",
+    claim="""For each address across all cache membership combinations, the snapshot emits exactly
+  one row iff the address belongs to the old union. It uses the account fields iff present,
+  preserves code independently and emits each existing storage key iff its u256 value is nonzero.""",
+    notes="""Assumes unique keys, stable lookups and complete map iteration. This models selection,
+  not pointer lifetimes, byte serialization, enum layout or the device's state loader.""",
+    logic="QF_BV",
+    decls="""(declare-const a Bool) (declare-const c Bool) (declare-const s Bool)
+(declare-const key_in_store Bool) (declare-const value Word)
+(define-fun from_code () Bool (and c (not a)))
+(define-fun from_store () Bool (and s (not a) (not c)))
+(define-fun emitted () (_ BitVec 3)
+  (bvadd (ite a #b001 #b000) (ite from_code #b001 #b000) (ite from_store #b001 #b000)))
+(define-fun copies_code () Bool (or (and a c) from_code))
+(define-fun use_map () Bool (or (and a s) (and from_code s) from_store))
+(define-fun emits_slot () Bool (and use_map key_in_store (distinct value (_ bv0 256))))""",
+    hyps=[],
+    goal="""(and (= emitted (ite (or a c s) #b001 #b000))
+     (= (or from_code from_store) (and (or a c s) (not a)))
+     (= copies_code c)
+     (= use_map s)
+     (= emits_slot (and s key_in_store (bvugt value (_ bv0 256)))))""",
+    sources=src(GPU_SNAPSHOT, "extras", "collect", "slots"),
+))
+
+theorem(Theorem(
+    name="gpu_snapshot_compaction_and_capacity",
+    claim="""Given u32 map counts on the 64-bit Metal host, filtering an entry per iteration
+  preserves written <= visited and the next retained entry fits. Combining the account count
+  with both filtered lengths cannot overflow usize or the byte size of the ABI array.""",
+    notes="""The selected entry count is bounded by the size of its own map. The 96-byte Account size is checked by a Zig test.
+  This proves an index/size invariant, not allocation success.""",
+    logic="QF_BV",
+    decls="""(declare-const acc (_ BitVec 32)) (declare-const codes (_ BitVec 32))
+(declare-const stores (_ BitVec 32)) (declare-const kept_c (_ BitVec 32))
+(declare-const kept_s (_ BitVec 32)) (declare-const visited (_ BitVec 32))
+(declare-const map_count (_ BitVec 32)) (declare-const written (_ BitVec 32)) (declare-const retain Bool)
+(define-fun next () (_ BitVec 32) (bvadd written (ite retain #x00000001 #x00000000)))
+(define-fun rows () U64 (bvadd ((_ zero_extend 32) acc)
+    ((_ zero_extend 32) kept_c) ((_ zero_extend 32) kept_s)))
+(define-fun limit () U64 (bvadd ((_ zero_extend 32) acc)
+    ((_ zero_extend 32) codes) ((_ zero_extend 32) stores)))""",
+    hyps=[("filtered lengths fit their maps", "(and (bvule kept_c codes) (bvule kept_s stores))"),
+          ("before processing a map entry", "(and (bvule written visited) (bvult visited map_count))")],
+    goal="""(and (bvult written map_count) (bvule written next)
+     (bvule next (bvadd visited #x00000001)) (bvule next map_count)
+     (bvule rows limit) (bvule limit (_ bv12884901885 64))
+     (bvule rows (bvudiv (_ bv18446744073709551615 64) (_ bv96 64))))""",
+    sources=src(GPU_SNAPSHOT, "extras", "collect"),
+))
+
+
 # ===========================================================================
 # Runner, Pin Checker, and Solver Driver
 # ===========================================================================

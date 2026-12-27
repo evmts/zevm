@@ -2,6 +2,7 @@
 //! Only the CPU path can modify node state or construct canonical receipts.
 const std = @import("std");
 const abi = @import("gpu_abi.zig");
+const packing = @import("gpu_snapshot.zig");
 const log = @import("log.zig");
 const state_manager = @import("state-manager");
 const primitives = @import("primitives");
@@ -74,9 +75,9 @@ pub const Shadow = struct {
             .chain_id = std.math.cast(u64, ctx.chain_id) orelse return error.ChainIdOverflow,
             .limit = ctx.block_gas_limit,
             .coinbase = ctx.block_coinbase.bytes,
-            .base = word(ctx.block_base_fee),
-            .blob = word(ctx.blob_base_fee),
-            .randao = word(ctx.block_prevrandao),
+            .base = packing.word(ctx.block_base_fee),
+            .blob = packing.word(ctx.blob_base_fee),
+            .randao = packing.word(ctx.block_prevrandao),
             .hashes = .from(hashes),
             .accounts = .from(try snapshot(a, sm)),
             .transactions = .from(txs),
@@ -122,12 +123,6 @@ pub const Pending = struct {
     }
 };
 
-fn word(n: u256) abi.Word {
-    var bytes: abi.Word = undefined;
-    std.mem.writeInt(u256, &bytes, n, .big);
-    return bytes;
-}
-
 fn transaction(a: std.mem.Allocator, item: *const processor.ExecutionTx) !abi.Transaction {
     const kind: u8 = switch (item.receipt_type) {
         .legacy => 0,
@@ -148,9 +143,9 @@ fn transaction(a: std.mem.Allocator, item: *const processor.ExecutionTx) !abi.Tr
         .create = tx.to == null,
         .nonce = tx.nonce,
         .gas = tx.gas_limit,
-        .fee = word(item.max_fee_per_gas orelse tx.gas_price),
-        .tip = word(item.max_priority_fee_per_gas orelse tx.gas_price),
-        .value = word(tx.value),
+        .fee = packing.word(item.max_fee_per_gas orelse tx.gas_price),
+        .tip = packing.word(item.max_priority_fee_per_gas orelse tx.gas_price),
+        .value = packing.word(tx.value),
         .data = .from(tx.data),
         .access = .from(access),
     };
@@ -158,31 +153,50 @@ fn transaction(a: std.mem.Allocator, item: *const processor.ExecutionTx) !abi.Tr
 
 fn snapshot(a: std.mem.Allocator, sm: *state_manager.StateManager) ![]abi.Account {
     const j = &sm.journaled_state;
-    var addresses = std.AutoHashMap(primitives.Address, void).init(a);
-    inline for (.{ &j.account_cache.cache, &j.contract_cache.cache, &j.storage_cache.cache }) |cache| {
-        var it = cache.keyIterator();
-        while (it.next()) |address| try addresses.put(address.*, {});
-    }
-    const accounts = try a.alloc(abi.Account, addresses.count());
-    var it = addresses.keyIterator();
-    for (accounts) |*dst| {
-        const address = (it.next() orelse return error.MissingAccount).*;
-        const account = j.account_cache.get(address) orelse state_manager.AccountState.init();
-        var slots: std.ArrayList(abi.Slot) = .empty;
-        if (j.storage_cache.cache.getPtr(address)) |storage| {
-            var entries = storage.iterator();
-            while (entries.next()) |entry| {
-                if (entry.value_ptr.* == 0) continue;
-                try slots.append(a, .{ .key = word(entry.key_ptr.*), .value = word(entry.value_ptr.*) });
-            }
+    return packing.collect(a, &j.account_cache.cache, &j.contract_cache.cache, &j.storage_cache.cache);
+}
+
+test "GPU shadow snapshot covers the cache union once and drops only zero slots" {
+    const a = std.testing.allocator;
+    var sm = try state_manager.StateManager.init(a, null);
+    defer sm.deinit();
+    const j = &sm.journaled_state;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    try std.testing.expectEqual(0, (try snapshot(arena.allocator(), &sm)).len);
+    const max = std.math.maxInt(u256);
+    const code = [_]u8{ 0x60, 0xff, 0x00 };
+    // Address bits select account, bytecode and storage independently.
+    for (1..9) |index| {
+        const i: u8 = @intCast(index);
+        const address = primitives.Address{ .bytes = @splat(i) };
+        if (i & 1 != 0) {
+            var state = state_manager.AccountState.init();
+            state.nonce = i;
+            state.balance = max - @as(u256, i);
+            try j.account_cache.put(address, state);
         }
-        dst.* = .{
-            .address = address.bytes,
-            .balance = word(account.balance),
-            .nonce = account.nonce,
-            .code = .from(j.contract_cache.get(address) orelse &.{}),
-            .storage = .from(slots.items),
-        };
+        if (i & 2 != 0) try j.contract_cache.put(address, &code);
+        if (i & 4 != 0 or i == 8) try j.storage_cache.put(address, 0, 0);
+        if (i & 4 != 0) try j.storage_cache.put(address, max, i);
     }
-    return accounts;
+    const result = try snapshot(arena.allocator(), &sm);
+    try std.testing.expectEqual(8, result.len);
+    var seen = [_]bool{false} ** 9;
+    for (result) |account| {
+        const i = account.address[0];
+        try std.testing.expect(i > 0 and i <= 8 and !seen[i]);
+        seen[i] = true;
+        try std.testing.expectEqual(@as(abi.Address, @splat(i)), account.address);
+        try std.testing.expectEqual(if (i & 1 == 0) 0 else i, account.nonce);
+        const balance: u256 = if (i & 1 == 0) 0 else max - @as(u256, i);
+        try std.testing.expectEqual(balance, std.mem.readInt(u256, &account.balance, .big));
+        try std.testing.expectEqualSlices(u8, if (i & 2 == 0) &.{} else &code, account.code.itemsView());
+        const slots = account.storage.itemsView();
+        try std.testing.expectEqual(@as(usize, @intFromBool(i & 4 != 0)), slots.len);
+        for (slots) |slot| {
+            try std.testing.expectEqual(max, std.mem.readInt(u256, &slot.key, .big));
+            try std.testing.expectEqual(i, std.mem.readInt(u256, &slot.value, .big));
+        }
+    }
 }
