@@ -5,6 +5,13 @@ const http = require('node:http');
 const os = require('node:os');
 const path = require('node:path');
 const native = require(path.resolve(process.argv[2]));
+const txHistory = require('./tx-history.cjs');
+for (const fork of ['frontier', 'tangerineWhistle']) txHistory.forkBoundary(native, fork, false);
+for (const fork of ['spuriousDragon', 'cancun']) txHistory.forkBoundary(native, fork, true);
+for (const fork of ['prague', 'osaka']) txHistory.gasCap(native, fork);
+txHistory.rejected(native);
+assert.deepEqual(txHistory.createSequence(native, true), txHistory.createSequence(native, false));
+console.log('Managed signing, submission errors, Osaka cap and CREATE receipts passed');
 const historical = native.nodeCreate('{}');
 try {
   require('./rpc-history.cjs')(json => native.nodeRpc(historical, json));

@@ -2052,6 +2052,126 @@ next nibble. A shift from a nonzero high nibble must report overflow.""",
 ))
 
 
+theorem(Theorem(
+    name="rpc_tx_upfront_cost_overflow_iff_unaffordable",
+    claim="""The two checked u256 additions reject exactly when the mathematical
+sum of value and both fee components exceeds the largest possible balance.
+When accepted, comparing the resulting cost to a u256 balance is exact.""",
+    logic="QF_BV",
+    decls=f"""(declare-const amount Word)
+(declare-const gas Word)
+(declare-const blobs Word)
+(declare-const balance Word)
+(define-fun fees () Word (bvadd gas blobs))
+(define-fun cost () Word (bvadd amount fees))
+(define-fun rejected () Bool (or (bvult fees gas) (bvult cost amount)))
+(define-fun exact () (_ BitVec 258)
+  (bvadd {zext('amount',256,258)} (bvadd {zext('gas',256,258)} {zext('blobs',256,258)})))""",
+    hyps=[],
+    goal=f"""(and (= rejected (bvugt exact {bv((1 << 256) - 1,258)}))
+        (= (and (not rejected) (bvuge balance cost)) (bvuge {zext('balance',256,258)} exact)))""",
+    sources=src("src/rpc/handlers/tx_submission.zig", "checkedTotalCost"),
+))
+
+theorem(Theorem(
+    name="rpc_tx_legacy_tag_checked_roundtrip",
+    claim="""The fork-selected legacy envelope tag is admissible on the active
+fork and preserves the parity and, after activation, chain ID. Checked
+arithmetic rejects exactly the protected tags that cannot fit u64.""",
+    notes="This models wire fields only. The signer supplies a valid 27 or 28.",
+    logic="QF_BV",
+    decls=f"""(declare-const chain U64)
+(declare-const parity (_ BitVec 1))
+(declare-const active Bool)
+(define-fun p () U64 ((_ zero_extend 63) parity))
+(define-fun doubled () U64 (bvadd chain chain))
+(define-fun base () U64 (bvadd doubled {w64(35)}))
+(define-fun tag () U64 (ite active (bvadd base p) (bvadd {w64(27)} p)))
+(define-fun overflow () Bool
+  (and active (or (bvult doubled chain) (bvult base doubled) (bvult tag base))))
+(define-fun wide () (_ BitVec 128)
+  (bvadd (bvmul {zext('chain',64,128)} {w128(2)}) (bvadd {w128(35)} {zext('p',64,128)})))
+(define-fun tagged () Bool (bvuge tag {w64(35)}))
+(define-fun original () U64 (bvsub tag (ite tagged {w64(35)} {w64(27)})))""",
+    hyps=[],
+    goal=f"""(and (= overflow (and active (bvugt wide {w128((1 << 64) - 1)})))
+      (=> (not overflow)
+          (and (= active tagged) (= ((_ extract 0 0) original) parity)
+               (ite active (= (bvlshr original {w64(1)}) chain)
+                    (or (= tag {w64(27)}) (= tag {w64(28)}))))))""",
+    sources=src("src/transaction_encoding.zig", "signLegacyTransactionForFork", "eip155V",
+                "legacyRecoveryId", "legacyChainId", "legacyVIsValidForFork"),
+))
+
+theorem(Theorem(
+    name="rpc_tx_osaka_admission_cap_is_inclusive",
+    claim="""Before Osaka only the block budget limits the declared gas here.
+From Osaka the largest permitted limit is the lesser of the block budget
+and 2^24. The first over-limit value is rejected even if the block is larger.""",
+    notes="Upper bounds only, assuming intrinsic and calldata-floor checks pass.",
+    logic="QF_BV",
+    decls=f"""(declare-const gas U64)
+(declare-const budget U64)
+(declare-const active Bool)
+(define-fun rejected () Bool (or (and active (bvugt gas {w64(1 << 24)})) (bvugt gas budget)))
+(define-fun allowed () U64 (ite (and active (bvugt budget {w64(1 << 24)})) {w64(1 << 24)} budget))""",
+    hyps=[],
+    goal=f"""(and (= (not rejected) (bvule gas allowed))
+               (=> (and active (bvugt gas {w64(1 << 24)})) rejected)
+               (=> (and (= gas {w64(1 << 24)}) (bvuge budget gas)) (not rejected)))""",
+    sources=src(TX_PROCESSOR, "validateTransactionGasLimit"),
+))
+
+
+theorem(Theorem(
+    name="rpc_tx_attempted_address_independent_of_create_status",
+    claim="""A failed CREATE with no returned address exposes the same attempted
+address as a successful CREATE from the same sender and nonce. An ordinary
+call never exposes a contract address. The status bit distinguishes outcomes.""",
+    notes="""Models receipt assembly and projection given a computed attempted
+address. Address computation, state rollback and allocations are outside this model.""",
+    logic="QF_BV",
+    decls="""(declare-const attempted (_ BitVec 160))
+(declare-const ignored (_ BitVec 160))
+; 161-bit Option address with a high presence tag, including Some(zero).
+(define-fun projected ((creation Bool) (returned Bool) (addr (_ BitVec 160)) (success Bool)) (_ BitVec 162)
+  (concat (ite success #b1 #b0)
+          (ite creation (concat #b1 (ite returned addr attempted)) (_ bv0 161))))
+(define-fun failed () (_ BitVec 162) (projected true false ignored false))
+(define-fun deployed () (_ BitVec 162) (projected true true attempted true))""",
+    hyps=[],
+    goal="""(and (= ((_ extract 160 0) failed) ((_ extract 160 0) deployed))
+      (= ((_ extract 160 0) failed) (concat #b1 attempted))
+      (distinct failed deployed)
+      (= ((_ extract 160 0) (projected false true ignored true)) (_ bv0 161)))""",
+    sources=src(TX_PROCESSOR, "processTransactionWithOptions") + src("src/rpc/block_queries.zig", "receiptToResponse"),
+))
+
+theorem(Theorem(
+    name="rpc_tx_sender_rejection_branch_is_method_scoped",
+    claim="""For the eleven modeled sender errors, only managed and raw submission
+take the sender-rejection branch instead of falling through to the generic
+error switch. Unrelated failures retain their fallback error code.""",
+    notes="""Abstract method codes 0/1 denote managed/raw submission. Reason codes
+1..11 denote transactionRejectionReason cases in source order, 0 denotes no
+match. The model begins at dispatcher entry after parameter validation.""",
+    logic="QF_BV",
+    decls=f"""(declare-const method (_ BitVec 8))
+(declare-const reason (_ BitVec 8))
+(declare-const fallback (_ BitVec 32))
+(define-fun submission () Bool (or (= method #x00) (= method #x01)))
+(define-fun matched () Bool (and (bvuge reason #x01) (bvule reason #x0b)))
+(define-fun selected () Bool (and submission matched))
+(define-fun code () (_ BitVec 32) (ite selected {w32(-32000)} fallback))""",
+    hyps=[],
+    goal=f"""(and (=> (and (bvult method #x02) (bvult (bvsub reason #x01) #x0b))
+                       (and selected (= code {w32(-32000)}) (distinct code {w32(-32603)})))
+      (=> (or (bvuge method #x02) (= reason #x00) (bvugt reason #x0b))
+          (and (not selected) (= code fallback))))""",
+    sources=src("src/rpc/dispatcher.zig", "mapDispatchError", "isTransactionSubmission", "transactionRejectionReason"),
+))
+
+
 def clz64_fun(name: str) -> str:
     expr = w64(64)
     for bit in range(64):

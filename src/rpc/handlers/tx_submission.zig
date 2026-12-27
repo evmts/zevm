@@ -635,3 +635,15 @@ fn estimateRequestGas(allocator: std.mem.Allocator, rt: *runtime.NodeRuntime, tr
     defer allocator.free(estimated.string);
     return rpc_parse.parseQuantityValue(u64, estimated) catch TxSubmissionError.StateError;
 }
+
+test "upfront cost accepts exactly the remaining balance and rejects one more wei (#55)" {
+    const max: u256 = std.math.maxInt(u256);
+    for (0..256) |bit| {
+        const fee = @as(u256, 1) << @as(u8, @intCast(bit));
+        const rest = max - fee;
+        try std.testing.expectEqual(max, try checkedTotalCost(rest, fee, 0));
+        try std.testing.expectEqual(max, try checkedTotalCost(0, rest, fee));
+        try std.testing.expectError(error.Overflow, checkedTotalCost(rest + 1, 0, fee));
+        try std.testing.expectError(error.Overflow, checkedTotalCost(0, rest + 1, fee));
+    }
+}
