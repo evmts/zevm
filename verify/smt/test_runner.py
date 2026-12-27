@@ -6,6 +6,7 @@ import io
 import itertools
 from pathlib import Path
 import random
+import runpy
 import shutil
 import subprocess
 import sys
@@ -14,6 +15,19 @@ import unittest
 from unittest.mock import patch
 
 import run_smt_suite as suite
+
+
+LLVM_RUNNER = suite.REPO / "verify/llvm/llvm_ir_verify.py"
+run_llvm_solver = runpy.run_path(str(LLVM_RUNNER))["run_solver"]
+
+
+def llvm_status(code, output):
+    result = subprocess.CompletedProcess(["solver"], code, output, "")
+    with patch.object(subprocess, "run", return_value=result):
+        try:
+            return run_llvm_solver(["solver"], "(check-sat)")[0]
+        except RuntimeError:
+            return "error"
 
 
 class GateHistory(unittest.TestCase):
@@ -44,11 +58,41 @@ class GateHistory(unittest.TestCase):
                 (0, "sat"), (0, "unsat"), (0, "unknown")
             } else "error"
             self.assertEqual(suite.solver_status(code, output), expected, (code, output))
+            self.assertEqual(llvm_status(code, output), expected, (code, output))
         rng = random.Random(0x7387D12)
         for _ in range(512):
             junk = "".join(rng.choices("xyz0123456789", k=rng.randrange(1, 40)))
             answer = rng.choice(["sat", "unsat"])
-            self.assertEqual(suite.solver_status(0, answer + rng.choice(["\n", "\r\n", " "]) + junk), "error")
+            output = answer + rng.choice(["\n", "\r\n", " "]) + junk
+            self.assertEqual(suite.solver_status(0, output), "error")
+            self.assertEqual(llvm_status(0, output), "error")
+
+    def test_llvm_verdicts_and_counterexamples(self):
+        # Equivalent programs have no model. A get-model query after unsat
+        # caused Z3 to fail even on a genuinely equivalent pair.
+        path = self.tmp / "pair.ll"
+        dump = self.tmp / "proofs"
+        for solver in ("z3", "bitwuzla"):
+            if solver == "bitwuzla" and not shutil.which(solver):
+                continue
+            for delta in [0, 1]:
+                with self.subTest(solver=solver, delta=delta):
+                    path.write_text("".join(
+                        f"define i8 @add_{kind}(i8 %x) {{\nentry:\n"
+                        f"  %v = add i8 %x, {amount}\n  ret i8 %v\n}}\n"
+                        for kind, amount in (("ref", 1), ("fast", 1 + delta))
+                    ))
+                    check = subprocess.run(
+                        [sys.executable, "-B", str(LLVM_RUNNER), str(path), "--solver", solver, "--dump-smt", str(dump)],
+                        capture_output=True, text=True, timeout=15,
+                    )
+                    self.assertEqual(check.returncode, delta, check.stdout + check.stderr)
+                    if delta:
+                        self.assertIn("define-fun arg_0", check.stdout)
+                    replay = subprocess.run([solver, str(dump / "add.equiv.smt2")],
+                                            capture_output=True, text=True, timeout=8)
+                    self.assertEqual(replay.returncode, 0, replay.stdout + replay.stderr)
+                    self.assertEqual(replay.stdout.strip(), "sat" if delta else "unsat")
 
     def test_gate_model(self):
         # Read the decision table from the runner, including the classifier's
@@ -59,6 +103,7 @@ class GateHistory(unittest.TestCase):
         cells = []
         for code, (i, text) in itertools.product([0, 1], enumerate(outputs)):
             result = suite.solver_status(code, text)
+            self.assertEqual(result, llvm_status(code, text))
             if result in ("sat", "unsat"):
                 zero = "ok" if code == 0 else "(not ok)"
                 sat = "wantSat" if result == "sat" else "(not wantSat)"
