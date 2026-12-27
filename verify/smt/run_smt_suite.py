@@ -3801,6 +3801,25 @@ READY_DEFS = """(declare-const ta Word) (declare-const fa Word) (declare-const i
     (ite (not (= f1 f2)) (bvugt f1 f2) (bvult i1 i2))))"""
 
 theorem(Theorem(
+    name="txpool_ready_tip_equals_execution_priority",
+    claim="""For every u256 child base fee, fee cap and priority cap, the pool's effective tip
+  equals the execution price less the base fee, floored at zero. This relates the two
+  arithmetic expressions, including a saturated base + tip and a cap below the base fee.
+  It does not imply that an underpriced transaction is eligible for inclusion.""",
+    logic="QF_LIA",
+    decls=EGP_INT_DEFS + """
+; txpool.zig: @min(priority, cap -| base), represented as bounded integers.
+(define-fun room () Int (ite (< maxfee base) 0 (- maxfee base)))
+(define-fun poolTip () Int (ite (< tip room) tip room))""",
+    hyps=[
+        ("u256 bounds", f"(and (<= 0 base {MAX256}) (<= 0 tip {MAX256}) (<= 0 maxfee {MAX256}))"),
+    ],
+    goal="(= poolTip prio)",
+    sources=src(TXPOOL, "effectiveTipAtBaseFee") + src(TX_PROCESSOR, "processTransactionWithOptions"),
+    solver="z3",
+))
+
+theorem(Theorem(
     name="txpool_ready_heap_priority_is_strict_total_order",
     claim="""For any shared u256 child base fee, u256 tips/fee caps and distinct usize pool indexes:
   readyHigherPriority is irreflexive, asymmetric, transitive, and total on distinct indexes, so the

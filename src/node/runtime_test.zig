@@ -1965,3 +1965,48 @@ test "GPU shadow checks mined transfers, creation, storage and logs from a local
     try std.testing.expectEqual(3, rt.head_block_number);
     try expectEngineHeadMatches(&rt, &rt, 3);
 }
+
+test "child fee history: mining ranks by the overridden fee and charges that price" {
+    const allocator = std.testing.allocator;
+    // At base 90 the capped sender wins 11 to 10. At 91 the tips tie
+    // and the higher fee cap wins. At 100 the capped sender pays a tip of 1.
+    for ([_]u8{ 90, 91, 100 }) |base| {
+        var rt = try runtime.NodeRuntime.init(allocator, null);
+        defer rt.deinit();
+        rt.base_fee = 1;
+        rt.dev_runtime.config.next_block_base_fee_per_gas = base;
+        const to = runtime.DEFAULT_DEV_ACCOUNTS[3];
+        var hashes: [2][32]u8 = undefined;
+        for ([_]u8{ 101, 120 }, [_]u8{ 100, 10 }, 0..) |cap, priority, i| {
+            // Unsigned dev transfers through the pool, with a typed envelope
+            // for chain 31337, nonce zero, gas 21000 and no data or value.
+            const raw = [_]u8{ 2, 0xe4, 0x82, 0x7a, 0x69, 0x80, priority, cap, 0x82, 0x52, 0x08, 0x94 } ++
+                to.bytes ++ [_]u8{ 0x80, 0x80, 0xc0, 0x80, 0x80, 0x80 };
+            hashes[i] = tx_encoding.transactionHash(&raw);
+            try rt.pool.add(allocator, .{
+                .sender = runtime.DEFAULT_DEV_ACCOUNTS[i + 1],
+                .nonce = 0,
+                .gas_limit = 21_000,
+                .max_fee_per_gas = cap,
+                .max_priority_fee_per_gas = priority,
+                .receipt_type = .eip1559,
+                .to = to,
+                .hash = hashes[i],
+                .raw = &raw,
+            });
+        }
+
+        try rt.mineBlocks(1, 0);
+        const block = (try rt.blockchain.getBlockByNumber(1)).?;
+        try std.testing.expectEqual(@as(u256, base), block.header.base_fee_per_gas.?);
+        try std.testing.expectEqual(@as(usize, 2), block.body.transactions.len);
+        const first: usize = if (base == 90) 0 else 1;
+        for ([_]usize{ first, 1 - first }, 0..) |sender, index| {
+            const mined = tx_encoding.transactionHash(block.body.transactions[index].raw);
+            try std.testing.expectEqualSlices(u8, &hashes[sender], &mined);
+            const receipt = rt.receipt_index.getByTxHash(mined).?;
+            const price: u256 = if (sender == 0) 101 else base + 10;
+            try std.testing.expectEqual(price, receipt.effective_gas_price);
+        }
+    }
+}
