@@ -88,15 +88,14 @@ fn parseValue(a: std.mem.Allocator, raw: []const u8) !std.json.Value {
 fn planItem(a: std.mem.Allocator, request: []const u8, value: std.json.Value) !Item {
     var item = Item{ .request = request, .id_json = "null", .notification = false, .probe = false };
     if (value != .object) return item;
-    if (value.object.get("id")) |id| {
+    const raw_id = value.object.get("id");
+    if (raw_id) |id| {
         item.id_json = try std.json.Stringify.valueAlloc(a, id, .{});
-    } else {
-        item.notification = true;
     }
-    const method = value.object.get("method") orelse return item;
-    if (method != .string) return item;
+    const method = rpc_pipeline.requestMethod(value.object) orelse return item;
+    item.notification = raw_id == null;
     item.probe = for (no_probe_methods) |name| {
-        if (std.mem.eql(u8, name, method.string)) break false;
+        if (std.mem.eql(u8, name, method)) break false;
     } else true;
     return item;
 }
@@ -115,6 +114,19 @@ test "planRequest splits a batch and probes only state-changing methods" {
     try std.testing.expectEqualStrings("\"a\"", plan.items[1].id_json);
     try std.testing.expect(plan.items[2].notification and !plan.items[2].probe);
     try std.testing.expectEqualStrings("7", plan.items[3].request);
+}
+
+test "planRequest does not silence or probe malformed request objects" {
+    const raw =
+        \\[{},{"method":"evm_mine"},{"jsonrpc":"1.0","method":"evm_mine"},{"jsonrpc":"2.0","method":false},{"id":4}]
+    ;
+    var plan = try planRequest(std.testing.allocator, raw);
+    defer plan.deinit();
+    try std.testing.expectEqual(@as(usize, 5), plan.items.len);
+    try std.testing.expectEqualStrings("4", plan.items[4].id_json);
+    for (plan.items) |item| {
+        try std.testing.expect(!item.notification and !item.probe);
+    }
 }
 
 test "planRequest keeps malformed and empty batches whole for the pipeline" {
