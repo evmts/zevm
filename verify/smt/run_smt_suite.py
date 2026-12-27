@@ -2473,6 +2473,100 @@ The paired set abstracts the IDs associated with appended payload pairs.""",
 ))
 
 
+theorem(Theorem(
+    name="runtime_history_console_shrink_fifo",
+    claim="""For any smaller nonzero capacity the rotation index lies in the
+original ring and each retained item comes from the corresponding position
+in its newest suffix. Overwriting the first retained slot advances to exactly
+the second slot or wraps to zero at capacity one.""",
+    notes="""Mathematical integer indices include every u64-sized ring and
+bound the executed subtraction branches. Assumes one physical slot per live
+entry and standard rotate-left semantics. Both reference and actual indices
+are below twice the old length and therefore wrap at most once.""",
+    logic="QF_LIA",
+    solver="z3",
+    decls="""(declare-const length Int)
+(declare-const cap Int)
+(declare-const head Int)
+(declare-const i Int)
+(define-fun start () Int (ite (>= head cap) (- head cap) (- length (- cap head))))
+(define-fun wrap ((slot Int)) Int (ite (>= slot length) (- slot length) slot))
+(define-fun rotated () Int (wrap (+ start i)))
+(define-fun old_index () Int (+ (- length cap) i))
+(define-fun chronological () Int (wrap (+ head old_index)))
+(define-fun next () Int (ite (>= 1 cap) (- 1 cap) 1))""",
+    hyps=[("shrink", "(and (< cap length) (< length 18446744073709551616))"),
+          ("live_head", "(and (<= 0 head) (< head length))"),
+          ("retained_slot", "(and (<= 0 i) (< i cap))")],
+    goal="""(and (<= 0 start) (< start length)
+      (=> (< head cap) (and (< 0 (- cap head)) (< (- cap head) length)))
+      (<= 0 old_index) (< old_index length) (= rotated chronological)
+      (<= 0 rotated) (< rotated length)
+      (= next (ite (= cap 1) 0 1)))""",
+    sources=src("src/console_log.zig", "record", "drain"),
+))
+
+theorem(Theorem(
+    name="runtime_history_snapshot_eviction",
+    claim="""The next successful caller snapshot retains the newest 64 handles.
+Evicting the oldest preserves exactly the latest 63 predecessors. A probe
+or unsuccessful preparation cannot evict an existing handle.""",
+    notes="""One transition on the ordered list of live handles. Ranks run
+from oldest to newest. Assumes monotonically increasing IDs, successful
+checkpoint retirement when permitted, and no allocation side effects on
+failure. Does not model storage contents or full-node startup.""",
+    logic="QF_BV",
+    decls="""(declare-const count (_ BitVec 8))
+(declare-const rank (_ BitVec 8))
+(declare-const probe Bool)
+(declare-const prepared Bool)
+(define-fun full () Bool (bvuge count #x40))
+(define-fun add () Bool (and prepared (not (and probe full))))
+(define-fun evict () Bool (and add full))
+(define-fun remaining () (_ BitVec 8) (ite evict (bvsub count #x01) count))
+(define-fun new_count () (_ BitVec 8) (ite add (bvadd remaining #x01) count))
+(define-fun retained () Bool (and (bvult rank count) (not (and evict (= rank #x00)))))
+(define-fun new_rank () (_ BitVec 8) (ite evict (bvsub rank #x01) rank))""",
+    hyps=[("bounded", "(bvule count #x40)")],
+    goal="""(and (bvule new_count #x40)
+      (=> (or probe (not prepared)) (not evict))
+      (=> (not add) (= new_count count))
+      (=> (and add (bvult rank count)) (= retained (bvult (bvsub count rank) #x40)))
+      (=> retained (and (bvult new_rank remaining)
+           (= (bvsub count rank) (bvsub remaining new_rank)))))""",
+    sources=src(RUNTIME, "takeProbeSnapshot", "snapshot"),
+))
+
+theorem(Theorem(
+    name="runtime_history_console_capture",
+    claim="""Any number of estimate probes produces no extra entries. A
+successful outer call, explicit estimate or mined send records each invocation
+once. Signing and access-list generation leave the buffer unchanged.""",
+    notes="""Methods 0..4 model call, estimate, send, sign and access list.
+One invocation per execution, no allocation failure, and sufficient capacity.
+Synthetic traces are checked through both native and WASM smoke tests.""",
+    logic="QF_BV",
+    decls="""(declare-const method (_ BitVec 8))
+(declare-const probes U64)
+(declare-const gas_provided Bool)
+(define-fun explicit_estimate () Bool (= method #x01))
+(define-fun internal_estimate () Bool
+ (or (= method #x04) (and (not gas_provided) (or (= method #x02) (= method #x03)))))
+(define-fun estimate () Bool (or explicit_estimate internal_estimate))
+(define-fun capture_full () Bool (and estimate (not internal_estimate)))
+(define-fun capture_probe () Bool false)
+(define-fun executed () Bool (or (= method #x00) (= method #x02)))
+(define-fun writes () U64
+ (bvadd (ite capture_full (_ bv1 64) (_ bv0 64))
+        (ite (and estimate capture_probe) probes (_ bv0 64))
+        (ite executed (_ bv1 64) (_ bv0 64))))""",
+    hyps=[("known_method", "(bvule method #x04)")],
+    goal="""(= writes (ite (bvule method #x02) (_ bv1 64) (_ bv0 64)))""",
+    sources=src("src/rpc/handlers/simulation.zig", "estimateGasWithOptions", "accessListProbe")
+            + src("src/rpc/handlers/tx_submission.zig", "estimateRequestGas"),
+))
+
+
 def clz64_fun(name: str) -> str:
     expr = w64(64)
     for bit in range(64):

@@ -1278,6 +1278,16 @@ test "NodeRuntime snapshot OOM at the cap keeps the oldest snapshot" {
     }
     try std.testing.expectEqual(runtime.MAX_SNAPSHOTS, rt.snapshots.count());
 
+    // At capacity even repeated upstream probes must fail before allocating.
+    // The next public id and all caller checkpoints remain available.
+    const next_id = rt.next_snapshot_id;
+    const budget = failing.alloc_index;
+    for (0..32) |_| try std.testing.expectError(error.TooManySnapshots, rt.takeProbeSnapshot());
+    try std.testing.expectEqual(budget, failing.alloc_index);
+    try std.testing.expectEqual(next_id, rt.next_snapshot_id);
+    try std.testing.expectEqual(runtime.MAX_SNAPSHOTS, rt.state.snapshots.items.len);
+    try std.testing.expectEqual(runtime.MAX_SNAPSHOTS, rt.state.journaled_state.account_cache.checkpoints.items.len);
+
     failing.fail_index = failing.alloc_index;
     try std.testing.expectError(error.OutOfMemory, rt.snapshot());
     failing.fail_index = std.math.maxInt(usize);
