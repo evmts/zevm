@@ -236,6 +236,7 @@ test "eth_sendRawTransaction rejections caused by the transaction are -32000 wit
         .{ .err = error.NonceMismatch, .message = "nonce too low" },
         .{ .err = error.InsufficientBalance, .message = "insufficient funds for gas * price + value" },
         .{ .err = error.IntrinsicGasExceedsLimit, .message = "intrinsic gas too low" },
+        .{ .err = error.BlockGasLimitExceeded, .message = "exceeds block gas limit" },
         .{ .err = error.ChainIdMismatch, .message = "invalid chain id for signer" },
         .{ .err = error.GasPriceBelowMinimum, .message = "transaction underpriced" },
         .{ .err = error.SenderRecoveryFailed, .message = "invalid sender" },

@@ -21,6 +21,8 @@ pub const TxSubmissionError = error{
     NonceMismatch,
     InsufficientBalance,
     IntrinsicGasExceedsLimit,
+    /// The transaction cannot fit in a block at the configured gas limit.
+    BlockGasLimitExceeded,
     /// EIP-7825: declared transaction gas exceeds the Osaka cap.
     TransactionGasLimitExceeded,
     /// EIP-7594: blob network wrapper version does not match the active fork
@@ -157,7 +159,7 @@ pub fn handleSendRawTransaction(
     const current_nonce = rt.state.getNonce(sender) catch return TxSubmissionError.StateError;
     if (tx.nonce < current_nonce) return TxSubmissionError.NonceMismatch;
 
-    if (tx.gas_limit > rt.dev_runtime.config.block_gas_limit) return TxSubmissionError.IntrinsicGasExceedsLimit;
+    if (tx.gas_limit > rt.dev_runtime.config.block_gas_limit) return TxSubmissionError.BlockGasLimitExceeded;
 
     // Balance covers value + max gas cost.
     const max_fee_per_gas = tx_encoding.envelopeMaxFeePerGas(decoded) orelse tx.gas_price;
@@ -322,7 +324,7 @@ pub fn handleSendTransaction(
     try tx_processor.validateTransactionGasLimit(tx.gas_limit, hardfork);
     if (intrinsic > tx.gas_limit) return TxSubmissionError.IntrinsicGasExceedsLimit;
     try validateCalldataFloor(tx.data, tx.gas_limit, hardfork);
-    if (tx.gas_limit > rt.dev_runtime.config.block_gas_limit) return TxSubmissionError.IntrinsicGasExceedsLimit;
+    if (tx.gas_limit > rt.dev_runtime.config.block_gas_limit) return TxSubmissionError.BlockGasLimitExceeded;
 
     const max_gas_cost = std.math.mul(u256, gas_price, @as(u256, tx.gas_limit)) catch return TxSubmissionError.InsufficientBalance;
     const total_cost = checkedTotalCost(tx.value, max_gas_cost, 0) catch return TxSubmissionError.InsufficientBalance;

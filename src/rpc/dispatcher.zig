@@ -248,6 +248,7 @@ fn transactionRejectionReason(err: anyerror) ?[]const u8 {
         error.NonceMismatch => "nonce too low",
         error.InsufficientBalance => "insufficient funds for gas * price + value",
         error.IntrinsicGasExceedsLimit => "intrinsic gas too low",
+        error.BlockGasLimitExceeded => "exceeds block gas limit",
         error.ChainIdMismatch => "invalid chain id for signer",
         error.GasPriceBelowMinimum => "transaction underpriced",
         error.SenderRecoveryFailed => "invalid sender",
