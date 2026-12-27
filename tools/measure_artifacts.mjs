@@ -10,6 +10,7 @@ import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import zlib from "node:zlib";
+import { getFreePort, rpcCall } from "./artifact_probe.mjs";
 
 const args = process.argv.slice(2);
 let outJson = null;
@@ -186,44 +187,6 @@ function measureStartup(filePath, runs = 15) {
     p95_ms: Number(timesMs[Math.min(timesMs.length - 1, Math.floor(timesMs.length * 0.95))].toFixed(2)),
     version_max_rss_bytes: maxRssBytes,
   };
-}
-
-function getFreePort() {
-  return new Promise((resolve, reject) => {
-    const srv = net.createServer();
-    srv.listen(0, "127.0.0.1", () => {
-      const addr = srv.address();
-      srv.close(() => resolve(addr.port));
-    });
-    srv.on("error", reject);
-  });
-}
-
-function rpcCall(port, bodyStr) {
-  return new Promise((resolve, reject) => {
-    const req = http.request(
-      {
-        hostname: "127.0.0.1",
-        port,
-        path: "/",
-        method: "POST",
-        agent: false,
-        headers: {
-          "content-type": "application/json",
-          "content-length": Buffer.byteLength(bodyStr),
-          connection: "close",
-        },
-      },
-      (res) => {
-        let data = "";
-        res.on("data", (c) => (data += c));
-        res.on("end", () => resolve({ status: res.statusCode, body: data }));
-      }
-    );
-    req.on("error", reject);
-    req.write(bodyStr);
-    req.end();
-  });
 }
 
 async function rawTcpKeepAliveBench(port, reqBuf, concurrency, requestsPerConn) {

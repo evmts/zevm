@@ -2744,6 +2744,57 @@ first comparison fast-paths the cached root. Account updates are separate.""",
 ))
 
 
+theorem(Theorem(
+    name="transport_history_public_status_precedence",
+    claim="""A wrong target always returns 404. At root a non-POST returns
+405 regardless of Host. Only a POST to the root with an accepted Host,
+JSON content type and a body within the limit reaches the handler.""",
+    notes="""Ordinary uncompressed requests with valid headers and supplied
+length on the public listener. WebSocket upgrades, preflights, byte
+parsing and downstream handler results are excluded. Zero means dispatch.""",
+    logic="QF_BV",
+    decls="""(declare-const root Bool) (declare-const post Bool)
+(declare-const host Bool) (declare-const json Bool)
+(declare-const bytes U64) (declare-const limit U64)
+(define-fun status () (_ BitVec 16)
+ (ite (not root) (_ bv404 16)
+ (ite (not post) (_ bv405 16)
+ (ite (not host) (_ bv400 16)
+ (ite (not json) (_ bv415 16)
+ (ite (bvugt bytes limit) (_ bv413 16) (_ bv0 16)))))))""",
+    hyps=[],
+    goal="""(and (= (= status (_ bv404 16)) (not root))
+ (= (= status (_ bv405 16)) (and root (not post)))
+ (= (= status (_ bv400 16)) (and root post (not host)))
+ (= (= status (_ bv415 16)) (and root post host (not json)))
+ (= (= status (_ bv413 16)) (and root post host json (bvult limit bytes)))
+ (= (= status (_ bv0 16)) (and root post host json (bvule bytes limit))))""",
+    sources=src("src/rpc/server.zig", "handleRequest", "isRootTarget", "isJsonContentType", "respondEarlyAndClose"),
+))
+
+
+theorem(Theorem(
+    name="transport_history_trusted_settings",
+    claim="""For chain ID and block gas limit, command line values precede
+the file and defaults. Explicit zero at the selected level is rejected
+even if a lower layer holds a valid setting.""",
+    notes="""One setting at a time on a trusted dev node, after argument parsing.
+No network presets. Default assumed nonzero. Other options valid.""",
+    logic="QF_BV",
+    decls="""(declare-const cli U64) (declare-const file U64) (declare-const fallback U64)
+(declare-const hasCli Bool) (declare-const hasFile Bool)
+(define-fun selected () U64 (ite hasCli cli (ite hasFile file fallback)))
+(define-fun zero () U64 (_ bv0 64))""",
+    hyps=[("valid default", "(bvugt fallback zero)")],
+    goal="""(and (= (= selected zero) (or (and hasCli (= cli zero))
+                                   (and (not hasCli) hasFile (= file zero))))
+ (=> hasCli (= selected cli))
+ (=> (and (not hasCli) hasFile) (= selected file))
+ (=> (not (or hasCli hasFile)) (= selected fallback)))""",
+    sources=src("src/config.zig", "resolveTrusted"),
+))
+
+
 def clz64_fun(name: str) -> str:
     expr = w64(64)
     for bit in range(64):

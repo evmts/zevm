@@ -117,6 +117,10 @@ jobs:
         working-directory: zevm
         run: zig build
 
+      - name: HTTP transport and trusted CLI regressions
+        working-directory: zevm
+        run: node tools/transport_history.test.mjs zig-out/bin/zevm
+
       - name: Fast verification
         working-directory: zevm
         run: zig build verify-fast -j2
