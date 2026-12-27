@@ -69,7 +69,8 @@
     "stage:artifacts": "node scripts/stage-artifacts.cjs",
     "smoke:native": "node scripts/smoke.cjs ../../zig-out/npm/native/zevm.node",
     "verify:release": "node scripts/verify-release.cjs",
-    "test": "node scripts/index-smoke.mjs && npm run smoke:native && node scripts/execution-smoke.cjs ../../zig-out/npm/native/zevm.node && node scripts/browser-smoke.mjs && node scripts/browser-fork-smoke.mjs"
+    "verify:full-client": "node scripts/full-client-consumer.mjs",
+    "test": "node scripts/browser-asset-smoke.mjs && node scripts/index-smoke.mjs && npm run smoke:native && node scripts/execution-smoke.cjs ../../zig-out/npm/native/zevm.node && node scripts/browser-smoke.mjs && node scripts/browser-fork-smoke.mjs"
   },
   "dependencies": {},
   "optionalDependencies": {
