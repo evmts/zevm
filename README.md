@@ -54,7 +54,7 @@ bash tools/build.sh -Doptimize=ReleaseFast
 ./zig-out/bin/zevm --version
 ```
 
-On Apple silicon you can also [check locally mined batches with Guillotine Metal](./tools/metal/README.md). Build with `-Dgpu-metal=true` after preparing the GPU archive and set `mode.trusted.gpuShadow` to `true`. CPU execution remains authoritative. Both options default to off.
+On Apple silicon you can also [check locally mined batches and payload previews with Guillotine Metal](./tools/metal/README.md). Build with `-Dgpu-metal=true` after preparing the GPU archive and set `mode.trusted.gpuShadow` to `true`. CPU execution remains authoritative. Both options default to off.
 
 `tools/build.sh` clones the three pinned native dependencies (`voltaire`, `guillotine`, and `guillotine-mini`) with `jj` into the untracked `.deps/` directory at the commits pinned in `native-dependencies.json`, then runs `zig build` (64-bit native builds default to full Guillotine; pass `-Devm-backend=guillotine-mini` to select the mini interpreter). See [Installation](./docs/quickstart/installation.mdx) and [CONTRIBUTING.md](./CONTRIBUTING.md).
 

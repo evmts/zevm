@@ -663,8 +663,6 @@ pub fn buildBlockWithOptions(
         transactions_rlp_payload_size +|= item_rlp_size;
     }
 
-    if (pending) |*batch| batch.check(receipts.items);
-
     // Execution-specs `apply_body` order: transactions, withdrawals (EIP-4895),
     // then general purpose requests (EIP-7685).
     const t_wd = if (prof != null) telemetry.nowNs() else 0;
@@ -763,7 +761,9 @@ pub fn buildBlockWithOptions(
     }
     const owned_included_tx_indexes = try included_tx_indexes.toOwnedSlice();
 
-    // Nothing below can fail.
+    // Keep Metal in flight through root computation. Only check CPU-accepted blocks.
+    if (pending) |*batch| batch.check(owned_receipts);
+
     sm.commit();
     block_committed = true;
 

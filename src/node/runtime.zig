@@ -235,7 +235,7 @@ pub const ResetForkMode = union(enum) {
 };
 
 pub const NodeConfig = struct {
-    /// Compare local mining receipts against Guillotine Metal, without committing GPU state.
+    /// Compare mining and local payload previews with Guillotine Metal. Only the CPU commits state.
     gpu_shadow: bool = false,
     fork_follow: bool = false,
     mode: Mode = .trusted,

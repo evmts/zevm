@@ -2544,6 +2544,7 @@ fn engineGetPayloadValue(
     else
         null;
     var build_opts = block_builder.BuildBlockOptions{
+        .gpu_shadow = if (rt.gpu_shadow) |*shadow| shadow else null,
         .fork = block_builder.hardforkFromEvm(hardfork),
         .hardfork_config = rt.hardfork_config,
         .withdrawals = withdrawals,
@@ -4355,6 +4356,7 @@ fn handleTestingBuildBlockV1(
     var adapter = host_adapter.HostAdapter{ .state = build_state };
     var full_hook_ctx: if (runtime_mod.NodeRuntime.full_node_enabled) runtime_full.PreviewRootHookCtx else void = undefined;
     var build_opts = block_builder.BuildBlockOptions{
+        .gpu_shadow = if (rt.gpu_shadow) |*shadow| shadow else null,
         .fork = block_builder.hardforkFromEvm(hardfork),
         .hardfork_config = rt.hardfork_config,
         .withdrawals = attrs.withdrawals,

@@ -12,7 +12,7 @@
 ;; Method  : assert hypotheses and NOT(claim). Expected `unsat`: no
 ;;           counterexample exists over the full bit-precise input space.
 ;; Modeled Zig source:
-;; --- src/rpc/handlers/tx_submission.zig:608 (automine)
+;; --- src/rpc/handlers/tx_submission.zig:610 (automine)
 ;;   | fn automine(rt: *runtime.NodeRuntime, tx_hash: [32]u8) TxSubmissionError!void {
 ;;   |     rt.mineBlocks(1, 0) catch |err| {
 ;;   |         log.warn(.mining, "automine_failed error={s}", .{@errorName(err)});

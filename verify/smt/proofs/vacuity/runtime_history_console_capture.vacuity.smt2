@@ -87,7 +87,7 @@
 ;;   |         .capture_console_logs = false,
 ;;   |     });
 ;;   | }
-;; --- src/rpc/handlers/tx_submission.zig:627 (estimateRequestGas)
+;; --- src/rpc/handlers/tx_submission.zig:629 (estimateRequestGas)
 ;;   | fn estimateRequestGas(allocator: std.mem.Allocator, rt: *runtime.NodeRuntime, transaction: std.json.Value) TxSubmissionError!u64 {
 ;;   |     var items = std.json.Array.init(allocator);
 ;;   |     defer items.deinit();

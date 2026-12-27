@@ -75,12 +75,12 @@
 ;;   | pub fn isSubscriptionMethod(method: []const u8) bool {
 ;;   |     return std.mem.eql(u8, method, "eth_subscribe") or std.mem.eql(u8, method, "eth_unsubscribe");
 ;;   | }
-;; --- src/rpc/dispatcher.zig:269 (isDeferredMethod)
+;; --- src/rpc/dispatcher.zig:270 (isDeferredMethod)
 ;;   | pub fn isDeferredMethod(method: []const u8) bool {
 ;;   |     return std.mem.startsWith(u8, method, "debug_trace") and
 ;;   |         !std.mem.eql(u8, method, "debug_traceCall") and debug_trace.Method.parse(method) == null;
 ;;   | }
-;; --- src/rpc/dispatcher.zig:274 (validateParamsForMethod)
+;; --- src/rpc/dispatcher.zig:275 (validateParamsForMethod)
 ;;   | fn validateParamsForMethod(allocator: std.mem.Allocator, method_name: []const u8, params: ?std.json.Value) !void {
 ;;   |     _ = allocator;
 ;;   |     if (isDeferredMethod(method_name)) return error.UnknownMethod;

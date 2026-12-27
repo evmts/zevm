@@ -1,9 +1,9 @@
 # Check local zEVM blocks on an Apple GPU
 
-Use this experimental option to compare Guillotine Metal with the CPU as a
-trusted, in-memory zEVM development node mines transactions. Both the build
-option and the runtime setting default to off. Only the CPU validates and
-commits blocks. Running both engines and copying state adds overhead.
+A trusted, in-memory zEVM development node can compare Guillotine Metal with
+the CPU during mining and local payload previews. Both the build option and
+the runtime setting default to off. Only the CPU validates and commits blocks.
+Running both engines and copying state adds overhead.
 
 ## Build
 
@@ -43,11 +43,23 @@ also covers LOG1, return, revert, halt, repeated submissions and a mismatched
 receipt count. It checks a persistent session with identical account addresses
 but changing nonces, code and storage, then changes the address order. Each
 case checks gas, status and log count. LOG1 also checks the emitter, topic
-and payload. A reverted log must never reach the callback.
+and payload. A reverted log must never reach the callback. The suite also
+crosses the 256- and 512-transaction boundaries, forces a fee overflow,
+then checks a memory-expanding contract on the recovered session.
 
 ```sh
 zig test -lc -lobjc -framework Metal -framework Foundation .deps/metal/libzevm_metal.a \
   --dep abi -Mroot=tools/metal/abi_test.zig -Mabi=src/gpu_abi.zig
+```
+
+Use the GPU toolchain to check session capacities, dispatch widths and
+scratch allocation on the device after building the archive.
+
+```sh
+gpu=.deps/guillotine-metal/tools/gpu-evm
+"$GPU_ZIG" test -lc -lobjc -framework Metal -framework Foundation .deps/metal/metal.o \
+  --dep gpu --dep abi -Mroot=tools/metal/bridge.zig --dep metallib \
+  "-Mgpu=$gpu/gpu.zig" -Mmetallib=.deps/metal/engine.metallib -Mabi=src/gpu_abi.zig
 ```
 
 ## Turn on comparisons
@@ -67,11 +79,10 @@ Save this configuration as `gpu.json`.
 
 Run `./zig-out/bin/zevm --config gpu.json` and send a local development
 transaction. With info logging, a matching block prints
-`GPU shadow matched 1 transactions (status, gas, logs)`. The test above
-also mines test batches through the block builder, including a reverting
-contract, with no RPC requests or real funds. Zig callers can set
+`GPU shadow matched 1 transactions (status, gas, logs)`. Zig callers can set
 `NodeConfig.gpu_shadow = true` and inspect `runtime.gpu_shadow.?` for
-`checked` (transactions), `skipped` and `mismatches` (batches).
+`checked` (transactions), `skipped` and `mismatches` (batches). These counters
+include every preview, even if the same transactions are later mined.
 
 An ordinary build returns `GpuMetalNotBuilt` on explicit opt-in. Use the
 build command above or remove the setting. A fork, persistent datadir, light
@@ -83,13 +94,23 @@ migration is required.
 
 ## What is checked
 
-- The local mining path submits the block after pre-transaction system calls.
-  It uses the selected Cancun, Prague or Osaka fork, parent-first hashes,
+- Mining, `testing_buildBlockV1` and local `engine_getPayload` builds submit
+  the batch after pre-transaction system calls on the selected parent state.
+  Previewing a payload leaves the chain head, state and transaction pool intact.
+  Each batch uses the selected Cancun, Prague or Osaka fork, parent-first hashes,
   complete cached accounts, bytecode, nonzero storage and ordered transactions.
   Legacy, access-list and dynamic-fee transactions are supported.
-- Metal runs alongside CPU execution. Each batch reloads state and encodes
-  fresh transactions. The engine persists across compatible blocks. Blocking
-  waits limit CPU polling. The host releases per-batch buffers after use.
+- Metal runs alongside CPU execution, withdrawals, system calls and root
+  computation. The builder waits for Metal only after CPU validation and
+  result allocation succeed. Each batch reloads state and encodes fresh
+  transactions. An explicit engine rollback leaves the session usable.
+  Device failures and invalid receipts discard the session.
+- The engine rounds batch capacity up to a power of two between 256 and
+  65,536 transactions. A larger batch within that capacity reuses
+  the engine. A fork change or a batch beyond capacity opens a new session.
+  Each lane class allocates scratch for at most that many lanes. A dispatch
+  has at most one group per transaction, and rounding up to 32 threads
+  still fits. Stack, memory, step and retry limits per lane stay unchanged.
 - The pinned [snapshot loader](https://github.com/evmts/guillotine/blob/0495080a35e55fae33801c65f434ca6b575a2f0f/tools/gpu-evm/MEV.md#snapshot-loading-and-the-compact-profile)
   can keep the address index on a healthy engine if the account count and
   every address in order still match. You still supply a complete snapshot.
@@ -102,9 +123,9 @@ migration is required.
   normally and the pending GPU session is discarded.
 - Each receipt must match success, gas and the complete ordered logs
   (emitter, topic order and data bytes). Return bytes, created addresses,
-  post-state and receipt roots are outside this check. Imported
-  blocks, light clients, individual RPC calls and the Engine API do not
-  use this mining hook. See [known GPU limitations](https://github.com/evmts/guillotine/blob/0495080a35e55fae33801c65f434ca6b575a2f0f/tools/gpu-evm/STATUS.md).
+  post-state and receipt roots are outside this check. Imported blocks
+  (including `engine_newPayload`), light clients and individual `eth_call`
+  requests stay outside the hook. See [known GPU limitations](https://github.com/evmts/guillotine/blob/0495080a35e55fae33801c65f434ca6b575a2f0f/tools/gpu-evm/STATUS.md).
 
 For repeated fixed-input simulations use the separate
 [synthetic MEV benchmark](https://github.com/evmts/guillotine/blob/0495080a35e55fae33801c65f434ca6b575a2f0f/tools/gpu-evm/MEV.md).
@@ -128,6 +149,38 @@ In [one M4 Pro run](log-m4pro.csv), the median ratio of full log time to
 scalar time was 1.055, 0.984 and 0.980 for 1, 64 and 512 transactions
 respectively (12 pairs each). The machine was under load. These small
 differences do not establish a speedup or measure node throughput.
+
+## Measure session growth
+
+After building the archive, run the same log workload with a fixed 270-account
+snapshot. Both submissions at each size check gas, status and all log contents.
+The first includes any engine rebuild. The second repeats the exact batch.
+The benchmark warms up at 256 and 257 transactions, then measures each size
+from 258 through 269. This isolates repeated growth inside one capacity range.
+
+```sh
+zig run -O ReleaseFast -lc -lobjc -framework Metal -framework Foundation \
+  .deps/metal/libzevm_metal.a --dep abi -Mroot=tools/metal/log_bench.zig \
+  -Mabi=src/gpu_abi.zig -- --growth > growth.csv
+```
+
+On a busy M4 Pro Mac mini, the [48 pairs](growth-m4pro.csv) compare this
+benchmark linked with the [previous bridge](https://github.com/evmts/zevm/blob/99a84ad2c51019fe08bca0e5d8c28c208e4f9305/tools/metal/bridge.zig)
+and the new one. Both used the same pinned Guillotine kernels and ReleaseSafe
+archives. Four runs alternated which build went first. Times below are
+medians in milliseconds with the middle 50% in parentheses.
+
+| Submission through log checks | Previous | New |
+| --- | ---: | ---: |
+| First at each larger size | 564.2 (511.2–655.9) | 22.6 (13.8–33.7) |
+| Repeat at the same size | 27.3 (13.5–39.5) | 24.8 (16.0–31.4) |
+
+The previous bridge recreated the engine at each new size. The new one
+reused a 512-transaction session after the second warmup. For a session
+with capacity 256, the device reserved 8.16 MiB of class-0 scratch for
+256 lanes, down from 260.25 MiB for 8,192 lanes. This measures one scratch
+class, excluding state and other buffers. Fixed-size results were noisy.
+These measurements do not establish a change in node throughput.
 
 ## Measure CPU state preparation
 

@@ -2244,6 +2244,23 @@ test "GPU shadow overlaps local blocks, preserves rollback and handles refusal" 
     try std.testing.expectEqual(1, shadow.skipped);
     try std.testing.expectEqual(handle, shadow.handle);
     txs[0].receipt_type = .eip2930;
+    // A late CPU rejection must discard the flight even when all transactions ran.
+    var rejected = opts;
+    rejected.state_root = [_]u8{0xff} ** 32;
+    try std.testing.expectError(error.InvalidStateRoot, block_builder.buildBlockWithOptions(
+        a,
+        &sm,
+        adapter.hostInterface(),
+        &txs,
+        ctx,
+        rejected,
+    ));
+    try std.testing.expect(shadow.handle == null);
+    try std.testing.expectEqual(4, shadow.checked);
+    try std.testing.expectEqual(1, shadow.skipped);
+    try std.testing.expectEqual(0, shadow.mismatches);
+    try std.testing.expectEqual(22, try sm.getBalance(recipient));
+    try std.testing.expectEqual(4, try sm.getNonce(sender));
     txs[0].tx.nonce = 10;
     try std.testing.expectError(error.InvalidIncludedTransaction, block_builder.buildBlockWithOptions(
         a,

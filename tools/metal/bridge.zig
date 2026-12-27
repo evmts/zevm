@@ -13,7 +13,12 @@ const Session = struct {
         const a = std.heap.c_allocator;
         const self = try a.create(Session);
         errdefer a.destroy(self);
-        const capacity = @max(256, input.transactions.len);
+        // Grow geometrically so a run of slightly larger blocks reuses the engine.
+        const capacity = try std.math.ceilPowerOfTwo(usize, @max(256, input.transactions.len));
+        // A run has at most one group per transaction. Rounding to whole
+        // 32-lane groups still fits this capacity, even on a retry.
+        var classes = gpu.engine.lanes.default;
+        for (&classes) |*class| class.lanes = @intCast(@min(class.lanes, capacity));
         self.* = .{
             .fork = input.fork,
             .capacity = capacity,
@@ -28,6 +33,7 @@ const Session = struct {
                 .slots = 1024,
                 .data_bytes = 65536,
                 .max_txs = @intCast(capacity),
+                .classes = classes,
                 .blocking_wait = true,
             }),
         };
@@ -124,7 +130,7 @@ fn finish(session: *Session, out: [*]abi.Result, count: usize, visitor: ?*const 
     const engine = &session.engine;
     const outcome = try engine.finish();
     session.pending = 0;
-    if (outcome != .committed) return error.Refused;
+    if (outcome == .refused) return error.RolledBack;
     // Validate all payloads and chunk totals while the completed flight is
     // still live. Reject the entire batch before calling any log visitor.
     const view = try engine.checkedView(outcome);
@@ -174,9 +180,49 @@ export fn zevm_metal_finish_v1(handle: *?*Session, out: [*]abi.Result, count: us
 
 export fn zevm_metal_finish_logs_v1(handle: *?*Session, out: [*]abi.Result, count: usize, visitor: ?*const abi.LogVisitor) u8 {
     finish(handle.* orelse return 2, out, count, visitor) catch |err| {
+        // Only an explicit engine refusal guarantees a drained, rolled-back
+        // session. The next submit still loads a complete CPU snapshot.
+        if (err == error.RolledBack) return 1;
         zevm_metal_close_v1(handle.*);
         handle.* = null;
         return if (err == error.Refused) 1 else 2;
     };
     return 0;
+}
+
+test "session growth caps scratch without reducing dispatch width or per-lane limits" {
+    // Opening the engine only reads the fork and transaction count.
+    var input: abi.Block = undefined;
+    input.fork = 2;
+    for ([_]usize{ 1, 256, 257, 513, 65536 }, [_]usize{ 256, 256, 512, 1024, 65536 }) |count, capacity| {
+        input.transactions.len = count;
+        const session = try Session.open(&input);
+        defer zevm_metal_close_v1(session);
+        try std.testing.expectEqual(capacity, session.capacity);
+        const lanes = &session.engine.core.launcher.lanes;
+        for (lanes.classes, gpu.engine.lanes.default) |actual, original| {
+            var expected = original;
+            expected.lanes = @intCast(@min(original.lanes, capacity));
+            try std.testing.expectEqualDeep(expected, actual);
+            // Check every legal run, including partial 32-thread groups.
+            for (1..capacity + 1) |groups| {
+                const aligned = std.mem.alignForward(usize, groups, 32);
+                try std.testing.expectEqual(@min(original.lanes, aligned), @min(actual.lanes, aligned));
+            }
+        }
+        if (count == 1) {
+            // Ask the device for the actual class-0 scratch layout.
+            const before = session.engine.memory();
+            _ = try lanes.get(0);
+            const bytes = lanes.bytes();
+            try std.testing.expect(bytes > 0);
+            // Metal rounds each backing buffer up to a whole page.
+            var reserved: usize = 0;
+            for (lanes.words[0]) |words| {
+                reserved += std.mem.alignForward(usize, @max(4, capacity * words * 4), gpu.device.page);
+            }
+            try std.testing.expectEqual(reserved, session.engine.memory() - before);
+            std.debug.print("class 0 scratch: {d} bytes, {d} reserved for {d} lanes\n", .{ bytes, reserved, capacity });
+        }
+    }
 }
