@@ -585,3 +585,39 @@ test "metrics_render outputs valid grouped Prometheus 0.0.4 exposition and readi
     try std.testing.expect(std.mem.indexOf(u8, prom, "zevm_rpc_latency_seconds_count{method=\"eth_blockNumber\"}") != null);
     try std.testing.expect(std.mem.indexOf(u8, prom, "zevm_telemetry_stage_seconds_total{stage=\"header_check\"}") != null);
 }
+
+test "metrics_render reports cumulative seconds exactly once for every block stage" {
+    telemetry.reset();
+    telemetry.setEnabled(true);
+    defer {
+        telemetry.setEnabled(false);
+        telemetry.reset();
+    }
+
+    // Independent of the renderer table. Stage i contributes i seconds in
+    // the first block and i microseconds in the next, e.g. 12.000012.
+    const stages = [_][]const u8{
+        "header_check",     "state_replay",      "tx_decode",   "sig_recovery",
+        "system_calls_pre", "tx_validate",       "evm_exec",    "host_state",
+        "withdrawals",      "system_calls_post", "prune_empty", "txs_root",
+        "receipts_root",    "storage_roots",     "state_root",  "persist",
+    };
+    var first = telemetry.BlockStageProfile{};
+    var second = telemetry.BlockStageProfile{};
+    inline for (stages, 1..) |stage, i| {
+        @field(first, stage ++ "_ns") = i * std.time.ns_per_s;
+        @field(second, stage ++ "_ns") = i * std.time.ns_per_us;
+    }
+    telemetry.recordBlock(first);
+    telemetry.recordBlock(second);
+
+    const prom = try renderPrometheus(std.testing.allocator, .{});
+    defer std.testing.allocator.free(prom);
+    const prefix = "\nzevm_telemetry_stage_seconds_total{";
+    try std.testing.expectEqual(stages.len, std.mem.count(u8, prom, prefix));
+    inline for (stages, 1..) |stage, i| {
+        const seconds = std.fmt.comptimePrint("{d}.{d:0>6}", .{ i, i });
+        const line = prefix ++ "stage=\"" ++ stage ++ "\"} " ++ seconds ++ "\n";
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, prom, line));
+    }
+}
