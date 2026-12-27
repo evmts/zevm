@@ -2563,3 +2563,77 @@ test "gas history: intrinsic, floor and refund schedules agree with scalar accou
         }
     }
 }
+
+// 35dd8c2: exercise one-unit differences independently and in combination.
+// The full block and its remaining budget are checked before the fee fields.
+fn checkLondonAdmission(_: void, input: []const u8) !void {
+    if (input.len < 3) return;
+    const flags = input[0];
+    const cap = 1 + @as(u256, input[1]);
+    const gas = 21_000 + @as(u64, input[2]);
+    var ctx = defaultBlockContext();
+    ctx.block_gas_limit = gas - (flags & 1);
+    ctx.block_base_fee = cap + ((flags >> 2) & 1);
+    const tx = makeLegacyTx(.{ .to = r1_recipient, .value = 1, .data = &.{}, .gas_limit = gas, .gas_price = cap, .nonce = 0 });
+    const options = tx_processor.ProcessTransactionOptions{
+        .hardfork_override = .LONDON,
+        .receipt_type = .eip1559,
+        .max_fee_per_gas = cap,
+        .max_priority_fee_per_gas = cap + ((flags >> 3) & 1),
+        .remaining_block_gas = ctx.block_gas_limit - ((flags >> 1) & 1),
+    };
+    if (flags & 3 != 0) return expectRejectedWithoutStateChange(error.BlockGasLimitExceeded, tx, ctx, options);
+    if (flags & 8 != 0) return expectRejectedWithoutStateChange(error.TipExceedsFeeCap, tx, ctx, options);
+    if (flags & 4 != 0) return expectRejectedWithoutStateChange(error.GasPriceBelowBaseFee, tx, ctx, options);
+
+    // All four bounds are inclusive. The cap covers the declared gas,
+    // while a plain transfer spends only 21,000 and the rest is returned.
+    const allocator = std.testing.allocator;
+    var sm = try state_manager.StateManager.init(allocator, null);
+    defer sm.deinit();
+    var adapter = host_adapter.HostAdapter{ .state = &sm };
+    try sm.setBalance(r1_sender, gas * cap + 1);
+    var receipt = try tx_processor.processTransactionWithOptions(allocator, &sm, adapter.hostInterface(), r1_sender, tx, ctx, options);
+    defer receipt.deinit(allocator);
+    try std.testing.expect(receipt.status.?.success);
+    try std.testing.expectEqual(@as(u256, 21_000), receipt.gas_used);
+    try std.testing.expectEqual((gas - 21_000) * cap, try sm.getBalance(r1_sender));
+    try std.testing.expectEqual(@as(u256, 1), try sm.getBalance(r1_recipient));
+}
+
+test "admission history: London block budget and fee equality boundaries" {
+    for (0..16) |flags| {
+        for ([_]u8{ 0, 1, 127, 255 }) |offset| {
+            try checkLondonAdmission({}, &.{ @intCast(flags), offset, offset });
+        }
+    }
+    try std.testing.fuzz({}, checkLondonAdmission, .{ .corpus = &.{
+        "\x00\x00\xff",
+        "\x02\xff\x01",
+        "\x04\x10\x10",
+        "\x08\x20\x01",
+        "\x0f\xff\xff",
+    } });
+}
+
+fn checkDeclaredGasLimit(_: void, input: []const u8) !void {
+    if (input.len < 8) return;
+    const gas = std.mem.readInt(u64, input[0..8], .little);
+    try tx_processor.validateTransactionGasLimit(gas, .PRAGUE);
+    const result = tx_processor.validateTransactionGasLimit(gas, .OSAKA);
+    if (gas <= 1 << 24) {
+        try result;
+    } else {
+        try std.testing.expectError(error.TransactionGasLimitExceeded, result);
+    }
+}
+
+test "admission history: Osaka declared gas cap over the u64 domain" {
+    try std.testing.fuzz({}, checkDeclaredGasLimit, .{ .corpus = &.{
+        "\x00" ** 8,
+        "\xff\xff\xff\x00\x00\x00\x00\x00",
+        "\x00\x00\x00\x01\x00\x00\x00\x00",
+        "\x01\x00\x00\x01\x00\x00\x00\x00",
+        "\xff" ** 8,
+    } });
+}

@@ -2256,3 +2256,57 @@ test "GPU shadow overlaps local blocks, preserves rollback and handles refusal" 
     try std.testing.expect(shadow.handle == null);
     try std.testing.expectEqual(22, try sm.getBalance(recipient));
 }
+
+// 75ec7af: without a schedule the later of the configured fork and
+// mainnet timestamp governs the Osaka gas ceiling for supplied blocks.
+test "admission history: Osaka gas ceiling follows the block rules at activation" {
+    const allocator = std.testing.allocator;
+    const activation = 1_764_798_551;
+    const sender = primitives.Address.fromU256(0x1000);
+    const recipient = primitives.Address.fromU256(0x2000);
+    const Case = struct {
+        fork: block_builder.Hardfork,
+        timestamp: u64,
+        schedule: ?hardfork_schedule.ChainConfig = null,
+        capped: bool,
+    };
+    for ([_]Case{
+        .{ .fork = .prague, .timestamp = activation - 1, .capped = false },
+        .{ .fork = .prague, .timestamp = activation, .capped = true },
+        .{ .fork = .osaka, .timestamp = activation - 1, .capped = true },
+        .{ .fork = .osaka, .timestamp = activation, .schedule = hardfork_schedule.chainConfigForHardfork(.PRAGUE), .capped = false },
+        .{ .fork = .prague, .timestamp = activation - 1, .schedule = hardfork_schedule.chainConfigForHardfork(.OSAKA), .capped = true },
+    }) |case| {
+        for ([_]u64{ 16_777_215, 16_777_216, 16_777_217 }) |gas| {
+            var sm = try state_manager.StateManager.init(allocator, null);
+            defer sm.deinit();
+            var adapter = host_adapter.HostAdapter{ .state = &sm };
+            try system_contracts.installGenesis(&sm);
+            try sm.setBalance(sender, 1_000_000_000);
+            var ctx = blockContextWithGasLimit(30_000_000);
+            ctx.block_timestamp = case.timestamp;
+            const txs = [_]tx_processor.ExecutionTx{.{
+                .caller = sender,
+                .tx = makeLegacyTx(.{ .to = recipient, .value = 1, .data = &.{}, .gas_limit = gas, .gas_price = 1, .nonce = 0 }),
+            }};
+            const built = block_builder.buildBlockWithOptions(allocator, &sm, adapter.hostInterface(), &txs, ctx, .{
+                .fork = case.fork,
+                .hardfork_config = case.schedule,
+                .withdrawals = &.{},
+                .parent_hash = [_]u8{0x11} ** 32,
+                .parent_beacon_block_root = [_]u8{0} ** 32,
+            });
+            if (case.capped and gas > 16_777_216) {
+                try std.testing.expectError(error.InvalidIncludedTransaction, built);
+                try std.testing.expectEqual(@as(u64, 0), try sm.getNonce(sender));
+                try std.testing.expectEqual(@as(u256, 1_000_000_000), try sm.getBalance(sender));
+                continue;
+            }
+            var result = try built;
+            defer result.deinit(allocator);
+            try std.testing.expectEqualSlices(usize, &.{0}, result.included_tx_indexes);
+            try std.testing.expectEqual(@as(u64, 21_000), result.total_gas_used);
+            try std.testing.expectEqual(@as(u256, 1), try sm.getBalance(recipient));
+        }
+    }
+}

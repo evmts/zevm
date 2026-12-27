@@ -2116,6 +2116,46 @@ arithmetic rejects exactly the protected tags that cannot fit u64.""",
 ))
 
 theorem(Theorem(
+    name="gas_admission_london_budget_and_fee_bounds",
+    claim="""For any u64 gas limit, block budget, and prior use within that budget, the
+  whole-block and remaining-gas checks together enforce the exact mathematical budget.
+  Dynamic fees pass the price checks exactly when the cap covers both the base and tip.""",
+    notes="Gas and fee comparisons only, with fee validation enabled and a supplied remaining budget.",
+    logic="QF_BV",
+    decls="""(declare-const gas U64) (declare-const budget U64) (declare-const used U64)
+(declare-const base Word) (declare-const cap Word) (declare-const tip Word)
+(define-fun rejected () Bool
+  (or (bvugt gas budget) (bvugt gas (bvsub budget used)) (bvugt tip cap) (bvult cap base)))
+(define-fun total () (_ BitVec 65)
+  (bvadd ((_ zero_extend 1) gas) ((_ zero_extend 1) used)))
+(define-fun needed () Word (ite (bvugt tip base) tip base))""",
+    hyps=[("prior gas fits the block", "(bvule used budget)")],
+    goal="""(= (not rejected) (and (bvule total ((_ zero_extend 1) budget)) (bvuge cap needed)))""",
+    sources=src(TX_PROCESSOR, "processTransactionWithOptions"),
+))
+
+theorem(Theorem(
+    name="gas_admission_osaka_strict_fork_selection",
+    claim="""After resolving each fork to an ordered rank, an explicit schedule controls
+  the transaction gas ceiling. Otherwise reaching Osaka by either configured fork or
+  mainnet timestamp suffices. Exactly 2^24 gas always passes this ceiling.""",
+    notes="Strict included-block precheck only. Fork ranks and the schedule resolution are inputs.",
+    logic="QF_BV",
+    decls=f"""(declare-const configured U64) (declare-const mainnet U64)
+(declare-const scheduled U64) (declare-const explicitSchedule Bool)
+(declare-const osaka U64) (declare-const gas U64)
+(define-fun later () U64 (ite (bvuge configured mainnet) configured mainnet))
+(define-fun rules () U64 (ite explicitSchedule scheduled later))
+(define-fun rejected () Bool (and (bvuge rules osaka) (bvugt gas {w64(1 << 24)})))
+(define-fun active () Bool
+  (ite explicitSchedule (bvuge scheduled osaka) (or (bvuge configured osaka) (bvuge mainnet osaka))))""",
+    hyps=[],
+    goal=f"""(and (= (not rejected) (or (not active) (bvule gas {w64(1 << 24)})))
+             (=> (= gas {w64(1 << 24)}) (not rejected)))""",
+    sources=src(BLOCK_BUILDER, "laterEvmFork") + src(TX_PROCESSOR, "validateTransactionGasLimit"),
+))
+
+theorem(Theorem(
     name="rpc_tx_osaka_admission_cap_is_inclusive",
     claim="""Before Osaka only the block budget limits the declared gas here.
 From Osaka the largest permitted limit is the lesser of the block budget

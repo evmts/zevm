@@ -5,6 +5,7 @@
   "src/blob_fee.zig::isBlobReservePriceActive": "427253d233a7dab2",
   "src/blob_fee.zig::saturateU64": "841ae43b67c95914",
   "src/block_builder.zig::expectedBaseFeePerGas": "c4027ea4c51085c8",
+  "src/block_builder.zig::laterEvmFork": "6d2c4a52d5cedf7c",
   "src/block_builder.zig::validateGasLimit": "dd4e2a1e3c274b85",
   "src/chain_import.zig::itemSpan": "d1093d515f56b409",
   "src/chain_import.zig::parseLength": "b87aa7e076e7572b",
