@@ -739,3 +739,80 @@ test "shadow_diff_compare validates multi-FCU payloadId pairs, redacted summarie
     _ = try compareResponsesWithRequest(arena, dup_req, two_ok, one_ok, &diffs);
     try std.testing.expect(diffs.items.len >= 1);
 }
+
+test "history: preserve only an immediate numeric error code under object and batch envelopes" {
+    var prng = std.Random.DefaultPrng.init(0xa2816d2);
+    for (0..128) |i| {
+        var state = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer state.deinit();
+        const arena = state.allocator();
+        const marker = 1_000_000_000 + prng.random().uintLessThan(u32, 500_000_000);
+        const number = try std.fmt.allocPrint(arena, "{d}", .{marker});
+        const envelopes = [_][]const u8{
+            "{\"error\":{\"code\":123}}",
+            "{\"error\":{\"code\":{\"code\":123}}}",
+            "{\"error\":{\"code\":[123]}}",
+            "{\"error\":{\"code\":\"123\"}}",
+            "{\"error\":{\"data\":{\"code\":123}}}",
+            "{\"result\":{\"error\":{\"code\":123}}}",
+            "{\"result\":[{\"error\":{\"code\":123}}]}",
+            "{\"error\":[{\"code\":123}]}",
+        };
+        const variant = i % envelopes.len;
+        const envelope = try std.mem.replaceOwned(u8, arena, envelopes[variant], "123", number);
+        const batched = i % 16 >= 8;
+        const input = if (batched) try std.mem.concat(arena, u8, &.{ "[", envelope, "]" }) else envelope;
+        const clean = redactForDiagnostics(arena, input, 4096);
+        const decoded = try std.json.parseFromSliceLeaky(std.json.Value, arena, clean, .{});
+        try std.testing.expectEqual(variant == 0, std.mem.indexOf(u8, clean, number) != null);
+        if (variant == 0) {
+            const root = if (batched) decoded.array.items[0] else decoded;
+            try std.testing.expectEqual(@as(i64, marker), root.object.get("error").?.object.get("code").?.integer);
+        }
+    }
+}
+
+test "history: correlate reordered payload IDs and reject duplicate responses without exposing string IDs" {
+    const names = [_][]const u8{ "1", "\"1\"", "\"private-request-id\"", "42" };
+    var prng = std.Random.DefaultPrng.init(0x065c361);
+    for (0..64) |iteration| {
+        var state = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer state.deinit();
+        const arena = state.allocator();
+        var requests: [4][]const u8 = undefined;
+        var geth: [5][]const u8 = undefined;
+        var zevm: [5][]const u8 = undefined;
+        for (names, 0..) |id, i| {
+            requests[i] = try std.mem.concat(arena, u8, &.{ "{\"jsonrpc\":\"2.0\",\"id\":", id, ",\"method\":\"engine_forkchoiceUpdatedV3\",\"params\":[]}" });
+            const prefix = try std.mem.concat(arena, u8, &.{ "{\"jsonrpc\":\"2.0\",\"id\":", id, ",\"result\":{\"payloadStatus\":{\"status\":\"VALID\"},\"payloadId\":\"0x" });
+            const suffix = try std.fmt.allocPrint(arena, "{d}\"}}}}", .{i});
+            geth[i] = try std.mem.concat(arena, u8, &.{ prefix, "a", suffix });
+            zevm[i] = try std.mem.concat(arena, u8, &.{ prefix, "b", suffix });
+        }
+        geth[4] = geth[2];
+        zevm[4] = zevm[2];
+        const left = geth[0 .. 4 + (iteration & 1)];
+        const right = zevm[0 .. 4 + ((iteration >> 1) & 1)];
+        prng.random().shuffle([]const u8, left);
+        prng.random().shuffle([]const u8, right);
+        const render = struct {
+            fn batch(a: std.mem.Allocator, rows: []const []const u8) ![]const u8 {
+                return std.mem.concat(a, u8, &.{ "[", try std.mem.join(a, ",", rows), "]" });
+            }
+        }.batch;
+        var diffs = std.ArrayListUnmanaged([]const u8).empty;
+        const result = try compareResponsesWithRequest(arena, try render(arena, &requests), try render(arena, left), try render(arena, right), &diffs);
+        try std.testing.expectEqual(@as(usize, 4), result.payload_pairs.items.len);
+        var seen = [_]bool{false} ** 4;
+        for (result.payload_pairs.items) |pair| {
+            try std.testing.expectEqual(pair.geth_id[3], pair.zevm_id[3]);
+            seen[pair.geth_id[3] - '0'] = true;
+        }
+        try std.testing.expectEqualSlices(bool, &.{ true, true, true, true }, &seen);
+        try std.testing.expectEqual(left.len + right.len - 8, diffs.items.len);
+        for (diffs.items) |diff| {
+            try std.testing.expect(std.mem.indexOf(u8, diff, "duplicate response id") != null);
+            try std.testing.expect(std.mem.indexOf(u8, diff, "private-request-id") == null);
+        }
+    }
+}

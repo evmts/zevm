@@ -2369,6 +2369,110 @@ Record syntax, evidence lookup and the other category checks are separate.""",
 ))
 
 
+OTEL = "src/otel.zig"
+SHADOW_COMPARE = "src/rpc/shadow_diff_compare.zig"
+TELEMETRY = "src/telemetry.zig"
+
+theorem(Theorem(
+    name="observability_history_span_gap",
+    claim="""Saturating subtraction computes the exact count of integer span IDs
+strictly between cursor and oldest without overflowing even at maxInt(u64).
+A page ending at or after the oldest retained ID clears the gap.""",
+    notes="""All 64-bit cursor values, with non-wrapping chronological order.
+The independent specification computes the first desired ID in 128 bits.""",
+    logic="QF_BV",
+    decls=f"""(declare-const cursor U64)
+(declare-const oldest U64)
+(declare-const last U64)
+(define-fun sub-sat ((a U64) (b U64)) U64 (ite (bvult a b) {w64(0)} (bvsub a b)))
+(define-fun gap ((id U64)) U64 (sub-sat (sub-sat oldest id) {w64(1)}))
+(define-fun first () (_ BitVec 128) (bvadd {zext('cursor',64,128)} {w128(1)}))
+(define-fun head () (_ BitVec 128) {zext('oldest',64,128)})""",
+    hyps=[],
+    goal=f"""(and (= {zext('(gap cursor)',64,128)} (ite (bvugt head first) (bvsub head first) {w128(0)}))
+      (= (gap {w64((1 << 64)-1)}) {w64(0)})
+      (=> (bvuge last oldest) (= (gap last) {w64(0)})))""",
+    sources=src(OTEL, "exportOtlpJsonPage"),
+))
+
+theorem(Theorem(
+    name="observability_history_rpc_slot_budget",
+    claim="""The 64-slot registry preserves its bound and always has an
+overflow slot when full. A new label after the reserved threshold either
+reuses the overflow slot or installs it in the one remaining slot.""",
+    notes="""Induction from an empty table. The lookup booleans model successful
+label comparison under the registry mutex. Does not prove mutex implementation.""",
+    logic="QF_BV",
+    decls="""(declare-const count (_ BitVec 8))
+(declare-const has_other Bool)
+(declare-const match Bool)
+(declare-const is_other Bool)
+(define-fun reserve () Bool (bvuge count #x3f))
+(define-fun alloc () Bool (and (not match) (not (and reserve has_other))))
+(define-fun next () (_ BitVec 8) (ite alloc (bvadd count #x01) count))
+(define-fun other () Bool (or has_other (and alloc (or reserve is_other))))""",
+    hyps=[("capacity", "(bvule count #x40)"), ("reserved", "(=> (= count #x40) has_other)"),
+          ("other_match", "(=> is_other (= match has_other))")],
+    goal="""(and (bvule next #x40) (bvuge next count)
+      (=> (= next #x40) other)
+      (=> (and reserve (not match)) other)
+      (=> (and reserve has_other) (= next count)))""",
+    sources=src(TELEMETRY, "findOrCreateRpcSlotLocked", "allocRpcSlotLocked", "recordRpc"),
+))
+
+theorem(Theorem(
+    name="observability_history_shadow_code_leaf",
+    claim="""A numeric error code can survive redaction only as an immediate
+child of an envelope's error object, never inside a further object or array.
+Both single responses and top-level batch items admit the direct path.""",
+    notes="""Two propagated flags encode whether the current value is an
+envelope (bit 1) or an error object (bit 0). Induction starts after envelope
+recognition. The proof concerns numeric fields, not free-form metadata.""",
+    logic="QF_BV",
+    decls="""(declare-const outer_error Bool)
+(declare-const outer_object Bool)
+(declare-const second_error Bool)
+(declare-const second_object Bool)
+(declare-const code Bool)
+(declare-const numeric Bool)
+(define-fun child ((parent (_ BitVec 2)) (err Bool) (obj Bool)) (_ BitVec 2)
+  (ite (and (= ((_ extract 1 1) parent) #b1) err obj) #b01 #b00))
+(define-fun keep ((parent (_ BitVec 2))) Bool
+  (and (= ((_ extract 0 0) parent) #b1) code numeric))
+(define-fun direct () (_ BitVec 2) (child #b10 outer_error outer_object))
+(define-fun nested () (_ BitVec 2) (child direct second_error second_object))""",
+    hyps=[],
+    goal="""(and (= (keep direct) (and outer_error outer_object code numeric))
+      (not (keep #b10)) (not (keep nested)) (= nested #b00)
+      (= (child #b00 outer_error outer_object) #b00))""",
+    sources=src(SHADOW_COMPARE, "redactForDiagnostics", "redactJsonValue"),
+))
+
+theorem(Theorem(
+    name="observability_history_shadow_duplicate_id",
+    claim="""After each eligible response the set of paired payload IDs is the
+intersection of reference and local IDs. A duplicate cannot add another pair.
+Reordering the local responses leaves the resulting set unchanged.""",
+    notes="""Induction on the local pass over a completed reference map. Four
+distinct serialized IDs, eligible FCU methods and string payloads on both sides.
+The paired set abstracts the IDs associated with appended payload pairs.""",
+    logic="QF_BV",
+    decls="""(declare-const reference (_ BitVec 4))
+(declare-const seen (_ BitVec 4))
+(declare-const paired (_ BitVec 4))
+(declare-const id (_ BitVec 2))
+(define-fun bit () (_ BitVec 4) (bvshl #x1 ((_ zero_extend 2) id)))
+(define-fun duplicate () Bool (distinct (bvand bit seen) #x0))
+(define-fun append () Bool (and (not duplicate) (distinct (bvand reference bit) #x0)))
+(define-fun next () (_ BitVec 4) (ite append (bvor paired bit) paired))""",
+    hyps=[("prefix", "(= paired (bvand reference seen))")],
+    goal="""(and (= next (bvand reference (bvor seen bit)))
+      (= append (distinct paired next))
+      (=> duplicate (= next paired)))""",
+    sources=src(SHADOW_COMPARE, "compareBatchById", "handleEngineSpecialField"),
+))
+
+
 def clz64_fun(name: str) -> str:
     expr = w64(64)
     for bit in range(64):
