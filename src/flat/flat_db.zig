@@ -353,11 +353,9 @@ pub const FlatDb = struct {
         const plan = try self.layers.planAdvance(self.allocator, target_hash);
         defer self.allocator.free(plan.doomed);
 
-        try history.flushChainAtomic(self, chain, durable);
-
-        // Refresh touched entries in ReadCache in place before advancing layers
+        // Also refreshes touched ReadCache entries in place once the batch commits,
         // so hot accounts/slots stay warm on the very next block without disk reads.
-        for (chain) |blk| self.refreshCacheForLayer(blk);
+        try history.flushChainAtomic(self, chain, durable);
         self.layers.applyAdvance(plan);
     }
 
@@ -394,12 +392,16 @@ pub const FlatDb = struct {
 
     /// Infallibly refreshes `ReadCache` in place with post-flush values.
     /// On OOM during new-entry insertion, invalidates the key so no stale value
-    /// can ever survive. On contract storage wipes, clears only `cache.storage`
-    /// (preserving hot `accounts` and `codes`), then re-warms post-wipe writes.
-    fn refreshCacheForLayer(self: *FlatDb, blk: *const layer_mod.BlockLayer) void {
-        if (blk.wiped_storage.count() > 0) {
-            self.cache.storage.clear();
-        }
+    /// can ever survive. Called by `history` for each layer of a committed flush.
+    ///
+    /// `live_slots` holds the final slots of a flushed chain that wiped storage.
+    /// A slot absent from it was erased by a later layer, so it is not cached.
+    /// Null means that the chain wiped nothing.
+    pub fn refreshCacheForLayer(
+        self: *FlatDb,
+        blk: *const layer_mod.BlockLayer,
+        live_slots: ?*const std.AutoHashMapUnmanaged([64]u8, u256),
+    ) void {
         var acct_it = blk.accounts.iterator();
         while (acct_it.next()) |entry| {
             self.cache.accounts.put(entry.key_ptr.*, entry.value_ptr.*) catch {
@@ -408,6 +410,7 @@ pub const FlatDb = struct {
         }
         var slot_it = blk.storage.iterator();
         while (slot_it.next()) |entry| {
+            if (live_slots) |live| if (!live.contains(entry.key_ptr.*)) continue;
             self.cache.storage.put(entry.key_ptr.*, entry.value_ptr.*) catch {
                 self.cache.storage.invalidate(entry.key_ptr.*);
             };
@@ -551,5 +554,197 @@ test "FlatDb partial flush preserves indexed writes and wipe barriers through re
         try std.testing.expectEqual(@as(u256, if (height < 8) 11 else 0), try reopened.getStorage(hashes[height], alice, 7));
         try std.testing.expectEqual(@as(u256, if (height < 8) 0 else 22), try reopened.getStorage(hashes[height], alice, 8));
         try std.testing.expectEqual(@as(u64, height), (try reopened.getAccount(hashes[height], alice)).?.nonce);
+    }
+}
+
+test "FlatDb.flushTo storage wipe evicts only the slots it erased" {
+    const allocator = std.testing.allocator;
+    var mem = kv_mod.MemKv.init(allocator);
+    defer mem.deinit();
+    var db = try FlatDb.open(allocator, mem.backend(), .{ .cache_bytes = 64 * 1024 });
+    defer db.deinit();
+
+    const h1 = [_]u8{1} ** 32;
+    const h2 = [_]u8{2} ** 32;
+    const victim = keys.accountHash([_]u8{0xa1} ** 20);
+    const bystander = keys.accountHash([_]u8{0xb2} ** 20);
+
+    var l1 = layer_mod.BlockLayer.init(allocator, 1, h1, db.persistedMarker().hash, h1);
+    for (0..32) |i| try l1.putStorage(keys.storageKey(bystander, keys.slotHash(i)), i + 1);
+    for (0..4) |i| try l1.putStorage(keys.storageKey(victim, keys.slotHash(i)), i + 100);
+    try db.pushLayer(l1);
+    try db.flushTo(h1, true);
+    // A cached absence stays correct across a wipe.
+    try std.testing.expectEqual(@as(u256, 0), try db.getStorageByHash(h1, victim, keys.slotHash(9)));
+
+    var l2 = layer_mod.BlockLayer.init(allocator, 2, h2, h1, h2);
+    try l2.markStorageWiped(victim);
+    try l2.putStorage(keys.storageKey(victim, keys.slotHash(2)), 777);
+    try db.pushLayer(l2);
+    try db.flushTo(h2, true);
+
+    const misses = db.cache.storage.misses;
+    for (0..32) |i| {
+        try std.testing.expectEqual(@as(u256, i + 1), try db.getStorageByHash(h2, bystander, keys.slotHash(i)));
+    }
+    try std.testing.expectEqual(@as(u256, 777), try db.getStorageByHash(h2, victim, keys.slotHash(2)));
+    try std.testing.expectEqual(@as(u256, 0), try db.getStorageByHash(h2, victim, keys.slotHash(9)));
+    try std.testing.expectEqual(misses, db.cache.storage.misses);
+
+    // Each erased slot was evicted, so its first read goes back to KV.
+    for ([_]u256{ 0, 1, 3 }) |slot| {
+        try std.testing.expectEqual(@as(u256, 0), try db.getStorageByHash(h2, victim, keys.slotHash(slot)));
+    }
+    try std.testing.expectEqual(misses + 3, db.cache.storage.misses);
+}
+
+test "FlatDb.flushTo never caches a slot that a later layer of the same chain wiped" {
+    const allocator = std.testing.allocator;
+    var mem = kv_mod.MemKv.init(allocator);
+    defer mem.deinit();
+    var db = try FlatDb.open(allocator, mem.backend(), .{ .cache_bytes = 64 * 1024 });
+    defer db.deinit();
+
+    const ah = keys.accountHash([_]u8{0xa1} ** 20);
+    var sks: [4][64]u8 = undefined;
+    for (&sks, 0..) |*sk, i| sk.* = keys.storageKey(ah, keys.slotHash(i));
+    var hashes: [5][32]u8 = undefined;
+    hashes[0] = db.persistedMarker().hash;
+    for (1..hashes.len) |n| {
+        if (n == 2) try db.flushTo(hashes[1], true);
+        hashes[n] = @splat(@intCast(n));
+        var layer = layer_mod.BlockLayer.init(allocator, n, hashes[n], hashes[n - 1], hashes[n]);
+        errdefer layer.deinit();
+        switch (n) {
+            1 => try layer.putStorage(sks[0], 7),
+            // Slot 0 overwrites a persisted value. Slot 1 never reaches disk.
+            2 => for (sks[0..3], 11..) |sk, value| try layer.putStorage(sk, value),
+            3 => {
+                try layer.markStorageWiped(ah);
+                try layer.putStorage(sks[3], 33);
+            },
+            else => try layer.putStorage(sks[2], 44),
+        }
+        try db.pushLayer(layer);
+    }
+    try db.flushTo(hashes[4], true);
+
+    try std.testing.expect(db.cache.storage.peek(sks[0]) == null);
+    try std.testing.expect(db.cache.storage.peek(sks[1]) == null);
+    try std.testing.expectEqual(@as(?u256, 44), db.cache.storage.peek(sks[2]));
+    try std.testing.expectEqual(@as(?u256, 33), db.cache.storage.peek(sks[3]));
+    for ([_]u256{ 0, 0, 44, 33 }, 0..) |want, slot| {
+        try std.testing.expectEqual(want, try db.getStorageByHash(hashes[4], ah, keys.slotHash(slot)));
+    }
+}
+
+test "FlatDb.flushTo leaves cached slots untouched when the wipe batch fails to commit" {
+    const allocator = std.testing.allocator;
+    // Only the KV uses this allocator, so exhausting it fails `kv.write` alone.
+    var failing = std.testing.FailingAllocator.init(allocator, .{});
+    var mem = kv_mod.MemKv.init(failing.allocator());
+    defer mem.deinit();
+    var db = try FlatDb.open(allocator, mem.backend(), .{ .cache_bytes = 64 * 1024 });
+    defer db.deinit();
+
+    const h1 = [_]u8{1} ** 32;
+    const h2 = [_]u8{2} ** 32;
+    const ah = keys.accountHash([_]u8{0xa1} ** 20);
+    const sk = keys.storageKey(ah, keys.slotHash(1));
+    var l1 = layer_mod.BlockLayer.init(allocator, 1, h1, db.persistedMarker().hash, h1);
+    try l1.putStorage(sk, 42);
+    try db.pushLayer(l1);
+    try db.flushTo(h1, true);
+    var l2 = layer_mod.BlockLayer.init(allocator, 2, h2, h1, h2);
+    try l2.markStorageWiped(ah);
+    try db.pushLayer(l2);
+
+    failing.fail_index = failing.alloc_index;
+    try std.testing.expectError(error.OutOfMemory, db.flushTo(h2, true));
+    failing.fail_index = std.math.maxInt(usize);
+    try std.testing.expectEqual(@as(u64, 1), db.persistedMarker().number);
+    try std.testing.expectEqual(@as(?u256, 42), db.cache.storage.peek(sk));
+    try std.testing.expectEqual(@as(u256, 42), try db.getStorageByHash(h1, ah, keys.slotHash(1)));
+    try std.testing.expectEqual(@as(u256, 0), try db.getStorageByHash(h2, ah, keys.slotHash(1)));
+
+    try db.flushTo(h2, true);
+    try std.testing.expect(db.cache.storage.peek(sk) == null);
+    try std.testing.expectEqual(@as(u256, 0), try db.getStorageByHash(h2, ah, keys.slotHash(1)));
+    try std.testing.expectEqual(@as(u256, 42), try db.getStorageByHashAt(h2, 1, ah, keys.slotHash(1)));
+}
+
+test "FlatDb randomized wipes keep the warm cache equal to a cold reopen and exact history" {
+    const allocator = std.testing.allocator;
+    const rounds = 32;
+    const max_chain = 4;
+    const State = [4][6]u256;
+    var mem = kv_mod.MemKv.init(allocator);
+    defer mem.deinit();
+    // Large enough to hold every slot, so no eviction can hide a stale entry.
+    var db = try FlatDb.open(allocator, mem.backend(), .{ .cache_bytes = 64 * 1024, .history_retention = null });
+    defer db.deinit();
+
+    var accounts: [4][32]u8 = undefined;
+    for (&accounts, 1..) |*ah, i| ah.* = keys.accountHash([_]u8{@intCast(i)} ** 20);
+    var states: [1 + rounds * max_chain]State = undefined;
+    var hashes: [1 + rounds * max_chain][32]u8 = undefined;
+    states[0] = @splat(@splat(0));
+    hashes[0] = db.persistedMarker().hash;
+    var prng = std.Random.DefaultPrng.init(0x51_07);
+    const random = prng.random();
+
+    var tip: usize = 0;
+    for (0..rounds) |_| {
+        for (0..random.intRangeAtMost(usize, 1, max_chain)) |_| {
+            tip += 1;
+            hashes[tip] = @splat(@intCast(tip));
+            states[tip] = states[tip - 1];
+            var layer = layer_mod.BlockLayer.init(allocator, tip, hashes[tip], hashes[tip - 1], hashes[tip]);
+            errdefer layer.deinit();
+            for (accounts, 0..) |ah, a| {
+                if (random.uintLessThan(u8, 4) == 0) {
+                    try layer.markStorageWiped(ah);
+                    states[tip][a] = @splat(0);
+                }
+                for (0..2) |_| {
+                    const slot = random.uintLessThan(usize, 6);
+                    const value: u256 = if (random.uintLessThan(u8, 3) == 0) 0 else random.int(u32);
+                    try layer.putStorage(keys.storageKey(ah, keys.slotHash(slot)), value);
+                    states[tip][a][slot] = value;
+                }
+            }
+            try db.pushLayer(layer);
+        }
+
+        // Warm some persisted values, including absent slots, then flush part of the chain.
+        const persisted: usize = @intCast(db.persistedMarker().number);
+        for (0..8) |_| {
+            const a = random.uintLessThan(usize, accounts.len);
+            const slot = random.uintLessThan(usize, 6);
+            const got = try db.getStorageByHash(hashes[persisted], accounts[a], keys.slotHash(slot));
+            try std.testing.expectEqual(states[persisted][a][slot], got);
+        }
+        const target = random.intRangeAtMost(usize, persisted + 1, tip);
+        try db.flushTo(hashes[target], false);
+
+        var cold = try FlatDb.open(allocator, mem.backend(), .{ .cache_bytes = 4096 });
+        defer cold.deinit();
+        for (accounts, 0..) |ah, a| {
+            for (0..6) |slot| {
+                const sh = keys.slotHash(slot);
+                const want = states[target][a][slot];
+                if (db.cache.storage.peek(keys.storageKey(ah, sh))) |cached| {
+                    try std.testing.expectEqual(want, cached);
+                }
+                try std.testing.expectEqual(want, try cold.getStorageByHash(hashes[target], ah, sh));
+                try std.testing.expectEqual(states[tip][a][slot], try db.getStorageByHash(hashes[tip], ah, sh));
+            }
+        }
+        const block = random.uintAtMost(usize, tip);
+        const a = random.uintLessThan(usize, accounts.len);
+        for (0..6) |slot| {
+            const got = try db.getStorageByHashAt(hashes[tip], block, accounts[a], keys.slotHash(slot));
+            try std.testing.expectEqual(states[block][a][slot], got);
+        }
     }
 }
