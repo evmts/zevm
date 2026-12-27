@@ -27,6 +27,22 @@
 ;;   | }
 ;; --- src/gpu_snapshot.zig:47 (collect)
 ;;   | pub fn collect(arena: std.mem.Allocator, accounts: anytype, codes: anytype, storage: anytype) ![]abi.Account {
+;;   |     // A transfer-only snapshot needs neither secondary iterator nor per-row lookup.
+;;   |     if (codes.count() == 0 and storage.count() == 0) {
+;;   |         const rows = try arena.alloc(abi.Account, accounts.count());
+;;   |         var it = accounts.iterator();
+;;   |         for (rows) |*row| {
+;;   |             const entry = it.next() orelse return error.MissingAccount;
+;;   |             row.* = .{
+;;   |                 .address = entry.key_ptr.bytes,
+;;   |                 .balance = word(entry.value_ptr.balance),
+;;   |                 .nonce = entry.value_ptr.nonce,
+;;   |                 .code = .from(&.{}),
+;;   |                 .storage = .from(&.{}),
+;;   |             };
+;;   |         }
+;;   |         return rows;
+;;   |     }
 ;;   |     const contracts = try extras(arena, codes, .{accounts});
 ;;   |     const stores = try extras(arena, storage, .{ accounts, codes });
 ;;   |     const capacity = accounts.count() + contracts.len + stores.len;

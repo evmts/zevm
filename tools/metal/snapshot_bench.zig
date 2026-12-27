@@ -170,3 +170,20 @@ pub fn main() !void {
         }
     }
 }
+
+test "GPU shadow emits only balances and nonces after clearing side caches" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_]usize{ 0, 1, 64, 1024 }) |n| {
+        var f = try Fixture.init(a, .overlapping, n, 921);
+        f.codes.clearRetainingCapacity();
+        try f.check(a);
+        f.stores.clearRetainingCapacity();
+        try f.check(a);
+        if (n == 0) continue;
+        var keys = f.accounts.keyIterator();
+        try f.codes.put((keys.next() orelse return error.MissingAccount).*, "code");
+        try f.check(a);
+    }
+}

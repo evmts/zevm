@@ -132,7 +132,8 @@ differences do not establish a speedup or measure node throughput.
 ## Measure CPU state preparation
 
 Before each local block, the shadow copies all addresses in the account, code
-and storage caches. It emits account entries first, then code entries missing
+and storage caches. If both side caches are empty, one loop copies account
+addresses, balances and nonces without looking up code or storage. It emits account entries first, then code entries missing
 from accounts, then storage entries missing from both. Empty storage maps still
 contribute an address. Zero-valued slots are omitted. Each nonempty slot list
 is allocated at its exact live length. The bridge consumes borrowed code before
@@ -178,7 +179,7 @@ and CPU mining. Its speedups apply only to snapshot preparation.
 
 ### M4 Pro diagnostic run
 
-[Raw pairs](snapshot-m4pro.csv) from a 14-core M4 Pro Mac mini, Zig 0.15.2
+[Earlier pairs](snapshot-m4pro.csv) from a 14-core M4 Pro Mac mini, Zig 0.15.2
 ReleaseFast, seeds 903–914. Concurrent builds made this a busy-host run.
 Each cell is the median of 12 paired wall-time ratios. The memory column
 shows median arena KiB at 16,384 generated addresses.
@@ -194,3 +195,15 @@ The separate ReleaseSafe run matched the reference on 1,000,000 generated
 snapshots, seeds 27,100,000 through 28,099,999. These cases use up to 96
 generated addresses and compare account fields, code and every live slot,
 independent of account order.
+
+### Accounts-only comparison
+
+[Linux x86-64 timings](snapshot-linux.csv) isolate the empty-cache change.
+The reference was [the previous collector](https://github.com/evmts/zevm/blob/87c711c139fccb1763c8add19e58655eb8d3aead/src/gpu_snapshot.zig)
+in place of `Fixture.reference`, with 38 pairs per size and shape. Both
+collectors ran in the same Zig 0.15.2 ReleaseFast binary in Cloudflare.
+After two warmups, seeds 903–938 gave median speedups of **3.34×, 2.90×
+and 2.00×** for 64, 1,024 and 16,384 accounts. Other shapes ranged from
+0.99× to 1.06×. Arena capacity was unchanged. A separate ReleaseSafe run
+matched the original address-union oracle on seeds 321000000–321999999.
+These host timings exclude Metal and block execution.

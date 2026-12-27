@@ -4045,22 +4045,27 @@ theorem(Theorem(
     name="gpu_snapshot_union_and_slot_projection",
     claim="""For each address across all cache membership combinations, the snapshot emits exactly
   one row iff the address belongs to the old union. It uses the account fields iff present,
-  preserves code independently and emits each existing storage key iff its u256 value is nonzero.""",
+  preserves code independently and emits each existing storage key iff its u256 value is nonzero.
+  With both side caches empty the accounts-only loop yields the same projection.""",
     notes="""Assumes unique keys, stable lookups and complete map iteration. This models selection,
   not pointer lifetimes, byte serialization, enum layout or the device's state loader.""",
     logic="QF_BV",
     decls="""(declare-const a Bool) (declare-const c Bool) (declare-const s Bool)
 (declare-const key_in_store Bool) (declare-const value Word)
-(define-fun from_code () Bool (and c (not a)))
-(define-fun from_store () Bool (and s (not a) (not c)))
+(declare-const codes (_ BitVec 32)) (declare-const stores (_ BitVec 32))
+(define-fun plain () Bool (and (= codes #x00000000) (= stores #x00000000)))
+(define-fun from_code () Bool (and (not plain) c (not a)))
+(define-fun from_store () Bool (and (not plain) s (not a) (not c)))
 (define-fun emitted () (_ BitVec 3)
   (bvadd (ite a #b001 #b000) (ite from_code #b001 #b000) (ite from_store #b001 #b000)))
-(define-fun copies_code () Bool (or (and a c) from_code))
-(define-fun use_map () Bool (or (and a s) (and from_code s) from_store))
+(define-fun copies_code () Bool (or (and (not plain) a c) from_code))
+(define-fun use_map () Bool (or (and (not plain) a s) (and from_code s) from_store))
 (define-fun emits_slot () Bool (and use_map key_in_store (distinct value (_ bv0 256))))""",
-    hyps=[],
+    hyps=[("membership implies a nonempty cache", """(and
+      (=> c (distinct codes #x00000000)) (=> s (distinct stores #x00000000)))""")],
     goal="""(and (= emitted (ite (or a c s) #b001 #b000))
      (= (or from_code from_store) (and (or a c s) (not a)))
+     (=> plain (and (not copies_code) (not use_map) (= emitted (ite a #b001 #b000))))
      (= copies_code c)
      (= use_map s)
      (= emits_slot (and s key_in_store (bvugt value (_ bv0 256)))))""",

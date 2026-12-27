@@ -59,7 +59,7 @@
   "src/gpu_shadow.zig::LogCheck.finish": "ab177b96bb3646ff",
   "src/gpu_shadow.zig::LogCheck.visit": "bb3d646aca0060c7",
   "src/gpu_shadow.zig::Pending.check": "66b9cfc72630a39b",
-  "src/gpu_snapshot.zig::collect": "633387205794e5ca",
+  "src/gpu_snapshot.zig::collect": "f632f54775e30056",
   "src/gpu_snapshot.zig::extras": "e20521797229e9d7",
   "src/gpu_snapshot.zig::slots": "e65657c27a59eae0",
   "src/log_index.zig::CompiledFilter.init": "f67ba371ab08d7cc",
