@@ -5697,3 +5697,43 @@ fn matchFixtureResponse(
     }
     return response.result orelse .null;
 }
+
+test "display history: minimal quantity and fixed data retain the same u256" {
+    const Check = struct {
+        fn word(value: u256) !void {
+            var storage: [132]u8 = undefined;
+            var fixed = std.heap.FixedBufferAllocator.init(&storage);
+            const quantity = try hexU256(fixed.allocator(), value);
+            const data = try dataHexU256(fixed.allocator(), value);
+            var expected: [66]u8 = undefined;
+            try std.testing.expectEqualStrings(try std.fmt.bufPrint(&expected, "0x{x}", .{value}), quantity.string);
+            try std.testing.expectEqualStrings(try std.fmt.bufPrint(&expected, "0x{x:0>64}", .{value}), data.string);
+            try std.testing.expectEqual(value, try rpc_parse.parseQuantityString(u256, quantity.string));
+            var decoded: [32]u8 = undefined;
+            try rpc_parse.decodeHexDataInto(data, &decoded);
+            try std.testing.expectEqual(value, std.mem.readInt(u256, &decoded, .big));
+        }
+
+        fn generated(_: void, input: []const u8) !void {
+            var bytes = [_]u8{0} ** 32;
+            const len = @min(input.len, bytes.len);
+            @memcpy(bytes[bytes.len - len ..], input[0..len]);
+            try word(std.mem.readInt(u256, &bytes, .big));
+        }
+    };
+    for (0..64) |digit| {
+        const power = @as(u256, 1) << @intCast(4 * digit);
+        try Check.word(power - 1);
+        try Check.word(power);
+        try Check.word(power + 1);
+    }
+    var prng = std.Random.DefaultPrng.init(0xd4ea340);
+    for (0..512) |_| try Check.word(prng.random().int(u256));
+    try std.testing.fuzz({}, Check.generated, .{ .corpus = &.{
+        "\x00",
+        "\x2a",
+        "\x10" ++ "\x00" ** 15,
+        "\x01" ++ "\x00" ** 31,
+        "\xff" ** 32,
+    } });
+}

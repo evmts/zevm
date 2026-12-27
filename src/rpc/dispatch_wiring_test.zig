@@ -4012,3 +4012,40 @@ test "size history: fuzz mixed envelope and withdrawal lengths without allocatio
         "\xc0\xff\x02\x01\x80" ++ "\x02" ** 256,
     } });
 }
+
+// Before d4ea340 storage used the quantity formatter for balances.
+// The same number has two distinct wire contracts.
+test "display history: HTTP balances are quantities and storage is exactly 32 bytes" {
+    const allocator = std.testing.allocator;
+    const server = @import("server.zig");
+    var rt = try runtime_mod.NodeRuntime.init(allocator, null);
+    defer rt.deinit();
+    var handlers = dispatcher.HandlerRegistry{};
+    dispatch_wiring.install(&handlers, &rt);
+
+    const addr = "0x0000000000000000000000000000000000000042";
+    const address = try primitives.Address.fromHex(addr);
+    const requests = [_][]const u8{
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"eth_getBalance\",\"params\":[\"" ++ addr ++ "\",\"latest\"]}",
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"eth_getStorageAt\",\"params\":[\"" ++ addr ++ "\",\"0x1\",\"latest\"]}",
+        "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"eth_getStorageAt\",\"params\":[\"" ++ addr ++ "\",\"0x" ++ "0" ** 63 ++ "1\",\"latest\"]}",
+    };
+    for (0..65) |digits| {
+        const value: u256 = if (digits == 0) 0 else @as(u256, 0xa) << @intCast(4 * (digits - 1));
+        try rt.setBalance(address, value);
+        try rt.setStorage(address, 1, value);
+        var word: [66]u8 = undefined;
+        var quantity: [66]u8 = undefined;
+        const fixed = try std.fmt.bufPrint(&word, "0x{x:0>64}", .{value});
+        const minimal = try std.fmt.bufPrint(&quantity, "0x{x}", .{value});
+        for (requests, 0..) |body, index| {
+            var response = try server.handleHttpRequestForTest(allocator, .POST, body, &handlers);
+            defer response.deinit(allocator);
+            try std.testing.expectEqual(std.http.Status.ok, response.status);
+            const parsed = try std.json.parseFromSlice(std.json.Value, allocator, response.body.?, .{});
+            defer parsed.deinit();
+            const result = parsed.value.object.get("result") orelse return error.MissingResult;
+            try std.testing.expectEqualStrings(if (index == 0) minimal else fixed, result.string);
+        }
+    }
+}

@@ -380,3 +380,27 @@ test "history: simulation selectors retain exact heights independently of the cu
     try t.expectError(error.InvalidParams, resolveTrustedBlockSelector(1, .{ .string = "0x10000000000000000" }));
     try t.expectError(error.InvalidParams, resolveTrustedBlockSelector(1, .{ .integer = 1 }));
 }
+
+test "display history: mixed-case data decodes across vector and scalar boundaries" {
+    // 58bc33e and 93bd275: each chunk consumes 32 hex digits and emits
+    // 16 bytes. Exercise all byte values at every lane and in the tail.
+    const upper = "0123456789ABCDEF";
+    const lower = "0123456789abcdef";
+    var text: [2 + 2 * 65]u8 = undefined;
+    @memcpy(text[0..2], "0x");
+    var bytes: [65]u8 = undefined;
+    var out: [66]u8 = undefined;
+    for (0..256) |start| {
+        for (&bytes, 0..) |*byte, i| {
+            byte.* = @truncate(start + 37 * i);
+            text[2 + 2 * i] = upper[byte.* >> 4];
+            text[3 + 2 * i] = lower[byte.* & 15];
+        }
+        for ([_]usize{ 0, 1, 15, 16, 17, 31, 32, 33, 47, 48, 49, 63, 64, 65 }) |len| {
+            const value = std.json.Value{ .string = text[0 .. 2 + 2 * len] };
+            try std.testing.expectEqual(len, try hexDataByteLen(value));
+            try decodeHexDataInto(value, out[1..][0..len]);
+            try std.testing.expectEqualSlices(u8, bytes[0..len], out[1..][0..len]);
+        }
+    }
+}

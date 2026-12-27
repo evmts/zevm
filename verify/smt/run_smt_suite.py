@@ -3083,6 +3083,57 @@ def clz64_fun(name: str) -> str:
 
 
 theorem(Theorem(
+    name="rpc_display_u256_quantity_and_storage_width",
+    claim="""For any u256 quantity, rounding the significant bits to whole nibbles gives
+  the minimal width including a single zero digit for zero. Storage occupies 64 digits.
+  The two widths coincide exactly when the high nibble is nonzero.""",
+    notes="The built-in leading-zero count is specified by the enclosing powers of two.",
+    logic="QF_BV",
+    decls="""(declare-const value Word)
+(declare-const bits (_ BitVec 16))
+(define-fun wide () (_ BitVec 257) ((_ zero_extend 1) value))
+(define-fun power ((k (_ BitVec 16))) (_ BitVec 257)
+  (bvshl (_ bv1 257) ((_ zero_extend 241) k)))
+(define-fun digits () (_ BitVec 16)
+  (ite (= value (_ bv0 256)) #x0001 (bvlshr (bvadd bits #x0003) #x0002)))
+(define-fun storageDigits () (_ BitVec 16) (bvmul #x0020 #x0002))""",
+    hyps=[("bits = 256 - @clz(value)", """(ite (= value (_ bv0 256)) (= bits #x0000)
+  (and (bvuge bits #x0001) (bvule bits #x0100)
+       (bvuge wide (power (bvsub bits #x0001))) (bvult wide (power bits))))""")],
+    goal="""(and (bvuge digits #x0001) (bvule digits storageDigits)
+  (bvule (bvadd digits #x0002) #x0042)
+  (= (= digits storageDigits) (not (= ((_ extract 255 252) value) #x0)))
+  (bvult wide (power (bvmul digits #x0004)))
+  (ite (= value (_ bv0 256)) (= digits #x0001)
+    (bvuge wide (power (bvmul (bvsub digits #x0001) #x0004)))))""",
+    sources=src(DISPATCH, "hexU256", "dataHexU256")
+            + src("src/rpc/handlers/eth_read.zig", "quantityHexU256", "dataHexU256"),
+    solver="z3",
+))
+
+theorem(Theorem(
+    name="rpc_display_mixed_case_hex_byte_roundtrip",
+    claim="""For every byte, either case for each encoded nibble is accepted by the
+  vector decoder. Pairing the high and low nibbles recovers the original byte.""",
+    notes="One valid pair. Zig tests cover the vector lane mapping and the scalar tail.",
+    logic="QF_BV",
+    decls="""(declare-const byte (_ BitVec 8)) (declare-const upperHi Bool) (declare-const upperLo Bool)
+(define-fun encode ((n (_ BitVec 8)) (upper Bool)) (_ BitVec 8)
+  (ite (bvule n #x09) (bvadd n #x30) (bvadd n (ite upper #x37 #x57))))
+(define-fun digit ((c (_ BitVec 8))) (_ BitVec 8) (bvsub c #x30))
+(define-fun letter ((c (_ BitVec 8))) (_ BitVec 8) (bvsub (bvor c #x20) #x61))
+(define-fun valid ((c (_ BitVec 8))) Bool (or (bvule (digit c) #x09) (bvule (letter c) #x05)))
+(define-fun decoded ((c (_ BitVec 8))) (_ BitVec 8)
+  (ite (bvule (digit c) #x09) (digit c) (bvadd (letter c) #x0a)))
+(define-fun hi () (_ BitVec 8) (encode (bvlshr byte #x04) upperHi))
+(define-fun lo () (_ BitVec 8) (encode (bvand byte #x0f) upperLo))""",
+    hyps=[],
+    goal="(and (valid hi) (valid lo) (= (bvor (bvshl (decoded hi) #x04) (decoded lo)) byte))",
+    sources=src(DISPATCH, "writeHexLower") + src("src/rpc/handlers/eth_read.zig", "writeHexLower")
+            + src(RPC_PARSE, "decodeHexDataInto"),
+))
+
+theorem(Theorem(
     name="rpc_hex_quantity_digit_count_minimal_and_in_buffer",
     claim="""For ALL nonzero u64 n: hexQuantity's digits = (64 - @clz(n) + 3) / 4 satisfies
   1 <= digits <= 16, 2 + digits <= 18 (fits buf), 16^(digits-1) <= n < 16^digits,
