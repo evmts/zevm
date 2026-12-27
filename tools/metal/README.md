@@ -16,7 +16,7 @@ instructions](../../docs/quickstart/installation.mdx) for zEVM, including Zig
 ```sh
 bash tools/checkout-native.sh
 jj git clone https://github.com/evmts/guillotine.git .deps/guillotine-metal
-jj --repository .deps/guillotine-metal new e32abe18b8d9fbe3da5b7385c9731701a6371d1a
+jj --repository .deps/guillotine-metal new 0dc3ce338ef2d019f2209b0b054815a23e0498bc
 export GPU_ZIG="$HOME/.local/zig-0.17.1/zig"
 bash tools/metal/build.sh .deps/guillotine-metal
 zig build test-lib -Dgpu-metal=true -Dtest-filter='GPU shadow'
@@ -29,8 +29,17 @@ the pinned CPU dependencies alone. Rebuild the archive and zEVM together after
 changing either bridge, the ABI, or the GPU sources. The first Metal run may
 take a minute to compile pipelines.
 
-To check the ABI alone, run these randomized transfer and refusal cases
-(seed 901) across Cancun, Prague and Osaka with zEVM's Zig.
+The bridge requires Guillotine's `Engine.checkedView`. It checks receipt bounds,
+log framing and applicable chunk totals while the Metal buffers are live.
+Only the success flag, gas used and log count cross the ABI. No pointers to
+borrowed data escape the call. This avoids allocating full receipts and
+copying log payloads and return data. The CPU remains authoritative.
+See the [host projection benchmark](https://github.com/evmts/guillotine/blob/0dc3ce338ef2d019f2209b0b054815a23e0498bc/tools/gpu-evm/BENCHMARK.md#receipt-projection).
+
+To check the ABI alone, run the randomized transfer and refusal cases
+(seed 901) across Cancun, Prague and Osaka with zEVM's Zig. The same test
+also covers LOG1, return, revert, halt, repeated submissions and a mismatched
+receipt count.
 
 ```sh
 zig test -lc -lobjc -framework Metal -framework Foundation .deps/metal/libzevm_metal.a \
@@ -84,10 +93,10 @@ migration is required.
 - The comparison checks success, gas and log count in order. It does not
   certify log contents, post-state, receipts roots or consensus. Imported
   blocks, light clients, individual RPC calls and the Engine API do not
-  use this mining hook. See [known GPU limitations](https://github.com/evmts/guillotine/blob/e32abe18b8d9fbe3da5b7385c9731701a6371d1a/tools/gpu-evm/STATUS.md).
+  use this mining hook. See [known GPU limitations](https://github.com/evmts/guillotine/blob/0dc3ce338ef2d019f2209b0b054815a23e0498bc/tools/gpu-evm/STATUS.md).
 
 For repeated fixed-input simulations use the separate
-[synthetic MEV benchmark](https://github.com/evmts/guillotine/blob/e32abe18b8d9fbe3da5b7385c9731701a6371d1a/tools/gpu-evm/MEV.md).
+[synthetic MEV benchmark](https://github.com/evmts/guillotine/blob/0dc3ce338ef2d019f2209b0b054815a23e0498bc/tools/gpu-evm/MEV.md).
 Its candidates per second measure a different workload from node throughput.
 
 ## Measure CPU state preparation

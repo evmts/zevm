@@ -76,3 +76,74 @@ test "bridge stress 32 batches with random transfers, changing nonces and forks"
         }
     }
 }
+
+test "bridge projects log counts, return, revert and halt with no borrowed data escaping" {
+    var handle: ?*anyopaque = null;
+    defer zevm_metal_close_v1(handle);
+    // Write one memory word, emit LOG1 and return that same word. The second
+    // contract reverts after LOG1, so only the first receipt carries a log.
+    const logged = [_]u8{ 0x60, 1, 0x5f, 0x52, 0x60, 7, 0x60, 32, 0x5f, 0xa1, 0x60, 32, 0x5f, 0xf3 };
+    const reverted = logged[0 .. logged.len - 1].* ++ [_]u8{0xfd};
+    const halted = [_]u8{0xfe};
+    const programs = [_][]const u8{ &logged, &reverted, &halted };
+    var accounts: [6]abi.Account = undefined;
+    var txs: [3]abi.Transaction = undefined;
+    var out: [3]abi.Result = undefined;
+    for (programs, 0..) |program, i| {
+        const sender: abi.Address = @splat(@intCast(0x32 + i));
+        const contract: abi.Address = @splat(@intCast(0x42 + i));
+        accounts[i] = .{
+            .address = sender,
+            .balance = word(10_000_000),
+            .nonce = 0,
+            .code = .from(&.{}),
+            .storage = .from(&.{}),
+        };
+        accounts[i + 3] = .{
+            .address = contract,
+            .balance = word(0),
+            .nonce = 1,
+            .code = .from(program),
+            .storage = .from(&.{}),
+        };
+        txs[i] = .{
+            .kind = 2,
+            .from = sender,
+            .to = contract,
+            .create = false,
+            .nonce = 0,
+            .gas = 30_000,
+            .fee = word(2),
+            .tip = word(1),
+            .value = word(0),
+            .data = .from(&.{}),
+            .access = .from(&.{}),
+        };
+    }
+    const block = abi.Block{
+        .fork = 2,
+        .number = 1,
+        .timestamp = 1,
+        .chain_id = 1,
+        .limit = 30_000_000,
+        .coinbase = @splat(0x12),
+        .base = word(1),
+        .blob = word(1),
+        .randao = word(0),
+        .hashes = .from(&.{}),
+        .accounts = .from(&accounts),
+        .transactions = .from(&txs),
+    };
+    for (0..3) |_| {
+        try std.testing.expectEqual(0, zevm_metal_submit_v1(&handle, &block));
+        try std.testing.expectEqual(0, zevm_metal_finish_v1(&handle, &out, txs.len));
+        // Gas beyond intrinsic is 11 for the memory word, 8 for LOG1 operands,
+        // 1006 for LOG1 itself and 5 for the RETURN or REVERT operands.
+        try std.testing.expectEqualDeep(abi.Result{ .success = true, .gas = 22_030, .logs = 1 }, out[0]);
+        try std.testing.expectEqualDeep(abi.Result{ .success = false, .gas = 22_030, .logs = 0 }, out[1]);
+        try std.testing.expectEqualDeep(abi.Result{ .success = false, .gas = 30_000, .logs = 0 }, out[2]);
+    }
+    try std.testing.expectEqual(0, zevm_metal_submit_v1(&handle, &block));
+    try std.testing.expectEqual(2, zevm_metal_finish_v1(&handle, &out, txs.len - 1));
+    try std.testing.expect(handle == null);
+}

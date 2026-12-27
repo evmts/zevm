@@ -124,21 +124,21 @@ fn finish(session: *Session, out: [*]abi.Result, count: usize) !void {
     const engine = &session.engine;
     const outcome = try engine.finish();
     session.pending = 0;
-    var arena = std.heap.ArenaAllocator.init(std.heap.c_allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
     if (outcome != .committed) return error.Refused;
-    const results = try engine.receipts(a, outcome);
-    if (results.len != count) return error.InvalidBatch;
-    for (results, 0..) |item, i| {
+    // Validate all payloads and chunk totals while the completed flight is
+    // still live. Only scalar values are copied across the toolchain ABI.
+    const view = try engine.checkedView(outcome);
+    if (view.receipts.len != count) return error.InvalidBatch;
+    for (view.receipts, 0..) |*item, i| {
+        const status: gpu.types.Status = @fromBackingInt(item.status);
         out[i] = .{
-            .success = switch (item.status.class()) {
+            .success = switch (status.class()) {
                 .success => true,
                 .revert, .halt => false,
                 else => return error.Refused,
             },
             .gas = item.gas_used,
-            .logs = item.logs.len,
+            .logs = item.log_count,
         };
     }
 }
