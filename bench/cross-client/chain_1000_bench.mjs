@@ -10,6 +10,10 @@
 //     --clients=zevm-flat,nethermind,reth,geth \
 //     [--reseal] [--out=bench/.results/chain-1000-results.json]
 //
+// Fixed arrival interval (opt-in): block i is due i * N ms after the replay
+// starts, whether or not the client has caught up. See README.md:
+//   node bench/cross-client/chain_1000_bench.mjs --arrival-ms=20
+//
 // Crash-recovery check (ZEVM only, scratch datadir, no containers needed once
 // the sealed chain is cached). Imports blocks with finality lagging head as on
 // Mainnet, SIGKILLs the node, restarts it on the same datadir, and requires
@@ -25,6 +29,7 @@ import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import zlib from 'node:zlib';
+import { parseArrivalMs, percentile, replayInOrder, summarizeArrivals } from './arrival_schedule.mjs';
 import {
   keccak256,
   privKeyToAddress,
@@ -52,6 +57,11 @@ const args = Object.fromEntries(
   }),
 );
 
+/** Fixed arrival interval in ms, or null for the default unpaced replay. */
+const ARRIVAL_MS = parseArrivalMs(args['arrival-ms']);
+if (ARRIVAL_MS !== null && (args['crash-recovery'] === 'true' || args['seal-only'] === 'true')) {
+  throw new Error('--arrival-ms only applies to the client replay, not to --crash-recovery or --seal-only');
+}
 const NUM_BLOCKS = Math.max(10, Number(args.blocks || 1000));
 const EXTRA_ACCOUNTS = Math.max(0, Number(args.accounts || 10000));
 const EXTRA_HOLDERS = Math.min(Math.max(0, Number(args.holders || 2000)), EXTRA_ACCOUNTS);
@@ -62,7 +72,7 @@ const RESEAL = args.reseal === 'true';
 const CACHE_MB = Number(args['cache-mb'] || 2048);
 const OUT_PATH = args.out
   ? path.resolve(args.out)
-  : path.join(RESULTS_DIR, `chain-${NUM_BLOCKS}-results.json`);
+  : path.join(RESULTS_DIR, `chain-${NUM_BLOCKS}${ARRIVAL_MS === null ? '' : `-arrival-${ARRIVAL_MS}ms`}-results.json`);
 
 const CHAIN_ID = 31337;
 const GAS_LIMIT = 60_000_000;
@@ -809,12 +819,6 @@ function loadSealedChain(cachePath) {
 }
 
 // --- Phase 2: Replay 1,000 Blocks on Each Client ---
-function percentile(sorted, p) {
-  if (!sorted.length) return 0;
-  const idx = Math.min(sorted.length - 1, Math.floor(sorted.length * p));
-  return sorted[idx];
-}
-
 async function assertHead(client, payload, label) {
   let head = null;
   for (let i = 0; i < 100; i++) {
@@ -976,10 +980,15 @@ async function benchmarkClient(clientKey, genesisPath, jwtPath, chain) {
     let maxSampledRssMiB = initMem.rssMiB || 0;
     let kernelPeakVmHwmMiB = initMem.hwmMiB || 0;
     let checkpointsPassed = 0;
+    if (ARRIVAL_MS !== null) {
+      console.log(
+        `[arrival] ${clientKey}: one block due every ${ARRIVAL_MS} ms, sent in order one at a time. ` +
+        'Window and [done] times and MGas/s below are service time only (no idle or queueing).',
+      );
+    }
     const continuousStartNs = process.hrtime.bigint();
 
-    for (let i = 0; i < chain.blocks.length; i++) {
-      const blk = chain.blocks[i];
+    const execute = async (blk) => {
       const t0 = process.hrtime.bigint();
       const np = await rpcCall(enginePort, 'engine_newPayloadV3', [
         blk.payload,
@@ -1001,6 +1010,10 @@ async function benchmarkClient(clientKey, genesisPath, jwtPath, chain) {
         throw new Error(`${client.name} FCU failed on block #${blk.number}: ${JSON.stringify(fcu.result)}`);
       }
       const wallMs = Number(process.hrtime.bigint() - t0) / 1e6;
+      return { np, fcu, wallMs };
+    };
+
+    const afterBlock = async (blk, i, { np, fcu, wallMs }) => {
       const gasUsed = Number(BigInt(blk.payload.gasUsed));
       const txCount = blk.payload.transactions.length;
 
@@ -1068,7 +1081,9 @@ async function benchmarkClient(clientKey, genesisPath, jwtPath, chain) {
         winGas = 0;
         winTxs = 0;
       }
-    }
+    };
+
+    const arrivalRecords = await replayInOrder(chain.blocks, { arrivalMs: ARRIVAL_MS, execute, afterBlock });
     const continuousWallClockSec = Number((Number(process.hrtime.bigint() - continuousStartNs) / 1e9).toFixed(3));
     const endMem = client.sampleMemMiB();
     if (endMem.rssMiB !== null && endMem.rssMiB > maxSampledRssMiB) maxSampledRssMiB = endMem.rssMiB;
@@ -1151,6 +1166,9 @@ async function benchmarkClient(clientKey, genesisPath, jwtPath, chain) {
       byCategory: categorySummary,
       zevmTelemetrySummary,
     };
+    if (arrivalRecords) {
+      summary.arrival = summarizeArrivals(ARRIVAL_MS, arrivalRecords, { totalGas, fcuMs: perBlockFcuMs });
+    }
 
     console.log(
       `[done] ${clientKey}: ${chain.blocks.length} blocks in ${summary.totalWallClockSec}s ` +
@@ -1158,6 +1176,16 @@ async function benchmarkClient(clientKey, genesisPath, jwtPath, chain) {
       `${summary.sustainedMgasPerSec} MGas/s | RSS=${summary.peakRssMiB} MiB | Disk=${summary.finalDiskMiB} MiB | ` +
       `0-diff=${summary.consensus.zeroDiffCheckpoints}`,
     );
+    if (summary.arrival) {
+      const { arrivalToCompletionMs: done, startLagMs: lag, missedDeadlines: missed, ...a } = summary.arrival;
+      console.log(
+        `[arrival] ${clientKey}: arrival to completion p50=${done.p50}ms p95=${done.p95}ms p99=${done.p99}ms max=${done.max}ms | ` +
+        `start lag p99=${lag.p99}ms max=${lag.max}ms final=${lag.final}ms | ` +
+        `missed ${missed.count}/${chain.blocks.length} deadlines | ` +
+        `delivered ${a.deliveredBlocksPerSec} of ${a.offeredBlocksPerSec} blocks/s offered (${a.deliveredMgasPerSec} MGas/s incl. idle) | ` +
+        `FCU p99=${a.fcuMs.p99}ms max=${a.fcuMs.max}ms | checkpoints and sampling ${a.harnessWorkMs}ms`,
+      );
+    }
     return summary;
   } finally {
     if (client) await client.stop();
@@ -1223,10 +1251,13 @@ async function main() {
         r.consensus.zeroDiffCheckpoints.padStart(10),
       );
     }
+    if (ARRIVAL_MS !== null) {
+      console.log(`Blocks arrived every ${ARRIVAL_MS} ms. This table is service time only; see the [arrival] lines for latency and delivered rate.`);
+    }
 
     const output = {
       schemaVersion: 1,
-      benchmark: 'chain-1000-real-workload',
+      benchmark: ARRIVAL_MS === null ? 'chain-1000-real-workload' : 'chain-1000-fixed-arrival',
       timestamp: new Date().toISOString(),
       host: {
         platform: process.platform,
@@ -1241,6 +1272,7 @@ async function main() {
         prestateHolders: EXTRA_HOLDERS,
         gasLimit: GAS_LIMIT,
         cacheMb: CACHE_MB,
+        ...(ARRIVAL_MS === null ? {} : { arrivalMs: ARRIVAL_MS }),
         scheduleMix: {
           defi_erc20: '40%',
           eth_transfers: '25%',
