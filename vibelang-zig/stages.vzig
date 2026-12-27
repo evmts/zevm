@@ -1,0 +1,16 @@
+stage header_check
+stage state_replay
+stage tx_decode
+stage sig_recovery
+stage system_calls_pre
+stage tx_validate
+stage evm_exec
+stage host_state
+stage withdrawals
+stage system_calls_post
+stage prune_empty
+stage txs_root
+stage receipts_root
+stage storage_roots
+stage state_root
+stage persist

@@ -1,0 +1,13 @@
+{
+  "version":1,
+  "forms":{
+    "stage": {"fields":{"name":"word"},"key":"name","emit":{"field":"    ${name}_ns: u64 = 0,\n","sum":"        self.${name}_ns +|= other.${name}_ns;\n","metric":"        .{ .name = \"$name\", .ns = t.lifetime_stages.${name}_ns },\n"}},
+    "span": {"fields":{"name":"ref:stage","nested":["true","false"]},"key":"name","emit":"        .{ .label = \"$name\", .dur = profile.${name}_ns, .nested_in_prev = $nested },\n"}
+  },
+  "regions":[
+    {"form":"stage","source":"vibelang-zig/stages.vzig","file":"src/telemetry.zig","start":62,"lines":16,"view":"field"},
+    {"form":"stage","source":"vibelang-zig/stages.vzig","file":"src/telemetry.zig","start":103,"lines":16,"view":"sum"},
+    {"form":"stage","source":"vibelang-zig/stages.vzig","file":"src/metrics_render.zig","start":396,"lines":16,"view":"metric"},
+    {"form":"span","source":"vibelang-zig/spans.vzig","file":"src/telemetry.zig","start":519,"lines":16}
+  ]
+}

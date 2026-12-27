@@ -1,0 +1,16 @@
+span header_check false
+span state_replay false
+span tx_decode false
+span sig_recovery false
+span system_calls_pre false
+span tx_validate false
+span evm_exec false
+span host_state true
+span withdrawals false
+span system_calls_post false
+span prune_empty false
+span txs_root false
+span receipts_root false
+span storage_roots false
+span state_root false
+span persist false
