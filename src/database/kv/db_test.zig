@@ -415,3 +415,90 @@ test "kv store refuses a second open and leaves the owner's files alone" {
     try std.testing.expect(try db.contains("after"));
     try std.testing.expectError(error.FileNotFound, tmp.dir.access(in_flight, .{}));
 }
+
+test "recovery keeps the committed prefix at every byte cut and excludes a competing writer" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmpPath(allocator, &tmp);
+    defer allocator.free(path);
+    const alias = try std.fs.path.join(allocator, &.{ path, "." });
+    defer allocator.free(alias);
+    const keys = [_][]const u8{ "a", "bb", "ccc", "dddd" };
+    var ends: [keys.len]usize = undefined;
+    {
+        var db = try db_mod.Db.open(allocator, path, small);
+        defer db.deinit();
+        for (keys, 0..) |key, i| {
+            var batch = write_batch.WriteBatch{};
+            defer batch.deinit(allocator);
+            try batch.put(allocator, key, "value");
+            if (i > 0) try batch.delete(allocator, keys[i - 1]);
+            try db.write(&batch);
+            ends[i] = @intCast(db.wal_len);
+        }
+    }
+    const wal = try tmp.dir.readFileAlloc(allocator, db_mod.wal_name, 1 << 20);
+    defer allocator.free(wal);
+    try std.testing.expectEqual(wal.len, ends[keys.len - 1]);
+    for (0..wal.len + 1) |cut| {
+        try tmp.dir.writeFile(.{ .sub_path = db_mod.wal_name, .data = wal[0..cut] });
+        var db = try db_mod.Db.open(allocator, path, small);
+        defer db.deinit();
+        var committed: usize = 0;
+        for (ends) |end| {
+            if (end > cut) break;
+            committed += 1;
+        }
+        const kept = if (committed == 0) 0 else ends[committed - 1];
+        try std.testing.expectEqual(@as(u64, cut - kept), db.recovered_torn_bytes);
+        try std.testing.expectEqual(@as(u64, kept), try db.wal_file.getEndPos());
+        for (keys, 0..) |key, i| {
+            try std.testing.expectEqual(i + 1 == committed, try db.contains(key));
+        }
+        if (cut % 17 == 0) {
+            const scratch = "in-progress.sst.tmp";
+            try tmp.dir.writeFile(.{ .sub_path = scratch, .data = "owned" });
+            try std.testing.expectError(error.DataDirLocked, db_mod.Db.open(allocator, alias, small));
+            try tmp.dir.access(scratch, .{});
+        }
+    }
+}
+
+test "damaged acknowledged payloads never discard a later commit or strand the WAL lock" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmpPath(allocator, &tmp);
+    defer allocator.free(path);
+    const payload = "earlier-acknowledged-batch";
+    {
+        var db = try db_mod.Db.open(allocator, path, small);
+        defer db.deinit();
+        for ([_][]const u8{ payload, "later-commit" }) |key| {
+            var batch = write_batch.WriteBatch{};
+            defer batch.deinit(allocator);
+            try batch.put(allocator, key, "value");
+            try db.write(&batch);
+        }
+    }
+    const wal = try tmp.dir.readFileAlloc(allocator, db_mod.wal_name, 1 << 20);
+    defer allocator.free(wal);
+    const start = std.mem.indexOf(u8, wal, payload) orelse return error.TestMissingRecord;
+    var prng = std.Random.DefaultPrng.init(0xea110e8);
+    for (wal[start..][0..payload.len]) |*byte| {
+        const saved = byte.*;
+        defer byte.* = saved;
+        byte.* ^= @as(u8, 1) << prng.random().int(u3);
+        try tmp.dir.writeFile(.{ .sub_path = db_mod.wal_name, .data = wal });
+        try std.testing.expectError(error.CorruptKvWal, db_mod.Db.open(allocator, path, small));
+        const after = try tmp.dir.readFileAlloc(allocator, db_mod.wal_name, 1 << 20);
+        defer allocator.free(after);
+        try std.testing.expectEqualSlices(u8, wal, after);
+    }
+    try tmp.dir.writeFile(.{ .sub_path = db_mod.wal_name, .data = wal });
+    var recovered = try db_mod.Db.open(allocator, path, small);
+    defer recovered.deinit();
+    try std.testing.expect(try recovered.contains(payload));
+    try std.testing.expect(try recovered.contains("later-commit"));
+}

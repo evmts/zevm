@@ -315,6 +315,12 @@ function flatLsmFullClientSmoke() {
 }
 
 flatLsmFullClientSmoke();
+const storageHistory = require('./storage-history.cjs');
+for (const engine of ['legacy_disk', 'flat_lsm']) {
+  storageHistory.recover(native, engine);
+  storageHistory.exclusion(native, path.resolve(process.argv[2]), engine);
+}
+storageHistory.damagedBatch(native);
 // Exercise the public SDK against the exact addon being qualified.
 require('node:child_process').execFileSync(process.execPath, [path.join(__dirname, 'dev-state-smoke.mjs')], {
   env: { ...process.env, ZEVM_NATIVE_PATH: path.resolve(process.argv[2]) },

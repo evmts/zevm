@@ -2172,6 +2172,114 @@ match. The model begins at dispatcher entry after parameter validation.""",
 ))
 
 
+KV_STORE = "src/database/kv/db.zig"
+
+theorem(Theorem(
+    name="storage_history_refuse_interior_damage",
+    claim="""If a later complete commit survives framed scanning, appending another
+candidate cannot turn interior damage into a recoverable tail. A successful
+truncation removes exactly the suffix beyond the last whole batch.""",
+    notes="""Induction step on the maximum found by lastCommitAfter. Assumes intact
+framing, an already validated prefix, and room for the next sequence. Sequence
+zero represents no commit. Does not model checksum detection or filesystem IO.""",
+    logic="QF_BV",
+    decls=f"""(declare-const seq U64)
+(declare-const seen U64)
+(declare-const candidate U64)
+(declare-const size U64)
+(declare-const keep U64)
+(define-fun latest () U64 (ite (bvugt candidate seen) candidate seen))
+(define-fun refused () Bool (bvugt latest (bvadd seq {w64(1)})))
+(define-fun end () U64 (ite refused size keep))
+(define-fun removed () U64 (bvsub size end))
+(define-fun later ((n U64)) Bool (and (bvugt n seq) (bvuge (bvsub n seq) {w64(2)})))""",
+    hyps=[("tail", "(bvult keep size)"), ("sequence_space", f"(bvult seq {w64((1 << 64)-1)})")],
+    goal=f"""(and (= refused (or (later seen) (later candidate)))
+      (=> refused (and (= removed {w64(0)}) (= end size)))
+      (=> (not refused) (and (bvugt removed {w64(0)}) (bvule removed size)
+          (= (bvadd {zext('removed',64,128)} {zext('keep',64,128)}) {zext('size',64,128)}))))""",
+    sources=src(KV_STORE, "replayWal") + src(DB_WAL, "lastCommitAfter"),
+))
+
+theorem(Theorem(
+    name="storage_history_writer_exclusion",
+    claim="""Starting with zero or one owner, a nonblocking open, failed startup
+or release preserves single ownership. A competing opener cannot enter recovery.
+After the owner releases, the next successful opener owns the store alone.""",
+    notes="""One inductive step for a single shared lock inode. Bits represent
+independent open handles. Assumes OS exclusive locking and alias resolution.
+The same protocol applies separately to the datadir and direct KV writers.""",
+    logic="QF_BV",
+    decls="""(declare-const owners (_ BitVec 8))
+(declare-const actor (_ BitVec 8))
+(declare-const release Bool)
+(declare-const supported Bool)
+(declare-const startup_ok Bool)
+(define-fun at-most-one ((bits (_ BitVec 8))) Bool (= (bvand bits (bvsub bits #x01)) #x00))
+(define-fun free-owner ((bits (_ BitVec 8))) (_ BitVec 8) (bvand bits (bvnot actor)))
+(define-fun enter () Bool (and (not release) supported (= owners #x00)))
+(define-fun during () (_ BitVec 8) (ite enter (bvor owners actor) owners))
+(define-fun after () (_ BitVec 8)
+ (ite (or release (and enter (not startup_ok))) (free-owner during) during))
+(define-fun other () Bool (distinct (free-owner owners) #x00))""",
+    hyps=[("base_or_step", "(at-most-one owners)"), ("one_handle", "(and (at-most-one actor) (distinct actor #x00))")],
+    goal="""(and (at-most-one during) (at-most-one after)
+      (=> other (and (not enter) (= after owners)))
+      (=> (and (not release) (or (not startup_ok) (not supported))) (= after owners))
+      (=> (and release (= owners actor)) (= after #x00))
+      (=> (and (= owners #x00) (not release) supported startup_ok) (= after actor)))""",
+    sources=src(KV_STORE, "open") + src("src/node/datadir_lock.zig", "acquire", "release", "onUnavailable"),
+))
+
+theorem(Theorem(
+    name="storage_history_sync_outcomes",
+    claim="""For every interrupt prefix and terminal status, the POSIX fsync
+fallback attempts at most 64 calls. Only success or an unsupported directory
+operation can return normally. A storage error is never swallowed.""",
+    notes="""Status 0 is SUCCESS, 1 is INVAL and larger values are other
+non-INTR errors. Models raw fsync after obtaining a readable handle. Excludes
+the Darwin fast path and actual durability of the underlying filesystem.""",
+    logic="QF_BV",
+    decls="""(declare-const interrupts (_ BitVec 32))
+(declare-const status (_ BitVec 8))
+(declare-const directory Bool)
+(define-fun exhausted () Bool (bvuge interrupts (_ bv64 32)))
+(define-fun calls () (_ BitVec 32) (ite exhausted (_ bv64 32) (bvadd interrupts (_ bv1 32))))
+(define-fun outcome () (_ BitVec 8) (ite exhausted #xff status))
+(define-fun accepted () Bool (or (= outcome #x00) (and directory (= outcome #x01))))""",
+    hyps=[],
+    goal="""(and (bvugt calls (_ bv0 32)) (bvule calls (_ bv64 32))
+      (= (bvule calls interrupts) exhausted)
+      (=> (or exhausted (bvuge status #x02)) (not accepted))
+      (=> (not exhausted) (and (= outcome status)
+           (= accepted (bvule status (ite directory #x01 #x00))))))""",
+    sources=src("src/database/kv/durable.zig", "fsyncDescriptor", "syncFile", "syncDir")
+            + src("src/database/disk_store.zig", "openWithOptions"),
+))
+
+theorem(Theorem(
+    name="storage_history_read_only_budget",
+    claim="""For any 64 successful calls, each read-only or staged operation
+contributes zero persistence calls. With no disk or an all-read batch the
+persistence budget is zero. Forkchoice promotion remains eligible.""",
+    notes="""One bit per call. Method classification is an input, checked by
+the RPC tests. Models the dispatchMethod persistence branch only.""",
+    logic="QF_BV",
+    decls=f"""(declare-const reads U64)
+(declare-const new_payload U64)
+(declare-const get_payload U64)
+(declare-const promotion U64)
+(declare-const disk Bool)
+(define-fun skip () U64 (bvor reads new_payload get_payload))
+(define-fun writes () U64 (ite disk (bvand (bvnot reads) (bvnot new_payload) (bvnot get_payload)) {w64(0)}))""",
+    hyps=[("promotion_is_mutating", f"(= (bvand promotion skip) {w64(0)})")],
+    goal=f"""(and (= (bvand skip writes) {w64(0)})
+      (= (= writes {w64(0)}) (or (not disk) (= skip (bvnot {w64(0)}))))
+      (=> disk (= (bvand writes promotion) promotion)))""",
+    sources=src("src/rpc/dispatch_wiring.zig", "dispatchMethod", "mutatesCanonicalDiskState", "isReadOnlyMethod"),
+))
+
+
 def clz64_fun(name: str) -> str:
     expr = w64(64)
     for bit in range(64):
