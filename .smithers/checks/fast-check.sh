@@ -20,7 +20,7 @@ if command -v z3 >/dev/null 2>&1; then
 else
   node npm/zevm/scripts/browser-asset-smoke.mjs
 fi
-node --test tools/verify_release.test.mjs tools/audit_report.test.mjs tools/home_projection.test.mjs tools/wiki_sync.test.mjs tools/sandbox_auth.test.mjs tools/generate_llms_txt.test.mjs tools/devx_tools.test.mjs tools/changeset_review/test/changeset_review.test.mjs .smithers/playground/run.test.mjs
+node --test tools/bench_deps_check.test.mjs tools/verify_release.test.mjs tools/audit_report.test.mjs tools/home_projection.test.mjs tools/wiki_sync.test.mjs tools/sandbox_auth.test.mjs tools/generate_llms_txt.test.mjs tools/devx_tools.test.mjs tools/changeset_review/test/changeset_review.test.mjs .smithers/playground/run.test.mjs
 for f in npm/zevm/src/*.js npm/zevm/scripts/*.cjs tools/*.mjs tools/*.js tools/changeset_review/*.mjs tools/changeset_review/lib/*.mjs tools/changeset_review/test/*.mjs; do
   [ -e "$f" ] || continue
   node --check "$f"
