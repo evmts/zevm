@@ -10,6 +10,16 @@ node evals/runner.mjs --self-check
 scripts/smthrs test //evals:check-suite //evals:self-check
 ```
 
+To run one case, use an exact ID from [the suite](suite.jsonl).
+
+```bash
+node evals/runner.mjs --self-check --case zevm-cache-knee
+```
+
+Expect `1/1 passed` and exit code 0. A failed evaluation exits 1. A missing,
+blank, repeated or unknown `--case`, or an empty suite, exits 2 before any
+agent starts or report is written. Omit `--case` to run the full suite.
+
 Run against a live coding agent CLI:
 
 ```bash

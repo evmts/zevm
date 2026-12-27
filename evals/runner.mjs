@@ -9,19 +9,39 @@ import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { parseArgs } from "node:util";
 
-const EVALS_DIR = path.dirname(new URL(import.meta.url).pathname);
+const EVALS_DIR = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(EVALS_DIR, "..");
 
-function parseArgs(argv) {
-  const opts = { selfCheck: false, agentCmd: null, caseFilter: null, output: null };
-  for (let i = 0; i < argv.length; i += 1) {
-    if (argv[i] === "--self-check") opts.selfCheck = true;
-    else if (argv[i] === "--agent-cmd") opts.agentCmd = argv[++i];
-    else if (argv[i] === "--case") opts.caseFilter = argv[++i];
-    else if (argv[i] === "--output") opts.output = argv[++i];
+function usageError(message) {
+  console.error(`error: ${message}`);
+  console.error("Usage: node evals/runner.mjs --self-check | --agent-cmd '<cmd>' [--case <id>] [--output <path>]");
+  process.exit(2);
+}
+
+function options() {
+  let values;
+  try {
+    ({ values } = parseArgs({
+      options: {
+        "self-check": { type: "boolean" },
+        "agent-cmd": { type: "string" },
+        case: { type: "string", multiple: true, default: [] },
+        output: { type: "string" },
+      },
+    }));
+  } catch (error) {
+    usageError(error.message);
   }
-  return opts;
+  const { "self-check": selfCheck, "agent-cmd": agentCmd, case: cases, output } = values;
+  if (selfCheck ? agentCmd !== undefined : !agentCmd?.trim()) {
+    usageError("Choose either --self-check or --agent-cmd.");
+  }
+  if (cases.length > 1) usageError("Pass --case only once.");
+  if (cases.length && !cases[0].trim()) usageError("--case requires a nonblank ID from evals/suite.jsonl.");
+  return { selfCheck, agentCmd, caseFilter: cases[0], output };
 }
 
 function runReference(c, workdir) {
@@ -101,17 +121,17 @@ function runReference(c, workdir) {
 }
 
 function main() {
-  const opts = parseArgs(process.argv.slice(2));
-  if (!opts.selfCheck && !opts.agentCmd) {
-    console.error("Usage: node evals/runner.mjs --self-check | --agent-cmd '<cmd>' [--case <id>] [--output <path>]");
-    process.exit(2);
-  }
-  const suite = fs
+  const opts = options();
+  const cases = fs
     .readFileSync(path.join(EVALS_DIR, "suite.jsonl"), "utf8")
     .split("\n")
-    .filter((l) => l.trim())
-    .map((l) => JSON.parse(l))
-    .filter((c) => !opts.caseFilter || c.id === opts.caseFilter);
+    .filter((line) => line.trim())
+    .map((line) => JSON.parse(line));
+  if (!cases.length) usageError("evals/suite.jsonl is empty. Add a case before running evaluations.");
+  const suite = opts.caseFilter === undefined ? cases : cases.filter((c) => c.id === opts.caseFilter);
+  if (!suite.length) {
+    usageError(`Unknown --case ${JSON.stringify(opts.caseFilter)}. Available IDs: ${cases.map((c) => c.id).join(", ")}`);
+  }
 
   const results = [];
   let passed = 0;
@@ -152,7 +172,7 @@ function main() {
       fs.rmSync(workdir, { recursive: true, force: true });
     }
   }
-  const report = { schema_version: "agent-eval-report.v1", mode: opts.selfCheck ? "self-check" : "agent", passed, total: suite.length, pass_rate: suite.length ? passed / suite.length : 0, results };
+  const report = { schema_version: "agent-eval-report.v1", mode: opts.selfCheck ? "self-check" : "agent", passed, total: suite.length, pass_rate: passed / suite.length, results };
   if (opts.output) {
     fs.mkdirSync(path.dirname(opts.output), { recursive: true });
     fs.writeFileSync(opts.output, JSON.stringify(report, null, 2) + "\n");

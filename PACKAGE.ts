@@ -193,6 +193,7 @@ const factoryToolsTest = S.Shell.Test({
     ".smithers/playground/run.test.mjs",
   ],
   data: [
+    evalsPkg["eval-sources"],
     S.glob("tools/*.mjs"),
     smithersPkg["home-sources"],
     smithersPkg["wiki-sources"],
