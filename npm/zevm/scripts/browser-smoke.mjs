@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import checkHistory from "./rpc-history.cjs";
+import simulationHistory from "./simulation-history.cjs";
 import runtimeHistory from "./runtime-history.cjs";
 import { readFile } from "node:fs/promises";
 import { gzipSync } from "node:zlib";
@@ -32,6 +33,12 @@ function checkImports(module) {
 }
 checkImports(wasm);
 await testBlobTransaction();
+const simulation = await createWasmBackend({ wasm });
+try {
+  simulationHistory(json => simulation.rpc(json));
+} finally {
+  simulation.close();
+}
 const runtimeNode = await createWasmBackend({ wasm });
 try {
   runtimeHistory(json => runtimeNode.rpc(json));

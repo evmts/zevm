@@ -2795,6 +2795,92 @@ No network presets. Default assumed nonzero. Other options valid.""",
 ))
 
 
+theorem(Theorem(
+    name="simulation_history_selected_state",
+    claim="""For every numeric height the unforked in-memory selector rejects
+future heights and selects either the live or the historical state. The
+swap on entry and the deferred swap on exit preserve both state handles,
+including when execution fails after selection.""",
+    notes="""Opaque state identities, canonical history available, runtime lock
+held, successful checkpoint rollback before leave. Does not prove the
+underlying replay or availability of storage at the selected height.""",
+    logic="QF_BV",
+    decls="""(declare-const head U64) (declare-const n U64)
+(declare-const live Word) (declare-const historical Word)
+(define-fun rejected () Bool (bvugt n head))
+(define-fun past () Bool (and (not rejected) (distinct n head)))
+(define-fun active () Word (ite past historical live))
+(define-fun saved () Word (ite past live historical))
+(define-fun restored () Word (ite past saved active))
+(define-fun cached () Word (ite past active saved))""",
+    hyps=[],
+    goal="""(and (= rejected (not (bvule n head))) (= past (bvult n head))
+  (=> (bvult n head) (= active historical)) (=> (= n head) (= active live))
+  (= restored live) (= cached historical))""",
+    sources=src("src/rpc/parse.zig", "resolveTrustedBlockSelector")
+            + src(RUNTIME, "readStateAtBlock")
+            + src("src/rpc/handlers/simulation.zig", "SelectedState.enter", "SelectedState.leave"),
+))
+
+
+theorem(Theorem(
+    name="simulation_history_method_precedence",
+    claim="""On a transport without a subscription client, subscriptions and
+unrecognized debug_trace extensions return method-not-found independently
+of parameter validity. Existing trace methods continue to validation.""",
+    notes="""One dispatch step with string membership abstracted to flags.
+The supported class includes traceCall and the historical trace methods.
+The validated branch models recognized methods with a handler installed.""",
+    logic="QF_BV",
+    decls="""(declare-const subscription Bool) (declare-const tracePrefix Bool)
+(declare-const traceCall Bool) (declare-const historical Bool)
+(declare-const paramsOk Bool)
+(define-fun deferred () Bool (and tracePrefix (not traceCall) (not historical)))
+(define-fun status ((valid Bool)) (_ BitVec 16)
+ (ite subscription (_ bv32601 16)
+  (ite deferred (_ bv32601 16) (ite valid #x0000 (_ bv32602 16)))))""",
+    hyps=[("distinct namespaces", "(not (and subscription tracePrefix))"),
+          ("trace membership", "(=> (or traceCall historical) tracePrefix)"),
+          ("scope", "(or subscription tracePrefix)")],
+    goal="""(and (= (= (status paramsOk) (_ bv32601 16)) (not (or traceCall historical)))
+ (=> (or deferred subscription) (= (status true) (status false)))
+ (=> (or traceCall historical) (and (= (status true) #x0000)
+                                    (= (status false) (_ bv32602 16)))))""",
+    sources=src("src/rpc/dispatcher.zig", "dispatch", "dispatchSubscription", "isSubscriptionMethod",
+                "isDeferredMethod", "validateParamsForMethod"),
+))
+
+
+theorem(Theorem(
+    name="simulation_history_trace_fields",
+    claim="""For any captured struct log, emitting the stack, memory and
+storage fields is independent of the other fields. A final partial memory
+word copies exactly the remaining bytes without passing the source or
+the 32-byte destination. The truncated flag follows the tracer even when
+its capacity is reached exactly.""",
+    notes="""Assumes the tracer supplies slices for requested fields and a
+correct truncation flag. The memory copy models a nonempty iteration
+with a 32-bit length bound, within the trace budget.""",
+    logic="QF_BV",
+    decls="""(declare-const stackOff Bool) (declare-const memory Bool)
+(declare-const slots Bool) (declare-const truncated Bool)
+(declare-const n U64) (declare-const offset U64)
+(define-fun mask () (_ BitVec 4) (bvor (ite stackOff #x0 #x1)
+ (ite memory #x2 #x0) (ite slots #x4 #x0) (ite truncated #x8 #x0)))
+(define-fun left () U64 (bvsub n offset))
+(define-fun size () U64 (ite (bvult left (_ bv32 64)) left (_ bv32 64)))""",
+    hyps=[("length bound", "(bvule n (_ bv4294967295 64))"),
+          ("copy iteration", "(bvult offset n)")],
+    goal="""(and (= (= (bvand mask #x1) #x1) (not stackOff))
+ (= (= (bvand mask #x2) #x2) memory) (= (= (bvand mask #x4) #x4) slots)
+ (= (= (bvand mask #x8) #x8) truncated)
+ (bvule size (_ bv32 64)) (bvugt size (_ bv0 64))
+ (bvule (bvadd offset size) n)
+ (=> (bvult size (_ bv32 64)) (= (bvadd offset size) n)))""",
+    sources=src("src/rpc/handlers/simulation.zig", "handleDebugTraceCall", "TraceResponse.jsonStringify"),
+))
+
+
 def clz64_fun(name: str) -> str:
     expr = w64(64)
     for bit in range(64):
