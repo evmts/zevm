@@ -2280,24 +2280,25 @@ address. Address computation, state rollback and allocations are outside this mo
 
 theorem(Theorem(
     name="rpc_tx_sender_rejection_branch_is_method_scoped",
-    claim="""For the eleven modeled sender errors, only managed and raw submission
+    claim="""For the twelve modeled sender errors, only managed and raw submission
 take the sender-rejection branch instead of falling through to the generic
 error switch. Unrelated failures retain their fallback error code.""",
     notes="""Abstract method codes 0/1 denote managed/raw submission. Reason codes
-1..11 denote transactionRejectionReason cases in source order, 0 denotes no
+1..12 denote transactionRejectionReason cases in source order. Intrinsic gas
+and block gas failures are reasons 3 and 4 respectively. Zero denotes no
 match. The model begins at dispatcher entry after parameter validation.""",
     logic="QF_BV",
     decls=f"""(declare-const method (_ BitVec 8))
 (declare-const reason (_ BitVec 8))
 (declare-const fallback (_ BitVec 32))
 (define-fun submission () Bool (or (= method #x00) (= method #x01)))
-(define-fun matched () Bool (and (bvuge reason #x01) (bvule reason #x0b)))
+(define-fun matched () Bool (and (bvuge reason #x01) (bvule reason #x0c)))
 (define-fun selected () Bool (and submission matched))
 (define-fun code () (_ BitVec 32) (ite selected {w32(-32000)} fallback))""",
     hyps=[],
-    goal=f"""(and (=> (and (bvult method #x02) (bvult (bvsub reason #x01) #x0b))
+    goal=f"""(and (=> (and (bvult method #x02) (bvult (bvsub reason #x01) #x0c))
                        (and selected (= code {w32(-32000)}) (distinct code {w32(-32603)})))
-      (=> (or (bvuge method #x02) (= reason #x00) (bvugt reason #x0b))
+      (=> (or (bvuge method #x02) (= reason #x00) (bvugt reason #x0c))
           (and (not selected) (= code fallback))))""",
     sources=src("src/rpc/dispatcher.zig", "mapDispatchError", "isTransactionSubmission", "transactionRejectionReason"),
 ))

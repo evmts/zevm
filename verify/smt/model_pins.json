@@ -167,7 +167,7 @@
   "src/rpc/dispatcher.zig::isSubscriptionMethod": "bcb3a091114d73cb",
   "src/rpc/dispatcher.zig::isTransactionSubmission": "d3e57c5ec28fd39e",
   "src/rpc/dispatcher.zig::mapDispatchError": "077907271924a017",
-  "src/rpc/dispatcher.zig::transactionRejectionReason": "59d6aa4e02e846e2",
+  "src/rpc/dispatcher.zig::transactionRejectionReason": "f3bbde772e3e4300",
   "src/rpc/dispatcher.zig::validateParamsForMethod": "8a2e01b9dd2cf1d7",
   "src/rpc/handlers/eth_read.zig::handleEthGetTransactionCount": "ba75ebbae0df7602",
   "src/rpc/handlers/eth_read.zig::resolveFeeHistoryRange": "f039bac6ef2d3ca5",
