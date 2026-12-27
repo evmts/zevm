@@ -75,6 +75,19 @@ jobs:
           "$RUNNER_TEMP/bitwuzla/Bitwuzla-Linux-x86_64-static/bin/bitwuzla" --version
           "$RUNNER_TEMP/z3/z3-${Z3_VER}-x64-glibc-2.39/bin/z3" --version
 
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+
+      - name: Verify worker redirects, lazy WASM loading, packed client options and benchmark reachability
+        run: |
+          set -euo pipefail
+          z3 --version
+          node cloudflare/zevm-docs-worker/test/prove-redirects.js
+          node npm/zevm/scripts/browser-asset-smoke.mjs --prove
+          node npm/zevm/scripts/full-client-consumer.mjs --runtime-only
+          node --test tools/bench_deps_check.test.mjs
+
       - name: Suite fails closed on a mutated pin, source body, or proof file
         run: python3 verify/smt/run_smt_suite.py --self-test
 
