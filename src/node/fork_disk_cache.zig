@@ -1,8 +1,8 @@
 //! Persistent on-disk cache for immutable fork upstream reads.
 //!
-//! A fork pinned to upstream block `N` reads accounts, code, storage, and the
-//! fork block header at that block. Those answers never change, so a node with
-//! `fork_cache_dir` stores them as content-keyed files:
+//! A strict fork includes its hash in the header and state request params.
+//! Number-only forks retain their legacy keys and can go stale after a reorg.
+//! A node with `fork_cache_dir` stores responses as content-keyed files:
 //!
 //!   <dir>/endpoints/<sha256(url)>/<chainId>/<blockNumber>/<method>/<sha256(method, params)>.json
 //!   <dir>/endpoints/<sha256(url)>.chainid
@@ -16,6 +16,7 @@ const builtin = @import("builtin");
 const std = @import("std");
 const platform_mod = @import("../platform/root.zig");
 const log = @import("../log.zig");
+const fork_header = @import("fork_header.zig");
 
 /// Upper bound for one cached payload; matches the fork RPC response bound.
 pub const max_entry_bytes: usize = 64 * 1024 * 1024;
@@ -37,9 +38,72 @@ const cacheable_methods = std.StaticStringMap(void).initComptime(.{
     .{ "eth_getStorageAt", {} },
     .{ "eth_getTransactionCount", {} },
     .{ "eth_getBlockByNumber", {} },
+    .{ "eth_getBlockByHash", {} },
 });
 
 const mutable_tags = [_][]const u8{ "\"latest\"", "\"pending\"", "\"safe\"", "\"finalized\"" };
+
+/// Check the shape and identity of the requested state before the trusted
+/// fork backend or the disk cache accepts it. This does not verify trie proofs.
+pub const StateRead = struct {
+    address: [20]u8,
+    slot: ?u256,
+
+    fn hex(value: std.json.Value) ![]const u8 {
+        if (value != .string or !std.mem.startsWith(u8, value.string, "0x")) return error.InvalidForkPayload;
+        const digits = value.string[2..];
+        for (digits) |byte| if (!std.ascii.isHex(byte)) return error.InvalidForkPayload;
+        return digits;
+    }
+
+    fn quantity(comptime T: type, value: std.json.Value) !T {
+        const digits = try hex(value);
+        if (digits.len == 0 or digits.len > @bitSizeOf(T) / 4) return error.InvalidForkPayload;
+        return std.fmt.parseInt(T, digits, 16) catch error.InvalidForkPayload;
+    }
+
+    fn validate(self: StateRead, allocator: std.mem.Allocator, method: []const u8, payload: []const u8) !void {
+        const parsed = std.json.parseFromSlice(std.json.Value, allocator, payload, .{}) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => return error.InvalidForkPayload,
+        };
+        defer parsed.deinit();
+        const value = parsed.value;
+        if (std.mem.eql(u8, method, "eth_getCode")) {
+            if ((try hex(value)).len % 2 != 0) return error.InvalidForkPayload;
+            return;
+        }
+        if (!std.mem.eql(u8, method, "eth_getProof")) {
+            if (std.mem.eql(u8, method, "eth_getTransactionCount")) {
+                _ = try quantity(u64, value);
+            } else {
+                _ = try quantity(u256, value);
+            }
+            return;
+        }
+        if (value != .object) return error.InvalidForkPayload;
+        const account = value.object;
+        _ = try quantity(u64, account.get("nonce") orelse return error.InvalidForkPayload);
+        _ = try quantity(u256, account.get("balance") orelse return error.InvalidForkPayload);
+        if (account.get("address")) |address| {
+            const expected = std.fmt.bytesToHex(self.address, .lower);
+            if (!std.ascii.eqlIgnoreCase(try hex(address), &expected)) return error.InvalidForkPayload;
+        }
+        for ([_][]const u8{ "codeHash", "storageHash", "storageRoot" }) |name| {
+            if (account.get(name)) |hash| {
+                if ((try hex(hash)).len != 64) return error.InvalidForkPayload;
+            }
+        }
+        const slot = self.slot orelse return;
+        const proof = account.get("storageProof") orelse return error.InvalidForkPayload;
+        if (proof != .array or proof.array.items.len != 1) return error.InvalidForkPayload;
+        const entry = proof.array.items[0];
+        if (entry != .object) return error.InvalidForkPayload;
+        const key = try quantity(u256, entry.object.get("key") orelse return error.InvalidForkPayload);
+        if (key != slot) return error.InvalidForkPayload;
+        _ = try quantity(u256, entry.object.get("value") orelse return error.InvalidForkPayload);
+    }
+};
 
 /// Wraps an upstream resolver with the disk cache for one pinned fork block.
 /// Build it on the stack per batch of fork reads; it owns no memory.
@@ -47,8 +111,10 @@ pub const CachingResolver = struct {
     inner: Resolver,
     dir: []const u8,
     url: []const u8,
-    block_number: u64,
+    /// Hash-only startup can cache the header before its height is known.
+    block_number: ?u64,
     chain_id: ?u64 = null,
+    expected: ?StateRead = null,
 
     pub fn resolver(self: *CachingResolver) Resolver {
         return .{ .context = self, .resolve = resolveCached };
@@ -60,29 +126,48 @@ pub const CachingResolver = struct {
         request: platform_mod.RpcRequest,
     ) anyerror![]u8 {
         const self: *CachingResolver = @ptrCast(@alignCast(context orelse return error.ForkResolverUnavailable));
-        std.debug.assert(self.dir.len > 0);
         if (comptime builtin.target.cpu.arch == .wasm32) return self.forward(allocator, request);
-        if (!isCacheable(request)) return self.forward(allocator, request);
+        if (self.dir.len == 0 or !isCacheable(request)) return self.forward(allocator, request);
         const chain_id = self.resolveChainId(allocator) catch |err| {
             if (err == error.OutOfMemory) return err;
             log.debug(.fork, "fork_cache_chain_id_unavailable error={s}", .{@errorName(err)});
             return self.forward(allocator, request);
         };
         var path_buffer: [std.fs.max_path_bytes]u8 = undefined;
-        const path = entryPath(&path_buffer, self.dir, self.url, chain_id, self.block_number, request) catch |err| {
+        // Hash-only startup discovers the height after fetching the header.
+        // Pinning that height on reset must not change the header cache key.
+        const block = if (std.mem.eql(u8, request.method, "eth_getBlockByHash")) null else self.block_number;
+        const path = entryPath(&path_buffer, self.dir, self.url, chain_id, block, request) catch |err| {
             log.debug(.fork, "fork_cache_path_unavailable error={s}", .{@errorName(err)});
             return self.forward(allocator, request);
         };
-        if (try readEntry(allocator, path)) |payload| return payload;
+        cached: {
+            const stored = (try readEntry(allocator, path)) orelse break :cached;
+            if (self.expected) |expected| {
+                expected.validate(allocator, request.method, stored) catch |err| {
+                    allocator.free(stored);
+                    if (err == error.OutOfMemory) return err;
+                    break :cached;
+                };
+            }
+            return stored;
+        }
         const payload = try self.forward(allocator, request);
-        if (isStorablePayload(payload)) writeEntry(path, payload) catch |err| {
+        if (isStorablePayload(allocator, request, payload, self.block_number)) writeEntry(path, payload) catch |err| {
             log.warn(.fork, "fork_cache_write_failed error={s}", .{@errorName(err)});
         };
         return payload;
     }
 
     fn forward(self: *CachingResolver, allocator: std.mem.Allocator, request: platform_mod.RpcRequest) ![]u8 {
-        return self.inner.resolve(self.inner.context, allocator, request);
+        const payload = try self.inner.resolve(self.inner.context, allocator, request);
+        errdefer allocator.free(payload);
+        if (self.expected) |expected| {
+            if (!std.mem.eql(u8, request.method, "eth_chainId")) {
+                try expected.validate(allocator, request.method, payload);
+            }
+        }
+        return payload;
     }
 
     fn resolveChainId(self: *CachingResolver, allocator: std.mem.Allocator) !u64 {
@@ -118,9 +203,24 @@ pub fn isCacheable(request: platform_mod.RpcRequest) bool {
     return true;
 }
 
-fn isStorablePayload(payload: []const u8) bool {
+fn isStorablePayload(
+    allocator: std.mem.Allocator,
+    request: platform_mod.RpcRequest,
+    payload: []const u8,
+    expected_number: ?u64,
+) bool {
     const trimmed = std.mem.trim(u8, payload, " \t\r\n");
-    return trimmed.len > 0 and !std.mem.eql(u8, trimmed, "null");
+    if (trimmed.len == 0 or std.mem.eql(u8, trimmed, "null")) return false;
+    if (!std.mem.eql(u8, request.method, "eth_getBlockByHash")) return true;
+    // A bad upstream header must not poison a later retry or offline reopen.
+    const header = fork_header.parseBlockJson(allocator, payload) catch return false;
+    defer header.deinit(allocator);
+    if (expected_number) |number| {
+        if (number != header.block.number) return false;
+    }
+    var buffer: [80]u8 = undefined;
+    const params = fork_header.byHashParams(&buffer, header.hash) catch return false;
+    return std.mem.eql(u8, params, request.params_json);
 }
 
 fn entryPath(
@@ -128,7 +228,7 @@ fn entryPath(
     dir: []const u8,
     url: []const u8,
     chain_id: u64,
-    block_number: u64,
+    block_number: ?u64,
     request: platform_mod.RpcRequest,
 ) ![]const u8 {
     var hasher = std.crypto.hash.sha2.Sha256.init(.{});
@@ -137,11 +237,13 @@ fn entryPath(
     hasher.update(request.params_json);
     const key = std.fmt.bytesToHex(hasher.finalResult(), .lower);
     const url_hash = endpointDigest(url);
-    return std.fmt.bufPrint(buffer, "{s}/endpoints/{s}/{d}/{d}/{s}/{s}.json", .{
+    var height_buffer: [20]u8 = undefined;
+    const height = if (block_number) |n| try std.fmt.bufPrint(&height_buffer, "{d}", .{n}) else "by-hash";
+    return std.fmt.bufPrint(buffer, "{s}/endpoints/{s}/{d}/{s}/{s}/{s}.json", .{
         dir,
         &url_hash,
         chain_id,
-        block_number,
+        height,
         request.method,
         &key,
     });

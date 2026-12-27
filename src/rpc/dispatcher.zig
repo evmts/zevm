@@ -31,6 +31,7 @@ pub const RuntimeErrorCode = struct {
     pub const LIGHT_NOT_READY: i32 = -32011;
     pub const PROOF_VERIFY_FAILED: i32 = -32014;
     pub const MALFORMED_PROOF: i32 = -32015;
+    pub const FORK_BLOCK_UNAVAILABLE: i32 = -32016;
     pub const ENGINE_UNKNOWN_PAYLOAD: i32 = -38001;
     pub const ENGINE_INVALID_FORKCHOICE_STATE: i32 = -38002;
     pub const ENGINE_INVALID_PAYLOAD_ATTRIBUTES: i32 = -38003;
@@ -191,6 +192,11 @@ fn mapDispatchError(request: jsonrpc.envelope.RequestEnvelope, err: anyerror) js
     return switch (err) {
         error.MethodNotFound => jsonrpc.envelope.ResponseEnvelope.makeError(request.id, jsonrpc.envelope.ErrorCode.METHOD_NOT_FOUND, "Method not found"),
         error.InvalidParams => jsonrpc.envelope.ResponseEnvelope.makeError(request.id, jsonrpc.envelope.ErrorCode.INVALID_PARAMS, "Invalid params"),
+        error.ForkBlockUnavailable => jsonrpc.envelope.ResponseEnvelope.makeError(
+            request.id,
+            RuntimeErrorCode.FORK_BLOCK_UNAVAILABLE,
+            "ForkBlockUnavailable",
+        ),
         error.TransactionGasLimitExceeded => jsonrpc.envelope.ResponseEnvelope.makeError(request.id, -32000, "transaction gas limit exceeds Osaka cap (16777216)"),
         error.BuildBlockFailed => jsonrpc.envelope.ResponseEnvelope.makeError(request.id, RuntimeErrorCode.BUILD_BLOCK_FAILED, "Block building failed"),
         error.ExecutionFailed => blk: {

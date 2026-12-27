@@ -2,8 +2,7 @@
 //!
 //! A fork pinned at upstream block `N` starts its local chain at height `N`
 //! so `eth_blockNumber`, `NUMBER`, and `TIMESTAMP` match the upstream chain.
-//! The canonical upstream header is fetched
-//! lazily with `eth_getBlockByNumber` on the first upstream-facing request.
+//! The header is fetched lazily by number or, for strict replay, by hash.
 
 const std = @import("std");
 const primitives = @import("primitives");
@@ -38,7 +37,30 @@ pub fn requestParams(buffer: []u8, block_number: ?u64) ![]const u8 {
     return std.fmt.bufPrint(buffer, "[\"latest\",false]", .{});
 }
 
-/// Parses the JSON-RPC `result` of `eth_getBlockByNumber`.
+pub fn byHashParams(buffer: []u8, hash: [32]u8) ![]const u8 {
+    return std.fmt.bufPrint(buffer, "[\"0x{x}\",false]", .{&hash});
+}
+
+/// A historical replay can keep reading a displaced block if the upstream
+/// retains it. Requiring canonicality would reject that valid replay.
+pub fn hashSelector(buffer: []u8, hash: [32]u8) ![]const u8 {
+    return std.fmt.bufPrint(buffer, "{{\"blockHash\":\"0x{x}\",\"requireCanonical\":false}}", .{&hash});
+}
+
+/// Voltaire's backend emits quoted tags. Build the object form from the
+/// typed request before it reaches either the disk cache or the transport.
+pub fn hashReadParams(buffer: []u8, request: anytype, selector: []const u8) ![]const u8 {
+    const address = primitives.Address.toHex(request.address);
+    return switch (request.kind) {
+        .code => std.fmt.bufPrint(buffer, "[\"{s}\",{s}]", .{ address, selector }),
+        .account_proof => std.fmt.bufPrint(buffer, "[\"{s}\",[],{s}]", .{ address, selector }),
+        .storage_proof => std.fmt.bufPrint(buffer, "[\"{s}\",[\"0x{x:0>64}\"],{s}]", .{
+            address, request.slot, selector,
+        }),
+    };
+}
+
+/// Parses the JSON-RPC result of a block request.
 pub fn parseBlockJson(allocator: std.mem.Allocator, payload: []const u8) ParseError!Header {
     const parsed = std.json.parseFromSlice(std.json.Value, allocator, payload, .{}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,

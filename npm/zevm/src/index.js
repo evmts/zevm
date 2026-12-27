@@ -187,7 +187,7 @@ const devOptions = new Set(["chain_id", "hardfork", "enable_eip8141", "enable_pq
 /**
  * An isolated native execution node. Call close to release native memory.
  * `config` takes `chainId`, `hardfork`, `postQuantum: { enableEip8141,
- * enablePqPrecompiles }`, `fork: { url, blockNumber }`, and full-client
+ * enablePqPrecompiles }`, `fork: { url, blockNumber, blockHash, cacheDir }`, and full-client
  * persistence options (`datadir`, `storageEngine: 'flat_lsm' | 'legacy_disk'`,
  * `cacheMb`, `historyRetention`, `era1Dir`, `genesisAllocPath`,
  * `allowEngineMethods`); snake_case `zevm_node_create` keys pass through unchanged.

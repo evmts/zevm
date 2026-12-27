@@ -219,8 +219,9 @@ pub const ForkConfig = struct {
     follow: bool = false,
     url: []const u8,
     block_number: ?u64 = null,
-    /// Directory for the persistent fork read cache. Active only while
-    /// `block_number` pins the fork; see `fork_disk_cache.zig`.
+    /// Opt into strict replay of this block, even if it has since been displaced.
+    block_hash: ?[32]u8 = null,
+    /// Directory for the persistent fork read cache. Requires a height or hash.
     cache_dir: ?[]const u8 = null,
 };
 
@@ -253,6 +254,7 @@ pub const NodeConfig = struct {
     post_quantum: post_quantum.PostQuantumConfig = .{},
     fork_url: ?[]const u8 = null,
     fork_block_number: ?u64 = null,
+    fork_block_hash: ?[32]u8 = null,
     /// Persistent cache directory for pinned fork reads (`forking.cacheDir`).
     fork_cache_dir: ?[]const u8 = null,
     fork_rpc_resolver: ?ForkRpcResolver = null,
@@ -1103,6 +1105,9 @@ pub const NodeRuntime = struct {
     /// scalar read methods, so later reads skip the failing call. Cleared
     /// whenever the fork upstream changes.
     fork_proof_unavailable: bool = false,
+    /// A failed strict read may surface as a generic error through the EVM
+    /// host ABI. Preserve its cause for the current locked RPC dispatch.
+    fork_read_unavailable: bool = false,
     /// Height of the local root block. A fork pinned at upstream block `N`
     /// roots the local chain at `N`; non-forked chains root at genesis `0`.
     chain_base_number: u64 = 0,
@@ -1409,7 +1414,7 @@ pub const NodeRuntime = struct {
         if (fork_url != null and !services.hasHttp() and config.fork_rpc_resolver == null) {
             return error.ModeUnsupported;
         }
-        if (config.fork_block_number != null and fork_url == null) {
+        if ((config.fork_block_number != null or config.fork_block_hash != null) and fork_url == null) {
             return error.InvalidForkConfig;
         }
         if (config.coinbase_index >= DEFAULT_DEV_ACCOUNTS.len) {
@@ -1441,6 +1446,7 @@ pub const NodeRuntime = struct {
         const initial_fork_config: ?ForkConfig = if (comptime light_only_build) null else try allocForkConfig(allocator, if (config.mode == .trusted and fork_url != null) .{
             .url = fork_url.?,
             .block_number = config.fork_block_number,
+            .block_hash = config.fork_block_hash,
             .follow = config.fork_follow,
             .cache_dir = config.fork_cache_dir,
         } else null);
@@ -1957,6 +1963,7 @@ pub const NodeRuntime = struct {
     }
 
     fn mineIntervalTick(self: *NodeRuntime, block_time: u64) !void {
+        try self.requireStrictForkHeader();
         if (self.block_timestamp_interval != null) {
             return self.mineBlocksWithTimestampInterval(1, null);
         }
@@ -2578,6 +2585,7 @@ pub const NodeRuntime = struct {
         self.runtime_mutex.lock();
         defer self.runtime_mutex.unlock();
         if (count == 0) return;
+        try self.requireStrictForkHeader();
 
         const had_next_block_timestamp = self.next_block_timestamp != null;
         const first_timestamp = try self.nextBlockTimestamp(self.head_block_timestamp);
@@ -2816,6 +2824,7 @@ pub const NodeRuntime = struct {
     pub fn mineBlocksWithTimestampInterval(self: *NodeRuntime, count: u64, explicit_interval: ?u64) !void {
         const interval = explicit_interval orelse self.block_timestamp_interval orelse return self.mineBlocks(count, 0);
         if (count == 0) return;
+        try self.requireStrictForkHeader();
 
         const had_next_block_timestamp = self.next_block_timestamp != null;
         if (!had_next_block_timestamp) {
@@ -3921,6 +3930,9 @@ pub const NodeRuntime = struct {
     pub fn snapshot(self: *NodeRuntime) !u64 {
         self.runtime_mutex.lock();
         defer self.runtime_mutex.unlock();
+        // A strict snapshot must capture the verified root, not the temporary
+        // chain indexes installed before a hash-only fork learns its height.
+        try self.requireStrictForkHeader();
         // The full node discards its overlay on each committed block. Its
         // canonical disk indexes cannot be restored by a dev checkpoint.
         if (comptime full_node_enabled) {
@@ -4371,9 +4383,17 @@ pub const NodeRuntime = struct {
 
     pub fn reset(self: *NodeRuntime, mode: ResetForkMode) !void {
         if (mode == .replace and self.gpu_shadow != null) return error.GpuRequiresLocalState;
-        if (mode == .replace and !self.platform.hasHttp() and self.fork_rpc_resolver == null) return error.ModeUnsupported;
         self.runtime_mutex.lock();
         defer self.runtime_mutex.unlock();
+        if (mode == .replace) {
+            // Match startup validation before stopping mining or rebuilding
+            // anything that could subsequently be persisted to the datadir.
+            if (self.disk != null) return error.DataDirUnsupportedMode;
+            if (comptime full_node_enabled) {
+                if (self.full != null) return error.DataDirUnsupportedMode;
+            }
+            if (!self.platform.hasHttp() and self.fork_rpc_resolver == null) return error.ModeUnsupported;
+        }
         const restart_interval_on_error = self.interval_task != null;
         self.stopIntervalMiningTimer();
         errdefer if (restart_interval_on_error) {
@@ -4445,6 +4465,7 @@ pub const NodeRuntime = struct {
         self.fork_config = fork_cfg;
 
         // Upstream changed; clear only remote cache while preserving local overlays.
+        if (fork_cfg.block_hash != null and self.fork_header_status == .failed) self.fork_header_status = .pending;
         self.fork_proof_unavailable = false;
         self.state.clearForkCache();
         self.emitForkChanged();
@@ -5816,7 +5837,9 @@ pub const NodeRuntime = struct {
 
         var current = self.fork_config.?;
         const target = snapshot_fork.?;
-        if (current.block_number != target.block_number or !std.mem.eql(u8, current.url, target.url)) {
+        if (current.block_number != target.block_number or !std.meta.eql(current.block_hash, target.block_hash) or
+            !std.mem.eql(u8, current.url, target.url))
+        {
             // The backend pins reads to its own block tag copy; keep it in
             // step with the restored fork block.
             const block_tag: ?[]u8 = if (self.fork_backend) |backend|
@@ -5833,6 +5856,7 @@ pub const NodeRuntime = struct {
             self.allocator.free(current.url);
             current.url = updated_url;
             current.block_number = target.block_number;
+            current.block_hash = target.block_hash;
             self.fork_config = current;
             self.fork_proof_unavailable = false;
             if (block_tag) |tag| {
@@ -5887,11 +5911,26 @@ pub const NodeRuntime = struct {
         cache: *fork_disk_cache.CachingResolver,
     ) ForkRpcResolver {
         const fork_cfg = self.fork_config orelse return upstream;
-        const dir = fork_cfg.cache_dir orelse return upstream;
-        const block_number = fork_cfg.block_number orelse return upstream;
-        if (dir.len == 0) return upstream;
-        cache.* = .{ .inner = upstream, .dir = dir, .url = fork_cfg.url, .block_number = block_number };
+        const dir = fork_cfg.cache_dir orelse "";
+        // Strict reads also use this layer to validate responses in memory.
+        if (fork_cfg.block_hash == null and (dir.len == 0 or fork_cfg.block_number == null)) return upstream;
+        cache.* = .{ .inner = upstream, .dir = dir, .url = fork_cfg.url, .block_number = fork_cfg.block_number };
         return cache.resolver();
+    }
+
+    /// Number-only forks permit a synthetic root offline. A caller that
+    /// pinned a hash must never observe that root or read state on top of it.
+    pub fn requireForkHeader(self: *NodeRuntime) !void {
+        self.hydrateForkHeader();
+        const cfg = self.fork_config orelse return;
+        if (cfg.block_hash != null and self.fork_header_status != .hydrated) return error.ForkBlockUnavailable;
+    }
+
+    /// Direct runtime calls and interval mining can bypass RPC dispatch.
+    /// Leave number-only forks lazy for callers using the offline dev root.
+    fn requireStrictForkHeader(self: *NodeRuntime) !void {
+        const cfg = self.fork_config orelse return;
+        if (cfg.block_hash != null) try self.requireForkHeader();
     }
 
     /// Fetches the upstream fork block header once per fork activation and
@@ -5918,16 +5957,22 @@ pub const NodeRuntime = struct {
         const fork_cfg = self.fork_config orelse return error.ForkNotEnabled;
         var cache: fork_disk_cache.CachingResolver = undefined;
         const resolver = self.cachedForkResolver(try self.upstreamForkResolver(), &cache);
-        var params_buffer: [64]u8 = undefined;
-        const params = try fork_header.requestParams(&params_buffer, fork_cfg.block_number);
+        var params_buffer: [80]u8 = undefined;
+        const params = if (fork_cfg.block_hash) |hash|
+            try fork_header.byHashParams(&params_buffer, hash)
+        else
+            try fork_header.requestParams(&params_buffer, fork_cfg.block_number);
         const payload = try resolver.resolve(resolver.context, self.allocator, .{
             .url = fork_cfg.url,
-            .method = "eth_getBlockByNumber",
+            .method = if (fork_cfg.block_hash != null) "eth_getBlockByHash" else "eth_getBlockByNumber",
             .params_json = params,
         });
         defer self.allocator.free(payload);
         const header = try fork_header.parseBlockJson(self.allocator, payload);
         defer header.deinit(self.allocator);
+        if (fork_cfg.block_hash) |hash| {
+            if (!std.mem.eql(u8, &hash, &header.hash)) return error.InvalidForkHeader;
+        }
         const backend = self.fork_backend orelse return error.ForkNotEnabled;
         const tag = if (fork_cfg.block_number) |pinned| blk: {
             if (pinned != header.block.number) return error.InvalidForkHeader;
@@ -5967,13 +6012,23 @@ pub const NodeRuntime = struct {
     }
 
     fn serviceForkRequests(self: *NodeRuntime) !void {
+        const fork_cfg = self.fork_config orelse return error.ForkNotEnabled;
+        try self.requireStrictForkHeader();
         var cache: fork_disk_cache.CachingResolver = undefined;
         const resolver = self.cachedForkResolver(try self.upstreamForkResolver(), &cache);
         const backend = self.fork_backend orelse return error.ForkNotEnabled;
-        const fork_cfg = self.fork_config orelse return error.ForkNotEnabled;
+        var selector_buffer: [128]u8 = undefined;
+        const selector = if (fork_cfg.block_hash) |hash|
+            try fork_header.hashSelector(&selector_buffer, hash)
+        else
+            try std.fmt.bufPrint(&selector_buffer, "\"{s}\"", .{backend.block_tag});
 
         while (backend.nextRequest()) |request| {
-            const response_payload = self.resolveForkRequest(resolver, fork_cfg.url, request) catch |err| {
+            if (fork_cfg.block_hash != null) cache.expected = .{
+                .address = request.address.bytes,
+                .slot = if (request.kind == .storage_proof) request.slot else null,
+            };
+            const response_payload = self.resolveForkRequest(resolver, fork_cfg, request, selector) catch |err| {
                 // Release the backend's pending entry. Otherwise the request is
                 // never re-queued and every later read of this key fails.
                 backend.continueRequest(request.id, "null") catch |release_err| {
@@ -5982,15 +6037,22 @@ pub const NodeRuntime = struct {
                         @errorName(release_err),
                     });
                 };
-                return err;
+                return self.forkReadError(fork_cfg, err);
             };
             defer self.allocator.free(response_payload);
 
             backend.continueRequest(request.id, response_payload) catch |err| {
                 log.warn(.fork, "fork upstream response rejected kind={s} error={s}", .{ @tagName(request.kind), @errorName(err) });
-                return err;
+                return self.forkReadError(fork_cfg, err);
             };
         }
+    }
+
+    fn forkReadError(self: *NodeRuntime, cfg: ForkConfig, err: anyerror) anyerror {
+        // ModeUnsupported also signals a pending browser fetch.
+        if (cfg.block_hash == null or err == error.ModeUnsupported or err == error.OutOfMemory) return err;
+        self.fork_read_unavailable = true;
+        return error.ForkBlockUnavailable;
     }
 
     /// Resolve one fork backend request to the JSON payload the backend expects.
@@ -5999,8 +6061,9 @@ pub const NodeRuntime = struct {
     fn resolveForkRequest(
         self: *NodeRuntime,
         resolver: ForkRpcResolver,
-        url: []const u8,
+        fork: ForkConfig,
         request: anytype,
+        selector: []const u8,
     ) ![]u8 {
         const method_name: []const u8 = switch (request.kind) {
             .code => "eth_getCode",
@@ -6009,10 +6072,15 @@ pub const NodeRuntime = struct {
         const is_proof = request.kind != .code;
 
         if (!(is_proof and self.fork_proof_unavailable)) {
+            var params_buffer: [256]u8 = undefined;
+            const params = if (fork.block_hash != null)
+                try fork_header.hashReadParams(&params_buffer, request, selector)
+            else
+                request.params_json;
             if (resolver.resolve(resolver.context, self.allocator, .{
-                .url = url,
+                .url = fork.url,
                 .method = method_name,
-                .params_json = request.params_json,
+                .params_json = params,
             })) |payload| {
                 return payload;
             } else |err| {
@@ -6023,11 +6091,11 @@ pub const NodeRuntime = struct {
                     return err;
                 }
                 log.warn(.fork, "fork upstream request failed method={s} error={s}", .{ method_name, @errorName(err) });
-                if (!is_proof or err == error.OutOfMemory) return err;
+                if (!is_proof or err == error.OutOfMemory or err == error.InvalidForkPayload) return err;
             }
         }
 
-        const payload = forkProofFromScalarReads(self.allocator, resolver, url, request) catch |err| {
+        const payload = forkProofFromScalarReads(self.allocator, resolver, fork.url, request, selector) catch |err| {
             if (err == error.ModeUnsupported) {
                 log.debug(.fork, "fork upstream scalar fallback deferred", .{});
             } else {
@@ -7883,6 +7951,7 @@ pub fn isValidForkCacheDir(dir: []const u8) bool {
 fn allocForkConfig(allocator: std.mem.Allocator, fork: ?ForkConfig) !?ForkConfig {
     if (fork) |value| {
         try validateForkUrl(value.url);
+        if (value.block_hash != null and value.follow) return error.InvalidForkConfig;
         if (value.cache_dir) |dir| {
             if (!isValidForkCacheDir(dir)) return error.InvalidForkCacheDir;
         }
@@ -7891,6 +7960,7 @@ fn allocForkConfig(allocator: std.mem.Allocator, fork: ?ForkConfig) !?ForkConfig
         return .{
             .url = url,
             .block_number = value.block_number,
+            .block_hash = value.block_hash,
             .follow = value.follow,
             .cache_dir = if (value.cache_dir) |dir| try allocator.dupe(u8, dir) else null,
         };
@@ -7941,21 +8011,10 @@ fn forkProofFromScalarReads(
     resolver: ForkRpcResolver,
     url: []const u8,
     request: anytype,
+    selector: []const u8,
 ) ![]u8 {
-    // The backend encodes proof params as [address, slots, blockTag].
-    const parsed = try std.json.parseFromSlice(std.json.Value, allocator, request.params_json, .{});
-    defer parsed.deinit();
-    if (parsed.value != .array or parsed.value.array.items.len != 3) return error.InvalidForkRequest;
-    const address = switch (parsed.value.array.items[0]) {
-        .string => |text| text,
-        else => return error.InvalidForkRequest,
-    };
-    const block_tag = switch (parsed.value.array.items[2]) {
-        .string => |text| text,
-        else => return error.InvalidForkRequest,
-    };
-
-    const account_params = try std.fmt.allocPrint(allocator, "[\"{s}\",\"{s}\"]", .{ address, block_tag });
+    const address = primitives.Address.toHex(request.address);
+    const account_params = try std.fmt.allocPrint(allocator, "[\"{s}\",{s}]", .{ address, selector });
     defer allocator.free(account_params);
 
     const balance = try forkScalarQuantity(u256, allocator, resolver, url, "eth_getBalance", account_params);
@@ -7985,7 +8044,9 @@ fn forkProofFromScalarReads(
         );
     }
 
-    const storage_params = try std.fmt.allocPrint(allocator, "[\"{s}\",\"0x{x}\",\"{s}\"]", .{ address, request.slot, block_tag });
+    const storage_params = try std.fmt.allocPrint(allocator, "[\"{s}\",\"0x{x}\",{s}]", .{
+        address, request.slot, selector,
+    });
     defer allocator.free(storage_params);
     const storage_value = try forkScalarQuantity(u256, allocator, resolver, url, "eth_getStorageAt", storage_params);
 

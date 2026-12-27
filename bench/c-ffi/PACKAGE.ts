@@ -192,6 +192,7 @@ const suite = benchSuite({
     "src/rpc/handlers/full_chain_fallback.zig",
     "src/rpc/handlers/prestate_trace.zig",
     "src/rpc/handlers/simulation.zig",
+    "src/rpc/handlers/simulation_inspection.zig",
     "src/rpc/handlers/struct_trace.zig",
     "src/rpc/handlers/trace_call.zig",
     "src/rpc/handlers/tx_submission.zig",

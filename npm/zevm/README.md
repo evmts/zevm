@@ -38,6 +38,22 @@ Use non-negative safe integers for `fork.blockNumber` and `historyRetention`, or
 
 The loader prefers an explicitly configured `ZEVM_NATIVE_PATH`, then a matching platform package, then the locally built addon. It rejects addons without execution bindings. The existing `LightClient` wrapper remains available independently.
 
+## Inspect one simulation
+
+A trusted node accepts `zevmTrace: true` on the options object passed to `eth_simulateV1`. Use a single block with a single call. The opt-in field `zevmEvaluator` identifies the actual execution path, including transfer shortcuts, even when the path has no inspector. When the selected evaluator supports inline inspection, the call result contains `zevmInspection.callTrace` and `zevmInspection.stateDiff`. The prestate includes request overrides. The poststate is captured before end-of-block operations. The simulation still rolls back.
+
+This optional field is absent for bundles, unsupported evaluators, shortcuts and exhausted trace budgets. Enabling inspection preserves evaluator selection. A separate `debug_traceCall` can observe a different block, even when both calls return empty bytes.
+
+`gasUsed` is the charged gas included in the receipt. `maxUsedGas` records consumption before refunds. Neither field guarantees every internal call will succeed if that value becomes the gas limit.
+
+From a checkout with a matching built addon and reactor, check activation boundaries, transfer logs and gas accounting on both runtimes.
+
+```sh
+ZEVM_NATIVE_PATH=/path/to/zevm.node ZEVM_WASM=/path/to/zevm.wasm node npm/zevm/scripts/simulation-activation.mjs
+```
+
+The command exits nonzero on a discrepancy. Use `--control /path/to/node_modules/@evmts/zevm 0.2.0` to record a published baseline separately. A null evaluator is permitted only on the historical control. Each candidate row compares the normal result with an observed call and records the reported evaluator.
+
 ## Save a test setup and branch it in Node.js
 
 Use this when several tests need the same initial accounts. The example saves a balance of 42 wei, changes it to 1 wei on an independent branch and reopens the original setup from disk.
@@ -128,7 +144,34 @@ The loader fetches `zevm.wasm` next to its JavaScript module. Bundlers can resol
 | `hardfork` | Activates every fork through this one at genesis: any fork name through `amsterdam`, or `bogota` / `hegota` (Amsterdam with the EIP-8141 flag on). Unknown names fail creation. Defaults to Cancun. |
 | `postQuantum.enableEip8141` | Overrides the hardfork's EIP-8141 capability flag, which `zevm_nodeInfo` reports as `postQuantum.enableEip8141`. The flag does not enable frame transactions yet: ZEVM rejects frame transactions with every setting. |
 | `postQuantum.enablePqPrecompiles` | Exposes the opt-in post-quantum precompiles `0x0203` (NTT) and `0x0204` (LeanSphincs). Defaults to off. |
-| `fork: { url, blockNumber }` | Forks upstream state lazily. `blockNumber` defaults to `latest`. |
+| `fork: { url, blockNumber, blockHash }` | Forks upstream state lazily. Omit both block fields for `latest`. Supply a hash for strict historical replay. |
+
+### Replay one upstream block
+
+Pass the same `fork` object to `new NativeNode({ fork })` or `await createWasmBackend({ fork })`.
+
+```js
+import { NativeNode } from '@evmts/zevm'
+
+export async function replayBalance(url, savedHeader, address) {
+  const fork = { url, blockHash: savedHeader.hash, blockNumber: BigInt(savedHeader.number) }
+  const node = new NativeNode({ fork: { ...fork, cacheDir: './fork-cache' } })
+  try {
+    const raw = await node.rpcAsync(JSON.stringify({
+      jsonrpc: '2.0', id: 1, method: 'eth_getBalance', params: [address, 'latest'],
+    }))
+    return JSON.parse(raw)
+  } finally {
+    node.close()
+  }
+}
+```
+
+`blockHash` is a 32-byte hex string prefixed with `0x`. ZEVM loads the header with `eth_getBlockByHash` and checks the returned hash. If supplied, `blockNumber` must match the returned height. Use a safe integer or bigint for the height. For an existing node, call `anvil_reset` with `[{ forking: { jsonRpcUrl: url, blockHash, blockNumber } }]`. Hash pinning and `follow: true` are incompatible.
+
+The upstream must support [EIP-1898](https://eips.ethereum.org/EIPS/eip-1898) selectors. Proof, balance, nonce, code and storage reads all use `{ blockHash, requireCanonical: false }`, so a retained block can still be replayed after a reorg. This trusts the provider to honor the selector. A missing or mismatched header or an unavailable hash-scoped read returns JSON-RPC error `-32016 ForkBlockUnavailable`. ZEVM never retries by height. Reset the fork to retry a failed header lookup. Number-only forks retain their previous behavior and can mix data across a reorg.
+
+`cacheDir` persists pinned reads on native nodes. The cache key includes the request's hash selector. Reopening the same directory at a different hash cannot reuse those responses. Wasm caches reads in memory for the node's lifetime. The embedded configuration fields are `fork_url`, `fork_block_hash`, `fork_block_number` and, on native nodes, `fork_cache_dir`.
 
 ### Browser forking
 

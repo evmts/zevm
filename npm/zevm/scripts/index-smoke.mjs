@@ -45,6 +45,30 @@ exports.nodeDestroy = () => {};
   assert.throws(() => light(new Uint16Array(32)), /hex string or Uint8Array/);
   assert.throws(() => light(new Uint8ClampedArray(32)), /hex string or Uint8Array/);
 
+  const url = "https://rpc.example/";
+  const blockHash = "0x" + "ab".repeat(32);
+  new sdk.NativeNode({ fork: { url, blockHash, blockNumber: 42n, cacheDir: "cache" } }).close();
+  assert.deepEqual(configs.pop(), {
+    chain_id: 31337, fork_url: url, fork_block_hash: blockHash, fork_block_number: 42, fork_cache_dir: "cache",
+  });
+  for (const bad of [null, 42, "", "0X" + "12".repeat(32), blockHash.slice(0, -1), blockHash + "0"]) {
+    assert.throws(() => new sdk.NativeNode({ fork: { url, blockHash: bad } }), /fork.blockHash/);
+  }
+  assert.throws(() => new sdk.NativeNode({ fork: { url, cacheDir: "bad\0path" } }), /fork.cacheDir/);
+
+  let hashReads = 0;
+  let dirReads = 0;
+  new sdk.NativeNode({ fork: {
+    url,
+    get blockHash() { return ++hashReads === 1 ? blockHash : undefined; },
+    get cacheDir() { return ++dirReads === 1 ? "cache" : undefined; },
+  } }).close();
+  assert.deepEqual(configs.pop(), {
+    chain_id: 31337, fork_url: url, fork_block_hash: blockHash, fork_cache_dir: "cache",
+  });
+  assert.equal(hashReads, 1);
+  assert.equal(dirReads, 1);
+
   const defaults = { storage_engine: "flat_lsm", allow_engine_methods: true };
   const overrides = { storage_engine: "legacy_disk", allow_engine_methods: false };
   for (const [name, options, expected] of [

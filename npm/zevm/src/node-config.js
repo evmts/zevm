@@ -48,6 +48,22 @@ export function nodeConfigJson(options = {}) {
     const url = new URL(fork.url);
     if (!["http:", "https:"].includes(url.protocol)) throw new TypeError("fork.url must be an HTTP(S) URL");
     config.fork_url = url.href;
+    const { blockHash, cacheDir } = fork;
+    if (blockHash !== undefined) config.fork_block_hash = blockHash;
+    if (cacheDir !== undefined) config.fork_cache_dir = cacheDir;
+  }
+  if (config.fork_block_hash !== undefined) {
+    const hash = config.fork_block_hash;
+    if (typeof hash !== "string" || !/^0x[0-9a-fA-F]{64}$/.test(hash)) {
+      throw new TypeError("fork.blockHash must be a 32-byte 0x-prefixed hex string");
+    }
+    if (!config.fork_url) throw new TypeError("fork.blockHash requires an upstream URL");
+  }
+  if (config.fork_cache_dir !== undefined) {
+    const dir = config.fork_cache_dir;
+    if (typeof dir !== "string" || !dir.length || dir.includes("\0")) {
+      throw new TypeError("fork.cacheDir must be a non-empty path without NUL");
+    }
   }
   const height = numericOption(fork?.blockNumber, rest.fork_block_number);
   if (height !== undefined) config.fork_block_number = nonNegativeInteger(height, "fork.blockNumber");
