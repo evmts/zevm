@@ -180,3 +180,20 @@ test("three-node reachability stabilizes in two expansions at the least closed s
   assert.equal(result.status, 0, result.stderr);
   assert.deepEqual(result.stdout.trim().split(/\s+/), ["sat", "unsat"]);
 });
+
+test("a failing benchmark check drains pending stderr diagnostics", (t) => {
+  const { write, run } = fixture(t);
+  write("src/root.zig", 'pub const engine = @import("engine.zig");');
+  write("src/engine.zig", "");
+  write("bench/example/main.zig", "const e = zevm.engine;");
+  write("bench/example/PACKAGE.ts", "const srcs = [];");
+  // Emulate writes queued behind a slow pipe, independent of OS buffer sizes.
+  write("defer.mjs", `
+    const write = process.stderr.write.bind(process.stderr);
+    process.stderr.write = (...args) => {
+      setImmediate(() => write(...args));
+      return true;
+    };
+  `);
+  assert.deepEqual(run(["--import", "./defer.mjs"]).missing, { example: ["src/engine.zig"] });
+});

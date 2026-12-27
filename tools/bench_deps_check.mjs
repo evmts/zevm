@@ -171,6 +171,8 @@ for (const suite of suites) {
 }
 
 if (failures > 0) {
-  process.exit(1);
+  // Let Node drain queued diagnostics when stderr is a pipe.
+  process.exitCode = 1;
+} else {
+  console.log(`bench-deps-check: all ${suites.length} benchmark PACKAGE.ts declarations cover their exact transitive Zig inputs.`);
 }
-console.log(`bench-deps-check: all ${suites.length} benchmark PACKAGE.ts declarations cover their exact transitive Zig inputs.`);
