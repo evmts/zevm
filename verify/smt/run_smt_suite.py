@@ -103,7 +103,19 @@ _TYPE_BRACE_KEYWORDS = ("error", "struct", "union", "enum", "opaque")
 def extract_fn(ref: SourceRef, root: Path = REPO) -> Tuple[int, str]:
     """Return (1-based line, full text) of `fn <name>(` in `ref.path`, signature through body."""
     text = read_source(ref.path, root)
-    m = re.search(r"^[ \t]*(?:pub )?(?:inline )?fn " + re.escape(ref.fn) + r"\(", text, re.M)
+    # Named top-level Zig structs often share method names. For qualified
+    # pins, search only within the chosen struct and reject ambiguous hits.
+    owner, _, method = ref.fn.rpartition(".")
+    fn_pattern = re.compile(r"^[ \t]*(?:pub )?(?:inline )?fn " + re.escape(method) + r"\(", re.M)
+    if owner:
+        decl = re.search(r"^(?:pub )?const " + re.escape(owner) + r"\s*=\s*struct\s*\{", text, re.M)
+        if not decl:
+            raise LookupError(f"{ref.path}: struct `{owner}` not found")
+        stop = _match_close(text, decl.end() - 1, "{", "}")
+        matches = list(fn_pattern.finditer(text, decl.end(), stop))
+        m = matches[0] if len(matches) == 1 else None
+    else:
+        m = fn_pattern.search(text)
     if not m:
         raise LookupError(f"{ref.path}: function `{ref.fn}` not found (model is stale)")
     start = m.start()
@@ -1958,6 +1970,1031 @@ theorem(Theorem(
 ))
 
 
+# Historical RPC regressions. The same boundaries run through the native and
+# browser dispatch paths in npm/zevm/scripts/rpc-history.cjs.
+theorem(Theorem(
+    name="rpc_history_fee_window_is_maximal_and_bounded",
+    claim="""For every selected existing block and nonzero requested u64 count, the
+returned fee window ends at the selected block and contains every available
+requested block subject to the 1024-block work budget, without wrapping.""",
+    logic="QF_BV",
+    decls=f"""(declare-const newest U64)
+(declare-const requested U64)
+(define-fun cap () U64 (ite (bvult requested {w64(1024)}) requested {w64(1024)}))
+(define-fun available () U64 (ite (= newest {w64(-1)}) newest (bvadd newest {w64(1)})))
+(define-fun count () U64 (ite (bvult cap available) cap available))
+(define-fun oldest () U64 (bvsub newest (bvsub count {w64(1)})))""",
+    hyps=[("nonempty request", f"(distinct requested {w64(0)})")],
+    goal=f"""(and (bvugt count {w64(0)}) (bvule count requested) (bvule count {w64(1024)})
+      (or (= oldest {w64(0)}) (= count requested) (= count {w64(1024)}))
+      (= (bvadd {zext('oldest',64,128)} {zext('count',64,128)})
+         (bvadd {zext('newest',64,128)} {w128(1)})))""",
+    sources=src("src/rpc/handlers/eth_read.zig", "resolveFeeHistoryRange"),
+))
+
+theorem(Theorem(
+    name="rpc_history_batch_suppression_and_nested_isolation",
+    claim="""The planner and pipeline omit exactly valid, untagged notifications.
+A nested array is one invalid item regardless of its contents. Extending a
+valid batch by one member never produces more replies than inputs.""",
+    notes="""Abstract JSON kinds after parsing. ID null is present. The transition covers
+one member of a nonempty batch inside the 256-item limit, excluding OOM.""",
+    logic="QF_BV",
+    decls=f"""(declare-const nested Bool)
+(declare-const object Bool)
+(declare-const versionOK Bool)
+(declare-const stringMethod Bool)
+(declare-const present Bool)
+(declare-const validId Bool)
+(declare-const members U64)
+(declare-const replies U64)
+(define-fun plannedObject () Bool (ite nested false object))
+(define-fun plannedSilent () Bool (and plannedObject versionOK stringMethod (not present)))
+(define-fun invalid () Bool (or (not object) (and present (not validId)) (not versionOK) (not stringMethod)))
+(define-fun respond () Bool (ite invalid true present))
+(define-fun delta () U64 (ite respond {w64(1)} {w64(0)}))""",
+    hyps=[("disjoint JSON kinds", "(not (and nested object))"),
+          ("room for one more member", f"(and (bvule replies members) (bvult members {w64(256)}))")],
+    goal=f"""(and (= plannedSilent (not respond))
+      (=> nested (and invalid (not plannedObject) (= delta {w64(1)})))
+      (=> (not present) (= respond (not (and object versionOK stringMethod))))
+      (bvule (bvadd replies delta) (bvadd members {w64(1)})))""",
+    sources=src("src/embedded_node_plan.zig", "planRequest", "planItem")
+          + src("src/rpc/pipeline.zig", "requestMethod", "dispatchObject"),
+))
+
+theorem(Theorem(
+    name="rpc_history_pending_nonce_stops_at_gap_or_max",
+    claim="""Each iteration advances to the first unexamined nonce without wrapping.
+A gap halts without consuming it. If at the u64 ceiling, saturation terminates
+even when the slot is occupied.""",
+    notes="Single-sender loop step assuming a stable pool and exact occupancy lookup.",
+    logic="QF_BV",
+    decls=f"""(declare-const start U64)
+(declare-const current U64)
+(declare-const occupied Bool)
+(define-fun advance () Bool (and occupied (distinct current {w64(-1)})))
+(define-fun after () U64 (ite advance (bvadd current {w64(1)}) current))""",
+    hyps=[("cursor is at or above state nonce", "(bvuge current start)")],
+    goal=f"""(and (bvuge after start)
+      (=> advance (and (bvugt after current)
+          (bvult (bvsub {w64(-1)} after) (bvsub {w64(-1)} current))))
+      (= (= after current) (or (not occupied) (= current {w64(-1)})))
+      (=> (and occupied (bvult current {w64(-1)}))
+          (= {zext('after',64,128)} (bvadd {zext('current',64,128)} {w128(1)}))))""",
+    sources=src("src/txpool.zig", "pendingNonce") + src("src/rpc/handlers/eth_read.zig", "handleEthGetTransactionCount"),
+))
+
+theorem(Theorem(
+    name="rpc_history_quantity_256_shift_preserves_exact_value",
+    claim="""Parsing up to 64 canonical hex digits into u256 cannot truncate the
+next nibble. A shift from a nonzero high nibble must report overflow.""",
+    notes="The loop invariant before each allowed shift is at most 63 previously parsed digits.",
+    logic="QF_BV",
+    decls=f"""(declare-const value Word)
+(declare-const digit (_ BitVec 4))
+(define-fun shifted () Word (bvshl value {w256(4)}))
+(define-fun overflow () Bool (distinct (bvlshr shifted {w256(4)}) value))
+(define-fun parsed () Word (bvor shifted ((_ zero_extend 252) digit)))""",
+    hyps=[],
+    goal=f"""(and (= overflow (bvuge value {w256(1 << 252)}))
+      (=> (not overflow) (= ((_ zero_extend 4) parsed)
+          (bvadd (bvmul ((_ zero_extend 4) value) {bv(16,260)}) ((_ zero_extend 256) digit)))))""",
+    sources=src(RPC_PARSE, "parseQuantityString", "isQuantityHex"),
+))
+
+
+theorem(Theorem(
+    name="rpc_tx_upfront_cost_overflow_iff_unaffordable",
+    claim="""The two checked u256 additions reject exactly when the mathematical
+sum of value and both fee components exceeds the largest possible balance.
+When accepted, comparing the resulting cost to a u256 balance is exact.""",
+    logic="QF_BV",
+    decls=f"""(declare-const amount Word)
+(declare-const gas Word)
+(declare-const blobs Word)
+(declare-const balance Word)
+(define-fun fees () Word (bvadd gas blobs))
+(define-fun cost () Word (bvadd amount fees))
+(define-fun rejected () Bool (or (bvult fees gas) (bvult cost amount)))
+(define-fun exact () (_ BitVec 258)
+  (bvadd {zext('amount',256,258)} (bvadd {zext('gas',256,258)} {zext('blobs',256,258)})))""",
+    hyps=[],
+    goal=f"""(and (= rejected (bvugt exact {bv((1 << 256) - 1,258)}))
+        (= (and (not rejected) (bvuge balance cost)) (bvuge {zext('balance',256,258)} exact)))""",
+    sources=src("src/rpc/handlers/tx_submission.zig", "checkedTotalCost"),
+))
+
+theorem(Theorem(
+    name="rpc_tx_legacy_tag_checked_roundtrip",
+    claim="""The fork-selected legacy envelope tag is admissible on the active
+fork and preserves the parity and, after activation, chain ID. Checked
+arithmetic rejects exactly the protected tags that cannot fit u64.""",
+    notes="This models wire fields only. The signer supplies a valid 27 or 28.",
+    logic="QF_BV",
+    decls=f"""(declare-const chain U64)
+(declare-const parity (_ BitVec 1))
+(declare-const active Bool)
+(define-fun p () U64 ((_ zero_extend 63) parity))
+(define-fun doubled () U64 (bvadd chain chain))
+(define-fun base () U64 (bvadd doubled {w64(35)}))
+(define-fun tag () U64 (ite active (bvadd base p) (bvadd {w64(27)} p)))
+(define-fun overflow () Bool
+  (and active (or (bvult doubled chain) (bvult base doubled) (bvult tag base))))
+(define-fun wide () (_ BitVec 128)
+  (bvadd (bvmul {zext('chain',64,128)} {w128(2)}) (bvadd {w128(35)} {zext('p',64,128)})))
+(define-fun tagged () Bool (bvuge tag {w64(35)}))
+(define-fun original () U64 (bvsub tag (ite tagged {w64(35)} {w64(27)})))""",
+    hyps=[],
+    goal=f"""(and (= overflow (and active (bvugt wide {w128((1 << 64) - 1)})))
+      (=> (not overflow)
+          (and (= active tagged) (= ((_ extract 0 0) original) parity)
+               (ite active (= (bvlshr original {w64(1)}) chain)
+                    (or (= tag {w64(27)}) (= tag {w64(28)}))))))""",
+    sources=src("src/transaction_encoding.zig", "signLegacyTransactionForFork", "eip155V",
+                "legacyRecoveryId", "legacyChainId", "legacyVIsValidForFork"),
+))
+
+theorem(Theorem(
+    name="gas_admission_london_budget_and_fee_bounds",
+    claim="""For any u64 gas limit, block budget, and prior use within that budget, the
+  whole-block and remaining-gas checks together enforce the exact mathematical budget.
+  Dynamic fees pass the price checks exactly when the cap covers both the base and tip.""",
+    notes="Gas and fee comparisons only, with fee validation enabled and a supplied remaining budget.",
+    logic="QF_BV",
+    decls="""(declare-const gas U64) (declare-const budget U64) (declare-const used U64)
+(declare-const base Word) (declare-const cap Word) (declare-const tip Word)
+(define-fun rejected () Bool
+  (or (bvugt gas budget) (bvugt gas (bvsub budget used)) (bvugt tip cap) (bvult cap base)))
+(define-fun total () (_ BitVec 65)
+  (bvadd ((_ zero_extend 1) gas) ((_ zero_extend 1) used)))
+(define-fun needed () Word (ite (bvugt tip base) tip base))""",
+    hyps=[("prior gas fits the block", "(bvule used budget)")],
+    goal="""(= (not rejected) (and (bvule total ((_ zero_extend 1) budget)) (bvuge cap needed)))""",
+    sources=src(TX_PROCESSOR, "processTransactionWithOptions"),
+))
+
+theorem(Theorem(
+    name="gas_admission_osaka_strict_fork_selection",
+    claim="""After resolving each fork to an ordered rank, an explicit schedule controls
+  the transaction gas ceiling. Otherwise reaching Osaka by either configured fork or
+  mainnet timestamp suffices. Exactly 2^24 gas always passes this ceiling.""",
+    notes="Strict included-block precheck only. Fork ranks and the schedule resolution are inputs.",
+    logic="QF_BV",
+    decls=f"""(declare-const configured U64) (declare-const mainnet U64)
+(declare-const scheduled U64) (declare-const explicitSchedule Bool)
+(declare-const osaka U64) (declare-const gas U64)
+(define-fun later () U64 (ite (bvuge configured mainnet) configured mainnet))
+(define-fun rules () U64 (ite explicitSchedule scheduled later))
+(define-fun rejected () Bool (and (bvuge rules osaka) (bvugt gas {w64(1 << 24)})))
+(define-fun active () Bool
+  (ite explicitSchedule (bvuge scheduled osaka) (or (bvuge configured osaka) (bvuge mainnet osaka))))""",
+    hyps=[],
+    goal=f"""(and (= (not rejected) (or (not active) (bvule gas {w64(1 << 24)})))
+             (=> (= gas {w64(1 << 24)}) (not rejected)))""",
+    sources=src(BLOCK_BUILDER, "laterEvmFork") + src(TX_PROCESSOR, "validateTransactionGasLimit"),
+))
+
+theorem(Theorem(
+    name="rpc_tx_osaka_admission_cap_is_inclusive",
+    claim="""Before Osaka only the block budget limits the declared gas here.
+From Osaka the largest permitted limit is the lesser of the block budget
+and 2^24. The first over-limit value is rejected even if the block is larger.""",
+    notes="Upper bounds only, assuming intrinsic and calldata-floor checks pass.",
+    logic="QF_BV",
+    decls=f"""(declare-const gas U64)
+(declare-const budget U64)
+(declare-const active Bool)
+(define-fun rejected () Bool (or (and active (bvugt gas {w64(1 << 24)})) (bvugt gas budget)))
+(define-fun allowed () U64 (ite (and active (bvugt budget {w64(1 << 24)})) {w64(1 << 24)} budget))""",
+    hyps=[],
+    goal=f"""(and (= (not rejected) (bvule gas allowed))
+               (=> (and active (bvugt gas {w64(1 << 24)})) rejected)
+               (=> (and (= gas {w64(1 << 24)}) (bvuge budget gas)) (not rejected)))""",
+    sources=src(TX_PROCESSOR, "validateTransactionGasLimit"),
+))
+
+
+theorem(Theorem(
+    name="rpc_tx_attempted_address_independent_of_create_status",
+    claim="""A failed CREATE with no returned address exposes the same attempted
+address as a successful CREATE from the same sender and nonce. An ordinary
+call never exposes a contract address. The status bit distinguishes outcomes.""",
+    notes="""Models receipt assembly and projection given a computed attempted
+address. Address computation, state rollback and allocations are outside this model.""",
+    logic="QF_BV",
+    decls="""(declare-const attempted (_ BitVec 160))
+(declare-const ignored (_ BitVec 160))
+; 161-bit Option address with a high presence tag, including Some(zero).
+(define-fun projected ((creation Bool) (returned Bool) (addr (_ BitVec 160)) (success Bool)) (_ BitVec 162)
+  (concat (ite success #b1 #b0)
+          (ite creation (concat #b1 (ite returned addr attempted)) (_ bv0 161))))
+(define-fun failed () (_ BitVec 162) (projected true false ignored false))
+(define-fun deployed () (_ BitVec 162) (projected true true attempted true))""",
+    hyps=[],
+    goal="""(and (= ((_ extract 160 0) failed) ((_ extract 160 0) deployed))
+      (= ((_ extract 160 0) failed) (concat #b1 attempted))
+      (distinct failed deployed)
+      (= ((_ extract 160 0) (projected false true ignored true)) (_ bv0 161)))""",
+    sources=src(TX_PROCESSOR, "processTransactionWithOptions") + src("src/rpc/block_queries.zig", "receiptToResponse"),
+))
+
+theorem(Theorem(
+    name="rpc_tx_sender_rejection_branch_is_method_scoped",
+    claim="""For the eleven modeled sender errors, only managed and raw submission
+take the sender-rejection branch instead of falling through to the generic
+error switch. Unrelated failures retain their fallback error code.""",
+    notes="""Abstract method codes 0/1 denote managed/raw submission. Reason codes
+1..11 denote transactionRejectionReason cases in source order, 0 denotes no
+match. The model begins at dispatcher entry after parameter validation.""",
+    logic="QF_BV",
+    decls=f"""(declare-const method (_ BitVec 8))
+(declare-const reason (_ BitVec 8))
+(declare-const fallback (_ BitVec 32))
+(define-fun submission () Bool (or (= method #x00) (= method #x01)))
+(define-fun matched () Bool (and (bvuge reason #x01) (bvule reason #x0b)))
+(define-fun selected () Bool (and submission matched))
+(define-fun code () (_ BitVec 32) (ite selected {w32(-32000)} fallback))""",
+    hyps=[],
+    goal=f"""(and (=> (and (bvult method #x02) (bvult (bvsub reason #x01) #x0b))
+                       (and selected (= code {w32(-32000)}) (distinct code {w32(-32603)})))
+      (=> (or (bvuge method #x02) (= reason #x00) (bvugt reason #x0b))
+          (and (not selected) (= code fallback))))""",
+    sources=src("src/rpc/dispatcher.zig", "mapDispatchError", "isTransactionSubmission", "transactionRejectionReason"),
+))
+
+
+KV_STORE = "src/database/kv/db.zig"
+
+theorem(Theorem(
+    name="storage_history_refuse_interior_damage",
+    claim="""If a later complete commit survives framed scanning, appending another
+candidate cannot turn interior damage into a recoverable tail. A successful
+truncation removes exactly the suffix beyond the last whole batch.""",
+    notes="""Induction step on the maximum found by lastCommitAfter. Assumes intact
+framing, an already validated prefix, and room for the next sequence. Sequence
+zero represents no commit. Does not model checksum detection or filesystem IO.""",
+    logic="QF_BV",
+    decls=f"""(declare-const seq U64)
+(declare-const seen U64)
+(declare-const candidate U64)
+(declare-const size U64)
+(declare-const keep U64)
+(define-fun latest () U64 (ite (bvugt candidate seen) candidate seen))
+(define-fun refused () Bool (bvugt latest (bvadd seq {w64(1)})))
+(define-fun end () U64 (ite refused size keep))
+(define-fun removed () U64 (bvsub size end))
+(define-fun later ((n U64)) Bool (and (bvugt n seq) (bvuge (bvsub n seq) {w64(2)})))""",
+    hyps=[("tail", "(bvult keep size)"), ("sequence_space", f"(bvult seq {w64((1 << 64)-1)})")],
+    goal=f"""(and (= refused (or (later seen) (later candidate)))
+      (=> refused (and (= removed {w64(0)}) (= end size)))
+      (=> (not refused) (and (bvugt removed {w64(0)}) (bvule removed size)
+          (= (bvadd {zext('removed',64,128)} {zext('keep',64,128)}) {zext('size',64,128)}))))""",
+    sources=src(KV_STORE, "replayWal") + src(DB_WAL, "lastCommitAfter"),
+))
+
+theorem(Theorem(
+    name="storage_history_writer_exclusion",
+    claim="""Starting with zero or one owner, a nonblocking open, failed startup
+or release preserves single ownership. A competing opener cannot enter recovery.
+After the owner releases, the next successful opener owns the store alone.""",
+    notes="""One inductive step for a single shared lock inode. Bits represent
+independent open handles. Assumes OS exclusive locking and alias resolution.
+The same protocol applies separately to the datadir and direct KV writers.""",
+    logic="QF_BV",
+    decls="""(declare-const owners (_ BitVec 8))
+(declare-const actor (_ BitVec 8))
+(declare-const release Bool)
+(declare-const supported Bool)
+(declare-const startup_ok Bool)
+(define-fun at-most-one ((bits (_ BitVec 8))) Bool (= (bvand bits (bvsub bits #x01)) #x00))
+(define-fun free-owner ((bits (_ BitVec 8))) (_ BitVec 8) (bvand bits (bvnot actor)))
+(define-fun enter () Bool (and (not release) supported (= owners #x00)))
+(define-fun during () (_ BitVec 8) (ite enter (bvor owners actor) owners))
+(define-fun after () (_ BitVec 8)
+ (ite (or release (and enter (not startup_ok))) (free-owner during) during))
+(define-fun other () Bool (distinct (free-owner owners) #x00))""",
+    hyps=[("base_or_step", "(at-most-one owners)"), ("one_handle", "(and (at-most-one actor) (distinct actor #x00))")],
+    goal="""(and (at-most-one during) (at-most-one after)
+      (=> other (and (not enter) (= after owners)))
+      (=> (and (not release) (or (not startup_ok) (not supported))) (= after owners))
+      (=> (and release (= owners actor)) (= after #x00))
+      (=> (and (= owners #x00) (not release) supported startup_ok) (= after actor)))""",
+    sources=src(KV_STORE, "open") + src("src/node/datadir_lock.zig", "acquire", "release", "onUnavailable"),
+))
+
+theorem(Theorem(
+    name="storage_history_sync_outcomes",
+    claim="""For every interrupt prefix and terminal status, the POSIX fsync
+fallback attempts at most 64 calls. Only success or an unsupported directory
+operation can return normally. A storage error is never swallowed.""",
+    notes="""Status 0 is SUCCESS, 1 is INVAL and larger values are other
+non-INTR errors. Models raw fsync after obtaining a readable handle. Excludes
+the Darwin fast path and actual durability of the underlying filesystem.""",
+    logic="QF_BV",
+    decls="""(declare-const interrupts (_ BitVec 32))
+(declare-const status (_ BitVec 8))
+(declare-const directory Bool)
+(define-fun exhausted () Bool (bvuge interrupts (_ bv64 32)))
+(define-fun calls () (_ BitVec 32) (ite exhausted (_ bv64 32) (bvadd interrupts (_ bv1 32))))
+(define-fun outcome () (_ BitVec 8) (ite exhausted #xff status))
+(define-fun accepted () Bool (or (= outcome #x00) (and directory (= outcome #x01))))""",
+    hyps=[],
+    goal="""(and (bvugt calls (_ bv0 32)) (bvule calls (_ bv64 32))
+      (= (bvule calls interrupts) exhausted)
+      (=> (or exhausted (bvuge status #x02)) (not accepted))
+      (=> (not exhausted) (and (= outcome status)
+           (= accepted (bvule status (ite directory #x01 #x00))))))""",
+    sources=src("src/database/kv/durable.zig", "fsyncDescriptor", "syncFile", "syncDir")
+            + src("src/database/disk_store.zig", "openWithOptions"),
+))
+
+theorem(Theorem(
+    name="storage_history_read_only_budget",
+    claim="""For any 64 successful calls, each read-only or staged operation
+contributes zero persistence calls. With no disk or an all-read batch the
+persistence budget is zero. Forkchoice promotion remains eligible.""",
+    notes="""One bit per call. Method classification is an input, checked by
+the RPC tests. Models the dispatchMethod persistence branch only.""",
+    logic="QF_BV",
+    decls=f"""(declare-const reads U64)
+(declare-const new_payload U64)
+(declare-const get_payload U64)
+(declare-const promotion U64)
+(declare-const disk Bool)
+(define-fun skip () U64 (bvor reads new_payload get_payload))
+(define-fun writes () U64 (ite disk (bvand (bvnot reads) (bvnot new_payload) (bvnot get_payload)) {w64(0)}))""",
+    hyps=[("promotion_is_mutating", f"(= (bvand promotion skip) {w64(0)})")],
+    goal=f"""(and (= (bvand skip writes) {w64(0)})
+      (= (= writes {w64(0)}) (or (not disk) (= skip (bvnot {w64(0)}))))
+      (=> disk (= (bvand writes promotion) promotion)))""",
+    sources=src("src/rpc/dispatch_wiring.zig", "dispatchMethod", "mutatesCanonicalDiskState", "isReadOnlyMethod"),
+))
+
+
+RELEASE_METADATA = "src/release_metadata.zig"
+
+theorem(Theorem(
+    name="release_history_required_asset_pair",
+    claim="""A list of four assets drawn from the two required names and two
+near misses is accepted exactly when each required name occurs at a single
+position. A missing name takes precedence over duplicates.""",
+    notes="""Uses the same two-bit encoding of each name as the exhaustive Zig
+test. All 256 cases are executed against the actual validator.""",
+    logic="QF_BV",
+    decls="""(declare-const names (_ BitVec 8))
+(define-fun count ((a (_ BitVec 2))) (_ BitVec 4)
+  (bvadd (ite (= ((_ extract 1 0) names) a) #x1 #x0)
+         (ite (= ((_ extract 3 2) names) a) #x1 #x0)
+         (ite (= ((_ extract 5 4) names) a) #x1 #x0)
+         (ite (= ((_ extract 7 6) names) a) #x1 #x0)))
+(define-fun status () (_ BitVec 2)
+  (ite (or (= (count #b01) #x0) (= (count #b10) #x0)) #b01
+    (ite (or (bvugt (count #b01) #x1) (bvugt (count #b10) #x1)) #b10 #b00)))
+(define-fun even () (_ BitVec 8) (bvand #x55 names))
+(define-fun odd () (_ BitVec 8) (bvlshr (bvand #xaa names) #x01))
+(define-fun tuples () (_ BitVec 8) (bvand even (bvnot odd)))
+(define-fun defaults () (_ BitVec 8) (bvand odd (bvnot even)))
+(define-fun singleton ((m (_ BitVec 8))) Bool
+ (and (distinct m #x00) (= (bvand m (bvsub m #x01)) #x00)))""",
+    hyps=[],
+    goal="""(and (= (= status #b00) (and (singleton tuples) (singleton defaults)))
+      (= (= status #b01) (or (= tuples #x00) (= defaults #x00)))
+      (= (bvand tuples defaults) #x00))""",
+    sources=src(RELEASE_METADATA, "validateReleaseAssetNames"),
+))
+
+theorem(Theorem(
+    name="release_history_identity_and_pin_agreement",
+    claim="""When a pair is accepted, the two identifiers must agree, including
+with the commit revision in commit mode. Mutating exactly one valid pin or
+network root cannot preserve acceptance.""",
+    notes="""Models the equality tests after schema and format validation.
+A mask bit marks a mismatched field, in order of comparison. Identifiers
+use symbolic tokens. The Zig test mutates individual valid fields.""",
+    logic="QF_BV",
+    decls="""(declare-const expected U64)
+(declare-const tuple_id U64)
+(declare-const defaults_id U64)
+(declare-const commit_mode Bool)
+(declare-const revision U64)
+(declare-const mismatch (_ BitVec 9))
+(declare-const flipped (_ BitVec 9))
+(define-fun accepted ((bad (_ BitVec 9))) Bool
+ (and (= tuple_id expected) (= defaults_id expected)
+      (or (not commit_mode) (= tuple_id revision))
+      (= ((_ extract 4 0) bad) #b00000) (= ((_ extract 8 5) bad) #x0)))""",
+    hyps=[("one_field", "(and (distinct flipped (_ bv0 9)) (= (bvand flipped (bvsub flipped (_ bv1 9))) (_ bv0 9)))"),
+          ("accepted_pair", "(accepted mismatch)")],
+    goal="""(and (= tuple_id defaults_id) (=> commit_mode (= defaults_id revision))
+      (not (accepted (bvxor mismatch flipped))))""",
+    sources=src(RELEASE_METADATA, "validateReleaseTupleValue", "validateReleaseTupleJson", "validateLightDefaultCheckpointsJson"),
+))
+
+
+theorem(Theorem(
+    name="release_history_required_mapping",
+    claim="""After processing any prefix without duplicate surface identifiers,
+marking an item seen only in the release-asset category recognizes both
+required mappings exactly when each has one matching record.""",
+    notes="""Induction on the two required identifiers. Unknown surfaces are
+ignored. Each bit of the two-bit masks represents one required identifier.
+Record syntax, evidence lookup and the other category checks are separate.""",
+    logic="QF_BV",
+    decls="""(declare-const existing (_ BitVec 2))
+(declare-const marked (_ BitVec 2))
+(declare-const current (_ BitVec 2))
+(declare-const release_category Bool)
+(define-fun now () (_ BitVec 2) (ite release_category current #b00))
+(define-fun duplicate () Bool (distinct (bvand existing current) #b00))
+(define-fun after () (_ BitVec 2) (bvor marked now))
+(define-fun accepted () Bool (and (not duplicate) (= after #b11)))
+(define-fun count ((bit (_ BitVec 2))) (_ BitVec 2)
+ (bvadd (ite (= (bvand bit marked) #b00) #b00 #b01)
+        (ite (= (bvand bit now) #b00) #b00 #b01)))""",
+    hyps=[("prefix_invariant", "(= (bvand marked existing) marked)"),
+          ("at_most_one_identifier", "(distinct current #b11)")],
+    goal="""(and (= (bvand after (bvor existing current)) after)
+      (= accepted (and (not duplicate) (= (count #b01) #b01) (= (count #b10) #b01)))
+      (=> (not release_category) (= after marked)))""",
+    sources=src("tools/qualification_check.zig", "validateRecord", "validateMapJson"),
+))
+
+
+OTEL = "src/otel.zig"
+SHADOW_COMPARE = "src/rpc/shadow_diff_compare.zig"
+TELEMETRY = "src/telemetry.zig"
+
+theorem(Theorem(
+    name="observability_history_span_gap",
+    claim="""Saturating subtraction computes the exact count of integer span IDs
+strictly between cursor and oldest without overflowing even at maxInt(u64).
+A page ending at or after the oldest retained ID clears the gap.""",
+    notes="""All 64-bit cursor values, with non-wrapping chronological order.
+The independent specification computes the first desired ID in 128 bits.""",
+    logic="QF_BV",
+    decls=f"""(declare-const cursor U64)
+(declare-const oldest U64)
+(declare-const last U64)
+(define-fun sub-sat ((a U64) (b U64)) U64 (ite (bvult a b) {w64(0)} (bvsub a b)))
+(define-fun gap ((id U64)) U64 (sub-sat (sub-sat oldest id) {w64(1)}))
+(define-fun first () (_ BitVec 128) (bvadd {zext('cursor',64,128)} {w128(1)}))
+(define-fun head () (_ BitVec 128) {zext('oldest',64,128)})""",
+    hyps=[],
+    goal=f"""(and (= {zext('(gap cursor)',64,128)} (ite (bvugt head first) (bvsub head first) {w128(0)}))
+      (= (gap {w64((1 << 64)-1)}) {w64(0)})
+      (=> (bvuge last oldest) (= (gap last) {w64(0)})))""",
+    sources=src(OTEL, "exportOtlpJsonPage"),
+))
+
+theorem(Theorem(
+    name="observability_history_rpc_slot_budget",
+    claim="""The 64-slot registry preserves its bound and always has an
+overflow slot when full. A new label after the reserved threshold either
+reuses the overflow slot or installs it in the one remaining slot.""",
+    notes="""Induction from an empty table. The lookup booleans model successful
+label comparison under the registry mutex. Does not prove mutex implementation.""",
+    logic="QF_BV",
+    decls="""(declare-const count (_ BitVec 8))
+(declare-const has_other Bool)
+(declare-const match Bool)
+(declare-const is_other Bool)
+(define-fun reserve () Bool (bvuge count #x3f))
+(define-fun alloc () Bool (and (not match) (not (and reserve has_other))))
+(define-fun next () (_ BitVec 8) (ite alloc (bvadd count #x01) count))
+(define-fun other () Bool (or has_other (and alloc (or reserve is_other))))""",
+    hyps=[("capacity", "(bvule count #x40)"), ("reserved", "(=> (= count #x40) has_other)"),
+          ("other_match", "(=> is_other (= match has_other))")],
+    goal="""(and (bvule next #x40) (bvuge next count)
+      (=> (= next #x40) other)
+      (=> (and reserve (not match)) other)
+      (=> (and reserve has_other) (= next count)))""",
+    sources=src(TELEMETRY, "findOrCreateRpcSlotLocked", "allocRpcSlotLocked", "recordRpc"),
+))
+
+theorem(Theorem(
+    name="observability_history_shadow_code_leaf",
+    claim="""A numeric error code can survive redaction only as an immediate
+child of an envelope's error object, never inside a further object or array.
+Both single responses and top-level batch items admit the direct path.""",
+    notes="""Two propagated flags encode whether the current value is an
+envelope (bit 1) or an error object (bit 0). Induction starts after envelope
+recognition. The proof concerns numeric fields, not free-form metadata.""",
+    logic="QF_BV",
+    decls="""(declare-const outer_error Bool)
+(declare-const outer_object Bool)
+(declare-const second_error Bool)
+(declare-const second_object Bool)
+(declare-const code Bool)
+(declare-const numeric Bool)
+(define-fun child ((parent (_ BitVec 2)) (err Bool) (obj Bool)) (_ BitVec 2)
+  (ite (and (= ((_ extract 1 1) parent) #b1) err obj) #b01 #b00))
+(define-fun keep ((parent (_ BitVec 2))) Bool
+  (and (= ((_ extract 0 0) parent) #b1) code numeric))
+(define-fun direct () (_ BitVec 2) (child #b10 outer_error outer_object))
+(define-fun nested () (_ BitVec 2) (child direct second_error second_object))""",
+    hyps=[],
+    goal="""(and (= (keep direct) (and outer_error outer_object code numeric))
+      (not (keep #b10)) (not (keep nested)) (= nested #b00)
+      (= (child #b00 outer_error outer_object) #b00))""",
+    sources=src(SHADOW_COMPARE, "redactForDiagnostics", "redactJsonValue"),
+))
+
+theorem(Theorem(
+    name="observability_history_shadow_duplicate_id",
+    claim="""After each eligible response the set of paired payload IDs is the
+intersection of reference and local IDs. A duplicate cannot add another pair.
+Reordering the local responses leaves the resulting set unchanged.""",
+    notes="""Induction on the local pass over a completed reference map. Four
+distinct serialized IDs, eligible FCU methods and string payloads on both sides.
+The paired set abstracts the IDs associated with appended payload pairs.""",
+    logic="QF_BV",
+    decls="""(declare-const reference (_ BitVec 4))
+(declare-const seen (_ BitVec 4))
+(declare-const paired (_ BitVec 4))
+(declare-const id (_ BitVec 2))
+(define-fun bit () (_ BitVec 4) (bvshl #x1 ((_ zero_extend 2) id)))
+(define-fun duplicate () Bool (distinct (bvand bit seen) #x0))
+(define-fun append () Bool (and (not duplicate) (distinct (bvand reference bit) #x0)))
+(define-fun next () (_ BitVec 4) (ite append (bvor paired bit) paired))""",
+    hyps=[("prefix", "(= paired (bvand reference seen))")],
+    goal="""(and (= next (bvand reference (bvor seen bit)))
+      (= append (distinct paired next))
+      (=> duplicate (= next paired)))""",
+    sources=src(SHADOW_COMPARE, "compareBatchById", "handleEngineSpecialField"),
+))
+
+
+theorem(Theorem(
+    name="runtime_history_console_shrink_fifo",
+    claim="""For any smaller nonzero capacity the rotation index lies in the
+original ring and each retained item comes from the corresponding position
+in its newest suffix. Overwriting the first retained slot advances to exactly
+the second slot or wraps to zero at capacity one.""",
+    notes="""Mathematical integer indices include every u64-sized ring and
+bound the executed subtraction branches. Assumes one physical slot per live
+entry and standard rotate-left semantics. Both reference and actual indices
+are below twice the old length and therefore wrap at most once.""",
+    logic="QF_LIA",
+    solver="z3",
+    decls="""(declare-const length Int)
+(declare-const cap Int)
+(declare-const head Int)
+(declare-const i Int)
+(define-fun start () Int (ite (>= head cap) (- head cap) (- length (- cap head))))
+(define-fun wrap ((slot Int)) Int (ite (>= slot length) (- slot length) slot))
+(define-fun rotated () Int (wrap (+ start i)))
+(define-fun old_index () Int (+ (- length cap) i))
+(define-fun chronological () Int (wrap (+ head old_index)))
+(define-fun next () Int (ite (>= 1 cap) (- 1 cap) 1))""",
+    hyps=[("shrink", "(and (< cap length) (< length 18446744073709551616))"),
+          ("live_head", "(and (<= 0 head) (< head length))"),
+          ("retained_slot", "(and (<= 0 i) (< i cap))")],
+    goal="""(and (<= 0 start) (< start length)
+      (=> (< head cap) (and (< 0 (- cap head)) (< (- cap head) length)))
+      (<= 0 old_index) (< old_index length) (= rotated chronological)
+      (<= 0 rotated) (< rotated length)
+      (= next (ite (= cap 1) 0 1)))""",
+    sources=src("src/console_log.zig", "record", "drain"),
+))
+
+theorem(Theorem(
+    name="runtime_history_snapshot_eviction",
+    claim="""The next successful caller snapshot retains the newest 64 handles.
+Evicting the oldest preserves exactly the latest 63 predecessors. A probe
+or unsuccessful preparation cannot evict an existing handle.""",
+    notes="""One transition on the ordered list of live handles. Ranks run
+from oldest to newest. Assumes monotonically increasing IDs, successful
+checkpoint retirement when permitted, and no allocation side effects on
+failure. Does not model storage contents or full-node startup.""",
+    logic="QF_BV",
+    decls="""(declare-const count (_ BitVec 8))
+(declare-const rank (_ BitVec 8))
+(declare-const probe Bool)
+(declare-const prepared Bool)
+(define-fun full () Bool (bvuge count #x40))
+(define-fun add () Bool (and prepared (not (and probe full))))
+(define-fun evict () Bool (and add full))
+(define-fun remaining () (_ BitVec 8) (ite evict (bvsub count #x01) count))
+(define-fun new_count () (_ BitVec 8) (ite add (bvadd remaining #x01) count))
+(define-fun retained () Bool (and (bvult rank count) (not (and evict (= rank #x00)))))
+(define-fun new_rank () (_ BitVec 8) (ite evict (bvsub rank #x01) rank))""",
+    hyps=[("bounded", "(bvule count #x40)")],
+    goal="""(and (bvule new_count #x40)
+      (=> (or probe (not prepared)) (not evict))
+      (=> (not add) (= new_count count))
+      (=> (and add (bvult rank count)) (= retained (bvult (bvsub count rank) #x40)))
+      (=> retained (and (bvult new_rank remaining)
+           (= (bvsub count rank) (bvsub remaining new_rank)))))""",
+    sources=src(RUNTIME, "takeProbeSnapshot", "snapshot"),
+))
+
+theorem(Theorem(
+    name="runtime_history_console_capture",
+    claim="""Any number of estimate probes produces no extra entries. A
+successful outer call, explicit estimate or mined send records each invocation
+once. Signing and access-list generation leave the buffer unchanged.""",
+    notes="""Methods 0..4 model call, estimate, send, sign and access list.
+One invocation per execution, no allocation failure, and sufficient capacity.
+Synthetic traces are checked through both native and WASM smoke tests.""",
+    logic="QF_BV",
+    decls="""(declare-const method (_ BitVec 8))
+(declare-const probes U64)
+(declare-const gas_provided Bool)
+(define-fun explicit_estimate () Bool (= method #x01))
+(define-fun internal_estimate () Bool
+ (or (= method #x04) (and (not gas_provided) (or (= method #x02) (= method #x03)))))
+(define-fun estimate () Bool (or explicit_estimate internal_estimate))
+(define-fun capture_full () Bool (and estimate (not internal_estimate)))
+(define-fun capture_probe () Bool false)
+(define-fun executed () Bool (or (= method #x00) (= method #x02)))
+(define-fun writes () U64
+ (bvadd (ite capture_full (_ bv1 64) (_ bv0 64))
+        (ite (and estimate capture_probe) probes (_ bv0 64))
+        (ite executed (_ bv1 64) (_ bv0 64))))""",
+    hyps=[("known_method", "(bvule method #x04)")],
+    goal="""(= writes (ite (bvule method #x02) (_ bv1 64) (_ bv0 64)))""",
+    sources=src("src/rpc/handlers/simulation.zig", "estimateGasWithOptions", "accessListProbe")
+            + src("src/rpc/handlers/tx_submission.zig", "estimateRequestGas"),
+))
+
+
+theorem(Theorem(
+    name="cache_history_wipe_refresh",
+    claim="""Across four layers, invalidating erased entries and replaying only
+writes to surviving keys gives the same visible slot value as chronological
+execution. A different contract's cached slot remains warm and unchanged.""",
+    notes="""The two-bit actions match the exhaustive FlatDb test. Low bit is
+a write, high bit a wipe before any write. One initially warm nonzero slot
+and one untouched slot, sufficient capacity, successful atomic flush. The
+model assumes the final live-key set and tombstones reflect the last action.""",
+    logic="QF_BV",
+    decls="""(declare-const actions (_ BitVec 8))
+(declare-const original Word)
+(declare-const independent Word)
+(declare-const a Word)
+(declare-const b Word)
+(declare-const c Word)
+(declare-const d Word)
+(define-fun op1 () (_ BitVec 2) ((_ extract 1 0) actions))
+(define-fun op2 () (_ BitVec 2) ((_ extract 3 2) actions))
+(define-fun op3 () (_ BitVec 2) ((_ extract 5 4) actions))
+(define-fun op4 () (_ BitVec 2) ((_ extract 7 6) actions))
+(define-fun write ((op (_ BitVec 2))) Bool (= ((_ extract 0 0) op) #b1))
+(define-fun step ((prior Word) (op (_ BitVec 2)) (val Word)) Word
+ (ite (write op) val (ite (= op #b10) (_ bv0 256) prior)))
+(define-fun expected () Word (step (step (step (step original op1 a) op2 b) op3 c) op4 d))
+(define-fun last () (_ BitVec 2)
+ (ite (distinct op4 #b00) op4 (ite (distinct op3 #b00) op3 (ite (distinct op2 #b00) op2 op1))))
+(define-fun refresh ((prior Word) (op (_ BitVec 2)) (val Word)) Word
+ (ite (and (write last) (write op)) val prior))
+(define-fun hot ((same Bool)) Bool (not (and same (= last #b10))))
+(define-fun read ((same Bool)) Word
+ (ite (not (hot same)) (_ bv0 256)
+    (ite same (refresh (refresh (refresh (refresh original op1 a) op2 b) op3 c) op4 d) independent)))""",
+    hyps=[("initial_value", "(distinct original (_ bv0 256))")],
+    goal="""(and (= expected (read true)) (hot false) (= (read false) independent))""",
+    sources=src(FLAT_HISTORY, "refreshCacheForChain") + src("src/flat/flat_db.zig", "refreshCacheForLayer", "flushTo"),
+))
+
+theorem(Theorem(
+    name="cache_history_lru_recycling",
+    claim="""A successful insertion preserves the live-entry and half-load
+bounds. A full-cache replacement reuses a node and never grows the index,
+even when other operations previously left free nodes.""",
+    notes="""One transition on integer counts. Models a new key and positive
+capacity after key lookup. Assumes a valid power-of-two bucket count (or an
+empty index), successful allocation if required, and consistency of links.
+The differential test checks the links indirectly via all visible keys.""",
+    logic="QF_LIA",
+    solver="z3",
+    decls="""(declare-const cap Int)
+(declare-const nodes Int)
+(declare-const free Int)
+(declare-const buckets Int)
+(define-fun live () Int (- nodes free))
+(define-fun full () Bool (= live cap))
+(define-fun after_remove () Int (ite full (+ free 1) free))
+(define-fun grow () Bool (>= (* 2 (- nodes after_remove)) buckets))
+(define-fun next_buckets () Int (ite grow (ite (< buckets 4) 8 (* 2 buckets)) buckets))
+(define-fun next_nodes () Int (ite (= after_remove 0) (+ nodes 1) nodes))
+(define-fun next_free () Int (ite (= after_remove 0) 0 (- after_remove 1)))
+(define-fun next_live () Int (- next_nodes next_free))""",
+    hyps=[("bounds", "(and (< 0 cap) (<= 0 free) (<= free nodes) (<= nodes cap))"),
+          ("load", "(and (<= (* 2 live) buckets) (= (mod buckets 2) 0))")],
+    goal="""(and (<= next_nodes cap) (<= 0 next_free) (<= next_free next_nodes)
+      (= next_live (ite full cap (+ live 1)))
+      (<= (* 2 next_live) next_buckets)
+      (=> full (and (not grow) (= next_nodes nodes) (= next_free free))))""",
+    sources=src(FLAT_CACHE, "put", "remove", "growIndex", "invalidate"),
+))
+
+theorem(Theorem(
+    name="cache_history_peer_deduplication",
+    claim="""At every occupancy through 10,000, a duplicate leaves a peer's
+known transaction count unchanged. A new hash starts a fresh generation
+exactly at capacity. Reinserting it immediately is always a no-op.""",
+    notes="""One successful insertion under the peer's write lock. Membership
+is a set abstraction. Hash computation, wire parsing and IO are excluded.""",
+    logic="QF_BV",
+    decls="""(declare-const size (_ BitVec 16))
+(declare-const known Bool)
+(define-fun limit () (_ BitVec 16) (_ bv10000 16))
+(define-fun cleared () Bool (and (not known) (bvuge size limit)))
+(define-fun step ((n (_ BitVec 16)) (present Bool)) (_ BitVec 16)
+ (ite present n (bvadd (ite (bvuge n limit) #x0000 n) #x0001)))
+(define-fun after () (_ BitVec 16) (step size known))""",
+    hyps=[("bound", "(bvule size limit)"), ("membership", "(=> known (distinct size #x0000))")],
+    goal="""(and (bvule after limit) (bvugt after #x0000)
+      (= known (= after size)) (= cleared (bvult after size))
+      (=> cleared (= after #x0001)) (= (step after true) after))""",
+    sources=src("src/p2p/known_txs.zig", "insertIfNew") + src("src/p2p/peer.zig", "rememberTx")
+            + src("src/p2p/announce.zig", "sendTo"),
+))
+
+
+theorem(Theorem(
+    name="snap_history_storage_wire_framing",
+    claim="""For any canonical nonzero scalar of width 1..32, wrapping its trie RLP
+as a snap/1 byte string and unwrapping both layers recovers the original byte
+span. Every scalar byte has the same offset before and after the two slices.""",
+    notes="""The first byte determines short form. Other bytes are unchanged
+slice contents. Outer lists, transport and trie verification are excluded.""",
+    logic="QF_BV",
+    decls="""(declare-const n (_ BitVec 8)) (declare-const first (_ BitVec 8))
+(declare-const pos (_ BitVec 8))
+(define-fun short ((size (_ BitVec 8)) (head (_ BitVec 8))) Bool
+  (and (= size #x01) (bvult head #x80)))
+(define-fun prefix ((size (_ BitVec 8)) (head (_ BitVec 8))) (_ BitVec 8)
+  (ite (short size head) head (bvadd #x80 size)))
+(define-fun width ((size (_ BitVec 8)) (head (_ BitVec 8))) (_ BitVec 8)
+  (ite (short size head) size (bvadd #x01 size)))
+(define-fun skip ((p (_ BitVec 8))) (_ BitVec 8) (ite (bvult p #x80) #x00 #x01))
+(define-fun len ((p (_ BitVec 8))) (_ BitVec 8) (ite (bvult p #x80) #x01 (bvsub p #x80)))
+(define-fun inner () (_ BitVec 8) (prefix n first))
+(define-fun wire () (_ BitVec 8) (prefix (width n first) inner))
+(define-fun total () (_ BitVec 8) (width (width n first) inner))
+(define-fun off () (_ BitVec 8) (bvadd (skip wire) (skip inner)))""",
+    hyps=[("nonzero scalar", "(and (bvuge n #x01) (bvule n #x20) (distinct first #x00))"),
+          ("payload index", "(bvult pos n)")],
+    goal="""(and (bvule wire #xa1) (bvule inner #xa0) (distinct wire #x81)
+    (=> (= inner #x81) (bvuge first #x80))
+    (= (len wire) (width n first)) (= (len inner) n)
+    (= (bvadd off n) total) (bvult (bvadd off pos) total)
+    (= (bvadd off pos) (bvadd (bvsub total n) pos)))""",
+    sources=src("src/p2p/snap_messages.zig", "StorageRanges.encode", "StorageRanges.decode")
+            + src("src/p2p/eth68_rlp.zig", "appendString", "appendHeader", "itemAt")
+            + src("src/p2p/snap_stream_client.zig", "decodeSlotRlpScalar"),
+))
+
+
+theorem(Theorem(
+    name="snap_history_storage_refresh",
+    claim="""A failed cached-root comparison triggers a lookup even on a fresh
+process. An unavailable live root neither authorizes storage nor penalizes a
+peer. A changed, matching live root restores eligibility. For three accounts
+with verified neighbors, the middle outcome preserves both neighbors and
+all accepted slots are published in a single nonempty storage batch.""",
+    notes="""Whole-account replies with valid scalars and successful allocation
+and IO. Verification is modeled as equality of opaque roots. A successful
+first comparison fast-paths the cached root. Account updates are separate.""",
+    logic="QF_BV",
+    decls="""(declare-const cached Word) (declare-const live Word)
+(declare-const reply Word) (declare-const available Bool)
+(declare-const before (_ BitVec 32)) (declare-const middle (_ BitVec 32))
+(declare-const after (_ BitVec 32)) (declare-const repivots U64)
+(define-fun lookup () Bool (distinct cached reply))
+(define-fun retry () Bool (and lookup available (distinct cached live)))
+(define-fun drop () Bool (or (and lookup available (= cached live))
+                          (and retry (distinct reply live))))
+(define-fun accept () Bool (or (not lookup) (and retry (= reply live))))
+(define-fun neighbors () U64 (bvadd ((_ zero_extend 32) before) ((_ zero_extend 32) after)))
+(define-fun staged () U64 (bvadd ((_ zero_extend 32) before)
+                      (ite accept ((_ zero_extend 32) middle) (_ bv0 64))))
+(define-fun total () U64 (bvadd staged ((_ zero_extend 32) after)))
+(define-fun batches () (_ BitVec 8) (ite (bvugt total (_ bv0 64)) #x01 #x00))""",
+    hyps=[("two nonempty neighbors", "(and (distinct before #x00000000) (distinct after #x00000000))")],
+    goal="""(and (= drop (and (distinct cached reply) available (distinct live reply)))
+       (= accept (or (= cached reply) (and available (= live reply))))
+       (=> (and (= repivots (_ bv0 64)) lookup available (= reply live))
+           (and retry accept (not drop)))
+       (not (and drop accept)) (= batches #x01)
+       (= (bvsub total neighbors) (ite accept ((_ zero_extend 32) middle) (_ bv0 64))))""",
+    sources=src("src/p2p/snap_storage_sync.zig", "refreshContractAccount", "applyStorageReply"),
+))
+
+
+theorem(Theorem(
+    name="transport_history_public_status_precedence",
+    claim="""A wrong target always returns 404. At root a non-POST returns
+405 regardless of Host. Only a POST to the root with an accepted Host,
+JSON content type and a body within the limit reaches the handler.""",
+    notes="""Ordinary uncompressed requests with valid headers and supplied
+length on the public listener. WebSocket upgrades, preflights, byte
+parsing and downstream handler results are excluded. Zero means dispatch.""",
+    logic="QF_BV",
+    decls="""(declare-const root Bool) (declare-const post Bool)
+(declare-const host Bool) (declare-const json Bool)
+(declare-const bytes U64) (declare-const limit U64)
+(define-fun status () (_ BitVec 16)
+ (ite (not root) (_ bv404 16)
+ (ite (not post) (_ bv405 16)
+ (ite (not host) (_ bv400 16)
+ (ite (not json) (_ bv415 16)
+ (ite (bvugt bytes limit) (_ bv413 16) (_ bv0 16)))))))""",
+    hyps=[],
+    goal="""(and (= (= status (_ bv404 16)) (not root))
+ (= (= status (_ bv405 16)) (and root (not post)))
+ (= (= status (_ bv400 16)) (and root post (not host)))
+ (= (= status (_ bv415 16)) (and root post host (not json)))
+ (= (= status (_ bv413 16)) (and root post host json (bvult limit bytes)))
+ (= (= status (_ bv0 16)) (and root post host json (bvule bytes limit))))""",
+    sources=src("src/rpc/server.zig", "handleRequest", "isRootTarget", "isJsonContentType", "respondEarlyAndClose"),
+))
+
+
+theorem(Theorem(
+    name="transport_history_trusted_settings",
+    claim="""For chain ID and block gas limit, command line values precede
+the file and defaults. Explicit zero at the selected level is rejected
+even if a lower layer holds a valid setting.""",
+    notes="""One setting at a time on a trusted dev node, after argument parsing.
+No network presets. Default assumed nonzero. Other options valid.""",
+    logic="QF_BV",
+    decls="""(declare-const cli U64) (declare-const file U64) (declare-const fallback U64)
+(declare-const hasCli Bool) (declare-const hasFile Bool)
+(define-fun selected () U64 (ite hasCli cli (ite hasFile file fallback)))
+(define-fun zero () U64 (_ bv0 64))""",
+    hyps=[("valid default", "(bvugt fallback zero)")],
+    goal="""(and (= (= selected zero) (or (and hasCli (= cli zero))
+                                   (and (not hasCli) hasFile (= file zero))))
+ (=> hasCli (= selected cli))
+ (=> (and (not hasCli) hasFile) (= selected file))
+ (=> (not (or hasCli hasFile)) (= selected fallback)))""",
+    sources=src("src/config.zig", "resolveTrusted"),
+))
+
+
+theorem(Theorem(
+    name="simulation_history_selected_state",
+    claim="""For every numeric height the unforked in-memory selector rejects
+future heights and selects either the live or the historical state. The
+swap on entry and the deferred swap on exit preserve both state handles,
+including when execution fails after selection.""",
+    notes="""Opaque state identities, canonical history available, runtime lock
+held, successful checkpoint rollback before leave. Does not prove the
+underlying replay or availability of storage at the selected height.""",
+    logic="QF_BV",
+    decls="""(declare-const head U64) (declare-const n U64)
+(declare-const live Word) (declare-const historical Word)
+(define-fun rejected () Bool (bvugt n head))
+(define-fun past () Bool (and (not rejected) (distinct n head)))
+(define-fun active () Word (ite past historical live))
+(define-fun saved () Word (ite past live historical))
+(define-fun restored () Word (ite past saved active))
+(define-fun cached () Word (ite past active saved))""",
+    hyps=[],
+    goal="""(and (= rejected (not (bvule n head))) (= past (bvult n head))
+  (=> (bvult n head) (= active historical)) (=> (= n head) (= active live))
+  (= restored live) (= cached historical))""",
+    sources=src("src/rpc/parse.zig", "resolveTrustedBlockSelector")
+            + src(RUNTIME, "readStateAtBlock")
+            + src("src/rpc/handlers/simulation.zig", "SelectedState.enter", "SelectedState.leave"),
+))
+
+
+theorem(Theorem(
+    name="simulation_history_method_precedence",
+    claim="""On a transport without a subscription client, subscriptions and
+unrecognized debug_trace extensions return method-not-found independently
+of parameter validity. Existing trace methods continue to validation.""",
+    notes="""One dispatch step with string membership abstracted to flags.
+The supported class includes traceCall and the historical trace methods.
+The validated branch models recognized methods with a handler installed.""",
+    logic="QF_BV",
+    decls="""(declare-const subscription Bool) (declare-const tracePrefix Bool)
+(declare-const traceCall Bool) (declare-const historical Bool)
+(declare-const paramsOk Bool)
+(define-fun deferred () Bool (and tracePrefix (not traceCall) (not historical)))
+(define-fun status ((valid Bool)) (_ BitVec 16)
+ (ite subscription (_ bv32601 16)
+  (ite deferred (_ bv32601 16) (ite valid #x0000 (_ bv32602 16)))))""",
+    hyps=[("distinct namespaces", "(not (and subscription tracePrefix))"),
+          ("trace membership", "(=> (or traceCall historical) tracePrefix)"),
+          ("scope", "(or subscription tracePrefix)")],
+    goal="""(and (= (= (status paramsOk) (_ bv32601 16)) (not (or traceCall historical)))
+ (=> (or deferred subscription) (= (status true) (status false)))
+ (=> (or traceCall historical) (and (= (status true) #x0000)
+                                    (= (status false) (_ bv32602 16)))))""",
+    sources=src("src/rpc/dispatcher.zig", "dispatch", "dispatchSubscription", "isSubscriptionMethod",
+                "isDeferredMethod", "validateParamsForMethod"),
+))
+
+
+theorem(Theorem(
+    name="simulation_history_trace_fields",
+    claim="""For any captured struct log, emitting the stack, memory and
+storage fields is independent of the other fields. A final partial memory
+word copies exactly the remaining bytes without passing the source or
+the 32-byte destination. The truncated flag follows the tracer even when
+its capacity is reached exactly.""",
+    notes="""Assumes the tracer supplies slices for requested fields and a
+correct truncation flag. The memory copy models a nonempty iteration
+with a 32-bit length bound, within the trace budget.""",
+    logic="QF_BV",
+    decls="""(declare-const stackOff Bool) (declare-const memory Bool)
+(declare-const slots Bool) (declare-const truncated Bool)
+(declare-const n U64) (declare-const offset U64)
+(define-fun mask () (_ BitVec 4) (bvor (ite stackOff #x0 #x1)
+ (ite memory #x2 #x0) (ite slots #x4 #x0) (ite truncated #x8 #x0)))
+(define-fun left () U64 (bvsub n offset))
+(define-fun size () U64 (ite (bvult left (_ bv32 64)) left (_ bv32 64)))""",
+    hyps=[("length bound", "(bvule n (_ bv4294967295 64))"),
+          ("copy iteration", "(bvult offset n)")],
+    goal="""(and (= (= (bvand mask #x1) #x1) (not stackOff))
+ (= (= (bvand mask #x2) #x2) memory) (= (= (bvand mask #x4) #x4) slots)
+ (= (= (bvand mask #x8) #x8) truncated)
+ (bvule size (_ bv32 64)) (bvugt size (_ bv0 64))
+ (bvule (bvadd offset size) n)
+ (=> (bvult size (_ bv32 64)) (= (bvadd offset size) n)))""",
+    sources=src("src/rpc/handlers/simulation.zig", "handleDebugTraceCall", "TraceResponse.jsonStringify"),
+))
+
+
+theorem(Theorem(
+    name="index_history_receipt_ownership",
+    claim="""For a single transaction shared by two blocks, failure before
+publication preserves the previous owner. Removing a replaced block never
+steals the new lookup and removing the new block cannot revive the old one.
+The locator copied by clone has exactly the same owner.""",
+    notes="""A and B both contain the transaction. B is current and a third
+block C attempts to store the same transaction. The publication boundary
+is a model assumption exercised by allocator failure tests. Ownership is
+logical, excluding concrete map layout, allocator and slice lifetime.""",
+    logic="QF_BV",
+    decls="""(declare-const a Word) (declare-const b Word) (declare-const c Word)
+(declare-const copied Bool) (declare-const txRoom Bool) (declare-const blockRoom Bool)
+(define-fun commit () Bool (and copied txRoom blockRoom))
+(define-fun owner () Word (ite commit c b))
+(define-fun survives ((current Word) (removed Word)) Bool (distinct removed current))
+(define-fun afterB () Bool (survives owner b))
+(define-fun cloneLive () Bool afterB)
+(define-fun afterC () Bool (and afterB (survives owner c)))""",
+    hyps=[("distinct blocks", "(distinct a b c)")],
+    goal="""(and (=> (not commit) (= owner b)) (=> commit (= owner c))
+    (survives owner a) (= afterB commit) (= cloneLive commit) (not afterC))""",
+    sources=src("src/receipt_index.zig", "putBlockReceipts", "removeBlockReceipts", "clone"),
+))
+
+
+theorem(Theorem(
+    name="index_history_wildcard_query",
+    claim="""A wildcard-only topic filter still requires every requested
+position. An accepted range contributes at most the remaining result
+budget. A rejected range leaves the count unchanged.""",
+    notes="""One homogeneous range of logs, fixed topic cardinality, no address
+filter. Each null or empty topic slot is a wildcard. The bound holds for
+a single append step given the count invariant.""",
+    logic="QF_BV",
+    decls="""(declare-const required (_ BitVec 8)) (declare-const topics (_ BitVec 8))
+(declare-const used U64) (declare-const cap U64) (declare-const count U64)
+(define-fun fast () Bool (= required #x00))
+(define-fun accepts () Bool (or fast (not (bvugt required topics))))
+(define-fun room () U64 (bvsub cap used))
+(define-fun take () U64 (ite (bvult count room) count room))
+(define-fun total () U64 (ite accepts (bvadd used take) used))""",
+    hyps=[("current result bound", "(bvule used cap)")],
+    goal="""(and (= accepts (bvule required topics)) (bvule used total) (bvule total cap)
+ (=> (bvugt required topics) (= total used))
+ (=> (and accepts (bvuge count room)) (= total cap))
+ (=> (and accepts (bvult count room)) (= (bvsub total used) count)))""",
+    sources=src("src/log_index.zig", "CompiledFilter.init", "matchesFilter", "queryBounded"),
+))
+
+
+theorem(Theorem(
+    name="index_history_automine_eviction",
+    claim="""At maximum u64 timestamp the mining pass cannot advance the
+clock. When automining an admitted transaction, failure removes only its
+own hash and propagates an error instead of returning submission success.""",
+    notes="""One automine invocation with current nonce, the admitted hash in
+the pool and an independent observer hash. Assumes a working removeByHash
+and no concurrent pool mutation. Other mining failures are abstract.""",
+    logic="QF_BV",
+    decls="""(declare-const parent U64) (declare-const otherFailure Bool)
+(declare-const tx Word) (declare-const observer Word)
+(define-fun next () U64 (bvadd parent (_ bv1 64)))
+(define-fun failed () Bool (or (bvult next parent) otherFailure))
+(define-fun returned () Bool (not failed))
+(define-fun evict ((key Word)) Bool (and failed (= key tx)))""",
+    hyps=[("independent observer", "(distinct tx observer)")],
+    goal="""(and (not (evict observer)) (= (evict tx) (not returned))
+  (=> (= parent #xffffffffffffffff) (and (not returned) (evict tx)))
+  (=> returned (bvugt next parent)))""",
+    sources=src("src/rpc/handlers/tx_submission.zig", "automine") + src(RUNTIME, "nextBlockTimestamp"),
+))
+
+
 def clz64_fun(name: str) -> str:
     expr = w64(64)
     for bit in range(64):
@@ -2512,6 +3549,84 @@ theorem(Theorem(
     solver="z3",
 ))
 
+# Historical gas regressions. The matching transaction tests compare the
+# observed EVM balances, storage and receipt fields against these equations.
+theorem(Theorem(
+    name="gas_history_dynamic_fee_settlement",
+    claim="""For an admitted dynamic-fee transaction the prepayment at effective prices
+  fits the available balance. Returning the unused execution gas leaves exactly the
+  base fee and blob fee burned and the priority fee credited to the beneficiary.""",
+    notes="""Models the fee-only balance changes with distinct payer and beneficiary,
+  no value transfer or other balance writes, and charging enabled. Assumes the
+  validated fee caps and gas used no greater than the gas limit.""",
+    logic="QF_NIA",
+    decls=EGP_INT_DEFS + """
+(declare-const balance Int) (declare-const gas_limit Int) (declare-const used Int)
+(declare-const blob_units Int) (declare-const blob_price Int) (declare-const blob_cap Int)
+(define-fun required () Int (+ (* gas_limit maxfee) (* blob_units blob_cap)))
+(define-fun prepaid () Int (+ (* gas_limit egp) (* blob_units blob_price)))
+(define-fun in_flight () Int (- balance prepaid))
+(define-fun returned () Int (- (* gas_limit egp) (* used egp)))
+(define-fun credited () Int (* used prio))
+(define-fun burned () Int (+ (* used base) (* blob_units blob_price)))""",
+    hyps=[
+        ("execution prices", f"(and (<= 0 base maxfee {MAX256}) (<= 0 tip maxfee))"),
+        ("blob prices", f"(<= 0 blob_price blob_cap {MAX256})"),
+        ("units", f"(and (<= 0 used gas_limit {MAX64}) (<= 0 blob_units {MAX64}))"),
+        ("funded sender", f"(<= required balance {MAX256})"),
+    ],
+    goal="""(and (<= 0 prepaid required) (<= 0 in_flight)
+     (= in_flight (+ (- balance required) (* gas_limit (- maxfee egp)) (* blob_units (- blob_cap blob_price))))
+     (<= 0 returned prepaid) (= (+ in_flight returned credited burned) balance))""",
+    sources=src(TX_PROCESSOR, "processTransactionWithOptions"),
+    solver="z3",
+))
+
+theorem(Theorem(
+    name="gas_history_blob_block_remainder",
+    claim="""For a block with a given remaining blob gas budget, an explicit gas count
+  fits iff the sum of prior usage and that count fits. With derived usage it fits
+  iff the number of blobs is at most the remaining whole-blob capacity.""",
+    notes="""Covers the remaining_block_blob_gas comparison for a blob transaction.
+  Fork-specific transaction limits and other validation rules are separate.""",
+    logic="QF_LIA",
+    decls="""(declare-const block_limit Int) (declare-const prior Int) (declare-const count Int)
+(declare-const supplied Bool) (declare-const declared Int)
+(define-fun remaining () Int (- block_limit prior))
+(define-fun usage () Int (ite supplied declared (* count 131072)))
+(define-fun fits () Bool (not (> usage remaining)))""",
+    hyps=[
+        ("block budget", f"(<= 0 prior block_limit {MAX64})"),
+        ("nonnegative usage", f"(and (<= 0 count {MAX64}) (<= 0 declared {MAX256}))"),
+    ],
+    goal="""(and (= fits (<= (+ prior usage) block_limit))
+     (=> (not supplied) (= fits (<= count (div remaining 131072))))
+     (=> (= usage remaining) fits)
+     (=> (= usage (+ remaining 1)) (not fits)))""",
+    sources=src(TX_PROCESSOR, "processTransactionWithOptions"),
+    solver="z3",
+))
+
+theorem(Theorem(
+    name="gas_history_refund_after_floor",
+    claim="""Refunds reduce the bill only by the lesser of the fork cap, refund counter,
+  and positive distance above the calldata floor. A floor above execution gas
+  prevents any discount, even if there is a storage refund.""",
+    logic="QF_LIA",
+    decls="""(declare-const g Int) (declare-const floor_gas Int)
+(declare-const counter Int) (declare-const london Bool)
+(define-fun capped () Int (ite london (div g 5) (div g 2)))
+(define-fun refund () Int (ite (< counter capped) counter capped))
+(define-fun bill () Int (ite (> (- g refund) floor_gas) (- g refund) floor_gas))
+(define-fun before_refund () Int (ite (> g floor_gas) g floor_gas))
+(define-fun room () Int (- before_refund floor_gas))""",
+    hyps=[("gas quantities", f"(and (<= 0 g {MAX64}) (<= 0 floor_gas {MAX64}) (<= 0 counter {MAX64}))")],
+    goal="""(and (= (- before_refund bill) (ite (< room refund) room refund))
+     (=> (>= floor_gas g) (= bill floor_gas)))""",
+    sources=src(TX_PROCESSOR, "effectiveGasUsed"),
+    solver="z3",
+))
+
 theorem(Theorem(
     name="tx_priority_fee_bounded_for_all_fee_inputs",
     claim="""For ALL u256 base_fee, tip, max_fee (including skip_fee_validation callers with max_fee < base_fee):
@@ -2726,6 +3841,25 @@ READY_DEFS = """(declare-const ta Word) (declare-const fa Word) (declare-const i
     (ite (not (= f1 f2)) (bvugt f1 f2) (bvult i1 i2))))"""
 
 theorem(Theorem(
+    name="txpool_ready_tip_equals_execution_priority",
+    claim="""For every u256 child base fee, fee cap and priority cap, the pool's effective tip
+  equals the execution price less the base fee, floored at zero. This relates the two
+  arithmetic expressions, including a saturated base + tip and a cap below the base fee.
+  It does not imply that an underpriced transaction is eligible for inclusion.""",
+    logic="QF_LIA",
+    decls=EGP_INT_DEFS + """
+; txpool.zig: @min(priority, cap -| base), represented as bounded integers.
+(define-fun room () Int (ite (< maxfee base) 0 (- maxfee base)))
+(define-fun poolTip () Int (ite (< tip room) tip room))""",
+    hyps=[
+        ("u256 bounds", f"(and (<= 0 base {MAX256}) (<= 0 tip {MAX256}) (<= 0 maxfee {MAX256}))"),
+    ],
+    goal="(= poolTip prio)",
+    sources=src(TXPOOL, "effectiveTipAtBaseFee") + src(TX_PROCESSOR, "processTransactionWithOptions"),
+    solver="z3",
+))
+
+theorem(Theorem(
     name="txpool_ready_heap_priority_is_strict_total_order",
     claim="""For any shared u256 child base fee, u256 tips/fee caps and distinct usize pool indexes:
   readyHigherPriority is irreflexive, asymmetric, transitive, and total on distinct indexes, so the
@@ -2903,6 +4037,182 @@ theorem(Theorem(
 ))
 
 
+# The three maps are immutable during a shadow submission. Unique map keys
+# let us reason pointwise, including code-only and zero-storage-only accounts.
+GPU_SNAPSHOT = "src/gpu_snapshot.zig"
+
+theorem(Theorem(
+    name="gpu_snapshot_union_and_slot_projection",
+    claim="""For each address across all cache membership combinations, the snapshot emits exactly
+  one row iff the address belongs to the old union. It uses the account fields iff present,
+  preserves code independently and emits each existing storage key iff its u256 value is nonzero.""",
+    notes="""Assumes unique keys, stable lookups and complete map iteration. This models selection,
+  not pointer lifetimes, byte serialization, enum layout or the device's state loader.""",
+    logic="QF_BV",
+    decls="""(declare-const a Bool) (declare-const c Bool) (declare-const s Bool)
+(declare-const key_in_store Bool) (declare-const value Word)
+(define-fun from_code () Bool (and c (not a)))
+(define-fun from_store () Bool (and s (not a) (not c)))
+(define-fun emitted () (_ BitVec 3)
+  (bvadd (ite a #b001 #b000) (ite from_code #b001 #b000) (ite from_store #b001 #b000)))
+(define-fun copies_code () Bool (or (and a c) from_code))
+(define-fun use_map () Bool (or (and a s) (and from_code s) from_store))
+(define-fun emits_slot () Bool (and use_map key_in_store (distinct value (_ bv0 256))))""",
+    hyps=[],
+    goal="""(and (= emitted (ite (or a c s) #b001 #b000))
+     (= (or from_code from_store) (and (or a c s) (not a)))
+     (= copies_code c)
+     (= use_map s)
+     (= emits_slot (and s key_in_store (bvugt value (_ bv0 256)))))""",
+    sources=src(GPU_SNAPSHOT, "extras", "collect", "slots"),
+))
+
+theorem(Theorem(
+    name="gpu_snapshot_compaction_and_capacity",
+    claim="""Given u32 map counts on the 64-bit Metal host, filtering an entry per iteration
+  preserves written <= visited and the next retained entry fits. Combining the account count
+  with both filtered lengths cannot overflow usize or the byte size of the ABI array.""",
+    notes="""The selected entry count is bounded by the size of its own map. The 96-byte Account size is checked by a Zig test.
+  This proves an index/size invariant, not allocation success.""",
+    logic="QF_BV",
+    decls="""(declare-const acc (_ BitVec 32)) (declare-const codes (_ BitVec 32))
+(declare-const stores (_ BitVec 32)) (declare-const kept_c (_ BitVec 32))
+(declare-const kept_s (_ BitVec 32)) (declare-const visited (_ BitVec 32))
+(declare-const map_count (_ BitVec 32)) (declare-const written (_ BitVec 32)) (declare-const retain Bool)
+(define-fun next () (_ BitVec 32) (bvadd written (ite retain #x00000001 #x00000000)))
+(define-fun rows () U64 (bvadd ((_ zero_extend 32) acc)
+    ((_ zero_extend 32) kept_c) ((_ zero_extend 32) kept_s)))
+(define-fun limit () U64 (bvadd ((_ zero_extend 32) acc)
+    ((_ zero_extend 32) codes) ((_ zero_extend 32) stores)))""",
+    hyps=[("filtered lengths fit their maps", "(and (bvule kept_c codes) (bvule kept_s stores))"),
+          ("before processing a map entry", "(and (bvule written visited) (bvult visited map_count))")],
+    goal="""(and (bvult written map_count) (bvule written next)
+     (bvule next (bvadd visited #x00000001)) (bvule next map_count)
+     (bvule rows limit) (bvule limit (_ bv12884901885 64))
+     (bvule rows (bvudiv (_ bv18446744073709551615 64) (_ bv96 64))))""",
+    sources=src(GPU_SNAPSHOT, "extras", "collect"),
+))
+
+
+GPU_SHADOW = "src/gpu_shadow.zig"
+
+theorem(Theorem(
+    name="gpu_log_cursor_step",
+    claim="""For a valid cursor, each advance iteration skips exactly one exhausted receipt,
+  strictly reduces remaining receipts without wrapping and resets the index for any next length.
+  Once the loop stops, a matching callback position permits a safe read and a nonwrapping
+  increment. A mismatched position never permits a read, even at end-of-stream.""",
+    notes="""One inductive step on 64-bit slice lengths. The initial cursor is (0, 0).
+  At the end there is no current log slice and its length is unconstrained.""",
+    logic="QF_BV",
+    decls="""(declare-const n U64) (declare-const t U64) (declare-const i U64)
+(declare-const len U64) (declare-const next_len U64)
+(declare-const tx U64) (declare-const idx U64)
+(define-fun skip () Bool (and (bvult t n) (= i len)))
+(define-fun next_t () U64 (bvadd t (_ bv1 64)))
+(define-fun next_i () U64 (ite skip (_ bv0 64) (bvadd i (_ bv1 64))))
+(define-fun read_log () Bool
+  (and (not skip) (not (or (distinct tx t) (bvuge tx n) (distinct idx i)))))""",
+    hyps=[("cursor invariant", "(and (bvule t n) (=> (bvult t n) (bvule i len)))")],
+    goal="""(and
+  (=> skip (and (bvugt next_t t) (bvule next_t n)
+                (bvult (bvsub n next_t) (bvsub n t))
+                (= next_i (_ bv0 64)) (bvule next_i next_len)))
+  (= read_log (and (bvult t n) (bvult i len) (= tx t) (= idx i)))
+  (=> read_log (and (bvult tx n) (bvult idx len) (bvugt next_i i) (bvule next_i len))))""",
+    sources=src(GPU_SHADOW, "LogCheck.advance", "LogCheck.visit"),
+))
+
+theorem(Theorem(
+    name="gpu_log_stream_rejection",
+    claim="""After advance, a clean stream stays clean exactly for a matching event at the
+  next position or a finish at the end. Any previous mismatch sticks. Every rejection
+  points inside the receipt list or at the invalid-index sentinel.""",
+    notes="""CPU receipt count equals the result count. Cursor points at the next event
+  or end. Field equality is abstract and the visitor arguments are valid for the call.
+  The theorem models one visitor or finish transition, including trailing omissions.""",
+    logic="QF_BV",
+    decls="""(declare-const n U64) (declare-const t U64) (declare-const i U64)
+(declare-const tx U64) (declare-const idx U64)
+(declare-const addr_ok Bool) (declare-const topics_ok Bool) (declare-const data_ok Bool)
+(declare-const failed Bool) (declare-const prev U64) (declare-const finish Bool)
+(define-fun bad_pos () Bool (or (distinct tx t) (bvuge tx n) (distinct idx i)))
+(define-fun bad_data () Bool (or (not addr_ok) (not topics_ok) (not data_ok)))
+(define-fun reject () Bool (or failed (ite finish (bvult t n) (or bad_pos bad_data))))
+(define-fun where_failed () U64
+  (ite failed prev (ite (and (not finish) bad_pos (bvult tx t)) tx t)))""",
+    hyps=[("valid expected position and prior error", "(and (bvule t n) (=> failed (bvule prev n)))")],
+    goal="""(and
+  (= (not reject)
+     (and (not failed) (ite finish (= t n)
+       (and (bvult t n) (= tx t) (= idx i) addr_ok topics_ok data_ok))))
+  (=> failed (and reject (= where_failed prev)))
+  (=> reject (bvule where_failed n))
+  (=> (and reject (not failed) (= where_failed n))
+      (and (not finish) (= t n) (bvuge tx n))))""",
+    sources=src(GPU_SHADOW, "LogCheck.visit", "LogCheck.finish", "Pending.check"),
+))
+
+
+STATE_DIFF = "src/state_diff.zig"
+
+theorem(Theorem(
+    name="replay_history_reset_presence_and_slots",
+    claim="""At an arbitrary address and key, resetting a map, replaying its live slots and
+  synchronizing map presence reconstructs the requested post-state, even for an empty map,
+  an explicit zero slot or a key removed by a reset. Ordinary writes obey the same law.""",
+    notes="""Assumes a complete journal, accurate post-state lookups, unique writes per key,
+  and successful cache operations. The model concerns logical map contents after apply.
+  Allocation failure, observers and checkpoint rollback are exercised in Zig.""",
+    logic="QF_BV",
+    decls="""(declare-const old_map Bool) (declare-const old_key Bool) (declare-const old_value Word)
+(declare-const post_map Bool) (declare-const post_key Bool) (declare-const post_value Word)
+(declare-const map_reset Bool) (declare-const recorded_map Bool)
+(declare-const touched Bool) (declare-const other_put Bool)
+(define-fun kept_key () Bool (and (not map_reset) old_key))
+(define-fun ordinary () Bool (and (not map_reset) touched))
+(define-fun put_key () Bool (and post_key (or map_reset ordinary)))
+(define-fun replay_key () Bool (or put_key (and kept_key (not ordinary))))
+(define-fun replay_value () Word (ite put_key post_value old_value))
+(define-fun replay_map () Bool (or (and old_map (not map_reset)) put_key other_put))
+(define-fun create_empty () Bool (and recorded_map post_map (not replay_map)))
+(define-fun remove_map () Bool (and recorded_map (not post_map) replay_map))
+(define-fun result_map () Bool (or create_empty (and replay_map (not remove_map))))
+(define-fun result_key () Bool (and replay_key (not remove_map) (not create_empty)))""",
+    hyps=[("keys belong to maps", "(and (=> old_key old_map) (=> post_key post_map) (=> other_put post_map))"),
+          ("map changes are journaled", "(=> (or map_reset (distinct old_map post_map)) recorded_map)"),
+          ("unchanged keys retain membership and value",
+           "(=> (not (or touched map_reset)) (and (= old_key post_key) (=> old_key (= old_value post_value))))")],
+    goal="""(and (= result_map post_map) (= result_key post_key)
+     (=> result_key (= replay_value post_value))
+     (=> (and map_reset post_map (not post_key) (not other_put)) create_empty))""",
+    sources=src(STATE_DIFF, "captureStorage", "apply", "syncStorageMapPresence"),
+))
+
+theorem(Theorem(
+    name="replay_history_undo_capacity",
+    claim="""A successful reservation before a journaled removal covers its single undo append.
+  For an empty map recreation the three reserved records cover new account, slot put and
+  slot removal. No intermediate journal length wraps a 64-bit counter.""",
+    notes="""Assumes the pinned cache append counts, no concurrent writers, a well-formed
+  journal and ensureUnusedCapacity's successful return contract. The fallible allocation
+  path and mandatory reservation call sites are checked by injected failures in Zig.""",
+    logic="QF_BV",
+    decls="""(declare-const len (_ BitVec 64)) (declare-const cap (_ BitVec 64))
+(declare-const empty_map Bool) (declare-const journaling Bool)
+(define-fun reserved () (_ BitVec 64)
+  (ite journaling (ite empty_map (_ bv3 64) (_ bv1 64)) (_ bv0 64)))
+(define-fun first () (_ BitVec 64) (ite journaling (bvadd len (_ bv1 64)) len))
+(define-fun second () (_ BitVec 64) (ite (and journaling empty_map) (bvadd first (_ bv1 64)) first))
+(define-fun third () (_ BitVec 64) (ite (and journaling empty_map) (bvadd second (_ bv1 64)) second))""",
+    hyps=[("well-formed journal", "(bvule len cap)"),
+          ("successful reserve", "(bvuge (bvsub cap len) reserved)")],
+    goal="""(and (bvule len first) (bvule first second) (bvule second third)
+     (bvule third cap) (= third (bvadd len reserved)))""",
+    sources=src(STATE_DIFF, "reserveDelete", "apply", "syncStorageMapPresence"),
+))
+
+
 # ===========================================================================
 # Runner, Pin Checker, and Solver Driver
 # ===========================================================================
@@ -2990,6 +4300,14 @@ def write_proofs(expected: Dict[str, str], proofs_dir: Path, purge: bool) -> Non
         (proofs_dir / rel).write_text(text)
 
 
+def solver_status(returncode: int, stdout: str) -> str:
+    """Each generated file contains exactly one query. Reject partial output."""
+    status = stdout.strip()
+    if returncode == 0 and status in ("sat", "unsat", "unknown"):
+        return status
+    return "error"
+
+
 def solve_file(solver: str, path: Path, timeout_s: int) -> Tuple[str, float, str]:
     cmd = ["bitwuzla", str(path)] if solver == "bitwuzla" else ["z3", str(path)]
     t0 = time.monotonic()
@@ -2998,12 +4316,10 @@ def solve_file(solver: str, path: Path, timeout_s: int) -> Tuple[str, float, str
     except subprocess.TimeoutExpired:
         return "timeout", time.monotonic() - t0, ""
     dt = time.monotonic() - t0
-    out = proc.stdout.strip()
-    err = proc.stderr.strip()
-    first = out.splitlines()[0].strip() if out else ""
-    if proc.returncode != 0 and first not in ("sat", "unsat", "unknown"):
-        return "error", dt, err or out
-    return first, dt, out
+    status = solver_status(proc.returncode, proc.stdout)
+    if status == "error":
+        return status, dt, f"exit {proc.returncode}: {proc.stderr.strip()} {proc.stdout.strip()}"
+    return status, dt, proc.stdout.strip()
 
 
 def pick_solvers(choice: str) -> Optional[List[str]]:

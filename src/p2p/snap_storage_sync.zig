@@ -329,3 +329,135 @@ fn drainSingleContractStorage(syncer: anytype, initial_task: ContractTask, start
     }
     return error.Interrupted;
 }
+
+test "history: snap slot values preserve the inner RLP scalar at every byte width" {
+    const messages = @import("snap_messages.zig");
+    const t = std.testing;
+    var prng = std.Random.DefaultPrng.init(0x36366e0);
+    for (0..1024) |i| {
+        const width = i % 32 + 1;
+        var scalar: [32]u8 = undefined;
+        prng.random().bytes(&scalar);
+        scalar[0] |= 1;
+        const short = width == 1 and scalar[0] < 128;
+        // Hand-construct the two prefixes, independently of the RLP writer.
+        var expected: [34]u8 = undefined;
+        expected[0] = 0x81 + @as(u8, @intCast(width));
+        expected[1] = expected[0] - 1;
+        @memcpy(expected[2..][0..width], scalar[0..width]);
+        const inner = expected[if (short) 2 else 1 .. width + 2];
+        const outer = expected[if (short) 2 else 0 .. width + 2];
+        const entry = messages.SlotEntry{ .hash = zero_hash, .data = inner };
+        const reply = messages.StorageRanges{ .request_id = 1, .slots = &.{&.{entry}}, .proof = &.{} };
+        const wire = try reply.encode(t.allocator);
+        defer t.allocator.free(wire);
+        // The only field after the last slot is an empty proof list.
+        try t.expect(std.mem.endsWith(u8, wire[0 .. wire.len - 1], outer));
+        var decoded = try messages.StorageRanges.decode(t.allocator, wire);
+        defer decoded.deinit(t.allocator);
+        const payload = decoded.slots[0][0].data;
+        try t.expectEqualSlices(u8, inner, payload);
+        const value = try stream_client.decodeSlotRlpScalar(payload);
+        var buf: [32]u8 = undefined;
+        try t.expectEqualSlices(u8, scalar[0..width], flat_codec.encodeSlotValue(&buf, value));
+    }
+}
+
+test "history: snap replies refresh stale roots before penalties and batch verified writes" {
+    const messages = @import("snap_messages.zig");
+    const t = std.testing;
+    const pivot = [_]u8{0x71} ** 32;
+    const peer = 17;
+    const Client = struct {
+        fresh: ?[32]u8,
+        lookups: usize = 0,
+        drops: usize = 0,
+
+        fn fetchSingleAccount(self: *@This(), arena: std.mem.Allocator, root: [32]u8, key: [32]u8) !?[]const u8 {
+            try t.expectEqual(pivot, root);
+            try t.expectEqual(@as([32]u8, @splat(2)), key);
+            self.lookups += 1;
+            const live = self.fresh orelse return null;
+            var buf: [flat_codec.max_account_rlp_len]u8 = undefined;
+            return try arena.dupe(u8, flat_codec.encodeSlimAccount(&buf, .{ .storage_root = live }));
+        }
+
+        fn dropPeer(self: *@This(), id: u64) void {
+            if (id != peer) @panic("dropped unrelated peer");
+            self.drops += 1;
+        }
+    };
+    const Sync = struct {
+        allocator: std.mem.Allocator = t.allocator,
+        client: Client,
+        host: struct { node: struct { kv: kv_mod.KvBackend } },
+        repivots: std.atomic.Value(u64),
+        storage_slots_synced: std.atomic.Value(usize) = .init(0),
+    };
+    const State = enum { current, stale, missing, unchanged, still_invalid };
+    var prng = std.Random.DefaultPrng.init(0xa5bf1a4);
+    for (0..160) |i| {
+        const state: State = @enumFromInt(i % 5);
+        var mem = kv_mod.MemKv.init(t.allocator);
+        defer mem.deinit();
+        const kv = mem.backend();
+        const scalar = prng.random().int(u256) | 1;
+        var buf: [33]u8 = undefined;
+        const value = flat_codec.encodeSlotRlp(&buf, scalar);
+        const key: [32]u8 = @splat(@intCast(i));
+        const entry = messages.SlotEntry{ .hash = key, .data = value };
+        const valid = try snap_trie.root(t.allocator, &.{.{ .key = key, .value = value }});
+        const empty = i % 20 >= 10;
+        const actual = if (empty) snap_trie.empty_root else valid;
+        const fresh: ?[32]u8 = switch (state) {
+            .current, .stale => actual,
+            .missing => null,
+            .unchanged => zero_hash,
+            .still_invalid => max_hash,
+        };
+        var sync = Sync{
+            .client = .{ .fresh = fresh },
+            .host = .{ .node = .{ .kv = kv } },
+            .repivots = .init((i / 5) % 2),
+        };
+        // Two good accounts bracket the test account. A skipped group must
+        // neither discard a preceding write nor prevent a subsequent write.
+        const tasks = [_]ContractTask{
+            .{ .account_hash = @splat(1), .storage_root = valid },
+            .{ .account_hash = @splat(2), .storage_root = if (state == .current) actual else zero_hash },
+            .{ .account_hash = @splat(3), .storage_root = valid },
+        };
+        const group: []const messages.SlotEntry = &.{entry};
+        const response = messages.StorageRanges{
+            .request_id = i,
+            .slots = &.{ group, if (empty) &.{} else group, group },
+            .proof = &.{},
+        };
+        const wire = try response.encode(t.allocator);
+        defer t.allocator.free(wire);
+        var decoded = try messages.StorageRanges.decode(t.allocator, wire);
+        defer decoded.deinit(t.allocator);
+        const result = try applyStorageReply(&sync, pivot, &tasks, null, .{ .ranges = decoded, .peer = peer });
+        try t.expectEqual(tasks.len, result.consumed);
+        try t.expect(result.continuation == null);
+        try t.expectEqual(@as(usize, @intFromBool(state != .current)), sync.client.lookups);
+        try t.expectEqual(@as(usize, @intFromBool(state == .unchanged or state == .still_invalid)), sync.client.drops);
+        const stored = !empty and (state == .current or state == .stale);
+        try t.expectEqual(2 + @as(usize, @intFromBool(stored)), sync.storage_slots_synced.load(.monotonic));
+        const refreshed = state != .current and fresh != null;
+        // Each MemKv write publishes one even generation (+2). The three
+        // groups must share one storage write, plus an optional account update.
+        try t.expectEqual(@as(u64, if (refreshed) 4 else 2), mem.generation.load(.acquire));
+        var bytes: std.ArrayList(u8) = .empty;
+        defer bytes.deinit(t.allocator);
+        try t.expectEqual(refreshed, try kv.get(.accounts, &tasks[1].account_hash, &bytes, t.allocator));
+        if (refreshed) try t.expectEqual(fresh.?, (try flat_codec.decodeAccount(bytes.items)).storage_root);
+        for (tasks, 0..) |task, index| {
+            bytes.clearRetainingCapacity();
+            const row = flat_keys.storageKey(task.account_hash, key);
+            const found = try kv.get(.storage, &row, &bytes, t.allocator);
+            try t.expectEqual(index != 1 or stored, found);
+            if (found) try t.expectEqual(scalar, try flat_codec.decodeSlotValue(bytes.items));
+        }
+    }
+}

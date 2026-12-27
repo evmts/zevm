@@ -20,12 +20,19 @@ import { NativeNode } from '@evmts/zevm'
 const node = new NativeNode({ chainId: 31337 })
 try {
   console.log(node.rpc('{"jsonrpc":"2.0","id":1,"method":"eth_chainId"}'))
+  console.log(await node.rpcAsync('{"jsonrpc":"2.0","id":2,"method":"eth_blockNumber"}'))
 } finally {
   node.close()
 }
 ```
 
-`rpc` accepts raw JSON and returns response JSON, or `null` for a notification. Calls are synchronous. Serialize access to each node. `close` is idempotent and subsequent RPC calls fail; garbage collection is a final fallback for releasing handles. Use TEVM's event-emitting wrapper for asynchronous serialized requests and lifecycle events.
+`rpc` accepts raw JSON and returns response JSON or `null` for a notification. It blocks the event loop until the request finishes. Use `rpcAsync` for fork requests that may wait on an upstream server. It runs on the libuv thread pool and returns a promise for the same result.
+
+Await each request before starting the next on the same node. During a pending request, `rpc` throws and `rpcAsync` rejects with code `ZEVM_BUSY`. TEVM's wrapper adds request queueing and lifecycle events.
+
+Calling `close()` more than once is safe. It blocks new requests immediately. An in-flight request still settles before the addon releases the node.
+
+For a persistent node, use `createFullClient({ datadir })`. It defaults to `storageEngine: "flat_lsm"` and `allowEngineMethods: true`. Both options also accept snake_case names. For example, `createFullClient({ datadir, allow_engine_methods: false })` disables Engine methods. If you provide both spellings of either setting, the defined camelCase value wins.
 
 The loader prefers an explicitly configured `ZEVM_NATIVE_PATH`, then a matching platform package, then the locally built addon. It rejects addons without execution bindings. The existing `LightClient` wrapper remains available independently.
 

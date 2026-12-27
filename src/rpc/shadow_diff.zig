@@ -577,7 +577,8 @@ test "shadow_diff translates batched FCU -> batched getPayload, handles skipped+
                         break :blk "[{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"executionPayload\":{\"stateRoot\":\"0xaa\"}}}," ++
                             "{\"jsonrpc\":\"2.0\",\"id\":4,\"result\":{\"executionPayload\":{\"stateRoot\":\"0xbb\"}}}]";
                     },
-                    else => "{\"jsonrpc\":\"2.0\",\"id\":5,\"result\":\"TOP_SECRET_GETH_VALUE_999\"}",
+                    else => "[{\"jsonrpc\":\"2.0\",\"id\":5,\"result\":\"TOP_SECRET_GETH_VALUE_999\"}," ++
+                        "{\"jsonrpc\":\"2.0\",\"id\":6,\"error\":{\"code\":-32000}}]",
                 };
                 var head_buf: [256]u8 = undefined;
                 const head = std.fmt.bufPrint(
@@ -643,8 +644,11 @@ test "shadow_diff translates batched FCU -> batched getPayload, handles skipped+
     sd.observe(
         allocator,
         false,
-        "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"eth_call\",\"params\":[\"SECRET_REQ_PARAM_888\"]}",
-        "{\"jsonrpc\":\"2.0\",\"id\":5,\"result\":\"TOP_SECRET_ZEVM_VALUE_777\"}",
+        "[{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"eth_call\",\"params\":[\"SECRET_REQ_PARAM_888\"]}," ++
+            "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"eth_call\",\"params\":[{\"error\":{\"code\":876543210}}]}]",
+        "[{\"jsonrpc\":\"2.0\",\"id\":6,\"error\":{\"code\":{\"code\":987654321}}}," ++
+            "{\"jsonrpc\":\"2.0\",\"id\":5,\"result\":\"TOP_SECRET_ZEVM_VALUE_777\"}," ++
+            "{\"jsonrpc\":\"2.0\",\"id\":6,\"error\":{\"code\":-32001}}]",
     );
 
     const snap = sd.snapshot();
@@ -662,4 +666,8 @@ test "shadow_diff translates batched FCU -> batched getPayload, handles skipped+
     try std.testing.expect(std.mem.indexOf(u8, dump_bytes, "TOP_SECRET_GETH_VALUE_999") == null);
     try std.testing.expect(std.mem.indexOf(u8, dump_bytes, "TOP_SECRET_ZEVM_VALUE_777") == null);
     try std.testing.expect(std.mem.indexOf(u8, dump_bytes, "SECRET_REQ_PARAM_888") == null);
+    try std.testing.expect(std.mem.indexOf(u8, snap.lastDiff(), "duplicate response id in zevm") != null);
+    try std.testing.expect(std.mem.indexOf(u8, dump_bytes, "876543210") == null);
+    try std.testing.expect(std.mem.indexOf(u8, dump_bytes, "987654321") == null);
+    try std.testing.expect(std.mem.indexOf(u8, dump_bytes, "-32000") != null);
 }

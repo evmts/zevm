@@ -236,6 +236,8 @@ pub const ResetForkMode = union(enum) {
 };
 
 pub const NodeConfig = struct {
+    /// Compare local mining receipts against Guillotine Metal, without committing GPU state.
+    gpu_shadow: bool = false,
     fork_follow: bool = false,
     mode: Mode = .trusted,
     chain_id: u64 = DEFAULT_CHAIN_ID,
@@ -1033,6 +1035,7 @@ pub const NodeRuntime = struct {
         return light_only_build or self.mode == .light;
     }
 
+    gpu_shadow: ?@import("../gpu_shadow.zig").Shadow = null,
     execution_api_timestamps: bool = false,
     event_hub: ?*exex.EventHub = null,
     rebase_tracker: ?*rebase_fork.RebaseTracker = null,
@@ -1329,6 +1332,12 @@ pub const NodeRuntime = struct {
 
     pub fn init(allocator: std.mem.Allocator, config_opt: ?NodeConfig) !NodeRuntime {
         const config = config_opt orelse NodeConfig{};
+        if (config.gpu_shadow) {
+            if (!zevm_build_options.gpu_metal) return error.GpuMetalNotBuilt;
+            if (config.mode != .trusted or config.datadir != null or config.fork_url != null or
+                config.evm_backend == .external or config.post_quantum.enable_pq_precompiles)
+                return error.GpuRequiresLocalState;
+        }
         if (config.fork_cache_dir) |dir| {
             if (!isValidForkCacheDir(dir)) return error.InvalidForkCacheDir;
         }
@@ -1675,6 +1684,7 @@ pub const NodeRuntime = struct {
         return .{
             .allocator = allocator,
             .platform = services,
+            .gpu_shadow = if (config.gpu_shadow) .{} else null,
             .evm_backend = config.evm_backend,
             .inspector = config.inspector,
             .block_hooks = config.block_hooks,
@@ -2610,6 +2620,7 @@ pub const NodeRuntime = struct {
             }
 
             var block_options = mining_coordinator.MiningBlockOptions{
+                .gpu_shadow = if (self.gpu_shadow) |*shadow| shadow else null,
                 .prevrandao = coordinator.next_prevrandao,
                 .dev_runtime = &self.dev_runtime,
                 .skip_invalid_transactions = true,
@@ -4360,6 +4371,7 @@ pub const NodeRuntime = struct {
     }
 
     pub fn reset(self: *NodeRuntime, mode: ResetForkMode) !void {
+        if (mode == .replace and self.gpu_shadow != null) return error.GpuRequiresLocalState;
         if (mode == .replace and !self.platform.hasHttp() and self.fork_rpc_resolver == null) return error.ModeUnsupported;
         self.runtime_mutex.lock();
         defer self.runtime_mutex.unlock();
@@ -4448,6 +4460,7 @@ pub const NodeRuntime = struct {
 
     pub fn deinit(self: *NodeRuntime) void {
         self.stopBackgroundServices();
+        if (self.gpu_shadow) |*shadow| shadow.deinit();
         if (comptime !light_only_build) runtime_full.detach(self);
         runtime_disk.detach(self);
         self.datadir_lock.release();

@@ -1362,3 +1362,83 @@ test "txpool addWithBaseNonce rejects stale nonces and evicts stale queued txs o
     try testing.expectEqual(@as(usize, 1), pool.items().len);
     try testing.expectEqual(@as(u64, 5), pool.items()[0].nonce);
 }
+
+test "child fee history: effective tip equals price less burn at full width" {
+    const max = std.math.maxInt(u256);
+    const tx = testTx(testSender(1), 0, 1, max - 1, max - 2);
+    try testing.expectEqual(@as(u256, max - 2), effectiveTipAtBaseFee(tx, 0));
+    try testing.expectEqual(@as(u256, 1), effectiveTipAtBaseFee(tx, max - 2));
+    try testing.expectEqual(@as(u256, 0), effectiveTipAtBaseFee(tx, max - 1));
+    try testing.expectEqual(@as(u256, 0), effectiveTipAtBaseFee(tx, max));
+}
+
+test "child fee history: heap agrees with a scan of executable sender heads" {
+    const allocator = testing.allocator;
+    var prng = std.Random.DefaultPrng.init(0xc20f142);
+    const random = prng.random();
+    const senders = 8;
+    const depth = 4;
+
+    for (0..32) |_| {
+        var pool = TransactionPool.init(allocator);
+        defer pool.deinit();
+        var insertion: [senders * depth]u8 = undefined;
+        for (&insertion, 0..) |*id, i| id.* = @intCast(i);
+        random.shuffle(u8, &insertion);
+        for (insertion) |id| {
+            const cap = random.intRangeAtMost(u64, 1, 16);
+            const priority = random.intRangeAtMost(u64, 0, cap);
+            try pool.add(allocator, testTx(testSender(id / depth), id % depth, id, cap, priority));
+        }
+
+        // Independent model: scan insertion order to break ties. Compare
+        // prices after burning the base fee, without using heap operations.
+        for ([_]u256{ 0, 1, 7, 8, 15, 16 }) |base| {
+            var next = [_]u64{0} ** senders;
+            const ready = try pool.getReadyAtBaseFee(allocator, base);
+            defer allocator.free(ready);
+            try testing.expectEqual(insertion.len, ready.len);
+            for (ready) |actual| {
+                var best: ?u8 = null;
+                var best_tip: u256 = 0;
+                var best_cap: u256 = 0;
+                for (pool.items()) |tx| {
+                    const id = tx.hash[0];
+                    if (tx.nonce != next[id / depth]) continue;
+                    const price = @min(tx.max_fee_per_gas, base + tx.max_priority_fee_per_gas);
+                    const tip = if (price > base) price - base else 0;
+                    if (best == null or tip > best_tip or (tip == best_tip and tx.max_fee_per_gas > best_cap)) {
+                        best = id;
+                        best_tip = tip;
+                        best_cap = tx.max_fee_per_gas;
+                    }
+                }
+                try testing.expectEqual(best.?, actual.hash[0]);
+                next[best.? / depth] += 1;
+            }
+        }
+    }
+}
+
+fn checkChildTip(_: void, input: []const u8) !void {
+    // Interleave little-endian bytes so even a three-byte seed selects
+    // base, cap and priority independently. Widen before adding the tip.
+    var words = [_][32]u8{[_]u8{0} ** 32} ** 3;
+    for (input[0..@min(input.len, 96)], 0..) |byte, i| words[i % 3][i / 3] = byte;
+    const base = std.mem.readInt(u256, &words[0], .little);
+    const cap = std.mem.readInt(u256, &words[1], .little);
+    const priority = std.mem.readInt(u256, &words[2], .little);
+    const price = @min(@as(u257, base) + priority, cap);
+    const tip: u256 = if (price > base) @intCast(price - base) else 0;
+    try testing.expectEqual(tip, effectiveTipAtBaseFee(testTx(testSender(1), 0, 1, cap, priority), base));
+}
+
+test "child fee history: fuzz effective tip against widened execution price" {
+    try testing.fuzz({}, checkChildTip, .{ .corpus = &.{
+        "\x64\x65\x64",
+        "\x64\x78\x0a",
+        "\x65\x64\x01",
+        "\xff" ** 96,
+        "\xfe\xff\xff" ++ "\xff" ** 93,
+    } });
+}

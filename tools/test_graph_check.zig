@@ -113,7 +113,10 @@ fn collectImports(
             .saw_lparen => {
                 state = .start;
                 if (tok.tag != .string_literal or slice.len < 2) continue;
-                const import_path = slice[1 .. slice.len - 1];
+                // @import receives the decoded Zig string, including escaped
+                // separators, dots and filename characters.
+                const import_path = try std.zig.string_literal.parseAlloc(allocator, slice);
+                defer allocator.free(import_path);
                 if (!std.mem.endsWith(u8, import_path, ".zig")) continue;
 
                 const resolved = try normalizeImportPath(allocator, file_dir, import_path);
@@ -159,4 +162,54 @@ fn normalizeImportPath(
         try out.appendSlice(allocator, component);
     }
     return out.toOwnedSlice(allocator);
+}
+
+test "test declarations count but strings, comments and identifiers do not" {
+    try std.testing.expect(hasTestToken("test {}"));
+    try std.testing.expect(hasTestToken("test \"rpc\" {}"));
+    try std.testing.expect(!hasTestToken(
+        \\// test {}
+        \\const @"test" = "test";
+        \\const contest = 1;
+        \\const block =
+        \\    \\test {}
+        \\;
+    ));
+}
+
+test "test graph resolves escaped imports and queues each file once" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var reachable = std.StringHashMap(void).init(allocator);
+    var queue = std.ArrayList([]const u8).empty;
+    const contents =
+        \\// @import("fake.zig")
+        \\const decoy = "@import(\"absent.zig\")";
+        \\test { _ = @import ("../src/./root\x2ezig"); }
+        \\test { _ = @import ("../src/root.zig"); }
+        \\test { _ = @import ("../src/\u{72}oot.zig"); }
+    ;
+    for (0..1024) |_| {
+        try collectImports(allocator, "tools/test_graph_check.zig", contents, &reachable, &queue);
+    }
+    try std.testing.expectEqual(1, reachable.count());
+    try std.testing.expectEqual(1, queue.items.len);
+    try std.testing.expectEqualStrings("src/root.zig", queue.items[0]);
+}
+
+test "relative imports stay inside the workspace" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    try std.testing.expectError(error.InvalidImportPath, normalizeImportPath(allocator, "src/rpc", "../../../test.zig"));
+    var rng = std.Random.DefaultPrng.init(0x5eed0042);
+    for (0..512) |_| {
+        const depth = rng.random().uintLessThan(usize, 64);
+        var text = std.ArrayList(u8).empty;
+        for (0..depth) |_| try text.appendSlice(allocator, "./sub//");
+        for (0..depth) |_| try text.appendSlice(allocator, "../");
+        try text.appendSlice(allocator, "router.zig");
+        try std.testing.expectEqualStrings("src/rpc/router.zig", try normalizeImportPath(allocator, "src/rpc", text.items));
+    }
 }

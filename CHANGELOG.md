@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Add opt-in [Metal comparisons](./tools/metal/README.md) for locally mined transactions on Apple silicon. Existing CPU builds and configurations are unchanged.
+- Keep unrelated contracts' storage slots in the `flat_lsm` read cache when a flush wipes a contract's storage. Previously, one wipe cleared every cached slot.
+- Add `--arrival-ms=N` to `bench/cross-client/chain_1000_bench.mjs`. Blocks then arrive at a fixed interval, and the results include queueing latency, start lag, missed deadlines and delivered rate. Runs without the flag are unchanged.
+
 ### Windows addon portability
 
 - Use full-width counters and WAL sequences on 32-bit native builds. Keep parallel EVM execution limited to targets with the full Guillotine backend.

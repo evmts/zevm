@@ -95,7 +95,7 @@ jobs:
         run: |
           set -euo pipefail
           case "$SECONDS_INPUT" in
-            ''|*[!0-9]*) echo "::error::campaign_seconds must be a positive integer" >&2; exit 1 ;;
+            ''|0*|*[!0-9]*) echo "::error::campaign_seconds must be a positive integer" >&2; exit 1 ;;
           esac
           zig build fuzz-campaign -Doptimize=ReleaseSafe -- \
             --seconds="$SECONDS_INPUT" --threads="$(nproc)"
@@ -108,7 +108,7 @@ jobs:
         run: |
           set -euo pipefail
           case "$SECONDS_INPUT" in
-            ''|*[!0-9]*) echo "::error::fuzz_seconds must be a positive integer" >&2; exit 1 ;;
+            ''|0*|*[!0-9]*) echo "::error::fuzz_seconds must be a positive integer" >&2; exit 1 ;;
           esac
           bash tools/fuzz_ubuntu.sh --local --skip-properties --optimize ReleaseSafe \
             --seconds "$SECONDS_INPUT" --jobs "$(nproc)"

@@ -6,7 +6,9 @@
     "build:docs": "npm --prefix ../../docs run build && rm -rf public && mkdir -p public && cp -R ../../docs/dist/. public/",
     "deploy": "npm run build:docs && alchemy deploy",
     "destroy": "alchemy destroy",
-    "dev": "alchemy dev"
+    "dev": "alchemy dev",
+    "test": "node --test test/*.test.js",
+    "verify:redirects": "node test/prove-redirects.js"
   },
   "dependencies": {
     "alchemy": "^0.94.0"

@@ -602,3 +602,32 @@ test "qualification map validator rejects bare zig file with no tests" {
         validateMapJson(std.testing.allocator, json, .{}),
     );
 }
+
+test "each required metadata mapping survives exact matching and duplicate checks" {
+    const allocator = std.testing.allocator;
+    for (release_asset_surface_ids, 0..) |required, i| {
+        // Preserve valid surface-id syntax while changing one character at a time.
+        const start = std.mem.indexOf(u8, valid_map_json, required) orelse return error.MissingField;
+        const map = try allocator.dupe(u8, valid_map_json);
+        defer allocator.free(map);
+        for (map[start..][0..required.len]) |*character| {
+            const saved = character.*;
+            defer character.* = saved;
+            character.* = '9';
+            try std.testing.expectError(error.MissingRequiredReleaseAssetMapping, validateMapJson(allocator, map, .{}));
+        }
+        const duplicate = try std.mem.replaceOwned(u8, allocator, map, required, release_asset_surface_ids[1 - i]);
+        defer allocator.free(duplicate);
+        try std.testing.expectError(error.DuplicateSurface, validateMapJson(allocator, duplicate, .{}));
+    }
+}
+
+test "release evidence resolves each named test and clears inherited file after a gate" {
+    const allocator = std.testing.allocator;
+    const first = "release tuple generator emits valid json";
+    const second = "light default checkpoints generator emits valid json";
+    const file = "src/release_metadata.zig";
+    try validateCoveredAssertionEvidence(allocator, file ++ "::" ++ first ++ "; " ++ second);
+    try std.testing.expectError(error.MissingAssertionTest, validateCoveredAssertionEvidence(allocator, file ++ ":" ++ first ++ "; " ++ second ++ " stale"));
+    try std.testing.expectError(error.InvalidAssertionEvidence, validateCoveredAssertionEvidence(allocator, file ++ ":" ++ first ++ "; zig build test; " ++ second));
+}

@@ -33,6 +33,103 @@ fn makeBenchDir(allocator: std.mem.Allocator, tag: []const u8) ![]u8 {
     return dir;
 }
 
+const wipe_bench_slots = 4096;
+
+/// One flush over a warm `ReadCache`, then the reads the next block would issue.
+const WipeFlushCtx = struct {
+    allocator: std.mem.Allocator,
+    db: *flat.FlatDb,
+    slot_hashes: *const [wipe_bench_slots][32]u8,
+    /// Contract rewritten before every iteration, then wiped if `wipe` is set.
+    victim: [32]u8,
+    victim_slots: usize,
+    wipe: bool,
+    /// Contract whose slots are read after the timed flush.
+    reader: [32]u8,
+    tip: [32]u8 = undefined,
+    acc: u256 = 0,
+
+    fn pushBlock(self: *WipeFlushCtx, wipe: bool) !void {
+        const parent = self.db.persistedMarker();
+        const number = parent.number + 1;
+        self.tip = hashFromU64(50_000_000 + number);
+        var layer = flat.BlockLayer.init(self.allocator, number, self.tip, parent.hash, self.tip);
+        errdefer layer.deinit();
+        if (wipe) {
+            try layer.markStorageWiped(self.victim);
+        } else for (self.slot_hashes[0..self.victim_slots]) |slot_hash| {
+            try layer.putStorage(flat.keys.storageKey(self.victim, slot_hash), number);
+        }
+        try self.db.pushLayer(layer);
+    }
+
+    fn setup(self: *WipeFlushCtx) !void {
+        try self.pushBlock(false);
+        try self.db.flushTo(self.tip, false);
+        try self.pushBlock(self.wipe);
+    }
+
+    fn bench(self: *WipeFlushCtx) !void {
+        try self.db.flushTo(self.tip, false);
+        for (self.slot_hashes) |slot_hash| {
+            self.acc +%= try self.db.getStorageByHash(self.tip, self.reader, slot_hash);
+        }
+        std.mem.doNotOptimizeAway(&self.acc);
+    }
+
+    fn teardown(_: *WipeFlushCtx) void {}
+};
+
+/// Cost of a storage wipe to the read cache, over the production LSM backend:
+/// - `flush_wipe_other_contract`: a small wipe must not cool an unrelated hot contract.
+/// - `flush_no_wipe_control`: the same reads after a flush that only rewrites slots.
+/// - `flush_wipe_hot_contract`: countercase. Every slot read was erased, so scoped
+///   eviction saves no reads and pays for one eviction per erased slot.
+fn runWipeFlushBenches(allocator: std.mem.Allocator, runner: *harness.Runner) !void {
+    const dir = try makeBenchDir(allocator, "fullnode-wipe-flush");
+    defer {
+        std.fs.cwd().deleteTree(dir) catch {};
+        allocator.free(dir);
+    }
+    var kv: lsm.NativeFlatKv = undefined;
+    try kv.init(allocator, dir, .{ .cache_bytes = 32 * 1024 * 1024, .full_sync = false });
+    defer kv.deinit();
+    var db = try flat.FlatDb.open(allocator, kv.backend(), .{ .cache_bytes = 16 * 1024 * 1024 });
+    defer db.deinit();
+
+    var slot_hashes: [wipe_bench_slots][32]u8 = undefined;
+    for (&slot_hashes, 0..) |*slot_hash, i| slot_hash.* = flat.keys.slotHash(i);
+    const hot = flat.keys.accountHash(addrFromU64(1).bytes);
+    const small = flat.keys.accountHash(addrFromU64(2).bytes);
+    const large = flat.keys.accountHash(addrFromU64(3).bytes);
+
+    // Persist the hot contract and move it into SSTables, where production cold reads land.
+    var ctx = WipeFlushCtx{
+        .allocator = allocator,
+        .db = &db,
+        .slot_hashes = &slot_hashes,
+        .victim = hot,
+        .victim_slots = wipe_bench_slots,
+        .wipe = false,
+        .reader = hot,
+    };
+    try ctx.pushBlock(false);
+    try db.flushTo(ctx.tip, false);
+    try kv.flush();
+
+    ctx.victim = small;
+    ctx.victim_slots = 8;
+    const opts = harness.BenchOptions{ .warmup_iters = 2, .min_iters = 1, .max_iters = 16 };
+    const Ctx = WipeFlushCtx;
+    try runner.runWithSetup("fullnode/flush_no_wipe_control", &ctx, Ctx.setup, Ctx.bench, Ctx.teardown, opts);
+    ctx.wipe = true;
+    try runner.runWithSetup("fullnode/flush_wipe_other_contract", &ctx, Ctx.setup, Ctx.bench, Ctx.teardown, opts);
+    ctx.victim = large;
+    ctx.victim_slots = wipe_bench_slots;
+    ctx.reader = large;
+    try runner.runWithSetup("fullnode/flush_wipe_hot_contract", &ctx, Ctx.setup, Ctx.bench, Ctx.teardown, opts);
+}
+
 pub fn main() !void {
     const allocator = std.heap.smp_allocator;
     const cfg = try harness.parseArgs(allocator, "fullnode");
@@ -211,6 +308,9 @@ pub fn main() !void {
             }
         }.f, .{ .warmup_iters = 2 });
     }
+
+    // 5. FlatDb flush + next-block slot reads around contract storage wipes
+    try runWipeFlushBenches(allocator, &runner);
 
     try runner.finish();
 }

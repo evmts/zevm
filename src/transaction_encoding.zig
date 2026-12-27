@@ -2159,3 +2159,16 @@ test "RLP integer widths decode big endian values and reject noncanonical zero" 
     }
     try std.testing.expectError(error.InvalidLength, rlpStringToU256(&input));
 }
+
+test "managed legacy envelope tags preserve chain and parity around each width boundary" {
+    for (0..63) |bit| {
+        const chain = @as(u64, 1) << @as(u6, @intCast(bit));
+        for ([_]u8{ 0, 1 }) |parity| {
+            const v = try eip155V(chain, parity);
+            try std.testing.expectEqual(parity, legacyRecoveryId(v));
+            try std.testing.expectEqual(chain, (v - 35) / 2);
+            try std.testing.expect(!legacyVIsValidForFork(v, .TANGERINE_WHISTLE));
+            try std.testing.expect(legacyVIsValidForFork(v, .SPURIOUS_DRAGON));
+        }
+    }
+}

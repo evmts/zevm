@@ -2184,3 +2184,129 @@ test "ordered trie root matches Voltaire TrieHash across boundary counts and inl
         }
     }
 }
+
+test "GPU shadow overlaps local blocks, preserves rollback and handles refusal" {
+    if (!@import("zevm_build_options").gpu_metal) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const gpu = @import("gpu_shadow.zig");
+    var shadow: gpu.Shadow = .{};
+    defer shadow.deinit();
+    var sm = try state_manager.StateManager.init(a, null);
+    defer sm.deinit();
+    var adapter = host_adapter.HostAdapter{ .state = &sm };
+    const sender = primitives.Address{ .bytes = @splat(0x22) };
+    const recipient = primitives.Address{ .bytes = @splat(0x33) };
+    const contract = primitives.Address{ .bytes = @splat(0x44) };
+    try sm.setBalance(sender, 1_000_000_000);
+    // SLOAD, SSTORE, REVERT. The contract and slot have no balance entry.
+    try sm.setCode(contract, &.{ 0x5f, 0x54, 0x60, 1, 0x01, 0x5f, 0x55, 0x5f, 0x5f, 0xfd });
+    try sm.setStorage(contract, 0, 17);
+    const ctx = blockContextWithGasLimit(1_000_000);
+    const opts = block_builder.BuildBlockOptions{
+        .gpu_shadow = &shadow,
+        .fork = .cancun,
+        .hardfork_config = hardfork_schedule.ChainConfig{ .cancun_timestamp = 0 },
+        .withdrawals = &.{},
+    };
+    var txs: [2]tx_processor.ExecutionTx = undefined;
+    for (&txs, 0..) |*item, i| {
+        item.* = .{
+            .caller = sender,
+            .tx = makeLegacyTx(.{
+                .to = if (i == 0) recipient else contract,
+                .value = 11,
+                .data = &.{},
+                .gas_limit = 100_000,
+                .gas_price = 1,
+                .nonce = i,
+            }),
+        };
+    }
+    txs[0].receipt_type = .eip2930;
+    txs[0].access_list = &.{.{ .address = recipient, .storage_keys = &.{@splat(1)} }};
+    txs[1].receipt_type = .eip1559;
+    txs[1].max_fee_per_gas = 1;
+    txs[1].max_priority_fee_per_gas = 1;
+    for (0..2) |i| {
+        var result = try block_builder.buildBlockWithOptions(a, &sm, adapter.hostInterface(), &txs, ctx, opts);
+        defer result.deinit(a);
+        try std.testing.expectEqual(2 * (i + 1), shadow.checked);
+        try std.testing.expect(result.receipts[0].status.?.success);
+        try std.testing.expect(!result.receipts[1].status.?.success);
+        try std.testing.expectEqual(17, try sm.getStorage(contract, 0));
+        try std.testing.expectEqual(11 * (i + 1), try sm.getBalance(recipient));
+        for (&txs) |*item| item.tx.nonce += 2;
+    }
+    try std.testing.expectEqual(0, shadow.mismatches);
+    const handle = shadow.handle;
+    txs[0].receipt_type = .eip7702;
+    try std.testing.expect(shadow.start(a, &sm, &txs, ctx, .CANCUN) == null);
+    try std.testing.expectEqual(1, shadow.skipped);
+    try std.testing.expectEqual(handle, shadow.handle);
+    txs[0].receipt_type = .eip2930;
+    txs[0].tx.nonce = 10;
+    try std.testing.expectError(error.InvalidIncludedTransaction, block_builder.buildBlockWithOptions(
+        a,
+        &sm,
+        adapter.hostInterface(),
+        &txs,
+        ctx,
+        opts,
+    ));
+    try std.testing.expect(shadow.handle == null);
+    try std.testing.expectEqual(22, try sm.getBalance(recipient));
+}
+
+// 75ec7af: without a schedule the later of the configured fork and
+// mainnet timestamp governs the Osaka gas ceiling for supplied blocks.
+test "admission history: Osaka gas ceiling follows the block rules at activation" {
+    const allocator = std.testing.allocator;
+    const activation = 1_764_798_551;
+    const sender = primitives.Address.fromU256(0x1000);
+    const recipient = primitives.Address.fromU256(0x2000);
+    const Case = struct {
+        fork: block_builder.Hardfork,
+        timestamp: u64,
+        schedule: ?hardfork_schedule.ChainConfig = null,
+        capped: bool,
+    };
+    for ([_]Case{
+        .{ .fork = .prague, .timestamp = activation - 1, .capped = false },
+        .{ .fork = .prague, .timestamp = activation, .capped = true },
+        .{ .fork = .osaka, .timestamp = activation - 1, .capped = true },
+        .{ .fork = .osaka, .timestamp = activation, .schedule = hardfork_schedule.chainConfigForHardfork(.PRAGUE), .capped = false },
+        .{ .fork = .prague, .timestamp = activation - 1, .schedule = hardfork_schedule.chainConfigForHardfork(.OSAKA), .capped = true },
+    }) |case| {
+        for ([_]u64{ 16_777_215, 16_777_216, 16_777_217 }) |gas| {
+            var sm = try state_manager.StateManager.init(allocator, null);
+            defer sm.deinit();
+            var adapter = host_adapter.HostAdapter{ .state = &sm };
+            try system_contracts.installGenesis(&sm);
+            try sm.setBalance(sender, 1_000_000_000);
+            var ctx = blockContextWithGasLimit(30_000_000);
+            ctx.block_timestamp = case.timestamp;
+            const txs = [_]tx_processor.ExecutionTx{.{
+                .caller = sender,
+                .tx = makeLegacyTx(.{ .to = recipient, .value = 1, .data = &.{}, .gas_limit = gas, .gas_price = 1, .nonce = 0 }),
+            }};
+            const built = block_builder.buildBlockWithOptions(allocator, &sm, adapter.hostInterface(), &txs, ctx, .{
+                .fork = case.fork,
+                .hardfork_config = case.schedule,
+                .withdrawals = &.{},
+                .parent_hash = [_]u8{0x11} ** 32,
+                .parent_beacon_block_root = [_]u8{0} ** 32,
+            });
+            if (case.capped and gas > 16_777_216) {
+                try std.testing.expectError(error.InvalidIncludedTransaction, built);
+                try std.testing.expectEqual(@as(u64, 0), try sm.getNonce(sender));
+                try std.testing.expectEqual(@as(u256, 1_000_000_000), try sm.getBalance(sender));
+                continue;
+            }
+            var result = try built;
+            defer result.deinit(allocator);
+            try std.testing.expectEqualSlices(usize, &.{0}, result.included_tx_indexes);
+            try std.testing.expectEqual(@as(u64, 21_000), result.total_gas_used);
+            try std.testing.expectEqual(@as(u256, 1), try sm.getBalance(recipient));
+        }
+    }
+}

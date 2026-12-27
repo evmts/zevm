@@ -1061,3 +1061,49 @@ test "telemetry: child stage spans, RPC spans, lifetime monotonicity, and multi-
     const st = try std.fs.cwd().statFile(trace_path);
     try std.testing.expectEqual(@as(std.fs.File.Mode, 0o600), st.mode & 0o777);
 }
+
+test "history: RPC bursts preserve total counts, cardinality and snapshot names through reset" {
+    if (comptime builtin.target.cpu.arch.isWasm()) return error.SkipZigTest;
+    reset();
+    setEnabled(true);
+    defer {
+        setEnabled(false);
+        reset();
+    }
+    const calls = 2048;
+    var prng = std.Random.DefaultPrng.init(0xe6fb1a8);
+    for (0..calls) |i| {
+        var label: [80]u8 = undefined;
+        const method = try std.fmt.bufPrint(&label, "eth_method_{d}\n{d}", .{ i, prng.random().int(u64) });
+        recordRpc(method, 3, 1, 1, 1, i % 2 == 0);
+    }
+    const stats = try std.testing.allocator.create(PrometheusSnapshot);
+    defer std.testing.allocator.destroy(stats);
+    copyPrometheusSnapshot(stats);
+    try std.testing.expectEqual(MAX_RPC_METHODS, stats.rpc_method_count);
+    var total: u64 = 0;
+    var errors: u64 = 0;
+    for (stats.rpc_methods[0..stats.rpc_method_count], 0..) |*slot, i| {
+        try std.testing.expect(std.mem.indexOfScalar(u8, slot.methodName(), '\n') == null);
+        if (i == MAX_RPC_METHODS - 1) {
+            try std.testing.expectEqualStrings("_other", slot.methodName());
+            try std.testing.expectEqual(@as(u64, calls - MAX_RPC_METHODS + 1), slot.count);
+        } else {
+            try std.testing.expectEqual(@as(u64, 1), slot.count);
+        }
+        total += slot.count;
+        errors += slot.errors;
+    }
+    try std.testing.expectEqual(@as(u64, calls), total);
+    try std.testing.expectEqual(@as(u64, calls / 2), errors);
+    const snapshot = try std.testing.allocator.create(TraceSnapshot);
+    defer std.testing.allocator.destroy(snapshot);
+    copyTraceSnapshot(snapshot);
+    reset();
+    recordRpc("replacement", 4, 1, 2, 1, false);
+    try std.testing.expectEqual(@as(usize, calls), snapshot.trace_count);
+    for (snapshot.traces[0..snapshot.trace_count], 0..) |event, i| {
+        const slot = &stats.rpc_methods[@min(i, MAX_RPC_METHODS - 1)];
+        try std.testing.expectEqualStrings(slot.methodName(), event.name());
+    }
+}

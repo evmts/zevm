@@ -488,3 +488,20 @@ fn validateSetRpcUrlParams(params: ?std.json.Value) !void {
     if (items.len != 1) return error.InvalidParams;
     if (items[0] != .string) return error.InvalidParams;
 }
+
+test "history: subscriptions and deferred debug methods use exact names" {
+    const t = std.testing;
+    for ([_][]const u8{ "eth_subscribe", "eth_unsubscribe" }) |method| {
+        try t.expect(isSubscriptionMethod(method));
+        for (0..method.len) |end| try t.expect(!isSubscriptionMethod(method[0..end]));
+    }
+    for ([_][]const u8{ "debug_traceCall", "debug_traceTransaction", "debug_traceBlockByNumber", "debug_traceBlockByHash" }) |method| {
+        try t.expect(!isDeferredMethod(method));
+        var buf: [64]u8 = undefined;
+        @memcpy(buf[0..method.len], method);
+        for (0..256) |byte| {
+            buf[method.len] = @intCast(byte);
+            try t.expect(isDeferredMethod(buf[0 .. method.len + 1]));
+        }
+    }
+}

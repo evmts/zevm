@@ -49,15 +49,10 @@ export default {
             if (assetPath.endsWith(".md")) {
                 return serveTextAsset(request, env, assetPath, "text/markdown; charset=utf-8");
             }
-            if (!hasFileExtension(url.pathname) && !url.pathname.endsWith("/")) {
-                const redirectUrl = new URL(request.url);
-                redirectUrl.pathname = `${url.pathname}/`;
-                return Response.redirect(redirectUrl, 301);
-            }
             const response = await serveAsset(request, env, assetPath);
             return response.status === 404
                 ? new Response("Not found", { status: 404, headers: SECURITY_HEADERS })
-                : withSecurityHeaders(response);
+                : withSecurityHeaders(restoreDocsPrefix(response, url, assetPath));
         }
         if (isExportAssetPath(url.pathname)) {
             return withSecurityHeaders(await serveAsset(request, env, url.pathname));
@@ -80,9 +75,25 @@ function isExportAssetPath(pathname) {
         pathname === "/sitemap-0.xml");
 }
 
-function hasFileExtension(pathname) {
-    const lastSegment = pathname.split("/").pop() ?? "";
-    return lastSegment.includes(".");
+// ASSETS sees paths without /docs, so put the prefix back on its redirects.
+function restoreDocsPrefix(response, url, assetPath) {
+    const location = response.headers.get("location");
+    if (!location || response.status < 300 || response.status >= 400) return response;
+    const assetUrl = new URL(url);
+    assetUrl.pathname = assetPath;
+    const target = new URL(location, assetUrl);
+    if (
+        target.origin !== url.origin ||
+        target.pathname === DOCS_PATH_PREFIX ||
+        target.pathname.startsWith(`${DOCS_PATH_PREFIX}/`)
+    ) {
+        return response;
+    }
+    const headers = new Headers(response.headers);
+    headers.set("location", `${DOCS_PATH_PREFIX}${target.pathname}${target.search}${target.hash}`);
+    // Keep the permanent redirect for adding a directory's trailing slash.
+    const status = target.pathname === `${assetPath}/` ? 301 : response.status;
+    return new Response(response.body, { status, headers });
 }
 
 function serveAsset(request, env, pathname) {
