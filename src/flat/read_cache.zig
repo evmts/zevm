@@ -718,3 +718,59 @@ test "exactly enough free entries for a hash page leaves the LRU able to evict" 
     try std.testing.expect(cache.storage.peek(a) == null);
     try std.testing.expectEqual(@as(u256, 2), cache.storage.peek(b).?);
 }
+
+test "history: mixed LRU operations match a recency list with no allocations after warmup" {
+    const allocator = std.testing.allocator;
+    var prng = std.Random.DefaultPrng.init(0xf85b41a);
+    const random = prng.random();
+    for ([_]usize{ 0, 1, 3, 8, 17 }) |limit| {
+        var counting = std.testing.FailingAllocator.init(allocator, .{});
+        var cache = BoundedLru(u64, u64, 16).init(counting.allocator(), limit * 16 + 15);
+        defer cache.deinit();
+        for (0..limit) |i| try cache.put(i, i);
+        cache.clear();
+        counting.fail_index = counting.alloc_index;
+        var order = std.ArrayList(u64){};
+        defer order.deinit(allocator);
+        var values = [_]?u64{null} ** 41;
+        var hits: u64 = 0;
+        var misses: u64 = 0;
+        for (0..2048) |step| {
+            const key = random.uintLessThan(usize, values.len);
+            const index = std.mem.indexOfScalar(u64, order.items, key);
+            const action = random.uintLessThan(u8, 32);
+            switch (action) {
+                0 => {
+                    cache.clear();
+                    order.clearRetainingCapacity();
+                    values = @splat(null);
+                },
+                1...5 => {
+                    cache.invalidate(key);
+                    if (index) |at| _ = order.orderedRemove(at);
+                    values[key] = null;
+                },
+                6...15 => {
+                    try std.testing.expectEqual(values[key], cache.get(key));
+                    if (index) |at| {
+                        hits += 1;
+                        _ = order.orderedRemove(at);
+                        try order.append(allocator, key);
+                    } else misses += 1;
+                },
+                else => {
+                    try cache.put(key, step);
+                    if (index) |at| _ = order.orderedRemove(at);
+                    try order.append(allocator, key);
+                    values[key] = step;
+                    if (order.items.len > limit) values[order.orderedRemove(0)] = null;
+                },
+            }
+            try std.testing.expectEqual(order.items.len, cache.count());
+            for (values, 0..) |value, k| try std.testing.expectEqual(value, cache.peek(k));
+            try std.testing.expectEqual(hits, cache.hits);
+            try std.testing.expectEqual(misses, cache.misses);
+        }
+        try std.testing.expect(!counting.has_induced_failure);
+    }
+}

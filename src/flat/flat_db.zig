@@ -748,3 +748,55 @@ test "FlatDb randomized wipes keep the warm cache equal to a cold reopen and exa
         }
     }
 }
+
+test "history: exhaustive write and wipe schedules agree across hot eviction and cold replay" {
+    const allocator = std.testing.allocator;
+    const account = [_]u8{0x41} ** 32;
+    const other = [_]u8{0x42} ** 32;
+    const slot = [_]u8{0x37} ** 32;
+    // Four actions (no-op, write, wipe, wipe + rewrite) over four layers.
+    // The two-bit symbols are also used by the source-pinned SMT model.
+    for (0..256) |schedule| {
+        var mem = kv_mod.MemKv.init(allocator);
+        defer mem.deinit();
+        var db = try FlatDb.open(allocator, mem.backend(), .{ .cache_bytes = 4096, .history_retention = null });
+        defer db.deinit();
+        const base = [_]u8{1} ** 32;
+        var initial = layer_mod.BlockLayer.init(allocator, 1, base, db.persistedMarker().hash, base);
+        try initial.putStorage(keys.storageKey(account, slot), 91);
+        try initial.putStorage(keys.storageKey(other, slot), 92);
+        try db.pushLayer(initial);
+        try db.flushTo(base, true);
+        try std.testing.expectEqual(@as(u256, 92), try db.getStorageByHash(base, other, slot));
+        try std.testing.expectEqual(@as(u256, 91), try db.getStorageByHash(base, account, slot));
+        var parent = base;
+        var expected: [5]u256 = undefined;
+        expected[0] = 91;
+        for (0..4) |i| {
+            const action = (schedule >> @intCast(2 * i)) & 3;
+            const hash = [_]u8{@intCast(i + 2)} ** 32;
+            var layer = layer_mod.BlockLayer.init(allocator, i + 2, hash, parent, hash);
+            if (action & 2 != 0) try layer.markStorageWiped(account);
+            if (action & 1 != 0) try layer.putStorage(keys.storageKey(account, slot), i + 1);
+            expected[i + 1] = switch (action) {
+                0 => expected[i],
+                2 => 0,
+                else => i + 1,
+            };
+            try db.pushLayer(layer);
+            parent = hash;
+        }
+        try db.flushTo(parent, true);
+        const before = db.cache.storage.misses;
+        try std.testing.expectEqual(@as(u256, 92), try db.getStorageByHash(parent, other, slot));
+        try std.testing.expectEqual(before, db.cache.storage.misses);
+        try std.testing.expectEqual(expected[4], try db.getStorageByHash(parent, account, slot));
+        var cold = try FlatDb.open(allocator, mem.backend(), .{ .cache_bytes = 0, .history_retention = null });
+        defer cold.deinit();
+        try std.testing.expectEqual(expected[4], try cold.getStorageByHash(parent, account, slot));
+        for (expected, 1..) |value, block| {
+            try std.testing.expectEqual(value, try db.getStorageByHashAt(parent, block, account, slot));
+            try std.testing.expectEqual(value, try cold.getStorageByHashAt(parent, block, account, slot));
+        }
+    }
+}

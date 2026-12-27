@@ -2567,6 +2567,100 @@ Synthetic traces are checked through both native and WASM smoke tests.""",
 ))
 
 
+theorem(Theorem(
+    name="cache_history_wipe_refresh",
+    claim="""Across four layers, invalidating erased entries and replaying only
+writes to surviving keys gives the same visible slot value as chronological
+execution. A different contract's cached slot remains warm and unchanged.""",
+    notes="""The two-bit actions match the exhaustive FlatDb test. Low bit is
+a write, high bit a wipe before any write. One initially warm nonzero slot
+and one untouched slot, sufficient capacity, successful atomic flush. The
+model assumes the final live-key set and tombstones reflect the last action.""",
+    logic="QF_BV",
+    decls="""(declare-const actions (_ BitVec 8))
+(declare-const original Word)
+(declare-const independent Word)
+(declare-const a Word)
+(declare-const b Word)
+(declare-const c Word)
+(declare-const d Word)
+(define-fun op1 () (_ BitVec 2) ((_ extract 1 0) actions))
+(define-fun op2 () (_ BitVec 2) ((_ extract 3 2) actions))
+(define-fun op3 () (_ BitVec 2) ((_ extract 5 4) actions))
+(define-fun op4 () (_ BitVec 2) ((_ extract 7 6) actions))
+(define-fun write ((op (_ BitVec 2))) Bool (= ((_ extract 0 0) op) #b1))
+(define-fun step ((prior Word) (op (_ BitVec 2)) (val Word)) Word
+ (ite (write op) val (ite (= op #b10) (_ bv0 256) prior)))
+(define-fun expected () Word (step (step (step (step original op1 a) op2 b) op3 c) op4 d))
+(define-fun last () (_ BitVec 2)
+ (ite (distinct op4 #b00) op4 (ite (distinct op3 #b00) op3 (ite (distinct op2 #b00) op2 op1))))
+(define-fun refresh ((prior Word) (op (_ BitVec 2)) (val Word)) Word
+ (ite (and (write last) (write op)) val prior))
+(define-fun hot ((same Bool)) Bool (not (and same (= last #b10))))
+(define-fun read ((same Bool)) Word
+ (ite (not (hot same)) (_ bv0 256)
+    (ite same (refresh (refresh (refresh (refresh original op1 a) op2 b) op3 c) op4 d) independent)))""",
+    hyps=[("initial_value", "(distinct original (_ bv0 256))")],
+    goal="""(and (= expected (read true)) (hot false) (= (read false) independent))""",
+    sources=src(FLAT_HISTORY, "refreshCacheForChain") + src("src/flat/flat_db.zig", "refreshCacheForLayer", "flushTo"),
+))
+
+theorem(Theorem(
+    name="cache_history_lru_recycling",
+    claim="""A successful insertion preserves the live-entry and half-load
+bounds. A full-cache replacement reuses a node and never grows the index,
+even when other operations previously left free nodes.""",
+    notes="""One transition on integer counts. Models a new key and positive
+capacity after key lookup. Assumes a valid power-of-two bucket count (or an
+empty index), successful allocation if required, and consistency of links.
+The differential test checks the links indirectly via all visible keys.""",
+    logic="QF_LIA",
+    solver="z3",
+    decls="""(declare-const cap Int)
+(declare-const nodes Int)
+(declare-const free Int)
+(declare-const buckets Int)
+(define-fun live () Int (- nodes free))
+(define-fun full () Bool (= live cap))
+(define-fun after_remove () Int (ite full (+ free 1) free))
+(define-fun grow () Bool (>= (* 2 (- nodes after_remove)) buckets))
+(define-fun next_buckets () Int (ite grow (ite (< buckets 4) 8 (* 2 buckets)) buckets))
+(define-fun next_nodes () Int (ite (= after_remove 0) (+ nodes 1) nodes))
+(define-fun next_free () Int (ite (= after_remove 0) 0 (- after_remove 1)))
+(define-fun next_live () Int (- next_nodes next_free))""",
+    hyps=[("bounds", "(and (< 0 cap) (<= 0 free) (<= free nodes) (<= nodes cap))"),
+          ("load", "(and (<= (* 2 live) buckets) (= (mod buckets 2) 0))")],
+    goal="""(and (<= next_nodes cap) (<= 0 next_free) (<= next_free next_nodes)
+      (= next_live (ite full cap (+ live 1)))
+      (<= (* 2 next_live) next_buckets)
+      (=> full (and (not grow) (= next_nodes nodes) (= next_free free))))""",
+    sources=src(FLAT_CACHE, "put", "remove", "growIndex", "invalidate"),
+))
+
+theorem(Theorem(
+    name="cache_history_peer_deduplication",
+    claim="""At every occupancy through 10,000, a duplicate leaves a peer's
+known transaction count unchanged. A new hash starts a fresh generation
+exactly at capacity. Reinserting it immediately is always a no-op.""",
+    notes="""One successful insertion under the peer's write lock. Membership
+is a set abstraction. Hash computation, wire parsing and IO are excluded.""",
+    logic="QF_BV",
+    decls="""(declare-const size (_ BitVec 16))
+(declare-const known Bool)
+(define-fun limit () (_ BitVec 16) (_ bv10000 16))
+(define-fun cleared () Bool (and (not known) (bvuge size limit)))
+(define-fun step ((n (_ BitVec 16)) (present Bool)) (_ BitVec 16)
+ (ite present n (bvadd (ite (bvuge n limit) #x0000 n) #x0001)))
+(define-fun after () (_ BitVec 16) (step size known))""",
+    hyps=[("bound", "(bvule size limit)"), ("membership", "(=> known (distinct size #x0000))")],
+    goal="""(and (bvule after limit) (bvugt after #x0000)
+      (= known (= after size)) (= cleared (bvult after size))
+      (=> cleared (= after #x0001)) (= (step after true) after))""",
+    sources=src("src/p2p/known_txs.zig", "insertIfNew") + src("src/p2p/peer.zig", "rememberTx")
+            + src("src/p2p/announce.zig", "sendTo"),
+))
+
+
 def clz64_fun(name: str) -> str:
     expr = w64(64)
     for bit in range(64):
