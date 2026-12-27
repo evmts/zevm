@@ -12,7 +12,7 @@ memory operation is added, removed, or changed without updating its row here.
 | --- | ---: |
 | Production Zig files with memory operations | 216 |
 | Audited `(file, scope)` entries | 1729 |
-| Tracked allocation, growth, mapping, spawn, and free operations | 4761 |
+| Tracked allocation, growth, mapping, spawn, and free operations | 4762 |
 | FFI boundary symbols (C ABI, WASM ABI, Node-API) | 43 |
 | Scopes with `[FV]` evidence | 71 / 1729 (4%) |
 | Scopes with `[FUZZ]` evidence | 1074 / 1729 (62%) |
@@ -1907,7 +1907,7 @@ Process entry point, configuration parsing, logging, metrics, and release metada
 | `src/gpu_shadow.zig` | `Pending.deinit` | `deinit:1, free:1` | [TEST] `src/gpu_shadow.zig`; [ARG] | Uses the `std.mem.Allocator` passed by the caller, who keeps it for the paired release. Release-only scope (2 release calls): it frees memory its owner acquired earlier and does not read that memory afterwards. |
 | `src/gpu_shadow.zig` | `Shadow.submit` | `ArenaAllocator:1, alloc:2, deinit:1, dupe:1, free:1` | [TEST] `src/gpu_shadow.zig`; [ARG] | Allocations go to an arena that its owner releases as a whole, so no per-object free is needed and an early return cannot leak. 1 `errdefer` statement undoes partial work when a later step fails. 1 `defer` statement releases scope-local resources on every exit path. |
 | `src/gpu_shadow.zig` | `transaction` | `alloc:1` | [TEST] `src/gpu_shadow.zig`; [ARG] | Works through a container or handle that carries its allocator; no allocator is chosen here. The allocation is stored in, or handed to, an owner that frees it in its `deinit`. |
-| `src/gpu_snapshot.zig` | `collect` | `alloc:1` | [FV] `verify/smt/model_pins.json`; [TEST] `src/gpu_shadow.zig`; [ARG] | Allocations go to an arena that its owner releases as a whole, so no per-object free is needed and an early return cannot leak. The result (`![]abi.Account`) is returned to the caller, which owns and frees it. |
+| `src/gpu_snapshot.zig` | `collect` | `alloc:2` | [FV] `verify/smt/model_pins.json`; [TEST] `src/gpu_shadow.zig`; [ARG] | Allocations go to an arena that its owner releases as a whole, so no per-object free is needed and an early return cannot leak. The result (`![]abi.Account`) is returned to the caller, which owns and frees it. |
 | `src/gpu_snapshot.zig` | `extras` | `alloc:1` | [FV] `verify/smt/model_pins.json`; [TEST] `src/gpu_shadow.zig`; [ARG] | Allocations go to an arena that its owner releases as a whole, so no per-object free is needed and an early return cannot leak. The allocation is stored in, or handed to, an owner that frees it in its `deinit`. |
 | `src/gpu_snapshot.zig` | `slots` | `alloc:1` | [FV] `verify/smt/model_pins.json`; [TEST] `src/gpu_shadow.zig`; [ARG] | Allocations go to an arena that its owner releases as a whole, so no per-object free is needed and an early return cannot leak. The allocation is stored in, or handed to, an owner that frees it in its `deinit`. |
 | `src/heap_accounting.zig` | `alloc` | `rawAlloc:1` | [TEST] `src/heap_accounting.zig`; [ARG] | Uses the `std.mem.Allocator` passed by the caller, who keeps it for the paired release. The result (`?[*]u8`) is returned to the caller, which owns and frees it. |
