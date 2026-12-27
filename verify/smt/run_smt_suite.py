@@ -103,7 +103,19 @@ _TYPE_BRACE_KEYWORDS = ("error", "struct", "union", "enum", "opaque")
 def extract_fn(ref: SourceRef, root: Path = REPO) -> Tuple[int, str]:
     """Return (1-based line, full text) of `fn <name>(` in `ref.path`, signature through body."""
     text = read_source(ref.path, root)
-    m = re.search(r"^[ \t]*(?:pub )?(?:inline )?fn " + re.escape(ref.fn) + r"\(", text, re.M)
+    # Named top-level Zig structs often share method names. For qualified
+    # pins, search only within the chosen struct and reject ambiguous hits.
+    owner, _, method = ref.fn.rpartition(".")
+    fn_pattern = re.compile(r"^[ \t]*(?:pub )?(?:inline )?fn " + re.escape(method) + r"\(", re.M)
+    if owner:
+        decl = re.search(r"^(?:pub )?const " + re.escape(owner) + r"\s*=\s*struct\s*\{", text, re.M)
+        if not decl:
+            raise LookupError(f"{ref.path}: struct `{owner}` not found")
+        stop = _match_close(text, decl.end() - 1, "{", "}")
+        matches = list(fn_pattern.finditer(text, decl.end(), stop))
+        m = matches[0] if len(matches) == 1 else None
+    else:
+        m = fn_pattern.search(text)
     if not m:
         raise LookupError(f"{ref.path}: function `{ref.fn}` not found (model is stale)")
     start = m.start()
@@ -2658,6 +2670,77 @@ is a set abstraction. Hash computation, wire parsing and IO are excluded.""",
       (=> cleared (= after #x0001)) (= (step after true) after))""",
     sources=src("src/p2p/known_txs.zig", "insertIfNew") + src("src/p2p/peer.zig", "rememberTx")
             + src("src/p2p/announce.zig", "sendTo"),
+))
+
+
+theorem(Theorem(
+    name="snap_history_storage_wire_framing",
+    claim="""For any canonical nonzero scalar of width 1..32, wrapping its trie RLP
+as a snap/1 byte string and unwrapping both layers recovers the original byte
+span. Every scalar byte has the same offset before and after the two slices.""",
+    notes="""The first byte determines short form. Other bytes are unchanged
+slice contents. Outer lists, transport and trie verification are excluded.""",
+    logic="QF_BV",
+    decls="""(declare-const n (_ BitVec 8)) (declare-const first (_ BitVec 8))
+(declare-const pos (_ BitVec 8))
+(define-fun short ((size (_ BitVec 8)) (head (_ BitVec 8))) Bool
+  (and (= size #x01) (bvult head #x80)))
+(define-fun prefix ((size (_ BitVec 8)) (head (_ BitVec 8))) (_ BitVec 8)
+  (ite (short size head) head (bvadd #x80 size)))
+(define-fun width ((size (_ BitVec 8)) (head (_ BitVec 8))) (_ BitVec 8)
+  (ite (short size head) size (bvadd #x01 size)))
+(define-fun skip ((p (_ BitVec 8))) (_ BitVec 8) (ite (bvult p #x80) #x00 #x01))
+(define-fun len ((p (_ BitVec 8))) (_ BitVec 8) (ite (bvult p #x80) #x01 (bvsub p #x80)))
+(define-fun inner () (_ BitVec 8) (prefix n first))
+(define-fun wire () (_ BitVec 8) (prefix (width n first) inner))
+(define-fun total () (_ BitVec 8) (width (width n first) inner))
+(define-fun off () (_ BitVec 8) (bvadd (skip wire) (skip inner)))""",
+    hyps=[("nonzero scalar", "(and (bvuge n #x01) (bvule n #x20) (distinct first #x00))"),
+          ("payload index", "(bvult pos n)")],
+    goal="""(and (bvule wire #xa1) (bvule inner #xa0) (distinct wire #x81)
+    (=> (= inner #x81) (bvuge first #x80))
+    (= (len wire) (width n first)) (= (len inner) n)
+    (= (bvadd off n) total) (bvult (bvadd off pos) total)
+    (= (bvadd off pos) (bvadd (bvsub total n) pos)))""",
+    sources=src("src/p2p/snap_messages.zig", "StorageRanges.encode", "StorageRanges.decode")
+            + src("src/p2p/eth68_rlp.zig", "appendString", "appendHeader", "itemAt")
+            + src("src/p2p/snap_stream_client.zig", "decodeSlotRlpScalar"),
+))
+
+
+theorem(Theorem(
+    name="snap_history_storage_refresh",
+    claim="""A failed cached-root comparison triggers a lookup even on a fresh
+process. An unavailable live root neither authorizes storage nor penalizes a
+peer. A changed, matching live root restores eligibility. For three accounts
+with verified neighbors, the middle outcome preserves both neighbors and
+all accepted slots are published in a single nonempty storage batch.""",
+    notes="""Whole-account replies with valid scalars and successful allocation
+and IO. Verification is modeled as equality of opaque roots. A successful
+first comparison fast-paths the cached root. Account updates are separate.""",
+    logic="QF_BV",
+    decls="""(declare-const cached Word) (declare-const live Word)
+(declare-const reply Word) (declare-const available Bool)
+(declare-const before (_ BitVec 32)) (declare-const middle (_ BitVec 32))
+(declare-const after (_ BitVec 32)) (declare-const repivots U64)
+(define-fun lookup () Bool (distinct cached reply))
+(define-fun retry () Bool (and lookup available (distinct cached live)))
+(define-fun drop () Bool (or (and lookup available (= cached live))
+                          (and retry (distinct reply live))))
+(define-fun accept () Bool (or (not lookup) (and retry (= reply live))))
+(define-fun neighbors () U64 (bvadd ((_ zero_extend 32) before) ((_ zero_extend 32) after)))
+(define-fun staged () U64 (bvadd ((_ zero_extend 32) before)
+                      (ite accept ((_ zero_extend 32) middle) (_ bv0 64))))
+(define-fun total () U64 (bvadd staged ((_ zero_extend 32) after)))
+(define-fun batches () (_ BitVec 8) (ite (bvugt total (_ bv0 64)) #x01 #x00))""",
+    hyps=[("two nonempty neighbors", "(and (distinct before #x00000000) (distinct after #x00000000))")],
+    goal="""(and (= drop (and (distinct cached reply) available (distinct live reply)))
+       (= accept (or (= cached reply) (and available (= live reply))))
+       (=> (and (= repivots (_ bv0 64)) lookup available (= reply live))
+           (and retry accept (not drop)))
+       (not (and drop accept)) (= batches #x01)
+       (= (bvsub total neighbors) (ite accept ((_ zero_extend 32) middle) (_ bv0 64))))""",
+    sources=src("src/p2p/snap_storage_sync.zig", "refreshContractAccount", "applyStorageReply"),
 ))
 
 
