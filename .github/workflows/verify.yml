@@ -88,6 +88,9 @@ jobs:
           node npm/zevm/scripts/full-client-consumer.mjs --runtime-only
           node --test tools/bench_deps_check.test.mjs tools/evidence_sync/test/rollback.test.mjs tools/verify_release.test.mjs tools/release_workflow.test.mjs tools/ci_fixture_checkout.test.mjs
 
+      - name: Require single-query solver results and current source locations
+        run: python3 -B verify/smt/test_runner.py
+
       - name: Suite fails closed on a mutated pin, source body, or proof file
         run: python3 verify/smt/run_smt_suite.py --self-test
 

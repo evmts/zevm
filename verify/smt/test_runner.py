@@ -1,0 +1,148 @@
+"""Regression checks for the checked-in proof gate. Uses the real Z3 CLI."""
+from __future__ import annotations
+
+import contextlib
+import io
+import itertools
+from pathlib import Path
+import random
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+import run_smt_suite as suite
+
+
+class GateHistory(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(prefix="zevm-gate-")
+        self.addCleanup(tmp.cleanup)
+        self.tmp = Path(tmp.name)
+
+    def test_z3_error_after_expected_result_is_not_a_proof(self):
+        path = self.tmp / "query.smt2"
+        for answer, assertion in [("unsat", "(assert false)"), ("sat", "(assert true)")]:
+            for tail in ["", "(assert )", "(check-sat)"]:
+                with self.subTest(answer=answer, tail=tail):
+                    path.write_text(f"(set-logic QF_BV)\n{assertion}\n(check-sat)\n{tail}\n")
+                    jobs = [("single query", path, answer, 8, "")]
+                    with contextlib.redirect_stdout(io.StringIO()) as log:
+                        result = suite.run_jobs(jobs, ["z3"], False, 1)
+                    self.assertEqual(result, (1, int(bool(tail))), log.getvalue())
+
+    def test_all_result_classes(self):
+        # Exhaust the observable partition: zero/nonzero exit and the trimmed
+        # stdout equal to exactly one status or anything else. Include both
+        # orders of every pair of distinct verdicts and process signals.
+        tokens = ["sat", "unsat", "unknown", "error", "", "(error)", "unsupported"]
+        outputs = tokens + [a + "\n" + b for a, b in itertools.product(tokens, repeat=2)]
+        for code, output in itertools.product([0, 1, 2, 127, -9], outputs):
+            expected = output.strip() if (code, output.strip()) in {
+                (0, "sat"), (0, "unsat"), (0, "unknown")
+            } else "error"
+            self.assertEqual(suite.solver_status(code, output), expected, (code, output))
+        rng = random.Random(0x7387D12)
+        for _ in range(512):
+            junk = "".join(rng.choices("xyz0123456789", k=rng.randrange(1, 40)))
+            answer = rng.choice(["sat", "unsat"])
+            self.assertEqual(suite.solver_status(0, answer + rng.choice(["\n", "\r\n", " "]) + junk), "error")
+
+    def test_gate_model(self):
+        # Read the decision table from the runner, including the classifier's
+        # behavior on a valid first line with a malformed tail. The model
+        # abstracts the exit code by zero/nonzero, and stdout by these six
+        # trimmed classes. A separate CLI replay exercises actual processes.
+        outputs = ("sat", "unsat", "unknown", "", "sat\n(error)", "unsat\nsat")
+        cells = []
+        for code, (i, text) in itertools.product([0, 1], enumerate(outputs)):
+            result = suite.solver_status(code, text)
+            if result in ("sat", "unsat"):
+                zero = "ok" if code == 0 else "(not ok)"
+                sat = "wantSat" if result == "sat" else "(not wantSat)"
+                cells.append(f"(and {zero} {sat} (= output {i}))")
+        # The second invariant models a location change without a body edit.
+        # Prepending any positive number of lines shifts both rendered
+        # locations. Checking the function hash alone cannot detect this.
+        query = f"""
+            (set-logic QF_LIA)
+            (declare-const output Int)
+            (declare-const ok Bool)
+            (declare-const wantSat Bool)
+            (declare-const line Int)
+            (declare-const added Int)
+            (declare-const pinMatches Bool)
+            (define-fun trusted () Bool (or false {' '.join(cells)}))
+            (define-fun expected () Bool (and ok (= output (ite wantSat 0 1))))
+            (define-fun current () Bool (and pinMatches (= line (+ line added))))
+            (assert (and (<= 0 output) (< output {len(outputs)}) (> line 0) (>= added 0)))
+            (check-sat)
+            (assert (or (distinct trusted expected)
+                        (distinct current (and pinMatches (= added 0)))))
+            (check-sat)
+        """
+        check = subprocess.run(["z3", "-in"], input=query, text=True, capture_output=True, timeout=8)
+        self.assertEqual(check.returncode, 0, check.stdout + check.stderr)
+        self.assertEqual(check.stdout.split(), ["sat", "unsat"])
+
+    def test_source_location_shift_requires_both_fresh_proofs(self):
+        # 1c7a0e2 moved createEnginePayloadJob by five lines without changing
+        # the body pin. Replay the CLI with a real main and vacuity proof.
+        here = self.tmp / "verify/smt"
+        here.mkdir(parents=True)
+        shutil.copy(suite.__file__, here)
+        name = "engine_payload_id_counter_nonzero_and_monotone"
+        harness = here / "check.py"
+        harness.write_text(
+            "import run_smt_suite as gate\n"
+            f"gate.THEOREMS[:] = [t for t in gate.THEOREMS if t.name == {name!r}]\n"
+            "assert len(gate.THEOREMS) == 1\n"
+            "raise SystemExit(gate.main())\n"
+        )
+        source = self.tmp / "src/node/runtime.zig"
+        source.parent.mkdir(parents=True)
+        shutil.copy(suite.REPO / "src/node/runtime.zig", source)
+
+        def invoke(*args, code=0):
+            run = subprocess.run([sys.executable, "-B", str(harness), *args], cwd=self.tmp,
+                                 capture_output=True, text=True, timeout=30)
+            self.assertEqual(run.returncode, code, run.stdout + run.stderr)
+            return run.stdout
+
+        invoke("--update-pins", "--write-only")
+        self.assertIn("2/2 queries passed", invoke("--check", "--solver", "z3"))
+        protected = [here / "proofs", here / "model_pins.json"]
+        initial = suite.tree_digest(protected)
+        source.write_text("// insertion before function\n" * 5 + source.read_text())
+        failed = invoke("--check", "--solver", "z3", code=1)
+        self.assertEqual(failed.count("STALE committed proof"), 2, failed)
+        self.assertIn("0 pin problem(s)", failed)
+        self.assertEqual(initial, suite.tree_digest(protected))
+        invoke("--write-only")
+        self.assertIn("2/2 queries passed", invoke("--check", "--solver", "z3"))
+        self.assertNotEqual(initial, suite.tree_digest(protected))
+
+    def test_qualified_method_location_and_pin_are_independent(self):
+        ref = suite.SourceRef("wire.zig", "StorageRanges.decode")
+        # All combinations of two insertion sites of 0..15 lines. Changing
+        # the unrelated method must never change the qualified body hash.
+        for a, b in itertools.product(range(16), repeat=2):
+            text = ("// comment\n" * a + "const Other = struct {\n"
+                    f"    fn decode() u8 {{ return {a}; }}\n}};\n"
+                    + "\n" * b + "pub const StorageRanges = struct {\n"
+                    "    pub fn decode() u8 { return 9; }\n};\n")
+            with patch.dict(suite._source_cache, {(suite.REPO, ref.path): text}):
+                line, body = suite.extract_fn(ref)
+                self.assertEqual(line, 5 + a + b)
+                self.assertEqual(body.strip(), "pub fn decode() u8 { return 9; }")
+                if a == b == 0:
+                    initial = suite.fn_hash(ref)
+                self.assertEqual(suite.fn_hash(ref), initial)
+                with self.assertRaises(LookupError):
+                    suite.extract_fn(suite.SourceRef(ref.path, "Missing.decode"))
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

@@ -3833,6 +3833,14 @@ def write_proofs(expected: Dict[str, str], proofs_dir: Path, purge: bool) -> Non
         (proofs_dir / rel).write_text(text)
 
 
+def solver_status(returncode: int, stdout: str) -> str:
+    """Each generated file contains exactly one query. Reject partial output."""
+    status = stdout.strip()
+    if returncode == 0 and status in ("sat", "unsat", "unknown"):
+        return status
+    return "error"
+
+
 def solve_file(solver: str, path: Path, timeout_s: int) -> Tuple[str, float, str]:
     cmd = ["bitwuzla", str(path)] if solver == "bitwuzla" else ["z3", str(path)]
     t0 = time.monotonic()
@@ -3841,12 +3849,10 @@ def solve_file(solver: str, path: Path, timeout_s: int) -> Tuple[str, float, str
     except subprocess.TimeoutExpired:
         return "timeout", time.monotonic() - t0, ""
     dt = time.monotonic() - t0
-    out = proc.stdout.strip()
-    err = proc.stderr.strip()
-    first = out.splitlines()[0].strip() if out else ""
-    if proc.returncode != 0 and first not in ("sat", "unsat", "unknown"):
-        return "error", dt, err or out
-    return first, dt, out
+    status = solver_status(proc.returncode, proc.stdout)
+    if status == "error":
+        return status, dt, f"exit {proc.returncode}: {proc.stderr.strip()} {proc.stdout.strip()}"
+    return status, dt, proc.stdout.strip()
 
 
 def pick_solvers(choice: str) -> Optional[List[str]]:
