@@ -14,6 +14,7 @@ test {
     _ = @import("bloom_test.zig");
     _ = @import("compaction_plan_test.zig");
     _ = @import("compaction_test.zig");
+    _ = @import("crash_recovery_test.zig");
     _ = @import("manifest_test.zig");
     _ = @import("memtable_test.zig");
     _ = @import("ref_count_test.zig");

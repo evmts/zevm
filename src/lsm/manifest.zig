@@ -11,6 +11,8 @@ const version_mod = @import("version.zig");
 
 pub const file_name = "MANIFEST";
 const tmp_name = "MANIFEST.tmp";
+/// Exists once `MANIFEST` does. After that a missing `MANIFEST` is damage.
+const published_name = "PUBLISHED";
 // V3 keeps the same row layout, but readers must understand split-block
 // filters and rotated logs. Older clients must fail closed on upgraded stores.
 const magic: [8]u8 = "ZEVMMAN3".*;
@@ -48,7 +50,21 @@ pub fn exists(dir: std.fs.Dir) !bool {
     return true;
 }
 
-/// Returns an empty manifest for a fresh store.
+/// Whether `dir` ever had a manifest. Stores from before the marker say no.
+pub fn wasPublished(dir: std.fs.Dir) !bool {
+    dir.access(published_name, .{}) catch |err| return if (err == error.FileNotFound) false else err;
+    return true;
+}
+
+/// Records that `dir` has a durable manifest.
+pub fn markPublished(dir: std.fs.Dir) !void {
+    const file = try dir.createFile(published_name, .{});
+    file.close();
+    try durable.syncDir(dir);
+}
+
+/// Returns an empty manifest when there is none. Only the caller can tell a new
+/// store from one that lost its manifest.
 pub fn read(allocator: std.mem.Allocator, dir: std.fs.Dir) !Manifest {
     if (!try exists(dir)) return .{};
     const bytes = try dir.readFileAlloc(allocator, file_name, max_bytes);

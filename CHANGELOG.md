@@ -19,6 +19,8 @@
 - Keep unrelated contracts' storage slots in the `flat_lsm` read cache when a flush wipes a contract's storage. Previously, one wipe cleared every cached slot.
 - Add `--arrival-ms=N` to `bench/cross-client/chain_1000_bench.mjs`. Blocks then arrive at a fixed interval, and the results include queueing latency, start lag, missed deadlines and delivered rate. Runs without the flag are unchanged.
 - Speed up JSON-RPC on in-memory development nodes. `eth_call` and `eth_estimateGas` no longer fill about 1,000 unused call frames on each execution, `eth_sendRawTransaction` decodes its payload with the vectorized hex parser, and the first mined block reuses the account trie built at genesis. Responses, state roots and block hashes are unchanged.
+- Refuse to open a `flat_lsm` store that lost its `MANIFEST` and leave its tables in place. Previously, the node opened an empty store and deleted every table. A new empty file, `kv/PUBLISHED`, records that the store has a `MANIFEST`. If an earlier version was interrupted during its first bulk import, delete the datadir's `kv` directory and import again.
+- Recover a `flat_lsm` store after a power loss leaves a new log segment with its length but not its header. Previously, the store refused to open.
 
 ## 0.3.0
 

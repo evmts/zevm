@@ -3,6 +3,7 @@
 //! ```text
 //! <datadir>/kv/wal.log                    atomic batches across all columns
 //! <datadir>/kv/MANIFEST                   live tables of every column
+//! <datadir>/kv/PUBLISHED                  empty; exists once MANIFEST does
 //! <datadir>/kv/<column>/NNNNNNNNNNNN.sst  immutable sorted tables
 //! ```
 //!
@@ -264,6 +265,12 @@ pub const NativeFlatKv = struct {
         errdefer log_file.file.close();
         const listed = try manifest.read(allocator, dir);
         defer allocator.free(listed.rows);
+        // Refuse a lost manifest before `openColumn` deletes every unlisted
+        // table. Older stores have no marker: there, tables without a manifest
+        // are expendable only while the log can still rebuild them.
+        const published = try manifest.wasPublished(dir);
+        const unpublished = !try manifest.exists(dir);
+        if (unpublished and (published or (!try log_file.holdsFirstBatch() and try hasTables(dir)))) return error.Corrupt;
         self.* = .{
             .allocator = allocator,
             .options = options,
@@ -284,6 +291,9 @@ pub const NativeFlatKv = struct {
         try self.replayLog(listed.header.flushed_seq);
         try durable.syncDir(dir);
         try durable.syncDir(root);
+        // From here on a missing manifest means damage, not a new store.
+        if (unpublished) try manifest.write(self, self.flushed_seq.load(.acquire));
+        if (!published) try manifest.markPublished(dir);
         if (options.background_compaction) {
             self.flusher_thread = try std.Thread.spawn(.{}, flusherLoop, .{self});
             errdefer self.stopFlusher();
@@ -303,6 +313,22 @@ pub const NativeFlatKv = struct {
             thread.join();
             self.flusher_thread = null;
         }
+    }
+
+    fn hasTables(dir: std.fs.Dir) !bool {
+        for (0..kv.Column.count) |column| {
+            const name = @as(kv.Column, @enumFromInt(column)).name();
+            var tables = dir.openDir(name, .{ .iterate = true }) catch |err| {
+                if (err == error.FileNotFound) continue;
+                return err;
+            };
+            defer tables.close();
+            var files = tables.iterate();
+            while (try files.next()) |file| {
+                if (std.mem.endsWith(u8, file.name, ".sst")) return true;
+            }
+        }
+        return false;
     }
 
     fn openColumn(self: *Self, column: usize, listed: manifest.Manifest) !ColumnState {
@@ -382,8 +408,10 @@ pub const NativeFlatKv = struct {
             defer file.close();
             const bytes = try file.readToEndAlloc(self.allocator, std.math.maxInt(usize));
             defer self.allocator.free(bytes);
-            const header = wal.parseFileHeader(bytes) catch |err| {
-                if (err == error.ShortHeader and is_last) {
+            const header = wal.parseFileHeader(bytes) catch {
+                // A power loss while creating the segment can keep its length
+                // but not its header. It never held a record.
+                if (is_last and bytes.len <= @sizeOf(wal.FileHeader)) {
                     total_torn += bytes.len;
                     continue;
                 }

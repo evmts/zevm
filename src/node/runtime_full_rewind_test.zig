@@ -3,6 +3,7 @@
 //! rollback is rebuilt from blocks already on disk, and head never names a
 //! block whose state is absent.
 const std = @import("std");
+const primitives = @import("primitives");
 const runtime_mod = @import("runtime.zig");
 const runtime_full = @import("runtime_full.zig");
 const fixtures = @import("runtime_full_fixtures_test.zig");
@@ -46,6 +47,47 @@ test "crash recovery: unclean shutdown above the persisted marker heals from loc
         defer rt.deinit();
         try fixtures.expectCanonical(&rt, chain.at(6));
     }
+}
+
+test "crash recovery: a mined block and its state survive an unclean shutdown" {
+    if (comptime !runtime_full.enabled) return;
+    const allocator = std.testing.allocator;
+    var datadir = try fixtures.TmpDatadir.init(allocator);
+    defer datadir.deinit(allocator);
+    const alice = primitives.Address{ .bytes = [_]u8{0x31} ** 20 };
+
+    for (1..4) |number| {
+        var rt = try fixtures.openFull(allocator, datadir.path);
+        defer rt.deinit();
+        try std.testing.expectEqual(number - 1, rt.head_block_number);
+        try std.testing.expectEqual(@as(u256, number - 1), try rt.state.getBalance(alice));
+        try rt.setBalance(alice, number);
+        try rt.mineBlocks(1, 12);
+        // Dispatch and interval ticks save before they acknowledge the block.
+        try rt.persistToDisk();
+        // Simulate kill -9 right after the acknowledgement.
+        rt.full.?.flush_on_close = false;
+    }
+}
+
+test "crash recovery: a staged consensus block can be promoted after a rival mined block is saved" {
+    if (comptime !runtime_full.enabled) return;
+    const allocator = std.testing.allocator;
+    var chain = try fixtures.produceChain(allocator, 1, 1, fixtures.base_coinbase);
+    defer chain.deinit();
+    var datadir = try fixtures.TmpDatadir.init(allocator);
+    defer datadir.deinit(allocator);
+    var rt = try fixtures.openFull(allocator, datadir.path);
+    defer rt.deinit();
+
+    const staged = try rt.importEnginePayloadBlock(chain.at(1), null);
+    try std.testing.expectEqual(runtime_mod.EnginePayloadImportStatus.valid, staged.status);
+    try rt.mineBlocks(1, 12);
+    try rt.persistToDisk();
+    try std.testing.expectEqual(@as(u64, 1), rt.full.?.node.flat.persistedMarker().number);
+    const promoted = try rt.setEngineCanonicalHead(chain.at(1).hash);
+    try std.testing.expectEqual(runtime_mod.EnginePayloadImportStatus.valid, promoted.status);
+    try fixtures.expectCanonical(&rt, chain.at(1));
 }
 
 test "crash recovery: forkchoiceUpdated to the pre-crash head heals without a peer" {

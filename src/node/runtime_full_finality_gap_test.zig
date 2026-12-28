@@ -7,6 +7,7 @@
 //! after every batch of that call, using the bytes the write-ahead log really
 //! holds at that point, and require each datadir to open and catch up alone.
 const std = @import("std");
+const primitives = @import("primitives");
 const kv_mod = @import("../platform/kv.zig");
 const runtime_mod = @import("runtime.zig");
 const runtime_full = @import("runtime_full.zig");
@@ -239,6 +240,36 @@ test "finality gap: a full disk during forkchoice is retryable and leaves a data
     }
     // At least the promotion and the state batch were refused once each.
     try std.testing.expect(fail_from > 2);
+}
+
+test "finality gap: a full disk while saving mined blocks is retryable and loses none in a later crash" {
+    if (comptime !runtime_full.enabled) return;
+    const allocator = std.testing.allocator;
+    const alice = primitives.Address{ .bytes = [_]u8{0x31} ** 20 };
+    var datadir = try fixtures.TmpDatadir.init(allocator);
+    defer datadir.deinit(allocator);
+    {
+        var rt = try fixtures.openFull(allocator, datadir.path);
+        defer rt.deinit();
+        try rt.setBalance(alice, 1);
+        try rt.mineBlocks(1, 12);
+        BatchTap.install(&rt);
+        defer BatchTap.remove();
+        BatchTap.fail_from = 0;
+        try std.testing.expect(std.meta.isError(runtime_full.persistLocalHead(&rt)));
+        try std.testing.expectEqual(@as(u64, 0), rt.full.?.node.flat.persistedMarker().number);
+
+        // The next request that changes state saves the earlier block too.
+        BatchTap.fail_from = std.math.maxInt(usize);
+        try rt.setBalance(alice, 2);
+        try rt.mineBlocks(1, 12);
+        try rt.persistToDisk();
+        rt.full.?.flush_on_close = false;
+    }
+    var rt = try fixtures.openFull(allocator, datadir.path);
+    defer rt.deinit();
+    try std.testing.expectEqual(@as(u64, 2), rt.head_block_number);
+    try std.testing.expectEqual(@as(u256, 2), try rt.state.getBalance(alice));
 }
 
 test "finality gap: finality off the head's branch is refused before anything is written" {

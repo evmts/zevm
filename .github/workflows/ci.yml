@@ -127,7 +127,9 @@ jobs:
 
       - name: HTTP transport and trusted CLI regressions
         working-directory: zevm
-        run: node tools/transport_history.test.mjs zig-out/bin/zevm
+        run: |
+          node tools/transport_history.test.mjs zig-out/bin/zevm
+          ZEVM_BIN="$PWD/zig-out/bin/zevm" node --test tools/cli_datadir_recovery.test.mjs
 
       - name: Fast verification
         working-directory: zevm
