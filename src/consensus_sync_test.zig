@@ -140,26 +140,47 @@ test "isValidCheckpoint returns false for an old slot" {
     try std.testing.expect(!engine.isValidCheckpoint(old_slot));
 }
 
+const AgeSample = struct {
+    current_slot: u64,
+    checkpoint_slot: u64,
+    info: consensus_sync.CheckpointAgeInfo,
+    valid: bool,
+};
+
+/// The checkpoint age calls read the clock themselves. Resample if a slot
+/// boundary passes between reads so exact age assertions stay deterministic.
+fn sampleAgeWithinOneSlot(engine: *consensus_sync.ConsensusSyncEngine, slots_behind: u64) AgeSample {
+    while (true) {
+        const current_slot = engine.expectedCurrentSlot();
+        const checkpoint_slot = current_slot - slots_behind;
+        const info = engine.checkpointAgeInfo(checkpoint_slot);
+        const valid = engine.isValidCheckpoint(checkpoint_slot);
+        if (engine.expectedCurrentSlot() != current_slot) continue;
+        return .{
+            .current_slot = current_slot,
+            .checkpoint_slot = checkpoint_slot,
+            .info = info,
+            .valid = valid,
+        };
+    }
+}
+
 test "isValidCheckpoint treats age equal to max age as valid" {
     var engine = consensus_sync.ConsensusSyncEngine.init(testConfig(0, 120));
-    const current_slot = engine.expectedCurrentSlot();
-    const boundary_slot = current_slot - 10;
-
-    const info = engine.checkpointAgeInfo(boundary_slot);
+    const sample = sampleAgeWithinOneSlot(&engine, 10);
+    const info = sample.info;
     try std.testing.expectEqual(@as(u64, 120), info.age_seconds);
     try std.testing.expectEqual(@as(u64, 120), info.max_checkpoint_age_seconds);
     try std.testing.expect(!info.stale);
-    try std.testing.expect(engine.isValidCheckpoint(boundary_slot));
+    try std.testing.expect(sample.valid);
 }
 
 test "checkpointAgeInfo records stale startup warning fields" {
     var engine = consensus_sync.ConsensusSyncEngine.init(testConfig(1_000, 119));
-    const current_slot = engine.expectedCurrentSlot();
-    const checkpoint_slot = current_slot - 10;
-
-    const info = engine.checkpointAgeInfo(checkpoint_slot);
-    try std.testing.expectEqual(engine.slotTimestamp(checkpoint_slot), info.checkpoint_time_seconds);
-    try std.testing.expectEqual(engine.slotTimestamp(current_slot), info.startup_time_seconds);
+    const sample = sampleAgeWithinOneSlot(&engine, 10);
+    const info = sample.info;
+    try std.testing.expectEqual(engine.slotTimestamp(sample.checkpoint_slot), info.checkpoint_time_seconds);
+    try std.testing.expectEqual(engine.slotTimestamp(sample.current_slot), info.startup_time_seconds);
     try std.testing.expectEqual(@as(u64, 120), info.age_seconds);
     try std.testing.expectEqual(@as(u64, 119), info.max_checkpoint_age_seconds);
     try std.testing.expect(info.stale);
