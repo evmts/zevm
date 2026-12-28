@@ -256,6 +256,12 @@ Subsystem microbenchmarks (`bench/{flat-db,pathtrie,lsm,fullnode}`, `ReleaseFast
 | C | [`include/zevm.h`](./include/zevm.h); `zig build c-ffi` writes `libzevm.a`, a shared library, and the header under `zig-out/` |
 | Zig | `src/root.zig`: `Node`, `DefaultNode`, and in-process execution extensions (`src/exex.zig`) |
 
+Zig consumers need a prepared local checkout. `zig fetch --save` on a ZEVM archive is not enough, because `build.zig.zon` resolves Voltaire from `.deps/voltaire`, which the fetched package does not contain. Clone this repository, run `bash tools/build.sh` once to fill `.deps/`, then add the checkout to the `.dependencies` in your own `build.zig.zon`, using a path relative to your project:
+
+```zig
+.zevm = .{ .path = "../zevm" },
+```
+
 ## The Tevm Stack
 
 ZEVM sits at the execution-node layer of the **Tevm (`evmts/*`)** Ethereum stack:

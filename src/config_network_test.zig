@@ -199,6 +199,47 @@ test "config file mode.trusted.network selects a preset and rejects conflicts" {
     try std.testing.expectEqual(mining.MiningConfigType.auto, std.meta.activeTag(trusted.mining_config));
 }
 
+test "config file p2p.snap false does not enable P2P" {
+    var tmp_dir = std.testing.tmpDir(.{});
+    defer tmp_dir.cleanup();
+
+    const off_path = try writeConfig(&tmp_dir, "snap_off.json",
+        \\{ "mode": { "trusted": { "p2p": { "snap": false } } } }
+    );
+    defer allocator.free(off_path);
+    {
+        var app_config = try config.load(allocator, &.{ "--config", off_path });
+        defer app_config.deinit(allocator);
+        try std.testing.expectEqual(@as(?config.P2pConfig, null), (try expectTrusted(app_config)).p2p);
+    }
+    {
+        // The presence-only CLI flag still wins over the file.
+        var app_config = try config.load(allocator, &.{ "--config", off_path, "--snap" });
+        defer app_config.deinit(allocator);
+        try std.testing.expect((try expectTrusted(app_config)).p2p.?.snap);
+    }
+
+    const on_path = try writeConfig(&tmp_dir, "snap_on.json",
+        \\{ "mode": { "trusted": { "p2p": { "snap": true } } } }
+    );
+    defer allocator.free(on_path);
+    {
+        var app_config = try config.load(allocator, &.{ "--config", on_path });
+        defer app_config.deinit(allocator);
+        try std.testing.expect((try expectTrusted(app_config)).p2p.?.snap);
+    }
+
+    const port_path = try writeConfig(&tmp_dir, "port_snap_off.json",
+        \\{ "mode": { "trusted": { "p2pPort": 30305, "p2p": { "snap": false } } } }
+    );
+    defer allocator.free(port_path);
+    var app_config = try config.load(allocator, &.{ "--config", port_path });
+    defer app_config.deinit(allocator);
+    const p2p = (try expectTrusted(app_config)).p2p orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(u16, 30305), p2p.port);
+    try std.testing.expect(!p2p.snap);
+}
+
 test "config file hardfork accepts mergeNetsplitBlock on a custom chain" {
     var tmp_dir = std.testing.tmpDir(.{});
     defer tmp_dir.cleanup();
