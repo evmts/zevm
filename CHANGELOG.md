@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Keep [observability probes](./docs/quickstart/observability-and-shadow-diff.mdx) responsive during runtime lock contention. After 20 ms, `/healthz` still reports liveness, while `/readyz` and snapshot exports return HTTP `503` with `runtime_busy`.
 - Run eligible local contract batches on Apple GPUs with [experimental Metal execution](./tools/metal/README.md). The block builder uses device gas, status, logs and storage changes, and retries unsupported batches on CPU.
 - Keep the data directory and overrides supplied by class getters in `createFullClient`. These settings could previously disappear and leave the node running in memory.
 - Reject invalid numeric fork heights, cache sizes and history retention in the JavaScript bindings before JSON encoding can silently select native defaults.
