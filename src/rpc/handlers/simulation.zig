@@ -2325,6 +2325,32 @@ fn estimateGas(
     return estimateGasWithOptions(allocator, rt, tx, block_ctx, .{ .capture_console_logs = capture_console_logs });
 }
 
+/// Without GAS or a child call/creation, a smaller limit can only stop
+/// execution earlier. No opcode can use it to choose a cheaper path. Look
+/// at executed opcodes only: initcode often contains arbitrary runtime code.
+const EstimatePath = struct {
+    fixed_cost: bool = false,
+
+    fn inspector(self: *EstimatePath) guillotine_mini.Inspector {
+        return .{
+            .ptr = self,
+            .vtable = &.{ .onEnter = enter, .onOpcode = gasDependent },
+            // GAS, CREATE, CALL, CALLCODE, DELEGATECALL, CREATE2, STATICCALL.
+            .opcode_mask = guillotine_mini.OpcodeMask.fromOpcodes(&.{ 0x5a, 0xf0, 0xf1, 0xf2, 0xf4, 0xf5, 0xfa }),
+        };
+    }
+
+    fn enter(ptr: *anyopaque, event: guillotine_mini.inspector.FrameEnterEvent) void {
+        const self: *EstimatePath = @ptrCast(@alignCast(ptr));
+        self.fixed_cost = event.depth == 1 and !event.is_precompile;
+    }
+
+    fn gasDependent(ptr: *anyopaque, _: guillotine_mini.inspector.OpcodeEvent) void {
+        const self: *EstimatePath = @ptrCast(@alignCast(ptr));
+        self.fixed_cost = false;
+    }
+};
+
 fn estimateGasWithOptions(
     allocator: std.mem.Allocator,
     rt: anytype,
@@ -2348,14 +2374,27 @@ fn estimateGasWithOptions(
     }
 
     // Only the full-gas run may record console logs; the search probes never do.
-    var high_result = try executeOnceWithOptions(allocator, rt, tx, block_ctx, high, options);
+    // Frontier allows an underfunded code deposit. Amsterdam introduces a
+    // separate state gas reservoir. Keep the original search for both.
+    var path = EstimatePath{};
+    var full_options = options;
+    if (@TypeOf(rt) != *light_exec.Session and options.inspector == null and options.tracer == null and
+        fork.isAtLeast(.HOMESTEAD) and fork.isBefore(.AMSTERDAM))
+    {
+        full_options.inspector = path.inspector();
+    }
+    var high_result = try executeOnceWithOptions(allocator, rt, tx, block_ctx, high, full_options);
+    // Gas spent before refunds is a lower bound on a fixed path. Probe that
+    // bound first: an SSTORE can still need the EIP-2200 stipend to proceed.
+    var low = if (path.fixed_cost) @max(intrinsic, high_result.gas_used) else intrinsic;
     high_result.deinit(allocator);
 
     var probe_options = options;
     probe_options.capture_console_logs = false;
-    var low = intrinsic;
+    var try_bound = path.fixed_cost;
     while (low < high) {
-        const mid = low + (high - low) / 2;
+        const mid = if (try_bound) low else low + (high - low) / 2;
+        try_bound = false;
         var attempt = executeOnceWithOptions(allocator, rt, tx, block_ctx, mid, probe_options) catch |err| switch (err) {
             error.ExecutionFailed => {
                 low = mid + 1;

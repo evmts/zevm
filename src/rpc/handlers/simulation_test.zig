@@ -229,8 +229,88 @@ test "eth_estimateGas estimates create flows" {
 
     try std.testing.expect(result.string.len > 2);
     const estimated = try std.fmt.parseInt(u64, result.string[2..], 16);
-    try std.testing.expect(estimated > 53_000);
-    try std.testing.expect(estimated <= 0x100000);
+    // 53,138 intrinsic including initcode metering, 18 execution,
+    // then 200 gas per byte of the 32-byte runtime.
+    try std.testing.expectEqual(@as(u64, 53_138 + 18 + 32 * 200), estimated);
+}
+
+fn expectCallEstimate(rt: *runtime.NodeRuntime, expected: u64) !void {
+    var parsed = try parseJson(
+        \\[{"to":"0x1000000000000000000000000000000000000001"}]
+    );
+    defer parsed.deinit();
+    const result = try simulation.handleEthEstimateGas(std.testing.allocator, rt, parsed.value);
+    defer std.testing.allocator.free(result.string);
+    try std.testing.expectEqual(expected, try std.fmt.parseInt(u64, result.string[2..], 16));
+}
+
+test "eth_estimateGas respects the SSTORE stipend even when a no-op write costs less" {
+    var rt = try runtime.NodeRuntime.init(std.testing.allocator, null);
+    defer rt.deinit();
+    const target = try parseAddress(TARGET);
+    try rt.setCode(target, &.{ 0x60, 0, 0x60, 0, 0x55, 0x00 });
+    // Two PUSH1s, then EIP-2200 requires gasleft() > 2,300 before SSTORE.
+    try expectCallEstimate(&rt, 21_000 + 6 + 2_301);
+    try std.testing.expectEqual(@as(u256, 0), try rt.getStorage(target, 0));
+    try std.testing.expect(simulation.takeLastSimulationRpcError() == null);
+    try std.testing.expect(simulation.takeLastExecutionErrorData() == null);
+
+    // Clearing a nonzero slot requires the entire pre-refund charge.
+    try rt.setStorage(target, 0, 1);
+    try expectCallEstimate(&rt, 21_000 + 6 + 5_000);
+    try std.testing.expectEqual(@as(u256, 1), try rt.getStorage(target, 0));
+}
+
+test "eth_estimateGas keeps the cheaper GAS-dependent success path including delegated code" {
+    var cfg = runtime.DEFAULT_DEV_HARDFORK_CONFIG;
+    cfg.prague_timestamp = 0;
+    var rt = try runtime.NodeRuntime.init(std.testing.allocator, .{ .hardfork_config = cfg });
+    defer rt.deinit();
+    const target = try parseAddress(TARGET);
+    // If gasleft() > 30,000, jump over STOP to an expensive SSTORE.
+    // The high run spends more than the minimum successful gas limit.
+    const code = [_]u8{
+        0x5a, 0x61, 0x75, 0x30, 0x10, 0x60, 0x09, 0x57,
+        0x00, 0x5b, 0x60, 0x01, 0x60, 0x00, 0x55, 0x00,
+    };
+    try rt.setCode(target, &code);
+    try expectCallEstimate(&rt, 21_000 + 21);
+    try std.testing.expectEqual(@as(u256, 0), try rt.getStorage(target, 0));
+
+    const delegate = primitives.Address.fromU256(0x1234);
+    const delegation = [_]u8{ 0xef, 0x01, 0x00 } ++ delegate.bytes;
+    try rt.setCode(delegate, &code);
+    try rt.setCode(target, &delegation);
+    try expectCallEstimate(&rt, 21_000 + 21);
+    try std.testing.expectEqual(@as(u256, 0), try rt.getStorage(target, 0));
+}
+
+test "eth_estimateGas keeps the minimum when a child CALL can fail" {
+    var rt = try runtime.NodeRuntime.init(std.testing.allocator, null);
+    defer rt.deinit();
+    const child = primitives.Address.fromU256(0x1234);
+    try rt.setCode(child, &.{ 0x60, 1, 0x60, 0, 0x55, 0x00 });
+    // CALL the child with up to 65535 gas, ignore failure, STOP.
+    try rt.setCode(try parseAddress(TARGET), &.{
+        0x60, 0x00, 0x60, 0x00, 0x60, 0x00, 0x60, 0x00, 0x60,
+        0x00, 0x61, 0x12, 0x34, 0x61, 0xff, 0xff, 0xf1, 0x00,
+    });
+    try expectCallEstimate(&rt, 21_000 + 7 * 3 + 2_600);
+    try std.testing.expectEqual(@as(u256, 0), try rt.getStorage(child, 0));
+}
+
+test "eth_estimateGas respects the Prague floor above execution gas spent" {
+    var cfg = runtime.DEFAULT_DEV_HARDFORK_CONFIG;
+    cfg.prague_timestamp = 0;
+    var rt = try runtime.NodeRuntime.init(std.testing.allocator, .{ .hardfork_config = cfg });
+    defer rt.deinit();
+    var parsed = try parseJson(
+        \\[{"to":"0x1000000000000000000000000000000000000001","data":"0x0100"}]
+    );
+    defer parsed.deinit();
+    const result = try simulation.handleEthEstimateGas(std.testing.allocator, &rt, parsed.value);
+    defer std.testing.allocator.free(result.string);
+    try std.testing.expectEqual(@as(u64, 21_050), try std.fmt.parseInt(u64, result.string[2..], 16));
 }
 
 test "eth_estimateGas uses runtime hardfork policy for create intrinsic gas" {
