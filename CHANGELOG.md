@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Keep locally mined blocks after a crash with the `flat_lsm` engine. A killed node previously reopened at the last flushed block, up to 128 blocks behind and usually at genesis, without the later blocks, receipts or state.
+- Keep dev state overrides such as `anvil_setBalance` when a `flat_lsm` data directory is reopened.
+- Trace blocks that ran on dev state overrides correctly. `flat_lsm` returned `NonceMismatch`. `legacy_disk` lost the overrides after a restart.
 - Return the correct point from BN254 multiplication (`0x07`) for scalars whose second GLV half is negative.
 - Run eligible local contract batches on Apple GPUs with [experimental Metal execution](./tools/metal/README.md). The block builder uses device gas, status, logs and storage changes, and retries unsupported batches on CPU.
 - Keep the data directory and overrides supplied by class getters in `createFullClient`. These settings could previously disappear and leave the node running in memory.
