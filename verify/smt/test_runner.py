@@ -184,6 +184,42 @@ class GateHistory(unittest.TestCase):
         self.assertEqual(check.returncode, 0, check.stdout + check.stderr)
         self.assertEqual(check.stdout.split(), ["sat", "unsat"])
 
+    def test_estimate_search_steps(self):
+        # Exercise both probe rules and both outcomes on the generated model.
+        thm = next(t for t in suite.THEOREMS if t.name == "simulation_history_gas_search_step")
+        query = thm.render(vacuity=True).split("(check-sat)")[0]
+        maximum = (1 << 64) - 1
+        cases = [
+            (21_000, 30_000_000, True, True, 21_000, 21_000),
+            (23_206, 30_000_000, True, False, 23_207, 30_000_000),
+            (maximum - 1, maximum, False, False, maximum, maximum),
+            (0, maximum, False, True, 0, maximum // 2),
+            (0, 10, False, False, 6, 10),
+        ]
+        for low, high, first, success, left, right in cases:
+            query += f"""
+                (push)
+                (assert (= low {low})) (assert (= high {high}))
+                (assert (= try_bound {str(first).lower()}))
+                (assert (= success {str(success).lower()}))
+                (assert (= next_low {left})) (assert (= next_high {right}))
+                (check-sat)
+                (pop)
+            """
+        result = subprocess.run(["z3", "-in"], input=query, text=True, capture_output=True, timeout=8)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(result.stdout.split(), ["sat"] * len(cases))
+
+        # Keeping a failed probe inside the interval can loop forever.
+        proof = thm.render(vacuity=False)
+        self.assertEqual(proof.count("(+ mid 1)"), 1)
+        broken = proof.replace("(+ mid 1)", "mid").replace(":status unsat", ":status sat")
+        broken = broken.replace("(check-sat)", "(assert (= next_width width))\n(check-sat)")
+        for text, verdict in [(proof, "unsat"), (broken, "sat")]:
+            result = subprocess.run(["z3", "-in"], input=text, text=True, capture_output=True, timeout=8)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertEqual(result.stdout.split(), [verdict])
+
     def test_source_location_shift_requires_both_fresh_proofs(self):
         # 1c7a0e2 moved createEnginePayloadJob by five lines without changing
         # the body pin. Replay the CLI with a real main and vacuity proof.
