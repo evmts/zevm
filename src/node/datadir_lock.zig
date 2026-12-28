@@ -66,7 +66,7 @@ fn onUnavailable(err: std.Io.File.OpenError, path: []const u8) !DatadirLock {
     }
 }
 
-fn tmpPath(tmp: *std.testing.TmpDir) ![]u8 {
+fn tmpPath(tmp: *std.testing.TmpDir) ![:0]u8 {
     return tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
 }
 

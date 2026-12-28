@@ -826,9 +826,9 @@ export function collectFormalAndQualification(repoRoot, changedFiles, fileMetric
   for (const relFuzzDir of fuzzDirs) {
     const fuzzDir = path.join(repoRoot, relFuzzDir);
     if (!fs.existsSync(fuzzDir)) continue;
-    for (const f of fs.readdirSync(fuzzDir).filter((x) => x.endsWith(".zig"))) {
+    for (const f of fs.readdirSync(fuzzDir).filter((x) => x.endsWith(".zig") && x !== "byte_input.zig")) {
       const txt = safeReadText(path.join(fuzzDir, f));
-      const stdFuzz = (txt.match(/std\.testing\.fuzz\s*\(/g) || []).length;
+      const stdFuzz = (txt.match(/\b(?:std\.testing|byte_input)\.fuzz\s*\(/g) || []).length;
       const campaignFuzz = stdFuzz > 0 ? 0 : (txt.match(/^\s*pub\s+fn\s+fuzz[A-Za-z0-9_]*\s*\(/gm) || []).length;
       fuzzTargetsTotal += stdFuzz + campaignFuzz;
     }

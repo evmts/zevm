@@ -40,7 +40,12 @@
 ;;   |     if (comptime builtin.os.tag.isDarwin()) {
 ;;   |         if (full) {
 ;;   |             // Not every file system supports the full flush; fall back to fsync.
-;;   |             if (std.c.fcntl(file.handle, darwin_full_fsync, @as(c_int, 0)) >= 0) return;
+;;   |             // A shutdown signal is not that case: retry, or data stays in the drive cache.
+;;   |             for (0..max_interrupts) |_| {
+;;   |                 const rc = std.c.fcntl(file.handle, darwin_full_fsync, @as(c_int, 0));
+;;   |                 if (rc >= 0) return;
+;;   |                 if (std.c.errno(rc) != .INTR) break;
+;;   |             }
 ;;   |         }
 ;;   |     }
 ;;   |     switch (try fsyncDescriptor(file.handle)) {
@@ -49,7 +54,7 @@
 ;;   |         .unsupported => return error.SyncUnsupported,
 ;;   |     }
 ;;   | }
-;; --- src/database/kv/durable.zig:89 (syncDir)
+;; --- src/database/kv/durable.zig:94 (syncDir)
 ;;   | pub fn syncDir(dir: std.Io.Dir) !void {
 ;;   |     if (comptime !has_posix_fsync) return;
 ;;   |     const readable = try dir.openDir(native_io.handle(), ".", .{ .iterate = true });

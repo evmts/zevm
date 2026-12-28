@@ -31,7 +31,7 @@ const RustCrypto = struct {
 };
 
 pub fn build(b: *std.Build) void {
-    const target = b.standardTargetOptions(.{});
+    const target = withoutAvx512(b, b.standardTargetOptions(.{}));
     const optimize = b.standardOptimizeOption(.{});
 
     const skip_rust_build = b.option(bool, "skip-rust-build", "Skip invoking cargo build for Voltaire Rust crypto (caller pre-built it)") orelse false;
@@ -400,7 +400,10 @@ pub fn build(b: *std.Build) void {
             .{ .name = "c_bindings", .module = c_abi_fuzz_c_mod },
         },
     });
-    c_abi_fuzz_mod.addAnonymousImport("byte_input", .{ .root_source_file = b.path("src/fuzz/byte_input.zig") });
+    // c_bindings already holds this file, and a file can belong to only one module.
+    c_abi_fuzz_mod.addAnonymousImport("byte_input", .{
+        .root_source_file = b.addWriteFiles().addCopyFile(b.path("src/fuzz/byte_input.zig"), "byte_input.zig"),
+    });
     const c_abi_fuzz_tests = b.addTest(.{
         .name = "zevm-c-abi-fuzz",
         .root_module = c_abi_fuzz_mod,
@@ -1632,6 +1635,19 @@ fn addSecp256k1Library(
         .flags = flags,
     });
     return lib;
+}
+
+/// Drops AVX-512 when the build detects the host CPU. LLVM 22 packs Keccak's
+/// 64-bit rotates into AVX-512 vectors, which makes every hash take twice as
+/// long. ZEVM and its dependencies have no hand-written AVX-512 code to lose.
+/// An explicit `-Dcpu` keeps what it names.
+fn withoutAvx512(b: *std.Build, target: std.Build.ResolvedTarget) std.Build.ResolvedTarget {
+    const x86 = std.Target.x86;
+    if (target.result.cpu.arch != .x86_64 or target.query.cpu_model == .explicit) return target;
+    if (!x86.featureSetHas(target.result.cpu.features, .avx512f)) return target;
+    var query = target.query;
+    query.cpu_features_sub.addFeature(@backingInt(x86.Feature.avx512f));
+    return b.resolveTargetQuery(query);
 }
 
 fn usesRustReleaseFast(optimize: std.lang.Optimize) bool {

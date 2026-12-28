@@ -1335,10 +1335,10 @@ fn jwtHeaderUsesHs256NoAlloc(encoded_header: []const u8) bool {
 
     var parse_buf: [4096]u8 = undefined;
     var fba = std.heap.FixedBufferAllocator.init(&parse_buf);
-    var parsed = std.json.parseFromSlice(std.json.Value, fba.allocator(), header_json, .{}) catch return false;
-    defer parsed.deinit();
+    // No arena: its first block alone would take a third of the buffer.
+    const parsed = std.json.parseFromSliceLeaky(std.json.Value, fba.allocator(), header_json, .{}) catch return false;
 
-    const object = switch (parsed.value) {
+    const object = switch (parsed) {
         .object => |object| object,
         else => return false,
     };
@@ -1356,10 +1356,10 @@ fn jwtPayloadIatNoAlloc(encoded_payload: []const u8) ?i64 {
 
     var parse_buf: [4096]u8 = undefined;
     var fba = std.heap.FixedBufferAllocator.init(&parse_buf);
-    var parsed = std.json.parseFromSlice(std.json.Value, fba.allocator(), payload_json, .{}) catch return null;
-    defer parsed.deinit();
+    // No arena: its first block alone would take a third of the buffer.
+    const parsed = std.json.parseFromSliceLeaky(std.json.Value, fba.allocator(), payload_json, .{}) catch return null;
 
-    const object = switch (parsed.value) {
+    const object = switch (parsed) {
         .object => |object| object,
         else => return null,
     };

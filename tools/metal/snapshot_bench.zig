@@ -97,14 +97,14 @@ fn compare(allocator: std.mem.Allocator, seed: u64) !void {
     try f.check(a);
 }
 
-fn fuzz(_: void, bytes: []const u8) !void {
-    try compare(std.testing.allocator, std.hash.Wyhash.hash(901, bytes));
+fn fuzz(_: void, smith: *std.testing.Smith) !void {
+    try compare(std.testing.allocator, smith.value(u64));
 }
 
 test "GPU shadow snapshot agrees with the original address union" {
     if (@sizeOf(usize) == 8) try std.testing.expectEqual(96, @sizeOf(abi.Account));
     for (0..512) |seed| try compare(std.testing.allocator, seed);
-    try std.testing.fuzz({}, fuzz, .{ .corpus = &.{ "overlap", "", "storage-only" } });
+    try std.testing.fuzz({}, fuzz, .{});
 }
 
 test "GPU shadow snapshot handles arena growth failures" {
@@ -112,9 +112,9 @@ test "GPU shadow snapshot handles arena growth failures" {
 }
 
 const Sample = struct { ns: u64, capacity: usize };
-fn measure(f: *Fixture, comptime method: anytype, reps: usize) !Sample {
+fn measure(io: std.Io, f: *Fixture, comptime method: anytype, reps: usize) !Sample {
     var capacity: usize = 0;
-    var timer = try std.time.Timer.start();
+    const start = std.Io.Timestamp.now(io, .awake);
     for (0..reps) |_| {
         var arena = std.heap.ArenaAllocator.init(std.heap.c_allocator);
         defer arena.deinit();
@@ -122,14 +122,14 @@ fn measure(f: *Fixture, comptime method: anytype, reps: usize) !Sample {
         std.mem.doNotOptimizeAway(result.ptr);
         capacity = arena.queryCapacity();
     }
-    return .{ .ns = timer.read() / reps, .capacity = capacity };
+    return .{ .ns = @as(u64, @intCast(start.durationTo(std.Io.Timestamp.now(io, .awake)).nanoseconds)) / reps, .capacity = capacity };
 }
 
-pub fn main() !void {
+pub fn main(init: std.process.Init) !void {
     var buffer: [8192]u8 = undefined;
-    var out = std.Io.File.stdout().writerStreaming(&buffer);
+    var out = std.Io.File.stdout().writerStreaming(init.io, &buffer);
     const w = &out.interface;
-    var args = std.process.args();
+    var args = init.minimal.args.iterate();
     _ = args.next();
     if (args.next()) |option| {
         if (!std.mem.eql(u8, option, "--verify")) return error.InvalidOption;
@@ -158,8 +158,8 @@ pub fn main() !void {
                 try f.check(a);
                 const reps = 131072 / size;
                 const reverse = i % 2 == 1;
-                const first = if (reverse) try measure(&f, Fixture.candidate, reps) else try measure(&f, Fixture.reference, reps);
-                const second = if (reverse) try measure(&f, Fixture.reference, reps) else try measure(&f, Fixture.candidate, reps);
+                const first = if (reverse) try measure(init.io, &f, Fixture.candidate, reps) else try measure(init.io, &f, Fixture.reference, reps);
+                const second = if (reverse) try measure(init.io, &f, Fixture.reference, reps) else try measure(init.io, &f, Fixture.candidate, reps);
                 const old = if (reverse) second else first;
                 const new = if (reverse) first else second;
                 if (i >= 2) try w.print("{s},{d},{d},{d},{d},{d},{d},{d}\n", .{

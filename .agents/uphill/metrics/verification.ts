@@ -92,13 +92,15 @@ for (const file of leanFiles) {
 }
 lines.push(`lean-theorems ${totalTheorems}`);
 
-// 2. Native `std.testing.fuzz` targets across src/fuzz/ and *_fuzz_test.zig
+// 2. Native fuzz targets across src/fuzz/ and *_fuzz_test.zig. `byte_input.fuzz`
+// wraps `std.testing.fuzz`, so the wrapper itself is not a target.
 const allSrcZig = [...new Glob("src/**/*.zig").scanSync(".")].sort();
 let fuzzTargets = 0;
 for (const file of allSrcZig) {
   if (!file.startsWith("src/fuzz/") && !file.endsWith("_fuzz_test.zig")) continue;
+  if (file === "src/fuzz/byte_input.zig") continue;
   const txt = readFileSync(file, "utf8");
-  fuzzTargets += (txt.match(/std\.testing\.fuzz\s*\(/g) || []).length;
+  fuzzTargets += (txt.match(/\b(?:std\.testing|byte_input)\.fuzz\s*\(/g) || []).length;
 }
 lines.push(`fuzz-targets ${fuzzTargets}`);
 

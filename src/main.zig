@@ -92,7 +92,8 @@ pub fn main(init: std.process.Init) !void {
                     meta.precompile_override_count,
                 });
                 if (cid != .ethereum) {
-                    chain_evm = zevm.chains.MultiChainReusableEvm.init(allocator, cid);
+                    chain_evm = zevm.chains.MultiChainReusableEvm.init(allocator, cid) catch |err|
+                        exitStartupError("startup failed phase=chain_preset mode=trusted error={s}", .{@errorName(err)});
                     node_config.evm_backend = chain_evm.?.backend();
                 }
             }

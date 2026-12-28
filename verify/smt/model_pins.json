@@ -33,7 +33,7 @@
   "src/database/kv/db.zig::replayWal": "23c101dc1157c3cf",
   "src/database/kv/durable.zig::fsyncDescriptor": "1f1600fda0d83192",
   "src/database/kv/durable.zig::syncDir": "02e32f253294367a",
-  "src/database/kv/durable.zig::syncFile": "0ec9f477cb3184ef",
+  "src/database/kv/durable.zig::syncFile": "4f5e1be08d21396a",
   "src/database/wal.zig::lastCommitAfter": "1f3325facbd9c0c3",
   "src/database/wal.zig::next": "5530df435c622c36",
   "src/difficulty.zig::calcDifficulty": "fdccbfb7e896043d",

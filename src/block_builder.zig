@@ -2840,6 +2840,7 @@ fn runSystemContractCallWithMode(
     }
 
     const output = try allocator.dupe(u8, result.output);
+    errdefer allocator.free(output);
     sm.commit();
     settled = true;
 

@@ -76,7 +76,12 @@ pub fn syncFile(file: std.Io.File, full: bool) !void {
     if (comptime builtin.os.tag.isDarwin()) {
         if (full) {
             // Not every file system supports the full flush; fall back to fsync.
-            if (std.c.fcntl(file.handle, darwin_full_fsync, @as(c_int, 0)) >= 0) return;
+            // A shutdown signal is not that case: retry, or data stays in the drive cache.
+            for (0..max_interrupts) |_| {
+                const rc = std.c.fcntl(file.handle, darwin_full_fsync, @as(c_int, 0));
+                if (rc >= 0) return;
+                if (std.c.errno(rc) != .INTR) break;
+            }
         }
     }
     switch (try fsyncDescriptor(file.handle)) {

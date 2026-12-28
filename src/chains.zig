@@ -165,7 +165,9 @@ pub const ExecutionClass = enum {
     avalanche,
 };
 
-pub fn executionClassFor(chain: ChainId) ExecutionClass {
+/// `error.UnsupportedChain` for networks that Guillotine lists and ZEVM does not run.
+pub fn executionClassFor(chain: ChainId) error{UnsupportedChain}!ExecutionClass {
+    if (!isSupported(chain)) return error.UnsupportedChain;
     return switch (chain) {
         .polygon, .polygon_amoy => .polygon,
         .monad, .monad_testnet => .monad,
@@ -174,7 +176,6 @@ pub fn executionClassFor(chain: ChainId) ExecutionClass {
         .hyperevm, .hyperevm_testnet => .hyperevm,
         .tempo, .tempo_moderato => .tempo,
         .avalanche, .avalanche_fuji, .flare => .avalanche,
-        .robinhood, .robinhood_testnet => unreachable, // Not in `ALL`; every lookup rejects it.
         else => .ethereum,
     };
 }
@@ -330,7 +331,8 @@ fn wasmFallbackMetadata(chain: ChainId) ChainMetadata {
         .worldchain_sepolia => .{ .id = .worldchain_sepolia, .name = "worldchain-sepolia", .chain_id = 4_801, .native_symbol = "ETH", .family = .op_stack, .hardfork = .PRAGUE, .max_bytecode_size = default_code, .max_initcode_size = default_init, .block_gas_limit = 100_000_000, .block_time_ms = 2_000, .cold_account_access_cost = 2_600, .cold_sload_cost = 2_100, .forbid_create_in_delegated = false, .precompile_override_count = 5, .disabled_precompile_count = 0 },
         .xlayer => .{ .id = .xlayer, .name = "xlayer", .chain_id = 196, .native_symbol = "OKB", .family = .op_stack, .hardfork = .PRAGUE, .max_bytecode_size = default_code, .max_initcode_size = default_init, .block_gas_limit = 210_000_000, .block_time_ms = 1_000, .cold_account_access_cost = 2_600, .cold_sload_cost = 2_100, .forbid_create_in_delegated = false, .precompile_override_count = 5, .disabled_precompile_count = 0 },
         .xlayer_testnet => .{ .id = .xlayer_testnet, .name = "xlayer-testnet", .chain_id = 1_952, .native_symbol = "OKB", .family = .op_stack, .hardfork = .PRAGUE, .max_bytecode_size = default_code, .max_initcode_size = default_init, .block_gas_limit = 210_000_000, .block_time_ms = 1_000, .cold_account_access_cost = 2_600, .cold_sload_cost = 2_100, .forbid_create_in_delegated = false, .precompile_override_count = 5, .disabled_precompile_count = 0 },
-        .robinhood, .robinhood_testnet => unreachable, // Not in `ALL`; every lookup rejects it.
+        .robinhood => .{ .id = .robinhood, .name = "robinhood", .chain_id = 4_663, .native_symbol = "ETH", .family = .arbitrum_orbit, .hardfork = .OSAKA, .max_bytecode_size = 98_304, .max_initcode_size = 196_608, .block_gas_limit = 1 << 50, .block_time_ms = 100, .cold_account_access_cost = 2_600, .cold_sload_cost = 2_100, .forbid_create_in_delegated = false, .precompile_override_count = 0, .disabled_precompile_count = 0 },
+        .robinhood_testnet => .{ .id = .robinhood_testnet, .name = "robinhood-testnet", .chain_id = 46_630, .native_symbol = "ETH", .family = .arbitrum_orbit, .hardfork = .OSAKA, .max_bytecode_size = 98_304, .max_initcode_size = 196_608, .block_gas_limit = 1 << 50, .block_time_ms = 100, .cold_account_access_cost = 2_600, .cold_sload_cost = 2_100, .forbid_create_in_delegated = false, .precompile_override_count = 0, .disabled_precompile_count = 0 },
     };
 }
 
@@ -404,7 +406,9 @@ pub fn ChainReusableEvmForFork(comptime chain: ChainId, comptime hardfork_overri
         };
     }
 
-    if (comptime executionClassFor(chain) == .ethereum and hardfork_override == null) {
+    const execution_class = comptime executionClassFor(chain) catch
+        @compileError("ZEVM does not run " ++ @tagName(chain));
+    if (comptime execution_class == .ethereum and hardfork_override == null) {
         return struct {
             const Self = @This();
             pub const chain_id: ChainId = chain;
@@ -556,14 +560,15 @@ pub const MultiChainReusableEvm = struct {
         avalanche: ChainReusableEvm(.avalanche),
     } else struct {};
 
-    pub fn init(allocator: std.mem.Allocator, chain: ChainId) MultiChainReusableEvm {
+    pub fn init(allocator: std.mem.Allocator, chain: ChainId) error{UnsupportedChain}!MultiChainReusableEvm {
+        const execution_class = try executionClassFor(chain);
         if (comptime !evm_backend.guillotine_supported) {
             return .{ .chain = chain, .allocator = allocator, .impl = .{} };
         }
         return .{
             .chain = chain,
             .allocator = allocator,
-            .impl = switch (executionClassFor(chain)) {
+            .impl = switch (execution_class) {
                 .ethereum => .{ .ethereum = ChainReusableEvm(.ethereum).init(allocator) },
                 .polygon => .{ .polygon = ChainReusableEvm(.polygon).init(allocator) },
                 .monad => .{ .monad = ChainReusableEvm(.monad).init(allocator) },
@@ -623,6 +628,8 @@ test "chains registry roundtrips all 35 networks and common aliases" {
     try std.testing.expect(fromString("robinhood-testnet") == null);
     try std.testing.expect(fromNumericId(4_663) == null);
     try std.testing.expect(fromNumericId(46_630) == null);
+    try std.testing.expectError(error.UnsupportedChain, executionClassFor(.robinhood));
+    try std.testing.expectError(error.UnsupportedChain, MultiChainReusableEvm.init(std.testing.allocator, .robinhood_testnet));
 }
 
 test "comptime evmConfigFor encodes exact chain-specific limits, gas costs, and precompiles" {
@@ -851,9 +858,9 @@ test "ChainReusableEvm(.polygon) allows 30KiB contract deployment and disables K
     try std.testing.expect(!eth_kzg.success);
 }
 
-test "wasmFallbackMetadata matches effective comptime ChainSpec for all 35 networks" {
+test "wasmFallbackMetadata matches effective comptime ChainSpec for every listed network" {
     if (comptime !evm_backend.guillotine_supported) return;
-    inline for (ALL) |cid| {
+    inline for (ChainId.ALL) |cid| {
         const expected = metadata(cid);
         const fallback = wasmFallbackMetadata(cid);
         try std.testing.expectEqual(expected.id, fallback.id);
@@ -920,7 +927,7 @@ test "live positive and negative execution vectors across all 8 execution classe
         try std.testing.expectEqual(@as(usize, 5), (comptime evmConfigFor(.op_mainnet, null)).precompile_overrides.len);
         var op_direct = ChainReusableEvm(.op_mainnet).init(allocator);
         defer op_direct.deinit();
-        var op_multi = MultiChainReusableEvm.init(allocator, .op_mainnet);
+        var op_multi = try MultiChainReusableEvm.init(allocator, .op_mainnet);
         defer op_multi.deinit();
 
         var ctx = base_ctx;
@@ -978,7 +985,7 @@ test "live positive and negative execution vectors across all 8 execution classe
     {
         var avax_direct = ChainReusableEvm(.avalanche).init(allocator);
         defer avax_direct.deinit();
-        var avax_multi = MultiChainReusableEvm.init(allocator, .avalanche);
+        var avax_multi = try MultiChainReusableEvm.init(allocator, .avalanche);
         defer avax_multi.deinit();
 
         var ctx = base_ctx;
@@ -1034,7 +1041,7 @@ test "live positive and negative execution vectors across all 8 execution classe
     {
         var hyper_direct = ChainReusableEvm(.hyperevm).init(allocator);
         defer hyper_direct.deinit();
-        var hyper_multi = MultiChainReusableEvm.init(allocator, .hyperevm);
+        var hyper_multi = try MultiChainReusableEvm.init(allocator, .hyperevm);
         defer hyper_multi.deinit();
         var eth = ChainReusableEvm(.ethereum).init(allocator);
         defer eth.deinit();
@@ -1120,7 +1127,7 @@ test "live positive and negative execution vectors across all 8 execution classe
     {
         var tempo_direct = ChainReusableEvm(.tempo).init(allocator);
         defer tempo_direct.deinit();
-        var tempo_multi = MultiChainReusableEvm.init(allocator, .tempo);
+        var tempo_multi = try MultiChainReusableEvm.init(allocator, .tempo);
         defer tempo_multi.deinit();
         var eth = ChainReusableEvm(.ethereum).init(allocator);
         defer eth.deinit();
@@ -1204,7 +1211,7 @@ test "live positive and negative execution vectors across all 8 execution classe
     {
         var bsc_direct = ChainReusableEvm(.bsc).init(allocator);
         defer bsc_direct.deinit();
-        var bsc_multi = MultiChainReusableEvm.init(allocator, .bsc);
+        var bsc_multi = try MultiChainReusableEvm.init(allocator, .bsc);
         defer bsc_multi.deinit();
 
         const crypto = @import("crypto");
@@ -1305,7 +1312,7 @@ test "live positive and negative execution vectors across all 8 execution classe
     {
         var base_direct = ChainReusableEvm(.base).init(allocator);
         defer base_direct.deinit();
-        var base_multi = MultiChainReusableEvm.init(allocator, .base);
+        var base_multi = try MultiChainReusableEvm.init(allocator, .base);
         defer base_multi.deinit();
 
         var ctx = base_ctx;

@@ -68,11 +68,12 @@ fn validateJwtToken(
     if (header_len == 0 or header_len > header_buf.len) return false;
     std.base64.url_safe_no_pad.Decoder.decode(header_buf[0..header_len], header_b64) catch return false;
 
-    var fba_buf: [2048]u8 = undefined;
+    // Parsed straight into this buffer: an arena on top would outgrow it.
+    var fba_buf: [4096]u8 = undefined;
     var fba = std.heap.FixedBufferAllocator.init(&fba_buf);
-    const header_parsed = std.json.parseFromSlice(std.json.Value, fba.allocator(), header_buf[0..header_len], .{}) catch return false;
-    if (header_parsed.value != .object) return false;
-    const alg = header_parsed.value.object.get("alg") orelse return false;
+    const header_parsed = std.json.parseFromSliceLeaky(std.json.Value, fba.allocator(), header_buf[0..header_len], .{}) catch return false;
+    if (header_parsed != .object) return false;
+    const alg = header_parsed.object.get("alg") orelse return false;
     if (alg != .string or !std.mem.eql(u8, alg.string, "HS256")) return false;
 
     // Decode payload and verify `iat` within max_drift_seconds of injected clock.
@@ -81,9 +82,9 @@ fn validateJwtToken(
     if (payload_len == 0 or payload_len > payload_buf.len) return false;
     std.base64.url_safe_no_pad.Decoder.decode(payload_buf[0..payload_len], payload_b64) catch return false;
 
-    const payload_parsed = std.json.parseFromSlice(std.json.Value, fba.allocator(), payload_buf[0..payload_len], .{}) catch return false;
-    if (payload_parsed.value != .object) return false;
-    const iat_val = payload_parsed.value.object.get("iat") orelse return false;
+    const payload_parsed = std.json.parseFromSliceLeaky(std.json.Value, fba.allocator(), payload_buf[0..payload_len], .{}) catch return false;
+    if (payload_parsed != .object) return false;
+    const iat_val = payload_parsed.object.get("iat") orelse return false;
     const iat: i64 = switch (iat_val) {
         .integer => |n| n,
         else => return false,
@@ -286,10 +287,16 @@ fn stringifyBatch(allocator: std.mem.Allocator, responses: []const DispatchedIte
 test "validateJwtBearerWithClock verifies HS256 token against injected ManualClock" {
     const secret = "0123456789abcdef0123456789abcdef";
     const header = "{\"alg\":\"HS256\",\"typ\":\"JWT\"}";
-    const payload = "{\"iat\":1700000000}";
+    // Consensus clients may add the optional `id` and `clv` claims.
+    for ([_][]const u8{
+        "{\"iat\":1700000000}",
+        "{\"iat\":1700000000,\"exp\":1700000060,\"id\":\"beacon-node-1\",\"clv\":\"Lighthouse/v8.0.0-abcdef12/x86_64-linux\"}",
+    }) |payload| try expectJwtDrift(secret, header, payload);
+}
 
+fn expectJwtDrift(secret: []const u8, header: []const u8, payload: []const u8) !void {
     var h_buf: [128]u8 = undefined;
-    var p_buf: [128]u8 = undefined;
+    var p_buf: [256]u8 = undefined;
     const h_b64 = std.base64.url_safe_no_pad.Encoder.encode(&h_buf, header);
     const p_b64 = std.base64.url_safe_no_pad.Encoder.encode(&p_buf, payload);
 

@@ -48,7 +48,11 @@ const warmups = 2;
 const pairs = warmups + 12;
 const first_size = 256;
 
-fn measure(n: usize, growth: bool, w: *std.Io.Writer) !void {
+fn now(io: std.Io) std.Io.Timestamp {
+    return std.Io.Timestamp.now(io, .awake);
+}
+
+fn measure(io: std.Io, n: usize, growth: bool, w: *std.Io.Writer) !void {
     var arena = std.heap.ArenaAllocator.init(std.heap.c_allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -91,7 +95,6 @@ fn measure(n: usize, growth: bool, w: *std.Io.Writer) !void {
         .accounts = .from(accounts),
         .transactions = .from(txs),
     };
-    var clock = try std.time.Timer.start();
     for (0..pairs) |pair| {
         // Nonzero calldata keeps intrinsic gas constant while the payload changes.
         for (inputs, 0..) |*input, i| {
@@ -107,14 +110,14 @@ fn measure(n: usize, growth: bool, w: *std.Io.Writer) !void {
             const side = if (growth) i else (i + pair) % 2;
             var check = Check{ .inputs = inputs[0..count] };
             const visitor = abi.LogVisitor{ .context = &check, .visit = Check.visit };
-            clock.reset();
+            const start = now(io);
             if (zevm_metal_submit_v1(&handle, &block) != 0) return error.Submit;
             const events = growth or side == 1;
             const status = if (events)
                 zevm_metal_finish_logs_v1(&handle, out.ptr, count, &visitor)
             else
                 zevm_metal_finish_v1(&handle, out.ptr, count);
-            ns[side] = clock.read();
+            ns[side] = @intCast(start.durationTo(now(io)).nanoseconds);
             if (status != 0 or ns[side] == 0) return error.Finish;
             if (events and (!check.valid or check.seen != count * 2)) return error.EventMismatch;
             // 21,512 intrinsic + 13 memory + 2,141 LOG4 + 379 LOG0.
@@ -127,17 +130,17 @@ fn measure(n: usize, growth: bool, w: *std.Io.Writer) !void {
     try w.flush();
 }
 
-pub fn main() !void {
+pub fn main(init: std.process.Init) !void {
     var buffer: [4096]u8 = undefined;
-    var out = std.Io.File.stdout().writerStreaming(&buffer);
+    var out = std.Io.File.stdout().writerStreaming(init.io, &buffer);
     const writer = &out.interface;
-    var args = std.process.args();
+    var args = init.minimal.args.iterate();
     _ = args.next();
     if (args.next()) |arg| {
         if (!std.mem.eql(u8, arg, "--growth") or args.next() != null) return error.InvalidArgument;
         try writer.writeAll("transactions,pair,growth_ns,repeat_ns\n");
-        return measure(first_size + pairs - 1, true, writer);
+        return measure(init.io, first_size + pairs - 1, true, writer);
     }
     try writer.writeAll("transactions,pair,scalar_ns,events_ns\n");
-    for ([_]usize{ 1, 64, 512 }) |n| try measure(n, false, writer);
+    for ([_]usize{ 1, 64, 512 }) |n| try measure(init.io, n, false, writer);
 }
