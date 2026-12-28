@@ -12,13 +12,13 @@ memory operation is added, removed, or changed without updating its row here.
 | --- | ---: |
 | Production Zig files with memory operations | 218 |
 | Audited `(file, scope)` entries | 1742 |
-| Tracked allocation, growth, mapping, spawn, and free operations | 4789 |
+| Tracked allocation, growth, mapping, spawn, and free operations | 4791 |
 | FFI boundary symbols (C ABI, WASM ABI, Node-API) | 43 |
 | Scopes with `[FV]` evidence | 72 / 1742 (4%) |
 | Scopes with `[FUZZ]` evidence | 1074 / 1742 (61%) |
 | Scopes with `[TEST]` evidence | 1742 / 1742 (100%) |
 | Scopes with an `[ARG]` safety argument | 1742 / 1742 (100%) |
-| Scopes whose argument a reviewer wrote by hand | 236 |
+| Scopes whose argument a reviewer wrote by hand | 237 |
 <!-- MEMORY_AUDIT_SUMMARY_END -->
 
 The counts above are written by `scripts/memory-audit-rows.py` from the scan of
@@ -1551,7 +1551,7 @@ Everything that parses untrusted network bytes. Message decoders bound lengths b
 | `src/rpc/handlers/simulation.zig` | `encodeRlpList` | `append:2, appendSlice:2, deinit:1, free:1, toOwnedSlice:1` | [FUZZ] `src/fuzz/simulation_metamorphic_fuzz_test.zig`; [TEST] `src/rpc/handlers/simulation_test.zig`; [ARG] | Uses the `std.mem.Allocator` passed by the caller, who keeps it for the paired release. 2 `defer` statements release scope-local resources on every exit path. |
 | `src/rpc/handlers/simulation.zig` | `encodeSimulatedTransactionEnvelope` | `alloc:1, deinit:1, free:1` | [FUZZ] `src/fuzz/simulation_metamorphic_fuzz_test.zig`; [TEST] `src/rpc/handlers/simulation_test.zig`; [ARG] | Uses the `std.mem.Allocator` passed by the caller, who keeps it for the paired release. 2 `defer` statements release scope-local resources on every exit path. |
 | `src/rpc/handlers/simulation.zig` | `encodeTransactionsListForBlock` | `deinit:1, dupe:1` | [FUZZ] `src/fuzz/simulation_metamorphic_fuzz_test.zig`; [TEST] `src/rpc/handlers/simulation_test.zig`; [ARG] | Uses the `std.mem.Allocator` passed by the caller, who keeps it for the paired release. 1 `defer` statement releases scope-local resources on every exit path. |
-| `src/rpc/handlers/simulation.zig` | `estimateGasWithOptions` | `deinit:2` | [FV] `verify/smt/model_pins.json`; [FUZZ] `src/fuzz/simulation_metamorphic_fuzz_test.zig`; [TEST] `src/rpc/handlers/simulation_test.zig`; [ARG] | Uses the `std.mem.Allocator` passed by the caller, who keeps it for the paired release. Release-only scope (2 release calls): it frees memory its owner acquired earlier and does not read that memory afterwards. |
+| `src/rpc/handlers/simulation.zig` | `estimateGasWithOptions` | `ArenaAllocator:1, deinit:3` | [FV] `verify/smt/model_pins.json`; [FUZZ] `src/fuzz/simulation_metamorphic_fuzz_test.zig`; [TEST] `src/rpc/handlers/simulation_test.zig`; [ARG] | The full-gas result uses the caller's allocator and is released as soon as its gas is read. Fallback probes allocate from a scope-local arena: each probe's EVM and output are gone before the next reset, and `defer scratch.deinit()` releases the arena on every exit path. |
 | `src/rpc/handlers/simulation.zig` | `executeCall` | `deinit:1, dupe:1` | [FUZZ] `src/fuzz/simulation_metamorphic_fuzz_test.zig`; [TEST] `src/rpc/handlers/simulation_test.zig`; [ARG] | Uses the `std.mem.Allocator` passed by the caller, who keeps it for the paired release. 1 `defer` statement releases scope-local resources on every exit path. |
 | `src/rpc/handlers/simulation.zig` | `executeCreate` | `dupe:1` | [FUZZ] `src/fuzz/simulation_metamorphic_fuzz_test.zig`; [TEST] `src/rpc/handlers/simulation_test.zig`; [ARG] | Uses the `std.mem.Allocator` passed by the caller, who keeps it for the paired release. The allocation is stored in, or handed to, an owner that frees it in its `deinit`. |
 | `src/rpc/handlers/simulation.zig` | `executeLightOnce` | `deinit:1` | [FUZZ] `src/fuzz/simulation_metamorphic_fuzz_test.zig`; [TEST] `src/rpc/handlers/simulation_test.zig`; [ARG] | Uses the `std.mem.Allocator` passed by the caller, who keeps it for the paired release. The scope obtains an owned value from a callee and releases it with `defer`, so every exit path, including each error return, frees it exactly once. 1 `errdefer` statement undoes partial work when a later step fails. |
