@@ -36,7 +36,7 @@
 ;;   |     const base = try std.math.add(u64, doubled, 35);
 ;;   |     return std.math.add(u64, base, y_parity);
 ;;   | }
-;; --- src/transaction_encoding.zig:1296 (legacyRecoveryId)
+;; --- src/transaction_encoding.zig:1295 (legacyRecoveryId)
 ;;   | pub fn legacyRecoveryId(v: u64) u8 {
 ;;   |     if (v >= 35) return @intCast((v - 35) % 2);
 ;;   |     if (v == 27 or v == 28) return @intCast(v - 27);
@@ -47,7 +47,7 @@
 ;;   |     if (tx.v >= 35) return (tx.v - 35) / 2;
 ;;   |     return null;
 ;;   | }
-;; --- src/transaction_encoding.zig:1307 (legacyVIsValidForFork)
+;; --- src/transaction_encoding.zig:1306 (legacyVIsValidForFork)
 ;;   | fn legacyVIsValidForFork(v: u64, fork: primitives.Hardfork) bool {
 ;;   |     if (v >= 35) return fork.isAtLeast(.SPURIOUS_DRAGON);
 ;;   |     return v == 27 or v == 28;

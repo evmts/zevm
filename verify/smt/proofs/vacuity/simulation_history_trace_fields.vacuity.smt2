@@ -14,7 +14,7 @@
 ;; This file asserts ONLY the hypotheses. Expected `sat`: the hypotheses
 ;; are consistent, so the companion `unsat` proof is not vacuous.
 ;; Modeled Zig source:
-;; --- src/rpc/handlers/simulation.zig:435 (handleDebugTraceCall)
+;; --- src/rpc/handlers/simulation.zig:440 (handleDebugTraceCall)
 ;;   | pub fn handleDebugTraceCall(allocator: std.mem.Allocator, rt: *runtime.NodeRuntime, params: ?std.json.Value) !std.json.Value {
 ;;   |     const items = try paramsArrayItems(params);
 ;;   |     if (items.len < 2 or items.len > 3) return error.InvalidParams;
@@ -62,7 +62,7 @@
 ;;   |     // ResponseEnvelope frees number_string and serializes it as a JSON number.
 ;;   |     return std.json.parseFromSliceLeaky(std.json.Value, allocator, json, .{ .allocate = .alloc_always, .parse_numbers = false });
 ;;   | }
-;; --- src/rpc/handlers/simulation.zig:622 (TraceResponse.jsonStringify)
+;; --- src/rpc/handlers/simulation.zig:627 (TraceResponse.jsonStringify)
 ;;   |     pub fn jsonStringify(self: @This(), writer: anytype) !void {
 ;;   |         try writer.beginObject();
 ;;   |         try writer.objectField("gas");

@@ -11,6 +11,7 @@ const ModuleSet = struct {
     kzg_mod: *std.Build.Module,
     precompiles_mod: *std.Build.Module,
     voltaire_precompiles_mod: *std.Build.Module,
+    precompile_options_mod: *std.Build.Module,
     jsonrpc_mod: *std.Build.Module,
     guillotine_mini_mod: *std.Build.Module,
     guillotine_mod: ?*std.Build.Module,
@@ -344,6 +345,8 @@ pub fn build(b: *std.Build) void {
                 .{ .name = "primitives", .module = modules.primitives_mod },
                 .{ .name = "crypto", .module = modules.crypto_mod },
                 .{ .name = "voltaire_precompiles", .module = modules.voltaire_precompiles_mod },
+                .{ .name = "kzg_verification", .module = modules.kzg_mod },
+                .{ .name = "precompile_options", .module = modules.precompile_options_mod },
             },
         }),
         .filters = test_filters,
@@ -1408,12 +1411,29 @@ fn createModuleSet(
     // Voltaire modules can be shared between release, verification and CLI
     // graphs. Keep the native adapter local to this module set.
     const upstream = voltaire.module("precompiles");
-    const point_precompiles = if (enable_guillotine) b.createModule(.{
+    // The browser reactor loads a verify-only KZG setup for point evaluation.
+    // The light reactor leaves it out to stay within its size budget.
+    const load_point_evaluation_setup = target.result.cpu.arch.isWasm() and !light_only_wasm;
+    const point_precompiles = if (enable_guillotine or load_point_evaluation_setup) b.createModule(.{
         .root_source_file = upstream.root_source_file,
         .target = target,
         .optimize = optimize,
         .imports = &.{.{ .name = "primitives", .module = primitives_mod }},
     }) else upstream;
+
+    if (load_point_evaluation_setup) point_precompiles.addImport("crypto", b.createModule(.{
+        .root_source_file = b.path("src/guillotine_crypto_shim.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "real_crypto", .module = crypto_mod },
+            .{ .name = "kzg_verification", .module = kzg_mod },
+        },
+    }));
+
+    const precompile_options = b.addOptions();
+    precompile_options.addOption(bool, "load_point_evaluation_setup", load_point_evaluation_setup);
+    const precompile_options_mod = precompile_options.createModule();
 
     // Every ZEVM module, guillotine-mini and Guillotine import this one
     // `precompiles` module: Voltaire's table with ECRECOVER on libsecp256k1.
@@ -1425,6 +1445,8 @@ fn createModuleSet(
             .{ .name = "primitives", .module = primitives_mod },
             .{ .name = "crypto", .module = crypto_mod },
             .{ .name = "voltaire_precompiles", .module = point_precompiles },
+            .{ .name = "kzg_verification", .module = kzg_mod },
+            .{ .name = "precompile_options", .module = precompile_options_mod },
         },
     });
 
@@ -1519,6 +1541,7 @@ fn createModuleSet(
         .kzg_mod = kzg_mod,
         .precompiles_mod = precompiles_mod,
         .voltaire_precompiles_mod = point_precompiles,
+        .precompile_options_mod = precompile_options_mod,
         .jsonrpc_mod = jsonrpc_mod,
         .guillotine_mini_mod = guillotine_mini_mod,
         .guillotine_mod = if (g_mods) |gm| gm.guillotine_mod else null,

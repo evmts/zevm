@@ -27,7 +27,7 @@ jobs:
       - name: Setup Node
         uses: actions/setup-node@v4
         with:
-          node-version: "22"
+          node-version: "26.15.1"
 
       - name: Self-test refresh script
         run: node tools/refresh_light_checkpoints.js --self-test

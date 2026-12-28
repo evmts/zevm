@@ -37,7 +37,7 @@
 ;;   |     if (comptime runtime_mod.NodeRuntime.light_only_build) return result;
 ;;   |     errdefer deinitJsonValue(allocator, &result);
 ;;   |     if (rt.fork_read_unavailable) return error.ForkBlockUnavailable;
-;;   |     if (rt.disk != null and mutatesCanonicalDiskState(method_name)) {
+;;   |     if ((rt.disk != null or rt.flat_block_unsaved or rt.flat_overrides_unsaved) and mutatesCanonicalDiskState(method_name)) {
 ;;   |         if (!isEngineForkchoiceMethod(method_name)) rt.invalidateDiskAccountTracking();
 ;;   |         try rt.persistToDisk();
 ;;   |     }

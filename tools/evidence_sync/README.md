@@ -21,12 +21,18 @@ node host.ts answer --root ../.. --run RUN --as LOGIN --choice approve
 
 Planning runs in a temporary copy, including the repository's own checks. `propose` records the run and
 the full diff under `.flows/evidence-sync/`. An approval covers one plan digest: if the tree changes
-after the question was asked, nothing is written.
+after the question was asked, nothing is written. The digest covers every file copied for planning,
+even one that does not affect the diff. Skipped directories such as `.git`, `node_modules` and `zig-out`
+are not covered.
+
+Planning refuses a symlink at an evidence path unless it resolves inside the copy. Use relative links.
 
 ## What it leaves to people
 
 - `REREAD` scopes: the operations changed and the reviewed argument did not. Update the argument, or
   approve with the option that says you re-read it.
+- Fuzz-target counts that directly follow a narrower subject, such as "The RLP module has 3 fuzz targets".
+  Other wording is read as the repository total.
 - Counts on a line that cites a `verify/*report*.json` file. The report describes one commit, so the
   fix is a new report.
 - FFI symbols without a reviewed argument block the plan.

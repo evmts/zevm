@@ -55,6 +55,39 @@ class GateHistory(unittest.TestCase):
             [(name, "z3"), (f"{name} [vacuity]", "z3")],
         )
 
+    def test_mixed_solver_batches_dispatch_each_proof_and_vacuity_once(self):
+        # Checking build_jobs alone misses a lost override or duplicate in run_jobs.
+        forced = {
+            "block_length_prefix_inverse",
+            "block_length_append_one_envelope",
+            "block_length_request_field_and_osaka_ceiling",
+            "gpu_final_gas_settlement",
+        }
+        control = next(t for t in suite.THEOREMS if t.logic == "QF_BV" and t.hyps and not t.solver)
+        batch = [t for t in suite.THEOREMS if t.name in forced] + [control]
+        jobs = suite.build_jobs(batch, self.tmp, 30)
+        rng = random.Random(0x919D74AE)
+        for solvers in (["bitwuzla"], ["z3"], ["bitwuzla", "z3"], ["z3", "bitwuzla"]):
+            expected = [
+                (solver, name + suffix)
+                for name in sorted(forced | {control.name})
+                for solver in (solvers if name == control.name else ["z3"])
+                for suffix in (".smt2", ".vacuity.smt2")
+            ]
+            for workers in (1, 3):
+                rng.shuffle(jobs)
+                seen = []
+
+                def record(solver, path, timeout):
+                    seen.append((solver, path.name))
+                    return ("sat" if path.name.endswith(".vacuity.smt2") else "unsat", 0, "")
+
+                with self.subTest(solvers=solvers, workers=workers):
+                    with patch.object(suite, "solve_file", record), contextlib.redirect_stdout(io.StringIO()):
+                        result = suite.run_jobs(jobs, solvers, len(solvers) == 2, workers)
+                    self.assertEqual(result, (len(expected), 0))
+                    self.assertCountEqual(seen, expected)
+
     def test_z3_error_after_expected_result_is_not_a_proof(self):
         path = self.tmp / "query.smt2"
         for answer, assertion in [("unsat", "(assert false)"), ("sat", "(assert true)")]:

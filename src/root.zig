@@ -128,6 +128,7 @@ test {
     _ = @import("blob_fee.zig");
     _ = @import("blob_kzg.zig");
     _ = @import("tx_processor_test.zig");
+    _ = @import("transaction_gas.zig");
     _ = @import("block_builder_test.zig");
     _ = @import("consensus_verifier_test.zig");
     _ = @import("beacon_api_test.zig");

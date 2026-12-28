@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, rmSync, symlinkSync } from "node:fs";
+import { join } from "node:path";
 import { test } from "node:test";
 import { rewrite, staleClaims } from "../claims.mjs";
 import { applySync, planSync } from "../plan.mjs";
@@ -18,6 +19,18 @@ for (const { from, text, expect, bound = 0 } of fixture.cases) {
 
 test("a fact with no source leaves its claims alone", () => {
   assert.deepEqual(staleClaims("12 fuzz targets", {}), []);
+});
+
+test("a fuzz count for one module or file is not the repository total", () => {
+  for (const text of [
+    "The RLP module has 3 fuzz targets.",
+    "The RLP module has **3** fuzz targets.",
+    "`src/rlp.zig` contains 3 fuzz targets.",
+  ]) {
+    assert.deepEqual(staleClaims(text, { fuzzTargets: 20 }), [], text);
+  }
+  const total = "The suite has 3 fuzz targets.";
+  assert.equal(rewrite(total, staleClaims(total, { fuzzTargets: 20 })), "The suite has 20 fuzz targets.");
 });
 
 test("dry run proposes a diff, writes nothing; approved apply converges; rerun is a no-op", () => {
@@ -58,6 +71,48 @@ test("a reviewed argument carried over changed operations is held for a person",
   reviews.scopes[LEDGER_SCOPE] = "The scratch copy is freed before return; the other allocation is returned to the caller.";
   write(root, "scripts/memory-audit-reviewed.json", JSON.stringify(reviews));
   assert.deepEqual(planSync(root).ledger.holds, []);
+});
+
+test("approval is refused when any input changed, even if the proposed files did not", () => {
+  const root = makeCheckout();
+  write(root, "src/box.zig", TWO_ALLOCS);
+  const plan = planSync(root);
+  assert.equal(plan.status, "drift", plan.blockers.join("\n"));
+  const ledger = read(root, "MEMORY.md");
+
+  write(root, "src/box.zig", TWO_ALLOCS.replace("allocator.free(extra)", "allocator.free(bytes)"));
+  assert.throws(() => applySync(root, plan.digest), /out of date/);
+  assert.equal(read(root, "MEMORY.md"), ledger);
+
+  write(root, "src/box.zig", TWO_ALLOCS);
+  assert.equal(planSync(root).digest, plan.digest);
+  write(root, "unrelated.txt", "added after the question\n");
+  assert.deepEqual(planSync(root).files, plan.files);
+  assert.throws(() => applySync(root, plan.digest), /out of date/);
+  assert.equal(read(root, "MEMORY.md"), ledger);
+});
+
+test("planning through a relative symlink leaves the checkout unchanged", () => {
+  const root = makeCheckout();
+  const target = ".smithers/wiki/Overview.md";
+  const text = "The suite has 8 fuzz targets.\n";
+  write(root, target, text);
+  rmSync(join(root, "README.md"));
+  symlinkSync(target, join(root, "README.md"));
+  const plan = planSync(root);
+  assert.equal(read(root, target), text);
+  assert.ok(plan.files.some(({ path }) => path === target));
+});
+
+test("planning refuses an evidence symlink that leaves the planning copy", () => {
+  const root = makeCheckout();
+  const target = ".smithers/wiki/Overview.md";
+  const text = "The suite has 8 fuzz targets.\n";
+  write(root, target, text);
+  rmSync(join(root, "README.md"));
+  symlinkSync(join(root, target), join(root, "README.md"));
+  assert.throws(() => planSync(root), /refusing a link .*README\.md/);
+  assert.equal(read(root, target), text);
 });
 
 test("an unreviewed FFI symbol blocks the plan", () => {

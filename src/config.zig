@@ -765,8 +765,9 @@ fn defaultNetworkDatadir(allocator: std.mem.Allocator, network: Network) LoadErr
 
 /// P2P turns on when any of `--p2p-port`, `--bootnodes`, `--max-peers`,
 /// `--snap`, `--fork-policy` (or the file equivalents) is set; otherwise the
-/// node opens no P2P sockets. A network preset never enables P2P: it only
-/// supplies bootnodes when none are given.
+/// node opens no P2P sockets. A file `p2p.snap` of `false` counts as unset,
+/// because `--snap` is presence-only. A network preset never enables P2P: it
+/// only supplies bootnodes when none are given.
 fn resolveP2p(
     allocator: std.mem.Allocator,
     options: cli.Options,
@@ -776,9 +777,9 @@ fn resolveP2p(
     const port = options.p2p_port orelse file_value.p2p_port;
     const bootnodes = options.bootnodes orelse file_value.bootnodes;
     const max_peers = options.max_peers orelse file_value.max_peers;
-    const snap: ?bool = if (options.snap) true else file_value.p2p.snap;
+    const snap = options.snap or (file_value.p2p.snap orelse false);
     const fork_policy = options.fork_policy orelse file_value.p2p.fork_policy;
-    if (port == null and bootnodes == null and max_peers == null and snap == null and fork_policy == null) return null;
+    if (port == null and bootnodes == null and max_peers == null and !snap and fork_policy == null) return null;
     if (max_peers) |count| if (count == 0) return error.InvalidConfig;
     return .{
         .port = port orelse DEFAULT_P2P_PORT,
@@ -789,7 +790,7 @@ fn resolveP2p(
         else
             null,
         .max_peers = max_peers orelse DEFAULT_MAX_PEERS,
-        .snap = snap orelse false,
+        .snap = snap,
         .fork_policy = fork_policy orelse .extend_only,
     };
 }
