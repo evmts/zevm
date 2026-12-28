@@ -1,5 +1,6 @@
 const std = @import("std");
 const jsonrpc = @import("jsonrpc");
+const guillotine_mini = @import("guillotine_mini");
 const primitives = @import("primitives");
 const runtime = @import("../../node/runtime.zig");
 const hardfork_schedule = @import("../../hardfork_schedule.zig");
@@ -289,6 +290,69 @@ test "eth_estimateGas bounds request arena growth across successful and failed s
         try std.testing.expect(simulation.takeLastSimulationRpcError() == null);
         try std.testing.expect(simulation.takeLastExecutionErrorData() == null);
     }
+}
+
+/// Paints every allocation, so a test can tell reserved memory from filled memory.
+const PaintingAllocator = struct {
+    child: std.mem.Allocator,
+
+    fn allocator(self: *PaintingAllocator) std.mem.Allocator {
+        return .{ .ptr = self, .vtable = &.{ .alloc = alloc, .resize = std.mem.Allocator.noResize, .remap = std.mem.Allocator.noRemap, .free = free } };
+    }
+    fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ra: usize) ?[*]u8 {
+        const self: *PaintingAllocator = @ptrCast(@alignCast(ctx));
+        const block = self.child.rawAlloc(len, alignment, ra) orelse return null;
+        @memset(block[0..len], 0x5a);
+        return block;
+    }
+    fn free(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ra: usize) void {
+        const self: *PaintingAllocator = @ptrCast(@alignCast(ctx));
+        self.child.rawFree(memory, alignment, ra);
+    }
+};
+
+test "reserveFrames gives Mini its full frame list without filling it" {
+    const Evm = guillotine_mini.Evm(.{});
+    var painting = PaintingAllocator{ .child = std.testing.allocator };
+    var evm: Evm = undefined;
+    try evm.init(painting.allocator(), null, .OSAKA, null, primitives.Address.ZERO_ADDRESS, 0, null);
+    defer evm.deinit();
+    try simulation.reserveFrames(&evm);
+
+    try std.testing.expectEqual(Evm.max_frames, evm.frames.capacity);
+    try std.testing.expectEqual(@as(usize, 0), evm.frames.items.len);
+    const Frame = std.meta.Elem(@TypeOf(evm.frames.items));
+    const bytes: [*]const u8 = @ptrCast(evm.frames.items.ptr);
+    try std.testing.expect(std.mem.allEqual(u8, bytes[0 .. @sizeOf(Frame) * Evm.max_frames], 0x5a));
+    // Starting a transaction must keep this block, or the reservation buys nothing.
+    const reserved = evm.frames.items.ptr;
+    try evm.initTransactionState(null);
+    try std.testing.expectEqual(reserved, evm.frames.items.ptr);
+    try std.testing.expect(evm.canPushFrame());
+}
+
+test "eth_call and eth_estimateGas recurse deeply on a reserved frame list" {
+    var rt = try runtime.NodeRuntime.init(std.testing.allocator, null);
+    defer rt.deinit();
+    const target = try parseAddress(TARGET);
+    // Increment slot 0, call self with all gas, then return slot 0.
+    try rt.setCode(target, &.{
+        0x60, 0x01, 0x60, 0x00, 0x54, 0x01, 0x60, 0x00, 0x55,
+        0x5f, 0x5f, 0x5f, 0x5f, 0x5f, 0x30, 0x5a, 0xf1, 0x50,
+        0x5f, 0x54, 0x5f, 0x52, 0x60, 0x20, 0x5f, 0xf3,
+    });
+    var parsed = try parseJson(
+        \\[{"to":"0x1000000000000000000000000000000000000001","gas":"0x1c9c380"}]
+    );
+    defer parsed.deinit();
+    const result = try simulation.handleEthCall(std.testing.allocator, &rt, parsed.value);
+    defer std.testing.allocator.free(result.string);
+    const depth = try std.fmt.parseInt(u256, result.string[2..], 16);
+    // Every nested frame ran and unwound. The 63/64 rule stops it before 1,025.
+    try std.testing.expect(depth > 200 and depth <= guillotine_mini.Evm(.{}).max_frames);
+    const estimate = try simulation.handleEthEstimateGas(std.testing.allocator, &rt, parsed.value);
+    defer std.testing.allocator.free(estimate.string);
+    try std.testing.expectEqual(@as(u256, 0), try rt.getStorage(target, 0));
 }
 
 test "eth_estimateGas keeps the cheaper GAS-dependent success path including delegated code" {

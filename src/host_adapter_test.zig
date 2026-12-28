@@ -228,6 +228,9 @@ test "host adapter accountExists includes empty accounts before EIP-161" {
 
     // Reading an absent account does not create it.
     try std.testing.expectEqual(@as(u256, 0), host.getBalance(absent));
+    try std.testing.expectEqual(@as(u64, 0), host.getNonce(absent));
+    try std.testing.expectEqual(@as(usize, 0), host.getCode(absent).len);
+    try std.testing.expectEqual(@as(u256, 0), host.getStorage(absent, 7));
     try std.testing.expect(!host.accountExists(absent));
 
     try sm.checkpoint();

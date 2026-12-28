@@ -23,6 +23,7 @@ test {
     _ = @import("dispatch_wiring_test.zig");
     _ = @import("read_only_methods_test.zig");
     _ = @import("listener_smoke_test.zig");
+    _ = @import("json_source.zig");
     _ = @import("server_test.zig");
     _ = @import("websocket.zig");
     _ = @import("websocket_test.zig");

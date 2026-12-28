@@ -6,6 +6,7 @@ const suite = benchSuite({
   srcs: [
     "src/blob_fee.zig",
     "src/bn254_fast.zig",
+    "src/browser_kzg_setup.zig",
     "src/console_log.zig",
     "src/database/state_store.zig",
     "src/evm_backend.zig",
@@ -13,6 +14,7 @@ const suite = benchSuite({
     "src/guillotine_backend.zig",
     "src/hardfork_schedule.zig",
     "src/host_adapter.zig",
+    "src/kzg_verification.zig",
     "src/lean_sphincs.zig",
     "src/log.zig",
     "src/modexp256.zig",
@@ -23,6 +25,7 @@ const suite = benchSuite({
     "src/secp256k1_c.zig",
     "src/telemetry.zig",
     "src/transaction_encoding.zig",
+    "src/transaction_gas.zig",
     "src/tx_processor.zig",
   ],
 })
