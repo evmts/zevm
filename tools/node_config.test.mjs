@@ -49,3 +49,47 @@ test("native optional fields preserve explicit null without relaxing camelCase c
     assert.throws(() => config(options), RangeError);
   }
 });
+
+// 4691a117. Exercise both spellings together. Compute the expected wire value
+// in integer space, before Number conversion or JSON can discard information.
+test("seeded numeric alias pairs preserve the winning value or reject before JSON", () => {
+  let seed = 0x4691a117;
+  function next() {
+    seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+    return seed;
+  }
+  const max = 9007199254740991n;
+  const values = [undefined, null, NaN, Infinity, -Infinity, -0, "16", false, 16.25];
+  for (const edge of [0n, 16n, 4294967295n, max]) {
+    for (let offset = -1n; offset <= 1n; offset++) values.push(edge + offset, Number(edge + offset));
+  }
+  for (let i = 0; i < 64; i++) {
+    const n = (BigInt(next()) << 22n) + BigInt(next() >>> 10);
+    values.push(n, next(), Number(n), -Number(n));
+  }
+  for (const [key, camel] of [
+    ["cache_mb", v => ({ cacheMb: v })],
+    ["history_retention", v => ({ historyRetention: v })],
+    ["fork_block_number", v => ({ fork: { url, blockNumber: v } })],
+  ]) {
+    for (const raw of values) {
+      for (const override of [undefined, raw, values[next() % values.length], 16]) {
+        const options = { [key]: raw, ...camel(override) };
+        const value = override === undefined ? raw : override;
+        if (override === undefined && raw == null) {
+          const wire = config(options);
+          assert.equal(Object.hasOwn(wire, key), raw === null);
+          assert.equal(wire[key], raw);
+          continue;
+        }
+        const cache = key === "cache_mb";
+        const integer = Number.isInteger(value) || (!cache && typeof value === "bigint");
+        if (!integer || BigInt(value) < (cache ? 16n : 0n) || BigInt(value) > (cache ? 4294967295n : max)) {
+          assert.throws(() => config(options), RangeError, key + " = " + String(value));
+        } else {
+          assert.equal(config(options)[key], Number(value) || 0, key);
+        }
+      }
+    }
+  }
+});

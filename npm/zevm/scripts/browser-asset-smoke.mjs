@@ -61,6 +61,19 @@ try {
   const startup = resolved.length;
   assert.deepEqual(resolved, [], "module evaluation must be asset-free");
   const endpoints = { consensusRpcUrl: "https://beacon.invalid", executionRpcUrl: "https://rpc.invalid" };
+  // 4691a117. A rejected numeric option must not start a download or
+  // allocate a reactor. A valid higher-priority override still starts one.
+  for (const [native, override] of [
+    [{ cache_mb: 2 ** 32 }, { cacheMb: 16 }],
+    [{ history_retention: NaN }, { historyRetention: 0n }],
+    [{ fork_block_number: Infinity }, { fork: { url: "https://rpc.invalid", blockNumber: 0n } }],
+  ]) {
+    await assert.rejects(createWasmBackend({ ...native, fetch }), RangeError);
+    record(false, "./zevm.wasm");
+    const backend = await createWasmBackend({ ...native, ...override, fetch });
+    backend.close();
+    record(true, "./zevm.wasm");
+  }
   for (const [create, options, asset] of [
     [createWasmBackend, {}, "./zevm.wasm"],
     [createWasmLightClient, endpoints, "./zevm-light.wasm"],
