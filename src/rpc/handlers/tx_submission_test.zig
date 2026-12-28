@@ -560,6 +560,43 @@ test "eth_sendTransaction accepts matching data aliases without leaking parser b
     try std.testing.expectEqualSlices(u8, &[_]u8{0xab}, rt.pool.items()[0].input);
 }
 
+test "eth_sendRawTransaction accepts either hex case and rejects malformed hex" {
+    const allocator = std.testing.allocator;
+    var rt = try makeRuntime();
+    defer rt.deinit();
+    var other = try makeRuntime();
+    defer other.deinit();
+    const to = genesis.DEV_ACCOUNTS[1].address;
+    const raw = try signTestLegacyTx(allocator, 0, rt.gas_price, 21_000, to, 1, rt.chain_id, genesis.DEV_ACCOUNTS[0].private_key);
+    defer allocator.free(raw);
+    const lower = try std.fmt.allocPrint(allocator, "0x{x}", .{raw});
+    defer allocator.free(lower);
+    const upper = try std.fmt.allocPrint(allocator, "0x{X}", .{raw});
+    defer allocator.free(upper);
+    const first = try tx_submission.handleSendRawTransaction(allocator, &rt, makeRawTxParams(lower));
+    const second = try tx_submission.handleSendRawTransaction(allocator, &other, makeRawTxParams(upper));
+    try std.testing.expectEqualSlices(u8, &first.value.bytes, &second.value.bytes);
+
+    // Cover the 32-character vector lane, its last character, and the scalar tail.
+    for ([_]usize{ 2, 33, 34, lower.len - 1 }) |at| {
+        for ("gG/:@`") |bad| {
+            const text = try allocator.dupe(u8, lower);
+            defer allocator.free(text);
+            text[at] = bad;
+            try std.testing.expectError(
+                tx_submission.TxSubmissionError.InvalidHexData,
+                tx_submission.handleSendRawTransaction(allocator, &rt, makeRawTxParams(text)),
+            );
+        }
+    }
+    for ([_][]const u8{ "", "0", "0x", "0x0", "0X00", lower[2..], lower[0 .. lower.len - 1] }) |text| {
+        try std.testing.expectError(
+            tx_submission.TxSubmissionError.InvalidHexData,
+            tx_submission.handleSendRawTransaction(allocator, &rt, makeRawTxParams(text)),
+        );
+    }
+}
+
 test "eth_sendTransaction frees parser buffers on data alias mismatch" {
     var rt = try makeRuntime();
     defer rt.deinit();

@@ -10,6 +10,7 @@
 - Add opt-in [Metal comparisons](./tools/metal/README.md) for local mining and payload previews on Apple silicon. Reuse GPU sessions across growing batches, limit scratch space to the session capacity and overlap GPU work with CPU root computation. Existing CPU builds and configurations are unchanged.
 - Keep unrelated contracts' storage slots in the `flat_lsm` read cache when a flush wipes a contract's storage. Previously, one wipe cleared every cached slot.
 - Add `--arrival-ms=N` to `bench/cross-client/chain_1000_bench.mjs`. Blocks then arrive at a fixed interval, and the results include queueing latency, start lag, missed deadlines and delivered rate. Runs without the flag are unchanged.
+- Speed up JSON-RPC on in-memory development nodes. `eth_call` and `eth_estimateGas` no longer fill about 1,000 unused call frames on each execution, `eth_sendRawTransaction` decodes its payload with the vectorized hex parser, and the first mined block reuses the account trie built at genesis. Responses, state roots and block hashes are unchanged.
 
 ## 0.3.0
 
