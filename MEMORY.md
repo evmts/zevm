@@ -10,15 +10,15 @@ memory operation is added, removed, or changed without updating its row here.
 <!-- MEMORY_AUDIT_SUMMARY_START -->
 | Metric | Count |
 | --- | ---: |
-| Production Zig files with memory operations | 220 |
+| Production Zig files with memory operations | 221 |
 | Audited `(file, scope)` entries | 1747 |
-| Tracked allocation, growth, mapping, spawn, and free operations | 4791 |
+| Tracked allocation, growth, mapping, spawn, and free operations | 4792 |
 | FFI boundary symbols (C ABI, WASM ABI, Node-API) | 43 |
 | Scopes with `[FV]` evidence | 72 / 1747 (4%) |
 | Scopes with `[FUZZ]` evidence | 1077 / 1747 (61%) |
 | Scopes with `[TEST]` evidence | 1747 / 1747 (100%) |
 | Scopes with an `[ARG]` safety argument | 1747 / 1747 (100%) |
-| Scopes whose argument a reviewer wrote by hand | 237 |
+| Scopes whose argument a reviewer wrote by hand | 238 |
 <!-- MEMORY_AUDIT_SUMMARY_END -->
 
 The counts above are written by `scripts/memory-audit-rows.py` from the scan of
@@ -79,7 +79,7 @@ every error path that the sweep reaches is checked for leaks.
 
 | Domain | Owner | Allocator | Release rule |
 | --- | --- | --- | --- |
-| Process (CLI) | `src/main.zig` | `std.heap.smp_allocator` | Lives for the process; owners below receive it explicitly |
+| Process (CLI) | `src/main.zig` | glibc `malloc` on glibc Linux, else `std.heap.smp_allocator` | Lives for the process; owners below receive it explicitly |
 | Node runtime | `NodeRuntime` in `src/node/runtime.zig` | stored at init | `deinit` frees every field it allocated; filters, payload jobs, and light-mode state have their own `deinit(allocator)` |
 | JSON-RPC | `RpcServer` in `src/rpc/server.zig` | stored at init | One arena per request or batch, freed after the response is written. `stop` joins the accept thread before `deinit` |
 | Transaction pool | `TransactionPool` in `src/txpool.zig` | stored at init | `deinit` frees every pooled transaction and index |
@@ -1936,7 +1936,6 @@ Process entry point, configuration parsing, logging, metrics, and release metada
 | `src/log.zig` | `logFn` | `Allocating:1, deinit:1, page_allocator:2` | [FUZZ] `src/fuzz/eof_difficulty_schedule_fuzz_test.zig`; [TEST] `src/log.zig`; [ARG] | Memory comes from `std.heap.page_allocator`; whole pages are mapped and returned, no sub-allocation state. 2 `defer` statements release scope-local resources on every exit path. |
 | `src/log.zig` | `writeJsonRecord` | `free:1` | [FUZZ] `src/fuzz/eof_difficulty_schedule_fuzz_test.zig`; [TEST] `src/log.zig`; [ARG] | Uses the `std.mem.Allocator` passed by the caller, who keeps it for the paired release. The scope obtains an owned value from a callee and releases it with `defer`, so every exit path, including each error return, frees it exactly once. |
 | `src/main.zig` | `main` | `deinit:8, destroy:1, free:1` | [TEST] `src/main_test.zig`; [ARG] | Uses the `std.mem.Allocator` passed by the caller, who keeps it for the paired release. The scope obtains an owned value from a callee and releases it with `defer`, so every exit path, including each error return, frees it exactly once. |
-| `src/main.zig` | `rootAllocator` | `c_allocator:1, smp_allocator:1` | [TEST] `src/main_test.zig`; [ARG] | Memory comes from `std.heap.c_allocator`, the one allocator on the C ABI side, so the exported release path frees with the same allocator. |
 | `src/main.zig` | `servePublicRpc` | `deinit:1, spawn:1` | [TEST] `src/main_test.zig`; [ARG] | `listener` is a stack `RpcServer`; the shutdown watcher thread borrows `&listener`, and `defer watcher.join()` is registered after `defer listener.deinit()`, so the watcher is joined before the listener is stopped and its socket closed. The watcher exits when either `shutdown_requested` or `listener.stop_requested` is set, and the function sets `stop_requested` after `run` returns so the join cannot hang. |
 | `src/main.zig` | `startP2p` | `free:1` | [TEST] `src/main_test.zig`; [ARG] | Uses the `std.mem.Allocator` passed by the caller, who keeps it for the paired release. The scope obtains an owned value from a callee and releases it with `defer`, so every exit path, including each error return, frees it exactly once. |
 | `src/metrics.zig` | `MetricsServer.deinit` | `deinit:1` | [TEST] `src/metrics.zig`; [ARG] | Works through a container or handle that carries its allocator; no allocator is chosen here. Release-only scope (1 release call): it frees memory its owner acquired earlier and does not read that memory afterwards. |
@@ -1955,6 +1954,7 @@ Process entry point, configuration parsing, logging, metrics, and release metada
 | `src/otel.zig` | `exportOtlpJsonPage` | `create:1, deinit:1, destroy:1, toOwnedSlice:1` | [FV] `verify/smt/model_pins.json`; [TEST] `src/otel.zig`; [ARG] | Uses the `std.mem.Allocator` passed by the caller, who keeps it for the paired release. 1 `errdefer` statement undoes partial work when a later step fails. 1 `defer` statement releases scope-local resources on every exit path. |
 | `src/otel.zig` | `flushOnAbortBounded` | `create:1, destroy:4, dupe:4, free:6, page_allocator:1, spawn:1` | [TEST] `src/otel.zig`; [ARG] | Memory comes from `std.heap.page_allocator`; whole pages are mapped and returned, no sub-allocation state. The allocation is stored in, or handed to, an owner that frees it in its `deinit`. The spawned thread is detached and owns only state that outlives it. |
 | `src/otel.zig` | `pushOtlpToEndpointOpts` | `allocPrint:1, deinit:1, dupe:1, free:2` | [TEST] `src/otel.zig`; [ARG] | Uses the `std.mem.Allocator` passed by the caller, who keeps it for the paired release. 3 `defer` statements release scope-local resources on every exit path. |
+| `src/process_allocator.zig` | `fromEnvironment` | `c_allocator:1, smp_allocator:2` | [TEST] `src/process_allocator.zig`; [ARG] | Returns a process-lifetime allocator handle and allocates nothing. `main` calls it once, before any other thread allocates, and passes the result to every owner, so each block is freed by the allocator that produced it. The C ABI and secp256k1 do not free memory from this allocator. |
 | `src/release_metadata.zig` | `captureDependencyRevision` | `free:2, readFileAlloc:2` | [TEST] `src/release_metadata.zig`; [ARG] | Uses the `std.mem.Allocator` passed by the caller, who keeps it for the paired release. 2 `defer` statements release scope-local resources on every exit path. |
 | `src/release_metadata.zig` | `captureDependencyRevisionFromManifest` | `allocPrint:1, deinit:1, dupe:2, free:1, parseFromSlice:1` | [TEST] `src/release_metadata.zig`; [ARG] | Uses the `std.mem.Allocator` passed by the caller, who keeps it for the paired release. 2 `defer` statements release scope-local resources on every exit path. |
 | `src/release_metadata.zig` | `captureGitRevision` | `dupe:2, free:5` | [TEST] `src/release_metadata.zig`; [ARG] | Uses the `std.mem.Allocator` passed by the caller, who keeps it for the paired release. 5 `defer` statements release scope-local resources on every exit path. |

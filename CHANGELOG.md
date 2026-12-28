@@ -21,6 +21,7 @@
 - Speed up JSON-RPC on in-memory development nodes. `eth_call` and `eth_estimateGas` no longer fill about 1,000 unused call frames on each execution, `eth_sendRawTransaction` decodes its payload with the vectorized hex parser, and the first mined block reuses the account trie built at genesis. Responses, state roots and block hashes are unchanged.
 - Parse JSON-RPC and Engine API requests without copying unescaped strings. `engine_newPayload` handled full synthetic blocks 3.5% faster in 24 paired runs.
 - Recover eight transaction senders at once on x86-64 CPUs with AVX-512 IFMA. Other CPUs and every signature the batch kernel cannot finish use libsecp256k1 as before.
+- Use glibc `malloc` as the default allocator of the `zevm` process on glibc Linux. `ZEVM_ALLOCATOR=smp` restores the previous one. A sustained 2,000-block import with 400,000 accounts used less memory and ran faster.
 
 ## 0.3.0
 
