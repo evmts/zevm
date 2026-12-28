@@ -1826,12 +1826,12 @@ export function renderChangesetReviewHtml(telemetry, narrative, config, markdown
     <!-- CHAPTER 09: FORMAL VERIFICATION, CI CACHE WATERFALL & SIGN-OFF -->
     <section id="verification" class="chapter chapter-anchor">
       <div class="chapter-header">
-        <div class="chapter-kicker"><span class="chapter-num">09</span><span>4-Layer Formal Proofs &middot; Smithers CI Cache &middot; Person-Only Gate</span></div>
+        <div class="chapter-kicker"><span class="chapter-num">09</span><span>4-Layer Formal Proofs &middot; Smithers CI Cache &middot; Merge Policy</span></div>
         <div class="chapter-title-row">
           <h2>Formal Verification, CI Impact &amp; Reviewer Sign-Off</h2>
           <button type="button" class="info-btn" data-drawer="verification" aria-label="Formal and CI verification notes">i</button>
         </div>
-        <p class="chapter-lead">Confirms SMT pin integrity, Lean 4 zero-sorry status, qualification assertions, exact Smithers CI target cache invalidation, and human merge-gate readiness.</p>
+        <p class="chapter-lead">Confirms SMT pin integrity, Lean 4 zero-sorry status, qualification assertions, exact Smithers CI target cache invalidation, and merge readiness.</p>
       </div>
       <div class="two-col-grid">
       <div class="panel">
@@ -1858,7 +1858,7 @@ export function renderChangesetReviewHtml(telemetry, narrative, config, markdown
         <div class="panel-head">
           <div>
             <h3>Interactive Human Reviewer Sign-Off Workbench</h3>
-            <p class="panel-sub">Checklists persist in localStorage per changeset digest &middot; Agents advise, humans approve &amp; merge</p>
+            <p class="panel-sub">Checklists persist in localStorage per changeset digest &middot; Verify review and CI before merge</p>
           </div>
           <div class="panel-badge-group">
             <button type="button" class="hdr-btn" id="download-receipt-btn">Download Receipt JSON</button>

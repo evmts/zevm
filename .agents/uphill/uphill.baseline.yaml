@@ -203,7 +203,7 @@ conformance:
 factory:
   factory-triggers:
     "*": { baseline: pass }
-  factory-person-only:
+  factory-github-landing:
     "*": { baseline: pass }
   factory-protected-paths:
     "*": { baseline: pass }

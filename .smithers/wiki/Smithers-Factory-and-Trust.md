@@ -7,7 +7,7 @@ tags: [smithers, factory, security, cache, mcp, backpressure]
 
 See [[Overview]], [[Formal-Verification-and-Fuzzing]], and [[Mythical-History]].
 
-ZEVM is developed publicly through its Smithers Cloud Coding Factory at `https://smithers.sh/evmts/zevm`, mirrored continuously to GitHub (`evmts/zevm`).
+ZEVM is developed publicly through its Smithers Cloud Coding Factory at `https://smithers.sh/evmts/zevm`, with main pulled from GitHub (`evmts/zevm`).
 
 ## Personalized 3-Audience Factory UI
 
@@ -25,7 +25,7 @@ ZEVM is developed publicly through its Smithers Cloud Coding Factory at `https:/
   - Pull requests additionally scope to `SMITHERS_CACHE_NAMESPACE="pr-<number>"` for defense in depth.
 - **Non-maintainers are encouraged to run tests, fuzzers, and Uphill audits locally and on forks**, because most contributors are honest. Those runs produce `untrusted` advisory audit reports and **can never write to trunk cache or skip required controlled-sandbox gates**.
 - **Protected paths** (`github.protectedPaths`) guard `.smithers`, `.agents/uphill`, `.github/workflows`, `PACKAGE.ts`, `build.zig*`, `native-dependencies.json`, `include/zevm.h`, consensus files, `docs/specs/qualification`, and `spec/lean`.
-- **Person-only approvals:** `policy.approvals` locks `approve` and `merge` to authenticated humans (`person`), never agents.
+- **GitHub pull requests:** Authorized agents may land independently reviewed changes after required checks pass. A human approval is optional. Smithers-native permissions and release authorization are separate.
 
 ## Authenticated MCP & One-Time-Use Sandbox Auth
 
