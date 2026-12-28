@@ -169,6 +169,7 @@ const suite = benchSuite({
     "src/system_contracts.zig",
     "src/telemetry.zig",
     "src/transaction_encoding.zig",
+    "src/transaction_gas.zig",
     "src/tx_processor.zig",
     "src/txpool.zig",
   ],
