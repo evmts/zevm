@@ -60,7 +60,7 @@ Pinned Voltaire and Guillotine Mini provenance, release qualification coverage, 
 Coding factory projection, 3-audience personalized home, shared cache trust isolation, Obsidian wiki, llms.txt index, and one-time sandbox auth.
 
 - Declare Smithers Cloud repository workflow triggers in .smithers/FACTORY.ts so factory.json emits apiVersion 1 and contributes.triggers.
-- Enforce policy.approvals approve=person and merge=person in .smithers/FACTORY.ts.
+- Send changes to GitHub pull requests and pull main from GitHub in .smithers/FACTORY.ts.
 - Protect consensus, ABI, native pins, build, and factory paths in github.protectedPaths.
 - Declare maintainer, contributor, and everyone sections in .smithers/HOME.mjs (projected to .smithers/home.json) without markdown blocks so smithers.sh renders pre-clone.
 - Declare docs pointing to https://zevm.sh/docs/llms.txt in .smithers/HOME.mjs.
