@@ -127,7 +127,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
             logs: []const primitives.EventLog.EventLog,
             acc: u64 = 0,
         };
-        var ctx = Ctx{ .calldata = &calldata, .logs = &log_entries };
+        var ctx = Ctx{ .calldata = calldata, .logs = &log_entries };
 
         const charge = struct {
             fn f(c: *Ctx) !void {
