@@ -18,8 +18,8 @@ ZEVM combines a Guillotine-grade **4-layer formal verification stack**, **117 na
 2. **Layer 2 — Bit-Precise Dual-Solver SMT-LIB2 (`verify/smt/run_smt_suite.py`):**
    - **121 theorems** (201 queries including vacuity checks) verified on **both Bitwuzla and Z3** across EIP-1559, EIP-4844/7918 blob fees, EIP-7623 calldata floor, FlatDB/History, PathTrie/HalfPath, LSM Bloom/WAL/Compaction, Pre-Merge/DAO, P2P `eth/69`/ForkId, Era1 e2store, and 2048-bit LogsBloom.
    - `verify/smt/model_pins.json` guards **90 modeled Zig functions** with SHA-256 source-body hashes so specification drift fails immediately.
-3. **Layer 3 — Compiled `ReleaseFast` LLVM 20 SSA IR Verification (`verify/llvm/llvm_ir_verify.py`):**
-   - Compiles **28 real ZEVM production kernels** (`verify/zig/verify_exports.zig`) at `-OReleaseFast` to LLVM 20 bitcode/IR and proves Alive2 poison/UB-freedom and bit-exact equivalence against formal specifications on **both Bitwuzla and Z3** (`28/28 PROVED`).
+3. **Layer 3 — Compiled `ReleaseFast` LLVM 22 SSA IR Verification (`verify/llvm/llvm_ir_verify.py`):**
+   - Compiles **28 real ZEVM production kernels** (`verify/zig/verify_exports.zig`) at `-OReleaseFast` to LLVM 22 bitcode/IR and proves Alive2 poison/UB-freedom and bit-exact equivalence against formal specifications on **both Bitwuzla and Z3** (`28/28 PROVED`).
 4. **Layer 4 — Zean Zig-AIR → Lean 4.35.0 Operational Semantics (`verify/zean/`, `verify/lean/ZevmZean/`):**
    - Translates 6 Zig-AIR programs via `Compiler.ZigAir.Scalar` (`okcontract/zean` v0.2.1) and proves **29 theorems** (8 main operational-semantics proofs, 0 `sorry`, `#print axioms` audited) directly over lowered Zig-AIR instructions.
 

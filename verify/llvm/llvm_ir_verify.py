@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 """
-Direct LLVM 20 SSA IR -> SMT-LIB2 Equivalence & Poison/UB Verifier for Zig.
+Direct LLVM 22 SSA IR -> SMT-LIB2 Equivalence & Poison/UB Verifier for Zig.
 
 Compares pairs of exported functions (`<name>_ref` vs `<name>_fast`) directly in
-the LLVM 20 IR (.ll) emitted by `zig build-obj -fllvm -OReleaseFast -femit-llvm-ir=...`
+the LLVM 22 IR (.ll) emitted by `zig build-obj -fllvm -OReleaseFast -femit-llvm-ir=...`
 and discharges proof obligations using Bitwuzla (primary) and/or Z3.
 
-Implements LLVM 20 LangRef value-level poison semantics (like Alive2):
+Implements LLVM 22 LangRef value-level poison semantics (like Alive2):
   - Every SSA value carries `(bv_expr, poison_bool)`.
   - `nuw`, `nsw`, `exact`, `disjoint`, `nneg`, and out-of-range shifts set the
     result's `poison_bool` rather than triggering immediate UB.
@@ -195,7 +195,7 @@ def split_top_level_commas(s: str) -> List[str]:
 
 
 class SMTBuilder:
-    """Translates an acyclic LLVM 20 SSA function to SMT-LIB2 with Alive2-style poison tracking."""
+    """Translates an acyclic LLVM 22 SSA function to SMT-LIB2 with Alive2-style poison tracking."""
 
     def __init__(self, prefix: str):
         self.prefix = prefix
@@ -499,7 +499,7 @@ class SMTBuilder:
                     env[dst] = ("bv", dw, sym, self.def_bool("cp", smt_or(sp, op_p)))
                     continue
 
-                # 11b. LLVM 20 <N x i1> insertelement + bitcast to iN (e.g. vectorized mem.eql)
+                # 11b. LLVM 22 <N x i1> insertelement + bitcast to iN (e.g. vectorized mem.eql)
                 iem = re.match(
                     r"^insertelement\s+<(\d+)\s+x\s+i1>\s+<([^>]+)>,\s*i1\s+([^,]+),\s*i\d+\s+(\d+)$",
                     rhs,
@@ -583,7 +583,7 @@ class SMTBuilder:
                     env[dst] = ("bv", w, sym, sel_p)
                     continue
 
-                # 13. icmp (supports LLVM 20 `samesign` flag + poison check)
+                # 13. icmp (supports LLVM 22 `samesign` flag + poison check)
                 im = re.match(r"^icmp\s+(samesign\s+)?(eq|ne|ugt|uge|ult|ule|sgt|sge|slt|sle)\s+(i\d+)\s+([^,]+),\s*(.+)$", rhs)
                 if im:
                     has_samesign = im.group(1) is not None
@@ -1011,7 +1011,7 @@ def verify_pair(
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Verify Zig LLVM 20 IR ref/fast pairs via Bitwuzla/Z3")
+    ap = argparse.ArgumentParser(description="Verify Zig LLVM 22 IR ref/fast pairs via Bitwuzla/Z3")
     ap.add_argument("ll_file", type=Path, help="Path to Zig-emitted LLVM IR (.ll)")
     ap.add_argument("--solver", choices=["auto", "bitwuzla", "z3"], default="auto")
     ap.add_argument("--no-ub", action="store_true", help="Skip LLVM UB/poison checks")

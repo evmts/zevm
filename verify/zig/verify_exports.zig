@@ -1,7 +1,7 @@
-//! C-ABI export harness for direct LLVM 20 SSA IR formal verification (`zig build verify-ir`).
+//! C-ABI export harness for direct LLVM 22 SSA IR formal verification (`zig build verify-ir`).
 //!
 //! Modeled directly on Guillotine's `verify/zig/verify_exports.zig`. Compiles ZEVM's
-//! actual production Zig client kernels under `-fllvm -OReleaseFast` to LLVM 20 IR (`.ll`),
+//! actual production Zig client kernels under `-fllvm -OReleaseFast` to LLVM 22 IR (`.ll`),
 //! where `verify/llvm/llvm_ir_verify.py` verifies every `<name>_ref` vs `<name>_fast` pair
 //! via Bitwuzla/Z3 for:
 //!   1. Bit-exact functional equivalence across ALL inputs (64-bit, 128-bit, and 256-bit).

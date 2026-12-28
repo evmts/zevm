@@ -1,6 +1,6 @@
 # ZEVM
 
-> High-performance Zig Ethereum execution full client (Guillotine EVM + Nethermind-inspired FlatDB/PathTrie/LSM) and proof-backed light client, with C ABI, Node-API, browser WASM, 4-layer formal verification (Lean 4, SMT-LIB2, LLVM 20 IR, Zean), 116 fuzz targets, and Smithers Cloud coding factory.
+> High-performance Zig Ethereum execution full client (Guillotine EVM + Nethermind-inspired FlatDB/PathTrie/LSM) and proof-backed light client, with C ABI, Node-API, browser WASM, 4-layer formal verification (Lean 4, SMT-LIB2, LLVM 22 IR, Zean), 116 fuzz targets, and Smithers Cloud coding factory.
 
 - Coding Factory: https://smithers.sh/evmts/zevm
 - Public MCP Server: https://smithers.sh/evmts/zevm/mcp
@@ -26,7 +26,7 @@
 ## Concepts
 
 - [Architecture And Upstream Ownership](https://zevm.sh/docs/raw/concepts/architecture-and-upstream-ownership.md): Concise ownership boundary between ZEVM and upstream execution components.
-- [Formal Verification And Fuzzing](https://zevm.sh/docs/raw/concepts/formal-verification-and-fuzzing.md): ZEVM's 4-layer Guillotine-style formal verification stack (Lean 4, Bitwuzla/Z3 SMT-LIB2, ReleaseFast LLVM 20 IR, Zean Zig-AIR), 117 native fuzz targets, and Ethereum conformance gates.
+- [Formal Verification And Fuzzing](https://zevm.sh/docs/raw/concepts/formal-verification-and-fuzzing.md): ZEVM's 4-layer Guillotine-style formal verification stack (Lean 4, Bitwuzla/Z3 SMT-LIB2, ReleaseFast LLVM 22 IR, Zean Zig-AIR), 117 native fuzz targets, and Ethereum conformance gates.
 - [Full Node Architecture](https://zevm.sh/docs/raw/concepts/full-node.md): How ZEVM operates as a complete Ethereum execution full node with Guillotine EVM, Nethermind-inspired flat_lsm storage, Engine API v1–v5, devp2p snap/1 sync, and observability.
 - [Light Mode](https://zevm.sh/docs/raw/concepts/light-mode.md): ZEVM's proof-backed, consensus-anchored read mode with readiness-gated selectors.
 - [Method Support By Mode](https://zevm.sh/docs/raw/concepts/method-support-by-mode.md): Practical capability matrix across Full Node, Local Dev / Fork, and Trustless Light Client profiles without duplicating method reference pages.

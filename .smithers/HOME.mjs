@@ -170,7 +170,7 @@ export const home = {
             {
               label: "Formal verification",
               title: "4-layer proofs and 116 fuzz targets",
-              text: "214 zero-sorry Lean 4 theorems (110k diff-fuzz), 77 Bitwuzla+Z3 SMT proofs with 46 SHA-256 source pins, 28 ReleaseFast LLVM 20 IR proofs, and 348k havoc iterations.",
+              text: "214 zero-sorry Lean 4 theorems (110k diff-fuzz), 77 Bitwuzla+Z3 SMT proofs with 46 SHA-256 source pins, 28 ReleaseFast LLVM 22 IR proofs, and 348k havoc iterations.",
             },
             {
               label: "Embeddable",

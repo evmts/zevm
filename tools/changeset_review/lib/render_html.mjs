@@ -1863,7 +1863,7 @@ export function renderChangesetReviewHtml(telemetry, narrative, config, markdown
         <div class="panel-head">
           <div>
             <h3>Formal Verification &amp; Qualification Coverage</h3>
-            <p class="panel-sub">Lean 4 &middot; Dual-Solver SMT Pins &middot; LLVM 20 IR &middot; Zean Zig-AIR &middot; Fuzz Targets</p>
+            <p class="panel-sub">Lean 4 &middot; Dual-Solver SMT Pins &middot; LLVM 22 IR &middot; Zean Zig-AIR &middot; Fuzz Targets</p>
           </div>
         </div>
         <div id="formal-panel-body"></div>

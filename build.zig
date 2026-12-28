@@ -481,7 +481,7 @@ pub fn build(b: *std.Build) void {
     const diff_fuzz_lean_step = b.step("diff-fuzz-lean", "Run differential fuzzing comparing Zig implementations against the Lean 4 reference spec");
     diff_fuzz_lean_step.dependOn(&run_lean_diff_fuzz.step);
 
-    // 4-Layer Formal Verification (Guillotine style: SMT-LIB2, LLVM 20 SSA IR, Lean 4, Zean AIR)
+    // 4-Layer Formal Verification (Guillotine style: SMT-LIB2, LLVM 22 SSA IR, Lean 4, Zean AIR)
     const verify_voltaire = if (optimize == .fast) voltaire else voltaireDependency(b, target, .fast);
     const verify_modules = if (optimize == .fast)
         modules
@@ -502,7 +502,7 @@ pub fn build(b: *std.Build) void {
     });
     const run_verify_ir = b.addSystemCommand(&.{ "python3", "verify/llvm/llvm_ir_verify.py" });
     run_verify_ir.addFileArg(verify_exports_obj.getEmittedLlvmIr());
-    const verify_ir_step = b.step("verify-ir", "Verify compiled Zig ReleaseFast LLVM 20 SSA IR equivalence and Alive2 UB-freedom via Bitwuzla/Z3");
+    const verify_ir_step = b.step("verify-ir", "Verify compiled Zig ReleaseFast LLVM 22 SSA IR equivalence and Alive2 UB-freedom via Bitwuzla/Z3");
     verify_ir_step.dependOn(&run_verify_ir.step);
 
     const run_verify_smt = b.addSystemCommand(&.{ "python3", "verify/smt/run_smt_suite.py", "--solver", "auto" });
