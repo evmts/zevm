@@ -261,6 +261,36 @@ test "eth_estimateGas respects the SSTORE stipend even when a no-op write costs 
     try std.testing.expectEqual(@as(u256, 1), try rt.getStorage(target, 0));
 }
 
+test "eth_estimateGas bounds request arena growth across successful and failed search probes" {
+    var rt = try runtime.NodeRuntime.init(std.testing.allocator, null);
+    defer rt.deinit();
+    const target = try parseAddress(TARGET);
+    var parsed = try parseJson(
+        \\[{"to":"0x1000000000000000000000000000000000000001"}]
+    );
+    defer parsed.deinit();
+
+    // Force ordinary bisection via GAS, then enter it via a failed stipend
+    // probe. Both searches alternate successful executions and out-of-gas.
+    const with_gas = [_]u8{ 0x5a, 0x50 } ++ SSTORE_THEN_RETURN_42;
+    for ([_]struct { code: []const u8, gas: u64 }{
+        .{ .code = &with_gas, .gas = 21_000 + 4 + 6 + 22_100 + 18 },
+        .{ .code = &.{ 0x60, 0, 0x60, 0, 0x55, 0x00 }, .gas = 21_000 + 6 + 2_301 },
+    }) |case| {
+        try rt.setCode(target, case.code);
+        // Match the RPC pipeline. Retaining a separate Mini frame stack
+        // per step of a 30M-gas search would exceed this request budget.
+        var request = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer request.deinit();
+        const result = try simulation.handleEthEstimateGas(request.allocator(), &rt, parsed.value);
+        try std.testing.expectEqual(case.gas, try std.fmt.parseInt(u64, result.string[2..], 16));
+        try std.testing.expect(request.queryCapacity() <= 8 * 1024 * 1024);
+        try std.testing.expectEqual(@as(u256, 0), try rt.getStorage(target, 0));
+        try std.testing.expect(simulation.takeLastSimulationRpcError() == null);
+        try std.testing.expect(simulation.takeLastExecutionErrorData() == null);
+    }
+}
+
 test "eth_estimateGas keeps the cheaper GAS-dependent success path including delegated code" {
     var cfg = runtime.DEFAULT_DEV_HARDFORK_CONFIG;
     cfg.prague_timestamp = 0;
