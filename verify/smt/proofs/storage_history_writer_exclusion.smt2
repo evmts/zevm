@@ -71,7 +71,7 @@
 ;;   |             });
 ;;   |             return error.DataDirLocked;
 ;;   |         },
-;;   |         error.FileLocksNotSupported => {
+;;   |         error.FileLocksUnsupported => {
 ;;   |             log.warn(.startup, "datadir_lock_unsupported path={s} hint=use_a_filesystem_with_file_locks", .{path});
 ;;   |             return error.FileLocksNotSupported;
 ;;   |         },

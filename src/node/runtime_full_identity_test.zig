@@ -65,7 +65,7 @@ fn storeDigest(datadir: []const u8) ![32]u8 {
     defer dir.close(std.testing.io);
     var names = std.ArrayList([]const u8).empty;
     var walker = try dir.walk(allocator);
-    while (try walker.next()) |entry| {
+    while (try walker.next(std.testing.io)) |entry| {
         if (entry.kind == .file) try names.append(allocator, try allocator.dupe(u8, entry.path));
     }
     std.mem.sort([]const u8, names.items, {}, struct {

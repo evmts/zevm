@@ -256,7 +256,7 @@ test "a reopened datadir replays impersonated transactions with their stored sen
 /// One HTTP POST to the node's own loopback listener.
 fn post(url: []const u8, body: []const u8) ![]u8 {
     const allocator = std.testing.allocator;
-    var client = std.http.Client{ .allocator = allocator };
+    var client = std.http.Client{ .allocator = allocator, .io = std.testing.io };
     defer client.deinit();
     var response = std.Io.Writer.Allocating.init(allocator);
     defer response.deinit();

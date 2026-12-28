@@ -43,7 +43,7 @@ fn fingerprint(dir: std.Io.Dir) ![32]u8 {
     var walker = try dir.walk(allocator);
     defer walker.deinit();
     var total = @as([32]u8, @splat(0));
-    while (try walker.next()) |entry| {
+    while (try walker.next(std.testing.io)) |entry| {
         if (std.mem.eql(u8, entry.path, @import("datadir_lock.zig").file_name)) continue;
         var hasher = std.crypto.hash.sha2.Sha256.init(.{});
         hasher.update(entry.path);

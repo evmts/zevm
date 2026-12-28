@@ -81,15 +81,14 @@
 ;;   |         }
 ;;   |     }
 ;;   | }
-;; --- src/state_diff.zig:267 (apply)
+;; --- src/state_diff.zig:261 (apply)
 ;;   | pub fn apply(diff: *const BlockStateDiff, target: *state_manager.StateManager) !void {
 ;;   |     const journal = &target.journaled_state;
 ;;   |     const storage = &journal.storage_cache;
 ;;   | 
 ;;   |     for (diff.storage_maps.items) |write| {
 ;;   |         if (!write.reset) continue;
-;;   |         try reserveDelete(storage);
-;;   |         storage.deleteAccount(write.address);
+;;   |         try storage.deleteAccount(write.address);
 ;;   |     }
 ;;   |     for (diff.reset_slots.items) |write| {
 ;;   |         try storage.put(write.address, write.slot, write.post orelse 0);
@@ -98,8 +97,7 @@
 ;;   |         if (write.post) |value| {
 ;;   |             try storage.put(write.address, write.slot, value);
 ;;   |         } else {
-;;   |             try reserveDelete(storage);
-;;   |             _ = storage.delete(write.address, write.slot);
+;;   |             _ = try storage.delete(write.address, write.slot);
 ;;   |         }
 ;;   |     }
 ;;   |     for (diff.storage_maps.items) |write| {
@@ -110,40 +108,37 @@
 ;;   |         if (write.post) |account| {
 ;;   |             try journal.account_cache.put(write.address, account);
 ;;   |         } else {
-;;   |             try reserveDelete(&journal.account_cache);
-;;   |             _ = journal.account_cache.delete(write.address);
+;;   |             _ = try journal.account_cache.delete(write.address);
 ;;   |         }
 ;;   |     }
 ;;   |     for (diff.code.items) |write| {
 ;;   |         if (write.post) |code| {
 ;;   |             try journal.contract_cache.put(write.address, code);
 ;;   |         } else {
-;;   |             try reserveDelete(&journal.contract_cache);
-;;   |             _ = journal.contract_cache.delete(write.address);
+;;   |             _ = try journal.contract_cache.delete(write.address);
 ;;   |         }
 ;;   |     }
 ;;   |     for (diff.cleared.items) |address| {
 ;;   |         try journal.cleared_storage_accounts.mark(address);
 ;;   |     }
 ;;   | }
-;; --- src/state_diff.zig:312 (syncStorageMapPresence)
+;; --- src/state_diff.zig:302 (syncStorageMapPresence)
 ;;   | fn syncStorageMapPresence(storage: *state_manager.StorageCache, write: StorageMapWrite) !void {
 ;;   |     const has_map = storage.cache.contains(write.address);
 ;;   |     if (!write.present) {
 ;;   |         if (has_map) {
-;;   |             try reserveDelete(storage);
-;;   |             storage.deleteAccount(write.address);
+;;   |             try storage.deleteAccount(write.address);
 ;;   |         }
 ;;   |         return;
 ;;   |     }
 ;;   |     if (has_map) return;
 ;;   |     // The block left an empty storage map behind. Create one through the
 ;;   |     // journaled API: write a slot, then remove it.
-;;   |     // Reserve the new map, put and delete together. The final delete cannot
-;;   |     // report allocation failure, and put only reserves the first two entries.
+;;   |     // Reserve the undo records for the new map, put and delete together, so a
+;;   |     // failed delete cannot leave the slot behind.
 ;;   |     if (storage.checkpoints.items.len > 0) try storage.undo_log.ensureUnusedCapacity(storage.allocator, 3);
 ;;   |     try storage.put(write.address, 0, 0);
-;;   |     _ = storage.delete(write.address, 0);
+;;   |     _ = try storage.delete(write.address, 0);
 ;;   | }
 ;; ==========================================================================
 (set-info :smt-lib-version 2.6)

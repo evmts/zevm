@@ -61,7 +61,7 @@ fn copyStoppedDatadir(allocator: std.mem.Allocator, source: []const u8, log_len:
     var walker = try from.walk(allocator);
     defer walker.deinit();
     var cut = false;
-    while (try walker.next()) |entry| switch (entry.kind) {
+    while (try walker.next(std.testing.io)) |entry| switch (entry.kind) {
         .directory => try image.tmp.dir.createDirPath(std.testing.io, entry.path),
         .file => {
             if (std.mem.eql(u8, entry.path, @import("datadir_lock.zig").file_name)) continue;
@@ -284,7 +284,7 @@ fn datadirDigest(allocator: std.mem.Allocator, path: []const u8) !u64 {
     var walker = try dir.walk(allocator);
     defer walker.deinit();
     var digest: u64 = 0;
-    while (try walker.next()) |entry| {
+    while (try walker.next(std.testing.io)) |entry| {
         if (entry.kind != .file) continue;
         const bytes = try dir.readFileAlloc(std.testing.io, entry.path, allocator, .limited(64 * 1024 * 1024 + 1));
         defer allocator.free(bytes);
