@@ -76,6 +76,7 @@ const suite = benchSuite({
     "src/fullnode/premerge.zig",
     "src/fullnode/root.zig",
     "src/fullnode/state_backend.zig",
+    "src/fuzz/byte_input.zig",
     "src/genesis.zig",
     "src/genesis_alloc.zig",
     "src/gpu_abi.zig",

@@ -1445,17 +1445,17 @@ test "a failed nested call leaves empty accounts as they were before Spurious Dr
                 }};
                 var result = try block_builder.buildBlockWithOptions(allocator, &sm, adapter.hostInterface(), &txs, context, .{ .fork = .homestead });
                 defer result.deinit(allocator);
-                gas.* = result.gas_used;
+                gas.* = result.total_gas_used;
 
                 // Build the expected state by hand, so it shares no undo logic.
                 var expected = try state_manager.StateManager.init(allocator, null);
                 defer expected.deinit();
-                try expected.setBalance(sender, funds - result.gas_used);
+                try expected.setBalance(sender, funds - result.total_gas_used);
                 try expected.setNonce(sender, 1);
                 try expected.setCode(outer, &outer_code);
                 try expected.setCode(inner, &inner_code);
                 try expected.setBalance(inner, 1);
-                try expected.setBalance(context.block_coinbase, 5 * std.math.pow(u256, 10, 18) + result.gas_used);
+                try expected.setBalance(context.block_coinbase, 5 * std.math.pow(u256, 10, 18) + result.total_gas_used);
                 if (target_exists or calls_target_again) try expected.setBalance(target, 0);
                 const expected_root = try block_builder.computeStateRootForFork(allocator, &expected, .homestead);
                 try std.testing.expectEqualSlices(u8, &expected_root, &result.state_root);
