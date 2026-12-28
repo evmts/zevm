@@ -256,7 +256,7 @@ test "finality gap: a full disk while saving mined blocks is retryable and loses
         BatchTap.install(&rt);
         defer BatchTap.remove();
         BatchTap.fail_from = 0;
-        try std.testing.expect(std.meta.isError(rt.persistToDisk()));
+        try std.testing.expect(std.meta.isError(runtime_full.persistLocalHead(&rt)));
         try std.testing.expectEqual(@as(u64, 0), rt.full.?.node.flat.persistedMarker().number);
 
         // The next request that changes state saves the earlier block too.
