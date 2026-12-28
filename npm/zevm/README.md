@@ -34,6 +34,8 @@ Calling `close()` more than once is safe. It blocks new requests immediately. An
 
 For a persistent node, use `createFullClient({ datadir })`. It defaults to `storageEngine: "flat_lsm"` and `allowEngineMethods: true`. Both options also accept snake_case names. For example, `createFullClient({ datadir, allow_engine_methods: false })` disables Engine methods. If you provide both spellings of either setting, the defined camelCase value wins.
 
+Use non-negative safe integers for `fork.blockNumber` and `historyRetention`, or equivalent `bigint` values. Use an integer from 16 through 4,294,967,295 for `cacheMb` in MiB. The same bounds apply to `fork_block_number`, `history_retention` and `cache_mb`. Omit the fork height to follow the upstream default of `latest`.
+
 The loader prefers an explicitly configured `ZEVM_NATIVE_PATH`, then a matching platform package, then the locally built addon. It rejects addons without execution bindings. The existing `LightClient` wrapper remains available independently.
 
 ## Save a test setup and branch it in Node.js
@@ -78,7 +80,7 @@ try {
 
 Both `branch()` and `NativeNode.fromDevState(text)` start at **block zero**. They restore the accounts returned by `zevm_dumpState` (balances, nonces, code and storage), chain ID, active hardfork and post-quantum flags. Blocks, receipts, logs, time overrides, mining settings, impersonation and snapshot IDs are omitted. Use `evm_snapshot` and `evm_revert` for rollback on the original node.
 
-Use an in-memory `NativeNode` with automatic mining and an empty transaction pool. The supported options are `chainId`, `hardfork` and `postQuantum`. Forked nodes and disk-backed clients cannot export fixtures. Keep the SDK and native addon on the same version that wrote the file. The 8 MiB limit applies to the exact UTF-8 string, so save it without reformatting. The checksum detects accidental changes. Only load trusted fixtures and treat the account data and contract storage as private.
+Use an in-memory `NativeNode` with automatic mining and an empty transaction pool. The supported options are `chainId`, `hardfork` and `postQuantum`. Forked nodes and disk-backed clients cannot export fixtures. Keep the SDK and native addon on the same version that wrote the file. The 8 MiB limit applies to the exact UTF-8 string, so save it without reformatting. New exports sort storage slots so that insertion order does not change the checksum. You can still open older v1 files with unsorted slots. The checksum detects accidental changes. Only load trusted fixtures and treat the account data and contract storage as private.
 
 ### Check the same sample on another machine
 

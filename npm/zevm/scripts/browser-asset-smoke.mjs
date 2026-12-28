@@ -2,6 +2,7 @@
 // precompiled modules must work without even resolving the default asset.
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
+import { runInNewContext } from "node:vm";
 
 // Minimal real WASM reactor for initialization and shutdown only. All functions
 // alias (func (result i32) i32.const 1), giving a non-null handle and pointer.
@@ -39,6 +40,9 @@ function record(needsAsset, asset, resolvable = true) {
 
 const bytes = reactor();
 const module = await WebAssembly.compile(bytes);
+// A module from another window has a different WebAssembly.Module constructor.
+const foreignModule = runInNewContext("new WebAssembly.Module(bytes)", { bytes });
+assert.equal(foreignModule instanceof WebAssembly.Module, false);
 const fetch = async url => {
   fetched.push(url.href);
   return new Response(bytes);
@@ -61,7 +65,7 @@ try {
     [createWasmBackend, {}, "./zevm.wasm"],
     [createWasmLightClient, endpoints, "./zevm-light.wasm"],
   ]) {
-    for (const wasm of [bytes, bytes.buffer, module]) {
+    for (const wasm of [bytes, bytes.buffer, module, foreignModule]) {
       const client = await create({ ...options, wasm, fetch });
       client.close();
       record(false, asset);

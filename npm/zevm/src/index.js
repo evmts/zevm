@@ -2,6 +2,7 @@ import { createRequire } from "node:module";
 import { existsSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { types } from "node:util";
 import { exportDevState, openDevState } from "./dev-state.js";
 import { nodeConfigJson } from "./node-config.js";
 export const ZEVM_NETWORK_MAINNET = 0;
@@ -95,7 +96,7 @@ function checkpointToHex(checkpoint) {
         }
         hex = checkpoint;
     }
-    else if (checkpoint instanceof Uint8Array) {
+    else if (types.isUint8Array(checkpoint)) {
         if (checkpoint.length !== 32) {
             throw new TypeError("checkpoint must be 32 bytes");
         }

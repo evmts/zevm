@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Reject invalid numeric fork heights, cache sizes and history retention in the JavaScript bindings before JSON encoding can silently select native defaults.
+- Export development account storage in slot order for reproducible fixture bytes. Existing v1 files still verify against their original checksums.
+- Accept WebAssembly modules compiled in another window in both browser clients and `Uint8Array` checkpoints from another Node.js VM context in `LightClient`.
 - Add opt-in [Metal comparisons](./tools/metal/README.md) for local mining and payload previews on Apple silicon. Reuse GPU sessions across growing batches, limit scratch space to the session capacity and overlap GPU work with CPU root computation. Existing CPU builds and configurations are unchanged.
 - Keep unrelated contracts' storage slots in the `flat_lsm` read cache when a flush wipes a contract's storage. Previously, one wipe cleared every cached slot.
 - Add `--arrival-ms=N` to `bench/cross-client/chain_1000_bench.mjs`. Blocks then arrive at a fixed interval, and the results include queueing latency, start lag, missed deadlines and delivered rate. Runs without the flag are unchanged.

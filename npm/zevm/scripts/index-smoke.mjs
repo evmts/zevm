@@ -4,12 +4,16 @@ import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { runInNewContext } from "node:vm";
 
 const dir = await mkdtemp(join(tmpdir(), "zevm-index-smoke-"));
 try {
   const stub = join(dir, "zevm.cjs");
   await writeFile(stub, `
 exports.configs = [];
+exports.lightInitEx = (_network, _beacon, _execution, checkpoint) => ({ checkpoint });
+exports.lightGetCheckpoint = handle => handle.checkpoint;
+exports.lightShutdown = () => {};
 exports.nodeCreate = (json) => { exports.configs.push(JSON.parse(json)); return {}; };
 exports.nodeRpc = () => null;
 exports.nodeRpcAsync = (handle, request) => {
@@ -22,6 +26,23 @@ exports.nodeDestroy = () => {};
   process.env.ZEVM_NATIVE_PATH = stub;
   const { configs } = createRequire(import.meta.url)(stub);
   const sdk = await import("../src/index.js");
+
+  // A valid checkpoint can originate in a different Node VM context. Preserve
+  // the view's offset and length, without treating every typed array as bytes.
+  const light = checkpoint => new sdk.LightClient(sdk.ZEVM_NETWORK_MAINNET,
+    "https://beacon.invalid", "https://rpc.invalid", { checkpoint });
+  const bytes = runInNewContext("Uint8Array.from({ length: 34 }, (_, i) => i).subarray(1, 33)");
+  assert.equal(bytes instanceof Uint8Array, false);
+  const expectedRoot = "0x0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20";
+  for (const checkpoint of [bytes, Uint8Array.from(bytes), Buffer.from(bytes), expectedRoot]) {
+    const client = light(checkpoint);
+    assert.equal(client.getCheckpoint(), expectedRoot);
+    client.close();
+  }
+  assert.throws(() => light(bytes.subarray(1)), /must be 32 bytes/);
+  assert.throws(() => light(bytes.fill(0)), /must not be all zeros/);
+  assert.throws(() => light(new Uint16Array(32)), /hex string or Uint8Array/);
+  assert.throws(() => light(new Uint8ClampedArray(32)), /hex string or Uint8Array/);
 
   const defaults = { storage_engine: "flat_lsm", allow_engine_methods: true };
   const overrides = { storage_engine: "legacy_disk", allow_engine_methods: false };

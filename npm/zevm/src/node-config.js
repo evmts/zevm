@@ -48,8 +48,9 @@ export function nodeConfigJson(options = {}) {
     const url = new URL(fork.url);
     if (!["http:", "https:"].includes(url.protocol)) throw new TypeError("fork.url must be an HTTP(S) URL");
     config.fork_url = url.href;
-    if (fork.blockNumber !== undefined) config.fork_block_number = blockNumber(fork.blockNumber);
   }
+  const height = numericOption(fork?.blockNumber, rest.fork_block_number);
+  if (height !== undefined) config.fork_block_number = nonNegativeInteger(height, "fork.blockNumber");
   if (datadir !== undefined) {
     if (typeof datadir !== "string" || datadir.length === 0) throw new TypeError("datadir must be a non-empty path");
     config.datadir = datadir;
@@ -60,15 +61,15 @@ export function nodeConfigJson(options = {}) {
     }
     config.storage_engine = storageEngine;
   }
-  if (cacheMb !== undefined) {
-    if (!Number.isSafeInteger(cacheMb) || cacheMb < 16) throw new RangeError("cacheMb must be an integer >= 16");
-    config.cache_mb = cacheMb;
+  const cache = numericOption(cacheMb, rest.cache_mb);
+  if (cache !== undefined) {
+    if (!Number.isSafeInteger(cache) || cache < 16 || cache > 0xffffffff) {
+      throw new RangeError("cacheMb must be an integer between 16 and 4294967295");
+    }
+    config.cache_mb = cache;
   }
-  if (historyRetention !== undefined) {
-    const ret = typeof historyRetention === "bigint" ? Number(historyRetention) : historyRetention;
-    if (!Number.isSafeInteger(ret) || ret < 0) throw new RangeError("historyRetention must be a non-negative integer");
-    config.history_retention = ret;
-  }
+  const retention = numericOption(historyRetention, rest.history_retention);
+  if (retention !== undefined) config.history_retention = nonNegativeInteger(retention, "historyRetention");
   if (era1Dir !== undefined) {
     if (typeof era1Dir !== "string" || era1Dir.length === 0) throw new TypeError("era1Dir must be a non-empty path");
     config.era1_dir = era1Dir;
@@ -86,10 +87,16 @@ export function nodeConfigJson(options = {}) {
   return JSON.stringify(config);
 }
 
-function blockNumber(value) {
+// JSON turns non-finite numbers into null, which Zig interprets as an omitted option.
+// Leave explicit native nulls in the config, but validate whichever number wins.
+function numericOption(value, native) {
+  return value === undefined ? native ?? undefined : value;
+}
+
+function nonNegativeInteger(value, name) {
   const number = typeof value === "bigint" ? Number(value) : value;
-  if (!Number.isSafeInteger(number) || number < 0 || (typeof value === "bigint" && BigInt(number) !== value)) {
-    throw new RangeError("fork.blockNumber must be a non-negative safe integer");
+  if (!Number.isSafeInteger(number) || number < 0) {
+    throw new RangeError(`${name} must be a non-negative safe integer`);
   }
   return number;
 }
