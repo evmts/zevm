@@ -56,14 +56,14 @@
 ;;   |         }
 ;;   |         return self.cachedReplayStateToBlock(block_number);
 ;;   |     }
-;; --- src/rpc/handlers/simulation.zig:1439 (SelectedState.enter)
+;; --- src/rpc/handlers/simulation.zig:1441 (SelectedState.enter)
 ;;   |     fn enter(rt: *runtime.NodeRuntime, block_number: u64) !SelectedState {
 ;;   |         const selected = try rt.readStateAtBlock(block_number);
 ;;   |         if (selected == &rt.state) return .{ .rt = rt, .past = null };
 ;;   |         std.mem.swap(@TypeOf(rt.state), &rt.state, selected);
 ;;   |         return .{ .rt = rt, .past = selected };
 ;;   |     }
-;; --- src/rpc/handlers/simulation.zig:1446 (SelectedState.leave)
+;; --- src/rpc/handlers/simulation.zig:1448 (SelectedState.leave)
 ;;   |     fn leave(self: SelectedState) void {
 ;;   |         const past = self.past orelse return;
 ;;   |         std.mem.swap(@TypeOf(self.rt.state), &self.rt.state, past);

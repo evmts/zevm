@@ -12,7 +12,7 @@
 ;; This file asserts ONLY the hypotheses. Expected `sat`: the hypotheses
 ;; are consistent, so the companion `unsat` proof is not vacuous.
 ;; Modeled Zig source:
-;; --- src/rpc/handlers/simulation.zig:2328 (estimateGasWithOptions)
+;; --- src/rpc/handlers/simulation.zig:2360 (estimateGasWithOptions)
 ;;   | fn estimateGasWithOptions(
 ;;   |     allocator: std.mem.Allocator,
 ;;   |     rt: anytype,
@@ -36,22 +36,42 @@
 ;;   |     }
 ;;   | 
 ;;   |     // Only the full-gas run may record console logs; the search probes never do.
-;;   |     var high_result = try executeOnceWithOptions(allocator, rt, tx, block_ctx, high, options);
+;;   |     // Frontier allows an underfunded code deposit. Amsterdam introduces a
+;;   |     // separate state gas reservoir. Keep the original search for both.
+;;   |     var fixed_cost = false;
+;;   |     var full_options = options;
+;;   |     const unobserved = @TypeOf(rt) != *light_exec.Session and options.inspector == null and options.tracer == null;
+;;   |     if (unobserved and fork.isAtLeast(.HOMESTEAD) and fork.isBefore(.AMSTERDAM)) {
+;;   |         full_options.estimate_path = &fixed_cost;
+;;   |     }
+;;   |     var high_result = try executeOnceWithOptions(allocator, rt, tx, block_ctx, high, full_options);
+;;   |     // Gas spent before refunds is a lower bound on a fixed path. Probe that
+;;   |     // bound first: an SSTORE can still need the EIP-2200 stipend to proceed.
+;;   |     var low = if (fixed_cost) @max(intrinsic, high_result.gas_used) else intrinsic;
 ;;   |     high_result.deinit(allocator);
 ;;   | 
 ;;   |     var probe_options = options;
 ;;   |     probe_options.capture_console_logs = false;
-;;   |     var low = intrinsic;
+;;   |     // The RPC arena can retain a full frame stack per probe. Recycle scratch
+;;   |     // space only within this search, after each EVM and its output are gone.
+;;   |     // A failed reset just leaves less capacity for the next allocation.
+;;   |     var scratch = std.heap.ArenaAllocator.init(allocator);
+;;   |     defer scratch.deinit();
+;;   |     var try_bound = fixed_cost;
 ;;   |     while (low < high) {
-;;   |         const mid = low + (high - low) / 2;
-;;   |         var attempt = executeOnceWithOptions(allocator, rt, tx, block_ctx, mid, probe_options) catch |err| switch (err) {
+;;   |         const mid = if (try_bound) low else low + (high - low) / 2;
+;;   |         const recycle = unobserved and !try_bound;
+;;   |         if (recycle) _ = scratch.reset(.{ .retain_with_limit = 2 * 1024 * 1024 });
+;;   |         const probe = if (recycle) scratch.allocator() else allocator;
+;;   |         try_bound = false;
+;;   |         var attempt = executeOnceWithOptions(probe, rt, tx, block_ctx, mid, probe_options) catch |err| switch (err) {
 ;;   |             error.ExecutionFailed => {
 ;;   |                 low = mid + 1;
 ;;   |                 continue;
 ;;   |             },
 ;;   |             else => return err,
 ;;   |         };
-;;   |         attempt.deinit(allocator);
+;;   |         attempt.deinit(probe);
 ;;   |         high = mid;
 ;;   |     }
 ;;   | 
@@ -61,7 +81,7 @@
 ;;   |     clearLastSimulationRpcError();
 ;;   |     return high;
 ;;   | }
-;; --- src/rpc/handlers/simulation.zig:780 (accessListProbe)
+;; --- src/rpc/handlers/simulation.zig:782 (accessListProbe)
 ;;   | fn accessListProbe(
 ;;   |     allocator: std.mem.Allocator,
 ;;   |     rt: anytype,
